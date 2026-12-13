@@ -2841,8 +2841,9 @@ static void test_heydeer_bitcast_from_budget_and_var_index() {
 // output arena that cannot also reserve the declaration index (the
 // PR1-VARINDEX-HEADROOM rule), printed_type fell back to a linear scan for
 // every variable, which is quadratic in the number of locals. A distinct work
-// arena now carries the index; it must not change the text, must be released
-// after printing, and must not be used when it aliases the output arena.
+// arena now carries the index; the text must match the output printed with an
+// index in the output arena, the index must be released after printing, and
+// the work arena must not be used when it aliases the output arena.
 static void test_var_index_uses_work_arena_when_output_lacks_headroom() {
   constexpr uint32_t kLocals = 2048u;
   static char names[kLocals][8];
@@ -2860,6 +2861,20 @@ static void test_var_index_uses_work_arena_when_output_lacks_headroom() {
     stmts[i] = b.make_assign(b.make_var(name, CType::i(32u)),
                              b.make_const_int(i, CType::i(32u), true, false, 0ULL, 0u), CASSIGN_EQ);
   }
+  // PR #10060 review 4905878645: the declaration index decides whether an
+  // explicit cast to the declared type is elided, so the comparison needs
+  // one cast to the same type (elided only with the index) and one to a
+  // different type (always kept).
+  {
+    const hex::StringView n1(names[1], 2u);
+    const hex::StringView n2(names[2], 2u);
+    CExpr* same = b.make_cast(CType::i(32u), b.make_var(n1, CType::i(32u)));
+    same->flags |= kCExprFlagKeepCast;
+    stmts[1] = b.make_assign(b.make_var(n1, CType::i(32u)), same, CASSIGN_EQ);
+    CExpr* narrow = b.make_cast(CType::u(8u), b.make_var(n1, CType::i(32u)));
+    narrow->flags |= kCExprFlagKeepCast;
+    stmts[2] = b.make_assign(b.make_var(n2, CType::i(32u)), narrow, CASSIGN_EQ);
+  }
   CFuncAst fn{};
   fn.name = "many_locals";
   fn.ret_type = CType::void_t();
@@ -2869,6 +2884,17 @@ static void test_var_index_uses_work_arena_when_output_lacks_headroom() {
 
   CPrinterOptions opts{};
   opts.max_text_bytes = 1024u * 1024u;  // headroom rule reserves > 3 MiB
+  opts.elide_redundant_casts = true;
+
+  // Reference: an output arena large enough to hold the index itself.
+  static uint8_t ref_buf[6u * 1024u * 1024u];
+  hex::Arena ref_arena;
+  init_arena(ref_buf, sizeof(ref_buf), ref_arena);
+  const CPrintResult reference = print_c_function(ref_arena, fn, opts);
+  assert(reference.ok && !reference.truncated);
+  assert(reference.decl_index_ready);
+  assert(contains(reference.text, "v1 = v1;"));
+  assert(contains(reference.text, "(uint8_t)v1"));
 
   static uint8_t out0_buf[1024u * 1024u];
   hex::Arena out0;
@@ -2876,6 +2902,10 @@ static void test_var_index_uses_work_arena_when_output_lacks_headroom() {
   const CPrintResult linear = print_c_function(out0, fn, opts);
   assert(linear.ok && !linear.truncated);
   assert(!linear.decl_index_ready);  // the 1 MiB output arena cannot hold the index
+  // Without the index the same-type cast cannot be proven redundant, so the
+  // text differs from the reference; this keeps the comparison below sensitive.
+  assert(contains(linear.text, "v1 = (int32_t)v1;"));
+  assert(contains(linear.text, "(uint8_t)v1"));
 
   static uint8_t out1_buf[1024u * 1024u];
   static uint8_t work_buf[64u * 1024u];
@@ -2889,8 +2919,8 @@ static void test_var_index_uses_work_arena_when_output_lacks_headroom() {
   assert(indexed.ok && !indexed.truncated);
   assert(indexed.decl_index_ready);
   assert(work.used() == work_mark);  // the index is released after printing
-  assert(indexed.text_len == linear.text_len);
-  assert(std::memcmp(indexed.text, linear.text, linear.text_len) == 0);
+  assert(indexed.text_len == reference.text_len);
+  assert(std::memcmp(indexed.text, reference.text, reference.text_len) == 0);
   assert(contains(indexed.text, "v2047 = 2047;"));
 
   // The work arena must be distinct from the output arena.
@@ -2900,6 +2930,7 @@ static void test_var_index_uses_work_arena_when_output_lacks_headroom() {
   const CPrintResult aliased = print_c_function(out2, fn, opts, &out2);
   assert(aliased.ok && !aliased.decl_index_ready);
   assert(aliased.text_len == linear.text_len);
+  assert(std::memcmp(aliased.text, linear.text, linear.text_len) == 0);
 }
 
 static void test_conditional_bit_to_pointer() {
