@@ -2564,9 +2564,9 @@ class CPrinter {
     if (gp_int_cast_info(norm_out, &out_b, &out_s) &&
         gp_int_cast_info(norm_mid, &mid_b, &mid_s)) {
       if (gp_int_cast_info(src_ty, &src_b, &src_s)) {
-        // Rule 4a (Z3-proved, 600 configs): narrowing or equal outer width.
+        // Rule 4a (Z3-proved, 300 distinct configs): narrowing or equal outer width.
         if (out_b <= mid_b) return true;
-        // Rule 4b (Z3-proved, 100 configs): widening without sign/truncation change at mid.
+        // Rule 4b (Z3-proved, 50 distinct configs): widening without sign/truncation change at mid.
         if (src_b <= mid_b && (src_s == mid_s || (!src_s && src_b < mid_b))) return true;
         // Constant literal fitting directly into mid_ty without truncation or sign flip.
         if (src->kind == CEXPR_CONST_INT && const_int_fits_gp_type(src, norm_mid)) {

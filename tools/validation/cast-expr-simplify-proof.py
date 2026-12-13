@@ -7,10 +7,11 @@ Uses the `z3` CLI directly (no Python z3-solver binding required) so it runs
 identically in local environments and CI with plain `python3`.
 
 Covers:
-  1. Nested GP integer cast collapse Rule 4a (600 configurations):
+  1. Nested GP integer cast collapse Rule 4a (300 distinct configurations):
        out_bits <= mid_bits  ==>  cast(out, cast(mid, x)) == cast(out, x)
-     across all widths in {8, 16, 32, 64, 128} and signed/unsigned combinations.
-  2. Nested GP integer cast collapse Rule 4b (100 configurations):
+     across all widths in {8, 16, 32, 64, 128} and signed/unsigned combinations
+     (outer signedness does not affect the bit-vector representation of cast(out, _)).
+  2. Nested GP integer cast collapse Rule 4b (50 distinct configurations):
        src_bits <= mid_bits < out_bits AND
        (src_signed == mid_signed OR (not src_signed AND src_bits < mid_bits))
        ==>  cast(out, cast(mid, x)) == cast(out, x)
@@ -85,20 +86,19 @@ def main() -> int:
                     for w_out in widths:
                         if w_out > w_mid:
                             continue
-                        for s_out in (False, True):
-                            mid = smt_cast("x", w_src, s_src, w_mid)
-                            lhs = smt_cast(mid, w_mid, s_mid, w_out)
-                            rhs = smt_cast("x", w_src, s_src, w_out)
-                            body = (
-                                f"(declare-const x (_ BitVec {w_src}))\n"
-                                f"(assert (distinct {lhs} {rhs}))"
-                            )
-                            checks.append((
-                                f"4a src=({w_src},{s_src}) mid=({w_mid},{s_mid}) out=({w_out},{s_out})",
-                                body,
-                                "unsat",
-                            ))
-                            count_4a += 1
+                        mid = smt_cast("x", w_src, s_src, w_mid)
+                        lhs = smt_cast(mid, w_mid, s_mid, w_out)
+                        rhs = smt_cast("x", w_src, s_src, w_out)
+                        body = (
+                            f"(declare-const x (_ BitVec {w_src}))\n"
+                            f"(assert (distinct {lhs} {rhs}))"
+                        )
+                        checks.append((
+                            f"4a src=({w_src},{s_src}) mid=({w_mid},{s_mid}) out={w_out}",
+                            body,
+                            "unsat",
+                        ))
+                        count_4a += 1
 
     # 2. Rule 4b: widening outer cast drops mid GP integer cast under exact precondition.
     count_4b = 0
@@ -113,20 +113,19 @@ def main() -> int:
                     for w_out in widths:
                         if w_out <= w_mid:
                             continue
-                        for s_out in (False, True):
-                            mid = smt_cast("x", w_src, s_src, w_mid)
-                            lhs = smt_cast(mid, w_mid, s_mid, w_out)
-                            rhs = smt_cast("x", w_src, s_src, w_out)
-                            body = (
-                                f"(declare-const x (_ BitVec {w_src}))\n"
-                                f"(assert (distinct {lhs} {rhs}))"
-                            )
-                            checks.append((
-                                f"4b src=({w_src},{s_src}) mid=({w_mid},{s_mid}) out=({w_out},{s_out})",
-                                body,
-                                "unsat",
-                            ))
-                            count_4b += 1
+                        mid = smt_cast("x", w_src, s_src, w_mid)
+                        lhs = smt_cast(mid, w_mid, s_mid, w_out)
+                        rhs = smt_cast("x", w_src, s_src, w_out)
+                        body = (
+                            f"(declare-const x (_ BitVec {w_src}))\n"
+                            f"(assert (distinct {lhs} {rhs}))"
+                        )
+                        checks.append((
+                            f"4b src=({w_src},{s_src}) mid=({w_mid},{s_mid}) out={w_out}",
+                            body,
+                            "unsat",
+                        ))
+                        count_4b += 1
 
     # 3. Negative controls: violating Rule 4b preconditions MUST be SAT.
     neg_specs = [

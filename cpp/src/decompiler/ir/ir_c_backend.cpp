@@ -2187,12 +2187,16 @@ struct LoweringCtx {
     const uint32_t id = follow_copies(insts, inst_count, raw_id);
     if (read_bits == 64u && id < inst_count &&
         insts[id].reg_class == REG_CLASS_GP && insts[id].width == 32u) {
-      // A non-materialized 32-bit constant zero-extends directly to 64 bits
-      // without emitting a redundant `(uint64_t)(uint32_t)C` double cast.
+      // PR #10060 review (Devin BUG_0002): zero-extend a non-materialized 32-bit
+      // constant to 64 bits with a single explicit `(uint64_t)C` cast rather than
+      // bare `C` (whose C11 literal type is `int` or `unsigned int`) or `(uint64_t)(uint32_t)C`.
+      // Failing input: `(cond ? 1 : 0) + 0xffffffff` evaluated at 32-bit as `0` instead of `0x100000000ULL`.
+      // Regression: cpp/tests/test_ir_c_backend_native.cpp (test_negative_const_add_sub_and_shift_sext_readability).
       if (insts[id].op == OP_CONST && (!materialized || materialized[id] == 0u)) {
         const uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(insts[id].imm));
         const bool prefer_hex = (v >= 0x1000ULL);
-        return builder->make_const_int(v, CType::u(64u), false, prefer_hex, pc, blk);
+        CExpr* c32 = builder->make_const_int(v, CType::u(32u), false, prefer_hex, pc, blk);
+        return required_cast(CType::u(64u), c32, pc, blk);
       }
       CExpr* value = build_val_expr(raw_id, depth);
       // A write to Wn zeros the upper half of Xn even if the result's
@@ -2206,7 +2210,11 @@ struct LoweringCtx {
     CExpr* value = build_gp_input_for_fp(id, width, pc, blk, depth);
     value = integer_register_bits(value, pc, blk);
     const CType word = CType::u(width);
-    if (value && value->type.equals(word)) return value;
+    // PR #10060 review (Devin BUG_0001): a CEXPR_TERNARY such as `(cond ? 0 : 1)`
+    // carries AST type `word` but its printed C11 type is `int`. Never skip the
+    // unsigned cast for ternary expressions so `(uint32_t)(cond ? 0 : 1) - 16`
+    // stays unsigned width `word` rather than negative `int`.
+    if (value && value->kind != CEXPR_TERNARY && value->type.equals(word)) return value;
     return required_cast(word, value, pc, blk);
   }
 
@@ -2427,15 +2435,23 @@ struct LoweringCtx {
             }
             return false;
           };
+          auto make_norm_rhs = [&](CExpr* lhs_e, uint64_t mag) -> CExpr* {
+            CExpr* c = builder->make_const_int(mag, CType::i(32u), false, mag >= 0x1000ULL, pc, blk);
+            if (!lhs_e || lhs_e->kind == CEXPR_CONST_INT || lhs_e->kind == CEXPR_TERNARY ||
+                lhs_e->kind == CEXPR_COMPARE) {
+              return required_cast(word, c, pc, blk);
+            }
+            return c;
+          };
           uint64_t neg_mag = 0ULL;
           if ((ins.op == OP_ADD || ins.op == OP_SUB) && small_neg_const(ins.src1, &neg_mag)) {
             eff_op = (ins.op == OP_ADD) ? CBIN_SUB : CBIN_ADD;
             lhs = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
-            rhs = builder->make_const_int(neg_mag, word, false, neg_mag >= 0x1000ULL, pc, blk);
+            rhs = make_norm_rhs(lhs, neg_mag);
           } else if (ins.op == OP_ADD && small_neg_const(ins.src0, &neg_mag)) {
             eff_op = CBIN_SUB;
             lhs = gp_word_operand(ins.src1, ins.width, pc, blk, depth + 1u);
-            rhs = builder->make_const_int(neg_mag, word, false, neg_mag >= 0x1000ULL, pc, blk);
+            rhs = make_norm_rhs(lhs, neg_mag);
           } else {
             lhs = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
             rhs = gp_word_operand(ins.src1, ins.width, pc, blk, depth + 1u);

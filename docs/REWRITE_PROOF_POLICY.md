@@ -19,5 +19,10 @@ is sound. A solver timeout or unknown is a failure, not a pass.
 - Not yet covered: textual parser/matcher provenance, modulo provenance, and matcher widths/extension provenance.
   Do not claim universal decompiler equivalence from this proof.
 
-Run: `python3 tools/validation/magic-division-proof.py` (Z3 CLI and C++20 compiler).
-The PR workflow runs this whenever these proof inputs change.
+- #10060: nested GP integer cast collapse Rules 4a (300 distinct configs) & 4b
+  (50 distinct configs) with 3 negative controls, unsigned modular negative-offset
+  normalization (`x + (-k mod 2^w) == x - k`), and shift-based sign-extension
+  folding (`ASR(SHL(x, w - sb), w - sb) == SEXT(x, sb)`).
+
+Run: `python3 tools/validation/magic-division-proof.py` and `python3 tools/validation/cast-expr-simplify-proof.py` (Z3 CLI and C++20 compiler).
+The PR workflow runs these whenever their proof inputs change.

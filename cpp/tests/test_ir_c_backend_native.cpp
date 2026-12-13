@@ -2,6 +2,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string>
+#include <unistd.h>
 
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_expr_simplify.hpp"
@@ -3352,6 +3354,64 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
   CHECK(std::strstr(res.printed.text, "<< 32") == nullptr);
   CHECK(std::strstr(res.printed.text, ">> 32") == nullptr);
   CHECK(std::strstr(res.printed.text, "(int32_t)") != nullptr);
+
+  // PR #10060 review executable regressions (Devin BUG_0001 & BUG_0002):
+  // 1) csel_w_neg_lsr: CSEL W (0 or 1) + 0xfffffff0 -> LSR W #28 must return 15u (not -1 / 0xffffffffu).
+  // 2) csel_x_wconst_add64: CSEL X (1 or 0) + (W-const 0xffffffff) must return 0x100000000ULL when a1!=0 (not 0).
+  {
+    static uint8_t out_mem[256 * 1024];
+    static uint8_t scr_mem[256 * 1024];
+    const uint32_t w_csel_lsr[] = {
+        0x7100001fu, 0x52800021u, 0x1a8103e2u, 0x128001e3u, 0x0b030042u, 0x531c7c40u, 0xd65f03c0u};
+    const uint32_t w_csel_add64[] = {
+        0x7100001fu, 0xd2800021u, 0x9a9f1022u, 0x12800003u, 0x8b030040u, 0xd65f03c0u};
+
+    auto decomp = [&](const uint32_t* words, uint32_t n, const char* name, std::string* out_c) {
+      hex::Arena oa, sa;
+      oa.init_fixed(out_mem, sizeof(out_mem));
+      sa.init_fixed(scr_mem, sizeof(scr_mem));
+      IrV2Inputs din{};
+      din.words = words;
+      din.word_count = n;
+      din.base_addr = 0x4000ULL;
+      din.name = name;
+      din.name_len = static_cast<uint32_t>(std::strlen(name));
+      din.emit_stdint_header = false;
+      IrV2Result dr{};
+      CHECK(decompile_arm64_ir_v2(oa, sa, din, &dr) == HEX_OK);
+      CHECK(dr.text != nullptr && dr.text_len > 0u);
+      *out_c = std::string(dr.text, dr.text_len);
+    };
+
+    std::string c1, c2;
+    decomp(w_csel_lsr, 7u, "csel_w_neg_lsr", &c1);
+    decomp(w_csel_add64, 6u, "csel_x_wconst_add64", &c2);
+
+    const std::string base_tmp = "/tmp/hex_pr10060_devin_reg_" + std::to_string(static_cast<long>(getpid()));
+    const std::string c_path = base_tmp + ".c";
+    const std::string b_path = base_tmp + ".bin";
+    std::FILE* fp = std::fopen(c_path.c_str(), "w");
+    CHECK(fp != nullptr);
+    std::fprintf(fp,
+                 "#include <stdint.h>\n#include <stdio.h>\n%s\n%s\n"
+                 "int main(void) {\n"
+                 "  if ((uint32_t)csel_w_neg_lsr(0) != 15u) return 1;\n"
+                 "  if ((uint32_t)csel_w_neg_lsr(1) != 15u) return 2;\n"
+                 "  if ((uint64_t)csel_x_wconst_add64(0) != 0xffffffffULL) return 3;\n"
+                 "  if ((uint64_t)csel_x_wconst_add64(1) != 0x100000000ULL) return 4;\n"
+                 "  if ((uint64_t)csel_x_wconst_add64(42) != 0x100000000ULL) return 5;\n"
+                 "  return 0;\n"
+                 "}\n",
+                 c1.c_str(), c2.c_str());
+    CHECK(std::fclose(fp) == 0);
+    const std::string cc_cmd = "clang -x c -std=gnu11 -O1 " + c_path + " -o " + b_path;
+    const int cc_rc = std::system(cc_cmd.c_str());
+    CHECK(cc_rc == 0);
+    const int run_rc = std::system(b_path.c_str());
+    std::remove(c_path.c_str());
+    std::remove(b_path.c_str());
+    CHECK(run_rc == 0);
+  }
 }
 
 int main() {
