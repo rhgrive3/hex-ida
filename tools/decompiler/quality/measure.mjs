@@ -1586,6 +1586,8 @@ function isValidSourceCfgAudit(audit, current, baseline) {
   if (audit.schema !== 'hex-source-cfg-audit-v1') return false;
   if (typeof audit.head !== 'string' || !audit.head || audit.head !== current?.commitSha) return false;
   if (typeof audit.base !== 'string' || !audit.base || audit.base !== baseline?.commitSha) return false;
+  if (typeof audit.referenceCommitSha !== 'string' || !audit.referenceCommitSha ||
+      audit.referenceCommitSha !== baseline?.commitSha) return false;
   if (typeof audit.corpusSha256 !== 'string' || !audit.corpusSha256 ||
       audit.corpusSha256 !== current?.corpusSha256 || audit.corpusSha256 !== baseline?.corpusSha256) return false;
   if (typeof audit.referenceSourceSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(audit.referenceSourceSha256)) return false;
@@ -1595,10 +1597,11 @@ function isValidSourceCfgAudit(audit, current, baseline) {
 
 // Fail-closed content and control-flow check for totalBytes >= 15% reductions.
 // Changed bodies require a matching supported ordered control proof or an
-// independently verified pre-structuring CFG bisimulation audit bound to exact
-// commit, corpus, and per-function SHA-256 identities. EVERY baseline
-// status===0 function must additionally preserve 100% of its unique statements,
-// unique statement bytes, unique calls, unique memory stores, and unique returns.
+// independently verified pre-structuring CFG bisimulation audit built from
+// baseline's exact commit and bound to exact commit, corpus, and per-function
+// SHA-256 identities. EVERY baseline status===0 function must additionally
+// preserve 100% of its unique statements, unique statement bytes, unique calls,
+// unique memory stores, and unique returns.
 export function verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudit = null } = {}) {
   const curDiags = current?.functionDiagnostics;
   const baseDiags = baseline?.functionDiagnostics;
@@ -1659,23 +1662,14 @@ export function verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudi
     const auditEntry = auditValid && Object.hasOwn(sourceCfgAudit.functions, id)
       ? sourceCfgAudit.functions[id]
       : null;
-    // PR #10024 / Devin Finding #1: because the reference CFG is built from HEAD,
-    // current===reference alone cannot catch a pre-structuring regression shared
-    // by HEAD and reference. Require baseline===reference ('proved') or strictly
-    // baseline's known TERM_NONE region-boundary fallthrough ('reference-boundary-only').
-    const baselineMatchesReference = Boolean(
-      auditEntry
-      && Array.isArray(auditEntry.baseline)
-      && (auditEntry.baseline[0] === 'proved'
-          || (auditEntry.baseline[0] === 'mismatch'
-              && Array.isArray(auditEntry.baselineBoundaryDiagnostic)
-              && auditEntry.baselineBoundaryDiagnostic[0] === 'reference-boundary-only'))
-    );
+    // PR #10024 / HeyDeer PRRT_kwDOTzQT387DaS22: the pre-structuring CFG
+    // reference is built from baseline.commitSha (HEAD-independent), so strict
+    // bisimulation (`current[0] === 'proved'`) directly proves HEAD preserves
+    // baseline's pre-structuring CFG without using any boundary-diagnostic waiver.
     const provenBySourceCfg = Boolean(
       auditEntry
       && Array.isArray(auditEntry.current)
       && auditEntry.current[0] === 'proved'
-      && baselineMatchesReference
       && typeof auditEntry.currentSha256 === 'string' && auditEntry.currentSha256 === c.sha256
       && typeof auditEntry.baselineSha256 === 'string' && auditEntry.baselineSha256 === b.sha256
       && typeof auditEntry.referenceSha256 === 'string' && /^[0-9a-f]{64}$/.test(auditEntry.referenceSha256)

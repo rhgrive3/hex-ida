@@ -198,6 +198,7 @@ jobs:
       - name: Run native decompiler and clang quality measurement (G-RECOMPILE)
         env:
           TARGET_SHA: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
           CXX: clang++-18
@@ -287,7 +288,7 @@ jobs:
               python3 tools/decompiler/quality/compare-cfg-diagnostics.py --self-test
               REF_DIR="$RUNNER_TEMP/hex-toolchain-work/hex-quality-reference-verify"
               rm -rf "$REF_DIR"
-              git worktree add --detach "$REF_DIR" "$TARGET_SHA"
+              git worktree add --detach "$REF_DIR" "$BASE_SHA"
               trap 'git worktree remove --force "$REF_DIR" 2>/dev/null || true' EXIT
               "${toolchain[@]}" node tools/decompiler/quality/audit-source-cfg.mjs "$REF_DIR" reports/wo1-quality tools/decompiler/corpus/corpus-v1.json
               git worktree remove --force "$REF_DIR" 2>/dev/null || true
@@ -324,6 +325,7 @@ jobs:
         if: ${{ failure() && github.event_name == 'pull_request' && hashFiles('reports/wo1-quality/function-output.json') != '' && hashFiles('reports/wo1-quality/baseline/function-output.json') != '' }}
         env:
           TARGET_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CXX: clang++-18
           CC: clang-18
           HEX_QUALITY_CLANG: clang-18
@@ -334,7 +336,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           REF_DIR="$RUNNER_TEMP/hex-toolchain-work/hex-quality-reference"
-          git worktree add --detach "$REF_DIR" "$TARGET_SHA"
+          git worktree add --detach "$REF_DIR" "$BASE_SHA"
           trap 'git worktree remove --force "$REF_DIR"' EXIT
           bash tools/ci/toolchains/run-in-toolchain.sh node tools/decompiler/quality/audit-source-cfg.mjs "$REF_DIR" reports/wo1-quality tools/decompiler/corpus/corpus-v1.json
           python3 tools/decompiler/quality/compare-source-cfg.py reports/wo1-quality

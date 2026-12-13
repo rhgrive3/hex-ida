@@ -25,7 +25,7 @@ const sha=s=>crypto.createHash('sha256').update(s).digest('hex');
 const base=read(path.join(reportDir,'baseline/decompiler-quality-report.json'));
 const head=read(path.join(reportDir,'decompiler-quality-report.json'));
 const wtHead=execFileSync('git',['-C',worktree,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
-if(wtHead!==head.commitSha)throw Error(`reference worktree HEAD ${wtHead} does not match report commitSha ${head.commitSha}`);
+if(wtHead!==base.commitSha)throw Error(`reference worktree HEAD ${wtHead} does not match baseline commitSha ${base.commitSha}`);
 const corpusRaw=fs.readFileSync(corpusPath);
 if(sha(corpusRaw)!==head.corpusSha256||head.corpusSha256!==base.corpusSha256)throw Error('corpus mismatch');
 const corpus=JSON.parse(corpusRaw);
@@ -60,7 +60,7 @@ for(const fn of selected){
     clang:rec.status===0?checkClangSyntaxC(rec.text,{clangBin:process.env.HEX_QUALITY_CLANG||'clang-18'}):null};
 }
 fs.writeFileSync(path.join(reportDir,'source-cfg-reference.json'),JSON.stringify({
-  schema:'hex-source-cfg-reference-v1',commitSha:head.commitSha,corpusSha256:head.corpusSha256,
+  schema:'hex-source-cfg-reference-v1',commitSha:head.commitSha,referenceCommitSha:base.commitSha,corpusSha256:head.corpusSha256,
   referenceSourceSha256:sha(fs.readFileSync(source)),functions:results
 })+'\n');
 console.log('Independent CFG reference generated for '+selected.length+' changed functions');

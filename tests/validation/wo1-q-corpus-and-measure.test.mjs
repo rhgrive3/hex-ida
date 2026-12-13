@@ -1263,6 +1263,7 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
     schema: 'hex-source-cfg-audit-v1',
     head: '2'.repeat(40),
     base: '1'.repeat(40),
+    referenceCommitSha: '1'.repeat(40),
     corpusSha256: 'a'.repeat(64),
     referenceSourceSha256: 'b'.repeat(64),
     functions: {
@@ -1281,25 +1282,13 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
   assert.match(ok.sourceCfgAuditSha256, /^[0-9a-f]{64}$/);
   assert.equal(ok.referenceSourceSha256, 'b'.repeat(64));
 
-  // Devin #1: baseline mismatch with reference MUST fail closed unless strictly classified as reference-boundary-only.
+  // HeyDeer PRRT_kwDOTzQT387DaS22: reference built from HEAD (instead of baseline) MUST fail closed.
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
-    sourceCfgAudit: {
-      ...validAudit,
-      functions: { 0: { ...validAudit.functions[0], baseline: ['mismatch', { reason: 'inverted-cond' }] } },
-    },
+    sourceCfgAudit: { ...validAudit, referenceCommitSha: '2'.repeat(40) },
   }).verified, false);
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
-    sourceCfgAudit: {
-      ...validAudit,
-      functions: {
-        0: {
-          ...validAudit.functions[0],
-          baseline: ['mismatch', {}],
-          baselineBoundaryDiagnostic: ['reference-boundary-only', { pairedStates: 10, boundaryStates: 1 }],
-        },
-      },
-    },
-  }).verified, true);
+    sourceCfgAudit: { ...validAudit, referenceCommitSha: undefined },
+  }).verified, false);
 
   // Negative controls: any provenance tamper, non-proved verdict, or dropped statement MUST fail closed.
   assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, head: '9'.repeat(40) } }).verified, false);

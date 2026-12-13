@@ -21,7 +21,7 @@ def audit(p):
  cur=load(p/'function-output.json')
  ref=load(p/'source-cfg-reference.json')
  expected_ref_sha=hashlib.sha256(pathlib.Path(__file__).with_name('reference-cfg-structurer.cpp').read_bytes()).hexdigest()
- if ref['schema']!='hex-source-cfg-reference-v1' or ref['commitSha']!=head['commitSha'] or ref['corpusSha256']!=head['corpusSha256'] or base['corpusSha256']!=head['corpusSha256'] or ref.get('referenceSourceSha256')!=expected_ref_sha:raise ValueError('reference provenance mismatch')
+ if ref['schema']!='hex-source-cfg-reference-v1' or ref['commitSha']!=head['commitSha'] or ref.get('referenceCommitSha')!=base['commitSha'] or ref['corpusSha256']!=head['corpusSha256'] or base['corpusSha256']!=head['corpusSha256'] or ref.get('referenceSourceSha256')!=expected_ref_sha:raise ValueError('reference provenance mismatch')
  def rows(report,texts):
   r={str(x['idx']):x for x in report['functionEvidence']}
   if len(r)!=len(report['functionEvidence']) or len(r)!=report['totalFunctions']:raise ValueError('incomplete evidence')
@@ -57,6 +57,7 @@ def audit(p):
   if res[k]['current'][0]=='proved' and res[k]['baseline'][0]=='mismatch' and k in old and (a[k]['clang'] or {}).get('ok'):
    res[k]['baselineBoundaryDiagnostic']=mod.compare(row['text'],old[k],diagnose_reference_boundary=True)
  result={'schema':'hex-source-cfg-audit-v1','head':head['commitSha'],'base':base['commitSha'],
+         'referenceCommitSha':ref['referenceCommitSha'],
          'corpusSha256':head['corpusSha256'],'referenceSourceSha256':ref['referenceSourceSha256'],
          'summary':dict(collections.Counter(x['current'][0] for x in res.values())),
          'functions':res}
