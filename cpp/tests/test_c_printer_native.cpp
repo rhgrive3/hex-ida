@@ -2586,6 +2586,164 @@ static void test_z3_proved_cast_collapse_and_bitcast_identity() {
   assert(compile_and_run_c_cc("gcc", tu));
 }
 
+static void test_heydeer_bitcast_from_budget_and_var_index() {
+  // 1. PR #10060 HeyDeer Finding #1: CEXPR_BIT_CAST `.from` implicit conversion preservation.
+  //    `v` declared uint32_t (= 1), AST node annotated float -> `.from = v` converts 1 -> 1.0f
+  //    (0x3f800000); identity, round-trip, and nested union collapse MUST preserve this.
+  {
+    static uint8_t ast_buf[256 * 1024];
+    static uint8_t pr_buf[256 * 1024];
+    hex::Arena ast_arena;
+    hex::Arena pr_arena;
+    ast_arena.init_fixed(ast_buf, sizeof(ast_buf));
+    pr_arena.init_fixed(pr_buf, sizeof(pr_buf));
+    CAstBuilder b(&ast_arena);
+
+    CDecl params[1]{};
+    params[0] = b.make_decl(hex::StringView("v", 1u), CType::u(32u));
+    CDecl locals[3]{};
+    locals[0] = b.make_decl(hex::StringView("r_id", 4u), CType::u(32u));
+    locals[1] = b.make_decl(hex::StringView("r_rt", 4u), CType::u(32u));
+    locals[2] = b.make_decl(hex::StringView("r_nest", 6u), CType::i(32u));
+
+    // Stale float-annotated reference to uint32_t param `v`:
+    CExpr* v_as_f = b.make_var(hex::StringView("v", 1u), CType::f(32u));
+    // Identity-looking bitcast: union { float from; uint32_t to; }{ .from = v }.to
+    CExpr* bc_id = b.make_bit_cast(CType::u(32u), v_as_f, 0ULL, 0u);
+    // Round-trip-looking bitcast: bit_cast<u32>(bit_cast<i32>(v_as_f))
+    CExpr* bc_inner = b.make_bit_cast(CType::i(32u), v_as_f, 0ULL, 0u);
+    CExpr* bc_rt = b.make_bit_cast(CType::u(32u), bc_inner, 0ULL, 0u);
+    // Nested union collapse target: bit_cast<i32>(bit_cast<u32>(v_as_f))
+    CExpr* bc_nest = b.make_bit_cast(CType::i(32u), bc_id, 0ULL, 0u);
+
+    CExpr* e_id = b.make_var(hex::StringView("r_id", 4u), CType::u(32u));
+    CExpr* e_rt = b.make_var(hex::StringView("r_rt", 4u), CType::u(32u));
+    CExpr* e_nest = b.make_var(hex::StringView("r_nest", 6u), CType::i(32u));
+
+    CStmt* stmts[4] = {
+        b.make_assign(e_id, bc_id, CASSIGN_EQ),
+        b.make_assign(e_rt, bc_rt, CASSIGN_EQ),
+        b.make_assign(e_nest, bc_nest, CASSIGN_EQ),
+        b.make_return(b.make_binary(
+            CBIN_ADD,
+            b.make_binary(CBIN_ADD, e_id, e_rt, CType::u(32u)),
+            b.make_cast(CType::u(32u), e_nest),
+            CType::u(32u))),
+    };
+    CFuncAst fn{};
+    fn.name = hex::StringView("test_bc_from_conv", 17u);
+    fn.ret_type = CType::u(32u);
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.locals = locals;
+    fn.local_count = 3u;
+    fn.body = b.make_block(stmts, 4u);
+
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    opts.elide_redundant_casts = true;
+    const CPrintResult pr = print_c_function(pr_arena, fn, opts);
+    assert(pr.ok && pr.text != nullptr);
+    assert(contains(pr.text, "union { float from; uint32_t to; }"));
+    assert(check_c_syntax_gnu11(pr.text));
+    std::string tu = pr.text;
+    tu += "\nint main(void) {\n"
+          "  uint32_t got = test_bc_from_conv(1u);\n"
+          "  uint32_t exp = 0x3f800000u + 0x3f800000u + 0x3f800000u;\n"
+          "  return got == exp ? 0 : 1;\n"
+          "}\n";
+    assert(compile_and_run_c_cc("clang", tu));
+    assert(compile_and_run_c_cc("gcc", tu));
+  }
+
+  // 2. PR #10060 HeyDeer Finding #3: 48-deep alternating non-elidable CEXPR_BIT_CAST chain
+  //    must terminate instantaneously without Fibonacci blowup.
+  {
+    static uint8_t ast_buf[256 * 1024];
+    static uint8_t pr_buf[256 * 1024];
+    hex::Arena ast_arena;
+    hex::Arena pr_arena;
+    ast_arena.init_fixed(ast_buf, sizeof(ast_buf));
+    pr_arena.init_fixed(pr_buf, sizeof(pr_buf));
+    CAstBuilder b(&ast_arena);
+
+    CDecl params[1]{};
+    params[0] = b.make_decl(hex::StringView("x", 1u), CType::u(32u));
+    CExpr* cur = b.make_var(hex::StringView("x", 1u), CType::u(32u));
+    const CType cycle[3] = {CType::f(32u), CType::i(32u), CType::u(32u)};
+    for (uint32_t i = 0u; i < 48u; ++i) {
+      cur = b.make_bit_cast(cycle[i % 3u], cur, 0ULL, 0u);
+    }
+    CStmt* stmts[1] = {b.make_return(cur)};
+    CFuncAst fn{};
+    fn.name = hex::StringView("test_deep_alt_bc", 16u);
+    fn.ret_type = CType::u(32u);
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.body = b.make_block(stmts, 1u);
+
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    opts.elide_redundant_casts = true;
+    const CPrintResult pr = print_c_function(pr_arena, fn, opts);
+    assert(pr.ok && pr.text != nullptr);
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
+  // 3. PR #10060 HeyDeer Finding #4: >256 locals use arena-backed O(1) VarDeclIndex
+  //    and still prefer declared type over stale AST type annotation.
+  {
+    static uint8_t ast_buf[1024 * 1024];
+    static uint8_t pr_buf[1024 * 1024];
+    hex::Arena ast_arena;
+    hex::Arena pr_arena;
+    ast_arena.init_fixed(ast_buf, sizeof(ast_buf));
+    pr_arena.init_fixed(pr_buf, sizeof(pr_buf));
+    CAstBuilder b(&ast_arena);
+
+    constexpr uint32_t kNumLocals = 512u;
+    CDecl* locals = ast_arena.alloc<CDecl>(kNumLocals);
+    CStmt** stmts = ast_arena.alloc<CStmt*>(kNumLocals + 1u);
+    assert(locals != nullptr && stmts != nullptr);
+
+    CExpr* acc = b.make_const_int(0ULL, CType::u(64u));
+    for (uint32_t i = 0u; i < kNumLocals; ++i) {
+      char nbuf[16];
+      const int nlen = std::snprintf(nbuf, sizeof(nbuf), "lv_%u", i);
+      hex::StringView sv = b.clone_str(hex::StringView(nbuf, static_cast<size_t>(nlen)));
+      locals[i] = b.make_decl(sv, CType::i(32u));
+      // Stale uint32_t AST annotation on int32_t declared local:
+      // `(uint64_t)(uint32_t)lv_i` MUST keep `(uint32_t)`!
+      CExpr* v_stale = b.make_var(sv, CType::u(32u));
+      CExpr* c_mid = b.make_cast(CType::u(32u), v_stale);
+      c_mid->flags |= kCExprFlagKeepCast;
+      CExpr* c_out = b.make_cast(CType::u(64u), c_mid);
+      c_out->flags |= kCExprFlagKeepCast;
+      stmts[i] = b.make_assign(b.make_var(sv, CType::i(32u)),
+                               b.make_const_int(i, CType::i(32u)), CASSIGN_EQ);
+      if (i == kNumLocals - 1u) {
+        acc = c_out;
+      }
+    }
+    stmts[kNumLocals] = b.make_return(acc);
+
+    CFuncAst fn{};
+    fn.name = hex::StringView("test_many_locals_idx", 20u);
+    fn.ret_type = CType::u(64u);
+    fn.locals = locals;
+    fn.local_count = kNumLocals;
+    fn.body = b.make_block(stmts, kNumLocals + 1u);
+
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    opts.elide_redundant_casts = true;
+    const CPrintResult pr = print_c_function(pr_arena, fn, opts);
+    assert(pr.ok && pr.text != nullptr);
+    assert(contains(pr.text, "return (uint64_t)(uint32_t)lv_511;"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+}
+
 int main() {
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
@@ -2617,6 +2775,7 @@ int main() {
   test_non_c11_main_signature_renamed_and_valid_main_preserved();
   test_math_ext_guards_narrow_uintptr_state_machine_and_bool();
   test_z3_proved_cast_collapse_and_bitcast_identity();
+  test_heydeer_bitcast_from_budget_and_var_index();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
 }

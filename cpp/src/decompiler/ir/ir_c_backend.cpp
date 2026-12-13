@@ -2560,6 +2560,16 @@ struct LoweringCtx {
             (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
                 ? static_cast<uint8_t>(ins.imm)
                 : 0u;
+        if (ins.reg_class == REG_CLASS_GP && src &&
+            src->type.kind == CTYPE_FLOAT && src->type.ptr_depth == 0u) {
+          // Guard PR1-SEXT-FP-BITS (PR #10060 HeyDeer review):
+          // AArch64 GP OP_SEXT (SXTB/SXTH/SXTW or shift-pair fold ASR(SHL(x, w-sb), w-sb))
+          // sign-extends raw GP register bits, never numeric float-to-int conversion.
+          // Failing input: float-typed GP register holding 1.0f (0x3f800000), shl 24 + asr 24
+          // expected 0; numeric (int8_t)1.0f produced 1.
+          // Regression: cpp/tests/test_ir_c_backend_native.cpp (test_pr1_sext_fp_raw_bits).
+          src = integer_register_bits(src, pc, blk);
+        }
         if (src_bits > 0u && src_bits < dst_bits) {
           if (ins.reg_class == REG_CLASS_GP && src &&
               (src->type.ptr_depth > 0u || src->type.kind == CTYPE_PTR)) {

@@ -779,6 +779,133 @@ static inline const char* cmp_op_str(CCmpOp op) {
   return " == ";
 }
 
+// Per-function O(1) name -> CDecl* lookup index (PR #10060 HeyDeer review).
+// Uses a 256-slot stack table for <= 128 decls (zero arena cost) and an
+// arena-allocated power-of-2 open-addressed table for larger functions so
+// declared_var_type / printed_type never degenerate to O(L^2).
+struct VarDeclIndex {
+  static constexpr uint32_t kInlineCap = 256u;
+  static constexpr uint32_t kEmpty = 0xFFFFFFFFu;
+
+  uint32_t inline_slots[kInlineCap]{};
+  uint32_t* slots = nullptr;
+  uint32_t mask = 0u;
+  const CFuncAst* func = nullptr;
+  bool ready = false;
+
+  static uint32_t fnv1a(hex::StringView sv) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < sv.size(); ++i) {
+      h ^= static_cast<uint8_t>(sv[i]);
+      h *= 16777619u;
+    }
+    return h;
+  }
+
+  const CDecl* decl_at(uint32_t idx) const {
+    if (!func) return nullptr;
+    if (func->params && idx < func->param_count) return &func->params[idx];
+    const uint32_t li = idx - func->param_count;
+    if (func->locals && li < func->local_count) return &func->locals[li];
+    return nullptr;
+  }
+
+  void insert(uint32_t idx, hex::StringView name) {
+    if (name.empty() || !slots) return;
+    uint32_t pos = fnv1a(name) & mask;
+    for (uint32_t probe = 0u; probe <= mask; ++probe) {
+      const uint32_t cur = slots[pos];
+      if (cur == kEmpty) {
+        slots[pos] = idx;
+        return;
+      }
+      const CDecl* existing = decl_at(cur);
+      if (existing && existing->name == name) {
+        // Preserve first-match precedence (params before locals, earlier before later).
+        return;
+      }
+      pos = (pos + 1u) & mask;
+    }
+  }
+
+  void build(const CFuncAst& f, hex::Arena& arena) {
+    func = &f;
+    ready = false;
+    slots = nullptr;
+    mask = 0u;
+    const uint64_t pcnt = f.params ? static_cast<uint64_t>(f.param_count) : 0ULL;
+    const uint64_t lcnt = f.locals ? static_cast<uint64_t>(f.local_count) : 0ULL;
+    const uint64_t total = pcnt + lcnt;
+    if (total == 0ULL) {
+      ready = true;
+      return;
+    }
+    uint32_t cap = kInlineCap;
+    if (total * 2ULL <= kInlineCap) {
+      slots = inline_slots;
+    } else {
+      uint64_t needed = kInlineCap;
+      while (needed < total * 2ULL && needed < (1ULL << 22u)) {
+        needed <<= 1u;
+      }
+      if (needed < total * 2ULL) return;
+      cap = static_cast<uint32_t>(needed);
+      // Avoid starving the output text arena on tiny synthetic arenas.
+      const size_t avail = (arena.capacity() > arena.used()) ? (arena.capacity() - arena.used()) : 0u;
+      if (avail < static_cast<size_t>(cap) * sizeof(uint32_t) * 2u) return;
+      slots = arena.alloc<uint32_t>(cap);
+      if (!slots) return;
+    }
+    for (uint32_t i = 0u; i < cap; ++i) slots[i] = kEmpty;
+    mask = cap - 1u;
+    if (f.params) {
+      for (uint32_t i = 0u; i < f.param_count; ++i) insert(i, f.params[i].name);
+    }
+    if (f.locals) {
+      for (uint32_t i = 0u; i < f.local_count; ++i) {
+        insert(f.param_count + i, f.locals[i].name);
+      }
+    }
+    ready = true;
+  }
+
+  bool find(hex::StringView name, CType* out) const {
+    if (!func || name.empty()) return false;
+    if (!ready) {
+      // Fallback only when index could not be allocated (e.g. tiny arena).
+      const uint32_t pcnt = func->params ? func->param_count : 0u;
+      const uint32_t lcnt = func->locals ? func->local_count : 0u;
+      if (static_cast<uint64_t>(pcnt) + static_cast<uint64_t>(lcnt) > 256ULL) return false;
+      for (uint32_t i = 0u; i < pcnt; ++i) {
+        if (func->params[i].name == name) {
+          if (out) *out = func->params[i].type;
+          return true;
+        }
+      }
+      for (uint32_t i = 0u; i < lcnt; ++i) {
+        if (func->locals[i].name == name) {
+          if (out) *out = func->locals[i].type;
+          return true;
+        }
+      }
+      return false;
+    }
+    if (!slots) return false;
+    uint32_t pos = fnv1a(name) & mask;
+    for (uint32_t probe = 0u; probe <= mask; ++probe) {
+      const uint32_t cur = slots[pos];
+      if (cur == kEmpty) return false;
+      const CDecl* d = decl_at(cur);
+      if (d && d->name == name) {
+        if (out) *out = d->type;
+        return true;
+      }
+      pos = (pos + 1u) & mask;
+    }
+    return false;
+  }
+};
+
 class CPrinter {
  public:
   CPrinter(hex::Arena& arena, const CPrinterOptions& opts)
@@ -828,8 +955,11 @@ class CPrinter {
     // Kept on the stack, not in the output arena, so declaring callees never
     // consumes the arena budget of a large function's text.
     CallExternSet call_decls;
+    VarDeclIndex var_index;
+    var_index.build(func, arena_);
     call_decls_ = nullptr;
     cur_func_ = &func;
+    var_decl_index_ = &var_index;
     if (opts_.emit_function_header) {
       if (opts_.emit_stdint_header) {
         emit_c("#include <stdint.h>\n");
@@ -1505,6 +1635,7 @@ class CPrinter {
       if (oom_ || declaration_conflict_) {
         call_decls_ = nullptr;
         cur_func_ = nullptr;
+        var_decl_index_ = nullptr;
         return;
       }
       record_line(func.entry_addr, func.entry_block);
@@ -1565,6 +1696,7 @@ class CPrinter {
     }
     call_decls_ = nullptr;
     cur_func_ = nullptr;
+    var_decl_index_ = nullptr;
   }
 
   void print_standalone_stmt(const CStmt* stmt) {
@@ -1674,6 +1806,11 @@ class CPrinter {
     CType printed{};
     if (printed_call_type(e, &printed)) return printed;
     if (e->kind != CEXPR_VAR || !cur_func_) return e->type;
+    if (var_decl_index_ && var_decl_index_->ready) {
+      CType decl{};
+      if (var_decl_index_->find(e->text, &decl)) return decl;
+      return e->type;
+    }
     const CFuncAst& f = *cur_func_;
     for (uint32_t i = 0u; f.params && i < f.param_count; ++i) {
       if (f.params[i].name == e->text) return f.params[i].type;
@@ -2385,22 +2522,10 @@ class CPrinter {
   }
 
   // Look up the authoritative declared type of a CEXPR_VAR in cur_func_ (params/locals only).
+  // Strictly O(1) via per-function VarDeclIndex (PR #10060 HeyDeer review).
   bool declared_var_type(const CExpr* e, CType* out) const {
-    if (!e || e->kind != CEXPR_VAR || !cur_func_) return false;
-    const CFuncAst& f = *cur_func_;
-    for (uint32_t i = 0u; f.params && i < f.param_count; ++i) {
-      if (f.params[i].name == e->text) {
-        if (out) *out = f.params[i].type;
-        return true;
-      }
-    }
-    for (uint32_t i = 0u; f.locals && i < f.local_count; ++i) {
-      if (f.locals[i].name == e->text) {
-        if (out) *out = f.locals[i].type;
-        return true;
-      }
-    }
-    return false;
+    if (!e || e->kind != CEXPR_VAR || !var_decl_index_) return false;
+    return var_decl_index_->find(e->text, out);
   }
 
   // Exact C11 type of an emitted expression when provably identical to its AST type
@@ -2511,6 +2636,29 @@ class CPrinter {
     }
   }
 
+  static constexpr uint32_t kCastSimplifyBudget = 64u;
+
+  // Guard PR1-BITCAST-FROM-BITS (PR #10060 HeyDeer review):
+  // Initializing union member `.from` of type `field_from` from an expression of
+  // C11 emitted type `emitted_src` performs an implicit C conversion (e.g. int -> float)
+  // unless the two types have identical bit representation.
+  // Failing input: `v` declared uint32_t (= 1), AST node annotated float,
+  // `((union { float from; uint32_t to; }){ .from = v }).to` -> expected 0x3f800000,
+  // eliding the bitcast produced 1.
+  // Regression: cpp/tests/test_c_printer_native.cpp (test_pr1_cast_collapse_and_bitcast_elision).
+  static bool bitcast_from_preserves_bits(const CType& emitted_src, const CType& field_from) {
+    if (!emitted_src.is_known() || !field_from.is_known()) return false;
+    const CType norm_src = normalize_decl_type(emitted_src);
+    const CType norm_from = normalize_decl_type(field_from);
+    if (norm_src.equals(norm_from)) return true;
+    uint16_t sb = 0u, fb = 0u;
+    if (gp_int_cast_info(norm_src, &sb, nullptr) &&
+        gp_int_cast_info(norm_from, &fb, nullptr) && sb == fb) {
+      return true;
+    }
+    return false;
+  }
+
   CType exact_emitted_c_type(const CExpr* e, uint32_t /*depth*/) const {
     uint32_t budget = 16u;
     return exact_emitted_c_type_bounded(e, 0u, budget);
@@ -2519,11 +2667,12 @@ class CPrinter {
   // True when an intermediate cast `(mid_ty)` inside `(outer_ty)(mid_ty)src`
   // can be elided while preserving bit-exact C11 LP64 semantics and warning-free
   // Clang compilation (Z3-proved in tools/validation/cast-expr-simplify-proof.py).
-  bool can_collapse_intermediate_cast(const CType& outer_ty,
-                                      const CType& mid_ty,
-                                      const CExpr* src,
-                                      uint32_t depth) const {
-    if (!outer_ty.is_known() || !mid_ty.is_known() || !src) return false;
+  bool can_collapse_intermediate_cast_bounded(const CType& outer_ty,
+                                              const CType& mid_ty,
+                                              const CExpr* src,
+                                              uint32_t depth,
+                                              uint32_t& budget) const {
+    if (!outer_ty.is_known() || !mid_ty.is_known() || !src || budget == 0u) return false;
     if (mid_ty.kind == CTYPE_VOID && mid_ty.ptr_depth == 0u) return false;
     if (mid_ty.kind == CTYPE_BOOL && mid_ty.ptr_depth == 0u) return false;
 
@@ -2537,7 +2686,11 @@ class CPrinter {
     // literal/op type) rather than printed_type(src) so a stale AST type annotation
     // (e.g. CEXPR_VAR annotated uint32_t but declared int32_t) can never fool Rule 4b
     // into dropping `(uint32_t)` inside `(uint64_t)(uint32_t)v`.
-    const CType src_ty = exact_emitted_c_type(src, depth);
+    uint32_t type_budget = budget < 16u ? budget : 16u;
+    const uint32_t before = type_budget;
+    const CType src_ty = exact_emitted_c_type_bounded(src, 0u, type_budget);
+    budget -= (before - type_budget);
+    (void)depth;
     if (!src_ty.is_known()) return false;
 
     // 2. Data-pointer intermediate into data-pointer: `(T*)(U*)x` == `(T*)x`
@@ -2583,39 +2736,65 @@ class CPrinter {
   }
 
   // Collapse redundant intermediate casts inside `(outer_ty)<raw_inner>`.
-  const CExpr* collapse_cast_operand(const CType& outer_ty, const CExpr* raw_inner, uint32_t depth) const {
-    const CExpr* inner = unwrap_cast(raw_inner, depth);
+  const CExpr* collapse_cast_operand_bounded(const CType& outer_ty,
+                                             const CExpr* raw_inner,
+                                             uint32_t depth,
+                                             uint32_t& budget) const {
+    const CExpr* inner = unwrap_cast_bounded(raw_inner, depth, budget);
     if (!opts_.elide_redundant_casts || !inner) return inner;
-    while (inner && inner->kind == CEXPR_CAST && inner->lhs && depth < kMaxPrintDepth) {
-      if (!can_collapse_intermediate_cast(outer_ty, inner->type, inner->lhs, depth)) break;
-      inner = unwrap_cast(inner->lhs, depth + 1u);
+    while (inner && inner->kind == CEXPR_CAST && inner->lhs && depth < kMaxPrintDepth && budget > 0u) {
+      if (!can_collapse_intermediate_cast_bounded(outer_ty, inner->type, inner->lhs, depth, budget)) break;
+      inner = unwrap_cast_bounded(inner->lhs, depth + 1u, budget);
       ++depth;
     }
     return inner;
   }
 
+  const CExpr* collapse_cast_operand(const CType& outer_ty, const CExpr* raw_inner, uint32_t depth) const {
+    uint32_t budget = kCastSimplifyBudget;
+    return collapse_cast_operand_bounded(outer_ty, raw_inner, depth, budget);
+  }
+
   // Unwrap redundant casts and identity/round-trip bitcasts when minimal cast elision is enabled.
-  const CExpr* unwrap_cast(const CExpr* e, uint32_t depth) const {
+  // Shares `budget` across the entire simplification call tree (PR #10060 HeyDeer review) so
+  // nested non-elidable CEXPR_BIT_CAST chains cannot trigger exponential Fibonacci re-walks.
+  const CExpr* unwrap_cast_bounded(const CExpr* e, uint32_t depth, uint32_t& budget) const {
     if (!opts_.elide_redundant_casts || !e) return e;
-    while (e && depth < kMaxPrintDepth) {
+    while (e && depth < kMaxPrintDepth && budget > 0u) {
+      --budget;
       if (e->kind == CEXPR_BIT_CAST && e->lhs) {
         const uint16_t out_w = bit_cast_scalar_width(e->type);
-        const CExpr* inner = unwrap_cast(e->lhs, depth + 1u);
-        if (inner && out_w != 0u) {
-          const CType inner_ct = exact_emitted_c_type(inner, depth + 1u);
-          if (inner_ct.is_known() && same_decl_type(e->type, inner_ct)) {
+        const CExpr* inner = unwrap_cast_bounded(e->lhs, depth + 1u, budget);
+        if (inner && out_w != 0u && budget > 0u) {
+          uint32_t type_budget = budget < 16u ? budget : 16u;
+          const uint32_t tb_before = type_budget;
+          const CType inner_ct = (inner->kind == CEXPR_BIT_CAST)
+                                     ? normalize_decl_type(inner->type)
+                                     : exact_emitted_c_type_bounded(inner, 0u, type_budget);
+          budget -= (tb_before - type_budget);
+          if (inner_ct.is_known() &&
+              bitcast_from_preserves_bits(inner_ct, e->lhs->type) &&
+              same_decl_type(e->type, inner_ct)) {
             e = inner;
             ++depth;
             continue;
           }
-          // Round-trip identity bitcast: bit_cast<T>(bit_cast<U>(x)) == x when T == typeof(x)
-          // and sizeof(T) == sizeof(U) (e.g. u32 -> float -> u32).
-          if (inner->kind == CEXPR_BIT_CAST && inner->lhs &&
-              bit_cast_scalar_width(inner->type) == out_w) {
-            const CExpr* src = unwrap_cast(inner->lhs, depth + 2u);
-            if (src) {
-              const CType src_ct = exact_emitted_c_type(src, depth + 2u);
-              if (src_ct.is_known() && same_decl_type(e->type, src_ct)) {
+          // Round-trip identity bitcast: bit_cast<T>(bit_cast<U>(x)) == x when T == typeof(x),
+          // sizeof(T) == sizeof(U), and both union `.from` initializers preserve bits.
+          if (inner->kind == CEXPR_BIT_CAST && inner->lhs && budget > 0u &&
+              bit_cast_scalar_width(inner->type) == out_w &&
+              bitcast_from_preserves_bits(inner->type, e->lhs->type)) {
+            const CExpr* src = unwrap_cast_bounded(inner->lhs, depth + 2u, budget);
+            if (src && budget > 0u) {
+              uint32_t src_tb = budget < 16u ? budget : 16u;
+              const uint32_t src_tb_before = src_tb;
+              const CType src_ct = (src->kind == CEXPR_BIT_CAST)
+                                       ? normalize_decl_type(src->type)
+                                       : exact_emitted_c_type_bounded(src, 0u, src_tb);
+              budget -= (src_tb_before - src_tb);
+              if (src_ct.is_known() &&
+                  bitcast_from_preserves_bits(src_ct, inner->lhs->type) &&
+                  same_decl_type(e->type, src_ct)) {
                 e = src;
                 depth += 2u;
                 continue;
@@ -2630,8 +2809,8 @@ class CPrinter {
         // Even for kCExprFlagKeepCast, elide when the collapsed inner expression
         // already has the exact same C11 printed type (e.g. `(void*)v` where v is `void*`,
         // or `(uint64_t)(void*)((uint64_t)p + 8)` -> `(uint64_t)p + 8`).
-        const CExpr* collapsed = collapse_cast_operand(e->type, e->lhs, depth + 1u);
-        if (collapsed && collapsed != e && e->type.is_known()) {
+        const CExpr* collapsed = collapse_cast_operand_bounded(e->type, e->lhs, depth + 1u, budget);
+        if (collapsed && collapsed != e && e->type.is_known() && budget > 0u) {
           if (collapsed->kind == CEXPR_CONST_INT) {
             if (const_int_matches_cast_type(collapsed, e->type)) {
               e = collapsed;
@@ -2639,7 +2818,10 @@ class CPrinter {
               continue;
             }
           } else {
-            const CType exact_ct = exact_emitted_c_type(collapsed, depth + 1u);
+            uint32_t type_budget = budget < 16u ? budget : 16u;
+            const uint32_t tb_before = type_budget;
+            const CType exact_ct = exact_emitted_c_type_bounded(collapsed, 0u, type_budget);
+            budget -= (tb_before - type_budget);
             if (exact_ct.is_known() && same_decl_type(e->type, exact_ct)) {
               uint16_t bits = 0u;
               const bool safe_kind =
@@ -2679,9 +2861,9 @@ class CPrinter {
       }
       // If collapsing intermediate casts exposes an inner expression whose exact
       // C type matches e->type, elide the now-redundant cast chain.
-      if (e->lhs->kind == CEXPR_CAST && e->type.is_known()) {
-        const CExpr* collapsed = collapse_cast_operand(e->type, e->lhs, depth + 1u);
-        if (collapsed && collapsed != e->lhs) {
+      if (e->lhs->kind == CEXPR_CAST && e->type.is_known() && budget > 0u) {
+        const CExpr* collapsed = collapse_cast_operand_bounded(e->type, e->lhs, depth + 1u, budget);
+        if (collapsed && collapsed != e->lhs && budget > 0u) {
           if (collapsed->kind == CEXPR_CONST_INT) {
             if (const_int_matches_cast_type(collapsed, e->type)) {
               e = collapsed;
@@ -2689,7 +2871,10 @@ class CPrinter {
               continue;
             }
           } else {
-            const CType exact_ct = exact_emitted_c_type(collapsed, depth + 1u);
+            uint32_t type_budget = budget < 16u ? budget : 16u;
+            const uint32_t tb_before = type_budget;
+            const CType exact_ct = exact_emitted_c_type_bounded(collapsed, 0u, type_budget);
+            budget -= (tb_before - type_budget);
             if (exact_ct.is_known() && same_decl_type(e->type, exact_ct)) {
               e = collapsed;
               ++depth;
@@ -2701,6 +2886,11 @@ class CPrinter {
       break;
     }
     return e;
+  }
+
+  const CExpr* unwrap_cast(const CExpr* e, uint32_t depth) const {
+    uint32_t budget = kCastSimplifyBudget;
+    return unwrap_cast_bounded(e, depth, budget);
   }
 
   // Preserve explicit pointer casts on CEXPR_INDEX / CEXPR_FIELD bases unless
@@ -2880,14 +3070,24 @@ class CPrinter {
 
       case CEXPR_BIT_CAST: {
         // C union representation conversion evaluates the source exactly once.
-        const CExpr* src = unwrap_cast(e->lhs, depth + 1u);
+        uint32_t budget = kCastSimplifyBudget;
+        const CExpr* src = unwrap_cast_bounded(e->lhs, depth + 1u, budget);
         CType from_ty = e->lhs->type;
-        if (opts_.elide_redundant_casts && src && src->kind == CEXPR_BIT_CAST && src->lhs) {
+        if (opts_.elide_redundant_casts && src && src->kind == CEXPR_BIT_CAST && src->lhs && budget > 0u) {
           const uint16_t out_w = bit_cast_scalar_width(e->type);
-          if (out_w != 0u && bit_cast_scalar_width(src->type) == out_w) {
-            const CExpr* inner = unwrap_cast(src->lhs, depth + 2u);
-            const CType inner_ty = inner ? exact_emitted_c_type(inner, depth + 2u) : CType::unknown();
-            if (inner && inner_ty.is_known() && bit_cast_scalar_width(inner_ty) == out_w) {
+          if (out_w != 0u && bit_cast_scalar_width(src->type) == out_w &&
+              bitcast_from_preserves_bits(src->type, e->lhs->type)) {
+            const CExpr* inner = unwrap_cast_bounded(src->lhs, depth + 2u, budget);
+            uint32_t type_budget = budget < 16u ? budget : 16u;
+            const CType inner_ty =
+                (inner && type_budget > 0u)
+                    ? ((inner->kind == CEXPR_BIT_CAST)
+                           ? normalize_decl_type(inner->type)
+                           : exact_emitted_c_type_bounded(inner, 0u, type_budget))
+                    : CType::unknown();
+            if (inner && inner_ty.is_known() &&
+                bit_cast_scalar_width(inner_ty) == out_w &&
+                bitcast_from_preserves_bits(inner_ty, src->lhs->type)) {
               src = inner;
               from_ty = inner_ty;
             }
@@ -3353,6 +3553,7 @@ class CPrinter {
   const CallExternSet* call_decls_ = nullptr;
   const CExpr* suppress_call_site_cast_expr_ = nullptr;
   const CFuncAst* cur_func_ = nullptr;
+  const VarDeclIndex* var_decl_index_ = nullptr;
   bool truncated_ = false;
 };
 

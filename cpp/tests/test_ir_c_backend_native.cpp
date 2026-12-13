@@ -3436,10 +3436,73 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
             std::string(created_dir) + "/reg.c",
             std::string(created_dir) + "/reg.bin"};
 
+    // PR #10060 HeyDeer Finding #2: float-typed GP register passed through
+    // ASR(SHL(x, 24), 24) -> OP_SEXT(x, 8) must sign-extend raw GP bits
+    // (1.0f = 0x3f800000 -> low byte 0x00 -> 0, NOT numeric (int8_t)1.0f == 1).
+    std::string c_fp_sext;
+    {
+      hex::Arena oa, sa, ta;
+      static uint8_t ty_mem[64 * 1024];
+      oa.init_fixed(out_mem, sizeof(out_mem));
+      sa.init_fixed(scr_mem, sizeof(scr_mem));
+      ta.init_fixed(ty_mem, sizeof(ty_mem));
+
+      IrInst insts[6]{};
+      insts[0].block = 0u; insts[0].op = OP_PARAM; insts[0].width = 32u;
+      insts[0].reg_class = REG_CLASS_GP; insts[0].slot = 0u; insts[0].pc = 0x5000ULL;
+      insts[1].block = 0u; insts[1].op = OP_CONST; insts[1].width = 32u;
+      insts[1].reg_class = REG_CLASS_GP; insts[1].imm = 24ULL; insts[1].pc = 0x5004ULL;
+      insts[2].block = 0u; insts[2].op = OP_SHL; insts[2].width = 32u;
+      insts[2].reg_class = REG_CLASS_GP; insts[2].src0 = 0u; insts[2].src1 = 1u; insts[2].pc = 0x5008ULL;
+      insts[3].block = 0u; insts[3].op = OP_CONST; insts[3].width = 32u;
+      insts[3].reg_class = REG_CLASS_GP; insts[3].imm = 24ULL; insts[3].pc = 0x500cULL;
+      insts[4].block = 0u; insts[4].op = OP_ASR; insts[4].width = 32u;
+      insts[4].reg_class = REG_CLASS_GP; insts[4].src0 = 2u; insts[4].src1 = 3u; insts[4].pc = 0x5010ULL;
+
+      uint32_t inst_count = 5u;
+      BlockTerm terms[1]{};
+      terms[0].op = TERM_RET;
+      terms[0].val = 4u;
+      terms[0].pc = 0x5014ULL;
+
+      IrTypeMap tmap{};
+      tmap.value_count = 5u;
+      tmap.types = ta.alloc<IrType>(5u);
+      tmap.sources = ta.alloc<TypeSource>(5u);
+      for (uint32_t i = 0u; i < 5u; ++i) {
+        tmap.types[i] = IrType::unknown();
+        tmap.sources[i] = TypeSource::NONE;
+      }
+      tmap.types[0] = IrType::float32();  // GP param x0 typed as float (e.g. from user struct field)
+      tmap.sources[0] = TypeSource::INFERRED;
+
+      const uint64_t baddrs[1] = {0x5000ULL};
+      IrCBackendInput in{};
+      in.insts = insts;
+      in.io_inst_count = &inst_count;
+      in.inst_cap = 6u;
+      in.block_terms = terms;
+      in.block_count = 1u;
+      in.entry_block = 0u;
+      in.block_addrs = baddrs;
+      in.types = &tmap;
+
+      IrCBackendConfig cfg{};
+      cfg.ret_type = CType::u(32u);
+      cfg.printer.emit_function_header = true;
+      cfg.printer.elide_redundant_casts = true;
+      cfg.naming.default_func_name = "sext_fp_raw_bits";
+      cfg.naming.default_func_name_len = 16u;
+      const IrCBackendResult r = run_ir_c_backend(oa, sa, in, cfg);
+      CHECK(r.ok && r.printed.ok && r.printed.text != nullptr);
+      c_fp_sext.assign(r.printed.text, r.printed.text_len);
+      CHECK(c_fp_sext.find("union { float from; uint32_t to; }") != std::string::npos);
+    }
+
     std::FILE* fp = std::fopen(guard.c_file.c_str(), "w");
     if (!fp) { guard.cleanup(); CHECK(false); }
     std::fprintf(fp,
-                 "#include <stdint.h>\n#include <stdio.h>\n%s\n%s\n%s\n"
+                 "#include <stdint.h>\n#include <stdio.h>\n%s\n%s\n%s\n%s\n"
                  "int main(void) {\n"
                  "  if ((uint32_t)csel_w_neg_lsr(0) != 15u) return 1;\n"
                  "  if ((uint32_t)csel_w_neg_lsr(1) != 15u) return 2;\n"
@@ -3448,9 +3511,12 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
                  "  if ((uint64_t)csel_x_wconst_add64(42) != 0x100000000ULL) return 5;\n"
                  "  if ((int64_t)neg_off_and_sext(0ULL) != -16LL) return 6;\n"
                  "  if ((int64_t)neg_off_and_sext(0x100000010ULL) != 0LL) return 7;\n"
+                 "  if ((uint32_t)sext_fp_raw_bits(1.0f) != 0u) return 8;\n"
+                 "  union { uint32_t u; float f; } u_neg = { 0x3f8000ffu };\n"
+                 "  if ((uint32_t)sext_fp_raw_bits(u_neg.f) != 0xffffffffu) return 9;\n"
                  "  return 0;\n"
                  "}\n",
-                 c_sext.c_str(), c1.c_str(), c2.c_str());
+                 c_sext.c_str(), c1.c_str(), c2.c_str(), c_fp_sext.c_str());
     const int close_rc = std::fclose(fp);
     if (close_rc != 0) { guard.cleanup(); CHECK(false); }
     const int cc_rc = run_argv({cc_bin, "-x", "c", "-std=gnu11", "-O1",
