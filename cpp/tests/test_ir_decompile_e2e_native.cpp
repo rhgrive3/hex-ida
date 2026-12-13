@@ -326,6 +326,74 @@ static void test_pr2_review_regressions() {
   assert(run_rc == 0);
 }
 
+// PR #10061 review regressions (HeyDeer 4905572451, 4905572457,
+// 4905572464, 4905572467). Each input is the minimal ARM64 sequence from the
+// finding; every assertion fails on 6a49bc60, the head the review was run on.
+static std::string decompile_pr10061_case(const uint32_t* words, uint32_t n, uint64_t base,
+                                          const char* name,
+                                          const hex::decompiler::UserDecompileContext* uctx) {
+  hex::Arena out, scr;
+  out.init_fixed(g_e2e_out1, sizeof(g_e2e_out1));
+  scr.init_fixed(g_e2e_scr1, sizeof(g_e2e_scr1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = n;
+  in.base_addr = base;
+  in.name = name;
+  in.abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+  in.user_ctx = uctx;
+  IrV2Result r{};
+  const HexStatus st = decompile_arm64_ir_v2(out, scr, in, &r);
+  assert(st == HEX_OK);
+  assert(r.text != nullptr && r.text_len > 0u);
+  return std::string(r.text, r.text_len);
+}
+
+static void test_pr10061_review_regressions() {
+  // 4905572451: `ldr x1,[x0]; ldr x0,[x1,#8]` with a1 typed `void**` loaded
+  // the slot as `*(uint64_t**)a1`, reading a `void*` object through an
+  // incompatible lvalue. The slot must be read as `void*` and converted.
+  {
+    const uint32_t w[] = {0xF9400001u, 0xF9400420u, 0xD65F03C0u};
+    const std::string t = decompile_pr10061_case(w, 3u, 0x4000ULL, "pr10061_vpp_load", nullptr);
+    assert(t.find("void** a1") != std::string::npos);
+    assert(t.find("(uint64_t**)a1") == std::string::npos);
+    assert(t.find("(uint64_t*)*a1") != std::string::npos);
+  }
+  // 4905572457: a user-declared `long*` / `long long*` parameter was renamed
+  // to `int64_t*`, which is a different C type on LP64 Darwin and Linux.
+  {
+    const uint32_t w[] = {0xF9400000u, 0xD65F03C0u};
+    const char* const spellings[] = {"long long*", "long*", "unsigned long long*", "unsigned long*"};
+    for (const char* ty : spellings) {
+      hex::decompiler::UserDecompileContext u{};
+      u.reset();
+      const HexStatus ust = u.add_var_type("a1", 2u, ty, static_cast<uint32_t>(std::strlen(ty)));
+      assert(ust == HEX_OK);
+      const std::string t = decompile_pr10061_case(w, 2u, 0x4400ULL, "pr10061_long_ptr", &u);
+      const std::string want = std::string("(") + ty + " a1)";
+      assert(t.find(want) != std::string::npos);
+    }
+  }
+  // 4905572464: `ldr w1,[x0]; st1 {v0.b}[0],[x0]` stores one byte through
+  // a1, so the 4-byte load alone must not make a1 `uint32_t*`.
+  {
+    const uint32_t w[] = {0xB9400001u, 0x0D000000u, 0x2A0103E0u, 0xD65F03C0u};
+    const std::string t = decompile_pr10061_case(w, 4u, 0x4200ULL, "pr10061_neon_lane", nullptr);
+    assert(t.find("uint32_t* a1") == std::string::npos);
+    assert(t.find("__hex_neon_st_lane") != std::string::npos);
+  }
+  // 4905572467: `ldr x3,[x1]; add x2,x1,#8; str x2,[x0]` stores a field
+  // address (STRUCT_OFFSET) through a1, so a1 points to pointers.
+  {
+    const uint32_t w[] = {0xF9400023u, 0x91002022u, 0xF9000002u, 0xAA0303E0u, 0xD65F03C0u};
+    const std::string t = decompile_pr10061_case(w, 5u, 0x4300ULL, "pr10061_field_addr_store", nullptr);
+    assert(t.find("void** a1") != std::string::npos);
+    assert(t.find("uint64_t* a1") == std::string::npos);
+  }
+  std::printf("  [PASS] PR #10061 review regressions (void** slot load, long spellings, NEON lane, field address store)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -405,5 +473,6 @@ int main() {
       fail_types, fail_structure, fail_print, fail_budget, fail_oom);
   verify_stack_promotion_and_typed_deref();
   test_pr2_review_regressions();
+  test_pr10061_review_regressions();
   return 0;
 }

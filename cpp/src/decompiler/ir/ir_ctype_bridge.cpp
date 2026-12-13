@@ -71,12 +71,20 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
           base = CType::i(32u);
         } else if (sv == hex::StringView("uint32_t", 8u) || sv == hex::StringView("unsigned int", 12u)) {
           base = CType::u(32u);
-        } else if (sv == hex::StringView("int64_t", 7u) || sv == hex::StringView("long", 4u) ||
-                   sv == hex::StringView("long long", 9u)) {
+        } else if (sv == hex::StringView("int64_t", 7u)) {
           base = CType::i(64u);
-        } else if (sv == hex::StringView("uint64_t", 8u) || sv == hex::StringView("unsigned long", 13u) ||
-                   sv == hex::StringView("unsigned long long", 18u)) {
+        } else if (sv == hex::StringView("uint64_t", 8u)) {
           base = CType::u(64u);
+        } else if (sv == hex::StringView("long", 4u) || sv == hex::StringView("long long", 9u) ||
+                   sv == hex::StringView("unsigned long", 13u) ||
+                   sv == hex::StringView("unsigned long long", 18u)) {
+          // PR #10061 review 4905572457: int64_t is `long` on LP64 Linux but
+          // `long long` on Darwin, so neither spelling is compatible with
+          // int64_t on every target: `long long* a1` printed as `int64_t* a1`
+          // conflicts with the original prototype. Keep the spelling and
+          // record the 64-bit width for access checks.
+          const hex::StringView cloned = builder.clone_str(sv);
+          if (!cloned.empty()) base = CType::custom(cloned, 64u);
         } else if (sv == hex::StringView("float", 5u)) {
           base = CType::f(32u);
         } else if (sv == hex::StringView("double", 6u)) {

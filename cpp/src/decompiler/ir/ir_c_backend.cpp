@@ -2833,6 +2833,31 @@ struct LoweringCtx {
             if (slot->type.kind == CTYPE_INT) bits = required_cast(CType::u(64u), bits, pc, blk);
             return required_cast(*ptr_override, bits, pc, blk);
           }
+          // PR #10061 review 4905572451: when the base is declared as a
+          // pointer to a different pointer type (`void** a1` while the loaded
+          // value is inferred as `uint64_t*`), `*(uint64_t**)a1` reads a
+          // `void*` object through an incompatible lvalue. Read the slot with
+          // its declared element type and convert the loaded value instead:
+          // `(uint64_t*)*a1` / `(uint64_t*)a1[k]`.
+          uint32_t base_v = ins.src0;
+          if (ptr_accesses && idx < inst_count) {
+            const PtrAccessInfo& pa = ptr_accesses->get(idx);
+            if ((pa.kind == PTR_EXPR_STRUCT_FIELD || pa.kind == PTR_EXPR_ARRAY_INDEX) &&
+                pa.base_val != kNoVal) {
+              base_v = pa.base_val;
+            }
+          }
+          const CType base_ct =
+              resolve_inst_ctype(*builder, insts, inst_count, base_v, types, call_abi, false);
+          if (base_ct.ptr_depth >= 2u) {
+            CType slot_ty = base_ct;
+            --slot_ty.ptr_depth;
+            if (!slot_ty.equals(eff_ty)) {
+              CExpr* slot_val = build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk,
+                                                 depth + 1u, &slot_ty);
+              return required_cast(eff_ty, slot_val, pc, blk);
+            }
+          }
         }
         return build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk, depth + 1u, ptr_override);
       }

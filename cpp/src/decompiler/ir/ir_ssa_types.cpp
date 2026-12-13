@@ -2245,6 +2245,23 @@ HexStatus propagate_ssa_types(
           if (ctx.valid_val(ins.src0)) web_inelig[uf_find(ins.src0)] = 1u;
           continue;
         }
+        // NEON structure/lane loads and stores (LD1R, LD1/ST1 lane, structure
+        // register stores, whole-register 0xFD/0xFE) carry their address in
+        // src0 but do not say whether the lane is an integer or a float.
+        // PR #10061 review 4905572464: `ldr w1,[x0]; st1 {v0.b}[0],[x0]`
+        // was typed `uint32_t* a1` because these accesses were skipped, so
+        // a web touched by one is left untyped instead of guessed.
+        if (ins.op == OP_NEON_INTRINSIC &&
+            (ins.subop == 0xFDu || ins.subop == 0xFEu ||
+             ins.subop == IR_NEON_LD1R || ins.subop == IR_NEON_LD_LANE ||
+             ins.subop == IR_NEON_LD_STRUCT_LANE || ins.subop == IR_NEON_ST_LANE ||
+             ins.subop == IR_NEON_ST_STRUCT_REG)) {
+          uint32_t base = kNoVal;
+          int64_t off = 0;
+          ctx.decompose_addr(ins.src0, &base, &off);
+          if (ctx.valid_val(base)) web_inelig[uf_find(base)] = 1u;
+          continue;
+        }
         if (ins.op != OP_MEM_LOAD && ins.op != OP_LOAD && ins.op != OP_MEM_STORE) continue;
         uint32_t base = kNoVal;
         int64_t off = 0;
@@ -2277,7 +2294,10 @@ HexStatus propagate_ssa_types(
         } else if (bytes == 8u) {
           const uint32_t val_id = (ins.op == OP_MEM_STORE) ? ins.src1 : i;
           const IrType& vt = ctx.valid_val(val_id) ? ctx.type_at(val_id) : IrType::unknown();
-          if (vt.kind == TypeKind::PTR) {
+          // PR #10061 review 4905572467: a STRUCT_OFFSET value is an
+          // address (`a2 + 8`), so storing it through the web makes the
+          // element a pointer (`void**`), not `uint64_t`.
+          if (is_pointer_like(vt)) {
             ek = EK_VOID_PTR;
           } else {
             ek = is_s ? EK_I64 : EK_U64;
