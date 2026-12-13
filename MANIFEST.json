@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-13T05:55:26.000Z",
-  "baseCommit": "9fab60d8fb2f",
+  "generatedAt": "2026-12-13T17:45:51.000Z",
+  "baseCommit": "13a5c50268ec",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "6e2bb1c5db6adfa4a94ec4e516777670dff02b4f76ada659195c3bfcfa05b56b",
+    "sourceFingerprint": "7230f86f0bcd4c6ef930d05978105c240762febdd34574b16ab7bde3c41f77f6",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "ddf6a79d4626d3d9746ae762ca3acce7530e0e01",
-      "js/core/hex-engine-wasm.js": "095472261414a0e36f5152d73415a8c599a7f386",
-      "userscript/hex.user.template.js": "9e7e33f796c5c5fe0061d57191a09bc2ff0fc24b",
-      "userscript/release-version.json": "de847f7106ee96f6c5e61876ed772d9bbb53c5ab"
+      "wasm/hex_engine.wasm": "b4e7b580eb4e53e8e57446ccea5397bf38b1568f",
+      "js/core/hex-engine-wasm.js": "26c285f8f56f520d8bce388b85cb3cc32915bc88",
+      "userscript/hex.user.template.js": "d62f58ff22e06eadd9783d6957ab186e559418a3",
+      "userscript/release-version.json": "f127d6a02d6dc34647c62857eba257288f011208"
     }
   },
   "summary": {
     "totalFiles": 1211,
-    "totalLines": 581763,
+    "totalLines": 581770,
     "totalFunctions": 15545,
     "totalClasses": 319,
     "totalConstants": 7382,
@@ -234,7 +234,7 @@
       },
       "targets": {
         "files": 103,
-        "lines": 38138,
+        "lines": 38145,
         "functions": 1459,
         "classes": 5
       },
@@ -47129,7 +47129,7 @@
       "path": "js/targets/abi/darwin-arm64.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 1101,
+      "lines": 1108,
       "dependencies": [
         "js/targets/abi/aapcs64.js",
         "js/targets/abi/aggregate-layout.js",
