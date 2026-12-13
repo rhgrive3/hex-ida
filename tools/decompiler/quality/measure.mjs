@@ -1605,7 +1605,13 @@ function isValidSourceCfgAudit(audit, reference, current, baseline, expectedRefe
       reference.corpusSha256 !== audit.corpusSha256) return false;
   if (typeof audit.referenceSourceSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(audit.referenceSourceSha256)) return false;
   if (reference.referenceSourceSha256 !== audit.referenceSourceSha256) return false;
-  if (expectedReferenceSourceSha256 && audit.referenceSourceSha256 !== expectedReferenceSourceSha256) return false;
+  // Guard (PR #10024 HeyDeer PRRT_kwDOTzQT387DctQ_, regression
+  // tests/validation/wo1-q-corpus-and-measure.test.mjs): fail closed when the
+  // local reference-cfg-structurer.cpp SHA-256 is unavailable instead of
+  // skipping provenance verification.
+  if (typeof expectedReferenceSourceSha256 !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(expectedReferenceSourceSha256) ||
+      audit.referenceSourceSha256 !== expectedReferenceSourceSha256) return false;
   if (!audit.functions || typeof audit.functions !== 'object') return false;
   if (!reference.functions || typeof reference.functions !== 'object') return false;
   return true;
@@ -1686,11 +1692,12 @@ export function verifyTotalBytesDeduplication(current, baseline, {
     const refEntry = auditEntry && Object.hasOwn(sourceCfgReference.functions, id)
       ? sourceCfgReference.functions[id]
       : null;
-    // PR #10024 / HeyDeer PRRT_kwDOTzQT387DaS22 / Kilo PRRT_kwDOTzQT387DaYHg:
-    // the pre-structuring CFG reference is built from baseline.commitSha
-    // (HEAD-independent) and every per-function referenceSha256 is bound to
-    // the recomputed SHA-256 of sourceCfgReference.functions[id].text.
-    const refTextSha256 = (refEntry && refEntry.status === 0 && typeof refEntry.text === 'string')
+    // PR #10024 / HeyDeer PRRT_kwDOTzQT387DaS22 / Kilo PRRT_kwDOTzQT387DaYHg /
+    // HeyDeer PRRT_kwDOTzQT387DctRB: the pre-structuring CFG reference is built
+    // from baseline.commitSha (HEAD-independent), every per-function entry must
+    // pass clang syntax validation (clang.ok === true), and referenceSha256 is
+    // bound to the recomputed SHA-256 of sourceCfgReference.functions[id].text.
+    const refTextSha256 = (refEntry && refEntry.status === 0 && refEntry.clang?.ok === true && typeof refEntry.text === 'string')
       ? crypto.createHash('sha256').update(refEntry.text).digest('hex')
       : null;
     const provenBySourceCfg = Boolean(

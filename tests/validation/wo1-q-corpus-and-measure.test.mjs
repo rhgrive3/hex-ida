@@ -1313,6 +1313,22 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
     sourceCfgReference: { ...validReference, functions: { 0: { ...validReference.functions[0], text: refText + '\n// tampered' } } },
   }).verified, false);
 
+  // HeyDeer PRRT_kwDOTzQT387DctQ_ & PRRT_kwDOTzQT387DctRB:
+  // Missing local reference-cfg-structurer.cpp SHA-256 or reference clang.ok !== true MUST fail closed.
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: validAudit,
+    sourceCfgReference: validReference,
+    expectedReferenceSourceSha256: null,
+  }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: validAudit,
+    sourceCfgReference: { ...validReference, functions: { 0: { ...validReference.functions[0], clang: { ok: false } } } },
+  }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: validAudit,
+    sourceCfgReference: { ...validReference, functions: { 0: { ...validReference.functions[0], clang: undefined } } },
+  }).verified, false);
+
   // HeyDeer PRRT_kwDOTzQT387DaS22: reference built from HEAD (instead of baseline) MUST fail closed.
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
     sourceCfgAudit: { ...validAudit, referenceCommitSha: '2'.repeat(40) },
