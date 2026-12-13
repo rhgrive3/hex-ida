@@ -63,4 +63,9 @@ def audit(p):
  print(json.dumps(result['summary'],sort_keys=True))
  print('Baseline boundary diagnostic (not admission): '+json.dumps(dict(collections.Counter(x['baselineBoundaryDiagnostic'][0] for x in res.values() if 'baselineBoundaryDiagnostic' in x)),sort_keys=True))
  return all(x['current'][0]=='proved' for x in res.values())
-if __name__=='__main__':sys.exit(0 if audit(sys.argv[1]) else 1)
+if __name__=='__main__':
+ args=sys.argv[1:]
+ write_only='--write-audit-only' in args
+ paths=[a for a in args if a!='--write-audit-only']
+ ok=audit(paths[0])
+ sys.exit(0 if (write_only or ok) else 1)

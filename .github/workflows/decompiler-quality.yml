@@ -277,7 +277,7 @@ jobs:
             "${COMPARE_ARGS[@]}" "${EVIDENCE_ARGS[@]}"
           measure_rc=$?
           set -e
-          if [ "$measure_rc" -ne 0 ] && [ "$EVENT_NAME" = "pull_request" ] && [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ] && [ -f "$HEAD_REPORT" ] && [ -f reports/wo1-quality/function-output.json ] && [ -f reports/wo1-quality/baseline/function-output.json ]; then
+          if [ "$measure_rc" -ne 0 ] && [ "$EVENT_NAME" != "workflow_dispatch" ] && [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ] && [ -f "$HEAD_REPORT" ] && [ -f reports/wo1-quality/function-output.json ] && [ -f reports/wo1-quality/baseline/function-output.json ]; then
             if node --input-type=module -e '
               import fs from "node:fs";
               const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -291,7 +291,7 @@ jobs:
               trap 'git worktree remove --force "$REF_DIR" 2>/dev/null || true' EXIT
               "${toolchain[@]}" node tools/decompiler/quality/audit-source-cfg.mjs "$REF_DIR" reports/wo1-quality tools/decompiler/corpus/corpus-v1.json
               git worktree remove --force "$REF_DIR" 2>/dev/null || true
-              python3 tools/decompiler/quality/compare-source-cfg.py reports/wo1-quality
+              python3 tools/decompiler/quality/compare-source-cfg.py --write-audit-only reports/wo1-quality
               node tools/decompiler/quality/measure.mjs \
                 --recompare "$HEAD_REPORT" \
                 --compare reports/wo1-quality/baseline/decompiler-quality-report.json \
@@ -371,5 +371,16 @@ jobs:
             reports/wo1-quality/baseline/decompiler-quality-report.json
             reports/wo1-quality/baseline/function-output.json
             tools/decompiler/corpus/corpus-v1.sha256.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload verified source-CFG proof artifact
+        if: ${{ success() && hashFiles('reports/wo1-quality/source-cfg-audit.json', 'reports/wo1-quality/source-cfg-reference.json') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: decompiler-quality-source-cfg-proof
+          path: |
+            reports/wo1-quality/source-cfg-audit.json
+            reports/wo1-quality/source-cfg-reference.json
           if-no-files-found: error
           retention-days: 90

@@ -1278,6 +1278,28 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
   const ok = verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: validAudit });
   assert.equal(ok.verified, true);
   assert.equal(ok.sourceCfgProvedCount, 1);
+  assert.match(ok.sourceCfgAuditSha256, /^[0-9a-f]{64}$/);
+  assert.equal(ok.referenceSourceSha256, 'b'.repeat(64));
+
+  // Devin #1: baseline mismatch with reference MUST fail closed unless strictly classified as reference-boundary-only.
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: {
+      ...validAudit,
+      functions: { 0: { ...validAudit.functions[0], baseline: ['mismatch', { reason: 'inverted-cond' }] } },
+    },
+  }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: {
+      ...validAudit,
+      functions: {
+        0: {
+          ...validAudit.functions[0],
+          baseline: ['mismatch', {}],
+          baselineBoundaryDiagnostic: ['reference-boundary-only', { pairedStates: 10, boundaryStates: 1 }],
+        },
+      },
+    },
+  }).verified, true);
 
   // Negative controls: any provenance tamper, non-proved verdict, or dropped statement MUST fail closed.
   assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, head: '9'.repeat(40) } }).verified, false);

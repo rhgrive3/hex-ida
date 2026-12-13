@@ -1659,10 +1659,23 @@ export function verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudi
     const auditEntry = auditValid && Object.hasOwn(sourceCfgAudit.functions, id)
       ? sourceCfgAudit.functions[id]
       : null;
+    // PR #10024 / Devin Finding #1: because the reference CFG is built from HEAD,
+    // current===reference alone cannot catch a pre-structuring regression shared
+    // by HEAD and reference. Require baseline===reference ('proved') or strictly
+    // baseline's known TERM_NONE region-boundary fallthrough ('reference-boundary-only').
+    const baselineMatchesReference = Boolean(
+      auditEntry
+      && Array.isArray(auditEntry.baseline)
+      && (auditEntry.baseline[0] === 'proved'
+          || (auditEntry.baseline[0] === 'mismatch'
+              && Array.isArray(auditEntry.baselineBoundaryDiagnostic)
+              && auditEntry.baselineBoundaryDiagnostic[0] === 'reference-boundary-only'))
+    );
     const provenBySourceCfg = Boolean(
       auditEntry
       && Array.isArray(auditEntry.current)
       && auditEntry.current[0] === 'proved'
+      && baselineMatchesReference
       && typeof auditEntry.currentSha256 === 'string' && auditEntry.currentSha256 === c.sha256
       && typeof auditEntry.baselineSha256 === 'string' && auditEntry.baselineSha256 === b.sha256
       && typeof auditEntry.referenceSha256 === 'string' && /^[0-9a-f]{64}$/.test(auditEntry.referenceSha256)
@@ -1709,6 +1722,13 @@ export function verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudi
     }
   }
 
+  const auditDigest = auditValid && sourceCfgProvedCount > 0
+    ? {
+        sourceCfgAuditSha256: crypto.createHash('sha256').update(JSON.stringify(sourceCfgAudit)).digest('hex'),
+        referenceSourceSha256: sourceCfgAudit.referenceSourceSha256,
+      }
+    : {};
+
   if (droppedFunctions.length > 0) {
     return {
       verified: false,
@@ -1716,6 +1736,7 @@ export function verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudi
       pairedCount,
       shrinkingFunctions,
       sourceCfgProvedCount,
+      ...auditDigest,
       droppedCount: droppedFunctions.length,
       droppedSample: droppedFunctions.slice(0, 10),
     };
@@ -1734,6 +1755,7 @@ export function verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudi
       pairedCount,
       shrinkingFunctions,
       sourceCfgProvedCount,
+      ...auditDigest,
     };
   }
   return {
@@ -1741,6 +1763,7 @@ export function verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudi
     pairedCount,
     shrinkingFunctions,
     sourceCfgProvedCount,
+    ...auditDigest,
     uniqueStatementBytesDelta: curUniqueBytes - baseUniqueBytes,
     uniqueStatementsDelta: curUniqueStmts - baseUniqueStmts,
     uniqueConditionsDelta: curUniqueConds - baseUniqueConds,
