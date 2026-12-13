@@ -209,7 +209,10 @@ test('quality CLI syntax oracle rejects non-Clang independently of generic CC', 
   assert.throws(()=>selectQualityClang({CC:'clang-18',HEX_QUALITY_CLANG:process.execPath}), /requires a Clang syntax oracle/);
   assert.throws(()=>selectQualityClang({HEX_QUALITY_CLANG:'/nonexistent/clang'}), /requires a Clang syntax oracle/);
   const yaml=fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml',import.meta.url),'utf8');
-  assert.equal((yaml.match(/HEX_QUALITY_CLANG: clang-18/g)||[]).length,2);
+  const diagnosticStart=yaml.indexOf('- name: Verify changed functions against independent pre-structuring CFG');
+  assert.ok(diagnosticStart>=0);
+  assert.equal((yaml.slice(0,diagnosticStart).match(/HEX_QUALITY_CLANG: clang-18/g)||[]).length,2);
+  assert.equal((yaml.slice(diagnosticStart).match(/HEX_QUALITY_CLANG: clang-18/g)||[]).length,1);
 });
 
 test('production image consumers use immutable proof selection and keep host fallback', () => {
@@ -607,4 +610,19 @@ test('fixture recovery retries interrupted bodies and idle transfers, not invali
       else {await run;assert.equal(calls,kind==='slow-progress'?1:2);assert.deepEqual(fs.readFileSync(path.join(targetDir,'probe')),bytes);assert.deepEqual(fs.readdirSync(targetDir),['probe']);}
     }
   } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('failed quality evidence is diagnostic-only and never a canonical receipt', () => {
+  const yaml = fs.readFileSync(new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url), 'utf8');
+  const start = yaml.indexOf('- name: Upload failed comparison diagnostics');
+  const end = yaml.indexOf('- name: Upload G-RECOMPILE quality report artifact');
+  assert.ok(start >= 0 && end > start);
+  const diagnostic = yaml.slice(start, end);
+  assert.match(diagnostic, /if:.*failure\(\).*github\.event_name == 'pull_request'/);
+  assert.match(diagnostic, /name: decompiler-quality-failure-diagnostics\s*\n/);
+  assert.doesNotMatch(diagnostic, /name: decompiler-quality-report\s*\n/);
+  assert.match(diagnostic, /reports\/wo1-quality\/baseline\/function-output\.json/);
+  assert.match(diagnostic, /reports\/wo1-quality\/function-output\.json/);
+  assert.doesNotMatch(diagnostic, /continue-on-error:/);
+  assert.match(yaml.slice(end), /if: success\(\)/);
 });
