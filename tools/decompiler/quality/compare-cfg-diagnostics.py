@@ -52,7 +52,7 @@ def integer(t,types):
    if tail[0]=='(' and re.fullmatch(INT,' '.join(tail[1:tail.index(')')])):return integer(tail,types)
  return False
 class Graph:
- def __init__(self):self.nodes=[('end',(),())];self.labels={};self.types=set()
+ def __init__(self,boundary=None):self.nodes=[('end',(),())];self.labels={};self.types=set();self.boundary=boundary
  def add(self,k,v=(),edges=()): self.nodes.append((k,v,edges));return len(self.nodes)-1
  def patch(self,i,k,v,e):self.nodes[i]=(k,v,e)
  def cond(self,t,y,n):
@@ -84,6 +84,10 @@ class Graph:
    elif k=='goto':n=self.add('goto',v[0])
    elif k=='label':
     if v[0] in self.labels:raise Unsupported('duplicate label')
+    # #10024: in boundary-diagnostic mode the reference exit label is a
+    # real node, so goto edges and fallthrough edges (already baked into
+    # predecessors by this reverse walk) both reach the boundary.
+    if v[0]==self.boundary:n=self.add('reference-boundary')
     self.labels[v[0]]=n
    elif k=='break':
     if br is None:raise Unsupported('break outside')
@@ -115,7 +119,7 @@ class Graph:
    else:i=e[0]
   return i
  def node(self,i):return ('diverge',(),()) if i<0 else self.nodes[i]
-def parse(s):
+def parse(s,boundary=None):
  if s.count('\n{\n')<1 or not s.rstrip().endswith('}'):raise Unsupported('body')
  prefix,body=s.rsplit('\n{\n',1);
  if re.search(r'\b(?:__LINE__|__COUNTER__|__FILE__|__builtin_LINE|__builtin_COLUMN|__builtin_FILE|asm|__asm__|__label__)\b',s):raise Unsupported('location-dependent expression')
@@ -126,7 +130,7 @@ def parse(s):
   names=[re.fullmatch(r'extern [\w *]+ (\w+)(?:\(\)|\[\]);',lines[i]) for i in ext]
   if not all(names) or len({m.group(1) for m in names})!=len(names):raise Unsupported('extern')
   lines[ext[0]:ext[-1]+1]=sorted(lines[i] for i in ext)
- prefix='\n'.join(lines);g=Graph();ls=[x.strip() for x in body.splitlines() if x.strip()];parts=[]
+ prefix='\n'.join(lines);g=Graph(boundary);ls=[x.strip() for x in body.splitlines() if x.strip()];parts=[]
  # Preserve exact function-scope declaration prefix, collect integer parameters.
  for m in re.finditer(r'\b('+INT+r')\s+(\w+)\s*(?=[,)])',lines[-1]):g.types.add(m.group(2))
  while ls and DECL.fullmatch(ls[0]):
@@ -208,6 +212,11 @@ def parse(s):
   return ('if',c,a,b)
  seq=block()
  if i!=len(flat):raise Unsupported('trailing body')
+ # #10024: the boundary must be the parser-normalized final top-level
+ # statement (any accepted spelling, blank lines ignored). A nested or
+ # non-final label is not a region exit and is refused.
+ if boundary is not None and any(x==('label',boundary) for x in walk(seq)) and (not seq or seq[-1]!=('label',boundary)):
+  raise Unsupported('reference exit label is not a final region boundary')
  entry=g.seq(seq,0)
  # Track only plain unsigned by-value parameters. Exclude a parameter if
  # its name occurs in a declaration or in any potentially writing/escaping
@@ -243,6 +252,12 @@ def stable_predicate(v,params):
   t=strip(t)
   return len(t)==1 and bool(re.fullmatch(r'(?:0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*',t[0]))
  return param(a) and literal(b) or param(b) and literal(a)
+def walk(seq):
+ for x in seq:
+  yield x
+  if x[0]=='if':yield from walk(x[2]);yield from walk(x[3])
+  elif x[0] in ('while','do'):yield from walk(x[2])
+  elif x[0]=='for':yield from walk(x[4])
 def resolve_known(g,i,facts):
  seen=set()
  while True:
@@ -273,17 +288,14 @@ def live_predicate_masks(g,entry,bits):
  return live
 def compare(a,b,*,diagnose_reference_boundary=False):
  try:
-  pa,da,g,x=parse(a);pb,db,h,y=parse(b)
+  pa,da,g,x=parse(a,'L_cfg_end' if diagnose_reference_boundary else None);pb,db,h,y=parse(b)
   if (pa,da)!=(pb,db):return 'prefix/declarations',None
   # Diagnostic-only: mark the independent reference's explicit region
   # exit, not every syntactic end. The reference emitter uses a unique
   # final L_cfg_end label solely for TERM_NONE. Its ordinary end, returns,
   # traps and cycles must still match exactly. #10024.
+  # parse() builds that node and refuses non-final placement.
   boundary_mismatches=0
-  if diagnose_reference_boundary and 'L_cfg_end' in g.labels:
-   if g.labels['L_cfg_end']!=0 or a.splitlines()[-2].strip()!='L_cfg_end: ;':
-    raise Unsupported('reference exit label is not a final region boundary')
-   g.labels['L_cfg_end']=g.add('reference-boundary')
   stable=g.stable_params & h.stable_params
   gc=collections.Counter(v for k,v,_ in g.nodes if k=='branch' and stable_predicate(v,stable))
   hc=collections.Counter(v for k,v,_ in h.nodes if k=='branch' and stable_predicate(v,stable))
@@ -395,6 +407,19 @@ def selftest():
  if compare(ref,bad,diagnose_reference_boundary=True)[0]!='mismatch':raise AssertionError('boundary must not hide earlier mutation')
  if compare(fn('return a;'),fn(''),diagnose_reference_boundary=True)[0]!='mismatch':raise AssertionError('premature end')
  if compare(fn(''),fn('return a;'),diagnose_reference_boundary=True)[0]!='mismatch':raise AssertionError('ordinary end is not a reference boundary')
+ # Review #10024: every accepted label spelling, plus blank lines, is final.
+ for spelling in ('L_cfg_end:','L_cfg_end:;','L_cfg_end: ;\n'):
+  variant=fn('if (a) {\n goto L_cfg_end;\n}\nb += 1;\nreturn b;\n'+spelling)
+  if compare(variant,old,diagnose_reference_boundary=True)[0]!='reference-boundary-only':raise AssertionError(('boundary spelling',spelling))
+ # A non-final or nested L_cfg_end is not a region exit.
+ for body in ('goto L_cfg_end;\nL_cfg_end: ;\nreturn b;','if (a) {\n L_cfg_end: ;\n}\nreturn b;'):
+  if compare(fn(body),fn('return b;'),diagnose_reference_boundary=True)[0]!='unsupported':raise AssertionError(('non-final boundary',body))
+ # A reference boundary paired with the baseline ordinary end is proved.
+ if compare(fn('if (a) {\n goto L_cfg_end;\n}\nb += 1;\nL_cfg_end: ;'),fn('if (a) {\n}\nelse {\n b += 1;\n}'),diagnose_reference_boundary=True)[0]!='proved':raise AssertionError('boundary plus end')
+ # Fallthrough into the final label reaches the boundary, not ordinary end.
+ fall=fn('if (a) {\n return a;\n}\nb += 1;\nL_cfg_end: ;')
+ if compare(fall,fn('if (a) {\n return a;\n}\nb += 1;\nreturn b;'),diagnose_reference_boundary=True)[0]!='reference-boundary-only':raise AssertionError('fallthrough boundary')
+ if compare(fall,fn('if (a) {\n return a;\n}\nb += 2;\nreturn b;'),diagnose_reference_boundary=True)[0]!='mismatch':raise AssertionError('fallthrough boundary mutation')
  print('CFG diagnostic self-tests passed')
 if __name__=='__main__':
  if len(sys.argv)==2 and sys.argv[1]=='--self-test':selftest()
