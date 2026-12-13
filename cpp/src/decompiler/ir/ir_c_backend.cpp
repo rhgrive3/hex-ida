@@ -579,7 +579,8 @@ struct LoweringCtx {
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
   uint32_t* undeclared_ref_count = nullptr;   // reference to a variable that has no declaration
-  uint32_t* unknown_arg_count = nullptr;      // call argument printed as "?"
+  uint32_t* unknown_arg_count = nullptr;
+  uint32_t* annotated_arg_count = nullptr;
   uint64_t self_addr = 0u;
   bool self_addr_known = false;
   CType self_ret_type{};
@@ -1463,9 +1464,12 @@ struct LoweringCtx {
     // #10016: STR X19,[SP,#8] before an opaque BL may be a padded
     // argument, even at a known SP. Keep the store AND annotate the call.
     // See test_pr_bbsvd_padded_saved_reg_stack_arg_and_control.
-    if (stack_unknown && !display_abi_gaps && unknown_arg_count) ++*unknown_arg_count;
+    if (stack_unknown && unknown_arg_count) ++*unknown_arg_count;
     CExpr* call = lower_call(idx, depth, site, stack_unknown);
-    if (call && stack_unknown) call->flags |= kCExprFlagUnknownStackArgs;
+    if (call && call->kind == CEXPR_CALL && stack_unknown) {
+      call->flags |= kCExprFlagUnknownStackArgs;
+      if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
+    }
     return call;
   }
 
@@ -1835,7 +1839,8 @@ struct LoweringCtx {
                 : has_later_gp ? hex::StringView("__unknown_gp", 12u)
                                : hex::StringView("__unknown_fp", 12u);
             arg_buf[argc++] = builder->make_var(label, hole_type, ins.pc, ins.block);
-            if (!display_abi_gaps && unknown_arg_count) ++*unknown_arg_count;
+            if (unknown_arg_count) ++*unknown_arg_count;
+            if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
             if (!counted_guessed && guessed_call_count) {
               ++(*guessed_call_count);
               counted_guessed = true;
@@ -6679,7 +6684,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
+  res.ambiguous_return = config.printer.ambiguous_return;
   lctx.display_abi_gaps = config.display_abi_gaps;
+  lctx.annotated_arg_count = &res.annotated_arg_count;
   lctx.unhandled_op_count = &res.unhandled_op_count;
   lctx.undeclared_ref_count = &res.undeclared_ref_count;
   lctx.unknown_arg_count = &res.unknown_arg_count;

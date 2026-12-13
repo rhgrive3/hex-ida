@@ -1474,7 +1474,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->failed_stage = IRV2_PRINT;
     return HEX_ERR_INTERNAL;
   }
-  const IrCValidateResult val = validate_ir_v2_c_output(res);
+  const IrCValidateResult val = validate_ir_v2_c_output(res, in.output_intent);
   out->validate = val;
   uint32_t loss = HEX_DECOMP_LOSS_NONE;
   if (fn.ret_abi_ambiguous) {

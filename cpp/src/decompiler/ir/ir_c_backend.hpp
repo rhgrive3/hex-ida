@@ -116,12 +116,16 @@ struct IrCBackendResult {
   uint32_t undeclared_ref_count = 0u;
   uint32_t unknown_arg_count = 0u;
   uint32_t unassigned_phi_count = 0u;
+  // A subset of unknown_arg_count. Marking a hole for Display must
+  // never erase it from the strict validator's evidence.
+  uint32_t annotated_arg_count = 0u;
+  bool ambiguous_return = false;
   uint32_t void_ret_value_drops = 0u;  // informational: dropped x0 of a void function
   uint32_t phi_copy_count = 0u;
   uint32_t phi_split_edges = 0u;
   uint32_t phi_temp_count = 0u;
   bool validate_failed() const {
-    return unhandled_op_count != 0u || undeclared_ref_count != 0u ||
+    return ambiguous_return || unhandled_op_count != 0u || undeclared_ref_count != 0u ||
            unknown_arg_count != 0u || unassigned_phi_count != 0u;
   }
   size_t arena_bytes_used = 0u;

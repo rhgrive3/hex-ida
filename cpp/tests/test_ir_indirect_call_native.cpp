@@ -357,7 +357,13 @@ static void test_unprototyped_wide128_and_fail_closed() {
       disp_cfg.display_abi_gaps = true;
       const IrCBackendResult res = run_ir_c_backend(arena, in, disp_cfg);
       CHECK(res.ok);
-      CHECK(res.unknown_arg_count == 0u);
+      CHECK(res.unknown_arg_count == 1u && res.annotated_arg_count == 1u);
+      CHECK(res.validate_failed());
+      CHECK(!validate_ir_v2_c_output(res).ok);
+      CHECK(validate_ir_v2_c_output(res, IrV2OutputIntent::Display).ok);
+      auto mixed = res;
+      ++mixed.unknown_arg_count;
+      CHECK(!validate_ir_v2_c_output(mixed, IrV2OutputIntent::Display).ok);
       CHECK(res.guessed_call_count > 0u);
       CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
       CHECK(std::strstr(res.printed.text, "?") == nullptr);

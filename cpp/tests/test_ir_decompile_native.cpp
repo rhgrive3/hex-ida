@@ -975,6 +975,7 @@ static void test_outgoing_stack_at_equal_or_distinct_sp_join() {
       require(res.guessed_call_count > 0u);
       require(str_contains(res.text, res.text_len, "sub_"));
       require(str_contains(res.text, res.text_len, "unresolved stack arguments"));
+      require(res.validate.unknown_arg_count == 1u && res.validate.annotated_arg_count == 1u);
       out.reset();
       scratch.reset();
       in.output_intent = IrV2OutputIntent::Recompile;
@@ -2231,6 +2232,7 @@ static void test_swift_passthrough_arg_with_other_bank_result() {
       CHECK(str_contains(res.text, res.text_len, "return "));
     } else {
       CHECK(str_contains(res.text, res.text_len, "unresolved GP/FP return"));
+      CHECK(res.validate.ambiguous_return);
       CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
