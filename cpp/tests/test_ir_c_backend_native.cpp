@@ -915,9 +915,9 @@ static void test_type_map_int32_ptr_decl() {
   CHECK(res.ok);
   CHECK(res.typed_value_count == 1u);
   CHECK(res.func_ast.param_count == 1u);
-  CHECK(res.func_ast.params[0].type.kind == CTYPE_CUSTOM);
+  CHECK(res.func_ast.params[0].type.kind == CTYPE_INT);
+  CHECK(res.func_ast.params[0].type.width_bits == 32u);
   CHECK(res.func_ast.params[0].type.ptr_depth == 1u);
-  CHECK(res.func_ast.params[0].type.custom_name == hex::StringView("int32_t", 7u));
   CHECK(std::strstr(res.printed.text, "int32_t*") != nullptr);
 }
 

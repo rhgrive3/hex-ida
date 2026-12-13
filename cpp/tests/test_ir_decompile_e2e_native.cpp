@@ -111,8 +111,8 @@ static void verify_stack_promotion_and_typed_deref() {
     const HexStatus st = decompile_arm64_ir_v2(out, scr, in, &r);
     assert(st == HEX_OK);
     assert(r.text != nullptr && r.text_len > 0u);
-    assert(std::strstr(r.text, "uint32_t load_u32_field(void* a1)") != nullptr ||
-           std::strstr(r.text, "uint32_t load_u32_field(uint64_t a1)") != nullptr);
+    assert(std::strstr(r.text, "uint32_t load_u32_field(uint32_t* a1)") != nullptr);
+    assert(std::strstr(r.text, "a1[2]") != nullptr);
     assert(std::strstr(r.text, "*(a1") == nullptr);
   }
 }

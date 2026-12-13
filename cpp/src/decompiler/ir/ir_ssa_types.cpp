@@ -223,6 +223,9 @@ struct SsaSolverCtx {
   uint32_t* wider_read_cache;  // [value_count], reuses use_deg after CSR construction
 
   uint32_t* inst_call_meta;  // [value_count] call_sites index or kNoVal
+  const uint8_t* in_call_snap;  // [value_count] optional call snapshot/arg presence mask (null => unknown/conservative when calls exist)
+  const uint8_t* flag_term_kind;  // [value_count] bit 0=signed TERM_COND_FLAG, bit 1=unsigned, bit 2=other term
+  bool has_any_call_snap;
 
   // Entry GP registers have one SSA parameter each; cache the proof so
   // multiple conversions of one argument do not repeatedly walk its uses.
@@ -230,6 +233,12 @@ struct SsaSolverCtx {
   uint32_t work_budget;
   uint32_t max_iterations;
   TypePropStats stats;
+
+  inline bool value_in_call_snap(uint32_t v) const {
+    if (!has_any_call_snap) return false;
+    if (!in_call_snap) return true;
+    return v < value_count && in_call_snap[v] != 0u;
+  }
 
   inline bool valid_val(uint32_t v) const {
     return v != kNoVal && v < value_count && fn->insts[v].dead == 0u;
@@ -954,7 +963,56 @@ struct SsaSolverCtx {
         break;
       }
 
-      case OP_FLAG_SUB:
+      case OP_FLAG_SUB: {
+        // Compare / carry-flag arithmetic: operands share a type. The NZCV result is not typed.
+        join_pair(a0, a1, ins);
+        // Guard PR2-CMP-SIGN: infer signedness from unanimous signed (GE/LT/GT/LE: 0xA..0xD)
+        // or unsigned (HS/LO/HI/LS: 0x2,0x3,0x8,0x9) consumers of OP_FLAG_SUB.
+        // Never narrow a wider value read at full width or carried in a call snapshot.
+        if (ins.reg_class == REG_CLASS_FLAGS && (ins.width == 32u || ins.width == 64u) &&
+            (flag_term_kind != nullptr || fn->terms == nullptr || fn->num_blocks == 0u)) {
+          bool saw_signed = false;
+          bool saw_unsigned = false;
+          bool saw_unknown = false;
+          auto classify_cc = [&](uint8_t raw_cc) {
+            const uint8_t cc = raw_cc & 0xFu;
+            if (cc == 0xAu || cc == 0xBu || cc == 0xCu || cc == 0xDu) saw_signed = true;
+            else if (cc == 0x2u || cc == 0x3u || cc == 0x8u || cc == 0x9u) saw_unsigned = true;
+            else if (cc != 0x0u && cc != 0x1u) saw_unknown = true;
+          };
+          for (uint32_t u = use_off[iid]; u < use_off[iid + 1u] && !saw_unknown; ++u) {
+            const IrInst& use = fn->insts[use_ids[u]];
+            if ((use.op == OP_SELECT || use.op == OP_FP_SELECT) && use.src0 == iid) {
+              classify_cc(use.subop);
+            } else {
+              saw_unknown = true;
+            }
+          }
+          if (!saw_unknown && flag_term_kind != nullptr) {
+            const uint8_t tk = flag_term_kind[iid];
+            if ((tk & 1u) != 0u) saw_signed = true;
+            if ((tk & 2u) != 0u) saw_unsigned = true;
+            if ((tk & 4u) != 0u) saw_unknown = true;
+          }
+          if (!saw_unknown && (saw_signed != saw_unsigned)) {
+            const IrType cmp_ty = saw_signed ? IrType::int_n(ins.width) : IrType::uint_n(ins.width);
+            auto constrain_cmp_op = [&](uint32_t op) {
+              if (!valid_val(op) || is_const(op)) return;
+              const IrInst& oins = fn->insts[op];
+              if (oins.reg_class != REG_CLASS_GP) return;
+              const IrType& cur_t = type_at(op);
+              if (is_pointer_or_func(cur_t) || cur_t.kind == TypeKind::FLOAT) return;
+              if (ins.width < oins.width && (value_read_wider(op, ins.width) || value_in_call_snap(op))) {
+                return;
+              }
+              constrain(op, cmp_ty, TypeSource::INFERRED);
+            };
+            constrain_cmp_op(a0);
+            constrain_cmp_op(a1);
+          }
+        }
+        break;
+      }
       case OP_FLAG_ADD:
       case OP_FLAG_ADC:
       case OP_FLAG_SBC:
@@ -1492,6 +1550,65 @@ HexStatus propagate_ssa_types(
     }
   }
 
+  // Mark values carried in call snapshots or ABI argument metadata so comparison
+  // signedness narrowing never truncates an implicitly live 64-bit call argument.
+  ctx.has_any_call_snap =
+      (fn.num_call_snaps != 0u && fn.call_snaps != nullptr) ||
+      (config != nullptr && config->call_site_count != 0u && config->call_sites != nullptr);
+  ctx.in_call_snap = nullptr;
+  if (ctx.has_any_call_snap) {
+    uint8_t* snap_mask = scratch_arena.alloc<uint8_t>(value_count);
+    if (snap_mask != nullptr) {
+      hex::mem_set(snap_mask, 0, value_count);
+      for (uint32_t c = 0u; c < fn.num_call_snaps && fn.call_snaps != nullptr; ++c) {
+        const SsaCallRegSnapshot& snap = fn.call_snaps[c];
+        for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) {
+          if (snap.gp[r] < value_count) snap_mask[snap.gp[r]] = 1u;
+        }
+        for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
+          if (snap.vec[r] < value_count) snap_mask[snap.vec[r]] = 1u;
+        }
+      }
+      if (config != nullptr && config->call_sites != nullptr) {
+        for (uint32_t s = 0u; s < config->call_site_count; ++s) {
+          const auto& m = config->call_sites[s];
+          const uint32_t ac = m.arg_count < HEX_TIL1_MAX_ARITY ? m.arg_count : HEX_TIL1_MAX_ARITY;
+          for (uint32_t a = 0u; a < ac; ++a) {
+            if (m.arg_ssa_ids[a] < value_count) snap_mask[m.arg_ssa_ids[a]] = 1u;
+            const uint32_t pc = m.arg_piece_counts[a] < kIrCallMaxPieces ? m.arg_piece_counts[a] : kIrCallMaxPieces;
+            for (uint32_t p = 0u; p < pc; ++p) {
+              if (m.arg_piece_ssa_ids[a][p] < value_count) snap_mask[m.arg_piece_ssa_ids[a][p]] = 1u;
+            }
+          }
+        }
+      }
+      ctx.in_call_snap = snap_mask;
+    }
+  }
+
+  // Precompute per-instruction terminator flag classification once in O(num_blocks)
+  // so OP_FLAG_SUB signedness inference runs in O(1) inside the fixpoint loop.
+  ctx.flag_term_kind = nullptr;
+  if (fn.terms != nullptr && fn.num_blocks > 0u && value_count > 0u) {
+    uint8_t* ftk = scratch_arena.alloc<uint8_t>(value_count);
+    if (ftk != nullptr) {
+      hex::mem_set(ftk, 0, value_count);
+      for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+        const BlockTerm& term = fn.terms[b];
+        if (term.val >= value_count) continue;
+        if (term.op == TERM_COND_FLAG) {
+          const uint8_t cc = term.cond & 0xFu;
+          if (cc == 0xAu || cc == 0xBu || cc == 0xCu || cc == 0xDu) ftk[term.val] |= 1u;
+          else if (cc == 0x2u || cc == 0x3u || cc == 0x8u || cc == 0x9u) ftk[term.val] |= 2u;
+          else if (cc != 0x0u && cc != 0x1u) ftk[term.val] |= 4u;
+        } else {
+          ftk[term.val] |= 4u;
+        }
+      }
+      ctx.flag_term_kind = ftk;
+    }
+  }
+
   // ==========================================================================
   // Phase 1: Deterministic seeding (same order as the Resident solver)
   // ==========================================================================
@@ -1919,6 +2036,281 @@ HexStatus propagate_ssa_types(
       for (uint32_t u = u_beg; u < u_end; ++u) {
         ctx.propagate_inst(ctx.use_ids[u]);  // users (forward)
       }
+    }
+  }
+
+  if (ctx.oom) {
+    out_map->reset();
+    return HEX_ERR_OOM;
+  }
+
+  // ==========================================================================
+  // Phase 2b: Uniform pointee type inference on pointer webs (T* / void**)
+  // ==========================================================================
+  // When every dereference reachable from an unnamed inferred pointer equivalence
+  // class agrees on one scalar or void* element type T and every byte offset/step
+  // is a multiple of sizeof(T), refine unnamed void* members to T* / void**.
+  // Heterogeneous webs (structs/unions) stay void* for downstream struct recovery.
+  if (!budget_hit && value_count > 0u) {
+    const size_t pt_mark = scratch_arena.used();
+    uint32_t* uf_parent = scratch_arena.alloc<uint32_t>(value_count);
+    uint8_t* web_elem = scratch_arena.alloc<uint8_t>(value_count);
+    uint8_t* web_inelig = scratch_arena.alloc<uint8_t>(value_count);
+    uint64_t* web_gcd = scratch_arena.alloc<uint64_t>(value_count);
+    if (uf_parent && web_elem && web_inelig && web_gcd) {
+      enum ElemKind : uint8_t {
+        EK_NONE = 0u,
+        EK_U8, EK_I8, EK_U16, EK_I16, EK_U32, EK_I32, EK_U64, EK_I64,
+        EK_F32, EK_F64, EK_VOID_PTR
+      };
+      auto elem_bytes = [](uint8_t ek) -> uint64_t {
+        switch (ek) {
+          case EK_U8: case EK_I8: return 1ULL;
+          case EK_U16: case EK_I16: return 2ULL;
+          case EK_U32: case EK_I32: case EK_F32: return 4ULL;
+          case EK_U64: case EK_I64: case EK_F64: case EK_VOID_PTR: return 8ULL;
+          default: return 0ULL;
+        }
+      };
+      auto gcd_u64 = [](uint64_t a, uint64_t b) -> uint64_t {
+        while (b != 0ULL) {
+          const uint64_t t = a % b;
+          a = b;
+          b = t;
+        }
+        return a;
+      };
+      auto abs_i64 = [](int64_t v) -> uint64_t {
+        if (v >= 0) return static_cast<uint64_t>(v);
+        return static_cast<uint64_t>(-(v + 1)) + 1ULL;
+      };
+      auto uf_find = [&](uint32_t x) -> uint32_t {
+        uint32_t r = x;
+        while (uf_parent[r] != r) r = uf_parent[r];
+        while (uf_parent[x] != r) {
+          const uint32_t p = uf_parent[x];
+          uf_parent[x] = r;
+          x = p;
+        }
+        return r;
+      };
+      auto uf_union = [&](uint32_t a, uint32_t b) {
+        if (a >= value_count || b >= value_count) return;
+        const uint32_t ra = uf_find(a);
+        const uint32_t rb = uf_find(b);
+        if (ra == rb) return;
+        const uint32_t keep = (ra < rb) ? ra : rb;
+        const uint32_t drop = (ra < rb) ? rb : ra;
+        uf_parent[drop] = keep;
+        web_inelig[keep] = (web_inelig[keep] | web_inelig[drop]);
+        web_gcd[keep] = gcd_u64(web_gcd[keep], web_gcd[drop]);
+        if (web_elem[drop] != EK_NONE) {
+          if (web_elem[keep] == EK_NONE) web_elem[keep] = web_elem[drop];
+          else if (web_elem[keep] != web_elem[drop]) web_inelig[keep] = 1u;
+        }
+      };
+      auto is_refinable_ptr = [&](uint32_t v) -> bool {
+        if (!ctx.valid_val(v)) return false;
+        const IrType& t = ctx.type_at(v);
+        if (sources[v] != TypeSource::INFERRED) return false;
+        if (t.name_len != 0u || t.til_tid != TIL_TYPE_UNKNOWN) return false;
+        if (t.kind == TypeKind::PTR && t.ptr_depth == 1u) return true;
+        if (t.kind == TypeKind::STRUCT_OFFSET && t.bit_width == 0u) return true;
+        return false;
+      };
+
+      for (uint32_t v = 0u; v < value_count; ++v) {
+        uf_parent[v] = v;
+        web_elem[v] = EK_NONE;
+        web_gcd[v] = 0ULL;
+        uint8_t inelig = 0u;
+        if (ctx.valid_val(v)) {
+          const IrInst& ins = fn.insts[v];
+          const IrType& t = ctx.type_at(v);
+          if (sources[v] > TypeSource::INFERRED) inelig = 1u;
+          if (t.name_len != 0u || t.til_tid != TIL_TYPE_UNKNOWN) inelig = 1u;
+          if (t.kind == TypeKind::PTR && t.ptr_depth > 1u) inelig = 1u;
+          if (t.kind == TypeKind::STRUCT_OFFSET && t.bit_width != 0u) inelig = 1u;
+          if (t.kind == TypeKind::FUNC) inelig = 1u;
+          if (ins.op == OP_PARAM && ins.slot == kSlotSP) inelig = 1u;
+          if (ins.op == OP_ADDR_GLOBAL || ins.op == OP_CONST) inelig = 1u;
+        }
+        web_inelig[v] = inelig;
+      }
+
+      // Connect pointer-equivalent values through COPY, PHI, SELECT, and pointer ADD/SUB.
+      for (uint32_t v = 0u; v < value_count; ++v) {
+        if (!ctx.valid_val(v)) continue;
+        const IrInst& ins = fn.insts[v];
+        if (!is_pointer_like(ctx.type_at(v))) continue;
+
+        if (ins.op == OP_COPY && ctx.valid_val(ins.src0) && is_pointer_like(ctx.type_at(ins.src0))) {
+          uf_union(v, ins.src0);
+        } else if (ins.op == OP_PHI &&
+                   ins.phi_off <= fn.num_phi_args && ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+          bool all_ptr_or_const = true;
+          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+            const uint32_t iv = fn.phi_args[ins.phi_off + k].val;
+            if (!ctx.valid_val(iv) || iv == v || ctx.is_const(iv)) continue;
+            if (!is_pointer_like(ctx.type_at(iv)) && !ctx.type_at(iv).is_unknown()) {
+              all_ptr_or_const = false;
+              break;
+            }
+          }
+          if (all_ptr_or_const) {
+            for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+              const uint32_t iv = fn.phi_args[ins.phi_off + k].val;
+              if (ctx.valid_val(iv) && iv != v && is_pointer_like(ctx.type_at(iv))) {
+                uf_union(v, iv);
+              }
+            }
+          } else {
+            web_inelig[uf_find(v)] = 1u;
+          }
+        } else if (ins.op == OP_SELECT) {
+          auto handle_arm = [&](uint32_t arm) {
+            if (!ctx.valid_val(arm) || ctx.is_const(arm)) return;
+            if (is_pointer_like(ctx.type_at(arm))) uf_union(v, arm);
+            else if (!ctx.type_at(arm).is_unknown()) web_inelig[uf_find(v)] = 1u;
+          };
+          handle_arm(ins.src1);
+          handle_arm(ins.src2);
+        } else if (ins.op == OP_ADD || ins.op == OP_SUB) {
+          const bool p0 = ctx.valid_val(ins.src0) && is_pointer_like(ctx.type_at(ins.src0));
+          const bool p1 = (ins.op == OP_ADD) && ctx.valid_val(ins.src1) && is_pointer_like(ctx.type_at(ins.src1));
+          uint32_t base = kNoVal;
+          uint32_t off_v = kNoVal;
+          if (p0 && !p1) { base = ins.src0; off_v = ins.src1; }
+          else if (p1 && !p0) { base = ins.src1; off_v = ins.src0; }
+          if (base != kNoVal) {
+            uf_union(v, base);
+            const uint32_t r = uf_find(v);
+            if (ctx.is_const(off_v)) {
+              web_gcd[r] = gcd_u64(web_gcd[r], abs_i64(ctx.const_val[off_v]));
+            } else if (ctx.valid_val(off_v)) {
+              const IrInst& oi = fn.insts[off_v];
+              uint64_t stride = 1ULL;
+              if (oi.op == OP_SHL && ctx.is_const(oi.src1)) {
+                const int64_t sh = ctx.const_val[oi.src1];
+                if (sh >= 1 && sh <= 3) stride = 1ULL << static_cast<uint64_t>(sh);
+              } else if (oi.op == OP_MUL) {
+                if (ctx.is_const(oi.src1) && ctx.const_val[oi.src1] > 0) {
+                  stride = static_cast<uint64_t>(ctx.const_val[oi.src1]);
+                } else if (ctx.is_const(oi.src0) && ctx.const_val[oi.src0] > 0) {
+                  stride = static_cast<uint64_t>(ctx.const_val[oi.src0]);
+                }
+              }
+              web_gcd[r] = gcd_u64(web_gcd[r], stride);
+            }
+          }
+        }
+      }
+
+      // Profile every memory and atomic access on each pointer web.
+      for (uint32_t i = 0u; i < value_count; ++i) {
+        if (!ctx.valid_val(i)) continue;
+        const IrInst& ins = fn.insts[i];
+        if (ins.op == OP_ATOMIC_LOAD || ins.op == OP_ATOMIC_STORE ||
+            ins.op == OP_ATOMIC_RMW || ins.op == OP_ATOMIC_CAS) {
+          uint32_t base = kNoVal;
+          int64_t off = 0;
+          ctx.decompose_addr(ins.src0, &base, &off);
+          if (ctx.valid_val(base)) web_inelig[uf_find(base)] = 1u;
+          continue;
+        }
+        if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) {
+          if (ctx.valid_val(ins.src0)) web_inelig[uf_find(ins.src0)] = 1u;
+          continue;
+        }
+        if (ins.op != OP_MEM_LOAD && ins.op != OP_LOAD && ins.op != OP_MEM_STORE) continue;
+        uint32_t base = kNoVal;
+        int64_t off = 0;
+        ctx.decompose_addr(ins.src0, &base, &off);
+        if (!ctx.valid_val(base)) continue;
+        const uint32_t r = uf_find(base);
+        web_gcd[r] = gcd_u64(web_gcd[r], abs_i64(off));
+
+        const uint8_t bytes = ins.mem_bytes ? ins.mem_bytes
+                                            : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
+        const bool is_s = ((ins.mem_flags & IR_MEM_SIGNED) != 0u) || (ins.is_signed_hint != 0u);
+        bool is_fp = ((ins.mem_flags & IR_MEM_FP_SIMD) != 0u) ||
+                     ((ins.op != OP_MEM_STORE) && ins.reg_class == REG_CLASS_VEC);
+        if (ins.op == OP_MEM_STORE && is_fp && ctx.valid_val(ins.src1)) {
+          const IrInst& sv = fn.insts[ins.src1];
+          const IrType& st = ctx.type_at(ins.src1);
+          if (sv.op == OP_CONST || sv.op == OP_NEON_INTRINSIC || is_scalar_int(st)) {
+            is_fp = false;
+          }
+        }
+        uint8_t ek = EK_NONE;
+        if (bytes == 16u || bytes == 0u) {
+          web_inelig[r] = 1u;
+          continue;
+        }
+        if (is_fp) {
+          if (bytes == 4u) ek = EK_F32;
+          else if (bytes == 8u) ek = EK_F64;
+          else { web_inelig[r] = 1u; continue; }
+        } else if (bytes == 8u) {
+          const uint32_t val_id = (ins.op == OP_MEM_STORE) ? ins.src1 : i;
+          const IrType& vt = ctx.valid_val(val_id) ? ctx.type_at(val_id) : IrType::unknown();
+          if (vt.kind == TypeKind::PTR) {
+            ek = EK_VOID_PTR;
+          } else {
+            ek = is_s ? EK_I64 : EK_U64;
+          }
+        } else if (bytes == 4u) {
+          ek = is_s ? EK_I32 : EK_U32;
+        } else if (bytes == 2u) {
+          ek = is_s ? EK_I16 : EK_U16;
+        } else if (bytes == 1u) {
+          ek = is_s ? EK_I8 : EK_U8;
+        } else {
+          web_inelig[r] = 1u;
+          continue;
+        }
+
+        if (web_elem[r] == EK_NONE) web_elem[r] = ek;
+        else if (web_elem[r] != ek) web_inelig[r] = 1u;
+      }
+
+      // Apply uniform typed pointers to all eligible unnamed pointer webs.
+      auto ir_type_for_elem = [](uint8_t ek) -> IrType {
+        switch (ek) {
+          case EK_U8: return IrType::ptr(1u, "uint8_t", 7u);
+          case EK_I8: return IrType::ptr(1u, "int8_t", 6u);
+          case EK_U16: return IrType::ptr(1u, "uint16_t", 8u);
+          case EK_I16: return IrType::ptr(1u, "int16_t", 7u);
+          case EK_U32: return IrType::ptr(1u, "uint32_t", 8u);
+          case EK_I32: return IrType::ptr(1u, "int32_t", 7u);
+          case EK_U64: return IrType::ptr(1u, "uint64_t", 8u);
+          case EK_I64: return IrType::ptr(1u, "int64_t", 7u);
+          case EK_F32: return IrType::ptr(1u, "float", 5u);
+          case EK_F64: return IrType::ptr(1u, "double", 6u);
+          case EK_VOID_PTR: return IrType::ptr(2u);
+          default: return IrType::unknown();
+        }
+      };
+
+      for (uint32_t v = 0u; v < value_count && !ctx.oom; ++v) {
+        if (!is_refinable_ptr(v)) continue;
+        const uint32_t r = uf_find(v);
+        if (web_inelig[r] != 0u || web_elem[r] == EK_NONE) continue;
+        const uint64_t eb = elem_bytes(web_elem[r]);
+        if (eb == 0ULL) continue;
+        if (web_gcd[r] != 0ULL && (web_gcd[r] % eb) != 0ULL) continue;
+        const IrType refined = ir_type_for_elem(web_elem[r]);
+        if (refined.is_unknown()) continue;
+        const uint32_t tid = ctx.intern_type(refined);
+        if (tid != kNoVal) {
+          ctx.type_ids[v] = tid;
+        }
+      }
+      if (!aliased_arenas) {
+        scratch_arena.restore(pt_mark);
+      }
+    } else {
+      scratch_arena.restore(pt_mark);
     }
   }
 

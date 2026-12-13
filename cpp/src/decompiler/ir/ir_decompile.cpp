@@ -1,6 +1,7 @@
 #include "decompiler/ir/ir_decompile.hpp"
 
 #include "decompiler/ir/ir_call_abi.hpp"
+#include "decompiler/ir/ir_ctype_bridge.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -1059,16 +1060,6 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     }
   }
 
-  if (fn.has_ret_val) {
-    const uint8_t rw =
-        (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
-            ? fn.ret_width
-            : 64u;
-    backend_cfg.ret_type = fn.ret_is_fp ? CType::f(rw)
-                                        : (rw == 32u ? CType::u(32u) : CType::i(rw));
-  } else {
-    backend_cfg.ret_type = CType::void_t();
-  }
   bool has_local_return = false;
   for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
     if (fn.cfg.reachable_mask[b] && fn.terms[b].op == TERM_RET) {
@@ -1076,7 +1067,57 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       break;
     }
   }
+  bool has_reachable_tailcall = false;
+  for (uint32_t i = 0u; i < table.count; ++i) {
+    const IrInst& call = fn.insts[table.sites[i].call_inst_id];
+    if (call.op == OP_TAILCALL && fn.cfg.reachable_mask[call.block]) {
+      has_reachable_tailcall = true;
+      break;
+    }
+  }
   const bool explicit_return = in.user_ctx && in.user_ctx->has_ret_type();
+
+  if (fn.has_ret_val) {
+    const uint8_t rw =
+        (fn.ret_width == 8u || fn.ret_width == 16u || fn.ret_width == 32u || fn.ret_width == 64u)
+            ? fn.ret_width
+            : 64u;
+    backend_cfg.ret_type = fn.ret_is_fp ? CType::f(rw)
+                                        : (rw == 32u ? CType::u(32u) : CType::i(rw));
+    if (!explicit_return && !fn.ret_is_fp && has_local_return && !has_reachable_tailcall) {
+      if (rw == 64u) {
+        CAstBuilder ret_builder(&out_arena);
+        bool all_ptr = true;
+        bool saw_ptr = false;
+        CType common_ptr = CType::unknown();
+        for (uint32_t b = 0u; b < fn.num_blocks && all_ptr; ++b) {
+          if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+          const uint32_t rv = fn.terms[b].val;
+          if (rv == kNoVal || rv >= fn.num_insts) { all_ptr = false; break; }
+          // Allow `return 0;` (NULL) alongside pointer return sites.
+          if (fn.insts[rv].op == OP_CONST && fn.insts[rv].imm == 0ULL) continue;
+          const IrType rt = types.type_of(rv);
+          if (rt.kind == TypeKind::PTR || rt.kind == TypeKind::STRUCT_OFFSET) {
+            const CType ct = ctype_from_ir_type(ret_builder, rt);
+            if (!ct.is_known() || ct.ptr_depth == 0u) { all_ptr = false; break; }
+            if (!saw_ptr) {
+              common_ptr = ct;
+              saw_ptr = true;
+            } else if (!common_ptr.equals(ct)) {
+              common_ptr = CType::ptr_to(CType::void_t());
+            }
+          } else {
+            all_ptr = false;
+          }
+        }
+        if (all_ptr && saw_ptr && common_ptr.is_known()) {
+          backend_cfg.ret_type = common_ptr;
+        }
+      }
+    }
+  } else {
+    backend_cfg.ret_type = CType::void_t();
+  }
   if (explicit_return && has_local_return) {
     const IrType declared = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len);
     if (declared.bit_width == 128u &&
