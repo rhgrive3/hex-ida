@@ -582,8 +582,12 @@ test('Win64 call clobbers preserve xmm6-xmm15 low 128 bits while invalidating vo
       const postRead = v1.instructions.find((i) => i.row > call.row && i.extra?.stateRead?.physicalIdentity?.registerId === 'ymm6');
       assert.equal(postRead.args[0].value.id, preWrite.dst.id);
       assert.equal(postRead.extra.abiPreservedState, true);
-      const rec = observer.records.find((r) => r.registerId === 'ymm6');
-      assert.equal(rec?.partialVectorPreserved?.preservedLowBits, 128);
+      // #10045 moved Win64 low-lane restoration into the v2->v1 projection;
+      // the facade observer only sees reads that are still UNDEF afterwards.
+      // Verify the projection's own evidence and the preserved width instead.
+      assert.equal(postRead.extra.abiPreservedStateEvidence, 'canonical-abi-partial-vector-preserved');
+      assert.equal(postRead.extra.abiPreservedLowBits, 128);
+      assert.equal(observer.records.some((r) => r.registerId === 'ymm6'), false);
     }
 
     // 2. Win64: full 256-bit ymm6 read across call -> upper lanes volatile, must stay UNDEF.

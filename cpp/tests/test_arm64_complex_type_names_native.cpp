@@ -54,6 +54,19 @@ int main() {
   cases.push_back({"GNU malformed",badGNU,RegBank::NONE,0,true});
   TypeDesc badHfa=agg("struct Complex",false); badHfa.is_hfa=TriBool::TRUE_VAL;
   cases.push_back({"named contradictory HFA",badHfa,RegBank::NONE,0,true});
+  MemberDesc mixedAlts[2]={gp[0],fp[0]}, floatAlts[2]={fp[0],fp[0]};
+  MemberDesc mixedMembers[2]={gp[0],gp[1]}, homogeneousMembers[2]={fp[0],fp[1]};
+  mixedMembers[0].type_name="union U"; mixedMembers[0].sub_members=mixedAlts; mixedMembers[0].sub_member_count=2;
+  homogeneousMembers[0].type_name="union U"; homogeneousMembers[0].sub_members=floatAlts; homogeneousMembers[0].sub_member_count=2;
+  TypeDesc mixedUnion=agg("struct S",false); mixedUnion.members=mixedMembers;
+  TypeDesc homogeneousUnion=agg("struct S",true); homogeneousUnion.members=homogeneousMembers;
+  MemberDesc contradictoryMembers[2]={mixedMembers[0],fp[1]};
+  TypeDesc contradictoryUnion=agg("struct S",true); contradictoryUnion.members=contradictoryMembers;
+  cases.push_back({"mixed nested union",mixedUnion,RegBank::GP,2,false});
+  cases.push_back({"homogeneous nested union",homogeneousUnion,RegBank::FP,2,false});
+  cases.push_back({"contradictory nested union HFA",contradictoryUnion,RegBank::NONE,0,true});
+  TypeDesc badHva=real; badHva.is_hva=TriBool::TRUE_VAL;
+  cases.push_back({"layoutless complex HVA conflict",badHva,RegBank::NONE,0,true});
   unsigned passed=0,total=0;
   for(auto v:{Arm64AbiVariant::AAPCS64,Arm64AbiVariant::DARWIN_ARM64}) {
     TypeDesc longCx{};longCx.type_name="long double _Complex";longCx.bits=v==Arm64AbiVariant::AAPCS64?256:128;longCx.bytes=longCx.bits/8;longCx.alignment=longCx.bytes/2;

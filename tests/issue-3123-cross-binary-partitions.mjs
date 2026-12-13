@@ -54,7 +54,7 @@ const planSteps = new Set(plan.split(/(?=^      - )/m));
 const nonCompilerSteps = workflow.split(/(?=^      - )/m).filter((step) => {
   const name = /^      - name: ([^\n]+)\n/.exec(step)?.[1];
   if (!compilerCacheSteps.has(name) || !planSteps.has(step)) return true;
-  const action = /^        uses: (\S+)$/m.exec(step)?.[1];
+  const action = /^        uses: (\S+)(?:[ \t]+#[^\n]*)?$/m.exec(step)?.[1];
   const options = [...step.matchAll(/^          ([a-z-]+): (.*)$/gm)].map((match) => match[1]);
   if (!action || !new RegExp(`^${compilerCacheSteps.get(name).source}$`).test(action)
       || !step.includes(`\n          ${compilerCachePath}\n`)

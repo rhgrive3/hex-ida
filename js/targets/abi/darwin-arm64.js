@@ -6,6 +6,7 @@ import {
   memberTreeExplicitNonFp,
   memberTreeFpWidthMismatch,
   nestedHvaLayoutInvalid,
+  inferNestedUnionHomogeneousKind,
   nestedMemberTreeSome,
   nestedVectorLeafNode,
 } from './aggregate-layout.js';
@@ -147,9 +148,11 @@ function parameterClass(param) {
   const hvaMeta = descriptorBoolean(param, 'hva');
   const aggregateMetadataInvalid = (hfaMeta.present && hfaMeta.value === null)
     || (hvaMeta.present && hvaMeta.value === null);
+  const inferred = !pointer && !complex && !hfaMeta.present && !hvaMeta.present && !/hfa|hva|homogeneous/.test(cls) && aggregateLayoutDescriptorPresent(param)
+    ? inferNestedUnionHomogeneousKind(canonicalAggregateLayout(param),64) : null;
   const hfa = !pointer && (hfaMeta.value === true || param?.hfa === true || cls.includes('hfa') || cls.includes('homogeneous')
-    || complex);
-  const hva = !pointer && (hvaMeta.value === true || cls.includes('hva'));
+    || complex || inferred === 'hfa');
+  const hva = !pointer && (hvaMeta.value === true || cls.includes('hva') || inferred === 'hva');
   const homogeneous = hfa || hva;
   const aggregateDescriptorPresent = aggregateLayoutDescriptorPresent(param);
   const aggregateHint = param?.aggregate === true || param?.isAggregate === true
@@ -257,10 +260,11 @@ function parameterClass(param) {
   const homogeneousOffsetsMatch = !homogeneous || !!homogeneousElementBytes
     && leafMembers.every((member, index) => member.byteOffset === index * homogeneousElementBytes);
   const nestedHvaInvalid = nestedHvaLayoutInvalid(layoutEvidence, hva, elementBits);
-  const nestedVectorLeafInvalid = !!layoutEvidence && layoutEvidence.members.some(member => nestedMemberTreeSome(member, nestedVectorLeafNode));
+  const nestedLayout = !!layoutEvidence && layoutEvidence.members.some(member => nestedMemberTreeSome(member, () => true));
+  const nestedVectorLeafInvalid = nestedLayout && layoutEvidence.members.some(member => nestedVectorLeafNode(member) || nestedMemberTreeSome(member, nestedVectorLeafNode));
   const homogeneousLayoutProven = !homogeneous
     || (!!layoutEvidence && members >= 1 && members <= 4 && elementBits > 0 && homogeneousSizeMatches
-      && homogeneousMembersMatch && homogeneousBytesMatch && homogeneousOffsetsMatch && (!hfa || (!layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, 64)) && !layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) && !nestedVectorLeafInvalid)) && !nestedHvaInvalid && (!complex || (complexLayoutMatches(type,layoutEvidence,64) && !(hfaMeta.present && hfaMeta.value===false) && !hva))
+      && homogeneousMembersMatch && homogeneousBytesMatch && homogeneousOffsetsMatch && (!nestedLayout || layoutEvidence.bytes === members * homogeneousElementBytes) && (!hfa || (!layoutEvidence.members.some(member => memberTreeFpWidthMismatch(member, 64)) && !layoutEvidence.members.some(member => memberTreeExplicitNonFp(member)) && !nestedVectorLeafInvalid)) && !nestedHvaInvalid && (!complex || (complexLayoutMatches(type,layoutEvidence,64) && !(hfaMeta.present && hfaMeta.value===false) && !hva))
       && hfaMeta.value !== null && hvaMeta.value !== null
       && !(hfaMeta.value === true && hvaMeta.value === true));
   const aggregateLayoutProven = !aggregateMetadataInvalid && (!aggregate || !!layoutEvidence);
@@ -300,7 +304,7 @@ function parameterClass(param) {
       ?? (homogeneous && elementBits > 0 ? Math.ceil(elementBits / 8) : null),
     appleLongDouble,
     appleLongDoubleWidthConflict:appleLongDouble && explicitTotalBitsProven && bits !== 64,
-    bits, bytes, alignmentBytes, explicitAlignmentBytes, signed,
+    bits, bytes, declaredBits, explicitTotalBitsProven, alignmentBytes, explicitAlignmentBytes, signed,
   };
 }
 
@@ -365,6 +369,16 @@ export function classifyDarwinArm64Arguments(insn, opts = {}) {
         partial:true, possible:true, mustUse:false, exact:false, certainty:'unknown',
         reason:'preceding-argument-layout-not-proven',
       });
+      continue;
+    }
+    if (!c.homogeneous && !c.aggregate && !c.appleLongDouble && c.explicitTotalBitsProven
+      && c.declaredBits > 64 && c.declaredBits !== 128) {
+      aggregatePartial = true;
+      allocationUncertain = true;
+      const exceeds128 = !c.pointer && !c.vector && c.declaredBits > 128;
+      arguments_.push({ index, location:'unknown', abiClass:'scalar-layout-unproven',
+        bits:c.declaredBits, partial:true, possible:true, mustUse:false, exact:false, certainty:'unknown',
+        reason:exceeds128 ? 'darwin-arm64-scalar-width-exceeds-128' : 'scalar-width-size-not-proven' });
       continue;
     }
     if (c.appleLongDoubleWidthConflict) {
@@ -680,14 +694,14 @@ function classifyDarwinArm64CallReturn(insn, opts = {}) {
   return classifyAAPCS64CallReturn({ ...(insn || {}), callPrototype:normalized }, normalizedOpts);
 }
 
-function classifyDarwinArm64FunctionReturn(opts = {}) {
+function classifyDarwinArm64FunctionReturn(opts = {}, swiftAggregateEvidence = false) {
   const proto = opts?.functionPrototype || opts?.prototype || null;
   const conflict = appleLongDoubleReturnConflict(proto, opts);
   if (conflict) return conflict;
   const normalizedOpts = { ...normalizeAppleReturnOptions(proto, opts), longDoubleBits: 64 };
   const normalizedProto = normalizeAppleReturnType(proto, opts);
-  if (normalizedProto === proto) return classifyAAPCS64FunctionReturn(normalizedOpts);
-  return classifyAAPCS64FunctionReturn({ ...normalizedOpts, functionPrototype:normalizedProto });
+  if (normalizedProto === proto) return classifyAAPCS64FunctionReturn(normalizedOpts, swiftAggregateEvidence);
+  return classifyAAPCS64FunctionReturn({ ...normalizedOpts, functionPrototype:normalizedProto }, swiftAggregateEvidence);
 }
 
 export const DARWIN_ARM64_ABI = new ABIPlugin({
@@ -880,6 +894,15 @@ export function classifyDarwinSwiftArm64Arguments(insn, opts = {}) {
   };
 }
 
+// #10047: Match the native TypeDesc aggregate evidence used for named Swift
+// return tuples. The canonical aggregate flag takes precedence over its alias;
+// physical descriptors are evidence independently of the spelling of the name.
+function swiftReturnAggregateEvidence(descriptor) {
+  return descriptor?.aggregate === true
+    || (!Object.hasOwn(descriptor || {}, 'aggregate') && descriptor?.isAggregate === true)
+    || aggregateLayoutDescriptorPresent(descriptor);
+}
+
 function classifySwiftMultiRegReturn(proto, opts = {}, baseReturn) {
   const throwsError = proto?.swiftThrows === true || proto?.throws === true || opts?.swiftThrows === true || opts?.throws === true;
   const rawRetType = String(proto?.returnType ?? proto?.resultType ?? proto?.ret ?? proto?.result ?? opts?.returnType ?? '').trim().toLowerCase();
@@ -947,12 +970,12 @@ function classifySwiftMultiRegReturn(proto, opts = {}, baseReturn) {
     : (Number.isSafeInteger(rawRetBits) && rawRetBits > 0 && rawRetBits % 8 === 0 ? rawRetBits / 8 : 0);
   const explicitNonAggregate = protoRetAgg === false || optsRetAgg === false;
   const isAggregate = !explicitNonAggregate
-    && (Boolean(protoRetAgg || optsRetAgg) || proto?.aggregate === true || opts?.aggregate === true || retClassNorm === 'aggregate' || retClassNorm === 'tuple');
+    && (Boolean(protoRetAgg || optsRetAgg) || swiftReturnAggregateEvidence(proto) || swiftReturnAggregateEvidence(opts) || retClassNorm === 'aggregate' || retClassNorm === 'tuple');
   if (baseReturn?.partial === true && baseReturn?.abiClass === 'aggregate-metadata-unproven') {
     if (throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
     return baseReturn;
   }
-  if (isHomogeneousFpOrVec) {
+  if (isHomogeneousFpOrVec && !isExplicitIndirectOrNonTrivial) {
     if (baseReturn && throwsError) return { ...baseReturn, swiftThrows:true, swiftErrorReg:'x21' };
     return baseReturn;
   }
@@ -1023,7 +1046,11 @@ function classifyDarwinSwiftArm64CallReturn(insn, opts = {}) {
 
 function classifyDarwinSwiftArm64FunctionReturn(opts = {}) {
   const proto = opts?.functionPrototype || opts?.prototype || null;
-  const base = classifyDarwinArm64FunctionReturn(opts);
+  // #10047: `Complex` can name a Swift tuple. Use Swift's explicit aggregate
+  // evidence to disambiguate the name without supplying C member layout.
+  // See tests/abi/arm64-abi-wasm-js-conformance.test.mjs.
+  const swiftAggregateEvidence = !proto && swiftReturnAggregateEvidence(opts);
+  const base = classifyDarwinArm64FunctionReturn(opts, swiftAggregateEvidence);
   return classifySwiftMultiRegReturn(proto, opts, base);
 }
 

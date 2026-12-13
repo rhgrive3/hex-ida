@@ -160,6 +160,11 @@ struct TypeDesc {
   uint32_t member_count;
   const PaddingSpan* padding;
   uint32_t padding_count;
+  // Function-return boundary evidence, kept separately from the effective
+  // scalar override. Only the layout-free complex path consumes it.
+  uint32_t complex_return_width_evidence = 0u;
+  bool complex_return_width_conflict = false;
+  bool complex_return_member_metadata_present = false;
 };
 
 struct CallPrototype {
@@ -304,7 +309,8 @@ void classify_call_return(
 void classify_function_return(
     Arm64AbiVariant variant,
     const CallPrototype& proto,
-    ClassifiedReturn& out);
+    ClassifiedReturn& out,
+    bool has_selected_prototype = true);
 
 const char* abi_class_name(AbiClass cls);
 const char* arg_location_name(ArgLocation loc);

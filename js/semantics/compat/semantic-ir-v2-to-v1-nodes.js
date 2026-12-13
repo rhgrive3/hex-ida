@@ -1237,6 +1237,9 @@ export function projectNode(node, context) {
       if (preserved) {
         inst.extra.abiPreservedState = true;
         inst.extra.abiPreservedStateEvidence = 'canonical-abi-partial-vector-preserved';
+        // #9993: keep the admitted low-lane width with the evidence so
+        // consumers and regressions can verify which lanes were preserved.
+        inst.extra.abiPreservedLowBits = activeCarrier.preservedLowBits;
       }
       if (!reaching) inst.extra.entryStateRead = true;
       break;

@@ -893,13 +893,7 @@
     {
       "path": "tests/decompiler/audit-brace-balance.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 2/2_clang_O2_g::pointer_array has balanced braces and passes C syntax check -- pointer_array failed C syntax:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/audit-closure-pretty-fixes.test.mjs",
@@ -1586,13 +1580,7 @@
     {
       "path": "tests/performance/e2e-decompile-differential.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocode via WASM/auto + mandatory telemetry -- `expected getWasmCallCount('decompile') >= 40, got {\"binary\":13,\"cfg\":129,\"loops\":129,\"decompile\":37,\"ida_passes\":350"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/shared/issue-4016-managed-decompiler-right-shift.test.mjs",

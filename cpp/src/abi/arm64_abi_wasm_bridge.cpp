@@ -353,6 +353,35 @@ int32_t obj_get(int32_t obj_id, const char* key) {
   return -1;
 }
 
+// #10047: Swift's top-level return descriptor uses the same shallow
+// {...opts, ...input} precedence as the JS API, including layout and
+// isAggregate. Share immutable descendants; copy only top-level links so
+// the original JSON objects remain available for other boundary checks.
+// Regression: arm64-abi-wasm-js-conformance.test.mjs.
+int32_t merge_return_records(int32_t primary, int32_t defaults) {
+  if (primary < 0) return defaults;
+  if (defaults < 0) return primary;
+  if (g_ws.nodes[primary].first_child < 0) return defaults;
+  if (g_ws.nodes[defaults].first_child < 0) return primary;
+  const int32_t result = alloc_node(JsonNode::OBJ);
+  if (result < 0) return -1;
+  int32_t tail = -1;
+  const int32_t owners[] = {primary, defaults};
+  for (int32_t owner : owners) {
+    for (int32_t c = g_ws.nodes[owner].first_child; c >= 0; c = g_ws.nodes[c].next_sibling) {
+      if (owner == defaults && obj_get(primary, g_ws.nodes[c].key_str) >= 0) continue;
+      const int32_t copy = alloc_node(g_ws.nodes[c].kind);
+      if (copy < 0) return -1;
+      g_ws.nodes[copy] = g_ws.nodes[c];
+      g_ws.nodes[copy].next_sibling = -1;
+      if (tail < 0) g_ws.nodes[result].first_child = copy;
+      else g_ws.nodes[tail].next_sibling = copy;
+      tail = copy;
+    }
+  }
+  return result;
+}
+
 bool get_str(int32_t obj_id, const char* key, const char*& out) {
   const int32_t n = obj_get(obj_id, key);
   if (n >= 0 && g_ws.nodes[n].kind == JsonNode::STR) {
@@ -879,11 +908,36 @@ bool same_layout_json(int32_t lhs, int32_t rhs, uint32_t depth, uint32_t& budget
   return false;
 }
 
+// AAPCS64's direct alignment aliases take precedence over nested aliases.
+// When only a nested descriptor supplies alignment, all supplied nested
+// values must agree; otherwise placement is not proven.
+bool read_parent_layout_alignment(int32_t proto, int32_t aggregate, uint32_t& alignment) {
+  constexpr const char* aliases[] = {"alignment", "align", "alignmentBytes"};
+  auto read_align = [&](int32_t owner, const char* key, uint32_t& v) {
+    return get_u32(owner, key, v) && v != 0u && (v & (v - 1u)) == 0u;
+  };
+  for (const char* key : aliases) {
+    if (obj_get(proto, key) >= 0) return read_align(proto, key, alignment);
+  }
+  const int32_t owners[] = {obj_get(proto, "layout"), aggregate, obj_get(aggregate, "layout")};
+  for (int32_t owner : owners) {
+    if (owner < 0 || owner == proto || g_ws.nodes[owner].kind != JsonNode::OBJ) continue;
+    for (const char* key : aliases) {
+      if (obj_get(owner, key) < 0) continue;
+      uint32_t v = 0u;
+      if (!read_align(owner, key, v) || (alignment != 0u && alignment != v)) return false;
+      alignment = v;
+    }
+  }
+  return true;
+}
+
 // A returnAggregate record is an alternative spelling of physical return
 // evidence, not authority to replace a conflicting top-level width/layout.
 void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d) {
   d.has_layout = true;
-  bool consistent = g_ws.nodes[aggregate].kind == JsonNode::OBJ;
+  bool consistent = g_ws.nodes[aggregate].kind == JsonNode::OBJ &&
+      read_parent_layout_alignment(proto, aggregate, d.alignment);
   int32_t members = -1;
   int32_t padding = -1;
   int64_t member_count_hint = -1;
@@ -987,11 +1041,36 @@ void read_structured_return_layout(int32_t proto, int32_t aggregate, TypeDesc& d
   d.padding_count = g_ws.padding_count - start;
 }
 
+// Match Swift's affirmative nontrivial evidence; false triviality also
+// means indirect. Do not let an unrelated false hint erase a true one.
+bool has_nontrivial_return_hint(int32_t obj) {
+  if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return false;
+  bool value = false;
+  constexpr const char* nontrivial[] = {"returnNonTrivialForCalls", "nonTrivialForCalls", "nonTrivial"};
+  for (const char* key : nontrivial) {
+    if (get_bool(obj, key, value) && value) return true;
+  }
+  constexpr const char* trivial[] = {"returnTrivialForCalls", "trivialForCalls"};
+  for (const char* key : trivial) {
+    if (get_bool(obj, key, value) && !value) return true;
+  }
+  return false;
+}
 TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   TypeDesc d{};
   if (obj_id < 0 || g_ws.nodes[obj_id].kind != JsonNode::OBJ) return d;
 
   if (is_return) {
+    // #10047: layout-free double _Complex with sizeBits=128 and memberCount=3
+    // is unproven in JS, even when a member hint is null or zero. Retain
+    // presence rather than numeric value; the layout-free return path alone
+    // consumes it. Regression: arm64-abi-wasm-js-conformance.test.mjs.
+    constexpr const char* kMemberMetadata[] = {"members", "fields", "elements",
+        "memberCount", "count", "elementBits", "memberBits", "returnElementBits",
+        "hfaCount", "hvaCount"};
+    for (const char* key : kMemberMetadata) {
+      if (obj_get(obj_id, key) >= 0) d.complex_return_member_metadata_present = true;
+    }
     if (!get_str(obj_id, "returnType", d.type_name)) {
       if (!get_str(obj_id, "ret", d.type_name)) get_str(obj_id, "result", d.type_name);
     }
@@ -1057,6 +1136,7 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   }
 
   const int32_t aggregate = is_return ? obj_get(obj_id, "returnAggregate") : -1;
+  if (is_return) d.non_trivial_for_calls = has_nontrivial_return_hint(obj_id) || has_nontrivial_return_hint(aggregate);
   if (aggregate >= 0 && g_ws.nodes[aggregate].kind != JsonNode::BOOL &&
       g_ws.nodes[aggregate].kind != JsonNode::NUL) {
     read_structured_return_layout(obj_id, aggregate, d);
@@ -1074,6 +1154,7 @@ TypeDesc parse_type_desc(int32_t obj_id, bool is_return) {
   const int32_t lay = obj_get(obj_id, "layout");
   if (lay >= 0 && g_ws.nodes[lay].kind == JsonNode::OBJ) {
     d.has_layout = true;
+    if (!read_parent_layout_alignment(obj_id, obj_id, d.alignment)) return d;
     if (d.bits == 0u) get_u32(lay, "bits", d.bits);
     if (d.bytes == 0u) get_u32(lay, "bytes", d.bytes);
     if (d.is_hfa == TriBool::UNSET) d.is_hfa = get_tribool(lay, "hfa");
@@ -1566,6 +1647,17 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
 
   w.ch('{');
   bool f = true;
+  // #10047: the native classifier records Swift's independent error result;
+  // preserve it in every non-void supported return JSON shape.
+  // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+  const auto finish = [&]() {
+    if (r.swift_throws && !r.unsupported) {
+      w.kv_bool("swiftThrows", true, f);
+      w.kv_key("swiftErrorReg", f);
+      w.reg_str(RegRef{RegBank::GP, r.swift_error_reg});
+    }
+    w.ch('}');
+  };
 
   if (r.indirect) {
     w.kv_null("reg", f);
@@ -1578,7 +1670,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
     w.kv_str("abiClass", "indirect-result", f);
     w.kv_u32("pointerBits", r.pointer_bits > 0u ? r.pointer_bits : 64u, f);
     w.kv_str("hiddenResultPointer", "x8", f);
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1595,7 +1687,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
     w.kv_bool("exact", false, f);
     w.kv_str("certainty", "unknown", f);
     w.kv_str("reason", r.reason ? r.reason : "", f);
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1610,7 +1702,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
     if (r.aggregate) w.kv_bool("aggregate", true, f);
     w.kv_bool("partial", true, f);
     if (r.reason) w.kv_str("reason", r.reason, f);
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1648,7 +1740,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
     w.kv_u32("members", r.members, f);
     w.kv_u32("elementBits", r.element_bits, f);
     w.kv_bool("homogeneousLayoutProven", true, f);
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1689,7 +1781,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
       }
       w.ch(']');
     }
-    w.ch('}');
+    finish();
     return;
   }
 
@@ -1697,7 +1789,7 @@ void write_return_json(JsonWriter& w, const ClassifiedReturn& r) {
   w.kv_key("reg", f);
   w.reg_str(r.regs[0]);
   w.kv_u32("bits", r.bits, f);
-  w.ch('}');
+  finish();
 }
 
 // JSON already excludes JS accessors, providers and cyclic records. Match the
@@ -1875,7 +1967,30 @@ uint32_t hex_classify_arm64_abi_vector(
       if (get_bool(cp, "swiftAsync", bval) || get_bool(cp, "async", bval) ||
           get_bool(cp, "swift_async", bval)) g_ws.proto.swift_async = bval;
     }
-    classify_call_return(variant, g_ws.proto, g_ws.call_ret);
+    if (has_nontrivial_return_hint(opts) || has_nontrivial_return_hint(obj_get(opts, "returnAggregate"))) g_ws.proto.ret.non_trivial_for_calls = true;
+    bool flag = false;
+    if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      const auto true_at = [&](int32_t obj, const char* key) {
+        return get_bool(obj, key, flag) && flag;
+      };
+      g_ws.proto.swift_throws = true_at(cp, "swiftThrows") || true_at(cp, "throws") ||
+                               true_at(opts, "swiftThrows") || true_at(opts, "throws");
+    }
+    const bool suppress_swift =
+        (get_bool(cp,"returnsValue",flag) && !flag) ||
+        (get_bool(opts,"returnsValue",flag) && !flag) ||
+        (get_bool(cp,"void",flag) && flag) ||
+        (get_bool(opts,"void",flag) && flag);
+    if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64 && suppress_swift) {
+      classify_call_return(Arm64AbiVariant::DARWIN_ARM64, g_ws.proto, g_ws.call_ret);
+      if (g_ws.proto.swift_throws || (get_bool(opts,"swiftThrows",flag) && flag) ||
+          (get_bool(opts,"throws",flag) && flag)) {
+        g_ws.call_ret.swift_throws = true;
+        g_ws.call_ret.swift_error_reg = 21u;
+      }
+    } else {
+      classify_call_return(variant, g_ws.proto, g_ws.call_ret);
+    }
     write_return_json(writer, g_ws.call_ret);
   } else if (cstr_eq(op_str, "classifyFunctionReturn")) {
     // JS spreads these objects before guarding. Input keys, including null,
@@ -1886,10 +2001,15 @@ uint32_t hex_classify_arm64_abi_vector(
       write_invalid_return_metadata(writer);
       return writer.ok() ? writer.size() : 0u;
     }
-    int32_t fp = (inp >= 0) ? obj_get(inp, "functionPrototype") : -1;
-    if (fp < 0 && inp >= 0) fp = obj_get(inp, "prototype");
-    if (fp < 0 && opts >= 0) fp = obj_get(opts, "functionPrototype");
-    if (fp < 0 && opts >= 0) fp = obj_get(opts, "prototype");
+    // Spread defaults and input by key before choosing the preferred alias.
+    const auto merged_obj = [&](const char* key) {
+      const int32_t v = obj_get(inp,key);
+      return v >= 0 ? v : obj_get(opts,key);
+    };
+    int32_t fp = merged_obj("functionPrototype");
+    if (fp < 0 || g_ws.nodes[fp].kind == JsonNode::NUL ||
+        (g_ws.nodes[fp].kind == JsonNode::BOOL && !g_ws.nodes[fp].bool_val)) fp = merged_obj("prototype");
+    if (fp >= 0 && g_ws.nodes[fp].kind != JsonNode::OBJ) fp = -1;
     g_ws.proto.has_return = true;
     if (fp >= 0) {
       g_ws.proto.ret = parse_type_desc(fp, true);
@@ -1905,10 +2025,14 @@ uint32_t hex_classify_arm64_abi_vector(
     auto apply_top_ret = [&](int32_t obj, bool overwrite) {
       if (obj < 0 || g_ws.nodes[obj].kind != JsonNode::OBJ) return;
       const char* s = nullptr;
-      if (get_str(obj, "returnType", s) && (overwrite || !g_ws.proto.ret.type_name)) g_ws.proto.ret.type_name = s;
-      if (get_str(obj, "returnClass", s) && (overwrite || !g_ws.proto.ret.abi_class_hint)) g_ws.proto.ret.abi_class_hint = s;
-      uint32_t u = 0u;
-      if (get_u32(obj, "returnBits", u) && (overwrite || g_ws.proto.ret.bits == 0u)) g_ws.proto.ret.bits = u;
+      // With a selected prototype, scalar return hints are applied once
+      // below, from the merged top-level keys rather than per-object defaults.
+      if (fp < 0) {
+        if (get_str(obj, "returnType", s) && (overwrite || !g_ws.proto.ret.type_name)) g_ws.proto.ret.type_name = s;
+        if (get_str(obj, "returnClass", s) && (overwrite || !g_ws.proto.ret.abi_class_hint)) g_ws.proto.ret.abi_class_hint = s;
+        uint32_t u = 0u;
+        if (get_u32(obj, "returnBits", u) && (overwrite || g_ws.proto.ret.bits == 0u)) g_ws.proto.ret.bits = u;
+      }
       bool rv = false;
       if (get_bool(obj, "returnsValue", rv) && (overwrite || !g_ws.proto.ret.returns_value)) g_ws.proto.ret.returns_value = rv;
       if (get_bool(obj, "void", rv) && (overwrite || !g_ws.proto.ret.is_void)) g_ws.proto.ret.is_void = rv;
@@ -1919,17 +2043,104 @@ uint32_t hex_classify_arm64_abi_vector(
         if (overwrite || !g_ws.proto.swift_async) g_ws.proto.swift_async = rv;
       }
     };
-    if (opts >= 0 && fp < 0) {
-      g_ws.proto.ret = parse_type_desc(opts, true);
-    } else if (opts >= 0) {
-      apply_top_ret(opts, false);
-    }
-    if (inp >= 0) {
-      if (fp < 0 && opts < 0) {
-        g_ws.proto.ret = parse_type_desc(inp, true);
-      } else {
-        apply_top_ret(inp, true);
+    // #10047: for ordinary AAPCS64/Darwin function returns, only an
+    // actual selected prototype supplies layout/member evidence. Top-level
+    // scalar options are NOT a synthetic prototype. In particular, parsing
+    // them as a TypeDesc leaked member counts, widths, layout and padding
+    // into the complex-return path. Swift has a distinct top-level
+    // aggregate-return extension, so retain its existing parsing path.
+    const bool swift_top_aggregate =
+        fp < 0 && variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    if (swift_top_aggregate) {
+      const int32_t merged = merge_return_records(metadata_input, metadata_defaults);
+      if (merged < 0 && (metadata_input >= 0 || metadata_defaults >= 0)) {
+        write_invalid_return_metadata(writer);
+        return writer.ok() ? writer.size() : 0u;
       }
+      g_ws.proto.ret = parse_type_desc(merged, true);
+      apply_top_ret(merged, true);
+
+    } else {
+      if (opts >= 0) apply_top_ret(opts, false);
+      if (inp >= 0) apply_top_ret(inp, true);
+    }
+    if (variant == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      // #10047: each alias is an independent boolean witness; the selected
+      // prototype is independent of top-level input-over-defaults keys.
+      // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+      bool value = false;
+      const auto true_at = [&](int32_t obj, const char* key) {
+        return get_bool(obj, key, value) && value;
+      };
+      const auto top_true = [&](const char* key) {
+        return true_at(obj_get(inp, key) >= 0 ? inp : opts, key);
+      };
+      g_ws.proto.swift_throws = true_at(fp, "swiftThrows") || true_at(fp, "throws") ||
+                               top_true("swiftThrows") || top_true("throws");
+    }
+    if (fp < 0) {
+      g_ws.proto.ret.complex_return_member_metadata_present = false;
+      if (!swift_top_aggregate) {
+        bool flag = false;
+        const int32_t ptr_owner = obj_get(inp, "pointer") >= 0 ? inp : opts;
+        const int32_t is_ptr_owner = obj_get(inp, "isPointer") >= 0 ? inp : opts;
+        if ((get_bool(ptr_owner, "pointer", flag) && flag) ||
+            (get_bool(is_ptr_owner, "isPointer", flag) && flag)) {
+          g_ws.proto.ret.is_pointer = TriBool::TRUE_VAL;
+        }
+      }
+    }
+    // #10047: top-level double/64 in opts must outrank a selected
+    // prototype returning int64_t, even when input masks functionPrototype
+    // with null. Input keys mask opts before the prototype fallback, just
+    // as classifyAAPCS64FunctionReturn sees {...opts, ...input}.
+    // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+    {
+      const auto owner = [&](const char* key) {
+        return obj_get(inp, key) >= 0 ? inp : opts;
+      };
+      const char* hint = nullptr;
+      // #10047: null input masks a default even without a prototype
+      // (opts float/32, input returnType:null => no register).
+      // With a prototype, a null/empty scalar hint falls back to it.
+      if (get_str(owner("returnType"), "returnType", hint) && hint[0] != '\0')
+        g_ws.proto.ret.type_name = hint;
+      else if (fp < 0 && merged_obj("returnType") >= 0)
+        g_ws.proto.ret.type_name = nullptr;
+      if (get_str(owner("returnClass"), "returnClass", hint) && hint[0] != '\0')
+        g_ws.proto.ret.abi_class_hint = hint;
+      else if (fp < 0 && merged_obj("returnClass") >= 0)
+        g_ws.proto.ret.abi_class_hint = nullptr;
+      uint32_t bits = 0u;
+      if (get_u32(owner("returnBits"), "returnBits", bits))
+        g_ws.proto.ret.bits = bits;
+      else if (fp < 0 && merged_obj("returnBits") >= 0)
+        g_ws.proto.ret.bits = 0u;
+      if (fp < 0 && merged_obj("returnsValue") >= 0) {
+        bool value = false;
+        g_ws.proto.ret.returns_value = get_bool(owner("returnsValue"), "returnsValue", value) && value;
+      }
+      // #10047: double _Complex/64 plus an explicit 128-bit option must
+      // not erase the contradictory prototype width. Keep every non-null
+      // width witness independent of the scalar override. The native
+      // classifier checks these only for the layout-free complex path.
+      // Regression: arm64-abi-wasm-js-conformance.test.mjs.
+      const auto record_width = [&](int32_t obj, const char* key) {
+        const int32_t node = obj_get(obj, key);
+        if (!present_metadata(node)) return;
+        uint32_t width = 0u;
+        if (!get_u32(obj, key, width) || width == 0u ||
+            (g_ws.proto.ret.complex_return_width_evidence != 0u &&
+             g_ws.proto.ret.complex_return_width_evidence != width)) {
+          g_ws.proto.ret.complex_return_width_conflict = true;
+          return;
+        }
+        g_ws.proto.ret.complex_return_width_evidence = width;
+      };
+      record_width(owner("returnBits"), "returnBits");
+      record_width(fp, "returnBits");
+      record_width(fp, "bits");
+      record_width(fp, "sizeBits");
     }
     // The classifier's bool cannot distinguish an omitted hint from an
     // explicit false. Preserve that distinction at the JSON boundary, using
@@ -1940,7 +2151,16 @@ uint32_t hex_classify_arm64_abi_vector(
         (get_bool(return_hint, "returnsValue", returns) && !returns) ||
         (get_bool(fp, "returnsValue", returns) && !returns);
     if (explicit_no_return) g_ws.proto.ret.is_void = true;
-    classify_function_return(variant, g_ws.proto, g_ws.call_ret);
+    const auto merged_nontrivial = [&](const char* key, bool wanted) {
+      const int32_t owner = obj_get(inp,key) >= 0 ? inp : opts;
+      bool value = false;
+      return get_bool(owner,key,value) && value == wanted;
+    };
+    const int32_t merged_aggregate = obj_get(inp,"returnAggregate") >= 0 ? obj_get(inp,"returnAggregate") : obj_get(opts,"returnAggregate");
+    g_ws.proto.ret.non_trivial_for_calls = has_nontrivial_return_hint(fp) || has_nontrivial_return_hint(obj_get(fp,"returnAggregate")) ||
+        merged_nontrivial("returnNonTrivialForCalls",true) || merged_nontrivial("nonTrivialForCalls",true) || merged_nontrivial("nonTrivial",true) ||
+        merged_nontrivial("returnTrivialForCalls",false) || merged_nontrivial("trivialForCalls",false) || has_nontrivial_return_hint(merged_aggregate);
+    classify_function_return(variant, g_ws.proto, g_ws.call_ret, fp >= 0);
     write_return_json(writer, g_ws.call_ret);
   } else {
     return 0u;
