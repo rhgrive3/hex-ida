@@ -1234,3 +1234,72 @@ test('WO1-Q: identical statement sets cannot hide else loss or reordered effects
   assert.equal(verifyTotalBytesDeduplication(report('Y();\nX();\nreturn 0;'),
     report('X();\nY();\nreturn 0;')).verified, false);
 });
+
+test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAudit and rejects tampered audits', () => {
+  const mkReport = (body, commitSha) => {
+    const text = 'uint64_t f(uint64_t c) {\n' + body + '\n}';
+    return {
+      commitSha,
+      corpusSha256: 'a'.repeat(64),
+      overall: { successCount: 1, emptyOutputCount: 0 },
+      functionDiagnostics: {
+        0: {
+          status: 0,
+          bytes: Buffer.byteLength(text),
+          sha256: crypto.createHash('sha256').update(text).digest('hex'),
+          ...extractSemanticBodyMetrics(text),
+        },
+      },
+    };
+  };
+  const baseBody = 'L0:\nif (c) {\nX();\ngoto L0;\n}\nreturn 0;';
+  const curBody = 'while (c) {\nX();\n}\nreturn 0;';
+  const base = mkReport(baseBody, '1'.repeat(40));
+  const cur = mkReport(curBody, '2'.repeat(40));
+  // Without sourceCfgAudit, loop-containing bodies lack terminalControlProof and fail closed.
+  assert.equal(verifyTotalBytesDeduplication(cur, base).verified, false);
+
+  const validAudit = {
+    schema: 'hex-source-cfg-audit-v1',
+    head: '2'.repeat(40),
+    base: '1'.repeat(40),
+    corpusSha256: 'a'.repeat(64),
+    referenceSourceSha256: 'b'.repeat(64),
+    functions: {
+      0: {
+        current: ['proved', 12],
+        baseline: ['proved', 14],
+        currentSha256: cur.functionDiagnostics[0].sha256,
+        baselineSha256: base.functionDiagnostics[0].sha256,
+        referenceSha256: 'c'.repeat(64),
+      },
+    },
+  };
+  const ok = verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: validAudit });
+  assert.equal(ok.verified, true);
+  assert.equal(ok.sourceCfgProvedCount, 1);
+
+  // Negative controls: any provenance tamper, non-proved verdict, or dropped statement MUST fail closed.
+  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, head: '9'.repeat(40) } }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, corpusSha256: '9'.repeat(64) } }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: {
+      ...validAudit,
+      functions: { 0: { ...validAudit.functions[0], currentSha256: '0'.repeat(64) } },
+    },
+  }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: {
+      ...validAudit,
+      functions: { 0: { ...validAudit.functions[0], current: ['mismatch', {}] } },
+    },
+  }).verified, false);
+  const droppedStmt = mkReport('while (c) {\n}\nreturn 0;', '2'.repeat(40));
+  assert.equal(verifyTotalBytesDeduplication(droppedStmt, base, {
+    sourceCfgAudit: {
+      ...validAudit,
+      functions: { 0: { ...validAudit.functions[0], currentSha256: droppedStmt.functionDiagnostics[0].sha256 } },
+    },
+  }).verified, false);
+});
+

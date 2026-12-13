@@ -1581,12 +1581,25 @@ function hasSemanticDiagnostic(diag) {
     && new Set(diag.conditionIds).size === diag.conditionIds.length;
 }
 
+function isValidSourceCfgAudit(audit, current, baseline) {
+  if (!audit || typeof audit !== 'object') return false;
+  if (audit.schema !== 'hex-source-cfg-audit-v1') return false;
+  if (typeof audit.head !== 'string' || !audit.head || audit.head !== current?.commitSha) return false;
+  if (typeof audit.base !== 'string' || !audit.base || audit.base !== baseline?.commitSha) return false;
+  if (typeof audit.corpusSha256 !== 'string' || !audit.corpusSha256 ||
+      audit.corpusSha256 !== current?.corpusSha256 || audit.corpusSha256 !== baseline?.corpusSha256) return false;
+  if (typeof audit.referenceSourceSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(audit.referenceSourceSha256)) return false;
+  if (!audit.functions || typeof audit.functions !== 'object') return false;
+  return true;
+}
+
 // Fail-closed content and control-flow check for totalBytes >= 15% reductions.
-// Changed bodies require a matching supported ordered control proof. EVERY
-// baseline status===0 function must additionally preserve
-// 100% of its unique statements, unique branch conditions (if/while/for/switch),
+// Changed bodies require a matching supported ordered control proof or an
+// independently verified pre-structuring CFG bisimulation audit bound to exact
+// commit, corpus, and per-function SHA-256 identities. EVERY baseline
+// status===0 function must additionally preserve 100% of its unique statements,
 // unique statement bytes, unique calls, unique memory stores, and unique returns.
-export function verifyTotalBytesDeduplication(current, baseline) {
+export function verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudit = null } = {}) {
   const curDiags = current?.functionDiagnostics;
   const baseDiags = baseline?.functionDiagnostics;
   const curOverall = current?.overall;
@@ -1607,8 +1620,10 @@ export function verifyTotalBytesDeduplication(current, baseline) {
       reason: `functionDiagnostics succeeded count (${baseSuccessIds.length}) does not match baseline.overall.successCount (${baseOverall.successCount})`,
     };
   }
+  const auditValid = isValidSourceCfgAudit(sourceCfgAudit, current, baseline);
   let pairedCount = 0;
   let shrinkingFunctions = 0;
+  let sourceCfgProvedCount = 0;
   let baseUniqueStmts = 0;
   let curUniqueStmts = 0;
   let baseUniqueConds = 0;
@@ -1641,7 +1656,19 @@ export function verifyTotalBytesDeduplication(current, baseline) {
     curUniqueStmts += c.uniqueStatements;
     baseUniqueConds += b.uniqueConditions;
     curUniqueConds += c.uniqueConditions;
-    const provenControl = b.controlProofId !== null && b.controlProofId === c.controlProofId;
+    const auditEntry = auditValid && Object.hasOwn(sourceCfgAudit.functions, id)
+      ? sourceCfgAudit.functions[id]
+      : null;
+    const provenBySourceCfg = Boolean(
+      auditEntry
+      && Array.isArray(auditEntry.current)
+      && auditEntry.current[0] === 'proved'
+      && typeof auditEntry.currentSha256 === 'string' && auditEntry.currentSha256 === c.sha256
+      && typeof auditEntry.baselineSha256 === 'string' && auditEntry.baselineSha256 === b.sha256
+      && typeof auditEntry.referenceSha256 === 'string' && /^[0-9a-f]{64}$/.test(auditEntry.referenceSha256)
+    );
+    if (provenBySourceCfg) sourceCfgProvedCount++;
+    const provenControl = (b.controlProofId !== null && b.controlProofId === c.controlProofId) || provenBySourceCfg;
     curCoveredConds += provenControl ? Math.max(b.uniqueConditions, c.uniqueConditions) : c.uniqueConditions;
     baseUniqueBytes += b.uniqueStatementBytes;
     curUniqueBytes += c.uniqueStatementBytes;
@@ -1655,7 +1682,8 @@ export function verifyTotalBytesDeduplication(current, baseline) {
     const deficits = {};
     // Inclusion of statement/condition sets alone cannot preserve else,
     // loop, goto, break, ordering, or multiplicity. A changed body must have
-    // an independently matching ordered terminal proof, or fail closed.
+    // an independently matching ordered terminal proof or verified source-CFG
+    // bisimulation proof, or fail closed.
     if (b.sha256 !== c.sha256 && !provenControl) {
       deficits.controlFlow = { baseline: b.controlProofId, current: c.controlProofId };
     }
@@ -1687,6 +1715,7 @@ export function verifyTotalBytesDeduplication(current, baseline) {
       reason: `${droppedFunctions.length} function(s) lack verified semantic body/control-flow preservation`,
       pairedCount,
       shrinkingFunctions,
+      sourceCfgProvedCount,
       droppedCount: droppedFunctions.length,
       droppedSample: droppedFunctions.slice(0, 10),
     };
@@ -1704,12 +1733,14 @@ export function verifyTotalBytesDeduplication(current, baseline) {
       reason: 'aggregate unique semantic body metrics decreased',
       pairedCount,
       shrinkingFunctions,
+      sourceCfgProvedCount,
     };
   }
   return {
     verified: true,
     pairedCount,
     shrinkingFunctions,
+    sourceCfgProvedCount,
     uniqueStatementBytesDelta: curUniqueBytes - baseUniqueBytes,
     uniqueStatementsDelta: curUniqueStmts - baseUniqueStmts,
     uniqueConditionsDelta: curUniqueConds - baseUniqueConds,
@@ -1791,7 +1822,7 @@ export function compareFunctionEvidence(current, baseline, required = false) {
   return { regressions, changes };
 }
 
-export function compareCorpusReports(current, baseline, { requireFunctionEvidence = false } = {}) {
+export function compareCorpusReports(current, baseline, { requireFunctionEvidence = false, sourceCfgAudit = null } = {}) {
   const cur = current?.overall;
   const base = baseline?.overall;
   if (!cur || !base) {
@@ -1857,7 +1888,7 @@ export function compareCorpusReports(current, baseline, { requireFunctionEvidenc
     if (base.totalBytes > 0) {
       const dropRatio = (base.totalBytes - cur.totalBytes) / base.totalBytes;
       if (dropRatio >= MAX_TOTAL_BYTES_DROP_RATIO - eps) {
-        totalBytesDeduplication = verifyTotalBytesDeduplication(current, baseline);
+        totalBytesDeduplication = verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudit });
         if (!totalBytesDeduplication.verified) {
           regressions.push({
             metric: 'totalBytes',
@@ -2084,6 +2115,8 @@ function parseCliArgs(argv) {
     corpusPath: null,
     nativeBin: null,
     outPath: null,
+    recomparePath: null,
+    sourceCfgAuditPath: null,
     compareSpecified: false,
     comparePath: null,
     noClang: false,
@@ -2106,6 +2139,8 @@ function parseCliArgs(argv) {
     else if (a === '--corpus') opts.corpusPath = path.resolve(argv[++i]);
     else if (a === '--native-bin') opts.nativeBin = path.resolve(argv[++i]);
     else if (a === '--out') opts.outPath = path.resolve(argv[++i]);
+    else if (a === '--recompare') opts.recomparePath = path.resolve(argv[++i]);
+    else if (a === '--source-cfg-audit') opts.sourceCfgAuditPath = path.resolve(argv[++i]);
     else if (a === '--compare') {
       opts.compareSpecified = true;
       const next = argv[++i];
@@ -2131,7 +2166,40 @@ export function selectQualityClang(env = process.env) {
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const opts = parseCliArgs(process.argv.slice(2));
-  if (opts.corpusPath) {
+  if (opts.recomparePath) {
+    if (!opts.compareSpecified || !opts.comparePath || !fs.existsSync(opts.comparePath)) {
+      console.error(`G-RECOMPILE fail-closed: baseline file not found for --compare: ${opts.comparePath || '(missing path)'}`);
+      process.exit(1);
+    }
+    if (!fs.existsSync(opts.recomparePath)) {
+      console.error(`G-RECOMPILE fail-closed: report file not found for --recompare: ${opts.recomparePath}`);
+      process.exit(1);
+    }
+    const report = JSON.parse(fs.readFileSync(opts.recomparePath, 'utf8'));
+    const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
+    let sourceCfgAudit = null;
+    if (opts.sourceCfgAuditPath) {
+      if (!fs.existsSync(opts.sourceCfgAuditPath)) {
+        console.error(`G-RECOMPILE fail-closed: source-cfg audit not found: ${opts.sourceCfgAuditPath}`);
+        process.exit(1);
+      }
+      sourceCfgAudit = JSON.parse(fs.readFileSync(opts.sourceCfgAuditPath, 'utf8'));
+    }
+    const cmp = compareCorpusReports(report, baseline, {
+      requireFunctionEvidence: opts.includeFunctionEvidence,
+      sourceCfgAudit,
+    });
+    report.comparison = cmp;
+    if (opts.outPath) {
+      writeJsonAtomic(opts.outPath, report);
+    }
+    const { functionDiagnostics: _details, functionDeltas: _deltas, ...summary } = report;
+    console.log(JSON.stringify(summary, null, 2));
+    if (!cmp.ok) {
+      console.error('G-RECOMPILE regression detected:', JSON.stringify(cmp.regressions));
+      process.exit(1);
+    }
+  } else if (opts.corpusPath) {
     if (opts.compareSpecified) {
       if (!opts.comparePath || !fs.existsSync(opts.comparePath)) {
         console.error(`G-RECOMPILE fail-closed: baseline file not found for --compare: ${opts.comparePath || '(missing path)'}`);
@@ -2156,7 +2224,13 @@ if (isMain) {
     }
     if (opts.compareSpecified) {
       const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
-      const cmp = compareCorpusReports(report, baseline, { requireFunctionEvidence: opts.includeFunctionEvidence });
+      const sourceCfgAudit = opts.sourceCfgAuditPath
+        ? JSON.parse(fs.readFileSync(opts.sourceCfgAuditPath, 'utf8'))
+        : null;
+      const cmp = compareCorpusReports(report, baseline, {
+        requireFunctionEvidence: opts.includeFunctionEvidence,
+        sourceCfgAudit,
+      });
       report.comparison = cmp;
       report.functionDeltas = compareFunctionDiagnostics(report, baseline);
       console.log('Per-function byte deltas (diagnostic only):',

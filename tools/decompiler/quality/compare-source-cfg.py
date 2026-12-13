@@ -42,7 +42,13 @@ def audit(p):
    if k not in texts or not (evidence[k]['clang'] or {}).get('ok'):
     return ['unsupported',name+' C not valid']
    return mod.compare(row['text'],texts[k])
-  res[k]={'current':compare_side('current',b,cur),'baseline':compare_side('baseline',a,old)}
+  res[k]={
+   'current':compare_side('current',b,cur),
+   'baseline':compare_side('baseline',a,old),
+   'currentSha256':b[k]['textSha256'],
+   'baselineSha256':a[k]['textSha256'],
+   'referenceSha256':row['sha256'],
+  }
   # Classify a prior-emitter mismatch against the reference separately.
   # Keep both original strict verdicts unchanged; never authorize a gate
   # exception from this diagnostic. Only run when current was proved and
@@ -50,7 +56,8 @@ def audit(p):
   if res[k]['current'][0]=='proved' and res[k]['baseline'][0]=='mismatch' and k in old and (a[k]['clang'] or {}).get('ok'):
    res[k]['baselineBoundaryDiagnostic']=mod.compare(row['text'],old[k],diagnose_reference_boundary=True)
  result={'schema':'hex-source-cfg-audit-v1','head':head['commitSha'],'base':base['commitSha'],
-         'corpusSha256':head['corpusSha256'],'summary':dict(collections.Counter(x['current'][0] for x in res.values())),
+         'corpusSha256':head['corpusSha256'],'referenceSourceSha256':ref['referenceSourceSha256'],
+         'summary':dict(collections.Counter(x['current'][0] for x in res.values())),
          'functions':res}
  (p/'source-cfg-audit.json').write_text(json.dumps(result,indent=2)+'\n')
  print(json.dumps(result['summary'],sort_keys=True))
