@@ -834,12 +834,20 @@ export async function runFinalHeadAdmissionController({ github, context, core, d
 
 // Planning never writes statuses. Each selected head is re-evaluated by a
 // matrix writer holding the same concurrency group as event-driven writers.
-export async function planFinalHeadAdmissionTargets({ github, context, core, dispatchPrNumber = '' }) {
+export async function planFinalHeadAdmissionTargets({
+  github, context, core, dispatchPrNumber = '', dispatchHeadSha = '',
+}) {
   const { owner, repo } = context.repo;
   const defaultBranch = context.payload.repository?.default_branch;
   if (!defaultBranch) throw new Error('final-head-admission-default-branch-unknown');
   const number = positiveInteger(dispatchPrNumber);
   if (String(dispatchPrNumber).trim() && number === null) throw new Error('invalid admission PR number');
+  const rawHeadSha = String(dispatchHeadSha ?? '').trim();
+  const expectedSha = rawHeadSha
+    ? (/^[0-9a-f]{40}$/i.test(rawHeadSha) ? rawHeadSha.toLowerCase() : null)
+    : '';
+  if (rawHeadSha && expectedSha === null) throw new Error('invalid admission head sha');
+  if (expectedSha && number === null) throw new Error('admission head sha requires PR number');
   const listOpenPulls = () => github.paginate(github.rest.pulls.list, {
     owner, repo, state: 'open', base: defaultBranch, per_page: 100,
   });
@@ -871,6 +879,10 @@ export async function planFinalHeadAdmissionTargets({ github, context, core, dis
     if (pr.state !== 'open' || pr.base?.ref !== defaultBranch) continue;
     const sha = pr.head?.sha;
     if (!/^[0-9a-f]{40}$/i.test(string(sha)) || !positiveInteger(pr.number)) throw new Error('invalid admission planner head');
+    if (expectedSha && sha.toLowerCase() !== expectedSha) {
+      core?.info?.(`Admission planner: ignoring #${pr.number} because head moved (${sha} != ${expectedSha})`);
+      continue;
+    }
     const target = { number: pr.number, sha };
     if (number !== null) { targets.push(target); continue; }
     try {
