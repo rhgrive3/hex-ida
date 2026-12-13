@@ -2325,9 +2325,27 @@ HexStatus propagate_ssa_types(
               const IrType& dt = ctx.type_at(d);
               const IrInst& di = fn.insts[d];
               if (dt.kind == TypeKind::PTR ||
-                  (dt.kind == TypeKind::STRUCT_OFFSET && dt.struct_offset == 0 && dt.bit_width == 0u) ||
-                  di.op == OP_ADD || di.op == OP_SUB) {
-                if (dt.kind != TypeKind::PTR && dt.kind != TypeKind::STRUCT_OFFSET) all_addr = false;
+                  (dt.kind == TypeKind::STRUCT_OFFSET && dt.struct_offset == 0 && dt.bit_width == 0u)) {
+                continue;
+              }
+              if (di.op == OP_ADD || di.op == OP_SUB) {
+                // Review 4906147807: `base +/- k` is an address only when its
+                // base is one; a loaded field value plus a constant is still
+                // an integer. Follow the non-constant (base) operand.
+                if (dt.kind != TypeKind::STRUCT_OFFSET) { all_addr = false; break; }
+                uint32_t next = kNoVal;
+                if (ctx.is_const(di.src1)) {
+                  next = di.src0;
+                } else if (di.op == OP_ADD && ctx.is_const(di.src0)) {
+                  next = di.src1;
+                } else {
+                  const bool p0 = ctx.valid_val(di.src0) && is_pointer_like(ctx.type_at(di.src0));
+                  const bool p1 = di.op == OP_ADD && ctx.valid_val(di.src1) &&
+                                  is_pointer_like(ctx.type_at(di.src1));
+                  if (p0 != p1) next = p0 ? di.src0 : di.src1;
+                }
+                if (next == kNoVal || work_n >= kAddrWork) { all_addr = false; break; }
+                work[work_n++] = next;
                 continue;
               }
               if (di.op == OP_COPY) {

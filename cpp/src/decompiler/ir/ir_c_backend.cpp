@@ -1016,6 +1016,83 @@ struct LoweringCtx {
     return false;
   }
 
+  // PR #10061 reviews 4906173987 / 4906177383: an address index register
+  // holds a W-zero-extended value only when every reaching definition is a
+  // 32-bit register write. SSA gives PHIs (and full-width COPYs) of W writes
+  // width 64, so trace through them; cycles are visited once, and any
+  // non-32-bit definition or an exhausted budget answers false (no
+  // conversion is added then).
+  bool index_reg_w_zero_extended(uint32_t id) const {
+    if (id == kNoVal || id >= inst_count) return false;
+    constexpr uint32_t kBudget = 32u;
+    uint32_t work[kBudget];
+    uint32_t seen[kBudget];
+    uint32_t work_n = 0u;
+    uint32_t seen_n = 0u;
+    work[work_n++] = id;
+    while (work_n > 0u) {
+      const uint32_t cur = work[--work_n];
+      if (cur == kNoVal || cur >= inst_count) return false;
+      bool dup = false;
+      for (uint32_t k = 0u; k < seen_n; ++k) {
+        if (seen[k] == cur) { dup = true; break; }
+      }
+      if (dup) continue;
+      if (seen_n >= kBudget) return false;
+      seen[seen_n++] = cur;
+      const IrInst& ins = insts[cur];
+      if (ins.width == 32u) continue;
+      if (ins.op == OP_COPY && ins.width == 64u) {
+        if (work_n >= kBudget) return false;
+        work[work_n++] = ins.src0;
+        continue;
+      }
+      if (ins.op == OP_PHI && ins.width == 64u && phi_args != nullptr && ins.phi_cnt > 0u &&
+          ins.phi_off <= phi_arg_count && ins.phi_cnt <= phi_arg_count - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          if (work_n >= kBudget) return false;
+          work[work_n++] = phi_args[ins.phi_off + k].val;
+        }
+        continue;
+      }
+      return false;
+    }
+    return seen_n > 0u;
+  }
+
+  // Normalizes a register used as an address index before it is printed as a
+  // C subscript or offset. The address uses the full 64-bit X register, but
+  // the index may be printed with a narrower C type; what the high bits hold
+  // depends on the definitions' register write width, not on the C type:
+  //  - a 32-bit (W) write zero-extends, so a signed narrow type (`ldr w2`
+  //    typed int32_t, `ldrsb w2` typed int8_t) must go through uint32_t
+  //    (reviews 4906044731 / 4906141596);
+  //  - a 64-bit write of a narrow-typed value (`ldrsw x2` typed int32_t)
+  //    already matches C's own conversion of that type.
+  CExpr* normalize_address_index(CExpr* idx, uint32_t idx_id, uint64_t pc, uint32_t blk) const {
+    const bool idx_narrow =
+        idx != nullptr && idx->kind != CEXPR_CONST_INT && idx->type.ptr_depth == 0u &&
+        (idx->type.kind == CTYPE_INT || idx->type.kind == CTYPE_UINT) &&
+        idx->type.width_bits > 0u && idx->type.width_bits < 64u;
+    if (idx_narrow && (idx->type.kind == CTYPE_INT || idx->type.width_bits < 32u) &&
+        index_reg_w_zero_extended(idx_id)) {
+      return required_cast(CType::u(32u), idx, pc, blk);
+    }
+    return idx;
+  }
+
+  // Review 4906147802: a 64-bit unsigned register that encodes a negative
+  // displacement (UINT64_MAX for -1) is out of range as a C subscript; index
+  // with its two's-complement signed value.
+  CExpr* signed_subscript(CExpr* sub, uint64_t pc, uint32_t blk) const {
+    if (sub != nullptr && sub->kind != CEXPR_CONST_INT && sub->type.ptr_depth == 0u &&
+        sub->type.width_bits == 64u &&
+        (sub->type.kind == CTYPE_UINT || sub->type.kind == CTYPE_CUSTOM)) {
+      return required_cast(CType::i(64u), sub, pc, blk);
+    }
+    return sub;
+  }
+
   CExpr* build_mem_lvalue(uint32_t inst_idx, uint32_t addr_val, uint8_t mem_bytes,
                           bool is_signed, bool is_fp, uint64_t pc, uint32_t blk,
                           uint32_t depth, const CType* elem_ty_override = nullptr,
@@ -1114,6 +1191,10 @@ struct LoweringCtx {
         // A register inferred to be a pointer in another use is still an
         // integer byte offset in the original address calculation.
         if (pointer_index(idx)) return original_byte_lvalue();
+        // Reviews 4906044731 / 4906141596 / 4906154298: normalize before
+        // every index form, including the user-renamed integer base.
+        const uint32_t idx_id = (base_id == pa.base_val) ? pa.index_val : pa.base_val;
+        idx = normalize_address_index(idx, idx_id, pc, blk);
         const bool exact_scale = (pa.scale == 0u || pa.scale == static_cast<uint32_t>(mem_bytes));
         const IrVarNameEntry* base_ve = name_table ? name_table->find_var_by_inst(base_id) : nullptr;
         const bool user_named_exact =
@@ -1124,34 +1205,13 @@ struct LoweringCtx {
           // A user rename identifies the expression, not its type.
           // Keep the inferred scale but never index the integer directly.
           base = required_cast(CType::ptr_to(elem_ty), base, pc, blk);
-          return builder->make_index(base, idx, elem_ty, pc, blk);
-        }
-        // PR #10061 reviews 4906044731 / 4906141596: the address uses the
-        // full 64-bit X register, but the index may be printed with a
-        // narrower C type. What the high bits hold depends on the defining
-        // instruction's register write width, not on the C type:
-        //  - a 32-bit (W) write zero-extends, so a signed narrow type
-        //    (`ldr w2` typed int32_t, `ldrsb w2` typed int8_t) must go
-        //    through uint32_t;
-        //  - a 64-bit write of a narrow-typed value (`ldrsw x2` typed
-        //    int32_t) already matches C's own conversion of that type.
-        // Without this, `a1[idx]` sign-extends a W value, and `idx * 8`
-        // wraps at 32 bits in the byte-address form.
-        const uint32_t idx_id = (base_id == pa.base_val) ? pa.index_val : pa.base_val;
-        const bool idx_narrow =
-            idx != nullptr && idx->kind != CEXPR_CONST_INT && idx->type.ptr_depth == 0u &&
-            (idx->type.kind == CTYPE_INT || idx->type.kind == CTYPE_UINT) &&
-            idx->type.width_bits > 0u && idx->type.width_bits < 64u;
-        const bool idx_w_write = idx_id != kNoVal && idx_id < inst_count && insts[idx_id].width == 32u;
-        if (idx_narrow && idx_w_write &&
-            (idx->type.kind == CTYPE_INT || idx->type.width_bits < 32u)) {
-          idx = required_cast(CType::u(32u), idx, pc, blk);
+          return builder->make_index(base, signed_subscript(idx, pc, blk), elem_ty, pc, blk);
         }
         const bool exact_scale_for_index =
             (pa.scale == static_cast<uint32_t>(mem_bytes)) || (pa.scale == 0u && mem_bytes == 1u);
         if (!long_slot_register_index && base_is_ptr && base->kind != CEXPR_CONST_INT &&
             !ptr_needs_cast(base->type, elem_ty, for_store) && exact_scale_for_index) {
-          return builder->make_index(base, idx, elem_ty, pc, blk);
+          return builder->make_index(base, signed_subscript(idx, pc, blk), elem_ty, pc, blk);
         }
         const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
         CExpr* base_uptr = builder->make_cast(uptr_ty, base, pc, blk);
@@ -1159,9 +1219,11 @@ struct LoweringCtx {
         if (pa.scale > 1u && off != nullptr && off->kind != CEXPR_CONST_INT &&
             off->type.ptr_depth == 0u &&
             (off->type.kind == CTYPE_INT || off->type.kind == CTYPE_UINT) &&
-            off->type.width_bits > 0u && off->type.width_bits < 64u) {
-          // Scale in 64 bits (review 4906044731); `off` is already uint32_t
-          // for a W write, so this zero- or sign-extends as the register did.
+            !(off->type.kind == CTYPE_UINT && off->type.width_bits == 64u)) {
+          // Scale in unsigned 64-bit arithmetic: a narrow index must not wrap
+          // at 32 bits (review 4906044731) and a signed 64-bit index must not
+          // overflow (review 4906147806). `off` is already uint32_t for a W
+          // write, so this zero- or sign-extends as the register did.
           off = required_cast(CType::u(64u), off, pc, blk);
         }
         if (pa.scale > 1u) {
@@ -1224,6 +1286,9 @@ struct LoweringCtx {
           CExpr* base = strip_const_ptr_for_store(build_val_expr(pa.base_val, depth + 1u));
           CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
           if (pointer_index(idx)) return original_byte_lvalue();
+          // Review 4906177388: `base[idx].field` indexes with the same
+          // register as the array form and needs the same normalization.
+          idx = signed_subscript(normalize_address_index(idx, pa.index_val, pc, blk), pc, blk);
           CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
           return builder->make_field(elem, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
                                      false, elem_ty, pc, blk);
@@ -3040,6 +3105,25 @@ struct LoweringCtx {
               CExpr* slot_val = build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk,
                                                  depth + 1u, &slot_ty);
               return required_cast(eff_ty, slot_val, pc, blk);
+            }
+          }
+          // PR #10061 review 4905572451 follow-up (review 4906147800): when the
+          // slot is declared as a 64-bit integer (`long long* a1`,
+          // `uint64_t* a1`) but the loaded value is used as a pointer, read
+          // the integer object with its declared type and convert the bits
+          // through uintptr_t, instead of reading it through a pointer lvalue.
+          if (slot_typed_by_base && base_ct.ptr_depth == 1u) {
+            CType slot_ty = base_ct;
+            slot_ty.ptr_depth = 0u;
+            slot_ty.is_const = false;
+            const bool int64_slot =
+                ((slot_ty.kind == CTYPE_INT || slot_ty.kind == CTYPE_UINT) && slot_ty.width_bits == 64u) ||
+                (slot_ty.kind == CTYPE_CUSTOM && is_preserved_long_spelling(slot_ty.custom_name));
+            if (int64_slot) {
+              CExpr* slot_val = build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk,
+                                                 depth + 1u, &slot_ty);
+              const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+              return required_cast(eff_ty, required_cast(uptr_ty, slot_val, pc, blk), pc, blk);
             }
           }
         }
