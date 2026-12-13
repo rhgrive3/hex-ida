@@ -101,7 +101,7 @@ import { resolveABIPlugin } from '../js/targets/abi/index.js';
     args:[{ type:'uint64_t', bits:64 }, { type:'__int128', bits:128, alignmentBytes:16 }],
   } });
   assert.equal(result.arguments[0].reg, 'x0');
-  assert.deepEqual(result.arguments[1].regs, ['x2','x3']);
+  assert.deepEqual(result.arguments[1].regs, ['x1','x2']);
 }
 
 // #959: Apple anonymous variadic arguments are stack-only; do not inherit the

@@ -60,8 +60,8 @@ test('1. [P0] AAPCS64 places >8B..<=16B composite entirely on stack when 8 - gp 
   assert.equal(res12.srcs.some((s) => s.reg === 'x7'), false);
 });
 
-test('2. [P0] Darwin ARM64 aligns 16B natural-alignment GP arguments to even register numbers', () => {
-  // Case A: uint64_t (x0), then __int128 (alignmentBytes=16) -> must skip x1 and use x2..x3
+test('2. [P0] Darwin ARM64 allocates 16B natural-alignment GP arguments at odd registers without C.8 rounding', () => {
+  // Case A: uint64_t (x0), then __int128 (alignmentBytes=16) -> Apple Darwin uses odd x1..x2
   const resScalar = DARWIN_ARM64_ABI.classifyArguments({
     callPrototype: {
       parameters: [
@@ -72,9 +72,9 @@ test('2. [P0] Darwin ARM64 aligns 16B natural-alignment GP arguments to even reg
   });
   assert.equal(resScalar.arguments[0].reg, 'x0');
   assert.equal(resScalar.arguments[1].location, 'register');
-  assert.deepEqual(resScalar.arguments[1].regs, ['x2', 'x3']);
+  assert.deepEqual(resScalar.arguments[1].regs, ['x1', 'x2']);
 
-  // Case B: uint64_t (x0), then 16B-aligned composite -> must skip x1 and use x2..x3
+  // Case B: uint64_t (x0), then 16B-aligned composite -> Apple Darwin uses odd x1..x2
   const resAgg = DARWIN_ARM64_ABI.classifyArguments({
     callPrototype: {
       parameters: [
@@ -94,9 +94,9 @@ test('2. [P0] Darwin ARM64 aligns 16B natural-alignment GP arguments to even reg
     },
   });
   assert.equal(resAgg.arguments[1].location, 'register');
-  assert.deepEqual(resAgg.arguments[1].regs, ['x2', 'x3']);
+  assert.deepEqual(resAgg.arguments[1].regs, ['x1', 'x2']);
 
-  // Case C: 7 uint64_t args (gp=7), then __int128 -> gp rounds to 8 -> spills to stack
+  // Case C: 7 uint64_t args (gp=7), then __int128 -> only x7 left (gp+2 > 8) -> spills to stack
   const sevenInts = Array.from({ length: 7 }, () => ({ type: 'uint64_t', bits: 64 }));
   const resSpill = DARWIN_ARM64_ABI.classifyArguments({
     callPrototype: {
