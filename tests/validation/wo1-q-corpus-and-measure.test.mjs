@@ -735,6 +735,19 @@ test('WO1-Q: file-scope typedefs with trailing __attribute__ count as types (PR1
     '}',
   ].join('\n');
   assert.deepEqual(analyzeDecompiledC(missingIdentSrc).undeclaredNames, ['ghost_val']);
+
+  // Attributed function-pointer typedef: trailing `(int) __attribute__((packed))` must extract `handler`.
+  const fnPtrTypedefSrc = [
+    '#include <stdint.h>',
+    'typedef void (*handler)(int) __attribute__((packed));',
+    'void f(handler cb)',
+    '{',
+    '    handler local_cb;',
+    '    local_cb = cb;',
+    '    local_cb(1);',
+    '}',
+  ].join('\n');
+  assert.deepEqual(analyzeDecompiledC(fnPtrTypedefSrc).undeclaredNames, []);
 });
 
 test('WO1-Q: new metric extraction cannot compare against an older baseline', async () => {

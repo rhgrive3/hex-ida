@@ -3,7 +3,9 @@
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_expr_simplify.hpp"
@@ -3256,7 +3258,7 @@ static void test_magic_division_provenance() {
 }
 
 static void test_negative_const_add_sub_and_shift_sext_readability() {
-  uint8_t buf[256 * 1024];
+  static uint8_t buf[256 * 1024];
   hex::Arena arena;
   arena.init_fixed(buf, sizeof(buf));
   IrInst insts[32]{};
@@ -3343,21 +3345,24 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
 
   IrCBackendConfig cfg{};
   cfg.naming.default_func_name = "neg_off_and_sext";
+  cfg.naming.default_func_name_len = 16u;
   cfg.ret_type = CType::i(64u);
   cfg.printer.emit_stdint_header = true;
 
   const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
   CHECK(res.ok && !res.validate_failed());
   CHECK(res.printed.text != nullptr);
-  CHECK(std::strstr(res.printed.text, "a1 - 16") != nullptr);
+  CHECK(std::strstr(res.printed.text, "v1 = a1 - 16;") != nullptr);
   CHECK(std::strstr(res.printed.text, "0xFFFFFFFFFFFFFFF0") == nullptr);
   CHECK(std::strstr(res.printed.text, "<< 32") == nullptr);
   CHECK(std::strstr(res.printed.text, ">> 32") == nullptr);
-  CHECK(std::strstr(res.printed.text, "(int32_t)") != nullptr);
+  CHECK(std::strstr(res.printed.text, "return (int64_t)(int32_t)v1;") != nullptr);
+  const std::string c_sext(res.printed.text);
 
   // PR #10060 review executable regressions (Devin BUG_0001 & BUG_0002):
   // 1) csel_w_neg_lsr: CSEL W (0 or 1) + 0xfffffff0 -> LSR W #28 must return 15u (not -1 / 0xffffffffu).
   // 2) csel_x_wconst_add64: CSEL X (1 or 0) + (W-const 0xffffffff) must return 0x100000000ULL when a1!=0 (not 0).
+  // 3) neg_off_and_sext: runtime verification of negative offset + sign extension.
   {
     static uint8_t out_mem[256 * 1024];
     static uint8_t scr_mem[256 * 1024];
@@ -3387,29 +3392,72 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
     decomp(w_csel_lsr, 7u, "csel_w_neg_lsr", &c1);
     decomp(w_csel_add64, 6u, "csel_x_wconst_add64", &c2);
 
-    const std::string base_tmp = "/tmp/hex_pr10060_devin_reg_" + std::to_string(static_cast<long>(getpid()));
-    const std::string c_path = base_tmp + ".c";
-    const std::string b_path = base_tmp + ".bin";
-    std::FILE* fp = std::fopen(c_path.c_str(), "w");
-    CHECK(fp != nullptr);
+    auto run_argv = [](const std::vector<const char*>& argv) -> int {
+      const pid_t pid = fork();
+      if (pid < 0) return -1;
+      if (pid == 0) {
+        execvp(argv[0], const_cast<char* const*>(argv.data()));
+        _exit(127);
+      }
+      int status = 0;
+      if (waitpid(pid, &status, 0) < 0) return -1;
+      return (WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+    };
+
+    const char* cc_bin = nullptr;
+    for (const char* cand : {"clang", "gcc", "cc"}) {
+      if (run_argv({cand, "--version", nullptr}) == 0) {
+        cc_bin = cand;
+        break;
+      }
+    }
+    CHECK(cc_bin != nullptr);
+
+    const char* tmp_env = std::getenv("TMPDIR");
+    std::string dir_tmpl = (tmp_env && tmp_env[0] != '\0') ? std::string(tmp_env) : std::string("/tmp");
+    while (!dir_tmpl.empty() && dir_tmpl.back() == '/') dir_tmpl.pop_back();
+    dir_tmpl += "/hex_pr10060_reg_XXXXXX";
+    std::vector<char> tmpl_buf(dir_tmpl.begin(), dir_tmpl.end());
+    tmpl_buf.push_back('\0');
+    char* created_dir = mkdtemp(tmpl_buf.data());
+    CHECK(created_dir != nullptr);
+
+    struct TempDirGuard {
+      std::string dir;
+      std::string c_file;
+      std::string bin_file;
+      void cleanup() const {
+        if (!c_file.empty()) std::remove(c_file.c_str());
+        if (!bin_file.empty()) std::remove(bin_file.c_str());
+        if (!dir.empty()) rmdir(dir.c_str());
+      }
+      ~TempDirGuard() { cleanup(); }
+    } guard{std::string(created_dir),
+            std::string(created_dir) + "/reg.c",
+            std::string(created_dir) + "/reg.bin"};
+
+    std::FILE* fp = std::fopen(guard.c_file.c_str(), "w");
+    if (!fp) { guard.cleanup(); CHECK(false); }
     std::fprintf(fp,
-                 "#include <stdint.h>\n#include <stdio.h>\n%s\n%s\n"
+                 "#include <stdint.h>\n#include <stdio.h>\n%s\n%s\n%s\n"
                  "int main(void) {\n"
                  "  if ((uint32_t)csel_w_neg_lsr(0) != 15u) return 1;\n"
                  "  if ((uint32_t)csel_w_neg_lsr(1) != 15u) return 2;\n"
                  "  if ((uint64_t)csel_x_wconst_add64(0) != 0xffffffffULL) return 3;\n"
                  "  if ((uint64_t)csel_x_wconst_add64(1) != 0x100000000ULL) return 4;\n"
                  "  if ((uint64_t)csel_x_wconst_add64(42) != 0x100000000ULL) return 5;\n"
+                 "  if ((int64_t)neg_off_and_sext(0ULL) != -16LL) return 6;\n"
+                 "  if ((int64_t)neg_off_and_sext(0x100000010ULL) != 0LL) return 7;\n"
                  "  return 0;\n"
                  "}\n",
-                 c1.c_str(), c2.c_str());
-    CHECK(std::fclose(fp) == 0);
-    const std::string cc_cmd = "clang -x c -std=gnu11 -O1 " + c_path + " -o " + b_path;
-    const int cc_rc = std::system(cc_cmd.c_str());
-    CHECK(cc_rc == 0);
-    const int run_rc = std::system(b_path.c_str());
-    std::remove(c_path.c_str());
-    std::remove(b_path.c_str());
+                 c_sext.c_str(), c1.c_str(), c2.c_str());
+    const int close_rc = std::fclose(fp);
+    if (close_rc != 0) { guard.cleanup(); CHECK(false); }
+    const int cc_rc = run_argv({cc_bin, "-x", "c", "-std=gnu11", "-O1",
+                                guard.c_file.c_str(), "-o", guard.bin_file.c_str(), nullptr});
+    if (cc_rc != 0) { guard.cleanup(); CHECK(false); }
+    const int run_rc = run_argv({guard.bin_file.c_str(), nullptr});
+    guard.cleanup();
     CHECK(run_rc == 0);
   }
 }

@@ -2426,7 +2426,7 @@ static void test_deep_call_free_and_deep_call_expr_chains() {
 }
 
 static void test_z3_proved_cast_collapse_and_bitcast_identity() {
-  uint8_t buf[256 * 1024];
+  static uint8_t buf[256 * 1024];
   hex::Arena arena;
   arena.init_fixed(buf, sizeof(buf));
   CAstBuilder b(&arena);
@@ -2554,6 +2554,8 @@ static void test_z3_proved_cast_collapse_and_bitcast_identity() {
   assert(!contains(pr.text, "(void*)(void*)"));
   assert(!contains(pr.text, "(uint64_t*)(void*)"));
   assert(!contains(pr.text, "(uint64_t)(void*)"));
+  assert(contains(pr.text, "r_vp = (void*)((uint64_t)p + 8);"));
+  assert(contains(pr.text, "r_u64p = (uint64_t*)((uint64_t)p + 8);"));
   assert(contains(pr.text, "r_u64_a = (uint64_t)p + 8;"));
   assert(contains(pr.text, "r_u64_b = (uint64_t)a_u32;"));
   assert(contains(pr.text, "r_bc = a_u32;"));

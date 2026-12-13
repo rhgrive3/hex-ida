@@ -250,6 +250,36 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
         }
         if (nameIdx > headerStart && tokens[nameIdx]?.kind === 'ident' && !C_KEYWORDS.has(tokens[nameIdx].text)) {
           typeKeywords.add(tokens[nameIdx].text);
+        } else if (nameIdx > headerStart && tokens[nameIdx]?.kind === 'punct' && tokens[nameIdx].text === ')') {
+          // Handle function-pointer typedefs such as `typedef void (*handler)(int) __attribute__((packed));`.
+          // Walk past trailing parameter-list `(...)` groups to the declarator `(* name)` group.
+          let k = nameIdx;
+          while (k > headerStart && tokens[k]?.kind === 'punct' && tokens[k].text === ')') {
+            let depth = 0;
+            let openIdx = k;
+            while (openIdx > headerStart) {
+              if (tokens[openIdx].kind === 'punct' && tokens[openIdx].text === ')') depth++;
+              else if (tokens[openIdx].kind === 'punct' && tokens[openIdx].text === '(') {
+                depth--;
+                if (depth === 0) break;
+              }
+              openIdx--;
+            }
+            if (depth !== 0) break;
+            // Check if this parenthesized group contains `(* <ident>)` (or `(* const <ident>)`).
+            let inner = openIdx + 1;
+            let sawStar = false;
+            while (inner < k && ((tokens[inner].kind === 'punct' && tokens[inner].text === '*') ||
+                                 (tokens[inner].kind === 'ident' && C_QUALIFIERS.has(tokens[inner].text)))) {
+              if (tokens[inner].text === '*') sawStar = true;
+              inner++;
+            }
+            if (sawStar && inner === k - 1 && tokens[inner]?.kind === 'ident' && !C_KEYWORDS.has(tokens[inner].text)) {
+              typeKeywords.add(tokens[inner].text);
+              break;
+            }
+            k = openIdx - 1;
+          }
         }
       } else {
         // File-scope object declaration, e.g. `extern unsigned char unk_1000[];`.
