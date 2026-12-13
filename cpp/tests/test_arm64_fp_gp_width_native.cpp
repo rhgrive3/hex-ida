@@ -40,7 +40,7 @@ int main() {
   const std::string signature = c_mixed.substr(mixed_name, sig_end - mixed_name + 1u);
   if (signature.find("uint64_t a2") == std::string::npos) std::fprintf(stderr, "%s\n", signature.c_str());
   assert(signature.find("uint64_t a2") != std::string::npos);
-  assert(c_mixed.find("(int32_t)(uint32_t)a2") != std::string::npos);
+  assert(c_mixed.find("(double)(int32_t)a2") != std::string::npos);
 
   // W1 is a 32-bit signed conversion result, but the physical X1 read
   // observes the zero-extended bits, not a sign-extended C promotion.

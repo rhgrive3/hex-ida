@@ -68,7 +68,7 @@ export const DEFAULT_CLANG_TIMEOUT_MS = 30_000;
 export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
-export const CORPUS_MEASUREMENT_VERSION = 12; // Include exact closed-prefix evidence in ordered control-flow proofs.
+export const CORPUS_MEASUREMENT_VERSION = 13; // Recognize typedef names followed by GNU attributes when counting undeclared names (#10060).
 
 const C_TYPE_KEYWORDS = new Set([
   'char', 'const', 'double', 'enum', 'float', 'int', 'long', 'restrict', 'short',
@@ -751,9 +751,64 @@ export function analyzeDecompiledC(text, { runClang = false } = {}) {
       braceDepth++;
     } else if (t.text === '}') braceDepth--;
     else if (t.text === ';' && braceDepth === 0 && parenDepth === 0) {
-      if (tokens[headerStart]?.text === 'typedef' &&
-          tokens[i - 1]?.kind === 'ident') {
-        typeKeywords.add(tokens[i - 1].text);
+      if (tokens[headerStart]?.text === 'typedef') {
+        // Regression PR1-UNDECL-TO: recognize typedefs with trailing GNU attributes
+        // such as `typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));`.
+        // Without this, `hex_vec128_t` (and union members typed `hex_vec128_t to;`) were
+        // falsely reported as undeclared identifiers whenever no other union bitcast
+        // declared a member named `to`.
+        let nameIdx = i - 1;
+        while (nameIdx >= headerStart + 2 && tokens[nameIdx]?.kind === 'punct' && tokens[nameIdx].text === ')') {
+          let depth = 0;
+          let k = nameIdx;
+          while (k > headerStart) {
+            if (tokens[k].kind === 'punct' && tokens[k].text === ')') depth++;
+            else if (tokens[k].kind === 'punct' && tokens[k].text === '(') {
+              depth--;
+              if (depth === 0) break;
+            }
+            k--;
+          }
+          if (depth === 0 && k > headerStart && tokens[k - 1]?.kind === 'ident' &&
+              (tokens[k - 1].text === '__attribute__' || tokens[k - 1].text === '__attribute')) {
+            nameIdx = k - 2;
+          } else {
+            break;
+          }
+        }
+        if (nameIdx > headerStart && tokens[nameIdx]?.kind === 'ident' && !C_KEYWORDS.has(tokens[nameIdx].text)) {
+          typeKeywords.add(tokens[nameIdx].text);
+        } else if (nameIdx > headerStart && tokens[nameIdx]?.kind === 'punct' && tokens[nameIdx].text === ')') {
+          // Handle function-pointer typedefs such as `typedef void (*handler)(int) __attribute__((packed));`.
+          // Walk past trailing parameter-list `(...)` groups to the declarator `(* name)` group.
+          let k = nameIdx;
+          while (k > headerStart && tokens[k]?.kind === 'punct' && tokens[k].text === ')') {
+            let depth = 0;
+            let openIdx = k;
+            while (openIdx > headerStart) {
+              if (tokens[openIdx].kind === 'punct' && tokens[openIdx].text === ')') depth++;
+              else if (tokens[openIdx].kind === 'punct' && tokens[openIdx].text === '(') {
+                depth--;
+                if (depth === 0) break;
+              }
+              openIdx--;
+            }
+            if (depth !== 0) break;
+            // Check if this parenthesized group contains `(* <ident>)` (or `(* const <ident>)`).
+            let inner = openIdx + 1;
+            let sawStar = false;
+            while (inner < k && ((tokens[inner].kind === 'punct' && tokens[inner].text === '*') ||
+                                 (tokens[inner].kind === 'ident' && C_QUALIFIERS.has(tokens[inner].text)))) {
+              if (tokens[inner].text === '*') sawStar = true;
+              inner++;
+            }
+            if (sawStar && inner === k - 1 && tokens[inner]?.kind === 'ident' && !C_KEYWORDS.has(tokens[inner].text)) {
+              typeKeywords.add(tokens[inner].text);
+              break;
+            }
+            k = openIdx - 1;
+          }
+        }
       } else {
         // File-scope object declaration, e.g. `extern unsigned char unk_1000[];`.
         let j = headerStart;
