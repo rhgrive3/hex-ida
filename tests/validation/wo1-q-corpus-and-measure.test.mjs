@@ -22,6 +22,7 @@ import {
   compareCorpusReports,
   compareFunctionDiagnostics,
   extractSemanticBodyMetrics,
+  getReferenceCfgStructurerSha256,
   isEmptyDecompiledOutput,
   measureCorpus,
   runNativeCorpus,
@@ -1259,13 +1260,15 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
   // Without sourceCfgAudit, loop-containing bodies lack terminalControlProof and fail closed.
   assert.equal(verifyTotalBytesDeduplication(cur, base).verified, false);
 
+  const realRefSha = getReferenceCfgStructurerSha256();
+  assert.match(realRefSha, /^[0-9a-f]{64}$/);
   const validAudit = {
     schema: 'hex-source-cfg-audit-v1',
     head: '2'.repeat(40),
     base: '1'.repeat(40),
     referenceCommitSha: '1'.repeat(40),
     corpusSha256: 'a'.repeat(64),
-    referenceSourceSha256: 'b'.repeat(64),
+    referenceSourceSha256: realRefSha,
     functions: {
       0: {
         current: ['proved', 12],
@@ -1276,11 +1279,12 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
       },
     },
   };
-  const ok = verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: validAudit });
+  const rawDigest = 'e'.repeat(64);
+  const ok = verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: validAudit, sourceCfgAuditRawSha256: rawDigest });
   assert.equal(ok.verified, true);
   assert.equal(ok.sourceCfgProvedCount, 1);
-  assert.match(ok.sourceCfgAuditSha256, /^[0-9a-f]{64}$/);
-  assert.equal(ok.referenceSourceSha256, 'b'.repeat(64));
+  assert.equal(ok.sourceCfgAuditSha256, rawDigest);
+  assert.equal(ok.referenceSourceSha256, realRefSha);
 
   // HeyDeer PRRT_kwDOTzQT387DaS22: reference built from HEAD (instead of baseline) MUST fail closed.
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
@@ -1290,13 +1294,21 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
     sourceCfgAudit: { ...validAudit, referenceCommitSha: undefined },
   }).verified, false);
 
-  // Negative controls: any provenance tamper, non-proved verdict, or dropped statement MUST fail closed.
+  // Negative controls: any provenance tamper, non-proved verdict, missing entry, or dropped statement MUST fail closed.
   assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, head: '9'.repeat(40) } }).verified, false);
   assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, corpusSha256: '9'.repeat(64) } }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, referenceSourceSha256: 'b'.repeat(64) } }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, functions: {} } }).verified, false);
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
     sourceCfgAudit: {
       ...validAudit,
       functions: { 0: { ...validAudit.functions[0], currentSha256: '0'.repeat(64) } },
+    },
+  }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: {
+      ...validAudit,
+      functions: { 0: { ...validAudit.functions[0], baselineSha256: '0'.repeat(64) } },
     },
   }).verified, false);
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
