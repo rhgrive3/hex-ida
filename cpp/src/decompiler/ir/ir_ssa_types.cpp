@@ -2294,16 +2294,34 @@ HexStatus propagate_ssa_types(
         } else if (bytes == 8u) {
           const uint32_t val_id = (ins.op == OP_MEM_STORE) ? ins.src1 : i;
           const IrType& vt = ctx.valid_val(val_id) ? ctx.type_at(val_id) : IrType::unknown();
-          // PR #10061 review 4905572467: a STRUCT_OFFSET value is an address
-          // (`a2 + 8`), so storing it through the web makes the element a
-          // pointer (`void**`), not `uint64_t`. Review 4905940843: field
-          // addresses carry the field width in bit_width, so the by-value
-          // aggregate is recognised exactly as til_type_to_abi_desc does
-          // (struct_offset == 0 with a nonzero width); that stays an integer.
-          const bool by_value_aggregate = vt.kind == TypeKind::STRUCT_OFFSET &&
-                                          vt.struct_offset == 0 && vt.bit_width > 0u;
-          if (vt.kind == TypeKind::PTR ||
-              (vt.kind == TypeKind::STRUCT_OFFSET && !by_value_aggregate)) {
+          // PR #10061 review 4905572467: a STRUCT_OFFSET field address
+          // (`a2 + 8`) stored through the web makes the element a pointer
+          // (`void**`), not `uint64_t`. The kind alone does not say whether
+          // the value is an address: field addresses carry the field width
+          // (review 4905940843), and a loaded field whose type text did not
+          // parse is also a STRUCT_OFFSET with offset and width (review
+          // 4905965126). So it counts as an address only when it is the
+          // struct pointer itself (offset 0, no width) or is produced by
+          // address arithmetic; a by-value aggregate or a loaded field value
+          // stays an integer element of its width.
+          bool so_address = false;
+          if (vt.kind == TypeKind::STRUCT_OFFSET) {
+            if (vt.struct_offset == 0 && vt.bit_width == 0u) {
+              so_address = true;
+            } else {
+              uint32_t d = val_id;
+              for (uint32_t step = 0u; step < 8u && ctx.valid_val(d); ++step) {
+                const IrInst& di = fn.insts[d];
+                if (di.op == OP_COPY) {
+                  d = di.src0;
+                  continue;
+                }
+                so_address = (di.op == OP_ADD || di.op == OP_SUB);
+                break;
+              }
+            }
+          }
+          if (vt.kind == TypeKind::PTR || so_address) {
             ek = EK_VOID_PTR;
           } else {
             ek = is_s ? EK_I64 : EK_U64;

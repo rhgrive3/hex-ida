@@ -101,6 +101,15 @@ static inline uint32_t format_unique_temp_name(const IrNameTable* table, uint32_
   return n;
 }
 
+// User-declared `long`/`long long` pointees keep their spelling as
+// CTYPE_CUSTOM (PR #10061 review 4905572457) because int64_t is `long` on LP64
+// Linux but `long long` on Darwin.
+static inline bool is_preserved_long_spelling(const hex::StringView& n) {
+  return n == hex::StringView("long", 4u) || n == hex::StringView("long long", 9u) ||
+         n == hex::StringView("unsigned long", 13u) ||
+         n == hex::StringView("unsigned long long", 18u);
+}
+
 static inline bool is_struct_ptr_type(const CType& ty) {
   if (ty.ptr_depth != 1u) return false;
   if (ty.kind == CTYPE_STRUCT) return true;
@@ -113,13 +122,10 @@ static inline bool is_struct_ptr_type(const CType& ty) {
         n == hex::StringView("int16_t", 7u) || n == hex::StringView("int32_t", 7u) ||
         n == hex::StringView("int64_t", 7u) || n == hex::StringView("float", 5u) ||
         n == hex::StringView("double", 6u) ||
-        // PR #10061 review 4905927568: user-declared `long`/`long long`
-        // pointees keep their spelling as CTYPE_CUSTOM (review 4905572457),
-        // so they must not be mistaken for a struct: `unsigned long* a1`
-        // read at +8 printed `a1->field_0x8`, which does not compile.
-        n == hex::StringView("long", 4u) || n == hex::StringView("long long", 9u) ||
-        n == hex::StringView("unsigned long", 13u) ||
-        n == hex::StringView("unsigned long long", 18u)) {
+        // PR #10061 review 4905927568: the preserved `long` spellings are
+        // scalars, not structs: `unsigned long* a1` read at +8 printed
+        // `a1->field_0x8`, which does not compile.
+        is_preserved_long_spelling(n)) {
       return false;
     }
     return true;
@@ -1014,8 +1020,45 @@ struct LoweringCtx {
                           bool is_signed, bool is_fp, uint64_t pc, uint32_t blk,
                           uint32_t depth, const CType* elem_ty_override = nullptr,
                           bool for_store = false) const {
-    const CType elem_ty = elem_ty_override ? *elem_ty_override
-                                           : ctype_for_mem_bytes(mem_bytes, is_signed, is_fp);
+    CType elem_ty = elem_ty_override ? *elem_ty_override
+                                     : ctype_for_mem_bytes(mem_bytes, is_signed, is_fp);
+    // PR #10061 review 4905965074: an 8-byte integer access through a
+    // declared `long*` / `long long*` (and unsigned forms) must use that
+    // declared lvalue type. `uint64_t` is `unsigned long` on LP64 Linux and
+    // `unsigned long long` on Darwin, so `*(uint64_t*)((uint8_t*)a1 + 16)`
+    // on a `long long*` is an incompatible access the optimizer may reorder.
+    // Only the slot type changes; loaded and stored values convert implicitly.
+    if (mem_bytes == 8u && !is_fp &&
+        (elem_ty_override == nullptr ||
+         (elem_ty_override->ptr_depth == 0u &&
+          (elem_ty_override->kind == CTYPE_INT || elem_ty_override->kind == CTYPE_UINT) &&
+          elem_ty_override->width_bits == 64u))) {
+      uint32_t base_v = addr_val;
+      bool slot_access = true;
+      if (ptr_accesses && inst_idx < inst_count) {
+        const PtrAccessInfo& pa = ptr_accesses->get(inst_idx);
+        if (pa.kind == PTR_EXPR_STRUCT_FIELD) {
+          slot_access = pa.base_val != kNoVal && pa.field_offset >= 0LL &&
+                        (pa.field_offset % 8LL) == 0LL;
+          base_v = pa.base_val;
+        } else if (pa.kind == PTR_EXPR_ARRAY_INDEX) {
+          slot_access = pa.base_val != kNoVal && (pa.scale == 0u || pa.scale == 8u);
+          base_v = pa.base_val;
+        } else if (pa.kind == PTR_EXPR_ARRAY_STRUCT_FIELD) {
+          slot_access = false;
+        }
+      }
+      if (slot_access && base_v != kNoVal) {
+        const CType base_ct =
+            resolve_inst_ctype(*builder, insts, inst_count, base_v, types, call_abi, false);
+        if (base_ct.ptr_depth == 1u && base_ct.kind == CTYPE_CUSTOM &&
+            is_preserved_long_spelling(base_ct.custom_name)) {
+          elem_ty = base_ct;
+          elem_ty.ptr_depth = 0u;
+          elem_ty.is_const = false;
+        }
+      }
+    }
     if (const PromotedStackSlot* slot = find_stack_slot(addr_val)) {
       return builder->make_var(hex::StringView(slot->name, slot->name_len), slot->type, pc, blk);
     }

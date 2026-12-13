@@ -263,6 +263,14 @@ static void test_pr2_review_regressions() {
   const std::string c_ll_at16 = decomp(w_ll_at16, 2u, 0x3A00ULL, "store_ll_at16", &uctx_ll);
   assert(c_ll_at16.find("long long* a1") != std::string::npos);
   assert(c_ll_at16.find("field_0x") == std::string::npos);
+  // PR #10061 Devin review 4905965074: the 8-byte slot must be written as the
+  // declared `long long`, never through `uint64_t*` (`unsigned long` on LP64
+  // Linux), which strict aliasing lets the optimizer reorder; the runtime
+  // check below re-reads the slot through the original array under -O2.
+  assert(c_ll_at16.find("a1[2] = ") != std::string::npos);
+  assert(c_ll_at16.find("uint64_t*)") == std::string::npos);
+  assert(c_ulong_at8.find("a1[1]") != std::string::npos);
+  assert(c_ulong_at8.find("uint64_t*)") == std::string::npos);
 
   // 12. PR #10061 Devin review 4905927653: `ldr x1,[x0,#8]; ldr x0,[x1,#8]`
   //    reads the member at +8 of whatever a1 points to. A fixed nonzero offset
@@ -342,8 +350,10 @@ static void test_pr2_review_regressions() {
                "  unsigned long ul[2] = {1ul, 0xABCDEF01ul};\n"
                "  if ((uint64_t)load_ulong_at8((void*)ul) != 0xABCDEF01ull) return 12;\n"
                "  long long ll[3] = {0, 0, 0};\n"
-               "  store_ll_at16((void*)ll, 0x123456789ll);\n"
-               "  if (ll[2] != 0x123456789ll || ll[0] != 0 || ll[1] != 0) return 13;\n"
+               "  long long* volatile llp = ll;\n"
+               "  llp[2] = 0;\n"
+               "  store_ll_at16((void*)llp, 0x123456789ll);\n"
+               "  if (llp[2] != 0x123456789ll || ll[0] != 0 || ll[1] != 0) return 13;\n"
                "  uint64_t pd[2] = {5u, 9u};\n"
                "  struct { void* opaque; uint64_t* data; } pair = {0, pd};\n"
                "  if ((uint64_t)pair_data_at1((void*)&pair) != 9u) return 14;\n"
@@ -359,7 +369,8 @@ static void test_pr2_review_regressions() {
       (std::strcmp(cc_bin, "clang") == 0)
           ? "-Werror=incompatible-pointer-types-discards-qualifiers"
           : "-Werror=discarded-qualifiers";
-  const int cc_rc = run_argv({cc_bin, "-x", "c", "-std=gnu11", "-O1",
+  // -O2 enables strict-aliasing based reordering (PR #10061 review 4905965074).
+  const int cc_rc = run_argv({cc_bin, "-x", "c", "-std=gnu11", "-O2",
                               const_err_flag,
                               g.c_path.c_str(), "-o", g.bin_path.c_str(), nullptr});
   assert(cc_rc == 0);
@@ -415,6 +426,8 @@ static void test_pr10061_review_regressions() {
       const std::string t = decompile_pr10061_case(w, 2u, 0x4400ULL, "pr10061_long_ptr", &u);
       const std::string want = std::string("(") + ty + " a1)";
       assert(t.find(want) != std::string::npos);
+      // Review 4905965074: the load uses the declared lvalue type.
+      assert(t.find("uint64_t*)a1") == std::string::npos);
     }
   }
   // 4905572464: `ldr w1,[x0]; st1 {v0.b}[0],[x0]` stores one byte through
@@ -432,6 +445,19 @@ static void test_pr10061_review_regressions() {
     const std::string t = decompile_pr10061_case(w, 5u, 0x4300ULL, "pr10061_field_addr_store", nullptr);
     assert(t.find("void** a1") != std::string::npos);
     assert(t.find("uint64_t* a1") == std::string::npos);
+  }
+  // 4905965126: a field whose type text does not parse is loaded as a
+  // STRUCT_OFFSET carrying its offset and width. Copying that value is an
+  // integer copy, so the destination must not become `void**`.
+  {
+    hex::decompiler::UserDecompileContext u{};
+    u.reset();
+    assert(u.bind_var_struct("a2", 2u, "Holder", 6u) == HEX_OK);
+    assert(u.add_struct_field("Holder", 6u, 0x0u, "tag", 3u, "uint64_t", 8u, 8u) == HEX_OK);
+    assert(u.add_struct_field("Holder", 6u, 0x8u, "count", 5u, "Counter", 7u, 8u) == HEX_OK);
+    const uint32_t w[] = {0xF9400422u, 0xF9000002u, 0xD65F03C0u};  // ldr x2,[x1,#8]; str x2,[x0]
+    const std::string t = decompile_pr10061_case(w, 3u, 0x43C0ULL, "pr10061_unparsed_field_copy", &u);
+    assert(t.find("void** a1") == std::string::npos);
   }
   // 4905940843: the same store when a2 is bound to a struct whose +8 field
   // is 8 bytes wide. The field address then carries bit_width 64, which
