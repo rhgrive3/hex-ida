@@ -1843,6 +1843,36 @@ void simplify_ir_expressions(
           if (s0 == s1 && s0 != kNoVal) {
             rewrite_to_identity(insts, *io_inst_count, ins, s0); stats.algebraic_folds++; changed = true; continue;
           }
+        } else if (ins.op == OP_ASR && k1 && (w == 32u || w == 64u) && ins.reg_class == REG_CLASS_GP) {
+          // Z3-proved sign-extension idiom (tools/validation/cast-expr-simplify-proof.py):
+          // ASR(SHL(x, w - sb), w - sb) == OP_SEXT(x, sb) for w in {32, 64},
+          // sb in {8, 16} (or sb == 32 when w == 64), matching ARM64 SBFIZ/LSL+ASR pairs.
+          const uint32_t sh = static_cast<uint32_t>(mask_width(c1, w) & (w == 32u ? 31u : 63u));
+          const uint32_t sb = (sh > 0u && sh < w) ? (w - sh) : 0u;
+          const bool valid_sb = (sb == 8u || sb == 16u || (w == 64u && sb == 32u));
+          if (valid_sb && s0 != kNoVal && s0 < *io_inst_count) {
+            const uint32_t shl_id = resolve_copy(insts, *io_inst_count, s0);
+            if (shl_id != kNoVal && shl_id < *io_inst_count &&
+                insts[shl_id].op == OP_SHL && insts[shl_id].width == w &&
+                insts[shl_id].reg_class == REG_CLASS_GP &&
+                insts[shl_id].src0 != kNoVal) {
+              uint64_t shl_c = 0ULL;
+              if (get_const(insts, *io_inst_count, insts[shl_id].src1, &shl_c)) {
+                const uint32_t shl_amt =
+                    static_cast<uint32_t>(mask_width(shl_c, w) & (w == 32u ? 31u : 63u));
+                if (shl_amt == sh) {
+                  ins.op = OP_SEXT;
+                  ins.subop = 0u;
+                  ins.src0 = insts[shl_id].src0;
+                  ins.src1 = kNoVal;
+                  ins.imm = static_cast<uint64_t>(sb);
+                  stats.algebraic_folds++;
+                  changed = true;
+                  continue;
+                }
+              }
+            }
+          }
         }
       }
 

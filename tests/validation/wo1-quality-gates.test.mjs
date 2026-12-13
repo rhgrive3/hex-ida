@@ -120,7 +120,7 @@ function yamlCodeLines(text) {
 
 // Body lines of a top-level job (two-space key) until the next top-level job.
 function jobBody(lines, job) {
-  const start = lines.findIndex((line) => line === `  ${job}:`);
+  const start = lines.findIndex((line) => line.trimEnd() === `  ${job}:`);
   assert.notEqual(start, -1, `job ${job} missing`);
   const rest = lines.slice(start + 1);
   const end = rest.findIndex((line) => /^ {2}[A-Za-z0-9_-]+:\s*$/.test(line) || /^\S/.test(line));
@@ -140,17 +140,48 @@ function workflowTriggers(lines) {
   return triggers;
 }
 
-test('Decompiler policy: retain substantive quality and integrity gates', () => {
-  const fastLines = yamlCodeLines(readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8'));
-  const fast = jobBody(fastLines, 'fast');
-  for (const tool of ['golden-rebaseline-gate', 'assert-strength', 'test-registry-check', 'runtime-size-gate']) {
-    assert.match(fast, new RegExp(`^\\s+(?:run:\\s*)?node tools/validation/${tool}\\.mjs\\b`, 'm'), `${tool} not run by the fast job`);
+// Extract commands only from step run bodies, including inline run and
+// shell line continuations. This intentionally checks the repository's block
+// YAML workflow shape; unsupported layouts must fail closed rather than match prose.
+function stepCommands(body) {
+  const lines = body.split('\n');
+  const commands = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^( {6}- | {8})run:\s*(.*)$/.exec(lines[i]);
+    if (!m) continue;
+    if (!/^\|[-+]?$/.test(m[2])) {
+      if (m[2]) commands.push(m[2].trim());
+      continue;
+    }
+    const block = [];
+    while (i + 1 < lines.length && (!lines[i + 1].trim() || /^ {10}\S/.test(lines[i + 1]) || /^ {11,}\S/.test(lines[i + 1]))) {
+      block.push(lines[++i]);
+    }
+    commands.push(...block.join('\n').replace(/[ \t]*\\\r?\n[ \t]*/g, ' ').split('\n').map(line => line.trim()).filter(Boolean));
   }
-  const qualityLines = yamlCodeLines(readFileSync(new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url), 'utf8'));
+  return commands;
+}
+
+function assertQualityWiring(fastText, qualityText) {
+  const fast = stepCommands(jobBody(yamlCodeLines(fastText), 'fast'));
+  for (const tool of ['golden-rebaseline-gate', 'assert-strength', 'test-registry-check', 'runtime-size-gate']) {
+    assert.ok(fast.some(line => new RegExp('^node tools/validation/' + tool + '\\.mjs\\b').test(line)), tool + ' not run by the fast job');
+  }
+  const qualityLines = yamlCodeLines(qualityText);
   assert.ok(workflowTriggers(qualityLines).includes('pull_request'), 'G-RECOMPILE must run on pull_request');
-  const quality = qualityLines.join('\n');
-  assert.match(quality, /^\s+.*node tools\/decompiler\/quality\/measure\.mjs --corpus tools\/decompiler\/corpus\/corpus-v1\.json/m);
-  assert.match(quality, /^\s+.*node tools\/decompiler\/quality\/validate-report\.mjs /m);
+  const commands = stepCommands(jobBody(qualityLines, 'g-recompile'));
+  const measure = commands.filter(line => /^(?:"\$\{toolchain\[@\]\}" )?node tools\/decompiler\/quality\/measure\.mjs --corpus tools\/decompiler\/corpus\/corpus-v1\.json(?:\s|$)/.test(line));
+  const validate = commands.filter(line => /^node tools\/decompiler\/quality\/validate-report\.mjs\s/.test(line));
+  assert.ok(measure.some(line => /--out "\$BASE_REPORT" --sha "\$BASE_SHA"/.test(line)), 'exact-base measurement missing');
+  assert.ok(measure.some(line => /--out "\$HEAD_REPORT" --sha "\$TARGET_SHA"/.test(line)), 'candidate measurement missing');
+  assert.ok(validate.some(line => /^node tools\/decompiler\/quality\/validate-report\.mjs "\$BASE_REPORT" "\$BASE_SHA"(?:\s|$)/.test(line)), 'exact-base report validation missing');
+  assert.ok(validate.some(line => /^node tools\/decompiler\/quality\/validate-report\.mjs "\$HEAD_REPORT" "\$TARGET_SHA"(?:\s|$)/.test(line)), 'candidate report validation missing');
+}
+
+test('Decompiler policy: retain substantive quality and integrity gates', () => {
+  const fast = readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const quality = readFileSync(new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url), 'utf8');
+  assertQualityWiring(fast, quality);
 });
 
 test('Decompiler policy: wiring check rejects commented-out steps and removed triggers', () => {
@@ -158,6 +189,24 @@ test('Decompiler policy: wiring check rejects commented-out steps and removed tr
     '      - run: |', '          # node tools/validation/assert-strength.mjs', '  other:', '    steps: []'].join('\n'));
   assert.deepEqual(workflowTriggers(lines), ['push']);
   assert.doesNotMatch(jobBody(lines, 'fast'), /assert-strength/);
+});
+
+test('Decompiler policy: exact base and candidate evidence are independently required (#10068)', () => {
+  const fast = ['jobs:', '  fast: ', '    steps:',
+    ...['golden-rebaseline-gate', 'assert-strength', 'test-registry-check', 'runtime-size-gate'].map(tool =>
+      '      - run: node tools/validation/' + tool + '.mjs')].join('\n');
+  const baseMeasure = '          node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --out "$BASE_REPORT" --sha "$BASE_SHA"';
+  const headMeasure = '          node tools/decompiler/quality/measure.mjs ' + '\\' + '\n            --corpus tools/decompiler/corpus/corpus-v1.json ' + '\\' + '\n            --out "$HEAD_REPORT" --sha "$TARGET_SHA"';
+  const baseValidate = '          node tools/decompiler/quality/validate-report.mjs "$BASE_REPORT" "$BASE_SHA"';
+  const headValidate = '          node tools/decompiler/quality/validate-report.mjs "$HEAD_REPORT" "$TARGET_SHA"';
+  const quality = ['on:', '  pull_request:', 'jobs:', '  g-recompile:', '    steps:', '      - run: |',
+    baseMeasure, baseValidate, headMeasure, headValidate].join('\n');
+  assert.doesNotThrow(() => assertQualityWiring(fast, quality));
+  for (const command of [baseMeasure, headMeasure, baseValidate, headValidate]) {
+    assert.throws(() => assertQualityWiring(fast, quality.replace(command, '')), /missing/);
+  }
+  assert.throws(() => assertQualityWiring(fast.replace('      - run: node tools/validation/assert-strength.mjs', '      # - run: node tools/validation/assert-strength.mjs'), quality), /assert-strength/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace('  pull_request:', '  # pull_request:')), /pull_request/);
 });
 
 test('Stage Q measure.mjs: handles multi-declarators, struct types, castCount, and missing .c fail-closed (#9930)', () => {
