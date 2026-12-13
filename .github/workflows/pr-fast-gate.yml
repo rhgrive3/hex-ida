@@ -179,7 +179,7 @@ jobs:
           echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"
       - name: Restore read-only WASM compiler cache
         if: steps.detect.outputs.rebuild == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hex-toolchain-work/wasm-ccache
           key: hex-ccache-wasm-ubuntu24-llvm18-${{ env.HEX_CI_TOOLCHAIN_DIGEST }}-${{ hashFiles('cpp/**', 'third_party/**', 'wasm/**/*.c', 'wasm/**/*.h', 'scripts/build-wasm.mjs') }}
