@@ -4320,6 +4320,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     } else if (t.val != kNoVal) {
       seed_phi(t.val);
     }
+    if (input.display_returns) input.display_returns[b].for_each(seed_phi);
   }
   // Mark-sweep backward along OP_PHI edges from all non-PHI seeds so dead
   // self-referencing loop-carried PHI cycles are never materialized.
@@ -4462,6 +4463,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     } else if (t.val != kNoVal) {
       bump_use(t.val);
     }
+    if (input.display_returns) input.display_returns[b].for_each(bump_use);
   }
 
   // Integer NZCV producers can be evaluated once at their SSA definition.
@@ -6791,6 +6793,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
   const bool ret_is_void_for_cnt = function_returns_void(input, config);
   for (uint32_t b = 0u; b < input.block_count; ++b) {
+    if (input.display_returns && input.display_returns[b].count) ++blk_stmt_counts[b];
     if ((input.block_terms[b].op == TERM_TRAP && input.block_terms[b].val == kNoVal) ||
         (input.block_terms[b].op == TERM_NONE && !ret_is_void_for_cnt)) {
       ++blk_stmt_counts[b];
@@ -7232,6 +7235,26 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         return res;
       }
       blk_stmts[b][blk_stmt_written[b]++] = unreach_stmt;
+    }
+    // A pseudo-operation shows the possible register tuple without
+    // claiming a C return type or authorizing a strict recompile.
+    if (input.display_returns && input.display_returns[b].count) {
+      const auto& pieces = input.display_returns[b];
+      if (!config.display_abi_gaps || !res.ambiguous_return || term.op != TERM_RET ||
+          pieces.count < 2u || pieces.count > 4u ||
+          (pieces.width != 32u && pieces.width != 64u)) {
+        ++res.unhandled_op_count;
+      } else {
+        CExpr* args[4]{};
+        for (uint32_t i = 0u; i < pieces.count; ++i) {
+          args[i] = lctx.fp_scalar_operand(pieces.ids[i], pieces.width, term.pc, b, 0u);
+        }
+        CExpr* tuple = builder.make_call(hex::StringView("__possible_hfa", 14u), args,
+                                         pieces.count, CType::void_t(), term.pc, b);
+        CStmt* stmt = tuple ? builder.make_expr_stmt(tuple, term.pc, b) : nullptr;
+        if (!stmt) { res.arena_oom = true; return res; }
+        blk_stmts[b][blk_stmt_written[b]++] = stmt;
+      }
     }
     sblocks[b].stmts = blk_stmts[b];
     sblocks[b].stmt_count = blk_stmt_written[b];

@@ -61,6 +61,7 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
   for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
     if (!fn.cfg.reachable_mask[b]) continue;
     if (fn.terms[b].val != kNoVal) mark_live(fn.terms[b].val);
+    if (fn.display_returns) fn.display_returns[b].for_each(mark_live);
   }
   for (uint32_t i = 0u; i < ni; ++i) {
     const IrInst& ins = fn.insts[i];
@@ -675,6 +676,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.is_swift_abi =
       in.swift_abi || (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   ssa_opts.run_optimize = true;
+  ssa_opts.preserve_display_returns = in.output_intent == IrV2OutputIntent::Display &&
+      !(in.user_ctx && in.user_ctx->has_ret_type());
   ssa_opts.explicit_ret_bank = user_explicit_ret_bank(in.user_ctx, in.abi_variant);
   ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;
@@ -1291,6 +1294,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_in.call_snaps = fn.call_snaps;
   backend_in.call_snap_count = fn.num_call_snaps;
   backend_in.block_terms = fn.terms;
+  if (fn.ret_abi_ambiguous) backend_in.display_returns = fn.display_returns;
   backend_in.block_count = fn.num_blocks;
   backend_in.entry_block = 0u;
   backend_in.block_addrs = fn.blk_addr;

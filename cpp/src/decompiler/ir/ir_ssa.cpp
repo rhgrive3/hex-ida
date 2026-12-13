@@ -2973,6 +2973,13 @@ HexStatus build_arm64_ssa(
     }
   }
 
+  // The register snapshots are lift-scope temporaries. Copy candidate IDs
+  // into function-owned storage before the scope is rewound.
+  if (opts.preserve_display_returns) {
+    out->display_returns = hex::arena_alloc_zeroed<FpReturnCandidates>(arena, nb);
+    if (!out->display_returns) return HEX_ERR_OOM;
+  }
+
   // Build dominator tree children CSR
   for (uint32_t b = 1u; b < nb; ++b) {
     if (!out->cfg.reachable_mask[b]) continue;
@@ -8672,6 +8679,29 @@ HexStatus build_arm64_ssa(
           // Local multi-register HFA/HVA return (v0, v1..v3) cannot be lowered
           // through single-root TERM_RET without silently dropping v1..v3 via DCE.
           out->ret_abi_ambiguous = true;
+          // #10016: fmul d0,d11,d0; fdiv d0,d0,d10; fadd d1,d13,d0; ret
+          // lost both results to DCE, leaving an empty Display body. Keep
+          // only contiguous, same-width local scalar candidates as extra
+          // roots. A gap, untyped clobber or vector is not a scalar piece.
+          // See test_display_local_hfa_candidates.
+          if (out->display_returns && fp_width && !eff_opts.is_swift_abi) {
+            for (uint32_t b = 0u; b < nb; ++b) {
+              if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
+              FpReturnCandidates pieces{};
+              pieces.width = fp_width;
+              for (uint32_t i = 0u; i < 4u; ++i) {
+                const uint32_t id = i ? ret_vec_hi[b * 3u + i - 1u] : ret_vec[b];
+                if (id >= out->num_insts) break;
+                const IrInst& v = out->insts[id];
+                if (v.dead || v.reg_class != REG_CLASS_VEC || v.width != fp_width ||
+                    v.vec_subview != (fp_width == 32u ? VEC_SUB_S : VEC_SUB_D) ||
+                    v.op == OP_CALL_CLOBBER || v.op == OP_PARAM || v.op == OP_CALLEE_SAVED ||
+                    (i && !has_unused_local_hfa_hi_piece(id, fp_width))) break;
+                pieces.ids[pieces.count++] = id;
+              }
+              if (pieces.count >= 2u) out->display_returns[b] = pieces;
+            }
+          }
         } else {
           out->has_ret_val = true;
           out->ret_is_fp = true;
@@ -8968,6 +8998,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
     }
     for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.display_returns && fn.display_returns[b].canonicalize(resolve)) changed = true;
       if (fn.terms[b].val != kNoVal) {
         const uint32_t r = resolve(fn.terms[b].val);
         if (r != fn.terms[b].val) { fn.terms[b].val = r; changed = true; }
@@ -9281,6 +9312,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
     }
     for (uint32_t b = 0u; b < nb; ++b) {
+      if (fn.display_returns && fn.display_returns[b].canonicalize(resolve)) changed = true;
       if (fn.terms[b].val != kNoVal) {
         const uint32_t r = resolve(fn.terms[b].val);
         if (r != fn.terms[b].val) { fn.terms[b].val = r; changed = true; }
@@ -9306,6 +9338,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     for (uint32_t b = 0u; b < nb; ++b) {
       if (!fn.cfg.reachable_mask[b]) continue;
       if (fn.terms[b].val != kNoVal) mark_live(fn.terms[b].val);
+      if (fn.display_returns) fn.display_returns[b].for_each(mark_live);
     }
     for (uint32_t i = 0u; i < ni; ++i) {
       const IrInst& ins = fn.insts[i];
@@ -9976,6 +10009,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   for (uint32_t b = 0u; b < nb; ++b) {
     if (!fn.cfg.reachable_mask[b]) continue;
     add_use(fn.terms[b].val);
+    if (fn.display_returns) fn.display_returns[b].for_each(add_use);
   }
 
   fn.live_inst_count = live_cnt;

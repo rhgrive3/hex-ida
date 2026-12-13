@@ -3312,6 +3312,42 @@ static void test_backend_oom_never_misclassified_as_structure() {
 }
 
 
+// PR #10016: retaining V0 alone turned local HFA candidates into an
+// empty body after DCE. Display must preserve the tuple and its inputs,
+// while strict validation must still reject an unproved return type.
+static void test_display_local_hfa_candidates() {
+  const uint32_t pair[] = {0x1e6e1000u, 0x1e601001u, enc_ret()};
+  const uint32_t calc[] = {0x1e600960u, 0x1e6a1800u, 0x1e6029a1u, enc_ret()};
+  const uint32_t quad[] = {0x6d400400u, 0x6d410c02u, enc_ret()};
+  const uint32_t gap[] = {0x1e6e1000u, 0x1e601002u, enc_ret()};
+  struct Case { const uint32_t* words; uint32_t n; const char* expression; };
+  for (Case test : {Case{pair, 3u, "__possible_hfa(1.0, 2.0)"},
+                    Case{calc, 4u, "in_v13 + "}, Case{quad, 3u, "__possible_hfa(v2, v3, v6, v7)"},
+                    Case{gap, 3u, nullptr}}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = test.words;
+    in.word_count = test.n;
+    in.base_addr = kBase;
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.validate.ambiguous_return);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    const char* body = body_text(res.text);
+    CHECK(body != nullptr);
+    CHECK((std::strstr(body, "__possible_hfa(") != nullptr) == (test.expression != nullptr));
+    if (test.expression) CHECK(std::strstr(body, test.expression) != nullptr);
+    out.reset();
+    scratch.reset();
+    in.output_intent = IrV2OutputIntent::Recompile;
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok && res.failed_stage == IRV2_VALIDATE);
+  }
+}
+
 // Regression: deferred_fp_width (polymorphic zero movi d0, #0) with a local
 // HFA high piece (fmov d1, #1.0) MUST still trigger has_local_hfa_hi -> ret_abi_ambiguous.
 static void test_deferred_fp_width_local_hfa_regression() {
@@ -3840,6 +3876,7 @@ int main() {
   test_determinism();
   test_known_noreturn_bl_cfg_termination();
   test_declared_return_multiword_int_func_vec_and_cgfloat();
+  test_display_local_hfa_candidates();
   test_deferred_fp_width_local_hfa_regression();
   test_term_none_noreturn_vs_fallthrough_trap();
   test_objc_stack_unknown_bypasses_sugar_and_records_loss();

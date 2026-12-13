@@ -42,6 +42,7 @@ struct IrCBackendInput {
   uint32_t call_arg_count = 0u;
 
   BlockTerm* block_terms = nullptr;
+  const FpReturnCandidates* display_returns = nullptr;
   uint32_t block_count = 0u;
   uint32_t entry_block = 0u;
 

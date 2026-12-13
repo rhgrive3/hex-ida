@@ -179,6 +179,7 @@ struct SsaBuildOptions {
     FP = 3,
   };
   ExplicitRetBank explicit_ret_bank = ExplicitRetBank::NONE;
+  bool preserve_display_returns = false;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL
@@ -267,6 +268,7 @@ struct SsaFunction {
   // including across PHI/RET joins, opaque calls, Swift tuples and local HFAs.
   // Consumers must distinguish best-effort output from proven return semantics.
   bool ret_abi_ambiguous = false;
+  FpReturnCandidates* display_returns = nullptr;
   uint32_t live_inst_count = 0u;
 
   // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).

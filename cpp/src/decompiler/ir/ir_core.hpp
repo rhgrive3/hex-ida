@@ -375,6 +375,29 @@ struct PhiArg {
   uint32_t val;
 };
 
+// Display-only candidates for an unresolved homogeneous FP return.
+// Indexed by basic block. No piece is part of the strict C signature.
+struct FpReturnCandidates {
+  uint32_t ids[4];
+  uint8_t count;
+  uint8_t width;
+
+  template <typename Resolve>
+  bool canonicalize(Resolve resolve) {
+    bool changed = false;
+    for (uint32_t i = 0u; i < count && i < 4u; ++i) {
+      const uint32_t r = resolve(ids[i]);
+      if (ids[i] != r) { ids[i] = r; changed = true; }
+    }
+    return changed;
+  }
+
+  template <typename Visit>
+  void for_each(Visit visit) const {
+    for (uint32_t i = 0u; i < count && i < 4u; ++i) visit(ids[i]);
+  }
+};
+
 struct BlockTerm {
   TermOp op;
   uint8_t width;
