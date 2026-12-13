@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-12T12:33:12.000Z",
-  "baseCommit": "e775d20a47b8",
+  "generatedAt": "2026-12-13T05:55:26.000Z",
+  "baseCommit": "9fab60d8fb2f",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "056acdf7cad471ddb2fb40eb7d5959134e525183190cf356b131894df6217ec7",
+    "sourceFingerprint": "6e2bb1c5db6adfa4a94ec4e516777670dff02b4f76ada659195c3bfcfa05b56b",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "ddf6a79d4626d3d9746ae762ca3acce7530e0e01",
       "js/core/hex-engine-wasm.js": "095472261414a0e36f5152d73415a8c599a7f386",
-      "userscript/hex.user.template.js": "40bd30b8638b73344aab08455d41934b78828728",
-      "userscript/release-version.json": "137ce7b73c622f3dc4740bfab6830c256043d222"
+      "userscript/hex.user.template.js": "9e7e33f796c5c5fe0061d57191a09bc2ff0fc24b",
+      "userscript/release-version.json": "de847f7106ee96f6c5e61876ed772d9bbb53c5ab"
     }
   },
   "summary": {
