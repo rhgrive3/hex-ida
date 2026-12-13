@@ -1036,7 +1036,12 @@ test('PR #9993: new complex spellings and named aggregate ABI agree in JS and so
     const v={id:'nested-parent-alignment-following-argument',operation:'classifyArguments',
       input:{callPrototype:{args:[scalar,pair,scalar]}}};
     const pick=o=>o.arguments.map(a=>a.regs??(a.reg?[a.reg]:[]));
-    const expected=[['x0'],['x2','x3'],['x4']];
+    // PR #10016 / #10066: Clang 18 places a naturally 16-byte aligned
+    // pair at x1..x2 on Darwin. AAPCS64 C.8 rounds such a pair to x2..x3.
+    // Check the following scalar as well as both halves in each ABI.
+    const expected=suite.target==='arm64-darwin'
+      ? [['x0'],['x1','x2'],['x3']]
+      : [['x0'],['x2','x3'],['x4']];
     for (const [side,actual] of [['JS',executeJsClassifier(suite.plugin,v)],['WASM',executeWasmClassifier(loaded.exports,classifier,suite.target,v)]]) {
       count++;
       try { assert.deepEqual(pick(actual),expected); } catch { failures.push({target:suite.target,id:v.id,side,expected,actual:pick(actual)}); }

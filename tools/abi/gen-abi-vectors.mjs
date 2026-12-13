@@ -313,12 +313,13 @@ const structFloat5NonHFA = () => structParam({
 
 function buildVectorSpecs() {
   const specs = [];
-  const addArgs = (id, category, description, callPrototype, opts = {}) => {
+  const addArgs = (id, category, description, callPrototype, opts = {}, darwin = null) => {
     specs.push({
       id,
       category,
       operation: 'classifyArguments',
       description,
+      darwin,
       input: { callPrototype },
       ...(Object.keys(opts).length > 0 ? { opts } : {}),
     });
@@ -370,6 +371,9 @@ function buildVectorSpecs() {
     'basic-scalar',
     '128-bit integer skips odd x1 and allocates even-aligned pair x2..x3',
     { args: [i64(), i128(), i32()] },
+    {},
+    { id: 'basic-scalar/wide-int128-gp-align',
+      description: 'Darwin ARM64 allocates 128-bit integer at odd x1..x2 without AAPCS64 C.8 even-register rounding' },
   );
   addArgs(
     'basic-scalar/long-double-64',
@@ -756,6 +760,9 @@ function buildVectorSpecs() {
     'non-hfa-aggregate',
     '16B-aligned 16B aggregate after x0 skips x1 and allocates x2..x3',
     { args: [i64(), struct16B(16), i64()] },
+    {},
+    { id: 'non-hfa-aggregate/arg-16b-align16-gpr',
+      description: 'Darwin ARM64 allocates 16B-aligned 16B aggregate after x0 at odd x1..x2 without even-register rounding' },
   );
   addArgs(
     'non-hfa-aggregate/arg-24b-indirect-copy-gpr',
@@ -996,16 +1003,17 @@ function buildFixtureDocument(targetName, plugin, specs) {
   const seenIds = new Set();
   const categoryCounts = {};
   const vectors = specs.map((spec) => {
-    if (seenIds.has(spec.id)) {
-      throw new Error(`Duplicate vector id: ${spec.id}`);
+    const { id, description } = targetName === 'arm64-darwin' && spec.darwin ? spec.darwin : spec;
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate vector id: ${id}`);
     }
-    seenIds.add(spec.id);
+    seenIds.add(id);
     categoryCounts[spec.category] = (categoryCounts[spec.category] || 0) + 1;
     return {
-      id: spec.id,
+      id,
       category: spec.category,
       operation: spec.operation,
-      description: spec.description,
+      description,
       input: toPlainJsonValue(spec.input),
       ...(spec.opts ? { opts: toPlainJsonValue(spec.opts) } : {}),
       expected: executeSpec(plugin, spec),
