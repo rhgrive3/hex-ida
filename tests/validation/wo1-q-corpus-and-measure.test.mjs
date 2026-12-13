@@ -738,14 +738,54 @@ test('WO1-Q: file-scope object declarations count as declared names', () => {
   assert.deepEqual(analyzeDecompiledC(undeclaredSrc).undeclaredNames.sort(), ['unk_1000', 'unk_2000']);
 });
 
+test('WO1-Q: file-scope typedefs with trailing __attribute__ count as types (PR1-UNDECL-TO)', () => {
+  const attributedTypedefSrc = [
+    '#include <stdint.h>',
+    'typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));',
+    'void f(unsigned __int128 a1)',
+    '{',
+    '    hex_vec128_t v1;',
+    '    v1 = ((union { unsigned __int128 from; hex_vec128_t to; }){ .from = a1 }).to;',
+    '    (void)v1;',
+    '}',
+  ].join('\n');
+  assert.deepEqual(analyzeDecompiledC(attributedTypedefSrc).undeclaredNames, []);
+
+  // Negative control: an actually undeclared identifier alongside the attributed typedef is still caught.
+  const missingIdentSrc = [
+    '#include <stdint.h>',
+    'typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));',
+    'void f(unsigned __int128 a1)',
+    '{',
+    '    hex_vec128_t v1;',
+    '    v1 = ((union { unsigned __int128 from; hex_vec128_t to; }){ .from = a1 + ghost_val }).to;',
+    '    (void)v1;',
+    '}',
+  ].join('\n');
+  assert.deepEqual(analyzeDecompiledC(missingIdentSrc).undeclaredNames, ['ghost_val']);
+
+  // Attributed function-pointer typedef: trailing `(int) __attribute__((packed))` must extract `handler`.
+  const fnPtrTypedefSrc = [
+    '#include <stdint.h>',
+    'typedef void (*handler)(int) __attribute__((packed));',
+    'void f(handler cb)',
+    '{',
+    '    handler local_cb;',
+    '    local_cb = cb;',
+    '    local_cb(1);',
+    '}',
+  ].join('\n');
+  assert.deepEqual(analyzeDecompiledC(fnPtrTypedefSrc).undeclaredNames, []);
+});
+
 test('WO1-Q: new metric extraction cannot compare against an older baseline', async () => {
   const corpus = { version: 'v1-test', corpusSha256: 'a'.repeat(64),
     functions: [{ idx: 0, stratum: 'tiny' }] };
   const nativeResults = new Map([[0, { idx: 0, status: 0, text: 'int f(void) { return 1; }' }]]);
   const current = await measureCorpus({ corpus, nativeResults, runClang: false });
-  assert.equal(current.measurementVersion, 12);
+  assert.equal(current.measurementVersion, 13);
   assert.equal(compareCorpusReports(current, { ...current }).ok, true);
-  for (const old of [undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
+  for (const old of [undefined, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
     const cmp = compareCorpusReports(current, { ...current, measurementVersion: old });
     assert.equal(cmp.ok, false);
     assert.ok(cmp.regressions.some(r => r.metric === 'measurementVersion'));

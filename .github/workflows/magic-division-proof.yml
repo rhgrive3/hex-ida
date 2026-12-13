@@ -2,18 +2,24 @@ name: Magic division proof
 on:
   pull_request:
     paths:
-      - 'cpp/src/decompiler/ir/ir_expr_simplify.cpp'
-      - 'cpp/src/decompiler/ida_passes_wasm.cpp'
+      - 'cpp/include/**'
+      - 'cpp/src/decompiler/**'
+      - 'cpp/src/cfg/**'
+      - 'cpp/src/analysis/**'
       - 'js/decompiler/ida-style.js'
       - 'tools/validation/magic-division-proof.py'
+      - 'tools/validation/cast-expr-simplify-proof.py'
       - '.github/workflows/magic-division-proof.yml'
   push:
     branches: [main]
     paths:
-      - 'cpp/src/decompiler/ir/ir_expr_simplify.cpp'
-      - 'cpp/src/decompiler/ida_passes_wasm.cpp'
+      - 'cpp/include/**'
+      - 'cpp/src/decompiler/**'
+      - 'cpp/src/cfg/**'
+      - 'cpp/src/analysis/**'
       - 'js/decompiler/ida-style.js'
       - 'tools/validation/magic-division-proof.py'
+      - 'tools/validation/cast-expr-simplify-proof.py'
       - '.github/workflows/magic-division-proof.yml'
   workflow_dispatch:
 permissions:
@@ -30,3 +36,4 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends z3
       - run: python3 tools/validation/magic-division-proof.py
+      - run: python3 tools/validation/cast-expr-simplify-proof.py
