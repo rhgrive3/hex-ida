@@ -441,13 +441,30 @@ struct SsaSolverCtx {
   }
 
   // Bidirectional join between `a` and `b` (copy-like), skipping constants.
+  // Guard PR2-JOIN-NARROW (PR #10061 Devin review):
+  // Never propagate a narrower scalar integer type into a peer operand that is
+  // read at a wider width or carried live in a call snapshot.
+  // Failing input: `cmp w0, w1; csel x0, x1, x2, lt; ret` with x0=0, x1=0x100000001
+  // expected 0x100000001; narrowing x1 to int32_t via join_pair truncated to 1.
+  // Regression: cpp/tests/test_ir_decompile_e2e_native.cpp (test_pr2_review_regressions).
   void join_pair(uint32_t a, uint32_t b, const IrInst& ins) {
     if (!valid_val(a) || !valid_val(b)) return;
-    if (!type_at(a).is_unknown() && !is_const(b) && width_ok(type_at(a), ins)) {
-      constrain(b, type_at(a), TypeSource::INFERRED);
+    auto can_constrain_peer = [&](uint32_t target, const IrType& t) -> bool {
+      if (!is_scalar_int(t)) return true;
+      const IrInst& tins = fn->insts[target];
+      if (t.bit_width < tins.width &&
+          (value_read_wider(target, t.bit_width) || value_in_call_snap(target))) {
+        return false;
+      }
+      return true;
+    };
+    const IrType ta = type_at(a);
+    const IrType tb = type_at(b);
+    if (!ta.is_unknown() && !is_const(b) && width_ok(ta, ins) && can_constrain_peer(b, ta)) {
+      constrain(b, ta, TypeSource::INFERRED);
     }
-    if (!type_at(b).is_unknown() && !is_const(a) && width_ok(type_at(b), ins)) {
-      constrain(a, type_at(b), TypeSource::INFERRED);
+    if (!tb.is_unknown() && !is_const(a) && width_ok(tb, ins) && can_constrain_peer(a, tb)) {
+      constrain(a, tb, TypeSource::INFERRED);
     }
   }
 
@@ -590,11 +607,13 @@ struct SsaSolverCtx {
       const IrType access_ty = ssa_mem_value_type(ins);
       const IrInst& source = fn->insts[val];
       // A narrow store consumes only low bits. When another use reads
-      // the wider incoming GP register, that store cannot determine the
-      // parameter's type (e.g. STRB w1 followed by LDR using x1 as an address).
+      // the wider incoming GP register (OP_PARAM or OP_CALLEE_SAVED), that
+      // store cannot determine the incoming register's width (PR #10061 Devin review:
+      // `strb w19, [x0]; mov x0, x19; ret` with x19=0x1234 expected 0x1234, got 0x34).
       if (is_store && is_scalar_int(access_ty) && access_ty.bit_width < source.width &&
-          source.op == OP_PARAM && source.reg_class == REG_CLASS_GP &&
-          value_read_wider(val, access_ty.bit_width)) {
+          (source.op == OP_PARAM || source.op == OP_CALLEE_SAVED) &&
+          source.reg_class == REG_CLASS_GP &&
+          (value_read_wider(val, access_ty.bit_width) || value_in_call_snap(val))) {
         return;
       }
       constrain(val, access_ty, TypeSource::INFERRED);

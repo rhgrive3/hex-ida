@@ -1,10 +1,16 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
 
 #include "decompiler/ir/ir_decompile.hpp"
 #include "decompiler/ir/ir_ssa.hpp"
+#include "decompiler/user_context.hpp"
 #include "golden_ir_vectors.inc"
 
 using namespace hex::decompiler::ir;
@@ -117,6 +123,126 @@ static void verify_stack_promotion_and_typed_deref() {
   }
 }
 
+static void test_pr2_review_regressions() {
+  auto decomp = [](const uint32_t* words, uint32_t n, uint64_t base, const char* name,
+                   const hex::decompiler::UserDecompileContext* uctx) -> std::string {
+    hex::Arena out, scr;
+    out.init_fixed(g_e2e_out1, sizeof(g_e2e_out1));
+    scr.init_fixed(g_e2e_scr1, sizeof(g_e2e_scr1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = base;
+    in.name = name;
+    in.abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+    in.user_ctx = uctx;
+    IrV2Result r{};
+    assert(decompile_arm64_ir_v2(out, scr, in, &r) == HEX_OK);
+    assert(r.text != nullptr && r.text_len > 0u);
+    return std::string(r.text, r.text_len);
+  };
+
+  // 1. PR #10061 Devin Bug #1: 32-bit cmp w0, w1 followed by 64-bit csel x0, x1, x2, lt; ret
+  //    must NOT narrow x1 to 32-bit via join_pair (upper 32 bits of x1 preserved).
+  const uint32_t w_cmp_csel[] = {0x6B01001Fu, 0x9A82B020u, 0xD65F03C0u};
+  const std::string c_cmp_csel = decomp(w_cmp_csel, 3u, 0x3000ULL, "cmp32_csel64", nullptr);
+  assert(c_cmp_csel.find("uint64_t a2") != std::string::npos ||
+         c_cmp_csel.find("int64_t a2") != std::string::npos);
+
+  // 2. PR #10061 Devin Bug #2: strb w19, [x0]; mov x0, x19; ret
+  //    must keep in_x19 at 64-bit width (x19=0x1234 -> writes 0x34, returns 0x1234).
+  const uint32_t w_callee[] = {0x39000013u, 0xAA1303E0u, 0xD65F03C0u};
+  const std::string c_callee = decomp(w_callee, 3u, 0x3100ULL, "callee_strb_ret64", nullptr);
+  assert(c_callee.find("uint64_t in_x19") != std::string::npos);
+
+  // 3. PR #10061 Devin Bug #3: stores through const uint32_t* (offset 0 and offset 8)
+  //    must retain casts away from const so recompile succeeds under -Werror.
+  const uint32_t w_const_store[] = {0xB9000001u, 0xB9000801u, 0xD65F03C0u};
+  hex::decompiler::UserDecompileContext uctx_store{};
+  uctx_store.reset();
+  assert(uctx_store.add_var_type("a1", 2u, "const uint32_t*", 15u) == HEX_OK);
+  const std::string c_const_store = decomp(w_const_store, 3u, 0x3200ULL, "store_const_u32", &uctx_store);
+  assert(c_const_store.find("const uint32_t* a1") != std::string::npos);
+
+  // 4. PR #10061 Devin Bug #4: returning const uint32_t* on one branch and uint64_t* on another
+  //    must infer `const void*` (preserving const qualifier under -Werror=discarded-qualifiers).
+  const uint32_t w_ret_const[] = {0x34000062u, 0xAA0103E0u, 0xD65F03C0u, 0xD65F03C0u};
+  hex::decompiler::UserDecompileContext uctx_ret{};
+  uctx_ret.reset();
+  assert(uctx_ret.add_var_type("a1", 2u, "const uint32_t*", 15u) == HEX_OK);
+  assert(uctx_ret.add_var_type("a2", 2u, "uint64_t*", 9u) == HEX_OK);
+  const std::string c_ret_const = decomp(w_ret_const, 4u, 0x3300ULL, "ret_const_merge", &uctx_ret);
+  assert(c_ret_const.find("const void* ret_const_merge(") != std::string::npos);
+
+  // Compile and execute all 4 decompiled functions under C compiler with strict error flags.
+  auto run_argv = [](const std::vector<const char*>& argv) -> int {
+    const pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+      execvp(argv[0], const_cast<char* const*>(argv.data()));
+      _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  };
+  const char* cc_bin = nullptr;
+  for (const char* cand : {"clang", "gcc", "cc"}) {
+    if (run_argv({cand, "--version", nullptr}) == 0) { cc_bin = cand; break; }
+  }
+  assert(cc_bin != nullptr);
+
+  const char* tmp_env = std::getenv("TMPDIR");
+  std::string dir_tmpl = (tmp_env && tmp_env[0] != '\0') ? std::string(tmp_env) : std::string("/tmp");
+  while (!dir_tmpl.empty() && dir_tmpl.back() == '/') dir_tmpl.pop_back();
+  dir_tmpl += "/hex_pr10061_reg_XXXXXX";
+  std::vector<char> tmpl_buf(dir_tmpl.begin(), dir_tmpl.end());
+  tmpl_buf.push_back('\0');
+  char* created_dir = mkdtemp(tmpl_buf.data());
+  assert(created_dir != nullptr);
+  struct Guard {
+    std::string dir, c_path, bin_path;
+    void cleanup() const {
+      if (!c_path.empty()) std::remove(c_path.c_str());
+      if (!bin_path.empty()) std::remove(bin_path.c_str());
+      if (!dir.empty()) rmdir(dir.c_str());
+    }
+    ~Guard() { cleanup(); }
+  } g{std::string(created_dir), std::string(created_dir) + "/reg.c",
+      std::string(created_dir) + "/reg.bin"};
+
+  std::FILE* fp = std::fopen(g.c_path.c_str(), "w");
+  assert(fp != nullptr);
+  std::fprintf(fp,
+               "#include <stdint.h>\n%s\n%s\n%s\n%s\n"
+               "int main(void) {\n"
+               "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
+               "  uint8_t b = 0;\n"
+               "  if ((uint64_t)callee_strb_ret64(&b, 0x1234ULL) != 0x1234ULL) return 2;\n"
+               "  if (b != 0x34u) return 3;\n"
+               "  uint32_t arr[4] = {0, 0, 0, 0};\n"
+               "  store_const_u32(arr, 0x11223344u);\n"
+               "  if (arr[0] != 0x11223344u || arr[2] != 0x11223344u) return 4;\n"
+               "  uint64_t q = 7;\n"
+               "  if (ret_const_merge(arr, &q, 0) != (const void*)arr) return 5;\n"
+               "  if (ret_const_merge(arr, &q, 1) != (const void*)&q) return 6;\n"
+               "  return 0;\n"
+               "}\n",
+               c_cmp_csel.c_str(), c_callee.c_str(), c_const_store.c_str(), c_ret_const.c_str());
+  assert(std::fclose(fp) == 0);
+  const char* const_err_flag =
+      (std::strcmp(cc_bin, "clang") == 0)
+          ? "-Werror=incompatible-pointer-types-discards-qualifiers"
+          : "-Werror=discarded-qualifiers";
+  const int cc_rc = run_argv({cc_bin, "-x", "c", "-std=gnu11", "-O1",
+                              const_err_flag,
+                              g.c_path.c_str(), "-o", g.bin_path.c_str(), nullptr});
+  assert(cc_rc == 0);
+  const int run_rc = run_argv({g.bin_path.c_str(), nullptr});
+  g.cleanup();
+  assert(run_rc == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -195,5 +321,6 @@ int main() {
       kGoldenIrVectorCount, ok_cnt, fail_decode, fail_cfg, fail_ssa, fail_call_abi,
       fail_types, fail_structure, fail_print, fail_budget, fail_oom);
   verify_stack_promotion_and_typed_deref();
+  test_pr2_review_regressions();
   return 0;
 }

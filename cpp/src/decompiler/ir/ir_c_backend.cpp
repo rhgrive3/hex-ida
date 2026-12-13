@@ -966,8 +966,14 @@ struct LoweringCtx {
     }
   }
 
-  static bool ptr_needs_cast(const CType& pt, const CType& elem_ty) {
+  static bool ptr_needs_cast(const CType& pt, const CType& elem_ty, bool for_store = false) {
     if (pt.ptr_depth != elem_ty.ptr_depth + 1u) return true;
+    // Guard PR2-CONST-STORE (PR #10061 Devin review):
+    // Writing through a `const T*` without casting away `const` fails C compilation
+    // (`assignment of read-only location`). Always cast on stores when pointee is const.
+    // Failing input: `str w1, [x0]; ret` with user type `const uint32_t*` on a1.
+    // Regression: cpp/tests/test_ir_decompile_e2e_native.cpp (test_pr2_review_regressions).
+    if (for_store && pt.is_const) return true;
     const CTypeKind pk = pt.kind;
     if (pk == CTYPE_VOID) {
       // Dereferencing void* is invalid C, but dereferencing void** (ptr_depth >= 2) yields void*.
@@ -989,7 +995,8 @@ struct LoweringCtx {
 
   CExpr* build_mem_lvalue(uint32_t inst_idx, uint32_t addr_val, uint8_t mem_bytes,
                           bool is_signed, bool is_fp, uint64_t pc, uint32_t blk,
-                          uint32_t depth, const CType* elem_ty_override = nullptr) const {
+                          uint32_t depth, const CType* elem_ty_override = nullptr,
+                          bool for_store = false) const {
     const CType elem_ty = elem_ty_override ? *elem_ty_override
                                            : ctype_for_mem_bytes(mem_bytes, is_signed, is_fp);
     if (const PromotedStackSlot* slot = find_stack_slot(addr_val)) {
@@ -1039,7 +1046,7 @@ struct LoweringCtx {
         const bool exact_scale_for_index =
             (pa.scale == static_cast<uint32_t>(mem_bytes)) || (pa.scale == 0u && mem_bytes == 1u);
         if (base_is_ptr && base->kind != CEXPR_CONST_INT &&
-            !ptr_needs_cast(base->type, elem_ty) && exact_scale_for_index) {
+            !ptr_needs_cast(base->type, elem_ty, for_store) && exact_scale_for_index) {
           return builder->make_index(base, idx, elem_ty, pc, blk);
         }
         const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
@@ -1068,10 +1075,12 @@ struct LoweringCtx {
           const uint32_t fn = format_prefixed_hex("field_0x", static_cast<uint64_t>(pa.field_offset), fbuf, sizeof(fbuf));
           return builder->make_field(base, hex::StringView(fbuf, fn), true, elem_ty, pc, blk);
         }
-        // Uniformly typed scalar/void** pointer with aligned element offset:
+        // Uniformly typed scalar/void** pointer with non-negative aligned element offset:
         // emit `*base` (offset 0) or `base[k]` (offset k * sizeof(T)) directly.
-        if (base != nullptr && base->kind != CEXPR_CONST_INT && !ptr_needs_cast(base->type, elem_ty) &&
-            mem_bytes > 0u && (pa.field_offset % static_cast<int64_t>(mem_bytes)) == 0LL) {
+        if (base != nullptr && base->kind != CEXPR_CONST_INT &&
+            !ptr_needs_cast(base->type, elem_ty, for_store) &&
+            pa.field_offset >= 0LL && mem_bytes > 0u &&
+            (pa.field_offset % static_cast<int64_t>(mem_bytes)) == 0LL) {
           if (pa.field_offset == 0LL) {
             return builder->make_deref(base, elem_ty, pc, blk);
           }
@@ -1108,7 +1117,7 @@ struct LoweringCtx {
       }
     }
     CExpr* ptr = build_val_expr(addr_val, depth + 1u);
-    if (ptr && (ptr->kind == CEXPR_CONST_INT || ptr_needs_cast(ptr->type, elem_ty))) {
+    if (ptr && (ptr->kind == CEXPR_CONST_INT || ptr_needs_cast(ptr->type, elem_ty, for_store))) {
       ptr = builder->make_cast(CType::ptr_to(elem_ty), ptr, pc, blk);
     }
     return builder->make_deref(ptr, elem_ty, pc, blk);
@@ -6035,8 +6044,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (ins.dead || ins.op != OP_CALLEE_SAVED || ins.slot >= kSlotV0 + 32u) continue;
     if (callee_saved_spill_only && callee_saved_spill_only[i] != 0u) continue;
     if (reg_slot_is_vec(ins.slot)) continue;
-    const CType ct = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
-    if (!ct.is_known()) continue;
+    const CType raw_ct = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
+    if (!raw_ct.is_known()) continue;
+    // Guard PR2-CALLEE-WIDTH (PR #10061 Devin review):
+    // Callee-saved GP registers enter with full 64-bit values. Never narrow an
+    // integer `in_xN` declaration below 64 bits (only preserve pointers or 64-bit types).
+    // Failing input: `strb w19, [x0]; mov x0, x19; ret` with x19=0x1234 -> expected 0x1234.
+    const CType ct = (raw_ct.ptr_depth > 0u || raw_ct.kind == CTYPE_PTR || raw_ct.width_bits == 64u)
+                         ? raw_ct
+                         : CType::u(64u);
     if (!callee_in_types[ins.slot].is_known()) {
       callee_in_types[ins.slot] = ct;
     } else if (!callee_in_types[ins.slot].equals(ct)) {
@@ -6374,7 +6390,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           store_override = &vp_override;
         }
       }
-      CExpr* lhs = lctx.build_mem_lvalue(i, ins.src0, bytes, is_s, is_fp, ins.pc, b, 0u, store_override);
+      CExpr* lhs = lctx.build_mem_lvalue(i, ins.src0, bytes, is_s, is_fp, ins.pc, b, 0u, store_override, true);
       // A GP store writes the low bytes of the register, even when its value
       // was inferred as a pointer from a different use. A raw integer memory
       // lvalue needs the address bits, not an implicit pointer assignment.

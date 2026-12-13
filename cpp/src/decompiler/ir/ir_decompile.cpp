@@ -1086,7 +1086,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                                         : (rw == 32u ? CType::u(32u) : CType::i(rw));
     if (!explicit_return && !fn.ret_is_fp && has_local_return && !has_reachable_tailcall) {
       if (rw == 64u) {
-        CAstBuilder ret_builder(&out_arena);
+        CAstBuilder ret_builder(&scratch_arena);
         bool all_ptr = true;
         bool saw_ptr = false;
         CType common_ptr = CType::unknown();
@@ -1104,7 +1104,25 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
               common_ptr = ct;
               saw_ptr = true;
             } else if (!common_ptr.equals(ct)) {
-              common_ptr = CType::ptr_to(CType::void_t());
+              // Guard PR2-RET-CONST (PR #10061 Devin review):
+              // Preserve pointee `const` when merging single-level object pointers
+              // (e.g. `const uint32_t*` + `uint32_t*` -> `const uint32_t*`,
+              // `const uint32_t*` + `uint64_t*` -> `const void*`). Reject disagreeing
+              // multi-level pointers rather than dropping inner qualifiers.
+              if (common_ptr.ptr_depth == 1u && ct.ptr_depth == 1u) {
+                const bool merged_const = common_ptr.is_const || ct.is_const;
+                const bool same_pointee =
+                    (common_ptr.kind == ct.kind && common_ptr.width_bits == ct.width_bits &&
+                     common_ptr.custom_name == ct.custom_name);
+                if (same_pointee) {
+                  common_ptr.is_const = merged_const;
+                } else {
+                  common_ptr = CType::ptr_to(CType::void_t());
+                  common_ptr.is_const = merged_const;
+                }
+              } else {
+                all_ptr = false;
+              }
             }
           } else {
             all_ptr = false;
