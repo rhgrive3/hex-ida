@@ -7252,7 +7252,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         CExpr* tuple = builder.make_call(hex::StringView("__possible_hfa", 14u), args,
                                          pieces.count, CType::void_t(), term.pc, b);
         CStmt* stmt = tuple ? builder.make_expr_stmt(tuple, term.pc, b) : nullptr;
-        if (!stmt) { res.arena_oom = true; return res; }
+        if (!stmt) {
+          res.arena_oom = true;
+          res.arena_bytes_used = out_arena.used() - arena_start;
+          return res;
+        }
         blk_stmts[b][blk_stmt_written[b]++] = stmt;
       }
     }
