@@ -2765,6 +2765,71 @@ static void test_heydeer_bitcast_from_budget_and_var_index() {
   }
 }
 
+// PR #10060 review 4905366231: with more than 1,024 declarations and an
+// output arena that cannot also reserve the declaration index (the
+// PR1-VARINDEX-HEADROOM rule), printed_type fell back to a linear scan for
+// every variable, which is quadratic in the number of locals. A distinct work
+// arena now carries the index; it must not change the text, must be released
+// after printing, and must not be used when it aliases the output arena.
+static void test_var_index_uses_work_arena_when_output_lacks_headroom() {
+  constexpr uint32_t kLocals = 2048u;
+  static char names[kLocals][8];
+  static uint8_t ast_buf[2u * 1024u * 1024u];
+  hex::Arena ast_arena;
+  init_arena(ast_buf, sizeof(ast_buf), ast_arena);
+  CAstBuilder b(&ast_arena);
+  CDecl* locals = ast_arena.alloc<CDecl>(kLocals);
+  CStmt** stmts = ast_arena.alloc<CStmt*>(kLocals);
+  assert(locals && stmts);
+  for (uint32_t i = 0u; i < kLocals; ++i) {
+    const int n = std::snprintf(names[i], sizeof(names[i]), "v%u", i);
+    const hex::StringView name(names[i], static_cast<size_t>(n));
+    locals[i] = b.make_decl(name, CType::i(32u));
+    stmts[i] = b.make_assign(b.make_var(name, CType::i(32u)),
+                             b.make_const_int(i, CType::i(32u), true, false, 0ULL, 0u), CASSIGN_EQ);
+  }
+  CFuncAst fn{};
+  fn.name = "many_locals";
+  fn.ret_type = CType::void_t();
+  fn.locals = locals;
+  fn.local_count = kLocals;
+  fn.body = b.make_block(stmts, kLocals);
+
+  CPrinterOptions opts{};
+  opts.max_text_bytes = 1024u * 1024u;  // headroom rule reserves > 3 MiB
+
+  static uint8_t out0_buf[1024u * 1024u];
+  hex::Arena out0;
+  init_arena(out0_buf, sizeof(out0_buf), out0);
+  const CPrintResult linear = print_c_function(out0, fn, opts);
+  assert(linear.ok && !linear.truncated);
+  assert(!linear.decl_index_ready);  // the 1 MiB output arena cannot hold the index
+
+  static uint8_t out1_buf[1024u * 1024u];
+  static uint8_t work_buf[64u * 1024u];
+  hex::Arena out1;
+  hex::Arena work;
+  init_arena(out1_buf, sizeof(out1_buf), out1);
+  init_arena(work_buf, sizeof(work_buf), work);
+  (void)work.alloc<uint32_t>(3u);
+  const size_t work_mark = work.used();
+  const CPrintResult indexed = print_c_function(out1, fn, opts, &work);
+  assert(indexed.ok && !indexed.truncated);
+  assert(indexed.decl_index_ready);
+  assert(work.used() == work_mark);  // the index is released after printing
+  assert(indexed.text_len == linear.text_len);
+  assert(std::memcmp(indexed.text, linear.text, linear.text_len) == 0);
+  assert(contains(indexed.text, "v2047 = 2047;"));
+
+  // The work arena must be distinct from the output arena.
+  static uint8_t out2_buf[1024u * 1024u];
+  hex::Arena out2;
+  init_arena(out2_buf, sizeof(out2_buf), out2);
+  const CPrintResult aliased = print_c_function(out2, fn, opts, &out2);
+  assert(aliased.ok && !aliased.decl_index_ready);
+  assert(aliased.text_len == linear.text_len);
+}
+
 int main() {
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
@@ -2797,6 +2862,7 @@ int main() {
   test_math_ext_guards_narrow_uintptr_state_machine_and_bool();
   test_z3_proved_cast_collapse_and_bitcast_identity();
   test_heydeer_bitcast_from_budget_and_var_index();
+  test_var_index_uses_work_arena_when_output_lacks_headroom();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
 }
