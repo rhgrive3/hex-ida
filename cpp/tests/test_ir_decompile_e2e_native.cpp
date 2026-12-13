@@ -322,6 +322,25 @@ static void test_pr2_review_regressions() {
   const std::string c_ll_idx32 = decomp(w_ll_idx32, 3u, 0x3F00ULL, "load_ll_idx32", &uctx_ll_idx);
   assert(c_ll_idx32.find("(uint64_t)v1 * 8") != std::string::npos);
 
+  // 17.-20. PR #10061 Devin review 4906141596: the index extension follows
+  //    the defining instruction's register write, not the C type. `ldrsw x2`
+  //    sign-extends to 64 bits (-1 reads the previous element), while
+  //    `ldrsb w2` sign-extends to 32 bits and the W write zero-extends the
+  //    rest (0xFFFFFFFF). Both byte-address (`long long*`) and subscript
+  //    (`uint64_t*`) forms are compiled and run.
+  const uint32_t w_ldrsw_idx[] = {0xB9800022u, 0xF8627800u, 0xD65F03C0u};  // ldrsw x2,[x1]
+  const uint32_t w_ldrsb_idx[] = {0x39C00022u, 0xF8627800u, 0xD65F03C0u};  // ldrsb w2,[x1]
+  hex::decompiler::UserDecompileContext uctx_u64_idx{};
+  uctx_u64_idx.reset();
+  {
+    const HexStatus st = uctx_u64_idx.add_var_type("a1", 2u, "uint64_t*", 9u);
+    assert(st == HEX_OK);
+  }
+  const std::string c_ll_ldrsw = decomp(w_ldrsw_idx, 3u, 0x4000ULL, "load_ll_ldrsw", &uctx_ll_idx);
+  const std::string c_ll_ldrsb = decomp(w_ldrsb_idx, 3u, 0x4100ULL, "load_ll_ldrsb", &uctx_ll_idx);
+  const std::string c_u64_ldrsw = decomp(w_ldrsw_idx, 3u, 0x4200ULL, "load_u64_ldrsw", &uctx_u64_idx);
+  const std::string c_u64_ldrsb = decomp(w_ldrsb_idx, 3u, 0x4300ULL, "load_u64_ldrsb", &uctx_u64_idx);
+
   // 12. PR #10061 Devin review 4905927653: `ldr x1,[x0,#8]; ldr x0,[x1,#8]`
   //    reads the member at +8 of whatever a1 points to. A fixed nonzero offset
   //    does not prove that member has a1's element type, so the slot must not
@@ -330,7 +349,7 @@ static void test_pr2_review_regressions() {
   const std::string c_pair_data = decomp(w_pair_data, 3u, 0x3B00ULL, "pair_data_at1", nullptr);
   assert(c_pair_data.find("*)a1[1]") == std::string::npos);
 
-  // Compile and execute all 16 decompiled functions under C compiler with strict error flags.
+  // Compile and execute all 20 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -372,7 +391,7 @@ static void test_pr2_review_regressions() {
   std::fprintf(fp,
                "#include <stdint.h>\n"
                "struct Pair { uint32_t x; uint32_t y; };\n"
-               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                "int main(void) {\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
@@ -417,13 +436,23 @@ static void test_pr2_review_regressions() {
                "  uint32_t bigidx = 0x20000001u;\n"
                "  long long* far_base = (long long*)((uintptr_t)&lla[2] - 0x100000008ull);\n"
                "  if ((uint64_t)load_ll_idx32(far_base, &bigidx) != 33u) return 19;\n"
+               "  int32_t m1 = -1;\n"
+               "  if ((uint64_t)load_ll_ldrsw(&lla[1], &m1) != 11u) return 20;\n"
+               "  int8_t b1 = -1;\n"
+               "  long long* far_b = (long long*)((uintptr_t)&lla[2] - 0x7FFFFFFF8ull);\n"
+               "  if ((uint64_t)load_ll_ldrsb(far_b, &b1) != 33u) return 21;\n"
+               "  uint64_t ua[3] = {44u, 55u, 66u};\n"
+               "  if (load_u64_ldrsw(&ua[1], &m1) != 44u) return 22;\n"
+               "  uint64_t* far_u = (uint64_t*)((uintptr_t)&ua[2] - 0x7FFFFFFF8ull);\n"
+               "  if (load_u64_ldrsb(far_u, &b1) != 66u) return 23;\n"
                "  return 0;\n"
                "}\n",
                c_cmp_csel.c_str(), c_callee.c_str(), c_const_store.c_str(), c_ret_const.c_str(),
                c_bin_narrow.c_str(), c_const_vpp.c_str(), c_const_struct.c_str(),
                c_vpp_pp.c_str(), c_vpp_p.c_str(), c_ulong_at8.c_str(), c_ll_at16.c_str(),
                c_pair_data.c_str(), c_ll_ptr.c_str(), c_ll_idx.c_str(),
-               c_ll_neg.c_str(), c_ll_idx32.c_str());
+               c_ll_neg.c_str(), c_ll_idx32.c_str(), c_ll_ldrsw.c_str(), c_ll_ldrsb.c_str(),
+               c_u64_ldrsw.c_str(), c_u64_ldrsb.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
   const char* const_err_flag =

@@ -1126,18 +1126,26 @@ struct LoweringCtx {
           base = required_cast(CType::ptr_to(elem_ty), base, pc, blk);
           return builder->make_index(base, idx, elem_ty, pc, blk);
         }
-        // PR #10061 review 4906044731: the register index is a 64-bit X
-        // register. A value printed with a narrower type (a prior W-register
-        // write, e.g. `ldr w2, [x1]`) holds its zero-extended bits, so make
-        // the zero extension explicit before indexing or scaling; otherwise
-        // a signed narrow index sign-extends in `a1[idx]` and `idx * 8`
+        // PR #10061 reviews 4906044731 / 4906141596: the address uses the
+        // full 64-bit X register, but the index may be printed with a
+        // narrower C type. What the high bits hold depends on the defining
+        // instruction's register write width, not on the C type:
+        //  - a 32-bit (W) write zero-extends, so a signed narrow type
+        //    (`ldr w2` typed int32_t, `ldrsb w2` typed int8_t) must go
+        //    through uint32_t;
+        //  - a 64-bit write of a narrow-typed value (`ldrsw x2` typed
+        //    int32_t) already matches C's own conversion of that type.
+        // Without this, `a1[idx]` sign-extends a W value, and `idx * 8`
         // wraps at 32 bits in the byte-address form.
-        if (idx != nullptr && idx->kind != CEXPR_CONST_INT && idx->type.ptr_depth == 0u &&
+        const uint32_t idx_id = (base_id == pa.base_val) ? pa.index_val : pa.base_val;
+        const bool idx_narrow =
+            idx != nullptr && idx->kind != CEXPR_CONST_INT && idx->type.ptr_depth == 0u &&
             (idx->type.kind == CTYPE_INT || idx->type.kind == CTYPE_UINT) &&
-            idx->type.width_bits > 0u && idx->type.width_bits < 64u) {
-          if (idx->type.kind == CTYPE_INT) {
-            idx = required_cast(CType::u(idx->type.width_bits), idx, pc, blk);
-          }
+            idx->type.width_bits > 0u && idx->type.width_bits < 64u;
+        const bool idx_w_write = idx_id != kNoVal && idx_id < inst_count && insts[idx_id].width == 32u;
+        if (idx_narrow && idx_w_write &&
+            (idx->type.kind == CTYPE_INT || idx->type.width_bits < 32u)) {
+          idx = required_cast(CType::u(32u), idx, pc, blk);
         }
         const bool exact_scale_for_index =
             (pa.scale == static_cast<uint32_t>(mem_bytes)) || (pa.scale == 0u && mem_bytes == 1u);
@@ -1152,7 +1160,9 @@ struct LoweringCtx {
             off->type.ptr_depth == 0u &&
             (off->type.kind == CTYPE_INT || off->type.kind == CTYPE_UINT) &&
             off->type.width_bits > 0u && off->type.width_bits < 64u) {
-          off = required_cast(CType::u(64u), off, pc, blk);  // review 4906044731
+          // Scale in 64 bits (review 4906044731); `off` is already uint32_t
+          // for a W write, so this zero- or sign-extends as the register did.
+          off = required_cast(CType::u(64u), off, pc, blk);
         }
         if (pa.scale > 1u) {
           off = builder->make_binary(
