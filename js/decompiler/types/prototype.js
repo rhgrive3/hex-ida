@@ -850,7 +850,7 @@ function returnPrototype(ret, opts = {}) {
   const returnType = tname(ret, opts.returnType || '');
   const returnClass = kindOf(ret) || String(opts.returnClass || '').toLowerCase();
   const returnBits = bitsOf(ret) || Number(opts.returnBits || 0);
-  /** @type {Record<string, any>} */
+  /** @type {{ returnType: string, returnClass: string, returnBits: number, aggregate: boolean, returnsValue: boolean, hfaCount?: number, [field: string]: any }} */
   const prototype = {
     returnType, returnClass, returnBits, returnsValue:returnType !== 'void' && returnClass !== 'void',
     aggregate:ret?.aggregate === true || /aggregate|struct|union|record|array|composite|tuple/.test(`${returnType} ${returnClass}`.toLowerCase()),
