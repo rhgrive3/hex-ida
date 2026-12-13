@@ -232,7 +232,8 @@ static void test_end_to_end_single_arena_pipeline(bool extend_array_index) {
   CHECK(std::strstr(res.printed.text, "uint64_t arr)") != nullptr);
   if (extend_array_index) {
     // Indexing by the unsigned displayed parameter would drop SXTW.
-    CHECK(std::strstr(res.printed.text, "*(uint32_t*)(arr + ((uint64_t)(int64_t)(int32_t)idx << 2))") != nullptr);
+    // Z3-proved Rule 4a collapses redundant (int64_t) inside (uint64_t)(int64_t)(int32_t)idx.
+    CHECK(std::strstr(res.printed.text, "*(uint32_t*)(arr + ((uint64_t)(int32_t)idx << 2))") != nullptr);
     CHECK(std::strstr(res.printed.text, "((uint32_t*)arr)[idx]") == nullptr);
   } else {
     CHECK(std::strstr(res.printed.text, "((uint32_t*)arr)[idx]") != nullptr);
@@ -3252,6 +3253,107 @@ static void test_magic_division_provenance() {
   }
 }
 
+static void test_negative_const_add_sub_and_shift_sext_readability() {
+  uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  IrInst insts[32]{};
+  uint32_t count = 0u;
+
+  auto emit = [&](IrInst ins) -> uint32_t {
+    const uint32_t id = count++;
+    insts[id] = ins;
+    return id;
+  };
+
+  // Param x0 (64-bit)
+  IrInst p0{};
+  p0.op = OP_PARAM;
+  p0.reg_class = REG_CLASS_GP;
+  p0.width = 64u;
+  p0.slot = kSlotX0;
+  p0.block = 0u;
+  p0.pc = 0x1000ULL;
+  const uint32_t x0 = emit(p0);
+
+  // Case 1: x0 + 0xFFFFFFFFFFFFFFF0ULL -> a1 - 16
+  IrInst c_neg16{};
+  c_neg16.op = OP_CONST;
+  c_neg16.reg_class = REG_CLASS_GP;
+  c_neg16.width = 64u;
+  c_neg16.imm = 0xFFFFFFFFFFFFFFF0ULL;
+  c_neg16.block = 0u;
+  c_neg16.pc = 0x1004ULL;
+  const uint32_t k_neg16 = emit(c_neg16);
+
+  IrInst add_neg{};
+  add_neg.op = OP_ADD;
+  add_neg.reg_class = REG_CLASS_GP;
+  add_neg.width = 64u;
+  add_neg.src0 = x0;
+  add_neg.src1 = k_neg16;
+  add_neg.block = 0u;
+  add_neg.pc = 0x1008ULL;
+  const uint32_t sub16_v = emit(add_neg);
+
+  // Case 2: ASR(SHL(sub16_v, 32), 32) -> folds to OP_SEXT(sub16_v, 32) -> (int64_t)(int32_t)(a1 - 16)
+  IrInst c32{};
+  c32.op = OP_CONST;
+  c32.reg_class = REG_CLASS_GP;
+  c32.width = 64u;
+  c32.imm = 32ULL;
+  c32.block = 0u;
+  c32.pc = 0x100CULL;
+  const uint32_t k32 = emit(c32);
+
+  IrInst shl32{};
+  shl32.op = OP_SHL;
+  shl32.reg_class = REG_CLASS_GP;
+  shl32.width = 64u;
+  shl32.src0 = sub16_v;
+  shl32.src1 = k32;
+  shl32.block = 0u;
+  shl32.pc = 0x1010ULL;
+  const uint32_t shl_v = emit(shl32);
+
+  IrInst asr32{};
+  asr32.op = OP_ASR;
+  asr32.reg_class = REG_CLASS_GP;
+  asr32.width = 64u;
+  asr32.src0 = shl_v;
+  asr32.src1 = k32;
+  asr32.block = 0u;
+  asr32.pc = 0x1014ULL;
+  const uint32_t sext_v = emit(asr32);
+
+  BlockTerm terms[1]{};
+  terms[0].op = TERM_RET;
+  terms[0].val = sext_v;
+  terms[0].pc = 0x1018ULL;
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &count;
+  in.inst_cap = 32u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = "neg_off_and_sext";
+  cfg.ret_type = CType::i(64u);
+  cfg.printer.emit_stdint_header = true;
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok && !res.validate_failed());
+  CHECK(res.printed.text != nullptr);
+  CHECK(std::strstr(res.printed.text, "a1 - 16") != nullptr);
+  CHECK(std::strstr(res.printed.text, "0xFFFFFFFFFFFFFFF0") == nullptr);
+  CHECK(std::strstr(res.printed.text, "<< 32") == nullptr);
+  CHECK(std::strstr(res.printed.text, ">> 32") == nullptr);
+  CHECK(std::strstr(res.printed.text, "(int32_t)") != nullptr);
+}
+
 int main() {
   test_magic_division_provenance();
   test_end_to_end_single_arena_pipeline(false);
@@ -3297,6 +3399,7 @@ int main() {
   test_vec128_wide_consumers_positive_and_fail_closed();
   test_call_ret_vec128_and_hva_positive_and_fail_closed();
   test_deep_diamond_cexpr_dag_no_hang();
+  test_negative_const_add_sub_and_shift_sext_readability();
   std::printf("[PASS] test_ir_c_backend_native (%u checks)\n", g_checks);
   return 0;
 }

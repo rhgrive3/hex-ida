@@ -2425,6 +2425,165 @@ static void test_deep_call_free_and_deep_call_expr_chains() {
   }
 }
 
+static void test_z3_proved_cast_collapse_and_bitcast_identity() {
+  uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder b(&arena);
+  CPrinterOptions opts{};
+  opts.emit_stdint_header = true;
+  opts.elide_redundant_casts = true;
+  opts.minimal_parens = true;
+
+  const CType vp = CType::ptr_to(CType::void_t());
+  const CType u64p = CType::ptr_to(CType::u(64u));
+  const CType u32 = CType::u(32u);
+  const CType i32 = CType::i(32u);
+  const CType u64 = CType::u(64u);
+  const CType i64 = CType::i(64u);
+  const CType i8 = CType::i(8u);
+  const CType u16 = CType::u(16u);
+  const CType f32 = CType::f(32u);
+  const CType uptr = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+
+  CDecl params[5] = {
+      b.make_decl("p", vp, nullptr, {}, 0ULL, 0u, true),
+      b.make_decl("a_i32", i32, nullptr, {}, 0ULL, 0u, true),
+      b.make_decl("a_u32", u32, nullptr, {}, 0ULL, 0u, true),
+      b.make_decl("a_u64", u64, nullptr, {}, 0ULL, 0u, true),
+      b.make_decl("a_i8", i8, nullptr, {}, 0ULL, 0u, true),
+  };
+  CDecl locals[12] = {
+      b.make_decl("r_vp", vp),
+      b.make_decl("r_u64p", u64p),
+      b.make_decl("r_u64_a", u64),
+      b.make_decl("r_u64_b", u64),
+      b.make_decl("r_u64_neg1", u64),
+      b.make_decl("r_u64_neg2", u64),
+      b.make_decl("r_u64_neg3", u64),
+      b.make_decl("r_u32_ptr", u32),
+      b.make_decl("r_u64_bool", u64),
+      b.make_decl("r_bc", u32),
+      b.make_decl("r_u64_cmp", u64),
+      b.make_decl("r_u64_stale", u64),
+  };
+
+  auto keep = [](CExpr* c) -> CExpr* {
+    c->flags |= kCExprFlagKeepCast;
+    return c;
+  };
+
+  // Positive 1: (void*)(void*)((uint64_t)p + 8) -> (void*)((uint64_t)p + 8)
+  CExpr* p_add_8 = b.make_binary(
+      CBIN_ADD, keep(b.make_cast(u64, b.make_var("p", vp))),
+      b.make_const_int(8ULL, u64), u64);
+  CExpr* dup_vp = keep(b.make_cast(vp, keep(b.make_cast(vp, p_add_8))));
+
+  // Positive 2: (uint64_t*)(void*)((uint64_t)p + 8) -> (uint64_t*)((uint64_t)p + 8)
+  CExpr* ptr_void = keep(b.make_cast(u64p, keep(b.make_cast(vp, p_add_8))));
+
+  // Positive 3: (uint64_t)(void*)((uint64_t)p + 8) -> (uint64_t)p + 8
+  CExpr* u64_void_u64 = keep(b.make_cast(u64, keep(b.make_cast(vp, p_add_8))));
+
+  // Positive 4 (Rule 4b): (uint64_t)(uint32_t)a_u32 -> (uint64_t)a_u32
+  CExpr* u64_u32_u32 = keep(b.make_cast(u64, keep(b.make_cast(u32, b.make_var("a_u32", u32)))));
+
+  // Negative 1 (MUST KEEP mid cast): (uint64_t)(uint32_t)a_i32 (zero-ext vs sign-ext!)
+  CExpr* neg_zext_i32 = keep(b.make_cast(u64, keep(b.make_cast(u32, b.make_var("a_i32", i32)))));
+
+  // Negative 2 (MUST KEEP mid cast): (uint64_t)(uint32_t)a_u64 (truncation to 32 bits!)
+  CExpr* neg_trunc_u64 = keep(b.make_cast(u64, keep(b.make_cast(u32, b.make_var("a_u64", u64)))));
+
+  // Negative 3 (MUST KEEP mid cast): (uint64_t)(uint16_t)a_i8 (sign-ext to 16 then zero-ext!)
+  CExpr* neg_i8_u16 = keep(b.make_cast(u64, keep(b.make_cast(u16, b.make_var("a_i8", i8)))));
+
+  // Negative 4 (MUST KEEP uintptr_t): (uint32_t)(uintptr_t)p (-Werror=pointer-to-int-cast!)
+  CExpr* neg_ptr_u32 = keep(b.make_cast(u32, keep(b.make_cast(uptr, b.make_var("p", vp)))));
+
+  // Negative 5 (MUST KEEP bool): (uint64_t)(bool)a_u32 (normalizes nonzero->1!)
+  CExpr* neg_bool = keep(b.make_cast(u64, keep(b.make_cast(CType::bool_t(), b.make_var("a_u32", u32)))));
+
+  // Negative 6 (MUST KEEP cast): C11 `==` yields `int`, never `uint64_t`.
+  CExpr* neg_cmp_u64 = keep(b.make_cast(
+      u64, b.make_compare(CCMP_EQ, b.make_var("a_u64", u64), b.make_var("a_u64", u64))));
+
+  // Negative 7 (MUST KEEP mid cast): CEXPR_VAR annotated u32 but declared int32_t.
+  CExpr* neg_stale_annot = keep(b.make_cast(u64, keep(b.make_cast(u32, b.make_var("a_i32", u32)))));
+
+  // Positive 5: round-trip bitcast u32 -> float -> u32 collapses to a_u32.
+  CExpr* bc_rt = b.make_bit_cast(u32, b.make_bit_cast(f32, b.make_var("a_u32", u32), 0ULL, 0u), 0ULL, 0u);
+
+  // Positive 6 (Rule 4a): (uint64_t)(int64_t)(int32_t)a_u32 -> (uint64_t)(int32_t)a_u32.
+  CExpr* sext_chain = keep(b.make_cast(u64, b.make_cast(i64, b.make_cast(i32, b.make_var("a_u32", u32)))));
+
+  CStmt* stmts[13] = {
+      b.make_assign(b.make_var("r_vp", vp), dup_vp),
+      b.make_assign(b.make_var("r_u64p", u64p), ptr_void),
+      b.make_assign(b.make_var("r_u64_a", u64), u64_void_u64),
+      b.make_assign(b.make_var("r_u64_b", u64), u64_u32_u32),
+      b.make_assign(b.make_var("r_u64_neg1", u64), neg_zext_i32),
+      b.make_assign(b.make_var("r_u64_neg2", u64), neg_trunc_u64),
+      b.make_assign(b.make_var("r_u64_neg3", u64), neg_i8_u16),
+      b.make_assign(b.make_var("r_u32_ptr", u32), neg_ptr_u32),
+      b.make_assign(b.make_var("r_u64_bool", u64), neg_bool),
+      b.make_assign(b.make_var("r_bc", u32), bc_rt),
+      b.make_assign(b.make_var("r_u64_cmp", u64), neg_cmp_u64),
+      b.make_assign(b.make_var("r_u64_stale", u64), neg_stale_annot),
+      b.make_return(b.make_binary(
+          CBIN_ADD,
+          b.make_binary(CBIN_ADD,
+                        b.make_binary(CBIN_ADD, b.make_var("r_u64_neg1", u64), b.make_var("r_u64_neg2", u64), u64),
+                        b.make_binary(CBIN_ADD, b.make_var("r_u64_neg3", u64), b.make_var("r_u64_bool", u64), u64),
+                        u64),
+          b.make_binary(CBIN_ADD, sext_chain, b.make_var("r_bc", u32), u64),
+          u64)),
+  };
+
+  CFuncAst fn{};
+  fn.name = "test_cast_collapse_fn";
+  fn.ret_type = u64;
+  fn.params = params;
+  fn.param_count = 5u;
+  fn.locals = locals;
+  fn.local_count = 12u;
+  fn.body = b.make_block(stmts, 13u);
+
+  const CPrintResult pr = print_c_function(arena, fn, opts);
+  assert(pr.ok && !pr.truncated && !pr.declaration_conflict);
+  // Positives collapsed:
+  assert(!contains(pr.text, "(void*)(void*)"));
+  assert(!contains(pr.text, "(uint64_t*)(void*)"));
+  assert(!contains(pr.text, "(uint64_t)(void*)"));
+  assert(contains(pr.text, "r_u64_a = (uint64_t)p + 8;"));
+  assert(contains(pr.text, "r_u64_b = (uint64_t)a_u32;"));
+  assert(contains(pr.text, "r_bc = a_u32;"));
+  assert(!contains(pr.text, "union {"));
+  assert(!contains(pr.text, "(uint64_t)(int64_t)(int32_t)"));
+  // Negatives strictly preserved:
+  assert(contains(pr.text, "r_u64_neg1 = (uint64_t)(uint32_t)a_i32;"));
+  assert(contains(pr.text, "r_u64_neg2 = (uint64_t)(uint32_t)a_u64;"));
+  assert(contains(pr.text, "r_u64_neg3 = (uint64_t)(uint16_t)a_i8;"));
+  assert(contains(pr.text, "r_u32_ptr = (uint32_t)(uintptr_t)p;"));
+  assert(contains(pr.text, "r_u64_bool = (uint64_t)(bool)a_u32;"));
+  assert(contains(pr.text, "r_u64_cmp = (uint64_t)(a_u64 == a_u64);"));
+  assert(contains(pr.text, "r_u64_stale = (uint64_t)(uint32_t)a_i32;"));
+  assert(check_c_syntax_gnu11(pr.text));
+
+  // Execute compiled C under both clang and gcc with boundary negative/high-bit inputs:
+  // a_i32 = -1 -> neg1 = 0xFFFFFFFFULL
+  // a_u64 = 0x100000005ULL -> neg2 = 5ULL
+  // a_i8 = -1 -> neg3 = 0xFFFFULL
+  // a_u32 = 0x80000005u -> bool = 1ULL, sext_chain = 0xFFFFFFFF80000005ULL, r_bc = 0x80000005ULL
+  std::string tu = pr.text;
+  tu += "\nint main(void) {\n"
+        "  uint64_t got = test_cast_collapse_fn((void*)0x1000, -1, 0x80000005u, 0x100000005ULL, (int8_t)-1);\n"
+        "  uint64_t exp = 0xFFFFFFFFULL + 5ULL + 0xFFFFULL + 1ULL + 0xFFFFFFFF80000005ULL + 0x80000005ULL;\n"
+        "  return got == exp ? 0 : 1;\n"
+        "}\n";
+  assert(compile_and_run_c_cc("clang", tu));
+  assert(compile_and_run_c_cc("gcc", tu));
+}
+
 int main() {
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
@@ -2455,6 +2614,7 @@ int main() {
   test_call_extern_math_header_cast_priority_and_custom_ptr();
   test_non_c11_main_signature_renamed_and_valid_main_preserved();
   test_math_ext_guards_narrow_uintptr_state_machine_and_bool();
+  test_z3_proved_cast_collapse_and_bitcast_identity();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
 }

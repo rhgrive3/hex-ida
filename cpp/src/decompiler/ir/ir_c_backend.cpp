@@ -2184,15 +2184,22 @@ struct LoweringCtx {
 
   CExpr* build_gp_input_for_fp(uint32_t raw_id, uint8_t read_bits, uint64_t pc,
                               uint32_t blk, uint32_t depth) const {
-    CExpr* value = build_val_expr(raw_id, depth);
     const uint32_t id = follow_copies(insts, inst_count, raw_id);
     if (read_bits == 64u && id < inst_count &&
         insts[id].reg_class == REG_CLASS_GP && insts[id].width == 32u) {
+      // A non-materialized 32-bit constant zero-extends directly to 64 bits
+      // without emitting a redundant `(uint64_t)(uint32_t)C` double cast.
+      if (insts[id].op == OP_CONST && (!materialized || materialized[id] == 0u)) {
+        const uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(insts[id].imm));
+        const bool prefer_hex = (v >= 0x1000ULL);
+        return builder->make_const_int(v, CType::u(64u), false, prefer_hex, pc, blk);
+      }
+      CExpr* value = build_val_expr(raw_id, depth);
       // A write to Wn zeros the upper half of Xn even if the result's
       // recovered C type happens to be signed.
       return builder->make_cast(CType::u(32u), value, pc, blk);
     }
-    return value;
+    return build_val_expr(raw_id, depth);
   }
 
   CExpr* gp_word_operand(uint32_t id, uint8_t width, uint64_t pc, uint32_t blk, uint32_t depth) const {
@@ -2398,9 +2405,42 @@ struct LoweringCtx {
                         ins.op == OP_OR ? CBIN_BIT_OR : CBIN_BIT_XOR;
         if (ins.reg_class == REG_CLASS_GP && (ins.width == 32u || ins.width == 64u)) {
           const CType word = CType::u(ins.width);
-          CExpr* lhs = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
-          CExpr* rhs = gp_word_operand(ins.src1, ins.width, pc, blk, depth + 1u);
-          CExpr* value = builder->make_binary(op, lhs, rhs, word, pc, blk);
+          CBinaryOp eff_op = op;
+          CExpr* lhs = nullptr;
+          CExpr* rhs = nullptr;
+          // Z3-proved modular identity (tools/validation/cast-expr-simplify-proof.py):
+          // For unsigned w-bit wraparound arithmetic (w in {32, 64}) and k in [1, 0x100000],
+          // x + (-k mod 2^w) == x - k (mod 2^w), and x - (-k mod 2^w) == x + k (mod 2^w).
+          auto small_neg_const = [&](uint32_t raw_id, uint64_t* out_mag) -> bool {
+            const uint32_t cid = follow_copies(insts, inst_count, raw_id);
+            if (cid == kNoVal || cid >= inst_count || insts[cid].op != OP_CONST) return false;
+            if (materialized && materialized[cid] != 0u) return false;
+            const uint64_t raw = (ins.width == 32u)
+                                     ? static_cast<uint64_t>(static_cast<uint32_t>(insts[cid].imm))
+                                     : insts[cid].imm;
+            const uint64_t mag = (ins.width == 32u)
+                                     ? static_cast<uint64_t>(0u - static_cast<uint32_t>(raw))
+                                     : (0ULL - raw);
+            if (mag >= 1ULL && mag <= 0x100000ULL) {
+              *out_mag = mag;
+              return true;
+            }
+            return false;
+          };
+          uint64_t neg_mag = 0ULL;
+          if ((ins.op == OP_ADD || ins.op == OP_SUB) && small_neg_const(ins.src1, &neg_mag)) {
+            eff_op = (ins.op == OP_ADD) ? CBIN_SUB : CBIN_ADD;
+            lhs = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
+            rhs = builder->make_const_int(neg_mag, word, false, neg_mag >= 0x1000ULL, pc, blk);
+          } else if (ins.op == OP_ADD && small_neg_const(ins.src0, &neg_mag)) {
+            eff_op = CBIN_SUB;
+            lhs = gp_word_operand(ins.src1, ins.width, pc, blk, depth + 1u);
+            rhs = builder->make_const_int(neg_mag, word, false, neg_mag >= 0x1000ULL, pc, blk);
+          } else {
+            lhs = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
+            rhs = gp_word_operand(ins.src1, ins.width, pc, blk, depth + 1u);
+          }
+          CExpr* value = builder->make_binary(eff_op, lhs, rhs, word, pc, blk);
           // C arithmetic is modulo the architectural register width, even
           // when inferred locals are signed or a pointer. A64 offsets are bytes.
           if (ins.width == 64u && (ty.ptr_depth > 0u || ty.kind == CTYPE_PTR)) {
