@@ -1126,6 +1126,19 @@ struct LoweringCtx {
           base = required_cast(CType::ptr_to(elem_ty), base, pc, blk);
           return builder->make_index(base, idx, elem_ty, pc, blk);
         }
+        // PR #10061 review 4906044731: the register index is a 64-bit X
+        // register. A value printed with a narrower type (a prior W-register
+        // write, e.g. `ldr w2, [x1]`) holds its zero-extended bits, so make
+        // the zero extension explicit before indexing or scaling; otherwise
+        // a signed narrow index sign-extends in `a1[idx]` and `idx * 8`
+        // wraps at 32 bits in the byte-address form.
+        if (idx != nullptr && idx->kind != CEXPR_CONST_INT && idx->type.ptr_depth == 0u &&
+            (idx->type.kind == CTYPE_INT || idx->type.kind == CTYPE_UINT) &&
+            idx->type.width_bits > 0u && idx->type.width_bits < 64u) {
+          if (idx->type.kind == CTYPE_INT) {
+            idx = required_cast(CType::u(idx->type.width_bits), idx, pc, blk);
+          }
+        }
         const bool exact_scale_for_index =
             (pa.scale == static_cast<uint32_t>(mem_bytes)) || (pa.scale == 0u && mem_bytes == 1u);
         if (!long_slot_register_index && base_is_ptr && base->kind != CEXPR_CONST_INT &&
@@ -1135,9 +1148,15 @@ struct LoweringCtx {
         const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
         CExpr* base_uptr = builder->make_cast(uptr_ty, base, pc, blk);
         CExpr* off = idx;
+        if (pa.scale > 1u && off != nullptr && off->kind != CEXPR_CONST_INT &&
+            off->type.ptr_depth == 0u &&
+            (off->type.kind == CTYPE_INT || off->type.kind == CTYPE_UINT) &&
+            off->type.width_bits > 0u && off->type.width_bits < 64u) {
+          off = required_cast(CType::u(64u), off, pc, blk);  // review 4906044731
+        }
         if (pa.scale > 1u) {
           off = builder->make_binary(
-              CBIN_MUL, idx,
+              CBIN_MUL, off,
               builder->make_const_int(pa.scale, CType::u(64u), false, false, pc, blk),
               CType::u(64u), pc, blk);
         }

@@ -314,6 +314,14 @@ static void test_pr2_review_regressions() {
   assert(c_ll_neg.find("uint64_t*)") == std::string::npos);
   assert(c_ll_neg.find("int64_t*)") == std::string::npos);
 
+  // 16. PR #10061 Devin review 4906044731: `ldr w2, [x1]` then
+  //    `ldr x0, [x0, x2, lsl #3]` indexes with the zero-extended 32-bit
+  //    value; scaling must happen in 64 bits, so index 0x20000001 reaches
+  //    byte offset 0x100000008, not 8.
+  const uint32_t w_ll_idx32[] = {0xB9400022u, 0xF8627800u, 0xD65F03C0u};
+  const std::string c_ll_idx32 = decomp(w_ll_idx32, 3u, 0x3F00ULL, "load_ll_idx32", &uctx_ll_idx);
+  assert(c_ll_idx32.find("(uint64_t)v1 * 8") != std::string::npos);
+
   // 12. PR #10061 Devin review 4905927653: `ldr x1,[x0,#8]; ldr x0,[x1,#8]`
   //    reads the member at +8 of whatever a1 points to. A fixed nonzero offset
   //    does not prove that member has a1's element type, so the slot must not
@@ -322,7 +330,7 @@ static void test_pr2_review_regressions() {
   const std::string c_pair_data = decomp(w_pair_data, 3u, 0x3B00ULL, "pair_data_at1", nullptr);
   assert(c_pair_data.find("*)a1[1]") == std::string::npos);
 
-  // Compile and execute all 15 decompiled functions under C compiler with strict error flags.
+  // Compile and execute all 16 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -364,7 +372,7 @@ static void test_pr2_review_regressions() {
   std::fprintf(fp,
                "#include <stdint.h>\n"
                "struct Pair { uint32_t x; uint32_t y; };\n"
-               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                "int main(void) {\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
@@ -406,13 +414,16 @@ static void test_pr2_review_regressions() {
                "  if ((uint64_t)load_ll_index(&lla[1], (uint64_t)-1) != 11u) return 16;\n"
                "  if ((uint64_t)load_ll_index(&lla[1], 1u) != 33u) return 17;\n"
                "  if ((uint64_t)load_ll_neg8(&lla[1]) != 11u) return 18;\n"
+               "  uint32_t bigidx = 0x20000001u;\n"
+               "  long long* far_base = (long long*)((uintptr_t)&lla[2] - 0x100000008ull);\n"
+               "  if ((uint64_t)load_ll_idx32(far_base, &bigidx) != 33u) return 19;\n"
                "  return 0;\n"
                "}\n",
                c_cmp_csel.c_str(), c_callee.c_str(), c_const_store.c_str(), c_ret_const.c_str(),
                c_bin_narrow.c_str(), c_const_vpp.c_str(), c_const_struct.c_str(),
                c_vpp_pp.c_str(), c_vpp_p.c_str(), c_ulong_at8.c_str(), c_ll_at16.c_str(),
                c_pair_data.c_str(), c_ll_ptr.c_str(), c_ll_idx.c_str(),
-               c_ll_neg.c_str());
+               c_ll_neg.c_str(), c_ll_idx32.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
   const char* const_err_flag =
