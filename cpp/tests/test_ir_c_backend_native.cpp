@@ -3635,7 +3635,10 @@ static void test_user_named_base_w_index_zero_extends() {
   const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
   CHECK(res.ok && res.printed.ok && res.printed.text != nullptr);
   CHECK(std::strstr(res.printed.text, "uint64_t buf") != nullptr);
-  CHECK(std::strstr(res.printed.text, "[(uint32_t)") != nullptr);
+  // Review 4906652610: pin the whole subscript (the halfword load cast to
+  // uint32_t), not just any uint32_t index.
+  CHECK(std::strstr(res.printed.text, "v1 = *(int16_t*)a2;") != nullptr);
+  CHECK(std::strstr(res.printed.text, "((uint64_t*)buf)[(uint32_t)v1]") != nullptr);
 }
 
 int main() {

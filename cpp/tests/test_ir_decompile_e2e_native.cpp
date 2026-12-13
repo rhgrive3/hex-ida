@@ -389,6 +389,14 @@ static void test_pr2_review_regressions() {
       decomp(w_ll_regidx_ptr, 3u, 0x4700ULL, "load_via_ll_regidx", &uctx_ll_u64idx);
   assert(c_ll_regidx_ptr.find("a1[") == std::string::npos);
   assert(c_ll_regidx_ptr.find("(uintptr_t)a1 + ") != std::string::npos);
+  // 25. PR #10061 HeyDeer review 4906646409: a pointer stored as an integer
+  //    in element 1 of a declared `long long*` array (`ldr x1,[x0,#8];
+  //    ldr x0,[x1,#8]`) is read as `long long` and converted, not through a
+  //    pointer lvalue.
+  const uint32_t w_ll_field_ptr[] = {0xF9400401u, 0xF9400420u, 0xD65F03C0u};
+  const std::string c_ll_field_ptr = decomp(w_ll_field_ptr, 3u, 0x4800ULL, "load_via_ll_field", &uctx_ll_idx);
+  assert(c_ll_field_ptr.find("(uintptr_t)a1[1]") != std::string::npos);
+  assert(c_ll_field_ptr.find("**)") == std::string::npos);
   // 12. PR #10061 Devin review 4905927653: `ldr x1,[x0,#8]; ldr x0,[x1,#8]`
   //    reads the member at +8 of whatever a1 points to. A fixed nonzero offset
   //    does not prove that member has a1's element type, so the slot must not
@@ -397,7 +405,7 @@ static void test_pr2_review_regressions() {
   const std::string c_pair_data = decomp(w_pair_data, 3u, 0x3B00ULL, "pair_data_at1", nullptr);
   assert(c_pair_data.find("*)a1[1]") == std::string::npos);
 
-  // Compile and execute all 24 decompiled functions under C compiler with strict error flags.
+  // Compile and execute all 25 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -439,7 +447,7 @@ static void test_pr2_review_regressions() {
   std::fprintf(fp,
                "#include <stdint.h>\n"
                "struct Pair { uint32_t x; uint32_t y; };\n"
-               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                "int main(void) {\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
@@ -497,6 +505,8 @@ static void test_pr2_review_regressions() {
                "  if ((uint64_t)load_ll_s64idx(&lla[0], (int64_t)(1ull << 61)) != 11u) return 26;\n"
                "  long long pslots[2] = {(long long)(uintptr_t)&ua[1], 0};\n"
                "  if (load_via_ll_regidx(pslots, 1ull << 61) != 55u) return 27;\n"
+               "  long long fslots[2] = {0, (long long)(uintptr_t)ua};\n"
+               "  if (load_via_ll_field(fslots) != 55u) return 28;\n"
 
                "  return 0;\n"
                "}\n",
@@ -506,7 +516,7 @@ static void test_pr2_review_regressions() {
                c_pair_data.c_str(), c_ll_ptr.c_str(), c_ll_idx.c_str(),
                c_ll_neg.c_str(), c_ll_idx32.c_str(), c_ll_ldrsw.c_str(), c_ll_ldrsb.c_str(),
                c_u64_ldrsw.c_str(), c_u64_ldrsb.c_str(), c_ll_ptrload.c_str(), c_u64_regidx.c_str(),
-               c_ll_s64.c_str(), c_ll_regidx_ptr.c_str());
+               c_ll_s64.c_str(), c_ll_regidx_ptr.c_str(), c_ll_field_ptr.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
   const char* const_err_flag =
@@ -532,6 +542,15 @@ static void test_pr2_review_regressions() {
 // PR #10061 review regressions (HeyDeer 4905572451, 4905572457,
 // 4905572464, 4905572467). Each input is the minimal ARM64 sequence from the
 // finding; every assertion fails on 6a49bc60, the head the review was run on.
+// Review 4906681343: context setup has side effects, so it must run even
+// when assert() is compiled out (NDEBUG); only the status check is asserted.
+#define PR10061_REQUIRE_OK(expr)              \
+  do {                                        \
+    const HexStatus pr10061_st_ = (expr);     \
+    assert(pr10061_st_ == HEX_OK);            \
+    (void)pr10061_st_;                        \
+  } while (0)
+
 static std::string decompile_pr10061_case(const uint32_t* words, uint32_t n, uint64_t base,
                                           const char* name,
                                           const hex::decompiler::UserDecompileContext* uctx) {
@@ -602,9 +621,9 @@ static void test_pr10061_review_regressions() {
   {
     hex::decompiler::UserDecompileContext u{};
     u.reset();
-    assert(u.bind_var_struct("a2", 2u, "Holder", 6u) == HEX_OK);
-    assert(u.add_struct_field("Holder", 6u, 0x0u, "tag", 3u, "uint64_t", 8u, 8u) == HEX_OK);
-    assert(u.add_struct_field("Holder", 6u, 0x8u, "count", 5u, "Counter", 7u, 8u) == HEX_OK);
+    PR10061_REQUIRE_OK(u.bind_var_struct("a2", 2u, "Holder", 6u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Holder", 6u, 0x0u, "tag", 3u, "uint64_t", 8u, 8u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Holder", 6u, 0x8u, "count", 5u, "Counter", 7u, 8u));
     const uint32_t w[] = {0xF9400422u, 0xF9000002u, 0xD65F03C0u};  // ldr x2,[x1,#8]; str x2,[x0]
     const std::string t = decompile_pr10061_case(w, 3u, 0x43C0ULL, "pr10061_unparsed_field_copy", &u);
     assert(t.find("void** a1") == std::string::npos);
@@ -614,10 +633,10 @@ static void test_pr10061_review_regressions() {
   {
     hex::decompiler::UserDecompileContext u{};
     u.reset();
-    assert(u.bind_var_struct("a2", 2u, "Tri", 3u) == HEX_OK);
-    assert(u.add_struct_field("Tri", 3u, 0x0u, "a", 1u, "uint64_t", 8u, 8u) == HEX_OK);
-    assert(u.add_struct_field("Tri", 3u, 0x8u, "b", 1u, "uint64_t", 8u, 8u) == HEX_OK);
-    assert(u.add_struct_field("Tri", 3u, 0x10u, "c", 1u, "uint64_t", 8u, 8u) == HEX_OK);
+    PR10061_REQUIRE_OK(u.bind_var_struct("a2", 2u, "Tri", 3u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Tri", 3u, 0x0u, "a", 1u, "uint64_t", 8u, 8u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Tri", 3u, 0x8u, "b", 1u, "uint64_t", 8u, 8u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Tri", 3u, 0x10u, "c", 1u, "uint64_t", 8u, 8u));
     const uint32_t w[] = {0x91002022u, 0x91004023u, 0x7100009Fu, 0x9A831042u, 0xF9000002u, 0xD65F03C0u};
     const std::string t = decompile_pr10061_case(w, 6u, 0x43E0ULL, "pr10061_select_field_addr_store", &u);
     assert(t.find("void** a1") != std::string::npos);
@@ -628,11 +647,23 @@ static void test_pr10061_review_regressions() {
   {
     hex::decompiler::UserDecompileContext u{};
     u.reset();
-    assert(u.bind_var_struct("a2", 2u, "Holder", 6u) == HEX_OK);
-    assert(u.add_struct_field("Holder", 6u, 0x0u, "tag", 3u, "uint64_t", 8u, 8u) == HEX_OK);
-    assert(u.add_struct_field("Holder", 6u, 0x8u, "count", 5u, "Counter", 7u, 8u) == HEX_OK);
+    PR10061_REQUIRE_OK(u.bind_var_struct("a2", 2u, "Holder", 6u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Holder", 6u, 0x0u, "tag", 3u, "uint64_t", 8u, 8u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Holder", 6u, 0x8u, "count", 5u, "Counter", 7u, 8u));
     const uint32_t w[] = {0xF9400422u, 0x91000442u, 0xF9000002u, 0xD65F03C0u};  // ldr; add #1; str
     const std::string t = decompile_pr10061_case(w, 4u, 0x43D0ULL, "pr10061_unparsed_field_inc", &u);
+    assert(t.find("void** a1") == std::string::npos);
+  }
+  // 4906646416: `field - 8` moves the inferred offset to 0 with no field
+  // width, the shape of the struct pointer itself; it is still a loaded
+  // integer field minus a constant, not an address.
+  {
+    hex::decompiler::UserDecompileContext u{};
+    u.reset();
+    PR10061_REQUIRE_OK(u.bind_var_struct("a2", 2u, "Holder", 6u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Holder", 6u, 0x8u, "count", 5u, "Counter", 7u, 8u));
+    const uint32_t w[] = {0xF9400422u, 0xD1002042u, 0xF9000002u, 0xD65F03C0u};  // ldr; sub #8; str
+    const std::string t = decompile_pr10061_case(w, 4u, 0x43E0ULL, "pr10061_unparsed_field_dec", &u);
     assert(t.find("void** a1") == std::string::npos);
   }
   // 4905940843: the same store when a2 is bound to a struct whose +8 field
@@ -641,9 +672,9 @@ static void test_pr10061_review_regressions() {
   {
     hex::decompiler::UserDecompileContext u{};
     u.reset();
-    assert(u.bind_var_struct("a2", 2u, "Node", 4u) == HEX_OK);
-    assert(u.add_struct_field("Node", 4u, 0x0u, "head", 4u, "uint64_t", 8u, 8u) == HEX_OK);
-    assert(u.add_struct_field("Node", 4u, 0x8u, "link", 4u, "uint64_t", 8u, 8u) == HEX_OK);
+    PR10061_REQUIRE_OK(u.bind_var_struct("a2", 2u, "Node", 4u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Node", 4u, 0x0u, "head", 4u, "uint64_t", 8u, 8u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Node", 4u, 0x8u, "link", 4u, "uint64_t", 8u, 8u));
     const uint32_t w[] = {0xF9400023u, 0x91002022u, 0xF9000002u, 0xAA0303E0u, 0xD65F03C0u};
     const std::string t = decompile_pr10061_case(w, 5u, 0x4380ULL, "pr10061_named_field_addr_store", &u);
     assert(t.find("void** a1") != std::string::npos);
@@ -660,14 +691,58 @@ static void test_pr10061_review_regressions() {
     const std::string t = decompile_pr10061_case(w, 9u, 0x4500ULL, "pr10061_nested_phi_index", nullptr);
     assert(t.find("a1[(uint32_t)v") != std::string::npos);
   }
+  // 4906646405: 41 distinct `ldrsh w3` definitions reach the index through
+  // loop-carried PHIs that SSA cannot narrow. The definition search must
+  // cover them all instead of stopping at its budget and dropping the
+  // zero-extension.
+  {
+    const uint32_t w[] = {
+        0x79C00023u, 0xB4000042u, 0x79C00423u, 0xB4000042u, 0x79C00823u, 0xB4000042u,
+        0x79C00C23u, 0xB4000042u, 0x79C01023u, 0xB4000042u, 0x79C01423u, 0xB4000042u,
+        0x79C01823u, 0xB4000042u, 0x79C01C23u, 0xB4000042u, 0x79C02023u, 0xB4000042u,
+        0x79C02423u, 0xB4000042u, 0x79C02823u, 0xB4000042u, 0x79C02C23u, 0xB4000042u,
+        0x79C03023u, 0xB4000042u, 0x79C03423u, 0xB4000042u, 0x79C03823u, 0xB4000042u,
+        0x79C03C23u, 0xB4000042u, 0x79C04023u, 0xB4000042u, 0x79C04423u, 0xB4000042u,
+        0x79C04823u, 0xB4000042u, 0x79C04C23u, 0xB4000042u, 0x79C05023u, 0xB4000042u,
+        0x79C05423u, 0xB4000042u, 0x79C05823u, 0xB4000042u, 0x79C05C23u, 0xB4000042u,
+        0x79C06023u, 0xB4000042u, 0x79C06423u, 0xB4000042u, 0x79C06823u, 0xB4000042u,
+        0x79C06C23u, 0xB4000042u, 0x79C07023u, 0xB4000042u, 0x79C07423u, 0xB4000042u,
+        0x79C07823u, 0xB4000042u, 0x79C07C23u, 0xB4000042u, 0x79C08023u, 0xB4000042u,
+        0x79C08423u, 0xB4000042u, 0x79C08823u, 0xB4000042u, 0x79C08C23u, 0xB4000042u,
+        0x79C09023u, 0xB4000042u, 0x79C09423u, 0xB4000042u, 0x79C09823u, 0xB4000042u,
+        0x79C09C23u, 0xB4000042u, 0x79C0A023u, 0xF8637805u, 0xB5FFF5E5u, 0xAA0503E0u,
+        0xD65F03C0u,
+    };
+    const std::string t = decompile_pr10061_case(w, static_cast<uint32_t>(sizeof(w) / sizeof(w[0])), 0x4A00ULL,
+                                                 "pr10061_many_w_defs_index", nullptr);
+    assert(t.find("a1[(uint32_t)v") != std::string::npos);
+  }
+  // 4906646401: `csel x5, x2, x3, eq` of two `ldrsh wN` results is the
+  // zero-extended W registers; each arm goes through uint32_t, so the
+  // subscript does not sign-extend a selected -1.
+  {
+    const uint32_t w[] = {0x79C00022u, 0x79C00423u, 0xF100009Fu, 0x9A830045u, 0xF8657800u, 0xD65F03C0u};
+    const std::string t = decompile_pr10061_case(w, 6u, 0x4B00ULL, "pr10061_csel_w_index", nullptr);
+    assert(t.find("? (uint32_t)v1 : (uint32_t)v3") != std::string::npos);
+  }
+  // Kilo 4906681334: a signed 32-bit compare of a 64-bit sum (`add x3,x1,x2;
+  // cmp w3,#0; csel ..., lt`) types only the compared value; Guard
+  // PR2-INFERRED-NARROW keeps the operands, which are also stored at 64 bits,
+  // at full width.
+  {
+    const uint32_t w[] = {0x8B020023u, 0x7100007Fu, 0x9A82B020u, 0xF9000081u, 0xD65F03C0u};
+    const std::string t = decompile_pr10061_case(w, 5u, 0x4C00ULL, "pr10061_cmp_w_sum_x_store", nullptr);
+    assert(t.find("uint64_t a2, uint64_t a3") != std::string::npos);
+    assert(t.find("(int32_t)(a2 + a3) < 0") != std::string::npos);
+  }
   // 4906177388: `base[idx].field` (ARRAY_STRUCT_FIELD) indexes with the same
   // register and needs the same normalization (`ldrsb w2` then `x2, lsl #4`).
   {
     hex::decompiler::UserDecompileContext u{};
     u.reset();
-    assert(u.bind_var_struct("a1", 2u, "Pair", 4u) == HEX_OK);
-    assert(u.add_struct_field("Pair", 4u, 0x0u, "key", 3u, "uint64_t", 8u, 8u) == HEX_OK);
-    assert(u.add_struct_field("Pair", 4u, 0x8u, "val", 3u, "uint64_t", 8u, 8u) == HEX_OK);
+    PR10061_REQUIRE_OK(u.bind_var_struct("a1", 2u, "Pair", 4u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Pair", 4u, 0x0u, "key", 3u, "uint64_t", 8u, 8u));
+    PR10061_REQUIRE_OK(u.add_struct_field("Pair", 4u, 0x8u, "val", 3u, "uint64_t", 8u, 8u));
     const uint32_t w[] = {0x39C00022u, 0x8B021003u, 0xF9400460u, 0xD65F03C0u};
     const std::string t = decompile_pr10061_case(w, 4u, 0x4700ULL, "pr10061_struct_array_w_index", &u);
     assert(t.find("a1[(uint32_t)v1].val") != std::string::npos);

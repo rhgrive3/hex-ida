@@ -1018,13 +1018,15 @@ struct LoweringCtx {
 
   // PR #10061 reviews 4906173987 / 4906177383: an address index register
   // holds a W-zero-extended value only when every reaching definition is a
-  // 32-bit register write. SSA gives PHIs (and full-width COPYs) of W writes
-  // width 64, so trace through them; cycles are visited once, and any
-  // non-32-bit definition or an exhausted budget answers false (no
-  // conversion is added then).
+  // 32-bit register write. SSA narrows a GP PHI only when all inputs already
+  // have width 32, so loop-carried PHIs of W writes keep width 64; trace
+  // through them and full-width COPYs. Cycles are visited once. Any
+  // non-32-bit definition answers false (no conversion is added then).
+  // Review 4906646405: the budget covers hundreds of definitions; only a
+  // larger web still answers false and keeps the unconverted index.
   bool index_reg_w_zero_extended(uint32_t id) const {
     if (id == kNoVal || id >= inst_count) return false;
-    constexpr uint32_t kBudget = 32u;
+    constexpr uint32_t kBudget = 512u;
     uint32_t work[kBudget];
     uint32_t seen[kBudget];
     uint32_t work_n = 0u;
@@ -1060,8 +1062,8 @@ struct LoweringCtx {
     return seen_n > 0u;
   }
 
-  // Normalizes a register used as an address index before it is printed as a
-  // C subscript or offset. The address uses the full 64-bit X register, but
+  // Normalizes a register used as an address index (or as an arm of a 64-bit
+  // CSEL) before it is printed as a C subscript, offset or 64-bit value. The address uses the full 64-bit X register, but
   // the index may be printed with a narrower C type; what the high bits hold
   // depends on the definitions' register write width, not on the C type:
   //  - a 32-bit (W) write zero-extends, so a signed narrow type (`ldr w2`
@@ -3036,6 +3038,14 @@ struct LoweringCtx {
         CExpr* f_expr = scalar_fp_sel ? fp_scalar_operand(ins.src2, ins.width, pc, blk, depth)
                       : gp_w32_sel    ? gp_word_operand(ins.src2, 32u, pc, blk, depth + 1u)
                                       : build_val_expr(ins.src2, depth + 1u);
+        // PR #10061 review 4906646401: a 64-bit GP CSEL Xd of W-written arms
+        // (`ldrsh w2` typed int16_t) yields the zero-extended registers, so a
+        // signed or sub-32-bit arm type goes through uint32_t, exactly as an
+        // address index does.
+        if (ins.op == OP_SELECT && ins.reg_class == REG_CLASS_GP && ins.width == 64u) {
+          t_expr = normalize_address_index(t_expr, ins.src1, pc, blk);
+          f_expr = normalize_address_index(f_expr, ins.src2, pc, blk);
+        }
         return builder->make_ternary(cond, t_expr, f_expr, gp_w32_sel ? CType::u(32u) : ty, pc, blk);
       }
 
@@ -3084,9 +3094,17 @@ struct LoweringCtx {
           // `void**`, so it keeps the loaded value's own type.
           uint32_t base_v = ins.src0;
           bool slot_typed_by_base = true;
+          // Review 4906646409: a fixed aligned offset from a declared
+          // `long long*` (or other long spelling) names an element of that
+          // declared integer array, unlike an inferred base type.
+          uint32_t long_field_base = kNoVal;
           if (ptr_accesses && idx < inst_count) {
             const PtrAccessInfo& pa = ptr_accesses->get(idx);
-            if (pa.kind == PTR_EXPR_ARRAY_INDEX) {
+            if (pa.kind == PTR_EXPR_STRUCT_FIELD && pa.base_val != kNoVal && bytes == 8u &&
+                (pa.field_offset % 8LL) == 0LL) {
+              slot_typed_by_base = false;
+              long_field_base = pa.base_val;
+            } else if (pa.kind == PTR_EXPR_ARRAY_INDEX) {
               // `base[i]` names a slot of the base's element type only when
               // the stride is the slot width; `base + i*16` is a member of
               // an array of larger records.
@@ -3125,6 +3143,20 @@ struct LoweringCtx {
                 ((slot_ty.kind == CTYPE_INT || slot_ty.kind == CTYPE_UINT) && slot_ty.width_bits == 64u) ||
                 (slot_ty.kind == CTYPE_CUSTOM && is_preserved_long_spelling(slot_ty.custom_name));
             if (int64_slot) {
+              CExpr* slot_val = build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk,
+                                                 depth + 1u, &slot_ty);
+              const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+              return required_cast(eff_ty, required_cast(uptr_ty, slot_val, pc, blk), pc, blk);
+            }
+          }
+          if (long_field_base != kNoVal) {
+            const CType field_base_ct =
+                resolve_inst_ctype(*builder, insts, inst_count, long_field_base, types, call_abi, false);
+            if (field_base_ct.ptr_depth == 1u && field_base_ct.kind == CTYPE_CUSTOM &&
+                is_preserved_long_spelling(field_base_ct.custom_name)) {
+              CType slot_ty = field_base_ct;
+              slot_ty.ptr_depth = 0u;
+              slot_ty.is_const = false;
               CExpr* slot_val = build_mem_lvalue(idx, ins.src0, bytes, is_s, is_fp, pc, blk,
                                                  depth + 1u, &slot_ty);
               const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);

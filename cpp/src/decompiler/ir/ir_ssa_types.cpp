@@ -2324,10 +2324,10 @@ HexStatus propagate_ssa_types(
               --budget;
               const IrType& dt = ctx.type_at(d);
               const IrInst& di = fn.insts[d];
-              if (dt.kind == TypeKind::PTR ||
-                  (dt.kind == TypeKind::STRUCT_OFFSET && dt.struct_offset == 0 && dt.bit_width == 0u)) {
-                continue;
-              }
+              if (dt.kind == TypeKind::PTR) continue;
+              // Review 4906646416: arithmetic is classified by its operands
+              // before the struct-pointer shape check, because `field - 8`
+              // can move the inferred offset to 0 with no field width.
               if (di.op == OP_ADD || di.op == OP_SUB) {
                 // Review 4906147807: `base +/- k` is an address only when its
                 // base is one; a loaded field value plus a constant is still
@@ -2346,6 +2346,9 @@ HexStatus propagate_ssa_types(
                 }
                 if (next == kNoVal || work_n >= kAddrWork) { all_addr = false; break; }
                 work[work_n++] = next;
+                continue;
+              }
+              if (dt.kind == TypeKind::STRUCT_OFFSET && dt.struct_offset == 0 && dt.bit_width == 0u) {
                 continue;
               }
               if (di.op == OP_COPY) {
