@@ -853,7 +853,7 @@ function returnPrototype(ret, opts = {}) {
   const prototype = {
     returnType, returnClass, returnBits,
     aggregate:ret?.aggregate === true || /aggregate|struct|union|record|array|composite|tuple/.test(`${returnType} ${returnClass}`.toLowerCase()),
-    hfaCount:Number(ret?.hfaCount || ret?.hvaCount || opts.hfaCount || 0),
+    ...(ret?.hfaCount != null || ret?.hvaCount != null || opts.hfaCount != null ? {hfaCount:Number(ret?.hfaCount ?? ret?.hvaCount ?? opts.hfaCount)} : {}),
     returnsValue:returnType !== 'void' && returnClass !== 'void',
   };
   // Keep the canonical type facts needed by profile classifiers.  The old
