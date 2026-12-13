@@ -2304,22 +2304,55 @@ HexStatus propagate_ssa_types(
           // struct pointer itself (offset 0, no width) or is produced by
           // address arithmetic; a by-value aggregate or a loaded field value
           // stays an integer element of its width.
+          //
+          // Review 4905999648: a SELECT or PHI of field addresses is itself an
+          // address, so merges are followed; every input must be an address
+          // (a pointer, the struct pointer itself, or address arithmetic).
+          // Bounded worklist: unresolved or over-budget inputs make the value
+          // an integer, which is the pre-existing classification.
           bool so_address = false;
           if (vt.kind == TypeKind::STRUCT_OFFSET) {
-            if (vt.struct_offset == 0 && vt.bit_width == 0u) {
-              so_address = true;
-            } else {
-              uint32_t d = val_id;
-              for (uint32_t step = 0u; step < 8u && ctx.valid_val(d); ++step) {
-                const IrInst& di = fn.insts[d];
-                if (di.op == OP_COPY) {
-                  d = di.src0;
-                  continue;
+            constexpr uint32_t kAddrWork = 16u;
+            uint32_t work[kAddrWork];
+            uint32_t work_n = 0u;
+            uint32_t budget = 32u;
+            bool all_addr = true;
+            work[work_n++] = val_id;
+            while (work_n > 0u && all_addr) {
+              const uint32_t d = work[--work_n];
+              if (budget == 0u || !ctx.valid_val(d)) { all_addr = false; break; }
+              --budget;
+              const IrType& dt = ctx.type_at(d);
+              const IrInst& di = fn.insts[d];
+              if (dt.kind == TypeKind::PTR ||
+                  (dt.kind == TypeKind::STRUCT_OFFSET && dt.struct_offset == 0 && dt.bit_width == 0u) ||
+                  di.op == OP_ADD || di.op == OP_SUB) {
+                if (dt.kind != TypeKind::PTR && dt.kind != TypeKind::STRUCT_OFFSET) all_addr = false;
+                continue;
+              }
+              if (di.op == OP_COPY) {
+                if (work_n >= kAddrWork) { all_addr = false; break; }
+                work[work_n++] = di.src0;
+              } else if (di.op == OP_SELECT) {
+                if (work_n + 2u > kAddrWork) { all_addr = false; break; }
+                work[work_n++] = di.src1;
+                work[work_n++] = di.src2;
+              } else if (di.op == OP_PHI) {
+                if (di.phi_off + di.phi_cnt > fn.num_phi_args || di.phi_off + di.phi_cnt < di.phi_off) {
+                  all_addr = false;
+                  break;
                 }
-                so_address = (di.op == OP_ADD || di.op == OP_SUB);
-                break;
+                for (uint32_t k = 0u; k < di.phi_cnt && all_addr; ++k) {
+                  const uint32_t pv = fn.phi_args[di.phi_off + k].val;
+                  if (pv == d) continue;
+                  if (work_n >= kAddrWork) { all_addr = false; break; }
+                  work[work_n++] = pv;
+                }
+              } else {
+                all_addr = false;
               }
             }
+            so_address = all_addr;
           }
           if (vt.kind == TypeKind::PTR || so_address) {
             ek = EK_VOID_PTR;

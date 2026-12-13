@@ -272,6 +272,48 @@ static void test_pr2_review_regressions() {
   assert(c_ulong_at8.find("a1[1]") != std::string::npos);
   assert(c_ulong_at8.find("uint64_t*)") == std::string::npos);
 
+  // 13. PR #10061 Devin review 4905999489: storing a pointer register into a
+  //    declared `long long` slot writes its address bits; the integer slot
+  //    needs an explicit conversion (implicit pointer-to-integer assignment
+  //    is rejected under -Werror=int-conversion).
+  const uint32_t w_ll_ptr[] = {0xF9000001u, 0xD65F03C0u};  // str x1, [x0]; ret
+  hex::decompiler::UserDecompileContext uctx_ll_ptr{};
+  uctx_ll_ptr.reset();
+  {
+    HexStatus st = uctx_ll_ptr.add_var_type("a1", 2u, "long long*", 10u);
+    assert(st == HEX_OK);
+    st = uctx_ll_ptr.add_var_type("a2", 2u, "void*", 5u);
+    assert(st == HEX_OK);
+  }
+  const std::string c_ll_ptr = decomp(w_ll_ptr, 2u, 0x3C00ULL, "store_ptr_to_ll", &uctx_ll_ptr);
+  assert(c_ll_ptr.find("long long* a1") != std::string::npos);
+  assert(c_ll_ptr.find("*a1 = a2;") == std::string::npos);
+
+  // 14. PR #10061 Devin review 4905999832: `ldr x0, [x0, x1, lsl #3]` on a
+  //    declared `long long*` keeps the wrapping byte address and uses the
+  //    declared type only for the dereference, so an index that encodes -1
+  //    reads the previous element.
+  const uint32_t w_ll_idx[] = {0xF8617800u, 0xD65F03C0u};
+  hex::decompiler::UserDecompileContext uctx_ll_idx{};
+  uctx_ll_idx.reset();
+  {
+    const HexStatus st = uctx_ll_idx.add_var_type("a1", 2u, "long long*", 10u);
+    assert(st == HEX_OK);
+  }
+  const std::string c_ll_idx = decomp(w_ll_idx, 2u, 0x3D00ULL, "load_ll_index", &uctx_ll_idx);
+  assert(c_ll_idx.find("*(long long*)((uintptr_t)a1 + ") != std::string::npos);
+  assert(c_ll_idx.find("a1[a2]") == std::string::npos);
+  assert(c_ll_idx.find("uint64_t*)") == std::string::npos);
+
+  // 15. PR #10061 cubic review 4906019301: a negative aligned fixed offset
+  //    (`ldur x0, [x0, #-8]`) on a declared `long long*` also reads the
+  //    preceding slot as `long long`, not through `uint64_t*`.
+  const uint32_t w_ll_neg[] = {0xF85F8000u, 0xD65F03C0u};
+  const std::string c_ll_neg = decomp(w_ll_neg, 2u, 0x3E00ULL, "load_ll_neg8", &uctx_ll_idx);
+  assert(c_ll_neg.find("long long* a1") != std::string::npos);
+  assert(c_ll_neg.find("uint64_t*)") == std::string::npos);
+  assert(c_ll_neg.find("int64_t*)") == std::string::npos);
+
   // 12. PR #10061 Devin review 4905927653: `ldr x1,[x0,#8]; ldr x0,[x1,#8]`
   //    reads the member at +8 of whatever a1 points to. A fixed nonzero offset
   //    does not prove that member has a1's element type, so the slot must not
@@ -280,7 +322,7 @@ static void test_pr2_review_regressions() {
   const std::string c_pair_data = decomp(w_pair_data, 3u, 0x3B00ULL, "pair_data_at1", nullptr);
   assert(c_pair_data.find("*)a1[1]") == std::string::npos);
 
-  // Compile and execute all 12 decompiled functions under C compiler with strict error flags.
+  // Compile and execute all 15 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -322,7 +364,7 @@ static void test_pr2_review_regressions() {
   std::fprintf(fp,
                "#include <stdint.h>\n"
                "struct Pair { uint32_t x; uint32_t y; };\n"
-               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                "int main(void) {\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
@@ -357,12 +399,20 @@ static void test_pr2_review_regressions() {
                "  uint64_t pd[2] = {5u, 9u};\n"
                "  struct { void* opaque; uint64_t* data; } pair = {0, pd};\n"
                "  if ((uint64_t)pair_data_at1((void*)&pair) != 9u) return 14;\n"
+               "  long long lslot = 0;\n"
+               "  store_ptr_to_ll(&lslot, (void*)pd);\n"
+               "  if ((uint64_t)lslot != (uint64_t)(uintptr_t)(void*)pd) return 15;\n"
+               "  long long lla[3] = {11, 22, 33};\n"
+               "  if ((uint64_t)load_ll_index(&lla[1], (uint64_t)-1) != 11u) return 16;\n"
+               "  if ((uint64_t)load_ll_index(&lla[1], 1u) != 33u) return 17;\n"
+               "  if ((uint64_t)load_ll_neg8(&lla[1]) != 11u) return 18;\n"
                "  return 0;\n"
                "}\n",
                c_cmp_csel.c_str(), c_callee.c_str(), c_const_store.c_str(), c_ret_const.c_str(),
                c_bin_narrow.c_str(), c_const_vpp.c_str(), c_const_struct.c_str(),
                c_vpp_pp.c_str(), c_vpp_p.c_str(), c_ulong_at8.c_str(), c_ll_at16.c_str(),
-               c_pair_data.c_str());
+               c_pair_data.c_str(), c_ll_ptr.c_str(), c_ll_idx.c_str(),
+               c_ll_neg.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
   const char* const_err_flag =
@@ -370,8 +420,14 @@ static void test_pr2_review_regressions() {
           ? "-Werror=incompatible-pointer-types-discards-qualifiers"
           : "-Werror=discarded-qualifiers";
   // -O2 enables strict-aliasing based reordering (PR #10061 review 4905965074).
+  // Pointer-overflow checks trap without a sanitizer runtime
+  // (PR #10061 review 4905999832: wrapped register offsets).
+  const char* trap_flag = (std::strcmp(cc_bin, "clang") == 0)
+                              ? "-fsanitize-trap=pointer-overflow"
+                              : "-fsanitize-undefined-trap-on-error";
   const int cc_rc = run_argv({cc_bin, "-x", "c", "-std=gnu11", "-O2",
-                              const_err_flag,
+                              const_err_flag, "-Werror=int-conversion",
+                              "-fsanitize=pointer-overflow", trap_flag,
                               g.c_path.c_str(), "-o", g.bin_path.c_str(), nullptr});
   assert(cc_rc == 0);
   const int run_rc = run_argv({g.bin_path.c_str(), nullptr});
@@ -458,6 +514,20 @@ static void test_pr10061_review_regressions() {
     const uint32_t w[] = {0xF9400422u, 0xF9000002u, 0xD65F03C0u};  // ldr x2,[x1,#8]; str x2,[x0]
     const std::string t = decompile_pr10061_case(w, 3u, 0x43C0ULL, "pr10061_unparsed_field_copy", &u);
     assert(t.find("void** a1") == std::string::npos);
+  }
+  // 4905999648: a conditional choice between two field addresses is still
+  // an address: `csel x2, (a2 + 8), (a2 + 16)` stored through a1.
+  {
+    hex::decompiler::UserDecompileContext u{};
+    u.reset();
+    assert(u.bind_var_struct("a2", 2u, "Tri", 3u) == HEX_OK);
+    assert(u.add_struct_field("Tri", 3u, 0x0u, "a", 1u, "uint64_t", 8u, 8u) == HEX_OK);
+    assert(u.add_struct_field("Tri", 3u, 0x8u, "b", 1u, "uint64_t", 8u, 8u) == HEX_OK);
+    assert(u.add_struct_field("Tri", 3u, 0x10u, "c", 1u, "uint64_t", 8u, 8u) == HEX_OK);
+    const uint32_t w[] = {0x91002022u, 0x91004023u, 0x7100009Fu, 0x9A831042u, 0xF9000002u, 0xD65F03C0u};
+    const std::string t = decompile_pr10061_case(w, 6u, 0x43E0ULL, "pr10061_select_field_addr_store", &u);
+    assert(t.find("void** a1") != std::string::npos);
+    assert(t.find("uint64_t* a1") == std::string::npos);
   }
   // 4905940843: the same store when a2 is bound to a struct whose +8 field
   // is 8 bytes wide. The field address then carries bit_width 64, which

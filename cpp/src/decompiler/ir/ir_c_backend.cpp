@@ -1028,6 +1028,12 @@ struct LoweringCtx {
     // `unsigned long long` on Darwin, so `*(uint64_t*)((uint8_t*)a1 + 16)`
     // on a `long long*` is an incompatible access the optimizer may reorder.
     // Only the slot type changes; loaded and stored values convert implicitly.
+    // Review 4905999832: for a register index the declared type is used only
+    // for the dereference; the address keeps the original wrapping uintptr_t
+    // arithmetic (`*(long long*)((uintptr_t)a1 + a2 * 8)`), because an
+    // unsigned register is not a valid C subscript when it encodes a
+    // negative offset.
+    bool long_slot_register_index = false;
     if (mem_bytes == 8u && !is_fp &&
         (elem_ty_override == nullptr ||
          (elem_ty_override->ptr_depth == 0u &&
@@ -1038,8 +1044,9 @@ struct LoweringCtx {
       if (ptr_accesses && inst_idx < inst_count) {
         const PtrAccessInfo& pa = ptr_accesses->get(inst_idx);
         if (pa.kind == PTR_EXPR_STRUCT_FIELD) {
-          slot_access = pa.base_val != kNoVal && pa.field_offset >= 0LL &&
-                        (pa.field_offset % 8LL) == 0LL;
+          // Review 4906019301: negative aligned offsets (`ldur x0, [x0, #-8]`)
+          // reach the preceding slot and take the declared type as well.
+          slot_access = pa.base_val != kNoVal && (pa.field_offset % 8LL) == 0LL;
           base_v = pa.base_val;
         } else if (pa.kind == PTR_EXPR_ARRAY_INDEX) {
           slot_access = pa.base_val != kNoVal && (pa.scale == 0u || pa.scale == 8u);
@@ -1056,6 +1063,10 @@ struct LoweringCtx {
           elem_ty = base_ct;
           elem_ty.ptr_depth = 0u;
           elem_ty.is_const = false;
+          if (ptr_accesses && inst_idx < inst_count &&
+              ptr_accesses->get(inst_idx).kind == PTR_EXPR_ARRAY_INDEX) {
+            long_slot_register_index = true;
+          }
         }
       }
     }
@@ -1117,7 +1128,7 @@ struct LoweringCtx {
         }
         const bool exact_scale_for_index =
             (pa.scale == static_cast<uint32_t>(mem_bytes)) || (pa.scale == 0u && mem_bytes == 1u);
-        if (base_is_ptr && base->kind != CEXPR_CONST_INT &&
+        if (!long_slot_register_index && base_is_ptr && base->kind != CEXPR_CONST_INT &&
             !ptr_needs_cast(base->type, elem_ty, for_store) && exact_scale_for_index) {
           return builder->make_index(base, idx, elem_ty, pc, blk);
         }
@@ -6520,8 +6531,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       // A GP store writes the low bytes of the register, even when its value
       // was inferred as a pointer from a different use. A raw integer memory
       // lvalue needs the address bits, not an implicit pointer assignment.
+      // PR #10061 review 4905999489: the preserved `long` spellings are
+      // CTYPE_CUSTOM integers and need the same explicit conversion.
       if (!is_fp && lhs && lhs->type.ptr_depth == 0u &&
-          (lhs->type.kind == CTYPE_UINT || lhs->type.kind == CTYPE_INT) &&
+          (lhs->type.kind == CTYPE_UINT || lhs->type.kind == CTYPE_INT ||
+           (lhs->type.kind == CTYPE_CUSTOM && is_preserved_long_spelling(lhs->type.custom_name))) &&
           rhs && (rhs->type.ptr_depth > 0u || rhs->type.kind == CTYPE_PTR)) {
         rhs = lctx.integer_register_bits(rhs, ins.pc, b);
       }
