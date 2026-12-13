@@ -2429,22 +2429,37 @@ struct LoweringCtx {
 
   CExpr* build_gp_input_for_fp(uint32_t raw_id, uint8_t read_bits, uint64_t pc,
                               uint32_t blk, uint32_t depth) const {
-    CExpr* value = build_val_expr(raw_id, depth);
     const uint32_t id = follow_copies(insts, inst_count, raw_id);
     if (read_bits == 64u && id < inst_count &&
         insts[id].reg_class == REG_CLASS_GP && insts[id].width == 32u) {
+      // PR #10060 review (Devin BUG_0002): zero-extend a non-materialized 32-bit
+      // constant to 64 bits with a single explicit `(uint64_t)C` cast rather than
+      // bare `C` (whose C11 literal type is `int` or `unsigned int`) or `(uint64_t)(uint32_t)C`.
+      // Failing input: `(cond ? 1 : 0) + 0xffffffff` evaluated at 32-bit as `0` instead of `0x100000000ULL`.
+      // Regression: cpp/tests/test_ir_c_backend_native.cpp (test_negative_const_add_sub_and_shift_sext_readability).
+      if (insts[id].op == OP_CONST && (!materialized || materialized[id] == 0u)) {
+        const uint64_t v = static_cast<uint64_t>(static_cast<uint32_t>(insts[id].imm));
+        const bool prefer_hex = (v >= 0x1000ULL);
+        CExpr* c32 = builder->make_const_int(v, CType::u(32u), false, prefer_hex, pc, blk);
+        return required_cast(CType::u(64u), c32, pc, blk);
+      }
+      CExpr* value = build_val_expr(raw_id, depth);
       // A write to Wn zeros the upper half of Xn even if the result's
       // recovered C type happens to be signed.
       return builder->make_cast(CType::u(32u), value, pc, blk);
     }
-    return value;
+    return build_val_expr(raw_id, depth);
   }
 
   CExpr* gp_word_operand(uint32_t id, uint8_t width, uint64_t pc, uint32_t blk, uint32_t depth) const {
     CExpr* value = build_gp_input_for_fp(id, width, pc, blk, depth);
     value = integer_register_bits(value, pc, blk);
     const CType word = CType::u(width);
-    if (value && value->type.equals(word)) return value;
+    // PR #10060 review (Devin BUG_0001): a CEXPR_TERNARY such as `(cond ? 0 : 1)`
+    // carries AST type `word` but its printed C11 type is `int`. Never skip the
+    // unsigned cast for ternary expressions so `(uint32_t)(cond ? 0 : 1) - 16`
+    // stays unsigned width `word` rather than negative `int`.
+    if (value && value->kind != CEXPR_TERNARY && value->type.equals(word)) return value;
     return required_cast(word, value, pc, blk);
   }
 
@@ -2680,9 +2695,50 @@ struct LoweringCtx {
                         ins.op == OP_OR ? CBIN_BIT_OR : CBIN_BIT_XOR;
         if (ins.reg_class == REG_CLASS_GP && (ins.width == 32u || ins.width == 64u)) {
           const CType word = CType::u(ins.width);
-          CExpr* lhs = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
-          CExpr* rhs = gp_word_operand(ins.src1, ins.width, pc, blk, depth + 1u);
-          CExpr* value = builder->make_binary(op, lhs, rhs, word, pc, blk);
+          CBinaryOp eff_op = op;
+          CExpr* lhs = nullptr;
+          CExpr* rhs = nullptr;
+          // Z3-proved modular identity (tools/validation/cast-expr-simplify-proof.py):
+          // For unsigned w-bit wraparound arithmetic (w in {32, 64}) and k in [1, 0x100000],
+          // x + (-k mod 2^w) == x - k (mod 2^w), and x - (-k mod 2^w) == x + k (mod 2^w).
+          auto small_neg_const = [&](uint32_t raw_id, uint64_t* out_mag) -> bool {
+            const uint32_t cid = follow_copies(insts, inst_count, raw_id);
+            if (cid == kNoVal || cid >= inst_count || insts[cid].op != OP_CONST) return false;
+            if (materialized && materialized[cid] != 0u) return false;
+            const uint64_t raw = (ins.width == 32u)
+                                     ? static_cast<uint64_t>(static_cast<uint32_t>(insts[cid].imm))
+                                     : insts[cid].imm;
+            const uint64_t mag = (ins.width == 32u)
+                                     ? static_cast<uint64_t>(0u - static_cast<uint32_t>(raw))
+                                     : (0ULL - raw);
+            if (mag >= 1ULL && mag <= 0x100000ULL) {
+              *out_mag = mag;
+              return true;
+            }
+            return false;
+          };
+          auto make_norm_rhs = [&](CExpr* lhs_e, uint64_t mag) -> CExpr* {
+            CExpr* c = builder->make_const_int(mag, CType::i(32u), false, mag >= 0x1000ULL, pc, blk);
+            if (!lhs_e || lhs_e->kind == CEXPR_CONST_INT || lhs_e->kind == CEXPR_TERNARY ||
+                lhs_e->kind == CEXPR_COMPARE) {
+              return required_cast(word, c, pc, blk);
+            }
+            return c;
+          };
+          uint64_t neg_mag = 0ULL;
+          if ((ins.op == OP_ADD || ins.op == OP_SUB) && small_neg_const(ins.src1, &neg_mag)) {
+            eff_op = (ins.op == OP_ADD) ? CBIN_SUB : CBIN_ADD;
+            lhs = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
+            rhs = make_norm_rhs(lhs, neg_mag);
+          } else if (ins.op == OP_ADD && small_neg_const(ins.src0, &neg_mag)) {
+            eff_op = CBIN_SUB;
+            lhs = gp_word_operand(ins.src1, ins.width, pc, blk, depth + 1u);
+            rhs = make_norm_rhs(lhs, neg_mag);
+          } else {
+            lhs = gp_word_operand(ins.src0, ins.width, pc, blk, depth + 1u);
+            rhs = gp_word_operand(ins.src1, ins.width, pc, blk, depth + 1u);
+          }
+          CExpr* value = builder->make_binary(eff_op, lhs, rhs, word, pc, blk);
           // C arithmetic is modulo the architectural register width, even
           // when inferred locals are signed or a pointer. A64 offsets are bytes.
           if (ins.width == 64u && (ty.ptr_depth > 0u || ty.kind == CTYPE_PTR)) {
@@ -2786,6 +2842,16 @@ struct LoweringCtx {
             (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
                 ? static_cast<uint8_t>(ins.imm)
                 : 0u;
+        if (ins.reg_class == REG_CLASS_GP && src &&
+            src->type.kind == CTYPE_FLOAT && src->type.ptr_depth == 0u) {
+          // Guard PR1-SEXT-FP-BITS (PR #10060 HeyDeer review):
+          // AArch64 GP OP_SEXT (SXTB/SXTH/SXTW or shift-pair fold ASR(SHL(x, w-sb), w-sb))
+          // sign-extends raw GP register bits, never numeric float-to-int conversion.
+          // Failing input: float-typed GP register holding 1.0f (0x3f800000), shl 24 + asr 24
+          // expected 0; numeric (int8_t)1.0f produced 1.
+          // Regression: cpp/tests/test_ir_c_backend_native.cpp (test_negative_const_add_sub_and_shift_sext_readability).
+          src = integer_register_bits(src, pc, blk);
+        }
         if (src_bits > 0u && src_bits < dst_bits) {
           if (ins.reg_class == REG_CLASS_GP && src &&
               (src->type.ptr_depth > 0u || src->type.kind == CTYPE_PTR)) {
@@ -2813,6 +2879,16 @@ struct LoweringCtx {
       }
       case OP_ZEXT: {
         CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        if (ins.reg_class == REG_CLASS_GP && src &&
+            src->type.kind == CTYPE_FLOAT && src->type.ptr_depth == 0u) {
+          // Guard PR1-ZEXT-FP-BITS (PR #10060 HeyDeer review):
+          // AArch64 GP OP_ZEXT (UXTB/UXTH/UXTW) zero-extends raw GP register bits,
+          // never numeric float-to-int conversion.
+          // Failing input: float-typed GP register holding 1.0f (0x3f800000), uxtb
+          // expected 0; numeric (uint8_t)1.0f produced 1.
+          // Regression: cpp/tests/test_ir_c_backend_native.cpp (test_negative_const_add_sub_and_shift_sext_readability).
+          src = integer_register_bits(src, pc, blk);
+        }
         const uint8_t src_bits =
             (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
                 ? static_cast<uint8_t>(ins.imm)
@@ -8379,7 +8455,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
 
   res.func_ast = func_ast;
-  res.printed = print_c_function(out_arena, func_ast, config.printer);
+  res.printed = print_c_function(out_arena, func_ast, config.printer, &scratch_arena);
   res.ok = res.printed.ok;
   res.arena_oom = !res.printed.ok && !res.printed.declaration_conflict;
   res.arena_bytes_used = out_arena.used() - arena_start;

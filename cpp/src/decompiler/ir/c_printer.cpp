@@ -536,6 +536,20 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
   }
 }
 
+// A source-level body already owns its braces. Its AST block is a list
+// wrapper, not another printed statement. Share this with the body emitter.
+template <typename Visit>
+static void for_each_printed_body_stmt(const CStmt* body, Visit visit) {
+  if (!body) return;
+  if (body->kind != CSTMT_BLOCK) {
+    visit(body, true);
+    return;
+  }
+  for (uint32_t i = 0u; body->stmts && i < body->stmt_count; ++i) {
+    if (!visit(body->stmts[i], i + 1u == body->stmt_count)) break;
+  }
+}
+
 static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard,
                                      hex::Vec<const CExpr*>& stack, const CFuncAst& func,
                                      const CStmt* s, uint32_t depth, bool cast_targets_only) {
@@ -544,13 +558,45 @@ static void collect_call_extern_stmt(CallExternSet& set, ExprVisitGuard& guard,
   collect_call_extern_expr(set, guard, stack, func, s->cond, 0u, cast_targets_only);
   collect_call_extern_expr(set, guard, stack, func, s->expr, 0u, cast_targets_only);
   collect_call_extern_expr(set, guard, stack, func, s->rhs, 0u, cast_targets_only);
-  for (uint32_t i = 0u; s->stmts && i < s->stmt_count; ++i) {
-    collect_call_extern_stmt(set, guard, stack, func, s->stmts[i], depth + 1u, cast_targets_only);
-  }
-  collect_call_extern_stmt(set, guard, stack, func, s->body, depth + 1u, cast_targets_only);
-  collect_call_extern_stmt(set, guard, stack, func, s->else_body, depth + 1u, cast_targets_only);
-  for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
-    collect_call_extern_stmt(set, guard, stack, func, s->cases[i].body, depth + 1u, cast_targets_only);
+  const auto visit = [&](const CStmt* child, bool) {
+    collect_call_extern_stmt(set, guard, stack, func, child, depth + 1u, cast_targets_only);
+    return !set.incomplete && !set.worklist_oom;
+  };
+  switch (s->kind) {
+    case CSTMT_BLOCK:
+      // Unlike an implicit body wrapper, a printed standalone block adds depth.
+      for_each_printed_body_stmt(s, visit);
+      break;
+    case CSTMT_IF:
+      for_each_printed_body_stmt(s->body, visit);
+      for_each_printed_body_stmt(s->else_body, visit);
+      break;
+    case CSTMT_WHILE:
+    case CSTMT_DO_WHILE:
+      for_each_printed_body_stmt(s->body, visit);
+      break;
+    case CSTMT_FOR:
+      // The initializer is an inline expression/assignment, not a body list.
+      if (const auto* init = s->else_body) {
+        if (init->kind == CSTMT_ASSIGN || init->kind == CSTMT_EXPR) {
+          collect_call_extern_expr(set, guard, stack, func, init->expr, 0u, cast_targets_only);
+          if (init->kind == CSTMT_ASSIGN) {
+            collect_call_extern_expr(set, guard, stack, func, init->rhs, 0u, cast_targets_only);
+          }
+        }
+      }
+      for_each_printed_body_stmt(s->body, visit);
+      break;
+    case CSTMT_SWITCH:
+      for (uint32_t i = 0u; s->cases && i < s->case_count; ++i) {
+        for_each_printed_body_stmt(s->cases[i].body, visit);
+      }
+      break;
+    case CSTMT_LABEL:
+      visit(s->body, true);
+      break;
+    default:
+      break;
   }
 }
 
@@ -779,10 +825,144 @@ static inline const char* cmp_op_str(CCmpOp op) {
   return " == ";
 }
 
+// Per-function O(1) name -> CDecl* lookup index (PR #10060 HeyDeer/Cubic review).
+// Uses a 2048-slot stack table for <= 1024 decls (zero arena cost) and only
+// spills to an arena-allocated power-of-2 table when the arena has sufficient
+// headroom beyond the full output text budget so text growth can never OOM.
+struct VarDeclIndex {
+  static constexpr uint32_t kInlineCap = 2048u;
+  static constexpr uint32_t kEmpty = 0xFFFFFFFFu;
+
+  uint32_t inline_slots[kInlineCap]{};
+  uint32_t* slots = nullptr;
+  uint32_t mask = 0u;
+  const CFuncAst* func = nullptr;
+  bool ready = false;
+
+  static uint32_t fnv1a(hex::StringView sv) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < sv.size(); ++i) {
+      h ^= static_cast<uint8_t>(sv[i]);
+      h *= 16777619u;
+    }
+    return h;
+  }
+
+  const CDecl* decl_at(uint32_t idx) const {
+    if (!func) return nullptr;
+    if (func->params && idx < func->param_count) return &func->params[idx];
+    const uint32_t li = idx - func->param_count;
+    if (func->locals && li < func->local_count) return &func->locals[li];
+    return nullptr;
+  }
+
+  void insert(uint32_t idx, hex::StringView name) {
+    if (name.empty() || !slots) return;
+    uint32_t pos = fnv1a(name) & mask;
+    for (uint32_t probe = 0u; probe <= mask; ++probe) {
+      const uint32_t cur = slots[pos];
+      if (cur == kEmpty) {
+        slots[pos] = idx;
+        return;
+      }
+      const CDecl* existing = decl_at(cur);
+      if (existing && existing->name == name) {
+        // Preserve first-match precedence (params before locals, earlier before later).
+        return;
+      }
+      pos = (pos + 1u) & mask;
+    }
+  }
+
+  void build(const CFuncAst& f, hex::Arena& arena, size_t reserve_text_bytes, uint32_t max_linemap_entries,
+             hex::Arena* work_arena = nullptr) {
+    func = &f;
+    ready = false;
+    slots = nullptr;
+    mask = 0u;
+    const uint64_t pcnt = f.params ? static_cast<uint64_t>(f.param_count) : 0ULL;
+    const uint64_t lcnt = f.locals ? static_cast<uint64_t>(f.local_count) : 0ULL;
+    const uint64_t total = pcnt + lcnt;
+    if (total == 0ULL) {
+      ready = true;
+      return;
+    }
+    uint32_t cap = kInlineCap;
+    if (total * 2ULL <= kInlineCap) {
+      slots = inline_slots;
+    } else {
+      uint64_t needed = kInlineCap;
+      while (needed < total * 2ULL && needed < (1ULL << 22u)) {
+        needed <<= 1u;
+      }
+      if (needed < total * 2ULL) return;
+      cap = static_cast<uint32_t>(needed);
+      // PR #10060 review 4905366231: with more than 1,024 declarations the
+      // output-arena headroom rule below can refuse the table, and every
+      // variable lookup then scans all declarations (quadratic in the number
+      // of locals). A separate work arena carries the table without touching
+      // the output budget; the caller releases it after printing.
+      if (work_arena && work_arena != &arena) {
+        slots = work_arena->alloc<uint32_t>(cap);
+      }
+    }
+    if (!slots) {
+    // Guard PR1-VARINDEX-HEADROOM (PR #10060 HeyDeer & Cubic review):
+    // Never starve CPrinter's arena output buffer or line map.
+    // Text buffer doubling (256 -> ... -> 2^k) plus final (max_text_bytes + 1)
+    // consumes strictly < 3 * max_text_bytes + 4096 bytes. Line-map Vec doubling
+    // (retained power-of-two generations up to next pow2 >= max_linemap_entries)
+    // consumes strictly < 4 * max_linemap_entries * sizeof(HexLineMapEntry) + 4096.
+    const size_t table_bytes = static_cast<size_t>(cap) * sizeof(uint32_t);
+    const size_t avail = (arena.capacity() > arena.used()) ? (arena.capacity() - arena.used()) : 0u;
+    if (reserve_text_bytes > (SIZE_MAX - 4096u) / 3u) return;
+    const size_t text_reserve = reserve_text_bytes * 3u + 4096u;
+    size_t lm_reserve = 0u;
+    if (max_linemap_entries > 0u) {
+      const size_t lm_mult = 4u * sizeof(HexLineMapEntry);
+      if (static_cast<size_t>(max_linemap_entries) > (SIZE_MAX - 4096u) / lm_mult) return;
+      lm_reserve = static_cast<size_t>(max_linemap_entries) * lm_mult + 4096u;
+    }
+    if (lm_reserve > SIZE_MAX - text_reserve) return;
+    const size_t headroom = text_reserve + lm_reserve;
+    if (headroom > SIZE_MAX - table_bytes || avail < table_bytes + headroom) return;
+    slots = arena.alloc<uint32_t>(cap);
+    if (!slots) return;
+    }
+    for (uint32_t i = 0u; i < cap; ++i) slots[i] = kEmpty;
+    mask = cap - 1u;
+    if (f.params) {
+      for (uint32_t i = 0u; i < f.param_count; ++i) insert(i, f.params[i].name);
+    }
+    if (f.locals) {
+      for (uint32_t i = 0u; i < f.local_count; ++i) {
+        insert(f.param_count + i, f.locals[i].name);
+      }
+    }
+    ready = true;
+  }
+
+  bool find(hex::StringView name, CType* out) const {
+    if (!func || name.empty() || !ready || !slots) return false;
+    uint32_t pos = fnv1a(name) & mask;
+    for (uint32_t probe = 0u; probe <= mask; ++probe) {
+      const uint32_t cur = slots[pos];
+      if (cur == kEmpty) return false;
+      const CDecl* d = decl_at(cur);
+      if (d && d->name == name) {
+        if (out) *out = d->type;
+        return true;
+      }
+      pos = (pos + 1u) & mask;
+    }
+    return false;
+  }
+};
+
 class CPrinter {
  public:
-  CPrinter(hex::Arena& arena, const CPrinterOptions& opts)
-      : arena_(arena), opts_(opts), linemap_(&arena) {
+  CPrinter(hex::Arena& arena, const CPrinterOptions& opts, hex::Arena* work_arena = nullptr)
+      : arena_(arena), work_arena_(work_arena), opts_(opts), linemap_(&arena) {
     const size_t raw_max = static_cast<size_t>(opts.max_text_bytes);
     const size_t max_safe = (SIZE_MAX - 1u) < static_cast<size_t>(UINT32_MAX)
                                 ? (SIZE_MAX - 1u)
@@ -792,6 +972,7 @@ class CPrinter {
 
   CPrintResult finish() {
     CPrintResult res{};
+    res.decl_index_ready = decl_index_ready_;
     if (declaration_conflict_) {
       res.declaration_conflict = true;
       return res;
@@ -828,8 +1009,12 @@ class CPrinter {
     // Kept on the stack, not in the output arena, so declaring callees never
     // consumes the arena budget of a large function's text.
     CallExternSet call_decls;
+    VarDeclIndex var_index;
+    var_index.build(func, arena_, max_text_bytes_, opts_.max_linemap_entries, work_arena_);
+    decl_index_ready_ = var_index.ready && var_index.slots != nullptr;
     call_decls_ = nullptr;
     cur_func_ = &func;
+    var_decl_index_ = &var_index;
     if (opts_.emit_function_header) {
       if (opts_.emit_stdint_header) {
         emit_c("#include <stdint.h>\n");
@@ -1505,6 +1690,7 @@ class CPrinter {
       if (oom_ || declaration_conflict_) {
         call_decls_ = nullptr;
         cur_func_ = nullptr;
+        var_decl_index_ = nullptr;
         return;
       }
       record_line(func.entry_addr, func.entry_block);
@@ -1550,22 +1736,17 @@ class CPrinter {
       emit_ch('\n');
     }
 
-    if (func.body) {
-      if (func.body->kind == CSTMT_BLOCK) {
-        for (uint32_t i = 0u; i < func.body->stmt_count; ++i) {
-          emit_stmt(func.body->stmts[i], body_indent, 0u, i + 1u == func.body->stmt_count);
-          if (oom_ || truncated_) break;
-        }
-      } else {
-        emit_stmt(func.body, body_indent, 0u, true);
-      }
-    }
+    for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool last) {
+      emit_stmt(stmt, body_indent, 0u, last);
+      return !oom_ && !truncated_;
+    });
 
     if (opts_.emit_function_header) {
       emit_c("}\n");
     }
     call_decls_ = nullptr;
     cur_func_ = nullptr;
+    var_decl_index_ = nullptr;
   }
 
   void print_standalone_stmt(const CStmt* stmt) {
@@ -1675,6 +1856,11 @@ class CPrinter {
     CType printed{};
     if (printed_call_type(e, &printed)) return printed;
     if (e->kind != CEXPR_VAR || !cur_func_) return e->type;
+    if (var_decl_index_ && var_decl_index_->ready) {
+      CType decl{};
+      if (var_decl_index_->find(e->text, &decl)) return decl;
+      return e->type;
+    }
     const CFuncAst& f = *cur_func_;
     for (uint32_t i = 0u; f.params && i < f.param_count; ++i) {
       if (f.params[i].name == e->text) return f.params[i].type;
@@ -1741,6 +1927,27 @@ class CPrinter {
   }
 
   void emit_assigned_value(const CType& dst, const CExpr* rhs, uint32_t depth) {
+    // A conditional selecting literal 0/1 is nonnegative regardless of its
+    // inferred register type. The printer spells both arms as integer
+    // tokens, even if stale AST metadata describes a pointer. On LP64 the
+    // extension of 0/1 is uniquely determined. Do not apply this rule to
+    // arbitrary signed narrow expressions, pointer-valued arms, or casts
+    // that may change their values.
+    if (is_data_ptr(dst) && rhs && rhs->kind == CEXPR_TERNARY) {
+      const CExpr* t = unwrap_cast(rhs->rhs, depth + 1u);
+      const CExpr* f = unwrap_cast(rhs->third, depth + 1u);
+      const auto is_literal_bit = [](const CExpr* e) {
+        return e && e->kind == CEXPR_CONST_INT && e->int_val <= 1ULL;
+      };
+      if (is_literal_bit(t) && is_literal_bit(f)) {
+        emit_ch('(');
+        emit_type(dst);
+        emit_ch(')');
+        emit_uintptr_cast_prefix();
+        emit_child_expr(rhs, true, depth);
+        return;
+      }
+    }
     const CType src = printed_type(rhs);
     if (assignment_needs_x0_cast_with_src(dst, src, rhs)) {
       // Avoid redundant double casts such as `(uint64_t)((uint32_t*)sub_A())`,
@@ -1809,14 +2016,20 @@ class CPrinter {
         for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
           collect_call_extern_expr(set, cast_guard, stack, func, func.locals[i].init, 0u, true);
         }
-        collect_call_extern_stmt(set, cast_guard, stack, func, func.body, 0u, true);
+        for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool) {
+          collect_call_extern_stmt(set, cast_guard, stack, func, stmt, 0u, true);
+          return !set.incomplete && !set.worklist_oom;
+        });
       }
       {
         ExprVisitGuard direct_guard;
         for (uint32_t i = 0u; opts_.emit_decls_at_top && func.locals && i < func.local_count; ++i) {
           collect_call_extern_expr(set, direct_guard, stack, func, func.locals[i].init, 0u, false);
         }
-        collect_call_extern_stmt(set, direct_guard, stack, func, func.body, 0u, false);
+        for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool) {
+          collect_call_extern_stmt(set, direct_guard, stack, func, stmt, 0u, false);
+          return !set.incomplete && !set.worklist_oom;
+        });
       }
     }
     if (set.worklist_oom) { oom_ = true; return; }
@@ -2340,11 +2553,367 @@ class CPrinter {
     return token_ty.is_known() && promoted_dst.is_known() && token_ty.equals(promoted_dst);
   }
 
-  // Unwrap redundant casts when minimal cast elision is enabled.
-  const CExpr* unwrap_cast(const CExpr* e, uint32_t depth) const {
+  // Extract width and signedness for GP integer types (including uintptr_t/intptr_t
+  // and 128-bit integers, excluding CTYPE_BOOL whose conversion normalizes nonzero->1).
+  static bool gp_int_cast_info(const CType& t, uint16_t* out_bits, bool* out_signed) {
+    if (t.ptr_depth != 0u) return false;
+    if (t.kind == CTYPE_INT || t.kind == CTYPE_UINT) {
+      const uint16_t bits = (t.width_bits == 0u) ? 32u : t.width_bits;
+      if (bits == 8u || bits == 16u || bits == 32u || bits == 64u || bits == 128u) {
+        if (out_bits) *out_bits = bits;
+        if (out_signed) *out_signed = (t.kind == CTYPE_INT);
+        return true;
+      }
+      return false;
+    }
+    if (t.kind == CTYPE_CUSTOM) {
+      if (t.custom_name == hex::StringView("uintptr_t", 9u)) {
+        if (out_bits) *out_bits = 64u;
+        if (out_signed) *out_signed = false;
+        return true;
+      }
+      if (t.custom_name == hex::StringView("intptr_t", 8u)) {
+        if (out_bits) *out_bits = 64u;
+        if (out_signed) *out_signed = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool is_gp_int64_or_intptr(const CType& t) {
+    uint16_t bits = 0u;
+    return gp_int_cast_info(t, &bits, nullptr) && bits == 64u;
+  }
+
+  static uint16_t bit_cast_scalar_width(const CType& t) {
+    if (t.ptr_depth != 0u) return 0u;
+    if (t.kind == CTYPE_FLOAT && (t.width_bits == 32u || t.width_bits == 64u)) return t.width_bits;
+    uint16_t bits = 0u;
+    if (gp_int_cast_info(t, &bits, nullptr) && (bits == 32u || bits == 64u || bits == 128u)) return bits;
+    if (t.kind == CTYPE_CUSTOM) {
+      if (t.custom_name == hex::StringView("hex_vec64_t", 11u)) return 64u;
+      if (t.custom_name == hex::StringView("hex_vec128_t", 12u)) return 128u;
+    }
+    return 0u;
+  }
+
+  // Look up the authoritative declared type of a CEXPR_VAR in cur_func_ (params/locals only).
+  // Strictly O(1) via per-function VarDeclIndex (PR #10060 HeyDeer review).
+  bool declared_var_type(const CExpr* e, CType* out) const {
+    if (!e || e->kind != CEXPR_VAR || !var_decl_index_) return false;
+    return var_decl_index_->find(e->text, out);
+  }
+
+  // Exact C11 type of an emitted expression when provably identical to its AST type
+  // (used to elide redundant kCExprFlagKeepCast wrappers without losing width/signedness).
+  // Strictly O(1): bounded by a 16-node visit budget to avoid exponential re-walks on shared DAGs.
+  CType exact_emitted_c_type_bounded(const CExpr* e, uint32_t depth, uint32_t& budget) const {
+    if (!e || depth >= 8u || budget == 0u) return CType::unknown();
+    --budget;
+    switch (e->kind) {
+      case CEXPR_CONST_INT:
+        return emitted_const_int_type(e);
+      case CEXPR_CONST_FLOAT:
+        return CType::f((e->flags & kCExprFlagFloat32) != 0u ? 32u : 64u);
+      case CEXPR_VAR: {
+        CType decl{};
+        if (declared_var_type(e, &decl)) return normalize_decl_type(decl);
+        return CType::unknown();
+      }
+      case CEXPR_CAST:
+        return normalize_decl_type(e->type);
+      case CEXPR_BIT_CAST:
+        return normalize_decl_type(e->type);
+      case CEXPR_CALL: {
+        if (cur_func_ && !e->lhs &&
+            (e->text == cur_func_->name || e->text == resolve_emitted_func_name(*cur_func_))) {
+          return normalize_decl_type(cur_func_->ret_type);
+        }
+        CType ct{};
+        if (printed_call_type(e, &ct)) return normalize_decl_type(ct);
+        return CType::unknown();
+      }
+      case CEXPR_DEREF:
+      case CEXPR_INDEX: {
+        // Derive the actual C11 result type from the emitted pointer operand rather
+        // than trusting e->type, which may carry an unverified IR annotation.
+        const CType pt = exact_emitted_c_type_bounded(e->lhs, depth + 1u, budget);
+        if (pt.is_known() && pt.ptr_depth > 0u) {
+          CType elem = pt;
+          elem.ptr_depth = static_cast<uint8_t>(pt.ptr_depth - 1u);
+          if (elem.ptr_depth == 0u && elem.kind == CTYPE_VOID) return CType::unknown();
+          if (is_data_ptr(elem) || elem.kind == CTYPE_FLOAT) return elem;
+          uint16_t bits = 0u;
+          if (gp_int_cast_info(elem, &bits, nullptr) && bits >= 32u) return elem;
+        }
+        return CType::unknown();
+      }
+      case CEXPR_COMPARE:
+        return CType::i(32u);
+      case CEXPR_BINARY: {
+        const CBinaryOp op = static_cast<CBinaryOp>(e->op);
+        // C11 logical operators produce `int` (32-bit signed); only arithmetic/bitwise
+        // ops follow usual arithmetic conversions (C11 §6.3.1.8).
+        switch (op) {
+          case CBIN_LOG_AND:
+          case CBIN_LOG_OR:
+            return CType::i(32u);
+          case CBIN_ADD:
+          case CBIN_SUB:
+          case CBIN_MUL:
+          case CBIN_DIV:
+          case CBIN_MOD:
+          case CBIN_BIT_AND:
+          case CBIN_BIT_OR:
+          case CBIN_BIT_XOR:
+          case CBIN_SHL:
+          case CBIN_SHR:
+            break;
+          default:
+            return CType::unknown();
+        }
+        const CType lt = exact_emitted_c_type_bounded(e->lhs, depth + 1u, budget);
+        if (op == CBIN_SHL || op == CBIN_SHR) {
+          uint16_t lbits = 0u;
+          if (gp_int_cast_info(lt, &lbits, nullptr) && lbits >= 32u) return lt;
+          return CType::unknown();
+        }
+        const CType rt = exact_emitted_c_type_bounded(e->rhs, depth + 1u, budget);
+        uint16_t lb = 0u, rb = 0u;
+        bool ls = false, rs = false;
+        if (!gp_int_cast_info(lt, &lb, &ls) || !gp_int_cast_info(rt, &rb, &rs)) {
+          return CType::unknown();
+        }
+        if (lb == 128u || rb == 128u) {
+          if (lb == 128u && rb == 128u && ls == rs) return lt;
+          if ((lb == 128u && !ls && rb <= 128u) || (rb == 128u && !rs && lb <= 128u)) return CType::u(128u);
+          return CType::unknown();
+        }
+        // C11 §6.3.1.8 usual arithmetic conversions on LP64 (int=32, long/long long=64).
+        if (lb == 64u && !ls) return CType::u(64u);
+        if (rb == 64u && !rs) return CType::u(64u);
+        if (lb == 64u && ls) return CType::i(64u);
+        if (rb == 64u && rs) return CType::i(64u);
+        if (lb == 32u && !ls) return CType::u(32u);
+        if (rb == 32u && !rs) return CType::u(32u);
+        return CType::i(32u);
+      }
+      case CEXPR_UNARY: {
+        const CUnaryOp op = static_cast<CUnaryOp>(e->op);
+        if (op == CUN_NEG || op == CUN_BIT_NOT) {
+          const CType lt = exact_emitted_c_type_bounded(e->lhs, depth + 1u, budget);
+          uint16_t lb = 0u;
+          if (gp_int_cast_info(lt, &lb, nullptr) && lb >= 32u) return lt;
+        }
+        return CType::unknown();
+      }
+      default:
+        return CType::unknown();
+    }
+  }
+
+  static constexpr uint32_t kCastSimplifyBudget = 64u;
+
+  // Guard PR1-BITCAST-FROM-BITS (PR #10060 HeyDeer review):
+  // Initializing union member `.from` of type `field_from` from an expression of
+  // C11 emitted type `emitted_src` performs an implicit C conversion (e.g. int -> float)
+  // unless the two types have identical bit representation.
+  // Failing input: `v` declared uint32_t (= 1), AST node annotated float,
+  // `((union { float from; uint32_t to; }){ .from = v }).to` -> expected 0x3f800000,
+  // eliding the bitcast produced 1.
+  // Regression: cpp/tests/test_c_printer_native.cpp (test_heydeer_bitcast_from_budget_and_var_index).
+  static bool bitcast_from_preserves_bits(const CType& emitted_src, const CType& field_from) {
+    if (!emitted_src.is_known() || !field_from.is_known()) return false;
+    const CType norm_src = normalize_decl_type(emitted_src);
+    const CType norm_from = normalize_decl_type(field_from);
+    if (norm_src.equals(norm_from)) return true;
+    uint16_t sb = 0u, fb = 0u;
+    if (gp_int_cast_info(norm_src, &sb, nullptr) &&
+        gp_int_cast_info(norm_from, &fb, nullptr) && sb == fb) {
+      return true;
+    }
+    return false;
+  }
+
+  CType exact_emitted_c_type(const CExpr* e, uint32_t /*depth*/) const {
+    uint32_t budget = 16u;
+    return exact_emitted_c_type_bounded(e, 0u, budget);
+  }
+
+  // True when an intermediate cast `(mid_ty)` inside `(outer_ty)(mid_ty)src`
+  // can be elided while preserving bit-exact C11 LP64 semantics and warning-free
+  // Clang compilation (Z3-proved in tools/validation/cast-expr-simplify-proof.py).
+  bool can_collapse_intermediate_cast_bounded(const CType& outer_ty,
+                                              const CType& mid_ty,
+                                              const CExpr* src,
+                                              uint32_t depth,
+                                              uint32_t& budget) const {
+    if (!outer_ty.is_known() || !mid_ty.is_known() || !src || budget == 0u) return false;
+    if (mid_ty.kind == CTYPE_VOID && mid_ty.ptr_depth == 0u) return false;
+    if (mid_ty.kind == CTYPE_BOOL && mid_ty.ptr_depth == 0u) return false;
+
+    const CType norm_out = normalize_decl_type(outer_ty);
+    const CType norm_mid = normalize_decl_type(mid_ty);
+
+    // 1. Identical cast: `(T)(T)x` == `(T)x`.
+    if (norm_out.equals(norm_mid)) return true;
+
+    // Guard PR1-EXACT-SRC-TYPE: use exact_emitted_c_type (declared var type / C11
+    // literal/op type) rather than printed_type(src) so a stale AST type annotation
+    // (e.g. CEXPR_VAR annotated uint32_t but declared int32_t) can never fool Rule 4b
+    // into dropping `(uint32_t)` inside `(uint64_t)(uint32_t)v`.
+    uint32_t type_budget = budget < 16u ? budget : 16u;
+    const uint32_t before = type_budget;
+    const CType src_ty = exact_emitted_c_type_bounded(src, 0u, type_budget);
+    budget -= (before - type_budget);
+    (void)depth;
+    if (!src_ty.is_known()) return false;
+
+    // 2. Data-pointer intermediate into data-pointer: `(T*)(U*)x` == `(T*)x`
+    //    when `x` is already a data pointer, 64-bit integer, or null constant 0
+    //    (preserves -Wint-to-pointer-cast cleanliness).
+    if (is_data_ptr(norm_out) && is_data_ptr(norm_mid)) {
+      if (is_data_ptr(src_ty) || is_gp_int64_or_intptr(src_ty)) return true;
+      if (src->kind == CEXPR_CONST_INT && src->int_val == 0ULL) return true;
+      return false;
+    }
+
+    // 3. Data-pointer intermediate into 64-bit integer: `(u64/i64)(U*)x` == `(u64/i64)x`
+    //    when `x` is already a data pointer or 64-bit integer (LP64 64-bit identity).
+    if (is_gp_int64_or_intptr(norm_out) && is_data_ptr(norm_mid)) {
+      if (is_data_ptr(src_ty) || is_gp_int64_or_intptr(src_ty)) return true;
+      return false;
+    }
+
+    // 4. GP integer -> GP integer -> GP integer (Z3-proved Rules 4a & 4b).
+    //    Exclude pointers for `src` when narrowing so `(u32)(uintptr_t)ptr` stays
+    //    compliant with -Werror=pointer-to-int-cast.
+    uint16_t out_b = 0u, mid_b = 0u, src_b = 0u;
+    bool out_s = false, mid_s = false, src_s = false;
+    if (gp_int_cast_info(norm_out, &out_b, &out_s) &&
+        gp_int_cast_info(norm_mid, &mid_b, &mid_s)) {
+      if (gp_int_cast_info(src_ty, &src_b, &src_s)) {
+        // Rule 4a (Z3-proved, 300 distinct configs): narrowing or equal outer width.
+        if (out_b <= mid_b) return true;
+        // Rule 4b (Z3-proved, 50 distinct configs): widening without sign/truncation change at mid.
+        if (src_b <= mid_b && (src_s == mid_s || (!src_s && src_b < mid_b))) return true;
+        // Constant literal fitting directly into mid_ty without truncation or sign flip.
+        if (src->kind == CEXPR_CONST_INT && const_int_fits_gp_type(src, norm_mid)) {
+          if (!src_s && !mid_s) return true;
+          if (src_s && static_cast<int64_t>(src->int_val) >= 0) return true;
+        }
+      } else if (is_data_ptr(src_ty) && out_b == 64u && mid_b == 64u) {
+        // `(int64_t)(uintptr_t)ptr` / `(uint64_t)(uintptr_t)ptr` on LP64: 64-bit ptr->int64
+        // does not trigger -Werror=pointer-to-int-cast (only narrow < 64-bit ints do).
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Collapse redundant intermediate casts inside `(outer_ty)<raw_inner>`.
+  const CExpr* collapse_cast_operand_bounded(const CType& outer_ty,
+                                             const CExpr* raw_inner,
+                                             uint32_t depth,
+                                             uint32_t& budget) const {
+    const CExpr* inner = unwrap_cast_bounded(raw_inner, depth, budget);
+    if (!opts_.elide_redundant_casts || !inner) return inner;
+    while (inner && inner->kind == CEXPR_CAST && inner->lhs && depth < kMaxPrintDepth && budget > 0u) {
+      if (!can_collapse_intermediate_cast_bounded(outer_ty, inner->type, inner->lhs, depth, budget)) break;
+      inner = unwrap_cast_bounded(inner->lhs, depth + 1u, budget);
+      ++depth;
+    }
+    return inner;
+  }
+
+  const CExpr* collapse_cast_operand(const CType& outer_ty, const CExpr* raw_inner, uint32_t depth) const {
+    uint32_t budget = kCastSimplifyBudget;
+    return collapse_cast_operand_bounded(outer_ty, raw_inner, depth, budget);
+  }
+
+  // Unwrap redundant casts and identity/round-trip bitcasts when minimal cast elision is enabled.
+  // Shares `budget` across the entire simplification call tree (PR #10060 HeyDeer review) so
+  // nested non-elidable CEXPR_BIT_CAST chains cannot trigger exponential Fibonacci re-walks.
+  const CExpr* unwrap_cast_bounded(const CExpr* e, uint32_t depth, uint32_t& budget) const {
     if (!opts_.elide_redundant_casts || !e) return e;
-    while (e && e->kind == CEXPR_CAST && e->lhs && depth < kMaxPrintDepth) {
-      if ((e->flags & kCExprFlagKeepCast) != 0u) break;
+    while (e && depth < kMaxPrintDepth && budget > 0u) {
+      --budget;
+      if (e->kind == CEXPR_BIT_CAST && e->lhs) {
+        const uint16_t out_w = bit_cast_scalar_width(e->type);
+        const CExpr* inner = unwrap_cast_bounded(e->lhs, depth + 1u, budget);
+        if (inner && out_w != 0u && budget > 0u) {
+          uint32_t type_budget = budget < 16u ? budget : 16u;
+          const uint32_t tb_before = type_budget;
+          const CType inner_ct = (inner->kind == CEXPR_BIT_CAST)
+                                     ? normalize_decl_type(inner->type)
+                                     : exact_emitted_c_type_bounded(inner, 0u, type_budget);
+          budget -= (tb_before - type_budget);
+          if (inner_ct.is_known() &&
+              bitcast_from_preserves_bits(inner_ct, e->lhs->type) &&
+              same_decl_type(e->type, inner_ct)) {
+            e = inner;
+            ++depth;
+            continue;
+          }
+          // Round-trip identity bitcast: bit_cast<T>(bit_cast<U>(x)) == x when T == typeof(x),
+          // sizeof(T) == sizeof(U), and both union `.from` initializers preserve bits.
+          if (inner->kind == CEXPR_BIT_CAST && inner->lhs && budget > 0u &&
+              bit_cast_scalar_width(inner->type) == out_w &&
+              bitcast_from_preserves_bits(inner->type, e->lhs->type)) {
+            const CExpr* src = unwrap_cast_bounded(inner->lhs, depth + 2u, budget);
+            if (src && budget > 0u) {
+              uint32_t src_tb = budget < 16u ? budget : 16u;
+              const uint32_t src_tb_before = src_tb;
+              const CType src_ct = (src->kind == CEXPR_BIT_CAST)
+                                       ? normalize_decl_type(src->type)
+                                       : exact_emitted_c_type_bounded(src, 0u, src_tb);
+              budget -= (src_tb_before - src_tb);
+              if (src_ct.is_known() &&
+                  bitcast_from_preserves_bits(src_ct, inner->lhs->type) &&
+                  same_decl_type(e->type, src_ct)) {
+                e = src;
+                depth += 2u;
+                continue;
+              }
+            }
+          }
+        }
+        break;
+      }
+      if (e->kind != CEXPR_CAST || !e->lhs) break;
+      if ((e->flags & kCExprFlagKeepCast) != 0u) {
+        // Even for kCExprFlagKeepCast, elide when the collapsed inner expression
+        // already has the exact same C11 printed type (e.g. `(void*)v` where v is `void*`,
+        // or `(uint64_t)(void*)((uint64_t)p + 8)` -> `(uint64_t)p + 8`).
+        const CExpr* collapsed = collapse_cast_operand_bounded(e->type, e->lhs, depth + 1u, budget);
+        if (collapsed && collapsed != e && e->type.is_known() && budget > 0u) {
+          if (collapsed->kind == CEXPR_CONST_INT) {
+            if (const_int_matches_cast_type(collapsed, e->type)) {
+              e = collapsed;
+              ++depth;
+              continue;
+            }
+          } else {
+            uint32_t type_budget = budget < 16u ? budget : 16u;
+            const uint32_t tb_before = type_budget;
+            const CType exact_ct = exact_emitted_c_type_bounded(collapsed, 0u, type_budget);
+            budget -= (tb_before - type_budget);
+            if (exact_ct.is_known() && same_decl_type(e->type, exact_ct)) {
+              uint16_t bits = 0u;
+              const bool safe_kind =
+                  is_data_ptr(exact_ct) || exact_ct.kind == CTYPE_FLOAT ||
+                  (gp_int_cast_info(exact_ct, &bits, nullptr) && bits >= 32u);
+              if (safe_kind) {
+                e = collapsed;
+                ++depth;
+                continue;
+              }
+            }
+          }
+        }
+        break;
+      }
       if (e->lhs->kind == CEXPR_CAST && e->type.equals(e->lhs->type)) {
         e = e->lhs;
         ++depth;
@@ -2367,9 +2936,38 @@ class CPrinter {
         ++depth;
         continue;
       }
+      // If collapsing intermediate casts exposes an inner expression whose exact
+      // C type matches e->type, elide the now-redundant cast chain.
+      if (e->lhs->kind == CEXPR_CAST && e->type.is_known() && budget > 0u) {
+        const CExpr* collapsed = collapse_cast_operand_bounded(e->type, e->lhs, depth + 1u, budget);
+        if (collapsed && collapsed != e->lhs && budget > 0u) {
+          if (collapsed->kind == CEXPR_CONST_INT) {
+            if (const_int_matches_cast_type(collapsed, e->type)) {
+              e = collapsed;
+              ++depth;
+              continue;
+            }
+          } else {
+            uint32_t type_budget = budget < 16u ? budget : 16u;
+            const uint32_t tb_before = type_budget;
+            const CType exact_ct = exact_emitted_c_type_bounded(collapsed, 0u, type_budget);
+            budget -= (tb_before - type_budget);
+            if (exact_ct.is_known() && same_decl_type(e->type, exact_ct)) {
+              e = collapsed;
+              ++depth;
+              continue;
+            }
+          }
+        }
+      }
       break;
     }
     return e;
+  }
+
+  const CExpr* unwrap_cast(const CExpr* e, uint32_t depth) const {
+    uint32_t budget = kCastSimplifyBudget;
+    return unwrap_cast_bounded(e, depth, budget);
   }
 
   // Preserve explicit pointer casts on CEXPR_INDEX / CEXPR_FIELD bases unless
@@ -2549,18 +3147,41 @@ class CPrinter {
 
       case CEXPR_BIT_CAST: {
         // C union representation conversion evaluates the source exactly once.
+        uint32_t budget = kCastSimplifyBudget;
+        const CExpr* src = unwrap_cast_bounded(e->lhs, depth + 1u, budget);
+        CType from_ty = e->lhs->type;
+        if (opts_.elide_redundant_casts && src && src->kind == CEXPR_BIT_CAST && src->lhs && budget > 0u) {
+          const uint16_t out_w = bit_cast_scalar_width(e->type);
+          if (out_w != 0u && bit_cast_scalar_width(src->type) == out_w &&
+              bitcast_from_preserves_bits(src->type, e->lhs->type)) {
+            const CExpr* inner = unwrap_cast_bounded(src->lhs, depth + 2u, budget);
+            uint32_t type_budget = budget < 16u ? budget : 16u;
+            const CType inner_ty =
+                (inner && type_budget > 0u)
+                    ? ((inner->kind == CEXPR_BIT_CAST)
+                           ? normalize_decl_type(inner->type)
+                           : exact_emitted_c_type_bounded(inner, 0u, type_budget))
+                    : CType::unknown();
+            if (inner && inner_ty.is_known() &&
+                bit_cast_scalar_width(inner_ty) == out_w &&
+                bitcast_from_preserves_bits(inner_ty, src->lhs->type)) {
+              src = inner;
+              from_ty = inner_ty;
+            }
+          }
+        }
         emit_c("((union { ");
-        emit_type(e->lhs->type);
+        emit_type(from_ty);
         emit_c(" from; ");
         emit_type(e->type);
         emit_c(" to; }){ .from = ");
-        emit_expr(e->lhs, depth + 1u);
+        emit_expr(src ? src : e->lhs, depth + 1u);
         emit_c(" }).to");
         break;
       }
 
       case CEXPR_CAST: {
-        const CExpr* inner = unwrap_cast(e->lhs, depth + 1u);
+        const CExpr* inner = collapse_cast_operand(e->type, e->lhs, depth + 1u);
         const uint8_t iprec = expr_precedence(inner);
         const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
         emit_ch('(');
@@ -2587,7 +3208,7 @@ class CPrinter {
                       ? (rprec < pprec || (rprec == pprec && !is_associative_same_binary_op(e, r)))
                       : (rprec < 15u);
         if (keep_shr_cast) {
-          const CExpr* inner = unwrap_cast(l->lhs, depth + 2u);
+          const CExpr* inner = collapse_cast_operand(l->type, l->lhs, depth + 2u);
           const uint8_t iprec = expr_precedence(inner);
           const bool need_p = opts_.minimal_parens ? (iprec < 14u) : (iprec < 15u);
           if (lp) emit_ch('(');
@@ -2717,14 +3338,10 @@ class CPrinter {
   }
 
   void emit_block_body(const CStmt* body, uint32_t indent, uint32_t depth) {
-    if (!body) return;
-    if (body->kind == CSTMT_BLOCK) {
-      for (uint32_t i = 0u; i < body->stmt_count; ++i) {
-        emit_stmt(body->stmts[i], indent, depth + 1u, i + 1u == body->stmt_count);
-      }
-    } else {
-      emit_stmt(body, indent, depth + 1u, true);
-    }
+    for_each_printed_body_stmt(body, [&](const CStmt* stmt, bool last) {
+      emit_stmt(stmt, indent, depth + 1u, last);
+      return !oom_ && !truncated_;
+    });
   }
 
   void emit_for_init(const CStmt* init, uint32_t depth) {
@@ -2997,6 +3614,7 @@ class CPrinter {
   }
 
   hex::Arena& arena_;
+  hex::Arena* work_arena_ = nullptr;
   CPrinterOptions opts_{};
   char* buf_ = nullptr;
   size_t len_ = 0u;
@@ -3010,6 +3628,8 @@ class CPrinter {
   const CallExternSet* call_decls_ = nullptr;
   const CExpr* suppress_call_site_cast_expr_ = nullptr;
   const CFuncAst* cur_func_ = nullptr;
+  const VarDeclIndex* var_decl_index_ = nullptr;
+  bool decl_index_ready_ = false;
   bool truncated_ = false;
 };
 
@@ -3017,10 +3637,16 @@ class CPrinter {
 
 CPrintResult print_c_function(hex::Arena& arena,
                               const CFuncAst& func,
-                              const CPrinterOptions& opts) {
-  CPrinter p(arena, opts);
+                              const CPrinterOptions& opts,
+                              hex::Arena* work_arena) {
+  hex::Arena* work = (work_arena && work_arena != &arena) ? work_arena : nullptr;
+  const size_t work_mark = work ? work->used() : 0u;
+  CPrinter p(arena, opts, work);
   p.print_function(func);
-  return p.finish();
+  CPrintResult res = p.finish();
+  // The declaration index is only read while printing.
+  if (work) work->restore(work_mark);
+  return res;
 }
 
 CPrintResult print_c_stmt(hex::Arena& arena,

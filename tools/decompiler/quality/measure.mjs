@@ -70,7 +70,7 @@ export const MAX_TOTAL_BYTES_DROP_RATIO = 0.15;
 export const MAX_STRATUM_RATE_DROP = 0.05;
 // Increment when metric extraction or comparison semantics change.
 // v7: -w removed; non-void return diagnostics must not be suppressed.
-export const CORPUS_MEASUREMENT_VERSION = 7;
+export const CORPUS_MEASUREMENT_VERSION = 14; // Combine main v13 metrics and #10016 ABI/clang contract.
 
 export const ABI_MODE_LEGACY_AAPCS64 = 'legacy-aapcs64';
 export const ABI_MODE_CORPUS_ACCURATE = 'corpus-accurate';
@@ -223,92 +223,553 @@ function consumeTypeSpecifiers(tokens, startIdx, typeKeywords) {
   return { endIdx: j, sawType };
 }
 
-// Explicit allowlist of generated helper-function guards in cpp/src/decompiler/ir/c_printer.cpp.
-// Never includes HEX_A64_VEC*_TYPEDEF, HEX_A64_RET_*, or arbitrary HEX_* type guards.
-const GENERATED_HELPER_GUARDS = new Set([
-  'HEX_A64_Q_COPY',
-  'HEX_A64_FP_TO_INT_VALUE',
-  'HEX_A64_FP_MINMAX',
-  'HEX_A64_SVC_DECL',
-  'HEX_A64_NEON_ARITH',
-  'HEX_A64_NEON_UNARY',
-  'HEX_A64_NEON_LANE',
-  'HEX_A64_NEON_PERM',
-  'HEX_A64_NEON_FP_HELPERS',
-  'HEX_A64_NEON_EXT',
-  'HEX_A64_NEON_WIDEN',
-  'HEX_A64_NEON_REDUCE',
-  'HEX_A64_NEON_TBL',
-  'HEX_A64_NEON_STRUCT_HELPERS',
-  'HEX_A64_NEON_TAIL_HELPERS',
-]);
-
 // Remove only generated helper bodies, never arbitrary HEX_* type guards.
-function metricTokens(src) {
+const compareCodeUnits = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+const semanticHash = value => crypto.createHash('sha256').update(value).digest('hex');
+
+function stripGeneratedHelpers(src, evidence = null) {
   const lines = [];
   let helperDepth = 0;
+  let helperLines = [];
   for (const line of src.split('\n')) {
     if (helperDepth) {
+      if (evidence) helperLines.push(line);
       if (/^\s*#\s*if(?:n?def)?\b/.test(line)) helperDepth++;
       else if (/^\s*#\s*endif\b/.test(line)) helperDepth--;
+      if (!helperDepth && evidence) {
+        evidence.helperIds.push(semanticHash(helperLines.join('\n')));
+        helperLines = [];
+      }
       continue;
     }
-    const guardMatch = /^\s*#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(line);
-    if (guardMatch && GENERATED_HELPER_GUARDS.has(guardMatch[1])) {
+    if (/^\s*#\s*ifndef\s+(?:HEX_A64_Q_COPY|HEX_A64_FP_TO_INT_VALUE|HEX_A64_FP_MINMAX|HEX_A64_SVC_DECL|HEX_A64_NEON_ARITH|HEX_A64_NEON_UNARY|HEX_A64_NEON_LANE|HEX_A64_NEON_PERM|HEX_A64_NEON_FP_HELPERS|HEX_A64_NEON_EXT|HEX_A64_NEON_WIDEN|HEX_A64_NEON_REDUCE|HEX_A64_NEON_TBL|HEX_A64_NEON_STRUCT_HELPERS|HEX_A64_NEON_TAIL_HELPERS)\s*$/.test(line)) {
       helperDepth = 1;
+      if (evidence) helperLines = [line];
       continue;
     }
     if (!/^\s*#/.test(line)) lines.push(line);
   }
-  if (helperDepth !== 0) {
+  if (evidence) {
+    evidence.helperBlocksValid = helperDepth === 0;
+    evidence.helperIds.sort(compareCodeUnits);
+  } else if (helperDepth !== 0) {
     throw new Error(`Unclosed generated helper guard (#ifndef without matching #endif, depth=${helperDepth})`);
   }
-  return lexC(lines.join('\n'));
+  return lines.join('\n');
 }
 
-function extractTypedefName(tokens, headerStart, semiIdx) {
-  let k = semiIdx - 1;
-  while (k > headerStart) {
-    const tk = tokens[k];
-    if (tk.kind === 'punct' && tk.text === ')') {
-      let depth = 1;
-      let j = k - 1;
-      while (j > headerStart && depth > 0) {
-        if (tokens[j].kind === 'punct' && tokens[j].text === ')') depth++;
-        else if (tokens[j].kind === 'punct' && tokens[j].text === '(') depth--;
-        j--;
+function metricTokens(src) {
+  return lexC(stripGeneratedHelpers(src));
+}
+
+function stripBodyComments(body) {
+  let out = '';
+  let inStr = null;
+  const n = body.length;
+  for (let i = 0; i < n; i++) {
+    const ch = body[i];
+    if (inStr) {
+      out += ch;
+      if (ch === '\\' && i + 1 < n) {
+        out += body[++i];
+      } else if (ch === inStr) {
+        inStr = null;
       }
-      if (depth !== 0) break;
-      if (j > headerStart && tokens[j].kind === 'ident' &&
-          (tokens[j].text === '__attribute__' || tokens[j].text === '__attribute' || tokens[j].text === '__declspec')) {
-        k = j - 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && body[i + 1] === '/') {
+      while (i < n && body[i] !== '\n') i++;
+      if (i < n) out += '\n';
+      continue;
+    }
+    if (ch === '/' && body[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(body[i] === '*' && body[i + 1] === '/')) {
+        if (body[i] === '\n') out += '\n';
+        i++;
+      }
+      if (i < n) i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseControlHeader(t) {
+  const m = t.match(/^(?:(?:\}\s*)?else\s+if|\}\s*while|if|while|for|switch)\s*\(/);
+  if (!m) return null;
+  const keywordMatch = m[0].match(/(if|while|for|switch)\s*\($/);
+  const keyword = keywordMatch ? keywordMatch[1] : '';
+  const openIdx = m[0].length - 1;
+  let depth = 0;
+  let inStr = null;
+  let closeIdx = -1;
+  for (let i = openIdx; i < t.length; i++) {
+    const ch = t[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < t.length) {
+        i++;
+      } else if (ch === inStr) {
+        inStr = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx < 0) {
+    return {
+      keyword,
+      condition: t.slice(openIdx + 1).trim(),
+      rest: '',
+      closed: false,
+    };
+  }
+  return {
+    keyword,
+    condition: t.slice(openIdx + 1, closeIdx).trim(),
+    rest: t.slice(closeIdx + 1).trim(),
+    closed: true,
+  };
+}
+
+function unwrapSingleBlock(s) {
+  if (!s.startsWith('{') || !s.endsWith('}') || s.length < 2) return s;
+  let depth = 0;
+  let inStr = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      if (ch === '\\' && i + 1 < s.length) i++;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0 && i < s.length - 1) return s;
+    }
+  }
+  return depth === 0 ? s.slice(1, -1).trim() : s;
+}
+
+function isControlScaffoldLine(t) {
+  if (!t) return true;
+  if (
+    t === '{' || t === '}' || t === ';' || t === 'do {' || t === 'else' || t === 'else {'
+    || t === '} else' || t === '} else {' || t === 'break;' || t === 'continue;'
+  ) return true;
+  if (/^goto\s+[A-Za-z_$][A-Za-z0-9_$]*;$/.test(t)) return true;
+  if (/^(?:loc_|L|bb_)[A-Za-z0-9_$]*:$/.test(t)) return true;
+  const ctrl = parseControlHeader(t);
+  if (ctrl) {
+    if (!ctrl.closed) return true;
+    if (ctrl.rest === '' || ctrl.rest === '{' || ctrl.rest === ';') return true;
+    return isControlScaffoldLine(ctrl.rest);
+  }
+  if (/^(?:case\s+.*:|default:)$/.test(t)) return true;
+  if (/^#/.test(t) || /^extern\s+/.test(t) || /^typedef\s+/.test(t)) return true;
+  return false;
+}
+
+function findFunctionBodySpan(src) {
+  const n = src.length;
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let lastNonWs = '';
+  let stmtStart = 0;
+  let bodyOpen = -1;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '/' && src[i + 1] === '/') {
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i++;
+      if (i < n) i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      while (i < n && src[i] !== q) {
+        if (src[i] === '\\' && i + 1 < n) i += 2;
+        else i++;
+      }
+      if (i < n) i++;
+      lastNonWs = q;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || src[i - 1] === '\n')) {
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === '{') {
+      if (braceDepth === 0 && parenDepth === 0 && lastNonWs === ')') {
+        const header = src.slice(stmtStart, i);
+        if (!/\btypedef\b/.test(header)) {
+          bodyOpen = i;
+          break;
+        }
+      }
+      braceDepth++;
+    } else if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (braceDepth === 0 && parenDepth === 0) stmtStart = i + 1;
+    } else if (ch === ';' && braceDepth === 0 && parenDepth === 0) {
+      stmtStart = i + 1;
+    }
+    if (ch > ' ') lastNonWs = ch;
+    i++;
+  }
+  if (bodyOpen < 0) return null;
+  let depth = 1;
+  let j = bodyOpen + 1;
+  while (j < n && depth > 0) {
+    const ch = src[j];
+    if (ch === '/' && src[j + 1] === '/') {
+      while (j < n && src[j] !== '\n') j++;
+      continue;
+    }
+    if (ch === '/' && src[j + 1] === '*') {
+      j += 2;
+      while (j < n && !(src[j] === '*' && src[j + 1] === '/')) j++;
+      if (j < n) j += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      j++;
+      while (j < n && src[j] !== q) {
+        if (src[j] === '\\' && j + 1 < n) j += 2;
+        else j++;
+      }
+      if (j < n) j++;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    j++;
+  }
+  if (depth !== 0) return null;
+  const bodyClose = j - 1;
+  return { start: bodyOpen + 1, end: bodyClose };
+}
+
+// Extracts deduplicated non-control statement and branch-condition invariants
+// from a function body. This checks a necessary condition for block-deduplication
+// compaction: no dropped body statements/calls/stores/returns or if/while/for/switch
+// branch conditions. It cannot establish full execution-path or ordering equivalence.
+// A deliberately narrow control-flow proof for terminal structured branches.
+// #10024: preserve ordered condition evaluations and exact terminal actions;
+// a 0..9 unsigned equality chain and x < 10 are equivalent, x < 11 is not.
+// Unsupported syntax has no proof; changed bodies then fail the byte-drop exception.
+function terminalControlProof(raw, src, span, evidence) {
+  if (evidence.helperIds.length || !evidence.helperBlocksValid
+      || /\/[/*]|\\|[?]/.test(raw)
+      || raw.split('\n').some(line => /^\s*#/.test(line) && !/^\s*#\s*include\s*<stdint\.h>\s*$/.test(line))
+      || src.slice(span.end + 1).trim()) return null;
+  const prefix = src.slice(0, span.start);
+  const header = prefix.match(/^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s+)+[A-Za-z_][A-Za-z0-9_]*\s*\(([^()]*)\)\s*\{\s*$/);
+  if (!header) return null;
+  const unsigned = new Set();
+  for (const param of header[1].split(',')) {
+    const match = param.trim().match(/^uint(?:8|16|32|64)_t\s+([A-Za-z_][A-Za-z0-9_]*)$/);
+    if (match) unsigned.add(match[1]);
+  }
+  const lines = src.slice(span.start, span.end).split('\n').map(line => line.trim()).filter(Boolean);
+  if (lines.length > 512) return null;
+  // #10024: a text-identical, lexically closed control prefix can precede
+  // a proved terminal-tail rewrite. In the regression with while/for/switch,
+  // rejecting the entire function loses a valid tail-sharing proof.
+  // Only complete braced top-level control statements are eligible. No
+  // declaration can escape their scope and no goto/label may cross the cut.
+  // Keep the entire prefix in the digest: changing any loop, switch, action,
+  // or condition (even with identical statement sets) invalidates the proof.
+  let depth = 0;
+  let prefixEnd = 0;
+  let nonterminalControl = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (depth === 0) {
+      const ctrl = parseControlHeader(line);
+      if (!ctrl?.closed || ctrl.rest !== '{' || !/^(?:if|while|for|switch)$/.test(ctrl.keyword)) break;
+      nonterminalControl = ctrl.keyword !== 'if';
+    }
+    // Restrict braces to ordinary block delimiters. Strings, labels,
+    // directives, and nonlocal jumps are outside this proof's domain.
+    if (/["'#]/.test(line) || /\bgoto\b/.test(line)
+        || (line.includes(':') && !/^(?:case\s+[^:]+|default):$/.test(line))) break;
+    if (line === '}') depth--;
+    else if (line.endsWith('{') && !/[{}]/.test(line.slice(0, -1))) depth++;
+    else if (/[{}]/.test(line)) break;
+    if (depth === 0 && nonterminalControl) prefixEnd = i + 1;
+  }
+  const closedPrefix = lines.splice(0, prefixEnd);
+  if (/\b(?:__LINE__|__COUNTER__|__FILE__|__BASE_FILE__|__INCLUDE_LEVEL__)\b/.test(raw)) return null;
+  // Avoid applying the unsigned range rewrite after an opaque prefix:
+  // only the original ordered tests may be shared in that case.
+  if (closedPrefix.length) unsigned.clear();
+  let cursor = 0;
+  // Only a single forward tail label, after an unconditional return, is
+  // supported. Its body must terminate without branches or further jumps.
+  const labels = lines.map((line, i) => ({ line, i })).filter(x => /^[A-Za-z_]\w*:$/.test(x.line));
+  let tailLabel = null;
+  let tailLines = [];
+  if (labels.length) {
+    if (labels.length !== 1 || labels[0].i < 1 || !/^return\b.*;$/.test(lines[labels[0].i - 1])) return null;
+    tailLabel = labels[0].line.slice(0, -1);
+    tailLines = lines.splice(labels[0].i + 1);
+    lines.pop();
+    if (!tailLines.length || !/^return\b.*;$/.test(tailLines.at(-1))) return null;
+  }
+  let tailDigest = null;
+  let budget = 4096;
+  const fail = () => { throw new Error('unsupported terminal control proof'); };
+  const tick = () => { if (--budget < 0) fail(); };
+  const leaf = line => {
+    if (tailLabel && line === 'goto ' + tailLabel + ';') return { kind: 'tail' };
+    // No nested statements, labels, declarations with blocks, or jumps.
+    if (!/^[^;{}#:"']+;$/.test(line)
+        || /^(?:if|else|while|for|switch|do|goto|break|continue|case|default)\b/.test(line)) fail();
+    // Reject declarations and arbitrary expressions: scope changes must not
+    // be hidden by the proof, especially when a goto leaves an inner block.
+    if (!/^return\b/.test(line) &&
+        !/^(?:\*[^;]+\s=(?!=)|[A-Za-z_]\w*\s*\()[^;]+;$/.test(line)) fail();
+    return { kind: /^return\b/.test(line) ? 'return' : 'action', line };
+  };
+  function parseBlock(nested, depth = 0) {
+    if (depth > 32) fail();
+    const items = [];
+    while (cursor < lines.length) {
+      tick();
+      const line = lines[cursor++];
+      if (line === '}') {
+        if (!nested) fail();
+        return items;
+      }
+      if (/^if\s*\(/.test(line)) {
+        const ctrl = parseControlHeader(line);
+        if (!ctrl?.closed || !ctrl.condition) fail();
+        const body = ctrl.rest === '{' ? parseBlock(true, depth + 1) : [leaf(ctrl.rest)];
+        items.push({ kind: 'if', condition: ctrl.condition, body });
+      } else {
+        items.push(leaf(line));
+      }
+    }
+    if (nested) fail();
+    return items;
+  }
+  // Parse only side-effect-ordered && / || over simple comparisons, identifiers
+  // or direct calls with simple arguments. Do not reinterpret arbitrary C.
+  function conditionTree(condition) {
+    const tokens = condition.match(/&&|\|\||==|!=|<=|>=|[()<>,]|[A-Za-z_][A-Za-z0-9_]*|(?:0|[1-9][0-9]*)/g) || [];
+    if (tokens.join('') !== condition.replace(/\s/g, '')) fail();
+    if (tokens.length > 256) fail();
+    let at = 0;
+    const ident = x => typeof x === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(x);
+    const number = x => typeof x === 'string' && /^(?:0|[1-9][0-9]*)$/.test(x);
+    function atom(depth) {
+      tick();
+      if (depth > 32) fail();
+      if (tokens[at] === '(') {
+        at++;
+        const node = or(depth + 1);
+        if (tokens[at++] !== ')') fail();
+        return node;
+      }
+      const name = tokens[at++];
+      if (!ident(name)) fail();
+      if (tokens[at] === '(') {
+        const args = [];
+        at++;
+        if (tokens[at] !== ')') {
+          do {
+            if (args.length) at++;
+            const arg = tokens[at++];
+            if (!ident(arg) && !number(arg)) fail();
+            args.push(arg);
+          } while (tokens[at] === ',');
+        }
+        if (tokens[at++] !== ')') fail();
+        return ['atom', name + '(' + args.join(',') + ')'];
+      }
+      if (['==','!=','<','>','<=','>='].includes(tokens[at])) {
+        const op = tokens[at++], rhs = tokens[at++];
+        if (!number(rhs) && !ident(rhs)) fail();
+        if (op === '<' && unsigned.has(name) && number(rhs) && Number(rhs) >= 1 && Number(rhs) <= 64) {
+          return ['any', Array.from({length:Number(rhs)}, (_, i) => ['atom', name + '==' + i])];
+        }
+        return ['atom', name + op + rhs];
+      }
+      return ['atom', name];
+    }
+    function and(depth) {
+      const nodes = [atom(depth)];
+      while (tokens[at] === '&&') { at++; nodes.push(atom(depth)); }
+      return nodes.length === 1 ? nodes[0] : ['all', nodes];
+    }
+    function or(depth) {
+      const nodes = [and(depth)];
+      while (tokens[at] === '||') { at++; nodes.push(and(depth)); }
+      return nodes.length === 1 ? nodes[0] : ['any', nodes];
+    }
+    const tree = or(0);
+    if (at !== tokens.length) fail();
+    return tree;
+  }
+  const digest = parts => semanticHash(JSON.stringify(parts));
+  function branch(node, yes, no) {
+    tick();
+    if (!yes || !no) fail();
+    if (node[0] === 'atom') return digest(['test', node[1], yes, no]);
+    let next = node[0] === 'all' ? yes : no;
+    for (let i = node[1].length - 1; i >= 0; i--) {
+      next = node[0] === 'all' ? branch(node[1][i], next, no) : branch(node[1][i], yes, next);
+    }
+    return next;
+  }
+  function compile(items, fallback) {
+    let next = fallback;
+    let terminal = false;
+    for (let i = items.length - 1; i >= 0; i--) {
+      tick();
+      const item = items[i];
+      if (item.kind === 'return') {
+        if (i !== items.length - 1) fail();
+        next = digest(['return', item.line]);
+        terminal = true;
+      } else if (item.kind === 'tail') {
+        if (!tailDigest || i !== items.length - 1) fail();
+        next = tailDigest;
+        terminal = true;
+      } else if (item.kind === 'action') {
+        // An action followed by a test or an outer continuation can change
+        // a variable's scope/value; this restricted proof cannot model that.
+        if (!terminal) fail();
+        next = digest(['action', item.line, next]);
+      } else {
+        next = branch(conditionTree(item.condition), compile(item.body, next), next);
+        terminal = false;
+      }
+    }
+    return next;
+  }
+  try {
+    if (tailLabel) {
+      // Avoid jumping into declarations or across lexical scopes. The
+      // restricted shared tail contains only stores/direct calls and return.
+      if (tailLines.slice(0, -1).some(line =>
+        !/^(?:\*[^;]+\s=(?!=)|[A-Za-z_]\w*\s*\()[^;]+;$/.test(line))) fail();
+      const tail = tailLines.map(leaf);
+      if (tail.some((item, i) => item.kind !== (i === tail.length - 1 ? 'return' : 'action'))) fail();
+      tailDigest = compile(tail, null);
+    }
+    const tree = compile(parseBlock(false), null);
+    return tree ? digest(['terminal-control-v3', prefix, closedPrefix, tree]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function extractSemanticBodyMetrics(text) {
+  const raw = String(text || '');
+  const evidence = { helperIds: [], helperBlocksValid: true };
+  const src = stripGeneratedHelpers(raw, evidence);
+  const span = findFunctionBodySpan(src);
+  if (!span) {
+    return {
+      bodyFound: false,
+      ...evidence,
+      controlProofId: null,
+      statementIds: [],
+      conditionIds: [],
+      uniqueStatements: 0,
+      uniqueConditions: 0,
+      uniqueStatementBytes: 0,
+      uniqueCalls: 0,
+      uniqueMemStores: 0,
+      uniqueReturns: 0,
+    };
+  }
+  const body = stripBodyComments(src.slice(span.start, span.end));
+  const seen = new Set();
+  const seenConditions = new Set();
+  let uniqueStatementBytes = 0;
+  let uniqueCalls = 0;
+  let uniqueMemStores = 0;
+  let uniqueReturns = 0;
+  for (const rawLine of body.split('\n')) {
+    // Preserve internal whitespace (including in C string literals and tokens).
+    let cleaned = rawLine.trim();
+    while (cleaned) {
+      const ctrl = parseControlHeader(cleaned);
+      if (ctrl) {
+        if (ctrl.condition) {
+          seenConditions.add(`${ctrl.keyword}(${ctrl.condition})`);
+        }
+        if (!ctrl.closed) {
+          cleaned = '';
+          break;
+        }
+        cleaned = unwrapSingleBlock(ctrl.rest);
+        continue;
+      }
+      const elseMatch = cleaned.match(/^(?:\}\s*)?else\s+(.*)$/);
+      if (elseMatch && elseMatch[1].trim() !== '{') {
+        cleaned = unwrapSingleBlock(elseMatch[1].trim());
         continue;
       }
       break;
     }
-    if (tk.kind === 'punct' && tk.text === ']') {
-      let depth = 1;
-      let j = k - 1;
-      while (j > headerStart && depth > 0) {
-        if (tokens[j].kind === 'punct' && tokens[j].text === ']') depth++;
-        else if (tokens[j].kind === 'punct' && tokens[j].text === '[') depth--;
-        j--;
-      }
-      if (depth !== 0) break;
-      k = j;
-      continue;
+    if (isControlScaffoldLine(cleaned)) continue;
+    if (seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    uniqueStatementBytes += Buffer.byteLength(cleaned, 'utf8');
+    if (/^return(?:\s|;|$)/.test(cleaned)) uniqueReturns++;
+    if (/^[^=]*(?:\*|\[|->)[^=]*=(?!=)/.test(cleaned)) uniqueMemStores++;
+    if (/(?:\b(?!if\b|while\b|for\b|switch\b|sizeof\b|_Alignof\b|alignof\b|return\b)[A-Za-z_$][A-Za-z0-9_$]*\s*\(|\)\s*\()/.test(cleaned)) {
+      uniqueCalls++;
     }
-    break;
   }
-  if (
-    k > headerStart + 1
-    && tokens[k]?.kind === 'ident'
-    && !C_KEYWORDS.has(tokens[k].text)
-    && !C_TAG_KEYWORDS.has(tokens[k - 1]?.text)
-  ) {
-    return tokens[k].text;
-  }
-  return null;
+  return {
+    bodyFound: true,
+    ...evidence,
+    controlProofId: terminalControlProof(raw, src, span, evidence),
+    statementIds: [...seen].map(semanticHash).sort(compareCodeUnits),
+    conditionIds: [...seenConditions].map(semanticHash).sort(compareCodeUnits),
+    uniqueStatements: seen.size,
+    uniqueConditions: seenConditions.size,
+    uniqueStatementBytes,
+    uniqueCalls,
+    uniqueMemStores,
+    uniqueReturns,
+  };
 }
 
 export function analyzeDecompiledC(text, { runClang = false, clangBin = 'clang' } = {}) {
@@ -342,8 +803,75 @@ export function analyzeDecompiledC(text, { runClang = false, clangBin = 'clang' 
     } else if (t.text === '}') braceDepth--;
     else if (t.text === ';' && braceDepth === 0 && parenDepth === 0) {
       if (tokens[headerStart]?.text === 'typedef') {
-        const typedefName = extractTypedefName(tokens, headerStart, i);
-        if (typedefName) typeKeywords.add(typedefName);
+        // Regression PR1-UNDECL-TO: recognize typedefs with trailing GNU attributes
+        // such as `typedef unsigned char hex_vec128_t __attribute__((vector_size(16)));`.
+        // Without this, `hex_vec128_t` (and union members typed `hex_vec128_t to;`) were
+        // falsely reported as undeclared identifiers whenever no other union bitcast
+        // declared a member named `to`.
+        let nameIdx = i - 1;
+        while (nameIdx >= headerStart + 2 && tokens[nameIdx]?.kind === 'punct' && [')', ']'].includes(tokens[nameIdx].text)) {
+          if (tokens[nameIdx].text === ']') {
+            let depth = 1;
+            let k = nameIdx - 1;
+            while (k > headerStart && depth > 0) {
+              if (tokens[k].kind === 'punct' && tokens[k].text === ']') depth++;
+              else if (tokens[k].kind === 'punct' && tokens[k].text === '[') depth--;
+              k--;
+            }
+            if (depth !== 0) break;
+            nameIdx = k;
+            continue;
+          }
+          let depth = 0;
+          let k = nameIdx;
+          while (k > headerStart) {
+            if (tokens[k].kind === 'punct' && tokens[k].text === ')') depth++;
+            else if (tokens[k].kind === 'punct' && tokens[k].text === '(') {
+              depth--;
+              if (depth === 0) break;
+            }
+            k--;
+          }
+          if (depth === 0 && k > headerStart && tokens[k - 1]?.kind === 'ident' &&
+              (tokens[k - 1].text === '__attribute__' || tokens[k - 1].text === '__attribute' || tokens[k - 1].text === '__declspec')) {
+            nameIdx = k - 2;
+          } else {
+            break;
+          }
+        }
+        if (nameIdx > headerStart + 1 && tokens[nameIdx]?.kind === 'ident' && !C_KEYWORDS.has(tokens[nameIdx].text) && !C_TAG_KEYWORDS.has(tokens[nameIdx - 1]?.text)) {
+          typeKeywords.add(tokens[nameIdx].text);
+        } else if (nameIdx > headerStart && tokens[nameIdx]?.kind === 'punct' && tokens[nameIdx].text === ')') {
+          // Handle function-pointer typedefs such as `typedef void (*handler)(int) __attribute__((packed));`.
+          // Walk past trailing parameter-list `(...)` groups to the declarator `(* name)` group.
+          let k = nameIdx;
+          while (k > headerStart && tokens[k]?.kind === 'punct' && tokens[k].text === ')') {
+            let depth = 0;
+            let openIdx = k;
+            while (openIdx > headerStart) {
+              if (tokens[openIdx].kind === 'punct' && tokens[openIdx].text === ')') depth++;
+              else if (tokens[openIdx].kind === 'punct' && tokens[openIdx].text === '(') {
+                depth--;
+                if (depth === 0) break;
+              }
+              openIdx--;
+            }
+            if (depth !== 0) break;
+            // Check if this parenthesized group contains `(* <ident>)` (or `(* const <ident>)`).
+            let inner = openIdx + 1;
+            let sawStar = false;
+            while (inner < k && ((tokens[inner].kind === 'punct' && tokens[inner].text === '*') ||
+                                 (tokens[inner].kind === 'ident' && C_QUALIFIERS.has(tokens[inner].text)))) {
+              if (tokens[inner].text === '*') sawStar = true;
+              inner++;
+            }
+            if (sawStar && inner === k - 1 && tokens[inner]?.kind === 'ident' && !C_KEYWORDS.has(tokens[inner].text)) {
+              typeKeywords.add(tokens[inner].text);
+              break;
+            }
+            k = openIdx - 1;
+          }
+        }
       } else {
         // File-scope object declaration, e.g. `extern unsigned char unk_1000[];`.
         let j = headerStart;
@@ -509,6 +1037,7 @@ export function analyzeDecompiledC(text, { runClang = false, clangBin = 'clang' 
   }
 
   const unknownArgCalls = (src.match(/\/\*\s*arguments unknown\s*\*\//g) || []).length;
+  const semantic = extractSemanticBodyMetrics(src);
   return {
     bytes: Buffer.byteLength(src, 'utf8'),
     lines: src ? src.split('\n').length : 0,
@@ -518,6 +1047,7 @@ export function analyzeDecompiledC(text, { runClang = false, clangBin = 'clang' 
     unknownArgCalls,
     undeclaredCount: undeclared.size,
     undeclaredNames: [...undeclared].sort(),
+    ...semantic,
     clangSyntaxOk,
     clangError,
   };
@@ -909,6 +1439,12 @@ function createAccumulator() {
     totalCasts: 0,
     totalBytes: 0,
     totalLines: 0,
+    totalUniqueStatements: 0,
+    totalUniqueConditions: 0,
+    totalUniqueStatementBytes: 0,
+    totalUniqueCalls: 0,
+    totalUniqueMemStores: 0,
+    totalUniqueReturns: 0,
     statusCounts: {},
     errorKinds: {},
   };
@@ -950,6 +1486,12 @@ function finalizeAccumulator(acc, runClang) {
     totalCasts: acc.totalCasts,
     totalBytes: acc.totalBytes,
     totalLines: acc.totalLines,
+    totalUniqueStatements: acc.totalUniqueStatements,
+    totalUniqueConditions: acc.totalUniqueConditions,
+    totalUniqueStatementBytes: acc.totalUniqueStatementBytes,
+    totalUniqueCalls: acc.totalUniqueCalls,
+    totalUniqueMemStores: acc.totalUniqueMemStores,
+    totalUniqueReturns: acc.totalUniqueReturns,
     statusCounts: acc.statusCounts,
     errorKinds: sortErrorKinds(acc.errorKinds),
   };
@@ -1056,6 +1598,7 @@ export async function measureCorpus({
   const stratumAccs = new Map();
   const clangJobs = [];
   const functionMetrics = {};
+  const functionDiagnostics = {};
   const abiCounts = {};
   const functionEvidence = includeFunctionEvidence ? new Map() : null;
   const functionOutputs = functionOutputPath ? Object.create(null) : null;
@@ -1077,6 +1620,8 @@ export async function measureCorpus({
     }
     if (functionOutputs && rec.status === 0) functionOutputs[String(idx)] = rec.text;
     const statusKey = String(rec.status);
+    const diagnostic = { status: rec.status, tier: rec.tier ?? null, bytes: 0, lines: 0, gotos: 0, casts: 0, uniqueStatements: 0, uniqueConditions: 0, uniqueStatementBytes: 0, uniqueCalls: 0, uniqueMemStores: 0, uniqueReturns: 0, clang: null, sha256: null };
+    functionDiagnostics[String(idx)] = diagnostic;
     overallAcc.total++;
     sAcc.total++;
     overallAcc.statusCounts[statusKey] = (overallAcc.statusCounts[statusKey] || 0) + 1;
@@ -1092,12 +1637,37 @@ export async function measureCorpus({
       }
       const m = analyzeDecompiledC(text, { runClang: false });
       functionMetrics[String(idx)] = [m.undeclaredCount, m.emptyBlocks];
+      Object.assign(diagnostic, {
+        bytes: m.bytes,
+        lines: m.lines,
+        gotos: m.gotoCount,
+        casts: m.castCount,
+        bodyFound: m.bodyFound,
+        statementIds: m.statementIds,
+        conditionIds: m.conditionIds,
+        helperIds: m.helperIds,
+        helperBlocksValid: m.helperBlocksValid,
+        controlProofId: m.controlProofId,
+        uniqueStatements: m.uniqueStatements,
+        uniqueConditions: m.uniqueConditions,
+        uniqueStatementBytes: m.uniqueStatementBytes,
+        uniqueCalls: m.uniqueCalls,
+        uniqueMemStores: m.uniqueMemStores,
+        uniqueReturns: m.uniqueReturns,
+        sha256: crypto.createHash('sha256').update(text).digest('hex'),
+      });
       overallAcc.undeclaredNames += m.undeclaredCount;
       overallAcc.emptyBlocks += m.emptyBlocks;
       overallAcc.totalGotos += m.gotoCount;
       overallAcc.totalCasts += m.castCount;
       overallAcc.totalBytes += m.bytes;
       overallAcc.totalLines += m.lines;
+      overallAcc.totalUniqueStatements += m.uniqueStatements;
+      overallAcc.totalUniqueConditions += m.uniqueConditions;
+      overallAcc.totalUniqueStatementBytes += m.uniqueStatementBytes;
+      overallAcc.totalUniqueCalls += m.uniqueCalls;
+      overallAcc.totalUniqueMemStores += m.uniqueMemStores;
+      overallAcc.totalUniqueReturns += m.uniqueReturns;
 
       sAcc.undeclaredNames += m.undeclaredCount;
       sAcc.emptyBlocks += m.emptyBlocks;
@@ -1105,9 +1675,15 @@ export async function measureCorpus({
       sAcc.totalCasts += m.castCount;
       sAcc.totalBytes += m.bytes;
       sAcc.totalLines += m.lines;
+      sAcc.totalUniqueStatements += m.uniqueStatements;
+      sAcc.totalUniqueConditions += m.uniqueConditions;
+      sAcc.totalUniqueStatementBytes += m.uniqueStatementBytes;
+      sAcc.totalUniqueCalls += m.uniqueCalls;
+      sAcc.totalUniqueMemStores += m.uniqueMemStores;
+      sAcc.totalUniqueReturns += m.uniqueReturns;
 
       if (runClang) {
-        clangJobs.push({ idx, stratum, text });
+        clangJobs.push({ idx, stratum, text, diagnostic });
       }
     }
   }
@@ -1127,6 +1703,7 @@ export async function measureCorpus({
         const job = clangJobs[jobIdx];
         const res = await clangEval(job.text);
         if(functionEvidence)functionEvidence.get(job.idx).clang={ok:res.ok,errorKind:res.ok?null:(res.errorKind||'other_error')};
+        job.diagnostic.clang = res.ok ? 'pass' : (res.errorKind || 'other_error');
         const sAcc = stratumAccs.get(job.stratum);
         overallAcc.clangCheckedCount++;
         sAcc.clangCheckedCount++;
@@ -1170,6 +1747,7 @@ export async function measureCorpus({
     overall,
     byStratum,
     functionMetrics,
+    functionDiagnostics,
     ...(functionEvidence ? {functionEvidence:[...functionEvidence.values()]} : {}),
     errorKinds: overall.errorKinds,
   };
@@ -1202,6 +1780,259 @@ function computePairedQuality(curFnMetrics, baseFnMetrics) {
     baseUndeclared,
     curEmptyBlocks,
     baseEmptyBlocks,
+  };
+}
+
+const SEMANTIC_INVARIANT_KEYS = [
+  'uniqueStatements',
+  'uniqueConditions',
+  'uniqueStatementBytes',
+  'uniqueCalls',
+  'uniqueMemStores',
+  'uniqueReturns',
+];
+
+function hasSemanticDiagnostic(diag) {
+  return Boolean(diag)
+    && typeof diag === 'object'
+    && typeof diag.sha256 === 'string' && /^[0-9a-f]{64}$/.test(diag.sha256)
+    && diag.bodyFound === true
+    && diag.helperBlocksValid === true
+    && Array.isArray(diag.helperIds)
+    && diag.helperIds.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))
+    && (diag.controlProofId === null || (typeof diag.controlProofId === 'string' && /^[0-9a-f]{64}$/.test(diag.controlProofId)))
+    && SEMANTIC_INVARIANT_KEYS.every((k) => Number.isInteger(diag[k]) && diag[k] >= 0)
+    && Array.isArray(diag.statementIds)
+    && diag.statementIds.length === diag.uniqueStatements
+    && diag.statementIds.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))
+    && new Set(diag.statementIds).size === diag.statementIds.length
+    && Array.isArray(diag.conditionIds)
+    && diag.conditionIds.length === diag.uniqueConditions
+    && diag.conditionIds.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))
+    && new Set(diag.conditionIds).size === diag.conditionIds.length;
+}
+
+const REFERENCE_CFG_STRUCTURER_PATH = fileURLToPath(new URL('./reference-cfg-structurer.cpp', import.meta.url));
+let cachedReferenceSourceSha256 = null;
+export function getReferenceCfgStructurerSha256() {
+  if (cachedReferenceSourceSha256 !== null) return cachedReferenceSourceSha256;
+  if (!fs.existsSync(REFERENCE_CFG_STRUCTURER_PATH)) return null;
+  cachedReferenceSourceSha256 = crypto.createHash('sha256').update(fs.readFileSync(REFERENCE_CFG_STRUCTURER_PATH)).digest('hex');
+  return cachedReferenceSourceSha256;
+}
+
+function isValidSourceCfgAudit(audit, reference, current, baseline, expectedReferenceSourceSha256 = getReferenceCfgStructurerSha256()) {
+  if (!audit || typeof audit !== 'object') return false;
+  if (!reference || typeof reference !== 'object') return false;
+  if (audit.schema !== 'hex-source-cfg-audit-v1') return false;
+  if (reference.schema !== 'hex-source-cfg-reference-v1') return false;
+  if (typeof audit.head !== 'string' || !audit.head || audit.head !== current?.commitSha) return false;
+  if (typeof audit.base !== 'string' || !audit.base || audit.base !== baseline?.commitSha) return false;
+  if (typeof audit.referenceCommitSha !== 'string' || !audit.referenceCommitSha ||
+      audit.referenceCommitSha !== baseline?.commitSha) return false;
+  if (reference.commitSha !== current?.commitSha || reference.referenceCommitSha !== baseline?.commitSha) return false;
+  if (typeof audit.corpusSha256 !== 'string' || !audit.corpusSha256 ||
+      audit.corpusSha256 !== current?.corpusSha256 || audit.corpusSha256 !== baseline?.corpusSha256 ||
+      reference.corpusSha256 !== audit.corpusSha256) return false;
+  if (typeof audit.referenceSourceSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(audit.referenceSourceSha256)) return false;
+  if (reference.referenceSourceSha256 !== audit.referenceSourceSha256) return false;
+  // Guard (PR #10024 HeyDeer PRRT_kwDOTzQT387DctQ_, regression
+  // tests/validation/wo1-q-corpus-and-measure.test.mjs): fail closed when the
+  // local reference-cfg-structurer.cpp SHA-256 is unavailable instead of
+  // skipping provenance verification.
+  if (typeof expectedReferenceSourceSha256 !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(expectedReferenceSourceSha256) ||
+      audit.referenceSourceSha256 !== expectedReferenceSourceSha256) return false;
+  if (!audit.functions || typeof audit.functions !== 'object') return false;
+  if (!reference.functions || typeof reference.functions !== 'object') return false;
+  return true;
+}
+
+// Fail-closed content and control-flow check for totalBytes >= 15% reductions.
+// Changed bodies require a matching supported ordered control proof or an
+// independently verified pre-structuring CFG bisimulation audit built from
+// baseline's exact commit and bound to exact commit, corpus, and per-function
+// SHA-256 identities. EVERY baseline status===0 function must additionally
+// preserve 100% of its unique statements, unique statement bytes, unique calls,
+// unique memory stores, and unique returns.
+export function verifyTotalBytesDeduplication(current, baseline, {
+  sourceCfgAudit = null,
+  sourceCfgReference = null,
+  sourceCfgAuditRawSha256 = null,
+  expectedReferenceSourceSha256 = getReferenceCfgStructurerSha256(),
+} = {}) {
+  const curDiags = current?.functionDiagnostics;
+  const baseDiags = baseline?.functionDiagnostics;
+  const curOverall = current?.overall;
+  const baseOverall = baseline?.overall;
+  if (!curDiags || !baseDiags || typeof curDiags !== 'object' || typeof baseDiags !== 'object') {
+    return { verified: false, reason: 'missing per-function diagnostics' };
+  }
+  if ((curOverall?.emptyOutputCount ?? 0) > 0) {
+    return { verified: false, reason: 'non-zero emptyOutputCount' };
+  }
+  const baseSuccessIds = Object.keys(baseDiags).filter((id) => baseDiags[id]?.status === 0);
+  if (baseSuccessIds.length === 0) {
+    return { verified: false, reason: 'no baseline succeeded functions' };
+  }
+  if (Number.isInteger(baseOverall?.successCount) && baseSuccessIds.length !== baseOverall.successCount) {
+    return {
+      verified: false,
+      reason: `functionDiagnostics succeeded count (${baseSuccessIds.length}) does not match baseline.overall.successCount (${baseOverall.successCount})`,
+    };
+  }
+  const auditValid = isValidSourceCfgAudit(sourceCfgAudit, sourceCfgReference, current, baseline, expectedReferenceSourceSha256);
+  let pairedCount = 0;
+  let shrinkingFunctions = 0;
+  let sourceCfgProvedCount = 0;
+  let baseUniqueStmts = 0;
+  let curUniqueStmts = 0;
+  let baseUniqueConds = 0;
+  let curUniqueConds = 0;
+  let curCoveredConds = 0;
+  let baseUniqueBytes = 0;
+  let curUniqueBytes = 0;
+  let baseUniqueCalls = 0;
+  let curUniqueCalls = 0;
+  let baseUniqueMemStores = 0;
+  let curUniqueMemStores = 0;
+  let baseUniqueReturns = 0;
+  let curUniqueReturns = 0;
+  const droppedFunctions = [];
+
+  for (const id of baseSuccessIds) {
+    const b = baseDiags[id];
+    const c = curDiags[id];
+    if (!c || c.status !== 0) {
+      return { verified: false, reason: `baseline succeeded function ${id} did not succeed in current` };
+    }
+    if (!hasSemanticDiagnostic(b) || !hasSemanticDiagnostic(c)) {
+      return { verified: false, reason: `missing semantic invariants for function ${id}` };
+    }
+    pairedCount++;
+    if (typeof c.bytes === 'number' && typeof b.bytes === 'number' && c.bytes < b.bytes) {
+      shrinkingFunctions++;
+    }
+    baseUniqueStmts += b.uniqueStatements;
+    curUniqueStmts += c.uniqueStatements;
+    baseUniqueConds += b.uniqueConditions;
+    curUniqueConds += c.uniqueConditions;
+    const auditEntry = auditValid && Object.hasOwn(sourceCfgAudit.functions, id)
+      ? sourceCfgAudit.functions[id]
+      : null;
+    const refEntry = auditEntry && Object.hasOwn(sourceCfgReference.functions, id)
+      ? sourceCfgReference.functions[id]
+      : null;
+    // PR #10024 / HeyDeer PRRT_kwDOTzQT387DaS22 / Kilo PRRT_kwDOTzQT387DaYHg /
+    // HeyDeer PRRT_kwDOTzQT387DctRB: the pre-structuring CFG reference is built
+    // from baseline.commitSha (HEAD-independent), every per-function entry must
+    // pass clang syntax validation (clang.ok === true), and referenceSha256 is
+    // bound to the recomputed SHA-256 of sourceCfgReference.functions[id].text.
+    const refTextSha256 = (refEntry && refEntry.status === 0 && refEntry.clang?.ok === true && typeof refEntry.text === 'string')
+      ? crypto.createHash('sha256').update(refEntry.text).digest('hex')
+      : null;
+    const provenBySourceCfg = Boolean(
+      auditEntry
+      && Array.isArray(auditEntry.current)
+      && auditEntry.current[0] === 'proved'
+      && typeof auditEntry.currentSha256 === 'string' && auditEntry.currentSha256 === c.sha256
+      && typeof auditEntry.baselineSha256 === 'string' && auditEntry.baselineSha256 === b.sha256
+      && refTextSha256 !== null
+      && refEntry.sha256 === refTextSha256
+      && typeof auditEntry.referenceSha256 === 'string' && auditEntry.referenceSha256 === refTextSha256
+    );
+    if (provenBySourceCfg) sourceCfgProvedCount++;
+    const provenControl = (b.controlProofId !== null && b.controlProofId === c.controlProofId) || provenBySourceCfg;
+    curCoveredConds += provenControl ? Math.max(b.uniqueConditions, c.uniqueConditions) : c.uniqueConditions;
+    baseUniqueBytes += b.uniqueStatementBytes;
+    curUniqueBytes += c.uniqueStatementBytes;
+    baseUniqueCalls += b.uniqueCalls;
+    curUniqueCalls += c.uniqueCalls;
+    baseUniqueMemStores += b.uniqueMemStores;
+    curUniqueMemStores += c.uniqueMemStores;
+    baseUniqueReturns += b.uniqueReturns;
+    curUniqueReturns += c.uniqueReturns;
+
+    const deficits = {};
+    // Inclusion of statement/condition sets alone cannot preserve else,
+    // loop, goto, break, ordering, or multiplicity. A changed body must have
+    // an independently matching ordered terminal proof or verified source-CFG
+    // bisimulation proof, or fail closed.
+    if (b.sha256 !== c.sha256 && !provenControl) {
+      deficits.controlFlow = { baseline: b.controlProofId, current: c.controlProofId };
+    }
+    // Hash the complete guarded helper, including directives and body. No
+    // removed/replaced helper may authorize the large-byte-drop exception.
+    if (JSON.stringify(b.helperIds) !== JSON.stringify(c.helperIds)) {
+      deficits.helperIds = { baseline: b.helperIds, current: c.helperIds };
+    }
+    const currentStatements = new Set(c.statementIds);
+    const missing = b.statementIds.filter(stmt => !currentStatements.has(stmt));
+    if (missing.length) deficits.statementIds = { missingCount: missing.length, missingSample: missing.slice(0, 10) };
+    const currentConditions = new Set(c.conditionIds);
+    const missingConditions = b.conditionIds.filter(cond => !currentConditions.has(cond));
+    if (!provenControl && missingConditions.length) {
+      deficits.conditionIds = { missingCount: missingConditions.length, missingSample: missingConditions.slice(0, 10) };
+    }
+    for (const k of SEMANTIC_INVARIANT_KEYS) {
+      if (k === 'uniqueConditions' && provenControl) continue;
+      if (c[k] < b[k]) deficits[k] = { baseline: b[k], current: c[k], delta: c[k] - b[k] };
+    }
+    if (Object.keys(deficits).length > 0) {
+      droppedFunctions.push({ idx: id, deficits });
+    }
+  }
+
+  const auditDigest = auditValid && sourceCfgProvedCount > 0
+    ? {
+        sourceCfgAuditSha256: (typeof sourceCfgAuditRawSha256 === 'string' && /^[0-9a-f]{64}$/.test(sourceCfgAuditRawSha256))
+          ? sourceCfgAuditRawSha256
+          : crypto.createHash('sha256').update(JSON.stringify(sourceCfgAudit)).digest('hex'),
+        referenceSourceSha256: sourceCfgAudit.referenceSourceSha256,
+      }
+    : {};
+
+  if (droppedFunctions.length > 0) {
+    return {
+      verified: false,
+      reason: `${droppedFunctions.length} function(s) lack verified semantic body/control-flow preservation`,
+      pairedCount,
+      shrinkingFunctions,
+      sourceCfgProvedCount,
+      ...auditDigest,
+      droppedCount: droppedFunctions.length,
+      droppedSample: droppedFunctions.slice(0, 10),
+    };
+  }
+  if (
+    curUniqueBytes < baseUniqueBytes
+    || curUniqueStmts < baseUniqueStmts
+    || curCoveredConds < baseUniqueConds
+    || curUniqueCalls < baseUniqueCalls
+    || curUniqueMemStores < baseUniqueMemStores
+    || curUniqueReturns < baseUniqueReturns
+  ) {
+    return {
+      verified: false,
+      reason: 'aggregate unique semantic body metrics decreased',
+      pairedCount,
+      shrinkingFunctions,
+      sourceCfgProvedCount,
+      ...auditDigest,
+    };
+  }
+  return {
+    verified: true,
+    pairedCount,
+    shrinkingFunctions,
+    sourceCfgProvedCount,
+    ...auditDigest,
+    uniqueStatementBytesDelta: curUniqueBytes - baseUniqueBytes,
+    uniqueStatementsDelta: curUniqueStmts - baseUniqueStmts,
+    uniqueConditionsDelta: curUniqueConds - baseUniqueConds,
+    uniqueCallsDelta: curUniqueCalls - baseUniqueCalls,
+    uniqueMemStoresDelta: curUniqueMemStores - baseUniqueMemStores,
+    uniqueReturnsDelta: curUniqueReturns - baseUniqueReturns,
   };
 }
 
@@ -1277,7 +2108,12 @@ export function compareFunctionEvidence(current, baseline, required = false) {
   return { regressions, changes };
 }
 
-export function compareCorpusReports(current, baseline, { requireFunctionEvidence = false } = {}) {
+export function compareCorpusReports(current, baseline, {
+  requireFunctionEvidence = false,
+  sourceCfgAudit = null,
+  sourceCfgReference = null,
+  sourceCfgAuditRawSha256 = null,
+} = {}) {
   const cur = current?.overall;
   const base = baseline?.overall;
   if (!cur || !base) {
@@ -1358,20 +2194,26 @@ export function compareCorpusReports(current, baseline, { requireFunctionEvidenc
     });
   }
 
-  // 3. Total output bytes drop guard (>= 15% drop fails closed)
+  // 3. Total output bytes drop guard (>= 15% drop fails closed unless changed
+  //    bodies have matching ordered control proofs and all semantic invariants).
   let totalBytesDelta = null;
+  let totalBytesDeduplication = null;
   if (typeof cur.totalBytes === 'number' && typeof base.totalBytes === 'number') {
     totalBytesDelta = cur.totalBytes - base.totalBytes;
     if (base.totalBytes > 0) {
       const dropRatio = (base.totalBytes - cur.totalBytes) / base.totalBytes;
       if (dropRatio >= MAX_TOTAL_BYTES_DROP_RATIO - eps) {
-        regressions.push({
-          metric: 'totalBytes',
-          baseline: base.totalBytes,
-          current: cur.totalBytes,
-          delta: totalBytesDelta,
-          dropRatio: Number(dropRatio.toFixed(6)),
-        });
+        totalBytesDeduplication = verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudit, sourceCfgReference, sourceCfgAuditRawSha256 });
+        if (!totalBytesDeduplication.verified) {
+          regressions.push({
+            metric: 'totalBytes',
+            baseline: base.totalBytes,
+            current: cur.totalBytes,
+            delta: totalBytesDelta,
+            dropRatio: Number(dropRatio.toFixed(6)),
+            semanticVerification: totalBytesDeduplication,
+          });
+        }
       }
     }
   }
@@ -1538,6 +2380,7 @@ export function compareCorpusReports(current, baseline, { requireFunctionEvidenc
   return {
     ok: regressions.length === 0,
     qualityMode,
+    ...(totalBytesDeduplication ? { totalBytesDeduplication } : {}),
     functionChanges: functionComparison.changes,
     regressions,
     deltas: {
@@ -1551,6 +2394,27 @@ export function compareCorpusReports(current, baseline, { requireFunctionEvidenc
       totalBytes: totalBytesDelta,
     },
   };
+}
+
+// Diagnostic only: never changes the fail-closed quality thresholds or verdict.
+export function compareFunctionDiagnostics(current, baseline) {
+  const cur = current.functionDiagnostics;
+  const base = baseline.functionDiagnostics;
+  if (!cur || !base) return null;
+  const ids = new Set([...Object.keys(cur), ...Object.keys(base)]);
+  const changed = [];
+  for (const idx of ids) {
+    const before = base[idx] ?? null;
+    const after = cur[idx] ?? null;
+    if (JSON.stringify(before) === JSON.stringify(after)) continue;
+    changed.push({ idx, before, after, byteDelta: (after?.bytes ?? 0) - (before?.bytes ?? 0) });
+  }
+  return changed.sort((a, b) => a.byteDelta - b.byteDelta || Number(a.idx) - Number(b.idx));
+}
+
+export function summarizeFunctionDeltasForLog(deltas, limit = 20) {
+  if (!Array.isArray(deltas)) return [];
+  return deltas.slice(0, limit).map(({ idx, byteDelta }) => ({ idx, byteDelta }));
 }
 
 function writeJsonAtomic(filePath, obj) {
@@ -1576,6 +2440,9 @@ export function parseCliArgs(argv) {
     corpusPath: null,
     nativeBin: null,
     outPath: null,
+    recomparePath: null,
+    sourceCfgAuditPath: null,
+    sourceCfgReferencePath: null,
     compareSpecified: false,
     comparePath: null,
     noClang: false,
@@ -1619,6 +2486,9 @@ export function parseCliArgs(argv) {
     else if (a === '--corpus') opts.corpusPath = path.resolve(argv[++i]);
     else if (a === '--native-bin') opts.nativeBin = path.resolve(argv[++i]);
     else if (a === '--out') opts.outPath = path.resolve(argv[++i]);
+    else if (a === '--recompare') opts.recomparePath = path.resolve(argv[++i]);
+    else if (a === '--source-cfg-audit') opts.sourceCfgAuditPath = path.resolve(argv[++i]);
+    else if (a === '--source-cfg-reference') opts.sourceCfgReferencePath = path.resolve(argv[++i]);
     else if (a === '--compare') {
       opts.compareSpecified = true;
       const next = argv[++i];
@@ -1644,7 +2514,53 @@ export function selectQualityClang(env = process.env, explicit = undefined) {
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const opts = parseCliArgs(process.argv.slice(2));
-  if (opts.corpusPath) {
+  if (opts.recomparePath) {
+    if (!opts.compareSpecified || !opts.comparePath || !fs.existsSync(opts.comparePath)) {
+      console.error(`G-RECOMPILE fail-closed: baseline file not found for --compare: ${opts.comparePath || '(missing path)'}`);
+      process.exit(1);
+    }
+    if (!fs.existsSync(opts.recomparePath)) {
+      console.error(`G-RECOMPILE fail-closed: report file not found for --recompare: ${opts.recomparePath}`);
+      process.exit(1);
+    }
+    const report = JSON.parse(fs.readFileSync(opts.recomparePath, 'utf8'));
+    const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
+    let sourceCfgAudit = null;
+    let sourceCfgReference = null;
+    let sourceCfgAuditRawSha256 = null;
+    if (opts.sourceCfgAuditPath) {
+      if (!fs.existsSync(opts.sourceCfgAuditPath)) {
+        console.error(`G-RECOMPILE fail-closed: source-cfg audit not found: ${opts.sourceCfgAuditPath}`);
+        process.exit(1);
+      }
+      const auditBuf = fs.readFileSync(opts.sourceCfgAuditPath);
+      sourceCfgAuditRawSha256 = crypto.createHash('sha256').update(auditBuf).digest('hex');
+      sourceCfgAudit = JSON.parse(auditBuf.toString('utf8'));
+    }
+    if (opts.sourceCfgReferencePath) {
+      if (!fs.existsSync(opts.sourceCfgReferencePath)) {
+        console.error(`G-RECOMPILE fail-closed: source-cfg reference not found: ${opts.sourceCfgReferencePath}`);
+        process.exit(1);
+      }
+      sourceCfgReference = JSON.parse(fs.readFileSync(opts.sourceCfgReferencePath, 'utf8'));
+    }
+    const cmp = compareCorpusReports(report, baseline, {
+      requireFunctionEvidence: opts.includeFunctionEvidence,
+      sourceCfgAudit,
+      sourceCfgReference,
+      sourceCfgAuditRawSha256,
+    });
+    report.comparison = cmp;
+    if (opts.outPath) {
+      writeJsonAtomic(opts.outPath, report);
+    }
+    const { functionDiagnostics: _details, functionDeltas: _deltas, ...summary } = report;
+    console.log(JSON.stringify(summary, null, 2));
+    if (!cmp.ok) {
+      console.error('G-RECOMPILE regression detected:', JSON.stringify(cmp.regressions));
+      process.exit(1);
+    }
+  } else if (opts.corpusPath) {
     if (opts.compareSpecified) {
       if (!opts.comparePath || !fs.existsSync(opts.comparePath)) {
         console.error(`G-RECOMPILE fail-closed: baseline file not found for --compare: ${opts.comparePath || '(missing path)'}`);
@@ -1673,18 +2589,43 @@ if (isMain) {
     }
     if (opts.compareSpecified) {
       const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
-      const cmp = compareCorpusReports(report, baseline, { requireFunctionEvidence: opts.includeFunctionEvidence });
+      let sourceCfgAudit = null;
+      let sourceCfgReference = null;
+      let sourceCfgAuditRawSha256 = null;
+      if (opts.sourceCfgAuditPath) {
+        const auditBuf = fs.readFileSync(opts.sourceCfgAuditPath);
+        sourceCfgAuditRawSha256 = crypto.createHash('sha256').update(auditBuf).digest('hex');
+        sourceCfgAudit = JSON.parse(auditBuf.toString('utf8'));
+      }
+      if (opts.sourceCfgReferencePath) {
+        if (!fs.existsSync(opts.sourceCfgReferencePath)) {
+          console.error(`G-RECOMPILE fail-closed: source-cfg reference not found: ${opts.sourceCfgReferencePath}`);
+          process.exit(1);
+        }
+        sourceCfgReference = JSON.parse(fs.readFileSync(opts.sourceCfgReferencePath, 'utf8'));
+      }
+      const cmp = compareCorpusReports(report, baseline, {
+        requireFunctionEvidence: opts.includeFunctionEvidence,
+        sourceCfgAudit,
+        sourceCfgReference,
+        sourceCfgAuditRawSha256,
+      });
       report.comparison = cmp;
+      report.functionDeltas = compareFunctionDiagnostics(report, baseline);
+      console.log('Per-function byte deltas (diagnostic only):',
+        JSON.stringify(summarizeFunctionDeltasForLog(report.functionDeltas, 20)));
       if (opts.outPath) {
         writeJsonAtomic(opts.outPath, report);
       }
-      console.log(JSON.stringify(report, null, 2));
+      const { functionDiagnostics: _details, functionDeltas: _deltas, ...summary } = report;
+      console.log(JSON.stringify(summary, null, 2));
       if (!cmp.ok) {
         console.error('G-RECOMPILE regression detected:', JSON.stringify(cmp.regressions));
         process.exit(1);
       }
     } else {
-      console.log(JSON.stringify(report, null, 2));
+      const { functionDiagnostics: _details, functionDeltas: _deltas, ...summary } = report;
+      console.log(JSON.stringify(summary, null, 2));
     }
   } else {
     const res = measureGoldenManifest({ runClang: opts.runClang, clangBin: opts.clangBin });

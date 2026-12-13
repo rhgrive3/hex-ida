@@ -205,8 +205,8 @@ int main() {
 
     // FMOV v0.d[1], x5 + FMOV x0, v0.d[1] + RET
     const uint32_t w_fmov[] = {kLdrQ0_X0, 0x9EAF00A0u, 0x9EAE0000u, kRet};
-    // The upper lane is proven to hold x5 (a6), so no lane helper is needed.
-    decompile_check(w_fmov, "wave5_fmov_d1", true, "return (uint64_t)(uint64_t)a6;");
+    // The upper lane is proven to hold x5 (a6), so no lane helper or redundant cast is needed.
+    decompile_check(w_fmov, "wave5_fmov_d1", true, "return a6;");
     // FMOV x0, v0.d[1] of a loaded Q value has no scalar origin: read the lane.
     const uint32_t w_fmov_load[] = {kLdrQ0_X0, 0x9EAE0000u, kRet};
     decompile_check(w_fmov_load, "wave5_fmov_d1_loaded", true, "__hex_a64_neon_lane_get");

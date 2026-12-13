@@ -42,13 +42,21 @@ struct CPrintResult {
   // Conflicting direct-call evidence cannot safely use a generic cast target
   // declaration (e.g. an FP result would be read from the GP bank).
   bool declaration_conflict = false;
+  // Diagnostic: variable type lookups used the per-function hash index
+  // (O(1) per lookup) instead of a linear scan of the declarations.
+  bool decl_index_ready = false;
 };
 
 // Prints a complete CFuncAst (header + aggregated top declarations + 2-space indented body)
 // and directly generates HexLineMapEntry[] from AST source_addr without post-hoc line counting.
+// `work_arena`, when given and distinct from `arena`, holds transient lookup
+// tables (the declaration index) so they never consume the output budget.
+// Everything allocated there is released before returning; the result never
+// points into it.
 CPrintResult print_c_function(hex::Arena& arena,
                               const CFuncAst& func,
-                              const CPrinterOptions& opts = {});
+                              const CPrinterOptions& opts = {},
+                              hex::Arena* work_arena = nullptr);
 
 // Prints a standalone CStmt (useful for unit tests and partial AST rendering).
 CPrintResult print_c_stmt(hex::Arena& arena,

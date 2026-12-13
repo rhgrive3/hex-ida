@@ -768,6 +768,78 @@ static void test_call_extern_chained_cast_and_global_local_filters() {
 }
 
 
+
+static void test_call_extern_uses_printed_statement_depth() {
+  for (const uint32_t depth : {47u, 48u, 63u, 80u}) {
+    static uint8_t buf[256 * 1024];
+    hex::Arena arena;
+    arena.init_fixed(buf, sizeof(buf));
+    CAstBuilder b(&arena);
+    constexpr uint64_t kCallAddr = 0x60010ULL;
+    constexpr uint32_t kCallBlock = 3u;
+    const CType fn_ty = b.make_func_ptr_type(CType::u(64u), nullptr, 0u);
+    CExpr* symbol = b.make_var("sub_6000", CType::u(64u), kCallAddr, kCallBlock);
+    CExpr* cast = b.make_cast(fn_ty, symbol, kCallAddr, kCallBlock);
+    cast->flags |= kCExprFlagKeepCast;
+    CExpr* call = b.make_indirect_call(cast, nullptr, 0u, CType::u(64u), kCallAddr, kCallBlock);
+    CStmt* stmt = b.make_expr_stmt(call, kCallAddr, kCallBlock);
+    CExpr* cond = b.make_const_int(1);
+    for (uint32_t j = 0u; j < depth; ++j) {
+      stmt = b.make_while(cond, b.make_block(&stmt, 1u));
+      assert(stmt);
+    }
+    CFuncAst fn{};
+    fn.name = "deep_call";
+    fn.ret_type = CType::void_t();
+    fn.body = b.make_block(&stmt, 1u, 0x60000ULL, 0u);
+    CPrinterOptions opts{};
+    opts.emit_function_header = true;
+    opts.emit_stdint_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.truncated);
+    const char* symbol_decl = "extern uint64_t sub_6000();";
+    const char* decl = std::strstr(pr.text, symbol_decl);
+    assert(decl && !std::strstr(decl + std::strlen(symbol_decl), symbol_decl));
+    assert(!contains(pr.text, "depth limit"));
+    const uint32_t source_line = find_line_no(pr.text, "sub_6000)(");
+    assert(source_line && linemap_has(pr.linemap, pr.linemap_count, source_line, kCallAddr, kCallBlock));
+    const uint32_t decl_line = find_line_no(pr.text, symbol_decl);
+    assert(decl_line && !linemap_has(pr.linemap, pr.linemap_count, decl_line, kCallAddr, kCallBlock));
+    opts.emit_function_header = false;
+    const auto snippet = print_c_function(arena, fn, opts);
+    assert(snippet.ok && contains(snippet.text, "sub_6000)(") && !contains(snippet.text, symbol_decl));
+  }
+}
+
+static void test_for_header_externs() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder b(&arena);
+  const CType fn_ty = b.make_func_ptr_type(CType::u(64u), nullptr, 0u);
+  const auto call = [&](const char* name) {
+    CExpr* symbol = b.make_var(hex::StringView(name), CType::u(64u));
+    CExpr* cast = b.make_cast(fn_ty, symbol);
+    cast->flags |= kCExprFlagKeepCast;
+    return b.make_indirect_call(cast, nullptr, 0u, CType::u(64u));
+  };
+  CStmt* loop = b.make_for(b.make_expr_stmt(call("sub_7000")),
+                          call("sub_7004"), call("sub_7008"),
+                          b.make_block(nullptr, 0u));
+  CFuncAst fn{};
+  fn.name = "for_header";
+  fn.ret_type = CType::void_t();
+  fn.body = b.make_block(&loop, 1u);
+  CPrinterOptions opts{};
+  opts.emit_function_header = true;
+  opts.emit_stdint_header = true;
+  const auto printed = print_c_function(arena, fn, opts);
+  assert(printed.ok && !printed.truncated);
+  assert(contains(printed.text, "extern uint64_t sub_7000();"));
+  assert(contains(printed.text, "extern uint64_t sub_7004();"));
+  assert(contains(printed.text, "extern uint64_t sub_7008();"));
+}
+
 // A direct callee is declared from its sites so it never gets C's implicit
 // `int` return; values are converted only where the conversion is exact.
 static void test_direct_call_extern_decls_and_x0_casts() {
@@ -2425,11 +2497,492 @@ static void test_deep_call_free_and_deep_call_expr_chains() {
   }
 }
 
+static void test_z3_proved_cast_collapse_and_bitcast_identity() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder b(&arena);
+  CPrinterOptions opts{};
+  opts.emit_stdint_header = true;
+  opts.elide_redundant_casts = true;
+  opts.minimal_parens = true;
+
+  const CType vp = CType::ptr_to(CType::void_t());
+  const CType u64p = CType::ptr_to(CType::u(64u));
+  const CType u32 = CType::u(32u);
+  const CType i32 = CType::i(32u);
+  const CType u64 = CType::u(64u);
+  const CType i64 = CType::i(64u);
+  const CType i8 = CType::i(8u);
+  const CType u16 = CType::u(16u);
+  const CType f32 = CType::f(32u);
+  const CType uptr = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+
+  CDecl params[5] = {
+      b.make_decl("p", vp, nullptr, {}, 0ULL, 0u, true),
+      b.make_decl("a_i32", i32, nullptr, {}, 0ULL, 0u, true),
+      b.make_decl("a_u32", u32, nullptr, {}, 0ULL, 0u, true),
+      b.make_decl("a_u64", u64, nullptr, {}, 0ULL, 0u, true),
+      b.make_decl("a_i8", i8, nullptr, {}, 0ULL, 0u, true),
+  };
+  CDecl locals[12] = {
+      b.make_decl("r_vp", vp),
+      b.make_decl("r_u64p", u64p),
+      b.make_decl("r_u64_a", u64),
+      b.make_decl("r_u64_b", u64),
+      b.make_decl("r_u64_neg1", u64),
+      b.make_decl("r_u64_neg2", u64),
+      b.make_decl("r_u64_neg3", u64),
+      b.make_decl("r_u32_ptr", u32),
+      b.make_decl("r_u64_bool", u64),
+      b.make_decl("r_bc", u32),
+      b.make_decl("r_u64_cmp", u64),
+      b.make_decl("r_u64_stale", u64),
+  };
+
+  auto keep = [](CExpr* c) -> CExpr* {
+    c->flags |= kCExprFlagKeepCast;
+    return c;
+  };
+
+  // Positive 1: (void*)(void*)((uint64_t)p + 8) -> (void*)((uint64_t)p + 8)
+  CExpr* p_add_8 = b.make_binary(
+      CBIN_ADD, keep(b.make_cast(u64, b.make_var("p", vp))),
+      b.make_const_int(8ULL, u64), u64);
+  CExpr* dup_vp = keep(b.make_cast(vp, keep(b.make_cast(vp, p_add_8))));
+
+  // Positive 2: (uint64_t*)(void*)((uint64_t)p + 8) -> (uint64_t*)((uint64_t)p + 8)
+  CExpr* ptr_void = keep(b.make_cast(u64p, keep(b.make_cast(vp, p_add_8))));
+
+  // Positive 3: (uint64_t)(void*)((uint64_t)p + 8) -> (uint64_t)p + 8
+  CExpr* u64_void_u64 = keep(b.make_cast(u64, keep(b.make_cast(vp, p_add_8))));
+
+  // Positive 4 (Rule 4b): (uint64_t)(uint32_t)a_u32 -> (uint64_t)a_u32
+  CExpr* u64_u32_u32 = keep(b.make_cast(u64, keep(b.make_cast(u32, b.make_var("a_u32", u32)))));
+
+  // Negative 1 (MUST KEEP mid cast): (uint64_t)(uint32_t)a_i32 (zero-ext vs sign-ext!)
+  CExpr* neg_zext_i32 = keep(b.make_cast(u64, keep(b.make_cast(u32, b.make_var("a_i32", i32)))));
+
+  // Negative 2 (MUST KEEP mid cast): (uint64_t)(uint32_t)a_u64 (truncation to 32 bits!)
+  CExpr* neg_trunc_u64 = keep(b.make_cast(u64, keep(b.make_cast(u32, b.make_var("a_u64", u64)))));
+
+  // Negative 3 (MUST KEEP mid cast): (uint64_t)(uint16_t)a_i8 (sign-ext to 16 then zero-ext!)
+  CExpr* neg_i8_u16 = keep(b.make_cast(u64, keep(b.make_cast(u16, b.make_var("a_i8", i8)))));
+
+  // Negative 4 (MUST KEEP uintptr_t): (uint32_t)(uintptr_t)p (-Werror=pointer-to-int-cast!)
+  CExpr* neg_ptr_u32 = keep(b.make_cast(u32, keep(b.make_cast(uptr, b.make_var("p", vp)))));
+
+  // Negative 5 (MUST KEEP bool): (uint64_t)(bool)a_u32 (normalizes nonzero->1!)
+  CExpr* neg_bool = keep(b.make_cast(u64, keep(b.make_cast(CType::bool_t(), b.make_var("a_u32", u32)))));
+
+  // Negative 6 (MUST KEEP cast): C11 `==` yields `int`, never `uint64_t`.
+  CExpr* neg_cmp_u64 = keep(b.make_cast(
+      u64, b.make_compare(CCMP_EQ, b.make_var("a_u64", u64), b.make_var("a_u64", u64))));
+
+  // Negative 7 (MUST KEEP mid cast): CEXPR_VAR annotated u32 but declared int32_t.
+  CExpr* neg_stale_annot = keep(b.make_cast(u64, keep(b.make_cast(u32, b.make_var("a_i32", u32)))));
+
+  // Positive 5: round-trip bitcast u32 -> float -> u32 collapses to a_u32.
+  CExpr* bc_rt = b.make_bit_cast(u32, b.make_bit_cast(f32, b.make_var("a_u32", u32), 0ULL, 0u), 0ULL, 0u);
+
+  // Positive 6 (Rule 4a): (uint64_t)(int64_t)(int32_t)a_u32 -> (uint64_t)(int32_t)a_u32.
+  CExpr* sext_chain = keep(b.make_cast(u64, b.make_cast(i64, b.make_cast(i32, b.make_var("a_u32", u32)))));
+
+  CStmt* stmts[13] = {
+      b.make_assign(b.make_var("r_vp", vp), dup_vp),
+      b.make_assign(b.make_var("r_u64p", u64p), ptr_void),
+      b.make_assign(b.make_var("r_u64_a", u64), u64_void_u64),
+      b.make_assign(b.make_var("r_u64_b", u64), u64_u32_u32),
+      b.make_assign(b.make_var("r_u64_neg1", u64), neg_zext_i32),
+      b.make_assign(b.make_var("r_u64_neg2", u64), neg_trunc_u64),
+      b.make_assign(b.make_var("r_u64_neg3", u64), neg_i8_u16),
+      b.make_assign(b.make_var("r_u32_ptr", u32), neg_ptr_u32),
+      b.make_assign(b.make_var("r_u64_bool", u64), neg_bool),
+      b.make_assign(b.make_var("r_bc", u32), bc_rt),
+      b.make_assign(b.make_var("r_u64_cmp", u64), neg_cmp_u64),
+      b.make_assign(b.make_var("r_u64_stale", u64), neg_stale_annot),
+      b.make_return(b.make_binary(
+          CBIN_ADD,
+          b.make_binary(CBIN_ADD,
+                        b.make_binary(CBIN_ADD, b.make_var("r_u64_neg1", u64), b.make_var("r_u64_neg2", u64), u64),
+                        b.make_binary(CBIN_ADD, b.make_var("r_u64_neg3", u64), b.make_var("r_u64_bool", u64), u64),
+                        u64),
+          b.make_binary(CBIN_ADD, sext_chain, b.make_var("r_bc", u32), u64),
+          u64)),
+  };
+
+  CFuncAst fn{};
+  fn.name = "test_cast_collapse_fn";
+  fn.ret_type = u64;
+  fn.params = params;
+  fn.param_count = 5u;
+  fn.locals = locals;
+  fn.local_count = 12u;
+  fn.body = b.make_block(stmts, 13u);
+
+  const CPrintResult pr = print_c_function(arena, fn, opts);
+  assert(pr.ok && !pr.truncated && !pr.declaration_conflict);
+  // Positives collapsed:
+  assert(!contains(pr.text, "(void*)(void*)"));
+  assert(!contains(pr.text, "(uint64_t*)(void*)"));
+  assert(!contains(pr.text, "(uint64_t)(void*)"));
+  assert(contains(pr.text, "r_vp = (void*)((uint64_t)p + 8);"));
+  assert(contains(pr.text, "r_u64p = (uint64_t*)((uint64_t)p + 8);"));
+  assert(contains(pr.text, "r_u64_a = (uint64_t)p + 8;"));
+  assert(contains(pr.text, "r_u64_b = (uint64_t)a_u32;"));
+  assert(contains(pr.text, "r_bc = a_u32;"));
+  assert(!contains(pr.text, "union {"));
+  assert(!contains(pr.text, "(uint64_t)(int64_t)(int32_t)"));
+  // Negatives strictly preserved:
+  assert(contains(pr.text, "r_u64_neg1 = (uint64_t)(uint32_t)a_i32;"));
+  assert(contains(pr.text, "r_u64_neg2 = (uint64_t)(uint32_t)a_u64;"));
+  assert(contains(pr.text, "r_u64_neg3 = (uint64_t)(uint16_t)a_i8;"));
+  assert(contains(pr.text, "r_u32_ptr = (uint32_t)(uintptr_t)p;"));
+  assert(contains(pr.text, "r_u64_bool = (uint64_t)(bool)a_u32;"));
+  assert(contains(pr.text, "r_u64_cmp = (uint64_t)(a_u64 == a_u64);"));
+  assert(contains(pr.text, "r_u64_stale = (uint64_t)(uint32_t)a_i32;"));
+  assert(check_c_syntax_gnu11(pr.text));
+
+  // Execute compiled C under both clang and gcc with boundary negative/high-bit inputs:
+  // a_i32 = -1 -> neg1 = 0xFFFFFFFFULL
+  // a_u64 = 0x100000005ULL -> neg2 = 5ULL
+  // a_i8 = -1 -> neg3 = 0xFFFFULL
+  // a_u32 = 0x80000005u -> bool = 1ULL, sext_chain = 0xFFFFFFFF80000005ULL, r_bc = 0x80000005ULL
+  std::string tu = pr.text;
+  tu += "\nint main(void) {\n"
+        "  uint64_t got = test_cast_collapse_fn((void*)0x1000, -1, 0x80000005u, 0x100000005ULL, (int8_t)-1);\n"
+        "  uint64_t exp = 0xFFFFFFFFULL + 5ULL + 0xFFFFULL + 1ULL + 0xFFFFFFFF80000005ULL + 0x80000005ULL;\n"
+        "  return got == exp ? 0 : 1;\n"
+        "}\n";
+  assert(compile_and_run_c_cc("clang", tu));
+  assert(compile_and_run_c_cc("gcc", tu));
+}
+
+static void test_heydeer_bitcast_from_budget_and_var_index() {
+  // 1. PR #10060 HeyDeer Finding #1: CEXPR_BIT_CAST `.from` implicit conversion preservation.
+  //    `v` declared uint32_t (= 1), AST node annotated float -> `.from = v` converts 1 -> 1.0f
+  //    (0x3f800000); identity, round-trip, and nested union collapse MUST preserve this.
+  {
+    static uint8_t ast_buf[256 * 1024];
+    static uint8_t pr_buf[256 * 1024];
+    hex::Arena ast_arena;
+    hex::Arena pr_arena;
+    ast_arena.init_fixed(ast_buf, sizeof(ast_buf));
+    pr_arena.init_fixed(pr_buf, sizeof(pr_buf));
+    CAstBuilder b(&ast_arena);
+
+    CDecl params[1]{};
+    params[0] = b.make_decl(hex::StringView("v", 1u), CType::u(32u));
+    CDecl locals[3]{};
+    locals[0] = b.make_decl(hex::StringView("r_id", 4u), CType::u(32u));
+    locals[1] = b.make_decl(hex::StringView("r_rt", 4u), CType::u(32u));
+    locals[2] = b.make_decl(hex::StringView("r_nest", 6u), CType::i(32u));
+
+    // Stale float-annotated reference to uint32_t param `v`:
+    CExpr* v_as_f = b.make_var(hex::StringView("v", 1u), CType::f(32u));
+    // Identity-looking bitcast: union { float from; uint32_t to; }{ .from = v }.to
+    CExpr* bc_id = b.make_bit_cast(CType::u(32u), v_as_f, 0ULL, 0u);
+    // Round-trip-looking bitcast: bit_cast<u32>(bit_cast<i32>(v_as_f))
+    CExpr* bc_inner = b.make_bit_cast(CType::i(32u), v_as_f, 0ULL, 0u);
+    CExpr* bc_rt = b.make_bit_cast(CType::u(32u), bc_inner, 0ULL, 0u);
+    // Nested union collapse target: bit_cast<i32>(bit_cast<u32>(v_as_f))
+    CExpr* bc_nest = b.make_bit_cast(CType::i(32u), bc_id, 0ULL, 0u);
+
+    CExpr* e_id = b.make_var(hex::StringView("r_id", 4u), CType::u(32u));
+    CExpr* e_rt = b.make_var(hex::StringView("r_rt", 4u), CType::u(32u));
+    CExpr* e_nest = b.make_var(hex::StringView("r_nest", 6u), CType::i(32u));
+
+    CStmt* stmts[4] = {
+        b.make_assign(e_id, bc_id, CASSIGN_EQ),
+        b.make_assign(e_rt, bc_rt, CASSIGN_EQ),
+        b.make_assign(e_nest, bc_nest, CASSIGN_EQ),
+        b.make_return(b.make_binary(
+            CBIN_ADD,
+            b.make_binary(CBIN_ADD, e_id, e_rt, CType::u(32u)),
+            b.make_cast(CType::u(32u), e_nest),
+            CType::u(32u))),
+    };
+    CFuncAst fn{};
+    fn.name = hex::StringView("test_bc_from_conv", 17u);
+    fn.ret_type = CType::u(32u);
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.locals = locals;
+    fn.local_count = 3u;
+    fn.body = b.make_block(stmts, 4u);
+
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    opts.elide_redundant_casts = true;
+    const CPrintResult pr = print_c_function(pr_arena, fn, opts);
+    assert(pr.ok && pr.text != nullptr);
+    assert(contains(pr.text, "union { float from; uint32_t to; }"));
+    assert(check_c_syntax_gnu11(pr.text));
+    std::string tu = pr.text;
+    tu += "\nint main(void) {\n"
+          "  uint32_t got = test_bc_from_conv(1u);\n"
+          "  uint32_t exp = 0x3f800000u + 0x3f800000u + 0x3f800000u;\n"
+          "  return got == exp ? 0 : 1;\n"
+          "}\n";
+    assert(compile_and_run_c_cc("clang", tu));
+    assert(compile_and_run_c_cc("gcc", tu));
+  }
+
+  // 2. PR #10060 HeyDeer Finding #3: 48-deep alternating non-elidable CEXPR_BIT_CAST chain
+  //    must terminate instantaneously without Fibonacci blowup.
+  {
+    static uint8_t ast_buf[256 * 1024];
+    static uint8_t pr_buf[256 * 1024];
+    hex::Arena ast_arena;
+    hex::Arena pr_arena;
+    ast_arena.init_fixed(ast_buf, sizeof(ast_buf));
+    pr_arena.init_fixed(pr_buf, sizeof(pr_buf));
+    CAstBuilder b(&ast_arena);
+
+    CDecl params[1]{};
+    params[0] = b.make_decl(hex::StringView("x", 1u), CType::u(32u));
+    CExpr* cur = b.make_var(hex::StringView("x", 1u), CType::u(32u));
+    const CType cycle[3] = {CType::f(32u), CType::i(32u), CType::u(32u)};
+    for (uint32_t i = 0u; i < 48u; ++i) {
+      cur = b.make_bit_cast(cycle[i % 3u], cur, 0ULL, 0u);
+    }
+    CStmt* stmts[1] = {b.make_return(cur)};
+    CFuncAst fn{};
+    fn.name = hex::StringView("test_deep_alt_bc", 16u);
+    fn.ret_type = CType::u(32u);
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.body = b.make_block(stmts, 1u);
+
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    opts.elide_redundant_casts = true;
+    const CPrintResult pr = print_c_function(pr_arena, fn, opts);
+    assert(pr.ok && pr.text != nullptr);
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
+  // 3. PR #10060 HeyDeer/Cubic Finding #4: >1024 locals exercise both the arena-backed
+  //    O(1) VarDeclIndex (sufficient headroom) and the tight-arena headroom fallback.
+  {
+    static uint8_t ast_buf[2 * 1024 * 1024];
+    static uint8_t pr_big_buf[2 * 1024 * 1024];
+    static uint8_t pr_tight_buf[192 * 1024];
+    hex::Arena ast_arena;
+    ast_arena.init_fixed(ast_buf, sizeof(ast_buf));
+    CAstBuilder b(&ast_arena);
+
+    constexpr uint32_t kNumLocals = 1100u;
+    CDecl* locals = ast_arena.alloc<CDecl>(kNumLocals);
+    CStmt** stmts = ast_arena.alloc<CStmt*>(kNumLocals + 2u);
+    assert(locals != nullptr && stmts != nullptr);
+
+    CExpr* acc_stale = nullptr;
+    CExpr* acc_match = nullptr;
+    for (uint32_t i = 0u; i < kNumLocals; ++i) {
+      char nbuf[16];
+      const int nlen = std::snprintf(nbuf, sizeof(nbuf), "lv_%u", i);
+      hex::StringView sv = b.clone_str(hex::StringView(nbuf, static_cast<size_t>(nlen)));
+      const CType decl_ty = (i == kNumLocals - 2u) ? CType::u(64u) : CType::i(32u);
+      locals[i] = b.make_decl(sv, decl_ty);
+      stmts[i] = b.make_assign(b.make_var(sv, decl_ty),
+                               b.make_const_int(i, decl_ty), CASSIGN_EQ);
+      if (i == kNumLocals - 2u) {
+        // Matching u64 declared local under kCExprFlagKeepCast: elided when index is ready.
+        CExpr* c_id = b.make_cast(CType::u(64u), b.make_var(sv, CType::u(64u)));
+        c_id->flags |= kCExprFlagKeepCast;
+        acc_match = c_id;
+      } else if (i == kNumLocals - 1u) {
+        // Stale uint32_t AST annotation on int32_t declared local:
+        // `(uint64_t)(uint32_t)lv_1099` MUST keep `(uint32_t)`!
+        CExpr* v_stale = b.make_var(sv, CType::u(32u));
+        CExpr* c_mid = b.make_cast(CType::u(32u), v_stale);
+        c_mid->flags |= kCExprFlagKeepCast;
+        CExpr* c_out = b.make_cast(CType::u(64u), c_mid);
+        c_out->flags |= kCExprFlagKeepCast;
+        acc_stale = c_out;
+      }
+    }
+    stmts[kNumLocals] = b.make_assign(
+        b.make_var(locals[kNumLocals - 2u].name, CType::u(64u)), acc_match, CASSIGN_EQ);
+    stmts[kNumLocals + 1u] = b.make_return(acc_stale);
+
+    CFuncAst fn{};
+    fn.name = hex::StringView("test_many_locals_idx", 20u);
+    fn.ret_type = CType::u(64u);
+    fn.locals = locals;
+    fn.local_count = kNumLocals;
+    fn.body = b.make_block(stmts, kNumLocals + 2u);
+
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    opts.elide_redundant_casts = true;
+
+    // 3a. Large arena (> 2x max_text_bytes headroom): arena-backed O(1) index active.
+    hex::Arena pr_big;
+    pr_big.init_fixed(pr_big_buf, sizeof(pr_big_buf));
+    const CPrintResult pr1 = print_c_function(pr_big, fn, opts);
+    assert(pr1.ok && pr1.text != nullptr);
+    assert(contains(pr1.text, "lv_1098 = lv_1098;"));
+    assert(contains(pr1.text, "return (uint64_t)(uint32_t)lv_1099;"));
+    assert(check_c_syntax_gnu11(pr1.text));
+
+    // 3b. Tight arena (< 2x max_text_bytes headroom): safely falls back without OOM.
+    hex::Arena pr_tight;
+    pr_tight.init_fixed(pr_tight_buf, sizeof(pr_tight_buf));
+    const CPrintResult pr2 = print_c_function(pr_tight, fn, opts);
+    assert(pr2.ok && pr2.text != nullptr);
+    assert(contains(pr2.text, "return (uint64_t)(uint32_t)lv_1099;"));
+    assert(check_c_syntax_gnu11(pr2.text));
+  }
+}
+
+// PR #10060 review 4905366231: with more than 1,024 declarations and an
+// output arena that cannot also reserve the declaration index (the
+// PR1-VARINDEX-HEADROOM rule), printed_type fell back to a linear scan for
+// every variable, which is quadratic in the number of locals. A distinct work
+// arena now carries the index; the text must match the output printed with an
+// index in the output arena, the index must be released after printing, and
+// the work arena must not be used when it aliases the output arena.
+static void test_var_index_uses_work_arena_when_output_lacks_headroom() {
+  constexpr uint32_t kLocals = 2048u;
+  static char names[kLocals][8];
+  static uint8_t ast_buf[2u * 1024u * 1024u];
+  hex::Arena ast_arena;
+  init_arena(ast_buf, sizeof(ast_buf), ast_arena);
+  CAstBuilder b(&ast_arena);
+  CDecl* locals = ast_arena.alloc<CDecl>(kLocals);
+  CStmt** stmts = ast_arena.alloc<CStmt*>(kLocals);
+  assert(locals && stmts);
+  for (uint32_t i = 0u; i < kLocals; ++i) {
+    const int n = std::snprintf(names[i], sizeof(names[i]), "v%u", i);
+    const hex::StringView name(names[i], static_cast<size_t>(n));
+    locals[i] = b.make_decl(name, CType::i(32u));
+    stmts[i] = b.make_assign(b.make_var(name, CType::i(32u)),
+                             b.make_const_int(i, CType::i(32u), true, false, 0ULL, 0u), CASSIGN_EQ);
+  }
+  // PR #10060 review 4905878645: the declaration index decides whether an
+  // explicit cast to the declared type is elided, so the comparison needs
+  // one cast to the same type (elided only with the index) and one to a
+  // different type (always kept).
+  {
+    const hex::StringView n1(names[1], 2u);
+    const hex::StringView n2(names[2], 2u);
+    CExpr* same = b.make_cast(CType::i(32u), b.make_var(n1, CType::i(32u)));
+    same->flags |= kCExprFlagKeepCast;
+    stmts[1] = b.make_assign(b.make_var(n1, CType::i(32u)), same, CASSIGN_EQ);
+    CExpr* narrow = b.make_cast(CType::u(8u), b.make_var(n1, CType::i(32u)));
+    narrow->flags |= kCExprFlagKeepCast;
+    stmts[2] = b.make_assign(b.make_var(n2, CType::i(32u)), narrow, CASSIGN_EQ);
+  }
+  CFuncAst fn{};
+  fn.name = "many_locals";
+  fn.ret_type = CType::void_t();
+  fn.locals = locals;
+  fn.local_count = kLocals;
+  fn.body = b.make_block(stmts, kLocals);
+
+  CPrinterOptions opts{};
+  opts.max_text_bytes = 1024u * 1024u;  // headroom rule reserves > 3 MiB
+  opts.elide_redundant_casts = true;
+
+  // Reference: an output arena large enough to hold the index itself.
+  static uint8_t ref_buf[6u * 1024u * 1024u];
+  hex::Arena ref_arena;
+  init_arena(ref_buf, sizeof(ref_buf), ref_arena);
+  const CPrintResult reference = print_c_function(ref_arena, fn, opts);
+  assert(reference.ok && !reference.truncated);
+  assert(reference.decl_index_ready);
+  assert(contains(reference.text, "v1 = v1;"));
+  assert(contains(reference.text, "(uint8_t)v1"));
+
+  static uint8_t out0_buf[1024u * 1024u];
+  hex::Arena out0;
+  init_arena(out0_buf, sizeof(out0_buf), out0);
+  const CPrintResult linear = print_c_function(out0, fn, opts);
+  assert(linear.ok && !linear.truncated);
+  assert(!linear.decl_index_ready);  // the 1 MiB output arena cannot hold the index
+  // Without the index the same-type cast cannot be proven redundant, so the
+  // text differs from the reference; this keeps the comparison below sensitive.
+  assert(contains(linear.text, "v1 = (int32_t)v1;"));
+  assert(contains(linear.text, "(uint8_t)v1"));
+
+  static uint8_t out1_buf[1024u * 1024u];
+  static uint8_t work_buf[64u * 1024u];
+  hex::Arena out1;
+  hex::Arena work;
+  init_arena(out1_buf, sizeof(out1_buf), out1);
+  init_arena(work_buf, sizeof(work_buf), work);
+  (void)work.alloc<uint32_t>(3u);
+  const size_t work_mark = work.used();
+  const CPrintResult indexed = print_c_function(out1, fn, opts, &work);
+  assert(indexed.ok && !indexed.truncated);
+  assert(indexed.decl_index_ready);
+  assert(work.used() == work_mark);  // the index is released after printing
+  assert(indexed.text_len == reference.text_len);
+  assert(std::memcmp(indexed.text, reference.text, reference.text_len) == 0);
+  assert(contains(indexed.text, "v2047 = 2047;"));
+
+  // The work arena must be distinct from the output arena.
+  static uint8_t out2_buf[1024u * 1024u];
+  hex::Arena out2;
+  init_arena(out2_buf, sizeof(out2_buf), out2);
+  const CPrintResult aliased = print_c_function(out2, fn, opts, &out2);
+  assert(aliased.ok && !aliased.decl_index_ready);
+  assert(aliased.text_len == linear.text_len);
+  assert(std::memcmp(aliased.text, linear.text, linear.text_len) == 0);
+}
+
+static void test_conditional_bit_to_pointer() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  const CType ptr = CType::ptr_to(CType::void_t());
+  const CType i32 = CType::i(32u);
+  CDecl param = b.make_decl("x", i32);
+  CDecl local = b.make_decl("p", ptr);
+  CFuncAst fn{};
+  fn.name = "conditional_bit_to_pointer";
+  fn.ret_type = ptr;
+  fn.params = &param;
+  fn.param_count = 1u;
+  fn.locals = &local;
+  fn.local_count = 1u;
+  CExpr* x = b.make_var("x", i32);
+  CExpr* p = b.make_var("p", ptr);
+  CExpr* cond = b.make_compare(CCMP_GE, x, b.make_const_int(0));
+  for (const CType result_type : {i32, ptr}) {
+    for (bool strict : {false, true}) {
+      CExpr* bit = b.make_ternary(cond, b.make_const_int(0), b.make_const_int(1), result_type);
+      CStmt* stmts[] = {b.make_assign(p, bit), b.make_return(p)};
+      fn.body = b.make_block(stmts, 2u);
+      CPrinterOptions opts{};
+      opts.emit_stdint_header = true;
+      opts.strict_int_to_ptr = strict;
+      const auto pr = print_c_function(arena, fn, opts);
+      assert(pr.ok && !pr.truncated);
+      assert(contains(pr.text, "p = (void*)(uintptr_t)(x >= 0 ? 0 : 1);"));
+      assert(check_c_syntax_gnu11(pr.text));
+    }
+  }
+  // A potentially negative signed value must not acquire an invented
+  // extension rule merely because it occurs in a conditional.
+  CExpr* unknown = b.make_ternary(cond, x, b.make_const_int(0), i32);
+  CStmt* rejected[] = {b.make_assign(p, unknown), b.make_return(p)};
+  fn.body = b.make_block(rejected, 2u);
+  CPrinterOptions strict{};
+  strict.strict_int_to_ptr = true;
+  const auto bad = print_c_function(arena, fn, strict);
+  assert(!bad.ok && bad.declaration_conflict);
+}
+
 int main() {
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
     return EXIT_FAILURE;
   }
+  test_conditional_bit_to_pointer();
   test_call_declaration_visit_budget();
   test_return_preserves_integer_narrowing();
   test_const_int_cast_preserves_emitted_token_type();
@@ -2451,10 +3004,15 @@ int main() {
   test_headers_math_stdbool_g_externs_and_trailing_label();
   test_index_and_field_preserve_pointer_casts();
   test_call_extern_chained_cast_and_global_local_filters();
+  test_call_extern_uses_printed_statement_depth();
+  test_for_header_externs();
   test_direct_call_extern_decls_and_x0_casts();
   test_call_extern_math_header_cast_priority_and_custom_ptr();
   test_non_c11_main_signature_renamed_and_valid_main_preserved();
   test_math_ext_guards_narrow_uintptr_state_machine_and_bool();
+  test_z3_proved_cast_collapse_and_bitcast_identity();
+  test_heydeer_bitcast_from_budget_and_var_index();
+  test_var_index_uses_work_arena_when_output_lacks_headroom();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
 }
