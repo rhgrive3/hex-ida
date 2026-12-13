@@ -109,14 +109,55 @@ test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest
   assert.equal(manifestMatch.ok, true);
 });
 
+// Strip YAML comments so a commented-out step or trigger does not count as wired (#10068 review).
+function yamlCodeLines(text) {
+  return text.split(/\r?\n/).map((line) => {
+    if (/^\s*#/.test(line)) return '';
+    const hash = line.search(/\s#/);
+    return hash >= 0 ? line.slice(0, hash) : line;
+  });
+}
+
+// Body lines of a top-level job (two-space key) until the next top-level job.
+function jobBody(lines, job) {
+  const start = lines.findIndex((line) => line === `  ${job}:`);
+  assert.notEqual(start, -1, `job ${job} missing`);
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => /^ {2}[A-Za-z0-9_-]+:\s*$/.test(line) || /^\S/.test(line));
+  return (end === -1 ? rest : rest.slice(0, end)).join('\n');
+}
+
+// Top-level `on:` triggers (two-space keys directly under `on:`).
+function workflowTriggers(lines) {
+  const start = lines.findIndex((line) => /^on:\s*$/.test(line));
+  assert.notEqual(start, -1, 'workflow has no block-style on: section');
+  const triggers = [];
+  for (const line of lines.slice(start + 1)) {
+    if (/^\S/.test(line)) break;
+    const m = /^ {2}([A-Za-z_]+):/.exec(line);
+    if (m) triggers.push(m[1]);
+  }
+  return triggers;
+}
+
 test('Decompiler policy: retain substantive quality and integrity gates', () => {
-  const workflow = readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  const quality = new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url);
-  assert.match(workflow, /node tools\/validation\/golden-rebaseline-gate\.mjs/);
-  assert.match(workflow, /node tools\/validation\/assert-strength\.mjs/);
-  assert.match(workflow, /node tools\/validation\/test-registry-check\.mjs/);
-  assert.match(workflow, /node tools\/validation\/runtime-size-gate\.mjs/);
-  assert.equal(existsSync(quality), true);
+  const fastLines = yamlCodeLines(readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8'));
+  const fast = jobBody(fastLines, 'fast');
+  for (const tool of ['golden-rebaseline-gate', 'assert-strength', 'test-registry-check', 'runtime-size-gate']) {
+    assert.match(fast, new RegExp(`^\\s+(?:run:\\s*)?node tools/validation/${tool}\\.mjs\\b`, 'm'), `${tool} not run by the fast job`);
+  }
+  const qualityLines = yamlCodeLines(readFileSync(new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url), 'utf8'));
+  assert.ok(workflowTriggers(qualityLines).includes('pull_request'), 'G-RECOMPILE must run on pull_request');
+  const quality = qualityLines.join('\n');
+  assert.match(quality, /^\s+.*node tools\/decompiler\/quality\/measure\.mjs --corpus tools\/decompiler\/corpus\/corpus-v1\.json/m);
+  assert.match(quality, /^\s+.*node tools\/decompiler\/quality\/validate-report\.mjs /m);
+});
+
+test('Decompiler policy: wiring check rejects commented-out steps and removed triggers', () => {
+  const lines = yamlCodeLines(['on:', '  push:', '  # pull_request:', 'jobs:', '  fast:', '    steps:',
+    '      - run: |', '          # node tools/validation/assert-strength.mjs', '  other:', '    steps: []'].join('\n'));
+  assert.deepEqual(workflowTriggers(lines), ['push']);
+  assert.doesNotMatch(jobBody(lines, 'fast'), /assert-strength/);
 });
 
 test('Stage Q measure.mjs: handles multi-declarators, struct types, castCount, and missing .c fail-closed (#9930)', () => {
