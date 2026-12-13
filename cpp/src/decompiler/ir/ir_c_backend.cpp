@@ -6411,11 +6411,19 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
         const CType base_ct = resolve_inst_ctype(builder, input.insts, inst_count, base_v, input.types, input.call_abi, false);
         if (base_ct.kind == CTYPE_VOID && base_ct.ptr_depth == 2u) {
-          vp_override.is_const = base_ct.is_const || rhs->type.is_const;
+          vp_override.is_const = base_ct.is_const;
           store_override = &vp_override;
         }
       }
       CExpr* lhs = lctx.build_mem_lvalue(i, ins.src0, bytes, is_s, is_fp, ins.pc, b, 0u, store_override, true);
+      // Guard PR2-VOID-SLOT-CONST (PR #10061 Devin review):
+      // Never reinterpret a `void**` slot as `const void**` (strict-aliasing UB).
+      // When storing a `const T*` (ptr_depth == 1, is_const) into a non-const `void*`
+      // slot, cast rhs to `(void*)` while preserving `*a1` as `void*`.
+      if (!is_fp && lhs && lhs->type.kind == CTYPE_VOID && lhs->type.ptr_depth == 1u &&
+          !lhs->type.is_const && rhs && rhs->type.ptr_depth == 1u && rhs->type.is_const) {
+        rhs = builder.make_cast(CType::ptr_to(CType::void_t()), rhs, ins.pc, b);
+      }
       // A GP store writes the low bytes of the register, even when its value
       // was inferred as a pointer from a different use. A raw integer memory
       // lvalue needs the address bits, not an implicit pointer assignment.

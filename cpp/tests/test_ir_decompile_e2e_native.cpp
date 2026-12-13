@@ -215,7 +215,31 @@ static void test_pr2_review_regressions() {
   const std::string c_const_struct = decomp(w_const_struct, 2u, 0x3600ULL, "store_const_struct", &uctx_cs);
   assert(c_const_struct.find("->y") != std::string::npos);
 
-  // Compile and execute all 7 decompiled functions under C compiler with strict error flags.
+  // 8. PR #10061 Devin Bug #6: str x1, [x0]; ret with void** a1, const uint32_t** a2
+  //    must write directly to *a1 (void* slot) without casting a1 to const void**.
+  hex::decompiler::UserDecompileContext uctx_vpp_pp{};
+  uctx_vpp_pp.reset();
+  {
+    const HexStatus st1 = uctx_vpp_pp.add_var_type("a1", 2u, "void**", 6u);
+    const HexStatus st2 = uctx_vpp_pp.add_var_type("a2", 2u, "const uint32_t**", 16u);
+    assert(st1 == HEX_OK && st2 == HEX_OK);
+  }
+  const std::string c_vpp_pp = decomp(w_const_vpp, 2u, 0x3700ULL, "store_vpp_const_pp", &uctx_vpp_pp);
+  assert(c_vpp_pp.find("const void**") == std::string::npos);
+
+  // 9. PR #10061 Devin Bug #6b: str x1, [x0]; ret with void** a1, const uint32_t* a2
+  //    must cast rhs to (void*) rather than casting a1 to const void**.
+  hex::decompiler::UserDecompileContext uctx_vpp_p{};
+  uctx_vpp_p.reset();
+  {
+    const HexStatus st1 = uctx_vpp_p.add_var_type("a1", 2u, "void**", 6u);
+    const HexStatus st2 = uctx_vpp_p.add_var_type("a2", 2u, "const uint32_t*", 15u);
+    assert(st1 == HEX_OK && st2 == HEX_OK);
+  }
+  const std::string c_vpp_p = decomp(w_const_vpp, 2u, 0x3800ULL, "store_vpp_const_p", &uctx_vpp_p);
+  assert(c_vpp_p.find("const void**") == std::string::npos);
+
+  // Compile and execute all 9 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -257,7 +281,7 @@ static void test_pr2_review_regressions() {
   std::fprintf(fp,
                "#include <stdint.h>\n"
                "struct Pair { uint32_t x; uint32_t y; };\n"
-               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                "int main(void) {\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
@@ -276,10 +300,17 @@ static void test_pr2_review_regressions() {
                "  struct Pair p = {1u, 2u};\n"
                "  store_const_struct(&p, 0x55667788u);\n"
                "  if (p.y != 0x55667788u) return 9;\n"
+               "  void* mslot = 0;\n"
+               "  const uint32_t* cp = arr;\n"
+               "  store_vpp_const_pp(&mslot, &cp);\n"
+               "  if (mslot != (void*)&cp) return 10;\n"
+               "  store_vpp_const_p(&mslot, arr);\n"
+               "  if (mslot != (void*)arr) return 11;\n"
                "  return 0;\n"
                "}\n",
                c_cmp_csel.c_str(), c_callee.c_str(), c_const_store.c_str(), c_ret_const.c_str(),
-               c_bin_narrow.c_str(), c_const_vpp.c_str(), c_const_struct.c_str());
+               c_bin_narrow.c_str(), c_const_vpp.c_str(), c_const_struct.c_str(),
+               c_vpp_pp.c_str(), c_vpp_p.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
   const char* const_err_flag =
