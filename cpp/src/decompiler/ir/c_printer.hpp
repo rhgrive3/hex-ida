@@ -28,6 +28,7 @@ struct CPrinterOptions {
   // false: preserve display output without inserting unproven int->ptr casts;
   // true: fail closed (declaration_conflict) on unproven signed narrow int->ptr assignments.
   bool strict_int_to_ptr = false;
+  bool ambiguous_return = false;
 };
 
 struct CPrintResult {

@@ -349,13 +349,12 @@ static void test_unprototyped_wide128_and_fail_closed() {
       CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
       CHECK(std::strstr(res.printed.text, "?") != nullptr);
     }
-    // Display mode fills the internal FP-bank kNoVal hole with a bank-matched 0.0f
-    // placeholder so fa1 keeps its FP slot while recording guessed_call_count.
+    // Display identifies the missing FP slot before fa1.
     {
       arena.reset();
       ic = 2u;
       IrCBackendConfig disp_cfg{};
-      disp_cfg.reject_unknown_call_argument_holes = false;
+      disp_cfg.display_abi_gaps = true;
       const IrCBackendResult res = run_ir_c_backend(arena, in, disp_cfg);
       CHECK(res.ok);
       CHECK(res.unknown_arg_count == 0u);
@@ -363,8 +362,8 @@ static void test_unprototyped_wide128_and_fail_closed() {
       CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
       CHECK(std::strstr(res.printed.text, "?") == nullptr);
       CHECK(std::strstr(res.printed.text, "fa1") != nullptr);
-      CHECK(std::strstr(res.printed.text, "0.0f, fa1") != nullptr ||
-            std::strstr(res.printed.text, "0.0, fa1") != nullptr);
+      CHECK(std::strstr(res.printed.text, "__unknown_fp, fa1") != nullptr);
+      CHECK(std::strstr(res.printed.text, "0.0") == nullptr);
     }
   }
 }

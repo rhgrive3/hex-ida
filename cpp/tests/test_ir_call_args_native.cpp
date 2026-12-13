@@ -780,17 +780,15 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
     CHECK(lo < fn.num_insts && !fn.insts[lo].dead && fn.insts[lo].imm == 0x77u);
     CHECK(hi < fn.num_insts && !fn.insts[hi].dead && fn.insts[hi].imm == 0x88u);
   }
-  // Inserts GP 0 placeholder for internal hole, preserves trailing 0x77 and 0x88,
-  // emits no '?', and flags HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS.
+  // #10016. Preserve later arguments without inventing a value for X1.
   {
     const IrV2Result res = decompile_words(prog, 6u, "aligned_hole_caller", HEX_OK);
     CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(!str_contains(res.text, res.text_len, "?"));
-    CHECK(str_contains(res.text, res.text_len, "85, 0ULL, 119, 136") ||
-          str_contains(res.text, res.text_len, "0x55, 0ULL, 0x77, 0x88") ||
-          str_contains(res.text, res.text_len, "85, 0, 119, 136") ||
-          str_contains(res.text, res.text_len, "0x55, 0, 0x77, 0x88"));
+    CHECK(str_contains(res.text, res.text_len, "85, __unknown_gp, 119, 136") ||
+          str_contains(res.text, res.text_len, "0x55, __unknown_gp, 0x77, 0x88"));
+    CHECK(!str_contains(res.text, res.text_len, "0ULL"));
     // PR #10016 review (Cubic PRRT_kwDOTzQT387DPDPW / Kilo PRRT_kwDOTzQT387DPHDa /
     // HeyDeer PRRT_kwDOTzQT387DPBN5): Recompile mode MUST fail closed rather than
     // fabricating a 0ULL placeholder for an interior unknown register hole.
@@ -813,13 +811,12 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
     CHECK(r_disp.validate.ok && r_disp.text != nullptr && r_disp.text_len > 0u);
     CHECK((r_disp.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(!str_contains(r_disp.text, r_disp.text_len, "?"));
-    CHECK(str_contains(r_disp.text, r_disp.text_len, "85, 0ULL, 0ULL, 136") ||
-          str_contains(r_disp.text, r_disp.text_len, "0x55, 0ULL, 0ULL, 0x88") ||
-          str_contains(r_disp.text, r_disp.text_len, "85, 0, 0, 136") ||
-          str_contains(r_disp.text, r_disp.text_len, "0x55, 0, 0, 0x88"));
+    CHECK(str_contains(r_disp.text, r_disp.text_len, "85, __unknown_gp, __unknown_gp, 136") ||
+          str_contains(r_disp.text, r_disp.text_len, "0x55, __unknown_gp, __unknown_gp, 0x88"));
+    CHECK(!str_contains(r_disp.text, r_disp.text_len, "0ULL"));
   }
   // Internal FP-bank hole (v4 clobbered outside HFA v0..v3; x0=0x55, d0=1.0, d5=2.0):
-  // must insert FP 0.0 placeholder rather than GP 0ULL so d5 stays in the FP argument bank.
+  // must preserve the FP argument bank and explicitly mark the hole.
   {
     const uint32_t fp_hole[] = {
         enc_bl(16),            // v4 is call-clobbered (outside HFA return regs v0..v3)
@@ -834,7 +831,8 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
     CHECK((r_fp.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(!str_contains(r_fp.text, r_fp.text_len, "?"));
     CHECK(!str_contains(r_fp.text, r_fp.text_len, "0ULL"));
-    CHECK(str_contains(r_fp.text, r_fp.text_len, "0.0, 2.0"));
+    CHECK(str_contains(r_fp.text, r_fp.text_len, "__unknown_fp, 2.0"));
+    CHECK(!str_contains(r_fp.text, r_fp.text_len, "0.0, 2.0"));
   }
 }
 

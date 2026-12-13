@@ -229,6 +229,7 @@ static constexpr uint8_t kCExprFlagFloat32 = 1u << 0u;
 static constexpr uint8_t kCExprFlagKeepCast = 1u << 2u;
 // CALL: prototype-required site could not construct a sound signature; fail closed
 // (do not emit an unprototyped extern declaration).
+static constexpr uint8_t kCExprFlagUnknownStackArgs = 1u << 4u;
 static constexpr uint8_t kCExprFlagNoUnprotoDecl = 1u << 3u;
 
 // -----------------------------------------------------------------------------

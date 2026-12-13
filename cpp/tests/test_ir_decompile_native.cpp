@@ -970,6 +970,12 @@ static void test_outgoing_stack_at_equal_or_distinct_sp_join() {
       require(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
       require(res.guessed_call_count > 0u);
       require(str_contains(res.text, res.text_len, "sub_"));
+      require(str_contains(res.text, res.text_len, "unresolved stack arguments"));
+      out.reset();
+      scratch.reset();
+      in.output_intent = IrV2OutputIntent::Recompile;
+      require(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+      require(!res.validate.ok && res.validate.unknown_arg_count == 1u);
     } else {
       require(status == HEX_OK && res.validate.ok && res.validate.unknown_arg_count == 0u &&
               res.guessed_call_count != 0u);
@@ -1739,7 +1745,7 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
-    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     CHECK(str_contains(res.text, res.text_len, "target("));
   }
   // Case 2: Explicit VOID -> succeeds as void with no return statement.
@@ -1780,7 +1786,7 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
-    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     CHECK(str_contains(res.text, res.text_len, "int f("));
     CHECK(str_contains(res.text, res.text_len, "target("));
   }
@@ -2220,7 +2226,7 @@ static void test_swift_passthrough_arg_with_other_bank_result() {
       CHECK(str_contains(res.text, res.text_len, c.text));
       CHECK(str_contains(res.text, res.text_len, "return "));
     } else {
-      // Emits best-effort C while recording loss_flags on ret_abi_ambiguous.
+      CHECK(str_contains(res.text, res.text_len, "unresolved GP/FP return"));
       CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     }
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
@@ -3036,7 +3042,7 @@ static void test_zero_register_branch_prunes_opaque_return_arm() {
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
       CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
-      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
       CHECK(str_contains(res.text, res.text_len, "target("));
     }
   };
@@ -3073,7 +3079,7 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
       CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
-      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
       CHECK(str_contains(res.text, res.text_len, "target("));
     }
   };
@@ -3537,8 +3543,9 @@ static void test_objc_stack_unknown_bypasses_sugar_and_records_loss() {
     const IrCBackendResult res = run_ir_c_backend(out, scratch, in, cfg);
     CHECK(res.ok && res.printed.ok && res.printed.text != nullptr && res.printed.text_len > 0u);
     if (stack_unknown) {
-      CHECK(validate_ir_v2_c_output(res).ok);
-      CHECK(res.unknown_arg_count == 0u);
+      CHECK(!validate_ir_v2_c_output(res).ok);
+      CHECK(res.unknown_arg_count == 1u);
+      CHECK(str_contains(res.printed.text, res.printed.text_len, "unresolved stack arguments"));
       CHECK(res.guessed_call_count > 0u);
       CHECK(!str_contains(res.printed.text, res.printed.text_len, "foo]"));
     } else {
@@ -3724,13 +3731,14 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
     CHECK(str_contains(res.text, res.text_len, "float "));
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) == 0u);
   }
-  // Case 2: consumed GP call result + result-only float return on every path
+  // Case 2: the callee's X0/X1 pair supplies a value and the destination
+  // pointer. The enclosing return joins a loaded float and a float constant.
   {
-    const uint32_t words[] = {
+    uint32_t words[] = {
         0x1E2E1000u,  // 0: fmov s0, #1.0
         0xB40000E1u,  // 1: cbz x1, +28 (-> 8)
         0xA9BF7BFDu,  // 2: stp x29, x30, [sp, #-16]!
-        enc_bl(16),   // 3: bl rng -> x0
+        enc_bl(16),   // 3: bl target -> x0 (value), x1 (pointer)
         0xD3497C09u,  // 4: ubfx x9, x0, #9, #23 (consumes x0!)
         0xF9000029u,  // 5: str x9, [x1]
         0xBD400020u,  // 6: ldr s0, [x1] (result-only float return!)
@@ -3752,6 +3760,24 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
     CHECK(res.validate.ok && res.text != nullptr);
     CHECK(str_contains(res.text, res.text_len, "float "));
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) == 0u);
+    CHECK(str_contains(res.text, res.text_len, ".r0"));
+    CHECK(str_contains(res.text, res.text_len, ".r1"));
+    CHECK(str_contains(res.text, res.text_len, "1.0f"));
+    CHECK(str_contains(res.text, res.text_len, "*(float*)"));
+    // #10016: no width agreement, no independent GP use, and a possible
+    // Swift multi-bank result must each prevent this inference.
+    for (unsigned control = 0; control < 3; ++control) {
+      words[0] = control == 0 ? 0x1E6E1000u : 0x1E2E1000u;
+      words[4] = control == 1 ? 0xD2800049u : 0xD3497C09u;
+      in.abi_variant = control == 2 ? Arm64AbiVariant::DARWIN_SWIFT_ARM64
+                                    : Arm64AbiVariant::DARWIN_ARM64;
+      out.reset();
+      scratch.reset();
+      IrV2Result rejected{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &rejected) == HEX_ERR_UNSUPPORTED);
+      CHECK(!rejected.validate.ok && rejected.failed_stage == IRV2_VALIDATE);
+      CHECK((rejected.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    }
   }
 }
 

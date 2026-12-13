@@ -1515,6 +1515,7 @@ class CPrinter {
       } else {
         renamed_main_ = hex::StringView{};
       }
+      if (opts_.ambiguous_return) emit_c("/* unresolved GP/FP return */ ");
       emit_type(func.ret_type);
       emit_ch(' ');
       emit_sv(emitted_name);
@@ -2644,6 +2645,7 @@ class CPrinter {
           const CExpr* arg = unwrap_cast(e->args[i], depth + 1u);
           emit_call_arg(e, i, arg, depth);
         }
+        if (e->flags & kCExprFlagUnknownStackArgs) emit_c(" /* unresolved stack arguments */");
         emit_ch(')');
         if (site_cast) emit_ch(')');
         break;

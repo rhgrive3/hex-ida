@@ -85,15 +85,9 @@ struct IrCBackendConfig {
   // When true, they render as C calls `objc_msgSend(recv, "sel:", arg)`.
   bool objc_c_syntax = false;
 
-  // Fail-closed by default: C meant for recompilation (or direct backend calls)
-  // requires a proven value for every retained call-argument slot.
-  // Display mode explicitly clears this flag to allow best-effort placeholders.
-  bool reject_unknown_call_argument_holes = true;
-
-  // Display-only approximation for unknown outgoing stack arguments.
-  // Require a known call-site SP and an explicitly represented local frame;
-  // keep the loss flag and never enable this for recompilation.
-  bool display_unknown_stack_args = false;
+  // #10016. Only Display can publish explicitly marked ABI gaps in
+  // pseudo-C. Direct backend callers use the strict contract by default.
+  bool display_abi_gaps = false;
 };
 
 struct IrCBackendResult {

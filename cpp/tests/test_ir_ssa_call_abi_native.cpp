@@ -5988,8 +5988,7 @@ static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
       build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, variant);
       CHECK(b.table.count == 1u && b.table.sites[0].unprototyped_stack_args_unknown);
     }
-    // Both output intents retain best-effort C and mark unproven arguments
-    // as a loss; this is not proof of ABI-equivalent recompilation.
+    // #10016: Display identifies the gap. Recompile must reject a missing argument.
     for (auto variant : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
       hex::Arena out_arena, scratch_arena;
       static uint8_t bbsvd_out[2u * 1024u * 1024u];
@@ -6012,8 +6011,10 @@ static void test_pr_bbsvd_padded_saved_reg_stack_arg_and_control() {
       scratch_arena.init_fixed(bbsvd_scr, sizeof(bbsvd_scr));
       in.output_intent = IrV2OutputIntent::Recompile;
       IrV2Result strict{};
-      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &strict) == HEX_OK);
-      CHECK(strict.validate.ok && strict.text != nullptr && strict.text_len > 0u);
+      CHECK(std::strstr(res.text, "unresolved stack arguments") != nullptr);
+      CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &strict) == HEX_ERR_UNSUPPORTED);
+      CHECK(!strict.validate.ok && strict.validate.unknown_arg_count == 1u);
+      CHECK(strict.failed_stage == IRV2_VALIDATE && strict.text != nullptr && strict.text_len > 0u);
       CHECK((strict.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
       CHECK(std::strstr(strict.text, "in_x19") != nullptr);
     }
@@ -6847,49 +6848,66 @@ static void test_c2_c3_agiw_regressions() {
   }
 }
 
-// PR #10016: Passing an FP/NEON argument in v0..v7 to an unprototyped non-Swift
-// call (e.g. corpus idx 1161) is normal AAPCS64 calling convention and defaults
-// to GP return (recording HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) when there is zero
-// competing FP return evidence. A sibling arm with an explicit scalar FP return
-// MUST still trigger ret_abi_ambiguous.
+// PR #10016 adversarial review round 1. A scalar S/D result of a NEON op is
+// an explicit FP argument: `double g(float64x2_t v) { return
+// ((double (*)(double))foo)(vgetq_lane_f64(v, 1)); }` compiles to `mov d0,
+// v0.d[1]; bl foo` and was published as `int64_t g` returning foo's X0.
+// Each shape below forwards foo's result directly and must stay ambiguous;
+// the same lane extract into d16 (not an argument register) is the control.
 static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
   const uint32_t lane_ops[] = {
       0x5E180420u,  // mov d0, v1.d[1]
       0x5E080420u,  // dup d0, v1.d[0]
       0x5E0C0420u,  // mov s0, v1.s[1]
       0x5FC29820u,  // fmul d0, d1, v2.d[1]
+      // Round 2: 64-bit NEON results in other arrangements, which the C
+      // backend passes as a double argument.
       0x6EB03800u,  // uaddlv d0, v0.4s
       0x0E21D400u,  // fadd v0.2s, v0.2s, v1.2s
       0x4EB1B800u,  // addv s0, v0.4s
-      0x6F00E400u,  // movi v0.2d, #0
-      0x3DC00000u,  // ldr q0, [x0]
+      0x6F00E400u,  // movi v0.2d, #0 (full-width SIMD argument)
+      0x3DC00000u,  // ldr q0, [x0] (full-width SIMD argument)
   };
   for (const uint32_t op : lane_ops) {
     const uint32_t prog[] = {
         0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
         0x910003FDu,  // 1: mov x29, sp
-        op,           // 2: FP/NEON argument setup in v0
+        op,           // 2: scalar NEON result in d0/s0
         enc_bl(16),   // 3: bl foo (unprototyped)
         0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
         enc_ret(),    // 5: ret
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
-    CHECK(!b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+    CHECK(b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
   }
   {
-    // Competing explicit scalar FP return on a sibling branch alongside an
-    // unprototyped call MUST still be flagged ret_abi_ambiguous.
+    // Round 2: a computed NEON V0 does not hide an explicit double in V1
+    // (`double foo(float64x2_t, double)` called as foo(vdupq_n_f64(0), a+b)).
     const uint32_t prog[] = {
         0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
         0x910003FDu,  // 1: mov x29, sp
-        0xB4000080u,  // 2: cbz x0, +16 (-> 6)
-        0x5E180420u,  // 3: mov d0, v1.d[1]
-        enc_bl(32),   // 4: bl foo (unprototyped)
-        0x14000002u,  // 5: b +8 (-> 7)
-        0x1E6E1000u,  // 6: fmov d0, #1.0 (explicit scalar FP return)
-        0xA8C17BFDu,  // 7: ldp x29, x30, [sp], #16
-        enc_ret(),    // 8: ret
+        0x1E612801u,  // 2: fadd d1, d0, d1
+        0x6F00E400u,  // 3: movi v0.2d, #0
+        enc_bl(16),   // 4: bl foo (unprototyped)
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    // Round 3: V0 is an earlier callee's clobber (its double result passed
+    // on), so it does not hide the explicit 1.0 in V1: `foo(bar(), 1.0)`.
+    const uint32_t prog[] = {
+        0xA9BF7BFDu,  // 0: stp x29, x30, [sp, #-16]!
+        0x910003FDu,  // 1: mov x29, sp
+        enc_bl(64),   // 2: bl bar (unprototyped)
+        0x1E6E1001u,  // 3: fmov d1, #1.0
+        enc_bl(64),   // 4: bl foo (unprototyped)
+        0xA8C17BFDu,  // 5: ldp x29, x30, [sp], #16
+        enc_ret(),    // 6: ret
     };
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
@@ -6907,6 +6925,34 @@ static void test_scalar_neon_fp_arg_keeps_forward_ambiguous() {
     Built b;
     build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true);
     CHECK(!b.fn.ret_abi_ambiguous && !b.fn.ret_is_fp);
+  }
+  {
+    // Fixed GP-only metadata excludes a leftover Q0. An inferred mask is
+    // not evidence of absence; a real vector argument remains ambiguous.
+    const uint32_t prog[] = {0xA9BF7BFDu, 0x910003FDu, 0x3DC00000u,
+                             enc_bl(16), 0xA8C17BFDu, enc_ret()};
+    for (unsigned mode = 0u; mode < 3u; ++mode) {
+      auto roots = [](void* user, uint32_t, uint64_t,
+                      SsaBuildOptions::SsaCallArgRootInfo* info) -> bool {
+        const unsigned m = *static_cast<unsigned*>(user);
+        *info = SsaBuildOptions::SsaCallArgRootInfo{};
+        info->proto_known = true;
+        info->proto_inferred = m == 2u;
+        info->reg_mask = m == 1u ? (1ULL << SsaBuildOptions::kCallArgRootVecShift) : 1ULL;
+        return true;
+      };
+      hex::Arena arena;
+      arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      opts.preserve_unprototyped_call_args = true;
+      opts.call_arg_roots_v2 = roots;
+      opts.call_arg_roots_user = &mode;
+      SsaFunction fn{};
+      CHECK(build_and_optimize_arm64_ssa(arena, prog, sizeof(prog)/sizeof(prog[0]),
+                                       kBase, &opts, &fn) == HEX_OK);
+      CHECK(fn.ret_abi_ambiguous == (mode != 0u));
+    }
   }
   {
     // The identical full-width computation outside V0-V7 is not evidence
