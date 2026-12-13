@@ -397,6 +397,13 @@ static void test_pr2_review_regressions() {
   const std::string c_ll_field_ptr = decomp(w_ll_field_ptr, 3u, 0x4800ULL, "load_via_ll_field", &uctx_ll_idx);
   assert(c_ll_field_ptr.find("(uintptr_t)a1[1]") != std::string::npos);
   assert(c_ll_field_ptr.find("**)") == std::string::npos);
+  // 26. PR #10061 Devin review 4906710900: `csel x0, x2, x3, eq` of a
+  //    W-written `ldrsh w2` and an X-written `ldrsh x3`. Each arm converts to
+  //    64 bits on its own, so -1 is 0xFFFFFFFF from the W arm and all ones
+  //    from the X arm (a shared uint32_t type would truncate the X arm).
+  const uint32_t w_csel_w_or_x[] = {0x79C00002u, 0x79800023u, 0xF100009Fu, 0x9A830040u, 0xD65F03C0u};
+  const std::string c_csel_w_or_x = decomp(w_csel_w_or_x, 5u, 0x4D00ULL, "csel_w_or_x", nullptr);
+  assert(c_csel_w_or_x.find("(uint64_t)(uint32_t)v1 : (uint64_t)v2") != std::string::npos);
   // 12. PR #10061 Devin review 4905927653: `ldr x1,[x0,#8]; ldr x0,[x1,#8]`
   //    reads the member at +8 of whatever a1 points to. A fixed nonzero offset
   //    does not prove that member has a1's element type, so the slot must not
@@ -405,7 +412,7 @@ static void test_pr2_review_regressions() {
   const std::string c_pair_data = decomp(w_pair_data, 3u, 0x3B00ULL, "pair_data_at1", nullptr);
   assert(c_pair_data.find("*)a1[1]") == std::string::npos);
 
-  // Compile and execute all 25 decompiled functions under C compiler with strict error flags.
+  // Compile and execute all 26 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -447,7 +454,7 @@ static void test_pr2_review_regressions() {
   std::fprintf(fp,
                "#include <stdint.h>\n"
                "struct Pair { uint32_t x; uint32_t y; };\n"
-               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                "int main(void) {\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
@@ -507,6 +514,9 @@ static void test_pr2_review_regressions() {
                "  if (load_via_ll_regidx(pslots, 1ull << 61) != 55u) return 27;\n"
                "  long long fslots[2] = {0, (long long)(uintptr_t)ua};\n"
                "  if (load_via_ll_field(fslots) != 55u) return 28;\n"
+               "  int16_t hm1 = -1;\n"
+               "  if ((uint64_t)csel_w_or_x(&hm1, &hm1, 0u, 0u, 0u) != 0xFFFFFFFFull) return 29;\n"
+               "  if ((uint64_t)csel_w_or_x(&hm1, &hm1, 0u, 0u, 1u) != UINT64_MAX) return 30;\n"
 
                "  return 0;\n"
                "}\n",
@@ -516,7 +526,7 @@ static void test_pr2_review_regressions() {
                c_pair_data.c_str(), c_ll_ptr.c_str(), c_ll_idx.c_str(),
                c_ll_neg.c_str(), c_ll_idx32.c_str(), c_ll_ldrsw.c_str(), c_ll_ldrsb.c_str(),
                c_u64_ldrsw.c_str(), c_u64_ldrsb.c_str(), c_ll_ptrload.c_str(), c_u64_regidx.c_str(),
-               c_ll_s64.c_str(), c_ll_regidx_ptr.c_str(), c_ll_field_ptr.c_str());
+               c_ll_s64.c_str(), c_ll_regidx_ptr.c_str(), c_ll_field_ptr.c_str(), c_csel_w_or_x.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
   const char* const_err_flag =
@@ -723,7 +733,7 @@ static void test_pr10061_review_regressions() {
   {
     const uint32_t w[] = {0x79C00022u, 0x79C00423u, 0xF100009Fu, 0x9A830045u, 0xF8657800u, 0xD65F03C0u};
     const std::string t = decompile_pr10061_case(w, 6u, 0x4B00ULL, "pr10061_csel_w_index", nullptr);
-    assert(t.find("? (uint32_t)v1 : (uint32_t)v3") != std::string::npos);
+    assert(t.find("? (uint64_t)(uint32_t)v1 : (uint64_t)(uint32_t)v3") != std::string::npos);
   }
   // Kilo 4906681334: a signed 32-bit compare of a 64-bit sum (`add x3,x1,x2;
   // cmp w3,#0; csel ..., lt`) types only the compared value; Guard

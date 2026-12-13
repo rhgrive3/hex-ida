@@ -3041,10 +3041,21 @@ struct LoweringCtx {
         // PR #10061 review 4906646401: a 64-bit GP CSEL Xd of W-written arms
         // (`ldrsh w2` typed int16_t) yields the zero-extended registers, so a
         // signed or sub-32-bit arm type goes through uint32_t, exactly as an
-        // address index does.
-        if (ins.op == OP_SELECT && ins.reg_class == REG_CLASS_GP && ins.width == 64u) {
-          t_expr = normalize_address_index(t_expr, ins.src1, pc, blk);
-          f_expr = normalize_address_index(f_expr, ins.src2, pc, blk);
+        // address index does. Review 4906710900: C's conditional operator
+        // converts both arms to their common type, which would turn an
+        // X-written `int16_t` arm into uint32_t as well; once an arm is
+        // normalized, each arm is converted to the 64-bit result type on its
+        // own. Pointer selects keep their arms.
+        if (ins.op == OP_SELECT && ins.reg_class == REG_CLASS_GP && ins.width == 64u &&
+            ty.ptr_depth == 0u && ty.kind != CTYPE_PTR && ty.kind != CTYPE_FUNC_PTR) {
+          CExpr* t_norm = normalize_address_index(t_expr, ins.src1, pc, blk);
+          CExpr* f_norm = normalize_address_index(f_expr, ins.src2, pc, blk);
+          if (t_norm != t_expr || f_norm != f_expr) {
+            const bool ty_int64 = (ty.kind == CTYPE_INT || ty.kind == CTYPE_UINT) && ty.width_bits == 64u;
+            const CType wide = ty_int64 ? ty : CType::u(64u);
+            t_expr = required_cast(wide, t_norm, pc, blk);
+            f_expr = required_cast(wide, f_norm, pc, blk);
+          }
         }
         return builder->make_ternary(cond, t_expr, f_expr, gp_w32_sel ? CType::u(32u) : ty, pc, blk);
       }
