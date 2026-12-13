@@ -26,8 +26,8 @@ is sound. A solver timeout or unknown is a failure, not a pass.
   1 <= k <= 0x100000), and shift-based sign-extension folding
   (`ASR(SHL(x, w - sb), w - sb) == SEXT(x, sb)`). The proof harness compiles
   and executes the actual production matchers (`print_c_function`,
-  `simplify_ir_expressions`, `run_ir_c_backend`) and cross-checks every
-  accepted and rejected rewrite directly against Z3.
+  `simplify_ir_expressions`, `run_ir_c_backend`) and cross-checks every cast
+  triple (accepted and rejected) and each emitted rewrite directly against Z3.
 
 Run: `python3 tools/validation/magic-division-proof.py` and `python3 tools/validation/cast-expr-simplify-proof.py` (Z3 CLI and C++20 compiler).
 The PR workflow runs these whenever their proof inputs change.

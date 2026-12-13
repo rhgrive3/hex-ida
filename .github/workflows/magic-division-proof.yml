@@ -2,10 +2,13 @@ name: Magic division proof
 on:
   pull_request:
     paths:
-      - 'cpp/src/decompiler/ir/c_printer.cpp'
-      - 'cpp/src/decompiler/ir/ir_c_backend.cpp'
-      - 'cpp/src/decompiler/ir/ir_expr_simplify.cpp'
+      - 'cpp/src/decompiler/ir/**'
       - 'cpp/src/decompiler/ida_passes_wasm.cpp'
+      - 'cpp/src/decompiler/mba_simplifier.cpp'
+      - 'cpp/src/decompiler/user_context.cpp'
+      - 'cpp/src/cfg/cfg_engine.cpp'
+      - 'cpp/src/analysis/til_engine.cpp'
+      - 'cpp/src/analysis/type_arena.cpp'
       - 'js/decompiler/ida-style.js'
       - 'tools/validation/magic-division-proof.py'
       - 'tools/validation/cast-expr-simplify-proof.py'
@@ -13,10 +16,13 @@ on:
   push:
     branches: [main]
     paths:
-      - 'cpp/src/decompiler/ir/c_printer.cpp'
-      - 'cpp/src/decompiler/ir/ir_c_backend.cpp'
-      - 'cpp/src/decompiler/ir/ir_expr_simplify.cpp'
+      - 'cpp/src/decompiler/ir/**'
       - 'cpp/src/decompiler/ida_passes_wasm.cpp'
+      - 'cpp/src/decompiler/mba_simplifier.cpp'
+      - 'cpp/src/decompiler/user_context.cpp'
+      - 'cpp/src/cfg/cfg_engine.cpp'
+      - 'cpp/src/analysis/til_engine.cpp'
+      - 'cpp/src/analysis/type_arena.cpp'
       - 'js/decompiler/ida-style.js'
       - 'tools/validation/magic-division-proof.py'
       - 'tools/validation/cast-expr-simplify-proof.py'

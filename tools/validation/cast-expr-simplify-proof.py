@@ -281,7 +281,10 @@ static void probe_neg_offset() {
     const char* semi = strchr(ret_pos, ';');
     char expr_buf[256]{};
     const size_t n = semi ? static_cast<size_t>(semi - (ret_pos + 7)) : 0u;
-    if (n >= sizeof(expr_buf)) return;
+    if (n >= sizeof(expr_buf)) {
+      fprintf(stderr, "PROBE_NEGOFF_LONG_EXPR\n");
+      return;
+    }
     memcpy(expr_buf, ret_pos + 7, n);
     expr_buf[n] = '\0';
     printf("NEGOFF %u %s %llu | %s\n",
@@ -485,24 +488,36 @@ def main() -> int:
             )
             z3_checks.append((f"prod_sext_w{w}_s{s1}_{s2}_sb{sb}", body))
 
-    # 2d. Production negative-offset observations: parse every emitted C expr
-    #     from `run_ir_c_backend` and prove exact bit-vector equivalence in Z3.
+    # 2d. Production negative-offset observations: parse the COMPLETE emitted C
+    #     expression from `run_ir_c_backend` (failing closed on any unmodeled
+    #     syntax) and prove exact bit-vector equivalence in Z3.
+    if len(negoff_obs) != 42:
+        raise AssertionError(f"Expected 42 NEGOFF observations from production backend, got {len(negoff_obs)}")
     negoff_check_start = len(z3_checks)
-    expr_re = re.compile(r"([+-])\s*(0x[0-9a-fA-F]+|[0-9]+)(?:ULL|U)?\b")
+    ident_re = re.compile(r"^(?:\((?:uint32_t|uint64_t)\))?a1$")
+    bin_re = re.compile(
+        r"^(?:\((?:uint32_t|uint64_t)\))?a1\s*([+-])\s*"
+        r"(?:\((?:uint32_t|uint64_t)\))?(0x[0-9a-fA-F]+|[0-9]+)(?:ULL|U)?$"
+    )
     for w, ir_op, c_val, expr in negoff_obs:
         orig_bv = "bvadd" if ir_op == "add" else "bvsub"
         mask = (1 << w) - 1
         c_masked = c_val & mask
-        m = expr_re.search(expr)
-        if not m:
-            # e.g. `a1` when `c == 0` is folded away
-            if c_masked == 0:
-                rhs_smt = "x"
-            else:
-                raise AssertionError(f"Could not parse backend expr for ({w}, {ir_op}, {c_val:#x}): {expr}")
+        stripped = expr.strip()
+        if ident_re.fullmatch(stripped):
+            rhs_smt = "x"
         else:
+            m = bin_re.fullmatch(stripped)
+            if not m:
+                raise AssertionError(
+                    f"Unmodeled backend NEGOFF expression for ({w}, {ir_op}, {c_val:#x}): {stripped!r}"
+                )
             emitted_op = "bvadd" if m.group(1) == "+" else "bvsub"
-            emitted_k = int(m.group(2), 0) & mask
+            emitted_k = int(m.group(2), 0)
+            if emitted_k < 0 or emitted_k > mask:
+                raise AssertionError(
+                    f"Emitted constant {emitted_k:#x} out of {w}-bit range in {stripped!r}"
+                )
             rhs_smt = f"({emitted_op} x (_ bv{emitted_k} {w}))"
         body = (
             f"(declare-const x (_ BitVec {w}))\n"

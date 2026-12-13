@@ -779,12 +779,12 @@ static inline const char* cmp_op_str(CCmpOp op) {
   return " == ";
 }
 
-// Per-function O(1) name -> CDecl* lookup index (PR #10060 HeyDeer review).
-// Uses a 256-slot stack table for <= 128 decls (zero arena cost) and an
-// arena-allocated power-of-2 open-addressed table for larger functions so
-// declared_var_type / printed_type never degenerate to O(L^2).
+// Per-function O(1) name -> CDecl* lookup index (PR #10060 HeyDeer/Cubic review).
+// Uses a 2048-slot stack table for <= 1024 decls (zero arena cost) and only
+// spills to an arena-allocated power-of-2 table when the arena has sufficient
+// headroom beyond the full output text budget so text growth can never OOM.
 struct VarDeclIndex {
-  static constexpr uint32_t kInlineCap = 256u;
+  static constexpr uint32_t kInlineCap = 2048u;
   static constexpr uint32_t kEmpty = 0xFFFFFFFFu;
 
   uint32_t inline_slots[kInlineCap]{};
@@ -828,7 +828,7 @@ struct VarDeclIndex {
     }
   }
 
-  void build(const CFuncAst& f, hex::Arena& arena) {
+  void build(const CFuncAst& f, hex::Arena& arena, size_t reserve_text_bytes) {
     func = &f;
     ready = false;
     slots = nullptr;
@@ -850,9 +850,12 @@ struct VarDeclIndex {
       }
       if (needed < total * 2ULL) return;
       cap = static_cast<uint32_t>(needed);
-      // Avoid starving the output text arena on tiny synthetic arenas.
+      // Never starve the output text buffer: require 2x max_text_bytes headroom
+      // (covering geometric buffer doubling) plus the table itself.
+      const size_t table_bytes = static_cast<size_t>(cap) * sizeof(uint32_t);
       const size_t avail = (arena.capacity() > arena.used()) ? (arena.capacity() - arena.used()) : 0u;
-      if (avail < static_cast<size_t>(cap) * sizeof(uint32_t) * 2u) return;
+      const size_t headroom = (reserve_text_bytes <= (SIZE_MAX / 2u)) ? (reserve_text_bytes * 2u) : SIZE_MAX;
+      if (headroom > SIZE_MAX - table_bytes || avail < table_bytes + headroom) return;
       slots = arena.alloc<uint32_t>(cap);
       if (!slots) return;
     }
@@ -956,7 +959,7 @@ class CPrinter {
     // consumes the arena budget of a large function's text.
     CallExternSet call_decls;
     VarDeclIndex var_index;
-    var_index.build(func, arena_);
+    var_index.build(func, arena_, max_text_bytes_);
     call_decls_ = nullptr;
     cur_func_ = &func;
     var_decl_index_ = &var_index;

@@ -2567,7 +2567,7 @@ struct LoweringCtx {
           // sign-extends raw GP register bits, never numeric float-to-int conversion.
           // Failing input: float-typed GP register holding 1.0f (0x3f800000), shl 24 + asr 24
           // expected 0; numeric (int8_t)1.0f produced 1.
-          // Regression: cpp/tests/test_ir_c_backend_native.cpp (test_pr1_sext_fp_raw_bits).
+          // Regression: cpp/tests/test_ir_c_backend_native.cpp (test_negative_const_add_sub_and_shift_sext_readability).
           src = integer_register_bits(src, pc, blk);
         }
         if (src_bits > 0u && src_bits < dst_bits) {
