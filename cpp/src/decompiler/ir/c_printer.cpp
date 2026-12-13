@@ -2648,7 +2648,7 @@ class CPrinter {
   // Failing input: `v` declared uint32_t (= 1), AST node annotated float,
   // `((union { float from; uint32_t to; }){ .from = v }).to` -> expected 0x3f800000,
   // eliding the bitcast produced 1.
-  // Regression: cpp/tests/test_c_printer_native.cpp (test_pr1_cast_collapse_and_bitcast_elision).
+  // Regression: cpp/tests/test_c_printer_native.cpp (test_heydeer_bitcast_from_budget_and_var_index).
   static bool bitcast_from_preserves_bits(const CType& emitted_src, const CType& field_from) {
     if (!emitted_src.is_known() || !field_from.is_known()) return false;
     const CType norm_src = normalize_decl_type(emitted_src);

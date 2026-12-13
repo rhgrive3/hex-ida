@@ -3413,29 +3413,6 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
     }
     CHECK(cc_bin != nullptr);
 
-    const char* tmp_env = std::getenv("TMPDIR");
-    std::string dir_tmpl = (tmp_env && tmp_env[0] != '\0') ? std::string(tmp_env) : std::string("/tmp");
-    while (!dir_tmpl.empty() && dir_tmpl.back() == '/') dir_tmpl.pop_back();
-    dir_tmpl += "/hex_pr10060_reg_XXXXXX";
-    std::vector<char> tmpl_buf(dir_tmpl.begin(), dir_tmpl.end());
-    tmpl_buf.push_back('\0');
-    char* created_dir = mkdtemp(tmpl_buf.data());
-    CHECK(created_dir != nullptr);
-
-    struct TempDirGuard {
-      std::string dir;
-      std::string c_file;
-      std::string bin_file;
-      void cleanup() const {
-        if (!c_file.empty()) std::remove(c_file.c_str());
-        if (!bin_file.empty()) std::remove(bin_file.c_str());
-        if (!dir.empty()) rmdir(dir.c_str());
-      }
-      ~TempDirGuard() { cleanup(); }
-    } guard{std::string(created_dir),
-            std::string(created_dir) + "/reg.c",
-            std::string(created_dir) + "/reg.bin"};
-
     // PR #10060 HeyDeer Finding #2: float-typed GP register passed through
     // ASR(SHL(x, 24), 24) -> OP_SEXT(x, 8) must sign-extend raw GP bits
     // (1.0f = 0x3f800000 -> low byte 0x00 -> 0, NOT numeric (int8_t)1.0f == 1).
@@ -3498,6 +3475,29 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
       c_fp_sext.assign(r.printed.text, r.printed.text_len);
       CHECK(c_fp_sext.find("union { float from; uint32_t to; }") != std::string::npos);
     }
+
+    const char* tmp_env = std::getenv("TMPDIR");
+    std::string dir_tmpl = (tmp_env && tmp_env[0] != '\0') ? std::string(tmp_env) : std::string("/tmp");
+    while (!dir_tmpl.empty() && dir_tmpl.back() == '/') dir_tmpl.pop_back();
+    dir_tmpl += "/hex_pr10060_reg_XXXXXX";
+    std::vector<char> tmpl_buf(dir_tmpl.begin(), dir_tmpl.end());
+    tmpl_buf.push_back('\0');
+    char* created_dir = mkdtemp(tmpl_buf.data());
+    CHECK(created_dir != nullptr);
+
+    struct TempDirGuard {
+      std::string dir;
+      std::string c_file;
+      std::string bin_file;
+      void cleanup() const {
+        if (!c_file.empty()) std::remove(c_file.c_str());
+        if (!bin_file.empty()) std::remove(bin_file.c_str());
+        if (!dir.empty()) rmdir(dir.c_str());
+      }
+      ~TempDirGuard() { cleanup(); }
+    } guard{std::string(created_dir),
+            std::string(created_dir) + "/reg.c",
+            std::string(created_dir) + "/reg.bin"};
 
     std::FILE* fp = std::fopen(guard.c_file.c_str(), "w");
     if (!fp) { guard.cleanup(); CHECK(false); }
