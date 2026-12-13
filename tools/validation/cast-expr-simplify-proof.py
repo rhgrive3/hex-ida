@@ -180,7 +180,6 @@ static void probe_shift_sext() {
       for (int i2 = 0; i2 < 12; ++i2) {
         const uint64_t s1 = shifts[i1];
         const uint64_t s2 = shifts[i2];
-        if (s1 >= w || s2 >= w) continue;
 
         IrInst insts[8]{};
         insts[0].block = 0u; insts[0].op = OP_PARAM; insts[0].width = w;
@@ -480,34 +479,46 @@ def main() -> int:
             sext_rewritten.append((w, s1, s2, sb))
             if sb == 0 or sb >= w:
                 raise AssertionError(f"Production shift-sext produced invalid sb={sb} for w={w}")
+            eff_s1 = s1 & (w - 1)
+            eff_s2 = s2 & (w - 1)
             body = (
                 f"(declare-const x (_ BitVec {w}))\n"
                 f"(assert (distinct "
-                f"(bvashr (bvshl x (_ bv{s1} {w})) (_ bv{s2} {w})) "
+                f"(bvashr (bvshl x (_ bv{eff_s1} {w})) (_ bv{eff_s2} {w})) "
                 f"((_ sign_extend {w - sb}) ((_ extract {sb - 1} 0) x))))"
             )
             z3_checks.append((f"prod_sext_w{w}_s{s1}_{s2}_sb{sb}", body))
 
     # 2d. Production negative-offset observations: parse the COMPLETE emitted C
     #     expression from `run_ir_c_backend` (failing closed on any unmodeled
-    #     syntax) and prove exact bit-vector equivalence in Z3.
+    #     syntax or mismatched/narrowing cast width) and prove exact bit-vector
+    #     equivalence in Z3.
     if len(negoff_obs) != 42:
         raise AssertionError(f"Expected 42 NEGOFF observations from production backend, got {len(negoff_obs)}")
     negoff_check_start = len(z3_checks)
-    ident_re = re.compile(r"^(?:\((?:uint32_t|uint64_t)\))?a1$")
-    bin_re = re.compile(
-        r"^(?:\((?:uint32_t|uint64_t)\))?a1\s*([+-])\s*"
-        r"(?:\((?:uint32_t|uint64_t)\))?(0x[0-9a-fA-F]+|[0-9]+)(?:ULL|U)?$"
-    )
+    ident_re_by_w = {
+        w: re.compile(rf"^(?:\(uint{w}_t\))?a1$") for w in (32, 64)
+    }
+    bin_re_by_w = {
+        w: re.compile(
+            rf"^(?:\(uint{w}_t\))?a1\s*([+-])\s*"
+            rf"(?:\(uint{w}_t\))?(0x[0-9a-fA-F]+|[0-9]+)(?:ULL|U)?$"
+        )
+        for w in (32, 64)
+    }
+    # Self-check (HeyDeer Finding #3): a narrowing cast like `(uint32_t)a1 - 1`
+    # on a 64-bit op MUST be rejected by the parser rather than treated as 64-bit.
+    assert bin_re_by_w[64].fullmatch("(uint32_t)a1 - 1") is None
+    assert ident_re_by_w[64].fullmatch("(uint32_t)a1") is None
     for w, ir_op, c_val, expr in negoff_obs:
         orig_bv = "bvadd" if ir_op == "add" else "bvsub"
         mask = (1 << w) - 1
         c_masked = c_val & mask
         stripped = expr.strip()
-        if ident_re.fullmatch(stripped):
+        if ident_re_by_w[w].fullmatch(stripped):
             rhs_smt = "x"
         else:
-            m = bin_re.fullmatch(stripped)
+            m = bin_re_by_w[w].fullmatch(stripped)
             if not m:
                 raise AssertionError(
                     f"Unmodeled backend NEGOFF expression for ({w}, {ir_op}, {c_val:#x}): {stripped!r}"
@@ -588,7 +599,16 @@ def main() -> int:
                 f"UNSOUND PRODUCTION SHIFT-SEXT: simplify_ir_expressions rewrote "
                 f"(w={w}, s1={s1}, s2={s2}) -> OP_SEXT(sb={sb}) but Z3 returned {got}!"
             )
-    expected_sext = {(64, 56, 56, 8), (64, 48, 48, 16), (64, 32, 32, 32), (32, 24, 24, 8), (32, 16, 16, 16)}
+    probe_shifts = (0, 1, 7, 8, 15, 16, 24, 31, 32, 48, 56, 63)
+    expected_sext = {
+        (w, s1, s2, w - (s1 & (w - 1)))
+        for w in (32, 64)
+        for s1 in probe_shifts
+        for s2 in probe_shifts
+        if (s1 & (w - 1)) == (s2 & (w - 1))
+        and (w - (s1 & (w - 1))) in (8, 16, 32)
+        and (w - (s1 & (w - 1))) < w
+    }
     if set(sext_rewritten) != expected_sext:
         raise AssertionError(
             f"Production shift-sext set mismatch: got {sorted(sext_rewritten)}, expected {sorted(expected_sext)}"

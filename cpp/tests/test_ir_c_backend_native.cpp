@@ -3476,6 +3476,60 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
       CHECK(c_fp_sext.find("union { float from; uint32_t to; }") != std::string::npos);
     }
 
+    // PR #10060 HeyDeer Finding #1 (round 2): float-typed GP register passed through
+    // OP_ZEXT(x, 8) (UXTB) must zero-extend raw GP bits (1.0f = 0x3f800000 -> 0, NOT 1).
+    std::string c_fp_zext;
+    {
+      hex::Arena oa, sa, ta;
+      static uint8_t ty_mem2[64 * 1024];
+      oa.init_fixed(out_mem, sizeof(out_mem));
+      sa.init_fixed(scr_mem, sizeof(scr_mem));
+      ta.init_fixed(ty_mem2, sizeof(ty_mem2));
+
+      IrInst insts[4]{};
+      insts[0].block = 0u; insts[0].op = OP_PARAM; insts[0].width = 32u;
+      insts[0].reg_class = REG_CLASS_GP; insts[0].slot = 0u; insts[0].pc = 0x5100ULL;
+      insts[1].block = 0u; insts[1].op = OP_ZEXT; insts[1].width = 32u;
+      insts[1].reg_class = REG_CLASS_GP; insts[1].src0 = 0u; insts[1].imm = 8ULL; insts[1].pc = 0x5104ULL;
+
+      uint32_t inst_count = 2u;
+      BlockTerm terms[1]{};
+      terms[0].op = TERM_RET;
+      terms[0].val = 1u;
+      terms[0].pc = 0x5108ULL;
+
+      IrTypeMap tmap{};
+      tmap.value_count = 2u;
+      tmap.types = ta.alloc<IrType>(2u);
+      tmap.sources = ta.alloc<TypeSource>(2u);
+      tmap.types[0] = IrType::float32();
+      tmap.sources[0] = TypeSource::INFERRED;
+      tmap.types[1] = IrType::unknown();
+      tmap.sources[1] = TypeSource::NONE;
+
+      const uint64_t baddrs[1] = {0x5100ULL};
+      IrCBackendInput in{};
+      in.insts = insts;
+      in.io_inst_count = &inst_count;
+      in.inst_cap = 4u;
+      in.block_terms = terms;
+      in.block_count = 1u;
+      in.entry_block = 0u;
+      in.block_addrs = baddrs;
+      in.types = &tmap;
+
+      IrCBackendConfig cfg{};
+      cfg.ret_type = CType::u(32u);
+      cfg.printer.emit_function_header = true;
+      cfg.printer.elide_redundant_casts = true;
+      cfg.naming.default_func_name = "zext_fp_raw_bits";
+      cfg.naming.default_func_name_len = 16u;
+      const IrCBackendResult r = run_ir_c_backend(oa, sa, in, cfg);
+      CHECK(r.ok && r.printed.ok && r.printed.text != nullptr);
+      c_fp_zext.assign(r.printed.text, r.printed.text_len);
+      CHECK(c_fp_zext.find("union { float from; uint32_t to; }") != std::string::npos);
+    }
+
     const char* tmp_env = std::getenv("TMPDIR");
     std::string dir_tmpl = (tmp_env && tmp_env[0] != '\0') ? std::string(tmp_env) : std::string("/tmp");
     while (!dir_tmpl.empty() && dir_tmpl.back() == '/') dir_tmpl.pop_back();
@@ -3502,7 +3556,7 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
     std::FILE* fp = std::fopen(guard.c_file.c_str(), "w");
     if (!fp) { guard.cleanup(); CHECK(false); }
     std::fprintf(fp,
-                 "#include <stdint.h>\n#include <stdio.h>\n%s\n%s\n%s\n%s\n"
+                 "#include <stdint.h>\n#include <stdio.h>\n%s\n%s\n%s\n%s\n%s\n"
                  "int main(void) {\n"
                  "  if ((uint32_t)csel_w_neg_lsr(0) != 15u) return 1;\n"
                  "  if ((uint32_t)csel_w_neg_lsr(1) != 15u) return 2;\n"
@@ -3514,9 +3568,11 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
                  "  if ((uint32_t)sext_fp_raw_bits(1.0f) != 0u) return 8;\n"
                  "  union { uint32_t u; float f; } u_neg = { 0x3f8000ffu };\n"
                  "  if ((uint32_t)sext_fp_raw_bits(u_neg.f) != 0xffffffffu) return 9;\n"
+                 "  if ((uint32_t)zext_fp_raw_bits(1.0f) != 0u) return 10;\n"
+                 "  if ((uint32_t)zext_fp_raw_bits(u_neg.f) != 0xffu) return 11;\n"
                  "  return 0;\n"
                  "}\n",
-                 c_sext.c_str(), c1.c_str(), c2.c_str(), c_fp_sext.c_str());
+                 c_sext.c_str(), c1.c_str(), c2.c_str(), c_fp_sext.c_str(), c_fp_zext.c_str());
     const int close_rc = std::fclose(fp);
     if (close_rc != 0) { guard.cleanup(); CHECK(false); }
     const int cc_rc = run_argv({cc_bin, "-x", "c", "-std=gnu11", "-O1",

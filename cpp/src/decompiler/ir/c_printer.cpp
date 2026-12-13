@@ -828,7 +828,7 @@ struct VarDeclIndex {
     }
   }
 
-  void build(const CFuncAst& f, hex::Arena& arena, size_t reserve_text_bytes) {
+  void build(const CFuncAst& f, hex::Arena& arena, size_t reserve_text_bytes, uint32_t max_linemap_entries) {
     func = &f;
     ready = false;
     slots = nullptr;
@@ -850,11 +850,23 @@ struct VarDeclIndex {
       }
       if (needed < total * 2ULL) return;
       cap = static_cast<uint32_t>(needed);
-      // Never starve the output text buffer: require 2x max_text_bytes headroom
-      // (covering geometric buffer doubling) plus the table itself.
+      // Guard PR1-VARINDEX-HEADROOM (PR #10060 HeyDeer review):
+      // Never starve CPrinter's arena output buffer or line map.
+      // Text buffer doubling (256 -> ... -> 2^k) plus final (max_text_bytes + 1)
+      // consumes strictly < 3 * max_text_bytes + 4096 bytes. Line-map Vec doubling
+      // consumes strictly < 3 * max_linemap_entries * sizeof(HexLineMapEntry) + 4096.
       const size_t table_bytes = static_cast<size_t>(cap) * sizeof(uint32_t);
       const size_t avail = (arena.capacity() > arena.used()) ? (arena.capacity() - arena.used()) : 0u;
-      const size_t headroom = (reserve_text_bytes <= (SIZE_MAX / 2u)) ? (reserve_text_bytes * 2u) : SIZE_MAX;
+      if (reserve_text_bytes > (SIZE_MAX - 4096u) / 3u) return;
+      const size_t text_reserve = reserve_text_bytes * 3u + 4096u;
+      size_t lm_reserve = 0u;
+      if (max_linemap_entries > 0u) {
+        const size_t lm_mult = 3u * sizeof(HexLineMapEntry);
+        if (static_cast<size_t>(max_linemap_entries) > (SIZE_MAX - 4096u) / lm_mult) return;
+        lm_reserve = static_cast<size_t>(max_linemap_entries) * lm_mult + 4096u;
+      }
+      if (lm_reserve > SIZE_MAX - text_reserve) return;
+      const size_t headroom = text_reserve + lm_reserve;
       if (headroom > SIZE_MAX - table_bytes || avail < table_bytes + headroom) return;
       slots = arena.alloc<uint32_t>(cap);
       if (!slots) return;
@@ -873,27 +885,7 @@ struct VarDeclIndex {
   }
 
   bool find(hex::StringView name, CType* out) const {
-    if (!func || name.empty()) return false;
-    if (!ready) {
-      // Fallback only when index could not be allocated (e.g. tiny arena).
-      const uint32_t pcnt = func->params ? func->param_count : 0u;
-      const uint32_t lcnt = func->locals ? func->local_count : 0u;
-      if (static_cast<uint64_t>(pcnt) + static_cast<uint64_t>(lcnt) > 256ULL) return false;
-      for (uint32_t i = 0u; i < pcnt; ++i) {
-        if (func->params[i].name == name) {
-          if (out) *out = func->params[i].type;
-          return true;
-        }
-      }
-      for (uint32_t i = 0u; i < lcnt; ++i) {
-        if (func->locals[i].name == name) {
-          if (out) *out = func->locals[i].type;
-          return true;
-        }
-      }
-      return false;
-    }
-    if (!slots) return false;
+    if (!func || name.empty() || !ready || !slots) return false;
     uint32_t pos = fnv1a(name) & mask;
     for (uint32_t probe = 0u; probe <= mask; ++probe) {
       const uint32_t cur = slots[pos];
@@ -959,7 +951,7 @@ class CPrinter {
     // consumes the arena budget of a large function's text.
     CallExternSet call_decls;
     VarDeclIndex var_index;
-    var_index.build(func, arena_, max_text_bytes_);
+    var_index.build(func, arena_, max_text_bytes_, opts_.max_linemap_entries);
     call_decls_ = nullptr;
     cur_func_ = &func;
     var_decl_index_ = &var_index;

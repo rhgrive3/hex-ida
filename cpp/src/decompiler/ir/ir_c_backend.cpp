@@ -2597,6 +2597,16 @@ struct LoweringCtx {
       }
       case OP_ZEXT: {
         CExpr* src = build_val_expr(ins.src0, depth + 1u);
+        if (ins.reg_class == REG_CLASS_GP && src &&
+            src->type.kind == CTYPE_FLOAT && src->type.ptr_depth == 0u) {
+          // Guard PR1-ZEXT-FP-BITS (PR #10060 HeyDeer review):
+          // AArch64 GP OP_ZEXT (UXTB/UXTH/UXTW) zero-extends raw GP register bits,
+          // never numeric float-to-int conversion.
+          // Failing input: float-typed GP register holding 1.0f (0x3f800000), uxtb
+          // expected 0; numeric (uint8_t)1.0f produced 1.
+          // Regression: cpp/tests/test_ir_c_backend_native.cpp (test_negative_const_add_sub_and_shift_sext_readability).
+          src = integer_register_bits(src, pc, blk);
+        }
         const uint8_t src_bits =
             (ins.imm == 8ULL || ins.imm == 16ULL || ins.imm == 32ULL)
                 ? static_cast<uint8_t>(ins.imm)
