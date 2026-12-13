@@ -11,8 +11,12 @@ import { fitCalibration } from '../js/calib.js';
   const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const pinnedPlaywright = pkg.devDependencies?.playwright;
   assert.match(pinnedPlaywright ?? '', /^\d+\.\d+\.\d+$/);
+  const escaped = pinnedPlaywright.replaceAll('.', '\\.');
   const workflow = fs.readFileSync(new URL('../.github/workflows/ui-regression.yml', import.meta.url), 'utf8');
-  assert.ok(workflow.includes(`playwright@${pinnedPlaywright}`), `expected playwright@${pinnedPlaywright} in ui-regression.yml`);
+  assert.match(workflow, new RegExp(`playwright@${escaped}(?![\\d.])`));
+  assert.match(workflow, new RegExp(`v!==['"]${escaped}['"]`));
+  assert.match(workflow, new RegExp(`playwright-\\$\\{\\{\\s*runner\\.os\\s*\\}\\}-${escaped}-chromium-v1\\b`));
+  assert.match(workflow, new RegExp(`mcr\\.microsoft\\.com/playwright:v${escaped}-noble\\b`));
   assert.match(workflow, /npx --no-install playwright install/);
   assert.doesNotMatch(workflow, /npm install --no-save playwright\s*$/m);
 }
