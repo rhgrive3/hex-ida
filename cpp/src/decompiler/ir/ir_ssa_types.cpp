@@ -2294,10 +2294,13 @@ HexStatus propagate_ssa_types(
         } else if (bytes == 8u) {
           const uint32_t val_id = (ins.op == OP_MEM_STORE) ? ins.src1 : i;
           const IrType& vt = ctx.valid_val(val_id) ? ctx.type_at(val_id) : IrType::unknown();
-          // PR #10061 review 4905572467: a STRUCT_OFFSET value is an
-          // address (`a2 + 8`), so storing it through the web makes the
-          // element a pointer (`void**`), not `uint64_t`.
-          if (is_pointer_like(vt)) {
+          // PR #10061 review 4905572467: a STRUCT_OFFSET value with no
+          // aggregate width is an address (`a2 + 8`), so storing it through
+          // the web makes the element a pointer (`void**`), not `uint64_t`.
+          // A STRUCT_OFFSET with bit_width != 0 is a by-value aggregate (see
+          // the ABI type descriptor above), which stays an integer element.
+          if (vt.kind == TypeKind::PTR ||
+              (vt.kind == TypeKind::STRUCT_OFFSET && vt.bit_width == 0u)) {
             ek = EK_VOID_PTR;
           } else {
             ek = is_s ? EK_I64 : EK_U64;
