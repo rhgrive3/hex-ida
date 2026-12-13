@@ -968,12 +968,22 @@ struct LoweringCtx {
 
   static bool ptr_needs_cast(const CType& pt, const CType& elem_ty, bool for_store = false) {
     if (pt.ptr_depth != elem_ty.ptr_depth + 1u) return true;
-    // Guard PR2-CONST-STORE (PR #10061 Devin review):
-    // Writing through a `const T*` without casting away `const` fails C compilation
-    // (`assignment of read-only location`). Always cast on stores when pointee is const.
-    // Failing input: `str w1, [x0]; ret` with user type `const uint32_t*` on a1.
+    // Guard PR2-CONST-STORE (PR #10061 Devin review #3 & #5):
+    // In this CType model, `is_const` prints before the base type (`const T*` or `const T**`).
+    // - When ptr_depth == 1 (`const T*`), `*p` is a read-only object: stores MUST cast away const.
+    // - When ptr_depth >= 2 (`const T**`), `*p` is a writable `const T*` slot:
+    //   storing a `const`-pointee into non-const `void**` must cast to `const void**`,
+    //   and loading a non-const `elem_ty` from `const void**` must cast to avoid discarding const.
+    // Failing inputs:
+    //   1) `str w1, [x0]; ret` with `const uint32_t* a1` (assignment of read-only location)
+    //   2) `str x1, [x0]; ret` with `const void** a1, const uint32_t* a2` (discarded-qualifiers)
     // Regression: cpp/tests/test_ir_decompile_e2e_native.cpp (test_pr2_review_regressions).
-    if (for_store && pt.is_const) return true;
+    if (pt.ptr_depth == 1u) {
+      if (for_store && pt.is_const) return true;
+    } else {
+      if (for_store && !pt.is_const && elem_ty.is_const) return true;
+      if (!for_store && pt.is_const && !elem_ty.is_const) return true;
+    }
     const CTypeKind pk = pt.kind;
     if (pk == CTYPE_VOID) {
       // Dereferencing void* is invalid C, but dereferencing void** (ptr_depth >= 2) yields void*.
@@ -1009,6 +1019,18 @@ struct LoweringCtx {
     };
     const auto pointer_index = [](const CExpr* expr) {
       return expr && (expr->type.kind == CTYPE_PTR || expr->type.ptr_depth > 0u);
+    };
+    // Guard PR2-CONST-STRUCT-STORE (PR #10061 Cubic P2):
+    // Storing to a field of a `const Struct*` (`a1->field = v` or `a1[i].field = v`)
+    // fails C compilation (`assignment of member in read-only object`).
+    // Cast the base pointer to non-const before forming the field lvalue on stores.
+    const auto strip_const_ptr_for_store = [&](CExpr* b_expr) -> CExpr* {
+      if (!for_store || !b_expr || !b_expr->type.is_const || b_expr->type.ptr_depth != 1u) {
+        return b_expr;
+      }
+      CType nc = b_expr->type;
+      nc.is_const = false;
+      return builder->make_cast(nc, b_expr, pc, blk);
     };
     if (ptr_accesses && inst_idx < inst_count) {
       const PtrAccessInfo& pa = ptr_accesses->get(inst_idx);
@@ -1067,13 +1089,15 @@ struct LoweringCtx {
         const char* fname = resolve_ir_struct_field_name(user_ctx, name_table, pa.base_val, off32);
         CExpr* base = build_val_expr(pa.base_val, depth + 1u);
         if (fname && fname[0] != '\0') {
-          return builder->make_field(base, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
+          CExpr* field_base = strip_const_ptr_for_store(base);
+          return builder->make_field(field_base, hex::StringView(fname, cstr_len_bounded(fname, kIrNameCap)),
                                      true, elem_ty, pc, blk);
         }
         if (base != nullptr && is_struct_ptr_type(base->type)) {
+          CExpr* field_base = strip_const_ptr_for_store(base);
           char fbuf[32];
           const uint32_t fn = format_prefixed_hex("field_0x", static_cast<uint64_t>(pa.field_offset), fbuf, sizeof(fbuf));
-          return builder->make_field(base, hex::StringView(fbuf, fn), true, elem_ty, pc, blk);
+          return builder->make_field(field_base, hex::StringView(fbuf, fn), true, elem_ty, pc, blk);
         }
         // Uniformly typed scalar/void** pointer with non-negative aligned element offset:
         // emit `*base` (offset 0) or `base[k]` (offset k * sizeof(T)) directly.
@@ -1107,7 +1131,7 @@ struct LoweringCtx {
                                                                static_cast<uint32_t>(pa.field_offset))
                                 : nullptr;
         if (fname && fname[0] != '\0') {
-          CExpr* base = build_val_expr(pa.base_val, depth + 1u);
+          CExpr* base = strip_const_ptr_for_store(build_val_expr(pa.base_val, depth + 1u));
           CExpr* idx = build_val_expr(pa.index_val, depth + 1u);
           if (pointer_index(idx)) return original_byte_lvalue();
           CExpr* elem = builder->make_index(base, idx, CType::unknown(), pc, blk);
@@ -6375,7 +6399,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           rhs = lctx.bridge_scalar_fp_bits(rhs, static_cast<uint8_t>(bytes * 8u), ins.pc, b);
         }
       }
-      const CType vp_override = CType::ptr_to(CType::void_t());
+      CType vp_override = CType::ptr_to(CType::void_t());
       const CType* store_override = nullptr;
       if (bytes == 8u && !is_fp && rhs && rhs->type.ptr_depth > 0u) {
         uint32_t base_v = ins.src0;
@@ -6387,6 +6411,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
         const CType base_ct = resolve_inst_ctype(builder, input.insts, inst_count, base_v, input.types, input.call_abi, false);
         if (base_ct.kind == CTYPE_VOID && base_ct.ptr_depth == 2u) {
+          vp_override.is_const = base_ct.is_const || rhs->type.is_const;
           store_override = &vp_override;
         }
       }
@@ -7562,7 +7587,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         const CType& pty = params[k].type;
         const CType& aty = arg->type;
         if (pty.ptr_depth > 0u) {
-          if (aty.ptr_depth == 0u || (!pty.equals(aty) && !is_void_ptr(pty) && !is_void_ptr(aty))) {
+          const bool compat_void_param = is_void_ptr(pty) && (!aty.is_const || pty.is_const);
+          if (aty.ptr_depth == 0u || (!pty.equals(aty) && !compat_void_param)) {
             ce->args[k] = builder.make_cast(pty, arg, arg->source_addr, arg->source_block);
           }
         } else if (aty.ptr_depth > 0u && (pty.kind == CTYPE_UINT || pty.kind == CTYPE_INT)) {

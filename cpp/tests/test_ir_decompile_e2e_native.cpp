@@ -137,7 +137,8 @@ static void test_pr2_review_regressions() {
     in.abi_variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
     in.user_ctx = uctx;
     IrV2Result r{};
-    assert(decompile_arm64_ir_v2(out, scr, in, &r) == HEX_OK);
+    const HexStatus st = decompile_arm64_ir_v2(out, scr, in, &r);
+    assert(st == HEX_OK);
     assert(r.text != nullptr && r.text_len > 0u);
     return std::string(r.text, r.text_len);
   };
@@ -160,7 +161,10 @@ static void test_pr2_review_regressions() {
   const uint32_t w_const_store[] = {0xB9000001u, 0xB9000801u, 0xD65F03C0u};
   hex::decompiler::UserDecompileContext uctx_store{};
   uctx_store.reset();
-  assert(uctx_store.add_var_type("a1", 2u, "const uint32_t*", 15u) == HEX_OK);
+  {
+    const HexStatus st = uctx_store.add_var_type("a1", 2u, "const uint32_t*", 15u);
+    assert(st == HEX_OK);
+  }
   const std::string c_const_store = decomp(w_const_store, 3u, 0x3200ULL, "store_const_u32", &uctx_store);
   assert(c_const_store.find("const uint32_t* a1") != std::string::npos);
 
@@ -169,12 +173,49 @@ static void test_pr2_review_regressions() {
   const uint32_t w_ret_const[] = {0x34000062u, 0xAA0103E0u, 0xD65F03C0u, 0xD65F03C0u};
   hex::decompiler::UserDecompileContext uctx_ret{};
   uctx_ret.reset();
-  assert(uctx_ret.add_var_type("a1", 2u, "const uint32_t*", 15u) == HEX_OK);
-  assert(uctx_ret.add_var_type("a2", 2u, "uint64_t*", 9u) == HEX_OK);
+  {
+    const HexStatus st1 = uctx_ret.add_var_type("a1", 2u, "const uint32_t*", 15u);
+    const HexStatus st2 = uctx_ret.add_var_type("a2", 2u, "uint64_t*", 9u);
+    assert(st1 == HEX_OK && st2 == HEX_OK);
+  }
   const std::string c_ret_const = decomp(w_ret_const, 4u, 0x3300ULL, "ret_const_merge", &uctx_ret);
   assert(c_ret_const.find("const void* ret_const_merge(") != std::string::npos);
 
-  // Compile and execute all 4 decompiled functions under C compiler with strict error flags.
+  // 5. PR #10061 Kilo CRITICAL: cmp w0, w1; add w4, w0, w2; csel x0, x2, x3, lt; add x0, x0, x4; ret
+  //    propagate_generic_bin must NOT narrow x2 (a3) to int32_t when read at 64 bits by csel.
+  const uint32_t w_bin_narrow[] = {0x6B01001Fu, 0x0B020004u, 0x9A83B040u, 0x8B040000u, 0xD65F03C0u};
+  const std::string c_bin_narrow = decomp(w_bin_narrow, 5u, 0x3400ULL, "cmp32_add32_csel64", nullptr);
+  assert(c_bin_narrow.find("uint64_t a3") != std::string::npos ||
+         c_bin_narrow.find("int64_t a3") != std::string::npos);
+
+  // 6. PR #10061 Devin Bug #5: str x1, [x0]; ret with const void** a1, const uint32_t* a2
+  //    must store directly into *a1 (writable const void* slot) without discarding const.
+  const uint32_t w_const_vpp[] = {0xF9000001u, 0xD65F03C0u};
+  hex::decompiler::UserDecompileContext uctx_vpp{};
+  uctx_vpp.reset();
+  {
+    const HexStatus st1 = uctx_vpp.add_var_type("a1", 2u, "const void**", 12u);
+    const HexStatus st2 = uctx_vpp.add_var_type("a2", 2u, "const uint32_t*", 15u);
+    assert(st1 == HEX_OK && st2 == HEX_OK);
+  }
+  const std::string c_const_vpp = decomp(w_const_vpp, 2u, 0x3500ULL, "store_const_vpp", &uctx_vpp);
+  assert(c_const_vpp.find("const void** a1") != std::string::npos);
+
+  // 7. PR #10061 Cubic P2: str w1, [x0, #4]; ret with const struct Pair* a1
+  //    must cast away const on the struct pointer before assigning ->y.
+  const uint32_t w_const_struct[] = {0xB9000401u, 0xD65F03C0u};
+  hex::decompiler::UserDecompileContext uctx_cs{};
+  uctx_cs.reset();
+  {
+    const HexStatus st1 = uctx_cs.add_var_type("a1", 2u, "const struct Pair*", 18u);
+    const HexStatus st2 = uctx_cs.add_struct_field("Pair", 4u, 4u, "y", 1u, "uint32_t", 8u, 4u);
+    const HexStatus st3 = uctx_cs.bind_var_struct("a1", 2u, "Pair", 4u);
+    assert(st1 == HEX_OK && st2 == HEX_OK && st3 == HEX_OK);
+  }
+  const std::string c_const_struct = decomp(w_const_struct, 2u, 0x3600ULL, "store_const_struct", &uctx_cs);
+  assert(c_const_struct.find("->y") != std::string::npos);
+
+  // Compile and execute all 7 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -214,7 +255,9 @@ static void test_pr2_review_regressions() {
   std::FILE* fp = std::fopen(g.c_path.c_str(), "w");
   assert(fp != nullptr);
   std::fprintf(fp,
-               "#include <stdint.h>\n%s\n%s\n%s\n%s\n"
+               "#include <stdint.h>\n"
+               "struct Pair { uint32_t x; uint32_t y; };\n"
+               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                "int main(void) {\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
@@ -226,10 +269,19 @@ static void test_pr2_review_regressions() {
                "  uint64_t q = 7;\n"
                "  if (ret_const_merge(arr, &q, 0) != (const void*)arr) return 5;\n"
                "  if (ret_const_merge(arr, &q, 1) != (const void*)&q) return 6;\n"
+               "  if ((uint64_t)cmp32_add32_csel64(0, 1, 0x100000001ULL, 0x200000002ULL) != 0x100000002ULL) return 7;\n"
+               "  const void* slot = 0;\n"
+               "  store_const_vpp(&slot, arr);\n"
+               "  if (slot != (const void*)arr) return 8;\n"
+               "  struct Pair p = {1u, 2u};\n"
+               "  store_const_struct(&p, 0x55667788u);\n"
+               "  if (p.y != 0x55667788u) return 9;\n"
                "  return 0;\n"
                "}\n",
-               c_cmp_csel.c_str(), c_callee.c_str(), c_const_store.c_str(), c_ret_const.c_str());
-  assert(std::fclose(fp) == 0);
+               c_cmp_csel.c_str(), c_callee.c_str(), c_const_store.c_str(), c_ret_const.c_str(),
+               c_bin_narrow.c_str(), c_const_vpp.c_str(), c_const_struct.c_str());
+  const int close_rc = std::fclose(fp);
+  assert(close_rc == 0);
   const char* const_err_flag =
       (std::strcmp(cc_bin, "clang") == 0)
           ? "-Werror=incompatible-pointer-types-discards-qualifiers"

@@ -440,30 +440,32 @@ struct SsaSolverCtx {
     return !is_scalar_int(t) || t.bit_width == ins.width;
   }
 
-  // Bidirectional join between `a` and `b` (copy-like), skipping constants.
-  // Guard PR2-JOIN-NARROW (PR #10061 Devin review):
-  // Never propagate a narrower scalar integer type into a peer operand that is
-  // read at a wider width or carried live in a call snapshot.
-  // Failing input: `cmp w0, w1; csel x0, x1, x2, lt; ret` with x0=0, x1=0x100000001
-  // expected 0x100000001; narrowing x1 to int32_t via join_pair truncated to 1.
+  // Guard PR2-INFERRED-NARROW (PR #10061 Devin Bug #1 + Kilo CRITICAL):
+  // Never propagate an inferred narrower scalar integer type into a wider GP value
+  // that another live consumer reads at full width or carries into a call snapshot.
+  // Failing inputs:
+  //   1) `cmp w0, w1; csel x0, x1, x2, lt; ret` (x1=0x100000001 truncated via join_pair)
+  //   2) `cmp w0, w1; add w2, w0, w2; csel x0, x2, x3, lt; ret` (x2 truncated via propagate_generic_bin)
   // Regression: cpp/tests/test_ir_decompile_e2e_native.cpp (test_pr2_review_regressions).
+  inline bool can_constrain_inferred_int(uint32_t target, const IrType& t) const {
+    if (!is_scalar_int(t) || !valid_val(target)) return true;
+    const IrInst& tins = fn->insts[target];
+    if (t.bit_width < tins.width &&
+        (value_read_wider(target, t.bit_width) || value_in_call_snap(target))) {
+      return false;
+    }
+    return true;
+  }
+
+  // Bidirectional join between `a` and `b` (copy-like), skipping constants.
   void join_pair(uint32_t a, uint32_t b, const IrInst& ins) {
     if (!valid_val(a) || !valid_val(b)) return;
-    auto can_constrain_peer = [&](uint32_t target, const IrType& t) -> bool {
-      if (!is_scalar_int(t)) return true;
-      const IrInst& tins = fn->insts[target];
-      if (t.bit_width < tins.width &&
-          (value_read_wider(target, t.bit_width) || value_in_call_snap(target))) {
-        return false;
-      }
-      return true;
-    };
     const IrType ta = type_at(a);
     const IrType tb = type_at(b);
-    if (!ta.is_unknown() && !is_const(b) && width_ok(ta, ins) && can_constrain_peer(b, ta)) {
+    if (!ta.is_unknown() && !is_const(b) && width_ok(ta, ins) && can_constrain_inferred_int(b, ta)) {
       constrain(b, ta, TypeSource::INFERRED);
     }
-    if (!tb.is_unknown() && !is_const(a) && width_ok(tb, ins) && can_constrain_peer(a, tb)) {
+    if (!tb.is_unknown() && !is_const(a) && width_ok(tb, ins) && can_constrain_inferred_int(a, tb)) {
       constrain(a, tb, TypeSource::INFERRED);
     }
   }
@@ -692,16 +694,19 @@ struct SsaSolverCtx {
     const bool a1_known = valid_val(a1) && !type_at(a1).is_unknown();
 
     if (a0_known && !is_pointer_like(type_at(a0)) && width_ok(type_at(a0), ins)) {
-      constrain(dst, type_at(a0), TypeSource::INFERRED);
-      if (!is_const(a1)) constrain(a1, type_at(a0), TypeSource::INFERRED);
+      const IrType t = type_at(a0);
+      if (can_constrain_inferred_int(dst, t)) constrain(dst, t, TypeSource::INFERRED);
+      if (!is_const(a1) && can_constrain_inferred_int(a1, t)) constrain(a1, t, TypeSource::INFERRED);
     }
     if (a1_known && !is_pointer_like(type_at(a1)) && width_ok(type_at(a1), ins)) {
-      constrain(dst, type_at(a1), TypeSource::INFERRED);
-      if (!is_const(a0)) constrain(a0, type_at(a1), TypeSource::INFERRED);
+      const IrType t = type_at(a1);
+      if (can_constrain_inferred_int(dst, t)) constrain(dst, t, TypeSource::INFERRED);
+      if (!is_const(a0) && can_constrain_inferred_int(a0, t)) constrain(a0, t, TypeSource::INFERRED);
     }
     if (dst_known && !is_pointer_like(type_at(dst)) && width_ok(type_at(dst), ins)) {
-      if (!is_const(a0)) constrain(a0, type_at(dst), TypeSource::INFERRED);
-      if (!is_const(a1)) constrain(a1, type_at(dst), TypeSource::INFERRED);
+      const IrType t = type_at(dst);
+      if (!is_const(a0) && can_constrain_inferred_int(a0, t)) constrain(a0, t, TypeSource::INFERRED);
+      if (!is_const(a1) && can_constrain_inferred_int(a1, t)) constrain(a1, t, TypeSource::INFERRED);
     }
   }
 
@@ -796,8 +801,9 @@ struct SsaSolverCtx {
         // other uses read at full width, nor for a concrete wider GP producer
         // (e.g. 64-bit OP_ADD).
         if (arg.reg_class == REG_CLASS_GP && is_scalar_int(type_at(dst))) {
-          if (arg.op == OP_PARAM && type_at(dst).bit_width < arg.width &&
-              value_read_wider(iv, type_at(dst).bit_width, true)) {
+          if ((arg.op == OP_PARAM || arg.op == OP_CALLEE_SAVED) &&
+              type_at(dst).bit_width < arg.width &&
+              (value_read_wider(iv, type_at(dst).bit_width, true) || value_in_call_snap(iv))) {
             continue;
           }
           const uint8_t pw = concrete_gp_prod_width(iv);
@@ -917,8 +923,7 @@ struct SsaSolverCtx {
       case OP_ASR: {
         const IrType sty = IrType::int_n(ins.width);
         constrain(dst, sty, TypeSource::INFERRED);
-        if (valid_val(a0) &&
-            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+        if (valid_val(a0) && can_constrain_inferred_int(a0, sty)) {
           constrain(a0, sty, TypeSource::INFERRED);
         }
         break;
@@ -927,8 +932,7 @@ struct SsaSolverCtx {
       case OP_LSR: {
         const IrType uty = IrType::uint_n(ins.width);
         constrain(dst, uty, TypeSource::INFERRED);
-        if (valid_val(a0) &&
-            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+        if (valid_val(a0) && can_constrain_inferred_int(a0, uty)) {
           constrain(a0, uty, TypeSource::INFERRED);
         }
         break;
@@ -940,12 +944,10 @@ struct SsaSolverCtx {
         constrain(dst, ty, TypeSource::INFERRED);
         // A 32-bit W-register division reads only the low 32 bits of its
         // operands; do not narrow a 64-bit operand that another use reads wider.
-        if (!is_const(a0) && valid_val(a0) &&
-            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+        if (!is_const(a0) && valid_val(a0) && can_constrain_inferred_int(a0, ty)) {
           constrain(a0, ty, TypeSource::INFERRED);
         }
-        if (!is_const(a1) && valid_val(a1) &&
-            (ins.width >= fn->insts[a1].width || !value_read_wider(a1, ins.width))) {
+        if (!is_const(a1) && valid_val(a1) && can_constrain_inferred_int(a1, ty)) {
           constrain(a1, ty, TypeSource::INFERRED);
         }
         break;
@@ -957,8 +959,7 @@ struct SsaSolverCtx {
         // PR #10014 review: NEG W of a call result that a later SCVTF S, X
         // reads at 64 bits must not narrow the shared carrier to int32_t
         // (input 0x100000000 must convert to 4294967296.0f, not 0.0f).
-        if (valid_val(a0) &&
-            (ins.width >= fn->insts[a0].width || !value_read_wider(a0, ins.width))) {
+        if (valid_val(a0) && can_constrain_inferred_int(a0, sty)) {
           constrain(a0, sty, TypeSource::INFERRED);
         }
         break;
@@ -975,9 +976,12 @@ struct SsaSolverCtx {
           constrain(dst, sgn ? IrType::int_n(ins.width) : IrType::uint_n(ins.width),
                     TypeSource::INFERRED);
         }
-        if (is_int_bits(ins.imm) && !value_read_wider(a0, ins.imm)) {
+        if (is_int_bits(ins.imm)) {
           const uint16_t sb = static_cast<uint16_t>(ins.imm);
-          constrain(a0, sgn ? IrType::int_n(sb) : IrType::uint_n(sb), TypeSource::INFERRED);
+          const IrType st = sgn ? IrType::int_n(sb) : IrType::uint_n(sb);
+          if (can_constrain_inferred_int(a0, st)) {
+            constrain(a0, st, TypeSource::INFERRED);
+          }
         }
         break;
       }
