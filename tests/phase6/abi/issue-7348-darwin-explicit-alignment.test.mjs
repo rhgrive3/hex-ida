@@ -125,3 +125,19 @@ test('#7348 preserves #6029 fail-closed aggregate alignment evidence', () => {
   assert.equal(aggregate.mustUse, false);
   assert.equal(aggregate.reason, 'darwin-arm64-aggregate-alignment-not-proven');
 });
+
+test('ordinary Darwin aggregate rejects contradictory physical alignment even when size is divisible', () => {
+  const lead = Array.from({length:8}, () => ({type:'unsigned long',bits:64}));
+  const word = {type:'uint64_t',bits:64,bytes:8,byteOffset:0,alignment:8};
+  const bad = {type:'struct Bad',aggregate:true,bits:64,bytes:8,alignment:2,members:[word]};
+  for (const candidate of [bad,{type:'struct Bad',aggregate:true,bits:64,bytes:8,layout:{alignment:2,members:[word]}}]) {
+    const result = classify([...lead,candidate,{type:'unsigned char',bits:8}]);
+    assert.equal(result.partial,true);
+    assert.equal(result.arguments[8].location,'unknown');
+    assert.notEqual(result.arguments[9].mustUse,true);
+  }
+  const good = classify([...lead,{...bad,alignment:8},{type:'unsigned char',bits:8}]);
+  assert.equal(good.partial,false);
+  assert.equal(good.arguments[8].offset,0);
+  assert.equal(good.arguments[9].offset,8);
+});

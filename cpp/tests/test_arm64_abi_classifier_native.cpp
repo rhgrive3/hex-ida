@@ -598,6 +598,27 @@ void test_recursive_hfa_hva_flattening() {
     assert(leaves[i].byte_offset == i * 4u);
   }
 
+  // A child's declared extent is authoritative even if the outer size would
+  // accommodate the flattened leaves.
+  const hex::abi::MemberDesc bad_inner[2] = {
+      {"double", 64u, 8u, 0u, 8u, nullptr, 0u, 1u, 0u},
+      {"double", 64u, 8u, 8u, 8u, nullptr, 0u, 1u, 0u},
+  };
+  const hex::abi::MemberDesc bad_outer[1] = {
+      {"struct TooSmall", 64u, 8u, 0u, 8u, bad_inner, 2u, 1u, 0u},
+  };
+  assert(!hex::abi::flatten_homogeneous_aggregate(
+      bad_outer, 1u, 16u, leaves, 4u, &count, &is_hfa, &is_hva, &elem_bits, &elem_bytes));
+
+  const hex::abi::MemberDesc over_aligned_child[1] = {
+      {"double", 64u, 8u, 0u, 16u, nullptr, 0u, 1u, 0u},
+  };
+  const hex::abi::MemberDesc bad_repeat[1] = {
+      {"struct Element", 64u, 8u, 0u, 0u, over_aligned_child, 1u, 2u, 8u},
+  };
+  assert(!hex::abi::flatten_homogeneous_aggregate(
+      bad_repeat, 1u, 16u, leaves, 4u, &count, &is_hfa, &is_hva, &elem_bits, &elem_bytes));
+
   // Mixed float + double MUST NOT be HFA
   const hex::abi::MemberDesc mixed[2] = {
       {"float", 32u, 4u, 0u, 4u, nullptr, 0u, 1u, 0u},
@@ -926,7 +947,7 @@ void test_ir_call_abi_materialization() {
     hex::decomp::ir::materialize_call_abi(
         hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64, 0x100004000ULL, proto, mat);
     assert(mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI);
-    assert(mat.ret.reg_count == 3u && mat.gp_ret_mask == 0x07u);
+    assert(mat.ret.reg_count == 3u && mat.gp_ret_mask == (0x07u | (1u << 21)));
     assert(mat.ret.swift_throws && mat.ret.swift_error_reg == 21u);
 
     HexIrHandle h = 0u;
@@ -942,9 +963,320 @@ void test_ir_call_abi_materialization() {
   }
 }
 
+void test_darwin_variadic_stack_overalignment() {
+  const uint32_t alignments[] = {8u,16u,32u};
+  for (uint32_t alignment : alignments) {
+    hex::abi::TypeDesc args[4]{};
+    args[0].type_name = "int"; args[0].bits = 32u; args[0].bytes = 4u;
+    for (uint32_t i = 1; i < 4; ++i) {
+      args[i].type_name = i == 3 ? "void*" : "u64";
+      args[i].bits = 64u; args[i].bytes = 8u;
+    }
+    args[2].alignment = alignment;
+    hex::abi::CallPrototype proto{};
+    proto.args = args; proto.arg_count = 4u; proto.has_args = true;
+    proto.variadic = true; proto.fixed_param_count = 1;
+    hex::abi::ClassifiedCallArgs out{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto, out);
+    assert(out.arg_count == 4u && out.args[1].stack_offset == 0u);
+    if (alignment == 32u) {
+      assert(out.args[2].location == hex::abi::ArgLocation::UNKNOWN);
+      assert(out.args[2].reason && std::string(out.args[2].reason) == "darwin-arm64-stack-overalignment-not-proven");
+      assert(out.args[3].location == hex::abi::ArgLocation::UNKNOWN);
+    } else {
+      assert(out.args[2].stack_offset == alignment);
+      assert(out.args[3].stack_offset == alignment + 8u);
+    }
+  }
+}
+
+void test_r2_abi_boundary_regressions() {
+  using namespace hex::abi;
+
+  // 1. Nested HFA preserves over-aligned leaf/member alignment (align=16 AAPCS64 Rule C.12, align=32 Darwin guard)
+  {
+    MemberDesc flat16[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+      flat16[i].type_name = "float";
+      flat16[i].bits = 32u;
+      flat16[i].bytes = 4u;
+      flat16[i].byte_offset = i * 4u;
+      flat16[i].alignment = (i == 0u) ? 16u : 4u;
+    }
+    MemberDesc nest16{};
+    nest16.type_name = "struct Inner16";
+    nest16.bits = 128u;
+    nest16.bytes = 16u;
+    nest16.byte_offset = 0u;
+    nest16.alignment = 16u;
+    nest16.sub_members = flat16;
+    nest16.sub_member_count = 4u;
+
+    TypeDesc args[2]{};
+    args[0].type_name = "int"; args[0].bits = 32u; args[0].bytes = 4u;
+    args[1].type_name = "struct Nested16";
+    args[1].bits = 128u; args[1].bytes = 16u; args[1].alignment = 0u;
+    args[1].has_layout = true; args[1].members = &nest16; args[1].member_count = 1u;
+    CallPrototype proto{}; proto.has_args = true; proto.arg_count = 2u; proto.args = args;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.args[1].location == ArgLocation::REGISTERS);
+    assert(out.args[1].reg_count == 2u);
+    assert(out.args[1].regs[0].index == 2u && out.args[1].regs[1].index == 3u);
+    assert(out.args[1].alignment_bytes == 16u);
+
+    // Physically invalid 16B struct with align=32 (16 % 32 != 0) must fail closed on layout validation.
+    MemberDesc flat32_bad[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+      flat32_bad[i] = flat16[i];
+      if (i == 0u) flat32_bad[i].alignment = 32u;
+    }
+    MemberDesc nest32_bad = nest16;
+    nest32_bad.alignment = 32u;
+    nest32_bad.sub_members = flat32_bad;
+
+    TypeDesc d_bad_args[9]{};
+    for (uint32_t i = 0; i < 8; ++i) { d_bad_args[i].type_name = "uint64_t"; d_bad_args[i].bits = 64u; d_bad_args[i].bytes = 8u; }
+    d_bad_args[8].type_name = "struct Nest32Bad";
+    d_bad_args[8].bits = 128u; d_bad_args[8].bytes = 16u; d_bad_args[8].alignment = 0u;
+    d_bad_args[8].has_layout = true; d_bad_args[8].members = &nest32_bad; d_bad_args[8].member_count = 1u;
+    CallPrototype d_bad_proto{}; d_bad_proto.has_args = true; d_bad_proto.arg_count = 9u; d_bad_proto.args = d_bad_args;
+    ClassifiedCallArgs d_bad_out{};
+    classify_arguments(Arm64AbiVariant::DARWIN_ARM64, d_bad_proto, d_bad_out);
+    assert(d_bad_out.args[8].location == ArgLocation::UNKNOWN);
+    assert(d_bad_out.args[8].partial);
+    assert(d_bad_out.args[8].reason && std::string(d_bad_out.args[8].reason) == "darwin-arm64-aggregate-size-layout-not-proven");
+
+    // Physically valid 32B alignas(32) nested HFA (4x double) spilled to Darwin stack must hit overalignment guard.
+    MemberDesc flat32[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+      flat32[i].type_name = "double";
+      flat32[i].bits = 64u;
+      flat32[i].bytes = 8u;
+      flat32[i].byte_offset = i * 8u;
+      flat32[i].alignment = (i == 0u) ? 32u : 8u;
+    }
+    MemberDesc nest32{};
+    nest32.type_name = "struct Inner32";
+    nest32.bits = 256u;
+    nest32.bytes = 32u;
+    nest32.byte_offset = 0u;
+    nest32.alignment = 32u;
+    nest32.sub_members = flat32;
+    nest32.sub_member_count = 4u;
+
+    TypeDesc d_args[9]{};
+    for (uint32_t i = 0; i < 8; ++i) { d_args[i].type_name = "double"; d_args[i].bits = 64u; d_args[i].bytes = 8u; }
+    d_args[8].type_name = "struct Nest32";
+    d_args[8].is_hfa = TriBool::TRUE_VAL;
+    d_args[8].bits = 256u; d_args[8].bytes = 32u; d_args[8].alignment = 0u;
+    d_args[8].has_layout = true; d_args[8].members = &nest32; d_args[8].member_count = 1u;
+    CallPrototype d_proto{}; d_proto.has_args = true; d_proto.arg_count = 9u; d_proto.args = d_args;
+    ClassifiedCallArgs d_out{};
+    classify_arguments(Arm64AbiVariant::DARWIN_ARM64, d_proto, d_out);
+    assert(d_out.args[8].location == ArgLocation::UNKNOWN);
+    assert(d_out.args[8].partial);
+    assert(d_out.args[8].reason && std::string(d_out.args[8].reason) == "darwin-arm64-stack-overalignment-not-proven");
+  }
+
+  // 2. HFA return uint32_t multiplication wrap & non-FP element width rejected
+  {
+    CallPrototype proto{};
+    proto.has_return = true;
+    proto.ret.type_name = "BogusHfa";
+    proto.ret.is_hfa = TriBool::TRUE_VAL;
+    proto.ret.bits = 64u;
+    proto.ret.bytes = 8u;
+    proto.ret.member_count = 4u;
+    proto.ret.element_bits = 0x40000010u;
+    ClassifiedReturn out{};
+    classify_call_return(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.reg_count == 0u);
+
+    proto.ret.type_name = "OddHfa";
+    proto.ret.bits = 48u;
+    proto.ret.bytes = 6u;
+    proto.ret.member_count = 2u;
+    proto.ret.element_bits = 24u;
+    ClassifiedReturn out24{};
+    classify_call_return(Arm64AbiVariant::AAPCS64, proto, out24);
+    assert(out24.partial && out24.reg_count == 0u);
+  }
+
+  // 3. Flat struct { int a, b; } with is_hfa=TRUE_VAL must NOT be classified as exact HFA
+  {
+    MemberDesc ints[2]{};
+    ints[0].type_name = "int"; ints[0].bits = 32u; ints[0].bytes = 4u; ints[0].byte_offset = 0u; ints[0].alignment = 4u;
+    ints[1].type_name = "int"; ints[1].bits = 32u; ints[1].bytes = 4u; ints[1].byte_offset = 4u; ints[1].alignment = 4u;
+    TypeDesc arg{};
+    arg.type_name = "struct IntPair";
+    arg.is_hfa = TriBool::TRUE_VAL;
+    arg.bits = 64u; arg.bytes = 8u; arg.alignment = 4u;
+    arg.has_layout = true; arg.members = ints; arg.member_count = 2u;
+    CallPrototype proto{}; proto.has_args = true; proto.arg_count = 1u; proto.args = &arg;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.args[0].partial && !out.args[0].exact);
+  }
+
+  // 4. Flat struct with desc.alignment < m.alignment contradiction rejected
+  {
+    MemberDesc mems[2]{};
+    mems[0].type_name = "uint64_t"; mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u;
+    mems[1].type_name = "uint64_t"; mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u;
+    TypeDesc arg{};
+    arg.type_name = "struct BadAlign";
+    arg.bits = 128u; arg.bytes = 16u; arg.alignment = 4u; // contradicts member alignment 8
+    arg.has_layout = true; arg.members = mems; arg.member_count = 2u;
+    CallPrototype proto{}; proto.has_args = true; proto.arg_count = 1u; proto.args = &arg;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.args[0].partial && !out.args[0].exact);
+  }
+
+  // 5. Fixed-length non-FP array member in flat struct expands full array span
+  {
+    MemberDesc arr{};
+    arr.type_name = "uint32_t";
+    arr.bits = 32u; arr.bytes = 4u; arr.byte_offset = 0u; arr.alignment = 4u;
+    arr.array_count = 4u; arr.element_stride = 4u;
+    TypeDesc arg{};
+    arg.type_name = "struct U32x4";
+    arg.bits = 128u; arg.bytes = 16u; arg.alignment = 4u;
+    arg.has_layout = true; arg.members = &arr; arg.member_count = 1u;
+    CallPrototype proto{}; proto.has_args = true; proto.arg_count = 1u; proto.args = &arg;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.args[0].exact && out.args[0].location == ArgLocation::REGISTERS && out.args[0].reg_count == 2u);
+  }
+}
+
+
+void test_r4_abi_classifier_regressions() {
+  using namespace hex::abi;
+
+  // 1. Pointer-to-float (`float *`) must NEVER pass is_fp_leaf_type as HFA
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u; mems[0].type_name = "float *";
+    mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u; mems[1].type_name = "float *";
+    TypeDesc td{};
+    td.type_name = "struct PtrPair";
+    td.bits = 128u; td.bytes = 16u; td.alignment = 8u;
+    td.is_hfa = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+
+  // 2. Pointer-to-vector (`float32x4_t *`) must NEVER pass is_vec_leaf_type as HVA
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u; mems[0].type_name = "float32x4_t *";
+    mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u; mems[1].type_name = "float32x4_t *";
+    TypeDesc td{};
+    td.type_name = "struct VecPtrPair";
+    td.bits = 128u; td.bytes = 16u; td.alignment = 8u;
+    td.is_hva = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+
+  // 3. Non-FP struct with abi_class_hint="hfa" (without is_hfa=TRUE_VAL) must be rejected
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 32u; mems[0].bytes = 4u; mems[0].byte_offset = 0u; mems[0].alignment = 4u; mems[0].type_name = "int32_t";
+    mems[1].bits = 32u; mems[1].bytes = 4u; mems[1].byte_offset = 4u; mems[1].alignment = 4u; mems[1].type_name = "int32_t";
+    TypeDesc td{};
+    td.type_name = "struct IntPair";
+    td.abi_class_hint = "hfa";
+    td.bits = 64u; td.bytes = 8u; td.alignment = 4u;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+
+  // 4. Darwin ARM64 64-bit `long double` flat HFA must be accepted as HFA (v0, v1)
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u; mems[0].type_name = "long double";
+    mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u; mems[1].type_name = "long double";
+    TypeDesc td{};
+    td.type_name = "struct DarwinLongDoublePair";
+    td.bits = 128u; td.bytes = 16u; td.alignment = 8u;
+    td.is_hfa = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::DARWIN_ARM64, proto, out);
+    assert(!out.partial && out.src_count == 2u && out.srcs[0].abi_class == AbiClass::HFA);
+  }
+
+  // 5. AAPCS64 64-bit `long double` flat HFA must still be rejected (AAPCS64 long double is 128-bit)
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 64u; mems[0].bytes = 8u; mems[0].byte_offset = 0u; mems[0].alignment = 8u; mems[0].type_name = "long double";
+    mems[1].bits = 64u; mems[1].bytes = 8u; mems[1].byte_offset = 8u; mems[1].alignment = 8u; mems[1].type_name = "long double";
+    TypeDesc td{};
+    td.type_name = "struct BadAapcsLongDoublePair";
+    td.bits = 128u; td.bytes = 16u; td.alignment = 8u;
+    td.is_hfa = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+
+  // 6. R6 regression: reference-to-vector (`float32x4_t &`) and non-vector struct (`struct my_x4_t`)
+  //    must NEVER pass is_vec_leaf_type as HVA
+  for (const char* bad_vec : {"float32x4_t &", "struct my_x4_t", "float32x4_t[1]"}) {
+    MemberDesc mems[2]{};
+    const uint32_t bits = (bad_vec[11] == '[') ? 128u : 64u;
+    const uint32_t bytes = bits / 8u;
+    mems[0].bits = bits; mems[0].bytes = bytes; mems[0].byte_offset = 0u; mems[0].alignment = bytes; mems[0].type_name = bad_vec;
+    mems[1].bits = bits; mems[1].bytes = bytes; mems[1].byte_offset = bytes; mems[1].alignment = bytes; mems[1].type_name = bad_vec;
+    TypeDesc td{};
+    td.type_name = "struct BadVecLeaf";
+    td.bits = bits * 2u; td.bytes = bytes * 2u; td.alignment = bytes;
+    td.is_hva = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(out.partial && out.src_count == 0u);
+  }
+
+  // 7. R6 regression: cv-qualified legitimate 128-bit NEON leaf (`const float32x4_t`) still passes HVA
+  {
+    MemberDesc mems[2]{};
+    mems[0].bits = 128u; mems[0].bytes = 16u; mems[0].byte_offset = 0u; mems[0].alignment = 16u; mems[0].type_name = "const float32x4_t";
+    mems[1].bits = 128u; mems[1].bytes = 16u; mems[1].byte_offset = 16u; mems[1].alignment = 16u; mems[1].type_name = "float32x4_t const";
+    TypeDesc td{};
+    td.type_name = "struct ValidVecPair";
+    td.bits = 256u; td.bytes = 32u; td.alignment = 16u;
+    td.is_hva = TriBool::TRUE_VAL;
+    td.members = mems; td.member_count = 2u;
+    CallPrototype proto{}; proto.args = &td; proto.arg_count = 1u; proto.has_args = true;
+    ClassifiedCallArgs out{};
+    classify_arguments(Arm64AbiVariant::AAPCS64, proto, out);
+    assert(!out.partial && out.src_count == 2u && out.srcs[0].abi_class == AbiClass::HVA);
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_darwin_variadic_stack_overalignment();
+  test_r2_abi_boundary_regressions();
+  test_r4_abi_classifier_regressions();
   const uint32_t aapcs_passed = run_abi_vector_file(
       "tests/fixtures/abi-vectors/arm64-aapcs64.json",
       hex::abi::Arm64AbiVariant::AAPCS64);
@@ -956,6 +1288,524 @@ int main() {
   assert(darwin_passed == 83u);
 
   test_qualified_long_double_spelling();
+  {
+    // Darwin 64-bit long double[2] array HFA must be accepted, while 128-bit must be rejected.
+    hex::abi::MemberDesc arr64{};
+    arr64.type_name = "long double";
+    arr64.bits = 64u;
+    arr64.bytes = 8u;
+    arr64.alignment = 8u;
+    arr64.byte_offset = 0u;
+    arr64.array_count = 2u;
+    arr64.element_stride = 8u;
+
+    hex::abi::TypeDesc td64{};
+    td64.type_name = "struct DarwinLdArr64";
+    td64.bits = 128u;
+    td64.bytes = 16u;
+    td64.alignment = 8u;
+    td64.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    td64.is_hfa = hex::abi::TriBool::TRUE_VAL;
+    td64.members = &arr64;
+    td64.member_count = 1u;
+
+    hex::abi::CallPrototype proto64{};
+    proto64.args = &td64;
+    proto64.arg_count = 1u;
+    proto64.has_args = true;
+    proto64.ret = td64;
+    proto64.has_return = true;
+    hex::abi::ClassifiedCallArgs args64{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto64, args64);
+    assert(args64.partial == 0u && args64.src_count == 2u);
+    assert(args64.srcs[0].abi_class == hex::abi::AbiClass::HFA);
+
+    hex::abi::ClassifiedReturn ret64{};
+    hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto64, ret64);
+    assert(ret64.partial == 0u && ret64.abi_class == hex::abi::AbiClass::HFA && ret64.reg_count == 2u);
+
+    // Flattened physical leaf class must agree with explicit HFA/HVA metadata.
+    auto check_flat_kind = [](hex::abi::TypeDesc td, bool hfa, bool expected_partial) {
+      td.is_hfa = hfa ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL;
+      td.is_hva = hfa ? hex::abi::TriBool::FALSE_VAL : hex::abi::TriBool::TRUE_VAL;
+      hex::abi::CallPrototype p{};
+      p.args = &td;
+      p.arg_count = 1u;
+      p.has_args = true;
+      p.ret = td;
+      p.has_return = true;
+      hex::abi::ClassifiedCallArgs a{};
+      hex::abi::ClassifiedReturn r{};
+      hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, p, a);
+      hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, p, r);
+      assert((a.partial != 0u) == expected_partial);
+      assert((r.partial != 0u) == expected_partial);
+      if (!expected_partial) {
+        const auto cls = hfa ? hex::abi::AbiClass::HFA : hex::abi::AbiClass::HVA;
+        assert(a.src_count == 2u && a.srcs[0].abi_class == cls);
+        assert(r.reg_count == 2u && r.abi_class == cls);
+      }
+    };
+    check_flat_kind(td64, true, false);
+    check_flat_kind(td64, false, true);
+    hex::abi::MemberDesc vec = arr64;
+    vec.type_name = "float32x4_t";
+    vec.bits = 128u;
+    vec.bytes = 16u;
+    vec.alignment = 16u;
+    vec.element_stride = 16u;
+    hex::abi::TypeDesc tdvec = td64;
+    tdvec.type_name = "struct DarwinVecArr";
+    tdvec.bits = 256u;
+    tdvec.bytes = 32u;
+    tdvec.alignment = 16u;
+    tdvec.members = &vec;
+    check_flat_kind(tdvec, false, false);
+    check_flat_kind(tdvec, true, true);
+
+    // Swift's four-GPR aggregate fallback must not erase a failed HFA/HVA proof.
+    for (uint32_t count : {2u, 4u}) {
+      hex::abi::MemberDesc array = arr64;
+      array.array_count = count;
+      for (bool textual : {false, true}) {
+        for (bool hfa : {false, true}) {
+          hex::abi::TypeDesc td = td64;
+          td.bits = count * 64u;
+          td.bytes = count * 8u;
+          td.members = &array;
+          td.is_hfa = textual ? hex::abi::TriBool::UNSET :
+              (hfa ? hex::abi::TriBool::TRUE_VAL : hex::abi::TriBool::FALSE_VAL);
+          td.is_hva = textual ? hex::abi::TriBool::UNSET :
+              (hfa ? hex::abi::TriBool::FALSE_VAL : hex::abi::TriBool::TRUE_VAL);
+          td.abi_class_hint = textual ? (hfa ? "hfa" : "hva") : nullptr;
+          hex::abi::CallPrototype p{};
+          p.args = &td;
+          p.arg_count = 1u;
+          p.has_args = true;
+          p.ret = td;
+          p.has_return = true;
+          for (const auto variant : {hex::abi::Arm64AbiVariant::DARWIN_ARM64,
+                                     hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+            hex::abi::ClassifiedCallArgs a{};
+            hex::abi::ClassifiedReturn r{};
+            hex::abi::classify_arguments(variant, p, a);
+            hex::abi::classify_call_return(variant, p, r);
+            assert(a.partial == !hfa);
+            assert(r.partial == !hfa);
+            if (hfa) {
+              assert(a.src_count == count && a.srcs[0].abi_class == hex::abi::AbiClass::HFA);
+              assert(r.abi_class == hex::abi::AbiClass::HFA);
+              assert(r.reg_count == count && r.piece_count == count);
+              for (uint32_t k = 0u; k < count; ++k) {
+                assert(r.regs[k].bank == hex::abi::RegBank::FP && r.regs[k].index == k);
+              }
+            } else {
+              assert(r.reg_count == 0u && r.piece_count == 0u);
+            }
+          }
+        }
+      }
+    }
+
+    hex::abi::MemberDesc arr128 = arr64;
+    arr128.bits = 128u;
+    arr128.bytes = 16u;
+    arr128.alignment = 16u;
+    arr128.element_stride = 16u;
+    hex::abi::TypeDesc td128 = td64;
+    td128.bits = 256u;
+    td128.bytes = 32u;
+    td128.alignment = 16u;
+    td128.members = &arr128;
+
+    hex::abi::CallPrototype proto128{};
+    proto128.args = &td128;
+    proto128.arg_count = 1u;
+    proto128.has_args = true;
+    proto128.ret = td128;
+    proto128.has_return = true;
+    hex::abi::ClassifiedCallArgs args128{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto128, args128);
+    assert(args128.partial != 0u);
+
+    hex::abi::ClassifiedReturn ret128{};
+    hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto128, ret128);
+    assert(ret128.partial != 0u);
+  }
+  {
+    // Nested over-aligned HFA (param.alignment == 0, nested _Alignas(16) member) must preserve
+    // 16-byte stack spill alignment on both AAPCS64 and Darwin ARM64, while normal 4-byte HFA
+    // retains compact 4-byte stack packing on Darwin ARM64, and nested _Alignas(32) fails closed
+    // on Darwin ARM64 stack spill.
+    hex::abi::MemberDesc inner_f[4]{};
+    for (int i = 0; i < 4; ++i) {
+      inner_f[i].type_name = "float";
+      inner_f[i].bits = 32u;
+      inner_f[i].bytes = 4u;
+      inner_f[i].byte_offset = static_cast<uint32_t>(i * 4);
+      inner_f[i].alignment = 4u;
+    }
+    hex::abi::MemberDesc outer_m{};
+    outer_m.type_name = "struct InnerF4";
+    outer_m.bits = 128u;
+    outer_m.bytes = 16u;
+    outer_m.byte_offset = 0u;
+    outer_m.alignment = 16u;
+    outer_m.sub_members = inner_f;
+    outer_m.sub_member_count = 4u;
+
+    hex::abi::TypeDesc outer_overaligned_hfa{};
+    outer_overaligned_hfa.type_name = "struct OuterNestedOverAlignedHfa";
+    outer_overaligned_hfa.is_hfa = hex::abi::TriBool::TRUE_VAL;
+    outer_overaligned_hfa.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    outer_overaligned_hfa.has_layout = true;
+    outer_overaligned_hfa.bits = 128u;
+    outer_overaligned_hfa.bytes = 16u;
+    outer_overaligned_hfa.alignment = 0u; // omitted at top level; nested member is _Alignas(16)
+    outer_overaligned_hfa.members = &outer_m;
+    outer_overaligned_hfa.member_count = 1u;
+
+    hex::abi::TypeDesc args[19]{};
+    for (int i = 0; i < 8; ++i) {
+      args[i].type_name = "double";
+      args[i].bits = 64u;
+      args[i].bytes = 8u;
+      args[i].alignment = 8u;
+    }
+    for (int i = 8; i < 16; ++i) {
+      args[i].type_name = "uint64_t";
+      args[i].bits = 64u;
+      args[i].bytes = 8u;
+      args[i].alignment = 8u;
+    }
+    // Arg 16: 1-byte scalar on stack (offset 0, advances stack_offset to 1 on Darwin / 8 on AAPCS64)
+    args[16].type_name = "uint8_t";
+    args[16].bits = 8u;
+    args[16].bytes = 1u;
+    args[16].alignment = 1u;
+    // Arg 17: nested over-aligned HFA spilled to stack -> must align to 16 on both ABIs
+    args[17] = outer_overaligned_hfa;
+    // Arg 18: normal (4-byte aligned) 4-float HFA spilled to stack -> offset 32 (align 4 on Darwin)
+    hex::abi::TypeDesc normal_hfa{};
+    normal_hfa.type_name = "struct NormalF4";
+    normal_hfa.is_hfa = hex::abi::TriBool::TRUE_VAL;
+    normal_hfa.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+    normal_hfa.has_layout = true;
+    normal_hfa.bits = 128u;
+    normal_hfa.bytes = 16u;
+    normal_hfa.alignment = 0u;
+    normal_hfa.members = inner_f;
+    normal_hfa.member_count = 4u;
+    args[18] = normal_hfa;
+
+    hex::abi::CallPrototype proto{};
+    proto.args = args;
+    proto.arg_count = 19u;
+    proto.has_args = true;
+
+    hex::abi::ClassifiedCallArgs out_darwin{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, proto, out_darwin);
+    assert(out_darwin.partial == 0u);
+    assert(out_darwin.args[17].location == hex::abi::ArgLocation::STACK);
+    assert(out_darwin.args[17].stack_offset == 16u);
+    assert(out_darwin.args[18].location == hex::abi::ArgLocation::STACK);
+    assert(out_darwin.args[18].stack_offset == 32u);
+
+    hex::abi::ClassifiedCallArgs out_aapcs{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::AAPCS64, proto, out_aapcs);
+    assert(out_aapcs.partial == 0u);
+    assert(out_aapcs.args[17].location == hex::abi::ArgLocation::STACK);
+    assert(out_aapcs.args[17].stack_offset == 16u);
+    assert(out_aapcs.args[18].location == hex::abi::ArgLocation::STACK);
+    assert(out_aapcs.args[18].stack_offset == 32u);
+
+    // Normal 4-float HFA immediately after uint8_t on Darwin must keep 4-byte compact stack offset (4, not 16).
+    hex::abi::TypeDesc compact_args[18]{};
+    for (int i = 0; i < 17; ++i) compact_args[i] = args[i];
+    compact_args[17] = normal_hfa;
+    hex::abi::CallPrototype compact_proto{};
+    compact_proto.args = compact_args;
+    compact_proto.arg_count = 18u;
+    compact_proto.has_args = true;
+    hex::abi::ClassifiedCallArgs out_darwin_compact{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, compact_proto, out_darwin_compact);
+    assert(out_darwin_compact.partial == 0u);
+    assert(out_darwin_compact.args[17].location == hex::abi::ArgLocation::STACK);
+    assert(out_darwin_compact.args[17].stack_offset == 4u);
+
+    // Nested _Alignas(32) HFA spilled on Darwin ARM64 must fail closed (partial == 1).
+    hex::abi::MemberDesc outer_m32 = outer_m;
+    outer_m32.alignment = 32u;
+    hex::abi::TypeDesc outer_hfa32 = outer_overaligned_hfa;
+    outer_hfa32.members = &outer_m32;
+    compact_args[17] = outer_hfa32;
+    hex::abi::ClassifiedCallArgs out_darwin_32{};
+    hex::abi::classify_arguments(hex::abi::Arm64AbiVariant::DARWIN_ARM64, compact_proto, out_darwin_32);
+    assert(out_darwin_32.partial != 0u);
+    assert(out_darwin_32.args[17].location == hex::abi::ArgLocation::UNKNOWN);
+  }
+  {
+    // Return classification must fail closed on TriBool::INVALID is_hfa/is_hva across
+    // AAPCS64, Darwin ARM64, and Darwin Swift ARM64 (never promoting to Swift 4-GPR direct return).
+    hex::abi::MemberDesc ints[3]{};
+    for (int i = 0; i < 3; ++i) {
+      ints[i].type_name = "uint64_t";
+      ints[i].bits = 64u;
+      ints[i].bytes = 8u;
+      ints[i].byte_offset = static_cast<uint32_t>(i * 8);
+      ints[i].alignment = 8u;
+    }
+    for (bool invalid_hfa : {true, false}) {
+      hex::abi::TypeDesc bad_ret{};
+      bad_ret.type_name = "struct BadReturnMeta";
+      bad_ret.is_aggregate = hex::abi::TriBool::TRUE_VAL;
+      bad_ret.is_hfa = invalid_hfa ? hex::abi::TriBool::INVALID : hex::abi::TriBool::UNSET;
+      bad_ret.is_hva = invalid_hfa ? hex::abi::TriBool::UNSET : hex::abi::TriBool::INVALID;
+      bad_ret.has_layout = true;
+      bad_ret.bits = 192u;
+      bad_ret.bytes = 24u;
+      bad_ret.alignment = 8u;
+      bad_ret.members = ints;
+      bad_ret.member_count = 3u;
+
+      hex::abi::CallPrototype proto{};
+      proto.ret = bad_ret;
+      proto.has_return = true;
+      proto.swift_throws = true;
+
+      for (const auto variant : {hex::abi::Arm64AbiVariant::AAPCS64,
+                                 hex::abi::Arm64AbiVariant::DARWIN_ARM64,
+                                 hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+        hex::abi::ClassifiedReturn r{};
+        hex::abi::classify_call_return(variant, proto, r);
+        assert(r.partial != 0u);
+        assert(r.abi_class == hex::abi::AbiClass::AGGREGATE_METADATA_UNPROVEN);
+        assert(r.reg_count == 0u && r.piece_count == 0u);
+        assert(!r.indirect);
+        if (variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+          assert(r.swift_throws && r.swift_error_reg == 21u);
+        }
+      }
+
+      // Also ensure layout-less 24B aggregate with TriBool::INVALID does not promote on Swift.
+      hex::abi::TypeDesc no_layout_ret = bad_ret;
+      no_layout_ret.has_layout = false;
+      no_layout_ret.members = nullptr;
+      no_layout_ret.member_count = 0u;
+      hex::abi::CallPrototype proto_nl{};
+      proto_nl.ret = no_layout_ret;
+      proto_nl.has_return = true;
+      hex::abi::ClassifiedReturn r_nl{};
+      hex::abi::classify_call_return(hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64, proto_nl, r_nl);
+      assert(r_nl.partial != 0u);
+      assert(r_nl.reg_count == 0u && r_nl.piece_count == 0u);
+      assert(!r_nl.indirect);
+
+      // Padded >16B aggregate (bits=128, bytes=24 with 8B internal padding) with TriBool::INVALID
+      // must fail closed before the >16B padded indirect-return path across all 3 variants.
+      hex::abi::MemberDesc padded_mems[2]{};
+      padded_mems[0].type_name = "uint64_t";
+      padded_mems[0].bits = 64u;
+      padded_mems[0].bytes = 8u;
+      padded_mems[0].byte_offset = 0u;
+      padded_mems[0].alignment = 8u;
+      padded_mems[1].type_name = "uint64_t";
+      padded_mems[1].bits = 64u;
+      padded_mems[1].bytes = 8u;
+      padded_mems[1].byte_offset = 16u;
+      padded_mems[1].alignment = 8u;
+      hex::abi::PaddingSpan pad{8u, 8u};
+      hex::abi::TypeDesc padded_bad = bad_ret;
+      padded_bad.bits = 128u;
+      padded_bad.bytes = 24u;
+      padded_bad.members = padded_mems;
+      padded_bad.member_count = 2u;
+      padded_bad.padding = &pad;
+      padded_bad.padding_count = 1u;
+      hex::abi::CallPrototype proto_pad{};
+      proto_pad.ret = padded_bad;
+      proto_pad.has_return = true;
+      for (const auto variant : {hex::abi::Arm64AbiVariant::AAPCS64,
+                                 hex::abi::Arm64AbiVariant::DARWIN_ARM64,
+                                 hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+        hex::abi::ClassifiedReturn r_pad{};
+        hex::abi::classify_call_return(variant, proto_pad, r_pad);
+        assert(r_pad.partial != 0u);
+        assert(r_pad.abi_class == hex::abi::AbiClass::AGGREGATE_METADATA_UNPROVEN);
+        assert(r_pad.reason && std::string(r_pad.reason) == "aapcs64-return-hfa-hva-metadata-invalid");
+        assert(r_pad.reg_count == 0u && r_pad.piece_count == 0u);
+        assert(!r_pad.indirect);
+      }
+    }
+  }
+  // Round 12 ABI regressions: _Complex 2-lane HFA, total_bytes % effective_alignment, strided array gaps
+  {
+    using namespace hex::abi;
+    // Issue 1: AAPCS64 double _Complex arg & return -> 2-lane HFA (v0, v1)
+    {
+      TypeDesc arg{};
+      arg.type_name = "double _Complex";
+      arg.bits = 128u;
+      arg.bytes = 16u;
+      CallPrototype proto{};
+      proto.has_args = true; proto.arg_count = 1u; proto.args = &arg;
+      proto.has_return = true; proto.ret = arg;
+      ClassifiedCallArgs ca{};
+      classify_arguments(Arm64AbiVariant::AAPCS64, proto, ca);
+      assert(!ca.partial && ca.arg_count == 1u);
+      assert(ca.args[0].location == ArgLocation::REGISTER && ca.args[0].abi_class == AbiClass::HFA);
+      assert(ca.args[0].reg_count == 2u && ca.args[0].regs[0].bank == RegBank::FP && ca.args[0].regs[0].index == 0u && ca.args[0].regs[1].index == 1u);
+
+      ClassifiedReturn cr{};
+      classify_call_return(Arm64AbiVariant::AAPCS64, proto, cr);
+      assert(!cr.partial && cr.abi_class == AbiClass::HFA && cr.reg_count == 2u && cr.element_bits == 64u);
+      assert(cr.regs[0].bank == RegBank::FP && cr.regs[0].index == 0u && cr.regs[1].index == 1u);
+    }
+    // Issue 1: Darwin long double _Complex (2x64b = 128b) arg & return -> 2-lane HFA (v0, v1), NOT long double conflict
+    {
+      TypeDesc arg{};
+      arg.type_name = "long double _Complex";
+      arg.bits = 128u;
+      arg.bytes = 16u;
+      CallPrototype proto{};
+      proto.has_args = true; proto.arg_count = 1u; proto.args = &arg;
+      proto.has_return = true; proto.ret = arg;
+      ClassifiedCallArgs ca{};
+      classify_arguments(Arm64AbiVariant::DARWIN_ARM64, proto, ca);
+      assert(!ca.partial && ca.arg_count == 1u);
+      assert(ca.args[0].location == ArgLocation::REGISTER && ca.args[0].abi_class == AbiClass::HFA && ca.args[0].reg_count == 2u);
+
+      ClassifiedReturn cr{};
+      classify_call_return(Arm64AbiVariant::DARWIN_ARM64, proto, cr);
+      assert(!cr.partial && !cr.unsupported && cr.abi_class == AbiClass::HFA && cr.reg_count == 2u && cr.element_bits == 64u);
+    }
+    // Issue 1: malformed _Complex (mismatched width) fails closed
+    {
+      TypeDesc bad{};
+      bad.type_name = "double _Complex";
+      bad.bits = 64u;
+      bad.bytes = 8u;
+      CallPrototype proto{};
+      proto.has_args = true; proto.arg_count = 1u; proto.args = &bad;
+      proto.has_return = true; proto.ret = bad;
+      ClassifiedCallArgs ca{};
+      classify_arguments(Arm64AbiVariant::AAPCS64, proto, ca);
+      assert(ca.args[0].partial && ca.args[0].location == ArgLocation::UNKNOWN);
+      ClassifiedReturn cr{};
+      classify_call_return(Arm64AbiVariant::AAPCS64, proto, cr);
+      assert(cr.partial && cr.reg_count == 0u);
+    }
+    // Issue 2: total_bytes % effective_alignment != 0 rejected (parent align=16 on 8B struct, and nested HFA float[2] align=16 on 8B)
+    {
+      MemberDesc m{};
+      m.type_name = "uint64_t"; m.bits = 64u; m.bytes = 8u; m.byte_offset = 0u; m.alignment = 8u;
+      TypeDesc bad{};
+      bad.type_name = "struct BadAlign8"; bad.is_aggregate = TriBool::TRUE_VAL;
+      bad.bits = 64u; bad.bytes = 8u; bad.alignment = 16u;
+      bad.has_layout = true; bad.members = &m; bad.member_count = 1u;
+      CallPrototype proto{};
+      proto.has_args = true; proto.arg_count = 1u; proto.args = &bad;
+      for (auto v : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+        ClassifiedCallArgs ca{};
+        classify_arguments(v, proto, ca);
+        assert(ca.args[0].partial && ca.args[0].location == ArgLocation::UNKNOWN);
+      }
+
+      MemberDesc f2{};
+      f2.type_name = "float"; f2.bits = 32u; f2.bytes = 4u; f2.byte_offset = 0u;
+      f2.alignment = 4u; f2.array_count = 2u; f2.element_stride = 4u;
+      TypeDesc bad_hfa{};
+      bad_hfa.type_name = "struct BadHfaAlign"; bad_hfa.is_hfa = TriBool::TRUE_VAL;
+      bad_hfa.bits = 64u; bad_hfa.bytes = 8u; bad_hfa.alignment = 16u;
+      bad_hfa.has_layout = true; bad_hfa.members = &f2; bad_hfa.member_count = 1u;
+      proto.args = &bad_hfa;
+      ClassifiedCallArgs ca_hfa{};
+      classify_arguments(Arm64AbiVariant::AAPCS64, proto, ca_hfa);
+      assert(ca_hfa.args[0].partial && ca_hfa.args[0].location == ArgLocation::UNKNOWN);
+    }
+    // Issue 3: strided array member (array_count=2, element_stride=8, bytes=4) without inter-element padding rejected; with padding accepted
+    {
+      MemberDesc m{};
+      m.type_name = "uint32_t"; m.bits = 32u; m.bytes = 4u; m.byte_offset = 0u;
+      m.alignment = 4u; m.array_count = 2u; m.element_stride = 8u;
+      TypeDesc gap_bad{};
+      gap_bad.type_name = "struct StridedGap"; gap_bad.is_aggregate = TriBool::TRUE_VAL;
+      gap_bad.bits = 96u; gap_bad.bytes = 12u; gap_bad.alignment = 4u;
+      gap_bad.has_layout = true; gap_bad.members = &m; gap_bad.member_count = 1u;
+      CallPrototype proto{};
+      proto.has_args = true; proto.arg_count = 1u; proto.args = &gap_bad;
+      ClassifiedCallArgs ca_bad{};
+      classify_arguments(Arm64AbiVariant::AAPCS64, proto, ca_bad);
+      assert(ca_bad.args[0].partial && ca_bad.args[0].location == ArgLocation::UNKNOWN);
+
+      PaddingSpan gap_pad{4u, 4u};
+      TypeDesc gap_ok = gap_bad;
+      gap_ok.bits = 64u;
+      gap_ok.padding = &gap_pad;
+      gap_ok.padding_count = 1u;
+      proto.args = &gap_ok;
+      ClassifiedCallArgs ca_ok{};
+      classify_arguments(Arm64AbiVariant::AAPCS64, proto, ca_ok);
+      assert(ca_ok.args[0].abi_class == AbiClass::AGGREGATE_PADDING_REGISTER_LAYOUT_UNPROVEN);
+    }
+  }
+  // Round 13 ABI regressions: _Complex with explicit members (is_hfa=UNSET) & contradictory abi_class_hint="hva"
+  {
+    using namespace hex::abi;
+    // New Issue 2: double _Complex with 2x double members & is_hfa=UNSET -> HFA v0, v1 (NOT GP x0, x1!)
+    {
+      MemberDesc m[2]{};
+      m[0].type_name = "double"; m[0].bits = 64u; m[0].bytes = 8u; m[0].byte_offset = 0u; m[0].alignment = 8u;
+      m[1].type_name = "double"; m[1].bits = 64u; m[1].bytes = 8u; m[1].byte_offset = 8u; m[1].alignment = 8u;
+      TypeDesc td{};
+      td.type_name = "double _Complex";
+      td.bits = 128u; td.bytes = 16u;
+      td.has_layout = true; td.members = m; td.member_count = 2u;
+      CallPrototype proto{};
+      proto.has_args = true; proto.arg_count = 1u; proto.args = &td;
+      proto.has_return = true; proto.ret = td;
+      for (auto v : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+        ClassifiedCallArgs ca{};
+        classify_arguments(v, proto, ca);
+        assert(!ca.partial && ca.arg_count == 1u);
+        assert(ca.args[0].location == ArgLocation::REGISTER && ca.args[0].abi_class == AbiClass::HFA);
+        assert(ca.args[0].reg_count == 2u && ca.args[0].regs[0].bank == RegBank::FP && ca.args[0].regs[0].index == 0u && ca.args[0].regs[1].index == 1u);
+
+        ClassifiedReturn cr{};
+        classify_call_return(v, proto, cr);
+        assert(!cr.partial && cr.abi_class == AbiClass::HFA && cr.reg_count == 2u);
+        assert(cr.regs[0].bank == RegBank::FP && cr.regs[0].index == 0u && cr.regs[1].index == 1u);
+      }
+
+      // Contradictory members ({int64_t, int64_t}) on double _Complex must fail closed (NOT GP x0, x1)
+      MemberDesc bad_m[2]{};
+      bad_m[0].type_name = "int64_t"; bad_m[0].bits = 64u; bad_m[0].bytes = 8u; bad_m[0].byte_offset = 0u; bad_m[0].alignment = 8u;
+      bad_m[1].type_name = "int64_t"; bad_m[1].bits = 64u; bad_m[1].bytes = 8u; bad_m[1].byte_offset = 8u; bad_m[1].alignment = 8u;
+      TypeDesc bad_td = td;
+      bad_td.members = bad_m;
+      proto.args = &bad_td; proto.ret = bad_td;
+      for (auto v : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+        ClassifiedCallArgs ca{};
+        classify_arguments(v, proto, ca);
+        assert(ca.args[0].partial && ca.args[0].location == ArgLocation::UNKNOWN);
+        ClassifiedReturn cr{};
+        classify_call_return(v, proto, cr);
+        assert(cr.partial && cr.reg_count == 0u);
+      }
+    }
+    // New Issue 3: double _Complex with contradictory abi_class_hint="hva" must fail closed on AAPCS64
+    {
+      TypeDesc td{};
+      td.type_name = "double _Complex";
+      td.abi_class_hint = "hva";
+      td.bits = 128u; td.bytes = 16u;
+      CallPrototype proto{};
+      proto.has_args = true; proto.arg_count = 1u; proto.args = &td;
+      ClassifiedCallArgs ca{};
+      classify_arguments(Arm64AbiVariant::AAPCS64, proto, ca);
+      assert(ca.args[0].partial && ca.args[0].location == ArgLocation::UNKNOWN);
+    }
+  }
   test_recursive_hfa_hva_flattening();
   test_swift_multi_value_abi();
   test_scanner_v1_invariance_and_v2();

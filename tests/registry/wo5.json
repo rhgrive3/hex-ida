@@ -748,13 +748,7 @@
     {
       "path": "tests/issue-8309-swift-arm64-32-pointer-width.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-5",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: arm64_32 must resolve the conformance"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-8474-pe-arm64-xdata-unwind-codes.test.mjs",
@@ -1065,13 +1059,7 @@
     {
       "path": "tests/pe-arm64-xdata-header-layout.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-5",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/perf/bainary-ux-probe.selftest.mjs",

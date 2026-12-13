@@ -302,7 +302,8 @@ function explicitTotalBytes(parameter, bits) {
  * Return normalized aggregate layout evidence, or null when no complete
  * physical member layout is proven.
  */
-export function canonicalAggregateLayout(parameter) {
+function canonicalAggregateLayoutWithAlign(parameter, depth = 0, allowLegacyHomogeneousPlacementAlignment = false) {
+  if (depth > 16) return null;
   if (!record(parameter)) return null;
   if (Object.hasOwn(parameter, 'layout') && !record(parameter.layout)) return null;
   if (Object.hasOwn(parameter, 'returnAggregate')
@@ -320,9 +321,43 @@ export function canonicalAggregateLayout(parameter) {
   const totalBytes = explicitTotalBytes(parameter, bits);
   if (totalBytes == null || Math.ceil(bits / 8) > totalBytes) return null;
 
+  // Extract valid power-of-two parent alignment (direct precedence over nested)
+  // solely to reject impossible layouts where parentAlign < childMaxAlign, without
+  // breaking callers that fall back on zero/malformed/aliased top-level alignment.
+  let paramAlignNum = null;
+  const directAlign = descriptorValue(parameter, null, ['alignment', 'align', 'alignmentBytes']);
+  const candidateAlign = directAlign != null && directAlign !== AMBIGUOUS
+    ? directAlign
+    : descriptorValue(null, layout, ['alignment', 'align', 'alignmentBytes'], nestedLayouts.slice(1));
+  if (candidateAlign != null && candidateAlign !== AMBIGUOUS) {
+    const parsedAlign = positiveInteger(candidateAlign);
+    if (parsedAlign != null) {
+      const exactParamAlign = BigInt(parsedAlign);
+      if ((exactParamAlign & (exactParamAlign - 1n)) === 0n) {
+        paramAlignNum = parsedAlign;
+      }
+    }
+  }
+
+  // A nested C union occupies one physical span. Its alternatives overlap
+  // by definition; do not apply struct field-overlap rules to them. Keep
+  // the complete member tree for type-evidence checks by ABI consumers.
+  const unionType = typeof parameter.type === 'string' &&
+    /^(?:(?:const|volatile|restrict|__restrict|__restrict__)\s+)*union(?:\s|$)/i.test(parameter.type.trim()) &&
+    !parameter.type.includes('*');
+  const nestedUnion = depth > 0 && unionType;
+  const unionVariants = [];
+  let unionExtent = 0;
   const normalizedMembers = [];
+  // Flattened canonical leaves with absolute offsets (#9993): a nested HFA/HVA
+  // allocates by its homogeneous leaf count, not by immediate member count.
+  // Leaves are the normalized members produced by the same recursive
+  // canonical validation above (subRes), never a parallel re-walk, so every
+  // ABI consuming this layout sees one physical truth.
+  const leafMembers = [];
   const spans = [];
   let memberBitsTotal = 0;
+  let maxMemberAlignment = 0;
   for (let index = 0; index < members.length; index += 1) {
     const member = members[index];
     if (!record(member)) return null;
@@ -334,7 +369,7 @@ export function canonicalAggregateLayout(parameter) {
       || Math.ceil(bitsForMember / 8) > bytes) return null;
     const end = safeEnd(byteOffset, bytes);
     if (end == null || end > totalBytes) return null;
-    if (spans.some(([start, finish]) => byteOffset < finish && start < end)) return null;
+    if (nestedUnion ? byteOffset !== 0 : spans.some(([start, finish]) => byteOffset < finish && start < end)) return null;
     // The member list is canonical order. Do not silently sort it and thereby
     // launder an adapter that emitted the wrong order.
     if (index > 0 && byteOffset < normalizedMembers[index - 1].byteOffset) return null;
@@ -348,10 +383,56 @@ export function canonicalAggregateLayout(parameter) {
       const exactAlignment = BigInt(alignmentNumber);
       if ((exactAlignment & (exactAlignment - 1n)) !== 0n) return null;
     }
-    normalizedMembers.push(Object.freeze({ ...member, bits:bitsForMember, bytes, byteOffset }));
-    spans.push([byteOffset, end]);
-    memberBitsTotal += bitsForMember;
+    const subMembers = memberList(member);
+    if (subMembers === AMBIGUOUS) return null;
+    let effectiveMemberAlign = alignmentNumber ?? 0;
+    let memberLeafMembers = null;
+    if (subMembers != null) {
+      const subRes = canonicalAggregateLayoutWithAlign({ ...member, bits: bitsForMember, bytes }, depth + 1);
+      if (!subRes) return null;
+      if (alignmentNumber != null && subRes.maxMemberAlignment > alignmentNumber) return null;
+      if (subRes.maxMemberAlignment > effectiveMemberAlign) {
+        effectiveMemberAlign = subRes.maxMemberAlignment;
+      }
+      memberLeafMembers = subRes.layout.leafMembers.map((leaf) =>
+        Object.freeze({ ...leaf, byteOffset: byteOffset + leaf.byteOffset }));
+    }
+    if (effectiveMemberAlign > 0 && byteOffset % effectiveMemberAlign !== 0) return null;
+    if (effectiveMemberAlign > maxMemberAlignment) {
+      maxMemberAlignment = effectiveMemberAlign;
+    }
+    const normalizedMember = Object.freeze({ ...member, bits:bitsForMember, bytes, byteOffset });
+    normalizedMembers.push(normalizedMember);
+    const variantLeaves = memberLeafMembers ?? [normalizedMember];
+    leafMembers.push(...variantLeaves);
+    if (nestedUnion) {
+      unionVariants.push({leaves:variantLeaves, bytes});
+      unionExtent = Math.max(unionExtent, end);
+      memberBitsTotal = Math.max(memberBitsTotal, bitsForMember);
+    } else {
+      spans.push([byteOffset, end]);
+      memberBitsTotal += bitsForMember;
+    }
     if (!Number.isSafeInteger(memberBitsTotal)) return null;
+  }
+
+  if (nestedUnion) {
+    spans.push([0, unionExtent]);
+    // For homogeneous classification, a union contributes the maximum
+    // number of identical base lanes, not the sum across alternatives.
+    // If shapes differ, retain overlapping leaves so the homogeneous
+    // classifier cannot accidentally publish a register allocation.
+    const largest = unionVariants.reduce((best, variant) =>
+      variant.leaves.length > best.leaves.length ? variant : best);
+    const first = largest.leaves[0];
+    const sameShape = !!first && unionVariants.every(({leaves, bytes}) =>
+      leaves.length > 0 && leaves.length * first.bytes === bytes &&
+      leaves.every((leaf, i) => leaf.bits === first.bits &&
+        leaf.bytes === first.bytes && leaf.byteOffset === i * first.bytes));
+    if (sameShape && largest.bytes === totalBytes) {
+      leafMembers.length = 0;
+      leafMembers.push(...largest.leaves);
+    }
   }
 
   const rawPaddings = paddingList(parameter);
@@ -371,17 +452,224 @@ export function canonicalAggregateLayout(parameter) {
   }
   if (cursor !== totalBytes) return null;
   if (memberBitsTotal > bits) return null;
+  // Member alignment describes the effective field alignment, including packing.
+  // A C object's storage size must be a multiple of its effective alignment.
+  // AAPCS64's legacy homogeneous argument placement accepts a separate
+  // stack-alignment hint (#2111); it is not ordinary C object alignment.
+  // Only that caller can opt out of the root member-alignment comparison.
+  // Nested descriptors always retain their physical alignment constraints.
+  const allowRootMemberMismatch = allowLegacyHomogeneousPlacementAlignment && depth === 0 && paramAlignNum != null;
+  if (paramAlignNum != null && (totalBytes % paramAlignNum !== 0 ||
+      (!allowRootMemberMismatch && maxMemberAlignment > paramAlignNum))) return null;
+  if (!allowRootMemberMismatch && maxMemberAlignment > 0 && totalBytes % maxMemberAlignment !== 0) return null;
 
-  return Object.freeze({
-    bits,
-    bytes:totalBytes,
-    members:Object.freeze(normalizedMembers),
-    padding:Object.freeze(paddings),
-  });
+  const effectiveMaxMemberAlignment = Math.max(maxMemberAlignment, paramAlignNum ?? 0);
+  return {
+    layout: Object.freeze({
+      bits,
+      bytes:totalBytes,
+      members:Object.freeze(normalizedMembers),
+      leafMembers:Object.freeze(leafMembers),
+      padding:Object.freeze(paddings),
+      maxMemberAlignment:effectiveMaxMemberAlignment,
+    }),
+    maxMemberAlignment: effectiveMaxMemberAlignment,
+  };
+}
+
+export function canonicalAggregateLayout(parameter, depth = 0, { allowLegacyHomogeneousPlacementAlignment = false } = {}) {
+  const res = canonicalAggregateLayoutWithAlign(parameter, depth, allowLegacyHomogeneousPlacementAlignment);
+  return res ? res.layout : null;
 }
 
 export function aggregateLayoutIsProven(parameter) {
   return canonicalAggregateLayout(parameter) != null;
+}
+
+// #9993: shared nested-member traversal and contradictory-HVA classification.
+// These helpers were exact duplicates in aapcs64-core.js and darwin-arm64.js;
+// they now live once in aggregate-layout.js so the new traversal and nested
+// HVA guard cannot drift between ABIs. Per-ABI scalar/parameter logic (e.g.
+// complexLayoutMatches/complexBaseType and longDoubleBits handling) stays in
+// each ABI file. Failing inputs and rationale are recorded beside the guards
+// below (nested enum/integer/FP-width leaves must be unproven; valid nested
+// vector lanes stay register-allocated). See
+// tests/abi/issue-9993-complex-type-names.test.mjs for the regressions.
+function explicitNonFpMember(member) {
+  const names = [member.type,member.abiClass,member.class,member.kind].filter(v=>v!=null).map(v=>String(v).toLowerCase().trim());
+  // #9993: an explicit enum member is integral and cannot occupy an HFA lane.
+  return names.some(v => /\*|^enum(?: |$)|^(?:u?int(?:8|16|32|64|128)?(?:_t)?|u?long(?: long)?(?: int)?|(?:un)?signed(?: (?:char|short|int|long|long long)(?: int)?)?|short(?: int)?|char|bool|_bool|integer|pointer|ptr|gp|vector|hva|__int128)$/.test(v.replace(/\b(?:const|volatile|restrict)\b/g,' ').trim().replace(/\s+/g,' ')));
+}
+
+function explicitFpWidthMismatch(member, longDoubleBits) {
+  const raw = member.type;
+  if (typeof raw !== 'string') return false;
+  const spelling = raw.toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g, ' ').trim().replace(/\s+/g, ' ');
+  let width;
+  if (/^(?:_float16|__fp16|float16_t|half|fp16|f16)$/.test(spelling)) width = 16;
+  else if (/^(?:float|float32_t|f32|binary32)$/.test(spelling)) width = 32;
+  else if (/^(?:double|float64_t|f64|binary64)$/.test(spelling)) width = 64;
+  else if (spelling === 'long double') width = longDoubleBits;
+  else if (/^(?:_float128|__float128|float128_t|f128|binary128)$/.test(spelling)) width = 128;
+  return width !== undefined && (member.bits !== width || member.bytes !== width / 8);
+}
+
+// #9993 B6eaK (review PRRT_kwDOTzQT387B6eaK): canonicalAggregateLayout
+// validates nested spans but returns only top-level members; nested
+// descriptors stay raw under members/fields/elements, possibly on a
+// layout alias. HFA proof must walk the whole member tree: a nested
+// enum/integer leaf is integral and cannot occupy an FP lane even though
+// its outer struct member looks homogeneous. Failing input: outer
+// members at offsets 0/8, each holding one double leaf at offset 0, the
+// second leaf tagged kind:'enum' (or type:'enum Result'/integer, or an
+// FP spelling whose width contradicts its bits) must be hfa-unproven,
+// not v0/v1. The field `name` is never consulted here: {name:'enum'}
+// with a double type is an ordinary FP field (valid control, stays
+// v0/v1); only type/abiClass/class/kind evidence on a real member or
+// leaf node counts.
+function layoutChildMembers(member) {
+  // Traverse the same layout aliases as the physical layout validator.
+  const owners = [member, ...aggregateNestedLayouts(member)];
+  const children = [];
+  for (const owner of owners) {
+    for (const alias of ['members', 'fields', 'elements']) {
+      if (Array.isArray(owner?.[alias])) children.push(...owner[alias]);
+    }
+  }
+  return children;
+}
+
+function memberTreeSome(member, predicate, seen = new Set()) {
+  if (!record(member) || seen.has(member)) return false;
+  seen.add(member);
+  if (predicate(member)) return true;
+  return layoutChildMembers(member).some((child) => memberTreeSome(child, predicate, seen));
+}
+
+function layoutSizedMember(member) {
+  // Mirror canonicalAggregateLayout memberBits/memberBytes: width and span
+  // may live on the member or its layout alias, and bytes derive from
+  // bits. Top-level canonical members are already normalized; nested raw
+  // leaves are not, so a {type:'float',bits:32} leaf without bytes must
+  // not be misread as a width mismatch.
+  const owners = [member];
+  if (record(member?.layout)) owners.push(member.layout);
+  const pick = (keys) => {
+    for (const owner of owners) {
+      for (const key of keys) {
+        if (Object.hasOwn(owner, key)) return owner[key];
+      }
+    }
+    return undefined;
+  };
+  const bits = pick(['bits', 'sizeBits', 'widthBits']);
+  const bytes = pick(['bytes', 'sizeBytes', 'length'])
+    ?? (Number.isSafeInteger(bits) && bits > 0 ? Math.ceil(bits / 8) : undefined);
+  return { ...member, bits, bytes };
+}
+
+export function memberTreeExplicitNonFp(member) {
+  return memberTreeSome(member, (node) => explicitNonFpMember(node));
+}
+
+export function memberTreeFpWidthMismatch(member, longDoubleBits) {
+  return memberTreeSome(member, (node) => explicitFpWidthMismatch(layoutSizedMember(node), longDoubleBits));
+}
+
+// #9993 nested HVA guard: leaf-count flattening newly accepted v0,v1 for
+// a nested HVA whose float32x4_t leaf carried kind:'enum' (exact baseline:
+// JS v0 partial, native hva-unproven), for kind:'integer', for a
+// uint64_t leaf sized 128 bits, and for double scalar leaves under
+// hva:true. The HFA predicates above cannot be reused verbatim for HVA:
+// kind:'vector'/'hva' is explicitNonFp evidence yet is correct HVA lane
+// evidence, while a known FP/integer scalar type or a vector spelling
+// whose implied width contradicts its sized bits is a non-vector lane.
+// This guard fires only when a top-level member has nested members, so
+// flat legacy descriptors keep their prior behavior unchanged. Valid
+// nested lanes: vector spellings at their implied width (float32x4_t,
+// int32x4_t, ...), unnamed shape-proven 64/128-bit leaves, and vector
+// kind evidence. The field `name` is never consulted.
+function explicitNonVectorMember(member) {
+  const names = [member.type,member.abiClass,member.class,member.kind].filter(v=>v!=null).map(v=>String(v).toLowerCase().trim());
+  return names.some(v => /\*|^enum(?: |$)|^(?:u?int(?:8|16|32|64|128)?(?:_t)?|u?long(?: long)?(?: int)?|(?:un)?signed(?: (?:char|short|int|long|long long)(?: int)?)?|short(?: int)?|char|bool|_bool|integer|pointer|ptr|gp|__int128)$/.test(v.replace(/\b(?:const|volatile|restrict)\b/g,' ').trim().replace(/\s+/g,' ')));
+}
+function normalizedTypeSpelling(raw) {
+  return typeof raw === 'string'
+    ? raw.toLowerCase().replace(/\b(?:const|volatile|restrict|__restrict|__restrict__)\b/g,' ').trim().replace(/\s+/g,' ')
+    : null;
+}
+function knownFpScalarSpelling(member) {
+  const s = normalizedTypeSpelling(member.type);
+  return s !== null && /^(?:_float16|__fp16|float16_t|half|fp16|f16|bfloat16_t|__bf16|float|float32_t|f32|binary32|_float32|double|float64_t|f64|binary64|_float64|long double|_float128|__float128|float128_t|f128|binary128)$/.test(s);
+}
+const SIMD_VECTOR_LANE_WIDTHS = Object.freeze({
+  simd_char8:64, simd_uchar8:64, simd_short4:64, simd_ushort4:64, simd_half4:64,
+  simd_int2:64, simd_uint2:64, simd_float2:64, simd_long1:64, simd_ulong1:64, simd_double1:64,
+  simd_char16:128, simd_uchar16:128, simd_short8:128, simd_ushort8:128, simd_half8:128,
+  simd_int4:128, simd_uint4:128, simd_float4:128, simd_long2:128, simd_ulong2:128, simd_double2:128,
+});
+function knownVectorLaneWidth(member) {
+  const s = normalizedTypeSpelling(member.type);
+  if (!s) return undefined;
+  const counted = /^(?:u?int|float|bfloat|poly)(8|16|32|64)x(1|2|4|8|16)_t$/.exec(s);
+  if (counted) return Number(counted[1]) * Number(counted[2]);
+  if (/^(?:v|vec|vector)(64|128)$/.test(s)) return Number(s.match(/(\d+)$/)[1]);
+  if (s === '__n128' || s === '__simd128_t') return 128;
+  if (s === '__simd64_t') return 64;
+  return SIMD_VECTOR_LANE_WIDTHS[s];
+}
+function nestedHvaContradictionNode(node) {
+  if (explicitNonVectorMember(node)) return true;
+  if (layoutChildMembers(node).length) return false;
+  if (knownFpScalarSpelling(node)) return true;
+  const vectorWidth = knownVectorLaneWidth(node);
+  return vectorWidth !== undefined && layoutSizedMember(node).bits !== vectorWidth;
+}
+export function nestedMemberTreeSome(member, predicate) {
+  return layoutChildMembers(member).length > 0 && memberTreeSome(member, predicate);
+}
+export function nestedVectorLeafNode(node) {
+  return layoutChildMembers(node).length === 0 && knownVectorLaneWidth(node) !== undefined;
+}
+// Infer a bank only for a nested union whose alternatives and surrounding
+// members all establish a compatible typed lane. Untyped descriptors still
+// require an explicit ABI hint; shape alone cannot establish FP vs GP.
+export function inferNestedUnionHomogeneousKind(layout, longDoubleBits = 128) {
+  if (!layout || layout.padding.length || !layout.leafMembers.length || layout.leafMembers.length > 4) return null;
+  let hasUnion = false;
+  let fp = true, vec = true;
+  const seen = new Set();
+  function visit(node) {
+    if (!record(node) || seen.has(node)) return;
+    seen.add(node);
+    const children = layoutChildMembers(node);
+    if (children.length) {
+      if (/^(?:(?:const|volatile|restrict|__restrict|__restrict__)\s+)*union(?:\s|$)/i.test(String(node.type ?? '').trim()) && !String(node.type).includes('*')) hasUnion = true;
+      if (explicitNonFpMember(node)) fp = false;
+      if (explicitNonVectorMember(node)) vec = false;
+      children.forEach(visit);
+      return;
+    }
+    const leaf = layoutSizedMember(node);
+    const spelling = normalizedTypeSpelling(leaf.type);
+    fp = fp && !!spelling && /^(?:_float16|__fp16|float16_t|half|fp16|f16|float|float32_t|f32|binary32|double|float64_t|f64|binary64|long double|_float128|__float128|float128_t|f128|binary128)$/.test(spelling)
+      && !explicitFpWidthMismatch(leaf,longDoubleBits) && !explicitNonFpMember(leaf);
+    vec = vec && (leaf.bits === 64 || leaf.bits === 128) && knownVectorLaneWidth(leaf) === leaf.bits && !explicitNonVectorMember(leaf);
+  }
+  layout.members.forEach(visit);
+  const first = layout.leafMembers[0];
+  if (!hasUnion || layout.bits !== first.bits * layout.leafMembers.length ||
+      layout.bytes !== first.bytes * layout.leafMembers.length ||
+      first.bits !== first.bytes * 8 ||
+      !layout.leafMembers.every((m,i)=>m.bits===first.bits && m.bytes===first.bytes && m.byteOffset===i*first.bytes)) return null;
+  return fp ? 'hfa' : vec ? 'hva' : null;
+}
+export function nestedHvaLayoutInvalid(layoutEvidence, hva, elementBits) {
+  if (!hva || !layoutEvidence || !Array.isArray(layoutEvidence.members)) return false;
+  if (!layoutEvidence.members.some((member) => layoutChildMembers(member).length > 0)) return false;
+  if (elementBits !== 64 && elementBits !== 128) return true;
+  // A nested aggregate must check direct siblings as well as nested leaves.
+  return layoutEvidence.members.some((member) => memberTreeSome(member, nestedHvaContradictionNode));
 }
 
 /**

@@ -106,3 +106,19 @@ test('#8527 arm64e Darwin resolves to the same anonymous-vararg word-slot policy
   assert.equal(args[9].offset, 8);
   assert.equal(args[9].variadicAnonymous, true);
 });
+
+
+test('Darwin rejects unproven over-aligned anonymous stack layouts without guessing suffix offsets', () => {
+  for (const alignmentBytes of [8,16,32]) {
+    const args = classify([int32(),{type:'u64',bits:64},{type:'u64',bits:64,alignmentBytes},{type:'void*',bits:64}],{fixedParameterCount:1});
+    assert.equal(args[1].offset,0);
+    if (alignmentBytes===32) {
+      assert.equal(args[2].location,'unknown');
+      assert.equal(args[2].reason,'darwin-arm64-stack-overalignment-not-proven');
+      assert.equal(args[3].location,'unknown');
+    } else {
+      assert.equal(args[2].offset,alignmentBytes);
+      assert.equal(args[3].offset,alignmentBytes+8);
+    }
+  }
+});
