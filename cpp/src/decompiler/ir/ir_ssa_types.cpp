@@ -2294,13 +2294,16 @@ HexStatus propagate_ssa_types(
         } else if (bytes == 8u) {
           const uint32_t val_id = (ins.op == OP_MEM_STORE) ? ins.src1 : i;
           const IrType& vt = ctx.valid_val(val_id) ? ctx.type_at(val_id) : IrType::unknown();
-          // PR #10061 review 4905572467: a STRUCT_OFFSET value with no
-          // aggregate width is an address (`a2 + 8`), so storing it through
-          // the web makes the element a pointer (`void**`), not `uint64_t`.
-          // A STRUCT_OFFSET with bit_width != 0 is a by-value aggregate (see
-          // the ABI type descriptor above), which stays an integer element.
+          // PR #10061 review 4905572467: a STRUCT_OFFSET value is an address
+          // (`a2 + 8`), so storing it through the web makes the element a
+          // pointer (`void**`), not `uint64_t`. Review 4905940843: field
+          // addresses carry the field width in bit_width, so the by-value
+          // aggregate is recognised exactly as til_type_to_abi_desc does
+          // (struct_offset == 0 with a nonzero width); that stays an integer.
+          const bool by_value_aggregate = vt.kind == TypeKind::STRUCT_OFFSET &&
+                                          vt.struct_offset == 0 && vt.bit_width > 0u;
           if (vt.kind == TypeKind::PTR ||
-              (vt.kind == TypeKind::STRUCT_OFFSET && vt.bit_width == 0u)) {
+              (vt.kind == TypeKind::STRUCT_OFFSET && !by_value_aggregate)) {
             ek = EK_VOID_PTR;
           } else {
             ek = is_s ? EK_I64 : EK_U64;

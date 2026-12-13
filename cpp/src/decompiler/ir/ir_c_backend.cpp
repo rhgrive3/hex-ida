@@ -112,7 +112,14 @@ static inline bool is_struct_ptr_type(const CType& ty) {
         n == hex::StringView("uint64_t", 8u) || n == hex::StringView("int8_t", 6u) ||
         n == hex::StringView("int16_t", 7u) || n == hex::StringView("int32_t", 7u) ||
         n == hex::StringView("int64_t", 7u) || n == hex::StringView("float", 5u) ||
-        n == hex::StringView("double", 6u)) {
+        n == hex::StringView("double", 6u) ||
+        // PR #10061 review 4905927568: user-declared `long`/`long long`
+        // pointees keep their spelling as CTYPE_CUSTOM (review 4905572457),
+        // so they must not be mistaken for a struct: `unsigned long* a1`
+        // read at +8 printed `a1->field_0x8`, which does not compile.
+        n == hex::StringView("long", 4u) || n == hex::StringView("long long", 9u) ||
+        n == hex::StringView("unsigned long", 13u) ||
+        n == hex::StringView("unsigned long long", 18u)) {
       return false;
     }
     return true;
@@ -2839,17 +2846,35 @@ struct LoweringCtx {
           // `void*` object through an incompatible lvalue. Read the slot with
           // its declared element type and convert the loaded value instead:
           // `(uint64_t*)*a1` / `(uint64_t*)a1[k]`.
+          //
+          // PR #10061 review 4905927653: only when the access is provably a
+          // slot of the base's element type, i.e. a direct `*base` or a
+          // `base[i]` array index. A fixed nonzero byte offset
+          // (PTR_EXPR_STRUCT_FIELD) may be a different member, e.g.
+          // `struct { void* opaque; uint64_t* data; }` reached through a
+          // `void**`, so it keeps the loaded value's own type.
           uint32_t base_v = ins.src0;
+          bool slot_typed_by_base = true;
           if (ptr_accesses && idx < inst_count) {
             const PtrAccessInfo& pa = ptr_accesses->get(idx);
-            if ((pa.kind == PTR_EXPR_STRUCT_FIELD || pa.kind == PTR_EXPR_ARRAY_INDEX) &&
-                pa.base_val != kNoVal) {
-              base_v = pa.base_val;
+            if (pa.kind == PTR_EXPR_ARRAY_INDEX) {
+              // `base[i]` names a slot of the base's element type only when
+              // the stride is the slot width; `base + i*16` is a member of
+              // an array of larger records.
+              if (pa.base_val != kNoVal && pa.scale == static_cast<uint64_t>(bytes)) {
+                base_v = pa.base_val;
+              } else {
+                slot_typed_by_base = false;
+              }
+            } else if (pa.kind != PTR_EXPR_UNKNOWN && pa.kind != PTR_EXPR_DIRECT) {
+              slot_typed_by_base = false;
             }
           }
           const CType base_ct =
-              resolve_inst_ctype(*builder, insts, inst_count, base_v, types, call_abi, false);
-          if (base_ct.ptr_depth >= 2u) {
+              slot_typed_by_base
+                  ? resolve_inst_ctype(*builder, insts, inst_count, base_v, types, call_abi, false)
+                  : CType::unknown();
+          if (slot_typed_by_base && base_ct.ptr_depth >= 2u) {
             CType slot_ty = base_ct;
             --slot_ty.ptr_depth;
             if (!slot_ty.equals(eff_ty)) {

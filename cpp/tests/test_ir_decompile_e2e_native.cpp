@@ -239,7 +239,40 @@ static void test_pr2_review_regressions() {
   const std::string c_vpp_p = decomp(w_const_vpp, 2u, 0x3800ULL, "store_vpp_const_p", &uctx_vpp_p);
   assert(c_vpp_p.find("const void**") == std::string::npos);
 
-  // Compile and execute all 9 decompiled functions under C compiler with strict error flags.
+  // 10./11. PR #10061 Devin review 4905927568: user-declared `unsigned long*`
+  //    and `long long*` keep their spelling, so a fixed nonzero offset must
+  //    index the integer array instead of naming a struct member
+  //    (`a1->field_0x8` does not compile).
+  const uint32_t w_ulong_at8[] = {0xF9400400u, 0xD65F03C0u};  // ldr x0, [x0, #8]; ret
+  hex::decompiler::UserDecompileContext uctx_ulong{};
+  uctx_ulong.reset();
+  {
+    const HexStatus st = uctx_ulong.add_var_type("a1", 2u, "unsigned long*", 14u);
+    assert(st == HEX_OK);
+  }
+  const std::string c_ulong_at8 = decomp(w_ulong_at8, 2u, 0x3900ULL, "load_ulong_at8", &uctx_ulong);
+  assert(c_ulong_at8.find("unsigned long* a1") != std::string::npos);
+  assert(c_ulong_at8.find("field_0x") == std::string::npos);
+  const uint32_t w_ll_at16[] = {0xF9000801u, 0xD65F03C0u};  // str x1, [x0, #16]; ret
+  hex::decompiler::UserDecompileContext uctx_ll{};
+  uctx_ll.reset();
+  {
+    const HexStatus st = uctx_ll.add_var_type("a1", 2u, "long long*", 10u);
+    assert(st == HEX_OK);
+  }
+  const std::string c_ll_at16 = decomp(w_ll_at16, 2u, 0x3A00ULL, "store_ll_at16", &uctx_ll);
+  assert(c_ll_at16.find("long long* a1") != std::string::npos);
+  assert(c_ll_at16.find("field_0x") == std::string::npos);
+
+  // 12. PR #10061 Devin review 4905927653: `ldr x1,[x0,#8]; ldr x0,[x1,#8]`
+  //    reads the member at +8 of whatever a1 points to. A fixed nonzero offset
+  //    does not prove that member has a1's element type, so the slot must not
+  //    be read through `a1[1]` with a1's element type and converted afterwards.
+  const uint32_t w_pair_data[] = {0xF9400401u, 0xF9400420u, 0xD65F03C0u};
+  const std::string c_pair_data = decomp(w_pair_data, 3u, 0x3B00ULL, "pair_data_at1", nullptr);
+  assert(c_pair_data.find("*)a1[1]") == std::string::npos);
+
+  // Compile and execute all 12 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -281,7 +314,7 @@ static void test_pr2_review_regressions() {
   std::fprintf(fp,
                "#include <stdint.h>\n"
                "struct Pair { uint32_t x; uint32_t y; };\n"
-               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                "int main(void) {\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
@@ -306,11 +339,20 @@ static void test_pr2_review_regressions() {
                "  if (mslot != (void*)&cp) return 10;\n"
                "  store_vpp_const_p(&mslot, arr);\n"
                "  if (mslot != (void*)arr) return 11;\n"
+               "  unsigned long ul[2] = {1ul, 0xABCDEF01ul};\n"
+               "  if ((uint64_t)load_ulong_at8((void*)ul) != 0xABCDEF01ull) return 12;\n"
+               "  long long ll[3] = {0, 0, 0};\n"
+               "  store_ll_at16((void*)ll, 0x123456789ll);\n"
+               "  if (ll[2] != 0x123456789ll || ll[0] != 0 || ll[1] != 0) return 13;\n"
+               "  uint64_t pd[2] = {5u, 9u};\n"
+               "  struct { void* opaque; uint64_t* data; } pair = {0, pd};\n"
+               "  if ((uint64_t)pair_data_at1((void*)&pair) != 9u) return 14;\n"
                "  return 0;\n"
                "}\n",
                c_cmp_csel.c_str(), c_callee.c_str(), c_const_store.c_str(), c_ret_const.c_str(),
                c_bin_narrow.c_str(), c_const_vpp.c_str(), c_const_struct.c_str(),
-               c_vpp_pp.c_str(), c_vpp_p.c_str());
+               c_vpp_pp.c_str(), c_vpp_p.c_str(), c_ulong_at8.c_str(), c_ll_at16.c_str(),
+               c_pair_data.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
   const char* const_err_flag =
@@ -388,6 +430,20 @@ static void test_pr10061_review_regressions() {
   {
     const uint32_t w[] = {0xF9400023u, 0x91002022u, 0xF9000002u, 0xAA0303E0u, 0xD65F03C0u};
     const std::string t = decompile_pr10061_case(w, 5u, 0x4300ULL, "pr10061_field_addr_store", nullptr);
+    assert(t.find("void** a1") != std::string::npos);
+    assert(t.find("uint64_t* a1") == std::string::npos);
+  }
+  // 4905940843: the same store when a2 is bound to a struct whose +8 field
+  // is 8 bytes wide. The field address then carries bit_width 64, which
+  // must still count as an address, not a by-value aggregate.
+  {
+    hex::decompiler::UserDecompileContext u{};
+    u.reset();
+    assert(u.bind_var_struct("a2", 2u, "Node", 4u) == HEX_OK);
+    assert(u.add_struct_field("Node", 4u, 0x0u, "head", 4u, "uint64_t", 8u, 8u) == HEX_OK);
+    assert(u.add_struct_field("Node", 4u, 0x8u, "link", 4u, "uint64_t", 8u, 8u) == HEX_OK);
+    const uint32_t w[] = {0xF9400023u, 0x91002022u, 0xF9000002u, 0xAA0303E0u, 0xD65F03C0u};
+    const std::string t = decompile_pr10061_case(w, 5u, 0x4380ULL, "pr10061_named_field_addr_store", &u);
     assert(t.find("void** a1") != std::string::npos);
     assert(t.find("uint64_t* a1") == std::string::npos);
   }
