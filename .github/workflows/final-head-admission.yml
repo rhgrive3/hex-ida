@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: ''
+      head_sha:
+        description: Optional 40-hex PR head SHA to pin reconciliation (ignored if PR moved)
+        required: false
+        type: string
+        default: ''
 
 permissions:
   actions: read
@@ -49,6 +54,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           DISPATCH_PR_NUMBER: ${{ inputs.pr_number || '' }}
+          DISPATCH_HEAD_SHA: ${{ inputs.head_sha || '' }}
         with:
           script: |
             const { pathToFileURL } = require('node:url');
@@ -57,7 +63,11 @@ jobs:
               path.join(process.env.GITHUB_WORKSPACE, 'tools/validation/final-head-admission.mjs'),
             ).href);
             const targets = await evaluator.planFinalHeadAdmissionTargets({
-              github, context, core, dispatchPrNumber: process.env.DISPATCH_PR_NUMBER,
+              github,
+              context,
+              core,
+              dispatchPrNumber: process.env.DISPATCH_PR_NUMBER,
+              dispatchHeadSha: process.env.DISPATCH_HEAD_SHA,
             });
             core.setOutput('targets', JSON.stringify(targets));
             core.setOutput('count', String(targets.length));
