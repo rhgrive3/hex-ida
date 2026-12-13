@@ -2,6 +2,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
 
 #include "decompiler/ir/ir_c_backend.hpp"
 #include "decompiler/ir/ir_expr_simplify.hpp"
@@ -232,7 +236,8 @@ static void test_end_to_end_single_arena_pipeline(bool extend_array_index) {
   CHECK(std::strstr(res.printed.text, "uint64_t arr)") != nullptr);
   if (extend_array_index) {
     // Indexing by the unsigned displayed parameter would drop SXTW.
-    CHECK(std::strstr(res.printed.text, "*(uint32_t*)(arr + ((uint64_t)(int64_t)(int32_t)idx << 2))") != nullptr);
+    // Z3-proved Rule 4a collapses redundant (int64_t) inside (uint64_t)(int64_t)(int32_t)idx.
+    CHECK(std::strstr(res.printed.text, "*(uint32_t*)(arr + ((uint64_t)(int32_t)idx << 2))") != nullptr);
     CHECK(std::strstr(res.printed.text, "((uint32_t*)arr)[idx]") == nullptr);
   } else {
     CHECK(std::strstr(res.printed.text, "((uint32_t*)arr)[idx]") != nullptr);
@@ -3331,6 +3336,333 @@ static void test_magic_division_provenance() {
   }
 }
 
+static void test_negative_const_add_sub_and_shift_sext_readability() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  IrInst insts[32]{};
+  uint32_t count = 0u;
+
+  auto emit = [&](IrInst ins) -> uint32_t {
+    const uint32_t id = count++;
+    insts[id] = ins;
+    return id;
+  };
+
+  // Param x0 (64-bit)
+  IrInst p0{};
+  p0.op = OP_PARAM;
+  p0.reg_class = REG_CLASS_GP;
+  p0.width = 64u;
+  p0.slot = kSlotX0;
+  p0.block = 0u;
+  p0.pc = 0x1000ULL;
+  const uint32_t x0 = emit(p0);
+
+  // Case 1: x0 + 0xFFFFFFFFFFFFFFF0ULL -> a1 - 16
+  IrInst c_neg16{};
+  c_neg16.op = OP_CONST;
+  c_neg16.reg_class = REG_CLASS_GP;
+  c_neg16.width = 64u;
+  c_neg16.imm = 0xFFFFFFFFFFFFFFF0ULL;
+  c_neg16.block = 0u;
+  c_neg16.pc = 0x1004ULL;
+  const uint32_t k_neg16 = emit(c_neg16);
+
+  IrInst add_neg{};
+  add_neg.op = OP_ADD;
+  add_neg.reg_class = REG_CLASS_GP;
+  add_neg.width = 64u;
+  add_neg.src0 = x0;
+  add_neg.src1 = k_neg16;
+  add_neg.block = 0u;
+  add_neg.pc = 0x1008ULL;
+  const uint32_t sub16_v = emit(add_neg);
+
+  // Case 2: ASR(SHL(sub16_v, 32), 32) -> folds to OP_SEXT(sub16_v, 32) -> (int64_t)(int32_t)(a1 - 16)
+  IrInst c32{};
+  c32.op = OP_CONST;
+  c32.reg_class = REG_CLASS_GP;
+  c32.width = 64u;
+  c32.imm = 32ULL;
+  c32.block = 0u;
+  c32.pc = 0x100CULL;
+  const uint32_t k32 = emit(c32);
+
+  IrInst shl32{};
+  shl32.op = OP_SHL;
+  shl32.reg_class = REG_CLASS_GP;
+  shl32.width = 64u;
+  shl32.src0 = sub16_v;
+  shl32.src1 = k32;
+  shl32.block = 0u;
+  shl32.pc = 0x1010ULL;
+  const uint32_t shl_v = emit(shl32);
+
+  IrInst asr32{};
+  asr32.op = OP_ASR;
+  asr32.reg_class = REG_CLASS_GP;
+  asr32.width = 64u;
+  asr32.src0 = shl_v;
+  asr32.src1 = k32;
+  asr32.block = 0u;
+  asr32.pc = 0x1014ULL;
+  const uint32_t sext_v = emit(asr32);
+
+  BlockTerm terms[1]{};
+  terms[0].op = TERM_RET;
+  terms[0].val = sext_v;
+  terms[0].pc = 0x1018ULL;
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &count;
+  in.inst_cap = 32u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.default_func_name = "neg_off_and_sext";
+  cfg.naming.default_func_name_len = 16u;
+  cfg.ret_type = CType::i(64u);
+  cfg.printer.emit_stdint_header = true;
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok && !res.validate_failed());
+  CHECK(res.printed.text != nullptr);
+  CHECK(std::strstr(res.printed.text, "v1 = a1 - 16;") != nullptr);
+  CHECK(std::strstr(res.printed.text, "0xFFFFFFFFFFFFFFF0") == nullptr);
+  CHECK(std::strstr(res.printed.text, "<< 32") == nullptr);
+  CHECK(std::strstr(res.printed.text, ">> 32") == nullptr);
+  CHECK(std::strstr(res.printed.text, "return (int64_t)(int32_t)v1;") != nullptr);
+  const std::string c_sext(res.printed.text);
+
+  // PR #10060 review executable regressions (Devin BUG_0001 & BUG_0002):
+  // 1) csel_w_neg_lsr: CSEL W (0 or 1) + 0xfffffff0 -> LSR W #28 must return 15u (not -1 / 0xffffffffu).
+  // 2) csel_x_wconst_add64: CSEL X (1 or 0) + (W-const 0xffffffff) must return 0x100000000ULL when a1!=0 (not 0).
+  // 3) neg_off_and_sext: runtime verification of negative offset + sign extension.
+  {
+    static uint8_t out_mem[256 * 1024];
+    static uint8_t scr_mem[256 * 1024];
+    const uint32_t w_csel_lsr[] = {
+        0x7100001fu, 0x52800021u, 0x1a8103e2u, 0x128001e3u, 0x0b030042u, 0x531c7c40u, 0xd65f03c0u};
+    const uint32_t w_csel_add64[] = {
+        0x7100001fu, 0xd2800021u, 0x9a9f1022u, 0x12800003u, 0x8b030040u, 0xd65f03c0u};
+
+    auto decomp = [&](const uint32_t* words, uint32_t n, const char* name, std::string* out_c) {
+      hex::Arena oa, sa;
+      oa.init_fixed(out_mem, sizeof(out_mem));
+      sa.init_fixed(scr_mem, sizeof(scr_mem));
+      IrV2Inputs din{};
+      din.words = words;
+      din.word_count = n;
+      din.base_addr = 0x4000ULL;
+      din.name = name;
+      din.name_len = static_cast<uint32_t>(std::strlen(name));
+      din.emit_stdint_header = false;
+      IrV2Result dr{};
+      CHECK(decompile_arm64_ir_v2(oa, sa, din, &dr) == HEX_OK);
+      CHECK(dr.text != nullptr && dr.text_len > 0u);
+      *out_c = std::string(dr.text, dr.text_len);
+    };
+
+    std::string c1, c2;
+    decomp(w_csel_lsr, 7u, "csel_w_neg_lsr", &c1);
+    decomp(w_csel_add64, 6u, "csel_x_wconst_add64", &c2);
+
+    auto run_argv = [](const std::vector<const char*>& argv) -> int {
+      const pid_t pid = fork();
+      if (pid < 0) return -1;
+      if (pid == 0) {
+        execvp(argv[0], const_cast<char* const*>(argv.data()));
+        _exit(127);
+      }
+      int status = 0;
+      if (waitpid(pid, &status, 0) < 0) return -1;
+      return (WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+    };
+
+    const char* cc_bin = nullptr;
+    for (const char* cand : {"clang", "gcc", "cc"}) {
+      if (run_argv({cand, "--version", nullptr}) == 0) {
+        cc_bin = cand;
+        break;
+      }
+    }
+    CHECK(cc_bin != nullptr);
+
+    // PR #10060 HeyDeer Finding #2: float-typed GP register passed through
+    // ASR(SHL(x, 24), 24) -> OP_SEXT(x, 8) must sign-extend raw GP bits
+    // (1.0f = 0x3f800000 -> low byte 0x00 -> 0, NOT numeric (int8_t)1.0f == 1).
+    std::string c_fp_sext;
+    {
+      hex::Arena oa, sa, ta;
+      static uint8_t ty_mem[64 * 1024];
+      oa.init_fixed(out_mem, sizeof(out_mem));
+      sa.init_fixed(scr_mem, sizeof(scr_mem));
+      ta.init_fixed(ty_mem, sizeof(ty_mem));
+
+      IrInst insts[6]{};
+      insts[0].block = 0u; insts[0].op = OP_PARAM; insts[0].width = 32u;
+      insts[0].reg_class = REG_CLASS_GP; insts[0].slot = 0u; insts[0].pc = 0x5000ULL;
+      insts[1].block = 0u; insts[1].op = OP_CONST; insts[1].width = 32u;
+      insts[1].reg_class = REG_CLASS_GP; insts[1].imm = 24ULL; insts[1].pc = 0x5004ULL;
+      insts[2].block = 0u; insts[2].op = OP_SHL; insts[2].width = 32u;
+      insts[2].reg_class = REG_CLASS_GP; insts[2].src0 = 0u; insts[2].src1 = 1u; insts[2].pc = 0x5008ULL;
+      insts[3].block = 0u; insts[3].op = OP_CONST; insts[3].width = 32u;
+      insts[3].reg_class = REG_CLASS_GP; insts[3].imm = 24ULL; insts[3].pc = 0x500cULL;
+      insts[4].block = 0u; insts[4].op = OP_ASR; insts[4].width = 32u;
+      insts[4].reg_class = REG_CLASS_GP; insts[4].src0 = 2u; insts[4].src1 = 3u; insts[4].pc = 0x5010ULL;
+
+      uint32_t inst_count = 5u;
+      BlockTerm terms[1]{};
+      terms[0].op = TERM_RET;
+      terms[0].val = 4u;
+      terms[0].pc = 0x5014ULL;
+
+      IrTypeMap tmap{};
+      tmap.value_count = 5u;
+      tmap.types = ta.alloc<IrType>(5u);
+      tmap.sources = ta.alloc<TypeSource>(5u);
+      for (uint32_t i = 0u; i < 5u; ++i) {
+        tmap.types[i] = IrType::unknown();
+        tmap.sources[i] = TypeSource::NONE;
+      }
+      tmap.types[0] = IrType::float32();  // GP param x0 typed as float (e.g. from user struct field)
+      tmap.sources[0] = TypeSource::INFERRED;
+
+      const uint64_t baddrs[1] = {0x5000ULL};
+      IrCBackendInput in{};
+      in.insts = insts;
+      in.io_inst_count = &inst_count;
+      in.inst_cap = 6u;
+      in.block_terms = terms;
+      in.block_count = 1u;
+      in.entry_block = 0u;
+      in.block_addrs = baddrs;
+      in.types = &tmap;
+
+      IrCBackendConfig cfg{};
+      cfg.ret_type = CType::u(32u);
+      cfg.printer.emit_function_header = true;
+      cfg.printer.elide_redundant_casts = true;
+      cfg.naming.default_func_name = "sext_fp_raw_bits";
+      cfg.naming.default_func_name_len = 16u;
+      const IrCBackendResult r = run_ir_c_backend(oa, sa, in, cfg);
+      CHECK(r.ok && r.printed.ok && r.printed.text != nullptr);
+      c_fp_sext.assign(r.printed.text, r.printed.text_len);
+      CHECK(c_fp_sext.find("union { float from; uint32_t to; }") != std::string::npos);
+    }
+
+    // PR #10060 HeyDeer Finding #1 (round 2): float-typed GP register passed through
+    // OP_ZEXT(x, 8) (UXTB) must zero-extend raw GP bits (1.0f = 0x3f800000 -> 0, NOT 1).
+    std::string c_fp_zext;
+    {
+      hex::Arena oa, sa, ta;
+      static uint8_t ty_mem2[64 * 1024];
+      oa.init_fixed(out_mem, sizeof(out_mem));
+      sa.init_fixed(scr_mem, sizeof(scr_mem));
+      ta.init_fixed(ty_mem2, sizeof(ty_mem2));
+
+      IrInst insts[4]{};
+      insts[0].block = 0u; insts[0].op = OP_PARAM; insts[0].width = 32u;
+      insts[0].reg_class = REG_CLASS_GP; insts[0].slot = 0u; insts[0].pc = 0x5100ULL;
+      insts[1].block = 0u; insts[1].op = OP_ZEXT; insts[1].width = 32u;
+      insts[1].reg_class = REG_CLASS_GP; insts[1].src0 = 0u; insts[1].imm = 8ULL; insts[1].pc = 0x5104ULL;
+
+      uint32_t inst_count = 2u;
+      BlockTerm terms[1]{};
+      terms[0].op = TERM_RET;
+      terms[0].val = 1u;
+      terms[0].pc = 0x5108ULL;
+
+      IrTypeMap tmap{};
+      tmap.value_count = 2u;
+      tmap.types = ta.alloc<IrType>(2u);
+      tmap.sources = ta.alloc<TypeSource>(2u);
+      tmap.types[0] = IrType::float32();
+      tmap.sources[0] = TypeSource::INFERRED;
+      tmap.types[1] = IrType::unknown();
+      tmap.sources[1] = TypeSource::NONE;
+
+      const uint64_t baddrs[1] = {0x5100ULL};
+      IrCBackendInput in{};
+      in.insts = insts;
+      in.io_inst_count = &inst_count;
+      in.inst_cap = 4u;
+      in.block_terms = terms;
+      in.block_count = 1u;
+      in.entry_block = 0u;
+      in.block_addrs = baddrs;
+      in.types = &tmap;
+
+      IrCBackendConfig cfg{};
+      cfg.ret_type = CType::u(32u);
+      cfg.printer.emit_function_header = true;
+      cfg.printer.elide_redundant_casts = true;
+      cfg.naming.default_func_name = "zext_fp_raw_bits";
+      cfg.naming.default_func_name_len = 16u;
+      const IrCBackendResult r = run_ir_c_backend(oa, sa, in, cfg);
+      CHECK(r.ok && r.printed.ok && r.printed.text != nullptr);
+      c_fp_zext.assign(r.printed.text, r.printed.text_len);
+      CHECK(c_fp_zext.find("union { float from; uint32_t to; }") != std::string::npos);
+    }
+
+    const char* tmp_env = std::getenv("TMPDIR");
+    std::string dir_tmpl = (tmp_env && tmp_env[0] != '\0') ? std::string(tmp_env) : std::string("/tmp");
+    while (!dir_tmpl.empty() && dir_tmpl.back() == '/') dir_tmpl.pop_back();
+    dir_tmpl += "/hex_pr10060_reg_XXXXXX";
+    std::vector<char> tmpl_buf(dir_tmpl.begin(), dir_tmpl.end());
+    tmpl_buf.push_back('\0');
+    char* created_dir = mkdtemp(tmpl_buf.data());
+    CHECK(created_dir != nullptr);
+
+    struct TempDirGuard {
+      std::string dir;
+      std::string c_file;
+      std::string bin_file;
+      void cleanup() const {
+        if (!c_file.empty()) std::remove(c_file.c_str());
+        if (!bin_file.empty()) std::remove(bin_file.c_str());
+        if (!dir.empty()) rmdir(dir.c_str());
+      }
+      ~TempDirGuard() { cleanup(); }
+    } guard{std::string(created_dir),
+            std::string(created_dir) + "/reg.c",
+            std::string(created_dir) + "/reg.bin"};
+
+    std::FILE* fp = std::fopen(guard.c_file.c_str(), "w");
+    if (!fp) { guard.cleanup(); CHECK(false); }
+    std::fprintf(fp,
+                 "#include <stdint.h>\n#include <stdio.h>\n%s\n%s\n%s\n%s\n%s\n"
+                 "int main(void) {\n"
+                 "  if ((uint32_t)csel_w_neg_lsr(0) != 15u) return 1;\n"
+                 "  if ((uint32_t)csel_w_neg_lsr(1) != 15u) return 2;\n"
+                 "  if ((uint64_t)csel_x_wconst_add64(0) != 0xffffffffULL) return 3;\n"
+                 "  if ((uint64_t)csel_x_wconst_add64(1) != 0x100000000ULL) return 4;\n"
+                 "  if ((uint64_t)csel_x_wconst_add64(42) != 0x100000000ULL) return 5;\n"
+                 "  if ((int64_t)neg_off_and_sext(0ULL) != -16LL) return 6;\n"
+                 "  if ((int64_t)neg_off_and_sext(0x100000010ULL) != 0LL) return 7;\n"
+                 "  if ((uint32_t)sext_fp_raw_bits(1.0f) != 0u) return 8;\n"
+                 "  union { uint32_t u; float f; } u_neg = { 0x3f8000ffu };\n"
+                 "  if ((uint32_t)sext_fp_raw_bits(u_neg.f) != 0xffffffffu) return 9;\n"
+                 "  if ((uint32_t)zext_fp_raw_bits(1.0f) != 0u) return 10;\n"
+                 "  if ((uint32_t)zext_fp_raw_bits(u_neg.f) != 0xffu) return 11;\n"
+                 "  return 0;\n"
+                 "}\n",
+                 c_sext.c_str(), c1.c_str(), c2.c_str(), c_fp_sext.c_str(), c_fp_zext.c_str());
+    const int close_rc = std::fclose(fp);
+    if (close_rc != 0) { guard.cleanup(); CHECK(false); }
+    const int cc_rc = run_argv({cc_bin, "-x", "c", "-std=gnu11", "-O1",
+                                guard.c_file.c_str(), "-o", guard.bin_file.c_str(), nullptr});
+    if (cc_rc != 0) { guard.cleanup(); CHECK(false); }
+    const int run_rc = run_argv({guard.bin_file.c_str(), nullptr});
+    guard.cleanup();
+    CHECK(run_rc == 0);
+  }
+}
+
 int main() {
   test_magic_division_provenance();
   test_end_to_end_single_arena_pipeline(false);
@@ -3378,6 +3710,7 @@ int main() {
   test_deep_diamond_cexpr_dag_no_hang();
   test_reused_dead_slot_clears_stale_type_map(false);
   test_reused_dead_slot_clears_stale_type_map(true);
+  test_negative_const_add_sub_and_shift_sext_readability();
   std::printf("[PASS] test_ir_c_backend_native (%u checks)\n", g_checks);
   return 0;
 }

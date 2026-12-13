@@ -7,7 +7,7 @@ import { recoverFunctionPrototype } from '../../../js/decompiler/types/prototype
 import { projectSemanticIrV2ToLegacyV1 } from '../../../js/semantics/compat/semantic-ir-v2-to-v1.js';
 import { classifyCallArguments } from '../../../js/ir-core.js';
 import {
-  AAPCS64_ABI, DARWIN_ARM64_ABI, SYSV_AMD64_ABI, MICROSOFT_X64_ABI,
+  AAPCS64_ABI, DARWIN_ARM64_ABI, DARWIN_SWIFT_ARM64_ABI, SYSV_AMD64_ABI, MICROSOFT_X64_ABI,
   MICROSOFT_VECTORCALL_ABI, RISCV_LP64_ABI, RISCV_LP64F_ABI, RISCV_LP64D_ABI,
   ABIPlugin, abiPluginRegistryDigest, abiPluginRegistryGeneration,
   registerABIPlugin, resolveABIPlugin, UNKNOWN_ABI,
@@ -358,7 +358,7 @@ test('C3-02 profile and caller/callee contradictions fail closed', () => {
 test('C3-02 arm64e retains the requested Apple profile and rejects a mismatched ABI', () => {
   const apple = semanticAbiAdapter(DARWIN_ARM64_ABI, {
     architecture:'arm64e', platform:'darwin',
-    architectureProfile:{ architectureId:'arm64e', semanticIdentity:'darwin-arm64@1' },
+    architectureProfile:{ architectureId:'arm64e', semanticIdentity:DARWIN_ARM64_ABI.semanticIdentity },
   });
   const applePrototype = recover(apple, ['x0']);
   assert.equal(applePrototype.conventionKnown, true);
@@ -371,6 +371,26 @@ test('C3-02 arm64e retains the requested Apple profile and rejects a mismatched 
   const noPlatform = recover(semanticAbiAdapter(DARWIN_ARM64_ABI, { architecture:'arm64e' }), ['x0']);
   assert.equal(noPlatform.conventionKnown, false);
   assert.deepEqual(noPlatform.arguments, []);
+});
+
+test('Darwin odd-register placement invalidates prior ABI identities', () => {
+  const args = [
+    { type:'int64_t', bits:64, bytes:8, signed:true },
+    { type:'__int128', bits:128, bytes:16, alignment:16, signed:true },
+    { type:'int32_t', bits:32, bytes:4, signed:true },
+  ];
+  for (const abi of [DARWIN_ARM64_ABI, DARWIN_SWIFT_ARM64_ABI]) {
+    const adapter = semanticAbiAdapter(abi, { architecture:'arm64', platform:'darwin' });
+    const classified = abi.classifyArguments({ callPrototype:{ args } }, {});
+    assert.deepEqual(classified.arguments.map(arg => arg.regs ?? [arg.reg]), [['x0'], ['x1', 'x2'], ['x3']]);
+    assert.equal(adapter.semanticVersion, '2');
+    assert.equal(adapter.semanticIdentity, `${abi.id}@2`);
+    assert.equal(adapter.identity.semanticIdentity, adapter.semanticIdentity);
+    assert.equal(recover(adapter, ['x0']).conventionKnown, true);
+    const stale = recover(adapter, ['x0'], {}, { abiSemanticVersion:'1', abiSemanticIdentity:`${abi.id}@1` });
+    assert.equal(stale.conventionKnown, false);
+    assert.deepEqual(stale.arguments, []);
+  }
 });
 
 test('C3-02 architecture-only arm64e cannot resolve an ABI profile', () => {
