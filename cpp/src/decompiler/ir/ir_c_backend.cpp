@@ -3044,17 +3044,31 @@ struct LoweringCtx {
         // address index does. Review 4906710900: C's conditional operator
         // converts both arms to their common type, which would turn an
         // X-written `int16_t` arm into uint32_t as well; once an arm is
-        // normalized, each arm is converted to the 64-bit result type on its
-        // own. Pointer selects keep their arms.
-        if (ins.op == OP_SELECT && ins.reg_class == REG_CLASS_GP && ins.width == 64u &&
-            ty.ptr_depth == 0u && ty.kind != CTYPE_PTR && ty.kind != CTYPE_FUNC_PTR) {
+        // normalized, each arm is converted to the 64-bit result on its own.
+        // Review 4906744590: the decision follows each arm's write width, not
+        // the result type; for a pointer result an integer arm converts
+        // through uintptr_t and pointer arms keep their value.
+        if (ins.op == OP_SELECT && ins.reg_class == REG_CLASS_GP && ins.width == 64u) {
           CExpr* t_norm = normalize_address_index(t_expr, ins.src1, pc, blk);
           CExpr* f_norm = normalize_address_index(f_expr, ins.src2, pc, blk);
           if (t_norm != t_expr || f_norm != f_expr) {
-            const bool ty_int64 = (ty.kind == CTYPE_INT || ty.kind == CTYPE_UINT) && ty.width_bits == 64u;
-            const CType wide = ty_int64 ? ty : CType::u(64u);
-            t_expr = required_cast(wide, t_norm, pc, blk);
-            f_expr = required_cast(wide, f_norm, pc, blk);
+            const bool ty_ptr = ty.ptr_depth > 0u || ty.kind == CTYPE_PTR || ty.kind == CTYPE_FUNC_PTR;
+            if (ty_ptr) {
+              const CType uptr_ty = CType::custom(hex::StringView("uintptr_t", 9u), 64u);
+              const auto arm_to_ptr = [&](CExpr* arm) -> CExpr* {
+                const bool arm_ptr = arm != nullptr &&
+                                     (arm->type.ptr_depth > 0u || arm->type.kind == CTYPE_PTR ||
+                                      arm->type.kind == CTYPE_FUNC_PTR);
+                return required_cast(ty, arm_ptr ? arm : required_cast(uptr_ty, arm, pc, blk), pc, blk);
+              };
+              t_expr = arm_to_ptr(t_norm);
+              f_expr = arm_to_ptr(f_norm);
+            } else {
+              const bool ty_int64 = (ty.kind == CTYPE_INT || ty.kind == CTYPE_UINT) && ty.width_bits == 64u;
+              const CType wide = ty_int64 ? ty : CType::u(64u);
+              t_expr = required_cast(wide, t_norm, pc, blk);
+              f_expr = required_cast(wide, f_norm, pc, blk);
+            }
           }
         }
         return builder->make_ternary(cond, t_expr, f_expr, gp_w32_sel ? CType::u(32u) : ty, pc, blk);

@@ -745,6 +745,14 @@ static void test_pr10061_review_regressions() {
     assert(t.find("uint64_t a2, uint64_t a3") != std::string::npos);
     assert(t.find("(int32_t)(a2 + a3) < 0") != std::string::npos);
   }
+  // 4906744590: the same W-written arms selected into an address that is
+  // inferred as a pointer (`csel x5, x2, x3, eq; ldrb w0, [x5]`): each arm is
+  // zero-extended from its own W write and converted through uintptr_t.
+  {
+    const uint32_t w[] = {0x79C00002u, 0x79C00023u, 0xF100009Fu, 0x9A830045u, 0x394000A0u, 0xD65F03C0u};
+    const std::string t = decompile_pr10061_case(w, 6u, 0x4E00ULL, "pr10061_csel_w_ptr", nullptr);
+    assert(t.find("? (void*)(uintptr_t)(uint32_t)v1 : (void*)(uintptr_t)(uint32_t)v2") != std::string::npos);
+  }
   // 4906177388: `base[idx].field` (ARRAY_STRUCT_FIELD) indexes with the same
   // register and needs the same normalization (`ldrsb w2` then `x2, lsl #4`).
   {
