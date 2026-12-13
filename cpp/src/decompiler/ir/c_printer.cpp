@@ -850,18 +850,19 @@ struct VarDeclIndex {
       }
       if (needed < total * 2ULL) return;
       cap = static_cast<uint32_t>(needed);
-      // Guard PR1-VARINDEX-HEADROOM (PR #10060 HeyDeer review):
+      // Guard PR1-VARINDEX-HEADROOM (PR #10060 HeyDeer & Cubic review):
       // Never starve CPrinter's arena output buffer or line map.
       // Text buffer doubling (256 -> ... -> 2^k) plus final (max_text_bytes + 1)
       // consumes strictly < 3 * max_text_bytes + 4096 bytes. Line-map Vec doubling
-      // consumes strictly < 3 * max_linemap_entries * sizeof(HexLineMapEntry) + 4096.
+      // (retained power-of-two generations up to next pow2 >= max_linemap_entries)
+      // consumes strictly < 4 * max_linemap_entries * sizeof(HexLineMapEntry) + 4096.
       const size_t table_bytes = static_cast<size_t>(cap) * sizeof(uint32_t);
       const size_t avail = (arena.capacity() > arena.used()) ? (arena.capacity() - arena.used()) : 0u;
       if (reserve_text_bytes > (SIZE_MAX - 4096u) / 3u) return;
       const size_t text_reserve = reserve_text_bytes * 3u + 4096u;
       size_t lm_reserve = 0u;
       if (max_linemap_entries > 0u) {
-        const size_t lm_mult = 3u * sizeof(HexLineMapEntry);
+        const size_t lm_mult = 4u * sizeof(HexLineMapEntry);
         if (static_cast<size_t>(max_linemap_entries) > (SIZE_MAX - 4096u) / lm_mult) return;
         lm_reserve = static_cast<size_t>(max_linemap_entries) * lm_mult + 4096u;
       }
