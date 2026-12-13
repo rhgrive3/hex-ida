@@ -20,7 +20,8 @@ def audit(p):
  old=load(p/'baseline/function-output.json')
  cur=load(p/'function-output.json')
  ref=load(p/'source-cfg-reference.json')
- if ref['schema']!='hex-source-cfg-reference-v1' or ref['commitSha']!=head['commitSha'] or ref['corpusSha256']!=head['corpusSha256'] or base['corpusSha256']!=head['corpusSha256']:raise ValueError('reference provenance mismatch')
+ expected_ref_sha=hashlib.sha256(pathlib.Path(__file__).with_name('reference-cfg-structurer.cpp').read_bytes()).hexdigest()
+ if ref['schema']!='hex-source-cfg-reference-v1' or ref['commitSha']!=head['commitSha'] or ref['corpusSha256']!=head['corpusSha256'] or base['corpusSha256']!=head['corpusSha256'] or ref.get('referenceSourceSha256')!=expected_ref_sha:raise ValueError('reference provenance mismatch')
  def rows(report,texts):
   r={str(x['idx']):x for x in report['functionEvidence']}
   if len(r)!=len(report['functionEvidence']) or len(r)!=report['totalFunctions']:raise ValueError('incomplete evidence')

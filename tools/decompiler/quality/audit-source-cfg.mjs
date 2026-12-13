@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {execFileSync} from 'node:child_process';
 import {compileNativeRunner,runNativeCorpus,checkClangSyntaxC} from './measure.mjs';
 import {pathToFileURL} from 'node:url';
 
@@ -23,6 +24,8 @@ const read=p=>JSON.parse(fs.readFileSync(p,'utf8'));
 const sha=s=>crypto.createHash('sha256').update(s).digest('hex');
 const base=read(path.join(reportDir,'baseline/decompiler-quality-report.json'));
 const head=read(path.join(reportDir,'decompiler-quality-report.json'));
+const wtHead=execFileSync('git',['-C',worktree,'rev-parse','HEAD'],{encoding:'utf8'}).trim();
+if(wtHead!==head.commitSha)throw Error(`reference worktree HEAD ${wtHead} does not match report commitSha ${head.commitSha}`);
 const corpusRaw=fs.readFileSync(corpusPath);
 if(sha(corpusRaw)!==head.corpusSha256||head.corpusSha256!==base.corpusSha256)throw Error('corpus mismatch');
 const corpus=JSON.parse(corpusRaw);

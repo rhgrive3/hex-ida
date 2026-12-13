@@ -73,8 +73,9 @@ struct StructurerResult {
 };
 
 // CFG region-based structurer (if/else, while, do-while, for, switch, break/continue).
-// A scoped fallback keeps single-entry natural loops and emits explicit
-// transfers for residual edges when region recovery cannot complete.
+// A scoped fallback preserves single-entry natural loops (within the
+// structurer's loop/depth bounds) and emits explicit transfers for residual
+// edges when full region recovery cannot complete.
 StructurerResult structure_cfg(CAstBuilder& builder,
                                const StructurerCfg& cfg,
                                const StructurerOptions& opts = {});
