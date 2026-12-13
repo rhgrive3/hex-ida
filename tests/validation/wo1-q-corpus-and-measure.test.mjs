@@ -1262,6 +1262,18 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
 
   const realRefSha = getReferenceCfgStructurerSha256();
   assert.match(realRefSha, /^[0-9a-f]{64}$/);
+  const refText = 'uint64_t f(uint64_t c) {\nL0:\nif (c) goto L1;\ngoto L2;\nL1:\nX();\ngoto L0;\nL2:\nreturn 0;\n}';
+  const refTextSha = crypto.createHash('sha256').update(refText).digest('hex');
+  const validReference = {
+    schema: 'hex-source-cfg-reference-v1',
+    commitSha: '2'.repeat(40),
+    referenceCommitSha: '1'.repeat(40),
+    corpusSha256: 'a'.repeat(64),
+    referenceSourceSha256: realRefSha,
+    functions: {
+      0: { status: 0, tier: 1, text: refText, sha256: refTextSha, clang: { ok: true } },
+    },
+  };
   const validAudit = {
     schema: 'hex-source-cfg-audit-v1',
     head: '2'.repeat(40),
@@ -1275,47 +1287,67 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
         baseline: ['proved', 14],
         currentSha256: cur.functionDiagnostics[0].sha256,
         baselineSha256: base.functionDiagnostics[0].sha256,
-        referenceSha256: 'c'.repeat(64),
+        referenceSha256: refTextSha,
       },
     },
   };
   const rawDigest = 'e'.repeat(64);
-  const ok = verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: validAudit, sourceCfgAuditRawSha256: rawDigest });
+  const ok = verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: validAudit,
+    sourceCfgReference: validReference,
+    sourceCfgAuditRawSha256: rawDigest,
+  });
   assert.equal(ok.verified, true);
   assert.equal(ok.sourceCfgProvedCount, 1);
   assert.equal(ok.sourceCfgAuditSha256, rawDigest);
   assert.equal(ok.referenceSourceSha256, realRefSha);
 
+  // Kilo PRRT_kwDOTzQT387DaYHg: missing sourceCfgReference or forged/placeholder referenceSha256 MUST fail closed.
+  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: validAudit }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: { ...validAudit, functions: { 0: { ...validAudit.functions[0], referenceSha256: 'c'.repeat(64) } } },
+    sourceCfgReference: validReference,
+  }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, {
+    sourceCfgAudit: validAudit,
+    sourceCfgReference: { ...validReference, functions: { 0: { ...validReference.functions[0], text: refText + '\n// tampered' } } },
+  }).verified, false);
+
   // HeyDeer PRRT_kwDOTzQT387DaS22: reference built from HEAD (instead of baseline) MUST fail closed.
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
     sourceCfgAudit: { ...validAudit, referenceCommitSha: '2'.repeat(40) },
+    sourceCfgReference: validReference,
   }).verified, false);
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
     sourceCfgAudit: { ...validAudit, referenceCommitSha: undefined },
+    sourceCfgReference: validReference,
   }).verified, false);
 
   // Negative controls: any provenance tamper, non-proved verdict, missing entry, or dropped statement MUST fail closed.
-  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, head: '9'.repeat(40) } }).verified, false);
-  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, corpusSha256: '9'.repeat(64) } }).verified, false);
-  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, referenceSourceSha256: 'b'.repeat(64) } }).verified, false);
-  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, functions: {} } }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, head: '9'.repeat(40) }, sourceCfgReference: validReference }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, corpusSha256: '9'.repeat(64) }, sourceCfgReference: validReference }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, referenceSourceSha256: 'b'.repeat(64) }, sourceCfgReference: validReference }).verified, false);
+  assert.equal(verifyTotalBytesDeduplication(cur, base, { sourceCfgAudit: { ...validAudit, functions: {} }, sourceCfgReference: validReference }).verified, false);
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
     sourceCfgAudit: {
       ...validAudit,
       functions: { 0: { ...validAudit.functions[0], currentSha256: '0'.repeat(64) } },
     },
+    sourceCfgReference: validReference,
   }).verified, false);
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
     sourceCfgAudit: {
       ...validAudit,
       functions: { 0: { ...validAudit.functions[0], baselineSha256: '0'.repeat(64) } },
     },
+    sourceCfgReference: validReference,
   }).verified, false);
   assert.equal(verifyTotalBytesDeduplication(cur, base, {
     sourceCfgAudit: {
       ...validAudit,
       functions: { 0: { ...validAudit.functions[0], current: ['mismatch', {}] } },
     },
+    sourceCfgReference: validReference,
   }).verified, false);
   const droppedStmt = mkReport('while (c) {\n}\nreturn 0;', '2'.repeat(40));
   assert.equal(verifyTotalBytesDeduplication(droppedStmt, base, {
@@ -1323,6 +1355,7 @@ test('WO1-Q: verifyTotalBytesDeduplication accepts provenance-bound sourceCfgAud
       ...validAudit,
       functions: { 0: { ...validAudit.functions[0], currentSha256: droppedStmt.functionDiagnostics[0].sha256 } },
     },
+    sourceCfgReference: validReference,
   }).verified, false);
 });
 

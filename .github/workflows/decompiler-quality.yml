@@ -297,6 +297,7 @@ jobs:
                 --recompare "$HEAD_REPORT" \
                 --compare reports/wo1-quality/baseline/decompiler-quality-report.json \
                 --source-cfg-audit reports/wo1-quality/source-cfg-audit.json \
+                --source-cfg-reference reports/wo1-quality/source-cfg-reference.json \
                 --out "$HEAD_REPORT" \
                 --function-evidence
               measure_rc=0

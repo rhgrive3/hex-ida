@@ -1590,18 +1590,24 @@ export function getReferenceCfgStructurerSha256() {
   return cachedReferenceSourceSha256;
 }
 
-function isValidSourceCfgAudit(audit, current, baseline, expectedReferenceSourceSha256 = getReferenceCfgStructurerSha256()) {
+function isValidSourceCfgAudit(audit, reference, current, baseline, expectedReferenceSourceSha256 = getReferenceCfgStructurerSha256()) {
   if (!audit || typeof audit !== 'object') return false;
+  if (!reference || typeof reference !== 'object') return false;
   if (audit.schema !== 'hex-source-cfg-audit-v1') return false;
+  if (reference.schema !== 'hex-source-cfg-reference-v1') return false;
   if (typeof audit.head !== 'string' || !audit.head || audit.head !== current?.commitSha) return false;
   if (typeof audit.base !== 'string' || !audit.base || audit.base !== baseline?.commitSha) return false;
   if (typeof audit.referenceCommitSha !== 'string' || !audit.referenceCommitSha ||
       audit.referenceCommitSha !== baseline?.commitSha) return false;
+  if (reference.commitSha !== current?.commitSha || reference.referenceCommitSha !== baseline?.commitSha) return false;
   if (typeof audit.corpusSha256 !== 'string' || !audit.corpusSha256 ||
-      audit.corpusSha256 !== current?.corpusSha256 || audit.corpusSha256 !== baseline?.corpusSha256) return false;
+      audit.corpusSha256 !== current?.corpusSha256 || audit.corpusSha256 !== baseline?.corpusSha256 ||
+      reference.corpusSha256 !== audit.corpusSha256) return false;
   if (typeof audit.referenceSourceSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(audit.referenceSourceSha256)) return false;
+  if (reference.referenceSourceSha256 !== audit.referenceSourceSha256) return false;
   if (expectedReferenceSourceSha256 && audit.referenceSourceSha256 !== expectedReferenceSourceSha256) return false;
   if (!audit.functions || typeof audit.functions !== 'object') return false;
+  if (!reference.functions || typeof reference.functions !== 'object') return false;
   return true;
 }
 
@@ -1614,6 +1620,7 @@ function isValidSourceCfgAudit(audit, current, baseline, expectedReferenceSource
 // unique memory stores, and unique returns.
 export function verifyTotalBytesDeduplication(current, baseline, {
   sourceCfgAudit = null,
+  sourceCfgReference = null,
   sourceCfgAuditRawSha256 = null,
   expectedReferenceSourceSha256 = getReferenceCfgStructurerSha256(),
 } = {}) {
@@ -1637,7 +1644,7 @@ export function verifyTotalBytesDeduplication(current, baseline, {
       reason: `functionDiagnostics succeeded count (${baseSuccessIds.length}) does not match baseline.overall.successCount (${baseOverall.successCount})`,
     };
   }
-  const auditValid = isValidSourceCfgAudit(sourceCfgAudit, current, baseline, expectedReferenceSourceSha256);
+  const auditValid = isValidSourceCfgAudit(sourceCfgAudit, sourceCfgReference, current, baseline, expectedReferenceSourceSha256);
   let pairedCount = 0;
   let shrinkingFunctions = 0;
   let sourceCfgProvedCount = 0;
@@ -1676,17 +1683,25 @@ export function verifyTotalBytesDeduplication(current, baseline, {
     const auditEntry = auditValid && Object.hasOwn(sourceCfgAudit.functions, id)
       ? sourceCfgAudit.functions[id]
       : null;
-    // PR #10024 / HeyDeer PRRT_kwDOTzQT387DaS22: the pre-structuring CFG
-    // reference is built from baseline.commitSha (HEAD-independent), so strict
-    // bisimulation (`current[0] === 'proved'`) directly proves HEAD preserves
-    // baseline's pre-structuring CFG without using any boundary-diagnostic waiver.
+    const refEntry = auditEntry && Object.hasOwn(sourceCfgReference.functions, id)
+      ? sourceCfgReference.functions[id]
+      : null;
+    // PR #10024 / HeyDeer PRRT_kwDOTzQT387DaS22 / Kilo PRRT_kwDOTzQT387DaYHg:
+    // the pre-structuring CFG reference is built from baseline.commitSha
+    // (HEAD-independent) and every per-function referenceSha256 is bound to
+    // the recomputed SHA-256 of sourceCfgReference.functions[id].text.
+    const refTextSha256 = (refEntry && refEntry.status === 0 && typeof refEntry.text === 'string')
+      ? crypto.createHash('sha256').update(refEntry.text).digest('hex')
+      : null;
     const provenBySourceCfg = Boolean(
       auditEntry
       && Array.isArray(auditEntry.current)
       && auditEntry.current[0] === 'proved'
       && typeof auditEntry.currentSha256 === 'string' && auditEntry.currentSha256 === c.sha256
       && typeof auditEntry.baselineSha256 === 'string' && auditEntry.baselineSha256 === b.sha256
-      && typeof auditEntry.referenceSha256 === 'string' && /^[0-9a-f]{64}$/.test(auditEntry.referenceSha256)
+      && refTextSha256 !== null
+      && refEntry.sha256 === refTextSha256
+      && typeof auditEntry.referenceSha256 === 'string' && auditEntry.referenceSha256 === refTextSha256
     );
     if (provenBySourceCfg) sourceCfgProvedCount++;
     const provenControl = (b.controlProofId !== null && b.controlProofId === c.controlProofId) || provenBySourceCfg;
@@ -1858,6 +1873,7 @@ export function compareFunctionEvidence(current, baseline, required = false) {
 export function compareCorpusReports(current, baseline, {
   requireFunctionEvidence = false,
   sourceCfgAudit = null,
+  sourceCfgReference = null,
   sourceCfgAuditRawSha256 = null,
 } = {}) {
   const cur = current?.overall;
@@ -1925,7 +1941,7 @@ export function compareCorpusReports(current, baseline, {
     if (base.totalBytes > 0) {
       const dropRatio = (base.totalBytes - cur.totalBytes) / base.totalBytes;
       if (dropRatio >= MAX_TOTAL_BYTES_DROP_RATIO - eps) {
-        totalBytesDeduplication = verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudit, sourceCfgAuditRawSha256 });
+        totalBytesDeduplication = verifyTotalBytesDeduplication(current, baseline, { sourceCfgAudit, sourceCfgReference, sourceCfgAuditRawSha256 });
         if (!totalBytesDeduplication.verified) {
           regressions.push({
             metric: 'totalBytes',
@@ -2154,6 +2170,7 @@ function parseCliArgs(argv) {
     outPath: null,
     recomparePath: null,
     sourceCfgAuditPath: null,
+    sourceCfgReferencePath: null,
     compareSpecified: false,
     comparePath: null,
     noClang: false,
@@ -2178,6 +2195,7 @@ function parseCliArgs(argv) {
     else if (a === '--out') opts.outPath = path.resolve(argv[++i]);
     else if (a === '--recompare') opts.recomparePath = path.resolve(argv[++i]);
     else if (a === '--source-cfg-audit') opts.sourceCfgAuditPath = path.resolve(argv[++i]);
+    else if (a === '--source-cfg-reference') opts.sourceCfgReferencePath = path.resolve(argv[++i]);
     else if (a === '--compare') {
       opts.compareSpecified = true;
       const next = argv[++i];
@@ -2215,6 +2233,7 @@ if (isMain) {
     const report = JSON.parse(fs.readFileSync(opts.recomparePath, 'utf8'));
     const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
     let sourceCfgAudit = null;
+    let sourceCfgReference = null;
     let sourceCfgAuditRawSha256 = null;
     if (opts.sourceCfgAuditPath) {
       if (!fs.existsSync(opts.sourceCfgAuditPath)) {
@@ -2225,9 +2244,17 @@ if (isMain) {
       sourceCfgAuditRawSha256 = crypto.createHash('sha256').update(auditBuf).digest('hex');
       sourceCfgAudit = JSON.parse(auditBuf.toString('utf8'));
     }
+    if (opts.sourceCfgReferencePath) {
+      if (!fs.existsSync(opts.sourceCfgReferencePath)) {
+        console.error(`G-RECOMPILE fail-closed: source-cfg reference not found: ${opts.sourceCfgReferencePath}`);
+        process.exit(1);
+      }
+      sourceCfgReference = JSON.parse(fs.readFileSync(opts.sourceCfgReferencePath, 'utf8'));
+    }
     const cmp = compareCorpusReports(report, baseline, {
       requireFunctionEvidence: opts.includeFunctionEvidence,
       sourceCfgAudit,
+      sourceCfgReference,
       sourceCfgAuditRawSha256,
     });
     report.comparison = cmp;
@@ -2266,15 +2293,24 @@ if (isMain) {
     if (opts.compareSpecified) {
       const baseline = JSON.parse(fs.readFileSync(opts.comparePath, 'utf8'));
       let sourceCfgAudit = null;
+      let sourceCfgReference = null;
       let sourceCfgAuditRawSha256 = null;
       if (opts.sourceCfgAuditPath) {
         const auditBuf = fs.readFileSync(opts.sourceCfgAuditPath);
         sourceCfgAuditRawSha256 = crypto.createHash('sha256').update(auditBuf).digest('hex');
         sourceCfgAudit = JSON.parse(auditBuf.toString('utf8'));
       }
+      if (opts.sourceCfgReferencePath) {
+        if (!fs.existsSync(opts.sourceCfgReferencePath)) {
+          console.error(`G-RECOMPILE fail-closed: source-cfg reference not found: ${opts.sourceCfgReferencePath}`);
+          process.exit(1);
+        }
+        sourceCfgReference = JSON.parse(fs.readFileSync(opts.sourceCfgReferencePath, 'utf8'));
+      }
       const cmp = compareCorpusReports(report, baseline, {
         requireFunctionEvidence: opts.includeFunctionEvidence,
         sourceCfgAudit,
+        sourceCfgReference,
         sourceCfgAuditRawSha256,
       });
       report.comparison = cmp;
