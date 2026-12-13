@@ -1739,7 +1739,7 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
-    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(str_contains(res.text, res.text_len, "target("));
   }
   // Case 2: Explicit VOID -> succeeds as void with no return statement.
@@ -1780,7 +1780,7 @@ static void test_explicit_void_shared_return_discards_bank_residue() {
     IrV2Result res{};
     const HexStatus status = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
-    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(str_contains(res.text, res.text_len, "int f("));
     CHECK(str_contains(res.text, res.text_len, "target("));
   }
@@ -2227,12 +2227,12 @@ static void test_swift_passthrough_arg_with_other_bank_result() {
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
     in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result recompile{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &recompile) == HEX_OK);
-    CHECK(recompile.validate.ok);
-    CHECK(recompile.text != nullptr && recompile.text_len > 0u);
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &recompile) == c.want);
     if (c.want == HEX_ERR_UNSUPPORTED) {
       CHECK((recompile.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
     } else {
+      CHECK(recompile.validate.ok);
+      CHECK(recompile.text != nullptr && recompile.text_len > 0u);
       CHECK(str_contains(recompile.text, recompile.text_len, c.text));
     }
   }
@@ -3036,7 +3036,7 @@ static void test_zero_register_branch_prunes_opaque_return_arm() {
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
       CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
-      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
       CHECK(str_contains(res.text, res.text_len, "target("));
     }
   };
@@ -3073,7 +3073,7 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
       CHECK(!str_contains(res.text, res.text_len, "target("));
     } else {
       CHECK(status == HEX_OK && res.validate.ok && res.text != nullptr && res.text_len > 0u);
-      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
       CHECK(str_contains(res.text, res.text_len, "target("));
     }
   };
@@ -3085,6 +3085,33 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
   run(0xD2C00041u, 0xB7080061u, true, true);   // MOVZ X1,#2,LSL#32; TBNZ X1,#33
   run(0x52800002u, 0x34000061u, true, false);  // W1 is not defined by MOVZ W2
   run(0x52800001u, 0x34000061u, true, false, true);  // another entry can bypass MOVZ
+  // Explicit competing FP return arm alongside unpruned opaque call MUST still
+  // set HEX_DECOMP_LOSS_UNSUPPORTED_INSN in Display and fail closed in Recompile.
+  {
+    const uint32_t words[] = {
+        0xA9BF7BFDu, 0xD503201Fu, 0x52800002u, 0x34000061u,
+        enc_bl(16), 0x14000002u, 0x1E6E1000u /* fmov d0, #1.0 */,
+        0xA8C17BFDu, enc_ret(),
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.callee_name = resolve_tail_target;
+    IrV2Result disp{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &disp) == HEX_OK);
+    CHECK((disp.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    out.reset();
+    scratch.reset();
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result rec{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &rec) == HEX_ERR_UNSUPPORTED);
+    CHECK((rec.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+  }
 }
 
 
@@ -3661,6 +3688,73 @@ static void test_trailing_gp_hole_before_fp_arg_does_not_shift_fp_bank() {
   CHECK(!str_contains(res.printed.text, res.printed.text_len, "0.0, fa1"));
 }
 
+// PR #10016 regressions:
+// 1. Corpus idx=826: `bl strtod; fcvt s0, d0; ret` (paired with `fmov s0, wzr; ret`)
+//    consumes the callee's d0 only to compute the returned float; untouched v1..v3
+//    call clobbers must NOT trigger HFA ret_abi_ambiguous.
+// 2. Corpus idx=1641: `if (flag) return 1.0f; x0 = rng(); use(x0); return *p;`
+//    where x0 is already consumed by a live non-RET op while s0 is a result-only
+//    scalar FP return on every path MUST recover `float` in Recompile mode.
+static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
+  // Case 1: cbz x0, zero; stp x29,x30,[sp,#-16]!; bl target; fcvt s0,d0; ldp; ret; zero: fmov s0,wzr; ret
+  {
+    const uint32_t words[] = {
+        0xB40000C0u,  // 0: cbz x0, +24 (-> 6)
+        0xA9BF7BFDu,  // 1: stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // 2: bl target
+        0x1E624000u,  // 3: fcvt s0, d0
+        0xA8C17BFDu,  // 4: ldp x29, x30, [sp], #16
+        enc_ret(),    // 5: ret
+        0x1E2703E0u,  // 6: fmov s0, wzr
+        enc_ret(),    // 7: ret
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "float "));
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) == 0u);
+  }
+  // Case 2: consumed GP call result + result-only float return on every path
+  {
+    const uint32_t words[] = {
+        0x1E2E1000u,  // 0: fmov s0, #1.0
+        0xB40000E1u,  // 1: cbz x1, +28 (-> 8)
+        0xA9BF7BFDu,  // 2: stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // 3: bl rng -> x0
+        0xD3497C09u,  // 4: ubfx x9, x0, #9, #23 (consumes x0!)
+        0xF9000029u,  // 5: str x9, [x1]
+        0xBD400020u,  // 6: ldr s0, [x1] (result-only float return!)
+        0xA8C17BFDu,  // 7: ldp x29, x30, [sp], #16
+        enc_ret(),    // 8: ret
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text != nullptr);
+    CHECK(str_contains(res.text, res.text_len, "float "));
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) == 0u);
+  }
+}
+
 int main() {
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();
@@ -3719,6 +3813,7 @@ int main() {
   test_objc_stack_unknown_bypasses_sugar_and_records_loss();
   test_mem_store_fp_width_bridge_single_eval();
   test_trailing_gp_hole_before_fp_arg_does_not_shift_fp_bank();
+  test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   test_work_budget_stages_and_equivalence();
   return 0;

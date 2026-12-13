@@ -791,12 +791,14 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
           str_contains(res.text, res.text_len, "0x55, 0ULL, 0x77, 0x88") ||
           str_contains(res.text, res.text_len, "85, 0, 119, 136") ||
           str_contains(res.text, res.text_len, "0x55, 0, 0x77, 0x88"));
+    // PR #10016 review (Cubic PRRT_kwDOTzQT387DPDPW / Kilo PRRT_kwDOTzQT387DPHDa /
+    // HeyDeer PRRT_kwDOTzQT387DPBN5): Recompile mode MUST fail closed rather than
+    // fabricating a 0ULL placeholder for an interior unknown register hole.
     const auto recompile = decompile_words(prog, 6u, "aligned_hole_caller",
-                                          HEX_OK, IrV2OutputIntent::Recompile);
-    CHECK(recompile.validate.ok && recompile.text != nullptr && recompile.text_len > 0u);
+                                          HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+    CHECK(!recompile.validate.ok && recompile.validate.unknown_arg_count > 0u);
     CHECK((recompile.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
-    CHECK(recompile.guessed_call_count > 0u);
-    CHECK(!str_contains(recompile.text, recompile.text_len, "?"));
+    CHECK(recompile.text != nullptr && str_contains(recompile.text, recompile.text_len, "?"));
   }
   // Consecutive internal GP holes (x1, x2 clobbered; x0=0x55, x3=0x88):
   {
@@ -902,14 +904,23 @@ static void test_unprototyped_call_may_read_saved_stack_argument() {
     CHECK(table.count == 1u);
     CHECK(!table.sites[0].has_proto && table.sites[0].unprototyped_stack_args_unknown);
   }
-  const IrV2OutputIntent intents[] = {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile};
-  for (const auto intent : intents) {
-    const auto res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_OK, intent);
+  {
+    const auto res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_OK,
+                                     IrV2OutputIntent::Display);
     CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(res.guessed_call_count > 0u);
     CHECK(!str_contains(res.text, res.text_len, "?"));
     CHECK(str_contains(res.text, res.text_len, "sub_"));
+  }
+  {
+    // Guard (PR #10016 HeyDeer PRRT_kwDOTzQT387DPBN3 / Kilo PRRT_kwDOTzQT387DPHDZ):
+    // Recompile mode must fail closed when outgoing stack arguments are unknown
+    // rather than silently dropping stack arguments from the emitted C call.
+    const auto res = decompile_words(prog, 13u, "saved_stack_arg_caller", HEX_ERR_UNSUPPORTED,
+                                     IrV2OutputIntent::Recompile);
+    CHECK(!res.validate.ok && res.validate.unknown_arg_count > 0u);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
   }
 }
 
@@ -1100,6 +1111,35 @@ static void test_callee_saved_spills_and_counterexamples() {
     CHECK(res.guessed_call_count > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(str_contains(res.text, res.text_len, "in_x19"));
+  }
+
+  // PR #10016 / Cubic P1 (PRRT_kwDOTzQT387DPDPT): when an unprototyped call may
+  // read outgoing stack arguments (full x0..x7 + stack store -> unresolved_saved_stack),
+  // an ordinary IR_MEM_CALLEE_SPILL store must NOT be elided (unlike IR_MEM_FRAME_RECORD),
+  // and Recompile mode MUST fail closed.
+  {
+    const uint32_t prog[] = {
+        enc_sub_sp(32u),
+        0xA9017BFDu,                   // stp x29, x30, [sp, #16]
+        enc_str_x_sp(19u, 8u),         // str x19, [sp, #8] callee-saved spill
+        enc_movz_x(8u, 77u),
+        enc_str_x_sp(8u, 0u),          // str x8, [sp, #0] outgoing stack arg candidate
+        enc_movz_x(0u, 1u), enc_movz_x(1u, 2u), enc_movz_x(2u, 3u), enc_movz_x(3u, 4u),
+        enc_movz_x(4u, 5u), enc_movz_x(5u, 6u), enc_movz_x(6u, 7u), enc_movz_x(7u, 8u),
+        enc_bl(16),
+        0xF94007F3u,                   // ldr x19, [sp, #8] restore x19
+        0xA9417BFDu,                   // ldp x29, x30, [sp, #16] restore x29, x30
+        enc_add_sp(32u),
+        enc_ret(),
+    };
+    const IrV2Result disp = decompile_words(prog, 18u, "cubic_p1_spill_preserved",
+                                            HEX_OK, IrV2OutputIntent::Display);
+    CHECK(disp.validate.ok && disp.text != nullptr && disp.text_len > 0u);
+    CHECK((disp.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    CHECK(str_contains(disp.text, disp.text_len, "in_x19"));
+    const IrV2Result rec = decompile_words(prog, 18u, "cubic_p1_spill_preserved",
+                                           HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+    CHECK(!rec.validate.ok && rec.validate.unknown_arg_count > 0u);
   }
 }
 

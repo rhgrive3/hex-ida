@@ -339,16 +339,33 @@ static void test_unprototyped_wide128_and_fail_closed() {
     in.block_count = 1u;
     in.block_addrs = &baddr;
 
-    // Fills internal FP-bank kNoVal hole with 0.0f placeholder so fa1 keeps its FP slot without '?'.
-    const IrCBackendResult res = run_ir_c_backend(arena, in, {});
-    CHECK(res.ok);
-    CHECK(res.unknown_arg_count == 0u);
-    CHECK(res.guessed_call_count > 0u);
-    CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
-    CHECK(std::strstr(res.printed.text, "?") == nullptr);
-    CHECK(std::strstr(res.printed.text, "fa1") != nullptr);
-    CHECK(std::strstr(res.printed.text, "0.0f, fa1") != nullptr ||
-          std::strstr(res.printed.text, "0.0, fa1") != nullptr);
+    // Default (Recompile/direct backend) fails closed on an interior FP-bank hole
+    // rather than fabricating 0.0f.
+    {
+      const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+      CHECK(res.ok);
+      CHECK(res.unknown_arg_count >= 1u);
+      CHECK(res.guessed_call_count > 0u);
+      CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
+      CHECK(std::strstr(res.printed.text, "?") != nullptr);
+    }
+    // Display mode fills the internal FP-bank kNoVal hole with a bank-matched 0.0f
+    // placeholder so fa1 keeps its FP slot while recording guessed_call_count.
+    {
+      arena.reset();
+      ic = 2u;
+      IrCBackendConfig disp_cfg{};
+      disp_cfg.reject_unknown_call_argument_holes = false;
+      const IrCBackendResult res = run_ir_c_backend(arena, in, disp_cfg);
+      CHECK(res.ok);
+      CHECK(res.unknown_arg_count == 0u);
+      CHECK(res.guessed_call_count > 0u);
+      CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
+      CHECK(std::strstr(res.printed.text, "?") == nullptr);
+      CHECK(std::strstr(res.printed.text, "fa1") != nullptr);
+      CHECK(std::strstr(res.printed.text, "0.0f, fa1") != nullptr ||
+            std::strstr(res.printed.text, "0.0, fa1") != nullptr);
+    }
   }
 }
 

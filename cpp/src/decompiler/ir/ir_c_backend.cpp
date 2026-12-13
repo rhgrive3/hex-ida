@@ -575,6 +575,8 @@ struct LoweringCtx {
   const SsaCallAbiTable* call_abi = nullptr;
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
+  bool reject_unknown_call_argument_holes = true;
+  const uint8_t* display_stack_args_known_sp = nullptr;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
   uint32_t* undeclared_ref_count = nullptr;   // reference to a variable that has no declaration
@@ -1468,6 +1470,15 @@ struct LoweringCtx {
     const LoweredCallInfo* lc = find_lowered_call(idx);
     const SsaCallSite* objc_site = find_call_site(call_abi, idx);
     const bool objc_stack_unknown = objc_site && objc_site->unprototyped_stack_args_unknown;
+    // #10016: x0-x7 plus a write to [sp] can pass a ninth argument.
+    // Recompile (and direct backend calls) MUST fail closed rather than emit a
+    // call with dropped stack arguments; only Display with a proven local SP
+    // within the represented frame records loss without rejecting the function.
+    // Regressions: test_unprototyped_call_may_read_saved_stack_argument,
+    // test_pr_bbsvd_padded_saved_reg_stack_arg_and_control.
+    const bool display_stack_loss = objc_stack_unknown && display_stack_args_known_sp &&
+        display_stack_args_known_sp[idx] != 0u && !self_call;
+    if (objc_stack_unknown && !display_stack_loss && unknown_arg_count) ++*unknown_arg_count;
     // Do not emit fixed-arity ObjC sugar when stack arguments are unknown;
     // fall through to the normal call path so guessed_call_count and
     // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS are recorded.
@@ -1815,14 +1826,23 @@ struct LoweringCtx {
               }
               continue;
             }
-            // Preserve subsequent valid arguments by inserting a bank-matched
-            // compilable placeholder (GP: 0ULL, FP: 0.0 / 0.0f) so AAPCS64
-            // register assignment for later valid args is preserved, and record
-            // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS via guessed_call_count.
-            arg_src[argc] = kNoVal;
-            arg_buf[argc++] = has_later_gp
-                ? builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block)
-                : builder->make_const_float_bits(0ULL, later_fp_width == 32u, ins.pc, ins.block);
+            // #10016: x1 may still be observed in [0x55, ?, 0x77, 0x88].
+            // Recompile (and direct backend calls) MUST fail closed with '?'
+            // and unknown_arg_count++ rather than fabricate 0ULL/0.0f.
+            // Display mode preserves later register positions with a bank-matched
+            // placeholder and records HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS.
+            // Regression: test_unprototyped_args_preserve_aligned_register_hole,
+            // test_ir_indirect_call_native.
+            if (reject_unknown_call_argument_holes) {
+              arg_src[argc] = kNoVal;
+              arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
+              if (unknown_arg_count) ++*unknown_arg_count;
+            } else {
+              arg_src[argc] = kNoVal;
+              arg_buf[argc++] = has_later_gp
+                  ? builder->make_const_int(0ULL, CType::u(64u), false, false, ins.pc, ins.block)
+                  : builder->make_const_float_bits(0ULL, later_fp_width == 32u, ins.pc, ins.block);
+            }
             if (!counted_guessed && guessed_call_count) {
               ++(*guessed_call_count);
               counted_guessed = true;
@@ -4702,7 +4722,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool bounded_frame_access = false;
   int64_t bounded_lo = 0, bounded_hi = 0;
 
-  auto classify_callee_spills = [&](bool frame_record_only) -> bool {
+  auto classify_callee_spills = [&](bool sp_frame_exposed, bool stack_args_unresolved) -> bool {
     hex::ArenaScope spill_scope(scratch_arena);
     uint8_t* spill_vis = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_alloc_n);
     uint32_t* spill_q = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_alloc_n);
@@ -4786,9 +4806,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             // proven spills/frame records qualify when the frame is exposed.
             // The bounded-library-call path below separately checks overlap.
             // Regression: test_arm64_wave2_semantic_decode_native, cluster 7b.
+            // PR #10016 / Cubic P1 (PRRT_kwDOTzQT387DPDPT): when an unprototyped
+            // call may read outgoing stack arguments (stack_args_unresolved), an
+            // ordinary IR_MEM_CALLEE_SPILL store can overlap [call_sp + off] and
+            // MUST NOT be elided (only IR_MEM_FRAME_RECORD may be elided).
+            // When only sp_frame_exposed is true, IR_MEM_CALLEE_SPILL was already
+            // independently proven disjoint from SP escapes in ir_ssa.cpp.
             if (follow_copies(input.insts, inst_count, ui.src1) != cs_idx ||
                 (ui.mem_flags & IR_MEM_VOLATILE) != 0u ||
-                (frame_record_only && (ui.mem_flags & IR_MEM_FRAME_RECORD) == 0u &&
+                (stack_args_unresolved && (ui.mem_flags & IR_MEM_FRAME_RECORD) == 0u) ||
+                (sp_frame_exposed && (ui.mem_flags & IR_MEM_FRAME_RECORD) == 0u &&
                  (ui.mem_flags & IR_MEM_CALLEE_SPILL) == 0u)) {
               only_spills = false;
               break;
@@ -5058,7 +5085,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // An exposed stack address still cannot name the x29/x30 frame record
     // as a C object, so only SSA-proven frame-record stores stay elidable.
     {
-      if (!classify_callee_spills(sp_exposed || unresolved_saved_stack)) {
+      if (!classify_callee_spills(sp_exposed, unresolved_saved_stack)) {
         res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
@@ -5986,6 +6013,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           u.phi_cnt <= input.phi_arg_count - u.phi_off) {
         // Require a bit-preserving destination type and valid bit-copyable
         // incoming arms for the entire PHI before admitting a narrow NEON arm.
+        hex::ArenaScope probe_scope(scratch_arena);
         CAstBuilder probe_b(&scratch_arena);
         const CType dst_ty = resolve_inst_ctype(probe_b, input.insts, inst_count, i,
                                                 input.types, input.call_abi, false);
@@ -6658,6 +6686,28 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
+  lctx.reject_unknown_call_argument_holes = config.reject_unknown_call_argument_holes;
+  if (config.display_unknown_stack_args && !config.reject_unknown_call_argument_holes &&
+      unresolved_saved_stack && (frame_size != 0u || promote_sp) && input.call_snaps) {
+    uint8_t* known_sp = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_alloc_n);
+    if (!known_sp) {
+      res.arena_oom = true;
+      res.arena_bytes_used = out_arena.used() - arena_start;
+      return res;
+    }
+    for (uint32_t s = 0u; s < input.call_snap_count; ++s) {
+      const SsaCallRegSnapshot& snap = input.call_snaps[s];
+      if (snap.call_inst >= inst_count || snap.sp >= inst_count ||
+          input.insts[snap.call_inst].op == OP_TAILCALL || has_sp_off[snap.sp] == 0u) continue;
+      // A fixed offset must be below the entry SP and within the represented
+      // byte frame (if present); an unknown or path-dependent SP is rejected.
+      const int64_t off = sp_off[snap.sp];
+      if (off < 0LL && (frame_size == 0u || off >= -static_cast<int64_t>(frame_size))) {
+        known_sp[snap.call_inst] = 1u;
+      }
+    }
+    lctx.display_stack_args_known_sp = known_sp;
+  }
   lctx.unhandled_op_count = &res.unhandled_op_count;
   lctx.undeclared_ref_count = &res.undeclared_ref_count;
   lctx.unknown_arg_count = &res.unknown_arg_count;

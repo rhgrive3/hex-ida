@@ -930,7 +930,18 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
         return true;
       }
     }
-    if (check_all_stores && is_stack_store(scratch.sp_table, v)) {
+    auto is_unproven_callee_saved_store = [&](const IrInst& st_ins) -> bool {
+      uint32_t sv = st_ins.src1;
+      for (uint32_t hop = 0u; hop < 64u && sv < fn.num_insts && fn.insts[sv].op == OP_COPY; ++hop) {
+        sv = fn.insts[sv].src0;
+      }
+      if (sv >= fn.num_insts) return false;
+      const IrInst& s = fn.insts[sv];
+      return s.op == OP_CALLEE_SAVED ||
+             (s.op == OP_PARAM && s.reg_class == REG_CLASS_GP && s.imm >= 19u && s.imm <= 28u);
+    };
+    if (is_stack_store(scratch.sp_table, v) &&
+        (check_all_stores || is_unproven_callee_saved_store(v))) {
       int64_t off = 0LL, end = 0LL;
       if (v.mem_bytes == 0u ||
           !scratch.sp_table.relative_offset(fn.insts, v.src0, snap->sp, &off) ||
@@ -1578,6 +1589,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   scratch.work = work;
 
   bool has_stack_store = false;
+  bool has_saved_stack_store = false;
   bool has_any_sp_store = false;
   bool has_caller_stack_arg_copy = false;
   bool has_any_self_call = false;
@@ -1595,6 +1607,19 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     if (is_stack_store(scratch.sp_table, ins)) {
       has_stack_store = true;
+      if (!has_saved_stack_store) {
+        uint32_t sv = ins.src1;
+        for (uint32_t hop = 0u; hop < 64u && sv < fn.num_insts && fn.insts[sv].op == OP_COPY; ++hop) {
+          sv = fn.insts[sv].src0;
+        }
+        if (sv < fn.num_insts) {
+          const IrInst& s = fn.insts[sv];
+          if (s.op == OP_CALLEE_SAVED ||
+              (s.op == OP_PARAM && s.reg_class == REG_CLASS_GP && s.imm >= 19u && s.imm <= 28u)) {
+            has_saved_stack_store = true;
+          }
+        }
+      }
       if (!has_caller_stack_arg_copy &&
           stores_caller_stack_arg(fn, ins, scratch.sp_table, scratch.ms)) {
         has_caller_stack_arg_copy = true;
@@ -1824,66 +1849,40 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               if (f > max_fp_prefix) max_fp_prefix = f;
             }
           }
-          possible_bank_overflow = (cnt > 0u && !any_match) || max_gp_prefix >= 7u || max_fp_prefix >= 5u;
+          possible_bank_overflow = (cnt > 0u && !any_match) || max_gp_prefix >= 8u || max_fp_prefix >= 8u;
         }
       }
-      // Bank overflow can also occur when a wrapper modifies only a leading
-      // prefix of argument registers (e.g. x0..x1) and forwards the remaining
-      // registers unchanged from function entry (x2..x7), passing an extra
-      // constant or computed stack argument at [sp]. Check the full snapshot
-      // prefix (x0..x6 or v0..v4 all not definitely call-clobbered) regardless
-      // of ins.call_arg_cnt.
-      if (!possible_bank_overflow && snap) {
-        bool gp_prefix_live = true;
-        for (uint32_t r = 0u; r < 7u; ++r) {
-          if (is_definitely_call_clobbered(fn, snap->gp[r], scratch.ms)) {
-            gp_prefix_live = false;
-            break;
-          }
+      const bool self_reads_caller_stack_args =
+          !self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr;
+      const bool check_all_stores = possible_bank_overflow || self_reads_caller_stack_args;
+      const bool darwin_cold_noreturn =
+          (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
+           variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) &&
+          ins.op != OP_TAILCALL && scratch.can_reach_return &&
+          ins.block < fn.num_blocks && scratch.can_reach_return[ins.block] == 0u;
+      bool saved_store_can_be_arg = has_saved_stack_store;
+      if (saved_store_can_be_arg && !check_all_stores && !darwin_cold_noreturn && snap) {
+        // Under non-Darwin AAPCS64, if a prior call clobbered any of x1..x6 (blocking
+        // 7-reg __int128 overflow) AND any of v0..v4 (blocking 5-reg 4-HFA overflow),
+        // this call cannot overflow either register bank onto the stack.
+        bool any_gp_clob = false;
+        for (uint32_t r = 1u; r < 7u; ++r) {
+          if (is_definitely_call_clobbered(fn, snap->gp[r], scratch.ms)) { any_gp_clob = true; break; }
         }
-        bool fp_prefix_live = true;
+        bool any_fp_clob = false;
         for (uint32_t r = 0u; r < 5u; ++r) {
-          if (is_definitely_call_clobbered(fn, snap->vec[r], scratch.ms)) {
-            fp_prefix_live = false;
-            break;
-          }
+          if (is_definitely_call_clobbered(fn, snap->vec[r], scratch.ms)) { any_fp_clob = true; break; }
         }
-        const bool gp_hi_unclobbered =
-            !is_definitely_call_clobbered(fn, snap->gp[6], scratch.ms) ||
-            !is_definitely_call_clobbered(fn, snap->gp[7], scratch.ms);
-        const bool fp_hi_unclobbered =
-            !is_definitely_call_clobbered(fn, snap->vec[4], scratch.ms) ||
-            !is_definitely_call_clobbered(fn, snap->vec[5], scratch.ms) ||
-            !is_definitely_call_clobbered(fn, snap->vec[6], scratch.ms) ||
-            !is_definitely_call_clobbered(fn, snap->vec[7], scratch.ms);
-        if (gp_prefix_live || fp_prefix_live ||
-            (has_caller_stack_arg_copy && (gp_hi_unclobbered || fp_hi_unclobbered))) {
-          possible_bank_overflow = true;
-        }
+        if (any_gp_clob && any_fp_clob) saved_store_can_be_arg = false;
       }
-      // Darwin C anonymous variadic arguments go on the stack regardless of
-      // how many fixed arguments occupy either register bank, and Swift wrappers
-      // forwarding unchanged register args can also pass fixed stack arguments
-      // when visible modified arg count is below the bank overflow threshold.
-      const bool darwin_stack_varargs =
-          variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
-          variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64;
-      const bool check_all_stores = possible_bank_overflow || darwin_stack_varargs;
-      const bool darwin_cold_has_sp_store =
-          darwin_stack_varargs && has_any_sp_store && ins.op != OP_TAILCALL &&
-          scratch.can_reach_return && ins.block < fn.num_blocks &&
-          scratch.can_reach_return[ins.block] == 0u;
-      // C1-1: Under non-Darwin AAPCS64 (!darwin_stack_varargs), stack arguments
-      // cannot exist unless a register bank can overflow (check_all_stores).
-      // Gate has_saved_stack_store under check_all_stores so callee-saved spills
-      // cannot trigger unknown stack arguments when bank overflow is impossible.
       // For a direct self-recursive call where fn provably never reads or escapes
       // [entry_sp + 0..), no outgoing stack arguments exist under any ABI.
       const bool proven_zero_stack_self_call =
           self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr;
       s.unprototyped_stack_args_unknown =
           !proven_zero_stack_self_call &&
-          ((has_stack_store && check_all_stores) || darwin_cold_has_sp_store) &&
+          (saved_store_can_be_arg || (has_stack_store && check_all_stores) ||
+           (darwin_cold_noreturn && has_any_sp_store)) &&
           unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, scratch);
       continue;
     }
