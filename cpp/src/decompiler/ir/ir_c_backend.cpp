@@ -1110,12 +1110,17 @@ struct LoweringCtx {
     // arithmetic (`*(long long*)((uintptr_t)a1 + a2 * 8)`), because an
     // unsigned register is not a valid C subscript when it encodes a
     // negative offset.
+    // Review 4906639162: the slot read for a pointer loaded from a declared
+    // `long long*` passes that declared CUSTOM type as the override; it must
+    // take the same wrapping byte-address form for a register index.
     bool long_slot_register_index = false;
     if (mem_bytes == 8u && !is_fp &&
         (elem_ty_override == nullptr ||
          (elem_ty_override->ptr_depth == 0u &&
           (elem_ty_override->kind == CTYPE_INT || elem_ty_override->kind == CTYPE_UINT) &&
-          elem_ty_override->width_bits == 64u))) {
+          elem_ty_override->width_bits == 64u) ||
+         (elem_ty_override->ptr_depth == 0u && elem_ty_override->kind == CTYPE_CUSTOM &&
+          is_preserved_long_spelling(elem_ty_override->custom_name)))) {
       uint32_t base_v = addr_val;
       bool slot_access = true;
       if (ptr_accesses && inst_idx < inst_count) {

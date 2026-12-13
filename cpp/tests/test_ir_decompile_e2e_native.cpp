@@ -371,6 +371,24 @@ static void test_pr2_review_regressions() {
   }
   const std::string c_ll_s64 = decomp(w_u64_regidx, 2u, 0x4600ULL, "load_ll_s64idx", &uctx_ll_s64);
   assert(c_ll_s64.find("(uint64_t)a2 * 8") != std::string::npos);
+  // 24. PR #10061 Devin review 4906639162: a pointer loaded from a declared
+  //    `long long*` slot through an unsigned register index
+  //    (`ldr x2,[x0,x1,lsl #3]; ldr x0,[x2]`) keeps the wrapping byte-address
+  //    form, so `1ull << 61` reads the first slot as on ARM64 instead of a
+  //    subscript far outside the array.
+  hex::decompiler::UserDecompileContext uctx_ll_u64idx{};
+  uctx_ll_u64idx.reset();
+  {
+    HexStatus st = uctx_ll_u64idx.add_var_type("a1", 2u, "long long*", 10u);
+    assert(st == HEX_OK);
+    st = uctx_ll_u64idx.add_var_type("a2", 2u, "uint64_t", 8u);
+    assert(st == HEX_OK);
+  }
+  const uint32_t w_ll_regidx_ptr[] = {0xF8617802u, 0xF9400040u, 0xD65F03C0u};  // ldr x2,[x0,x1,lsl #3]; ldr x0,[x2]
+  const std::string c_ll_regidx_ptr =
+      decomp(w_ll_regidx_ptr, 3u, 0x4700ULL, "load_via_ll_regidx", &uctx_ll_u64idx);
+  assert(c_ll_regidx_ptr.find("a1[") == std::string::npos);
+  assert(c_ll_regidx_ptr.find("(uintptr_t)a1 + ") != std::string::npos);
   // 12. PR #10061 Devin review 4905927653: `ldr x1,[x0,#8]; ldr x0,[x1,#8]`
   //    reads the member at +8 of whatever a1 points to. A fixed nonzero offset
   //    does not prove that member has a1's element type, so the slot must not
@@ -379,7 +397,7 @@ static void test_pr2_review_regressions() {
   const std::string c_pair_data = decomp(w_pair_data, 3u, 0x3B00ULL, "pair_data_at1", nullptr);
   assert(c_pair_data.find("*)a1[1]") == std::string::npos);
 
-  // Compile and execute all 23 decompiled functions under C compiler with strict error flags.
+  // Compile and execute all 24 decompiled functions under C compiler with strict error flags.
   auto run_argv = [](const std::vector<const char*>& argv) -> int {
     const pid_t pid = fork();
     if (pid < 0) return -1;
@@ -421,7 +439,7 @@ static void test_pr2_review_regressions() {
   std::fprintf(fp,
                "#include <stdint.h>\n"
                "struct Pair { uint32_t x; uint32_t y; };\n"
-               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
+               "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n"
                "int main(void) {\n"
                "  if ((uint64_t)cmp32_csel64(0, 0x100000001ULL, 0x200000002ULL) != 0x100000001ULL) return 1;\n"
                "  uint8_t b = 0;\n"
@@ -477,6 +495,8 @@ static void test_pr2_review_regressions() {
                "  if ((uint64_t)load_via_ll_slot(&cell) != 55u) return 24;\n"
                "  if (load_u64_regidx(&ua[1], UINT64_MAX) != 44u) return 25;\n"
                "  if ((uint64_t)load_ll_s64idx(&lla[0], (int64_t)(1ull << 61)) != 11u) return 26;\n"
+               "  long long pslots[2] = {(long long)(uintptr_t)&ua[1], 0};\n"
+               "  if (load_via_ll_regidx(pslots, 1ull << 61) != 55u) return 27;\n"
 
                "  return 0;\n"
                "}\n",
@@ -486,7 +506,7 @@ static void test_pr2_review_regressions() {
                c_pair_data.c_str(), c_ll_ptr.c_str(), c_ll_idx.c_str(),
                c_ll_neg.c_str(), c_ll_idx32.c_str(), c_ll_ldrsw.c_str(), c_ll_ldrsb.c_str(),
                c_u64_ldrsw.c_str(), c_u64_ldrsb.c_str(), c_ll_ptrload.c_str(), c_u64_regidx.c_str(),
-               c_ll_s64.c_str());
+               c_ll_s64.c_str(), c_ll_regidx_ptr.c_str());
   const int close_rc = std::fclose(fp);
   assert(close_rc == 0);
   const char* const_err_flag =
