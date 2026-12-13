@@ -2690,57 +2690,78 @@ static void test_heydeer_bitcast_from_budget_and_var_index() {
     assert(check_c_syntax_gnu11(pr.text));
   }
 
-  // 3. PR #10060 HeyDeer Finding #4: >256 locals use arena-backed O(1) VarDeclIndex
-  //    and still prefer declared type over stale AST type annotation.
+  // 3. PR #10060 HeyDeer/Cubic Finding #4: >1024 locals exercise both the arena-backed
+  //    O(1) VarDeclIndex (sufficient headroom) and the tight-arena headroom fallback.
   {
-    static uint8_t ast_buf[1024 * 1024];
-    static uint8_t pr_buf[1024 * 1024];
+    static uint8_t ast_buf[2 * 1024 * 1024];
+    static uint8_t pr_big_buf[2 * 1024 * 1024];
+    static uint8_t pr_tight_buf[192 * 1024];
     hex::Arena ast_arena;
-    hex::Arena pr_arena;
     ast_arena.init_fixed(ast_buf, sizeof(ast_buf));
-    pr_arena.init_fixed(pr_buf, sizeof(pr_buf));
     CAstBuilder b(&ast_arena);
 
-    constexpr uint32_t kNumLocals = 512u;
+    constexpr uint32_t kNumLocals = 1100u;
     CDecl* locals = ast_arena.alloc<CDecl>(kNumLocals);
-    CStmt** stmts = ast_arena.alloc<CStmt*>(kNumLocals + 1u);
+    CStmt** stmts = ast_arena.alloc<CStmt*>(kNumLocals + 2u);
     assert(locals != nullptr && stmts != nullptr);
 
-    CExpr* acc = b.make_const_int(0ULL, CType::u(64u));
+    CExpr* acc_stale = nullptr;
+    CExpr* acc_match = nullptr;
     for (uint32_t i = 0u; i < kNumLocals; ++i) {
       char nbuf[16];
       const int nlen = std::snprintf(nbuf, sizeof(nbuf), "lv_%u", i);
       hex::StringView sv = b.clone_str(hex::StringView(nbuf, static_cast<size_t>(nlen)));
-      locals[i] = b.make_decl(sv, CType::i(32u));
-      // Stale uint32_t AST annotation on int32_t declared local:
-      // `(uint64_t)(uint32_t)lv_i` MUST keep `(uint32_t)`!
-      CExpr* v_stale = b.make_var(sv, CType::u(32u));
-      CExpr* c_mid = b.make_cast(CType::u(32u), v_stale);
-      c_mid->flags |= kCExprFlagKeepCast;
-      CExpr* c_out = b.make_cast(CType::u(64u), c_mid);
-      c_out->flags |= kCExprFlagKeepCast;
-      stmts[i] = b.make_assign(b.make_var(sv, CType::i(32u)),
-                               b.make_const_int(i, CType::i(32u)), CASSIGN_EQ);
-      if (i == kNumLocals - 1u) {
-        acc = c_out;
+      const CType decl_ty = (i == kNumLocals - 2u) ? CType::u(64u) : CType::i(32u);
+      locals[i] = b.make_decl(sv, decl_ty);
+      stmts[i] = b.make_assign(b.make_var(sv, decl_ty),
+                               b.make_const_int(i, decl_ty), CASSIGN_EQ);
+      if (i == kNumLocals - 2u) {
+        // Matching u64 declared local under kCExprFlagKeepCast: elided when index is ready.
+        CExpr* c_id = b.make_cast(CType::u(64u), b.make_var(sv, CType::u(64u)));
+        c_id->flags |= kCExprFlagKeepCast;
+        acc_match = c_id;
+      } else if (i == kNumLocals - 1u) {
+        // Stale uint32_t AST annotation on int32_t declared local:
+        // `(uint64_t)(uint32_t)lv_1099` MUST keep `(uint32_t)`!
+        CExpr* v_stale = b.make_var(sv, CType::u(32u));
+        CExpr* c_mid = b.make_cast(CType::u(32u), v_stale);
+        c_mid->flags |= kCExprFlagKeepCast;
+        CExpr* c_out = b.make_cast(CType::u(64u), c_mid);
+        c_out->flags |= kCExprFlagKeepCast;
+        acc_stale = c_out;
       }
     }
-    stmts[kNumLocals] = b.make_return(acc);
+    stmts[kNumLocals] = b.make_assign(
+        b.make_var(locals[kNumLocals - 2u].name, CType::u(64u)), acc_match, CASSIGN_EQ);
+    stmts[kNumLocals + 1u] = b.make_return(acc_stale);
 
     CFuncAst fn{};
     fn.name = hex::StringView("test_many_locals_idx", 20u);
     fn.ret_type = CType::u(64u);
     fn.locals = locals;
     fn.local_count = kNumLocals;
-    fn.body = b.make_block(stmts, kNumLocals + 1u);
+    fn.body = b.make_block(stmts, kNumLocals + 2u);
 
     CPrinterOptions opts{};
     opts.emit_stdint_header = true;
     opts.elide_redundant_casts = true;
-    const CPrintResult pr = print_c_function(pr_arena, fn, opts);
-    assert(pr.ok && pr.text != nullptr);
-    assert(contains(pr.text, "return (uint64_t)(uint32_t)lv_511;"));
-    assert(check_c_syntax_gnu11(pr.text));
+
+    // 3a. Large arena (> 2x max_text_bytes headroom): arena-backed O(1) index active.
+    hex::Arena pr_big;
+    pr_big.init_fixed(pr_big_buf, sizeof(pr_big_buf));
+    const CPrintResult pr1 = print_c_function(pr_big, fn, opts);
+    assert(pr1.ok && pr1.text != nullptr);
+    assert(contains(pr1.text, "lv_1098 = lv_1098;"));
+    assert(contains(pr1.text, "return (uint64_t)(uint32_t)lv_1099;"));
+    assert(check_c_syntax_gnu11(pr1.text));
+
+    // 3b. Tight arena (< 2x max_text_bytes headroom): safely falls back without OOM.
+    hex::Arena pr_tight;
+    pr_tight.init_fixed(pr_tight_buf, sizeof(pr_tight_buf));
+    const CPrintResult pr2 = print_c_function(pr_tight, fn, opts);
+    assert(pr2.ok && pr2.text != nullptr);
+    assert(contains(pr2.text, "return (uint64_t)(uint32_t)lv_1099;"));
+    assert(check_c_syntax_gnu11(pr2.text));
   }
 }
 
