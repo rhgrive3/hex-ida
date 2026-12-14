@@ -50,7 +50,8 @@ const STANDARD_C_TYPE_SIZES = Object.freeze({
   uint32_t: 4, int32_t: 4, uint64_t: 8, int64_t: 8,
   size_t: 8, ssize_t: 8, intptr_t: 8, uintptr_t: 8, ptrdiff_t: 8,
   char: 1, 'signed char': 1, 'unsigned char': 1,
-  short: 2, 'unsigned short': 2, 'short int': 2, 'unsigned short int': 2,
+  // #9993 batch 8: signed short is a 2-byte type, not the unknown-type fallback.
+  short: 2, 'signed short': 2, 'unsigned short': 2, 'short int': 2, 'signed short int': 2, 'unsigned short int': 2,
   int: 4, 'unsigned int': 4, 'signed int': 4,
   long: 8, 'unsigned long': 8, 'long int': 8, 'unsigned long int': 8,
   'long long': 8, 'unsigned long long': 8,

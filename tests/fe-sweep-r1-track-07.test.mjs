@@ -23,6 +23,7 @@ import {
   renderExportInteropModal,
 } from '../js/ui/export-interop.js';
 import { attachTokenHighlight } from '../js/ui/decompiler-provenance.js';
+import { sizeOfType } from '../js/types-legacy.js';
 import { buildBeginnerFunctionCard } from '../js/ui/function-analysis-presentation.js';
 import {
   createPinpointWorkerClient,
@@ -504,4 +505,16 @@ test('T7-12 & T7-13: pinpoint worker handles messageerror, rejects run after dis
     (err) => err?.name === 'AbortError',
   );
   assert.equal(rpcCalls, 0);
+});
+
+
+test('#9993 batch 8: signed short aliases preserve the width of short', () => {
+  for (const name of ['short','short int','signed short','signed short int','unsigned short','unsigned short int','const signed short','volatile signed short int']) {
+    assert.equal(sizeOfType(name),2,name);
+  }
+  assert.equal(sizeOfType('signed char'),1);
+  assert.equal(sizeOfType('signed int'),4);
+  assert.equal(sizeOfType('long long'),8);
+  assert.equal(sizeOfType('vector128'),16);
+  assert.equal(sizeOfType('signed short *'),8);
 });

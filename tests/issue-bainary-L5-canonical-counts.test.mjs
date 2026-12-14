@@ -214,3 +214,18 @@ test('All UI consumers read consistent counts and include explicit kind labels',
   assert.equal(exported.summary.symbolTableFunctionCount, counts.functions.symbolTable);
   assert.equal(exported.summary.callGraphFunctionCount, counts.functions.callGraph);
 });
+
+
+test('Characterization #9993 batch 9: typed symbol sequences and absent callgraph counts', () => {
+  for (const value of [undefined,null,false,true,'','   ']) {
+    const app={symbols:{funcs:new BigUint64Array([1n,2n]),addrs:new BigUint64Array([1n,2n,3n])},v6Workbench:{getAutoAnalysisState:()=>({staged:{stages:{callgraph:{functionCount:value}}}})}};
+    const result=getCanonicalCounts(app);
+    assert.equal(result.functions.discovered,2);
+    assert.equal(result.functions.symbolTable,3);
+    assert.equal(result.functions.callGraph,null);
+  }
+  const empty=getCanonicalCounts({symbols:{funcs:new DataView(new ArrayBuffer(8)),addrs:[]}});
+  assert.equal(empty.functions.discovered,0);
+  assert.equal(empty.functions.symbolTable,0);
+  assert.equal(getCanonicalCounts({symbols:{functionCount:0,funcs:[1,2],symbolCount:0,addrs:[1,2,3]}}).functions.discovered,0);
+});

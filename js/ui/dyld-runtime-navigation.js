@@ -52,7 +52,9 @@ function workerLookup(file, slide, runtimeAddress, { signal, timeoutMs = 30000 }
     worker.onmessage = (event) => {
       if (settled) return;
       const message = event.data || {};
-      if (message.id !== undefined && message.id !== requestId) return;
+      // #9993 batch 9: a worker response must echo the request ID, including errors.
+      // Missing IDs cannot complete a pending lookup (fe-sweep-r1-track-06).
+      if (message.id !== requestId) return;
       cleanup();
       if (message.ok) resolve(message);
       else reject(new Error(message.error || 'dyld runtime lookup failed'));
