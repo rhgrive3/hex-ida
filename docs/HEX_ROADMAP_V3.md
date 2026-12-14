@@ -127,10 +127,10 @@
 
 - 「Phase 6」などの段は、前の段の完了が exact SHA の成功した run ID で台帳にあるときだけマージできる（WO-2 のゲート）。
 
-### D-5: `js/decompiler/` を凍結する
+### D-5: デコンパイラの品質で評価する（2026-12-07 改定）
 
-- 行数を増やさない（ラチェット）。新しい型推論やテキスト書き換えは C++（SSA の段）に入れる。例外は WO-1 のリードが台帳に理由を書いたものだけ。
-- `npm run decompiler-freeze:test`（`tools/validation/decompiler-freeze.mjs`）で強制する: 合計・ファイルごとの行数の増加と新しいファイルで失敗。例外は `tools/validation/decompiler-freeze-baseline.json` の `exceptions`（理由と owner が必須）。
+- JS の行数制限は廃止する。既存ファイルの増加・新規ファイルの追加を行数だけで禁止しない。
+- C++ / WASM への移行は引き続き設計上の目標とするが、実装言語より意味論的な正確性、性能、保守性、回帰検証を優先する。G-GOLDEN、G-RECOMPILE、その他の品質ゲートは維持する。
 
 ### D-6: main が赤い間は、main を直す PR だけをマージする
 
@@ -177,7 +177,6 @@ WO-1（デコンパイラ）   WO-3（グラフと Pinpoint）   WO-4（解析�
 | G-RED-FREEZE | main の必須チェックが赤い間は、`fix-main` ラベルの PR だけがマージできる | WO-2 | ワークフロー + 運用 |
 | G-SILENT | 黙って捨てる `catch` が持ち主ごとの基準値より増えたら失敗 | WO-2（道具）、全員（自分の分を減らす） | `npm run check` |
 | G-CLOCK | 解析の結果を決める所で時計を読んだら失敗（数は減る方向にだけ動く） | WO-4（道具） | `npm run check` |
-| G-JSDECOMP | `js/decompiler/` の行数が基準値より増えたら失敗 | WO-1 | `npm run check` |
 
 **重いゲートを PR の前に走らせる**: 今は Invariant Gates、UI regression、Stage 1/2 がマージの後にしか走らない。WO-2 が `pull_request` でも走らせ（exact head）、必須チェックにする。
 
