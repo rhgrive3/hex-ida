@@ -100,13 +100,13 @@ void test_signed_load_address_bits() {
   // The loaded variable is declared with the load's own width and signedness,
   // so a cast to that type is omitted; the declaration is checked instead.
   check_text("ldrsw_x_addr", ldrsw_x, 3u, "int32_t v1;", "uint32_t v1;");
-  check_text("ldrsw_x_addr", ldrsw_x, 3u, "*(uint64_t*)(uint64_t)(int64_t)v1;");
+  check_text("ldrsw_x_addr", ldrsw_x, 3u, "*(uint64_t*)(uint64_t)v1;");
   const uint32_t ldrsb_w[] = {0x39c0000au, 0xf9400140u, 0xd65f03c0u};  // ldrsb w10
   check_text("ldrsb_w_addr", ldrsb_w, 3u, "int8_t v1;", "uint8_t v1;");
-  check_text("ldrsb_w_addr", ldrsb_w, 3u, "*(uint64_t*)(uint64_t)(uint32_t)(int32_t)v1;");
+  check_text("ldrsb_w_addr", ldrsb_w, 3u, "*(uint64_t*)(uint64_t)(uint32_t)v1;");
   const uint32_t ldrsb_x[] = {0x3980000au, 0xf9400140u, 0xd65f03c0u};  // ldrsb x10
   check_text("ldrsb_x_addr", ldrsb_x, 3u, "int8_t v1;", "uint8_t v1;");
-  check_text("ldrsb_x_addr", ldrsb_x, 3u, "*(uint64_t*)(uint64_t)(int64_t)v1;");
+  check_text("ldrsb_x_addr", ldrsb_x, 3u, "*(uint64_t*)(uint64_t)v1;");
   // rec(n, p): if (n) { r = *p; return rec(n - 1, <ldrsb w1,[x1]>) + r; } return n;
   const uint32_t rec[] = {
       0xb4000160u,  // cbz x0, ret
@@ -118,7 +118,8 @@ void test_signed_load_address_bits() {
       0x8b130000u,  // add x0, x0, x19
       0xf9400bf3u, 0xa8c27bfdu, 0xd65f03c0u,
   };
-  check_text("rec", rec, 12u, "rec(a1 - 1, (void*)(uint64_t)(uint32_t)(int32_t)v");
+  check_text("rec", rec, 12u, "    int8_t v6;", "uint8_t v6;");
+  check_text("rec", rec, 12u, "rec(a1 - 1, (void*)(uint64_t)(uint32_t)v");
   // PR #10016 regression (G-RECOMPILE corpus idx 4854 and 41 others after
   // 46d593e0d): a full-width `ldr x1, [x1, #8]` argument needs no widening;
   // it was emitted as `(void*)(uint64_t)(uint64_t)v7`.
@@ -132,7 +133,7 @@ void test_signed_load_address_bits() {
       0x8b130000u,  // add x0, x0, x19
       0xf9400bf3u, 0xa8c27bfdu, 0xd65f03c0u,
   };
-  check_text("rec", rec64, 12u, "rec(a1 - 1, (void*)v");
+  check_text("rec", rec64, 12u, "rec(a1 - 1, (uint64_t*)v");
 }
 }  // namespace
 

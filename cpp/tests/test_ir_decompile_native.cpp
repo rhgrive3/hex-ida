@@ -509,7 +509,7 @@ static void test_indirect_branch_self_loop() {
     const char* body;
   } cases[] = {
       {"self loop", self, 2u, true, nullptr},
-      {"self loop with a store", store, 3u, true, "*(uint64_t*)a2 = a1;"},
+      {"self loop with a store", store, 3u, true, "*a2 = a1;"},
       {"loop head reached around the definition", bypass, 4u, false, nullptr},
       {"register rewritten between target and BR", rewrite, 3u, false, nullptr},
   };
@@ -535,6 +535,7 @@ static void test_indirect_branch_self_loop() {
       check(status == HEX_OK, c.label);
       check(res.loss_flags == HEX_DECOMP_LOSS_NONE, c.label);
       check(str_contains(res.text, res.text_len, "while (1)"), c.label);
+      if (c.body) check(str_contains(res.text, res.text_len, "uint64_t* a2"), c.label);
       check(c.body == nullptr || str_contains(res.text, res.text_len, c.body), c.label);
     } else {
       // Not a local loop: an unresolved BR is never published as one.
@@ -2142,13 +2143,13 @@ static void test_swift_fp_return_with_unchanged_x0_is_consistent() {
   // not depend on where D0 comes from, so a D0 load addressed from X0 must be
   // classified like a D0 load from X20/X1 or a D0 computed from X0 (SCVTF,
   // FMUL of an X0 load), all of which publish a double result.
-  struct Case { uint32_t words[3]; uint32_t count; const char* load; };
+  struct Case { uint32_t words[3]; uint32_t count; const char* param; const char* load; };
   const Case cases[] = {
-      {{0xfd400a80u, enc_ret()}, 2u, "*(double*)((uint8_t*)swift_self + 0x10)"},  // ldr d0,[x20,#16]
-      {{0xfd400800u, enc_ret()}, 2u, "*(double*)((uint8_t*)a1 + 0x10)"},           // ldr d0,[x0,#16]
-      {{0x91002009u, 0xfd400920u, enc_ret()}, 3u, "+ 0x18)"},                   // add x9,x0,#8; ldr d0,[x9,#16]
-      {{0xfd400001u, 0x1e610820u, enc_ret()}, 3u, "*(double*)a1"},              // ldr d1,[x0]; fmul d0,d1,d1
-      {{0x9e620000u, enc_ret()}, 2u, "(double)a1"},                             // scvtf d0,x0
+      {{0xfd400a80u, enc_ret()}, 2u, "double* swift_self", "swift_self[2]"},  // ldr d0,[x20,#16]
+      {{0xfd400800u, enc_ret()}, 2u, "double* a1", "a1[2]"},                 // ldr d0,[x0,#16]
+      {{0x91002009u, 0xfd400920u, enc_ret()}, 3u, "uint64_t a1", "*(double*)((uint8_t*)a1 + 0x18)"},
+      {{0xfd400001u, 0x1e610820u, enc_ret()}, 3u, "double* a1", " = *a1;"},     // ldr d1,[x0]; fmul d0,d1,d1
+      {{0x9e620000u, enc_ret()}, 2u, "int64_t a1", "(double)a1"},             // scvtf d0,x0
   };
   for (const Case& c : cases) {
     hex::Arena out, scratch;
@@ -2163,6 +2164,7 @@ static void test_swift_fp_return_with_unchanged_x0_is_consistent() {
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
     CHECK(res.text && str_contains(res.text, res.text_len, "double "));
     CHECK(str_contains(res.text, res.text_len, "return "));
+    CHECK(str_contains(res.text, res.text_len, c.param));
     CHECK(str_contains(res.text, res.text_len, c.load));
   }
   // Writing X0 as well as D0 still leaves the Swift result ambiguous.
@@ -2277,7 +2279,7 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
     if (display_want == HEX_OK) {
       CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
       if (recompile_want == HEX_OK) {
-        CHECK(str_contains(res.text, res.text_len, "int64_t "));
+        CHECK(str_contains(res.text, res.text_len, "uint64_t* sub_"));
         CHECK(str_contains(res.text, res.text_len, text));
       } else {
         CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
@@ -2298,7 +2300,7 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
       0xa8c24ff4u,  // ldp x20, x19, [sp], #32
       enc_ret(),
   };
-  run(forward, sizeof(forward) / sizeof(forward[0]), HEX_OK, HEX_OK, "return (int64_t)(uintptr_t)a1");
+  run(forward, sizeof(forward) / sizeof(forward[0]), HEX_OK, HEX_OK, "return a1;");
   // Adversarial: V0 is computed on the arm that skips the call, so the join
   // is PHI(1.0, call clobber). X0 and D0 both look returned: stay unresolved.
   const uint32_t computed[] = {
@@ -2362,10 +2364,9 @@ static void test_direct_gp_use_resolves_opaque_join() {
       CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
       CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
       if (expect_rec == HEX_OK) {
-        CHECK(str_contains(res.text, res.text_len, "int64_t f") ||
-              str_contains(res.text, res.text_len, "int64_t sub_"));
-        CHECK(str_contains(res.text, res.text_len, "return v") ||
-              str_contains(res.text, res.text_len, "return (int64_t)(uintptr_t)v"));
+        const bool address_use = store == 0xb9000a68u;
+        CHECK(str_contains(res.text, res.text_len, address_use ? "uint32_t* sub_" : "int64_t sub_"));
+        CHECK(str_contains(res.text, res.text_len, address_use ? "return (uint32_t*)v5;" : "return v5;"));
       } else {
         CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
       }

@@ -3277,11 +3277,9 @@ static void test_deep_diamond_cexpr_dag_no_hang() {
 
 
 static void test_callee_saved_in_x_decl_type_and_typed_icall_coercion() {
-  // Positive A & B: OP_CALLEE_SAVED(x20) inferred as PTR must still have AST
-  // type uint64_t (matching its `uint64_t in_x20` parameter declaration), so
-  // typed indirect calls synthesize `uint64_t` (not `void*`) for its param,
-  // and returning it from a `void*` function inserts `(void*)in_x20`.
-  {
+  // #10016 + #10061: the AST reference, parameter and indirect-call
+  // signature must agree both with and without an inferred pointer type.
+  for (bool typed : {false, true}) {
     MiniIrBuilder b;
     BlockTerm term{};
     term.op = TERM_RET;
@@ -3313,7 +3311,7 @@ static void test_callee_saved_in_x_decl_type_and_typed_icall_coercion() {
     tmap.sources = hex::arena_alloc_zeroed<TypeSource>(arena, count);
     CHECK(tmap.sources != nullptr);
     CHECK(tmap.types != nullptr);
-    tmap.types[cs20] = IrType::ptr(1u);
+    if (typed) tmap.types[cs20] = IrType::ptr(1u);
     tmap.types[cs19] = IrType::uint_n(64u);
 
     IrCBackendInput in{};
@@ -3339,6 +3337,13 @@ static void test_callee_saved_in_x_decl_type_and_typed_icall_coercion() {
     CHECK(res.ok);
     CHECK(res.printed.text != nullptr);
     const char* txt = res.printed.text;
+    if (typed) {
+      CHECK(std::strstr(txt, "void* in_x20") != nullptr);
+      CHECK(std::strstr(txt, "(*)(void*, uint64_t)") != nullptr);
+      CHECK(std::strstr(txt, "(*)(uint64_t, uint64_t)") == nullptr);
+      CHECK(std::strstr(txt, "return in_x20;") != nullptr);
+      continue;
+    }
     CHECK(std::strstr(txt, "uint64_t in_x20") != nullptr);
     CHECK(std::strstr(txt, "(*)(uint64_t, uint64_t)") != nullptr);
     CHECK(std::strstr(txt, "(*)(void*, uint64_t)") == nullptr);
@@ -3719,10 +3724,14 @@ static void test_gp_load_pointer_coercion_preserves_architectural_width() {
     cfg.printer.emit_stdint_header = true;
     const IrCBackendResult result = run_ir_c_backend(arena, in, cfg);
     CHECK(result.ok && result.printed.text != nullptr);
-    // Check the actual C cast chain, not just that a pointer cast exists.
-    const char* expected = c.width == 64u ? "(void*)(uint64_t)(int64_t)" :
-                           c.sign ? "(void*)(uint64_t)(uint32_t)(int32_t)" :
-                                    "(void*)(uint64_t)(uint32_t)(uint8_t)";
+    // #10060 folds redundant intermediate casts. Check the signed source,
+    // the memory interpretation and every remaining width conversion.
+    CHECK(std::strstr(result.printed.text, c.bytes == 4u ? "  int32_t v1;" : "  int8_t v1;"));
+    CHECK(std::strstr(result.printed.text, c.bytes == 4u ? "v1 = *(int32_t*)a1;" :
+                      c.sign ? "v1 = *(int8_t*)a1;" : "v1 = *(uint8_t*)a1;"));
+    const char* expected = c.width == 64u ? "return (void*)(uint64_t)v1;" :
+                           c.sign ? "return (void*)(uint64_t)(uint32_t)v1;" :
+                                    "return (void*)(uint64_t)(uint8_t)v1;";
     if (!std::strstr(result.printed.text, expected))
       std::fprintf(stderr, "missing architectural load coercion %s in %s\n", expected, result.printed.text);
     CHECK(std::strstr(result.printed.text, expected) != nullptr);
