@@ -109,14 +109,137 @@ test('G-GOLDEN: enforces finite numbers, exact 15% boundary, and actual manifest
   assert.equal(manifestMatch.ok, true);
 });
 
+// Strip YAML comments so a commented-out step or trigger does not count as wired (#10068 review).
+function yamlCodeLines(text) {
+  return text.split(/\r?\n/).map((line) => {
+    if (/^\s*#/.test(line)) return '';
+    const hash = line.search(/\s#/);
+    return hash >= 0 ? line.slice(0, hash) : line;
+  });
+}
+
+// Body lines of a top-level job (two-space key) until the next top-level job.
+function jobBody(lines, job) {
+  const start = lines.findIndex((line) => line.trimEnd() === `  ${job}:`);
+  assert.notEqual(start, -1, `job ${job} missing`);
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => /^ {2}[A-Za-z0-9_-]+:\s*$/.test(line) || /^\S/.test(line));
+  return (end === -1 ? rest : rest.slice(0, end)).join('\n');
+}
+
+// Top-level `on:` triggers (two-space keys directly under `on:`).
+function workflowTriggers(lines) {
+  const start = lines.findIndex((line) => /^on:\s*$/.test(line));
+  assert.notEqual(start, -1, 'workflow has no block-style on: section');
+  const triggers = [];
+  for (const line of lines.slice(start + 1)) {
+    if (/^\S/.test(line)) break;
+    const m = /^ {2}([A-Za-z_]+):/.exec(line);
+    if (m) triggers.push(m[1]);
+  }
+  return triggers;
+}
+
+// Extract commands only from step run bodies, including inline run and
+// shell line continuations. This intentionally checks the repository's block
+// YAML workflow shape; unsupported layouts must fail closed rather than match prose.
+function runStepCommands(body) {
+  const lines = body.split('\n');
+  const steps = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^( {6}- | {8})run:\s*(.*)$/.exec(lines[i]);
+    if (!m) continue;
+    if (!/^\|[-+]?$/.test(m[2])) {
+      if (m[2]) steps.push([m[2].trim()]);
+      continue;
+    }
+    const block = [];
+    while (i + 1 < lines.length && (!lines[i + 1].trim() || /^ {10}\S/.test(lines[i + 1]) || /^ {11,}\S/.test(lines[i + 1]))) {
+      block.push(lines[++i]);
+    }
+    steps.push(block.join('\n').replace(/[ \t]*\\\r?\n[ \t]*/g, ' ').split('\n').map(line => line.trim()).filter(Boolean));
+  }
+  return steps;
+}
+
+function stepCommands(body) {
+  return runStepCommands(body).flat();
+}
+
+function assertQualityWiring(fastText, qualityText) {
+  const fast = stepCommands(jobBody(yamlCodeLines(fastText), 'fast'));
+  for (const tool of ['golden-rebaseline-gate', 'assert-strength', 'test-registry-check', 'runtime-size-gate']) {
+    assert.ok(fast.some(line => new RegExp('^node tools/validation/' + tool + '\\.mjs\\b').test(line)), tool + ' not run by the fast job');
+  }
+  const qualityLines = yamlCodeLines(qualityText);
+  assert.ok(workflowTriggers(qualityLines).includes('pull_request'), 'G-RECOMPILE must run on pull_request');
+  const steps = runStepCommands(jobBody(qualityLines, 'g-recompile'));
+  const commands = steps.flat();
+  const measure = commands.filter(line => /^(?:"\$\{toolchain\[@\]\}" )?node tools\/decompiler\/quality\/measure\.mjs --corpus tools\/decompiler\/corpus\/corpus-v1\.json(?:\s|$)/.test(line));
+  const validate = commands.filter(line => /^node tools\/decompiler\/quality\/validate-report\.mjs\s/.test(line));
+  const baseMeasure = measure.find(line => /--out "\$BASE_REPORT" --sha "\$BASE_SHA"/.test(line));
+  assert.ok(baseMeasure, 'exact-base measurement missing');
+  assert.match(baseMeasure, /(?:^|\s)--native-bin "\$BASE_BIN"(?:\s|$)/, 'exact-base native binary missing');
+  const candidateMeasure = measure.find(line => /--out "\$HEAD_REPORT" --sha "\$TARGET_SHA"/.test(line));
+  assert.ok(candidateMeasure, 'candidate measurement missing');
+  assert.match(candidateMeasure, /(?:^|\s)"\$\{COMPARE_ARGS\[@\]\}"(?:\s|$)/, 'candidate comparison missing');
+  // A shell array is local to one run step. Require exactly the checked
+  // branch immediately before measurement (allow only the error-mode change).
+  // This rejects separate steps and any intervening reassignment or command.
+  const candidateStep = steps.find(step => step.includes(candidateMeasure));
+  const beforeMeasure = candidateStep.slice(0, candidateStep.indexOf(candidateMeasure));
+  const compareStart = beforeMeasure.lastIndexOf('COMPARE_ARGS=()');
+  assert.notEqual(compareStart, -1, 'same-step comparison setup missing');
+  const compareSetup = beforeMeasure.slice(compareStart);
+  assert.match(compareSetup.join('\n'), /^COMPARE_ARGS=\(\)\nif \[ "\$\{\{ steps\.baseline\.outputs\.has_baseline \}\}" = "true" \]; then\nCOMPARE_ARGS=\(--compare reports\/wo1-quality\/baseline\/decompiler-quality-report\.json\)\nelif \[ "\$EVENT_NAME" = "pull_request" \]; then\n(?:echo [^\n]*\n)?exit 1\nfi(?:\nset \+e)?$/, 'baseline comparison or PR missing-baseline fail-closed exit missing');
+  assert.ok(validate.some(line => /^node tools\/decompiler\/quality\/validate-report\.mjs "\$BASE_REPORT" "\$BASE_SHA"(?:\s|$)/.test(line)), 'exact-base report validation missing');
+  assert.ok(validate.some(line => /^node tools\/decompiler\/quality\/validate-report\.mjs "\$HEAD_REPORT" "\$TARGET_SHA"(?:\s|$)/.test(line)), 'candidate report validation missing');
+}
+
 test('Decompiler policy: retain substantive quality and integrity gates', () => {
-  const workflow = readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
-  const quality = new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url);
-  assert.match(workflow, /node tools\/validation\/golden-rebaseline-gate\.mjs/);
-  assert.match(workflow, /node tools\/validation\/assert-strength\.mjs/);
-  assert.match(workflow, /node tools\/validation\/test-registry-check\.mjs/);
-  assert.match(workflow, /node tools\/validation\/runtime-size-gate\.mjs/);
-  assert.equal(existsSync(quality), true);
+  const fast = readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  const quality = readFileSync(new URL('../../.github/workflows/decompiler-quality.yml', import.meta.url), 'utf8');
+  assertQualityWiring(fast, quality);
+});
+
+test('Decompiler policy: wiring check rejects commented-out steps and removed triggers', () => {
+  const lines = yamlCodeLines(['on:', '  push:', '  # pull_request:', 'jobs:', '  fast:', '    steps:',
+    '      - run: |', '          # node tools/validation/assert-strength.mjs', '  other:', '    steps: []'].join('\n'));
+  assert.deepEqual(workflowTriggers(lines), ['push']);
+  assert.doesNotMatch(jobBody(lines, 'fast'), /assert-strength/);
+});
+
+test('Decompiler policy: exact base and candidate evidence are independently required (#10068)', () => {
+  const fast = ['jobs:', '  fast: ', '    steps:',
+    ...['golden-rebaseline-gate', 'assert-strength', 'test-registry-check', 'runtime-size-gate'].map(tool =>
+      '      - run: node tools/validation/' + tool + '.mjs')].join('\n');
+  const baseMeasure = '          node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA"';
+  const headMeasure = '          node tools/decompiler/quality/measure.mjs ' + '\\' + '\n            --corpus tools/decompiler/corpus/corpus-v1.json ' + '\\' + '\n            --out "$HEAD_REPORT" --sha "$TARGET_SHA" "${COMPARE_ARGS[@]}"';
+  const baseValidate = '          node tools/decompiler/quality/validate-report.mjs "$BASE_REPORT" "$BASE_SHA"';
+  const headValidate = '          node tools/decompiler/quality/validate-report.mjs "$HEAD_REPORT" "$TARGET_SHA"';
+  const quality = ['on:', '  pull_request:', 'jobs:', '  g-recompile:', '    steps:', '      - run: |',
+    baseMeasure, baseValidate, '      - run: |',
+    '          COMPARE_ARGS=()',
+    '          if [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ]; then',
+    '            COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)',
+    '          elif [ "$EVENT_NAME" = "pull_request" ]; then',
+    '            exit 1',
+    '          fi',
+    '          set +e',
+    headMeasure, headValidate].join('\n');
+  assert.doesNotThrow(() => assertQualityWiring(fast, quality));
+  for (const command of [baseMeasure, headMeasure, baseValidate, headValidate]) {
+    assert.throws(() => assertQualityWiring(fast, quality.replace(command, '')), /missing/);
+  }
+  assert.throws(() => assertQualityWiring(fast, quality.replace(' --native-bin "$BASE_BIN"', '')), /exact-base native binary missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace(' "${COMPARE_ARGS[@]}"', '')), /candidate comparison missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace('COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)', 'COMPARE_ARGS=()')), /baseline comparison.*missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace('            exit 1', '            :')), /fail-closed exit missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace(headMeasure, '      - run: |\n' + headMeasure)), /same-step comparison setup missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace(headMeasure, '          COMPARE_ARGS=()\n' + headMeasure)), /baseline comparison.*missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace(headMeasure, '          unset COMPARE_ARGS\n' + headMeasure)), /baseline comparison.*missing/);
+  assert.throws(() => assertQualityWiring(fast.replace('      - run: node tools/validation/assert-strength.mjs', '      # - run: node tools/validation/assert-strength.mjs'), quality), /assert-strength/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace('  pull_request:', '  # pull_request:')), /pull_request/);
 });
 
 test('Stage Q measure.mjs: handles multi-declarators, struct types, castCount, and missing .c fail-closed (#9930)', () => {

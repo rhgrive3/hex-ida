@@ -1,7 +1,7 @@
 {
-  "head": "8b0a8ce2ba4ab65c2196e53087f38a11d38f848b",
+  "head": "6a20807b92312eea1edc74094dbe5972eee12129",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "0de2a8893764c814954819e619984b0385bc6153",
+  "previousLedger": "e3608fccf87756497de39f594de9c1ba35c2c20b",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 366,
+    "unresolved": 365,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "candidate_only": 1,
@@ -41,6 +41,7 @@
     "bounded_execution_retained_round10": 2,
     "contract_reconciled_round10": 2,
     "candidate_fixed_round2": 1,
+    "contract_reconciled_round15": 1,
     "bounded_execution_retained_round14": 1
   },
   "batches": {
@@ -7032,10 +7033,17 @@
       "blob": "4cf8def8609ddd8ac0b44e69e2f4c373d2be2420",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved",
+      "status": "contract_reconciled_round15",
       "round3Id": "n8",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round15PreviousStatus": "unresolved",
+      "round15Evidence": {
+        "head": "6a20807b92312eea1edc74094dbe5972eee12129",
+        "originalPatchLedger": "5ff62c2e946bbf043b479897e15d7c377a90ab63",
+        "method": "Both historical changed hunks retained: pending explicit delta and adjacent back/forward, render-failure rollback guarded by generation; current additionally searches earlier known entries, preserving batch 4 navigation intent.",
+        "sharedTest": "Exact production router constructor and helpers, isolated synthetic history and location, stub _render with success, one-generation failure, and newer-generation failure. Seven transitions (back, forward, explicit back, clamp at zero, explicit forward beyond maximum, earlier nonadjacent known path, new branch) x 3 outcomes x 6 checks (depth, maxDepth, pending delta, replace count, replacement depth, rollback/new-branch stack). 126/126 shared assertions; not full browser integration. Batch 4 already disposed, not counted again."
+      }
     },
     {
       "batch": 7,
@@ -7846,5 +7854,29 @@
     "provisional": 3,
     "assertions": 24,
     "scope": "bounded direct production method execution; no full browser or canonical CI; slice-panel remains open because historical destroy removal differs from current lifecycle"
+  },
+  "round15": {
+    "head": "6a20807b92312eea1edc74094dbe5972eee12129",
+    "previousLedger": "e3608fccf87756497de39f594de9c1ba35c2c20b",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 440,
+    "provisional": 3,
+    "assertions": 126,
+    "scope": "bounded isolated router history checks; contract reconciliation rather than whole-program equivalence; canonical CI remains mandatory",
+    "mainSync": {
+      "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+      "priorMain": "44ec170a9fe00b789c75e6acfff2c65ec02d215c",
+      "alreadyIdentical": 9,
+      "retainPR": [
+        ".github/workflows/pr-fast-gate.yml"
+      ],
+      "adoptMain": [
+        "docs/HEX_ROADMAP_V3_AUDIT_STATUS.md",
+        "docs/work-orders/WO1_DECOMPILER_CORE.md",
+        "tests/validation/wo1-quality-gates.test.mjs"
+      ],
+      "reason": "Retain PR-specific x86 closure browser installation, proof environment and artifact. Main's D-5 retirement already present; adopt main's C1 STILL OPEN, precise historical baseline, JS output evidence policy, and stronger structural gate test. Production structural wiring positive and two negative checks passed on exact workflows (isolated harness, not canonical test)."
+    }
   }
 }
