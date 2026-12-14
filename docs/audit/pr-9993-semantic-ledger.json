@@ -1,7 +1,7 @@
 {
-  "head": "019d7e55a28832d03124a20833658dcc5766f569",
+  "head": "4075afb093455e1f1abc4270526132e4565c62d3",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "7b0f258a0dd1f8c97371b79a77f75f221b1de25f",
+  "previousLedger": "ea3f077fed5b12f1cca3ae75fb7670cf1dc96d51",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -27,7 +27,8 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 73,
+    "reviewed_unresolved_round2": 72,
+    "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round9": 4,
     "bounded_execution_retained_round18": 1,
     "contract_reconciled_round8": 2,
@@ -2272,7 +2273,7 @@
       "blob": "4ef7f12258c3009c85c20e5449e8c5ffb9d4e581",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round19",
       "round2Index": 130,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -2296,7 +2297,17 @@
       },
       "round3Id": "r130",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round19PreviousStatus": "reviewed_unresolved_round2",
+      "round19Evidence": {
+        "head": "4075afb093455e1f1abc4270526132e4565c62d3",
+        "baseBlob": "1aa539f8c663859f2124faa882c230b1df452271",
+        "sourceBlob": "3c613ffac9f202eca3d5ce27bdba3f34451b87bd",
+        "sourceHead": "5d087eddcdec6e9c3d79d430af473135cb0e51c6",
+        "testedBlob": "4ef7f12258c3009c85c20e5449e8c5ffb9d4e581",
+        "assertions": 83,
+        "note": "Both historical changes checked against full base/source line diff: robust BigInt fingerprint during corrupt-record reread and non-object data normalization in put. Actual AnalysisCache class and helpers, 11 put input shapes x 3 assertions = 33 (empty/primitive/array normalization, allowed fields, round trip and record count). Synthetic IndexedDB transaction host, five corrupt updatedAt shapes including BigInt, nested BigInt and cyclic object x unchanged/changed reread x 5 assertions = 50 (null result, read count, delete only unchanged, no memory fallback or backend failure). Current strengthens cycle handling and excludes array inputs. Bounded cases only; real IndexedDB, other concurrent replacement cases and canonical CI not executed."
+      }
     },
     {
       "batch": 4,
@@ -2574,7 +2585,15 @@
         "baseBlob": "7687f2f4a22781769a610ed1d650d1d455a0ea4c",
         "sourceBlob": "088f6673c4190cfe14bbdb3ca42f14485f5e8db2",
         "assertions": 231,
-        "note": "Complete historical base/source diff has one changed hunk, safe WAL sink compaction with writeAt before truncate, backup-based append rollback and refusal of unsafe backup-less append. Current exact method retains the branch structure and records rollbackError rather than swallowing it. Exact applyCompactedBuffer production method on synthetic byte-buffer sinks: 9 modes (memory, replace, writeAt, append/readAll, append/read, append failure with rollback, unsafe no backup, backup read failure, rollback failure) x 3 output sizes = 27 cases, 231 assertions. Verified bytes and counters, original error identity, unsafe paths do not truncate/append, successful rollback preserves previous data, failed rollback reports its error without claiming data restoration. Scope excludes partial writeAt errors, actual durable storage/crash atomicity and canonical CI; no claim of full crash safety."
+        "note": "Complete historical base/source diff has one changed hunk, safe WAL sink compaction with writeAt before truncate, backup-based append rollback and refusal of unsafe backup-less append. Current exact method retains the branch structure and records rollbackError rather than swallowing it. Exact applyCompactedBuffer production method on synthetic byte-buffer sinks: 9 modes (memory, replace, writeAt, append/readAll, append/read, append failure with rollback, unsafe no backup, backup read failure, rollback failure) x 3 output sizes = 27 cases, 231 assertions. Verified bytes and counters, original error identity, unsafe paths do not truncate/append, successful rollback preserves previous data, failed rollback reports its error without claiming data restoration. Scope excludes partial writeAt errors, actual durable storage/crash atomicity and canonical CI; no claim of full crash safety.",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "testedBlob": "c170aa9ec1ef1ee9a28d23c128af122e4fbca7ee",
+        "provenanceVerification": {
+          "head": "4075afb093455e1f1abc4270526132e4565c62d3",
+          "reviewComment": 4916975567,
+          "sourceBytes": 16592,
+          "note": "Historical sourceBlob is not the tested production blob. Both exact blob reads succeeded; frozen audit branch sourceHead:path returned sourceBlob with identical content, and evidence head:path returned testedBlob. Base blob also retrieved. Keep historical source and tested blob distinct."
+        }
       }
     },
     {
@@ -7958,5 +7977,15 @@
       "comment": 4916781005
     },
     "scope": "exact production method with synthetic sinks; no canonical CI or durable-storage integration"
+  },
+  "round19": {
+    "head": "4075afb093455e1f1abc4270526132e4565c62d3",
+    "previousLedger": "ea3f077fed5b12f1cca3ae75fb7670cf1dc96d51",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 434,
+    "provisional": 3,
+    "assertions": 83,
+    "scope": "exact production cache source, synthetic IDB host; provenance clarification for prior WAL evidence; no canonical CI or real storage integration"
   }
 }
