@@ -910,9 +910,10 @@ void test_load_makes_base_pointer() {
   const uint32_t x0 = h.gp_param(0u);
   const uint32_t ld1 = h.nth(sir::OP_MEM_LOAD, 0u);
   const uint32_t ld2 = h.nth(sir::OP_MEM_LOAD, 1u);
-  assert(is_kind(map, x0, TypeKind::PTR) && map.type_of(x0).ptr_depth == 1u);
+  // x0 loads pointer ld1 (which is uniformly dereferenced as uint64_t), so Phase 2b refines x0 to void** and ld1 to uint64_t*.
+  assert(is_kind(map, x0, TypeKind::PTR) && map.type_of(x0).ptr_depth == 2u);
   assert(map.source_of(x0) == TypeSource::INFERRED);
-  assert(is_kind(map, ld1, TypeKind::PTR));
+  assert(is_kind(map, ld1, TypeKind::PTR) && map.type_of(ld1).ptr_depth == 1u);
   assert(is_kind(map, ld2, TypeKind::UINT_N, 64u));
   assert(env.get_conflict_count() == 0u);
   ++g_checks;
@@ -1772,6 +1773,103 @@ void test_neg_does_not_narrow_shared_fp_conversion_input() {
   }
 }
 
+void test_pr2_uniform_pointees_and_cmp_signedness() {
+  // 1. Positive: uniform 32-bit aligned loads at +0 and +8 -> uint32_t*
+  {
+    const uint32_t prog[] = {
+        0xB9400001u,  // ldr w1, [x0]
+        0xB9400802u,  // ldr w2, [x0, #8]
+        0x0B020020u,  // add w0, w1, w2
+        enc_ret(),
+    };
+    SsaHarness h;
+    h.build(prog, 4u);
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const uint32_t x0 = h.gp_param(0u);
+    assert(is_kind(map, x0, TypeKind::PTR) && map.type_of(x0).ptr_depth == 1u);
+    assert(strncmp(map.type_of(x0).name, "uint32_t", 8u) == 0 && map.type_of(x0).name_len == 8u);
+    ++g_checks;
+  }
+  // 2. Negative: heterogeneous derefs (u32 at +0, u64 at +8) must remain unnamed void*
+  {
+    const uint32_t prog[] = {
+        0xB9400001u,  // ldr w1, [x0]
+        0xF9400402u,  // ldr x2, [x0, #8]
+        0x8B010040u,  // add x0, x2, x1
+        enc_ret(),
+    };
+    SsaHarness h;
+    h.build(prog, 4u);
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const uint32_t x0 = h.gp_param(0u);
+    assert(is_kind(map, x0, TypeKind::PTR) && map.type_of(x0).ptr_depth == 1u);
+    assert(map.type_of(x0).name_len == 0u);
+    ++g_checks;
+  }
+  // 3. Negative: unaligned 32-bit deref at +2 (ldur w1, [x0, #2]) must remain unnamed void*
+  {
+    const uint32_t prog[] = {
+        0xB8402000u,  // ldur w0, [x0, #2]
+        enc_ret(),
+    };
+    SsaHarness h;
+    h.build(prog, 2u);
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const uint32_t x0 = h.gp_param(0u);
+    assert(is_kind(map, x0, TypeKind::PTR) && map.type_of(x0).ptr_depth == 1u);
+    assert(map.type_of(x0).name_len == 0u);
+    ++g_checks;
+  }
+  // 4. Positive: signed OP_FLAG_SUB comparison (cmp w0, w1; b.lt) infers int32_t
+  {
+    const uint32_t prog[] = {
+        0x6B01001Fu,  // cmp w0, w1
+        0x5400006Bu,  // b.lt +12
+        0x52800020u,  // mov w0, #1
+        enc_ret(),
+        0x52800000u,  // mov w0, #0
+        enc_ret(),
+    };
+    SsaHarness h;
+    h.build(prog, 6u);
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const uint32_t x0 = h.gp_param(0u);
+    const uint32_t x1 = h.gp_param(1u);
+    assert(is_kind(map, x0, TypeKind::INT_N, 32u));
+    assert(is_kind(map, x1, TypeKind::INT_N, 32u));
+    ++g_checks;
+  }
+  // 5. Negative: 32-bit signed cmp on an operand also read at 64-bit must NOT narrow to int32_t
+  {
+    const uint32_t prog[] = {
+        0x6B01001Fu,  // cmp w0, w1
+        0x9A81B000u,  // csel x0, x0, x1, lt  (64-bit read of x0 and x1!)
+        enc_ret(),
+    };
+    SsaHarness h;
+    h.build(prog, 3u);
+    TypeEnv env;
+    env.reset();
+    IrTypeMap map{};
+    assert(propagate_ssa_types(h.fn, env, h.result, h.scratch, &map) == HEX_OK);
+    const uint32_t x0 = h.gp_param(0u);
+    assert(!is_kind(map, x0, TypeKind::INT_N, 32u));
+    ++g_checks;
+  }
+}
+
 void test_invalid_and_empty() {
   TypeEnv env;
   env.reset();
@@ -1813,6 +1911,7 @@ int main(void) {
   test_integer_fp_conversion_preserves_shared_carrier_width();
   test_right_shift_does_not_narrow_shared_address();
   test_neg_does_not_narrow_shared_fp_conversion_input();
+  test_pr2_uniform_pointees_and_cmp_signedness();
   test_invalid_and_empty();
   printf("test_ir_ssa_types_native: ALL PASS (%u checks)\n", g_checks);
   return 0;

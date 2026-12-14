@@ -118,13 +118,25 @@ static void test_pointers_and_arena_cloning() {
   CHECK(vp2.kind == CTYPE_VOID);
   CHECK(vp2.ptr_depth == 2u);
 
-  // Named pointer -> custom("int32_t") with ptr_depth == 1, cloned into arena
-  IrType i32p = IrType::ptr(1u, "int32_t", 7u);
-  const CType ci32p = ctype_from_ir_type(builder, i32p);
-  std::memset(i32p.name, 'X', sizeof(i32p.name));  // Mutate original to verify arena copy.
-  CHECK(ci32p.kind == CTYPE_CUSTOM);
+  // Primitive scalar named pointer -> canonical CType with exact width_bits (enables array indexing & deref elision)
+  const CType ci32p = ctype_from_ir_type(builder, IrType::ptr(1u, "int32_t", 7u));
+  CHECK(ci32p.kind == CTYPE_INT);
+  CHECK(ci32p.width_bits == 32u);
   CHECK(ci32p.ptr_depth == 1u);
-  CHECK(ci32p.custom_name == hex::StringView("int32_t", 7u));
+
+  const CType cu32p = ctype_from_ir_type(builder, IrType::ptr(1u, "uint32_t", 8u));
+  CHECK(cu32p.kind == CTYPE_UINT && cu32p.width_bits == 32u && cu32p.ptr_depth == 1u);
+
+  const CType cf64p = ctype_from_ir_type(builder, IrType::ptr(1u, "double", 6u));
+  CHECK(cf64p.kind == CTYPE_FLOAT && cf64p.width_bits == 64u && cf64p.ptr_depth == 1u);
+
+  // Non-primitive named pointer -> custom("CustomObj") with ptr_depth == 1, cloned into arena
+  IrType objp = IrType::ptr(1u, "CustomObj", 9u);
+  const CType cobjp = ctype_from_ir_type(builder, objp);
+  std::memset(objp.name, 'X', sizeof(objp.name));  // Mutate original to verify arena copy.
+  CHECK(cobjp.kind == CTYPE_CUSTOM);
+  CHECK(cobjp.ptr_depth == 1u);
+  CHECK(cobjp.custom_name == hex::StringView("CustomObj", 9u));
 
   // Multi-level named pointer + const
   const IrType sp3 = IrType::ptr(3u, "MyStruct", 8u, TIL_TYPE_UNKNOWN, 1u);

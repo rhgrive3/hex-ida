@@ -920,9 +920,9 @@ static void test_type_map_int32_ptr_decl() {
   CHECK(res.ok);
   CHECK(res.typed_value_count == 1u);
   CHECK(res.func_ast.param_count == 1u);
-  CHECK(res.func_ast.params[0].type.kind == CTYPE_CUSTOM);
+  CHECK(res.func_ast.params[0].type.kind == CTYPE_INT);
+  CHECK(res.func_ast.params[0].type.width_bits == 32u);
   CHECK(res.func_ast.params[0].type.ptr_depth == 1u);
-  CHECK(res.func_ast.params[0].type.custom_name == hex::StringView("int32_t", 7u));
   CHECK(std::strstr(res.printed.text, "int32_t*") != nullptr);
 }
 
@@ -3584,7 +3584,65 @@ static void test_negative_const_add_sub_and_shift_sext_readability() {
   }
 }
 
+
+// PR #10061 cubic review 4906154298: a user-renamed integer base takes the
+// early `user_named_exact` index path. A W-register index (here a signed
+// halfword load into W, typed int16_t) holds zero-extended bits in X, so the
+// subscript must go through uint32_t there as well; before the fix the early
+// return used `idx` unnormalized and C sign-extended it.
+static void test_user_named_base_w_index_zero_extends() {
+  MiniIrBuilder b;
+  BlockTerm terms[1];
+  uint64_t block_addrs[1] = {0x2000ULL};
+  std::memset(terms, 0, sizeof(terms));
+  terms[0].val = kNoVal;
+  terms[0].succ_true = -1;
+  terms[0].succ_false = -1;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 64u, 0x2000ULL);  // buf (integer)
+  const uint32_t p1 = b.param(reg_slot_gp(1u), 64u, 0x2000ULL);  // int16_t* source
+  const uint32_t h = b.add(OP_MEM_LOAD, 32u, p1, kNoVal, kNoVal, 0ULL, 0x2000ULL);  // ldrsh w2, [x1]
+  b.insts[h].mem_bytes = 2u;
+  b.insts[h].mem_flags = IR_MEM_SIGNED;
+  const uint32_t c3 = b.konst(3ULL, 64u, 0x2004ULL);
+  const uint32_t off = b.add(OP_SHL, 64u, h, c3, kNoVal, 0ULL, 0x2004ULL);
+  const uint32_t addr = b.add(OP_ADD, 64u, p0, off, kNoVal, 0ULL, 0x2004ULL);
+  const uint32_t ld = b.add(OP_MEM_LOAD, 64u, addr, kNoVal, kNoVal, 0ULL, 0x2004ULL);  // ldr x0, [x0, x2, lsl #3]
+  b.insts[ld].mem_bytes = 8u;
+  const uint32_t mix = b.add(OP_XOR, 64u, ld, p0, kNoVal, 0ULL, 0x2008ULL);  // integer use of buf
+  terms[0].op = TERM_RET;
+  terms[0].val = mix;
+  terms[0].pc = 0x200CULL;
+  uint32_t inst_count = b.count;
+
+  hex::decompiler::UserDecompileContext uctx{};
+  uctx.reset();
+  uctx.add_var_rename("a1", 2u, "buf", 3u);
+
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 128u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = block_addrs;
+  in.user_ctx = &uctx;
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x2000ULL;
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok && res.printed.ok && res.printed.text != nullptr);
+  CHECK(std::strstr(res.printed.text, "uint64_t buf") != nullptr);
+  // Review 4906652610: pin the whole subscript (the halfword load cast to
+  // uint32_t), not just any uint32_t index.
+  CHECK(std::strstr(res.printed.text, "v1 = *(int16_t*)a2;") != nullptr);
+  CHECK(std::strstr(res.printed.text, "((uint64_t*)buf)[(uint32_t)v1]") != nullptr);
+}
+
 int main() {
+  test_user_named_base_w_index_zero_extends();
   test_magic_division_provenance();
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);
