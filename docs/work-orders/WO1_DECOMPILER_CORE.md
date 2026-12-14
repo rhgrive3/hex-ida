@@ -153,7 +153,7 @@ WO-2 の統合列車でだけコミットします（R0 だけは WO-2 の統合
 
 - **G-GOLDEN**（`tools/validation/golden-rebaseline-gate.mjs`）: `tests/fixtures/decomp-golden/manifest.json` が変わった PR は、`tests/fixtures/decomp-golden/CHANGE.json`（変更前と変更後の指標、関数ごとの理由）が必須。全体のバイト数が 15% 以上減る、`clang` の通過数が減る、どれかの関数に宣言のない名前が増える、のどれかなら失敗。
 - **G-RECOMPILE**（`.github/workflows/decompiler-quality.yml`、ファイルの追加は WO-2 経由）: exact SHA でコーパスを測り、前回の main より、成功率・`clang` 通過率・宣言のない名前・空の本体・re-exec 一致率のどれかが悪くなったら失敗。結果を artifact に出し、run ID を台帳に書く。
-- JS の行数制限は 2026-12-07 に廃止。行数による実装制約は設けず、G-GOLDEN・G-RECOMPILE による品質評価を維持する。ただし G-RECOMPILE はネイティブ経路を測定し、G-GOLDEN は manifest の変更を検査するため、JS 出力の単独変更を直接検証した証拠にはならない。`js/decompiler/**` を変更する PR は変更した JS 経路を実行する既存の登録済み `pr-fast` / `pr-full` テストと、修正前に失敗し修正後に通る出力回帰テストを実行・登録すること（例: `node --test tests/decompiler/ida-expr.test.mjs tests/decompiler/ida-pointers.test.mjs tests/decompiler/ida-structure.test.mjs`）。対象の出力を比較し、exact HEAD のコマンド・結果を PR に記録する。既知失敗・スキップやネイティブのみの成功はこの証拠に代用しない。
+- JS の行数制限は 2026-12-07 に廃止。行数による実装制約は設けず、G-GOLDEN・G-RECOMPILE による品質評価を維持する。ただし G-RECOMPILE はネイティブ経路を測定し、G-GOLDEN は manifest の変更を検査するため、JS 出力の単独変更を直接検証した証拠にはならない。`js/decompiler/**` を変更する PR は変更した JS 経路を実行する既存の登録済み `pr-fast` / `pr-full` テストを実行すること。出力不具合の修正では修正前に失敗し修正後に通る出力回帰テストを実行・登録する。出力を維持するリファクタリング・性能改善では、同一の入力・設定で基準版と候補版の出力が一致することを比較テストで示し、そのテストを実行・登録すること（例: `node --test tests/decompiler/ida-expr.test.mjs tests/decompiler/ida-pointers.test.mjs tests/decompiler/ida-structure.test.mjs`）。対象の出力を比較し、exact HEAD のコマンド・結果を PR に記録する。既知失敗・スキップやネイティブのみの成功はこの証拠に代用しない。
 - `golden-snapshot --verify` と `tests/decompiler/ir-shadow-gate.test.mjs` を、WO-2 のテスト登録表 `tests/registry/wo1.json` に入れる。
 
 ### 4.5 Q 段の受け入れ

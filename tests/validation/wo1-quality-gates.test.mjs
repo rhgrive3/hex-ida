@@ -172,8 +172,17 @@ function assertQualityWiring(fastText, qualityText) {
   const commands = stepCommands(jobBody(qualityLines, 'g-recompile'));
   const measure = commands.filter(line => /^(?:"\$\{toolchain\[@\]\}" )?node tools\/decompiler\/quality\/measure\.mjs --corpus tools\/decompiler\/corpus\/corpus-v1\.json(?:\s|$)/.test(line));
   const validate = commands.filter(line => /^node tools\/decompiler\/quality\/validate-report\.mjs\s/.test(line));
-  assert.ok(measure.some(line => /--out "\$BASE_REPORT" --sha "\$BASE_SHA"/.test(line)), 'exact-base measurement missing');
-  assert.ok(measure.some(line => /--out "\$HEAD_REPORT" --sha "\$TARGET_SHA"/.test(line)), 'candidate measurement missing');
+  const baseMeasure = measure.find(line => /--out "\$BASE_REPORT" --sha "\$BASE_SHA"/.test(line));
+  assert.ok(baseMeasure, 'exact-base measurement missing');
+  assert.match(baseMeasure, /(?:^|\s)--native-bin "\$BASE_BIN"(?:\s|$)/, 'exact-base native binary missing');
+  const candidateMeasure = measure.find(line => /--out "\$HEAD_REPORT" --sha "\$TARGET_SHA"/.test(line));
+  assert.ok(candidateMeasure, 'candidate measurement missing');
+  assert.match(candidateMeasure, /(?:^|\s)"\$\{COMPARE_ARGS\[@\]\}"(?:\s|$)/, 'candidate comparison missing');
+  // Manual dispatch may have no baseline; PRs must compare or fail closed.
+  const compareStart = commands.indexOf('COMPARE_ARGS=()');
+  assert.notEqual(compareStart, -1, 'comparison setup missing');
+  const compareSetup = commands.slice(compareStart, commands.indexOf(candidateMeasure));
+  assert.match(compareSetup.join('\n'), /COMPARE_ARGS=\(\)\nif \[ "\$\{\{ steps\.baseline\.outputs\.has_baseline \}\}" = "true" \]; then\nCOMPARE_ARGS=\(--compare reports\/wo1-quality\/baseline\/decompiler-quality-report\.json\)\nelif \[ "\$EVENT_NAME" = "pull_request" \]; then\n(?:echo [^\n]*\n)?exit 1\nfi(?:\n|$)/, 'baseline comparison or PR missing-baseline fail-closed exit missing');
   assert.ok(validate.some(line => /^node tools\/decompiler\/quality\/validate-report\.mjs "\$BASE_REPORT" "\$BASE_SHA"(?:\s|$)/.test(line)), 'exact-base report validation missing');
   assert.ok(validate.some(line => /^node tools\/decompiler\/quality\/validate-report\.mjs "\$HEAD_REPORT" "\$TARGET_SHA"(?:\s|$)/.test(line)), 'candidate report validation missing');
 }
@@ -195,16 +204,27 @@ test('Decompiler policy: exact base and candidate evidence are independently req
   const fast = ['jobs:', '  fast: ', '    steps:',
     ...['golden-rebaseline-gate', 'assert-strength', 'test-registry-check', 'runtime-size-gate'].map(tool =>
       '      - run: node tools/validation/' + tool + '.mjs')].join('\n');
-  const baseMeasure = '          node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --out "$BASE_REPORT" --sha "$BASE_SHA"';
-  const headMeasure = '          node tools/decompiler/quality/measure.mjs ' + '\\' + '\n            --corpus tools/decompiler/corpus/corpus-v1.json ' + '\\' + '\n            --out "$HEAD_REPORT" --sha "$TARGET_SHA"';
+  const baseMeasure = '          node tools/decompiler/quality/measure.mjs --corpus tools/decompiler/corpus/corpus-v1.json --native-bin "$BASE_BIN" --out "$BASE_REPORT" --sha "$BASE_SHA"';
+  const headMeasure = '          node tools/decompiler/quality/measure.mjs ' + '\\' + '\n            --corpus tools/decompiler/corpus/corpus-v1.json ' + '\\' + '\n            --out "$HEAD_REPORT" --sha "$TARGET_SHA" "${COMPARE_ARGS[@]}"';
   const baseValidate = '          node tools/decompiler/quality/validate-report.mjs "$BASE_REPORT" "$BASE_SHA"';
   const headValidate = '          node tools/decompiler/quality/validate-report.mjs "$HEAD_REPORT" "$TARGET_SHA"';
   const quality = ['on:', '  pull_request:', 'jobs:', '  g-recompile:', '    steps:', '      - run: |',
-    baseMeasure, baseValidate, headMeasure, headValidate].join('\n');
+    baseMeasure, baseValidate,
+    '          COMPARE_ARGS=()',
+    '          if [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ]; then',
+    '            COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)',
+    '          elif [ "$EVENT_NAME" = "pull_request" ]; then',
+    '            exit 1',
+    '          fi',
+    headMeasure, headValidate].join('\n');
   assert.doesNotThrow(() => assertQualityWiring(fast, quality));
   for (const command of [baseMeasure, headMeasure, baseValidate, headValidate]) {
     assert.throws(() => assertQualityWiring(fast, quality.replace(command, '')), /missing/);
   }
+  assert.throws(() => assertQualityWiring(fast, quality.replace(' --native-bin "$BASE_BIN"', '')), /exact-base native binary missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace(' "${COMPARE_ARGS[@]}"', '')), /candidate comparison missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace('COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)', 'COMPARE_ARGS=()')), /baseline comparison.*missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace('            exit 1', '            :')), /fail-closed exit missing/);
   assert.throws(() => assertQualityWiring(fast.replace('      - run: node tools/validation/assert-strength.mjs', '      # - run: node tools/validation/assert-strength.mjs'), quality), /assert-strength/);
   assert.throws(() => assertQualityWiring(fast, quality.replace('  pull_request:', '  # pull_request:')), /pull_request/);
 });
