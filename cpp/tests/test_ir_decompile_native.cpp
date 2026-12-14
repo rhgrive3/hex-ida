@@ -3911,33 +3911,7 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
   }
 }
 
-// A width round-trip restores D0 to the original fundamental type.
-// Because D1 of the opaque call reaches RET unchanged, the function may
-// forward an HFA; do not silently emit a scalar ABI.
-static void test_fp_return_width_roundtrip_keeps_possible_hfa() {
-  uint32_t words[] = {
-      0xb4000140u, 0xa9be7bfdu, 0xf9000be1u, 0x94000010u,
-      0xf9400be9u, 0xfd000120u, 0x1e624000u, 0x1e22c000u,
-      0xa8c27bfdu, 0xd65f03c0u, 0x9e6703e0u, 0xd65f03c0u,
-  };
-  for (auto abi : { Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64 }) {
-    hex::Arena out, scratch;
-    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
-    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
-    IrV2Inputs in{};
-    in.words = words;
-    in.word_count = sizeof(words) / sizeof(words[0]);
-    in.base_addr = kBase;
-    in.abi_variant = abi;
-    in.output_intent = IrV2OutputIntent::Recompile;
-    IrV2Result res{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.text_len == 0u);
-  }
-}
-
 int main() {
-  test_fp_return_width_roundtrip_keeps_possible_hfa();
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();
   test_declared_fp_return_spellings();

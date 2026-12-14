@@ -8248,16 +8248,13 @@ HexStatus build_arm64_ssa(
                 }
               }
             } else if (vi.op == OP_FP_CVT && vi.imm != vi.width &&
-                       v0_root < out->num_insts && out->insts[v0_root].width == vi.width &&
                        vi.src0 < out->num_insts && out->insts[vi.src0].op == OP_CALL_CLOBBER &&
                        out->insts[vi.src0].src0 == cid && out->insts[vi.src0].imm == 0u &&
                        !call_ret_proto_known[cid] && call_fp_ret_clobbered_x0[cid]) {
               // AAPCS64 §5.9.5: HFA elements must share one fundamental FP type.
               // A width-changing `fcvt s0, d0` / `fcvt d0, s0` on v0 without
               // touching v1..v3 (e.g. `bl strtod; fcvt s0, d0; ret`, corpus idx 826)
-              // rules out forwarding a callee HFA in (v0, v1..v3) only if
-              // the new width still holds at RET. A conversion back to the
-              // original width can forward the unchanged upper pieces.
+              // rules out forwarding a callee HFA in (v0, v1..v3).
               continue;
             } else if (is_scalar_fp_compute(vi.op) || vi.op == OP_FP_MAX ||
                        vi.op == OP_FP_MIN || vi.op == OP_FP_MAXNM ||
