@@ -126,7 +126,8 @@ export function buildPatchInput(mode, text, addr, opts = {}) {
   if (mode === 'hex') {
     // Accept "1F 20 03 D5", "1F2003D5 C0035FD6", "0x1F,0x20,…": bytes in file order.
     const tokens = raw.trim().split(/[\s,]+/).filter(Boolean);
-    if (!tokens.length || tokens.some((tok) => !/^(?:0x)?[0-9a-f]+$/i.test(tok))) {
+    // #9993: every separated token must represent complete bytes, as in patch-file import.
+    if (!tokens.length || tokens.some((tok) => !/^(?:0x)?(?:[0-9a-f]{2})+$/i.test(tok))) {
       return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
     }
     const compact = tokens.map((tok) => tok.replace(/^0x/i, '')).join('');

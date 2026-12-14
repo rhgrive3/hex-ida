@@ -194,7 +194,8 @@ function candidateName(group, index, opts = {}) {
     let off = null;
     if (typeof rawOff === 'bigint') {
       off = rawOff;
-    } else if (typeof rawOff === 'number' && Number.isFinite(rawOff) && Number.isInteger(rawOff)) {
+    // #9993: unsafe numbers have already lost offset identity; use a conservative name.
+    } else if (typeof rawOff === 'number' && Number.isSafeInteger(rawOff)) {
       off = BigInt(rawOff);
     } else if (typeof rawOff === 'string' && /^-?(?:0x[0-9a-f]+|\d+)$/i.test(rawOff.trim())) {
       try { off = BigInt(rawOff.trim()); } catch { off = null; }

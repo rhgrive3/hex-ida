@@ -5,12 +5,13 @@
 const state = new WeakMap();
 
 function toBig(value) {
-  if (typeof value === 'bigint') return value;
-  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  // #9993: negative and non-address strings must not select graph instructions.
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
   if (typeof value === 'string') {
     const trimmed = value.trim();
-    if (!trimmed) return null;
-    try { return BigInt(trimmed); } catch { return null; }
+    if (!/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(trimmed)) return null;
+    return BigInt(trimmed);
   }
   return null;
 }

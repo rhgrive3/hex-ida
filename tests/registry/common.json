@@ -192,6 +192,11 @@
       "lane": "pr-full"
     },
     {
+      "path": "tests/audit-9993-input-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-9993-swiftinterface.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
