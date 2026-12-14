@@ -1415,3 +1415,40 @@ after(() => {
     `Expected zero UnhandledPromiseRejections, got ${unhandledRejections.length}: ${unhandledRejections.map((r) => String(r)).join('; ')}`,
   );
 });
+
+// #9993: global cancellation applies to active job instances even without epochs.
+it('scan worker globally cancels epochless jobs without poisoning reused IDs', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../js/scan-worker.js', import.meta.url), 'utf8');
+  async function exercise(source) {
+    const messages = [], jobs = [];
+    const self = { postMessage: message => messages.push(message) };
+    const root = { HexScanCore: { scanStage1Chunk: ({isCancelled}) => new Promise(resolve => {
+      jobs.push({ isCancelled, finish: () => resolve({cancelled:isCancelled()}) });
+    }) } };
+    const api = new Function('self','globalThis','importScripts',source+'\nreturn {handleTask, epoch:()=>currentEpoch, active:()=>activeJobsById.size};')(self,root,()=>{});
+    const old = api.handleTask({t:'scanStage1',id:5});
+    const old2 = api.handleTask({t:'scanStage1',id:5,epoch:0});
+    self.onmessage({data:{t:'cancel'}});
+    assert.equal(jobs[0].isCancelled(),true);
+    assert.equal(jobs[1].isCancelled(),true);
+    const fresh = api.handleTask({t:'scanStage1',id:5,epoch:1});
+    assert.equal(jobs[2].isCancelled(),false);
+    jobs[0].finish(); await old;
+    assert.equal(api.active(),1);
+    assert.equal(jobs[1].isCancelled(),true);
+    jobs[1].finish(); await old2;
+    jobs[2].finish(); await fresh;
+    assert.equal(api.active(),0);
+    assert.deepEqual(messages.map(m=>m.result.cancelled),[true,true,false]);
+    self.onmessage({data:{t:'cancel',epoch:Number.MAX_SAFE_INTEGER-1}});
+    assert.equal(api.epoch(),Number.MAX_SAFE_INTEGER);
+    const max = api.handleTask({t:'scanStage1',id:6,epoch:Number.MAX_SAFE_INTEGER});
+    self.onmessage({data:{t:'cancel'}});
+    assert.equal(jobs[3].isCancelled(),true);
+    assert.equal(api.epoch(),Number.MAX_SAFE_INTEGER);
+    jobs[3].finish(); await max;
+    assert.equal(api.active(),0);
+  }
+  await exercise(source);
+});

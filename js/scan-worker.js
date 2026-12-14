@@ -202,7 +202,12 @@ self.onmessage = function onScanWorkerMessage(event) {
         }
       }
     } else {
-      currentEpoch++;
+      // Global cancellation must also retire active jobs without an epoch.
+      // Mark job instances, not IDs, so a later job reusing an ID is unaffected.
+      for (const bucket of activeJobsById.values()) {
+        for (const entry of bucket) entry.cancelled = true;
+      }
+      if (currentEpoch < Number.MAX_SAFE_INTEGER) currentEpoch++;
       pruneCancelledRequestsBefore(currentEpoch);
     }
     notifyWasmCancellation();
