@@ -1,7 +1,7 @@
 {
-  "head": "507087966e91791eaa6f6ccba209de918dfbac45",
+  "head": "5ab753de9d68bb4285e05502ed49d3d2ddb0f51c",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "4a12f73d26c4a6b35f751f103f364fb2c897ec48",
+  "previousLedger": "8d4ce7531739993de419bca2c9cd069c7d90e2a3",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 357,
+    "unresolved": 356,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "candidate_only": 1,
@@ -48,6 +48,7 @@
     "contract_reconciled_round20": 3,
     "contract_reconciled_round15": 1,
     "bounded_execution_repaired_round22": 1,
+    "bounded_execution_repaired_round23": 1,
     "contract_reconciled_round16": 1,
     "bounded_execution_retained_round14": 1,
     "bounded_execution_retained_round16": 1
@@ -7192,7 +7193,7 @@
       "round3Selected": true,
       "round3Evidence": "Not fully resolved in round 3; previous status retained.",
       "round22PreviousStatus": "unresolved",
-      "note": "Restored batch-7 router contracts; see round22Evidence. Batch 8 reentrant history transaction semantics remain open.",
+      "note": "Batch 7 bounded history and stopped navigation retained; failed-pop guard corrected in round 23. The earlier callback-count test did not prove state consistency; use the round23 Chromium replay for rollback/retry.",
       "round22Evidence": {
         "head": "507087966e91791eaa6f6ccba209de918dfbac45",
         "testedBlob": "1b477d7b6cb6271fb2b2506442455de79fa60183",
@@ -7207,18 +7208,52 @@
           "execution": "Exact verify function executed in isolated V8; Node wrapper persisted, not independently executed."
         },
         "note": "All eleven outstanding historical edits examined. Optional parameters already preserved; restored stopped lifecycle flag, pop/hash marker and owned-key deduplication, and sorting only retained depth keys rather than iterating full history depth. Existing rollback and generation guards remain. Exact complete modified router with synthetic window/history: route decoding and optional own property, ordered bounded history at five depths including MAX_SAFE_INTEGER-10, stop/restart and blocked navigation, pop/hash success/failure and different key/path cases. 34 assertions passed. No actual browser integration or full CI; independent batch-8 nested navigation work remains open."
+      },
+      "round22HistoricalNote": "Restored batch-7 router contracts; see round22Evidence. Batch 8 reentrant history transaction semantics remain open.",
+      "round23Followup": {
+        "head": "5ab753de9d68bb4285e05502ed49d3d2ddb0f51c",
+        "testedBlob": "e4a27dd41bfb679b019df5e53f3e701998eaf102",
+        "replay": {
+          "commit": "5ab753de9d68bb4285e05502ed49d3d2ddb0f51c",
+          "path": "docs/audit/repro-pr-9993-round23.py",
+          "blob": "9a42b40bbcfbf92d5a4f87411661e58a52712dde",
+          "command": "python docs/audit/repro-pr-9993-round23.py",
+          "execution": "Round 23 previously reported 10 isolated Chromium scenarios and 208 assertions passing; this publication step independently retrieved the exact committed replay and source blobs, not a fresh Chromium rerun. Requires Python Playwright and Chromium. Manual exact-snapshot artifact, not canonical CI."
+        },
+        "comments": [
+          4917450267,
+          4917450286,
+          4917450308
+        ],
+        "note": "Failed native pop restores logical depth/stack and returns to prior native history entry; paired hash suppressed during recovery, with fallback. Manual round22 replay documented as snapshot evidence; round23 replay supersedes failed-pop assertion. Prior round reported Chromium route/URL/state/depth and retry checks."
       }
     },
     {
       "batch": 8,
       "path": "js/ui/router.js",
-      "blob": "4cf8def8609ddd8ac0b44e69e2f4c373d2be2420",
+      "blob": "e4a27dd41bfb679b019df5e53f3e701998eaf102",
       "priorStatus": "review",
       "unresolvedEdits": 10,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round23",
       "round3Id": "n49",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round23PreviousStatus": "unresolved",
+      "note": "Restored batch-8 nested-navigation transaction and restore guards; see round23Evidence.",
+      "round23Evidence": {
+        "head": "5ab753de9d68bb4285e05502ed49d3d2ddb0f51c",
+        "testedBlob": "e4a27dd41bfb679b019df5e53f3e701998eaf102",
+        "originalPatchLedger": "5ff62c2e946bbf043b479897e15d7c377a90ab63",
+        "assertions": 208,
+        "replay": {
+          "commit": "5ab753de9d68bb4285e05502ed49d3d2ddb0f51c",
+          "path": "docs/audit/repro-pr-9993-round23.py",
+          "blob": "9a42b40bbcfbf92d5a4f87411661e58a52712dde",
+          "command": "python docs/audit/repro-pr-9993-round23.py",
+          "execution": "Round 23 previously reported 10 isolated Chromium scenarios and 208 assertions passing; this publication step independently retrieved the exact committed replay and source blobs, not a fresh Chromium rerun. Requires Python Playwright and Chromium. Manual exact-snapshot artifact, not canonical CI."
+        },
+        "note": "Ten historical changed/unanchored edits compared. Outer capture only; nested transaction shares committed base depth/maxDepth/stack, publishes only final successful destination, cleans navigation frames in finally. Owned hash depth synchronized, mismatched capture and pending restore protected. Prior round isolated Chromium replay reports eight nested cases, one owned hash/restore case, one failed pop rollback/retry case. Exact source and replay blobs re-fetched for publication. Full application browser integration and canonical CI not established."
+      }
     },
     {
       "batch": 9,
@@ -8148,5 +8183,22 @@
       "execution": "Exact verify function executed in isolated V8; Node wrapper persisted, not independently executed."
     },
     "scope": "Production router repaired and tested in synthetic browser host; batch 8 remains open. No canonical CI."
+  },
+  "round23": {
+    "head": "5ab753de9d68bb4285e05502ed49d3d2ddb0f51c",
+    "previousLedger": "8d4ce7531739993de419bca2c9cd069c7d90e2a3",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 428,
+    "provisional": 3,
+    "assertions": 208,
+    "replay": {
+      "commit": "5ab753de9d68bb4285e05502ed49d3d2ddb0f51c",
+      "path": "docs/audit/repro-pr-9993-round23.py",
+      "blob": "9a42b40bbcfbf92d5a4f87411661e58a52712dde",
+      "command": "python docs/audit/repro-pr-9993-round23.py",
+      "execution": "Round 23 previously reported 10 isolated Chromium scenarios and 208 assertions passing; this publication step independently retrieved the exact committed replay and source blobs, not a fresh Chromium rerun. Requires Python Playwright and Chromium. Manual exact-snapshot artifact, not canonical CI."
+    },
+    "scope": "Previously executed isolated Chromium replay, published now; full app integration/canonical CI not verified."
   }
 }
