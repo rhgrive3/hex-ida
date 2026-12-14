@@ -1,7 +1,7 @@
 {
-  "head": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
+  "head": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "855b55e62992e8d07c82f5c9b28a8fe048c5977e",
+  "previousLedger": "6b1ce8aaf5e49e78f78724e9375186b935d29c99",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 353,
+    "unresolved": 352,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "candidate_only": 1,
@@ -29,6 +29,7 @@
     "static_retained_round2": 58,
     "reviewed_unresolved_round2": 71,
     "bounded_execution_retained_round19": 1,
+    "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
     "bounded_execution_retained_round25": 2,
     "bounded_execution_retained_round9": 4,
@@ -102,9 +103,9 @@
       "selected": 62,
       "static": 22,
       "fixed": 2,
-      "retained": 14,
+      "retained": 15,
       "provisional": 1,
-      "reviewedOpen": 37,
+      "reviewedOpen": 36,
       "notSelectedOpen": 98
     },
     "9": {
@@ -2406,10 +2407,27 @@
       "blob": "242196c5fd0a297be7afcaf765750680696c6e53",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round27",
       "round3Id": "n12",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round27PreviousStatus": "unresolved",
+      "note": "Batch 8 chunk range/copy and optional hot-cache eviction guards retained.",
+      "round27Evidence": {
+        "head": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
+        "testedBlob": "242196c5fd0a297be7afcaf765750680696c6e53",
+        "originalPatchLedger": "027768ad36e8a86e8a8951e526c703228892997e",
+        "originalPatchLedgerPath": "docs/audit/original-patch-ledgers/group-07.json",
+        "assertions": 108,
+        "replay": {
+          "commit": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
+          "path": "docs/audit/repro-pr-9993-round27.mjs",
+          "blob": "29c25f824769341ee19e77c384a49cb94e089b43",
+          "command": "node docs/audit/repro-pr-9993-round27.mjs",
+          "execution": "Exact hydration and best-effort eviction blocks executed in isolated V8; codec, descriptors and storage synthetic."
+        },
+        "note": "All three historical outstanding changes reconciled. Exact range canonicalization, hydration loop, cancellation and optional cleanup block: 16 scenarios for each of array and typed-array, including valid, empty, negative/fractional/string, reversed/overlap/gap/overshoot, zero length, missing tail/id/data, short payload, before/during abort; six delete/evict availability/failure combinations. Later contiguous nonempty range checks intentionally strengthen historical bounds. Codec/descriptor identity and full orchestration not independently tested."
+      }
     },
     {
       "batch": 5,
@@ -2459,6 +2477,16 @@
           "execution": "Exact verify function executed in isolated V8 with injected UTF-8 encoder for ASCII storage fixtures; native Node TextEncoder wrapper persisted, not independently executed in Node CLI. Manual exact-snapshot audit replay, not canonical CI."
         },
         "note": "Complete historical base/source line diff examined: Set/Map conversion, four timestamp paths, history truncation/index rebasing, oversize preflight, recents retry/eviction. Earlier V8 fixture lacked TextEncoder and Buffer; byteLengthUtf8 threw inside _measureLsUsage's catch, producing zero measured bytes and no evictable entries. Reproduced actual trace, then supplied UTF-8 encoder and asserted measured entries/bytes before testing. 152 checks passed; no production change justified for this mismatch. Bounded synthetic storage; real storage quota behavior, malformed history index after filtering, independent batch 8, canonical CI remain outside scope."
+      },
+      "round27NodeFollowup": {
+        "commit": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
+        "path": "docs/audit/repro-pr-9993-round27-node-quota.mjs",
+        "blob": "4ae4e9529db2d5c44157adba41993f77a2da4618",
+        "productionBlob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
+        "extractedBlob": "9258b9d0c8e1a12e18199b9f1a493c10b394c423",
+        "extractedBytes": 8323,
+        "assertions": 17,
+        "execution": "Independent Node v22.16.0 CLI executed verified exact extracted methods and quota check function with native TextEncoder and Map storage. Published wrapper reconstructs same extraction from full source; full pinned wrapper not independently run. Chromium launch succeeded but navigation to isolated test origin blocked (ERR_BLOCKED_BY_ADMINISTRATOR); no actual browser storage test passed."
       }
     },
     {
@@ -2504,6 +2532,16 @@
         "assertions": 64,
         "sharedGroup": "delta-session-round26",
         "note": "Full section 7 now executed (54 assertions), cycle comparison uses strict deep equality (10). Previous round25 scope was only the initial two C1 scenarios, not full section 7; corrected here. Original patch ledger attached as exact blob at immutable path."
+      },
+      "round27NodeFollowup": {
+        "commit": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
+        "path": "docs/audit/repro-pr-9993-round27-node-quota.mjs",
+        "blob": "4ae4e9529db2d5c44157adba41993f77a2da4618",
+        "productionBlob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
+        "extractedBlob": "9258b9d0c8e1a12e18199b9f1a493c10b394c423",
+        "extractedBytes": 8323,
+        "assertions": 17,
+        "execution": "Independent Node v22.16.0 CLI executed verified exact extracted methods and quota check function with native TextEncoder and Map storage. Published wrapper reconstructs same extraction from full source; full pinned wrapper not independently run. Chromium launch succeeded but navigation to isolated test origin blocked (ERR_BLOCKED_BY_ADMINISTRATOR); no actual browser storage test passed."
       }
     },
     {
@@ -7902,6 +7940,16 @@
         "assertions": 64,
         "sharedGroup": "delta-session-round26",
         "note": "Full section 7 now executed (54 assertions), cycle comparison uses strict deep equality (10). Previous round25 scope was only the initial two C1 scenarios, not full section 7; corrected here. Original patch ledger attached as exact blob at immutable path."
+      },
+      "round27NodeFollowup": {
+        "commit": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
+        "path": "docs/audit/repro-pr-9993-round27-node-quota.mjs",
+        "blob": "4ae4e9529db2d5c44157adba41993f77a2da4618",
+        "productionBlob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
+        "extractedBlob": "9258b9d0c8e1a12e18199b9f1a493c10b394c423",
+        "extractedBytes": 8323,
+        "assertions": 17,
+        "execution": "Independent Node v22.16.0 CLI executed verified exact extracted methods and quota check function with native TextEncoder and Map storage. Published wrapper reconstructs same extraction from full source; full pinned wrapper not independently run. Chromium launch succeeded but navigation to isolated test origin blocked (ERR_BLOCKED_BY_ADMINISTRATOR); no actual browser storage test passed."
       }
     },
     {
@@ -8429,5 +8477,34 @@
       "execution": "Exact full section 7, strict recursive own-key equality cycle checks, and actual memory+WAL classes executed in isolated V8 with injected UTF-8 codecs. Node CLI wrapper not independently executed."
     },
     "scope": "Three review issues corrected. Exact provenance attached. V8 execution only; independent Node CLI and real browser quota not executed in this round."
+  },
+  "round27": {
+    "head": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
+    "previousLedger": "6b1ce8aaf5e49e78f78724e9375186b935d29c99",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 423,
+    "provisional": 3,
+    "assertions": 108,
+    "replayedAssertions": 17,
+    "totalExecutedAssertions": 125,
+    "replay": {
+      "commit": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
+      "path": "docs/audit/repro-pr-9993-round27.mjs",
+      "blob": "29c25f824769341ee19e77c384a49cb94e089b43",
+      "command": "node docs/audit/repro-pr-9993-round27.mjs",
+      "execution": "Exact hydration and best-effort eviction blocks executed in isolated V8; codec, descriptors and storage synthetic."
+    },
+    "node": {
+      "commit": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
+      "path": "docs/audit/repro-pr-9993-round27-node-quota.mjs",
+      "blob": "4ae4e9529db2d5c44157adba41993f77a2da4618",
+      "productionBlob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
+      "extractedBlob": "9258b9d0c8e1a12e18199b9f1a493c10b394c423",
+      "extractedBytes": 8323,
+      "assertions": 17,
+      "execution": "Independent Node v22.16.0 CLI executed verified exact extracted methods and quota check function with native TextEncoder and Map storage. Published wrapper reconstructs same extraction from full source; full pinned wrapper not independently run. Chromium launch succeeded but navigation to isolated test origin blocked (ERR_BLOCKED_BY_ADMINISTRATOR); no actual browser storage test passed."
+    },
+    "scope": "New chunk hydration row verified; independent Node extracted quota code passed; real browser storage blocked. No formal CI pass."
   }
 }
