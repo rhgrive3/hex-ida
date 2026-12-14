@@ -1,7 +1,7 @@
 {
-  "head": "ecbce2e10b25797d53be1cb4c9a87c08ad414a9c",
+  "head": "b1cabb185fe3160202d2a6b83bcf7eda65e4da88",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "05818db335983c1d63031560423c1efb5fcf5386",
+  "previousLedger": "9966ea793144e2ecfa56e86dd2ca7b1b2898eac1",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,12 +17,13 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 377,
+    "unresolved": 374,
     "static_intent_retained": 20,
     "candidate_only": 1,
     "limited_execution_retained": 5,
     "limited_default_retained": 1,
     "partial_candidate_repair": 1,
+    "bounded_execution_retained_round7": 3,
     "static_retained_round2": 58,
     "reviewed_unresolved_round2": 80,
     "candidate_fixed_round3": 8,
@@ -1854,7 +1855,12 @@
       "blob": "87247cbda4823ed06fa3c965ddbf0f684f5af87e",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round7",
+      "round7Evidence": {
+        "source": "21e5f15452fd3ad19cde3be80806bb9477a22399",
+        "assertions": 130,
+        "method": "Direct original/current production selector parsing and index/resolution comparisons: 108 family/prefix/suffix/selector combinations, eight additional symbol cases, 14 malformed-entry checks. All match. Newer recognized Mach-O stub prefix handling and address/hook validation retained."
+      }
     },
     {
       "batch": 4,
@@ -1894,7 +1900,11 @@
       "blob": "ccdf5805da16e6bca593bc73273d04ed4460751c",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "unresolved",
+      "round7Evidence": {
+        "status": "still unresolved",
+        "method": "Original returns null for out-of-range shifted rebase addresses; current throws RangeError. Null-target and lookup guard retained, but caller contract must be checked before disposition."
+      }
     },
     {
       "batch": 8,
@@ -4222,7 +4232,12 @@
       "blob": "a26695c84cef7fe53a5b999b1881f9af35de467f",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round7",
+      "round7Evidence": {
+        "source": "830a9b1eed9d6ea9bbc64f5861cd5360c46db8e3",
+        "assertions": 36,
+        "method": "Direct original/current production merge comparison of six legacy by six normalized input shapes, including absent, malformed, DataView and typed address arrays. All 36 projected address/kind/flag/name/count/truth results identical. Newer normalized metadata preference is not asserted equivalent for arbitrary metadata; original invalid-address-sequence/empty fallback/conditional ingestion intent retained."
+      }
     },
     {
       "batch": 4,
@@ -4481,6 +4496,10 @@
         "source": "fd19f1f252e89ef9e76f9ce6ab47b7530aeb25e1",
         "current": "462d48960a0a5ff5ea8ee1fbdb0274f78b6c5049",
         "note": "Restored original requirement scanComplete === true. Previous implementation incorrectly certified missing flag. Updated regression fails before, passes 17 assertions after in isolated execution of actual function. Commit ecbce2e10b25797d53be1cb4c9a87c08ad414a9c; canonical CI pending; row remains open."
+      },
+      "round7Evidence": {
+        "status": "still unresolved",
+        "method": "Prior HEAD registry pr-full and fast passed but registry pr-fast shards and toolchain smoke were cancelled after newer push. Keep open pending canonical verification."
       }
     },
     {
@@ -6124,10 +6143,15 @@
       "blob": "912e4474cd46638fde17d0c2a1f392c5169c6e8f",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round7",
       "round3Id": "n24",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round7Evidence": {
+        "source": "e231b34fb06906c562fda10349136571b9ea249a",
+        "assertions": 105,
+        "method": "Direct original/current production getCanonicalCounts comparison: 15 callgraph count values crossed with seven array/typed-array/DataView/null/array-like shapes. All functions projections identical; null/boolean/blank counts and indexed fallback semantics retained. Independent BigInt byte-size behavior not part of this original patch."
+      }
     },
     {
       "batch": 4,
@@ -7241,7 +7265,11 @@
       "blob": "11543e19c7706f30d49cf435d001fe8d778f2687",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "unresolved",
+      "round7Evidence": {
+        "status": "still unresolved",
+        "method": "Original/current differential check returned 864 equal and 48 unequal assertions. Reproduce discrepancy against canonical runtime and inspect exact input/sequence; do not mark resolved."
+      }
     },
     {
       "batch": 7,
@@ -7554,5 +7582,13 @@
     "remaining": 457,
     "scope": "bounded checks, not full runtime or full CI",
     "previousLedger": "05818db335983c1d63031560423c1efb5fcf5386"
+  },
+  "round7": {
+    "head": "b1cabb185fe3160202d2a6b83bcf7eda65e4da88",
+    "resolved": 3,
+    "assertions": 271,
+    "remaining": 454,
+    "previousLedger": "9966ea793144e2ecfa56e86dd2ca7b1b2898eac1",
+    "scope": "bounded production JS checks, not full integration"
   }
 }
