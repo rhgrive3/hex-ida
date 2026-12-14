@@ -567,10 +567,17 @@ test('#9993: failed string continuation retains investigation results and report
         await new Promise(resolve => setTimeout(resolve,20));
         const btn = body.querySelectorAll('button').find(b => b.textContent === 'Continue scanning');
         assert.ok(btn);
+        const notice = body.querySelectorAll('.ui-status-notice').find(n=>n.contains(btn));
+        assert.ok(notice);
+        const noticeChildren = [...notice.children];
         btn.click();
         await new Promise(resolve => setTimeout(resolve,20));
         assert.equal(calls,1);
         assert.equal(sheet.root.isConnected,true);
+        assert.ok(body.querySelectorAll('.ui-status-notice').includes(notice));
+        assert.ok(notice.contains(btn));
+        assert.equal(notice.children.length,noticeChildren.length);
+        assert.ok(noticeChildren.every((node,i)=>notice.children[i]===node));
         assert.ok(body.querySelectorAll('.toast').some(n=>n.textContent==='Continuing the string scan failed.'));
       } finally {
         sheet.destroy();

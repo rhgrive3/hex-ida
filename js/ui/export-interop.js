@@ -509,8 +509,9 @@ export function validateInteropJson(input, options = {}) {
   } else if (data && typeof data === 'object') {
     let serialized;
     try {
-      // #9993 batch 9: object-form VAs may be BigInt; measure their wire representation.
-      serialized = JSON.stringify(data, (_key, value) => typeof value === 'bigint' ? `0x${value.toString(16)}` : value);
+      // Keep the T7-09 JSON-object contract: raw BigInt is not serializable.
+      // Exact VAs must use canonical hexadecimal strings at this boundary.
+      serialized = JSON.stringify(data);
     } catch (err) {
       return { valid: false, errors: [`Unserializable payload: ${err.message}`], data: null };
     }
