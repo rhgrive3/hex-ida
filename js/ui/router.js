@@ -121,13 +121,15 @@ const MAX_STACK_ENTRIES = 40;
 export class ProductRouter {
   constructor(routes, { defaultPath = '/investigate', onRoute, onState, onError } = {}) {
     this.routes = routes; this.defaultPath = normalize(defaultPath); this.onRoute = onRoute || (() => null); this.onState = onState || (() => {}); this.onError = onError || (() => {});
-    this.current = null; this.view = null; this.serial = 0; this.started = false; this.renderGeneration = 0; this.depth = 0; this.maxDepth = 0;
+    this.current = null; this.view = null; this.serial = 0; this.started = false; this._stopped = false; this.renderGeneration = 0; this.depth = 0; this.maxDepth = 0;
     this.routeController = null;
     this._stack = new Map();
     this._pendingPath = null;
     this._pendingRestore = false;
     this._pendingHistoryDelta = 0;
     this._commitGeneration = 0;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
     const syncExternalHash = (path) => {
       if (!this.current || this.current.fullPath === path) {
         this._pendingHistoryDelta = 0;
@@ -172,11 +174,17 @@ export class ProductRouter {
       } else {
         syncExternalHash(path);
       }
+      this._lastPopPath = path;
+      this._lastPopKey = history.state?.key ?? null;
       this._render(path, { historyNavigation: true });
     };
     this.onHash = () => {
       const path = this.locationPath();
-      if (sameCanonicalPath(this.current?.fullPath, path)) return;
+      const duplicatePop = this._lastPopPath === path && ownedState(history.state)
+        && (this._lastPopKey == null || history.state.key === this._lastPopKey);
+      this._lastPopPath = null;
+      this._lastPopKey = null;
+      if (duplicatePop || sameCanonicalPath(this.current?.fullPath, path)) return;
       const prevDepth = this.depth;
       const prevMaxDepth = this.maxDepth;
       const prevStack = new Map(this._stack);
@@ -236,24 +244,30 @@ export class ProductRouter {
   }
 
   historyEntries() {
-    const back = [];
-    for (let d = this.depth - 1; d >= 0; d--) {
-      const entry = this._stack.get(d);
-      if (!entry) continue;
-      back.push({ delta: d - this.depth, path: entry.path, label: entry.label || entry.path });
+    // The retained stack is bounded; browser depth need not be.
+    const backDepths = [];
+    const forwardDepths = [];
+    for (const d of this._stack.keys()) {
+      if (d >= 0 && d < this.depth) backDepths.push(d);
+      else if (d > this.depth && d <= this.maxDepth) forwardDepths.push(d);
     }
-    const forward = [];
-    for (let d = this.depth + 1; d <= this.maxDepth; d++) {
+    backDepths.sort((a, b) => b - a);
+    forwardDepths.sort((a, b) => a - b);
+    const entryAt = d => {
       const entry = this._stack.get(d);
-      if (!entry) continue;
-      forward.push({ delta: d - this.depth, path: entry.path, label: entry.label || entry.path });
-    }
+      return { delta: d - this.depth, path: entry.path, label: entry.label || entry.path };
+    };
+    const back = backDepths.map(entryAt);
+    const forward = forwardDepths.map(entryAt);
     return { back, forward };
   }
 
   start() {
     if (this.started) return;
     this.started = true;
+    this._stopped = false;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
     window.addEventListener('popstate', this.onPop);
     window.addEventListener('hashchange', this.onHash);
     const path = this.locationPath();
@@ -271,7 +285,9 @@ export class ProductRouter {
     this.routeController?.abort('router-stopped');
     this.routeController = null;
     this._pendingRestore = false;
-    this.disposeView(); this.started = false; this.renderGeneration++;
+    this.disposeView(); this.started = false; this._stopped = true; this.renderGeneration++;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
   }
 
   capture() {
@@ -284,6 +300,9 @@ export class ProductRouter {
   }
 
   navigate(rawPath, { replace = false, forcePush = false } = {}) {
+    if (this._stopped) return false;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
     const requestedPath = normalize(rawPath);
     const path = matchRoute(this.routes, requestedPath) ? requestedPath : this.defaultPath;
     if (!forcePush && this.current && this.current.fullPath === path) return false;
