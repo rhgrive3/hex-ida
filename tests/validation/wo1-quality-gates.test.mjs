@@ -143,23 +143,27 @@ function workflowTriggers(lines) {
 // Extract commands only from step run bodies, including inline run and
 // shell line continuations. This intentionally checks the repository's block
 // YAML workflow shape; unsupported layouts must fail closed rather than match prose.
-function stepCommands(body) {
+function runStepCommands(body) {
   const lines = body.split('\n');
-  const commands = [];
+  const steps = [];
   for (let i = 0; i < lines.length; i++) {
     const m = /^( {6}- | {8})run:\s*(.*)$/.exec(lines[i]);
     if (!m) continue;
     if (!/^\|[-+]?$/.test(m[2])) {
-      if (m[2]) commands.push(m[2].trim());
+      if (m[2]) steps.push([m[2].trim()]);
       continue;
     }
     const block = [];
     while (i + 1 < lines.length && (!lines[i + 1].trim() || /^ {10}\S/.test(lines[i + 1]) || /^ {11,}\S/.test(lines[i + 1]))) {
       block.push(lines[++i]);
     }
-    commands.push(...block.join('\n').replace(/[ \t]*\\\r?\n[ \t]*/g, ' ').split('\n').map(line => line.trim()).filter(Boolean));
+    steps.push(block.join('\n').replace(/[ \t]*\\\r?\n[ \t]*/g, ' ').split('\n').map(line => line.trim()).filter(Boolean));
   }
-  return commands;
+  return steps;
+}
+
+function stepCommands(body) {
+  return runStepCommands(body).flat();
 }
 
 function assertQualityWiring(fastText, qualityText) {
@@ -169,7 +173,8 @@ function assertQualityWiring(fastText, qualityText) {
   }
   const qualityLines = yamlCodeLines(qualityText);
   assert.ok(workflowTriggers(qualityLines).includes('pull_request'), 'G-RECOMPILE must run on pull_request');
-  const commands = stepCommands(jobBody(qualityLines, 'g-recompile'));
+  const steps = runStepCommands(jobBody(qualityLines, 'g-recompile'));
+  const commands = steps.flat();
   const measure = commands.filter(line => /^(?:"\$\{toolchain\[@\]\}" )?node tools\/decompiler\/quality\/measure\.mjs --corpus tools\/decompiler\/corpus\/corpus-v1\.json(?:\s|$)/.test(line));
   const validate = commands.filter(line => /^node tools\/decompiler\/quality\/validate-report\.mjs\s/.test(line));
   const baseMeasure = measure.find(line => /--out "\$BASE_REPORT" --sha "\$BASE_SHA"/.test(line));
@@ -178,11 +183,15 @@ function assertQualityWiring(fastText, qualityText) {
   const candidateMeasure = measure.find(line => /--out "\$HEAD_REPORT" --sha "\$TARGET_SHA"/.test(line));
   assert.ok(candidateMeasure, 'candidate measurement missing');
   assert.match(candidateMeasure, /(?:^|\s)"\$\{COMPARE_ARGS\[@\]\}"(?:\s|$)/, 'candidate comparison missing');
-  // Manual dispatch may have no baseline; PRs must compare or fail closed.
-  const compareStart = commands.indexOf('COMPARE_ARGS=()');
-  assert.notEqual(compareStart, -1, 'comparison setup missing');
-  const compareSetup = commands.slice(compareStart, commands.indexOf(candidateMeasure));
-  assert.match(compareSetup.join('\n'), /COMPARE_ARGS=\(\)\nif \[ "\$\{\{ steps\.baseline\.outputs\.has_baseline \}\}" = "true" \]; then\nCOMPARE_ARGS=\(--compare reports\/wo1-quality\/baseline\/decompiler-quality-report\.json\)\nelif \[ "\$EVENT_NAME" = "pull_request" \]; then\n(?:echo [^\n]*\n)?exit 1\nfi(?:\n|$)/, 'baseline comparison or PR missing-baseline fail-closed exit missing');
+  // A shell array is local to one run step. Require exactly the checked
+  // branch immediately before measurement (allow only the error-mode change).
+  // This rejects separate steps and any intervening reassignment or command.
+  const candidateStep = steps.find(step => step.includes(candidateMeasure));
+  const beforeMeasure = candidateStep.slice(0, candidateStep.indexOf(candidateMeasure));
+  const compareStart = beforeMeasure.lastIndexOf('COMPARE_ARGS=()');
+  assert.notEqual(compareStart, -1, 'same-step comparison setup missing');
+  const compareSetup = beforeMeasure.slice(compareStart);
+  assert.match(compareSetup.join('\n'), /^COMPARE_ARGS=\(\)\nif \[ "\$\{\{ steps\.baseline\.outputs\.has_baseline \}\}" = "true" \]; then\nCOMPARE_ARGS=\(--compare reports\/wo1-quality\/baseline\/decompiler-quality-report\.json\)\nelif \[ "\$EVENT_NAME" = "pull_request" \]; then\n(?:echo [^\n]*\n)?exit 1\nfi(?:\nset \+e)?$/, 'baseline comparison or PR missing-baseline fail-closed exit missing');
   assert.ok(validate.some(line => /^node tools\/decompiler\/quality\/validate-report\.mjs "\$BASE_REPORT" "\$BASE_SHA"(?:\s|$)/.test(line)), 'exact-base report validation missing');
   assert.ok(validate.some(line => /^node tools\/decompiler\/quality\/validate-report\.mjs "\$HEAD_REPORT" "\$TARGET_SHA"(?:\s|$)/.test(line)), 'candidate report validation missing');
 }
@@ -209,13 +218,14 @@ test('Decompiler policy: exact base and candidate evidence are independently req
   const baseValidate = '          node tools/decompiler/quality/validate-report.mjs "$BASE_REPORT" "$BASE_SHA"';
   const headValidate = '          node tools/decompiler/quality/validate-report.mjs "$HEAD_REPORT" "$TARGET_SHA"';
   const quality = ['on:', '  pull_request:', 'jobs:', '  g-recompile:', '    steps:', '      - run: |',
-    baseMeasure, baseValidate,
+    baseMeasure, baseValidate, '      - run: |',
     '          COMPARE_ARGS=()',
     '          if [ "${{ steps.baseline.outputs.has_baseline }}" = "true" ]; then',
     '            COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)',
     '          elif [ "$EVENT_NAME" = "pull_request" ]; then',
     '            exit 1',
     '          fi',
+    '          set +e',
     headMeasure, headValidate].join('\n');
   assert.doesNotThrow(() => assertQualityWiring(fast, quality));
   for (const command of [baseMeasure, headMeasure, baseValidate, headValidate]) {
@@ -225,6 +235,9 @@ test('Decompiler policy: exact base and candidate evidence are independently req
   assert.throws(() => assertQualityWiring(fast, quality.replace(' "${COMPARE_ARGS[@]}"', '')), /candidate comparison missing/);
   assert.throws(() => assertQualityWiring(fast, quality.replace('COMPARE_ARGS=(--compare reports/wo1-quality/baseline/decompiler-quality-report.json)', 'COMPARE_ARGS=()')), /baseline comparison.*missing/);
   assert.throws(() => assertQualityWiring(fast, quality.replace('            exit 1', '            :')), /fail-closed exit missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace(headMeasure, '      - run: |\n' + headMeasure)), /same-step comparison setup missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace(headMeasure, '          COMPARE_ARGS=()\n' + headMeasure)), /baseline comparison.*missing/);
+  assert.throws(() => assertQualityWiring(fast, quality.replace(headMeasure, '          unset COMPARE_ARGS\n' + headMeasure)), /baseline comparison.*missing/);
   assert.throws(() => assertQualityWiring(fast.replace('      - run: node tools/validation/assert-strength.mjs', '      # - run: node tools/validation/assert-strength.mjs'), quality), /assert-strength/);
   assert.throws(() => assertQualityWiring(fast, quality.replace('  pull_request:', '  # pull_request:')), /pull_request/);
 });
