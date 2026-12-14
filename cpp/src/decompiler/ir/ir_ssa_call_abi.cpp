@@ -276,7 +276,7 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
       // pass the exact same full Memory SSA epilogue-restore proof in ir_ssa.cpp
       // and establish the returning frame-record upper bound for outgoing stack args.
       if (((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u ||
-           (ins.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) != 0u) &&
+           (ins.call_arg_flags & (IR_MEM_PROLOGUE_CALLEE_SAVE | IR_MEM_PRE_ESCAPE_SAVE)) != 0u) &&
           out->sp_table.is_derived(ins.src0)) {
         ++frame_store_cnt;
       }
@@ -304,7 +304,7 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
       if (((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u ||
-           (ins.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) != 0u) &&
+           (ins.call_arg_flags & (IR_MEM_PROLOGUE_CALLEE_SAVE | IR_MEM_PRE_ESCAPE_SAVE)) != 0u) &&
           out->sp_table.is_derived(ins.src0)) {
         out->frame_record_stores[out->num_frame_record_stores++] = i;
       }
@@ -862,6 +862,8 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       if (scratch.work) ++scratch.work->frame_record_candidates;
       const uint32_t fid = scratch.frame_record_stores[fi];
       const IrInst& fv = fn.insts[fid];
+      if ((fv.call_arg_flags & IR_MEM_PRE_ESCAPE_SAVE) &&
+          !(call.call_arg_flags & IR_CALL_BEFORE_DYNAMIC_ESCAPE)) continue;
       int64_t foff = 0LL, fend = 0LL;
       if (!scratch.sp_table.relative_offset(fn.insts, fv.src0, snap->sp, &foff) ||
           __builtin_add_overflow(foff, static_cast<int64_t>(fv.mem_bytes), &fend)) {

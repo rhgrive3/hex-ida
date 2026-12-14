@@ -2695,6 +2695,36 @@ static void test_entry_sp_narrowing_offsets() {
   ++g_checks;
 }
 
+// #10016, corpus 1660. A later conditional stack address must keep
+// saves observable, but cannot turn them into arguments of an earlier BL.
+static void test_sp_escape_reaches_call() {
+  for (bool loop : {false, true}) {
+    const uint32_t prog[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(20u, 19u, 31u, 32),
+        enc_stp_x_off(29u, 30u, 31u, 48),
+        enc_add_x_sp(29u, 48u),
+        enc_bl(32),
+        enc_add_x_sp(8u, 8u),
+        0xF100001Fu,  // cmp x0, #0
+        0x9A881020u,  // csel x0, x1, x8, ne
+        enc_bl(64),
+        loop ? enc_cbz(0u, -5) : 0xD503201Fu,
+        enc_ldp_x_off(29u, 30u, 31u, 48),
+        enc_ldp_x_off(20u, 19u, 31u, 32),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, prog, sizeof(prog) / sizeof(prog[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown == loop);
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 2u, IR_MEM_FRAME_RECORD) == 0u);
+  }
+}
+
 static void test_sp_escape_select_and_cold_noreturn_saves() {
   const uint32_t ldr_x20_x20 = 0xF9400000u | (20u << 5u) | 20u;  // ldr x20, [x20]
   // 1. Negative (MUST FAIL CLOSED - interior pointer / backwards access):
@@ -7201,6 +7231,7 @@ int main() {
   test_entry_sp_narrowing_offsets();
   test_dynamic_sp_relative_offsets();
   test_saved_value_reloaded_after_call_is_not_stack_arg();
+  test_sp_escape_reaches_call();
   test_sp_escape_select_and_cold_noreturn_saves();
   test_fp_return_excludes_clobbered_x0();
   test_known_fp_return_is_not_proof_of_opaque_arg();

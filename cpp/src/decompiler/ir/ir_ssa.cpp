@@ -1388,19 +1388,23 @@ static HexStatus mark_proven_callee_saved_spills(
 
   auto record_sp_escape = [&](uint32_t root) {
     if (root == kNoVal || root >= ni) return;
-    if (!sp_table.is_derived(root) || val_escaped[root]) return;
-    if (sp_table.has_offset(root)) {
-      val_escaped[root] = 1u;
-      escaped_offs[num_escaped_offs++] = sp_table.offset_of(root);
-      // An escaped stack pointer with unknown access extent can be an interior
-      // pointer used with negative or positive displacement; keep all slots observable.
-      has_dynamic_sp_escape = true;
-      return;
+    if (!sp_table.is_derived(root)) return;
+    const bool fixed = sp_table.has_offset(root);
+    // #10016 (test_sp_escape_reaches_call): start exposure at the
+    // definition of each escaping dynamic address, even when we already
+    // visited it as a PHI input. A later CSEL cannot affect an earlier
+    // call unless there is a path back to it. Zero means no exposure.
+    has_dynamic_sp_escape = true;
+    if (!fixed) {
+      has_unbounded_sp_escape = true;
+      const uint32_t block = fn.insts[root].block;
+      if (block < nb && (!blk_stamp[block] || root + 1u < blk_stamp[block])) {
+        blk_stamp[block] = root + 1u;
+      }
     }
-    // Unwrap pure value-forwarding nodes (COPY, SELECT, PHI) so a union of a
-    // non-SP pointer and a fixed-offset stack pointer (e.g. std::string SSO
-    // csel) escapes only its concrete stack offset(s), while any genuinely
-    // dynamic SP arithmetic still sets has_dynamic_sp_escape conservatively.
+    if (val_escaped[root]) return;
+    // Keep concrete offsets too: an exact escape of a save slot
+    // forbids even an ABI-only bound.
     uint32_t sp_w = 0u;
     val_escaped[root] = 1u;
     ms.worklist[sp_w++] = root;
@@ -1408,21 +1412,12 @@ static HexStatus mark_proven_callee_saved_spills(
       const uint32_t v = ms.worklist[--sp_w];
       if (sp_table.has_offset(v)) {
         escaped_offs[num_escaped_offs++] = sp_table.offset_of(v);
-        has_dynamic_sp_escape = true;
         continue;
       }
       const IrInst& vi = fn.insts[v];
-      if (vi.dead) {
-        has_dynamic_sp_escape = true;
-        has_unbounded_sp_escape = true;
-        continue;
-      }
+      if (vi.dead) continue;
       auto push_arm = [&](uint32_t arm) {
-        if (arm == kNoVal || arm >= ni) {
-          has_dynamic_sp_escape = true;
-          has_unbounded_sp_escape = true;
-          return;
-        }
+        if (arm >= ni) return;
         if (!sp_table.is_derived(arm) || val_escaped[arm]) return;
         val_escaped[arm] = 1u;
         ms.worklist[sp_w++] = arm;
@@ -1430,18 +1425,13 @@ static HexStatus mark_proven_callee_saved_spills(
       if (vi.op == OP_COPY && vi.width >= 64u) {
         push_arm(vi.src0);
       } else if (vi.op == OP_SELECT && vi.width >= 64u) {
-        has_unbounded_sp_escape = true;
         push_arm(vi.src1);
         push_arm(vi.src2);
       } else if (vi.op == OP_PHI && vi.width >= 64u && fn.phi_args && vi.phi_cnt > 0u &&
                  vi.phi_off <= fn.num_phi_args && vi.phi_cnt <= fn.num_phi_args - vi.phi_off) {
-        has_unbounded_sp_escape = true;
         for (uint32_t k = 0u; k < vi.phi_cnt; ++k) {
           push_arm(fn.phi_args[vi.phi_off + k].val);
         }
-      } else {
-        has_dynamic_sp_escape = true;
-        has_unbounded_sp_escape = true;
       }
     }
   };
@@ -1570,6 +1560,33 @@ static HexStatus mark_proven_callee_saved_spills(
     for (uint32_t v = 0u; v < 8u && v < kCallSnapVecRegs; ++v) {
       mark_external_and_escape(sn.vec[v]);
     }
+  }
+
+  if (has_unbounded_sp_escape) {
+    // All successors of an exposed block are exposed from entry. A
+    // backedge into a seed also moves its first exposure to block entry.
+    uint32_t tail = 0u;
+    for (uint32_t b = 0u; b < nb; ++b) {
+      if (blk_stamp[b]) blk_queue[tail++] = b;
+    }
+    for (uint32_t head = 0u; head < tail; ++head) {
+      const uint32_t b = blk_queue[head];
+      for (uint32_t e = fn.succ_off[b]; e < fn.succ_off[b + 1u]; ++e) {
+        const uint32_t dst = static_cast<uint32_t>(fn.succ_dst[e]);
+        if (dst >= nb) continue;
+        if (!blk_stamp[dst]) blk_queue[tail++] = dst;
+        blk_stamp[dst] = 1u;
+      }
+    }
+    for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
+      const uint32_t id = fn.call_snaps[c].call_inst;
+      if (id >= ni || fn.insts[id].block >= nb) continue;
+      const uint32_t first = blk_stamp[fn.insts[id].block];
+      if (tail && (!first || id + 1u < first)) {
+        fn.insts[id].call_arg_flags |= IR_CALL_BEFORE_DYNAMIC_ESCAPE;
+      }
+    }
+    hex::mem_set(blk_stamp, 0, sizeof(uint32_t) * nb);
   }
 
   for (uint32_t i = 0u; i < ni; ++i) use_off[i + 1u] += use_off[i];
@@ -1744,13 +1761,6 @@ static HexStatus mark_proven_callee_saved_spills(
     if (bad_use) continue;
     cs_step2_ok[s_idx] = true;
 
-    // A fixed SP offset still permits an ABI-only (non-elidable) save
-    // proof. It does not establish the accessible extent of an escaped
-    // pointer, including negative displacements.
-    const bool allow_abi_only_proof = !has_unbounded_sp_escape;
-    // A genuinely unbounded SP escape rules out every proof.
-    if (has_dynamic_sp_escape && has_unbounded_sp_escape) continue;
-
     // 3. Validate each candidate spill store S.
     if (++cur_fail_stamp == 0u) {
       hex::mem_set(store_fail_stamp, 0, sizeof(uint32_t) * ni);
@@ -1773,7 +1783,7 @@ static HexStatus mark_proven_callee_saved_spills(
           has_escaped_in_range(escaped_offs, num_escaped_offs, lo, hi);
       const bool exact_slot_escaped =
           has_exact_escaped_in_range(escaped_offs, num_escaped_offs, lo, hi);
-      if (elidable_escape_blocked && (!allow_abi_only_proof || exact_slot_escaped)) {
+      if (elidable_escape_blocked && exact_slot_escaped) {
         store_fail_stamp[sid] = fail_st;
         continue;
       }
@@ -2274,7 +2284,8 @@ static HexStatus mark_proven_callee_saved_spills(
       fn.insts[i].mem_flags |= IR_MEM_CALLEE_SPILL;
     }
     if ((proven_abi_save[i] & 1u) != 0u) {
-      fn.insts[i].call_arg_flags |= IR_MEM_PROLOGUE_CALLEE_SAVE;
+      fn.insts[i].call_arg_flags |= has_unbounded_sp_escape
+          ? IR_MEM_PRE_ESCAPE_SAVE : IR_MEM_PROLOGUE_CALLEE_SAVE;
     }
     if (mark_restore[i] != 0u) {
       fn.insts[i].mem_flags |= IR_MEM_CALLEE_SPILL;

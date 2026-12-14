@@ -328,12 +328,14 @@ enum IrMemFlags : uint8_t {
 enum IrCallArgFlags : uint16_t {
   IR_CALL_ARG_UNPROTOTYPED_WIDE = 1u << 0u,
   IR_CALL_CLOBBER_RET_VAL = 1u << 1u,
+  IR_CALL_BEFORE_DYNAMIC_ESCAPE = 1u << 4u,
 };
 
 // Store-specific extended flags share IrInst::call_arg_flags storage.
 // Keep bit values distinct from IrCallArgFlags; mem_flags is already full.
 enum IrExtendedMemFlags : uint16_t {
   IR_MEM_PROLOGUE_CALLEE_SAVE = 1u << 2u,         // Proven ABI prologue callee-save (Call-ABI only; not C-elidable)
+  IR_MEM_PRE_ESCAPE_SAVE = 1u << 5u,  // ABI-only bound at IR_CALL_BEFORE_DYNAMIC_ESCAPE calls
   // Bit 3 reserved: a forward-only escape bound is not a C-elision proof.
 };
 
