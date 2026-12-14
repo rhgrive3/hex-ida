@@ -43,6 +43,8 @@ export class Store {
   constructor() {
     this.state = defaultState();
     this.listeners = new Set();
+    this._notifying = false;
+    this._pendingPatches = [];
   }
   get(key) { return Object.hasOwn(this.state, key) ? this.state[key] : undefined; }
   set(patch) {
@@ -56,11 +58,24 @@ export class Store {
     for (const k of keys) {
       if (!Object.is(this.state[k], patch[k])) { this.state[k] = patch[k]; changed = true; }
     }
-    if (changed) {
-      const snapshot = [...this.listeners];
-      for (const fn of snapshot) {
-        if (this.listeners.has(fn)) invokeListener(fn, this.state, patch);
+    if (changed) this._notify(patch);
+  }
+  // A listener may synchronously update state. Finish delivering the current
+  // patch before broadcasting the resulting patch, including reset events.
+  _notify(patch) {
+    this._pendingPatches.push(patch);
+    if (this._notifying) return;
+    this._notifying = true;
+    try {
+      for (let i = 0; i < this._pendingPatches.length; i++) {
+        const current = this._pendingPatches[i];
+        for (const fn of [...this.listeners]) {
+          if (this.listeners.has(fn)) invokeListener(fn, this.state, current);
+        }
       }
+    } finally {
+      this._pendingPatches.length = 0;
+      this._notifying = false;
     }
   }
   subscribe(fn) {
@@ -86,7 +101,7 @@ export class Store {
         changed = true;
       }
     }
-    if (changed) for (const fn of this.listeners) invokeListener(fn, this.state, patch);
+    if (changed) this._notify(patch);
   }
 }
 
