@@ -2372,6 +2372,76 @@ static void test_repeated_direct_call_return_bank() {
   }
 }
 
+// Physical target identity is not implementation identity for dispatch.
+static void test_selector_dispatch_does_not_share_return_bank() {
+  const uint32_t words[] = {
+      0xa9bf7bfdu, 0x1e6e1000u, enc_movz_x(1u, 0x100u), enc_bl(17),
+      0xb4000080u, 0x1e601000u, enc_movz_x(1u, 0x200u), enc_bl(13),
+      0xa8c17bfdu, enc_ret(),
+  };
+  constexpr uint64_t target = kBase + 80u;
+  enum SymbolSource { Callback, Context, Til };
+  const struct { const char* name; SymbolSource source; bool objc; } cases[] = {
+      {"ordinary_target", Callback, false},
+      {"_objc_msgSend_wrapper", Callback, false},
+      {"_objc_msgSend", Callback, true},
+      {"_objc_msgSendSuper2", Til, true},
+      {"_objc_msgSendSuper", Context, true},
+  };
+  const auto resolver = [](void* ptr, uint64_t addr, uint32_t* len) -> const char* {
+    if (addr != target) return nullptr;
+    *len = 0u;  // Callback can supply a NUL-terminated name without length.
+    return static_cast<const char*>(ptr);
+  };
+  for (const auto& c : cases) {
+    auto ctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    const uint32_t name_len = static_cast<uint32_t>(std::strlen(c.name));
+    const TilAddrSymbol sym{target, c.name, name_len};
+    TilSymbolTable til{};
+    til.addr_syms = &sym;
+    til.addr_sym_count = 1u;
+    if (c.source == Context) CHECK(ctx->add_name(target, c.name, name_len) == HEX_OK);
+    for (const auto intent : {IrV2OutputIntent::Recompile, IrV2OutputIntent::Display}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+      in.output_intent = intent;
+      if (c.source == Callback) {
+        in.callee_name = resolver;
+        in.callee_name_user = const_cast<char*>(c.name);
+      } else if (c.source == Context) {
+        in.user_ctx = ctx.get();
+      } else {
+        in.til_syms = &til;
+      }
+      IrV2Result res{};
+      const bool strict = intent == IrV2OutputIntent::Recompile;
+      const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+      CHECK(st == (strict && c.objc ? HEX_ERR_UNSUPPORTED : HEX_OK));
+      if (strict && c.objc) {
+        CHECK(res.failed_stage == IRV2_VALIDATE);
+      } else {
+        CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
+      }
+      if (!strict && c.objc) {
+        CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+        CHECK(str_contains(res.text, res.text_len, "/* unresolved GP/FP return */"));
+        bool first = false, second = false;
+        for (uint32_t i = 0u; i < res.linemap_count; ++i) {
+          first |= res.linemap[i].addr == kBase + 3u * 4u;
+          second |= res.linemap[i].addr == kBase + 7u * 4u;
+        }
+        CHECK(first && second);
+      }
+    }
+  }
+}
+
 static void test_direct_gp_use_resolves_opaque_join() {
   // r = g(); if (r) { *(int*)(q + 8) = (int)h(r); } return r;  (corpus idx 1561)
   // The cbz reads g's X0, so g returns in the GP bank and its untouched D0 is
@@ -3924,6 +3994,7 @@ int main() {
   test_swift_passthrough_arg_with_other_bank_result();
   test_forwarded_v0_with_hi_piece_returns_this();
   test_repeated_direct_call_return_bank();
+  test_selector_dispatch_does_not_share_return_bank();
   test_direct_gp_use_resolves_opaque_join();
   test_t1_resolves_gp_join_with_compare_only_d0();
   test_result_only_fp_def_competes_with_x0();

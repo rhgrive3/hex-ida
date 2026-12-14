@@ -2,6 +2,7 @@
 
 #include "decompiler/ir/ir_call_abi.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
+#include "decompiler/ir/ir_objc_swift.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -707,6 +708,38 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return false;
   };
   ssa_opts.is_noreturn_user = const_cast<IrV2Inputs*>(&in);
+
+  // #10016: BLs to the same ObjC send entry need not have the same return
+  // bank. Suppress only cross-call inference, not local/prototype evidence.
+  // See test_selector_dispatch_does_not_share_return_bank.
+  if (in.callee_name || in.user_ctx || in.til_syms) {
+    ssa_opts.is_dynamic_dispatch_target = [](void* user, uint64_t target) -> bool {
+      const auto& inp = *static_cast<const IrV2Inputs*>(user);
+      if (target == 0ULL) return false;
+      const auto is_objc_dispatch = [](const char* name, uint32_t len) -> bool {
+        if (!name) return false;
+        if (len == 0u) len = cstr_len_bounded(name, kIrCallSymbolCap);
+        switch (classify_objc_swift_symbol(name, len, nullptr, nullptr, nullptr, 0u, nullptr)) {
+          case CALL_KIND_OBJC_MSG_SEND:
+          case CALL_KIND_OBJC_MSG_SEND_SUPER:
+          case CALL_KIND_OBJC_MSG_SEND_STUB:
+            return true;
+          default:
+            return false;
+        }
+      };
+      if (inp.callee_name) {
+        uint32_t len = 0u;
+        const char* name = inp.callee_name(inp.callee_name_user, target, &len);
+        if (is_objc_dispatch(name, len)) return true;
+      }
+      if (inp.user_ctx && is_objc_dispatch(inp.user_ctx->lookup_name(target), 0u)) return true;
+      uint32_t len = 0u;
+      const char* til_name = find_til_addr_sym(inp.til_syms, target, &len);
+      return is_objc_dispatch(til_name, len);
+    };
+    ssa_opts.is_dynamic_dispatch_user = const_cast<IrV2Inputs*>(&in);
+  }
 
   SsaFunction fn{};
   const HexStatus ssa_st = build_and_optimize_arm64_ssa(

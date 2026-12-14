@@ -180,6 +180,10 @@ struct SsaBuildOptions {
   };
   ExplicitRetBank explicit_ret_bank = ExplicitRetBank::NONE;
   bool preserve_display_returns = false;
+  // A dispatcher can select different implementations at a single address.
+  // When true, do not transfer inferred return banks across its call sites.
+  bool (*is_dynamic_dispatch_target)(void* user, uint64_t target) = nullptr;
+  void* is_dynamic_dispatch_user = nullptr;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL

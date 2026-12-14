@@ -6762,11 +6762,11 @@ HexStatus build_arm64_ssa(
       // is tested in X0 and a second BL to the same address is forwarded,
       // AAPCS64 gives both calls the same result bank. Do not transfer
       // argument counts, local liveness, or evidence across indirect calls,
-      // conflicting observations, or Swift's mixed-bank ABI.
+      // conflicting observations, known dispatchers, or Swift's mixed-bank ABI.
       constexpr uint8_t kSameTargetGp = 4u;
       if (!eff_opts.is_swift_abi && out->num_call_snaps > 1u) {
         hex::ArenaScope scope(arena);
-        enum : uint8_t { gp = 1u, conflict = 2u };
+        enum : uint8_t { gp = 1u, conflict = 2u, checked_gp = 4u };
         hex::OrderedMap<uint64_t, uint8_t> banks(&arena);
         if (!banks.reserve(out->num_call_snaps)) return HEX_ERR_OOM;
         for (uint32_t n = 0u; n < out->num_call_snaps; ++n) {
@@ -6786,8 +6786,14 @@ HexStatus build_arm64_ssa(
           if (id >= out->num_insts || call_ret_proto_known[id] || call_has_genuine_gp_use[id]) continue;
           const IrInst& call = out->insts[id];
           if (call.op != OP_CALL || !out->cfg.reachable_mask[call.block]) continue;
-          const auto* bank = banks.find(call.imm);
-          if (bank && *bank == gp) call_has_genuine_gp_use[id] |= kSameTargetGp;
+          auto* bank = banks.find(call.imm);
+          if (!bank) continue;
+          if (*bank == gp) {
+            const bool dispatch = eff_opts.is_dynamic_dispatch_target &&
+                eff_opts.is_dynamic_dispatch_target(eff_opts.is_dynamic_dispatch_user, call.imm);
+            *bank = dispatch ? conflict : checked_gp;
+          }
+          if (*bank == checked_gp) call_has_genuine_gp_use[id] |= kSameTargetGp;
         }
       }
       auto uses_call_fp_clobber = [&](uint32_t root, uint32_t cid) -> bool {
