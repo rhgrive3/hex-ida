@@ -116,7 +116,9 @@ function toBigAddr(value) {
 }
 
 function isAddrList(value) {
-  return Array.isArray(value) || ArrayBuffer.isView(value);
+  // #9993 batch 5: DataView has no indexed elements or length. Fall back to
+  // the canonical query instead of returning a false empty, complete list.
+  return Array.isArray(value) || (ArrayBuffer.isView(value) && typeof value.length === 'number');
 }
 
 async function getFunctionSearchIndex(symbols, signal) {

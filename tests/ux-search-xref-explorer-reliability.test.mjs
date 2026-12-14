@@ -178,3 +178,20 @@ test('#9993: string search sees edited text, replacement rows and blank-page met
   assert.equal(page.totalRegions,2);
   assert.equal(page.complete,false);
 });
+
+
+test('#9993 batch 5: DataView symbol storage uses canonical query and typed arrays stay indexed', async () => {
+  let calls=0;
+  const app={symbols:{funcs:new DataView(new ArrayBuffer(8))},analysisQueries:{
+    snapshot:async()=>({id:'fixture'}),
+    functions:async()=>{calls++;return {value:[{address:'0x20000000000001',name:'exact'}],completeness:'complete',page:{offset:0,limit:120,returned:1,total:1,next:null}};}
+  }};
+  const fallback=await queryFunctionsFast(app,'');
+  assert.equal(calls,1);
+  assert.deepEqual(fallback.items,[{addr:0x20000000000001n,name:'exact',size:null}]);
+  assert.equal(fallback.complete,true);
+  app.symbols={gen:1,funcs:new BigUint64Array([0x20000000000001n]),addrs:new BigUint64Array([0x20000000000001n]),names:['exact'],funcEnds:new BigUint64Array([0x20000000000005n])};
+  const indexed=await queryFunctionsFast(app,'');
+  assert.equal(calls,1);
+  assert.deepEqual(indexed.items,[{addr:0x20000000000001n,name:'exact',size:4n}]);
+});
