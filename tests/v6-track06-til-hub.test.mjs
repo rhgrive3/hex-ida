@@ -550,6 +550,19 @@ await test('Swift audit parameter boundaries preserve defaults and generic funct
   assert.equal(parsed.functions[1].params[0].type, 'Pair<(Int) -> Int, String>');
 });
 
+await test('Swift signature kind agrees with the declared type kind (#9993)', () => {
+  const ir = swiftInterfaceToSdkIrUnit(parseSwiftInterface("// swift-module-flags: -target arm64-apple-ios17.0 -module-name Example\npublic struct Value {\n  public var x: Int\n}\npublic class ObjectType {\n}\npublic func combine(value: Value, object: ObjectType) -> Value\n"));
+  const f = ir.functions.find((entry) => entry.name === 'Example.combine(value:object:)');
+  const value = ir.types.find((entry) => entry.name === 'Example.Value');
+  const object = ir.types.find((entry) => entry.name === 'Example.ObjectType');
+  assert.ok(f && value && object);
+  assert.equal((f.paramHexTypes[0] >>> 21) & 7, value.kind);
+  assert.equal(f.paramHexTypes[0] & 0xffff, value.tid);
+  assert.equal((f.paramHexTypes[1] >>> 21) & 7, object.kind);
+  assert.equal((f.retHexType >>> 21) & 7, value.kind);
+  assert.equal(f.retHexType & 0xffff, value.tid);
+});
+
 // ---------------------------------------------------------------------------
 // 8. SDK Fingerprinting & Deterministic Matching
 // ---------------------------------------------------------------------------

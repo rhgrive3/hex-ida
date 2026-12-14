@@ -68,7 +68,8 @@ function mapSwiftTypeToHex(typeStr, typeNameToTid) {
   }
   const baseName = clean.split('<')[0].split('.').pop();
   if (typeNameToTid && typeNameToTid.has(baseName)) {
-    return makeHexTypeId({ baseTilId: typeNameToTid.get(baseName), kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+    const { tid, kind } = typeNameToTid.get(baseName);
+    return makeHexTypeId({ baseTilId: tid, kindTag: kind });
   }
   return makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
 }
@@ -533,11 +534,14 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
 
   for (const t of parsed.types) {
     const tid = nextTid++;
-    typeNameToTid.set(t.name, tid);
+    // PR #9993: a declared Swift value type must retain the same kind in
+    // signatures as in the type table (regression: v6-track06-til-hub).
+    const kind = (t.kind === 'struct' || t.kind === 'enum') ? HEX_KIND.STRUCT : HEX_KIND.OBJC_OR_SWIFT_OBJ;
+    typeNameToTid.set(t.name, { tid, kind });
     types.push({
       tid,
       name: `${parsed.moduleName}.${t.name}`,
-      kind: (t.kind === 'struct' || t.kind === 'enum') ? HEX_KIND.STRUCT : HEX_KIND.OBJC_OR_SWIFT_OBJ,
+      kind,
       bits: 64,
       qualifiers: 0,
       pointeeTid: 0,
