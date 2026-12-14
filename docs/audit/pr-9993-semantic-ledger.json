@@ -1,7 +1,7 @@
 {
-  "head": "d8ebc1ef89e4db11bae9613ffbd9cb503f98a6e8",
+  "head": "84e88b1b11b871be9cfd96259c837330db988d1c",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "20f8b7782aab636a4455c7c747ac8ce9400e2d6a",
+  "previousLedger": "cc1528884514b22de242830bf386c3c362d8fbc8",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -34,7 +34,8 @@
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round4": 3,
     "limited_execution_retained_round3": 3,
-    "candidate_fixed_round3": 4,
+    "contract_reconciled_round11": 3,
+    "bounded_execution_retained_round11": 1,
     "bounded_execution_retained_round10": 3,
     "contract_reconciled_round10": 1
   },
@@ -3885,6 +3886,10 @@
             "candidateLen": 632
           }
         ]
+      },
+      "round11Evidence": {
+        "status": "still provisional",
+        "method": "Original/current helper comparison stopped on a stack-slot confidence difference; do not classify until the exact input and canonical contract are established."
       }
     },
     {
@@ -6408,35 +6413,56 @@
     {
       "batch": 4,
       "path": "js/ui/html-report-exporter.js",
-      "blob": "d25a72ffecb5ea896fd5e2e5cdf8271bd3589288",
+      "blob": "d6128f895f8e7a3878951825314b95ecc2b99a36",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "candidate_fixed_round3",
+      "status": "contract_reconciled_round11",
       "round3Id": "n3",
       "round3Selected": true,
-      "round3Evidence": "Invalid dates and truncation caps checked; row-wise trimming replaces whole-section dropping."
+      "round3Evidence": "Invalid dates and truncation caps checked; row-wise trimming replaces whole-section dropping.",
+      "round11PreviousStatus": "candidate_fixed_round3",
+      "round11Evidence": {
+        "source": "f80df926a0d21b9928cb31d8085856acd09113f8",
+        "method": "Model/options normalization and invalid-date fallback retained. Full initial content budget and later banner budget adjustment preserved; original whole-section removal superseded by row-level removal with corrected counters per existing regression test.",
+        "sharedSuite": "round11.reportSuite",
+        "scope": "actual current exporter, independent UTF-8 code-point length implementation supplied as TextEncoder length shim; no browser DOM parsing"
+      }
     },
     {
       "batch": 5,
       "path": "js/ui/html-report-exporter.js",
-      "blob": "d25a72ffecb5ea896fd5e2e5cdf8271bd3589288",
+      "blob": "d6128f895f8e7a3878951825314b95ecc2b99a36",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "candidate_fixed_round3",
+      "status": "bounded_execution_retained_round11",
       "round3Id": "n4",
       "round3Selected": true,
-      "round3Evidence": "Invalid dates and truncation caps checked; banner only included within cap."
+      "round3Evidence": "Invalid dates and truncation caps checked; banner only included within cap.",
+      "round11PreviousStatus": "candidate_fixed_round3",
+      "round11Evidence": {
+        "source": "7f1724c376343354e0b7d16796794dd76161f452",
+        "method": "Null/undefined/empty/boolean summary fallback, invalid-date fallback and fit-only truncation banner are present in current production code; exercised count normalization, invalid date, and budget sweep.",
+        "sharedSuite": "round11.reportSuite",
+        "scope": "actual current exporter, independent UTF-8 code-point length implementation supplied as TextEncoder length shim; no browser DOM parsing"
+      }
     },
     {
       "batch": 7,
       "path": "js/ui/html-report-exporter.js",
-      "blob": "d25a72ffecb5ea896fd5e2e5cdf8271bd3589288",
+      "blob": "d6128f895f8e7a3878951825314b95ecc2b99a36",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "candidate_fixed_round3",
+      "status": "contract_reconciled_round11",
       "round3Id": "n5",
       "round3Selected": true,
-      "round3Evidence": "Small-cap fallback checked; output byte counts stay within cap."
+      "round3Evidence": "Small-cap fallback checked; output byte counts stay within cap.",
+      "round11PreviousStatus": "candidate_fixed_round3",
+      "round11Evidence": {
+        "source": "e89b9fa6a375bfe413b252442202ef827e1e31a8",
+        "method": "Original compact fallback and byte cap intent preserved for feasible HTML budgets. Negative content budget causes section omission; final bounded fallback retains complete HTML. Original broken-prefix fallback for impossible budgets intentionally replaced by RangeError per canonical regression.",
+        "sharedSuite": "round11.reportSuite",
+        "scope": "actual current exporter, independent UTF-8 code-point length implementation supplied as TextEncoder length shim; no browser DOM parsing"
+      }
     },
     {
       "batch": 8,
@@ -6463,10 +6489,10 @@
     {
       "batch": 9,
       "path": "js/ui/html-report-exporter.js",
-      "blob": "d25a72ffecb5ea896fd5e2e5cdf8271bd3589288",
+      "blob": "d6128f895f8e7a3878951825314b95ecc2b99a36",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "candidate_fixed_round3",
+      "status": "contract_reconciled_round11",
       "round2Index": 106,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -6483,7 +6509,14 @@
       },
       "round3Id": "r106",
       "round3Selected": true,
-      "round3Evidence": "Tight-budget output and retained row counts verified; 484 cap cases, zero failures after correction."
+      "round3Evidence": "Tight-budget output and retained row counts verified; 484 cap cases, zero failures after correction.",
+      "round11PreviousStatus": "candidate_fixed_round3",
+      "round11Evidence": {
+        "source": "4739aa3659cf1443245e92fcfe5fb0fa424ee8fd",
+        "method": "Final byte cap and minimal fallback retained; original partial-document slice at tiny budgets replaced by explicit RangeError per canonical regression. Row counts now reflect actual output.",
+        "sharedSuite": "round11.reportSuite",
+        "scope": "actual current exporter, independent UTF-8 code-point length implementation supplied as TextEncoder length shim; no browser DOM parsing"
+      }
     },
     {
       "batch": 7,
@@ -7694,5 +7727,20 @@
     "provisional": 8,
     "previousLedger": "20f8b7782aab636a4455c7c747ac8ce9400e2d6a",
     "scope": "bounded production JS checks; no full integration"
+  },
+  "round11": {
+    "head": "84e88b1b11b871be9cfd96259c837330db988d1c",
+    "resolvedUnresolved": 0,
+    "resolvedProvisional": 4,
+    "remaining": 448,
+    "provisional": 4,
+    "previousLedger": "cc1528884514b22de242830bf386c3c362d8fbc8",
+    "reportSuite": {
+      "assertions": 2123,
+      "capCases": 503,
+      "minimum": 97,
+      "fullBytes": 10374,
+      "method": "503 cap cases x 4 assertions (byte length and cap, opening/closing document, actual row counts, truncation status), ten count normalization checks, five malformed model/invalid date checks, 96 impossible caps rejected. Same shared suite counted once across four related rows."
+    }
   }
 }
