@@ -509,7 +509,8 @@ export function validateInteropJson(input, options = {}) {
   } else if (data && typeof data === 'object') {
     let serialized;
     try {
-      serialized = JSON.stringify(data);
+      // #9993 batch 9: object-form VAs may be BigInt; measure their wire representation.
+      serialized = JSON.stringify(data, (_key, value) => typeof value === 'bigint' ? `0x${value.toString(16)}` : value);
     } catch (err) {
       return { valid: false, errors: [`Unserializable payload: ${err.message}`], data: null };
     }
