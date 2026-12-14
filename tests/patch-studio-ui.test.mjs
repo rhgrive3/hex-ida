@@ -310,6 +310,15 @@ test('inline editor: type on the row, Enter stages and moves to the next row, Es
     assert.equal(await openInlinePatch(app, 2, hooks), true);
     let input = rowsEl.querySelector('.inline-patch-input');
     assert.equal(input.value, 'mov w0, #0', 'seeded with the current instruction');
+    input.dispatchEvent({ type: 'keydown', key: 'ArrowUp' });
+    await tick(30);
+    input = rowsEl.querySelector('.inline-patch-input');
+    assert.equal(input.value, 'bl #0x2000');
+    input.dispatchEvent({ type: 'keydown', key: 'ArrowDown' });
+    await tick(30);
+    input = rowsEl.querySelector('.inline-patch-input');
+    assert.equal(input.value, 'mov w0, #0');
+    assert.equal(app.patches.size, 0, 'arrow navigation does not stage');
     input.value = 'cs';
     input.dispatchEvent({ type: 'input' });
     let hint = rowsEl.querySelector('.inline-patch-hint');
@@ -333,6 +342,11 @@ test('inline editor: type on the row, Enter stages and moves to the next row, Es
     assert.equal(inlinePatchOpen(), false);
     assert.equal(rowsEl.querySelector('.inline-patch'), null);
     assert.equal(app.patches.size, 1, 'Esc never stages');
+    const pending = openInlinePatch(app, 2, hooks);
+    app.viewer.mode = 'hex';
+    assert.equal(await pending, false, 'mode changes invalidate a pending editor');
+    assert.equal(inlinePatchOpen(), false);
+    app.viewer.mode = 'asm';
     // ARM64 only: other architectures fall back to the full editor
     app.store.set({ architecture: 'x86_64' });
     let fellBack = null;

@@ -50,7 +50,7 @@ export function inlinePatchOpen() { return !!active; }
  */
 export async function openInlinePatch(app, row, hooks = {}) {
   const viewer = app?.viewer;
-  if (!viewer || row == null || row < 0) return false;
+  if (!viewer || viewer.disposed || row == null || row < 0) return false;
   closeInlinePatch(false);
   const mySeq = ++openSeq;
   const data = viewer.rowData?.(row);
@@ -64,9 +64,9 @@ export async function openInlinePatch(app, row, hooks = {}) {
   viewer.revealRow?.(row);
   viewer.invalidate?.();
   await nextFrame();
-  if (mySeq !== openSeq) return false;
+  if (mySeq !== openSeq || app.viewer !== viewer || viewer.disposed || viewer.mode !== 'asm' || !supported(app)) return false;
   await nextFrame();
-  if (mySeq !== openSeq) return false;
+  if (mySeq !== openSeq || app.viewer !== viewer || viewer.disposed || viewer.mode !== 'asm' || !supported(app)) return false;
   if (active) active.close(false);
   const rowEl = (viewer.pool || []).find((e) => sameRow(e._row, row) && e.style.display !== 'none');
   if (!rowEl || !viewer.rowsEl) { hooks.fallback?.(addr); return false; }
@@ -161,7 +161,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (built.ok) {
       status.className = 'inline-patch-status mono ok';
       status.textContent = '✓ ' + hexOf(built.bytes);
-      const n = built.bytes.length / 4;
+      const n = Math.ceil(built.bytes.length / 4);
       (built.lines || []).forEach((line, k) => {
         const why = line ? explainPatchLine(line, addr + BigInt(k * 4)) : '';
         if (why || n > 1) {
@@ -203,7 +203,8 @@ export async function openInlinePatch(app, row, hooks = {}) {
   };
 
   const moveTo = (delta) => {
-    const step = Math.max(1, Math.ceil(Number(delta) || 1));
+    const step = Math.trunc(Number(delta));
+    if (!Number.isSafeInteger(step) || step === 0) return;
     const target = typeof row === 'bigint' ? row + BigInt(step) : row + step;
     close(false);
     openInlinePatch(app, target, hooks);
