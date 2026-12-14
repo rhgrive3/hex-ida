@@ -1040,5 +1040,89 @@ await test('scripts/build-til-hub.mjs produces deterministic manifest.json & val
   }
 });
 
+
+await test('#9993 batches 8-9: IndexedDB byte views, committed LRU accounting and deletion results', async () => {
+  const records = new Map();
+  let abortNext = false;
+  const storage = new IndexedDbTilStorage({ maxBytes: 4 });
+  // Deterministic transaction mock. Abort before publishing the working map.
+  storage._open = async () => ({
+    transaction(_name, mode) {
+      const pending = new Map(records);
+      const abort = mode === 'readwrite' && abortNext;
+      if (abort) abortNext = false;
+      const tx = { error: null };
+      let requests = 0;
+      const complete = () => {
+        if (requests !== 0) return;
+        queueMicrotask(() => {
+          if (requests !== 0) return;
+          if (abort) {
+            tx.error = new Error('test transaction aborted');
+            tx.onabort?.();
+          } else {
+            if (mode === 'readwrite') {
+              records.clear();
+              for (const [key, value] of pending) records.set(key, value);
+            }
+            tx.oncomplete?.();
+          }
+        });
+      };
+      const request = (fn) => {
+        requests++;
+        const req = {};
+        queueMicrotask(() => {
+          req.result = fn();
+          req.onsuccess?.();
+          requests--;
+          complete();
+        });
+        return req;
+      };
+      tx.objectStore = () => ({
+        get: key => request(() => pending.get(key)),
+        getAll: () => request(() => [...pending.values()]),
+        put: value => request(() => pending.set(value.key, value)),
+        delete: key => request(() => pending.delete(key)),
+        clear: () => request(() => pending.clear()),
+      });
+      return tx;
+    },
+  });
+  const buffer = new Uint8Array([9, 1, 2, 8]).buffer;
+  records.set('view', { key: 'view', bytes: new DataView(buffer, 1, 2), size: 2, lastAccess: 1 });
+  records.set('invalid', { key: 'invalid', bytes: 'not bytes', size: 0, lastAccess: 0 });
+  assert.deepEqual(Array.from((await storage.get('view')).bytes), [1, 2]);
+  assert.equal(await storage.get('invalid'), null);
+  assert.equal(storage._lastAccessCache.has('invalid'), false);
+  assert.equal(await storage.delete('absent'), false);
+  assert.equal(await storage.delete('invalid'), true);
+  assert.equal(await storage.put('a', new Uint8Array([3, 4])), true);
+  await storage.get('view');
+  assert.equal(await storage.put('b', new Uint8Array([5, 6])), true);
+  assert.equal(records.has('a'), false);
+  assert.equal(storage._lastAccessCache.has('a'), false);
+  assert.equal(records.has('view'), true);
+  const before = [...storage._lastAccessCache.entries()];
+  abortNext = true;
+  await assert.rejects(storage.delete('view'), /aborted/);
+  assert.deepEqual([...storage._lastAccessCache.entries()], before);
+  assert.equal(records.has('view'), true);
+  abortNext = true;
+  await assert.rejects(storage.put('c', new Uint8Array([7, 8])), /aborted/);
+  assert.deepEqual([...storage._lastAccessCache.entries()], before);
+  assert.equal(records.has('c'), false);
+  abortNext = true;
+  await assert.rejects(storage.clear(), /aborted/);
+  assert.deepEqual([...storage._lastAccessCache.entries()], before);
+  assert.equal(records.size, 2);
+  assert.equal(await storage.delete('view'), true);
+  assert.equal(storage._lastAccessCache.has('view'), false);
+  await storage.clear();
+  assert.equal(storage._lastAccessCache.size, 0);
+  assert.equal(records.size, 0);
+});
+
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===`);
 if (failed > 0) process.exit(1);
