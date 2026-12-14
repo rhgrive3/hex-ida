@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-13T20:22:00.000Z",
-  "baseCommit": "132583a72f0d",
+  "generatedAt": "2026-12-14T12:56:20.000Z",
+  "baseCommit": "60e348203fc5",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "cca5e3eae5705b8bb4dc97b1948cf9acb1f98957e8d528032ff8d73feb56775f",
+    "sourceFingerprint": "a4c9e329cbf9d3ce6d1773c48d1c9e60f189fc178880ac38f694735a186b5c2a",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "51bcf7691b1aa909c023e683903d13f7b1898b84",
-      "js/core/hex-engine-wasm.js": "a8d25120773d892a5afe8d7d876445df93d32a13",
-      "userscript/hex.user.template.js": "e48a246c84083b5c8384b33ee5ec334da0e5a33d",
-      "userscript/release-version.json": "d9c22a05d7f9a6f27dc58d17b9f85eb0a2f8e26d"
+      "wasm/hex_engine.wasm": "3761be81f3c653c975ad30ab5877786005788643",
+      "js/core/hex-engine-wasm.js": "11fa850d8ec9ab0fb50bf9293ed20ef4c1d0dde9",
+      "userscript/hex.user.template.js": "003a12e78a8cea89e3b93260e0e032f6c55a80a4",
+      "userscript/release-version.json": "5e1e91c4557df41cad4a3f0c6eaa0f01b09c42ef"
     }
   },
   "summary": {
