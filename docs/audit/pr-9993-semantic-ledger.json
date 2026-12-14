@@ -1,7 +1,7 @@
 {
-  "head": "0d61152b558c51a2c70d0e9ce84ab28d5ce2d770",
+  "head": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "50465f772e054d82e702f72fa32ffe81e90c6896",
+  "previousLedger": "855b55e62992e8d07c82f5c9b28a8fe048c5977e",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 354,
+    "unresolved": 353,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "candidate_only": 1,
@@ -32,6 +32,7 @@
     "bounded_execution_retained_round24": 1,
     "bounded_execution_retained_round25": 2,
     "bounded_execution_retained_round9": 4,
+    "bounded_execution_retained_round26": 1,
     "bounded_execution_retained_round18": 1,
     "contract_reconciled_round8": 2,
     "contract_reconciled_round12": 2,
@@ -101,9 +102,9 @@
       "selected": 62,
       "static": 22,
       "fixed": 2,
-      "retained": 13,
+      "retained": 14,
       "provisional": 1,
-      "reviewedOpen": 38,
+      "reviewedOpen": 37,
       "notSelectedOpen": 98
     },
     "9": {
@@ -2487,7 +2488,22 @@
           "command": "node docs/audit/repro-pr-9993-round25.mjs",
           "execution": "Exact canonical section 7 and cycle verification function executed in isolated V8 with UTF-8 encoder and equivalent assertion host; native Node wrapper persisted but not independently executed. Manual snapshot audit replay, not replacement for canonical CI."
         },
-        "note": "All three outstanding historical edits compared: recursive cycle guard and cleanup retained and extended to collections; oversize preflight before eviction retained. Ten cycle/shared-reference checks (arrays, objects, mutual cycles, collections, repeated noncyclic references, seen cleanup); 22 shared canonical section-7 quota assertions. Total 32 unique assertions, not doubled. Synthetic storage, no real browser quota or canonical CI claim."
+        "note": "All three outstanding historical edits compared: recursive cycle guard and cleanup retained and extended to collections; oversize preflight before eviction retained. Ten cycle/shared-reference checks (arrays, objects, mutual cycles, collections, repeated noncyclic references, seen cleanup); 22 shared canonical section-7 quota assertions. Total 32 unique assertions, not doubled. Synthetic storage, no real browser quota or canonical CI claim.",
+        "scopeCorrection": "Initial two C1 scenarios only; round26 expands to full section 7 and strict cycle comparison."
+      },
+      "round26Followup": {
+        "head": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
+        "replay": {
+          "commit": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
+          "path": "docs/audit/repro-pr-9993-round25.mjs",
+          "blob": "98f45eb69ff166d2114212eb2ce7a0945e9ebcb4",
+          "command": "node docs/audit/repro-pr-9993-round25.mjs",
+          "execution": "Exact full section 7, strict recursive own-key equality cycle checks, and actual memory+WAL classes executed in isolated V8 with injected UTF-8 codecs. Node CLI wrapper not independently executed."
+        },
+        "originalPatchLedgerPath": "docs/audit/original-patch-ledgers/group-07.json",
+        "assertions": 64,
+        "sharedGroup": "delta-session-round26",
+        "note": "Full section 7 now executed (54 assertions), cycle comparison uses strict deep equality (10). Previous round25 scope was only the initial two C1 scenarios, not full section 7; corrected here. Original patch ledger attached as exact blob at immutable path."
       }
     },
     {
@@ -2611,13 +2627,31 @@
     {
       "batch": 8,
       "path": "js/cache/hexdb/hexdb-memory.js",
-      "blob": "5acf79053b572e9c519e297a73938b7fc633b6e0",
+      "blob": "08115482de69538524c58ec517fd670cb01baf70",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round26",
       "round3Id": "n22",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round26PreviousStatus": "unresolved",
+      "note": "Batch 8 memory reset, WAL capacity change, reopen budget, and eviction target normalization retained.",
+      "round26Evidence": {
+        "head": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
+        "testedBlob": "08115482de69538524c58ec517fd670cb01baf70",
+        "walBlob": "c170aa9ec1ef1ee9a28d23c128af122e4fbca7ee",
+        "originalPatchLedger": "027768ad36e8a86e8a8951e526c703228892997e",
+        "originalPatchLedgerPath": "docs/audit/original-patch-ledgers/group-07.json",
+        "assertions": 99,
+        "replay": {
+          "commit": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
+          "path": "docs/audit/repro-pr-9993-round25.mjs",
+          "blob": "98f45eb69ff166d2114212eb2ce7a0945e9ebcb4",
+          "command": "node docs/audit/repro-pr-9993-round25.mjs",
+          "execution": "Exact full section 7, strict recursive own-key equality cycle checks, and actual memory+WAL classes executed in isolated V8 with injected UTF-8 codecs. Node CLI wrapper not independently executed."
+        },
+        "note": "All four outstanding changes compared. Exact memory and WAL classes: 9 eviction target cases x6, 3 reopen/reset cases x15. Same-key reopening retains WAL and applies new limits; changed key clears entries, counters and WAL; zero target additionally clears zero-byte metadata as prior batch4 intended. Coercion of numeric string target deliberately retained. No real storage quota or canonical CI."
+      }
     },
     {
       "batch": 4,
@@ -7852,7 +7886,22 @@
           "command": "node docs/audit/repro-pr-9993-round25.mjs",
           "execution": "Exact canonical section 7 and cycle verification function executed in isolated V8 with UTF-8 encoder and equivalent assertion host; native Node wrapper persisted but not independently executed. Manual snapshot audit replay, not replacement for canonical CI."
         },
-        "note": "Both original test edits compared: current section 7 checks impossible insertion and replacement without any mutation, unchanged full storage snapshot, unchanged recents, existing session retained, and separate actual browser-quota-model failure behavior. Executed the exact existing section and mock helper against exact production source (22 assertions)."
+        "note": "Both original test edits compared: current section 7 checks impossible insertion and replacement without any mutation, unchanged full storage snapshot, unchanged recents, existing session retained, and separate actual browser-quota-model failure behavior. Executed the exact existing section and mock helper against exact production source (22 assertions).",
+        "scopeCorrection": "Initial two C1 scenarios only; round26 expands to full section 7 and strict cycle comparison."
+      },
+      "round26Followup": {
+        "head": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
+        "replay": {
+          "commit": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
+          "path": "docs/audit/repro-pr-9993-round25.mjs",
+          "blob": "98f45eb69ff166d2114212eb2ce7a0945e9ebcb4",
+          "command": "node docs/audit/repro-pr-9993-round25.mjs",
+          "execution": "Exact full section 7, strict recursive own-key equality cycle checks, and actual memory+WAL classes executed in isolated V8 with injected UTF-8 codecs. Node CLI wrapper not independently executed."
+        },
+        "originalPatchLedgerPath": "docs/audit/original-patch-ledgers/group-17.json",
+        "assertions": 64,
+        "sharedGroup": "delta-session-round26",
+        "note": "Full section 7 now executed (54 assertions), cycle comparison uses strict deep equality (10). Previous round25 scope was only the initial two C1 scenarios, not full section 7; corrected here. Original patch ledger attached as exact blob at immutable path."
       }
     },
     {
@@ -8361,5 +8410,24 @@
       "execution": "Exact canonical section 7 and cycle verification function executed in isolated V8 with UTF-8 encoder and equivalent assertion host; native Node wrapper persisted but not independently executed. Manual snapshot audit replay, not replacement for canonical CI."
     },
     "scope": "Exact existing section 7 test and production cycle guards; synthetic localStorage. No real browser quota or canonical CI."
+  },
+  "round26": {
+    "head": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
+    "previousLedger": "855b55e62992e8d07c82f5c9b28a8fe048c5977e",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 424,
+    "provisional": 3,
+    "assertions": 99,
+    "replayedAssertions": 64,
+    "totalExecutedAssertions": 163,
+    "replay": {
+      "commit": "57716fe9c7be94e5410ee271f2c159f0e7a6141b",
+      "path": "docs/audit/repro-pr-9993-round25.mjs",
+      "blob": "98f45eb69ff166d2114212eb2ce7a0945e9ebcb4",
+      "command": "node docs/audit/repro-pr-9993-round25.mjs",
+      "execution": "Exact full section 7, strict recursive own-key equality cycle checks, and actual memory+WAL classes executed in isolated V8 with injected UTF-8 codecs. Node CLI wrapper not independently executed."
+    },
+    "scope": "Three review issues corrected. Exact provenance attached. V8 execution only; independent Node CLI and real browser quota not executed in this round."
   }
 }
