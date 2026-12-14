@@ -1,7 +1,7 @@
 {
-  "head": "1205bf8ef319cce88f979fb67901896e6ee4a82f",
+  "head": "0d61152b558c51a2c70d0e9ce84ab28d5ce2d770",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "0cfdebf83738796ff43026a9a99d60345f35e0bf",
+  "previousLedger": "50465f772e054d82e702f72fa32ffe81e90c6896",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 356,
+    "unresolved": 354,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "candidate_only": 1,
@@ -30,6 +30,7 @@
     "reviewed_unresolved_round2": 71,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round24": 1,
+    "bounded_execution_retained_round25": 2,
     "bounded_execution_retained_round9": 4,
     "bounded_execution_retained_round18": 1,
     "contract_reconciled_round8": 2,
@@ -100,9 +101,9 @@
       "selected": 62,
       "static": 22,
       "fixed": 2,
-      "retained": 11,
+      "retained": 13,
       "provisional": 1,
-      "reviewedOpen": 40,
+      "reviewedOpen": 38,
       "notSelectedOpen": 98
     },
     "9": {
@@ -2465,10 +2466,29 @@
       "blob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round25",
       "round3Id": "n13",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round25PreviousStatus": "unresolved",
+      "note": "Historical batch-8 cycle guards and oversize preflight retained; see round25Evidence.",
+      "round25Evidence": {
+        "head": "0d61152b558c51a2c70d0e9ce84ab28d5ce2d770",
+        "testedBlob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
+        "productionBlob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
+        "canonicalTestBlob": "1f0a4bcd87b9daf0a17748e9c73e7b5e5c3e10ed",
+        "originalPatchLedger": "027768ad36e8a86e8a8951e526c703228892997e",
+        "sharedAssertions": 32,
+        "sharedGroup": "delta-session-round25",
+        "replay": {
+          "commit": "0d61152b558c51a2c70d0e9ce84ab28d5ce2d770",
+          "path": "docs/audit/repro-pr-9993-round25.mjs",
+          "blob": "abaefbfd94f11ed39a34bc1bf1898513de827590",
+          "command": "node docs/audit/repro-pr-9993-round25.mjs",
+          "execution": "Exact canonical section 7 and cycle verification function executed in isolated V8 with UTF-8 encoder and equivalent assertion host; native Node wrapper persisted but not independently executed. Manual snapshot audit replay, not replacement for canonical CI."
+        },
+        "note": "All three outstanding historical edits compared: recursive cycle guard and cleanup retained and extended to collections; oversize preflight before eviction retained. Ten cycle/shared-reference checks (arrays, objects, mutual cycles, collections, repeated noncyclic references, seen cleanup); 22 shared canonical section-7 quota assertions. Total 32 unique assertions, not doubled. Synthetic storage, no real browser quota or canonical CI claim."
+      }
     },
     {
       "batch": 5,
@@ -7811,10 +7831,29 @@
       "blob": "1f0a4bcd87b9daf0a17748e9c73e7b5e5c3e10ed",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round25",
       "round3Id": "n11",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round25PreviousStatus": "unresolved",
+      "note": "Historical oversize preservation assertions retained and strengthened in current canonical test section 7.",
+      "round25Evidence": {
+        "head": "0d61152b558c51a2c70d0e9ce84ab28d5ce2d770",
+        "testedBlob": "1f0a4bcd87b9daf0a17748e9c73e7b5e5c3e10ed",
+        "productionBlob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
+        "canonicalTestBlob": "1f0a4bcd87b9daf0a17748e9c73e7b5e5c3e10ed",
+        "originalPatchLedger": "5ff62c2e946bbf043b479897e15d7c377a90ab63",
+        "sharedAssertions": 32,
+        "sharedGroup": "delta-session-round25",
+        "replay": {
+          "commit": "0d61152b558c51a2c70d0e9ce84ab28d5ce2d770",
+          "path": "docs/audit/repro-pr-9993-round25.mjs",
+          "blob": "abaefbfd94f11ed39a34bc1bf1898513de827590",
+          "command": "node docs/audit/repro-pr-9993-round25.mjs",
+          "execution": "Exact canonical section 7 and cycle verification function executed in isolated V8 with UTF-8 encoder and equivalent assertion host; native Node wrapper persisted but not independently executed. Manual snapshot audit replay, not replacement for canonical CI."
+        },
+        "note": "Both original test edits compared: current section 7 checks impossible insertion and replacement without any mutation, unchanged full storage snapshot, unchanged recents, existing session retained, and separate actual browser-quota-model failure behavior. Executed the exact existing section and mock helper against exact production source (22 assertions)."
+      }
     },
     {
       "batch": 9,
@@ -8305,5 +8344,22 @@
       "execution": "Exact verify function executed in isolated V8 with injected UTF-8 encoder for ASCII storage fixtures; native Node TextEncoder wrapper persisted, not independently executed in Node CLI. Manual exact-snapshot audit replay, not canonical CI."
     },
     "scope": "Fixed test host; delta-session batch 5 verified, historical batch summary preserved and current per-batch totals rebuilt from rows; router review contract documented. No fresh Chromium/Node CLI/canonical CI."
+  },
+  "round25": {
+    "head": "0d61152b558c51a2c70d0e9ce84ab28d5ce2d770",
+    "previousLedger": "50465f772e054d82e702f72fa32ffe81e90c6896",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 425,
+    "provisional": 3,
+    "assertions": 32,
+    "replay": {
+      "commit": "0d61152b558c51a2c70d0e9ce84ab28d5ce2d770",
+      "path": "docs/audit/repro-pr-9993-round25.mjs",
+      "blob": "abaefbfd94f11ed39a34bc1bf1898513de827590",
+      "command": "node docs/audit/repro-pr-9993-round25.mjs",
+      "execution": "Exact canonical section 7 and cycle verification function executed in isolated V8 with UTF-8 encoder and equivalent assertion host; native Node wrapper persisted but not independently executed. Manual snapshot audit replay, not replacement for canonical CI."
+    },
+    "scope": "Exact existing section 7 test and production cycle guards; synthetic localStorage. No real browser quota or canonical CI."
   }
 }
