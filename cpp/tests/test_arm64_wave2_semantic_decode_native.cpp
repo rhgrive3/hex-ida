@@ -146,13 +146,23 @@ int main() {
                               0x97FFFFDAu, 0xB94043E0u, 0xA8C57BFDu, kRet};
     const std::string c_fr = decompile_ok(fr_fn, "test_frame_record_escape");
     const auto assert_observable_frame = [](const std::string& code) {
-      const auto body = code.find('{');
+      const auto body = code.find(")\n{");
       assert(body != std::string::npos);
       assert(code.find("stack_frame", body) != std::string::npos);
       assert(code.find("in_x29", body) != std::string::npos);
       assert(code.find("in_x30", body) != std::string::npos);
+      // #10016: entry FP/LR must be observable but never extra C parameters
+      // in Display (wave10-frame-coverage, macho-sample-arm64::_main).
+      assert(code.find("in_x29") > body && code.find("in_x30") > body);
+      assert(code.find("extern uint64_t __hex_entry_register(uint32_t);") < body);
+      assert(code.find("in_x29 = __hex_entry_register(29)", body) != std::string::npos);
+      assert(code.find("in_x30 = __hex_entry_register(30)", body) != std::string::npos);
+      assert(code.find("= in_x29;", body) != std::string::npos);
+      assert(code.find("= in_x30;", body) != std::string::npos);
     };
     assert_observable_frame(c_fr);
+    decompile_unsupported(fr_fn, "__hex_entry_register");
+    decompile_unsupported(fr_fn, "in_x29");
 
     // At SP+8, a backward displacement can still reach saved X29.
     // At SP+0, both saved values can be read with nonnegative displacements.
@@ -182,6 +192,7 @@ int main() {
     const std::string c_private = decompile_ok(fr_private_fn, "test_frame_record_private");
     assert(c_private.find("in_x29") == std::string::npos);
     assert(c_private.find("in_x30") == std::string::npos);
+    assert(c_private.find("__hex_entry_register") == std::string::npos);
   }
 
   // Cluster 8: ADCS, SBCS, NGCS (including XZR destination setting flags)

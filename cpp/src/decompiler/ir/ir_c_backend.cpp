@@ -625,6 +625,7 @@ struct LoweringCtx {
   CType* callee_in_types = nullptr;
   const uint8_t* callee_saved_spill_only = nullptr;
   uint8_t* callee_saved_local_used = nullptr;
+  mutable bool frame_entry_used[2]{}; // Display-only x29 (FP) and x30 (LR) snapshots.
   bool objc_c_syntax = false;
   bool emit_stdint_header = false;
   bool promote_sp = false;
@@ -769,7 +770,15 @@ struct LoweringCtx {
         callee_saved_local_used[sl] = 1u;
         nb[n++] = 's'; nb[n++] = 'a'; nb[n++] = 'v'; nb[n++] = 'e'; nb[n++] = 'd'; nb[n++] = '_';
       } else {
-        callee_in_used[sl] = 1u;
+        // #10016: a pointer into an escaped frame can expose saved FP/LR
+        // (e.g. SP+16 in macho-sample-arm64::_main). Keep both stores, but
+        // don't turn implicit machine state into C arguments, including on
+        // self-calls. Recompile keeps explicit inputs. See Wave 2 cluster 7b.
+        if (display_abi_gaps && sl >= kSlotX0 + 29u && sl <= kSlotX30) {
+          frame_entry_used[sl - (kSlotX0 + 29u)] = true;
+        } else {
+          callee_in_used[sl] = 1u;
+        }
         nb[n++] = 'i'; nb[n++] = 'n'; nb[n++] = '_';
         if (callee_in_types && !vec && callee_in_types[sl].is_known()) {
           var_ty = callee_in_types[sl];
@@ -8398,7 +8407,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
   }
   uint32_t param_count = 0u;
-  uint32_t extra_saved_locals = 0u;
+  uint32_t extra_saved_locals = lctx.frame_entry_used[0] + lctx.frame_entry_used[1];
   for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
     if (callee_saved_local_used[sl] != 0u) ++extra_saved_locals;
   }
@@ -8523,6 +8532,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     for (uint32_t k = 0u; k < extra_call_ret_count; ++k) {
       locals[li++] = extra_call_ret_decls[k];
     }
+  }
+  for (uint32_t i = 0u; i < 2u; ++i) {
+    if (!lctx.frame_entry_used[i]) continue;
+    const CType ty = callee_in_types[kSlotX0 + 29u + i].is_known()
+        ? callee_in_types[kSlotX0 + 29u + i] : CType::u(64u);
+    CExpr* reg = builder.make_const_int(29u + i, CType::u(32u), false, false, 0ULL, input.entry_block);
+    const auto local = i == 0u ? hex::StringView("in_x29") : hex::StringView("in_x30");
+    const auto helper = hex::StringView("__hex_entry_register");
+    if (name_table_has_name(&name_table, helper.data(), helper.size()) ||
+        name_table_has_name(&name_table, local.data(), local.size())) {
+      ++res.unhandled_op_count; // Never rebind an existing identifier to an implicit input.
+    }
+    CExpr* entry = builder.make_call(helper, &reg, 1u, CType::u(64u), 0ULL, input.entry_block);
+    if (!ty.equals(CType::u(64u))) entry = lctx.required_cast(ty, entry, 0ULL, input.entry_block);
+    locals[li++] = builder.make_decl(local, ty, entry, {}, 0ULL, input.entry_block, false);
   }
   if (extra_saved_locals > 0u) {
     for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
@@ -8719,6 +8743,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.arm64_fp_to_int_helper = uses_arm64_fp_to_int || neon_fp_to_int || neon_fp_helpers;
   func_ast.arm64_fp_minmax_helper = uses_arm64_fp_minmax;
   func_ast.arm64_svc_helper = uses_arm64_svc;
+  func_ast.arm64_entry_register_helper = lctx.frame_entry_used[0] || lctx.frame_entry_used[1];
   func_ast.arm64_q_helpers = q_helpers;
   func_ast.arm64_math_header = uses_math_header;
   func_ast.arm64_ret_typedef_mask = ret_typedef_mask;
