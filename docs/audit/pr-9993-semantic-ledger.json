@@ -1,7 +1,7 @@
 {
-  "head": "84e88b1b11b871be9cfd96259c837330db988d1c",
+  "head": "e65970ef2334b2780a37fa7def5eb7e32392062b",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "cc1528884514b22de242830bf386c3c362d8fbc8",
+  "previousLedger": "63f60fd3bc443bbabfeab95511828255eff1cb17",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -36,8 +36,8 @@
     "limited_execution_retained_round3": 3,
     "contract_reconciled_round11": 3,
     "bounded_execution_retained_round11": 1,
-    "bounded_execution_retained_round10": 3,
-    "contract_reconciled_round10": 1
+    "bounded_execution_retained_round10": 2,
+    "contract_reconciled_round10": 2
   },
   "batches": {
     "4": {
@@ -7055,7 +7055,7 @@
       "blob": "0ee933bf60cf69eab281a9c730d82e28deb447ec",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "bounded_execution_retained_round10",
+      "status": "contract_reconciled_round10",
       "round3Id": "n29",
       "round3Selected": true,
       "round3Evidence": "Not fully resolved in round 3; previous status retained.",
@@ -7064,7 +7064,8 @@
         "source": "5dddcc27c77c0573e3f680529e3160f66a3deb17",
         "assertions": 36,
         "method": "Actual original/current mergeGlobals, nine address values x four caps, malformed and null entries ignored, address normalization and unnamed display text compared. Current exact nonnegative address and reference-count validation additionally stricter; no whole UI execution."
-      }
+      },
+      "round11Classification": "Cubic P2: classify stricter address/reference-count input contract separately from exact original intent retention; bounded production checks only."
     },
     {
       "batch": 4,
@@ -7741,6 +7742,7 @@
       "minimum": 97,
       "fullBytes": 10374,
       "method": "503 cap cases x 4 assertions (byte length and cap, opening/closing document, actual row counts, truncation status), ten count normalization checks, five malformed model/invalid date checks, 96 impossible caps rejected. Same shared suite counted once across four related rows."
-    }
+    },
+    "reviewCorrection": "Globals row relabeled as contract reconciliation, not retained; counts corrected."
   }
 }
