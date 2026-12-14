@@ -1,7 +1,7 @@
 {
-  "head": "e471dd7a14fe0b1bed18d5fff7318b0e919dd6ec",
+  "head": "8b0a8ce2ba4ab65c2196e53087f38a11d38f848b",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "8ccefa4ab9768b2ef6eb223e11ccbc6c52d028da",
+  "previousLedger": "0de2a8893764c814954819e619984b0385bc6153",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -27,7 +27,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 76,
+    "reviewed_unresolved_round2": 75,
     "bounded_execution_retained_round9": 4,
     "contract_reconciled_round8": 2,
     "contract_reconciled_round12": 2,
@@ -40,7 +40,8 @@
     "bounded_execution_retained_round11": 1,
     "bounded_execution_retained_round10": 2,
     "contract_reconciled_round10": 2,
-    "candidate_fixed_round2": 1
+    "candidate_fixed_round2": 1,
+    "bounded_execution_retained_round14": 1
   },
   "batches": {
     "4": {
@@ -7214,7 +7215,7 @@
       "blob": "ee76dd32b1c1804679f747798c36726895c75c47",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round14",
       "round2Index": 119,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -7231,7 +7232,14 @@
       },
       "round3Id": "r119",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round14PreviousStatus": "reviewed_unresolved_round2",
+      "round14Evidence": {
+        "head": "8b0a8ce2ba4ab65c2196e53087f38a11d38f848b",
+        "base": "7fdc310f78d8264c41829cef81763067577d4cdd",
+        "source": "fe34ac0cdc63ca593cfa270e0ac5300e5aa6abe7",
+        "method": "Original edit wraps render and append in try/catch, aborts overlay, clears active popover state and rethrows original error. Current retains all four and additionally attempts controller close and mounted view destruction. Extracted exact production _mountPopover method into isolated V8, synthetic document/container/AbortController, 4 cases (render/append exception x cleanup normal/throw), 6 assertions each: original exception identity, abort once, controller close once, expected destruction count, active kind cleared, cleanup cleared. 24/24. Not full browser integration."
+      }
     },
     {
       "batch": 8,
@@ -7808,7 +7816,7 @@
     "scope": "bounded direct production execution; latest CI separate and mandatory"
   },
   "round13": {
-    "head": "e471dd7a14fe0b1bed18d5fff7318b0e919dd6ec",
+    "head": "8b0a8ce2ba4ab65c2196e53087f38a11d38f848b",
     "resolvedUnresolved": 5,
     "resolvedProvisional": 0,
     "remaining": 442,
@@ -7826,6 +7834,17 @@
       "test": "e0f84066d3034295c5fe162e80091d24b93f7566",
       "scope": "focused worker cancellation harness, not full integration",
       "formalCI": "pending"
-    }
+    },
+    "provenanceCorrection": "Both recorded repair blobs were verified at 8b0a8ce2ba4ab65c2196e53087f38a11d38f848b; e471dd7 was the pre-repair HEAD, not the repaired source commit."
+  },
+  "round14": {
+    "head": "8b0a8ce2ba4ab65c2196e53087f38a11d38f848b",
+    "previousLedger": "0de2a8893764c814954819e619984b0385bc6153",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 441,
+    "provisional": 3,
+    "assertions": 24,
+    "scope": "bounded direct production method execution; no full browser or canonical CI; slice-panel remains open because historical destroy removal differs from current lifecycle"
   }
 }
