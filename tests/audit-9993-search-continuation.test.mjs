@@ -167,6 +167,10 @@ test('#9993: search field labels preserve exact offsets and omit invalid numeric
     {name:'offsetfixture_bigint',offset:9007199254740993n},
     {name:'offsetfixture_rounded',offset:2 ** 53},
     {name:'offsetfixture_object',offset:[42]},
+    {name:'offsetfixture_fraction',offset:3.7},
+    {name:'offsetfixture_exponent',offset:'1e3'},
+    {name:'offsetfixture_decimal',offset:'3.0'},
+    {name:'offsetfixture_zero',offset:0},
   ];
   const rows = unifiedSearch({fields},'offsetfixture').items;
   const sub = name => rows.find(r=>r.name==='offsetfixture_'+name)?.sub;
@@ -175,6 +179,10 @@ test('#9993: search field labels preserve exact offsets and omit invalid numeric
   assert.equal(sub('bigint'),'+0x20000000000001');
   assert.equal(sub('rounded'),'');
   assert.equal(sub('object'),'');
+  assert.equal(sub('fraction'),'');
+  assert.equal(sub('exponent'),'');
+  assert.equal(sub('decimal'),'');
+  assert.equal(sub('zero'),'+0x0');
 });
 
 
@@ -201,7 +209,8 @@ test('#9993: stop during a later page preserves the count of retained search mat
   assert.equal(go.textContent,t('btn.stop'));
   go.click();
   assert.ok(body.querySelectorAll('.hint').some(n=>n.textContent===t('search.stopped',{n:2})));
-  secondPage({value:[],completeness:'partial',page:{next:null}});
+  secondPage({value:[{addr:3n,text:'needle c'}],completeness:'partial',page:{next:null}});
   await flush();
+  assert.ok(body.querySelectorAll('.hint').some(n=>n.textContent===t('search.stopped',{n:2})));
   body.querySelector('.sheet-done')?.click();
 });

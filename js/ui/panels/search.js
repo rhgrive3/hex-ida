@@ -56,20 +56,11 @@ function formatAddrSub(addr) {
 }
 
 function formatOffsetSub(offset) {
-  if (offset == null || typeof offset === 'boolean' || (typeof offset === 'string' && !offset.trim())) return null;
+  // #9993: 3.7 and '1e3' are not exact integer offset representations.
+  // Use the same strict conversion as addresses; never round or coerce.
   const big = toBigIntStrict(offset);
-  if (big != null) {
-    return big < 0n ? `-0x${(-big).toString(16)}` : `+0x${big.toString(16)}`;
-  }
-  // #9993: field labels must not display rounded or object-coerced offsets.
-  if (typeof offset !== 'number' && typeof offset !== 'string') return null;
-  const num = Number(offset);
-  if (Number.isFinite(num)) {
-    const int = Math.trunc(num);
-    if (!Number.isSafeInteger(int)) return null;
-    return int < 0 ? `-0x${Math.abs(int).toString(16)}` : `+0x${int.toString(16)}`;
-  }
-  return null;
+  if (big == null) return null;
+  return big < 0n ? `-0x${(-big).toString(16)}` : `+0x${big.toString(16)}`;
 }
 
 function collectFunctions(app, seenClasses) {

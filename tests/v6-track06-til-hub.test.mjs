@@ -566,6 +566,21 @@ await test('Swift signature kind agrees with the declared type kind (#9993)', ()
 // ---------------------------------------------------------------------------
 // 8. SDK Fingerprinting & Deterministic Matching
 // ---------------------------------------------------------------------------
+await test('Swift C exports agree with SDK IR across target architecture aliases (#9993)', () => {
+  for (const [triple, expected] of [
+    ['x86_64h-apple-macosx13.0', CALL_CONV.SYSV_X64_WIN64],
+    ['x86_64-apple-macosx13.0', CALL_CONV.SYSV_X64_WIN64],
+    ['arm64-apple-ios17.0', CALL_CONV.AAPCS64],
+  ]) {
+    const parsed = parseSwiftInterface('// swift-module-flags: -target ' + triple + ' -module-name Example\n@_cdecl("example") public func exported(value: Int) -> Int\n');
+    const fn = parsed.functions.find(entry => entry.cdeclName === 'example');
+    assert.ok(fn);
+    assert.equal(fn.callConv, expected);
+    const ir = swiftInterfaceToSdkIrUnit(parsed);
+    assert.equal(ir.functions.find(entry => entry.name === 'example')?.callConv, expected);
+  }
+});
+
 await test('SDK fingerprinting & matching across iOS, Android NDK, Linux glibc, Unity IL2CPP', () => {
   const catalog = [
     {

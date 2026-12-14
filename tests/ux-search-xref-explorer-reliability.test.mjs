@@ -171,7 +171,9 @@ test('#9993: string search sees edited text, replacement rows and blank-page met
   const replacement={text:'beta'};
   rows[0]=replacement;
   assert.equal((await queryStrings(rows,'beta'))[0],replacement);
-  const page=await queryStrings(rows,'',{offset:0,limit:1});
+  const page=await queryStrings(rows,'',{offset:1,limit:1});
+  assert.equal(page.length,0);
+  assert.deepEqual(page.queryPage,{offset:1,limit:1,returned:0,total:null,next:null});
   assert.equal(page.scannedRegions,1);
   assert.equal(page.totalRegions,2);
   assert.equal(page.complete,false);

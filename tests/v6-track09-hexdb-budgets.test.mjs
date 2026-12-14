@@ -1118,7 +1118,7 @@ test('MemoryBudget: tracks WASM/JS/HEX-DB usage, triggers priority LRU eviction 
 // ---------------------------------------------------------------------------
 
 
-test('#9993: emergency zero-byte eviction clears zero-length entries', async () => {
+test('Characterization: emergency zero-byte eviction clears zero-length entries', async () => {
   const db = new HexDbMemoryBackend({maxBytes:100});
   await db.open();
   await db.put('func_table','nonempty',new Uint8Array([1,2]));

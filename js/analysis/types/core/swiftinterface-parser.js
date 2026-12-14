@@ -15,6 +15,13 @@ import {
   hexPtr,
 } from './til-lite-data.js';
 
+// #9993: x86_64h-apple-macosx uses the same C ABI as x86_64; both
+// parser and SDK IR must agree (v6-track06-til-hub, C export target test).
+function swiftCExportCallConv(targetTriple) {
+  return /^(?:x86_64h?|amd64|x64)(?:-|$)/i.test(targetTriple || '')
+    ? CALL_CONV.SYSV_X64_WIN64 : CALL_CONV.AAPCS64;
+}
+
 const SWIFT_TYPE_MAP = new Map([
   ['Void', makeHexTypeId({ baseTilId: TIL_PRIM.VOID })],
   ['()', makeHexTypeId({ baseTilId: TIL_PRIM.VOID })],
@@ -291,8 +298,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
   }
 
   // #9993: a C export on x86_64 must carry the same ABI as its SDK IR entry.
-  const isX64Target = /^(?:x86_64|amd64|x64)(?:-|$)/i.test(targetTriple);
-  const cCallConv = isX64Target ? CALL_CONV.SYSV_X64_WIN64 : CALL_CONV.AAPCS64;
+  const cCallConv = swiftCExportCallConv(targetTriple);
 
   // Strip comments while preserving string literals and newlines (HEX-748)
   const noComments = stripSwiftComments(text);
@@ -533,8 +539,7 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
   const functions = [];
   const selectors = [];
 
-  const isX64Target = /^(?:x86_64|amd64|x64)(?:-|$)/i.test(parsed.targetTriple || '');
-  const cCallConv = isX64Target ? CALL_CONV.SYSV_X64_WIN64 : CALL_CONV.AAPCS64;
+  const cCallConv = swiftCExportCallConv(parsed.targetTriple);
 
   for (const t of parsed.types) {
     const tid = nextTid++;
