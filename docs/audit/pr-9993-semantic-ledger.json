@@ -1,7 +1,7 @@
 {
-  "head": "b1cabb185fe3160202d2a6b83bcf7eda65e4da88",
+  "head": "1d6d57dd48afe5bf34260a2010d672079612b2db",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "9966ea793144e2ecfa56e86dd2ca7b1b2898eac1",
+  "previousLedger": "99fb6ba3c5178ff97bbceb044dfae5a5f496f427",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,15 +17,16 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 374,
+    "unresolved": 372,
     "static_intent_retained": 20,
     "candidate_only": 1,
     "limited_execution_retained": 5,
     "limited_default_retained": 1,
     "partial_candidate_repair": 1,
     "bounded_execution_retained_round7": 3,
+    "bounded_execution_retained_round8": 4,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 80,
+    "reviewed_unresolved_round2": 78,
     "candidate_fixed_round3": 8,
     "candidate_fixed_round2": 4,
     "bounded_execution_retained_round5": 4,
@@ -1892,7 +1893,12 @@
       "blob": "491354318a9c2e0eb9ed15a3e455164b6d00627d",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round8",
+      "round8Evidence": {
+        "source": "1e873470efa95e97ea11cbdc906d3caeaaf5ff90",
+        "assertions": 989,
+        "method": "Production original/current detection with actual current ByteView, 4 fat magic values x 5 counts x 7 sizes x 7 probe options and 9 archive-prefix lengths. Identical results for archive identification, prefix-size bounds, endian and 32/64-bit first-slice archive handling. Newer PE/CLR detection intentionally outside scope."
+      }
     },
     {
       "batch": 8,
@@ -3351,7 +3357,7 @@
       "blob": "8f0181106588b80d35510fc04b1d86517e199862",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round8",
       "round2Index": 34,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -3368,7 +3374,12 @@
       },
       "round3Id": "r34",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round8Evidence": {
+        "source": "894504c90651604dbcbb313ec80d7478f185ed98",
+        "assertions": 2528,
+        "method": "Actual production AST constructors and recognizers: 1152 original/current clamp comparisons, 576 absorption forms intentionally rejected by current implementation per tests/phase8/foundation/issue-4159-nested-clamp.test.mjs, and 800 original/current bit-extract mask comparisons across widths/masks/shifts. Constant normalization and bound ordering preserved; removal of unsound absorption result reconciles original with canonical regression contract."
+      }
     },
     {
       "batch": 4,
@@ -4344,7 +4355,7 @@
       "blob": "63afe7127f7542f6348d78110a09cca0103ff876",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round8",
       "round2Index": 52,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -4361,7 +4372,12 @@
       },
       "round3Id": "r52",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round8Evidence": {
+        "source": "f62fb88d03bb6200bc89d6dfafdeedd3bbba19fb",
+        "assertions": 2604,
+        "method": "Production original/current conditional flow with synthetic boundary index, 2592 comparisons across 12 opcodes, PC, nonzero displacement, operand formats, scan completeness and boundary sets; 12 extra checks verify newer zero-offset rejection. Branch collapse when true and false destinations match retained; full decoder integration not executed."
+      }
     },
     {
       "batch": 4,
@@ -7262,13 +7278,18 @@
     {
       "batch": 7,
       "path": "js/worker-budget.js",
-      "blob": "11543e19c7706f30d49cf435d001fe8d778f2687",
+      "blob": "52624a1a5b885befc90bb1526ae87d92f20f877b",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round8",
       "round7Evidence": {
         "status": "still unresolved",
         "method": "Original/current differential check returned 864 equal and 48 unequal assertions. Reproduce discrepancy against canonical runtime and inspect exact input/sequence; do not mark resolved."
+      },
+      "round8Evidence": {
+        "source": "8a7061dc0a0834904f86d44ac99a7ca2515d2c89",
+        "assertions": 1121,
+        "method": "Prior 48 differential mismatches traced to removal of global sticky stop in take(). Existing tests/phase4/worker-budget-strict-numeric.test.mjs explicitly require other dimensions to remain usable after a cap; original sticky stop conflicts. Direct current production execution: 41 checks on malformed wall limits, invalid dimension limits, independent-dimension admission and first truncation reason; 1080 checks of per-dimension admission and accounting across six dimensions, ten limits and nine amounts. Strict cap and truncation reporting retained, global stop superseded by documented independent dimension contract."
       }
     },
     {
@@ -7590,5 +7611,13 @@
     "remaining": 454,
     "previousLedger": "9966ea793144e2ecfa56e86dd2ca7b1b2898eac1",
     "scope": "bounded production JS checks, not full integration"
+  },
+  "round8": {
+    "head": "1d6d57dd48afe5bf34260a2010d672079612b2db",
+    "resolved": 4,
+    "assertions": 7242,
+    "remaining": 450,
+    "previousLedger": "99fb6ba3c5178ff97bbceb044dfae5a5f496f427",
+    "scope": "bounded production JS checks, not full integration; two deliberate contract reconciliations"
   }
 }
