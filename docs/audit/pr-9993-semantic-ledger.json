@@ -1,7 +1,7 @@
 {
-  "head": "5ab753de9d68bb4285e05502ed49d3d2ddb0f51c",
+  "head": "1205bf8ef319cce88f979fb67901896e6ee4a82f",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "8d4ce7531739993de419bca2c9cd069c7d90e2a3",
+  "previousLedger": "0cfdebf83738796ff43026a9a99d60345f35e0bf",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -27,8 +27,9 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 72,
+    "reviewed_unresolved_round2": 71,
     "bounded_execution_retained_round19": 1,
+    "bounded_execution_retained_round24": 1,
     "bounded_execution_retained_round9": 4,
     "bounded_execution_retained_round18": 1,
     "contract_reconciled_round8": 2,
@@ -56,57 +57,63 @@
   "batches": {
     "4": {
       "total": 139,
-      "selected": 39,
-      "static": 17,
+      "selected": 48,
+      "static": 25,
       "fixed": 0,
-      "reviewedOpen": 22,
-      "notSelectedOpen": 90,
-      "priorOther": 10
+      "retained": 17,
+      "provisional": 0,
+      "reviewedOpen": 21,
+      "notSelectedOpen": 76
     },
     "5": {
       "total": 64,
-      "selected": 24,
-      "static": 11,
+      "selected": 35,
+      "static": 15,
       "fixed": 0,
-      "reviewedOpen": 13,
-      "notSelectedOpen": 36,
-      "priorOther": 4
+      "retained": 8,
+      "provisional": 0,
+      "reviewedOpen": 16,
+      "notSelectedOpen": 25
     },
     "6": {
       "total": 42,
-      "selected": 8,
+      "selected": 9,
       "static": 4,
       "fixed": 0,
+      "retained": 4,
+      "provisional": 0,
       "reviewedOpen": 4,
-      "notSelectedOpen": 33,
-      "priorOther": 1
+      "notSelectedOpen": 30
     },
     "7": {
       "total": 86,
-      "selected": 20,
-      "static": 6,
-      "fixed": 2,
-      "reviewedOpen": 12,
-      "notSelectedOpen": 64,
-      "priorOther": 2
+      "selected": 33,
+      "static": 7,
+      "fixed": 1,
+      "retained": 7,
+      "provisional": 2,
+      "reviewedOpen": 20,
+      "notSelectedOpen": 49
     },
     "8": {
       "total": 174,
-      "selected": 43,
-      "static": 17,
+      "selected": 62,
+      "static": 22,
       "fixed": 2,
-      "reviewedOpen": 24,
-      "notSelectedOpen": 122,
-      "priorOther": 9
+      "retained": 11,
+      "provisional": 1,
+      "reviewedOpen": 40,
+      "notSelectedOpen": 98
     },
     "9": {
       "total": 63,
-      "selected": 16,
-      "static": 3,
+      "selected": 25,
+      "static": 6,
       "fixed": 0,
+      "retained": 9,
+      "provisional": 0,
       "reviewedOpen": 13,
-      "notSelectedOpen": 44,
-      "priorOther": 3
+      "notSelectedOpen": 35
     }
   },
   "execution": {
@@ -2408,9 +2415,9 @@
       "blob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round24",
       "round2Index": 132,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "All historical batch-5 delta-session changes retained in bounded replay. Previous eviction mismatch was a missing TextEncoder/Buffer fixture, not a production defect; see round24Evidence.",
       "round2Evidence": {
         "sourceSha": "7b4362b8ef621e15f172935bddb9e84a217725d0",
         "edits": [
@@ -2432,7 +2439,25 @@
       },
       "round3Id": "r132",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round24PreviousStatus": "reviewed_unresolved_round2",
+      "round24HistoricalNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "round24Evidence": {
+        "head": "1205bf8ef319cce88f979fb67901896e6ee4a82f",
+        "testedBlob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
+        "baseBlob": "427675ec4769b027e14a62acfa0b5b27084894ea",
+        "sourceHead": "5d087eddcdec6e9c3d79d430af473135cb0e51c6",
+        "sourceBlob": "e849921ffa489c2cceaf2702f925fb31df74cc8f",
+        "assertions": 152,
+        "replay": {
+          "commit": "1205bf8ef319cce88f979fb67901896e6ee4a82f",
+          "path": "docs/audit/repro-pr-9993-round24.mjs",
+          "blob": "1ba170d1caf62141afec03f985f9a2b87c4892b1",
+          "command": "node docs/audit/repro-pr-9993-round24.mjs",
+          "execution": "Exact verify function executed in isolated V8 with injected UTF-8 encoder for ASCII storage fixtures; native Node TextEncoder wrapper persisted, not independently executed in Node CLI. Manual exact-snapshot audit replay, not canonical CI."
+        },
+        "note": "Complete historical base/source line diff examined: Set/Map conversion, four timestamp paths, history truncation/index rebasing, oversize preflight, recents retry/eviction. Earlier V8 fixture lacked TextEncoder and Buffer; byteLengthUtf8 threw inside _measureLsUsage's catch, producing zero measured bytes and no evictable entries. Reproduced actual trace, then supplied UTF-8 encoder and asserted measured entries/bytes before testing. 152 checks passed; no production change justified for this mismatch. Bounded synthetic storage; real storage quota behavior, malformed history index after filtering, independent batch 8, canonical CI remain outside scope."
+      }
     },
     {
       "batch": 8,
@@ -7253,6 +7278,12 @@
           "execution": "Round 23 previously reported 10 isolated Chromium scenarios and 208 assertions passing; this publication step independently retrieved the exact committed replay and source blobs, not a fresh Chromium rerun. Requires Python Playwright and Chromium. Manual exact-snapshot artifact, not canonical CI."
         },
         "note": "Ten historical changed/unanchored edits compared. Outer capture only; nested transaction shares committed base depth/maxDepth/stack, publishes only final successful destination, cleans navigation frames in finally. Owned hash depth synchronized, mismatched capture and pending restore protected. Prior round isolated Chromium replay reports eight nested cases, one owned hash/restore case, one failed pop rollback/retry case. Exact source and replay blobs re-fetched for publication. Full application browser integration and canonical CI not established."
+      },
+      "round24Review": {
+        "comment": 4917724182,
+        "head": "e7e89edc627e5d4757118c8a30f3263b37f05072",
+        "disposition": "retain historical batch-8 contract",
+        "note": "Historical batch-8 exact edit `const nextDepth = replace ? baseDepth : baseDepth + 1;` intentionally bases the final nested call's replace intent on the committed base. The round23 pinned replay explicitly asserts replace/sequenceReplace depth zero, no phantom forward, and unchanged native history length. Outer-push-wins would change the historical contract and those expectations. No production change made for this review; this is an explicit contract decision, not a new Chromium run."
       }
     },
     {
@@ -8200,5 +8231,79 @@
       "execution": "Round 23 previously reported 10 isolated Chromium scenarios and 208 assertions passing; this publication step independently retrieved the exact committed replay and source blobs, not a fresh Chromium rerun. Requires Python Playwright and Chromium. Manual exact-snapshot artifact, not canonical CI."
     },
     "scope": "Previously executed isolated Chromium replay, published now; full app integration/canonical CI not verified."
+  },
+  "historicalBatchSummaryRound2And3": {
+    "4": {
+      "total": 139,
+      "selected": 39,
+      "static": 17,
+      "fixed": 0,
+      "reviewedOpen": 22,
+      "notSelectedOpen": 90,
+      "priorOther": 10
+    },
+    "5": {
+      "total": 64,
+      "selected": 24,
+      "static": 11,
+      "fixed": 0,
+      "reviewedOpen": 13,
+      "notSelectedOpen": 36,
+      "priorOther": 4
+    },
+    "6": {
+      "total": 42,
+      "selected": 8,
+      "static": 4,
+      "fixed": 0,
+      "reviewedOpen": 4,
+      "notSelectedOpen": 33,
+      "priorOther": 1
+    },
+    "7": {
+      "total": 86,
+      "selected": 20,
+      "static": 6,
+      "fixed": 2,
+      "reviewedOpen": 12,
+      "notSelectedOpen": 64,
+      "priorOther": 2
+    },
+    "8": {
+      "total": 174,
+      "selected": 43,
+      "static": 17,
+      "fixed": 2,
+      "reviewedOpen": 24,
+      "notSelectedOpen": 122,
+      "priorOther": 9
+    },
+    "9": {
+      "total": 63,
+      "selected": 16,
+      "static": 3,
+      "fixed": 0,
+      "reviewedOpen": 13,
+      "notSelectedOpen": 44,
+      "priorOther": 3
+    }
+  },
+  "batchSummaryDefinition": "Current mutually exclusive counts derived from all rows: static = static/documentation dispositions; fixed = repaired/fixed dispositions excluding provisional; retained = other resolved dispositions; provisional = candidate_only/partial_candidate_repair/candidate_fixed_round2; reviewedOpen = unresolved rows with round2Index or round3Selected; notSelectedOpen = other unresolved; selected = union of round2Index and round3Selected (may overlap disposition categories).",
+  "round24": {
+    "head": "1205bf8ef319cce88f979fb67901896e6ee4a82f",
+    "previousLedger": "0cfdebf83738796ff43026a9a99d60345f35e0bf",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 427,
+    "provisional": 3,
+    "assertions": 152,
+    "replay": {
+      "commit": "1205bf8ef319cce88f979fb67901896e6ee4a82f",
+      "path": "docs/audit/repro-pr-9993-round24.mjs",
+      "blob": "1ba170d1caf62141afec03f985f9a2b87c4892b1",
+      "command": "node docs/audit/repro-pr-9993-round24.mjs",
+      "execution": "Exact verify function executed in isolated V8 with injected UTF-8 encoder for ASCII storage fixtures; native Node TextEncoder wrapper persisted, not independently executed in Node CLI. Manual exact-snapshot audit replay, not canonical CI."
+    },
+    "scope": "Fixed test host; delta-session batch 5 verified, historical batch summary preserved and current per-batch totals rebuilt from rows; router review contract documented. No fresh Chromium/Node CLI/canonical CI."
   }
 }
