@@ -132,6 +132,23 @@ export async function verifySha256(bytes, expectedHex) {
 // ---------------------------------------------------------------------------
 // Tier S3: In-Memory LRU Storage (always available, Opaque Origin & Node safe)
 // ---------------------------------------------------------------------------
+// #9993: every storage tier snapshots the exact byte span (including
+// Uint16Array/DataView offsets) rather than narrowing typed-array elements.
+// Reject known oversized spans before allocating; fallback conversions may
+// be live views and must be copied as well (v6-track06 regression).
+function snapshotStorageBytes(bytes, maxBytes, tier, key) {
+  const isBuffer = bytes instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer === 'function' && bytes instanceof SharedArrayBuffer);
+  const source = bytes instanceof Uint8Array ? bytes
+    : ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : isBuffer ? new Uint8Array(bytes) : null;
+  const view = source ?? new Uint8Array(bytes);
+  if (view.byteLength > maxBytes) {
+    throw new Error(`${tier}: item '${key}' (${view.byteLength}B) exceeds maxBytes (${maxBytes}B)`);
+  }
+  return new Uint8Array(view);
+}
+
 export class MemoryTilStorage {
   constructor({ maxBytes = DEFAULT_STORAGE_LIMITS.MEMORY_MAX_BYTES, maxEntries = 24 } = {}) {
     this.tier = 'memory';
@@ -157,24 +174,7 @@ export class MemoryTilStorage {
       this.totalBytes = 0;
       return false;
     }
-    // #9993: reject oversized byte buffers before copying them; the admitted
-    // payload is still snapshotted to isolate caller mutations (v6-track06).
-    const isBuffer = bytes instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer === 'function' && bytes instanceof SharedArrayBuffer);
-    // #9993: a Uint16Array/DataView represents its exact byte span, not
-    // its element values narrowed to uint8. Respect byteOffset and byteLength.
-    const source = bytes instanceof Uint8Array ? bytes
-      : ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-      : isBuffer ? new Uint8Array(bytes) : null;
-    if (source && source.byteLength > this.maxBytes) {
-      throw new Error(`MemoryTilStorage: item '${key}' (${source.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
-    }
-    // #9993: direct SharedArrayBuffer and cross-realm buffers must not alias
-    // cache storage. A fallback conversion may itself be a live view.
-    const u8 = source ? new Uint8Array(source) : new Uint8Array(bytes).slice();
-    if (u8.byteLength > this.maxBytes) {
-      throw new Error(`MemoryTilStorage: item '${key}' (${u8.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
-    }
+    const u8 = snapshotStorageBytes(bytes, this.maxBytes, 'MemoryTilStorage', key);
     if (this.entries.has(key)) {
       this.totalBytes -= this.entries.get(key).size;
       this.entries.delete(key);
@@ -347,10 +347,7 @@ export class IndexedDbTilStorage {
   }
 
   async put(key, bytes, meta = {}) {
-    const u8 = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes).slice();
-    if (u8.byteLength > this.maxBytes) {
-      throw new Error(`IndexedDbTilStorage: item '${key}' (${u8.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
-    }
+    const u8 = snapshotStorageBytes(bytes, this.maxBytes, 'IndexedDbTilStorage', key);
     const db = await this._open();
     const stamp = this._nextAccessStamp();
     const evictedKeys = [];

@@ -1138,6 +1138,17 @@ await test('#9993 batches 8-9: IndexedDB byte views, committed LRU accounting an
       return tx;
     },
   });
+  const wideBytes = new Uint8Array([99,98,0x34,0x12,0xcd,0xab,97,96]);
+  for (const input of [new Uint16Array(wideBytes.buffer,2,2),new DataView(wideBytes.buffer,2,4)]) {
+    assert.equal(await storage.put('wide',input),true);
+    assert.deepEqual([...(await storage.get('wide')).bytes],[0x34,0x12,0xcd,0xab]);
+    assert.equal(records.get('wide').size,4);
+  }
+  wideBytes.fill(0);
+  assert.deepEqual([...(await storage.get('wide')).bytes],[0x34,0x12,0xcd,0xab]);
+  await assert.rejects(storage.put('oversize',new Uint16Array(3)),/exceeds maxBytes/);
+  assert.equal(records.has('oversize'),false);
+  assert.equal(await storage.delete('wide'),true);
   const buffer = new Uint8Array([9, 1, 2, 8]).buffer;
   records.set('view', { key: 'view', bytes: new DataView(buffer, 1, 2), size: 2, lastAccess: 1 });
   records.set('invalid', { key: 'invalid', bytes: 'not bytes', size: 0, lastAccess: 0 });
