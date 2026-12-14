@@ -565,21 +565,28 @@ await test('Swift signature kind agrees with the declared type kind (#9993)', ()
 
 // ---------------------------------------------------------------------------
 await test('#9993 batch 4: selector fallback never truncates a bare multipart selector', () => {
-  const calls=[];
+  const exactCalls=[];
+  const bareCalls=[];
   const resolver=new TilLiteResolver({coreTilView:{
     lookupSelector(key) {
-      calls.push(key);
+      exactCalls.push(key);
       if(key==='*:count:') return {name:'wrong'};
-      if(key==='*:arrayWithObjects:count:') return {name:'correct'};
+      if(key==='*:arrayWithObjects:count:') return {name:'wildcard'};
+      if(key==='*:init') return {name:'wildcard-init'};
       return null;
     },
-    lookupBareSelector(key) { return key==='arrayWithObjects:count:' ? {name:'correct'} : null; },
+    lookupBareSelector(key) {
+      bareCalls.push(key);
+      return key==='arrayWithObjects:count:' ? {name:'class-qualified'} : key==='init' ? {name:'class-init'} : null;
+    },
   }});
-  assert.equal(resolver.resolveSelector('arrayWithObjects:count:')?.name,'correct');
-  assert.ok(!calls.includes('*:count:'));
-  assert.equal(resolver.resolveSelector('+Array:arrayWithObjects:count:')?.name,'correct');
-  assert.equal(resolver.resolveSelector('*:arrayWithObjects:count:')?.name,'correct');
-  assert.equal(resolver.resolveSelector('Array','arrayWithObjects:count:',{isClassMethod:true})?.name,'correct');
+  assert.equal(resolver.resolveSelector('arrayWithObjects:count:')?.name,'class-qualified');
+  assert.deepEqual(exactCalls,['arrayWithObjects:count:']);
+  assert.deepEqual(bareCalls,['arrayWithObjects:count:']);
+  assert.equal(resolver.resolveSelector('init')?.name,'class-init');
+  assert.equal(resolver.resolveSelector('+Array:arrayWithObjects:count:')?.name,'wildcard');
+  assert.equal(resolver.resolveSelector('*:arrayWithObjects:count:')?.name,'wildcard');
+  assert.equal(resolver.resolveSelector('Array','arrayWithObjects:count:',{isClassMethod:true})?.name,'wildcard');
 });
 
 await test('Characterization #9993 batches 4 and 6: SDK platform and libc hints', () => {

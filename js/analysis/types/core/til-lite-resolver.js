@@ -374,12 +374,8 @@ export class TilLiteResolver {
       const colonIdx = clsOrKey.indexOf(':');
       // #9993 batch 4: only signed class keys have a class prefix. A bare
       // multipart selector must not accidentally resolve its suffix.
-      if (!clsOrKey.startsWith('*:')) {
-        if (/^[+-]/.test(clsOrKey)) {
-          if (colonIdx > 0 && colonIdx < clsOrKey.length - 1) keys.push(`*:${clsOrKey.slice(colonIdx + 1)}`);
-        } else {
-          keys.push(`*:${clsOrKey}`);
-        }
+      if (/^[+-]/.test(clsOrKey) && colonIdx > 0 && colonIdx < clsOrKey.length - 1) {
+        keys.push(`*:${clsOrKey.slice(colonIdx + 1)}`);
       }
     }
     if (keys.length === 0) return null;
