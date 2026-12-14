@@ -1,7 +1,7 @@
 {
-  "head": "c96dc2e3be3f5bcd4a042077e0e90d9387935c4a",
+  "head": "019d7e55a28832d03124a20833658dcc5766f569",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "229365488c7e3f47b6d84e72434a0b4f947381a8",
+  "previousLedger": "7b0f258a0dd1f8c97371b79a77f75f221b1de25f",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -27,8 +27,9 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 74,
+    "reviewed_unresolved_round2": 73,
     "bounded_execution_retained_round9": 4,
+    "bounded_execution_retained_round18": 1,
     "contract_reconciled_round8": 2,
     "contract_reconciled_round12": 2,
     "bounded_execution_retained_round5": 4,
@@ -2549,7 +2550,7 @@
       "blob": "c170aa9ec1ef1ee9a28d23c128af122e4fbca7ee",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round18",
       "round2Index": 10,
       "note": "WAL truncation semantics require replay tests.",
       "round2Evidence": {
@@ -2566,7 +2567,15 @@
       },
       "round3Id": "r10",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round18PreviousStatus": "reviewed_unresolved_round2",
+      "round18Evidence": {
+        "head": "019d7e55a28832d03124a20833658dcc5766f569",
+        "baseBlob": "7687f2f4a22781769a610ed1d650d1d455a0ea4c",
+        "sourceBlob": "088f6673c4190cfe14bbdb3ca42f14485f5e8db2",
+        "assertions": 231,
+        "note": "Complete historical base/source diff has one changed hunk, safe WAL sink compaction with writeAt before truncate, backup-based append rollback and refusal of unsafe backup-less append. Current exact method retains the branch structure and records rollbackError rather than swallowing it. Exact applyCompactedBuffer production method on synthetic byte-buffer sinks: 9 modes (memory, replace, writeAt, append/readAll, append/read, append failure with rollback, unsafe no backup, backup read failure, rollback failure) x 3 output sizes = 27 cases, 231 assertions. Verified bytes and counters, original error identity, unsafe paths do not truncate/append, successful rollback preserves previous data, failed rollback reports its error without claiming data restoration. Scope excludes partial writeAt errors, actual durable storage/crash atomicity and canonical CI; no claim of full crash safety."
+      }
     },
     {
       "batch": 8,
@@ -7554,7 +7563,7 @@
     {
       "batch": 8,
       "path": "js/workspace.js",
-      "blob": "e189f11f922e23cf2b6102798e2c3692b359590c",
+      "blob": "e189f11f922e23cf2b6102798e2c4692b359590c",
       "priorStatus": "review",
       "unresolvedEdits": 2,
       "status": "bounded_execution_retained_round16",
@@ -7563,7 +7572,12 @@
         "head": "b0716fb0cf494b86c878338540fc64f24c25047d",
         "originalPatchLedger": "5ff62c2e946bbf043b479897e15d7c377a90ab63",
         "assertions": 580,
-        "note": "Both historical edits are present: absent last query clears old query; binding clears this.project before selecting restored or fresh project. Exact production navigation restoration block, synthetic app with existing old query/history, 3 query values x 3 history shapes x 3 limits x 4 cursors x 5 assertions = 540. Exact production async bind method, synthetic identity/load/apply/snapshot dependencies, 4 saved-project outcomes (absent, wrong identity, valid, restore exception) x same/different previous identity x 5 assertions = 40. Current also clears lastGoalContext; fresh snapshot verified to see null this.project. Not a persistence or full application integration test."
+        "note": "Both historical edits are present: absent last query clears old query; binding clears this.project before selecting restored or fresh project. Exact production navigation restoration block, synthetic app with existing old query/history, 3 query values x 3 history shapes x 3 limits x 4 cursors x 5 assertions = 540. Exact production async bind method, synthetic identity/load/apply/snapshot dependencies, 4 saved-project outcomes (absent, wrong identity, valid, restore exception) x same/different previous identity x 5 assertions = 40. Current also clears lastGoalContext; fresh snapshot verified to see null this.project. Not a persistence or full application integration test.",
+        "provenanceCorrection": {
+          "head": "019d7e55a28832d03124a20833658dcc5766f569",
+          "reviewComment": 4916781005,
+          "note": "Corrected single-character transcription error in row blob after fetching exact source at recorded evidence HEAD. No change to original test or disposition."
+        }
       }
     },
     {
@@ -7929,5 +7943,20 @@
     "provisional": 3,
     "assertions": 452,
     "scope": "bounded exact production JavaScript with synthetic hosts; canonical CI and full browser/compiler integration not run"
+  },
+  "round18": {
+    "head": "019d7e55a28832d03124a20833658dcc5766f569",
+    "previousLedger": "7b0f258a0dd1f8c97371b79a77f75f221b1de25f",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 435,
+    "provisional": 3,
+    "assertions": 231,
+    "provenanceCorrection": {
+      "path": "js/workspace.js",
+      "blob": "e189f11f922e23cf2b6102798e2c4692b359590c",
+      "comment": 4916781005
+    },
+    "scope": "exact production method with synthetic sinks; no canonical CI or durable-storage integration"
   }
 }
