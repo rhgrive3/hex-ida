@@ -623,6 +623,28 @@ await test('#9993 batch 8: MemoryTilStorage snapshots input bytes and returns in
   assert.equal(storage.totalBytes,6);
 });
 
+await test('#9993: MemoryTilStorage rejects byte buffers before allocating a snapshot', async () => {
+  const Original = globalThis.Uint8Array;
+  const input = new Original(16);
+  const storage = new MemoryTilStorage({maxBytes:4,maxEntries:1});
+  const disabled = new MemoryTilStorage({maxBytes:4,maxEntries:0});
+  let copies=0;
+  globalThis.Uint8Array = new Proxy(Original,{
+    construct(target,args) {
+      if (args[0] instanceof Original) copies++;
+      return Reflect.construct(target,args);
+    }
+  });
+  try {
+    await assert.rejects(storage.put('oversized',input),/exceeds maxBytes/);
+    await assert.rejects(storage.put('oversized-buffer',input.buffer),/exceeds maxBytes/);
+    assert.equal(await disabled.put('disabled',input),false);
+    assert.equal(copies,0);
+    assert.equal(await storage.put('valid',input.subarray(0,4)),true);
+    assert.equal(copies,1);
+  } finally { globalThis.Uint8Array=Original; }
+});
+
 await test('#9993 batch 8: PE alias and platform/runtime fingerprint metadata', () => {
   assert.equal(fingerprintBinarySdk({platform:'pe'}).platform,'windows');
   assert.equal(fingerprintBinarySdk({platform:'darwin'}).platform,'macos');

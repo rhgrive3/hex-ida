@@ -88,3 +88,39 @@ test('#9993 batch 7: reset shares stable listener snapshots with normal updates'
     ['first', false], ['last', false], ['new'],
   ]);
 });
+
+
+test('#9993: reentrant notification cascade is bounded and subsequent independent updates work', () => {
+  const store = new Store();
+  let calls = 0;
+  const remove = store.subscribe(() => {
+    calls++;
+    // Finite reproducer also terminates on the old implementation.
+    if (calls < 1100) store.set({ counter: calls });
+  });
+  store.set({ counter: 0 });
+  assert.equal(calls, 1024);
+  assert.equal(store._pendingPatches.length, 0);
+  assert.equal(store._notifying, false);
+  remove();
+  let notified = 0;
+  store.subscribe(() => notified++);
+  store.set({ theme: 'dark' });
+  assert.equal(notified, 1);
+});
+
+test('#9993: fan-out during one notification cannot grow the queue past its bound', () => {
+  const store = new Store();
+  let maxPending = 0;
+  store.subscribe((_state, patch) => {
+    if (patch.theme !== 'dark') return;
+    for (let i=0;i<1100;i++) {
+      store.set({ counter:i });
+      maxPending=Math.max(maxPending,store._pendingPatches.length);
+    }
+  });
+  store.set({ theme:'dark' });
+  assert.equal(maxPending,1024);
+  assert.equal(store._pendingPatches.length,0);
+  assert.equal(store.get('counter'),1099);
+});

@@ -152,13 +152,18 @@ export class MemoryTilStorage {
   }
 
   async put(key, bytes, meta = {}) {
-    // #9993 batch 8: mutating the caller's view or buffer after put must not alter the cached payload (v6-track06).
-    const u8 = bytes instanceof Uint8Array ? new Uint8Array(bytes) : new Uint8Array(bytes).slice();
     if (this.maxEntries <= 0) {
       this.entries.clear();
       this.totalBytes = 0;
       return false;
     }
+    // #9993: reject oversized byte buffers before copying them; the admitted
+    // payload is still snapshotted to isolate caller mutations (v6-track06).
+    const source = bytes instanceof Uint8Array ? bytes : bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : null;
+    if (source && source.byteLength > this.maxBytes) {
+      throw new Error(`MemoryTilStorage: item '${key}' (${source.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
+    }
+    const u8 = source ? new Uint8Array(source) : new Uint8Array(bytes);
     if (u8.byteLength > this.maxBytes) {
       throw new Error(`MemoryTilStorage: item '${key}' (${u8.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
     }
