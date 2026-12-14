@@ -54,9 +54,46 @@ CType ctype_from_ir_type(CAstBuilder& builder, const IrType& t) {
         while (len > 0u && (t.name[len - 1u] == ' ' || t.name[len - 1u] == '\t' || t.name[len - 1u] == '*')) {
           --len;
         }
-        const hex::StringView cloned = builder.clone_str(hex::StringView(t.name, len));
-        if (!cloned.empty()) {
-          base = CType::custom(cloned);
+        const hex::StringView sv(t.name, len);
+        if (sv == hex::StringView("void", 4u)) {
+          base = CType::void_t();
+        } else if (sv == hex::StringView("bool", 4u) || sv == hex::StringView("_Bool", 5u)) {
+          base = CType::bool_t();
+        } else if (sv == hex::StringView("int8_t", 6u) || sv == hex::StringView("signed char", 11u)) {
+          base = CType::i(8u);
+        } else if (sv == hex::StringView("uint8_t", 7u) || sv == hex::StringView("unsigned char", 13u)) {
+          base = CType::u(8u);
+        } else if (sv == hex::StringView("int16_t", 7u) || sv == hex::StringView("short", 5u)) {
+          base = CType::i(16u);
+        } else if (sv == hex::StringView("uint16_t", 8u) || sv == hex::StringView("unsigned short", 14u)) {
+          base = CType::u(16u);
+        } else if (sv == hex::StringView("int32_t", 7u) || sv == hex::StringView("int", 3u)) {
+          base = CType::i(32u);
+        } else if (sv == hex::StringView("uint32_t", 8u) || sv == hex::StringView("unsigned int", 12u)) {
+          base = CType::u(32u);
+        } else if (sv == hex::StringView("int64_t", 7u)) {
+          base = CType::i(64u);
+        } else if (sv == hex::StringView("uint64_t", 8u)) {
+          base = CType::u(64u);
+        } else if (sv == hex::StringView("long", 4u) || sv == hex::StringView("long long", 9u) ||
+                   sv == hex::StringView("unsigned long", 13u) ||
+                   sv == hex::StringView("unsigned long long", 18u)) {
+          // PR #10061 review 4905572457: int64_t is `long` on LP64 Linux but
+          // `long long` on Darwin, so neither spelling is compatible with
+          // int64_t on every target: `long long* a1` printed as `int64_t* a1`
+          // conflicts with the original prototype. Keep the spelling and
+          // record the 64-bit width for access checks.
+          const hex::StringView cloned = builder.clone_str(sv);
+          if (!cloned.empty()) base = CType::custom(cloned, 64u);
+        } else if (sv == hex::StringView("float", 5u)) {
+          base = CType::f(32u);
+        } else if (sv == hex::StringView("double", 6u)) {
+          base = CType::f(64u);
+        } else {
+          const hex::StringView cloned = builder.clone_str(sv);
+          if (!cloned.empty()) {
+            base = CType::custom(cloned);
+          }
         }
       }
       const uint8_t depth = (t.ptr_depth > 0u) ? t.ptr_depth : 1u;

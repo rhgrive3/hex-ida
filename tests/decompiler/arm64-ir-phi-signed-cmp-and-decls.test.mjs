@@ -35,7 +35,9 @@ test('ARM64 IR non-struct pointer offset does not emit uncompilable ->field_0x o
   });
   assert.ok(raw && typeof raw.pseudocode === 'string');
   assert.ok(!raw.pseudocode.includes('->field_0x'), `unexpected untyped ->field_0x:\n${raw.pseudocode}`);
-  assert.match(raw.pseudocode, /\*\(uint32_t\s*\*\)/);
+  const hasTypedIndex = /\buint32_t\s*\*\s*a1\b/.test(raw.pseudocode) && /\ba1\[2\]/.test(raw.pseudocode);
+  const hasTypedDeref = /\*\(uint32_t\s*\*\)/.test(raw.pseudocode);
+  assert.ok(hasTypedIndex || hasTypedDeref, `expected typed uint32_t access:\n${raw.pseudocode}`);
 });
 
 test('ARM64 IR self-recursive BL resolves to function name instead of undeclared sub_<addr>', () => {

@@ -100,7 +100,7 @@ static void test_decompile_arm64_blr_vtable_and_zero_arg() {
 
   IrV2Result res{};
   run_decompile(words_vtable, 5u, 0x100000ULL, "virtual_call", &res, out_arena, scratch_arena);
-  CHECK(std::strstr(res.text, "(*)(void*, uint32_t))") != nullptr);
+  CHECK(std::strstr(res.text, "(*)(void**, uint32_t))") != nullptr);
 
   // zero_arg_icall:
   //   blr x0
