@@ -1,7 +1,7 @@
 {
-  "head": "1d6d57dd48afe5bf34260a2010d672079612b2db",
+  "head": "6795806486a66a2469c138d4099730dd83175c0a",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "99fb6ba3c5178ff97bbceb044dfae5a5f496f427",
+  "previousLedger": "9a47afcf51e99b47ed09ba34d4c096653dc61f88",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,22 +17,24 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 372,
+    "unresolved": 371,
     "static_intent_retained": 20,
     "candidate_only": 1,
     "limited_execution_retained": 5,
     "limited_default_retained": 1,
     "partial_candidate_repair": 1,
     "bounded_execution_retained_round7": 3,
-    "bounded_execution_retained_round8": 4,
+    "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
     "reviewed_unresolved_round2": 78,
-    "candidate_fixed_round3": 8,
-    "candidate_fixed_round2": 4,
+    "bounded_execution_retained_round9": 4,
+    "contract_reconciled_round8": 2,
+    "candidate_fixed_round2": 2,
     "bounded_execution_retained_round5": 4,
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round4": 3,
-    "limited_execution_retained_round3": 3
+    "limited_execution_retained_round3": 3,
+    "candidate_fixed_round3": 7
   },
   "batches": {
     "4": {
@@ -2468,10 +2470,10 @@
     {
       "batch": 4,
       "path": "js/cache/hexdb/hexdb-memory.js",
-      "blob": "5acf79053b572e9c519e297a73938b7fc633b6e0",
+      "blob": "08115482de69538524c58ec517fd670cb01baf70",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "candidate_fixed_round3",
+      "status": "bounded_execution_retained_round9",
       "round2Index": 9,
       "note": "Zero-byte target semantics require storage tests.",
       "round2Evidence": {
@@ -2488,7 +2490,13 @@
       },
       "round3Id": "r9",
       "round3Selected": true,
-      "round3Evidence": "Zero-byte entries evicted at zero target; regression passed."
+      "round3Evidence": "Zero-byte entries evicted at zero target; regression passed.",
+      "round9PreviousStatus": "candidate_fixed_round3",
+      "round9Evidence": {
+        "source": "76a83667ef5a376ed68460e1b3d70f65ef91e0e6",
+        "assertions": 164,
+        "method": "Actual production methods compared with original: 36 composite key pairs and 32 eviction scenarios x 4 state assertions, including zero-byte records and target zero. All match; synthetic memory state, WAL not exercised. Both original hunks retained on current head."
+      }
     },
     {
       "batch": 5,
@@ -3357,7 +3365,7 @@
       "blob": "8f0181106588b80d35510fc04b1d86517e199862",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "bounded_execution_retained_round8",
+      "status": "contract_reconciled_round8",
       "round2Index": 34,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -3379,7 +3387,8 @@
         "source": "894504c90651604dbcbb313ec80d7478f185ed98",
         "assertions": 2528,
         "method": "Actual production AST constructors and recognizers: 1152 original/current clamp comparisons, 576 absorption forms intentionally rejected by current implementation per tests/phase8/foundation/issue-4159-nested-clamp.test.mjs, and 800 original/current bit-extract mask comparisons across widths/masks/shifts. Constant normalization and bound ordering preserved; removal of unsound absorption result reconciles original with canonical regression contract."
-      }
+      },
+      "round9Classification": "Original behavior intentionally superseded by existing canonical regression contract; resolved by contract reconciliation, not retained-intent count."
     },
     {
       "batch": 4,
@@ -3661,10 +3670,10 @@
     {
       "batch": 7,
       "path": "js/decompiler/provenance.js",
-      "blob": "7b72d1081d5351ec2f87cb6402b7bf5b8026851f",
+      "blob": "9a3361e9458be6d14918639682cd96f9a8968eb0",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "candidate_fixed_round2",
+      "status": "bounded_execution_retained_round9",
       "round2Index": 142,
       "note": "Rounded or coerced source addresses/rows rejected; exact bigint retained.",
       "round2Evidence": {
@@ -3685,6 +3694,12 @@
             "candidateLen": 215
           }
         ]
+      },
+      "round9PreviousStatus": "candidate_fixed_round2",
+      "round9Evidence": {
+        "source": "609c74423988a0927f725a33677ec2d66eed619c",
+        "assertions": 5103,
+        "method": "Retested actual current and original production helpers: 27 x 27 address/row value pairs across seven public functions, including unsafe numbers, exact BigInts, malformed values, duplicate and sorted representations. All 5103 match; no detached candidate assumed integrated."
       }
     },
     {
@@ -4565,7 +4580,13 @@
       "blob": "953794feb90fc650843c173d640e1fac6ea7b0b8",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round9",
+      "round9PreviousStatus": "unresolved",
+      "round9Evidence": {
+        "source": "c55bfd79dc8e2bc18524baa1eb0ed34e51add31b",
+        "assertions": 512,
+        "method": "Direct evaluation of original/current production validateBootstrapMethods using synthetic decoded three-node constant-dynamic graphs; all 512 possible adjacency graphs compared, accepted or cyclic-constant-dynamic diagnostic identical. Scope is bootstrap dependency validation, not end-to-end classfile decoding or large graph limits."
+      }
     },
     {
       "batch": 4,
@@ -7125,10 +7146,10 @@
     {
       "batch": 8,
       "path": "js/ui/view-sync.js",
-      "blob": "d23a2439f44ae98db82020bd1274a077e076e20d",
+      "blob": "24b9ec2acd67e9a7c3a8244d525d6952ffec872f",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "candidate_fixed_round2",
+      "status": "bounded_execution_retained_round9",
       "round2Index": 120,
       "note": "Negative/non-address function IDs rejected before changing selected address.",
       "round2Evidence": {
@@ -7142,6 +7163,12 @@
             "candidateLen": 316
           }
         ]
+      },
+      "round9PreviousStatus": "candidate_fixed_round2",
+      "round9Evidence": {
+        "source": "e3ed2f9130d1e95d11c7f39cfb2f61cd663fe4c7",
+        "assertions": 1458,
+        "method": "Retested actual current and original syncAddressFor/setSyncAddress and nodeIndexForAddress for 27 x 27 value pairs (1458 comparisons); noncanonical and negative address rejection retained. Browser graph DOM not exercised."
       }
     },
     {
@@ -7281,7 +7308,7 @@
       "blob": "52624a1a5b885befc90bb1526ae87d92f20f877b",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "bounded_execution_retained_round8",
+      "status": "contract_reconciled_round8",
       "round7Evidence": {
         "status": "still unresolved",
         "method": "Original/current differential check returned 864 equal and 48 unequal assertions. Reproduce discrepancy against canonical runtime and inspect exact input/sequence; do not mark resolved."
@@ -7290,7 +7317,8 @@
         "source": "8a7061dc0a0834904f86d44ac99a7ca2515d2c89",
         "assertions": 1121,
         "method": "Prior 48 differential mismatches traced to removal of global sticky stop in take(). Existing tests/phase4/worker-budget-strict-numeric.test.mjs explicitly require other dimensions to remain usable after a cap; original sticky stop conflicts. Direct current production execution: 41 checks on malformed wall limits, invalid dimension limits, independent-dimension admission and first truncation reason; 1080 checks of per-dimension admission and accounting across six dimensions, ten limits and nine amounts. Strict cap and truncation reporting retained, global stop superseded by documented independent dimension contract."
-      }
+      },
+      "round9Classification": "Original behavior intentionally superseded by existing canonical regression contract; resolved by contract reconciliation, not retained-intent count."
     },
     {
       "batch": 7,
@@ -7619,5 +7647,16 @@
     "remaining": 450,
     "previousLedger": "99fb6ba3c5178ff97bbceb044dfae5a5f496f427",
     "scope": "bounded production JS checks, not full integration; two deliberate contract reconciliations"
+  },
+  "round9": {
+    "head": "6795806486a66a2469c138d4099730dd83175c0a",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 3,
+    "assertions": 7237,
+    "remaining": 449,
+    "provisional": 11,
+    "previousLedger": "9a47afcf51e99b47ed09ba34d4c096653dc61f88",
+    "scope": "bounded production JS checks; no full integration",
+    "classificationCorrection": "Cubic P2 accepted; ARM64 absorption and worker budget independent-dimension reconciliation counted separately from retention."
   }
 }
