@@ -500,6 +500,32 @@ test('global-type-map: address containment, array-stride, shifted-ptr queries, U
 });
 
 // ---------------------------------------------------------------------------
+test('#9993 batches 4/6/8: exact large global dimensions, nested ranges and unsafe products', () => {
+  const gmap=new GlobalTypeMap();
+  const base=0x20000000000001n;
+  assert.equal(gmap.set(base,{arrayLen:2**31+1,elementStride:1,shiftDelta:7}).ok,true);
+  assert.equal(gmap.get(base).byteSize,2**31+1);
+  assert.equal(gmap.set(base+4n,{byteSize:1}).ok,true);
+  assert.equal(gmap.queryAddress(base+4n).baseVa,base+4n);
+  assert.equal(gmap.queryAddress(base+5n).baseVa,base);
+  assert.equal(gmap.queryAddress(base+BigInt(2**31)).arrayIndex,2**31);
+  assert.equal(gmap.queryAddress(base+BigInt(2**31+1)),null);
+  assert.equal(gmap.queryShifted(base+7n,7).baseVa,base);
+  assert.equal(gmap.queryShifted(base,Infinity),null);
+  const previous=gmap.get(base);
+  assert.equal(gmap.set(base,{arrayLen:Number.MAX_SAFE_INTEGER,elementStride:2}).ok,false);
+  assert.equal(gmap.get(base),previous);
+  assert.equal(gmap.set(base+0x100000000n,{arrayLen:1e308,elementStride:1e308}).ok,false);
+  assert.equal(gmap.size,2);
+  const restored=GlobalTypeMap.fromNotesTypes({...gmap.toNotesTypes(),'data:bad':{},'data:':{},'data:-1':{}});
+  assert.equal(restored.size,2);
+  assert.equal(restored.get(base).shiftDelta,7);
+  const tail=base+0x200000000n;
+  assert.equal(gmap.set(tail,{arrayLen:1,elementStride:4,byteSize:8}).ok,true);
+  assert.equal(gmap.queryAddress(tail+6n).isArray,false);
+  assert.equal(gmap.queryAddress(tail+6n).elementOffset,6);
+});
+
 // 7. manual-segment-map.js + Round 1 BSS_ZERO & 40B HexManualSegment POD
 // ---------------------------------------------------------------------------
 test('manual-segment-map: sorted non-overlapping, va<->fileOffset, BSS_ZERO, 24B Slot 5A & 40B HexManualSegment POD', () => {

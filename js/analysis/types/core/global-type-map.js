@@ -77,6 +77,13 @@ export class GlobalTypeMap {
           ? arrayLen * elementStride
           : elementStride;
 
+    // #9993 batches 4/6/8: large valid dimensions must not wrap at 32 bits,
+    // but unsafe Number products cannot describe an exact address interval.
+    // Regression: v6-track07 exercises overflow and >2^31-byte ranges.
+    if (![arrayLen, elementStride, byteSize].every(Number.isSafeInteger)) {
+      return { ok: false, reason: 'invalid_size', entry: existing ?? null };
+    }
+
     const entry = {
       va: vaBig,
       vaHex: vaKeyHex(vaBig),
@@ -166,11 +173,12 @@ export class GlobalTypeMap {
       if (this._prefixMaxEnd[idx] <= target) break;
       const candBase = vas[idx];
       const candEntry = this.entries.get(candBase);
-      const candOffset = Number(target - candBase);
-      if (candOffset >= 0 && candOffset < candEntry.byteSize) {
+      const candOffset = target - candBase;
+      if (candOffset >= 0n && candOffset < BigInt(candEntry.byteSize)) {
         matchedEntry = candEntry;
         matchedBaseVa = candBase;
-        matchedOffset = candOffset;
+        // The admitted byteSize is a safe integer, so this conversion is exact.
+        matchedOffset = Number(candOffset);
         break;
       }
     }
@@ -227,7 +235,7 @@ export class GlobalTypeMap {
     if (!entry || entry.arrayLen <= 0) return null;
     const idx = Number(index);
     if (!Number.isInteger(idx) || idx < 0 || idx >= entry.arrayLen) return null;
-    const elemVa = entry.va + BigInt(idx * entry.elementStride);
+    const elemVa = entry.va + BigInt(idx) * BigInt(entry.elementStride);
     return {
       entry,
       baseVa: entry.va,
