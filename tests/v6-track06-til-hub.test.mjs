@@ -623,6 +623,18 @@ await test('#9993 batch 8: MemoryTilStorage snapshots input bytes and returns in
   assert.equal(storage.totalBytes,6);
 });
 
+await test('#9993: MemoryTilStorage snapshots direct SharedArrayBuffer inputs', async () => {
+  const backing = new SharedArrayBuffer(4);
+  const view = new Uint8Array(backing);
+  view.set([1,2,3,4]);
+  const storage = new MemoryTilStorage({maxBytes:4,maxEntries:1});
+  assert.equal(await storage.put('shared',backing),true);
+  view.fill(9);
+  assert.deepEqual([...(await storage.get('shared')).bytes],[1,2,3,4]);
+  await assert.rejects(storage.put('oversized',new SharedArrayBuffer(5)),/exceeds maxBytes/);
+  assert.deepEqual([...(await storage.get('shared')).bytes],[1,2,3,4]);
+});
+
 await test('#9993: MemoryTilStorage rejects byte buffers before allocating a snapshot', async () => {
   const Original = globalThis.Uint8Array;
   const input = new Original(16);

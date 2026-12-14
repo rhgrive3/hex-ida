@@ -159,11 +159,15 @@ export class MemoryTilStorage {
     }
     // #9993: reject oversized byte buffers before copying them; the admitted
     // payload is still snapshotted to isolate caller mutations (v6-track06).
-    const source = bytes instanceof Uint8Array ? bytes : bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : null;
+    const isBuffer = bytes instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer === 'function' && bytes instanceof SharedArrayBuffer);
+    const source = bytes instanceof Uint8Array ? bytes : isBuffer ? new Uint8Array(bytes) : null;
     if (source && source.byteLength > this.maxBytes) {
       throw new Error(`MemoryTilStorage: item '${key}' (${source.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
     }
-    const u8 = source ? new Uint8Array(source) : new Uint8Array(bytes);
+    // #9993: direct SharedArrayBuffer and cross-realm buffers must not alias
+    // cache storage. A fallback conversion may itself be a live view.
+    const u8 = source ? new Uint8Array(source) : new Uint8Array(bytes).slice();
     if (u8.byteLength > this.maxBytes) {
       throw new Error(`MemoryTilStorage: item '${key}' (${u8.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
     }
