@@ -9972,10 +9972,14 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         }
       }
       for (uint32_t r = 0u; r < fp_count; ++r) {
-        if (!self_call && unproto_arg_source_fails(fn, sn.vec[r], true, ms_arg)) {
-          fn.insts[sn.call_inst].call_arg_flags |= IR_CALL_ARG_UNPROTOTYPED_WIDE;
-        }
         append(sn.vec[r], !self_call && (r + 1u < fp_count), !self_call, r);
+        // #10016, test_missing_wide_candidate_at_join: PHI(Q0, BL clobber)
+        // has no value on one path. Distinguish that hole from a real
+        // vector operand, whose full width must survive C lowering.
+        if (!self_call && unproto_arg_source_fails(fn, sn.vec[r], true, ms_arg)) {
+          fn.insts[sn.call_inst].call_arg_flags |=
+              uargs[ucnt - 1u] == kNoVal ? IR_CALL_ARG_MISSING_WIDE : IR_CALL_ARG_UNPROTOTYPED_WIDE;
+        }
       }
       if (ucnt > 0u) {
         const HexStatus st = set_ssa_call_args(arena, fn, sn.call_inst, uargs, ucnt);

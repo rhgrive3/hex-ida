@@ -1683,17 +1683,23 @@ struct LoweringCtx {
     // #10016: STR X19,[SP,#8] before an opaque BL may be a padded
     // argument, even at a known SP. Keep the store AND annotate the call.
     // See test_pr_bbsvd_padded_saved_reg_stack_arg_and_control.
-    if (stack_unknown && unknown_arg_count) ++*unknown_arg_count;
-    CExpr* call = lower_call(idx, depth, site, stack_unknown);
-    if (call && call->kind == CEXPR_CALL && stack_unknown) {
-      call->flags |= kCExprFlagUnknownStackArgs;
-      if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
-    }
+    const bool simd_unknown = (!site || !site->has_proto) &&
+        (insts[idx].call_arg_flags & IR_CALL_ARG_MISSING_WIDE) != 0u;
+    CExpr* call = lower_call(idx, depth, site, stack_unknown || simd_unknown);
+    auto record_gap = [&](uint8_t flag) {
+      if (unknown_arg_count) ++*unknown_arg_count;
+      if (call && call->kind == CEXPR_CALL) {
+        call->flags |= flag;
+        if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
+      }
+    };
+    if (stack_unknown) record_gap(kCExprFlagUnknownStackArgs);
+    if (simd_unknown) record_gap(kCExprFlagUnknownSimdArg);
     return call;
   }
 
   CExpr* lower_call(uint32_t idx, uint32_t depth, const SsaCallSite* site,
-                    bool objc_stack_unknown) const {
+                    bool objc_args_unknown) const {
     const IrInst& ins = insts[idx];
     const bool self_call = self_addr_known &&
         (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) &&
@@ -1703,14 +1709,14 @@ struct LoweringCtx {
              ? call_ret_plans->get(idx).call_ret_type
              : resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, true));
     const LoweredCallInfo* lc = find_lowered_call(idx);
-    // Do not emit fixed-arity ObjC sugar when stack arguments are unknown;
+    // Do not emit fixed-arity ObjC sugar when arguments are unresolved;
     // fall through to the normal call path so guessed_call_count and
     // HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS are recorded.
     if (!self_call && lc && lc->selector_resolved != 0u &&
         (lc->kind == CALL_KIND_OBJC_MSG_SEND ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_SUPER ||
          lc->kind == CALL_KIND_OBJC_MSG_SEND_STUB) &&
-        !objc_stack_unknown) {
+        !objc_args_unknown) {
       auto unknown_objc_call = [&]() {
         if (unknown_arg_count) ++*unknown_arg_count;
         return builder->make_var(hex::StringView("?", 1u), ret_ty, ins.pc, ins.block);

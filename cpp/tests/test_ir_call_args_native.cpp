@@ -871,6 +871,30 @@ static void test_unprototyped_args_preserve_q_candidate() {
   CHECK(res.text != nullptr && std::strstr(res.text, "hex_vec128_t") != nullptr);
 }
 
+// #10016, reduced from corpus idx 1052. Q0 reaches the second BL on
+// only one path. The other contains an opaque call that clobbers it.
+static void test_missing_wide_candidate_at_join() {
+  const uint32_t prog[] = {
+      0x3DC00000u,  // ldr q0, [x0]
+      0xB4000040u,  // cbz x0, next
+      enc_bl(20),
+      enc_movz_x(0u, 7u),
+      enc_bl(16),
+      enc_movz_x(0u, 0u),
+      enc_ret(),
+  };
+  const auto disp = decompile_words(prog, 7u, "maybe_vector");
+  CHECK(disp.validate.ok && disp.validate.unknown_arg_count > 0u);
+  CHECK(disp.validate.unknown_arg_count == disp.validate.annotated_arg_count);
+  CHECK((disp.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+  CHECK(str_contains(disp.text, disp.text_len, "sub_100058("));
+  CHECK(str_contains(disp.text, disp.text_len, "sub_100050(7 /* unresolved SIMD argument */)"));
+  const auto rec = decompile_words(prog, 7u, "maybe_vector", HEX_ERR_UNSUPPORTED,
+                                   IrV2OutputIntent::Recompile);
+  CHECK(!rec.validate.ok && rec.validate.unknown_arg_count > 0u);
+  CHECK(rec.validate.annotated_arg_count == 0u);
+}
+
 // 15. The stack area is an implicit input of an untyped call. An entry
 // callee-saved register stored at the call SP may be the ninth argument.
 static void test_unprototyped_call_may_read_saved_stack_argument() {
@@ -1418,6 +1442,7 @@ int main() {
   test_unprototyped_inline_args_end_at_partly_clobbered_phi();
   test_unprototyped_args_preserve_aligned_register_hole();
   test_unprototyped_args_preserve_q_candidate();
+  test_missing_wide_candidate_at_join();
   test_unprototyped_call_may_read_saved_stack_argument();
   test_tail_call_after_stack_restore();
   test_overwritten_saved_stack_store();
