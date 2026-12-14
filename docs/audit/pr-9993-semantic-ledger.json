@@ -1,7 +1,7 @@
 {
-  "head": "6795806486a66a2469c138d4099730dd83175c0a",
+  "head": "d8ebc1ef89e4db11bae9613ffbd9cb503f98a6e8",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "9a47afcf51e99b47ed09ba34d4c096653dc61f88",
+  "previousLedger": "20f8b7782aab636a4455c7c747ac8ce9400e2d6a",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 371,
+    "unresolved": 370,
     "static_intent_retained": 20,
     "candidate_only": 1,
     "limited_execution_retained": 5,
@@ -34,7 +34,9 @@
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round4": 3,
     "limited_execution_retained_round3": 3,
-    "candidate_fixed_round3": 7
+    "candidate_fixed_round3": 4,
+    "bounded_execution_retained_round10": 3,
+    "contract_reconciled_round10": 1
   },
   "batches": {
     "4": {
@@ -6618,10 +6620,10 @@
     {
       "batch": 8,
       "path": "js/ui/omnibox-dispatch.js",
-      "blob": "c82027fb344128d1c781c92daa702eada765ada5",
+      "blob": "b962c5b8213584427fe47c5dc0d4144dd9ca6176",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "candidate_fixed_round3",
+      "status": "bounded_execution_retained_round10",
       "round2Index": 109,
       "note": "Address helper accepts noncanonical values; review navigation inputs and tests.",
       "round2Evidence": {
@@ -6638,18 +6640,30 @@
       },
       "round3Id": "r109",
       "round3Selected": true,
-      "round3Evidence": "Invalid navigation address rejected; regression passed."
+      "round3Evidence": "Invalid navigation address rejected; regression passed.",
+      "round10PreviousStatus": "candidate_fixed_round3",
+      "round10Evidence": {
+        "source": "89d4f8aecef135898d8b758e1e59d735ddfb5d9d",
+        "assertions": 64,
+        "method": "Original/current safeBigInt and async bookmark search compared on 32 valid/malformed address values with synthetic classification and search dependencies; all equal. Address validation and malformed bookmark filtering retained on actual HEAD."
+      }
     },
     {
       "batch": 9,
       "path": "js/ui/omnibox-dispatch.js",
-      "blob": "c82027fb344128d1c781c92daa702eada765ada5",
+      "blob": "b962c5b8213584427fe47c5dc0d4144dd9ca6176",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "candidate_fixed_round3",
+      "status": "contract_reconciled_round10",
       "round3Id": "n7",
       "round3Selected": true,
-      "round3Evidence": "Negative navigation address rejected; regression passed."
+      "round3Evidence": "Negative navigation address rejected; regression passed.",
+      "round10PreviousStatus": "candidate_fixed_round3",
+      "round10Evidence": {
+        "source": "9360ad946c84c867441c443f3137851c3598af1a",
+        "assertions": 156,
+        "method": "Current address helper and dispatch executed, comparing accepted decimal/hex address values to original and checking rejected values never navigate via saved/recent/address/file-offset paths. Current deliberately rejects noncanonical binary/octal/signed strings formerly accepted by source per tests/ux-omnibox-offset-and-selection.test.mjs. This is contract reconciliation, not exact retention. Synthetic UI dependencies."
+      }
     },
     {
       "batch": 7,
@@ -6821,10 +6835,10 @@
     {
       "batch": 9,
       "path": "js/ui/pinpoint-runtime.js",
-      "blob": "ef91876521755b64b506613862c2cb8e5d7a9e00",
+      "blob": "467c65406f741f6ba9b4f44377eddc9583d4ca56",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "candidate_fixed_round3",
+      "status": "bounded_execution_retained_round10",
       "round2Index": 113,
       "note": "Exception reason setter needs rejection-path test.",
       "round2Evidence": {
@@ -6841,7 +6855,13 @@
       },
       "round3Id": "r113",
       "round3Selected": true,
-      "round3Evidence": "Original timeout rejection preserved when reason annotation fails; regression passed."
+      "round3Evidence": "Original timeout rejection preserved when reason annotation fails; regression passed.",
+      "round10PreviousStatus": "candidate_fixed_round3",
+      "round10Evidence": {
+        "source": "04ec713b594d6039a6b828b8868b85ef8994b591",
+        "assertions": 18,
+        "method": "Extracted exact current timeout catch block and executed in strict mode with nine rejection values (ordinary/frozen/sealed/nonwritable/throwing getter or setter/existing reason/null/string) x aborted/nonaborted; preserved original error identity or appropriate abort fallback in all 18. Full timer and worker lifecycle not exercised. Source intent preserved, newer getter handling retained."
+      }
     },
     {
       "batch": 4,
@@ -6999,13 +7019,19 @@
     {
       "batch": 9,
       "path": "js/ui/tools/globals.js",
-      "blob": "b092c5969111f0c3b4e4716cf7a683795c402a26",
+      "blob": "0ee933bf60cf69eab281a9c730d82e28deb447ec",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round10",
       "round3Id": "n29",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round10PreviousStatus": "unresolved",
+      "round10Evidence": {
+        "source": "5dddcc27c77c0573e3f680529e3160f66a3deb17",
+        "assertions": 36,
+        "method": "Actual original/current mergeGlobals, nine address values x four caps, malformed and null entries ignored, address normalization and unnamed display text compared. Current exact nonnegative address and reference-count validation additionally stricter; no whole UI execution."
+      }
     },
     {
       "batch": 4,
@@ -7658,5 +7684,15 @@
     "previousLedger": "9a47afcf51e99b47ed09ba34d4c096653dc61f88",
     "scope": "bounded production JS checks; no full integration",
     "classificationCorrection": "Cubic P2 accepted; ARM64 absorption and worker budget independent-dimension reconciliation counted separately from retention."
+  },
+  "round10": {
+    "head": "d8ebc1ef89e4db11bae9613ffbd9cb503f98a6e8",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 3,
+    "assertions": 274,
+    "remaining": 448,
+    "provisional": 8,
+    "previousLedger": "20f8b7782aab636a4455c7c747ac8ce9400e2d6a",
+    "scope": "bounded production JS checks; no full integration"
   }
 }
