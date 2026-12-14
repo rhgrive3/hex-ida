@@ -161,7 +161,11 @@ export class MemoryTilStorage {
     // payload is still snapshotted to isolate caller mutations (v6-track06).
     const isBuffer = bytes instanceof ArrayBuffer ||
       (typeof SharedArrayBuffer === 'function' && bytes instanceof SharedArrayBuffer);
-    const source = bytes instanceof Uint8Array ? bytes : isBuffer ? new Uint8Array(bytes) : null;
+    // #9993: a Uint16Array/DataView represents its exact byte span, not
+    // its element values narrowed to uint8. Respect byteOffset and byteLength.
+    const source = bytes instanceof Uint8Array ? bytes
+      : ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : isBuffer ? new Uint8Array(bytes) : null;
     if (source && source.byteLength > this.maxBytes) {
       throw new Error(`MemoryTilStorage: item '${key}' (${source.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
     }

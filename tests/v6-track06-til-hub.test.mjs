@@ -635,6 +635,20 @@ await test('#9993: MemoryTilStorage snapshots direct SharedArrayBuffer inputs', 
   assert.deepEqual([...(await storage.get('shared')).bytes],[1,2,3,4]);
 });
 
+await test('#9993: MemoryTilStorage preserves non-Uint8Array byte spans', async () => {
+  const storage = new MemoryTilStorage({maxBytes:4,maxEntries:2});
+  const backing = new Uint8Array([99,98,0x34,0x12,0xcd,0xab,97,96]);
+  for (const input of [new Uint16Array(backing.buffer,2,2),new DataView(backing.buffer,2,4)]) {
+    assert.equal(await storage.put('view',input),true);
+    assert.deepEqual([...(await storage.get('view')).bytes],[0x34,0x12,0xcd,0xab]);
+    assert.equal(storage.totalBytes,4);
+  }
+  backing.fill(0);
+  assert.deepEqual([...(await storage.get('view')).bytes],[0x34,0x12,0xcd,0xab]);
+  await assert.rejects(storage.put('wide',new Uint16Array(3)),/exceeds maxBytes/);
+  assert.equal(storage.totalBytes,4);
+});
+
 await test('#9993: MemoryTilStorage rejects byte buffers before allocating a snapshot', async () => {
   const Original = globalThis.Uint8Array;
   const input = new Original(16);
