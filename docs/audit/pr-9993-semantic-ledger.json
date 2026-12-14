@@ -1,7 +1,7 @@
 {
-  "head": "e65970ef2334b2780a37fa7def5eb7e32392062b",
+  "head": "373f064f821654763317578c46fd5ffa4b59ad45",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "63f60fd3bc443bbabfeab95511828255eff1cb17",
+  "previousLedger": "310c497863cf53342251155fb3d5b05901bece64",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -26,10 +26,10 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 78,
+    "reviewed_unresolved_round2": 77,
     "bounded_execution_retained_round9": 4,
     "contract_reconciled_round8": 2,
-    "candidate_fixed_round2": 2,
+    "contract_reconciled_round12": 2,
     "bounded_execution_retained_round5": 4,
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round4": 3,
@@ -37,7 +37,8 @@
     "contract_reconciled_round11": 3,
     "bounded_execution_retained_round11": 1,
     "bounded_execution_retained_round10": 2,
-    "contract_reconciled_round10": 2
+    "contract_reconciled_round10": 2,
+    "candidate_fixed_round2": 1
   },
   "batches": {
     "4": {
@@ -3869,10 +3870,10 @@
     {
       "batch": 8,
       "path": "js/decompiler/types/high-variables.js",
-      "blob": "45a7c6a8e3f8b0734cf9711ac2644c1f4c820bed",
+      "blob": "35573a07aa11a230c4017c1f1fe6b4a5703a5dc1",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "candidate_fixed_round2",
+      "status": "contract_reconciled_round12",
       "round2Index": 42,
       "note": "Unsafe numeric stack offset prevented from becoming high-confidence variable identity.",
       "round2Evidence": {
@@ -3890,6 +3891,12 @@
       "round11Evidence": {
         "status": "still provisional",
         "method": "Original/current helper comparison stopped on a stack-slot confidence difference; do not classify until the exact input and canonical contract are established."
+      },
+      "round12PreviousStatus": "candidate_fixed_round2",
+      "round12Evidence": {
+        "source": "1540a99da4fd846f67dc7bc851050fa85545b641",
+        "assertions": 231,
+        "method": "Actual production helpers with C++ receiver hooks stubbed: 121 type-compatibility checks, 50 address-taken checks, 59 stack-slot confidence/evidence/name checks, one signed-slot grouping/name check. Prior mismatch isolated to uppercase 0X prefix: current accepts it with identical result to lowercase 0x. Current intentionally distinguishes positive and negative offsets in names, preventing naming ambiguity; unsafe numbers retain conservative naming. Original null-ID and stack-index guards remain present. Classification is reconciliation rather than identical retention. No full SSA integration or canonical CI claimed."
       }
     },
     {
@@ -4507,10 +4514,10 @@
     {
       "batch": 6,
       "path": "js/managed/dex/register-dataflow.js",
-      "blob": "1ce5459d8785e7fca7c29c62737ea2a12c3af6f1",
+      "blob": "462d48960a0a5ff5ea8ee1fbdb0274f78b6c5049",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round12",
       "round2Index": 56,
       "note": "scanComplete contract differs; needs producer/consumer tests.",
       "round2Evidence": {
@@ -4538,6 +4545,16 @@
       "round7Evidence": {
         "status": "still unresolved",
         "method": "Prior HEAD registry pr-full and fast passed but registry pr-fast shards and toolchain smoke were cancelled after newer push. Keep open pending canonical verification."
+      },
+      "round12PreviousStatus": "reviewed_unresolved_round2",
+      "round12Evidence": {
+        "source": "fd19f1f252e89ef9e76f9ce6ab47b7530aeb25e1",
+        "assertions": 978,
+        "method": "Actual current and source validation functions: 525 differential checks across scan flags, parameter and return descriptors, 450 explicit incomplete-proof checks, three malformed return descriptors rejected by stricter current single-character integer predicate. Exact scanComplete true guard is present on HEAD and prior repaired commit ecbce2e; its registry pr-full and fast check runs succeeded. Some other prior jobs cancelled; latest full CI not complete. Scope is bounded proof admission, not full DEX verifier integration.",
+        "priorPasses": [
+          "registry pr-full",
+          "fast"
+        ]
       }
     },
     {
@@ -7744,5 +7761,15 @@
       "method": "503 cap cases x 4 assertions (byte length and cap, opening/closing document, actual row counts, truncation status), ten count normalization checks, five malformed model/invalid date checks, 96 impossible caps rejected. Same shared suite counted once across four related rows."
     },
     "reviewCorrection": "Globals row relabeled as contract reconciliation, not retained; counts corrected."
+  },
+  "round12": {
+    "head": "373f064f821654763317578c46fd5ffa4b59ad45",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 1,
+    "remaining": 447,
+    "provisional": 3,
+    "assertions": 1209,
+    "previousLedger": "310c497863cf53342251155fb3d5b05901bece64",
+    "scope": "bounded direct production execution; latest CI separate and mandatory"
   }
 }
