@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { collectReport, reportMarkdown } from '../js/ui/investigation-report.js';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {
@@ -494,4 +495,17 @@ test('#9993: truncation counts only rows actually retained and preserves fitting
     assert.equal(retained,result.stats.includedFunctions+result.stats.includedClasses+result.stats.includedFields+result.stats.includedNotes);
     if (maxBytes === 10000) assert.ok(result.stats.includedFunctions > 0);
   }
+});
+
+
+test('#9993: investigation reports contain only recorded verdicts and single-line Markdown fields', () => {
+  const app = {lastGoalContext:{goal:{id:'sample'},pinpoint:{verdict:'toString',top:{name:'sample',addr:16n}}}};
+  assert.deepEqual(collectReport(app,{now:new Date('invalid')}).findings,[]);
+  assert.ok(Number.isFinite(Date.parse(collectReport({},null).generatedAt)));
+  const out = reportMarkdown({file:{name:'Sample (name)!'},generatedAt:'2026\rnote',functions:[{addr:16n,name:'name (test)!',comment:'first\rsecond'}],patches:[{addr:16n,offset:0n,before:'01\r02',after:'03',label:'sample'}]},{ja:false});
+  assert.ok(!out.includes('\r'));
+  assert.ok(out.includes('Created: 2026 note'));
+  assert.ok(out.includes('name \\(test\\)\\!'));
+  assert.ok(out.includes('first second'));
+  assert.ok(out.includes('01 02'));
 });

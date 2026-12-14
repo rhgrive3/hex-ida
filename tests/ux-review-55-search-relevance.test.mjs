@@ -574,3 +574,21 @@ test('top Omnibox dropdown prepends goal bridge row at top and ranks matched fun
   assert.equal(triggeredGoals.length, 1);
   assert.equal(triggeredGoals[0].id, 'hp');
 });
+
+
+test('#9993: search field labels preserve exact offsets and omit invalid numeric offsets', () => {
+  const fields = [
+    {name:'offsetfixture_exact',offset:'+0x20000000000001'},
+    {name:'offsetfixture_negative',offset:'-0x20'},
+    {name:'offsetfixture_bigint',offset:9007199254740993n},
+    {name:'offsetfixture_rounded',offset:2 ** 53},
+    {name:'offsetfixture_object',offset:[42]},
+  ];
+  const rows = unifiedSearch({fields},'offsetfixture').items;
+  const sub = name => rows.find(r=>r.name==='offsetfixture_'+name)?.sub;
+  assert.equal(sub('exact'),'+0x20000000000001');
+  assert.equal(sub('negative'),'-0x20');
+  assert.equal(sub('bigint'),'+0x20000000000001');
+  assert.equal(sub('rounded'),'');
+  assert.equal(sub('object'),'');
+});

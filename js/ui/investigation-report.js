@@ -68,7 +68,8 @@ function collectFindings(app) {
   const out = [];
   const seen = new Set();
   const push = (goal, pin) => {
-    if (!goal || !pin?.top || !VERDICT_TEXT[pin.verdict]) return;
+    // #9993: only recorded verdict categories belong in findings.
+    if (!goal || !pin?.top || !Object.hasOwn(VERDICT_TEXT, pin.verdict)) return;
     const target = targetOf(app, pin);
     if (!target) return;
     const key = `${goal.id ?? goalLabel(goal)}|${target.label}`;
@@ -156,14 +157,14 @@ export function reportMarkdown(model, opts = {}) {
   const functions = Array.isArray(model.functions) ? model.functions : [];
   const patches = Array.isArray(model.patches) ? model.patches : [];
   model = { ...model, file, findings, functions, patches, generatedAt: model.generatedAt ?? '' };
-  const md = (s) => String(s ?? '').replace(/[\\`*_[\]<>|#]/g, (c) => '\\' + c).replace(/\r?\n/g, ' ');
-  const mdCode = (s) => String(s ?? '').replace(/`/g, "'").replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  const md = (s) => String(s ?? '').replace(/[\\`*_[\]<>|#()!]/g, (c) => '\\' + c).replace(/\r\n|\r|\n/g, ' ');
+  const mdCode = (s) => String(s ?? '').replace(/`/g, "'").replace(/\|/g, '\\|').replace(/\r\n|\r|\n/g, ' ');
   const out = [];
   out.push(`# ${md(model.file.name || 'Hex')} — ${L('調査レポート', 'Investigation report', ja)}`);
   out.push('');
   out.push(`- ${L('形式', 'Format', ja)}: ${md([model.file.format, model.file.architecture].filter(Boolean).join(' · '))}`);
   if (model.file.size != null) out.push(`- ${L('サイズ', 'Size', ja)}: ${model.file.size.toLocaleString()} bytes`);
-  out.push(`- ${L('作成', 'Created', ja)}: ${model.generatedAt}`);
+  out.push(`- ${L('作成', 'Created', ja)}: ${md(model.generatedAt)}`);
   if (model.findings.length) {
     out.push('', `## ${L('調べた結果', 'Findings', ja)}`, '');
     out.push(`| ${L('目的', 'Goal', ja)} | ${L('答え', 'Answer', ja)} | ${L('判定', 'Verdict', ja)} | ${L('根拠', 'Evidence', ja)} |`, '|---|---|---|---|');

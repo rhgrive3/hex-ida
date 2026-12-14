@@ -40,10 +40,10 @@ function toBigIntStrict(value) {
   if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
   if (typeof value === 'string') {
     const s = value.trim();
-    if (!s || !/^-?(?:0x[0-9a-f]+|\d+)$/i.test(s)) return null;
+    if (!s || !/^[+-]?(?:0x[0-9a-f]+|\d+)$/i.test(s)) return null;
     try {
       const neg = s[0] === '-';
-      const body = neg ? s.slice(1) : s;
+      const body = neg || s[0] === '+' ? s.slice(1) : s;
       return BigInt(body) * (neg ? -1n : 1n);
     } catch { return null; }
   }
@@ -61,9 +61,12 @@ function formatOffsetSub(offset) {
   if (big != null) {
     return big < 0n ? `-0x${(-big).toString(16)}` : `+0x${big.toString(16)}`;
   }
+  // #9993: field labels must not display rounded or object-coerced offsets.
+  if (typeof offset !== 'number' && typeof offset !== 'string') return null;
   const num = Number(offset);
   if (Number.isFinite(num)) {
     const int = Math.trunc(num);
+    if (!Number.isSafeInteger(int)) return null;
     return int < 0 ? `-0x${Math.abs(int).toString(16)}` : `+0x${int.toString(16)}`;
   }
   return null;
