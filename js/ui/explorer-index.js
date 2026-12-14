@@ -44,7 +44,7 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
         const exact = { text:q, exactName:true };
         const first = await app.analysisQueries.functions(snapshot, exact, { offset:0, limit:1 }, { signal });
         if (signal?.aborted) throw abortError();
-        if ((first?.value || []).some(row => String(row.name || '').toLowerCase() === q)) {
+        if (Array.isArray(first?.value) && first.value.some(row => String(row?.name || '').toLowerCase() === q)) {
           resolvedFilter = exact;
         } else {
           const byAddress = await app.analysisQueries.functions(snapshot, { address:ambiguousLabel }, { offset:0, limit:1 }, { signal });
@@ -63,10 +63,25 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
       if (attempt || !isStale) throw error;
     }
   }
-  const rows = (result?.value || []).map((row) => {
-    const addr = BigInt(row.address ?? row.startAddress ?? row.start ?? row.id);
-    return { addr, name:row.name || `sub_${addr.toString(16).toUpperCase()}`, size:row.size ?? null };
-  });
+  const rows = [];
+  const rawRows = Array.isArray(result?.value) ? result.value : [];
+  let invalidRows = result?.value != null && !Array.isArray(result.value);
+  for (const row of rawRows) {
+    const addr = toBigAddr(row?.address ?? row?.startAddress ?? row?.start ?? row?.id);
+    if (addr == null) { invalidRows = true; continue; }
+    rows.push({ addr, name:row.name || `sub_${addr.toString(16).toUpperCase()}`, size:row.size ?? null });
+  }
+  // #9993: malformed rows must not crash the list or falsely attest a complete page.
+  if (invalidRows) {
+    const completeness = result?.completeness ?? result?.status?.completeness;
+    result = {
+      ...result,
+      completeness: completeness === 'complete' || !completeness ? 'partial' : completeness,
+      status: { ...result?.status, completeness: completeness === 'complete' || !completeness ? 'partial' : completeness,
+        reason: result?.status?.reason || 'invalid-function-row' },
+      page: result?.page ? { ...result.page, returned: rows.length, total: null } : null,
+    };
+  }
   let alreadySorted = true;
   for (let i = 1; i < rows.length; i++) {
     if (rows[i - 1].addr > rows[i].addr) { alreadySorted = false; break; }
@@ -122,6 +137,8 @@ async function getFunctionSearchIndex(symbols, signal) {
 
   const entries = [];
   let symIdx = 0;
+  let previousAddr = null;
+  let namesByAddr = null;
   for (let i = 0; i < n; i++) {
     if ((i & (YIELD_EVERY - 1)) === 0 && i > 0) {
       await yieldControl(signal);
@@ -131,14 +148,28 @@ async function getFunctionSearchIndex(symbols, signal) {
     if (addr == null) continue;
     const hexLower = addr.toString(16);
     let name = renameByBig ? (renameByBig.get(addr) || null) : null;
-    while (symIdx < m) {
-      const symAddr = toBigAddr(addrs[symIdx]);
-      if (symAddr == null || symAddr < addr) { symIdx++; continue; }
-      break;
+    // #9993: a nonmonotonic function list invalidates the forward-only symbol cursor.
+    // Keep the linear sorted fast path; build an exact-address lookup only on fallback.
+    if (!namesByAddr && previousAddr != null && addr < previousAddr) {
+      namesByAddr = new Map();
+      for (let j = 0; j < m; j++) {
+        const symAddr = toBigAddr(addrs[j]);
+        if (symAddr != null && !namesByAddr.has(symAddr)) namesByAddr.set(symAddr, symNames[j] || null);
+      }
     }
-    if (!name && symIdx < m) {
-      const symAddr = toBigAddr(addrs[symIdx]);
-      if (symAddr === addr) name = symNames[symIdx] || null;
+    previousAddr = addr;
+    if (namesByAddr) {
+      if (!name) name = namesByAddr.get(addr) || null;
+    } else {
+      while (symIdx < m) {
+        const symAddr = toBigAddr(addrs[symIdx]);
+        if (symAddr == null || symAddr < addr) { symIdx++; continue; }
+        break;
+      }
+      if (!name && symIdx < m) {
+        const symAddr = toBigAddr(addrs[symIdx]);
+        if (symAddr === addr) name = symNames[symIdx] || null;
+      }
     }
     if (!name) name = `sub_${hexLower.toUpperCase()}`;
     let end = null;
@@ -166,6 +197,7 @@ async function getFunctionSearchIndex(symbols, signal) {
       sizeNum: sizeNumOf(size),
     });
   }
+  if (namesByAddr) entries.sort(compareAddrBig);
   functionSearchCache.set(symbols, { gen, entries });
   return entries;
 }
@@ -347,7 +379,17 @@ function stringIndexState(rows) {
   return state;
 }
 async function normalizedStringRecord(rows, state, index, signal) {
-  if (index < state.normalized) return state.records[index];
+  if (index < state.normalized) {
+    const cached = state.records[index];
+    const row = rows[index];
+    const rawTextRef = row?.text;
+    if (cached && cached.row === row && cached.rawTextRef === rawTextRef) return cached;
+    const lower = String(rawTextRef || '').toLowerCase();
+    const priorBytes = cached ? (cached.lower.length * 2) + 64 : 0;
+    state.records[index] = { row, rawTextRef, lower };
+    state.heapBytes += (lower.length * 2) + 64 - priorBytes;
+    return state.records[index];
+  }
   for (let i = state.normalized; i <= index; i++) {
     if (i < state.normalized) { i = state.normalized - 1; continue; }
     if (signal?.aborted) throw abortError();
@@ -356,9 +398,10 @@ async function normalizedStringRecord(rows, state, index, signal) {
       if (i < state.normalized) { i = state.normalized - 1; continue; }
     }
     if (signal?.aborted) throw abortError();
-    const text = String(rows[i]?.text || '');
+    const rawTextRef = rows[i]?.text;
+    const text = String(rawTextRef || '');
     const lower = text.toLowerCase();
-    state.records[i] = { row:rows[i], lower };
+    state.records[i] = { row:rows[i], rawTextRef, lower };
     state.heapBytes += (lower.length * 2) + 64;
     state.normalized = i + 1;
   }
@@ -385,7 +428,7 @@ export async function queryStrings(rows, query, options = {}) {
     Object.defineProperty(out, 'queryPage', { value:{ offset:safeOffset, limit:safeLimit, returned:out.length,
       total:sourceRows.complete === false ? null : sourceRows.length,
       next:hasMore ? safeOffset + out.length : null }, configurable:true });
-    for (const key of ['complete','truncated','truncationReason','scannedBytes','unscannedRegions']) {
+    for (const key of ['complete','truncated','truncationReason','scannedBytes','scannedRegions','totalRegions','unscannedRegions']) {
       if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });
     }
     return out;

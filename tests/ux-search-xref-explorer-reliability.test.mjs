@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { scanUtf16Buffer } from '../js/binary/strings.js';
-import { queryFunctionsFast, queryStrings } from '../js/ui/explorer-index.js';
+import { queryFunctions, queryFunctionsFast, queryStrings } from '../js/ui/explorer-index.js';
 import { createMultiRegionSearchPager } from '../js/ui/panels/search.js';
 import { CodeViewer } from '../js/viewer.js';
 
@@ -135,4 +135,44 @@ test('Goal 5: createMultiRegionSearchPager iterates across multiple code and dat
   assert.equal(res.value.length, 2);
   assert.equal(res.value[0].regionName, '__text');
   assert.equal(res.value[1].regionName, '__cstring');
+});
+
+
+test('#9993: malformed canonical function rows do not crash or claim completeness', async () => {
+  const app = {analysisQueries:{
+    snapshot:async()=>({}),
+    functions:async()=>({value:[null,{address:'bad'},{address:false},{address:2**53},{address:'0x20',name:'good'},{address:9007199254740993n,name:'exact'}],completeness:'complete',status:{completeness:'complete'},page:{returned:6,total:6,next:null}})
+  }};
+  const rows = await queryFunctions(app,'');
+  assert.deepEqual(rows.map(r=>[r.addr,r.name]),[[32n,'good'],[9007199254740993n,'exact']]);
+  assert.equal(rows.completeness,'partial');
+  assert.equal(rows.queryStatus.completeness,'partial');
+  assert.equal(rows.queryPage.returned,2);
+  assert.equal(rows.queryPage.total,null);
+});
+
+test('#9993: nonmonotonic function lists keep names, sizes and address order', async () => {
+  const symbols = {gen:1, funcs:[30n,10n,20n], addrs:[10n,20n,30n], names:['ten','twenty','thirty'], funcEnds:[34n,13n,22n]};
+  const result = await queryFunctionsFast({symbols},'',{sort:'address'});
+  assert.deepEqual(result.items.map(r=>[r.addr,r.name,r.size]),[[10n,'ten',3n],[20n,'twenty',2n],[30n,'thirty',4n]]);
+  assert.deepEqual(symbols.funcs,[30n,10n,20n]);
+  const again = await queryFunctionsFast({symbols},'',{sort:'name'});
+  assert.equal(again.total,3);
+});
+
+test('#9993: string search sees edited text, replacement rows and blank-page metadata', async () => {
+  const row = {text:'alpha'};
+  const rows = [row];
+  rows.scannedRegions=1; rows.totalRegions=2; rows.complete=false;
+  assert.equal((await queryStrings(rows,'alpha')).length,1);
+  row.text='beta';
+  assert.equal((await queryStrings(rows,'alpha')).length,0);
+  assert.equal((await queryStrings(rows,'beta'))[0],row);
+  const replacement={text:'beta'};
+  rows[0]=replacement;
+  assert.equal((await queryStrings(rows,'beta'))[0],replacement);
+  const page=await queryStrings(rows,'',{offset:0,limit:1});
+  assert.equal(page.scannedRegions,1);
+  assert.equal(page.totalRegions,2);
+  assert.equal(page.complete,false);
 });
