@@ -290,6 +290,10 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
     if (verM) compilerVersion = verM[1].trim();
   }
 
+  // #9993: a C export on x86_64 must carry the same ABI as its SDK IR entry.
+  const isX64Target = /^(?:x86_64|amd64|x64)(?:-|$)/i.test(targetTriple);
+  const cCallConv = isX64Target ? CALL_CONV.SYSV_X64_WIN64 : CALL_CONV.AAPCS64;
+
   // Strip comments while preserving string literals and newlines (HEX-748)
   const noComments = stripSwiftComments(text);
 
@@ -496,7 +500,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
               cdeclName,
               hasObjc,
               objcSelector: objcSelector || (hasObjc ? deriveObjcSelector(rawFnName, params) : null),
-              callConv: cdeclName ? CALL_CONV.AAPCS64 : CALL_CONV.SWIFTCALL,
+              callConv: cdeclName ? cCallConv : CALL_CONV.SWIFTCALL,
             };
             functions.push(fnRecord);
             if (enclosingType) enclosingType.methods.push(fnRecord);
