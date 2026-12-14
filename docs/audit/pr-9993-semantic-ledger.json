@@ -1,7 +1,7 @@
 {
-  "head": "b0716fb0cf494b86c878338540fc64f24c25047d",
+  "head": "c96dc2e3be3f5bcd4a042077e0e90d9387935c4a",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "add1274039f07e2860941127ea69c72918cba451",
+  "previousLedger": "229365488c7e3f47b6d84e72434a0b4f947381a8",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 364,
+    "unresolved": 362,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "candidate_only": 1,
@@ -34,6 +34,7 @@
     "bounded_execution_retained_round5": 4,
     "bounded_execution_repaired_round13": 1,
     "bounded_execution_retained_round6": 2,
+    "bounded_execution_retained_round17": 2,
     "bounded_execution_retained_round4": 3,
     "limited_execution_retained_round3": 3,
     "contract_reconciled_round11": 3,
@@ -6259,10 +6260,17 @@
       "blob": "bfdab4821a5735b884faa4947f935b21e56c1665",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round17",
       "round3Id": "n0",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round17PreviousStatus": "unresolved",
+      "round17Evidence": {
+        "head": "c96dc2e3be3f5bcd4a042077e0e90d9387935c4a",
+        "originalPatchLedger": "1ac767e1fe0e6c31592fb67d7049e01f21b4881f",
+        "assertions": 360,
+        "note": "Both original changed hunks retained: appendHighlighted and createDecompilerNavigation normalize null and non-object opts to {} before destructuring. Exact production appendHighlighted and its token constants executed on 9 strings x 12 opts shapes (undefined/null/number/boolean/string/symbol/bigint/function/array/object), 2 assertions each (same spans as default, unchanged text) = 216. Exact navigation factory and checkSnapshot on 3 incomplete query shapes x 12 opts shapes x 4 assertions = 144; unavailable reason consistent, unused provenance dependencies throwing. Synthetic DOM spans; not full browser or valid-map navigation integration."
+      }
     },
     {
       "batch": 7,
@@ -6425,13 +6433,20 @@
     {
       "batch": 5,
       "path": "js/ui/export-interop.js",
-      "blob": "641b1aea420cb89150b0f607be933bd8ec81bd40",
+      "blob": "b4f1553b8a61a49df1e1b09bc0eca9a1789c8e1c",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round17",
       "round3Id": "n15",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round17PreviousStatus": "unresolved",
+      "round17Evidence": {
+        "head": "c96dc2e3be3f5bcd4a042077e0e90d9387935c4a",
+        "originalPatchLedger": "1ac767e1fe0e6c31592fb67d7049e01f21b4881f",
+        "assertions": 92,
+        "note": "All three outstanding original changed hunks retained: array declaration name precedes dimensions via formatCDeclarator; download cleanup removes link and revokes object URL immediately on failure or asynchronously on success. Exact production exportCHeader with internal helpers: 4 primitive types x 3 array dimension shapes x struct/union x 2 assertions = 48. Exact object-URL/download try/finally production block: 4 outcomes (success, create, append, click exceptions) x 2 remove outcomes, 5 checks each plus 4 timer checks = 44. Verified original error identity, removal count, click count, revocation timing/count and 1s scheduling; synthetic Blob/DOM/timer host, no full browser or C compiler integration. Batch 9 separate BigInt JSON contract not disposed here."
+      }
     },
     {
       "batch": 7,
@@ -7904,5 +7919,15 @@
     "provisional": 3,
     "assertions": 620,
     "scope": "bounded execution on exact production source with synthetic hosts; no full browser or canonical CI. Slice panel lifecycle is intentional contract reconciliation; not historical equivalence."
+  },
+  "round17": {
+    "head": "c96dc2e3be3f5bcd4a042077e0e90d9387935c4a",
+    "previousLedger": "229365488c7e3f47b6d84e72434a0b4f947381a8",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 436,
+    "provisional": 3,
+    "assertions": 452,
+    "scope": "bounded exact production JavaScript with synthetic hosts; canonical CI and full browser/compiler integration not run"
   }
 }
