@@ -266,7 +266,8 @@ export class HexDbMemoryBackend {
     const target = Number.isFinite(Number(targetBytes)) ? Math.max(0, Number(targetBytes)) : 0;
     let freed = 0;
     for (const [ck, entry] of [...this._lru]) {
-      if (this._totalBytes <= target) break;
+      // #9993: emergency target zero clears even zero-byte records and their metadata.
+      if (target > 0 && this._totalBytes <= target) break;
       const shardMap = this._shards.get(entry.shard);
       if (shardMap && shardMap.has(entry.key)) {
         const val = shardMap.get(entry.key);

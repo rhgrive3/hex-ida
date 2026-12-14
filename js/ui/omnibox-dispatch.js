@@ -30,12 +30,14 @@ function clipNote(val) {
 }
 
 function safeBigInt(val) {
-  if (typeof val === 'bigint') return val;
-  if (typeof val === 'number') return Number.isSafeInteger(val) ? BigInt(val) : null;
+  // #9993: stale history entries such as -1 or non-address radix strings
+  // must not become navigable addresses (ux-omnibox-offset-and-selection).
+  if (typeof val === 'bigint') return val >= 0n ? val : null;
+  if (typeof val === 'number') return Number.isSafeInteger(val) && val >= 0 ? BigInt(val) : null;
   if (typeof val === 'string') {
     const trimmed = val.trim();
-    if (!trimmed) return null;
-    try { return BigInt(trimmed); } catch { return null; }
+    if (!/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(trimmed)) return null;
+    return BigInt(trimmed);
   }
   return null;
 }

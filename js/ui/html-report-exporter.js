@@ -331,9 +331,9 @@ export function exportHtmlReport(model = {}, options = {}) {
 
   let usedContentBytes = 0;
   let truncated = false;
-  const bodyChunks = [];
+  const sections = [];
 
-  function appendSection(openHtml, closeHtml, items, renderItem, onIncluded) {
+  function appendSection(openHtml, closeHtml, items, renderItem, statKey) {
     if (items.length === 0) return;
     if (truncated) return;
     const wrapperBytes = utf8ByteLength(openHtml) + utf8ByteLength(closeHtml);
@@ -342,6 +342,7 @@ export function exportHtmlReport(model = {}, options = {}) {
       return;
     }
     const rows = [];
+    const rowSizes = [];
     let sectionBytes = wrapperBytes;
     for (let i = 0; i < items.length; i += 1) {
       const rowHtml = renderItem(items[i]);
@@ -351,11 +352,12 @@ export function exportHtmlReport(model = {}, options = {}) {
         break;
       }
       rows.push(rowHtml);
+      rowSizes.push(rowBytes);
       sectionBytes += rowBytes;
-      onIncluded();
     }
     if (rows.length > 0) {
-      bodyChunks.push(openHtml, rows.join(''), closeHtml);
+      sections.push({ openHtml, closeHtml, rows, rowSizes, wrapperBytes, statKey });
+      stats[statKey] += rows.length;
       usedContentBytes += sectionBytes;
     }
   }
@@ -377,7 +379,7 @@ export function exportHtmlReport(model = {}, options = {}) {
       const sdkAttr = fn.isSdk ? ' data-sdk="1"' : '';
       return `<tr data-searchable="1"${sdkAttr}><td><code>${escapeHtml(fn.address)}</code></td><td>${escapeHtml(fn.name)}${badges}</td><td>${fn.size != null ? escapeHtml(fn.size) : ''}</td><td>${escapeHtml(callStr)}</td><td>${escapeHtml(noteParts)}</td></tr>\n`;
     },
-    () => { stats.includedFunctions += 1; },
+    'includedFunctions',
   );
 
   // 2. Classes
@@ -390,7 +392,7 @@ export function exportHtmlReport(model = {}, options = {}) {
       const sdkAttr = cls.isSdk ? ' data-sdk="1"' : '';
       return `<tr data-searchable="1"${sdkAttr}><td>${escapeHtml(cls.name)}${sdkBadge}</td><td>${escapeHtml(cls.kind)}</td><td>${escapeHtml(cls.vendor)}</td><td>${cls.methodCount != null ? escapeHtml(cls.methodCount) : ''}</td><td><code>${escapeHtml(cls.address)}</code></td></tr>\n`;
     },
-    () => { stats.includedClasses += 1; },
+    'includedClasses',
   );
 
   // 3. Fields
@@ -399,7 +401,7 @@ export function exportHtmlReport(model = {}, options = {}) {
     '</tbody></table></div></section>',
     fields,
     (f) => `<tr data-searchable="1"><td>${escapeHtml(f.className)}</td><td>${escapeHtml(f.name)}</td><td><code>${escapeHtml(f.offset)}</code></td><td><code>${escapeHtml(f.type)}</code></td></tr>\n`,
-    () => { stats.includedFields += 1; },
+    'includedFields',
   );
 
   // 4. Notes (Renames, Comments, Types)
@@ -413,7 +415,7 @@ export function exportHtmlReport(model = {}, options = {}) {
     '</tbody></table></div></section>',
     noteRows,
     (n) => `<tr data-searchable="1"><td><span class="tag">${escapeHtml(n.kind)}</span></td><td><code>${escapeHtml(n.key)}</code></td><td>${escapeHtml(n.value)}</td></tr>\n`,
-    () => { stats.includedNotes += 1; },
+    'includedNotes',
   );
 
   // 5. Cached Pseudocode
@@ -422,23 +424,31 @@ export function exportHtmlReport(model = {}, options = {}) {
     '</section>',
     pseudocode,
     (p) => `<details class="pseudo" data-searchable="1"><summary><code>${escapeHtml(p.address)}</code></summary><pre><code>${escapeHtml(p.code)}</code></pre></details>\n`,
-    () => { stats.includedPseudocode += 1; },
+    'includedPseudocode',
   );
 
   if (baseBytes > maxBytes) truncated = true;
-  if (truncated && usedContentBytes > truncBudget) {
-    while (bodyChunks.length >= 3 && usedContentBytes > truncBudget) {
-      const closeH = bodyChunks.pop();
-      const rowsH = bodyChunks.pop();
-      const openH = bodyChunks.pop();
-      usedContentBytes -= utf8ByteLength(openH) + utf8ByteLength(rowsH) + utf8ByteLength(closeH);
+  // #9993: freeing room for the banner must not discard an entire table or
+  // leave stale included counts (html-report-exporter.test.mjs, tight budget).
+  if (truncated && truncBudget >= 0) {
+    while (sections.length && usedContentBytes > truncBudget) {
+      const section = sections[sections.length - 1];
+      section.rows.pop();
+      usedContentBytes -= section.rowSizes.pop();
+      stats[section.statKey] -= 1;
+      if (!section.rows.length) {
+        usedContentBytes -= section.wrapperBytes;
+        sections.pop();
+      }
     }
   }
   const includeBanner = truncated && (baseBytes + usedContentBytes + bannerBytes <= maxBytes);
-  let html = prefix + bodyChunks.join('') + (includeBanner ? truncBanner : '') + suffix;
+  const body = sections.map(section => section.openHtml + section.rows.join('') + section.closeHtml).join('');
+  let html = prefix + body + (includeBanner ? truncBanner : '') + suffix;
   let bytes = utf8ByteLength(html);
   if (bytes > maxBytes) {
     truncated = true;
+    for (const section of sections) stats[section.statKey] = 0;
     const minimalTitle = String(options.title || fileInfo.name || 'Hex Report');
     const minimal = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${escapeHtml(minimalTitle)}</title></head><body><h1>${escapeHtml(minimalTitle)}</h1><p>Report truncated (${maxBytes}B budget).</p></body></html>`;
     if (utf8ByteLength(minimal) <= maxBytes) {

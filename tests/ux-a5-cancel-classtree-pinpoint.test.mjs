@@ -8,6 +8,7 @@ import { reasonText } from '../js/ui/primitives.js';
 import { appendCompleteness, showCandidates, showOverview } from '../js/ui/panels/investigation.js';
 import { investigationServiceFor } from '../js/analysis/investigation-service.js';
 import { setLang } from '../js/i18n.js';
+import { makePinpointAnalyzer } from '../js/ui/pinpoint-runtime.js';
 
 function createMockElement(tagName = 'div') {
   const attrs = new Map();
@@ -493,4 +494,27 @@ test('RTTI-only incompleteness must not offer a string continuation', async () =
     assert.ok(appendCompleteness(body,partial));
     assert.equal(body.querySelectorAll('button').some(b => b.textContent === 'Continue scanning'),false);
   });
+});
+
+
+test('#9993: timeout annotation preserves original rejection even if reason accessor throws', async () => {
+  const throwingSetter = new Error('setter');
+  Object.defineProperty(throwingSetter,'reason',{get:()=>undefined,set:()=>{throw new Error('setter failed');}});
+  const throwingGetter = new Error('getter');
+  Object.defineProperty(throwingGetter,'reason',{get:()=>{throw new Error('getter failed');}});
+  const frozen = Object.freeze(new Error('frozen'));
+  const normal = new Error('normal');
+  for (const original of [throwingSetter,throwingGetter,frozen,normal]) {
+    const app = {store:{get:k => k === 'canDisassemble' ? true : null},analysisQueries:{
+      snapshot:async()=>({}),
+      function:(_snap,_addr,{signal})=>new Promise((_resolve,reject)=>{
+        if(signal.aborted) reject(original);
+        else signal.addEventListener('abort',()=>reject(original),{once:true});
+      })
+    }};
+    const run = makePinpointAnalyzer(app,{},null,undefined,{useWorker:false});
+    try { await assert.rejects(run(0n,4n,{perFunctionBudgetMs:1}),err=>err===original); }
+    finally { run.dispose(); }
+  }
+  assert.equal(normal.reason,'per-function-budget-exceeded');
 });

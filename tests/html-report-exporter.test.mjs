@@ -482,3 +482,16 @@ test('export-interop.js: default download path guards non-browser env and uses d
     globalThis.URL.revokeObjectURL = origRevoke;
   }
 });
+
+
+test('#9993: truncation counts only rows actually retained and preserves fitting rows', () => {
+  const model = { analysisFunctions:Array.from({length:100},(_,i)=>({address:String(1000+i),name:'function_'+i+'あ'.repeat(15)})), classes:[{name:'Example'}] };
+  for (const maxBytes of [1,48,256,4700,5061,5400,5900,10000,15999]) {
+    const result = exportHtmlReport(model,{maxBytes,generatedAt:'fixed'});
+    assert.ok(result.bytes <= maxBytes);
+    assert.equal(result.bytes, Buffer.byteLength(result.html,'utf8'));
+    const retained = (result.html.match(/<tr data-searchable="1"/g) || []).length;
+    assert.equal(retained,result.stats.includedFunctions+result.stats.includedClasses+result.stats.includedFields+result.stats.includedNotes);
+    if (maxBytes === 10000) assert.ok(result.stats.includedFunctions > 0);
+  }
+});

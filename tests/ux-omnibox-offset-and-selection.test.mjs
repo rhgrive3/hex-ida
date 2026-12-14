@@ -80,3 +80,21 @@ test('viewer handles shiftKey in pointerup and click to extend multi-row selecti
   assert.match(viewerSrc, /if \(shift\) \{\s*lastShiftPointerUp = Date\.now\(\);\s*activate\(row, true\);/);
   assert.match(viewerSrc, /if \(e\.shiftKey\) \{\s*if \(Date\.now\(\) - lastShiftPointerUp >= 80\)/);
 });
+
+
+test('#9993: navigation refuses invalid saved/recent addresses without jumping', () => {
+  const paths = [], opened = [];
+  const ctx = { router:{navigate:p => paths.push(p)}, openAddressTarget:(_a,_r,addr) => opened.push(addr) };
+  for (const addr of [-1n, -1, '-1', '0b100', '0o10', '+12', '', 2 ** 53, false]) {
+    assert.equal(dispatchOmniboxItem({kind:'recent',addr},ctx),false);
+    assert.equal(dispatchOmniboxItem({kind:'saved',addr},ctx),false);
+  }
+  assert.deepEqual(paths,[]);
+  assert.deepEqual(opened,[]);
+  for (const addr of [0n, '0X10', '9007199254740993', 42]) {
+    assert.equal(dispatchOmniboxItem({kind:'recent',addr},ctx),true);
+    assert.equal(dispatchOmniboxItem({kind:'saved',addr},ctx),true);
+  }
+  assert.deepEqual(paths,['/code/0','/code/16','/code/9007199254740993','/code/42']);
+  assert.deepEqual(opened,[0n,16n,9007199254740993n,42n]);
+});

@@ -671,12 +671,16 @@ export function makePinpointAnalyzer(
     } catch (err) {
       if (budgetController?.signal.aborted) {
         if (err && typeof err === 'object') {
-          if (err.reason === undefined && Object.isExtensible(err)) {
-            const desc = Object.getOwnPropertyDescriptor(err, 'reason');
-            if (!desc || desc.writable || desc.set) {
-              err.reason = budgetController.signal.reason;
+          // #9993: a throwing reason setter/getter must never replace the
+          // original rejection during timeout cleanup (ux-a5-cancel-classtree-pinpoint).
+          try {
+            if (err.reason === undefined && Object.isExtensible(err)) {
+              const desc = Object.getOwnPropertyDescriptor(err, 'reason');
+              if (!desc || desc.writable || desc.set) {
+                err.reason = budgetController.signal.reason;
+              }
             }
-          }
+          } catch { recordFallback('pinpoint-runtime:abort_reason_annotation'); }
           throw err;
         }
         throw abortError(budgetController.signal);
