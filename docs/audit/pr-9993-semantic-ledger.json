@@ -1,7 +1,7 @@
 {
-  "head": "6a20807b92312eea1edc74094dbe5972eee12129",
+  "head": "b0716fb0cf494b86c878338540fc64f24c25047d",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "e3608fccf87756497de39f594de9c1ba35c2c20b",
+  "previousLedger": "add1274039f07e2860941127ea69c72918cba451",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 365,
+    "unresolved": 364,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "candidate_only": 1,
@@ -27,7 +27,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 75,
+    "reviewed_unresolved_round2": 74,
     "bounded_execution_retained_round9": 4,
     "contract_reconciled_round8": 2,
     "contract_reconciled_round12": 2,
@@ -42,7 +42,9 @@
     "contract_reconciled_round10": 2,
     "candidate_fixed_round2": 1,
     "contract_reconciled_round15": 1,
-    "bounded_execution_retained_round14": 1
+    "contract_reconciled_round16": 1,
+    "bounded_execution_retained_round14": 1,
+    "bounded_execution_retained_round16": 1
   },
   "batches": {
     "4": {
@@ -7082,7 +7084,7 @@
       "blob": "0567e62f7784cb9dbbfb4327be570ebb7de6d7da",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round16",
       "round2Index": 116,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -7099,7 +7101,14 @@
       },
       "round3Id": "r116",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round16PreviousStatus": "reviewed_unresolved_round2",
+      "round16Evidence": {
+        "head": "b0716fb0cf494b86c878338540fc64f24c25047d",
+        "originalPatchLedger": "5ff62c2e946bbf043b479897e15d7c377a90ab63",
+        "assertions": 40,
+        "note": "Historical changed edit removed destroy() from closeDrawer. Do not replay: current bridge openSlicePanel calls _mountPopover with a fresh renderSlicePanel each time; current closeDrawer owns unsubscribe, listener abort and root removal (idempotent destroy), while _mountPopover onClose drops active references. Keeping destruction prevents stale mounted view/listeners across remount. Actual complete controller and renderer executed with synthetic DOM/abort and i18n stubs: close button/Escape x focus restoration enabled/disabled, 10 assertions each. Controller closes, root detaches, callback once, focus policy obeyed, stale view cannot close reopened controller, new view closes, repeated destroy leaves only original input. 40/40. Historical non-string coercion guard also present (typed safe numeric and bigint support retained). This is explicit lifecycle contract reconciliation, not equivalence to historical reusable renderer; real browser integration pending."
+      }
     },
     {
       "batch": 8,
@@ -7530,10 +7539,17 @@
     {
       "batch": 8,
       "path": "js/workspace.js",
-      "blob": "e189f11f922e23cf2b6102798e2c4692b359590c",
+      "blob": "e189f11f922e23cf2b6102798e2c3692b359590c",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round16",
+      "round16PreviousStatus": "unresolved",
+      "round16Evidence": {
+        "head": "b0716fb0cf494b86c878338540fc64f24c25047d",
+        "originalPatchLedger": "5ff62c2e946bbf043b479897e15d7c377a90ab63",
+        "assertions": 580,
+        "note": "Both historical edits are present: absent last query clears old query; binding clears this.project before selecting restored or fresh project. Exact production navigation restoration block, synthetic app with existing old query/history, 3 query values x 3 history shapes x 3 limits x 4 cursors x 5 assertions = 540. Exact production async bind method, synthetic identity/load/apply/snapshot dependencies, 4 saved-project outcomes (absent, wrong identity, valid, restore exception) x same/different previous identity x 5 assertions = 40. Current also clears lastGoalContext; fresh snapshot verified to see null this.project. Not a persistence or full application integration test."
+      }
     },
     {
       "batch": 4,
@@ -7878,5 +7894,15 @@
       ],
       "reason": "Retain PR-specific x86 closure browser installation, proof environment and artifact. Main's D-5 retirement already present; adopt main's C1 STILL OPEN, precise historical baseline, JS output evidence policy, and stronger structural gate test. Production structural wiring positive and two negative checks passed on exact workflows (isolated harness, not canonical test)."
     }
+  },
+  "round16": {
+    "head": "b0716fb0cf494b86c878338540fc64f24c25047d",
+    "previousLedger": "add1274039f07e2860941127ea69c72918cba451",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 438,
+    "provisional": 3,
+    "assertions": 620,
+    "scope": "bounded execution on exact production source with synthetic hosts; no full browser or canonical CI. Slice panel lifecycle is intentional contract reconciliation; not historical equivalence."
   }
 }
