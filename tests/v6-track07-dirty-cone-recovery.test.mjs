@@ -265,6 +265,27 @@ test('Characterization #9993 batch 4: opposite traversals share the unique node 
 });
 
 // ---------------------------------------------------------------------------
+test('Characterization #9993 batches 6 and 8: dirty-cone identity and invalidation', () => {
+  const index = new DirtyConeIndex();
+  const va = 0x20000000000001n;
+  index.addGlobalRef(va,'a');
+  index.addGlobalRef(va.toString(10),'b');
+  index.addGlobalRef('0x'+va.toString(16),'a');
+  assert.deepEqual(index.computeDirtyCone({kind:'global',va:'0x'+va.toString(16)},{maxUpstreamDepth:0,maxDownstreamDepth:0}).ordered,['a','b']);
+  index.removeGlobalRef(va.toString(10),'b');
+  assert.deepEqual(index.computeDirtyCone({kind:'global',va}).ordered,['a']);
+  index.addCallEdge('a','x');
+  index.addCallEdge('x','a');
+  index.addCallEdge('b','x');
+  index.addCallEdge('x','b');
+  index.setPolymorphic('x',true);
+  assert.deepEqual(index.computeDirtyCone(['a','b']).blockedByPolymorphic,['x']);
+  assert.deepEqual(index.invalidateAddressRange(10n,20n,[{funcId:'x',startVa:8n,endVa:12n}]),['x']);
+  assert.deepEqual([...index.calleesOf.keys()],[]);
+  assert.deepEqual([...index.callersOf.keys()],[]);
+  assert.deepEqual(index.computeDirtyCone(['a','b']).blockedByPolymorphic,[]);
+});
+
 // 4. type-transaction.js + Round 1 regressions
 // ---------------------------------------------------------------------------
 test('type-transaction: atomic commit/rollback, exception-safe undo/redo, array deltas, prototype guard & BigInt/Map/Set clone', () => {

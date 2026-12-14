@@ -51,7 +51,8 @@ function normalizePlatform(raw) {
   if (s.includes('macos') || s.includes('macosx') || s.includes('darwin')) return 'macos';
   if (s.includes('android') || s.includes('bionic')) return 'android';
   if (s.includes('linux')) return 'linux';
-  if (/(?:^|[^a-z0-9])(?:win|win32|win64|windows|mingw|msvc)(?:[^a-z0-9]|$)/.test(s)) return 'windows';
+  // #9993 batch 8: recognize the explicit PE alias without treating 'unwind' as Windows.
+  if (s === 'pe' || /(?:^|[^a-z0-9])(?:win|win32|win64|windows|mingw|msvc)(?:[^a-z0-9]|$)/.test(s)) return 'windows';
   if (s === 'freebsd' || s === 'netbsd' || s === 'openbsd' || s === 'wasm') return s;
   return 'unknown';
 }

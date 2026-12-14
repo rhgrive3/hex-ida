@@ -600,6 +600,40 @@ await test('Characterization #9993 batches 4 and 6: SDK platform and libc hints'
   }
 });
 
+await test('#9993 batch 8: MemoryTilStorage snapshots input bytes and returns independent copies', async () => {
+  const storage = new MemoryTilStorage({maxBytes:32,maxEntries:2});
+  for (const kind of ['view','buffer']) {
+    const backing = new Uint8Array([11,22,33,44]);
+    const input = kind === 'view' ? backing.subarray(1,3) : backing.buffer;
+    const expected = kind === 'view' ? [22,33] : [11,22,33,44];
+    assert.equal(await storage.put(kind,input),true);
+    backing.fill(0);
+    const first=await storage.get(kind);
+    assert.deepEqual([...first.bytes],expected);
+    first.bytes.fill(255);
+    assert.deepEqual([...(await storage.get(kind)).bytes],expected);
+  }
+  assert.equal(storage.totalBytes,6);
+});
+
+await test('#9993 batch 8: PE alias and platform/runtime fingerprint metadata', () => {
+  assert.equal(fingerprintBinarySdk({platform:'pe'}).platform,'windows');
+  assert.equal(fingerprintBinarySdk({platform:'darwin'}).platform,'macos');
+  assert.equal(fingerprintBinarySdk({platform:'unwind'}).platform,'unknown');
+  for (const [platform,expected] of [['appletvos','tvos'],['appletvsimulator','tvos-simulator'],['watchsimulator','watchos-simulator'],['xrossimulator','visionos-simulator'],['mac-catalyst','mac-catalyst']]) {
+    const result=fingerprintBinarySdk({platform});
+    assert.equal(result.platform,expected);
+    assert.equal(result.libc,'libSystem');
+  }
+  const win=fingerprintBinarySdk({format:'pe',dlls:[{name:'ucrtbase.dll'},'  kernel32.dll  ',null,{}]});
+  assert.deepEqual(win.dylibs,['kernel32.dll','ucrtbase.dll']);
+  assert.equal(win.libc,'ucrt');
+  const android=fingerprintBinarySdk({format:'elf',ptInterp:'/apex/com.android.runtime/bin/linker64',dtNeeded:['libc.so.6']});
+  assert.equal(android.platform,'android');
+  assert.ok(android.hints.includes('bionic'));
+  assert.ok(!android.hints.includes('glibc'));
+});
+
 // 8. SDK Fingerprinting & Deterministic Matching
 // ---------------------------------------------------------------------------
 await test('Swift C exports agree with SDK IR across target architecture aliases (#9993)', () => {
