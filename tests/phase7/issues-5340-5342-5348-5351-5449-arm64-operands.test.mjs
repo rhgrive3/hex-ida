@@ -49,3 +49,9 @@ test('#5351 duplicate displacement/index components are rejected, not rewritten'
   assert.equal(single.disp.value, 8n);
   assert.equal(opShort(single), '[x1 + 8]');
 });
+
+
+test('#9993: 32-bit stack-pointer bases are not memory operands', () => {
+  for (const bad of ['[wsp]', '[wsp, #8]', '[WSP, #16]!']) assert.equal(kind(bad), 'other');
+  for (const good of ['[sp]', '[sp, #8]', '[SP, #16]!']) assert.equal(kind(good), 'mem');
+});

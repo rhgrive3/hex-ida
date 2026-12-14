@@ -518,3 +518,33 @@ test('#9993: timeout annotation preserves original rejection even if reason acce
   }
   assert.equal(normal.reason,'per-function-budget-exceeded');
 });
+
+
+test('#9993: string continuation does not reopen an investigation after the binary changes', async () => {
+  setLang('en');
+  for (const mode of ['overview', 'candidates']) {
+    await withMockDom(async ({ body }) => {
+      const app = makeFakeApp();
+      app.backend = {gen:1};
+      app._syncAutoReportWasmAnalysis = () => {};
+      const svc = investigationServiceFor(app);
+      let calls = 0, finish;
+      const result = {completeness:{complete:false,reasons:['strings-partial']},context:{strings:{complete:false},region:null},report:{stats:{}},ranked:{candidates:[]},pin:{verdict:'none'}};
+      svc.overview = svc.investigate = async () => { calls++; return result; };
+      svc.continueStrings = () => new Promise(resolve => { finish = resolve; });
+      const sheet = mode === 'overview' ? showOverview(app) : showCandidates(app,{id:'hp',en:'HP',ja:'HP'});
+      try {
+        await new Promise(resolve => setTimeout(resolve,20));
+        const btn = body.querySelectorAll('button').find(b => b.textContent === 'Continue scanning');
+        assert.ok(btn);
+        btn.click();
+        assert.equal(typeof finish,'function');
+        app.store.set({fileInfo:{name:'other.bin',formatId:'macho'}});
+        app.backend.gen++;
+        finish();
+        await new Promise(resolve => setTimeout(resolve,20));
+        assert.equal(calls,1,'stale continuation must not start another analysis');
+      } finally { sheet.destroy(); }
+    });
+  }
+});

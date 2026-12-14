@@ -97,7 +97,8 @@ function parseMem(text) {
   if (!base) return null;
   // An A64 address base is a 64-bit general-purpose register or SP: SIMD/FP
   // registers can be transferred data but never form an address (#5342).
-  if (!((base.cls === "gp" && base.bits === 64) || base.cls === "sp")) return null;
+  // #9993: WSP is a 32-bit data register, not a 64-bit address base.
+  if (!((base.cls === "gp" || base.cls === "sp") && base.bits === 64)) return null;
   const mem = { k: "mem", text, base, index: null, disp: null, addressDisp: null, writebackDisp: null, shift: null, mode: bang ? "pre" : "offset" };
   for (let i = 1; i < parts.length; i++) {
     const p = parts[i];

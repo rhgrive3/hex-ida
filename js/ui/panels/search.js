@@ -470,6 +470,8 @@ export function showSearch(app) {
   const initialFile = app?.store?.get?.('fileInfo');
   const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
   const runs = createSearchRunLifecycle();
+  // #9993: stopping a later page must report the results already retained.
+  let currentMatchCount = 0;
   let focusTimer = null;
   const sheet = new Sheet(t('search.title'), {
     onClose:() => {
@@ -693,6 +695,7 @@ export function showSearch(app) {
       query.kind='hex'; query.hex=pattern;
     } else query.query=text;
     const controller=runs.replace();
+    currentMatchCount = 0;
     results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     try {
       const snapshot=await app.analysisQueries.snapshot({signal:controller.signal});
@@ -706,6 +709,7 @@ export function showSearch(app) {
         const items=(kind==='text'||kind==='asm')
           ? [...rawItems].map((it) => ({ ...it, score: scoreSearchMatch(String(it?.text ?? ''), text) })).sort(compareSearchResults)
           : rawItems;
+        currentMatchCount = items.length;
         fill.style.width='100%';
         updateStatus(items,pager);
         render(items,pager,text);
@@ -714,13 +718,13 @@ export function showSearch(app) {
       if (!isCurrentBinary() || !sheet.root.isConnected) return;
       runs.runIfActive(controller, () => {
         if(!isAbort(error)){status.textContent='';alertDialog(t('search.failed'),userError(error));}
-        else status.textContent=t('search.stopped',{n:0});
+        else status.textContent=t('search.stopped',{n:currentMatchCount});
       });
     } finally { runs.finish(controller,()=>{goBtn.textContent=t('btn.find');}); }
   }
   function stop(){
     if(!runs.cancel('search-stopped'))return;
-    goBtn.textContent=t('btn.find');status.textContent=t('search.stopped',{n:0});
+    goBtn.textContent=t('btn.find');status.textContent=t('search.stopped',{n:currentMatchCount});
   }
   const PAGE=150;
   function render(initialItems,pager,queryText=''){
@@ -767,7 +771,7 @@ export function showSearch(app) {
           const response=await pager.next({ signal:controller.signal, onProgress:progressFor(controller) });
           if(!isCurrentBinary() || !sheet.root.isConnected) return;
           if(!runs.runIfActive(controller, () => {
-            items.push(...response.value); fill.style.width='100%'; updateStatus(items,pager);
+            items.push(...response.value); currentMatchCount = items.length; fill.style.width='100%'; updateStatus(items,pager);
           })){
             if(controller.signal.aborted&&controller.signal.reason==='search-stopped'&&sheet.root.isConnected&&more.isConnected)addMore();
             return;

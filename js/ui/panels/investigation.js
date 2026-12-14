@@ -482,7 +482,14 @@ export function showCandidates(app, goal) {
     appendCompleteness(host, result, {
       app,
       onContinue: async () => {
-        await investigationServiceFor(app).continueStrings?.({ signal:controller.signal }).catch(() => {});
+        // #9993: a completed continuation must not reopen a stale/closed sheet.
+        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+        try {
+          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
+        } catch (error) {
+          if (controller.signal.aborted || isAbort(error)) return;
+        }
+        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         sheet.destroy();
         showCandidates(app, goal);
       },
@@ -638,7 +645,14 @@ export function showOverview(app) {
     appendCompleteness(host, result, {
       app,
       onContinue: async () => {
-        await investigationServiceFor(app).continueStrings?.({ signal:controller.signal }).catch(() => {});
+        // #9993: a completed continuation must not reopen a stale/closed sheet.
+        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
+        try {
+          await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
+        } catch (error) {
+          if (controller.signal.aborted || isAbort(error)) return;
+        }
+        if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         sheet.destroy();
         showOverview(app);
       },
