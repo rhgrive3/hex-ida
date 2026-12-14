@@ -97,6 +97,19 @@ test('checked addition never wraps a signed offset', () => {
   assert.equal(addRange(exactRange(0n), 8n, 64).range.min, 8n);
 });
 
+test('one-sided unbounded ranges lose provenance on outward shift (#9993)', () => {
+  for (const width of [8, 32, 64]) {
+    for (const [range, delta] of [[createOffsetRange(0n, null), 1n], [createOffsetRange(null, 0n), -1n], [UNBOUNDED_RANGE, 1n], [UNBOUNDED_RANGE, -1n]]) {
+      const result = addRange(range, delta, width);
+      assert.equal(result.lost, 'width-overflow');
+      assert.deepEqual(result.range, UNBOUNDED_RANGE);
+    }
+    assert.deepEqual(addRange(createOffsetRange(0n, null), -1n, width), { range: createOffsetRange(-1n, null), lost: null });
+    assert.deepEqual(addRange(createOffsetRange(null, 0n), 1n, width), { range: createOffsetRange(null, 1n), lost: null });
+    assert.deepEqual(addRange(createOffsetRange(0n, null), 0n, width), { range: createOffsetRange(0n, null), lost: null });
+  }
+});
+
 test('adding two ranges is bounded by the same width check', () => {
   const half = 1n << 63n;
   assert.equal(addRanges(createOffsetRange(half - 2n, half - 1n), exactRange(4n), 64).lost, 'width-overflow');

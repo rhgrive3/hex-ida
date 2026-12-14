@@ -73,12 +73,28 @@ function mapSwiftTypeToHex(typeStr, typeNameToTid) {
   return makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
 }
 
+// PR #9993 audit reconciliation: a quoted default containing a comma/colon
+// must not invent a parameter; a function-type arrow must not close a generic.
+// Regression: tests/v6-track06-til-hub.test.mjs (Swift audit parameter boundaries).
 function splitTopLevelParams(paramListStr) {
   const parts = [];
   let cur = '';
   let depth = 0;
+  let inStr = false;
   for (let i = 0; i < paramListStr.length; i++) {
     const ch = paramListStr[i];
+    if (inStr) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < paramListStr.length) { cur += paramListStr[++i]; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; cur += ch; continue; }
+    if (ch === '-' && paramListStr[i + 1] === '>') {
+      cur += '->';
+      i++;
+      continue;
+    }
     if (ch === '(' || ch === '<' || ch === '[') depth++;
     else if (ch === ')' || ch === '>' || ch === ']') depth = Math.max(0, depth - 1);
     else if (ch === ',' && depth === 0) {
@@ -92,6 +108,27 @@ function splitTopLevelParams(paramListStr) {
   return parts;
 }
 
+function stripDefaultValue(typeAndDefault) {
+  let depth = 0;
+  let inStr = false;
+  for (let i = 0; i < typeAndDefault.length; i++) {
+    const ch = typeAndDefault[i];
+    if (inStr) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '-' && typeAndDefault[i + 1] === '>') { i++; continue; }
+    if (ch === '(' || ch === '<' || ch === '[') depth++;
+    else if (ch === ')' || ch === '>' || ch === ']') depth = Math.max(0, depth - 1);
+    else if (ch === '=' && depth === 0) {
+      return typeAndDefault.slice(0, i).trim();
+    }
+  }
+  return typeAndDefault.trim();
+}
+
 function parseSwiftParams(paramListStr) {
   const rawParams = splitTopLevelParams(paramListStr);
   const params = [];
@@ -101,7 +138,7 @@ function parseSwiftParams(paramListStr) {
     const lhs = p.slice(0, colonIdx).trim().split(/\s+/);
     const label = lhs[0] || '_';
     const localName = lhs.length > 1 ? lhs[1] : label;
-    const typeStr = p.slice(colonIdx + 1).split('=')[0].trim();
+    const typeStr = stripDefaultValue(p.slice(colonIdx + 1));
     params.push({ label, name: localName, type: typeStr });
   }
   return params;

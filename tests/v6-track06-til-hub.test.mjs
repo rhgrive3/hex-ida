@@ -543,6 +543,13 @@ await test('Swift .swiftinterface parser extracts structs, classes, funcs, @_cde
   assert.ok(objcSel && objcSel.paramHexTypes.length === 4);
 });
 
+await test('Swift audit parameter boundaries preserve defaults and generic function types (#9993)', () => {
+  const parsed = parseSwiftInterface("// swift-module-flags: -target arm64-apple-ios17.0 -module-name Example\npublic func greet(message: String = \"hello, world: Swift\", count: Int) -> Void\npublic func transform(callback: Pair<(Int) -> Int, String>, count: Int) -> Void\npublic func regular(value: Int, name: String) -> Void\n");
+  assert.deepEqual(parsed.functions.map((fn) => fn.params.map((p) => p.label)), [['message', 'count'], ['callback', 'count'], ['value', 'name']]);
+  assert.equal(parsed.functions[0].qualifiedKey, 'Example.greet(message:count:)');
+  assert.equal(parsed.functions[1].params[0].type, 'Pair<(Int) -> Int, String>');
+});
+
 // ---------------------------------------------------------------------------
 // 8. SDK Fingerprinting & Deterministic Matching
 // ---------------------------------------------------------------------------

@@ -175,6 +175,12 @@ export function addRange(range, delta, widthBits) {
   if (!bounds) {
     return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
   }
+  // PR #9993 audit reconciliation: [0,+inf) + 1 at width 8 may wrap
+  // from 127 to -128. A one-sided bound must not survive that possibility.
+  // Regression: tests/phase7/pointsto/lattice-laws.test.mjs.
+  if ((range.max == null && d > 0n) || (range.min == null && d < 0n)) {
+    return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
+  }
   const min = range.min == null ? null : range.min + d;
   const max = range.max == null ? null : range.max + d;
   if ((min != null && (min < bounds.min || min > bounds.max))
