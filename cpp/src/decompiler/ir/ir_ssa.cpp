@@ -8248,13 +8248,16 @@ HexStatus build_arm64_ssa(
                 }
               }
             } else if (vi.op == OP_FP_CVT && vi.imm != vi.width &&
+                       v0_root < out->num_insts && out->insts[v0_root].width == vi.width &&
                        vi.src0 < out->num_insts && out->insts[vi.src0].op == OP_CALL_CLOBBER &&
                        out->insts[vi.src0].src0 == cid && out->insts[vi.src0].imm == 0u &&
                        !call_ret_proto_known[cid] && call_fp_ret_clobbered_x0[cid]) {
               // AAPCS64 §5.9.5: HFA elements must share one fundamental FP type.
               // A width-changing `fcvt s0, d0` / `fcvt d0, s0` on v0 without
               // touching v1..v3 (e.g. `bl strtod; fcvt s0, d0; ret`, corpus idx 826)
-              // rules out forwarding a callee HFA in (v0, v1..v3).
+              // rules out forwarding a callee HFA in (v0, v1..v3) only if
+              // the new width still holds at RET. A conversion back to the
+              // original width can forward the unchanged upper pieces.
               continue;
             } else if (is_scalar_fp_compute(vi.op) || vi.op == OP_FP_MAX ||
                        vi.op == OP_FP_MIN || vi.op == OP_FP_MAXNM ||
@@ -8760,11 +8763,36 @@ HexStatus build_arm64_ssa(
     // In non-leaves an extra root can expose an unresolved clobber
     // (BL; FADD D0,D0,D0; RET, test_fp_return_excludes_clobbered_x0).
     // Only retain the independently established tuple in that case.
-    if (out->ret_abi_ambiguous && out->display_returns &&
-        (display_hfa_width || !out->num_call_snaps)) {
+    if (out->ret_abi_ambiguous && out->display_returns) {
+      // With an unrelated call in the function, retain only bounded trees
+      // whose leaves are local constants. No load, phi, or call output can
+      // establish a standalone display candidate through this proof.
+      auto local_scalar = [&](auto&& self, uint32_t id, uint32_t& budget) -> bool {
+        if (id >= out->num_insts || budget == 0u) return false;
+        --budget;
+        const IrInst& v = out->insts[id];
+        if (v.dead) return false;
+        switch (v.op) {
+          case OP_CONST: return true;
+          case OP_FP_MOV: return v.subop == FP_MOV_IMM;
+          case OP_COPY:
+          case OP_FP_ABS:
+            return self(self, v.src0, budget);
+          case OP_FP_ADD:
+          case OP_FP_SUB:
+          case OP_FP_MUL:
+          case OP_FP_DIV:
+            return self(self, v.src0, budget) && self(self, v.src1, budget);
+          default: return false;
+        }
+      };
       for (uint32_t b = 0u; b < nb; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET ||
             ret_vec[b] >= out->num_insts) continue;
+        if (out->num_call_snaps && !display_hfa_width) {
+          uint32_t budget = 32u;
+          if (!local_scalar(local_scalar, ret_vec[b], budget)) continue;
+        }
         FpReturnCandidates pieces{};
         pieces.width = display_hfa_width ? display_hfa_width : out->insts[ret_vec[b]].width;
         if (pieces.width != 32u && pieces.width != 64u) continue;

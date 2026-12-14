@@ -3181,6 +3181,40 @@ static void test_local_movz_branch_prunes_opaque_return_arm() {
 }
 
 
+// Split exits: local D0 constant is independent, the other exit's D0
+// arithmetic depends on an opaque call and is not safe to show separately.
+static void test_display_local_fp_with_other_call_exit() {
+  const uint32_t words[] = {
+      0xA9BF7BFDu, 0xD503201Fu, 0x52800002u, 0x340000A1u,
+      enc_bl(16), 0x1E602800u, 0xA8C17BFDu, enc_ret(),
+      0x1E6E1000u, 0xA8C17BFDu, enc_ret(),
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.callee_name = resolve_tail_target;
+  in.output_intent = IrV2OutputIntent::Display;
+  IrV2Result disp{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &disp) == HEX_OK);
+  CHECK(disp.validate.ambiguous_return);
+  const char* marker = std::strstr(disp.text, "__possible_fp_return(1.0)");
+  CHECK(marker && !std::strstr(marker + 1, "__possible_fp_return("));
+  // The forward declaration also contains the helper name; only count
+  // emitted statements in the function body.
+  const char* body = std::strchr(disp.text, '{');
+  CHECK(body && std::strstr(body, "__possible_fp_return(") == marker);
+  out.reset();
+  scratch.reset();
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result rec{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &rec) == HEX_ERR_UNSUPPORTED);
+}
+
 static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
   const uint32_t fp_fn[] = {
       0x1E612800u,  // fadd d0, d0, d1
@@ -3877,7 +3911,33 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
   }
 }
 
+// A width round-trip restores D0 to the original fundamental type.
+// Because D1 of the opaque call reaches RET unchanged, the function may
+// forward an HFA; do not silently emit a scalar ABI.
+static void test_fp_return_width_roundtrip_keeps_possible_hfa() {
+  uint32_t words[] = {
+      0xb4000140u, 0xa9be7bfdu, 0xf9000be1u, 0x94000010u,
+      0xf9400be9u, 0xfd000120u, 0x1e624000u, 0x1e22c000u,
+      0xa8c27bfdu, 0xd65f03c0u, 0x9e6703e0u, 0xd65f03c0u,
+  };
+  for (auto abi : { Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64 }) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = abi;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok && res.text_len == 0u);
+  }
+}
+
 int main() {
+  test_fp_return_width_roundtrip_keeps_possible_hfa();
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();
   test_declared_fp_return_spellings();
@@ -3932,6 +3992,7 @@ int main() {
   test_known_noreturn_bl_cfg_termination();
   test_declared_return_multiword_int_func_vec_and_cgfloat();
   test_display_local_hfa_candidates();
+  test_display_local_fp_with_other_call_exit();
   test_deferred_fp_width_local_hfa_regression();
   test_term_none_noreturn_vs_fallthrough_trap();
   test_objc_stack_unknown_bypasses_sugar_and_records_loss();

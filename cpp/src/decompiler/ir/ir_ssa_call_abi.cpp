@@ -271,10 +271,10 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
-      // Proven epilogue-restored prologue callee-saved spills (both elidable
-      // IR_MEM_CALLEE_SPILL and escape-retained IR_MEM_PROLOGUE_CALLEE_SAVE)
-      // pass the exact same full Memory SSA epilogue-restore proof in ir_ssa.cpp
-      // and establish the returning frame-record upper bound for outgoing stack args.
+      // IR_MEM_CALLEE_SPILL and IR_MEM_PROLOGUE_CALLEE_SAVE pass the full
+      // Memory SSA epilogue-restore proof. IR_MEM_PRE_ESCAPE_SAVE is also a
+      // candidate here, but the call-site scan admits it as a bound only for
+      // IR_CALL_BEFORE_DYNAMIC_ESCAPE.
       if (((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u ||
            (ins.call_arg_flags & (IR_MEM_PROLOGUE_CALLEE_SAVE | IR_MEM_PRE_ESCAPE_SAVE)) != 0u) &&
           out->sp_table.is_derived(ins.src0)) {

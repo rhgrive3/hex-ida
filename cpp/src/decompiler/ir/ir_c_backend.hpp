@@ -117,8 +117,10 @@ struct IrCBackendResult {
   uint32_t undeclared_ref_count = 0u;
   uint32_t unknown_arg_count = 0u;
   uint32_t unassigned_phi_count = 0u;
-  // A subset of unknown_arg_count. Marking a hole for Display must
-  // never erase it from the strict validator's evidence.
+  // A subset of unknown_arg_count. The counters track separate diagnostic
+  // events, not unique argument registers: an explicit slot placeholder and
+  // a call-wide ABI-gap note may both be emitted for one call. Display
+  // annotations must not erase evidence for the strict validator.
   uint32_t annotated_arg_count = 0u;
   bool ambiguous_return = false;
   uint32_t void_ret_value_drops = 0u;  // informational: dropped x0 of a void function
