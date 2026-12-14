@@ -249,6 +249,21 @@ test('dirty-cone: bounded forward/reverse BFS, bipartite struct/global seeds, an
   assert.equal(capped.truncated, true);
 });
 
+test('Characterization #9993 batch 4: opposite traversals share the unique node budget', () => {
+  const index=new DirtyConeIndex();
+  index.addCallEdge('a','b');
+  index.addCallEdge('b','a');
+  index.addCallEdge('b','c');
+  index.addCallEdge('d','b');
+  const result=index.computeDirtyCone('a',{maxNodes:4,maxUpstreamDepth:2,maxDownstreamDepth:2});
+  assert.equal(result.truncated,false);
+  assert.deepEqual([...result.ordered].sort(),['a','b','c','d']);
+  assert.equal(result.distances.get('b'),1);
+  assert.equal(result.distances.get('c'),2);
+  assert.equal(result.distances.get('d'),2);
+  assert.equal(index.computeDirtyCone('a',{maxNodes:3,maxUpstreamDepth:2,maxDownstreamDepth:2}).truncated,true);
+});
+
 // ---------------------------------------------------------------------------
 // 4. type-transaction.js + Round 1 regressions
 // ---------------------------------------------------------------------------

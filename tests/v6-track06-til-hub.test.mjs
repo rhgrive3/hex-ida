@@ -564,6 +564,42 @@ await test('Swift signature kind agrees with the declared type kind (#9993)', ()
 });
 
 // ---------------------------------------------------------------------------
+await test('#9993 batch 4: selector fallback never truncates a bare multipart selector', () => {
+  const calls=[];
+  const resolver=new TilLiteResolver({coreTilView:{
+    lookupSelector(key) {
+      calls.push(key);
+      if(key==='*:count:') return {name:'wrong'};
+      if(key==='*:arrayWithObjects:count:') return {name:'correct'};
+      return null;
+    },
+    lookupBareSelector(key) { return key==='arrayWithObjects:count:' ? {name:'correct'} : null; },
+  }});
+  assert.equal(resolver.resolveSelector('arrayWithObjects:count:')?.name,'correct');
+  assert.ok(!calls.includes('*:count:'));
+  assert.equal(resolver.resolveSelector('+Array:arrayWithObjects:count:')?.name,'correct');
+  assert.equal(resolver.resolveSelector('*:arrayWithObjects:count:')?.name,'correct');
+  assert.equal(resolver.resolveSelector('Array','arrayWithObjects:count:',{isClassMethod:true})?.name,'correct');
+});
+
+await test('Characterization #9993 batches 4 and 6: SDK platform and libc hints', () => {
+  const platforms=[['iPhoneOS','ios'],['iPhoneSimulator','ios-simulator'],['mac-catalyst','mac-catalyst'],['tvOS','tvos'],['tvOS-simulator','tvos-simulator'],['watchOS','watchos'],['watchOS-simulator','watchos-simulator'],['visionOS','visionos'],['visionOS-simulator','visionos-simulator'],['bridgeOS','bridgeos'],['driverKit','driverkit'],['darwin','macos'],['windows','windows']];
+  for(const [platform,expected] of platforms) assert.equal(fingerprintBinarySdk({platform}).platform,expected,platform);
+  assert.equal(fingerprintBinarySdk(null).format,'unknown');
+  assert.equal(fingerprintBinarySdk({dylibs:[],dtNeeded:['libc.so.6']}).format,'elf');
+  assert.equal(fingerprintBinarySdk({dylibs:['CoreTelephony']}).platform,'ios');
+  assert.equal(fingerprintBinarySdk({dylibs:['MobileCoreServices']}).platform,'ios');
+  for(const [input,expected] of [
+    [{format:'elf',dtNeeded:['libc.so.6'],ptInterp:'/lib/ld-musl-aarch64.so.1'},'musl'],
+    [{format:'elf',dtNeeded:['libc.so','liblog.so'],elfNotes:['GNU','Android']},'bionic'],
+    [{format:'elf',dtNeeded:['libc.so.6']},'glibc'],
+  ]) {
+    const hints=fingerprintBinarySdk(input).hints;
+    assert.ok(hints.includes(expected),expected);
+    assert.equal(hints.includes('glibc'),expected==='glibc');
+  }
+});
+
 // 8. SDK Fingerprinting & Deterministic Matching
 // ---------------------------------------------------------------------------
 await test('Swift C exports agree with SDK IR across target architecture aliases (#9993)', () => {
