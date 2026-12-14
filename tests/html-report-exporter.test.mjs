@@ -7,6 +7,7 @@ import {
   escapeHtml,
   HTML_REPORT_CSP,
   DEFAULT_MAX_HTML_BYTES,
+  MIN_HTML_REPORT_BYTES,
 } from '../js/ui/html-report-exporter.js';
 import {
   EXPORT_FORMATS,
@@ -487,10 +488,16 @@ test('export-interop.js: default download path guards non-browser env and uses d
 
 test('#9993: truncation counts only rows actually retained and preserves fitting rows', () => {
   const model = { analysisFunctions:Array.from({length:100},(_,i)=>({address:String(1000+i),name:'function_'+i+'あ'.repeat(15)})), classes:[{name:'Example'}] };
-  for (const maxBytes of [1,48,256,4700,5061,5400,5900,10000,15999]) {
+  for (let maxBytes=1; maxBytes<MIN_HTML_REPORT_BYTES; maxBytes++) {
+    assert.throws(()=>exportHtmlReport(model,{maxBytes,generatedAt:'fixed'}),RangeError);
+  }
+  for (const maxBytes of [MIN_HTML_REPORT_BYTES,MIN_HTML_REPORT_BYTES+1,256,4700,5061,5400,5900,10000,15999]) {
     const result = exportHtmlReport(model,{maxBytes,generatedAt:'fixed'});
     assert.ok(result.bytes <= maxBytes);
     assert.equal(result.bytes, Buffer.byteLength(result.html,'utf8'));
+    assert.match(result.html,/^<!doctype html>/i);
+    assert.match(result.html,/<head>[\s\S]*<title>[\s\S]*<\/title>[\s\S]*<\/head>/i);
+    assert.match(result.html,/<body(?:\s[^>]*)?>[\s\S]*<\/body>\s*<\/html>\s*$/i);
     const retained = (result.html.match(/<tr data-searchable="1"/g) || []).length;
     assert.equal(retained,result.stats.includedFunctions+result.stats.includedClasses+result.stats.includedFields+result.stats.includedNotes);
     if (maxBytes === 10000) assert.ok(result.stats.includedFunctions > 0);

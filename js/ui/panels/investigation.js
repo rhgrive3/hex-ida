@@ -487,7 +487,10 @@ export function showCandidates(app, goal) {
         try {
           await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
         } catch (error) {
-          if (controller.signal.aborted || isAbort(error)) return;
+          if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
+          // #9993: retain the existing results and report a failed continuation.
+          toast(pick('文字列の続きの解析に失敗しました。', 'Continuing the string scan failed.'));
+          return;
         }
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         sheet.destroy();
@@ -650,7 +653,10 @@ export function showOverview(app) {
         try {
           await investigationServiceFor(app).continueStrings?.({ signal:controller.signal });
         } catch (error) {
-          if (controller.signal.aborted || isAbort(error)) return;
+          if (controller.signal.aborted || isAbort(error) || !sheet.root.isConnected || !isCurrentBinary()) return;
+          // #9993: retain the existing results and report a failed continuation.
+          toast(pick('文字列の続きの解析に失敗しました。', 'Continuing the string scan failed.'));
+          return;
         }
         if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
         sheet.destroy();

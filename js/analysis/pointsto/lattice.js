@@ -192,15 +192,17 @@ export function addRange(range, delta, widthBits) {
 
 /** Adds two ranges (pointer + ranged index). */
 export function addRanges(a, b, widthBits) {
-  if (rangeIsUnbounded(a) || rangeIsUnbounded(b)) {
-    return { range: UNBOUNDED_RANGE, lost: null };
-  }
-  const min = a.min + b.min;
-  const max = a.max + b.max;
   const bounds = signedBounds(widthBits);
-  if (!bounds || min < bounds.min || max > bounds.max) {
+  if (!bounds) return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
+  // #9993: [0,+inf) + [1,1] at width 8 can wrap. Interpret an
+  // unknown end as the corresponding machine-width extreme for overflow
+  // detection; retain the existing conservative unbounded result.
+  const min = (a.min ?? bounds.min) + (b.min ?? bounds.min);
+  const max = (a.max ?? bounds.max) + (b.max ?? bounds.max);
+  if (min < bounds.min || max > bounds.max) {
     return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
   }
+  if (rangeIsUnbounded(a) || rangeIsUnbounded(b)) return { range: UNBOUNDED_RANGE, lost: null };
   return { range: createOffsetRange(min, max), lost: null };
 }
 

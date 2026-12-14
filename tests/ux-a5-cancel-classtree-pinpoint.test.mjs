@@ -548,3 +548,34 @@ test('#9993: string continuation does not reopen an investigation after the bina
     });
   }
 });
+
+
+test('#9993: failed string continuation retains investigation results and reports failure', async () => {
+  setLang('en');
+  for (const mode of ['overview', 'candidates']) {
+    await withMockDom(async ({ body }) => {
+      const app = makeFakeApp();
+      app.backend = {gen:1};
+      app._syncAutoReportWasmAnalysis = () => {};
+      const svc = investigationServiceFor(app);
+      let calls = 0;
+      const result = {completeness:{complete:false,reasons:['strings-partial']},context:{strings:{complete:false},region:null},report:{stats:{}},ranked:{candidates:[]},pin:{verdict:'none'}};
+      svc.overview = svc.investigate = async () => { calls++; return result; };
+      svc.continueStrings = async () => { throw new Error('fixture scan failed'); };
+      const sheet = mode === 'overview' ? showOverview(app) : showCandidates(app,{id:'hp',en:'HP',ja:'HP'});
+      try {
+        await new Promise(resolve => setTimeout(resolve,20));
+        const btn = body.querySelectorAll('button').find(b => b.textContent === 'Continue scanning');
+        assert.ok(btn);
+        btn.click();
+        await new Promise(resolve => setTimeout(resolve,20));
+        assert.equal(calls,1);
+        assert.equal(sheet.root.isConnected,true);
+        assert.ok(body.querySelectorAll('.toast').some(n=>n.textContent==='Continuing the string scan failed.'));
+      } finally {
+        sheet.destroy();
+        for (const n of body.querySelectorAll('.toast')) n.remove();
+      }
+    });
+  }
+});

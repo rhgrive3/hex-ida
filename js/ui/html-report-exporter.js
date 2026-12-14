@@ -7,6 +7,8 @@
  */
 
 export const DEFAULT_MAX_HTML_BYTES = 16 * 1024 * 1024; // 16 MiB
+const MINIMAL_REPORT = '<!DOCTYPE html><html lang="en"><head><title>Truncated</title></head><body>Truncated</body></html>';
+export const MIN_HTML_REPORT_BYTES = MINIMAL_REPORT.length;
 export const HTML_REPORT_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';";
 
 const HTML_ESCAPE_MAP = Object.freeze({
@@ -221,6 +223,7 @@ const REPORT_SCRIPT = [
  * @param {object} [model] - Extended (§3.1) or minimal export-interop model.
  * @param {object} [options]
  * @param {number} [options.maxBytes=16777216] - UTF-8 byte budget (default 16 MiB).
+ * @throws {RangeError} If a positive budget is smaller than MIN_HTML_REPORT_BYTES.
  * @param {string|Date} [options.generatedAt] - Optional timestamp.
  * @param {string} [options.title] - Optional report title override.
  * @returns {{ html: string, bytes: number, truncated: boolean, stats: object }}
@@ -231,6 +234,9 @@ export function exportHtmlReport(model = {}, options = {}) {
   const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0
     ? options.maxBytes
     : DEFAULT_MAX_HTML_BYTES;
+  // #9993: a 1-byte budget cannot contain a complete HTML document.
+  // Reject it rather than returning a broken prefix (html-report-exporter.test.mjs).
+  if (maxBytes < MIN_HTML_REPORT_BYTES) throw new RangeError('HTML report byte budget is too small');
 
   const providedTime = options.generatedAt;
   const explicitTime = providedTime instanceof Date
@@ -454,19 +460,7 @@ export function exportHtmlReport(model = {}, options = {}) {
     if (utf8ByteLength(minimal) <= maxBytes) {
       html = minimal;
     } else {
-      const tiny = '<!DOCTYPE html><html><body>Truncated</body></html>';
-      if (utf8ByteLength(tiny) <= maxBytes) {
-        html = tiny;
-      } else {
-        let lo = 0;
-        let hi = tiny.length;
-        while (lo < hi) {
-          const mid = (lo + hi + 1) >> 1;
-          if (utf8ByteLength(tiny.slice(0, mid)) <= maxBytes) lo = mid;
-          else hi = mid - 1;
-        }
-        html = tiny.slice(0, lo);
-      }
+      html = MINIMAL_REPORT;
     }
     bytes = utf8ByteLength(html);
   }

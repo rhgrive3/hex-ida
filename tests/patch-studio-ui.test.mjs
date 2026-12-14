@@ -307,6 +307,16 @@ test('inline editor: type on the row, Enter stages and moves to the next row, Es
       select() {}, revealRow() {}, invalidate() {},
     };
     const hooks = { stage: (a, addr, text) => stagePatchText(a, addr, text), fallback: () => { throw new Error('fallback not expected'); } };
+    for (const [row,key] of [[0,'ArrowUp'],[3,'ArrowDown']]) {
+      assert.equal(await openInlinePatch(app,row,hooks),true);
+      const boundaryInput=rowsEl.querySelector('.inline-patch-input');
+      boundaryInput.value='draft';
+      boundaryInput.dispatchEvent({type:'keydown',key});
+      await tick(30);
+      assert.equal(rowsEl.querySelector('.inline-patch-input'),boundaryInput);
+      assert.equal(boundaryInput.value,'draft');
+      assert.equal(inlinePatchOpen(),true);
+    }
     assert.equal(await openInlinePatch(app, 2, hooks), true);
     let input = rowsEl.querySelector('.inline-patch-input');
     assert.equal(input.value, 'mov w0, #0', 'seeded with the current instruction');

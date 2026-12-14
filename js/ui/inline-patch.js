@@ -206,6 +206,8 @@ export async function openInlinePatch(app, row, hooks = {}) {
     const step = Math.trunc(Number(delta));
     if (!Number.isSafeInteger(step) || step === 0) return;
     const target = typeof row === 'bigint' ? row + BigInt(step) : row + step;
+    // #9993: arrows at the first/last row must retain the unsaved input.
+    if (target < 0 || (typeof target === 'number' && !Number.isSafeInteger(target)) || viewer.rowData?.(target)?.address == null) return;
     close(false);
     openInlinePatch(app, target, hooks);
   };
