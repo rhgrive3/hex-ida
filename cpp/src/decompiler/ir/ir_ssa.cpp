@@ -6758,6 +6758,38 @@ HexStatus build_arm64_ssa(
           }
         }
       }
+      // #10016, test_repeated_direct_call_return_bank: when a BL result
+      // is tested in X0 and a second BL to the same address is forwarded,
+      // AAPCS64 gives both calls the same result bank. Do not transfer
+      // argument counts, local liveness, or evidence across indirect calls,
+      // conflicting observations, or Swift's mixed-bank ABI.
+      constexpr uint8_t kSameTargetGp = 4u;
+      if (!eff_opts.is_swift_abi && out->num_call_snaps > 1u) {
+        hex::ArenaScope scope(arena);
+        enum : uint8_t { gp = 1u, conflict = 2u };
+        hex::OrderedMap<uint64_t, uint8_t> banks(&arena);
+        if (!banks.reserve(out->num_call_snaps)) return HEX_ERR_OOM;
+        for (uint32_t n = 0u; n < out->num_call_snaps; ++n) {
+          const uint32_t id = out->call_snaps[n].call_inst;
+          if (id >= out->num_insts) continue;
+          const IrInst& call = out->insts[id];
+          if (call.op != OP_CALL || !out->cfg.reachable_mask[call.block]) continue;
+          const bool incompatible = call_has_live_fp[id] ||
+              (call_ret_proto_known[id] && (!call_ret_has_gp[id] || call_ret_fp_mask[id]));
+          if (!incompatible && !call_has_genuine_gp_use[id]) continue;
+          const uint8_t observed = incompatible ? conflict : gp;
+          if (auto* prior = banks.find(call.imm)) *prior |= observed;
+          else if (!banks.set(call.imm, observed)) return HEX_ERR_OOM;
+        }
+        for (uint32_t n = 0u; n < out->num_call_snaps; ++n) {
+          const uint32_t id = out->call_snaps[n].call_inst;
+          if (id >= out->num_insts || call_ret_proto_known[id] || call_has_genuine_gp_use[id]) continue;
+          const IrInst& call = out->insts[id];
+          if (call.op != OP_CALL || !out->cfg.reachable_mask[call.block]) continue;
+          const auto* bank = banks.find(call.imm);
+          if (bank && *bank == gp) call_has_genuine_gp_use[id] |= kSameTargetGp;
+        }
+      }
       auto uses_call_fp_clobber = [&](uint32_t root, uint32_t cid) -> bool {
         // COPY/PHI forwarding alone also exists for unused volatile SIMD
         // registers in ordinary GP-returning functions. Require an actual
@@ -7022,6 +7054,7 @@ HexStatus build_arm64_ssa(
         return stored;
       };
       auto call_forwards_d0_with_explicit_fp_arg = [&](uint32_t rv, uint32_t cid) -> bool {
+        if (cid < out->num_insts && (call_has_genuine_gp_use[cid] & kSameTargetGp)) return false;
         if (eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::NONE) return false;
         for (uint32_t hop = 0u; rv < out->num_insts && hop < 64u; ++hop) {
           if (out->insts[rv].op != OP_COPY) break;
@@ -7474,7 +7507,7 @@ HexStatus build_arm64_ssa(
                 // is residue and this arm is GP-compatible.
                 if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
                     fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id &&
-                    (eff_opts.is_swift_abi || (call_has_genuine_gp_use[id] & 1u) == 0u)) {
+                    (eff_opts.is_swift_abi || call_has_genuine_gp_use[id] == 0u)) {
                   // Guard (PR #10016, regression test_ir_decompile_native
                   // test_direct_gp_use_resolves_opaque_join, corpus idx 1561,
                   // and test_phi_read_skipped_by_correlated_branch_is_not_direct
@@ -8499,6 +8532,7 @@ HexStatus build_arm64_ssa(
         try_fp_ret = false;
       }
     }
+    uint8_t display_hfa_width = 0u;
     if (try_fp_ret && !out->ret_abi_ambiguous) {
       const size_t store_words = ret_words;
       uint32_t* stored = hex::arena_alloc_zeroed<uint32_t>(arena, store_words);
@@ -8689,30 +8723,8 @@ HexStatus build_arm64_ssa(
         if (has_local_hfa_hi) {
           // Local multi-register HFA/HVA return (v0, v1..v3) cannot be lowered
           // through single-root TERM_RET without silently dropping v1..v3 via DCE.
+          if (!eff_opts.is_swift_abi) display_hfa_width = fp_width;
           out->ret_abi_ambiguous = true;
-          // #10016: fmul d0,d11,d0; fdiv d0,d0,d10; fadd d1,d13,d0; ret
-          // lost both results to DCE, leaving an empty Display body. Keep
-          // only contiguous, same-width local scalar candidates as extra
-          // roots. A gap, untyped clobber or vector is not a scalar piece.
-          // See test_display_local_hfa_candidates.
-          if (out->display_returns && fp_width && !eff_opts.is_swift_abi) {
-            for (uint32_t b = 0u; b < nb; ++b) {
-              if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET) continue;
-              FpReturnCandidates pieces{};
-              pieces.width = fp_width;
-              for (uint32_t i = 0u; i < 4u; ++i) {
-                const uint32_t id = i ? ret_vec_hi[b * 3u + i - 1u] : ret_vec[b];
-                if (id >= out->num_insts) break;
-                const IrInst& v = out->insts[id];
-                if (v.dead || v.reg_class != REG_CLASS_VEC || v.width != fp_width ||
-                    v.vec_subview != (fp_width == 32u ? VEC_SUB_S : VEC_SUB_D) ||
-                    v.op == OP_CALL_CLOBBER || v.op == OP_PARAM || v.op == OP_CALLEE_SAVED ||
-                    (i && !has_unused_local_hfa_hi_piece(id, fp_width))) break;
-                pieces.ids[pieces.count++] = id;
-              }
-              if (pieces.count >= 2u) out->display_returns[b] = pieces;
-            }
-          }
         } else {
           out->has_ret_val = true;
           out->ret_is_fp = true;
@@ -8738,6 +8750,35 @@ HexStatus build_arm64_ssa(
             }
           }
         }
+      }
+    }
+    // #10016: before DCE, keep a computed S0/D0 beside a competing
+    // X0 result, and contiguous HFA candidates (fmul d0; fadd d1; ret).
+    // A call clobber is not another expression to evaluate. See
+    // test_swift_fp_return_with_unchanged_x0_is_consistent and
+    // test_display_local_hfa_candidates.
+    // In non-leaves an extra root can expose an unresolved clobber
+    // (BL; FADD D0,D0,D0; RET, test_fp_return_excludes_clobbered_x0).
+    // Only retain the independently established tuple in that case.
+    if (out->ret_abi_ambiguous && out->display_returns &&
+        (display_hfa_width || !out->num_call_snaps)) {
+      for (uint32_t b = 0u; b < nb; ++b) {
+        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET ||
+            ret_vec[b] >= out->num_insts) continue;
+        FpReturnCandidates pieces{};
+        pieces.width = display_hfa_width ? display_hfa_width : out->insts[ret_vec[b]].width;
+        if (pieces.width != 32u && pieces.width != 64u) continue;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+          const uint32_t id = i ? ret_vec_hi[b * 3u + i - 1u] : ret_vec[b];
+          if (id >= out->num_insts) break;
+          const IrInst& v = out->insts[id];
+          if (v.dead || v.reg_class != REG_CLASS_VEC || v.width != pieces.width ||
+              v.vec_subview != (pieces.width == 32u ? VEC_SUB_S : VEC_SUB_D) ||
+              v.op == OP_CALL_CLOBBER || v.op == OP_PARAM || v.op == OP_CALLEE_SAVED ||
+              (i && (!display_hfa_width || !has_unused_local_hfa_hi_piece(id, pieces.width)))) break;
+          pieces.ids[pieces.count++] = id;
+        }
+        if (!display_hfa_width || pieces.count >= 2u) out->display_returns[b] = pieces;
       }
     }
     }  // Infer a return only when the enclosing function is not explicitly void.

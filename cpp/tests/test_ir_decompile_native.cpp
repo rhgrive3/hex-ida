@@ -2181,6 +2181,13 @@ static void test_swift_fp_return_with_unchanged_x0_is_consistent() {
   CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK &&
         res.validate.ok && res.text != nullptr && res.text_len > 0u);
   CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+  CHECK(str_contains(res.text, res.text_len, "__possible_fp_return("));
+  CHECK(str_contains(res.text, res.text_len, "return "));
+  out.reset();
+  scratch.reset();
+  in.output_intent = IrV2OutputIntent::Recompile;
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+  CHECK(!res.validate.ok && res.failed_stage == IRV2_VALIDATE);
 }
 
 // PR #10016 review thread 4834589005. Swift returns `(Int, Double)` in X0
@@ -2323,6 +2330,46 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
       0xa9417bfdu, 0xa8c24ff4u, enc_ret(),
   };
   run(used_pair, sizeof(used_pair) / sizeof(used_pair[0]), HEX_ERR_UNSUPPORTED, HEX_ERR_UNSUPPORTED, nullptr);
+}
+
+// #10016: both paths return a call to the same direct target. Its
+// first X0 result is tested. Changing the second target loses that fact.
+static void test_repeated_direct_call_return_bank() {
+  for (bool same : {true, false}) {
+    const uint32_t words[] = {
+        0xa9bf7bfdu,  // stp x29, x30, [sp, #-16]!
+        0x1e6e1000u,  // fmov d0, #1
+        enc_bl(16),
+        0xb4000060u,  // cbz x0, done
+        0x1e601000u,  // fmov d0, #2
+        enc_bl(same ? 13 : 14),
+        0xa8c17bfdu,  // done: ldp x29, x30, [sp], #16
+        enc_ret(),
+    };
+    for (auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                     Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.abi_variant = abi;
+      in.output_intent = IrV2OutputIntent::Recompile;
+      IrV2Result res{};
+      const bool gp = same && abi != Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+      const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+      CHECK(st == (gp ? HEX_OK : HEX_ERR_UNSUPPORTED));
+      if (gp) {
+        CHECK(res.validate.ok && !res.validate.ambiguous_return);
+        CHECK(str_contains(res.text, res.text_len, "int64_t sub_"));
+        CHECK(str_contains(res.text, res.text_len, "return v"));
+      } else {
+        CHECK(!res.validate.ok && res.failed_stage == IRV2_VALIDATE);
+      }
+    }
+  }
 }
 
 static void test_direct_gp_use_resolves_opaque_join() {
@@ -3842,6 +3889,7 @@ int main() {
   test_swift_fp_return_with_unchanged_x0_is_consistent();
   test_swift_passthrough_arg_with_other_bank_result();
   test_forwarded_v0_with_hi_piece_returns_this();
+  test_repeated_direct_call_return_bank();
   test_direct_gp_use_resolves_opaque_join();
   test_t1_resolves_gp_join_with_compare_only_d0();
   test_result_only_fp_def_competes_with_x0();

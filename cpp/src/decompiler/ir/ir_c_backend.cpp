@@ -7703,7 +7703,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (input.display_returns && input.display_returns[b].count) {
       const auto& pieces = input.display_returns[b];
       if (!config.display_abi_gaps || !res.ambiguous_return || term.op != TERM_RET ||
-          pieces.count < 2u || pieces.count > 4u ||
+          pieces.count > 4u ||
           (pieces.width != 32u && pieces.width != 64u)) {
         ++res.unhandled_op_count;
       } else {
@@ -7711,8 +7711,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         for (uint32_t i = 0u; i < pieces.count; ++i) {
           args[i] = lctx.fp_scalar_operand(pieces.ids[i], pieces.width, term.pc, b, 0u);
         }
-        CExpr* tuple = builder.make_call(hex::StringView("__possible_hfa", 14u), args,
-                                         pieces.count, CType::void_t(), term.pc, b);
+        const auto name = pieces.count == 1u ? hex::StringView("__possible_fp_return", 20u)
+                                            : hex::StringView("__possible_hfa", 14u);
+        CExpr* tuple = builder.make_call(name, args, pieces.count, CType::void_t(), term.pc, b);
         CStmt* stmt = tuple ? builder.make_expr_stmt(tuple, term.pc, b) : nullptr;
         if (!stmt) {
           res.arena_oom = true;
