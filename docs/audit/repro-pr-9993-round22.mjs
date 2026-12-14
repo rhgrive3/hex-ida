@@ -1,3 +1,5 @@
+// Historical manual replay, deliberately not a canonical CI test: the hash pins the audited source snapshot, not future production revisions.
+// Its failed-pop callback count did not establish route/URL/history coherence; superseded for that case by repro-pr-9993-round23.py (real Chromium rollback/retry assertions).
 // Standalone bounded router regression replay; synthetic browser history.
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
