@@ -1,7 +1,7 @@
 {
-  "head": "d42a8d9604e21ef6a7e8fc67dee0342752b2e1b6",
+  "head": "1f89c3d6831ae1c3beab7575ba137b7005732897",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "d752fddb5de4566658cd6e5814ae2670db173963",
+  "previousLedger": "32998b0884bf83cb84179cd97152e99098704a04",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 359,
+    "unresolved": 358,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "candidate_only": 1,
@@ -43,6 +43,7 @@
     "bounded_execution_retained_round11": 1,
     "bounded_execution_retained_round10": 2,
     "contract_reconciled_round10": 2,
+    "contract_reconciled_round21": 1,
     "candidate_fixed_round2": 1,
     "contract_reconciled_round20": 3,
     "contract_reconciled_round15": 1,
@@ -6838,13 +6839,29 @@
     {
       "batch": 9,
       "path": "js/ui/panels/investigation.js",
-      "blob": "5237979523e6a8cf20b706cee294d384c859e66f",
+      "blob": "9c858bc5bf31c652a40ca2c15a6c99dc0da04f2a",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "contract_reconciled_round21",
       "round3Id": "n18",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round21PreviousStatus": "unresolved",
+      "note": "Historical progress label and stale continuation guards retained; later explicit error toast and preservation of existing results intentionally retained. See round21Evidence.",
+      "round21Evidence": {
+        "head": "1f89c3d6831ae1c3beab7575ba137b7005732897",
+        "testedBlob": "9c858bc5bf31c652a40ca2c15a6c99dc0da04f2a",
+        "originalPatchLedger": "1ac767e1fe0e6c31592fb67d7049e01f21b4881f",
+        "assertions": 168,
+        "replay": {
+          "commit": "1f89c3d6831ae1c3beab7575ba137b7005732897",
+          "path": "docs/audit/repro-pr-9993-round21.mjs",
+          "blob": "b7626bf75f669234a4264cd7f129034e24452650",
+          "command": "node docs/audit/repro-pr-9993-round21.mjs",
+          "execution": "Exact verify function executed in isolated V8; Node wrapper persisted, not independently executed."
+        },
+        "note": "All three historical changed hunks compared: own-property progress label and two continuation guards. Exact label block 16 inputs x 2 checks = 32; both exact async callbacks, 14 modes each, 4 outcome checks each plus signal/callback identity = 136. Abort/closed/stale before or during continuation never reopens; abort errors silent; live ordinary failure retains sheet and shows toast, rather than reopening failed results; successful current continuation closes/reopens. Optional absent method follows current success contract. Synthetic host, no real browser/service integration."
+      }
     },
     {
       "batch": 9,
@@ -8079,5 +8096,22 @@
       "execution": "Same verify function executed in isolated V8 against exact retrieved production sources; standalone Node wrapper persisted but not independently executed in Node CLI."
     },
     "scope": "Exact current virtual-list and cache production sources, isolated V8 synthetic hosts. Original audit hunks matched; standalone replay saved. No real browser/IndexedDB or Node CLI/canonical CI claims."
+  },
+  "round21": {
+    "head": "1f89c3d6831ae1c3beab7575ba137b7005732897",
+    "previousLedger": "32998b0884bf83cb84179cd97152e99098704a04",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 430,
+    "provisional": 3,
+    "assertions": 168,
+    "replay": {
+      "commit": "1f89c3d6831ae1c3beab7575ba137b7005732897",
+      "path": "docs/audit/repro-pr-9993-round21.mjs",
+      "blob": "b7626bf75f669234a4264cd7f129034e24452650",
+      "command": "node docs/audit/repro-pr-9993-round21.mjs",
+      "execution": "Exact verify function executed in isolated V8; Node wrapper persisted, not independently executed."
+    },
+    "scope": "Exact UI callbacks and label block, synthetic host. Analysis-resume examined but left open because historical record ownership versus current canonical key-only behavior is not resolved."
   }
 }
