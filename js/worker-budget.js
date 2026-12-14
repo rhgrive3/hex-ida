@@ -30,9 +30,12 @@
       const rawWallMs = limits.maxWallMs !== undefined
         ? limits.maxWallMs
         : (limits.wallClockMs !== undefined ? limits.wallClockMs : options?.wallClockMs);
-      const maxWallMs = typeof rawWallMs === 'number' && Number.isFinite(rawWallMs)
-        ? (rawWallMs < 0 ? 0 : rawWallMs)
-        : Infinity;
+      // An omitted wall-clock limit is deterministic/unbounded. An explicit
+      // malformed limit must not silently disable the caller's requested cap.
+      const maxWallMs = rawWallMs === undefined
+        ? Infinity
+        : (typeof rawWallMs === 'number' && !Number.isNaN(rawWallMs) && rawWallMs >= 0
+          ? rawWallMs : 0);
       const numLimit = (val, fallback) => {
         if (val === undefined) return fallback;
         if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return 0;
