@@ -1323,7 +1323,13 @@ static void test_phi_with_narrow_counter_keeps_pointer_param_wide() {
   IrV2Result ret{};
   CHECK(decompile_arm64_ir_v2(out, scratch, in, &ret) == HEX_OK);
   CHECK(ret.text != nullptr);
-  CHECK(str_contains(ret.text, ret.text_len, "func0(uint64_t a1,"));
+  // PR #10061 keeps a1 64-bit wide (uint64_t / int64_t / pointer) and never narrows
+  // the pointer parameter to 32 bits when joined with a 32-bit loop counter.
+  CHECK(str_contains(ret.text, ret.text_len, "func0(uint64_t a1,") ||
+        str_contains(ret.text, ret.text_len, "func0(int64_t a1,") ||
+        str_contains(ret.text, ret.text_len, "func0(uint32_t* a1,") ||
+        str_contains(ret.text, ret.text_len, "func0(int32_t* a1,") ||
+        str_contains(ret.text, ret.text_len, "func0(void* a1,"));
   CHECK(!str_contains(ret.text, ret.text_len, "int32_t a1"));
   CHECK(!str_contains(ret.text, ret.text_len, "uint32_t a1"));
 }

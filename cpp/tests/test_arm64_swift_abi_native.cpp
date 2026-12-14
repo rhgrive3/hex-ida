@@ -205,7 +205,14 @@ void test_ir_pipeline_swift_registers_and_mangled_names() {
                &txt, &len, &lm, &lm_cnt) == HEX_OK);
     assert_parens_balanced(txt, len);
     assert(contains(txt, len, "uint64_t swift_self") || contains(txt, len, "*swift_self") || contains(txt, len, "* swift_self"));
+    // PR #10061 review 4905572472: `swift_self[2]` reads byte 0x10 only
+    // when the element is 8 bytes wide, so the subscript form also needs an
+    // 8-byte pointee declaration (`uint32_t* swift_self` would read 0x8).
+    const bool self_elem8 =
+        contains(txt, len, "uint64_t* swift_self") || contains(txt, len, "int64_t* swift_self") ||
+        contains(txt, len, "void** swift_self") || contains(txt, len, "double* swift_self");
     assert(contains(txt, len, "swift_self->field_0x10") ||
+           (contains(txt, len, "swift_self[2]") && self_elem8) ||
            (contains(txt, len, "swift_self") && (contains(txt, len, "+ 16") || contains(txt, len, "+ 0x10"))));
     assert(!contains(txt, len, "swift_error"));
     assert(!contains(txt, len, "swift_async"));
