@@ -6105,12 +6105,57 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // #10016, test_frame_gp_alias. Permit only the GP arguments
     // of a single terminating call to see this frame. An address
     // stored in memory would still point at the original array.
+    uint32_t frame_result_load = kNoVal;
     if (frame_gp_mask) {
       // Comparing a returned pointer to the local array after BL
       // would compare two different copies of the same object.
       if (!private_prefix || input.call_abi->count != 1u || input.entry_block >= input.block_count ||
-          input.block_terms[input.entry_block].op != TERM_RET ||
-          input.block_terms[input.entry_block].val != last_entry_transfer) private_call_frame = false;
+          input.block_terms[input.entry_block].op != TERM_RET) {
+        private_call_frame = false;
+      } else {
+        // #10016, test_frame_result_reload (499). BL receives X0=SP+8,
+        // writes [X0] and returns an unrelated X0. The helper copies
+        // the entire frame back before LDR X0,[SP,#8]. Admit only the
+        // returned word itself, inside the copied area below saved FP/LR.
+        const auto result = input.block_terms[input.entry_block].val;
+        auto returned_slot = [&]() {
+          if (result >= inst_count || result <= last_entry_transfer) return false;
+          const auto& load = input.insts[result];
+          const auto& site = input.call_abi->sites[0];
+          const auto addr = load.src0;
+          const auto bytes = site.outgoing_frame_bytes;
+          if (load.dead || load.block != input.entry_block || load.op != OP_MEM_LOAD ||
+              load.mem_token != last_entry_transfer || load.mem_flags != 0u ||
+              load.reg_class != REG_CLASS_GP || load.width != 64u || load.mem_bytes != 8u ||
+              addr >= inst_count || !has_sp_off[addr] || sp_off[addr] % 8 ||
+              sp_off[addr] < -static_cast<int64_t>(bytes) || sp_off[addr] > -24) return false;
+          bool alias = false;
+          for (uint32_t r = 0u; r < 8u; ++r) {
+            const auto arg = site.arg_value_ids[r];
+            if ((frame_gp_mask & (1u << r)) && arg < inst_count && has_sp_off[arg] &&
+                sp_off[arg] == sp_off[addr]) alias = true;
+          }
+          // #10016 / 4867976228, test_opaque_stack_window. A callee
+          // may derive its write from another stack word. STR at SP+8
+          // alone does not initialize SP+0. Require a complete set of
+          // preceding full-word stores, excluding the proven FP/LR pair.
+          if (!alias || bytes < 32u || bytes % 16u || (bytes - 16u) / 8u > 64u) return false;
+          uint64_t written = 0u;
+          for (uint32_t i = 0u; i < last_entry_transfer; ++i) {
+            const auto& v = input.insts[i];
+            if (v.dead || v.block != input.entry_block || v.op != OP_MEM_STORE ||
+                v.mem_bytes != 8u || v.src0 >= inst_count || !has_sp_off[v.src0]) continue;
+            const auto off = sp_off[v.src0];
+            if (off >= -static_cast<int64_t>(bytes) && off <= -24 && off % 8 == 0)
+              written |= 1ULL << ((off + bytes) / 8);
+          }
+          return static_cast<uint32_t>(__builtin_popcountll(written)) == (bytes - 16u) / 8u;
+        };
+        if (result != last_entry_transfer) {
+          if (returned_slot()) frame_result_load = result;
+          else private_call_frame = false;
+        }
+      }
     }
     bool sp_exposed = false;
     for (uint32_t i = 0u; i < inst_count; ++i) {
@@ -6126,7 +6171,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         sp_exposed = true;
         continue;
       }
-      if (frame_gp_mask && i > last_entry_transfer &&
+      if (frame_gp_mask && i > last_entry_transfer && i != frame_result_load &&
           (ins.op == OP_MEM_STORE || ins.op == OP_MEM_LOAD || ins.op == OP_LOAD || ir_op_is_atomic(ins.op)))
         private_call_frame = false;
       auto expose = [&] {

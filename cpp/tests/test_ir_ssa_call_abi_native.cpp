@@ -8886,6 +8886,64 @@ sub_10009C:
 )asm", local_write, first_symbol);
 }
 
+// #10016, corpus 499. X0 aliases SP+8. The returned word is the
+// callee's write, not the old argument or the callee's X0.
+static void test_frame_result_reload() {
+  uint32_t words[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      enc_mov_x(8u, 0u), enc_add_x_sp(0u, 8u), enc_str_x_sp(8u, 8u), enc_str_x_sp(1u, 0u),
+      enc_ldr_x_sp(9u, 0u), enc_movz(8u, 0u), 0xeb090101u, enc_bl(5), enc_ldr_x_sp(0u, 8u),
+      enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words, r, nullptr, kBase, "reload_entry") == HEX_OK && r.validate.ok);
+  CHECK(std::strstr(r.text, "hex_call_frame_gp8("));
+  std::string probe = R"asm(
+.text
+.globl _start, sub_10003C
+_start:
+  mov x0, #41
+  mov x1, #7
+  bl original
+  cmp x0, #93
+  b.ne 1f
+  mov x0, #41
+  mov x1, #7
+  bl reload_entry
+  cmp x0, #93
+  b.ne 1f
+  mov x0, #0
+  b 2f
+1: mov x0, #1
+2: mov x8, #93
+  svc #0
+sub_10003C:
+  cbnz x8, 1b
+  cmn x1, #7
+  b.ne 1b
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne 1b
+  ldr x10, [x0]
+  cmp x10, #41
+  b.ne 1b
+  mov x10, #93
+  str x10, [x0]
+  mov x0, #57
+  ret
+original:
+)asm";
+  for (uint32_t word : words) {
+    if (word == enc_bl(5)) probe += "bl sub_10003C\n";
+    else probe += ".inst " + std::to_string(word) + "\n";
+  }
+  run_entry_probe(r.text, probe.c_str(), false, "sub_10003C");
+  for (uint32_t load : {enc_ldr_x_sp(0u, 0u), enc_ldr_x_sp(0u, 16u), 0xf9400000u}) {
+    words[11] = load;  // Different slot, saved frame record or returned address.
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(words, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+}
+
 // #10016 / 4938219629. Both the original instructions and the
 // generated call must expose the same FP relative to the GP pointer.
 static void test_frame_gp_alias_execution() {
@@ -9730,6 +9788,7 @@ int main() {
   test_stack_gp_source_lanes();
   test_frame_gp_alias();
   test_frame_gp_alias_execution();
+  test_frame_result_reload();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();
