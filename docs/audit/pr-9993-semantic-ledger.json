@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 237,
+    "unresolved": 236,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -72,6 +72,7 @@
     "bounded_execution_repaired_round13": 1,
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round41": 1,
+    "bounded_execution_retained_round43": 1,
     "bounded_execution_retained_round17": 2,
     "bounded_execution_retained_round4": 3,
     "limited_execution_retained_round3": 3,
@@ -136,10 +137,10 @@
       "selected": 62,
       "static": 22,
       "fixed": 18,
-      "retained": 42,
+      "retained": 43,
       "provisional": 0,
       "reviewedOpen": 19,
-      "notSelectedOpen": 73
+      "notSelectedOpen": 72
     },
     "9": {
       "total": 63,
@@ -8066,7 +8067,18 @@
       "blob": "28971d513adc3b51d76ccd4190b6dc96e0559ffa",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round43",
+      "note": "Both outstanding type-width mappings are retained in the PR. All 27 original aliases survived save and reopen, and all 27 width mutations were detected. Added independent coverage for unknown names, explicit widths, rename and reopening. Chromium preserves the last successful save after a rejected write.",
+      "round43Evidence": {
+        "head": "6d669f269cceea46c5b8e0e573c5f1fd45b867ca",
+        "priorBlob": "95e4c3c7b87863b4f3da8b97949199a3e807048e",
+        "sourceBlob": "ae81b48bf99a5a37fdc2de8cb1e17187ad5bd4f4",
+        "previousPrBlob": "04dd1434d949856013fb076f8a06364453e789fe",
+        "mainBlob": "eac7b1e589bec75e7d6b21b8bf879d9839cd6e5e",
+        "testedBlob": "04dd1434d949856013fb076f8a06364453e789fe",
+        "replay": "tests/audit-9993-saved-settings.test.mjs",
+        "replayBlob": "a99ecdf6b429f4f5daa8f90d91e6c9ec33b25c18"
+      }
     },
     {
       "batch": 7,
@@ -10774,5 +10786,14 @@
     "remaining": 282,
     "provisional": 0,
     "execution": "Batch reporting eight registered cases pass; synthetic 46 input matrix changes only diagnostic detail and existing consumer 39 control rows remain identical. Viewer synthetic replay 15/15, registered plus neighboring 18/18, independent 64,800 coordinate comparisons on inert fake rows. No formal CI claim."
+  },
+  "round43": {
+    "head": "6d669f269cceea46c5b8e0e573c5f1fd45b867ca",
+    "previousLedger": "8108f0c315e84f8eb2506337f1009b73c7725757",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 281,
+    "provisional": 0,
+    "execution": "Saved settings tests 12/12. Only B368 receives closure. B376–379 have supplemental JSON and save-restore coverage only and remain open; valid export/import formats not all audited. No formal CI claim."
   }
 }

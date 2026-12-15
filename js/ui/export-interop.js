@@ -802,6 +802,12 @@ function normalizeCollectionEntries(val) {
   return [];
 }
 
+// #9993: match delta-session.js on resume records, not arrays.
+// Regression: tests/audit-9993-saved-settings.test.mjs
+function cloneResumeSettings(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? deepCloneSafe(value) : {};
+}
+
 /**
  * Exports a canonical `hex-delta-session` v2 bundle compatible with
  * `js/cache/delta-session.js` `parseDeltaJson()` for lossless mutual round-trip.
@@ -813,9 +819,11 @@ export function exportHexDbDeltaBundle(state = {}, options = {}) {
   const sha256 = String(state.fingerprint?.sha256 ?? state.binarySha256 ?? '');
   const binaryName = String(state.fingerprint?.name ?? state.binaryName ?? '');
   const rawUpdated = options.updatedAt ?? state.updatedAt;
-  const updatedAt = (rawUpdated !== null && rawUpdated !== undefined && rawUpdated !== '' && Number.isFinite(Number(rawUpdated)))
+  // Number(false), Number([]) and Number(' ') would invent an epoch date.
+  const numericUpdated = typeof rawUpdated === 'string' && rawUpdated.trim() !== ''
     ? Number(rawUpdated)
-    : Date.now();
+    : rawUpdated;
+  const updatedAt = Number.isFinite(numericUpdated) ? numericUpdated : Date.now();
 
   const delta = {
     names: deepCloneSafe(srcDelta.names ?? srcDelta.renames ?? {}),
@@ -851,7 +859,7 @@ export function exportHexDbDeltaBundle(state = {}, options = {}) {
     },
     updatedAt,
     delta,
-    resume: state.resume && typeof state.resume === 'object' ? deepCloneSafe(state.resume) : {},
+    resume: cloneResumeSettings(state.resume),
   };
 
   const json = JSON.stringify(bundle, null, 2);
@@ -1039,7 +1047,7 @@ export function importHexDbDeltaBundle(input) {
       arch: architecture,
       updatedAt: typeof d.updatedAt === 'string' || Number.isFinite(d.updatedAt) ? d.updatedAt : null,
       fingerprint: { sha256: sha256 || null, name: binaryName || null, architecture },
-      resume: d.resume && typeof d.resume === 'object' ? deepCloneSafe(d.resume) : {},
+      resume: cloneResumeSettings(d.resume),
       renames: namesObj,
       names: namesObj,
       comments: deepCloneSafe(body.comments ?? {}),
