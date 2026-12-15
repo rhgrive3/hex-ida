@@ -7415,6 +7415,43 @@ static void test_x8_local_result_binding() {
   }
 }
 
+// #10016, corpus 2072. The last BL is for its effects and leaves
+// arbitrary bits in X0. The wrapper returns the value saved in D9.
+static void test_fp_reload_across_opaque_call() {
+  for (bool single : {false, true}) {
+    uint32_t words[] = {
+        0x6dbe23e9u, 0xa9017bfdu, 0x910043fdu, // save D9,D8 and frame record
+        single ? 0xbd400009u : 0xfd400009u,    // ldr s9/d9,[x0]
+        enc_bl(32), single ? 0x1e204120u : 0x1e604120u, // fmov s0/d0,s9/d9
+        0xd503201fu, 0xa9417bfdu, 0x6cc223e9u, enc_ret()};
+    for (unsigned variant = 0; variant < 3u; ++variant) {
+      if (variant == 2u) words[6] = 0xd2800020u; // mov x0,#1
+      hex::Arena out, scratch;
+      out.init_fixed(g_site_buf, sizeof(g_site_buf));
+      scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.abi_variant = variant == 1u ? Arm64AbiVariant::DARWIN_SWIFT_ARM64 : Arm64AbiVariant::AAPCS64;
+      in.output_intent = IrV2OutputIntent::Recompile;
+      IrV2Result r{};
+      const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+      if (variant == 1u) {
+        CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      } else if (variant == 2u) {
+        CHECK(st == HEX_OK && r.validate.ok && std::strstr(r.text, "return 1;"));
+      } else {
+        CHECK(st == HEX_OK && r.validate.ok);
+        CHECK(std::strstr(r.text, single ? "float v5;" : "double v5;"));
+        const auto* load = std::strstr(r.text, "v5 = *a1;");
+        const auto* call = load ? std::strstr(load, "sub_100090(") : nullptr;
+        CHECK(call && std::strstr(call, "return v5;"));
+      }
+    }
+  }
+}
+
 // #10016: LDRSB W1 of 0xff produces 0x00000000ffffffff. The
 // X1 form produces 0xffffffffffffffff. Also retain a live X0 status.
 static void test_x8_gp_register_bits() {
@@ -7778,6 +7815,7 @@ int main() {
   test_guard_with_later_local_store();
   test_unprototyped_indirect_result();
   test_x8_local_result_binding();
+  test_fp_reload_across_opaque_call();
   test_x8_gp_register_bits();
   test_x8_active_fp_input();
   test_x8_repeated_target_vectors();

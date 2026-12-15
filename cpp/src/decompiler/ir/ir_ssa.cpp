@@ -8180,6 +8180,24 @@ HexStatus build_arm64_ssa(
             break;
           }
         }
+        // #10016, corpus 2072, test_fp_reload_across_opaque_call.
+        // LDR D9; BL; FMOV D0,D9 deliberately restores an earlier scalar
+        // after the call. The unused X0 of that call is weak evidence next
+        // to an explicit return-only transfer. Swift may return both.
+        if (!is_scratch && !eff_opts.is_swift_abi &&
+            eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
+            ret_vec[b] < out->num_insts && !call_ret_proto_known[x0_id] &&
+            !call_has_gp_use_arr[x0_id]) {
+          const auto& call = out->insts[x0_id];
+          const auto& fp = out->insts[ret_vec[b]];
+          if ((call.op == OP_CALL || call.op == OP_ICALL) && call.block == b && fp.block == b &&
+              ret_vec[b] > x0_id && fp.op == OP_FP_MOV && fp.subop == FP_MOV_REG && fp.src0 < x0_id) {
+            const auto& source = out->insts[fp.src0];
+            is_scratch = source.op == OP_MEM_LOAD && source.reg_class == REG_CLASS_VEC &&
+                         source.width == fp.width && is_unused_explicit_scalar_fp(ret_vec[b]) &&
+                         !unconsumed_hi_fp_def_reaches_ret();
+          }
+        }
         if (!is_scratch &&
             eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::FP &&
             ret_vec[b] < out->num_insts) {
