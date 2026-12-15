@@ -2475,7 +2475,9 @@ class CPrinter {
     const uint32_t result_count = e->call_sig->bridge_gp_results;
     // #10016, test_register_gp_results. A direct GP1 bridge stores
     // X0..X7 before the tuple is read. Require that bank even for GP2.
-    if (result_count && ((!e->outgoing_stack_bytes && (gp >= 8u || e->lhs)) ||
+    // #10016 / 4938051212, test_eight_gp_results. GP8 also saves
+    // post-BL results, independently of the input restore loop.
+    if (result_count && ((!e->outgoing_stack_bytes && e->lhs) ||
                          !call_decls_ || !call_decls_->needs_gp_bank() ||
                          result_count < 2u || result_count > 4u ||
                          e->type.kind != CTYPE_CUSTOM || e->type.ptr_depth ||

@@ -8620,6 +8620,56 @@ static void test_register_gp_results() {
   }
 }
 
+// #10016 / 4938051212. BL receives all eight GP registers and
+// produces a tuple before the next BL overwrites that same bank.
+static void test_eight_gp_results() {
+  for (uint32_t lane = 1u; lane <= 4u; ++lane) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), enc_bl(32), 0x8b000001u | (lane << 16u),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (lane == 4u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const auto* call = std::strstr(r.text, "_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8,");
+    CHECK(call && !std::strstr(call + 1, "_x8_gp8("));
+    const auto* tuple = std::strstr(call, "&in_q4_q7, hex_gp}), (hex_ret_gp");
+    CHECK(tuple && std::strstr(tuple, ".r0;"));
+    CHECK(std::strstr(tuple, lane == 3u ? ".r3;" : lane == 2u ? ".r2;" : ".r1;"));
+  }
+}
+
+// #10016 / 4938051203. Read Q0 after the helper copies the stack
+// back. A live X0, D1 or an unbound stack window is not a scalar D0.
+static void test_stack_fp_result() {
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(64u), 0xa9024ff4u, 0xa9037bfdu, enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u), mode == 4u ? enc_add_x_sp(0u, 8u) : enc_mov_x(0u, 1u),
+        enc_str_x_sp(1u, 8u), enc_bl(32),
+        mode == 1u ? 0xbd000260u : mode == 2u ? 0xfd000261u : 0xfd000260u,
+        mode == 3u ? 0xf9000660u : 0xd503201fu, enc_ldr_x_sp(0u, 8u),
+        0xa9437bfdu, 0xa9424ff4u, enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 2u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const auto* call = std::strstr(r.text, " = (hex_call_stack_gp8(");
+    CHECK(call && !std::strstr(call + 1u, " = (hex_call_stack_gp8("));
+    const auto* bits = std::strstr(call, mode ? "uint32_t from; float to;" : "uint64_t from; double to;");
+    CHECK(bits && std::strstr(bits, ".from = in_q0_q3.v0"));
+    CHECK(std::strstr(bits, "*a1 = "));
+  }
+}
+
 // #10016, corpus 3594. BL writes both X0 and Q0, but only S0 or D0
 // is stored. Extract its raw low bits before the next BL reuses Q0.
 static void test_register_fp_result() {
@@ -9507,6 +9557,8 @@ int main() {
   test_bridge_pointer_result();
   test_stack_gp_results();
   test_register_gp_results();
+  test_eight_gp_results();
+  test_stack_fp_result();
   test_register_fp_result();
   test_x8_capture_join();
   test_local_x8_capture_join();

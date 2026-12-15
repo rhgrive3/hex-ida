@@ -1745,10 +1745,28 @@ struct LoweringCtx {
         !site.unprototyped_stack_args_unknown && !site.forward_entry_gp_tail && site.bridge_gp_prefix < 8u;
   }
 
+  // #10016 / 4938051212, test_eight_gp_results. A full input
+  // prefix skips the register restore, but the bridge still saves
+  // all result lanes when the tuple requests a writable GP bank.
+  bool direct_gp_results(uint32_t idx, const SsaCallSite& site) const {
+    if (register_gp_bank(idx, site)) return true;
+    if (insts[idx].op != OP_CALL || site.outgoing_frame_bytes || site.unprototyped_stack_args_unknown ||
+        site.bridge_gp_prefix > 8u || !site.pass_entry_vectors) return false;
+    // test_bridge_pointer_result: LDR X2,[X0] followed by a use
+    // of X1 requires a pointer and an integer, not a homogeneous tuple.
+    const auto ty = resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, false);
+    return !ty.ptr_depth && ty.kind != CTYPE_PTR;
+  }
+
   // #10016, test_register_fp_result. STR D0,[X19] after BL
   // reads the low bits of Q0 written by the call, never its X0.
   bool register_fp_result(uint32_t idx, const SsaCallSite& site) const {
-    if (!site.pass_entry_vectors || !register_gp_bank(idx, site) ||
+    // #10016 / 4938051203, test_stack_fp_result. Stack copy-back
+    // uses Q16, leaving the captured Q0 intact. Require the same
+    // private frame as the actual transfer before reading it.
+    const bool stacked = insts[idx].op == OP_CALL && private_stack_bytes &&
+        site.outgoing_frame_bytes == frame_size && frame_size >= 32u && !(frame_size % 16u);
+    if (!site.pass_entry_vectors || (!stacked && !register_gp_bank(idx, site)) ||
         !call_ret_plans || !value_uses || value_uses[idx]) return false;
     const auto& plan = call_ret_plans->get(idx);
     return plan.kind == kRetPlanSingleFp && plan.piece_count == 1u &&
@@ -1802,7 +1820,7 @@ struct LoweringCtx {
     // #10016, test_stack_gp_source_lanes. MOV W1,W2 can use
     // only X2 after BL. An unused X0 does not make the tuple void.
     const bool gp_plan = call_ret_plans && call_ret_plans->get(idx).kind == kRetPlanGpMulti;
-    const bool gp_tuple = gp_plan && (transfer_stack || (capture && register_gp_bank(idx, *site))) &&
+    const bool gp_tuple = gp_plan && (transfer_stack || (capture && direct_gp_results(idx, *site))) &&
         call && call->type.equals(call_ret_plans->get(idx).call_ret_type);
     if ((result_unknown || capture) && !display_abi_gaps && (!stack_unknown || transfer_stack) && !simd_unknown &&
         (capture || site->indirect_result_offset < 0) && frame_size &&
@@ -2806,7 +2824,7 @@ struct LoweringCtx {
     if (has_unproto_ret_plan && !fail_closed_unproto_decl && !direct_call_sig && !display_abi_gaps &&
         site && !site->has_proto && site->capture_call_outputs) {
       const bool gp_tuple = call_ret_plans->get(idx).kind == kRetPlanGpMulti &&
-          (site->outgoing_frame_bytes || register_gp_bank(idx, *site));
+          (site->outgoing_frame_bytes || direct_gp_results(idx, *site));
       if (gp_tuple || register_fp_result(idx, *site))
         return builder->make_call(direct_callee, arg_buf, argc, effective_call_ret(), ins.pc, ins.block);
     }
