@@ -2285,8 +2285,13 @@ class CPrinter {
   // both eight-word and nine-word banks. Keep the extra store in a
   // distinct helper so inclusion order cannot change the layout.
   const char* vector_helper_name(bool stack) const {
-    if (stack) return "hex_call_stack_gp";
+    if (stack) return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_stack_gp" : "hex_call_stack_gp";
     return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_x8_gp" : "hex_call_x8_gp";
+  }
+
+  const char* bridge_context_name(bool stack) const {
+    if (!stack) return "hex_vector_call";
+    return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_stack_call" : "hex_stack_call";
   }
 
   // #10016 / 4924499392. Clang moves swift_indirect_result from X8
@@ -2299,10 +2304,17 @@ class CPrinter {
       emit_c(vector_helper_name(stack));
       emit_u64_dec(gp);
     };
-    emit_c(stack ? "#ifndef HEX_A64_STACK_CALL\n#define HEX_A64_STACK_CALL\n" :
-                   "#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n");
+    // #10016, test_stack_x8_capture_join. An eight-word stack
+    // helper must coexist with a nine-word helper in either order.
+    if (!stack) emit_c("#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n");
+    else if (cur_func_->arm64_capture_x8)
+      emit_c("#ifndef HEX_A64_CAPTURE_STACK_CALL\n#define HEX_A64_CAPTURE_STACK_CALL\n");
+    else emit_c("#ifndef HEX_A64_STACK_CALL\n#define HEX_A64_STACK_CALL\n");
     emit_c("typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; ");
-    emit_c(stack ? "unsigned char *area; uint64_t bytes, padding; } hex_stack_call;\n" : "} hex_vector_call;\n");
+    if (stack) emit_c("unsigned char *area; uint64_t bytes, padding; ");
+    emit_c("} ");
+    emit_c(bridge_context_name(stack));
+    emit_c(";\n");
     if (stack) {
       emit_c("#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n");
     } else {
@@ -2326,7 +2338,7 @@ class CPrinter {
     // #10016: a naked BLR without unwind rows loses the caller's LR
     // on throw. Own the complete procedure so the CFA is defined even
     // when the enclosing C function has no compiler-generated CFI.
-    emit_c(stack ? "hex_stack_call" : "hex_vector_call");
+    emit_c(bridge_context_name(stack));
     emit_c(" *io __attribute__((swift_context))");
     if (stack) emit_c(", uint64_t self");
     emit_c(") __asm__(\"");
@@ -2403,7 +2415,7 @@ class CPrinter {
             "stp x4, x5, [x11, #32]\n"
             "stp x6, x7, [x11, #48]\n"
 )bridge");
-    if (!stack && cur_func_->arm64_capture_x8) emit_c("\"str x8, [x11, #64]\\n\"\n");
+    if (cur_func_->arm64_capture_x8) emit_c("\"str x8, [x11, #64]\\n\"\n");
     emit_c(stack ? "\"1: ldp x9, x10, [x20, #16]\\n\"\n" :
                    "\"1: ldp x9, x10, [sp, #16]\\n\"\n");
     emit_c(R"bridge("stp q0, q1, [x9]\n"
@@ -2496,7 +2508,9 @@ class CPrinter {
         emit_c("], ");
       }
     }
-    emit_c(stack ? "&(hex_stack_call){(void (*)(void))" : "&(hex_vector_call){(void (*)(void))");
+    emit_c("&(");
+    emit_c(bridge_context_name(stack));
+    emit_c("){(void (*)(void))");
     if (e->lhs) emit_child_expr(e->lhs, expr_precedence(e->lhs) < 14u, depth);
     else emit_sv(e->text);
     emit_c(", ");
@@ -2583,7 +2597,7 @@ class CPrinter {
     if (set.worklist_oom) { oom_ = true; return; }
     if (set.incomplete) { declaration_conflict_ = true; return; }
     if (func.arm64_capture_x8) {
-      if (!set.x8_bridges) { declaration_conflict_ = true; return; }
+      if (!set.x8_bridges && !set.stack_bridges) { declaration_conflict_ = true; return; }
       set.reads_gp_results = true;
     }
     call_decls_ = &set;

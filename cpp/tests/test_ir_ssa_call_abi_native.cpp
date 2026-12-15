@@ -8280,6 +8280,39 @@ static void test_x8_capture_through_branches() {
   }
 }
 
+// #10016, corpus 1712. Only one path executes the middle BL. Its
+// output X8 must survive stack copy-back and replace the prepared X8
+// on that path alone. Retain the alias and unknown-input checks.
+static void test_stack_x8_capture_join() {
+  for (uint32_t setup : {enc_ldr_x_sp(8u, 8u), 0xd2800068u, enc_add_x_sp(8u, 0u), 0xd503201fu}) {
+    const uint32_t words[] = {
+        enc_sub_sp(32u), 0xa9017bfdu, enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(1u, 8u), enc_bl(80), setup, 0xb4000060u,
+        enc_ldr_x_sp(0u, 8u), enc_bl(48), enc_ldr_x_sp(0u, 8u), enc_bl(32),
+        enc_ldr_x_sp(0u, 8u), 0xa9417bfdu, enc_add_sp(32u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (setup == enc_add_x_sp(8u, 0u) || setup == 0xd503201fu) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "uint64_t hex_gp[9];"));
+    CHECK(std::strstr(r.text, "hex_capture_stack_gp8:"));
+    CHECK(!std::strstr(r.text, "hex_call_stack_gp8"));
+    const auto* restore = std::strstr(r.text, "ldr x20, [x29, #16]");
+    CHECK(restore && std::strstr(restore, "str x8, [x11, #64]"));
+    const auto* producer = std::strstr(r.text, ")sub_1000E0,");
+    const auto* saved = producer ? std::strstr(producer, "v1 = (uint64_t)hex_gp[8];") : nullptr;
+    CHECK(saved && std::strstr(saved, "sub_1000A8, (void*)v1,"));
+    for (const char* name : {"hex_capture_stack_gp8", "hex_capture_stack_call"}) {
+      IrV2Result conflict{};
+      CHECK(recompile_x8_calls(words, conflict, nullptr, kBase, name) == HEX_ERR_UNSUPPORTED &&
+            !conflict.validate.ok);
+    }
+  }
+}
+
 // #10016, corpus 1371 and 3344. Only the captured general registers
 // provide both operands of the ADD. In particular, a BL returning X3
 // cannot be modeled as a C call returning a 32-byte struct via X8.
@@ -9147,6 +9180,7 @@ int main() {
   test_stack_gp_results();
   test_x8_capture_join();
   test_x8_capture_through_branches();
+  test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();
   test_x8_repeated_target_vectors();
