@@ -633,16 +633,6 @@ function runAutomaticAnalysis(app, router) {
   });
 }
 
-export function unmappedStringFileOffset(item) {
-  try {
-    const region = item?.region;
-    if (region?.fileOffset == null || item?.addr == null) return null;
-    const delta = BigInt(item.addr) - BigInt(region.vmAddr ?? 0);
-    if (delta < 0n) return null;
-    return BigInt(region.fileOffset) + delta;
-  } catch { return null; }
-}
-
 function renderCanonicalStrings(app, router, route, meta, queries) {
   const s = screen(text('索引', 'Explorer'), { id:'explorer', subtitle:text('ファイルの中の文字列を探します。大きいファイルは少しずつ読み込みます。', 'Finds text in the file. Large files are read a piece at a time.') });
   const controls = h('div', 'ui-explorer-controls');
@@ -795,6 +785,17 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
     },
     dispose:() => { disposed = true; clearTimeout(timer); queryController?.abort('strings-view-disposed'); virtual?.dispose(); scopes.disposeScrollStrip?.(); },
   };
+}
+
+/** REG-UI-UNMAPPED-STRINGS: file offset of a string from a non-loaded section. */
+export function unmappedStringFileOffset(item) {
+  try {
+    const region = item?.region;
+    if (region?.fileOffset == null || item?.addr == null) return null;
+    const delta = BigInt(item.addr) - BigInt(region.vmAddr ?? 0);
+    if (delta < 0n) return null;
+    return BigInt(region.fileOffset) + delta;
+  } catch { return null; }
 }
 
 export function installHardenedProductUI(app) {
