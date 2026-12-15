@@ -66,13 +66,15 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
     };
     const saved = deps.bookmarkListOf ? deps.bookmarkListOf(app) : [];
     for (const bm of saved.slice(0, 6)) {
-      if (bm?.addr == null) continue;
+      // #9993: format only valid keys and pass the same bigint we dispatch.
+      const bmBig = safeBigInt(bm?.addr);
+      if (bmBig == null) continue;
       pushUnique({
         kind: 'saved',
         badge: '★',
-        title: bm.name || deps.bookmarkLabel?.(app, bm.addr) || String(bm.addr),
+        title: bm.name || deps.bookmarkLabel?.(app, bmBig) || String(bm.addr),
         note: clipNote(bm.note),
-        addr: bm.addr,
+        addr: bmBig,
       });
     }
     const recents = deps.recentNavEntries ? deps.recentNavEntries() : [];
@@ -305,10 +307,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   // 1. Address
   const parsed = deps.parseAddressInput
-    ? deps.parseAddressInput(app, raw, { allowBareSymbol: false })
+    ? safeBigInt(deps.parseAddressInput(app, raw, { allowBareSymbol: false }))
     : null;
   if (parsed != null) {
-    const label = deps.bookmarkLabel ? deps.bookmarkLabel(app, parsed) : `0x${BigInt(parsed).toString(16)}`;
+    const label = deps.bookmarkLabel ? deps.bookmarkLabel(app, parsed) : `0x${parsed.toString(16)}`;
     if (pushAddrItem({ kind: 'address', badge: '→', title: label, addr: parsed })) {
       hasPrimaryAction = true;
     }
@@ -391,9 +393,9 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
       hits.push({
         kind: 'saved',
         badge: '★',
-        title: bm.name || deps.bookmarkLabel?.(app, bm.addr) || addrStr,
+        title: bm.name || deps.bookmarkLabel?.(app, bmBig) || addrStr,
         note: clipNote(bm.note),
-        addr: bm.addr,
+        addr: bmBig,
       });
     }
   }
@@ -593,8 +595,8 @@ export function dispatchOmniboxItem(item, ctx) {
         ctx?.toast?.(ja ? '不正なアドレスです。' : 'Invalid address.');
         return false;
       }
-      if (app?.goToAddress?.(addr, { announce: true })) {
-        router?.navigate?.('/code/' + addr.toString());
+      if (typeof app?.goToAddress === 'function' && app.goToAddress(addr, { announce: true })) {
+        if (typeof router?.navigate === 'function') router.navigate('/code/' + addr.toString());
         return true;
       }
       ctx.toast?.(ja ? `範囲外のアドレスです: 0x${addr.toString(16).toUpperCase()}` : `Address out of range: 0x${addr.toString(16).toUpperCase()}`);
@@ -621,8 +623,8 @@ export function dispatchOmniboxItem(item, ctx) {
         return true;
       }
       if (ctx.toCode) {
-        if (app?.goToAddress?.(addr, { announce: true })) {
-          router?.navigate?.('/code/' + addr.toString());
+        if (typeof app?.goToAddress === 'function' && app.goToAddress(addr, { announce: true })) {
+          if (typeof router?.navigate === 'function') router.navigate('/code/' + addr.toString());
           return true;
         }
         return false;

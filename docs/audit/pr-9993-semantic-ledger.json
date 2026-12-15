@@ -17,8 +17,9 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 197,
+    "unresolved": 191,
     "static_intent_retained": 20,
+    "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -439,7 +440,17 @@
       "blob": "88b8d2616ff37cb31df6b2c68e3be35ca0c3b6f4",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round65",
+      "note": "Native reset invalidates the old span even in the same slot; PROFILE reuses the first eligible internal range and preserves unrelated live spans when rewinding the tail.",
+      "round65Evidence": {
+        "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+        "baseBlob": "ea0638751b5dc1fac5d9ecb4242d054dee74202a",
+        "sourceBlob": "8eefcf73307a2141448f9b478ca6be14d6addc15",
+        "previousPrBlob": "88b8d2616ff37cb31df6b2c68e3be35ca0c3b6f4",
+        "testedBlob": "88b8d2616ff37cb31df6b2c68e3be35ca0c3b6f4",
+        "replay": "cpp/tests/test_page_broker_native.cpp",
+        "replayBlob": "839b423468a606ff194e49c422cf1a9b8022b723"
+      }
     },
     {
       "batch": 8,
@@ -447,7 +458,17 @@
       "blob": "88b8d2616ff37cb31df6b2c68e3be35ca0c3b6f4",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round65",
+      "note": "With a full free-range table the tail can still be reclaimed; both lease and profile release retry against freed capacity. Blocked profile ownership remains recoverable.",
+      "round65Evidence": {
+        "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+        "baseBlob": "ea0638751b5dc1fac5d9ecb4242d054dee74202a",
+        "sourceBlob": "688784417a28b75acbcbebbb414e9115a013a433",
+        "previousPrBlob": "88b8d2616ff37cb31df6b2c68e3be35ca0c3b6f4",
+        "testedBlob": "88b8d2616ff37cb31df6b2c68e3be35ca0c3b6f4",
+        "replay": "cpp/tests/test_page_broker_native.cpp",
+        "replayBlob": "839b423468a606ff194e49c422cf1a9b8022b723"
+      }
     },
     {
       "batch": 9,
@@ -1086,10 +1107,20 @@
     {
       "batch": 9,
       "path": "cpp/src/decompiler/ir/ir_structurer.cpp",
-      "blob": "312e646f90c3a543437715534e99224d116206f1",
+      "blob": "e60d7e730a4ad29eb90dd8e356a7cae488e56b16",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round65",
+      "note": "Exact PR already contains the switch-exit repair. Native tests ensure case/default and an enclosing branch exit the intended loop without printing a second exit. Replayed 60 ordinary display inputs, GCC and Clang C99/C11/C17 syntax and 15 controls. No A78 closure or claim on unrelated error paths.",
+      "round65Evidence": {
+        "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+        "baseBlob": "a6bf9c13b27bad31547e37da7acc8af8ebff4389",
+        "sourceBlob": "266efa39b2390fbeb066d34008c4a5a8fed6380b",
+        "previousPrBlob": "e60d7e730a4ad29eb90dd8e356a7cae488e56b16",
+        "testedBlob": "e60d7e730a4ad29eb90dd8e356a7cae488e56b16",
+        "replay": "cpp/tests/test_ir_structurer_native.cpp",
+        "replayBlob": "1832ca1c0417c665d31fb5ef9f91d03a21c51883"
+      }
     },
     {
       "batch": 8,
@@ -4402,7 +4433,7 @@
     {
       "batch": 4,
       "path": "js/core/wasm-page-broker.js",
-      "blob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
+      "blob": "52ce00b1fd62bd6d100604c8ab7922402eddc2f3",
       "priorStatus": "review",
       "unresolvedEdits": 5,
       "status": "contract_reconciled_round29",
@@ -4416,12 +4447,19 @@
         "selectionId": "n58",
         "replay": "docs/audit/repro-pr-9993-round29.mjs",
         "note": "Raw negative fractions and nonfinite lengths rejected before ceil. Compared alignment to independent remainder reference for all supported powers of two with 17 offsets, 9 sizes. Unaligned u32 rejects with WASM_MEMORY_UNALIGNED. Alignment now capped at one page instead of 2^31. Pointer rounding and lease end overflow reject with WASM_MEMORY_OVERFLOW, not INVALID_SIZE. Historical WASM_MEMORY_UNALIGNED_VIEW renamed. Safety intent retained, not exact API parity."
+      },
+      "round65Refresh": {
+        "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+        "testedBlob": "52ce00b1fd62bd6d100604c8ab7922402eddc2f3",
+        "round28ReplayBlob": "d26137da35f10b66ef56c5174d1397e8902b7743",
+        "round29ReplayBlob": "95155506b19519d5bb7e38247058eb5082665aa7",
+        "outcome": "39 assertions and 2601 lease scenarios rerun and passed in Node CLI."
       }
     },
     {
       "batch": 5,
       "path": "js/core/wasm-page-broker.js",
-      "blob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
+      "blob": "52ce00b1fd62bd6d100604c8ab7922402eddc2f3",
       "priorStatus": "review",
       "unresolvedEdits": 2,
       "status": "bounded_execution_retained_round28",
@@ -4464,23 +4502,40 @@
         },
         "note": "Both historical changed branches retain successful capacity return and raw generation increment after throw or negative return when memory is already sufficient. Current additionally refreshes _lastBuffer, preventing duplicate invalidation on getters. Tested throw/negative/success with enough and insufficient memory, compared original and current, and current getter stability. No whole-program or real concurrent WASM integration claimed."
       },
-      "round2HistoricalNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      "round2HistoricalNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "round65Refresh": {
+        "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+        "testedBlob": "52ce00b1fd62bd6d100604c8ab7922402eddc2f3",
+        "round28ReplayBlob": "d26137da35f10b66ef56c5174d1397e8902b7743",
+        "round29ReplayBlob": "95155506b19519d5bb7e38247058eb5082665aa7",
+        "outcome": "39 assertions and 2601 lease scenarios rerun and passed in Node CLI."
+      }
     },
     {
       "batch": 7,
       "path": "js/core/wasm-page-broker.js",
-      "blob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
+      "blob": "52ce00b1fd62bd6d100604c8ab7922402eddc2f3",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved",
+      "status": "contract_reconciled_round65",
       "round3Id": "n59",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "The first implicit lease follows preallocated or capacity-grown pages. Retains explicit bases, release/tail reuse, alignment and singleton behavior; keeps hard alignment validation.",
+      "round65Evidence": {
+        "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+        "baseBlob": "7e02ca65876a247ca1d1f0341774f99a38b8fdba",
+        "sourceBlob": "073627a3b2b804988df73ad6740c74a1fc26be9f",
+        "previousPrBlob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
+        "testedBlob": "52ce00b1fd62bd6d100604c8ab7922402eddc2f3",
+        "replay": "tests/wasm-page-broker.test.mjs",
+        "replayBlob": "534ee58636bc681352b958c0c94987e819cbf0a2"
+      }
     },
     {
       "batch": 8,
       "path": "js/core/wasm-page-broker.js",
-      "blob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
+      "blob": "52ce00b1fd62bd6d100604c8ab7922402eddc2f3",
       "priorStatus": "review",
       "unresolvedEdits": 4,
       "status": "contract_reconciled_round29",
@@ -4494,6 +4549,13 @@
         "selectionId": "n56",
         "replay": "docs/audit/repro-pr-9993-round29.mjs",
         "note": "Raw negative fractions and nonfinite lengths rejected before ceil. Compared alignment to independent remainder reference for all supported powers of two with 17 offsets, 9 sizes. Unaligned u32 rejects with WASM_MEMORY_UNALIGNED. For admitted sizes 0..0xffffffff unsigned shift by 2 equals floor(size/4). Aligned and misaligned views checked. Historical WASM_LEASE_UNALIGNED and ptr metadata not preserved. Contract covers rejection and view bounds only."
+      },
+      "round65Refresh": {
+        "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+        "testedBlob": "52ce00b1fd62bd6d100604c8ab7922402eddc2f3",
+        "round28ReplayBlob": "d26137da35f10b66ef56c5174d1397e8902b7743",
+        "round29ReplayBlob": "95155506b19519d5bb7e38247058eb5082665aa7",
+        "outcome": "39 assertions and 2601 lease scenarios rerun and passed in Node CLI."
       }
     },
     {
@@ -9416,24 +9478,44 @@
     {
       "batch": 5,
       "path": "js/ui/omnibox-dispatch.js",
-      "blob": "c82027fb344128d1c781c92daa702eada765ada5",
+      "blob": "46d302fcda328bf6c80956782fa6a5f5e07fcc0f",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "contract_reconciled_round65",
       "round3Id": "n17",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Valid focused routes and exact address dispatch are verified with full, missing and incomplete routers. Invalid placeholders do not navigate; direct jumps can work when a router is absent.",
+      "round65Evidence": {
+        "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+        "baseBlob": "0a843a260cc165fad3b140e205579e25c3109996",
+        "sourceBlob": "08ba24543ababdbeb3f781f959ca219bf2166934",
+        "previousPrBlob": "85d2f70ea513c672914d65a71f1bcdcee3c04a3d",
+        "testedBlob": "46d302fcda328bf6c80956782fa6a5f5e07fcc0f",
+        "replay": "tests/ux-omnibox-offset-and-selection.test.mjs",
+        "replayBlob": "b71df08d1a0012890a5e6a8735d7e2bb675a89aa"
+      }
     },
     {
       "batch": 7,
       "path": "js/ui/omnibox-dispatch.js",
-      "blob": "c82027fb344128d1c781c92daa702eada765ada5",
+      "blob": "46d302fcda328bf6c80956782fa6a5f5e07fcc0f",
       "priorStatus": "review",
       "unresolvedEdits": 11,
-      "status": "unresolved",
+      "status": "contract_reconciled_round65",
       "round3Id": "n52",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Same tested BigInt identity is sent to the label formatter and dispatcher. Invalid typed / bookmark values do not hide valid matches; saved entries win duplication.",
+      "round65Evidence": {
+        "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+        "baseBlob": "0a843a260cc165fad3b140e205579e25c3109996",
+        "sourceBlob": "2865b5ddefe48384acdedda8610e2d88613d6673",
+        "previousPrBlob": "85d2f70ea513c672914d65a71f1bcdcee3c04a3d",
+        "testedBlob": "46d302fcda328bf6c80956782fa6a5f5e07fcc0f",
+        "replay": "tests/ux-omnibox-offset-and-selection.test.mjs",
+        "replayBlob": "b71df08d1a0012890a5e6a8735d7e2bb675a89aa"
+      }
     },
     {
       "batch": 8,
@@ -11754,5 +11836,14 @@
     "remaining": 226,
     "provisional": 0,
     "execution": "Worker cleanup and fingerprint regressions with the bridge-backed UI review fixes; integrated local Node verification 65/65. Formal CI not claimed."
+  },
+  "round65": {
+    "head": "f93e872ebcd7e78002f4dd75b00f76773d860d3d",
+    "previousLedger": "f10f8111daf2e6cb091d33b409320d9891394501",
+    "resolvedUnresolved": 6,
+    "resolvedProvisional": 0,
+    "remaining": 220,
+    "provisional": 0,
+    "execution": "Omnibox and WASM broker Node checks 17/17, JS audits 39 assertions and 2601 cases, native page broker and structurer passed. Six bounded dispositions; none for the different A78 contract; formal CI not claimed."
   }
 }

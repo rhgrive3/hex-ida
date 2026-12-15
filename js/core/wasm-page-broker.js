@@ -32,13 +32,13 @@ function makeBrokerError(code, message, extra = {}) {
   return err;
 }
 
+const MAX_WASM32_ADDR = 0xffffffff;
+
 /**
  * @param {number} value
  * @param {number} align
  * @returns {number}
  */
-const MAX_WASM32_ADDR = 0xffffffff;
-
 function alignUp(value, align) {
   const aligned = Math.ceil(value / align) * align;
   if (!Number.isSafeInteger(aligned) || aligned < 0 || aligned > MAX_WASM32_ADDR) {
@@ -57,12 +57,11 @@ export class WasmPageBroker {
       throw makeBrokerError('WASM_MEMORY_INVALID', 'WasmPageBroker requires a valid WebAssembly.Memory');
     }
     this._memory = memory;
-    this._heapBase = alignUp(
-      Number.isFinite(opts.heapBase) && /** @type {number} */ (opts.heapBase) > 0
-        ? /** @type {number} */ (opts.heapBase)
-        : WASM_PAGE_BYTES,
-      8,
-    );
+    // #9993: capacity-only calls can create the singleton before the module
+    // reserves its pages. Zero means "choose a base on the first lease".
+    this._heapBase = Number.isFinite(opts.heapBase) && /** @type {number} */ (opts.heapBase) > 0
+      ? alignUp(/** @type {number} */ (opts.heapBase), 8)
+      : 0;
     this._softLimitBytes =
       Number.isFinite(opts.softLimitBytes) && /** @type {number} */ (opts.softLimitBytes) >= WASM_PAGE_BYTES
         ? /** @type {number} */ (opts.softLimitBytes)
@@ -218,7 +217,8 @@ export class WasmPageBroker {
     if (!Number.isInteger(align) || align < 1 || (align & (align - 1)) !== 0 || align > WASM_PAGE_BYTES) {
       throw makeBrokerError('WASM_MEMORY_INVALID_ALIGN', `Invalid lease alignment: ${align}`, { tag });
     }
-    const ptr = alignUp(this._cursor, align);
+    const base = this._heapBase || Math.max(WASM_PAGE_BYTES, this._memory.buffer.byteLength);
+    const ptr = alignUp(this._cursor || base, align);
     if (ptr === 0) {
       throw makeBrokerError('WASM_MEMORY_OVERFLOW', `Lease "${tag}" resolved to null pointer 0`, { tag });
     }
@@ -227,6 +227,7 @@ export class WasmPageBroker {
       throw makeBrokerError('WASM_MEMORY_OVERFLOW', `Lease "${tag}" end ${end} overflows 32-bit WASM address space`, { tag, requestedBytes: size });
     }
     this.ensureCapacity(end, tag);
+    this._heapBase = base;
     this._cursor = end;
 
     const record = { ptr, len: size, tag, released: false };
