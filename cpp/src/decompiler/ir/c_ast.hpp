@@ -326,6 +326,7 @@ struct CFuncAst {
   uint32_t arm64_neon_helper_mask = 0u;
   bool arm64_neon_fp_helpers = false;
   bool arm64_neon_struct_helpers = false;
+  bool arm64_post_call_gp_helper = false; // Display-only unknown register after a call.
   bool arm64_entry_register_helper = false; // Display only; snapshot of implicit entry state.
   bool diagnostic_unsupported_calls = false;  // backend validation must reject these diagnostics
 };

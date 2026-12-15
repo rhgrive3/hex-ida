@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "../include/hex_abi.hpp"
 #include "../src/abi/arm64_abi_classifier.hpp"
@@ -752,6 +753,28 @@ static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const ch
   return res;
 }
 
+// #10016: a branch can consume the post-call X8 even though its value is
+// outside the standard result registers. Keep the original call and its use.
+static void test_display_post_call_gp() {
+  const uint32_t branch[] = {enc_bl(16), 0xD61F0100u};  // bl; br x8
+  const uint32_t call[] = {enc_bl(16), 0xD63F0120u, enc_movz_x(0u, 1u), enc_ret()}; // bl; blr x9; mov x0,#1; ret
+  for (bool tail : {true, false}) {
+    const auto* prog = tail ? branch : call;
+    const uint32_t count = tail ? 2u : 4u;
+    const auto d = decompile_words(prog, count, "consume_gp");
+    CHECK(d.validate.ok && d.validate.unresolved_post_call_gp);
+    CHECK((d.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    const char* body = std::strchr(d.text, '{');
+    CHECK(body && std::strstr(body, "sub_100040("));
+    const auto* reg = std::strstr(body, "__hex_unknown_post_call_x(");
+    CHECK(reg && std::strstr(reg, tail ? ", 8)" : ", 9)"));
+    CHECK(!std::strstr(reg + 1, "__hex_unknown_post_call_x("));
+    const auto r = decompile_words(prog, count, "consume_gp", HEX_ERR_UNSUPPORTED,
+                                   IrV2OutputIntent::Recompile);
+    CHECK(!r.validate.ok && r.validate.unhandled_op_count > 0u);
+  }
+}
+
 // 13. A register hole can be AAPCS64 128-bit alignment. Retain the
 // later values in SSA and do not accept a shortened C call.
 static void test_unprototyped_args_preserve_aligned_register_hole() {
@@ -876,7 +899,7 @@ static void test_unprototyped_args_preserve_q_candidate() {
 static void test_missing_wide_candidate_at_join() {
   const uint32_t prog[] = {
       0x3DC00000u,  // ldr q0, [x0]
-      0xB4000040u,  // cbz x0, next
+      0xB4000041u,  // cbz x1, next (independent of the load address)
       enc_bl(20),
       enc_movz_x(0u, 7u),
       enc_bl(16),
@@ -1442,6 +1465,7 @@ int main() {
   test_unprototyped_inline_args_end_at_partly_clobbered_phi();
   test_unprototyped_args_preserve_aligned_register_hole();
   test_unprototyped_args_preserve_q_candidate();
+  test_display_post_call_gp();
   test_missing_wide_candidate_at_join();
   test_unprototyped_call_may_read_saved_stack_argument();
   test_tail_call_after_stack_restore();

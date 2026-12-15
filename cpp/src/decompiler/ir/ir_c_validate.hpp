@@ -15,6 +15,7 @@ enum class IrV2OutputIntent : uint8_t { Display, Recompile };
 struct IrCValidateResult {
   bool ok = true;  // valid for the requested intent
   bool ambiguous_return = false;
+  bool unresolved_post_call_gp = false;
   uint32_t annotated_arg_count = 0u;
   uint32_t unhandled_op_count = 0u;
   uint32_t undeclared_ref_count = 0u;

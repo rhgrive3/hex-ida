@@ -625,6 +625,7 @@ struct LoweringCtx {
   CType* callee_in_types = nullptr;
   const uint8_t* callee_saved_spill_only = nullptr;
   uint8_t* callee_saved_local_used = nullptr;
+  mutable bool post_call_gp_used = false;
   mutable bool frame_entry_used[2]{}; // Display-only x29 (FP) and x30 (LR) snapshots.
   bool objc_c_syntax = false;
   bool emit_stdint_header = false;
@@ -2370,6 +2371,23 @@ struct LoweringCtx {
     }
 
     if ((ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) && ins.src0 != kNoVal && ins.src0 < inst_count) {
+      // #10016: BL; BR X8 may use a private calling convention. Show the
+      // indirect transfer with its producer and register, never the preceding
+      // X8 or the regular X0 result. A PHI or loop-carried input has no such
+      // local producer. See test_display_post_call_gp and
+      // test_post_callargs_dce_dead_vs_live_x8_loop.
+      const auto& target = insts[ins.src0];
+      if (display_abi_gaps && target.op == OP_CALL_CLOBBER && target.subop == CLOBBER_FULL &&
+          target.block == ins.block && target.reg_class == REG_CLASS_GP &&
+          target.width == 64u && target.imm >= 4u && target.imm <= 17u &&
+          target.src0 < inst_count && (insts[target.src0].op == OP_CALL || insts[target.src0].op == OP_ICALL)) {
+        CExpr* args[] = {
+            builder->make_const_int(insts[target.src0].pc, CType::u(64u), false, true, ins.pc, ins.block),
+            builder->make_const_int(target.imm, CType::u(32u), false, false, ins.pc, ins.block)};
+        post_call_gp_used = true;
+        return make_typed_call(builder->make_call(hex::StringView("__hex_unknown_post_call_x"),
+                                                  args, 2u, CType::u(64u), ins.pc, ins.block));
+      }
       return make_typed_call(build_val_expr(ins.src0, depth + 1u));
     }
 
@@ -8744,6 +8762,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.arm64_fp_minmax_helper = uses_arm64_fp_minmax;
   func_ast.arm64_svc_helper = uses_arm64_svc;
   func_ast.arm64_entry_register_helper = lctx.frame_entry_used[0] || lctx.frame_entry_used[1];
+  if (lctx.post_call_gp_used) {
+    const auto helper = hex::StringView("__hex_unknown_post_call_x");
+    if (name_table_has_name(&name_table, helper.data(), helper.size())) ++res.unhandled_op_count;
+    func_ast.arm64_post_call_gp_helper = true;
+  }
   func_ast.arm64_q_helpers = q_helpers;
   func_ast.arm64_math_header = uses_math_header;
   func_ast.arm64_ret_typedef_mask = ret_typedef_mask;

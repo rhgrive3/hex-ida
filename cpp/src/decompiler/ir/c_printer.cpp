@@ -1078,6 +1078,9 @@ class CPrinter {
       if (func.arm64_ret_typedef_mask & kRetTypedefGp4) {
         emit_c("#ifndef HEX_A64_RET_GP4\n#define HEX_A64_RET_GP4\ntypedef struct { uint64_t r0; uint64_t r1; uint64_t r2; uint64_t r3; } hex_ret_gp4_t;\n#endif\n");
       }
+      if (func.arm64_post_call_gp_helper) {
+        emit_c("extern uint64_t __hex_unknown_post_call_x(uint64_t call_pc, uint32_t reg); // unresolved caller-saved register\n");
+      }
       if (func.arm64_entry_register_helper) {
         emit_c("extern uint64_t __hex_entry_register(uint32_t); // implicit register value at entry\n");
       }

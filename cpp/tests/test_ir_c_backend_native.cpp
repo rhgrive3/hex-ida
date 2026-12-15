@@ -2104,6 +2104,14 @@ static void test_post_call_x8_and_nzcv_clobber_fail_closed() {
     const IrCBackendResult res = run_ir_c_backend(arena, in, {});
     CHECK(res.ok);
     CHECK(res.unhandled_op_count > 0u);
+
+    arena.reset();
+    IrCBackendConfig config{};
+    config.display_abi_gaps = true;
+    const auto display = run_ir_c_backend(arena, in, config);
+    CHECK(display.ok && display.func_ast.arm64_post_call_gp_helper);
+    CHECK(validate_ir_v2_c_output(display, IrV2OutputIntent::Display).ok);
+    CHECK(!validate_ir_v2_c_output(display, IrV2OutputIntent::Recompile).ok);
   }
 
   // 2) Post-call NZCV OP_CALL_CLOBBER read by TERM_COND_FLAG (BL; B.EQ) must fail closed.

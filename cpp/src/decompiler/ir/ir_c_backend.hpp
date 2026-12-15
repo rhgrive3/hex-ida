@@ -128,7 +128,8 @@ struct IrCBackendResult {
   uint32_t phi_split_edges = 0u;
   uint32_t phi_temp_count = 0u;
   bool validate_failed() const {
-    return ambiguous_return || unhandled_op_count != 0u || undeclared_ref_count != 0u ||
+    return ambiguous_return || func_ast.arm64_post_call_gp_helper ||
+           unhandled_op_count != 0u || undeclared_ref_count != 0u ||
            unknown_arg_count != 0u || unassigned_phi_count != 0u;
   }
   size_t arena_bytes_used = 0u;

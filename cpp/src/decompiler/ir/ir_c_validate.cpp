@@ -61,7 +61,8 @@ IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend,
   // Unannotated defects remain fatal for either intent. See
   // test_ir_indirect_call_native and test_outgoing_stack_at_equal_or_distinct_sp_join.
   const bool display = intent == IrV2OutputIntent::Display;
-  res.ok = ((display || !res.ambiguous_return) &&
+  res.unresolved_post_call_gp = backend.func_ast.arm64_post_call_gp_helper;
+  res.ok = ((display || (!res.ambiguous_return && !res.unresolved_post_call_gp)) &&
             res.unhandled_op_count == 0u &&
             res.undeclared_ref_count == 0u &&
             res.unknown_arg_count == (display ? res.annotated_arg_count : 0u) &&
