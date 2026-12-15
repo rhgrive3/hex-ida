@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 148,
+    "unresolved": 147,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -30,6 +30,7 @@
     "contract_reconciled_round60": 1,
     "bounded_execution_repaired_round59": 2,
     "contract_reconciled_round57": 2,
+    "contract_reconciled_round88": 1,
     "contract_reconciled_round58": 2,
     "bounded_execution_retained_round49": 1,
     "bounded_execution_retained_round48": 1,
@@ -804,8 +805,30 @@
       "path": "cpp/src/decompiler/ida_structure_loops_b.cpp",
       "blob": "765f71f46d23fa5a2ee998c5a8f68f8bcd8a14de",
       "priorStatus": "review",
-      "unresolvedEdits": 2,
-      "status": "unresolved"
+      "unresolvedEdits": 0,
+      "status": "contract_reconciled_round88",
+      "note": "The two B9 presentation hunks are retained: three local caption views are explicitly initialized, and a case prefix is trimmed only on the case branch. The earlier baseline was reviewed statically and not executed. Normal authored plain/case/default caption examples confirm the existing display style.",
+      "round88Evidence": {
+        "parentHead": "5cec63d6de1dca011bc70f5ed854a278d0f533e1",
+        "historicalBaseCommit": "a9730140e1f1ecb6768fdf7d1270fa40d8a0c199",
+        "historicalBaseBlob": "181a461a0c3425beda69f23859444a4872fe60cb",
+        "historicalSourceCommit": "a38f600c5983c34901119d6f3f06038418d77141",
+        "historicalSourceBlob": "c0c624a8d7c199416736d217a28389a4a83b4d5d",
+        "liveBlob": "765f71f46d23fa5a2ee998c5a8f68f8bcd8a14de",
+        "historicalViewHeaderBlob": "8cc60172d746e6849a8f3f90dc1ce879c3905803",
+        "liveViewHeaderBlob": "b91a4945b949432886dc09eaffa30af128ea4198",
+        "author": {
+          "ordinaryCaptionFixturesPerVettedVersion": 15,
+          "exactRowsPerVettedVersion": 76,
+          "plainDeclineControls": 2,
+          "toolchain": "Host GCC C++20"
+        },
+        "independent": {
+          "isolatedExactSourceCaptionExamplesPerVettedVersion": 8,
+          "initializedSlotsPerVettedVersion": 3
+        },
+        "scope": "Source-only caption behavior with tiny authored text. Original uninitialized baseline was not run. No actual target binary, new registered test, whole-program parity, Clang host run or shipping WASM assertion."
+      }
     },
     {
       "batch": 8,
@@ -12885,5 +12908,14 @@
     "unresolvedBefore": 166,
     "unresolvedAfter": 165,
     "method": "Exact source hunk comparison with ordinary quoted label and Unicode separator display behavior, host C++ fixtures, and explicit compiler requirement."
+  },
+  "round88": {
+    "parentHead": "5cec63d6de1dca011bc70f5ed854a278d0f533e1",
+    "closedRowIndexes": [
+      46
+    ],
+    "unresolvedBefore": 165,
+    "unresolvedAfter": 164,
+    "method": "Exact two historical caption hunks, static initialization review, and independent ordinary source-only output comparison of the vetted versions."
   }
 }
