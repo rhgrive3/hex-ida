@@ -202,6 +202,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/audit-9993-objc-records.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-9993-search-continuation.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

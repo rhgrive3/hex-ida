@@ -195,3 +195,51 @@ test('#9993 batch 5: DataView symbol storage uses canonical query and typed arra
   assert.equal(calls,1);
   assert.deepEqual(indexed.items,[{addr:0x20000000000001n,name:'exact',size:4n}]);
 });
+
+test('#9993 batch 9: independent label order cannot drop July, renames or first duplicate', async () => {
+  for (const funcs of [[3,5,9,12], [9,3,12,5], [3,12,5,9]]) {
+    const symbols = {funcs, addrs:[3,5,12,null,9,9], names:['May','June','March','skip','July','second'],
+      renames:new Map([['5','Summer']]), funcEnds:funcs.map(id=>id+2)};
+    const all = await queryFunctionsFast({symbols},'');
+    assert.deepEqual(all.items.map(r=>[r.name,r.size]),[['May',2n],['Summer',2n],['July',2n],['March',2n]]);
+    const july = await queryFunctionsFast({symbols},'july');
+    assert.deepEqual(july.items.map(r=>r.addr),[9n]);
+  }
+});
+
+test('#9993 batch 9: exact label wins over a matching ID and partial names before pages and filters', async () => {
+  for (const numericName of ['Tea', null]) {
+    const symbols = {funcs:[1n,0xabcdn,0xabcen,0xabcfn],addrs:[1n,0xabcdn,0xabcen,0xabcfn],
+      names:['sub_abcde',numericName,'sub_abcd','sub_ABCD']};
+    const query = options=>queryFunctionsFast({symbols},'sub_ABCD',options);
+    const first = await query({limit:1});
+    assert.equal(first.total,2);
+    assert.deepEqual(first.items.map(r=>r.addr),[0xabcen]);
+    assert.deepEqual((await query({limit:1,offset:1})).items.map(r=>r.addr),[0xabcfn]);
+    assert.equal((await query({limit:1,offset:2})).items.length,0);
+    const hidden = await query({excludeSet:new Set([0xabcen,0xabcfn])});
+    assert.equal(hidden.total,0);
+    assert.equal(hidden.excludedCount,2);
+    symbols.names=['sub_abcde',numericName,'Monday','Tuesday'];
+    symbols.gen=1;
+    assert.deepEqual((await query({})).items.map(r=>r.addr),[0xabcdn]);
+    symbols.funcs=[1n,0xabcen,0xabcfn];
+    symbols.gen=2;
+    assert.deepEqual((await query({})).items.map(r=>r.addr),[1n]);
+  }
+});
+
+test('#9993 batch 9: interrupted label-order check must not publish stale captions', async () => {
+  const addrs=Array.from({length:4200},(_,i)=>i+2);
+  addrs.push(1);
+  const symbols={gen:1,funcs:[1],addrs,names:addrs.map(n=>'Day '+n)};
+  const old=queryFunctionsFast({symbols},'');
+  Object.assign(symbols,{gen:2,funcs:[2],addrs:[2],names:['Today']});
+  assert.deepEqual((await old).items.map(r=>r.name),['Today']);
+  Object.assign(symbols,{gen:3,funcs:[1],addrs,names:addrs.map(n=>'Day '+n)});
+  const controller=new AbortController();
+  const cancelled=queryFunctionsFast({symbols},'',{signal:controller.signal});
+  controller.abort();
+  await assert.rejects(cancelled,{name:'AbortError'});
+  assert.deepEqual((await queryFunctionsFast({symbols},'')).items.map(r=>r.name),['Day 1']);
+});

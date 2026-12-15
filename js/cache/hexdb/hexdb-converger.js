@@ -232,7 +232,7 @@ export class HexDbConverger {
     if (this._disposed) return;
     this._pressurePaused = true;
     this._clearTimer();
-    if (this._state !== CONVERGER_STATE.IDLE && this._state !== CONVERGER_STATE.CONVERGED) {
+    if (this._foregroundDepth === 0 && this._state !== CONVERGER_STATE.IDLE && this._state !== CONVERGER_STATE.CONVERGED) {
       this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
     }
   }
@@ -262,9 +262,25 @@ export class HexDbConverger {
     if (this._disposed) return;
     this._manualPaused = true;
     this._clearTimer();
-    if (this._foregroundDepth === 0 && !this._pressurePaused) {
-      this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+    this._syncPauseState();
+  }
+
+  // Progress must report the same pause at entry, during an awaited task and
+  // after that task yields. Keep manual pause latched beneath temporary pauses.
+  _syncPauseState() {
+    if (this._foregroundDepth > 0) {
+      this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
+      return 'foreground';
     }
+    if (this._pressurePaused) {
+      this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+      return 'pressure';
+    }
+    if (this._manualPaused) {
+      this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+      return 'manual';
+    }
+    return null;
   }
 
   resume() {
@@ -298,17 +314,10 @@ export class HexDbConverger {
     if (this._slicing) {
       return { processed: 0, remaining: this._queue.length, yielded: true, reason: 'reentrant', state: this._state };
     }
-    if (this._foregroundDepth > 0) {
-      this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
-      return { processed: 0, remaining: this._queue.length, yielded: true, reason: 'foreground', state: this._state };
-    }
-    if (this._pressurePaused) {
-      this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
-      return { processed: 0, remaining: this._queue.length, yielded: true, reason: 'pressure', state: this._state };
-    }
-    if (this._manualPaused) {
-      this._setState(CONVERGER_STATE.PAUSED_MANUAL);
-      return { processed: 0, remaining: this._queue.length, yielded: true, reason: 'paused', state: this._state };
+    const pause = this._syncPauseState();
+    if (pause) {
+      const reason = pause === 'manual' ? 'paused' : pause;
+      return { processed: 0, remaining: this._queue.length, yielded: true, reason, state: this._state };
     }
     if (this._queue.length === 0) {
       if (this._completedCount > 0) this._setState(CONVERGER_STATE.CONVERGED);
@@ -337,22 +346,9 @@ export class HexDbConverger {
             yieldReason = 'disposed';
             break;
           }
-          if (this._manualPaused) {
-            this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+          yieldReason = this._syncPauseState();
+          if (yieldReason) {
             yielded = true;
-            yieldReason = 'manual';
-            break;
-          }
-          if (this._foregroundDepth > 0) {
-            this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
-            yielded = true;
-            yieldReason = 'foreground';
-            break;
-          }
-          if (this._pressurePaused) {
-            this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
-            yielded = true;
-            yieldReason = 'pressure';
             break;
           }
           if (processed > 0 && (this._now() - startMs) >= budgetMs) {
@@ -390,22 +386,9 @@ export class HexDbConverger {
             yieldReason = 'disposed';
             break;
           }
-          if (this._manualPaused) {
-            this._setState(CONVERGER_STATE.PAUSED_MANUAL);
+          yieldReason = this._syncPauseState();
+          if (yieldReason) {
             yielded = true;
-            yieldReason = 'manual';
-            break;
-          }
-          if (this._foregroundDepth > 0) {
-            this._setState(CONVERGER_STATE.PAUSED_FOREGROUND);
-            yielded = true;
-            yieldReason = 'foreground';
-            break;
-          }
-          if (this._pressurePaused) {
-            this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
-            yielded = true;
-            yieldReason = 'pressure';
             break;
           }
         }
@@ -491,8 +474,8 @@ export class HexDbConverger {
   start() {
     if (this._disposed) return;
     this._running = true;
-    this._manualPaused = false;
-    this._scheduleNextSlice();
+    if (this._manualPaused) this.resume();
+    else this._scheduleNextSlice();
   }
 
   stop() {

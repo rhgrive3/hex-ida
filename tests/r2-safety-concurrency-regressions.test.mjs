@@ -139,6 +139,32 @@ test('IndexedDbTilStorage: stale get() completing after delete()/clear() does no
   assert.equal(storage._lastAccessCache.has('k1'), false, 'stale get must not resurrect deleted key in _lastAccessCache');
 });
 
+test('HexDbWorkerHost: a step during close reports the pending count after reset', async () => {
+  let entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const host = new HexDbWorkerHost({ backend: {
+    async close() {
+      entered();
+      await gate;
+    },
+  } });
+  await host.dispatch('converger.enqueue', { kind: 'sig-prop' });
+  const closing = host.dispatch('close');
+  try {
+    await started;
+    const step = await host.dispatch('converger.step');
+    assert.equal(step.reason, 'lifecycle');
+    assert.equal(step.processed, 0);
+    assert.equal(step.remaining, 0);
+    assert.equal(step.remaining, (await host.dispatch('converger.status')).pending);
+  } finally {
+    release();
+    await closing;
+    await host.dispose();
+  }
+});
+
 test('HexDbWorkerHost.dispose() waits for active converger slice before closing backend', async () => {
   const events = [];
   let releaseTask;

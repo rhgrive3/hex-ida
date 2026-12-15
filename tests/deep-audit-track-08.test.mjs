@@ -317,6 +317,52 @@ test('N8-7: HexDbConverger.runSlice respects dispose() and pause() invoked mid-t
   assert.equal(checkpoints, 0, 'manually paused converger must not checkpoint');
 });
 
+test('HexDbConverger: start clears a stale manual-pause status even with an empty queue', async () => {
+  const c = new HexDbConverger();
+  try {
+    c.pause();
+    assert.equal(c.state, CONVERGER_STATE.PAUSED_MANUAL);
+    c.start();
+    assert.equal(c.state, CONVERGER_STATE.IDLE);
+    c.stop();
+    c.enqueue({ kind: 'sig-prop', run() {} });
+    await c.runSlice();
+    c.pause();
+    c.start();
+    assert.equal(c.state, CONVERGER_STATE.CONVERGED);
+    assert.equal(c.completedCount, 1);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('HexDbConverger: a manual pause survives overlapping foreground and pressure signals', async () => {
+  const c = new HexDbConverger();
+  let second = 0;
+  try {
+    c.enqueue({ kind: 'sig-prop', run() {
+      c.notifyForegroundStart();
+      c.pauseForPressure();
+      c.pause();
+    } });
+    c.enqueue({ kind: 'sig-prop', run() { second++; } });
+    assert.equal((await c.runSlice(100, 2)).state, CONVERGER_STATE.PAUSED_FOREGROUND);
+    assert.equal((await c.runSlice()).state, CONVERGER_STATE.PAUSED_FOREGROUND);
+    c.notifyForegroundEnd();
+    assert.equal(c.state, CONVERGER_STATE.PAUSED_PRESSURE);
+    c.resumeFromPressure();
+    assert.equal(c.state, CONVERGER_STATE.PAUSED_MANUAL);
+    assert.equal((await c.runSlice()).processed, 0);
+    assert.equal(second, 0);
+    c.resume();
+    assert.equal((await c.runSlice()).processed, 1);
+    assert.equal(second, 1);
+    assert.equal(c.state, CONVERGER_STATE.CONVERGED);
+  } finally {
+    c.dispose();
+  }
+});
+
 test('N8-8: HexDbIdbBackend.open closes previous IDBDatabase before reopening', async () => {
   const idb = createMockIndexedDB();
   const backend = new HexDbIdbBackend({ indexedDB: idb, binaryKey: 'b1' });

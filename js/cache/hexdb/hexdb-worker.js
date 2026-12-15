@@ -343,7 +343,7 @@ export class HexDbWorkerHost {
       case 'converger.step': {
         if (this._lifecycleBusy) {
           const prog = this._converger.getProgress();
-          return { processed: 0, remaining: prog.queued, yielded: true, reason: 'lifecycle', state: prog.state };
+          return { processed: 0, remaining: prog.pending, yielded: true, reason: 'lifecycle', state: prog.state };
         }
         return await this._converger.runSlice(params.budgetMs, params.maxItems);
       }

@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 254,
+    "unresolved": 248,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -38,6 +38,8 @@
     "bounded_execution_repaired_round34": 5,
     "bounded_execution_retained_round39": 6,
     "bounded_execution_repaired_round39": 2,
+    "bounded_execution_retained_round40": 3,
+    "contract_reconciled_round40": 1,
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
@@ -46,6 +48,7 @@
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
     "bounded_execution_retained_round25": 2,
+    "bounded_execution_repaired_round40": 2,
     "contract_reconciled_round39": 2,
     "bounded_execution_retained_round9": 4,
     "bounded_execution_retained_round26": 1,
@@ -87,19 +90,19 @@
       "selected": 48,
       "static": 25,
       "fixed": 9,
-      "retained": 48,
+      "retained": 49,
       "provisional": 0,
       "reviewedOpen": 10,
-      "notSelectedOpen": 47
+      "notSelectedOpen": 46
     },
     "5": {
       "total": 64,
       "selected": 35,
       "static": 15,
       "fixed": 1,
-      "retained": 18,
+      "retained": 19,
       "provisional": 0,
-      "reviewedOpen": 11,
+      "reviewedOpen": 10,
       "notSelectedOpen": 19
     },
     "6": {
@@ -117,29 +120,29 @@
       "selected": 33,
       "static": 7,
       "fixed": 6,
-      "retained": 13,
+      "retained": 14,
       "provisional": 0,
-      "reviewedOpen": 18,
+      "reviewedOpen": 17,
       "notSelectedOpen": 42
     },
     "8": {
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 14,
-      "retained": 40,
+      "fixed": 15,
+      "retained": 41,
       "provisional": 0,
-      "reviewedOpen": 21,
-      "notSelectedOpen": 77
+      "reviewedOpen": 20,
+      "notSelectedOpen": 76
     },
     "9": {
       "total": 63,
       "selected": 25,
       "static": 6,
-      "fixed": 3,
+      "fixed": 4,
       "retained": 16,
       "provisional": 0,
-      "reviewedOpen": 10,
+      "reviewedOpen": 9,
       "notSelectedOpen": 28
     }
   },
@@ -2780,7 +2783,18 @@
       "blob": "d9a43b6adc6c9d52f363f809a602025df4bd6263",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round40",
+      "note": "Temporary selector lookup misses are retried, with only successful names interned. Synthetic printable method and grouped record tests bound each attempted slot and the shared top-level count.",
+      "round40Evidence": {
+        "head": "90c9460598ce4f41eae187eb48aa9980186437ed",
+        "priorBlob": "5c2c6a9a27af8199fd8568820e99e50755340af3",
+        "sourceBlob": "d7d7e10b97f52962c1123402d3470419ea7642ae",
+        "previousPrBlob": "d9a43b6adc6c9d52f363f809a602025df4bd6263",
+        "mainBlob": "ad79e3582b5b0dd9d4ec71a9c2b2dece63582d71",
+        "testedBlob": "d9a43b6adc6c9d52f363f809a602025df4bd6263",
+        "replay": "tests/audit-9993-objc-records.test.mjs",
+        "replayBlob": "8c222f95acc59e0b3fd818f0e641da712a77c1ea"
+      }
     },
     {
       "batch": 8,
@@ -2788,7 +2802,18 @@
       "blob": "d9a43b6adc6c9d52f363f809a602025df4bd6263",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "contract_reconciled_round40",
+      "note": "Empty/unread record slots still count. Current policy preserves the parent when a bounded nested listing is partial, and does not claim the partial prefix is complete.",
+      "round40Evidence": {
+        "head": "90c9460598ce4f41eae187eb48aa9980186437ed",
+        "priorBlob": "5c2c6a9a27af8199fd8568820e99e50755340af3",
+        "sourceBlob": "57015c39910b9bb203b2aa708e4c29ee82d4d76f",
+        "previousPrBlob": "d9a43b6adc6c9d52f363f809a602025df4bd6263",
+        "mainBlob": "ad79e3582b5b0dd9d4ec71a9c2b2dece63582d71",
+        "testedBlob": "d9a43b6adc6c9d52f363f809a602025df4bd6263",
+        "replay": "tests/audit-9993-objc-records.test.mjs",
+        "replayBlob": "8c222f95acc59e0b3fd818f0e641da712a77c1ea"
+      }
     },
     {
       "batch": 4,
@@ -3505,10 +3530,21 @@
       "blob": "20fdd185bb885b8995394c934c6336a1d67b9341",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round40",
       "round3Id": "n21",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Manual pause persists through enqueue, nested foreground, pressure, and step; one task runs on resume. New red/green tests in tests/deep-audit-track-08.test.mjs catch stale PAUSED_MANUAL after empty/converged start and inconsistent priority when a task pauses under foreground and pressure. start() now reuses resume() for manual pause; entry and both yield points report foreground > pressure > manual, without dropping manual intent.",
+      "round40Evidence": {
+        "head": "90c9460598ce4f41eae187eb48aa9980186437ed",
+        "priorBlob": "89a0b359e4df63f8a496b67035fbeba4ab99ad87",
+        "sourceBlob": "c847220d5804b3b4f724f73c3f923f2f0dcab225",
+        "previousPrBlob": "20fdd185bb885b8995394c934c6336a1d67b9341",
+        "mainBlob": "ca5ffb52182b274de2b055b6c16995fcd199dd22",
+        "testedBlob": "d1bd516e9a2d5d8fff3dcdc744f0e30cf0460fd4",
+        "replay": "tests/cache/issue-9993-cache-roundtrip.mjs",
+        "replayBlob": "1119f4a51a06a4636f008c0dfccf83cb18ef046b"
+      }
     },
     {
       "batch": 4,
@@ -3706,6 +3742,13 @@
         "testedBlob": "d28dace9eb04997c6905ea20049b69b2e1e8cb1e",
         "replay": "tests/cache/issue-9993-cache-roundtrip.mjs",
         "replayBlob": "1119f4a51a06a4636f008c0dfccf83cb18ef046b"
+      },
+      "workerProgressCheckRound40": {
+        "previousBlob": "d28dace9eb04997c6905ea20049b69b2e1e8cb1e",
+        "testedBlob": "ca753261d2ce0eaf1772545c0bb188eeb60eb642",
+        "test": "tests/r2-safety-concurrency-regressions.test.mjs",
+        "testBlob": "5fd4e95cd4572d0bec731624a316c6fcda5a160b",
+        "execution": "Worker close overlap preserves pending count; supplemental evidence only."
       }
     },
     {
@@ -8097,10 +8140,44 @@
       "blob": "744338148cf962ff3ab727ac1b387e0bd3cb07f2",
       "priorStatus": "review",
       "unresolvedEdits": 9,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round40",
       "round3Id": "n46",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Mixed display ID representations and invalid gaps preserve labels and row sizes. A non-indexable view uses the list callback, typed IDs use the fast index; zero-limit and partial string pages do not falsely advance or invent totals.",
+      "round40Evidence": {
+        "head": "90c9460598ce4f41eae187eb48aa9980186437ed",
+        "priorBlob": "6958d631562a564fa038870a6fdedb9bdd90b7bd",
+        "sourceBlob": "5f396a3c099bf88912584839461a478154f8a62b",
+        "previousPrBlob": "804b16250abe32e4267c8052c7a1398b1843d9e5",
+        "mainBlob": "fd195a55ec4bd0518b2829d9ed8bb5a6d139c7b8",
+        "testedBlob": "2647de6e2b7d9597156051b43536df46070b7924",
+        "replay": "docs/audit/repro-pr-9993-explorer-labels.mjs",
+        "replayBlob": "ef7b091a335bf66af8304993d2bbad37b5eca958",
+        "relatedTestBlob": "715d9d7a6f76fc55cd33f883c585e1bff948b4da",
+        "comparisons": {
+          "old": {
+            "passed": 0,
+            "total": 3
+          },
+          "source": {
+            "passed": 2,
+            "total": 3
+          },
+          "frozenMain": {
+            "passed": 1,
+            "total": 3
+          },
+          "previousPR": {
+            "passed": 3,
+            "total": 3
+          },
+          "fixed": {
+            "passed": 3,
+            "total": 3
+          }
+        }
+      }
     },
     {
       "batch": 7,
@@ -8108,10 +8185,44 @@
       "blob": "744338148cf962ff3ab727ac1b387e0bd3cb07f2",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round40",
       "round3Id": "n37",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Plain subCafe is a textual name; sub_12 denotes a numeric ID. Missing list rows are skipped without losing later items; explicit and computed end labels produce the same sizes. Negative/fractional paging limits and hidden continuation metadata verified.",
+      "round40Evidence": {
+        "head": "90c9460598ce4f41eae187eb48aa9980186437ed",
+        "priorBlob": "6958d631562a564fa038870a6fdedb9bdd90b7bd",
+        "sourceBlob": "45526ef8c29a22c389602a86c59abe9c7c1899c4",
+        "previousPrBlob": "804b16250abe32e4267c8052c7a1398b1843d9e5",
+        "mainBlob": "fd195a55ec4bd0518b2829d9ed8bb5a6d139c7b8",
+        "testedBlob": "2647de6e2b7d9597156051b43536df46070b7924",
+        "replay": "docs/audit/repro-pr-9993-explorer-labels.mjs",
+        "replayBlob": "ef7b091a335bf66af8304993d2bbad37b5eca958",
+        "relatedTestBlob": "715d9d7a6f76fc55cd33f883c585e1bff948b4da",
+        "comparisons": {
+          "old": {
+            "passed": 0,
+            "total": 4
+          },
+          "source": {
+            "passed": 4,
+            "total": 4
+          },
+          "frozenMain": {
+            "passed": 1,
+            "total": 4
+          },
+          "previousPR": {
+            "passed": 4,
+            "total": 4
+          },
+          "fixed": {
+            "passed": 4,
+            "total": 4
+          }
+        }
+      }
     },
     {
       "batch": 8,
@@ -8141,10 +8252,44 @@
       "blob": "744338148cf962ff3ab727ac1b387e0bd3cb07f2",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round40",
       "round3Id": "n38",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Repaired two UI discrepancies: an independently out-of-order label table hid July under sub_9, while an alphabetic sub_abcd label lost to the numeric row Tea in indexed results. Tested 576 independent list/name permutations, duplicate names, blank and off-end pages, filtering/sorting, edited text + row replacement, stale/aborted label generation.",
+      "round40Evidence": {
+        "head": "90c9460598ce4f41eae187eb48aa9980186437ed",
+        "priorBlob": "fd195a55ec4bd0518b2829d9ed8bb5a6d139c7b8",
+        "sourceBlob": "448b2a896de4cec1caec2b33060ed02d68b8e19d",
+        "previousPrBlob": "804b16250abe32e4267c8052c7a1398b1843d9e5",
+        "mainBlob": "fd195a55ec4bd0518b2829d9ed8bb5a6d139c7b8",
+        "testedBlob": "2647de6e2b7d9597156051b43536df46070b7924",
+        "replay": "docs/audit/repro-pr-9993-explorer-labels.mjs",
+        "replayBlob": "ef7b091a335bf66af8304993d2bbad37b5eca958",
+        "relatedTestBlob": "715d9d7a6f76fc55cd33f883c585e1bff948b4da",
+        "comparisons": {
+          "old": {
+            "passed": 0,
+            "total": 4
+          },
+          "source": {
+            "passed": 2,
+            "total": 4
+          },
+          "frozenMain": {
+            "passed": 0,
+            "total": 4
+          },
+          "previousPR": {
+            "passed": 2,
+            "total": 4
+          },
+          "fixed": {
+            "passed": 4,
+            "total": 4
+          }
+        }
+      }
     },
     {
       "batch": 4,
@@ -10455,5 +10600,14 @@
     "remaining": 300,
     "provisional": 0,
     "execution": "Caption replay 8/8 and registered related tests 29/29. App 15/15 targeted (prior PR 7/15), 114/114 related local tests. A separately tracked UX suite case predates this patch and is not counted as passing. Refreshed live batch arithmetic while preserving round31 data. Cache: actual headless Chromium six groups passed; IndexedDB supersession, WAL reloading, exact clean/dirty eviction and real Worker roundtrip. Registration gate 5024/5024. Manual pause semantics tested separately and left open. No formal CI claim."
+  },
+  "round40": {
+    "head": "90c9460598ce4f41eae187eb48aa9980186437ed",
+    "previousLedger": "50afd061e74b02c7b553515b552479f924441904",
+    "resolvedUnresolved": 6,
+    "resolvedProvisional": 0,
+    "remaining": 294,
+    "provisional": 0,
+    "execution": "Objective-C type record locally generated cases 8/8. Cache pause/resume related tests 40/40 and real Chromium IndexedDB/Worker 6/6. Browser and registered suites rerun separately; no formal CI claim. Explorer labels: standalone 11/11, focused registered UI 9/9, and existing large-list paging checks. Cache 225 overlap status is supplementary evidence, not counted again."
   }
 }

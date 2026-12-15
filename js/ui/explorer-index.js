@@ -121,6 +121,20 @@ function isAddrList(value) {
   return Array.isArray(value) || (ArrayBuffer.isView(value) && typeof value.length === 'number');
 }
 
+// #9993: rows [3,5,9,12] may have labels [3,5,12,9]. Check the unswept
+// suffix only on the first gap. A fully matched list needs no extra pass.
+async function hasOutOfOrderLabel(addrs, from, signal) {
+  let previous = toBigAddr(addrs[from]);
+  for (let i = from + 1; i < addrs.length; i++) {
+    if ((i & (YIELD_EVERY - 1)) === 0) await yieldControl(signal);
+    const current = toBigAddr(addrs[i]);
+    if (current == null) continue;
+    if (previous != null && current < previous) return true;
+    previous = current;
+  }
+  return false;
+}
+
 async function getFunctionSearchIndex(symbols, signal) {
   const gen = symbols.gen ?? 0;
   const cached = functionSearchCache.get(symbols);
@@ -141,6 +155,7 @@ async function getFunctionSearchIndex(symbols, signal) {
   let symIdx = 0;
   let previousAddr = null;
   let namesByAddr = null;
+  let checkedLabelOrder = false;
   for (let i = 0; i < n; i++) {
     if ((i & (YIELD_EVERY - 1)) === 0 && i > 0) {
       await yieldControl(signal);
@@ -150,30 +165,37 @@ async function getFunctionSearchIndex(symbols, signal) {
     if (addr == null) continue;
     const hexLower = addr.toString(16);
     let name = renameByBig ? (renameByBig.get(addr) || null) : null;
-    // #9993: a nonmonotonic function list invalidates the forward-only symbol cursor.
-    // Keep the linear sorted fast path; build an exact-address lookup only on fallback.
-    if (!namesByAddr && previousAddr != null && addr < previousAddr) {
+    // #9993: either list can invalidate a forward-only cursor. See the
+    // independent order and repeated-name fixtures in the explorer UI tests.
+    let needLookup = !namesByAddr && previousAddr != null && addr < previousAddr;
+    previousAddr = addr;
+    if (!name && !namesByAddr && !needLookup) {
+      while (symIdx < m) {
+        const symAddr = toBigAddr(addrs[symIdx]);
+        if (symAddr == null || symAddr < addr) { symIdx++; continue; }
+        if (symAddr === addr) name = symNames[symIdx] || null;
+        else if (!checkedLabelOrder && symIdx + 1 < m) {
+          checkedLabelOrder = true;
+          needLookup = await hasOutOfOrderLabel(addrs, symIdx, signal);
+          if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
+        }
+        break;
+      }
+    }
+    if (needLookup) {
       namesByAddr = new Map();
       for (let j = 0; j < m; j++) {
+        if ((j & (YIELD_EVERY - 1)) === 0 && j > 0) {
+          await yieldControl(signal);
+          if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
+        }
         const symAddr = toBigAddr(addrs[j]);
         if (symAddr != null && !namesByAddr.has(symAddr)) namesByAddr.set(symAddr, symNames[j] || null);
       }
     }
-    previousAddr = addr;
-    if (namesByAddr) {
-      if (!name) name = namesByAddr.get(addr) || null;
-    } else {
-      while (symIdx < m) {
-        const symAddr = toBigAddr(addrs[symIdx]);
-        if (symAddr == null || symAddr < addr) { symIdx++; continue; }
-        break;
-      }
-      if (!name && symIdx < m) {
-        const symAddr = toBigAddr(addrs[symIdx]);
-        if (symAddr === addr) name = symNames[symIdx] || null;
-      }
-    }
-    if (!name) name = `sub_${hexLower.toUpperCase()}`;
+    if (!name && namesByAddr) name = namesByAddr.get(addr) || null;
+    const syntheticName = !name;
+    if (syntheticName) name = `sub_${hexLower.toUpperCase()}`;
     let end = null;
     if (hasFnEnd) {
       end = toBigAddr(symbols._functionEnd(i));
@@ -193,6 +215,7 @@ async function getFunctionSearchIndex(symbols, signal) {
       addr,
       name,
       nameLower: name.toLowerCase(),
+      syntheticName,
       demangledLower,
       hexLower,
       size,
@@ -283,6 +306,17 @@ function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, ed
   }
 }
 
+// #9993: for e.g. sub_ABCD the two UI paths must agree BEFORE paging.
+// Prefer a recorded exact name, then its numeric ID, then a text match.
+// Generated labels are not recorded names and must not shadow a real one.
+function resolveAmbiguousLabel(entries, query, hexQuery) {
+  if (!/^sub_[a-f]+$/.test(query)) return entries;
+  const exact = entries.filter(e => !e.syntheticName && e.nameLower === query);
+  if (exact.length) return exact;
+  const byId = entries.find(e => e.hexLower === hexQuery);
+  return byId ? [byId] : entries.filter(e => !e.syntheticName && e.nameLower.includes(query));
+}
+
 export async function queryFunctionsFast(
   app,
   query,
@@ -343,8 +377,9 @@ export async function queryFunctionsFast(
     };
   }
 
-  const entries = await getFunctionSearchIndex(symbols, signal);
+  const indexed = await getFunctionSearchIndex(symbols, signal);
   if (signal?.aborted) throw abortError();
+  const entries = resolveAmbiguousLabel(indexed, q, hexQuery);
   let matched;
   let excludedCount = 0;
   if (!q && !normFilter && !normExclude) {
