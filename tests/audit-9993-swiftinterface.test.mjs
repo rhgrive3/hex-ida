@@ -289,3 +289,49 @@ public struct Left {
       makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ }));
   }
 });
+
+test('#9993: a same-name alias can explicitly expose a unique nested nominal without a new type ID', () => {
+  for (const scope of ['global', 'member']) {
+    for (const prefix of ['', 'Demo.']) {
+      const alias = 'public typealias Choice = ' + prefix + 'Outer.Choice';
+      const global = scope === 'global';
+      const source = `// swift-module-flags: -module-name Demo
+public struct Outer { public enum Choice { } }
+${global ? alias : ''}
+public struct Menu {
+  ${global ? '' : alias}
+  public func view(_ x: Choice, b: ${global ? 'Demo' : 'Menu'}.Choice, c: Outer.Choice) -> Choice
+}
+public func other(_ x: Demo.${global ? '' : 'Menu.'}Choice) -> ${global ? '' : 'Menu.'}Choice
+`;
+      const parsed = JSON.parse(JSON.stringify(parseSwiftInterface(source)));
+      const unit = swiftInterfaceToSdkIrUnit(parsed);
+      const choice = makeHexTypeId({ baseTilId: 0x1001, kindTag: HEX_KIND.STRUCT });
+      assert.deepEqual(unit.types.map(t => t.name), ['Demo.Outer', 'Demo.Choice', 'Demo.Menu']);
+      const [view, other] = unit.functions;
+      assert.deepEqual([...view.paramHexTypes, view.retHexType], Array(4).fill(choice));
+      assert.deepEqual([other.paramHexTypes[0], other.retHexType], [choice, choice]);
+    }
+  }
+});
+
+test('#9993: ambiguous, cyclic and undefined aliases cannot acquire another declaration by spelling', () => {
+  const unknown = makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+  for (const [aliases, spelling] of [
+    ['public typealias Choice = Other.Choice', 'Choice'],
+    ['public typealias Choice = Choice', 'Choice'],
+    ['public typealias Choice = Outer.Choice>', 'Choice'],
+    ['public typealias Choice = Outer.Choice\npublic typealias Choice = Bad.Choice', 'Choice'],
+    ['public typealias Choice = Bad.Choice\npublic typealias Choice = Outer.Choice', 'Choice'],
+    ['public struct A { public typealias Choice = B.Choice }\npublic struct B { public typealias Choice = A.Choice }', 'A.Choice'],
+    ['public class Extra { public class Choice { } }\npublic typealias Choice = Outer.Choice', 'Choice'],
+  ]) {
+    const unit = swiftInterfaceToSdkIrUnit(parseSwiftInterface(`// swift-module-flags: -module-name Demo
+public struct Outer { public enum Choice { } }
+${aliases}
+public func get(_ x: ${spelling}, y: Demo.${spelling}) -> ${spelling}
+`));
+    const [fn] = unit.functions;
+    assert.deepEqual([...fn.paramHexTypes, fn.retHexType], [unknown, unknown, unknown], aliases);
+  }
+});

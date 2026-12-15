@@ -51,8 +51,7 @@ const SWIFT_TYPE_MAP = new Map([
 // #9993: A.Child, B.Child and a top-level Child can be three distinct
 // declarations. Resolve actual paths, not independently known components.
 // Regression: audit-9993-swiftinterface.test.mjs (qualified child).
-function declaredSwiftType(text, byPath, moduleName, owner) {
-  if (text.startsWith('Swift.')) return null;
+function swiftNominalPath(text) {
   // Strip generic arguments per component: A<Int>.Child is not A.
   let path = '', depth = 0;
   for (let i = 0; i < text.length; i++) {
@@ -62,8 +61,13 @@ function declaredSwiftType(text, byPath, moduleName, owner) {
       depth--;
     } else if (!depth) path += text[i];
   }
-  if (depth) return null;
-  path = path.trim();
+  return depth ? '' : path.trim();
+}
+
+function declaredSwiftType(text, byPath, moduleName, owner) {
+  if (text.startsWith('Swift.')) return null;
+  const path = swiftNominalPath(text);
+  if (!path) return null;
   if (moduleName && path.startsWith(moduleName + '.')) {
     return byPath.get(path.slice(moduleName.length + 1));
   }
@@ -504,7 +508,8 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
       // typealias
       const taM = /^(?:(?:public|open)\s+)*typealias\s+([A-Za-z0-9_]+)(?:<[^>]*>)?\s*=\s*(.+)$/.exec(header);
       if (taM) {
-        typealiases.push({ name: taM[1], target: taM[2].trim(), enclosingType: enclosingType?.name || null });
+        typealiases.push({ name: taM[1], target: taM[2].trim(), enclosingType: enclosingType?.name || null,
+          ...(enclosingType?.declarationPath ? { enclosingPath: enclosingType.declarationPath } : {}) });
         continue;
       }
 
@@ -639,6 +644,26 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
       qualifiers: 0,
       pointeeTid: 0,
     });
+  }
+
+  // #9993: typealias Choice = Outer.Choice exposes the existing, unique
+  // nested type. Resolve only direct, explicitly qualified targets against
+  // declarations, never other aliases. A duplicate key has no safe winner.
+  // Regression: audit-9993-swiftinterface.test.mjs (same-name alias).
+  const aliases = new Map();
+  for (const a of parsed.typealiases || []) {
+    const path = ownerPaths.get(a.name);
+    if (!path?.endsWith('.' + a.name)) continue;
+    const owner = a.enclosingPath || ownerPaths.get(a.enclosingType);
+    if (a.enclosingType && !typeNameToTid.has(owner)) continue;
+    const key = owner ? owner + '.' + a.name : a.name;
+    const target = swiftNominalPath(a.target);
+    const declared = typeNameToTid.get(path);
+    const direct = target?.endsWith('.' + a.name) && declaredSwiftType(target, typeNameToTid, parsed.moduleName, owner);
+    aliases.set(key, !aliases.has(key) && direct === declared ? declared : null);
+  }
+  for (const [key, type] of aliases) {
+    if (type && !typeNameToTid.has(key)) typeNameToTid.set(key, type);
   }
 
   for (const f of parsed.functions) {

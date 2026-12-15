@@ -377,12 +377,14 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
   let currentPager = null;
   let completeness = 'complete';
   let done = listRegions.length === 0;
+  let unsupportedRegions = 0;
   // A display page can span lists. Preserve any already-consumed prefix if
   // a later list is interrupted, and carry overflow into the next page.
   let pendingRows = [];
   return {
     get hasMore() { return !done; },
     get completeness() { return completeness; },
+    get hasUnsupportedRegions() { return unsupportedRegions > 0; },
     async next(options = {}) {
       if (done) return { value: [], completeness, done: true };
       if (options.signal?.aborted) throw Object.assign(new Error('Search stopped'), { name:'AbortError' });
@@ -405,7 +407,11 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
           pendingRows = value.concat(pendingRows);
           throw error;
         });
-        if (currentPager.completeness !== 'complete') completeness = 'partial';
+        if (currentPager.completeness === 'unsupported') {
+          // An unsupported list is terminal; count it only once, even on resume.
+          unsupportedRegions++;
+          completeness = unsupportedRegions === listRegions.length ? 'unsupported' : 'partial';
+        } else if (currentPager.completeness !== 'complete') completeness = 'partial';
         for (const item of res.value || []) {
           const row = item && typeof item === 'object' ? { ...item, regionName: item.regionName || regLabel, region: item.region || reg } : item;
           (value.length < SEARCH_PAGE_LIMIT ? value : pendingRows).push(row);
@@ -515,8 +521,18 @@ export function showSearch(app) {
     ['current', pick('現在セクション', 'Current section')],
     ['all', pick('全コード・全データ領域', 'All code & data')],
   ];
+  // Rows, continuations and late callbacks belong to one scope and kind.
+  function retireResults(reason) {
+    runs.cancel(reason);
+    currentMatchCount = 0;
+    results.replaceChildren();
+    fill.style.width = '0%';
+    goBtn.textContent = t('btn.find');
+  }
   const setScope = (nextScope) => {
     const safe = scopeChips.has(nextScope) ? nextScope : 'current';
+    if (searchScope === safe) return;
+    retireResults('search-scope-changed');
     searchScope = safe;
     app.store?.set?.({ searchScope: safe });
     for (const [k, chip] of scopeChips) chip.setAttribute('aria-pressed', String(k === safe));
@@ -535,12 +551,16 @@ export function showSearch(app) {
   const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=app.store?.get?.('searchQuery') || '';
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
-  sheet.body.append(chips, scopeRow, field, bar, status, results); setKind(kind);
+  sheet.body.append(chips, scopeRow, field, bar, status, results); setKind(kind, {initial:true});
   focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50); // clock-ok: defers input focus after the search sheet opens (UI only)
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
-  function setKind(next) {
+  function setKind(next, {initial = false} = {}) {
     const safeKind = chipEls.has(next) ? next : 'unified';
+    if (!initial) {
+      if (safeKind === kind) return;
+      retireResults('search-kind-changed');
+    }
     kind = safeKind; app.store?.set?.({ searchKind: safeKind });
     for (const [key, chip] of chipEls) chip.setAttribute('aria-pressed', String(key === safeKind));
     scopeRow.hidden = safeKind === 'unified' || safeKind === 'addr';
@@ -634,12 +654,20 @@ export function showSearch(app) {
     });
   };
   const updateStatus = (items, pager) => {
-    if (pager.completeness === 'unsupported') {
+    if (!items.length && pager.completeness === 'unsupported') {
       status.textContent = pick('この領域または形式では検索に対応していません', 'Search is not supported for this region or format');
       return;
     }
     const scopeLabel = searchScope === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
-    status.textContent=!items.length?t('search.none',{region:scopeLabel}):t('search.count',{n:items.length})+(pager.completeness!=='complete'?t('search.capped',{n:items.length}):'');
+    if (pager.hasUnsupportedRegions) {
+      const matches = items.length ? t('search.count', {n:items.length}) : pick('検索できた範囲では一致なし', 'No matches in the regions searched');
+      status.textContent = matches + pick('（一部の領域は検索非対応）', '. Some regions do not support search.');
+    } else if (!items.length && pager.completeness === 'partial') {
+      status.textContent = pick('検索は未完了です。確認できた範囲では一致なし。', 'Search incomplete. No matches in the results checked.');
+    } else {
+      status.textContent = !items.length ? t('search.none', {region:scopeLabel}) : t('search.count', {n:items.length}) +
+        (pager.completeness !== 'complete' ? t('search.capped', {n:items.length}) : '');
+    }
   };
   function renderUnified(searchResult) {
     results.replaceChildren();
@@ -700,6 +728,7 @@ export function showSearch(app) {
     results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     try {
       const snapshot=await app.analysisQueries.snapshot({signal:controller.signal});
+      if (controller.signal.aborted) return;
       const pager=targetRegions.length > 1
         ? createMultiRegionSearchPager(app.analysisQueries,snapshot,targetRegions,query)
         : createSearchPager(app.analysisQueries,snapshot,query);
@@ -743,7 +772,7 @@ export function showSearch(app) {
         goalLabel: goalMatch.label,
       }));
     }
-    const more=tapRow(t('search.more'),{onTap:()=>{void page();}});
+    const more=tapRow(t('search.more'),{onTap:()=>{if(more.isConnected)void page();}});
     const setMoreLoading=(isLoading)=>{
       more.classList.toggle('disabled',isLoading);
       more.setAttribute('aria-disabled',isLoading?'true':'false');

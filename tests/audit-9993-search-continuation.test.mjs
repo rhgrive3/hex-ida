@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMultiRegionSearchPager, showSearch, unifiedSearch } from '../js/ui/panels/search.js';
-import { t } from '../js/i18n.js';
+import { lang, setLang, t } from '../js/i18n.js';
 import { closeAllSheets } from '../js/ui.js';
 
 function installFakeDom() {
@@ -225,7 +225,7 @@ test('#9993 387: signed label captions keep their sign before the prefix', () =>
     ['-0x2a', '-0x11', '+0x0', '+0x11', '']);
 });
 
-function openOrchardList(ctx, multi = false) {
+function openOrchardList(ctx, multi = false, snapshot = async () => ({})) {
   closeAllSheets();
   const {body} = installFakeDom();
   const region = {id:'orchard', name:'Orchard', size:64n};
@@ -235,10 +235,10 @@ function openOrchardList(ctx, multi = false) {
   showSearch({
     store:{get:k => state[k], set:p => Object.assign(state, p)},
     analysisQueries:{
-      snapshot:async () => ({}),
-      search:(_s, {regionId}, {offset}, {onProgress}) => new Promise((resolve, reject) => {
-        calls.push({regionId, offset, onProgress, reject, respond(names, next = null) {
-          resolve({value:names.map(text => ({text})), completeness:'complete', page:{next}});
+      snapshot,
+      search:(_s, {regionId, kind}, {offset}, {onProgress, signal}) => new Promise((resolve, reject) => {
+        calls.push({regionId, kind, offset, onProgress, signal, reject, respond(names, next = null, completeness = 'complete') {
+          resolve({value:names.map(text => ({text})), completeness, page:{next}});
         }});
       }),
     },
@@ -248,7 +248,13 @@ function openOrchardList(ctx, multi = false) {
   const more = () => body.querySelectorAll('.tappable').find(b => b.textContent === t('search.showMore', {n:150}));
   const hint = (key, n) => body.querySelectorAll('.hint').some(b => b.textContent === t(key, {n}));
   const flush = () => new Promise(resolve => setImmediate(resolve));
-  return {body, calls, go, more, hint, flush};
+  const scope = key => body.querySelectorAll('button').find(b => b.dataset.scope === key);
+  const status = () => body.querySelectorAll('.hint').map(n => n.textContent).filter(Boolean).at(-1);
+  const kind = key => {
+    const label = key === 'unified' ? (lang() === 'ja' ? 'すべて' : 'All') : t('search.kind.' + key);
+    return body.querySelectorAll('button').find(b => b.textContent === label);
+  };
+  return {body, calls, go, more, hint, scope, kind, status, flush};
 }
 
 test('#9993 387: stop reports accumulated rows, not progress hits, and a fresh run starts at zero', async ctx => {
@@ -407,4 +413,120 @@ test('#9993 387: resumed region pages remain bounded and drain the overflow once
   assert.equal(pager.hasMore, false);
   assert.deepEqual(await pager.next(), { value:[], completeness:'complete', done:true });
   assert.equal(attempts, 2);
+});
+
+for (const locale of ['ja_JP', 'en-US']) {
+  test(`#9993: scope changes retire late searches in both directions (${locale})`, async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    for (const next of ['all', 'current']) {
+      const {body, calls, go, scope, status, flush} = openOrchardList(ctx, true);
+      if (next === 'all') scope('current').click();
+      go.click(); await flush();
+      scope(next).click();
+      assert.equal(calls[0].signal.aborted, true);
+      assert.equal(go.textContent, t('btn.find'));
+      assert.equal(body.querySelector('input').value, 'orchard');
+      go.click(); await flush();
+      calls[1].respond([]); await flush();
+      if (next === 'all') { calls[2].respond([]); await flush(); }
+      const target = next === 'all' ? scope('all').textContent : 'Orchard';
+      assert.equal(status(), t('search.none', {region:target}));
+      calls[0].onProgress({done:1, all:2, hits:20});
+      calls[0].respond(['orchard stale']); await flush();
+      assert.deepEqual(calls.map(c => c.regionId), next === 'all' ? ['orchard','orchard','herbs'] : ['orchard','orchard']);
+      assert.equal(status(), t('search.none', {region:target}));
+      assert.equal(body.textContent.includes('orchard stale'), false);
+    }
+  });
+
+  test(`#9993: changing scope after Stop drops only the obsolete continuation (${locale})`, async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    const {body, calls, go, scope, more, hint, flush} = openOrchardList(ctx, true);
+    scope('current').click(); go.click(); await flush();
+    calls[0].respond(['orchard old'], 1); await flush();
+    const oldMore = more();
+    oldMore.click(); await flush(); go.click();
+    assert.ok(hint('search.stopped', 1));
+    scope('all').click();
+    assert.equal(oldMore.isConnected, false);
+    assert.equal(body.textContent.includes('orchard old'), false);
+    go.click(); await flush();
+    calls[2].respond([]); await flush();
+    calls[3].respond(['orchard new']); await flush();
+    calls[1].respond(['orchard stale']); await flush();
+    oldMore.click(); await flush();
+    scope('all').click();
+    assert.deepEqual(calls.map(c => c.offset), [0,1,0,0]);
+    assert.ok(hint('search.count', 1));
+    assert.equal(body.textContent.split('orchard new').length-1, 1);
+    assert.equal(body.textContent.includes('orchard stale'), false);
+    assert.equal(more(), undefined);
+  });
+
+  test(`#9993: unsupported lists never claim a complete empty search (${locale})`, async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    const {body, calls, go, scope, status, flush} = openOrchardList(ctx, true);
+    const none = t('search.none', {region:scope('all').textContent});
+    const unsupported = lang() === 'ja' ? /検索に対応していません/ : /Search is not supported/;
+    const mixed = lang() === 'ja' ? /一部の領域/ : /Some regions/;
+    const run = async (first, second, rows = []) => {
+      go.click(); await flush();
+      calls.at(-1).respond([], null, first); await flush();
+      calls.at(-1).respond(rows, null, second); await flush();
+      return status();
+    };
+    assert.equal(await run('complete', 'complete'), none);
+    assert.match(await run('unsupported', 'unsupported'), unsupported);
+    assert.match(await run('unsupported', 'complete'), mixed);
+    assert.match(await run('complete', 'unsupported'), mixed);
+    assert.notEqual(await run('complete', 'partial'), none);
+    const found = await run('unsupported', 'complete', ['orchard basil']);
+    assert.match(found, mixed);
+    assert.ok(found.startsWith(t('search.count', {n:1})));
+    assert.ok(body.textContent.includes('orchard basil'));
+    assert.equal(await run('complete', 'complete', ['orchard pear']), t('search.count', {n:1}));
+  });
+}
+
+for (const locale of ['ja_JP', 'en-US']) {
+  test(`#9993: switching search kind retires old progress, matches and pagination (${locale})`, async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    for (const [from, to] of [['text','asm'], ['asm','text'], ['text','unified'], ['asm','unified']]) {
+      const {body, calls, go, kind, more, status, flush} = openOrchardList(ctx);
+      assert.equal(status(), t('search.help.text', {region:'Orchard'}));
+      kind(from).click(); go.click(); await flush();
+      assert.equal(calls[0].kind, from);
+      kind(to).click();
+      const help = status();
+      assert.equal(calls[0].signal.aborted, true);
+      assert.equal(go.textContent, t('btn.find'));
+      assert.equal(body.querySelector('input').value, 'orchard');
+      calls[0].onProgress({done:1, all:3, hits:88});
+      assert.equal(status(), help);
+      if (to !== 'unified') {
+        go.click(); await flush();
+        assert.equal(calls[1].kind, to);
+        calls[1].respond(['orchard fresh']); await flush();
+      }
+      calls[0].respond(['orchard stale'], 1); await flush();
+      kind(to).click();
+      assert.equal(status(), to === 'unified' ? help : t('search.count', {n:1}));
+      assert.equal(body.textContent.includes('orchard stale'), false);
+      assert.equal(body.textContent.includes('orchard fresh'), to !== 'unified');
+      assert.equal(more(), undefined);
+    }
+  });
+}
+
+test('#9993: a late snapshot after a selection change never starts a stale search', async ctx => {
+  for (const field of ['kind', 'scope']) {
+    let finish;
+    const {calls, go, scope, kind, flush} = openOrchardList(ctx, true, () => new Promise(resolve => { finish = resolve; }));
+    go.click(); await flush();
+    if (field === 'kind') kind('asm').click();
+    else scope('current').click();
+    finish({}); await flush();
+    assert.equal(calls.length, 0, field);
+    assert.equal(go.textContent, t('btn.find'));
+  }
 });
