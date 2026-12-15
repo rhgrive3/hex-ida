@@ -1653,6 +1653,17 @@ bool reads_indirect_result(const SsaFunction& fn, const CallAbiScratch& scratch,
       fn.insts[call].op == OP_TAILCALL || scratch.sp_stores_has_overflow) return false;
   const int64_t base = sp.offset_of(x8);
   if (base < sp.offset_of(snap.sp) || base >= 0) return false;
+  // X8 can be a scratch address copied to an ordinary output argument.
+  // Compare the actual GP prefix, not every register left in the snapshot.
+  // Equal frame offsets also cover independently computed SSA addresses.
+  const auto& site = fn.insts[call];
+  if (fn.call_args && site.call_arg_off <= fn.num_call_args &&
+      site.call_arg_cnt <= fn.num_call_args - site.call_arg_off) {
+    for (uint32_t r = 0u; r < site.call_arg_cnt && r < 8u; ++r) {
+      const uint32_t arg = fn.call_args[site.call_arg_off + r];
+      if (arg == snap.gp[r] && sp.has_offset(arg) && sp.offset_of(arg) == base) return false;
+    }
+  }
   for (uint32_t i = call + 1u; i < fn.num_insts; ++i) {
     const IrInst& v = fn.insts[i];
     if (v.block != fn.insts[call].block || v.op == OP_CALL || v.op == OP_ICALL) break;

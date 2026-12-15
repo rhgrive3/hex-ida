@@ -7277,27 +7277,35 @@ static void test_checked_frame_guard() {
 // the caller reads a field of the local object. A standard GP argument
 // pointing at the same address does not use the hidden return channel.
 static void test_unprototyped_indirect_result() {
-  for (unsigned c = 0; c < 3u; ++c) {
+  for (unsigned c = 0; c < 5u; ++c) {
     uint32_t words[] = {
-        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xd503201fu,
         enc_add_x_sp(c == 1u ? 0u : 8u, 0u), enc_bl(32),
         enc_ldr_x_sp(0u, 24u), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
-    if (c == 2u) words[5] = 0xd503201fu; // no read of the object
+    if (c == 2u) words[6] = 0xd503201fu; // no read of the object
+    // An address computed through X8 and then passed normally in X0
+    // is not evidence of an additional result. Distinct bases still are.
+    if (c >= 3u) {
+      words[3] = enc_add_x_sp(8u, 0u);
+      words[4] = c == 3u ? enc_mov_x(0u, 8u) : enc_add_x_sp(0u, 8u);
+    }
+    const bool hidden = c == 0u || c == 4u;
     hex::Arena out, scratch;
     out.init_fixed(g_site_buf, sizeof(g_site_buf));
     scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
     IrV2Inputs in{};
     in.words = words;
-    in.word_count = 9u;
+    in.word_count = 10u;
     in.base_addr = kBase;
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     IrV2Result r{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
-    CHECK((std::strstr(r.text, "unresolved X8 indirect result") != nullptr) == (c == 0u));
+    CHECK((std::strstr(r.text, "unresolved X8 indirect result") != nullptr) == hidden);
     out.reset();
     scratch.reset();
     in.output_intent = IrV2OutputIntent::Recompile;
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == (c ? HEX_OK : HEX_ERR_UNSUPPORTED));
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == (hidden ? HEX_ERR_UNSUPPORTED : HEX_OK));
+    if (c == 3u) CHECK(std::strstr(r.text, "stack_frame") && std::strstr(r.text, "sub_100094("));
   }
 }
 
