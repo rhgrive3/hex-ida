@@ -1657,13 +1657,16 @@ bool reads_indirect_result(const SsaFunction& fn, CallAbiScratch& scratch,
   if (base < sp.offset_of(snap.sp) || base >= 0) return false;
   // X8 can be a scratch address copied to an ordinary output argument.
   // Compare the actual GP prefix, not every register left in the snapshot.
-  // Equal frame offsets also cover independently computed SSA addresses.
+  // Only a copy out of X8 supports that inference. Preparing X8 from
+  // an argument or recomputing its address may set up a shared result.
+  // See test_unprototyped_indirect_result.
   const auto& site = fn.insts[call];
   if (fn.call_args && site.call_arg_off <= fn.num_call_args &&
       site.call_arg_cnt <= fn.num_call_args - site.call_arg_off) {
     for (uint32_t r = 0u; r < site.call_arg_cnt && r < 8u; ++r) {
       const uint32_t arg = fn.call_args[site.call_arg_off + r];
-      if (arg == snap.gp[r] && sp.has_offset(arg) && sp.offset_of(arg) == base) return false;
+      if ((snap.gp_from_x8 & (1u << r)) && arg == snap.gp[r] &&
+          sp.has_offset(arg) && sp.offset_of(arg) == base) return false;
     }
   }
   // Bound the candidate object by the protected frame area. A restore
@@ -1983,7 +1986,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         hex::decomp::ir::IrCallSiteMaterialization rm{};
         hex::decomp::ir::materialize_call_abi(variant, s.target, proto, rm);
         // A declared indirect return does not supply the absent input
-        // prototype. Preserve its X8 dependency until it can be lowered.
+        // prototype. Report the missing binding without claiming a
+        // materialized sret argument on this unprototyped site.
         if (rm.uses_x8_sret) s.indirect_result_unknown = true;
         if (rm.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR && !rm.ret.partial &&
             !rm.uses_x8_sret && rm.ret.reg_count == 1u && (rm.ret.bits == 32u || rm.ret.bits == 64u) &&
@@ -2006,7 +2010,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // left, or a four-member HFA/HVA with only v5..v7 left.
       // Guessed arguments are emitted as a GP prefix and then an FP prefix.
       const SsaCallRegSnapshot* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
-      if (s.indirect_result_unknown && snap) s.sret_value_id = snap->gp[8];
       if (snap && !(resolved && proto.has_return && !proto.caller_inferred))
         s.indirect_result_unknown = reads_indirect_result(fn, scratch, *snap, i);
       const bool valid_args = snap &&

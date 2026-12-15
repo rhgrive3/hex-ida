@@ -3518,6 +3518,16 @@ HexStatus build_arm64_ssa(
               const uint32_t s = reg_slot_vec(static_cast<uint8_t>(v));
               pending_snap->vec[v] = (s < nslots) ? cur_val[s] : kNoVal;
             }
+            // #10016: copy propagation makes X0 -> X8 indistinguishable
+            // from X8 -> X0. Record the direction before canonicalization.
+            pending_snap->gp_from_x8 = 0u;
+            for (uint32_t r = 0u; r < 8u; ++r) {
+              const uint32_t arg = pending_snap->gp[r];
+              if (arg >= pre_insn_inst_count) continue;
+              const IrInst& v = out->insts[arg];
+              if (v.op == OP_COPY && v.width == 64u && v.src0 == pending_snap->gp[8])
+                pending_snap->gp_from_x8 |= static_cast<uint8_t>(1u << r);
+            }
             pending_snap->sp = (kSlotSP < nslots) ? cur_val[kSlotSP] : kNoVal;
           }
           switch (d.kind) {
@@ -5707,6 +5717,7 @@ HexStatus build_arm64_ssa(
           if (out->call_snaps && out->num_call_snaps < out->call_snap_cap) {
             SsaCallRegSnapshot& snap = out->call_snaps[out->num_call_snaps++];
             snap.call_inst = tid;
+            snap.gp_from_x8 = 0u;
             for (uint32_t r = 0u; r < kCallSnapGpRegs; ++r) {
               const uint32_t s = reg_slot_gp(static_cast<uint8_t>(r));
               snap.gp[r] = (s < nslots) ? cur_val[s] : kNoVal;

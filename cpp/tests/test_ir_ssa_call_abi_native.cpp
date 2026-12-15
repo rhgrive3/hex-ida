@@ -7275,9 +7275,9 @@ static void test_checked_frame_guard() {
 
 // #10016, corpus 1198. A call writes an indirect result via X8, then
 // the caller reads a field of the local object. A standard GP argument
-// pointing at the same address does not use the hidden return channel.
+// copied from X8 can instead be an ordinary output pointer.
 static void test_unprototyped_indirect_result() {
-  for (unsigned c = 0; c < 5u; ++c) {
+  for (unsigned c = 0; c < 7u; ++c) {
     uint32_t words[] = {
         enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xd503201fu,
         enc_add_x_sp(c == 1u ? 0u : 8u, 0u), enc_bl(32),
@@ -7285,11 +7285,17 @@ static void test_unprototyped_indirect_result() {
     if (c == 2u) words[6] = 0xd503201fu; // no read of the object
     // An address computed through X8 and then passed normally in X0
     // is not evidence of an additional result. Distinct bases still are.
-    if (c >= 3u) {
+    if (c == 3u || c == 4u) {
       words[3] = enc_add_x_sp(8u, 0u);
       words[4] = c == 3u ? enc_mov_x(0u, 8u) : enc_add_x_sp(0u, 8u);
     }
-    const bool hidden = c == 0u || c == 4u;
+    // A shared buffer still needs X8 when explicitly prepared as a
+    // result, either independently or via a copy from the argument.
+    if (c >= 5u) {
+      words[3] = enc_add_x_sp(0u, 0u);
+      words[4] = c == 5u ? enc_add_x_sp(8u, 0u) : enc_mov_x(8u, 0u);
+    }
+    const bool hidden = c == 0u || c >= 4u;
     hex::Arena out, scratch;
     out.init_fixed(g_site_buf, sizeof(g_site_buf));
     scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -7372,7 +7378,7 @@ static void test_guarded_object_fields() {
 // #10016: X8 can be set in a predecessor and the object read in a
 // successor. A later store cannot initialize that read.
 static void test_x8_result_memory_paths() {
-  for (unsigned c = 0u; c < 6u; ++c) {
+  for (unsigned c = 0u; c < 7u; ++c) {
     uint32_t words[] = {
         enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, enc_add_x_sp(8u, 0u),
         0xd503201fu, enc_bl(32), 0xd503201fu, enc_ldr_x_sp(0u, 24u),
@@ -7382,14 +7388,16 @@ static void test_x8_result_memory_paths() {
     if (c == 2u) words[6] = enc_str_x_sp(0u, 24u); // complete overwrite before load
     if (c == 3u) words[6] = 0x390063ffu; // partial overwrite
     if (c == 4u) words[4] = 0xb4000093u; // cbz x19, skip call and load
+    if (c == 6u) words[4] = enc_mov_x(0u, 8u); // declared result takes precedence
     ProtoEntry entry{bl_target(5u, 32), {}};
     entry.proto.has_return = true;
     entry.proto.ret = t_struct_indirect("struct Result", 32u);
     ProtoTable proto{&entry, 1u, 0u};
     Built b;
-    build(b, words, 12u, true, Arm64AbiVariant::DARWIN_ARM64, c == 5u ? &proto : nullptr);
+    build(b, words, 12u, true, Arm64AbiVariant::DARWIN_ARM64, c >= 5u ? &proto : nullptr);
     CHECK(b.table.count == 1u);
     CHECK(b.table.sites[0].indirect_result_unknown == (c != 2u));
+    CHECK(b.table.sites[0].sret_value_id == kNoVal);
   }
 }
 
