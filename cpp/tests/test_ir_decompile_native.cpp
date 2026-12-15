@@ -3665,6 +3665,8 @@ static void test_backend_oom_never_misclassified_as_structure() {
 // while strict output must assign every homogeneous field in ABI order.
 static void test_display_local_hfa_candidates() {
   const uint32_t pair[] = {0x1e6e1000u, 0x1e601001u, enc_ret()};
+  // #10016 / 4924831868. D2 can both feed D0 and be a result.
+  const uint32_t shared[] = {0x1e6e1002u, 0x1e622840u, 0x1e601001u, enc_ret()};
   const uint32_t calc[] = {0x1e600960u, 0x1e6a1800u, 0x1e6029a1u, enc_ret()};
   const uint32_t quad[] = {0x6d400400u, 0x6d410c02u, enc_ret()};
   const uint32_t gap[] = {0x1e6e1000u, 0x1e601002u, enc_ret()};
@@ -3677,6 +3679,7 @@ static void test_display_local_hfa_candidates() {
                             pair[0], pair[1], 0x1e601002u, enc_ret()};
   struct Case { const uint32_t* words; uint32_t n; const char* expression; const char* type; };
   for (Case test : {Case{pair, 3u, "__possible_hfa(1.0, 2.0)", "hex_ret_f64x2_t"},
+                    Case{shared, 4u, "__possible_hfa(", nullptr},
                     Case{calc, 4u, "in_v13 + ", "hex_ret_f64x2_t"},
                     Case{quad, 3u, "__possible_hfa(v2, v3, v6, v7)", "hex_ret_f64x4_t"},
                     Case{triple, 4u, "__possible_hfa(", "hex_ret_f32x3_t"},
@@ -3713,6 +3716,10 @@ static void test_display_local_hfa_candidates() {
     CHECK(res.validate.ok && !res.validate.ambiguous_return && res.loss_flags == 0u);
     CHECK(res.text && std::strstr(res.text, test.type) && !std::strstr(res.text, "__possible_"));
     CHECK(std::strstr(res.text, "return __hfa;"));
+    if (test.words != quad) {
+      CHECK(std::strstr(res.text, "str q3, [sp, #32]") && std::strstr(res.text, "ldr q3, [sp, #32]"));
+      CHECK((std::strstr(res.text, "ldr q2, [sp, #16]") != nullptr) == (test.words != triple));
+    }
     if (test.words == both) {
       const char* first = std::strstr(res.text, "return __hfa;");
       CHECK(first && std::strstr(first + 1u, "return __hfa;"));
@@ -3721,6 +3728,11 @@ static void test_display_local_hfa_candidates() {
     } else if (test.words == pair) {
       CHECK(std::strstr(res.text, "__hfa.f0 = 1.0;") && std::strstr(res.text, "__hfa.f1 = 2.0;"));
     } else if (test.words == calc) {
+      // #10016 / 4924831868, corpus 811. The original input to the
+      // division is D10, not the entry D1. Preserve D2 before remapping.
+      const auto* saved = std::strstr(res.text, "str q2, [sp, #16]");
+      CHECK(saved && std::strstr(saved, "fmov d1, d10") && std::strstr(saved, "fmov d2, d11"));
+      CHECK(std::strstr(saved, "fmov d3, d13"));
       CHECK(std::strstr(res.text, "v2 = in_v11 * fa1 / in_v10;"));
       CHECK(std::strstr(res.text, "__hfa.f0 = v2;") && std::strstr(res.text, "__hfa.f1 = in_v13 + v2;"));
     } else if (test.words == quad) {
@@ -4162,6 +4174,16 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     in.output_intent = IrV2OutputIntent::Recompile;
     in.callee_name = resolve_tail_target;
+    // #10016 / 4924831904. The other path also returns X0 == 0.
+    // A caller declaration can independently establish the FP result.
+    IrV2Result unresolved{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &unresolved) == HEX_ERR_UNSUPPORTED);
+    CHECK(!unresolved.validate.ok && unresolved.failed_stage == IRV2_VALIDATE);
+    out.reset();
+    scratch.reset();
+    auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(user->set_func("f", 1u, "float", 5u) == HEX_OK);
+    in.user_ctx = user.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
     CHECK(res.validate.ok && res.text != nullptr);
@@ -4327,7 +4349,7 @@ static void test_ret_only_fcvt_marks_ambiguous_display() {
           }
           IrV2Result r{};
           const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
-          if (joined && mode == IrV2OutputIntent::Recompile && hint == 0u) {
+          if (mode == IrV2OutputIntent::Recompile && hint == 0u) {
             CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
             continue;
           }

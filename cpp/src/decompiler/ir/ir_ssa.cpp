@@ -6243,7 +6243,7 @@ HexStatus build_arm64_ssa(
     };
     bool try_fp_ret = !any_x0_written;
     bool display_only_gp_load = false;
-    bool display_only_cvt_bank = false;
+    bool ambiguous_cvt_bank = false;
     if (any_x0_written) {
       auto is_scalar_fp_compute = [](IrOp op) -> bool {
         switch (op) {
@@ -8619,8 +8619,10 @@ HexStatus build_arm64_ssa(
       }
       // #10016 (4914923283): BL; FCVT is compatible with a forwarded
       // X0 on one exit and an untouched input on another. Preserve the
-      // legacy scalar estimate, but surface that ambiguity in Display.
-      display_only_cvt_bank = eff_opts.preserve_display_returns &&
+      // FP expression in Display. A sibling FP constant cannot rule out
+      // returning the call's X0, so require a declaration for executable C.
+      // #10016 / 4924831904, test_ret_only_fcvt_marks_ambiguous_display.
+      ambiguous_cvt_bank = (eff_opts.preserve_display_returns || eff_opts.check_executable_return_abi) &&
           eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
           has_gp_cvt_alternative && !conflicting_return_source && !unconsumed_hi_fp_def_reaches_ret();
       try_fp_ret = has_ret && all_x0_scratch;
@@ -9034,9 +9036,13 @@ HexStatus build_arm64_ssa(
           if (v.op == OP_PHI || v.op == OP_COPY || v.vec_arrangement == ARR_1D)
             typed_hfa = false;
         }
-        // Do not truncate D0,D1,<gap>,D3 or a mixed-width suffix.
+        // #10016 / 4924831868, test_display_local_hfa_candidates.
+        // A locally consumed D2 can also be a returned field. Only the
+        // exact incoming lane can be restored by the HFA entry wrapper.
         for (uint32_t i = pieces.count; i < 4u && typed_hfa; ++i) {
-          if (has_unused_local_hfa_hi_piece(ret_vec_hi[b * 3u + i - 1u], 0u))
+          const uint32_t id = ret_vec_hi[b * 3u + i - 1u];
+          if (id >= out->num_insts || out->insts[id].op != OP_PARAM ||
+              out->insts[id].reg_class != REG_CLASS_VEC || out->insts[id].imm != i)
             typed_hfa = false;
         }
       }
@@ -9053,7 +9059,7 @@ HexStatus build_arm64_ssa(
     }
     // Label the selected FP candidate after installing its roots. Taking
     // the generic ambiguous path earlier would remove the load or FCVT.
-    if ((display_only_gp_load || display_only_cvt_bank) && out->ret_is_fp)
+    if ((display_only_gp_load || ambiguous_cvt_bank) && out->ret_is_fp)
       out->ret_abi_ambiguous = true;
     }  // Infer a return only when the enclosing function is not explicitly void.
   }

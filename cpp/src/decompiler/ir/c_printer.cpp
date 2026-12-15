@@ -1784,7 +1784,7 @@ class CPrinter {
             }
           }
         }
-        if (body) {
+        if (body && call_decls.stack_bridges) {
           emit_c(", void *hex_entry_x8, uint64_t hex_entry_x20");
           for (uint32_t i = count; func.params && i < func.param_count; ++i) {
             emit_c(", ");
@@ -1794,7 +1794,14 @@ class CPrinter {
           }
         }
       };
-      signature(false);
+      if (func.arm64_hfa_prefix) {
+        // No shorter public prototype: only the private implementation
+        // returns a statically known prefix of the register result.
+        if (call_decls.stack_bridges) { declaration_conflict_ = true; return; }
+        emit_hfa_entry(func, emitted_name);
+        emit_c("__attribute__((used, noinline)) static ");
+      }
+      signature(func.arm64_hfa_prefix != 0u);
       if (call_decls.stack_bridges) {
         emit_c(");\n");
         emit_stack_entry(func, emitted_name);
@@ -2100,6 +2107,61 @@ class CPrinter {
       return;
     }
     emit_child_expr(rhs, expr_precedence(rhs) < 2u, depth);
+  }
+
+  // #10016 / 4924831868, test_display_local_hfa_candidates. A leaf
+  // writing D0,D1 could return an unchanged D2 or D3 as well. Keep
+  // the whole suffix live across the private C body. Its extra D8..D15
+  // inputs must come from the actual registers, never from this suffix.
+  void emit_hfa_entry(const CFuncAst& func, hex::StringView name) {
+    const uint32_t prefix = func.arm64_hfa_prefix;
+    const uint32_t saved = func.arm64_hfa_saved_fp;
+    const uint32_t extra = __builtin_popcount(saved);
+    if ((prefix != 2u && prefix != 3u) || extra > func.param_count ||
+        (func.param_count && !func.params)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    uint32_t gp = 0u, fp = 0u;
+    for (uint32_t i = 0u; i < func.param_count; ++i) {
+      const auto& t = func.params[i].type;
+      const bool scalar = !t.ptr_depth && t.kind == CTYPE_FLOAT &&
+                          (t.width_bits == 32u || t.width_bits == 64u);
+      if (i >= func.param_count - extra) {
+        if (!scalar || t.width_bits != 64u) { declaration_conflict_ = true; return; }
+      } else if (scalar) ++fp;
+      else if (is_data_ptr(t) || (is_gp_int(t) && t.width_bits <= 64u)) ++gp;
+      else { declaration_conflict_ = true; return; }
+    }
+    if (fp + extra > 8u || gp > 8u) { declaration_conflict_ = true; return; }
+    emit_c("#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+           "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+    emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(R"hfa() ":\n.cfi_startproc\n"
+        "stp x29, x30, [sp, #-48]!\n.cfi_def_cfa_offset 48\n"
+        ".cfi_offset x29, -48\n.cfi_offset x30, -40\nmov x29, sp\n"
+)hfa");
+    if (prefix == 2u) emit_c("        \"str q2, [sp, #16]\\n\"\n");
+    emit_c("        \"str q3, [sp, #32]\\n\"\n");
+    for (uint32_t r = 0u; r < 8u; ++r) {
+      if (!(saved & (1u << r))) continue;
+      emit_c("        \"fmov d");
+      emit_u64_dec(fp++);
+      emit_c(", d");
+      emit_u64_dec(r + 8u);
+      emit_c("\\n\"\n");
+    }
+    emit_c("        \"bl \" HEX_A64_SYMBOL(hex_body_");
+    emit_sv(name);
+    emit_c(") \"\\n\"\n");
+    if (prefix == 2u) emit_c("        \"ldr q2, [sp, #16]\\n\"\n");
+    emit_c(R"hfa(        "ldr q3, [sp, #32]\n"
+        "ldp x29, x30, [sp], #48\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+        "ret\n.cfi_endproc\n");
+)hfa");
   }
 
   // #10016 / 4929567996, 4929568008, test_stack_entry_context.

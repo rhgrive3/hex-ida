@@ -7583,6 +7583,9 @@ static void test_private_gp_save_area() {
     in.abi_variant = Arm64AbiVariant::AAPCS64;
     in.output_intent = IrV2OutputIntent::Recompile;
     const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    // #10016 / 4932422433. A recursive edge cannot supply the entry
+    // shim's private parameters. Reject the binding before C printing.
+    if (mode == 4u) CHECK(r.validate.unknown_arg_count > 0u);
     if (mode) {
       CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
       continue;
@@ -7820,6 +7823,25 @@ static void test_opaque_stack_chain() {
     CHECK(second && std::strstr(second, mode == 3u ? "(void (*)(void))in_x19," : mode == 2u ? "sub_100094," : "sub_1000DC,"));
     CHECK(std::strstr(second, "&in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
     CHECK(!std::strstr(r.text, "unresolved stack") && std::strstr(second, "return v10;"));
+  }
+  // #10016 / 4932422445. BLR X9 selects one of two saved target
+  // addresses. A mixed PHI with the loaded argument is not such a proof.
+  for (bool mixed : {false, true}) {
+    const uint32_t words[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(1u, 8u), enc_mov_x(0u, 2u), enc_bl(32), enc_ldr_x_sp(0u, 8u),
+        enc_mov_x(9u, 19u), enc_cbz(0u, 2), enc_mov_x(9u, mixed ? 0u : 21u),
+        enc_blr(9u), enc_ldr_x_sp(0u, 8u), enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result result{};
+    const auto st = recompile_x8_calls(words, result);
+    if (mixed) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !result.validate.ok);
+    } else {
+      CHECK(st == HEX_OK && result.validate.ok);
+      CHECK(std::strstr(result.text, "str x19, [sp, #16]") && std::strstr(result.text, "str x21, [sp, #24]"));
+      CHECK(std::strstr(result.text, " = in_x19;") && std::strstr(result.text, " = in_x21;"));
+      CHECK(std::strstr(result.text, "(void (*)(void))v"));
+    }
   }
   // #10016 / 4931948641. Only SP+8 is touched here, but the first
   // callee can write SP+16 and the second callee can consume it.

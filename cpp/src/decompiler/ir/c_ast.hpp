@@ -329,6 +329,8 @@ struct CFuncAst {
   hex::StringView arm64_x8_gp_name{};
   uint8_t arm64_x8_gp_inputs = 0u;
   uint32_t arm64_stack_padding = 0u;  // Reserved above the copied prefix, below the frame record.
+  uint8_t arm64_hfa_prefix = 0u;  // Locally defined lanes. Preserve the remaining Q registers through Q3.
+  uint8_t arm64_hfa_saved_fp = 0u;  // D8..D15 read by the private HFA body.
   uint32_t arm64_stack_saved_gp = 0u;  // Private entry registers after the two HVA groups.
   bool arm64_q_helpers = false;
   bool arm64_neon_tail_helpers = false;

@@ -623,6 +623,7 @@ struct LoweringCtx {
   SelfCallRecord* self_calls = nullptr;
   uint32_t* self_call_count = nullptr;
   uint32_t self_call_cap = 0u;
+  bool recursive_entry = false;
   bool* uses_arm64_fp_to_int = nullptr;
   bool* uses_math_header = nullptr;
   bool* uses_arm64_fp_minmax = nullptr;
@@ -4637,6 +4638,30 @@ static bool w_select_may_target_local_literal(const IrCBackendInput& input, uint
   return false;
 }
 
+// #10016 / 4932422445, test_opaque_stack_chain. BLR can select
+// different saved registers on the two incoming edges. Demand a
+// single-use tree of full-width GP values. Cycles, mixed sources
+// and extra consumers cannot establish target-only use.
+static uint32_t saved_indirect_targets(const IrCBackendInput& input, uint32_t count,
+                                       const uint32_t* uses, uint32_t root) {
+  uint32_t work[32] = {root};
+  uint32_t n = 1u, mask = 0u;
+  for (uint32_t i = 0u; i < n; ++i) {
+    const uint32_t id = follow_copies(input.insts, count, work[i]);
+    if (id >= count || uses[id] != 1u) return 0u;
+    const auto& v = input.insts[id];
+    if (v.dead || v.reg_class != REG_CLASS_GP || v.width != 64u) return 0u;
+    if (v.op == OP_CALLEE_SAVED && v.slot >= kSlotX0 + 19u && v.slot <= kSlotX0 + 28u) {
+      mask |= 1u << (v.slot - kSlotX0);
+      continue;
+    }
+    if (v.op != OP_PHI || !input.phi_args || !v.phi_cnt || v.phi_cnt > 32u - n ||
+        v.phi_off > input.phi_arg_count || v.phi_cnt > input.phi_arg_count - v.phi_off) return 0u;
+    for (uint32_t k = 0u; k < v.phi_cnt; ++k) work[n++] = input.phi_args[v.phi_off + k].val;
+  }
+  return mask;
+}
+
 // #10016 / 4933060031, test_sparse_stack_window. A branch can skip
 // the sole transfer entirely. Only a path back to that call can read
 // earlier callee writes outside the caller's accessed prefix.
@@ -5564,11 +5589,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         // #10016, test_opaque_stack_chain. An entry X19 used only
         // as BLR's target cannot also supply a spill slot. The entry
         // shim already passes saved GP registers outside the public ABI.
-        if (site.call_inst_id < inst_count && input.insts[site.call_inst_id].op == OP_ICALL) {
-          const auto id = follow_copies(input.insts, inst_count, input.insts[site.call_inst_id].src0);
-          if (id < inst_count && use_counts[id] == 1u && input.insts[id].op == OP_CALLEE_SAVED &&
-              input.insts[id].slot >= kSlotX0 + 19u && input.insts[id].slot <= kSlotX0 + 28u)
-            indirect_targets |= 1u << (input.insts[id].slot - kSlotX0);
+        if (site.call_inst_id < inst_count) {
+          const auto& call = input.insts[site.call_inst_id];
+          if (call.op == OP_ICALL || (call.op == OP_TAILCALL && call.subop == 1u))
+            indirect_targets |= saved_indirect_targets(input, inst_count, use_counts, call.src0);
         }
         if (site.call_inst_id >= inst_count || input.insts[site.call_inst_id].block != input.entry_block)
           entry_transfers_only = false;
@@ -7678,10 +7702,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   uint32_t self_arity = kNoVal;
   uint8_t self_fp_widths[8] = {};
   uint32_t self_call_cap = 0u;
+  bool recursive_entry = false;
   for (uint32_t i = 0u; i < inst_count; ++i) {
     if (!input.insts[i].dead &&
         (input.insts[i].op == OP_CALL || (input.insts[i].op == OP_TAILCALL && input.insts[i].subop == 0u))) {
       ++self_call_cap;
+      recursive_entry |= input.code_end > input.code_begin && input.insts[i].imm == input.code_begin;
     }
   }
   LoweringCtx::SelfCallRecord* self_calls =
@@ -7732,7 +7758,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // A checked guard can require a mirror without any unresolved
     // argument store. Pass the real saved GP values privately in that
     // case and for proven complete saves. Keep mixed stores unresolved.
-    if (ins.slot < kSlotX0 + 19u || ins.slot > kSlotX0 + 28u ||
+    // #10016 / 4932422433, test_private_gp_save_area. Recursive C
+    // calls append saved inputs. The public stack entry instead reads
+    // physical registers. Reject the incompatible binding before printing.
+    if (recursive_entry || ins.slot < kSlotX0 + 19u || ins.slot > kSlotX0 + 28u ||
         (stack_arg_candidates && !((indirect_targets | mirrored_gp) & (1u << (ins.slot - kSlotX0)))))
       lctx.private_stack_bytes = 0u;
     if (reg_slot_is_vec(ins.slot)) continue;
@@ -9448,6 +9477,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if (lctx.private_stack_bytes && !self_call_count) {
     for (uint32_t r = 19u; r <= 28u; ++r)
       if (callee_in_used[kSlotX0 + r]) func_ast.arm64_stack_saved_gp |= 1u << r;
+  }
+  if (input.hfa_count && input.hfa_count < 4u) {
+    func_ast.arm64_hfa_prefix = input.hfa_count;
+    for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
+      if (!callee_in_used[sl]) continue;
+      if (sl < kSlotV0 + 8u || sl > kSlotV0 + 15u) ++res.unhandled_op_count;
+      else func_ast.arm64_hfa_saved_fp |= 1u << (sl - kSlotV0 - 8u);
+    }
   }
   func_ast.arm64_q_helpers = q_helpers;
   func_ast.arm64_math_header = uses_math_header;
