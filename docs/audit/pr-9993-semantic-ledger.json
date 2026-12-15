@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 150,
+    "unresolved": 149,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -107,6 +107,7 @@
     "bounded_execution_repaired_round52": 1,
     "bounded_execution_retained_round51": 1,
     "contract_reconciled_round73": 1,
+    "contract_reconciled_round86": 1,
     "bounded_execution_retained_round5": 4,
     "bounded_execution_retained_round36": 1,
     "bounded_execution_retained_round37": 3,
@@ -6789,8 +6790,36 @@
       "path": "js/managed/adapter.js",
       "blob": "c983412bedf7a130e50df7e65e55306787049e66",
       "priorStatus": "review",
-      "unresolvedEdits": 2,
-      "status": "unresolved"
+      "unresolvedEdits": 0,
+      "status": "contract_reconciled_round86",
+      "note": "Both B4 ordinary adapter obligations retained: metadata width reflects declared/imported memory descriptors, and absent, primitive, or array metadata is rejected. Exact TypeError text and precedence under simultaneous invalid frontend/image inputs differ; the supported internal caller supplies a selected frontend and only depends on category, not message text.",
+      "round86Evidence": {
+        "parentHead": "77b956e3470e1776302b8325506805079ef48ff4",
+        "baseBlob": "d76d7f22145a542f238968c6af0d16ffef22fe14",
+        "originalB4Blob": "7bba0334fe831384075754329acf7b2742e58325",
+        "testedBlob": "c983412bedf7a130e50df7e65e55306787049e66",
+        "fixtureDependencyBlobPrefix": "90d99aab",
+        "registeredReplay": "tests/deep-audit-r2-track-07.test.mjs",
+        "registeredReplayBlob": "c81213ad742954911e429e436461bec4ec27e818",
+        "root": "Exact two ordinary descriptor tests PASS; historical base failed both, B4 and current passed both.",
+        "author": {
+          "ordinaryDescriptorCasesPerVersion": 108,
+          "originalMislabels": 78,
+          "otherFrontendControls": 4
+        },
+        "independent": {
+          "ordinaryDescriptorCases": 1152,
+          "baseMislabelsCorrected": 198,
+          "otherLabelsUnchanged": 954,
+          "invalidArgumentCategoryCases": 30
+        },
+        "diagnostics": {
+          "original": "managed-adapter-invalid-image",
+          "current": "managed-adapter-image-invalid",
+          "simultaneouslyInvalid": "Frontend validation has precedence in current implementation."
+        },
+        "scope": "Constructed display metadata objects only. No module bytes, loader or parser behavior claimed."
+      }
     },
     {
       "batch": 6,
@@ -12810,5 +12839,14 @@
     "unresolvedBefore": 168,
     "unresolvedAfter": 167,
     "method": "Exact B8 hunk comparison, ordinary synthetic scalar steps checked against independent math and the exact value evaluator."
+  },
+  "round86": {
+    "parentHead": "77b956e3470e1776302b8325506805079ef48ff4",
+    "closedRowIndexes": [
+      349
+    ],
+    "unresolvedBefore": 167,
+    "unresolvedAfter": 166,
+    "method": "Exact B4 reader metadata comparison; diagnostic text drift left unchanged and documented."
   }
 }
