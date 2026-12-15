@@ -17,12 +17,13 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 205,
+    "unresolved": 204,
     "static_intent_retained": 20,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
     "bounded_execution_repaired_round57": 1,
+    "contract_reconciled_round60": 1,
     "bounded_execution_repaired_round59": 2,
     "contract_reconciled_round57": 2,
     "contract_reconciled_round58": 2,
@@ -157,10 +158,10 @@
       "selected": 33,
       "static": 7,
       "fixed": 13,
-      "retained": 18,
+      "retained": 19,
       "provisional": 0,
       "reviewedOpen": 14,
-      "notSelectedOpen": 34
+      "notSelectedOpen": 33
     },
     "8": {
       "total": 174,
@@ -562,7 +563,17 @@
       "blob": "74b19eb93645a79f80f7f05abade0d0007a275f4",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round60",
+      "round60Evidence": {
+        "scope": "A36: distinguish ordinary code spacing from characters inside text in the native display pass",
+        "baseBlob": "15b859bb4cd1267294e4530ce6d7b3a26caa8686",
+        "originalBlob": "25ba853581dd2d3441c5ef5df1739849d8af0004",
+        "mainBlob": "c187658669bc6d457f59a3f02e0698b0bec478cb",
+        "testedBlob": "40725181097d95347452355fc8739640b8eb144e",
+        "replay": "docs/audit/repro-pr-9993-a36.cpp",
+        "replayBlob": "960c5921a8298e3204ce7f5b4f8ae52b18c50de6",
+        "matrix": "All 76 code-spacing cases preserve the original intent; all 95 quoted/comment cases now correctly preserve input text. 20 normal and 6 division-format controls retained. PRE+POST entry verified 411/411 and direct replay 197/197. No capacity/resource or runtime change."
+      }
     },
     {
       "batch": 8,
@@ -11581,5 +11592,14 @@
     "remaining": 237,
     "provisional": 0,
     "execution": "A37 and A38 separately verify the original ordinary-display changes and correct quoting, nesting and compound-assignment text using the independent revised candidate."
+  },
+  "round60": {
+    "head": "6f67611c36e1b89f6cf8e14b67542ae682cdb2dc",
+    "previousLedger": "368f2f47f83ef5547c330f85d833a848575b7798",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 236,
+    "provisional": 0,
+    "execution": "A36 verifies native spacing and text preservation under the current display contract. Quoted-text JS repairs are separate and do not close additional rows."
   }
 }

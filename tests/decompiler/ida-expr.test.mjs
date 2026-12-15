@@ -118,6 +118,81 @@ test('JS display separates comma declarations with Unicode whitespace but keeps 
   }
 }));
 
+// #9993: literal table indexes start over on every source line.
+const checkMergedLabels = (check) => checkTextJS(async () => {
+  const { idaStyleText } = await import('../../js/decompiler/ida-style.js');
+  const render = (rows, ret = 'int') => {
+    const text = [ret + ' f(int name)', '{', ...rows.map((row) => '    ' + row), '}'].join('\n');
+    const out = idaStyleText(text);
+    assert.equal(out.applied, true);
+    return out.code.split('\n').slice(2, -1).map((row) => row.trim());
+  };
+  check(render);
+});
+
+test('JS merged text keeps all three quoted fields in a conditional', () => checkMergedLabels((render) => {
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const yes = '"東京' + ws + '駅"', no = '"大阪' + ws + '駅"';
+    const rows = ['if (match("京都",name))', '    return ' + yes + ';', 'return ' + no + ';'];
+    assert.deepEqual(render(rows, 'const char *'), ['return match("京都", name) ? ' + yes + ' : ' + no + ';']);
+  }
+  assert.deepEqual(render(["if (name) return 'A';", "return 'B';"]), ["return name ? 'A' : 'B';"]);
+}));
+
+test('JS merged text carries a quoted value to empty and occupied rows', () => checkMergedLabels((render) => {
+  const prefix = ['const char * temp;', 'temp = "東京";'];
+  assert.deepEqual(render([...prefix, 'return label(temp);']), ['return label("東京");']);
+  assert.deepEqual(render([...prefix, 'return pair(temp,"大阪",temp);']), ['return pair("東京", "大阪", "東京");']);
+  const two = ['const char * temp;', 'temp = choose("東", "西");', 'return label("駅",temp);'];
+  assert.deepEqual(render(two), ['return label("駅", choose("東", "西"));']);
+}));
+
+test('JS merged text keeps the literal owner in conditions, loops and indexes', () => checkMergedLabels((render) => {
+  const decl = 'const char * temp;', assign = 'temp = "東";';
+  const guard = [decl, assign, 'if (check(temp,"西")) {', '    return 1;', '}', 'return 0;'];
+  assert.deepEqual(render(guard), ['return check("東", "西") ? 1 : 0;']);
+  const loop = [decl, 'do {', '    report(name);', '    ' + assign, '} while (match(temp,"西"));', 'return name;'];
+  assert.ok(render(loop).includes('while ( match("東", "西") );'));
+  const indexed = ['unsigned long long temp;', "temp = 'Z';", "items[temp] = 'A';", 'return name;'];
+  assert.deepEqual(render(indexed), ["items['Z'] = 'A';", 'return name;']);
+}));
+
+test('JS merged text rebases literals during the typed follow-up pass', () => checkMergedLabels((render) => {
+  const prefix = ['int temp;', 'temp = strcmp("東京", "大阪");'];
+  assert.deepEqual(render([...prefix, 'return label("京都",temp);']), ['return label("京都", strcmp("東京", "大阪"));']);
+  const guard = [...prefix, "if (temp == 'A') {", '    return 1;', '}', 'return 0;'];
+  assert.deepEqual(render(guard), ['return strcmp("東京", "大阪") == \'A\' ? 1 : 0;']);
+  const indexed = ['int temp;', "temp = name == 'Z';", "items[temp] = 'A';", 'return name;'];
+  assert.deepEqual(render(indexed), ["items[(name == 'Z')] = 'A';", 'return name;']);
+}));
+
+test('JS merged text distinguishes original names from local literal indexes', () => checkMergedLabels((render) => {
+  const prefix = ['const char * temp;', 'temp = "東京";'];
+  assert.deepEqual(render([...prefix, 'return pair(__hexlit0__,__hexlit00__,temp);']),
+    ['return pair(__hexlit0__, __hexlit00__, "東京");']);
+  assert.deepEqual(render(['const char * temp;', 'temp = __hexlit0__;', 'return pair(temp,"大阪");']),
+    ['return pair(__hexlit0__, "大阪");']);
+  const first = 'case 0: return pair(__hexlit00__, "東京");';
+  const last = 'default: return pair("東京", "東京");';
+  const out = render(['switch (name) {', '    ' + first, '    ' + last, '}']);
+  assert.ok(out.includes(first) && out.includes(last));
+}));
+
+test('JS merged text treats only unquoted LS and PS as inter-token spaces', () => checkMergedLabels((render) => {
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const a = '"東' + ws + '京"', b = '"大' + ws + '阪"';
+    const rows = ['const char * temp;', 'temp = ' + a + ';'];
+    const pair = 'pair(temp,' + ws + b + ')';
+    assert.deepEqual(render([...rows, 'return ' + pair + ';']), ['return pair(' + a + ', ' + b + ');']);
+    const guard = [...rows, 'if (' + pair + ') {', '    return 1;', '}', 'return 0;'];
+    assert.deepEqual(render(guard), ['return pair(' + a + ', ' + b + ') ? 1 : 0;']);
+    assert.deepEqual(render(['return' + ws + 'name;']), ['return name;']);
+    const tail = ' /* 京' + ws + '都 */ // 上' + ws + '野';
+    assert.deepEqual(render(['return label(' + a + ', name + 2);' + tail]),
+      ['return label(' + a + ', name + 2);' + tail]);
+  }
+}));
+
 /* ── Rewrites that MUST happen ────────────────────────────────────────────── */
 
 test('removes redundant casts on same-type values, double casts, and outer parens', () => {

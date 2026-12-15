@@ -224,11 +224,36 @@ function mask(text) {
   return { code: code.trim(), lits, cmt };
 }
 
+// #9993: __hexlitN__ is local to one row. Only mask()'s unpadded
+// indexes denote literals, not a name like __hexlit00__.
+const ROW_LITERAL_RE = /__hexlit(0|[1-9]\d*)__/g;
+
+// Move just the referenced literals and rebase their indexes. Merely
+// appending the tables can turn "東京" : "大阪" into "東京" : "東京".
+function importLiteralText(dst, src, text) {
+  if (!text.includes('__hexlit')) return text;
+  const lits = [...(dst.lits ?? [])];
+  const moved = new Map();
+  const reserved = new Set(dst.code.match(ROW_LITERAL_RE));
+  const next = text.replace(ROW_LITERAL_RE, (token, n) => {
+    if (moved.has(token)) return moved.get(token);
+    // Leave a same-spelled user identifier in the destination intact.
+    while (reserved.has(`__hexlit${lits.length}__`)) lits.push(`__hexlit${lits.length}__`);
+    const key = `__hexlit${lits.length}__`;
+    lits.push(src.lits?.[Number(n)] ?? token);
+    moved.set(token, key);
+    return key;
+  });
+  dst.lits = lits;
+  return next;
+}
+
+
 function unmask(code, lits) {
   if (!Array.isArray(lits) || lits.length === 0 || !code.includes('__hexlit')) return code;
   const wu = lits.some((l) => typeof l === 'string' && l.includes('__hexlit')) ? null : unmaskWasm(code, lits);
   if (wu !== null) return wu;
-  return code.replace(/__hexlit(\d+)__/g, (m, n) => {
+  return code.replace(ROW_LITERAL_RE, (m, n) => {
     const idx = Number(n);
     return idx < lits.length ? lits[idx] : m;
   });
@@ -2969,9 +2994,12 @@ function foldIfReturnReturn(recs) {
           const afterElseOrCase = prev && (/^(?:else\b|case\b|default\s*:)/.test(prev.code) || BRACELESS_HEAD_RE.test(prev.code));
           if (!afterElseOrCase && !c.includes('?') && !a.includes('?') && !b.includes('?')
             && isPureExpr(a) && isPureExpr(b) && !/\*\s*\(|\[|->/.test(a) && !/\*\s*\(|\[|->/.test(b)) {
-            const combined = `return ${c} ? ${a} : ${b};`;
+            const merged = { ...r };
+            const yes = importLiteralText(merged, r1, a);
+            const no = importLiteralText(merged, r2, b);
+            const combined = `return ${c} ? ${yes} : ${no};`;
             if (combined.length <= 72) {
-              out.push({ ...r, code: combined, lits: [...r.lits, ...r1.lits, ...r2.lits] });
+              out.push({ ...merged, code: combined });
               i += 2;
               continue;
             }
@@ -4117,7 +4145,15 @@ function idaStyleCore(lines, options) {
   };
   const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
   const indentUnit = usesObjects ? 4 : detectIndentUnit(lines);
-  let recs = lines.map((l) => recFromLine(l, indentUnit));
+  let recs = lines.map((l) => {
+    const rec = recFromLine(l, indentUnit);
+    // Like the expression tokenizer, treat LS and PS between tokens as
+    // spaces. Do this only in JS display, after masking strings and comments.
+    if (options.reexecutable !== true && /[\u2028\u2029]/.test(rec.code)) {
+      rec.code = rec.code.replace(/[\u2028\u2029]/g, ' ');
+    }
+    return rec;
+  });
   const sigIdx = findSignature(recs);
   if (sigIdx < 0) return null;
   // Normalize K&R-style `type fn(args) {` into separate signature + `{` records
@@ -4748,6 +4784,31 @@ function idaStyleCore(lines, options) {
     return true;
   };
 
+  // Later display folds must not erase a known integer assignment conversion.
+  // For example, uint8_t v = (uint16_t)256; return v + 1; is not 256 + 1.
+  const castInteger = (t, v) => t.s ? BigInt.asIntN(t.w, v) : BigInt.asUintN(t.w, v);
+  const losesLiteralConversion = (type, rhs) => {
+    if (reexecutable || !type || type === 'char' || !/^[0-9(-]/.test(rhs)) return false;
+    const dst = intInfo(type);
+    if (!dst || dst.w >= 64) return false;
+
+    // Only a single known integer cast, never an inferred alias or expression.
+    const cm = /^\(\s*([A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*)\s*\)\s*/.exec(rhs);
+    const src = cm ? intInfo(cm[1]) : null;
+    if (cm && (!src || src.w > 64 || cm[1] === 'char')) return false;
+    if (cm) rhs = rhs.slice(cm[0].length);
+    if (rhs.startsWith('(') && rhs.endsWith(')')) rhs = rhs.slice(1, -1).trim();
+    const m = /^(-?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)([uU]?)[lL]{0,2}$/.exec(rhs);
+    // Unsigned negation and large negated non-decimal constants depend on
+    // the literal's own type. Do not guess using the destination's width.
+    if (!m || (m[1] && m[3])) return false;
+    const n = BigInt(/^0[0-7]/.test(m[2]) ? '0o' + m[2] : m[2]);
+    if (m[1] && m[2].startsWith('0') && n > 0x7fffffffn) return false;
+    const value = m[1] ? -n : n;
+    const rhsValue = src ? castInteger(src, value) : value;
+    return castInteger(dst, rhsValue) !== rhsValue;
+  };
+
   // `v = &global_1A2F; f(v, 1); f(v, 2); v = ...;`: a constant reaches every read
   // until the next write in the same straight-line run.
   const CONST_RHS_RE = new RegExp(String.raw`^(?:\((?:${INT_TYPE_ALT})\)\s*)?-?(?:0[xX][0-9A-Fa-f]+|\d+)(?:[uU]?[lL]{0,2})$|^(?:\((?:${INT_TYPE_ALT})\)\s*)?&\s*global_[0-9A-Fa-f]+$`);
@@ -4762,6 +4823,7 @@ function idaStyleCore(lines, options) {
       const a = parseAssign(r.code);
       if (!a || !isLocal(a.lhs) || !CONST_RHS_RE.test(a.rhs) || addrTaken(a.lhs)) continue;
       const v = a.lhs;
+      if (losesLiteralConversion(types.get(v), a.rhs)) continue;
       const map = new Map([[v, paren(a.rhs)]]);
       let replaced = false;
       let overwritten = false;
@@ -5032,7 +5094,7 @@ function idaStyleCore(lines, options) {
         if (!blockLeavesDead(rs, j, end, v, 0, new Set())) continue;
         const after = rs[end - 1];
         if (!scanDead(rs, end, use.indent, v, 0, new Set()) && !(after && deadAfter(rs, end - 1, v, r))) continue;
-        const repl = atom ? a.rhs : paren(a.rhs);
+        const repl = importLiteralText(use, r, atom ? a.rhs : paren(a.rhs));
         setRecCode(use, use.code.replace(/^(if|switch)\s*\((.*)\)\s*\{$/, (all, kw, c) => `${kw} (${replaceIdents(c, new Map([[v, repl]]))}) {`));
         markRecRemoved(r);
         changed = true;
@@ -5047,7 +5109,7 @@ function idaStyleCore(lines, options) {
         if (!pure || (cnt !== 1 && !(atom && cnt > 1)) || (!atom && a.rhs.length > 80)) continue;
         if (readsMemory(a.rhs) && !isPureExpr(cond)) continue;
         if (occurrences(v, r) !== cnt + (decls.has(v) && !decls.get(v).removed ? 1 : 0)) continue;
-        const repl = atom ? a.rhs : paren(a.rhs);
+        const repl = importLiteralText(use, r, atom ? a.rhs : paren(a.rhs));
         setRecCode(use, `} while (${replaceIdents(cond, new Map([[v, repl]]))});`);
         markRecRemoved(r);
         changed = true;
@@ -5064,7 +5126,7 @@ function idaStyleCore(lines, options) {
         if (!pure || (total > 1 && !atom) || (!atom && a.rhs.length > 90)) continue;
         if (!deadAfter(rs, j, v, r)) continue;
         if (readsMemory(a.rhs) && (!isPureExpr(ustore[1]) || !isPureExpr(ustore[2]))) continue;
-        const repl = atom ? a.rhs : paren(a.rhs);
+        const repl = importLiteralText(use, r, atom ? a.rhs : paren(a.rhs));
         const map = new Map([[v, repl]]);
         const newLhs = replaceIdents(ustore[1].trim(), map);
         const newRhs = ustoreRhsCnt > 0 ? replaceIdents(ustore[2].trim(), map) : ustore[2].trim();
@@ -5125,7 +5187,8 @@ function idaStyleCore(lines, options) {
           if (!callIntoCallOk) continue;
         }
       }
-      const replaced = replaceIdents(target, new Map([[v, paren(a.rhs)]]));
+      const repl = importLiteralText(use, r, paren(a.rhs));
+      const replaced = replaceIdents(target, new Map([[v, repl]]));
       if (ua) setRecCode(use, `${ua.lhs} = ${replaced};`);
       else if (ucomp) setRecCode(use, `${ucomp[1]} ${ucomp[2]} ${replaced};`);
       else if (ustore) setRecCode(use, `${ustore[1]} = ${replaced};`);
@@ -5363,7 +5426,7 @@ function idaStyleCore(lines, options) {
           const a = parseAssign(rec.code);
           if (!a || !isLocal(a.lhs) || !LITERAL_RE.test(a.rhs)) continue;
           const name = a.lhs;
-          if (addrTaken(name)) continue;
+          if (addrTaken(name) || losesLiteralConversion(types.get(name), a.rhs)) continue;
           let usedBefore = false;
           for (let k = 0; k < pi; k++) {
             if (!ss[k].removed && countIdent(ss[k].code, name) > 0) { usedBefore = true; break; }
@@ -6183,6 +6246,33 @@ function idaStyleCore(lines, options) {
         }
         return null;
       };
+      // Collapsing `v = x; return v;` can erase v's conversion. Check the
+      // original spellings as well: display aliases can hide uncertain types.
+      const needsIntegerReturnAssignment = (r, a) => {
+        const name = s => {
+          // Match one name, possibly grouped and preceded by one integer cast.
+          const text = s.replace(/\s+/g, ' ').replace(/ ?([()]) ?/g, '$1');
+          const m = /^(\(*)(?:\(([\w ]+)\)(\(*))?([A-Za-z_]\w*)(\)*)$/.exec(text);
+          if (!m || m[1].length + (m[3] || '').length !== m[5].length) return null;
+          return { cast: m[2], id: m[4] };
+        };
+        const rhs = name(a.rhs);
+        if (!rhs) return false;
+        const src = parseAssign(mask(lineText(r.src)).code);
+        const original = src && (rename.get(src.lhs) ?? src.lhs) === a.lhs && name(src.rhs);
+        if (!original || (rename.get(original.id) ?? original.id) !== rhs.id) return false;
+        const fixed = t => /^(?:u?int(?:8|16|32|64)(?:_t)?|(?:unsigned )?(?:int|__int(?:8|16|32|64)))$/.test(t);
+        if (!fixed(types.get(original.id)) || !fixed(types.get(src.lhs)) || !fixed(sig.ret) ||
+            (original.cast && !fixed(original.cast))) return false;
+        const from = intInfo(postTypes.get(rhs.id));
+        const cast = rhs.cast ? intInfo(rhs.cast) : from;
+        const dst = intInfo(postTypes.get(a.lhs));
+        const ret = intInfo(postSig?.ret);
+        if (!from || !cast || !dst || !ret || ret.w <= dst.w) return false;
+        const fits = (x, y) => x.w === y.w ? x.s === y.s : x.w < y.w && (!x.s || y.s);
+        // Widening with the same values adds no range at the next assignment.
+        return !fits(fits(from, cast) ? from : cast, dst);
+      };
       const postSubTypeSafe = (v, rhs) => {
         const vt = postTypes.get(v);
         if (!vt) return false;
@@ -6245,7 +6335,7 @@ function idaStyleCore(lines, options) {
             touched = true;
             continue;
           }
-          const typeSafe = postSubTypeSafe(v, a.rhs);
+          const typeSafe = postSubTypeSafe(v, a.rhs) && !losesLiteralConversion(postTypes.get(v), a.rhs);
           const atom = isAtom(a.rhs);
           const immediateNext = i + 1 < cur.length && !cur[i + 1].removed && cur[i + 1].indent === r.indent && splitTop(a.rhs, ',').length === 1;
           const immediateCopyOrRet = immediateNext && (
@@ -6317,13 +6407,12 @@ function idaStyleCore(lines, options) {
                     }
                   }
                   if (deadAfterIf) {
-                    const repl = atom ? a.rhs : paren(a.rhs);
+                    const repl = importLiteralText(use, r, atom ? a.rhs : paren(a.rhs));
                     for (const id of identsOf(a.rhs)) {
                       if (cnt > 1) mentionCounts.set(id, (mentionCounts.get(id) ?? 0) + cnt - 1);
                       if ((lastMentionIdx.get(id) ?? -1) < j) lastMentionIdx.set(id, j);
                     }
                     use.code = use.code.replace(/^(if|switch)\s*\((.*)\)\s*\{$/, (all, kw, c) => `${kw} (${replaceIdents(c, new Map([[v, repl]]))}) {`);
-                    if (r.lits.length) use.lits = [...use.lits, ...r.lits];
                     r.removed = true;
                     touched = true;
                     continue;
@@ -6341,14 +6430,13 @@ function idaStyleCore(lines, options) {
                   if (typeSafe && pure && (total === 1 || atom) && (atom || a.rhs.length <= 90)
                     && postDeadAfter(cur, j, v, r)
                     && (!readsMemory(a.rhs) || (isPureExpr(ustore[1]) && isPureExpr(ustore[2])))) {
-                    const repl = atom ? a.rhs : paren(a.rhs);
+                    const repl = importLiteralText(use, r, atom ? a.rhs : paren(a.rhs));
                     const map = new Map([[v, repl]]);
                     for (const id of identsOf(a.rhs)) {
                       if (total > 1) mentionCounts.set(id, (mentionCounts.get(id) ?? 0) + total - 1);
                       if ((lastMentionIdx.get(id) ?? -1) < j) lastMentionIdx.set(id, j);
                     }
                     use.code = `${replaceIdents(ustore[1].trim(), map)} = ${ustoreRhsCnt > 0 ? replaceIdents(ustore[2].trim(), map) : ustore[2].trim()};`;
-                    if (r.lits.length) use.lits = [...use.lits, ...r.lits];
                     r.removed = true;
                     touched = true;
                     continue;
@@ -6421,7 +6509,7 @@ function idaStyleCore(lines, options) {
                       if (dstT && rhsT && vi && di && vi.w >= di.w && sameType(dstT, rhsT)) storeSameType = true;
                     }
                     if ((typeSafe || pureCopySameType || widthPreservingCopy || retSameType || storeSameType) && n > 0 && (n === 1 || atom) && lenOk && deadOk && memOk && callOk) {
-                      const repl = (atom || target.trim() === v) ? a.rhs : paren(a.rhs);
+                      const repl = importLiteralText(use, r, (atom || target.trim() === v) ? a.rhs : paren(a.rhs));
                       for (const id of identsOf(a.rhs)) {
                         if (n > 1) mentionCounts.set(id, (mentionCounts.get(id) ?? 0) + n - 1);
                         if ((lastMentionIdx.get(id) ?? -1) < j) lastMentionIdx.set(id, j);
@@ -6432,7 +6520,6 @@ function idaStyleCore(lines, options) {
                       else if (ustore) use.code = `${ustore[1].trim()} = ${replaced};`;
                       else if (/^return\b/.test(use.code)) use.code = `return ${replaced};`;
                       else use.code = `${replaced};`;
-                      if (r.lits.length) use.lits = [...use.lits, ...r.lits];
                       r.removed = true;
                       touched = true;
                       continue;
@@ -6451,6 +6538,9 @@ function idaStyleCore(lines, options) {
         if (i + 1 < cur.length && !cur[i + 1].removed && cur[i + 1].indent === r.indent && !(i > 0 && BRACELESS_HEAD_RE.test(cur[i - 1].code))) {
           const a = parseAssign(r.code);
           if (a && cur[i + 1].code === `return ${a.lhs};` && (postDecls.has(a.lhs) || postSig?.params.has(a.lhs)) && splitTop(a.rhs, ',').length === 1) {
+            const type = postTypes.get(a.lhs);
+            if (losesLiteralConversion(type, a.rhs) && !sameType(type, postSig?.ret)) continue;
+            if (needsIntegerReturnAssignment(r, a)) continue;
             cur[i + 1].code = `return ${a.rhs};`;
             if (r.lits.length) cur[i + 1].lits = [...cur[i + 1].lits, ...r.lits];
             r.removed = true;

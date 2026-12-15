@@ -67,6 +67,99 @@ test('IDA style keeps line metadata and the decompiler line kind for provenance'
   assert.equal(ret._origIdx, 13);
 });
 
+test('B248 display keeps the assignment width for out-of-range integer literals', () => {
+  const render = (type, literal, use) => idaStyleText([
+    'int64_t row(uint32_t a1)', '{', '    ' + type + ' v1;',
+    '    v1 = ' + literal + ';', '    return ' + use + ';', '}',
+  ].join('\n'), { _engine: 'js', ptrArrayPass: false }).code;
+  for (const [type, name, outside, inside] of [
+    ['uint8_t', 'unsigned __int8', ['256', '-1', '0x100', '0400'], ['0', '255', '0377']],
+    ['int8_t', '__int8', ['-0x81', '128'], ['-0x80', '127']],
+    ['uint16_t', 'unsigned __int16', ['-1', '65536'], ['0', '65535']],
+    ['int16_t', '__int16', ['-32769', '32768'], ['-32768', '32767']],
+    ['uint32_t', 'unsigned int', ['-1', '4294967296U'], ['0', '4294967295']],
+    ['int32_t', 'int', ['-2147483649', '2147483648'], ['-2147483648', '2147483647']],
+  ]) {
+    for (const use of ['v1', 'v1 == 0']) {
+      for (const literal of outside) {
+        const text = render(type, literal, use);
+        assert.ok(text.includes(name + ' v1 = ' + literal + ';'), text);
+        assert.ok(text.includes('return ' + use + ';'), text);
+      }
+      for (const literal of inside) {
+        const text = render(type, literal, use);
+        assert.ok(text.includes('return ' + use.replace('v1', literal) + ';'), text);
+      }
+    }
+  }
+  assert.match(render('uint8_t', '256', 'v1 + 1'), /unsigned __int8 v1 = 256;\s+return v1 \+ 1;/);
+});
+
+test('B248 display leaves ordinary names, explicit casts and untyped values intact', () => {
+  const render = (code) => idaStyleText(code, { _engine: 'js', ptrArrayPass: false }).code;
+  const row = 'int row(uint32_t a1)\n{\n    uint8_t v1;\n    v1 = a1;\n    return v1 + 1;\n}';
+  assert.match(render(row), /unsigned __int8 v1 = a1;\s+return v1 \+ 1;/);
+  assert.match(render(row.replace('= a1;', '= (uint8_t)(a1 + 1);')), /return \(unsigned __int8\)\(a1 \+ 1\) \+ 1;/);
+  const sameReturn = row.replace('int row', 'uint8_t row').replace('= a1;', '= 256;').replace('v1 + 1;', 'v1;');
+  assert.match(render(sameReturn), /return 256;/);
+  assert.equal(render('int row(void)\n{\n    v1 = 256;\n    return v1 + 1;\n}'),
+    'int row(void)\n{\n    v1 = 256;\n    return v1 + 1;\n}');
+});
+
+test('B248 display preserves both known conversions for integer literal casts', () => {
+  const render = (type, rhs, use, parameter = false) => {
+    const source = [
+      'int64_t row(' + (parameter ? type + ' v1' : 'uint32_t a1') + ')', '{',
+      ...(parameter ? [] : ['    ' + type + ' v1;']),
+      '    v1 = ' + rhs + ';', '    return ' + use + ';', '}',
+    ].join('\n');
+    return idaStyleText(source, { _engine: 'js', ptrArrayPass: false }).code;
+  };
+  assert.match(render('uint8_t', '(uint16_t)256', 'v1 + 1'),
+    /unsigned __int8 v1 = 256;\s+return v1 \+ 1;/);
+  assert.match(render('uint8_t', '(uint16_t) (256)', 'v1', true),
+    /v1 = 256;\s+return v1;/);
+  assert.match(render('uint16_t', '(int8_t)255', 'v1'),
+    /unsigned __int16 v1 = \(__int8\)255;\s+return v1;/);
+  // The explicit conversion already fits. Do not add a needless local.
+  assert.match(render('uint16_t', '(uint8_t)256', 'v1'),
+    /return \(unsigned __int8\)256;/);
+  assert.match(render('uint8_t', '(uint8_t)256', 'v1 + 1'),
+    /return \(unsigned __int8\)256 \+ 1;/);
+  assert.match(render('uint8_t', '(Label)256', 'v1 + 1'),
+    /unsigned __int8 v1 = \(Label\)256;\s+return v1 \+ 1;/);
+});
+
+test('B248 display keeps an integer local or parameter before a wider return', () => {
+  const render = (type, srcType, expr, ret = 'int64_t', param = false, local = 'v1') => {
+    const text = [
+      ret + ' row(' + srcType + ' a1' + (param ? ', ' + type + ' v1' : '') + ')', '{',
+      ...(param ? [] : ['    ' + type + ' v1;']),
+      '    v1 = ' + expr + ';', '    return v1;', '}',
+    ].join('\n').replace(/\bv1\b/g, local);
+    return idaStyleText(text, { _engine: 'js', ptrArrayPass: false }).code;
+  };
+  for (const rhs of ['a1', '(a1)', '(uint16_t) (a1)', '((uint16_t)((a1)))']) {
+    assert.match(render('uint8_t', 'uint32_t', rhs), /unsigned __int8 v1 = a1;\s+return v1;/);
+  }
+  assert.match(render('uint8_t', 'uint32_t', 'a1', 'int64_t', true), /v1 = a1;\s+return v1;/);
+  assert.match(render('uint8_t', 'uint32_t', 'a1', 'int64_t', false, 'v8'),
+    /unsigned __int8 v1 = a1;\s+return v1;/);
+  assert.match(render('uint16_t', 'int8_t', 'a1'), /unsigned __int16 v1 = a1;\s+return v1;/);
+  assert.match(render('uint16_t', 'uint32_t', '(int8_t)a1'),
+    /unsigned __int16 v1 = \(__int8\)a1;\s+return v1;/);
+  assert.match(render('int32_t', 'uint32_t', 'a1'), /int v1 = a1;\s+return v1;/);
+  assert.match(render('uint32_t', 'uint32_t', '(int32_t)a1'), /unsigned int v1 = a1;\s+return v1;/);
+  const noted = 'int64_t row(uint32_t a1)\n{\n    uint8_t v1;\n    v1 = a1; // note\n    return v1;\n}';
+  assert.match(idaStyleText(noted, { _engine: 'js', ptrArrayPass: false }).code,
+    /unsigned __int8 v1 = a1; \/\/ note\s+return v1;/);
+  // The intermediate value already fits, or the return applies the same conversion.
+  assert.match(render('int16_t', 'int8_t', 'a1'), /return a1;/);
+  assert.match(render('int16_t', 'uint8_t', 'a1'), /return a1;/);
+  assert.match(render('uint8_t', 'uint32_t', 'a1', 'uint8_t'), /return a1;/);
+  assert.match(render('uint8_t', 'uint32_t', '(uint8_t)a1'), /return \(unsigned __int8\)a1;/);
+});
+
 test('IDA style folds return copies, literal casts and sign-bit tests', () => {
   const out = body(`int classify(uint64 a1)
 {

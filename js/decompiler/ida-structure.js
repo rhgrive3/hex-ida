@@ -5989,7 +5989,7 @@ function passMoveSingleRefReturnBlock(rs) {
 // across two case bodies do not imply equal quoted labels or comments.
 function switchBodyText(code, rec) {
   if (!rec.lits?.length || !code.includes('__hexlit')) return code;
-  return code.replace(/__hexlit(\d+)__/g, (m, n) => rec.lits[Number(n)] ?? m);
+  return code.replace(/__hexlit(0|[1-9]\d*)__/g, (m, n) => rec.lits[Number(n)] ?? m);
 }
 
 /**
