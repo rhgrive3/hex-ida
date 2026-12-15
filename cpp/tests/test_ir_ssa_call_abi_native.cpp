@@ -7329,7 +7329,7 @@ static void test_guard_with_later_local_store() {
 // #10016: a guarded local passed by address has a field at SP+32.
 // Independent outgoing arguments below it must remain visible.
 static void test_guarded_object_fields() {
-  for (unsigned control = 0; control < 6; ++control) {
+  for (unsigned control = 0; control < 7; ++control) {
     uint32_t words[] = {
         enc_sub_sp(64), 0xa9037bfdu, 0x9100c3fdu,
         0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 40u),
@@ -7342,6 +7342,10 @@ static void test_guarded_object_fields() {
     if (control == 2u) words[9] = enc_str_x_sp(1u, 8u); // possible padded argument
     if (control == 3u) words[9] = enc_str_x_sp(1u, 0u); // first outgoing word
     if (control == 4u) words[11] = 0xd503201fu; // no evidence of field reuse
+    if (control == 6u) { // last lane of a four-double aggregate
+      words[7] = enc_str_x_sp(0u, 24u);
+      words[11] = enc_ldr_x_sp(0u, 24u);
+    }
     const bool cleanup = control == 5u;
     const bool unknown = control && !cleanup;
     const uint32_t count = cleanup ? 23u : 22u;
@@ -7365,7 +7369,32 @@ static void test_guarded_object_fields() {
   }
 }
 
+// #10016: X8 can be set in a predecessor and the object read in a
+// successor. A later store cannot initialize that read.
+static void test_x8_result_memory_paths() {
+  for (unsigned c = 0u; c < 6u; ++c) {
+    uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, enc_add_x_sp(8u, 0u),
+        0xd503201fu, enc_bl(32), 0xd503201fu, enc_ldr_x_sp(0u, 24u),
+        0xd503201fu, 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    if (c == 0u) words[6] = 0xb4000053u; // cbz x19, skip load
+    if (c == 1u) words[8] = 0x390063ffu; // strb wzr,[sp,#24] after load
+    if (c == 2u) words[6] = enc_str_x_sp(0u, 24u); // complete overwrite before load
+    if (c == 3u) words[6] = 0x390063ffu; // partial overwrite
+    if (c == 4u) words[4] = 0xb4000093u; // cbz x19, skip call and load
+    ProtoEntry entry{bl_target(5u, 32), {}};
+    entry.proto.has_return = true;
+    entry.proto.ret = t_struct_indirect("struct Result", 32u);
+    ProtoTable proto{&entry, 1u, 0u};
+    Built b;
+    build(b, words, 12u, true, Arm64AbiVariant::DARWIN_ARM64, c == 5u ? &proto : nullptr);
+    CHECK(b.table.count == 1u);
+    CHECK(b.table.sites[0].indirect_result_unknown == (c != 2u));
+  }
+}
+
 int main() {
+  test_x8_result_memory_paths();
   test_guarded_object_fields();
   test_guard_with_later_local_store();
   test_unprototyped_indirect_result();

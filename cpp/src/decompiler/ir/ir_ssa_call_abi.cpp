@@ -1112,7 +1112,9 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
           (v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) && off > 0 &&
           scratch.sp_table.has_offset(v.src0) && scratch.sp_table.offset_of(v.src0) >
               scratch.sp_table.offset_of(fn.insts[scratch.guard_store].src0);
-      const bool local_field = guarded_object && scratch.local_field_store[id];
+      // An object address passed elsewhere cannot distinguish a slot
+      // inside a four-double HFA from an ordinary reloaded field.
+      const bool local_field = guarded_object && off >= 32 && scratch.local_field_store[id];
       if (end > 0LL && !above_returning_frame_record && !checked_guard && !failure_save && !local_field) {
         const bool full_slot_no_other_killer =
             (off >= 0LL && scratch.store_no_other_killer &&
@@ -1645,11 +1647,11 @@ uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32
 // writer of an aggregate. X8 is absent from the ordinary GP prefix. Its
 // pre-call snapshot survives DCE even when forming the address is dead.
 // A field read alone cannot tell us the full object size or return type.
-bool reads_indirect_result(const SsaFunction& fn, const CallAbiScratch& scratch,
+bool reads_indirect_result(const SsaFunction& fn, CallAbiScratch& scratch,
                            const SsaCallRegSnapshot& snap, uint32_t call) {
   const auto& sp = scratch.sp_table;
   const uint32_t x8 = snap.gp[8];
-  if (!sp.has_offset(x8) || !sp.has_offset(snap.sp) || fn.insts[x8].block != fn.insts[call].block ||
+  if (!sp.has_offset(x8) || !sp.has_offset(snap.sp) ||
       fn.insts[call].op == OP_TAILCALL || scratch.sp_stores_has_overflow) return false;
   const int64_t base = sp.offset_of(x8);
   if (base < sp.offset_of(snap.sp) || base >= 0) return false;
@@ -1664,16 +1666,27 @@ bool reads_indirect_result(const SsaFunction& fn, const CallAbiScratch& scratch,
       if (arg == snap.gp[r] && sp.has_offset(arg) && sp.offset_of(arg) == base) return false;
     }
   }
-  for (uint32_t i = call + 1u; i < fn.num_insts; ++i) {
+  // Bound the candidate object by the protected frame area. A restore
+  // above it is not evidence of an indirect result. Use memory SSA across
+  // CFG edges: an earlier initializer or a later write cannot kill the
+  // call's definition. A covering store between call and load can.
+  // See test_x8_result_memory_paths.
+  int64_t limit = 0;
+  auto bound_by = [&](uint32_t id) {
+    if (id >= fn.num_insts || !sp.has_offset(fn.insts[id].src0)) return;
+    const int64_t off = sp.offset_of(fn.insts[id].src0);
+    if (off >= base && off < limit) limit = off;
+  };
+  bound_by(scratch.guard_store);
+  for (uint32_t k = 0u; k < scratch.num_frame_record_stores; ++k)
+    bound_by(scratch.frame_record_stores[k]);
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& v = fn.insts[i];
-    if (v.block != fn.insts[call].block || v.op == OP_CALL || v.op == OP_ICALL) break;
     if (v.dead || v.op != OP_MEM_LOAD || !sp.has_offset(v.src0) || !v.mem_bytes) continue;
     const int64_t off = sp.offset_of(v.src0);
-    if (off < base || off > -static_cast<int64_t>(v.mem_bytes)) continue;
-    // Exclude reloads of initialized locals, saves, and frame records.
-    const uint32_t n = upper_bound_sp_lo(scratch.sp_stores, scratch.num_sp_stores,
-                                         off + v.mem_bytes - 1);
-    if (!n || scratch.sp_stores_prefix_max_hi[n - 1u] <= off) return true;
+    if (off < base || off >= 0 || off + v.mem_bytes > limit) continue;
+    if (memory_store_may_reach_indexed(fn, v.mem_token, call, off, off + v.mem_bytes,
+                                       false, 0LL, scratch)) return true;
   }
   return false;
 }
@@ -1969,6 +1982,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (resolved && proto.has_return && !proto.caller_inferred && ins.op != OP_TAILCALL) {
         hex::decomp::ir::IrCallSiteMaterialization rm{};
         hex::decomp::ir::materialize_call_abi(variant, s.target, proto, rm);
+        // A declared indirect return does not supply the absent input
+        // prototype. Preserve its X8 dependency until it can be lowered.
+        if (rm.uses_x8_sret) s.indirect_result_unknown = true;
         if (rm.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR && !rm.ret.partial &&
             !rm.uses_x8_sret && rm.ret.reg_count == 1u && (rm.ret.bits == 32u || rm.ret.bits == 64u) &&
             rm.ret.regs[0].bank == hex::abi::RegBank::FP && rm.ret.regs[0].index == 0u) {
@@ -1990,8 +2006,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // left, or a four-member HFA/HVA with only v5..v7 left.
       // Guessed arguments are emitted as a GP prefix and then an FP prefix.
       const SsaCallRegSnapshot* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
-      s.indirect_result_unknown = snap && !(resolved && proto.has_return && !proto.caller_inferred) &&
-                                  reads_indirect_result(fn, scratch, *snap, i);
+      if (s.indirect_result_unknown && snap) s.sret_value_id = snap->gp[8];
+      if (snap && !(resolved && proto.has_return && !proto.caller_inferred))
+        s.indirect_result_unknown = reads_indirect_result(fn, scratch, *snap, i);
       const bool valid_args = snap &&
           (ins.call_arg_cnt == 0u ||
            (fn.call_args && ins.call_arg_off <= fn.num_call_args &&
