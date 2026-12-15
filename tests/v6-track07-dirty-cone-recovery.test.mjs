@@ -595,6 +595,36 @@ test('safe-type-promote: monotonic lattice, fail-closed UNKNOWN default, USER_PI
 // ---------------------------------------------------------------------------
 // 6. global-type-map.js
 // ---------------------------------------------------------------------------
+test('global-type-map: retain saved finite offsets without enabling unsafe shifted lookups', () => {
+  const base = 0x200000000000004n;
+  const key = 'data:0x' + base.toString(16);
+  for (const shiftDelta of [0, 3, -7, 7.75, -7.75, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER,
+    2 ** 53, -(2 ** 53), 2 ** 63, -(2 ** 63)]) {
+    const expected = Math.trunc(shiftDelta);
+    const legacy = { [key]: { name: 'basket', typeName: 'uint32_t', byteSize: 4, shiftDelta } };
+    const map = GlobalTypeMap.fromNotesTypes(JSON.parse(JSON.stringify(legacy)));
+    assert.equal(map.toNotesTypes()[key].shiftDelta, expected);
+    assert.ok(map.set(base, { name: 'fruit_basket' }, { allowSameLevelUpdate: true }).ok);
+    const saved = JSON.parse(JSON.stringify(map.toNotesTypes()));
+    assert.equal(saved[key].shiftDelta, expected);
+    const restored = GlobalTypeMap.fromNotesTypes(saved);
+    assert.equal(restored.get(base).shiftDelta, expected);
+    const hit = restored.queryShifted(base + BigInt(expected), expected);
+    if (!Number.isSafeInteger(expected)) {
+      assert.equal(hit, null);
+    } else {
+      assert.equal(hit?.baseVa, base);
+      assert.equal(hit.memberOffset, expected);
+    }
+  }
+  for (const shiftDelta of [NaN, Infinity, -Infinity, 'no-offset', '9007199254740993']) {
+    const map = new GlobalTypeMap();
+    assert.ok(map.set(0n, { shiftDelta }).ok);
+    assert.equal(map.toNotesTypes()['data:0x0'].shiftDelta, 0);
+    assert.equal(map.queryShifted(0n, shiftDelta), null);
+  }
+});
+
 test('global-type-map: address containment, array-stride, shifted-ptr queries, USER_PINNED guard & notes roundtrip', () => {
   const gmap = new GlobalTypeMap();
   const r1 = gmap.set(0x100000n, {

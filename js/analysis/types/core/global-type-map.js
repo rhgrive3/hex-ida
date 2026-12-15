@@ -31,6 +31,12 @@ function normalizedShift(value) {
   return Number.isSafeInteger(delta) ? delta : null;
 }
 
+function storedShift(value) {
+  // Preserve finite legacy Numbers without using unsafe integers for lookups.
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  return normalizedShift(value) ?? 0;
+}
+
 export class GlobalTypeMap {
   constructor() {
     /** @type {Map<bigint, any>} */
@@ -119,7 +125,7 @@ export class GlobalTypeMap {
           : spec.authority ?? existing?.authority ?? AUTHORITY_LEVEL.AUTO_TYPE,
       confidence: incConf,
       structSeedId: spec.structSeedId ?? existing?.structSeedId ?? null,
-      shiftDelta: normalizedShift(spec.shiftDelta ?? existing?.shiftDelta ?? 0) ?? 0,
+      shiftDelta: storedShift(spec.shiftDelta ?? existing?.shiftDelta ?? 0),
       xrefs: existing?.xrefs ? new Map(existing.xrefs) : new Map(),
     };
 
