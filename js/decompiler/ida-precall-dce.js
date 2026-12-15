@@ -11,7 +11,7 @@ const BRACELESS_HEAD_RE = /^\s*(?:\}\s*)?(?:else\s+if|if|while|for)\s*\(.*\)\s*$
 function isCommentOnlyText(t) {
   let i = 0;
   while (i < t.length) {
-    while (i < t.length && t.charCodeAt(i) <= 32) i++;
+    while (i < t.length && (t.charCodeAt(i) <= 32 || (t.charCodeAt(i) >= 128 && /\s/.test(t[i])))) i++;
     if (i >= t.length) return true;
     if (t[i] === '/' && t[i + 1] === '/') {
       const nl = t.indexOf('\n', i + 2);

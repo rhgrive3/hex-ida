@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 215,
+    "unresolved": 212,
     "static_intent_retained": 20,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -26,6 +26,7 @@
     "contract_reconciled_round47": 1,
     "contract_reconciled_round48": 1,
     "contract_reconciled_round49": 1,
+    "contract_reconciled_round56": 1,
     "contract_reconciled_round50": 2,
     "contract_reconciled_round51": 2,
     "bounded_execution_retained_round33": 12,
@@ -74,6 +75,7 @@
     "bounded_execution_repaired_round55": 1,
     "bounded_execution_repaired_round48": 1,
     "bounded_execution_retained_round46": 1,
+    "bounded_execution_repaired_round56": 2,
     "contract_reconciled_round30": 2,
     "bounded_execution_retained_round54": 1,
     "contract_reconciled_round8": 2,
@@ -149,21 +151,21 @@
       "total": 86,
       "selected": 33,
       "static": 7,
-      "fixed": 11,
+      "fixed": 13,
       "retained": 18,
       "provisional": 0,
       "reviewedOpen": 14,
-      "notSelectedOpen": 36
+      "notSelectedOpen": 34
     },
     "8": {
       "total": 174,
       "selected": 62,
       "static": 22,
       "fixed": 22,
-      "retained": 47,
+      "retained": 48,
       "provisional": 0,
       "reviewedOpen": 15,
-      "notSelectedOpen": 68
+      "notSelectedOpen": 67
     },
     "9": {
       "total": 63,
@@ -859,7 +861,15 @@
       "blob": "b621cc37902dd280b350416947f815aa70e81031",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round56",
+      "round56Evidence": {
+        "scope": "A68: correct Swift role names in the existing header comment",
+        "baseBlob": "4d4711472f81973893fdc2a443a2918f604ffcaf",
+        "originalBlob": "dbed19cc7bbcdad0b964535041799537ccf79fc7",
+        "mainBlob": "b621cc37902dd280b350416947f815aa70e81031",
+        "testedBlob": "701533521ab30650fe80bb47e4eef80a65f8a2fe",
+        "matrix": "Three role names match the current declaration comments in ir_objc_swift.hpp. Keep the actual 64-bit mask layout rather than obsolete 32-bit positions; identical non-comment blob d9cc41a6f65754c84c191ffe245e3f5632267276 before and after."
+      }
     },
     {
       "batch": 5,
@@ -4597,7 +4607,17 @@
       "blob": "401a5ce2e44785c2704ea92886d17e03c2e6e0fc",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round56",
+      "round56Evidence": {
+        "scope": "B243: rendering ordinary loop blocks with correctly owned control words",
+        "baseBlob": "26ef596ea61d6bd6139a1503a86652e822a22a43",
+        "originalBlob": "d4142eecea85a4a82b5433e7b382cb21fe80d17f",
+        "mainBlob": "5587b2dee8702adda9d5dbe3c4002444dd36ef61",
+        "testedBlob": "22f1cb206c20f70ad1b7f495a1f3bba86cd93736",
+        "replay": "tests/decompiler/avoidable-goto-closure.test.mjs",
+        "replayBlob": "5d379bbef6803290d88bb87e6cf5d62f0aac1b29",
+        "matrix": "932/932 synthetic formatting tests with no break/continue ownership changes in Clang syntax trees. Keep fallbacks for ambiguous text and all 96 declaration controls. No generated code was executed."
+      }
     },
     {
       "batch": 7,
@@ -4779,7 +4799,17 @@
       "blob": "fd0e2c844687a6b9470fd6ddb8c5b7351be085a1",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round56",
+      "round56Evidence": {
+        "scope": "B246: keep the body of a display heading separated by comments and whitespace",
+        "baseBlob": "bd0a94be30a1e010173422781bcd50ef4c35aa9f",
+        "originalBlob": "72d5fd646a24367d32f16ffbda3d2486684c1286",
+        "mainBlob": "b7e1d222e5cf6ed7be3a30cee3dacf9f047dd203",
+        "testedBlob": "136eb8021898fe087efaa551896eff9deddc3418",
+        "replay": "tests/phase8/provenance/issue-9993-braceless-caption-gaps.test.mjs",
+        "replayBlob": "872ffb0da3eabe25439a4cff8826fed38d73be29",
+        "matrix": "1,758/1,758 first matrix; independent 16,800 combinations preserve 14,520 controls and recover 2,280 non-ASCII whitespace cases. Combined focused suites pass 37/37."
+      }
     },
     {
       "batch": 4,
@@ -11430,5 +11460,14 @@
     "remaining": 248,
     "provisional": 0,
     "execution": "B235 retains text with non-ASCII spacing; C349 and C350 verify tab notification and listener cleanup using synthetic UI events."
+  },
+  "round56": {
+    "head": "2442294d95064c2b70d3bf5a07f476c64ca2d448",
+    "previousLedger": "e47034a59b1b2b318d0e2ff3e822ab4744f11dec",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 245,
+    "provisional": 0,
+    "execution": "A68 restores role names without obsolete mask positions; B243 preserves nested loop control-word ownership; B246 keeps displayed bodies after adjacent comments."
   }
 }

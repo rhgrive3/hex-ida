@@ -145,6 +145,7 @@ struct SsaBuildOptions {
   void* read_mem_user = nullptr;
   // W3a/E13: which pre-call registers are real call arguments and must stay live through DCE.
   // Bits 0..30 = x0..x30 (x0..x8 + Swift x20..x22), bits 32..39 = v0..v7.
+  // Swift roles: x20 = swift_self, x21 = swift_error, x22 = swift_async.
   // Called once per OP_CALL / OP_ICALL with a snapshot; target = 0 for OP_ICALL.
   // null (default) = old behavior (snapshots are not roots).
   static constexpr uint32_t kCallArgRootVecShift = 32u;

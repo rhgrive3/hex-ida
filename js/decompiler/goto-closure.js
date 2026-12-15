@@ -117,9 +117,9 @@ const GOTO_WORD_RE = /\bgoto\b/g;
 const CASE_PREFIX_RE = /^\s*(?:case\b|default\b)/;
 const COMMENT_RE = /^\s*\/\*.*\*\/\s*$/;
 const LOOP_OPENER_RE = /^\s*(?:while|for)\s*\(|^\s*do\b/;
-const KEYWORD_STATEMENT_RE = /\b(?:break|continue)\s*;/;
-function lineHasControlKeyword(trimmed) {
-  if (!trimmed || (!trimmed.includes('break') && !trimmed.includes('continue'))) return false;
+const KEYWORD_STATEMENT_RE = /\b(?:break|continue)\s*(?:;|$)/;
+const CONTROL_EVENT_RE = new RegExp('[{}]|' + KEYWORD_STATEMENT_RE.source, 'g');
+function controlCode(trimmed, requireClosed = false) {
   // Strip string/char literals and inline comments before checking for break;/continue;
   let cleaned = '';
   let quote = null;
@@ -135,15 +135,39 @@ function lineHasControlKeyword(trimmed) {
     if (ch === '/' && trimmed[i + 1] === '/') break;
     if (ch === '/' && trimmed[i + 1] === '*') {
       const end = trimmed.indexOf('*/', i + 2);
-      if (end < 0) break;
+      if (end < 0) return requireClosed ? null : cleaned;
       i = end + 1;
       cleaned += ' ';
       continue;
     }
     if (ch === '"' || ch === "'") { quote = ch; cleaned += ' '; continue; }
+    if (requireClosed && ch === '*' && trimmed[i + 1] === '/') return null;
     cleaned += ch;
   }
-  return KEYWORD_STATEMENT_RE.test(cleaned);
+  return requireClosed && quote ? null : cleaned;
+}
+function lineHasControlKeyword(trimmed) {
+  if (!trimmed || (!trimmed.includes('break') && !trimmed.includes('continue'))) return false;
+  return KEYWORD_STATEMENT_RE.test(controlCode(trimmed));
+}
+
+// Only a brace immediately following the complete loop header establishes
+// ownership of break/continue. In particular, while (x); { ... } does not.
+function opensBracedLoop(code) {
+  if (/^do\s*\{/.test(code)) return true;
+  const match = /^(?:for|while)\s*\(/.exec(code);
+  if (!match) return false;
+  let depth = 1;
+  for (let i = match[0].length; i < code.length; i += 1) {
+    const ch = code[i];
+    if (ch === '{' || ch === '}') return false;
+    if (ch === '(') depth += 1;
+    if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return /^\s*\{/.test(code.slice(i + 1));
+    }
+  }
+  return false;
 }
 const EDGE_WARNING_RE = /^(\d+) control-flow edge\(s\) remain explicit because a safe source structure was not proven\.$/;
 const LEADING_WS_LEN_RE = /^\s*/;
@@ -941,15 +965,16 @@ function loopWrapCandidate(info, labelIndex) {
   shift = body === base ? 1 : 0;
   if (jumpIndex - labelIndex - 1 > MAX_REGION_WALK) return null;
   let depth = 0;
+  let innerLoopBase = -1;
+  let lineLocal = true;
   let declared = null;
   for (let index = labelIndex + 1; index < jumpIndex; index += 1) {
     info.steps += 1;
     if (info.blank[index]) continue;
     if (info.labelLower[index] != null) continue;
-    if (info.comment[index]) continue;
+    if (info.comment[index] && !info.keywordLine[index] && !info.braceCache[index]) continue;
     if (info.caseLine[index]) return null;
     if (!info.labelKind[index] && info.indent[index] < body) return null;
-    if (info.keywordLine[index]) return null;
     if (depth === 0) {
       const declName = declaredIdentifierOnLine(info.lines[index], info.trim[index]);
       if (declName) {
@@ -957,12 +982,36 @@ function loopWrapCandidate(info, labelIndex) {
         declared.add(declName);
       }
     }
-    const seq = info.braceCache[index];
-    if (seq) {
-      for (let s = 0; s < seq.length; s += 1) {
-        depth += seq[s];
-        if (depth < 0) return null;
+    let seq = info.braceCache[index];
+    const keyword = info.keywordLine[index];
+    const text = info.trim[index];
+    // Never infer a loop from text inside a multi-line comment or a
+    // continued line; this scanner sees a single display row at a time.
+    if (text.endsWith('\\') || ((text.includes('/*') || text.includes('*/')) && controlCode(text, true) == null)) {
+      lineLocal = false;
+    }
+    if (keyword && !lineLocal) return null;
+    if (!seq) {
+      if (keyword && innerLoopBase < 0) return null;
+      continue;
+    }
+    const mayOpen = seq[0] > 0 && innerLoopBase < 0 && /^(?:while|for|do)\b/.test(text);
+    const code = (keyword || mayOpen) ? controlCode(text) : '';
+    const opensLoop = mayOpen && opensBracedLoop(code);
+    // Merge keyword positions into the brace stream only on mixed lines.
+    // A keyword following the inner closing brace belongs to the outer loop.
+    if (keyword) {
+      seq = [];
+      for (const [token] of code.matchAll(CONTROL_EVENT_RE)) {
+        seq.push(token === '{' ? 1 : token === '}' ? -1 : 0);
       }
+    }
+    for (let s = 0; s < seq.length; s += 1) {
+      if (seq[s] === 0 && innerLoopBase < 0) return null;
+      if (s === 0 && opensLoop) innerLoopBase = depth;
+      depth += seq[s];
+      if (depth < 0) return null;
+      if (depth === innerLoopBase) innerLoopBase = -1;
     }
   }
   if (depth !== 0) return null;

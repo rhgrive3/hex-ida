@@ -551,6 +551,53 @@ test('the loop wrap is refused when the region is not a plain scope of the jump'
   assert.equal(closeWithStats(leaves.lines, { ir: leaves.ir }).stats.loopWraps ?? 0, 0);
 });
 
+test('#9993 audit B243: only a braced inner loop owns its guarded break or continue', () => {
+  function check(body, wrap, proof = true) {
+    const { ir, header, latch } = loopFacts({ header: 1, latch: 2, headerName: 'loc_10' });
+    const start = labelAtAddress(1, 'loc_10', 0x10n);
+    const jump = stmt(2, 'goto loc_10;');
+    if (proof) {
+      registerBranchLine(start, ir, { target: header, block: null });
+      registerBranchLine(jump, ir, { target: null, block: latch });
+    }
+    const lines = [ctrl(0, 'while (n) {'), start, ...body.map((text) => ctrl(2, text)), jump, ctrl(0, '}')];
+    const { output, stats } = closeWithStats(lines, { ir });
+    assert.equal(stats.loopWraps, Number(wrap), body.join(' '));
+    assert.deepEqual(output.lines.map((row) => row.text), wrap
+      ? ['while (n) {', 'while (1) {', ...body, '}', '}']
+      : lines.map((row) => row.text));
+  }
+  for (const word of ['break', 'continue']) {
+    const action = `if (x) ${word};`;
+    check(['while /* note */ ((x)) {', action, '}'], true);
+    check([`for (; x; ) { ${action} }`], true);
+    check(['do {', 'if (n) {', action, '}', '} while (x);'], true);
+    check(['while (x) {', 'note("}"); /* } */', action, '}'], true);
+    check(['while (x) {', action, '}'], false, false);
+    check([`while (x) { ${action} } ${action}`], false);
+    check(['while (x) {', `} ${word} /* note */`, ';'], false);
+    check([`/* before */ ${action} /* after */`], false);
+    check(['x++; /*', 'while (x) {', `*/ ${action}`, '/*', '}', '*/'], false);
+    check(['while (x); {', action, '}'], false);
+    check([`while (x) ${word};`], false);
+    check([`note("${word};"); // ${word};`], true);
+  }
+});
+
+test('#9993 audit B243: a local alias used after the join stays in its original scope', () => {
+  for (const after of ['(void)sizeof(size);', '(void)sizeof(x);']) {
+    const lines = [
+      ctrl(1, 'if (n) goto loc_20;'), stmt(1, 'x++;'), stmt(1, 'Count size = 2;'),
+      stmt(1, 'goto loc_30;'), label(1, 'loc_20'), stmt(1, 'n++;'), label(1, 'loc_30'), stmt(1, after),
+    ];
+    const { output } = closeGotos(lines);
+    assert.deepEqual(output.lines.map((row) => row.text), after === '(void)sizeof(size);'
+      ? lines.map((row) => row.text)
+      : ['if (n) {', 'n++;', '} else {', 'x++;', 'Count size = 2;', '}', after]);
+    assertJumpsResolveAndBracesBalance(output);
+  }
+});
+
 test('a flat labelled block whose backward jump is the proven latch wraps at the label level', () => {
   // The faithful CFG emitter lists a block's statements at the label's own
   // indentation, so the latch shape it emits is `L:` / statements / `goto L;`
