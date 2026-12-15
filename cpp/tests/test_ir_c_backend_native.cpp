@@ -3402,6 +3402,44 @@ static void test_callee_saved_in_x_decl_type_and_typed_icall_coercion() {
   }
 }
 
+// #10016 (4307): a dynamic SP delta is byte arithmetic, even when the
+// destination later becomes a pointer. Keep C's operand and result types aligned.
+static void test_dynamic_sp_pointer_assignment() {
+  MiniIrBuilder b;
+  uint64_t addr = 0x2000u;
+  const auto base = b.param(reg_slot_gp(0u), 64u, addr);
+  const auto size = b.param(reg_slot_gp(1u), 64u, addr);
+  const auto sp = b.add(OP_SUB, 64u, base, size, kNoVal, 0u, addr);
+  b.insts[sp].reg_class = REG_CLASS_SP;
+  b.insts[sp].slot = kSlotSP;
+  const auto sum = b.add(OP_ADD, 64u, sp, sp, kNoVal, 0u, addr + 4u);
+  BlockTerm term{};
+  term.op = TERM_RET;
+  term.val = sum;
+  term.succ_true = term.succ_false = -1;
+  term.pc = addr + 8u;
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  IrTypeMap types{};
+  types.types = hex::arena_alloc_zeroed<IrType>(arena, b.count);
+  types.sources = hex::arena_alloc_zeroed<TypeSource>(arena, b.count);
+  types.value_count = b.count;
+  types.types[base] = types.types[size] = types.types[sum] = IrType::uint_n(64u);
+  types.types[sp] = IrType::ptr(1u);
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &b.count;
+  in.inst_cap = 128u;
+  in.block_terms = &term;
+  in.block_count = 1u;
+  in.block_addrs = &addr;
+  in.types = &types;
+  const auto res = run_ir_c_backend(arena, in, {});
+  CHECK(res.ok && !res.validate_failed());
+  CHECK(std::strstr(res.printed.text, "(void*)(a1 - a2)") != nullptr);
+}
+
 static void test_stage4a_assign_ptr_int_coercion_positive_and_negative() {
   // Positive A: Stage 4a materialized assignment where LHS is void* and RHS is
   // a 32-bit uint32_t expression must zero-extend to uint64_t and cast to void*.
@@ -5322,6 +5360,7 @@ int main() {
   test_deep_diamond_cexpr_dag_no_hang();
   test_negative_const_add_sub_and_shift_sext_readability();
   test_callee_saved_in_x_decl_type_and_typed_icall_coercion();
+  test_dynamic_sp_pointer_assignment();
   test_stage4a_assign_ptr_int_coercion_positive_and_negative();
   test_gp_load_pointer_coercion_preserves_architectural_width();
   test_self_call_gp_arg_ptr_int_coercion_positive_and_negative();

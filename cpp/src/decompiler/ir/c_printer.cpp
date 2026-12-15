@@ -1078,6 +1078,16 @@ class CPrinter {
       if (func.arm64_ret_typedef_mask & kRetTypedefGp4) {
         emit_c("#ifndef HEX_A64_RET_GP4\n#define HEX_A64_RET_GP4\ntypedef struct { uint64_t r0; uint64_t r1; uint64_t r2; uint64_t r3; } hex_ret_gp4_t;\n#endif\n");
       }
+      // Display-only holes are distinct unknown reads, never implicit zeros.
+      if (func.unknown_gp_arg)
+        emit_c("extern volatile uint64_t __unknown_gp; // unresolved argument at each use\n");
+      if (func.unknown_fp_arg_bits) {
+        const bool single = func.unknown_fp_arg_bits == 32u;
+        emit_c(single ? "extern volatile float __unknown_fp;" : "extern volatile double __unknown_fp;");
+        emit_c(" // unresolved argument at each use\n");
+        if (func.mixed_fp_arg_holes)
+          emit_c(single ? "extern volatile double __unknown_fp_alt;\n" : "extern volatile float __unknown_fp_alt;\n");
+      }
       if (func.arm64_post_call_gp_helper) {
         emit_c("extern uint64_t __hex_unknown_post_call_x(uint64_t call_pc, uint32_t reg); // unresolved caller-saved register\n");
       }

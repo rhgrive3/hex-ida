@@ -809,6 +809,7 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
     CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(!str_contains(res.text, res.text_len, "?"));
+    CHECK(str_contains(res.text, res.text_len, "extern volatile uint64_t __unknown_gp;"));
     CHECK(str_contains(res.text, res.text_len, "85, __unknown_gp, 119, 136") ||
           str_contains(res.text, res.text_len, "0x55, __unknown_gp, 0x77, 0x88"));
     CHECK(!str_contains(res.text, res.text_len, "0ULL"));
@@ -854,6 +855,7 @@ static void test_unprototyped_args_preserve_aligned_register_hole() {
     CHECK((r_fp.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     CHECK(!str_contains(r_fp.text, r_fp.text_len, "?"));
     CHECK(!str_contains(r_fp.text, r_fp.text_len, "0ULL"));
+    CHECK(str_contains(r_fp.text, r_fp.text_len, "extern volatile double __unknown_fp;"));
     CHECK(str_contains(r_fp.text, r_fp.text_len, "__unknown_fp, 2.0"));
     CHECK(!str_contains(r_fp.text, r_fp.text_len, "0.0, 2.0"));
   }

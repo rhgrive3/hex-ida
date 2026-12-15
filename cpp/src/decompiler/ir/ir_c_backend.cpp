@@ -625,6 +625,9 @@ struct LoweringCtx {
   CType* callee_in_types = nullptr;
   const uint8_t* callee_saved_spill_only = nullptr;
   uint8_t* callee_saved_local_used = nullptr;
+  mutable bool unknown_gp_arg = false;
+  mutable uint8_t unknown_fp_arg_bits = 0u;
+  mutable bool mixed_fp_arg_holes = false;
   mutable bool post_call_gp_used = false;
   mutable bool frame_entry_used[2]{}; // Display-only x29 (FP) and x30 (LR) snapshots.
   bool objc_c_syntax = false;
@@ -2070,9 +2073,20 @@ struct LoweringCtx {
             // See test_unprototyped_args_preserve_aligned_register_hole.
             arg_src[argc] = kNoVal;
             const CType hole_type = has_later_gp ? CType::u(64u) : CType::f(later_fp_width);
-            const auto label = !display_abi_gaps ? hex::StringView("?", 1u)
-                : has_later_gp ? hex::StringView("__unknown_gp", 12u)
-                               : hex::StringView("__unknown_fp", 12u);
+            // #10016: keep each unknown input explicit and typed. The
+            // two FP views can occur at different calls in one function.
+            auto label = hex::StringView("?");
+            if (display_abi_gaps) {
+              if (has_later_gp) {
+                unknown_gp_arg = true;
+                label = hex::StringView("__unknown_gp");
+              } else {
+                if (!unknown_fp_arg_bits) unknown_fp_arg_bits = later_fp_width;
+                const bool other = unknown_fp_arg_bits != later_fp_width;
+                mixed_fp_arg_holes |= other;
+                label = other ? hex::StringView("__unknown_fp_alt") : hex::StringView("__unknown_fp");
+              }
+            }
             arg_buf[argc++] = builder->make_var(label, hole_type, ins.pc, ins.block);
             if (unknown_arg_count) ++*unknown_arg_count;
             if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
@@ -2945,7 +2959,12 @@ struct LoweringCtx {
         const auto op = ins.op == OP_ADD ? CBIN_ADD : ins.op == OP_SUB ? CBIN_SUB :
                         ins.op == OP_MUL ? CBIN_MUL : ins.op == OP_AND ? CBIN_BIT_AND :
                         ins.op == OP_OR ? CBIN_BIT_OR : CBIN_BIT_XOR;
-        if (ins.reg_class == REG_CLASS_GP && (ins.width == 32u || ins.width == 64u)) {
+        // #10016: a dynamic SP offset is a byte count. Route it through
+        // the same integer operands and explicit result cast as a GP address.
+        // See test_dynamic_sp_pointer_assignment.
+        const bool dynamic_sp = ins.reg_class == REG_CLASS_SP && ins.width == 64u &&
+                                (ins.op == OP_ADD || ins.op == OP_SUB);
+        if (dynamic_sp || (ins.reg_class == REG_CLASS_GP && (ins.width == 32u || ins.width == 64u))) {
           const CType word = CType::u(ins.width);
           CBinaryOp eff_op = op;
           CExpr* lhs = nullptr;
@@ -8762,9 +8781,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.arm64_fp_minmax_helper = uses_arm64_fp_minmax;
   func_ast.arm64_svc_helper = uses_arm64_svc;
   func_ast.arm64_entry_register_helper = lctx.frame_entry_used[0] || lctx.frame_entry_used[1];
+  func_ast.unknown_gp_arg = lctx.unknown_gp_arg;
+  func_ast.unknown_fp_arg_bits = lctx.unknown_fp_arg_bits;
+  func_ast.mixed_fp_arg_holes = lctx.mixed_fp_arg_holes;
+  auto helper_conflict = [&](hex::StringView name) {
+    if (name_table_has_name(&name_table, name.data(), name.size())) return true;
+    for (uint32_t i = 0; i < name_table.call_count; ++i) {
+      const auto& symbol = name_table.calls[i];
+      if (hex::StringView(symbol.name, symbol.name_len) == name) return true;
+    }
+    return false;
+  };
+  if ((lctx.unknown_gp_arg && helper_conflict("__unknown_gp")) ||
+      (lctx.unknown_fp_arg_bits && helper_conflict("__unknown_fp")) ||
+      (lctx.mixed_fp_arg_holes && helper_conflict("__unknown_fp_alt"))) ++res.unhandled_op_count;
   if (lctx.post_call_gp_used) {
-    const auto helper = hex::StringView("__hex_unknown_post_call_x");
-    if (name_table_has_name(&name_table, helper.data(), helper.size())) ++res.unhandled_op_count;
+    if (helper_conflict("__hex_unknown_post_call_x")) ++res.unhandled_op_count;
     func_ast.arm64_post_call_gp_helper = true;
   }
   func_ast.arm64_q_helpers = q_helpers;

@@ -3350,6 +3350,36 @@ static void test_display_local_fp_with_other_call_exit() {
   CHECK(decompile_arm64_ir_v2(out, scratch, in, &rec) == HEX_ERR_UNSUPPORTED);
 }
 
+// #10016: five doublings reuse six SSA nodes. Expanded as a tree this
+// would consume 63 visits and lose a local candidate at an unrelated exit.
+static void test_display_shared_scalar_graph() {
+  const uint32_t words[] = {
+      0xA9BF7BFDu, 0xD503201Fu, 0x52800002u, 0x340000A1u,
+      enc_bl(16), 0x1E602800u, 0xA8C17BFDu, enc_ret(),
+      0x1E6E1000u, 0x1E61C000u,  // fmov d0,#1; fsqrt d0,d0
+      0x1E602800u, 0x1E602800u, 0x1E602800u, 0x1E602800u, 0x1E602800u,
+      0xA8C17BFDu, enc_ret(),
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.callee_name = resolve_tail_target;
+  in.output_intent = IrV2OutputIntent::Display;
+  IrV2Result r{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK);
+  CHECK(r.validate.ambiguous_return);
+  const char* body = body_text(r.text);
+  CHECK(body && std::strstr(body, "sqrt(1.0)") && std::strstr(body, "__possible_fp_return("));
+  out.reset();
+  scratch.reset();
+  in.output_intent = IrV2OutputIntent::Recompile;
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_ERR_UNSUPPORTED);
+}
+
 static void test_display_local_fneg_with_other_call_exit() {
   const uint32_t original[] = {
       0xA9BF7BFDu, 0xD503201Fu, 0x52800002u, 0x340000A1u,
@@ -4400,6 +4430,7 @@ int main() {
   test_declared_return_multiword_int_func_vec_and_cgfloat();
   test_display_local_hfa_candidates();
   test_display_local_fp_with_other_call_exit();
+  test_display_shared_scalar_graph();
   test_display_local_fneg_with_other_call_exit();
   test_deferred_fp_width_local_hfa_regression();
   test_term_none_noreturn_vs_fallthrough_trap();

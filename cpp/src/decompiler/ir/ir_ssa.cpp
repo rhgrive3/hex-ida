@@ -7612,9 +7612,9 @@ HexStatus build_arm64_ssa(
               if (fp_reaches_ret) { evidence |= kAmbiguous; continue; }
               if (peer_valid) {
                 const IrInst& fp = out->insts[peer];
-                // A callee whose X0 is itself read here returns in the GP
-                // bank (AAPCS64 has no X0+D0 result), so its untouched D0
-                // is residue and this arm is GP-compatible.
+                // Without an unavoidable X0 read (or under Swift's
+                // multi-bank convention), this is still opaque. Only
+                // the GP-compatible case below can use Theorem T1.
                 if (fp.op == OP_CALL_CLOBBER && fp.subop == CLOBBER_FULL &&
                     fp.reg_class == REG_CLASS_VEC && fp.imm == 0u && fp.src0 == id &&
                     (eff_opts.is_swift_abi || call_has_genuine_gp_use[id] == 0u)) {
@@ -7622,9 +7622,6 @@ HexStatus build_arm64_ssa(
                   // test_direct_gp_use_resolves_opaque_join, corpus idx 1561,
                   // and test_phi_read_skipped_by_correlated_branch_is_not_direct
                   // for the path-unavoidable read requirement).
-                  // A callee whose X0 is itself read returns in the GP bank
-                  // (AAPCS64 has no X0+D0 result): such an arm is a GP leaf
-                  // below whose D0 is a proven non-FP clobber (Theorem T1).
                   if (call_forwards_d0_with_explicit_fp_arg(peer, id)) {
                     evidence |= kAmbiguous;
                   } else {
@@ -8906,35 +8903,45 @@ HexStatus build_arm64_ssa(
     // (BL; FADD D0,D0,D0; RET, test_fp_return_excludes_clobbered_x0).
     // Only retain the independently established tuple in that case.
     if (out->ret_abi_ambiguous && out->display_returns) {
-      // With an unrelated call in the function, retain only bounded trees
-      // whose leaves are local constants. No load, phi, or call output can
-      // establish a standalone display candidate through this proof.
-      auto local_scalar = [&](auto&& self, uint32_t id, uint32_t& budget) -> bool {
-        if (id >= out->num_insts || budget == 0u) return false;
-        --budget;
+      // #10016, test_display_shared_scalar_graph: count distinct SSA
+      // nodes, not paths through FADD D0,D0,D0. Only local constant
+      // expressions are eligible. Record a node after its inputs succeed.
+      uint32_t verified[32];
+      uint32_t count = 0u;
+      auto local_scalar = [&](auto&& self, uint32_t id, uint32_t depth) -> bool {
+        if (id >= out->num_insts) return false;
+        for (uint32_t k = 0u; k < count; ++k) if (verified[k] == id) return true;
+        if (count + depth >= 32u) return false;
         const IrInst& v = out->insts[id];
         if (v.dead) return false;
         switch (v.op) {
-          case OP_CONST: return true;
-          case OP_FP_MOV: return v.subop == FP_MOV_IMM;
-          case OP_COPY:
-          case OP_FP_ABS:
-          case OP_FP_NEG:  // #10016: fneg of the local D0 constant remains a Display candidate.
-            return self(self, v.src0, budget);
+          case OP_CONST: break;
+          case OP_FP_MOV:
+            if (v.subop != FP_MOV_IMM) return false;
+            break;
           case OP_FP_ADD:
           case OP_FP_SUB:
           case OP_FP_MUL:
           case OP_FP_DIV:
-            return self(self, v.src0, budget) && self(self, v.src1, budget);
+            if (!self(self, v.src1, depth + 1u)) return false;
+            [[fallthrough]];
+          case OP_COPY:
+          case OP_FP_ABS:
+          case OP_FP_NEG:
+          case OP_FP_SQRT:
+            if (!self(self, v.src0, depth + 1u)) return false;
+            break;
           default: return false;
         }
+        verified[count++] = id;
+        return true;
       };
       for (uint32_t b = 0u; b < nb; ++b) {
         if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET ||
             ret_vec[b] >= out->num_insts) continue;
         if (out->num_call_snaps && !display_hfa_width) {
-          uint32_t budget = 32u;
-          if (!local_scalar(local_scalar, ret_vec[b], budget)) continue;
+          count = 0u;
+          if (!local_scalar(local_scalar, ret_vec[b], 0u)) continue;
         }
         FpReturnCandidates pieces{};
         pieces.width = display_hfa_width ? display_hfa_width : out->insts[ret_vec[b]].width;
