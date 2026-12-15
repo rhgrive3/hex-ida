@@ -692,3 +692,19 @@ test('the rewritten control flow still compiles as C', () => {
   assert.ok(result.ok, `rewritten control flow is not valid C:\n${source}\n${result.stderr}`);
 });
 
+
+test('#9993 audit B242: guarded display rewrites require balanced condition text', () => {
+  const condition = ['flag', 'check(x, nested(2))', 'name(")")', "ch == ')'", 'name("a\\\")")'];
+  for (const text of condition) {
+    const jump = ctrl(1, 'if (' + text + ') goto loc_20;');
+    const tail = [stmt(1, 'count = 1;'), label(1, 'loc_20'), stmt(1, 'return count;')];
+    const { output } = closeGotos([jump, ...tail]);
+    assert.deepEqual(output.lines.map(line => line.text),
+      ['if (!(' + text + ')) {', 'count = 1;', '}', 'return count;'], text);
+  }
+  for (const text of ['if (a) other(b) goto loc_20;', 'if ((a) goto loc_20;',
+    'if (a)) goto loc_20;', 'if (a) /* note */ goto loc_20;']) {
+    const lines = [ctrl(1, text), stmt(1, 'count = 1;'), label(1, 'loc_20'), stmt(1, 'return count;')];
+    assert.deepEqual(closeGotos(lines).output.lines, lines, text);
+  }
+});

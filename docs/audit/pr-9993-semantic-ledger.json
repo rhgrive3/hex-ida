@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 233,
+    "unresolved": 232,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -29,6 +29,7 @@
     "bounded_execution_repaired_round31": 2,
     "limited_execution_retained": 5,
     "bounded_execution_repaired_round44": 3,
+    "bounded_execution_repaired_round46": 1,
     "bounded_execution_retained_round45": 3,
     "bounded_execution_repaired_round37": 4,
     "bounded_execution_retained_round35": 10,
@@ -48,7 +49,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 39,
+    "reviewed_unresolved_round2": 38,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -61,6 +62,7 @@
     "bounded_execution_retained_round18": 1,
     "contract_reconciled_round29": 2,
     "bounded_execution_retained_round28": 1,
+    "bounded_execution_retained_round46": 1,
     "contract_reconciled_round30": 2,
     "contract_reconciled_round8": 2,
     "bounded_execution_repaired_round45": 1,
@@ -101,9 +103,9 @@
       "selected": 48,
       "static": 25,
       "fixed": 11,
-      "retained": 53,
+      "retained": 54,
       "provisional": 0,
-      "reviewedOpen": 8,
+      "reviewedOpen": 7,
       "notSelectedOpen": 42
     },
     "5": {
@@ -140,11 +142,11 @@
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 19,
+      "fixed": 20,
       "retained": 45,
       "provisional": 0,
       "reviewedOpen": 16,
-      "notSelectedOpen": 72
+      "notSelectedOpen": 71
     },
     "9": {
       "total": 63,
@@ -1732,7 +1734,36 @@
       "blob": "c2f00c13893545765ec996e97af80fb3dac9f05c",
       "priorStatus": "review",
       "unresolvedEdits": 15,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round46",
+      "note": "Batch 8, all seven original hunks. Ordinary synthetic data only. Same-slot names and nested metadata were lost behind equal member types; union fields and untagged member lists displaced from offset zero could bypass the comparison. The existing merge withheld selection, yet recorded no contradiction. Now require compatible non-union member facts and check origin before allowing overlapping union alternatives. In 205 checks covering zero-length tails, alignment, union identities, offsets, type/metadata, and nominal namespaces/aliases, pre-change 46, original source 201 (only zero extent at start in member lists missed), frozen main 58, PR 157, fixed 205. Historical constraints substituted over fixed PR dependencies; main/PR use their own consumers. A128 116/116, A130 128/128, six related suites 43/45 to 45/45. All 12 negative control variants detected. Separate 2,568-case comparison: 1,808 selected records unchanged, shape/width/confidence losses zero; 48 originally unselected cases now explain the contradiction.",
+      "round46Evidence": {
+        "base": "0c9c7659c43a5892d85ae18a6ea6b3ed92cdf2d0",
+        "source": "393d883ee5ac61020eac5ce6e977009c75c89232",
+        "main": "25776d0d1c95790b07e32772bcb42b2edef4e68f",
+        "pr": "c2f00c13893545765ec996e97af80fb3dac9f05c",
+        "testedBlob": "353ba553593219e260b7cdd5fe6f73627691420d",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "mainHead": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "consumer": "js/analysis/types/graph.js",
+        "consumerBlob": "8eb2abdc1bb86a3cad8ba6898e113b94473dcfb0",
+        "replay": "docs/audit/repro-pr-9993-a129.mjs",
+        "replayBlob": "69464a808d1a16e16eb48e69d18534c29ea9134c",
+        "registeredTest": "tests/phase7/types/issue-4754-compatible-structural-members.test.mjs",
+        "testBefore": "280f24d178e4baa4f6c665776a37c2b589c1eee1",
+        "testAfter": "6556f142d228515425e455432950bf9b8e29b414",
+        "comparisons": {
+          "cases": 205,
+          "basePass": 46,
+          "originalPass": 201,
+          "mainPass": 58,
+          "beforePass": 157,
+          "afterPass": 205,
+          "mutationsDetected": 12,
+          "regressionMatrix": 2568,
+          "previousSelectionsUnchanged": 1808
+        }
+      }
     },
     {
       "batch": 9,
@@ -4379,9 +4410,9 @@
       "blob": "401a5ce2e44785c2704ea92886d17e03c2e6e0fc",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round46",
       "round2Index": 22,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Both original conditional-display edits retained: a balanced, quoted condition is matched up to its real closing parenthesis; extra text or mismatched brackets before the goto leave the source line and label intact. Original/main/current output line arrays match for 120 synthetic single-line cases, including nested parentheses and escaped or quoted punctuation. Registered renderer test added; no binary, execution, or emitted-code behavior change.",
       "round2Evidence": {
         "sourceSha": "401a5ce2e44785c2704ea92886d17e03c2e6e0fc",
         "edits": [
@@ -4396,7 +4427,22 @@
       },
       "round3Id": "r22",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round46Evidence": {
+        "scope": "conditional source-text display",
+        "baseBlob": "456412049104fbaea02022868abc3e5d37adc9f7",
+        "originalBlob": "2e80b4b7f277790c9315826dedf3f2e936c54cbd",
+        "mainBlob": "5587b2dee8702adda9d5dbe3c4002444dd36ef61",
+        "testedBlob": "401a5ce2e44785c2704ea92886d17e03c2e6e0fc",
+        "replay": "tests/decompiler/avoidable-goto-closure.test.mjs",
+        "replayBlob": "ed373a780697326cdffd0e5e51b0a80e6755ee3f",
+        "comparisons": {
+          "cases": 120,
+          "baseDifferences": 72,
+          "mainDifferences": 0,
+          "candidateDifferencesAgainstOriginal": 0
+        }
+      }
     },
     {
       "batch": 7,
@@ -11057,5 +11103,14 @@
     "remaining": 272,
     "provisional": 0,
     "execution": "Resolved A130 (synthetic union type claims), B257 (display origin validation), B264 (true versus stale uses of a wide value), B269 (rendered type and label text). Covered every original hunk of each row; independent controls cover later behavior and the separate comparison and overlay rows remain open. Registered automated local replay; no official current-head CI claim."
+  },
+  "round46": {
+    "head": "a5c8c40913a308d2e11f7d3f36fa1bb0791149b4",
+    "previousLedger": "44f32589f7fa621d31b531e503572ca605570654",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 270,
+    "provisional": 0,
+    "execution": "A129 (complete synthetic declaration matrix and isolated fix) and B242 (conditional display and balanced expression recognition). Both original changes fully verified. Partial or disputed findings remain open."
   }
 }

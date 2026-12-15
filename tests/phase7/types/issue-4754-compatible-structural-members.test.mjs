@@ -122,3 +122,41 @@ test('#4754 conflicting same-offset scalar member metadata is a hard contradicti
   assert.equal(structural.contradictions.length, 1);
   assert.equal(structural.selected, null);
 });
+
+function checkFieldPair(left, right, conflict) {
+  const claim = descriptor => createTypeClaim({ layer:'structural', entityId:'Fruit', descriptor });
+  for (const [a, b] of [[claim(left), claim(right)], [claim(right), claim(left)]]) {
+    assert.equal(claimsConflict(a, b), conflict);
+    const solved = solveWith(a, b);
+    assert.equal(solved.contradictions.length, conflict ? 1 : 0);
+    if (conflict) assert.equal(solved.selected, null);
+    else assert.equal(solved.confidence, 'certain');
+  }
+}
+
+test('#9993: same-slot standalone fields must agree on shared facts even with equal types', () => {
+  const a = member(0, 4, int32, { name:'apple', format:{ unit:'kg' } });
+  checkFieldPair(a, { ...a, name:'pear' }, true);
+  checkFieldPair(a, { ...a, format:{ unit:'g' } }, true);
+  checkFieldPair(a, { ...a, offset:'0', sizeBytes:'4', format:{ decimals:2 } }, false);
+  checkFieldPair(a, { ...a, name:'pear', offset:4 }, false);
+});
+
+test('#9993: different names cannot hide displaced union members', () => {
+  const a = member(0, 4, int32, { name:'apple' });
+  const b = member(4, 4, int32, { name:'pear' });
+  const union = { kind:'union', members:[a] };
+  checkFieldPair(union, b, true);
+  checkFieldPair(union, { members:[b] }, true);
+  checkFieldPair({ kind:'union', ...a }, { kind:'union', ...b }, true);
+  checkFieldPair({ kind:'union', ...a }, { ...a, offset:4 }, true);
+  checkFieldPair(union, { ...b, offset:'0' }, false);
+});
+
+test('#9993: zero-length tail may meet a field boundary, but not occupy its interior', () => {
+  const a = member(0, 4, int32, { name:'count' });
+  const tail = member(4, 0, { kind:'array', length:0, strideBytes:4, elementType:int32 }, { name:'items' });
+  checkFieldPair(a, tail, false);
+  checkFieldPair(a, { ...tail, offset:3 }, true);
+  checkFieldPair({ kind:'struct', members:[a] }, { kind:'struct', members:[tail] }, false);
+});

@@ -914,6 +914,14 @@ export function claimsConflict(left, right) {
     // compare those before the member-type early return so a width mismatch
     // cannot be laundered as a compatible type claim (#4423).
     const isUnion = aKind === 'union' || bKind === 'union';
+    if (isUnion) {
+      // Bare fields and untagged lists may only learn they belong to a union
+      // here. Check their origin before allowing differently named alternatives.
+      const displaced = member => member?.offset != null && numericValuesDiffer(member.offset, 0);
+      if (displaced(a) || displaced(b)
+        || (Array.isArray(a.members) && a.members.some(displaced))
+        || (Array.isArray(b.members) && b.members.some(displaced))) return true;
+    }
     if (isUnion && a.offset != null && b.offset != null) {
       const aName = a.fieldName ?? a.name ?? null;
       const bName = b.fieldName ?? b.name ?? null;
@@ -929,6 +937,9 @@ export function claimsConflict(left, right) {
         && numericValuesDiffer(a.alignBytes, b.alignBytes)) return true;
       if (a.fieldName != null && b.fieldName != null
         && a.fieldName !== b.fieldName) return true;
+      // A shared type alone does not reconcile conflicting names or metadata
+      // on the same field. Keep one-sided facts additive, as for member lists.
+      if (!isUnion && memberFactsConflict(a, b)) return true;
     }
     const overlap = intervalsOverlap(a, b);
     if (!overlap) return false;
