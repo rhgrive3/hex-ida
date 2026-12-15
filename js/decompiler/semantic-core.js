@@ -25,6 +25,7 @@ import {
   isCanonicalExactMemoryForwarding,
 } from '../semantics/memoryssa/queries.js';
 import { applyDecompilerProfile } from './profiles.js';
+import { createRenderedGlobalLedger, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
 export { resolveDecompilerProfile, applyDecompilerProfile } from './profiles.js';
 
 const MAX_EXPR_DEPTH = 48;
@@ -1200,7 +1201,11 @@ function foldedAddressOfBin(inst) {
 function formatAddressOrGlobal(addr, ctx) {
   const target = BigInt(addr);
   const sym = ctx.opts?.symbolFor?.(target);
-  return sym ? safeIdent(sym) : `&global_${hex(target)}`;
+  if (!sym) return `&global_${hex(target)}`;
+  const rendered = safeIdent(sym);
+  // REG-NAMED-GLOBAL-ADDRESS: the bare name denotes the address (see rendered-globals.js).
+  recordRenderedGlobalAddress(ctx.renderedGlobalLedger, rendered, target);
+  return rendered;
 }
 
 function stringLiteralAt(addr, ctx) {
@@ -1909,27 +1914,8 @@ export function renderMemoryLocation(loc, inst, ctx) {
     const fallback = `global_${hex(loc.address)}`;
     const name = ctx.opts.symbolFor?.(loc.address);
     const rendered = name ? safeIdent(name, fallback) : fallback;
-    // REG-NAMED-GLOBAL-STORAGE (found by running the app on a static ARM64
-    // ELF: `int bump(void){ return ++g_counter; }`). A symbol-named global has
-    // no `global_` spelling, so the public C closure could not tell it from an
-    // undeclared temporary and declared `uint64 g_counter;` inside the body;
-    // the IDA view then dropped the store to that "local". The emitter is the
-    // only authority that knows this identifier names global storage, so it
-    // records name -> address and access width for the closure.
-    // Regression: tests/reg-named-global-storage.test.mjs.
-    const address = typeof loc.address === 'bigint' ? loc.address
-      : (Number.isSafeInteger(loc.address) ? BigInt(loc.address) : null);
-    if (rendered !== fallback && address != null && ctx.renderedGlobals instanceof Map) {
-      const size = Number(loc.size ?? inst?.size ?? 0);
-      const prior = ctx.renderedGlobals.get(rendered);
-      if (!prior) {
-        ctx.renderedGlobals.set(rendered, { address, sizes: new Set(size > 0 ? [size] : []) });
-      } else if (prior.address === address) {
-        if (size > 0) prior.sizes.add(size);
-      } else {
-        prior.conflict = true;
-      }
-    }
+    // REG-NAMED-GLOBAL-STORAGE: see rendered-globals.js.
+    if (rendered !== fallback) recordRenderedGlobalValue(ctx.renderedGlobalLedger, rendered, loc.address, loc.size ?? inst?.size);
     return rendered;
   }
   const addr = inst?.addr || {};
@@ -3145,7 +3131,15 @@ function renderValueText(value, ctx, flags) {
     } else if (d.op === OP.ADDR) {
       const addr = value.const ?? d.extra?.value ?? d.extra?.target;
       const literal = flags.suppressRodataString ? null : (stringLiteralForValue(value, ctx) || stringLiteralAt(addr, ctx));
-      out = initialValueForm(ctx, 'address', literal || (addr != null ? (ctx.opts.symbolFor?.(addr) ? safeIdent(ctx.opts.symbolFor(addr)) : `&global_${hex(addr)}`) : 'address_unknown'));
+      let addressText = 'address_unknown';
+      if (addr != null) {
+        // Callback count and argument form are pinned by
+        // tests/phase8/provenance/initial-expression-render-matrix.test.mjs.
+        addressText = ctx.opts.symbolFor?.(addr) ? safeIdent(ctx.opts.symbolFor(addr)) : `&global_${hex(addr)}`;
+        // REG-NAMED-GLOBAL-ADDRESS: the bare name denotes the address (see rendered-globals.js).
+        if (!addressText.startsWith('&global_')) recordRenderedGlobalAddress(ctx.renderedGlobalLedger, addressText, addr);
+      }
+      out = initialValueForm(ctx, 'address', literal || addressText);
     } else if (d.op === OP.CALL) {
       const canonical = d.dst || ctx.callResultByInst?.get(d) || null;
       if (ctx.opts?.phase8Optimize !== true && value !== canonical && !isSameCallReturnFamily(value.reg, canonical?.reg)) {
@@ -5361,7 +5355,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     returnInsts: (ir.instructions || []).filter((i) => i.op === OP.RET),
     exprCache: new Map(), exprActive: new Set(), exprNodes: 0,
     callCache: new Map(), depSourceCache: new Map(), validationBatch: null,
-    renderedGlobals: new Map(),
+    renderedGlobalLedger: createRenderedGlobalLedger(),
     callByRow: (() => {
       const map = new Map();
       for (const c of model.calls || []) {
@@ -5644,11 +5638,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     lines, signature, types, summary: summarize(body, ctx), pseudocode: pseudocode(lines),
     evidence: ctx.evidence, warnings, labels: new Set(body.filter((l) => l.kind === 'label').map((l) => l.text.replace(/:$/, ''))),
     coverage, ir, ctx: { runtime, suppressed: ctx.suppressed, inductions: ctx.inductions, emittedInductionNames: ctx.emittedInductionNames || new Map(), irPrimary: true, unknownInstructions: ctx.unknown, phase8Optimize: opts.phase8Optimize === true,
-      renderedGlobals: Object.freeze([...ctx.renderedGlobals].map(([name, entry]) => Object.freeze({
-        name,
-        address: entry.conflict ? null : entry.address,
-        size: !entry.conflict && entry.sizes.size === 1 ? [...entry.sizes][0] : null,
-      }))) },
+      ...publishRenderedGlobals(ctx.renderedGlobalLedger) },
     semantic: true,
     ...(lossReasons.length ? { completeness:'partial', partial:true, lossReasons } : {}),
     objcSyntax: opts?.objcSyntax === 'c' ? 'c' : 'objc',

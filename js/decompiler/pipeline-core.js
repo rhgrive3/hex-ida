@@ -4,6 +4,7 @@
  * re-interpret ARM64 instruction text. The legacy decompiler remains an isolated
  * fallback at the public facade.
  */
+import { createRenderedGlobalLedger, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
 import { children, expr, mergeSource, sourceOf, mapChildren, structuralKey, sameExpr } from './ast/nodes.js';
 import { RewriteEngine, createExpressionOriginHistoryRecorder } from './rewrite/engine.js';
 import { DEFAULT_RULES } from './rewrite/rules.js';
@@ -322,6 +323,17 @@ function bindStoreSpelling(node, known, state) {
 function safeIdent(s, fallback = 'value') {
   const x = String(s || '').replace(/^_+/, '').replace(/[^A-Za-z0-9_]/g, '_').replace(/^([0-9])/, '_$1');
   return x || fallback;
+}
+
+// REG-NAMED-GLOBAL-STORAGE / REG-NAMED-GLOBAL-ADDRESS: symbol spellings of a
+// global's value or address are recorded for the public C closure
+// (see rendered-globals.js).
+function namedGlobalAddressText(state, address) {
+  const name = state.opts?.symbolFor?.(address) || null;
+  if (!name) return null;
+  const text = safeIdent(name);
+  recordRenderedGlobalAddress(state.renderedGlobalLedger, text, address);
+  return text;
 }
 function constNode(v, value = v?.const ?? 0n) { return expr.constant(value, v?.bits || 64, v?.signed ?? null, origin(v?.def, v)); }
 const PRIMITIVE_POINTER_RE = /^(?:const\s+)?(?:void|char|signed\s+char|unsigned\s+char|short|unsigned\s+short|int|unsigned\s+int|long|unsigned\s+long|long\s+long|unsigned\s+long\s+long|float|double|bool|_Bool|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|u?int(?:8|16|32|64|128)(?:_t)?)\s*\*+$/i;
@@ -1096,7 +1108,9 @@ function memoryLocation(inst, state) {
   }
   if (loc.kind === 'global') {
     const name = state.opts?.symbolFor?.(loc.address);
-    return { kind: 'global', key: loc.key, address: loc.address, name: name ? safeIdent(name) : `global_${BigInt(loc.address || 0).toString(16).toUpperCase()}`, text: name ? safeIdent(name) : `global_${BigInt(loc.address || 0).toString(16).toUpperCase()}` };
+    const text = name ? safeIdent(name) : `global_${BigInt(loc.address || 0).toString(16).toUpperCase()}`;
+    if (name) recordRenderedGlobalValue(state.renderedGlobalLedger, text, loc.address, loc.size ?? inst?.size);
+    return { kind: 'global', key: loc.key, address: loc.address, name: text, text };
   }
   if (loc.kind === 'field') {
     const off = BigInt(loc.disp ?? addr.disp ?? 0);
@@ -1419,8 +1433,8 @@ function resolveSelectArmAddress(arm, rawArg, state, peerIsString) {
     return expr.variable(literal, 64, false, arm.source, { address: arm.value, stringLiteral: true });
   }
   if (addrDerived) {
-    const name = state.opts?.symbolFor?.(arm.value) || null;
-    return expr.variable(name ? safeIdent(name) : `&global_${BigInt(arm.value).toString(16).toUpperCase()}`, 64, false, arm.source, { address: arm.value });
+    const name = namedGlobalAddressText(state, arm.value);
+    return expr.variable(name ?? `&global_${BigInt(arm.value).toString(16).toUpperCase()}`, 64, false, arm.source, { address: arm.value });
   }
   return arm;
 }
@@ -2164,8 +2178,8 @@ function buildValueRaw(v, state, flags = {}) {
     if (literal) {
       out = expr.variable(literal, 64, false, origin(d, v), { address: foldedConst, stringLiteral: true });
     } else if (addressDerived && BigInt(foldedConst) !== 0n) {
-      const name = state.opts?.symbolFor?.(foldedConst) || null;
-      out = expr.variable(name ? safeIdent(name) : `&global_${BigInt(foldedConst).toString(16).toUpperCase()}`, 64, false, origin(d, v), { address: foldedConst });
+      const name = namedGlobalAddressText(state, foldedConst);
+      out = expr.variable(name ?? `&global_${BigInt(foldedConst).toString(16).toUpperCase()}`, 64, false, origin(d, v), { address: foldedConst });
     } else {
       out = constNode(v, foldedConst);
     }
@@ -2207,8 +2221,8 @@ function buildValueRaw(v, state, flags = {}) {
           if (literal) {
             out = expr.variable(literal, 64, false, origin(d, v), { address: foldedAddr, stringLiteral: true });
           } else if (foldedAddr !== 0n) {
-            const name = state.opts?.symbolFor?.(foldedAddr) || null;
-            out = expr.variable(name ? safeIdent(name) : `&global_${foldedAddr.toString(16).toUpperCase()}`, 64, false, origin(d, v), { address: foldedAddr });
+            const name = namedGlobalAddressText(state, foldedAddr);
+            out = expr.variable(name ?? `&global_${foldedAddr.toString(16).toUpperCase()}`, 64, false, origin(d, v), { address: foldedAddr });
           }
         }
       }
@@ -2292,9 +2306,9 @@ function buildValueRaw(v, state, flags = {}) {
       if (literal) {
         out = expr.variable(literal, 64, false, origin(d, v), { address, stringLiteral: true });
       } else {
-        const name = address != null ? state.opts?.symbolFor?.(address) : null;
+        const name = address != null ? namedGlobalAddressText(state, address) : null;
         const fallbackGlobal = `&global_${BigInt(address || 0).toString(16).toUpperCase()}`;
-        out = expr.variable(name ? safeIdent(name) : fallbackGlobal, 64, false, origin(d, v), { address });
+        out = expr.variable(name ?? fallbackGlobal, 64, false, origin(d, v), { address });
       }
     } else if (d.op === 'load') {
       const loc = memoryLocation(d, state);
@@ -3560,6 +3574,7 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     proofOnlyRewrites:opts.phase8ProofOnlyRewrites === true,
     expressionMemo: new Map(), expressionActive: new Set(),
     warnings: [],
+    renderedGlobalLedger: createRenderedGlobalLedger(),
   };
   // Phase 8 runs as its own stage with its own declared budget, before the
   // representation passes. It observes canonical semantic facts and publishes a
@@ -3700,7 +3715,7 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     evidence: [...(result.evidence || []), ...(advanced.facts?.evidence || [])],
     warnings: [...new Set([...(result.warnings || []), ...(advanced.warnings || []), ...(advanced.rewriteStats?.budgetExceeded ? ['Decompiler rewrite budget reached; output was conservatively degraded.'] : [])])],
     metrics: metricsOf(result, advanced, advanced.printed),
-    ctx: { ...(result.ctx || {}), decompilerPipeline: {
+    ctx: { ...(result.ctx || {}), ...publishRenderedGlobals(state.renderedGlobalLedger, result.ctx), decompilerPipeline: {
       phases: advanced.passMetrics,
       degraded: !!advanced.degraded,
       // One completeness answer, weakest-wins across every source that can

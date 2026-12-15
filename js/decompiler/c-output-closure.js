@@ -31,7 +31,12 @@
  *      are file-scope storage too: they get a marked
  *      `extern <access-width type> <name>;` line (with a trailing
  *      `hex: named global storage at 0x...` marker comment) in the same block and are never declared as locals
- *      (REG-NAMED-GLOBAL-STORAGE).
+ *      (REG-NAMED-GLOBAL-STORAGE).  A symbol name rendered as an address
+ *      value (`result.ctx.renderedGlobalAddresses`, the named form of
+ *      `&global_X`) is declared `extern uint8 <name>[];` with a
+ *      `hex: named global address 0x...` marker, so the name evaluates to that
+ *      address (REG-NAMED-GLOBAL-ADDRESS).  Both ledgers come from
+ *      `rendered-globals.js`.
  *
  *   4. Local declarations.  Every identifier the final text reads or writes
  *      that has no declaration anywhere in the function is declared once at
@@ -337,6 +342,13 @@ export function isStandaloneGlobalPreludeComment(text) {
  * `global_*` lines, keeping its own evidence-backed global declarations.
  */
 const NAMED_GLOBAL_PRELUDE_RE = /^extern\s+(uint8|uint16|uint32|uint64|uint128)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*\/\* hex: named global storage at 0x[0-9A-F]+ \*\/$/;
+// REG-NAMED-GLOBAL-ADDRESS: a symbol name the emitter rendered as an address
+// value is declared as an incomplete byte array, whose name evaluates to it.
+const NAMED_GLOBAL_ADDRESS_PRELUDE_RE = /^extern\s+uint8\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\]\s*;\s*\/\* hex: named global address 0x[0-9A-F]+ \*\/$/;
+
+function namedGlobalAddressPreludeText(name, address) {
+  return `extern uint8 ${name}[]; /* hex: named global address 0x${address.toString(16).toUpperCase()} */`;
+}
 
 function namedGlobalPreludeText(name, address, size) {
   const type = ({ 1: 'uint8', 2: 'uint16', 4: 'uint32', 8: 'uint64', 16: 'uint128' })[size] ?? 'uint64';
@@ -348,9 +360,9 @@ function namedGlobalPreludeText(name, address, size) {
  * a symbol name (see `renderMemoryLocation`).  They name storage outside the
  * function and must never be declared as function-local variables.
  */
-function renderedNamedGlobals(result) {
+function renderedNamedGlobals(result, field = 'renderedGlobals') {
   const out = new Map();
-  const list = result?.ctx?.renderedGlobals;
+  const list = result?.ctx?.[field];
   if (!Array.isArray(list)) return out;
   for (const entry of list) {
     const name = entry?.name;
@@ -366,7 +378,7 @@ function renderedNamedGlobals(result) {
 
 export function isStandaloneGlobalPreludeDeclaration(text) {
   const trimmed = String(text ?? '').trim();
-  if (NAMED_GLOBAL_PRELUDE_RE.test(trimmed)) return true;
+  if (NAMED_GLOBAL_PRELUDE_RE.test(trimmed) || NAMED_GLOBAL_ADDRESS_PRELUDE_RE.test(trimmed)) return true;
   if (/^static\s+uint8_t\s+global_[A-Za-z0-9_]+\s*\[\s*\d+\s*\]\s*=\s*\{\s*0\s*\}\s*;$/.test(trimmed)) return true;
   const bufDef = /^#define\s+(global_[A-Za-z0-9_]+)\s+(?:\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?(__hex_global_[A-Za-z0-9_]+_buf)\s*\[\s*0\s*\]\s*\)|(__hex_global_[A-Za-z0-9_]+_buf))$/.exec(trimmed);
   if (bufDef) return (bufDef[2] || bufDef[3]) === `__hex_${bufDef[1]}_buf`;
@@ -1773,6 +1785,17 @@ function isDeclarableLocal(entry, declared, declaredMemberBases = null, existing
   if (/^global_/.test(name)) return false;
   if (/^(?:sub_|func_|fn_|unknown_call$|loc_|__)/.test(name)) return false;
   return true;
+}
+
+/*
+ * REG-NAMED-GLOBAL-STORAGE / -ADDRESS: a renderer-recorded symbol name takes
+ * the file-scope declaration exactly where the local closure (or the
+ * member-base closure, which is the same fabrication through `->`) would
+ * otherwise have invented function-local storage for it.  Names those closures
+ * deliberately leave alone keep their existing owners.
+ */
+function isNamedGlobalDeclarationCandidate(entry, declared, existingTypes) {
+  return isDeclarableLocal({ ...entry, memberBase: false }, declared, null, existingTypes);
 }
 
 function isDeclarableMemberBase(entry, declared) {
@@ -4341,13 +4364,25 @@ export function closeFunctionOutput(result, options = {}) {
   // uninitialized local (which the IDA view then removed).  Declare it once in
   // the standalone-globals prelude and treat it as declared from here on.
   const namedGlobalPreludeLines = [];
-  for (const [name, info] of renderedNamedGlobals(result)) {
-    // A name also called as a function belongs to the prototype owners.
-    if (!uses.has(name) || declared.has(name) || uses.get(name).callTarget) continue;
+  const namedValueGlobals = renderedNamedGlobals(result);
+  for (const [name, info] of namedValueGlobals) {
+    if (!isNamedGlobalDeclarationCandidate(uses.get(name), declared, existingTypes)) continue;
     declared.add(name);
     if (info.address == null) continue;
     namedGlobalPreludeLines.push({
       kind: 'decl', indent: 0, text: namedGlobalPreludeText(name, info.address, info.size),
+      row: null, addr: null, note: null, source: entrySource,
+    });
+  }
+  // A name the emitter rendered only as an address value (never as the
+  // global's value) denotes that address: an incomplete array evaluates to it.
+  for (const [name, info] of renderedNamedGlobals(result, 'renderedGlobalAddresses')) {
+    if (namedValueGlobals.has(name)) continue;
+    if (!isNamedGlobalDeclarationCandidate(uses.get(name), declared, existingTypes)) continue;
+    declared.add(name);
+    if (info.address == null) continue;
+    namedGlobalPreludeLines.push({
+      kind: 'decl', indent: 0, text: namedGlobalAddressPreludeText(name, info.address),
       row: null, addr: null, note: null, source: entrySource,
     });
   }

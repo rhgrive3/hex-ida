@@ -86,6 +86,34 @@ test('REG-NAMED-GLOBAL-STORAGE: mixed access widths fall back to a 64-bit declar
   assert.ok(!bodyOf(result).some((t) => /^\w+\s+g_counter\s*;/.test(t)));
 });
 
+// REG-NAMED-GLOBAL-ADDRESS (found by a review run of the app):
+//   int garr[16], gA; int mix(int i){ garr[i] = gA; gA = garr[3] + 1; return gA; }
+//   adrp x8,0x220000; adr x10,0x220180 <garr>; ldr w9,[x8,#0x17c] <gA>;
+//   str w9,[x10,w0,sxtw #2]; ...
+// The bare symbol `garr` denotes the array's address (the unnamed spelling is
+// `&global_220180`) but was declared `uint64 garr;` inside the body, so the
+// indexed store went through an uninitialised pointer. Expected: an
+// incomplete-array declaration whose name evaluates to the address.
+const MIX = ['adrp x8, 0x220000', 'adr x10, 0x220180', 'ldr w9, [x8, #0x17c]', 'str w9, [x10, w0, sxtw #2]',
+  'ldr w9, [x10, #0xc]', 'add w0, w9, #0x1', 'str w0, [x8, #0x17c]', 'ret'];
+const mixSymbols = (addr) => ({ 0x220180n: 'garr', 0x22017cn: 'gA' })[BigInt(addr)] ?? null;
+
+test('REG-NAMED-GLOBAL-ADDRESS: a symbol rendered as an address is never declared as a local', () => {
+  const result = run(MIX, { symbolFor: mixSymbols });
+  const body = bodyOf(result);
+  assert.ok(!body.some((t) => /^\w[\w\s*]*\b(?:garr|gA)\s*;/.test(t)), `globals declared as locals:\n${body.join('\n')}`);
+  assert.ok(body.some((t) => /\(garr\)\)\[.*\] = gA;$/.test(t)), body.join('\n'));
+  const prelude = preludeOf(result);
+  assert.ok(prelude.includes('extern uint8 garr[]; /* hex: named global address 0x220180 */'), prelude.join('\n'));
+  assert.ok(prelude.includes('extern uint32 gA; /* hex: named global storage at 0x22017C */'), prelude.join('\n'));
+  for (const line of prelude.filter((t) => /named global/.test(t))) assert.ok(isStandaloneGlobalPreludeDeclaration(line), line);
+});
+
+test('REG-NAMED-GLOBAL-ADDRESS negative control: the unnamed address spelling is unchanged', () => {
+  const body = bodyOf(run(MIX));
+  assert.ok(body.some((t) => t.includes('(&global_220180)')), body.join('\n'));
+});
+
 test('REG-NAMED-GLOBAL-STORAGE negative control: unnamed globals keep the global_* contract', () => {
   const result = run(BUMP);
   const prelude = preludeOf(result);
@@ -100,4 +128,7 @@ test('REG-NAMED-GLOBAL-STORAGE negative control: only the marked form is a strip
   assert.equal(isStandaloneGlobalPreludeDeclaration('extern uint32 g_counter; /* hex: named global storage at 0xzz */'), false);
   assert.equal(isStandaloneGlobalPreludeDeclaration('uint32 g_counter; /* hex: named global storage at 0x220438 */'), false);
   assert.equal(isStandaloneGlobalPreludeDeclaration('extern uint32 g_counter; /* hex: named global storage at 0x220438 */'), true);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('extern uint8 garr[]; /* hex: named global address 0x220180 */'), true);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('extern uint32 garr[]; /* hex: named global address 0x220180 */'), false);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('extern uint8 garr[];'), false);
 });
