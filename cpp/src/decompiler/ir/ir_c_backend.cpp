@@ -5118,7 +5118,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // #10016, test_display_post_call_scalar (1481, 2328). Branch
   // comparisons may have moved from a flag instruction to the term.
   // Reuse the drained PHI queue. Display can name an unknown scratch register
-  // at a single local use. Do not imply a return binding, propagate it across
+  // at local uses. Do not imply a return binding, propagate it across
   // PHI edges or evaluate the same snapshot independently at multiple uses.
   uint32_t* annotate_clobber = nullptr;
   if (config.display_abi_gaps) {
@@ -5126,13 +5126,19 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     for (uint32_t i = 0u; i < phi_wt; ++i) annotate_clobber[i] = 0u;
     auto mark_local = [&](uint32_t id, uint32_t limit, uint32_t block, bool snapshot = false) {
       id = follow_copies(input.insts, inst_count, id);
-      if (id >= limit || use_counts[id] != 1u) return;
+      if (id >= limit || !use_counts[id]) return;
       const auto& v = input.insts[id];
       if (v.block != block || v.op != OP_CALL_CLOBBER) return;
       // #10016, test_display_post_call_scalar. CMP X8,#1; CSEL VS
       // expands one SSA use into several reads of X8 in packed NZCV.
-      if (snapshot && v.reg_class == REG_CLASS_GP && v.width == 64u &&
-          v.imm >= 4u && v.imm <= 17u && v.subop == CLOBBER_FULL) {
+      const bool gp = v.reg_class == REG_CLASS_GP && v.width == 64u &&
+          v.imm >= 4u && v.imm <= 17u && v.subop == CLOBBER_FULL;
+      // #10016, test_display_post_call_gp. STR X8 and a subsequent
+      // CSEL may both consume this snapshot. Count only recognized
+      // same-block operands. Finalize after seeing every use.
+      if (use_counts[id] > 1u) {
+        if (gp) ++annotate_clobber[id];
+      } else if (snapshot && gp) {
         annotate_clobber[id] = kScalarSnapshot;
         materialized[id] = 1u;
       } else if (!annotate_clobber[id]) {
@@ -5165,13 +5171,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                  u.op == OP_FP_ADD || u.op == OP_FP_SUB || u.op == OP_FP_MUL || u.op == OP_FP_DIV ||
                  (u.reg_class == REG_CLASS_GP &&
                   (u.op == OP_ADD || u.op == OP_SUB || u.op == OP_AND ||
-                   u.op == OP_MUL || u.op == OP_SHL))) {
+                   u.op == OP_OR || u.op == OP_XOR || u.op == OP_MUL ||
+                   u.op == OP_SHL || u.op == OP_LSR || u.op == OP_ASR))) {
         mark_operand(u.src0);
         mark_operand(u.src1);
       } else if (u.op == OP_SELECT && u.reg_class == REG_CLASS_GP) {
         mark_operand(u.src1);
         mark_operand(u.src2);
       }
+    }
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      if (use_counts[i] <= 1u || !annotate_clobber[i]) continue;
+      const bool complete = annotate_clobber[i] == use_counts[i];
+      annotate_clobber[i] = complete ? kScalarSnapshot : 0u;
+      if (complete) materialized[i] = 1u;
     }
   }
 

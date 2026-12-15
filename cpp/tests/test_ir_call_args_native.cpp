@@ -838,6 +838,14 @@ static void test_display_post_call_scalar() {
   CHECK(snapshot && !std::strstr(snapshot + 4, "__hex_unknown_post_call_x("));
   CHECK(std::strstr(snapshot, " ? "));
   decompile_words(overflow, 4u, "gp_overflow", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  // CMN X8,#1; B.CS needs X8 on both sides of the folded comparison.
+  const uint32_t carry[] = {enc_bl(16), 0xb100051fu, 0x54000062u, enc_movz_x(0u, 7u),
+                            enc_ret(), enc_movz_x(0u, 9u), enc_ret()};
+  const auto cs = decompile_words(carry, 7u, "gp_carry");
+  CHECK(cs.validate.unresolved_post_call_gp);
+  CHECK(std::strstr(cs.text, "v2 = __hex_unknown_post_call_x(0x100000, 8);"));
+  CHECK(std::strstr(cs.text, "if (v2 + (uint64_t)1 < v2)"));
+  decompile_words(carry, 7u, "gp_carry", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
 }
 
 // #10016: a branch can consume the post-call X8 even though its value is
@@ -878,7 +886,25 @@ static void test_display_post_call_gp() {
   CHECK(std::strstr(d.text, ", 8)") && std::strstr(d.text, ", 9)") && std::strstr(d.text, ", 10)"));
   decompile_words(computed, 6u, "computed_branch", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
   computed[1] = 0xf9000268u; // str x8,[x19]: same input escapes through a store
-  decompile_words(computed, 6u, "shared_branch", HEX_ERR_UNSUPPORTED);
+  const auto shared = decompile_words(computed, 6u, "shared_branch");
+  CHECK(shared.validate.unresolved_post_call_gp && (shared.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  const auto* x8 = std::strstr(shared.text, "v2 = (void*)__hex_unknown_post_call_x(0x100000, 8);");
+  CHECK(x8 && !std::strstr(std::strchr(x8, ';'), "__hex_unknown_post_call_x(0x100000, 8)"));
+  CHECK(std::strstr(x8, "*in_x19 = (uint64_t)v2;") && std::strstr(x8, " ? v2 : "));
+  decompile_words(computed, 6u, "shared_branch", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  // #10016. Show bit tests and shifts of a post-call scratch register
+  // without treating it as an ABI return in executable C.
+  for (const uint32_t op : {0xca000108u, 0xaa000108u, 0xd341fd08u, 0x9341fd08u}) {
+    const uint32_t bits[] = {enc_bl(16), op, 0xf9000268u, enc_movz_x(0u, 1u), enc_ret()};
+    const auto shown = decompile_words(bits, 5u, "scratch_bits");
+    CHECK(shown.validate.unresolved_post_call_gp && std::strstr(shown.text, "*in_x19 = "));
+    CHECK(std::strstr(shown.text, "__hex_unknown_post_call_x(0x100000, 8)"));
+    decompile_words(bits, 5u, "scratch_bits", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  }
+  // A second use in a successor block is outside the local proof.
+  const uint32_t split[] = {enc_bl(16), 0xf9000268u, 0xb4000040u, 0xf9000668u,
+                            enc_movz_x(0u, 1u), enc_ret()};
+  decompile_words(split, 6u, "nonlocal_snapshot", HEX_ERR_UNSUPPORTED);
 }
 
 // 13. A register hole can be AAPCS64 128-bit alignment. Retain the
