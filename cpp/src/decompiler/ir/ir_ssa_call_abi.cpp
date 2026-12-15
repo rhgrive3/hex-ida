@@ -2259,7 +2259,24 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 v.subop == FP_MOV_IMM && v.width == 32u && v.imm == 0u &&
                 v.block == ins.block && snap->vec[1] < fn.num_insts &&
                 fn.insts[snap->vec[1]].op == OP_CALL_CLOBBER) {
-              s.zero_q0 = true;
+              s.q0_input = SsaCallSite::Q0Input::Zero;
+              break;
+            }
+          }
+          // #10016, test_loaded_q0_after_call (3954, 4344).
+          // Only a final full Q0 load following the producer can
+          // replace Q0. Require Q1 as the unchanged peer for both
+          // the omitted GP arguments and the remaining vector lanes.
+          if (ins.op == OP_CALL && prefix + 1u == ins.call_arg_cnt &&
+              id < i && id == snap->vec[0] && id != snap->gp[prefix] &&
+              (ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) && snap->vec[1] < id) {
+            const auto& v = fn.insts[id];
+            const auto& peer = fn.insts[snap->vec[1]];
+            if (!v.dead && v.op == OP_MEM_LOAD && v.mem_bytes == 16u && v.width == 128u &&
+                v.reg_class == REG_CLASS_VEC && v.block == ins.block &&
+                peer.op == OP_CALL_CLOBBER && peer.subop == CLOBBER_FULL &&
+                peer.reg_class == REG_CLASS_VEC && peer.imm == 1u) {
+              s.q0_input = SsaCallSite::Q0Input::Load;
               break;
             }
           }
@@ -2777,7 +2794,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           CallBankPeers peers{scratch.ms_kill.worklist, true};
           // #10016, test_x8_zero_q0_after_call. When Q0 is
           // replaced, Q1 must agree with every forwarded lane.
-          peers.ids[value] = snap->vec[site.zero_q0 ? 1u : 0u];
+          peers.ids[value] = snap->vec[site.q0_input == SsaCallSite::Q0Input::Forward ? 0u : 1u];
           return all_reaching_leaves(fn, value, scratch.ms, [&](const IrInst& v) {
             // #10016, test_stack_entry_join (1913). CBZ can skip
             // the first BL. Seed untouched GP lanes from entry on
@@ -2802,7 +2819,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }, nullptr, &peers) && peers.agree;
         };
         for (uint32_t r = 0u; r < 8u; ++r) {
-          if (((r || !site.zero_q0) && !trace(snap->vec[r], r, false)) ||
+          if (((r || site.q0_input == SsaCallSite::Q0Input::Forward) && !trace(snap->vec[r], r, false)) ||
               (r >= site.bridge_gp_prefix && !trace(snap->gp[r], r, true))) return false;
         }
       }

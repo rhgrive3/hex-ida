@@ -1856,6 +1856,7 @@ struct LoweringCtx {
         }
       }
       bool complete = (!bind_x8 || args[0]) &&
+          (site->q0_input != SsaCallSite::Q0Input::Load || (bridge && call->third)) &&
           (!capture || call->arg_count == (site->forward_entry_gp_tail ? 8u : site->bridge_gp_prefix));
       for (uint32_t a = 0u; a < call->arg_count; ++a) {
         CExpr* arg = call->args[a];
@@ -1958,7 +1959,8 @@ struct LoweringCtx {
             entry_stub_saves_x8 |= transfer_stack || pass_entry_x8;
             forward_entry_vectors |= forward;
             if (gp_tuple) needs_gp_bank = true;
-            if (site->zero_q0) bound->flags |= kCExprFlagZeroQ0;
+            if (site->q0_input == SsaCallSite::Q0Input::Zero) bound->flags |= kCExprFlagZeroQ0;
+            if (site->q0_input == SsaCallSite::Q0Input::Load) bound->third = call->third;
             if (bridge && call->arg_count < 8u) {
               needs_gp_bank = true;
               // #10016, test_stack_entry_join. A mixed path can
@@ -2818,6 +2820,17 @@ struct LoweringCtx {
            (!site->ret_declared && site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID))
               ? call_ret_plans->get(idx).kind != kRetPlanNone
               : call_ret_plans->get(idx).kind == kRetPlanVec128));
+    // #10016, test_loaded_q0_after_call. Preserve the vector argument
+    // as an expression with its own load, outside the GP prefix.
+    if (site && site->q0_input == SsaCallSite::Q0Input::Load && !display_abi_gaps &&
+        !site->has_proto && site->pass_entry_vectors && site->vector_bank_inout &&
+        !site->forward_entry_gp_tail && !fail_closed_unproto_decl && !direct_call_sig &&
+        argc == site->bridge_gp_prefix + 1u && arg_buf[argc - 1u] &&
+        arg_buf[argc - 1u]->type.equals(CType::custom(hex::StringView("hex_vec128_t"), 128u))) {
+      auto* direct = builder->make_call(direct_callee, arg_buf, argc - 1u, effective_call_ret(), ins.pc, ins.block);
+      if (direct) direct->third = arg_buf[argc - 1u];
+      return direct;
+    }
     // #10016, test_stack_gp_results. Keep the direct BL address for
     // the register or stack bridge. A typed C call returning three or four words
     // would introduce a hidden result buffer that the target never saw.
@@ -2832,7 +2845,7 @@ struct LoweringCtx {
     // entire Q0 before BL. The final float is neither a GP argument
     // nor subject to C default argument promotions.
     if (need_typed_unproto_cast && !has_unproto_ret_plan && !fail_closed_unproto_decl &&
-        !direct_call_sig && !display_abi_gaps && site && !site->has_proto && site->zero_q0 &&
+        !direct_call_sig && !display_abi_gaps && site && !site->has_proto && site->q0_input == SsaCallSite::Q0Input::Zero &&
         site->pass_entry_vectors && site->vector_bank_inout && !site->forward_entry_gp_tail &&
         argc == site->bridge_gp_prefix + 1u && arg_buf[argc - 1u] &&
         arg_buf[argc - 1u]->kind == CEXPR_CONST_FLOAT && arg_buf[argc - 1u]->int_val == 0u)

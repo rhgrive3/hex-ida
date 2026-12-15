@@ -9007,6 +9007,35 @@ static void test_x8_zero_q0_after_call() {
   }
 }
 
+// #10016, corpus 3954 and 4344. A direct call between two BLs
+// consumes a freshly loaded Q0. Q1..Q7 must still come from the
+// first call and the final BL must see the second call's Q0.
+static void test_loaded_q0_after_call() {
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), mode == 2u ? enc_blr(9u) : enc_bl(48),
+        mode == 3u ? 0x3dc00401u : 0xd503201fu,
+        mode == 4u ? 0x3dc00001u : 0x3dc00000u,
+        mode == 1u ? enc_add_x_sp(8u, 0u) : 0xd503201fu,
+        mode == 1u ? enc_add_x_sp(0u, 8u) : enc_movz(0u, 11u),
+        enc_bl(32),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 2u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const auto* put = std::strstr(r.text, "in_q0_q3.v0 = ");
+    CHECK(put && !std::strstr(put + 1, "in_q0_q3.v0 = "));
+    const auto* call = std::strstr(put, "sub_1000A4, ");
+    CHECK(call && std::strstr(call, "sub_100130, stack_frame, &in_q0_q3,"));
+  }
+}
+
 // #10016 / 4936351945. The target is an external symbol, even
 // when its name is also the default spelling of a private stub input.
 static void test_entry_symbol_collisions() {
@@ -9651,6 +9680,7 @@ int main() {
   test_vector_entry_x8_local_view();
   test_stack_entry_x8_local_view();
   test_x8_zero_q0_after_call();
+  test_loaded_q0_after_call();
   test_x8_capture_predecessor_join();
   test_bridge_pointer_result();
   test_stack_gp_results();

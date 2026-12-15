@@ -222,7 +222,7 @@ struct CExpr {
   hex::StringView text{};     // CEXPR_VAR, CEXPR_CONST_STR, CEXPR_FIELD (field name), CEXPR_CALL (direct name)
   CExpr* lhs = nullptr;       // unary/cast/deref/addr_of operand; binary/compare/assign lhs; index/field base; call callee; ternary cond
   CExpr* rhs = nullptr;       // binary/compare/assign rhs; index subscript; ternary then_expr; stack call X20
-  CExpr* third = nullptr;     // ternary else_expr
+  CExpr* third = nullptr;     // ternary else_expr; captured direct call Q0 input
   CExpr** args = nullptr;     // CEXPR_CALL arguments
   uint32_t arg_count = 0u;
   uint8_t captured_x8_lane = 0u;  // Only for a call marked kCExprFlagCapturedX8.

@@ -2519,12 +2519,15 @@ class CPrinter {
     }
     if (result_count) emit_ch('(');
     const bool zero_q0 = e->flags & kCExprFlagZeroQ0;
-    if (e->restore_entry_gp || zero_q0) {
+    if (e->restore_entry_gp || zero_q0 || e->third) {
       // Sequence the restores with this call even inside a conditional.
       emit_ch('(');
-      if (zero_q0) {
+      if (zero_q0 || e->third) {
         emit_child_expr(e->args[gp + first], false, depth);
-        emit_c(".v0 = (hex_vec128_t){0}, ");
+        emit_c(".v0 = ");
+        if (zero_q0) emit_c("(hex_vec128_t){0}");
+        else emit_child_expr(e->third, expr_precedence(e->third) < 2u, depth);
+        emit_c(", ");
       }
       for (uint32_t r = gp; r < 8u; ++r) {
         if (!(e->restore_entry_gp & (1u << r))) continue;
@@ -2624,7 +2627,7 @@ class CPrinter {
       emit_sv(entry_x20_);
       emit_ch(')');
     } else emit_c("})");
-    if (e->restore_entry_gp || zero_q0) emit_ch(')');
+    if (e->restore_entry_gp || zero_q0 || e->third) emit_ch(')');
     // The comma operator sequences the single call before reading
     // its saved outputs, even when the GP input bank was full.
     if (result_count) {
