@@ -7415,6 +7415,26 @@ static void test_x8_local_result_binding() {
   }
 }
 
+// #10016. The FP sum belongs to the first call. Its X0 is used
+// by ADD before the two opaque result producers. Moving the sum to
+// either producer, even beside a consumed GP load, is competing evidence.
+static void test_join_local_fp_scratch() {
+  constexpr uint32_t add_fp = 0x1e612800u; // fadd d0,d0,d1
+  constexpr uint32_t nop = 0xd503201fu;
+  for (unsigned arm = 0u; arm < 4u; ++arm) {
+    const uint32_t words[] = {
+        0xa9bf7bfdu, add_fp, enc_bl(48), 0x91000400u, // add x0,x0,#1
+        arm == 1u ? add_fp : nop, enc_bl(16),
+        arm == 2u ? 0xf9400680u : nop,               // ldr x0,[x20,#8]
+        arm == 2u ? 0xb4000060u : 0xb4000073u,      // cbz x0/x19, epilogue
+        arm == 3u ? add_fp : nop, enc_bl(32), 0xa8c17bfdu, enc_ret()};
+    Built b;
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), true);
+    CHECK(b.fn.ret_abi_ambiguous == (arm == 1u || arm == 3u));
+    CHECK(!b.fn.ret_is_fp);
+  }
+}
+
 // #10016, corpus 2072. The last BL is for its effects and leaves
 // arbitrary bits in X0. The wrapper returns the value saved in D9.
 static void test_fp_reload_across_opaque_call() {
@@ -7532,7 +7552,7 @@ static void test_x8_repeated_target_vectors() {
 
     // Only one path calls the first target. At the join, V0 is a PHI
     // of the entry value and a clobber, while X0 is the field or zero.
-    const uint32_t joined[] = {
+    uint32_t joined[] = {
         enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xb40000c0u,
         enc_mov_x(0u, 1u), enc_add_x_sp(8u, 8u), enc_bl(32),
         enc_ldr_x_sp(0u, 24u), 0x14000002u, 0xd2800000u,
@@ -7565,6 +7585,18 @@ static void test_x8_repeated_target_vectors() {
     CHECK(std::strstr(r.text, "ldp q0, q1, [x9]"));
     CHECK(std::strstr(r.text, "stp q0, q1, [x9]"));
     CHECK(std::strstr(r.text, "stp q6, q7, [x10, #32]"));
+    if (same) {
+      // X0 aliases the result at the first site, then carries an integer.
+      // Applying the common declaration to the second site broke Clang.
+      joined[4] = enc_add_x_sp(8u, 8u);
+      joined[5] = enc_mov_x(0u, 8u);
+      out.init_fixed(g_site_buf, sizeof(g_site_buf));
+      scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      IrV2Result alias{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &alias) == HEX_OK && alias.validate.ok);
+      CHECK(std::strstr(alias.text, "hex_call_x8_gp8((uint64_t)("));
+      CHECK(std::strstr(alias.text, "hex_call_x8_gp1(v1, &(hex_vector_call)"));
+    }
   }
   // #10016. The other branch's ordinary BL overwrites Q0..Q7. Only
   // a common callee declaration connects that branch to the first two BLs.
@@ -7815,6 +7847,7 @@ int main() {
   test_guard_with_later_local_store();
   test_unprototyped_indirect_result();
   test_x8_local_result_binding();
+  test_join_local_fp_scratch();
   test_fp_reload_across_opaque_call();
   test_x8_gp_register_bits();
   test_x8_active_fp_input();

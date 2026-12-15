@@ -7095,7 +7095,8 @@ HexStatus build_arm64_ssa(
         }
         return stored;
       };
-      auto call_forwards_d0_with_explicit_fp_arg = [&](uint32_t rv, uint32_t cid) -> bool {
+      auto call_forwards_d0_with_explicit_fp_arg = [&](uint32_t rv, uint32_t cid,
+                                                      bool* inspected = nullptr) -> bool {
         if (cid < out->num_insts && (call_has_genuine_gp_use[cid] & kSameTargetGp)) return false;
         if (eff_opts.explicit_ret_bank != SsaBuildOptions::ExplicitRetBank::NONE) return false;
         for (uint32_t hop = 0u; rv < out->num_insts && hop < 64u; ++hop) {
@@ -7200,6 +7201,7 @@ HexStatus build_arm64_ssa(
         for (uint32_t sidx = 0u; sidx < out->num_call_snaps; ++sidx) {
           const SsaCallRegSnapshot& sn = out->call_snaps[sidx];
           if (sn.call_inst != cid) continue;
+          if (inspected) *inspected = true;
           // Every eligible V0-V7 value is scanned. A call clobber in V0 does not show
           // that the callee takes no FP/SIMD argument: it can be an earlier
           // callee's double result passed on, as in `foo(bar(), 1.0)` ->
@@ -7347,7 +7349,7 @@ HexStatus build_arm64_ssa(
                          kJoinAllUnwritten = 1024u,
                          kJoinGpUnconsumed = 2048u,
                          kJoinOpaquePostBranch = 4096u,
-                         kJoinGpPeerParamV0 = 8192u;
+                         kJoinGpPeerParamV0 = 8192u, kJoinUnknownFpPeer = 16384u;
       constexpr uint32_t kMaxReturnPairWalk = 8192u;
       auto collect_ret_x0_evidence = [&](uint32_t root, uint32_t b,
                                          bool* out_saw_phi, bool* out_oom) -> uint16_t {
@@ -7631,10 +7633,12 @@ HexStatus build_arm64_ssa(
                   // test_direct_gp_use_resolves_opaque_join, corpus idx 1561,
                   // and test_phi_read_skipped_by_correlated_branch_is_not_direct
                   // for the path-unavoidable read requirement).
-                  if (call_forwards_d0_with_explicit_fp_arg(peer, id)) {
+                  bool inspected = false;
+                  if (call_forwards_d0_with_explicit_fp_arg(peer, id, &inspected)) {
                     evidence |= kAmbiguous;
                   } else {
                     evidence |= kOpaqueForward;
+                    if (!inspected) evidence |= kJoinUnknownFpPeer;
                     const TermOp ctop = out->terms[v.block].op;
                     if (ctop == TERM_COND_FLAG || ctop == TERM_COND_ZERO ||
                         ctop == TERM_COND_BIT || ctop == TERM_SWITCH) {
@@ -7668,8 +7672,17 @@ HexStatus build_arm64_ssa(
                   (call_ret_fp_mask[cid] & 0xFu) == 0u;
               if (call_has_genuine_gp_use[cid] != 0u || non_fp_proto) {
                 evidence |= kProvenNonFpClobber;
+              } else if (func_has_fp_op()) {
+                bool inspected = false;
+                if (call_has_live_fp[cid] ||
+                    call_forwards_d0_with_explicit_fp_arg(peer, cid, &inspected) || !inspected)
+                  evidence |= kJoinUnknownFpPeer;
               }
+            } else {
+              evidence |= kJoinUnknownFpPeer;
             }
+          } else {
+            evidence |= kJoinUnknownFpPeer;
           }
         }
         if (consumed_gp_load) {
@@ -7720,8 +7733,12 @@ HexStatus build_arm64_ssa(
               unconsumed_hi_fp_def_reaches_ret()) {
             return kJoinAmbiguous;
           }
-          // Cluster C2: In non-Swift ABI with zero competing FP evidence, zero
-          // FP/SIMD ops in the function, and no unconsumed GP return arm
+          // #10016, test_join_local_fp_scratch. A scalar argument of
+          // an earlier BL does not reach a later exit through a full
+          // call clobber. Check every paired V0 producer, including
+          // those on consumed GP arms. Retain the function-wide check
+          // when an exit lacks a snapshot or has a competing FP input.
+          // Cluster C2: In non-Swift ABI with no unconsumed GP return arm
           // (preserving split/shared RET parity for constant/load vs opaque),
           // non-forwarding void/side-effect control flow or consumed-GP scratch
           // arms resolve consistently with single-path unprototyped calls.
@@ -7732,7 +7749,8 @@ HexStatus build_arm64_ssa(
           const bool non_forwarding_flow =
               (evidence & kJoinOpaquePostBranch) != 0u ||
               func_has_non_stack_side_effect();
-          if (no_unconsumed_gp_arm && no_gp_param_v0 && !func_has_fp_op() &&
+          if (no_unconsumed_gp_arm && no_gp_param_v0 &&
+              (!(evidence & kJoinUnknownFpPeer) || !func_has_fp_op()) &&
               (all_gp_arms_consumed || non_forwarding_flow)) {
             return kJoinGp;
           }

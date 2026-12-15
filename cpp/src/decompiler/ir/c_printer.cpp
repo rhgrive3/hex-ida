@@ -2096,20 +2096,23 @@ class CPrinter {
     emit_u64_dec(gp);
     emit_ch('(');
     for (uint32_t j = 1u; j <= gp; ++j) {
-      const auto& type = e->args[j]->type;
+      // #10016, test_x8_repeated_target_vectors. The wrapper takes
+      // uint64_t regardless of the declaration selected for the target.
+      // A sibling pointer argument must not cast this site's integer.
+      const auto type = printed_type(e->args[j]);
       const bool pointer = type.ptr_depth || type.kind == CTYPE_PTR;
       if (pointer) emit_c("(uint64_t)(");
-      emit_call_arg(e, j, e->args[j], depth);
+      emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 2u, depth);
       if (pointer) emit_ch(')');
       emit_c(", ");
     }
     emit_c("&(hex_vector_call){(void (*)(void))");
     emit_sv(e->text);
     emit_c(", ");
-    emit_call_arg(e, 0u, e->args[0], depth);
+    emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
     for (uint32_t j = gp + 1u; j < e->arg_count; ++j) {
       emit_c(", &");
-      emit_call_arg(e, j, e->args[j], depth);
+      emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 15u, depth);
     }
     emit_c("})");
   }
