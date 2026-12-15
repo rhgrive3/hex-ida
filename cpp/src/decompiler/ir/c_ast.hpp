@@ -211,6 +211,7 @@ struct CExpr {
   uint8_t op = 0u;        // CUnaryOp / CBinaryOp / CCmpOp / CAssignOp
   uint8_t flags = 0u;     // bit0: signed/arrow/f32, bit1: prefer_hex
   uint8_t restore_entry_gp = 0u;  // Direct register call: restore these X lanes before BL.
+  uint32_t stack_gp_sources = 0u;  // Source lane per stack helper input (four bits each, zero = unchanged).
   CType type{};
   uint64_t source_addr = 0ULL;
   uint32_t source_block = kNoVal;

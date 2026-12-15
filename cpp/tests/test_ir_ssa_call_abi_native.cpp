@@ -8395,6 +8395,44 @@ static void test_loaded_x8_paths() {
   }
 }
 
+// #10016, corpus 1894. The first BL returns the source for MOV X1,X2.
+// The second BL sees that value even if X2 is replaced by X7 in between.
+static void test_stack_gp_source_lanes() {
+  for (unsigned mode = 0u; mode < 7u; ++mode) {
+    const uint32_t first = mode == 1u ? enc_mov_x(1u, 7u) :
+                           mode == 4u ? enc_mov_x(1u, 9u) :
+                           mode == 5u ? 0x2a0203e1u : enc_mov_x(1u, 2u);
+    const uint32_t second = mode == 2u ? enc_mov_x(2u, 7u) :
+                            mode == 3u ? enc_mov_x(7u, 1u) :
+                            mode == 6u ? enc_cbz(0u, 2) : 0xd503201fu;
+    const uint32_t words[] = {
+        enc_sub_sp(32u), 0xa9017bfdu, enc_add_x_sp(29u, 16u), enc_str_x_sp(1u, 8u),
+        enc_mov_x(0u, 2u), enc_bl(32), first, second, mode == 6u ? enc_mov_x(1u, 7u) : 0xd503201fu,
+        enc_ldr_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 8u), 0xa9417bfdu, enc_add_sp(32u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode == 4u || mode == 6u) {  // X9 is unsaved. A join has no unique source lane.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const auto* producer = std::strstr(r.text, "sub_100094, hex_entry_x8,");
+    CHECK(producer);
+    const auto* call = std::strstr(producer, "hex_capture_stack_gp8(");
+    CHECK(call && std::strstr(call, "sub_100128, (void*)hex_gp[8],"));
+    if (mode == 5u) {  // MOV W1,W2 must clear the high half.
+      CHECK(std::strstr(producer, "(hex_ret_gp3_t){hex_gp[0], hex_gp[1], hex_gp[2]})"));
+      CHECK(std::strstr(producer, ".r2;"));
+      CHECK(std::strstr(call, "(uint64_t)(uint32_t)"));
+    } else {
+      CHECK(std::strstr(call, mode == 1u ? ", hex_gp[7], hex_gp[2], hex_gp[3]," :
+                              mode == 2u ? ", hex_gp[2], hex_gp[7], hex_gp[3]," :
+                                           ", hex_gp[2], hex_gp[2], hex_gp[3],"));
+    }
+    CHECK(std::strstr(call, mode == 3u ? "hex_gp[6], hex_gp[2], &(" : "hex_gp[6], hex_gp[7], &("));
+  }
+}
+
 // #10016, MOV X8,X1 selects a different saved register than an
 // untouched X8. X9 is outside the captured bank.
 static void test_stack_x8_source_lane() {
@@ -9477,6 +9515,7 @@ int main() {
   test_direct_x8_chain();
   test_loaded_x8_paths();
   test_stack_x8_source_lane();
+  test_stack_gp_source_lanes();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();

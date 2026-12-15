@@ -1799,9 +1799,10 @@ struct LoweringCtx {
     // consumes two distinct register values. The stack helper snapshots
     // X0..X7 before returning control to C. No C aggregate is
     // returned by the target or assumed to arrive through X8.
-    const bool gp_tuple = (transfer_stack || (capture && register_gp_bank(idx, *site))) &&
-        value_uses && value_uses[idx] &&
-        call_ret_plans && call_ret_plans->get(idx).kind == kRetPlanGpMulti &&
+    // #10016, test_stack_gp_source_lanes. MOV W1,W2 can use
+    // only X2 after BL. An unused X0 does not make the tuple void.
+    const bool gp_plan = call_ret_plans && call_ret_plans->get(idx).kind == kRetPlanGpMulti;
+    const bool gp_tuple = gp_plan && (transfer_stack || (capture && register_gp_bank(idx, *site))) &&
         call && call->type.equals(call_ret_plans->get(idx).call_ret_type);
     if ((result_unknown || capture) && !display_abi_gaps && (!stack_unknown || transfer_stack) && !simd_unknown &&
         (capture || site->indirect_result_offset < 0) && frame_size &&
@@ -1811,7 +1812,7 @@ struct LoweringCtx {
         // call can read Swift self instead of the helper descriptor.
         (!bridge || (site->pass_entry_vectors && (!swift_abi || transfer_stack))) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
-        value_uses && (!value_uses[idx] || pointer_result || gp_tuple || (call &&
+        value_uses && (!gp_plan || gp_tuple) && (!value_uses[idx] || pointer_result || gp_tuple || (call &&
             !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
             call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].op == OP_CALL && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->call_sig && !call->flags &&
@@ -1862,6 +1863,21 @@ struct LoweringCtx {
         args[a + first] = arg;
         params[a + first] = arg->type;
       }
+      uint32_t stack_gp_sources = 0u;
+      if (complete && transfer_stack) {
+        // #10016, test_stack_gp_source_lanes. MOV X1,X2 followed
+        // by MOV X2,X7 still needs the producer's original X2.
+        // Keep the saved bank immutable while selecting arguments.
+        for (uint32_t r = call->arg_count; r < 8u; ++r) {
+          const auto id = site->arg_value_ids[r];
+          if (id >= inst_count) { complete = false; break; }
+          const auto& v = insts[id];
+          if (v.op != OP_CALL_CLOBBER || v.imm == r) continue;
+          if (v.subop != CLOBBER_FULL || v.reg_class != REG_CLASS_GP || v.width != 64u ||
+              !v.imm || v.imm >= 8u || v.src0 >= id || site->restore_entry_gp) { complete = false; break; }
+          stack_gp_sources |= static_cast<uint32_t>(v.imm) << (4u * r);
+        }
+      }
       if (complete) {
         uint32_t n = call->arg_count + first;
         // #10016, test_x8_local_result_binding. An untouched D0 can
@@ -1882,7 +1898,7 @@ struct LoweringCtx {
         // A shared output buffer does not preclude an X0 status.
         // The bridge leaves X0 intact while saving the vector results.
         const CType result = pointer_result ? CType::u(64u) :
-                             value_uses[idx] ? call->type : CType::void_t();
+                             (gp_tuple || value_uses[idx]) ? call->type : CType::void_t();
         CExpr* bound = call->lhs
             ? builder->make_indirect_call(call->lhs, args, n, result, ins.pc, ins.block)
             : builder->make_call(call->text, args, n, result, ins.pc, ins.block);
@@ -1893,6 +1909,7 @@ struct LoweringCtx {
           if (bound->call_sig) {
             if (transfer_stack) {
               bound->outgoing_stack_bytes = private_stack_bytes;
+              bound->stack_gp_sources = stack_gp_sources;
               if (stack_receiver != kNoVal) {
                 bound->rhs = build_val_expr(stack_receiver, depth + 1u);
                 if (!bound->rhs || bound->rhs->kind != CEXPR_VAR) return nullptr;

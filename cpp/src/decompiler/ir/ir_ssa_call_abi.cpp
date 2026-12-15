@@ -2750,8 +2750,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               if (gp) walk.stack_child[i] |= 1u << r;
               return true;
             }
+            // #10016, test_stack_gp_source_lanes (1894). MOV X1,X2
+            // after BL selects saved X2. Only the stack helper accepts
+            // a per-lane mapping. A PHI may select different registers,
+            // so require the clobber itself in the snapshot, paired
+            // with the same call's vector producer by CallBankPeers.
+            const bool copied = gp && site.outgoing_frame_bytes && &v == &fn.insts[value] &&
+                v.width == 64u && v.imm > 0u && v.imm < 8u && v.src0 < value;
             return v.op == OP_CALL_CLOBBER && v.subop == CLOBBER_FULL &&
-                   v.reg_class == (gp ? REG_CLASS_GP : REG_CLASS_VEC) && v.imm == r &&
+                   v.reg_class == (gp ? REG_CLASS_GP : REG_CLASS_VEC) && (v.imm == r || copied) &&
                    enqueue(v.src0);
           }, nullptr, &peers) && peers.agree;
         };

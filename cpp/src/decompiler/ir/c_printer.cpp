@@ -2525,7 +2525,11 @@ class CPrinter {
       for (uint32_t r = gp; r < 8u; ++r) {
         emit_sv(cur_func_->arm64_x8_gp_name);
         emit_ch('[');
-        emit_u64_dec(r);
+        // #10016, test_stack_gp_source_lanes. Read the selected
+        // post-BL lane, even when two arguments use the same X2.
+        const auto source = (e->stack_gp_sources >> (4u * r)) & 15u;
+        if (source >= 8u) { declaration_conflict_ = true; return; }
+        emit_u64_dec(source ? source : r);
         emit_c("], ");
       }
     }
