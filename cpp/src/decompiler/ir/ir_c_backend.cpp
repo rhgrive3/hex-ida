@@ -1736,6 +1736,15 @@ struct LoweringCtx {
     return other ? hex::StringView("__unknown_fp_alt") : hex::StringView("__unknown_fp");
   }
 
+  // #10016, test_register_gp_results (2647, 3348, 3354, 3529).
+  // BL followed by ADD X1,X0,X1 needs both post-call lanes. A direct
+  // register bridge restoring a GP suffix already has a writable bank.
+  // Use the same snapshot as a stack bridge, never a C aggregate ABI.
+  bool register_gp_bank(uint32_t idx, const SsaCallSite& site) const {
+    return insts[idx].op == OP_CALL && !site.outgoing_frame_bytes &&
+        !site.unprototyped_stack_args_unknown && !site.forward_entry_gp_tail && site.bridge_gp_prefix < 8u;
+  }
+
   CExpr* build_call_expr(uint32_t idx, uint32_t depth) const {
     const SsaCallSite* site = find_call_site(call_abi, idx);
     const bool stack_unknown = site && (site->unprototyped_stack_args_unknown || site->outgoing_frame_bytes);
@@ -1780,7 +1789,8 @@ struct LoweringCtx {
     // consumes two distinct register values. The stack helper snapshots
     // X0..X7 before returning control to C. No C aggregate is
     // returned by the target or assumed to arrive through X8.
-    const bool stack_gp = transfer_stack && value_uses && value_uses[idx] &&
+    const bool gp_tuple = (transfer_stack || (capture && register_gp_bank(idx, *site))) &&
+        value_uses && value_uses[idx] &&
         call_ret_plans && call_ret_plans->get(idx).kind == kRetPlanGpMulti &&
         call && call->type.equals(call_ret_plans->get(idx).call_ret_type);
     if ((result_unknown || capture) && !display_abi_gaps && (!stack_unknown || transfer_stack) && !simd_unknown &&
@@ -1791,7 +1801,7 @@ struct LoweringCtx {
         // call can read Swift self instead of the helper descriptor.
         (!bridge || (site->pass_entry_vectors && (!swift_abi || transfer_stack))) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
-        value_uses && (!value_uses[idx] || pointer_result || stack_gp || (call &&
+        value_uses && (!value_uses[idx] || pointer_result || gp_tuple || (call &&
             !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
             call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].op == OP_CALL && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->call_sig && !call->flags &&
@@ -1867,9 +1877,9 @@ struct LoweringCtx {
             ? builder->make_indirect_call(call->lhs, args, n, result, ins.pc, ins.block)
             : builder->make_call(call->text, args, n, result, ins.pc, ins.block);
         if (bound) {
-          const uint8_t stacked_results = stack_gp ? call_ret_plans->get(idx).piece_count : 0u;
+          const uint8_t gp_results = gp_tuple ? call_ret_plans->get(idx).piece_count : 0u;
           bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n,
-                                                   false, bind_x8, bridge, stacked_results);
+                                                   false, bind_x8, bridge, gp_results);
           if (bound->call_sig) {
             if (transfer_stack) {
               bound->outgoing_stack_bytes = private_stack_bytes;
@@ -1902,7 +1912,7 @@ struct LoweringCtx {
             // for the store, but BL must receive X0.
             entry_stub_saves_x8 |= transfer_stack || pass_entry_x8;
             forward_entry_vectors |= forward;
-            if (stack_gp) needs_gp_bank = true;
+            if (gp_tuple) needs_gp_bank = true;
             if (site->zero_q0) bound->flags |= kCExprFlagZeroQ0;
             if (bridge && call->arg_count < 8u) {
               needs_gp_bank = true;
@@ -2752,10 +2762,11 @@ struct LoweringCtx {
               ? call_ret_plans->get(idx).kind != kRetPlanNone
               : call_ret_plans->get(idx).kind == kRetPlanVec128));
     // #10016, test_stack_gp_results. Keep the direct BL address for
-    // the stack bridge. A typed C call returning three or four words
+    // the register or stack bridge. A typed C call returning three or four words
     // would introduce a hidden result buffer that the target never saw.
     if (has_unproto_ret_plan && !fail_closed_unproto_decl && !direct_call_sig && !display_abi_gaps &&
-        site && !site->has_proto && site->capture_call_outputs && site->outgoing_frame_bytes &&
+        site && !site->has_proto && site->capture_call_outputs &&
+        (site->outgoing_frame_bytes || register_gp_bank(idx, *site)) &&
         call_ret_plans->get(idx).kind == kRetPlanGpMulti)
       return builder->make_call(direct_callee, arg_buf, argc, effective_call_ret(), ins.pc, ins.block);
     // #10016, test_x8_zero_q0_after_call. The bridge writes the

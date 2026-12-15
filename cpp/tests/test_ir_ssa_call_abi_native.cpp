@@ -8524,6 +8524,35 @@ static void test_stack_gp_results() {
   CHECK(std::strstr(second, ", (hex_ret_gp2_t){hex_gp[0], hex_gp[1]})"));
 }
 
+// #10016, corpus 3348 and 3529. The second BL both consumes
+// the saved GP suffix and replaces it. Snapshot once, before the last BL.
+static void test_register_gp_results() {
+  for (uint32_t lane = 1u; lane <= 4u; ++lane) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), enc_bl(48), enc_bl(32), 0x8b000001u | (lane << 16u),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (lane == 4u) {  // X4 has no matching tuple member.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    const auto* call = std::strstr(r.text, " = (hex_capture_x8_gp1(");
+    CHECK(call && !std::strstr(call + 1, " = (hex_capture_x8_gp1("));
+    CHECK(std::strstr(call, "(void*)hex_gp[8], &in_q0_q3, &in_q4_q7, hex_gp}), "));
+    const auto* tuple = std::strstr(call, lane == 3u ?
+        "(hex_ret_gp4_t){hex_gp[0], hex_gp[1], hex_gp[2], hex_gp[3]})" : lane == 2u ?
+        "(hex_ret_gp3_t){hex_gp[0], hex_gp[1], hex_gp[2]})" :
+        "(hex_ret_gp2_t){hex_gp[0], hex_gp[1]})");
+    CHECK(tuple && std::strstr(tuple, ".r0;"));
+    const auto* member = std::strstr(tuple, lane == 3u ? ".r3;" : lane == 2u ? ".r2;" : ".r1;");
+    CHECK(member && std::strstr(member, "hex_capture_x8_gp2("));
+  }
+}
+
 // #10016, corpus 1063, 1516 and 2694. A subsequent LDR can
 // infer a pointer or pointer-to-pointer for a captured X0. Both
 // register bridges return raw X0, even for a BLR or a separate X8 write.
@@ -9380,6 +9409,7 @@ int main() {
   test_x8_capture_predecessor_join();
   test_bridge_pointer_result();
   test_stack_gp_results();
+  test_register_gp_results();
   test_x8_capture_join();
   test_x8_capture_through_branches();
   test_forward_captured_x8();
