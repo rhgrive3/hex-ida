@@ -2692,6 +2692,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const auto& site = sites[walk.stack_node[i]];
         const auto id = site.call_inst_id;
         const auto* snap = snapshot(id);
+        // #10016 / 4934513594, test_x8_capture_loaded_target.
+        // The vector helper uses X20 for its own context. Only the
+        // stack helper restores Swift self before branching to the target.
+        if (variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64 &&
+            !site.outgoing_frame_bytes) return false;
         if (!snap || site.bridge_gp_prefix > 8u || site.ret_only_bound ||
             (site.unprototyped_stack_args_unknown && !site.outgoing_frame_bytes) ||
             (fn.insts[id].op == OP_CALL && site.target == fn.base_addr) ||

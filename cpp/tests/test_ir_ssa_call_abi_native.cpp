@@ -8105,6 +8105,32 @@ static void test_x8_capture_loaded_target() {
     const auto* producer = std::strstr(read, "(void (*)(void))v4, v4, &in_q0_q3, &in_q4_q7, hex_gp}");
     CHECK(producer && std::strstr(producer, "sub_10009C, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}"));
     CHECK(std::strstr(r.text, "ldr x1, [x11, #8]"));
+
+    // #10016 / 4934513594. The target can read [X20+8]. Passing
+    // the bridge context in X20 would expose the wrong object.
+    const uint32_t method[] = {0xf9400680u, enc_ret()};  // LDR X0,[X20,#8]
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.base_addr = kBase;
+    in.words = method;
+    in.word_count = 2u;
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK);
+    CHECK(std::strstr(r.text, "swift_self[1]"));
+    out.reset();
+    scratch.reset();
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_ERR_UNSUPPORTED);
+    CHECK(!r.validate.ok && r.validate.unknown_arg_count > 0u);
+    out.reset();
+    scratch.reset();
+    in.output_intent = IrV2OutputIntent::Display;
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK);
+    CHECK(std::strstr(r.text, "unresolved X8 indirect result") && !std::strstr(r.text, "hex_vector_call"));
   }
 }
 
