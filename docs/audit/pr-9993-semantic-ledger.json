@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 165,
+    "unresolved": 160,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -55,6 +55,7 @@
     "contract_reconciled_round70": 2,
     "contract_reconciled_round72": 4,
     "contract_reconciled_round67": 2,
+    "contract_reconciled_round74": 5,
     "bounded_execution_repaired_round37": 4,
     "bounded_execution_retained_round35": 10,
     "contract_reconciled_round35": 1,
@@ -2206,42 +2207,102 @@
     {
       "batch": 6,
       "path": "js/analysis/types/core/dirty-cone.js",
-      "blob": "9affbf12b9109de4989d3b4745e6c451a02f0ba8",
+      "blob": "71a4f198cc7aa8b99228761eb1f93b0e480735ed",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "contract_reconciled_round74",
+      "note": "Canonical decimal, BigInt and hexadecimal keys work in lookup and removal. Invalidation removes reciprocal edges for intersecting functions only; explicit empty or reversed function spans keep references, and omitted-end fallback is unchanged.",
+      "round74Evidence": {
+        "head": "888968adb68e804addcb90991b95a2116adf4a79",
+        "baseBlob": "1f0fcfb02be91b2058d97ccac30c53c1dc6d998d",
+        "sourceBlob": "95ec156a6cee4a76a5b67e4a4d1d73f4d5801298",
+        "previousPrBlob": "61868e68e85579e01acb6ad771368ece7791ae88",
+        "testedBlob": "71a4f198cc7aa8b99228761eb1f93b0e480735ed",
+        "replay": "docs/audit/repro-pr-9993-a136-a137.mjs",
+        "replayBlob": "97b5a36439f9f277227a669a1aa7bbf228ccc235",
+        "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
+        "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      }
     },
     {
       "batch": 8,
       "path": "js/analysis/types/core/dirty-cone.js",
-      "blob": "9affbf12b9109de4989d3b4745e6c451a02f0ba8",
+      "blob": "71a4f198cc7aa8b99228761eb1f93b0e480735ed",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "contract_reconciled_round74",
+      "note": "Independent directional visited sets retain breadth-first ordering by distance and upstream tie convention. A nearer node cannot be displaced by a farther node under a shared cap. Repeated and zero-valued seeds and normalized bounds retain the previous intended behavior.",
+      "round74Evidence": {
+        "head": "888968adb68e804addcb90991b95a2116adf4a79",
+        "baseBlob": "1f0fcfb02be91b2058d97ccac30c53c1dc6d998d",
+        "sourceBlob": "3365f7f61d0626112d3e8edfdbd6bf2d1e05215c",
+        "previousPrBlob": "61868e68e85579e01acb6ad771368ece7791ae88",
+        "testedBlob": "71a4f198cc7aa8b99228761eb1f93b0e480735ed",
+        "replay": "docs/audit/repro-pr-9993-a136-a137.mjs",
+        "replayBlob": "97b5a36439f9f277227a669a1aa7bbf228ccc235",
+        "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
+        "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      }
     },
     {
       "batch": 4,
       "path": "js/analysis/types/core/global-type-map.js",
-      "blob": "a358d1824451f0244ad3e30c2926585de2eff5c3",
+      "blob": "19a5a2b208b3408542f52f129b6c723cb0d40a0c",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round74",
+      "note": "Preserve exact dimensions above 32 bits, nearest containing global and exclusion of padded tails. A pinned rename no longer truncates an explicitly larger byte extent.",
+      "round74Evidence": {
+        "head": "888968adb68e804addcb90991b95a2116adf4a79",
+        "baseBlob": "32933a2c4ef0c2ffe9e93dfd7de4d172bc46461b",
+        "sourceBlob": "bbdfe665699b875777e60b766b2973c05a9b0a4a",
+        "previousPrBlob": "645c738d2739efe4c31b40f7cb1ab7454234093f",
+        "testedBlob": "19a5a2b208b3408542f52f129b6c723cb0d40a0c",
+        "replay": "docs/audit/repro-pr-9993-a138-a140.mjs",
+        "replayBlob": "5b36ceb54cf2841f519ef151d7fe3d028e39f95b",
+        "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
+        "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      }
     },
     {
       "batch": 6,
       "path": "js/analysis/types/core/global-type-map.js",
-      "blob": "a358d1824451f0244ad3e30c2926585de2eff5c3",
+      "blob": "19a5a2b208b3408542f52f129b6c723cb0d40a0c",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round74",
+      "note": "Preserve stride when a record is resized, keep interval prefix semantics when expanding or shrinking, and round-trip stored shifted types. Fractional positive sizes no longer create an invisible zero-sized definition.",
+      "round74Evidence": {
+        "head": "888968adb68e804addcb90991b95a2116adf4a79",
+        "baseBlob": "32933a2c4ef0c2ffe9e93dfd7de4d172bc46461b",
+        "sourceBlob": "b184f4ca07a03ab4fe41b64ad05ec5815000424e",
+        "previousPrBlob": "645c738d2739efe4c31b40f7cb1ab7454234093f",
+        "testedBlob": "19a5a2b208b3408542f52f129b6c723cb0d40a0c",
+        "replay": "docs/audit/repro-pr-9993-a138-a140.mjs",
+        "replayBlob": "5b36ceb54cf2841f519ef151d7fe3d028e39f95b",
+        "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
+        "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      }
     },
     {
       "batch": 8,
       "path": "js/analysis/types/core/global-type-map.js",
-      "blob": "a358d1824451f0244ad3e30c2926585de2eff5c3",
+      "blob": "19a5a2b208b3408542f52f129b6c723cb0d40a0c",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "contract_reconciled_round74",
+      "note": "Exact BigInt ownership retains interior cross-references; disallow element queries outside the real byte extent and inexact shifts from rounding into a false match. Explicit invalid stride keeps conservative one-byte fallback; missing stride still defaults to eight bytes.",
+      "round74Evidence": {
+        "head": "888968adb68e804addcb90991b95a2116adf4a79",
+        "baseBlob": "32933a2c4ef0c2ffe9e93dfd7de4d172bc46461b",
+        "sourceBlob": "67c8214b6a9d01a9defaa01d8ce149d03779a4c3",
+        "previousPrBlob": "645c738d2739efe4c31b40f7cb1ab7454234093f",
+        "testedBlob": "19a5a2b208b3408542f52f129b6c723cb0d40a0c",
+        "replay": "docs/audit/repro-pr-9993-a138-a140.mjs",
+        "replayBlob": "5b36ceb54cf2841f519ef151d7fe3d028e39f95b",
+        "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
+        "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      }
     },
     {
       "batch": 4,
@@ -12299,5 +12360,14 @@
     "remaining": 184,
     "provisional": 0,
     "execution": "Local deep audit suite 21/21 and independent 2640 synthetic integer comparison outcomes. Related pre-existing full pipeline case is not counted as fixed."
+  },
+  "round74": {
+    "head": "888968adb68e804addcb90991b95a2116adf4a79",
+    "previousLedger": "22911319330ddf913ef668c5e151b517414c71b3",
+    "resolvedUnresolved": 5,
+    "resolvedProvisional": 0,
+    "remaining": 179,
+    "provisional": 0,
+    "execution": "Track 7 checks 30/30, earlier registered dirty-cone replay 2/2, independent oracles: 23040 directional and capped traversal outcomes, 34580 global interval and shift pairs. Local only."
   }
 }

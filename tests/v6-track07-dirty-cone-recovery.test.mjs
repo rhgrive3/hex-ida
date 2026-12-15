@@ -366,6 +366,60 @@ test('Characterization #9993 batches 6 and 8: dirty-cone identity and invalidati
   assert.deepEqual(index.computeDirtyCone(['a','b']).blockedByPolymorphic,[]);
 });
 
+test('#9993 batch 6: empty function spans do not remove unrelated references', () => {
+  const index = new DirtyConeIndex();
+  for (const id of ['empty', 'reversed', 'valid']) {
+    index.addCallEdge(id, id);
+    index.addCallEdge('left', id);
+    index.addCallEdge(id, 'right');
+    index.addGlobalRef(' 0x10 ', id);
+    index.addStructRef('A', id);
+    index.setPinMask(id, 1);
+    index.setPolymorphic(id);
+  }
+  assert.deepEqual(index.invalidateAddressRange(10, 20, [
+    { id: 'empty', startVa: 13, endVa: 13 },
+    { id: 'reversed', startVa: 19, endVa: 17 },
+    { id: 'valid', start_va: 8, end_va: 11 },
+  ]), ['valid']);
+  const kept = ['empty', 'reversed'];
+  assert.deepEqual([...index.calleesOf.get('left')], kept);
+  assert.deepEqual([...index.callersOf.get('right')], kept);
+  assert.deepEqual([...index.structRefs.get('A')], kept);
+  assert.deepEqual([...index.pinMasks.keys()], kept);
+  assert.deepEqual([...index.polymorphicFuncs], kept);
+  assert.deepEqual(index.computeDirtyCone({ kind: 'global', va: 16n }, { maxNodes: 2 }).ordered, kept);
+  assert.ok(!index.calleesOf.has('valid') && !index.callersOf.has('valid'));
+  assert.deepEqual(index.invalidateAddressRange(10, 20, [{ id: 'unknown', startVa: 14 }]), ['unknown']);
+});
+
+test('#9993 batch 8: unequal frontier widths cannot displace nearer nodes from either wave', () => {
+  for (const flip of [false, true]) {
+    const index = new DirtyConeIndex();
+    const edge = (a, b) => flip ? index.addCallEdge(b, a) : index.addCallEdge(a, b);
+    edge('a', 0);
+    edge('b', 0);
+    edge('c', 0);
+    edge('near', 'c');
+    edge(0, 'x');
+    edge('x', 'y');
+    edge('y', 'far');
+    const repeated = [0, { kind: 'func', funcId: 0 }];
+    const seed = { kind: 'multi', seeds: [repeated, repeated] };
+    const all = index.computeDirtyCone(seed, { syncBudget: 7.9 });
+    assert.deepEqual(all.ordered.map(id => all.distances.get(id)), [0, 1, 1, 1, 1, 2, 2, 3]);
+    assert.deepEqual(all.ordered.slice(0, 5), flip ? [0, 'x', 'a', 'b', 'c'] : [0, 'a', 'b', 'c', 'x']);
+    assert.deepEqual(all.asyncWave, ['far']);
+    assert.ok(all.syncWave.includes('near'));
+    const capped = index.computeDirtyCone(0, { budget: 7.9 });
+    assert.equal(capped.truncated, true);
+    assert.deepEqual(capped.ordered, all.syncWave);
+    edge('far', 'c');
+    const closer = index.computeDirtyCone(0);
+    assert.deepEqual(closer.meta.get('far'), { depth: 2, dir: flip ? 'downstream' : 'upstream' });
+  }
+});
+
 // 4. type-transaction.js + Round 1 regressions
 // ---------------------------------------------------------------------------
 test('type-transaction: atomic commit/rollback, exception-safe undo/redo, array deltas, prototype guard & BigInt/Map/Set clone', () => {
@@ -604,6 +658,53 @@ test('#9993 batches 4/6/8: exact large global dimensions, nested ranges and unsa
   assert.equal(gmap.set(tail,{arrayLen:1,elementStride:4,byteSize:8}).ok,true);
   assert.equal(gmap.queryAddress(tail+6n).isArray,false);
   assert.equal(gmap.queryAddress(tail+6n).elementOffset,6);
+});
+
+test('#9993 batches 4/6: metadata edits preserve padded extents and resizing rebuilds nesting', () => {
+  const map = new GlobalTypeMap();
+  const base = 0x20000000000001n;
+  const edit = spec => map.set(base, { ...spec, confidence: TYPE_CONFIDENCE.USER_PINNED });
+  assert.ok(edit({ arrayLen: 2, elementStride: 4, byteSize: 12, shiftDelta: -3 }).ok);
+  map.set(base + 3n, { byteSize: 2 });
+  assert.equal(map.queryAddress(base + 3n).baseVa, base + 3n);
+  assert.equal(map.queryAddress(base + 11n).isArray, false);
+  assert.ok(edit({ name: 'renamed' }).ok);
+  assert.equal(map.get(base).byteSize, 12);
+  assert.equal(map.queryAddress(base + 11n).entry.name, 'renamed');
+  assert.equal(edit({ byteSize: 6 }).entry.elementStride, 4);
+  assert.equal(map.queryAddress(base + 6n), null);
+  assert.equal(map.queryAddress(base + 5n).arrayIndex, 1);
+  assert.equal(edit({ arrayLen: 3 }).entry.byteSize, 12);
+  assert.equal(map.queryAddress(base + 11n).arrayIndex, 2);
+  assert.equal(map.queryShifted(base + 8n, -3).adjustedVa, base + 11n);
+  assert.equal(map.set(base, { byteSize: 1 }).ok, false);
+  const restored = GlobalTypeMap.fromNotesTypes(JSON.parse(JSON.stringify(map.toNotesTypes())));
+  assert.deepEqual(restored.toNotesTypes(), map.toNotesTypes());
+});
+
+test('#9993 batch 8: array starts respect extent, interior references go to the nearest owner', () => {
+  const map = new GlobalTypeMap();
+  const base = 0x20000000000001n;
+  const outer = map.set(base, { arrayLen: 4, elementStride: 4, byteSize: 8 }).entry;
+  const inner = map.set(base + 1n, { byteSize: 3 }).entry;
+  assert.equal(map.addXref(base + 2n, 'A'), inner);
+  assert.equal(map.addXref(base + 5n, 'B'), outer);
+  assert.equal(map.size, 2);
+  assert.equal(map.queryArrayElement(base, 1).elementVa, base + 4n);
+  assert.equal(map.queryArrayElement(base, 2), null);
+  assert.equal(map.queryAddress(base + 8n), null);
+  assert.equal(map.set(0, { byteSize: 0.25 }).entry.byteSize, 1);
+  assert.equal(map.queryAddress(0).baseVa, 0n);
+  assert.equal(map.queryAddress(1), null);
+});
+
+test('#9993 batches 4/6/8: a rounded shift cannot manufacture a match at zero', () => {
+  const map = new GlobalTypeMap();
+  map.set(0, { byteSize: 1 });
+  assert.equal(map.queryShifted(0x20000000000000n, 0x20000000000001n), null);
+  assert.equal(map.queryShifted(42n, 42.5).baseVa, 0n);
+  assert.equal(map.queryShifted(0n, 1), null);
+  assert.equal(map.queryShifted('not a number', 0), null);
 });
 
 // 7. manual-segment-map.js + Round 1 BSS_ZERO & 40B HexManualSegment POD

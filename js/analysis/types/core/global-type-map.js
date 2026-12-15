@@ -24,6 +24,13 @@ function vaKeyHex(vaBig) {
   return `0x${vaBig.toString(16)}`;
 }
 
+// Shift metadata and member offsets are exposed as Numbers. Never use a
+// rounded displacement to select a different containing record.
+function normalizedShift(value) {
+  const delta = Math.trunc(Number(value));
+  return Number.isSafeInteger(delta) ? delta : null;
+}
+
 export class GlobalTypeMap {
   constructor() {
     /** @type {Map<bigint, any>} */
@@ -67,11 +74,17 @@ export class GlobalTypeMap {
 
     const rawArrayLen = Number(spec.arrayLen ?? existing?.arrayLen ?? 0);
     const arrayLen = Number.isFinite(rawArrayLen) && rawArrayLen > 0 ? Math.trunc(rawArrayLen) : 0;
-    const rawStride = Number(spec.elementStride ?? spec.stride ?? spec.byteSize ?? existing?.elementStride ?? 8);
+    // Resizing an existing array changes its extent, not its element stride.
+    const priorStride = existing?.arrayLen > 0 && arrayLen > 0 ? existing.elementStride : undefined;
+    const rawStride = Number(
+      spec.elementStride ?? spec.stride ?? priorStride ?? spec.byteSize ?? existing?.elementStride ?? 8
+    );
     const elementStride = Number.isFinite(rawStride) && rawStride >= 1 ? Math.trunc(rawStride) : 1;
-    const rawByteSize = Number(spec.byteSize);
+    // Keep explicit padding on metadata-only edits; recompute when the layout changes.
+    const sameLayout = existing && existing.arrayLen === arrayLen && existing.elementStride === elementStride;
+    const rawByteSize = Number(spec.byteSize ?? (sameLayout ? existing.byteSize : undefined));
     const byteSize =
-      Number.isFinite(rawByteSize) && rawByteSize > 0
+      Number.isFinite(rawByteSize) && rawByteSize >= 1
         ? Math.trunc(rawByteSize)
         : arrayLen > 0
           ? arrayLen * elementStride
@@ -99,7 +112,7 @@ export class GlobalTypeMap {
           : spec.authority ?? existing?.authority ?? AUTHORITY_LEVEL.AUTO_TYPE,
       confidence: incConf,
       structSeedId: spec.structSeedId ?? existing?.structSeedId ?? null,
-      shiftDelta: Number.isFinite(Number(spec.shiftDelta ?? existing?.shiftDelta ?? 0)) ? Math.trunc(Number(spec.shiftDelta ?? existing?.shiftDelta ?? 0)) : 0,
+      shiftDelta: normalizedShift(spec.shiftDelta ?? existing?.shiftDelta ?? 0) ?? 0,
       xrefs: existing?.xrefs ? new Map(existing.xrefs) : new Map(),
     };
 
@@ -211,19 +224,20 @@ export class GlobalTypeMap {
   queryShifted(ptrVa, shiftDelta) {
     let ptrBig;
     try { ptrBig = toBigIntVa(ptrVa); } catch { return null; }
-    const rawDelta = shiftDelta == null ? 0 : Number(shiftDelta);
-    if (!Number.isFinite(rawDelta)) return null;
-    const delta = BigInt(Math.trunc(rawDelta));
-    const adjustedVa = ptrBig - delta;
+    const delta = normalizedShift(shiftDelta ?? 0);
+    if (delta === null) return null;
+    const adjustedVa = ptrBig - BigInt(delta);
     if (adjustedVa < 0n) return null;
     const hit = this.queryAddress(adjustedVa);
     if (!hit) return null;
+    const memberOffset = Number(ptrBig - hit.baseVa);
+    if (!Number.isSafeInteger(memberOffset)) return null;
     return {
       ...hit,
       ptrVa: ptrBig,
-      shiftDelta: Number(delta),
+      shiftDelta: delta,
       adjustedVa,
-      memberOffset: Number(ptrBig - hit.baseVa),
+      memberOffset,
     };
   }
 
@@ -235,7 +249,9 @@ export class GlobalTypeMap {
     if (!entry || entry.arrayLen <= 0) return null;
     const idx = Number(index);
     if (!Number.isInteger(idx) || idx < 0 || idx >= entry.arrayLen) return null;
-    const elemVa = entry.va + BigInt(idx) * BigInt(entry.elementStride);
+    const offset = BigInt(idx) * BigInt(entry.elementStride);
+    if (offset >= BigInt(entry.byteSize)) return null;
+    const elemVa = entry.va + offset;
     return {
       entry,
       baseVa: entry.va,

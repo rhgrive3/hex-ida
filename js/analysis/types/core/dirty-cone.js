@@ -108,7 +108,10 @@ export class DirtyConeIndex {
     const affected = [];
     for (const fn of funcRanges || []) {
       const fStart = BigInt(fn.startVa ?? fn.start_va ?? 0);
-      const fEnd = BigInt(fn.endVa ?? fn.end_va ?? fStart);
+      const explicitEnd = fn.endVa ?? fn.end_va;
+      const fEnd = BigInt(explicitEnd ?? fStart);
+      // Empty/reversed spans cannot intersect. Keep the existing point fallback for unknown ends.
+      if (explicitEnd != null && fEnd <= fStart) continue;
       if (fStart < end && fEnd > start) {
         const funcId = fn.funcId ?? fn.id ?? fStart;
         affected.push(funcId);
@@ -246,19 +249,21 @@ export class DirtyConeIndex {
           }
           visited.set(nxt, { depth: depth + 1, dir });
           ordered.push(nxt);
-        } else if (depth + 1 < visited.get(nxt).depth) {
-          visited.get(nxt).depth = depth + 1;
         }
         queue.push({ id: nxt, depth: depth + 1 });
       }
     };
 
     while ((upHead < upQueue.length || downHead < downQueue.length) && !truncated) {
-      if (upHead < upQueue.length) {
+      // Advance only the shallowest frontier. Keep upstream-first interleaving
+      // on ties so the first visit records both the shortest depth and its direction.
+      const up = upQueue[upHead];
+      const down = downQueue[downHead];
+      if (up && (!down || up.depth <= down.depth)) {
         const cur = upQueue[upHead++];
         expandNeighbors(cur.id, cur.depth, maxUpstreamDepth, this.callersOf, 'upstream', upQueue, upVisited);
       }
-      if (!truncated && downHead < downQueue.length) {
+      if (!truncated && down && (!up || down.depth <= up.depth)) {
         const cur = downQueue[downHead++];
         expandNeighbors(
           cur.id,
