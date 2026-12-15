@@ -512,6 +512,53 @@ static void test_declaration_and_selector_names() {
   }
 }
 
+static void test_empty_and_long_label_display() {
+  UserDecompileContext ctx{};
+  ctx.reset();
+  CHECK(ctx.set_func("", 0u, "void", 4u) == HEX_OK);
+  IrNamingConfig cfg{};
+  cfg.func_addr = 31u;
+  cfg.default_func_name = "ignored";
+  cfg.default_func_name_len = 0u;
+  IrBuilder b;
+  b.add(OP_CALL, 64u, kNoVal, kNoVal, kNoVal, 42u);
+  b.add(OP_TAILCALL, 64u, kNoVal, kNoVal, kNoVal, 42u);
+  b.add(OP_ADDR_GLOBAL, 64u, kNoVal, kNoVal, kNoVal, 42u);
+  const TilAddrSymbol blanks[] = {{31u, "", 0u}, {42u, "ignored", 0u}};
+  TilSymbolTable til{};
+  til.addr_syms = blanks;
+  til.addr_sym_count = 2u;
+  IrCallSymbolEntry calls[3]{};
+  IrNameTable table{};
+  table.calls = calls;
+  table.call_cap = 3u;
+  assign_ir_names(b.insts, b.count, &ctx, &til, &cfg, &table);
+  CHECK(table.call_count == 3u && table.til_name_count == 0u);
+  CHECK(!table.func_named_by_til && !table.func_renamed_by_user);
+  CHECK(table.func_name_len == 6u && std::strcmp(table.func_name, "sub_1F") == 0);
+  for (uint32_t i = 0; i < 3u; ++i) {
+    CHECK(!calls[i].from_til && !calls[i].from_user_ctx);
+    CHECK(calls[i].name_len == 6u && std::strcmp(calls[i].name, i == 2u ? "unk_2A" : "sub_2A") == 0);
+  }
+
+  // Empty entries do not hide a later label. Calls retain more text than declarations.
+  char name[kIrSymbolCap + 6u]{};
+  constexpr uint32_t len = sizeof(name) - 1u;
+  std::memset(name, 'a', len);
+  const TilAddrSymbol labels[] = {{31u, "", 0u}, {31u, name, len}, {42u, "", 0u}, {42u, name, len}};
+  til.addr_syms = labels;
+  til.addr_sym_count = 4u;
+  assign_ir_names(b.insts, b.count, &ctx, &til, &cfg, &table);
+  CHECK(table.call_count == 3u && table.til_name_count == 4u);
+  CHECK(table.func_named_by_til && !table.func_renamed_by_user);
+  CHECK(table.func_name_len == kIrSymbolCap - 1u && table.func_name[kIrSymbolCap - 1u] == '\0');
+  CHECK(std::memcmp(table.func_name, name, kIrSymbolCap - 1u) == 0);
+  for (const auto& call : calls) {
+    CHECK(call.from_til && !call.from_user_ctx);
+    CHECK(call.name_len == len && std::memcmp(call.name, name, sizeof(name)) == 0);
+  }
+}
+
 static void test_ida_naming_user_ctx_til_and_collisions() {
   IrBuilder b;
   // Intentionally insert params out of ABI order (x1 before x0) to test deterministic ABI sorting.
@@ -1117,6 +1164,7 @@ int main() {
   test_magic_division_and_modulo();
   test_mba_simplifier_integration();
   test_declaration_and_selector_names();
+  test_empty_and_long_label_display();
   test_ida_naming_user_ctx_til_and_collisions();
   test_objc_and_swift_lowering();
   test_two_run_determinism();
