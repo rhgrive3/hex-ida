@@ -623,7 +623,6 @@ struct LoweringCtx {
   SelfCallRecord* self_calls = nullptr;
   uint32_t* self_call_count = nullptr;
   uint32_t self_call_cap = 0u;
-  bool recursive_entry = false;
   bool* uses_arm64_fp_to_int = nullptr;
   bool* uses_math_header = nullptr;
   bool* uses_arm64_fp_minmax = nullptr;
@@ -9479,6 +9478,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (callee_in_used[kSlotX0 + r]) func_ast.arm64_stack_saved_gp |= 1u << r;
   }
   if (input.hfa_count && input.hfa_count < 4u) {
+    // #10016 / 4933638775, test_display_local_hfa_candidates.
+    // BL self after changing D10 would re-enter the stub and overwrite
+    // the snapshot argument with physical D10. Enforce the SSA leaf
+    // restriction here too, including direct users of the C backend.
+    if (self_call_count || recursive_entry) ++res.unhandled_op_count;
     func_ast.arm64_hfa_prefix = input.hfa_count;
     for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
       if (!callee_in_used[sl]) continue;

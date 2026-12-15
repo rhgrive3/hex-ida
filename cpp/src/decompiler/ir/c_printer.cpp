@@ -2127,9 +2127,15 @@ class CPrinter {
       const auto& t = func.params[i].type;
       const bool scalar = !t.ptr_depth && t.kind == CTYPE_FLOAT &&
                           (t.width_bits == 32u || t.width_bits == 64u);
+      // #10016 / 4933634791, test_display_local_hfa_candidates.
+      // STR Q0,[X0] before an HFA return consumes one SIMD argument.
+      // Only the vector typedef emitted by this backend has that ABI.
+      const bool vector = func.arm64_vec128_typedef && !t.ptr_depth &&
+                          t.kind == CTYPE_CUSTOM && t.width_bits == 128u &&
+                          t.custom_name == hex::StringView("hex_vec128_t", 12u);
       if (i >= func.param_count - extra) {
         if (!scalar || t.width_bits != 64u) { declaration_conflict_ = true; return; }
-      } else if (scalar) ++fp;
+      } else if (scalar || vector) ++fp;
       else if (is_data_ptr(t) || (is_gp_int(t) && t.width_bits <= 64u)) ++gp;
       else { declaration_conflict_ = true; return; }
     }

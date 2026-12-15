@@ -3668,6 +3668,26 @@ static void test_display_local_hfa_candidates() {
   // #10016 / 4924831868. D2 can both feed D0 and be a result.
   const uint32_t shared[] = {0x1e6e1002u, 0x1e622840u, 0x1e601001u, enc_ret()};
   const uint32_t calc[] = {0x1e600960u, 0x1e6a1800u, 0x1e6029a1u, enc_ret()};
+  // #10016 / 4933634791. Store the incoming Q0, then return D0:D1.
+  const uint32_t vector[] = {0x3d800000u, pair[0], pair[1], enc_ret()};
+  const uint32_t vector_calc[] = {0x3d800000u, calc[0], calc[1], calc[2], enc_ret()};
+  const uint32_t overflow[] = {0x3d800007u, calc[0], calc[1], calc[2], enc_ret()};
+  // #10016 / 4933638775. Save D10, store the entry value, change
+  // D10, then BL self. The HFA entry stub cannot replay that snapshot.
+  const uint32_t recursive[] = {0xa9be7bfdu, 0xfd000beau, 0xfd00000au, 0x1e6e100au,
+                                0x97fffffcu, 0xfd400beau, pair[0], pair[1], 0xa8c27bfdu, enc_ret()};
+  for (auto words : {recursive, overflow}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = words == recursive ? 10u : 5u;
+    in.base_addr = kBase;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+  }
   const uint32_t quad[] = {0x6d400400u, 0x6d410c02u, enc_ret()};
   const uint32_t gap[] = {0x1e6e1000u, 0x1e601002u, enc_ret()};
   const uint32_t triple[] = {0x1e2e1000u, 0x1e201001u, 0x1e211002u, enc_ret()};
@@ -3679,6 +3699,8 @@ static void test_display_local_hfa_candidates() {
                             pair[0], pair[1], 0x1e601002u, enc_ret()};
   struct Case { const uint32_t* words; uint32_t n; const char* expression; const char* type; };
   for (Case test : {Case{pair, 3u, "__possible_hfa(1.0, 2.0)", "hex_ret_f64x2_t"},
+                    Case{vector, 4u, "__possible_hfa(1.0, 2.0)", "hex_ret_f64x2_t"},
+                    Case{vector_calc, 5u, "in_v13 + ", "hex_ret_f64x2_t"},
                     Case{shared, 4u, "__possible_hfa(", nullptr},
                     Case{calc, 4u, "in_v13 + ", "hex_ret_f64x2_t"},
                     Case{quad, 3u, "__possible_hfa(v2, v3, v6, v7)", "hex_ret_f64x4_t"},
@@ -3720,7 +3742,11 @@ static void test_display_local_hfa_candidates() {
       CHECK(std::strstr(res.text, "str q3, [sp, #32]") && std::strstr(res.text, "ldr q3, [sp, #32]"));
       CHECK((std::strstr(res.text, "ldr q2, [sp, #16]") != nullptr) == (test.words != triple));
     }
-    if (test.words == both) {
+    if (test.words == vector || test.words == vector_calc) {
+      CHECK(std::strstr(res.text, "hex_vec128_t fa1_q"));
+      CHECK(std::strstr(res.text, "__hex_a64_store_q(a1, fa1);"));
+      if (test.words == vector_calc) CHECK(std::strstr(res.text, "fmov d1, d10"));
+    } else if (test.words == both) {
       const char* first = std::strstr(res.text, "return __hfa;");
       CHECK(first && std::strstr(first + 1u, "return __hfa;"));
       CHECK(std::strstr(res.text, "__hfa.f0 = 2.0;") && std::strstr(res.text, "__hfa.f1 = 1.0;"));
