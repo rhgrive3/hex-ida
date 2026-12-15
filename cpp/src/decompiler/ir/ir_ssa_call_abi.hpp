@@ -126,9 +126,11 @@ struct SsaCallSite {
   bool forward_entry_gp_tail;   // arg_value_ids[0..7] hold a complete X0..X7 snapshot.
   bool forwards_entry_vectors;  // V0..V7 all reach this call unchanged.
   bool pass_entry_vectors;      // Common inferred ABI for the direct target.
+  uint8_t bridge_gp_prefix;     // Explicit arguments before entry-tail expansion.
+  uint8_t bridge_gp_inputs;     // Omitted X registers reachable directly from entry.
   bool vector_bank_inout;       // V0..V7 are updated at each call in this group.
   // Negative entry-SP displacement for a direct, register-only call
-  // whose X8 buffer is either independent or shared at the same base.
+  // whose X8 buffer is independent or shared with another local address.
   int64_t indirect_result_offset;
   uint32_t variadic_arg_count;
   uint32_t variadic_arg_ids[16];

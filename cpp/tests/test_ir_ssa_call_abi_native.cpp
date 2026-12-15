@@ -7318,7 +7318,7 @@ static void test_guard_hfa_window() {
 // the caller reads a field of the local object. A standard GP argument
 // copied from X8 can instead be an ordinary output pointer.
 static void test_unprototyped_indirect_result() {
-  for (unsigned c = 0; c < 7u; ++c) {
+  for (unsigned c = 0; c < 8u; ++c) {
     uint32_t words[] = {
         enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xd503201fu,
         enc_add_x_sp(c == 1u ? 0u : 8u, 0u), enc_bl(32),
@@ -7335,6 +7335,10 @@ static void test_unprototyped_indirect_result() {
     if (c >= 5u) {
       words[3] = enc_add_x_sp(0u, 0u);
       words[4] = c == 5u ? enc_add_x_sp(8u, 0u) : enc_mov_x(8u, 0u);
+    }
+    if (c == 7u) {
+      words[3] = enc_add_x_sp(8u, 0u);
+      words[4] = enc_add_x_sp(0u, 48u); // points into caller frame
     }
     const bool hidden = c == 0u || c >= 3u;
     hex::Arena out, scratch;
@@ -7360,7 +7364,15 @@ static void test_unprototyped_indirect_result() {
       // Passing the entry bank explicitly preserves D0 even when Clang
       // zero-initializes stack_frame with a vector store before BL.
       CHECK(std::strstr(r.text, "hex_ret_v128x4_t in_q0_q3, hex_ret_v128x4_t in_q4_q7)"));
-    } else if (c == 3u || c >= 5u) {
+    } else if (c == 4u) {
+      // #10016. X0 aliases X8+8. Writing through X0+16 must
+      // change the field read through SP+24, with no noalias call.
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "hex_call_x8_gp8((uint64_t)((uint64_t*)((uint64_t)(stack_frame + 48) - 40)), a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100094, stack_frame, &in_q0_q3, &in_q4_q7});"));
+      CHECK(std::strstr(r.text, "*(uint64_t*)((uint64_t)(stack_frame + 48) - 24)"));
+      CHECK(!std::strstr(r.text, "unresolved X8"));
+      CHECK(!std::strstr(r.text, "sub_100094(stack_frame"));
+    } else if (c == 3u || c == 5u || c == 6u) {
       CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
       CHECK(std::strstr(r.text, "hex_call_x8_gp8((uint64_t)(stack_frame), a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100094, stack_frame, &in_q0_q3, &in_q4_q7});"));
       CHECK(std::strstr(r.text, "ldp x16, x8, [x20]"));
@@ -7575,12 +7587,18 @@ static void test_x8_repeated_target_vectors() {
     // doubling D0 must see 7.0 after the first BL and 3.5 when
     // that BL is skipped. Both calls use the live bank by address.
     CHECK(std::strstr(r.text, "uint64_t hex_call_x8_gp1("));
+    // #10016 / 4927999910. On the bypass X1..X7 come from entry.
+    // On the other edge the first BL may have changed all seven.
+    CHECK(std::strstr(r.text, "hex_gp[1] = (uint64_t)a2;"));
+    CHECK(std::strstr(r.text, "hex_gp[7] = (uint64_t)a8;"));
+    CHECK(std::strstr(r.text, "ldr x1, [x11, #8]"));
+    CHECK(std::strstr(r.text, "stp x6, x7, [x11, #48]"));
     CHECK(std::strstr(r.text, "uint64_t hex_call_x8_gp8("));
     CHECK(std::strstr(r.text,
-        "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
+        "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7, hex_gp});"));
     CHECK(std::strstr(r.text, same ?
-        "hex_call_x8_gp1(v1, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});" :
-        "hex_call_x8_gp1(v1, &(hex_vector_call){(void (*)(void))sub_1000AC, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
+        "hex_call_x8_gp1(v1, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7, hex_gp});" :
+        "hex_call_x8_gp1(v1, &(hex_vector_call){(void (*)(void))sub_1000AC, stack_frame + 8, &in_q0_q3, &in_q4_q7, hex_gp});"));
     CHECK(!std::strstr(r.text, "sub_100098(stack_frame"));
     CHECK(std::strstr(r.text, "ldp q0, q1, [x9]"));
     CHECK(std::strstr(r.text, "stp q0, q1, [x9]"));
@@ -7667,7 +7685,7 @@ static void test_x8_repeated_target_vectors() {
     const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
     if (cyclic) {
       CHECK(st == HEX_OK && r.validate.ok);
-      CHECK(std::strstr(r.text, "sub_100094, stack_frame + 8, &in_q0_q3, &in_q4_q7}"));
+      CHECK(std::strstr(r.text, "sub_100094, stack_frame + 8, &in_q0_q3, &in_q4_q7, hex_gp}"));
     } else {
       CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
     }
@@ -7692,7 +7710,7 @@ static void test_x8_repeated_target_vectors() {
     const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
     if (guard == 0xb4000080u) {
       CHECK(st == HEX_OK && r.validate.ok);
-      CHECK(std::strstr(r.text, "sub_1000C0, stack_frame + 8, &in_q0_q3, &in_q4_q7}"));
+      CHECK(std::strstr(r.text, "sub_1000C0, stack_frame + 8, &in_q0_q3, &in_q4_q7, hex_gp}"));
     } else {
       CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
     }

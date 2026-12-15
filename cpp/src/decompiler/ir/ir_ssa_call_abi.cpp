@@ -2098,11 +2098,22 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           const uint32_t id = ins.call_arg_cnt ? fn.call_args[ins.call_arg_off + prefix] : fallback[prefix];
           if (!ins.call_arg_cnt && id == kNoVal) break;
           if (id >= fn.num_insts || id != snap->gp[prefix]) { eligible = false; break; }
-          if (sp.has_offset(id) && sp.offset_of(id) == base) shared = true;
-          else if (sp.is_derived(id) || sp.has_offset(id)) { eligible = false; break; }
+          // #10016, test_unprototyped_indirect_result. A write to
+          // X0+16 with X0=SP+8 can update X8+24 at X8=SP. Preserve
+          // both addresses in the same frame via the register bridge,
+          // including interior aliases. Never bind a caller-frame
+          // pointer or dynamic SP expression as a local offset.
+          if (sp.has_offset(id) && sp.has_offset(snap->sp) &&
+              sp.offset_of(id) >= sp.offset_of(snap->sp) && sp.offset_of(id) < 0) {
+            shared = true;
+          } else if (sp.is_derived(id) || sp.has_offset(id)) {
+            eligible = false;
+            break;
+          }
         }
         if (eligible) {
           s.indirect_result_offset = base;
+          s.bridge_gp_prefix = static_cast<uint8_t>(prefix);
           // #10016, test_x8_local_result_binding: MOV X0,X1 before
           // BL need not be the last argument. The callee may store
           // X2 at X8+16. Retain only a contiguous untouched GP tail.
@@ -2391,7 +2402,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     for (uint32_t j = 0u; j < k; ++j) {
       if (sites[j].indirect_result_offset >= 0) continue;
       flow[pos] = {&sites[j], pos, false, sites[j].forwards_entry_vectors,
-                   !sites[j].forwards_entry_vectors};
+                   !sites[j].forwards_entry_vectors || !sites[j].forward_entry_gp_tail};
       order[pos] = pos;
       ++pos;
     }
@@ -2421,8 +2432,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         link(order[j - 1u], order[j]);
 
     for (uint32_t j = 0u; j < result_count; ++j) {
-      const auto& site = *flow[j].site;
-      if (site.forwards_entry_vectors) continue;
+      auto& site = *flow[j].site;
+      if (site.forwards_entry_vectors && site.forward_entry_gp_tail) continue;
       const auto id = site.call_inst_id;
       const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);
       // A loop header may be the only consumer of an entry lane. Also
@@ -2430,12 +2441,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // cannot be captured (test_x8_repeated_target_vectors).
       const auto* nonzero = nonzero_phi_at_entry(fn, fn.insts[id].block);
       bool tracked = snap != nullptr;
-      for (uint32_t r = 0u; snap && r < kCallSnapVecRegs; ++r) {
-        const bool walked = all_reaching_leaves(fn, snap->vec[r], scratch.ms, [&](const IrInst& def) {
-          if (def.reg_class != REG_CLASS_VEC || def.imm != r) {
+      // #10016 / 4927999910, test_x8_repeated_target_vectors. After
+      // CBZ skips BL, X1 may come from entry instead of BL's clobber.
+      // Track each omitted GP lane with the vector producers. A GP
+      // write to a different lane is not a forwarded register.
+      auto track = [&](uint32_t value, uint32_t r, bool gp) {
+        const bool walked = all_reaching_leaves(fn, value, scratch.ms, [&](const IrInst& def) {
+          if (def.reg_class != (gp ? REG_CLASS_GP : REG_CLASS_VEC) || def.imm != r) {
             tracked = false;
           } else if (def.op == OP_PARAM) {
-            flow[root(j)].entry = true;
+            if (gp) site.bridge_gp_inputs |= 1u << r;
+            else flow[root(j)].entry = true;
           } else if (def.op == OP_CALL_CLOBBER) {
             uint32_t lo = 0u, hi = result_count;
             while (lo < hi) {
@@ -2453,6 +2469,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           return true;
         }, nonzero);
         if (!walked) tracked = false;
+      };
+      if (snap) {
+        for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) track(snap->vec[r], r, false);
+        if (!site.forward_entry_gp_tail) {
+          for (uint32_t r = site.bridge_gp_prefix; r < 8u; ++r)
+            track(snap->gp[r], r, true);
+        }
       }
       if (!tracked) flow[root(j)].untracked = true;
     }

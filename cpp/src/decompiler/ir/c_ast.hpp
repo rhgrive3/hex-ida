@@ -324,6 +324,7 @@ struct CFuncAst {
   bool arm64_svc_helper = false;
   bool arm64_vec64_typedef = false;
   bool arm64_vec128_typedef = false;
+  uint8_t arm64_x8_gp_inputs = 0u;
   bool arm64_q_helpers = false;
   bool arm64_neon_tail_helpers = false;
   bool arm64_math_header = false;

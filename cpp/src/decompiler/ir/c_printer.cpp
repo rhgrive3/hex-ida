@@ -1755,6 +1755,28 @@ class CPrinter {
 
     const uint32_t body_indent = opts_.emit_function_header ? 1u : 0u;
     bool emitted_decls = false;
+    if (call_decls_ && (call_decls_->x8_bridges & 0xffu)) {
+      // #10016 / 4927999910. Only entry leaves need initialization.
+      // Other omitted registers are defined by a dominating bridge or
+      // by bridges on every incoming edge (test_x8_repeated_target_vectors).
+      if (func_declares_name(func, hex::StringView("hex_gp", 6u))) declaration_conflict_ = true;
+      emit_c("    uint64_t hex_gp[8];\n");
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        if (!(func.arm64_x8_gp_inputs & (1u << r))) continue;
+        if (!func.params || r >= func.param_count) { declaration_conflict_ = true; break; }
+        const auto& p = func.params[r];
+        if (!is_data_ptr(p.type) && (!is_gp_int(p.type) || p.type.width_bits != 64u)) {
+          declaration_conflict_ = true;
+          break;
+        }
+        emit_c("    hex_gp[");
+        emit_u64_dec(r);
+        emit_c("] = (uint64_t)");
+        emit_sv(p.name);
+        emit_c(";\n");
+      }
+      emitted_decls = true;
+    }
     if (opts_.emit_decls_at_top && func.local_count > 0u && func.locals) {
       for (uint32_t i = 0u; i < func.local_count; ++i) {
         emit_decl(func.locals[i], body_indent);
@@ -2041,7 +2063,7 @@ class CPrinter {
   // Only LP64 AArch64 register-only calls are eligible.
   void emit_x8_vector_bridge(uint32_t gp) {
     emit_c("#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n"
-           "typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; } hex_vector_call;\n"
+           "typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; } hex_vector_call;\n"
            "#endif\n#ifndef HEX_A64_CALL_X8_GP");
     emit_u64_dec(gp);
     emit_c("\n#define HEX_A64_CALL_X8_GP");
@@ -2072,8 +2094,27 @@ class CPrinter {
             "ldp q2, q3, [x9, #32]\n"
             "ldp q4, q5, [x10]\n"
             "ldp q6, q7, [x10, #32]\n"
-            "blr x16\n"
-            "ldp x9, x10, [sp, #16]\n"
+)bridge");
+    // #10016 / 4927999910: the explicit prefix starts at X0.
+    // Restore only its suffix. X20 is callee-saved across the BLR.
+    if (gp < 8u) {
+      emit_c("\"ldr x11, [x20, #32]\\n\"\n");
+      for (uint32_t r = gp; r < 8u; ++r) {
+        emit_c("\"ldr x");
+        emit_u64_dec(r);
+        emit_c(", [x11, #");
+        emit_u64_dec(8u * r);
+        emit_c("]\\n\"\n");
+      }
+    }
+    emit_c(R"bridge("blr x16\n"
+            "ldr x11, [x20, #32]\n"
+            "cbz x11, 1f\n"
+            "stp x0, x1, [x11]\n"
+            "stp x2, x3, [x11, #16]\n"
+            "stp x4, x5, [x11, #32]\n"
+            "stp x6, x7, [x11, #48]\n"
+            "1: ldp x9, x10, [sp, #16]\n"
             "stp q0, q1, [x9]\n"
             "stp q2, q3, [x9, #32]\n"
             "stp q4, q5, [x10]\n"
@@ -2114,6 +2155,7 @@ class CPrinter {
       emit_c(", &");
       emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 15u, depth);
     }
+    if (call_decls_ && (call_decls_->x8_bridges & 0xffu)) emit_c(", hex_gp");
     emit_c("})");
   }
 

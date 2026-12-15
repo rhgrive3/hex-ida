@@ -590,6 +590,7 @@ struct LoweringCtx {
   uint32_t* guessed_call_count = nullptr;
   const uint32_t* value_uses = nullptr;
   mutable bool forward_entry_vectors = false;
+  mutable uint8_t bridge_gp_inputs = 0u;
   static constexpr hex::StringView entry_vectors[2] = {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
@@ -1790,6 +1791,7 @@ struct LoweringCtx {
           bound->call_sig = builder->make_func_sig(CType::void_t(), params, n, false, true, bridge);
           if (bound->call_sig) {
             forward_entry_vectors |= forward;
+            if (bridge && call->arg_count < 8u) bridge_gp_inputs |= site->bridge_gp_inputs;
             return bound;
           }
         }
@@ -8862,6 +8864,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       have_mask |= (1u << r);
       if (r + 1u > max_gp) max_gp = r + 1u;
     }
+    // #10016 / 4927999910: a loop can reach BL with entry X7 on
+    // the first iteration only. Preserve its position even after DCE.
+    for (uint32_t r = max_gp; r < 8u; ++r)
+      if (lctx.bridge_gp_inputs & (1u << r)) max_gp = r + 1u;
     uint32_t gaps = 0u;
     for (uint32_t r = 0u; r < max_gp; ++r) {
       if ((have_mask & (1u << r)) == 0u) ++gaps;
@@ -9045,6 +9051,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (helper_conflict("__hex_unknown_post_call_x")) ++res.unhandled_op_count;
     func_ast.arm64_post_call_gp_helper = true;
   }
+  func_ast.arm64_x8_gp_inputs = lctx.bridge_gp_inputs;
   func_ast.arm64_q_helpers = q_helpers;
   func_ast.arm64_math_header = uses_math_header;
   func_ast.arm64_ret_typedef_mask = ret_typedef_mask;
