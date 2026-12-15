@@ -866,6 +866,9 @@ static void test_direct_call_extern_decls_and_x0_casts() {
       // sub_A: X0 sites that disagree -> one uint64_t declaration, converted per site.
       b.make_assign(var("p", vp), call("sub_A", CType::u(64u), b.make_const_int(1u, CType::i(32u)))),
       b.make_assign(var("q", u32p), call("sub_A", u32p, b.make_const_int(2u, CType::i(32u)))),
+      // PR #10016, corpus 2422 and 2515. A discarded X0 needs no
+      // conversion. The nested pointer argument still needs its cast.
+      b.make_expr_stmt(call("sub_A", u32p, call("sub_A", u32p, b.make_const_int(3u, CType::i(32u))))),
       // sub_F: one FP site -> declared float.
       b.make_assign(var("f", CType::f(32u)), call("sub_F", CType::f(32u))),
       b.make_expr_stmt(call("use_only", CType::void_t())),
@@ -907,6 +910,7 @@ static void test_direct_call_extern_decls_and_x0_casts() {
   assert(!declared("self_fn"));
   assert(contains(t, "p = (void*)sub_A(1);"));
   assert(contains(t, "q = ((uint32_t*)sub_A(2));"));
+  assert(contains(t, "\n    sub_A(((uint32_t*)sub_A(3)));"));
   assert(contains(t, "f = sub_F();"));
   assert(contains(t, "p = (void*)n;"));
   assert(contains(t, "n = (uint64_t)q;"));

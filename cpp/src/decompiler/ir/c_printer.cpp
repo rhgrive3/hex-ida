@@ -3556,8 +3556,19 @@ class CPrinter {
         emit_child_expr(r, expr_precedence(r) < 2u, depth);
       }
     } else if (init->kind == CSTMT_EXPR && init->expr) {
-      emit_expr(init->expr, depth + 1u);
+      emit_discarded_expr(init->expr, depth + 1u);
     }
+  }
+
+  // PR #10016, corpus 2422/2515, test_direct_call_extern_decls_and_x0_casts.
+  // A discarded ((T*)callee(...)) triggers -Wunused-value. Suppress only
+  // the root call's inferred X0 conversion. Its arguments still consume
+  // their values, including any nested call-site conversions.
+  void emit_discarded_expr(const CExpr* e, uint32_t depth) {
+    const auto* saved = suppress_call_site_cast_expr_;
+    suppress_call_site_cast_expr_ = e;
+    emit_expr(e, depth);
+    suppress_call_site_cast_expr_ = saved;
   }
 
   void emit_stmt(const CStmt* s, uint32_t indent, uint32_t depth, bool trailing_in_block = true) {
@@ -3639,7 +3650,7 @@ class CPrinter {
         emit_c("; ");
         if (s->cond) emit_expr(s->cond, depth + 1u);
         emit_c("; ");
-        if (s->expr) emit_expr(s->expr, depth + 1u);
+        if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
         emit_c(") {\n");
         emit_block_body(s->body, indent + 1u, depth);
         emit_indent(indent);
@@ -3754,7 +3765,7 @@ class CPrinter {
       case CSTMT_EXPR:
         record_line(s->source_addr, s->source_block);
         emit_indent(indent);
-        if (s->expr) emit_expr(s->expr, depth + 1u);
+        if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
         emit_ch(';');
         emit_trailing_comment(s);
         emit_ch('\n');
