@@ -134,7 +134,8 @@ struct SsaCallSite {
   uint8_t restore_entry_gp;     // All reaching values equal the original input.
   bool zero_q0;                 // Explicit scalar +0 before a local X8 call.
   bool vector_bank_inout;       // V0..V7 are updated at each call in this group.
-  bool forwards_captured_x8;    // Previous bridge supplied the current X8.
+  enum class CapturedX8 : uint8_t { None, LoadedTarget, Direct };
+  CapturedX8 captured_x8;       // Proven source of the incoming bank lane.
   // Negative entry-SP displacement for a direct, register-only call
   // whose X8 buffer is independent or shared with another local address.
   int64_t indirect_result_offset;

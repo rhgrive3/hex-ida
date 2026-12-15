@@ -8293,6 +8293,35 @@ static void test_forward_captured_x8() {
   }
 }
 
+// #10016 / 4937068357. A direct call after the merge leaves
+// X8 = 0x1000. Each subsequent BL must see its own predecessor's
+// X8 unless an explicit write replaces it.
+static void test_direct_x8_chain() {
+  for (uint32_t middle : {enc_bl(64), 0x14000001u, 0xd2800068u, enc_blr(9u)}) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u), 0xb40000c0u,
+        0xf9400008u, enc_blr(8u), 0x14000001u, enc_bl(48), 0x14000003u,
+        enc_mov_x(8u, 1u), enc_bl(56), enc_bl(32), middle, enc_bl(68),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (middle == enc_blr(9u)) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    auto* saved = std::strstr(r.text, "sub_1000AC, (void*)v2,");
+    CHECK(saved);
+    if (middle == enc_bl(64)) {
+      saved = std::strstr(saved, "sub_100130, (void*)hex_gp[8],");
+      CHECK(saved);
+    }
+    CHECK(std::strstr(saved, middle == 0xd2800068u ? "sub_100144, (void*)3," :
+                                                     "sub_100144, (void*)hex_gp[8],"));
+  }
+}
+
 // #10016, corpus 2356 and 2412. Only one arm crosses two extra
 // blocks. A second BL kills the saved value. MOV X8,#3 replaces it.
 static void test_x8_capture_through_branches() {
@@ -9220,6 +9249,7 @@ int main() {
   test_x8_capture_join();
   test_x8_capture_through_branches();
   test_forward_captured_x8();
+  test_direct_x8_chain();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();

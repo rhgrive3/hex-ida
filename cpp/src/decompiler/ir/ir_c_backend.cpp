@@ -1762,6 +1762,7 @@ struct LoweringCtx {
     // #10016, test_x8_capture_direct_predecessor. An ordinary
     // producer uses the same bank and can also prepare a nonlocal X8.
     const bool capture = site && site->capture_call_outputs && !display_abi_gaps;
+    using CapturedX8 = SsaCallSite::CapturedX8;
     const bool bridge = site && (capture || site->vector_bank_inout || (value_uses && value_uses[idx]));
     // #10016, test_bridge_pointer_result. LDUR X8,[X0,#-8] after
     // BL (1516) consumes a data pointer. The assembly helper returns
@@ -1886,10 +1887,12 @@ struct LoweringCtx {
             // #10016, test_forward_captured_x8. Pass the saved raw
             // register without inferring a swift_indirect_result
             // declaration for the consumer (1063, 2379, 2617).
-            if (capture && site->forwards_captured_x8) {
+            if (capture && site->captured_x8 != CapturedX8::None) {
               bound->flags |= kCExprFlagCapturedX8;
-              forward_captured_x8 = true;
-              needs_gp_bank = true;
+              if (site->captured_x8 == CapturedX8::LoadedTarget) {
+                forward_captured_x8 = true;
+                needs_gp_bank = true;
+              }
             }
             // #10016, test_stack_entry_x8_local_view. After STR X1,[X8]
             // and MOV X8,X0 the stack stub still saves the original X8
@@ -8937,7 +8940,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             if (src && !src->has_proto && src->capture_call_outputs && src->pass_entry_vectors &&
                 (!src->outgoing_frame_bytes || (lctx.private_stack_bytes &&
                  src->outgoing_frame_bytes == frame_size)) && !input.insts[v.src0].dead &&
-                (src->forwards_captured_x8 ||
+                (src->captured_x8 == SsaCallSite::CapturedX8::LoadedTarget ||
                  (src->sret_value_id < inst_count && !input.insts[src->sret_value_id].dead)) &&
                 (lhs_ty.ptr_depth || lhs_ty.kind == CTYPE_PTR || (lhs_ty.width_bits == 64u &&
                  (lhs_ty.kind == CTYPE_INT || lhs_ty.kind == CTYPE_UINT)))) {

@@ -2516,8 +2516,11 @@ class CPrinter {
     emit_c(", ");
     if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
     else if (e->flags & kCExprFlagEntryX8) emit_sv(entry_x8_);
-    else if (e->flags & kCExprFlagCapturedX8) {
-      if (!cur_func_ || !cur_func_->arm64_capture_x8 || !call_decls_ || !call_decls_->needs_gp_bank()) {
+    else if (cur_func_ && cur_func_->arm64_capture_x8) {
+      // #10016 / 4937068357, test_direct_x8_chain. Only a proven
+      // producer can supply lane 8. A missing edge must not turn
+      // a saved register into a null pointer.
+      if (!(e->flags & kCExprFlagCapturedX8) || !call_decls_ || !call_decls_->needs_gp_bank()) {
         declaration_conflict_ = true;
         return;
       }
