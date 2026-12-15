@@ -7223,7 +7223,47 @@ static void test_self_recursive_stack_args_proof() {
   }
 }
 
+// #10016, corpus 1032. Preserve the stack guard store and comparison,
+// including the failure edge, without passing the guard as a vararg.
+static void test_checked_frame_guard() {
+  for (unsigned control = 0; control < 5u; ++control) {
+    uint32_t words[] = {
+        0xd100c3ffu, 0xa9027bfdu, 0x910083fdu,                 // allocate 48, save fp/lr
+        0x90000008u, 0xf9404108u, 0xf9400108u, 0xf9000fe8u,  // save **global at sp+24
+        0xd503201fu, enc_bl(32),
+        0xf9400fe8u, 0x90000009u, 0xf9404129u, 0xf9400129u,  // reload slot and global
+        0xeb08013fu, 0x54000081u,                             // cmp x9,x8; b.ne fail
+        0xa9427bfdu, 0x9100c3ffu, enc_ret(), enc_bl(64),
+    };
+    if (control == 1u) words[11] = 0xf9404529u; // a different global
+    if (control == 2u) words[14] = 0x54000080u; // wrong edge
+    if (control == 3u) words[7] = enc_str_x_sp(0u, 0u); // real outgoing argument
+    if (control == 4u) words[7] = enc_str_x_sp(0u, 24u); // overwritten guard
+    Built b;
+    build_unproto(b, words, 19u, true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (control != 0u));
+    if (control) continue;
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 6u, IR_MEM_CALLEE_SPILL) == 0u);
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = 19u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "sub_1000A0(") && std::strstr(r.text, "sub_100148("));
+    CHECK(std::strstr(r.text, " != ") && !std::strstr(r.text, "unresolved stack"));
+  }
+}
+
 int main() {
+  test_checked_frame_guard();
   test_self_recursive_stack_args_proof();
   test_swift_moved_param_x0_is_written();
   test_self_loop_fp_accumulator_is_hfa_piece();

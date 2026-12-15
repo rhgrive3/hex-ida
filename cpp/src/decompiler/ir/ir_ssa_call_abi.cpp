@@ -167,6 +167,8 @@ struct CleanWalkScratch {
 };
 
 struct CallAbiScratch {
+  uint32_t guard_store = kNoVal;
+  uint32_t guard_failure_call = kNoVal;
   SpOffsetTable sp_table;
   MemSsaScratch ms;
   MemSsaScratch ms_kill;
@@ -469,6 +471,87 @@ bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScr
     return false;
   }
   return saw_clobber;
+}
+
+// #10016, test_checked_frame_guard. A compiler stack guard can be the
+// sole apparent outgoing argument at every call. Identify its entry store
+// from the exit check, not just a reload: the same indirect global must be
+// read again and inequality must lead to a terminal call. This affects ABI
+// inference only. Keep both loads, the store, and the failure path in C.
+void identify_checked_frame_guard(const SsaFunction& fn, CallAbiScratch& scratch) {
+  if (!scratch.can_reach_return || !scratch.num_frame_record_stores || !fn.terms) return;
+  const auto& sp = scratch.sp_table;
+  const auto load64 = [&](uint32_t id) {
+    return id < fn.num_insts && !fn.insts[id].dead && fn.insts[id].op == OP_MEM_LOAD &&
+           fn.insts[id].mem_bytes == 8u && !(fn.insts[id].mem_flags & IR_MEM_VOLATILE);
+  };
+  const auto global_slot = [&](uint32_t id, uint64_t& address) {
+    if (!load64(id) || !load64(fn.insts[id].src0)) return false;
+    const uint32_t addr = fn.insts[fn.insts[id].src0].src0;
+    if (addr >= fn.num_insts) return false;
+    const auto& sum = fn.insts[addr];
+    if (sum.op == OP_ADDR_GLOBAL) { address = sum.imm; return true; }
+    if (sum.op != OP_ADD || sum.width != 64u || sum.src0 >= fn.num_insts ||
+        sum.src1 >= fn.num_insts || fn.insts[sum.src0].op != OP_ADDR_GLOBAL ||
+        fn.insts[sum.src1].op != OP_CONST) return false;
+    address = fn.insts[sum.src0].imm + fn.insts[sum.src1].imm;
+    return true;
+  };
+
+  for (uint32_t b = 0; b < fn.num_blocks; ++b) {
+    const auto& t = fn.terms[b];
+    if (t.op != TERM_COND_FLAG || t.cond > 1u || t.val >= fn.num_insts ||
+        !scratch.can_reach_return[b]) continue;
+    const uint32_t fail = t.cond ? t.succ_true : t.succ_false;
+    const uint32_t pass = t.cond ? t.succ_false : t.succ_true;
+    if (fail >= fn.num_blocks || pass >= fn.num_blocks ||
+        fn.terms[fail].op != TERM_NONE || fn.terms[pass].op != TERM_RET) continue;
+    const auto& cmp = fn.insts[t.val];
+    if (cmp.op != OP_FLAG_SUB || cmp.width != 64u || !load64(cmp.src0) || !load64(cmp.src1)) continue;
+    const bool left = sp.has_offset(fn.insts[cmp.src0].src0);
+    const auto& reload = fn.insts[left ? cmp.src0 : cmp.src1];
+    const uint32_t fresh = left ? cmp.src1 : cmp.src0;
+    uint64_t slot;
+    if (!sp.has_offset(reload.src0) || !global_slot(fresh, slot) ||
+        reload.block != b || fn.insts[fresh].block != b) continue;
+    const int64_t off = sp.offset_of(reload.src0);
+    if (off >= -8 || off % 8) continue;
+
+    // One fixed-offset store immediately below a verified save area. Never
+    // infer from a partial overwrite or a different global pointer.
+    uint32_t store = kNoVal;
+    bool adjacent = false;
+    for (uint32_t k = 0; k < scratch.num_sp_stores; ++k) {
+      const auto& row = scratch.sp_stores[k];
+      const auto& v = fn.insts[row.inst_id];
+      if (row.lo == off + 8 && ((v.mem_flags & IR_MEM_CALLEE_SPILL) ||
+          (v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE))) adjacent = true;
+      if (row.hi <= off || row.lo >= off + 8) continue;
+      uint64_t saved;
+      if (store != kNoVal || row.lo != off || row.hi != off + 8 || v.block != 0u ||
+          v.pc >= reload.pc || v.pc >= fn.insts[fresh].pc || (v.mem_flags & IR_MEM_VOLATILE) ||
+          !global_slot(v.src1, saved) || saved != slot || v.src1 == fresh) return;
+      store = row.inst_id;
+    }
+    if (!adjacent || store == kNoVal) return;
+    uint32_t failure_call = kNoVal;
+    for (uint32_t i = 0; i < fn.num_insts; ++i) {
+      const auto& v = fn.insts[i];
+      if (v.dead) continue;
+      if (v.op == OP_MEM_STORE && sp.is_derived(v.src0) && !sp.has_offset(v.src0)) return;
+      if (v.op != OP_CALL && v.op != OP_ICALL) continue;
+      if (v.block == 0u && i < store) return;
+      if (v.block == fail) {
+        if (v.op != OP_CALL || failure_call != kNoVal) return;
+        failure_call = i;
+      }
+    }
+    if (failure_call != kNoVal) {
+      scratch.guard_store = store;
+      scratch.guard_failure_call = failure_call;
+    }
+    return;
+  }
 }
 
 // A saved register's entry value is not necessarily a prologue-only spill:
@@ -945,7 +1028,15 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       // returning call.
       const bool above_returning_frame_record =
           has_returning_frame_record && off >= returning_frame_record_off;
-      if (end > 0LL && !above_returning_frame_record) {
+      const bool checked_guard = id == scratch.guard_store && off > 0 &&
+          (returning_call || call_inst_id == scratch.guard_failure_call);
+      // On the mismatch edge the normal epilogue is bypassed. Only
+      // independently verified saves above the guard remain frame data.
+      const bool failure_save = call_inst_id == scratch.guard_failure_call &&
+          (v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) && off > 0 &&
+          scratch.sp_table.has_offset(v.src0) && scratch.sp_table.offset_of(v.src0) >
+              scratch.sp_table.offset_of(fn.insts[scratch.guard_store].src0);
+      if (end > 0LL && !above_returning_frame_record && !checked_guard && !failure_save) {
         const bool full_slot_no_other_killer =
             (off >= 0LL && scratch.store_no_other_killer &&
              scratch.store_no_other_killer[id] != 0u);
@@ -1578,6 +1669,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   CallAbiScratch scratch{};
   if (!init_call_abi_scratch(fn, out_arena, &scratch)) return HEX_ERR_OOM;
   scratch.work = work;
+  identify_checked_frame_guard(fn, scratch);
 
   bool has_stack_store = false;
   bool has_any_sp_store = false;
