@@ -8207,6 +8207,49 @@ static void test_x8_capture_loaded_target() {
   }
 }
 
+// #10016, corpus 1371 and 3344. Only the captured general registers
+// provide both operands of the ADD. In particular, a BL returning X3
+// cannot be modeled as a C call returning a 32-byte struct via X8.
+static void test_stack_gp_results() {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const bool indirect = mode == 1u;
+    const uint32_t lane = (mode >= 2u && mode <= 4u) ? mode : 1u;
+    const uint32_t words[] = {
+        0xa9be4ff4u, 0xa9017bfdu, enc_add_x_sp(29u, 16u), 0xf9400281u,
+        mode == 5u ? enc_add_x_sp(0u, 0u) : indirect ? 0xf9400008u : enc_mov_x(19u, 0u),
+        indirect ? enc_blr(8u) : enc_bl(32), 0x8b000000u | (lane << 16u),
+        0xa9417bfdu, 0xa8c24ff4u, enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 4u) {  // X4 is outside the inferred tuple, or SP escapes.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    const char* call = std::strstr(r.text, " = (hex_call_stack_gp8(");
+    CHECK(call && !std::strstr(call + 1, " = (hex_call_stack_gp8("));
+    CHECK(std::strstr(call, "hex_gp, stack_frame, 16}"));
+    const char* result = std::strstr(call, lane == 3u ?
+        ", (hex_ret_gp4_t){hex_gp[0], hex_gp[1], hex_gp[2], hex_gp[3]})" : lane == 2u ?
+        ", (hex_ret_gp3_t){hex_gp[0], hex_gp[1], hex_gp[2]})" :
+        ", (hex_ret_gp2_t){hex_gp[0], hex_gp[1]})");
+    CHECK(result && std::strstr(result, ".r0;"));
+    CHECK(std::strstr(result, lane == 3u ? ".r3;" : lane == 2u ? ".r2;" : ".r1;"));
+    CHECK(!std::strstr(r.text, "unresolved"));
+  }
+  const uint32_t chain[] = {
+      0xa9be4ff4u, 0xa9017bfdu, enc_add_x_sp(29u, 16u), 0xf9400281u,
+      enc_mov_x(19u, 0u), enc_bl(48), enc_bl(32), 0x8b010000u,
+      0xa9417bfdu, 0xa8c24ff4u, enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(chain, r) == HEX_OK && r.validate.ok);
+  const auto* first = std::strstr(r.text, " = hex_call_stack_gp8(");
+  CHECK(first);
+  const auto* second = std::strstr(first, " = (hex_call_stack_gp8(");
+  CHECK(second && std::strstr(second, ", hex_gp[1], hex_gp[2]"));
+  CHECK(std::strstr(second, ", (hex_ret_gp2_t){hex_gp[0], hex_gp[1]})"));
+}
+
 // #10016, corpus 1063, 1516 and 2694. A subsequent LDR can
 // infer a pointer or pointer-to-pointer for a captured X0. Both
 // register bridges return raw X0, even for a BLR or a separate X8 write.
@@ -8790,6 +8833,7 @@ int main() {
   test_computed_capture_address();
   test_x8_capture_predecessor_join();
   test_bridge_pointer_result();
+  test_stack_gp_results();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();
   test_x8_repeated_target_vectors();

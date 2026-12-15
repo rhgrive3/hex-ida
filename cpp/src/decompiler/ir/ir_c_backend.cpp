@@ -1772,6 +1772,13 @@ struct LoweringCtx {
           call->type.kind != CTYPE_ARRAY && call->type.kind != CTYPE_FUNC_PTR));
     const bool transfer_stack = capture && stack_unknown && private_stack_bytes &&
         site->outgoing_frame_bytes == frame_size && frame_size >= 32u && !(frame_size % 16u);
+    // #10016, test_stack_gp_results. After BL, ADD X0,X0,X1
+    // consumes two distinct register values. The stack helper snapshots
+    // X0..X7 before returning control to C. No C aggregate is
+    // returned by the target or assumed to arrive through X8.
+    const bool stack_gp = transfer_stack && value_uses && value_uses[idx] &&
+        call_ret_plans && call_ret_plans->get(idx).kind == kRetPlanGpMulti &&
+        call && call->type.equals(call_ret_plans->get(idx).call_ret_type);
     if ((result_unknown || capture) && !display_abi_gaps && (!stack_unknown || transfer_stack) && !simd_unknown &&
         (capture || site->indirect_result_offset < 0) && frame_size &&
         // #10016 / 4935504272, test_bridge_pointer_result. Only the
@@ -1779,7 +1786,7 @@ struct LoweringCtx {
         // call can read Swift self instead of the helper descriptor.
         (!bridge || (site->pass_entry_vectors && (!swift_abi || transfer_stack))) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
-        value_uses && (!value_uses[idx] || pointer_result || (call &&
+        value_uses && (!value_uses[idx] || pointer_result || stack_gp || (call &&
             !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
             call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].op == OP_CALL && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->call_sig && !call->flags &&
@@ -1855,7 +1862,9 @@ struct LoweringCtx {
             ? builder->make_indirect_call(call->lhs, args, n, result, ins.pc, ins.block)
             : builder->make_call(call->text, args, n, result, ins.pc, ins.block);
         if (bound) {
-          bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n, false, bind_x8, bridge);
+          const uint8_t stacked_results = stack_gp ? call_ret_plans->get(idx).piece_count : 0u;
+          bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n,
+                                                   false, bind_x8, bridge, stacked_results);
           if (bound->call_sig) {
             if (transfer_stack) {
               bound->outgoing_stack_bytes = private_stack_bytes;
@@ -1871,6 +1880,7 @@ struct LoweringCtx {
             // forward X8 even if only its consumer transfers the stack.
             if (capture && site->forwards_entry_x8) bound->flags |= kCExprFlagEntryX8;
             forward_entry_vectors |= forward;
+            if (stack_gp) needs_gp_bank = true;
             if (bridge && call->arg_count < 8u) {
               needs_gp_bank = true;
               bridge_gp_inputs |= site->bridge_gp_inputs;
@@ -2714,6 +2724,13 @@ struct LoweringCtx {
            (!site->ret_declared && site->abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID))
               ? call_ret_plans->get(idx).kind != kRetPlanNone
               : call_ret_plans->get(idx).kind == kRetPlanVec128));
+    // #10016, test_stack_gp_results. Keep the direct BL address for
+    // the stack bridge. A typed C call returning three or four words
+    // would introduce a hidden result buffer that the target never saw.
+    if (has_unproto_ret_plan && !fail_closed_unproto_decl && !direct_call_sig && !display_abi_gaps &&
+        site && !site->has_proto && site->capture_call_outputs && site->outgoing_frame_bytes &&
+        call_ret_plans->get(idx).kind == kRetPlanGpMulti)
+      return builder->make_call(direct_callee, arg_buf, argc, effective_call_ret(), ins.pc, ins.block);
     if (need_typed_unproto_cast || has_unproto_ret_plan) {
       CExpr* callee_var = builder->make_var(direct_callee, CType::ptr_to(CType::void_t()), ins.pc, ins.block);
       return make_typed_call(callee_var);

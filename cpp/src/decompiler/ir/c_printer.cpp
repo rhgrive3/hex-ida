@@ -172,7 +172,8 @@ struct CallExternSet {
   uint32_t x8_bridges = 0u;
   uint32_t stack_bridges = 0u;
 
-  bool needs_gp_bank() const { return ((x8_bridges | stack_bridges) & 0xffu) != 0u; }
+  bool reads_gp_results = false;
+  bool needs_gp_bank() const { return reads_gp_results || ((x8_bridges | stack_bridges) & 0xffu) != 0u; }
 
   uint32_t count = 0u;
   bool incomplete = false;
@@ -196,7 +197,8 @@ static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
   if (a == b) return true;
   if (!a || !b) return false;
   if (a->param_count != b->param_count || a->is_variadic != b->is_variadic ||
-      a->indirect_result_x8 != b->indirect_result_x8 || a->x8_vector_inout != b->x8_vector_inout) return false;
+      a->indirect_result_x8 != b->indirect_result_x8 || a->x8_vector_inout != b->x8_vector_inout ||
+      a->stack_gp_results != b->stack_gp_results) return false;
   if (!same_decl_type(a->ret_type, b->ret_type)) return false;
   for (uint32_t i = 0u; i < a->param_count; ++i) {
     if (!a->param_types || !b->param_types) return false;
@@ -531,6 +533,7 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
         set.incomplete = true;
         return;
       }
+      set.reads_gp_results |= e->call_sig->stack_gp_results != 0u;
       auto& bridges = e->outgoing_stack_bytes ? set.stack_bridges : set.x8_bridges;
       bridges |= 1u << (e->call_sig->param_count - extra);
     }
@@ -2375,6 +2378,14 @@ class CPrinter {
       return;
     }
     const uint32_t gp = e->arg_count - first - 2u;
+    const uint32_t result_count = e->call_sig->stack_gp_results;
+    if (result_count && (!e->outgoing_stack_bytes || result_count < 2u || result_count > 4u ||
+                         e->type.kind != CTYPE_CUSTOM || e->type.ptr_depth ||
+                         e->type.width_bits != result_count * 64u)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (result_count) emit_ch('(');
     if (e->restore_entry_gp) {
       // Sequence the restores with this call even inside a conditional.
       emit_ch('(');
@@ -2386,7 +2397,7 @@ class CPrinter {
     }
     const bool stack = e->outgoing_stack_bytes != 0u;
     if (stack && (e->outgoing_stack_bytes % 16u ||
-                  (gp < 8u && (!call_decls_ || !call_decls_->needs_gp_bank())))) {
+                  ((gp < 8u || result_count) && (!call_decls_ || !call_decls_->needs_gp_bank())))) {
       declaration_conflict_ = true;
       return;
     }
@@ -2448,6 +2459,21 @@ class CPrinter {
       emit_c("))");
     } else emit_c(stack ? "}, hex_entry_x20)" : "})");
     if (e->restore_entry_gp) emit_ch(')');
+    // The comma operator sequences the single call before reading
+    // its saved outputs, even when the GP input bank was full.
+    if (result_count) {
+      emit_c(", (");
+      emit_type(e->type);
+      emit_c("){");
+      for (uint32_t r = 0u; r < result_count; ++r) {
+        if (r) emit_c(", ");
+        emit_sv(cur_func_->arm64_x8_gp_name);
+        emit_ch('[');
+        emit_u64_dec(r);
+        emit_ch(']');
+      }
+      emit_c("})");
+    }
   }
 
   // `set` must outlive printing of the function body (see print_function).
