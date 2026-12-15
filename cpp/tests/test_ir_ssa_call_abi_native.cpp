@@ -7612,6 +7612,60 @@ static void test_opaque_stack_chain() {
   }
 }
 
+// PR #10016 / 4924167773 and 4924831895. An untouched V0..V4
+// prefix can push a four-member aggregate onto the stack even when
+// all the materialized arguments are in GP registers.
+static void test_forwarded_guard_window() {
+  for (unsigned off : {24u, 56u, 72u}) {
+    for (bool gp_full : {false, true}) {
+      const unsigned frame = off + 8u;
+      uint32_t words[] = {
+          enc_sub_sp(frame + 16u), enc_stp_x_off(29u, 30u, 31u, frame), enc_add_x_sp(29u, frame),
+          0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, off),
+          0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd503201fu, 0xd503201fu,
+          enc_bl(32), enc_ldr_x_sp(8u, off), 0x90000009u, 0xf9404129u, 0xf9400129u,
+          0xeb08013fu, 0x54000081u, enc_ldp_x_off(29u, 30u, 31u, frame),
+          enc_add_sp(frame + 16u), enc_ret(), enc_bl(64)};
+      if (gp_full) {
+        for (unsigned i = 0u; i < 7u; ++i) words[7u + i] = enc_mov_x(i, 7u);
+      }
+      IrV2Result r{};
+      CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, " != ") && std::strstr(r.text, "__builtin_unreachable()"));
+      CHECK((std::strstr(r.text, "hex_call_stack_gp8(") != nullptr) == (off < 64u));
+      if (off < 64u) {
+        CHECK(std::strstr(r.text, off == 24u ? "stack_frame, 32}" : "stack_frame, 64}"));
+        CHECK(std::strstr(r.text, "&in_q0_q3, &in_q4_q7,"));
+        CHECK(std::strstr(r.text, "str q16, [x12], #16"));
+      }
+    }
+  }
+  // SP+48 is a possible HVA field below the guard, even though X0
+  // also points into the frame. A disjoint copy cannot preserve aliases.
+  const uint32_t words[] = {
+      enc_sub_sp(96u), enc_stp_x_off(29u, 30u, 31u, 80u), enc_add_x_sp(29u, 80u),
+      0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 72u),
+      enc_str_x_sp(0u, 48u), enc_add_x_sp(0u, 8u), enc_bl(32),
+      enc_ldr_x_sp(0u, 48u), enc_ldr_x_sp(8u, 72u), 0x90000009u, 0xf9404129u, 0xf9400129u,
+      0xeb08013fu, 0x54000081u, enc_ldp_x_off(29u, 30u, 31u, 80u), enc_add_sp(96u), enc_ret(), enc_bl(64)};
+  Built b;
+  build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+  CHECK(b.table.count == 2u && b.table.sites[0].unprototyped_stack_args_unknown);
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words, r) == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  hex::Arena out, scratch;
+  out.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.output_intent = IrV2OutputIntent::Display;
+  IrV2Result display{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &display) == HEX_OK && display.validate.ok);
+  CHECK(std::strstr(display.text, "unresolved stack arguments") && std::strstr(display.text, "return "));
+}
+
 // PR #10016 / 4867976228. A read-only or writable padded argument
 // can reside at SP+8 even if it is reloaded after BL. Reproduce both
 // directions of the transfer and keep address aliases unresolved.
@@ -8111,6 +8165,7 @@ int main() {
   test_x8_restored_argument_and_symbol();
   test_stack_bridge_and_direct_call();
   test_opaque_stack_chain();
+  test_forwarded_guard_window();
   test_opaque_stack_window();
   test_capture_nonlocal_x8();
   test_computed_capture_address();

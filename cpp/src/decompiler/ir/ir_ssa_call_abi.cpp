@@ -1018,7 +1018,8 @@ bool memory_store_may_reach_indexed(const SsaFunction& fn, uint32_t start_tok, u
 bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst_id,
                                         const SsaCallRegSnapshot* snap, bool check_all_stores,
                                         hex::abi::Arm64AbiVariant variant, bool fp_bank_pressure,
-                                        CallAbiScratch& scratch, uint32_t& frame_bytes) {
+                                        CallAbiScratch& scratch, uint32_t& frame_bytes,
+                                        bool& mirror_guard) {
   const uint32_t ni = fn.num_insts;
   if (call_inst_id >= ni || !snap || snap->sp >= ni) return true;
   const IrInst& call = fn.insts[call_inst_id];
@@ -1130,13 +1131,29 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
   // #10016 review 4923537849, test_guard_hfa_window: five observed
   // FP arguments leave fewer than four registers for an HFA or HVA.
   // The latter can use SP+56 even when no lower field is initialized
-  // (review 4924150584). Unused incoming registers alone are not a
-  // materialized prefix, so keep the ordinary guard inference for them.
+  // (review 4924150584). Distinguish materialized FP arguments from
+  // possible forwarding, which is also relevant when GP already overflowed.
   const int64_t first_arg_bytes = fp_bank_pressure ? 64 : 16;
   int64_t guard_off = 0;
   const bool guard_above_arg_window =
       scratch.guard_store != kNoVal && (returning_call || on_failure_path) &&
       sp_rel_lambda(fn.insts[scratch.guard_store].src0, &guard_off) && guard_off >= first_arg_bytes;
+
+  // #10016 / 4924831895, test_forwarded_guard_window. A caller
+  // can forward V0..V4 without a single FP write. SP+48 is then
+  // reachable by a four-vector argument below a checked guard at +72.
+  // Count whole 16-byte lanes below the guard. A possible overlap
+  // with the guard itself is handled by copying the bounded window.
+  // In corpus 2348 an earlier BL can reach the same snapshot.
+  // A mixed PHI is not evidence of an intact incoming register bank.
+  bool forwarded = guard_above_arg_window && !fp_bank_pressure;
+  for (uint32_t r = 0u; forwarded && r < 5u; ++r) {
+    forwarded = all_reaching_leaves(fn, snap->vec[r], scratch.ms, [r](const IrInst& v) {
+      return v.op == OP_PARAM && v.reg_class == REG_CLASS_VEC && v.imm == r;
+    });
+  }
+  const int64_t field_window = forwarded ? (guard_off < 64 ? guard_off - guard_off % 16 : 64)
+                                         : first_arg_bytes;
 
   // The explicit object address must start inside an unwritten first
   // argument window. Keep SP+0 and padded SP+8 arguments unresolved.
@@ -1201,6 +1218,12 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       const bool above_returning_frame_record =
           has_returning_frame_record && off >= returning_frame_record_off;
       const bool checked_guard = guard_above_arg_window && id == scratch.guard_store;
+      // #10016 / 4924167773, test_forwarded_guard_window. SP+24 may
+      // also be consumed by a stacked HFA. Keep the guard inference,
+      // but transfer its actual bytes and copy back before the check.
+      if (checked_guard && forwarded && frame_bytes && off < 64 && !above_returning_frame_record &&
+          may_reach_sp_rel(call.mem_token, id, off, end))
+        mirror_guard = true;
       // On the mismatch edge the normal epilogue is bypassed. Only
       // independently verified saves above the guard remain frame data.
       const bool failure_save = guard_above_arg_window && on_failure_path &&
@@ -1210,7 +1233,7 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       // An object address passed elsewhere cannot distinguish a slot
       // inside a four-double HFA or a stacked HVA from a reloaded field
       // (review 4924150584, test_guard_hfa_window, SP+48 below guard).
-      const bool local_field = guarded_object && off >= 32 && off >= first_arg_bytes &&
+      const bool local_field = guarded_object && off >= 32 && off >= field_window &&
                                scratch.local_field_store[id];
       if (end > 0LL && !above_returning_frame_record && !checked_guard && !failure_save && !local_field) {
         const bool full_slot_no_other_killer =
@@ -2285,12 +2308,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       const bool proven_zero_stack_self_call =
           self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr;
       uint32_t frame_bytes = 0u;
+      bool mirror_guard = false;
       s.unprototyped_stack_args_unknown =
           !proven_zero_stack_self_call &&
           ((has_stack_store && check_all_stores) || darwin_cold_has_sp_store) &&
           unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, fp_bank_pressure,
-                                            scratch, frame_bytes);
-      if (s.unprototyped_stack_args_unknown && frame_bytes && !s.indirect_result_unknown &&
+                                            scratch, frame_bytes, mirror_guard);
+      if ((s.unprototyped_stack_args_unknown || mirror_guard) && frame_bytes && !s.indirect_result_unknown &&
           s.bridge_gp_prefix <= 8u &&
           !scratch.sp_table.is_derived(snap->gp[8]) && !scratch.sp_table.has_offset(snap->gp[8]) &&
           ins.imm != fn.base_addr &&

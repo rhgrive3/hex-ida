@@ -1710,7 +1710,7 @@ struct LoweringCtx {
 
   CExpr* build_call_expr(uint32_t idx, uint32_t depth) const {
     const SsaCallSite* site = find_call_site(call_abi, idx);
-    const bool stack_unknown = site && site->unprototyped_stack_args_unknown;
+    const bool stack_unknown = site && (site->unprototyped_stack_args_unknown || site->outgoing_frame_bytes);
     // #10016: STR X19,[SP,#8] before an opaque BL may be a padded
     // argument, even at a known SP. Keep the store AND annotate the call.
     // See test_pr_bbsvd_padded_saved_reg_stack_arg_and_control.
@@ -5364,11 +5364,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool private_call_frame = false;
   if (input.call_abi && input.call_abi->sites) {
     for (uint32_t c = 0u; c < input.call_abi->count; ++c) {
-      if (input.call_abi->sites[c].unprototyped_stack_args_unknown) {
-        unresolved_saved_stack = true;
-        if (input.call_abi->sites[c].outgoing_frame_bytes && !config.display_abi_gaps)
-          private_call_frame = true;
-      }
+      const auto& site = input.call_abi->sites[c];
+      unresolved_saved_stack |= site.unprototyped_stack_args_unknown || site.outgoing_frame_bytes;
+      private_call_frame |= site.outgoing_frame_bytes && !config.display_abi_gaps;
     }
   }
   // A bounded, noncapturing library call can force byte-array frame lowering
