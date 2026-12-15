@@ -68,16 +68,26 @@ function declaredSwiftType(text, byPath, moduleName, owner) {
   if (text.startsWith('Swift.')) return null;
   const path = swiftNominalPath(text);
   if (!path) return null;
-  if (moduleName && path.startsWith(moduleName + '.')) {
-    return byPath.get(path.slice(moduleName.length + 1));
+  // #9993: Demo.Choice may also be the child of a type named Demo.
+  // Keep an exact module-qualified declaration ahead of that fallback.
+  // Regression: audit-9993-swiftinterface.test.mjs (sharing its module name).
+  const qualified = moduleName && path.startsWith(moduleName + '.');
+  if (qualified) {
+    const absolute = byPath.get(path.slice(moduleName.length + 1));
+    if (absolute) return absolute;
   }
   const first = path.split('.', 1)[0];
   // A local declaration shadows outer scopes even when the requested
   // descendant is absent; never graft a child from an unrelated parent.
+  let prefix = '';
   for (let scope = owner; scope; scope = scope.substring(0, scope.lastIndexOf('.'))) {
-    if (byPath.has(scope + '.' + first)) return byPath.get(scope + '.' + path);
+    if (byPath.has(scope + '.' + first)) {
+      prefix = scope + '.';
+      break;
+    }
   }
-  return byPath.get(path);
+  if (qualified && !byPath.get(prefix + first)?.nominal) return null;
+  return byPath.get(prefix + path);
 }
 
 function mapSwiftTypeToHex(typeStr, typeNameToTid, moduleName, owner) {
@@ -634,7 +644,7 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
     const kind = (t.kind === 'struct' || t.kind === 'enum') ? HEX_KIND.STRUCT : HEX_KIND.OBJC_OR_SWIFT_OBJ;
     const path = t.declarationPath || t.name;
     // An external extension by itself is not a local nested declaration.
-    if (!t.extensionOnly || !t.name.includes('.')) typeNameToTid.set(path, { tid, kind });
+    if (!t.extensionOnly || !t.name.includes('.')) typeNameToTid.set(path, { tid, kind, nominal: !t.extensionOnly });
     ownerPaths.set(t.name, path);
     types.push({
       tid,

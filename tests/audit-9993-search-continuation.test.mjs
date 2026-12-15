@@ -203,7 +203,7 @@ test('#9993: stop during a later page preserves the count of retained search mat
   assert.ok(go);
   go.click();
   await flush();
-  const more = body.querySelectorAll('.tappable').find(b=>b.textContent===t('search.showMore',{n:150}));
+  const more = body.querySelectorAll('.tappable').find(b=>b.textContent===t('search.more'));
   assert.ok(more);
   more.click();
   await flush();
@@ -237,15 +237,15 @@ function openOrchardList(ctx, multi = false, snapshot = async () => ({})) {
     analysisQueries:{
       snapshot,
       search:(_s, {regionId, kind}, {offset}, {onProgress, signal}) => new Promise((resolve, reject) => {
-        calls.push({regionId, kind, offset, onProgress, signal, reject, respond(names, next = null, completeness = 'complete') {
-          resolve({value:names.map(text => ({text})), completeness, page:{next}});
+        calls.push({regionId, kind, offset, onProgress, signal, reject, respond(names, next = null, completeness = 'complete', page = {}) {
+          resolve({value:names.map(text => ({text})), completeness, page:{...page, next}});
         }});
       }),
     },
   });
   ctx.after(() => closeAllSheets());
   const go = body.querySelector('.field').querySelector('button');
-  const more = () => body.querySelectorAll('.tappable').find(b => b.textContent === t('search.showMore', {n:150}));
+  const more = () => body.querySelectorAll('.tappable').find(b => b.textContent === t('search.more'));
   const hint = (key, n) => body.querySelectorAll('.hint').some(b => b.textContent === t(key, {n}));
   const flush = () => new Promise(resolve => setImmediate(resolve));
   const scope = key => body.querySelectorAll('button').find(b => b.dataset.scope === key);
@@ -522,11 +522,49 @@ test('#9993: a late snapshot after a selection change never starts a stale searc
   for (const field of ['kind', 'scope']) {
     let finish;
     const {calls, go, scope, kind, flush} = openOrchardList(ctx, true, () => new Promise(resolve => { finish = resolve; }));
+    // A single-list request must not rely on the multi-list pager's early abort.
+    scope('current').click();
     go.click(); await flush();
     if (field === 'kind') kind('asm').click();
-    else scope('current').click();
+    else scope('all').click();
     finish({}); await flush();
     assert.equal(calls.length, 0, field);
     assert.equal(go.textContent, t('btn.find'));
   }
 });
+
+for (const locale of ['ja_JP', 'en-US']) {
+  test(`#9993: only buffered rows promise a count; the 1001st row can be stopped and retried (${locale})`, async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    const {body, calls, go, more, hint, status, flush} = openOrchardList(ctx);
+    const entries = () => Array.from(body.querySelector('.list').querySelectorAll('.tappable'));
+    const names = Array.from({length:1001}, (_, i) => 'orchard ' + String(i).padStart(4, '0'));
+    go.click(); await flush();
+    calls[0].respond([]); await flush();
+    assert.equal(status(), t('search.none', {region:'Orchard'}));
+    assert.equal(entries().length, 0);
+    go.click(); await flush();
+    calls[1].respond(names.slice(0, 1000), 1000, 'complete', {total:1001}); await flush();
+    for (let shown = 150; shown < 1000; shown += 150) {
+      const list = entries();
+      assert.equal(list.length, shown + 1);
+      assert.equal(list.at(-1).textContent, t('search.showMore', {n:Math.min(150, 1000-shown)}));
+      assert.equal(calls.length, 2);
+      list.at(-1).click();
+    }
+    assert.ok(hint('search.count', 1000));
+    assert.equal(entries().length, 1001);
+    assert.equal(entries().at(-1).textContent, t('search.more'));
+    more().click(); await flush();
+    assert.equal(entries().at(-1).textContent, t('status.loading'));
+    go.click();
+    calls[2].respond(['orchard stale']); await flush();
+    assert.ok(hint('search.stopped', 1000));
+    assert.equal(entries().at(-1).textContent, t('search.more'));
+    more().click(); await flush();
+    calls[3].respond(names.slice(1000), null, 'complete', {total:1001}); await flush();
+    assert.deepEqual(calls.map(c => c.offset), [0,0,1000,1000]);
+    assert.ok(hint('search.count', 1001));
+    assert.deepEqual(entries().map(e => e.querySelector('.sub')?.textContent), names);
+  });
+}

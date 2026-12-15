@@ -335,3 +335,26 @@ public func get(_ x: ${spelling}, y: Demo.${spelling}) -> ${spelling}
     assert.deepEqual([...fn.paramHexTypes, fn.retHexType], [unknown, unknown, unknown], aliases);
   }
 });
+
+test('#9993: a type sharing its module name keeps its own child when no module-level path exists', () => {
+  const choice = tid => makeHexTypeId({ baseTilId: tid, kindTag: HEX_KIND.STRUCT });
+  const unknown = makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+  const lower = body => swiftInterfaceToSdkIrUnit(parseSwiftInterface('// swift-module-flags: -module-name Demo\n' + body));
+  const tags = fn => [...fn.paramHexTypes, fn.retHexType];
+  const root = 'public struct Demo { public enum Choice { } }\n';
+  const use = 'public func use(_ x: Demo.Choice, y: Demo.Demo.Choice) -> Demo.Choice';
+  assert.deepEqual(tags(lower(root + use).functions[0]), Array(3).fill(choice(0x1001)));
+  const scoped = lower('public struct Outer {\n' + root +
+    'public func local(_ x: Demo.Choice) -> Demo.Outer.Demo.Choice\n}\n' + use);
+  assert.deepEqual(tags(scoped.functions[0]), [choice(0x1002), choice(0x1002)]);
+  assert.deepEqual(tags(scoped.functions[1]), [unknown, unknown, unknown]);
+
+  // A real module path wins; a sibling, an extension placeholder, or a
+  // shadowing owner without the requested child cannot supply the type.
+  const global = makeHexTypeId({ baseTilId: 0x1002, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+  assert.deepEqual(tags(lower(root + 'public class Choice { }\n' + use).functions[0]), [global, choice(0x1001), global]);
+  const shadow = lower(root + 'public struct Outer { public struct Demo { }\n' + use + '\n}');
+  assert.deepEqual(tags(shadow.functions[0]), [unknown, choice(0x1001), unknown]);
+  const placeholder = lower('public extension Demo { public enum Choice { } }\n' + use);
+  assert.deepEqual(tags(placeholder.functions[0]), [unknown, choice(0x1001), unknown]);
+});

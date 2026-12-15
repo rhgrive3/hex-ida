@@ -788,7 +788,9 @@ export function showSearch(app) {
       more.setAttribute('aria-busy','false');
       if(shown>=items.length&&!pager.hasMore){more.remove();return;}
       const remaining=items.length-shown;
-      more.replaceChildren();more.append(el('div',null,t('search.showMore',{n:Math.min(PAGE,remaining||PAGE)})));results.append(more);
+      const label = remaining > 0 ? t('search.showMore', {n: Math.min(PAGE, remaining)}) : t('search.more');
+      more.replaceChildren(el('div', null, label));
+      results.append(more);
     };
     const page=async()=>{
       if(loading)return;
