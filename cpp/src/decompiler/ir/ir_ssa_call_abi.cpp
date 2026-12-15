@@ -2064,15 +2064,27 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const int64_t base = sp.offset_of(snap->gp[8]);
         const uint32_t fallback[] = {ins.src0, ins.src1, ins.src2};
         const uint32_t count = ins.call_arg_cnt ? ins.call_arg_cnt : 3u;
-        for (uint32_t a = 0u; a < count; ++a) {
-          const uint32_t id = ins.call_arg_cnt ? fn.call_args[ins.call_arg_off + a] : fallback[a];
+        uint32_t prefix = 0u;
+        for (; prefix < count; ++prefix) {
+          const uint32_t id = ins.call_arg_cnt ? fn.call_args[ins.call_arg_off + prefix] : fallback[prefix];
           if (!ins.call_arg_cnt && id == kNoVal) break;
-          if (id >= fn.num_insts || id != snap->gp[a]) { eligible = false; break; }
+          if (id >= fn.num_insts || id != snap->gp[prefix]) { eligible = false; break; }
           if (sp.has_offset(id) && sp.offset_of(id) == base) shared = true;
           else if (sp.is_derived(id) || sp.has_offset(id)) { eligible = false; break; }
         }
         if (eligible) {
           s.indirect_result_offset = base;
+          // #10016, test_x8_local_result_binding: MOV X0,X1 before
+          // BL need not be the last argument. The callee may store
+          // X2 at X8+16. Retain only a contiguous untouched GP tail.
+          s.forward_entry_gp_tail = true;
+          for (uint32_t r = 0u; r < 8u; ++r) {
+            const auto id = snap->gp[r];
+            s.arg_value_ids[r] = id;
+            if (r >= prefix && (id >= fn.num_insts || fn.insts[id].op != OP_PARAM ||
+                fn.insts[id].reg_class != REG_CLASS_GP || fn.insts[id].imm != r))
+              s.forward_entry_gp_tail = false;
+          }
           s.vector_bank_inout = shared;
           s.forwards_entry_vectors = true;
           for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
@@ -2418,15 +2430,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       const bool bridge = bank.entry && bank.updated && !bank.untracked;
       const auto& first = *flow[order[begin]].site;
       uint32_t end = begin;
-      bool conflict = false, shared = false;
+      bool conflict = false, shared = false, all_forward_gp = true;
       while (end < result_count && flow[order[end]].site->target == first.target) {
         const auto& site = *flow[order[end++]].site;
         shared |= site.vector_bank_inout;
+        all_forward_gp &= site.forward_entry_gp_tail;
         conflict |= site.forwards_entry_vectors != first.forwards_entry_vectors;
       }
       for (uint32_t j = begin; j < end; ++j) {
         auto& site = *flow[order[j]].site;
         site.vector_bank_inout = bridge || shared;
+        site.forward_entry_gp_tail = all_forward_gp;
         site.pass_entry_vectors |= bridge;
         if (conflict && !bridge) site.indirect_result_offset = 0;
       }
@@ -2439,11 +2453,34 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   return HEX_OK;
 }
 
-HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaCallAbiTable& table) {
+HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaCallAbiTable& table,
+                                  bool bind_entry_gp) {
   if (!table.sites || table.count == 0u) return HEX_OK;
   for (uint32_t i = 0u; i < table.count; ++i) {
     const SsaCallSite& s = table.sites[i];
-    if (!s.has_proto || s.call_inst_id >= fn.num_insts) continue;
+    if (s.call_inst_id >= fn.num_insts) continue;
+    if (!s.has_proto) {
+      // #10016 test_x8_local_result_binding. With a 1536-byte local
+      // frame Clang's zero-init memset overwrites X1/X2 before BL. Keep
+      // the trailing parameters live even when DCE pruned their only use.
+      const auto prefix = fn.insts[s.call_inst_id].call_arg_cnt;
+      if (!bind_entry_gp || !s.forward_entry_gp_tail || s.indirect_result_offset >= 0 ||
+          s.unprototyped_stack_args_unknown || prefix >= 8u) continue;
+      for (uint32_t r = 0u; r < 8u; ++r)
+        if (s.arg_value_ids[r] >= fn.num_insts) return HEX_ERR_INVALID_ARG;
+      const auto st = set_ssa_call_args(arena, fn, s.call_inst_id, s.arg_value_ids, 8u);
+      if (st != HEX_OK) return st;
+      for (uint32_t r = prefix; r < 8u; ++r) {
+        auto& arg = fn.insts[s.arg_value_ids[r]];
+        if (arg.dead) {
+          arg.dead = 0u;
+          ++fn.live_inst_count;
+        }
+        if (arg.use_count < 0xffffu) ++arg.use_count;
+      }
+      fn.max_param_count = 8u;
+      continue;
+    }
     uint32_t max_needed = (s.abi.uses_x8_sret ? 1u : 0u) + s.variadic_arg_count;
     for (uint32_t a = 0u; a < s.arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
       const uint32_t rc = s.abi.args[a].reg_count;

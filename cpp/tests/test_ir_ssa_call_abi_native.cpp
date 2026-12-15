@@ -7355,14 +7355,14 @@ static void test_unprototyped_indirect_result() {
       CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
       CHECK(std::strstr(r.text, "__attribute__((swiftcall))"));
       CHECK(std::strstr(r.text, "__attribute__((swift_indirect_result))"));
-      CHECK(std::strstr(r.text, "sub_100094(stack_frame, a1, a2, a3, in_q0_q3, in_q4_q7)"));
+      CHECK(std::strstr(r.text, "sub_100094(stack_frame, a1, a2, a3, a4, a5, a6, a7, a8, in_q0_q3, in_q4_q7)"));
       CHECK(!std::strstr(r.text, "unresolved X8"));
       // Passing the entry bank explicitly preserves D0 even when Clang
       // zero-initializes stack_frame with a vector store before BL.
       CHECK(std::strstr(r.text, "hex_ret_v128x4_t in_q0_q3, hex_ret_v128x4_t in_q4_q7)"));
     } else if (c == 3u || c >= 5u) {
       CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
-      CHECK(std::strstr(r.text, "hex_call_x8_gp1((uint64_t)(stack_frame), &(hex_vector_call){(void (*)(void))sub_100094, stack_frame, &in_q0_q3, &in_q4_q7});"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp8((uint64_t)(stack_frame), a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100094, stack_frame, &in_q0_q3, &in_q4_q7});"));
       CHECK(std::strstr(r.text, "ldp x16, x8, [x20]"));
       CHECK(!std::strstr(r.text, "unresolved X8"));
     } else {
@@ -7374,14 +7374,18 @@ static void test_unprototyped_indirect_result() {
 // #10016: X8 points eight bytes into a local array. Binding this
 // address must preserve X0, and must not discard a second live GP result.
 static void test_x8_local_result_binding() {
-  for (unsigned c = 0u; c < 3u; ++c) {
+  for (unsigned c = 0u; c < 4u; ++c) {
+    // At -O0 -ftrivial-auto-var-init=zero, the large frame introduces
+    // memset(frame, 0, 1536). The callee can copy X2 to X8+16, so the
+    // register must be an explicit operand even after MOV X0,X1.
+    const uint32_t frame = c == 3u ? 1536u : 48u;
     const uint32_t words[] = {
-        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
+        enc_sub_sp(frame), 0xa9027bfdu, 0x910083fdu,
         enc_mov_x(0u, 1u), enc_add_x_sp(8u, 8u),
         c == 2u ? 0xd63f0120u : enc_bl(32), // blr x9 or bl target
         enc_ldr_x_sp(c == 1u ? 1u : 0u, 24u),
         c == 1u ? 0x8b010000u : 0xd503201fu, // add x0,x0,x1
-        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+        0xa9427bfdu, enc_add_sp(frame), enc_ret()};
     hex::Arena out, scratch;
     out.init_fixed(g_site_buf, sizeof(g_site_buf));
     scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -7392,16 +7396,16 @@ static void test_x8_local_result_binding() {
     in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result r{};
     const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
-    if (c == 0u) {
+    if (c == 0u || c == 3u) {
       CHECK(st == HEX_OK && r.validate.ok);
       CHECK(std::strstr(r.text, "__attribute__((swiftcall)) void sub_100094("));
-      CHECK(std::strstr(r.text, "void* __attribute__((swift_indirect_result)), uint64_t, hex_ret_v128x4_t, hex_ret_v128x4_t)"));
-      CHECK(std::strstr(r.text, "sub_100094(stack_frame + 8, a2, in_q0_q3, in_q4_q7);"));
+      CHECK(std::strstr(r.text, "void* __attribute__((swift_indirect_result)), uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, hex_ret_v128x4_t, hex_ret_v128x4_t)"));
+      CHECK(std::strstr(r.text, "sub_100094(stack_frame + 8, a2, a2, a3, a4, a5, a6, a7, a8, in_q0_q3, in_q4_q7);"));
       CHECK((r.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     } else if (c == 1u) {
       // The callee writes through X8 and returns a separate X0 status.
       CHECK(st == HEX_OK && r.validate.ok);
-      CHECK(std::strstr(r.text, " = hex_call_x8_gp1(a2, &(hex_vector_call)"));
+      CHECK(std::strstr(r.text, " = hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call)"));
       CHECK(std::strstr(r.text, "sub_100094, stack_frame + 8, &in_q0_q3, &in_q4_q7}"));
       CHECK(std::strstr(r.text, "return v4 + v6;"));
       CHECK(!std::strstr(r.text, "unresolved X8"));
@@ -7430,9 +7434,9 @@ static void test_x8_gp_register_bits() {
     in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result r{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
-    CHECK(std::strstr(r.text, "hex_call_x8_gp2((uint64_t)(stack_frame)"));
+    CHECK(std::strstr(r.text, "hex_call_x8_gp8((uint64_t)(stack_frame)"));
     CHECK((std::strstr(r.text, "(uint64_t)(uint32_t)v4") != nullptr) == (k == 0u));
-    CHECK((std::strstr(r.text, " = hex_call_x8_gp2(") != nullptr) == (k == 2u));
+    CHECK((std::strstr(r.text, " = hex_call_x8_gp8(") != nullptr) == (k == 2u));
     CHECK(std::strstr(r.text, ".cfi_offset x30, -24") && std::strstr(r.text, ".cfi_endproc"));
   }
 }
@@ -7455,7 +7459,7 @@ static void test_x8_active_fp_input() {
   CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
   CHECK(std::strstr(r.text, "in_q0_q3.v0"));
   CHECK(std::strstr(r.text, "*a3 = fa1;"));
-  CHECK(std::strstr(r.text, "sub_100094(stack_frame, a2, in_q0_q3, in_q4_q7);"));
+  CHECK(std::strstr(r.text, "sub_100094(stack_frame, a2, a2, a3, a4, a5, a6, a7, a8, in_q0_q3, in_q4_q7);"));
 }
 
 // #10016, corpus 3030. The first BL leaves V0..V7 unmodified
@@ -7504,7 +7508,9 @@ static void test_x8_repeated_target_vectors() {
     // #10016 / 4924499392. A callee writing D0 to X8+16 and
     // doubling D0 must see 7.0 after the first BL and 3.5 when
     // that BL is skipped. Both calls use the live bank by address.
-    CHECK(std::strstr(r.text, "hex_call_x8_gp1(a2, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
+    CHECK(std::strstr(r.text, same ?
+        "hex_call_x8_gp1(a2, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});" :
+        "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
     CHECK(std::strstr(r.text, same ?
         "hex_call_x8_gp1(v1, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});" :
         "hex_call_x8_gp1(v1, &(hex_vector_call){(void (*)(void))sub_1000AC, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));

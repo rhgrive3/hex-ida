@@ -122,6 +122,7 @@ struct SsaCallSite {
   // An unprototyped call may observe a reaching callee-save-derived stack store.
   bool unprototyped_stack_args_unknown;
   bool indirect_result_unknown;  // X8 points at a subsequently read local object.
+  bool forward_entry_gp_tail;   // arg_value_ids[0..7] hold a complete X0..X7 snapshot.
   bool forwards_entry_vectors;  // V0..V7 all reach this call unchanged.
   bool pass_entry_vectors;      // Common inferred ABI for the direct target.
   bool vector_bank_inout;       // V0..V7 are updated at each call in this group.
@@ -165,7 +166,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
 // Populates `fn.call_args` and each call instruction's `call_arg_off` / `call_arg_cnt`
 // with all materialized argument pieces (sret x8, GP/FP/multi-reg pieces, resolved
 // stack arguments, and variadic tail arguments). No fixed cap.
-HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaCallAbiTable& table);
+HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaCallAbiTable& table,
+                                  bool bind_entry_gp = false);
 
 // Adapter for ir_types' TypePropConfig::call_sites. `callee_names` is indexed by site
 // index (table.sites[i]) and may be null (then every callee_name is null). Sites

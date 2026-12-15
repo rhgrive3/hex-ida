@@ -859,7 +859,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return abi_st;
   }
 
-  const HexStatus attach_st = attach_call_args_to_ssa(scratch_arena, fn, table);
+  const HexStatus attach_st = attach_call_args_to_ssa(
+      scratch_arena, fn, table, in.output_intent == IrV2OutputIntent::Recompile);
   if (attach_st != HEX_OK) {
     out->status = attach_st;
     out->failed_stage = (attach_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
