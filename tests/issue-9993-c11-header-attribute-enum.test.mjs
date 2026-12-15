@@ -2,6 +2,32 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseLocalTypesHeader, compileParsedHeaderToIr } from '../js/analysis/types/core/c11-header-parser.js';
 
+test('PR #9993: keep the element pointer in a pointer-to-array, but not a callback return pointer', () => {
+  for (const ptrSize of [4, 8]) {
+    const parsed = parseLocalTypesHeader([
+      'typedef int *Element;',
+      'typedef int *(*Direct)[3];',
+      'typedef Element (*Named)[3];',
+      'struct Box { int *(*d[2])[3]; Element (*n[2])[3]; Direct a; Named b; char end; };',
+      'void see(int *(*d)[3], Element (*n)[3], Direct a, Named b, int (*plain)[3]);',
+      'void visit(int *(*a)(void), Element (*b)(void), int *(**c)(void));',
+      'void read_rows(const int *(**a)[3][4], volatile int *(*b)[4]);',
+    ].join('\n'), { abi: { ptrSize, ptrAlign: ptrSize } });
+    assert.deepEqual(parsed.diagnostics, []);
+    const ir = compileParsedHeaderToIr(parsed);
+    const params = name => ir.functions.find(f => f.name === name)?.paramHexTypes;
+    assert.deepEqual(params('see'), [0x20007, 0x20007, 0x20007, 0x20007, 0x10007]);
+    assert.deepEqual(params('visit'), [0x610001, 0x610001, 0x620001]);
+    assert.deepEqual(params('read_rows'), [0xb0007, 0x20007]);
+    const fields = ir.structLayouts.find(s => s.name === 'Box').members;
+    assert.deepEqual(fields.slice(0, 4).map(f => [f.name, f.hexType, f.offset, f.size]), [
+      ['d', 0x20007, 0, 2 * ptrSize], ['n', 0x20007, 2 * ptrSize, 2 * ptrSize],
+      ['a', 0x20007, 4 * ptrSize, ptrSize], ['b', 0x20007, 5 * ptrSize, ptrSize],
+    ]);
+    assert.equal(fields[4].offset, 6 * ptrSize);
+  }
+});
+
 const cases = [
   ['C11 object', 'struct S { char c; }; _Alignas(64) struct S obj;', 1],
   ['C11 inline object', '_Alignas(64) struct S { char c; } obj;', 1],

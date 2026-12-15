@@ -2503,7 +2503,9 @@ export function parseLocalTypesHeader(source, options = {}) {
 
     const finalType = {
       ...baseType,
-      ptrDepth: (isFuncPtr || isPtrToArray) ? Math.max(1, fpPtrDepth) : ptrDepth,
+      // A leading star belongs to a callback's return type, but to an
+      // array's element type: int *(*row)[3] and typedef int *T; T (*row)[3].
+      ptrDepth: isFuncPtr ? Math.max(1, fpPtrDepth) : ptrDepth + (isPtrToArray ? fpPtrDepth : 0),
       isConst,
       isFuncPtr,
       funcParams,
