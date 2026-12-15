@@ -8378,7 +8378,8 @@ static void test_bridge_pointer_result() {
 
 // #10016 / 4936074143. The first BL writes through the caller's X8.
 // A different local buffer receives the second result alongside X0.
-static void test_vector_entry_x8_execution(const char* text, bool local_write = false) {
+static void test_vector_entry_x8_execution(const char* text, bool local_write = false,
+                                           const char* first_symbol = "sub_1000D0") {
   namespace fs = std::filesystem;
   char path[] = "/tmp/hex-vector-entry-XXXXXX";
   CHECK(mkdtemp(path));
@@ -8387,9 +8388,10 @@ static void test_vector_entry_x8_execution(const char* text, bool local_write = 
   CHECK(f && std::fputs(text, f) >= 0);
   CHECK(std::fclose(f) == 0);
   f = std::fopen((dir / "probe.S").c_str(), "w");
+  CHECK(f && std::fprintf(f, "#define FIRST %s\n", first_symbol) > 0);
   CHECK(f && std::fputs(R"asm(
 .text
-.globl _start, sub_1000D0, sub_10009C
+.globl _start, FIRST, sub_10009C
 _start:
   sub sp, sp, #16
   str xzr, [sp]
@@ -8403,7 +8405,7 @@ _start:
   b.ne 1f
   mov x0, #0
   b 2f
-sub_1000D0:
+FIRST:
   cbz x8, 1f
   ldr x2, [x8]
   cmp x2, #BEFORE
@@ -8474,6 +8476,56 @@ static void test_x8_zero_q0_after_call() {
     CHECK(first && std::strstr(first, "(in_q0_q3.v0 = (hex_vec128_t){0}, hex_call_x8_gp1("));
     CHECK(std::strstr(r.text, "sub_1000A4, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}));"));
     CHECK(std::strstr(r.text, "ldr x1, [x11, #8]"));
+  }
+}
+
+// #10016 / 4936351945. The target is an external symbol, even
+// when its name is also the default spelling of a private stub input.
+static void test_entry_symbol_collisions() {
+  const uint32_t words[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u), enc_str_x_rn(1u, 8u),
+      enc_mov_x(0u, 1u), enc_bl(47), 0xd2800041u, enc_add_x_sp(8u, 0u), enc_bl(31),
+      enc_ldr_x_sp(1u, 24u), 0x8b010000u, 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  for (const char* symbol : {"hex_entry_x8", "hex_entry_x20", "hex_body_vector_entry"}) {
+    const TilAddrSymbol sym{kBase + 0xd0u, symbol, static_cast<uint32_t>(std::strlen(symbol))};
+    TilSymbolTable til{};
+    til.addr_syms = &sym;
+    til.addr_sym_count = 1u;
+    IrV2Result r{};
+    CHECK(recompile_x8_calls(words, r, &til, kBase, "vector_entry") == HEX_OK && r.validate.ok);
+    const auto target = std::string("(void (*)(void))") + symbol + ", ";
+    CHECK(std::strstr(r.text, target.c_str()));
+    test_vector_entry_x8_execution(r.text, true, symbol);
+    if (std::strcmp(symbol, "hex_entry_x8") == 0) {
+      CHECK(std::strstr(r.text, "void *hex_entry_x8_1, uint64_t hex_entry_x20"));
+      CHECK(std::strstr(r.text, "in_x8 = (uint64_t*)hex_entry_x8_1;"));
+      CHECK(std::strstr(r.text, "hex_entry_x8, hex_entry_x8_1, &in_q0_q3"));
+    } else if (std::strcmp(symbol, "hex_entry_x20") == 0) {
+      CHECK(std::strstr(r.text, "void *hex_entry_x8, uint64_t hex_entry_x20_1"));
+    } else {
+      CHECK(std::strstr(r.text, "static int64_t hex_body_vector_entry_1("));
+      CHECK(std::strstr(r.text, "HEX_A64_SYMBOL(hex_body_vector_entry_1)"));
+    }
+  }
+}
+
+// #10016 / 4936351969. The only GP use of the X0 result is the
+// address or value of a store. The memory token is not a register.
+static void test_x8_store_only_status() {
+  for (bool address : {false, true}) {
+    const uint32_t words[] = {
+        enc_sub_sp(64u), 0xa9024ff4u, 0xa9037bfdu, enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u), enc_mov_x(0u, 1u), enc_bl(46),
+        0xd2800041u, enc_add_x_sp(8u, 0u), enc_bl(30),
+        address ? enc_str_x_rn(19u, 0u) : enc_str_x_rn(0u, 19u),
+        enc_ldr_x_sp(0u, 24u), 0xa9437bfdu, 0xa9424ff4u, enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "hex_call_x8_gp8("));
+    CHECK(std::strstr(r.text, "hex_call_x8_gp2("));
+    CHECK(std::strstr(r.text, "sub_10009C, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}"));
+    CHECK(std::strstr(r.text, address ? "*v7 = a1;" : "*a1 = v7;"));
+    CHECK(std::strstr(r.text, "return v9;"));
   }
 }
 
@@ -9032,6 +9084,8 @@ int main() {
   test_capture_nonlocal_x8();
   test_computed_capture_address();
   test_x8_status_after_call();
+  test_entry_symbol_collisions();
+  test_x8_store_only_status();
   test_vector_entry_x8_local_view();
   test_x8_zero_q0_after_call();
   test_x8_capture_predecessor_join();

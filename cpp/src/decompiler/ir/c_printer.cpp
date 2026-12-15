@@ -1046,6 +1046,40 @@ class CPrinter {
     return res;
   }
 
+  // #10016 / 4936351945, test_entry_symbol_collisions. A callee
+  // named hex_entry_x8 must remain the branch target, not the buffer.
+  // Pick once after collecting externs so C and assembly agree.
+  hex::StringView private_name(hex::StringView base, hex::StringView tail = {}) {
+    const auto taken = [&](hex::StringView name) {
+      if (name == cur_func_->name || name == resolve_emitted_func_name(*cur_func_) ||
+          func_declares_name(*cur_func_, name)) return true;
+      for (uint32_t i = 0u; i < call_decls_->count; ++i)
+        if (name == call_decls_->names[i]) return true;
+      return false;
+    };
+    if (tail.empty() && !taken(base)) return base;
+    if (tail.size() > max_text_bytes_ || tail.size() > UINT32_MAX - base.size() - 11u) {
+      declaration_conflict_ = true;
+      return {};
+    }
+    const auto n = base.size() + tail.size();
+    auto* buf = arena_.alloc<char>(n + 11u);
+    if (!buf) { oom_ = true; return {}; }
+    for (size_t i = 0u; i < base.size(); ++i) buf[i] = base[i];
+    for (size_t i = 0u; i < tail.size(); ++i) buf[base.size() + i] = tail[i];
+    hex::StringView candidate(buf, n);
+    for (uint32_t suffix = 1u; taken(candidate); ++suffix) {
+      buf[n] = '_';
+      uint32_t v = suffix;
+      char digits[10];
+      uint32_t count = 0u;
+      do { digits[count++] = static_cast<char>('0' + v % 10u); v /= 10u; } while (v);
+      for (uint32_t j = 0u; j < count; ++j) buf[n + 1u + j] = digits[count - j - 1u];
+      candidate = hex::StringView(buf, n + 1u + count);
+    }
+    return candidate;
+  }
+
   void print_function(const CFuncAst& func) {
     // Kept on the stack, not in the output arena, so declaring callees never
     // consumes the arena budget of a large function's text.
@@ -1769,11 +1803,16 @@ class CPrinter {
         renamed_main_ = hex::StringView{};
       }
       if (opts_.ambiguous_return) emit_c("/* unresolved GP/FP return */ ");
+      if (func.arm64_hfa_prefix || call_decls.needs_entry_stub())
+        body_name_ = private_name("hex_body_", emitted_name);
+      if (call_decls.needs_entry_stub()) {
+        entry_x8_ = private_name("hex_entry_x8");
+        entry_x20_ = private_name("hex_entry_x20");
+      }
       auto signature = [&](bool body) {
         emit_type(func.ret_type);
         emit_ch(' ');
-        if (body) emit_c("hex_body_");
-        emit_sv(emitted_name);
+        emit_sv(body ? body_name_ : emitted_name);
         emit_ch('(');
         const uint32_t count = call_decls.needs_entry_stub() && func.param_count > 10u ? 10u : func.param_count;
         if (func.param_count == 0u || !func.params) {
@@ -1789,7 +1828,10 @@ class CPrinter {
           }
         }
         if (body && call_decls.needs_entry_stub()) {
-          emit_c(", void *hex_entry_x8, uint64_t hex_entry_x20");
+          emit_c(", void *");
+          emit_sv(entry_x8_);
+          emit_c(", uint64_t ");
+          emit_sv(entry_x20_);
           for (uint32_t i = count; func.params && i < func.param_count; ++i) {
             emit_c(", ");
             emit_type(func.params[i].type);
@@ -2164,8 +2206,8 @@ class CPrinter {
       emit_u64_dec(r + 8u);
       emit_c("\\n\"\n");
     }
-    emit_c("        \"bl \" HEX_A64_SYMBOL(hex_body_");
-    emit_sv(name);
+    emit_c("        \"bl \" HEX_A64_SYMBOL(");
+    emit_sv(body_name_);
     emit_c(") \"\\n\"\n");
     if (prefix == 2u) emit_c("        \"ldr q2, [sp, #16]\\n\"\n");
     if (prefix < 4u) emit_c("        \"ldr q3, [sp, #32]\\n\"\n");
@@ -2193,8 +2235,7 @@ class CPrinter {
       layout = i < 8u ? is_data_ptr(t) || (is_gp_int(t) && t.width_bits <= 64u)
                       : !t.ptr_depth && t.custom_name == hex::StringView("hex_ret_v128x4_t", 16u);
     }
-    if (!layout || func_declares_name(func, hex::StringView("hex_entry_x8", 12u)) ||
-        func_declares_name(func, hex::StringView("hex_entry_x20", 13u))) {
+    if (!layout) {
       declaration_conflict_ = true;
       return;
     }
@@ -2229,8 +2270,8 @@ class CPrinter {
     emit_c("        \"add x29, sp, #");
     emit_u64_dec(bytes - 16u);
     emit_c("\\n\"\n");
-    emit_c("        \"bl \" HEX_A64_SYMBOL(hex_body_");
-    emit_sv(name);
+    emit_c("        \"bl \" HEX_A64_SYMBOL(");
+    emit_sv(body_name_);
     emit_c(") \"\\n\"\n        \"ldp x29, x30, [sp, #");
     emit_u64_dec(bytes - 16u);
     emit_c("]\\n\"\n        \"add sp, sp, #");
@@ -2460,7 +2501,7 @@ class CPrinter {
     else emit_sv(e->text);
     emit_c(", ");
     if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
-    else if (e->flags & kCExprFlagEntryX8) emit_c("hex_entry_x8");
+    else if (e->flags & kCExprFlagEntryX8) emit_sv(entry_x8_);
     else emit_ch('0');
     for (uint32_t j = gp + first; j < e->arg_count; ++j) {
       emit_c(", &");
@@ -2486,7 +2527,11 @@ class CPrinter {
       emit_c("}, (uint64_t)(");
       emit_child_expr(e->rhs, false, depth);
       emit_c("))");
-    } else emit_c(stack ? "}, hex_entry_x20)" : "})");
+    } else if (stack) {
+      emit_c("}, ");
+      emit_sv(entry_x20_);
+      emit_ch(')');
+    } else emit_c("})");
     if (e->restore_entry_gp || zero_q0) emit_ch(')');
     // The comma operator sequences the single call before reading
     // its saved outputs, even when the GP input bank was full.
@@ -3592,7 +3637,9 @@ class CPrinter {
         break;
 
       case CEXPR_VAR:
-        if (!renamed_main_.empty() && e->text == hex::StringView("main", 4u)) {
+        if (e->flags & kCExprFlagEntryX8) {
+          emit_sv(entry_x8_);
+        } else if (!renamed_main_.empty() && e->text == hex::StringView("main", 4u)) {
           emit_sv(renamed_main_);
         } else {
           emit_sv(e->text);
@@ -4155,6 +4202,9 @@ class CPrinter {
   bool oom_ = false;
   bool declaration_conflict_ = false;
   hex::StringView renamed_main_{};
+  hex::StringView entry_x8_{"hex_entry_x8"};
+  hex::StringView entry_x20_{"hex_entry_x20"};
+  hex::StringView body_name_{};
   const CallExternSet* call_decls_ = nullptr;
   const CExpr* suppress_call_site_cast_expr_ = nullptr;
   const CFuncAst* cur_func_ = nullptr;

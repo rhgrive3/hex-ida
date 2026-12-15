@@ -9367,6 +9367,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         continue;
       }
       auto* raw = builder.make_var(hex::StringView("hex_entry_x8"), CType::ptr_to(CType::void_t()), pc, blk);
+      // #10016 / 4936351945, test_entry_symbol_collisions. Only the
+      // private input follows a rename, never an external symbol.
+      if (raw) raw->flags |= kCExprFlagEntryX8;
       locals[li++] = builder.make_decl(nm, ty, lctx.required_cast(ty, raw, pc, blk), {}, pc, blk, false);
     } else if (bank_view(ve)) {
       if (ty.ptr_depth || (ty.width_bits != 32u && ty.width_bits != 64u && ty.width_bits != 128u)) {

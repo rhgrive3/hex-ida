@@ -2787,7 +2787,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       };
       for (uint32_t i = 0u; i < fn.num_insts; ++i) {
         const auto& v = fn.insts[i];
-        if (v.dead || v.op == OP_CALL_CLOBBER || v.reg_class == REG_CLASS_MEM) continue;
+        if (v.dead || v.op == OP_CALL_CLOBBER) continue;
+        // #10016 / 4936351969, test_x8_store_only_status. STR X0,[X19]
+        // and STR X19,[X0] consume the GP result. Neither the store's
+        // memory token nor an incoming memory PHI is a use of X0.
+        if (v.reg_class == REG_CLASS_MEM) {
+          if (v.op == OP_MEM_STORE || v.op == OP_ATOMIC_STORE) {
+            mark(v.src0);
+            mark(v.src1);
+          }
+          continue;
+        }
         if (v.op == OP_PHI) {
           if (v.reg_class == REG_CLASS_GP && fn.phi_args && v.phi_off <= fn.num_phi_args &&
               v.phi_cnt <= fn.num_phi_args - v.phi_off)
