@@ -232,7 +232,12 @@ export class HexDbConverger {
     if (this._disposed) return;
     this._pressurePaused = true;
     this._clearTimer();
-    if (this._foregroundDepth === 0 && this._state !== CONVERGER_STATE.IDLE && this._state !== CONVERGER_STATE.CONVERGED) {
+    if (this._foregroundDepth === 0) this._showPressurePause();
+  }
+
+  _showPressurePause() {
+    // The pressure latch still blocks processing, even when progress is idle.
+    if (this._state !== CONVERGER_STATE.IDLE && this._state !== CONVERGER_STATE.CONVERGED) {
       this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
     }
   }
@@ -273,7 +278,7 @@ export class HexDbConverger {
       return 'foreground';
     }
     if (this._pressurePaused) {
-      this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+      this._showPressurePause();
       return 'pressure';
     }
     if (this._manualPaused) {
@@ -291,7 +296,7 @@ export class HexDbConverger {
       return;
     }
     if (this._pressurePaused) {
-      this._setState(CONVERGER_STATE.PAUSED_PRESSURE);
+      this._showPressurePause();
       return;
     }
     if (this._queue.length > 0) {

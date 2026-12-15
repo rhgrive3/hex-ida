@@ -1,5 +1,6 @@
 import test from 'node:test';
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
@@ -162,25 +163,24 @@ test('#9993 A115: malformed custom ABI edits cannot overwrite, fetch or delete V
   }
 });
 
-test('#9993 A01: unknown selectors fail; an alternate replaces only the selected primary file', () => {
+test('#9993 A01: unknown selectors fail; an alternate replaces only the selected primary file', async () => {
   const script = fileURLToPath(new URL('../docs/audit/repro-pr-9993-a01.mjs', import.meta.url));
-  const run = (...args) => spawnSync(process.execPath, [script, ...args], {
+  const exec = promisify(execFile);
+  const run = (...args) => exec(process.execPath, [script, ...args], {
     cwd: new URL('.', import.meta.url), encoding: 'utf8',
   });
-  for (const selector of ['777', 'oops', '0', '']) {
-    const result = run(selector);
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /Unknown audit row/);
-    assert.equal(result.stdout, '');
+  // Keep each probe in a real, isolated CLI process without starting all seven at once.
+  for (const pair of [['777', 'oops'], ['0', '']]) {
+    await Promise.all(pair.map(selector => assert.rejects(run(selector), {
+      code: 1, stderr: /Unknown audit row/, stdout: '',
+    })));
   }
-  const index = run('99', '../index.html');
-  assert.equal(index.status, 0, index.stderr);
+  const [index, module] = await Promise.all([
+    run('99', '../index.html'),
+    run('100', '../js/ai/interaction/omnibox.js'),
+    // Substitute a module without scoreSearchMatch: do not silently test the default.
+    assert.rejects(run('100', '../js/sandbox.js'), { code: 1, stderr: /score is not a function/ }),
+  ]);
   assert.match(index.stdout, /^A99: PASS 4 checks\s*$/);
-  const module = run('100', '../js/ai/interaction/omnibox.js');
-  assert.equal(module.status, 0, module.stderr);
   assert.match(module.stdout, /^A100: PASS 12 checks\s*$/);
-  // Deliberately substitute a module without scoreSearchMatch: do not silently test the default.
-  const wrong = run('100', '../js/sandbox.js');
-  assert.equal(wrong.status, 1);
-  assert.match(wrong.stderr, /score is not a function/);
 });

@@ -1011,7 +1011,7 @@ export function showStructs(app) {
     if (!store.list().length) l.append(tapRow('まだ 1 つもありません', { disabled: true }));
     for (const s of store.list()) {
       l.append(tapRow(s.name, {
-        sub: s.members.length + ' 項目  ·  ' + s.size + ' バイト',
+        sub: store.membersOf(s).length + ' 項目  ·  ' + (s.size ?? store.memberSpan(s)) + ' バイト',
         onTap: () => showStructDetail(app, store, s, render),
       }));
     }
@@ -1029,7 +1029,7 @@ function showStructDetail(app, store, s, onChange) {
     const cur = store.list().find((x) => x.name === s.name) || s;
     sheet.body.append(codeBlock(store.toC(cur.name)));
     const l = list();
-    for (const m of cur.members) {
+    for (const m of store.membersOf(cur)) {
       l.append(tapRow('+0x' + m.offset.toString(16).toUpperCase() + '  ' + m.type + ' ' + m.name, {
         sub: (m.size || 8) + ' バイト',
         onTap: () => {

@@ -75,6 +75,57 @@ test('368 explicit width survives a rename; omitted width recomputes and failed 
   assert.equal(JSON.parse(notes.saved)[0].size, 4);
 });
 
+function reopen(notes) {
+  return { ...noteStore(), structs: JSON.parse(notes.saved) };
+}
+
+test('legacy field-only preferences keep both names in sync across two save/reopen edits', () => {
+  const notes = noteStore();
+  const row = { offset: 1, name: 'theme', type: 'int16', size: 2, label: '青' };
+  notes.structs = [{ name: 'Prefs', fields: [row] }];
+  const first = new TypeStore(notes);
+  assert.equal(first.memberAt('Prefs', 1).name, 'theme');
+  first.setMember('Prefs', 1, { name: 'palette' });
+  const next = reopen(notes);
+  const second = new TypeStore(next);
+  second.setMember('Prefs', 1, { name: 'favorite' });
+  const [saved] = reopen(next).structs;
+  assert.deepEqual(saved.members, [{ offset: 1, name: 'favorite', type: 'int16', size: 2, label: '青' }]);
+  assert.deepEqual(saved.fields, saved.members);
+  assert.equal(saved.size, 3);
+});
+
+test('legacy preference inserts and removals do not resurrect deleted fields after reload', () => {
+  const notes = noteStore();
+  notes.structs = [{ name: 'Prefs', fields: [{ offset: 4, name: 'end', type: 'int16', size: 2 }] }];
+  const store = new TypeStore(notes);
+  store.removeMember('Prefs', 4);
+  const empty = reopen(notes);
+  assert.deepEqual(empty.structs[0].fields, []);
+  assert.deepEqual(empty.structs[0].members, []);
+  assert.equal(empty.structs[0].size, 0);
+  const next = new TypeStore(empty);
+  next.setMember('Prefs', 2, { name: 'one', type: 'int16' });
+  const [saved] = reopen(empty).structs;
+  assert.deepEqual(saved.fields, saved.members);
+  assert.deepEqual(saved.fields.map(f => f.name), ['one']);
+});
+
+test('a canonical-only edit creates no legacy copy; mixed records keep unrelated user metadata', () => {
+  const canonical = noteStore();
+  new TypeStore(canonical).setMember('Prefs', 0, { name: 'color', type: 'int32' });
+  const mixed = reopen(canonical);
+  const record = mixed.structs[0];
+  assert.equal(Object.hasOwn(record, 'fields'), false);
+  record.fields = [{ ...record.members[0], name: 'old', label: '温度' },
+    { offset: 7, name: 'own', type: 'int8', size: 1 }];
+  const editor = new TypeStore(mixed);
+  editor.setMember('Prefs', 0, { name: 'new' });
+  const [saved] = reopen(mixed).structs;
+  assert.deepEqual(saved.fields[0], { ...saved.members[0], label: '温度' });
+  assert.deepEqual(saved.fields[1], { offset: 7, name: 'own', type: 'int8', size: 1 });
+});
+
 test('376 empty options and absent timestamps are not epoch; metadata can be serialized', t => {
   t.mock.method(Date, 'now', () => 1234);
   assert.equal(exportSettings(null, null).bundle.updatedAt, 1234);

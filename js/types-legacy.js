@@ -474,33 +474,48 @@ export class TypeStore {
     return s;
   }
 
-  _ensureMembers(s) {
-    if (!Array.isArray(s.members)) {
-      s.members = Array.isArray(s.fields) ? s.fields : [];
+  // #9993: reading an old fields-only record must not mutate or save it.
+  // Regression: tests/audit-9993-saved-settings.test.mjs
+  membersOf(s) {
+    return Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
+  }
+
+  _saveMemberChange(s, offset, member) {
+    // JSON reopens the two arrays as separate objects. Mirror only the edited
+    // offset, preserving unrelated legacy records and their extra properties.
+    if (Array.isArray(s.fields) && s.fields !== s.members) {
+      if (member) {
+        const previous = s.fields.find((f) => f.offset === offset);
+        if (previous) Object.assign(previous, member);
+        else s.fields.push({ ...member });
+        s.fields.sort((a, b) => a.offset - b.offset);
+      } else {
+        s.fields = s.fields.filter((f) => f.offset !== offset);
+      }
     }
-    return s.members;
+    this.recomputeSize(s);
+    this.persist();
   }
 
   setMember(structName, offset, patch) {
     const s = this.get(structName);
     if (!s) return null;
-    const members = this._ensureMembers(s);
+    const members = this.membersOf(s);
+    s.members = members;
     let m = members.find((x) => x.offset === offset);
     if (!m) { m = { offset, size: 8, type: 'int64', name: offset < 0 ? 'field_neg_' + Math.abs(offset).toString(16) : 'field_' + offset.toString(16) }; members.push(m); }
     Object.assign(m, patch || {});
     if (patch && patch.type && patch.size == null) m.size = sizeOfType(patch.type);
     members.sort((a, b) => a.offset - b.offset);
-    this.recomputeSize(s);
-    this.persist();
+    this._saveMemberChange(s, offset, m);
     return m;
   }
 
   removeMember(structName, offset) {
     const s = this.get(structName);
     if (!s) return;
-    s.members = this._ensureMembers(s).filter((m) => m.offset !== offset);
-    this.recomputeSize(s);
-    this.persist();
+    s.members = this.membersOf(s).filter((m) => m.offset !== offset);
+    this._saveMemberChange(s, offset, null);
   }
 
   remove(name) {
@@ -511,15 +526,18 @@ export class TypeStore {
   memberAt(structName, offset) {
     const s = this.get(structName);
     if (!s) return null;
-    const members = Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
+    const members = this.membersOf(s);
     return members.find((m) => offset >= m.offset && offset < m.offset + (m.size || 8)) || null;
   }
 
-  recomputeSize(s) {
-    const members = Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
+  memberSpan(s) {
     let end = 0;
-    for (const m of members) end = Math.max(end, m.offset + (m.size || 8));
-    s.size = end;
+    for (const m of this.membersOf(s)) end = Math.max(end, m.offset + (m.size || 8));
+    return end;
+  }
+
+  recomputeSize(s) {
+    s.size = this.memberSpan(s);
   }
 
   persist() {

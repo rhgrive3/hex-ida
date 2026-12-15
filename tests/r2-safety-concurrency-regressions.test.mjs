@@ -149,7 +149,8 @@ test('HexDbWorkerHost: a step during close reports the pending count after reset
       await gate;
     },
   } });
-  await host.dispatch('converger.enqueue', { kind: 'sig-prop' });
+  const enqueued = await host.dispatch('converger.enqueue', { kind: 'sig-prop' });
+  assert.equal(enqueued.progress.pending, 1, 'the queue must contain work before closing');
   const closing = host.dispatch('close');
   try {
     await started;

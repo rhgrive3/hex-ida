@@ -512,3 +512,34 @@ test('N8-15: Track 8 deterministic sorting uses code-point comparison instead of
   const ids = reg.listPlugins().map((p) => p.id);
   assert.deepEqual(ids, ['Z-plugin', 'a-plugin'], 'code-point order puts uppercase Z before lowercase a');
 });
+
+test('HexDbConverger: pressure preserves a quiescent state until work is queued', async () => {
+  for (const previousWork of [false, true]) {
+    const c = new HexDbConverger();
+    try {
+      let runs = 0;
+      const enqueue = () => c.enqueue({ run: () => { runs++; } });
+      if (previousWork) {
+        enqueue();
+        assert.equal((await c.runSlice()).processed, 1);
+      }
+      const quiescent = previousWork ? CONVERGER_STATE.CONVERGED : CONVERGER_STATE.IDLE;
+      c.pauseForPressure();
+      assert.equal(c.state, quiescent);
+      c.pause();
+      assert.equal(c.state, quiescent);
+      const slice = await c.runSlice();
+      assert.deepEqual([slice.processed, slice.state, slice.reason], [0, quiescent, 'pressure']);
+      c.resume();
+      assert.equal(c.state, quiescent);
+      enqueue();
+      assert.equal(c.state, CONVERGER_STATE.PAUSED_PRESSURE);
+      assert.equal((await c.runSlice()).processed, 0);
+      c.resumeFromPressure();
+      assert.equal((await c.runSlice()).processed, 1);
+      assert.equal(runs, previousWork ? 2 : 1);
+    } finally {
+      c.dispose();
+    }
+  }
+});
