@@ -28,18 +28,19 @@ export const MAX_CUSTOM_ABI_ARGS = 12;
 export const CUSTOM_ABI_SPEC_BYTES = 192;
 export const CUSTOM_ABI_PIN_MASK = 0x0007ffff;
 
+// #9993 A115: an imported "oops" must never replace a valid edit at VA 0.
+// Reject lossy keys before either storage or 64-bit export (fe-sweep-r4-track-07.test.mjs).
 function toBigIntVa(v) {
-  if (typeof v === 'bigint') return v;
-  if (typeof v === 'number') return Number.isFinite(v) ? BigInt(Math.trunc(v)) : 0n;
-  if (typeof v === 'string') {
-    const s = v.trim();
-    if (!/^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$/.test(s)) return 0n;
-    const neg = s.startsWith('-');
-    const body = neg || s.startsWith('+') ? s.slice(1) : s;
-    const mag = BigInt(body);
-    return neg ? -mag : mag;
+  if (typeof v === 'number') {
+    if (!Number.isSafeInteger(v) || Object.is(v, -0)) return null;
+    v = BigInt(v);
+  } else if (typeof v === 'string') {
+    // Ignore leading zeros; bound significant digits before calling BigInt.
+    const m = /^\+?(?:0[xX]0*([\da-fA-F]{1,16})|0*(\d{1,20}))$/.exec(v.trim());
+    if (!m) return null;
+    v = BigInt(m[1] ? '0x' + m[1] : m[2]);
   }
-  return 0n;
+  return typeof v === 'bigint' && v >= 0n && v <= 0xffffffffffffffffn ? v : null;
 }
 
 function emptyAbiLoc() {
@@ -323,6 +324,9 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
   if (!spec || typeof spec !== 'object') {
     return { ok: false, reason: 'invalid_spec' };
   }
+  if ('funcVa' in spec && toBigIntVa(spec.funcVa) === null) {
+    return { ok: false, reason: 'invalid_func_va' };
+  }
   const argCount = Number(spec.argCount ?? spec.argLocs?.length ?? 0);
   if (!Number.isInteger(argCount) || argCount < 0 || argCount > MAX_CUSTOM_ABI_ARGS) {
     return { ok: false, reason: 'arg_count_out_of_range' };
@@ -542,9 +546,12 @@ function writeAbiLoc(dv, offset, loc) {
  * Export a validated CustomAbiSpec to exact 192B POD Uint8Array (§15.3 / hex_manual_recovery.hpp:172-186).
  */
 export function exportCustomAbiWasm192(spec) {
+  // Unbound parsed signatures omit funcVa; an explicit invalid value is not an omission.
+  const va = 'funcVa' in spec ? toBigIntVa(spec.funcVa) : 0n;
+  if (va === null) throw new RangeError('Invalid funcVa: expected an unsigned 64-bit VA');
   const buf = new ArrayBuffer(CUSTOM_ABI_SPEC_BYTES);
   const dv = new DataView(buf);
-  dv.setBigUint64(0x00, BigInt.asUintN(64, toBigIntVa(spec.funcVa ?? 0n)), true);
+  dv.setBigUint64(0x00, va, true);
   dv.setUint32(0x08, (spec.abiFlags ?? 0) >>> 0, true);
   dv.setUint16(0x0c, (spec.spPurgeBytes ?? 0) & 0xffff, true);
   dv.setUint8(0x0e, Number(spec.argCount ?? spec.argLocs?.length ?? 0) & 0xff);

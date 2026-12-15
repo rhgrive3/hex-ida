@@ -1,39 +1,42 @@
 // #9993: compare the frozen audit edits against the active module contracts.
-// From a checkout root: node docs/audit/repro-pr-9993-a01.mjs [row] [alternate-module]
+// node docs/audit/repro-pr-9993-a01.mjs [row] [alternate-primary-file]
+// The alternate path is relative to the caller; dependencies stay in this checkout.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-const select = Number(process.argv[2] || 0);
-const alt = process.argv[3];
-const file = path => resolve(alt || path);
-const load = path => import(pathToFileURL(file(path)));
+const [select, alt, ...extra] = process.argv.slice(2);
+if (extra.length || (alt !== undefined && !alt.trim())) {
+  throw new Error('Expected [row] [alternate-primary-file]');
+}
+const file = path => new URL('../../' + path, import.meta.url);
 let count = 0;
 const eq = (x, y) => { assert.deepEqual(x,y); count++; };
 const reject = (f, expected) => { assert.throws(f, expected); count++; };
-async function verify(id, fn) {
-  if (select && id !== select) return;
+async function verify(id, primary, fn) {
+  if (select !== undefined && select !== String(id)) return;
   const start = count;
-  await fn();
+  // #9993: a historical file replaces only this row's subject, not its dependencies.
+  await fn(alt === undefined ? file(primary) : pathToFileURL(resolve(alt)));
   assert.ok(count > start);
   console.log('A'+id+': PASS',count-start,'checks');
 }
 
-await verify(99, async () => {
-  const { buildFrameSrcdoc } = await import(pathToFileURL(resolve('js/sandbox.js')));
+await verify(99, 'index.html', async source => {
+  const { buildFrameSrcdoc } = await import(file('js/sandbox.js'));
   const frame = buildFrameSrcdoc();
   const inline = [...frame.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/ig)];
   eq(inline.length,1);
   const token = "'sha256-" + createHash('sha256').update(inline[0][1]).digest('base64') + "'";
-  const html = readFileSync(file('index.html'),'utf8');
+  const html = readFileSync(source,'utf8');
   const script = html.match(/Content-Security-Policy" content="[^"]*?script-src ([^;]+)/)[1].split(/\s+/);
   eq(script.filter(s=>s.startsWith("'sha256-")), [token]);
   eq(script.includes("'unsafe-inline'"),false);
   eq(script.includes("'unsafe-eval'"),false);
 });
-await verify(100, async () => {
-  const {scoreSearchMatch: score} = await load('js/ai/interaction/omnibox.js');
+await verify(100, 'js/ai/interaction/omnibox.js', async source => {
+  const {scoreSearchMatch: score} = await import(source);
   for (const [name,query,expected] of [
     ['İ_foo','foo',300], ['İİHTTPHeader','Header',300], ['İ_fooBar','foo',300],
     ['İ_insidex','inside',100], ['İ_foo.İfoo','foo',300], ['İİ1Bar','bar',300],
@@ -41,9 +44,9 @@ await verify(100, async () => {
     ['abc','ab',200], ['abc','b',100], ['abc','no',0],
   ]) eq(score(name,query),expected);
 });
-await verify(114, async () => {
+await verify(114, 'js/analysis/recovery/custom-abi-spec.js', async source => {
   const {validateCustomAbiSpec: check, parseUsercallSignature: parse, exportCustomAbiWasm192: emit} =
-    await load('js/analysis/recovery/custom-abi-spec.js');
+    await import(source);
   const adapter = { parseRegister: token => ({bank: 'gpr',regId: Number(token.slice(1))}) };
   eq(parse('int __usercall f@<x0:x1>(void)', adapter).ok,true);
   eq(parse('int __usercall f@<x0:x1:x2>(void)', adapter).ok,false);
@@ -71,17 +74,25 @@ await verify(114, async () => {
   }
   eq(check({spPurgeBytes:65536,abiFlags:1}).ok,false);
 });
-await verify(115, async () => {
-  const {validateCustomAbiSpec: check, exportCustomAbiWasm192: emit} = await load('js/analysis/recovery/custom-abi-spec.js');
-  for (const [funcVa, expected] of [[NaN,0n],[Infinity,0n],[-Infinity,0n],['',0n],['  ',0n],['oops',0n],['0x42',66n],[64.75,64n],[66n,66n]]) {
+await verify(115, 'js/analysis/recovery/custom-abi-spec.js', async source => {
+  const {validateCustomAbiSpec: check, exportCustomAbiWasm192: emit} = await import(source);
+  for (const funcVa of [NaN, Infinity, -Infinity, '', '  ', 'oops', 64.75, -1n, 2n ** 64n,
+    '18446744073709551616', '0x10000000000000000', 2 ** 53, null, undefined, false, [0]]) {
+    reject(() => emit({funcVa}), /funcVa/);
+    eq(check({funcVa}).ok,false);
+  }
+  for (const [funcVa, expected] of [[0,0n], [0n,0n], ['0',0n], ['0x0',0n], ['0x42',66n],
+    [' 0X42 ',66n], [66n,66n], ['18446744073709551615',0xffffffffffffffffn]]) {
+    eq(check({funcVa}).ok,true);
     eq(new DataView(emit({funcVa}).buffer).getBigUint64(0,true),expected);
   }
+  eq(new DataView(emit({}).buffer).getBigUint64(0,true),0n);
   for (const abiFlags of [0,1]) for (const spPurgeBytes of [0,16,65520,65535,65536,-16]) {
     eq(check({spPurgeBytes,abiFlags}).ok,spPurgeBytes===0 || (abiFlags===1 && [16,65520].includes(spPurgeBytes)));
   }
 });
-await verify(116, async () => {
-  const { FuncChunkTable: Table, FUNC_CHUNK_KIND: Kind } = await load('js/analysis/recovery/func-chunk-table.js');
+await verify(116, 'js/analysis/recovery/func-chunk-table.js', async source => {
+  const { FuncChunkTable: Table, FUNC_CHUNK_KIND: Kind } = await import(source);
   const t = new Table();
   for (const bad of [-1,-3n,Number.MAX_SAFE_INTEGER+1,'', '  ',1.5]) reject(()=>t.lookupOwner(bad),/VA/);
   const owner=0x1010n;
@@ -100,8 +111,8 @@ await verify(116, async () => {
   reject(()=>Table.importChunksWasm32([]),TypeError);
   reject(()=>Table.importChunksWasm32(buf.subarray(8,39)),/buffer size/);
 });
-for (const id of [121,122,123]) await verify(id,async () => {
-  const {encodeHsig1Pack: enc,decodeHsig1Pack: dec,computeHsig1Checksum: checksum} = await load('js/analysis/signature/hex-sig-pack.js');
+for (const id of [121,122,123]) await verify(id, 'js/analysis/signature/hex-sig-pack.js', async source => {
+  const {encodeHsig1Pack: enc,decodeHsig1Pack: dec,computeHsig1Checksum: checksum} = await import(source);
   const pack = (arch,prologueLen,symbolName='f') => enc({entries:[{arch,prologueLen,symbolName}]});
   if (id===121) {
     for (const arch of ['xyz',3,'riscv64']) reject(()=>pack(arch,4),/unknown arch/);
@@ -122,3 +133,4 @@ for (const id of [121,122,123]) await verify(id,async () => {
     reject(()=>dec(blob),/align/);
   }
 });
+if (!count) throw new Error('Unknown audit row: ' + select);

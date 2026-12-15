@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 267,
+    "unresolved": 262,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -56,6 +56,9 @@
     "bounded_execution_retained_round36": 1,
     "bounded_execution_retained_round37": 3,
     "contract_reconciled_round37": 1,
+    "contract_reconciled_round38": 1,
+    "bounded_execution_retained_round38": 3,
+    "bounded_execution_repaired_round38": 1,
     "bounded_execution_repaired_round13": 1,
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round17": 2,
@@ -6397,7 +6400,18 @@
       "blob": "f37faacab2674f3954a8455ea58ad266ab7a09aa",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round38",
+      "note": "#9487 explicitly requires negative decimal/hex aliases; do not restore the incompatible negative-key ban. Verified canonical import and roundtrip for signed, unsigned, zero and adjacent 2^53-scale addresses, rejecting malformed and unsafe keys (#5909).",
+      "round38Evidence": {
+        "head": "76cf2c920989c08ee99219eda963f14ab607fcdf",
+        "priorBlob": "78004d12efca90c73c7472a93207b87bfbcb01a8",
+        "sourceBlob": "e75dc4fd5912dc4115578e0c0590f36be037b09d",
+        "previousPrBlob": "f37faacab2674f3954a8455ea58ad266ab7a09aa",
+        "mainBlob": "f37faacab2674f3954a8455ea58ad266ab7a09aa",
+        "testedBlob": "f37faacab2674f3954a8455ea58ad266ab7a09aa",
+        "replay": "docs/audit/repro-pr-9993-c-queue.mjs",
+        "replayBlob": "1df55b705ea6511ddebaee93d8d1e15a07c71afe"
+      }
     },
     {
       "batch": 7,
@@ -6471,10 +6485,21 @@
       "blob": "57bd3f4e69f7ede2bb9b3401ab26512dc5af88c1",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round38",
       "round3Id": "n57",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Executed the worker with a throwing postMessage transport. Error delivery failure did not strand the next message, a queued cancellation or subsequent reuse of that ID.",
+      "round38Evidence": {
+        "head": "76cf2c920989c08ee99219eda963f14ab607fcdf",
+        "priorBlob": "ba9f3ff27f1df62937c3a54851cd789c04d25655",
+        "sourceBlob": "82bbb4f90236940a382ade8b4508eee73f77843a",
+        "previousPrBlob": "57bd3f4e69f7ede2bb9b3401ab26512dc5af88c1",
+        "mainBlob": "57bd3f4e69f7ede2bb9b3401ab26512dc5af88c1",
+        "testedBlob": "57bd3f4e69f7ede2bb9b3401ab26512dc5af88c1",
+        "replay": "docs/audit/repro-pr-9993-c-queue.mjs",
+        "replayBlob": "1df55b705ea6511ddebaee93d8d1e15a07c71afe"
+      }
     },
     {
       "batch": 5,
@@ -6606,10 +6631,21 @@
       "blob": "95b15a9db559fe7f60d9435fff5be0e64f4a3fa3",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round38",
       "round3Id": "n55",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Rejected five invalid epochs before any spawn, isolated a throwing progress callback, then tested no acknowledgement with zero grace and verified the next job completed on the replacement worker. Repeated cancellation no longer extends an existing grace timer.",
+      "round38Evidence": {
+        "head": "76cf2c920989c08ee99219eda963f14ab607fcdf",
+        "priorBlob": "fdf3b08d4f7b10811ea848fe9ec37b1dbe76c6cb",
+        "sourceBlob": "e79c30e786260dc2e81d639df8514dc974003832",
+        "previousPrBlob": "95b15a9db559fe7f60d9435fff5be0e64f4a3fa3",
+        "mainBlob": "95b15a9db559fe7f60d9435fff5be0e64f4a3fa3",
+        "testedBlob": "31df6fbef8f8a6ca7a8792ebfd6f17a2eac792c4",
+        "replay": "docs/audit/repro-pr-9993-c-queue.mjs",
+        "replayBlob": "1df55b705ea6511ddebaee93d8d1e15a07c71afe"
+      }
     },
     {
       "batch": 5,
@@ -6639,10 +6675,21 @@
       "blob": "95b15a9db559fe7f60d9435fff5be0e64f4a3fa3",
       "priorStatus": "review",
       "unresolvedEdits": 9,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round38",
       "round3Id": "n61",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Recovered immediate slot release on failed cancel delivery for individual, request and epoch paths. Settle before posting to handle a synchronous reply; never retire a replacement or newer task. Preserved future cancellation tombstones when pruning. Four new lifecycle regressions failed before and passed after.",
+      "round38Evidence": {
+        "head": "76cf2c920989c08ee99219eda963f14ab607fcdf",
+        "priorBlob": "fdf3b08d4f7b10811ea848fe9ec37b1dbe76c6cb",
+        "sourceBlob": "338989413364d3a7fb13bbddcf1db24d55d58ac2",
+        "previousPrBlob": "95b15a9db559fe7f60d9435fff5be0e64f4a3fa3",
+        "mainBlob": "95b15a9db559fe7f60d9435fff5be0e64f4a3fa3",
+        "testedBlob": "31df6fbef8f8a6ca7a8792ebfd6f17a2eac792c4",
+        "replay": "docs/audit/repro-pr-9993-c-queue.mjs",
+        "replayBlob": "1df55b705ea6511ddebaee93d8d1e15a07c71afe"
+      }
     },
     {
       "batch": 4,
@@ -6706,10 +6753,21 @@
       "blob": "b729d8aa7f89c6c08115d446629b710163070d45",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round38",
       "round13Evidence": {
         "status": "still unresolved",
         "method": "11 direct checks of same-ID concurrency, wildcard pruning, and WASM initialization cancellation passed before repair; wildcard pruning differs from original indefinite wildcard lifetime. Keep open pending lifecycle contract review."
+      },
+      "note": "Used a pending WASM initialization and two simultaneous same-ID jobs; cancellation releases both without entering the task. Verified clean ID reuse, wildcard expiry across epochs, JS mode and initialization-failure fallback.",
+      "round38Evidence": {
+        "head": "76cf2c920989c08ee99219eda963f14ab607fcdf",
+        "priorBlob": "429362277769ec4533ec124d01196e1c7d9dc36d",
+        "sourceBlob": "49538f6b1ede876b766e41a9ec08ecde0d33c1a4",
+        "previousPrBlob": "236efba7e98243a9f0ad64d10aeb8be6b00d0f4f",
+        "mainBlob": "429362277769ec4533ec124d01196e1c7d9dc36d",
+        "testedBlob": "236efba7e98243a9f0ad64d10aeb8be6b00d0f4f",
+        "replay": "docs/audit/repro-pr-9993-c-queue.mjs",
+        "replayBlob": "1df55b705ea6511ddebaee93d8d1e15a07c71afe"
       }
     },
     {
@@ -10181,6 +10239,24 @@
       "docs/audit/repro-pr-9993-a04.mjs": "79ab7925f00e74026b3c6a86190c8ed2ab0cbc78",
       "docs/audit/repro-pr-9993-a02.cpp": "2d4ff6900d08b1e7f714ad0eeaee2f2f8321a743",
       "cpp/tests/test_pr9993_recovery_contracts_native.cpp": "5122bbc019654fadc28aebe628f6cbb99b7e8b8f"
+    }
+  },
+  "round38": {
+    "head": "76cf2c920989c08ee99219eda963f14ab607fcdf",
+    "previousLedger": "23e2ec1d8be95f11301c79f21cd9659713d5475d",
+    "resolvedUnresolved": 5,
+    "resolvedProvisional": 0,
+    "remaining": 310,
+    "provisional": 0,
+    "execution": "Local 5 note/worker lifecycle groups and 58 related registered tests. Registered scan-pool regressions require dispatch to continue after cancellation delivery fails. A01 full direct replay 8 groups/593 checks and related UI cases; selector and alternate-module scope checks. A115 previous source intentionally fails the corrected contract: malformed explicit edit addresses must not overwrite valid VA zero, while missing addresses in unbound entries and explicit zero still work. No formal CI claim.",
+    "reviewReplayBlobs": {
+      "docs/audit/repro-pr-9993-a01.mjs": "a56b64bb9ccad130ea95a6baf0ec3dddd3f401fc",
+      "js/analysis/recovery/custom-abi-spec.js": "289a1782b6c6784c27160ed3b7ae9439c85bbac9",
+      "tests/fe-sweep-r4-track-07.test.mjs": "182660c93eb983ea6a5790c824a85234c0d60667",
+      "tests/registry/wo1.json": "203a3def6cee6c3b4fbde519bafc9817417eaf69",
+      "docs/audit/repro-pr-9993-c-projection.mjs": "ad5afe7ea7ef98798776b7fdef08433ab54bf131",
+      "docs/audit/repro-pr-9993-c-arm.mjs": "38d7ebc5b7ccefcf4abe4cd83520c322251017ad",
+      "docs/audit/repro-pr-9993-c-bridge.mjs": "9b93e41d74ede8bde79cce1a7754f8a272f0630a"
     }
   }
 }

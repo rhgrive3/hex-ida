@@ -361,6 +361,60 @@ describe('ScanWorkerPool lifecycle', () => {
     pool.dispose();
   });
 
+  for (const scope of ['job', 'request', 'epoch']) {
+    it('releases the blocked slot immediately when posting a ' + scope + ' cancel throws', async () => {
+      const workers = [];
+      const pool = new ScanWorkerPool({
+        maxWorkers: 1, cancelGraceMs: 60_000,
+        workerFactory: () => {
+          const worker = new MockWorker((_, msg) => {
+            if (msg.t === 'cancel') throw new Error('cancel transport unavailable');
+          });
+          workers.push(worker);
+          return worker;
+        },
+      });
+      try {
+        const first = pool.runTask({ t: 'scanStage1', epoch: 2, requestId: 'old' });
+        const next = pool.runTask({ t: 'scanStage1', epoch: 3, requestId: 'new' });
+        const outcome = next.catch(e => e);
+        if (scope === 'job') first.cancel();
+        else if (scope === 'request') pool.cancelRequest(2, 'old');
+        else pool.cancelEpoch(2);
+        await assert.rejects(first, { name: scope === 'epoch' ? 'StaleRequestError' : 'AbortError' });
+        assert.equal(workers[0].terminated, true);
+        assert.equal(workers.length, 2);
+        // A second obsolete epoch must not terminate the newer task even if posting fails.
+        pool.cancelEpoch(2);
+        assert.equal(workers[1].terminated, false);
+        const id = workers[1].sent[0].msg.id;
+        workers[1].emitMessage({ t: 'res', id, ok: true, result: 'new' });
+        assert.equal(await outcome, 'new');
+      } finally {
+        pool.dispose();
+      }
+    });
+  }
+
+  it('a synchronous cancel acknowledgement cannot settle the old task or retire its replacement', async () => {
+    const worker = new MockWorker((w, msg) => {
+      if (msg.t === 'cancel') w.emitMessage({ t: 'res', id: w.sent[0].msg.id, ok: true, result: 'late' });
+    });
+    const pool = new ScanWorkerPool({ maxWorkers: 1, workerFactory: () => worker });
+    try {
+      const first = pool.runTask({ t: 'scanStage1', epoch: 1, requestId: 'old' });
+      const next = pool.runTask({ t: 'scanStage1', epoch: 1, requestId: 'new' });
+      const outcome = next.catch(e => e);
+      pool.cancelRequest(1, 'old');
+      await assert.rejects(first, { name: 'AbortError' });
+      assert.equal(worker.terminated, false);
+      worker.emitMessage({ t: 'res', id: worker.sent.at(-1).msg.id, ok: true, result: 'next' });
+      assert.equal(await outcome, 'next');
+    } finally {
+      pool.dispose();
+    }
+  });
+
   it('onMemoryPressure() terminates idle workers immediately and retires busy workers immediately upon becoming idle', async () => {
     setGlobal('document', makeFakeDocument(false));
     const workers = [];
