@@ -976,17 +976,16 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
   // non-variadic prototype) may exclude a reaching store.
   // Regression: test_ir_ssa_call_abi_native.cpp.
 
-  // Review 4923359858, test_checked_frame_guard. A padded first
-  // aggregate can have its only initialized word at SP+8. Require an
-  // untouched outgoing area spanning the entire 16-byte direct aggregate
-  // window at this call, with the guard as the lowest frame write. Larger
-  // ordinary aggregates use an indirect pointer, and homogeneous aggregates
-  // have no leading padding. Neither can explain a lone high guard write.
+  // Review 4923359858, test_checked_frame_guard. A padded aggregate
+  // can have its only initialized word at SP+8. Require the guard to be
+  // outside the first direct aggregate (16 bytes). Other outgoing stores
+  // are checked for reachability below, including every lower argument.
+  // A store on a later, disjoint exit cannot be such an argument
+  // (test_guard_with_later_local_store).
+  int64_t guard_off = 0;
   const bool guard_above_arg_window =
-      scratch.guard_store != kNoVal && sp_rel_no_sub_ovf && scratch.num_sp_stores &&
-      scratch.sp_stores[0].inst_id == scratch.guard_store &&
-      scratch.sp_stores_min_lo - snap_sp_off >= 16 &&
-      (returning_call || call_inst_id == scratch.guard_failure_call);
+      scratch.guard_store != kNoVal && (returning_call || call_inst_id == scratch.guard_failure_call) &&
+      sp_rel_lambda(fn.insts[scratch.guard_store].src0, &guard_off) && guard_off >= 16;
 
   const bool darwin_cold_noreturn =
       (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||

@@ -7301,7 +7301,25 @@ static void test_unprototyped_indirect_result() {
   }
 }
 
+// #10016: the SP+0 store is reachable only on the successful exit.
+// It cannot be an argument to the earlier call or to the failure call.
+static void test_guard_with_later_local_store() {
+  const uint32_t words[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
+      0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 24u), enc_bl(32),
+      enc_ldr_x_sp(8u, 24u), 0x90000009u, 0xf9404129u, 0xf9400129u,
+      0xeb08013fu, 0x540000a1u, enc_str_x_sp(0u, 0u),
+      0xa9427bfdu, enc_add_sp(48u), enc_ret(), enc_bl(64),
+  };
+  Built b;
+  build_unproto(b, words, 19u, true, Arm64AbiVariant::DARWIN_ARM64);
+  CHECK(b.table.count == 2u);
+  CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+  CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+}
+
 int main() {
+  test_guard_with_later_local_store();
   test_unprototyped_indirect_result();
   test_checked_frame_guard();
   test_self_recursive_stack_args_proof();
