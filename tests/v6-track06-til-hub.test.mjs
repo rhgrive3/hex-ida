@@ -40,6 +40,7 @@ import {
 } from '../js/analysis/types/core/til-binary-compiler.js';
 
 import {
+  LOOKUP_FLAG,
   TilLiteResolver,
   normalizeSymbolForTil,
   SLOT_ID,
@@ -1181,6 +1182,181 @@ await test('#9993 batches 8-9: IndexedDB byte views, committed LRU accounting an
   await storage.clear();
   assert.equal(storage._lastAccessCache.size, 0);
   assert.equal(records.size, 0);
+});
+
+const tinyPack = name => compileTil1({types:[{name, tid:0x1000, bits:8}]});
+const smallView = (name, tidBase) => new Til1View(tinyPack(name),{tidBase});
+
+await test('#9993 167 replacement, LRU, purge, core and user header pins follow the live type identities', () => {
+  const r = new TilLiteResolver();
+  const a = 0x2000;
+  for (const slot of ['A','B','USER']) {
+    r.mountPack(slot,smallView('old',a));
+    r.mountPack(slot,smallView('new',a+1));
+    assert.equal(r.resolveType(a),null);
+    assert.equal(r.resolveType(a+1)?.name,'new');
+    r.unmountPack(slot);
+    assert.equal(r.resolveType(a+1),null);
+  }
+  r.setUserHeader(smallView('header',a));
+  r.setUserHeader(null);
+  assert.equal(r.resolveType(a),null);
+  for (let i=0;i<7;i++) r.mountPack('overflow',smallView('X'+i,a+i),{packId:'p'+i});
+  assert.equal(r.jsLruPacks.length,6);
+  assert.equal(r.resolveType(a),null,'seventh overflow pack evicts first view including its pins');
+  r.mountPack('overflow',smallView('swap',a+9),{packId:'p1'});
+  assert.equal(r.resolveType(a+1),null);
+  r.unmountPack('p1');
+  assert.equal(r.resolveType(a+9),null);
+  r.setUserHeader(smallView('win',a+2));
+  r.mountPack('B',smallView('shadow',a+2));
+  assert.equal(r.pinnedTypes.get(a+2)?.name,'win');
+  r.purgePacks();
+  assert.equal(r.resolveType(a+2)?.name,'win');
+  assert.equal(r.resolveType(a+3),null);
+  r.mountCore(smallView('old-core',a+3));
+  r.mountCore(smallView('core',a+4));
+  assert.equal(r.resolveType(a+3),null);
+  assert.equal(r.resolveType(a+4)?.name,'core');
+});
+
+await test('#9993 167 signed selector keys preserve a final colon on bare lookup', () => {
+  const r = new TilLiteResolver({coreTilView:{
+    lookupSelector(){return null;},
+    lookupBareSelector(name){return {name};},
+  }});
+  for (const k of ['+Cls:do:','-Cls:do:','*:do:','do:']) assert.equal(r.resolveSelector(k)?.name,'do:');
+});
+
+await test('#9993 168 RAW_ONLY overrides strip flags and selector components are never lost', () => {
+  assert.deepEqual(normalizeSymbolForTil('__f',LOOKUP_FLAG.RAW_ONLY | LOOKUP_FLAG.DEFAULT).candidates,['__f']);
+  assert.ok(normalizeSymbolForTil('__f',LOOKUP_FLAG.DEFAULT).candidates.includes('f'));
+  const r = new TilLiteResolver({coreTilView:{
+    lookupSelector(){return null;},
+    lookupBareSelector(name){return {name};},
+  }});
+  for (const k of ['+Cls:a:b:','-Cls:a:b:','*:a:b:','a:b:']) assert.equal(r.resolveSelector(k)?.name,'a:b:');
+});
+
+await test('#9993 168 range release only removes detached pins in the half-open interval', () => {
+  const r = new TilLiteResolver();
+  for (let tid=0x1fff;tid<=0x2002;tid++) r.pinnedTypes.set(tid,{tid,name:'old'});
+  r.releaseTidRange(0x2000,2);
+  assert.deepEqual([...r.pinnedTypes.keys()],[0x1fff,0x2002]);
+  r.mountPack('A',smallView('live',0x2000));
+  r.releaseTidRange(0x2000,2);
+  assert.equal(r.pinnedTypes.get(0x2000)?.name,'live');
+});
+
+await test('#9993 169 mirror validation and ninth logical slot cannot evict a mounted slot on allocation failure', async () => {
+  for (const host of ['localhost.', 'sub.localhost', '[::1]', '[fc00::1]', '[::ffff:127.0.0.1]']) {
+    assert.equal(validateCommunityMirrorUrl('https://'+host+'/m').ok,false,host);
+  }
+  assert.equal(validateCommunityMirrorUrl('https://til.example.org/m').ok,true);
+  const mgr = new TilPackManager();
+  const raw = tinyPack('Capacity');
+  for (let i=0;i<PACK_LIMITS.MAX_TOTAL_LOGICAL_SLOTS;i++) await mgr.mountPack('p'+i,raw,{cache:false});
+  const before = mgr.getMountedSlots();
+  const count = mgr._evictionLog.length;
+  await assert.rejects(mgr.mountPack('extra',raw,{cache:false}));
+  assert.deepEqual(mgr.getMountedSlots(),before);
+  assert.equal(mgr._evictionLog.length,count);
+});
+
+await test('#9993 170 combined release, serialization and resolver failure keep manager/resolver state coherent', async () => {
+  const r = new TilLiteResolver();
+  const mgr = new TilPackManager({resolver:r});
+  const mounted = await Promise.all(['p','q'].map(id=>mgr.mountPack(id,tinyPack(id),{cache:false})));
+  const [a,b] = mounted.map(x=>x.entry.tidBase);
+  assert.deepEqual(mounted.map(x=>x.slot),['A','B']);
+  assert.notEqual(a,b);
+  assert.equal(mgr.releasePackTidBase('p'),false);
+  const original = r.mountPack;
+  const snapshot = mgr.getMountedSlots();
+  const seq = mgr._accessSeq;
+  r.mountPack = () => {throw new Error('mount rejected');};
+  for (const id of ['q','replace']) {
+    await assert.rejects(mgr.mountPack(id,tinyPack('not-live'),{cache:false}),/mount rejected/);
+    assert.deepEqual(mgr.getMountedSlots(),snapshot);
+    assert.equal(mgr._accessSeq,seq);
+    assert.equal(mgr._evictionLog.length,0);
+    assert.equal(r.resolveType(b)?.name,'q');
+  }
+  r.mountPack = original;
+  const calls=[];
+  r.releaseTidRange = (base,cap)=>calls.push([base,cap]);
+  mgr.unmountSlot('A',{releaseTidBase:true});
+  assert.deepEqual(calls,[[a,PACK_LIMITS.TID_STRIDE_PER_SLOT]]);
+  assert.equal((await mgr.mountPack('p',tinyPack('p2'),{cache:false})).entry.tidBase,a);
+  assert.equal(r.resolveType(a)?.name,'p2');
+});
+
+await test('#9993 170 optional cache failure and mirror classification', async () => {
+  for (const h of ['test.internal','[::]','[fe80::1]','[ff01::1]','100.64.0.1']) {
+    assert.equal(validateCommunityMirrorUrl('https://'+h+'/m').ok,false,h);
+  }
+  const mgr = new TilPackManager({storage:{ async put(){throw Error('no quota');} }});
+  assert.equal((await mgr.mountPack('p',tinyPack('ok'))).slot,'A');
+});
+
+await test('#9993 171 cached raw TIL must match supplied identity, preferring raw over compressed hash', async () => {
+  const storage = new MemoryTilStorage();
+  const raw = tinyPack('cached');
+  const packed = fflate.gzipSync(raw,{mtime:0});
+  const rawHash = sha256HexSync(raw);
+  const gzHash = sha256HexSync(packed);
+  const mgr = new TilPackManager({storage,fflate});
+  await mgr.mountPack('p',packed,{expectedSha256:gzHash,expectedRawSha256:rawHash});
+  mgr.unmountSlot('A');
+  const bad = await mgr.loadPackWithFallback('p',{expectedSha256:sha256HexSync(tinyPack('different'))});
+  assert.equal(bad.mounted,false);
+  assert.equal(bad.source,'core-fallback');
+  assert.equal(mgr.getMountedSlots().A,null);
+  const accepted = await mgr.loadPackWithFallback('p',{expectedSha256:rawHash});
+  assert.equal(accepted.source,'cache-fallback');
+  const dual = await mgr.loadPackWithFallback('p',{expectedSha256:gzHash,expectedRawSha256:rawHash});
+  assert.equal(dual.source,'cache-fallback');
+  assert.equal((await mgr.loadPackWithFallback('p',{expectedSha256:rawHash,expectedRawSha256:gzHash})).mounted,false);
+});
+
+await test('#9993 171 wire-only gzip cache replays the packed identity, then allows raw verification', async () => {
+  const raw=tinyPack('GzipOnly'), packed=fflate.gzipSync(raw,{mtime:0});
+  const mgr = new TilPackManager({fflate});
+  const expectedSha256 = sha256HexSync(packed);
+  await mgr.mountPack('wire',packed,{expectedSha256});
+  mgr.unmountSlot('A');
+  assert.equal((await mgr.loadPackWithFallback('wire',{expectedSha256})).source,'cache-fallback');
+  assert.equal((await mgr.loadPackWithFallback('wire',{expectedRawSha256:sha256HexSync(raw)})).source,'cache-fallback');
+  assert.equal((await mgr.loadPackWithFallback('wire',{expectedSha256:'0'.repeat(64)})).mounted,false);
+});
+
+await test('#9993 170 later mount cannot overtake a delayed cache write; rejected release stays assigned', async () => {
+  const events=[];
+  let open;
+  const gate = new Promise(resolve=>{open=resolve;});
+  const storage={async put(id) {
+    events.push(id);
+    if(id==='a') await gate;
+  }};
+  const resolver = new TilLiteResolver();
+  const mgr=new TilPackManager({storage,resolver});
+  const jobs=['a','b'].map(id=>mgr.mountPack(id,tinyPack(id)));
+  await new Promise(resolve=>setImmediate(resolve));
+  const atGate=events.slice();
+  open();
+  const result=await Promise.all(jobs);
+  assert.deepEqual(atGate,['a']);
+  assert.deepEqual(events,['a','b']);
+  assert.deepEqual(result.map(e=>e.slot),['A','B']);
+  const base=result[0].entry.tidBase;
+  mgr.unmountSlot('A');
+  const release=resolver.releaseTidRange;
+  resolver.releaseTidRange=()=>{throw Error('pinned');};
+  assert.throws(()=>mgr.releasePackTidBase('a'),/pinned/);
+  assert.equal(mgr._assignedTidBaseByPack.get('a'),base);
+  assert.equal(mgr._reclaimableTidBases.has('a'),false);
+  resolver.releaseTidRange=release;
+  assert.equal(mgr.releasePackTidBase('a'),true);
 });
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===`);

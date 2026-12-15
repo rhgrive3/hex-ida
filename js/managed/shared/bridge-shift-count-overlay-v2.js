@@ -54,7 +54,13 @@ export function overlayManagedI32ShiftCounts(fn, lowered, options = {}) {
       throw new TypeError('managed-bridge-invalid-i32-shift-shape');
     }
     const rhs = valueById.get(node.inputs[1]);
-    if (rhs?.machineType?.kind !== 'bitvector' || (rhs.machineType.widthBits !== 32 && rhs.machineType.widthBits !== 64)) {
+    // #9993: keep the widened 64-bit long counts used by JVM/DEX bridge
+    // clients (#4016, #8767): their low six bits are unchanged. That legacy
+    // representation does not make an i32 count legal on Wasm i64.shl.
+    const widenedLong = spec.countWidth === 32 && spec.mask === 63n
+      && valueById.get(node.inputs[0])?.machineType?.widthBits === 64
+      && rhs?.machineType?.widthBits === 64;
+    if (rhs?.machineType?.kind !== 'bitvector' || (rhs.machineType.widthBits !== spec.countWidth && !widenedLong)) {
       throw new TypeError('managed-bridge-invalid-i32-shift-count-type');
     }
     matched.add(effectId);

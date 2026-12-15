@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 328,
+    "unresolved": 302,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "limited_execution_retained": 5,
@@ -25,7 +25,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 58,
+    "reviewed_unresolved_round2": 52,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
@@ -62,7 +62,10 @@
     "contract_reconciled_round32": 2,
     "bounded_execution_repaired_round33": 1,
     "bounded_execution_retained_round33": 12,
-    "contract_reconciled_round33": 1
+    "contract_reconciled_round33": 1,
+    "bounded_execution_retained_round34": 23,
+    "contract_reconciled_round34": 4,
+    "bounded_execution_repaired_round34": 5
   },
   "batches": {
     "4": {
@@ -975,7 +978,27 @@
       "blob": "4b745bc8718879926f8300c25bb48e9ed978d60b",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Built the historical resident_ir.cpp and header together (63f99c93 before, c1a77f2e after for .cpp). Fan-in 2/255/256/257/300, edges added in reverse: every sorted incoming predecessor and def-use index round-trip. Base first fails at 257 (45 total bad slots); source, main and PR pass 3210 checks.",
+      "round34Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "4b745bc8718879926f8300c25bb48e9ed978d60b",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "baseBlob": "c3235749c50f3b80f94f1d458589c2c5d6d5b05e",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "sourceBlob": "9cce65c597ac93e101746a7131f1c2a62f49289b",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "4b745bc8718879926f8300c25bb48e9ed978d60b",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a03.cpp",
+            "blob": "f4d19f9225c17873370cc628cf0c5379d9ffad92"
+          }
+        ],
+        "command": "clang++ -std=c++20 -O1 -Icpp/include -Icpp/src docs/audit/repro-pr-9993-a03.cpp cpp/src/semantics/resident_ir.cpp -o /tmp/pr9993-a03 && /tmp/pr9993-a03",
+        "checks": 3210,
+        "note": "Built the historical resident_ir.cpp and header together (63f99c93 before, c1a77f2e after for .cpp). Fan-in 2/255/256/257/300, edges added in reverse: every sorted incoming predecessor and def-use index round-trip. Base first fails at 257 (45 total bad slots); source, main and PR pass 3210 checks."
+      }
     },
     {
       "batch": 4,
@@ -1103,7 +1126,27 @@
       "blob": "3cec91778ab9ae183a7a53872925a0b3b1585300",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "A1 reason and relation for 3 domains × 8 widths × 8 widths, distinct IDs: exact-offset proof issued only for equal bit widths. Main incorrectly reports must on 1 vs 7. Source and PR pass; the old A1 alone also passes atop the corrected row 103 floor, i.e. the floor masks this old diagnostic on the public route.",
+      "round34Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "3cec91778ab9ae183a7a53872925a0b3b1585300",
+        "baseHead": "a9730140e1f1ecb6768fdf7d1270fa40d8a0c199",
+        "baseBlob": "f2408eac7eab6d741c78dda0734368911a256b47",
+        "sourceHead": "a38f600c5983c34901119d6f3f06038418d77141",
+        "sourceBlob": "b6a9c6dbbeaffbb864914be4d47dccc06e888bfd",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "f2408eac7eab6d741c78dda0734368911a256b47",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a04.mjs",
+            "blob": "49b0aa2ac4f18ca9aa851cac7611a4437e94ae61"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a04.mjs 101",
+        "checks": 384,
+        "note": "A1 reason and relation for 3 domains × 8 widths × 8 widths, distinct IDs: exact-offset proof issued only for equal bit widths. Main incorrectly reports must on 1 vs 7. Source and PR pass; the old A1 alone also passes atop the corrected row 103 floor, i.e. the floor masks this old diagnostic on the public route."
+      }
     },
     {
       "batch": 5,
@@ -1111,7 +1154,27 @@
       "blob": "f8019df2129f56410ebf1bd3774465f0254b244c",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "U64 absolute intervals of 1/2/4/8/16 bytes ending exactly at 2^64, plus negative and wrapping starts in both orders and against themselves. Base incorrectly issues a strong relation; source, main and PR pass.",
+      "round34Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "f8019df2129f56410ebf1bd3774465f0254b244c",
+        "baseHead": "572e8e61e760f4c0f6ffda5417121c47cdc08d77",
+        "baseBlob": "ef6f23b4dfe607caf0e953c50f22ee5a2d38691f",
+        "sourceHead": "5d087eddcdec6e9c3d79d430af473135cb0e51c6",
+        "sourceBlob": "bb9a8d9df39fb5ed1359b3da4831b31a61ef8a61",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "bb9a8d9df39fb5ed1359b3da4831b31a61ef8a61",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a04.mjs",
+            "blob": "49b0aa2ac4f18ca9aa851cac7611a4437e94ae61"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a04.mjs 102",
+        "checks": 70,
+        "note": "U64 absolute intervals of 1/2/4/8/16 bytes ending exactly at 2^64, plus negative and wrapping starts in both orders and against themselves. Base incorrectly issues a strong relation; source, main and PR pass."
+      }
     },
     {
       "batch": 7,
@@ -1119,7 +1182,27 @@
       "blob": "f8019df2129f56410ebf1bd3774465f0254b244c",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Exact widths vs rounded bytes for stack, global, rooted, io, tls, physical; malformed width and U64 wrap controls. Both old base and main improperly report must for equal rounded bytes. PR and source pass all 742.",
+      "round34Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "f8019df2129f56410ebf1bd3774465f0254b244c",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "baseBlob": "ef6f23b4dfe607caf0e953c50f22ee5a2d38691f",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "sourceBlob": "288befb4c2dd9cc104944adbaae91918fa92c422",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "bb9a8d9df39fb5ed1359b3da4831b31a61ef8a61",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a04.mjs",
+            "blob": "49b0aa2ac4f18ca9aa851cac7611a4437e94ae61"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a04.mjs 103",
+        "checks": 742,
+        "note": "Exact widths vs rounded bytes for stack, global, rooted, io, tls, physical; malformed width and U64 wrap controls. Both old base and main improperly report must for equal rounded bytes. PR and source pass all 742."
+      }
     },
     {
       "batch": 9,
@@ -1127,7 +1210,27 @@
       "blob": "b418179596ddded43d09335637b9096da0caebf7",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round34",
+      "note": "Real scalar SSA and MemorySSA store/reload chain with a single known same-slot alias. PR accepts 32+5=37, 1−2=−1 and signed 64-bit endpoints; rejects both overflows. Base and main emit 2^63. Isolated batch 9 source with current dependencies reports 0 (exact-address root representation) instead of 37, conflicting with the numeric-offset expectation in registered #4777; PR preserves the numeric offset plus overflow guard. #4777 test suite passed.",
+      "round34Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "b418179596ddded43d09335637b9096da0caebf7",
+        "baseHead": "a9730140e1f1ecb6768fdf7d1270fa40d8a0c199",
+        "baseBlob": "8b3e8babebffc0e72d56bd87bce9d9d30b4ff94e",
+        "sourceHead": "a38f600c5983c34901119d6f3f06038418d77141",
+        "sourceBlob": "1ebdfd426cbb5ac2e18cbc161f5b4488289f694c",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "8b3e8babebffc0e72d56bd87bce9d9d30b4ff94e",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a04.mjs",
+            "blob": "49b0aa2ac4f18ca9aa851cac7611a4437e94ae61"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a04.mjs 104",
+        "checks": 14,
+        "note": "Real scalar SSA and MemorySSA store/reload chain with a single known same-slot alias. PR accepts 32+5=37, 1−2=−1 and signed 64-bit endpoints; rejects both overflows. Base and main emit 2^63. Isolated batch 9 source with current dependencies reports 0 (exact-address root representation) instead of 37, conflicting with the numeric-offset expectation in registered #4777; PR preserves the numeric offset plus overflow guard. #4777 test suite passed."
+      }
     },
     {
       "batch": 8,
@@ -1135,7 +1238,27 @@
       "blob": "bf5cf98b0b6c3f25e91f4595d7ceba03a60dd926",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Signed and unsigned instruction words: SVC, LDAPR, LDRAA/B, LDAPUR/STLUR, NEON structure loads/stores, ADC/SBC variants, EXTR and invalid controls. Base misses SVC; source, main and PR pass.",
+      "round34Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "bf5cf98b0b6c3f25e91f4595d7ceba03a60dd926",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "baseBlob": "edd0e9563aa7db24d815dc1092d19aaa4139ef4d",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "sourceBlob": "95fb4d1c7406a6ab1d8b99bedf2c4a8b0db9f982",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "bf5cf98b0b6c3f25e91f4595d7ceba03a60dd926",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a04.mjs",
+            "blob": "49b0aa2ac4f18ca9aa851cac7611a4437e94ae61"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a04.mjs 105",
+        "checks": 52,
+        "note": "Signed and unsigned instruction words: SVC, LDAPR, LDRAA/B, LDAPUR/STLUR, NEON structure loads/stores, ADC/SBC variants, EXTR and invalid controls. Base misses SVC; source, main and PR pass."
+      }
     },
     {
       "batch": 6,
@@ -1212,10 +1335,30 @@
       "blob": "1e8cdbb6929cd0487d4bd78af0aa0bea35c3b777",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved",
+      "status": "contract_reconciled_round34",
       "round13Evidence": {
         "status": "still unresolved",
         "method": "Original catches a second postMessage failure while current only sanitizes the ID; still unresolved until fallback transport contract verified."
+      },
+      "note": "Worker entrypoint run using structuredClone transport. Forced DataCloneError on genuine analysis response with id=0, string, number; error reply and following request recover correctly. Direct synthetic uncloneable id: PR/main post a cloneable error with undefined id rather than dropping it as historical source does. Base propagates first failure. Does not assume a closed transport can deliver.",
+      "round34Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "1e8cdbb6929cd0487d4bd78af0aa0bea35c3b777",
+        "baseHead": "572e8e61e760f4c0f6ffda5417121c47cdc08d77",
+        "baseBlob": "5bab2c3449e9eba46c2ba205641e67cacd2b2091",
+        "sourceHead": "5d087eddcdec6e9c3d79d430af473135cb0e51c6",
+        "sourceBlob": "bdf703f38251686c59b13ca472f8da8c75fa12d3",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "1e8cdbb6929cd0487d4bd78af0aa0bea35c3b777",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a04.mjs",
+            "blob": "49b0aa2ac4f18ca9aa851cac7611a4437e94ae61"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a04.mjs 113",
+        "checks": 15,
+        "note": "Worker entrypoint run using structuredClone transport. Forced DataCloneError on genuine analysis response with id=0, string, number; error reply and following request recover correctly. Direct synthetic uncloneable id: PR/main post a cloneable error with undefined id rather than dropping it as historical source does. Base propagates first failure. Does not assume a closed transport can deliver."
       }
     },
     {
@@ -1662,7 +1805,18 @@
       "blob": "854b4caeb046f75d966340c1dd3f4704d252d202",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Empty metadata and nonstandard dylib names; Android version extraction by API. Historical base fails, original audit change and current snapshots pass.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "a2dcc6f87e3c2dba92ece9396881bbed8137c59d",
+        "sourceBlob": "e6c4af0e1c8c19550e79f3c0609406c243297d72",
+        "mainBlob": "19136a43c239a7ff18c10004c59716047e1d0f65",
+        "testedBlob": "8a84cf98185dc580e4e2f47ac9e0c95285709f64",
+        "replay": "docs/audit/repro-pr-9993-b-sdk-shape.mjs",
+        "replayBlob": "d7e3d4b2fbc5232fbd333febc85c4067eff99902",
+        "command": "node --test docs/audit/repro-pr-9993-b-sdk-shape.mjs"
+      }
     },
     {
       "batch": 6,
@@ -1670,7 +1824,18 @@
       "blob": "854b4caeb046f75d966340c1dd3f4704d252d202",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "musl, Bionic and glibc are distinguished; neutral strings and prefix-like version values do not incorrectly set an ABI family. Historical base fails, source and current snapshots pass.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "a2dcc6f87e3c2dba92ece9396881bbed8137c59d",
+        "sourceBlob": "7c1963be9bc39c4949500961549f0129da29e926",
+        "mainBlob": "19136a43c239a7ff18c10004c59716047e1d0f65",
+        "testedBlob": "8a84cf98185dc580e4e2f47ac9e0c95285709f64",
+        "replay": "docs/audit/repro-pr-9993-b-sdk-shape.mjs",
+        "replayBlob": "d7e3d4b2fbc5232fbd333febc85c4067eff99902",
+        "command": "node --test docs/audit/repro-pr-9993-b-sdk-shape.mjs"
+      }
     },
     {
       "batch": 8,
@@ -1678,7 +1843,18 @@
       "blob": "854b4caeb046f75d966340c1dd3f4704d252d202",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "tvOS, watchOS, XR, PE variants, LC minimum OS with APEX/build metadata, and version-number boundaries. Main fails on platform alias while current PR and source pass.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "a2dcc6f87e3c2dba92ece9396881bbed8137c59d",
+        "sourceBlob": "f5b24737e86a30248e28f361cb2adfa0a9484b58",
+        "mainBlob": "19136a43c239a7ff18c10004c59716047e1d0f65",
+        "testedBlob": "8a84cf98185dc580e4e2f47ac9e0c95285709f64",
+        "replay": "docs/audit/repro-pr-9993-b-sdk-shape.mjs",
+        "replayBlob": "d7e3d4b2fbc5232fbd333febc85c4067eff99902",
+        "command": "node --test docs/audit/repro-pr-9993-b-sdk-shape.mjs"
+      }
     },
     {
       "batch": 4,
@@ -1710,7 +1886,18 @@
       "blob": "cb053cdf82c9c0783eb653422b5cb71cbca75013",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "16-byte alignment and repeated union fields, packed structures and non-integral observations. The historical batch 4 natural alignment retains its boundary semantics.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "fa30b6309c97be2ba394ddadcc5fcd23b9141686",
+        "sourceBlob": "a148b1d296b939aafbe58e320a9c5e3b61bade43",
+        "mainBlob": "2b7b4bfa9b4a626db2ef25627718848d1a7d55b2",
+        "testedBlob": "cb053cdf82c9c0783eb653422b5cb71cbca75013",
+        "replay": "docs/audit/repro-pr-9993-b-sdk-shape.mjs",
+        "replayBlob": "d7e3d4b2fbc5232fbd333febc85c4067eff99902",
+        "command": "node --test docs/audit/repro-pr-9993-b-sdk-shape.mjs"
+      }
     },
     {
       "batch": 6,
@@ -1718,7 +1905,18 @@
       "blob": "cb053cdf82c9c0783eb653422b5cb71cbca75013",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round34",
+      "note": "Neutral copies do not bias signedness, noninteger widths and noninteger bitfield data do not gain a false integer interpretation, and union variants have unique names. Batch 4 natural 16-byte alignment takes precedence over the older batch 6 general-width clamp.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "fa30b6309c97be2ba394ddadcc5fcd23b9141686",
+        "sourceBlob": "5d122d2f0b183d919ae8ea018ee34bea0562e94a",
+        "mainBlob": "2b7b4bfa9b4a626db2ef25627718848d1a7d55b2",
+        "testedBlob": "cb053cdf82c9c0783eb653422b5cb71cbca75013",
+        "replay": "docs/audit/repro-pr-9993-b-sdk-shape.mjs",
+        "replayBlob": "d7e3d4b2fbc5232fbd333febc85c4067eff99902",
+        "command": "node --test docs/audit/repro-pr-9993-b-sdk-shape.mjs"
+      }
     },
     {
       "batch": 8,
@@ -1869,7 +2067,24 @@
       "blob": "83dde3e56f9e2ab8b6420b4f9776b9c641cf6012",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Direct and dependent architecture eligibility, separate gzip/raw identities, and abort cleanup preserve existing reloads.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "2e49b84bfc11e480404051c8dc8b08c1f989444c",
+        "sourceBlob": "2d4bcd0b9db7c67a3c24fa044205c7a0c8b3ecf6",
+        "mainBlob": "afce8e98316cec4d4fa046cbc54c0866d4a98216",
+        "previousBlob": "83dde3e56f9e2ab8b6420b4f9776b9c641cf6012",
+        "testedBlob": "83dde3e56f9e2ab8b6420b4f9776b9c641cf6012",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-b-til-storage.mjs",
+            "blob": "5fa6e6b0b6cb62f389b6c15bfa90e9fb1a4daa52"
+          }
+        ],
+        "command": "node --test docs/audit/repro-pr-9993-b-til-storage.mjs",
+        "note": "Direct and dependent architecture eligibility, separate gzip/raw identities, and abort cleanup preserve existing reloads."
+      }
     },
     {
       "batch": 4,
@@ -1877,7 +2092,24 @@
       "blob": "e31d4860f2efaf58d19b52769c999395ac90479c",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round34",
+      "note": "Hash bucket duplicate and capacity bounds, relative TID encoding and sentinel safeguards; qualified enum storage beyond the inline width cap now preserves 256 through ExtChunk rather than integer wrap.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "9411db5b70c3bb3feafe994eb859b7412af885a1",
+        "sourceBlob": "b3e098051c23d080b3567de87f13d5da1c148a25",
+        "mainBlob": "e31d4860f2efaf58d19b52769c999395ac90479c",
+        "previousBlob": "e31d4860f2efaf58d19b52769c999395ac90479c",
+        "testedBlob": "e31d4860f2efaf58d19b52769c999395ac90479c",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-b-til-compile.mjs",
+            "blob": "c57d8125a8d3ea7d3467cd784ea75bf5a69cb2bb"
+          }
+        ],
+        "command": "node --test docs/audit/repro-pr-9993-b-til-compile.mjs",
+        "note": "Hash bucket duplicate and capacity bounds, relative TID encoding and sentinel safeguards; qualified enum storage beyond the inline width cap now preserves 256 through ExtChunk rather than integer wrap."
+      }
     },
     {
       "batch": 8,
@@ -1885,7 +2117,24 @@
       "blob": "e31d4860f2efaf58d19b52769c999395ac90479c",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Unsigned and signed 64-bit enum boundaries, noninteger rejection, selector count read/write limits, and TID input checks.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "9411db5b70c3bb3feafe994eb859b7412af885a1",
+        "sourceBlob": "2b782f1763ce6a081f66997644457dbcac70c20f",
+        "mainBlob": "e31d4860f2efaf58d19b52769c999395ac90479c",
+        "previousBlob": "e31d4860f2efaf58d19b52769c999395ac90479c",
+        "testedBlob": "e31d4860f2efaf58d19b52769c999395ac90479c",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-b-til-compile.mjs",
+            "blob": "c57d8125a8d3ea7d3467cd784ea75bf5a69cb2bb"
+          }
+        ],
+        "command": "node --test docs/audit/repro-pr-9993-b-til-compile.mjs",
+        "note": "Unsigned and signed 64-bit enum boundaries, noninteger rejection, selector count read/write limits, and TID input checks."
+      }
     },
     {
       "batch": 4,
@@ -1893,7 +2142,24 @@
       "blob": "62a222855b7fe8fde2841b12ca507bc5cfcc0f8f",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round34",
+      "note": "Evicted and replaced views no longer leave stale type pins: verifies 7th overflow, core replacement, all slots, user-header precedence and selector final colon.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "cfb1102aae73eb80493cae1b2204814d5835f69a",
+        "sourceBlob": "ddc67db79e445900da5e1c27a62bc45f6ec5e20c",
+        "mainBlob": "62a222855b7fe8fde2841b12ca507bc5cfcc0f8f",
+        "previousBlob": "9d4b61803f4f87846f919bd65639fb54ce1a7331",
+        "testedBlob": "e49906d6b7b5fd7e2bc76ca9b53478cb3efffaed",
+        "replay": [
+          {
+            "path": "tests/v6-track06-til-hub.test.mjs",
+            "blob": "4213fcd67cbb2bf1308a7f1dce51636e08875ddd"
+          }
+        ],
+        "command": "node --test tests/v6-track06-til-hub.test.mjs",
+        "note": "Evicted and replaced views no longer leave stale type pins: verifies 7th overflow, core replacement, all slots, user-header precedence and selector final colon."
+      }
     },
     {
       "batch": 8,
@@ -1901,7 +2167,24 @@
       "blob": "62a222855b7fe8fde2841b12ca507bc5cfcc0f8f",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round34",
+      "note": "Restores TID range release for detached pins; preserves live overlapping types and RAW_ONLY lookup precedence.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "cfb1102aae73eb80493cae1b2204814d5835f69a",
+        "sourceBlob": "a04564e4088963879ebdc2941bdb0a6c54e01054",
+        "mainBlob": "62a222855b7fe8fde2841b12ca507bc5cfcc0f8f",
+        "previousBlob": "9d4b61803f4f87846f919bd65639fb54ce1a7331",
+        "testedBlob": "e49906d6b7b5fd7e2bc76ca9b53478cb3efffaed",
+        "replay": [
+          {
+            "path": "tests/v6-track06-til-hub.test.mjs",
+            "blob": "4213fcd67cbb2bf1308a7f1dce51636e08875ddd"
+          }
+        ],
+        "command": "node --test tests/v6-track06-til-hub.test.mjs",
+        "note": "Restores TID range release for detached pins; preserves live overlapping types and RAW_ONLY lookup precedence."
+      }
     },
     {
       "batch": 4,
@@ -1909,7 +2192,24 @@
       "blob": "90cb16aed7dab1684ce2c60f6367bed17786f9c9",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Mirror URL kind validation and exhausted ninth logical slot leave existing mounts and eviction log unchanged.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "f72f4a2549fd16740a1d0fa042d44d3ede001f11",
+        "sourceBlob": "9b83262bce2a59ff58fde60ca67f4557fc01afc9",
+        "mainBlob": "9b83262bce2a59ff58fde60ca67f4557fc01afc9",
+        "previousBlob": "90cb16aed7dab1684ce2c60f6367bed17786f9c9",
+        "testedBlob": "5bfb09c1e266b2204f94de7fbdd2625ca5e22616",
+        "replay": [
+          {
+            "path": "tests/v6-track06-til-hub.test.mjs",
+            "blob": "4213fcd67cbb2bf1308a7f1dce51636e08875ddd"
+          }
+        ],
+        "command": "node --test tests/v6-track06-til-hub.test.mjs",
+        "note": "Mirror URL kind validation and exhausted ninth logical slot leave existing mounts and eviction log unchanged."
+      }
     },
     {
       "batch": 8,
@@ -1917,7 +2217,24 @@
       "blob": "90cb16aed7dab1684ce2c60f6367bed17786f9c9",
       "priorStatus": "review",
       "unresolvedEdits": 13,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round34",
+      "note": "Same-pack reload keeps original slot/access sequence on resolver refusal; failed release keeps the range reserved, and cache failures or delayed writes do not corrupt serialized mount order.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "f72f4a2549fd16740a1d0fa042d44d3ede001f11",
+        "sourceBlob": "820c24c49d6cfae3992d5d2569b61aeb6f6f6f1d",
+        "mainBlob": "9b83262bce2a59ff58fde60ca67f4557fc01afc9",
+        "previousBlob": "90cb16aed7dab1684ce2c60f6367bed17786f9c9",
+        "testedBlob": "5bfb09c1e266b2204f94de7fbdd2625ca5e22616",
+        "replay": [
+          {
+            "path": "tests/v6-track06-til-hub.test.mjs",
+            "blob": "4213fcd67cbb2bf1308a7f1dce51636e08875ddd"
+          }
+        ],
+        "command": "node --test tests/v6-track06-til-hub.test.mjs",
+        "note": "Same-pack reload keeps original slot/access sequence on resolver refusal; failed release keeps the range reserved, and cache failures or delayed writes do not corrupt serialized mount order."
+      }
     },
     {
       "batch": 9,
@@ -1925,7 +2242,24 @@
       "blob": "90cb16aed7dab1684ce2c60f6367bed17786f9c9",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round34",
+      "note": "Cache fallback honors expected payload SHA-256 even if no raw hash is supplied; wire-only compressed packs preserve their original payload for later verification.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "9b83262bce2a59ff58fde60ca67f4557fc01afc9",
+        "sourceBlob": "23d32cc34ca33aa58e50faae0a9e9a12c07f48f8",
+        "mainBlob": "9b83262bce2a59ff58fde60ca67f4557fc01afc9",
+        "previousBlob": "90cb16aed7dab1684ce2c60f6367bed17786f9c9",
+        "testedBlob": "5bfb09c1e266b2204f94de7fbdd2625ca5e22616",
+        "replay": [
+          {
+            "path": "tests/v6-track06-til-hub.test.mjs",
+            "blob": "4213fcd67cbb2bf1308a7f1dce51636e08875ddd"
+          }
+        ],
+        "command": "node --test tests/v6-track06-til-hub.test.mjs",
+        "note": "Cache fallback honors expected payload SHA-256 even if no raw hash is supplied; wire-only compressed packs preserve their original payload for later verification."
+      }
     },
     {
       "batch": 8,
@@ -1933,7 +2267,24 @@
       "blob": "595ef7f02bf79959dcace9e50da2327656b3591e",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Independent memory input/output and LRU; IDB put/delete/clear update memory only after commit. Actual Chromium transaction abort after a successful put request rolled back both the write and attempted eviction.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "41cb6303cf8826f44eb9771255414a52f5bc0837",
+        "sourceBlob": "4fa04e59064b24eed8b6b7edfa27c43cf7e0788b",
+        "mainBlob": "00d52dfe6125d712c44bd55fc853a81851c12468",
+        "previousBlob": "59539ba7568e23da59bf34e1649defb8be039b04",
+        "testedBlob": "59539ba7568e23da59bf34e1649defb8be039b04",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-b-til-storage.mjs",
+            "blob": "5fa6e6b0b6cb62f389b6c15bfa90e9fb1a4daa52"
+          }
+        ],
+        "command": "node --test docs/audit/repro-pr-9993-b-til-storage.mjs",
+        "note": "Independent memory input/output and LRU; IDB put/delete/clear update memory only after commit. Actual Chromium transaction abort after a successful put request rolled back both the write and attempted eviction."
+      }
     },
     {
       "batch": 9,
@@ -1941,7 +2292,24 @@
       "blob": "595ef7f02bf79959dcace9e50da2327656b3591e",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Malformed IDB records miss; offset DataView bytes are preserved and write effects appear only at commit. Independently verified in real Chromium IndexedDB.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "baseBlob": "00d52dfe6125d712c44bd55fc853a81851c12468",
+        "sourceBlob": "a0af19b5bb6e1b09845ab3a6c9ada079006663ce",
+        "mainBlob": "00d52dfe6125d712c44bd55fc853a81851c12468",
+        "previousBlob": "59539ba7568e23da59bf34e1649defb8be039b04",
+        "testedBlob": "59539ba7568e23da59bf34e1649defb8be039b04",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-b-til-storage.mjs",
+            "blob": "5fa6e6b0b6cb62f389b6c15bfa90e9fb1a4daa52"
+          }
+        ],
+        "command": "node --test docs/audit/repro-pr-9993-b-til-storage.mjs",
+        "note": "Malformed IDB records miss; offset DataView bytes are preserved and write effects appear only at commit. Independently verified in real Chromium IndexedDB."
+      }
     },
     {
       "batch": 6,
@@ -5179,9 +5547,9 @@
       "blob": "1505702cadc2adc29b8d08a686b648df3b8189ea",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round34",
       "round2Index": 57,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Actual DEX iget/iput/aget/aput byte + missing-byteWidth mutations: eight loads/stores keep an address, known storage 8-bit with sext/trunc; absence stays partial with function-level width unknown and no invented conversion. Main and PR agree.",
       "round2Evidence": {
         "sourceSha": "1505702cadc2adc29b8d08a686b648df3b8189ea",
         "edits": [
@@ -5196,7 +5564,19 @@
       },
       "round3Id": "r57",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "testedBlob": "1505702cadc2adc29b8d08a686b648df3b8189ea",
+        "base": "bac18bf595a0b7687ff839396046299198ccdedd",
+        "source": "68d1a181bf832e882292a5a2a3bbd254f02eb662",
+        "pr": "1505702cadc2adc29b8d08a686b648df3b8189ea",
+        "main": "d7d25cdada6959fed8966bd86e41de4407c48699",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 8,
@@ -5226,9 +5606,9 @@
       "blob": "41910e519578a937e53c67be22b583a82cefdc6c",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round34",
       "round2Index": 59,
-      "note": "Large/minified lowering block requires full semantic review.",
+      "note": "12 mixed fdiv/sdiv cases for 32 and 64 bits across JVM/Wasm/DEX, 3 real signed DEX lit8 operations and negative controls, 99 shift forms. Both refs select fdiv vs integer without conflation, RSub computes literal-register, stores use result IDs, shifts use width-1.",
       "round2Evidence": {
         "sourceSha": "41910e519578a937e53c67be22b583a82cefdc6c",
         "edits": [
@@ -5243,7 +5623,19 @@
       },
       "round3Id": "r59",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "testedBlob": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "base": "4481586f64ed3cf01db0f3619fe2926ac86445f0",
+        "source": "a43c71229adbd8924f22e0c32d381edac0185308",
+        "pr": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "main": "1ff5470b007727a035f14d14556544dd0ccc93bf",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe",
+        "priorNote": "Large/minified lowering block requires full semantic review."
+      }
     },
     {
       "batch": 5,
@@ -5251,9 +5643,9 @@
       "blob": "41910e519578a937e53c67be22b583a82cefdc6c",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round34",
       "round2Index": 60,
-      "note": "Large/minified lowering block requires full semantic review.",
+      "note": "Both refs normalize signed/unsigned JVM and Wasm low-5 / low-6 counts (−1, 0, width−1, width, width+1, 129), plus dynamic count masks. No generic 31 applied to 64-bit operand.",
       "round2Evidence": {
         "sourceSha": "41910e519578a937e53c67be22b583a82cefdc6c",
         "edits": [
@@ -5268,7 +5660,19 @@
       },
       "round3Id": "r60",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "testedBlob": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "base": "4481586f64ed3cf01db0f3619fe2926ac86445f0",
+        "source": "1126b95ae20a04df0afa60694cbcd65bde58b832",
+        "pr": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "main": "1ff5470b007727a035f14d14556544dd0ccc93bf",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe",
+        "priorNote": "Large/minified lowering block requires full semantic review."
+      }
     },
     {
       "batch": 6,
@@ -5276,9 +5680,9 @@
       "blob": "41910e519578a937e53c67be22b583a82cefdc6c",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round34",
       "round2Index": 61,
-      "note": "Large/minified lowering block requires full semantic review.",
+      "note": "Both refs: 32/64 memarg offset constant, base and address result retain base width and feed the load; all DEX shift variants on constructed VM effects, actual rsub-int/lit8, destination result bindings pass.",
       "round2Evidence": {
         "sourceSha": "41910e519578a937e53c67be22b583a82cefdc6c",
         "edits": [
@@ -5293,7 +5697,19 @@
       },
       "round3Id": "r61",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "testedBlob": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "base": "4481586f64ed3cf01db0f3619fe2926ac86445f0",
+        "source": "3a499bba1515918ce24d9688e832a72ef446e291",
+        "pr": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "main": "1ff5470b007727a035f14d14556544dd0ccc93bf",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe",
+        "priorNote": "Large/minified lowering block requires full semantic review."
+      }
     },
     {
       "batch": 8,
@@ -5301,9 +5717,9 @@
       "blob": "41910e519578a937e53c67be22b583a82cefdc6c",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round34",
       "round2Index": 62,
-      "note": "Large/minified lowering block requires full semantic review.",
+      "note": "Real DEX add/rsub/mul lit8 preserve signed -2 as a const definition, read/value order and result destination, while removal of literal width keeps both const and binary partial with machine-type-unresolved. Both refs pass.",
       "round2Evidence": {
         "sourceSha": "41910e519578a937e53c67be22b583a82cefdc6c",
         "edits": [
@@ -5318,7 +5734,19 @@
       },
       "round3Id": "r62",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "testedBlob": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "base": "4481586f64ed3cf01db0f3619fe2926ac86445f0",
+        "source": "b97ddb6da0715f163bc93be56b7653fdc69d3e08",
+        "pr": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "main": "1ff5470b007727a035f14d14556544dd0ccc93bf",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe",
+        "priorNote": "Large/minified lowering block requires full semantic review."
+      }
     },
     {
       "batch": 9,
@@ -5326,9 +5754,9 @@
       "blob": "41910e519578a937e53c67be22b583a82cefdc6c",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round34",
       "round2Index": 63,
-      "note": "Large/minified lowering block requires full semantic review.",
+      "note": "5 CIL comparisons including bne.un preserve boolean signedness and unordered polarity; unresolved JVM pop2 keeps a partial stack-height reason, proven underflow still rejects. Metadata independent of mnemonic for calls and exceptions. Main throws on unresolved pop2; PR preserves partial.",
       "round2Evidence": {
         "sourceSha": "41910e519578a937e53c67be22b583a82cefdc6c",
         "edits": [
@@ -5343,7 +5771,19 @@
       },
       "round3Id": "r63",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "testedBlob": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "base": "1ff5470b007727a035f14d14556544dd0ccc93bf",
+        "source": "6f976c270000f1aba09486a92b873a28bc775788",
+        "pr": "41910e519578a937e53c67be22b583a82cefdc6c",
+        "main": "1ff5470b007727a035f14d14556544dd0ccc93bf",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe",
+        "priorNote": "Large/minified lowering block requires full semantic review."
+      }
     },
     {
       "batch": 4,
@@ -5351,7 +5791,19 @@
       "blob": "4b91c6f28144fad7b172123ca91e817fac3169c8",
       "priorStatus": "review",
       "unresolvedEdits": 11,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "99 shift checks including explicit DEX long/int, /2addr, /lit8 VM forms and JVM/Wasm 32/64; low-5 and low-6 masks, sign-specific operator, normalized constants and dynamic masks confirmed on both refs.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "unresolved",
+        "testedBlob": "ddc2dfc6332604d0cf25abf3ba000abcb2fb12b4",
+        "base": "99dfa0e4c2422b954a43d4c841e7c1e2c15c7232",
+        "source": "47fc84f5bfe43d2752b15defebfdb31c13cef4d2",
+        "pr": "4b91c6f28144fad7b172123ca91e817fac3169c8",
+        "main": "b76caeba7503c42a5feddee6a32527e99a4c3589",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe"
+      }
     },
     {
       "batch": 5,
@@ -5359,7 +5811,19 @@
       "blob": "4b91c6f28144fad7b172123ca91e817fac3169c8",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round34",
+      "note": "Candidate repair with registered #8999 regression: main and pinned PR accepted i32.shl with 64-bit count or i64.shl with 32-bit count as exact. Enforce VM count widths while preserving existing #4016/#8767 widened JVM/DEX long clients (same low six bits). Five native, two widened and three contradictory width cases pass.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "unresolved",
+        "testedBlob": "ddc2dfc6332604d0cf25abf3ba000abcb2fb12b4",
+        "base": "99dfa0e4c2422b954a43d4c841e7c1e2c15c7232",
+        "source": "cf00c275454610c840e7c5da97e916bb925b70b3",
+        "pr": "4b91c6f28144fad7b172123ca91e817fac3169c8",
+        "main": "b76caeba7503c42a5feddee6a32527e99a4c3589",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe"
+      }
     },
     {
       "batch": 6,
@@ -5367,7 +5831,19 @@
       "blob": "4b91c6f28144fad7b172123ca91e817fac3169c8",
       "priorStatus": "review",
       "unresolvedEdits": 9,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "Constructed DEX register and lit8 effects retain canonical dynamic and masks and complete status where recovered, while dynamic JVM/Wasm masks do not launder prior partials. Both refs pass 99 count/shape cases.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "unresolved",
+        "testedBlob": "ddc2dfc6332604d0cf25abf3ba000abcb2fb12b4",
+        "base": "99dfa0e4c2422b954a43d4c841e7c1e2c15c7232",
+        "source": "f7087806f58961d4a1b3e0081403cd3cac423ed2",
+        "pr": "4b91c6f28144fad7b172123ca91e817fac3169c8",
+        "main": "b76caeba7503c42a5feddee6a32527e99a4c3589",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe"
+      }
     },
     {
       "batch": 8,
@@ -5375,7 +5851,19 @@
       "blob": "4b91c6f28144fad7b172123ca91e817fac3169c8",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round34",
+      "note": "8 invalid constants (empty, whitespace, junk, fraction, unsafe number, object, array, boolean) rejected, hex + bigint normalized and missing bundle identity safely skipped. Main accepts malformed input; PR rejects.",
+      "round34Evidence": {
+        "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+        "priorDisposition": "unresolved",
+        "testedBlob": "ddc2dfc6332604d0cf25abf3ba000abcb2fb12b4",
+        "base": "99dfa0e4c2422b954a43d4c841e7c1e2c15c7232",
+        "source": "745048fc3521e6728e7fe23388fd9bff45b1106d",
+        "pr": "4b91c6f28144fad7b172123ca91e817fac3169c8",
+        "main": "b76caeba7503c42a5feddee6a32527e99a4c3589",
+        "replay": "docs/audit/repro-pr-9993-c-bridge.mjs",
+        "replayBlob": "cbbc5874c37efa46ce1b9dd04cc006b2f1e065fe"
+      }
     },
     {
       "batch": 6,
@@ -9190,5 +9678,16 @@
     "remaining": 386,
     "provisional": 0,
     "execution": "Node 24.24.0 direct production parser and TIL tests; independent parent boundary replay. No formal CI result asserted for this change. Independently re-ran the native ABI/chunk fixture (3385 ABI and 59 chunk checks, with two historical contract comparisons) and three symbol/transaction fixtures. Contract reconciliations are not counted as historical byte equivalence. ARM64 C2 exact source replay reproduced seven audited rows; additional system-register probes also passed but their unmatched historical contract was not closed. Related registered tests 85/85."
+  },
+  "round34": {
+    "head": "216edf45f10c81674d1e136ee465689f02b63dd7",
+    "previousLedger": "0db0e379dc8717b2d34b4877adf4a1f8e8ecb518",
+    "resolvedUnresolved": 32,
+    "resolvedProvisional": 0,
+    "remaining": 354,
+    "provisional": 0,
+    "native": "Focused C++ replay verified PHI fan-in up to 300 (3210 checks). Baseline 927c186 native and ASan/UBSan each 100/100 after matching runtime installation. No claim of formal CI for the new commit.",
+    "node": "A04 six per-operation replay groups, B TIL compiler and storage 16/16, combined Swift and TIL replay registered tests 30/30, and production TIL Hub 35/35 with regression cases. Managed-IR bridge nine focused groups and 22/22 registered tests, including #4016/#8767 legacy widened counts and #8999 mixed-width rejection. SDK fingerprints and structure shapes 5/5 on current PR, historical base 0/5.",
+    "indexedDb": "Headless Chrome 159.0.8154.59 disposable profile, production IndexedDbTilStorage import. 14 checks including DataView slice, read isolation, abort after a real put request succeeded, atomic rollback of put and attempted eviction, successful retry, malformed record miss, real delete and clear. Controlled abort used native IDB transactions. No cross-browser claim."
   }
 }

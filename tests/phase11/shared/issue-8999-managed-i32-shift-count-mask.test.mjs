@@ -77,4 +77,30 @@ function assertDynamicMask(frontendId, mnemonic, operator) {
 assertDynamicMask('jvm', 'iushr', 'lshr');
 assertDynamicMask('wasm', 'i32.shr_s', 'ashr');
 
+// #9993: JVM long shifts still pop an int count. Wasm i64 shifts do not.
+// Legacy long counts widened to the operand size retain the same low six
+// bits, but the bridge must not accept mixed-width Wasm or int shifts.
+for (const [frontendId, mnemonic, bits, countWidth] of [
+  ['jvm', 'ishl', 32, 32], ['jvm', 'lshl', 64, 32],
+  ['wasm', 'i32.shl', 32, 32], ['wasm', 'i64.shl', 64, 64],
+]) {
+  const methodId = createManagedMethodId('issue-9993-count-' + frontendId, mnemonic);
+  const bundle = (offset, data) => createVMEffectBundle({
+    frontendId, methodId, operationId: createVMOperationId(methodId, offset),
+    bytecodeOffset: offset, completeness: 'exact', ...data,
+  });
+  const run = (rhs) => lowerVMEffectsToSemanticIr(createVMEffectFunction({
+    frontendId, methodId, aggregateCompleteness: 'exact',
+    bundles: [
+      bundle(0, { mnemonic: 'lhs', producedValues: [{ bits, constant: 1 }] }),
+      bundle(1, { mnemonic: 'rhs', producedValues: [{ bits: rhs, constant: 66 }] }),
+      bundle(2, { mnemonic, consumedValues: [{ id: 'rhs', bits: rhs }, { id: 'lhs', bits }], producedValues: [{ bits }] }),
+      bundle(3, { mnemonic: 'return', controlEffects: [{ kind: 'return' }] }),
+    ],
+  }));
+  assertNormalizedConstant(run(countWidth), 'shl', 2);
+  if (frontendId === 'jvm' && bits === 64) assertNormalizedConstant(run(64), 'shl', 2);
+  else assert.throws(() => run(96 - countWidth), /managed-bridge-invalid-i32-shift-count-type/, mnemonic);
+}
+
 console.log('issue #8999 managed i32 shift count masking: PASS');

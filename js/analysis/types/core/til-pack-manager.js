@@ -389,6 +389,9 @@ export class TilPackManager {
     }
     const tidBase = this._assignedTidBaseByPack.get(packId);
     if (tidBase === undefined) return false;
+    // #9993: release stale pins before the range can be allocated to another
+    // pack. A failed release must not free the range (v6-track06, 170).
+    this.resolver?.releaseTidRange?.(tidBase, PACK_LIMITS.TID_STRIDE_PER_SLOT);
     this._assignedTidBaseByPack.delete(packId);
     this._reclaimableTidBases.set(packId, tidBase);
     return true;
@@ -491,7 +494,10 @@ export class TilPackManager {
 
     if (cache && this.storage) {
       try {
-        await this.storage.put(packId, tilBytes, {
+        // #9993: a wire-only digest can be replayed offline only against
+        // the original payload, not the inflated TIL (v6-track06, 171).
+        const cacheBytes = expectedSha256 && !expectedRawSha256 ? payloadBytes : tilBytes;
+        await this.storage.put(packId, cacheBytes, {
           ...meta,
           packId,
           compression,
@@ -524,14 +530,17 @@ export class TilPackManager {
           view: freshView,
           compression,
           mountedAt: Date.now(),
-          lastAccess: ++this._accessSeq,
+          lastAccess: this._accessSeq + 1,
           meta: { ...meta, packId, tidBase },
         };
-        this.slots[slotKey] = updatedEntry;
         if (this.resolver) {
           const resolverSlot = slotKey === 'A' ? SLOT_ID.PACK_A : SLOT_ID.PACK_B;
           this.resolver.mountPack(resolverSlot, freshView, updatedEntry.meta);
         }
+        // #9993: rejected same-pack reloads must leave the slot and LRU
+        // sequence unchanged, just like a fresh mount (v6-track06, 170).
+        this._accessSeq += 1;
+        this.slots[slotKey] = updatedEntry;
         return {
           slot: slotKey,
           evictedPackId: null,
@@ -672,6 +681,9 @@ export class TilPackManager {
     // Fallback 1: Local persistent cache (OPFS / IDB / Memory)
     try {
       const fromCache = await this.mountFromCache(packId, {
+        // #9993: a stale cached pack must not bypass an expected digest.
+        // If supplied, the raw identity works for both compact and wire caches.
+        expectedSha256: expectedRawSha256 ? null : expectedSha256,
         expectedRawSha256,
         preferredSlot,
       });
