@@ -516,3 +516,30 @@ test('#9993: investigation reports contain only recorded verdicts and single-lin
   assert.ok(out.includes('first second'));
   assert.ok(out.includes('01 02'));
 });
+
+test('#9993: an omitted note cannot look like an empty report when the full notice narrowly misses', () => {
+  for (const name of ['Reading list', '読書メモ・春']) {
+    const options = { generatedAt: 'fixed' };
+    const empty = exportHtmlReport({ binaryName: name }, options);
+    const model = { binaryName: name, notes: { types: { 32: '果物' } } };
+    const full = exportHtmlReport(model, options);
+    for (const maxBytes of [empty.bytes, empty.bytes + 1, full.bytes - 1, full.bytes]) {
+      const result = exportHtmlReport(model, { ...options, maxBytes });
+      assert.equal(result.bytes, Buffer.byteLength(result.html));
+      assert.ok(result.bytes <= maxBytes);
+      assert.ok(result.html.includes(name));
+      assert.equal(result.stats.totalNotes, 1);
+      assert.equal(result.stats.includedNotes, Number(maxBytes === full.bytes));
+      if (maxBytes < full.bytes) {
+        assert.equal(result.truncated, true);
+        assert.match(result.html, /data-role="truncation-notice">Report truncated/);
+        assert.match(result.html, /<dl class="kpi">/);
+        assert.notEqual(result.html, empty.html);
+      } else {
+        assert.equal(result.html, full.html);
+        assert.match(result.html, /id="hex-search"/);
+        assert.ok(result.html.includes('果物'));
+      }
+    }
+  }
+});

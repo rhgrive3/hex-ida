@@ -280,7 +280,7 @@ export function exportHtmlReport(model = {}, options = {}) {
     generatedAt,
   ].filter(Boolean);
 
-  const prefix = [
+  const header = [
     '<!doctype html>',
     '<html lang="en">',
     '<head>',
@@ -296,11 +296,15 @@ export function exportHtmlReport(model = {}, options = {}) {
     `<h1>${escapeHtml(titleText)}</h1>`,
     `<p class="meta">${escapeHtml(metaParts.join(' · '))}</p>`,
     '</header>',
+  ].join('\n');
+  const controls = [
     '<div class="bar">',
     '<input id="hex-search" type="search" placeholder="Search functions, classes, fields, notes, pseudocode..." aria-label="Search report">',
     '<label><input id="hex-hide-sdk" type="checkbox">Hide SDK</label>',
     '<span id="hex-search-status" aria-live="polite"></span>',
     '</div>',
+  ].join('\n');
+  const overview = [
     '<main>',
     '<dl class="kpi">',
     `<div><dt>Functions</dt><dd>${escapeHtml(summary.functionCount)}</dd></div>`,
@@ -312,7 +316,9 @@ export function exportHtmlReport(model = {}, options = {}) {
     '</dl>',
   ].join('\n');
 
-  const suffix = `\n</main>\n<script>${REPORT_SCRIPT}</script>\n</body>\n</html>\n`;
+  const prefix = [header, controls, overview].join('\n');
+  const footer = '</body>\n</html>\n';
+  const suffix = `\n</main>\n<script>${REPORT_SCRIPT}</script>\n${footer}`;
   const truncBanner = `\n<div class="trunc-banner" data-role="truncation-notice">Report truncated to fit the ${escapeHtml(maxBytes.toLocaleString())} byte UTF-8 budget. Remaining entries were omitted to keep the HTML well-formed.</div>`;
 
   const baseBytes = utf8ByteLength(prefix) + utf8ByteLength(suffix);
@@ -450,7 +456,12 @@ export function exportHtmlReport(model = {}, options = {}) {
   }
   const includeBanner = truncated && (baseBytes + usedContentBytes + bannerBytes <= maxBytes);
   const body = sections.map(section => section.openHtml + section.rows.join('') + section.closeHtml).join('');
-  let html = prefix + body + (includeBanner ? truncBanner : '') + suffix;
+  // When only the shell fits, show the omission instead of offering to
+  // search zero rows. Keep the heading and counts, not a blank report.
+  const summaryOnly = truncated && !includeBanner && !sections.length && baseBytes <= maxBytes;
+  let html = summaryOnly
+    ? `${header}\n${overview}${truncBanner}\n</main>\n${footer}`
+    : prefix + body + (includeBanner ? truncBanner : '') + suffix;
   let bytes = utf8ByteLength(html);
   if (bytes > maxBytes) {
     truncated = true;

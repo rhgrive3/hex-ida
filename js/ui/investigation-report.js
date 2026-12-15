@@ -24,16 +24,16 @@ const hex = (value) => {
 };
 const bytesHex = (bytes) => Array.from(bytes || [], (b) => Number(b).toString(16).padStart(2, '0').toUpperCase()).join(' ');
 
-function nameAt(app, addr) {
+function nameAt(app, addr, savedName = '') {
   try {
     const sym = app?.symbols?.nameAt?.(addr);
     if (sym) return sym;
     const sem = app?.v6Workbench?.getSemanticName?.(addr);
     const semName = sem?.nameEn || sem?.labelJa || sem?.naming?.nameEn || sem?.naming?.labelJa || '';
     if (semName) return semName;
-    return `sub_${addr.toString(16).toUpperCase()}`;
+    return savedName || `sub_${addr.toString(16).toUpperCase()}`;
   } catch {
-    return hex(addr);
+    return savedName || hex(addr);
   }
 }
 
@@ -103,14 +103,22 @@ function collectFunctions(app) {
   try {
     for (const bm of app?.bookmarks?.list?.() || []) {
       const r = row(bm?.addr);
-      if (r) r.bookmark = { note: bm.note ? String(bm.note) : '', tags: Array.isArray(bm.tags) ? bm.tags.map(String) : [] };
+      if (!r) continue;
+      // BookmarkStore uses a single tag; imported bookmarks can also carry a list.
+      const tags = Array.isArray(bm.tags) ? bm.tags.slice() : [];
+      if (bm.tag != null) tags.push(bm.tag);
+      r.name = typeof bm.name === 'string' ? bm.name.trim() : '';
+      r.bookmark = {
+        note: bm.note ? String(bm.note) : '',
+        tags: [...new Set(tags.map(value => String(value ?? '').trim()).filter(Boolean))],
+      };
     }
   } catch { recordFallback('investigation-report:catch_L106'); }
   try { for (const p of app?.patches?.list?.() || []) { if (!p || typeof p !== 'object') continue; const r = row(p.addr); if (r) r.patched = true; } } catch { recordFallback('investigation-report:catch_L107'); }
   return [...rows.values()]
     .map((r) => {
       const lib = libraryInfoAt(app, r.addr);
-      return { ...r, name: r.userName || nameAt(app, r.addr), library: isFoldable(lib) ? lib.vendor : null };
+      return { ...r, name: r.userName || nameAt(app, r.addr, r.name), library: isFoldable(lib) ? lib.vendor : null };
     })
     .sort((a, b) => (a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0));
 }
