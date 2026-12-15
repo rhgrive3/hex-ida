@@ -632,7 +632,7 @@ struct LoweringCtx {
   mutable bool unknown_gp_arg = false;
   mutable uint8_t unknown_fp_arg_bits = 0u;
   mutable bool mixed_fp_arg_holes = false;
-  const uint32_t* target_only = nullptr;
+  const uint32_t* annotate_clobber = nullptr;
   mutable bool post_call_gp_used = false;
   mutable bool frame_entry_used[2]{}; // Display-only x29 (FP) and x30 (LR) snapshots.
   bool objc_c_syntax = false;
@@ -4361,7 +4361,7 @@ struct LoweringCtx {
         }
         // #10016: keep the call PC and register visible at the use,
         // without substituting X0 or the pre-call value. See test_display_post_call_gp.
-        if (target_only && target_only[idx] && ins.subop == CLOBBER_FULL &&
+        if (annotate_clobber && annotate_clobber[idx] && ins.subop == CLOBBER_FULL &&
             ins.reg_class == REG_CLASS_GP && ins.width == 64u && ins.imm >= 4u && ins.imm <= 17u &&
             ins.src0 < inst_count && insts[ins.src0].block == blk &&
             (insts[ins.src0].op == OP_CALL || insts[ins.src0].op == OP_ICALL)) {
@@ -5007,31 +5007,33 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (input.fp_returns) input.fp_returns[b].for_each(bump_use);
   }
 
-  // Reuse the drained PHI queue. Follow single-use address computations
-  // backwards from indirect transfers, never a condition, PHI or other use.
-  // A shared scratch value could also supply a store or return; annotating
-  // a branch must not implicitly authorize those consumers.
-  uint32_t* target_only = nullptr;
+  // Reuse the drained PHI queue. Display can name an unknown scratch register
+  // at a single local use. Do not imply a return binding, propagate it across
+  // PHI edges or evaluate the same snapshot independently at multiple uses.
+  uint32_t* annotate_clobber = nullptr;
   if (config.display_abi_gaps) {
-    target_only = phi_work;
-    for (uint32_t i = 0u; i < phi_wt; ++i) target_only[i] = 0u;
-    for (uint32_t i = inst_count; i-- > 0u;) {
+    annotate_clobber = phi_work;
+    for (uint32_t i = 0u; i < phi_wt; ++i) annotate_clobber[i] = 0u;
+    for (uint32_t i = 0u; i < inst_count; ++i) {
       const auto& u = input.insts[i];
       if (u.dead) continue;
       auto mark_operand = [&](uint32_t id) {
-        if (id < i && use_counts[id] == 1u && input.insts[id].block == u.block)
-          target_only[id] = 1u;
+        if (id < i && use_counts[id] == 1u && input.insts[id].block == u.block &&
+            input.insts[id].op == OP_CALL_CLOBBER)
+          annotate_clobber[id] = 1u;
       };
-      if (u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u)) {
+      if (u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u) ||
+          u.op == OP_MEM_LOAD || u.op == OP_LOAD) {
         mark_operand(u.src0);
-      } else if (target_only[i] && u.reg_class == REG_CLASS_GP && u.width == 64u) {
-        if (u.op == OP_SELECT) {
-          mark_operand(u.src1);
-          mark_operand(u.src2);
-        } else if (u.op == OP_ADD || u.op == OP_SUB) {
-          mark_operand(u.src0);
-          mark_operand(u.src1);
-        }
+      } else if (u.op == OP_MEM_STORE ||
+                 (u.reg_class == REG_CLASS_GP &&
+                  (u.op == OP_ADD || u.op == OP_SUB || u.op == OP_AND ||
+                   u.op == OP_MUL || u.op == OP_SHL))) {
+        mark_operand(u.src0);
+        mark_operand(u.src1);
+      } else if (u.op == OP_SELECT && u.reg_class == REG_CLASS_GP) {
+        mark_operand(u.src1);
+        mark_operand(u.src2);
       }
     }
   }
@@ -7280,7 +7282,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.value_uses = use_counts;
   lctx.display_abi_gaps = config.display_abi_gaps;
-  lctx.target_only = target_only;
+  lctx.annotate_clobber = annotate_clobber;
   lctx.annotated_arg_count = &res.annotated_arg_count;
   lctx.unhandled_op_count = &res.unhandled_op_count;
   lctx.undeclared_ref_count = &res.undeclared_ref_count;

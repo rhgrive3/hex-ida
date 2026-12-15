@@ -773,6 +773,16 @@ static void test_display_post_call_gp() {
                                    IrV2OutputIntent::Recompile);
     CHECK(!r.validate.ok && r.validate.unhandled_op_count > 0u);
   }
+  // A narrow store consumes only the low halfword of the unknown value.
+  const uint32_t store[] = {enc_bl(16), 0x79000268u, enc_movz_x(0u, 1u), enc_ret()}; // strh w8,[x19]
+  const auto stored = decompile_words(store, 4u, "store_gp");
+  CHECK(stored.validate.ok && stored.validate.unresolved_post_call_gp);
+  CHECK((stored.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+  const char* dst = std::strstr(stored.text, "uint16_t* in_x19");
+  CHECK(dst && std::strstr(dst, "*in_x19 = __hex_unknown_post_call_x(0x100000, 8);"));
+  const auto strict = decompile_words(store, 4u, "store_gp", HEX_ERR_UNSUPPORTED,
+                                      IrV2OutputIntent::Recompile);
+  CHECK(!strict.validate.ok && strict.validate.unhandled_op_count > 0u);
   // Corpus 1439: a select between two post-call address expressions.
   uint32_t computed[] = {enc_bl(16), 0xd503201fu, 0x7100001fu, 0x8b0a0129u,
                          0x9a890108u, 0xd61f0100u}; // cmp w0,0; add x9,x9,x10; csel x8,x8,x9,eq; br x8
