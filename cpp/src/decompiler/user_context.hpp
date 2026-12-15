@@ -95,6 +95,12 @@ HexStatus hex_engine_user_ctx_add_comment(
     const char* comment,
     uint32_t comment_len);
 
+// Infer a scalar call binding from a bounded prefix of a direct callee.
+// A successful summary is a hint, never an explicit user declaration.
+HEX_WASM_EXPORT("hex_engine_user_ctx_infer_arm64_leaf")
+HexStatus hex_engine_user_ctx_infer_arm64_leaf(
+    uint64_t addr, const uint32_t* words, uint32_t word_count);
+
 HEX_WASM_EXPORT("hex_engine_user_ctx_add_call_proto")
 HexStatus hex_engine_user_ctx_add_call_proto(
     uint64_t addr,

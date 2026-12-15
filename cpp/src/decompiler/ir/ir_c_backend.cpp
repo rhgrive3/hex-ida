@@ -1979,8 +1979,21 @@ struct LoweringCtx {
               arg_buf[argc++] = builder->make_var(hex::StringView("?", 1u), CType::unknown(), ins.pc, ins.block);
             }
           } else {
+            CExpr* value = build_val_expr(val_id, depth + 1u);
+            // #10016, test_leaf_call_evidence: fmov d0,#1; bl add_d0_d1
+            // forwards D1 in raw Q storage even without a wide producer.
+            // Passing the integer directly selects X0/X1. A typed double is
+            // not raw storage (test_variadic_fixed_invalid_fail_closed_and_stdint_ptr_cast).
+            if (b.reg_count == 1u && b.regs[0].bank == hex::abi::RegBank::FP &&
+                !b.is_aggregate && (b.bits == 32u || b.bits == 64u) &&
+                insts[val_id].reg_class == REG_CLASS_VEC && value && !value->type.ptr_depth &&
+                value->type.kind == CTYPE_UINT && value->type.width_bits == 128u) {
+              const auto bits = static_cast<uint8_t>(b.bits);
+              value = builder->make_bit_cast(CType::f(bits),
+                  required_cast(CType::u(bits), value, ins.pc, ins.block), ins.pc, ins.block);
+            }
             arg_src[argc] = val_id;
-            arg_buf[argc++] = build_val_expr(val_id, depth + 1u);
+            arg_buf[argc++] = value;
           }
         } else if (b.reg_count == 2u && b.bits == 128u && !b.is_aggregate &&
                    b.regs[0].bank == hex::abi::RegBank::GP &&
@@ -2050,7 +2063,7 @@ struct LoweringCtx {
       if (saw_partial && partial_call_count) {
         ++(*partial_call_count);
       }
-      if (site->proto_inferred && guessed_call_count) ++(*guessed_call_count);
+      if ((site->proto_inferred || site->callee_inferred) && guessed_call_count) ++(*guessed_call_count);
     } else {
       bool counted_guessed = false;
       if ((!site || !site->has_proto || site->unprototyped_stack_args_unknown) &&

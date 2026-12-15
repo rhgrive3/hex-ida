@@ -95,6 +95,7 @@ struct SsaCallSite {
   uint32_t call_inst_id;
   uint64_t target;                     // 0 for OP_ICALL
   bool has_proto;
+  bool callee_inferred;                // target body supplied the scalar ABI, still an estimate
   bool proto_inferred;                 // has_proto from a caller-inferred arity (a guess)
   // For has_proto sites, the prototype declares a return (has_return).
   // Otherwise abi.ret.kind defaults to VOID and proves nothing, except for

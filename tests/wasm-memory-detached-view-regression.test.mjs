@@ -121,3 +121,35 @@ test('overlong repeated BL symbol is processed only once', () => {
   assert.ok(unresolved?.pseudocode, 'unresolved control must produce C');
   assert.equal(rejected?.pseudocode, unresolved.pseudocode, 'rejected symbol must not change inferred call arity');
 });
+
+// #10016: the first call writes only X0. The callee also uses X1.
+// Reading section metadata can reset scratch and symbolFor can detach it.
+test('direct leaf evidence survives scratch reset and growth without leaking to another image', () => {
+  resetHexEngineForTest();
+  const ex = getHexEngineExports();
+  const args = {
+    words: [0xa9bf7bfd, 0xd2800020, 0x9400003e, 0xa8c17bfd, 0xd65f03c0],
+    baseAddr: 0x4000n,
+    funcName: 'parent',
+    fileBytes: new Uint8Array(new Uint32Array([0x8b010000, 0xd65f03c0]).buffer),
+    sections: [{ address: 0x4100n, size: 256n, fileSize: 8n, fileOffset: 0n, name: '.text' }],
+  };
+  const result = wasmDecompileArm64Function({
+    ...args,
+    symbolFor(addr) {
+      if (addr !== 0x4100n) return null;
+      ex.memory.grow(1);
+      return 'combine';
+    },
+  });
+  assert.match(result.pseudocode, /combine\(1, a2\)/);
+  assert.equal(result.lossFlags & 2, 2, 'body-based ABI is inferred');
+  const anonymous = wasmDecompileArm64Function(args);
+  assert.match(anonymous.pseudocode, /sub_4100\(1, a2\)/);
+  const truncated = wasmDecompileArm64Function({
+    ...args,
+    sections: [{ ...args.sections[0], fileSize: 4n }],
+    symbolFor: () => 'combine',
+  });
+  assert.doesNotMatch(truncated.pseudocode, /combine\(1, a2\)/, 'RET beyond file-backed extent');
+});

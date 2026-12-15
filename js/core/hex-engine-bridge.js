@@ -2276,8 +2276,9 @@ function readBinaryBytesAt(addr, len, { readBytes, fileBytes, sections }) {
         if (sec.nobits) return null;
         if (sec.foff == null) continue;
         const delta = addr - sec.start;
-        const avail = Number(sec.size - delta);
-        const take = Math.min(len, avail);
+        const backed = sec.fsize != null && sec.fsize < sec.size ? sec.fsize : sec.size;
+        if (delta >= backed) return null;
+        const take = Math.min(len, Number(backed - delta));
         const offNum = Number(sec.foff + delta);
         if (offNum >= 0 && offNum + take <= fileBytes.length && take > 0) {
           return fileBytes.subarray(offNum, offNum + take);
@@ -7600,6 +7601,19 @@ function syncUserContextToWasm(ex, userOverlayOpts, baseAddr) {
     throw err;
   }
 }
+
+function* directArm64Targets(words, base) {
+  const end = base + BigInt(words.length) * 4n;
+  for (let i = 0; i < words.length; ++i) {
+    const w = words[i] >>> 0;
+    if ((w & 0x7c000000) !== 0x14000000) continue; // B or BL
+    const target = base + BigInt(i + ((w << 6) >> 6)) * 4n;
+    if (target > 0n && target <= 0xffffffffffffffffn && (target < base || target >= end)) {
+      yield { i, target };
+    }
+  }
+}
+
 export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false } = {}) {
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
@@ -7642,6 +7656,31 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
   }
 
   try {
+    const rawName = typeof funcName === 'string' ? funcName : '';
+    const rawProtoCc = String(functionPrototype?.callingConvention || functionPrototype?.convention || functionPrototype?.cc || '').trim().toLowerCase();
+    const adapterId = String(abiAdapter?.id || '').trim().toLowerCase();
+    const isSwiftAbiCall = /^_?\$[sSe]|^__?T0|^__swift/.test(rawName)
+      || adapterId === 'darwin-swift-arm64'
+      || rawProtoCc === 'swiftcall'
+      || rawProtoCc === '__swiftcall'
+      || rawProtoCc === 'swiftcc'
+      || rawProtoCc === 'swiftasynccc'
+      || rawProtoCc === 'swift-arm64'
+      || rawProtoCc === 'darwin-swift-arm64';
+    // Section classification and readBytes may reset engine scratch. Copy
+    // bounded callee prefixes before allocating any caller data (#10016).
+    const leafBodies = new Map();
+    if (typeof ex.hex_engine_user_ctx_infer_arm64_leaf === 'function'
+        && !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall
+        && (typeof readBytes === 'function' || fileBytes instanceof Uint8Array)) {
+      for (const { target } of directArm64Targets(words, BigInt(baseAddr))) {
+        if (leafBodies.has(target)) continue;
+        const bytes = readBinaryBytesAt(target, 256, { readBytes, fileBytes, sections });
+        const size = Math.min(bytes?.length || 0, 256) & ~3;
+        leafBodies.set(target, size >= 8 ? new Uint8Array(bytes.subarray(0, size)) : null);
+        if (leafBodies.size >= 32) break;
+      }
+    }
     resetEngineScratch(ex);
     const wordsPtr = allocEngineScratch(ex, count * 4);
     if (!wordsPtr) return noteFallback('decompile', 'oom');
@@ -7652,7 +7691,6 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
 
     let namePtr = 0;
     let nameLen = 0;
-    const rawName = typeof funcName === 'string' ? funcName : '';
     let nameStr = '';
     if (rawName.startsWith('-[') || rawName.startsWith('+[')) {
       nameStr = rawName;
@@ -7704,16 +7742,6 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       }
     }
 
-    const rawProtoCc = String(functionPrototype?.callingConvention || functionPrototype?.convention || functionPrototype?.cc || '').trim().toLowerCase();
-    const adapterId = String(abiAdapter?.id || '').trim().toLowerCase();
-    const isSwiftAbiCall = /^_?\$[sSe]|^__?T0|^__swift/.test(rawName)
-      || adapterId === 'darwin-swift-arm64'
-      || rawProtoCc === 'swiftcall'
-      || rawProtoCc === '__swiftcall'
-      || rawProtoCc === 'swiftcc'
-      || rawProtoCc === 'swiftasynccc'
-      || rawProtoCc === 'swift-arm64'
-      || rawProtoCc === 'darwin-swift-arm64';
     const emitFlags = (allowGeneralObjcWasm ? 0 : HEX_EMIT_FLAG_JS_PARITY) | (isSwiftAbiCall ? HEX_EMIT_FLAG_SWIFT_ABI : 0);
     let userCtxState = { active: false, synced: true, dirty: false, namedAddrs: new Set() };
     let status;
@@ -7741,51 +7769,51 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       userCtxState = deferUserOverlayToJs
         ? { active: false, synced: false, dirty: false, namedAddrs: new Set() }
         : syncUserContextToWasm(ex, userOverlayOpts, baseAddr);
-      if (typeof symbolFor === 'function' && typeof ex.hex_engine_user_ctx_add_name === 'function') {
-        const baseBig = BigInt(baseAddr);
-        const fnEndBig = baseBig + BigInt(count) * 4n;
+      if ((typeof symbolFor === 'function' || leafBodies.size) && typeof ex.hex_engine_user_ctx_add_name === 'function') {
+        let bodyPtr = 0;
         // One inference attempt per target, independent of name-registration
         // success. Never let a later, weaker scan overwrite the first prototype.
         const processedTargets = new Set(userCtxState.namedAddrs || []);
         let verifiedImports = null;
-        for (let i = 0; i < count; i += 1) {
-          const w = words[i] >>> 0;
-          const top6 = (w & 0xFC000000) >>> 0;
-          if (top6 !== 0x94000000 && top6 !== 0x14000000) continue;
-          let imm26 = w & 0x03FFFFFF;
-          if (imm26 & 0x02000000) imm26 -= 0x04000000;
-          const target = baseBig + BigInt(i) * 4n + BigInt(imm26) * 4n;
-          if (target < 0n) continue;
-          if (target >= baseBig && target < fnEndBig) continue;
+        for (const { i, target } of directArm64Targets(words, BigInt(baseAddr))) {
           if (processedTargets.has(target)) continue;
           let rawSym = null;
           try {
-            rawSym = symbolFor(target);
+            rawSym = symbolFor?.(target);
           } catch (err) {
             recordFallback('decompile:symbol_for_error');
             void err;
             continue;
           }
-          if (typeof rawSym !== 'string' || !rawSym.trim()) continue;
-          const trimmed = rawSym.trim();
+          const body = leafBodies.get(target);
+          const trimmed = typeof rawSym === 'string' ? rawSym.trim() : '';
+          if (!trimmed && !body) continue;
           const baseSym = trimmed.replace(/@[A-Za-z0-9_.-]+$/, '');
-          if (!/^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(baseSym)) continue;
+          if (trimmed && !/^[A-Za-z_$~][A-Za-z0-9_$:<>~]*$/.test(baseSym)) continue;
           processedTargets.add(target);
           if (!userCtxState.dirty && typeof ex.hex_engine_user_ctx_reset === 'function') {
             ex.hex_engine_user_ctx_reset();
             userCtxState.dirty = true;
           }
-          const symBuf = writeUtf8ToScratch(ex, baseSym);
-          // Registration may modify the user context even if it returns failure.
-          if (symBuf) userCtxState.dirty = true;
-          const infer = registerDecompileTarget(ex, target, symBuf, () => {
-            if (!/^(?:lgammaf_r|[jy][01]f)$/.test(baseSym)) return false;
-            verifiedImports ??= verifiedElfMathImports(fileBytes);
-            return verifiedImports.get(target) === baseSym;
-          });
-          // The context was reset before registration; only successful name
-          // registration can reach caller-inference (or a verified import).
-          if (infer) {
+          if (baseSym) {
+            const symBuf = writeUtf8ToScratch(ex, baseSym);
+            if (symBuf) userCtxState.dirty = true;
+            const infer = registerDecompileTarget(ex, target, symBuf, () => {
+              if (!/^(?:lgammaf_r|[jy][01]f)$/.test(baseSym)) return false;
+              verifiedImports ??= verifiedElfMathImports(fileBytes);
+              return verifiedImports.get(target) === baseSym;
+            });
+            if (!infer) continue;
+          }
+          if (body && !/^_?\$[sSe]|^__?T0|^__swift/.test(baseSym)) {
+            bodyPtr ||= allocEngineScratch(ex, 256);
+            if (bodyPtr) {
+              new Uint8Array(ex.memory.buffer, bodyPtr, body.length).set(body);
+              userCtxState.dirty = true;
+              if (ex.hex_engine_user_ctx_infer_arm64_leaf(target, bodyPtr, body.length / 4) === HEX_OK) continue;
+            }
+          }
+          if (baseSym) {
             let gpMask = 0;
             let fpMask = 0;
             const scanLo = Math.max(0, i - 16);

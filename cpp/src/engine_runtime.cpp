@@ -608,6 +608,17 @@ uint32_t hex_engine_decompile_get_emitter_id(void) {
   return (g_default_decomp_session.result.last_tier == HEX_DECOMP_TIER_PASS_IR_PIPELINE) ? 1u : 0u;
 }
 
+HEX_WASM_EXPORT("hex_engine_user_ctx_infer_arm64_leaf")
+HexStatus hex_engine_user_ctx_infer_arm64_leaf(
+    uint64_t addr, const uint32_t* words, uint32_t word_count) {
+  if (!g_initialized || !addr || (addr & 3u) || !words || !word_count || word_count > 64u ||
+      addr > UINT64_MAX - 4u * word_count) return HEX_ERR_INVALID_ARG;
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  if (ctx.lookup_call_proto(addr)) return HEX_ERR_UNSUPPORTED;
+  hex::ArenaScope scope(g_scratch_arena);
+  return hex::decompiler::passes::infer_arm64_leaf_proto(g_scratch_arena, ctx, addr, words, word_count);
+}
+
 HEX_WASM_EXPORT("hex_engine_decompile_arm64_ir_v2_probe")
 uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi) {
