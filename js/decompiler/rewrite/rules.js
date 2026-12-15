@@ -421,6 +421,11 @@ const selectRules = [{
     const bits = widthOf(n);
     const q = n.condition;
     const constFits = (x) => isConst(x) && widthOf(x) != null && widthOf(x) >= bits && u(constOperandValue(x), bits) === constOperandValue(x);
+    // The compare orders operands at its left operand's width; min/max
+    // orders them at the result width. With signed ordering a wider
+    // left-hand literal can change which sign bit is used. The unsigned
+    // ordering is unchanged when the existing fit checks below succeed.
+    if (q.compareSigned === true && widthOf(q.left) !== bits) return false;
     const bothConst = isConst(q.left) && isConst(q.right);
     if (bothConst && !sameWidthDomain(n, q.left, q.right)) return false;
     return bits != null

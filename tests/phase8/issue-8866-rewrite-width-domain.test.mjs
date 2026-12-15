@@ -57,6 +57,36 @@ test('#8866 same-width controls optimize and safe trunc-after-extension cancella
   }
 });
 
+test('#9993 select min/max respects the signed comparison width in both operand orders', () => {
+  for (const bits of [8, 16, 32, 64]) {
+    const signBit = 1n << BigInt(bits - 1);
+    const samples = [0n, 1n, signBit - 1n, signBit, signBit + 1n, (signBit << 1n) - 1n];
+    for (const signed of [false, true]) for (const op of ['lt', 'le', 'gt', 'ge']) {
+      for (const literalOnLeft of [false, true]) for (const swappedArms of [false, true]) {
+        for (const width of [bits, bits * 2]) {
+          for (const value of [1n, signBit - 1n, signBit]) {
+            const x = v('x', bits, signed);
+            const conditionLiteral = k(value, width, signed);
+            const resultLiteral = k(value, bits, signed);
+            const operands = literalOnLeft ? [conditionLiteral, x] : [x, conditionLiteral];
+            const arms = (literalOnLeft !== swappedArms) ? [resultLiteral, x] : [x, resultLiteral];
+            const root = expr.select(expr.compare(op, ...operands, signed), ...arms, bits, signed);
+            const out = rewrite(root);
+            const useMinMax = !(signed && literalOnLeft && width !== bits);
+            assert.equal(rulesOf(out).includes('select-min-max'), useMinMax,
+              [bits, signed, op, literalOnLeft, swappedArms, width, value].join('/'));
+            assert.equal(Number(out.root.bits), bits);
+            for (const x of samples) {
+              assert.equal(evaluateExpression(out.root, { x }), evaluateExpression(root, { x }),
+                [bits, signed, op, literalOnLeft, swappedArms, width, value, x].join('/'));
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
 test('#8866 seeded mixed-width differential corpus preserves values and result widths', () => {
   const widths = [8, 16, 32, 64, 128];
   const samples = [0n, 1n, 2n, 127n, 128n, 255n, 0x7fffn, 0xffffn, 0x7fffffffn, 0x80000000n, 0xffffffffn,

@@ -6095,6 +6095,24 @@
           "sideEffectControls": 6
         },
         "disposition": "Original mixed-width and separate select-min-max work remain open. No ledger credit."
+      },
+      "round84Partial": {
+        "parentHead": "9527751ddc6f526f7fd7e9b946b895410a73b51c",
+        "previousPrBlob": "6dd4c78178410ff75da0c1d7a14c245604ed6830",
+        "testedBlob": "fc783f9c973c1bffd5a790a566887fd3bfccfe14",
+        "registeredTest": "tests/phase8/issue-8866-rewrite-width-domain.test.mjs",
+        "registeredTestGithash": "ec4e126d9a25afe6e339d358e3e9b0184b3c296b",
+        "scope": "Signed direct select→min/max requires matching comparison-order and result widths. Existing unsigned optimizations and fitting signed right-wide literals were retained.",
+        "verification": {
+          "relatedTests": 15,
+          "scalarShapes": 4992,
+          "incorrectFoldsRemoved": 416,
+          "retainedSoundFolds": 2912,
+          "ineligibleUnchanged": 1664,
+          "rewrittenValuesChecked": 30240,
+          "mutationControlsKilled": 5
+        },
+        "disposition": "The related mixed-width range-proven-compare behavior remains intentionally conservative and not historically reconciled. This row stays unresolved."
       }
     },
     {
@@ -12757,5 +12775,12 @@
     "unresolvedBefore": 168,
     "unresolvedAfter": 168,
     "method": "Partial same-width mathematical range proof repair only."
+  },
+  "round84": {
+    "parentHead": "9527751ddc6f526f7fd7e9b946b895410a73b51c",
+    "closedRowIndexes": [],
+    "unresolvedBefore": 168,
+    "unresolvedAfter": 168,
+    "method": "Signed order-width select protection audited, no disposition change."
   }
 }
