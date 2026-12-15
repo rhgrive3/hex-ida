@@ -7646,6 +7646,24 @@ static void test_reused_stack_arguments() {
   CHECK(recompile_x8_calls(words, darwin) == HEX_ERR_UNSUPPORTED && !darwin.validate.ok);
 }
 
+// #10016 / 4929887193. Only the second BL has a stacked argument,
+// yet both target the same address and supply an explicit X8.
+static void test_mixed_x8_stack_target() {
+  const uint32_t words[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      enc_mov_x(8u, 1u), enc_mov_x(0u, 2u), enc_bl(32), enc_str_x_sp(0u, 8u),
+      enc_ldr_x_sp(8u, 8u), enc_ldr_x_sp(0u, 8u), enc_bl(28), enc_ldr_x_sp(0u, 8u),
+      enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok);
+  const auto* first = std::strstr(r.text, "hex_vector_call){(void (*)(void))sub_100094, (void*)a2,");
+  const auto* second = first ? std::strstr(first, "hex_stack_call){(void (*)(void))sub_100094, (void*)v7,") : nullptr;
+  CHECK(second && std::strstr(second, "hex_gp, stack_frame, 16}"));
+  CHECK(std::strstr(second, "return v12;"));
+  const auto* symbol = std::strstr(r.text, "sub_100094(");
+  CHECK(symbol && !std::strstr(symbol + 1, "sub_100094("));
+}
+
 // #10016 / 4929569951. The two paths are disjoint. No stack store
 // reaches the second BL, which still uses the direct C declaration.
 static void test_stack_bridge_and_direct_call() {
@@ -8249,6 +8267,7 @@ int main() {
   test_sparse_stack_window();
   test_stack_entry_context();
   test_reused_stack_arguments();
+  test_mixed_x8_stack_target();
   test_stack_bridge_and_direct_call();
   test_opaque_stack_chain();
   test_forwarded_guard_window();

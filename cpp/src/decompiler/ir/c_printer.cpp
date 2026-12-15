@@ -432,15 +432,17 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     }
     auto& bridges = stack_bridge ? set.stack_bridges : set.x8_bridges;
     bridges |= 1u << (call_sig->param_count - extra);
-    // PR #10016, test_stack_bridge_and_direct_call (corpus 1383).
-    // For an ordinary BL the two HVA parameters describe the helper,
-    // not the target. A second sub_101997044(x0) uses the same address.
-    // Merge only the observed return type, keeping an actual X8 binding
-    // and its required prototype distinct from an ordinary call.
-    // #10016 / 4929569951. On consecutive stack bridges X8 can
-    // change from an incoming register to a local computation. It
-    // travels in the helper context and is not a C parameter.
-    if (stack_bridge || !call_sig->indirect_result_x8) call_sig = nullptr;
+    // #10016 / 4929887193, test_mixed_x8_stack_target. The stack
+    // helper takes the target address even when its explicit X8
+    // changes between calls. A void use must not introduce an
+    // unprototyped direct call, nor erase another site's signature.
+    if (stack_bridge) {
+      if (!is_void_site && set.state[i] == CallExternState::Empty)
+        set.state[i] = CallExternState::CastOnly;
+      return;
+    }
+    // The HVA operands of an ordinary producer belong to the helper.
+    if (!call_sig->indirect_result_x8) call_sig = nullptr;
   }
   if (is_void_site && !call_sig) {
     // Unprototyped void direct site: conflicts if an existing signature requires
