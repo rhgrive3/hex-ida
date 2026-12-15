@@ -7601,6 +7601,41 @@ static void test_private_gp_save_area() {
   }
 }
 
+// #10016, corpus 1071, 3444 and 3849. The entry X20/X19 pair
+// belongs just below the frame record. Both calls can also observe
+// the separate words at SP+0 and SP+8, including writes by the first BL.
+static void test_gp_save_suffix() {
+  for (unsigned mode = 0; mode < 8u; ++mode) {
+    const uint32_t size = mode == 1u ? 144u : 48u;
+    uint32_t words[] = {
+        enc_sub_sp(size), enc_stp_x_off(20u, 19u, 31u, size - 32u),
+        enc_stp_x_off(29u, 30u, 31u, size - 16u), enc_add_x_sp(29u, size - 16u),
+        enc_stp_x_off(0u, 1u, 31u, 0), 0xd503201fu, enc_bl(32), enc_bl(48),
+        enc_ldr_x_sp(0u, 8u), enc_ldp_x_off(29u, 30u, 31u, size - 16u),
+        enc_ldp_x_off(20u, 19u, 31u, size - 32u), enc_add_sp(size), enc_ret()};
+    if (mode == 2u) words[5] = enc_str_x_sp(0u, 16u);  // overlap
+    if (mode == 3u) words[5] = 0xf800c3e0u;            // STUR X0,[SP,#12] straddles SP+16
+    if (mode == 4u) words[5] = enc_add_x_sp(0u, 8u);   // exposed frame
+    if (mode == 5u) words[1] = enc_str_x_sp(20u, 16u); // incomplete pair
+    if (mode == 6u) words[5] = enc_str_x_sp(20u, 16u); // duplicate save
+    if (mode == 7u) words[5] = enc_str_x_sp(2u, 8u);   // ends exactly at SP+16
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 2u && mode <= 6u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "str x19, [sp, #16]") && std::strstr(r.text, "str x20, [sp, #24]"));
+    CHECK(std::strstr(r.text, "- 32) = in_x20;") && std::strstr(r.text, "- 24) = in_x19;"));
+    CHECK(std::strstr(r.text, "*(uint64_t*)stack_frame = a1;"));
+    if (mode == 7u) CHECK(std::strstr(r.text, "- 40) = a3;"));
+    const auto* window = mode == 1u ? "stack_frame, 128}" : "stack_frame, 32}";
+    const auto* first = std::strstr(r.text, window);
+    CHECK(first && std::strstr(first + 1, window));
+  }
+}
+
 // #10016 / 4929568017. A 64 KiB reservation below the frame
 // record is not 64 KiB of stacked arguments. A later load from SP+40
 // still requires copy-back even if the only explicit store is at SP+8.
@@ -8621,6 +8656,7 @@ int main() {
   test_x8_active_fp_input();
   test_x8_restored_argument_and_symbol();
   test_private_gp_save_area();
+  test_gp_save_suffix();
   test_sparse_stack_window();
   test_stack_entry_context();
   test_reused_stack_arguments();

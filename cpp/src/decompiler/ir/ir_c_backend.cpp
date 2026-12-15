@@ -6236,15 +6236,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           if (frame_size > kMaxStackMirrorBytes &&
               (private_stack_bytes > kMaxStackMirrorBytes || touches_record || sp_exposed || bounded_frame_access))
             private_stack_bytes = 0u;
-          // #10016 / 4932422445, test_private_gp_save_area. STP X20,X19
-          // at SP+0 can supply two stacked arguments. The private entry
-          // shim saves those exact registers before the C prologue. Only
-          // use it for a complete, unaliased GP save area established
-          // before any call. A gap or a mixed store (cubic_p1_spill_preserved)
-          // must not be mistaken for a saved register.
+          // #10016 / 4932422445, test_private_gp_save_area and test_gp_save_suffix.
+          // STP X20,X19 at SP+16 can coexist with two stacked words at
+          // SP+0 and SP+8 (corpus 1071). Capture each register at entry,
+          // then transfer the entire private area, including both regions.
+          // The saved words must form complete pairs immediately below
+          // the frame record. STR X19 at SP+8 beside an ordinary argument
+          // at SP+0 (cubic_p1_spill_preserved) is not a complete pair.
           if (stack_arg_candidates && !sp_exposed && !bounded_frame_access &&
-              private_stack_bytes == frame_size - 16u && private_stack_bytes <= 80u) {
+              private_stack_bytes == frame_size - 16u) {
             uint32_t slots = 0u, regs = 0u;
+            int64_t other_end = -static_cast<int64_t>(frame_size);
             bool called = false;
             for (uint32_t i = 0u; i < inst_count; ++i) {
               const auto& v = input.insts[i];
@@ -6257,19 +6259,33 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               const uint32_t a = follow_copies(input.insts, inst_count, v.src0);
               if (a >= inst_count || !has_sp_off[a] || sp_off[a] >= -16) continue;
               const uint32_t id = follow_copies(input.insts, inst_count, v.src1);
-              const int64_t byte = static_cast<int64_t>(frame_size) + sp_off[a];
-              if (called || v.block != input.entry_block || v.op != OP_MEM_STORE ||
-                  byte < 0 || byte % 8 || mem_bytes_of(v) != 8u || id >= inst_count ||
-                  input.insts[id].op != OP_CALLEE_SAVED || input.insts[id].width != 64u ||
-                  input.insts[id].slot < kSlotX0 + 19u || input.insts[id].slot > kSlotX0 + 28u ||
-                  is_elided_callee_store(v) || (slots & (1u << (byte / 8)))) {
+              const auto bytes = mem_bytes_of(v);
+              if (!bytes || id >= inst_count || sp_off[a] < -static_cast<int64_t>(frame_size) ||
+                  v.op != OP_MEM_STORE || is_elided_callee_store(v)) {
                 slots = 0u;
                 break;
               }
-              slots |= 1u << (byte / 8);
+              if (input.insts[id].op != OP_CALLEE_SAVED) {
+                if (sp_off[a] + bytes > other_end) other_end = sp_off[a] + bytes;
+                continue;
+              }
+              // Number slots downwards from entry SP-16. At most ten
+              // saved GP registers fit the private entry signature.
+              const int64_t distance = -16 - sp_off[a];
+              if (called || v.block != input.entry_block || bytes != 8u ||
+                  distance % 8 || distance > 80 || input.insts[id].width != 64u ||
+                  input.insts[id].slot < kSlotX0 + 19u || input.insts[id].slot > kSlotX0 + 28u ||
+                  (slots & (1u << (distance / 8 - 1)))) {
+                slots = 0u;
+                break;
+              }
+              slots |= 1u << (distance / 8 - 1);
               regs |= 1u << (input.insts[id].slot - kSlotX0);
             }
-            if (slots == (1u << (private_stack_bytes / 8u)) - 1u) mirrored_gp = regs;
+            const uint32_t count = __builtin_popcount(slots);
+            if (count && !(count % 2u) && slots == (1u << count) - 1u &&
+                other_end <= -16 - static_cast<int64_t>(8u * count))
+              mirrored_gp = regs;
           }
         }
       }
@@ -7769,7 +7785,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // in_x19 would substitute unrelated caller stack bytes for X19.
     // A checked guard can require a mirror without any unresolved
     // argument store. Pass the real saved GP values privately in that
-    // case and for proven complete saves. Keep mixed stores unresolved.
+    // case and for complete saves disjoint from all other stores.
     // #10016 / 4932422433, test_private_gp_save_area. Recursive C
     // calls append saved inputs. The public stack entry instead reads
     // physical registers. Reject the incompatible binding before printing.
