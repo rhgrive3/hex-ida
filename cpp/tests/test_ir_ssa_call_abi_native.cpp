@@ -8254,6 +8254,45 @@ static void test_x8_capture_join() {
   }
 }
 
+// #10016, corpus 2441. The second call reads the register left
+// by BLR X8, then supplies its own X8 to the merge. A new MOV
+// replaces the first result, and an unrelated BL must break the chain.
+static void test_forward_captured_x8() {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const uint32_t load = mode == 3u ? 0xb9400008u : mode == 4u ? 0xf9400009u : 0xf9400008u;
+    const uint32_t middle = mode == 1u ? 0xd503201fu : mode == 2u ? 0xd2800068u :
+                            mode == 5u ? enc_bl(96) : 0x14000001u;
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u), 0xb40000c0u,
+        load, enc_blr(load & 31u), middle, enc_bl(48), 0x14000003u,
+        enc_mov_x(8u, 1u), enc_bl(56), enc_bl(32), enc_add_x_sp(8u, 0u),
+        enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 3u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const auto* target = std::strstr(r.text, "(void (*)(void))v7, v7, &in_q0_q3");
+    const auto* next = target ? std::strstr(target, mode == 2u ? "sub_1000DC, (void*)3," :
+                                            "sub_1000DC, (void*)hex_gp[8],") : nullptr;
+    if (mode < 2u) CHECK(std::strstr(r.text, "extern uint64_t sub_1000DC();"));
+    CHECK(next);
+    const auto* saved = std::strstr(next, "v2 = (uint64_t)hex_gp[8];");
+    CHECK(saved && std::strstr(saved, "sub_1000AC, (void*)v2,"));
+    if (mode == 0u) {
+      TilAddrSymbol symbol{kBase + 0xdcu, "hex_gp", 6u};
+      TilSymbolTable til{};
+      til.addr_syms = &symbol;
+      til.addr_sym_count = 1u;
+      CHECK(recompile_x8_calls(words, r, &til) == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "hex_gp, (void*)hex_gp_1[8],"));
+    }
+  }
+}
+
 // #10016, corpus 2356 and 2412. Only one arm crosses two extra
 // blocks. A second BL kills the saved value. MOV X8,#3 replaces it.
 static void test_x8_capture_through_branches() {
@@ -9180,6 +9219,7 @@ int main() {
   test_stack_gp_results();
   test_x8_capture_join();
   test_x8_capture_through_branches();
+  test_forward_captured_x8();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();

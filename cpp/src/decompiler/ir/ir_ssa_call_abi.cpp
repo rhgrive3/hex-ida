@@ -2839,6 +2839,36 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
   }
 
+  // #10016, test_forward_captured_x8 (2441). LDR X8,[X0] and
+  // BLR X8 establish the input, but the next BL receives the X8
+  // left by BLR. Require the same producer as the forwarded Q1
+  // and a direct path from the loaded target to this call.
+  for (uint32_t j = 1u; j < k; ++j) {
+    auto& site = sites[j];
+    const auto& prev = sites[j - 1u];
+    if (!site.capture_call_outputs || !site.pass_entry_vectors || site.forwards_entry_x8 ||
+        site.sret_value_id != kNoVal || !prev.pass_entry_vectors || !scratch.call_snap_by_inst) continue;
+    const auto& call = fn.insts[prev.call_inst_id];
+    if (!prev.capture_call_outputs || call.op != OP_ICALL || call.src0 != prev.sret_value_id ||
+        call.src0 >= fn.num_insts || fn.insts[call.src0].dead ||
+        fn.insts[call.src0].op != OP_MEM_LOAD || fn.insts[call.src0].mem_bytes != 8u) continue;
+    const auto* before = scratch.call_snap_by_inst[site.call_inst_id];
+    if (!before || before->gp[8] >= fn.num_insts || before->vec[1] >= fn.num_insts) continue;
+    const auto& q = fn.insts[before->vec[1]];
+    if (q.op != OP_CALL_CLOBBER || q.subop != CLOBBER_FULL || q.reg_class != REG_CLASS_VEC ||
+        q.imm != 1u || q.src0 != prev.call_inst_id) continue;
+    const auto& x = fn.insts[before->gp[8]];
+    if (x.op != OP_CALL_CLOBBER || x.subop != CLOBBER_FULL || x.reg_class != REG_CLASS_GP ||
+        x.imm != 8u || x.width != 64u || x.src0 != prev.call_inst_id) continue;
+    const auto src = fn.insts[prev.call_inst_id].block;
+    const auto dst = fn.insts[site.call_inst_id].block;
+    if (src >= fn.num_blocks || dst >= fn.num_blocks || x.block != src) continue;
+    if (src != dst && (dst == 0u || !fn.pred_off || !fn.pred_src ||
+        fn.pred_off[dst + 1u] != fn.pred_off[dst] + 1u || fn.pred_off[dst] >= fn.num_edges ||
+        fn.pred_src[fn.pred_off[dst]] != static_cast<int32_t>(src))) continue;
+    site.forwards_captured_x8 = true;
+  }
+
   out->sites = sites;
   out->count = k;
   return HEX_OK;

@@ -2516,7 +2516,15 @@ class CPrinter {
     emit_c(", ");
     if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
     else if (e->flags & kCExprFlagEntryX8) emit_sv(entry_x8_);
-    else emit_ch('0');
+    else if (e->flags & kCExprFlagCapturedX8) {
+      if (!cur_func_ || !cur_func_->arm64_capture_x8 || !call_decls_ || !call_decls_->needs_gp_bank()) {
+        declaration_conflict_ = true;
+        return;
+      }
+      emit_c("(void*)");
+      emit_sv(cur_func_->arm64_x8_gp_name);
+      emit_c("[8]");
+    } else emit_ch('0');
     for (uint32_t j = gp + first; j < e->arg_count; ++j) {
       emit_c(", &");
       emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 15u, depth);

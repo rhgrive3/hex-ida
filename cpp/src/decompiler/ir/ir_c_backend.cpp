@@ -599,6 +599,7 @@ struct LoweringCtx {
   mutable uint8_t seed_gp_inputs = 0u;
   mutable bool needs_gp_bank = false;
   CExpr* captured_gp = nullptr;
+  mutable bool forward_captured_x8 = false;
   static constexpr hex::StringView entry_vectors[2] = {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
@@ -1882,6 +1883,14 @@ struct LoweringCtx {
             // forward X8 even if only its consumer transfers the stack.
             const bool pass_entry_x8 = capture && site->forwards_entry_x8;
             if (pass_entry_x8) bound->flags |= kCExprFlagEntryX8;
+            // #10016, test_forward_captured_x8. Pass the saved raw
+            // register without inferring a swift_indirect_result
+            // declaration for the consumer (1063, 2379, 2617).
+            if (capture && site->forwards_captured_x8) {
+              bound->flags |= kCExprFlagCapturedX8;
+              forward_captured_x8 = true;
+              needs_gp_bank = true;
+            }
             // #10016, test_stack_entry_x8_local_view. After STR X1,[X8]
             // and MOV X8,X0 the stack stub still saves the original X8
             // for the store, but BL must receive X0.
@@ -8928,7 +8937,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             if (src && !src->has_proto && src->capture_call_outputs && src->pass_entry_vectors &&
                 (!src->outgoing_frame_bytes || (lctx.private_stack_bytes &&
                  src->outgoing_frame_bytes == frame_size)) && !input.insts[v.src0].dead &&
-                src->sret_value_id < inst_count && !input.insts[src->sret_value_id].dead &&
+                (src->forwards_captured_x8 ||
+                 (src->sret_value_id < inst_count && !input.insts[src->sret_value_id].dead)) &&
                 (lhs_ty.ptr_depth || lhs_ty.kind == CTYPE_PTR || (lhs_ty.width_bits == 64u &&
                  (lhs_ty.kind == CTYPE_INT || lhs_ty.kind == CTYPE_UINT)))) {
               if (reaching_call(p) == v.src0 + 1u) {
@@ -9758,9 +9768,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       bank = hex::StringView(candidate, length);
     }
     func_ast.arm64_x8_gp_name = builder.clone_str(bank);
-    if (lctx.captured_gp) {
+    if (lctx.captured_gp || lctx.forward_captured_x8) {
       func_ast.arm64_capture_x8 = true;
-      lctx.captured_gp->text = func_ast.arm64_x8_gp_name;
+      if (lctx.captured_gp) lctx.captured_gp->text = func_ast.arm64_x8_gp_name;
       if (lctx.private_stack_bytes &&
           (helper_conflict("hex_capture_stack_gp8") || helper_conflict("hex_capture_stack_call")))
         ++res.unhandled_op_count;
