@@ -1575,6 +1575,32 @@ uint32_t resolve_stack_arg_value(const SsaFunction& fn, uint32_t call_id, uint32
                                       arg_lo, arg_hi, expected_bytes, scratch.walk);
 }
 
+// #10016, test_unprototyped_indirect_result. The call may be the only
+// writer of an aggregate. X8 is absent from the ordinary GP prefix. Its
+// pre-call snapshot survives DCE even when forming the address is dead.
+// A field read alone cannot tell us the full object size or return type.
+bool reads_indirect_result(const SsaFunction& fn, const CallAbiScratch& scratch,
+                           const SsaCallRegSnapshot& snap, uint32_t call) {
+  const auto& sp = scratch.sp_table;
+  const uint32_t x8 = snap.gp[8];
+  if (!sp.has_offset(x8) || !sp.has_offset(snap.sp) || fn.insts[x8].block != fn.insts[call].block ||
+      fn.insts[call].op == OP_TAILCALL || scratch.sp_stores_has_overflow) return false;
+  const int64_t base = sp.offset_of(x8);
+  if (base < sp.offset_of(snap.sp) || base >= 0) return false;
+  for (uint32_t i = call + 1u; i < fn.num_insts; ++i) {
+    const IrInst& v = fn.insts[i];
+    if (v.block != fn.insts[call].block || v.op == OP_CALL || v.op == OP_ICALL) break;
+    if (v.dead || v.op != OP_MEM_LOAD || !sp.has_offset(v.src0) || !v.mem_bytes) continue;
+    const int64_t off = sp.offset_of(v.src0);
+    if (off < base || off > -static_cast<int64_t>(v.mem_bytes)) continue;
+    // Exclude reloads of initialized locals, saves, and frame records.
+    const uint32_t n = upper_bound_sp_lo(scratch.sp_stores, scratch.num_sp_stores,
+                                         off + v.mem_bytes - 1);
+    if (!n || scratch.sp_stores_prefix_max_hi[n - 1u] <= off) return true;
+  }
+  return false;
+}
+
 void clear_site(SsaCallSite& s) {
   __builtin_memset(&s, 0, sizeof(s));
   s.call_inst_id = kNoVal;
@@ -1886,6 +1912,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // left, or a four-member HFA/HVA with only v5..v7 left.
       // Guessed arguments are emitted as a GP prefix and then an FP prefix.
       const SsaCallRegSnapshot* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
+      s.indirect_result_unknown = snap && !(resolved && proto.has_return && !proto.caller_inferred) &&
+                                  reads_indirect_result(fn, scratch, *snap, i);
       const bool valid_args = snap &&
           (ins.call_arg_cnt == 0u ||
            (fn.call_args && ins.call_arg_off <= fn.num_call_args &&

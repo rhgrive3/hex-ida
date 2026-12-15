@@ -1699,7 +1699,8 @@ struct LoweringCtx {
     // See test_pr_bbsvd_padded_saved_reg_stack_arg_and_control.
     const bool simd_unknown = (!site || !site->has_proto) &&
         (insts[idx].call_arg_flags & IR_CALL_ARG_MISSING_WIDE) != 0u;
-    CExpr* call = lower_call(idx, depth, site, stack_unknown || simd_unknown);
+    const bool result_unknown = site && site->indirect_result_unknown;
+    CExpr* call = lower_call(idx, depth, site, stack_unknown || simd_unknown || result_unknown);
     auto record_gap = [&](uint8_t flag) {
       if (unknown_arg_count) ++*unknown_arg_count;
       if (call && call->kind == CEXPR_CALL) {
@@ -1707,6 +1708,7 @@ struct LoweringCtx {
         if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
       }
     };
+    if (result_unknown) record_gap(kCExprFlagUnknownIndirectResult);
     if (stack_unknown) record_gap(kCExprFlagUnknownStackArgs);
     if (simd_unknown) record_gap(kCExprFlagUnknownSimdArg);
     return call;

@@ -232,6 +232,7 @@ static constexpr uint8_t kCExprFlagKeepCast = 1u << 2u;
 static constexpr uint8_t kCExprFlagNoUnprotoDecl = 1u << 3u;
 static constexpr uint8_t kCExprFlagUnknownStackArgs = 1u << 4u;
 static constexpr uint8_t kCExprFlagUnknownSimdArg = 1u << 5u;
+static constexpr uint8_t kCExprFlagUnknownIndirectResult = 1u << 6u;
 
 // -----------------------------------------------------------------------------
 // C Declaration & Statement AST Nodes
