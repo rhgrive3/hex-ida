@@ -7556,6 +7556,24 @@ static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
   return decompile_arm64_ir_v2(out, scratch, in, &r);
 }
 
+// #10016 / 4929568017. A 64 KiB reservation below the frame
+// record is not 64 KiB of stacked arguments. A later load from SP+40
+// still requires copy-back even if the only explicit store is at SP+8.
+static void test_sparse_stack_window() {
+  for (unsigned offset : {8u, 40u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(16u), enc_stp_x_off(29u, 30u, 31u, 0u), enc_add_x_sp(29u, 0u),
+        enc_sub_sp(16u) | (1u << 22u), enc_str_x_sp(1u, 8u), enc_mov_x(0u, 2u),
+        enc_bl(32), enc_ldr_x_sp(0u, offset), enc_add_sp(16u) | (1u << 22u),
+        enc_ldp_x_off(29u, 30u, 31u, 0u), enc_add_sp(16u), enc_ret()};
+    IrV2Result r{};
+    CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "uint8_t stack_frame[65552];"));
+    CHECK(std::strstr(r.text, offset == 8u ? "stack_frame, 16}" : "stack_frame, 48}"));
+    CHECK(!std::strstr(r.text, "stack_frame, 65536}"));
+  }
+}
+
 // #10016 / 4929567996, 4929568008. A BL with a padded argument
 // at SP+8 can still read [X20+8] and store the result through X8.
 static void test_stack_entry_context() {
@@ -8228,6 +8246,7 @@ int main() {
   test_x8_gp_register_bits();
   test_x8_active_fp_input();
   test_x8_restored_argument_and_symbol();
+  test_sparse_stack_window();
   test_stack_entry_context();
   test_reused_stack_arguments();
   test_stack_bridge_and_direct_call();

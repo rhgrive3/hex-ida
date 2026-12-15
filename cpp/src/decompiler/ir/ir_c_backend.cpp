@@ -626,7 +626,7 @@ struct LoweringCtx {
   uint32_t* neon_helper_mask = nullptr;
   uint32_t entry_sp_id = kNoVal;
   uint64_t frame_size = 0u;
-  bool private_call_frame = false;
+  uint32_t private_stack_bytes = 0u;
   // Callee-saved registers whose entry value is read as data (not only
   // spilled). Indexed by SSA slot; they become `in_x<N>` inputs.
   uint8_t* callee_in_used = nullptr;
@@ -1735,7 +1735,7 @@ struct LoweringCtx {
     // producer uses the same bank and can also prepare a nonlocal X8.
     const bool capture = site && site->capture_call_outputs && !display_abi_gaps;
     const bool bridge = site && (capture || site->vector_bank_inout || (value_uses && value_uses[idx]));
-    const bool transfer_stack = capture && stack_unknown && private_call_frame &&
+    const bool transfer_stack = capture && stack_unknown && private_stack_bytes &&
         site->outgoing_frame_bytes == frame_size && frame_size >= 32u && !(frame_size % 16u);
     if ((result_unknown || capture) && !display_abi_gaps && (!stack_unknown || transfer_stack) && !simd_unknown &&
         (capture || site->indirect_result_offset < 0) && frame_size &&
@@ -1814,7 +1814,7 @@ struct LoweringCtx {
           bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n, false, bind_x8, bridge);
           if (bound->call_sig) {
             if (transfer_stack) {
-              bound->outgoing_stack_bytes = site->outgoing_frame_bytes - 16u;
+              bound->outgoing_stack_bytes = private_stack_bytes;
               if (site->forwards_entry_x8) bound->flags |= kCExprFlagEntryX8;
             }
             forward_entry_vectors |= forward;
@@ -5365,6 +5365,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // A reaching store that an unknown callee may read is not a proven spill.
   bool unresolved_saved_stack = false;
   bool private_call_frame = false;
+  uint32_t private_stack_bytes = 0u;
   if (input.call_abi && input.call_abi->sites) {
     for (uint32_t c = 0u; c < input.call_abi->count; ++c) {
       const auto& site = input.call_abi->sites[c];
@@ -5937,6 +5938,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // incoming stack arguments are read).
     if (!promote_sp) {
       int64_t min_off = 0;
+      // PR #10016 / 4929568017, test_sparse_stack_window. Retain the
+      // union of all stores AND reads below the frame record, including
+      // bounded library accesses. An opaque callee may write bytes not
+      // initialized by this caller. SP escapes already disable copying.
+      int64_t end_off = bounded_frame_access ? bounded_hi : INT64_MIN;
       bool reads_incoming = false;
       for (uint32_t i = 0u; i < inst_count; ++i) {
         const IrInst& ins = input.insts[i];
@@ -5952,11 +5958,19 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                                       ? ins.mem_bytes
                                       : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
             if (bytes == 0u || sp_off[a] > -static_cast<int64_t>(bytes)) reads_incoming = true;
+            else if (sp_off[a] < -16 && sp_off[a] + bytes > end_off) end_off = sp_off[a] + bytes;
           }
         }
       }
       if (!reads_incoming && min_off < 0 && min_off >= -(1LL << 20)) {
         frame_size = static_cast<uint64_t>((-min_off + 15) & ~static_cast<int64_t>(15));
+        if (private_call_frame && frame_size >= 32u) {
+          // Offsets are relative to entry SP. Keep any holes before
+          // the last access and round the copy up to the ABI alignment.
+          private_stack_bytes = static_cast<uint32_t>(frame_size) - 16u;
+          if (end_off > min_off && end_off < -16)
+            private_stack_bytes = (static_cast<uint32_t>(static_cast<int64_t>(frame_size) + end_off) + 15u) & ~15u;
+        }
       }
       // Equal-offset SP PHIs lower directly to stack_frame/in_sp expressions
       // rather than declaring an uninitialized PHI local.
@@ -7413,7 +7427,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.neon_helper_mask = &neon_helper_mask;
   lctx.entry_sp_id = entry_sp_id;
   lctx.frame_size = frame_size;
-  lctx.private_call_frame = private_call_frame;
+  lctx.private_stack_bytes = private_stack_bytes;
   uint8_t* callee_in_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
   CType* callee_in_types = hex::arena_alloc_zeroed<CType>(scratch_arena, kSlotV0 + 32u);
   uint8_t* callee_saved_local_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
@@ -7430,7 +7444,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // PR #10016 / PRRT_kwDOTzQT387DPDPT, cubic_p1_spill_preserved.
     // A saved X19 at SP+8 is not a ninth incoming C argument. Copying
     // in_x19 would substitute unrelated caller stack bytes for X19.
-    lctx.private_call_frame = false;
+    lctx.private_stack_bytes = 0u;
     if (reg_slot_is_vec(ins.slot)) continue;
     const CType raw_ct = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
     if (!raw_ct.is_known()) continue;
