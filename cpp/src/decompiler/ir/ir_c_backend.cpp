@@ -9512,17 +9512,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     for (uint32_t r = 19u; r <= 28u; ++r)
       if (callee_in_used[kSlotX0 + r]) func_ast.arm64_stack_saved_gp |= 1u << r;
   }
-  if (input.hfa_count && input.hfa_count < 4u) {
+  if (input.hfa_count) {
     // #10016 / 4933638775, test_display_local_hfa_candidates.
     // BL self after changing D10 would re-enter the stub and overwrite
     // the snapshot argument with physical D10. Enforce the SSA leaf
     // restriction here too, including direct users of the C backend.
-    if (self_call_count || recursive_entry) ++res.unhandled_op_count;
-    func_ast.arm64_hfa_prefix = input.hfa_count;
     for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
       if (!callee_in_used[sl]) continue;
       if (sl < kSlotV0 + 8u || sl > kSlotV0 + 15u) ++res.unhandled_op_count;
       else func_ast.arm64_hfa_saved_fp |= 1u << (sl - kSlotV0 - 8u);
+    }
+    // #10016 / 4934370197. A full HFA has no suffix to restore,
+    // but the private body still needs its saved FP inputs.
+    if (input.hfa_count < 4u || func_ast.arm64_hfa_saved_fp) {
+      if (self_call_count || recursive_entry) ++res.unhandled_op_count;
+      func_ast.arm64_hfa_prefix = input.hfa_count;
     }
   }
   func_ast.arm64_q_helpers = q_helpers;

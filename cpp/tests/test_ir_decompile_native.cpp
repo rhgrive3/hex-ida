@@ -3673,6 +3673,9 @@ static void test_display_local_hfa_candidates() {
   // #10016 / 4924831868. D2 can both feed D0 and be a result.
   const uint32_t shared[] = {0x1e6e1002u, 0x1e622840u, 0x1e601001u, enc_ret()};
   const uint32_t calc[] = {0x1e600960u, 0x1e6a1800u, 0x1e6029a1u, enc_ret()};
+  // #10016 / 4934370197. D0:D3 are all results, but the arithmetic
+  // still reads the incoming D10, D11 and D13.
+  const uint32_t calc4[] = {calc[0], calc[1], calc[2], 0x1e6e1002u, 0x1e601003u, enc_ret()};
   // #10016 / 4933634791. Store the incoming Q0, then return D0:D1.
   const uint32_t vector[] = {0x3d800000u, pair[0], pair[1], enc_ret()};
   const uint32_t vector_calc[] = {0x3d800000u, calc[0], calc[1], calc[2], enc_ret()};
@@ -3719,6 +3722,7 @@ static void test_display_local_hfa_candidates() {
                     Case{vector_calc, 5u, "in_v13 + ", "hex_ret_f64x2_t"},
                     Case{shared, 4u, "__possible_hfa(", nullptr},
                     Case{calc, 4u, "in_v13 + ", "hex_ret_f64x2_t"},
+                    Case{calc4, 6u, "in_v13 + ", "hex_ret_f64x4_t"},
                     Case{quad, 3u, "__possible_hfa(v2, v3, v6, v7)", "hex_ret_f64x4_t"},
                     Case{triple, 4u, "__possible_hfa(", "hex_ret_f32x3_t"},
                     Case{gap, 3u, nullptr, nullptr},
@@ -3754,6 +3758,14 @@ static void test_display_local_hfa_candidates() {
     CHECK(res.validate.ok && !res.validate.ambiguous_return && res.loss_flags == 0u);
     CHECK(res.text && std::strstr(res.text, test.type) && !std::strstr(res.text, "__possible_"));
     CHECK(std::strstr(res.text, "return __hfa;"));
+    if (test.words == calc4) {
+      CHECK(std::strstr(res.text, "fmov d1, d10") && std::strstr(res.text, "fmov d2, d11"));
+      CHECK(std::strstr(res.text, "fmov d3, d13") && std::strstr(res.text, "v2 = in_v11 * fa1 / in_v10;"));
+      CHECK(!std::strstr(res.text, "ldr q2, [sp") && !std::strstr(res.text, "ldr q3, [sp"));
+      CHECK(std::strstr(res.text, "__hfa.f0 = v2;") && std::strstr(res.text, "__hfa.f1 = in_v13 + v2;"));
+      CHECK(std::strstr(res.text, "__hfa.f2 = 1.0;") && std::strstr(res.text, "__hfa.f3 = 2.0;"));
+      continue;
+    }
     if (test.words != quad) {
       CHECK(std::strstr(res.text, "str q3, [sp, #32]") && std::strstr(res.text, "ldr q3, [sp, #32]"));
       CHECK((std::strstr(res.text, "ldr q2, [sp, #16]") != nullptr) == (test.words != triple));

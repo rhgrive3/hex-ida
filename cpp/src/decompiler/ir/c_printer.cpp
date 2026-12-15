@@ -2112,7 +2112,7 @@ class CPrinter {
     const uint32_t prefix = func.arm64_hfa_prefix;
     const uint32_t saved = func.arm64_hfa_saved_fp;
     const uint32_t extra = __builtin_popcount(saved);
-    if ((prefix != 2u && prefix != 3u) || extra > func.param_count ||
+    if (prefix < 2u || prefix > 4u || extra > func.param_count ||
         (func.param_count && !func.params)) {
       declaration_conflict_ = true;
       return;
@@ -2146,7 +2146,7 @@ class CPrinter {
         ".cfi_offset x29, -48\n.cfi_offset x30, -40\nmov x29, sp\n"
 )hfa");
     if (prefix == 2u) emit_c("        \"str q2, [sp, #16]\\n\"\n");
-    emit_c("        \"str q3, [sp, #32]\\n\"\n");
+    if (prefix < 4u) emit_c("        \"str q3, [sp, #32]\\n\"\n");
     for (uint32_t r = 0u; r < 8u; ++r) {
       if (!(saved & (1u << r))) continue;
       emit_c("        \"fmov d");
@@ -2159,8 +2159,8 @@ class CPrinter {
     emit_sv(name);
     emit_c(") \"\\n\"\n");
     if (prefix == 2u) emit_c("        \"ldr q2, [sp, #16]\\n\"\n");
-    emit_c(R"hfa(        "ldr q3, [sp, #32]\n"
-        "ldp x29, x30, [sp], #48\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+    if (prefix < 4u) emit_c("        \"ldr q3, [sp, #32]\\n\"\n");
+    emit_c(R"hfa(        "ldp x29, x30, [sp], #48\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
         "ret\n.cfi_endproc\n");
 )hfa");
   }
