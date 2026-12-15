@@ -2546,6 +2546,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       SsaCallSite* site;
       uint32_t parent;
       bool untracked, entry, updated;
+      bool uses_x0 = false;
     };
     auto* flow = out_arena.alloc<Flow>(result_count);
     auto* order = out_arena.alloc<uint32_t>(result_count);
@@ -2754,12 +2755,43 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       begin = end;
     }
+    // #10016, test_x8_status_after_call. The BL at 1127 writes
+    // [X8+8] and supplies one X0 arm of the return PHI. That live
+    // status needs the same bridge as an aliasing buffer. Memory
+    // tokens and OP_CALL_CLOBBER refer to the call, not its X0.
+    // Finish the scan before capture_predecessors reuses scratch.ms.
+    if (result_count && scratch.ms.stamp && scratch.ms.cap >= fn.num_insts) {
+      const auto used = scratch.ms.next_stamp();
+      auto mark = [&](uint32_t id) {
+        if (id < fn.num_insts && fn.insts[id].op == OP_CALL) scratch.ms.stamp[id] = used;
+      };
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+        const auto& v = fn.insts[i];
+        if (v.dead || v.op == OP_CALL_CLOBBER || v.reg_class == REG_CLASS_MEM) continue;
+        if (v.op == OP_PHI) {
+          if (v.reg_class == REG_CLASS_GP && fn.phi_args && v.phi_off <= fn.num_phi_args &&
+              v.phi_cnt <= fn.num_phi_args - v.phi_off)
+            for (uint32_t j = 0u; j < v.phi_cnt; ++j) mark(fn.phi_args[v.phi_off + j].val);
+        } else {
+          mark(v.src0);
+          mark(v.src1);
+          mark(v.src2);
+          if (fn.call_args && v.call_arg_off <= fn.num_call_args &&
+              v.call_arg_cnt <= fn.num_call_args - v.call_arg_off)
+            for (uint32_t j = 0u; j < v.call_arg_cnt; ++j) mark(fn.call_args[v.call_arg_off + j]);
+        }
+      }
+      for (uint32_t b = 0u; fn.terms && b < fn.num_blocks; ++b)
+        if (!fn.cfg.reachable_mask || fn.cfg.reachable_mask[b]) mark(fn.terms[b].val);
+      for (uint32_t j = 0u; j < result_count; ++j)
+        flow[j].uses_x0 = scratch.ms.stamp[flow[j].site->call_inst_id] == used;
+    }
     // Set all target signatures first. Capturing an upstream X8
     // producer must not depend on the two symbols' address order.
     for (uint32_t j = 0u; j < result_count; ++j) {
       const auto& bank = flow[root(j)];
       const auto& site = *flow[j].site;
-      if (!bank.entry && bank.untracked && site.vector_bank_inout &&
+      if (!bank.entry && bank.untracked && (site.vector_bank_inout || flow[j].uses_x0) &&
           !site.pass_entry_vectors && !site.unprototyped_stack_args_unknown)
         capture_predecessors(site);
     }

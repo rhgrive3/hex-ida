@@ -8372,6 +8372,46 @@ static void test_bridge_pointer_result() {
   }
 }
 
+// #10016, corpus 1127. X0 reaches an ADD or one arm of a return
+// PHI. The non-aliasing X8 result alone cannot describe both outputs.
+static void test_x8_status_after_call() {
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        mode == 1u ? 0xf9400008u : enc_mov_x(0u, 1u),
+        mode == 1u ? enc_blr(8u) : mode == 2u ? enc_blr(9u) : enc_bl(48),
+        mode == 4u ? 0x1e604020u : 0xd2800041u, enc_add_x_sp(8u, 0u), enc_bl(32),
+        enc_ldr_x_sp(mode == 3u ? 0u : 1u, 24u), mode == 3u ? 0xd503201fu : 0x8b010000u,
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode == 2u || mode == 4u) { // Unproven BLR or overwritten vector input.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    if (mode == 3u) {
+      CHECK(std::strstr(r.text, "sub_10009C(stack_frame, v4, 2);"));
+      CHECK(!std::strstr(r.text, "hex_call_x8_gp"));
+      continue;
+    }
+    const auto* producer = std::strstr(r.text, " = hex_call_x8_gp8(");
+    CHECK(producer);
+    const auto* consumer = std::strstr(producer, " = hex_call_x8_gp2(");
+    CHECK(consumer && std::strstr(consumer, "sub_10009C, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}"));
+    CHECK(std::strstr(consumer, mode == 1u ? "return v6 + v8;" : "return v5 + v7;"));
+  }
+  const uint32_t joined[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u), enc_mov_x(0u, 1u), enc_bl(48),
+      0xd2800041u, enc_add_x_sp(8u, 0u), enc_bl(32), enc_ldr_x_sp(1u, 24u),
+      0xb4000041u, enc_bl(64), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(joined, r) == HEX_OK && r.validate.ok);
+  CHECK(std::strstr(r.text, "v6 = hex_call_x8_gp2("));
+  CHECK(std::strstr(r.text, "v1 = v6;"));
+  CHECK(std::strstr(r.text, "sub_100128(v6, v8)"));
+}
+
 // #10016, corpus 1324. A constructor with an interior argument
 // can observe X1/Q0 returned by the previous untyped direct call.
 static void test_x8_capture_direct_predecessor() {
@@ -8879,6 +8919,7 @@ int main() {
   test_stack_gp_results();
   test_x8_capture_join();
   test_x8_capture_direct_predecessor();
+  test_x8_status_after_call();
   test_x8_capture_loaded_target();
   test_x8_repeated_target_vectors();
   test_checked_frame_guard();
