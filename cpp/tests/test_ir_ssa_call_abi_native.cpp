@@ -8886,6 +8886,29 @@ sub_10009C:
 )asm", local_write, first_symbol);
 }
 
+// #10016, corpus 1038. A conditional store precedes a common
+// prologue. Only the returning block allocates the outgoing frame.
+static void test_terminal_frame_after_branch() {
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    const uint32_t words[] = {
+        mode == 1u ? enc_add_x_sp(9u, 0u) : 0xd503201fu,
+        enc_cbz(2u, 2), enc_str_x_rn(mode == 1u ? 9u : 31u, 3u),
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_stp_x_off(0u, 1u, 31u, 0u), enc_add_x_sp(0u, 0u), enc_bl(64),
+        mode == 2u ? enc_str_x_rn(0u, 3u) : 0xd503201fu,
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode) {  // Earlier SP exposure or a store after returning from BL.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_call_frame_gp8("));
+    CHECK(std::strstr(r.text, "stack_frame, 32, 1}"));
+  }
+}
+
 // #10016, corpus 499. X0 aliases SP+8. The returned word is the
 // callee's write, not the old argument or the callee's X0.
 static void test_frame_result_reload() {
@@ -9789,6 +9812,7 @@ int main() {
   test_frame_gp_alias();
   test_frame_gp_alias_execution();
   test_frame_result_reload();
+  test_terminal_frame_after_branch();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();

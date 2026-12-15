@@ -5773,7 +5773,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool stack_arg_candidates = false;
   uint32_t indirect_targets = 0u;
   uint32_t mirrored_gp = 0u;
-  uint32_t last_entry_transfer = 0u;
+  uint32_t last_frame_transfer = 0u;
   bool entry_transfers_only = true;
   uint32_t private_stack_bytes = 0u;
   if (input.call_abi && input.call_abi->sites) {
@@ -5796,8 +5796,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
         if (site.call_inst_id >= inst_count || input.insts[site.call_inst_id].block != input.entry_block)
           entry_transfers_only = false;
-        else if (site.call_inst_id > last_entry_transfer)
-          last_entry_transfer = site.call_inst_id;
+        else if (site.call_inst_id > last_frame_transfer)
+          last_frame_transfer = site.call_inst_id;
       }
     }
   }
@@ -6093,11 +6093,34 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // 4) Compute bounded_frame_exposure and sp_exposed FIRST (without setting requires_frame yet).
     // #10016, test_indirect_stack_window. An address first passed
     // to a later constructor cannot alias a prior BLR's private copy.
-    // Only the initial straight-line prefix has no incoming exposures.
+    // The initial straight-line prefix has no incoming exposures.
+    // #10016, test_terminal_frame_after_branch (1038). A conditional
+    // global store can precede a common prologue. A returning block
+    // cannot repeat. No other block may compute, use or publish SP.
+    uint32_t frame_block = input.entry_block;
     bool private_prefix = private_call_frame && entry_transfers_only;
+    if (frame_gp_mask && !entry_transfers_only && transfer_block < input.block_count &&
+        input.call_abi->count == 1u && input.block_terms[transfer_block].op == TERM_RET &&
+        input.block_terms[transfer_block].val == input.call_abi->sites[0].call_inst_id) {
+      frame_block = transfer_block;
+      last_frame_transfer = input.call_abi->sites[0].call_inst_id;
+      private_prefix = true;
+      for (uint32_t i = 0u; i < inst_count; ++i) {
+        const auto& v = input.insts[i];
+        if (v.dead || v.block == frame_block || v.op == OP_PARAM) continue;
+        if (sp_table.is_derived(i) || is_sp_val(v.src0) || is_sp_val(v.src1) || is_sp_val(v.src2)) {
+          private_prefix = false;
+          break;
+        }
+      }
+    }
     for (uint32_t b = 0u; private_prefix && b < input.block_count; ++b) {
       const auto& t = input.block_terms[b];
       const auto entry = static_cast<int32_t>(input.entry_block);
+      if (frame_block != input.entry_block && b != frame_block &&
+          (is_sp_val(t.val) || (t.op == TERM_COND_FLAG && block_cmps[b].op != CMP_NONE &&
+           !block_cmps[b].is_const && (is_sp_val(block_cmps[b].lhs) || is_sp_val(block_cmps[b].rhs)))))
+        private_prefix = false;
       if (t.op == TERM_SWITCH || (t.op == TERM_BR && t.succ_true == entry) ||
           ((t.op == TERM_COND_FLAG || t.op == TERM_COND_ZERO || t.op == TERM_COND_BIT) &&
            (t.succ_true == entry || t.succ_false == entry))) private_prefix = false;
@@ -6109,23 +6132,23 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (frame_gp_mask) {
       // Comparing a returned pointer to the local array after BL
       // would compare two different copies of the same object.
-      if (!private_prefix || input.call_abi->count != 1u || input.entry_block >= input.block_count ||
-          input.block_terms[input.entry_block].op != TERM_RET) {
+      if (!private_prefix || input.call_abi->count != 1u || frame_block >= input.block_count ||
+          input.block_terms[frame_block].op != TERM_RET) {
         private_call_frame = false;
       } else {
         // #10016, test_frame_result_reload (499). BL receives X0=SP+8,
         // writes [X0] and returns an unrelated X0. The helper copies
         // the entire frame back before LDR X0,[SP,#8]. Admit only the
         // returned word itself, inside the copied area below saved FP/LR.
-        const auto result = input.block_terms[input.entry_block].val;
+        const auto result = input.block_terms[frame_block].val;
         auto returned_slot = [&]() {
-          if (result >= inst_count || result <= last_entry_transfer) return false;
+          if (result >= inst_count || result <= last_frame_transfer) return false;
           const auto& load = input.insts[result];
           const auto& site = input.call_abi->sites[0];
           const auto addr = load.src0;
           const auto bytes = site.outgoing_frame_bytes;
           if (load.dead || load.block != input.entry_block || load.op != OP_MEM_LOAD ||
-              load.mem_token != last_entry_transfer || load.mem_flags != 0u ||
+              load.mem_token != last_frame_transfer || load.mem_flags != 0u ||
               load.reg_class != REG_CLASS_GP || load.width != 64u || load.mem_bytes != 8u ||
               addr >= inst_count || !has_sp_off[addr] || sp_off[addr] % 8 ||
               sp_off[addr] < -static_cast<int64_t>(bytes) || sp_off[addr] > -24) return false;
@@ -6141,7 +6164,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           // preceding full-word stores, excluding the proven FP/LR pair.
           if (!alias || bytes < 32u || bytes % 16u || (bytes - 16u) / 8u > 64u) return false;
           uint64_t written = 0u;
-          for (uint32_t i = 0u; i < last_entry_transfer; ++i) {
+          for (uint32_t i = 0u; i < last_frame_transfer; ++i) {
             const auto& v = input.insts[i];
             if (v.dead || v.block != input.entry_block || v.op != OP_MEM_STORE ||
                 v.mem_bytes != 8u || v.src0 >= inst_count || !has_sp_off[v.src0]) continue;
@@ -6151,7 +6174,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           }
           return static_cast<uint32_t>(__builtin_popcountll(written)) == (bytes - 16u) / 8u;
         };
-        if (result != last_entry_transfer) {
+        if (result != last_frame_transfer) {
           if (returned_slot()) frame_result_load = result;
           else private_call_frame = false;
         }
@@ -6160,23 +6183,23 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     bool sp_exposed = false;
     for (uint32_t i = 0u; i < inst_count; ++i) {
       const IrInst& ins = input.insts[i];
-      if (sp_exposed && (!private_prefix || (!frame_gp_mask && i > last_entry_transfer))) break;
-      if (sp_exposed && ins.block != input.entry_block) continue;
+      if (sp_exposed && (!private_prefix || (!frame_gp_mask && i > last_frame_transfer))) break;
+      if (sp_exposed && ins.block != frame_block) continue;
       if (ins.dead != 0u || ins.op == OP_NOP || ins.op == OP_PARAM) continue;
       if (ins.op == OP_COPY) continue;
       if ((ins.op == OP_ADD || ins.op == OP_SUB) && has_sp_off[i] != 0u) continue;
       if (ins.op == OP_PHI && ins.reg_class == REG_CLASS_SP && has_sp_off[i] != 0u) continue;
       if (record_bounded_frame_call(i)) continue;
-      if (frame_gp_mask && i == last_entry_transfer) {
+      if (frame_gp_mask && i == last_frame_transfer) {
         sp_exposed = true;
         continue;
       }
-      if (frame_gp_mask && i > last_entry_transfer && i != frame_result_load &&
+      if (frame_gp_mask && i > last_frame_transfer && i != frame_result_load &&
           (ins.op == OP_MEM_STORE || ins.op == OP_MEM_LOAD || ins.op == OP_LOAD || ir_op_is_atomic(ins.op)))
         private_call_frame = false;
       auto expose = [&] {
         sp_exposed = true;
-        if (ins.block == input.entry_block && i <= last_entry_transfer) private_prefix = false;
+        if (ins.block == frame_block && i <= last_frame_transfer) private_prefix = false;
       };
       if (ins.op == OP_LOAD || ins.op == OP_MEM_LOAD || ins.op == OP_ATOMIC_LOAD ||
           ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE) {
