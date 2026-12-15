@@ -3697,10 +3697,16 @@ static void test_display_local_hfa_candidates() {
     in.base_addr = kBase;
     in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result res{};
-    if (test.words == incoming) {
+    if (test.words == incoming || test.words == recursive) {
       in.output_intent = IrV2OutputIntent::Display;
       CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
-      CHECK(res.text && std::strstr(res.text, "in_sp") && std::strstr(res.text, "__possible_hfa("));
+      if (test.words == incoming) {
+        CHECK(res.text && std::strstr(res.text, "in_sp") && std::strstr(res.text, "__possible_hfa("));
+      } else {
+        CHECK(res.text && std::strstr(res.text, "(a1, __unknown_fp)") && !std::strstr(res.text, "(a1, ?)"));
+        CHECK(res.validate.unknown_arg_count == 1u && res.validate.annotated_arg_count == 1u);
+        CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      }
       out.reset();
       scratch.reset();
       in.output_intent = IrV2OutputIntent::Recompile;

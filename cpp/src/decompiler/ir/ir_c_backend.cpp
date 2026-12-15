@@ -1724,6 +1724,13 @@ struct LoweringCtx {
                               args, 2u, CType::u(64u), pc, blk);
   }
 
+  hex::StringView unknown_fp_label(uint8_t width) const {
+    if (!unknown_fp_arg_bits) unknown_fp_arg_bits = width;
+    const bool other = unknown_fp_arg_bits != width;
+    mixed_fp_arg_holes |= other;
+    return other ? hex::StringView("__unknown_fp_alt") : hex::StringView("__unknown_fp");
+  }
+
   CExpr* build_call_expr(uint32_t idx, uint32_t depth) const {
     const SsaCallSite* site = find_call_site(call_abi, idx);
     const bool stack_unknown = site && (site->unprototyped_stack_args_unknown || site->outgoing_frame_bytes);
@@ -2262,10 +2269,7 @@ struct LoweringCtx {
                 unknown_gp_arg = true;
                 label = hex::StringView("__unknown_gp");
               } else {
-                if (!unknown_fp_arg_bits) unknown_fp_arg_bits = later_fp_width;
-                const bool other = unknown_fp_arg_bits != later_fp_width;
-                mixed_fp_arg_holes |= other;
-                label = other ? hex::StringView("__unknown_fp_alt") : hex::StringView("__unknown_fp");
+                label = unknown_fp_label(later_fp_width);
               }
             }
             arg_buf[argc++] = builder->make_var(label, hole_type, ins.pc, ins.block);
@@ -9010,6 +9014,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               lctx.unknown_gp_arg = true;
               ++res.annotated_arg_count;
               new_args[w++] = builder.make_var("__unknown_gp", CType::u(64u), pc, blk);
+            } else if (config.display_abi_gaps && sl >= kSlotV0 + 8u && sl <= kSlotV0 + 15u) {
+              // #10016 / 4934517615, test_display_local_hfa_candidates.
+              // BL self after changing D10 cannot reuse the entry D10.
+              ++res.annotated_arg_count;
+              new_args[w++] = builder.make_var(lctx.unknown_fp_label(64u), CType::f(64u), pc, blk);
             } else {
               new_args[w++] = builder.make_var(hex::StringView("?", 1u), CType::unknown(), pc, blk);
             }
