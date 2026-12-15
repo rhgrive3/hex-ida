@@ -7228,10 +7228,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           if (scalar_vec_phi_bitcopy_ok && is_narrow_neon_val(arm)) continue;
           // #10016 / 4935504283, test_call_q_phi. Both arms can
           // come from calls, in which case neither sets vec128_wide.
-          // Only full_q_edge can prove the exact return piece later.
-          if (full_q_phi && arm < inst_count && (vec128_wide[arm] ||
-              (input.insts[arm].op == OP_CALL_CLOBBER && input.insts[arm].subop == CLOBBER_FULL &&
-               input.insts[arm].reg_class == REG_CLASS_VEC && input.insts[arm].width == 128u))) {
+          // Only STR Q needs a full-width proof for call-only arms.
+          // Scalar reads in 4408/4481/4590 use their existing checks.
+          // full_q_edge must still bind every piece to its producer.
+          const bool stored_call_piece = vec128_store_uses[i] && arm < inst_count &&
+              input.insts[arm].op == OP_CALL_CLOBBER && input.insts[arm].subop == CLOBBER_FULL &&
+              input.insts[arm].reg_class == REG_CLASS_VEC && input.insts[arm].width == 128u;
+          if (full_q_phi && arm < inst_count && (vec128_wide[arm] || stored_call_piece)) {
             if (!call_q_phi) {
               call_q_phi = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count);
               if (!call_q_phi) {
