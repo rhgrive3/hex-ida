@@ -900,3 +900,68 @@ test('pinpoint rejects the cold queue immediately and the hot queue after three 
   }
   client.dispose();
 });
+
+test('pinpoint sheet cancellation during worker creation never posts the removed tab', async () => {
+  const controller = new AbortController();
+  const sent = [];
+  let worker;
+  class TabWorker {
+    constructor() { worker = this; controller.abort('tab-closed'); }
+    postMessage(message) { sent.push(message); }
+    terminate() {}
+  }
+  const client = createPinpointWorkerClient({ WorkerCtor: TabWorker, idleTimeoutMs: 0 });
+  try {
+    const closed = client.run({ rows: [], signal: controller.signal, options: { title: 'old' } });
+    const restored = client.run({ rows: [], options: { title: 'restored' } });
+    const delivered = Promise.allSettled([closed, restored]);
+    worker.onmessage({ data: { type: 'pinpoint-ready' } });
+    assert.deepEqual(sent.map(m => m.options.title), ['restored']);
+    worker.onmessage({ data: { id: sent[0].id, ok: true, result: 'visible' } });
+    const [removed, next] = await delivered;
+    assert.equal(removed.status, 'rejected');
+    assert.equal(removed.reason.name, 'AbortError');
+    assert.equal(removed.reason.reason, 'tab-closed');
+    assert.deepEqual(next, { status: 'fulfilled', value: 'visible' });
+  } finally {
+    client.dispose();
+  }
+});
+
+test('pinpoint sheet only counts consecutive transport faults, not a delivered tab error', async () => {
+  const workers = [];
+  const sent = [];
+  class TabWorker {
+    constructor() { workers.push(this); }
+    postMessage(message) { sent.push(message); }
+    terminate() {}
+    ready() { this.onmessage({ data: { type: 'pinpoint-ready' } }); }
+  }
+  const client = createPinpointWorkerClient({ WorkerCtor: TabWorker, idleTimeoutMs: 0 });
+  const open = title => client.run({ rows: [], options: { title } });
+  try {
+    const tabs = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+    const settled = Promise.allSettled(tabs.map(open));
+    workers[0].ready();
+    workers[0].onmessageerror();
+    workers[1].ready();
+    workers[1].onerror({ message: 'offline' });
+    workers[2].ready();
+    workers[2].onmessage({ data: { id: sent.at(-1).id, ok: false, error: 'tab unavailable' } });
+    workers[2].onerror({ message: 'offline' });
+    workers[3].ready();
+    workers[3].onmessageerror();
+    workers[4].ready();
+    workers[4].onmessage({ data: { id: sent[2].id, ok: true, result: 'stale' } });
+    workers[4].onmessageerror();
+    assert.equal(workers.length, 5);
+    assert.deepEqual(sent.map(m => m.options.title), tabs.slice(0, 6));
+    const status = (await settled).map(item => {
+      assert.equal(item.status, 'rejected');
+      return item.reason.pinpointWorkerFallback ? 'offline' : item.reason.message;
+    });
+    assert.deepEqual(status, ['offline', 'offline', 'tab unavailable', 'offline', 'offline', 'offline', 'offline']);
+  } finally {
+    client.dispose();
+  }
+});

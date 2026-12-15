@@ -17,8 +17,9 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 222,
+    "unresolved": 220,
     "static_intent_retained": 20,
+    "bounded_execution_retained_round52": 2,
     "bounded_execution_retained_round49": 1,
     "bounded_execution_retained_round48": 1,
     "contract_reconciled_round47": 1,
@@ -56,7 +57,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 36,
+    "reviewed_unresolved_round2": 35,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -77,6 +78,7 @@
     "bounded_execution_repaired_round47": 1,
     "contract_reconciled_round12": 2,
     "bounded_execution_retained_round44": 2,
+    "bounded_execution_repaired_round52": 1,
     "bounded_execution_retained_round51": 1,
     "bounded_execution_retained_round5": 4,
     "bounded_execution_retained_round36": 1,
@@ -123,9 +125,9 @@
       "selected": 35,
       "static": 15,
       "fixed": 3,
-      "retained": 21,
+      "retained": 22,
       "provisional": 0,
-      "reviewedOpen": 8,
+      "reviewedOpen": 7,
       "notSelectedOpen": 17
     },
     "6": {
@@ -153,19 +155,19 @@
       "selected": 62,
       "static": 22,
       "fixed": 21,
-      "retained": 46,
+      "retained": 47,
       "provisional": 0,
       "reviewedOpen": 16,
-      "notSelectedOpen": 69
+      "notSelectedOpen": 68
     },
     "9": {
       "total": 63,
       "selected": 25,
       "static": 6,
-      "fixed": 5,
+      "fixed": 6,
       "retained": 20,
       "provisional": 0,
-      "reviewedOpen": 8,
+      "reviewedOpen": 7,
       "notSelectedOpen": 24
     }
   },
@@ -460,7 +462,17 @@
       "blob": "140e28c3d874acacaa97818282fe14544b700910",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round52",
+      "round52Evidence": {
+        "scope": "A30: ordinary typed comparison text and valid label before a declaration",
+        "baseBlob": "2396a77240f62b0165ed5f5b5847ac597ebacd11",
+        "originalBlob": "5a5d6b0b27fa0eeee0ed557c2e194e2496ea7b9e",
+        "mainBlob": "788f23f1884065df5c64491fdcbb9f6ba6a8be78",
+        "testedBlob": "140e28c3d874acacaa97818282fe14544b700910",
+        "replay": "cpp/tests/test_c_emitter_native.cpp",
+        "replayBlob": "4d7b99c318d627d03ecbc1911df8355935d11aa0",
+        "matrix": "Original and current agree on 800/800. GCC and Clang C11 syntax-only also 800/800 versus 640 before the original. Two focused native tests passed."
+      }
     },
     {
       "batch": 7,
@@ -5648,7 +5660,7 @@
       "blob": "d71c6333f1cf03ba30da7936f7951dfb9c737edc",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round52",
       "round2Index": 146,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -5672,7 +5684,17 @@
       },
       "round3Id": "r146",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round52Evidence": {
+        "scope": "B272: explicit type labels and comment placement in already-rendered text",
+        "baseBlob": "db622c7d766ec2db03f2bb22ea1663a36a3a37cf",
+        "originalBlob": "735d4bc49b795083825ed33aff52704543c24973",
+        "mainBlob": "db622c7d766ec2db03f2bb22ea1663a36a3a37cf",
+        "testedBlob": "014c2aa1c75d1b6c3440a054ab7b011e45edcba7",
+        "replay": "tests/decompiler/wasm-user-overlay.test.mjs",
+        "replayBlob": "81e718b49de845e36f04168183bd15f3570cc272",
+        "matrix": "2,343/2,343 cases, preserving 1,683 existing positives and recovering 660 explicit aliases. Extra 24, 73, and 40 controls pass, with 20/20 test mutants detected and 56 focused tests passing. No added body scan without aliases; multiline declarator verification touches the same 35 characters through 4,096 comment rows."
+      }
     },
     {
       "batch": 5,
@@ -9362,10 +9384,20 @@
       "blob": "ef91876521755b64b506613862c2cb8e5d7a9e00",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round52",
       "round3Id": "n20",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round52Evidence": {
+        "scope": "C391: ordinary tab queuing, closing and response indicators against synthetic UI transport",
+        "baseBlob": "1338bb075df870ed2496e1fc20bb75665abf1609",
+        "originalBlob": "731ae54bdf164a420dadb65617ce42e29701b88c",
+        "mainBlob": "d9246870d979eddba9e20d0ec5260a9826319121",
+        "testedBlob": "467c65406f741f6ba9b4f44377eddc9583d4ca56",
+        "replay": "tests/ir-exact-constant-memo-and-pinpoint-budget.test.mjs",
+        "replayBlob": "f60212c848327356f3023174ed3dd6edc64152c6",
+        "matrix": "All 220 synthetic UI conditions agree with the original and main. 13 selected tests pass; no change to limits, worker implementation or analysis."
+      }
     },
     {
       "batch": 9,
@@ -11287,5 +11319,14 @@
     "remaining": 258,
     "provisional": 0,
     "execution": "A82/A83 conventional name metadata with cross-implementation confirmation; B273 newest-only comparison view and consumer ownership. Partial rows remain open."
+  },
+  "round52": {
+    "head": "7e6158cd3c13469aca3a1326e0312737f011ebc1",
+    "previousLedger": "76a8e66a6f74ffe9da58c034f6f3d6d1eafb3db6",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 255,
+    "provisional": 0,
+    "execution": "A30 comparison and label formatting; B272 explicit rendered cast labels with ordinary declarations and comments; C391 synthetic UI tab queuing, closing and response indicators. Other rows unchanged."
   }
 }

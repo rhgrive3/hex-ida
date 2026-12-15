@@ -647,3 +647,107 @@ test('#9993 B269: keep capture lists and partial capture text out of the selecto
     checkSelectorLabel(expr);
   }
 });
+
+// #9993 B272: only the supplied display text and its one-based line labels.
+test('#9993 B272: note placement follows the displayed signature, or absolute rows without one', () => {
+  for (const n of [0, 1, 3]) {
+    const title = Array.from({ length: n }, (_, i) => '// title ' + i);
+    for (const anchor of [null, n + 1, 1, ...(n ? [19] : [])]) {
+      const raw = [...title, 'int show(void)', '{', '    red;', '    green;', '    blue;', '}'];
+      const at = anchor ?? n + 1;
+      const sourceMap = [
+        ...(anchor == null ? [] : [{ kind: 'sig', outputStartLine: anchor }]),
+        { kind: 'stmt', outputStartLine: at + 2, outputEndLine: at + 3, source: { addresses: [41, '41'] } },
+        { kind: 'stmt', outputStartLine: at + 3, source: { addresses: [42] } },
+      ];
+      const input = { pseudocode: raw.join('\n'), sourceMap };
+      const before = structuredClone(input);
+      const out = applyWasmUserOverlay(input, { notes: { comments: new Map([[41n, '赤'], [42n, 'green']]) } });
+      raw[n + 2] += ' // 赤';
+      raw[n + 3] += ' // green';
+      assert.equal(out.pseudocode, raw.join('\n'), 'title=' + n + ', anchor=' + anchor);
+      assert.deepEqual(out.sourceMap, before.sourceMap);
+      assert.deepEqual(input, before);
+    }
+  }
+});
+
+test('#9993 B272: cast labels and control headings do not turn into array suffixes', () => {
+  const wrap = value => 'int show(void)\n{\n    ' + value + ';\n}';
+  for (const prefix of ['(Widget *)', 'return (id)', 'case (long long) ', 'else (unsigned int)',
+    'if (visible(")")) ', 'for (;;) ', 'while (ready()) ', 'switch (item) ']) {
+    const input = { pseudocode: wrap(prefix + '[box count]') };
+    assert.equal(applyWasmUserOverlay(input, { objcSyntax: 'c' }).pseudocode,
+      wrap(prefix + 'objc_msgSend(box, "count")'), prefix);
+  }
+  for (const prefix of ['items()', 'a[i]', '(p + 1)', '(item)', 'return (choice)', 'else (value)', 'case (key)']) {
+    const text = wrap(prefix + '[box count]');
+    assert.equal(applyWasmUserOverlay({ pseudocode: text }, { objcSyntax: 'c' }).pseudocode, text);
+  }
+});
+
+test('#9993 B272: explicit prelude aliases work in both nested arguments and receivers', () => {
+  for (const alias of ['typedef int FruitType;', 'typedef Widget *FruitType;', 'typedef id /* label */ FruitType;']) {
+    const heading = [alias, 'int show(void)', '{'];
+    const raw = [...heading, '    [box set:(FruitType)[box count]];',
+      '    [(FruitType)[box count] title];', '    return (FruitType)[box count];', '}'];
+    const expected = [...heading, '    objc_msgSend(box, "set:", (FruitType)objc_msgSend(box, "count")); // count',
+      '    objc_msgSend((FruitType)objc_msgSend(box, "count"), "title");',
+      '    return (FruitType)objc_msgSend(box, "count");', '}'];
+    const lines = raw.map((text, row) => ({ row, indent: text.startsWith('    ') ? 1 : 0,
+      text: text.trimStart(), kind: row === 1 ? 'sig' : 'other' }));
+    const input = { lines, sourceMap: [{ kind: 'sig', outputStartLine: 2 },
+      { kind: 'stmt', outputStartLine: 4, source: { addresses: [41] } }] };
+    const before = structuredClone(input);
+    const out = applyWasmUserOverlay(input, { objcSyntax: 'c', notes: { comments: new Map([[41n, 'count']]) } });
+    assert.equal(out.pseudocode, expected.join('\n'));
+    assert.deepEqual(out.lines, lines.map((l, i) => ({ ...l, text: expected[i].trimStart() })));
+    assert.deepEqual(input, before);
+    assert.equal(applyWasmUserOverlay({ pseudocode: raw.join('\n') }, {}).pseudocode, raw.join('\n'));
+  }
+});
+
+test('#9993 B272: hidden, conditional or shadowed aliases do not disambiguate a bare name', () => {
+  const alias = 'typedef int FruitType;';
+  for (const [pre, param = 'void', local = ''] of [
+    ['// ' + alias], ['/*\n' + alias + '\n*/'], ['#if 0\n' + alias + '\n#endif'], ['typedef int FruitTypeOther;'],
+    [alias, 'int FruitType'], [alias, 'int (*FruitType)()'], [alias, 'void', '    int FruitType[3];\n'],
+    [alias, 'void', '    int /* local */ FruitType;\n'],
+  ]) {
+    const raw = pre + '\nint show(' + param + ')\n{\n' + local + '    (FruitType)[box count];\n}';
+    assert.equal(applyWasmUserOverlay({ pseudocode: raw }, { objcSyntax: 'c' }).pseudocode, raw);
+  }
+});
+
+test('#9993 B272: only declarations, not member names or label mentions, shadow a type', () => {
+  const wrap = (lead, params, cast) => [
+    'typedef int FruitType;', 'int show(' + params + ')', '{', '    ' + lead, '    return (FruitType)' + cast + ';', '}',
+  ].join('\n');
+  for (const [lead, params = 'void', shadowed = false] of [
+    ['box.FruitType = 1;'], ['read(box.FruitType, label);'], ['page->/* label */FruitType;'],
+    ['goto /* label */ FruitType;'], ['FruitType:'], ['output = sizeof(FruitType);'],
+    ['/*\n    int FruitType;\n    */'], ['label("int FruitType;");'], ['FruitType item;'], ['item;', 'FruitType item'],
+    ['int /* split\n    */ FruitType;', 'void', true], ['int (*FruitType)[3];', 'void', true],
+    ['item;', 'int FruitType /* note */', true], ['int a, /* note */ FruitType;', 'void', true],
+  ]) {
+    const raw = wrap(lead, params, '[box count]');
+    const expected = shadowed ? raw : wrap(lead, params, 'objc_msgSend(box, "count")');
+    assert.equal(applyWasmUserOverlay({ pseudocode: raw }, { objcSyntax: 'c' }).pseudocode, expected, lead);
+  }
+});
+
+test('#9993 B272: a long comment keeps only the surrounding declaration visible', () => {
+  const visible = '    (FruitType)[box count];';
+  const rendered = '    (FruitType)objc_msgSend(box, "count");';
+  for (const [start, filler, end, after] of [
+    ['int /*', '    */ /*', '*/ FruitType;', visible],
+    ['int FruitType; /*', '    note', '*/', visible],
+    ['int /*', '    int FruitType;', '*/ item;', rendered],
+    ['/*', '    int FruitType;', '*/', rendered],
+  ]) {
+    const lines = ['typedef int FruitType;', 'int show(void)', '{', start, ...Array(512).fill(filler), end, visible, '}'];
+    const input = { pseudocode: lines.join('\n') };
+    lines[lines.length - 2] = after;
+    assert.equal(applyWasmUserOverlay(input, { objcSyntax: 'c' }).pseudocode, lines.join('\n'));
+  }
+});

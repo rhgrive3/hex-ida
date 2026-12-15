@@ -1076,15 +1076,58 @@ const KNOWN_CAST_TYPE_NAMES = new Set([
   'NSInteger', 'NSUInteger', 'CGFloat', 'CFIndex', 'CFTypeRef', 'OSStatus', 'va_list',
 ]);
 
-function isCastTypeInner(inner) {
+// Consult only explicit prelude typedefs. If there is none, the ordinary
+// body needs no extra per-line matching or declaration scans.
+function makeCastAliasTracker(sigIdx, varTypeMap) {
+  const castAliases = new Set();
+  const extraValues = new Map();
+  const pendingDecl = [];
+  function observe(i, line, initialScan, startInBlockComment) {
+    if (line.includes('#') && /^\s*#\s*(?:if|ifdef|ifndef|define|undef)\b/.test(initialScan.codeOnly)) return false;
+    if (i < sigIdx) {
+      const alias = /^\s*typedef\s+(\S.*?(?:\s|\*))([A-Za-z_$][A-Za-z0-9_$]*)\s*;\s*$/.exec(initialScan.codeOnly);
+      if (alias && CAST_TYPE_INNER_RE.test(alias[1].trim()) && !C_KEYWORDS.has(alias[2])) castAliases.add(alias[2]);
+      return true;
+    }
+    if (!castAliases.size) return false;
+    const isSigLine = i === sigIdx;
+    if (!isSigLine && !startInBlockComment && !line.includes('*')) return true;
+    if (initialScan.nextInBlockComment && !initialScan.codeOnly.trimEnd().endsWith(';')) {
+      // Don't concatenate or rescan a declaration for each comment line.
+      if (initialScan.codeOnly.trim()) pendingDecl.push(initialScan.codeOnly);
+    } else {
+      // Match declaration names, never bare uses (members, labels, goto).
+      // The normal type map deliberately skips declarations with comments.
+      const code = pendingDecl.length ? pendingDecl.join(' ') + initialScan.codeOnly : initialScan.codeOnly;
+      pendingDecl.length = 0;
+      if (!isSigLine && (startInBlockComment || line.includes('/*'))) {
+        rewriteLocalDeclarationLine(code, () => null, extraValues);
+      }
+      if (isSigLine || code.includes('*')) {
+        const parts = isSigLine ? splitTopLevelCommas(matchSignatureLine(code)?.[4] || '') : [code];
+        for (const part of parts) {
+          const name = isSigLine && parseParamEntry(part).name;
+          if (name) extraValues.set(name, true);
+          const ptr = /^([^(]+)\(\s*\*+\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*[\[(]/.exec(part);
+          if (ptr && CAST_TYPE_INNER_RE.test(ptr[1].trim())) extraValues.set(ptr[2], true);
+        }
+      }
+    }
+    return true;
+  }
+  const has = (name) => castAliases.has(name) && !varTypeMap.has(name) && !extraValues.has(name);
+  return { observe, has };
+}
+
+function isCastTypeInner(inner, declaredCast) {
   if (!CAST_TYPE_INNER_RE.test(inner)) return false;
   if (/^[A-Za-z_$][A-Za-z0-9_$:]*$/.test(inner)) {
-    return KNOWN_CAST_TYPE_NAMES.has(inner) || /(?:_t|Ref)$/.test(inner) || inner.includes('::');
+    return KNOWN_CAST_TYPE_NAMES.has(inner) || /(?:_t|Ref)$/.test(inner) || inner.includes('::') || declaredCast?.(inner);
   }
   return true;
 }
 
-function isSubscriptPrefix(str, bracketIdx, mask = null) {
+function isSubscriptPrefix(str, bracketIdx, mask = null, declaredCast = null) {
   let j = bracketIdx - 1;
   while (j >= 0 && (str[j] === ' ' || str[j] === '\t')) j -= 1;
   if (j < 0) return false;
@@ -1116,13 +1159,13 @@ function isSubscriptPrefix(str, bracketIdx, mask = null) {
         }
         if (word === 'return' || word === 'else' || word === 'case') {
           const inner = str.slice(openIdx + 1, j).trim();
-          return !isCastTypeInner(inner);
+          return !isCastTypeInner(inner, declaredCast);
         }
         return true;
       }
       if (before < 0 || (str[before] !== ')' && str[before] !== ']')) {
         const inner = str.slice(openIdx + 1, j).trim();
-        if (isCastTypeInner(inner)) return false;
+        if (isCastTypeInner(inner, declaredCast)) return false;
       }
     }
     return true;
@@ -1299,7 +1342,7 @@ function parseObjcSelectorAndArgs(msgPart) {
   return { selector, args };
 }
 
-function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false) {
+function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false, declaredCast = null) {
   if (depth >= MAX_OBJC_DEPTH || !line.includes('[')) return line;
   const { mask } = scanLineCodeState(line, initialInBlockComment);
   let out = '';
@@ -1307,7 +1350,7 @@ function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false) {
 
   for (let i = 0; i < line.length; i += 1) {
     if (line[i] !== '[' || mask[i] !== 1) continue;
-    if (isSubscriptPrefix(line, i, mask)) continue;
+    if (isSubscriptPrefix(line, i, mask, declaredCast)) continue;
     const closeIdx = findMatchingBracket(line, i);
     if (closeIdx === -1) continue;
     const afterBracket = line.slice(closeIdx + 1).trimStart();
@@ -1318,8 +1361,8 @@ function rewriteObjcToCInLine(line, depth = 0, initialInBlockComment = false) {
     const parsed = parseObjcSelectorAndArgs(split.rest);
     if (!parsed) continue;
 
-    const rwReceiver = rewriteObjcToCInLine(split.receiver, depth + 1, false);
-    const rwArgs = parsed.args.map((a) => rewriteObjcToCInLine(a, depth + 1, false));
+    const rwReceiver = rewriteObjcToCInLine(split.receiver, depth + 1, false, declaredCast);
+    const rwArgs = parsed.args.map((a) => rewriteObjcToCInLine(a, depth + 1, false, declaredCast));
     const callArgs = [rwReceiver, `"${parsed.selector}"`, ...rwArgs].join(', ');
     out += line.slice(last, i) + `objc_msgSend(${callArgs})`;
     last = closeIdx + 1;
@@ -1604,6 +1647,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     entryLineIdx = sigIdx + 1;
   }
 
+  let castTracker = wantObjcC && sigIdx > 0 ? makeCastAliasTracker(sigIdx, varTypeMap) : null;
   const emittedCommentAddrs = new Set();
   const emittedBeginnerKeys = new Set();
   let inBlockComment = false;
@@ -1612,6 +1656,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
     const startInBlockComment = inBlockComment;
     let line = rawLines[i];
     const initialScan = scanLineCodeState(line, startInBlockComment);
+    if (castTracker && !castTracker.observe(i, line, initialScan, startInBlockComment)) castTracker = null;
     const isSigLine = i === sigIdx;
 
     if (isSigLine) {
@@ -1655,7 +1700,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
         origNonBytePtrVars,
       );
       if (wantObjcC) {
-        line = rewriteObjcToCInLine(line, 0, startInBlockComment);
+        line = rewriteObjcToCInLine(line, 0, startInBlockComment, i > sigIdx ? castTracker?.has : null);
       }
     }
 
