@@ -3285,6 +3285,47 @@ static void test_display_local_fp_with_other_call_exit() {
   CHECK(decompile_arm64_ir_v2(out, scratch, in, &rec) == HEX_ERR_UNSUPPORTED);
 }
 
+static void test_display_local_fneg_with_other_call_exit() {
+  const uint32_t original[] = {
+      0xA9BF7BFDu, 0xD503201Fu, 0x52800002u, 0x340000A1u,
+      enc_bl(16), 0x1E602800u, 0xA8C17BFDu, enc_ret(),
+      0x1E6E1000u, 0x1E614000u, 0xA8C17BFDu, enc_ret(),
+  };
+  for (bool local : {true, false}) {
+    uint32_t words[sizeof(original) / sizeof(original[0])];
+    std::memcpy(words, original, sizeof(original));
+    if (!local) words[9] = 0x1E614020u; // fneg d0, d1: incoming register is not local evidence.
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.callee_name = resolve_tail_target;
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result disp{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &disp) == HEX_OK);
+    CHECK(disp.validate.ambiguous_return);
+    const char* body = std::strchr(disp.text, '{');
+    CHECK(body && std::strstr(body, "target("));
+    const char* marker = std::strstr(body, "__possible_fp_return(");
+    if (local) {
+      CHECK(marker && std::strstr(marker, "__possible_fp_return(-1.0)") == marker);
+      CHECK(!std::strstr(marker + 1, "__possible_fp_return("));
+    } else {
+      CHECK(!marker);
+    }
+
+    out.reset();
+    scratch.reset();
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result rec{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &rec) == HEX_ERR_UNSUPPORTED);
+  }
+}
+
 static void test_declared_return_multiword_int_func_vec_and_cgfloat() {
   const uint32_t fp_fn[] = {
       0x1E612800u,  // fadd d0, d0, d1
@@ -4038,6 +4079,7 @@ int main() {
   test_declared_return_multiword_int_func_vec_and_cgfloat();
   test_display_local_hfa_candidates();
   test_display_local_fp_with_other_call_exit();
+  test_display_local_fneg_with_other_call_exit();
   test_deferred_fp_width_local_hfa_regression();
   test_term_none_noreturn_vs_fallthrough_trap();
   test_objc_stack_unknown_bypasses_sugar_and_records_loss();

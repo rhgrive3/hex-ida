@@ -8780,6 +8780,7 @@ HexStatus build_arm64_ssa(
           case OP_FP_MOV: return v.subop == FP_MOV_IMM;
           case OP_COPY:
           case OP_FP_ABS:
+          case OP_FP_NEG:  // #10016: fneg of the local D0 constant remains a Display candidate.
             return self(self, v.src0, budget);
           case OP_FP_ADD:
           case OP_FP_SUB:
