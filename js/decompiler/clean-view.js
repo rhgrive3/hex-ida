@@ -10,7 +10,7 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
-import { refineAppleSwiftDecompile } from './apple-arc-swift-pass.js';
+import { refineAppleSwiftDecompile, isSimpleCTypeCastInner } from './apple-arc-swift-pass.js';
 import {
   HEX_CV_FLAG_HIDE_TYPEDEF_PRELUDE,
   HEX_CV_FLAG_ELIDE_DEAD_SPILLS,
@@ -90,7 +90,6 @@ const RETURN_STMT_RE = /^\s*return(?:\s+[^;]+)?;\s*$/;
 const SSA_CALLEE_SAVE_RE = /^\s*(local_[mp][0-9A-Fa-f]+)\s*=(?!=)\s*(local_(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5])))\s*;\s*$/;
 const SSA_CALLEE_RESTORE_RE = /^\s*(local_(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5])))\s*=(?!=)\s*(local_[mp][0-9A-Fa-f]+)\s*;\s*$/;
 const SIMPLE_LOCAL_DECL_NAME_RE = /^\s*(?!return\b|goto\b|break\b|continue\b|case\b|else\b|typedef\b|delete\b|struct\b|union\b|enum\b)(?:(?:const|register|static|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$/;
-const LABEL_LINE_RE = /^[A-Za-z_][A-Za-z0-9_]*:$/;
 function isCommentOnlyLine(nt) {
   let i = 0;
   const n = nt.length;
@@ -256,54 +255,12 @@ function sanitizeLinesForAnalysis(lines) {
   return sanitized;
 }
 
-const CAST_QUALIFIER_WORDS = new Set(['const', 'volatile', 'struct', 'union', 'enum', 'unsigned', 'signed', 'long', 'short']);
-const CAST_PTR_QUALIFIERS = new Set(['const', 'volatile']);
-
-function isSimpleCastTypeInner(inner) {
-  const s = inner.trim();
-  const n = s.length;
-  if (n === 0) return false;
-  let i = 0;
-  let seenWord = false;
-  let seenNonQual = false;
-  let seenStar = false;
-  while (i < n) {
-    const ch = s.charCodeAt(i);
-    if (ch <= 32) { i++; continue; }
-    if (ch === 42 /* * */) {
-      if (!seenWord) return false;
-      seenStar = true;
-      i++;
-      continue;
-    }
-    if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95) {
-      const start = i++;
-      while (i < n) {
-        const c = s.charCodeAt(i);
-        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95) i++;
-        else break;
-      }
-      const word = s.slice(start, i);
-      if (seenStar) {
-        if (!CAST_PTR_QUALIFIERS.has(word)) return false;
-      } else {
-        if (seenNonQual) return false;
-        seenWord = true;
-        if (!CAST_QUALIFIER_WORDS.has(word)) seenNonQual = true;
-      }
-      continue;
-    }
-    return false;
-  }
-  return seenWord;
-}
-
 function hasIndirectCallInRhs(rhs) {
   if (/\]\s*\(/.test(rhs)) return true;
   for (let i = 0; i < rhs.length; i++) {
     if (rhs[i] !== ')') continue;
     let k = i + 1;
-    while (k < rhs.length && (rhs[k] === ' ' || rhs[k] === '\t')) k++;
+    while (k < rhs.length && /\s/.test(rhs[k])) k++;
     if (k >= rhs.length || rhs[k] !== '(') continue;
     let depth = 1;
     let j = i - 1;
@@ -314,7 +271,7 @@ function hasIndirectCallInRhs(rhs) {
     }
     if (depth !== 0) return true;
     const inner = rhs.slice(j + 2, i);
-    if (!isSimpleCastTypeInner(inner)) return true;
+    if (!isSimpleCTypeCastInner(inner)) return true;
   }
   return false;
 }
@@ -483,7 +440,7 @@ function preserveLabelBeforeClosingBrace(lines, usesLineObjects) {
     const raw = getLineText(item);
     if (!raw.includes(':')) continue;
     const cur = raw.trim();
-    if (cur.charCodeAt(cur.length - 1) !== 58 /* ':' */ || !LABEL_LINE_RE.test(cur)) continue;
+    if (cur.charCodeAt(cur.length - 1) !== 58 /* ':' */ || !APPLE_LABEL_LINE_RE.test(cur)) continue;
     let nextIdx = i + 1;
     while (nextIdx < len) {
       const nt = getLineText(lines[nextIdx]).trim();

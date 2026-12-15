@@ -89,20 +89,29 @@ const ARC_SIMPLE_C_CAST_WORDS = new Set([
   '__int8', '__int16', '__int32', '__int64', '__int128',
 ]);
 
-function isSimpleCTypeCastInner(inner) {
+// Shared with Clean View. Treat an unknown bare (name)(item) as a
+// possible call, but allow tagged types and qualified pointer spellings.
+export function isSimpleCTypeCastInner(inner) {
   const s = inner.trim();
-  if (!s || s[0] === '*') return false;
-  if (/[()\[\]\-+.,]/.test(s)) return false;
-  if (s[s.length - 1] === '*') return true;
-  const words = s.split(/\s+/);
-  if (words.length === 0) return false;
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    if (!ARC_SIMPLE_C_CAST_WORDS.has(w)) {
-      return false;
-    }
+  const parts = s.split('*');
+  const words = parts[0].trim().split(/\s+/);
+  if (!words[0]) return false;
+  for (let i = 1; i < parts.length; i++) {
+    if (parts[i].trim().split(/\s+/).some(w => w && w !== 'const' && w !== 'volatile')) return false;
   }
-  return true;
+  let base = false, tagged = false, known = false;
+  for (const word of words) {
+    if (word === 'const' || word === 'volatile') continue;
+    if (base || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) return false;
+    if (word === 'struct' || word === 'enum' || word === 'union') { tagged = true; continue; }
+    if (word === 'short' || word === 'long' || word === 'unsigned' || word === 'signed') {
+      known = true;
+      continue;
+    }
+    base = true;
+    known = tagged || ARC_SIMPLE_C_CAST_WORDS.has(word);
+  }
+  return known || (base && parts.length > 1);
 }
 
 function hasIndirectCallInArcArg(t) {
@@ -429,6 +438,23 @@ function formatItaniumCallableName(demangled) {
   return stripItaniumReturnTypePrefix(s);
 }
 
+function swiftCallableName(name) {
+  // Skip arrows inside callback parameters or generic arguments.
+  let parens = 0, angles = 0;
+  for (let i = 0; i < name.length; ++i) {
+    const c = name[i];
+    if (c === '(') parens++;
+    else if (c === ')' && parens) parens--;
+    else if (c === '<') angles++;
+    else if (c === '>' && angles && name[i - 1] !== '-') angles--;
+    else if (!parens && !angles && name.startsWith(' ->', i)) {
+      name = name.slice(0, i).trimEnd();
+      break;
+    }
+  }
+  return formatItaniumCallableName(name.replace(/ throws$/, '').replace(/ async$/, ''));
+}
+
 function nextNonWhitespaceChar(str, startIdx) {
   for (let i = startIdx; i < str.length; i++) {
     const ch = str[i];
@@ -512,11 +538,12 @@ function demangleSymbolsInLine(line, stats, initialInBlockComment = false) {
 
           if (isValidDemangle && passesGenericGuard) {
             let replacement = dem;
-            if (
-              kind === DEMANGLE_KIND.ITANIUM_CPP &&
-              nextNonWhitespaceChar(line, endIdx) === '('
-            ) {
-              replacement = formatItaniumCallableName(dem);
+            if (nextNonWhitespaceChar(line, endIdx) === '(') {
+              if (kind === DEMANGLE_KIND.ITANIUM_CPP || kind === DEMANGLE_KIND.MSVC_CPP) {
+                replacement = formatItaniumCallableName(dem);
+              } else if (kind === DEMANGLE_KIND.SWIFT) {
+                replacement = swiftCallableName(dem);
+              }
             }
             out += replacement;
             stats.symbolsDemangled++;

@@ -611,30 +611,39 @@ static bool sanitize_lines_for_analysis(const WorkLine* lines, uint32_t len, Str
   return true;
 }
 
+// A block comment may be followed by another note *or* by the real
+// body of a label. Never skip the latter while looking for the closing brace.
+static bool is_comment_only_line(Str s) {
+  while (s.n > 0) {
+    if (str_starts(s, "//")) return true;
+    if (!str_starts(s, "/*")) return false;
+    const int32_t end = str_find_c(s, "*/", 2);
+    if (end < 0) return false;
+    uint32_t next = static_cast<uint32_t>(end) + 2u;
+    while (next < s.n && (s.p[next] == ' ' || s.p[next] == '\t' || s.p[next] == '\r')) ++next;
+    s = {s.p + next, s.n - next};
+  }
+  return true;
+}
+
 static bool preserve_label_before_closing_brace(
     WorkLine*& lines,
     uint32_t& len,
     bool uses_line_objects,
     OutBuf& out_buf) {
-  // Count how many synthetic `;` lines are needed
+  auto needs_body = [&](uint32_t i) {
+    const Str raw = wl_str(lines[i]);
+    if (str_find_char(raw, ':') < 0 || !match_apple_label_line(str_trim(raw))) return false;
+    for (uint32_t next = i + 1; next < len; ++next) {
+      const Str text = str_trim(wl_str(lines[next]));
+      if (!is_comment_only_line(text)) return str_eq_c(text, "}");
+    }
+    return false;
+  };
+
   uint32_t inserts = 0;
   for (uint32_t i = 0; i < len; ++i) {
-    Str raw = wl_str(lines[i]);
-    if (str_find_char(raw, ':') < 0) continue;
-    Str cur = str_trim(raw);
-    if (!match_apple_label_line(cur)) continue;
-    uint32_t next = i + 1;
-    while (next < len) {
-      Str nt = str_trim(wl_str(lines[next]));
-      if (nt.n == 0 || str_starts(nt, "//") || (nt.n >= 4 && str_starts(nt, "/*") && str_ends(nt, "*/"))) {
-        ++next;
-        continue;
-      }
-      break;
-    }
-    if (next < len && str_eq_c(str_trim(wl_str(lines[next])), "}")) {
-      ++inserts;
-    }
+    if (needs_body(i)) ++inserts;
   }
   if (inserts == 0) return true;
 
@@ -644,20 +653,7 @@ static bool preserve_label_before_closing_brace(
   uint32_t olen = 0;
   for (uint32_t i = 0; i < len; ++i) {
     out[olen++] = lines[i];
-    Str raw = wl_str(lines[i]);
-    if (str_find_char(raw, ':') < 0) continue;
-    Str cur = str_trim(raw);
-    if (!match_apple_label_line(cur)) continue;
-    uint32_t next = i + 1;
-    while (next < len) {
-      Str nt = str_trim(wl_str(lines[next]));
-      if (nt.n == 0 || str_starts(nt, "//") || (nt.n >= 4 && str_starts(nt, "/*") && str_ends(nt, "*/"))) {
-        ++next;
-        continue;
-      }
-      break;
-    }
-    if (next < len && str_eq_c(str_trim(wl_str(lines[next])), "}")) {
+    if (needs_body(i)) {
       int16_t ind = (lines[i].flags & WL_HAS_INDENT) ? (lines[i].indent < 32767 ? static_cast<int16_t>(lines[i].indent + 1) : static_cast<int16_t>(32767)) : static_cast<int16_t>(1);
       uint32_t m = out_buf.mark();
       if (uses_line_objects) {
@@ -688,42 +684,54 @@ static bool preserve_label_before_closing_brace(
 // Pass 2: Dead Stack Spill Elision (`elideDeadStackSpills`)
 // ============================================================================
 
+// Shared with ARC folding: an unqualified (name)(item) may be a
+// callback. A type-like prefix or suffix alone is not enough to hide it.
 static bool is_simple_c_type_cast_inner(Str inner) {
-  Str s = str_trim(inner);
-  if (s.n == 0) return false;
-  if (s.p[0] == '*') return false;
-  for (uint32_t i = 0; i < s.n; ++i) {
-    char c = s.p[i];
-    if (c == '(' || c == ')' || c == '[' || c == ']' || c == '-' || c == '+' || c == '.' || c == ',') {
-      return false;
+  const Str s = str_trim(inner);
+  bool seen_base = false, seen_star = false, tagged = false;
+  bool known = false;
+  uint32_t i = 0;
+  while (i < s.n) {
+    if (is_ws(s.p[i])) { ++i; continue; }
+    if (s.p[i] == '*') {
+      if (!seen_base && !known) return false;
+      seen_star = true;
+      ++i;
+      continue;
+    }
+    if (!is_ident_start(s.p[i])) return false;
+    const uint32_t begin = i++;
+    while (i < s.n && is_word(s.p[i])) ++i;
+    const Str w{s.p + begin, i - begin};
+    const bool cv = str_eq_c(w, "const") || str_eq_c(w, "volatile");
+    if (seen_star) {
+      if (!cv) return false;
+      continue;
+    }
+    if (cv) continue;
+    if (seen_base) return false;
+    if (str_eq_c(w, "struct") || str_eq_c(w, "union") || str_eq_c(w, "enum")) {
+      tagged = true;
+      continue;
+    }
+    if (str_eq_c(w, "signed") || str_eq_c(w, "unsigned") || str_eq_c(w, "long") || str_eq_c(w, "short")) {
+      known = true;
+      continue;
+    }
+    seen_base = true;
+    known = tagged;
+    static constexpr const char* types[] = {
+      "void", "char", "int", "float", "double", "bool", "_Bool", "size_t", "ssize_t",
+      "intptr_t", "uintptr_t", "ptrdiff_t", "intmax_t", "uintmax_t", "wchar_t", "char16_t", "char32_t",
+      "id", "SEL", "Class", "BOOL", "int8", "int16", "int32", "int64", "int128",
+      "uint8", "uint16", "uint32", "uint64", "uint128", "__int8", "__int16", "__int32", "__int64", "__int128",
+      "int8_t", "int16_t", "int32_t", "int64_t", "int128_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "uint128_t",
+    };
+    for (const char* type : types) {
+      if (str_eq_c(w, type)) { known = true; break; }
     }
   }
-  if (s.p[s.n - 1] == '*') return true;
-  uint32_t i = 0;
-  uint32_t words = 0;
-  while (i < s.n) {
-    while (i < s.n && is_ws(s.p[i])) ++i;
-    if (i >= s.n) break;
-    if (!is_ident_start(s.p[i])) return false;
-    uint32_t ws_s = i;
-    while (i < s.n && is_word(s.p[i])) ++i;
-    Str w{s.p + ws_s, i - ws_s};
-    ++words;
-    bool ok = str_eq_c(w, "const") || str_eq_c(w, "volatile") || str_eq_c(w, "unsigned") ||
-              str_eq_c(w, "signed") || str_eq_c(w, "void") || str_eq_c(w, "char") ||
-              str_eq_c(w, "short") || str_eq_c(w, "int") || str_eq_c(w, "long") ||
-              str_eq_c(w, "float") || str_eq_c(w, "double") || str_eq_c(w, "bool") ||
-              str_eq_c(w, "_Bool") || str_eq_c(w, "struct") || str_eq_c(w, "enum") ||
-              str_eq_c(w, "union") || str_eq_c(w, "size_t") || str_eq_c(w, "ssize_t") ||
-              str_eq_c(w, "intptr_t") || str_eq_c(w, "uintptr_t") || str_eq_c(w, "ptrdiff_t") ||
-              str_eq_c(w, "id") || str_eq_c(w, "SEL") || str_eq_c(w, "Class") ||
-              str_eq_c(w, "BOOL") || str_eq_c(w, "__int8") || str_eq_c(w, "__int16") ||
-              str_eq_c(w, "__int32") || str_eq_c(w, "__int64") || str_eq_c(w, "__int128") ||
-              (w.n > 2 && w.p[w.n - 2] == '_' && w.p[w.n - 1] == 't') ||
-              str_starts(w, "uint") || str_starts(w, "int");
-    if (!ok) return false;
-  }
-  return words > 0;
+  return known || (seen_base && seen_star);
 }
 
 static bool has_indirect_call_in_expr(Str t) {
@@ -840,17 +848,18 @@ static bool run_elide_dead_stack_spills(
   Str* sanitized = salloc<Str>(len);
   if (!sanitized || !sanitize_lines_for_analysis(lines, len, sanitized)) return false;
 
-  // Collect candidate var_ names (max 2 * len entries)
+  // The name table can grow in dense expressions. Start with a bounded
+  // estimate instead of reserving two entries per source line.
   struct VarEntry {
     Str name;
     bool read_or_addr;
     bool has_impure_assign;
   };
-  uint32_t max_vars = len * 2u + 16u;
+  uint32_t max_vars = 32u;
+  while (max_vars < len && max_vars < 65536u) max_vars <<= 1u;
   VarEntry* vars = salloc<VarEntry>(max_vars);
   uint32_t var_count = 0;
-  uint32_t ht_cap = 32u;
-  while (ht_cap < max_vars * 2u && ht_cap < 0x40000000u) ht_cap <<= 1u;
+  uint32_t ht_cap = max_vars * 2u;
   uint32_t* ht = salloc<uint32_t>(ht_cap);
 
   // Per-line classification: 0=none, 1=decl, 2=assign
@@ -878,7 +887,7 @@ static bool run_elide_dead_stack_spills(
       slot = (slot + 1u) & mask;
     }
     if (var_count >= max_vars) {
-      if (max_vars > 0x7FFFFFFFu) return 0xFFFFFFFFu;
+      if (max_vars > 0x3FFFFFFFu) return 0xFFFFFFFFu;
       uint32_t new_cap = max_vars * 2u;
       VarEntry* grown = salloc<VarEntry>(new_cap);
       if (!grown) return 0xFFFFFFFFu;
@@ -886,7 +895,7 @@ static bool run_elide_dead_stack_spills(
       vars = grown;
       max_vars = new_cap;
     }
-    if ((var_count + 1u) * 2u >= ht_cap) {
+    if ((var_count + 1u) * 2u > ht_cap) {
       if (ht_cap >= 0x40000000u) return 0xFFFFFFFFu;
       uint32_t new_ht_cap = ht_cap << 1u;
       uint32_t* new_ht = salloc<uint32_t>(new_ht_cap);
@@ -1614,7 +1623,10 @@ static bool run_fold_callee_saved_stack_spills(
         ++depth;
       } else if (s.p[c] == '}') {
         if (depth > 0) --depth;
-        if (depth == 0) in_type_block = false;
+        if (depth == 0) {
+          in_type_block = false;
+          cur_func_ob = -1;
+        }
       }
     }
 
@@ -1833,23 +1845,25 @@ static bool run_fold_callee_saved_stack_spills(
                     uint32_t ugp = static_cast<uint32_t>(gp);
                     search_pos = ugp + 4;
                     if ((ugp > 0 && is_word(sk.p[ugp - 1])) ||
-                        (ugp + 4 < sk.n && is_word(sk.p[ugp + 4]))) {
-                      continue;
-                    }
-                    uint32_t p = ugp + 4;
+                        search_pos == sk.n || !is_ws(sk.p[search_pos])) continue;
+                    uint32_t p = search_pos;
                     while (p < sk.n && is_ws(sk.p[p])) ++p;
-                    uint32_t ls = p;
+                    if (p == sk.n || !is_ident_start(sk.p[p])) continue;
+                    const uint32_t ls = p++;
                     while (p < sk.n && is_word(sk.p[p])) ++p;
-                    if (p > ls) {
-                      Str target{sk.p + ls, p - ls};
-                      for (uint32_t lj = static_cast<uint32_t>(ob) + 1; lj < ridx; ++lj) {
-                        if (line_func_ob[lj] != ob) continue;
-                        Str lt = str_trim(sanitized[lj]);
-                        if (lt.n == target.n + 1 && lt.p[lt.n - 1] == ':' &&
-                            str_eq_str({lt.p, lt.n - 1}, target)) {
-                          all_sound = false;
-                          break;
-                        }
+                    const Str target{sk.p + ls, p - ls};
+                    while (p < sk.n && is_ws(sk.p[p])) ++p;
+                    if (p == sk.n || sk.p[p] != ';') continue;
+                    for (uint32_t lj = static_cast<uint32_t>(ob) + 1; lj < ridx; ++lj) {
+                      if (line_func_ob[lj] != ob) continue;
+                      const Str lt = str_trim(sanitized[lj]);
+                      if (lt.n <= target.n || !str_eq_str({lt.p, target.n}, target)) continue;
+                      uint32_t cp = target.n;
+                      while (cp < lt.n && is_ws(lt.p[cp])) ++cp;
+                      // Allow a statement after the colon, but not a scoped name.
+                      if (cp < lt.n && lt.p[cp] == ':' && (cp + 1 == lt.n || lt.p[cp + 1] != ':')) {
+                        all_sound = false;
+                        break;
                       }
                     }
                   }
@@ -2897,6 +2911,26 @@ static Str format_itanium_callable_name(Str demangled) {
   return strip_itanium_return_type_prefix(s);
 }
 
+// Only at a call site: the original source already supplies the arguments.
+// A callback parameter can itself contain an arrow, e.g. ( (Int) -> Int ).
+static Str swift_callable_name(Str name) {
+  uint32_t parens = 0, angles = 0;
+  for (uint32_t i = 0; i + 2 < name.n; ++i) {
+    const char c = name.p[i];
+    if (c == '(') ++parens;
+    else if (c == ')' && parens > 0) --parens;
+    else if (c == '<') ++angles;
+    else if (c == '>' && angles > 0 && (i == 0 || name.p[i - 1] != '-')) --angles;
+    else if (!parens && !angles && c == ' ' && name.p[i + 1] == '-' && name.p[i + 2] == '>') {
+      name = str_trim_end({name.p, i});
+      break;
+    }
+  }
+  if (str_ends(name, " throws")) name = str_trim_end({name.p, name.n - 7});
+  if (str_ends(name, " async")) name = str_trim_end({name.p, name.n - 6});
+  return format_itanium_callable_name(name);
+}
+
 // Match sticky mangled symbol token starting at line[i].
 // Returns end index (> i) if matched, else 0. Also sets `is_stripped_specific` / `is_stripped_generic`.
 static uint32_t match_demangle_token(Str line, uint32_t i, bool* is_stripped_specific, bool* is_stripped_generic) {
@@ -3090,8 +3124,12 @@ static Str demangle_symbols_in_line(Str line, HexCleanViewStats* stats, bool ini
                                 (valid && (str_find_char(dem, '(') >= 0 || str_find_c(dem, "::") >= 0));
               if (valid && generic_ok) {
                 Str repl = dem;
-                if (kind == HEX_DEMANGLE_ITANIUM_CPP && next_non_ws_char(line, end_idx) == '(') {
-                  repl = format_itanium_callable_name(dem);
+                if (next_non_ws_char(line, end_idx) == '(') {
+                  if (kind == HEX_DEMANGLE_ITANIUM_CPP || kind == HEX_DEMANGLE_MSVC_CPP) {
+                    repl = format_itanium_callable_name(dem);
+                  } else if (kind == HEX_DEMANGLE_SWIFT) {
+                    repl = swift_callable_name(dem);
+                  }
                 }
                 out.push_s(repl);
                 stats->symbols_demangled++;

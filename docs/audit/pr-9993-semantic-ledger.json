@@ -17,12 +17,13 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 156,
+    "unresolved": 154,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
+    "contract_reconciled_round76": 2,
     "bounded_execution_repaired_round57": 1,
     "contract_reconciled_round66": 7,
     "contract_reconciled_round60": 1,
@@ -545,18 +546,64 @@
     {
       "batch": 7,
       "path": "cpp/src/decompiler/clean_view_wasm.cpp",
-      "blob": "92aa56930d1158787a239eafd9b899afefe376d5",
+      "blob": "de9a44db637f0e8410f11f13e3fc9f61867fc44d",
       "priorStatus": "review",
       "unresolvedEdits": 16,
-      "status": "unresolved"
+      "status": "contract_reconciled_round76",
+      "note": "A31 B7 (16 edits): use one caption predicate in count and insertion so multiple notes never swallow visible text. B8 incomplete-note behavior and B240 horizontal gaps take precedence. Preserve parenthesized names (including interest/select_t) while folding typed pointers and scalar labels, retain FNV bucket lookup/growth, scan all goto captions and match spaced/inline headings without treating qualified names as labels. Hand-authored caption replay incl. original row/indent, multiple references, 257 distinct names: freshly compiled C++/WASM PR 43 to 65/65 and JS 48 to 65/65; B7 alone 39/65 in the combined B7+B8+prior JS matrix.",
+      "round76Evidence": {
+        "batch": 7,
+        "path": "cpp/src/decompiler/clean_view_wasm.cpp",
+        "head": "7123e88e754722a75f4d9b41ec542f2eecef1c4e",
+        "priorBlob": "2b6157204b9d1baad6ace651eb7b74735e7d1764",
+        "sourceBlob": "0b19205b0d89e3f764d9faf596a5b357744e411f",
+        "previousPrBlob": "92aa56930d1158787a239eafd9b899afefe376d5",
+        "mainBlob": "9f67eaa91d9270b9c1d95e5ed3a425845ec2bbe8",
+        "testedBlob": "de9a44db637f0e8410f11f13e3fc9f61867fc44d",
+        "replay": "docs/audit/repro-pr-9993-clean-captions.mjs",
+        "replayBlob": "fb357d11ccb256d302a77dad9f75fc71d26cf74d",
+        "jsPaths": {
+          "js/decompiler/clean-view.js": {
+            "priorBlob": "e070d111f18f5230c5298cfb5d41db8f0732e21a",
+            "testedBlob": "3a62ba48a8ae0630493f2f5c997d9e4f490a2096"
+          },
+          "js/decompiler/apple-arc-swift-pass.js": {
+            "priorBlob": "9db30d593aac0535b325d195b393a6496265204c",
+            "testedBlob": "4c4a080dba80cdf7ff33fc54c6d1523201ede89e"
+          }
+        }
+      }
     },
     {
       "batch": 8,
       "path": "cpp/src/decompiler/clean_view_wasm.cpp",
-      "blob": "92aa56930d1158787a239eafd9b899afefe376d5",
+      "blob": "de9a44db637f0e8410f11f13e3fc9f61867fc44d",
       "priorStatus": "review",
       "unresolvedEdits": 24,
-      "status": "unresolved"
+      "status": "contract_reconciled_round76",
+      "note": "A32 B8 (24 edits): skip uninterrupted complete comments, not unfinished notes; use B235-compatible grouped type/name handling; bound the initial name table and grow it on demand. Existing directive continuations retained, reset caption groups at scope end and combine multi-reference scanning with B7 spaced/inline label recognition. For MSVC and Swift captions remove duplicate parameter lists only at calls, preserving full standalone names, strings, comments, Itanium/Swift static and throwing examples. Combined synthetic replay 65/65 in rebuilt display-only WASM and JS (B8 alone 44/65); 56 existing display controls passed, including prior JS rows 279/284.",
+      "round76Evidence": {
+        "batch": 8,
+        "path": "cpp/src/decompiler/clean_view_wasm.cpp",
+        "head": "7123e88e754722a75f4d9b41ec542f2eecef1c4e",
+        "priorBlob": "2b6157204b9d1baad6ace651eb7b74735e7d1764",
+        "sourceBlob": "2cdefc6c97c2aec6060057ecbb3f0a058f1f6bfc",
+        "previousPrBlob": "92aa56930d1158787a239eafd9b899afefe376d5",
+        "mainBlob": "9f67eaa91d9270b9c1d95e5ed3a425845ec2bbe8",
+        "testedBlob": "de9a44db637f0e8410f11f13e3fc9f61867fc44d",
+        "replay": "docs/audit/repro-pr-9993-clean-captions.mjs",
+        "replayBlob": "fb357d11ccb256d302a77dad9f75fc71d26cf74d",
+        "jsPaths": {
+          "js/decompiler/clean-view.js": {
+            "priorBlob": "e070d111f18f5230c5298cfb5d41db8f0732e21a",
+            "testedBlob": "3a62ba48a8ae0630493f2f5c997d9e4f490a2096"
+          },
+          "js/decompiler/apple-arc-swift-pass.js": {
+            "priorBlob": "9db30d593aac0535b325d195b393a6496265204c",
+            "testedBlob": "4c4a080dba80cdf7ff33fc54c6d1523201ede89e"
+          }
+        }
+      }
     },
     {
       "batch": 9,
@@ -5834,10 +5881,22 @@
     {
       "batch": 4,
       "path": "js/decompiler/pretty/c.js",
-      "blob": "6f907831b1d182fd2f3ac539ea013db556741a44",
+      "blob": "a30e995d2bafdedb34b3a9bafbc14895c1879d67",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "unresolved",
+      "round76Partial": {
+        "head": "7123e88e754722a75f4d9b41ec542f2eecef1c4e",
+        "previousPrBlob": "395e62b42fe66e51ad13d98214f846d8eb789619",
+        "testedBlob": "a30e995d2bafdedb34b3a9bafbc14895c1879d67",
+        "baseBlob": "a97cffd5767a8eb84ac7440b41828dd640a08547",
+        "sourceBlob": "73634794c2b02cacf3077a16d370b8ff74ff73a5",
+        "replay": "docs/audit/repro-pr-9993-b261.mjs",
+        "replayBlob": "c29c45d6c9b8cdaf8d1d235d3590d6653e1ba0dd",
+        "registeredReplay": "tests/phase8/integration/issue-5537-literal-safe-wrap.test.mjs",
+        "registeredReplayBlob": "48ce45689b1f36bb904c17e78f9ff1dd6b4fc2b4",
+        "note": "Ordinary continued macros and signed narrow integer formatting were fixed. Local registered tests 6/6 and 5347 compile-only static assertions each GCC and Clang. The separate historical depth/cycle contract is not fully verified, so this row stays open."
+      }
     },
     {
       "batch": 9,
@@ -12442,5 +12501,14 @@
     "remaining": 175,
     "provisional": 0,
     "execution": "Independent 25/25 local tests on both checked-in and temporary rebuilt wrapper, test registry 5042/5042; historical loader matrix 13/13 and fresh toolchain keeps the binary payload identical. Only source template and tests published per generated-output policy. Three unrelated already known-failing pr-full assertions were not disabled or counted as fixed."
+  },
+  "round76": {
+    "head": "7123e88e754722a75f4d9b41ec542f2eecef1c4e",
+    "previousLedger": "43340b58723f6dc3b1fc3207500aaadf4f46f790",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 173,
+    "provisional": 0,
+    "execution": "Independent 65 synthetic caption cases each JS and freshly built display-only C++/WASM, existing display controls and native sanitizer checks; 319 ordinary pretty repair only, no ledger credit. Did not commit generated or WASM binary output."
   }
 }

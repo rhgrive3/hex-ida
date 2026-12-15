@@ -194,7 +194,14 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
       ? integerText(mask, 128, false)
       : (mask <= 9n ? mask.toString() : `0x${mask.toString(16).toUpperCase()}${bits > 32 ? 'ULL' : ''}`);
     const masked = `((${raw}) & ${maskText})`;
-    if (n.signed === true) return wrap(`(${exactSignedType(bits)})${masked}`, PREC.unary, parentPrec);
+    if (n.signed === true) {
+      // The carrier is wider than the requested width. Its cast alone would
+      // leave the value unsigned. Bias the masked result exactly once; both
+      // the sign bit and the subtraction fit the wider signed type.
+      const type = exactSignedType(bits);
+      const sign = `((${type})1 << ${bits - 1})`;
+      return wrap(`(${type})(((${type})${masked} ^ ${sign}) - ${sign})`, PREC.unary, parentPrec);
+    }
     return wrap(masked, PREC.and, parentPrec);
   }
   const needsTruncation = !(exactWidth && arithmetic === exactUnsignedType(bits));
@@ -817,13 +824,21 @@ export function printProgram(cAst, opts = {}) {
   const width = Math.max(48, Number(opts.columnWidth || 88));
   const lines = [];
   const mapping = [];
+  let continued = false;
   for (const n of cAst?.body || []) {
     const indent = '    '.repeat(Math.max(0, n.indent || 0));
-    const rawLines = String(n.text ?? '').split('\n');
+    const rawLines = String(n.text ?? '').split(/\r\n?|\n/);
     const start = lines.length;
     for (const rawLine of rawLines) {
-      const chunks = splitLong(rawLine, width, indent);
-      for (const chunk of chunks) lines.push(indent + chunk);
+      // A backslash-newline is spliced before C tokenization. Splitting a
+      // continuation can end a directive; reindenting can change a literal.
+      const joinsNext = rawLine.endsWith('\\');
+      if (continued || joinsNext) {
+        lines.push(continued ? rawLine : indent + rawLine);
+      } else {
+        for (const chunk of splitLong(rawLine, width, indent)) lines.push(indent + chunk);
+      }
+      continued = joinsNext;
     }
     mapping.push({ outputStartLine: start + 1, outputEndLine: lines.length, source: n.source, kind: n.kind });
   }
