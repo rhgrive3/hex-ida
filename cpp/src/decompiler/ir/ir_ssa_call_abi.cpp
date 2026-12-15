@@ -451,7 +451,8 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
 // Follow the incoming definitions through joins without assuming a
 // PHI of call-clobbered values has the same producer on every edge.
 template <class Accept>
-bool all_reaching_leaves(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms, Accept accept) {
+bool all_reaching_leaves(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms, Accept accept,
+                         const IrInst* nonzero_phi = nullptr) {
   const uint32_t ni = fn.num_insts;
   if (val == kNoVal || val >= ni) return false;
   if (!ms.stamp || !ms.worklist || ms.cap < ni) return false;
@@ -483,6 +484,14 @@ bool all_reaching_leaves(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms,
         return false;
       }
       for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+        // #10016, test_x8_repeated_target_vectors: a nonzero guard
+        // excludes the parallel vector input on a known-zero GP edge.
+        if (nonzero_phi && ins.block == nonzero_phi->block && k < nonzero_phi->phi_cnt) {
+          const auto& edge = fn.phi_args[nonzero_phi->phi_off + k];
+          if (edge.pred_blk == fn.phi_args[ins.phi_off + k].pred_blk && edge.val < ni &&
+              fn.insts[edge.val].op == OP_CONST && fn.insts[edge.val].imm == 0u)
+            continue;
+        }
         const uint32_t pv = fn.phi_args[ins.phi_off + k].val;
         if (pv >= ni) return false;
         if (ms.stamp[pv] != st) {
@@ -495,6 +504,26 @@ bool all_reaching_leaves(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms,
     return false;
   }
   return saw_leaf;
+}
+
+// #10016, corpus 2259. A CBZ bypassing a call can rule out a
+// reaching definition even through intervening joins. Only correlate
+// PHIs outside loops, where a definition has a single dynamic instance.
+static const IrInst* nonzero_phi_at_entry(const SsaFunction& fn, uint32_t block) {
+  if (!fn.pred_off || !fn.pred_src || !fn.terms || !fn.loops.node_loop_depth ||
+      fn.irreducible_cfg || block == 0u || block >= fn.num_blocks ||
+      fn.pred_off[block + 1u] != fn.pred_off[block] + 1u) return nullptr;
+  const uint32_t pred = fn.pred_src[fn.pred_off[block]];
+  if (pred >= fn.num_blocks) return nullptr;
+  const auto& term = fn.terms[pred];
+  if (term.op != TERM_COND_ZERO || term.succ_true == term.succ_false ||
+      static_cast<uint32_t>(term.cond ? term.succ_true : term.succ_false) != block ||
+      term.val >= fn.num_insts) return nullptr;
+  const auto& phi = fn.insts[term.val];
+  if (phi.op != OP_PHI || phi.reg_class != REG_CLASS_GP || phi.block >= fn.num_blocks ||
+      fn.loops.node_loop_depth[phi.block] != 0 || phi.phi_off > fn.num_phi_args ||
+      phi.phi_cnt > fn.num_phi_args - phi.phi_off) return nullptr;
+  return &phi;
 }
 
 bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms) {
@@ -2398,6 +2427,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // A loop header may be the only consumer of an entry lane. Also
       // visit every producer on mixed PHIs, even when an earlier leaf
       // cannot be captured (test_x8_repeated_target_vectors).
+      const auto* nonzero = nonzero_phi_at_entry(fn, fn.insts[id].block);
       bool tracked = snap != nullptr;
       for (uint32_t r = 0u; snap && r < kCallSnapVecRegs; ++r) {
         const bool walked = all_reaching_leaves(fn, snap->vec[r], scratch.ms, [&](const IrInst& def) {
@@ -2420,7 +2450,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             tracked = false;
           }
           return true;
-        });
+        }, nonzero);
         if (!walked) tracked = false;
       }
       if (!tracked) flow[root(j)].untracked = true;
@@ -2430,19 +2460,19 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       const bool bridge = bank.entry && bank.updated && !bank.untracked;
       const auto& first = *flow[order[begin]].site;
       uint32_t end = begin;
-      bool conflict = false, shared = false, all_forward_gp = true;
+      bool shared = false;
       while (end < result_count && flow[order[end]].site->target == first.target) {
         const auto& site = *flow[order[end++]].site;
         shared |= site.vector_bank_inout;
-        all_forward_gp &= site.forward_entry_gp_tail;
-        conflict |= site.forwards_entry_vectors != first.forwards_entry_vectors;
       }
       for (uint32_t j = begin; j < end; ++j) {
         auto& site = *flow[order[j]].site;
         site.vector_bank_inout = bridge || shared;
-        site.forward_entry_gp_tail = all_forward_gp;
         site.pass_entry_vectors |= bridge;
-        if (conflict && !bridge) site.indirect_result_offset = 0;
+        // A PHI can mix a captured X8 output with an ordinary BL clobber
+        // even when the calls have distinct targets. A partial bank would
+        // read stale values along the untracked edge.
+        if (bank.entry && bank.updated && bank.untracked) site.indirect_result_offset = 0;
       }
       begin = end;
     }

@@ -168,6 +168,7 @@ struct CallExternSet {
   // At least one unprototyped void direct site was observed (conflicts with
   // any prototyped call_sig on the same symbol, regardless of visit order).
   bool has_unproto_void[kCap]{};
+  uint32_t x8_bridges = 0u;
   uint32_t count = 0u;
   bool incomplete = false;
   bool worklist_oom = false;
@@ -439,6 +440,20 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
       return;
     }
     call_sig = nullptr;
+  }
+  if (call_sig && call_sig->x8_vector_inout) {
+    if (!call_sig->indirect_result_x8 || call_sig->param_count < 3u || call_sig->param_count > 11u) {
+      set.state[i] = CallExternState::Conflict;
+      return;
+    }
+    set.x8_bridges |= 1u << (call_sig->param_count - 3u);
+    // #10016, test_x8_repeated_target_vectors. Only the address of this
+    // symbol is used by a bridge. Keep the widest declaration, but let
+    // each wrapper carry its own proven GP operands.
+    if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i] && set.sigs[i]->x8_vector_inout) {
+      if (call_sig->param_count > set.sigs[i]->param_count) set.sigs[i] = call_sig;
+      return;
+    }
   }
   switch (set.state[i]) {
     case CallExternState::Conflict:
@@ -2132,7 +2147,6 @@ class CPrinter {
     if (set.worklist_oom) { oom_ = true; return; }
     if (set.incomplete) { declaration_conflict_ = true; return; }
     call_decls_ = &set;
-    uint32_t emitted_bridges = 0u;
     for (uint32_t i = 0u; i < set.count; ++i) {
       if (set.state[i] == CallExternState::Conflict) {
         declaration_conflict_ = true;
@@ -2182,15 +2196,6 @@ class CPrinter {
           }
         }
         emit_c(");\n");
-        if (sig->x8_vector_inout) {
-          if (!sig->indirect_result_x8 || sig->param_count < 3u || sig->param_count > 11u) {
-            declaration_conflict_ = true;
-            return;
-          }
-          const uint32_t gp = sig->param_count - 3u;
-          if (!(emitted_bridges & (1u << gp))) emit_x8_vector_bridge(gp);
-          emitted_bridges |= 1u << gp;
-        }
       } else {
         if (set.state[i] == CallExternState::Empty) {
           emit_c("void");
@@ -2207,6 +2212,8 @@ class CPrinter {
         emit_c("#endif\n");
       }
     }
+    for (uint32_t gp = 0u; gp <= 8u; ++gp)
+      if (set.x8_bridges & (1u << gp)) emit_x8_vector_bridge(gp);
   }
 
   bool ensure_capacity_for_text(size_t needed_text_len) {

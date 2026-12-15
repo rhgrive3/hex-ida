@@ -7517,8 +7517,9 @@ static void test_x8_repeated_target_vectors() {
     // #10016 / 4924499392. A callee writing D0 to X8+16 and
     // doubling D0 must see 7.0 after the first BL and 3.5 when
     // that BL is skipped. Both calls use the live bank by address.
-    CHECK(std::strstr(r.text, same ?
-        "hex_call_x8_gp1(a2, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});" :
+    CHECK(std::strstr(r.text, "uint64_t hex_call_x8_gp1("));
+    CHECK(std::strstr(r.text, "uint64_t hex_call_x8_gp8("));
+    CHECK(std::strstr(r.text,
         "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
     CHECK(std::strstr(r.text, same ?
         "hex_call_x8_gp1(v1, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});" :
@@ -7564,12 +7565,12 @@ static void test_x8_repeated_target_vectors() {
     } else {
       CHECK(status == HEX_OK && r.validate.ok);
       CHECK(std::strstr(r.text, "sub_1000B8(stack_frame + 8, 0);"));
-      CHECK(std::strstr(r.text, "hex_call_x8_gp1(a2, &(hex_vector_call)"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call)"));
     }
   }
   // An ordinary BL on the last PHI arm cannot hide an X8 producer
   // on the other arm. The joined callee would lose the updated bank.
-  const uint32_t mixed[] = {
+  uint32_t mixed[] = {
       enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xb4000120u,
       enc_mov_x(0u, 1u), enc_add_x_sp(8u, 8u), enc_bl(32),
       enc_ldr_x_sp(0u, 24u), enc_add_x_sp(8u, 8u), enc_bl(29),
@@ -7581,7 +7582,9 @@ static void test_x8_repeated_target_vectors() {
       enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, enc_mov_x(0u, 1u),
       enc_add_x_sp(8u, 8u), enc_bl(32), enc_ldr_x_sp(0u, 24u),
       0xb5ffffa0u, 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
-  for (bool cyclic : {true, false}) {
+  for (unsigned variant = 0; variant < 3u; ++variant) {
+    const bool cyclic = variant == 0u;
+    if (variant == 2u) mixed[9] = enc_bl(40); // All targets distinct, same PHI.
     hex::Arena out, scratch;
     out.init_fixed(g_site_buf, sizeof(g_site_buf));
     scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -7596,6 +7599,31 @@ static void test_x8_repeated_target_vectors() {
     if (cyclic) {
       CHECK(st == HEX_OK && r.validate.ok);
       CHECK(std::strstr(r.text, "sub_100094, stack_frame + 8, &in_q0_q3, &in_q4_q7}"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+  // #10016, corpus 2259: only the nonzero X0 edge rules out the
+  // ordinary BL arm (which sets X0 to zero), leaving a complete bank.
+  uint32_t guarded[sizeof(mixed) / sizeof(mixed[0]) + 1u];
+  std::memcpy(guarded, mixed, 14u * sizeof(uint32_t));
+  std::memcpy(guarded + 15u, mixed + 14u, sizeof(mixed) - 14u * sizeof(uint32_t));
+  for (uint32_t guard : {0xb4000080u, 0xb5000080u, 0xb4000081u}) { // CBZ X0, CBNZ X0, CBZ X1
+    guarded[14] = guard;
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = guarded;
+    in.word_count = sizeof(guarded) / sizeof(guarded[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (guard == 0xb4000080u) {
+      CHECK(st == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "sub_1000C0, stack_frame + 8, &in_q0_q3, &in_q4_q7}"));
     } else {
       CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
     }
