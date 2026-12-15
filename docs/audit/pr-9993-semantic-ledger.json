@@ -17,16 +17,15 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 337,
+    "unresolved": 328,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "limited_execution_retained": 5,
     "limited_default_retained": 1,
-    "partial_candidate_repair": 1,
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 62,
+    "reviewed_unresolved_round2": 58,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
@@ -60,7 +59,10 @@
     "bounded_execution_repaired_round30": 1,
     "bounded_execution_repaired_round31": 2,
     "bounded_execution_retained_round32": 16,
-    "contract_reconciled_round32": 2
+    "contract_reconciled_round32": 2,
+    "bounded_execution_repaired_round33": 1,
+    "bounded_execution_retained_round33": 12,
+    "contract_reconciled_round33": 1
   },
   "batches": {
     "4": {
@@ -889,7 +891,27 @@
       "blob": "cdcf145f496fbc4e2d8a323892d1acfebabdde70",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round33",
+      "note": "Both args and returns for each of five location kinds × all uint8 widths; 825 half-open stack interval pairs separated by an intervening register. Base fails 299; main fails 14 invalid widths; source and PR pass 3385.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "cdcf145f496fbc4e2d8a323892d1acfebabdde70",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "baseBlob": "13af965bb7d9f80c082fa84e6a69ee12684b7ee3",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "sourceBlob": "ec0c1888b10d9fb4ed4ca3bf3582f7f20dca131f",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "2c79b7c150de46d9a12c4b840ef894c73546dbb9",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a02.cpp",
+            "blob": "ba04ea852fe4a2c6a46248025fcb594a697d9260"
+          }
+        ],
+        "command": "clang++ -std=c++20 -O1 -Icpp/include -Icpp/src docs/audit/repro-pr-9993-a02.cpp cpp/src/recovery/custom_abi_spec.cpp cpp/src/recovery/func_chunk_cfg.cpp cpp/src/recovery/manual_segment_map.cpp -o /tmp/pr9993-a02 && /tmp/pr9993-a02 87",
+        "checks": 3385,
+        "note": "Both args and returns for each of five location kinds × all uint8 widths; 825 half-open stack interval pairs separated by an intervening register. Base fails 299; main fails 14 invalid widths; source and PR pass 3385."
+      }
     },
     {
       "batch": 7,
@@ -897,7 +919,27 @@
       "blob": "c0f217ccc1b1d6401704fbbb6893e487d3bba3a9",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round33",
+      "note": "An interior entry in a COLD block precedes an earlier PRIMARY even with one output, filtering detached/foreign chunks. Seven chunk caps verify count-only parity, adjacent secondary coalescing, raw offsets, ordinals and zero count on overflow. Base fails 16; source, PR, main pass 59.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "c0f217ccc1b1d6401704fbbb6893e487d3bba3a9",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "baseBlob": "c55f41d746b7c1e69d8138ba8b1ee629980d55ac",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "sourceBlob": "9310d963de565728e0389e855cf7525694926f8e",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "c0f217ccc1b1d6401704fbbb6893e487d3bba3a9",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a02.cpp",
+            "blob": "ba04ea852fe4a2c6a46248025fcb594a697d9260"
+          }
+        ],
+        "command": "clang++ -std=c++20 -O1 -Icpp/include -Icpp/src docs/audit/repro-pr-9993-a02.cpp cpp/src/recovery/custom_abi_spec.cpp cpp/src/recovery/func_chunk_cfg.cpp cpp/src/recovery/manual_segment_map.cpp -o /tmp/pr9993-a02 && /tmp/pr9993-a02 88",
+        "checks": 59,
+        "note": "An interior entry in a COLD block precedes an earlier PRIMARY even with one output, filtering detached/foreign chunks. Seven chunk caps verify count-only parity, adjacent secondary coalescing, raw offsets, ordinals and zero count on overflow. Base fails 16; source, PR, main pass 59."
+      }
     },
     {
       "batch": 8,
@@ -905,7 +947,27 @@
       "blob": "c0f217ccc1b1d6401704fbbb6893e487d3bba3a9",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "contract_reconciled_round33",
+      "note": "Entry-first behavior as in the batch 7 fix retained (including range cap 1). Batch 8 source exposes a partial count of 1 on raw-offset overflow; PR and main use the batch 7 zero-count result instead, invalidating unrepresentable concatenation in measure and write modes. Valid truncation still reports its written prefix (1), not zero. Base fails 16, batch 8 fails only those 2 overflow counts; PR/main pass 59.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "c0f217ccc1b1d6401704fbbb6893e487d3bba3a9",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "baseBlob": "c55f41d746b7c1e69d8138ba8b1ee629980d55ac",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "sourceBlob": "a52849a8fa64e1543a1ff63b0b441fcf938f6f1d",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "c0f217ccc1b1d6401704fbbb6893e487d3bba3a9",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a02.cpp",
+            "blob": "ba04ea852fe4a2c6a46248025fcb594a697d9260"
+          }
+        ],
+        "command": "clang++ -std=c++20 -O1 -Icpp/include -Icpp/src docs/audit/repro-pr-9993-a02.cpp cpp/src/recovery/custom_abi_spec.cpp cpp/src/recovery/func_chunk_cfg.cpp cpp/src/recovery/manual_segment_map.cpp -o /tmp/pr9993-a02 && /tmp/pr9993-a02 89",
+        "checks": 59,
+        "note": "Entry-first behavior as in the batch 7 fix retained (including range cap 1). Batch 8 source exposes a partial count of 1 on raw-offset overflow; PR and main use the batch 7 zero-count result instead, invalidating unrepresentable concatenation in measure and write modes. Valid truncation still reports its written prefix (1), not zero. Base fails 16, batch 8 fails only those 2 overflow counts; PR/main pass 59."
+      }
     },
     {
       "batch": 7,
@@ -1701,14 +1763,32 @@
       "blob": "2cec09c1807eccd124c905f0a479da9d5f92d974",
       "priorStatus": "review",
       "unresolvedEdits": 20,
-      "status": "partial_candidate_repair",
-      "note": "Current PR passes previously failing quoted defaults/generic parameter boundaries, declared type kind propagation and target-specific C ABI tests. Other historical hunks not fully reconciled. Still provisional.",
+      "status": "bounded_execution_repaired_round33",
+      "note": "Recovered nested Swift generic headers, collection value types, distinct standard-module spellings and explicit C ABI. Fixed default expression separators without mistaking 1<2 or nested comparisons for generic delimiters; original permissive module stripping deliberately not copied.",
       "round31Evidence": {
         "head": "b88d7c6b30a6dac73c39f19c200c234abf44afe7",
         "priorBlob": "4652f04e1112bbc6a827e590f834ad162f18b79a",
         "testedBlob": "2cec09c1807eccd124c905f0a479da9d5f92d974",
         "priorNote": "Three Swift regression families pass focused tests on detached candidate; other edits in this operation still need semantic review.",
         "priorDisposition": "partial_candidate_repair"
+      },
+      "round33Evidence": {
+        "head": "e335e77bb10836d8cec9577068616e8d0e909d16",
+        "originalBaseBlob": "cfa02a87481e83835855c9f6bd1d4acdc7710a7a",
+        "originalSourceBlob": "3b17487f31acf320b54d3393cdfe97018bfa547e",
+        "previousBlob": "2cec09c1807eccd124c905f0a479da9d5f92d974",
+        "mainBlob": "95dd93debc8796ff7525d5fc1bed18d7f0824389",
+        "testedBlob": "78869db23f8b809dc022176ec4d4bdf901a9bde1",
+        "priorNote": "Current PR passes previously failing quoted defaults/generic parameter boundaries, declared type kind propagation and target-specific C ABI tests. Other historical hunks not fully reconciled. Still provisional.",
+        "tests": {
+          "path": "tests/audit-9993-swiftinterface.test.mjs",
+          "blob": "ef84ee9477c172588d432629474eadff3ea5ee45",
+          "fixed": 14,
+          "previous": 9,
+          "original": 10,
+          "main": 3
+        },
+        "additionalChecks": "17 variant fixtures in worker; parent independently ran 14 production parser boundary inputs plus the older 15-case batch 4 replay and 25 TIL integration cases."
       }
     },
     {
@@ -1717,7 +1797,23 @@
       "blob": "80cc715cd6c37b02ae9ae7f87ecbe8108333d10b",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round33",
+      "note": "Both exact symbol paths preserve Darwin Swift _T0/__T0 and nested MSVC spellings; a nonzero WASM demangler result falls back to JS without replacing correct names. Older source failed this replay; original audit branch source and current PR pass. Main is missing the behavior in row 160 only.",
+      "round33Evidence": {
+        "head": "e335e77bb10836d8cec9577068616e8d0e909d16",
+        "baseBlob": "6c6910b70d18cfc18412372734de122f35e6a503",
+        "sourceBlob": "530e25f3f92de4196abc8c13d20c66951b3780b1",
+        "mainBlob": "65b8ff1eadeb47269c98f410e2cb4cc085ae502d",
+        "testedBlob": "80cc715cd6c37b02ae9ae7f87ecbe8108333d10b",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-b-tx-demangle.mjs",
+            "blob": "85d99e086caa2660e4b2bae90706110b156fae5b"
+          }
+        ],
+        "command": "node --test docs/audit/repro-pr-9993-b-tx-demangle.mjs",
+        "note": "Both exact symbol paths preserve Darwin Swift _T0/__T0 and nested MSVC spellings; a nonzero WASM demangler result falls back to JS without replacing correct names. Older source failed this replay; original audit branch source and current PR pass. Main is missing the behavior in row 160 only."
+      }
     },
     {
       "batch": 8,
@@ -1725,7 +1821,23 @@
       "blob": "80cc715cd6c37b02ae9ae7f87ecbe8108333d10b",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round33",
+      "note": "Itanium nested names reject missing E terminators. Swift S2i in both a label and a nominal type preserves its full spelling and repeated substitution behavior. Older source failed this replay; original audit branch source and current PR pass. Main is missing the behavior in row 160 only.",
+      "round33Evidence": {
+        "head": "e335e77bb10836d8cec9577068616e8d0e909d16",
+        "baseBlob": "6c6910b70d18cfc18412372734de122f35e6a503",
+        "sourceBlob": "39e645ae587d474e947a3321de79677f13f5a076",
+        "mainBlob": "65b8ff1eadeb47269c98f410e2cb4cc085ae502d",
+        "testedBlob": "80cc715cd6c37b02ae9ae7f87ecbe8108333d10b",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-b-tx-demangle.mjs",
+            "blob": "85d99e086caa2660e4b2bae90706110b156fae5b"
+          }
+        ],
+        "command": "node --test docs/audit/repro-pr-9993-b-tx-demangle.mjs",
+        "note": "Itanium nested names reject missing E terminators. Swift S2i in both a label and a nominal type preserves its full spelling and repeated substitution behavior. Older source failed this replay; original audit branch source and current PR pass. Main is missing the behavior in row 160 only."
+      }
     },
     {
       "batch": 4,
@@ -1837,7 +1949,23 @@
       "blob": "16397bb892f8e4e52f59187cde10c57973211686",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round33",
+      "note": "Deep clones preserve prototype, cycle and alias relationships. On failing dirty computation, undo/redo leave state, history, revision, size and interruption count unchanged, then retry successfully. Older source failed this replay; original audit branch source and current PR pass. Main is missing the behavior in row 160 only.",
+      "round33Evidence": {
+        "head": "e335e77bb10836d8cec9577068616e8d0e909d16",
+        "baseBlob": "a57141385cf28b8cc003994c2bf5c532dcd0fc00",
+        "sourceBlob": "ae8eacd79d6e2f3dc33598a59a9c5abe46c98804",
+        "mainBlob": "16397bb892f8e4e52f59187cde10c57973211686",
+        "testedBlob": "16397bb892f8e4e52f59187cde10c57973211686",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-b-tx-demangle.mjs",
+            "blob": "85d99e086caa2660e4b2bae90706110b156fae5b"
+          }
+        ],
+        "command": "node --test docs/audit/repro-pr-9993-b-tx-demangle.mjs",
+        "note": "Deep clones preserve prototype, cycle and alias relationships. On failing dirty computation, undo/redo leave state, history, revision, size and interruption count unchanged, then retry successfully. Older source failed this replay; original audit branch source and current PR pass. Main is missing the behavior in row 160 only."
+      }
     },
     {
       "batch": 7,
@@ -6317,9 +6445,9 @@
       "blob": "2162f3168b8d0526f47da54c25dcb3032bc778c6",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round33",
       "round2Index": 91,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "FEAT_BTI absent, including precedence over hasBti: all 8 valid landing combinations give exactly one BTYPE zero write without faults, 2 malformed stay partial, 3 exception-return bundles do not gain BTYPE resets. Main starts partial on valid absent-feature BTI.",
       "round2Evidence": {
         "sourceSha": "2162f3168b8d0526f47da54c25dcb3032bc778c6",
         "edits": [
@@ -6334,7 +6462,18 @@
       },
       "round3Id": "r91",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "base": "a962b98c676c43f8072908c310cdc803d12207a1",
+        "source": "a38ab1263ea4e581a305ecd6caa7c4baf352508f",
+        "pr": "2162f3168b8d0526f47da54c25dcb3032bc778c6",
+        "main": "a962b98c676c43f8072908c310cdc803d12207a1",
+        "replay": "docs/audit/repro-pr-9993-c-arm.mjs",
+        "replayBlob": "78633123fc3cb8bc2a1643e16799e52c2b286b3a",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 8,
@@ -6342,9 +6481,9 @@
       "blob": "50662910055323ba3aa34e6fb828e62692c82ab7",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round33",
       "round2Index": 92,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "144 B and BC cases (all 16 conditions plus HS/LO aliases; independent flips of condition bit, BC flag, target displacement). Only matching evidence has the direct pc+4 target. Main reports exact for mismatched b.eq predicate; PR partial.",
       "round2Evidence": {
         "sourceSha": "50662910055323ba3aa34e6fb828e62692c82ab7",
         "edits": [
@@ -6359,7 +6498,18 @@
       },
       "round3Id": "r92",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "base": "53498756e3e6a1e6893c86697ff2cb9894cc87ae",
+        "source": "ba56953359a258788e055168172901efeef5a5da",
+        "pr": "50662910055323ba3aa34e6fb828e62692c82ab7",
+        "main": "184d4b45d21ef946ab2a8995f022451361f96572",
+        "replay": "docs/audit/repro-pr-9993-c-arm.mjs",
+        "replayBlob": "78633123fc3cb8bc2a1643e16799e52c2b286b3a",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 4,
@@ -6367,9 +6517,9 @@
       "blob": "d65e560b72c4d224a7a1813f832b2b64a7dbbf71",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round33",
       "round2Index": 93,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "32 GPR/vector MOV and FMOV boundary combinations: only width-matched MOV and FMOV v9.d[1],x5 lane merge accepted. Both V9/X5 read and full V9 merge written. Main exacts unencodable v9.s[3] FMOV, PR correctly keeps partial.",
       "round2Evidence": {
         "sourceSha": "d65e560b72c4d224a7a1813f832b2b64a7dbbf71",
         "edits": [
@@ -6384,7 +6534,18 @@
       },
       "round3Id": "r93",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "base": "2a3163287a316ca4fb05fca19a7deeecfaf40f27",
+        "source": "a9bd81c637669cb063e4e7abb17681346103fa63",
+        "pr": "d65e560b72c4d224a7a1813f832b2b64a7dbbf71",
+        "main": "a9bd81c637669cb063e4e7abb17681346103fa63",
+        "replay": "docs/audit/repro-pr-9993-c-arm.mjs",
+        "replayBlob": "78633123fc3cb8bc2a1643e16799e52c2b286b3a",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 8,
@@ -6417,7 +6578,18 @@
       "blob": "e9eb926453927d921c111f720b406bf432599a03",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round33",
+      "note": "65 isolated signatures verify output mask, masked bytes and carried ADRP register mask across call vs branch, GPR vs FP/prefetch literals and unsigned loads, shifted ADD, pair and single addressing/writeback incl v1. Main lacks returned ADRP state; PR matches all bit-level expectations.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "unresolved",
+        "base": "5435aa8d8cc8f24dc4ba766006f0ad7b2f9b0a68",
+        "source": "660caf73affce04663a3be49eeb935e32bbb1d66",
+        "pr": "e9eb926453927d921c111f720b406bf432599a03",
+        "main": "660caf73affce04663a3be49eeb935e32bbb1d66",
+        "replay": "docs/audit/repro-pr-9993-c-arm.mjs",
+        "replayBlob": "78633123fc3cb8bc2a1643e16799e52c2b286b3a"
+      }
     },
     {
       "batch": 8,
@@ -6425,9 +6597,9 @@
       "blob": "76de807811094cb7bc61ee01e868eeaf733105ae",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round33",
       "round2Index": 95,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "LD1 .1D with and without post-index returns exact lower bytes and zeros upper bytes, advances base only on post. Explicit x0 and wrapped-zero GPR do not run on mask-less WASM, nonzero is allowed; modern stub observes 0xc0000005 before run. Main does not provide LD1 vector and runs with unrepresentable zero. Keep AH=0 FMADD inf*0+qNaN default, not the original incorrect payload change; inf*1 preserves payload as contrast. Existing #9993 regression also passed.",
       "round2Evidence": {
         "sourceSha": "76de807811094cb7bc61ee01e868eeaf733105ae",
         "edits": [
@@ -6442,7 +6614,18 @@
       },
       "round3Id": "r95",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "base": "b97df4e16fb80ed3bb3271755651b9ec6b151ebe",
+        "source": "56f516a2829ac087491445bc763dd767cac74eb2",
+        "pr": "76de807811094cb7bc61ee01e868eeaf733105ae",
+        "main": "b97df4e16fb80ed3bb3271755651b9ec6b151ebe",
+        "replay": "docs/audit/repro-pr-9993-c-arm.mjs",
+        "replayBlob": "78633123fc3cb8bc2a1643e16799e52c2b286b3a",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 4,
@@ -6450,7 +6633,18 @@
       "blob": "45b2c405f347767dcd6ba97fea675aea131b17fb",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round33",
+      "note": "Both early and later ARM64e shape edits preserved: 86 sign/auth/strip/PACGA inputs cover explicit and implicit counts, unavailable destinations and SP/ZR operand contrasts. Every invalid case partial with no writes/intrinsics, all legal cases exact-with-intrinsic on both main and PR.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "unresolved",
+        "base": "c70b70a6f679473b5a5dbfb6c500a8e669d7b27d",
+        "source": "68b60382e21cfc04de64e579fd48c62bc0da64de",
+        "pr": "45b2c405f347767dcd6ba97fea675aea131b17fb",
+        "main": "45b2c405f347767dcd6ba97fea675aea131b17fb",
+        "replay": "docs/audit/repro-pr-9993-c-arm.mjs",
+        "replayBlob": "78633123fc3cb8bc2a1643e16799e52c2b286b3a"
+      }
     },
     {
       "batch": 8,
@@ -6458,7 +6652,18 @@
       "blob": "45b2c405f347767dcd6ba97fea675aea131b17fb",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round33",
+      "note": "Both early and later ARM64e shape edits preserved: 86 sign/auth/strip/PACGA inputs cover explicit and implicit counts, unavailable destinations and SP/ZR operand contrasts. Every invalid case partial with no writes/intrinsics, all legal cases exact-with-intrinsic on both main and PR.",
+      "round33Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "unresolved",
+        "base": "c70b70a6f679473b5a5dbfb6c500a8e669d7b27d",
+        "source": "2d0cbb2f4c07173952cac2f413638adefaa6c7b2",
+        "pr": "45b2c405f347767dcd6ba97fea675aea131b17fb",
+        "main": "45b2c405f347767dcd6ba97fea675aea131b17fb",
+        "replay": "docs/audit/repro-pr-9993-c-arm.mjs",
+        "replayBlob": "78633123fc3cb8bc2a1643e16799e52c2b286b3a"
+      }
     },
     {
       "batch": 8,
@@ -8976,5 +9181,14 @@
         "command": "node docs/audit/repro-pr-9993-a01.mjs"
       }
     ]
+  },
+  "round33": {
+    "head": "e335e77bb10836d8cec9577068616e8d0e909d16",
+    "previousLedger": "edf987a7a8e4647cd63039d01c88da874f4ddd33",
+    "resolvedUnresolved": 13,
+    "resolvedProvisional": 1,
+    "remaining": 386,
+    "provisional": 0,
+    "execution": "Node 24.24.0 direct production parser and TIL tests; independent parent boundary replay. No formal CI result asserted for this change. Independently re-ran the native ABI/chunk fixture (3385 ABI and 59 chunk checks, with two historical contract comparisons) and three symbol/transaction fixtures. Contract reconciliations are not counted as historical byte equivalence. ARM64 C2 exact source replay reproduced seven audited rows; additional system-register probes also passed but their unmatched historical contract was not closed. Related registered tests 85/85."
   }
 }

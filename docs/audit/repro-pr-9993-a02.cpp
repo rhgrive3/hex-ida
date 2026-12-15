@@ -1,0 +1,101 @@
+// Bounded #9993 replay. Build with the two production recovery units; see ledger.
+#include "hex_manual_recovery.hpp"
+#include "hex_core/hex_core.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
+
+static int checks;
+static int failed;
+static void test(bool condition, const char *label) {
+  ++checks;
+  if (!condition && ++failed <= 4) std::fprintf(stderr, "%d: %s\n", checks, label);
+}
+
+static void abi() {
+  HexCustomAbiSpec spec{};
+  spec.func_va = 0x1000;
+  for (uint8_t kind = 1; kind <= 5; ++kind) {
+    bool pair = kind == HEX_ABILOC_GPR_PAIR || kind == HEX_ABILOC_FPR_PAIR;
+    for (unsigned w = 0; w < 256; ++w) {
+      bool valid = w == 8 || (!pair && (w == 1 || w == 2 || w == 4))
+                   || (kind != HEX_ABILOC_GPR && w == 16);
+      auto expected = valid ? HEX_OK : HEX_ERR_INVALID_ARG;
+      spec.arg_count = 1;
+      spec.ret_count = 0;
+      spec.ret_loc = {};
+      spec.arg_locs[0] = {kind, 2, 3, static_cast<uint8_t>(w), 0, 0};
+      test(hex_custom_abi_set(&spec) == expected, "argument width");
+      spec.arg_count = 0;
+      spec.ret_count = pair ? 2 : 1;
+      spec.ret_loc = spec.arg_locs[0];
+      test(hex_custom_abi_set(&spec) == expected, "return width");
+    }
+  }
+  spec.ret_count = 0;
+  spec.ret_loc = {};
+  spec.arg_count = 3;
+  spec.arg_locs[1] = {HEX_ABILOC_GPR, 2, 0, 8, 0, 0};
+  for (uint8_t a : {1, 2, 4, 8, 16}) {
+    for (uint8_t b : {1, 2, 4, 8, 16}) {
+      for (int16_t offset = 0; offset <= 32; ++offset) {
+        spec.arg_locs[0] = {HEX_ABILOC_STACK, 0, 0, a, 16, 0};
+        spec.arg_locs[2] = {HEX_ABILOC_STACK, 0, 0, b, offset, 0};
+        bool disjoint = (offset + b <= 16 || 16 + a <= offset);
+        test(hex_custom_abi_set(&spec) == (disjoint ? HEX_OK : HEX_ERR_INVALID_ARG),
+             "stack ranges across intervening register");
+      }
+    }
+  }
+}
+
+static void chunks() {
+  constexpr uint64_t owner = 0x2010;
+  const auto add = [](HexFuncChunk c) { test(hex_func_chunk_add(&c) == HEX_OK, "insert"); };
+  hex_func_chunk_reset();
+  add({owner, 0x1000, 0x1010, HEX_CHUNK_PRIMARY, 0});
+  add({owner, 0x1020, 0x1030, HEX_CHUNK_PRIMARY, HEX_CHUNK_FLAG_DETACHED});
+  add({0x1500, 0x1500, 0x1510, HEX_CHUNK_PRIMARY, 0});
+  add({owner, 0x3000, 0x3008, HEX_CHUNK_COLD_BLOCK, 0});
+  add({owner, 0x2000, 0x2020, HEX_CHUNK_COLD_BLOCK, 0});
+  add({owner, 0x3008, 0x3010, HEX_CHUNK_COLD_BLOCK, 0});
+  uint32_t count = 1234;
+  HexFuncChunkRange ranges[4]{};
+  for (unsigned cap : {0u, 1u, 2u, 3u, 4u, 128u, 129u}) {
+    const unsigned n = cap == 1 || cap == 2 ? cap : 3u;
+    const auto status = cap > 0 && cap < 4 ? HEX_ERR_RESOURCE_LIMIT : HEX_OK;
+    test(hex_func_chunk_merge_cfg_ranges(owner, cap, nullptr, 0, &count) == status, "measure status");
+    test(count == n, "measure count");
+    test(hex_func_chunk_merge_cfg_ranges(owner, cap, ranges, 4, &count) == status, "write status");
+    test(count == n, "write count");
+    test(ranges[0].start_va == 0x2000 && ranges[0].end_va == 0x2020 &&
+         !ranges[0].raw_offset && !ranges[0].chunk_ord, "entry before earlier primary");
+    if (n >= 2) test(ranges[1].start_va == 0x1000 && ranges[1].raw_offset == 0x20
+                     && ranges[1].chunk_ord == 1, "primary second");
+    if (n >= 3) test(ranges[2].start_va == 0x3000 && ranges[2].raw_offset == 0x30
+                     && ranges[2].end_va == (cap == 3 ? 0x3008 : 0x3010), "adjacent secondary");
+  }
+  test(hex_func_chunk_merge_cfg_ranges(owner, 0, ranges, 1, &count) == HEX_ERR_RESOURCE_LIMIT
+       && count == 1 && ranges[0].start_va == 0x2000, "output truncation");
+  hex_func_chunk_reset();
+  add({owner, 0x2000, 0x2020, HEX_CHUNK_PRIMARY, 0});
+  add({owner, 0x3000, 0x100003000ULL, HEX_CHUNK_COLD_BLOCK, 0});
+  for (unsigned measure : {0u, 1u}) {
+    count = 987;
+    auto code = hex_func_chunk_merge_cfg_ranges(owner, 0, measure ? nullptr : ranges, 4, &count);
+    test(code == HEX_ERR_RESOURCE_LIMIT, "raw-offset overflow");
+    std::printf("overflow[%u]: count=%u\n", measure, count);
+    test(count == 0, "invalid concatenated size invalidates count, unlike output truncation");
+  }
+}
+
+int main(int argc, char **argv) {
+  if (argc != 2) return 2;
+  switch (std::atoi(argv[1])) {
+    case 87: abi(); break;
+    case 88: case 89: chunks(); break;
+    default: return 2;
+  }
+  std::printf("A%s: checks=%d failed=%d\n", argv[1], checks, failed);
+  return failed ? 1 : 0;
+}

@@ -64,13 +64,23 @@ function mapSwiftTypeToHex(typeStr, typeNameToTid) {
   }
   const unqualified = clean.startsWith('Swift.') ? clean.slice(6) : clean;
   if (SWIFT_TYPE_MAP.has(unqualified)) return SWIFT_TYPE_MAP.get(unqualified);
+  // #9993 batch 8: retain qualified SDK CGFloat, but never coerce
+  // Models.Int to Swift.Int by stripping an arbitrary module name.
+  if (unqualified === 'CoreGraphics.CGFloat' || unqualified === 'Foundation.CGFloat') {
+    return SWIFT_TYPE_MAP.get('CGFloat');
+  }
   if (unqualified.startsWith('UnsafePointer<')) {
     return hexPtr(TIL_PRIM.VOID, { isConst: true });
   }
   if (unqualified.startsWith('UnsafeMutablePointer<')) {
     return hexPtr(TIL_PRIM.VOID);
   }
-  if (unqualified.startsWith('UnsafeBufferPointer<') || unqualified.startsWith('UnsafeRawBufferPointer')) {
+  // #9993 batch 8: Swift collections are values, not ObjC references.
+  // Likewise [String: Int] and Swift.Optional<Array<Int>>. The opaque
+  // struct tag describes kind only (audit-9993-swiftinterface.test.mjs).
+  if (unqualified.startsWith('UnsafeBufferPointer<') || unqualified === 'UnsafeRawBufferPointer' ||
+      /^(?:Range|ClosedRange|Result|ContiguousArray|ArraySlice)</.test(unqualified) ||
+      unqualified === 'String' || /^(?:Array|Dictionary|Set)</.test(unqualified) || unqualified.startsWith('[')) {
     return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, kindTag: HEX_KIND.STRUCT });
   }
   const baseName = clean.split('<')[0].split('.').pop();
@@ -81,60 +91,49 @@ function mapSwiftTypeToHex(typeStr, typeNameToTid) {
   return makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
 }
 
-// PR #9993 audit reconciliation: a quoted default containing a comma/colon
-// must not invent a parameter; a function-type arrow must not close a generic.
-// Regression: tests/v6-track06-til-hub.test.mjs (Swift audit parameter boundaries).
-function splitTopLevelParams(paramListStr) {
+// #9993: in a default, '<' and '>' may be comparisons (even 1<2),
+// shifts or generic arguments. Do not let them escape the parameter list
+// or close a tuple. After '=', accept only a top-level comma introducing
+// a parameter (label [localName]:), not the comma in Pair<Int, Bool>().
+// Tests: audit-9993-swiftinterface.test.mjs (default expressions).
+function splitTopLevelParams(text) {
   const parts = [];
-  let cur = '';
-  let depth = 0;
+  const nextParam = /\s*(?:`[^`]+`|[\p{L}_][\p{L}\p{N}_]*)(?:\s+(?:`[^`]+`|[\p{L}_][\p{L}\p{N}_]*))?\s*:/uy;
+  let start = 0;
+  let defaultStart = -1;
+  let groups = 0;
+  let angles = 0;
   let inStr = false;
-  for (let i = 0; i < paramListStr.length; i++) {
-    const ch = paramListStr[i];
-    if (inStr) {
-      cur += ch;
-      if (ch === '\\' && i + 1 < paramListStr.length) { cur += paramListStr[++i]; continue; }
-      if (ch === '"') inStr = false;
-      continue;
+  for (let i = 0; i <= text.length; i++) {
+    const ch = text[i];
+    if (i < text.length) {
+      if (inStr) {
+        if (ch === '\\') i++;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '-' && text[i + 1] === '>') { i++; continue; }
+      if (ch === '(' || ch === '[' || ch === '{') groups++;
+      else if (ch === ')' || ch === ']' || ch === '}') groups = Math.max(0, groups - 1);
+      if (groups) continue;
+      if (defaultStart < 0) {
+        if (ch === '<') angles++;
+        else if (ch === '>') angles = Math.max(0, angles - 1);
+        else if (!angles && ch === '=') defaultStart = i;
+      }
+      if (ch !== ',' || angles) continue;
+      if (defaultStart >= 0) {
+        nextParam.lastIndex = i + 1;
+        if (!nextParam.test(text)) continue;
+      }
     }
-    if (ch === '"') { inStr = true; cur += ch; continue; }
-    if (ch === '-' && paramListStr[i + 1] === '>') {
-      cur += '->';
-      i++;
-      continue;
-    }
-    if (ch === '(' || ch === '<' || ch === '[') depth++;
-    else if (ch === ')' || ch === '>' || ch === ']') depth = Math.max(0, depth - 1);
-    else if (ch === ',' && depth === 0) {
-      if (cur.trim()) parts.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    cur += ch;
+    const part = text.slice(start, defaultStart >= 0 ? defaultStart : i).trim();
+    if (part) parts.push(part);
+    start = i + 1;
+    defaultStart = -1;
   }
-  if (cur.trim()) parts.push(cur.trim());
   return parts;
-}
-
-function stripDefaultValue(typeAndDefault) {
-  let depth = 0;
-  let inStr = false;
-  for (let i = 0; i < typeAndDefault.length; i++) {
-    const ch = typeAndDefault[i];
-    if (inStr) {
-      if (ch === '\\') { i++; continue; }
-      if (ch === '"') inStr = false;
-      continue;
-    }
-    if (ch === '"') { inStr = true; continue; }
-    if (ch === '-' && typeAndDefault[i + 1] === '>') { i++; continue; }
-    if (ch === '(' || ch === '<' || ch === '[') depth++;
-    else if (ch === ')' || ch === '>' || ch === ']') depth = Math.max(0, depth - 1);
-    else if (ch === '=' && depth === 0) {
-      return typeAndDefault.slice(0, i).trim();
-    }
-  }
-  return typeAndDefault.trim();
 }
 
 function parseSwiftParams(paramListStr) {
@@ -146,13 +145,13 @@ function parseSwiftParams(paramListStr) {
     const lhs = p.slice(0, colonIdx).trim().split(/\s+/);
     const label = lhs[0] || '_';
     const localName = lhs.length > 1 ? lhs[1] : label;
-    const typeStr = stripDefaultValue(p.slice(colonIdx + 1));
+    const typeStr = p.slice(colonIdx + 1).trim();
     params.push({ label, name: localName, type: typeStr });
   }
   return params;
 }
 
-const MAX_SWIFT_SCAN_DEPTH = 64;
+export const SWIFT_PARSER_MAX_DEPTH = 64;
 
 function stripSwiftComments(text) {
   let out = '';
@@ -260,6 +259,27 @@ function findMatchingBrace(text, openIdx) {
   return text.length - 1;
 }
 
+// #9993: a single [^>]* truncates Sequence<Result<Int, Error>> and
+// Container<(Int) -> Bool>. Skip a balanced generic clause before the
+// parameter list, leaving operator names intact. See the nested-generic test.
+function parameterListStart(header, start) {
+  let i = start;
+  while (i < header.length && /\s/.test(header[i])) i++;
+  if (header[i] === '<') {
+    let nesting = 1;
+    i++;
+    while (i < header.length && nesting) {
+      if (header[i] === '-' && header[i + 1] === '>') { i += 2; continue; }
+      if (header[i] === '<') nesting++;
+      else if (header[i] === '>') nesting--;
+      i++;
+    }
+    if (nesting) return -1;
+    while (i < header.length && /\s/.test(header[i])) i++;
+  }
+  return header[i] === '(' ? i : -1;
+}
+
 function deriveObjcSelector(rawFnName, params) {
   if (!params || params.length === 0) return rawFnName;
   let sel = rawFnName;
@@ -279,7 +299,7 @@ function deriveObjcSelector(rawFnName, params) {
 /**
  * Parses a Swift .swiftinterface source file.
  */
-export function parseSwiftInterface(source, { moduleName: overrideModule = '', maxDepth = MAX_SWIFT_SCAN_DEPTH } = {}) {
+export function parseSwiftInterface(source, { moduleName: overrideModule = '', maxDepth = SWIFT_PARSER_MAX_DEPTH } = {}) {
   const text = String(source || '').replace(/\r\n?/g, '\n');
 
   // Extract header metadata comments
@@ -375,8 +395,10 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
         }
         if (ch === '(') parenDepth++;
         else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
-        else if (ch === '<') angleDepth++;
-        else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1);
+        // #9993: only track outer clauses here; '<' inside parameters
+        // may be a comparison in a default and has no matching '>'.
+        else if (parenDepth === 0 && ch === '<') angleDepth++;
+        else if (parenDepth === 0 && ch === '>') angleDepth = Math.max(0, angleDepth - 1);
         else if (parenDepth === 0 && angleDepth === 0 && (ch === '{' || ch === '\n')) {
           break;
         }
@@ -458,9 +480,10 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
       }
 
       // Function or init declaration (skip body; balanced param parens + rethrows for HEX-749)
-      const funcHeadM = /^(?:(?:public|open|static|class|final|override|mutating|nonmutating|convenience|required|nonisolated|prefix|postfix|infix)\s+)*(func\s+([A-Za-z0-9_`]+|[+\-*/%=!<>&|^~?.]+)|init\??)(?:<[^>]*>)?\s*\(/.exec(header);
+      const funcHeadM = /^(?:(?:public|open|static|class|final|override|mutating|nonmutating|convenience|required|nonisolated|prefix|postfix|infix)\s+)*(func\s+(`[^`]+`|[A-Za-z0-9_]+|[+\-*/%=!<>&|^~?.]+)|init\??)/.exec(header);
       if (funcHeadM) {
-        const openParenIdx = funcHeadM[0].length - 1;
+        const openParenIdx = parameterListStart(header, funcHeadM[0].length);
+        if (openParenIdx < 0) continue;
         let pd = 0;
         let closeParenIdx = -1;
         let inPStr = false;
@@ -579,7 +602,10 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
         paramHexTypes,
         flags: 0,
         fmtArgIdx: 0xFF,
-        callConv: cCallConv,
+        // #9993: prefer an explicit C convention on imported records;
+        // Swift calling conventions belong only on the normalized entry.
+        callConv: f.callConv === CALL_CONV.AAPCS64 || f.callConv === CALL_CONV.SYSV_X64_WIN64
+          ? f.callConv : cCallConv,
       });
     }
 
