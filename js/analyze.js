@@ -270,12 +270,14 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
   };
   const cancelPrefetched = () => {
     for (const p of prefetched.values()) {
-      if (typeof p?.cancel === 'function') {
-        try {
-          p.cancel();
-        } catch (err) {
-          console.warn('[analyze] prefetch cancel failed:', err);
-        }
+      // #9993: lookup can itself throw. Guard each hook independently so it
+      // cannot mask the read error or strand the rest of the prefetch window
+      // (tests/audit-9993-prefetch-lifecycle.test.mjs).
+      try {
+        const cancel = p?.cancel;
+        if (typeof cancel === 'function') cancel.call(p);
+      } catch (err) {
+        console.warn('[analyze] prefetch cancel failed:', err);
       }
     }
     prefetched.clear();

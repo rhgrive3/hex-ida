@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { showSearch, unifiedSearch } from '../js/ui/panels/search.js';
 import { t } from '../js/i18n.js';
+import { closeAllSheets } from '../js/ui.js';
 
 function installFakeDom() {
   class FakeClassList {
@@ -90,6 +91,7 @@ function installFakeDom() {
       this.attributes.set(k, String(v));
       if (k === 'id') this.id = String(v);
     }
+    removeAttribute(k) { this.attributes.delete(k); }
     getAttribute(k) { return this.attributes.get(k) ?? null; }
     addEventListener(type, fn) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
@@ -213,4 +215,163 @@ test('#9993: stop during a later page preserves the count of retained search mat
   await flush();
   assert.ok(body.querySelectorAll('.hint').some(n=>n.textContent===t('search.stopped',{n:2})));
   body.querySelector('.sheet-done')?.click();
+});
+
+// Frozen audit row 387. Synthetic names only: no document, backend or network.
+test('#9993 387: signed label captions keep their sign before the prefix', () => {
+  const fields = [-42, '-17', 0, 17, null].map((offset, i) => ({name:'orchard_' + i, offset}));
+  const rows = unifiedSearch({fields}, 'orchard').items;
+  assert.deepEqual(fields.map(f => rows.find(r => r.name === f.name)?.sub),
+    ['-0x2a', '-0x11', '+0x0', '+0x11', '']);
+});
+
+function openOrchardList(ctx, multi = false) {
+  closeAllSheets();
+  const {body} = installFakeDom();
+  const region = {id:'orchard', name:'Orchard', size:64n};
+  const regions = multi ? [region, {id:'herbs', name:'Herbs', size:64n}] : [region];
+  const state = {currentRegion:region, regions, searchScope:multi ? 'all' : 'current', searchKind:'text', searchQuery:'orchard'};
+  const calls = [];
+  showSearch({
+    store:{get:k => state[k], set:p => Object.assign(state, p)},
+    analysisQueries:{
+      snapshot:async () => ({}),
+      search:(_s, {regionId}, {offset}, {onProgress}) => new Promise((resolve, reject) => {
+        calls.push({regionId, offset, onProgress, reject, respond(names, next = null) {
+          resolve({value:names.map(text => ({text})), completeness:'complete', page:{next}});
+        }});
+      }),
+    },
+  });
+  ctx.after(() => closeAllSheets());
+  const go = body.querySelector('.field').querySelector('button');
+  const more = () => body.querySelectorAll('.tappable').find(b => b.textContent === t('search.showMore', {n:150}));
+  const hint = (key, n) => body.querySelectorAll('.hint').some(b => b.textContent === t(key, {n}));
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  return {body, calls, go, more, hint, flush};
+}
+
+test('#9993 387: stop reports accumulated rows, not progress hits, and a fresh run starts at zero', async ctx => {
+  const {calls, go, more, hint, flush} = openOrchardList(ctx);
+  go.click(); await flush();
+  calls[0].respond(['orchard apple', 'orchard pear'], 2); await flush();
+  more().click(); await flush();
+  calls[1].respond(['orchard kiwi', 'orchard mango', 'orchard lime'], 5); await flush();
+  more().click(); await flush();
+  assert.deepEqual(calls.map(c => c.offset), [0,2,5]);
+  calls[2].onProgress({done:2, all:10, hits:99});
+  go.click();
+  assert.ok(hint('search.stopped', 5));
+  go.click(); await flush();
+  calls[2].respond(['orchard stale']); await flush();
+  assert.equal(go.textContent, t('btn.stop'));
+  go.click(); assert.ok(hint('search.stopped', 0));
+  calls[3].respond([]); await flush();
+  assert.ok(hint('search.stopped', 0));
+});
+
+test('#9993 387: late final page after stop remains available for a single retry', async ctx => {
+  const {body, calls, go, more, hint, flush} = openOrchardList(ctx);
+  go.click(); await flush();
+  calls[0].respond(['orchard peach'], 1); await flush();
+  more().click(); await flush();
+  go.click();
+  calls[1].respond(['orchard stale']); await flush();
+  assert.ok(hint('search.stopped', 1));
+  assert.equal(body.textContent.includes('orchard stale'), false);
+  assert.ok(more(), 'a stopped last page must not remove the retry control');
+  more().click(); await flush();
+  assert.deepEqual(calls.map(c => c.offset), [0,1,1]);
+  calls[2].respond(['orchard pear']); await flush();
+  assert.equal(body.textContent.includes('orchard stale'), false);
+  assert.ok(hint('search.count', 2));
+  assert.equal(body.textContent.split('orchard pear').length - 1, 1);
+  assert.equal(more(), undefined);
+});
+
+test('#9993 387: aborted loading on a later page replaces the progress hint with retained count', async ctx => {
+  const {calls, go, more, hint, flush} = openOrchardList(ctx);
+  go.click(); await flush();
+  calls[0].respond(['orchard plum'], 1); await flush();
+  more().click(); await flush();
+  calls[1].onProgress({done:2, all:10, hits:99});
+  assert.ok(hint('search.searchingN', 99));
+  calls[1].reject(Object.assign(new Error('cancelled'), {name:'AbortError'})); await flush();
+  assert.ok(hint('search.stopped', 1));
+  assert.equal(go.textContent, t('btn.find'));
+  assert.ok(more());
+});
+
+for (const outcome of ['resolve', 'reject']) {
+  test(`#9993 387: Stop then resume a middle page after late ${outcome} without skipped or duplicate rows`, async ctx => {
+    const {body, calls, go, more, hint, flush} = openOrchardList(ctx);
+    go.click(); await flush();
+    calls[0].respond(['orchard apple', 'orchard lime'], 2); await flush();
+    const loadingButton = more();
+    loadingButton.click(); loadingButton.click(); await flush();
+    assert.equal(calls.length, 2);
+    assert.equal(loadingButton.getAttribute('aria-busy'), 'true');
+    go.click();
+    calls[1].onProgress({done:5, all:10, hits:42});
+    if (outcome === 'resolve') calls[1].respond(['orchard stale'], 3);
+    else calls[1].reject(Object.assign(new Error('cancelled'), {name:'AbortError'}));
+    await flush();
+    assert.ok(hint('search.stopped', 2));
+    assert.equal(go.textContent, t('btn.find'));
+    assert.equal(more().getAttribute('aria-busy'), 'false');
+    assert.equal(more().getAttribute('aria-disabled'), 'false');
+    more().click(); await flush();
+    assert.deepEqual(calls.map(c => c.offset), [0,2,2]);
+    calls[2].respond(['orchard kiwi'], 3); await flush();
+    assert.ok(hint('search.count', 3));
+    more().click(); await flush();
+    assert.deepEqual(calls.map(c => c.offset), [0,2,2,3]);
+    calls[3].respond(['orchard peach']); await flush();
+    assert.ok(hint('search.count', 4));
+    assert.equal(go.textContent, t('btn.find'));
+    assert.equal(more(), undefined);
+    assert.equal(body.textContent.includes('orchard stale'), false);
+    for (const name of ['apple', 'lime', 'kiwi', 'peach']) {
+      assert.equal(body.textContent.split('orchard ' + name).length - 1, 1, name);
+    }
+  });
+}
+
+test('#9993 387: a page spanning two lists keeps the first list tail through repeated stops', async ctx => {
+  const {body, calls, go, more, hint, flush} = openOrchardList(ctx, true);
+  go.click(); await flush();
+  calls[0].respond(Array.from({length:1000}, (_, n) => 'orchard apple ' + n), 1000);
+  await flush();
+  for (let remaining = 850; remaining > 0; remaining -= 150) {
+    const label = t('search.showMore', {n:Math.min(remaining, 150)});
+    const button = body.querySelectorAll('.tappable').find(b => b.textContent === label);
+    assert.ok(button, label);
+    button.click();
+  }
+  assert.equal(calls.length, 1);
+  more().click(); await flush();
+  calls[1].respond(['orchard pear']); await flush();
+  assert.equal(calls[2].regionId, 'herbs');
+  for (const n of [2,3]) {
+    go.click();
+    if (n === 2) calls[n].respond(['orchard stale']);
+    else calls[n].reject(Object.assign(new Error('cancelled'), {name:'AbortError'}));
+    await flush();
+    assert.ok(hint('search.stopped', 1000));
+    assert.equal(body.textContent.includes('orchard pear'), false);
+    assert.equal(body.textContent.includes('orchard stale'), false);
+    assert.ok(more());
+    more().click(); await flush();
+  }
+  assert.deepEqual(calls.map(c => [c.regionId, c.offset]), [
+    ['orchard', 0], ['orchard', 1000], ['herbs', 0], ['herbs', 0], ['herbs', 0],
+  ]);
+  calls[4].respond(['orchard basil']); await flush();
+  assert.ok(hint('search.count', 1002));
+  const labels = body.textContent;
+  assert.equal(labels.split('orchard pear').length - 1, 1);
+  assert.equal(labels.split('orchard basil').length - 1, 1);
+  assert.ok(labels.indexOf('orchard pear') < labels.indexOf('orchard basil'));
+  assert.equal(labels.includes('orchard stale'), false);
+  assert.equal(more(), undefined);
 });

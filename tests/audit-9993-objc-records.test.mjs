@@ -1,8 +1,9 @@
-// PR #9993 B198/B199: tiny, synthetic Objective-C declarations.
+// PR #9993 B198–200: tiny, synthetic Objective-C declarations.
 // Top-level slots and child records have separate limits under #8691.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { methodList, parseObjcExtendedMetadata } from '../js/apple/objc-metadata.js';
+import { buildAppleRuntimeIndex, resolveAppleCall } from '../js/apple/runtime.js';
 
 function declarations() {
   const bytes = new Uint8Array(4096), view = new DataView(bytes.buffer);
@@ -112,5 +113,79 @@ test('199 bounded child output preserves its owner and never reports an incomple
     assert.equal(result.protocols[0].completeness.complete, limit === 3);
     assert.equal(result.completeness.complete, limit === 3);
     assert.equal(!!result.completeness.budgetExhausted, limit === 2);
+  }
+});
+
+// B200: use two equally named declarations at distinct addresses. This makes
+// a wrong class/instance fallback visible even when the label looks plausible.
+function cardIndex() {
+  return buildAppleRuntimeIndex({
+    objc: {
+      classes: [{ name: 'Card', superName: null, methods: [{ sel: 'title', addr: 8n }],
+        classMethods: [{ sel: 'title', addr: 16n }] }],
+      categories: [], protocols: [],
+      runtimeCompleteness: {
+        complete: true, classes: { complete: true }, categories: { complete: true }, protocols: { complete: true },
+      },
+    },
+    selectorStubs: [{ address: 24n, selector: 'title' },
+      { address: 32n, selector: 'title' }, { address: 32n, selector: 'name' }],
+  });
+}
+
+test('200 unmatched optional pointer cannot erase an explicit message label or a resolved stub', () => {
+  const index = cardIndex();
+  for (const classMethod of [true, false]) {
+    for (const target of [{ impTarget: 48n }, { functionPointer: 48n }]) {
+      for (const reference of [{ selector: 'title' }, { stubAddress: 24n }]) {
+        const result = resolveAppleCall(index, { kind: 'message', receiver: 'card', receiverType: 'Card',
+          classMethod, ...target, ...reference });
+        assert.equal(result.kind, 'message');
+        assert.equal(result.message.text, '[card title]');
+        assert.equal(result.resolved.imp, classMethod ? 16n : 8n);
+        assert.equal(result.resolved.classMethod, classMethod);
+      }
+    }
+  }
+});
+
+test('200 ambiguous message stub keeps both labels without selecting a declaration', () => {
+  const result = resolveAppleCall(cardIndex(), {
+    kind: 'message', stubAddress: 32n, receiver: 'card', classMethod: false, impTarget: 48n,
+  });
+  assert.equal(result.kind, 'message');
+  assert.equal(result.message, null);
+  assert.equal(result.resolved, null);
+  assert.equal(result.selectorResolution.ambiguous, true);
+  assert.deepEqual(result.candidates.map(c => c.selector).sort(), ['name', 'title']);
+});
+
+test('200 direct evidence with a contradictory method kind never borrows the other address', () => {
+  const index = cardIndex();
+  for (const classMethod of [false, true]) {
+    for (const kind of ['imp', 'function-pointer']) {
+      const result = resolveAppleCall(index, { runtime: 'objc', kind, selector: 'title',
+        classMethod, receiverType: 'Card', target: classMethod ? 8n : 16n });
+      assert.equal(result.kind, 'imp');
+      assert.equal(result.text, null);
+      assert.equal(result.resolved, null);
+      assert.deepEqual(result.candidates, []);
+    }
+  }
+});
+
+test('200 matching direct declarations and named message entry points retain distinct labels', () => {
+  const index = cardIndex();
+  for (const classMethod of [false, true]) {
+    const input = { runtime: 'objc', selector: 'title', receiver: 'card', receiverType: 'Card',
+      classMethod, impTarget: classMethod ? 16n : 8n };
+    const direct = resolveAppleCall(index, input);
+    assert.equal(direct.kind, 'imp');
+    assert.equal(direct.text, (classMethod ? '+' : '-') + '[Card title]');
+    assert.equal(direct.resolved.imp, input.impTarget);
+    const named = resolveAppleCall(index, { ...input, name: '_objc_msgSend' });
+    assert.equal(named.kind, 'message');
+    assert.equal(named.message.text, '[card title]');
+    assert.equal(named.resolved.imp, input.impTarget);
   }
 });

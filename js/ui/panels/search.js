@@ -336,6 +336,8 @@ export function createSearchPager(queries, snapshot, query) {
     if (done) return { value:[], completeness, done:true };
     const currentOffset = offset;
     const response = await queries.search(snapshot, query, { offset:currentOffset, limit:SEARCH_PAGE_LIMIT }, options);
+    // A provider may resolve after Stop. Do not consume an undisplayed page.
+    if (options.signal?.aborted) throw Object.assign(new Error('Search stopped'), { name:'AbortError' });
     const value = Array.isArray(response?.value) ? response.value : [];
     if (response?.completeness === 'unsupported') {
       completeness = 'unsupported';
@@ -375,12 +377,16 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
   let currentPager = null;
   let completeness = 'complete';
   let done = listRegions.length === 0;
+  // A display page can span lists. Preserve any already-consumed prefix if
+  // a later list is interrupted, and deliver it exactly once on retry.
+  let pendingRows = [];
   return {
     get hasMore() { return !done; },
     get completeness() { return completeness; },
     async next(options = {}) {
       if (done) return { value: [], completeness, done: true };
-      const value = [];
+      const value = pendingRows;
+      pendingRows = [];
       while (idx < listRegions.length && value.length < SEARCH_PAGE_LIMIT) {
         const reg = listRegions[idx];
         if (!currentPager) {
@@ -395,6 +401,9 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
                 options.onProgress({ done: idx + frac, all: listRegions.length, hits: (p?.hits || 0) + value.length });
               }
             : undefined,
+        }).catch(error => {
+          pendingRows = value;
+          throw error;
         });
         if (currentPager.completeness !== 'complete') completeness = 'partial';
         for (const item of res.value || []) {
@@ -771,6 +780,7 @@ export function showSearch(app) {
           if(!isCurrentBinary() || !sheet.root.isConnected) return;
           const wasActive=runs.runIfActive(controller, () => {
             if(!isAbort(error))alertDialog(t('search.failed'),userError(error));
+            else status.textContent=t('search.stopped',{n:currentMatchCount});
             addMore();
           });
           if(!wasActive&&controller.signal.aborted&&controller.signal.reason==='search-stopped'&&sheet.root.isConnected&&more.isConnected){

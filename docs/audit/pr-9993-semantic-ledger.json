@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 248,
+    "unresolved": 244,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -36,6 +36,7 @@
     "limited_default_retained": 1,
     "bounded_execution_repaired_round33": 1,
     "bounded_execution_repaired_round34": 5,
+    "bounded_execution_repaired_round41": 3,
     "bounded_execution_retained_round39": 6,
     "bounded_execution_repaired_round39": 2,
     "bounded_execution_retained_round40": 3,
@@ -43,7 +44,8 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 46,
+    "reviewed_unresolved_round2": 45,
+    "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
@@ -67,6 +69,7 @@
     "bounded_execution_repaired_round38": 1,
     "bounded_execution_repaired_round13": 1,
     "bounded_execution_retained_round6": 2,
+    "bounded_execution_retained_round41": 1,
     "bounded_execution_retained_round17": 2,
     "bounded_execution_retained_round4": 3,
     "limited_execution_retained_round3": 3,
@@ -89,11 +92,11 @@
       "total": 139,
       "selected": 48,
       "static": 25,
-      "fixed": 9,
-      "retained": 49,
+      "fixed": 10,
+      "retained": 51,
       "provisional": 0,
-      "reviewedOpen": 10,
-      "notSelectedOpen": 46
+      "reviewedOpen": 9,
+      "notSelectedOpen": 44
     },
     "5": {
       "total": 64,
@@ -129,11 +132,11 @@
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 15,
+      "fixed": 17,
       "retained": 41,
       "provisional": 0,
-      "reviewedOpen": 20,
-      "notSelectedOpen": 76
+      "reviewedOpen": 19,
+      "notSelectedOpen": 75
     },
     "9": {
       "total": 63,
@@ -2691,7 +2694,18 @@
       "blob": "2c05c0482d1334831dfff4ece94a8f9f89aebb14",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round41",
+      "note": "Reads the optional page cancellation hook once inside the guarded path; preserves the original page failure and still cleans the rest of the window when one hook throws. Complete success never triggers cancellation. Six registered synthetic lifecycle groups pass.",
+      "round41Evidence": {
+        "head": "15e6c76d58a1468cee8ddbcc96f9d635c6daab3a",
+        "priorBlob": "a7212fdc46fc053e7569429ac56709745d7ebbbb",
+        "sourceBlob": "4f20d4bb9f1b0f16c6a0b0499eb7266d11884040",
+        "previousPrBlob": "2c05c0482d1334831dfff4ece94a8f9f89aebb14",
+        "mainBlob": "2c05c0482d1334831dfff4ece94a8f9f89aebb14",
+        "testedBlob": "74bf3cca467c8b6c71366851ce2bdd3adc55aecc",
+        "replay": "tests/audit-9993-prefetch-lifecycle.test.mjs",
+        "replayBlob": "70b019670daeb1ac97823837a0d381bdaacd12b9"
+      }
     },
     {
       "batch": 4,
@@ -3120,9 +3134,9 @@
       "blob": "af372e9d15672348c0a54fe42aa86faa905d21cf",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round41",
       "round2Index": 2,
-      "note": "Cache cycle/serialization semantics need comparison.",
+      "note": "Cache identity tested on the suite's own in-memory fixture. Old throws serializing nested BigInt; audit conflates a literal '[Circular]' with a cycle; frozen main treats siblings as cycles, reading 14 times instead of 7. PR normalizes only the active recursion path, distinguishes literal strings and BigInt, and repeats no reads for equal options. Different sources, revision change and explicit clear each cause a fresh read without evicting neighbors. Single-flight now uses an independent read counter.",
       "round2Evidence": {
         "sourceSha": "af372e9d15672348c0a54fe42aa86faa905d21cf",
         "edits": [
@@ -3137,7 +3151,17 @@
       },
       "round3Id": "r2",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round41Evidence": {
+        "head": "15e6c76d58a1468cee8ddbcc96f9d635c6daab3a",
+        "priorBlob": "162e6b83d35787d9774ecca04292db0dacc0ac7c",
+        "sourceBlob": "391b0372025b7cc8a07fef003ccdec0d57326153",
+        "previousPrBlob": "af372e9d15672348c0a54fe42aa86faa905d21cf",
+        "mainBlob": "d8e147c20df411454db0ba9d13db983ca7e019d3",
+        "testedBlob": "af372e9d15672348c0a54fe42aa86faa905d21cf",
+        "replay": "tests/issue-2516-macho-slice-parse-reuse.mjs",
+        "replayBlob": "17e1a339421cb4a19b8a3c98da43454b1757fc2e"
+      }
     },
     {
       "batch": 8,
@@ -7505,7 +7529,18 @@
       "blob": "68d21ea261e957306c76aec34d5cd7fdf70cb4d0",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round41",
+      "note": "In-memory display rows only: upper-case hex and decimal metadata labels agree across object and Map, numeric and bare hex global keys stay distinct, last duplicate/rename win across lists. Overlapping named rows return to the outer entry when the shorter row ends. Original batch 4 passed 3/6 combined groups and read bare digits as decimal; current keeps the later hex contract.",
+      "round41Evidence": {
+        "head": "15e6c76d58a1468cee8ddbcc96f9d635c6daab3a",
+        "priorBlob": "9cb659c0473e383975cf745dd31cb3c27cbfd18d",
+        "sourceBlob": "38e347e95f9d37e853c005d400999831ff7722e3",
+        "previousPrBlob": "68d21ea261e957306c76aec34d5cd7fdf70cb4d0",
+        "mainBlob": "022b661eccdae9bbfb2b836a6c9a09de8ea14137",
+        "testedBlob": "018aa4c2bb46a1cc0478ceade4dffef145660d6c",
+        "replay": "docs/audit/repro-pr-9993-symbol-labels.mjs",
+        "replayBlob": "f7a380c962a83d735d764fa94d43867b155205a7"
+      }
     },
     {
       "batch": 8,
@@ -7513,7 +7548,18 @@
       "blob": "68d21ea261e957306c76aec34d5cd7fdf70cb4d0",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round41",
+      "note": "Nested and equal-start bands, end/gap boundaries, duplicate aliases and rename/clear are correct in display data. Restored the audited prefix-max stop absent in the PR: trailing-gap label lookup on 128 bands reads 129 ends before, 1 after, same null. 25 layouts × two rename states × 85 positions yielded identical 4,250 labels and 4,250 lists. PR 5/6 groups before, fixed 6/6.",
+      "round41Evidence": {
+        "head": "15e6c76d58a1468cee8ddbcc96f9d635c6daab3a",
+        "priorBlob": "9cb659c0473e383975cf745dd31cb3c27cbfd18d",
+        "sourceBlob": "8b6b7143ffc4ca8995b66df91e72abe9a458d3ae",
+        "previousPrBlob": "68d21ea261e957306c76aec34d5cd7fdf70cb4d0",
+        "mainBlob": "022b661eccdae9bbfb2b836a6c9a09de8ea14137",
+        "testedBlob": "018aa4c2bb46a1cc0478ceade4dffef145660d6c",
+        "replay": "docs/audit/repro-pr-9993-symbol-labels.mjs",
+        "replayBlob": "f7a380c962a83d735d764fa94d43867b155205a7"
+      }
     },
     {
       "batch": 9,
@@ -8727,10 +8773,21 @@
       "blob": "741b55afa47a6af3e53035faaf24e1887687f6ab",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round41",
       "round3Id": "n39",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Search pause/resume keeps the last displayed position and exact count, ignoring late responses. A repeated pause across two list sections resumes the undisplayed previous tail then next section exactly once; positive, abort, idle and fresh search paths verified.",
+      "round41Evidence": {
+        "head": "15e6c76d58a1468cee8ddbcc96f9d635c6daab3a",
+        "priorBlob": "3cd11968bf118fface9a55e271f8ef23acd5044c",
+        "sourceBlob": "d2fa1e900467cbe42969d1ff7d1026c848ba9bbf",
+        "previousPrBlob": "4193efd5b0a6a6092231dd9415b34e3c4e535108",
+        "mainBlob": "b589aa3c7107aac0d3a6df31cb14473f417f82f3",
+        "testedBlob": "ee482293e49b81916b5d14e14618dedd1edcd42d",
+        "replay": "tests/audit-9993-search-continuation.test.mjs",
+        "replayBlob": "d20e54f288dc16181d7f2b49c45f2a3790851ffd"
+      }
     },
     {
       "batch": 9,
@@ -10609,5 +10666,20 @@
     "remaining": 294,
     "provisional": 0,
     "execution": "Objective-C type record locally generated cases 8/8. Cache pause/resume related tests 40/40 and real Chromium IndexedDB/Worker 6/6. Browser and registered suites rerun separately; no formal CI claim. Explorer labels: standalone 11/11, focused registered UI 9/9, and existing large-list paging checks. Cache 225 overlap status is supplementary evidence, not counted again."
+  },
+  "round41": {
+    "head": "15e6c76d58a1468cee8ddbcc96f9d635c6daab3a",
+    "previousLedger": "c9b41432ba5087153fef3daa816c610f8a39f923",
+    "resolvedUnresolved": 5,
+    "resolvedProvisional": 0,
+    "remaining": 289,
+    "provisional": 0,
+    "execution": "Registered cache source identity 5/5 and adjacent 7/7. Browser replacement path for App work verified separately, 86/86 in selected parent suite, supplemental only. Objective-C explicit label controls 12/12 in parent suite; B200 remains open owing to policy ambiguity. Symbol labels and range display 13/13 registered-adjacent checks; duplicate stable output checked across 4,250 comparisons, trailing-gap end lookups 129 to 1. Page prefetch controls 6/6, related mixed tests 58/58. Search pause/resume 9/9 plus existing pagination. Test registration matches 5026/5026. No formal CI claim.",
+    "supplementalBlobs": {
+      "js/analysis/demand-driven-runtime.js": "39bd3dc8334ae63cfb4140f9e37b99ef021ec9ab",
+      "js/analysis/shared-app-artifacts.js": "cea6b970b802295e765bb1c8ce28b9a1a6ee08c4",
+      "tests/audit-9993-app-state.test.mjs": "ac5df392ee2c0e3c5f03edfac5d8ca6f6a74b1b5",
+      "tests/audit-9993-objc-records.test.mjs": "7fbada629d116d2f82e3ac67fd9cc50ea94e1f79"
+    }
   }
 }

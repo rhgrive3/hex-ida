@@ -229,3 +229,124 @@ test('196 optional restore failures still allow discovery and release subscripti
   assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
   assert.deepEqual(log.filter(([kind]) => kind === 'functions').map(([, id]) => id), ['one', 'two']);
 });
+
+// js/ux.js replaces the prototype entry points after constructing App. Test
+// those live routes as well, not just the implementation used before boot.
+async function installedFixture() {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const f = fixture();
+  installDemandDrivenAnalysis(f.app);
+  installSharedAppArtifacts(f.app);
+  return f;
+}
+
+test('browser producers: one panel can leave a pending symbol wait without cancelling the other', async () => {
+  const { app, log } = await installedFixture();
+  let release;
+  app.symbolsReady = new Promise(resolve => { release = resolve; });
+  const controller = new AbortController();
+  const reason = new Error('close panel');
+  const leaving = app.ensureFunctions(null, { signal: controller.signal }).catch(error => error);
+  const survivor = app.ensureFunctions();
+  controller.abort(reason);
+  const detached = await Promise.race([leaving, new Promise(resolve => setImmediate(() => resolve('pending')))]);
+  assert.deepEqual(log, []);
+  release();
+  assert.equal(await survivor, app.symbols);
+  await leaving;
+  assert.equal(detached, reason);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  assert.deepEqual(log, [['functions', 'one'], ['functions', 'two']]);
+});
+
+test('browser producers: a changed file or slice cancels stale work but a newly assigned id is valid', async () => {
+  for (const change of ['file', 'slice', 'id']) {
+    const { app, log, state } = await installedFixture();
+    let release;
+    app.symbolsReady = new Promise(resolve => { release = resolve; });
+    const pending = app.ensureFunctions();
+    if (change === 'file') app.backend.gen++;
+    if (change === 'slice') state.sliceIndex = 1;
+    if (change === 'id') app.backend.binaryId = 'same-file-id';
+    release();
+    if (change === 'id') {
+      assert.equal(await pending, app.symbols);
+      assert.deepEqual(log, [['functions', 'one'], ['functions', 'two']]);
+    } else {
+      await assert.rejects(pending, error => error.stale === true);
+      assert.deepEqual(log, []);
+    }
+  }
+});
+
+test('browser producers: published progress is monotonic across regions; closed worker callbacks are ignored', async () => {
+  const { app } = await installedFixture();
+  const events = [], stale = {};
+  function emit(phase, notify) {
+    stale[phase]?.({ done: 0, all: 2 });
+    for (const [done, all] of [[1, 2], [-1, 2], [Infinity, 1], ['3', 4], [8, 4], [NaN, -1]]) notify({ done, all });
+    stale[phase] = notify;
+  }
+  app.backend.guessFunctions = async (id, _, notify) => {
+    await Promise.resolve();
+    emit('functions', notify);
+    return { starts: [], complete: true };
+  };
+  app.backend.scanProgram = async (id, notify) => {
+    await Promise.resolve();
+    emit('program', notify);
+    return { regionId: id };
+  };
+  assert.ok(await app.ensureProgram({ onProgress: event => events.push(event) }));
+  assert.deepEqual(events, ['functions', 'program'].flatMap(phase =>
+    ['one', 'two'].flatMap((region, i) =>
+      [.5, .5, .5, .5, 1, 1].map(fraction => ({ phase, region, done: i + fraction, all: 2 })))));
+});
+
+test('browser producers: active discovery survives one reader leaving and drops late results after both leave', async () => {
+  for (const both of [false, true]) {
+    const { app } = await installedFixture();
+    const a = new AbortController(), b = new AbortController();
+    const events = [], error = new Error('panel closed');
+    let cancels = 0, launches = 0, notify, release;
+    app.backend.guessFunctions = (id, _, progress) => {
+      launches++;
+      if (id === 'two') return { starts: [], complete: true };
+      notify = progress;
+      const pending = new Promise(resolve => { release = resolve; });
+      pending.cancel = () => { cancels++; };
+      return pending;
+    };
+    const one = app.ensureFunctions(null, { signal: a.signal, onProgress: () => events.push(1) });
+    const two = app.ensureFunctions(null, { signal: b.signal, onProgress: () => events.push(2) });
+    a.abort(error);
+    await assert.rejects(one, reason => reason === error);
+    assert.equal(cancels, 0);
+    notify({ done: 1, all: 3 });
+    if (both) {
+      b.abort(error);
+      await assert.rejects(two, reason => reason === error);
+    }
+    notify({ done: 2, all: 3 });
+    release({ starts: [4n], complete: true });
+    if (!both) assert.equal(await two, app.symbols);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, both ? [2] : [2, 2]);
+    assert.deepEqual([launches, cancels, app.symbols.functionCount], both ? [1, 1, 0] : [2, 0, 1]);
+    assert.equal(getEventListeners(a.signal, 'abort').length + getEventListeners(b.signal, 'abort').length, 0);
+  }
+});
+
+test('browser producers: optional symbol restore failure still allows discovery; pre-abort launches nothing', async () => {
+  const { app, log } = await installedFixture();
+  const a = new AbortController();
+  a.abort(new Error('left before boot'));
+  await assert.rejects(app.ensureFunctions(null, { signal: a.signal }), reason => reason === a.signal.reason);
+  assert.deepEqual(log, []);
+  app.symbolsReady = Promise.reject(new Error('optional restore failed'));
+  const b = new AbortController();
+  assert.equal(await app.ensureFunctions(null, { signal: b.signal }), app.symbols);
+  assert.equal(getEventListeners(b.signal, 'abort').length, 0);
+  assert.deepEqual(log, [['functions', 'one'], ['functions', 'two']]);
+});

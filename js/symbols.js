@@ -637,6 +637,7 @@ export class SymbolIndex {
     }
     if (best < 0) return null;
     for (let j = best; j >= 0; j--) {
+      if (rs[j].maxEnd <= addr) break; // No earlier band covers this label.
       if (addr < rs[j].end) return rs[j];
     }
     return null;

@@ -1,3 +1,4 @@
+import '../docs/audit/repro-pr-9993-symbol-labels.mjs';
 // Issue #5250 regression: SymbolIndex.functionList()/symbolList() coerced the
 // result cap through finiteListMax() -> Number(), so numeric strings, arrays
 // and booleans became real count authorities (Number(['1']) === 1) and
