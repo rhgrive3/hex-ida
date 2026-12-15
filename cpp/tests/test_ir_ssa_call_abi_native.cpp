@@ -7418,11 +7418,13 @@ static void test_x8_local_result_binding() {
 // #10016: LDRSB W1 of 0xff produces 0x00000000ffffffff. The
 // X1 form produces 0xffffffffffffffff. Also retain a live X0 status.
 static void test_x8_gp_register_bits() {
-  for (unsigned k = 0; k < 3u; ++k) {
+  for (unsigned k = 0; k < 5u; ++k) {
+    const bool direct = k >= 3u;
+    const bool writes_w = k == 0u || k == 3u;
     const uint32_t words[] = {
         enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
-        k == 0u ? 0x39c00041u : 0x39800041u, enc_add_x_sp(8u, 0u),
-        enc_mov_x(0u, 8u), enc_bl(31), enc_ldr_x_sp(k == 2u ? 1u : 0u, 24u),
+        writes_w ? 0x39c00041u : 0x39800041u, enc_add_x_sp(8u, 0u),
+        direct ? 0xd503201fu : enc_mov_x(0u, 8u), enc_bl(31), enc_ldr_x_sp(k == 2u ? 1u : 0u, 24u),
         k == 2u ? 0x8b010000u : 0xd503201fu, 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
     hex::Arena out, scratch;
     out.init_fixed(g_site_buf, sizeof(g_site_buf));
@@ -7434,6 +7436,13 @@ static void test_x8_gp_register_bits() {
     in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result r{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+    if (direct) {
+      CHECK(std::strstr(r.text, "swift_indirect_result)), uint64_t, uint64_t, int8_t*"));
+      CHECK(std::strstr(r.text, writes_w ?
+          "sub_100094(stack_frame, a1, (uint64_t)(uint32_t)v4, a3," :
+          "sub_100094(stack_frame, a1, (uint64_t)v4, a3,"));
+      continue;
+    }
     CHECK(std::strstr(r.text, "hex_call_x8_gp8((uint64_t)(stack_frame)"));
     CHECK((std::strstr(r.text, "(uint64_t)(uint32_t)v4") != nullptr) == (k == 0u));
     CHECK((std::strstr(r.text, " = hex_call_x8_gp8(") != nullptr) == (k == 2u));

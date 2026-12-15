@@ -1744,7 +1744,7 @@ struct LoweringCtx {
         }
         // #10016, test_x8_gp_register_bits. LDRSB W1 and LDRSB X1
         // both lower to int8_t. Only the W write clears bits 63..32.
-        if (bridge && !arg->type.ptr_depth && arg->type.kind != CTYPE_PTR) {
+        if (!arg->type.ptr_depth && arg->type.kind != CTYPE_PTR) {
           const uint32_t fallback[] = {ins.src0, ins.src1, ins.src2};
           const uint32_t id = a < ins.call_arg_cnt && call_args && ins.call_arg_off <= call_arg_count &&
               a < call_arg_count - ins.call_arg_off ? call_args[ins.call_arg_off + a] :
