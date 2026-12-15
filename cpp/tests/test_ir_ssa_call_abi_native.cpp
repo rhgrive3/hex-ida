@@ -8582,6 +8582,36 @@ static void test_register_gp_results() {
   }
 }
 
+// #10016, corpus 3594. BL writes both X0 and Q0, but only S0 or D0
+// is stored. Extract its raw low bits before the next BL reuses Q0.
+static void test_register_fp_result() {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(64u), 0xa9024ff4u, 0xa9037bfdu, enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u), enc_mov_x(0u, 1u), mode == 4u ? 0xd503201fu : enc_bl(46),
+        mode == 3u ? enc_blr(9u) : enc_bl(32),
+        mode == 1u ? 0xbd000260u : mode == 2u ? 0xfd000261u : 0xfd000260u,
+        mode == 5u ? 0xf9000660u : 0xd503201fu,
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9437bfdu, 0xa9424ff4u, enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 2u) {  // D1, an unbound target, no bank, or simultaneous X0 use.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    const auto* call = std::strstr(r.text, " = (hex_capture_x8_gp1(");
+    CHECK(call && !std::strstr(call + 1u, " = (hex_capture_x8_gp1("));
+    const auto* bits = std::strstr(call, mode ?
+        "hex_gp}), ((union { uint32_t from; float to; })" :
+        "hex_gp}), ((union { uint64_t from; double to; })");
+    CHECK(bits && std::strstr(bits, ".from = in_q0_q3.v0"));
+    const auto* store = std::strstr(bits, "*a1 = ");
+    CHECK(store && std::strstr(store, "hex_capture_x8_gp1("));
+  }
+}
+
 // #10016, corpus 1063, 1516 and 2694. A subsequent LDR can
 // infer a pointer or pointer-to-pointer for a captured X0. Both
 // register bridges return raw X0, even for a BLR or a separate X8 write.
@@ -9439,6 +9469,7 @@ int main() {
   test_bridge_pointer_result();
   test_stack_gp_results();
   test_register_gp_results();
+  test_register_fp_result();
   test_x8_capture_join();
   test_local_x8_capture_join();
   test_x8_capture_through_branches();

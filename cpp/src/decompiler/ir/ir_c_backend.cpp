@@ -1745,6 +1745,16 @@ struct LoweringCtx {
         !site.unprototyped_stack_args_unknown && !site.forward_entry_gp_tail && site.bridge_gp_prefix < 8u;
   }
 
+  // #10016, test_register_fp_result. STR D0,[X19] after BL
+  // reads the low bits of Q0 written by the call, never its X0.
+  bool register_fp_result(uint32_t idx, const SsaCallSite& site) const {
+    if (!site.pass_entry_vectors || !register_gp_bank(idx, site) ||
+        !call_ret_plans || !value_uses || value_uses[idx]) return false;
+    const auto& plan = call_ret_plans->get(idx);
+    return plan.kind == kRetPlanSingleFp && plan.piece_count == 1u &&
+        (plan.elem_bits == 32u || plan.elem_bits == 64u) && plan.piece_ids[0] < inst_count;
+  }
+
   CExpr* build_call_expr(uint32_t idx, uint32_t depth) const {
     const SsaCallSite* site = find_call_site(call_abi, idx);
     const bool stack_unknown = site && (site->unprototyped_stack_args_unknown || site->outgoing_frame_bytes);
@@ -1923,6 +1933,18 @@ struct LoweringCtx {
               bridge_gp_inputs |= site->bridge_gp_inputs;
               seed_gp_inputs |= site->bridge_gp_inputs & ~site->restore_entry_gp;
               bound->restore_entry_gp = site->restore_entry_gp;
+            }
+            // #10016, test_register_fp_result (3594). Sequence the
+            // call before reading the saved S0/D0. A numeric conversion
+            // would lose signed zero and the NaN payload.
+            if (capture && register_fp_result(idx, *site)) {
+              const auto& plan = call_ret_plans->get(idx);
+              auto* lane = builder->make_field(args[first + call->arg_count], hex::StringView("v0"), false,
+                  CType::custom(hex::StringView("hex_vec128_t"), 128u), ins.pc, ins.block);
+              auto* bits = builder->make_bit_cast(CType::u(128u), lane, ins.pc, ins.block);
+              auto* low = required_cast(CType::u(plan.elem_bits), bits, ins.pc, ins.block);
+              auto* fp = builder->make_bit_cast(plan.elem_type, low, ins.pc, ins.block);
+              return builder->make_binary(CBIN_COMMA, bound, fp, plan.elem_type, ins.pc, ins.block);
             }
             return pointer_result ? required_cast(call->type, bound, ins.pc, ins.block) : bound;
           }
@@ -2765,10 +2787,12 @@ struct LoweringCtx {
     // the register or stack bridge. A typed C call returning three or four words
     // would introduce a hidden result buffer that the target never saw.
     if (has_unproto_ret_plan && !fail_closed_unproto_decl && !direct_call_sig && !display_abi_gaps &&
-        site && !site->has_proto && site->capture_call_outputs &&
-        (site->outgoing_frame_bytes || register_gp_bank(idx, *site)) &&
-        call_ret_plans->get(idx).kind == kRetPlanGpMulti)
-      return builder->make_call(direct_callee, arg_buf, argc, effective_call_ret(), ins.pc, ins.block);
+        site && !site->has_proto && site->capture_call_outputs) {
+      const bool gp_tuple = call_ret_plans->get(idx).kind == kRetPlanGpMulti &&
+          (site->outgoing_frame_bytes || register_gp_bank(idx, *site));
+      if (gp_tuple || register_fp_result(idx, *site))
+        return builder->make_call(direct_callee, arg_buf, argc, effective_call_ret(), ins.pc, ins.block);
+    }
     // #10016, test_x8_zero_q0_after_call. The bridge writes the
     // entire Q0 before BL. The final float is neither a GP argument
     // nor subject to C default argument promotions.
