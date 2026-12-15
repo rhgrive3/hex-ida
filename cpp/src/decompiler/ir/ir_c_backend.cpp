@@ -1886,6 +1886,7 @@ struct LoweringCtx {
             }
             forward_entry_vectors |= forward;
             if (stack_gp) needs_gp_bank = true;
+            if (site->zero_q0) bound->flags |= kCExprFlagZeroQ0;
             if (bridge && call->arg_count < 8u) {
               needs_gp_bank = true;
               bridge_gp_inputs |= site->bridge_gp_inputs;
@@ -2736,6 +2737,15 @@ struct LoweringCtx {
         site && !site->has_proto && site->capture_call_outputs && site->outgoing_frame_bytes &&
         call_ret_plans->get(idx).kind == kRetPlanGpMulti)
       return builder->make_call(direct_callee, arg_buf, argc, effective_call_ret(), ins.pc, ins.block);
+    // #10016, test_x8_zero_q0_after_call. The bridge writes the
+    // entire Q0 before BL. The final float is neither a GP argument
+    // nor subject to C default argument promotions.
+    if (need_typed_unproto_cast && !has_unproto_ret_plan && !fail_closed_unproto_decl &&
+        !direct_call_sig && !display_abi_gaps && site && !site->has_proto && site->zero_q0 &&
+        site->pass_entry_vectors && site->vector_bank_inout && !site->forward_entry_gp_tail &&
+        argc == site->bridge_gp_prefix + 1u && arg_buf[argc - 1u] &&
+        arg_buf[argc - 1u]->kind == CEXPR_CONST_FLOAT && arg_buf[argc - 1u]->int_val == 0u)
+      return builder->make_call(direct_callee, arg_buf, argc - 1u, effective_call_ret(), ins.pc, ins.block);
     if (need_typed_unproto_cast || has_unproto_ret_plan) {
       CExpr* callee_var = builder->make_var(direct_callee, CType::ptr_to(CType::void_t()), ins.pc, ins.block);
       return make_typed_call(callee_var);

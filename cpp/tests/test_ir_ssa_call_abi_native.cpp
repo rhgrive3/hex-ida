@@ -8431,6 +8431,32 @@ sub_10009C:
   CHECK(status == 0);
 }
 
+// #10016, corpus 2233. FMOV S0,WZR replaces all of Q0 after
+// BL. Q1 and X1 must still carry that BL's outputs into the next call.
+static void test_x8_zero_q0_after_call() {
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), mode == 3u ? enc_blr(9u) : enc_bl(32),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u),
+        mode == 4u ? 0x1e604041u : 0xd503201fu,
+        mode == 1u ? 0x1e270020u : mode == 2u ? 0x1e2e1000u : 0x1e2703e0u,
+        enc_bl(32), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode) { // W1, 1.0f, unknown producer, or a second vector write.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    const auto* first = std::strstr(r.text, "hex_call_x8_gp8(a2, a2,");
+    CHECK(first && std::strstr(first, "(in_q0_q3.v0 = (hex_vec128_t){0}, hex_call_x8_gp1("));
+    CHECK(std::strstr(r.text, "sub_1000A4, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}));"));
+    CHECK(std::strstr(r.text, "ldr x1, [x11, #8]"));
+  }
+}
+
 // #10016, corpus 1127. X0 reaches an ADD or one arm of a return
 // PHI. The non-aliasing X8 result alone cannot describe both outputs.
 static void test_x8_status_after_call() {
@@ -8986,6 +9012,7 @@ int main() {
   test_capture_nonlocal_x8();
   test_computed_capture_address();
   test_x8_status_after_call();
+  test_x8_zero_q0_after_call();
   test_x8_capture_predecessor_join();
   test_bridge_pointer_result();
   test_stack_gp_results();

@@ -2206,6 +2206,24 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         for (; prefix < count; ++prefix) {
           const uint32_t id = ins.call_arg_cnt ? fn.call_args[ins.call_arg_off + prefix] : fallback[start + prefix];
           if (!ins.call_arg_cnt && id == kNoVal) break;
+          // #10016, test_x8_zero_q0_after_call. FMOV S0,WZR
+          // clears Q0, including its upper bits. Only a final, exact
+          // +0 after a local pointer can use this vector assignment.
+          if (s.indirect_result_unknown && shared && prefix == 1u && ins.call_arg_cnt == 2u &&
+              id < fn.num_insts && id == snap->vec[0] && id != snap->gp[prefix]) {
+            const auto& v = fn.insts[id];
+            const auto word = (v.pc - fn.base_addr) / 4u;
+            const auto* d = fn.dec && word < fn.word_count ? &fn.dec[word] : nullptr;
+            if (d && d->pc == v.pc && d->kind == DEC_FP_MOV && d->subop == FP_MOV_FROM_GP &&
+                d->rd == 0u && d->rn == 31u && d->width == 32u &&
+                !v.dead && v.reg_class == REG_CLASS_VEC && v.op == OP_FP_MOV &&
+                v.subop == FP_MOV_IMM && v.width == 32u && v.imm == 0u &&
+                v.block == ins.block && snap->vec[1] < fn.num_insts &&
+                fn.insts[snap->vec[1]].op == OP_CALL_CLOBBER) {
+              s.zero_q0 = true;
+              break;
+            }
+          }
           if (id >= fn.num_insts || id != snap->gp[prefix]) { eligible = false; break; }
           // #10016, test_unprototyped_indirect_result. A write to
           // X0+16 with X0=SP+8 can update X8+24 at X8=SP. Preserve
@@ -2711,7 +2729,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         auto trace = [&](uint32_t value, uint32_t r, bool gp) {
           if (value >= fn.num_insts) return false;
           CallBankPeers peers{scratch.ms_kill.worklist, true};
-          peers.ids[value] = snap->vec[0];
+          // #10016, test_x8_zero_q0_after_call. When Q0 is
+          // replaced, Q1 must agree with every forwarded lane.
+          peers.ids[value] = snap->vec[site.zero_q0 ? 1u : 0u];
           return all_reaching_leaves(fn, value, scratch.ms, [&](const IrInst& v) {
             return v.op == OP_CALL_CLOBBER && v.subop == CLOBBER_FULL &&
                    v.reg_class == (gp ? REG_CLASS_GP : REG_CLASS_VEC) && v.imm == r &&
@@ -2719,7 +2739,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }, nullptr, &peers) && peers.agree;
         };
         for (uint32_t r = 0u; r < 8u; ++r) {
-          if (!trace(snap->vec[r], r, false) ||
+          if (((r || !site.zero_q0) && !trace(snap->vec[r], r, false)) ||
               (r >= site.bridge_gp_prefix && !trace(snap->gp[r], r, true))) return false;
         }
       }
