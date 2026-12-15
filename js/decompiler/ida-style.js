@@ -965,14 +965,14 @@ function splitDeclarations(body, isDeclRec) {
     const m = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*)\s+([^;]+);$/.exec(r.code);
     if (!m || /[[{]/.test(m[2])) { out.push(r); continue; }
     const parts = splitTop(m[2], ',').map((p) => p.trim());
-    if (parts.length < 2 || !parts.every((p) => /^(?:\*+\s*)?[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*.+)?$/.test(p))) { out.push(r); continue; }
+    if (parts.length < 2 || !parts.every((p) => /^(?:\*+\s*)?[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*[^\r\n]+)?$/.test(p))) { out.push(r); continue; }
     for (const p of parts) out.push(makeRec(r.src, r.indent, `${m[1]} ${p};`, r.lits, '', { kind: 'decl' }));
   }
   return out;
 }
 
 function parseDecl(code) {
-  const m = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*(?:\s*\*+)?)\s*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*(.+))?;$/.exec(code);
+  const m = /^((?:(?:const|unsigned|signed|struct|union|enum)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:int|long|char|short|__int\d+))*(?:\s*\*+)?)\s*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=\s*([^\r\n]+))?;$/.exec(code);
   if (!m || KEYWORDS.has(m[1].trim()) || m[1].trim() === 'return') return null;
   if (!isTypeName(m[1]) && !/\*$/.test(m[1].trim())) return null;
   return { type: normType(m[1]), name: m[2], init: m[3] != null ? m[3].trim() : null };

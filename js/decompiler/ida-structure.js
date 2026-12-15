@@ -5985,6 +5985,13 @@ function passMoveSingleRefReturnBlock(rs) {
   return null;
 }
 
+// #9993: masks are local to each row. Identical placeholder numbers
+// across two case bodies do not imply equal quoted labels or comments.
+function switchBodyText(code, rec) {
+  if (!rec.lits?.length || !code.includes('__hexlit')) return code;
+  return code.replace(/__hexlit(\d+)__/g, (m, n) => rec.lits[Number(n)] ?? m);
+}
+
 /**
  * Pass 5f: simplifies jump-table `switch` blocks with excess `goto` arms:
  *  - Rewrites `case N: goto L_exit;` -> `case N: break;` when `L_exit:` immediately follows `}`.
@@ -6165,11 +6172,13 @@ function passIfChainToSwitch(rs, ctx = null) {
         }
         if ((wrapped && cmp.val === outerVal) || cases.some((c) => c.val === cmp.val)) return null;
         if (rguards.some((rg) => evalRangeGuard(rg.opKind, rg.castKind, cmp.val, rg.val))) return null;
-        cases.push({ val: cmp.val, stmt: tail });
+        // Carry the actual statement row, including its local literal table.
+        cases.push({ val: cmp.val, stmt: tail, rec: rs[stmtEnd] });
       } else {
         if (!isRetOk) break;
-        if (!rangeStmt) rangeStmt = tail;
-        else if (rangeStmt !== tail) return null;
+        const text = switchBodyText(tail, rs[stmtEnd]);
+        if (!rangeStmt) rangeStmt = text;
+        else if (rangeStmt !== text) return null;
         rguards.push({ opKind: cmp.opKind, castKind: cmp.castKind, val: cmp.val });
       }
       k = stmtEnd + 1;
@@ -6189,7 +6198,7 @@ function passIfChainToSwitch(rs, ctx = null) {
     const fbGl = matchGoto(fb);
     const fbOk = isRetOrNoRet(fb) || (fbGl != null && (gotoRefCounts.get(fbGl) ?? 0) === 1);
     if (!fbOk) return null;
-    if (rangeStmt && rangeStmt !== fb) return null;
+    if (rangeStmt && rangeStmt !== switchBodyText(fb, rs[k])) return null;
     if (wrapped) {
       let rem = k + 1;
       while (rem < limit && rs[rem].blank) rem++;
@@ -6221,7 +6230,7 @@ function passIfChainToSwitch(rs, ctx = null) {
                 out.push({ ...rs[i], code: `switch ( ${m.ctrlExpr} ) {`, cmt: '' });
                 out.push({ ...rs[i], indent: ind + 1, code: `case ${cmp.val}: break;`, cmt: '' });
                 for (const c of m.cases) {
-                  out.push({ ...rs[i], indent: ind + 1, code: `case ${c.val}: ${c.stmt}`, cmt: '' });
+                  out.push({ ...c.rec, indent: ind + 1, code: `case ${c.val}: ${c.stmt}`, cmt: '' });
                 }
                 out.push({ ...rs[m.endK], indent: ind + 1, code: `default: ${m.defStmt}`, cmt: '' });
                 out.push({ ...rs[close], indent: ind, code: '}', cmt: '' });
@@ -6240,7 +6249,7 @@ function passIfChainToSwitch(rs, ctx = null) {
       const out = rs.slice(0, i);
       out.push({ ...rs[i], code: `switch ( ${m.ctrlExpr} ) {`, cmt: '' });
       for (const c of m.cases) {
-        out.push({ ...rs[i], indent: ind + 1, code: `case ${c.val}: ${c.stmt}`, cmt: '' });
+        out.push({ ...c.rec, indent: ind + 1, code: `case ${c.val}: ${c.stmt}`, cmt: '' });
       }
       out.push({ ...rs[m.endK], indent: ind + 1, code: `default: ${m.defStmt}`, cmt: '' });
       out.push({ ...rs[m.endK], indent: ind, code: '}', cmt: '' });
@@ -6566,17 +6575,18 @@ function passSimplifySwitchGotos(rs, ctx) {
         changed = true;
         continue;
       }
+      if (arm.singleLine && arm.terminates) arm.bodyText = switchBodyText(arm.bodyCode, arm.rec);
       kept.push({ arm, ftIn: hasFallthroughIn[a] });
     }
 
     // 3. Drop single-line terminating `case` arms identical to a single-line terminating `default:` arm
     const defItem = kept.find((x) => x.arm.kind === 'default' && x.arm.singleLine && x.arm.terminates && !x.ftIn);
     if (defItem) {
-      const defBody = defItem.arm.bodyCode;
+      const defBody = defItem.arm.bodyText;
       const nextKept = [];
       for (let a = 0; a < kept.length; a++) {
         const item = kept[a];
-        if (item.arm.kind === 'case' && item.arm.singleLine && item.arm.terminates && !item.ftIn && item.arm.bodyCode === defBody) {
+        if (item.arm.kind === 'case' && item.arm.singleLine && item.arm.terminates && !item.ftIn && item.arm.bodyText === defBody) {
           changed = true;
           continue;
         }
@@ -6590,7 +6600,7 @@ function passSimplifySwitchGotos(rs, ctx) {
     for (let a = 0; a < kept.length; a++) {
       const { arm, ftIn } = kept[a];
       if (arm.kind === 'case' && arm.singleLine && arm.terminates && !ftIn) {
-        bodyCounts.set(arm.bodyCode, (bodyCounts.get(arm.bodyCode) ?? 0) + 1);
+        bodyCounts.set(arm.bodyText, (bodyCounts.get(arm.bodyText) ?? 0) + 1);
       }
     }
     const shouldGroup = (bodyCode) => {
@@ -6604,10 +6614,10 @@ function passSimplifySwitchGotos(rs, ctx) {
     const emittedGroups = new Set();
     for (let a = 0; a < kept.length; a++) {
       const { arm, ftIn } = kept[a];
-      if (arm.kind === 'case' && arm.singleLine && arm.terminates && !ftIn && shouldGroup(arm.bodyCode)) {
-        if (emittedGroups.has(arm.bodyCode)) { changed = true; continue; }
-        emittedGroups.add(arm.bodyCode);
-        const members = kept.filter((x) => x.arm.kind === 'case' && x.arm.singleLine && x.arm.terminates && !x.ftIn && x.arm.bodyCode === arm.bodyCode);
+      if (arm.kind === 'case' && arm.singleLine && arm.terminates && !ftIn && shouldGroup(arm.bodyText)) {
+        if (emittedGroups.has(arm.bodyText)) { changed = true; continue; }
+        emittedGroups.add(arm.bodyText);
+        const members = kept.filter((x) => x.arm.kind === 'case' && x.arm.singleLine && x.arm.terminates && !x.ftIn && x.arm.bodyText === arm.bodyText);
         for (let m = 0; m < members.length; m++) {
           groupedRecs.push({ ...members[m].arm.rec, indent: caseInd, code: members[m].arm.labelCode });
         }

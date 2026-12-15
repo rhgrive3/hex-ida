@@ -1581,3 +1581,69 @@ test('W7-L4: merges consecutive O0 2-line return guards and preserves live loade
     assert.doesNotMatch(formatRecs(outLive), /local_sp_f <= 64 \|\|/);
   }
 });
+
+// #9993: use ordinary source text so the per-line literal masks are real.
+async function withCaseTextJS(check) {
+  const had = Object.hasOwn(globalThis, 'HEX_ENGINE');
+  const saved = globalThis.HEX_ENGINE;
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    const { idaStyleText, idaStyleLines } = await import('../../js/decompiler/ida-style.js');
+    const show = (rows) => idaStyleText(['int f(int name)', '{', ...rows, '}'].join('\n')).code;
+    check(show, idaStyleLines);
+  } finally {
+    if (had) globalThis.HEX_ENGINE = saved;
+    else delete globalThis.HEX_ENGINE;
+  }
+}
+
+test('JS text: distinct quoted case and default must not collapse', () => withCaseTextJS((show) => {
+  for (const [a, b] of [
+    ['"東京"', '"大阪"'], ['"東京 大阪"', '"東京　大阪"'],
+    ['"同じ", "赤"', '"同じ", "青"'], ['__hexlit0__', '"東京"'],
+  ]) {
+    const first = 'case 0: return label(' + a + ');';
+    const last = 'default: return label(' + b + ');';
+    const text = show(['    switch (name) {', '        ' + first, '        ' + last, '    }']);
+    assert.ok(text.includes(first) && text.includes(last), text);
+  }
+}));
+
+test('JS text: only stack case labels for genuinely equal quoted bodies', () => withCaseTextJS((show) => {
+  const rows = ['東京', '大阪', '東京', '京都', '東京', '福岡'].map((city, i) =>
+    '        case ' + i + ': return label("' + city + '");');
+  const text = show(['    switch (name) {', ...rows, '        default: return label("福岡");', '    }']);
+  assert.match(text, /case 0:\s+case 2:\s+case 4:\s+return label\("東京"\);/);
+  assert.ok(text.includes(rows[1]) && text.includes(rows[3]), text);
+  assert.doesNotMatch(text, /case 5:/);
+  assert.match(text, /default: return label\("福岡"\);/);
+}));
+
+test('JS text: a comparison chain keeps each quoted return and its source row', () => withCaseTextJS((_, lines) => {
+  const cities = ['東京', '大阪', '京都'];
+  const body = cities.flatMap((city, i) => ['    if (name == ' + i + ')', '        return label("' + city + '");']);
+  const source = ['int f(int name)', '{', ...body, '    return label("福岡");', '}'].map((raw, row) => ({
+    row, text: raw.trim(), indent: raw.match(/^ */)[0].length / 4,
+    kind: row === 0 ? 'sig' : raw.trim().startsWith('return') ? 'stmt' : 'ctrl',
+  }));
+  const out = lines(source);
+  assert.equal(out.applied, true);
+  for (const [i, city] of cities.entries()) {
+    const item = out.lines.find((r) => r.text === 'case ' + i + ': return label("' + city + '");');
+    assert.equal(item?.row, i * 2 + 3);
+  }
+}));
+
+test('JS text: quoted range guards must match each other and the default', () => withCaseTextJS((show) => {
+  const chain = [0, 1, 2].flatMap((i) => ['    if (name == ' + i + ')', '        return ' + i + ';']);
+  for (const [low, high] of [['春', '夏'], ['秋', '冬'], ['春', '春'], ['冬', '冬']]) {
+    const text = show([
+      '    if (name < 0)', '        return label("' + low + '");',
+      '    if (name > 2)', '        return label("' + high + '");',
+      ...chain, '    return label("冬");',
+    ]);
+    assert.ok(text.includes('default: return label("冬");'), text);
+    for (const day of [low, high]) assert.ok(text.includes('return label("' + day + '");'), text);
+    if (low === '冬' && high === '冬') assert.doesNotMatch(text, /if \(/);
+  }
+}));

@@ -17,12 +17,13 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 207,
+    "unresolved": 205,
     "static_intent_retained": 20,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
     "bounded_execution_repaired_round57": 1,
+    "bounded_execution_repaired_round59": 2,
     "contract_reconciled_round57": 2,
     "contract_reconciled_round58": 2,
     "bounded_execution_retained_round49": 1,
@@ -165,21 +166,21 @@
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 22,
+      "fixed": 23,
       "retained": 49,
       "provisional": 0,
       "reviewedOpen": 15,
-      "notSelectedOpen": 66
+      "notSelectedOpen": 65
     },
     "9": {
       "total": 63,
       "selected": 25,
       "static": 6,
-      "fixed": 8,
+      "fixed": 9,
       "retained": 22,
       "provisional": 0,
       "reviewedOpen": 6,
-      "notSelectedOpen": 21
+      "notSelectedOpen": 20
     }
   },
   "execution": {
@@ -569,7 +570,17 @@
       "blob": "74b19eb93645a79f80f7f05abade0d0007a275f4",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round59",
+      "round59Evidence": {
+        "scope": "A37: Preserve ordinary quoted/comment text, grouping, and boolean precedence",
+        "baseBlob": "15b859bb4cd1267294e4530ce6d7b3a26caa8686",
+        "originalBlob": "67c0a019ac43dcf3c3dc747ba3e3d27a1ed9b502",
+        "mainBlob": "c187658669bc6d457f59a3f02e0698b0bec478cb",
+        "testedBlob": "40725181097d95347452355fc8739640b8eb144e",
+        "replay": "docs/audit/repro-pr-9993-a37-a38.cpp",
+        "replayBlob": "92483b1d62c0c8402b586dd6c174f2b9c976d073",
+        "matrix": "Original retained 596 of 604 targeted cases; current candidate 604/604, including floating literals and comment continuations. Independent 1,497/1,497 display checks and GCC/Clang C11 syntax checks pass. Root replay117/117 and A44 replay17/17; existing 2,084 controls retained. No generated code executed."
+      }
     },
     {
       "batch": 9,
@@ -577,7 +588,17 @@
       "blob": "74b19eb93645a79f80f7f05abade0d0007a275f4",
       "priorStatus": "review",
       "unresolvedEdits": 13,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round59",
+      "round59Evidence": {
+        "scope": "A38: Use compound assignment and omit casts only where ordinary typed expressions remain equivalent",
+        "baseBlob": "15b859bb4cd1267294e4530ce6d7b3a26caa8686",
+        "originalBlob": "e46e8d46f0d23753aac379759e50bf033a98060e",
+        "mainBlob": "c187658669bc6d457f59a3f02e0698b0bec478cb",
+        "testedBlob": "40725181097d95347452355fc8739640b8eb144e",
+        "replay": "docs/audit/repro-pr-9993-a37-a38.cpp",
+        "replayBlob": "92483b1d62c0c8402b586dd6c174f2b9c976d073",
+        "matrix": "Original and candidate both pass 1,260 assigned cases. Additional shared display interactions improve from 55 to 220/220. Independent 1,497/1,497 display checks and GCC/Clang C11 syntax checks pass. Root replay117/117 and A44 replay17/17; existing 2,084 controls retained. No generated code executed."
+      }
     },
     {
       "batch": 4,
@@ -11551,5 +11572,14 @@
     "remaining": 239,
     "provisional": 0,
     "execution": "A28 prevent ambiguous rendered unary negation; A42/A43 separately verify outer comparison-symbol position and width in displayed captions, preserve later recognition of postfix and quote forms."
+  },
+  "round59": {
+    "head": "b86c473003b9db433d3d5a130b02f484659d635f",
+    "previousLedger": "de63004eb31e3bddd27dbd01f1bc358d8e37b60b",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 237,
+    "provisional": 0,
+    "execution": "A37 and A38 separately verify the original ordinary-display changes and correct quoting, nesting and compound-assignment text using the independent revised candidate."
   }
 }

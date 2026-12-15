@@ -17,6 +17,107 @@ function runTidy({ sig = 'int f(int a, int b)', params = [], decls = [], stmts =
   };
 }
 
+// #9993 A34. The default engine can bypass the JavaScript display parser.
+async function checkTextJS(fn) {
+  const saved = globalThis.HEX_ENGINE;
+  const hadEngine = Object.hasOwn(globalThis, 'HEX_ENGINE');
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    await fn();
+  } finally {
+    if (hadEngine) globalThis.HEX_ENGINE = saved;
+    else delete globalThis.HEX_ENGINE;
+  }
+}
+
+test('JS display ignores trailing separators but keeps every quoted character', () => checkTextJS(async () => {
+  const { __test: expr } = await import('../../js/decompiler/ida-expr.js');
+  const render = (text) => expr.print(expr.parseExpr(text, () => true));
+  const spaces = ' \t\v\f\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF';
+  for (const ws of spaces) {
+    const label = '"東京' + ws + '大阪"';
+    const source = 'label(' + label + ',name' + ws + '+2)' + ws + ' ';
+    const expected = 'label(' + label + ', name + 2)';
+    assert.equal(render(source), expected);
+    assert.deepEqual(runTidy({ stmts: [source + ';'] }).stmts, [expected + ';']);
+  }
+  for (const text of ['name +\u3000', 'name\u200B', '"A\\\u2028B"', '"A\\\u2029B"']) {
+    assert.throws(() => render(text));
+  }
+}));
+
+test('JS display recognizes statement shapes containing Unicode separators', () => checkTextJS(() => {
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const term = 'name' + ws + '+2';
+    const stmts = ['return (' + term + ');', 'case 2: return ' + term + ';',
+      'if (' + term + ') {', 'while (' + term + ') {', '} while (' + term + ');', 'switch (' + term + ') {'];
+    const expected = ['return name + 2;', 'case 2: return name + 2;',
+      'if (name + 2) {', 'while (name + 2) {', '} while (name + 2);', 'switch (name + 2) {'];
+    for (const [i, stmt] of stmts.entries()) {
+      assert.deepEqual(runTidy({ stmts: [stmt] }).stmts, [expected[i]]);
+    }
+  }
+}));
+
+test('JS display treats dollars in quoted initializers as literal text', () => checkTextJS(() => {
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const label = '"東京' + ws + '$& $$ 大阪"';
+    const out = runTidy({
+      sig: 'int f(int name)', params: [['name', 'int']],
+      decls: ['unsigned long long other = (unsigned int)label(' + label + ',name+2);'],
+      stmts: ['return (unsigned int)other;'],
+    });
+    assert.deepEqual(out.decls, ['unsigned int other = label(' + label + ', name + 2);']);
+    assert.deepEqual(out.stmts, ['return other;']);
+  }
+}));
+
+test('JS display preserves quoted text when reprinting an initializer after a local is split', () => checkTextJS(() => {
+  const label = '"東京　$&大阪"';
+  const recs = ['unsigned long long num = 1;', 'num = name;',
+    'int other = label(' + label + ', (unsigned char)num);', 'return other;']
+    .map((code, i) => ({ kind: i % 2 ? 'stmt' : 'decl', code, indent: 1 }));
+  tidyExpressions({
+    sigRec: { kind: 'sig', code: 'int f(int name)', indent: 0 }, ret: 'int',
+    recs, declRecs: [recs[0], recs[2]], params: new Map([['name', 'int']]),
+  });
+  const split = /^(\w+) = name;$/.exec(recs[1].code)?.[1];
+  assert.ok(split && split !== 'num');
+  assert.equal(recs[2].code, 'int other = label(' + label + ', (unsigned char)' + split + ');');
+}));
+
+test('JS display formats Japanese labels equally in text and source lines', () => checkTextJS(async () => {
+  const { idaStyleText, idaStyleLines } = await import('../../js/decompiler/ida-style.js');
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const label = '"東京　大阪"';
+    const decl = 'int other = label(' + label + ',name' + ws + '+2)' + ws + ';';
+    const expected = 'int other = label(' + label + ', name + 2);';
+    const lines = ['int f(int name)', '{', decl, 'return other;', '}'].map((text, row) => ({
+      text, row, kind: ['sig', 'ctrl', 'decl', 'stmt', 'ctrl'][row], indent: row === 2 || row === 3 ? 1 : 0,
+    }));
+    const source = lines.map((line) => '    '.repeat(line.indent) + line.text).join('\n');
+    assert.equal(idaStyleText(source).code.split('\n')[2], '    ' + expected);
+    const output = idaStyleLines(lines);
+    assert.equal(output.applied, true);
+    assert.equal(output.lines.find((line) => line.row === 2)?.text, expected);
+  }
+}));
+
+test('JS display separates comma declarations with Unicode whitespace but keeps the label contents', () => checkTextJS(async () => {
+  const { idaStyleText } = await import('../../js/decompiler/ida-style.js');
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const lhs = '"東京' + ws + '大阪"', rhs = '"京都' + ws + '福岡"';
+    const arg = ',name' + ws + '+2' + ws + ')';
+    const decl = 'int other = label(' + lhs + arg + ', more = label(' + rhs + arg + ';';
+    const text = idaStyleText(['int f(int name)', '{', '    ' + decl, '    return other + more;', '}'].join('\n'));
+    assert.equal(text.applied, true);
+    assert.deepEqual(text.code.split('\n').slice(2, 4), [
+      '    int other = label(' + lhs + ', name + 2);',
+      '    int more = label(' + rhs + ', name + 2);',
+    ]);
+  }
+}));
+
 /* ── Rewrites that MUST happen ────────────────────────────────────────────── */
 
 test('removes redundant casts on same-type values, double casts, and outer parens', () => {

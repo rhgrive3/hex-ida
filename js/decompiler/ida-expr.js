@@ -220,7 +220,10 @@ function tokenize(s) {
   if (wasmToks === HEX_EXPR_PARSE_ERROR_SENTINEL) fail();
   if (wasmToks != null) return wasmToks;
   const out = [];
-  const len = s.length;
+  // #9993 A34: TOKEN_RE consumes Unicode space before a token, but not
+  // after the last one ('name + 2\u3000'). Stop at the same whitespace
+  // boundary as JS \s. Preserve quoted text (ida-expr.test.mjs: JS display).
+  const len = s.trimEnd().length;
   let at = 0;
   while (at < len) {
     while (at < len && s.charCodeAt(at) <= 32) at++;
@@ -460,22 +463,25 @@ function print(n) {
 /* ── statements ────────────────────────────────────────────────────────── */
 
 // Statement shapes the layer understands; everything else is opaque.
+// #9993 A34: retain CR and LF as boundaries. Keep U+2028/U+2029 in
+// the expression for the tokenizer: otherwise e.g. return (x\u2028+ 2);
+// is mistaken for a call to "return". Do not normalize inside quotes.
 const SHAPES = [
-  { re: /^return\s+(.+);$/, kind: 'return' },
-  { re: /^((?:(?:\}\s*)?else\s+)?if)\s*\((.+)\)(\s*\{)?$/, kind: 'if' },
-  { re: /^while\s*\((.+)\)(\s*\{)?$/, kind: 'while' },
-  { re: /^(\}\s*)?while\s*\((.+)\);$/, kind: 'dowhile' },
-  { re: /^switch\s*\((.+)\)(\s*\{)?$/, kind: 'switch' },
+  { re: /^return\s+([^\r\n]+);$/, kind: 'return' },
+  { re: /^((?:(?:\}\s*)?else\s+)?if)\s*\(([^\r\n]+)\)(\s*\{)?$/, kind: 'if' },
+  { re: /^while\s*\(([^\r\n]+)\)(\s*\{)?$/, kind: 'while' },
+  { re: /^(\}\s*)?while\s*\(([^\r\n]+)\);$/, kind: 'dowhile' },
+  { re: /^switch\s*\(([^\r\n]+)\)(\s*\{)?$/, kind: 'switch' },
 ];
 const NO_EXPR_RE = /^(?:\{|\}|\}\s*else\s*\{|else\s*\{|do\s*\{|break;|continue;|return;|goto\s+\w+;|[A-Za-z_]\w*:|case\s+[-\w]+:|default:)$/;
 
 function parseStatement(code, isVar) {
   if (NO_EXPR_RE.test(code)) return { kind: 'none' };
-  const cm = /^((?:case\s+[^:]+|default):)\s+(.+)$/.exec(code);
+  const cm = /^((?:case\s+[^:]+|default):)\s+([^\r\n]+)$/.exec(code);
   if (cm) {
     const rest = cm[2].trim();
     if (NO_EXPR_RE.test(rest)) return { kind: 'none' };
-    const rm = /^return\s+(.+);$/.exec(rest);
+    const rm = /^return\s+([^\r\n]+);$/.exec(rest);
     if (rm) return { kind: 'case-return', head: cm[1], e: parseExpr(rm[1], isVar) };
     if (/;$/.test(rest) && !/^(?:if|while|for|do|switch|else|case|default)\b/.test(rest)) {
       return { kind: 'case-expr', head: cm[1], e: parseExpr(rest.slice(0, -1), isVar) };
@@ -529,7 +535,9 @@ function printStatement(st) {
   }
 }
 
-const DECL_RE = /^((?:(?:const|unsigned|signed|struct)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:__int64|int|long|char|short|__int8|__int16|__int128))*)\s*(\**)\s*([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(?:\s*=\s*(.+))?;$/;
+// #9993 A34: keep initializers and declaration rewrites in sync. Pass a
+// callback when replacing it; a literal "$&" is text, not a JS replacement.
+const DECL_RE = /^((?:(?:const|unsigned|signed|struct)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s+(?:__int64|int|long|char|short|__int8|__int16|__int128))*)\s*(\**)\s*([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(?:\s*=\s*([^\r\n]+))?;$/;
 
 /* ── the pass ──────────────────────────────────────────────────────────── */
 
@@ -1162,7 +1170,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
               if (kit.st.kind === 'decl' && kit.decl) {
                 const pr = print(kit.st.e);
                 if (pr && (recs[k].code ?? '').includes('=')) {
-                  recs[k].code = recs[k].code.replace(/=\s*.+;$/, `= ${pr};`);
+                  recs[k].code = recs[k].code.replace(/=\s*[^\r\n]+;$/, () => `= ${pr};`);
                   kit.decl.init = pr;
                   splitChanged++;
                 }
@@ -3959,7 +3967,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
         const nl = r.code.indexOf('\n');
         const head = nl >= 0 ? r.code.slice(0, nl) : r.code;
         const tail = nl >= 0 ? r.code.slice(nl) : '';
-        r.code = head.replace(/=\s*.+;$/, `= ${text};`) + tail;
+        r.code = head.replace(/=\s*[^\r\n]+;$/, () => `= ${text};`) + tail;
         changed++;
       }
       markIfModVar(st.name);
@@ -4022,7 +4030,7 @@ export function tidyExpressions({ recs, declRecs, params, ret, sigRec, globalTyp
       const nl = v.rec.code.indexOf('\n');
       const head = nl >= 0 ? v.rec.code.slice(0, nl) : v.rec.code;
       const tail = nl >= 0 ? v.rec.code.slice(nl) : '';
-      v.rec.code = head.replace(/^.*?(?=\b[A-Za-z_][A-Za-z0-9_]*(?:\s*=.*)?;$)/, ptrText.has(name) ? spelled : `${spelled} `) + tail;
+      v.rec.code = head.replace(/^[^\r\n]*?(?=\b[A-Za-z_][A-Za-z0-9_]*(?:\s*=[^\r\n]*)?;$)/, ptrText.has(name) ? spelled : `${spelled} `) + tail;
       if (!ptrText.has(name) && t.w === 32 && /^\/\/ x\d+$/.test(v.rec.cmt ?? '')) v.rec.cmt = v.rec.cmt.replace('// x', '// w');
       changed++;
     }
