@@ -4148,6 +4148,55 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
   }
 }
 
+// #10016 (4914923283): don't discard either existing scalar C output
+// or the Display body when an untyped call also forwards X0 to the caller.
+static void test_ret_only_fcvt_marks_ambiguous_display() {
+  for (bool joined : {false, true}) {
+    const uint32_t words[] = {
+        0xB40000C0u, 0xA9BF7BFDu, enc_bl(16), 0x1E624000u, // cbz x0; stp; bl; fcvt s0,d0
+        0xA8C17BFDu, joined ? 0x14000002u : enc_ret(), 0x1E2703E0u, enc_ret(),
+    };
+    const TypeDesc d = proto_type("double");
+    TailProtoCtx ctx{kBase + 8u + 16u * 4u, &d};
+    const SsaCallProtoLookup lookup{resolve_tail_proto, &ctx};
+    for (auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+      for (auto mode : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+        for (unsigned hint = 0; hint < 3u; ++hint) {
+          hex::Arena out, scratch;
+          out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+          scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+          IrV2Inputs in{};
+          in.words = words;
+          in.word_count = sizeof(words) / sizeof(words[0]);
+          in.base_addr = kBase;
+          in.abi_variant = abi;
+          in.callee_name = resolve_tail_target;
+          in.output_intent = mode;
+          if (hint == 1u) in.protos = &lookup;
+          auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+          if (hint == 2u) {
+            CHECK(user->set_func("f", 1u, "float", 5u) == HEX_OK);
+            in.user_ctx = user.get();
+          }
+          IrV2Result r{};
+          const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+          if (joined && mode == IrV2OutputIntent::Recompile && hint == 0u) {
+            CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+            continue;
+          }
+          const bool label = mode == IrV2OutputIntent::Display && hint == 0u;
+          CHECK(status == HEX_OK && r.validate.ok && r.text);
+          CHECK(r.validate.ambiguous_return == label);
+          CHECK((std::strstr(r.text, "/* unresolved GP/FP return */") != nullptr) == label);
+          const char* body = body_text(r.text);
+          CHECK(body && std::strstr(body, "target") && std::strstr(body, "return "));
+          CHECK(std::strstr(body, "(float)") && std::strstr(body, "0.0f"));
+        }
+      }
+    }
+  }
+}
+
 // #10016: a vector PHI is stored at 128 bits. The exits it joins are
 // scalar views, and a final FCVT must not be confused with a round trip.
 static void test_shared_ret_fcvt_views() {
@@ -4342,6 +4391,7 @@ int main() {
   test_mem_store_fp_width_bridge_single_eval();
   test_trailing_gp_hole_before_fp_arg_does_not_shift_fp_bank();
   test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue();
+  test_ret_only_fcvt_marks_ambiguous_display();
   test_shared_ret_fcvt_views();
   test_recompile_keeps_roundtrip_hfa_ambiguity();
   test_work_budget_stages_and_equivalence();

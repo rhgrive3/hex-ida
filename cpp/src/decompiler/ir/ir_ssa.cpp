@@ -6232,6 +6232,7 @@ HexStatus build_arm64_ssa(
     };
     bool try_fp_ret = !any_x0_written;
     bool display_only_gp_load = false;
+    bool display_only_cvt_bank = false;
     if (any_x0_written) {
       auto is_scalar_fp_compute = [](IrOp op) -> bool {
         switch (op) {
@@ -6439,6 +6440,11 @@ HexStatus build_arm64_ssa(
       // to its operands: a correlated branch can skip a read elsewhere).
       uint8_t* call_has_genuine_gp_use =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
+      // Distinguish a return-only FCVT beside a sibling FP constant from
+      // actual use of the FP bank. A live consumer supersedes this hint.
+      constexpr uint8_t kRetOnlyCvt = 2u;
+      bool has_gp_cvt_alternative = false;
+      bool conflicting_return_source = false;
       uint8_t* call_has_live_fp =
           hex::arena_alloc_zeroed<uint8_t>(arena, out->num_insts > 0u ? out->num_insts : 1u);
       gp_xfer_live_use = hex::arena_alloc_zeroed<uint8_t>(arena, xfer_n);
@@ -6601,7 +6607,7 @@ HexStatus build_arm64_ssa(
               const IrInst& src = out->insts[v.src0];
               if (src.op == OP_CALL_CLOBBER && src.subop == CLOBBER_FULL &&
                   src.reg_class == REG_CLASS_VEC && src.imm == 0u && src.src0 < out->num_insts) {
-                call_has_live_fp[src.src0] = 1u;
+                call_has_live_fp[src.src0] = kRetOnlyCvt;
               }
             }
           }
@@ -6740,10 +6746,13 @@ HexStatus build_arm64_ssa(
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
             const IrInst& ci = out->insts[i];
             if (ci.op != OP_CALL && ci.op != OP_ICALL) continue;
+            const bool forwards_x0 = (ret_x0_flow[i >> 5u] >> (i & 31u)) & 1u;
             if (out->call_arg_roots_v2 != nullptr) {
               SsaBuildOptions::SsaCallArgRootInfo info{};
               const uint64_t target = (ci.op == OP_CALL) ? ci.imm : 0ULL;
               const bool resolved = out->call_arg_roots_v2(out->call_arg_roots_user, i, target, &info);
+              if (forwards_x0 && resolved && info.ret_proto_known)
+                conflicting_return_source = true;
               if (resolved && info.proto_inferred && shared_cvt_views) {
                 // The backend binds a guessed prototype too. Use it only to
                 // veto incompatible reads, never to establish a return bank.
@@ -6776,6 +6785,10 @@ HexStatus build_arm64_ssa(
             }
             if (!eff_opts.is_swift_abi && call_has_live_fp[i] != 0u && call_has_gp_use[i] == 0u) {
               call_fp_ret_clobbered_x0[i] = 1u;
+              if (forwards_x0) {
+                if (call_has_live_fp[i] == kRetOnlyCvt) has_gp_cvt_alternative = true;
+                else conflicting_return_source = true;
+              }
             }
           }
         }
@@ -8547,6 +8560,12 @@ HexStatus build_arm64_ssa(
           }
         }
       }
+      // #10016 (4914923283): BL; FCVT is compatible with a forwarded
+      // X0 on one exit and an untouched input on another. Preserve the
+      // legacy scalar estimate, but surface that ambiguity in Display.
+      display_only_cvt_bank = eff_opts.preserve_display_returns &&
+          eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
+          has_gp_cvt_alternative && !conflicting_return_source && !unconsumed_hi_fp_def_reaches_ret();
       try_fp_ret = has_ret && all_x0_scratch;
     }
     // Guard (PR #10016 review round 3 F3, regression test_ir_decompile_native
@@ -8931,8 +8950,9 @@ HexStatus build_arm64_ssa(
       }
     }
     // Label the selected FP candidate after installing its roots. Taking
-    // the generic ambiguous path earlier would remove the load.
-    if (display_only_gp_load && out->ret_is_fp) out->ret_abi_ambiguous = true;
+    // the generic ambiguous path earlier would remove the load or FCVT.
+    if ((display_only_gp_load || display_only_cvt_bank) && out->ret_is_fp)
+      out->ret_abi_ambiguous = true;
     }  // Infer a return only when the enclosing function is not explicitly void.
   }
 
