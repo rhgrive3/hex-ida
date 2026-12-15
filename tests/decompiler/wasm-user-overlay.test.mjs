@@ -751,3 +751,105 @@ test('#9993 B272: a long comment keeps only the surrounding declaration visible'
     assert.equal(applyWasmUserOverlay(input, { objcSyntax: 'c' }).pseudocode, lines.join('\n'));
   }
 });
+
+// #9993 B270: display text, notes and source labels, not executable output.
+test('#9993 B270: preserve the entire suffix of a renamed signature', () => {
+  for (const list of ['int v', 'int (*cb)(int, int), int v']) {
+    for (const suffix of ['{', ' {', '   { // caption', '\t{ /* label */', '  // label', ' \t /* owner */', '']) {
+      const rest = (suffix.includes('{') ? '' : '\n{') + '\n    return v;\n}';
+      const text = 'int show(' + list + ')' + suffix + rest;
+      const expected = 'int show(' + list.replace('int v', 'int item') + ')' + suffix + rest.replace('return v', 'return item');
+      checkDisplayNameCase(text, expected, { v: 'item' }, {});
+    }
+  }
+});
+
+test('#9993 B270: B271 keeps block-marked declarations intact, including mixed suffixes', () => {
+  for (const suffix of [' /* tag */', '/* tag */ // note', ' /* left */ /* right */']) {
+    const before = 'int show(void)\n{\n    int field;' + suffix + '\n    int next; // label\n}';
+    checkDisplayNameCase(before, before.replace('int next', 'Count next'), {}, { field: 'Widget', next: 'Count' });
+  }
+});
+
+test('#9993 B270: return *p does not declare a pointer; typed pointers retain their stride', () => {
+  const notes = {
+    types: new Map([['p', 'Entry *']]),
+    structs: [{ name: 'Entry', members: [{ offset: 4, name: 'value' }] }],
+  };
+  for (const type of ['char', 'int', 'unsigned long', 'Widget']) {
+    for (const local of [false, true]) {
+      const lines = ['int show(' + (local ? 'void' : type + ' *p') + ')', '{',
+        ...(local ? ['    ' + type + ' *p = get_value();'] : []),
+        '    int first = *(int *)(p + 4);', '    int second = *(int *)((char *)p + 4);', '    return *p;', '}'];
+      const out = applyWasmUserOverlay({ pseudocode: lines.join('\n') }, { addr: 100n, notes }).pseudocode.split('\n');
+      assert.equal(out.at(-4), type === 'char' ? '    int first = p->value;' : lines.at(-4));
+      assert.equal(out.at(-3), '    int second = p->value;');
+      assert.equal(out.at(-2), '    return *p;');
+    }
+  }
+});
+
+test('#9993 B270: C++ capture lists and ObjC receivers with nested commas are distinct', () => {
+  for (const expr of ['[x, y] { return x + y; }', '[=, &x](int n) mutable { return x + n; }',
+    '[x, y](int a) noexcept -> int { return x + y + a; }', '[&x, y](int n) constexpr { return n + y; }']) {
+    checkSelectorLabel(expr);
+  }
+  checkSelectorLabel('[(pick(left, right)) title]', 'objc_msgSend((pick(left, right)), "title")');
+  checkSelectorLabel('[box format:@"%d", count]', 'objc_msgSend(box, "format:", @"%d", count)');
+});
+
+test('#9993 B270: overlapping source ranges keep address order and refresh between renders', () => {
+  const raw = ['// heading', 'void show(void)', '{', ...Array(100).fill('    next();'), '}'];
+  const sourceMap = [
+    { kind: 'sig', outputStartLine: 19 },
+    { outputStartLine: 21, outputEndLine: 120, source: { addresses: [41, 43] } },
+    { outputStartLine: 21, source: { addresses: [42, '41'] } },
+    { outputStartLine: 26, source: { addresses: [44] } },
+  ];
+  const lines = raw.map((text, i) => ({ kind: i === 1 ? 'sig' : 'stmt', text: text.trimStart(),
+    addr: i === 3 ? 40 : null, indent: text.startsWith('    ') ? 1 : 0 }));
+  const input = { lines, sourceMap };
+  const notes = { comments: new Map([[40, 'meta'], [41, 'first'], [42, 'second'], [43, 'third'], [44, 'last']]) };
+  for (const row of [3, 5]) {
+    sourceMap[1].outputStartLine = 18 + row;
+    const before = structuredClone(input);
+    const out = applyWasmUserOverlay(input, { notes });
+    const expected = raw.slice();
+    expected[3] += row === 3 ? ' // meta | first | third | second' : ' // meta | second | first';
+    if (row === 5) expected[5] += ' // third';
+    expected[8] += ' // last';
+    assert.equal(out.pseudocode, expected.join('\n'));
+    assert.deepEqual(out.lines.map(l => l.text), expected.map(s => s.trimStart()));
+    assert.deepEqual(out.sourceMap, before.sourceMap);
+    assert.deepEqual(input, before);
+  }
+});
+
+test('#9993 B270: source ranges are indexed once per display, not rescanned per line', () => {
+  const raw = ['// heading', 'void show(void)', '{', ...Array(192).fill('    next();'), '}'];
+  let reads = 0;
+  const sourceMap = raw.map((_, i) => ({
+    kind: i === 1 ? 'sig' : 'stmt',
+    get outputStartLine() { reads += 1; return i + 1; },
+    source: { addresses: [i + 100] },
+  }));
+  const notes = { comments: new Map([[280, 'here']]) };
+  const out = applyWasmUserOverlay({ pseudocode: raw.join('\n'), sourceMap }, { addr: 101, notes });
+  assert.equal(out.pseudocode.split('\n')[180], '    next(); // here');
+  assert.ok(reads <= 4 * raw.length, 'sourceMap start reads: ' + reads);
+});
+
+test('#9993 B270: comment callbacks see each covered line in source order through the inclusive end', () => {
+  const pseudocode = '// header\nvoid show(void)\n{\n    a();\n    b();\n    c();\n    d();\n}';
+  const sourceMap = [
+    { kind: 'sig', outputStartLine: 10 },
+    { outputStartLine: 13, outputEndLine: 14, source: { addresses: [11] } },
+    { outputStartLine: 12, outputEndLine: 13, source: { addresses: [12, '12'] } },
+    { outputStartLine: 14, source: { addresses: [13] } },
+  ];
+  const seen = [];
+  const notes = { comment(addr) { if (typeof addr === 'bigint') seen.push(addr); } };
+  const out = applyWasmUserOverlay({ pseudocode, sourceMap }, { addr: 7, notes });
+  assert.deepEqual(seen, [12n, 11n, 12n, 11n, 13n]);
+  assert.equal(out.pseudocode, pseudocode);
+});

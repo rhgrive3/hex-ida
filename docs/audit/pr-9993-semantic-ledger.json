@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 172,
+    "unresolved": 169,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -51,6 +51,7 @@
     "bounded_execution_repaired_round44": 3,
     "bounded_execution_repaired_round46": 1,
     "bounded_execution_retained_round45": 3,
+    "contract_reconciled_round71": 3,
     "contract_reconciled_round70": 2,
     "contract_reconciled_round67": 2,
     "bounded_execution_repaired_round37": 4,
@@ -2113,10 +2114,20 @@
     {
       "batch": 4,
       "path": "js/analysis/types/core/c11-header-parser.js",
-      "blob": "9cc3f7f8cd042f1114dfd617eaea6ff05ba9cd1c",
+      "blob": "b983647153a7afd695fd90b54448cebed729927f",
       "priorStatus": "review",
       "unresolvedEdits": 28,
-      "status": "unresolved"
+      "status": "contract_reconciled_round71",
+      "note": "Twenty-three historical declaration/layout groups were checked with 140 ordinary controls. Maintains scope of ABI widths, sibling attribute binding, fixed enums, qualifiers and byte/bit widths. Compiler layout comparisons in GCC 32/64 and seven Clang targets; keeps exact widths instead of old >255-bit clearing.",
+      "round71Evidence": {
+        "head": "ad5e94e3f9abdea2bd84f4582c9c38442d54d3e4",
+        "baseBlob": "1a5afbbefeb1dd76e25730725002f7d9f4f99ddc",
+        "sourceBlob": "d86b6559341837d297248b0e6b30a2714b348050",
+        "previousPrBlob": "77f48fced657e3d12ca31be5cea3f708aa5d7709",
+        "testedBlob": "b983647153a7afd695fd90b54448cebed729927f",
+        "replay": "tests/issue-9993-c11-header-attribute-enum.test.mjs",
+        "replayBlob": "52589e738f4b776efc73cc9ef6ad2b494e423117"
+      }
     },
     {
       "batch": 6,
@@ -3363,7 +3374,17 @@
       "blob": "f9517313b7873f86616d7f3f112fac4dd130661e",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round71",
+      "note": "Class/instance metadata alone does not override message display when no matching implementation was resolved. Explicit implementation metadata can preserve an unresolved pointer, and a known class method renders the correct name. Historical base fails with an empty implementation instead of the displayed message.",
+      "round71Evidence": {
+        "head": "ad5e94e3f9abdea2bd84f4582c9c38442d54d3e4",
+        "baseBlob": "b4a8a21f3ea352b00df0501dea70e6f2cde94404",
+        "sourceBlob": "073da164bcdb7e413002f6ec2fbea51cbd6fa7e2",
+        "previousPrBlob": "f9517313b7873f86616d7f3f112fac4dd130661e",
+        "testedBlob": "f9517313b7873f86616d7f3f112fac4dd130661e",
+        "replay": "tests/phase4/issue-5177-objc-imp-class-method-constraint.test.mjs",
+        "replayBlob": "21ab6e63359aeae73994678a485958393628a5fe"
+      }
     },
     {
       "batch": 8,
@@ -6103,10 +6124,20 @@
     {
       "batch": 7,
       "path": "js/decompiler/wasm-user-overlay.js",
-      "blob": "d71c6333f1cf03ba30da7936f7951dfb9c737edc",
+      "blob": "252ecd2a0bc56ecc80d632ebf6011162660c4f43",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "contract_reconciled_round71",
+      "note": "B7 display overlay inspected end to end. Preserve suffix whitespace after nested signatures (4/14 prior PR, 7/14 B7, now 14/14). Later B8 deliberately retains block-labelled declarations without applying a type override, superseding older suffix rewriting. Verified 8/8 typed/local pointer stride controls (return *p is not a declaration), 6/6 C++ capture / ObjC cases including valid variadic messages. Reintroduced B7 line indexing as a per-render ordered interval cursor; retain B9 signature anchors, metadata order and mutable source maps. 196 rows: 38806 start reads to 394, correct line vs original B7 offset error. 1152/1152 synthetic map/callback replays (57024 rows) exactly match previous PR texts and address-call traces. Overlay suite 63/63, two adjacent A04-08 controls pass.",
+      "round71Evidence": {
+        "head": "ad5e94e3f9abdea2bd84f4582c9c38442d54d3e4",
+        "baseBlob": "4d0ad70e16e7aaf3f8270c4fe494f2fcf5f05153",
+        "sourceBlob": "175adbb628a0b2af62caa2b537c919fcd19af301",
+        "previousPrBlob": "014c2aa1c75d1b6c3440a054ab7b011e45edcba7",
+        "testedBlob": "252ecd2a0bc56ecc80d632ebf6011162660c4f43",
+        "replay": "tests/decompiler/wasm-user-overlay.test.mjs",
+        "replayBlob": "721daad48ad45ff2eff4a318f97df1077ec50e15"
+      }
     },
     {
       "batch": 8,
@@ -12187,5 +12218,14 @@
     "remaining": 192,
     "provisional": 0,
     "execution": "Integrated C11 Node test suites 211/211; compiler differential for ordinary conditions and packing. Other historical C11 ledger records not credited."
+  },
+  "round71": {
+    "head": "ad5e94e3f9abdea2bd84f4582c9c38442d54d3e4",
+    "previousLedger": "3108f916c982e04544e571c6d51e281931ef3c5c",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 189,
+    "provisional": 0,
+    "execution": "Local source-overlay tests 63/63, Objective-C display 10/10, C11 emitter 211/211 in preceding candidate. Synthetic inputs and compiler checks only; no formal CI claim."
   }
 }

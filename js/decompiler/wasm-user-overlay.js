@@ -35,7 +35,7 @@ const C_KEYWORDS = new Set([
 ]);
 
 const SIG_HEAD_RE = /^(\s*)(.+?(?:\s+|\s*\*+\s*))([-+]\[[^\]]+\]|[A-Za-z_$~][A-Za-z0-9_$:<>~-]*)\s*\(/;
-const SIG_TAIL_RE = /^\s*(\{?\s*(?:\/\/.*|\/\*.*\*\/)?)$/;
+const SIG_TAIL_RE = /^\s*(?:\{\s*)?(?:\/\/.*|\/\*.*\*\/)?$/;
 
 function matchSignatureLine(line) {
   if (typeof line !== 'string') return null;
@@ -62,7 +62,7 @@ function matchSignatureLine(line) {
   if (closeIdx < 0) return null;
   const tm = SIG_TAIL_RE.exec(line.slice(closeIdx + 1));
   if (!tm) return null;
-  return [line, hm[1], hm[2], hm[3], line.slice(openIdx + 1, closeIdx), tm[1]];
+  return [line, hm[1], hm[2], hm[3], line.slice(openIdx + 1, closeIdx), tm[0]];
 }
 const CALLING_CONV_RE = /\b(__fastcall|__cdecl|__stdcall|__thiscall|__swiftcall|__swiftthrows|__usercall)\b/g;
 
@@ -1409,7 +1409,48 @@ function detectBeginnerCategory(trimmedCode, isEntryLine) {
 
 /* ── Address Mapping Helpers ────────────────────────────────────────────── */
 
-function extractLineAddresses(lineIdx, metaLines, sourceMap, sigIdx) {
+// Rebuild per render: callers can edit a sourceMap in place. A range only
+// needs two events, not an array of copies for every row it covers.
+function createSourceCursor(sourceMap, sigIdx, rowCount) {
+  if (!sourceMap?.length) return null;
+  const sigEntry = sigIdx > 0
+    ? sourceMap.find(e => e?.kind === 'sig' && typeof e.outputStartLine === 'number')
+    : null;
+  const offset = sigEntry ? sigEntry.outputStartLine - sigIdx : 1;
+  const events = new Map();
+  const at = (row) => {
+    if (!events.has(row)) events.set(row, { start: [], stop: [] });
+    return events.get(row);
+  };
+  sourceMap.forEach((entry, order) => {
+    const addresses = entry?.source?.addresses;
+    if (!Array.isArray(addresses) || !addresses.length) return;
+    const start = entry.outputStartLine;
+    if (typeof start !== 'number') return;
+    const first = Math.max(0, sigIdx, Math.ceil(start - offset));
+    const after = Math.min(rowCount, Math.floor((entry.outputEndLine ?? start) - offset) + 1);
+    if (!(first < after)) return;
+    const span = { order, addresses };
+    at(first).start.push(span);
+    if (after < rowCount) at(after).stop.push(span);
+  });
+
+  // The overlay visits every body row once, in display order. Keep original
+  // source-map order when a short entry and a wide range overlap.
+  const active = new Set();
+  let current = [];
+  return (row) => {
+    const event = events.get(row);
+    if (event) {
+      for (const span of event.stop) active.delete(span);
+      for (const span of event.start) active.add(span);
+      current = [...active].sort((a, b) => a.order - b.order);
+    }
+    return current;
+  };
+}
+
+function extractLineAddresses(lineIdx, metaLines, sourceCursor, sigIdx) {
   const out = [];
   const seen = new Set();
   const pushAddr = (raw) => {
@@ -1432,20 +1473,9 @@ function extractLineAddresses(lineIdx, metaLines, sourceMap, sigIdx) {
     }
   }
 
-  if (Array.isArray(sourceMap)) {
-    const sigEntry = sigIdx > 0 ? sourceMap.find((e) => e && e.kind === 'sig' && typeof e.outputStartLine === 'number') : null;
-    const bodyLineNo = sigEntry != null
-      ? (lineIdx - sigIdx + sigEntry.outputStartLine)
-      : (lineIdx + 1);
-    for (const entry of sourceMap) {
-      if (!entry || typeof entry !== 'object') continue;
-      const start = entry.outputStartLine;
-      const end = entry.outputEndLine ?? start;
-      if (typeof start === 'number' && bodyLineNo >= start && bodyLineNo <= end) {
-        if (Array.isArray(entry.source?.addresses)) {
-          for (const a of entry.source.addresses) pushAddr(a);
-        }
-      }
+  if (sourceCursor) {
+    for (const span of sourceCursor(lineIdx)) {
+      for (const a of span.addresses) pushAddr(a);
     }
   }
 
@@ -1648,6 +1678,8 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
   }
 
   let castTracker = wantObjcC && sigIdx > 0 ? makeCastAliasTracker(sigIdx, varTypeMap) : null;
+  const hasComments = notesIndex.commentsByAddr.size > 0 || typeof notesIndex.notes?.comment === 'function';
+  const sourceCursor = hasComments ? createSourceCursor(sourceMap, sigIdx, rawLines.length) : null;
   const emittedCommentAddrs = new Set();
   const emittedBeginnerKeys = new Set();
   let inBlockComment = false;
@@ -1704,7 +1736,7 @@ export function applyWasmUserOverlay(wasmResult, opts = {}) {
       }
     }
 
-    const lineAddrs = extractLineAddresses(i, metaLines, sourceMap, sigIdx);
+    const lineAddrs = hasComments ? extractLineAddresses(i, metaLines, sourceCursor, sigIdx) : [];
     for (const { big, raw } of lineAddrs) {
       if (emittedCommentAddrs.has(big)) continue;
       const commentText = lookupComment(notesIndex, big, raw);
