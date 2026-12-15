@@ -8662,18 +8662,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     uint32_t* phi_head = nullptr;
     uint32_t* phi_next = nullptr;
     uint32_t* pred_count = nullptr;
+    uint32_t* last_pred = nullptr;
     uint32_t* seen = nullptr;
     if (phi_total > 0u) {
       phi_head = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, bc);
       phi_next = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, inst_count);
       pred_count = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, bc);
+      last_pred = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, bc);
       seen = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, bc);
-      if (!phi_head || !phi_next || !pred_count || !seen) {
+      if (!phi_head || !phi_next || !pred_count || !last_pred || !seen) {
         res.arena_oom = true;
         res.arena_bytes_used = out_arena.used() - arena_start;
         return res;
       }
-      for (uint32_t b = 0u; b < bc; ++b) phi_head[b] = seen[b] = kNoVal;
+      for (uint32_t b = 0u; b < bc; ++b) phi_head[b] = last_pred[b] = kNoVal;
       for (uint32_t i = inst_count; i > 0u;) {
         --i;
         if (!phi_copyable(i)) continue;
@@ -8684,9 +8686,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       for (uint32_t p = 0u; p < bc; ++p) {
         const StructurerBlock& sb = sblocks[p];
         auto add_pred = [&](int32_t target) {
-          if (target < 0 || static_cast<uint32_t>(target) >= bc || !blk_has_phi[target]) return;
-          if (seen[target] == p) return;  // duplicate switch cases, same predecessor
-          seen[target] = p;
+          if (target < 0 || static_cast<uint32_t>(target) >= bc) return;
+          if (last_pred[target] == p) return;  // duplicate switch cases, same predecessor
+          last_pred[target] = p;
           ++pred_count[target];
         };
         if (sb.term_op == TERM_BR) {
@@ -8841,7 +8843,38 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                self_fn(self_fn, vi.src2, n, self, depth + 1u);
       };
 
+      // #10016, test_x8_capture_through_branches. BL followed by B
+      // can reach a PHI via a call-free block (2356, 2412, 3613).
+      // A join, the entry block or a later call stops the search.
       uint32_t* last_call = nullptr;
+      auto reaching_call = [&](uint32_t b) {
+        if (!last_call) {
+          // PHI validation has finished with the duplicate-edge marks.
+          last_call = seen;
+          for (uint32_t j = 0u; j < bc; ++j)
+            last_call[j] = j != input.entry_block && pred_count[j] == 1u ? 0u : kNoVal;
+          for (uint32_t j = 0u; j < inst_count; ++j) {
+            const auto& op = input.insts[j];
+            if (!op.dead && op.block < bc && (op.op == OP_CALL || op.op == OP_ICALL))
+              last_call[op.block] = j + 1u;
+          }
+        }
+        // Mark cycles unknown and cache each chain once, even when
+        // many outgoing edges read the same saved bank.
+        uint32_t origin = b;
+        uint32_t hops = 0u;
+        while (!last_call[origin]) {
+          last_call[origin] = kNoVal;
+          origin = last_pred[origin];
+          ++hops;
+        }
+        const uint32_t result = last_call[origin];
+        for (uint32_t j = 0u; j < hops; ++j) {
+          last_call[b] = result;
+          b = last_pred[b];
+        }
+        return result;
+      };
       // Build the copy statements for edge p -> s into a new array that starts
       // with `prefix` (prefix_count statements). Returns nullptr on OOM.
       auto build_edge_copies = [&](uint32_t p, uint32_t s, uint32_t stmt_blk, uint64_t pc,
@@ -8885,7 +8918,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           const auto& v = input.insts[val_id];
           if (!config.display_abi_gaps && v.op == OP_CALL_CLOBBER && v.subop == CLOBBER_FULL &&
               v.imm == 8u && v.reg_class == REG_CLASS_GP && v.width == 64u &&
-              v.src0 < val_id && v.block == p && input.insts[v.src0].block == p &&
+              v.src0 < val_id && v.block < bc && input.insts[v.src0].block == v.block &&
               input.insts[dst_id].width == 64u && input.insts[dst_id].reg_class == REG_CLASS_GP &&
               p < input.block_count) {
             const auto* src = find_call_site(input.call_abi, v.src0);
@@ -8894,16 +8927,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                 src->sret_value_id < inst_count && !input.insts[src->sret_value_id].dead &&
                 (lhs_ty.ptr_depth || lhs_ty.kind == CTYPE_PTR || (lhs_ty.width_bits == 64u &&
                  (lhs_ty.kind == CTYPE_INT || lhs_ty.kind == CTYPE_UINT)))) {
-              if (!last_call) {
-                last_call = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
-                if (!last_call) { res.arena_oom = true; return nullptr; }
-                for (uint32_t j = 0u; j < inst_count; ++j) {
-                  const auto& op = input.insts[j];
-                  if (!op.dead && op.block < input.block_count && (op.op == OP_CALL || op.op == OP_ICALL))
-                    last_call[op.block] = j + 1u;
-                }
-              }
-              if (last_call[p] == v.src0 + 1u) {
+              if (reaching_call(p) == v.src0 + 1u) {
                 // The final bank name is chosen after all local and
                 // external declarations are known.
                 lctx.needs_gp_bank = true;

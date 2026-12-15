@@ -8254,6 +8254,32 @@ static void test_x8_capture_join() {
   }
 }
 
+// #10016, corpus 2356 and 2412. Only one arm crosses two extra
+// blocks. A second BL kills the saved value. MOV X8,#3 replaces it.
+static void test_x8_capture_through_branches() {
+  for (uint32_t middle : {0x14000001u, enc_bl(98), 0xd2800068u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u), 0xb40000c0u,
+        enc_mov_x(8u, 2u), enc_bl(48), 0x14000001u, middle, 0x14000003u,
+        enc_mov_x(8u, 1u), enc_bl(56), enc_bl(32), enc_add_x_sp(8u, 0u),
+        enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (middle == enc_bl(98)) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const char* save = std::strstr(r.text, "= (uint64_t)hex_gp[8];");
+    CHECK(save);
+    const auto* other = std::strstr(save + 1u, "= (uint64_t)hex_gp[8];");
+    CHECK((other != nullptr) == (middle == 0x14000001u));
+    CHECK(std::strstr(save, "sub_1000AC, (void*)v2, &in_q0_q3"));
+    if (!other) CHECK(std::strstr(r.text, "v2 = 3;"));
+  }
+}
+
 // #10016, corpus 1371 and 3344. Only the captured general registers
 // provide both operands of the ADD. In particular, a BL returning X3
 // cannot be modeled as a C call returning a 32-byte struct via X8.
@@ -9120,6 +9146,7 @@ int main() {
   test_bridge_pointer_result();
   test_stack_gp_results();
   test_x8_capture_join();
+  test_x8_capture_through_branches();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();
   test_x8_repeated_target_vectors();
