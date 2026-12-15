@@ -17,9 +17,11 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 231,
+    "unresolved": 228,
     "static_intent_retained": 20,
+    "bounded_execution_retained_round48": 1,
     "contract_reconciled_round47": 1,
+    "contract_reconciled_round48": 1,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
     "bounded_execution_retained_round34": 23,
@@ -63,6 +65,7 @@
     "bounded_execution_retained_round18": 1,
     "contract_reconciled_round29": 2,
     "bounded_execution_retained_round28": 1,
+    "bounded_execution_repaired_round48": 1,
     "bounded_execution_retained_round46": 1,
     "contract_reconciled_round30": 2,
     "contract_reconciled_round8": 2,
@@ -105,10 +108,10 @@
       "selected": 48,
       "static": 25,
       "fixed": 11,
-      "retained": 54,
+      "retained": 55,
       "provisional": 0,
       "reviewedOpen": 7,
-      "notSelectedOpen": 42
+      "notSelectedOpen": 41
     },
     "5": {
       "total": 64,
@@ -135,20 +138,20 @@
       "selected": 33,
       "static": 7,
       "fixed": 9,
-      "retained": 15,
+      "retained": 16,
       "provisional": 0,
       "reviewedOpen": 15,
-      "notSelectedOpen": 40
+      "notSelectedOpen": 39
     },
     "8": {
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 20,
+      "fixed": 21,
       "retained": 45,
       "provisional": 0,
       "reviewedOpen": 16,
-      "notSelectedOpen": 71
+      "notSelectedOpen": 70
     },
     "9": {
       "total": 63,
@@ -630,7 +633,17 @@
       "blob": "ec2eb8bcbbbc29feb39dd371e0a7bfc9e46ff61e",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round48",
+      "round48Evidence": {
+        "scope": "A50: C string hexadecimal escape boundaries and empty statements after terminal labels",
+        "baseBlob": "df9d076e2101b0a17d8c0f82e1c05e92ea6ec33a",
+        "originalBlob": "b54961b175cdd0b5636d4bb7269aecd3fb06b7c9",
+        "mainBlob": "ec2eb8bcbbbc29feb39dd371e0a7bfc9e46ff61e",
+        "testedBlob": "ec2eb8bcbbbc29feb39dd371e0a7bfc9e46ff61e",
+        "replay": "cpp/tests/test_c_printer_native.cpp",
+        "replayBlob": "090035b68460af32c927e911fecb51eeac56e813",
+        "matrix": "505 synthetic C text cases, 351 pre-change vs 505 original, main, and current. GCC and Clang C11 syntax checks, no execution of emitted C. Two focused native checks."
+      }
     },
     {
       "batch": 4,
@@ -736,7 +749,17 @@
       "blob": "faa664abdab1b8fb6996a4b851b812932dbf12cc",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round48",
+      "round48Evidence": {
+        "scope": "A62: standard C name sanitization and valid selector spelling",
+        "baseBlob": "9af242ccf491cd4dad87f2020b45aff121d41d99",
+        "originalBlob": "86ad18c3e380cc7b79d78b54e75bc11cf93cf1f4",
+        "mainBlob": "faa664abdab1b8fb6996a4b851b812932dbf12cc",
+        "testedBlob": "faa664abdab1b8fb6996a4b851b812932dbf12cc",
+        "replay": "cpp/tests/test_ir_expr_naming_native.cpp",
+        "replayBlob": "354c7881cae0cae69ed5021ee61ff315ebb23797",
+        "matrix": "493 common cases agree with original, and all 543 agree with main. Preserved the present longer-name and self-reference contracts. 221 focused native checks."
+      }
     },
     {
       "batch": 7,
@@ -4340,7 +4363,17 @@
       "blob": "b948b70533d30466eea5825b9fa776ae60a2f888",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round48",
+      "round48Evidence": {
+        "scope": "B238: source labels of grouped captions only; no capacity change",
+        "baseBlob": "114cabe7fc9289f1cd500e92ddbf5cf986be6ae9",
+        "originalBlob": "614a5a3e29c2d649b9298ef3a68c9cd568363c6a",
+        "mainBlob": "93d6d8b91d9de33298b0a4d9b3eaba14fa6b1d92",
+        "testedBlob": "09fa701c685ee97c967601a3447a914cf4b9b282",
+        "replay": "tests/phase8/provenance/issue-9993-collapsed-display-labels.test.mjs",
+        "replayBlob": "5fd17a2509224860e2bf243b6448e0566ae49863",
+        "matrix": "Original and repaired labels agree in 624/624 control cases, old PR 394. Preserve 2,052 correct JS display cases, and carry explicit indices in 108 additional cases without fabricating row/address labels. Six focused JS tests. B237 and B239 remain open."
+      }
     },
     {
       "batch": 9,
@@ -11143,5 +11176,14 @@
     "remaining": 268,
     "provisional": 0,
     "execution": "A57 native type names and qualifiers with the current display contract; B265 preserve actual within-block comparison order and historical detached-label fallback. Partial rows remain open."
+  },
+  "round48": {
+    "head": "fd6f308b107058a5af97fa5dd816db1b5ead3afa",
+    "previousLedger": "1175cd2c2e672d41f2fbc89a2099473d4d07d679",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 265,
+    "provisional": 0,
+    "execution": "A50 C literals and terminal labels, A62 identifier and selector spelling, and B238 source labels for truly folded display lines. Partial and other nearby scope remain open."
   }
 }

@@ -454,6 +454,64 @@ static void test_mba_simplifier_integration() {
 // 5. IDA Naming + UserDecompileContext + TIL + Reserved/Collision `_1` Tests
 // =============================================================================
 
+// A selector's punctuation is meaningful in a call label, not in a C declaration.
+static void test_declaration_and_selector_names() {
+  struct Label { const char* source; const char* declaration; bool selector; };
+  const Label labels[] = {
+      {"_Alignas", "_Alignas_1", false}, {"_Alignof", "_Alignof_1", false},
+      {"_Atomic", "_Atomic_1", false}, {"_Generic", "_Generic_1", false},
+      {"_Noreturn", "_Noreturn_1", false}, {"_Static_assert", "_Static_assert_1", false},
+      {"_Thread_local", "_Thread_local_1", false}, {"_AtomicValue", "_AtomicValue", false},
+      {"Gallery::frame", "Gallery__frame", false}, {"title2", "title2", false},
+      {"objc_msgSend$title", "objc_msgSend_title", true},
+      {"_objc_msgSend$setTint:blue_2:", "_objc_msgSend_setTint_blue_2_", true},
+      {"objc_msgSend$", "objc_msgSend_", false},
+      {"objc_msgSend$Palette::set<Blue>", "objc_msgSend_Palette__set_Blue_", false},
+  };
+  UserDecompileContext ctx{};
+  for (const auto& label : labels) {
+    const auto len = static_cast<uint32_t>(std::strlen(label.source));
+    ctx.reset();
+    CHECK(ctx.set_func(label.source, len, "void", 4u) == HEX_OK);
+    CHECK(ctx.add_name(2u, label.source, len) == HEX_OK);
+    const TilAddrSymbol names[] = {{1u, label.source, len}, {2u, "other", 5u}, {3u, label.source, len}};
+    TilSymbolTable til{};
+    til.addr_syms = names;
+    til.addr_sym_count = 3u;
+    IrNamingConfig cfg{};
+    cfg.func_addr = 1u;
+    cfg.default_func_name = "other";
+    cfg.default_func_name_len = 5u;
+    IrBuilder b;
+    b.add(OP_CALL, 64u, kNoVal, kNoVal, kNoVal, 2u);
+    b.add(OP_TAILCALL, 64u, kNoVal, kNoVal, kNoVal, 3u);
+    IrCallSymbolEntry calls[2]{};
+    IrNameTable table{};
+    table.calls = calls;
+    table.call_cap = 2u;
+    assign_ir_names(b.insts, b.count, &ctx, &til, &cfg, &table);
+    CHECK(table.func_renamed_by_user && !table.func_named_by_til);
+    CHECK(std::strcmp(table.func_name, label.declaration) == 0);
+    CHECK(table.call_count == 2u && table.til_name_count == 1u);
+    CHECK(calls[0].from_user_ctx && !calls[0].from_til);
+    CHECK(!calls[1].from_user_ctx && calls[1].from_til);
+    const char* displayed = label.selector ? label.source : label.declaration;
+    for (const auto& call : calls) {
+      CHECK(call.name_len == std::strlen(displayed) && std::strcmp(call.name, displayed) == 0);
+    }
+
+    assign_ir_names(nullptr, 0u, nullptr, &til, &cfg, &table);
+    CHECK(!table.func_renamed_by_user && table.func_named_by_til);
+    CHECK(std::strcmp(table.func_name, label.declaration) == 0);
+    cfg.default_func_name = label.source;
+    cfg.default_func_name_len = len;
+    assign_ir_names(nullptr, 0u, nullptr, nullptr, &cfg, &table);
+    CHECK(!table.func_renamed_by_user && !table.func_named_by_til);
+    CHECK(table.func_name_len == std::strlen(label.declaration));
+    CHECK(std::strcmp(table.func_name, label.declaration) == 0);
+  }
+}
+
 static void test_ida_naming_user_ctx_til_and_collisions() {
   IrBuilder b;
   // Intentionally insert params out of ABI order (x1 before x0) to test deterministic ABI sorting.
@@ -1058,6 +1116,7 @@ int main() {
   test_pointer_and_array_recognition();
   test_magic_division_and_modulo();
   test_mba_simplifier_integration();
+  test_declaration_and_selector_names();
   test_ida_naming_user_ctx_til_and_collisions();
   test_objc_and_swift_lowering();
   test_two_run_determinism();

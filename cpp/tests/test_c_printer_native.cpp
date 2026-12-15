@@ -665,6 +665,45 @@ static void test_headers_math_stdbool_g_externs_and_trailing_label() {
   assert(contains(pr.text, "L_end: ;\n"));
 }
 
+static void test_hex_string_boundaries_and_terminal_labels() {
+  static uint8_t storage[256 * 1024];
+  hex::Arena arena;
+  init_arena(storage, sizeof(storage), arena);
+  CAstBuilder b(&arena);
+
+  // A following hex digit would otherwise become part of the escape,
+  // even when the compiler accepts the resulting (different) byte.
+  const char bytes[] = "\0010\002A\003f\004G";
+  const auto literal = print_c_expr(arena, b.make_const_str(bytes));
+  assert(literal.ok && !literal.truncated);
+  const std::string code = std::string("_Static_assert(sizeof(") + literal.text +
+      ") == " + std::to_string(sizeof(bytes)) + ", \"escaped byte count\");\n";
+
+  CStmt* then_stmts[] = {b.make_label("then_end")};
+  CStmt* nested[] = {b.make_label("nested_end")};
+  CStmt* body[] = {
+      b.make_if(b.make_const_int(1u), b.make_block(then_stmts, 1u), b.make_label("else_end")),
+      b.make_block(nested, 1u),
+      b.make_label("followed"),
+      b.make_return(),
+      b.make_label("fn_end"),
+  };
+  CFuncAst fn{};
+  fn.name = "sample";
+  fn.ret_type = CType::void_t();
+  fn.body = b.make_block(body, 5u);
+  const auto printed = print_c_function(arena, fn);
+  assert(printed.ok && !printed.truncated);
+  for (const char* label : {"then_end:", "else_end:", "nested_end:", "fn_end:", "followed:"}) {
+    assert(contains(printed.text, label));
+  }
+  assert(!contains(printed.text, "followed: ;"));
+  const std::string unit = code + printed.text;
+  for (const char* cc : {"clang", "gcc"}) {
+    assert(check_c_syntax_cc(cc, unit.c_str(), "-std=c11", "-pedantic-errors"));
+  }
+}
+
 void test_index_and_field_preserve_pointer_casts() {
   uint8_t mem[65536];
   hex::Arena arena;
@@ -3002,6 +3041,7 @@ int main() {
   test_tight_arena_1mib_truncation_no_nul_realloc_oom();
   test_max_text_bytes_uint32_max_and_real_oom();
   test_headers_math_stdbool_g_externs_and_trailing_label();
+  test_hex_string_boundaries_and_terminal_labels();
   test_index_and_field_preserve_pointer_casts();
   test_call_extern_chained_cast_and_global_local_filters();
   test_call_extern_uses_printed_statement_depth();

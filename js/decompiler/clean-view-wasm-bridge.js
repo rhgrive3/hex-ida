@@ -201,30 +201,23 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
         outLines[i] = text;
       } else {
         let outObj = orig.text === text ? orig : { ...orig, text };
-        const mulM = / \/\* ×(\d+) \*\/$/.exec(text);
+        // A display suffix is not proof of a merge. The duplicate formatter
+        // appends it to an unchanged placeholder only when folding is enabled.
+        const mulM = (flags & HEX_CV_FLAG_COLLAPSE_DUP_ASM) ? / \/\* ×(\d+) \*\/$/.exec(text) : null;
         if (mulM && orig.text !== text) {
+          const baseText = text.slice(0, mulM.index);
+          const baseTrimmed = baseText.trim();
           const count = Number(mulM[1]);
-          if (count > 1 && origIdx < len) {
-            let boundEnd = len;
-            for (let j = i + 1; j < outCount; j++) {
-              const nextOrig = outDv.getInt32(outLinesPtr + j * 16, true);
-              if (nextOrig > origIdx && nextOrig <= len) { boundEnd = nextOrig; break; }
-            }
-            const baseTrim = text.slice(0, mulM.index).trim();
-            const origTrim = getLineText(orig).trim();
-            const matchedIdxs = [origIdx];
-            for (let k = origIdx + 1; k < boundEnd && matchedIdxs.length < count; k++) {
-              const kt = getLineText(lines[k]).trim();
-              if (kt === baseTrim || kt === origTrim) matchedIdxs.push(k);
-            }
-            if (matchedIdxs.length < count) {
-              const matchedSet = new Set(matchedIdxs);
-              for (let k = origIdx + 1; k < boundEnd && matchedIdxs.length < count; k++) {
-                if (matchedSet.has(k)) continue;
-                const kt = getLineText(lines[k]).trim();
-                if (!kt || kt.startsWith('//')) continue;
-                matchedIdxs.push(k);
-              }
+          if (count > 1 && orig.text === baseText && /^__asm\("semantic-v2[^"]*"\);$/.test(baseTrimmed)) {
+            // Generated captions do not delimit a group. A second output
+            // carrying the very same source index does.
+            let nextOrigIdx = len;
+            for (let ni = i + 1; ni < outCount; ni++) {
+              const nBase = outLinesPtr + ni * 16;
+              const nFlags = outDv.getUint8(nBase + 15);
+              if (nFlags & HEX_CV_OUT_SYNTHETIC) continue;
+              const nOrig = outDv.getInt32(nBase + 0, true);
+              if (nOrig >= origIdx && nOrig < len) { nextOrigIdx = nOrig; break; }
             }
             const addrList = [];
             const addrSeen = new Set();
@@ -240,17 +233,33 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
               const k = String(r);
               if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
             };
-            for (let m = 0; m < matchedIdxs.length; m++) {
-              const it = lines[matchedIdxs[m]];
+            const matchedIdxs = [];
+            for (let k = origIdx; k < nextOrigIdx && matchedIdxs.length < count; k++) {
+              const it = lines[k];
               if (!it || typeof it !== 'object') continue;
+              if (getLineText(it).trim() !== baseTrimmed) continue;
+              matchedIdxs.push(k);
               if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
               addAddr(it.addr);
               if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
               addRow(it.row);
             }
-            if (addrList.length > 0 || rowList.length > 0) {
+            if (matchedIdxs.length > 1 && (addrList.length > 0 || rowList.length > 0)) {
               const prevSrc = (outObj.source && typeof outObj.source === 'object') ? outObj.source : {};
               outObj = { ...outObj, _origIdxs: matchedIdxs, source: { ...prevSrc, addresses: addrList, rows: rowList } };
+            } else if (matchedIdxs.length > 1) {
+              // Indexed display lines can lack both kinds of origin label.
+              // Keep their explicit positions without inventing source labels.
+              const positions = new Set();
+              const addPosition = (p) => {
+                if (Number.isInteger(p) && p >= 0) positions.add(p);
+              };
+              for (const k of matchedIdxs) {
+                const line = lines[k];
+                if (Array.isArray(line._origIdxs)) line._origIdxs.forEach(addPosition);
+                addPosition(line._origIdx);
+              }
+              if (positions.size) outObj = { ...outObj, _origIdxs: [...positions] };
             }
           }
         }
