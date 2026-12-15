@@ -55,4 +55,46 @@ for (const bits of [1, 8, 32, 64]) {
   assert.equal(rangeWithDomain(0n, 1n, bits, false).bits, bits);
 }
 
+// #9993 B7: use a proved same-width literal's bit pattern before a
+// range fold. Check both spellings for equality with unknown sign.
+for (const bits of [8, 16, 32, 64]) {
+  const modulus = 1n << BigInt(bits);
+  const allOnes = modulus - 1n;
+  const positive = variable('positive', bits, false, 2n, 4n);
+  const wrapped = constant(modulus + 1n, bits, false);
+  const folded = rw(expr.compare('ge', positive, wrapped, false));
+  assert.equal(folded.kind, 'const', `${bits}-bit same-width wrap can be proved`);
+  assert.equal(folded.value, 1n);
+
+  const negative = variable('negative', bits, true, -4n, -2n);
+  assert.equal(rw(expr.compare('lt', negative, constant(allOnes, bits, false), true)).value, 1n);
+  assert.equal(rw(expr.compare('lt', negative, constant(-1n, bits, true), true)).value, 1n);
+
+  const unknown = variable('unknown', bits, null, -1n, 0n);
+  for (const op of ['eq', 'ne']) {
+    const possiblyEqual = expr.compare(op, unknown, constant(allOnes, bits, null));
+    assert.equal(rw(possiblyEqual).kind, 'compare', 'same bit pattern may be inside the range');
+  }
+
+  const different = engine.rewrite(expr.compare('ne', unknown, constant(allOnes - 1n, bits, null)));
+  assert.equal(different.root.value, 1n);
+  const witness = different.proof.find(p => p.rule === 'range-proven-compare');
+  assert.equal(witness.evidence.constant, String(allOnes - 1n));
+  assert.equal(witness.evidence.constantAlias, '-2');
+
+  const counter = expr.load('counter', bits, null, {
+    signed: false, range: { min: 2n, max: 4n, bits, signed: false },
+  });
+  for (const bound of [wrapped, constant(1n, bits, false)]) {
+    const comparison = expr.compare('ge', counter, bound, false);
+    const result = engine.rewrite(comparison);
+    assert.equal(result.root.kind, 'compare', 'proved constant result still needs to evaluate the read');
+    assert.equal(result.root.left, counter);
+    assert.ok(!result.proof.some(p => p.rule === 'range-proven-compare'));
+  }
+
+  const widerLiteral = expr.compare('ge', positive, constant(modulus + 1n, bits * 2, false), false);
+  assert.equal(rw(widerLiteral).kind, 'compare', 'mixed-width guard remains');
+}
+
 console.log('issue #429/#3293 range-domain regressions passed');

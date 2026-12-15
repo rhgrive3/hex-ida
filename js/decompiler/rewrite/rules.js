@@ -331,10 +331,16 @@ const rangeRules = [{
     const rightVal=(typeof n.right.value === 'bigint' || (typeof n.right.value === 'number' && Number.isSafeInteger(n.right.value))) ? BigInt(n.right.value) : null;
     if (rightVal == null) return null;
     const c=normalizeIntegerValue(rightVal,bits,compareSigned);
-    if (rightVal !== c) return null;
+    // A proven same-width literal denotes its width-limited bit pattern.
+    // Keep the old conservative guard when its width is not available.
+    if (n.right.bits == null && rightVal !== c) return null;
+    // Equality compares one bit pattern, not its signedness spelling. An
+    // unknown domain can contain the signed alias of an unsigned literal.
+    const alias = !relational && r.signed == null ? normalizeIntegerValue(rightVal,bits,true) : c;
+    const outside = (c<r.min || c>r.max) && (alias<r.min || alias>r.max);
     let value=null;
-    if (n.op==='eq' && (c<r.min || c>r.max)) value=0;
-    else if (n.op==='ne' && (c<r.min || c>r.max)) value=1;
+    if (n.op==='eq' && outside) value=0;
+    else if (n.op==='ne' && outside) value=1;
     else if (n.op==='lt' && r.max<c) value=1;
     else if (n.op==='lt' && r.min>=c) value=0;
     else if (n.op==='le' && r.max<=c) value=1;
@@ -347,11 +353,16 @@ const rangeRules = [{
       value,
       range:{min:String(r.min),max:String(r.max),bits:r.bits,signed:r.signed},
       constant:String(c),
+      ...(alias !== c ? { constantAlias: String(alias) } : {}),
     };
   },
-  precondition:(n)=>isStable(n.left),
+  // Knowing the result does not make evaluation of a load disappear.
+  precondition:(n)=>isPure(n.left),
   rewrite:(n,m)=>c(m.value,n,1),
-  proof:(before,after,m)=>({kind:'range-proof',relation:before.op,range:m.range,constant:m.constant,result:m.value}),
+  proof:(before,after,m)=>({
+    kind:'range-proof',relation:before.op,range:m.range,constant:m.constant,result:m.value,
+    ...(m.constantAlias != null ? { constantAlias: m.constantAlias } : {}),
+  }),
   cost,
 }];
 

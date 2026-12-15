@@ -6077,7 +6077,25 @@
       },
       "round3Id": "r38",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round83Partial": {
+        "parentHead": "a06b0efe32027a4fe2add83bfed348858927cdb8",
+        "previousPrBlob": "d49af7579506ac190eecf7f96684e791dd061e13",
+        "testedBlob": "6dd4c78178410ff75da0c1d7a14c245604ed6830",
+        "registeredTest": "tests/issue-429-range-domain.mjs",
+        "registeredTestBlob": "9d55574fe9cf08f8916f3d1e0b9abadb3079870e",
+        "implementationScope": "Same-width scalar literals, signed aliases for unknown-sign equality, and retained evaluation of effectful expressions.",
+        "verification": {
+          "focusedRegistered": 14,
+          "authorScalarCases": 385826,
+          "independentPureCases": 1605940,
+          "independentAcceptedFoldEvaluationPoints": 4070530,
+          "mixedWidthControls": 288,
+          "proofChecks": 6454,
+          "sideEffectControls": 6
+        },
+        "disposition": "Original mixed-width and separate select-min-max work remain open. No ledger credit."
+      }
     },
     {
       "batch": 4,
@@ -12732,5 +12750,12 @@
       285
     ],
     "method": "Original single AST hunk, benign scalar C/GCC/Clang and JS value comparisons, and registered shape control. Separate INT64_MIN display change receives no ledger credit."
+  },
+  "round83": {
+    "parentHead": "a06b0efe32027a4fe2add83bfed348858927cdb8",
+    "closedRowIndexes": [],
+    "unresolvedBefore": 168,
+    "unresolvedAfter": 168,
+    "method": "Partial same-width mathematical range proof repair only."
   }
 }
