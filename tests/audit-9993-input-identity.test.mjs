@@ -44,3 +44,40 @@ test('#9993: each separate hex token must contain complete bytes', () => {
     assert.deepEqual(Array.from(result.bytes),[0x12,0x34]);
   }
 });
+
+function slot(id, key, offset) {
+  return { id, kind: 'local', reg: 'tmp', stackSlot: { key, offset }, def: { op: 'load' }, uses: [] };
+}
+
+test('audit batch 4: signed stack offsets have distinct names, invalid offsets fall back, and duplicate names get suffixes', () => {
+  const values = [slot(1, 'positive', 16), slot(2, 'negative', '-16'), slot(3, 'invalid', 'dynamic'),
+    slot(4, 'duplicate', 16n), slot(5, 'other', 12.5), slot(6, 'unsafe', Number.MAX_SAFE_INTEGER + 1)];
+  const { groups } = recoverHighVariables({ values }, {});
+  assert.deepEqual(groups.map(g => g.name),
+    ['local_10', 'local_neg_10', 'local_3', 'local_10_2', 'local_5', 'local_6']);
+  assert.deepEqual(groups.map(g => g.nameConfidence), [0.82, 0.82, 0.45, 0.82, 0.45, 0.45]);
+});
+
+test('audit batch 4: a known type upgrades the same slot, but an unknown type cannot replace it', () => {
+  const unknown = { kind: 'unknown', name: 'unresolved_hint' };
+  const u32 = { kind: 'integer', bits: 32, name: 'uint32_t' };
+  const values = [slot(1, 'same', 24), slot(2, 'same', 24), slot(3, 'same', 24), slot(4, 'other', 32)];
+  const types = { values: new Map([[1, unknown], [2, u32], [3, unknown], [4, unknown]]) };
+  const { groups, valueToGroup } = recoverHighVariables({ values }, types);
+  assert.equal(groups[0].type, u32);
+  assert.equal(groups[1].type, unknown);
+  assert.equal(valueToGroup.get(1), valueToGroup.get(2));
+  assert.equal(valueToGroup.get(2), valueToGroup.get(3));
+  assert.notEqual(valueToGroup.get(3), valueToGroup.get(4));
+});
+
+test('audit batch 4: incompatible concrete types on a reused slot remain distinct', () => {
+  const values = [slot(1, 'same', 24), slot(2, 'same', 24)];
+  const types = { values: new Map([
+    [1, { kind: 'integer', bits: 32, name: 'uint32_t' }],
+    [2, { kind: 'pointer', bits: 64, name: 'void *' }],
+  ]) };
+  const { groups, valueToGroup } = recoverHighVariables({ values }, types);
+  assert.equal(groups.length, 2);
+  assert.notEqual(valueToGroup.get(1), valueToGroup.get(2));
+});

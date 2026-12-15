@@ -29,7 +29,9 @@
     "contract_reconciled_round58": 2,
     "bounded_execution_retained_round49": 1,
     "bounded_execution_retained_round48": 1,
+    "contract_reconciled_round62": 3,
     "contract_reconciled_round47": 1,
+    "contract_reconciled_round61": 2,
     "contract_reconciled_round48": 1,
     "contract_reconciled_round49": 1,
     "contract_reconciled_round56": 1,
@@ -65,7 +67,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 31,
+    "reviewed_unresolved_round2": 30,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -87,6 +89,7 @@
     "contract_reconciled_round8": 2,
     "bounded_execution_repaired_round45": 1,
     "bounded_execution_repaired_round47": 1,
+    "contract_reconciled_round63": 1,
     "contract_reconciled_round12": 2,
     "bounded_execution_retained_round44": 2,
     "bounded_execution_repaired_round52": 1,
@@ -120,9 +123,7 @@
     "bounded_execution_retained_round14": 1,
     "bounded_execution_retained_round42": 1,
     "bounded_execution_repaired_round30": 1,
-    "bounded_execution_retained_round16": 1,
-    "contract_reconciled_round61": 2,
-    "contract_reconciled_round62": 3
+    "bounded_execution_retained_round16": 1
   },
   "batches": {
     "4": {
@@ -5723,12 +5724,12 @@
     {
       "batch": 4,
       "path": "js/decompiler/types/high-variables.js",
-      "blob": "45a7c6a8e3f8b0734cf9711ac2644c1f4c820bed",
+      "blob": "d1b0482d36b8175867449095cfd01401f29851c1",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round63",
       "round2Index": 41,
-      "note": "Type-name and kind fallback semantics differ.",
+      "note": "An explicit unknown type kind remains unknown even with a display name. A known type may now upgrade that same-slot group; unknown cannot replace it, and incompatible concrete types stay separate.",
       "round2Evidence": {
         "sourceSha": "45a7c6a8e3f8b0734cf9711ac2644c1f4c820bed",
         "edits": [
@@ -5743,7 +5744,18 @@
       },
       "round3Id": "r41",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round63Evidence": {
+        "head": "63b6698085fbd76a85be2686e650495c47852e4a",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "baseBlob": "1ed25bc5bb4f07fd156548c5b36e15e968dd2f29",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "sourceBlob": "2984e4d8001d0cc9f29d8a0419e8f94d349ee5fa",
+        "previousPrBlob": "35573a07aa11a230c4017c1f1fe6b4a5703a5dc1",
+        "testedBlob": "d1b0482d36b8175867449095cfd01401f29851c1",
+        "replay": "tests/audit-9993-input-identity.test.mjs",
+        "replayBlob": "53d45a5eeb4393c356fcda51db6d00ffc7b2ae45"
+      }
     },
     {
       "batch": 8,
@@ -11676,5 +11688,14 @@
     "remaining": 231,
     "provisional": 0,
     "execution": "A52 retains ordinary typed comparison display; A56 retains qualifier and typed field-pointer display; B248 verifies and restores known integer assignment conversions at both stages of ordinary JS display."
+  },
+  "round63": {
+    "head": "63b6698085fbd76a85be2686e650495c47852e4a",
+    "previousLedger": "32d9e9b59b44161dbfaad03bac9c423078f86e02",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 230,
+    "provisional": 0,
+    "execution": "Found a failed known-type upgrade when the unknown type carries a display name. Existing suite plus related tests: 16/16 local Node after the fix, including distinct known integer/pointer groups. No formal CI claim."
   }
 }

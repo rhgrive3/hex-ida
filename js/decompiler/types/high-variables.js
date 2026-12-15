@@ -5,9 +5,10 @@ import { currentCppReceiver, isCppReceiverAlias } from '../cxx-evidence.js';
 const RESERVED_SPECIAL_REGS = new Set(['sp', 'xzr', 'wzr', 'nzcv']);
 
 function typeName(t) { return t?.name || t?.type || t?.kind || 'unknown'; }
+function isUnknownType(type) { return type?.kind === 'unknown' || typeName(type) === 'unknown'; }
 function compatibleType(a, b) {
   const x = typeName(a), y = typeName(b);
-  if (x === 'unknown' || y === 'unknown') return true;
+  if (isUnknownType(a) || isUnknownType(b)) return true;
   if (a?.bits != null && b?.bits != null && a.bits !== b.bits) return false;
   if (a?.pointee && b?.pointee && a.pointee !== b.pointee) return false;
   if (a?.className && b?.className && a.className !== b.className) return false;
@@ -250,7 +251,7 @@ export function recoverHighVariables(ir, recoveredTypes, opts = {}) {
       if (v.stackSlot?.offset != null) g.stackOffset = v.stackSlot.offset;
       groups.push(g);
       if (!byKey.has(key)) byKey.set(key, g);
-    } else if (typeName(g.type) === 'unknown' && typeName(t) !== 'unknown') {
+    } else if (isUnknownType(g.type) && !isUnknownType(t)) {
       g.type = t;
     }
     g.values.push(v); valueToGroup.set(v.id, g.id);
