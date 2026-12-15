@@ -7713,6 +7713,54 @@ static void test_opaque_stack_chain() {
   }
 }
 
+// PR #10016 / 4930033542, corpus 1198. BLR through the first
+// object's method must see the guarded window and the real X8,
+// whether X8 holds the callee itself or a separate argument.
+static void test_indirect_stack_window() {
+  for (bool via_x8 : {false, true}) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 24u),
+        via_x8 ? 0xf9400c08u : 0xf9400c09u, via_x8 ? 0xd63f0100u : 0xd63f0120u,
+        enc_ldr_x_sp(8u, 24u), 0x90000009u, 0xf9404129u, 0xf9400129u,
+        0xeb08013fu, 0x54000081u, enc_ldp_x_off(29u, 30u, 31u, 32u),
+        enc_add_sp(48u), enc_ret(), enc_bl(64)};
+    IrV2Result r{};
+    CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "hex_call_stack_gp8("));
+    CHECK(std::strstr(r.text, via_x8 ? "&(hex_stack_call){(void (*)(void))v10, v10,"
+                                     : "&(hex_stack_call){(void (*)(void))v10, (void*)v7,"));
+    CHECK(std::strstr(r.text, "stack_frame, 32}, hex_entry_x20)"));
+    CHECK(std::strstr(r.text, " != ") && std::strstr(r.text, "__builtin_unreachable()"));
+  }
+  // As in 1198, a later X8 address does not reach the first BLR.
+  // Publish only the original entry signature and forward X19/X20
+  // into the copied save area. An earlier alias still rules it out.
+  for (bool alias : {false, true}) {
+    const uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(20u, 19u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 24u),
+        0xf9400c08u, alias ? enc_add_x_sp(0u, 8u) : 0xd503201fu, 0xd63f0100u,
+        enc_add_x_sp(8u, 8u), enc_bl(32), enc_ldr_x_sp(0u, 8u),
+        enc_ldr_x_sp(8u, 24u), 0x90000009u, 0xf9404129u, 0xf9400129u,
+        0xeb08013fu, 0x540000a1u, enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(20u, 19u, 31u, 32u), enc_add_sp(64u), enc_ret(), enc_bl(64)};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (alias) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "in_q4_q7);"));
+    CHECK(std::strstr(r.text, "str x19, [sp, #16]") && std::strstr(r.text, "str x20, [sp, #24]"));
+    CHECK(std::strstr(r.text, "hex_entry_x20, uint64_t in_x19, uint64_t in_x20)"));
+    CHECK(std::strstr(r.text, "stack_frame, 48}, hex_entry_x20)"));
+    CHECK(std::strstr(r.text, "sub_1000B0(stack_frame + 8"));
+  }
+}
+
 // #10016 / 4930033542. Only the guard at SP+24 needs mirroring.
 // X20 restored through either PHI arm is still the original self.
 // An overwritten or escaping self cannot use the entry snapshot.
@@ -8310,6 +8358,7 @@ int main() {
   test_mixed_x8_stack_target();
   test_stack_bridge_and_direct_call();
   test_opaque_stack_chain();
+  test_indirect_stack_window();
   test_swift_guard_context();
   test_forwarded_guard_window();
   test_opaque_stack_window();

@@ -425,13 +425,6 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     return;
   }
   if (call_sig && call_sig->x8_vector_inout) {
-    const uint32_t extra = call_sig->indirect_result_x8 ? 3u : 2u;
-    if (call_sig->param_count < extra || call_sig->param_count > 8u + extra) {
-      set.state[i] = CallExternState::Conflict;
-      return;
-    }
-    auto& bridges = stack_bridge ? set.stack_bridges : set.x8_bridges;
-    bridges |= 1u << (call_sig->param_count - extra);
     // #10016 / 4929887193, test_mixed_x8_stack_target. The stack
     // helper takes the target address even when its explicit X8
     // changes between calls. A void use must not introduce an
@@ -534,6 +527,17 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
     if (!guard.enter(e)) {
       if (guard.steps > ExprVisitGuard::kMaxSteps) set.incomplete = true;
       continue;
+    }
+    // #10016, test_indirect_stack_window. A BLR needs the same
+    // helper as a direct BL, even when no named callee is declared.
+    if (!cast_targets_only && e->kind == CEXPR_CALL && e->call_sig && e->call_sig->x8_vector_inout) {
+      const uint32_t extra = e->call_sig->indirect_result_x8 ? 3u : 2u;
+      if (e->call_sig->param_count < extra || e->call_sig->param_count > 8u + extra) {
+        set.incomplete = true;
+        return;
+      }
+      auto& bridges = e->outgoing_stack_bytes ? set.stack_bridges : set.x8_bridges;
+      bridges |= 1u << (e->call_sig->param_count - extra);
     }
     if (e->kind == CEXPR_CALL && e->lhs && e->lhs->kind == CEXPR_CAST) {
       if (cast_targets_only) {
@@ -1763,10 +1767,11 @@ class CPrinter {
         if (body) emit_c("hex_body_");
         emit_sv(emitted_name);
         emit_ch('(');
+        const uint32_t count = call_decls.stack_bridges && func.param_count > 10u ? 10u : func.param_count;
         if (func.param_count == 0u || !func.params) {
           emit_c("void");
         } else {
-          for (uint32_t i = 0u; i < func.param_count; ++i) {
+          for (uint32_t i = 0u; i < count; ++i) {
             if (i > 0u) emit_c(", ");
             emit_type(func.params[i].type);
             if (!func.params[i].name.empty()) {
@@ -1775,7 +1780,15 @@ class CPrinter {
             }
           }
         }
-        if (body) emit_c(", void *hex_entry_x8, uint64_t hex_entry_x20");
+        if (body) {
+          emit_c(", void *hex_entry_x8, uint64_t hex_entry_x20");
+          for (uint32_t i = count; func.params && i < func.param_count; ++i) {
+            emit_c(", ");
+            emit_type(func.params[i].type);
+            emit_ch(' ');
+            emit_sv(func.params[i].name);
+          }
+        }
       };
       signature(false);
       if (call_decls.stack_bridges) {
@@ -2090,9 +2103,15 @@ class CPrinter {
   // before any compiler-generated code, without changing the public
   // prototype or attributing noalias/sret semantics to an opaque X8.
   // Eight GP arguments and two four-vector HVAs exhaust both register
-  // banks, so the private pair arrives at SP+0 and SP+8 on both ABIs.
+  // banks. Any captured spill inputs follow the private X8/X20 pair.
   void emit_stack_entry(const CFuncAst& func, hex::StringView name) {
-    bool layout = func.params && func.param_count == 10u;
+    const uint32_t saved = func.arm64_stack_saved_gp;
+    const uint32_t count = __builtin_popcount(saved);
+    bool layout = func.params && func.param_count == 10u + count;
+    for (uint32_t i = 10u; layout && i < func.param_count; ++i) {
+      const auto& t = func.params[i].type;
+      layout = is_data_ptr(t) || (is_gp_int(t) && t.width_bits == 64u);
+    }
     for (uint32_t i = 0u; layout && i < 10u; ++i) {
       const CType& t = func.params[i].type;
       layout = i < 8u ? is_data_ptr(t) || (is_gp_int(t) && t.width_bits <= 64u)
@@ -2107,15 +2126,34 @@ class CPrinter {
     emit_sv(name);
     emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
     emit_sv(name);
+    const uint32_t bytes = (32u + 8u * count + 15u) & ~15u;
     emit_c(R"entry() ":\n.cfi_startproc\n"
-        "stp x8, x20, [sp, #-32]!\n.cfi_def_cfa_offset 32\n"
-        "stp x29, x30, [sp, #16]\n.cfi_offset x29, -16\n.cfi_offset x30, -8\n"
-        "add x29, sp, #16\n"
-        "bl " HEX_A64_SYMBOL(hex_body_)entry");
+        "stp x8, x20, [sp, #-)entry");
+    emit_u64_dec(bytes);
+    emit_c("]!\\n.cfi_def_cfa_offset ");
+    emit_u64_dec(bytes);
+    emit_c("\\n\"\n        \"stp x29, x30, [sp, #");
+    emit_u64_dec(bytes - 16u);
+    emit_c("]\\n.cfi_offset x29, -16\\n.cfi_offset x30, -8\\n\"\n        \"add x29, sp, #");
+    emit_u64_dec(bytes - 16u);
+    emit_c("\\n\"\n");
+    uint32_t off = 16u;
+    for (uint32_t reg = 19u; reg <= 28u; ++reg) {
+      if (!(saved & (1u << reg))) continue;
+      emit_c("        \"str x");
+      emit_u64_dec(reg);
+      emit_c(", [sp, #");
+      emit_u64_dec(off);
+      emit_c("]\\n\"\n");
+      off += 8u;
+    }
+    emit_c("        \"bl \" HEX_A64_SYMBOL(hex_body_");
     emit_sv(name);
-    emit_c(R"entry() "\n"
-        "ldp x29, x30, [sp, #16]\n"
-        "add sp, sp, #32\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+    emit_c(") \"\\n\"\n        \"ldp x29, x30, [sp, #");
+    emit_u64_dec(bytes - 16u);
+    emit_c("]\\n\"\n        \"add sp, sp, #");
+    emit_u64_dec(bytes);
+    emit_c(R"entry(\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
         "ret\n.cfi_endproc\n");
 )entry");
   }
@@ -2253,7 +2291,7 @@ class CPrinter {
 
   void emit_x8_vector_call(const CExpr* e, uint32_t depth) {
     const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
-    if (!e->args || e->arg_count < first + 2u || e->arg_count > first + 10u || e->lhs ||
+    if (!e->args || e->arg_count < first + 2u || e->arg_count > first + 10u || (e->lhs && !e->outgoing_stack_bytes) ||
         e->arg_count != e->call_sig->param_count) {
       declaration_conflict_ = true;
       return;
@@ -2300,7 +2338,8 @@ class CPrinter {
       }
     }
     emit_c(stack ? "&(hex_stack_call){(void (*)(void))" : "&(hex_vector_call){(void (*)(void))");
-    emit_sv(e->text);
+    if (e->lhs) emit_child_expr(e->lhs, expr_precedence(e->lhs) < 14u, depth);
+    else emit_sv(e->text);
     emit_c(", ");
     if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
     else if (stack && (e->flags & kCExprFlagEntryX8)) emit_c("hex_entry_x8");

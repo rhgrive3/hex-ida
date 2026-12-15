@@ -1227,7 +1227,12 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
         // frame itself, invalidating its private-copy bound.
         if (variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64 &&
             scratch.sp_table.is_derived(snap->gp[20])) return true;
-        mirror_guard = frame_bytes != 0u;
+        // #10016, test_indirect_stack_window. A guard alone can
+        // supply a complete double in a four-member HFA even if
+        // passing a local address invalidates the frame record.
+        // Beyond that range it only partially initializes a 128-bit
+        // lane. Mirror even partial lanes wherever we have a bound.
+        mirror_guard = frame_bytes || off < 4 * 8;
       }
       // On the mismatch edge the normal epilogue is bypassed. Only
       // independently verified saves above the guard remain frame data.
@@ -2188,15 +2193,18 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // even if DCE removes ADD X8,SP,#n. A shared base requires
       // explicit register binding without Clang's noalias sret. Do not infer
       // a prototype for holes, reordered inputs or mixed register banks.
-      if (valid_args && ins.op == OP_CALL &&
+      // #10016, test_indirect_stack_window. BLR also has a GP
+      // argument prefix. Its target occupies src0, never an argument.
+      if (valid_args && (ins.op == OP_CALL || (ins.op == OP_ICALL && !s.indirect_result_unknown)) &&
           !(resolved && proto.has_return && !proto.caller_inferred) && ins.call_arg_cnt <= 8u) {
         bool eligible = true, shared = false;
         const auto& sp = scratch.sp_table;
         const uint32_t fallback[] = {ins.src0, ins.src1, ins.src2};
-        const uint32_t count = ins.call_arg_cnt ? ins.call_arg_cnt : 3u;
+        const uint32_t start = ins.op == OP_ICALL ? 1u : 0u;
+        const uint32_t count = ins.call_arg_cnt ? ins.call_arg_cnt : 3u - start;
         uint32_t prefix = 0u;
         for (; prefix < count; ++prefix) {
-          const uint32_t id = ins.call_arg_cnt ? fn.call_args[ins.call_arg_off + prefix] : fallback[prefix];
+          const uint32_t id = ins.call_arg_cnt ? fn.call_args[ins.call_arg_off + prefix] : fallback[start + prefix];
           if (!ins.call_arg_cnt && id == kNoVal) break;
           if (id >= fn.num_insts || id != snap->gp[prefix]) { eligible = false; break; }
           // #10016, test_unprototyped_indirect_result. A write to

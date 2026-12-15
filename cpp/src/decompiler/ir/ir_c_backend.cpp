@@ -1749,8 +1749,9 @@ struct LoweringCtx {
         value_uses && (!value_uses[idx] || (call &&
             !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
             call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].imm == self_addr) &&
-        call && call->kind == CEXPR_CALL && !call->lhs && !call->call_sig && !call->flags &&
-        !call->text.empty() && call->arg_count <= 8u) {
+        call && call->kind == CEXPR_CALL && !call->call_sig && !call->flags &&
+        (call->lhs ? (transfer_stack && insts[idx].op == OP_ICALL) : !call->text.empty()) &&
+        call->arg_count <= 8u) {
       const auto& ins = insts[idx];
       CExpr* args[11]{};
       CType params[11]{};
@@ -1814,7 +1815,9 @@ struct LoweringCtx {
         // A shared output buffer does not preclude an X0 status.
         // The bridge leaves X0 intact while saving the vector results.
         const CType result = value_uses[idx] ? call->type : CType::void_t();
-        CExpr* bound = builder->make_call(call->text, args, n, result, ins.pc, ins.block);
+        CExpr* bound = call->lhs
+            ? builder->make_indirect_call(call->lhs, args, n, result, ins.pc, ins.block)
+            : builder->make_call(call->text, args, n, result, ins.pc, ins.block);
         if (bound) {
           bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n, false, bind_x8, bridge);
           if (bound->call_sig) {
@@ -2550,7 +2553,12 @@ struct LoweringCtx {
     }
 
     if ((ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) && ins.src0 != kNoVal && ins.src0 < inst_count) {
-      return make_typed_call(build_val_expr(ins.src0, depth + 1u));
+      auto* target = build_val_expr(ins.src0, depth + 1u);
+      // A captured BLR consumes only the address, not a C prototype.
+      if (site && site->capture_call_outputs && !display_abi_gaps && site->outgoing_frame_bytes)
+        return builder->make_indirect_call(target, arg_buf, argc, normalize_sig_type(effective_call_ret(), false),
+                                           ins.pc, ins.block);
+      return make_typed_call(target);
     }
 
     if (self_call && name_table && name_table->func_name_len > 0u) {
@@ -5395,12 +5403,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // A reaching store that an unknown callee may read is not a proven spill.
   bool unresolved_saved_stack = false;
   bool private_call_frame = false;
+  bool stack_arg_candidates = false;
+  uint32_t last_entry_transfer = 0u;
+  bool entry_transfers_only = true;
   uint32_t private_stack_bytes = 0u;
   if (input.call_abi && input.call_abi->sites) {
     for (uint32_t c = 0u; c < input.call_abi->count; ++c) {
       const auto& site = input.call_abi->sites[c];
       unresolved_saved_stack |= site.unprototyped_stack_args_unknown || site.outgoing_frame_bytes;
-      private_call_frame |= site.outgoing_frame_bytes && !config.display_abi_gaps;
+      stack_arg_candidates |= site.unprototyped_stack_args_unknown;
+      if (site.outgoing_frame_bytes && !config.display_abi_gaps) {
+        private_call_frame = true;
+        if (site.call_inst_id >= inst_count || input.insts[site.call_inst_id].block != input.entry_block)
+          entry_transfers_only = false;
+        else if (site.call_inst_id > last_entry_transfer)
+          last_entry_transfer = site.call_inst_id;
+      }
     }
   }
   // A bounded, noncapturing library call can force byte-array frame lowering
@@ -5693,57 +5711,67 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     };
 
     // 4) Compute bounded_frame_exposure and sp_exposed FIRST (without setting requires_frame yet).
+    // #10016, test_indirect_stack_window. An address first passed
+    // to a later constructor cannot alias a prior BLR's private copy.
+    // Only the initial straight-line prefix has no incoming exposures.
+    bool private_prefix = private_call_frame && entry_transfers_only;
+    for (uint32_t b = 0u; private_prefix && b < input.block_count; ++b) {
+      const auto& t = input.block_terms[b];
+      const auto entry = static_cast<int32_t>(input.entry_block);
+      if (t.op == TERM_SWITCH || (t.op == TERM_BR && t.succ_true == entry) ||
+          ((t.op == TERM_COND_FLAG || t.op == TERM_COND_ZERO || t.op == TERM_COND_BIT) &&
+           (t.succ_true == entry || t.succ_false == entry))) private_prefix = false;
+    }
     bool sp_exposed = false;
-    for (uint32_t i = 0u; i < inst_count && !sp_exposed; ++i) {
+    for (uint32_t i = 0u; i < inst_count; ++i) {
       const IrInst& ins = input.insts[i];
+      if (sp_exposed && (!private_prefix || i > last_entry_transfer)) break;
+      if (sp_exposed && ins.block != input.entry_block) continue;
       if (ins.dead != 0u || ins.op == OP_NOP || ins.op == OP_PARAM) continue;
       if (ins.op == OP_COPY) continue;
       if ((ins.op == OP_ADD || ins.op == OP_SUB) && has_sp_off[i] != 0u) continue;
       if (ins.op == OP_PHI && ins.reg_class == REG_CLASS_SP && has_sp_off[i] != 0u) continue;
       if (record_bounded_frame_call(i)) continue;
-      if (ins.op == OP_LOAD || ins.op == OP_MEM_LOAD || ins.op == OP_ATOMIC_LOAD) {
+      auto expose = [&] {
+        sp_exposed = true;
+        if (ins.block == input.entry_block && i <= last_entry_transfer) private_prefix = false;
+      };
+      if (ins.op == OP_LOAD || ins.op == OP_MEM_LOAD || ins.op == OP_ATOMIC_LOAD ||
+          ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE) {
         const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
         if (s0 != kNoVal && s0 < inst_count && sp_table.is_derived(s0) && has_sp_off[s0] == 0u) {
-          sp_exposed = true;
+          expose();
         }
-        if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_exposed = true;
-        continue;
-      }
-      if (ins.op == OP_MEM_STORE || ins.op == OP_ATOMIC_STORE) {
-        const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
-        if (s0 != kNoVal && s0 < inst_count && sp_table.is_derived(s0) && has_sp_off[s0] == 0u) {
-          sp_exposed = true;
-        }
-        if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) sp_exposed = true;
+        if (is_sp_val(ins.src1) || is_sp_val(ins.src2)) expose();
         continue;
       }
       if (ir_op_is_atomic(ins.op)) {
         const uint32_t s0 = follow_copies(input.insts, inst_count, ins.src0);
         if (s0 != kNoVal && s0 < inst_count && sp_table.is_derived(s0) && has_sp_off[s0] == 0u) {
-          sp_exposed = true;
+          expose();
         }
       }
       if (is_sp_val(ins.src0) || is_sp_val(ins.src1) || is_sp_val(ins.src2)) {
-        sp_exposed = true;
+        expose();
       }
       if (input.call_abi && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) {
         if (const SsaCallSite* cs = find_call_site(input.call_abi, i)) {
           if ((!config.display_abi_gaps && cs->indirect_result_offset < 0) ||
               (cs->abi.uses_x8_sret && is_sp_val(cs->sret_value_id)) ||
-              cs->variadic_arg_count > 16u) sp_exposed = true;
+              cs->variadic_arg_count > 16u) expose();
           for (uint32_t v = 0u; v < cs->variadic_arg_count && v < 16u; ++v) {
-            if (is_sp_val(cs->variadic_arg_ids[v])) sp_exposed = true;
+            if (is_sp_val(cs->variadic_arg_ids[v])) expose();
           }
           const uint32_t ma = (cs->arg_count < hex::abi::kMaxClassifierArgs)
                                   ? cs->arg_count
                                   : hex::abi::kMaxClassifierArgs;
           for (uint32_t a = 0u; a < ma; ++a) {
-            if (is_sp_val(cs->arg_value_ids[a])) sp_exposed = true;
+            if (is_sp_val(cs->arg_value_ids[a])) expose();
             const uint32_t rc = (cs->abi.args[a].reg_count <= hex::abi::kMaxClassifierPieces)
                                     ? cs->abi.args[a].reg_count
                                     : hex::abi::kMaxClassifierPieces;
             for (uint32_t p = 0u; p < rc; ++p) {
-              if (is_sp_val(cs->arg_piece_value_ids[a][p])) sp_exposed = true;
+              if (is_sp_val(cs->arg_piece_value_ids[a][p])) expose();
             }
           }
         }
@@ -5752,13 +5780,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           ins.call_arg_off <= input.call_arg_count &&
           ins.call_arg_cnt <= input.call_arg_count - ins.call_arg_off) {
         for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
-          if (is_sp_val(input.call_args[ins.call_arg_off + k])) sp_exposed = true;
+          if (is_sp_val(input.call_args[ins.call_arg_off + k])) expose();
         }
       }
       if (input.phi_args && ins.phi_cnt > 0u) {
         for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
           const uint32_t p = ins.phi_off + k;
-          if (p < input.phi_arg_count && is_sp_val(input.phi_args[p].val)) sp_exposed = true;
+          if (p < input.phi_arg_count && is_sp_val(input.phi_args[p].val)) expose();
         }
       }
     }
@@ -5819,7 +5847,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // PR #10016 / 4867976228, test_opaque_stack_window. Copying a
     // private frame to call SP is reversible. An escaping pointer could
     // alias one of those bytes and must not refer to a disjoint copy.
-    private_call_frame &= !sp_exposed;
+    private_call_frame &= (!sp_exposed || (private_prefix && !bounded_frame_exposure));
     bool requires_frame = private_call_frame;
     for (uint32_t i = 0u; i < inst_count && !requires_frame; ++i) {
       const IrInst& ins = input.insts[i];
@@ -5998,7 +6026,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           // Offsets are relative to entry SP. Keep any holes before
           // the last access and round the copy up to the ABI alignment.
           private_stack_bytes = static_cast<uint32_t>(frame_size) - 16u;
-          if (end_off > min_off && end_off < -16)
+          if (!sp_exposed && end_off > min_off && end_off < -16)
             private_stack_bytes = (static_cast<uint32_t>(static_cast<int64_t>(frame_size) + end_off) + 15u) & ~15u;
         }
       }
@@ -7494,7 +7522,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // PR #10016 / PRRT_kwDOTzQT387DPDPT, cubic_p1_spill_preserved.
     // A saved X19 at SP+8 is not a ninth incoming C argument. Copying
     // in_x19 would substitute unrelated caller stack bytes for X19.
-    lctx.private_stack_bytes = 0u;
+    // A checked guard can require a mirror without any unresolved
+    // argument store. Pass the real saved GP values privately in that
+    // case. Keep ordinary stack-argument/spill overlaps unresolved.
+    if (stack_arg_candidates || ins.slot < kSlotX0 + 19u || ins.slot > kSlotX0 + 28u)
+      lctx.private_stack_bytes = 0u;
     if (reg_slot_is_vec(ins.slot)) continue;
     const CType raw_ct = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
     if (!raw_ct.is_known()) continue;
@@ -9182,6 +9214,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     func_ast.arm64_x8_gp_name = builder.clone_str(bank);
     func_ast.arm64_x8_gp_inputs = lctx.seed_gp_inputs;
+  }
+  if (lctx.private_stack_bytes && !self_call_count) {
+    for (uint32_t r = 19u; r <= 28u; ++r)
+      if (callee_in_used[kSlotX0 + r]) func_ast.arm64_stack_saved_gp |= 1u << r;
   }
   func_ast.arm64_q_helpers = q_helpers;
   func_ast.arm64_math_header = uses_math_header;
