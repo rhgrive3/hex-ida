@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import {pathToFileURL} from 'node:url';
-import {resolve} from 'node:path';
-const load = (file) => import(pathToFileURL(resolve('js/targets/architecture',file)));
+const root = new URL('../../js/targets/architecture/', import.meta.url);
+const load = file => import(new URL(file, root));
 const {parseOperands}=await load('../../arm64.js');
 const {liftArm64MachineEffects:lift}=await load('arm64/effects/index.js');
 const {liftArm64eEffects:liftE}=await load('arm64e/effects.js');

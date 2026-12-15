@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
-import {pathToFileURL} from 'node:url';
-import {resolve} from 'node:path';
-const load = (file) => import(pathToFileURL(resolve(file)));
+const root = new URL('../../', import.meta.url);
+const load = file => import(new URL(file, root));
 const {createVMEffectFunction}=await load('js/managed/shared/vm-effects.js');
 const {lowerVMEffectsToSemanticIr:lower}=await load('js/managed/shared/bridge-v2.js');
 const {lowerVMEffectsToSemanticIr:core}=await load('js/managed/shared/bridge-lowering-v2.js');

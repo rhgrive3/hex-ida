@@ -1,11 +1,9 @@
-// #9993: run from the root of either source tree. No generated files or network required.
+// #9993: run from any working directory inside or outside the source tree. No generated files or network required.
 // The case numbers here are 1-based unresolved ordinals at 927c1864; see the ledger for paths.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
-
-const mod = path => import(pathToFileURL(resolve(path)));
+const root = new URL('../../', import.meta.url);
+const mod = path => import(new URL(path, root));
 const x86 = name => mod('js/targets/architecture/x86_64/effects/' + name + '.js');
 const { createCapstoneX86Session } = await mod('tests/phase5/helpers/capstone-session.mjs');
 const { liftX86MachineEffects: lift } = await x86('index');
@@ -23,15 +21,12 @@ const decode = hex => {
   assert.equal(rows[0].length, hex.length / 2);
   return { ...rows[0], instructionId: 'check:' + hex };
 };
-const selected = process.argv.slice(2);
-const check = (name, run) => {
-  if (selected.length && !selected.some(id => name.split(',').includes(id))) return;
-  try { console.log(name, 'ok', run()); }
-  catch (e) { console.error(name, 'failed:', e); process.exitCode = 1; }
-};
+const selected = new Set(process.argv.slice(2));
+const cases = [];
+const check = (name, run) => cases.push({ name, ids: name.split(','), run });
 try {
   check('353,415', () => {
-    const vectors = JSON.parse(readFileSync('tests/fixtures/abi-vectors/arm64-aapcs64.json', 'utf8')).vectors;
+    const vectors = JSON.parse(readFileSync(new URL('tests/fixtures/abi-vectors/arm64-aapcs64.json', root), 'utf8')).vectors;
     for (const bits of [64,128]) {
       const v = vectors.find(v => v.id === 'basic-scalar/long-double-' + bits);
       const a = args(v.input);
@@ -155,4 +150,13 @@ try {
     }
     return n+' DWARF v5 offset sizes, unit types and root tags';
   });
+  // Reject typos even alongside a valid ID; both aliases of a group run it only once.
+  const known = new Set(cases.flatMap(c => c.ids));
+  const unknown = [...selected].filter(id => !known.has(id));
+  if (unknown.length) throw new Error('Unknown audit case ID: ' + JSON.stringify(unknown));
+  for (const { name, ids, run } of cases) {
+    if (selected.size && !ids.some(id => selected.has(id))) continue;
+    try { console.log(name, 'ok', run()); }
+    catch (e) { console.error(name, 'failed:', e); process.exitCode = 1; }
+  }
 } finally { cap.close(); }
