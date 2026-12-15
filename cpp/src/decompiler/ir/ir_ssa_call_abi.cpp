@@ -2333,63 +2333,93 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     if (sites[j].indirect_result_offset < 0) ++result_count;
   }
   if (result_count > 1u) {
-    auto** group = out_arena.alloc<SsaCallSite*>(result_count);
-    if (!group) return HEX_ERR_OOM;
+    // A declaration must be consistent for each target. A vector value
+    // reaching a different target also requires both ends to use the
+    // bridge. Keep failures local to those connected calls (#10016,
+    // test_x8_repeated_target_vectors, independent branches).
+    struct Flow {
+      SsaCallSite* site;
+      uint32_t parent;
+      bool untracked, entry, updated;
+    };
+    auto* flow = out_arena.alloc<Flow>(result_count);
+    auto* order = out_arena.alloc<uint32_t>(result_count);
+    if (!flow || !order) return HEX_ERR_OOM;
     uint32_t pos = 0u;
-    for (uint32_t j = 0u; j < k; ++j)
-      if (sites[j].indirect_result_offset < 0) group[pos++] = &sites[j];
-    // Register flow can cross symbols. Before grouping by prototype,
-    // identify the exact X8 calls producing each lane, including both
-    // arms of an entry/clobber PHI (test_x8_repeated_target_vectors).
-    // Sites were collected in instruction order.
-    bool have_entry = false, have_other = false, tracked = true;
-    for (uint32_t j = 0u; j < result_count; ++j) {
-      if (group[j]->forwards_entry_vectors) {
-        have_entry = true;
-        continue;
+    for (uint32_t j = 0u; j < k; ++j) {
+      if (sites[j].indirect_result_offset >= 0) continue;
+      flow[pos] = {&sites[j], pos, false, sites[j].forwards_entry_vectors,
+                   !sites[j].forwards_entry_vectors};
+      order[pos] = pos;
+      ++pos;
+    }
+    auto root = [&](uint32_t j) {
+      while (flow[j].parent != j) {
+        flow[j].parent = flow[flow[j].parent].parent;
+        j = flow[j].parent;
       }
-      have_other = true;
-      const auto id = group[j]->call_inst_id;
+      return j;
+    };
+    auto link = [&](uint32_t a, uint32_t b) {
+      a = root(a);
+      b = root(b);
+      if (a == b) return;
+      flow[b].parent = a;
+      flow[a].entry |= flow[b].entry;
+      flow[a].updated |= flow[b].updated;
+      flow[a].untracked |= flow[b].untracked;
+    };
+    // Keep flow in instruction order for clobber lookups, including
+    // producers reached through either arm of an entry/clobber PHI.
+    sort_entries(order, result_count, [&](uint32_t a, uint32_t b) {
+      return flow[a].site->target < flow[b].site->target;
+    });
+    for (uint32_t j = 1u; j < result_count; ++j)
+      if (flow[order[j - 1u]].site->target == flow[order[j]].site->target)
+        link(order[j - 1u], order[j]);
+
+    for (uint32_t j = 0u; j < result_count; ++j) {
+      const auto& site = *flow[j].site;
+      if (site.forwards_entry_vectors) continue;
+      const auto id = site.call_inst_id;
       const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);
-      if (!snap) { tracked = false; break; }
+      bool tracked = snap != nullptr;
       for (uint32_t r = 0u; r < kCallSnapVecRegs && tracked; ++r) {
         tracked = all_reaching_leaves(fn, snap->vec[r], scratch.ms, [&](const IrInst& def) {
           if (def.reg_class != REG_CLASS_VEC || def.imm != r) return false;
           if (def.op == OP_PARAM) return true;
           if (def.op != OP_CALL_CLOBBER) return false;
-          // A call without a bridge cannot save its updated registers.
           uint32_t lo = 0u, hi = result_count;
           while (lo < hi) {
             const uint32_t mid = lo + (hi - lo) / 2u;
-            if (group[mid]->call_inst_id < def.src0) lo = mid + 1u;
+            if (flow[mid].site->call_inst_id < def.src0) lo = mid + 1u;
             else hi = mid;
           }
-          return lo < result_count && group[lo]->call_inst_id == def.src0;
+          if (lo == result_count || flow[lo].site->call_inst_id != def.src0) return false;
+          link(j, lo);
+          return true;
         });
       }
+      if (!tracked) flow[root(j)].untracked = true;
     }
-    if (tracked && have_entry && have_other) {
-      for (uint32_t j = 0u; j < result_count; ++j) {
-        group[j]->pass_entry_vectors = true;
-        group[j]->vector_bank_inout = true;
+    for (uint32_t begin = 0u; begin < result_count;) {
+      const auto& bank = flow[root(order[begin])];
+      const bool bridge = bank.entry && bank.updated && !bank.untracked;
+      const auto& first = *flow[order[begin]].site;
+      uint32_t end = begin;
+      bool conflict = false, shared = false;
+      while (end < result_count && flow[order[end]].site->target == first.target) {
+        const auto& site = *flow[order[end++]].site;
+        shared |= site.vector_bank_inout;
+        conflict |= site.forwards_entry_vectors != first.forwards_entry_vectors;
       }
-    } else {
-      sort_entries(group, result_count, [](const SsaCallSite* a, const SsaCallSite* b) {
-        return a->target < b->target;
-      });
-      for (uint32_t begin = 0u; begin < result_count;) {
-        uint32_t end = begin;
-        bool conflict = false, shared = false;
-        while (end < result_count && group[end]->target == group[begin]->target) {
-          shared |= group[end]->vector_bank_inout;
-          conflict |= group[end++]->forwards_entry_vectors != group[begin]->forwards_entry_vectors;
-        }
-        for (uint32_t j = begin; j < end; ++j) {
-          group[j]->vector_bank_inout = shared;
-          if (conflict) group[j]->indirect_result_offset = 0;
-        }
-        begin = end;
+      for (uint32_t j = begin; j < end; ++j) {
+        auto& site = *flow[order[j]].site;
+        site.vector_bank_inout = bridge || shared;
+        site.pass_entry_vectors |= bridge;
+        if (conflict && !bridge) site.indirect_result_offset = 0;
       }
+      begin = end;
     }
   }
 

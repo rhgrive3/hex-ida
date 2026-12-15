@@ -7506,6 +7506,45 @@ static void test_x8_repeated_target_vectors() {
     CHECK(std::strstr(r.text, "stp q0, q1, [x9]"));
     CHECK(std::strstr(r.text, "stp q6, q7, [x10, #32]"));
   }
+  // #10016. The other branch's ordinary BL overwrites Q0..Q7. Only
+  // a common callee declaration connects that branch to the first two BLs.
+  for (bool same_target : {false, true}) {
+    const uint32_t separate[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xb4000100u,
+        enc_mov_x(0u, 1u), enc_add_x_sp(8u, 8u), enc_bl(32),
+        enc_ldr_x_sp(0u, 24u), enc_add_x_sp(8u, 8u), enc_bl(29), 0x14000005u,
+        enc_bl(64), 0xd2800000u, enc_add_x_sp(8u, 8u), enc_bl(same_target ? 24 : 32),
+        enc_ldr_x_sp(0u, 24u), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    Built branch;
+    build_unproto(branch, separate, sizeof(separate) / sizeof(separate[0]), true,
+                  Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(branch.table.count == 4u);
+    for (uint32_t i : {0u, 1u, 3u}) {
+      const auto& site = branch.table.sites[i];
+      CHECK(site.indirect_result_unknown);
+      CHECK(site.indirect_result_offset == (same_target ? 0 : -40));
+      CHECK(site.vector_bank_inout == (!same_target && i < 2u));
+      CHECK(site.pass_entry_vectors == (i == 0u || (!same_target && i == 1u)));
+    }
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = separate;
+    in.word_count = sizeof(separate) / sizeof(separate[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (same_target) {
+      CHECK(status == HEX_ERR_UNSUPPORTED);
+    } else {
+      CHECK(status == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "sub_1000B8(stack_frame + 8, 0);"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp1(a2, &(hex_vector_call)"));
+    }
+  }
   // An unrelated BL between same-target calls can overwrite every lane.
   // Reusing either the entry bank or the first target's outputs is wrong.
   const uint32_t intervening[] = {
