@@ -275,7 +275,8 @@ struct SsaFunction {
   // including across PHI/RET joins, opaque calls, Swift tuples and local HFAs.
   // Consumers must distinguish best-effort output from proven return semantics.
   bool ret_abi_ambiguous = false;
-  FpReturnCandidates* display_returns = nullptr;
+  FpReturnCandidates* fp_returns = nullptr;
+  uint8_t hfa_count = 0u;
   uint32_t live_inst_count = 0u;
 
   // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).

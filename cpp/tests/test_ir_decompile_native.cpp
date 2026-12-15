@@ -3608,16 +3608,29 @@ static void test_backend_oom_never_misclassified_as_structure() {
 
 // PR #10016: retaining V0 alone turned local HFA candidates into an
 // empty body after DCE. Display must preserve the tuple and its inputs,
-// while strict validation must still reject an unproved return type.
+// while strict output must assign every homogeneous field in ABI order.
 static void test_display_local_hfa_candidates() {
   const uint32_t pair[] = {0x1e6e1000u, 0x1e601001u, enc_ret()};
   const uint32_t calc[] = {0x1e600960u, 0x1e6a1800u, 0x1e6029a1u, enc_ret()};
   const uint32_t quad[] = {0x6d400400u, 0x6d410c02u, enc_ret()};
   const uint32_t gap[] = {0x1e6e1000u, 0x1e601002u, enc_ret()};
-  struct Case { const uint32_t* words; uint32_t n; const char* expression; };
-  for (Case test : {Case{pair, 3u, "__possible_hfa(1.0, 2.0)"},
-                    Case{calc, 4u, "in_v13 + "}, Case{quad, 3u, "__possible_hfa(v2, v3, v6, v7)"},
-                    Case{gap, 3u, nullptr}}) {
+  const uint32_t triple[] = {0x1e2e1000u, 0x1e201001u, 0x1e211002u, enc_ret()};
+  const uint32_t extra[] = {0x1e6e1000u, 0x1e601001u, 0x1e601003u, enc_ret()};
+  const uint32_t mixed[] = {0x1e6e1000u, 0x1e601001u, 0x1e201002u, enc_ret()};
+  const uint32_t both[] = {0xb4000080u, pair[0], pair[1], enc_ret(),
+                           0x1e601000u, 0x1e6e1001u, enc_ret()};
+  const uint32_t paths[] = {0xb4000080u, pair[0], pair[1], enc_ret(),
+                            pair[0], pair[1], 0x1e601002u, enc_ret()};
+  struct Case { const uint32_t* words; uint32_t n; const char* expression; const char* type; };
+  for (Case test : {Case{pair, 3u, "__possible_hfa(1.0, 2.0)", "hex_ret_f64x2_t"},
+                    Case{calc, 4u, "in_v13 + ", "hex_ret_f64x2_t"},
+                    Case{quad, 3u, "__possible_hfa(v2, v3, v6, v7)", "hex_ret_f64x4_t"},
+                    Case{triple, 4u, "__possible_hfa(", "hex_ret_f32x3_t"},
+                    Case{gap, 3u, nullptr, nullptr},
+                    Case{extra, 4u, "__possible_hfa(", nullptr},
+                    Case{mixed, 4u, "__possible_hfa(", nullptr},
+                    Case{both, 7u, "__possible_hfa(", "hex_ret_f64x2_t"},
+                    Case{paths, 8u, "__possible_hfa(", nullptr}}) {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
@@ -3637,8 +3650,32 @@ static void test_display_local_hfa_candidates() {
     out.reset();
     scratch.reset();
     in.output_intent = IrV2OutputIntent::Recompile;
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
-    CHECK(!res.validate.ok && res.failed_stage == IRV2_VALIDATE);
+    if (!test.type) {
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+      CHECK(!res.validate.ok && res.failed_stage == IRV2_VALIDATE);
+      continue;
+    }
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && !res.validate.ambiguous_return && res.loss_flags == 0u);
+    CHECK(res.text && std::strstr(res.text, test.type) && !std::strstr(res.text, "__possible_"));
+    CHECK(std::strstr(res.text, "return __hfa;"));
+    if (test.words == both) {
+      const char* first = std::strstr(res.text, "return __hfa;");
+      CHECK(first && std::strstr(first + 1u, "return __hfa;"));
+      CHECK(std::strstr(res.text, "__hfa.f0 = 2.0;") && std::strstr(res.text, "__hfa.f1 = 1.0;"));
+      CHECK(std::strstr(res.text, "__hfa.f0 = 1.0;") && std::strstr(res.text, "__hfa.f1 = 2.0;"));
+    } else if (test.words == pair) {
+      CHECK(std::strstr(res.text, "__hfa.f0 = 1.0;") && std::strstr(res.text, "__hfa.f1 = 2.0;"));
+    } else if (test.words == calc) {
+      CHECK(std::strstr(res.text, "v2 = in_v11 * fa1 / in_v10;"));
+      CHECK(std::strstr(res.text, "__hfa.f0 = v2;") && std::strstr(res.text, "__hfa.f1 = in_v13 + v2;"));
+    } else if (test.words == quad) {
+      CHECK(std::strstr(res.text, "__hfa.f0 = v2;") && std::strstr(res.text, "__hfa.f1 = v3;"));
+      CHECK(std::strstr(res.text, "__hfa.f2 = v6;") && std::strstr(res.text, "__hfa.f3 = v7;"));
+    } else {
+      CHECK(std::strstr(res.text, "__hfa.f0 = 1.0") && std::strstr(res.text, "__hfa.f1 = 2.0"));
+      CHECK(std::strstr(res.text, "__hfa.f2 = 3.0f;"));
+    }
   }
 }
 

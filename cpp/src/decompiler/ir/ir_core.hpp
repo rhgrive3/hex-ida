@@ -378,8 +378,8 @@ struct PhiArg {
   uint32_t val;
 };
 
-// Display-only candidates for an unresolved homogeneous FP return.
-// Indexed by basic block. No piece is part of the strict C signature.
+// Per-block FP roots. Only a nonzero hfa_count authorizes a typed
+// homogeneous return. Other candidates are for annotated display.
 struct FpReturnCandidates {
   uint32_t ids[4];
   uint8_t count;

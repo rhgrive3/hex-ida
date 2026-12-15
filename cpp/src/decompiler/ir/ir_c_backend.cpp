@@ -4783,7 +4783,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     } else if (t.val != kNoVal) {
       seed_phi(t.val);
     }
-    if (input.display_returns) input.display_returns[b].for_each(seed_phi);
+    if (input.fp_returns) input.fp_returns[b].for_each(seed_phi);
   }
   // Mark-sweep backward along OP_PHI edges from all non-PHI seeds so dead
   // self-referencing loop-carried PHI cycles are never materialized.
@@ -4926,7 +4926,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     } else if (t.val != kNoVal) {
       bump_use(t.val);
     }
-    if (input.display_returns) input.display_returns[b].for_each(bump_use);
+    if (input.fp_returns) input.fp_returns[b].for_each(bump_use);
   }
 
   // Reuse the drained PHI queue. Follow single-use address computations
@@ -6888,7 +6888,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
   const SparseInstMap<CallReturnPlan>* call_ret_plans = &call_ret_plans_map;
   uint16_t ret_typedef_mask = 0u;
+  const hex::StringView hfa_name("__hfa", 5u);
+  CType hfa_type{};
   uint32_t extra_call_ret_cap = 0u;
+  if (input.hfa_count) {
+    const auto width = config.ret_type.width_bits;
+    hfa_type = ret_struct_ctype(width == 32u ? kRetPlanHfaF32 : kRetPlanHfaF64,
+                                input.hfa_count, &ret_typedef_mask);
+    if (!ret_typedef_mask || !input.fp_returns || config.ret_type.kind != CTYPE_FLOAT ||
+        (width != 32u && width != 64u) || (input.user_ctx && input.user_ctx->has_ret_type())) {
+      ++res.unhandled_op_count;
+      return res;
+    }
+    ++extra_call_ret_cap;
+  }
   {
     LoweringCtx probe{};
     probe.insts = input.insts;
@@ -7309,7 +7322,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
   const bool ret_is_void_for_cnt = function_returns_void(input, config);
   for (uint32_t b = 0u; b < input.block_count; ++b) {
-    if (input.display_returns && input.display_returns[b].count) ++blk_stmt_counts[b];
+    if (input.fp_returns && input.fp_returns[b].count)
+      blk_stmt_counts[b] += input.hfa_count ? input.hfa_count : 1u;
     if ((input.block_terms[b].op == TERM_TRAP && input.block_terms[b].val == kNoVal) ||
         (input.block_terms[b].op == TERM_NONE && !ret_is_void_for_cnt)) {
       ++blk_stmt_counts[b];
@@ -7332,6 +7346,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     res.arena_oom = true;
     res.arena_bytes_used = out_arena.used() - arena_start;
     return res;
+  }
+  if (input.hfa_count) {
+    extra_call_ret_decls[extra_call_ret_count++] =
+        builder.make_decl(hfa_name, hfa_type, nullptr, {}, 0u, input.entry_block, false);
   }
 
   CStmt*** blk_stmts = hex::arena_alloc_zeroed<CStmt**>(scratch_arena, input.block_count);
@@ -7779,11 +7797,27 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
       blk_stmts[b][blk_stmt_written[b]++] = unreach_stmt;
     }
-    // A pseudo-operation shows the possible register tuple without
-    // claiming a C return type or authorizing a strict recompile.
-    if (input.display_returns && input.display_returns[b].count) {
-      const auto& pieces = input.display_returns[b];
-      if (!config.display_abi_gaps || !res.ambiguous_return || term.op != TERM_RET ||
+    // #10016, test_display_local_hfa_candidates: assign every S/D
+    // field before returning the aggregate. Unresolved Display candidates
+    // retain the diagnostic pseudo-operation.
+    if (input.fp_returns && input.fp_returns[b].count) {
+      const auto& pieces = input.fp_returns[b];
+      if (input.hfa_count) {
+        if (pieces.count != input.hfa_count || pieces.width != config.ret_type.width_bits ||
+            term.op != TERM_RET || term.val != kNoVal) {
+          ++res.unhandled_op_count;
+        } else {
+          for (uint32_t i = 0u; i < pieces.count; ++i) {
+            const char field[] = {'f', static_cast<char>('0' + i)};
+            auto* lhs = builder.make_field(builder.make_var(hfa_name, hfa_type, term.pc, b),
+                builder.clone_str(hex::StringView(field, 2u)), false, config.ret_type, term.pc, b);
+            auto* rhs = lctx.fp_scalar_operand(pieces.ids[i], pieces.width, term.pc, b, 0u);
+            blk_stmts[b][blk_stmt_written[b]++] =
+                builder.make_assign(lhs, rhs, CASSIGN_EQ, term.pc, b);
+          }
+          sblocks[b].ret_expr = builder.make_var(hfa_name, hfa_type, term.pc, b);
+        }
+      } else if (!config.display_abi_gaps || !res.ambiguous_return || term.op != TERM_RET ||
           pieces.count > 4u ||
           (pieces.width != 32u && pieces.width != 64u)) {
         ++res.unhandled_op_count;
@@ -8931,7 +8965,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.ret_type = CType::custom(
         builder.clone_str(hex::StringView(input.user_ctx->ret_type, input.user_ctx->ret_type_len)));
   } else {
-    func_ast.ret_type = config.ret_type;
+    func_ast.ret_type = input.hfa_count ? hfa_type : config.ret_type;
   }
   func_ast.params = params;
   func_ast.param_count = pi;

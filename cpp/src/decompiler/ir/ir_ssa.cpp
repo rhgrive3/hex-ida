@@ -2986,9 +2986,11 @@ HexStatus build_arm64_ssa(
 
   // The register snapshots are lift-scope temporaries. Copy candidate IDs
   // into function-owned storage before the scope is rewound.
-  if (opts.preserve_display_returns) {
-    out->display_returns = hex::arena_alloc_zeroed<FpReturnCandidates>(arena, nb);
-    if (!out->display_returns) return HEX_ERR_OOM;
+  const bool infer_local_hfa = opts.check_executable_return_abi && !opts.is_swift_abi &&
+      opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE;
+  if (opts.preserve_display_returns || infer_local_hfa) {
+    out->fp_returns = hex::arena_alloc_zeroed<FpReturnCandidates>(arena, nb);
+    if (!out->fp_returns) return HEX_ERR_OOM;
   }
 
   // Build dominator tree children CSR
@@ -8695,7 +8697,7 @@ HexStatus build_arm64_ssa(
         try_fp_ret = false;
       }
     }
-    uint8_t display_hfa_width = 0u;
+    uint8_t hfa_width = 0u;
     if (try_fp_ret && !out->ret_abi_ambiguous) {
       const size_t store_words = ret_words;
       uint32_t* stored = hex::arena_alloc_zeroed<uint32_t>(arena, store_words);
@@ -8886,7 +8888,7 @@ HexStatus build_arm64_ssa(
         if (has_local_hfa_hi) {
           // Local multi-register HFA/HVA return (v0, v1..v3) cannot be lowered
           // through single-root TERM_RET without silently dropping v1..v3 via DCE.
-          if (!eff_opts.is_swift_abi) display_hfa_width = fp_width;
+          if (!eff_opts.is_swift_abi) hfa_width = fp_width;
           out->ret_abi_ambiguous = true;
         } else {
           out->has_ret_val = true;
@@ -8923,7 +8925,13 @@ HexStatus build_arm64_ssa(
     // In non-leaves an extra root can expose an unresolved clobber
     // (BL; FADD D0,D0,D0; RET, test_fp_return_excludes_clobbered_x0).
     // Only retain the independently established tuple in that case.
-    if (out->ret_abi_ambiguous && out->display_returns) {
+    // #10016 corpus 811, test_display_local_hfa_candidates. A leaf
+    // computing D0 then D1 can return both through an AAPCS64 HFA.
+    // Require the same contiguous local definitions on every exit.
+    // Do not reinterpret forwarded registers, Swift tuples or a
+    // competing GP return as an aggregate.
+    bool typed_hfa = infer_local_hfa && hfa_width && !any_x0_written && !out->num_call_snaps;
+    if (out->ret_abi_ambiguous && (typed_hfa || eff_opts.preserve_display_returns)) {
       // #10016, test_display_shared_scalar_graph: count distinct SSA
       // nodes, not paths through FADD D0,D0,D0. Only local constant
       // expressions are eligible. Record a node after its inputs succeed.
@@ -8957,15 +8965,21 @@ HexStatus build_arm64_ssa(
         verified[count++] = id;
         return true;
       };
+      uint8_t arity = 0u;
       for (uint32_t b = 0u; b < nb; ++b) {
-        if (!out->cfg.reachable_mask[b] || out->terms[b].op != TERM_RET ||
-            ret_vec[b] >= out->num_insts) continue;
-        if (out->num_call_snaps && !display_hfa_width) {
+        if (!out->cfg.reachable_mask[b]) continue;
+        if (out->terms[b].op == TERM_TAILCALL) typed_hfa = false;
+        if (out->terms[b].op != TERM_RET) continue;
+        if (ret_vec[b] >= out->num_insts) {
+          typed_hfa = false;
+          continue;
+        }
+        if (out->num_call_snaps && !hfa_width) {
           count = 0u;
           if (!local_scalar(local_scalar, ret_vec[b], 0u)) continue;
         }
         FpReturnCandidates pieces{};
-        pieces.width = display_hfa_width ? display_hfa_width : out->insts[ret_vec[b]].width;
+        pieces.width = hfa_width ? hfa_width : out->insts[ret_vec[b]].width;
         if (pieces.width != 32u && pieces.width != 64u) continue;
         for (uint32_t i = 0u; i < 4u; ++i) {
           const uint32_t id = i ? ret_vec_hi[b * 3u + i - 1u] : ret_vec[b];
@@ -8974,10 +8988,33 @@ HexStatus build_arm64_ssa(
           if (v.dead || v.reg_class != REG_CLASS_VEC || v.width != pieces.width ||
               v.vec_subview != (pieces.width == 32u ? VEC_SUB_S : VEC_SUB_D) ||
               v.op == OP_CALL_CLOBBER || v.op == OP_PARAM || v.op == OP_CALLEE_SAVED ||
-              (i && (!display_hfa_width || !has_unused_local_hfa_hi_piece(id, pieces.width)))) break;
+              (i && (!hfa_width || !has_unused_local_hfa_hi_piece(id, pieces.width)))) break;
           pieces.ids[pieces.count++] = id;
         }
-        if (!display_hfa_width || pieces.count >= 2u) out->display_returns[b] = pieces;
+        if (!hfa_width || pieces.count >= 2u) out->fp_returns[b] = pieces;
+        if (!typed_hfa) continue;
+        if (!arity) arity = pieces.count;
+        if (pieces.count < 2u || pieces.count != arity) typed_hfa = false;
+        for (uint32_t i = 0u; i < pieces.count; ++i) {
+          const auto& v = out->insts[pieces.ids[i]];
+          if (v.op == OP_PHI || v.op == OP_COPY || v.vec_arrangement == ARR_1D)
+            typed_hfa = false;
+        }
+        // Do not truncate D0,D1,<gap>,D3 or a mixed-width suffix.
+        for (uint32_t i = pieces.count; i < 4u && typed_hfa; ++i) {
+          if (has_unused_local_hfa_hi_piece(ret_vec_hi[b * 3u + i - 1u], 0u))
+            typed_hfa = false;
+        }
+      }
+      if (typed_hfa && arity >= 2u) {
+        out->ret_abi_ambiguous = false;
+        out->has_ret_val = true;
+        out->ret_is_fp = true;
+        out->ret_width = hfa_width;
+        out->hfa_count = arity;
+        for (uint32_t b = 0u; b < nb; ++b) {
+          if (out->fp_returns[b].count) out->terms[b].val = kNoVal;
+        }
       }
     }
     // Label the selected FP candidate after installing its roots. Taking
@@ -9253,7 +9290,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
     }
     for (uint32_t b = 0u; b < nb; ++b) {
-      if (fn.display_returns && fn.display_returns[b].canonicalize(resolve)) changed = true;
+      if (fn.fp_returns && fn.fp_returns[b].canonicalize(resolve)) changed = true;
       if (fn.terms[b].val != kNoVal) {
         const uint32_t r = resolve(fn.terms[b].val);
         if (r != fn.terms[b].val) { fn.terms[b].val = r; changed = true; }
@@ -9567,7 +9604,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       }
     }
     for (uint32_t b = 0u; b < nb; ++b) {
-      if (fn.display_returns && fn.display_returns[b].canonicalize(resolve)) changed = true;
+      if (fn.fp_returns && fn.fp_returns[b].canonicalize(resolve)) changed = true;
       if (fn.terms[b].val != kNoVal) {
         const uint32_t r = resolve(fn.terms[b].val);
         if (r != fn.terms[b].val) { fn.terms[b].val = r; changed = true; }
@@ -9593,7 +9630,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     for (uint32_t b = 0u; b < nb; ++b) {
       if (!fn.cfg.reachable_mask[b]) continue;
       if (fn.terms[b].val != kNoVal) mark_live(fn.terms[b].val);
-      if (fn.display_returns) fn.display_returns[b].for_each(mark_live);
+      if (fn.fp_returns) fn.fp_returns[b].for_each(mark_live);
     }
     for (uint32_t i = 0u; i < ni; ++i) {
       const IrInst& ins = fn.insts[i];
@@ -10268,7 +10305,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
   for (uint32_t b = 0u; b < nb; ++b) {
     if (!fn.cfg.reachable_mask[b]) continue;
     add_use(fn.terms[b].val);
-    if (fn.display_returns) fn.display_returns[b].for_each(add_use);
+    if (fn.fp_returns) fn.fp_returns[b].for_each(add_use);
   }
 
   fn.live_inst_count = live_cnt;
