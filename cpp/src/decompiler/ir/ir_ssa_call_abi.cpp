@@ -448,11 +448,19 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   return true;
 }
 
+// #10016 / 4928663727. When GP inputs include call clobbers,
+// correlate their origins with the live vector bank on each edge.
+// A copy may have been folded away before call materialization.
+struct CallBankPeers {
+  uint32_t* ids;
+  bool agree;
+};
+
 // Follow the incoming definitions through joins without assuming a
 // PHI of call-clobbered values has the same producer on every edge.
 template <class Accept>
 bool all_reaching_leaves(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms, Accept accept,
-                         const IrInst* nonzero_phi = nullptr) {
+                         const IrInst* nonzero_phi = nullptr, CallBankPeers* peers = nullptr) {
   const uint32_t ni = fn.num_insts;
   if (val == kNoVal || val >= ni) return false;
   if (!ms.stamp || !ms.worklist || ms.cap < ni) return false;
@@ -461,17 +469,27 @@ bool all_reaching_leaves(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms,
   ms.stamp[val] = st;
   ms.worklist[np++] = val;
   bool saw_leaf = false;
+  auto pair = [&](uint32_t id, uint32_t peer) {
+    if (!peers) return;
+    if (ms.stamp[id] == st && peers->ids[id] != peer) peers->agree = false;
+    peers->ids[id] = peer;
+  };
   while (np != 0u) {
     const uint32_t cur = ms.worklist[--np];
     if (cur >= ni) return false;
     const IrInst& ins = fn.insts[cur];
+    const auto other = peers ? peers->ids[cur] : kNoVal;
+    const auto* peer = other < ni ? &fn.insts[other] : nullptr;
     if (ins.op != OP_COPY && ins.op != OP_PHI) {
+      if (peers && (!peer || peer->op != ins.op ||
+          (ins.op == OP_CALL_CLOBBER && peer->src0 != ins.src0))) peers->agree = false;
       if (!accept(ins)) return false;
       saw_leaf = true;
       continue;
     }
     if (ins.op == OP_COPY) {
       if (ins.src0 >= ni) return false;
+      pair(ins.src0, other);
       if (ms.stamp[ins.src0] != st) {
         ms.stamp[ins.src0] = st;
         ms.worklist[np++] = ins.src0;
@@ -494,6 +512,12 @@ bool all_reaching_leaves(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms,
         }
         const uint32_t pv = fn.phi_args[ins.phi_off + k].val;
         if (pv >= ni) return false;
+        if (peer && peer->op == OP_PHI && peer->block == ins.block &&
+            peer->phi_cnt == ins.phi_cnt && peer->phi_off <= fn.num_phi_args - peer->phi_cnt &&
+            fn.phi_args[peer->phi_off + k].pred_blk == fn.phi_args[ins.phi_off + k].pred_blk)
+          pair(pv, fn.phi_args[peer->phi_off + k].val);
+        else
+          pair(pv, other);
         if (ms.stamp[pv] != st) {
           ms.stamp[pv] = st;
           ms.worklist[np++] = pv;
@@ -2446,6 +2470,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // Track each omitted GP lane with the vector producers. A GP
       // write to a different lane is not a forwarded register.
       auto track = [&](uint32_t value, uint32_t r, bool gp) {
+        bool has_clobber = false;
+        // The kill worklist is idle during this walk. Both scratch
+        // arrays are indexed by instruction ID and allocated together.
+        CallBankPeers peers{scratch.ms_kill.worklist, true};
+        if (gp && value < fn.num_insts) peers.ids[value] = snap->vec[0];
         const bool walked = all_reaching_leaves(fn, value, scratch.ms, [&](const IrInst& def) {
           if (def.reg_class != (gp ? REG_CLASS_GP : REG_CLASS_VEC) || def.imm != r) {
             tracked = false;
@@ -2453,6 +2482,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             if (gp) site.bridge_gp_inputs |= 1u << r;
             else flow[root(j)].entry = true;
           } else if (def.op == OP_CALL_CLOBBER) {
+            has_clobber = true;
             uint32_t lo = 0u, hi = result_count;
             while (lo < hi) {
               const uint32_t mid = lo + (hi - lo) / 2u;
@@ -2467,8 +2497,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             tracked = false;
           }
           return true;
-        }, nonzero);
-        if (!walked) tracked = false;
+        }, nonzero, gp ? &peers : nullptr);
+        // #10016 / 4928663727, test_x8_restored_argument_and_symbol.
+        // MOV X1,X19 restores entry X1 after BL changed 7 to 99.
+        // A bank initialized only at entry now contains 99. Restore
+        // before this BL when all paths agree. A copied call value
+        // may instead predate the latest BL on one of the paths.
+        if (gp && !has_clobber) site.restore_entry_gp |= 1u << r;
+        if (!walked || (gp && has_clobber && !peers.agree)) tracked = false;
       };
       if (snap) {
         for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) track(snap->vec[r], r, false);

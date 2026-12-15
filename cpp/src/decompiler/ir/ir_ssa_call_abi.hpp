@@ -129,6 +129,7 @@ struct SsaCallSite {
   bool capture_call_outputs;    // Ordinary producer for a later X8 bridge.
   uint8_t bridge_gp_prefix;     // Explicit arguments before entry-tail expansion.
   uint8_t bridge_gp_inputs;     // Omitted X registers reachable directly from entry.
+  uint8_t restore_entry_gp;     // All reaching values equal the original input.
   bool vector_bank_inout;       // V0..V7 are updated at each call in this group.
   // Negative entry-SP displacement for a direct, register-only call
   // whose X8 buffer is independent or shared with another local address.

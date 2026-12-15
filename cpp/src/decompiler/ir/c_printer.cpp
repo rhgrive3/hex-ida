@@ -1764,20 +1764,15 @@ class CPrinter {
       // #10016 / 4927999910. Only entry leaves need initialization.
       // Other omitted registers are defined by a dominating bridge or
       // by bridges on every incoming edge (test_x8_repeated_target_vectors).
-      if (func_declares_name(func, hex::StringView("hex_gp", 6u))) declaration_conflict_ = true;
-      emit_c("    uint64_t hex_gp[8];\n");
+      const auto name = func.arm64_x8_gp_name;
+      if (name.empty() || func_declares_name(func, name)) declaration_conflict_ = true;
+      emit_c("    uint64_t ");
+      emit_sv(name);
+      emit_c("[8];\n");
       for (uint32_t r = 0u; r < 8u; ++r) {
         if (!(func.arm64_x8_gp_inputs & (1u << r))) continue;
-        if (!func.params || r >= func.param_count) { declaration_conflict_ = true; break; }
-        const auto& p = func.params[r];
-        if (!is_data_ptr(p.type) && (!is_gp_int(p.type) || p.type.width_bits != 64u)) {
-          declaration_conflict_ = true;
-          break;
-        }
-        emit_c("    hex_gp[");
-        emit_u64_dec(r);
-        emit_c("] = (uint64_t)");
-        emit_sv(p.name);
+        emit_c("    ");
+        emit_entry_gp_assignment(r);
         emit_c(";\n");
       }
       emitted_decls = true;
@@ -2131,6 +2126,23 @@ class CPrinter {
 )bridge");
   }
 
+  void emit_entry_gp_assignment(uint32_t r) {
+    if (!cur_func_ || !cur_func_->params || r >= cur_func_->param_count) {
+      declaration_conflict_ = true;
+      return;
+    }
+    const auto& p = cur_func_->params[r];
+    if (!is_data_ptr(p.type) && (!is_gp_int(p.type) || p.type.width_bits != 64u)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    emit_sv(cur_func_->arm64_x8_gp_name);
+    emit_ch('[');
+    emit_u64_dec(r);
+    emit_c("] = (uint64_t)");
+    emit_sv(p.name);
+  }
+
   void emit_x8_vector_call(const CExpr* e, uint32_t depth) {
     const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
     if (!e->args || e->arg_count < first + 2u || e->arg_count > first + 10u || e->lhs ||
@@ -2139,6 +2151,15 @@ class CPrinter {
       return;
     }
     const uint32_t gp = e->arg_count - first - 2u;
+    if (e->restore_entry_gp) {
+      // Sequence the restores with this call even inside a conditional.
+      emit_ch('(');
+      for (uint32_t r = gp; r < 8u; ++r) {
+        if (!(e->restore_entry_gp & (1u << r))) continue;
+        emit_entry_gp_assignment(r);
+        emit_c(", ");
+      }
+    }
     emit_c("hex_call_x8_gp");
     emit_u64_dec(gp);
     emit_ch('(');
@@ -2162,8 +2183,12 @@ class CPrinter {
       emit_c(", &");
       emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 15u, depth);
     }
-    if (call_decls_ && (call_decls_->x8_bridges & 0xffu)) emit_c(", hex_gp");
+    if (call_decls_ && (call_decls_->x8_bridges & 0xffu)) {
+      emit_c(", ");
+      emit_sv(cur_func_->arm64_x8_gp_name);
+    }
     emit_c("})");
+    if (e->restore_entry_gp) emit_ch(')');
   }
 
   // `set` must outlive printing of the function body (see print_function).

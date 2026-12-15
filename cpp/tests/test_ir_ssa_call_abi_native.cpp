@@ -7580,6 +7580,55 @@ static void test_x8_capture_direct_predecessor() {
   }
 }
 
+// #10016 / 4928663727 and 4928663950. After the first BL changes
+// X1 from 7 to 99, MOV X1,X19 restores 7. The second target's
+// symbol must also stay addressable if named like the GP buffer.
+static void test_x8_restored_argument_and_symbol() {
+  const uint32_t words[] = {
+      enc_sub_sp(64u), 0xa9024ff4u, 0xa9037bfdu, enc_add_x_sp(29u, 48u),
+      enc_mov_x(19u, 1u), enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(32),
+      enc_ldr_x_sp(0u, 24u), enc_mov_x(1u, 19u), enc_add_x_sp(8u, 0u), enc_bl(28),
+      enc_ldr_x_sp(0u, 24u), 0xa9437bfdu, 0xa9424ff4u, enc_add_sp(64u), enc_ret()};
+  // Conditional restoration must not unconditionally pick the
+  // previous BL's output, or unconditionally restore the entry value.
+  uint32_t conditional[18];
+  std::memcpy(conditional, words, 9u * sizeof(uint32_t));
+  conditional[9] = 0xb4000040u; // CBZ X0 bypasses MOV X1,X19
+  std::memcpy(conditional + 10u, words + 9u, 8u * sizeof(uint32_t));
+  conditional[12] = enc_bl(27);
+  Built mixed;
+  build_unproto(mixed, conditional, 18u, true, Arm64AbiVariant::DARWIN_ARM64);
+  CHECK(mixed.table.count == 2u);
+  CHECK(!mixed.table.sites[1].pass_entry_vectors);
+  for (bool named : {false, true}) {
+    const TilAddrSymbol sym{kBase + 0x9cu, "hex_gp", 6u};
+    TilSymbolTable til{};
+    til.addr_syms = &sym;
+    til.addr_sym_count = 1u;
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.til_syms = named ? &til : nullptr;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+    const char* first = std::strstr(r.text, "hex_call_x8_gp8((uint64_t)");
+    CHECK(first);
+    if (named) {
+      CHECK(!std::strstr(r.text, "uint64_t hex_gp[8]"));
+      CHECK(std::strstr(r.text, "uint64_t hex_gp_1[8];"));
+      CHECK(std::strstr(first, "(void (*)(void))hex_gp, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp_1}"));
+    }
+    CHECK(std::strstr(first, named ? "hex_gp_1[1] = (uint64_t)a2, hex_call_x8_gp1(" :
+                                     "hex_gp[1] = (uint64_t)a2, hex_call_x8_gp1("));
+  }
+}
+
 // #10016, corpus 3030. The first BL leaves V0..V7 unmodified
 // on entry, but a second call to the same target has clobbered V0.
 // Both calls must agree on one register signature.
@@ -7909,6 +7958,7 @@ int main() {
   test_fp_reload_across_opaque_call();
   test_x8_gp_register_bits();
   test_x8_active_fp_input();
+  test_x8_restored_argument_and_symbol();
   test_x8_capture_direct_predecessor();
   test_x8_repeated_target_vectors();
   test_checked_frame_guard();
