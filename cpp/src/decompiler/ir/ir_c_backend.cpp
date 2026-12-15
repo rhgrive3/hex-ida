@@ -8992,8 +8992,18 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           }
           if (v_id == kNoVal || v_id >= inst_count || input.insts[v_id].dead != 0u ||
               input.insts[v_id].op == OP_CALL_CLOBBER) {
+            // #10016, corpus 4377, test_wp4_fp_gap_nonrecursive_and_self_arity_with_callee_in.
+            // A recursive invocation may lack a snapshot of an incoming
+            // saved GP register. Keep its argument position explicit in
+            // Display without claiming it still contains the entry value.
             ++res.unknown_arg_count;
-            new_args[w++] = builder.make_var(hex::StringView("?", 1u), CType::unknown(), pc, blk);
+            if (config.display_abi_gaps && sl >= kSlotX0 + 19u && sl <= kSlotX0 + 28u) {
+              lctx.unknown_gp_arg = true;
+              ++res.annotated_arg_count;
+              new_args[w++] = builder.make_var("__unknown_gp", CType::u(64u), pc, blk);
+            } else {
+              new_args[w++] = builder.make_var(hex::StringView("?", 1u), CType::unknown(), pc, blk);
+            }
             continue;
           }
           CExpr* arg_e = lctx.build_val_expr(v_id, 0u);
@@ -9092,6 +9102,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     return res;
   }
 
+  uint32_t next_hfa_slot = kSlotX0;
   uint32_t pi = 0u;
   uint32_t li = 0u;
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
@@ -9112,6 +9123,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const uint32_t blk = (idx < inst_count) ? input.insts[idx].block : kNoVal;
     const hex::StringView nm(ve.final_name, ve.final_name_len);
 
+    // #10016 / 4933824706, test_display_local_hfa_candidates.
+    // STR Q0,[X0]; LDR X1,[SP] leaves in_sp in the C signature.
+    // Neither X1 nor the stub's adjusted SP is the incoming SP.
+    // Before padding gaps, require ordered X0..7 and V0..7 inputs in
+    // their original banks. Captured D8..15 are appended separately.
+    if (input.hfa_count && (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL)) {
+      const bool gp = ve.slot <= kSlotX0 + 7u &&
+          (ty.ptr_depth || ty.kind == CTYPE_PTR ||
+           ((ty.kind == CTYPE_UINT || ty.kind == CTYPE_INT) && ty.width_bits <= 64u));
+      const bool fp = ve.slot >= kSlotV0 && ve.slot <= kSlotV0 + 7u && !ty.ptr_depth &&
+          (ty.kind == CTYPE_FLOAT || (is_vec128_param(idx) && ty.kind == CTYPE_UINT && ty.width_bits == 128u));
+      if (ve.kind != IR_VAR_PARAM || idx == entry_sp_id || ve.slot < next_hfa_slot ||
+          (!gp && !fp)) ++res.unhandled_op_count;
+      next_hfa_slot = ve.slot + 1u;
+    }
     if (bank_view(ve)) {
       if (ty.ptr_depth || (ty.width_bits != 32u && ty.width_bits != 64u && ty.width_bits != 128u)) {
         ++res.unhandled_op_count;

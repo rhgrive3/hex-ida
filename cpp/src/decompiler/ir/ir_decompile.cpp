@@ -1629,7 +1629,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   if (fn.ret_abi_ambiguous) {
     loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
   }
-  if (res.partial_call_count > 0u || res.guessed_call_count > 0u) {
+  // #10016, test_wp4_fp_gap_nonrecursive_and_self_arity_with_callee_in.
+  // Even a known self-call can have an unresolved saved input.
+  if (res.partial_call_count || res.guessed_call_count || val.annotated_arg_count) {
     loss |= HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS;
   }
   if (unproven_tail_return) loss |= HEX_DECOMP_LOSS_DROPPED_TAIL_CALL;

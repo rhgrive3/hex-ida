@@ -3676,16 +3676,27 @@ static void test_display_local_hfa_candidates() {
   // D10, then BL self. The HFA entry stub cannot replay that snapshot.
   const uint32_t recursive[] = {0xa9be7bfdu, 0xfd000beau, 0xfd00000au, 0x1e6e100au,
                                 0x97fffffcu, 0xfd400beau, pair[0], pair[1], 0xa8c27bfdu, enc_ret()};
-  for (auto words : {recursive, overflow}) {
+  // #10016 / 4933824706. X1 cannot stand in for the caller's SP.
+  const uint32_t incoming[] = {vector[0], 0xf94003e1u, 0xf9000801u, pair[0], pair[1], enc_ret()};
+  struct Rejected { const uint32_t* words; uint32_t n; };
+  for (auto test : {Rejected{recursive, 10u}, Rejected{overflow, 5u}, Rejected{incoming, 6u}}) {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
     scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
     IrV2Inputs in{};
-    in.words = words;
-    in.word_count = words == recursive ? 10u : 5u;
+    in.words = test.words;
+    in.word_count = test.n;
     in.base_addr = kBase;
     in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result res{};
+    if (test.words == incoming) {
+      in.output_intent = IrV2OutputIntent::Display;
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+      CHECK(res.text && std::strstr(res.text, "in_sp") && std::strstr(res.text, "__possible_hfa("));
+      out.reset();
+      scratch.reset();
+      in.output_intent = IrV2OutputIntent::Recompile;
+    }
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
   }
   const uint32_t quad[] = {0x6d400400u, 0x6d410c02u, enc_ret()};

@@ -3219,6 +3219,17 @@ static void test_wp4_fp_gap_nonrecursive_and_self_arity_with_callee_in() {
     cfg.ret_type = CType::u(64u);
     const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
     CHECK(res.unknown_arg_count > 0u);
+    CHECK(res.annotated_arg_count == 0u);
+
+    // #10016, corpus 4377. The saved input is a distinct argument,
+    // even if its value at the recursive BL is unavailable.
+    arena.reset();
+    cfg.display_abi_gaps = true;
+    const auto display = run_ir_c_backend(arena, in, cfg);
+    CHECK(display.printed.ok && display.printed.text);
+    CHECK(display.unknown_arg_count == 1u && display.annotated_arg_count == 1u);
+    CHECK(std::strstr(display.printed.text, "extern volatile uint64_t __unknown_gp;"));
+    CHECK(std::strstr(display.printed.text, ", __unknown_gp)"));
   }
 
   // 3. Negative (MUST REJECT): Recursive self-call with mismatched arity (2 args vs 1 param)
