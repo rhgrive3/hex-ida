@@ -7556,6 +7556,35 @@ static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
   return decompile_arm64_ir_v2(out, scratch, in, &r);
 }
 
+// PR #10016 / 4867976228. A read-only or writable padded argument
+// can reside at SP+8 even if it is reloaded after BL. Reproduce both
+// directions of the transfer and keep address aliases unresolved.
+static void test_opaque_stack_window() {
+  for (unsigned bytes : {16u, 32u}) {
+    for (bool alias : {false, true}) {
+      const uint32_t words[] = {
+          enc_sub_sp(bytes + 16u), enc_stp_x_off(29u, 30u, 31u, bytes),
+          enc_add_x_sp(29u, bytes), enc_str_x_sp(1u, bytes - 8u),
+          alias ? enc_add_x_sp(0u, bytes - 8u) : enc_mov_x(0u, 2u),
+          enc_bl(32), enc_ldr_x_sp(0u, bytes - 8u),
+          enc_ldp_x_off(29u, 30u, 31u, bytes), enc_add_sp(bytes + 16u), enc_ret()};
+      IrV2Result r{};
+      const auto status = recompile_x8_calls(words, r);
+      if (alias) {
+        CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+        continue;
+      }
+      CHECK(status == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "hex_call_stack_gp8(a3, a2, a3, a4, a5, a6, a7, a8,"));
+      CHECK(std::strstr(r.text, bytes == 16u ? "stack_frame, 16}" : "stack_frame, 32}"));
+      CHECK(std::strstr(r.text, "str q16, [sp, #-16]!"));
+      CHECK(std::strstr(r.text, "ldr q16, [sp], #16"));
+      CHECK(std::strstr(r.text, "str q16, [x12], #16"));
+      CHECK(std::strstr(r.text, "return ") && !std::strstr(r.text, "unresolved stack arguments"));
+    }
+  }
+}
+
 // #10016, corpus 1324. A constructor with an interior argument
 // can observe X1/Q0 returned by the previous untyped direct call.
 static void test_x8_capture_direct_predecessor() {
@@ -7998,6 +8027,7 @@ int main() {
   test_x8_gp_register_bits();
   test_x8_active_fp_input();
   test_x8_restored_argument_and_symbol();
+  test_opaque_stack_window();
   test_capture_nonlocal_x8();
   test_x8_capture_predecessor_join();
   test_x8_capture_direct_predecessor();

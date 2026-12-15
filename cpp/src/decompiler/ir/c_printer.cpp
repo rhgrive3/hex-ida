@@ -169,6 +169,7 @@ struct CallExternSet {
   // any prototyped call_sig on the same symbol, regardless of visit order).
   bool has_unproto_void[kCap]{};
   uint32_t x8_bridges = 0u;
+  bool stack_bridge = false;
   uint32_t count = 0u;
   bool incomplete = false;
   bool worklist_oom = false;
@@ -365,7 +366,7 @@ static MathExtGuard math_ext_guard(hex::StringView name) {
 static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::StringView name,
                             const CType* direct_ret = nullptr,
                             const CFuncSig* call_sig = nullptr,
-                            bool no_unproto_decl = false) {
+                            bool no_unproto_decl = false, bool stack_bridge = false) {
   if (name.empty()) return;
   uint64_t dummy = 0ULL;
   if (parse_prefixed_hex_ident(name, "unk_", 4u, &dummy) ||
@@ -447,7 +448,8 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
       set.state[i] = CallExternState::Conflict;
       return;
     }
-    set.x8_bridges |= 1u << (call_sig->param_count - extra);
+    if (stack_bridge) set.stack_bridge = true;
+    else set.x8_bridges |= 1u << (call_sig->param_count - extra);
     // #10016, test_x8_repeated_target_vectors. Only the address of this
     // symbol is used by a bridge. Keep the widest declaration, but let
     // each wrapper carry its own proven GP operands.
@@ -537,7 +539,7 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
       }
     } else if (!cast_targets_only && e->kind == CEXPR_CALL && !e->lhs && !e->text.empty()) {
       call_extern_add(set, func, e->text, &e->type, e->call_sig,
-                      (e->flags & kCExprFlagNoUnprotoDecl) != 0u);
+                      (e->flags & kCExprFlagNoUnprotoDecl) != 0u, e->outgoing_stack_bytes != 0u);
     }
     auto push_child = [&](const CExpr* child) {
       if (!child || set.incomplete) return;
@@ -2060,16 +2062,25 @@ class CPrinter {
   // to X0 if the function also returns a vector. Keep the void ABI and
   // transfer X8 and Q0..Q7 through the X20 context. Passing X8 as
   // ordinary data also permits an alias with X0 without noalias sret.
-  // Only LP64 AArch64 register-only calls are eligible.
-  void emit_x8_vector_bridge(uint32_t gp) {
-    emit_c("#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n"
-           "typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; } hex_vector_call;\n"
-           "#endif\n#ifndef HEX_A64_CALL_X8_GP");
-    emit_u64_dec(gp);
-    emit_c("\n#define HEX_A64_CALL_X8_GP");
-    emit_u64_dec(gp);
-    emit_c("\nextern __attribute__((swiftcall)) uint64_t hex_call_x8_gp");
-    emit_u64_dec(gp);
+  // Only LP64 AArch64 calls are eligible.
+  void emit_x8_vector_bridge(uint32_t gp, bool stack = false) {
+    auto name = [&]() {
+      emit_c(stack ? "hex_call_stack_gp" : "hex_call_x8_gp");
+      emit_u64_dec(gp);
+    };
+    emit_c(stack ? "#ifndef HEX_A64_STACK_CALL\n#define HEX_A64_STACK_CALL\n" :
+                   "#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n");
+    emit_c("typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; ");
+    emit_c(stack ? "unsigned char *area; uint64_t bytes; } hex_stack_call;\n" : "} hex_vector_call;\n");
+    if (!stack) {
+      emit_c("#endif\n#ifndef HEX_A64_CALL_X8_GP");
+      emit_u64_dec(gp);
+      emit_c("\n#define HEX_A64_CALL_X8_GP");
+      emit_u64_dec(gp);
+      emit_ch('\n');
+    }
+    emit_c("extern __attribute__((swiftcall)) uint64_t ");
+    name();
     emit_ch('(');
     for (uint32_t j = 0; j < gp; ++j) {
       emit_c("uint64_t x");
@@ -2079,10 +2090,11 @@ class CPrinter {
     // #10016: a naked BLR without unwind rows loses the caller's LR
     // on throw. Own the complete procedure so the CFA is defined even
     // when the enclosing C function has no compiler-generated CFI.
-    emit_c("hex_vector_call *io __attribute__((swift_context))) __asm__(\"hex_call_x8_gp");
-    emit_u64_dec(gp);
-    emit_c("\");\n__asm__(\".text\\n.p2align 2\\nhex_call_x8_gp");
-    emit_u64_dec(gp);
+    emit_c(stack ? "hex_stack_call" : "hex_vector_call");
+    emit_c(" *io __attribute__((swift_context))) __asm__(\"");
+    name();
+    emit_c("\");\n__asm__(\".text\\n.p2align 2\\n");
+    name();
     emit_c(R"bridge(:\n.cfi_startproc\n"
             "stp x29, x30, [sp, #-32]!\n"
             ".cfi_def_cfa_offset 32\n.cfi_offset x29, -32\n.cfi_offset x30, -24\n"
@@ -2107,8 +2119,31 @@ class CPrinter {
         emit_c("]\\n\"\n");
       }
     }
-    emit_c(R"bridge("blr x16\n"
-            "ldr x11, [x20, #32]\n"
+    // PR #10016 / 4867976228, test_opaque_stack_window. Copy exactly
+    // the caller's padded area in aligned chunks, from high to low.
+    // The target may change any of these bytes. Anchor the CFA at
+    // X29 across the dynamic allocation and restore SP on copy-back.
+    if (stack) {
+      emit_c(R"bridge(".cfi_def_cfa_register x29\n"
+            "ldp x12, x13, [x20, #40]\n"
+            "add x12, x12, x13\n"
+            "2: ldr q16, [x12, #-16]!\n"
+            "str q16, [sp, #-16]!\n"
+            "subs x13, x13, #16\n"
+            "b.ne 2b\n"
+)bridge");
+    }
+    emit_c("\"blr x16\\n\"\n");
+    if (stack) {
+      emit_c(R"bridge("ldp x12, x13, [x20, #40]\n"
+            "3: ldr q16, [sp], #16\n"
+            "str q16, [x12], #16\n"
+            "subs x13, x13, #16\n"
+            "b.ne 3b\n"
+            ".cfi_def_cfa sp, 32\n"
+)bridge");
+    }
+    emit_c(R"bridge("ldr x11, [x20, #32]\n"
             "cbz x11, 1f\n"
             "stp x0, x1, [x11]\n"
             "stp x2, x3, [x11, #16]\n"
@@ -2160,7 +2195,12 @@ class CPrinter {
         emit_c(", ");
       }
     }
-    emit_c("hex_call_x8_gp");
+    const bool stack = e->outgoing_stack_bytes != 0u;
+    if (stack && (gp != 8u || e->outgoing_stack_bytes % 16u)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    emit_c(stack ? "hex_call_stack_gp" : "hex_call_x8_gp");
     emit_u64_dec(gp);
     emit_ch('(');
     for (uint32_t j = first; j < first + gp; ++j) {
@@ -2174,7 +2214,7 @@ class CPrinter {
       if (pointer) emit_ch(')');
       emit_c(", ");
     }
-    emit_c("&(hex_vector_call){(void (*)(void))");
+    emit_c(stack ? "&(hex_stack_call){(void (*)(void))" : "&(hex_vector_call){(void (*)(void))");
     emit_sv(e->text);
     emit_c(", ");
     if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
@@ -2186,6 +2226,12 @@ class CPrinter {
     if (call_decls_ && (call_decls_->x8_bridges & 0xffu)) {
       emit_c(", ");
       emit_sv(cur_func_->arm64_x8_gp_name);
+    } else if (stack) {
+      emit_c(", 0");
+    }
+    if (stack) {
+      emit_c(", stack_frame, ");
+      emit_u64_dec(e->outgoing_stack_bytes);
     }
     emit_c("})");
     if (e->restore_entry_gp) emit_ch(')');
@@ -2291,6 +2337,7 @@ class CPrinter {
     }
     for (uint32_t gp = 0u; gp <= 8u; ++gp)
       if (set.x8_bridges & (1u << gp)) emit_x8_vector_bridge(gp);
+    if (set.stack_bridge) emit_x8_vector_bridge(8u, true);
   }
 
   bool ensure_capacity_for_text(size_t needed_text_len) {

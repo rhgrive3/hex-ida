@@ -1018,7 +1018,7 @@ bool memory_store_may_reach_indexed(const SsaFunction& fn, uint32_t start_tok, u
 bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst_id,
                                         const SsaCallRegSnapshot* snap, bool check_all_stores,
                                         hex::abi::Arm64AbiVariant variant, bool fp_bank_pressure,
-                                        CallAbiScratch& scratch) {
+                                        CallAbiScratch& scratch, uint32_t& frame_bytes) {
   const uint32_t ni = fn.num_insts;
   if (call_inst_id >= ni || !snap || snap->sp >= ni) return true;
   const IrInst& call = fn.insts[call_inst_id];
@@ -1082,6 +1082,16 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
           __builtin_add_overflow(foff, static_cast<int64_t>(fv.mem_bytes), &fend)) {
         continue;
       }
+      // PR #10016 / 4867976228, test_opaque_stack_window. A live
+      // frame record at entry SP-16 bounds the entire outgoing area.
+      // This does not identify individual arguments or exclude padding.
+      if (snap_has_off && snap_sp_off <= -32 && snap_sp_off >= -(1LL << 20) &&
+          snap_sp_off % 16 == 0 && foff == -snap_sp_off - 16 &&
+          (fv.mem_flags & IR_MEM_FRAME_RECORD) && fv.mem_bytes == 8u &&
+          (fv.block == call.block ? fid < call_inst_id :
+              fn.cfg.dom_tin && fn.cfg.dom_tout && fn.dominates(fv.block, call.block)) &&
+          may_reach_sp_rel(call.mem_token, fid, foff, fend))
+        frame_bytes = static_cast<uint32_t>(-snap_sp_off);
       if (foff <= 0LL && fend >= 8LL && may_reach_sp_rel(call.mem_token, fid, 0LL, 8LL)) {
         has_returning_frame_record = true;
         returning_frame_record_off = 0LL;
@@ -1781,6 +1791,20 @@ bool reads_indirect_result(const SsaFunction& fn, CallAbiScratch& scratch,
   return false;
 }
 
+void bind_prepared_x8(const SsaFunction& fn, SsaCallSite& site, const SsaCallRegSnapshot& before) {
+  // #10016 / 4928805205, test_capture_nonlocal_x8. The
+  // captured BL can write to MOV X8,X1 even without an SP
+  // alias. Bind explicit X8 definitions independently of the
+  // local-result heuristic. An untouched entry X8 or a volatile
+  // call clobber does not itself establish a result argument.
+  if (before.gp[8] < fn.num_insts) {
+    const auto& x8 = fn.insts[before.gp[8]];
+    if (x8.op != OP_CALL_CLOBBER && !(x8.op == OP_PARAM &&
+        x8.reg_class == REG_CLASS_GP && x8.imm == 8u))
+      site.sret_value_id = before.gp[8];
+  }
+}
+
 void clear_site(SsaCallSite& s) {
   __builtin_memset(&s, 0, sizeof(s));
   s.call_inst_id = kNoVal;
@@ -2260,10 +2284,22 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // [entry_sp + 0..), no outgoing stack arguments exist under any ABI.
       const bool proven_zero_stack_self_call =
           self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr;
+      uint32_t frame_bytes = 0u;
       s.unprototyped_stack_args_unknown =
           !proven_zero_stack_self_call &&
           ((has_stack_store && check_all_stores) || darwin_cold_has_sp_store) &&
-          unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, fp_bank_pressure, scratch);
+          unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, fp_bank_pressure,
+                                            scratch, frame_bytes);
+      if (s.unprototyped_stack_args_unknown && frame_bytes && !s.indirect_result_unknown &&
+          s.forward_entry_gp_tail && s.forwards_entry_vectors &&
+          !scratch.sp_table.is_derived(snap->gp[8]) && !scratch.sp_table.has_offset(snap->gp[8]) &&
+          ins.imm != fn.base_addr &&
+          !(ins.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) {
+        s.outgoing_frame_bytes = frame_bytes;
+        s.capture_call_outputs = true;
+        for (uint32_t r = 0u; r < 8u; ++r) s.arg_value_ids[r] = snap->gp[r];
+        bind_prepared_x8(fn, s, *snap);
+      }
       continue;
     }
 
@@ -2406,7 +2442,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   // callee's updated D0 (7.0). Share the signature, not the entry value.
   uint32_t result_count = 0u;
   for (uint32_t j = 0u; j < k; ++j) {
-    sites[j].pass_entry_vectors = sites[j].indirect_result_unknown && sites[j].forwards_entry_vectors;
+    sites[j].pass_entry_vectors = (sites[j].indirect_result_unknown || sites[j].outgoing_frame_bytes) &&
+                                  sites[j].forwards_entry_vectors;
     if (sites[j].indirect_result_offset < 0) ++result_count;
   }
   if (result_count != 0u) {
@@ -2580,17 +2617,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const auto* before = snapshot(producer.call_inst_id);
         for (uint32_t r = 0u; r < 8u; ++r) producer.arg_value_ids[r] = before->gp[r];
         producer.capture_call_outputs = !producer.indirect_result_unknown;
-        // #10016 / 4928805205, test_capture_nonlocal_x8. The
-        // captured BL can write to MOV X8,X1 even without an SP
-        // alias. Bind explicit X8 definitions independently of the
-        // local-result heuristic. An untouched entry X8 or a volatile
-        // call clobber does not itself establish a result argument.
-        if (producer.capture_call_outputs && before->gp[8] < fn.num_insts) {
-          const auto& x8 = fn.insts[before->gp[8]];
-          if (x8.op != OP_CALL_CLOBBER && !(x8.op == OP_PARAM &&
-              x8.reg_class == REG_CLASS_GP && x8.imm == 8u))
-            producer.sret_value_id = before->gp[8];
-        }
+        if (producer.capture_call_outputs) bind_prepared_x8(fn, producer, *before);
         producer.vector_bank_inout = producer.pass_entry_vectors = true;
       }
       return true;
@@ -2653,7 +2680,7 @@ HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaC
       }
       const auto prefix = fn.insts[s.call_inst_id].call_arg_cnt;
       if (!bind_entry_gp || !s.forward_entry_gp_tail || (!s.capture_call_outputs && s.indirect_result_offset >= 0) ||
-          s.unprototyped_stack_args_unknown || prefix >= 8u) continue;
+          (s.unprototyped_stack_args_unknown && !s.outgoing_frame_bytes) || prefix >= 8u) continue;
       for (uint32_t r = 0u; r < 8u; ++r)
         if (s.arg_value_ids[r] >= fn.num_insts) return HEX_ERR_INVALID_ARG;
       const auto st = set_ssa_call_args(arena, fn, s.call_inst_id, s.arg_value_ids, 8u);

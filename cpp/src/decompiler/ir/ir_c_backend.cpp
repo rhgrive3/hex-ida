@@ -626,6 +626,7 @@ struct LoweringCtx {
   uint32_t* neon_helper_mask = nullptr;
   uint32_t entry_sp_id = kNoVal;
   uint64_t frame_size = 0u;
+  bool private_call_frame = false;
   // Callee-saved registers whose entry value is read as data (not only
   // spilled). Indexed by SSA slot; they become `in_x<N>` inputs.
   uint8_t* callee_in_used = nullptr;
@@ -1734,7 +1735,9 @@ struct LoweringCtx {
     // producer uses the same bank and can also prepare a nonlocal X8.
     const bool capture = site && site->capture_call_outputs && !display_abi_gaps;
     const bool bridge = site && (capture || site->vector_bank_inout || (value_uses && value_uses[idx]));
-    if ((result_unknown || capture) && !display_abi_gaps && !stack_unknown && !simd_unknown &&
+    const bool transfer_stack = capture && stack_unknown && private_call_frame &&
+        site->outgoing_frame_bytes == frame_size && frame_size >= 32u && !(frame_size % 16u);
+    if ((result_unknown || capture) && !display_abi_gaps && (!stack_unknown || transfer_stack) && !simd_unknown &&
         (capture || site->indirect_result_offset < 0) && frame_size &&
         (!bridge || site->pass_entry_vectors) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
@@ -1810,6 +1813,7 @@ struct LoweringCtx {
         if (bound) {
           bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n, false, bind_x8, bridge);
           if (bound->call_sig) {
+            if (transfer_stack) bound->outgoing_stack_bytes = site->outgoing_frame_bytes - 16u;
             forward_entry_vectors |= forward;
             if (bridge && call->arg_count < 8u) {
               needs_gp_bank = true;
@@ -5357,11 +5361,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
 
   // A reaching store that an unknown callee may read is not a proven spill.
   bool unresolved_saved_stack = false;
+  bool private_call_frame = false;
   if (input.call_abi && input.call_abi->sites) {
     for (uint32_t c = 0u; c < input.call_abi->count; ++c) {
       if (input.call_abi->sites[c].unprototyped_stack_args_unknown) {
         unresolved_saved_stack = true;
-        break;
+        if (input.call_abi->sites[c].outgoing_frame_bytes && !config.display_abi_gaps)
+          private_call_frame = true;
       }
     }
   }
@@ -5778,7 +5784,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // 7) Compute requires_frame over live instructions, skipping elided spills/restores.
     //    Layout can prohibit scalar promotion even when no stack address
     //    reaches a caller, callee, or unknown memory.
-    bool requires_frame = false;
+    // PR #10016 / 4867976228, test_opaque_stack_window. Copying a
+    // private frame to call SP is reversible. An escaping pointer could
+    // alias one of those bytes and must not refer to a disjoint copy.
+    private_call_frame &= !sp_exposed;
+    bool requires_frame = private_call_frame;
     for (uint32_t i = 0u; i < inst_count && !requires_frame; ++i) {
       const IrInst& ins = input.insts[i];
       if (ins.dead != 0u || ins.op == OP_NOP) continue;
@@ -7402,6 +7412,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.neon_helper_mask = &neon_helper_mask;
   lctx.entry_sp_id = entry_sp_id;
   lctx.frame_size = frame_size;
+  lctx.private_call_frame = private_call_frame;
   uint8_t* callee_in_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
   CType* callee_in_types = hex::arena_alloc_zeroed<CType>(scratch_arena, kSlotV0 + 32u);
   uint8_t* callee_saved_local_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
@@ -7415,6 +7426,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const IrInst& ins = input.insts[i];
     if (ins.dead || ins.op != OP_CALLEE_SAVED || ins.slot >= kSlotV0 + 32u) continue;
     if (callee_saved_spill_only && callee_saved_spill_only[i] != 0u) continue;
+    // PR #10016 / PRRT_kwDOTzQT387DPDPT, cubic_p1_spill_preserved.
+    // A saved X19 at SP+8 is not a ninth incoming C argument. Copying
+    // in_x19 would substitute unrelated caller stack bytes for X19.
+    lctx.private_call_frame = false;
     if (reg_slot_is_vec(ins.slot)) continue;
     const CType raw_ct = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
     if (!raw_ct.is_known()) continue;

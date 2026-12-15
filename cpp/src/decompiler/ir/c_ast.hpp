@@ -212,6 +212,7 @@ struct CExpr {
   CType type{};
   uint64_t source_addr = 0ULL;
   uint32_t source_block = kNoVal;
+  uint32_t outgoing_stack_bytes = 0u;  // Size in bytes, including argument padding.
 
   // Payload fields (POD, zero-initialized, arena-allocated)
   uint64_t int_val = 0ULL;    // CEXPR_CONST_INT (bit pattern), CEXPR_CONST_FLOAT (IEEE-754 bits)
