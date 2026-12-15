@@ -1759,13 +1759,23 @@ struct LoweringCtx {
     // producer uses the same bank and can also prepare a nonlocal X8.
     const bool capture = site && site->capture_call_outputs && !display_abi_gaps;
     const bool bridge = site && (capture || site->vector_bank_inout || (value_uses && value_uses[idx]));
+    // #10016, test_bridge_pointer_result. LDUR X8,[X0,#-8] after
+    // BL (1516) consumes a data pointer. The assembly helper returns
+    // the full X0 as uint64_t, independently of any X8 result buffer.
+    // Never apply that interpretation to a multi-register or FP return.
+    const bool pointer_result = bridge && value_uses && value_uses[idx] && call &&
+        insts[idx].reg_class == REG_CLASS_GP && insts[idx].width == 64u &&
+        (!call_ret_plans || call_ret_plans->get(idx).kind == kRetPlanNone) &&
+        (call->type.kind == CTYPE_PTR ||
+         (call->type.ptr_depth && call->type.kind != CTYPE_UNKNOWN &&
+          call->type.kind != CTYPE_ARRAY && call->type.kind != CTYPE_FUNC_PTR));
     const bool transfer_stack = capture && stack_unknown && private_stack_bytes &&
         site->outgoing_frame_bytes == frame_size && frame_size >= 32u && !(frame_size % 16u);
     if ((result_unknown || capture) && !display_abi_gaps && (!stack_unknown || transfer_stack) && !simd_unknown &&
         (capture || site->indirect_result_offset < 0) && frame_size &&
         (!bridge || site->pass_entry_vectors) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
-        value_uses && (!value_uses[idx] || (call &&
+        value_uses && (!value_uses[idx] || pointer_result || (call &&
             !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
             call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].op == OP_CALL && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->call_sig && !call->flags &&
@@ -1835,7 +1845,8 @@ struct LoweringCtx {
         }
         // A shared output buffer does not preclude an X0 status.
         // The bridge leaves X0 intact while saving the vector results.
-        const CType result = value_uses[idx] ? call->type : CType::void_t();
+        const CType result = pointer_result ? CType::u(64u) :
+                             value_uses[idx] ? call->type : CType::void_t();
         CExpr* bound = call->lhs
             ? builder->make_indirect_call(call->lhs, args, n, result, ins.pc, ins.block)
             : builder->make_call(call->text, args, n, result, ins.pc, ins.block);
@@ -1862,7 +1873,7 @@ struct LoweringCtx {
               seed_gp_inputs |= site->bridge_gp_inputs & ~site->restore_entry_gp;
               bound->restore_entry_gp = site->restore_entry_gp;
             }
-            return bound;
+            return pointer_result ? required_cast(call->type, bound, ins.pc, ins.block) : bound;
           }
         }
       }
