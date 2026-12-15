@@ -275,7 +275,7 @@ export async function analyzeFunction(backend, region, startRow, endRow, symbols
       // (tests/audit-9993-prefetch-lifecycle.test.mjs).
       try {
         const cancel = p?.cancel;
-        if (typeof cancel === 'function') cancel.call(p);
+        if (typeof cancel === 'function') Reflect.apply(cancel, p, []);
       } catch (err) {
         console.warn('[analyze] prefetch cancel failed:', err);
       }

@@ -78,7 +78,7 @@ await check(307,()=>{
     assert.throws(()=>parseWasm(section(limit+1n)),/memory-limits-page-limit/);
   }
   for(const n of [0,2])assert.throws(()=>fx([65,0,65,1,65,1,28,n,...Array(n).fill(I32),26]),/invalid-select-arity/);
-  return '5 input forms with nonzero offsets, SIMD immediate and truncation, four memory64 min/max pairs, select arity';
+  return '5 input forms (2 with nonzero offsets), SIMD immediate and truncation, four memory64 min/max pairs, select arity';
 });
 await check(308,()=>{
   assert.equal(WebAssembly.validate(vector()),true);

@@ -480,7 +480,30 @@ export class TypeStore {
     return Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
   }
 
+  // #9993: imports can append a second Prefs. An editor belongs to the
+  // selected object, never a same-name replacement after a refresh.
+  // Regression: tests/pass3-track-f-ui-platform.test.mjs (list selection)
+  hasRecord(s) {
+    return (!this.notes || this.notes.structs === this.structs) && this.structs.includes(s);
+  }
+
+  renameMember(s, member, name) {
+    if (!this.hasRecord(s) || !this.membersOf(s).includes(member)) return false;
+    s.members = this.membersOf(s);
+    member.name = name;
+    this._saveMemberChange(s, member.offset, member);
+    return true;
+  }
+
+  removeRecord(s) {
+    if (!this.hasRecord(s)) return false;
+    this.structs = this.structs.filter(row => row !== s);
+    this.persist();
+    return true;
+  }
+
   _saveMemberChange(s, offset, member) {
+    if (member) s.members.sort((a, b) => a.offset - b.offset);
     // JSON reopens the two arrays as separate objects. Mirror only the edited
     // offset, preserving unrelated legacy records and their extra properties.
     if (Array.isArray(s.fields) && s.fields !== s.members) {
@@ -506,7 +529,6 @@ export class TypeStore {
     if (!m) { m = { offset, size: 8, type: 'int64', name: offset < 0 ? 'field_neg_' + Math.abs(offset).toString(16) : 'field_' + offset.toString(16) }; members.push(m); }
     Object.assign(m, patch || {});
     if (patch && patch.type && patch.size == null) m.size = sizeOfType(patch.type);
-    members.sort((a, b) => a.offset - b.offset);
     this._saveMemberChange(s, offset, m);
     return m;
   }

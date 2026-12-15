@@ -5363,6 +5363,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/issue-9993-symbol-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/issue-9993-typecheck-runtime-regressions.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

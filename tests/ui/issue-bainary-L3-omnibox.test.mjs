@@ -402,3 +402,21 @@ test('installCommandCenter: Dropdown Top Item, Enter, and Go button agree across
     dom.restore();
   }
 });
+
+test('omnibox saved labels: match displayed ID prefixes as well as compact forms', async () => {
+  const { bookmarkLabel } = await import('../../js/ui/product-base.js');
+  const rows = [{ addr: '0042' }, { addr: 43n, name: 'Citrus' }, { addr: 42 }, { addr: 0x20000000000001n }];
+  const saved = async (query) => {
+    const { items } = await buildOmniboxCandidates({}, query, { bookmarkListOf: () => rows, bookmarkLabel });
+    return items.filter(item => item.kind === 'saved').map(item => [item.addr, item.title]);
+  };
+  const shown = await saved('');
+  assert.deepEqual(shown.map(([id]) => id), [42n, 43n, 0x20000000000001n]);
+  assert.match(shown[0][1], /0x0000002A$/);
+  assert.equal(shown[1][1], 'Citrus');
+  for (const q of ['0x0000002', '0X0000002', '0000002']) {
+    assert.deepEqual(await saved(q), shown.slice(0, 2), q);
+  }
+  assert.deepEqual(await saved('0x2'), shown);
+  assert.deepEqual(await saved('0x0000009'), []);
+});

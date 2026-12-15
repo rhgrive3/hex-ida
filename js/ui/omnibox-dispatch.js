@@ -9,6 +9,7 @@ import {
   scoreSearchMatch,
 } from '../ai/interaction/omnibox.js';
 import { compileGoal } from '../goalc.js';
+import { addrHex } from '../format.js';
 
 export /** @param {any} compiled */
 function isGoalCompilationUseful(compiled) {
@@ -374,6 +375,8 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   // 5. Global search across bookmarks, functions, external symbols, and strings
   const bookmarkHits = [];
   const ql = raw.toLowerCase();
+  // The dropdown displays a zero-padded ID. Keep compact matches as well.
+  const paddedQuery = /^(?:0?x)?0[0-9a-f]*$/.test(ql);
   const bookmarks = deps.bookmarkListOf ? deps.bookmarkListOf(app) : [];
   for (const bm of bookmarks) {
     const bmBig = safeBigInt(bm?.addr);
@@ -381,7 +384,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     const tags = Array.isArray(bm?.tags) ? bm.tags.join(' ') : String(bm?.tag || '');
     const addrStr = '0x' + bmBig.toString(16);
     const hay = [bm?.name, bm?.note, tags, addrStr].filter(Boolean).join(' ').toLowerCase();
-    if (hay.includes(ql)) {
+    if (hay.includes(ql) || (paddedQuery && addrHex(bmBig).toLowerCase().includes(ql))) {
       bookmarkHits.push({
         kind: 'saved',
         badge: '★',

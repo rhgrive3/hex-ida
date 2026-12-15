@@ -1,6 +1,9 @@
 // #9993: compare the frozen audit edits against the active module contracts.
 // node docs/audit/repro-pr-9993-a01.mjs [row] [alternate-primary-file]
-// The alternate path is relative to the caller; dependencies stay in this checkout.
+// Resolve alternate-primary-file from the caller's working directory. An alternate
+// JS module resolves its own relative imports from its location, not this checkout.
+// For row 100, use a trusted local tree with its dependencies, not a lone file:
+// node docs/audit/repro-pr-9993-a01.mjs 100 ../other-tree/js/ai/interaction/omnibox.js
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -17,7 +20,7 @@ const reject = (f, expected) => { assert.throws(f, expected); count++; };
 async function verify(id, primary, fn) {
   if (select !== undefined && select !== String(id)) return;
   const start = count;
-  // #9993: a historical file replaces only this row's subject, not its dependencies.
+  // Explicit file() references stay here; relative imports inside an alternate follow it.
   await fn(alt === undefined ? file(primary) : pathToFileURL(resolve(alt)));
   assert.ok(count > start);
   console.log('A'+id+': PASS',count-start,'checks');

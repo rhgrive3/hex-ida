@@ -272,11 +272,16 @@ test('#9993 142 declaration overrides never replace expression prefixes, substri
 });
 
 test('#9993 142 zero and numeric string display hints, comments and provenance survive incremental edits',()=>{
-  const e=new PostEmitOverlayEngine({lines:['return 0;', "call('0', 0x2A);"]});
+  const renderProvenance={entities:{'L0:literal':{id:0},'L1:literal':{id:42}}};
+  const original=structuredClone(renderProvenance);
+  const e=new PostEmitOverlayEngine({lines:['return 0;', "call('0', 0x2A);"], renderProvenance});
   e.setDisplayHint(0,0,{enumLabel:'ZERO'});
   e.setDisplayHint(1,'0x2A',{numericValue:'42',radix:'dec'});
   e.setComment(1,'valid\nitem');
-  assert.deepEqual(e.getResult().lines,['return ZERO;', "call('0', 42);  // valid item"]);
+  const out=e.getResult();
+  assert.deepEqual(out.lines,['return ZERO;', "call('0', 42);  // valid item"]);
+  assert.deepEqual(out.renderProvenance,original);
+  assert.deepEqual(renderProvenance,original);
 });
 
 test('#9993 142 custom parameters and long qualifiers are not confused with function calls',()=>{

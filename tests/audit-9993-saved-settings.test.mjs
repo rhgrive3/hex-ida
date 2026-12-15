@@ -141,7 +141,10 @@ test('376 repeated user preferences are cloned independently; cycles end at the 
   const shared = { mode: 'compact' };
   const resume = { first: shared, second: shared };
   resume.loop = resume;
-  const { json } = exportSettings({ resume });
+  const { bundle, json } = exportSettings({ resume });
+  assert.notStrictEqual(bundle.resume.first, bundle.resume.second);
+  assert.notStrictEqual(bundle.resume.first, shared);
+  assert.notStrictEqual(bundle.resume.second, shared);
   assert.deepEqual(JSON.parse(json).resume, { first: shared, second: shared, loop: null });
 });
 

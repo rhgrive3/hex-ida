@@ -92,11 +92,13 @@ test('192 cancellation reads each hook once, keeps its receiver and observes lat
     const p = new Promise((_, reject) => { rejectPage = reject; });
     Object.defineProperty(p, 'cancel', { get() {
       lookups.push(i);
-      return function () {
+      const cancel = function () {
         if (this === p) retired.push(i);
         rejectPage(new Error('late cancellation'));
         if (i === 2) throw new Error('cancel failed');
       };
+      if (i === 3) Object.defineProperty(cancel, 'call', { value: null });
+      return cancel;
     } });
     return p;
   });

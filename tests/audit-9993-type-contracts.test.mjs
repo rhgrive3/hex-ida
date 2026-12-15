@@ -7,7 +7,7 @@ import '../docs/audit/repro-pr-9993-b-til-compile.mjs';
 import '../docs/audit/repro-pr-9993-b-til-storage.mjs';
 import '../docs/audit/repro-pr-9993-b-tx-demangle.mjs';
 
-test('#9993 Swift batch 4 parser and ABI replay', async () => {
+test('#9993 Swift batch 4 parser and SDK type IR replay', async () => {
   // Unlike the other replays, this module uses top-level assertions.
   await import('../docs/audit/repro-pr-9993-b-swift4.mjs');
 });

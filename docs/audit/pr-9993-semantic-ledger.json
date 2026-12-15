@@ -2285,7 +2285,8 @@
         "replay": [
           {
             "path": "docs/audit/repro-pr-9993-b-til-compile.mjs",
-            "blob": "c57d8125a8d3ea7d3467cd784ea75bf5a69cb2bb"
+            "blob": "c57d8125a8d3ea7d3467cd784ea75bf5a69cb2bb",
+            "reviewRun": { "blob": "2e9b901c7e6be3e4bed1442e9670e2032570d93c", "head": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 5, "failed": 0 }
           }
         ],
         "command": "node --test docs/audit/repro-pr-9993-b-til-compile.mjs",
@@ -2310,7 +2311,8 @@
         "replay": [
           {
             "path": "docs/audit/repro-pr-9993-b-til-compile.mjs",
-            "blob": "c57d8125a8d3ea7d3467cd784ea75bf5a69cb2bb"
+            "blob": "c57d8125a8d3ea7d3467cd784ea75bf5a69cb2bb",
+            "reviewRun": { "blob": "2e9b901c7e6be3e4bed1442e9670e2032570d93c", "head": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 5, "failed": 0 }
           }
         ],
         "command": "node --test docs/audit/repro-pr-9993-b-til-compile.mjs",
@@ -6473,7 +6475,8 @@
         "mainBlob": "b800a17870d4543bc59f9593d5e037cc02f602d4",
         "testedBlob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
         "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
-        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc"
+        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc",
+        "reviewRun": { "blob": "67cf16de47c6e65770763e10312f02fae497b727", "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 4, "failed": 0, "change": "report wording only" }
       }
     },
     {
@@ -6492,7 +6495,8 @@
         "mainBlob": "b800a17870d4543bc59f9593d5e037cc02f602d4",
         "testedBlob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
         "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
-        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc"
+        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc",
+        "reviewRun": { "blob": "67cf16de47c6e65770763e10312f02fae497b727", "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 4, "failed": 0, "change": "report wording only" }
       }
     },
     {
@@ -6526,7 +6530,8 @@
         "mainBlob": "2db405e370d13f1ac37c761a9b28fb293c69ab43",
         "testedBlob": "71bb1b0ff8dcb654baa011f503a7fc2d3345d7ec",
         "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
-        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc"
+        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc",
+        "reviewRun": { "blob": "67cf16de47c6e65770763e10312f02fae497b727", "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 4, "failed": 0, "change": "report wording only" }
       }
     },
     {
@@ -6587,7 +6592,8 @@
         "mainBlob": "d009fc9c127d584030a88ef03352180d241e849a",
         "testedBlob": "d009fc9c127d584030a88ef03352180d241e849a",
         "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
-        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc"
+        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc",
+        "reviewRun": { "blob": "67cf16de47c6e65770763e10312f02fae497b727", "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 4, "failed": 0, "change": "report wording only" }
       }
     },
     {
@@ -8070,7 +8076,7 @@
       "priorStatus": "review",
       "unresolvedEdits": 2,
       "status": "bounded_execution_retained_round43",
-      "note": "Both outstanding type-width mappings are retained in the PR. All 27 original aliases survived save and reopen, and all 27 width mutations were detected. Added independent coverage for unknown names, explicit widths, rename and reopening. Chromium preserves the last successful save after a rejected write.",
+      "note": "Both outstanding type-width mappings are retained in the PR. All 27 original aliases survived save and reopen, and all 27 width mutations were detected. Added independent coverage for unknown names, explicit widths, rename and reopening. The cited Node test uses a save stub that rejects the first write attempt after a successful edit; the prior serialized text remains intact.",
       "round43Evidence": {
         "head": "6d669f269cceea46c5b8e0e573c5f1fd45b867ca",
         "priorBlob": "95e4c3c7b87863b4f3da8b97949199a3e807048e",

@@ -470,14 +470,21 @@ test('#9993 bridge: switching documents or detaching clears drawer data and filt
   const ctrl = wb.slicePanelController;
   const initial = ctrl.getState();
   const open = () => {
-    wb.openSlicePanel({ va: 4096n, direction: 'forward', steps: [{ expr: 'old item', va: 4096n }] });
+    wb.openSlicePanel({ va: 4096n, direction: 'forward', steps: [
+      { expr: 'old item', va: 4096n, depth: 2 },
+      { expr: 'other item', va: 4097n, depth: 1 },
+      { expr: 'old deeper', va: 4098n, depth: 3 },
+    ] });
     ctrl.setFilter({ search: 'old', maxDepth: 2 });
   };
   try {
     wb.onBinaryReady({ name: 'A' });
     open();
     wb.onBinaryReady({ name: 'A' });
-    assert.equal(ctrl.getState().visibleSteps.length, 1);
+    const same = ctrl.getState();
+    assert.deepEqual(same.filter, { onlyDeobfuscated: false, search: 'old', maxDepth: 2 });
+    assert.equal(same.steps.length, 3);
+    assert.deepEqual(same.visibleSteps.map(step => step.expr), ['old item']);
     wb.onBinaryReady({ name: 'B' });
     assert.deepEqual(ctrl.getState(), initial);
     open();
