@@ -976,6 +976,18 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
   // non-variadic prototype) may exclude a reaching store.
   // Regression: test_ir_ssa_call_abi_native.cpp.
 
+  // Review 4923359858, test_checked_frame_guard. A padded first
+  // aggregate can have its only initialized word at SP+8. Require an
+  // untouched outgoing area spanning the entire 16-byte direct aggregate
+  // window at this call, with the guard as the lowest frame write. Larger
+  // ordinary aggregates use an indirect pointer, and homogeneous aggregates
+  // have no leading padding. Neither can explain a lone high guard write.
+  const bool guard_above_arg_window =
+      scratch.guard_store != kNoVal && sp_rel_no_sub_ovf && scratch.num_sp_stores &&
+      scratch.sp_stores[0].inst_id == scratch.guard_store &&
+      scratch.sp_stores_min_lo - snap_sp_off >= 16 &&
+      (returning_call || call_inst_id == scratch.guard_failure_call);
+
   const bool darwin_cold_noreturn =
       (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
        variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) &&
@@ -1028,11 +1040,10 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       // returning call.
       const bool above_returning_frame_record =
           has_returning_frame_record && off >= returning_frame_record_off;
-      const bool checked_guard = id == scratch.guard_store && off > 0 &&
-          (returning_call || call_inst_id == scratch.guard_failure_call);
+      const bool checked_guard = guard_above_arg_window && id == scratch.guard_store;
       // On the mismatch edge the normal epilogue is bypassed. Only
       // independently verified saves above the guard remain frame data.
-      const bool failure_save = call_inst_id == scratch.guard_failure_call &&
+      const bool failure_save = guard_above_arg_window && call_inst_id == scratch.guard_failure_call &&
           (v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) && off > 0 &&
           scratch.sp_table.has_offset(v.src0) && scratch.sp_table.offset_of(v.src0) >
               scratch.sp_table.offset_of(fn.insts[scratch.guard_store].src0);

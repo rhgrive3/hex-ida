@@ -7226,7 +7226,7 @@ static void test_self_recursive_stack_args_proof() {
 // #10016, corpus 1032. Preserve the stack guard store and comparison,
 // including the failure edge, without passing the guard as a vararg.
 static void test_checked_frame_guard() {
-  for (unsigned control = 0; control < 5u; ++control) {
+  for (unsigned control = 0; control < 6u; ++control) {
     uint32_t words[] = {
         0xd100c3ffu, 0xa9027bfdu, 0x910083fdu,                 // allocate 48, save fp/lr
         0x90000008u, 0xf9404108u, 0xf9400108u, 0xf9000fe8u,  // save **global at sp+24
@@ -7239,12 +7239,19 @@ static void test_checked_frame_guard() {
     if (control == 2u) words[14] = 0x54000080u; // wrong edge
     if (control == 3u) words[7] = enc_str_x_sp(0u, 0u); // real outgoing argument
     if (control == 4u) words[7] = enc_str_x_sp(0u, 24u); // overwritten guard
+    // Review 4923359858: Darwin va_arg of { unsigned long :64, n; }
+    // reads SP+8 with no store at SP. The comparison alone is insufficient.
+    if (control == 5u) {
+      words[0] = 0xd10083ffu; words[1] = 0xa9017bfdu; words[2] = 0x910043fdu;
+      words[6] = enc_str_x_sp(8u, 8u); words[9] = 0xf94007e8u;
+      words[15] = 0xa9417bfdu; words[16] = 0x910083ffu;
+    }
     Built b;
     build_unproto(b, words, 19u, true, Arm64AbiVariant::DARWIN_ARM64);
     CHECK(b.table.count == 2u);
     CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (control != 0u));
-    if (control) continue;
-    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+    if (control && control != 5u) continue;
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown == (control == 5u));
     CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 6u, IR_MEM_CALLEE_SPILL) == 0u);
     hex::Arena out, scratch;
     out.init_fixed(g_site_buf, sizeof(g_site_buf));
@@ -7256,6 +7263,10 @@ static void test_checked_frame_guard() {
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result r{};
+    if (control == 5u) {
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_ERR_UNSUPPORTED);
+      continue;
+    }
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
     CHECK(std::strstr(r.text, "sub_1000A0(") && std::strstr(r.text, "sub_100148("));
     CHECK(std::strstr(r.text, " != ") && !std::strstr(r.text, "unresolved stack"));
