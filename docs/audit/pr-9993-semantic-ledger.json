@@ -77,7 +77,7 @@
     "bounded_execution_retained_round8": 2,
     "contract_reconciled_round64": 4,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 18,
+    "reviewed_unresolved_round2": 17,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -93,6 +93,7 @@
     "bounded_execution_repaired_round55": 1,
     "contract_reconciled_round69": 3,
     "bounded_execution_repaired_round48": 1,
+    "contract_reconciled_round82": 1,
     "bounded_execution_retained_round46": 1,
     "bounded_execution_repaired_round56": 2,
     "contract_reconciled_round30": 2,
@@ -5114,10 +5115,10 @@
       "path": "js/decompiler/flag-semantics.js",
       "blob": "35839b8430d2b1c270148195c6951190809e8ef3",
       "priorStatus": "review",
-      "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "unresolvedEdits": 0,
+      "status": "contract_reconciled_round82",
       "round2Index": 21,
-      "note": "Signed comparison rewrite needs proof.",
+      "note": "The sole B7 delta is retained: for ordinary integer comparison, truncate only operands wider than the requested value width. Same-width and narrower forms are left alone. This is not evidence of general narrower/mixed-width evaluation correctness.",
       "round2Evidence": {
         "sourceSha": "35839b8430d2b1c270148195c6951190809e8ef3",
         "edits": [
@@ -5132,7 +5133,22 @@
       },
       "round3Id": "r21",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round82Evidence": {
+        "parentHead": "f874f035d79f6b33e1c2ee6a4b2df9910ab0bd21",
+        "baseBlob": "45887f8724c10a6a42928d02227ec3d1f2fb3514",
+        "sourceBlob": "b2bb2a99681ba5a3ab99583c80719a1b3fdc6da2",
+        "testedBlob": "35839b8430d2b1c270148195c6951190809e8ef3",
+        "test": "tests/phase8/issue-8898-fp-compare-domain-preservation.test.mjs",
+        "testBlob": "bbc9b03935d7de6a8b4ad42abd1460c4156bd901",
+        "rootTest": "Historical base RED; source and current GREEN. Latest related file 6/6.",
+        "independentScalarCasesPerVersion": 248832,
+        "overWideErrorsBefore": 21936,
+        "overWideErrorsCurrent": 0,
+        "exactSourceCurrentShapesIncludingNarrow": 1632,
+        "unchangedFpShapes": 24,
+        "note": "The inherited issue for some operands narrower than the requested comparison width is outside the one B7 hunk and not counted fixed."
+      }
     },
     {
       "batch": 4,
@@ -12707,5 +12723,14 @@
     "unresolvedBefore": 171,
     "unresolvedAfter": 169,
     "method": "Exact comparison of distinct B7/B8 source hunks, ordinary schema fixtures and independent one-argument public contract check."
+  },
+  "round82": {
+    "parentHead": "f874f035d79f6b33e1c2ee6a4b2df9910ab0bd21",
+    "unresolvedBefore": 169,
+    "unresolvedAfter": 168,
+    "closedRowIndexes": [
+      285
+    ],
+    "method": "Original single AST hunk, benign scalar C/GCC/Clang and JS value comparisons, and registered shape control. Separate INT64_MIN display change receives no ledger credit."
   }
 }

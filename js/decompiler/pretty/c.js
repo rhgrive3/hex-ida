@@ -111,6 +111,8 @@ export function integerText(v, bits = 64, signed = null) {
   const sv = BigInt.asIntN(width, n);
   if (signed === true && sv >= -9n && sv <= 99n) return sv.toString();
   if (width <= 64) {
+    // A bare decimal magnitude of 2^63 does not fit any signed 64-bit C literal.
+    if (signed === true && width === 64 && sv === -0x8000000000000000n) return '(-9223372036854775807LL - 1LL)';
     if (signed === true && sv < 0n) return sv.toString();
     const uv = BigInt.asUintN(width, n);
     if (uv <= 99n) return uv.toString();

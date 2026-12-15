@@ -11,6 +11,19 @@ const v = (name, bits = 32, signed = true) => expr.variable(name, bits, signed);
 const c = (n, bits = 32, signed = true) => expr.constant(BigInt(n), bits, signed);
 const rw = (e) => engine.rewrite(e).root;
 
+// Use a signed constant expression at INT64_MIN, not unary minus applied
+// to a decimal magnitude that a C compiler can treat as unsigned.
+const min64 = -(1n << 63n);
+const min64Text = '(-9223372036854775807LL - 1LL)';
+assert.equal(printExpression(c(min64, 64, true)), min64Text);
+assert.equal(printExpression(c(1n << 63n, 64, true)), min64Text);
+assert.equal(printExpression(c(min64 + 1n, 64, true)), '-9223372036854775807');
+assert.equal(printExpression(c(min64, 64, false)), '0x8000000000000000');
+assert.equal(printExpression(c(min64, 64, null)), '0x8000000000000000');
+assert.equal(printExpression(c(-(1n << 31n), 32, true)), '-2147483648');
+assert.equal(printExpression(expr.compare('gt', v('value', 64, true), c(min64, 64, true), true)),
+  'value > ' + min64Text);
+
 assert.equal(printExpression(rw(expr.binary('add', v('x'), c(0), 32, true))), 'x');
 // Repeated anonymous variables are distinct SSA values. Reuse the node when
 // this fixture intentionally models one value observed twice.
