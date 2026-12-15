@@ -8207,6 +8207,49 @@ static void test_x8_capture_loaded_target() {
   }
 }
 
+// #10016, corpus 2512 and 2620. Both calls can change X8 before
+// the join. The consumer must see the selected call's register, not
+// either input pointer, even when both GP prefixes fill X0..X7.
+static void test_x8_capture_join() {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u), 0xb4000080u,
+        mode == 2u ? 0xd2800068u : enc_mov_x(8u, mode == 5u ? 3u : 2u),
+        mode == 3u ? enc_blr(9u) : enc_bl(48), 0x14000003u,
+        mode == 1u ? 0xd503201fu : mode == 4u ? enc_add_x_sp(8u, 0u) : enc_mov_x(8u, 1u),
+        enc_bl(56), enc_bl(32), enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64),
+        enc_ldr_x_sp(0u, 24u), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode == 1u || mode == 3u || mode == 4u) {
+      // Missing X8 input, unknown indirect target or escaped SP.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "uint64_t hex_gp[9];"));
+    CHECK(std::strstr(r.text, "str x8, [x11, #64]"));
+    const auto* save = std::strstr(r.text, "= (uint64_t)hex_gp[8];");
+    CHECK(save);
+    const auto* other = std::strstr(save + 1u, "= (uint64_t)hex_gp[8];");
+    CHECK(other && !std::strstr(other + 1u, "= (uint64_t)hex_gp[8];"));
+    CHECK(std::strstr(other, "sub_1000A4, (void*)v2, &in_q0_q3"));
+    CHECK(!std::strstr(r.text, "unresolved"));
+    if (mode == 0u) {
+      TilAddrSymbol symbol{kBase + 0xd4u, "hex_gp", 6u};
+      TilSymbolTable til{};
+      til.addr_syms = &symbol;
+      til.addr_sym_count = 1u;
+      CHECK(recompile_x8_calls(words, r, &til) == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "uint64_t hex_gp_1[9];"));
+      CHECK(std::strstr(r.text, "(void (*)(void))hex_gp, (void*)a3,"));
+      CHECK(std::strstr(r.text, "= (uint64_t)hex_gp_1[8];"));
+      symbol = TilAddrSymbol{kBase + 0xd4u, "hex_capture_x8_gp8", 18u};
+      CHECK(recompile_x8_calls(words, r, &til) == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
 // #10016, corpus 1371 and 3344. Only the captured general registers
 // provide both operands of the ADD. In particular, a BL returning X3
 // cannot be modeled as a C call returning a 32-byte struct via X8.
@@ -8834,6 +8877,7 @@ int main() {
   test_x8_capture_predecessor_join();
   test_bridge_pointer_result();
   test_stack_gp_results();
+  test_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();
   test_x8_repeated_target_vectors();

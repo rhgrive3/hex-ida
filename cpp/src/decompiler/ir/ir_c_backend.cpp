@@ -597,6 +597,7 @@ struct LoweringCtx {
   mutable uint8_t bridge_gp_inputs = 0u;
   mutable uint8_t seed_gp_inputs = 0u;
   mutable bool needs_gp_bank = false;
+  CExpr* captured_gp = nullptr;
   static constexpr hex::StringView entry_vectors[2] = {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
@@ -8824,6 +8825,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                self_fn(self_fn, vi.src2, n, self, depth + 1u);
       };
 
+      uint32_t* last_call = nullptr;
       // Build the copy statements for edge p -> s into a new array that starts
       // with `prefix` (prefix_count statements). Returns nullptr on OOM.
       auto build_edge_copies = [&](uint32_t p, uint32_t s, uint32_t stmt_blk, uint64_t pc,
@@ -8861,6 +8863,43 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         for (uint32_t k = 0u; k < prefix_count; ++k) arr[k] = prefix[k];
         uint32_t w = prefix_count;
         auto build_phi_rhs = [&](uint32_t dst_id, uint32_t val_id, const CType& lhs_ty) -> CExpr* {
+          // #10016, test_x8_capture_join. The incoming X8 is the
+          // actual post-BL register on this edge, not the value passed
+          // into the call. Read it only if the last call saved it.
+          const auto& v = input.insts[val_id];
+          if (!config.display_abi_gaps && v.op == OP_CALL_CLOBBER && v.subop == CLOBBER_FULL &&
+              v.imm == 8u && v.reg_class == REG_CLASS_GP && v.width == 64u &&
+              v.src0 < val_id && v.block == p && input.insts[v.src0].block == p &&
+              input.insts[dst_id].width == 64u && input.insts[dst_id].reg_class == REG_CLASS_GP &&
+              p < input.block_count) {
+            const auto* src = find_call_site(input.call_abi, v.src0);
+            if (src && !src->has_proto && src->capture_call_outputs && src->pass_entry_vectors &&
+                !src->outgoing_frame_bytes && !input.insts[v.src0].dead &&
+                src->sret_value_id < inst_count && !input.insts[src->sret_value_id].dead &&
+                (lhs_ty.ptr_depth || lhs_ty.kind == CTYPE_PTR || (lhs_ty.width_bits == 64u &&
+                 (lhs_ty.kind == CTYPE_INT || lhs_ty.kind == CTYPE_UINT)))) {
+              if (!last_call) {
+                last_call = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
+                if (!last_call) { res.arena_oom = true; return nullptr; }
+                for (uint32_t j = 0u; j < inst_count; ++j) {
+                  const auto& op = input.insts[j];
+                  if (!op.dead && op.block < input.block_count && (op.op == OP_CALL || op.op == OP_ICALL))
+                    last_call[op.block] = j + 1u;
+                }
+              }
+              if (last_call[p] == v.src0 + 1u) {
+                // The final bank name is chosen after all local and
+                // external declarations are known.
+                lctx.needs_gp_bank = true;
+                if (!lctx.captured_gp)
+                  lctx.captured_gp = builder.make_var(hex::StringView("hex_gp"), CType::ptr_to(CType::u(64u)), pc, stmt_blk);
+                if (!lctx.captured_gp) { res.arena_oom = true; return nullptr; }
+                auto* lane = builder.make_const_int(8u, CType::u(32u), false, false, pc, stmt_blk);
+                auto* bits = builder.make_index(lctx.captured_gp, lane, CType::u(64u), pc, stmt_blk);
+                return lctx.required_cast(lhs_ty, bits, pc, stmt_blk);
+              }
+            }
+          }
           const bool dst_vec64 = lhs_ty.ptr_depth == 0u && lhs_ty.kind == CTYPE_CUSTOM &&
               lhs_ty.custom_name == hex::StringView("hex_vec64_t", 11u);
           const bool dst_vec128 = lhs_ty.ptr_depth == 0u && lhs_ty.kind == CTYPE_CUSTOM &&
@@ -9656,6 +9695,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       bank = hex::StringView(candidate, length);
     }
     func_ast.arm64_x8_gp_name = builder.clone_str(bank);
+    if (lctx.captured_gp) {
+      func_ast.arm64_capture_x8 = true;
+      lctx.captured_gp->text = func_ast.arm64_x8_gp_name;
+      char helper[] = "hex_capture_x8_gp0";
+      for (uint32_t r = 0u; r <= 8u; ++r) {
+        helper[sizeof(helper) - 2u] = static_cast<char>('0' + r);
+        if (helper_conflict(hex::StringView(helper, sizeof(helper) - 1u))) ++res.unhandled_op_count;
+      }
+    }
     func_ast.arm64_x8_gp_inputs = lctx.seed_gp_inputs;
   }
   if (lctx.private_stack_bytes)

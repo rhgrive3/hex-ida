@@ -1819,7 +1819,7 @@ class CPrinter {
       if (name.empty() || func_declares_name(func, name)) declaration_conflict_ = true;
       emit_c("    uint64_t ");
       emit_sv(name);
-      emit_c("[8];\n");
+      emit_c(func.arm64_capture_x8 ? "[9];\n" : "[8];\n");
       for (uint32_t r = 0u; r < 8u; ++r) {
         if (!(func.arm64_x8_gp_inputs & (1u << r))) continue;
         emit_c("    ");
@@ -2228,6 +2228,14 @@ class CPrinter {
 )entry");
   }
 
+  // #10016, test_x8_capture_join. A translation unit can contain
+  // both eight-word and nine-word banks. Keep the extra store in a
+  // distinct helper so inclusion order cannot change the layout.
+  const char* vector_helper_name(bool stack) const {
+    if (stack) return "hex_call_stack_gp";
+    return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_x8_gp" : "hex_call_x8_gp";
+  }
+
   // #10016 / 4924499392. Clang moves swift_indirect_result from X8
   // to X0 if the function also returns a vector. Keep the void ABI and
   // transfer X8 and Q0..Q7 through the X20 context. Passing X8 as
@@ -2235,7 +2243,7 @@ class CPrinter {
   // Only LP64 AArch64 calls are eligible.
   void emit_x8_vector_bridge(uint32_t gp, bool stack = false) {
     auto name = [&]() {
-      emit_c(stack ? "hex_call_stack_gp" : "hex_call_x8_gp");
+      emit_c(vector_helper_name(stack));
       emit_u64_dec(gp);
     };
     emit_c(stack ? "#ifndef HEX_A64_STACK_CALL\n#define HEX_A64_STACK_CALL\n" :
@@ -2245,9 +2253,12 @@ class CPrinter {
     if (stack) {
       emit_c("#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n");
     } else {
-      emit_c("#endif\n#ifndef HEX_A64_CALL_X8_GP");
+      const char* guard = cur_func_->arm64_capture_x8 ? "HEX_A64_CAPTURE_X8_GP" : "HEX_A64_CALL_X8_GP";
+      emit_c("#endif\n#ifndef ");
+      emit_c(guard);
       emit_u64_dec(gp);
-      emit_c("\n#define HEX_A64_CALL_X8_GP");
+      emit_c("\n#define ");
+      emit_c(guard);
       emit_u64_dec(gp);
       emit_ch('\n');
     }
@@ -2339,6 +2350,7 @@ class CPrinter {
             "stp x4, x5, [x11, #32]\n"
             "stp x6, x7, [x11, #48]\n"
 )bridge");
+    if (!stack && cur_func_->arm64_capture_x8) emit_c("\"str x8, [x11, #64]\\n\"\n");
     emit_c(stack ? "\"1: ldp x9, x10, [x20, #16]\\n\"\n" :
                    "\"1: ldp x9, x10, [sp, #16]\\n\"\n");
     emit_c(R"bridge("stp q0, q1, [x9]\n"
@@ -2401,7 +2413,7 @@ class CPrinter {
       declaration_conflict_ = true;
       return;
     }
-    emit_c(stack ? "hex_call_stack_gp" : "hex_call_x8_gp");
+    emit_c(vector_helper_name(stack));
     emit_u64_dec(stack ? 8u : gp);
     emit_ch('(');
     for (uint32_t j = first; j < first + gp; ++j) {
@@ -2508,6 +2520,10 @@ class CPrinter {
     }
     if (set.worklist_oom) { oom_ = true; return; }
     if (set.incomplete) { declaration_conflict_ = true; return; }
+    if (func.arm64_capture_x8) {
+      if (!set.x8_bridges) { declaration_conflict_ = true; return; }
+      set.reads_gp_results = true;
+    }
     call_decls_ = &set;
     for (uint32_t i = 0u; i < set.count; ++i) {
       if (set.state[i] == CallExternState::Conflict) {
