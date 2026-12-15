@@ -2318,21 +2318,22 @@ class CPrinter {
   // transfer X8 and Q0..Q7 through the X20 context. Passing X8 as
   // ordinary data also permits an alias with X0 without noalias sret.
   // Only LP64 AArch64 calls are eligible.
-  void emit_x8_vector_bridge(uint32_t gp, bool stack = false) {
+  void emit_x8_vector_bridge(const CFuncAst& func, uint32_t gp, bool stack = false) {
     auto name = [&]() {
       emit_c(vector_helper_name(stack));
       emit_u64_dec(gp);
     };
     // #10016, test_stack_x8_capture_join. An eight-word stack
     // helper must coexist with a nine-word helper in either order.
+    // The final #endif after .cfi_endproc closes each stack helper.
     if (!stack) emit_c("#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n");
-    else if (cur_func_->arm64_frame_gp_mask)
+    else if (func.arm64_frame_gp_mask)
       emit_c("#ifndef HEX_A64_FRAME_CALL\n#define HEX_A64_FRAME_CALL\n");
-    else if (cur_func_->arm64_capture_x8)
+    else if (func.arm64_capture_x8)
       emit_c("#ifndef HEX_A64_CAPTURE_STACK_CALL\n#define HEX_A64_CAPTURE_STACK_CALL\n");
     else emit_c("#ifndef HEX_A64_STACK_CALL\n#define HEX_A64_STACK_CALL\n");
     emit_c("typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; ");
-    const bool frame = stack && cur_func_->arm64_frame_gp_mask;
+    const bool frame = stack && func.arm64_frame_gp_mask;
     if (frame) emit_c("unsigned char *area; uint64_t bytes, gp_mask; ");
     else if (stack) emit_c("unsigned char *area; uint64_t bytes, padding; ");
     emit_c("} ");
@@ -2341,7 +2342,7 @@ class CPrinter {
     if (stack) {
       emit_c("#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n");
     } else {
-      const char* guard = cur_func_->arm64_capture_x8 ? "HEX_A64_CAPTURE_X8_GP" : "HEX_A64_CALL_X8_GP";
+      const char* guard = func.arm64_capture_x8 ? "HEX_A64_CAPTURE_X8_GP" : "HEX_A64_CALL_X8_GP";
       emit_c("#endif\n#ifndef ");
       emit_c(guard);
       emit_u64_dec(gp);
@@ -2421,6 +2422,9 @@ class CPrinter {
 )bridge");
       // #10016, test_frame_gp_alias. X12 now points at the original
       // base. Keep all pointer displacements, including interior aliases.
+      // #10016 / 4938269498. One helper serves all functions in the
+      // translation unit. test_frame_gp_alias uses masks 1, 3 and 128,
+      // so test the current caller's mask at runtime for every lane.
       if (frame) {
         for (uint32_t r = 0u; r < 8u; ++r) {
           emit_c("\"tbz x14, #");
@@ -2464,7 +2468,7 @@ class CPrinter {
             "stp x4, x5, [x11, #32]\n"
             "stp x6, x7, [x11, #48]\n"
 )bridge");
-    if (cur_func_->arm64_capture_x8) emit_c("\"str x8, [x11, #64]\\n\"\n");
+    if (func.arm64_capture_x8) emit_c("\"str x8, [x11, #64]\\n\"\n");
     emit_c(stack ? "\"1: ldp x9, x10, [x20, #16]\\n\"\n" :
                    "\"1: ldp x9, x10, [sp, #16]\\n\"\n");
     emit_c(R"bridge("stp q0, q1, [x9]\n"
@@ -2497,7 +2501,11 @@ class CPrinter {
 
   void emit_x8_vector_call(const CExpr* e, uint32_t depth) {
     const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
-    if (!e->args || e->arg_count < first + 2u || e->arg_count > first + 10u ||
+    // #10016 / 4938269480, test_direct_call_extern_decls_and_x0_casts.
+    // A standalone GP8 stack call has no function to select its frame
+    // layout, even though it needs no additional GP arguments.
+    if ((e->outgoing_stack_bytes && !cur_func_) ||
+        !e->args || e->arg_count < first + 2u || e->arg_count > first + 10u ||
         (e->lhs && !e->outgoing_stack_bytes && !first) ||
         e->arg_count != e->call_sig->param_count) {
       declaration_conflict_ = true;
@@ -2749,8 +2757,8 @@ class CPrinter {
       }
     }
     for (uint32_t gp = 0u; gp <= 8u; ++gp)
-      if (set.x8_bridges & (1u << gp)) emit_x8_vector_bridge(gp);
-    if (set.stack_bridges) emit_x8_vector_bridge(8u, true);
+      if (set.x8_bridges & (1u << gp)) emit_x8_vector_bridge(func, gp);
+    if (set.stack_bridges) emit_x8_vector_bridge(func, 8u, true);
   }
 
   bool ensure_capacity_for_text(size_t needed_text_len) {

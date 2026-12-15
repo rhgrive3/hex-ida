@@ -1769,6 +1769,17 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     args[10] = b.make_var("hi", group);
     auto* bridge = b.make_call("mixed_x8", args, 11u, CType::void_t());
     bridge->call_sig = b.make_func_sig(CType::void_t(), types, 11u, false, true, true);
+    // #10016 / 4938269480. With eight GP arguments the standalone
+    // printer used to reach the frame mask without a containing function.
+    // A non-stack expression still needs no frame metadata.
+    const auto plain = print_c_expr(arena, bridge, opts);
+    assert(plain.ok && contains(plain.text, "hex_call_x8_gp8("));
+    bridge->outgoing_stack_bytes = 32u;
+    const auto expr = print_c_expr(arena, bridge, opts);
+    assert(!expr.ok && expr.declaration_conflict && !expr.text);
+    const auto stmt = print_c_stmt(arena, b.make_expr_stmt(bridge), opts);
+    assert(!stmt.ok && stmt.declaration_conflict && !stmt.text);
+    bridge->outgoing_stack_bytes = 0u;
     auto* direct = b.make_call("mixed_x8", args, 1u, CType::u(64u));
     auto* other = b.make_call("mixed_x8", args, 1u, CType::f(64u));
     CStmt* stmts[] = {b.make_expr_stmt(bridge_first ? bridge : direct),
