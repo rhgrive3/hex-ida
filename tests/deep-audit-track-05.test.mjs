@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { OP, VK } from '../js/ir.js';
+import { OP, VK, branchConstraints, rangeOnBranch as publicRangeOnBranch } from '../js/ir.js';
 import { rangeOnBranch } from '../js/ir-base.js';
 import { annotateValueRanges } from '../js/semantics/compat/legacy-value-ranges.js';
 import { expr } from '../js/decompiler/ast/nodes.js';
@@ -54,6 +54,50 @@ test('N5-2: rangeOnBranch rejects non-sub CMP (CMN/TST/FCMP), conditional CMP, a
   const brPlain = { op: OP.CBR, cond: 'eq', args: [{ value: { id: 5, def: plainCmp } }] };
   const res = rangeOnBranch(null, brPlain, true);
   assert.ok(res && res.range.min === 5n && res.range.max === 5n);
+});
+
+test('#9993 B277: a partial-width comparison describes the edge, not the entire input', () => {
+  const wide = Object.freeze({ bits: 64, signed: false });
+  const metadata = { attributes: { machineEffects: { operationMetadata: { widthBits: 32 } } } };
+  const cmp = { op: OP.CMP, sub: 'sub', bits: 64, extra: metadata,
+    args: [{ value: wide, bits: 64 }, { value: { const: 0x100000000n, bits: 64 } }] };
+  const branches = [
+    { op: OP.CBR, cond: 'eq', args: [{ value: { def: cmp } }] },
+    { op: OP.CBR, extra: { kind: 'cbz' }, args: [{ value: wide, bits: 32 }] },
+    { op: OP.CBR, extra: { kind: 'cbnz' }, args: [{ value: wide, bits: 32 }] },
+  ];
+  const ir = Object.freeze({ instructions: branches });
+  const facts = branchConstraints(ir);
+  assert.equal(facts.length, branches.length);
+  for (const { branch, taken, fallthrough } of facts) {
+    const inverted = branch.extra?.kind === 'cbnz';
+    assert.equal(taken.condition, inverted ? '!=' : '==');
+    assert.equal(fallthrough.condition, inverted ? '==' : '!=');
+    for (const edge of [taken, fallthrough]) {
+      assert.equal(edge.value, wide);
+      assert.equal(edge.constant, 0n);
+      assert.equal(edge.range, null);
+      assert.equal(edge.zero, 'unknown');
+      assert.equal(edge.nullability, 'unknown');
+      assert.deepEqual(edge, rangeOnBranch(ir, branch, edge === taken));
+    }
+  }
+  assert.equal(branchConstraints(ir), facts);
+});
+
+test('#9993 B277: whole-width comparisons still expose useful zero and interval facts', () => {
+  for (const bits of [32, 64]) {
+    const x = { bits, signed: false };
+    const bz = { op: OP.CBR, extra: { kind: 'cbz' }, args: [{ value: x, bits }] };
+    const yes = publicRangeOnBranch(null, bz);
+    const no = publicRangeOnBranch(null, bz, false);
+    assert.deepEqual(yes.range, { min: 0n, max: 0n });
+    assert.equal(yes.nullability, 'null');
+    assert.equal(no.nullability, 'non-null');
+    const cmp = { op: OP.CMP, sub: 'sub', bits, args: [{ value: x }, { value: { bits, const: 100n } }] };
+    const below = { op: OP.CBR, cond: 'hi', args: [{ value: { def: cmp } }] };
+    assert.deepEqual(publicRangeOnBranch(null, below, false).range, { min: 0n, max: 100n });
+  }
 });
 
 // N5-3: legacy-value-ranges argumentRange rejects shifted/extended variable operands

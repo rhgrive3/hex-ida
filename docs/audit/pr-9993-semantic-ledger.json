@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 166,
+    "unresolved": 165,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -103,6 +103,7 @@
     "bounded_execution_retained_round44": 2,
     "bounded_execution_repaired_round52": 1,
     "bounded_execution_retained_round51": 1,
+    "contract_reconciled_round73": 1,
     "bounded_execution_retained_round5": 4,
     "bounded_execution_retained_round36": 1,
     "bounded_execution_retained_round37": 3,
@@ -6470,10 +6471,23 @@
     {
       "batch": 5,
       "path": "js/ir-public-base.js",
-      "blob": "1ba028709d9d26ecf4614b48e3f5866bb3cbe1af",
+      "blob": "a28f0dbb4ac989901b03724489ddb8a2cf7fcc45",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round73",
+      "note": "B5 single hunk restored: a low-word comparison cannot prove an interval or null result for a wider integer. Public result keeps the condition, signedness, normalized constant and both edges but marks whole-value facts unknown, matching ir-base. Numeric metadata replay (8/16/32/64, signed/unsigned, direct and projected widths): 1232/1328 partial mismatches on PR/main to zero; 1312/1312 whole-width results unchanged. Preserve newer WeakMap cache without writing to frozen IR. Five targeted tests, semantic-nullability and #791/#797/#800/#825 pass. Separate knownFailing audit-decompile-entry-ir-fixes line 129 reports zero projected branches both before and after, not caused or addressed by this change.",
+      "round73Evidence": {
+        "batch": 5,
+        "path": "js/ir-public-base.js",
+        "head": "9528bb82e402df083d48ec089ae24f8561b7785e",
+        "priorBlob": "715447c6250261836ec289b6dbf3bf12631809d1",
+        "sourceBlob": "98ac4cd18ef82ec06613abd6341f744d8e49d197",
+        "previousPrBlob": "1ba028709d9d26ecf4614b48e3f5866bb3cbe1af",
+        "mainBlob": "1ba028709d9d26ecf4614b48e3f5866bb3cbe1af",
+        "testedBlob": "a28f0dbb4ac989901b03724489ddb8a2cf7fcc45",
+        "replay": "tests/deep-audit-track-05.test.mjs",
+        "replayBlob": "c187e44265b1abb329e6344110253b6472cc62a1"
+      }
     },
     {
       "batch": 4,
@@ -12276,5 +12290,14 @@
     "remaining": 185,
     "provisional": 0,
     "execution": "Program, queue and transport integration: 57/57, registry 5041/5041. Independent declaration matrix on exact current parser. Formal CI separate."
+  },
+  "round73": {
+    "head": "9528bb82e402df083d48ec089ae24f8561b7785e",
+    "previousLedger": "db771f2baeca53c6a738afb9f373a269c8999206",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 184,
+    "provisional": 0,
+    "execution": "Local deep audit suite 21/21 and independent 2640 synthetic integer comparison outcomes. Related pre-existing full pipeline case is not counted as fixed."
   }
 }
