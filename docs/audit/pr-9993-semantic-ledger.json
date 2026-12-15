@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 202,
+    "unresolved": 200,
     "static_intent_retained": 20,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
@@ -65,7 +65,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 32,
+    "reviewed_unresolved_round2": 31,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -121,7 +121,8 @@
     "bounded_execution_retained_round42": 1,
     "bounded_execution_repaired_round30": 1,
     "bounded_execution_retained_round16": 1,
-    "contract_reconciled_round61": 2
+    "contract_reconciled_round61": 2,
+    "contract_reconciled_round62": 3
   },
   "batches": {
     "4": {
@@ -139,10 +140,10 @@
       "selected": 35,
       "static": 15,
       "fixed": 3,
-      "retained": 24,
+      "retained": 25,
       "provisional": 0,
       "reviewedOpen": 7,
-      "notSelectedOpen": 15
+      "notSelectedOpen": 14
     },
     "6": {
       "total": 42,
@@ -159,9 +160,9 @@
       "selected": 33,
       "static": 7,
       "fixed": 13,
-      "retained": 20,
+      "retained": 21,
       "provisional": 0,
-      "reviewedOpen": 14,
+      "reviewedOpen": 13,
       "notSelectedOpen": 32
     },
     "8": {
@@ -169,10 +170,10 @@
       "selected": 62,
       "static": 22,
       "fixed": 23,
-      "retained": 50,
+      "retained": 51,
       "provisional": 0,
       "reviewedOpen": 15,
-      "notSelectedOpen": 64
+      "notSelectedOpen": 63
     },
     "9": {
       "total": 63,
@@ -790,7 +791,18 @@
       "blob": "b53de4cb0f469f36f0876b4997b4e5cd6976bf39",
       "priorStatus": "review",
       "unresolvedEdits": 14,
-      "status": "unresolved"
+      "status": "contract_reconciled_round62",
+      "round62Evidence": {
+        "scope": "A52: ordinary typed signed/unsigned and floating comparisons, zero tests, and carry predicates in C display.",
+        "baseBlob": "10149c64b9322541bd30462b38d47759083bfea8",
+        "originalBlob": "4878293268e361229e65da6ea21b6de94365070e",
+        "mainBlob": "5bbbf8c349ad2388de5784664ffe73bebf50cc15",
+        "testedBlob": "1f80f4bf90fba57177a3b70af8fac01e30c9ce65",
+        "printerBlob": "ec2eb8bcbbbc29feb39dd371e0a7bfc9e46ff61e",
+        "replay": "docs/audit/repro-pr-9993-a52.py",
+        "replayBlob": "372e479e85b10c71008a478f81f96559705adb21",
+        "matrix": "Direct AST checks preserve all 252 normal typed comparisons (legacy before 116, legacy after 212). Frozen main and current comparison output are identical. GCC/Clang C99/C11/C17 syntax succeeds; 14 directly mutated expressions are rejected by the comparison oracle. Independently 5,770 integer boundary cases, 24 floating cases and 22 mutation controls pass. No upstream compare selection or generated C execution is claimed."
+      }
     },
     {
       "batch": 7,
@@ -822,7 +834,17 @@
       "blob": "b737d9b11b53ee5c1b402f5b1a2d9decef5728bb",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round62",
+      "round62Evidence": {
+        "scope": "A56: strip qualifier suffixes from names across C whitespace and display typed nonzero field offsets as pointers, distinguishing record bases and values.",
+        "baseBlob": "91e7c2701b0d1d653b636ccb5e0e20b05ea7b8bb",
+        "originalBlob": "afb4df4b3bae9ee371b65257760e429ad1901edc",
+        "mainBlob": "3897223d4220a1157d8b9354418524ddfce9fe4e",
+        "testedBlob": "96a22a704f3640e6ab86a9f348f1ed28e9a271c4",
+        "replay": "docs/audit/repro-pr-9993-a56.cpp",
+        "replayBlob": "e0617d0f6e6eb122ad4c70681efd203ba37edadc",
+        "matrix": "1,152 ordinary type records pass. 1,096 match the original changed behavior exactly: 1,008 qualifier cases, 24 ordinary names and 64 typed field pointers. 56 named base, explicit record value or unspecified-width cases instead preserve the later main display contract: keep the named base or value distinct, and use a pointer of unknown base type for an unresolved field. All matching pointer depths and const flags are preserved. No product change in this row."
+      }
     },
     {
       "batch": 9,
@@ -5086,7 +5108,7 @@
       "blob": "41e67ec4a9f1df02ebde7a71656c74091d4f24b9",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round62",
       "round2Index": 33,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -5103,7 +5125,20 @@
       },
       "round3Id": "r33",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round62Evidence": {
+        "scope": "B248: preserve the existing integer assignment conversion when simplifying ordinary, statically typed display expressions, including literal signs and explicit return casts.",
+        "baseBlob": "881153e0c57ba36be74de51c3868419fca79ec61",
+        "originalBlob": "2c6f7f9e609f0d5452ae0cffa574e76c0bd3af95",
+        "testedBaseBlob": "36bb109b415aadb5c38fbbcb8a6c18daf20cf4a8",
+        "testedBlob": "b14f44ececde44a33a60c4604324d73f2b6278b0",
+        "websBlob": "58bfd836beb11d02ffd3850daef7396753958f0a",
+        "replay": "tests/decompiler/ida-style.test.mjs",
+        "replayBlob": "66b6aad298c48cea636252bab928bc4126698a7b",
+        "pairedReplay": "tests/decompiler/ida-webs.test.mjs",
+        "pairedReplayBlob": "bf50e0a10e39aaf714db160077e95f89a0e67dcc",
+        "matrix": "Independent ordinary display suite: 9,157 distinct inputs, 1,893 incorrect values at prior head versus zero after applying both passes; GCC and Clang compile-time checks only. Tests include narrowed compound expressions, direct and two-step aliases, signed literal spellings, explicit wider return casts, and duplicate/distinct note controls. Default expr/structure/style/webs suites pass 219, two existing skips. Explicit JS has the same two unrelated existing failures and two skips. No claim of preserved signedness for all later arithmetic under the original permitted widening rule, or inference for unknown types."
+      }
     },
     {
       "batch": 5,
@@ -11632,5 +11667,14 @@
     "remaining": 234,
     "provisional": 0,
     "execution": "A60 and A77 reconcile the original ordinary integer-expression and structured-display contracts. Partial A79 exit-display and A131 member-alignment repairs do not close those rows."
+  },
+  "round62": {
+    "head": "5c094cafe0fee7c67cdd726d76725f8849f68dfc",
+    "previousLedger": "347b402e811b866362d00c591c2c95e2e57397a0",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 231,
+    "provisional": 0,
+    "execution": "A52 retains ordinary typed comparison display; A56 retains qualifier and typed field-pointer display; B248 verifies and restores known integer assignment conversions at both stages of ordinary JS display."
   }
 }

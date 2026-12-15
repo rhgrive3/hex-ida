@@ -205,7 +205,7 @@ function isU32Rhs(rhs) {
   return false;
 }
 
-function isUseWrappedByCast(code, at, len, castBeforeRe) {
+function isUseWrappedByCast(code, at, len, castBeforeRe, maxWidth = null) {
   let start = at;
   let end = at + len;
   while (start > 0 && end < code.length) {
@@ -218,7 +218,14 @@ function isUseWrappedByCast(code, at, len, castBeforeRe) {
       end = re + 1;
     } else break;
   }
-  if (!castBeforeRe.test(code.slice(0, start))) return false;
+  const before = code.slice(0, start);
+  if (maxWidth == null) {
+    if (!castBeforeRe.test(before)) return false;
+  } else {
+    const cast = castBeforeRe.exec(before);
+    const width = cast && INT_WIDTH.get(canonType(cast[0].trim().slice(1, -1)));
+    if (!width || width > maxWidth) return false;
+  }
   const after = code.slice(end).trimStart();
   if (/^(?:\.|->|\[|\(|\+\+|--)/.test(after)) return false;
   return true;
@@ -1275,13 +1282,13 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
       if (u.at >= 0) webUses[getWebId(u.defId)].push({ n, u });
     }
   }
-  const allUsesMatchCast = (wid, castRe) => {
+  const allUsesMatchCast = (wid, castRe, maxWidth) => {
     const uses = webUses[wid];
     if (!uses.length) return false;
     for (let i = 0; i < uses.length; i++) {
       const { n, u } = uses[i];
       if (removedNode[n.id]) continue;
-      if (!isUseWrappedByCast(n.r.code, u.at, u.name.length, castRe)) return false;
+      if (!isUseWrappedByCast(n.r.code, u.at, u.name.length, castRe, maxWidth)) return false;
     }
     return true;
   };
@@ -1704,9 +1711,12 @@ function run(recs, candidates, bodyIndent, nameTaken, isDeclRec) {
     if (wEntry[wid] || wDefCount[wid] !== 1) continue;
     const tDst = declType.get(n.defs[0]) ?? '';
     if (tDst.includes('*')) continue;
-    const usesOk = n.copyU32
+    // A wider use still observes the assignment's truncation. For example,
+    // uint8_t v = a1; return (uint16_t)v; cannot become (uint16_t)a1.
+    const width = INT_WIDTH.get(declCanon.get(n.defs[0])) ?? 64;
+    const usesOk = n.copyU32 && width >= 32
       ? allUsesLow32Only(wid)
-      : allUsesMatchCast(wid, EXPLICIT_INT_CAST_BEFORE_RE);
+      : allUsesMatchCast(wid, EXPLICIT_INT_CAST_BEFORE_RE, width < 64 ? width : null);
     if (!usesOk) continue;
     externAlias.set(find(d), ext);
     removedNode[n.id] = 1;

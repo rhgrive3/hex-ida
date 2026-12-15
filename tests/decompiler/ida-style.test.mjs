@@ -160,6 +160,93 @@ test('B248 display keeps an integer local or parameter before a wider return', (
   assert.match(render('uint8_t', 'uint32_t', '(uint8_t)a1'), /return \(unsigned __int8\)a1;/);
 });
 
+test('B248 display keeps the cast and only merges compatible quoted notes', () => {
+  const render = (note) => idaStyleText([
+    'int f(int name)', '{', '    short temp;', '    temp = label("東京"); // 東　側',
+    '    return temp;' + note, '}',
+  ].join('\n'), { _engine: 'js', ptrArrayPass: false }).code;
+  const single = render('');
+  assert.match(single, /return \(short\)label\("東京"\); \/\/ 東　側/);
+  assert.equal(single.match(/東　側/g)?.length, 1);
+  assert.equal(render(' // 東　側'), single);
+  const distinct = render(' // 入口');
+  assert.match(distinct, /temp = label\("東京"\); \/\/ 東　側\s+return temp; \/\/ 入口/);
+  assert.equal(distinct.match(/東　側/g)?.length, 1);
+});
+
+test('B248 display keeps the conversion of an expression before a wider return', () => {
+  const render = (rhs, type = 'uint8_t', ret = 'int64_t', param = false) => {
+    const text = [
+      ret + ' row(uint32_t a1' + (param ? ', ' + type + ' v1' : '') + ')', '{',
+      ...(param ? [] : ['    ' + type + ' v1;']),
+      '    v1 = ' + rhs + ';', '    return v1;', '}',
+    ].join('\n');
+    const options = { _engine: 'js', ptrArrayPass: false };
+    const shown = idaStyleText(text, options).code;
+    const rows = text.split('\n').map((line, i) => ({
+      text: line.trim(), indent: line.startsWith('    ') ? 1 : 0, row: i, _origIdx: i,
+    }));
+    const fromLines = idaStyleLines(rows, options).lines.map(line => line.text).join(' ');
+    assert.equal(fromLines.replace(/\s+/g, ' '), shown.replace(/\s+/g, ' '));
+    return shown;
+  };
+  // At a1 = 255, returning the sum directly would show 256 instead of 0.
+  for (const rhs of ['a1 + 1', '(uint8_t)(a1) + (1)', '(uint8_t)(a1 + 1)']) {
+    assert.match(render(rhs), /return \(unsigned __int8\)\(a1 \+ 1\);/);
+  }
+  assert.match(render('a1 + 0'), /return \(unsigned __int8\)a1;/);
+  assert.match(render('(a1)-2'), /return \(unsigned __int8\)\(a1 - 2\);/);
+  assert.match(render('a1 ? 257 : 3'), /return \(unsigned __int8\)\(a1 \? 257 : 3\);/);
+  assert.match(render('a1 + 1', 'int16_t', 'int64_t', true), /return \(__int16\)\(a1 \+ 1\);/);
+  for (const ret of ['long long', 'unsigned long long']) {
+    assert.match(render('(a1)-200', 'uint8_t', ret), /return \(unsigned __int8\)\(a1 - 200\);/);
+  }
+  assert.match(render('a1 | 256', 'int32_t'), /return \(int\)\(a1 \| 256\);/);
+  assert.match(render('a1 + 1', 'unsigned char'), /return \(unsigned char\)\(a1 \+ 1\);/);
+  assert.match(render('a1 + 1', 'short'), /return \(short\)\(a1 \+ 1\);/);
+  assert.match(render('a1 + 1', '_BYTE'), /return \(_BYTE\)\(a1 \+ 1\);/);
+  const call = render('helper(a1)');
+  assert.match(call, /return \(unsigned __int8\)helper\(a1\);/);
+  assert.equal(call.match(/\bhelper\b/g)?.length, 1);
+  // Keep the simpler spelling when the value already fits or the return
+  // itself applies the conversion. Do not infer a width from a made-up name.
+  assert.match(render('a1 != 0'), /return a1 != 0;/);
+  assert.match(render('a1 + 1', 'uint8_t', 'uint8_t'), /return a1 \+ 1;/);
+  assert.match(render('a1 + 1', 'uint8_t', 'Title32'), /return a1 \+ 1;/);
+  const noted = 'int64_t row(uint32_t a1)\n{\n    uint8_t v1;\n    v1 = a1 + 1; // 幅\n    return v1; // 値\n}';
+  assert.match(idaStyleText(noted, { _engine: 'js', ptrArrayPass: false }).code,
+    /unsigned __int8 v1 = a1 \+ 1; \/\/ 幅\s+return v1; \/\/ 値/);
+});
+
+test('B248 display rechecks a signed expression after inlining a named copy', () => {
+  const text = [
+    'uint64_t row(uint32_t a1, uint32_t a2)', '{',
+    '    int8_t v1;', '    uint16_t v2;',
+    '    v1 = (int8_t)((a1 + a2) & 255);', '    v2 = v1;',
+    '    return v2;', '}',
+  ].join('\n');
+  // 127 + 1 becomes -128 and then 65408, not a direct cast to uint64_t.
+  assert.match(idaStyleText(text, { _engine: 'js', ptrArrayPass: false }).code,
+    /return \(unsigned __int16\)\(\(__int8\)\(\(a1 \+ a2\) & 255\)\);/);
+});
+
+test('B248 display keeps assignment after unsigned negation', () => {
+  const render = (rhs, type = 'uint8_t', use = 'return v1;') => {
+    const text = [
+      'int64_t row(uint32_t a1)', '{', '    ' + type + ' v1;',
+      '    v1 = ' + rhs + ';', '    ' + use, '}',
+    ].join('\n');
+    return idaStyleText(text, { _engine: 'js', ptrArrayPass: false }).code;
+  };
+  for (const rhs of ['-1U', '-1UL', '-1lu', '-1LLU', '-0x80000000']) {
+    assert.match(render(rhs), /unsigned __int8 v1 = -\w+;\s+return v1;/);
+    assert.match(render(rhs, 'uint8_t', 'return v1 + 1;'), /unsigned __int8 v1 = -\w+;\s+return v1 \+ 1;/);
+  }
+  assert.match(render('-0x80000000', 'int32_t'), /int v1 = -0x80000000;\s+return v1;/);
+  assert.match(render('-0x7f', 'int8_t'), /return -0x7f;/);
+  assert.match(render('-0U'), /return -0;/);
+});
+
 test('IDA style folds return copies, literal casts and sign-bit tests', () => {
   const out = body(`int classify(uint64 a1)
 {

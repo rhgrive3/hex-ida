@@ -4806,12 +4806,14 @@ function idaStyleCore(lines, options) {
     if (cm && (!src || src.w > 64 || cm[1] === 'char')) return false;
     if (cm) rhs = rhs.slice(cm[0].length);
     if (rhs.startsWith('(') && rhs.endsWith(')')) rhs = rhs.slice(1, -1).trim();
-    const m = /^(-?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)([uU]?)[lL]{0,2}$/.exec(rhs);
-    // Unsigned negation and large negated non-decimal constants depend on
-    // the literal's own type. Do not guess using the destination's width.
-    if (!m || (m[1] && m[3])) return false;
+    const m = /^(-?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)([uU]?[lL]{0,2}|[lL]{1,2}[uU])$/.exec(rhs);
+    if (!m) return false;
     const n = BigInt(/^0[0-7]/.test(m[2]) ? '0o' + m[2] : m[2]);
-    if (m[1] && m[2].startsWith('0') && n > 0x7fffffffn) return false;
+    // Negation can happen in an unsigned type before assignment. Keep the
+    // conversion rather than assuming the literal has the destination width.
+    if (m[1] && (/[uU]/.test(m[3]) || (m[2].startsWith('0') && n > 0x7fffffffn))) {
+      return n !== 0n && (!src || src.w !== dst.w || src.s !== dst.s);
+    }
     const value = m[1] ? -n : n;
     const rhsValue = src ? castInteger(src, value) : value;
     return castInteger(dst, rhsValue) !== rhsValue;
@@ -5034,6 +5036,7 @@ function idaStyleCore(lines, options) {
             preservesNarrowing = true;
           }
         } else if (/^-?(?:0x[0-9A-Fa-f]+|\d+)$/.test(rhsTrim)) {
+          if (rhsTrim.startsWith('-0x') && losesLiteralConversion(vType, rhsTrim)) continue;
           const litVal = rhsTrim.startsWith('-') ? -BigInt(rhsTrim.slice(1)) : BigInt(rhsTrim);
           const minV = vInfo.s ? -(1n << BigInt(vInfo.w - 1)) : 0n;
           const maxV = vInfo.s ? (1n << BigInt(vInfo.w - 1)) - 1n : (1n << BigInt(vInfo.w)) - 1n;
@@ -6258,9 +6261,15 @@ function idaStyleCore(lines, options) {
         }
         return null;
       };
-      // Collapsing `v = x; return v;` can erase v's conversion. Check the
-      // original spellings as well: display aliases can hide uncertain types.
-      const needsIntegerReturnAssignment = (r, a) => {
+      // Collapsing a local into a wider return must not discard the
+      // assignment conversion. For a named copy keep the declaration;
+      // for an expression render the conversion once around the whole RHS.
+      const integerReturnConversion = (r, a, type) => {
+        const fixed = t => /^(?:u?int(?:8|16|32|64)(?:_t)?|(?:unsigned )?(?:int|short|long long|__int(?:8|16|32|64))|(?:un)?signed char|_(?:BYTE|WORD|DWORD|QWORD))$/.test(t);
+        const dst = intInfo(type), ret = intInfo(postSig?.ret);
+        if (!dst || dst.w >= 64 || !ret || ret.w <= dst.w || !fixed(sig.ret)) return null;
+        const src = parseAssign(mask(lineText(r.src)).code);
+        if (!src || (rename.get(src.lhs) ?? src.lhs) !== a.lhs || !fixed(types.get(src.lhs))) return null;
         const name = s => {
           // Match one name, possibly grouped and preceded by one integer cast.
           const text = s.replace(/\s+/g, ' ').replace(/ ?([()]) ?/g, '$1');
@@ -6268,22 +6277,26 @@ function idaStyleCore(lines, options) {
           if (!m || m[1].length + (m[3] || '').length !== m[5].length) return null;
           return { cast: m[2], id: m[4] };
         };
-        const rhs = name(a.rhs);
-        if (!rhs) return false;
-        const src = parseAssign(mask(lineText(r.src)).code);
-        const original = src && (rename.get(src.lhs) ?? src.lhs) === a.lhs && name(src.rhs);
-        if (!original || (rename.get(original.id) ?? original.id) !== rhs.id) return false;
-        const fixed = t => /^(?:u?int(?:8|16|32|64)(?:_t)?|(?:unsigned )?(?:int|__int(?:8|16|32|64)))$/.test(t);
-        if (!fixed(types.get(original.id)) || !fixed(types.get(src.lhs)) || !fixed(sig.ret) ||
-            (original.cast && !fixed(original.cast))) return false;
-        const from = intInfo(postTypes.get(rhs.id));
-        const cast = rhs.cast ? intInfo(rhs.cast) : from;
-        const dst = intInfo(postTypes.get(a.lhs));
-        const ret = intInfo(postSig?.ret);
-        if (!from || !cast || !dst || !ret || ret.w <= dst.w) return false;
         const fits = (x, y) => x.w === y.w ? x.s === y.s : x.w < y.w && (!x.s || y.s);
-        // Widening with the same values adds no range at the next assignment.
-        return !fits(fits(from, cast) ? from : cast, dst);
+        const original = name(src.rhs);
+        if (original) {
+          if (!fixed(types.get(original.id)) || (original.cast && !fixed(original.cast))) return null;
+          const rhs = name(a.rhs);
+          if (rhs && (rename.get(original.id) ?? original.id) === rhs.id) {
+            const from = intInfo(postTypes.get(rhs.id));
+            const cast = rhs.cast ? intInfo(rhs.cast) : from;
+            // Widening with the same values adds no range at the next assignment.
+            return from && cast && !fits(fits(from, cast) ? from : cast, dst) ? 'keep' : null;
+          }
+          // The copy was replaced by an expression. Recheck that value below.
+        }
+        // Single literals have their own check. (a1)-2 is a subtraction, not a cast.
+        const lit = /^\(*\s*(?:\(\s*([A-Za-z_][\w ]*)\s*\)\s*\(*\s*)?-?\d\w*\s*\)*$/.exec(src.rhs);
+        if (lit && !types.has(lit[1]?.trim())) return null;
+        if (/^(?:!\w+|!?\w+\s*(?:==|!=|<=|>=|<|>|&&|\|\|)\s*!?\w+)$/.test(a.rhs)) return null;
+        const rhsType = inferPostExprType(a.rhs);
+        const from = intInfo(rhsType);
+        return !rhsType || (from && !fits(from, dst)) ? 'cast' : null;
       };
       const postSubTypeSafe = (v, rhs) => {
         const vt = postTypes.get(v);
@@ -6553,9 +6566,12 @@ function idaStyleCore(lines, options) {
           if (a && !hasDistinctLiteralNotes(r, cur[i + 1]) && cur[i + 1].code === `return ${a.lhs};` && (postDecls.has(a.lhs) || postSig?.params.has(a.lhs)) && splitTop(a.rhs, ',').length === 1) {
             const type = postTypes.get(a.lhs);
             if (losesLiteralConversion(type, a.rhs) && !sameType(type, postSig?.ret)) continue;
-            if (needsIntegerReturnAssignment(r, a)) continue;
+            const conversion = integerReturnConversion(r, a, type);
+            // Quoted values already use hasDistinctLiteralNotes and carryLiteralNote.
+            // Only defer when folding would discard a note without a literal.
+            if (conversion === 'keep' || (conversion && r.cmt && !r.lits.length)) continue;
             carryLiteralNote(cur[i + 1], r);
-            cur[i + 1].code = `return ${a.rhs};`;
+            cur[i + 1].code = conversion === 'cast' ? `return (${type})${paren(a.rhs)};` : `return ${a.rhs};`;
             if (r.lits.length) cur[i + 1].lits = [...cur[i + 1].lits, ...r.lits];
             r.removed = true;
             touched = true;
