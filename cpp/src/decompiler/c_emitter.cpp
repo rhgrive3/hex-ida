@@ -1095,9 +1095,10 @@ struct EmitterCtx {
             out.put_str(cast_str);
             emit_expr(inst.src1, 14u);
           } else {
-            emit_expr(inst.src0, 8u);
+            const uint8_t prec = cmp_precedence(subop);
+            emit_expr(inst.src0, prec);
             out.put_str(cmp_symbol(inst.flags));
-            emit_expr(inst.src1, 9u);
+            emit_expr(inst.src1, static_cast<uint8_t>(prec + 1u));
           }
         } else if (inst.op == CEMIT_IR_SELECT) {
           emit_expr(inst.src0, 3u);

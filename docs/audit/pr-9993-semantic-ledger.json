@@ -17,8 +17,9 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 220,
+    "unresolved": 219,
     "static_intent_retained": 20,
+    "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
     "bounded_execution_retained_round49": 1,
     "bounded_execution_retained_round48": 1,
@@ -57,7 +58,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 35,
+    "reviewed_unresolved_round2": 34,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -144,11 +145,11 @@
       "total": 86,
       "selected": 33,
       "static": 7,
-      "fixed": 9,
+      "fixed": 10,
       "retained": 17,
       "provisional": 0,
       "reviewedOpen": 15,
-      "notSelectedOpen": 38
+      "notSelectedOpen": 37
     },
     "8": {
       "total": 174,
@@ -164,10 +165,10 @@
       "total": 63,
       "selected": 25,
       "static": 6,
-      "fixed": 6,
+      "fixed": 7,
       "retained": 20,
       "provisional": 0,
-      "reviewedOpen": 7,
+      "reviewedOpen": 6,
       "notSelectedOpen": 24
     }
   },
@@ -454,7 +455,17 @@
       "blob": "140e28c3d874acacaa97818282fe14544b700910",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round53",
+      "round53Evidence": {
+        "scope": "A29: preserve parentheses in normal nested comparison expressions",
+        "baseBlob": "2396a77240f62b0165ed5f5b5847ac597ebacd11",
+        "originalBlob": "eee51804acb07faca3d67bc22601a7c8133f2b7d",
+        "mainBlob": "788f23f1884065df5c64491fdcbb9f6ba6a8be78",
+        "testedBlob": "40096e4f7550d6e53ed313614ad0e64b88d79628",
+        "replay": "cpp/tests/test_c_emitter_native.cpp",
+        "replayBlob": "f65df24cceedcaa46c223818883b7d29c51ab32e",
+        "matrix": "1,040/1,200 current to 1,200/1,200 candidate, equal to original after the source edit. Clang AST checks; preserves existing inline 400 and mixed-width 800 controls. Three focused native tests passed; no generated code executed."
+      }
     },
     {
       "batch": 8,
@@ -5270,7 +5281,7 @@
       "blob": "6f907831b1d182fd2f3ac539ea013db556741a44",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round53",
       "round2Index": 141,
       "note": "Integer width selection differs; needs mixed-width semantics proof.",
       "round2Evidence": {
@@ -5294,7 +5305,17 @@
       },
       "round3Id": "r141",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round53Evidence": {
+        "scope": "B262: integer comparison rendering with explicit operand widths",
+        "baseBlob": "7f8d03a77dbf07d12f25a6bcea3c5ba9b26c3c03",
+        "originalBlob": "d6f6b281369f332a452efd4af201ede0d9647a85",
+        "mainBlob": "7f8d03a77dbf07d12f25a6bcea3c5ba9b26c3c03",
+        "testedBlob": "395e62b42fe66e51ad13d98214f846d8eb789619",
+        "replay": "tests/issue-861-862-c-printer-signedness.mjs",
+        "replayBlob": "97662e1b9f897f225321dca3dfffa76387a21b56",
+        "matrix": "6,368/6,368 match original with GCC and Clang static assertions, and 480 operand reversal inconsistencies removed. Explicit truncation, equal widths and pre-existing float/unknown-signedness controls remain unchanged. The selected expression-display part passes independently."
+      }
     },
     {
       "batch": 7,
@@ -11328,5 +11349,14 @@
     "remaining": 255,
     "provisional": 0,
     "execution": "A30 comparison and label formatting; B272 explicit rendered cast labels with ordinary declarations and comments; C391 synthetic UI tab queuing, closing and response indicators. Other rows unchanged."
+  },
+  "round53": {
+    "head": "c8ba695ba9a4fec9979e3667b037c265f1c70290",
+    "previousLedger": "7e58d8fcf9fa25ad88067b4abc7ad302dca011dd",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 253,
+    "provisional": 0,
+    "execution": "A29 native nested comparison parentheses and B262 consistent integer comparison display widths. Preserve explicit truncations and unrelated output."
   }
 }

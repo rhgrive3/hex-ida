@@ -191,6 +191,45 @@ static void test_typed_compare_before_label(void) {
   assert(contains(txt, "uint8 v2;\nL_bb1:\n    v2 = a1 < a2;"));
 }
 
+static void test_nested_compare_parentheses(void) {
+  // Use the outer comparison twice to exercise the temporary initializer,
+  // then only once to compare the expression printed directly in return.
+  const uint32_t nil = HEX_IR_NO_VAL;
+  CEmitInst insts[] = {
+    make_inst(HEX_IR_PARAM, 0, 8, 0, nil, nil, nil, 0, 0),
+    make_inst(HEX_IR_PARAM, 0, 8, 1, nil, nil, nil, 1, 0),
+    make_inst(HEX_IR_PARAM, 0, 8, 2, nil, nil, nil, 2, 0),
+    make_inst(HEX_IR_CMP, HEX_IR_CMP_EQ, 8, 3, 0, 1, nil, 0, 0),
+    make_inst(HEX_IR_CMP, HEX_IR_CMP_ULT, 8, 4, 3, 2, nil, 0, 0),
+    make_inst(HEX_IR_BINOP, HEX_IR_BIN_ADD, 8, 5, 4, 4, nil, 0, 0),
+    make_inst(HEX_IR_RET, 0, 8, nil, 5, nil, nil, 0, 0),
+  };
+  uint32_t off[] = {0, 7};
+  const uint32_t soff[] = {0, 0};
+  CEmitFunctionView v{};
+  v.func_name = "nested";
+  v.func_name_len = 6;
+  v.num_params = 3;
+  v.ret_width = 8;
+  v.num_blocks = 1;
+  v.block_inst_off = off;
+  v.insts = insts;
+  v.num_insts = 7;
+  v.succ_off = soff;
+  assert(hex_decomp_emit_c(&v, 32768) == HEX_OK);
+  assert(contains(hex_decomp_get_text_ptr(), "v4 = (a1 == a2) < a3;"));
+
+  insts[3] = make_inst(HEX_IR_CMP, HEX_IR_CMP_ULT, 8, 3, 1, 2, nil, 0, 0);
+  insts[4] = make_inst(HEX_IR_CMP, HEX_IR_CMP_ULT, 8, 4, 0, 3, nil, 0, 0);
+  assert(hex_decomp_emit_c(&v, 32768) == HEX_OK);
+  assert(contains(hex_decomp_get_text_ptr(), "v4 = a1 < (a2 < a3);"));
+
+  insts[5] = make_inst(HEX_IR_RET, 0, 8, nil, 4, nil, nil, 0, 0);
+  off[1] = v.num_insts = 6;
+  assert(hex_decomp_emit_c(&v, 32768) == HEX_OK);
+  assert(contains(hex_decomp_get_text_ptr(), "return a1 < (a2 < a3);"));
+}
+
 static void test_while_header_with_executable_stmts(void) {
   // bb0 (loop header): v2 = sub_0x9000(a1); cond = (v2 != 0); condbr cond -> bb1 (body), bb2 (exit)
   // bb1 (body): store *(uint64*)(a1) = v2; branch -> bb0
@@ -414,10 +453,11 @@ int main(void) {
   test_js_parity_add_and_hex();
   test_subopcodes_and_flag_masking();
   test_typed_compare_before_label();
+  test_nested_compare_parentheses();
   test_while_header_with_executable_stmts();
   test_transition_linemap_origin_block();
   test_if_else_diamond_and_nested_loops();
   test_defensive_guards();
-  printf("test_c_emitter_native: ALL 7 TEST SUITES PASS\n");
+  printf("test_c_emitter_native: ALL 8 TEST SUITES PASS\n");
   return 0;
 }
