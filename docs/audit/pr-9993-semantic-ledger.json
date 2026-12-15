@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 160,
+    "unresolved": 156,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -134,7 +134,8 @@
     "bounded_execution_retained_round14": 1,
     "bounded_execution_retained_round42": 1,
     "bounded_execution_repaired_round30": 1,
-    "bounded_execution_retained_round16": 1
+    "bounded_execution_retained_round16": 1,
+    "contract_reconciled_round75": 4
   },
   "batches": {
     "4": {
@@ -3209,6 +3210,11 @@
         "testedBlob": "92bc56a36d9b2b05887caa27d8974b854ee67ece",
         "replay": "tests/audit-9993-batch-report.test.mjs",
         "replayBlob": "d345873f7a6e9d90b438f04797f376154429766d"
+      },
+      "round75ReplayRefresh": {
+        "path": "tests/audit-9993-batch-report.test.mjs",
+        "blob": "740bd7556f6fd408483226af65984f377ef24c42",
+        "note": "Fixture now initializes from a valid real-ABI module for the same trap/recovery cases. Original historical replay provenance unchanged."
       }
     },
     {
@@ -3228,6 +3234,11 @@
         "testedBlob": "92bc56a36d9b2b05887caa27d8974b854ee67ece",
         "replay": "tests/audit-9993-batch-report.test.mjs",
         "replayBlob": "d345873f7a6e9d90b438f04797f376154429766d"
+      },
+      "round75ReplayRefresh": {
+        "path": "tests/audit-9993-batch-report.test.mjs",
+        "blob": "740bd7556f6fd408483226af65984f377ef24c42",
+        "note": "Fixture now initializes from a valid real-ABI module for the same trap/recovery cases. Original historical replay provenance unchanged."
       }
     },
     {
@@ -3247,6 +3258,11 @@
         "testedBlob": "92bc56a36d9b2b05887caa27d8974b854ee67ece",
         "replay": "tests/audit-9993-batch-report.test.mjs",
         "replayBlob": "d345873f7a6e9d90b438f04797f376154429766d"
+      },
+      "round75ReplayRefresh": {
+        "path": "tests/audit-9993-batch-report.test.mjs",
+        "blob": "740bd7556f6fd408483226af65984f377ef24c42",
+        "note": "Fixture now initializes from a valid real-ABI module for the same trap/recovery cases. Original historical replay provenance unchanged."
       }
     },
     {
@@ -11096,34 +11112,82 @@
     {
       "batch": 4,
       "path": "scripts/build-wasm.mjs",
-      "blob": "5c5a7cd3e0cb4f4c1e0bd2ee7a06f58060a2ee3b",
+      "blob": "8461e4d9e54f23cddc095cb71d08b5f03f79f596",
       "priorStatus": "review",
       "unresolvedEdits": 19,
-      "status": "unresolved"
+      "status": "contract_reconciled_round75",
+      "note": "Initialize only after correct ABI and ordinary required exports are available. Ordinary wrong ABI, non-zero initialization and failed load leave the engine unpublished and retryable; preserve legacy successful void init.",
+      "round75Evidence": {
+        "head": "d1b314b6695eee05075ea1907cc626b54852f01e",
+        "baseBlob": "53f8c9e9e7445c67f1913e4f054ad39965a6b6d0",
+        "sourceBlob": "a7a3457beb9daf5452564e1677fdc80baeb808b8",
+        "previousPrBlob": "5c5a7cd3e0cb4f4c1e0bd2ee7a06f58060a2ee3b",
+        "testedBlob": "8461e4d9e54f23cddc095cb71d08b5f03f79f596",
+        "replay": "tests/audit-9993-loader.test.mjs",
+        "replayBlob": "e928a7c37cfccf68e1a14e7325b896c211db2ed4",
+        "ephemeralWrapper": "574b23e4cac661d5d04f338517d0c1020aec4231",
+        "unmodifiedWasm": "3761be81f3c653c975ad30ab5877786005788643"
+      }
     },
     {
       "batch": 5,
       "path": "scripts/build-wasm.mjs",
-      "blob": "5c5a7cd3e0cb4f4c1e0bd2ee7a06f58060a2ee3b",
+      "blob": "8461e4d9e54f23cddc095cb71d08b5f03f79f596",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round75",
+      "note": "Async requests share one flight and preserve fallback to embedded or explicitly provided WASM for a missing resource. After reset, prior attempts cannot replace a later initialization.",
+      "round75Evidence": {
+        "head": "d1b314b6695eee05075ea1907cc626b54852f01e",
+        "baseBlob": "e203846730155c2b6bdd22e5107d3f203ac8dca5",
+        "sourceBlob": "f0eb99508cfc3c7db9dc8ed0d994a586f0bae66c",
+        "previousPrBlob": "5c5a7cd3e0cb4f4c1e0bd2ee7a06f58060a2ee3b",
+        "testedBlob": "8461e4d9e54f23cddc095cb71d08b5f03f79f596",
+        "replay": "tests/audit-9993-loader.test.mjs",
+        "replayBlob": "e928a7c37cfccf68e1a14e7325b896c211db2ed4",
+        "ephemeralWrapper": "574b23e4cac661d5d04f338517d0c1020aec4231",
+        "unmodifiedWasm": "3761be81f3c653c975ad30ab5877786005788643"
+      }
     },
     {
       "batch": 7,
       "path": "scripts/build-wasm.mjs",
-      "blob": "5c5a7cd3e0cb4f4c1e0bd2ee7a06f58060a2ee3b",
+      "blob": "8461e4d9e54f23cddc095cb71d08b5f03f79f596",
       "priorStatus": "review",
       "unresolvedEdits": 11,
-      "status": "unresolved"
+      "status": "contract_reconciled_round75",
+      "note": "Publish module/source/runtime state together only on success. Failure and reset clear ownership correctly, preserving successful synchronous initialization against delayed publication.",
+      "round75Evidence": {
+        "head": "d1b314b6695eee05075ea1907cc626b54852f01e",
+        "baseBlob": "e203846730155c2b6bdd22e5107d3f203ac8dca5",
+        "sourceBlob": "5de2b3bfe234ec518e912a9b3324b9a5141fa880",
+        "previousPrBlob": "5c5a7cd3e0cb4f4c1e0bd2ee7a06f58060a2ee3b",
+        "testedBlob": "8461e4d9e54f23cddc095cb71d08b5f03f79f596",
+        "replay": "tests/audit-9993-loader.test.mjs",
+        "replayBlob": "e928a7c37cfccf68e1a14e7325b896c211db2ed4",
+        "ephemeralWrapper": "574b23e4cac661d5d04f338517d0c1020aec4231",
+        "unmodifiedWasm": "3761be81f3c653c975ad30ab5877786005788643"
+      }
     },
     {
       "batch": 8,
       "path": "scripts/build-wasm.mjs",
-      "blob": "5c5a7cd3e0cb4f4c1e0bd2ee7a06f58060a2ee3b",
+      "blob": "8461e4d9e54f23cddc095cb71d08b5f03f79f596",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round75",
+      "note": "Unify embedded fallback with the regular loader and preserve the legitimate sync winner after late asynchronous compilation. Independent test matrix covers success, failure, reset and retry.",
+      "round75Evidence": {
+        "head": "d1b314b6695eee05075ea1907cc626b54852f01e",
+        "baseBlob": "e203846730155c2b6bdd22e5107d3f203ac8dca5",
+        "sourceBlob": "8e68edf0a442150583bc4ccad7209544f7d04411",
+        "previousPrBlob": "5c5a7cd3e0cb4f4c1e0bd2ee7a06f58060a2ee3b",
+        "testedBlob": "8461e4d9e54f23cddc095cb71d08b5f03f79f596",
+        "replay": "tests/audit-9993-loader.test.mjs",
+        "replayBlob": "e928a7c37cfccf68e1a14e7325b896c211db2ed4",
+        "ephemeralWrapper": "574b23e4cac661d5d04f338517d0c1020aec4231",
+        "unmodifiedWasm": "3761be81f3c653c975ad30ab5877786005788643"
+      }
     },
     {
       "batch": 8,
@@ -12369,5 +12433,14 @@
     "remaining": 179,
     "provisional": 0,
     "execution": "Track 7 checks 30/30, earlier registered dirty-cone replay 2/2, independent oracles: 23040 directional and capped traversal outcomes, 34580 global interval and shift pairs. Local only."
+  },
+  "round75": {
+    "head": "d1b314b6695eee05075ea1907cc626b54852f01e",
+    "previousLedger": "adaff7f93eb4dca0d12a305ff2604303374043d1",
+    "resolvedUnresolved": 4,
+    "resolvedProvisional": 0,
+    "remaining": 175,
+    "provisional": 0,
+    "execution": "Independent 25/25 local tests on both checked-in and temporary rebuilt wrapper, test registry 5042/5042; historical loader matrix 13/13 and fresh toolchain keeps the binary payload identical. Only source template and tests published per generated-output policy. Three unrelated already known-failing pr-full assertions were not disabled or counted as fixed."
   }
 }

@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { verifyFieldAccessBatch } from '../js/analysis/wasm-suite.js';
 import { verifyFieldAccessesBatch } from '../js/pinpoint/verify-adapter.js';
-import { getHexEngineExports, getHexEngineStatus, resetHexEngineForTest } from '../js/core/hex-engine-wasm.js';
+import { HEX_ENGINE_WASM_BASE64, getHexEngineExports, getHexEngineStatus, resetHexEngineForTest } from '../js/core/hex-engine-wasm.js';
 
 const empty = n => Array.from({ length: n }, () => ({}));
 const oversized = () => ({ bytes: new Uint8Array(1280 * 1024) });
@@ -73,10 +73,10 @@ test('187 a runtime trap retires the cached engine; allocation refusal does not'
     if (saved) Object.defineProperty(globalThis, '__HEX_ENGINE_WASM_MODULE__', saved);
     else delete globalThis.__HEX_ENGINE_WASM_MODULE__;
   });
-  // An empty module is sufficient to observe cache ownership. No executable payload.
+  // Exercise real cache ownership with the versioned module, not an empty ABI.
   resetHexEngineForTest();
-  globalThis.__HEX_ENGINE_WASM_MODULE__ = new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0));
-  assert.ok(getHexEngineExports({ _engine: 'wasm' }));
+  globalThis.__HEX_ENGINE_WASM_MODULE__ = new WebAssembly.Module(Buffer.from(HEX_ENGINE_WASM_BASE64, 'base64'));
+  assert.equal(getHexEngineExports({ _engine: 'wasm' }).hex_engine_version(), 0x00010000);
   fixture('oom').run([{}]);
   assert.equal(getHexEngineStatus().ready, true);
   fixture(new WebAssembly.RuntimeError('trap')).run([{}]);
