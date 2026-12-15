@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 169,
+    "unresolved": 166,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -53,6 +53,7 @@
     "bounded_execution_retained_round45": 3,
     "contract_reconciled_round71": 3,
     "contract_reconciled_round70": 2,
+    "contract_reconciled_round72": 4,
     "contract_reconciled_round67": 2,
     "bounded_execution_repaired_round37": 4,
     "bounded_execution_retained_round35": 10,
@@ -74,7 +75,7 @@
     "bounded_execution_retained_round8": 2,
     "contract_reconciled_round64": 4,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 20,
+    "reviewed_unresolved_round2": 19,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -2150,10 +2151,20 @@
     {
       "batch": 8,
       "path": "js/analysis/types/core/c11-header-parser.js",
-      "blob": "9cc3f7f8cd042f1114dfd617eaea6ff05ba9cd1c",
+      "blob": "b983647153a7afd695fd90b54448cebed729927f",
       "priorStatus": "review",
       "unresolvedEdits": 23,
-      "status": "unresolved"
+      "status": "contract_reconciled_round72",
+      "note": "Across ordinary aliases, arrays, function-pointer declarations, bitfields and ABI width variants, array-element pointer depth is retained while callback return stars do not count as external pointer depth. Array/callback/ordinary declarator matrix 1512/1512 and typedef variants 208/208. Original separate qualifier flattening limitation is not reinterpreted.",
+      "round72Evidence": {
+        "head": "5545ccef6317b0d0718314e9de08ebca7fe5272d",
+        "baseBlob": "1a5afbbefeb1dd76e25730725002f7d9f4f99ddc",
+        "sourceBlob": "f0311b7403a6fbce728cb3b6e78e299fe2468874",
+        "previousPrBlob": "77f48fced657e3d12ca31be5cea3f708aa5d7709",
+        "testedBlob": "b983647153a7afd695fd90b54448cebed729927f",
+        "replay": "tests/issue-9993-c11-header-attribute-enum.test.mjs",
+        "replayBlob": "52589e738f4b776efc73cc9ef6ad2b494e423117"
+      }
     },
     {
       "batch": 9,
@@ -7671,12 +7682,12 @@
     {
       "batch": 4,
       "path": "js/program.js",
-      "blob": "cf9f99e26b0cb0e52e3dba7676cd928ba001de23",
+      "blob": "7ca74db3916d7705d4916f68b4b3d9f58cb05bd0",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round72",
       "round2Index": 71,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Stable tuple merge ordering retained for supplied records, including a 270-entry typed subarray. Query normalization and clipped coverage verified against the public program-index consumer.",
       "round2Evidence": {
         "sourceSha": "cf9f99e26b0cb0e52e3dba7676cd928ba001de23",
         "edits": [
@@ -7691,26 +7702,55 @@
       },
       "round3Id": "r71",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round72Evidence": {
+        "head": "5545ccef6317b0d0718314e9de08ebca7fe5272d",
+        "baseBlob": "5e7bf6bded7f0f79ab3927319c49b9c9a6eb2fe8",
+        "sourceBlob": "da8ec9bef5c24ac0d460a4f8344bb22a30832589",
+        "previousPrBlob": "cf9f99e26b0cb0e52e3dba7676cd928ba001de23",
+        "testedBlob": "7ca74db3916d7705d4916f68b4b3d9f58cb05bd0",
+        "replay": "tests/audit-9993-program.test.mjs",
+        "replayBlob": "d0870798747564746b04f369be2d871073f8b82b"
+      }
     },
     {
       "batch": 5,
       "path": "js/program.js",
-      "blob": "cf9f99e26b0cb0e52e3dba7676cd928ba001de23",
+      "blob": "7ca74db3916d7705d4916f68b4b3d9f58cb05bd0",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved",
+      "status": "contract_reconciled_round72",
       "round3Id": "n60",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Index-count ownership, stable prefix and coverage boundaries maintained under ordinary known and partial records. A source range filters only when meaningful.",
+      "round72Evidence": {
+        "head": "5545ccef6317b0d0718314e9de08ebca7fe5272d",
+        "baseBlob": "276c93f712b70a9a32d720017a5a6c32d9104d3a",
+        "sourceBlob": "c727fc3afb09fd29f80150277aae02b15ee53057",
+        "previousPrBlob": "cf9f99e26b0cb0e52e3dba7676cd928ba001de23",
+        "testedBlob": "7ca74db3916d7705d4916f68b4b3d9f58cb05bd0",
+        "replay": "tests/audit-9993-program.test.mjs",
+        "replayBlob": "d0870798747564746b04f369be2d871073f8b82b"
+      }
     },
     {
       "batch": 8,
       "path": "js/program.js",
-      "blob": "cf9f99e26b0cb0e52e3dba7676cd928ba001de23",
+      "blob": "7ca74db3916d7705d4916f68b4b3d9f58cb05bd0",
       "priorStatus": "review",
       "unresolvedEdits": 11,
-      "status": "unresolved"
+      "status": "contract_reconciled_round72",
+      "note": "Normalize source-range query values, respect a positional limit with omitted end, and honor known ownership gaps rather than spilling into a later symbol. Live continuation controls preserve partial reason and explicit ranges.",
+      "round72Evidence": {
+        "head": "5545ccef6317b0d0718314e9de08ebca7fe5272d",
+        "baseBlob": "4cf6d4b7ab642dd0593bb6bd4fcd06daffb71f5f",
+        "sourceBlob": "280a266e5ed56a2f59eb1b9dc331ff218ebd33de",
+        "previousPrBlob": "cf9f99e26b0cb0e52e3dba7676cd928ba001de23",
+        "testedBlob": "7ca74db3916d7705d4916f68b4b3d9f58cb05bd0",
+        "replay": "tests/audit-9993-program.test.mjs",
+        "replayBlob": "d0870798747564746b04f369be2d871073f8b82b"
+      }
     },
     {
       "batch": 8,
@@ -12227,5 +12267,14 @@
     "remaining": 189,
     "provisional": 0,
     "execution": "Local source-overlay tests 63/63, Objective-C display 10/10, C11 emitter 211/211 in preceding candidate. Synthetic inputs and compiler checks only; no formal CI claim."
+  },
+  "round72": {
+    "head": "5545ccef6317b0d0718314e9de08ebca7fe5272d",
+    "previousLedger": "7418bb15d10119bfe720bc522b56847f1d4d4e8d",
+    "resolvedUnresolved": 4,
+    "resolvedProvisional": 0,
+    "remaining": 185,
+    "provisional": 0,
+    "execution": "Program, queue and transport integration: 57/57, registry 5041/5041. Independent declaration matrix on exact current parser. Formal CI separate."
   }
 }

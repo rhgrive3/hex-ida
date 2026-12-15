@@ -1149,8 +1149,8 @@ export class ProgramIndex {
     if (isEndOpts) {
       endAddr = toBigIntAddr(opts.end ?? opts.fnEnd);
       rawLimit = opts.limit ?? 200;
-    } else if (typeof endOrOptions === 'bigint') {
-      endAddr = endOrOptions;
+    } else if (endOrOptions == null || typeof endOrOptions === 'bigint') {
+      endAddr = endOrOptions ?? null;
       rawLimit = isLimitOpts ? (opts.limit ?? 200) : limitOrOptions;
     } else if (typeof endOrOptions === 'number') {
       rawLimit = endOrOptions;
@@ -1220,16 +1220,25 @@ export class ProgramIndex {
       });
     };
 
+    // An open-ended query for a known owner ends at the first unowned gap.
+    // Keep raw ranges available to callers without an ownership index.
+    const knownStart = endAddr == null && this.symbols?.functionCount > 0
+      && this.functionStartOf(startAddr) === startAddr;
+    let unownedGap = false;
+    const outsideRange = (site) => {
+      if (endAddr != null) return site >= endAddr;
+      const owner = this.functionStartOf(site);
+      if (owner != null) return owner !== startAddr;
+      if (knownStart) unownedGap = true;
+      return knownStart;
+    };
+
     // 1. Direct / tail / inline indirect-resolved calls
     if (wantsDirect || wantsTail || wantsIndirectResolved) {
       let i = lowerBoundDirect(this.callFrom, startAddr);
       for (; i < this.callFrom.length; i++) {
         const fromSite = this.callFrom[i];
-        if (endAddr != null && fromSite >= endAddr) break;
-        if (endAddr == null) {
-          const owner = this.functionStartOf(fromSite);
-          if (owner != null && owner !== startAddr) break;
-        }
+        if (outsideRange(fromSite)) break;
         if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
         const to = this.callTo[i];
         const kind = this._directEdgeKindAt(i);
@@ -1331,11 +1340,7 @@ export class ProgramIndex {
       let i = lowerBoundDirect(this.refFrom, startAddr);
       for (; i < this.refFrom.length; i++) {
         const site = this.refFrom[i];
-        if (endAddr != null && site >= endAddr) break;
-        if (endAddr == null) {
-          const owner = this.functionStartOf(site);
-          if (owner != null && owner !== startAddr) break;
-        }
+        if (outsideRange(site)) break;
         if (!spendBudget(budget, 1)) { budgetExhausted = true; break; }
         if (this.refKind[i] !== 0) continue;
         const to = this.refTo[i];
@@ -1355,7 +1360,8 @@ export class ProgramIndex {
       queryLimited = true;
       out = sorted.slice(0, limit);
     }
-    return completeness(out, sourceCapped, sourceLabel, queryLimited, this.queryIncompleteReason, budgetExhausted);
+    const reason = this.queryIncompleteReason || (unownedGap ? 'function-end-unproven' : null);
+    return completeness(out, sourceCapped, sourceLabel, queryLimited, reason, budgetExhausted);
   }
 
   /**
@@ -1477,9 +1483,14 @@ export class ProgramIndex {
   }
   refsFrom(start, end, limit = 400) {
     limit = queryLimit(limit, 400);
-    const out = []; let i = lowerBoundDirect(this.refFrom, start), queryLimited = false;
+    const startAddr = toBigIntAddr(start);
+    const endAddr = end == null ? null : toBigIntAddr(end);
+    if (startAddr == null || (end != null && endAddr == null)) {
+      return completeness([], this.refsCapped, 'refs', false, this.queryIncompleteReason || 'invalid-reference-range');
+    }
+    const out = []; let i = lowerBoundDirect(this.refFrom, startAddr), queryLimited = false;
     for (; i < this.refFrom.length; i++) {
-      const from = this.refFrom[i]; if (end != null && from >= end) break;
+      const from = this.refFrom[i]; if (endAddr != null && from >= endAddr) break;
       if (out.length >= limit) { queryLimited = true; break; }
       out.push({ site: from, target: this.refTo[i], kind: this.refKind[i] });
     }
