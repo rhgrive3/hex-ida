@@ -1677,8 +1677,17 @@ bool reads_indirect_result(const SsaFunction& fn, CallAbiScratch& scratch,
   int64_t limit = 0;
   auto bound_by = [&](uint32_t id) {
     if (id >= fn.num_insts || !sp.has_offset(fn.insts[id].src0)) return;
-    const int64_t off = sp.offset_of(fn.insts[id].src0);
-    if (off >= base && off < limit) limit = off;
+    const IrInst& save = fn.insts[id];
+    const int64_t off = sp.offset_of(save.src0);
+    if (off < base || off >= limit) return;
+    // #10016, test_x8_spill_paths: a shrink-wrapped save at SP+16
+    // in a sibling branch cannot exclude a result field at SP+24.
+    if ((save.call_arg_flags & IR_MEM_PRE_ESCAPE_SAVE) &&
+        !(site.call_arg_flags & IR_CALL_BEFORE_DYNAMIC_ESCAPE)) return;
+    if (save.block == site.block ? id >= call :
+        (!fn.cfg.dom_tin || !fn.cfg.dom_tout || !fn.dominates(save.block, site.block))) return;
+    if (memory_store_may_reach_indexed(fn, site.mem_token, id, off, off + save.mem_bytes,
+                                       false, 0LL, scratch)) limit = off;
   };
   bound_by(scratch.guard_store);
   for (uint32_t k = 0u; k < scratch.num_frame_record_stores; ++k)
@@ -1687,7 +1696,8 @@ bool reads_indirect_result(const SsaFunction& fn, CallAbiScratch& scratch,
     const IrInst& v = fn.insts[i];
     if (v.dead || v.op != OP_MEM_LOAD || !sp.has_offset(v.src0) || !v.mem_bytes) continue;
     const int64_t off = sp.offset_of(v.src0);
-    if (off < base || off >= 0 || off + v.mem_bytes > limit) continue;
+    if ((v.mem_flags & IR_MEM_CALLEE_SPILL) || off < base || off >= 0 || off + v.mem_bytes > limit)
+      continue;
     if (memory_store_may_reach_indexed(fn, v.mem_token, call, off, off + v.mem_bytes,
                                        false, 0LL, scratch)) return true;
   }

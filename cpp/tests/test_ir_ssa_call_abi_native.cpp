@@ -7401,7 +7401,32 @@ static void test_x8_result_memory_paths() {
   }
 }
 
+// #10016: a spill at SP+16 in the other arm cannot bound the 32-byte
+// result. Conversely the actual epilogue restores are not result reads.
+static void test_x8_spill_paths() {
+  const uint32_t branch[] = {
+      enc_sub_sp(64), 0xa9037bfdu, 0x9100c3fdu, 0xb40000e0u, // cbz x0, word 10
+      enc_str_x_sp(19u, 16u), enc_movz(19u, 1u), enc_ldr_x_sp(19u, 16u),
+      0xa9437bfdu, enc_add_sp(64), enc_ret(),
+      enc_add_x_sp(8u, 0u), enc_bl(32), enc_ldr_x_sp(0u, 24u),
+      0xa9437bfdu, enc_add_sp(64), enc_ret(),
+  };
+  const uint32_t restore[] = {
+      enc_sub_sp(64), 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+      enc_add_x_sp(8u, 8u), enc_bl(32),
+      0xa9437bfdu, 0xa9424ff4u, enc_add_sp(64), enc_ret(),
+  };
+  Built b;
+  build_unproto(b, restore, 10u, true, Arm64AbiVariant::DARWIN_ARM64);
+  CHECK(b.table.count == 1u);
+  CHECK(!b.table.sites[0].indirect_result_unknown);
+  build_unproto(b, branch, 16u, true, Arm64AbiVariant::DARWIN_ARM64);
+  CHECK(b.table.count == 1u);
+  CHECK(b.table.sites[0].indirect_result_unknown);
+}
+
 int main() {
+  test_x8_spill_paths();
   test_x8_result_memory_paths();
   test_guarded_object_fields();
   test_guard_with_later_local_store();
