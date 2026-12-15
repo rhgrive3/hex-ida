@@ -826,8 +826,18 @@ static void test_display_post_call_scalar() {
   const uint32_t flags[] = {enc_bl(16), 0xf100011fu, 0x9a9f0000u, enc_ret()}; // cmp x8,#0
   const auto x = decompile_words(flags, 4u, "gp_cmp");
   CHECK(x.validate.ok && x.validate.unresolved_post_call_gp);
-  CHECK(std::strstr(x.text, "__hex_unknown_post_call_x(0x100000, 8) == 0 ? "));
+  CHECK(std::strstr(x.text, "v2 = __hex_unknown_post_call_x(0x100000, 8);"));
+  CHECK(std::strstr(x.text, "return v2 == 0 ? v1 : 0;"));
   decompile_words(flags, 4u, "gp_cmp", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  // #10016. CMP X8,#1 followed by CSEL VS expands into multiple
+  // NZCV expressions, all of which must read the same post-BL X8.
+  const uint32_t overflow[] = {enc_bl(16), 0xf100051fu, 0x9a9f6000u, enc_ret()};
+  const auto vs = decompile_words(overflow, 4u, "gp_overflow");
+  CHECK(vs.validate.ok && vs.validate.unresolved_post_call_gp);
+  const auto* snapshot = std::strstr(vs.text, " = __hex_unknown_post_call_x(0x100000, 8);");
+  CHECK(snapshot && !std::strstr(snapshot + 4, "__hex_unknown_post_call_x("));
+  CHECK(std::strstr(snapshot, " ? "));
+  decompile_words(overflow, 4u, "gp_overflow", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
 }
 
 // #10016: a branch can consume the post-call X8 even though its value is

@@ -7292,7 +7292,8 @@ static void test_guard_hfa_window() {
       Built b;
       build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::DARWIN_ARM64);
       CHECK(b.table.count == 2u);
-      CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (count == 5u && off < 64u));
+      // #10016: with four writes D4 is still forwarded from entry.
+      CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (off < 64u));
       CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
     }
 
@@ -7310,7 +7311,7 @@ static void test_guard_hfa_window() {
     Built b;
     build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::DARWIN_ARM64);
     CHECK(b.table.count == 2u);
-    CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (count == 5u));
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
   }
 }
 
@@ -7542,14 +7543,14 @@ static void test_x8_active_fp_input() {
 
 template <size_t N>
 static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
-                                    const TilSymbolTable* til = nullptr) {
+                                    const TilSymbolTable* til = nullptr, uint64_t base = kBase) {
   hex::Arena out, scratch;
   out.init_fixed(g_site_buf, sizeof(g_site_buf));
   scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
   IrV2Inputs in{};
   in.words = words;
   in.word_count = N;
-  in.base_addr = kBase;
+  in.base_addr = base;
   in.til_syms = til;
   in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
   in.output_intent = IrV2OutputIntent::Recompile;
@@ -7569,8 +7570,13 @@ static void test_sparse_stack_window() {
     IrV2Result r{};
     CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok);
     CHECK(std::strstr(r.text, "uint8_t stack_frame[65552];"));
-    CHECK(std::strstr(r.text, offset == 8u ? "stack_frame, 16}" : "stack_frame, 48}"));
+    CHECK(std::strstr(r.text, offset == 8u ? "stack_frame, 16," : "stack_frame, 48,"));
     CHECK(!std::strstr(r.text, "stack_frame, 65536}"));
+    // #10016. The callee may still write SP+16 in the first case.
+    CHECK(std::strstr(r.text, offset == 8u ? "stack_frame, 16, 65520}" : "stack_frame, 48, 65488}"));
+    CHECK(std::strstr(r.text, "ldr x14, [x20, #56]"));
+    CHECK(std::strstr(r.text, "stp xzr, xzr, [sp, #-16]!"));
+    CHECK(std::strstr(r.text, "mov sp, x29"));
   }
 }
 
@@ -7639,6 +7645,21 @@ static void test_reused_stack_arguments() {
     CHECK(next && std::strstr(next, "sub_100044, (void*)v8, &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
     CHECK(std::strstr(next, "return v11;") && !std::strstr(first, "sub_100044("));
   }
+  // #10016. A distinct target can consume the same updated SP+0.
+  words[9] = enc_bl(9);
+  hex::Arena out, scratch;
+  out.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result reused{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &reused) == HEX_OK && reused.validate.ok);
+  CHECK(std::strstr(reused.text, "sub_100048, (void*)v8, &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
+  words[9] = enc_bl(8);
   // The second BL now also receives a pointer into the stack window.
   // A register-only fallback or an unrebased copy loses the alias.
   words[8] = enc_add_x_sp(0u, 8u);
@@ -7649,7 +7670,7 @@ static void test_reused_stack_arguments() {
 // #10016 / 4929887193. Only the second BL has a stacked argument,
 // yet both target the same address and supply an explicit X8.
 static void test_mixed_x8_stack_target() {
-  const uint32_t words[] = {
+  uint32_t words[] = {
       enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
       enc_mov_x(8u, 1u), enc_mov_x(0u, 2u), enc_bl(32), enc_str_x_sp(0u, 8u),
       enc_ldr_x_sp(8u, 8u), enc_ldr_x_sp(0u, 8u), enc_bl(28), enc_ldr_x_sp(0u, 8u),
@@ -7662,6 +7683,12 @@ static void test_mixed_x8_stack_target() {
   CHECK(std::strstr(second, "return v12;"));
   const auto* symbol = std::strstr(r.text, "sub_100094(");
   CHECK(symbol && !std::strstr(symbol + 1, "sub_100094("));
+  // #10016. The ordinary predecessor can forward the entry result pointer.
+  words[3] = 0xd503201fu;
+  IrV2Result entry{};
+  CHECK(recompile_x8_calls(words, entry) == HEX_OK && entry.validate.ok);
+  CHECK(std::strstr(entry.text, "hex_vector_call){(void (*)(void))sub_100094, hex_entry_x8,"));
+  CHECK(std::strstr(entry.text, "hex_stack_call){(void (*)(void))sub_100094, (void*)v7,"));
 }
 
 // #10016 / 4929569951. The two paths are disjoint. No stack store
@@ -7691,11 +7718,11 @@ static void test_stack_bridge_and_direct_call() {
 // PR #10016, corpus 1552. The first BL can overwrite SP+8, X1 and
 // Q0. Feed all three to the second BL even when it has the same target.
 static void test_opaque_stack_chain() {
-  for (unsigned mode : {0u, 1u, 2u}) {
+  for (unsigned mode : {0u, 1u, 2u, 3u}) {
     const uint32_t words[] = {
         enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
         enc_str_x_sp(1u, 8u), enc_mov_x(0u, 2u), mode == 1u ? 0xd63f0120u : enc_bl(32),
-        enc_ldr_x_sp(0u, 8u), enc_bl(mode == 2u ? 30 : 48), enc_ldr_x_sp(0u, 8u),
+        enc_ldr_x_sp(0u, 8u), mode == 3u ? enc_blr(19u) : enc_bl(mode == 2u ? 30 : 48), enc_ldr_x_sp(0u, 8u),
         enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
     IrV2Result r{};
     const auto status = recompile_x8_calls(words, r);
@@ -7707,7 +7734,7 @@ static void test_opaque_stack_chain() {
     const auto* first = std::strstr(r.text, "sub_100094, hex_entry_x8, &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}, hex_entry_x20)");
     CHECK(first && std::strstr(first, "hex_call_stack_gp8(v7, hex_gp[1], hex_gp[2], hex_gp[3], hex_gp[4], hex_gp[5], hex_gp[6], hex_gp[7],"));
     const auto* second = std::strstr(first, "hex_call_stack_gp8(");
-    CHECK(second && std::strstr(second, mode == 2u ? "sub_100094," : "sub_1000DC,"));
+    CHECK(second && std::strstr(second, mode == 3u ? "(void (*)(void))in_x19," : mode == 2u ? "sub_100094," : "sub_1000DC,"));
     CHECK(std::strstr(second, "&in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
     CHECK(!std::strstr(r.text, "unresolved stack") && std::strstr(second, "return v10;"));
   }
@@ -7732,6 +7759,11 @@ static void test_indirect_stack_window() {
                                      : "&(hex_stack_call){(void (*)(void))v10, (void*)v7,"));
     CHECK(std::strstr(r.text, "stack_frame, 32}, hex_entry_x20)"));
     CHECK(std::strstr(r.text, " != ") && std::strstr(r.text, "__builtin_unreachable()"));
+    // #10016. A BLR has no immediate target, including at base zero.
+    IrV2Result zero{};
+    CHECK(recompile_x8_calls(words, zero, nullptr, 0u) == HEX_OK && zero.validate.ok);
+    CHECK(std::strstr(zero.text, "hex_stack_call){(void (*)(void))v10,"));
+    CHECK(std::strstr(zero.text, "stack_frame, 32}, hex_entry_x20)"));
   }
   // As in 1198, a later X8 address does not reach the first BLR.
   // Publish only the original entry signature and forward X19/X20
@@ -7826,6 +7858,31 @@ static void test_forwarded_guard_window() {
         CHECK(std::strstr(r.text, off == 24u ? "stack_frame, 32}" : "stack_frame, 64}"));
         CHECK(std::strstr(r.text, "&in_q0_q3, &in_q4_q7,"));
         CHECK(std::strstr(r.text, "str q16, [x12], #16"));
+      }
+      // #10016. A prepared D0 and incoming D1..D4 occupy five slots.
+      // Even the upper half of the last Q lane can be read independently.
+      if (!gp_full && off < 64u) {
+        for (bool mixed : {true, false}) {
+          words[7] = mixed ? 0x1e6e1000u : 0xd503201fu;
+          if (!mixed) {
+            words[0] = enc_sub_sp(frame + 32u);
+            words[22] = enc_add_sp(frame + 32u);
+          }
+          IrV2Result strict{};
+          CHECK(recompile_x8_calls(words, strict) == HEX_ERR_UNSUPPORTED && !strict.validate.ok);
+          hex::Arena out, scratch;
+          out.init_fixed(g_site_buf, sizeof(g_site_buf));
+          scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+          IrV2Inputs in{};
+          in.words = words;
+          in.word_count = sizeof(words) / sizeof(words[0]);
+          in.base_addr = kBase;
+          in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+          in.output_intent = IrV2OutputIntent::Display;
+          IrV2Result display{};
+          CHECK(decompile_arm64_ir_v2(out, scratch, in, &display) == HEX_OK && display.validate.ok);
+          CHECK(std::strstr(display.text, "unresolved stack arguments") && std::strstr(display.text, " != "));
+        }
       }
     }
   }

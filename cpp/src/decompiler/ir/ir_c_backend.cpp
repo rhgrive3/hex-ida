@@ -1748,7 +1748,7 @@ struct LoweringCtx {
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
         value_uses && (!value_uses[idx] || (call &&
             !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
-            call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].imm == self_addr) &&
+            call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].op == OP_CALL && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->call_sig && !call->flags &&
         (call->lhs ? (transfer_stack && insts[idx].op == OP_ICALL) : !call->text.empty()) &&
         call->arg_count <= 8u) {
@@ -1821,10 +1821,10 @@ struct LoweringCtx {
         if (bound) {
           bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n, false, bind_x8, bridge);
           if (bound->call_sig) {
-            if (transfer_stack) {
-              bound->outgoing_stack_bytes = private_stack_bytes;
-              if (site->forwards_entry_x8) bound->flags |= kCExprFlagEntryX8;
-            }
+            if (transfer_stack) bound->outgoing_stack_bytes = private_stack_bytes;
+            // #10016, test_mixed_x8_stack_target. An earlier BL may
+            // forward X8 even if only its consumer transfers the stack.
+            if (capture && site->forwards_entry_x8) bound->flags |= kCExprFlagEntryX8;
             forward_entry_vectors |= forward;
             if (bridge && call->arg_count < 8u) {
               needs_gp_bank = true;
@@ -5124,16 +5124,26 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if (config.display_abi_gaps) {
     annotate_clobber = phi_work;
     for (uint32_t i = 0u; i < phi_wt; ++i) annotate_clobber[i] = 0u;
-    auto mark_local = [&](uint32_t id, uint32_t limit, uint32_t block) {
+    auto mark_local = [&](uint32_t id, uint32_t limit, uint32_t block, bool snapshot = false) {
       id = follow_copies(input.insts, inst_count, id);
-      if (id < limit && use_counts[id] == 1u && input.insts[id].block == block &&
-          input.insts[id].op == OP_CALL_CLOBBER)
+      if (id >= limit || use_counts[id] != 1u) return;
+      const auto& v = input.insts[id];
+      if (v.block != block || v.op != OP_CALL_CLOBBER) return;
+      // #10016, test_display_post_call_scalar. CMP X8,#1; CSEL VS
+      // expands one SSA use into several reads of X8 in packed NZCV.
+      if (snapshot && v.reg_class == REG_CLASS_GP && v.width == 64u &&
+          v.imm >= 4u && v.imm <= 17u && v.subop == CLOBBER_FULL) {
+        annotate_clobber[id] = kScalarSnapshot;
+        materialized[id] = 1u;
+      } else if (!annotate_clobber[id]) {
         annotate_clobber[id] = kLocalClobber;
+      }
     };
     for (uint32_t b = 0u; b < input.block_count; ++b) {
       const auto& t = input.block_terms[b];
       if (t.op == TERM_COND_FLAG && block_cmps[b].op != CMP_NONE && !block_cmps[b].is_const) {
-        mark_local(block_cmps[b].lhs, inst_count, b);
+        mark_local(block_cmps[b].lhs, inst_count, b,
+                   block_cmps[b].op == CMP_ADD_CARRY || block_cmps[b].op == CMP_ADD_NOCARRY);
         mark_local(block_cmps[b].rhs, inst_count, b);
       } else if (t.op != TERM_RET) {
         mark_local(t.val, inst_count, b);
@@ -5143,11 +5153,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       const auto& u = input.insts[i];
       if (u.dead) continue;
       auto mark_operand = [&](uint32_t id) { mark_local(id, i, u.block); };
+      if (u.op == OP_FLAG_ADD || u.op == OP_FLAG_SUB || u.op == OP_FLAG_TST) {
+        mark_local(u.src0, i, u.block, true);
+        mark_local(u.src1, i, u.block, true);
+        continue;
+      }
       if (u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u) ||
           u.op == OP_MEM_LOAD || u.op == OP_LOAD) {
         mark_operand(u.src0);
-      } else if (u.op == OP_MEM_STORE || u.op == OP_FLAG_ADD || u.op == OP_FLAG_SUB ||
-                 u.op == OP_FLAG_TST || u.op == OP_FP_CMP || u.op == OP_FP_MOV ||
+      } else if (u.op == OP_MEM_STORE || u.op == OP_FP_CMP || u.op == OP_FP_MOV ||
                  u.op == OP_FP_ADD || u.op == OP_FP_SUB || u.op == OP_FP_MUL || u.op == OP_FP_DIV ||
                  (u.reg_class == REG_CLASS_GP &&
                   (u.op == OP_ADD || u.op == OP_SUB || u.op == OP_AND ||
@@ -5404,6 +5418,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool unresolved_saved_stack = false;
   bool private_call_frame = false;
   bool stack_arg_candidates = false;
+  uint32_t indirect_targets = 0u;
   uint32_t last_entry_transfer = 0u;
   bool entry_transfers_only = true;
   uint32_t private_stack_bytes = 0u;
@@ -5414,6 +5429,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       stack_arg_candidates |= site.unprototyped_stack_args_unknown;
       if (site.outgoing_frame_bytes && !config.display_abi_gaps) {
         private_call_frame = true;
+        // #10016, test_opaque_stack_chain. An entry X19 used only
+        // as BLR's target cannot also supply a spill slot. The entry
+        // shim already passes saved GP registers outside the public ABI.
+        if (site.call_inst_id < inst_count && input.insts[site.call_inst_id].op == OP_ICALL) {
+          const auto id = input.insts[site.call_inst_id].src0;
+          if (id < inst_count && use_counts[id] == 1u && input.insts[id].op == OP_CALLEE_SAVED &&
+              input.insts[id].slot >= kSlotX0 + 19u && input.insts[id].slot <= kSlotX0 + 28u)
+            indirect_targets |= 1u << (input.insts[id].slot - kSlotX0);
+        }
         if (site.call_inst_id >= inst_count || input.insts[site.call_inst_id].block != input.entry_block)
           entry_transfers_only = false;
         else if (site.call_inst_id > last_entry_transfer)
@@ -7525,7 +7549,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // A checked guard can require a mirror without any unresolved
     // argument store. Pass the real saved GP values privately in that
     // case. Keep ordinary stack-argument/spill overlaps unresolved.
-    if (stack_arg_candidates || ins.slot < kSlotX0 + 19u || ins.slot > kSlotX0 + 28u)
+    if (ins.slot < kSlotX0 + 19u || ins.slot > kSlotX0 + 28u ||
+        (stack_arg_candidates && !(indirect_targets & (1u << (ins.slot - kSlotX0)))))
       lctx.private_stack_bytes = 0u;
     if (reg_slot_is_vec(ins.slot)) continue;
     const CType raw_ct = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
@@ -9215,6 +9240,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.arm64_x8_gp_name = builder.clone_str(bank);
     func_ast.arm64_x8_gp_inputs = lctx.seed_gp_inputs;
   }
+  if (lctx.private_stack_bytes)
+    func_ast.arm64_stack_padding = static_cast<uint32_t>(frame_size) - 16u - lctx.private_stack_bytes;
   if (lctx.private_stack_bytes && !self_call_count) {
     for (uint32_t r = 19u; r <= 28u; ++r)
       if (callee_in_used[kSlotX0 + r]) func_ast.arm64_stack_saved_gp |= 1u << r;

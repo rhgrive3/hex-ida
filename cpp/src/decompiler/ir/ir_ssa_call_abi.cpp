@@ -1165,6 +1165,8 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       !__builtin_sub_overflow(scratch.local_object_base, snap_sp_off, &object_off) &&
       object_off >= 0 && object_off < 16;
 
+  bool adjacent_local_field = false;
+
   const bool darwin_cold_noreturn =
       (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
        variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) &&
@@ -1227,12 +1229,10 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
         // frame itself, invalidating its private-copy bound.
         if (variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64 &&
             scratch.sp_table.is_derived(snap->gp[20])) return true;
-        // #10016, test_indirect_stack_window. A guard alone can
-        // supply a complete double in a four-member HFA even if
-        // passing a local address invalidates the frame record.
-        // Beyond that range it only partially initializes a 128-bit
-        // lane. Mirror even partial lanes wherever we have a bound.
-        mirror_guard = frame_bytes || off < 4 * 8;
+        // #10016, test_forwarded_guard_window. Even the high half
+        // of Q3 at SP+56 is observable. Preserve the requirement
+        // when the frame bound is missing so Display reports the gap.
+        mirror_guard = true;
       }
       // On the mismatch edge the normal epilogue is bypassed. Only
       // independently verified saves above the guard remain frame data.
@@ -1245,6 +1245,11 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       // (review 4924150584, test_guard_hfa_window, SP+48 below guard).
       const bool local_field = guarded_object && off >= 32 && off >= field_window &&
                                scratch.local_field_store[id];
+      // #10016, test_guarded_object_fields. Preserve the checked
+      // local object when its reloaded field occupies the other half
+      // of the same lane. A bare escape alone is not field evidence.
+      if (local_field && off == field_window && end == guard_off && off % 16 == 0 &&
+          may_reach_sp_rel(call.mem_token, id, off, end)) adjacent_local_field = true;
       if (end > 0LL && !above_returning_frame_record && !checked_guard && !failure_save && !local_field) {
         const bool full_slot_no_other_killer =
             (off >= 0LL && scratch.store_no_other_killer &&
@@ -1277,6 +1282,7 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       }
     }
   }
+  if (adjacent_local_field && !frame_bytes) mirror_guard = false;
   return false;
 }
 
@@ -2122,7 +2128,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         });
     if (!entry_self || !frame_bytes || s.indirect_result_unknown || s.bridge_gp_prefix > 8u ||
         scratch.sp_table.is_derived(snap.gp[8]) || scratch.sp_table.has_offset(snap.gp[8]) ||
-        ins.imm == fn.base_addr || (ins.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) {
+        (ins.op == OP_CALL && ins.imm == fn.base_addr) || (ins.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) {
       s.unprototyped_stack_args_unknown = true;
       return;
     }
@@ -2249,6 +2255,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // Materialized unprototyped call_args are a GP prefix (0..8) followed by
       // an FP prefix (0..8), where either prefix may contain kNoVal positional
       // holes. Check all valid (g, f) splits so holes cannot mask bank overflow.
+      uint32_t max_fp_prefix = 0u;
       bool fp_bank_pressure = !valid_args;
       bool possible_bank_overflow = !snap || !valid_args;
       if (valid_args && ins.call_arg_cnt > 0u) {
@@ -2260,7 +2267,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         } else {
           bool any_match = false;
           uint32_t max_gp_prefix = 0u;
-          uint32_t max_fp_prefix = 0u;
           const uint32_t g_max = (cnt < 8u) ? cnt : 8u;
           for (uint32_t g = 0u; g <= g_max; ++g) {
             const uint32_t f = cnt - g;
@@ -2290,6 +2296,21 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           fp_bank_pressure = !any_match || max_fp_prefix >= 5u;
           possible_bank_overflow = fp_bank_pressure || max_gp_prefix >= 7u;
         }
+      }
+      // #10016, test_forwarded_guard_window. A prepared D0 plus
+      // incoming D1..D4 can spill a four-member HFA onto SP+24.
+      // Count the unchanged suffix even when the GP bank is full.
+      if (!fp_bank_pressure && max_fp_prefix && scratch.guard_store != kNoVal) {
+        fp_bank_pressure = true;
+        for (uint32_t r = max_fp_prefix; r < 5u; ++r) {
+          if (!all_reaching_leaves(fn, snap->vec[r], scratch.ms, [r](const IrInst& v) {
+                return v.op == OP_PARAM && v.reg_class == REG_CLASS_VEC && v.imm == r;
+              })) {
+            fp_bank_pressure = false;
+            break;
+          }
+        }
+        possible_bank_overflow |= fp_bank_pressure;
       }
       // Bank overflow can also occur when a wrapper modifies only a leading
       // prefix of argument registers (e.g. x0..x1) and forwards the remaining
@@ -2490,29 +2511,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.partial = partial;
   }
 
-  // #10016 / 4929569951, test_stack_bridge_and_direct_call. A BL
-  // may overwrite all volatile registers while leaving its argument
-  // at SP+0 in place for the next BL to the same target. Re-evaluate
-  // each such site's incoming memory, independent of traversal order.
+  // #10016, test_reused_stack_arguments / test_stack_bridge_and_direct_call.
+  // SP+0 can reach another target after BL clobbers the register banks.
+  // Recheck incoming memory, not target equality. Keep disjoint paths
+  // and proven register-only recursion out of the bridge.
   if (has_stack_bridge && k > 1u && variant == hex::abi::Arm64AbiVariant::AAPCS64) {
-    hex::ArenaScope scope(out_arena);
-    auto* targets = out_arena.alloc<uint64_t>(k);
-    if (!targets) return HEX_ERR_OOM;
-    uint32_t count = 0u;
-    for (uint32_t j = 0; j < k; ++j)
-      if (sites[j].outgoing_frame_bytes) targets[count++] = sites[j].target;
-    sort_entries(targets, count, [](uint64_t a, uint64_t b) { return a < b; });
     for (uint32_t j = 0; j < k; ++j) {
       auto& site = sites[j];
+      const auto& ins = fn.insts[site.call_inst_id];
       if (site.has_proto || site.unprototyped_stack_args_unknown || site.outgoing_frame_bytes ||
-          fn.insts[site.call_inst_id].op != OP_CALL) continue;
-      uint32_t lo = 0u, hi = count;
-      while (lo < hi) {
-        const auto mid = lo + (hi - lo) / 2u;
-        if (targets[mid] < site.target) lo = mid + 1u;
-        else hi = mid;
-      }
-      if (lo == count || targets[lo] != site.target) continue;
+          (ins.op != OP_CALL && ins.op != OP_ICALL) ||
+          (self_reads_no_caller_stack_args && ins.op == OP_CALL && ins.imm == fn.base_addr)) continue;
       const auto id = site.call_inst_id;
       const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);
       uint32_t frame_bytes = 0u;
@@ -2657,7 +2666,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       uint32_t count = 0u;
       bool has_input = false;
       auto enqueue = [&](uint32_t source) {
-        if (source >= fn.num_insts || fn.insts[source].op != OP_CALL) return false;
+        // #10016, test_opaque_stack_chain. BLR X19 may consume the
+        // bank from BL. Only direct calls are supported as producers.
+        if (source >= fn.num_insts || (fn.insts[source].op != OP_CALL &&
+            !(source == consumer.call_inst_id && consumer.outgoing_frame_bytes &&
+              fn.insts[source].op == OP_ICALL))) return false;
         if (walk.stamp[source] == stamp) return true;
         uint32_t lo = 0u, hi = k;
         while (lo < hi) {
@@ -2677,7 +2690,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const auto* snap = snapshot(id);
         if (!snap || site.bridge_gp_prefix > 8u || site.ret_only_bound ||
             (site.unprototyped_stack_args_unknown && !site.outgoing_frame_bytes) ||
-            site.target == fn.base_addr ||
+            (fn.insts[id].op == OP_CALL && site.target == fn.base_addr) ||
             (fn.insts[id].call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) return false;
         if (site.indirect_result_unknown ? site.indirect_result_offset >= 0 :
             scratch.sp_table.is_derived(snap->gp[8])) return false;

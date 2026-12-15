@@ -2171,7 +2171,7 @@ class CPrinter {
     emit_c(stack ? "#ifndef HEX_A64_STACK_CALL\n#define HEX_A64_STACK_CALL\n" :
                    "#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n");
     emit_c("typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; ");
-    emit_c(stack ? "unsigned char *area; uint64_t bytes; } hex_stack_call;\n" : "} hex_vector_call;\n");
+    emit_c(stack ? "unsigned char *area; uint64_t bytes, padding; } hex_stack_call;\n" : "} hex_vector_call;\n");
     if (stack) {
       emit_c("#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n");
     } else {
@@ -2230,8 +2230,17 @@ class CPrinter {
     // the caller's padded area in aligned chunks, from high to low.
     // The target may change any of these bytes. Anchor the CFA at
     // X29 across the dynamic allocation and restore SP on copy-back.
+    // #10016, test_sparse_stack_window. A caller touching only SP+8
+    // does not bound callee writes at SP+16. Reserve the untouched tail
+    // first, probing in aligned chunks, then copy the observable prefix.
     if (stack) {
       emit_c(R"bridge(".cfi_def_cfa_register x29\n"
+            "ldr x14, [x20, #56]\n"
+            "cbz x14, 5f\n"
+            "4: stp xzr, xzr, [sp, #-16]!\n"
+            "subs x14, x14, #16\n"
+            "b.ne 4b\n"
+            "5:\n"
             "ldp x12, x13, [x20, #40]\n"
             "add x12, x12, x13\n"
             "2: ldr q16, [x12, #-16]!\n"
@@ -2249,6 +2258,7 @@ class CPrinter {
             "str q16, [x12], #16\n"
             "subs x13, x13, #16\n"
             "b.ne 3b\n"
+            "mov sp, x29\n"
             ".cfi_def_cfa sp, 32\n"
 )bridge");
     }
@@ -2342,7 +2352,7 @@ class CPrinter {
     else emit_sv(e->text);
     emit_c(", ");
     if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
-    else if (stack && (e->flags & kCExprFlagEntryX8)) emit_c("hex_entry_x8");
+    else if (call_decls_ && call_decls_->stack_bridges && (e->flags & kCExprFlagEntryX8)) emit_c("hex_entry_x8");
     else emit_ch('0');
     for (uint32_t j = gp + first; j < e->arg_count; ++j) {
       emit_c(", &");
@@ -2357,6 +2367,10 @@ class CPrinter {
     if (stack) {
       emit_c(", stack_frame, ");
       emit_u64_dec(e->outgoing_stack_bytes);
+      if (cur_func_->arm64_stack_padding) {
+        emit_c(", ");
+        emit_u64_dec(cur_func_->arm64_stack_padding);
+      }
     }
     emit_c(stack ? "}, hex_entry_x20)" : "})");
     if (e->restore_entry_gp) emit_ch(')');
