@@ -1,7 +1,7 @@
 {
-  "head": "b1af6fd4864dc6357ebc3def1b2a6c30472d0402",
+  "head": "07ef9b78e9467e99887c4bf909d39ef7b6b930e6",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "f417a8150a014e1d21eac172bea7ce00831e07c3",
+  "previousLedger": "ef43d8fa2c9d74307a7edd98e1265669c9bc4ca2",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -27,7 +27,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 70,
+    "reviewed_unresolved_round2": 67,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
@@ -57,7 +57,9 @@
     "contract_reconciled_round16": 1,
     "bounded_execution_retained_round14": 1,
     "bounded_execution_retained_round16": 1,
-    "contract_reconciled_round29": 2
+    "contract_reconciled_round29": 2,
+    "contract_reconciled_round30": 2,
+    "bounded_execution_repaired_round30": 1
   },
   "batches": {
     "4": {
@@ -65,9 +67,9 @@
       "selected": 48,
       "static": 25,
       "fixed": 0,
-      "retained": 18,
+      "retained": 19,
       "provisional": 0,
-      "reviewedOpen": 20,
+      "reviewedOpen": 19,
       "notSelectedOpen": 76
     },
     "5": {
@@ -104,10 +106,10 @@
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 2,
-      "retained": 16,
+      "fixed": 3,
+      "retained": 17,
       "provisional": 1,
-      "reviewedOpen": 35,
+      "reviewedOpen": 33,
       "notSelectedOpen": 98
     },
     "9": {
@@ -3414,9 +3416,9 @@
       "blob": "3b30c7c0dd1d28c0e9def018b44e85bfcb8ab124",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round30",
       "round2Index": 28,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Signed 64-bit BigInt preserved, finite numbers truncated toward zero. Outside signed range now returns null before scratch use instead of wrapping modulo 2^64.",
       "round2Evidence": {
         "sourceSha": "3b30c7c0dd1d28c0e9def018b44e85bfcb8ab124",
         "edits": [
@@ -3431,7 +3433,16 @@
       },
       "round3Id": "r28",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round2HistoricalNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "round30Evidence": {
+        "head": "07ef9b78e9467e99887c4bf909d39ef7b6b930e6",
+        "originalSourceBlob": "e9ea88d323d2a32fc305bd6294ba0bcbbd5663f2",
+        "selectionId": "r28",
+        "priorBlob": "3b30c7c0dd1d28c0e9def018b44e85bfcb8ab124",
+        "testedBlob": "3b30c7c0dd1d28c0e9def018b44e85bfcb8ab124",
+        "replay": "docs/audit/repro-pr-9993-round30.mjs"
+      }
     },
     {
       "batch": 5,
@@ -3448,9 +3459,9 @@
       "blob": "3b30c7c0dd1d28c0e9def018b44e85bfcb8ab124",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round30",
       "round2Index": 29,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Nonfinite numbers rejected before scratch allocation. In-range BigInt now supported alongside finite numbers. Invalid input never reached matcher in recorded cases.",
       "round2Evidence": {
         "sourceSha": "3b30c7c0dd1d28c0e9def018b44e85bfcb8ab124",
         "edits": [
@@ -3465,7 +3476,16 @@
       },
       "round3Id": "r29",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round2HistoricalNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "round30Evidence": {
+        "head": "07ef9b78e9467e99887c4bf909d39ef7b6b930e6",
+        "originalSourceBlob": "5c95ceaf7a5de59d3b1448e54ed32f16d0337e91",
+        "selectionId": "r29",
+        "priorBlob": "3b30c7c0dd1d28c0e9def018b44e85bfcb8ab124",
+        "testedBlob": "3b30c7c0dd1d28c0e9def018b44e85bfcb8ab124",
+        "replay": "docs/audit/repro-pr-9993-round30.mjs"
+      }
     },
     {
       "batch": 4,
@@ -7719,12 +7739,12 @@
     {
       "batch": 8,
       "path": "js/viewer/variable-instruction-index.js",
-      "blob": "d1e69eb32bac172aca29e5f6f54dae50a91abfe3",
+      "blob": "40c9b937b5a69ef4d3bb4d2a91d3c818031d703b",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round30",
       "round2Index": 122,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Restored address validation in _pageContaining. Owner priority and direct fallback preserved. Rejects booleans, invalid strings, arrays, unsafe numbers and coercion objects without invoking valueOf. Internal contract test, no external reachability claim.",
       "round2Evidence": {
         "sourceSha": "d1e69eb32bac172aca29e5f6f54dae50a91abfe3",
         "edits": [
@@ -7739,7 +7759,16 @@
       },
       "round3Id": "r122",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round2HistoricalNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "round30Evidence": {
+        "head": "07ef9b78e9467e99887c4bf909d39ef7b6b930e6",
+        "originalSourceBlob": "de57714a9759b7a4ba110ecfd3af750ee0c77d27",
+        "selectionId": "r122",
+        "priorBlob": "d1e69eb32bac172aca29e5f6f54dae50a91abfe3",
+        "testedBlob": "40c9b937b5a69ef4d3bb4d2a91d3c818031d703b",
+        "replay": "docs/audit/repro-pr-9993-round30.mjs"
+      }
     },
     {
       "batch": 4,
@@ -8590,5 +8619,18 @@
       }
     ],
     "execution": "Node v24.24.0 CLI: round28 with no argument verified both Git hashes and passed 39 assertions. Round27 passed 17 Map checks. Evaluated round27 --browser-script on a blank file page in a disposable Qt WebEngine 5.15.2 Chromium 83 profile: all 24 checks passed, including native 6 MiB QuotaExceededError, eviction and recents cleanup. Extracted methods only, no full app or cross-browser claim. Round29 passed 2601 WebAssembly.Memory lease combinations, growth, invalid inputs and simulated high-address arithmetic. Batch 7 n59 remains open due to different default heap base and singleton update behavior."
+  },
+  "round30": {
+    "head": "07ef9b78e9467e99887c4bf909d39ef7b6b930e6",
+    "previousLedger": "ef43d8fa2c9d74307a7edd98e1265669c9bc4ca2",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 417,
+    "provisional": 3,
+    "replay": {
+      "path": "docs/audit/repro-pr-9993-round30.mjs",
+      "blob": "cd225bb8e360c2e787b79b8e302416db82e5ae5b",
+      "execution": "Node v24.24.0. Extracted frameSlotRefMatchesWasm with recording matcher stub: 24 offset cases. Direct module import for 16 viewer lookup cases: failed on true before change and passed after. No native matcher or full UI claim."
+    }
   }
 }

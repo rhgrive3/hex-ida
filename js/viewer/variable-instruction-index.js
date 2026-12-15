@@ -413,7 +413,7 @@ export class VariableInstructionIndex {
   }
 
   _pageContaining(address){
-    const target=BigInt(address);
+    const target=toBigInt(address,'variable-viewer-invalid-address');
     const owners=this.knownOwners.get(target.toString(16));
     if(owners&&owners.size){
       if(owners.size===1)return this.pages.get(owners.keys().next().value)||null;
