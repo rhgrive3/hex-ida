@@ -2343,10 +2343,16 @@ export function buildCTranslationUnit(functions, options = {}) {
           }
           headers.add('<stdint.h>');
           const provider = 'extern uint64_t __hex_entry_register(uint32_t);';
-          hoistedHelperBlocks.set('arm64-entry-state-provider', [
-            provider,
-            ...[...entry.declarations.values()].map((line) => line.replace('();', '(__HEX_ANY_ARGS);')),
-          ].join('\n'));
+          const declarations = [provider];
+          for (const [name, line] of entry.declarations) {
+            const declaration = line.replace('();', '(__HEX_ANY_ARGS);');
+            declarations.push(declaration);
+            helperMap.set(name, Object.freeze({
+              name, kind:'external-callee', declaration,
+              external:true, requires:'argument-types-unverified',
+            }));
+          }
+          hoistedHelperBlocks.set('arm64-entry-state-provider', declarations.join('\n'));
           for (let i = unresolvedRows.length - 1; i >= 0; --i) {
             const row = unresolvedRows[i];
             if (row.kind !== 'unresolved-callee') continue;

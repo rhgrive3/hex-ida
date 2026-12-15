@@ -2411,6 +2411,10 @@ static void test_selector_dispatch_does_not_share_return_bank() {
       {"ordinary_target", Context, false},
       {"_objc_msgSend_wrapper", Callback, false},
       {"_objc_msgSend", Callback, true},
+      {"_objc_msgSend_noarg", Callback, true},
+      {"_objc_msgSendSuper2$length", Til, true},
+      {"imp___stubs___objc_msgSendSuper$init", Context, true},
+      {"_objc_msgSendSuper2_wrapper", Callback, false},
       {"_objc_msgSendSuper2", Til, true},
       {"_objc_msgSendSuper", Context, true},
       {"imp___stubs___objc_msgSend$foo", Callback, true},
@@ -4275,6 +4279,18 @@ static void test_shared_ret_fcvt_views() {
     CHECK(body && std::strstr(body, "target") && std::strstr(body, "return "));
     CHECK(std::strstr(body, operation));
   };
+  // #10016: a direct RET must preserve the same D0 source bits as a PHI arm.
+  const uint32_t direct[] = {
+      0xD503201Fu, 0xA9BE7BFDu, 0xF9000BE1u, enc_bl(16), 0xF9400BE9u,
+      0xFD000120u, 0x1E624000u, 0xA8C27BFDu, enc_ret(),
+  };
+  const uint32_t direct_roundtrip[] = {
+      0xD503201Fu, 0xA9BE7BFDu, 0xF9000BE1u, enc_bl(16), 0xF9400BE9u,
+      0xFD000120u, 0x1E624000u, 0x1E22C000u, 0xA8C27BFDu, enc_ret(),
+  };
+  check(direct, nullptr, "float sub_", "(float)", 64u);
+  check(direct, nullptr, nullptr, nullptr, 32u);
+  check(direct_roundtrip, nullptr, nullptr, nullptr);
   check(joined, "float", "float f(", "(float)");
   check(reversed, "float", "float f(", "(float)");
   check(joined, "uint64_t", "uint64_t f(", "target(");

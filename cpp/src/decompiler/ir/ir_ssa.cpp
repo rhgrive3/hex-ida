@@ -8327,6 +8327,10 @@ HexStatus build_arm64_ssa(
             if (!eff_opts.check_executable_return_abi) return true;
             if (v0_root >= out->num_insts) return false;
             const IrInst& root = out->insts[v0_root];
+            // #10016: even without a PHI, str d0 followed by fcvt s0,d0
+            // needs the full D0. A caller-inferred float binding loses its
+            // upper bits. See test_shared_ret_fcvt_views.
+            if (shared_cvt_views[cid] && shared_cvt_views[cid] != cvt.imm) return false;
             if (root.op != OP_PHI && root.op != OP_COPY) return root.width == cvt.width;
             // A sibling constant alone cannot establish the call's FP bank.
             // Require an enclosing FP declaration or an independent same-view
@@ -8336,8 +8340,7 @@ HexStatus build_arm64_ssa(
             if (eff_opts.explicit_ret_bank == Bank::GP ||
                 (eff_opts.explicit_ret_bank != Bank::FP && !used) ||
                 (cvt.imm != 32u && cvt.imm != 64u) ||
-                (used && shared_cvt_views[cvt.src0] != cvt.imm) ||
-                (shared_cvt_views[cid] && shared_cvt_views[cid] != cvt.imm)) return false;
+                (used && shared_cvt_views[cvt.src0] != cvt.imm)) return false;
             return is_unused_explicit_scalar_fp(v0_root, &cvt);
           };
           uint32_t vw[128] = {v0_root};

@@ -272,6 +272,13 @@ test('#10016 retains a standalone ARM64 frame body with an explicit entry-state 
   assert.ok(unit.unresolved.some((row) => row.reason === 'requires-caller-supplied-arm64-register-provider'));
   assert.match(unit.source, /extern uint64_t __hex_entry_register\(uint32_t\);/);
   assert.match(unit.source, /extern uint32_t sub_100000440\(__HEX_ANY_ARGS\);/);
+  assert.deepEqual(unit.helpers.find((row) => row.name === 'sub_100000440'), {
+    name:'sub_100000440', kind:'external-callee',
+    declaration:'extern uint32_t sub_100000440(__HEX_ANY_ARGS);',
+    external:true, requires:'argument-types-unverified',
+  });
+  assert.ok(unit.unresolved.some((row) =>
+    row.subject === 'sub_100000440' && row.kind === 'unresolved-prototype'));
   assert.match(unit.source, /return sub_100000440\(a1 \+ in_x29 \+ in_x30\);/);
   assert.doesNotMatch(unit.source, /__builtin_trap|in_x29 = 0|uint64_t sub_100000440/);
 

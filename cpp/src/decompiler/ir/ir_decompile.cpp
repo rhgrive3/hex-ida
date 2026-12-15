@@ -747,7 +747,18 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
           if (i == len) return false;
         }
         resolved = true;
-        switch (classify_objc_swift_symbol(name, len, nullptr, nullptr, nullptr, 0u, nullptr)) {
+        // #10016: classify the dispatcher independently of a $selector
+        // suffix. objc_msgSendSuper2$length and objc_msgSend_noarg also
+        // dispatch dynamically. Keep ordinary *_wrapper functions distinct.
+        uint32_t base_len = 0u;
+        while (base_len < len && name[base_len] != '$') ++base_len;
+        static constexpr char kNoArg[] = "objc_msgSend_noarg";
+        if (base_len == sizeof(kNoArg) - 1u) {
+          uint32_t i = 0u;
+          while (i < base_len && name[i] == kNoArg[i]) ++i;
+          if (i == base_len) return true;
+        }
+        switch (classify_objc_swift_symbol(name, base_len, nullptr, nullptr, nullptr, 0u, nullptr)) {
           case CALL_KIND_OBJC_MSG_SEND:
           case CALL_KIND_OBJC_MSG_SEND_SUPER:
           case CALL_KIND_OBJC_MSG_SEND_STUB:
