@@ -1440,6 +1440,35 @@ function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, sel
   return { keywordsLike, prototypeNames, variadicPrototypes, unprototypedFallbacks, knownAritySelected, knownArityBounds, pointerParamPositions, declaredGlobals, fallbackNames, fallbackArrayGlobals, knownAliases, synthesizedStructNames, synthesizedStructFields, declaredLocals, selectedNames, stdlibHeaderFunctions, hoistedHelperNames };
 }
 
+// #10016: a visible escaped FP/LR stack save needs its caller's actual
+// entry state. Keep the generated body as a partial external-provider unit;
+// never fabricate values, additional public arguments, or a complete ABI.
+const ARM64_ENTRY_DECL = 'extern uint64_t __hex_entry_register(uint32_t); // implicit register value at entry';
+function arm64EntryContext(source) {
+  const lines = source.split(/\r?\n/);
+  const marker = lines.findIndex((line) => line === ARM64_ENTRY_DECL);
+  if (marker < 0 || !lines.slice(0, marker).every((line) => !line.trim() || isStandardHeaderInclude(line))) return null;
+  const declarations = new Map();
+  let end = marker + 1;
+  for (; end < lines.length; ++end) {
+    const match = /^(extern (?:u?int(?:32|64)_t|void) (sub_[0-9A-Fa-f]+)\(\);)$/.exec(lines[end]);
+    if (!match) break;
+    if (declarations.has(match[2])) return null;
+    declarations.set(match[2], match[1]);
+  }
+  if (!looksLikeSignature(lines[end] ?? '')) return null;
+  const adapted = [...lines.slice(0, marker), ...lines.slice(end)].join('\n');
+  const body = extractFaithfulBodyText(adapted);
+  if (!body.ok) return null;
+  const code = declarationBearingText(body.bodyText);
+  const uses = [...code.matchAll(/\b__hex_entry_register\b/g)];
+  const initializers = [...code.matchAll(/\buint64_t\s+in_x(29|30)\s*=\s*(__hex_entry_register)\(\s*\1\s*\)\s*;/g)];
+  if (!uses.length || uses.length !== initializers.length ||
+      new Set(initializers.map((m) => m[1])).size !== uses.length ||
+      !initializers.every((m, i) => uses[i].index === m.index + m[0].indexOf(m[2]))) return null;
+  return { adapted, declarations };
+}
+
 function faithfulBodyEligibility(fn, context) {
   const original = String(fn?.pseudocode ?? fn?.source ?? '');
   if (!original.trim()) return { eligible:false, reason:'body-empty' };
@@ -2199,7 +2228,6 @@ export function buildCTranslationUnit(functions, options = {}) {
   const declarationAliasText = declarationSectionText([...prototypeMap.values()]);
   if (declarationAliasText) aliasContractsForText(declarationAliasText, headers, typeDeclarations);
 
-  const helpers = [...helperMap.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
   /*
    * Emitted-definition decision point.  A function whose recovered body passes
@@ -2291,7 +2319,52 @@ export function buildCTranslationUnit(functions, options = {}) {
     if (ptrIdx) eligibilityContext.pointerParamPositions.set(fnName, ptrIdx);
   }
   for (const fn of normalizedFunctions) {
-    const verdict = faithfulBodyEligibility(fn, eligibilityContext);
+    let verdict = faithfulBodyEligibility(fn, eligibilityContext);
+    if (verdict.reason === 'body-prefix-unaccounted') {
+      const entry = arm64EntryContext(fn.originalPseudocode);
+      // This standalone export must not add a conflicting declaration to a
+      // multi-function unit or override recovered prototype evidence.
+      if (entry && normalizedFunctions.length === 1 &&
+          !selectedNames.has('__hex_entry_register') &&
+          !prototypeMap.has('__hex_entry_register') &&
+          !globals.some((row) => row.name === '__hex_entry_register') &&
+          [...entry.declarations].every(([name]) =>
+            !selectedNames.has(name) && !prototypeMap.has(name) &&
+            !globals.some((row) => row.name === name))) {
+        const accepted = new Set(['__hex_entry_register', ...entry.declarations.keys()]);
+        const partialContext = { ...eligibilityContext,
+          hoistedHelperNames: new Set([...hoistedHelperNames, ...accepted]) };
+        const trial = faithfulBodyEligibility({ ...fn, pseudocode:entry.adapted }, partialContext);
+        if (trial.eligible) {
+          verdict = trial;
+          for (let i = fallbackDeclarations.length - 1; i >= 0; --i) {
+            const name = /\b([A-Za-z_][A-Za-z0-9_]*)\(/.exec(fallbackDeclarations[i])?.[1];
+            if (accepted.has(name)) fallbackDeclarations.splice(i, 1);
+          }
+          headers.add('<stdint.h>');
+          const provider = 'extern uint64_t __hex_entry_register(uint32_t);';
+          hoistedHelperBlocks.set('arm64-entry-state-provider', [
+            provider,
+            ...[...entry.declarations.values()].map((line) => line.replace('();', '(__HEX_ANY_ARGS);')),
+          ].join('\n'));
+          for (let i = unresolvedRows.length - 1; i >= 0; --i) {
+            const row = unresolvedRows[i];
+            if (row.kind !== 'unresolved-callee') continue;
+            if (row.subject === '__hex_entry_register') unresolvedRows.splice(i, 1);
+            else if (entry.declarations.has(row.subject)) {
+              unresolvedRows[i] = unresolved('unresolved-prototype', row.subject,
+                'emitted-return-type-only; argument-types-unverified');
+            }
+          }
+          helperMap.set('__hex_entry_register', Object.freeze({
+            name:'__hex_entry_register', kind:'entry-state-provider', declaration:provider,
+            external:true, requires:'caller-register-state',
+          }));
+          unresolvedRows.push(unresolved('unresolved-entry-state', fn.renderedName,
+            'requires-caller-supplied-arm64-register-provider'));
+        }
+      }
+    }
     if (verdict.eligible) {
       fn.sourcePseudocode = `${verdict.signature.slice(0, -1)} ${verdict.bodyText}`;
       fn.syntaxOnly = false;
@@ -2306,6 +2379,7 @@ export function buildCTranslationUnit(functions, options = {}) {
   for (const fn of normalizedFunctions) {
     if (fn.syntaxOnly) unresolvedRows.push(unresolved('syntax-only-function-body', fn.renderedName ?? 'unknown', fn.bodyWithheldReason ?? 'body-syntax-unavailable'));
   }
+  const helpers = [...helperMap.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const unresolvedList = unresolvedRows.slice().sort((a, b) => { const ka = `${a.kind}:${a.subject}`; const kb = `${b.kind}:${b.subject}`; return ka < kb ? -1 : ka > kb ? 1 : 0; });
   const includes = [...headers].sort();
   const fallbacks = fallbackDeclarations.slice().sort();
@@ -2339,6 +2413,7 @@ export function buildCTranslationUnit(functions, options = {}) {
     ...declaredPrototypes.map((row) => row.declaration),
     ...selectedDefinitionDeclarations,
     ...emittedFallbacks,
+    ...hoistedHelpers,
   ].join('\n'));
   const needsHexAnyArgsGuard = /\b__HEX_ANY_ARGS\b/.test(anyArgsCheckText);
 
