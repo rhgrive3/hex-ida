@@ -124,7 +124,20 @@ function replacementRange(lines, term, label) {
     typeof l.text === 'string' && gotoLabelRe.test(l.text) &&
     !/\belse\b/.test(l.text) && !/[{}]/.test(l.text) &&
     (l.row === term.row || /^if\s*\(/.test(l.text)));
-  if (start >= 0) {
+  const isHeading = (l) => l.row === term.row && l.kind !== 'comment' && /^if\s*\(.+\)\s*\{$/.test(l.text || '');
+  // A bare goto may share the row of an enclosing heading. Do not borrow
+  // an earlier, already closed heading or rescan ordinary linear displays.
+  let regionStart = -1;
+  if (start > 0 && lines[start].row === term.row && /^\s*goto\b/.test(lines[start].text)) {
+    const depth = lines[start].indent || 0;
+    for (let i = start - 1; depth > 0 && i >= 0; i--) {
+      const prev = lines[i];
+      if ((prev.indent || 0) >= depth || prev.kind === 'comment' || !String(prev.text || '').trim()) continue;
+      if (isHeading(prev)) regionStart = i;
+      break;
+    }
+  }
+  if (start >= 0 && regionStart < 0) {
     let end = start + 1;
     const exitGoto = lines[end] && /^\s*goto\s+(loc_[0-9A-Fa-f]+)\s*;\s*$/.exec(lines[end].text || '');
     if (exitGoto) {
@@ -139,7 +152,7 @@ function replacementRange(lines, term, label) {
   }
 
   // Region structurer form: if (cond) { goto header; } else { ... }
-  start = lines.findIndex((l) => l.row === term.row && /^if\s*\(.+\)\s*\{$/.test(l.text || ''));
+  start = regionStart >= 0 ? regionStart : lines.findIndex(isHeading);
   if (start < 0) return null;
   let hasBackEdge = false;
   let inElse = false;
@@ -152,22 +165,30 @@ function replacementRange(lines, term, label) {
     const trimmed = text.trim();
     const lineIndent = line.indent || 0;
     if (lineIndent === indent && /^\}\s*else\b/.test(trimmed)) {
+      // Only a bare, empty else can be collapsed; preserve inline text and else-if.
+      if (inElse || !/^\}\s*else\s*\{$/.test(trimmed)) return null;
       inElse = true;
       continue;
     }
     if (lineIndent === indent && trimmed === '}') {
       if (!inElse) {
         for (let j = i + 1; j < lines.length; j++) {
-          const nt = String(lines[j]?.text || '').trim();
-          if (!nt) continue;
+          let nt = String(lines[j]?.text || '').trim();
+          while (nt.startsWith('/*')) {
+            const stop = nt.indexOf('*/', 2);
+            if (stop < 0) return null;
+            nt = nt.slice(stop + 2).trimStart();
+          }
+          if (!nt || nt.startsWith('//')) continue;
           if (/^else\b/.test(nt)) return null;
+          if (lines[j]?.kind === 'comment') continue;
           break;
         }
       }
       end = i + 1;
       break;
     }
-    if (!trimmed || line.kind === 'comment' || trimmed.startsWith('//') || /^\/\*[\s\S]*\*\/$/.test(trimmed)) continue;
+    if (!trimmed) continue;
     if (inElse) return null;
     if (backEdgeRe.test(trimmed)) {
       hasBackEdge = true;

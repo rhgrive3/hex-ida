@@ -17,10 +17,12 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 212,
+    "unresolved": 210,
     "static_intent_retained": 20,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
+    "bounded_execution_repaired_round57": 1,
+    "contract_reconciled_round57": 2,
     "bounded_execution_retained_round49": 1,
     "bounded_execution_retained_round48": 1,
     "contract_reconciled_round47": 1,
@@ -59,7 +61,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 33,
+    "reviewed_unresolved_round2": 32,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -122,9 +124,9 @@
       "selected": 48,
       "static": 25,
       "fixed": 11,
-      "retained": 56,
+      "retained": 57,
       "provisional": 0,
-      "reviewedOpen": 7,
+      "reviewedOpen": 6,
       "notSelectedOpen": 40
     },
     "5": {
@@ -171,11 +173,11 @@
       "total": 63,
       "selected": 25,
       "static": 6,
-      "fixed": 7,
-      "retained": 20,
+      "fixed": 8,
+      "retained": 21,
       "provisional": 0,
       "reviewedOpen": 6,
-      "notSelectedOpen": 24
+      "notSelectedOpen": 22
     }
   },
   "execution": {
@@ -513,7 +515,17 @@
       "blob": "89a95cdaf8655b9ef3c5c2b1f230fb06c366d65c",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round57",
+      "round57Evidence": {
+        "scope": "A33: preserve explicit signedness in ordinary displayed C expressions",
+        "baseBlob": "a31ae763d8cee5166caaff0c2903fdd6f4bc43cd",
+        "originalBlob": "78c5e6c88f48abff199328ea489ba8f0ca1447d1",
+        "mainBlob": "a31ae763d8cee5166caaff0c2903fdd6f4bc43cd",
+        "testedBlob": "6ebc7ad0439a2d4c149957f3ba0fab2f8e8464b4",
+        "replay": "cpp/tests/test_refine_metrics.cpp",
+        "replayBlob": "2756a1604bd67ce45e9a3a7bfd8d230e969afc82",
+        "matrix": "1,928→2,160/2,160 rendered cases. 2,032 expressions and 22,768 literal-value static checks in GCC and Clang. Difference-width, unknown type, unsigned shifts and normal int display unchanged. The targeted registered lane compiles and passes in isolation; not a claim of whole suite."
+      }
     },
     {
       "batch": 7,
@@ -587,7 +599,17 @@
       "blob": "3a249cb3606ee5cb93339f90d399d6719c129e0a",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round57",
+      "round57Evidence": {
+        "scope": "A40: character and operator recognition in ordinary displayed condition and step text",
+        "baseBlob": "20bbd66dcc059abd0f8a1513d38c877238a289da",
+        "originalBlob": "ed0be3c950720c210d20997e521c576efbb8f610",
+        "mainBlob": "20bbd66dcc059abd0f8a1513d38c877238a289da",
+        "testedBlob": "3a249cb3606ee5cb93339f90d399d6719c129e0a",
+        "replay": "docs/audit/repro-pr-9993-a40.cpp",
+        "replayBlob": "a688e889da09f81a4578dc1e39d610945510b15f",
+        "matrix": "47/47 fixed and 4,095/4,095 expanded displayed-text expectations. Original differences are the later explicit recognition of shift assignments. Standalone GCC replay passes; no claim of Clang translation-unit pass."
+      }
     },
     {
       "batch": 9,
@@ -5091,7 +5113,7 @@
       "blob": "4daea6100243a4e9b4f2f1a764e97343b0bafa6a",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round57",
       "round2Index": 137,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -5115,7 +5137,17 @@
       },
       "round3Id": "r137",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round57Evidence": {
+        "scope": "B252: keep displayed alternate branch bodies and comments while collapsing genuinely empty ones",
+        "baseBlob": "4486fa189255caa210a33433a4ea9a84995a72fd",
+        "originalBlob": "8ea44a2df85b9e5871eff786df701c48c08b5220",
+        "mainBlob": "aac4896478b8fcf873bd3cb902f3b62f1e112f6e",
+        "testedBlob": "a916d7c62f5d37680d1da34f93eef28594bc7386",
+        "replay": "tests/phase8/provenance/issue-9993-display-branch-captions.test.mjs",
+        "replayBlob": "3572f70aff7bd52c937c5263275f894ba94f4dba",
+        "matrix": "684 original targeted display controls retained. Heading and body with duplicate line labels, prior closed heading exclusion, and inline or separate alternate-body text preserved in final cases. Genuinely empty arms still compress. Nine focused checks pass and 15/15 test mutants detected; no additional full scan in ordinary linear form."
+      }
     },
     {
       "batch": 4,
@@ -11469,5 +11501,14 @@
     "remaining": 245,
     "provisional": 0,
     "execution": "A68 restores role names without obsolete mask positions; B243 preserves nested loop control-word ownership; B246 keeps displayed bodies after adjacent comments."
+  },
+  "round57": {
+    "head": "ca5526616fc32c7303dd3b3c33901e415237bbcc",
+    "previousLedger": "83a5c9469ada9edefac61a65d77cdb1f02b0a14f",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 242,
+    "provisional": 0,
+    "execution": "A33 keep typed expression semantics in text; A40 verify quote, parenthesis and step text recognition; B252 keep meaningful alternate branch content."
   }
 }

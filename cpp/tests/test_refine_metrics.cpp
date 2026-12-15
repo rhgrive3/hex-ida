@@ -515,6 +515,41 @@ void test_lane2_expr_tidy() {
   assert(contains(out, "u = (uintptr_t)p;"));
 }
 
+// #9993 A33: compare the public, fully rendered expression, not just the last
+// cast-cleanup rule. Earlier arithmetic simplification can hide a lost cast.
+void test_lane2_typed_expressions() {
+  auto check = [](const std::string& ret, const std::string& xt, const std::string& yt,
+                  const std::string& input, const std::string& expected) {
+    reset_native_scratch();
+    std::string out;
+    const int32_t rc = run_expr_tidy(
+        ret + " probe(" + xt + " x, " + yt + " y)", ret,
+        {{"x", xt}, {"y", yt}}, {{input, false}}, HEX_EXPR_OPT_REEXECUTABLE, &out);
+    assert(rc >= 0);
+    assert(out == expected + "\n");
+  };
+  check("int", "uint8_t", "int", "return (int8_t)x == y;", "return (int8_t)x == y;");
+  check("int", "uint16_t", "int16_t", "return y != (int16_t)x;", "return y != (int16_t)x;");
+  check("int", "int8_t", "uint8_t", "return (uint8_t)x == y;", "return (uint8_t)x == y;");
+  check("int", "uint32_t", "int64_t", "return (int32_t)x == y;", "return (int32_t)x == y;");
+  check("int", "uint32_t", "int32_t", "return (int32_t)x == y;", "return x == y;");
+  check("int", "uint64_t", "int64_t", "return (uint32_t)x == y;", "return (uint32_t)x == y;");
+  check("int", "uint32_t", "int32_t", "return (((int32_t)(x & 31)) >> 2) - y < 0;",
+        "return ((int32_t)(x & 31) >> 2) - y < 0;");
+  check("int", "int32_t", "int32_t", "return (((uint32_t)(x & 31)) >> 2) - y < 0;",
+        "return ((uint32_t)(x & 31) >> 2) - y < 0;");
+  check("uint32_t", "uint32_t", "int32_t", "return (uint32_t)(x & 31) >> 2;",
+        "return (x & 31) >> 2;");
+  check("int", "uint32_t", "int32_t", "return (int32_t)(unknown & 31) >> 2;",
+        "return (int32_t)(unknown & 31) >> 2;");
+  check("uint64_t", "uint32_t", "uint64_t", "return ~(((uint64_t)x >> 3) & 15) + (((uint64_t)x >> 3) & 15);",
+        "return ~(((uint64_t)x >> 3) & 15) + ((x >> 3) & 15);");
+  check("int", "uint32_t", "uint64_t", "return ~(((uint64_t)x >> 3) & 15) == y;",
+        "return ~(((uint64_t)x >> 3) & 15) == y;");
+  check("int", "uint64_t", "int", "printf(\"%*u\", y, (uint32_t)x);", "printf(\"%*u\", y, (uint32_t)x);");
+  check("int", "uint32_t", "int", "printf(\"%u\", (uint32_t)x);", "printf(\"%u\", x);");
+}
+
 // ===========================================================================
 // Lane 3: Conditional Back-Edge `do-while` (`hex_struct_loops`)
 // ===========================================================================
@@ -850,6 +885,7 @@ void test_resource_safety_oom_and_budget() {
 int main() {
   test_lane1_and_lane6_style_core();
   test_lane2_expr_tidy();
+  test_lane2_typed_expressions();
   test_lane3_struct_loops();
   test_lane4_frame_promote();
   test_lane5_ptr_array_stack_buf();

@@ -434,6 +434,14 @@ static uint32_t strip_sink_ptr_u64(TidyCtx& c, uint32_t nid) {
   return strip_safe_ptr_u64(c, nid);
 }
 
+// Integer promotion may reveal a sign change even if both forms end up
+// with the same common type. Apply the equality rule before either pass
+// discards the cast, not just during final expression cleanup.
+static bool can_drop_same_width_eq_cast(const Type& cast, const Type& inner, const Type& other) {
+  return is_int(cast) && is_int(inner) && cast.w == inner.w &&
+         (cast.s == inner.s || (cast.w >= 32u && is_int(other) && other.w <= cast.w));
+}
+
 // `tidyBin(op, l, r)` (ida-expr.js L1853-2144)
 static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r, bool under_bitnot = false) {
   if (!valid_node(c, l) || !valid_node(c, r)) return kNoNode;
@@ -505,7 +513,9 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r, bool under_
       if (c.pool.nodes[le].kind == NK_BIN && c.pool.nodes[le].text.eq_c("&")) {
         Type ct = parse_type_arena(c.arena, c.pool.nodes[l].text);
         Type et = c.type_of(le, nullptr);
-        if (is_int(ct) && ct.w == 32u && is_int(et) && et.w == 32u && (ct.s || !et.s)) {
+        // A nonnegative mask does not make the shifted result's sign
+        // irrelevant to its parent (e.g. a subtraction followed by < 0).
+        if (is_int(ct) && ct.w == 32u && is_int(et) && et.w == 32u && ct.s == et.s) {
           NumVal mv = (c.pool.nodes[c.pool.nodes[le].b].kind == NK_NUM)
               ? parse_num_val(c.pool.nodes[c.pool.nodes[le].b].text)
               : ((c.pool.nodes[c.pool.nodes[le].a].kind == NK_NUM)
@@ -760,6 +770,8 @@ static uint32_t tidy_bin(TidyCtx& c, Str op, uint32_t l, uint32_t r, bool under_
       Type et = c.type_of(c.pool.nodes[side].a, nullptr);
       Type ot = c.type_of(other, nullptr);
       if (!is_int(t) || !is_int(et) || !is_int(ot) || t.w < et.w) return side;
+      if ((op.eq_c("==") || op.eq_c("!=")) && t.w == et.w &&
+          !can_drop_same_width_eq_cast(t, et, ot)) return side;
       Type bc = arith_type(t, ot);
       Type ac = arith_type(et, ot);
       if (is_int(bc) && same_type(c.arena, bc, ac) && (same_type(c.arena, t, bc) || !et.s || t.s)) {
@@ -1701,8 +1713,7 @@ static uint32_t strip_same_width_eq_casts(TidyCtx& c, uint32_t nid, uint32_t dep
           Type ct = parse_type_arena(c.arena, c.pool.nodes[side].text);
           Type it = c.type_of(c.pool.nodes[side].a, nullptr);
           Type rt = c.type_of(other, nullptr);
-          if (is_int(ct) && is_int(it) && ct.w == it.w &&
-              (ct.s == it.s || (ct.w >= 32u && is_int(rt) && rt.w <= ct.w))) {
+          if (can_drop_same_width_eq_cast(ct, it, rt)) {
             return c.pool.nodes[side].a;
           }
           return side;
