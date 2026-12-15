@@ -1785,6 +1785,7 @@ struct LoweringCtx {
         call && call->type.equals(call_ret_plans->get(idx).call_ret_type);
     if ((result_unknown || capture) && !display_abi_gaps && (!stack_unknown || transfer_stack) && !simd_unknown &&
         (capture || site->indirect_result_offset < 0) && frame_size &&
+        (!capture || site->captured_x8 != CapturedX8::Unresolved) &&
         // #10016 / 4935504272, test_bridge_pointer_result. Only the
         // stack bridge restores X20 before BLR. Even the first direct
         // call can read Swift self instead of the helper descriptor.
@@ -1889,6 +1890,7 @@ struct LoweringCtx {
             // declaration for the consumer (1063, 2379, 2617).
             if (capture && site->captured_x8 != CapturedX8::None) {
               bound->flags |= kCExprFlagCapturedX8;
+              bound->captured_x8_lane = site->captured_x8_lane;
               // #10016 / 4937271996, test_opaque_stack_chain.
               // A direct-only chain has no BLR to request the ninth
               // lane on its behalf. Save it at the producer as well.
@@ -8945,7 +8947,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             if (src && !src->has_proto && src->capture_call_outputs && src->pass_entry_vectors &&
                 (!src->outgoing_frame_bytes || (lctx.private_stack_bytes &&
                  src->outgoing_frame_bytes == frame_size)) && !input.insts[v.src0].dead &&
+                // #10016 / 4937295517, test_forward_captured_x8.
+                // Both bridge kinds save X8. The edge-specific check
+                // below must still identify the last bank writer.
                 (src->captured_x8 == SsaCallSite::CapturedX8::LoadedTarget ||
+                 src->captured_x8 == SsaCallSite::CapturedX8::Direct ||
                  (src->sret_value_id < inst_count && !input.insts[src->sret_value_id].dead)) &&
                 (lhs_ty.ptr_depth || lhs_ty.kind == CTYPE_PTR || (lhs_ty.width_bits == 64u &&
                  (lhs_ty.kind == CTYPE_INT || lhs_ty.kind == CTYPE_UINT)))) {
@@ -9325,6 +9331,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     return lctx.forward_entry_vectors && ve.kind == IR_VAR_PARAM &&
            ve.slot >= kSlotV0 && ve.slot < kSlotV0 + 8u;
   };
+  // #10016 / 4937306206, test_loaded_x8_paths. LDR X8; BLR X8
+  // needs no entry X8, but a conditional STR X0,[X19] still needs
+  // the physical X19. Appending a C parameter would read caller SP.
+  if (!self_call_count && !recursive_entry && lctx.forward_entry_vectors &&
+      lctx.needs_gp_bank && (lctx.captured_gp || lctx.forward_captured_x8)) {
+    for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl)
+      if (callee_in_used[sl]) lctx.entry_stub_saves_x8 = true;
+  }
   // #10016 / 4936074143, test_vector_entry_x8_local_view.
   // STR X0,[X8] and a BL may both read the original X8 (corpus
   // 2334). A ninth integer parameter would read the caller's stack.
@@ -9798,6 +9812,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if ((lctx.private_stack_bytes || lctx.entry_stub_saves_x8) && !self_call_count) {
     for (uint32_t r = 19u; r <= 30u; ++r)
       if (callee_in_used[kSlotX0 + r]) func_ast.arm64_stack_saved_gp |= 1u << r;
+    for (uint32_t r = 8u; r <= 15u; ++r)
+      if (callee_in_used[kSlotV0 + r]) func_ast.arm64_stack_saved_fp |= 1u << (r - 8u);
   }
   if (input.hfa_count) {
     // #10016 / 4933638775, test_display_local_hfa_candidates.

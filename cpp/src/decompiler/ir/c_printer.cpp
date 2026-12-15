@@ -1803,9 +1803,11 @@ class CPrinter {
         renamed_main_ = hex::StringView{};
       }
       if (opts_.ambiguous_return) emit_c("/* unresolved GP/FP return */ ");
-      if (func.arm64_hfa_prefix || call_decls.needs_entry_stub())
+      const bool entry_stub = call_decls.needs_entry_stub() || func.arm64_stack_saved_gp ||
+                              func.arm64_stack_saved_fp;
+      if (func.arm64_hfa_prefix || entry_stub)
         body_name_ = private_name("hex_body_", emitted_name);
-      if (call_decls.needs_entry_stub()) {
+      if (entry_stub) {
         entry_x8_ = private_name("hex_entry_x8");
         entry_x20_ = private_name("hex_entry_x20");
       }
@@ -1814,7 +1816,7 @@ class CPrinter {
         emit_ch(' ');
         emit_sv(body ? body_name_ : emitted_name);
         emit_ch('(');
-        const uint32_t count = call_decls.needs_entry_stub() && func.param_count > 10u ? 10u : func.param_count;
+        const uint32_t count = entry_stub && func.param_count > 10u ? 10u : func.param_count;
         if (func.param_count == 0u || !func.params) {
           emit_c("void");
         } else {
@@ -1827,7 +1829,7 @@ class CPrinter {
             }
           }
         }
-        if (body && call_decls.needs_entry_stub()) {
+        if (body && entry_stub) {
           emit_c(", void *");
           emit_sv(entry_x8_);
           emit_c(", uint64_t ");
@@ -1843,12 +1845,12 @@ class CPrinter {
       if (func.arm64_hfa_prefix) {
         // No shorter public prototype: only the private implementation
         // returns a statically known prefix of the register result.
-        if (call_decls.needs_entry_stub()) { declaration_conflict_ = true; return; }
+        if (entry_stub) { declaration_conflict_ = true; return; }
         emit_hfa_entry(func, emitted_name);
         emit_c("__attribute__((used, noinline)) static ");
       }
       signature(func.arm64_hfa_prefix != 0u);
-      if (call_decls.needs_entry_stub()) {
+      if (entry_stub) {
         emit_c(");\n");
         emit_stack_entry(func, emitted_name);
         emit_c("__attribute__((used, noinline)) static ");
@@ -2224,11 +2226,14 @@ class CPrinter {
   // banks. Any captured spill inputs follow the private X8/X20 pair.
   void emit_stack_entry(const CFuncAst& func, hex::StringView name) {
     const uint32_t saved = func.arm64_stack_saved_gp;
-    const uint32_t count = __builtin_popcount(saved);
+    const uint32_t saved_fp = func.arm64_stack_saved_fp;
+    const uint32_t gp_count = __builtin_popcount(saved);
+    const uint32_t count = gp_count + __builtin_popcount(saved_fp);
     bool layout = func.params && func.param_count == 10u + count;
     for (uint32_t i = 10u; layout && i < func.param_count; ++i) {
       const auto& t = func.params[i].type;
-      layout = is_data_ptr(t) || (is_gp_int(t) && t.width_bits == 64u);
+      layout = i < 10u + gp_count ? is_data_ptr(t) || (is_gp_int(t) && t.width_bits == 64u)
+                                  : !t.ptr_depth && t.kind == CTYPE_FLOAT && t.width_bits == 64u;
     }
     for (uint32_t i = 0u; layout && i < 10u; ++i) {
       const CType& t = func.params[i].type;
@@ -2261,6 +2266,18 @@ class CPrinter {
     for (uint32_t reg = 19u; reg <= 30u; ++reg) {
       if (!(saved & (1u << reg))) continue;
       emit_c("        \"str x");
+      emit_u64_dec(reg);
+      emit_c(", [sp, #");
+      emit_u64_dec(off);
+      emit_c("]\\n\"\n");
+      off += 8u;
+    }
+    // #10016 / 4937295478, test_x8_memory_address. ST1 {V8.D}[0]
+    // needs the caller's low 64 bits. The two HVA groups have
+    // exhausted V0..V7, so the private doubles follow the GP saves.
+    for (uint32_t reg = 8u; reg <= 15u; ++reg) {
+      if (!(saved_fp & (1u << (reg - 8u)))) continue;
+      emit_c("        \"str d");
       emit_u64_dec(reg);
       emit_c(", [sp, #");
       emit_u64_dec(off);
@@ -2520,14 +2537,17 @@ class CPrinter {
       // #10016 / 4937068357, test_direct_x8_chain. Only a proven
       // producer can supply lane 8. A missing edge must not turn
       // a saved register into a null pointer.
-      if (!(e->flags & kCExprFlagCapturedX8) || !cur_func_ || !cur_func_->arm64_capture_x8 ||
+      if (!(e->flags & kCExprFlagCapturedX8) || e->captured_x8_lane > 8u ||
+          !cur_func_ || !cur_func_->arm64_capture_x8 ||
           !call_decls_ || !call_decls_->needs_gp_bank()) {
         declaration_conflict_ = true;
         return;
       }
       emit_c("(void*)");
       emit_sv(cur_func_->arm64_x8_gp_name);
-      emit_c("[8]");
+      emit_ch('[');
+      emit_u64_dec(e->captured_x8_lane);
+      emit_ch(']');
     } else emit_ch('0');
     for (uint32_t j = gp + first; j < e->arg_count; ++j) {
       emit_c(", &");

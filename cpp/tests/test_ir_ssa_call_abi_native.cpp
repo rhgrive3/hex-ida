@@ -8296,7 +8296,7 @@ static void test_x8_capture_join() {
 
 // #10016, corpus 2441. The second call reads the register left
 // by BLR X8, then supplies its own X8 to the merge. A new MOV
-// replaces the first result, and an unrelated BL must break the chain.
+// replaces the first result. A second captured BL supplies a fresh X8.
 static void test_forward_captured_x8() {
   for (unsigned mode = 0u; mode < 6u; ++mode) {
     const uint32_t load = mode == 3u ? 0xb9400008u : mode == 4u ? 0xf9400009u : 0xf9400008u;
@@ -8310,7 +8310,7 @@ static void test_forward_captured_x8() {
         0xa9427bfdu, enc_add_sp(48u), enc_ret()};
     IrV2Result r{};
     const auto status = recompile_x8_calls(words, r);
-    if (mode >= 3u) {
+    if (mode == 3u || mode == 4u) {
       CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
       continue;
     }
@@ -8320,6 +8320,10 @@ static void test_forward_captured_x8() {
                                             "sub_1000DC, (void*)hex_gp[8],") : nullptr;
     if (mode < 2u) CHECK(std::strstr(r.text, "extern uint64_t sub_1000DC();"));
     CHECK(next);
+    if (mode == 5u) {
+      const auto* middle_call = std::strstr(target, "sub_100198, (void*)hex_gp[8],");
+      CHECK(middle_call && middle_call < next);
+    }
     const auto* saved = std::strstr(next, "v2 = (uint64_t)hex_gp[8];");
     CHECK(saved && std::strstr(saved, "sub_1000AC, (void*)v2,"));
     if (mode == 0u) {
@@ -8330,6 +8334,57 @@ static void test_forward_captured_x8() {
       CHECK(recompile_x8_calls(words, r, &til) == HEX_OK && r.validate.ok);
       CHECK(std::strstr(r.text, "hex_gp, (void*)hex_gp_1[8],"));
     }
+  }
+}
+
+// #10016 / 4937295500, 4937306206. The BLR result survives two
+// branches or a conditional non-stack store. A BLR through an
+// unrelated register on one path cannot supply a known bank.
+static void test_loaded_x8_paths() {
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u), 0xb40000e0u,
+        0xf9400008u, enc_blr(8u), mode ? enc_cbz(0u, 2) : 0x14000001u,
+        mode == 2u ? enc_blr(9u) : mode ? enc_str_x_rn(0u, 19u) : 0x14000001u,
+        enc_bl(48), 0x14000003u, enc_mov_x(8u, 1u), enc_bl(56), enc_bl(32),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode == 2u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    if (mode == 1u) {
+      CHECK(std::strstr(r.text, "str x19, [sp, #16]"));
+      CHECK(std::strstr(r.text, "*in_x19 = "));
+    }
+    const auto* consumer = std::strstr(r.text, "sub_1000E0, (void*)hex_gp[8],");
+    CHECK(consumer && std::strstr(consumer, "v2 = (uint64_t)hex_gp[8];"));
+    CHECK(std::strstr(consumer, "sub_1000B0, (void*)v2,"));
+  }
+}
+
+// #10016, MOV X8,X1 selects a different saved register than an
+// untouched X8. X9 is outside the captured bank.
+static void test_stack_x8_source_lane() {
+  for (unsigned lane : {1u, 7u, 8u, 9u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(32u), 0xa9017bfdu, enc_add_x_sp(29u, 16u), enc_str_x_sp(1u, 8u),
+        enc_mov_x(0u, 2u), enc_bl(32), lane == 8u ? 0xd503201fu : enc_mov_x(8u, lane),
+        enc_ldr_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 8u),
+        0xa9417bfdu, enc_add_sp(32u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (lane == 9u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, lane == 1u ? "sub_100120, (void*)hex_gp[1]," :
+                              lane == 7u ? "sub_100120, (void*)hex_gp[7]," :
+                                           "sub_100120, (void*)hex_gp[8],"));
   }
 }
 
@@ -8365,7 +8420,7 @@ static void test_direct_x8_chain() {
 // #10016, corpus 2356 and 2412. Only one arm crosses two extra
 // blocks. A second BL kills the saved value. MOV X8,#3 replaces it.
 static void test_x8_capture_through_branches() {
-  for (uint32_t middle : {0x14000001u, enc_bl(98), 0xd2800068u}) {
+  for (uint32_t middle : {0x14000001u, enc_bl(98), 0xd2800068u, enc_blr(9u)}) {
     const uint32_t words[] = {
         enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u), 0xb40000c0u,
         enc_mov_x(8u, 2u), enc_bl(48), 0x14000001u, middle, 0x14000003u,
@@ -8374,7 +8429,7 @@ static void test_x8_capture_through_branches() {
         0xa9427bfdu, enc_add_sp(48u), enc_ret()};
     IrV2Result r{};
     const auto status = recompile_x8_calls(words, r);
-    if (middle == enc_bl(98)) {
+    if (middle == enc_blr(9u)) {
       CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
       continue;
     }
@@ -8382,7 +8437,11 @@ static void test_x8_capture_through_branches() {
     const char* save = std::strstr(r.text, "= (uint64_t)hex_gp[8];");
     CHECK(save);
     const auto* other = std::strstr(save + 1u, "= (uint64_t)hex_gp[8];");
-    CHECK((other != nullptr) == (middle == 0x14000001u));
+    CHECK((other != nullptr) == (middle != 0xd2800068u));
+    if (middle == enc_bl(98)) {
+      const char* last = std::strstr(r.text, "sub_1001A4, (void*)hex_gp[8],");
+      CHECK(last && std::strstr(last, "= (uint64_t)hex_gp[8];"));
+    }
     CHECK(std::strstr(save, "sub_1000AC, (void*)v2, &in_q0_q3"));
     if (!other) CHECK(std::strstr(r.text, "v2 = 3;"));
   }
@@ -8721,6 +8780,36 @@ static void test_x8_store_only_status() {
     CHECK(std::strstr(r.text, "sub_10009C, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}"));
     CHECK(std::strstr(r.text, address ? "*v7 = a1;" : "*a1 = v7;"));
     CHECK(std::strstr(r.text, "return v9;"));
+  }
+}
+
+// #10016 / 4937295478. ST1 {V8.D}[0],[X0] and LDAR XZR,[X0]
+// both consume the address in X0. Only the low halves of V8..V15
+// survive opaque calls. A full vector or an upper lane is unknown.
+static void test_x8_memory_address() {
+  for (uint32_t memory : {0x0d008408u, 0x0d00840fu, 0xc8dffc1fu, 0x4d008408u, 0x4c007008u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(64u), 0xa9024ff4u, 0xa9037bfdu, enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u), enc_mov_x(0u, 1u), enc_bl(46),
+        0xd2800041u, enc_add_x_sp(8u, 0u), enc_bl(30), memory,
+        enc_ldr_x_sp(0u, 24u), 0xa9437bfdu, 0xa9424ff4u, enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (memory == 0x4d008408u || memory == 0x4c007008u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const auto* call = std::strstr(r.text, "sub_10009C, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}");
+    CHECK(call);
+    if (memory == 0xc8dffc1fu) {
+      CHECK(std::strstr(call, "__atomic_load_n((uint64_t*)v7,"));
+    } else {
+      const bool d8 = memory == 0x0d008408u;
+      CHECK(std::strstr(r.text, d8 ? "str d8, [sp, #16]" : "str d15, [sp, #16]"));
+      CHECK(std::strstr(call, "__hex_neon_st_lane((void*)v8,"));
+      CHECK(std::strstr(call, d8 ? ".from = in_v8 }).to, 8, 0);" : ".from = in_v15 }).to, 8, 0);"));
+    }
   }
 }
 
@@ -9284,6 +9373,7 @@ int main() {
   test_x8_status_after_call();
   test_entry_symbol_collisions();
   test_x8_store_only_status();
+  test_x8_memory_address();
   test_vector_entry_x8_local_view();
   test_stack_entry_x8_local_view();
   test_x8_zero_q0_after_call();
@@ -9294,6 +9384,8 @@ int main() {
   test_x8_capture_through_branches();
   test_forward_captured_x8();
   test_direct_x8_chain();
+  test_loaded_x8_paths();
+  test_stack_x8_source_lane();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();

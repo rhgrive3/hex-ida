@@ -134,7 +134,7 @@ struct SsaCallSite {
   uint8_t restore_entry_gp;     // All reaching values equal the original input.
   bool zero_q0;                 // Explicit scalar +0 before a local X8 call.
   bool vector_bank_inout;       // V0..V7 are updated at each call in this group.
-  enum class CapturedX8 : uint8_t { None, LoadedTarget, Direct };
+  enum class CapturedX8 : uint8_t { None, LoadedTarget, Direct, Unresolved };
   CapturedX8 captured_x8;       // Proven source of the incoming bank lane.
   // Negative entry-SP displacement for a direct, register-only call
   // whose X8 buffer is independent or shared with another local address.
@@ -142,6 +142,7 @@ struct SsaCallSite {
   uint32_t variadic_arg_count;
   uint32_t variadic_arg_ids[16];
   bool is_variadic;
+  uint8_t captured_x8_lane;     // Source register before a possible MOV X8,Xn.
   uint32_t fixed_param_count;
 };
 

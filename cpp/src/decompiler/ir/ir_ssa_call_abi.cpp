@@ -2810,9 +2810,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         // and STR X19,[X0] consume the GP result. Neither the store's
         // memory token nor an incoming memory PHI is a use of X0.
         if (v.reg_class == REG_CLASS_MEM) {
-          if (v.op == OP_MEM_STORE || v.op == OP_ATOMIC_STORE) {
+          // #10016 / 4937295478, test_x8_memory_address. ST1 and
+          // LDAR XZR still consume the address returned in X0.
+          if (v.op == OP_MEM_LOAD || v.op == OP_LOAD || v.op == OP_MEM_STORE ||
+              ir_op_is_atomic(v.op) || v.op == OP_NEON_INTRINSIC) {
             mark(v.src0);
-            mark(v.src1);
+            if (v.op == OP_MEM_STORE || v.op == OP_ATOMIC_STORE ||
+                v.op == OP_ATOMIC_RMW || v.op == OP_ATOMIC_CAS) mark(v.src1);
+            if (v.op == OP_ATOMIC_CAS) mark(v.src2);
           }
           continue;
         }
@@ -2860,7 +2865,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   // #10016, test_forward_captured_x8 (2441). LDR X8,[X0] and
   // BLR X8 establish the input, but the next BL receives the X8
   // left by BLR. Require the same producer as the forwarded Q1
-  // and a direct path from the loaded target to this call.
+  // and the register bank saved by that producer.
   // #10016 / 4937068357, test_direct_x8_chain. After BLR X8,
   // BL A, BL B, the register observed by B comes from A. Reject
   // an untracked clobber instead of passing zero to B.
@@ -2869,13 +2874,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     auto& site = sites[j];
     if (!site.capture_call_outputs || !site.pass_entry_vectors || site.forwards_entry_x8 ||
         site.sret_value_id != kNoVal) continue;
+    site.captured_x8 = CapturedX8::Unresolved;
     if (!scratch.call_snap_by_inst) continue;
     const auto* before = scratch.call_snap_by_inst[site.call_inst_id];
     if (!before || before->gp[8] >= fn.num_insts || before->vec[1] >= fn.num_insts) continue;
     const auto& x = fn.insts[before->gp[8]];
     const auto& q = fn.insts[before->vec[1]];
     if (x.op != OP_CALL_CLOBBER || x.subop != CLOBBER_FULL || x.reg_class != REG_CLASS_GP ||
-        x.imm != 8u || x.width != 64u || x.src0 >= fn.num_insts ||
+        x.imm > 8u || x.width != 64u || x.src0 >= fn.num_insts ||
         q.op != OP_CALL_CLOBBER || q.subop != CLOBBER_FULL || q.reg_class != REG_CLASS_VEC ||
         q.imm != 1u || q.src0 != x.src0) continue;
     // The Q1 proof in capture_predecessors already follows the
@@ -2892,14 +2898,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         call.src0 == prev.sret_value_id && call.src0 < fn.num_insts && !fn.insts[call.src0].dead &&
         fn.insts[call.src0].op == OP_MEM_LOAD && fn.insts[call.src0].mem_bytes == 8u;
     if (!loaded && call.op != OP_CALL) continue;
-    if (loaded) {
-      // Preserve the loaded-target proof for PHI sources.
-      const auto src = call.block, dst = fn.insts[site.call_inst_id].block;
-      if (lo + 1u != j || src >= fn.num_blocks || dst >= fn.num_blocks) continue;
-      if (src != dst && (dst == 0u || !fn.pred_off || !fn.pred_src ||
-          fn.pred_off[dst + 1u] != fn.pred_off[dst] + 1u || fn.pred_off[dst] >= fn.num_edges ||
-          fn.pred_src[fn.pred_off[dst]] != static_cast<int32_t>(src))) continue;
-    }
+    // #10016 / 4937295500, 4937306206, test_loaded_x8_paths.
+    // Both SSA inputs directly name the last writer. Any intervening
+    // call defines a fresh Q1 clobber, even on one arm of a branch.
+    // Unrelated calls may lie between these sites in the table.
+    // #10016, test_stack_x8_source_lane. MOV X8,X1 after BL
+    // uses the saved X1, even if X1 is rewritten before the next
+    // call. Reject registers outside the producer's snapshot.
+    site.captured_x8_lane = static_cast<uint8_t>(x.imm);
     site.captured_x8 = loaded ? CapturedX8::LoadedTarget : CapturedX8::Direct;
   }
 

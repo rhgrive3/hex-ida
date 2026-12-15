@@ -224,6 +224,7 @@ struct CExpr {
   CExpr* third = nullptr;     // ternary else_expr
   CExpr** args = nullptr;     // CEXPR_CALL arguments
   uint32_t arg_count = 0u;
+  uint8_t captured_x8_lane = 0u;  // Only for a call marked kCExprFlagCapturedX8.
   const CFuncSig* call_sig = nullptr;  // optional canonical prototype for direct CEXPR_CALL
 };
 
@@ -336,6 +337,7 @@ struct CFuncAst {
   uint32_t arm64_stack_padding = 0u;  // Reserved above the copied prefix, below the frame record.
   uint8_t arm64_hfa_prefix = 0u;  // Locally defined lanes. Preserve the remaining Q registers through Q3.
   uint8_t arm64_hfa_saved_fp = 0u;  // D8..D15 read by the private HFA body.
+  uint8_t arm64_stack_saved_fp = 0u;  // Low halves of V8..V15, after saved GP inputs.
   uint32_t arm64_stack_saved_gp = 0u;  // Private entry registers after the two HVA groups.
   bool arm64_q_helpers = false;
   bool arm64_neon_tail_helpers = false;
