@@ -2332,7 +2332,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     sites[j].pass_entry_vectors = sites[j].forwards_entry_vectors;
     if (sites[j].indirect_result_offset < 0) ++result_count;
   }
-  if (result_count > 1u) {
+  if (result_count != 0u) {
     // A declaration must be consistent for each target. A vector value
     // reaching a different target also requires both ends to use the
     // bridge. Keep failures local to those connected calls (#10016,
@@ -2383,22 +2383,33 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (site.forwards_entry_vectors) continue;
       const auto id = site.call_inst_id;
       const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);
+      // A loop header may be the only consumer of an entry lane. Also
+      // visit every producer on mixed PHIs, even when an earlier leaf
+      // cannot be captured (test_x8_repeated_target_vectors).
       bool tracked = snap != nullptr;
-      for (uint32_t r = 0u; r < kCallSnapVecRegs && tracked; ++r) {
-        tracked = all_reaching_leaves(fn, snap->vec[r], scratch.ms, [&](const IrInst& def) {
-          if (def.reg_class != REG_CLASS_VEC || def.imm != r) return false;
-          if (def.op == OP_PARAM) return true;
-          if (def.op != OP_CALL_CLOBBER) return false;
-          uint32_t lo = 0u, hi = result_count;
-          while (lo < hi) {
-            const uint32_t mid = lo + (hi - lo) / 2u;
-            if (flow[mid].site->call_inst_id < def.src0) lo = mid + 1u;
-            else hi = mid;
+      for (uint32_t r = 0u; snap && r < kCallSnapVecRegs; ++r) {
+        const bool walked = all_reaching_leaves(fn, snap->vec[r], scratch.ms, [&](const IrInst& def) {
+          if (def.reg_class != REG_CLASS_VEC || def.imm != r) {
+            tracked = false;
+          } else if (def.op == OP_PARAM) {
+            flow[root(j)].entry = true;
+          } else if (def.op == OP_CALL_CLOBBER) {
+            uint32_t lo = 0u, hi = result_count;
+            while (lo < hi) {
+              const uint32_t mid = lo + (hi - lo) / 2u;
+              if (flow[mid].site->call_inst_id < def.src0) lo = mid + 1u;
+              else hi = mid;
+            }
+            if (lo < result_count && flow[lo].site->call_inst_id == def.src0)
+              link(j, lo);
+            else
+              tracked = false;
+          } else {
+            tracked = false;
           }
-          if (lo == result_count || flow[lo].site->call_inst_id != def.src0) return false;
-          link(j, lo);
           return true;
         });
+        if (!walked) tracked = false;
       }
       if (!tracked) flow[root(j)].untracked = true;
     }

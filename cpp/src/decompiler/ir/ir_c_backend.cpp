@@ -1716,12 +1716,14 @@ struct LoweringCtx {
     // to X8 without guessing a C struct size or moving the GP prefix.
     // Clang lowers a single swift_indirect_result to X8 on AArch64.
     // Shared buffers use the register bridge instead of a noalias
-    // call. A live scalar result or site cast needs a different signature.
+    // call. A live X0 also needs the bridge, independently of aliasing
+    // or use of the vector outputs (test_x8_local_result_binding).
+    const bool bridge = site && (site->vector_bank_inout || (value_uses && value_uses[idx]));
     if (result_unknown && !display_abi_gaps && !stack_unknown && !simd_unknown &&
         site->indirect_result_offset < 0 && frame_size &&
-        (!site->vector_bank_inout || site->pass_entry_vectors) &&
+        (!bridge || site->pass_entry_vectors) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
-        value_uses && (!value_uses[idx] || (site->vector_bank_inout && call &&
+        value_uses && (!value_uses[idx] || (call &&
             !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
             call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->lhs && !call->call_sig && !call->flags &&
@@ -1742,7 +1744,7 @@ struct LoweringCtx {
         }
         // #10016, test_x8_gp_register_bits. LDRSB W1 and LDRSB X1
         // both lower to int8_t. Only the W write clears bits 63..32.
-        if (site->vector_bank_inout && !arg->type.ptr_depth && arg->type.kind != CTYPE_PTR) {
+        if (bridge && !arg->type.ptr_depth && arg->type.kind != CTYPE_PTR) {
           const uint32_t fallback[] = {ins.src0, ins.src1, ins.src2};
           const uint32_t id = a < ins.call_arg_cnt && call_args && ins.call_arg_off <= call_arg_count &&
               a < call_arg_count - ins.call_arg_off ? call_args[ins.call_arg_off + a] :
@@ -1776,7 +1778,7 @@ struct LoweringCtx {
         const CType result = value_uses[idx] ? call->type : CType::void_t();
         CExpr* bound = builder->make_call(call->text, args, n, result, ins.pc, ins.block);
         if (bound) {
-          bound->call_sig = builder->make_func_sig(CType::void_t(), params, n, false, true, site->vector_bank_inout);
+          bound->call_sig = builder->make_func_sig(CType::void_t(), params, n, false, true, bridge);
           if (bound->call_sig) {
             forward_entry_vectors |= forward;
             return bound;

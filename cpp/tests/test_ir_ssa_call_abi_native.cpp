@@ -7398,6 +7398,13 @@ static void test_x8_local_result_binding() {
       CHECK(std::strstr(r.text, "void* __attribute__((swift_indirect_result)), uint64_t, hex_ret_v128x4_t, hex_ret_v128x4_t)"));
       CHECK(std::strstr(r.text, "sub_100094(stack_frame + 8, a2, in_q0_q3, in_q4_q7);"));
       CHECK((r.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    } else if (c == 1u) {
+      // The callee writes through X8 and returns a separate X0 status.
+      CHECK(st == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, " = hex_call_x8_gp1(a2, &(hex_vector_call)"));
+      CHECK(std::strstr(r.text, "sub_100094, stack_frame + 8, &in_q0_q3, &in_q4_q7}"));
+      CHECK(std::strstr(r.text, "return v4 + v6;"));
+      CHECK(!std::strstr(r.text, "unresolved X8"));
     } else {
       CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok && r.failed_stage == IRV2_VALIDATE);
     }
@@ -7543,6 +7550,39 @@ static void test_x8_repeated_target_vectors() {
       CHECK(status == HEX_OK && r.validate.ok);
       CHECK(std::strstr(r.text, "sub_1000B8(stack_frame + 8, 0);"));
       CHECK(std::strstr(r.text, "hex_call_x8_gp1(a2, &(hex_vector_call)"));
+    }
+  }
+  // An ordinary BL on the last PHI arm cannot hide an X8 producer
+  // on the other arm. The joined callee would lose the updated bank.
+  const uint32_t mixed[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xb4000120u,
+      enc_mov_x(0u, 1u), enc_add_x_sp(8u, 8u), enc_bl(32),
+      enc_ldr_x_sp(0u, 24u), enc_add_x_sp(8u, 8u), enc_bl(29),
+      enc_ldr_x_sp(0u, 24u), 0x14000003u, enc_bl(64), 0xd2800000u,
+      enc_add_x_sp(8u, 8u), enc_bl(32), enc_ldr_x_sp(0u, 24u),
+      0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  // One static BL can consume entry values and its own previous outputs.
+  const uint32_t loop[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, enc_mov_x(0u, 1u),
+      enc_add_x_sp(8u, 8u), enc_bl(32), enc_ldr_x_sp(0u, 24u),
+      0xb5ffffa0u, 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  for (bool cyclic : {true, false}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = cyclic ? loop : mixed;
+    in.word_count = cyclic ? sizeof(loop) / sizeof(loop[0]) : sizeof(mixed) / sizeof(mixed[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (cyclic) {
+      CHECK(st == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "sub_100094, stack_frame + 8, &in_q0_q3, &in_q4_q7}"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
     }
   }
   // An unrelated BL between same-target calls can overwrite every lane.
