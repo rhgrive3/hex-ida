@@ -6875,6 +6875,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     if (!changed) break;
   }
+  uint8_t* call_q_phi = nullptr;
   auto scalar_fp_lane_width = [](const IrInst& u) -> uint8_t {
     switch (u.op) {
       case OP_FP_ADD:
@@ -7002,6 +7003,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (input.phi_args && u.phi_cnt > 0u) {
       const bool scalar_vec_phi = (u.op == OP_PHI && u.reg_class == REG_CLASS_VEC && vec128_wide[i] == 0u);
       bool scalar_vec_phi_bitcopy_ok = false;
+      bool full_q_phi = false;
       if (scalar_vec_phi && u.phi_off <= input.phi_arg_count &&
           u.phi_cnt <= input.phi_arg_count - u.phi_off) {
         // Require a bit-preserving destination type and valid bit-copyable
@@ -7010,6 +7012,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         CAstBuilder probe_b(&scratch_arena);
         const CType dst_ty = resolve_inst_ctype(probe_b, input.insts, inst_count, i,
                                                 input.types, input.call_abi, false);
+        full_q_phi = u.width == 128u && dst_ty.width_bits == 128u &&
+                     !dst_ty.ptr_depth && dst_ty.kind == CTYPE_CUSTOM &&
+                     dst_ty.custom_name == hex::StringView("hex_vec128_t", 12u);
         const bool dst_ok =
             dst_ty.ptr_depth == 0u &&
             ((dst_ty.kind == CTYPE_CUSTOM &&
@@ -7158,6 +7163,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (p < input.phi_arg_count && !proven_guessed_q_arg(input.phi_args[p].val)) {
           const uint32_t arm = follow_copies(input.insts, inst_count, input.phi_args[p].val);
           if (scalar_vec_phi_bitcopy_ok && is_narrow_neon_val(arm)) continue;
+          // #10016, test_call_q_phi. LDR Q0 on one path
+          // and a call on the other can both deliver all 128 bits.
+          // Check every edge once the call return plan is available.
+          if (full_q_phi && arm < inst_count && vec128_wide[arm]) {
+            if (!call_q_phi) {
+              call_q_phi = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count);
+              if (!call_q_phi) {
+                res.arena_oom = true;
+                res.arena_bytes_used = out_arena.used() - arena_start;
+                return res;
+              }
+            }
+            call_q_phi[i] = 1u;
+            continue;
+          }
           check_use(input.phi_args[p].val);
         }
       }
@@ -7656,6 +7676,40 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     }
   }
+  // #10016, corpus 1051. The vector PHI already bit-copies its
+  // operands. A clobber is usable only if that exact SSA value was
+  // bound by the producer as a full Q result, never a scalar S/D.
+  if (call_q_phi) {
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      if (!call_q_phi[i]) continue;
+      const auto& phi = input.insts[i];
+      bool has_result = false;
+      auto full_q_edge = [&](uint32_t raw) {
+        const uint32_t id = follow_copies(input.insts, inst_count, raw);
+        if (id >= inst_count) return false;
+        const auto& arm = input.insts[id];
+        if (arm.dead || arm.reg_class != REG_CLASS_VEC || arm.width != 128u) return false;
+        if (vec128_wide[id] && (is_q_load(id) || is_q_param(id) || is_lowered_neon_val(id))) return true;
+        if (arm.op != OP_CALL_CLOBBER || arm.subop != CLOBBER_FULL ||
+            arm.src0 >= id || arm.imm >= 4u || !materialized[id]) return false;
+        const auto& plan = call_ret_plans->get(arm.src0);
+        if ((plan.kind != kRetPlanVec128 && plan.kind != kRetPlanHvaV128) ||
+            arm.imm >= plan.piece_count || plan.piece_ids[arm.imm] != id) return false;
+        has_result = true;
+        return true;
+      };
+      for (uint32_t k = 0u; k < phi.phi_cnt; ++k) {
+        if (!full_q_edge(input.phi_args[phi.phi_off + k].val)) {
+          call_q_phi[i] = 0u;
+          break;
+        }
+      }
+      if (!has_result || !call_q_phi[i]) {
+        call_q_phi[i] = 0u;
+        ++res.unhandled_op_count;
+      }
+    }
+  }
   // #10016, test_display_post_call_scalar. Only snapshot unbound
   // lanes after return planning. A floating comparison can read
   // the same snapshot several times in C.
@@ -7695,8 +7749,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const bool is_u128_ret =
         (v < inst_count && upgraded_var_types_map.get(v).kind == CTYPE_UINT &&
          upgraded_var_types_map.get(v).width_bits == 128u);
+    // #10016, test_call_q_phi. STR Q0 may read the full result only
+    // after the definition on every incoming edge has been verified.
+    const bool full_q_join = v < inst_count && call_q_phi && call_q_phi[v];
     if (v >= inst_count || (!vec128_wide[v] && !is_lowered_neon_val(v) && !is_u128_ret &&
-                            scalar_load_zero_ext_bits(v) == 0u)) ++res.unhandled_op_count;
+                            !full_q_join && scalar_load_zero_ext_bits(v) == 0u)) ++res.unhandled_op_count;
     q_helpers = true;
   }
   LoweringCtx lctx{};

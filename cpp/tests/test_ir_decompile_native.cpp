@@ -3665,6 +3665,51 @@ static void test_backend_oom_never_misclassified_as_structure() {
 }
 
 
+// #10016, corpus 1051. A Q load and a call returning the same
+// vector register meet at a PHI. Neither edge may lose its upper half.
+static void test_call_q_phi() {
+  struct Case {
+    uint32_t load, store;
+    bool supported;
+  };
+  for (const auto test : {
+           Case{0x3dc00020u, 0x3d800260u, true},   // Q0
+           Case{0xad400420u, 0xad000660u, true},   // Q0 and Q1
+           Case{0x3dc00021u, 0x3d800261u, true},   // only Q1 used
+           Case{0xfd400020u, 0x3d800260u, false},  // D0 load
+           Case{0x3dc00024u, 0x3d800264u, false},  // Q4 is not a return piece
+           Case{0x3dc00020u, 0x3d800000u, false}}) { // X0 also live at the join
+    const uint32_t words[] = {
+        0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xaa0203f3u, // save output address in X19
+        0xb4000060u, test.load, 0x14000002u, enc_bl(32), test.store,
+        enc_movz_w(0u, 0u), 0xa9417bfdu, 0xa8c24ff4u, enc_ret()};
+    for (auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.output_intent = intent;
+      IrV2Result r{};
+      const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+      if (!test.supported) {
+        CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+        continue;
+      }
+      CHECK(status == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_vec128_t v1;"));
+      CHECK(std::strstr(r.text, "__hex_a64_load_q(a2)"));
+      CHECK(std::strstr(r.text, "__hex_a64_store_q(a3, (unsigned __int128)v1);"));
+      const char* call = std::strstr(r.text, ")sub_10009C)(");
+      CHECK(call && !std::strstr(call + 1u, ")sub_10009C)("));
+      if (test.load != 0x3dc00020u) CHECK(std::strstr(r.text, ".v1 }).to;"));
+      if (test.load == 0xad400420u) CHECK(std::strstr(r.text, "(unsigned __int128)v2);"));
+    }
+  }
+}
+
 // PR #10016: retaining V0 alone turned local HFA candidates into an
 // empty body after DCE. Display must preserve the tuple and its inputs,
 // while strict output must assign every homogeneous field in ABI order.
@@ -4630,6 +4675,7 @@ int main() {
   test_determinism();
   test_known_noreturn_bl_cfg_termination();
   test_declared_return_multiword_int_func_vec_and_cgfloat();
+  test_call_q_phi();
   test_display_local_hfa_candidates();
   test_display_local_fp_with_other_call_exit();
   test_display_shared_scalar_graph();
