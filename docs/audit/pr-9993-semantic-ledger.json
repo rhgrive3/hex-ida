@@ -17,12 +17,14 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 210,
+    "unresolved": 207,
     "static_intent_retained": 20,
+    "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
     "bounded_execution_repaired_round57": 1,
     "contract_reconciled_round57": 2,
+    "contract_reconciled_round58": 2,
     "bounded_execution_retained_round49": 1,
     "bounded_execution_retained_round48": 1,
     "contract_reconciled_round47": 1,
@@ -123,11 +125,11 @@
       "total": 139,
       "selected": 48,
       "static": 25,
-      "fixed": 11,
+      "fixed": 12,
       "retained": 57,
       "provisional": 0,
       "reviewedOpen": 6,
-      "notSelectedOpen": 40
+      "notSelectedOpen": 39
     },
     "5": {
       "total": 64,
@@ -164,20 +166,20 @@
       "selected": 62,
       "static": 22,
       "fixed": 22,
-      "retained": 48,
+      "retained": 49,
       "provisional": 0,
       "reviewedOpen": 15,
-      "notSelectedOpen": 67
+      "notSelectedOpen": 66
     },
     "9": {
       "total": 63,
       "selected": 25,
       "static": 6,
       "fixed": 8,
-      "retained": 21,
+      "retained": 22,
       "provisional": 0,
       "reviewedOpen": 6,
-      "notSelectedOpen": 22
+      "notSelectedOpen": 21
     }
   },
   "execution": {
@@ -455,7 +457,17 @@
       "blob": "140e28c3d874acacaa97818282fe14544b700910",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round58",
+      "round58Evidence": {
+        "scope": "A28: ordinary C output and conservative parentheses for uncertain unary operands",
+        "baseBlob": "cea7fd93052a9b15206f43083b1cb88b60c0feea",
+        "originalBlob": "cca8e60180b5ff4d82abe3bd921ae6b1be37b57b",
+        "mainBlob": "788f23f1884065df5c64491fdcbb9f6ba6a8be78",
+        "testedBlob": "436c2420671b7f518431cb7b97237f989f85c6e2",
+        "replay": "cpp/tests/test_c_emitter_native.cpp",
+        "replayBlob": "b5652dd42e43e9f7213c902337464be4133cc3bf",
+        "matrix": "1,720→1,900/1,900 display controls, valid generated C syntax 1,766→1,898/1,898 (two display-only placeholders excluded), no runtime execution. Keep fixed 16-step lookahead, preserve 600 short chains and previous A29/A30 exact output tests. Four selected emitter tests pass."
+      }
     },
     {
       "batch": 7,
@@ -625,7 +637,17 @@
       "blob": "fb5452ebe8f239ee7a9e6aa08ac511af40733101",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round58",
+      "round58Evidence": {
+        "scope": "A42 recognition of outer comparison symbols in synthetic display captions",
+        "baseBlob": "e4fe1007c06a951720aa7f6427674757efead1fb",
+        "originalBlob": "826145782015db8b8d14357ea1ac251d9eff6861",
+        "mainBlob": "e4fe1007c06a951720aa7f6427674757efead1fb",
+        "testedBlob": "fb5452ebe8f239ee7a9e6aa08ac511af40733101",
+        "replay": "docs/audit/repro-pr-9993-a42-a43.cpp",
+        "replayBlob": "cd7a7351ebbf8badb5c8b4ae0c9bce6a78304dcb",
+        "matrix": "7936/7936 original relevant cases preserved. Post-increment/decrement ampersand display is a later independent rule. 42/42 shared fixed replay passes in GCC; independent selected text helper and full shared matrix 8,008/8,008. No source text executed."
+      }
     },
     {
       "batch": 9,
@@ -633,7 +655,17 @@
       "blob": "fb5452ebe8f239ee7a9e6aa08ac511af40733101",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round58",
+      "round58Evidence": {
+        "scope": "A43 recognition of outer comparison symbols in synthetic display captions",
+        "baseBlob": "e4fe1007c06a951720aa7f6427674757efead1fb",
+        "originalBlob": "06b0dd488e4846888b0c3d5eefc8001a9ba45d6b",
+        "mainBlob": "e4fe1007c06a951720aa7f6427674757efead1fb",
+        "testedBlob": "fb5452ebe8f239ee7a9e6aa08ac511af40733101",
+        "replay": "docs/audit/repro-pr-9993-a42-a43.cpp",
+        "replayBlob": "cd7a7351ebbf8badb5c8b4ae0c9bce6a78304dcb",
+        "matrix": "7864/7864 original relevant cases preserved. Later rules preserve ampersands after postfix increments and after quoted values. 42/42 shared fixed replay passes in GCC; independent selected text helper and full shared matrix 8,008/8,008. No source text executed."
+      }
     },
     {
       "batch": 9,
@@ -11510,5 +11542,14 @@
     "remaining": 242,
     "provisional": 0,
     "execution": "A33 keep typed expression semantics in text; A40 verify quote, parenthesis and step text recognition; B252 keep meaningful alternate branch content."
+  },
+  "round58": {
+    "head": "dca5f3096d4fa11f104f56afe998071fdf652d46",
+    "previousLedger": "aae15bcfa3e9953ae5218509cb4c2417ad444c64",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 239,
+    "provisional": 0,
+    "execution": "A28 prevent ambiguous rendered unary negation; A42/A43 separately verify outer comparison-symbol position and width in displayed captions, preserve later recognition of postfix and quote forms."
   }
 }

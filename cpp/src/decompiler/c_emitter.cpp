@@ -549,7 +549,9 @@ struct EmitterCtx {
       }
       return false;
     }
-    return false;
+    // Still following copies at the lookahead limit. Parenthesize the
+    // operand so a hidden minus cannot turn unary negation into '--'.
+    return true;
   }
 
   // Iterative expression emission (zero recursion).
