@@ -4001,9 +4001,8 @@ static void test_trailing_gp_hole_before_fp_arg_does_not_shift_fp_bank() {
 // 1. Corpus idx=826: `bl strtod; fcvt s0, d0; ret` (paired with `fmov s0, wzr; ret`)
 //    consumes the callee's d0 only to compute the returned float; untouched v1..v3
 //    call clobbers must NOT trigger HFA ret_abi_ambiguous.
-// 2. Corpus idx=1641: `if (flag) return 1.0f; x0 = rng(); use(x0); return *p;`
-//    where x0 is already consumed by a live non-RET op while s0 is a result-only
-//    scalar FP return on every path MUST recover `float` in Recompile mode.
+// 2. An observable store using X0 does not prove it is not returned.
+// 3. In contrast, X0 may choose the address of the returned FP load.
 static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
   // Case 1: cbz x0, zero; stp x29,x30,[sp,#-16]!; bl target; fcvt s0,d0; ldp; ret; zero: fmov s0,wzr; ret
   {
@@ -4057,15 +4056,39 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
     in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
     in.output_intent = IrV2OutputIntent::Recompile;
     in.callee_name = resolve_tail_target;
+    IrV2Result ambiguous{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &ambiguous) == HEX_ERR_UNSUPPORTED);
+    CHECK(!ambiguous.validate.ok && ambiguous.failed_stage == IRV2_VALIDATE);
+    CHECK((ambiguous.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    out.reset();
+    scratch.reset();
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result display{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &display) == HEX_OK);
+    CHECK(display.validate.ok && display.validate.ambiguous_return && display.text);
+    CHECK(str_contains(display.text, display.text_len, "/* unresolved GP/FP return */ float "));
+    CHECK(str_contains(display.text, display.text_len, "target)("));
+    CHECK(str_contains(display.text, display.text_len, ".r0"));
+    CHECK(str_contains(display.text, display.text_len, ".r1"));
+    CHECK(str_contains(display.text, display.text_len, "1.0f"));
+    CHECK(str_contains(display.text, display.text_len, "*(uint64_t*)"));
+    CHECK(str_contains(display.text, display.text_len, "*(float*)"));
+    out.reset();
+    scratch.reset();
+    in.output_intent = IrV2OutputIntent::Recompile;
+    auto uctx = std::make_unique<hex::decompiler::UserDecompileContext>();
+    CHECK(uctx->set_func("f", 1u, "float", 5u) == HEX_OK);
+    in.user_ctx = uctx.get();
     IrV2Result res{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
-    CHECK(res.validate.ok && res.text != nullptr);
+    CHECK(res.validate.ok && !res.validate.ambiguous_return && res.text != nullptr);
     CHECK(str_contains(res.text, res.text_len, "float "));
     CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) == 0u);
     CHECK(str_contains(res.text, res.text_len, ".r0"));
     CHECK(str_contains(res.text, res.text_len, ".r1"));
     CHECK(str_contains(res.text, res.text_len, "1.0f"));
     CHECK(str_contains(res.text, res.text_len, "*(float*)"));
+    in.user_ctx = nullptr;
     // #10016: no width agreement, no independent GP use, and a possible
     // Swift multi-bank result must each prevent this inference.
     for (unsigned control = 0; control < 3; ++control) {
@@ -4079,6 +4102,48 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
       CHECK(decompile_arm64_ir_v2(out, scratch, in, &rejected) == HEX_ERR_UNSUPPORTED);
       CHECK(!rejected.validate.ok && rejected.failed_stage == IRV2_VALIDATE);
       CHECK((rejected.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    }
+  }
+  // A genuine result selection is not an independent side effect: X0
+  // feeds the branch selecting the address used by the sole FP load.
+  for (unsigned control = 0; control < 4u; ++control) {
+    uint32_t words[] = {
+        0x1E2E1000u,  // fmov s0, #1.0
+        0xB4000181u,  // cbz x1, ret
+        0xA9BF7BFDu, enc_bl(16),
+        0xD503201Fu,  // nop
+        0x1E270001u,  // fmov s1, w0
+        0x1E202028u,  // fcmp s1, #0.0
+        0x54000060u,  // b.eq use_x20
+        0xAA1303E9u,  // mov x9, x19
+        0x14000002u,  // b load
+        0xAA1403E9u,  // mov x9, x20
+        0xBD400120u,  // ldr s0, [x9]
+        0xA8C17BFDu, enc_ret(),
+    };
+    if (control == 1u) words[4] = 0xF90002A0u;   // str x0, [x21]
+    if (control == 2u) words[10] = words[8];    // same source on both sides
+    if (control == 3u) words[5] = 0x1E270261u;  // fmov s1, w19 (unrelated)
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (control == 0u) {
+      CHECK(status == HEX_OK && res.validate.ok && !res.validate.ambiguous_return);
+      CHECK(str_contains(res.text, res.text_len, "float "));
+      CHECK(str_contains(res.text, res.text_len, "in_x19"));
+      CHECK(str_contains(res.text, res.text_len, "in_x20"));
+      CHECK(str_contains(res.text, res.text_len, "1.0f"));
+    } else {
+      CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
     }
   }
 }

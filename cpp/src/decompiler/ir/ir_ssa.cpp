@@ -6231,6 +6231,7 @@ HexStatus build_arm64_ssa(
       return false;
     };
     bool try_fp_ret = !any_x0_written;
+    bool display_only_gp_load = false;
     if (any_x0_written) {
       auto is_scalar_fp_compute = [](IrOp op) -> bool {
         switch (op) {
@@ -7230,6 +7231,76 @@ HexStatus build_arm64_ssa(
         func_non_stack_se_cache = 0;
         return false;
       };
+      auto strip_copy = [&](uint32_t id) -> uint32_t {
+        for (uint32_t hop = 0u; id != kNoVal && id < out->num_insts && hop < 64u; ++hop) {
+          if (out->insts[id].op != OP_COPY) return id;
+          id = out->insts[id].src0;
+        }
+        return kNoVal;
+      };
+      // A value used only to select a returned table entry differs from
+      // one used by an observable store. Keep the former heuristic narrow:
+      // the call result must feed the condition, the arms must select
+      // distinct addresses, and the load must be their convergence point.
+      auto call_selects_fp_load = [&](uint32_t id, uint32_t addr) -> bool {
+        if (addr >= out->num_insts || !out->cfg.pdom_idom || !out->phi_args) return false;
+        const IrInst& ph = out->insts[addr];
+        if (ph.op != OP_PHI || ph.phi_cnt < 2u || ph.phi_off > out->num_phi_args ||
+            ph.phi_cnt > out->num_phi_args - ph.phi_off) return false;
+        const auto& call = out->insts[id];
+        for (uint32_t i = 0u; i < out->num_insts; ++i) {
+          const auto& u = out->insts[i];
+          if (!out->cfg.reachable_mask[u.block] || !ir_op_has_side_effect(u)) continue;
+          if (u.op == OP_MEM_STORE && (u.mem_flags & IR_MEM_CALLEE_SPILL)) continue;
+          if ((u.op == OP_CALL || u.op == OP_ICALL) &&
+              (u.block == call.block ? i <= id : out->dominates(u.block, call.block))) continue;
+          return false;
+        }
+        // Follow only pure SSA operands. In particular, a call's clobber
+        // and its X0 result are not interchangeable.
+        auto depends_on_call = [&](uint32_t root) -> bool {
+          uint32_t queue[64] = {root};
+          uint32_t count = 1u;
+          for (uint32_t j = 0u; j < count; ++j) {
+            if (queue[j] == id) return true;
+            if (queue[j] >= out->num_insts) continue;
+            const auto& u = out->insts[queue[j]];
+            if (u.op == OP_CALL_CLOBBER || u.op == OP_PHI || u.op == OP_MEM_LOAD ||
+                ir_op_has_side_effect(u)) continue;
+            const uint32_t inputs[] = {u.src0, u.src1, u.src2};
+            for (uint32_t input : inputs) {
+              if (input >= out->num_insts) continue;
+              uint32_t k = 0u;
+              while (k < count && queue[k] != input) ++k;
+              if (k != count) continue;
+              if (count == 64u) return false;
+              queue[count++] = input;
+            }
+          }
+          return false;
+        };
+        for (uint32_t b = 0u; b < nb; ++b) {
+          if (!out->cfg.reachable_mask[b] ||
+              out->cfg.pdom_idom[b] != static_cast<int32_t>(ph.block)) continue;
+          const auto& t = out->terms[b];
+          if ((t.op != TERM_COND_FLAG && t.op != TERM_COND_ZERO && t.op != TERM_COND_BIT) ||
+              t.succ_true < 0 || t.succ_false < 0 ||
+              static_cast<uint32_t>(t.succ_true) >= nb || static_cast<uint32_t>(t.succ_false) >= nb ||
+              !depends_on_call(t.val)) continue;
+          uint32_t on_true = kNoVal, on_false = kNoVal;
+          for (uint32_t n = 0u; n < ph.phi_cnt; ++n) {
+            const auto& arm = out->phi_args[ph.phi_off + n];
+            if (arm.pred_blk >= nb || !out->cfg.reachable_mask[arm.pred_blk]) continue;
+            const uint32_t val = strip_copy(arm.val);
+            if (val == kNoVal) continue;
+            if (out->dominates(t.succ_true, arm.pred_blk)) on_true = val;
+            if (out->dominates(t.succ_false, arm.pred_blk)) on_false = val;
+            if (on_true < out->num_insts && on_false < out->num_insts && on_true != on_false)
+              return true;
+          }
+        }
+        return false;
+      };
       constexpr uint16_t kJoinGp = 1u, kJoinFp = 2u, kJoinAmbiguous = 4u,
                          kJoinUnwrittenFp = 8u, kJoinOpaqueForward = 16u,
                          kJoinCompetingFp = 64u, kJoinNeutral = 128u,
@@ -7280,13 +7351,6 @@ HexStatus build_arm64_ssa(
         bool conflicting_width = false;
         bool entry_fp = false;
         bool consumed_gp_load = false;
-        auto strip_copy = [&](uint32_t id) -> uint32_t {
-          for (uint32_t hop = 0u; id != kNoVal && id < out->num_insts && hop < 64u; ++hop) {
-            if (out->insts[id].op != OP_COPY) return id;
-            id = out->insts[id].src0;
-          }
-          return kNoVal;
-        };
         auto strict_fp_return_def = [&](uint32_t id) -> bool {
           id = strip_copy(id);
           if (id == kNoVal || id >= out->num_insts) return false;
@@ -7492,8 +7556,15 @@ HexStatus build_arm64_ssa(
                 out->insts[peer].op == OP_MEM_LOAD && (v.block != out->insts[peer].block || peer > id) &&
                 out->dominates(static_cast<int32_t>(v.block),
                                static_cast<int32_t>(out->insts[peer].block))) {
-              consumed_gp_load = true;
-              continue;
+              // #10016 (4914923265): an externally visible store can
+              // independently explain the read of X0. A subsequent load
+              // does not prove that X0 is dead at RET.
+              const bool selected = call_selects_fp_load(id, strip_copy(out->insts[peer].src0));
+              if (selected || eff_opts.preserve_display_returns) {
+                display_only_gp_load |= !selected;
+                consumed_gp_load = true;
+                continue;
+              }
             }
             // Local GP use does not establish the enclosing return ABI.
             if (!call_ret_proto_known || !call_ret_proto_known[id]) {
@@ -8817,6 +8888,9 @@ HexStatus build_arm64_ssa(
         if (!display_hfa_width || pieces.count >= 2u) out->display_returns[b] = pieces;
       }
     }
+    // Label the selected FP candidate after installing its roots. Taking
+    // the generic ambiguous path earlier would remove the load.
+    if (display_only_gp_load && out->ret_is_fp) out->ret_abi_ambiguous = true;
     }  // Infer a return only when the enclosing function is not explicitly void.
   }
 
