@@ -10,6 +10,7 @@
 #include <cstring>
 #include <chrono>
 #include <initializer_list>
+#include <filesystem>
 #include <string>
 
 #include "../include/hex_abi.hpp"
@@ -7543,7 +7544,8 @@ static void test_x8_active_fp_input() {
 
 template <size_t N>
 static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
-                                    const TilSymbolTable* til = nullptr, uint64_t base = kBase) {
+                                    const TilSymbolTable* til = nullptr, uint64_t base = kBase,
+                                    const char* name = nullptr) {
   hex::Arena out, scratch;
   out.init_fixed(g_site_buf, sizeof(g_site_buf));
   scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -7551,6 +7553,8 @@ static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
   in.words = words;
   in.word_count = N;
   in.base_addr = base;
+  in.name = name;
+  in.name_len = name ? static_cast<uint32_t>(std::strlen(name)) : 0u;
   in.til_syms = til;
   in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
   in.output_intent = IrV2OutputIntent::Recompile;
@@ -8372,6 +8376,61 @@ static void test_bridge_pointer_result() {
   }
 }
 
+// #10016 / 4936074143. The first BL writes through the caller's X8.
+// A different local buffer receives the second result alongside X0.
+static void test_vector_entry_x8_execution(const char* text) {
+  namespace fs = std::filesystem;
+  char path[] = "/tmp/hex-vector-entry-XXXXXX";
+  CHECK(mkdtemp(path));
+  const fs::path dir(path);
+  auto* f = std::fopen((dir / "entry.c").c_str(), "w");
+  CHECK(f && std::fputs(text, f) >= 0);
+  CHECK(std::fclose(f) == 0);
+  f = std::fopen((dir / "probe.S").c_str(), "w");
+  CHECK(f && std::fputs(R"asm(
+.text
+.globl _start, sub_1000D0, sub_10009C
+_start:
+  sub sp, sp, #16
+  str xzr, [sp]
+  mov x8, sp
+  mov x1, #17
+  bl vector_entry
+  cmp x0, #122
+  b.ne 1f
+  ldr x1, [sp]
+  cmp x1, #17
+  b.ne 1f
+  mov x0, #0
+  b 2f
+sub_1000D0:
+  cbz x8, 1f
+  str x0, [x8]
+  mov x0, #88
+  ret
+sub_10009C:
+  cmp x0, #88
+  b.ne 1f
+  mov x1, #23
+  str x1, [x8, #24]
+  mov x0, #99
+  ret
+1: mov x0, #1
+2: mov x8, #93
+  svc #0
+)asm", f) >= 0);
+  CHECK(std::fclose(f) == 0);
+  const std::string cmd = "cd " + dir.string() +
+      " && (if command -v aarch64-linux-gnu-ld >/dev/null; then ld=aarch64-linux-gnu-ld; else ld=ld.lld; fi; "
+      "if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
+      "$cc -target aarch64-linux-gnu -std=gnu11 -O2 -ffreestanding -include stdint.h -c entry.c && "
+      "$cc -target aarch64-linux-gnu -c probe.S && "
+      "$ld -static -o probe entry.o probe.o && qemu-aarch64 ./probe)";
+  const int status = std::system(cmd.c_str());
+  fs::remove_all(dir);
+  CHECK(status == 0);
+}
+
 // #10016, corpus 1127. X0 reaches an ADD or one arm of a return
 // PHI. The non-aliasing X8 result alone cannot describe both outputs.
 static void test_x8_status_after_call() {
@@ -8384,7 +8443,7 @@ static void test_x8_status_after_call() {
         enc_ldr_x_sp(mode == 3u ? 0u : 1u, 24u), mode == 3u ? 0xd503201fu : 0x8b010000u,
         0xa9427bfdu, enc_add_sp(48u), enc_ret()};
     IrV2Result r{};
-    const auto status = recompile_x8_calls(words, r);
+    const auto status = recompile_x8_calls(words, r, nullptr, kBase, "vector_entry");
     if (mode == 2u || mode == 4u) { // Unproven BLR or overwritten vector input.
       CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
       continue;
@@ -8397,6 +8456,13 @@ static void test_x8_status_after_call() {
     }
     const auto* producer = std::strstr(r.text, " = hex_call_x8_gp8(");
     CHECK(producer);
+    if (mode == 0u) {
+      test_vector_entry_x8_execution(r.text);
+      CHECK(std::strstr(producer, "sub_1000D0, hex_entry_x8, &in_q0_q3,"));
+      CHECK(std::strstr(r.text, "stp x8, x20, [sp, #-32]!"));
+    } else {
+      CHECK(!std::strstr(r.text, "hex_entry_x8"));
+    }
     const auto* consumer = std::strstr(producer, " = hex_call_x8_gp2(");
     CHECK(consumer && std::strstr(consumer, "sub_10009C, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}"));
     CHECK(std::strstr(consumer, mode == 1u ? "return v6 + v8;" : "return v5 + v7;"));
@@ -8432,10 +8498,15 @@ static void test_x8_capture_direct_predecessor() {
       continue;
     }
     CHECK(status == HEX_OK && r.validate.ok);
+    // #10016 / 4936074143. Preserve the caller frame record before
+    // the stub installs its own, including for an interior X0 alias.
+    const auto* saved = std::strstr(r.text, "str x29, [sp, #16]");
+    CHECK(saved && std::strstr(saved, "str x30, [sp, #24]"));
+    CHECK(std::strstr(saved, "add x29, sp, #32"));
     if (chain) {
       CHECK(std::strstr(r.text, "hex_call_x8_gp2(v4, v4, &(hex_vector_call){(void (*)(void))sub_1000D8, 0, &in_q0_q3, &in_q4_q7, hex_gp});"));
     }
-    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100090, 0, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100090, hex_entry_x8, &in_q0_q3, &in_q4_q7, hex_gp});"));
     CHECK(std::strstr(r.text, "sub_1000A4, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp});"));
     CHECK(std::strstr(r.text, "ldr x1, [x11, #8]"));
     CHECK(!std::strstr(r.text, "hex_gp[1] ="));
@@ -8543,8 +8614,8 @@ static void test_x8_capture_predecessor_join() {
     }
     CHECK(status == HEX_OK && r.validate.ok);
     CHECK(std::strstr(r.text, "if (a1 == 0)"));
-    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a3, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_1000B0, 0, &in_q0_q3, &in_q4_q7, hex_gp});"));
-    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100094, 0, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a3, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_1000B0, hex_entry_x8, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100094, hex_entry_x8, &in_q0_q3, &in_q4_q7, hex_gp});"));
     CHECK(std::strstr(r.text, "sub_1000AC, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp});"));
     CHECK(!std::strstr(r.text, "hex_gp[1] ="));
   }
@@ -8914,12 +8985,12 @@ int main() {
   test_opaque_stack_window();
   test_capture_nonlocal_x8();
   test_computed_capture_address();
+  test_x8_status_after_call();
   test_x8_capture_predecessor_join();
   test_bridge_pointer_result();
   test_stack_gp_results();
   test_x8_capture_join();
   test_x8_capture_direct_predecessor();
-  test_x8_status_after_call();
   test_x8_capture_loaded_target();
   test_x8_repeated_target_vectors();
   test_checked_frame_guard();

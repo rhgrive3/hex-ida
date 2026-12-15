@@ -172,7 +172,9 @@ struct CallExternSet {
   uint32_t x8_bridges = 0u;
   uint32_t stack_bridges = 0u;
 
+  bool forwards_entry_x8 = false;
   bool reads_gp_results = false;
+  bool needs_entry_stub() const { return stack_bridges || forwards_entry_x8; }
   bool needs_gp_bank() const { return reads_gp_results || ((x8_bridges | stack_bridges) & 0xffu) != 0u; }
 
   uint32_t count = 0u;
@@ -533,6 +535,10 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
         set.incomplete = true;
         return;
       }
+      // #10016 / 4936074143, test_vector_entry_x8_execution.
+      // BL may store through the original X8 even when there are no
+      // stack arguments. The C prologue may overwrite it before BL.
+      set.forwards_entry_x8 |= (e->flags & kCExprFlagEntryX8) != 0u;
       set.reads_gp_results |= e->call_sig->stack_gp_results != 0u;
       auto& bridges = e->outgoing_stack_bytes ? set.stack_bridges : set.x8_bridges;
       bridges |= 1u << (e->call_sig->param_count - extra);
@@ -1769,7 +1775,7 @@ class CPrinter {
         if (body) emit_c("hex_body_");
         emit_sv(emitted_name);
         emit_ch('(');
-        const uint32_t count = call_decls.stack_bridges && func.param_count > 10u ? 10u : func.param_count;
+        const uint32_t count = call_decls.needs_entry_stub() && func.param_count > 10u ? 10u : func.param_count;
         if (func.param_count == 0u || !func.params) {
           emit_c("void");
         } else {
@@ -1782,7 +1788,7 @@ class CPrinter {
             }
           }
         }
-        if (body && call_decls.stack_bridges) {
+        if (body && call_decls.needs_entry_stub()) {
           emit_c(", void *hex_entry_x8, uint64_t hex_entry_x20");
           for (uint32_t i = count; func.params && i < func.param_count; ++i) {
             emit_c(", ");
@@ -1795,12 +1801,12 @@ class CPrinter {
       if (func.arm64_hfa_prefix) {
         // No shorter public prototype: only the private implementation
         // returns a statically known prefix of the register result.
-        if (call_decls.stack_bridges) { declaration_conflict_ = true; return; }
+        if (call_decls.needs_entry_stub()) { declaration_conflict_ = true; return; }
         emit_hfa_entry(func, emitted_name);
         emit_c("__attribute__((used, noinline)) static ");
       }
       signature(func.arm64_hfa_prefix != 0u);
-      if (call_decls.stack_bridges) {
+      if (call_decls.needs_entry_stub()) {
         emit_c(");\n");
         emit_stack_entry(func, emitted_name);
         emit_c("__attribute__((used, noinline)) static ");
@@ -2192,6 +2198,9 @@ class CPrinter {
       declaration_conflict_ = true;
       return;
     }
+    if (!call_decls_->stack_bridges)
+      emit_c("#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+           "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
     emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
     emit_sv(name);
     emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
@@ -2204,11 +2213,11 @@ class CPrinter {
     emit_u64_dec(bytes);
     emit_c("\\n\"\n        \"stp x29, x30, [sp, #");
     emit_u64_dec(bytes - 16u);
-    emit_c("]\\n.cfi_offset x29, -16\\n.cfi_offset x30, -8\\n\"\n        \"add x29, sp, #");
-    emit_u64_dec(bytes - 16u);
-    emit_c("\\n\"\n");
+    emit_c("]\\n.cfi_offset x29, -16\\n.cfi_offset x30, -8\\n\"\n");
+    // The private GP slots can include the original frame pointer
+    // and link register. Save both before changing X29 or using BL.
     uint32_t off = 16u;
-    for (uint32_t reg = 19u; reg <= 28u; ++reg) {
+    for (uint32_t reg = 19u; reg <= 30u; ++reg) {
       if (!(saved & (1u << reg))) continue;
       emit_c("        \"str x");
       emit_u64_dec(reg);
@@ -2217,6 +2226,9 @@ class CPrinter {
       emit_c("]\\n\"\n");
       off += 8u;
     }
+    emit_c("        \"add x29, sp, #");
+    emit_u64_dec(bytes - 16u);
+    emit_c("\\n\"\n");
     emit_c("        \"bl \" HEX_A64_SYMBOL(hex_body_");
     emit_sv(name);
     emit_c(") \"\\n\"\n        \"ldp x29, x30, [sp, #");
@@ -2443,7 +2455,7 @@ class CPrinter {
     else emit_sv(e->text);
     emit_c(", ");
     if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
-    else if (call_decls_ && call_decls_->stack_bridges && (e->flags & kCExprFlagEntryX8)) emit_c("hex_entry_x8");
+    else if (e->flags & kCExprFlagEntryX8) emit_c("hex_entry_x8");
     else emit_ch('0');
     for (uint32_t j = gp + first; j < e->arg_count; ++j) {
       emit_c(", &");

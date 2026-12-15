@@ -594,6 +594,7 @@ struct LoweringCtx {
   uint32_t* guessed_call_count = nullptr;
   const uint32_t* value_uses = nullptr;
   mutable bool forward_entry_vectors = false;
+  mutable bool forward_entry_x8 = false;
   mutable uint8_t bridge_gp_inputs = 0u;
   mutable uint8_t seed_gp_inputs = 0u;
   mutable bool needs_gp_bank = false;
@@ -1879,7 +1880,10 @@ struct LoweringCtx {
             }
             // #10016, test_mixed_x8_stack_target. An earlier BL may
             // forward X8 even if only its consumer transfers the stack.
-            if (capture && site->forwards_entry_x8) bound->flags |= kCExprFlagEntryX8;
+            if (capture && site->forwards_entry_x8) {
+              bound->flags |= kCExprFlagEntryX8;
+              forward_entry_x8 = true;
+            }
             forward_entry_vectors |= forward;
             if (stack_gp) needs_gp_bank = true;
             if (bridge && call->arg_count < 8u) {
@@ -9708,8 +9712,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
   if (lctx.private_stack_bytes)
     func_ast.arm64_stack_padding = static_cast<uint32_t>(frame_size) - 16u - lctx.private_stack_bytes;
-  if (lctx.private_stack_bytes && !self_call_count) {
-    for (uint32_t r = 19u; r <= 28u; ++r)
+  // #10016 / 4936074143, test_vector_entry_x8_execution. A vector
+  // entry stub must also pass the original X29/X30 for a frame record
+  // exposed to the second call. These are not caller stack arguments.
+  if ((lctx.private_stack_bytes || lctx.forward_entry_x8) && !self_call_count) {
+    for (uint32_t r = 19u; r <= 30u; ++r)
       if (callee_in_used[kSlotX0 + r]) func_ast.arm64_stack_saved_gp |= 1u << r;
   }
   if (input.hfa_count) {
