@@ -17,13 +17,14 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 226,
+    "unresolved": 224,
     "static_intent_retained": 20,
     "bounded_execution_retained_round49": 1,
     "bounded_execution_retained_round48": 1,
     "contract_reconciled_round47": 1,
     "contract_reconciled_round48": 1,
     "contract_reconciled_round49": 1,
+    "contract_reconciled_round50": 2,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
     "bounded_execution_retained_round34": 23,
@@ -150,20 +151,20 @@
       "selected": 62,
       "static": 22,
       "fixed": 21,
-      "retained": 45,
+      "retained": 46,
       "provisional": 0,
       "reviewedOpen": 16,
-      "notSelectedOpen": 70
+      "notSelectedOpen": 69
     },
     "9": {
       "total": 63,
       "selected": 25,
       "static": 6,
       "fixed": 5,
-      "retained": 19,
+      "retained": 20,
       "provisional": 0,
       "reviewedOpen": 8,
-      "notSelectedOpen": 25
+      "notSelectedOpen": 24
     }
   },
   "execution": {
@@ -925,7 +926,17 @@
       "blob": "865d89e377337bd4719dd66a378968df24d90717",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "contract_reconciled_round50",
+      "round50Evidence": {
+        "scope": "A80: ordinary C declarations and artificial type-label and width records",
+        "baseBlob": "a672ba116e4e2606516ef984c2e0782a8c3b0884",
+        "originalBlob": "eafc791e372041e635252db419b3197c7093dc22",
+        "mainBlob": "a672ba116e4e2606516ef984c2e0782a8c3b0884",
+        "testedBlob": "865d89e377337bd4719dd66a378968df24d90717",
+        "replay": "cpp/tests/test_ir_type_env_native.cpp",
+        "replayBlob": "e134c1620261ba5e4f78879e6daa428d42ab7686",
+        "matrix": "1694/1694 cases agree with original; 1854/1854 with current contracts. Top-level pointer const stays distinct and struct value depth remains zero. Three focused native tests pass after both test additions."
+      }
     },
     {
       "batch": 9,
@@ -933,7 +944,17 @@
       "blob": "865d89e377337bd4719dd66a378968df24d90717",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "contract_reconciled_round50",
+      "round50Evidence": {
+        "scope": "A81: ordinary C declarations and artificial type-label and width records",
+        "baseBlob": "a672ba116e4e2606516ef984c2e0782a8c3b0884",
+        "originalBlob": "bac09a07d6d0bd39c7a80f05b36b433c68a7adcf",
+        "mainBlob": "a672ba116e4e2606516ef984c2e0782a8c3b0884",
+        "testedBlob": "865d89e377337bd4719dd66a378968df24d90717",
+        "replay": "cpp/tests/test_ir_type_env_native.cpp",
+        "replayBlob": "e134c1620261ba5e4f78879e6daa428d42ab7686",
+        "matrix": "1579/1579 cases agree with original; 2038/2038 with current contracts. Pointee const survives; struct values and complex function pointer declarations retain their established classifications. Three focused native tests pass after both test additions."
+      }
     },
     {
       "batch": 4,
@@ -11216,5 +11237,14 @@
     "remaining": 263,
     "provisional": 0,
     "execution": "A44 conditional-body and return formatting; A63 name display and default labels. Partial rows remain open."
+  },
+  "round50": {
+    "head": "007ae51e20d1b75083222e8fdb3e675f1189df42",
+    "previousLedger": "4cb94b890833244bceff0c6b6e9a8fa546af7921",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 261,
+    "provisional": 0,
+    "execution": "A80 and A81 ordinary declared names, field widths, qualification and type selection; retain existing display distinctions. Partial rows stay unresolved."
   }
 }

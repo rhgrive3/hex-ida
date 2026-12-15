@@ -399,6 +399,36 @@ void test_type_lattice_and_c_parsing(void) {
   assert(HEX_USER_CTX_COMMENT_CAP == 192u);
 }
 
+void test_explicit_name_lengths_and_type_selection(void) {
+  assert(IrType::ptr(1u, "ignored", 0u).name_len == 0u);
+  assert(IrType::func("ignored", 0u).name_len == 0u);
+  assert(IrType::struct_offset_type("ignored", 0u, 0).name_len == 0u);
+  const IrType short_name = IrType::ptr(1u, "LayerExtra", 5u);
+  assert(short_name.name_len == 5u && strcmp(short_name.name, "Layer") == 0);
+
+  TypeEnv env;
+  env.reset();
+  const IrType width = IrType::uint_n(32u);
+  assert(env.add_constraint("old", width, TypeSource::INFERRED));
+  assert(env.add_constraint("old", width, TypeSource::INFERRED, 7u));
+  assert(env.add_constraint("title", width, TypeSource::INFERRED, 7u));
+  assert(env.binding_count == 1u && env.bindings[0].var_id == 7u);
+  assert(env.resolve("old").is_unknown() && env.resolve("title").equals(width));
+
+  UserDecompileContext ctx{};
+  ctx.reset();
+  env.attach_user_context(&ctx);
+  assert(ctx.bind_var_struct("title", 5u, "Layer", 5u) == HEX_OK);
+  assert(ctx.add_var_type("title", 5u, "Unlisted", 8u) == HEX_OK);
+  TypeSource src{};
+  const IrType fallback = env.resolve("title", &src);
+  assert(src == TypeSource::USER_CONTEXT && fallback.kind == TypeKind::STRUCT_OFFSET);
+  assert(strcmp(fallback.name, "Layer") == 0);
+  assert(ctx.add_var_type("title", 5u, "uint16_t", 8u) == HEX_OK);
+  const IrType explicit_type = env.resolve("title", &src);
+  assert(src == TypeSource::USER_CONTEXT && explicit_type.equals(IrType::uint_n(16u)));
+}
+
 void test_reserved_keyword_and_collision_suffix(void) {
   assert(is_c_reserved_keyword("return"));
   assert(is_c_reserved_keyword("class"));
@@ -483,6 +513,39 @@ void test_determinism(void) {
 }
 
 
+void test_type_names_and_field_widths(void) {
+  const char* forms[] = {"_Float16 const", "const double", "v128_t const", "const unsigned",
+                         "long const", "const struct Layer"};
+  for (const char* form : forms) {
+    const IrType t = parse_c_type(form);
+    assert(!t.is_unknown() && t.is_const == 1u);
+  }
+  const IrType callback = parse_c_type("int ( * choose_1 ) (int, int)");
+  assert(callback.kind == TypeKind::FUNC && strcmp(callback.name, "int ( * choose_1 ) (int, int)") == 0);
+  const auto empty = hex::til::TilView::empty();
+  const IrType p = from_hex_type_id(hex_type_make(TIL_TYPE_U16, 2u, 1u, 0u, HEX_TYPE_KIND_SCALAR, 0u), empty);
+  assert(p.kind == TypeKind::PTR && p.ptr_depth == 2u && p.is_const == 1u);
+  assert(p.name_len == 8u && strcmp(p.name, "uint16_t") == 0);
+  const IrType named = from_hex_type_id(hex_type_make(TIL_CORE_MIN, 1u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u), empty);
+  assert(named.kind == TypeKind::PTR && named.name_len == 0u);
+
+  UserDecompileContext ctx{};
+  ctx.reset();
+  assert(ctx.bind_var_struct("display", 7u, "Layer", 5u) == HEX_OK);
+  TypeEnv env;
+  env.reset();
+  env.attach_user_context(&ctx);
+  struct SizeCase { uint32_t bytes; uint16_t bits; };
+  const SizeCase sizes[] = {{8191u, 65528u}, {8192u, 65535u}, {8193u, 65535u}};
+  for (const auto& size : sizes) {
+    assert(ctx.add_struct_field("Layer", 5u, 8u, "data", 4u, "", 0u, size.bytes) == HEX_OK);
+    TypeSource src{};
+    const IrType field = env.resolve_struct_field("display", 7u, 8, &src);
+    assert(src == TypeSource::USER_CONTEXT && field.kind == TypeKind::STRUCT_OFFSET);
+    assert(field.struct_offset == 8 && field.bit_width == size.bits && strcmp(field.name, "Layer") == 0);
+  }
+}
+
 void test_r2_f5_parse_c_type_regressions() {
   // 1) Empty base types with stars/qualifiers must return UNKNOWN (never PTR with empty name).
   const char* empty_bases[] = {"*", "***", "const *", "const * const", "volatile *", "* const"};
@@ -544,12 +607,14 @@ void test_r2_f5_parse_c_type_regressions() {
 
 int main(void) {
   test_unmounted_til_degradation();
+  test_explicit_name_lengths_and_type_selection();
   test_mounted_til_internal_api();
   test_precedence_and_conflict_diagnostics();
   test_type_lattice_and_c_parsing();
   test_reserved_keyword_and_collision_suffix();
   test_determinism();
   test_r2_f5_parse_c_type_regressions();
+  test_type_names_and_field_widths();
   printf("test_ir_type_env_native: ALL PASS\n");
   return 0;
 }
