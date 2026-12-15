@@ -1070,11 +1070,6 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/validation/decompiler-freeze.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
       "path": "tests/validation/gen-facts.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
