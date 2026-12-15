@@ -7404,6 +7404,53 @@ static void test_x8_local_result_binding() {
   }
 }
 
+// #10016: LDRSB W1 of 0xff produces 0x00000000ffffffff. The
+// X1 form produces 0xffffffffffffffff. Also retain a live X0 status.
+static void test_x8_gp_register_bits() {
+  for (unsigned k = 0; k < 3u; ++k) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
+        k == 0u ? 0x39c00041u : 0x39800041u, enc_add_x_sp(8u, 0u),
+        enc_mov_x(0u, 8u), enc_bl(31), enc_ldr_x_sp(k == 2u ? 1u : 0u, 24u),
+        k == 2u ? 0x8b010000u : 0xd503201fu, 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "hex_call_x8_gp2((uint64_t)(stack_frame)"));
+    CHECK((std::strstr(r.text, "(uint64_t)(uint32_t)v4") != nullptr) == (k == 0u));
+    CHECK((std::strstr(r.text, " = hex_call_x8_gp2(") != nullptr) == (k == 2u));
+    CHECK(std::strstr(r.text, ".cfi_offset x30, -24") && std::strstr(r.text, ".cfi_endproc"));
+  }
+}
+
+// #10016: a scalar store must not consume the D0 argument of BL.
+static void test_x8_active_fp_input() {
+  const uint32_t words[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xfd000040u, // str d0,[x2]
+      enc_mov_x(0u, 1u), enc_add_x_sp(8u, 0u), enc_bl(31), enc_ldr_x_sp(0u, 24u),
+      0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  hex::Arena out, scratch;
+  out.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result r{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+  CHECK(std::strstr(r.text, "in_q0_q3.v0"));
+  CHECK(std::strstr(r.text, "*a3 = fa1;"));
+  CHECK(std::strstr(r.text, "sub_100094(stack_frame, a2, in_q0_q3, in_q4_q7);"));
+}
+
 // #10016, corpus 3030. The first BL leaves V0..V7 unmodified
 // on entry, but a second call to the same target has clobbered V0.
 // Both calls must agree on one register signature.
@@ -7421,10 +7468,10 @@ static void test_x8_repeated_target_vectors() {
     CHECK(b.table.sites[1].indirect_result_offset == -40);
     CHECK(b.table.sites[0].forwards_entry_vectors);
     CHECK(b.table.sites[0].pass_entry_vectors);
-    CHECK(b.table.sites[1].pass_entry_vectors == same);
+    CHECK(b.table.sites[1].pass_entry_vectors);
     CHECK(!b.table.sites[1].forwards_entry_vectors);
-    CHECK(b.table.sites[0].vector_bank_inout == same);
-    CHECK(b.table.sites[1].vector_bank_inout == same);
+    CHECK(b.table.sites[0].vector_bank_inout);
+    CHECK(b.table.sites[1].vector_bank_inout);
 
     // Only one path calls the first target. At the join, V0 is a PHI
     // of the entry value and a clobber, while X0 is the field or zero.
@@ -7447,21 +7494,17 @@ static void test_x8_repeated_target_vectors() {
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
     CHECK(std::strstr(r.text, "swift_indirect_result"));
     CHECK(std::strstr(r.text, "hex_ret_v128x4_t in_q0_q3, hex_ret_v128x4_t in_q4_q7)"));
-    if (same) {
-      // #10016 / 4924499392. A callee writing D0 to X8+16 and
-      // doubling D0 must see 7.0 after the first BL and 3.5 when
-      // that BL is skipped. Both calls use the live bank by address.
-      CHECK(std::strstr(r.text, "hex_call_x8_gp1((uint64_t)(a2), &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
-      CHECK(std::strstr(r.text, "hex_call_x8_gp1((uint64_t)(v1), &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
-      CHECK(!std::strstr(r.text, "sub_100098(stack_frame"));
-      CHECK(std::strstr(r.text, "ldp q0, q1, [x9]"));
-      CHECK(std::strstr(r.text, "stp q0, q1, [x9]"));
-      CHECK(std::strstr(r.text, "stp q6, q7, [x10, #32]"));
-    } else {
-      CHECK(std::strstr(r.text, "sub_100098(stack_frame + 8, a2, in_q0_q3, in_q4_q7);"));
-      CHECK(std::strstr(r.text, "sub_1000AC(stack_frame + 8, v1);"));
-      CHECK(!std::strstr(r.text, "hex_call_x8_gp"));
-    }
+    // #10016 / 4924499392. A callee writing D0 to X8+16 and
+    // doubling D0 must see 7.0 after the first BL and 3.5 when
+    // that BL is skipped. Both calls use the live bank by address.
+    CHECK(std::strstr(r.text, "hex_call_x8_gp1(a2, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
+    CHECK(std::strstr(r.text, same ?
+        "hex_call_x8_gp1(v1, &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});" :
+        "hex_call_x8_gp1(v1, &(hex_vector_call){(void (*)(void))sub_1000AC, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
+    CHECK(!std::strstr(r.text, "sub_100098(stack_frame"));
+    CHECK(std::strstr(r.text, "ldp q0, q1, [x9]"));
+    CHECK(std::strstr(r.text, "stp q0, q1, [x9]"));
+    CHECK(std::strstr(r.text, "stp q6, q7, [x10, #32]"));
   }
   // An unrelated BL between same-target calls can overwrite every lane.
   // Reusing either the entry bank or the first target's outputs is wrong.
@@ -7613,6 +7656,8 @@ int main() {
   test_guard_with_later_local_store();
   test_unprototyped_indirect_result();
   test_x8_local_result_binding();
+  test_x8_gp_register_bits();
+  test_x8_active_fp_input();
   test_x8_repeated_target_vectors();
   test_checked_frame_guard();
   test_guard_hfa_window();

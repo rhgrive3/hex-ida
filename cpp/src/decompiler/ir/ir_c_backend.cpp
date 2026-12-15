@@ -589,7 +589,6 @@ struct LoweringCtx {
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
   const uint32_t* value_uses = nullptr;
-  bool has_entry_fp_param = false;
   mutable bool forward_entry_vectors = false;
   static constexpr hex::StringView entry_vectors[2] = {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
@@ -1720,9 +1719,11 @@ struct LoweringCtx {
     // call. A live scalar result or site cast needs a different signature.
     if (result_unknown && !display_abi_gaps && !stack_unknown && !simd_unknown &&
         site->indirect_result_offset < 0 && frame_size &&
-        !(site->vector_bank_inout && (!site->pass_entry_vectors || has_entry_fp_param)) &&
+        (!site->vector_bank_inout || site->pass_entry_vectors) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
-        value_uses && !value_uses[idx] && !(self_addr_known && insts[idx].imm == self_addr) &&
+        value_uses && (!value_uses[idx] || (site->vector_bank_inout && call &&
+            !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
+            call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->lhs && !call->call_sig && !call->flags &&
         !call->text.empty() && call->arg_count <= 8u) {
       const auto& ins = insts[idx];
@@ -1739,6 +1740,17 @@ struct LoweringCtx {
           complete = false;
           break;
         }
+        // #10016, test_x8_gp_register_bits. LDRSB W1 and LDRSB X1
+        // both lower to int8_t. Only the W write clears bits 63..32.
+        if (site->vector_bank_inout && !arg->type.ptr_depth && arg->type.kind != CTYPE_PTR) {
+          const uint32_t fallback[] = {ins.src0, ins.src1, ins.src2};
+          const uint32_t id = a < ins.call_arg_cnt && call_args && ins.call_arg_off <= call_arg_count &&
+              a < call_arg_count - ins.call_arg_off ? call_args[ins.call_arg_off + a] :
+              (a < 3u ? fallback[a] : kNoVal);
+          if (id >= inst_count) { complete = false; break; }
+          arg = int_register_bits_u64(arg, ins.pc, ins.block, id);
+          if (!arg) return nullptr;
+        }
         args[a + 1u] = arg;
         params[a + 1u] = arg->type;
       }
@@ -1749,8 +1761,8 @@ struct LoweringCtx {
         // otherwise overwrites it while initializing the X8 buffer.
         // Two homogeneous groups of four Q registers preserve all
         // unknown lanes without guessing scalar widths or consuming GP
-        // slots. Never append them after existing FP parameters.
-        const bool forward = site->pass_entry_vectors && !has_entry_fp_param;
+        // slots. Existing scalar views are extracted from these groups.
+        const bool forward = site->pass_entry_vectors;
         if (forward) {
           uint16_t bit = 0u;
           const CType group = ret_struct_ctype(kRetPlanHvaV128, 4u, &bit);
@@ -1759,7 +1771,10 @@ struct LoweringCtx {
             params[n++] = group;
           }
         }
-        CExpr* bound = builder->make_call(call->text, args, n, CType::void_t(), ins.pc, ins.block);
+        // A shared output buffer does not preclude an X0 status.
+        // The bridge leaves X0 intact while saving the vector results.
+        const CType result = value_uses[idx] ? call->type : CType::void_t();
+        CExpr* bound = builder->make_call(call->text, args, n, result, ins.pc, ins.block);
         if (bound) {
           bound->call_sig = builder->make_func_sig(CType::void_t(), params, n, false, true, site->vector_bank_inout);
           if (bound->call_sig) {
@@ -6950,10 +6965,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
   const SparseInstMap<CallReturnPlan>* call_ret_plans = &call_ret_plans_map;
   uint16_t ret_typedef_mask = 0u;
-  const hex::StringView hfa_name("__hfa", 5u);
+  char hfa_buf[32]{};
+  hex::StringView hfa_name("__hfa", 5u);
   CType hfa_type{};
   uint32_t extra_call_ret_cap = 0u;
   if (input.hfa_count) {
+    // #10016, test_display_local_hfa_candidates: a TIL parameter may
+    // already be named __hfa. Use one fresh name for all return paths.
+    if (name_table_has_name(&name_table, hfa_name.data(), hfa_name.size())) {
+      const auto len = format_unique_temp_name(&name_table, inst_count, hfa_buf, sizeof(hfa_buf));
+      hfa_name = hex::StringView(hfa_buf, len);
+    }
     const auto width = config.ret_type.width_bits;
     hfa_type = ret_struct_ctype(width == 32u ? kRetPlanHfaF32 : kRetPlanHfaF64,
                                 input.hfa_count, &ret_typedef_mask);
@@ -7255,11 +7277,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.guessed_call_count = &res.guessed_call_count;
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.value_uses = use_counts;
-  for (uint32_t i = 0u; i < name_table.var_count; ++i) {
-    const auto& v = name_table.vars[i];
-    if (v.kind == IR_VAR_PARAM && v.slot >= kSlotV0 && v.slot < kSlotV0 + 8u)
-      lctx.has_entry_fp_param = true;
-  }
   lctx.display_abi_gaps = config.display_abi_gaps;
   lctx.target_only = target_only;
   lctx.annotated_arg_count = &res.annotated_arg_count;
@@ -8574,6 +8591,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (referenced_unnamed[i] != 0u) ++unnamed_local_count;
     }
   }
+  // #10016, test_x8_active_fp_input. STR D0,[X2] before BL reads
+  // D0 locally and also forwards it. Binding both a scalar and an HVA
+  // parameter shifts the physical bank. Extract local views once at entry.
+  auto bank_view = [&](const IrVarNameEntry& ve) {
+    return lctx.forward_entry_vectors && ve.kind == IR_VAR_PARAM &&
+           ve.slot >= kSlotV0 && ve.slot < kSlotV0 + 8u;
+  };
   uint32_t param_count = lctx.forward_entry_vectors ? 2u : 0u;
   uint32_t extra_saved_locals = lctx.frame_entry_used[0] + lctx.frame_entry_used[1];
   for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
@@ -8586,7 +8610,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const IrVarNameEntry& ve = name_table.vars[i];
     if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
       if ((promote_sp || frame_size != 0u) && ve.inst_idx == entry_sp_id) continue;
-      ++param_count;
+      if (bank_view(ve)) ++local_count;
+      else ++param_count;
     } else if (ve.kind == IR_VAR_LOCAL && ve.inst_idx < inst_count &&
                materialized[ve.inst_idx] != 0u) {
       ++local_count;
@@ -8602,7 +8627,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   };
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
     const IrVarNameEntry& ve = name_table.vars[i];
-    if (ve.kind == IR_VAR_PARAM && is_vec128_param(ve.inst_idx)) ++local_count;
+    if (ve.kind == IR_VAR_PARAM && !bank_view(ve) && is_vec128_param(ve.inst_idx)) ++local_count;
   }
   CDecl* params = (param_count > 0u) ? builder.alloc_zero<CDecl>(param_count) : nullptr;
   CDecl* locals = (local_count > 0u) ? builder.alloc_zero<CDecl>(local_count) : nullptr;
@@ -8632,7 +8657,23 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const uint32_t blk = (idx < inst_count) ? input.insts[idx].block : kNoVal;
     const hex::StringView nm(ve.final_name, ve.final_name_len);
 
-    if (ve.kind == IR_VAR_PARAM && is_vec128_param(idx) &&
+    if (bank_view(ve)) {
+      if (ty.ptr_depth || (ty.width_bits != 32u && ty.width_bits != 64u && ty.width_bits != 128u)) {
+        ++res.unhandled_op_count;
+        continue;
+      }
+      uint16_t bit = 0u;
+      const auto group = ret_struct_ctype(kRetPlanHvaV128, 4u, &bit);
+      const uint32_t r = ve.slot - kSlotV0;
+      const char field[] = {'v', static_cast<char>('0' + r % 4u)};
+      auto* bank = builder.make_var(LoweringCtx::entry_vectors[r / 4u], group, pc, blk);
+      auto* lane = builder.make_field(bank, hex::StringView(field, 2u), false,
+          CType::custom(hex::StringView("hex_vec128_t", 12u), 128u), pc, blk);
+      CExpr* view = builder.make_bit_cast(CType::u(128u), lane, pc, blk);
+      if (ty.width_bits < 128u) view = lctx.required_cast(CType::u(ty.width_bits), view, pc, blk);
+      if (ty.kind != CTYPE_UINT) view = builder.make_bit_cast(ty, view, pc, blk);
+      locals[li++] = builder.make_decl(nm, ty, view, {}, pc, blk, false);
+    } else if (ve.kind == IR_VAR_PARAM && is_vec128_param(idx) &&
         ty.ptr_depth == 0u && ty.kind == CTYPE_UINT && ty.width_bits == 128u) {
       const CType vty = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
       char qb[96];
@@ -8792,7 +8833,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     uint32_t gp_count = 0u, fp_count = 0u, fp_mask = 0u;
     for (uint32_t i = 0u; i < name_table.var_count; ++i) {
       const IrVarNameEntry& ve = name_table.vars[i];
-      if (ve.kind != IR_VAR_PARAM) continue;
+      if (ve.kind != IR_VAR_PARAM || bank_view(ve)) continue;
       if (ve.slot <= kSlotX0 + 7u) {
         const uint32_t n = ve.slot - kSlotX0 + 1u;
         if (n > gp_count) gp_count = n;

@@ -2338,52 +2338,58 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     uint32_t pos = 0u;
     for (uint32_t j = 0u; j < k; ++j)
       if (sites[j].indirect_result_offset < 0) group[pos++] = &sites[j];
-    sort_entries(group, result_count, [](const SsaCallSite* a, const SsaCallSite* b) {
-      if (a->target != b->target) return a->target < b->target;
-      return a->call_inst_id < b->call_inst_id;
-    });
-    for (uint32_t begin = 0u; begin < result_count;) {
-      uint32_t end = begin;
-      bool have_entry = false, have_other = false, shared = false;
-      while (end < result_count && group[end]->target == group[begin]->target) {
-        shared |= group[end]->vector_bank_inout;
-        if (group[end++]->forwards_entry_vectors) have_entry = true;
-        else have_other = true;
+    // Register flow can cross symbols. Before grouping by prototype,
+    // identify the exact X8 calls producing each lane, including both
+    // arms of an entry/clobber PHI (test_x8_repeated_target_vectors).
+    // Sites were collected in instruction order.
+    bool have_entry = false, have_other = false, tracked = true;
+    for (uint32_t j = 0u; j < result_count; ++j) {
+      if (group[j]->forwards_entry_vectors) {
+        have_entry = true;
+        continue;
       }
-      const bool inout = have_entry && have_other;
-      bool tracked = true;
-      if (inout) {
-        // The mutable bank starts at entry and is written only by this
-        // group's calls. An intervening unrelated BL or a local SIMD
-        // definition cannot be recovered by replaying an old snapshot.
-        for (uint32_t j = begin; j < end && tracked; ++j) {
-          const auto id = group[j]->call_inst_id;
-          const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);
-          if (!snap) { tracked = false; break; }
-          for (uint32_t r = 0u; r < kCallSnapVecRegs && tracked; ++r) {
-            tracked = all_reaching_leaves(fn, snap->vec[r], scratch.ms, [&](const IrInst& def) {
-              if (def.reg_class != REG_CLASS_VEC || def.imm != r) return false;
-              if (def.op == OP_PARAM) return true;
-              if (def.op != OP_CALL_CLOBBER) return false;
-              // A call with the same symbol but no X8 binding does not
-              // save the bank. Check the producer's instruction identity.
-              uint32_t lo = begin, hi = end;
-              while (lo < hi) {
-                const uint32_t mid = lo + (hi - lo) / 2u;
-                if (group[mid]->call_inst_id < def.src0) lo = mid + 1u;
-                else hi = mid;
-              }
-              return lo < end && group[lo]->call_inst_id == def.src0;
-            });
+      have_other = true;
+      const auto id = group[j]->call_inst_id;
+      const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);
+      if (!snap) { tracked = false; break; }
+      for (uint32_t r = 0u; r < kCallSnapVecRegs && tracked; ++r) {
+        tracked = all_reaching_leaves(fn, snap->vec[r], scratch.ms, [&](const IrInst& def) {
+          if (def.reg_class != REG_CLASS_VEC || def.imm != r) return false;
+          if (def.op == OP_PARAM) return true;
+          if (def.op != OP_CALL_CLOBBER) return false;
+          // A call without a bridge cannot save its updated registers.
+          uint32_t lo = 0u, hi = result_count;
+          while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2u;
+            if (group[mid]->call_inst_id < def.src0) lo = mid + 1u;
+            else hi = mid;
           }
+          return lo < result_count && group[lo]->call_inst_id == def.src0;
+        });
+      }
+    }
+    if (tracked && have_entry && have_other) {
+      for (uint32_t j = 0u; j < result_count; ++j) {
+        group[j]->pass_entry_vectors = true;
+        group[j]->vector_bank_inout = true;
+      }
+    } else {
+      sort_entries(group, result_count, [](const SsaCallSite* a, const SsaCallSite* b) {
+        return a->target < b->target;
+      });
+      for (uint32_t begin = 0u; begin < result_count;) {
+        uint32_t end = begin;
+        bool conflict = false, shared = false;
+        while (end < result_count && group[end]->target == group[begin]->target) {
+          shared |= group[end]->vector_bank_inout;
+          conflict |= group[end++]->forwards_entry_vectors != group[begin]->forwards_entry_vectors;
         }
+        for (uint32_t j = begin; j < end; ++j) {
+          group[j]->vector_bank_inout = shared;
+          if (conflict) group[j]->indirect_result_offset = 0;
+        }
+        begin = end;
       }
-      for (uint32_t j = begin; j < end; ++j) {
-        group[j]->pass_entry_vectors = have_entry;
-        group[j]->vector_bank_inout = shared || (inout && tracked);
-        if (!tracked) group[j]->indirect_result_offset = 0;
-      }
-      begin = end;
     }
   }
 

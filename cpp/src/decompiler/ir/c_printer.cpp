@@ -2031,7 +2031,7 @@ class CPrinter {
     emit_u64_dec(gp);
     emit_c("\n#define HEX_A64_CALL_X8_GP");
     emit_u64_dec(gp);
-    emit_c("\n__attribute__((naked, swiftcall)) static void hex_call_x8_gp");
+    emit_c("\nextern __attribute__((swiftcall)) uint64_t hex_call_x8_gp");
     emit_u64_dec(gp);
     emit_ch('(');
     for (uint32_t j = 0; j < gp; ++j) {
@@ -2039,9 +2039,16 @@ class CPrinter {
       emit_u64_dec(j);
       emit_c(", ");
     }
-    emit_c("hex_vector_call *io __attribute__((swift_context)))\n");
-    emit_c(R"bridge({
-    __asm__("stp x29, x30, [sp, #-32]!\n"
+    // #10016: a naked BLR without unwind rows loses the caller's LR
+    // on throw. Own the complete procedure so the CFA is defined even
+    // when the enclosing C function has no compiler-generated CFI.
+    emit_c("hex_vector_call *io __attribute__((swift_context))) __asm__(\"hex_call_x8_gp");
+    emit_u64_dec(gp);
+    emit_c("\");\n__asm__(\".text\\n.p2align 2\\nhex_call_x8_gp");
+    emit_u64_dec(gp);
+    emit_c(R"bridge(:\n.cfi_startproc\n"
+            "stp x29, x30, [sp, #-32]!\n"
+            ".cfi_def_cfa_offset 32\n.cfi_offset x29, -32\n.cfi_offset x30, -24\n"
             "mov x29, sp\n"
             "ldp x16, x8, [x20]\n"
             "ldp x9, x10, [x20, #16]\n"
@@ -2057,8 +2064,8 @@ class CPrinter {
             "stp q4, q5, [x10]\n"
             "stp q6, q7, [x10, #32]\n"
             "ldp x29, x30, [sp], #32\n"
-            "ret");
-}
+            ".cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+            "ret\n.cfi_endproc\n");
 #endif
 )bridge");
   }
@@ -2074,9 +2081,12 @@ class CPrinter {
     emit_u64_dec(gp);
     emit_ch('(');
     for (uint32_t j = 1u; j <= gp; ++j) {
-      emit_c("(uint64_t)(");
+      const auto& type = e->args[j]->type;
+      const bool pointer = type.ptr_depth || type.kind == CTYPE_PTR;
+      if (pointer) emit_c("(uint64_t)(");
       emit_call_arg(e, j, e->args[j], depth);
-      emit_c("), ");
+      if (pointer) emit_ch(')');
+      emit_c(", ");
     }
     emit_c("&(hex_vector_call){(void (*)(void))");
     emit_sv(e->text);

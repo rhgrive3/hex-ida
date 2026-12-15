@@ -3672,6 +3672,17 @@ static void test_display_local_hfa_candidates() {
     } else if (test.words == quad) {
       CHECK(std::strstr(res.text, "__hfa.f0 = v2;") && std::strstr(res.text, "__hfa.f1 = v3;"));
       CHECK(std::strstr(res.text, "__hfa.f2 = v6;") && std::strstr(res.text, "__hfa.f3 = v7;"));
+      // #10016: the TIL parameter name must survive an HFA temporary.
+      const TilParamName param[] = {{1u, "__hfa", 5u}};
+      TilSymbolTable til{};
+      til.param_names = param;
+      til.param_name_count = 1u;
+      in.til_syms = &til;
+      out.reset();
+      scratch.reset();
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK && res.validate.ok);
+      CHECK(std::strstr(res.text, "__hfa)") && !std::strstr(res.text, "return __hfa;"));
+      CHECK(std::strstr(res.text, "return t_") && std::strstr(res.text, ".f3 = v7;"));
     } else {
       CHECK(std::strstr(res.text, "__hfa.f0 = 1.0") && std::strstr(res.text, "__hfa.f1 = 2.0"));
       CHECK(std::strstr(res.text, "__hfa.f2 = 3.0f;"));
