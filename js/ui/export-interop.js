@@ -343,11 +343,21 @@ export function exportCHeader(model = {}, options = {}) {
     lines.push(needsPacked ? `${kw} __attribute__((packed)) ${st._cleanName} {` : `${kw} ${st._cleanName} {`);
     let cursor = 0;
     let padIdx = 0;
-    let bitfieldGroupOff = null;
+    // #9993: the byte cursor accounts for the entire bitfield storage unit.
+    // Emit the holes too, or a compiler can place the next byte inside it.
+    let bitUnit = null;
+    const fillBitsTo = (end) => {
+      if (end > bitUnit.used) lines.push(`  uint${bitUnit.bits}_t : ${end - bitUnit.used};`);
+    };
+    const finishBits = () => {
+      if (bitUnit) fillBitsTo(bitUnit.bits);
+      bitUnit = null;
+    };
     for (const m of posMembers) {
       const rawOff = toSafeOffsetNumber(m.offset, cursor);
       const off = Number.isSafeInteger(rawOff) ? rawOff : cursor;
       const mSize = Number.isSafeInteger(m.size) && m.size > 0 ? m.size : 4;
+      if (bitUnit && (bitUnit.off !== off || off + mSize > cursor)) finishBits();
       if (kw === 'struct' && off > cursor) {
         const gap = off - cursor;
         lines.push(`  uint8_t _pad_0x${cursor.toString(16)}[${gap}]; /* +0x${cursor.toString(16)} */`);
@@ -360,7 +370,9 @@ export function exportCHeader(model = {}, options = {}) {
       const decl = isBitfield
         ? `${mType} ${mName} : ${m.bfWidth}`
         : formatCDeclarator(mType, mName);
-      const sameBitfieldUnit = isBitfield && bitfieldGroupOff === off;
+      const lsb = Number.isSafeInteger(m.bfLsb) ? m.bfLsb : (bitUnit?.used ?? 0);
+      const fitsUnit = isBitfield && [1, 2, 4, 8].includes(mSize) && lsb >= 0 && lsb + m.bfWidth <= mSize * 8;
+      const sameBitfieldUnit = fitsUnit && bitUnit?.bits === mSize * 8 && lsb >= bitUnit.used;
       if (kw === 'struct' && off < cursor && !sameBitfieldUnit) {
         lines.push(`  /* overlapping member at +0x${off.toString(16)}: ${decl}; */`);
         if (off + mSize > cursor) {
@@ -369,17 +381,20 @@ export function exportCHeader(model = {}, options = {}) {
           padIdx += 1;
           cursor = off + mSize;
         }
-        bitfieldGroupOff = null;
       } else if (isBitfield) {
-        lines.push(`  ${decl}; /* +0x${off.toString(16)} bit ${Number.isSafeInteger(m.bfLsb) ? m.bfLsb : 0} */`);
+        if (kw === 'struct' && fitsUnit) {
+          bitUnit ??= { off, bits: mSize * 8, used: 0 };
+          fillBitsTo(lsb);
+          bitUnit.used = lsb + m.bfWidth;
+        }
+        lines.push(`  ${decl}; /* +0x${off.toString(16)} bit ${lsb} */`);
         if (kw === 'struct') cursor = Math.max(cursor, off + mSize);
-        bitfieldGroupOff = off;
       } else {
         lines.push(`  ${decl}; /* +0x${off.toString(16)} */`);
         if (kw === 'struct') cursor = Math.max(cursor, off + mSize);
-        bitfieldGroupOff = null;
       }
     }
+    finishBits();
     if (kw === 'struct' && Number.isSafeInteger(st.size) && st.size > cursor) {
       lines.push(`  uint8_t _pad_0x${cursor.toString(16)}[${st.size - cursor}]; /* tail pad */`);
       padIdx += 1;

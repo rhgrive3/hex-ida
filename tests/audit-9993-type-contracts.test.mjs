@@ -11,3 +11,5 @@ test('#9993 Swift batch 4 parser and SDK type IR replay', async () => {
   // Unlike the other replays, this module uses top-level assertions.
   await import('../docs/audit/repro-pr-9993-b-swift4.mjs');
 });
+
+import '../docs/audit/repro-pr-9993-dirty-cone.mjs';

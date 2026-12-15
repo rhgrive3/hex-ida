@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 187,
+    "unresolved": 185,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -51,6 +51,7 @@
     "bounded_execution_repaired_round44": 3,
     "bounded_execution_repaired_round46": 1,
     "bounded_execution_retained_round45": 3,
+    "contract_reconciled_round67": 2,
     "bounded_execution_repaired_round37": 4,
     "bounded_execution_retained_round35": 10,
     "contract_reconciled_round35": 1,
@@ -2141,10 +2142,20 @@
     {
       "batch": 4,
       "path": "js/analysis/types/core/dirty-cone.js",
-      "blob": "9affbf12b9109de4989d3b4745e6c451a02f0ba8",
+      "blob": "61868e68e85579e01acb6ad771368ece7791ae88",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round67",
+      "note": "Separate directional traversal reaches shared-callgraph neighbors without duplicate scheduling; normalized global keys remove the intended refs; ordinary call, global, struct, polymorphic and pin ownership are invalidated only for a nonempty overlapping half-open interval.",
+      "round67Evidence": {
+        "head": "7d0856346c41c079de1278468d3df868a4d4f95f",
+        "baseBlob": "1f0fcfb02be91b2058d97ccac30c53c1dc6d998d",
+        "sourceBlob": "96a6f73348e0d81776e1e3fda43905fb110f33ed",
+        "previousPrBlob": "9affbf12b9109de4989d3b4745e6c451a02f0ba8",
+        "testedBlob": "61868e68e85579e01acb6ad771368ece7791ae88",
+        "replay": "docs/audit/repro-pr-9993-dirty-cone.mjs",
+        "replayBlob": "ab38a2e5c5cfa93f8ab0430b32c8fe6e810ff52a"
+      }
     },
     {
       "batch": 6,
@@ -9264,13 +9275,23 @@
     {
       "batch": 7,
       "path": "js/ui/export-interop.js",
-      "blob": "641b1aea420cb89150b0f607be933bd8ec81bd40",
+      "blob": "f7dcd1bb50bff0c39da3c567d2df4523239e935e",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved",
+      "status": "contract_reconciled_round67",
       "round3Id": "n44",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Document export/import retains later byte-budget, architecture, timestamp and exact-size contracts. Packed and aligned ordinary C headers preserve bit gaps and the next field offset; ambiguous overlapping alternatives remain comments and padding under later batch-9 policy, with explicit unions retaining their alternatives. Scope is ordinary document serialization, not other interop operations.",
+      "round67Evidence": {
+        "head": "7d0856346c41c079de1278468d3df868a4d4f95f",
+        "baseBlob": "d4ca37f618100f6a70652d52f7a25db69872b490",
+        "sourceBlob": "a2597b8beebdf6d745eb926ee398f973c861bec6",
+        "previousPrBlob": "3cc7080940c9292318666de3af5eb4cfe830d221",
+        "testedBlob": "f7dcd1bb50bff0c39da3c567d2df4523239e935e",
+        "replay": "tests/v6-track10-ui-gate-e.test.mjs",
+        "replayBlob": "e1da8f369f7a606cbdf8ccd81efaf895a4156a08"
+      }
     },
     {
       "batch": 8,
@@ -9520,6 +9541,12 @@
         "testedBlob": "48222b6f457d065097289d2b4fe1af0e1d136b41",
         "replay": "tests/v6-track10-ui-gate-e.test.mjs",
         "replayBlob": "6ebec55ce21e46959043e5c1bd79720acd817209"
+      },
+      "round67ReplayRefresh": {
+        "head": "7d0856346c41c079de1278468d3df868a4d4f95f",
+        "path": "tests/v6-track10-ui-gate-e.test.mjs",
+        "blob": "e1da8f369f7a606cbdf8ccd81efaf895a4156a08",
+        "note": "Integrated test file retains prior manual recovery tests, which passed after document coverage was appended."
       }
     },
     {
@@ -9541,6 +9568,12 @@
         "testedBlob": "48222b6f457d065097289d2b4fe1af0e1d136b41",
         "replay": "tests/v6-track10-ui-gate-e.test.mjs",
         "replayBlob": "6ebec55ce21e46959043e5c1bd79720acd817209"
+      },
+      "round67ReplayRefresh": {
+        "head": "7d0856346c41c079de1278468d3df868a4d4f95f",
+        "path": "tests/v6-track10-ui-gate-e.test.mjs",
+        "blob": "e1da8f369f7a606cbdf8ccd81efaf895a4156a08",
+        "note": "Integrated test file retains prior manual recovery tests, which passed after document coverage was appended."
       }
     },
     {
@@ -11922,5 +11955,14 @@
     "remaining": 213,
     "provisional": 0,
     "execution": "Integrated Node UI/recognition/bundled WASM formatter: 42/42. Caption replay on actual production C++ helper 18/18. No formal CI claim."
+  },
+  "round67": {
+    "head": "7d0856346c41c079de1278468d3df868a4d4f95f",
+    "previousLedger": "2ed036ded21a00ff653b622781fc67b651b9c82c",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 211,
+    "provisional": 0,
+    "execution": "Integrated Node 61/61, including compiler C11 offset/size checks, dirty cone traversal and range invariants. No broader closure for C376/378/379."
   }
 }

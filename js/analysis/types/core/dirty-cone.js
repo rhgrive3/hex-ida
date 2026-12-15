@@ -104,6 +104,7 @@ export class DirtyConeIndex {
   invalidateAddressRange(startVa, endVa, funcRanges) {
     const start = BigInt(startVa);
     const end = BigInt(endVa);
+    if (end <= start) return [];
     const affected = [];
     for (const fn of funcRanges || []) {
       const fStart = BigInt(fn.startVa ?? fn.start_va ?? 0);

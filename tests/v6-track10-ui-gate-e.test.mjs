@@ -36,6 +36,9 @@ import {
   HEXDB_DELTA_FORMAT,
   HEXDB_DELTA_VERSION,
   exportCHeader,
+  exportBinExport2,
+  importBinExport2,
+  MAX_INTEROP_JSON_BYTES,
   exportInteropJson,
   importInteropJson,
   exportDwarfSummaryJson,
@@ -613,6 +616,112 @@ test('Slice Panel: event delegation, VA jump link, deobf badges, XSS safety & de
 });
 
 /* ── 4. Export / Import Interop & Injection Hardening ────────── */
+
+test('#9993 documents: overlap notes keep array syntax and extending tails, unions keep alternatives', () => {
+  const header = exportCHeader({
+    structs: [
+      { name: 'Labels', size: 12, members: [
+        { offset: 0, name: 'label', size: 4, type: 'uint8_t[4]' },
+        { offset: 2, name: 'alias', size: 6, type: 'uint8_t[2][3]' },
+        { offset: 6, name: 'shorter', size: 1, type: 'char' },
+        { offset: 8, name: 'end', size: 4, type: 'uint32_t' },
+      ] },
+      { name: 'Choice', kind: 'union', members: [
+        { offset: 0, name: 'word', size: 4, type: 'uint32_t' },
+        { offset: 0, name: 'bytes', size: 4, type: 'uint8_t[4]' },
+      ] },
+    ],
+  });
+  // The later overlap policy keeps ambiguous aliases as notes, not invented live fields.
+  assert.match(header, /uint8_t label\[4\];/);
+  assert.match(header, /overlapping member at \+0x2: uint8_t alias\[2\]\[3\];/);
+  assert.match(header, /overlapping member at \+0x6: char shorter;/);
+  assert.match(header, /uint8_t _pad_0x4\[4\];/);
+  assert.match(header, /union Choice \{\s+uint32_t word;[^\n]*\n\s+uint8_t bytes\[4\];/);
+});
+
+test('#9993 documents: bitfield gaps, conflicting aliases and the following byte keep their offsets', () => {
+  const fields = [
+    { name: 'low', offset: 0, size: 4, type: 'uint32_t', bfWidth: 2, bfLsb: 0 },
+    { name: 'alias', offset: 0, size: 4, type: 'uint32_t', bfWidth: 2, bfLsb: 1 },
+    { name: 'high', offset: 0, size: 4, type: 'uint32_t', bfWidth: 2, bfLsb: 4 },
+    { name: 'next', offset: 4, size: 1, type: 'uint8_t' },
+  ];
+  const header = exportCHeader({ structs: [{ name: 'Flags', size: 8, members: fields }] });
+  assert.match(header, /overlapping member at \+0x0: uint32_t alias : 2;/);
+  assert.match(header, /uint32_t : 2;\s+uint32_t high : 2;/);
+  assert.match(header, /uint32_t : 26;\s+uint8_t next;/);
+  assert.match(header, /uint8_t _pad_0x5\[3\];/);
+});
+
+test('#9993 documents: C11 compiler checks actual byte positions after packed and aligned bitfield units', (t) => {
+  const structs = [];
+  const checks = [];
+  for (const size of [1, 2, 4, 8]) {
+    for (const offset of [0, 1, 2, 4]) {
+      const name = 'Flags_' + size + '_' + offset;
+      const field = { offset, size, type: 'uint' + (size * 8) + '_t', bfWidth: 2 };
+      structs.push({ name, size: 16, members: [
+        { ...field, name: 'high', bfLsb: 4 }, { ...field, name: 'low', bfLsb: 0 },
+        { offset: offset + size, name: 'next', size: 1, type: 'uint8_t' },
+      ] });
+      checks.push(`_Static_assert(offsetof(${name}, next) == ${offset + size}, "${name} offset");`);
+      checks.push(`_Static_assert(sizeof(${name}) == 16, "${name} size");`);
+    }
+  }
+  const cc = spawnSync('cc', ['-std=c11', '-fsyntax-only', '-x', 'c', '-'], {
+    input: exportCHeader({ structs }) + '\n' + checks.join('\n') + '\n', encoding: 'utf8',
+  });
+  if (cc.error?.code === 'ENOENT') return t.skip('No local C compiler');
+  assert.equal(cc.status, 0, cc.stderr);
+});
+
+test('#9993 documents: JSON summary size is measured in UTF-8 bytes for objects and strings', () => {
+  const unit = exportDwarfSummaryJson({ binaryName: '' });
+  const length = MAX_INTEROP_JSON_BYTES - Buffer.byteLength(JSON.stringify(unit));
+  unit.compileUnits[0].name = '界'.repeat(Math.floor(length / 3)) + 'x'.repeat(length % 3);
+  assert.equal(Buffer.byteLength(JSON.stringify(unit)), MAX_INTEROP_JSON_BYTES);
+  for (const input of [unit, JSON.stringify(unit)]) assert.equal(validateDwarfSummaryJson(input).valid, true);
+  unit.compileUnits[0].name += 'x';
+  for (const input of [unit, JSON.stringify(unit)]) {
+    const result = validateDwarfSummaryJson(input);
+    assert.equal(result.valid, false);
+    assert.match(result.errors[0], /size cap/);
+  }
+  const circular = exportDwarfSummaryJson();
+  circular.self = circular;
+  assert.equal(validateDwarfSummaryJson(circular).valid, false);
+});
+
+test('#9993 documents: project settings, annotations and architecture round-trip without aliasing', (t) => {
+  t.mock.method(Date, 'now', () => 876);
+  const model = { arch: 'custom', resume: { tabs: ['one'] }, projectAnnotations: [{ text: '日本語' }] };
+  for (const bad of [false, ' ', []]) assert.equal(exportHexDbDeltaBundle(model, { updatedAt: bad }).bundle.updatedAt, 876);
+  const { bundle } = exportHexDbDeltaBundle(model, { updatedAt: '0' });
+  const { ok, state } = importHexDbDeltaBundle(bundle);
+  assert.equal(ok, true);
+  assert.equal(state.updatedAt, 0);
+  assert.equal(state.fingerprint.architecture, 'custom');
+  assert.deepEqual(state.resume, model.resume);
+  assert.deepEqual(state.projectAnnotations, model.projectAnnotations);
+  state.resume.tabs.push('two');
+  state.projectAnnotations[0].text = 'changed';
+  assert.deepEqual(bundle.resume, { tabs: ['one'] });
+  assert.deepEqual(bundle.delta.projectAnnotations, [{ text: '日本語' }]);
+  assert.equal(importHexDbDeltaBundle({ ...bundle, updatedAt: '0042' }).state.updatedAt, '0042');
+  assert.equal(importHexDbDeltaBundle({ ...bundle, updatedAt: false }).state.updatedAt, null);
+});
+
+test('#9993 documents: section sizes at the safe integer boundary survive binary and base64 round-trips', () => {
+  const sizes = [0n, 9007199254740991n, 9007199254740992n, 9007199254740993n];
+  const encoded = exportBinExport2({ sections: sizes.map((size, i) => ({ size, address: BigInt(i) })) });
+  for (const input of [encoded.bytes, encoded.base64]) {
+    const result = importBinExport2(input);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.model.sections.map((s) => s.size), [0, Number.MAX_SAFE_INTEGER, ...sizes.slice(2)]);
+    assert.deepEqual(result.model.sections.map((s) => s.address), ['0x0', '0x1', '0x2', '0x3']);
+  }
+});
 
 test('Export Interop: C header & Frida injection defense, 64-bit BigInt VAs, deep validation & destroy() cleanup', () => {
   const highVa1 = '0xffff000010000004';
