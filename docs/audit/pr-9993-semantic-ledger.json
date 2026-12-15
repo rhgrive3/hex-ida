@@ -1,7 +1,7 @@
 {
-  "head": "954d03ec6000ae90cbe9cc7ef5c7f99e4ad0d868",
+  "head": "b1af6fd4864dc6357ebc3def1b2a6c30472d0402",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "2972252cbf2d64871825922b0e88bfd3961a7e16",
+  "previousLedger": "f417a8150a014e1d21eac172bea7ce00831e07c3",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 352,
+    "unresolved": 350,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "candidate_only": 1,
@@ -56,7 +56,8 @@
     "bounded_execution_repaired_round23": 1,
     "contract_reconciled_round16": 1,
     "bounded_execution_retained_round14": 1,
-    "bounded_execution_retained_round16": 1
+    "bounded_execution_retained_round16": 1,
+    "contract_reconciled_round29": 2
   },
   "batches": {
     "4": {
@@ -64,9 +65,9 @@
       "selected": 48,
       "static": 25,
       "fixed": 0,
-      "retained": 17,
+      "retained": 18,
       "provisional": 0,
-      "reviewedOpen": 21,
+      "reviewedOpen": 20,
       "notSelectedOpen": 76
     },
     "5": {
@@ -104,9 +105,9 @@
       "selected": 62,
       "static": 22,
       "fixed": 2,
-      "retained": 15,
+      "retained": 16,
       "provisional": 1,
-      "reviewedOpen": 36,
+      "reviewedOpen": 35,
       "notSelectedOpen": 98
     },
     "9": {
@@ -2916,10 +2917,18 @@
       "blob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved",
+      "status": "contract_reconciled_round29",
       "round3Id": "n58",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round29Evidence": {
+        "head": "b1af6fd4864dc6357ebc3def1b2a6c30472d0402",
+        "testedBlob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
+        "originalPatchSelection": "b79989cbc2f041b1944cbb5ea258ce066114d40d",
+        "selectionId": "n58",
+        "replay": "docs/audit/repro-pr-9993-round29.mjs",
+        "note": "Raw negative fractions and nonfinite lengths rejected before ceil. Compared alignment to independent remainder reference for all supported powers of two with 17 offsets, 9 sizes. Unaligned u32 rejects with WASM_MEMORY_UNALIGNED. Alignment now capped at one page instead of 2^31. Pointer rounding and lease end overflow reject with WASM_MEMORY_OVERFLOW, not INVALID_SIZE. Historical WASM_MEMORY_UNALIGNED_VIEW renamed. Safety intent retained, not exact API parity."
+      }
     },
     {
       "batch": 5,
@@ -2929,7 +2938,7 @@
       "unresolvedEdits": 2,
       "status": "bounded_execution_retained_round28",
       "round2Index": 134,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "See round28Evidence and round29 for the self-contained Node replay and bundled historical fixture.",
       "round2Evidence": {
         "sourceSha": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
         "edits": [
@@ -2966,7 +2975,8 @@
           "execution": "Executed exact current and historical broker modules in isolated V8 with synthetic memory grow outcomes. Node CLI replay wrapper not independently executed."
         },
         "note": "Both historical changed branches retain successful capacity return and raw generation increment after throw or negative return when memory is already sufficient. Current additionally refreshes _lastBuffer, preventing duplicate invalidation on getters. Tested throw/negative/success with enough and insufficient memory, compared original and current, and current getter stability. No whole-program or real concurrent WASM integration claimed."
-      }
+      },
+      "round2HistoricalNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
     },
     {
       "batch": 7,
@@ -2985,10 +2995,18 @@
       "blob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "contract_reconciled_round29",
       "round3Id": "n56",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round29Evidence": {
+        "head": "b1af6fd4864dc6357ebc3def1b2a6c30472d0402",
+        "testedBlob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
+        "originalPatchSelection": "b79989cbc2f041b1944cbb5ea258ce066114d40d",
+        "selectionId": "n56",
+        "replay": "docs/audit/repro-pr-9993-round29.mjs",
+        "note": "Raw negative fractions and nonfinite lengths rejected before ceil. Compared alignment to independent remainder reference for all supported powers of two with 17 offsets, 9 sizes. Unaligned u32 rejects with WASM_MEMORY_UNALIGNED. For admitted sizes 0..0xffffffff unsigned shift by 2 equals floor(size/4). Aligned and misaligned views checked. Historical WASM_LEASE_UNALIGNED and ptr metadata not preserved. Contract covers rejection and view bounds only."
+      }
     },
     {
       "batch": 4,
@@ -8545,5 +8563,32 @@
       "scope": "Document UI-only browser history watchdog using existing G-CLOCK clock-ok policy; runtime source unchanged apart from comment. Exact scanner classified one decision before, one clock-ok after. Full repository gate and CI not yet verified."
     },
     "scope": "One historical file operation closed by bounded exact-source V8 testing; no claim of full Node CLI, browser quota, or CI completion."
+  },
+  "round29": {
+    "head": "b1af6fd4864dc6357ebc3def1b2a6c30472d0402",
+    "previousLedger": "f417a8150a014e1d21eac172bea7ce00831e07c3",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 420,
+    "provisional": 3,
+    "files": [
+      {
+        "path": "docs/audit/repro-pr-9993-round27-node-quota.mjs",
+        "blob": "e839f0902f3f284ee0bbb9ed0bae05a8943bf626"
+      },
+      {
+        "path": "docs/audit/repro-pr-9993-round28.mjs",
+        "blob": "36f6b41a37c6fb8ec6bac4c88bdb8f0a81b54fe1"
+      },
+      {
+        "path": "docs/audit/repro-pr-9993-round29.mjs",
+        "blob": "95155506b19519d5bb7e38247058eb5082665aa7"
+      },
+      {
+        "path": "docs/audit/fixtures/wasm-page-broker-5da905e.js.txt",
+        "blob": "5da905ec39508acf4904a6f039e95298049a7d75"
+      }
+    ],
+    "execution": "Node v24.24.0 CLI: round28 with no argument verified both Git hashes and passed 39 assertions. Round27 passed 17 Map checks. Evaluated round27 --browser-script on a blank file page in a disposable Qt WebEngine 5.15.2 Chromium 83 profile: all 24 checks passed, including native 6 MiB QuotaExceededError, eviction and recents cleanup. Extracted methods only, no full app or cross-browser claim. Round29 passed 2601 WebAssembly.Memory lease combinations, growth, invalid inputs and simulated high-address arithmetic. Batch 7 n59 remains open due to different default heap base and singleton update behavior."
   }
 }
