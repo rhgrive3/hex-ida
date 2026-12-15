@@ -15875,7 +15875,37 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/phase8/provenance/issue-9993-braceless-caption-gaps.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-collapsed-display-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-comparison-display-order.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-display-branch-captions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/phase8/provenance/issue-9993-display-origin-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-folded-caption-visibility.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-staged-display-labels.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

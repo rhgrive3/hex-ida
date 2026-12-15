@@ -538,6 +538,31 @@ void test_lane2_typed_expressions() {
         "return ((int32_t)(x & 31) >> 2) - y < 0;");
   check("int", "int32_t", "int32_t", "return (((uint32_t)(x & 31)) >> 2) - y < 0;",
         "return ((uint32_t)(x & 31) >> 2) - y < 0;");
+  // A nonnegative masked shift is a value-preserving u32 assignment,
+  // not permission to change the sign of a nested arithmetic operand.
+  check("int", "uint32_t", "uint32_t", "y = (int32_t)(x & 0xFF00) >> 8;",
+        "y = (x & 0xFF00) >> 8;");
+  check("int", "uint32_t", "uint32_t", "y = (int32_t)(31 & x) >> 2;",
+        "y = (31 & x) >> 2;");
+  check("int", "uint32_t", "uint32_t", "y = (int32_t)(x & 0x80000000) >> 8;",
+        "y = (int32_t)(x & 0x80000000) >> 8;");
+  check("int", "uint32_t", "uint32_t", "y = ((int32_t)(x & 31) >> 2) - 1 < 0;",
+        "y = ((int32_t)(x & 31) >> 2) - 1 < 0;");
+  check("int", "uint32_t", "uint32_t", "y = (int32_t)(unknown & 31) >> 2;",
+        "y = (int32_t)(unknown & 31) >> 2;");
+  // Display mode can narrow the input parameter in the signature. That
+  // rewrite is not a proof that x originally had the destination width.
+  {
+    reset_native_scratch();
+    std::string out;
+    const int32_t rc = run_expr_tidy(
+        "int probe(uint64_t x, uint32_t y)", "int",
+        {{"x", "uint64_t"}, {"y", "uint32_t"}}, {{"y = (int32_t)(x & 31) >> 2;", false}}, 0u, &out);
+    assert(rc >= 0);
+    assert(out == "y = (int32_t)(x & 31) >> 2;\n");
+  }
+  check("int", "uint32_t", "uint64_t", "y = (int32_t)(x & 31) >> 2;",
+        "y = (int32_t)(x & 31) >> 2;");
   check("uint32_t", "uint32_t", "int32_t", "return (uint32_t)(x & 31) >> 2;",
         "return (x & 31) >> 2;");
   check("int", "uint32_t", "int32_t", "return (int32_t)(unknown & 31) >> 2;",

@@ -1070,6 +1070,39 @@ static bool is_safe_ptr_cast_inner(TidyCtx& c, uint32_t nid) {
   return iet.k == TK_PTR || (is_int(iet) && iet.w == 64u);
 }
 
+// In a direct u32 assignment only, the mask puts the complete operand in
+// [0, INT32_MAX]. A valid right shift therefore has the same value before
+// conversion to the destination, even though the intermediate sign differs.
+static uint32_t strip_assigned_mask_shift(TidyCtx& c, uint32_t lhs, uint32_t rhs) {
+  if (!valid_node(c, lhs) || !valid_node(c, rhs)) return rhs;
+  const ExprNode shift = c.pool.nodes[rhs];
+  if (shift.kind != NK_BIN || !shift.text.eq_c(">>") ||
+      !valid_node(c, shift.a) || !valid_node(c, shift.b) ||
+      c.pool.nodes[shift.a].kind != NK_CAST || c.pool.nodes[shift.b].kind != NK_NUM) return rhs;
+  const ExprNode cast = c.pool.nodes[shift.a];
+  if (!valid_node(c, cast.a)) return rhs;
+  const ExprNode mask = c.pool.nodes[cast.a];
+  if (mask.kind != NK_BIN || !mask.text.eq_c("&") ||
+      !valid_node(c, mask.a) || !valid_node(c, mask.b)) return rhs;
+  const bool left_num = c.pool.nodes[mask.a].kind == NK_NUM;
+  const uint32_t var = left_num ? mask.b : mask.a;
+  const ExprNode& literal = c.pool.nodes[left_num ? mask.a : mask.b];
+  if (c.pool.nodes[var].kind != NK_ID || literal.kind != NK_NUM) return rhs;
+  const NumVal bits = parse_num_val(literal.text);
+  const NumVal count = parse_num_val(c.pool.nodes[shift.b].text);
+  if (!bits.valid || bits.overflow_u64 || bits.val >= (1ULL << 31) ||
+      !count.valid || count.overflow_u64 || count.val >= 32u) return rhs;
+  const Type ct = parse_type_arena(c.arena, cast.text);
+  const Type vt = c.type_of(var, nullptr);
+  const Type mt = c.type_of(cast.a, nullptr);
+  if (!is_int(ct) || ct.w != 32u || !ct.s || !is_int(vt) || vt.w != 32u || vt.s ||
+      !is_int(mt) || mt.w != 32u || mt.s) return rhs;
+  // Do not use a separate narrowing pass as proof of the original type.
+  if (!same_type(c.arena, vt, c.type_of(var, nullptr, true)) ||
+      !same_type(c.arena, vt, c.type_of(lhs, nullptr, true))) return rhs;
+  return c.pool.make_bin(shift.text, cast.a, shift.b);
+}
+
 static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 0u, bool under_bitnot = false) {
   if (!valid_node(c, nid) || depth > kMaxDepth) return nid;
   const ExprNode n = c.pool.nodes[nid]; // copy by value (pool may grow)
@@ -1354,6 +1387,10 @@ static uint32_t tidy_node(TidyCtx& c, uint32_t nid, uint8_t w, uint32_t depth = 
     uint32_t rhs = tidy_node(c, n.b, cut, depth + 1u, under_bitnot);
     if (!valid_node(c, rhs)) return nid;
     if (n.text.eq_c("=")) {
+      if (c.pool.nodes[n.a].kind == NK_ID && is_int(lt) && lt.w == 32u && !lt.s) {
+        rhs = strip_assigned_mask_shift(c, n.a, rhs);
+        if (!valid_node(c, rhs)) return nid;
+      }
       rhs = strip_sink_cast(c, rhs, lt);
       if (!valid_node(c, rhs)) return nid;
       if (lt.k == TK_PTR) rhs = strip_direct_ptr_u64(c, rhs);
