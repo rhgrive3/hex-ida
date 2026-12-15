@@ -420,3 +420,23 @@ test('omnibox saved labels: match displayed ID prefixes as well as compact forms
   assert.deepEqual(await saved('0x2'), shown);
   assert.deepEqual(await saved('0x0000009'), []);
 });
+
+test('omnibox saved labels: padded IDs fill spare slots without displacing direct matches', async () => {
+  const query = '0x0000002';
+  const padded = Array.from({ length: 10 }, (_, i) => ({ addr: 32 + i, name: 'row-' + i }));
+  const direct = Array.from({ length: 10 }, (_, i) => ({
+    addr: 90 + i, ...[{ name: query }, { note: query }, { tags: [query] }][i % 3],
+  }));
+  const candidates = async rows => (await buildOmniboxCandidates({}, query, {
+    bookmarkListOf: () => rows, parseAddressInput: () => 2n,
+  })).items;
+  for (const count of [0, 1, 8, 9, 10]) {
+    const matches = direct.slice(0, count);
+    const items = await candidates([...padded, ...matches]);
+    const expected = [2n, ...matches.map(r => BigInt(r.addr)), ...padded.map(r => BigInt(r.addr))];
+    assert.deepEqual(items.map(item => item.addr), expected.slice(0, 10), 'direct hits: ' + count);
+  }
+  const items = await candidates([...padded, { addr: '32', name: query }]);
+  assert.equal(items[1].title, query);
+  assert.equal(items.filter(item => item.addr === 32n).length, 1);
+});

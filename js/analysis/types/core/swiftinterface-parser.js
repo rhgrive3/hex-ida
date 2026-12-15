@@ -48,7 +48,35 @@ const SWIFT_TYPE_MAP = new Map([
   ['Selector', makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_SEL })],
 ]);
 
-function mapSwiftTypeToHex(typeStr, typeNameToTid, moduleName) {
+// #9993: A.Child, B.Child and a top-level Child can be three distinct
+// declarations. Resolve actual paths, not independently known components.
+// Regression: audit-9993-swiftinterface.test.mjs (qualified child).
+function declaredSwiftType(text, byPath, moduleName, owner) {
+  if (text.startsWith('Swift.')) return null;
+  // Strip generic arguments per component: A<Int>.Child is not A.
+  let path = '', depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '<') depth++;
+    else if (text[i] === '>' && text[i - 1] !== '-') {
+      if (!depth) return null;
+      depth--;
+    } else if (!depth) path += text[i];
+  }
+  if (depth) return null;
+  path = path.trim();
+  if (moduleName && path.startsWith(moduleName + '.')) {
+    return byPath.get(path.slice(moduleName.length + 1));
+  }
+  const first = path.split('.', 1)[0];
+  // A local declaration shadows outer scopes even when the requested
+  // descendant is absent; never graft a child from an unrelated parent.
+  for (let scope = owner; scope; scope = scope.substring(0, scope.lastIndexOf('.'))) {
+    if (byPath.has(scope + '.' + first)) return byPath.get(scope + '.' + path);
+  }
+  return byPath.get(path);
+}
+
+function mapSwiftTypeToHex(typeStr, typeNameToTid, moduleName, owner) {
   let clean = String(typeStr || '').trim();
   while (/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor|@autoclosure|any|some)\s+/.test(clean)) {
     clean = clean.replace(/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor|@autoclosure|any|some)\s+/, '');
@@ -77,13 +105,9 @@ function mapSwiftTypeToHex(typeStr, typeNameToTid, moduleName) {
   }
   // #9993: Demo's Set<Int> must keep its class TID, but Swift.Set<Int>
   // must remain a value and Other.Set<Int> must not acquire Demo's TID.
-  // Allow local enclosing types (Container.Child) as well as Demo.Child.
   // Regression: audit-9993-swiftinterface.test.mjs, local nominal types.
-  const scope = clean.split('<', 1)[0].trim().split('.');
-  const baseName = scope.pop();
-  if (scope[0] === moduleName) scope.shift();
-  const declared = typeNameToTid.get(baseName);
-  if (declared && !clean.startsWith('Swift.') && scope.every((name) => typeNameToTid.has(name))) {
+  const declared = declaredSwiftType(clean, typeNameToTid, moduleName, owner);
+  if (declared) {
     return makeHexTypeId({ baseTilId: declared.tid, kindTag: declared.kind });
   }
   // #9993 batch 8: Swift collections are values, not ObjC references.
@@ -330,6 +354,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
   const noComments = stripSwiftComments(text);
 
   const types = []; // { kind, name, moduleName, conformances, fields, methods }
+  const typesByPath = new Map();
   const functions = []; // top-level + member funcs
   const typealiases = [];
 
@@ -445,7 +470,13 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
         const conformances = inheritRaw
           ? inheritRaw.split(',').map((s) => s.trim()).filter(Boolean)
           : [];
-        let typeObj = types.find((t) => t.name === name);
+        const parent = enclosingType?.declarationPath || enclosingType?.name;
+        // An extension can precede or follow the original declaration.
+        // A module prefix here refers to that declaration, not a new parent.
+        const local = kind === 'extension' && moduleName && name.startsWith(moduleName + '.')
+          ? name.slice(moduleName.length + 1) : name;
+        const path = parent ? parent + '.' + local : local;
+        let typeObj = typesByPath.get(path);
         if (!typeObj) {
           typeObj = {
             kind: kind === 'extension' ? 'struct' : kind,
@@ -456,8 +487,14 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
             methods: [],
             isObjc: hasObjc,
           };
+          if (kind === 'extension') typeObj.extensionOnly = true;
+          typesByPath.set(path, typeObj);
           types.push(typeObj);
+        } else if (typeObj.extensionOnly && kind !== 'extension') {
+          Object.assign(typeObj, { kind, name, conformances, isObjc: hasObjc || typeObj.isObjc });
+          delete typeObj.extensionOnly;
         }
+        if (parent || path !== name) typeObj.declarationPath = path;
         if (hasBody) {
           scanBlock(bodyText, typeObj, depth + 1);
         }
@@ -547,6 +584,20 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
 
   scanBlock(noComments, null);
 
+  // Keep the original public names and keys unless a short name collides.
+  // The exact declaration path is retained even for a unique nested type.
+  const nameCounts = new Map();
+  for (const t of types) nameCounts.set(t.name, (nameCounts.get(t.name) || 0) + 1);
+  for (const t of types) {
+    if (t.declarationPath && nameCounts.get(t.name) > 1) t.name = t.declarationPath;
+    for (const f of t.methods) {
+      if (f.enclosingType === t.name) continue;
+      f.qualifiedKey = f.qualifiedKey.replace('.' + f.enclosingType + '.', '.' + t.name + '.');
+      f.enclosingType = t.name;
+      if (f.isInit) f.returnType = t.name;
+    }
+  }
+
   return {
     moduleName: moduleName || 'SwiftModule',
     targetTriple,
@@ -564,6 +615,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
 export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
   let nextTid = baseTid;
   const typeNameToTid = new Map();
+  const ownerPaths = new Map();
   const types = [];
   const functions = [];
   const selectors = [];
@@ -575,7 +627,10 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
     // PR #9993: a declared Swift value type must retain the same kind in
     // signatures as in the type table (regression: v6-track06-til-hub).
     const kind = (t.kind === 'struct' || t.kind === 'enum') ? HEX_KIND.STRUCT : HEX_KIND.OBJC_OR_SWIFT_OBJ;
-    typeNameToTid.set(t.name, { tid, kind });
+    const path = t.declarationPath || t.name;
+    // An external extension by itself is not a local nested declaration.
+    if (!t.extensionOnly || !t.name.includes('.')) typeNameToTid.set(path, { tid, kind });
+    ownerPaths.set(t.name, path);
     types.push({
       tid,
       name: `${parsed.moduleName}.${t.name}`,
@@ -587,8 +642,12 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
   }
 
   for (const f of parsed.functions) {
-    const retHex = mapSwiftTypeToHex(f.returnType, typeNameToTid, parsed.moduleName);
-    const paramHexTypes = f.params.map((p) => mapSwiftTypeToHex(p.type, typeNameToTid, parsed.moduleName));
+    const owner = ownerPaths.get(f.enclosingType);
+    // An initializer belongs to its exact owner even if it has a same-name child.
+    const init = f.isInit && typeNameToTid.get(owner);
+    const retHex = init ? makeHexTypeId({ baseTilId: init.tid, kindTag: init.kind })
+      : mapSwiftTypeToHex(f.returnType, typeNameToTid, parsed.moduleName, owner);
+    const paramHexTypes = f.params.map((p) => mapSwiftTypeToHex(p.type, typeNameToTid, parsed.moduleName, owner));
 
     // Normalized Swift key with swiftcall convention (§18.3)
     functions.push({

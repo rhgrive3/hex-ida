@@ -374,6 +374,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   // 5. Global search across bookmarks, functions, external symbols, and strings
   const bookmarkHits = [];
+  const paddedBookmarkHits = [];
   const ql = raw.toLowerCase();
   // The dropdown displays a zero-padded ID. Keep compact matches as well.
   const paddedQuery = /^(?:0?x)?0[0-9a-f]*$/.test(ql);
@@ -384,8 +385,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     const tags = Array.isArray(bm?.tags) ? bm.tags.join(' ') : String(bm?.tag || '');
     const addrStr = '0x' + bmBig.toString(16);
     const hay = [bm?.name, bm?.note, tags, addrStr].filter(Boolean).join(' ').toLowerCase();
-    if (hay.includes(ql) || (paddedQuery && addrHex(bmBig).toLowerCase().includes(ql))) {
-      bookmarkHits.push({
+    const direct = hay.includes(ql);
+    if (direct || (paddedQuery && addrHex(bmBig).toLowerCase().includes(ql))) {
+      const hits = direct ? bookmarkHits : paddedBookmarkHits;
+      hits.push({
         kind: 'saved',
         badge: '★',
         title: bm.name || deps.bookmarkLabel?.(app, bm.addr) || addrStr,
@@ -519,6 +522,12 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     } else if (!out.some((x) => x.kind === 'external' && x.title === ext.title)) {
       out.push(ext);
     }
+  }
+
+  // Display-only matches must not displace existing results or win duplicate IDs.
+  for (const bm of paddedBookmarkHits) {
+    if (out.length >= 10) break;
+    pushAddrItem(bm);
   }
 
   return { items: out.slice(0, 10), autoSelectFirst: true, intent, syncHandled: false };

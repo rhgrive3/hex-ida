@@ -161,3 +161,131 @@ public func nested(_ x: Container.Child) -> Demo.Container.Child
   assert.deepEqual(nested.paramHexTypes, [declared('Child')]);
   assert.equal(nested.retHexType, declared('Child'));
 });
+
+test('#9993: a qualified child belongs to its declared parent, independent of top-level declaration order', () => {
+  const top = 'public class Child { }';
+  const parents = `public struct Left {
+  public struct Child {
+    public init()
+  }
+  public func echo(_ x: Child) -> Child
+}
+public class Right {
+  public class Child {
+    public init()
+  }
+  public func echo(_ x: Child) -> Child
+}
+public struct Empty { }`;
+  for (const declarations of [[top, parents], [parents, top]]) {
+    const parsed = parseSwiftInterface(`// swift-module-flags: -module-name Demo
+${declarations.join('\n')}
+public func resolve(_ x: Child, l: Left.Child, r: Demo.Right.Child?, t: Demo.Child) -> Demo.Left.Child
+public func missing(_ x: Empty.Child, l: Demo.Left.Right.Child, r: Other.Right.Child) -> Other.Child
+`);
+    const unit = swiftInterfaceToSdkIrUnit(JSON.parse(JSON.stringify(parsed)), { baseTid: 0x4310 });
+    const type = name => {
+      const t = unit.types.find(t => t.name === 'Demo.' + name);
+      assert.ok(t, name);
+      return makeHexTypeId({ baseTilId: t.tid, kindTag: t.kind });
+    };
+    const fn = name => unit.functions.find(f => f.name === 'Demo.' + name);
+    const [root, left, right] = ['Child', 'Left.Child', 'Right.Child'].map(type);
+    assert.equal(new Set([root, left, right]).size, 3);
+    assert.equal(unit.types.find(t => t.name === 'Demo.Left.Child').kind, HEX_KIND.STRUCT);
+    assert.equal(unit.types.find(t => t.name === 'Demo.Right.Child').kind, HEX_KIND.OBJC_OR_SWIFT_OBJ);
+    assert.deepEqual(fn('resolve(_:l:r:t:)').paramHexTypes, [root, left, right, root]);
+    assert.equal(fn('resolve(_:l:r:t:)').retHexType, left);
+    for (const [parent, child] of [['Left', left], ['Right', right]]) {
+      assert.equal(fn(parent + '.Child.init()').retHexType, child);
+      assert.deepEqual(fn(parent + '.echo(_:)').paramHexTypes, [child]);
+      assert.equal(fn(parent + '.echo(_:)').retHexType, child);
+    }
+    const unknown = makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+    assert.deepEqual(fn('missing(_:l:r:)').paramHexTypes, [unknown, unknown, unknown]);
+    assert.equal(fn('missing(_:l:r:)').retHexType, unknown);
+  }
+});
+
+test('#9993: ambiguous short names and unrelated paths stay unresolved, including generic parents', () => {
+  const unit = swiftInterfaceToSdkIrUnit(parseSwiftInterface(`// swift-module-flags: -module-name Demo
+public struct A<T> {
+  public struct Child { }
+}
+public struct B {
+  public class Child { }
+}
+public struct C { }
+public func echo(_ x: Child, y: Demo.Child, z: C.Child, a: Demo.A<Swift.Int>.Child, b: B.Child) -> Child
+`));
+  const unknown = makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+  const [fn] = unit.functions;
+  assert.equal(fn.retHexType, unknown);
+  assert.deepEqual(fn.paramHexTypes, [unknown, unknown, unknown,
+    makeHexTypeId({ baseTilId: 0x1001, kindTag: HEX_KIND.STRUCT }),
+    makeHexTypeId({ baseTilId: 0x1003, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ })]);
+});
+
+test('#9993: unique nested names retain the previous type IDs, display names and signature graph', () => {
+  const unit = swiftInterfaceToSdkIrUnit(parseSwiftInterface(`// swift-module-flags: -module-name Demo
+public struct A {
+  public class Child {
+    public init()
+    public func echo(_ x: Child) -> Child
+  }
+  public func own(_ x: Child) -> Child
+}
+public class Other { }
+public func compare(_ x: A.Child, y: Other) -> Demo.A.Child
+`), { baseTid: 0x3210 });
+  const object = HEX_KIND.OBJC_OR_SWIFT_OBJ;
+  assert.deepEqual(unit.types.map(t => [t.tid, t.name, t.kind]), [
+    [0x3210, 'Demo.A', HEX_KIND.STRUCT], [0x3211, 'Demo.Child', object], [0x3212, 'Demo.Other', object],
+  ]);
+  const child = makeHexTypeId({ baseTilId: 0x3211, kindTag: object });
+  const other = makeHexTypeId({ baseTilId: 0x3212, kindTag: object });
+  assert.deepEqual(unit.functions.map(f => [f.name, f.paramHexTypes, f.retHexType]), [
+    ['Demo.Child.init()', [], child], ['Demo.Child.echo(_:)', [child], child],
+    ['Demo.A.own(_:)', [child], child], ['Demo.compare(_:y:)', [child, other], child],
+  ]);
+});
+
+test('#9993: an initializer belongs to its owner, not to a same-name nested type', () => {
+  const unit = swiftInterfaceToSdkIrUnit(parseSwiftInterface(`// swift-module-flags: -module-name Demo
+public struct Owner {
+  public class Owner {
+    public init()
+  }
+  public init()
+}
+`));
+  assert.deepEqual(unit.functions.map(f => [f.name, f.retHexType]), [
+    ['Demo.Owner.Owner.init()', makeHexTypeId({ baseTilId: 0x1001, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ })],
+    ['Demo.Owner.init()', makeHexTypeId({ baseTilId: 0x1000, kindTag: HEX_KIND.STRUCT })],
+  ]);
+});
+
+test('#9993: a local extension joins the exact parent; an external extension supplies no local child', () => {
+  const extensions = `extension Demo.Left.Child {
+  public func echo(_ x: Child) -> Child
+}
+extension Other.Child { }`;
+  const types = `public struct Child { }
+public struct Left {
+  public class Child { }
+}`;
+  for (const parts of [[types, extensions], [extensions, types]]) {
+    const parsed = parseSwiftInterface(parts.join('\n') + '\npublic func other() -> Other.Child', { moduleName: 'Demo' });
+    const unit = swiftInterfaceToSdkIrUnit(parsed);
+    const nested = unit.types.filter(t => t.name.endsWith('.Left.Child'));
+    assert.equal(nested.length, 1);
+    assert.equal(nested[0].name, 'Demo.Left.Child');
+    assert.equal(nested[0].kind, HEX_KIND.OBJC_OR_SWIFT_OBJ);
+    const child = makeHexTypeId({ baseTilId: nested[0].tid, kindTag: nested[0].kind });
+    const echo = unit.functions.find(f => f.name === 'Demo.Left.Child.echo(_:)');
+    assert.deepEqual(echo.paramHexTypes, [child]);
+    assert.equal(echo.retHexType, child);
+    assert.equal(unit.functions.find(f => f.name === 'Demo.other()').retHexType,
+      makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ }));
+  }
+});
