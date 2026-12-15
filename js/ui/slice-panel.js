@@ -105,7 +105,7 @@ export function createSlicePanelController(options = {}) {
   const onJumpToVa = typeof options.onJumpToVa === 'function' ? options.onJumpToVa : null;
   const onDirectionChange = typeof options.onDirectionChange === 'function' ? options.onDirectionChange : null;
 
-  let state = {
+  const initialState = Object.freeze({
     open: false,
     direction: 'backward',
     rootTarget: null,
@@ -114,7 +114,8 @@ export function createSlicePanelController(options = {}) {
     selectedStepIndex: -1,
     budgetStatus: Object.freeze({ visitedNodes: 0, maxNodes: 256, depth: 0, maxDepth: 4, truncated: false }),
     deobfSummary: Object.freeze({ total: 0, byKind: Object.freeze({}) }),
-  };
+  });
+  let state = initialState;
 
   const listeners = new Set();
 
@@ -200,6 +201,14 @@ export function createSlicePanelController(options = {}) {
     return getState();
   }
 
+  // PR #9993: close retains filters for the same document; a switch
+  // must discard them and all old rows (tests/fe-sweep-r2-track-07.test.mjs).
+  function reset() {
+    state = initialState;
+    emit();
+    return getState();
+  }
+
   function setDirection(direction) {
     const nextDir = direction === 'forward' ? 'forward' : 'backward';
     if (nextDir === state.direction) return getState();
@@ -255,6 +264,7 @@ export function createSlicePanelController(options = {}) {
   return {
     openSlice,
     close,
+    reset,
     setDirection,
     setFilter,
     selectStep,

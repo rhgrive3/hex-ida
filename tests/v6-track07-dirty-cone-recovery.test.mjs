@@ -210,6 +210,81 @@ test('post-emit-overlay: non-destructive O(1) line projection preserving line co
   assert.equal(requiresStructuralReDecompile({ argCountChanged: true }), true);
 });
 
+test('#9993 141 chained rename, type and field edits reproject original lines, not already edited text', () => {
+  const base={lines:['int f(int64_t p) {','  return *(int *)(p - 8);','}'],renderProvenance:{entities:{'L1:field':{id:10}}}};
+  const e=new PostEmitOverlayEngine(base);
+  assert.deepEqual(e.setRename('p','row'),[0,1]);
+  assert.deepEqual(e.setTypeOverride('row','Row *'),[0,1]);
+  assert.deepEqual(e.setStructFieldLabel('row',-8,'prev'),[0,1]);
+  assert.deepEqual(e.getResult().lines,['int f(Row *row) {','  return row->prev;','}']);
+  e.setRename('row','entry');
+  assert.equal(e.getLine(0),'int f(Row *entry) {');
+  assert.equal(e.getLine(1),'  return entry->prev;');
+  e.setTypeOverride('entry',null);
+  e.setStructFieldLabel('entry',-8,null);
+  e.setRename('entry',null);
+  assert.deepEqual(e.getResult().lines,base.lines);
+  assert.deepEqual(e.getResult().renderProvenance,base.renderProvenance);
+});
+
+test('#9993 141 one-shot reverse label lookup respects direct type overrides and member identifiers',()=>{
+  const src={lines:['int f(uint64_t p) {','  return p->field_neg_a + obj.p + obj-> p + *(int *)(p + 10);']};
+  const out=projectTypedOverlay(src,{
+    renames:{p:'row'},typeOverrides:{row:'Row *',p:'Value *'},
+    structFields:{'row:-10':'prev','row:10':'next'},
+  });
+  assert.deepEqual(out.lines,['int f(Value *row) {','  return row->prev + obj.p + obj-> p + row->next;']);
+  assert.deepEqual(out.baseLines,src.lines);
+});
+
+test('#9993 141 display hints use complete integer tokens and ignore strings, comments, decimal fractions and suffixes',()=>{
+  const e=new PostEmitOverlayEngine({lines:['f("42", 42, 1.42, 42.0, 142, 42u, 42); /* 42 */']});
+  e.setDisplayHint(0,42,{radix:'hex'});
+  assert.equal(e.getLine(0),'f("42", 0x2a, 1.42, 42.0, 142, 42u, 0x2a); /* 42 */');
+  e.setDisplayHint(0,42,null);
+  assert.deepEqual(e.getResult().lines,e.getResult().baseLines);
+});
+
+test('#9993 142 hexadecimal offsets match either digit case without matching a different base or sign',()=>{
+  const out=projectTypedOverlay({lines:['*(int *)(p + 0XA) + *(int *)(p - 0xA) + *(int *)(P - 0xA);',
+    'p->field_a + p->field_neg_A + p->field_mA + p->field_aa;']},{structFields:{'p:10':'yes','p:-10':'no'}});
+  assert.deepEqual(out.lines,['p->yes + p->no + *(int *)(P - 0xA);','p->yes + p->no + p->no + p->field_aa;']);
+});
+
+test('#9993 142 shifted projections skip quoted declarations, literals and block comments on either side of an edit',()=>{
+  const lines=['/* void *p */ int f(void *p) {','  /* q p','     *(int *)(p - 10) */ return *(int *)(p - 0xA);',
+    '  puts("*(int *)(p - 0xA)"); // p'];
+  const spec={declType:'Node',shiftOffset:16,memberName:'prev',rawAccessOffset:-10};
+  const e=new PostEmitOverlayEngine({lines});
+  e.setShiftedPtr('p',spec);
+  assert.equal(e.getLine(0),'/* void *p */ int f(Node *__shifted(Node, 0x10) p) {');
+  assert.equal(e.getLine(2),'     *(int *)(p - 10) */ return ADJ(p)->prev;');
+  e.setRename('p','node');
+  assert.equal(e.getLine(1),lines[1]);
+  assert.equal(e.getLine(3),lines[3]);
+  assert.deepEqual(e.getResult().lines,projectTypedOverlay({lines},{shiftedPtrs:{p:spec},renames:{p:'node'}}).lines);
+});
+
+test('#9993 142 declaration overrides never replace expression prefixes, substrings, or pointer dereferences',()=>{
+  const lines=['  uint64_t x;', 'int f(unsigned int x) {','  return *x;', 'if (n * x) {}','f(n*x);','prefixx++;','  return x;'];
+  const out=projectTypedOverlay({lines},{typeOverrides:{x:'Row *'}});
+  assert.deepEqual(out.lines,['  Row *x;', 'int f(Row *x) {', ...lines.slice(2)]);
+});
+
+test('#9993 142 zero and numeric string display hints, comments and provenance survive incremental edits',()=>{
+  const e=new PostEmitOverlayEngine({lines:['return 0;', "call('0', 0x2A);"]});
+  e.setDisplayHint(0,0,{enumLabel:'ZERO'});
+  e.setDisplayHint(1,'0x2A',{numericValue:'42',radix:'dec'});
+  e.setComment(1,'valid\nitem');
+  assert.deepEqual(e.getResult().lines,['return ZERO;', "call('0', 42);  // valid item"]);
+});
+
+test('#9993 142 custom parameters and long qualifiers are not confused with function calls',()=>{
+  const lines=['int f(Node *x, const Node *y) {','  unsigned long long x;','  return f(n*x, q*y);','  do *x = 3; while (0);'];
+  const out=projectTypedOverlay({lines},{typeOverrides:{x:'Row *',y:'Entry *'}});
+  assert.deepEqual(out.lines,['int f(Row *x, Entry *y) {','  Row *x;', ...lines.slice(2)]);
+});
+
 // ---------------------------------------------------------------------------
 // 3. dirty-cone.js
 // ---------------------------------------------------------------------------

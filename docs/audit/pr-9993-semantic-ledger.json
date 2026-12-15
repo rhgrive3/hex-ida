@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 274,
+    "unresolved": 267,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -28,6 +28,7 @@
     "contract_reconciled_round13": 4,
     "bounded_execution_repaired_round31": 2,
     "limited_execution_retained": 5,
+    "bounded_execution_repaired_round37": 4,
     "bounded_execution_retained_round35": 10,
     "contract_reconciled_round35": 1,
     "bounded_execution_repaired_round36": 9,
@@ -38,7 +39,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 49,
+    "reviewed_unresolved_round2": 48,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
@@ -53,6 +54,8 @@
     "contract_reconciled_round12": 2,
     "bounded_execution_retained_round5": 4,
     "bounded_execution_retained_round36": 1,
+    "bounded_execution_retained_round37": 3,
+    "contract_reconciled_round37": 1,
     "bounded_execution_repaired_round13": 1,
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round17": 2,
@@ -1746,7 +1749,18 @@
       "blob": "12a968f64ae328ca764d94fa984db40ba2648787",
       "priorStatus": "review",
       "unresolvedEdits": 22,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round37",
+      "note": "Preserves original address, type and emitted line when renaming then editing an existing field or variable; checks signed and hex offsets, arithmetic versus declarators, and literal aware comments.",
+      "round37Evidence": {
+        "head": "e36b800e8d640f6d5b2223d3c9af89f99f568a21",
+        "priorBlob": "085dfb445d0ce40da5cb97e4822d9c13547e6fde",
+        "sourceBlob": "e0b4251fab34cbd9dec9b170f809374a4d308b27",
+        "previousPrBlob": "12a968f64ae328ca764d94fa984db40ba2648787",
+        "mainBlob": "12a968f64ae328ca764d94fa984db40ba2648787",
+        "testedBlob": "5016889848e816a64053fe8abaff456c46692969",
+        "replay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
+        "replayBlob": "94c44cc5ef81c0a8a11036bb5993c0f92f8fff09"
+      }
     },
     {
       "batch": 8,
@@ -1754,7 +1768,18 @@
       "blob": "12a968f64ae328ca764d94fa984db40ba2648787",
       "priorStatus": "review",
       "unresolvedEdits": 16,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round37",
+      "note": "Post-emit overlay keeps token positions and stable matches across repeated supported constant hints; negative controls for strings, comments, and neighboring identifiers.",
+      "round37Evidence": {
+        "head": "e36b800e8d640f6d5b2223d3c9af89f99f568a21",
+        "priorBlob": "085dfb445d0ce40da5cb97e4822d9c13547e6fde",
+        "sourceBlob": "73aa468f3b93e624bd697809ddd5ae3ec0de9b89",
+        "previousPrBlob": "12a968f64ae328ca764d94fa984db40ba2648787",
+        "mainBlob": "12a968f64ae328ca764d94fa984db40ba2648787",
+        "testedBlob": "5016889848e816a64053fe8abaff456c46692969",
+        "replay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
+        "replayBlob": "94c44cc5ef81c0a8a11036bb5993c0f92f8fff09"
+      }
     },
     {
       "batch": 4,
@@ -6231,7 +6256,18 @@
       "blob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round37",
+      "note": "Verified all six i64 narrow loads against the engine plus sign/zero extension, source widths, result widths and alignment negatives; i32/i64.eqz materialize independent zero and compare operations with four unique IDs through the bridge.",
+      "round37Evidence": {
+        "head": "e36b800e8d640f6d5b2223d3c9af89f99f568a21",
+        "priorBlob": "392d7498fb61e974b0a454d9e1a65f1291fdbcd1",
+        "sourceBlob": "8c5aff2c0fdeb54becaa3be55994f713f2524f83",
+        "previousPrBlob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
+        "mainBlob": "b800a17870d4543bc59f9593d5e037cc02f602d4",
+        "testedBlob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
+        "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
+        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc"
+      }
     },
     {
       "batch": 6,
@@ -6239,7 +6275,18 @@
       "blob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round37",
+      "note": "Verified a two-value direct function branch returns i64/i32 in stack order. Distinct vs converging br_if edges yield three vs one CFG blocks; nested block target follows end, function target lands on end. #4903 preserves br_table function exits as explicit kinds rather than offsets.",
+      "round37Evidence": {
+        "head": "e36b800e8d640f6d5b2223d3c9af89f99f568a21",
+        "priorBlob": "cfc9838dc8305f5470eba31fdf9421b3f71519ce",
+        "sourceBlob": "4e25cdfc2dec51daf9690d8102b913f47b7231f6",
+        "previousPrBlob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
+        "mainBlob": "b800a17870d4543bc59f9593d5e037cc02f602d4",
+        "testedBlob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
+        "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
+        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc"
+      }
     },
     {
       "batch": 4,
@@ -6262,7 +6309,18 @@
       "blob": "71bb1b0ff8dcb654baa011f503a7fc2d3345d7ec",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round37",
+      "note": "Verified five buffer forms including nonzero-offset views, v128.const payload with embedded end byte, truncated and unsupported SIMD controls, imported/defined memory64 min/max at 2^48 and +1, and zero/two-operand select arity.",
+      "round37Evidence": {
+        "head": "e36b800e8d640f6d5b2223d3c9af89f99f568a21",
+        "priorBlob": "337c64f988f7ecf671b6c1e38a161ccb6d1449b1",
+        "sourceBlob": "c64edf275712eb2d3abde8907e49ae81c210ca6c",
+        "previousPrBlob": "71bb1b0ff8dcb654baa011f503a7fc2d3345d7ec",
+        "mainBlob": "2db405e370d13f1ac37c761a9b28fb293c69ab43",
+        "testedBlob": "71bb1b0ff8dcb654baa011f503a7fc2d3345d7ec",
+        "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
+        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc"
+      }
     },
     {
       "batch": 6,
@@ -6292,9 +6350,9 @@
       "blob": "d009fc9c127d584030a88ef03352180d241e849a",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round37",
       "round2Index": 66,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Core 3.0 and #3756 supersede the old imported-only restriction. Native WebAssembly.validate and parser agree on prior immutable, mutable, self and forward references. v128.const initializers reject mismatched declared type.",
       "round2Evidence": {
         "sourceSha": "d009fc9c127d584030a88ef03352180d241e849a",
         "edits": [
@@ -6313,6 +6371,16 @@
       "round6Evidence": {
         "status": "still unresolved",
         "method": "Original adds v128.const support and removes globalContext.push(global); current retains SIMD branch but permits preceding immutable defined globals, explicitly required by tests/phase11/wasm/wasm-const-expr-validation-3756.test.mjs. Need specification/version contract decision before any modification; do not mark resolved."
+      },
+      "round37Evidence": {
+        "head": "e36b800e8d640f6d5b2223d3c9af89f99f568a21",
+        "priorBlob": "0466534d3651b93678a34bd51b77d47dcdcd384f",
+        "sourceBlob": "56dc805e5f0d2c5aaa1833ad653c6362a2cf17c0",
+        "previousPrBlob": "d009fc9c127d584030a88ef03352180d241e849a",
+        "mainBlob": "d009fc9c127d584030a88ef03352180d241e849a",
+        "testedBlob": "d009fc9c127d584030a88ef03352180d241e849a",
+        "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
+        "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc"
       }
     },
     {
@@ -8939,10 +9007,21 @@
       "blob": "ee76dd32b1c1804679f747798c36726895c75c47",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round37",
       "round3Id": "n10",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Preserves focus from before rendering; real Chrome exercises button/Apply/Escape/outside/cleanup, explicit focus redirect and opt-out. On document change or detach the drawer's real reset now removes stale targets/rows/filters; same document retains them. The service's forgetSemantics is the current cleanup API. PR previously retained previous document data; batch-8 bridge also called an absent optional reset.",
+      "round37Evidence": {
+        "head": "e36b800e8d640f6d5b2223d3c9af89f99f568a21",
+        "priorBlob": "7fdc310f78d8264c41829cef81763067577d4cdd",
+        "sourceBlob": "44da21eae48888d1b19e5fa0546806d3f5376a3b",
+        "previousPrBlob": "ee76dd32b1c1804679f747798c36726895c75c47",
+        "mainBlob": "884542c61538667bfa70ad26f9d01f1fef035e92",
+        "testedBlob": "4c733431a77cc01ba0fd69317880acbbb88bca6b",
+        "replay": "tests/fe-sweep-r2-track-07.test.mjs",
+        "replayBlob": "acbf5c6f23124304b80c940fd8583cb50cfa13de"
+      }
     },
     {
       "batch": 9,
@@ -8950,10 +9029,21 @@
       "blob": "ee76dd32b1c1804679f747798c36726895c75c47",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round37",
       "round3Id": "n45",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Standalone type history now moves exactly one type entry over other labels, updates draft, pins and note keys, invalidates cached display and emits one change. Rebase crossed pin snapshots to avoid undo reviving pins; never erase later unrelated display/manual edits on redo. App history delegation retained; teardown focus idempotent. 64 seeded histories/3584 operations including 276 crossings agree with a separate stack/value model. Chrome PR 26/33 to 33/33, selected Node 4/9 to 9/9, related 37/37. No expanded saved-key contract claimed.",
+      "round37Evidence": {
+        "head": "e36b800e8d640f6d5b2223d3c9af89f99f568a21",
+        "priorBlob": "884542c61538667bfa70ad26f9d01f1fef035e92",
+        "sourceBlob": "c06b4b4c8d94e03792cac55e6d030449dc60954d",
+        "previousPrBlob": "ee76dd32b1c1804679f747798c36726895c75c47",
+        "mainBlob": "884542c61538667bfa70ad26f9d01f1fef035e92",
+        "testedBlob": "4c733431a77cc01ba0fd69317880acbbb88bca6b",
+        "replay": "tests/fe-sweep-r2-track-07.test.mjs",
+        "replayBlob": "acbf5c6f23124304b80c940fd8583cb50cfa13de"
+      }
     },
     {
       "batch": 8,
@@ -10077,6 +10167,20 @@
       "docs/audit/repro-pr-9993-round27-node-quota.mjs": "73a224e97b8417a14ec7065940108f064a946973",
       "docs/audit/repro-pr-9993-round30.mjs": "12a2b1ea6f581688f176dc75c0976112049072f7",
       "docs/audit/repro-pr-9993-round31.mjs": "411e6aa66bda048a4c63219e7f75cb05b3561b5c"
+    }
+  },
+  "round37": {
+    "head": "e36b800e8d640f6d5b2223d3c9af89f99f568a21",
+    "previousLedger": "b58368aed650045df72c7b55371ec42b4d579cb0",
+    "resolvedUnresolved": 8,
+    "resolvedProvisional": 0,
+    "remaining": 315,
+    "provisional": 0,
+    "execution": "Local Node verified 25/25 dirty-cone assertions plus 12 registered UI/overlay subtests; actual Chrome 159 workbench 33/33. Four bounded WASM fixture groups independently replayed outside the checkout plus the WASM suite 51/51. The proposed narrow memory64 validation change did not ship and its row remains open. Worker replay 113 now requires exactly one response (15 assertions). A02 recovery entry is discovered by the native runner filename convention; directly compiled with GCC and executed 3444/3444; no full formal CI claimed.",
+    "reviewReplayBlobs": {
+      "docs/audit/repro-pr-9993-a04.mjs": "79ab7925f00e74026b3c6a86190c8ed2ab0cbc78",
+      "docs/audit/repro-pr-9993-a02.cpp": "2d4ff6900d08b1e7f714ad0eeaee2f2f8321a743",
+      "cpp/tests/test_pr9993_recovery_contracts_native.cpp": "5122bbc019654fadc28aebe628f6cbb99b7e8b8f"
     }
   }
 }

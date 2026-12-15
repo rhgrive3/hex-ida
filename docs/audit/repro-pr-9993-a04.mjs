@@ -149,7 +149,7 @@ if (row === 101) {
   // even a direct dispatch with such an id never leaks a clone rejection.
   sent.length = 0;
   await self.onmessage({data:{id:()=>0,rows:null}});
-  eq(sent.length<=1,true);
-  if (sent.length) {eq(sent[0].id,undefined); eq(sent[0].ok,false);}
+  eq(sent.length,1);
+  eq(sent[0].id,undefined); eq(sent[0].ok,false);
 } else throw Error('unknown audit row');
 console.log('A'+row+': checks='+checks);

@@ -659,34 +659,25 @@ export class V6Workbench {
 
     this.typeEditController = createTypeEditPopoverController({
       history: {
-        canUndo: () => (typeof this.app?.canUndoEdit === 'function' ? this.app.canUndoEdit() : this.typeTx.canUndo()),
-        canRedo: () => (typeof this.app?.canRedoEdit === 'function' ? this.app.canRedoEdit() : this.typeTx.canRedo()),
+        canUndo: () => (typeof this.app?.canUndoEdit === 'function'
+          ? this.app.canUndoEdit()
+          : this.typeTx.canUndo() && this.typeTx.undoStack.some(tx => tx.label === 'type-edit')),
+        canRedo: () => (typeof this.app?.canRedoEdit === 'function'
+          ? this.app.canRedoEdit()
+          : this.typeTx.canRedo() && this.typeTx.redoStack.some(tx => tx.label === 'type-edit')),
         undoDepth: () => (this.app?._undoStack?.length ?? 0) + (this.typeTx.undoStack?.length ?? 0),
         redoDepth: () => (this.app?._redoStack?.length ?? 0) + (this.typeTx.redoStack?.length ?? 0),
         undo: () => {
           if (typeof this.app?.undoEdit === 'function' && !this.app._applyingTypeTx) {
             return { ok: Boolean(this.app.undoEdit()) };
           }
-          const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
-          if (topUndo?.label === 'type-edit') return this.undoTypeEdit();
-          for (let i = (this.typeTx.undoStack?.length ?? 0) - 1; i >= 0; i--) {
-            const tx = this.typeTx.undoStack[i];
-            if (tx?.label === 'type-edit') {
-              this._applyNotesDelta(tx, 'undo');
-              this._emitNotesDeltaTypeChange(tx, 'undo');
-              this._notifyUndoStateChanged();
-              return { ok: true };
-            }
-          }
-          return { ok: false, reason: 'nothing-to-undo' };
+          return this._replayPopoverEdit('undo');
         },
         redo: () => {
           if (typeof this.app?.redoEdit === 'function' && !this.app._applyingTypeTx) {
             return { ok: Boolean(this.app.redoEdit()) };
           }
-          const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
-          if (topRedo?.label === 'type-edit') return this.redoTypeEdit();
-          return { ok: false, reason: 'nothing-to-redo' };
+          return this._replayPopoverEdit('redo');
         },
       },
       onCommit: (tx) => {
@@ -1730,7 +1721,11 @@ export class V6Workbench {
     };
     let prevFocus = null;
     let mounted = null;
+    // PR #9993: a renderer may call onClose from destroy; restore focus once.
+    let focusRestored = false;
     const restorePopoverFocus = (activeBeforeClose, wasInsideOrLost) => {
+      if (focusRestored) return;
+      focusRestored = true;
       const activeAfterClose = doc.activeElement;
       const focusMovedExplicitly = activeAfterClose && activeAfterClose !== doc.body && activeAfterClose !== doc.documentElement
         && activeAfterClose !== activeBeforeClose
@@ -1782,14 +1777,10 @@ export class V6Workbench {
         ev.preventDefault?.();
         this.closeActivePopover();
       }, { signal: overlayAc.signal, capture: true });
-      const safeContains = (rootEl, node) => {
-        if (!rootEl || !node || typeof rootEl.contains !== 'function') return false;
-        try { return Boolean(rootEl.contains(node)); } catch { return false; }
-      };
       doc.addEventListener('pointerdown', (ev) => {
         const el = mounted?.element;
         if (!el || !ev?.target) return;
-        if (safeContains(el, ev.target)) return;
+        if (safeElContains(el, ev.target)) return;
         this.closeActivePopover();
       }, { signal: overlayAc.signal, capture: true });
     }
@@ -2155,53 +2146,95 @@ export class V6Workbench {
     this.sessionPersistence?.notifyDeltaChanged?.();
   }
 
-  undoTypeEdit() {
-    if (!this.typeTx.canUndo()) return { ok: false, reason: 'nothing-to-undo' };
-    const topTx = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1] || null;
-    const res = this.typeTx.undo();
-    if (res?.ok && topTx) {
-      this._applyNotesDelta(topTx, 'undo');
-      const noteEntry = topTx.deltas?.notesDelta?.[0];
-      const pinEntry = topTx.deltas?.pinMaskDelta?.[0];
-      if (noteEntry?.key) {
-        const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
-        const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
-        this.app?._pseudocodeCache?.delete?.(vaHex);
-        this.typeEditController?.syncFromExternal?.({
-          va: vaHex,
-          notesKey: String(noteEntry.key),
-          currentType: noteEntry.before ?? '',
-          persistedType: noteEntry.before ?? null,
-          pinned: Boolean(pinEntry?.before),
-        });
+  // PR #9993 (tests/fe-sweep-r2-track-07.test.mjs): standalone popovers
+  // undo just the type edit. Moving it past a display/manual edit must not
+  // erase that edit on redo or revive the old pin on a later global undo.
+  _replayPopoverEdit(direction) {
+    const undo = direction === 'undo';
+    const stack = undo ? this.typeTx.undoStack : this.typeTx.redoStack;
+    let index = stack.length - 1;
+    while (index >= 0 && stack[index].label !== 'type-edit') index -= 1;
+    if (this.typeTx.activeTx || index < 0) return { ok: false, reason: `nothing-to-${direction}` };
+    const replay = () => this._replayTypeHistory(direction, true);
+    const tx = stack[index];
+    if (index === stack.length - 1 && !tx.deltas?.notesDelta?.length) return replay();
+
+    // Note values are replayed as deltas, but pins live in every snapshot.
+    // Only rebase the touched pins in intervening snapshots. Reuse the
+    // transaction manager for ordering, byte accounting and invalidation.
+    const pins = tx.deltas?.pinMaskDelta || [];
+    const withPins = (snapshot) => {
+      const pinnedMasks = { ...snapshot.pinnedMasks };
+      for (const pin of pins) {
+        if (undo ? pin.before : pin.after) pinnedMasks[pin.key] = 1;
+        else delete pinnedMasks[pin.key];
       }
-      this._emitNotesDeltaTypeChange(topTx, 'undo');
-      this._notifyUndoStateChanged();
+      return { ...snapshot, pinnedMasks };
+    };
+    const original = stack.slice(index);
+    const crossed = original.slice(1).map(entry => ({
+      ...entry,
+      beforeSnapshot: withPins(entry.beforeSnapshot),
+      afterSnapshot: withPins(entry.afterSnapshot),
+    }));
+    const current = this.exportV2DeltaFields();
+    const moved = {
+      ...tx,
+      beforeSnapshot: undo ? withPins(current) : current,
+      afterSnapshot: undo ? current : withPins(current),
+    };
+    stack.splice(index, original.length, ...crossed, moved);
+    try {
+      return replay();
+    } finally {
+      // Invalidation/restore can throw before the manager moves the entry.
+      if (stack[stack.length - 1] === moved) stack.splice(index, original.length, ...original);
     }
-    return res;
+  }
+
+  undoTypeEdit() {
+    return this._replayTypeHistory('undo');
   }
 
   redoTypeEdit() {
-    if (!this.typeTx.canRedo()) return { ok: false, reason: 'nothing-to-redo' };
-    const topTx = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1] || null;
-    const res = this.typeTx.redo();
-    if (res?.ok && topTx) {
-      this._applyNotesDelta(topTx, 'redo');
-      const noteEntry = topTx.deltas?.notesDelta?.[0];
-      const pinEntry = topTx.deltas?.pinMaskDelta?.[0];
+    return this._replayTypeHistory('redo');
+  }
+
+  _replayTypeHistory(direction, typeOnly = false) {
+    const undo = direction === 'undo';
+    const history = this.typeTx;
+    if (!(undo ? history.canUndo() : history.canRedo())) {
+      return { ok: false, reason: `nothing-to-${direction}` };
+    }
+    const stack = undo ? history.undoStack : history.redoStack;
+    const tx = stack[stack.length - 1];
+    const syncing = this._syncingTypeTx;
+    let res;
+    try {
+      // A type-only restore must not reload the independent manual editor
+      // and clear its own undo history (#9993, R2-T7-05).
+      if (typeOnly) this._syncingTypeTx = true;
+      res = history[direction]();
+    } finally {
+      this._syncingTypeTx = syncing;
+    }
+    if (res?.ok && tx) {
+      this._applyNotesDelta(tx, direction);
+      const noteEntry = tx.deltas?.notesDelta?.[0];
       if (noteEntry?.key) {
-        const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
-        const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
+        const field = undo ? 'before' : 'after';
+        const key = String(noteEntry.key);
+        const vaHex = normalizeVaHex(key.split(':', 1)[0]) || key;
         this.app?._pseudocodeCache?.delete?.(vaHex);
         this.typeEditController?.syncFromExternal?.({
           va: vaHex,
-          notesKey: String(noteEntry.key),
-          currentType: noteEntry.after ?? '',
-          persistedType: noteEntry.after ?? null,
-          pinned: Boolean(pinEntry?.after),
+          notesKey: key,
+          currentType: noteEntry[field] ?? '',
+          persistedType: noteEntry[field] ?? null,
+          pinned: Boolean(tx.deltas?.pinMaskDelta?.[0]?.[field]),
         });
       }
-      this._emitNotesDeltaTypeChange(topTx, 'redo');
+      this._emitNotesDeltaTypeChange(tx, direction);
       this._notifyUndoStateChanged();
     }
     return res;
@@ -4155,6 +4188,8 @@ export class V6Workbench {
     this.typeTx?.clear?.();
     this.manualRecoveryController?.loadState?.({});
     this.typeEditController?.reset?.();
+    this.slicePanelController?.reset?.();
+    this.sliceService?.forgetSemantics?.();
     const client = this.hexdb;
     if (client) {
       void this._enqueueHexdbLifecycle(async () => {
