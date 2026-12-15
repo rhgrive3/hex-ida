@@ -1720,6 +1720,7 @@ struct LoweringCtx {
     // scalar result or a call-site cast needs a different signature.
     if (result_unknown && !display_abi_gaps && !stack_unknown && !simd_unknown &&
         site->indirect_result_offset < 0 && frame_size &&
+        !(site->vector_bank_inout && has_entry_fp_param) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
         value_uses && !value_uses[idx] && !(self_addr_known && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->lhs && !call->call_sig && !call->flags &&
@@ -1760,7 +1761,7 @@ struct LoweringCtx {
         }
         CExpr* bound = builder->make_call(call->text, args, n, CType::void_t(), ins.pc, ins.block);
         if (bound) {
-          bound->call_sig = builder->make_func_sig(CType::void_t(), params, n, false, true);
+          bound->call_sig = builder->make_func_sig(CType::void_t(), params, n, false, true, site->vector_bank_inout);
           if (bound->call_sig) {
             forward_entry_vectors |= forward;
             return bound;

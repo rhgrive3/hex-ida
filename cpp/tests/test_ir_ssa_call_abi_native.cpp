@@ -7419,6 +7419,8 @@ static void test_x8_repeated_target_vectors() {
     CHECK(b.table.sites[0].pass_entry_vectors);
     CHECK(b.table.sites[1].pass_entry_vectors == same);
     CHECK(!b.table.sites[1].forwards_entry_vectors);
+    CHECK(b.table.sites[0].vector_bank_inout == same);
+    CHECK(b.table.sites[1].vector_bank_inout == same);
 
     // Only one path calls the first target. At the join, V0 is a PHI
     // of the entry value and a clobber, while X0 is the field or zero.
@@ -7441,12 +7443,37 @@ static void test_x8_repeated_target_vectors() {
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
     CHECK(std::strstr(r.text, "swift_indirect_result"));
     CHECK(std::strstr(r.text, "hex_ret_v128x4_t in_q0_q3, hex_ret_v128x4_t in_q4_q7)"));
-    CHECK(std::strstr(r.text, "sub_100098(stack_frame + 8, a2, in_q0_q3, in_q4_q7);"));
-    // A callee that stores D0 to [X8+16] and leaves D0 unchanged
-    // must see 3.5 on both paths, including with automatic zero-init.
-    CHECK(std::strstr(r.text, same ? "sub_100098(stack_frame + 8, v1, in_q0_q3, in_q4_q7);"
-                                   : "sub_1000AC(stack_frame + 8, v1);"));
+    if (same) {
+      // #10016 / 4924499392. A callee writing D0 to X8+16 and
+      // doubling D0 must see 7.0 after the first BL and 3.5 when
+      // that BL is skipped. Both calls use the live bank by address.
+      CHECK(std::strstr(r.text, "hex_call_x8_gp1(stack_frame + 8, (uint64_t)(a2), &(hex_vector_call){(void (*)(void))sub_100098, &in_q0_q3, &in_q4_q7});"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp1(stack_frame + 8, (uint64_t)(v1), &(hex_vector_call){(void (*)(void))sub_100098, &in_q0_q3, &in_q4_q7});"));
+      CHECK(!std::strstr(r.text, "sub_100098(stack_frame"));
+      CHECK(std::strstr(r.text, "ldp q0, q1, [x9]"));
+      CHECK(std::strstr(r.text, "stp q0, q1, [x9]"));
+      CHECK(std::strstr(r.text, "stp q6, q7, [x10, #32]"));
+    } else {
+      CHECK(std::strstr(r.text, "sub_100098(stack_frame + 8, a2, in_q0_q3, in_q4_q7);"));
+      CHECK(std::strstr(r.text, "sub_1000AC(stack_frame + 8, v1);"));
+      CHECK(!std::strstr(r.text, "hex_call_x8_gp"));
+    }
   }
+  // An unrelated BL between same-target calls can overwrite every lane.
+  // Reusing either the entry bank or the first target's outputs is wrong.
+  const uint32_t intervening[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
+      enc_mov_x(0u, 1u), enc_add_x_sp(8u, 8u), enc_bl(32),
+      enc_ldr_x_sp(0u, 24u), enc_bl(64),
+      enc_ldr_x_sp(0u, 24u), enc_add_x_sp(8u, 8u), enc_bl(27),
+      enc_ldr_x_sp(0u, 24u), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  Built b;
+  build_unproto(b, intervening, sizeof(intervening) / sizeof(intervening[0]), true,
+                Arm64AbiVariant::DARWIN_ARM64);
+  CHECK(b.table.count == 3u);
+  CHECK(b.table.sites[0].indirect_result_unknown && b.table.sites[2].indirect_result_unknown);
+  CHECK(!b.table.sites[0].vector_bank_inout && !b.table.sites[2].vector_bank_inout);
+  CHECK(b.table.sites[2].indirect_result_offset == 0);
 }
 
 // #10016: the SP+0 store is reachable only on the successful exit.

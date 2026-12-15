@@ -190,7 +190,7 @@ static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
   if (a == b) return true;
   if (!a || !b) return false;
   if (a->param_count != b->param_count || a->is_variadic != b->is_variadic ||
-      a->indirect_result_x8 != b->indirect_result_x8) return false;
+      a->indirect_result_x8 != b->indirect_result_x8 || a->x8_vector_inout != b->x8_vector_inout) return false;
   if (!same_decl_type(a->ret_type, b->ret_type)) return false;
   for (uint32_t i = 0u; i < a->param_count; ++i) {
     if (!a->param_types || !b->param_types) return false;
@@ -2019,6 +2019,73 @@ class CPrinter {
     emit_child_expr(rhs, expr_precedence(rhs) < 2u, depth);
   }
 
+  // #10016 / 4924499392. Clang moves swift_indirect_result from X8
+  // to X0 if the function also returns a vector. Keep the void ABI and
+  // transfer Q0..Q7 through the X20 context around the actual call. The
+  // helper is for LP64 AArch64 register-only calls, never stacked args.
+  void emit_x8_vector_bridge(uint32_t gp) {
+    emit_c("#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n"
+           "typedef struct { void (*target)(void); hex_ret_v128x4_t *lo, *hi; } hex_vector_call;\n"
+           "#endif\n#ifndef HEX_A64_CALL_X8_GP");
+    emit_u64_dec(gp);
+    emit_c("\n#define HEX_A64_CALL_X8_GP");
+    emit_u64_dec(gp);
+    emit_c("\n__attribute__((naked, swiftcall)) static void hex_call_x8_gp");
+    emit_u64_dec(gp);
+    emit_c("(void *out __attribute__((swift_indirect_result))");
+    for (uint32_t j = 0; j < gp; ++j) {
+      emit_c(", uint64_t x");
+      emit_u64_dec(j);
+    }
+    emit_c(", hex_vector_call *io __attribute__((swift_context)))\n");
+    emit_c(R"bridge({
+    __asm__("stp x29, x30, [sp, #-32]!\n"
+            "mov x29, sp\n"
+            "ldr x16, [x20]\n"
+            "ldp x9, x10, [x20, #8]\n"
+            "stp x9, x10, [sp, #16]\n"
+            "ldp q0, q1, [x9]\n"
+            "ldp q2, q3, [x9, #32]\n"
+            "ldp q4, q5, [x10]\n"
+            "ldp q6, q7, [x10, #32]\n"
+            "blr x16\n"
+            "ldp x9, x10, [sp, #16]\n"
+            "stp q0, q1, [x9]\n"
+            "stp q2, q3, [x9, #32]\n"
+            "stp q4, q5, [x10]\n"
+            "stp q6, q7, [x10, #32]\n"
+            "ldp x29, x30, [sp], #32\n"
+            "ret");
+}
+#endif
+)bridge");
+  }
+
+  void emit_x8_vector_call(const CExpr* e, uint32_t depth) {
+    if (!e->args || e->arg_count < 3u || e->arg_count > 11u || e->lhs ||
+        e->arg_count != e->call_sig->param_count) {
+      declaration_conflict_ = true;
+      return;
+    }
+    const uint32_t gp = e->arg_count - 3u;
+    emit_c("hex_call_x8_gp");
+    emit_u64_dec(gp);
+    emit_ch('(');
+    emit_call_arg(e, 0u, e->args[0], depth);
+    for (uint32_t j = 1u; j <= gp; ++j) {
+      emit_c(", (uint64_t)(");
+      emit_call_arg(e, j, e->args[j], depth);
+      emit_ch(')');
+    }
+    emit_c(", &(hex_vector_call){(void (*)(void))");
+    emit_sv(e->text);
+    for (uint32_t j = gp + 1u; j < e->arg_count; ++j) {
+      emit_c(", &");
+      emit_call_arg(e, j, e->args[j], depth);
+    }
+    emit_c("})");
+  }
+
   // `set` must outlive printing of the function body (see print_function).
   void emit_call_extern_decls(const CFuncAst& func, CallExternSet& set) {
     // Collect cast-call targets first so many distinct direct callees cannot
@@ -2052,6 +2119,7 @@ class CPrinter {
     if (set.worklist_oom) { oom_ = true; return; }
     if (set.incomplete) { declaration_conflict_ = true; return; }
     call_decls_ = &set;
+    uint32_t emitted_bridges = 0u;
     for (uint32_t i = 0u; i < set.count; ++i) {
       if (set.state[i] == CallExternState::Conflict) {
         declaration_conflict_ = true;
@@ -2101,6 +2169,15 @@ class CPrinter {
           }
         }
         emit_c(");\n");
+        if (sig->x8_vector_inout) {
+          if (!sig->indirect_result_x8 || sig->param_count < 3u || sig->param_count > 11u) {
+            declaration_conflict_ = true;
+            return;
+          }
+          const uint32_t gp = sig->param_count - 3u;
+          if (!(emitted_bridges & (1u << gp))) emit_x8_vector_bridge(gp);
+          emitted_bridges |= 1u << gp;
+        }
       } else {
         if (set.state[i] == CallExternState::Empty) {
           emit_c("void");
@@ -3259,6 +3336,10 @@ class CPrinter {
       }
 
       case CEXPR_CALL: {
+        if (e->call_sig && e->call_sig->x8_vector_inout) {
+          emit_x8_vector_call(e, depth);
+          break;
+        }
         CType declared{};
         const bool has_decl = (e != suppress_call_site_cast_expr_) && declared_call_type(e, &declared);
         const bool site_cast = has_decl && call_site_needs_cast_with_decl(e, declared);

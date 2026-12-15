@@ -448,10 +448,10 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   return true;
 }
 
-// Returns true iff every non-COPY/non-PHI leaf of val is OP_CALL_CLOBBER
-// (meaning a dominating call clobbered this register and no path wrote or
-// forwarded an incoming OP_PARAM into it).
-bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms) {
+// Follow the incoming definitions through joins without assuming a
+// PHI of call-clobbered values has the same producer on every edge.
+template <class Accept>
+bool all_reaching_leaves(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms, Accept accept) {
   const uint32_t ni = fn.num_insts;
   if (val == kNoVal || val >= ni) return false;
   if (!ms.stamp || !ms.worklist || ms.cap < ni) return false;
@@ -459,13 +459,14 @@ bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScr
   uint32_t np = 0u;
   ms.stamp[val] = st;
   ms.worklist[np++] = val;
-  bool saw_clobber = false;
+  bool saw_leaf = false;
   while (np != 0u) {
     const uint32_t cur = ms.worklist[--np];
     if (cur >= ni) return false;
     const IrInst& ins = fn.insts[cur];
-    if (ins.op == OP_CALL_CLOBBER) {
-      saw_clobber = true;
+    if (ins.op != OP_COPY && ins.op != OP_PHI) {
+      if (!accept(ins)) return false;
+      saw_leaf = true;
       continue;
     }
     if (ins.op == OP_COPY) {
@@ -493,7 +494,11 @@ bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScr
     }
     return false;
   }
-  return saw_clobber;
+  return saw_leaf;
+}
+
+bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScratch& ms) {
+  return all_reaching_leaves(fn, val, ms, [](const IrInst& ins) { return ins.op == OP_CALL_CLOBBER; });
 }
 
 // #10016, test_checked_frame_guard. A compiler stack guard can be the
@@ -2325,13 +2330,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.partial = partial;
   }
 
-  // #10016, test_x8_repeated_target_vectors. A conditional BL
-  // leaves a PHI of entry V0 and clobbered V0 at the next BL. The
-  // clobber alone cannot rule out a target that stores D0 through
-  // X8 and preserves D0. Keep the observed entry inputs for that
-  // target's GP-only sites, including on the path skipping the BL.
-  // Actual FP definitions are not eligible for indirect_result_offset.
-  // This is still a guessed signature (HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS).
+  // #10016 / 4924499392, test_x8_repeated_target_vectors. After a
+  // conditional BL, V0 may be either the entry D0 (3.5) or the first
+  // callee's updated D0 (7.0). Share the signature, not the entry value.
   uint32_t result_count = 0u;
   for (uint32_t j = 0u; j < k; ++j) {
     sites[j].pass_entry_vectors = sites[j].forwards_entry_vectors;
@@ -2344,15 +2345,49 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     for (uint32_t j = 0u; j < k; ++j)
       if (sites[j].indirect_result_offset < 0) group[pos++] = &sites[j];
     sort_entries(group, result_count, [](const SsaCallSite* a, const SsaCallSite* b) {
-      return a->target < b->target;
+      if (a->target != b->target) return a->target < b->target;
+      return a->call_inst_id < b->call_inst_id;
     });
     for (uint32_t begin = 0u; begin < result_count;) {
       uint32_t end = begin;
-      bool have_entry = false;
+      bool have_entry = false, have_other = false;
       while (end < result_count && group[end]->target == group[begin]->target) {
-        have_entry |= group[end++]->forwards_entry_vectors;
+        if (group[end++]->forwards_entry_vectors) have_entry = true;
+        else have_other = true;
       }
-      for (uint32_t j = begin; j < end; ++j) group[j]->pass_entry_vectors = have_entry;
+      const bool inout = have_entry && have_other;
+      bool tracked = true;
+      if (inout) {
+        // The mutable bank starts at entry and is written only by this
+        // group's calls. An intervening unrelated BL or a local SIMD
+        // definition cannot be recovered by replaying an old snapshot.
+        for (uint32_t j = begin; j < end && tracked; ++j) {
+          const auto id = group[j]->call_inst_id;
+          const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);
+          if (!snap) { tracked = false; break; }
+          for (uint32_t r = 0u; r < kCallSnapVecRegs && tracked; ++r) {
+            tracked = all_reaching_leaves(fn, snap->vec[r], scratch.ms, [&](const IrInst& def) {
+              if (def.reg_class != REG_CLASS_VEC || def.imm != r) return false;
+              if (def.op == OP_PARAM) return true;
+              if (def.op != OP_CALL_CLOBBER) return false;
+              // A call with the same symbol but no X8 binding does not
+              // save the bank. Check the producer's instruction identity.
+              uint32_t lo = begin, hi = end;
+              while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo) / 2u;
+                if (group[mid]->call_inst_id < def.src0) lo = mid + 1u;
+                else hi = mid;
+              }
+              return lo < end && group[lo]->call_inst_id == def.src0;
+            });
+          }
+        }
+      }
+      for (uint32_t j = begin; j < end; ++j) {
+        group[j]->pass_entry_vectors = have_entry;
+        group[j]->vector_bank_inout = inout && tracked;
+        if (!tracked) group[j]->indirect_result_offset = 0;
+      }
       begin = end;
     }
   }
