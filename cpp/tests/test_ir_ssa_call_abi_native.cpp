@@ -7561,19 +7561,38 @@ static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
 // record is not 64 KiB of stacked arguments. A later load from SP+40
 // still requires copy-back even if the only explicit store is at SP+8.
 static void test_sparse_stack_window() {
-  for (unsigned offset : {8u, 40u}) {
+  for (unsigned offset : {8u, 40u, 4096u}) {
     const uint32_t words[] = {
         enc_sub_sp(16u), enc_stp_x_off(29u, 30u, 31u, 0u), enc_add_x_sp(29u, 0u),
         enc_sub_sp(16u) | (1u << 22u), enc_str_x_sp(1u, 8u), enc_mov_x(0u, 2u),
         enc_bl(32), enc_ldr_x_sp(0u, offset), enc_add_sp(16u) | (1u << 22u),
         enc_ldp_x_off(29u, 30u, 31u, 0u), enc_add_sp(16u), enc_ret()};
     IrV2Result r{};
+    if (offset == 4096u) {
+      // A copy crossing the limit cannot be truncated to fit the mirror.
+      CHECK(recompile_x8_calls(words, r) == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      hex::Arena out, scratch;
+      out.init_fixed(g_site_buf, sizeof(g_site_buf));
+      scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+      in.output_intent = IrV2OutputIntent::Display;
+      IrV2Result display{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &display) == HEX_OK && display.validate.ok);
+      CHECK(std::strstr(display.text, "sub_100098(") && std::strstr(display.text, "return "));
+      continue;
+    }
     CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok);
-    // #10016 / 4931960300. Only the bridge needs the full size on SP.
+    // #10016 / 4931960300, 4932158615, 4932158867. A nonlocal
+    // exit skips cleanup. Keep only the mirrored bytes in automatic
+    // storage and leave the actual body visible to the C metrics.
     CHECK(!std::strstr(r.text, "uint8_t stack_frame[65552];"));
-    CHECK(std::strstr(r.text, "__builtin_calloc(1, 65552)"));
-    CHECK(std::strstr(r.text, "cleanup(hex_release_stack_frame)"));
-    CHECK(std::strstr(r.text, "__builtin_free(*p)"));
+    CHECK(std::strstr(r.text, offset == 8u ? "uint8_t stack_frame[16];" : "uint8_t stack_frame[48];"));
+    CHECK(!std::strstr(r.text, "stack_frame + 65552"));
+    CHECK(!std::strstr(r.text, "__builtin_calloc") && !std::strstr(r.text, "cleanup("));
     CHECK(std::strstr(r.text, offset == 8u ? "stack_frame, 16," : "stack_frame, 48,"));
     CHECK(!std::strstr(r.text, "stack_frame, 65536}"));
     // #10016. The callee may still write SP+16 in the first case.

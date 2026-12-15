@@ -570,6 +570,7 @@ static inline uint8_t infer_vec_ret_elem_bits(const IrInst* insts, uint32_t inst
 
 static constexpr uint32_t kLocalClobber = 1u;
 static constexpr uint32_t kScalarSnapshot = 2u;
+static constexpr uint32_t kMaxStackMirrorBytes = 4096u;
 
 struct LoweringCtx {
   CAstBuilder* builder = nullptr;
@@ -684,6 +685,8 @@ struct LoweringCtx {
     return nullptr;
   }
 
+  bool compact_frame() const { return private_stack_bytes && frame_size > kMaxStackMirrorBytes; }
+
   // HEX-AUD-022: Shared UB-free SP constant-offset materializer used by both
   // SP PHIs and SP-class OP_ADD/OP_SUB so negative frame deltas emit
   // `stack_frame + (frame_size - abs_off)` (or `in_sp - abs_off`) instead of
@@ -693,6 +696,17 @@ struct LoweringCtx {
     if (frame_size != 0u) {
       const CType u8_ptr = CType::ptr_to(CType::u(8u));
       CExpr* base = builder->make_var(hex::StringView("stack_frame", 11u), u8_ptr, addr, blk);
+      if (compact_frame()) {
+        // #10016, test_sparse_stack_window. Intermediate SP values
+        // (including entry SP) can be outside the backed prefix. Do
+        // the offset calculation in unsigned address bits until the
+        // final in-bounds memory access, never as C pointer arithmetic.
+        const auto bits = CType::u(64u);
+        const uint64_t disp = frame_size + static_cast<uint64_t>(off);
+        if (!disp) return base;
+        return builder->make_binary(CBIN_ADD, required_cast(bits, base, addr, blk),
+            builder->make_const_int(disp, bits, false, true, addr, blk), bits, addr, blk);
+      }
       if (off >= 0LL) {
         const uint64_t uoff = static_cast<uint64_t>(off);
         if (uoff <= UINT64_MAX - frame_size) {
@@ -742,10 +756,7 @@ struct LoweringCtx {
       return builder->make_const_int(0ULL, CType::u(64u), false, false, addr, blk);
     }
     if (frame_size != 0u && idx == entry_sp_id) {
-      // Entry SP == one past the end of the local frame array.
-      CExpr* base = builder->make_var(hex::StringView("stack_frame", 11u), CType::ptr_to(CType::u(8u)), addr, blk);
-      CExpr* sz = builder->make_const_int(frame_size, CType::u(64u), false, false, addr, blk);
-      return builder->make_binary(CBIN_ADD, base, sz, CType::ptr_to(CType::u(8u)), addr, blk);
+      return build_sp_const_expr(0, addr, blk);
     }
     if (insts[idx].op == OP_PHI && insts[idx].reg_class == REG_CLASS_SP &&
         has_sp_off && has_sp_off[idx] != 0u) {
@@ -6041,6 +6052,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       // initialized by this caller. SP escapes already disable copying.
       int64_t end_off = bounded_frame_access ? bounded_hi : INT64_MIN;
       bool reads_incoming = false;
+      bool touches_record = false;
       for (uint32_t i = 0u; i < inst_count; ++i) {
         const IrInst& ins = input.insts[i];
         if (ins.dead != 0u) continue;
@@ -6055,7 +6067,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                                       ? ins.mem_bytes
                                       : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
             if (bytes == 0u || sp_off[a] > -static_cast<int64_t>(bytes)) reads_incoming = true;
-            else if (sp_off[a] < -16 && sp_off[a] + bytes > end_off) end_off = sp_off[a] + bytes;
+            else {
+              if (sp_off[a] + bytes > -16 &&
+                  (ins.op != OP_MEM_LOAD || use_counts[i] || (ins.mem_flags & IR_MEM_VOLATILE)))
+                touches_record = true;
+              if (sp_off[a] < -16 && sp_off[a] + bytes > end_off) end_off = sp_off[a] + bytes;
+            }
           }
         }
       }
@@ -6071,6 +6088,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           if (private_prefix && stack_transfer_count == 1u && !sp_exposed &&
               end_off > min_off && end_off < -16)
             private_stack_bytes = (static_cast<uint32_t>(static_cast<int64_t>(frame_size) + end_off) + 15u) & ~15u;
+          // A dense or aliased frame cannot use the compact layout.
+          // Do not accept a bridge that would duplicate a large stack
+          // allocation or access the frame record outside the prefix.
+          if (frame_size > kMaxStackMirrorBytes &&
+              (private_stack_bytes > kMaxStackMirrorBytes || touches_record || sp_exposed || bounded_frame_access))
+            private_stack_bytes = 0u;
         }
       }
       // Equal-offset SP PHIs lower directly to stack_frame/in_sp expressions
@@ -8965,16 +8988,17 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       locals[li++] = builder.make_decl(nm, stack_slots[s].type, nullptr, {}, 0ULL, input.entry_block, false);
     }
   }
-  // #10016 / 4931960300, test_sparse_stack_window. The bridge
-  // reserves the whole frame on SP. Limit the second, C-side copy
-  // to one page of stack while retaining all entry-relative offsets.
-  const bool heap_frame = lctx.private_stack_bytes && frame_size > 4096u;
-  if (frame_size != 0u && !heap_frame) {
+  if (frame_size != 0u) {
+    // #10016 / 4931960300, 4932158615, 4932158867, test_sparse_stack_window.
+    // The bridge already reserves the entire logical frame. A second
+    // large array can exhaust SP, and longjmp bypasses heap cleanup.
+    // Keep just the proven private prefix in automatic storage.
+    const uint64_t storage = lctx.compact_frame() ? lctx.private_stack_bytes : frame_size;
     char fbuf[40];
     const char* pre = "stack_frame[";
     uint32_t n = 0u;
     while (pre[n] != '\0') { fbuf[n] = pre[n]; ++n; }
-    char d[24]; uint32_t nd = 0u; uint64_t v = frame_size;
+    char d[24]; uint32_t nd = 0u; uint64_t v = storage;
     do { d[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u && nd < 20u);
     while (nd > 0u) fbuf[n++] = d[--nd];
     fbuf[n++] = ']';
@@ -9262,11 +9286,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     func_ast.arm64_x8_gp_name = builder.clone_str(bank);
     func_ast.arm64_x8_gp_inputs = lctx.seed_gp_inputs;
-  }
-  if (heap_frame) {
-    if (helper_conflict("hex_release_stack_frame") || helper_conflict("stack_frame"))
-      ++res.unhandled_op_count;
-    func_ast.arm64_heap_frame_bytes = static_cast<uint32_t>(frame_size);
   }
   if (lctx.private_stack_bytes)
     func_ast.arm64_stack_padding = static_cast<uint32_t>(frame_size) - 16u - lctx.private_stack_bytes;
