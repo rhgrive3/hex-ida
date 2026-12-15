@@ -2439,7 +2439,13 @@ class CPrinter {
       emit_c(R"bridge(            "ldr x20, [x29, #32]\n"
 )bridge");
     }
+    // #10016 / 4938219629, test_frame_gp_alias_execution. The
+    // copied frame ends at the bridge's X29. Expose its last pair
+    // as the target's incoming frame record. Keep the same CFA and
+    // restore our descriptor base before reading the private slots.
+    if (frame) emit_c("\"sub x29, x29, #16\\n.cfi_def_cfa_offset 48\\n\"\n");
     emit_c("\"blr x16\\n\"\n");
+    if (frame) emit_c("\"add x29, x29, #16\\n.cfi_def_cfa_offset 32\\n\"\n");
     if (stack) {
       emit_c(R"bridge("ldr x20, [x29, #16]\n.cfi_restore x20\n"
             "ldp x12, x13, [x20, #40]\n"

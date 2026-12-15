@@ -8820,10 +8820,8 @@ static void test_bridge_pointer_result() {
   }
 }
 
-// #10016 / 4936074143. The first BL writes through the caller's X8.
-// A different local buffer receives the second result alongside X0.
-static void test_vector_entry_x8_execution(const char* text, bool local_write = false,
-                                           const char* first_symbol = "sub_1000D0") {
+static void run_entry_probe(const char* text, const char* assembly, bool local_write,
+                            const char* first_symbol) {
   namespace fs = std::filesystem;
   char path[] = "/tmp/hex-vector-entry-XXXXXX";
   CHECK(mkdtemp(path));
@@ -8833,7 +8831,24 @@ static void test_vector_entry_x8_execution(const char* text, bool local_write = 
   CHECK(std::fclose(f) == 0);
   f = std::fopen((dir / "probe.S").c_str(), "w");
   CHECK(f && std::fprintf(f, "#define FIRST %s\n", first_symbol) > 0);
-  CHECK(f && std::fputs(R"asm(
+  CHECK(f && std::fputs(assembly, f) >= 0);
+  CHECK(std::fclose(f) == 0);
+  const std::string cmd = "cd " + dir.string() +
+      " && (if command -v aarch64-linux-gnu-ld >/dev/null; then ld=aarch64-linux-gnu-ld; else ld=ld.lld; fi; "
+      "if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
+      "$cc -target aarch64-linux-gnu -std=gnu11 -O2 -ffreestanding -include stdint.h -c entry.c && "
+      "$cc -target aarch64-linux-gnu -DBEFORE=" + (local_write ? "17" : "0") + " -c probe.S && "
+      "$ld -static -o probe entry.o probe.o && qemu-aarch64 ./probe)";
+  const int status = std::system(cmd.c_str());
+  fs::remove_all(dir);
+  CHECK(status == 0);
+}
+
+// #10016 / 4936074143. The first BL writes through the caller's X8.
+// A different local buffer receives the second result alongside X0.
+static void test_vector_entry_x8_execution(const char* text, bool local_write = false,
+                                           const char* first_symbol = "sub_1000D0") {
+  run_entry_probe(text, R"asm(
 .text
 .globl _start, FIRST, sub_10009C
 _start:
@@ -8868,18 +8883,60 @@ sub_10009C:
 1: mov x0, #1
 2: mov x8, #93
   svc #0
-)asm", f) >= 0);
-  CHECK(std::fclose(f) == 0);
-  const std::string cmd = "cd " + dir.string() +
-      " && (if command -v aarch64-linux-gnu-ld >/dev/null; then ld=aarch64-linux-gnu-ld; else ld=ld.lld; fi; "
-      "if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
-      "$cc -target aarch64-linux-gnu -std=gnu11 -O2 -ffreestanding -include stdint.h -c entry.c && "
-      "$cc -target aarch64-linux-gnu -DBEFORE=" + (local_write ? "17" : "0") + " -c probe.S && "
-      "$ld -static -o probe entry.o probe.o && qemu-aarch64 ./probe)";
-  const int status = std::system(cmd.c_str());
-  fs::remove_all(dir);
-  CHECK(status == 0);
+)asm", local_write, first_symbol);
 }
+
+// #10016 / 4938219629. Both the original instructions and the
+// generated call must expose the same FP relative to the GP pointer.
+static void test_frame_gp_alias_execution() {
+  uint32_t words[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      enc_str_x_sp(1u, 8u), enc_add_x_sp(0u, 8u), enc_bl(64),
+      enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words, r, nullptr, kBase, "alias_entry") == HEX_OK && r.validate.ok);
+  std::string probe = R"asm(
+.text
+.globl _start, sub_100114
+_start:
+  mov x29, #71
+  mov x1, #37
+  bl original
+  cmp x0, #1
+  b.ne 1f
+  bl alias_entry
+  cmp x0, #1
+  b.ne 1f
+  cmp x29, #71
+  b.ne 1f
+  mov x0, #0
+  b 2f
+1: mov x0, #1
+2: mov x8, #93
+  svc #0
+sub_100114:
+  sub x9, x29, #8
+  cmp x9, x0
+  cset x0, eq
+  ret
+original:
+)asm";
+  // Relocate just BL. All other instructions are the decompiler input.
+  for (uint32_t word : words) {
+    if (word == enc_bl(64)) probe += "bl sub_100114\n";
+    else probe += ".inst " + std::to_string(word) + "\n";
+  }
+  run_entry_probe(r.text, probe.c_str(), false, "sub_100114");
+  CHECK(std::strstr(r.text, "sub x29, x29, #16\\n.cfi_def_cfa_offset 48"));
+  CHECK(std::strstr(r.text, "add x29, x29, #16\\n.cfi_def_cfa_offset 32"));
+  for (uint32_t setup : {enc_add_x_sp(29u, 0u), 0xd503201fu}) {
+    words[2] = setup;  // Different offset or no frame pointer.
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(words, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+}
+
+
 
 // #10016 / 4936074143. X8 must refer to one buffer both in
 // the function body and in the first BL. The next BL uses a new X8.
@@ -9610,6 +9667,7 @@ int main() {
   test_stack_x8_source_lane();
   test_stack_gp_source_lanes();
   test_frame_gp_alias();
+  test_frame_gp_alias_execution();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();

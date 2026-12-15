@@ -2125,7 +2125,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // Keep both stores, and copy the complete frame for a single BL.
     // The prologue evidence alone never permits spill elimination.
     if (!frame_bytes && n == 1u && ins.op == OP_CALL && s.forward_entry_gp_tail &&
-        s.forwards_entry_vectors && s.bridge_gp_prefix <= 8u && scratch.sp_table.has_offset(snap.sp)) {
+        s.forwards_entry_vectors && s.bridge_gp_prefix <= 8u && scratch.sp_table.has_offset(snap.sp) &&
+        // #10016 / 4938219629, test_frame_gp_alias_execution. The saved
+        // pair does not by itself prove that X29 points at the record.
+        scratch.sp_table.has_offset(snap.gp[29]) && scratch.sp_table.offset_of(snap.gp[29]) == -16) {
       const auto sp = scratch.sp_table.offset_of(snap.sp);
       uint8_t mask = 0u;
       for (uint32_t r = 0u; r < 8u; ++r) {
