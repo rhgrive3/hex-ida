@@ -7318,7 +7318,47 @@ static void test_guard_with_later_local_store() {
   CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
 }
 
+// #10016: a guarded local passed by address has a field at SP+32.
+// Independent outgoing arguments below it must remain visible.
+static void test_guarded_object_fields() {
+  for (unsigned control = 0; control < 6; ++control) {
+    uint32_t words[] = {
+        enc_sub_sp(64), 0xa9037bfdu, 0x9100c3fdu,
+        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 40u),
+        enc_str_x_sp(0u, 32u), enc_add_x_sp(0u, 8u), 0xd503201fu, enc_bl(32),
+        enc_ldr_x_sp(0u, 32u), enc_ldr_x_sp(8u, 40u),
+        0x90000009u, 0xf9404129u, 0xf9400129u,
+        0xeb08013fu, 0x54000081u, 0xa9437bfdu, enc_add_sp(64), enc_ret(), enc_bl(64), enc_bl(96),
+    };
+    if (control == 1u) words[8] = 0xd503201fu; // no by-address object evidence
+    if (control == 2u) words[9] = enc_str_x_sp(1u, 8u); // possible padded argument
+    if (control == 3u) words[9] = enc_str_x_sp(1u, 0u); // first outgoing word
+    if (control == 4u) words[11] = 0xd503201fu; // no evidence of field reuse
+    const bool cleanup = control == 5u;
+    const bool unknown = control && !cleanup;
+    const uint32_t count = cleanup ? 23u : 22u;
+    Built b;
+    build_unproto(b, words, count, true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == (cleanup ? 3u : 2u));
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown == unknown);
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == (unknown ? HEX_ERR_UNSUPPORTED : HEX_OK));
+    if (cleanup) CHECK(std::strstr(r.text, "sub_100154(") && std::strstr(r.text, "sub_1001D8("));
+    if (!unknown) CHECK(std::strstr(r.text, "stack_frame") && std::strstr(r.text, "sub_1000A8("));
+  }
+}
+
 int main() {
+  test_guarded_object_fields();
   test_guard_with_later_local_store();
   test_unprototyped_indirect_result();
   test_checked_frame_guard();

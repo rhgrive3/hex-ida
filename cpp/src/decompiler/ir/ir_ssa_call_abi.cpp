@@ -168,7 +168,9 @@ struct CleanWalkScratch {
 
 struct CallAbiScratch {
   uint32_t guard_store = kNoVal;
-  uint32_t guard_failure_call = kNoVal;
+  uint32_t guard_failure_block = kNoVal;
+  int64_t local_object_base = INT64_MAX;
+  uint8_t* local_field_store = nullptr;
   SpOffsetTable sp_table;
   MemSsaScratch ms;
   MemSsaScratch ms_kill;
@@ -505,7 +507,7 @@ void identify_checked_frame_guard(const SsaFunction& fn, CallAbiScratch& scratch
     const uint32_t fail = t.cond ? t.succ_true : t.succ_false;
     const uint32_t pass = t.cond ? t.succ_false : t.succ_true;
     if (fail >= fn.num_blocks || pass >= fn.num_blocks ||
-        fn.terms[fail].op != TERM_NONE || fn.terms[pass].op != TERM_RET) continue;
+        scratch.can_reach_return[fail] || fn.terms[pass].op != TERM_RET) continue;
     const auto& cmp = fn.insts[t.val];
     if (cmp.op != OP_FLAG_SUB || cmp.width != 64u || !load64(cmp.src0) || !load64(cmp.src1)) continue;
     const bool left = sp.has_offset(fn.insts[cmp.src0].src0);
@@ -541,16 +543,65 @@ void identify_checked_frame_guard(const SsaFunction& fn, CallAbiScratch& scratch
       if (v.op == OP_MEM_STORE && sp.is_derived(v.src0) && !sp.has_offset(v.src0)) return;
       if (v.op != OP_CALL && v.op != OP_ICALL) continue;
       if (v.block == 0u && i < store) return;
-      if (v.block == fail) {
-        if (v.op != OP_CALL || failure_call != kNoVal) return;
+      if (v.block == fail && failure_call == kNoVal) {
+        if (v.op != OP_CALL) return;
         failure_call = i;
       }
     }
     if (failure_call != kNoVal) {
       scratch.guard_store = store;
-      scratch.guard_failure_call = failure_call;
+      scratch.guard_failure_block = fail;
     }
     return;
+  }
+}
+
+// #10016, test_guarded_object_fields. In a checked frame, identify
+// address-taken storage below the guard. Only mark fields with an actual
+// later reload of the same bytes. A pointer argument alone may alias an
+// outgoing argument, so the per-call test also checks the entire prefix.
+void identify_guarded_fields(const SsaFunction& fn, CallAbiScratch& scratch, hex::Arena& arena) {
+  if (scratch.guard_store == kNoVal || !fn.call_args || scratch.sp_stores_has_overflow) return;
+  const auto& sp = scratch.sp_table;
+  const int64_t guard = sp.offset_of(fn.insts[scratch.guard_store].src0);
+  for (uint32_t k = 0u; k < fn.num_call_args; ++k) {
+    const uint32_t id = fn.call_args[k];
+    if (!sp.has_offset(id)) continue;
+    const int64_t off = sp.offset_of(id);
+    if (off < guard && off < scratch.local_object_base) scratch.local_object_base = off;
+  }
+  if (scratch.local_object_base == INT64_MAX) return;
+  scratch.local_field_store = hex::arena_alloc_zeroed<uint8_t>(arena, fn.num_insts);
+  if (!scratch.local_field_store) return;
+  // Group stores by their sorted byte interval. Remember the last read
+  // once per interval instead of scanning all its stores for each load.
+  hex::ArenaScope scope(arena);
+  auto* last_read = hex::arena_alloc_zeroed<uint64_t>(arena, scratch.num_sp_stores);
+  if (!last_read) return;
+  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+    const auto& load = fn.insts[i];
+    if (load.dead || load.op != OP_MEM_LOAD || !sp.has_offset(load.src0)) continue;
+    const int64_t off = sp.offset_of(load.src0);
+    if (off < scratch.local_object_base || off >= guard || !load.mem_bytes) continue;
+    const SpStoreEntry key{0u, off, off + load.mem_bytes};
+    uint32_t lo = 0, hi = scratch.num_sp_stores;
+    while (lo < hi) {
+      const uint32_t mid = lo + (hi - lo) / 2u;
+      if (sp_entry_less(scratch.sp_stores[mid], key)) lo = mid + 1u;
+      else hi = mid;
+    }
+    if (lo == scratch.num_sp_stores) continue;
+    const auto& row = scratch.sp_stores[lo];
+    if (row.lo == key.lo && row.hi == key.hi && last_read[lo] < load.pc) last_read[lo] = load.pc;
+  }
+  uint64_t read_pc = 0u;
+  for (uint32_t k = 0; k < scratch.num_sp_stores; ++k) {
+    const auto& row = scratch.sp_stores[k];
+    if (!k || row.lo != scratch.sp_stores[k - 1u].lo || row.hi != scratch.sp_stores[k - 1u].hi)
+      read_pc = last_read[k];
+    const auto& store = fn.insts[row.inst_id];
+    if (row.hi <= guard && store.pc < read_pc && !(store.mem_flags & IR_MEM_VOLATILE))
+      scratch.local_field_store[row.inst_id] = 1u;
   }
 }
 
@@ -982,10 +1033,25 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
   // are checked for reachability below, including every lower argument.
   // A store on a later, disjoint exit cannot be such an argument
   // (test_guard_with_later_local_store).
+  // A failure call may be followed by cleanup blocks. Preserve their
+  // effects and only extend the frame interpretation to dominated calls.
+  const bool on_failure_path = scratch.guard_failure_block != kNoVal &&
+      (scratch.guard_failure_block == call.block ||
+       (fn.cfg.dom_tin && fn.cfg.dom_tout && fn.dominates(scratch.guard_failure_block, call.block)));
   int64_t guard_off = 0;
   const bool guard_above_arg_window =
-      scratch.guard_store != kNoVal && (returning_call || call_inst_id == scratch.guard_failure_call) &&
+      scratch.guard_store != kNoVal && (returning_call || on_failure_path) &&
       sp_rel_lambda(fn.insts[scratch.guard_store].src0, &guard_off) && guard_off >= 16;
+
+  // The explicit object address must start inside an unwritten first
+  // argument window. Keep SP+0 and padded SP+8 arguments unresolved.
+  int64_t object_off = 0;
+  int64_t first_store_off = 0;
+  const bool guarded_object = guard_above_arg_window && scratch.local_field_store && snap_has_off &&
+      !__builtin_sub_overflow(scratch.sp_stores_min_lo, snap_sp_off, &first_store_off) &&
+      first_store_off >= 16 &&
+      !__builtin_sub_overflow(scratch.local_object_base, snap_sp_off, &object_off) &&
+      object_off >= 0 && object_off < 16;
 
   const bool darwin_cold_noreturn =
       (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
@@ -1042,11 +1108,12 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       const bool checked_guard = guard_above_arg_window && id == scratch.guard_store;
       // On the mismatch edge the normal epilogue is bypassed. Only
       // independently verified saves above the guard remain frame data.
-      const bool failure_save = guard_above_arg_window && call_inst_id == scratch.guard_failure_call &&
+      const bool failure_save = guard_above_arg_window && on_failure_path &&
           (v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) && off > 0 &&
           scratch.sp_table.has_offset(v.src0) && scratch.sp_table.offset_of(v.src0) >
               scratch.sp_table.offset_of(fn.insts[scratch.guard_store].src0);
-      if (end > 0LL && !above_returning_frame_record && !checked_guard && !failure_save) {
+      const bool local_field = guarded_object && scratch.local_field_store[id];
+      if (end > 0LL && !above_returning_frame_record && !checked_guard && !failure_save && !local_field) {
         const bool full_slot_no_other_killer =
             (off >= 0LL && scratch.store_no_other_killer &&
              scratch.store_no_other_killer[id] != 0u);
@@ -1706,6 +1773,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   if (!init_call_abi_scratch(fn, out_arena, &scratch)) return HEX_ERR_OOM;
   scratch.work = work;
   identify_checked_frame_guard(fn, scratch);
+  identify_guarded_fields(fn, scratch, out_arena);
 
   bool has_stack_store = false;
   bool has_any_sp_store = false;
