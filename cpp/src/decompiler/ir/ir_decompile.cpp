@@ -293,6 +293,13 @@ static bool resolve_call_arg_roots_v2(void* user,
   const bool ret_kind_allows_aggregate =
       mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA ||
       mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI;
+  // Even a caller-inferred signature can constrain how a call will be
+  // lowered. The width is only a hint unless ret_proto_known is set below.
+  if (proto.has_return && !mat.uses_x8_sret && !mat.ret.partial &&
+      mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR &&
+      (mat.ret.bits == 32u || mat.ret.bits == 64u)) {
+    out->ret_fp_bits = static_cast<uint8_t>(mat.ret.bits);
+  }
   if (proto.has_return && !proto.caller_inferred && !mat.uses_x8_sret &&
       !mat.ret.partial &&
       (!mat.ret.is_aggregate || ret_kind_allows_aggregate) &&
@@ -313,10 +320,6 @@ static bool resolve_call_arg_roots_v2(void* user,
       out->ret_reg_mask |= (1ULL << mat.ret.regs[0].index);
     } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR ||
                mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA) {
-      if (mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR &&
-          (mat.ret.bits == 32u || mat.ret.bits == 64u)) {
-        out->ret_fp_bits = static_cast<uint8_t>(mat.ret.bits);
-      }
       for (uint32_t r = 0u; r < mat.ret.reg_count && r < 4u; ++r) {
         if (mat.ret.regs[r].bank == hex::abi::RegBank::FP && mat.ret.regs[r].index < 8u) {
           out->ret_reg_mask |= (1ULL << (SsaBuildOptions::kCallArgRootVecShift + mat.ret.regs[r].index));

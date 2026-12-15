@@ -6444,6 +6444,7 @@ HexStatus build_arm64_ssa(
       gp_xfer_live_use = hex::arena_alloc_zeroed<uint8_t>(arena, xfer_n);
       uint32_t* live_non_ret = hex::arena_alloc_zeroed<uint32_t>(arena, ret_words > 0u ? ret_words : 1u);
       uint32_t* live_work = arena.alloc<uint32_t>(out->num_insts > 0u ? out->num_insts : 1u);
+      uint32_t* shared_cvt_views = nullptr;
       // Missing semantic evidence must never become a zero-use proof.
       if (!call_fp_ret_clobbered_x0 || !call_ret_proto_known || !call_ret_fp_mask ||
           !call_ret_has_gp || !call_ret_is_scalar_fp || !call_ret_is_void ||
@@ -6606,6 +6607,13 @@ HexStatus build_arm64_ssa(
           }
         }
         {
+          // Reuse the finished worklist. Record a single scalar input width
+          // for the new shared-RET proof only. OR-ing 32 and 64 marks a
+          // conflict; bit 0 means a use whose width is not established.
+          if (eff_opts.check_executable_return_abi) {
+            shared_cvt_views = live_work;
+            for (uint32_t i = 0u; i < out->num_insts; ++i) shared_cvt_views[i] = 0u;
+          }
           for (uint32_t i = 0u; i < out->num_insts; ++i) {
             const IrInst& u = out->insts[i];
             if (!out->cfg.reachable_mask[u.block] || u.op == OP_NOP) continue;
@@ -6652,6 +6660,7 @@ HexStatus build_arm64_ssa(
             if (visit_known_call_inputs(i, [&](uint32_t id) {
                   if (id < out->num_insts) {
                     call_has_gp_use[id] = 1u;
+                    if (shared_cvt_views) shared_cvt_views[id] |= 1u;
                     mark_direct(id, u.block);
                   }
                 })) continue;
@@ -6662,6 +6671,10 @@ HexStatus build_arm64_ssa(
             auto mark_use = [&](uint32_t id) {
               if (id >= out->num_insts) return;
               call_has_gp_use[id] = 1u;
+              if (shared_cvt_views) {
+                shared_cvt_views[id] |= u.op == OP_MEM_STORE && u.src1 == id
+                                           ? static_cast<uint32_t>(u.mem_bytes) * 8u : 1u;
+              }
               if (!is_call_use) mark_direct(id, u.block);
             };
             mark_use(u.src0);
@@ -6680,7 +6693,10 @@ HexStatus build_arm64_ssa(
                 u.call_arg_cnt <= out->num_call_args - u.call_arg_off) {
               for (uint32_t k = 0u; k < u.call_arg_cnt; ++k) {
                 const uint32_t av = out->call_args[u.call_arg_off + k];
-                if (av < out->num_insts) call_has_gp_use[av] = 1u;
+                if (av < out->num_insts) {
+                  call_has_gp_use[av] = 1u;
+                  if (shared_cvt_views) shared_cvt_views[av] |= 1u;
+                }
               }
             }
           }
@@ -6727,8 +6743,13 @@ HexStatus build_arm64_ssa(
             if (out->call_arg_roots_v2 != nullptr) {
               SsaBuildOptions::SsaCallArgRootInfo info{};
               const uint64_t target = (ci.op == OP_CALL) ? ci.imm : 0ULL;
-              if (out->call_arg_roots_v2(out->call_arg_roots_user, i, target, &info) &&
-                  info.ret_proto_known) {
+              const bool resolved = out->call_arg_roots_v2(out->call_arg_roots_user, i, target, &info);
+              if (resolved && info.proto_inferred && shared_cvt_views) {
+                // The backend binds a guessed prototype too. Use it only to
+                // veto incompatible reads, never to establish a return bank.
+                shared_cvt_views[i] = info.ret_fp_bits ? info.ret_fp_bits : 1u;
+              }
+              if (resolved && info.ret_proto_known) {
                 call_ret_proto_known[i] = 1u;
                 const uint64_t fp_ret_mask =
                     (info.ret_reg_mask >> SsaBuildOptions::kCallArgRootVecShift) & 0xFFULL;
@@ -7982,7 +8003,7 @@ HexStatus build_arm64_ssa(
       };
       // D0/S0 at a RET defined by explicit scalar FP leaves (through COPY
       // and PHI) none of which has any use besides the return.
-      auto is_unused_explicit_scalar_fp = [&](uint32_t root_id) -> bool {
+      auto is_unused_explicit_scalar_fp = [&](uint32_t root_id, const IrInst* conversion = nullptr) -> bool {
         uint32_t walk[32] = {root_id};
         uint32_t wcnt = 1u;
         bool saw_leaf = false;
@@ -8024,6 +8045,7 @@ HexStatus build_arm64_ssa(
           if (fpi.reg_class != REG_CLASS_VEC ||
               (fpi.vec_subview != VEC_SUB_S && fpi.vec_subview != VEC_SUB_D) ||
               (fpi.width != 32u && fpi.width != 64u) ||
+              (conversion && fpi.width != conversion->width) ||
               (fpi.vec_arrangement != ARR_NONE && fpi.vec_arrangement != ARR_1D) ||
               fpi.op == OP_PARAM ||
               (fpi.op == OP_CALL_CLOBBER &&
@@ -8031,7 +8053,7 @@ HexStatus build_arm64_ssa(
                  call_ret_is_scalar_fp[fpi.src0] != 0u && fpi.imm == 0u))) {
             return false;
           }
-          saw_leaf = true;
+          if (!conversion || &fpi == conversion) saw_leaf = true;
         }
         return saw_leaf;
       };
@@ -8284,6 +8306,27 @@ HexStatus build_arm64_ssa(
         // an actual consumer of v1..v3 (C-used) or that ret_vec[b] depends on
         // the same call's v0 clobber (C-paired). Fail closed on 128-node cap.
         auto v0_depends_on_call_v0 = [&](uint32_t v0_root, uint32_t cid) -> bool {
+          // #10016: vec PHIs carry 128-bit SSA slots, not the scalar
+          // result width. A shared RET may stop at a width conversion
+          // if every forwarded leaf has that actual view. A width-restoring
+          // consumer, mixed PHI, or an incomplete traversal cannot do so.
+          auto keeps_converted_view = [&](const IrInst& cvt) {
+            if (!eff_opts.check_executable_return_abi) return true;
+            if (v0_root >= out->num_insts) return false;
+            const IrInst& root = out->insts[v0_root];
+            if (root.op != OP_PHI && root.op != OP_COPY) return root.width == cvt.width;
+            // A sibling constant alone cannot establish the call's FP bank.
+            // Require an enclosing FP declaration or an independent same-view
+            // store. A narrower binding would fabricate D0's upper half.
+            using Bank = SsaBuildOptions::ExplicitRetBank;
+            const bool used = (live_non_ret[cvt.src0 >> 5u] >> (cvt.src0 & 31u)) & 1u;
+            if (eff_opts.explicit_ret_bank == Bank::GP ||
+                (eff_opts.explicit_ret_bank != Bank::FP && !used) ||
+                (cvt.imm != 32u && cvt.imm != 64u) ||
+                (used && shared_cvt_views[cvt.src0] != cvt.imm) ||
+                (shared_cvt_views[cid] && shared_cvt_views[cid] != cvt.imm)) return false;
+            return is_unused_explicit_scalar_fp(v0_root, &cvt);
+          };
           uint32_t vw[128] = {v0_root};
           uint32_t vc = 1u;
           bool overflowed = false;
@@ -8327,8 +8370,7 @@ HexStatus build_arm64_ssa(
                        vi.src0 < out->num_insts && out->insts[vi.src0].op == OP_CALL_CLOBBER &&
                        out->insts[vi.src0].src0 == cid && out->insts[vi.src0].imm == 0u &&
                        !call_ret_proto_known[cid] && call_fp_ret_clobbered_x0[cid] &&
-                       (!eff_opts.check_executable_return_abi ||
-                        (v0_root < out->num_insts && out->insts[v0_root].width == vi.width))) {
+                       keeps_converted_view(vi)) {
               // #10016: rule out an HFA in Recompile only when the final
               // return view is still the converted width. An intermediate
               // D0 -> S0 -> D0 can leave the forwarded D1 piece intact.
