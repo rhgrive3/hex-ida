@@ -589,6 +589,10 @@ struct LoweringCtx {
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
   const uint32_t* value_uses = nullptr;
+  bool has_entry_fp_param = false;
+  mutable bool forward_entry_vectors = false;
+  static constexpr hex::StringView entry_vectors[2] = {
+      hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
@@ -1721,8 +1725,8 @@ struct LoweringCtx {
         call && call->kind == CEXPR_CALL && !call->lhs && !call->call_sig && !call->flags &&
         !call->text.empty() && call->arg_count <= 8u) {
       const auto& ins = insts[idx];
-      CExpr* args[9]{};
-      CType params[9]{};
+      CExpr* args[11]{};
+      CType params[11]{};
       params[0] = CType::ptr_to(CType::void_t());
       args[0] = build_sp_const_expr(site->indirect_result_offset, ins.pc, ins.block);
       bool complete = args[0] != nullptr;
@@ -1738,11 +1742,29 @@ struct LoweringCtx {
         params[a + 1u] = arg->type;
       }
       if (complete) {
-        const auto n = call->arg_count + 1u;
+        uint32_t n = call->arg_count + 1u;
+        // #10016, test_x8_local_result_binding. An untouched D0 can
+        // be forwarded to BL. With -ftrivial-auto-var-init=zero Clang
+        // otherwise overwrites it while initializing the X8 buffer.
+        // Two homogeneous groups of four Q registers preserve all
+        // unknown lanes without guessing scalar widths or consuming GP
+        // slots. Never append them after existing FP parameters.
+        const bool forward = site->forwards_entry_vectors && !has_entry_fp_param;
+        if (forward) {
+          uint16_t bit = 0u;
+          const CType group = ret_struct_ctype(kRetPlanHvaV128, 4u, &bit);
+          for (const auto& name : entry_vectors) {
+            args[n] = builder->make_var(name, group, ins.pc, ins.block);
+            params[n++] = group;
+          }
+        }
         CExpr* bound = builder->make_call(call->text, args, n, CType::void_t(), ins.pc, ins.block);
         if (bound) {
           bound->call_sig = builder->make_func_sig(CType::void_t(), params, n, false, true);
-          if (bound->call_sig) return bound;
+          if (bound->call_sig) {
+            forward_entry_vectors |= forward;
+            return bound;
+          }
         }
       }
     }
@@ -7232,6 +7254,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.guessed_call_count = &res.guessed_call_count;
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.value_uses = use_counts;
+  for (uint32_t i = 0u; i < name_table.var_count; ++i) {
+    const auto& v = name_table.vars[i];
+    if (v.kind == IR_VAR_PARAM && v.slot >= kSlotV0 && v.slot < kSlotV0 + 8u)
+      lctx.has_entry_fp_param = true;
+  }
   lctx.display_abi_gaps = config.display_abi_gaps;
   lctx.target_only = target_only;
   lctx.annotated_arg_count = &res.annotated_arg_count;
@@ -8546,7 +8573,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (referenced_unnamed[i] != 0u) ++unnamed_local_count;
     }
   }
-  uint32_t param_count = 0u;
+  uint32_t param_count = lctx.forward_entry_vectors ? 2u : 0u;
   uint32_t extra_saved_locals = lctx.frame_entry_used[0] + lctx.frame_entry_used[1];
   for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
     if (callee_saved_local_used[sl] != 0u) ++extra_saved_locals;
@@ -8625,6 +8652,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     } else if (ve.kind == IR_VAR_LOCAL && idx < inst_count &&
                materialized[idx] != 0u) {
       locals[li++] = builder.make_decl(nm, ty, nullptr, {}, pc, blk, false);
+    }
+  }
+  if (lctx.forward_entry_vectors) {
+    uint16_t bit = 0u;
+    const CType group = ret_struct_ctype(kRetPlanHvaV128, 4u, &bit);
+    ret_typedef_mask |= bit;
+    for (const auto& name : LoweringCtx::entry_vectors) {
+      if (name_table_has_name(&name_table, name.data(), name.size())) ++res.unhandled_op_count;
+      params[pi++] = builder.make_decl(name, group, nullptr, {}, 0u, input.entry_block, true);
     }
   }
   if (promote_sp && stack_slots) {

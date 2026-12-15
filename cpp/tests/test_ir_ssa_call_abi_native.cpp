@@ -7355,8 +7355,11 @@ static void test_unprototyped_indirect_result() {
       CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
       CHECK(std::strstr(r.text, "__attribute__((swiftcall))"));
       CHECK(std::strstr(r.text, "__attribute__((swift_indirect_result))"));
-      CHECK(std::strstr(r.text, "sub_100094(stack_frame, a1, a2, a3)"));
+      CHECK(std::strstr(r.text, "sub_100094(stack_frame, a1, a2, a3, in_q0_q3, in_q4_q7)"));
       CHECK(!std::strstr(r.text, "unresolved X8"));
+      // Passing the entry bank explicitly preserves D0 even when Clang
+      // zero-initializes stack_frame with a vector store before BL.
+      CHECK(std::strstr(r.text, "hex_ret_v128x4_t in_q0_q3, hex_ret_v128x4_t in_q4_q7)"));
     } else {
       CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == (hidden ? HEX_ERR_UNSUPPORTED : HEX_OK));
     }
@@ -7388,12 +7391,32 @@ static void test_x8_local_result_binding() {
     if (c == 0u) {
       CHECK(st == HEX_OK && r.validate.ok);
       CHECK(std::strstr(r.text, "__attribute__((swiftcall)) void sub_100094("));
-      CHECK(std::strstr(r.text, "void* __attribute__((swift_indirect_result)), uint64_t)"));
-      CHECK(std::strstr(r.text, "sub_100094(stack_frame + 8, a2);"));
+      CHECK(std::strstr(r.text, "void* __attribute__((swift_indirect_result)), uint64_t, hex_ret_v128x4_t, hex_ret_v128x4_t)"));
+      CHECK(std::strstr(r.text, "sub_100094(stack_frame + 8, a2, in_q0_q3, in_q4_q7);"));
       CHECK((r.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
     } else {
       CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok && r.failed_stage == IRV2_VALIDATE);
     }
+  }
+}
+
+// #10016, corpus 3030. The first BL leaves V0..V7 unmodified
+// on entry, but a second call to the same target has clobbered V0.
+// Both calls must agree on one register signature.
+static void test_x8_repeated_target_vectors() {
+  for (bool same : {false, true}) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
+        enc_mov_x(0u, 1u), enc_add_x_sp(8u, 8u), enc_bl(32),
+        enc_ldr_x_sp(0u, 24u), enc_add_x_sp(8u, 8u), enc_bl(same ? 29 : 32),
+        enc_ldr_x_sp(0u, 24u), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    Built b;
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].indirect_result_offset == -40);
+    CHECK(b.table.sites[1].indirect_result_offset == -40);
+    CHECK(b.table.sites[0].forwards_entry_vectors == !same);
+    CHECK(!b.table.sites[1].forwards_entry_vectors);
   }
 }
 
@@ -7530,6 +7553,7 @@ int main() {
   test_guard_with_later_local_store();
   test_unprototyped_indirect_result();
   test_x8_local_result_binding();
+  test_x8_repeated_target_vectors();
   test_checked_frame_guard();
   test_guard_hfa_window();
   test_self_recursive_stack_args_proof();

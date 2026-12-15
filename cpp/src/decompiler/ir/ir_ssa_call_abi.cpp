@@ -35,8 +35,8 @@ inline bool sp_entry_less(const Entry& a, const Entry& b) {
   return a.inst_id < b.inst_id;
 }
 
-template <typename Entry>
-void sort_sp_entries(Entry* arr, uint32_t n) {
+template <typename Entry, typename Less>
+void sort_entries(Entry* arr, uint32_t n, Less less) {
   if (!arr || n < 2u) return;
   auto sift_down = [&](uint32_t start, uint32_t count) {
     uint32_t root = start;
@@ -44,9 +44,9 @@ void sort_sp_entries(Entry* arr, uint32_t n) {
       const uint32_t left = root * 2u + 1u;
       if (left >= count) break;
       uint32_t swap_idx = root;
-      if (sp_entry_less(arr[swap_idx], arr[left])) swap_idx = left;
+      if (less(arr[swap_idx], arr[left])) swap_idx = left;
       const uint32_t right = left + 1u;
-      if (right < count && sp_entry_less(arr[swap_idx], arr[right])) swap_idx = right;
+      if (right < count && less(arr[swap_idx], arr[right])) swap_idx = right;
       if (swap_idx == root) break;
       const Entry tmp = arr[root];
       arr[root] = arr[swap_idx];
@@ -342,8 +342,8 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
     }
   }
 
-  sort_sp_entries(out->sp_loads, out->num_sp_loads);
-  sort_sp_entries(out->sp_stores, out->num_sp_stores);
+  sort_entries(out->sp_loads, out->num_sp_loads, sp_entry_less<SpAccessEntry>);
+  sort_entries(out->sp_stores, out->num_sp_stores, sp_entry_less<SpAccessEntry>);
   for (uint32_t i = 0u; i < out->num_sp_stores; ++i) {
     const int64_t hi = out->sp_stores[i].hi;
     out->sp_stores_prefix_max_hi[i] =
@@ -2073,7 +2073,18 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           if (id >= fn.num_insts || id != snap->gp[a] || scratch.sp_table.is_derived(id) ||
               scratch.sp_table.has_offset(id)) independent = false;
         }
-        if (independent) s.indirect_result_offset = scratch.sp_table.offset_of(snap->gp[8]);
+        if (independent) {
+          s.indirect_result_offset = scratch.sp_table.offset_of(snap->gp[8]);
+          s.forwards_entry_vectors = true;
+          for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
+            const uint32_t id = snap->vec[r];
+            if (id >= fn.num_insts || fn.insts[id].op != OP_PARAM ||
+                fn.insts[id].reg_class != REG_CLASS_VEC || fn.insts[id].imm != r) {
+              s.forwards_entry_vectors = false;
+              break;
+            }
+          }
+        }
       }
       // Materialized unprototyped call_args are a GP prefix (0..8) followed by
       // an FP prefix (0..8), where either prefix may contain kNoVal positional
@@ -2312,6 +2323,38 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       partial = true;
     }
     s.partial = partial;
+  }
+
+  // #10016, test_x8_repeated_target_vectors. A second invocation
+  // with V0 clobbered is evidence against an incoming FP prefix for
+  // the same direct target. Group the sites once, independently of
+  // block order, before constructing any C prototypes.
+  uint32_t result_count = 0u;
+  for (uint32_t j = 0u; j < k; ++j)
+    if (sites[j].indirect_result_offset < 0) ++result_count;
+  if (result_count > 1u) {
+    auto** group = out_arena.alloc<SsaCallSite*>(result_count);
+    if (!group) return HEX_ERR_OOM;
+    uint32_t pos = 0u;
+    for (uint32_t j = 0u; j < k; ++j)
+      if (sites[j].indirect_result_offset < 0) group[pos++] = &sites[j];
+    sort_entries(group, result_count, [](const SsaCallSite* a, const SsaCallSite* b) {
+      return a->target < b->target;
+    });
+    for (uint32_t begin = 0u; begin < result_count;) {
+      uint32_t end = begin;
+      bool clobber = false;
+      while (end < result_count && group[end]->target == group[begin]->target) {
+        const auto& site = *group[end++];
+        if (site.forwards_entry_vectors || clobber) continue;
+        const auto* sn = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[site.call_inst_id]
+                                                    : find_snapshot(fn, site.call_inst_id);
+        if (sn && is_definitely_call_clobbered(fn, sn->vec[0], scratch.ms)) clobber = true;
+      }
+      if (clobber)
+        for (uint32_t j = begin; j < end; ++j) group[j]->forwards_entry_vectors = false;
+      begin = end;
+    }
   }
 
   out->sites = sites;
