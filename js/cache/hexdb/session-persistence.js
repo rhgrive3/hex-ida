@@ -328,6 +328,9 @@ export class HexDbSessionPersistence {
     this._isRestoring = false;
     this._saveTimer = null;
     this._dirtyPending = false;
+    // The database lifecycle queue may not have started a requested write yet.
+    this._queuedSaves = new Set();
+    this._saveGeneration = 0;
 
     this._localDirtyKeys = new Set();
     this._localDirtyBookmarks = new Set();
@@ -356,7 +359,8 @@ export class HexDbSessionPersistence {
   }
 
   hasPendingSave() {
-    return Boolean(!this._disposed && this._binaryKey && (this._saveTimer != null || this._dirtyPending));
+    return Boolean(!this._disposed && this._binaryKey &&
+      (this._saveTimer != null || this._dirtyPending || this._queuedSaves.size > 0));
   }
 
   _clearSaveTimer() {
@@ -386,6 +390,8 @@ export class HexDbSessionPersistence {
   }
 
   _detachStoreSubscriptions() {
+    this._saveGeneration++;
+    this._queuedSaves.clear();
     if (typeof this._unsubNotes === 'function') {
       try { this._unsubNotes(); } catch { recordFallback('session-persistence:catch_L389'); /* ignore */ }
     }
@@ -407,8 +413,9 @@ export class HexDbSessionPersistence {
       this._unsubNotes = null;
       this._subscribedNotesRef = null;
     }
-    if (!notes || notes === EMPTY_NOTES || typeof notes.subscribe !== 'function') return;
+    // Even an empty or read-only store identifies this document until reattachment.
     this._subscribedNotesRef = notes;
+    if (!notes || notes === EMPTY_NOTES || typeof notes.subscribe !== 'function') return;
     this._unsubNotes = notes.subscribe((ev) => this._handleNotesChange(ev));
   }
 
@@ -420,8 +427,8 @@ export class HexDbSessionPersistence {
       this._unsubBookmarks = null;
       this._subscribedBookmarksRef = null;
     }
-    if (!bookmarks || typeof bookmarks.subscribe !== 'function') return;
     this._subscribedBookmarksRef = bookmarks;
+    if (!bookmarks || typeof bookmarks.subscribe !== 'function') return;
     this._unsubBookmarks = bookmarks.subscribe((ev) => this._handleBookmarkChange(ev));
   }
 
@@ -615,9 +622,11 @@ export class HexDbSessionPersistence {
     this._saveTimer?.unref?.();
   }
 
-  captureSnapshot({ binaryKey = this._binaryKey } = {}) {
+  captureSnapshot({ binaryKey = this._binaryKey, attachedStores = false } = {}) {
     const key = binaryKey != null ? String(binaryKey) : '';
-    const notes = this._app?.notes;
+    // A pending edit belongs to the stores attached to its key. App may already
+    // have cleared or replaced its stores before the workbench flushes them.
+    const notes = attachedStores ? this._subscribedNotesRef : this._app?.notes;
     const hasRealNotes = Boolean(notes && notes !== EMPTY_NOTES);
     const notesPayload = {
       names: hasRealNotes ? mapToPlainObject(notes.names) : {},
@@ -625,7 +634,7 @@ export class HexDbSessionPersistence {
       types: hasRealNotes ? mapToPlainObject(notes.types) : {},
       vars: hasRealNotes ? mapToPlainObject(notes.vars) : {},
     };
-    const bookmarks = serializeBookmarks(this._app?.bookmarks);
+    const bookmarks = serializeBookmarks(attachedStores ? this._subscribedBookmarksRef : this._app?.bookmarks);
     const v2Delta = this._exportV2Delta ? this._exportV2Delta() : null;
     const meta = this._exportMeta ? this._exportMeta() : null;
 
@@ -649,23 +658,58 @@ export class HexDbSessionPersistence {
     };
   }
 
-  takePendingSavePayload() {
-    if (!this.hasPendingSave()) return null;
-    this._clearSaveTimer();
-    const binaryKey = this._binaryKey;
-    const snapshot = this.captureSnapshot({ binaryKey });
-    const encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
-    if (!encoded.ok || !encoded.bytes) return null;
-    this._dirtyPending = false;
+  _savePayload(binaryKey, bytes) {
     return {
-      binaryKey,
-      shard: SESSION_SHARD,
-      key: sessionStorageKey(binaryKey),
-      bytes: encoded.bytes,
+      binaryKey, shard: SESSION_SHARD, key: sessionStorageKey(binaryKey), bytes,
+      deferred: this._pendingSnapshot?.binaryKey === binaryKey,
+      snapshotState: this._subscribedNotesRef?._snapshotState,
+      notesCleared: this._notesCleared,
+      bookmarksCleared: this._bookmarksCleared,
+      localDelta: this._localDirtyV2Delta,
     };
   }
 
+  // A document can close before its initial read. Reuse the ordinary restore
+  // rules in isolated maps: don't reattach an old viewer or mutate live stores.
+  mergePendingSave(payload, previous) {
+    const local = decodeSessionSnapshot(payload.bytes);
+    if (!local || !previous || (previous.binaryKey && previous.binaryKey !== payload.binaryKey)) return null;
+    const notes = { names: new Map(), comments: new Map(), types: new Map(), vars: new Map() };
+    const app = { notes, bookmarks: { items: new Map() } };
+    const scratch = new HexDbSessionPersistence({
+      app, eventTarget: null,
+      exportV2Delta: () => local.v2Delta,
+      importV2Delta: delta => { local.v2Delta = delta; },
+      exportMeta: () => local.meta,
+    });
+    const context = { binaryKey: payload.binaryKey };
+    scratch.applySessionSnapshot(local, context);
+    notes._snapshotState = payload.snapshotState;
+    scratch._notesCleared = payload.notesCleared;
+    scratch._bookmarksCleared = payload.bookmarksCleared;
+    scratch._localDirtyV2Delta = payload.localDelta;
+    scratch.applySessionSnapshot(previous, context);
+    return encodeSessionSnapshot(scratch.captureSnapshot(context), { maxBytes: this._maxBytes }).bytes;
+  }
+
+  takePendingSavePayload() {
+    if (!this.hasPendingSave()) return null;
+    this._clearSaveTimer();
+    // Hand off the last encoded snapshot unless another edit superseded it.
+    // Retiring the queued callbacks also protects an immediate same-key reopen.
+    const latest = Array.from(this._queuedSaves).at(-1) ?? null;
+    this._queuedSaves.clear();
+    if (latest && !this._dirtyPending) return latest;
+    const binaryKey = this._binaryKey;
+    const snapshot = this.captureSnapshot({ binaryKey, attachedStores: true });
+    const encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
+    if (!encoded.ok || !encoded.bytes) return latest;
+    this._dirtyPending = false;
+    return this._savePayload(binaryKey, encoded.bytes);
+  }
+
   async flush({ hexdb = null } = {}) {
+    const attachedStores = this.hasPendingSave();
     this._clearSaveTimer();
     if (this._disposed || !this._binaryKey) {
       this._dirtyPending = false;
@@ -673,35 +717,66 @@ export class HexDbSessionPersistence {
     }
     const binaryKey = this._binaryKey;
     this._dirtyPending = false;
-    const snapshot = this.captureSnapshot({ binaryKey });
-    const encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
+    const snapshot = this.captureSnapshot({ binaryKey, attachedStores });
+    let encoded = encodeSessionSnapshot(snapshot, { maxBytes: this._maxBytes });
     if (!encoded.ok || !encoded.bytes) {
       return { ok: false, reason: encoded.reason || 'encode_failed', byteLength: encoded.byteLength };
     }
     const storageKey = sessionStorageKey(binaryKey);
-    const performPut = async () => {
-      if (this._disposed || this._binaryKey !== binaryKey) {
+    const generation = ++this._saveGeneration;
+    const queued = this._enqueueHexdbOp && !hexdb ? this._savePayload(binaryKey, encoded.bytes) : null;
+    const isLatest = () => !this._disposed && this._binaryKey === binaryKey && this._saveGeneration === generation;
+    const performPut = async (restoredAfterCapture = false) => {
+      // Once started, a put is already ordered before close and must not replay.
+      const retired = queued && !this._queuedSaves.delete(queued);
+      if (retired || this._disposed || this._binaryKey !== binaryKey) {
         return { ok: false, reason: 'stale_binary' };
       }
       const client = hexdb || this._getHexdb();
       if (!client || typeof client.put !== 'function') {
-        if (!this._disposed && this._binaryKey === binaryKey) {
+        if (isLatest()) this._dirtyPending = true;
+        return { ok: false, reason: 'hexdb_unavailable' };
+      }
+      let captured = queued;
+      if (restoredAfterCapture && isLatest()) {
+        // Only the last save may coalesce a later edit. On an oversized edit
+        // keep the earlier encodable save and leave the new edit pending.
+        const refreshed = this.captureSnapshot({ binaryKey, attachedStores: true });
+        const latest = encodeSessionSnapshot(refreshed, { maxBytes: this._maxBytes });
+        if (latest.ok && latest.bytes) {
+          encoded = latest;
+          captured = null;
+          this._clearSaveTimer();
+          this._dirtyPending = false;
+        } else {
           this._dirtyPending = true;
         }
-        return { ok: false, reason: 'hexdb_unavailable' };
+      }
+      const previous = captured?.previous ?? (this._pendingSnapshot?.binaryKey === binaryKey
+        ? this._pendingSnapshot.snapshot : null);
+      if (previous) {
+        const merged = this.mergePendingSave(captured ?? this._savePayload(binaryKey, encoded.bytes), previous);
+        if (!merged) {
+          if (isLatest()) this._dirtyPending = true;
+          return { ok: false, reason: 'merge_failed' };
+        }
+        encoded.bytes = merged;
       }
       try {
         await client.put(SESSION_SHARD, storageKey, encoded.bytes);
       } catch (err) {
-        if (!this._disposed && this._binaryKey === binaryKey) {
-          this._dirtyPending = true;
-        }
+        if (isLatest()) this._dirtyPending = true;
         throw err;
       }
       return { ok: true, bytes: encoded.bytes.byteLength, trimmedMeta: encoded.trimmedMeta };
     };
-    if (this._enqueueHexdbOp && !hexdb) {
-      return this._enqueueHexdbOp(performPut);
+    if (queued) {
+      this._queuedSaves.add(queued);
+      try {
+        return await this._enqueueHexdbOp(performPut);
+      } finally {
+        this._queuedSaves.delete(queued);
+      }
     }
     return performPut();
   }
@@ -719,14 +794,23 @@ export class HexDbSessionPersistence {
     try {
       raw = await client.get(SESSION_SHARD, sessionStorageKey(key));
     } catch {
-      return { restored: false, counts: makeZeroCounts() };
+      return { restored: false, readFailed: true, counts: makeZeroCounts() };
     }
     if (this._disposed || this._binaryKey !== key || (typeof generationCheck === 'function' && generationCheck() === false)) {
       return { restored: false, counts: makeZeroCounts() };
     }
     const snapshot = decodeSessionSnapshot(raw);
-    if (!snapshot) {
-      return { restored: false, counts: makeZeroCounts() };
+    if (!snapshot || (snapshot.binaryKey && snapshot.binaryKey !== key)) {
+      // A missing record is empty; an unreadable or unrelated one is not.
+      return { restored: false, readFailed: raw != null, counts: makeZeroCounts() };
+    }
+    // Each queued save predates this read, even if it is handed off after the
+    // viewer has hydrated. Share the snapshot until the queued writes retire.
+    for (const queued of this._queuedSaves) {
+      if (queued.binaryKey === key) {
+        queued.deferred = true;
+        queued.previous = snapshot;
+      }
     }
     return this.applySessionSnapshot(snapshot, { binaryKey: key });
   }

@@ -10,7 +10,7 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { detectRuntimeProfile } from '../core/budgets/runtime-profile.js';
 import { MemoryBudget } from '../core/budgets/memory-budget.js';
 import { HexDbClient } from '../cache/hexdb/hexdb-client.js';
-import { HexDbSessionPersistence } from '../cache/hexdb/session-persistence.js';
+import { HexDbSessionPersistence, decodeSessionSnapshot } from '../cache/hexdb/session-persistence.js';
 import {
   STAGED_AUTO_ANALYSIS_STAGES,
   normalizeStagedAutoAnalysis,
@@ -607,6 +607,7 @@ export class V6Workbench {
     this._ownsHexdb = !options.hexdb;
     this._disposed = false;
     this._hexdbOpenedKey = null;
+    this._hexdbHydratedKey = null;
     this._hexdbLifecycleChain = Promise.resolve();
     this._hexdbOpGen = 0;
     this._restoredSessionMeta = null;
@@ -871,7 +872,8 @@ export class V6Workbench {
     this._idleTimer = null;
     this.sessionPersistence = new HexDbSessionPersistence({
       app: this.app,
-      getHexdb: () => this.hexdb,
+      getHexdb: () => this._hexdbOpenedKey === this._binaryKey && this._hexdbHydratedKey === this._binaryKey
+        ? this.hexdb : null,
       exportV2Delta: () => this.exportV2DeltaFields(),
       importV2Delta: (delta) => this.importV2DeltaFields(delta, { silent: true }),
       exportMeta: () => this._exportSessionMeta(),
@@ -880,7 +882,15 @@ export class V6Workbench {
       maxBytes: options.sessionPersistMaxBytes,
       eventTarget: options.sessionEventTarget,
       dispatchEvent: options.sessionDispatchEvent,
-      enqueueHexdbOp: (fn) => this._enqueueHexdbLifecycle(fn),
+      enqueueHexdbOp: (fn) => {
+        const key = this._binaryKey;
+        const generation = this._hexdbOpGen;
+        const needsRestore = this._hexdbHydratedKey !== key;
+        return this._enqueueHexdbLifecycle(async () => {
+          if (needsRestore) await this._activateSession(key, generation);
+          return fn(needsRestore);
+        });
+      },
     });
 
     this._autoAnalysisConfig = options.autoAnalysis && typeof options.autoAnalysis === 'object'
@@ -3053,6 +3063,68 @@ export class V6Workbench {
     return next;
   }
 
+  // All access runs on the lifecycle chain: a storage key alone cannot select
+  // the document in a client that is still serving the previous viewer.
+  async _openSessionClient(client, key, current) {
+    if (this._hexdbOpenedKey === key) return true;
+    if (this._hexdbOpenedKey !== null) {
+      this._hexdbOpenedKey = null;
+      this._hexdbHydratedKey = null;
+      await client.close?.();
+    }
+    if (!current()) return false;
+    const opened = await client.open?.({ binaryKey: key });
+    if (opened?.binaryKey != null && opened.binaryKey !== key) return false;
+    this._hexdbOpenedKey = key;
+    return true;
+  }
+
+  async _activateSession(key, generation) {
+    const current = () => !this._disposed && generation === this._hexdbOpGen && this._binaryKey === key;
+    if (!current() || this._hexdbHydratedKey === key) return;
+    try {
+      const client = this.hexdb ??= this._hexdbFactory();
+      if (!client || !await this._openSessionClient(client, key, current) || !current()) return;
+      // A→B→A may keep the same physical client but has fresh UI stores.
+      if (typeof client.get === 'function') {
+        const result = await this.sessionPersistence.restoreForBinary(key, { hexdb: client, generationCheck: current });
+        if (result.readFailed) return;
+      }
+      if (current()) this._hexdbHydratedKey = key;
+    } catch {
+      // Unavailable storage must not block the in-memory viewer.
+    }
+  }
+
+  _takeSessionHandoff() {
+    const payload = this.sessionPersistence?.takePendingSavePayload?.() || null;
+    if (payload && payload.binaryKey !== this._hexdbHydratedKey) payload.deferred = true;
+    this._hexdbHydratedKey = null;
+    return payload;
+  }
+
+  async _writeDetachedSession(payload, existingClient) {
+    // If a document closed before its first idle tick, release the temporary
+    // owned client here. Never dispose an injected client.
+    const client = existingClient ?? this._hexdbFactory();
+    if (!client) return;
+    try {
+      if (await this._openSessionClient(client, payload.binaryKey, () => true)) {
+        let bytes = payload.bytes;
+        if (payload.deferred && typeof client.get === 'function') {
+          const raw = await client.get(payload.shard, payload.key);
+          if (raw != null) bytes = this.sessionPersistence.mergePendingSave(payload, decodeSessionSnapshot(raw));
+        }
+        if (bytes) await client.put(payload.shard, payload.key, bytes);
+      }
+    } finally {
+      if (!existingClient) {
+        this._hexdbOpenedKey = null;
+        try { await client.close?.(); } finally { await client.dispose?.(); }
+      }
+    }
+  }
+
   _exportSessionMeta() {
     return {
       autoNamedCount: this._autoNamedFunctions?.size ?? 0,
@@ -3091,20 +3163,12 @@ export class V6Workbench {
 
     // 4-case matrix: resetState only on binary switch; initial phase status SKIPPED without providers, IDLE with providers.
     if (isBinarySwitch) {
-      const pendingSave = this.sessionPersistence?.takePendingSavePayload?.() || null;
+      const pendingSave = this._takeSessionHandoff();
       this.sessionPersistence?.detachBinary?.();
       this._restoredSessionMeta = null;
-      if (pendingSave && this.hexdb && typeof this.hexdb.put === 'function') {
+      if (pendingSave) {
         const prevClient = this.hexdb;
-        void this._enqueueHexdbLifecycle(async () => {
-          try {
-            if (this._hexdbOpenedKey === pendingSave.binaryKey) {
-              await prevClient.put(pendingSave.shard, pendingSave.key, pendingSave.bytes);
-            }
-          } catch {
-            // Non-fatal flush failure on binary switch.
-          }
-        });
+        void this._enqueueHexdbLifecycle(() => this._writeDetachedSession(pendingSave, prevClient));
       }
       this.closeActivePopover();
       this.typeTx?.clear?.();
@@ -3133,38 +3197,7 @@ export class V6Workbench {
     this._idleTimer = setTimeout(() => {
       this._idleTimer = null;
       if (this._disposed || gen !== this._autoGen || this._binaryKey !== key) return;
-      void this._enqueueHexdbLifecycle(async () => {
-        if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
-        try {
-          if (!this.hexdb) {
-            this.hexdb = this._hexdbFactory();
-            this._ownsHexdb = true;
-          }
-          const client = this.hexdb;
-          if (!client) return;
-          const needOpen = this._hexdbOpenedKey !== key;
-          if (needOpen) {
-            if (this._hexdbOpenedKey !== null && typeof client.close === 'function') {
-              try { await client.close(); } catch { recordFallback('v6-workbench-bridge:catch_L2831'); }
-              this._hexdbOpenedKey = null;
-            }
-            if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
-            if (typeof client.open === 'function') {
-              await client.open({ binaryKey: key });
-              this._hexdbOpenedKey = key;
-            }
-          }
-          if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
-          if (needOpen && typeof client.get === 'function' && this.sessionPersistence) {
-            await this.sessionPersistence.restoreForBinary(key, {
-              hexdb: client,
-              generationCheck: () => !this._disposed && hexdbGen === this._hexdbOpGen && this._binaryKey === key,
-            });
-          }
-        } catch {
-          // Non-fatal fallback to in-memory analysis.
-        }
-      });
+      void this._enqueueHexdbLifecycle(() => this._activateSession(key, hexdbGen));
       if (hasProviders) {
         void this._runAutoAnalysisPipeline(gen, providers).catch(() => {});
       }
@@ -4180,7 +4213,7 @@ export class V6Workbench {
   }
 
   detach() {
-    const pendingSave = this.sessionPersistence?.takePendingSavePayload?.() || null;
+    const pendingSave = this._takeSessionHandoff();
     this.sessionPersistence?.detachBinary?.();
     this._restoredSessionMeta = null;
     this._hexdbOpGen++;
@@ -4195,23 +4228,22 @@ export class V6Workbench {
     this.slicePanelController?.reset?.();
     this.sliceService?.forgetSemantics?.();
     const client = this.hexdb;
-    if (client) {
+    if (client || pendingSave) {
       void this._enqueueHexdbLifecycle(async () => {
         try {
-          if (pendingSave && this._hexdbOpenedKey === pendingSave.binaryKey && typeof client.put === 'function') {
-            await client.put(pendingSave.shard, pendingSave.key, pendingSave.bytes);
-          }
+          if (pendingSave) await this._writeDetachedSession(pendingSave, client);
         } catch {
           // Ignore flush errors during detach.
         }
         try {
-          if (typeof client.close === 'function') {
+          if (typeof client?.close === 'function') {
             await client.close();
           }
         } catch {
           // Ignore close errors during detach.
         } finally {
           this._hexdbOpenedKey = null;
+          this._hexdbHydratedKey = null;
         }
       });
     } else {
