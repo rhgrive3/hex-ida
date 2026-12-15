@@ -1118,11 +1118,16 @@ static void test_jump_table_and_unresolvable_local_branch() {
     in.words = entries;
     in.read_mem = nullptr;
     in.read_mem_user = nullptr;
-    for (unsigned variant = 0; variant < 5u; ++variant) {
+    for (unsigned variant = 0; variant < 7u; ++variant) {
       // LDRH + LSL #2, LDRSW + ADD, and an invalid LDRB + LSL #1.
       entries[5] = variant == 0u ? 0x7860792bu : variant == 1u ? 0xb8a0792bu : jtbl_rodata[5];
       entries[6] = variant == 0u ? jtbl_rodata[6] : variant == 1u ? 0x8b0b014au : 0x8b0b054au;
-      if (variant >= 3u) {
+      if (variant >= 5u) {
+        // #10016 / 4934370216. LDRB W11,[X0,X9] is [index,table].
+        // [X0,X1] still has no static base.
+        entries[5] = variant == 5u ? 0x3869680bu : 0x3861680bu;
+        entries[6] = jtbl_rodata[6];
+      } else if (variant >= 3u) {
         // #10016 / 4933060009. Neither [X1] nor [page + 8] has an index.
         entries[5] = variant == 3u ? 0x3940002bu : 0x3940212bu;
         entries[6] = jtbl_rodata[6];
@@ -1131,12 +1136,12 @@ static void test_jump_table_and_unresolvable_local_branch() {
       scratch_arena.reset();
       IrV2Result r{};
       const auto status = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &r);
-      if (variant >= 2u) {
+      if (variant >= 2u && variant != 5u) {
         CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
       } else {
         CHECK(status == HEX_OK && r.validate.unresolved_jump_table);
         CHECK(str_contains(r.text, r.text_len, "    __hex_jumpout("));
-        CHECK(str_contains(r.text, r.text_len, " << 2") == (variant == 0u));
+        CHECK(str_contains(r.text, r.text_len, " << 2") == (variant == 0u || variant == 5u));
       }
     }
     ++g_checks;

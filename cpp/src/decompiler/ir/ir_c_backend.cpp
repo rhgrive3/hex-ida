@@ -4730,19 +4730,26 @@ static bool is_relative_table_branch(const IrCBackendInput& input, uint32_t coun
   // effective address to include a dynamic index into a static table.
   const auto* addr = get(offset->src0);
   if (!addr || addr->op != OP_ADD || addr->width != 64u) return false;
-  const auto* table = get(addr->src0);
-  const auto* index = get(addr->src1);
-  // ADRP with a page offset can lower as (page + offset) + index
-  // or (page + index) + offset. Strip exactly one constant addend.
-  if (table && table->op == OP_ADD && table->width == 64u) {
-    const auto* part = get(table->src1);
-    if (!part || !index) return false;
-    if (index->op == OP_CONST) index = part;
-    else if (part->op != OP_CONST) return false;
-    table = get(table->src0);
-  }
-  if (!table || table->op != OP_ADDR_GLOBAL || !index ||
-      index->op == OP_CONST || index->op == OP_ADDR_GLOBAL) return false;
+  // #10016 / 4934370216. Either side of ADD may contain the
+  // static base. A page offset may also be added before the index
+  // or after it. Require one static address and a dynamic operand.
+  const auto indexed = [](const IrInst* table, const IrInst* index) {
+    return table && table->op == OP_ADDR_GLOBAL && index &&
+           index->op != OP_CONST && index->op != OP_ADDR_GLOBAL;
+  };
+  const auto matches = [&](const IrInst* table, const IrInst* index) {
+    if (!table || !index) return false;
+    if (table->op != OP_ADD || table->width != 64u) return indexed(table, index);
+    const auto* left = get(table->src0);
+    const auto* right = get(table->src1);
+    if (!left || !right) return false;
+    if (index->op == OP_CONST) return indexed(left, right) || indexed(right, left);
+    return (left->op == OP_CONST && indexed(right, index)) ||
+           (right->op == OP_CONST && indexed(left, index));
+  };
+  const auto* lhs = get(addr->src0);
+  const auto* rhs = get(addr->src1);
+  if (!matches(lhs, rhs) && !matches(rhs, lhs)) return false;
   const bool sign = (offset->mem_flags & IR_MEM_SIGNED) || offset->is_signed_hint;
   return scaled ? (!sign && offset->width == 32u && (offset->mem_bytes == 1u || offset->mem_bytes == 2u))
                 : (sign && offset->width == 64u && offset->mem_bytes == 4u);
