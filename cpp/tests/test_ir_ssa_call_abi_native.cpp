@@ -7904,6 +7904,42 @@ static void test_stack_bridge_and_direct_call() {
   CHECK(std::strstr(r.text, "sub_100044(a2 + 24);"));
 }
 
+// #10016, corpus 1913. When CBZ skips the first call the second
+// consumes entry X1..X7 and Q0..Q7. Otherwise it consumes the first
+// call's outputs, including its write to SP+8. A new MOV to X1 must
+// be materialized as a separate PHI, never treated as an entry lane.
+static void test_stack_entry_join() {
+  for (const uint32_t middle : {0xd503201fu, 0xd2800061u, enc_mov_x(1u, 2u), 0x1e2703e0u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(1u, 8u), enc_cbz(0u, 3), enc_bl(32), middle,
+        enc_ldr_x_sp(0u, 8u), 0xd2800188u, enc_bl(64), enc_bl(68), enc_ldr_x_sp(0u, 8u),
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (middle == enc_mov_x(1u, 2u) || middle == 0x1e2703e0u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const auto* seed = std::strstr(r.text, "hex_gp[7] = (uint64_t)a8;");
+    CHECK(seed);
+    const auto* first = std::strstr(seed, "sub_100094, hex_entry_x8,");
+    CHECK(first);
+    const auto* next = std::strstr(first, "hex_capture_stack_gp8(");
+    CHECK(next && std::strstr(next, "sub_100124, (void*)12,"));
+    CHECK(std::strstr(next, "sub_100138, (void*)hex_gp[8],"));
+    CHECK(!std::strstr(first, "hex_gp[7] = "));
+    if (middle == 0xd2800061u) {
+      CHECK(std::strstr(r.text, "v1 = a2;") && std::strstr(first, "v1 = 3;"));
+      CHECK(std::strstr(next, ", v1, hex_gp[2],"));
+    } else {
+      CHECK(std::strstr(r.text, "hex_gp[1] = (uint64_t)a2;"));
+      CHECK(std::strstr(next, ", hex_gp[1], hex_gp[2],"));
+    }
+  }
+}
+
 // PR #10016, corpus 1552. The first BL can overwrite SP+8, X1 and
 // Q0. Feed all three to the second BL even when it has the same target.
 static void test_opaque_stack_chain() {
@@ -9231,6 +9267,7 @@ int main() {
   test_x8_bridge_and_direct_call();
   test_stack_bridge_and_direct_call();
   test_opaque_stack_chain();
+  test_stack_entry_join();
   test_indirect_stack_window();
   test_swift_guard_context();
   test_forwarded_guard_window();

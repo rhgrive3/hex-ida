@@ -2707,6 +2707,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const auto lo = site_index(source);
         if (lo == k) return false;
         walk.stamp[source] = stamp;
+        // Keep provisional GP inputs local until all predecessors
+        // agree. The earlier clean walk has released its child stack.
+        walk.stack_child[count] = 0u;
         walk.stack_node[count++] = lo;
         return true;
       };
@@ -2737,6 +2740,16 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           // replaced, Q1 must agree with every forwarded lane.
           peers.ids[value] = snap->vec[site.zero_q0 ? 1u : 0u];
           return all_reaching_leaves(fn, value, scratch.ms, [&](const IrInst& v) {
+            // #10016, test_stack_entry_join (1913). CBZ can skip
+            // the first BL. Seed untouched GP lanes from entry on
+            // that edge. The peer check also requires Q0 (or Q1)
+            // to reach this edge from entry, never from a later BL.
+            if (v.op == OP_PARAM && v.reg_class == (gp ? REG_CLASS_GP : REG_CLASS_VEC) &&
+                v.imm == r) {
+              has_input = true;
+              if (gp) walk.stack_child[i] |= 1u << r;
+              return true;
+            }
             return v.op == OP_CALL_CLOBBER && v.subop == CLOBBER_FULL &&
                    v.reg_class == (gp ? REG_CLASS_GP : REG_CLASS_VEC) && v.imm == r &&
                    enqueue(v.src0);
@@ -2752,6 +2765,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         auto& producer = sites[walk.stack_node[i]];
         const auto* before = snapshot(producer.call_inst_id);
         for (uint32_t r = 0u; r < 8u; ++r) producer.arg_value_ids[r] = before->gp[r];
+        producer.bridge_gp_inputs |= static_cast<uint8_t>(walk.stack_child[i]);
         producer.capture_call_outputs = !producer.indirect_result_unknown;
         if (producer.capture_call_outputs) bind_prepared_x8(fn, producer, *before);
         producer.vector_bank_inout = producer.pass_entry_vectors = true;

@@ -1903,6 +1903,10 @@ struct LoweringCtx {
             if (site->zero_q0) bound->flags |= kCExprFlagZeroQ0;
             if (bridge && call->arg_count < 8u) {
               needs_gp_bank = true;
+              // #10016, test_stack_entry_join. A mixed path can
+              // feed another direct call (2711). Keep its post-call
+              // X8 alongside the GP lanes seeded at entry.
+              if (capture && site->bridge_gp_inputs) forward_captured_x8 = true;
               bridge_gp_inputs |= site->bridge_gp_inputs;
               seed_gp_inputs |= site->bridge_gp_inputs & ~site->restore_entry_gp;
               bound->restore_entry_gp = site->restore_entry_gp;
