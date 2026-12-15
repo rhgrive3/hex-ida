@@ -680,6 +680,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.run_optimize = true;
   ssa_opts.preserve_display_returns = in.output_intent == IrV2OutputIntent::Display &&
       !(in.user_ctx && in.user_ctx->has_ret_type());
+  ssa_opts.check_executable_return_abi = in.output_intent == IrV2OutputIntent::Recompile;
   ssa_opts.explicit_ret_bank = user_explicit_ret_bank(in.user_ctx, in.abi_variant);
   ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;

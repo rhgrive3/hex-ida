@@ -180,6 +180,8 @@ struct SsaBuildOptions {
   };
   ExplicitRetBank explicit_ret_bank = ExplicitRetBank::NONE;
   bool preserve_display_returns = false;
+  // Width restoration must not silently drop an ABI return piece in executable C.
+  bool check_executable_return_abi = false;
   // A dispatcher can select different implementations at a single address.
   // When true, do not transfer inferred return banks across its call sites.
   bool (*is_dynamic_dispatch_target)(void* user, uint64_t target) = nullptr;

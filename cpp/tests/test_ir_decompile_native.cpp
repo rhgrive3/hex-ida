@@ -4022,6 +4022,33 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
   }
 }
 
+static void test_recompile_keeps_roundtrip_hfa_ambiguity() {
+  const uint32_t words[] = {
+      0xB4000140u, 0xA9BE7BFDu, 0xF9000BE1u, 0x94000010u,
+      0xF9400BE9u, 0xFD000120u, 0x1E624000u, 0x1E22C000u,
+      0xA8C27BFDu, 0xD65F03C0u, 0x9E6703E0u, 0xD65F03C0u,
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.callee_name = resolve_tail_target;
+  in.output_intent = IrV2OutputIntent::Display;
+  IrV2Result disp{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &disp) == HEX_OK);
+  CHECK(disp.text && std::strstr(disp.text, "target("));
+  CHECK(std::strstr(disp.text, "(float)"));
+  out.reset();
+  scratch.reset();
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result rec{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &rec) == HEX_ERR_UNSUPPORTED);
+  CHECK(!rec.validate.ok && rec.failed_stage == IRV2_VALIDATE);
+}
+
 int main() {
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();
@@ -4086,6 +4113,7 @@ int main() {
   test_mem_store_fp_width_bridge_single_eval();
   test_trailing_gp_hole_before_fp_arg_does_not_shift_fp_bank();
   test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue();
+  test_recompile_keeps_roundtrip_hfa_ambiguity();
   test_work_budget_stages_and_equivalence();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   return 0;

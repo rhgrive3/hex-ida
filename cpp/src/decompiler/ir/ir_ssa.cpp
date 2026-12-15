@@ -8256,7 +8256,12 @@ HexStatus build_arm64_ssa(
             } else if (vi.op == OP_FP_CVT && vi.imm != vi.width &&
                        vi.src0 < out->num_insts && out->insts[vi.src0].op == OP_CALL_CLOBBER &&
                        out->insts[vi.src0].src0 == cid && out->insts[vi.src0].imm == 0u &&
-                       !call_ret_proto_known[cid] && call_fp_ret_clobbered_x0[cid]) {
+                       !call_ret_proto_known[cid] && call_fp_ret_clobbered_x0[cid] &&
+                       (!eff_opts.check_executable_return_abi ||
+                        (v0_root < out->num_insts && out->insts[v0_root].width == vi.width))) {
+              // #10016: rule out an HFA in Recompile only when the final
+              // return view is still the converted width. An intermediate
+              // D0 -> S0 -> D0 can leave the forwarded D1 piece intact.
               // AAPCS64 §5.9.5: HFA elements must share one fundamental FP type.
               // A width-changing `fcvt s0, d0` / `fcvt d0, s0` on v0 without
               // touching v1..v3 (e.g. `bl strtod; fcvt s0, d0; ret`, corpus idx 826)
