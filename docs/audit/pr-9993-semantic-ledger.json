@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 217,
+    "unresolved": 215,
     "static_intent_retained": 20,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -58,7 +58,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 34,
+    "reviewed_unresolved_round2": 33,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -71,6 +71,7 @@
     "bounded_execution_retained_round18": 1,
     "contract_reconciled_round29": 2,
     "bounded_execution_retained_round28": 1,
+    "bounded_execution_repaired_round55": 1,
     "bounded_execution_repaired_round48": 1,
     "bounded_execution_retained_round46": 1,
     "contract_reconciled_round30": 2,
@@ -91,6 +92,7 @@
     "bounded_execution_repaired_round38": 1,
     "bounded_execution_repaired_round13": 1,
     "bounded_execution_retained_round6": 2,
+    "bounded_execution_retained_round55": 2,
     "bounded_execution_retained_round41": 1,
     "bounded_execution_retained_round43": 1,
     "bounded_execution_retained_round17": 2,
@@ -128,10 +130,10 @@
       "selected": 35,
       "static": 15,
       "fixed": 3,
-      "retained": 22,
+      "retained": 24,
       "provisional": 0,
       "reviewedOpen": 7,
-      "notSelectedOpen": 17
+      "notSelectedOpen": 15
     },
     "6": {
       "total": 42,
@@ -157,10 +159,10 @@
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 21,
+      "fixed": 22,
       "retained": 47,
       "provisional": 0,
-      "reviewedOpen": 16,
+      "reviewedOpen": 15,
       "notSelectedOpen": 68
     },
     "9": {
@@ -4378,7 +4380,7 @@
       "blob": "b0cced70c2852888f4537fc88cc403a44c3bae93",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round55",
       "round2Index": 17,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -4395,7 +4397,17 @@
       },
       "round3Id": "r17",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round55Evidence": {
+        "scope": "B235: keep meaningful text beside type captions in display folding",
+        "baseBlob": "c588bb46c2fe962266529b6e7a331a34a33d2c36",
+        "originalBlob": "4de5352150872cae8f7000083ceff980e30c1985",
+        "mainBlob": "ab1aa694c630ab6fa08f22a062b1b3e4aa954436",
+        "testedBlob": "9db30d593aac0535b325d195b393a6496265204c",
+        "replay": "tests/phase8/provenance/issue-9993-folded-caption-visibility.test.mjs",
+        "replayBlob": "77fcd584ebab0b9857c422c161312e1b891ac5c7",
+        "matrix": "1,728→1,808/1,808 including whitespace controls, 2,592 valid folds unchanged, seven focused tests and nine mutants. Preserve meaningful text and do not infer a type from an unknown identifier alone."
+      }
     },
     {
       "batch": 9,
@@ -7946,7 +7958,17 @@
       "blob": "1113b1b7994ecf246c7b6502449d8af1daab2d2a",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round55",
+      "round55Evidence": {
+        "scope": "C349 synthetic tab notifications and listener cleanup",
+        "baseBlob": "c660610eba25083a7b93bdce89f993bca1fb7efd",
+        "originalBlob": "cdd6d00fdbff0530ad9bbecbad12236a30a304a0",
+        "mainBlob": "b78ca92a518212b85710ffe34650063394e0c700",
+        "testedBlob": "1113b1b7994ecf246c7b6502449d8af1daab2d2a",
+        "replay": "tests/phase9/solver/worker-lifecycle.test.mjs",
+        "replayBlob": "41a8b61e3a9aa63f78a6fd76294b22bf75079e79",
+        "matrix": "132→182/182 original notification expectations; main and current both 182/182. Delivery, progress, replacement and duplicate events through fake UI endpoints. Four combined focused tests and 16/16 local mutants. No real workers, computation, or implementation changes."
+      }
     },
     {
       "batch": 4,
@@ -7991,7 +8013,17 @@
       "blob": "b50854ce9f33ba3db9921ee303b43a18948af848",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round55",
+      "round55Evidence": {
+        "scope": "C350 synthetic tab notifications and listener cleanup",
+        "baseBlob": "95205ef08715edeb446d218f681e516baba20ed1",
+        "originalBlob": "d02aa0feb00529992bca7c49de079df24a16654c",
+        "mainBlob": "1241b73ae3392b5b8ebd6038b3fe9636f3df3973",
+        "testedBlob": "b50854ce9f33ba3db9921ee303b43a18948af848",
+        "replay": "tests/phase9/solver/worker-lifecycle.test.mjs",
+        "replayBlob": "41a8b61e3a9aa63f78a6fd76294b22bf75079e79",
+        "matrix": "132→182/182 original notification expectations; main and current both 182/182. Delivery, progress, replacement and duplicate events through fake UI endpoints. Four combined focused tests and 16/16 local mutants. No real workers, computation, or implementation changes."
+      }
     },
     {
       "batch": 4,
@@ -11389,5 +11421,14 @@
     "remaining": 251,
     "provisional": 0,
     "execution": "B247 origin labels across ordinary display formatting stages; C371 accurately show grouped selection when more rows render. Unrelated existing display differences are not counted."
+  },
+  "round55": {
+    "head": "71136a0d4ff68f71bdee239cb413adc6b77beecb",
+    "previousLedger": "1f080f6ea9bd7c7120480ce2e4b017324f9dfb24",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 248,
+    "provisional": 0,
+    "execution": "B235 retains text with non-ASCII spacing; C349 and C350 verify tab notification and listener cleanup using synthetic UI events."
   }
 }

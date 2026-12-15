@@ -109,7 +109,7 @@ function hasIndirectCallInArcArg(t) {
   for (let i = 0; i < t.length; i++) {
     if (t[i] !== '(') continue;
     let p = i;
-    while (p > 0 && (t[p - 1] === ' ' || t[p - 1] === '\t')) p--;
+    while (p > 0 && /\s/.test(t[p - 1])) p--;
     if (p === 0) continue;
     const prev = t[p - 1];
     if (prev === ']') return true;
