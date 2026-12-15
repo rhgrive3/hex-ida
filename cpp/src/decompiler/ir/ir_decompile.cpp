@@ -92,6 +92,12 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
     if (ci.dead || ci.block >= fn.num_blocks || !fn.cfg.reachable_mask[ci.block]) continue;
     if (site.abi.uses_x8_sret) mark_live(site.sret_value_id);
     else if (recompile && site.capture_call_outputs) mark_live(site.sret_value_id, true);
+    // #10016, test_single_gp_window. In 963 the receiver load
+    // has no ordinary users. Only an actual stack bridge consumes it.
+    if (recompile && site.outgoing_frame_bytes && site.capture_call_outputs &&
+        (ci.call_arg_flags & IR_CALL_SAVED_RECEIVER) && fn.call_snaps &&
+        fn.num_call_snaps == 1u && fn.call_snaps[0].call_inst == site.call_inst_id)
+      mark_live(fn.call_snaps[0].gp[20], true);
     const uint32_t max_args = (site.arg_count < hex::abi::kMaxClassifierArgs)
                                   ? site.arg_count
                                   : hex::abi::kMaxClassifierArgs;

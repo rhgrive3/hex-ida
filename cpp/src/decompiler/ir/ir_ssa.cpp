@@ -1717,6 +1717,32 @@ static HexStatus mark_proven_callee_saved_spills(
     }
     if (num_cands == 0u) continue;
 
+    // #10016, test_single_gp_window (767, 963). STR X20,[SP,#-32]!
+    // and LDR X20,[SP],#32 enclose one BL/BLR. Record the exact
+    // writeback pair before DCE drops the reload. An LDP would also
+    // read the unsaved second word. Do not elide the store or assume
+    // the callee cannot observe it, even when X20 has other uses.
+    if (!is_vec && sp.reg_idx == 20u && nb == 1u && exit_is_ret[0] && fn.terms[0].op == TERM_RET &&
+        num_cands == 1u && fn.call_snaps && fn.num_call_snaps == 1u) {
+      const uint32_t sid = cand_ids[0];
+      const uint32_t lid = follow_copies(exit_callee_vals[s_idx]);
+      const uint32_t call = fn.call_snaps[0].call_inst;
+      const DecInsn *save = nullptr, *restore = nullptr;
+      const uint32_t self = follow_copies(fn.call_snaps[0].gp[20]);
+      if (sid < self && self < call && call < lid && lid < ni && cand_lo[sid] == -32 &&
+          fn.insts[self].op == OP_MEM_LOAD && fn.insts[self].reg_class == REG_CLASS_GP &&
+          fn.insts[self].mem_bytes == 8u && !(fn.insts[self].mem_flags & IR_MEM_VOLATILE) &&
+          follow_copies(fn.insts[self].src0) == cs_id &&
+          fn.insts[lid].op == OP_MEM_LOAD && sp_table.has_offset(fn.insts[lid].src0) &&
+          sp_table.offset_of(fn.insts[lid].src0) == cand_lo[sid] &&
+          inst_dec_insn(fn, fn.insts[sid], &save) && inst_dec_insn(fn, fn.insts[lid], &restore) &&
+          save->kind == DEC_MEM_STORE && save->addr_mode == ADDR_PRE_INDEX && save->imm_s == -32 &&
+          restore->kind == DEC_MEM_LOAD && restore->addr_mode == ADDR_POST_INDEX && restore->imm_s == 32 &&
+          save->rn == 31u && restore->rn == 31u && save->rd == sp.reg_idx && restore->rd == sp.reg_idx &&
+          save->aux == 8u && restore->aux == 8u && !((save->flags | restore->flags) & DEC_FLAG_FP_SIMD))
+        fn.insts[call].call_arg_flags |= IR_CALL_SAVED_RECEIVER;
+    }
+
     // 2. Forward BFS from cs_id through OP_COPY / OP_PHI (/ CLOBBER_KEEP_LO64 for VEC).
     bool bad_use = (has_external_use[cs_id] != 0u);
     const uint32_t st_fwd = ms.next_stamp();

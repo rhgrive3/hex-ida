@@ -218,7 +218,7 @@ struct CExpr {
   uint64_t int_val = 0ULL;    // CEXPR_CONST_INT (bit pattern), CEXPR_CONST_FLOAT (IEEE-754 bits)
   hex::StringView text{};     // CEXPR_VAR, CEXPR_CONST_STR, CEXPR_FIELD (field name), CEXPR_CALL (direct name)
   CExpr* lhs = nullptr;       // unary/cast/deref/addr_of operand; binary/compare/assign lhs; index/field base; call callee; ternary cond
-  CExpr* rhs = nullptr;       // binary/compare/assign rhs; index subscript; ternary then_expr
+  CExpr* rhs = nullptr;       // binary/compare/assign rhs; index subscript; ternary then_expr; stack call X20
   CExpr* third = nullptr;     // ternary else_expr
   CExpr** args = nullptr;     // CEXPR_CALL arguments
   uint32_t arg_count = 0u;

@@ -2440,7 +2440,13 @@ class CPrinter {
         emit_u64_dec(cur_func_->arm64_stack_padding);
       }
     }
-    emit_c(stack ? "}, hex_entry_x20)" : "})");
+    if (stack && e->rhs) {
+      // #10016, test_single_gp_window. Keep the saved value at SP+0
+      // distinct from the loaded receiver in X20 at the call.
+      emit_c("}, (uint64_t)(");
+      emit_child_expr(e->rhs, false, depth);
+      emit_c("))");
+    } else emit_c(stack ? "}, hex_entry_x20)" : "})");
     if (e->restore_entry_gp) emit_ch(')');
   }
 

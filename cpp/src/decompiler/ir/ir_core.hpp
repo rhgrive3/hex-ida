@@ -330,6 +330,7 @@ enum IrCallArgFlags : uint16_t {
   IR_CALL_CLOBBER_RET_VAL = 1u << 1u,
   IR_CALL_BEFORE_DYNAMIC_ESCAPE = 1u << 4u,
   IR_CALL_ARG_MISSING_WIDE = 1u << 6u,
+  IR_CALL_SAVED_RECEIVER = 1u << 7u,  // Matched X20 writeback pair, pass the loaded receiver separately.
 };
 
 // Store-specific extended flags share IrInst::call_arg_flags storage.

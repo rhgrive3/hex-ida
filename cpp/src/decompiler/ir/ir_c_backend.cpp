@@ -631,6 +631,7 @@ struct LoweringCtx {
   uint32_t entry_sp_id = kNoVal;
   uint64_t frame_size = 0u;
   uint32_t private_stack_bytes = 0u;
+  uint32_t stack_receiver = kNoVal;
   // Callee-saved registers whose entry value is read as data (not only
   // spilled). Indexed by SSA slot; they become `in_x<N>` inputs.
   uint8_t* callee_in_used = nullptr;
@@ -1841,7 +1842,16 @@ struct LoweringCtx {
         if (bound) {
           bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n, false, bind_x8, bridge);
           if (bound->call_sig) {
-            if (transfer_stack) bound->outgoing_stack_bytes = private_stack_bytes;
+            if (transfer_stack) {
+              bound->outgoing_stack_bytes = private_stack_bytes;
+              if (stack_receiver != kNoVal) {
+                bound->rhs = build_val_expr(stack_receiver, depth + 1u);
+                if (!bound->rhs || bound->rhs->kind != CEXPR_VAR) return nullptr;
+                const auto& ty = bound->rhs->type;
+                if (!ty.ptr_depth && ty.kind != CTYPE_PTR &&
+                    (ty.width_bits != 64u || (ty.kind != CTYPE_INT && ty.kind != CTYPE_UINT))) return nullptr;
+              }
+            }
             // #10016, test_mixed_x8_stack_target. An earlier BL may
             // forward X8 even if only its consumer transfers the stack.
             if (capture && site->forwards_entry_x8) bound->flags |= kCExprFlagEntryX8;
@@ -5118,6 +5128,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
   }
 
+  uint32_t saved_receiver = kNoVal;
   auto bump_use = [&](uint32_t raw_id) {
     const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
     if (id != kNoVal && id < inst_count) {
@@ -5151,6 +5162,19 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     if (call_site && call_site->capture_call_outputs && !config.display_abi_gaps &&
         call_site->sret_value_id < inst_count) bump_use(call_site->sret_value_id);
+    // #10016, test_single_gp_window. In 767 the receiver also supplies
+    // the BLR target. Materialize the actual loaded pointer exactly once.
+    if (call_site && call_site->capture_call_outputs && call_site->outgoing_frame_bytes &&
+        !config.display_abi_gaps && (ins.call_arg_flags & IR_CALL_SAVED_RECEIVER) &&
+        input.call_snaps && input.call_snap_count == 1u && input.call_snaps[0].call_inst == i) {
+      const uint32_t id = input.call_snaps[0].gp[20];
+      if (id < i && !input.insts[id].dead && input.insts[id].op == OP_MEM_LOAD &&
+          input.insts[id].reg_class == REG_CLASS_GP && input.insts[id].mem_bytes == 8u) {
+        bump_use(id);
+        materialized[id] = 1u;
+        saved_receiver = id;
+      }
+    }
     if (call_site && call_site->has_proto) {
       if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) bump_use(ins.src0);
       uint32_t bound_pieces = 0u;
@@ -6240,9 +6264,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           // STP X20,X19 at SP+16 can coexist with two stacked words at
           // SP+0 and SP+8 (corpus 1071). Capture each register at entry,
           // then transfer the entire private area, including both regions.
-          // The saved words must form complete pairs immediately below
-          // the frame record. STR X19 at SP+8 beside an ordinary argument
-          // at SP+0 (cubic_p1_spill_preserved) is not a complete pair.
+          // Require complete pairs below the frame record unless a
+          // single save and its matching reload are proven by SSA.
+          // STR X19 at SP+8 beside an ordinary argument at SP+0
+          // (cubic_p1_spill_preserved) is not a complete pair.
           if (stack_arg_candidates && !sp_exposed && !bounded_frame_access &&
               private_stack_bytes == frame_size - 16u) {
             uint32_t slots = 0u, regs = 0u;
@@ -6283,8 +6308,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               regs |= 1u << (input.insts[id].slot - kSlotX0);
             }
             const uint32_t count = __builtin_popcount(slots);
-            if (count && !(count % 2u) && slots == (1u << count) - 1u &&
-                other_end <= -16 - static_cast<int64_t>(8u * count))
+            // #10016, test_single_gp_window. SP+0 holds the original
+            // register. Copy all 16 bytes only when no other word is
+            // observed and no other store overlaps this private area.
+            if (saved_receiver != kNoVal && regs == (1u << 20u) && slots == 2u &&
+                frame_size == 32u && other_end == -32 && end_off == -24)
+              mirrored_gp = regs;
+            else if (count && !(count % 2u) && slots == (1u << count) - 1u &&
+                     other_end <= -16 - static_cast<int64_t>(8u * count))
               mirrored_gp = regs;
           }
         }
@@ -7824,6 +7855,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.entry_sp_id = entry_sp_id;
   lctx.frame_size = frame_size;
   lctx.private_stack_bytes = private_stack_bytes;
+  lctx.stack_receiver = saved_receiver;
   uint8_t* callee_in_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
   CType* callee_in_types = hex::arena_alloc_zeroed<CType>(scratch_arena, kSlotV0 + 32u);
   uint8_t* callee_saved_local_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);

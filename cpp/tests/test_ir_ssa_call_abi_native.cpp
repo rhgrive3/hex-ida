@@ -7601,6 +7601,44 @@ static void test_private_gp_save_area() {
   }
 }
 
+// #10016, corpus 767 and 963. STR X20,[SP,#-32]! saves one
+// full argument word and leaves the second word as padding. Keep the
+// actual entry register even if it is later used to load the BLR target.
+static void test_single_gp_window() {
+  for (unsigned mode = 0; mode < 10u; ++mode) {
+    uint32_t words[] = {
+        0xf81e0ff4u, enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        0xf9400294u, 0xd503201fu, 0xd503201fu, enc_bl(32),
+        enc_ldp_x_off(29u, 30u, 31u, 16u), 0xf84207f4u, enc_ret()};
+    if (mode == 1u) {
+      words[4] = 0xf9400288u;  // LDR X8,[X20]
+      words[5] = 0xf9403908u;  // LDR X8,[X8,#112]
+      words[6] = enc_blr(8u);
+    }
+    if (mode == 2u) words[3] = 0xb9400294u;            // LDR W20 is not a pointer load
+    if (mode == 3u) words[8] = 0xa8c24ff4u;            // LDP X20,X19 reads padding
+    if (mode == 4u) words[8] = 0xf84207f3u;            // restored into X19
+    if (mode == 5u) words[4] = enc_str_x_sp(0u, 8u);  // padding is an argument
+    if (mode == 6u) words[4] = enc_add_x_sp(0u, 0u);  // exposed slot
+    if (mode == 7u) words[4] = enc_str_x_sp(0u, 0u);  // overlapping store
+    if (mode == 8u) words[4] = enc_bl(48);             // a second call
+    if (mode == 9u) words[4] = enc_mov_x(20u, 2u);   // changed receiver
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 2u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "str x20, [sp, #16]"));
+    CHECK(std::strstr(r.text, "*(uint64_t*)stack_frame = (uint64_t)in_x20;"));
+    const auto* load = std::strstr(r.text, "*in_x20;");
+    CHECK(load && !std::strstr(load + 1, "*in_x20;"));
+    CHECK(std::strstr(load, "stack_frame, 16}, (uint64_t)(v4))"));
+    CHECK(!std::strstr(r.text, "unresolved stack arguments"));
+  }
+}
+
 // #10016, corpus 1071, 3444 and 3849. The entry X20/X19 pair
 // belongs just below the frame record. Both calls can also observe
 // the separate words at SP+0 and SP+8, including writes by the first BL.
@@ -8657,6 +8695,7 @@ int main() {
   test_x8_restored_argument_and_symbol();
   test_private_gp_save_area();
   test_gp_save_suffix();
+  test_single_gp_window();
   test_sparse_stack_window();
   test_stack_entry_context();
   test_reused_stack_arguments();
