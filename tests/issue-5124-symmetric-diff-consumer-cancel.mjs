@@ -3,6 +3,7 @@
 // only settle that caller's own wait; the shared producer follows its own
 // lifecycle policy (cancel once no consumer is waiting).
 import assert from 'node:assert/strict';
+import { createSymmetricCodeFunctionSet } from '../js/diff/symmetric-function-set.js';
 import { ProductWorkspace } from '../js/workspace.js';
 import { installSymmetricWorkspaceDiff } from '../js/diff/symmetric-workspace-runtime.js';
 
@@ -242,6 +243,125 @@ for (const honourAbort of [true, false]) {
   await drain();
   assert.equal(calls.ensure, 0, 'an already-aborted consumer must not start the shared producer');
   assert.equal(workspace.busy, null, 'an already-aborted consumer must not leave a busy producer behind');
+}
+
+// #9993 B273: a different view option must supersede the older producer,
+// including when both requests have the same tab and revision. No data, timer
+// races or worker threads: only release empty replies in the chosen order.
+{
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+  const pending = [];
+  class EmptyViewReply {
+    postMessage({ id, before, after }) {
+      assert.equal(before.length, 0);
+      assert.equal(after.length, 0);
+      this.id = id;
+      this.stops = 0;
+      pending.push(this);
+    }
+    terminate() { this.stops++; }
+    reply(ok, title) {
+      this.onmessage({ data: { id: this.id, ok, result: { complete: true, changes: [], title }, error: { message: title } } });
+    }
+  }
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const app = {
+    backend: { readAt() { assert.fail('empty view must not read any data'); } },
+    symbols: { funcs: [], functionStartsComplete: true },
+    programRegions: () => [],
+  };
+  const functions = await createSymmetricCodeFunctionSet({ ...app, regions: [] });
+  const fixture = () => {
+    const w = app.workspace = new ProductWorkspace(app, { storage: null });
+    const bind = (name) => {
+      w.identity = { hash: 'current', metadata: { name } };
+      w.baseline = { hash: 'same', functions, info: { name } };
+    };
+    bind('A');
+    w.diffState = { title: 'previous' };
+    installSymmetricWorkspaceDiff(app);
+    const start = async (options) => {
+      const count = pending.length;
+      const done = w.diff(options).then((x) => x, (error) => error);
+      const task = w.busy;
+      await flush();
+      assert.equal(pending.length, count + 1);
+      return { worker: pending[count], done, task };
+    };
+    return { w, bind, start };
+  };
+  Object.defineProperty(globalThis, 'Worker', { value: EmptyViewReply, configurable: true });
+  try {
+    for (const change of ['threshold', 'budget', 'baseline', 'revision', 'invalidate', 'dispose']) {
+      for (const oldFirst of [false, true]) for (const oldOk of [false, true]) for (const newOk of [false, true]) {
+        const { w, bind, start } = fixture();
+        const old = await start();
+        const options = {};
+        const switched = change === 'invalidate' || change === 'dispose';
+        if (change === 'threshold') options.threshold = 0.91;
+        if (change === 'budget') options.matchBudget = { maxCandidateEdges: 13 };
+        if (change === 'baseline') bind('B');
+        if (change === 'revision') w.bindingRevision++;
+        if (switched) { w[change](); bind('B'); }
+        const fresh = await start(options);
+        assert.equal(old.worker.stops, 1, change);
+        assert.ok(isAbort(await old.done), change);
+        const prior = switched ? null : 'previous';
+        assert.equal(w.diffState?.title ?? null, prior);
+        if (oldFirst) {
+          old.worker.reply(oldOk, 'old');
+          await flush();
+          assert.equal(w.diffState?.title ?? null, prior);
+          assert.equal(w.busy, fresh.task, 'the old reply cannot clear the new loading state');
+        }
+        fresh.worker.reply(newOk, 'fresh');
+        const result = await fresh.done;
+        if (newOk) {
+          assert.equal(result, w.diffState);
+          assert.equal(result.provenance.currentName, switched || change === 'baseline' ? 'B' : 'A');
+        } else {
+          assert.equal(result.message, 'fresh');
+        }
+        if (!oldFirst) { old.worker.reply(oldOk, 'old'); await flush(); }
+        assert.equal(w.diffState?.title ?? null, newOk ? 'fresh' : prior);
+        assert.equal(w.busy, null);
+        assert.equal(fresh.worker.stops, 1);
+        assert.equal(old.worker.stops, 1);
+      }
+    }
+    // A completed producer can lose ownership without its signal being cancelled.
+    {
+      const { w, start } = fixture();
+      const old = await start();
+      const owner = w.busy = Promise.resolve();
+      old.worker.reply(true, 'old');
+      assert.equal((await old.done).title, 'old');
+      assert.equal(w.diffState.title, 'previous');
+      assert.equal(w.busy, owner);
+    }
+    // Supersede during the final label read, after the earlier cancellation check.
+    {
+      const { w, start } = fixture();
+      const old = await start();
+      let following;
+      Object.defineProperty(w.baseline.info, 'name', { configurable: true, get() {
+        delete w.baseline.info.name;
+        following = start({ threshold: 0.91 });
+        return 'A';
+      } });
+      old.worker.reply(true, 'old');
+      assert.ok(isAbort(await old.done));
+      const fresh = await following;
+      assert.equal(w.diffState.title, 'previous');
+      assert.equal(w.busy, fresh.task);
+      fresh.worker.reply(true, 'fresh');
+      assert.equal(await fresh.done, w.diffState);
+      assert.equal(w.busy, null);
+    }
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'Worker', previous);
+    else delete globalThis.Worker;
+  }
 }
 
 console.log('issue #5124 symmetric workspace diff consumer cancellation isolation: PASS');

@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 224,
+    "unresolved": 222,
     "static_intent_retained": 20,
     "bounded_execution_retained_round49": 1,
     "bounded_execution_retained_round48": 1,
@@ -25,6 +25,7 @@
     "contract_reconciled_round48": 1,
     "contract_reconciled_round49": 1,
     "contract_reconciled_round50": 2,
+    "contract_reconciled_round51": 2,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
     "bounded_execution_retained_round34": 23,
@@ -55,7 +56,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 37,
+    "reviewed_unresolved_round2": 36,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -76,6 +77,7 @@
     "bounded_execution_repaired_round47": 1,
     "contract_reconciled_round12": 2,
     "bounded_execution_retained_round44": 2,
+    "bounded_execution_retained_round51": 1,
     "bounded_execution_retained_round5": 4,
     "bounded_execution_retained_round36": 1,
     "bounded_execution_retained_round37": 3,
@@ -111,19 +113,19 @@
       "selected": 48,
       "static": 25,
       "fixed": 11,
-      "retained": 55,
+      "retained": 56,
       "provisional": 0,
       "reviewedOpen": 7,
-      "notSelectedOpen": 41
+      "notSelectedOpen": 40
     },
     "5": {
       "total": 64,
       "selected": 35,
       "static": 15,
       "fixed": 3,
-      "retained": 20,
+      "retained": 21,
       "provisional": 0,
-      "reviewedOpen": 9,
+      "reviewedOpen": 8,
       "notSelectedOpen": 17
     },
     "6": {
@@ -131,10 +133,10 @@
       "selected": 9,
       "static": 4,
       "fixed": 5,
-      "retained": 16,
+      "retained": 17,
       "provisional": 0,
       "reviewedOpen": 1,
-      "notSelectedOpen": 16
+      "notSelectedOpen": 15
     },
     "7": {
       "total": 86,
@@ -962,7 +964,17 @@
       "blob": "12fcaca9913be0ffc5eebaee1ced425719b1ff79",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round51",
+      "round51Evidence": {
+        "scope": "A82 conventional names and type-label tables",
+        "baseBlob": "65a7c760ac4ff63222c37813e9220b1452ab56b5",
+        "originalBlob": "858b0de71c692faee27d5b17e94a3c5d26d5a0b9",
+        "mainBlob": "12fcaca9913be0ffc5eebaee1ced425719b1ff79",
+        "testedBlob": "12fcaca9913be0ffc5eebaee1ced425719b1ff79",
+        "replay": "docs/audit/repro-pr-9993-a82-a83.mjs",
+        "replayBlob": "341737229d07e99d66347e52b98b5aea428358be",
+        "matrix": "75 original table edits are exact; three preserve one argument and add an explicit type refinement introduced later. Current JS and C++ agree on 568 labels; 30,672 spellings and 30,672 distinct-name controls. No symbol execution."
+      }
     },
     {
       "batch": 6,
@@ -970,7 +982,17 @@
       "blob": "12fcaca9913be0ffc5eebaee1ced425719b1ff79",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round51",
+      "round51Evidence": {
+        "scope": "A83 conventional names and type-label tables",
+        "baseBlob": "65a7c760ac4ff63222c37813e9220b1452ab56b5",
+        "originalBlob": "9479f47a70415c3c1ac86880b7e6c27551fbf30d",
+        "mainBlob": "12fcaca9913be0ffc5eebaee1ced425719b1ff79",
+        "testedBlob": "12fcaca9913be0ffc5eebaee1ced425719b1ff79",
+        "replay": "docs/audit/repro-pr-9993-a82-a83.mjs",
+        "replayBlob": "341737229d07e99d66347e52b98b5aea428358be",
+        "matrix": "All 50 added or updated entries exact; 15,904 original naming checks preserved. Current JS and C++ agree on 568 labels; 30,672 spellings and 30,672 distinct-name controls. No symbol execution."
+      }
     },
     {
       "batch": 4,
@@ -5680,7 +5702,7 @@
       "blob": "02a0e81b056d053133162c351e22e862d8015fe4",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round51",
       "round2Index": 45,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -5697,7 +5719,17 @@
       },
       "round3Id": "r45",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round51Evidence": {
+        "scope": "B273 latest-only asynchronous display and consumer ownership",
+        "baseBlob": "0d36b7b18ec42ed31e7998b13c14a89f712b6f11",
+        "originalBlob": "95b8ac5f34e3eeaed748a08f09c9a8388ae9f7b8",
+        "mainBlob": "95b8ac5f34e3eeaed748a08f09c9a8388ae9f7b8",
+        "testedBlob": "02a0e81b056d053133162c351e22e862d8015fe4",
+        "replay": "tests/issue-5124-symmetric-diff-consumer-cancel.mjs",
+        "replayBlob": "e9459167771d37622fc8135a73548023241b71dd",
+        "matrix": "All 38 original requirements retained. All 16 extra invalidation/disposal controls pass with immediate resource release, 54/54. Five local test mutants detected."
+      }
     },
     {
       "batch": 8,
@@ -11246,5 +11278,14 @@
     "remaining": 261,
     "provisional": 0,
     "execution": "A80 and A81 ordinary declared names, field widths, qualification and type selection; retain existing display distinctions. Partial rows stay unresolved."
+  },
+  "round51": {
+    "head": "2bf55e77c0bd558a0d192c176110868093123da0",
+    "previousLedger": "e8a796175c07703e07dc0d28e97ca3236b92efe9",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 258,
+    "provisional": 0,
+    "execution": "A82/A83 conventional name metadata with cross-implementation confirmation; B273 newest-only comparison view and consumer ownership. Partial rows remain open."
   }
 }
