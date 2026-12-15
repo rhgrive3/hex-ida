@@ -2092,6 +2092,13 @@ export class App {
     });
 
     wrap.append(icon, main, cancelBtn);
+    // REG-UI-AUTO-HUD-DISMISS: on a 390px phone the finished card
+    // ("Auto-analysis done · Names 13 / 13") sat over the code listing for 5 s
+    // with no way to dismiss it. A finished card now hides on tap.
+    wrap.addEventListener?.('click', (event) => {
+      if (event?.target === cancelBtn) return;
+      this._dismissFinishedAutoHud();
+    });
     if (body) {
       body.appendChild(wrap);
     } else if (this.dom.stRight && this.dom.stRight.parentElement === footer && typeof footer.insertBefore === 'function') {
@@ -2160,6 +2167,7 @@ export class App {
     const finishedKey = (model.done || model.cancelled)
       ? `${state?.binaryKey ?? ''}:${state?.generation ?? ''}:${model.done ? 'done' : 'cancelled'}`
       : null;
+    this._autoHudFinishedKey = finishedKey;
     if (!finishedKey) {
       clearTimeout(this._autoHudHideTimer);
       this._autoHudHideTimer = null;
@@ -2225,6 +2233,10 @@ export class App {
       return model;
     }
     wrap.hidden = false;
+    if (typeof wrap.setAttribute === 'function') {
+      if (finishedKey) wrap.setAttribute('title', pick('タップで閉じる', 'Tap to dismiss'));
+      else wrap.removeAttribute?.('title');
+    }
     if (wrap.dataset) {
       wrap.dataset.state = model.running ? 'running' : (model.done ? 'done' : (model.cancelled ? 'cancelled' : 'idle'));
       wrap.dataset.stage = model.activeStage || '';
@@ -2250,10 +2262,21 @@ export class App {
         this._autoHudHideTimer = null;
         this._autoHudHiddenKey = finishedKey;
         if (this.dom?.stAuto) this.dom.stAuto.hidden = true;
-      }, model.done ? 5000 : 3500);
+      }, model.done ? 2500 : 3500);
       this._autoHudHideTimer?.unref?.();
     }
     return model;
+  }
+
+  /** Hide a finished (done / stopped) auto-analysis card for good. */
+  _dismissFinishedAutoHud() {
+    const key = this._autoHudFinishedKey;
+    if (!key || !this.dom?.stAuto) return false;
+    clearTimeout(this._autoHudHideTimer);
+    this._autoHudHideTimer = null;
+    this._autoHudHiddenKey = key;
+    this.dom.stAuto.hidden = true;
+    return true;
   }
 
   cancelBackgroundAutoAnalysis() {

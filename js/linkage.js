@@ -131,6 +131,27 @@ export function exportList(symbols, limit = 4000) {
 
 /* ── グローバル変数 ─────────────────────────────────────── */
 
+// REG-ELF-DATA-GLOBALS: the global-variable scan used to accept only Mach-O
+// section names (__data, __bss, ...). An ARM64 ELF with
+// `int g_counter;` (STT_OBJECT g_counter @0x220438 in .bss) therefore had an
+// empty Explorer > Data list, and the omnibox could not find g_counter. ELF
+// and PE data sections are matched by their own names here. Mergeable string
+// sections (.rodata.str*) and TLS sections (.tdata/.tbss, addressed through the
+// thread pointer, not by VA) stay excluded, like Mach-O __cstring / __thread_*.
+// Unnamed "hot" addresses are not taken from ELF .rodata* / PE .rdata: a
+// linked ELF merges string literals into .rodata, so a string used twice would
+// be listed as an off_ global. Named objects there (const tables) still are.
+// Regression: tests/reg-elf-data-globals.test.mjs.
+const ELF_PE_READONLY_DATA_SECTION_RE = /^(?:\.rodata(?:\..+)?|\.rdata)$/;
+const MACHO_GLOBAL_DATA_SECTION_RE = /__data|__bss|__common|__const|__cfstring|__objc_(ivar|const|data)/;
+const ELF_PE_GLOBAL_DATA_SECTION_RE = /^(?:\.data(?:\..+|\.rel\.ro(?:\..+)?)?|\.bss(?:\..+)?|\.sdata(?:\..+)?|\.sbss(?:\..+)?|\.rodata(?!\.str)(?:\..+)?|\.rdata|COMMON)$/;
+
+/** Whether a region's section can hold global variables. */
+export function isGlobalDataSection(section) {
+  const name = String(section || '');
+  return MACHO_GLOBAL_DATA_SECTION_RE.test(name) || ELF_PE_GLOBAL_DATA_SECTION_RE.test(name);
+}
+
 /**
  * グローバル変数（どこからでも触れる置き場）を探す。
  *
@@ -157,8 +178,7 @@ export function findGlobals(symbols, program, regions, opts) {
     ? (relationComplete ? null : program?.queryIncompleteReason || graph?.reasons?.[0] || 'program-relations-partial')
     : (program ? 'unsupported-program-analysis' : 'program-relations-unavailable');
   const dataRegions = (regions || []).filter((r) =>
-    !r.exec && (r.declaredSize ?? r.size ?? 0n) > 0n &&
-    /__data|__bss|__common|__const|__cfstring|__objc_(ivar|const|data)/.test(r.section || ''));
+    !r.exec && (r.declaredSize ?? r.size ?? 0n) > 0n && isGlobalDataSection(r.section));
 
   const out = [];
   const seen = new Set();
@@ -166,7 +186,15 @@ export function findGlobals(symbols, program, regions, opts) {
   /* 1. 名前が付いているもの */
   if (symbols) {
     for (const r of dataRegions) {
-      for (const s of symbols.symbolList({ region: r, kind: 0, max: 2000 })) {
+      // REG-ELF-DATA-GLOBALS: zero-fill sections (.bss, __bss) have
+      // size 0 (no file bytes) and declaredSize N; symbolList() bounds the
+      // scan by `size`, so g_counter @0x220438 in a 4-byte .bss was never
+      // listed by name. Scan the declared VA span instead.
+      const span = { vmAddr: r.vmAddr, size: r.declaredSize ?? r.size ?? 0n };
+      for (const s of symbols.symbolList({ region: span, kind: 0, max: 2000 })) {
+        // ELF ARM/AArch64 mapping symbols ($d, $x, $d.4, ...) mark code/data
+        // boundaries; they are not variables.
+        if (typeof s.name === 'string' && /^\$[adtx](?:\.|$)/.test(s.name)) continue;
         if (seen.has(s.addr.toString())) continue;
         seen.add(s.addr.toString());
         const refSites = relationSupported ? program.refSitesTo(s.addr, 8n, 200) : null;
@@ -186,7 +214,8 @@ export function findGlobals(symbols, program, regions, opts) {
 
   /* 2. よく参照されている名前なしの置き場 */
   if (relationSupported && out.length < limit) {
-    const hot = hotDataAddresses(program, dataRegions, limit - out.length, minRefs);
+    const hotRegions = dataRegions.filter((r) => !ELF_PE_READONLY_DATA_SECTION_RE.test(String(r.section || '')));
+    const hot = hotDataAddresses(program, hotRegions, limit - out.length, minRefs);
     for (const h of hot) {
       if (seen.has(h.addr.toString())) continue;
       seen.add(h.addr.toString());

@@ -1,6 +1,6 @@
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
-import { createProductSurfaceQueries } from '../analysis/query/product-surface.js';
+import { createProductSurfaceQueries, isUnmappedFileRegion } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner } from './registry.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
 import { addrHex } from '../format.js';
@@ -633,8 +633,18 @@ function runAutomaticAnalysis(app, router) {
   });
 }
 
+export function unmappedStringFileOffset(item) {
+  try {
+    const region = item?.region;
+    if (region?.fileOffset == null || item?.addr == null) return null;
+    const delta = BigInt(item.addr) - BigInt(region.vmAddr ?? 0);
+    if (delta < 0n) return null;
+    return BigInt(region.fileOffset) + delta;
+  } catch { return null; }
+}
+
 function renderCanonicalStrings(app, router, route, meta, queries) {
-  const s = screen(text('索引', 'Explorer'), { id:'explorer', subtitle:text('ファイルの中の文字列を探します。大きいファイルは少しずつ読み込みます。', 'Searches the canonical string artifact incrementally by region.') });
+  const s = screen(text('索引', 'Explorer'), { id:'explorer', subtitle:text('ファイルの中の文字列を探します。大きいファイルは少しずつ読み込みます。', 'Finds text in the file. Large files are read a piece at a time.') });
   const controls = h('div', 'ui-explorer-controls');
   const scopes = tabs(EXPLORER_SCOPES, 'strings', (id) => router.navigate(`/explorer/${id}` + (search.value.trim() ? '?q=' + encodeURIComponent(search.value.trim()) : '')), { panelId:'ui-explorer-panel', label:text('索引の種類', 'Explorer categories') });
   scopes.classList.add('ui-scope-tabs');
@@ -713,6 +723,19 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         return;
       }
       const renderRow = (item) => {
+        // REG-UI-UNMAPPED-STRINGS: strings from a section that is never loaded
+        // (.shstrtab, .strtab) have no memory address; show the file offset
+        // and offer no address actions instead of "0x00000001".
+        if (isUnmappedFileRegion(item.region)) {
+          const off = unmappedStringFileOffset(item);
+          return listRow({
+            title:item.text,
+            subtitle:off != null
+              ? text(`ファイル内 0x${off.toString(16).toUpperCase()}（メモリには読み込まれません）`, `File offset 0x${off.toString(16).toUpperCase()} (not loaded into memory)`)
+              : text('メモリには読み込まれません', 'Not loaded into memory'),
+            meta:item.region?.section || item.region?.name || '',
+          });
+        }
         const bigAddr = safeNonNegativeBigInt(item.addr);
         let rowAction = null;
         if (bigAddr != null) {
@@ -747,7 +770,8 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
         nodes.push(buildPartialNotice());
       } else if (total > 0) {
         const doneText = epochNote + text(`すべての領域（${total}/${total} 領域）を調べ終えました。`, `Completed scanning all ${total}/${total} regions.`);
-        nodes.push(h('p', 'ui-partial-note ui-complete-note', doneText));
+        // A finished scan is not a warning: muted hint, not the amber partial note.
+        nodes.push(h('p', 'ui-hint ui-complete-note', doneText));
       }
       nodes.push(virtual.root);
       host.replaceChildren(...nodes);

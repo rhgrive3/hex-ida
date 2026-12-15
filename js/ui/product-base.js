@@ -2032,6 +2032,7 @@ function getDataEntities(app) {
           name: String(name),
           normalizedName: (String(name) + ' ' + (g.region || '')).toLowerCase(),
           kind: 'global',
+          named: g.named !== false,
           addr: g.addr,
           meta: metaParts.join(' · '),
         });
@@ -5403,6 +5404,27 @@ function installAddressBar(app, router, addrbar) {
   };
   addrbar.append(pseudo, addrXrefs, patchHere, patchList, search);
 
+  // REG-UI-ADDRBAR-OVERFLOW: the address bar scrolls sideways on narrow
+  // screens (A1-b), but on a 375px phone it simply cut "Find bytes" to
+  // "Find by" with no sign that more controls follow. Mark the bar while
+  // content is hidden past its right edge so CSS can fade that edge.
+  const syncAddrbarOverflow = () => {
+    if (addrbar.dataset) addrbar.dataset.overflowEnd = addrbarHidesContentAtEnd(addrbar) ? 'true' : 'false';
+  };
+  addrbar.addEventListener?.('scroll', syncAddrbarOverflow, { passive: true });
+  detachFns.push(() => addrbar.removeEventListener?.('scroll', syncAddrbarOverflow));
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => syncAddrbarOverflow());
+    ro.observe(addrbar);
+    // Children too: a pill that appears, hides or changes label alters the
+    // scroll width without resizing the bar itself.
+    for (const child of Array.from(addrbar.children || [])) ro.observe(child);
+    detachFns.push(() => ro.disconnect());
+  } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', syncAddrbarOverflow);
+    detachFns.push(() => window.removeEventListener?.('resize', syncAddrbarOverflow));
+  }
+
   const refreshLanguage = () => {
     const jumpLabel = text('アドレスへジャンプ', 'Jump to address');
     if (cur) { cur.setAttribute('aria-label', jumpLabel); cur.title = jumpLabel; }
@@ -5451,11 +5473,12 @@ function installAddressBar(app, router, addrbar) {
     fnStart = start;
     syncAddrStar();
     addrXrefs.hidden = curAddr == null;
-    if (start == null) { fn.hidden = true; pseudo.hidden = true; return; }
+    if (start == null) { fn.hidden = true; pseudo.hidden = true; syncAddrbarOverflow(); return; }
     const offset = BigInt(addr) - BigInt(start);
     fn.textContent = functionName(app, start) + (offset > 0n ? '+0x' + offset.toString(16).toUpperCase() : '');
     fn.hidden = false;
     pseudo.hidden = false;
+    syncAddrbarOverflow();
   };
   const scheduleUpdate = () => { if (!frame) frame = requestAnimationFrame(update); };
   const unsubscribe = app.store.subscribe((_state, patch) => {
@@ -5490,6 +5513,14 @@ function installAddressBar(app, router, addrbar) {
     search.remove();
   };
   return { refreshLanguage, destroy };
+}
+
+/** REG-UI-ADDRBAR-OVERFLOW: whether a horizontally scrolling bar hides content past its right edge. */
+export function addrbarHidesContentAtEnd(el) {
+  const width = Number(el?.clientWidth) || 0;
+  const scrollWidth = Number(el?.scrollWidth) || 0;
+  const left = Number(el?.scrollLeft) || 0;
+  return width > 0 && left + width < scrollWidth - 1;
 }
 
 const symbolLookupCache = new WeakMap();
@@ -5800,6 +5831,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     },
     runInvestigation,
     openAddressTarget,
+    openDataTarget: (a, r, addr, opts) => { void openDataOrXrefTarget(a, r, addr, opts); },
     showNoResultsNextActions,
   };
 
@@ -5876,6 +5908,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     functionName,
     matchingFunctionItems,
     externalItems,
+    dataItems,
     queryStrings: (a, q, opts) => {
       const rows = a?.store?.get?.('strings') || a?.strings || [];
       return Array.isArray(rows) && rows.length ? explorerIndex.queryStrings(rows, q, opts) : [];

@@ -57,6 +57,31 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/reg-elf-data-globals.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-arm64-adrp-mem-name.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-ui-unmapped-strings.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-ui-auto-hud-dismiss.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-ui-addrbar-overflow.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/analysis-query-api.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

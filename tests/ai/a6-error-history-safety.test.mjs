@@ -162,6 +162,29 @@ test('requestJSON and humanError distinguish 401, 501, 429, network, invalid JSO
   assert.match(humanError(cancelled), /停止/);
 });
 
+// REG-AI-ERROR-LOCALE: with the UI in English the provider error labels are
+// English (they were Japanese-only, so an English UI showed
+// "The answer could not be produced. バックエンド未実装（501）…").
+test('REG-AI-ERROR-LOCALE: humanError follows the UI language', async () => {
+  const { setLang, getLang } = await import('../../js/i18n.js');
+  const prior = typeof getLang === 'function' ? getLang() : 'ja';
+  try {
+    setLang('en');
+    let caught = null;
+    try {
+      await requestJSON('/api/ai/turn', { goal: 'test' }, { fetchImpl: async () => new Response(JSON.stringify({ error: { code: 'not_implemented', message: 'Not implemented' } }), { status: 501 }) });
+    } catch (err) { caught = err; }
+    const label = humanError(caught);
+    assert.match(label, /^Backend not implemented \(501\)/, label);
+    assert.doesNotMatch(label, /[\u3040-\u30ff\u4e00-\u9fff]/, 'no Japanese text in the English UI');
+    assert.doesNotMatch(humanError(new AIError('cancelled', 'Cancelled')), /[\u3040-\u30ff\u4e00-\u9fff]/);
+    setLang('ja');
+    assert.match(humanError(caught), /バックエンド未実装（501）/, 'the Japanese UI keeps the Japanese label');
+  } finally {
+    setLang(prior);
+  }
+});
+
 test('failed turns are not appended as role: "assistant" in session.messages', async () => {
   const runtime = new AIRuntime({
     planner: false,

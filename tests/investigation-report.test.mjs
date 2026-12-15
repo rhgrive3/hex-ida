@@ -53,6 +53,16 @@ test('empty project writes a single short line', () => {
   assert.match(reportMarkdown(collectReport(app), { ja: true }), /記録はまだありません。/);
 });
 
+// REG-UI-EMPTY-REPORT: an empty report says what fills it instead of reading
+// like a failed export.
+test('REG-UI-EMPTY-REPORT: an empty report explains what it records', () => {
+  const app = { store: { get: () => null } };
+  const en = reportMarkdown(collectReport(app), { ja: false });
+  assert.match(en, /^Nothing recorded yet\. Investigation findings, the names, comments and bookmarks you add, and patches are written here\.$/m);
+  assert.match(reportHtml(collectReport(app), { ja: false }), /<p>Nothing recorded yet\. Investigation findings/);
+  assert.match(reportMarkdown(collectReport(app), { ja: true }), /^記録はまだありません。調査の結論/m);
+});
+
 test('exportReportFromProduct guards against fileLoading', () => {
   const productBase = fs.readFileSync(new URL('../js/ui/product-base.js', import.meta.url), 'utf8');
   assert.match(productBase, /function exportReportFromProduct\(app,\s*format\)\s*\{\s*\n\s*if\s*\(guardFileLoading\(app\)\)\s*return;/);

@@ -1189,6 +1189,18 @@ function renderDetail(app, sheet, root, d, row, region) {
           root.insertBefore(b6, b5.nextSibling);
         }).catch(() => {});
       }
+    } else if (e.dataTarget != null) {
+      // REG-ARM64-ADRP-MEM-NAME: adrp+ldr/str resolved the accessed global;
+      // offer the same jump row as an adrp+add address.
+      const b5 = block(pick('読み書きしている場所', 'Memory accessed'));
+      const name = sym.nameAt(e.dataTarget);
+      const ul = list();
+      ul.append(tapRow(name || addrHex(e.dataTarget), {
+        sub: (name ? addrHex(e.dataTarget) + '  ·  ' : '') + t('detail.targetTap'),
+        onTap: () => { sheet.close(); app.goToAddress(e.dataTarget, { announce: true }); },
+      }));
+      b5.append(ul);
+      root.append(b5);
     }
   }
 
@@ -5850,11 +5862,11 @@ const GUIDE_PAGES = [
   {
     title: ['命令・根拠・結論', 'Instructions, evidence, conclusions'],
     body: [
-      'Hex は Mach-O / ARM64 を逆アセンブルし、関数・相互参照・疑似C を復元します。',
+      'Hex は Mach-O・ELF・生バイナリを逆アセンブルし、関数・相互参照と（ARM64 では）疑似C を復元します。',
       '各結論には根拠と判定（確認済み・推定・未確認）が付きます。',
     ],
     bodyEn: [
-      'Hex disassembles Mach-O / ARM64 and recovers functions, cross-references and pseudo-C.',
+      'Hex disassembles Mach-O, ELF and raw binaries and recovers functions, cross-references and, for ARM64, pseudo-C.',
       'Every conclusion carries its evidence and a verdict: confirmed, likely or unverified.',
     ],
   },

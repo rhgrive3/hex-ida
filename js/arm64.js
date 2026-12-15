@@ -116,6 +116,29 @@ function sameGeneralRegister(a, b) {
   return a.num === b.num;
 }
 
+/**
+ * REG-ARM64-ADRP-MEM-NAME: the absolute address of `[Xn, #imm]` when the
+ * previous instruction is `adrp Xn, page`. Returns null unless the base is the
+ * same 64-bit general register adrp wrote, the access has no index register,
+ * it is not post-indexed, and the file is not an unlinked object or carries a
+ * relocation at either instruction (page 0 there is a placeholder).
+ */
+function adrpPairedMemoryAddress(mem, addr, c) {
+  if (!mem || !c || !c.prev || !/^adrp$/i.test(c.prev.mn || '')) return null;
+  if (mem.index || mem.mode === 'post') return null;
+  if (c.isRelocatableObject) return null;
+  if (addr != null && c.relocationFor?.(addr)) return null;
+  if (c.prev.address != null && c.relocationFor?.(c.prev.address)) return null;
+  if (!sameGeneralRegister(mem.base, parseOperands(c.prev.ops)[0])) return null;
+  const page = referenceTarget('adrp', c.prev.ops);
+  if (page == null) return null;
+  const dispOp = mem.addressDisp ?? mem.disp;
+  const disp = dispOp && dispOp.value != null ? dispOp.value : 0n;
+  const full = page + disp;
+  if (full < 0n || full > 0xffffffffffffffffn) return null;
+  return full;
+}
+
 function referenceTargetFromOps(base, ops) {
   // アドレス 0 は「参照なし」の合図ではなく、実在しうる番地です。
   // 存在判定に正の値であることを使うと、0 番地の分岐先/参照先が消えます (#1288)。
@@ -1214,11 +1237,28 @@ function loadStore(isLoad, options = {}) {
     o.pseudo = isLoad
       ? opShort(dst) + ' = *(' + cType(size, signed) + '*)(' + memExpr(mem) + ')'
       : '*(' + cType(size, signed) + '*)(' + memExpr(mem) + ') = ' + opShort(dst);
+    // REG-ARM64-ADRP-MEM-NAME: `adrp x8, 0x220000; ldr w9, [x8, #1080]` was
+    // explained as "Read 4 bytes from x8 + 1080" even though the pair names
+    // g_counter (0x220438). Like adrp+add (#1289), the pair is joined only when
+    // this access really uses the adrp destination as its base, has no index
+    // register, and is not post-indexed (post-index accesses the base itself).
+    // Unlinked objects keep the placeholder page unresolved.
+    const pairAddr = adrpPairedMemoryAddress(mem, addr, c);
+    const where = pairAddr != null
+      ? (isJa() ? tgt(pairAddr, c) + 'のアドレス' : tgt(pairAddr, c))
+      : memText(mem);
+    if (pairAddr != null) {
+      o.dataTarget = pairAddr;
+      o.detail.push(J(
+        '1 行上の adrp と組で、' + tgt(pairAddr, c) + ' を' + (isLoad ? '読んで' : '書き換えて') + 'います（' + memText(mem) + '）。',
+        'Together with the adrp above, this ' + (isLoad ? 'reads ' : 'writes ') + tgt(pairAddr, c) + ' (' + memText(mem) + ').'));
+      o.terms.push('adrp');
+    }
     o.summary = isLoad
-      ? J(memText(mem) + 'から ' + sizeWord(size) + 'を読み込み、' + opShort(dst) + ' に入れる。',
-          'Read ' + sizeWord(size) + ' from ' + memText(mem) + ' into ' + opShort(dst) + '.')
-      : J(opShort(dst) + ' の値（' + sizeWord(size) + '）を、' + memText(mem) + 'へ書き込む。',
-          'Write ' + sizeWord(size) + ' from ' + opShort(dst) + ' to ' + memText(mem) + '.');
+      ? J(where + 'から ' + sizeWord(size) + 'を読み込み、' + opShort(dst) + ' に入れる。',
+          'Read ' + sizeWord(size) + ' from ' + where + ' into ' + opShort(dst) + '.')
+      : J(opShort(dst) + ' の値（' + sizeWord(size) + '）を、' + where + 'へ書き込む。',
+          'Write ' + sizeWord(size) + ' from ' + opShort(dst) + ' to ' + where + '.');
     if (options.ordering === 'acquire') {
       o.title = J('順序を守って読む', 'Acquire load');
       o.summary += J(

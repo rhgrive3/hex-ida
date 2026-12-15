@@ -145,6 +145,15 @@ export function collectReport(app, opts = {}) {
 
 function L(ja, en, isJa) { return isJa ? ja : en; }
 
+// REG-UI-EMPTY-REPORT (found by using the app: Export report on a freshly
+// opened ELF wrote only the file header and "Nothing recorded yet.", which read
+// as a broken export). The report holds what the user records, by design, so
+// an empty one says what fills it.
+const EMPTY_REPORT_TEXT = [
+  '記録はまだありません。調査の結論、付けた名前・コメント・ブックマーク、パッチがここに書き出されます。',
+  'Nothing recorded yet. Investigation findings, the names, comments and bookmarks you add, and patches are written here.',
+];
+
 /** @param {any} model @param {any} [opts] */
 export function reportMarkdown(model, opts = {}) {
   const { ja = true } = (opts && typeof opts === 'object') ? opts : {};
@@ -185,7 +194,7 @@ export function reportMarkdown(model, opts = {}) {
     out.push(`| ${L('アドレス', 'Address', ja)} | ${L('ファイル位置', 'File offset', ja)} | ${L('元', 'Before', ja)} | ${L('後', 'After', ja)} | ${L('メモ', 'Label', ja)} |`, '|---|---|---|---|---|');
     for (const p of model.patches) out.push(`| \`${hex(p.addr)}\` | \`${hex(p.offset)}\` | \`${mdCode(p.before)}\` | \`${mdCode(p.after)}\` | ${md(p.label)} |`);
   }
-  if (!model.findings.length && !model.functions.length && !model.patches.length) out.push('', L('記録はまだありません。', 'Nothing recorded yet.', ja));
+  if (!model.findings.length && !model.functions.length && !model.patches.length) out.push('', md(L(...EMPTY_REPORT_TEXT, ja)));
   out.push('');
   return out.join('\n');
 }
@@ -226,7 +235,7 @@ export function reportHtml(model, opts = {}) {
     parts.push(`<h2>${esc(L('パッチ', 'Patches', ja))}</h2>`);
     parts.push(table([L('アドレス', 'Address', ja), L('ファイル位置', 'File offset', ja), L('元', 'Before', ja), L('後', 'After', ja), L('メモ', 'Label', ja)], model.patches.map((p) => `<tr><td><code>${esc(hex(p.addr))}</code></td><td><code>${esc(hex(p.offset))}</code></td><td><code>${esc(p.before)}</code></td><td><code>${esc(p.after)}</code></td><td>${esc(p.label)}</td></tr>`)));
   }
-  if (!model.findings.length && !model.functions.length && !model.patches.length) parts.push(`<p>${esc(L('記録はまだありません。', 'Nothing recorded yet.', ja))}</p>`);
+  if (!model.findings.length && !model.functions.length && !model.patches.length) parts.push(`<p>${esc(L(...EMPTY_REPORT_TEXT, ja))}</p>`);
   const css = ':root{color-scheme:light dark;--fg:#1c2321;--bg:#f7f5ef;--line:#d9d5ca;--mut:#5f6b67;--acc:#1f6b57}'
     + '@media (prefers-color-scheme:dark){:root{--fg:#e6ece9;--bg:#101918;--line:#2a3633;--mut:#9aa8a3;--acc:#5cc2a3}}'
     + 'body{margin:0 auto;max-width:960px;padding:24px 16px;font:15px/1.6 system-ui,-apple-system,"Hiragino Sans",sans-serif;color:var(--fg);background:var(--bg)}'

@@ -103,7 +103,23 @@ function queryEnvelope(snapshot, value, completeness, status = {}, page = null) 
   });
 }
 
+/**
+ * REG-UI-UNMAPPED-STRINGS: an ELF section without SHF_ALLOC (.shstrtab,
+ * .strtab, ...) is listed with vmAddr 0 and no read/write/exec permission. Its
+ * strings have no memory address: prog.elf's Strings tab opened with
+ * ".rodata 0x00000001", ".text 0x00000009", ... (section names from .shstrtab,
+ * shown as if they were addresses) ahead of the program's own strings. Such
+ * regions are scanned last and rendered with their file offset.
+ * Regression: tests/reg-ui-unmapped-strings.test.mjs.
+ */
+export function isUnmappedFileRegion(region) {
+  if (!region || typeof region !== 'object') return false;
+  if (region.read !== false || region.write !== false || region.exec !== false) return false;
+  try { return BigInt(region.vmAddr ?? 0) === 0n; } catch { return false; }
+}
+
 function stringPriority(region) {
+  if (isUnmappedFileRegion(region)) return 3;
   const section = region?.section || '';
   if (region?.cstrings || /^__(cstring|objc_methname|objc_classname|swift5_reflstr|oslogstring)$/.test(section)) return 0;
   if (/string|objc_method|objc_class|ustring/i.test(section)) return 1;

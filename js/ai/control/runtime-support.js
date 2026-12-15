@@ -1,4 +1,5 @@
 import { AIError } from '../schema.js';
+import { pick } from '../../i18n.js';
 import { globalCandidateAuthority } from '../../agent/candidate-authority.js';
 import { canonicalBindingId, firstBinding, resolveBinaryIdentity, sameStrongIdentity } from './snapshot.js';
 
@@ -386,20 +387,38 @@ export function classifyErrorKind(error) {
   return null;
 }
 
+// REG-AI-ERROR-LOCALE (found by using the app with the UI in English and no AI
+// backend): `?what does fib do` showed "The answer could not be produced.
+// バックエンド未実装（501）..." because these labels were Japanese-only while
+// the surrounding chrome follows the UI language. Every label is picked for the
+// current UI language, as the rest of the AI panel is.
+// Regression: tests/ai/a6-error-history-safety.test.mjs (English locale case).
 const PROVIDER_ERROR_KIND_LABELS = Object.freeze({
-  auth_error: '認証エラー（401）: ログイン状態または API キーを確認してください。',
-  not_implemented: 'バックエンド未実装（501）: この AI 機能は現在のサーバー構成では利用できません。',
-  not_configured: 'AI サービスが未設定です。プロバイダ設定を確認してください。',
-  rate_limited: 'レート制限（429）に達しました。しばらく待ってから再試行してください。',
-  invalid_json: 'AI サービスから不正な JSON 応答を受信しました。しばらくしてから再試行してください。',
-  network_error: 'ネットワーク障害により AI サービスに接続できませんでした。接続を確認して再試行してください。',
+  auth_error: () => pick('認証エラー（401）: ログイン状態または API キーを確認してください。', 'Authentication error (401): check your sign-in or API key.'),
+  not_implemented: () => pick('バックエンド未実装（501）: この AI 機能は現在のサーバー構成では利用できません。', 'Backend not implemented (501): this AI feature is not available with the current server configuration.'),
+  not_configured: () => pick('AI サービスが未設定です。プロバイダ設定を確認してください。', 'The AI service is not configured. Check the provider settings.'),
+  rate_limited: () => pick('レート制限（429）に達しました。しばらく待ってから再試行してください。', 'Rate limit reached (429). Wait a moment and try again.'),
+  invalid_json: () => pick('AI サービスから不正な JSON 応答を受信しました。しばらくしてから再試行してください。', 'The AI service returned invalid JSON. Try again in a moment.'),
+  network_error: () => pick('ネットワーク障害により AI サービスに接続できませんでした。接続を確認して再試行してください。', 'Could not reach the AI service because of a network problem. Check the connection and try again.'),
+});
+
+const ERROR_TYPE_LABELS = Object.freeze({
+  cancelled: () => pick('解析を停止しました。保存済みの証拠とセッションは保持されています。', 'Analysis stopped. Saved evidence and the session are kept.'),
+  budget_exhausted: () => pick('解析予算または時間上限に達しました。得られた根拠までを返します。', 'The analysis budget or time limit was reached. The evidence found so far is returned.'),
+  context_too_large: () => pick('provider へ送る入力全体が安全な上限を超えたため、送信前に停止しました。', 'The input for the provider exceeded the safe limit, so nothing was sent.'),
+  model_timeout: () => pick('モデル応答が時間内に完了しませんでした。ローカル解析結果は保持されています。', 'The model did not answer in time. Local analysis results are kept.'),
+  provider_error: () => pick('AI provider を利用できませんでした。ローカル解析結果は保持されています。', 'The AI provider was unavailable. Local analysis results are kept.'),
+  invalid_model_output: () => pick('モデル出力を安全に検証できませんでした。', 'The model output could not be verified safely.'),
+  invalid_tool_call: () => pick('モデルが要求したツール呼び出しを検証できませんでした。', 'A tool call requested by the model could not be verified.'),
+  scope_violation: () => pick('指定された解析範囲を越える要求を拒否しました。', 'A request outside the selected analysis scope was refused.'),
+  tool_failed: () => pick('Hex ツールの実行に失敗しました。', 'A Hex tool failed to run.'),
 });
 
 export function humanError(error) {
-  const labels = { cancelled: '解析を停止しました。保存済みの証拠とセッションは保持されています。', budget_exhausted: '解析予算または時間上限に達しました。得られた根拠までを返します。', context_too_large: 'provider へ送る入力全体が安全な上限を超えたため、送信前に停止しました。', model_timeout: 'モデル応答が時間内に完了しませんでした。ローカル解析結果は保持されています。', provider_error: 'AI provider を利用できませんでした。ローカル解析結果は保持されています。', invalid_model_output: 'モデル出力を安全に検証できませんでした。', invalid_tool_call: 'モデルが要求したツール呼び出しを検証できませんでした。', scope_violation: '指定された解析範囲を越える要求を拒否しました。', tool_failed: 'Hex ツールの実行に失敗しました。' };
   const kind = error?.type === 'provider_error' ? classifyErrorKind(error) : null;
-  const kindLabel = kind && Object.hasOwn(PROVIDER_ERROR_KIND_LABELS, kind) ? PROVIDER_ERROR_KIND_LABELS[kind] : null;
-  const label = kindLabel || (typeof error?.type === 'string' && Object.hasOwn(labels, error.type) ? labels[error.type] : null) || error?.message || 'AI 解析を完了できませんでした。';
+  const kindLabel = kind && Object.hasOwn(PROVIDER_ERROR_KIND_LABELS, kind) ? PROVIDER_ERROR_KIND_LABELS[kind]() : null;
+  const typeLabel = typeof error?.type === 'string' && Object.hasOwn(ERROR_TYPE_LABELS, error.type) ? ERROR_TYPE_LABELS[error.type]() : null;
+  const label = kindLabel || typeLabel || error?.message || pick('AI 解析を完了できませんでした。', 'The AI analysis could not be completed.');
   const diagnostics = visibleProviderDiagnostics(error);
   return diagnostics ? `${label}\n\n${diagnostics}` : label;
 }
