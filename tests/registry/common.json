@@ -222,6 +222,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/audit-9993-backend.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-legacy-worker.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-9993-queue.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

@@ -33,6 +33,9 @@ let vmRegionList = [];
 let vmRegionIndexDisjoint = true;
 let pointerImages = new Map();
 let currentEpoch = 0;
+let committedEpoch = 0;
+let latestOpen = null;
+let stagedOpen = null;
 let openChain = Promise.resolve();
 const active = new Map();
 const scheduled = new Set();
@@ -162,6 +165,21 @@ self.onmessage = async (event) => {
   const msg = event.data;
   if (!msg || typeof msg.t !== 'string') return;
   if (msg.t === 'cancel') {
+    // A paired open can fail in the other worker *after* this one replied.
+    // Do not release the previous source until the backend adopts this file.
+    if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
+      if (stagedOpen && msg.epoch === stagedOpen.epoch) {
+        if (msg.openOutcome === 'commit') {
+          committedEpoch = msg.epoch;
+          stagedOpen.previous.source?.clear?.();
+        } else {
+          source?.clear?.();
+          restoreOpen(stagedOpen.previous);
+        }
+        stagedOpen = null;
+      }
+      if (msg.openOutcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
+    }
     for (const entry of scheduled) {
       if (cancellationMatches(msg, entry)) entry.cancelled = true;
     }
@@ -189,6 +207,7 @@ self.onmessage = async (event) => {
     currentEpoch = msg.epoch;
   }
   const scheduledEntry = { id:msg.id, epoch:msg.epoch, cancelled:false };
+  if (isOpen) latestOpen = scheduledEntry;
   scheduled.add(scheduledEntry);
   const execute = async () => {
     if (!isDetect && msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
@@ -211,7 +230,17 @@ self.onmessage = async (event) => {
   };
   try {
     const result = isOpen ? openChain.then(execute, execute) : (isDetect ? execute() : openChain.then(execute));
-    if (isOpen) openChain = result.then(() => undefined, () => undefined);
+    if (isOpen) {
+      openChain = result.then(() => {
+        if (!msg.transactional) committedEpoch = msg.epoch;
+        if (latestOpen === scheduledEntry) latestOpen = null;
+      }, () => {
+        if (latestOpen === scheduledEntry) {
+          currentEpoch = committedEpoch;
+          latestOpen = null;
+        }
+      });
+    }
     const resolved = await result.finally(() => scheduled.delete(scheduledEntry));
     post({ t: 'ok', id: msg.id, epoch: msg.epoch, result: resolved }, resolved?.__transfer);
   } catch (error) {
@@ -393,11 +422,16 @@ async function detectFile(msg, signal) {
   } finally { temporary.clear?.(); }
 }
 
+function restoreOpen(previous) {
+  ({ file, source, image, descriptor, regions, pointerImages, vmRegionIndex, vmRegionList, vmRegionIndexDisjoint } = previous);
+}
+
 async function openFile(msg, signal) {
   const candidateFile = msg.file;
   if (!candidateFile || !Number.isSafeInteger(candidateFile.size) || candidateFile.size <= 0) throw new Error('This file is empty or has an invalid size.');
   progress(msg, 'header', 0, 7);
   const candidateSource = createSource(candidateFile);
+  const previous = { file, source, image, descriptor, regions, pointerImages, vmRegionIndex, vmRegionList, vmRegionIndexDisjoint };
   const cancellable = {
     size: candidateSource.size,
     maxReadLength: candidateSource.maxReadLength,
@@ -427,7 +461,6 @@ async function openFile(msg, signal) {
     progress(msg, 'functions', 5, 7, { count: candidateImage.functions.length });
     progress(msg, 'expensive', 5, 7, { deferred: true });
 
-    const previousSource = source;
     file = candidateFile;
     source = candidateSource;
     image = candidateImage;
@@ -441,9 +474,11 @@ async function openFile(msg, signal) {
       candidateDescriptor.platform.selectedSliceIndex = selectedSliceIndex;
       candidateDescriptor.platform.selectedSliceParseReused = true;
     }
-    if (previousSource && previousSource !== candidateSource) previousSource.clear?.();
+    if (msg.transactional) stagedOpen = { epoch: msg.epoch, previous };
+    else previous.source?.clear?.();
     return candidateDescriptor;
   } catch (error) {
+    if (source === candidateSource) restoreOpen(previous);
     candidateSource.clear?.();
     throw error;
   }

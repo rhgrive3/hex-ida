@@ -64,9 +64,15 @@ let slices = [];                      // 解析済みのスライス（アーキ
 let cs = null;                        // { M, handle, hp }
 let csError = null;
 let currentEpoch = 0;
+let committedEpoch = 0; // Epoch owning the file, not a skipped or failed replacement.
+// The backend may need both workers to open the same file. Hold just the
+// previous session until it acknowledges or discards this tentative result.
+let stagedOpen = null;
+/** @type {{id: unknown, epoch: number, cancelled: boolean} | null} */
+let latestOpen = null;
 let openChain = Promise.resolve();
 const activeRequests = new Map();             // "${epoch}:${id}" -> { id, epoch }
-const scheduledRequests = new Set();          // { id, epoch, key, cancelled }
+const scheduledRequests = new Set();          // { id, epoch, cancelled }
 const cancelledRequests = new Set();          // "${epoch}:${id}"
 const requestKey = (epoch, id) => `${epoch}:${id}`;
 
@@ -77,13 +83,25 @@ const blockInflight = new Map();       // blockIndex -> { epoch, file, promise }
 
 self.onmessage = async (e) => {
   const msg = e.data;
-  if (!msg || typeof msg.t !== 'string') return;
+  if (!msg || typeof msg !== 'object') return;
+  if (typeof msg.t !== 'string') {
+    if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid request.' });
+    return;
+  }
   if (msg.t === 'cancel' || msg.t === 'cancelSearch') {
+    if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
+      if (stagedOpen && msg.epoch === stagedOpen.epoch) {
+        if (msg.openOutcome === 'commit') committedEpoch = msg.epoch;
+        else restoreOpen(stagedOpen.previous);
+        stagedOpen = null;
+      }
+      if (msg.openOutcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
+    }
     for (const entry of scheduledRequests) {
       if ((msg.requestId == null || msg.requestId === entry.id) &&
           (msg.epoch == null || msg.epoch === entry.epoch)) {
+        // Only active requests own a cancellation key and can clear it.
         entry.cancelled = true;
-        if (entry.key != null) cancelledRequests.add(entry.key);
       }
     }
     for (const [key, entry] of activeRequests) {
@@ -92,20 +110,25 @@ self.onmessage = async (e) => {
     }
     return;
   }
-  const hasEpoch = msg.epoch !== undefined;
-  if (hasEpoch && !Number.isSafeInteger(msg.epoch)) {
+  const hasEpoch = msg.epoch != null;
+  if (hasEpoch && (!Number.isSafeInteger(msg.epoch) || msg.epoch < 0)) {
     if (msg.id != null) post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid analysis request epoch.' });
     else post({ t: 'fatal', error: 'Invalid analysis request epoch.' });
     return;
   }
   const reqEpoch = hasEpoch ? msg.epoch : currentEpoch;
   const isOpen = msg.t === 'open';
+  const scheduledEntry = { id: msg.id, epoch: reqEpoch, cancelled: false };
   if (isOpen) {
-    currentEpoch = msg.epoch;
-    if (!hasEpoch) currentEpoch = reqEpoch;
+    if (reqEpoch < currentEpoch) {
+      if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: 'Stale analysis request.' });
+      else post({ t: 'fatal', error: 'Stale analysis request.' });
+      return;
+    }
+    currentEpoch = reqEpoch;
+    latestOpen = scheduledEntry;
   }
   const reqKey = msg.id != null ? requestKey(reqEpoch, msg.id) : null;
-  const scheduledEntry = { id: msg.id, epoch: reqEpoch, key: reqKey, cancelled: false };
   scheduledRequests.add(scheduledEntry);
   let activeEntry = null;
   const run = async () => {
@@ -127,11 +150,15 @@ self.onmessage = async (e) => {
     const task = isOpen ? openChain.then(run, run) : openChain.then(run);
     if (isOpen) openChain = task.then(() => undefined, () => undefined);
     const result = await task;
+    if (isOpen && !msg.transactional) committedEpoch = reqEpoch;
     if (msg.id != null) post({ t: 'ok', id: msg.id, epoch: reqEpoch, result }, result && result.__transfer);
   } catch (err) {
+    // Match openFile's rollback without invalidating a newer queued open.
+    if (latestOpen === scheduledEntry) currentEpoch = committedEpoch;
     if (msg.id != null) post({ t: 'err', id: msg.id, epoch: reqEpoch, error: errText(err) });
     else post({ t: 'fatal', error: errText(err) });
   } finally {
+    if (latestOpen === scheduledEntry) latestOpen = null;
     scheduledRequests.delete(scheduledEntry);
     if (reqKey != null && activeEntry != null && activeRequests.get(reqKey) === activeEntry) {
       activeRequests.delete(reqKey);
@@ -167,7 +194,7 @@ function errText(err) {
 
 async function handle(msg) {
   switch (msg.t) {
-    case 'open':    return openFile(msg.file);
+    case 'open':    return openFile(msg.file, msg);
     case 'setRegions': return setRegions(msg.regions);
     case 'chunk':   return getChunk(msg);
     case 'search':  return runSearch(msg);
@@ -416,7 +443,7 @@ function num(v) { return typeof v === 'bigint' ? Number(v) : v; }
 async function readRange(offset, length) {
   const start = num(offset);
   if (!Number.isFinite(start) || start < 0) throw new RangeError('Invalid negative read offset.');
-  if (length <= 0) return new Uint8Array(0);
+  if (!Number.isFinite(length) || length <= 0) return new Uint8Array(0);
   const out = new Uint8Array(length);
   let written = 0;
   let bi = Math.floor(start / BLOCK_BYTES);
@@ -461,7 +488,20 @@ async function getBlock(bi) {
 
 /* ── open ───────────────────────────────────────────────────── */
 
-async function openFile(f) {
+function restoreOpen(previous) {
+  file = previous.file;
+  fileSize = previous.fileSize;
+  regions = previous.regions;
+  slices = previous.slices;
+  blocks.clear();
+  blockInflight.clear();
+  __metaReadCacheByReq.clear();
+  for (const [key, value] of previous.blocks) blocks.set(key, value);
+}
+
+async function openFile(f, request = null) {
+  if (!f || !Number.isSafeInteger(f.size) || f.size < 0) throw new Error('Invalid file size.');
+  if (f.size === 0) throw new Error('This file is empty (0 bytes).');
   const previous = { file, fileSize, regions, slices, blocks: new Map(blocks) };
   try {
     file = f;
@@ -471,8 +511,6 @@ async function openFile(f) {
   __metaReadCacheByReq.clear();
   regions = new Map();
   slices = [];
-
-  if (f.size === 0) throw new Error('This file is empty (0 bytes).');
 
   const head = await readRange(0, Math.min(4096, f.size));
   const det = MachO.detect(head.buffer.slice(head.byteOffset, head.byteOffset + head.byteLength));
@@ -553,14 +591,13 @@ async function openFile(f) {
   for (const s of out.slices) registerRegions(s.regions);
   slices = out.slices;
 
+    if (request?.id != null && cancelledRequests.has(requestKey(request.epoch, request.id))) {
+      throw new Error('Analysis request cancelled.');
+    }
+    if (request?.transactional) stagedOpen = { epoch: request.epoch, previous };
     return out;
   } catch (error) {
-    file = previous.file;
-    fileSize = previous.fileSize;
-    regions = previous.regions;
-    slices = previous.slices;
-    blocks.clear();
-    for (const [key, value] of previous.blocks) blocks.set(key, value);
+    restoreOpen(previous);
     throw error;
   }
 }
@@ -663,7 +700,7 @@ async function getChunk({ regionId, chunk, wantAsm }) {
     : (typeof chunk === 'number' && Number.isSafeInteger(chunk) ? BigInt(chunk) : null);
   if (chunkIndex === null || chunkIndex < 0n) throw new RangeError('Invalid chunk index.');
   const start = region.fileOffset + chunkIndex * BigInt(CHUNK_BYTES);
-  const remaining = region.size - BigInt(chunk) * BigInt(CHUNK_BYTES);
+  const remaining = region.size - chunkIndex * BigInt(CHUNK_BYTES);
   if (remaining <= 0n) return { regionId, chunk, bytes: new Uint8Array(0), mn: '', ops: '', rows: 0 };
   const len = Number(remaining < BigInt(CHUNK_BYTES) ? remaining : BigInt(CHUNK_BYTES));
   const bytes = await readRange(start, len);
@@ -671,7 +708,7 @@ async function getChunk({ regionId, chunk, wantAsm }) {
   let mn = '', ops = '';
   if (wantAsm && bytes.length) {
     await initCapstone();
-    const addr = region.vmAddr + BigInt(chunk) * BigInt(CHUNK_BYTES);
+    const addr = region.vmAddr + chunkIndex * BigInt(CHUNK_BYTES);
     const d = disasm(bytes, addr);
     mn = d.mn.join('\n'); ops = d.ops.join('\n');
   }
@@ -3558,15 +3595,20 @@ async function runSearch({ regionId, kind, query, hex, from, requestId, epoch })
   const results = [];
   const total = Number(region.size);
   const rawFrom = Number(from ?? 0);
-  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? rawFrom : 0));
+  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : 0));
   let scanned = 0;
   let capped = false;
 
   if (kind === 'hex') {
     const pat = hex;
-    if (!pat || !pat.bytes.length) throw new Error('Enter a hex pattern such as “FD 7B” or “D1??00”.');
+    if (!pat?.bytes?.length) throw new Error('Enter a hex pattern such as “FD 7B” or “D1??00”.');
     const plen = pat.bytes.length;
-    const matcher = compileLegacyBytePattern(pat.bytes, pat.mask, false);
+    /** @type {ArrayLike<number>} */
+    const mask = pat.mask ?? new Uint8Array(plen).fill(0xff);
+    if ((!Array.isArray(mask) && !ArrayBuffer.isView(mask)) || !Number.isSafeInteger(mask.length) || mask.length < plen) {
+      throw new Error('Invalid hex pattern mask.');
+    }
+    const matcher = compileLegacyBytePattern(pat.bytes, mask, false);
     let pos = startByte;
     let carry = new Uint8Array(0);
     while (pos < total) {
@@ -3584,7 +3626,7 @@ async function runSearch({ regionId, kind, query, hex, from, requestId, epoch })
         } else {
           let ok = true;
           for (let j = 0; j < plen; j++) {
-            if ((joined[i + j] & pat.mask[j]) !== pat.bytes[j]) { ok = false; break; }
+            if ((joined[i + j] & mask[j]) !== pat.bytes[j]) { ok = false; break; }
           }
           if (!ok) continue;
         }

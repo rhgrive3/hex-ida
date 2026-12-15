@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 185,
+    "unresolved": 174,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -68,10 +68,11 @@
     "bounded_execution_retained_round40": 3,
     "contract_reconciled_round40": 1,
     "bounded_execution_retained_round7": 3,
+    "contract_reconciled_round68": 14,
     "bounded_execution_retained_round8": 2,
     "contract_reconciled_round64": 4,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 26,
+    "reviewed_unresolved_round2": 23,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -3358,26 +3359,56 @@
     {
       "batch": 4,
       "path": "js/backend.js",
-      "blob": "9580980d97cb3a1570228d8d405b3651f5fcbc15",
+      "blob": "f199f0355405d5bb5a55aa6bed25955cc552c3f8",
       "priorStatus": "review",
       "unresolvedEdits": 9,
-      "status": "unresolved"
+      "status": "contract_reconciled_round68",
+      "note": "Verify transport identity and immediate stale jobs, content hash handling, chunk cancellation before/during/after caching, and reset behavior.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "4c5768bc6bc4bae038d3003b9570f30a4c29b532",
+        "sourceBlob": "e40f8f9154936673be3d99584c84e53fc1f67696",
+        "previousPrBlob": "9580980d97cb3a1570228d8d405b3651f5fcbc15",
+        "testedBlob": "f199f0355405d5bb5a55aa6bed25955cc552c3f8",
+        "replay": "tests/audit-9993-backend.test.mjs",
+        "replayBlob": "26fe39925dcc4889ecc6ef3044811d0d8aa9efb2"
+      }
     },
     {
       "batch": 5,
       "path": "js/backend.js",
-      "blob": "9580980d97cb3a1570228d8d405b3651f5fcbc15",
+      "blob": "f199f0355405d5bb5a55aa6bed25955cc552c3f8",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "contract_reconciled_round68",
+      "note": "Replacement terminates backend-owned workers but detaches borrowed workers; rejects only old jobs. Ordinary failing ports and cross-port progress now respect request ownership.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "4c5768bc6bc4bae038d3003b9570f30a4c29b532",
+        "sourceBlob": "85c530e0d3d0afb8230d5efd08d5760957d7cda6",
+        "previousPrBlob": "9580980d97cb3a1570228d8d405b3651f5fcbc15",
+        "testedBlob": "f199f0355405d5bb5a55aa6bed25955cc552c3f8",
+        "replay": "tests/audit-9993-backend.test.mjs",
+        "replayBlob": "26fe39925dcc4889ecc6ef3044811d0d8aa9efb2"
+      }
     },
     {
       "batch": 8,
       "path": "js/backend.js",
-      "blob": "9580980d97cb3a1570228d8d405b3651f5fcbc15",
+      "blob": "f199f0355405d5bb5a55aa6bed25955cc552c3f8",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "contract_reconciled_round68",
+      "note": "Ordinary fallback cancellation, coalesced readers and same-turn retries no longer strand reads or leave earlier operations live. Late cancellation and failed opens are covered.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "4c5768bc6bc4bae038d3003b9570f30a4c29b532",
+        "sourceBlob": "a456e77f4ee41715cff94d0595d0fb7a71103d27",
+        "previousPrBlob": "9580980d97cb3a1570228d8d405b3651f5fcbc15",
+        "testedBlob": "f199f0355405d5bb5a55aa6bed25955cc552c3f8",
+        "replay": "tests/audit-9993-backend.test.mjs",
+        "replayBlob": "26fe39925dcc4889ecc6ef3044811d0d8aa9efb2"
+      }
     },
     {
       "batch": 6,
@@ -4407,20 +4438,30 @@
     {
       "batch": 4,
       "path": "js/core/hex-engine-bridge.js",
-      "blob": "d1c1f2ed0677abf864cf9fa285351dafea2602ed",
+      "blob": "de4222459bff4b8a403ac9cd1dea5fadef303173",
       "priorStatus": "review",
       "unresolvedEdits": 14,
-      "status": "unresolved"
+      "status": "contract_reconciled_round68",
+      "note": "Audited 14 B4 edits covering one-shot inspect (no engine-init retry), six analysis + typed-pointer fallback sites, conservative completeness, x86 flags=0, scan lifetimes. Two stale catch_L counters now classify ordinary local copy exceptions via noteFallback(err) without discarding the engine (2 JS / 0 WASM). The session owns its callback copies across the 32768 split, survives a consumer cancellation and releases on dispose. Current Track A tests confirm proven puts completes while guessed IR arity stays partial; do not restore the older unsound symbol-only suppression. No binary emitter edits.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "06f12593808d28a63b290961450915564f164968",
+        "sourceBlob": "fb5ea0ae0040e1b2f0dbbe43faaccfb9f7d2673b",
+        "previousPrBlob": "d1c1f2ed0677abf864cf9fa285351dafea2602ed",
+        "testedBlob": "de4222459bff4b8a403ac9cd1dea5fadef303173",
+        "replay": "tests/wasm-phase1-bridge-parity.test.mjs",
+        "replayBlob": "fb35596b2d44634ff40eebd101e9c3404afa2646"
+      }
     },
     {
       "batch": 5,
       "path": "js/core/hex-engine-bridge.js",
-      "blob": "d1c1f2ed0677abf864cf9fa285351dafea2602ed",
+      "blob": "de4222459bff4b8a403ac9cd1dea5fadef303173",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round68",
       "round2Index": 133,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Reviewed B5 declaration overrides, positional printf/scanf, comment-aware void-tail rewrite, register reads, exception context and program scan. Both residual scan edits are retained around B4 lifecycle: omitted count uses all words, explicit count validated before setting busy; inner catch forwards the original err and consumer cancellation stays outside. Old omitted count yielded zero chunks; audit and PR return [32768,3] including a nonzero-offset subarray and independent copies; ordinary format 7/7 and tail 6/6 JS vs WASM. B7 parity supplement fixes stale tuple values.",
       "round2Evidence": {
         "sourceSha": "d1c1f2ed0677abf864cf9fa285351dafea2602ed",
         "edits": [
@@ -4442,15 +4483,34 @@
       },
       "round3Id": "r133",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "d76e9d0eff45af19b95e91872b550fe3f77542f8",
+        "sourceBlob": "67e6e472303b2ab6c4530366ddee8c1bf388f614",
+        "previousPrBlob": "d1c1f2ed0677abf864cf9fa285351dafea2602ed",
+        "testedBlob": "de4222459bff4b8a403ac9cd1dea5fadef303173",
+        "replay": "tests/wasm-phase1-bridge-parity.test.mjs",
+        "replayBlob": "fb35596b2d44634ff40eebd101e9c3404afa2646"
+      }
     },
     {
       "batch": 7,
       "path": "js/core/hex-engine-bridge.js",
-      "blob": "d1c1f2ed0677abf864cf9fa285351dafea2602ed",
+      "blob": "de4222459bff4b8a403ac9cd1dea5fadef303173",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round68",
+      "note": "B7 parity intent superseded by current native table plus JS templates/overrides. Catalog of 509 names plus 10 aliases, two objc stubs, two unknowns × four forms = 2092 actual WASM lookups; original audit has 88 plain mismatches (including stale _Exit), PR/main 87, now 0 in all forms. Synced only the 87 stale JS overrides with current C++ tuples. Test compares all fields and verifies actual native-call counts; no regeneration of WASM assets.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "d76e9d0eff45af19b95e91872b550fe3f77542f8",
+        "sourceBlob": "6ed2b725fd2de711fe8efa9e564abd5f1844d8a0",
+        "previousPrBlob": "d1c1f2ed0677abf864cf9fa285351dafea2602ed",
+        "testedBlob": "de4222459bff4b8a403ac9cd1dea5fadef303173",
+        "replay": "tests/wasm-phase1-bridge-parity.test.mjs",
+        "replayBlob": "fb35596b2d44634ff40eebd101e9c3404afa2646"
+      }
     },
     {
       "batch": 4,
@@ -5823,9 +5883,9 @@
       "blob": "2dd958d49987b1a3ada5079f8412edaddf840686",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round68",
       "round2Index": 144,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Ordinary FP returns preserve the contiguous GP prefix before the genuine live-in without keeping unrelated higher registers. Original base loses the prefix in the move-only controls; source and PR agree on float, double and FP-only cases.",
       "round2Evidence": {
         "sourceSha": "2dd958d49987b1a3ada5079f8412edaddf840686",
         "edits": [
@@ -5847,7 +5907,16 @@
       },
       "round3Id": "r144",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "b1a68e35a1924ec33a3084cf905b0565bdf0d4c2",
+        "sourceBlob": "656447e68f9ef90439e0dc2d6e896bdd2a1112b7",
+        "previousPrBlob": "2dd958d49987b1a3ada5079f8412edaddf840686",
+        "testedBlob": "2dd958d49987b1a3ada5079f8412edaddf840686",
+        "replay": "tests/decompiler/pass7-ir-types-highvars.test.mjs",
+        "replayBlob": "d3245c96b56fed9d24b714082580f2189d173d52"
+      }
     },
     {
       "batch": 4,
@@ -8906,24 +8975,44 @@
     {
       "batch": 7,
       "path": "js/ui/binexport2-writer.js",
-      "blob": "5098233e908f34cb27100a96a31af6cd831930e1",
+      "blob": "8e79ccd297281dc939c4e99c223ffad50064565d",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved",
+      "status": "contract_reconciled_round68",
       "round3Id": "n33",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Standard protobuf mixed packed and scalar repeated fields retain all values; byte arrays and correctly offset views round-trip.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "44701751046126e926b0468cf39c9946ab3dc159",
+        "sourceBlob": "062fad15cdd76867065498e9b3fb5b399c46ab5c",
+        "previousPrBlob": "5098233e908f34cb27100a96a31af6cd831930e1",
+        "testedBlob": "8e79ccd297281dc939c4e99c223ffad50064565d",
+        "replay": "tests/v6-oss-binexport2.test.mjs",
+        "replayBlob": "6b97aa3ed6dcc03214bcd3c64d5e74cd3ed34a3c"
+      }
     },
     {
       "batch": 8,
       "path": "js/ui/binexport2-writer.js",
-      "blob": "5098233e908f34cb27100a96a31af6cd831930e1",
+      "blob": "8e79ccd297281dc939c4e99c223ffad50064565d",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved",
+      "status": "contract_reconciled_round68",
       "round3Id": "n34",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Exact uint64 and zero defaults round-trip; ordinary list indices are checked in all four writer locations.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "44701751046126e926b0468cf39c9946ab3dc159",
+        "sourceBlob": "0cb5aab70383d5988eaedb3a1a297b0a7efc8e67",
+        "previousPrBlob": "5098233e908f34cb27100a96a31af6cd831930e1",
+        "testedBlob": "8e79ccd297281dc939c4e99c223ffad50064565d",
+        "replay": "tests/v6-oss-binexport2.test.mjs",
+        "replayBlob": "6b97aa3ed6dcc03214bcd3c64d5e74cd3ed34a3c"
+      }
     },
     {
       "batch": 9,
@@ -10677,36 +10766,66 @@
     {
       "batch": 4,
       "path": "js/worker-legacy.js",
-      "blob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+      "blob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round68",
+      "note": "Cancellation before activation does not poison later ID reuse; implicit open inherits the committed epoch.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "678396b0fbee319a67d4b00eadb62a825e8ab267",
+        "sourceBlob": "212285506bdc7cdbfd1f1df40e87e97c24141b4e",
+        "previousPrBlob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+        "testedBlob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
+        "replay": "tests/audit-9993-legacy-worker.test.mjs",
+        "replayBlob": "36356fa3e088228d1a1a9b3e4717c0778c27d645"
+      }
     },
     {
       "batch": 5,
       "path": "js/worker-legacy.js",
-      "blob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+      "blob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round68",
+      "note": "Cancelled scheduled work does not leave orphaned request keys; an abandoned replacement does not change the accepted file.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "678396b0fbee319a67d4b00eadb62a825e8ab267",
+        "sourceBlob": "598b08c21b565e25deebcedefef5a32758c9a0fa",
+        "previousPrBlob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+        "testedBlob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
+        "replay": "tests/audit-9993-legacy-worker.test.mjs",
+        "replayBlob": "36356fa3e088228d1a1a9b3e4717c0778c27d645"
+      }
     },
     {
       "batch": 7,
       "path": "js/worker-legacy.js",
-      "blob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+      "blob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
       "priorStatus": "review",
       "unresolvedEdits": 15,
-      "status": "unresolved"
+      "status": "contract_reconciled_round68",
+      "note": "Missing action settles with an error. Failed file open preserves old contents. Ordinary fractional search offsets are truncated and omitted masks default to exact matching.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "678396b0fbee319a67d4b00eadb62a825e8ab267",
+        "sourceBlob": "8778fbc1cc81b27ac6dc4c024f429c474e93b821",
+        "previousPrBlob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+        "testedBlob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
+        "replay": "tests/audit-9993-legacy-worker.test.mjs",
+        "replayBlob": "36356fa3e088228d1a1a9b3e4717c0778c27d645"
+      }
     },
     {
       "batch": 8,
       "path": "js/worker-legacy.js",
-      "blob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+      "blob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round68",
       "round2Index": 124,
-      "note": "Epoch update ordering needs worker lifecycle test.",
+      "note": "A stale open cannot supersede a queued newer file, and retries after failed startup use the committed epoch.",
       "round2Evidence": {
         "sourceSha": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
         "edits": [
@@ -10721,15 +10840,34 @@
       },
       "round3Id": "r124",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "678396b0fbee319a67d4b00eadb62a825e8ab267",
+        "sourceBlob": "e2dbfa8251a6b6d57a64c06442c6b141352f7805",
+        "previousPrBlob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+        "testedBlob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
+        "replay": "tests/audit-9993-legacy-worker.test.mjs",
+        "replayBlob": "36356fa3e088228d1a1a9b3e4717c0778c27d645"
+      }
     },
     {
       "batch": 9,
       "path": "js/worker-legacy.js",
-      "blob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+      "blob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "contract_reconciled_round68",
+      "note": "Null/missing epochs fall back to current context. Real reads prove A survives abandoned B/C across the backend and both worker transports; a later D replaces it.",
+      "round68Evidence": {
+        "head": "47a2267364382619b75064ea60f16cffed2ee819",
+        "baseBlob": "9803918cb21c60ecdf312d8c3220b55c7053700b",
+        "sourceBlob": "98789f16e9d4e8b2a56da673da1ee02a388f7c95",
+        "previousPrBlob": "d66bab84c08a965a9bc55c58ca630352eb50bb7c",
+        "testedBlob": "8100b69b2daeb77aabde14423276ce8a3b3a125b",
+        "replay": "tests/audit-9993-legacy-worker.test.mjs",
+        "replayBlob": "36356fa3e088228d1a1a9b3e4717c0778c27d645"
+      }
     },
     {
       "batch": 8,
@@ -11964,5 +12102,14 @@
     "remaining": 211,
     "provisional": 0,
     "execution": "Integrated Node 61/61, including compiler C11 offset/size checks, dirty cone traversal and range invariants. No broader closure for C376/378/379."
+  },
+  "round68": {
+    "head": "47a2267364382619b75064ea60f16cffed2ee819",
+    "previousLedger": "bdaa47e539ed2309e6e279cfe84413435c138197",
+    "resolvedUnresolved": 14,
+    "resolvedProvisional": 0,
+    "remaining": 197,
+    "provisional": 0,
+    "execution": "Integrated Node 107/107; registry 5040/5040. Paired transport-file rollback, backend job ownership and cancellation, bundled WASM/JS parity, ordinary protobuf round trips and FP-return signatures. No formal CI claim."
   }
 }

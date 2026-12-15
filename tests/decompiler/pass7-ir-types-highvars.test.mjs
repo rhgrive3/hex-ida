@@ -280,3 +280,20 @@ test('Fix 4c: discontiguous uninitialized-PHI GP entry register is rejected whil
   const recContig = inferSemanticTypes(irContig);
   assert.deepEqual(recContig.args.map((a) => a.reg), ['x0', 'x1']);
 });
+
+test('#9993 FP return keeps mandatory GP prefix without inventing a GP argument on FP-only code', () => {
+  for (const [rows, ret, regs] of [
+    [['scvtf d0, x2', 'ret'], 'double', ['x0','x1','x2']],
+    [['mov x9, x0', 'mov x10, x1', 'mov x11, x3', 'scvtf d0, x2', 'ret'], 'double', ['x0','x1','x2']],
+    [['mov w9, w0', 'mov w10, w1', 'mov w11, w3', 'scvtf s0, w2', 'ret'], 'float', ['x0','x1','x2']],
+    [['scvtf s0, w2', 'ret'], 'float', ['x0','x1','x2']],
+    [['add x8, x5, x2', 'scvtf d0, x8', 'ret'], 'double', ['x0','x1','x2','x3','x4','x5']],
+    [['fmov d0, #1.0', 'ret'], 'double', []],
+    [['fadd d0, d0, d1', 'ret'], 'double', ['v0','v1']],
+  ]) {
+    const rec = inferSemanticTypes(buildV2Ir(rows));
+    assert.equal(rec.ret.type, ret);
+    assert.deepEqual(rec.args.map(a => a.reg), regs, rows.join(';'));
+    assert.deepEqual(rec.args.map(a => a.index), regs.map((_, i) => i));
+  }
+});

@@ -209,6 +209,14 @@ class ProtoWriter {
     this.writeVarintBigInt(BigInt(parseInt32(val, `field ${fieldNumber}`)));
   }
 
+  writeIndex(fieldNumber, val, label, omitZero = false) {
+    const n = parseInt32(val, label);
+    if (n < 0) throw new RangeError(`${label} must be non-negative (got ${n})`);
+    if (omitZero && n === 0) return;
+    this.writeTag(fieldNumber, WIRE_TYPE.VARINT);
+    this.writeVarintBigInt(BigInt(n));
+  }
+
   writeBool(fieldNumber, val) {
     this.writeTag(fieldNumber, WIRE_TYPE.VARINT);
     this.writeVarintBigInt(val ? 1n : 0n);
@@ -226,10 +234,28 @@ class ProtoWriter {
   }
 
   writeBytes(fieldNumber, bytes) {
-    if (!(bytes instanceof Uint8Array)) {
-      throw new TypeError(`field ${fieldNumber} bytes must be a Uint8Array`);
+    // A view denotes its exact byte window. A plain list denotes byte
+    // values; reject invalid ones rather than letting Uint8Array wrap them.
+    let u8;
+    if (bytes instanceof Uint8Array) {
+      u8 = bytes;
+    } else if (ArrayBuffer.isView(bytes)) {
+      u8 = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    } else if (bytes instanceof ArrayBuffer) {
+      u8 = new Uint8Array(bytes);
+    } else if (Array.isArray(bytes)) {
+      if (bytes.length > MAX_BINEXPORT2_BYTES) throw new RangeError('Byte array exceeds max size');
+      u8 = new Uint8Array(bytes.length);
+      for (let i = 0; i < u8.length; i += 1) {
+        const b = bytes[i];
+        if (!Number.isInteger(b) || b < 0 || b > 255) {
+          throw new TypeError(`field ${fieldNumber} bytes[${i}] must be an integer 0..255`);
+        }
+        u8[i] = b;
+      }
+    } else {
+      throw new TypeError(`field ${fieldNumber} bytes must be an ArrayBuffer, view or byte array`);
     }
-    const u8 = bytes;
     this.writeTag(fieldNumber, WIRE_TYPE.LEN);
     this.writeVarintBigInt(BigInt(u8.byteLength));
     this._ensure(u8.byteLength);
@@ -339,6 +365,19 @@ class ProtoReader {
     return sub;
   }
 
+  // #9993: protobuf readers accept both wire forms of a repeated scalar,
+  // even interleaved. Bound each packed run to its own byte window.
+  readRepeatedVarints(wireType, dest, read = this.readInt32) {
+    if (wireType === WIRE_TYPE.VARINT) {
+      dest.push(read.call(this));
+    } else if (wireType === WIRE_TYPE.LEN) {
+      const packed = this.readSubReader();
+      while (!packed.eof()) dest.push(read.call(packed));
+    } else {
+      this.skip(wireType);
+    }
+  }
+
   readString() {
     return textDecoder.decode(this.readBytes());
   }
@@ -432,12 +471,10 @@ function encodeInstruction(insn) {
     w.writeUint64(2, t);
   }
   const mnemIdx = insn.mnemonicIndex ?? insn.mnemonic_index;
-  if (mnemIdx != null && mnemIdx !== 0) {
-    w.writeInt32(3, mnemIdx);
-  }
+  if (mnemIdx != null) w.writeIndex(3, mnemIdx, 'Instruction.mnemonic_index', true);
   const opIndices = insn.operandIndex ?? insn.operand_index ?? [];
   for (const idx of opIndices) {
-    w.writeInt32(4, idx);
+    w.writeIndex(4, idx, 'Instruction.operand_index');
   }
   const rawBytes = insn.rawBytes ?? insn.raw_bytes;
   if (rawBytes != null) {
@@ -445,7 +482,7 @@ function encodeInstruction(insn) {
   }
   const commentIndices = insn.commentIndex ?? insn.comment_index ?? [];
   for (const idx of commentIndices) {
-    w.writeInt32(6, idx);
+    w.writeIndex(6, idx, 'Instruction.comment_index');
   }
   return w;
 }
@@ -468,7 +505,7 @@ function encodeFlowGraph(fg) {
   const w = new ProtoWriter(64);
   const bbIndices = fg.basicBlockIndex ?? fg.basic_block_index ?? [];
   for (const idx of bbIndices) {
-    w.writeInt32(1, idx);
+    w.writeIndex(1, idx, 'FlowGraph.basic_block_index');
   }
   const edges = fg.edge ?? fg.edges ?? [];
   for (const e of edges) {
@@ -715,7 +752,7 @@ function decodeOperand(r) {
   const out = { expressionIndex: [] };
   while (!r.eof()) {
     const { fieldNumber, wireType } = r.readTag();
-    if (fieldNumber === 1 && wireType === WIRE_TYPE.VARINT) out.expressionIndex.push(r.readInt32());
+    if (fieldNumber === 1) r.readRepeatedVarints(wireType, out.expressionIndex);
     else r.skip(wireType);
   }
   return out;
@@ -736,11 +773,11 @@ function decodeInstruction(r) {
   while (!r.eof()) {
     const { fieldNumber, wireType } = r.readTag();
     if (fieldNumber === 1 && wireType === WIRE_TYPE.VARINT) out.address = r.readUint64();
-    else if (fieldNumber === 2 && wireType === WIRE_TYPE.VARINT) out.callTarget.push(r.readUint64());
+    else if (fieldNumber === 2) r.readRepeatedVarints(wireType, out.callTarget, r.readUint64);
     else if (fieldNumber === 3 && wireType === WIRE_TYPE.VARINT) out.mnemonicIndex = r.readInt32();
-    else if (fieldNumber === 4 && wireType === WIRE_TYPE.VARINT) out.operandIndex.push(r.readInt32());
+    else if (fieldNumber === 4) r.readRepeatedVarints(wireType, out.operandIndex);
     else if (fieldNumber === 5 && wireType === WIRE_TYPE.LEN) out.rawBytes = r.readBytes();
-    else if (fieldNumber === 6 && wireType === WIRE_TYPE.VARINT) out.commentIndex.push(r.readInt32());
+    else if (fieldNumber === 6) r.readRepeatedVarints(wireType, out.commentIndex);
     else r.skip(wireType);
   }
   return out;
@@ -771,8 +808,8 @@ function decodeFlowGraph(r) {
   const out = { basicBlockIndex: [], edge: [] };
   while (!r.eof()) {
     const { fieldNumber, wireType } = r.readTag();
-    if (fieldNumber === 1 && wireType === WIRE_TYPE.VARINT) {
-      out.basicBlockIndex.push(r.readInt32());
+    if (fieldNumber === 1) {
+      r.readRepeatedVarints(wireType, out.basicBlockIndex);
     } else if (fieldNumber === 2 && wireType === WIRE_TYPE.LEN) {
       const sub = r.readSubReader();
       const edge = { type: FLOW_GRAPH_EDGE_TYPE.UNCONDITIONAL, isBackEdge: false };
