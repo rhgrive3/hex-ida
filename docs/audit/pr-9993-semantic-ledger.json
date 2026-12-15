@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 236,
+    "unresolved": 234,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -28,6 +28,7 @@
     "contract_reconciled_round13": 4,
     "bounded_execution_repaired_round31": 2,
     "limited_execution_retained": 5,
+    "bounded_execution_repaired_round44": 3,
     "bounded_execution_repaired_round37": 4,
     "bounded_execution_retained_round35": 10,
     "contract_reconciled_round35": 1,
@@ -46,7 +47,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 45,
+    "reviewed_unresolved_round2": 42,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -62,6 +63,7 @@
     "contract_reconciled_round30": 2,
     "contract_reconciled_round8": 2,
     "contract_reconciled_round12": 2,
+    "bounded_execution_retained_round44": 2,
     "bounded_execution_retained_round5": 4,
     "bounded_execution_retained_round36": 1,
     "bounded_execution_retained_round37": 3,
@@ -96,11 +98,11 @@
       "total": 139,
       "selected": 48,
       "static": 25,
-      "fixed": 10,
+      "fixed": 11,
       "retained": 52,
       "provisional": 0,
       "reviewedOpen": 9,
-      "notSelectedOpen": 43
+      "notSelectedOpen": 42
     },
     "5": {
       "total": 64,
@@ -136,20 +138,20 @@
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 18,
-      "retained": 43,
+      "fixed": 19,
+      "retained": 45,
       "provisional": 0,
-      "reviewedOpen": 19,
+      "reviewedOpen": 16,
       "notSelectedOpen": 72
     },
     "9": {
       "total": 63,
       "selected": 25,
       "static": 6,
-      "fixed": 4,
+      "fixed": 5,
       "retained": 16,
       "provisional": 0,
-      "reviewedOpen": 9,
+      "reviewedOpen": 8,
       "notSelectedOpen": 28
     }
   },
@@ -1661,7 +1663,66 @@
       "blob": "c2f00c13893545765ec996e97af80fb3dac9f05c",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round44",
+      "note": "Synthetic declarations only. Both batch 4 changes were retained: whitespace around array element IDs and aliases restricted to arrays. For the two historical constraints blobs only, a fixed PR consumer/dependency tree was used for controlled substitution, not a historical full-tree replay. Main and PR were additionally tested with their own consumers. Actual array selection in main/PR lost all eight padded-ID paired records despite a single dependency and zero conflicts. Reusing canonicalDependencyIdentity only when merging two differently spelled element IDs preserved Fruit, a 32-bit element, length=3, stride=4, total=12. Tree, fruit, internal space, incompatible dimensions and aliases remain distinct. Unrelated entity identities remain separate.",
+      "round44Evidence": {
+        "base": "0c9c7659c43a5892d85ae18a6ea6b3ed92cdf2d0",
+        "source": "9a0dc14dc9266a0249c4d9bd854bcfa446a5024c",
+        "main": "25776d0d1c95790b07e32772bcb42b2edef4e68f",
+        "pr": "c2f00c13893545765ec996e97af80fb3dac9f05c",
+        "testedBlob": "c2f00c13893545765ec996e97af80fb3dac9f05c",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "mainHead": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "consumer": "js/analysis/types/graph.js",
+        "consumerBefore": "6bc199dd310b738cbee90a31f7a1b2a1458a8c77",
+        "consumerAfter": "8eb2abdc1bb86a3cad8ba6898e113b94473dcfb0",
+        "replay": "tests/phase7/types/issue-4503-structural-array-claims.test.mjs",
+        "replayBlob": "22bb55d7f2a62cc38cde17ccfd2f7e6578aff0dd",
+        "caseMatrix": {
+          "file": "verify.mjs",
+          "blob": "20269ada6199011c8e72331116009607f6d5d2d3",
+          "results": "verified.json",
+          "resultBlob": "c7b04910a258dc7e2ebdb50767bc92858106e17e"
+        },
+        "comparisons": {
+          "base": {
+            "pass": 84,
+            "fail": 32,
+            "directElements": 12,
+            "directAliases": 12,
+            "graphArray": 12
+          },
+          "source": {
+            "pass": 108,
+            "fail": 8,
+            "directElements": 20,
+            "directAliases": 20,
+            "graphArray": 12
+          },
+          "main": {
+            "pass": 108,
+            "fail": 8,
+            "directElements": 20,
+            "directAliases": 20,
+            "graphArray": 12
+          },
+          "head": {
+            "pass": 108,
+            "fail": 8,
+            "directElements": 20,
+            "directAliases": 20,
+            "graphArray": 12
+          },
+          "fixed": {
+            "pass": 116,
+            "fail": 0,
+            "directElements": 20,
+            "directAliases": 20,
+            "graphArray": 20
+          }
+        }
+      }
     },
     {
       "batch": 8,
@@ -2286,7 +2347,12 @@
           {
             "path": "docs/audit/repro-pr-9993-b-til-compile.mjs",
             "blob": "c57d8125a8d3ea7d3467cd784ea75bf5a69cb2bb",
-            "reviewRun": { "blob": "2e9b901c7e6be3e4bed1442e9670e2032570d93c", "head": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 5, "failed": 0 }
+            "reviewRun": {
+              "blob": "2e9b901c7e6be3e4bed1442e9670e2032570d93c",
+              "head": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289",
+              "passed": 5,
+              "failed": 0
+            }
           }
         ],
         "command": "node --test docs/audit/repro-pr-9993-b-til-compile.mjs",
@@ -2312,7 +2378,12 @@
           {
             "path": "docs/audit/repro-pr-9993-b-til-compile.mjs",
             "blob": "c57d8125a8d3ea7d3467cd784ea75bf5a69cb2bb",
-            "reviewRun": { "blob": "2e9b901c7e6be3e4bed1442e9670e2032570d93c", "head": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 5, "failed": 0 }
+            "reviewRun": {
+              "blob": "2e9b901c7e6be3e4bed1442e9670e2032570d93c",
+              "head": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289",
+              "passed": 5,
+              "failed": 0
+            }
           }
         ],
         "command": "node --test docs/audit/repro-pr-9993-b-til-compile.mjs",
@@ -4218,9 +4289,9 @@
       "blob": "75e7cf198ddd014eee90f86b1456c528cc9c566f",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round44",
       "round2Index": 20,
-      "note": "Unterminated comment handling differs.",
+      "note": "JS Clean View preserves the original distinction between complete comments and unfinished block comments before a closing brace and the original horizontal comment separators. Original and patched matched 524/524 synthetic display inputs with _engine:js, including string and line-object forms, macro continuation and function-scope reset. The WASM implementation is unchanged.",
       "round2Evidence": {
         "sourceSha": "75e7cf198ddd014eee90f86b1456c528cc9c566f",
         "edits": [
@@ -4235,7 +4306,23 @@
       },
       "round3Id": "r20",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round44Evidence": {
+        "scope": "JavaScript text presentation fallback (synthetic text only)",
+        "baseBlob": "09387a9b7f5585146572fee060074e6af41ce7ed",
+        "originalBlob": "3cbf88d83f0fadf42ddcfb51067235a2e5fece63",
+        "mainBlob": "58d788682dc26727a56b0210bf8d54ada2c68015",
+        "priorBlob": "75e7cf198ddd014eee90f86b1456c528cc9c566f",
+        "testedBlob": "e070d111f18f5230c5298cfb5d41db8f0732e21a",
+        "replay": "tests/decompiler/clean-view.test.mjs",
+        "replayBlob": "d36fb07fb60a3ce4423dac9b45044f5925597006",
+        "comparisons": {
+          "labels": 300,
+          "preprocessor": 96,
+          "functionBoundary": 128,
+          "mismatchesAgainstOriginal": 0
+        }
+      }
     },
     {
       "batch": 7,
@@ -4913,9 +5000,9 @@
       "blob": "348e32f5ce71adf4eff0d30dd4e1868521c7edd4",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round44",
       "round2Index": 37,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "A structural display line whose origins were truncated retains its structural role but remains incomplete, with explicit truncation and provenance-loss reasons. Complete sourced lines and missing-source controls remain unchanged. Original and repaired presentation tuples match for all 240 synthetic records.",
       "round2Evidence": {
         "sourceSha": "348e32f5ce71adf4eff0d30dd4e1868521c7edd4",
         "edits": [
@@ -4930,7 +5017,21 @@
       },
       "round3Id": "r37",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round44Evidence": {
+        "baseAndMainBlob": "b18adc3062c70fb6f5fc2a167d0d33e5acfc40e6",
+        "originalBlob": "c30a60f70b96fce98233490440e1b66876c4767c",
+        "priorBlob": "348e32f5ce71adf4eff0d30dd4e1868521c7edd4",
+        "testedBlob": "cf0a0fdfb37c59de982b98e1568aa4ec01425815",
+        "replay": "tests/phase8/provenance/budget.test.mjs",
+        "replayBlob": "6fca975522282c88413c72356501747f88db8a37",
+        "comparisons": {
+          "syntheticDisplayRecords": 240,
+          "truncatedRecords": 80,
+          "baseAndMainDifferences": 56,
+          "mismatchesAgainstOriginal": 0
+        }
+      }
     },
     {
       "batch": 7,
@@ -5270,9 +5371,9 @@
       "blob": "d71c6333f1cf03ba30da7936f7951dfb9c737edc",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round44",
       "round2Index": 43,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Both original presentation changes retained: parameter names are changed without replacing type names or array/type components, and a declaration-looking comment is not rewritten by a type override while the next actual declaration is. 28 original-retention fixtures probed via three public synthetic input forms; prior main differed, current matched original. Known out-of-scope untyped-array and formatting boundaries were not treated as new capabilities.",
       "round2Evidence": {
         "sourceSha": "d71c6333f1cf03ba30da7936f7951dfb9c737edc",
         "edits": [
@@ -5287,7 +5388,23 @@
       },
       "round3Id": "r43",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round44Evidence": {
+        "baseBlob": "4d0ad70e16e7aaf3f8270c4fe494f2fcf5f05153",
+        "originalBlob": "6dd1407ca311456c0df8999dfe30bd9e7cc4ccdb",
+        "mainBlob": "db622c7d766ec2db03f2bb22ea1663a36a3a37cf",
+        "testedBlob": "d71c6333f1cf03ba30da7936f7951dfb9c737edc",
+        "replay": "tests/decompiler/wasm-user-overlay.test.mjs",
+        "replayBlob": "41eef52fc8dc4db80d9256b8998049fa0a935c12",
+        "comparisons": {
+          "syntheticCases": 28,
+          "inputForms": 3,
+          "basePass": 42,
+          "originalPass": 84,
+          "mainPass": 66,
+          "presentPass": 84
+        }
+      }
     },
     {
       "batch": 9,
@@ -6476,7 +6593,13 @@
         "testedBlob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
         "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
         "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc",
-        "reviewRun": { "blob": "67cf16de47c6e65770763e10312f02fae497b727", "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 4, "failed": 0, "change": "report wording only" }
+        "reviewRun": {
+          "blob": "67cf16de47c6e65770763e10312f02fae497b727",
+          "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289",
+          "passed": 4,
+          "failed": 0,
+          "change": "report wording only"
+        }
       }
     },
     {
@@ -6496,7 +6619,13 @@
         "testedBlob": "24b3b228c7fcf39ff7fae2958be68df3125e44e7",
         "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
         "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc",
-        "reviewRun": { "blob": "67cf16de47c6e65770763e10312f02fae497b727", "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 4, "failed": 0, "change": "report wording only" }
+        "reviewRun": {
+          "blob": "67cf16de47c6e65770763e10312f02fae497b727",
+          "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289",
+          "passed": 4,
+          "failed": 0,
+          "change": "report wording only"
+        }
       }
     },
     {
@@ -6531,7 +6660,13 @@
         "testedBlob": "71bb1b0ff8dcb654baa011f503a7fc2d3345d7ec",
         "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
         "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc",
-        "reviewRun": { "blob": "67cf16de47c6e65770763e10312f02fae497b727", "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 4, "failed": 0, "change": "report wording only" }
+        "reviewRun": {
+          "blob": "67cf16de47c6e65770763e10312f02fae497b727",
+          "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289",
+          "passed": 4,
+          "failed": 0,
+          "change": "report wording only"
+        }
       }
     },
     {
@@ -6593,7 +6728,13 @@
         "testedBlob": "d009fc9c127d584030a88ef03352180d241e849a",
         "replay": "docs/audit/repro-pr-9993-c-wasm.mjs",
         "replayBlob": "382e45a63ceb03b5711cfc5dc9847c71293775cc",
-        "reviewRun": { "blob": "67cf16de47c6e65770763e10312f02fae497b727", "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289", "passed": 4, "failed": 0, "change": "report wording only" }
+        "reviewRun": {
+          "blob": "67cf16de47c6e65770763e10312f02fae497b727",
+          "parentHead": "3fd621fbf3cc19b2eae34d8d9d9a1059b3b5f289",
+          "passed": 4,
+          "failed": 0,
+          "change": "report wording only"
+        }
       }
     },
     {
@@ -8220,10 +8361,26 @@
       "blob": "f5f722c7f16ac7aa67f7416228c72f06a2c7962e",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round44",
       "round3Id": "n14",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "All three beginner-display edits verified: plain, unsupported memory-register spellings remain visible, recognized modifier tokens appear once, and negative or out-of-range labels are preserved as separate text rather than silently consumed. Original and PR agree for 796 rendered labels in Japanese/English at 390/1180 px. Mixed duplicate modifiers have a later independent restriction and were excluded from equality, but preserve the original suffix text and no valid-label behavior changes. No executable input used.",
+      "round44Evidence": {
+        "baseAndMainBlob": "05cf6ee7d835e843ce11b8f4f031456d02ddd4e8",
+        "originalBlob": "ed651b3c9a0190466045ae0b72e476c597d48bf1",
+        "originalPatchBlob": "9e44ad9b24c5b17a9f70594e126731ee916a264d",
+        "testedBlob": "4a9ce3d283df2f22c396ee8a8e0511852fc7266a",
+        "replay": "tests/phase7/issues-5340-5342-5348-5351-5449-arm64-operands.test.mjs",
+        "replayBlob": "6adf5a5be3c90959286eaed46b661169738464c5",
+        "comparisons": {
+          "renderedLabels": 796,
+          "oldMainDifferences": 332,
+          "unchangedControls": 464,
+          "mismatchesAgainstOriginal": 0,
+          "mutationsDetected": 6
+        }
+      }
     },
     {
       "batch": 4,
@@ -10812,5 +10969,14 @@
     "remaining": 281,
     "provisional": 0,
     "execution": "Saved settings tests 12/12. Only B368 receives closure. B376–379 have supplemental JSON and save-restore coverage only and remain open; valid export/import formats not all audited. No formal CI claim."
+  },
+  "round44": {
+    "head": "ae12df8120bf066ec1d75f899759153d37de181f",
+    "previousLedger": "9b7fda267eced7410cc883093c39ed1184d3effd",
+    "resolvedUnresolved": 5,
+    "resolvedProvisional": 0,
+    "remaining": 276,
+    "provisional": 0,
+    "execution": "Resolved five frozen lines: A128, B240, B258, B271, D372. Exact source comparisons and synthetic product cases; tests are registered. A128 already retained both isolated claim rules; the same existing canonical dependency identity now also survives array selection. We did not count partial results on any other lines. No hosted CI claim."
   }
 }

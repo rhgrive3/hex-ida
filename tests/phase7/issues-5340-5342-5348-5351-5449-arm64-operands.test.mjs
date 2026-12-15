@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseOperands, opShort } from '../../js/ui/explain/arm64-operands.js';
+import { lang, setLang } from '../../js/i18n.js';
+import { parseOperands, opShort, explainOperandsForBeginner } from '../../js/ui/explain/arm64-operands.js';
 
 /**
  * ARM64 presentation operand parser hardening (same owner:
@@ -54,4 +55,42 @@ test('#5351 duplicate displacement/index components are rejected, not rewritten'
 test('#9993: 32-bit stack-pointer bases are not memory operands', () => {
   for (const bad of ['[wsp]', '[wsp, #8]', '[WSP, #16]!']) assert.equal(kind(bad), 'other');
   for (const good of ['[sp]', '[sp, #8]', '[SP, #16]!']) assert.equal(kind(good), 'mem');
+});
+
+const suffixNames = ['lsl', 'lsr', 'asr', 'ror', 'msl', 'uxtb', 'uxth', 'uxtw', 'uxtx', 'sxtb', 'sxth', 'sxtw', 'sxtx'];
+
+test('#9993: label suffixes within the display range fold exactly once', () => {
+  for (const op of suffixNames) {
+    for (const [suffix, amount] of [['', null], [' #-0', 0], [' #0x2', 2], [' #9007199254740991', Number.MAX_SAFE_INTEGER]]) {
+      const input = 'x4, ' + op.toUpperCase() + suffix + ', pear';
+      const parsed = parseOperands(input);
+      assert.deepEqual(parsed.map(o => o.text), ['x4', 'pear'], input);
+      assert.deepEqual(parsed[0].shift, { op, amount }, input);
+      assert.deepEqual(explainOperandsForBeginner(input).map(o => o.technical), ['x4', 'pear'], input);
+    }
+  }
+});
+
+test('#9993: unrecognized label and out-of-range suffix stay visible in both languages', () => {
+  const previous = lang();
+  try {
+    const suffixes = suffixNames.flatMap(op => ['-1', '-0x1', '9007199254740992', '0x20000000000000']
+      .map(n => op.toUpperCase() + '  #' + n));
+    for (const locale of ['ja', 'en']) {
+      setLang(locale);
+      for (const raw of ['[wSp]', '[WSP, #16]!', ...suffixes]) {
+        const input = 'x4, ' + raw + ', pear';
+        const parsed = parseOperands(input);
+        assert.deepEqual(parsed.map(o => o.text), ['x4', raw, 'pear'], input);
+        assert.equal(parsed[0].shift, undefined, input);
+        assert.equal(opShort(parsed[1]), raw, input);
+        const labels = explainOperandsForBeginner(input);
+        assert.deepEqual(labels[1], {
+          kind: 'other', summary: locale === 'ja' ? 'その他の指定' : 'other operand', technical: raw,
+        }, input);
+      }
+    }
+  } finally {
+    setLang(previous);
+  }
 });

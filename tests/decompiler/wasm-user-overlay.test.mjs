@@ -487,3 +487,86 @@ test('combined overlay (user notes + C++ evidence + ObjC C syntax + beginner mod
   assert.match(lines[2], /id res = objc_msgSend\(a2, "describeWithValue:", this->points\); \/\/ format via ObjC \| メモリの参照:/);
   assert.match(lines[3], /return res; \/\/ 呼び出し元へ結果を返して関数を終了します/);
 });
+
+// #9993 B271, batch 8: the overlay receives already-rendered text. A variable
+// rename must not change the type occupying a different part of the signature.
+// An override on a line containing a block marker must not damage the comment.
+function checkDisplayNameCase(before, expected, renames, overrides) {
+  const lines = before.split('\n').map((text, row) => ({
+    kind: row === 0 ? 'sig' : text.startsWith('    ') ? 'decl' : 'ctrl',
+    indent: text.startsWith('    ') ? 1 : 0, text: text.trimStart(), row, note: '保持' + row,
+  }));
+  const sourceMap = lines.map(({ kind, row }) => ({
+    kind, outputStartLine: row + 1, outputEndLine: row + 1, source: { rows: [row] },
+  }));
+  const expectedLines = expected.split('\n').map((text, row) => ({ ...lines[row], text: text.trimStart() }));
+  for (const mode of ['map', 'methods', 'lines']) {
+    const vars = new Map(Object.entries(renames));
+    const types = new Map(Object.entries(overrides));
+    const notes = mode === 'methods'
+      ? { varName: (_, key) => vars.get(key), typeOf: (_, key) => types.get(key) }
+      : { vars, types };
+    const input = { lines, sourceMap, caption: 'fixed' };
+    if (mode !== 'lines') input.pseudocode = before;
+    const original = structuredClone(input);
+    const output = applyWasmUserOverlay(input, { addr: 100n, notes });
+    assert.deepEqual(input, original, mode);
+    assert.deepEqual([...vars], Object.entries(renames), mode);
+    assert.deepEqual([...types], Object.entries(overrides), mode);
+    assert.equal(output.pseudocode, expected, mode);
+    assert.deepEqual(output.lines, expectedLines, mode);
+    assert.deepEqual(output.sourceMap, original.sourceMap, mode);
+    assert.equal(output.caption, 'fixed', mode);
+  }
+}
+
+function checkSignature(label, before, expected, vars, types = {}, body = '    int local;', expectedBody = body) {
+  test('#9993 B271: ' + label, () => {
+    checkDisplayNameCase('int show(' + before + ')\n{\n' + body + '\n}',
+      'int show(' + expected + ')\n{\n' + expectedBody + '\n}', vars, types);
+  });
+}
+
+checkSignature('same-name type and argument', 'Widget Widget, const Widget *other',
+  'Widget tile, const Widget *other', { Widget: 'tile' }, {}, '    return Widget;', '    return tile;');
+checkSignature('pointer parameter only', 'Widget *v, const Widget *other',
+  'Widget *named, const Widget *other', { Widget: 'tile', v: 'named' });
+checkSignature('distinct type tags', 'struct Widget *v, enum Widget j',
+  'struct Widget *named, enum Widget j', { Widget: 'tile', v: 'named' });
+checkSignature('qualified parameter', 'const Widget *Widget', 'const Widget *tile', { Widget: 'tile' });
+checkSignature('two arrays', 'Widget a[4], Widget Widget[2]', 'Widget a[4], Widget tile[2]', { Widget: 'tile' });
+checkSignature('array expression and ellipsis', 'Widget *v[Widget], ...',
+  'Widget *named[Widget], ...', { Widget: 'tile', v: 'named' });
+checkSignature('nested type commas', 'Foo<int, Widget> *v, Widget x',
+  'Foo<int, Widget> *named, Widget x', { Widget: 'tile', v: 'named' });
+checkSignature('type-only collision', 'Widget v, Widget *other', 'Widget v, Widget *other', { Widget: 'tile' });
+checkSignature('partial names', 'Widget value, Widget value2', 'Widget count, Widget value2', { value: 'count' });
+checkSignature('type replacement and rename', 'Widget value', 'Amount count',
+  { Widget: 'tile', value: 'count' }, { value: 'Amount' });
+checkSignature('untyped parameter', 'v, v2', 'named, v2', { v: 'named' });
+checkSignature('varargs', 'int value, ...', 'int count, ...', { value: 'count' });
+for (const [label, params] of [['no parameter names', 'unsigned int'], ['void list', 'void'], ['empty list', '']]) {
+  checkSignature(label, params, params, { local: 'tag' }, {}, '    int local;', '    int tag;');
+}
+checkSignature('no user rename', 'Widget *v, Widget v2', 'Widget *v, Widget v2',
+  {}, { local: 'Count' }, '    int local;', '    Count local;');
+
+for (const [label, body, expected = body] of [
+  ['inline comment', '    int field = 5 /*keep*/;'],
+  ['block before line comment', '    int field = 5 /*keep*/; // label'],
+  ['multiple declarators with comment', '    int field = 5 /*keep*/ , tag = 9;'],
+  ['inside block followed by valid line', '    /* previous\n    int field = 5 */;\n    int tag = 6;',
+    '    /* previous\n    int field = 5 */;\n    Count tag = 6;'],
+  ['real block across lines', '    /* previous\n    int field;\n    */\n    int tag;',
+    '    /* previous\n    int field;\n    */\n    Count tag;'],
+  ['marker in string opener', '    int field = "/*";'],
+  ['marker in string closer', '    int field = "*/";'],
+  ['line comment opener is inert', '    int field = 5; // keep /*\n    int tag = 1;',
+    '    Widget field = 5; // keep /*\n    Count tag = 1;'],
+  ['line comment closer is inert', '    int field = 5; // */', '    Widget field = 5; // */'],
+  ['trailing block', '    int field; /* caption */'],
+  ['normal multi', '    int field = 7, tag = 8;', '    Widget field = 7; Count tag = 8;'],
+  ['normal array', '    int field[4];', '    Widget field[4];'],
+]) {
+  checkSignature(label, 'void', 'void', {}, { field: 'Widget', tag: 'Count' }, body, expected);
+}

@@ -186,6 +186,15 @@ function mergeCompatibleArrayDescriptors(entityId, descriptors, sccContext = nul
         Object.defineProperty(merged, key, { value, enumerable: true, writable: true, configurable: true });
         continue;
       }
+      // #9993: claimsConflict and dependency lookup already trim element IDs.
+      // A spelling difference must not discard the compatible array on merge.
+      if (key === 'elementEntityId' && merged[key] !== value) {
+        const id = canonicalDependencyIdentity(value);
+        if (id != null && id === canonicalDependencyIdentity(merged[key])) {
+          merged[key] = id;
+          continue;
+        }
+      }
       if (ARRAY_NUMERIC_FIELDS.has(key)) {
         const left = exactStructuralInteger(merged[key]);
         const right = exactStructuralInteger(value);

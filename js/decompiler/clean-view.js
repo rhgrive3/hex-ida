@@ -96,13 +96,13 @@ function isCommentOnlyLine(nt) {
   const n = nt.length;
   while (i < n) {
     const ch = nt.charCodeAt(i);
-    if (ch <= 32) { i++; continue; }
+    if (ch === 32 || ch === 9 || ch === 13) { i++; continue; }
     if (ch === 47 /* / */ && i + 1 < n) {
       const next = nt.charCodeAt(i + 1);
       if (next === 47 /* / */) return true;
       if (next === 42 /* * */) {
         const end = nt.indexOf('*/', i + 2);
-        if (end < 0) return true;
+        if (end < 0) return false;
         i = end + 2;
         continue;
       }

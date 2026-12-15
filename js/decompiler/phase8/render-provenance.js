@@ -841,9 +841,11 @@ function buildRenderProvenanceCore({ result, snapshotId, resolvedBudget, shouldA
       complete = false;
       originsTruncated = true;
     }
-    if (!complete && !originsTruncated && structuralRole(line.kind, line.text)) {
+    if (!complete && structuralRole(line.kind, line.text)) {
       role = 'structural';
-      complete = true;
+      // #9993 B258: the display role does not imply complete provenance
+      // when origin information was cut to the configured budget.
+      if (!originsTruncated) complete = true;
     }
     if (!complete) {
       entityReasons.push('provenance-loss');

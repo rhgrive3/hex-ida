@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { claimsConflict, createTypeClaim } from '../../../js/analysis/types/constraints.js';
 import { TypeConstraintGraph } from '../../../js/analysis/types/graph.js';
 
 function addArray(graph, entityId, descriptor) {
@@ -182,6 +183,50 @@ test('issue #4503: incompatible top-level pointer facts withhold selection conse
   const result = structural(graph, 'ptr');
   assert.equal(result.confidence, 'unknown');
   assert.equal(result.selected, null);
+});
+
+test('#9993: array selection uses the same element identity as dependency lookup', () => {
+  const parts = [
+    { kind: 'array', elementEntityId: 'Fruit', length: 3, elementType: { kind: 'integer', widthBits: 32 } },
+    { kind: 'array', elementEntityId: ' \tFruit\n', strideBytes: 4 },
+  ];
+  for (const order of [parts, [...parts].reverse()]) {
+    const graph = new TypeConstraintGraph({ snapshotId: 'orchard' });
+    for (const part of order) addArray(graph, 'basket', part);
+    assert.deepEqual([...graph.dependenciesOf('basket')], ['Fruit']);
+    const result = structural(graph, 'basket');
+    assert.equal(result.contradictions.length, 0);
+    assert.equal(result.confidence, 'certain');
+    assert.deepEqual(result.selected.descriptor, {
+      kind: 'array', elementEntityId: 'Fruit', length: 3, strideBytes: 4, sizeBytes: 12, totalSizeBytes: 12,
+      elementType: { kind: 'integer', widthBits: 32 },
+    });
+  }
+});
+
+test('#9993: trimming element identities does not erase genuine array disagreements', () => {
+  for (const change of [
+    { elementEntityId: 'Tree' }, { elementEntityId: 'fruit' }, { elementEntityId: 'Fr uit' },
+    { sizeBytes: 16 }, { elementType: { kind: 'integer', widthBits: 16 } },
+  ]) {
+    const graph = new TypeConstraintGraph({ snapshotId: 'orchard' });
+    const part = { kind: 'array', sizeBytes: 12, elementType: { kind: 'integer', widthBits: 32 } };
+    addArray(graph, 'basket', { ...part, elementEntityId: 'Fruit' });
+    addArray(graph, 'basket', { ...part, elementEntityId: ' Fruit ', ...change });
+    const result = structural(graph, 'basket');
+    assert.equal(result.contradictions.length, 1);
+    assert.equal(result.selected, null);
+  }
+});
+
+test('#9993: only an array of aliases can identify a differently named element type', () => {
+  const nominal = descriptor => createTypeClaim({ layer: 'nominal', entityId: 'Fruit', descriptor });
+  const short = nominal({ name: 'A' });
+  for (const [aliases, conflict] of [[['A'], false], [['AB'], true], ['AB', true], [{ name: 'A' }, true]]) {
+    const named = nominal({ name: 'Apple', aliases });
+    assert.equal(claimsConflict(short, named), conflict);
+    assert.equal(claimsConflict(named, short), conflict);
+  }
 });
 
 console.log('issue-4503-structural-array-claims: ok');
