@@ -8294,6 +8294,35 @@ static void test_x8_capture_join() {
   }
 }
 
+// #10016, 2384, 2437, 4123. One or both branches pass a local X8.
+// A subsequent BL needs the selected post-call X8, not the local address.
+static void test_local_x8_capture_join() {
+  for (unsigned mode = 0u; mode < 4u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        mode == 2u ? 0xd503201fu : enc_bl(96), 0xb40000a0u,
+        mode == 1u ? enc_add_x_sp(8u, 8u) : enc_mov_x(8u, 2u),
+        mode == 1u ? enc_add_x_sp(0u, 0u) : 0xd503201fu, enc_bl(48), 0x14000004u,
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), mode == 3u ? enc_blr(9u) : enc_bl(56),
+        enc_bl(32), enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64),
+        enc_ldr_x_sp(0u, 24u), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 2u) {  // No saved suffix, or an unbound indirect target.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "sub_10010C, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}"));
+    CHECK(std::strstr(r.text, mode ? "sub_1000DC, stack_frame + 8," : "sub_1000DC, (void*)hex_gp[2],"));
+    const auto* arm = std::strstr(r.text, "= (uint64_t)hex_gp[8];");
+    CHECK(arm);
+    const auto* other = std::strstr(arm + 1u, "= (uint64_t)hex_gp[8];");
+    CHECK(other && !std::strstr(other + 1u, "= (uint64_t)hex_gp[8];"));
+    CHECK(std::strstr(other, "sub_1000B0, (void*)v2, &in_q0_q3"));
+  }
+}
+
 // #10016, corpus 2441. The second call reads the register left
 // by BLR X8, then supplies its own X8 to the merge. A new MOV
 // replaces the first result. A second captured BL supplies a fresh X8.
@@ -9411,6 +9440,7 @@ int main() {
   test_stack_gp_results();
   test_register_gp_results();
   test_x8_capture_join();
+  test_local_x8_capture_join();
   test_x8_capture_through_branches();
   test_forward_captured_x8();
   test_direct_x8_chain();

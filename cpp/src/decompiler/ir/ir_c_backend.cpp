@@ -8955,13 +8955,19 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             // #10016, test_stack_x8_capture_join. A conditional BL
             // can replace X8 before the next stack call (1712).
             // Require the same private frame as the emitting bridge.
-            if (src && !src->has_proto && src->capture_call_outputs && src->pass_entry_vectors &&
+            // #10016, test_local_x8_capture_join (2384, 2437, 4123).
+            // ADD X8,SP,#8 binds an input buffer, not the post-BL X8.
+            // The direct bridge restoring a saved GP suffix also saves
+            // this output. Only read the last writer on the selected edge.
+            const bool local_x8 = src && src->indirect_result_unknown && src->vector_bank_inout &&
+                src->indirect_result_offset < 0 && lctx.register_gp_bank(v.src0, *src);
+            if (src && !src->has_proto && (src->capture_call_outputs || local_x8) && src->pass_entry_vectors &&
                 (!src->outgoing_frame_bytes || (lctx.private_stack_bytes &&
                  src->outgoing_frame_bytes == frame_size)) && !input.insts[v.src0].dead &&
                 // #10016 / 4937295517, test_forward_captured_x8.
                 // Both bridge kinds save X8. The edge-specific check
                 // below must still identify the last bank writer.
-                (src->captured_x8 == SsaCallSite::CapturedX8::LoadedTarget ||
+                (local_x8 || src->captured_x8 == SsaCallSite::CapturedX8::LoadedTarget ||
                  src->captured_x8 == SsaCallSite::CapturedX8::Direct ||
                  (src->sret_value_id < inst_count && !input.insts[src->sret_value_id].dead)) &&
                 (lhs_ty.ptr_depth || lhs_ty.kind == CTYPE_PTR || (lhs_ty.width_bits == 64u &&
