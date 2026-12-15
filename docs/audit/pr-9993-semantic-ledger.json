@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 151,
+    "unresolved": 150,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -117,6 +117,7 @@
     "bounded_execution_repaired_round38": 1,
     "bounded_execution_repaired_round13": 1,
     "contract_reconciled_round80": 1,
+    "contract_reconciled_round85": 1,
     "contract_reconciled_round81": 2,
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round55": 2,
@@ -8392,10 +8393,28 @@
     {
       "batch": 8,
       "path": "js/semantics/compat/legacy-value-ranges.js",
-      "blob": "7bad6e500b392e98c4d6716d05e0f41a879cafd7",
+      "blob": "7409da935714712e5bf39a692ffd2f49700d36fd",
       "priorStatus": "review",
-      "unresolvedEdits": 4,
-      "status": "unresolved"
+      "unresolvedEdits": 0,
+      "status": "contract_reconciled_round85",
+      "note": "All four B8 scalar modifier/width intents are represented. When an extension amount and a separate shift are both present, the current code follows the actual exact scalar evaluator by applying both rather than skipping the first. The destination width cap and retained signedness were verified independently and do not award the B7 row a second closure.",
+      "round85Evidence": {
+        "parentHead": "a97fb7ea6dacf5f0bcb0f0ed1fd35762aeea5e8a",
+        "oldBaseBlob": "6b11c02f0883a56e545bf7d31a0e1b7931a514fd",
+        "historicalB8SourceBlob": "b64cce4a566e1ffb19a6c71ad2d6525147046158",
+        "testedBlob": "7409da935714712e5bf39a692ffd2f49700d36fd",
+        "registeredTest": "tests/deep-audit-track-05.test.mjs",
+        "registeredTestBlob": "793ef3c026ce085cbc4db972b34f39a8365d67a3",
+        "registeredScope": "N5-3 and the hand-authored scalar B7/B8 checks; 7/7 after registration.",
+        "independentValidArithmetic": 429171,
+        "typedDefaultValidWidths": 1152,
+        "normalizedConstants": 1152,
+        "constantEvaluatorProductionCases": 4800,
+        "downstreamOrdinaryRangeCases": 24000,
+        "independentMutantsKilled": 10,
+        "authorCases": 62030,
+        "scope": "Public ordinary numerical metadata; no broader binary decoding or input-security claim."
+      }
     },
     {
       "batch": 4,
@@ -12782,5 +12801,14 @@
     "unresolvedBefore": 168,
     "unresolvedAfter": 168,
     "method": "Signed order-width select protection audited, no disposition change."
+  },
+  "round85": {
+    "parentHead": "a97fb7ea6dacf5f0bcb0f0ed1fd35762aeea5e8a",
+    "closedRowIndexes": [
+      416
+    ],
+    "unresolvedBefore": 168,
+    "unresolvedAfter": 167,
+    "method": "Exact B8 hunk comparison, ordinary synthetic scalar steps checked against independent math and the exact value evaluator."
   }
 }

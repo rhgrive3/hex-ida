@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 
 import { OP, VK, branchConstraints, rangeOnBranch as publicRangeOnBranch } from '../js/ir.js';
 import { rangeOnBranch } from '../js/ir-base.js';
-import { annotateValueRanges } from '../js/semantics/compat/legacy-value-ranges.js';
+import { annotateValueRanges, shiftedConst } from '../js/semantics/compat/legacy-value-ranges.js';
+import { propagateExactLegacyConstants } from '../js/ir-core.js';
 import { expr } from '../js/decompiler/ast/nodes.js';
 import { printExpression } from '../js/decompiler/pretty/c.js';
 import { runSccpPass, SCCP_PASS } from '../js/decompiler/phase8/sccp.js';
@@ -251,6 +252,53 @@ test('#9993 B7: direct arithmetic and joins never promote anonymous or transform
   }
   annotateValueRanges(f.program);
   for (const dst of f.program.values.slice(4)) assert.equal(dst.range, null);
+});
+
+test('#9993 B8: legacy scalar extension and shift preserve their declared order', () => {
+  const fixtures = [
+    { raw: 1n, bits: 16, extend: { op: 'uxtb', amount: 2 }, shift: { op: 'lsl', amount: 1 }, expected: 8n },
+    { raw: 0x80n, bits: 16, extend: { op: 'sxtb', amount: 1 }, shift: { op: 'lsr', amount: 2 }, expected: 0x3fc0n },
+    { raw: 0x80n, bits: 16, extend: { op: 'uxtb', amount: 1 }, shift: { op: 'lsr', amount: 2 }, expected: 0x40n },
+    { raw: 0xffn, bits: 16, extend: 'SXTB', expected: 0xffffn },
+    { raw: 0xffn, bits: 16, extend: 'uxtb', expected: 0xffn },
+    { raw: 0x81n, bits: 8, shift: { op: 'ror', amount: 1 }, expected: 0xc0n },
+    { raw: 0xffn, extend: 'sxtb', expected: 0xffffffffffffffffn },
+  ];
+  for (const { raw, bits, extend, shift, expected } of fixtures) {
+    const value = { id: 1, bits, const: raw };
+    const arg = { value, extend, shift };
+    const dst = { id: 2, bits, const: null };
+    dst.def = { op: OP.MOV, sub: 'copy', dst, args: [arg] };
+    assert.equal(shiftedConst(arg), expected, 'use source width, or 64 if it was omitted');
+    propagateExactLegacyConstants({ values: [value, dst] });
+    assert.equal(dst.const, expected, 'exact scalar evaluator uses the same declared order');
+  }
+  assert.equal(shiftedConst({ value: { bits: 8, const: 0x80n }, extend: 'sxtb' }, 16), 0xff80n);
+});
+
+test('#9993 B8: scalar range folding consumes composed modifiers and guards typed widths', () => {
+  const a = { id: 1, bits: 16, signed: false, range: { min: 2n, max: 3n, bits: 16, signed: false } };
+  const b = { id: 2, bits: 16, signed: false, const: 1n, range: null };
+  const dst = { id: 3, bits: 16, signed: false, range: null };
+  const args = [{ value: a }, { value: b, extend: { op: 'uxtb', amount: 2 }, shift: { op: 'lsl', amount: 1 } }];
+  annotateValueRanges({ values: [a, b, dst], instructions: [{ op: OP.BIN, sub: 'add', dst, args }] });
+  assert.deepEqual(dst.range, { min: 10n, max: 11n, bits: 16, signed: false });
+
+  const omitted = { id: 4, signed: false, const: 7n, range: null };
+  const explicitZero = { id: 5, bits: 0, signed: false, const: 7n, range: null };
+  const invalidDst = { id: 6, bits: 0, signed: false, range: null };
+  const omittedDst = { id: 7, signed: false, range: null };
+  annotateValueRanges({
+    values: [omitted, explicitZero, invalidDst, omittedDst],
+    instructions: [
+      { op: OP.UN, sub: 'uxt8', dst: invalidDst, args: [{ value: omitted }] },
+      { op: OP.MOV, dst: omittedDst, args: [{ value: omitted }] },
+    ],
+  });
+  assert.deepEqual(omitted.range, { min: 7n, max: 7n, bits: 64, signed: false });
+  assert.deepEqual(omittedDst.range, omitted.range);
+  assert.equal(explicitZero.range, null);
+  assert.equal(invalidDst.range, null);
 });
 
 // N5-4: pretty/c.js parenthesizes mul(a, div(b, c)) and madd/msub div RHS without breaking mul(a, mul(b, c))
