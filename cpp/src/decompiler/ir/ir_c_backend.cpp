@@ -2825,10 +2825,21 @@ struct LoweringCtx {
     if (site && site->q0_input == SsaCallSite::Q0Input::Load && !display_abi_gaps &&
         !site->has_proto && site->pass_entry_vectors && site->vector_bank_inout &&
         !site->forward_entry_gp_tail && !fail_closed_unproto_decl && !direct_call_sig &&
-        argc == site->bridge_gp_prefix + 1u && arg_buf[argc - 1u] &&
-        arg_buf[argc - 1u]->type.equals(CType::custom(hex::StringView("hex_vec128_t"), 128u))) {
+        argc == site->bridge_gp_prefix + 1u && arg_buf[argc - 1u]) {
+      auto* value = arg_buf[argc - 1u];
+      const auto vector = CType::custom(hex::StringView("hex_vec128_t"), 128u);
+      // #10016, test_scalar_q0_after_call (2451). LDR D0,[X8,#n]
+      // retains the exact 64 bits, including NaN payloads and -0.
+      // Widen the unsigned representation, never the double value.
+      if (!(ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE)) {
+        if (!value->type.equals(CType::f(64u))) return nullptr;
+        value = builder->make_bit_cast(CType::u(64u), value, ins.pc, ins.block);
+        if (value) value = builder->make_cast(CType::u(128u), value, ins.pc, ins.block);
+        if (value) value = builder->make_bit_cast(vector, value, ins.pc, ins.block);
+      }
+      if (!value || !value->type.equals(vector)) return nullptr;
       auto* direct = builder->make_call(direct_callee, arg_buf, argc - 1u, effective_call_ret(), ins.pc, ins.block);
-      if (direct) direct->third = arg_buf[argc - 1u];
+      if (direct) direct->third = value;
       return direct;
     }
     // #10016, test_stack_gp_results. Keep the direct BL address for

@@ -9036,6 +9036,37 @@ static void test_loaded_q0_after_call() {
   }
 }
 
+// #10016, corpus 2451, 2592, 3627 and 4069. LDR D0,[X0] keeps
+// the low 64 bits and clears the rest of Q0. FMOV S0,WZR clears
+// both halves. Omitted X1 and Q1 still belong to the previous BL.
+static void test_scalar_q0_after_call() {
+  for (unsigned mode = 0u; mode < 7u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), mode == 3u ? enc_blr(9u) : enc_bl(48),
+        mode == 4u ? 0xfd400401u : 0xd503201fu,
+        mode == 2u ? 0x1e2703e0u : mode == 5u ? 0xfd400001u :
+        mode == 6u ? 0x1e270020u : 0xfd400000u,
+        mode == 1u ? enc_add_x_sp(8u, 0u) : 0xd503201fu,
+        mode == 1u ? enc_add_x_sp(0u, 8u) : enc_movz(0u, 11u), enc_bl(32),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 3u) {  // Indirect producer, changed Q1, wrong lane, nonzero source.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const auto* put = std::strstr(r.text, "in_q0_q3.v0 = ");
+    CHECK(put && !std::strstr(put + 1, "in_q0_q3.v0 = "));
+    const auto* bits = std::strstr(put, mode == 2u ? "(hex_vec128_t){0}" :
+        "(unsigned __int128)((union { double from; uint64_t to; })");
+    CHECK(bits && std::strstr(bits, "sub_1000A4, "));
+    CHECK(std::strstr(bits, "sub_100130, stack_frame, &in_q0_q3,"));
+  }
+}
+
 // #10016 / 4936351945. The target is an external symbol, even
 // when its name is also the default spelling of a private stub input.
 static void test_entry_symbol_collisions() {
@@ -9681,6 +9712,7 @@ int main() {
   test_stack_entry_x8_local_view();
   test_x8_zero_q0_after_call();
   test_loaded_q0_after_call();
+  test_scalar_q0_after_call();
   test_x8_capture_predecessor_join();
   test_bridge_pointer_result();
   test_stack_gp_results();

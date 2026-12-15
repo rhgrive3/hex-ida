@@ -2246,9 +2246,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           const uint32_t id = ins.call_arg_cnt ? fn.call_args[ins.call_arg_off + prefix] : fallback[start + prefix];
           if (!ins.call_arg_cnt && id == kNoVal) break;
           // #10016, test_x8_zero_q0_after_call. FMOV S0,WZR
-          // clears Q0, including its upper bits. Only a final, exact
-          // +0 after a local pointer can use this vector assignment.
-          if (s.indirect_result_unknown && shared && prefix == 1u && ins.call_arg_cnt == 2u &&
+          // clears Q0, including its upper bits. #10016, corpus 4069,
+          // test_scalar_q0_after_call: this also holds for an ordinary
+          // direct call with captured GP lanes and no local result.
+          if (((s.indirect_result_unknown && shared && prefix == 1u) ||
+               (!s.indirect_result_unknown && ins.op == OP_CALL && snap->vec[1] < id)) &&
+              prefix + 1u == ins.call_arg_cnt &&
               id < fn.num_insts && id == snap->vec[0] && id != snap->gp[prefix]) {
             const auto& v = fn.insts[id];
             const auto word = (v.pc - fn.base_addr) / 4u;
@@ -2264,15 +2267,25 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             }
           }
           // #10016, test_loaded_q0_after_call (3954, 4344).
-          // Only a final full Q0 load following the producer can
-          // replace Q0. Require Q1 as the unchanged peer for both
+          // A final load after the producer replaces all of Q0.
+          // Require Q1 as the unchanged peer for both
           // the omitted GP arguments and the remaining vector lanes.
           if (ins.op == OP_CALL && prefix + 1u == ins.call_arg_cnt &&
               id < i && id == snap->vec[0] && id != snap->gp[prefix] &&
-              (ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) && snap->vec[1] < id) {
+              snap->vec[1] < id) {
             const auto& v = fn.insts[id];
             const auto& peer = fn.insts[snap->vec[1]];
-            if (!v.dead && v.op == OP_MEM_LOAD && v.mem_bytes == 16u && v.width == 128u &&
+            // #10016, test_scalar_q0_after_call (2451, 2592, 3627).
+            // LDR D0 clears the upper half. Require a decoded scalar
+            // load into D0, never a partial lane write or a GP load.
+            const auto word = (v.pc - fn.base_addr) / 4u;
+            const auto* d = fn.dec && word < fn.word_count ? &fn.dec[word] : nullptr;
+            const bool wide = ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE;
+            const bool full = wide ? v.mem_bytes == 16u && v.width == 128u :
+                v.mem_bytes == 8u && v.width == 64u && d && d->pc == v.pc &&
+                d->kind == DEC_MEM_LOAD && (d->flags & DEC_FLAG_FP_SIMD) &&
+                d->rd == 0u && d->aux == 8u && d->width == 64u;
+            if (!v.dead && v.op == OP_MEM_LOAD && full &&
                 v.reg_class == REG_CLASS_VEC && v.block == ins.block &&
                 peer.op == OP_CALL_CLOBBER && peer.subop == CLOBBER_FULL &&
                 peer.reg_class == REG_CLASS_VEC && peer.imm == 1u) {
