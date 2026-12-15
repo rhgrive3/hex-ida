@@ -26,7 +26,12 @@
  *      receive a clearly-marked `extern uint64 global_XXXX;` prelude block
  *      before the signature so single-function output compiles standalone.
  *      The translation unit packager strips that prelude block and retains its
- *      own evidence-backed / byte-array fallback global contract.
+ *      own evidence-backed / byte-array fallback global contract.  Globals the
+ *      semantic emitter rendered under a symbol name (`result.ctx.renderedGlobals`)
+ *      are file-scope storage too: they get a marked
+ *      `extern <access-width type> <name>;` line (with a trailing
+ *      `hex: named global storage at 0x...` marker comment) in the same block and are never declared as locals
+ *      (REG-NAMED-GLOBAL-STORAGE).
  *
  *   4. Local declarations.  Every identifier the final text reads or writes
  *      that has no declaration anywhere in the function is declared once at
@@ -325,8 +330,43 @@ export function isStandaloneGlobalPreludeComment(text) {
   return String(text ?? '').trim() === STANDALONE_GLOBALS_COMMENT;
 }
 
+/*
+ * Symbol-named global storage the semantic emitter rendered (REG-NAMED-GLOBAL-STORAGE).
+ * The trailing marker carries the exact address so the line cannot be confused
+ * with ordinary code and the translation unit packager strips it like the
+ * `global_*` lines, keeping its own evidence-backed global declarations.
+ */
+const NAMED_GLOBAL_PRELUDE_RE = /^extern\s+(uint8|uint16|uint32|uint64|uint128)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*\/\* hex: named global storage at 0x[0-9A-F]+ \*\/$/;
+
+function namedGlobalPreludeText(name, address, size) {
+  const type = ({ 1: 'uint8', 2: 'uint16', 4: 'uint32', 8: 'uint64', 16: 'uint128' })[size] ?? 'uint64';
+  return `extern ${type} ${name}; /* hex: named global storage at 0x${address.toString(16).toUpperCase()} */`;
+}
+
+/*
+ * Identifiers the semantic emitter rendered for global memory locations under
+ * a symbol name (see `renderMemoryLocation`).  They name storage outside the
+ * function and must never be declared as function-local variables.
+ */
+function renderedNamedGlobals(result) {
+  const out = new Map();
+  const list = result?.ctx?.renderedGlobals;
+  if (!Array.isArray(list)) return out;
+  for (const entry of list) {
+    const name = entry?.name;
+    if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || /^global_/.test(name)) continue;
+    if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name)) continue;
+    out.set(name, {
+      address: typeof entry.address === 'bigint' ? entry.address : null,
+      size: Number.isInteger(entry.size) ? entry.size : null,
+    });
+  }
+  return out;
+}
+
 export function isStandaloneGlobalPreludeDeclaration(text) {
   const trimmed = String(text ?? '').trim();
+  if (NAMED_GLOBAL_PRELUDE_RE.test(trimmed)) return true;
   if (/^static\s+uint8_t\s+global_[A-Za-z0-9_]+\s*\[\s*\d+\s*\]\s*=\s*\{\s*0\s*\}\s*;$/.test(trimmed)) return true;
   const bufDef = /^#define\s+(global_[A-Za-z0-9_]+)\s+(?:\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?(__hex_global_[A-Za-z0-9_]+_buf)\s*\[\s*0\s*\]\s*\)|(__hex_global_[A-Za-z0-9_]+_buf))$/.exec(trimmed);
   if (bufDef) return (bufDef[2] || bufDef[3]) === `__hex_${bufDef[1]}_buf`;
@@ -4296,6 +4336,22 @@ export function closeFunctionOutput(result, options = {}) {
   const uses = scanIdentifierUses(renderedBody, cleanBody);
   const existingTypes = definedTypeAliases(lines);
 
+  // REG-NAMED-GLOBAL-STORAGE: a symbol-named global is file-scope storage.
+  // Declaring it inside the body turned `g_counter++` into a write to a dead
+  // uninitialized local (which the IDA view then removed).  Declare it once in
+  // the standalone-globals prelude and treat it as declared from here on.
+  const namedGlobalPreludeLines = [];
+  for (const [name, info] of renderedNamedGlobals(result)) {
+    // A name also called as a function belongs to the prototype owners.
+    if (!uses.has(name) || declared.has(name) || uses.get(name).callTarget) continue;
+    declared.add(name);
+    if (info.address == null) continue;
+    namedGlobalPreludeLines.push({
+      kind: 'decl', indent: 0, text: namedGlobalPreludeText(name, info.address, info.size),
+      row: null, addr: null, note: null, source: entrySource,
+    });
+  }
+
   const memberBaseAccesses = collectMemberBaseAccesses(renderedBody, cleanBody);
   for (const baseName of memberBaseAccesses.keys()) {
     const useEntry = uses.get(baseName);
@@ -4806,6 +4862,17 @@ export function closeFunctionOutput(result, options = {}) {
     if (binaryEvidenceEntries.length > 0) {
       result.globalEvidence = mergeClosureBinaryGlobalEvidence(result.globalEvidence, binaryEvidenceEntries);
     }
+  }
+  if (namedGlobalPreludeLines.length > 0) {
+    // Append inside the stripped standalone-globals section (it is the last
+    // block of `globalPrelude` when present).
+    const last = globalPrelude[globalPrelude.length - 1];
+    const inStrippedSection = globalPrelude.some((item) => isStandaloneGlobalPreludeComment(item.text))
+      && (isStandaloneGlobalPreludeDeclaration(last?.text) || isStandaloneGlobalPreludeComment(last?.text));
+    if (!inStrippedSection) {
+      globalPrelude.push({ kind: 'decl', indent: 0, text: STANDALONE_GLOBALS_COMMENT, row: null, addr: null, note: null, source: entrySource });
+    }
+    globalPrelude.push(...namedGlobalPreludeLines);
   }
 
   const idUsedAsType = sigTypes.has('id')

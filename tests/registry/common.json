@@ -42,6 +42,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/reg-named-global-storage.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/analysis-query-api.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

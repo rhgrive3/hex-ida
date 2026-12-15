@@ -411,6 +411,14 @@ HANDLERS.mov = (o, ops) => {
       'x29 をたどると「どの関数がどの関数を呼んだか」が分かるので、クラッシュログの呼び出し履歴はこれで作られます。',
       'The standard second line of a prologue. Chained x29 values are what a crash log’s backtrace walks.'));
     o.terms = ['framepointer', 'prologue', 'stack'];
+  } else if (d && s && s.cls === 'zr') {
+    // `mov x10, xzr` reads the zero register: it sets the destination to 0,
+    // it does not "copy" a register that could hold some other value.
+    o.pseudo = opShort(d) + ' = 0';
+    o.summary = J(
+      opShort(d) + ' に 0 を入れる（' + opShort(s) + ' は常に 0 を読むゼロレジスタ）。',
+      'Set ' + opShort(d) + ' to 0 (' + opShort(s) + ' is the zero register, which always reads 0).');
+    o.terms = ['register'];
   } else {
     o.summary = J(
       opShort(s) + ' の中身を ' + opShort(d) + ' へコピーする。' + opShort(s) + ' は変わらない。',

@@ -1906,8 +1906,31 @@ export function renderMemoryLocation(loc, inst, ctx) {
     return stackName(ctx, loc);
   }
   if (loc.kind === MK.GLOBAL) {
+    const fallback = `global_${hex(loc.address)}`;
     const name = ctx.opts.symbolFor?.(loc.address);
-    return name ? safeIdent(name, `global_${hex(loc.address)}`) : `global_${hex(loc.address)}`;
+    const rendered = name ? safeIdent(name, fallback) : fallback;
+    // REG-NAMED-GLOBAL-STORAGE (found by running the app on a static ARM64
+    // ELF: `int bump(void){ return ++g_counter; }`). A symbol-named global has
+    // no `global_` spelling, so the public C closure could not tell it from an
+    // undeclared temporary and declared `uint64 g_counter;` inside the body;
+    // the IDA view then dropped the store to that "local". The emitter is the
+    // only authority that knows this identifier names global storage, so it
+    // records name -> address and access width for the closure.
+    // Regression: tests/reg-named-global-storage.test.mjs.
+    const address = typeof loc.address === 'bigint' ? loc.address
+      : (Number.isSafeInteger(loc.address) ? BigInt(loc.address) : null);
+    if (rendered !== fallback && address != null && ctx.renderedGlobals instanceof Map) {
+      const size = Number(loc.size ?? inst?.size ?? 0);
+      const prior = ctx.renderedGlobals.get(rendered);
+      if (!prior) {
+        ctx.renderedGlobals.set(rendered, { address, sizes: new Set(size > 0 ? [size] : []) });
+      } else if (prior.address === address) {
+        if (size > 0) prior.sizes.add(size);
+      } else {
+        prior.conflict = true;
+      }
+    }
+    return rendered;
   }
   const addr = inst?.addr || {};
   if (loc.kind === MK.UNKNOWN) {
@@ -5338,6 +5361,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     returnInsts: (ir.instructions || []).filter((i) => i.op === OP.RET),
     exprCache: new Map(), exprActive: new Set(), exprNodes: 0,
     callCache: new Map(), depSourceCache: new Map(), validationBatch: null,
+    renderedGlobals: new Map(),
     callByRow: (() => {
       const map = new Map();
       for (const c of model.calls || []) {
@@ -5619,7 +5643,12 @@ export function decompileSemantic(model, rawOpts = {}) {
   const result = bindConditionalRegionHistory(bindStatementRenderHistory(bindStatementRenderHistory(bindStoreRenderHistory(bindSuppressionHistory({
     lines, signature, types, summary: summarize(body, ctx), pseudocode: pseudocode(lines),
     evidence: ctx.evidence, warnings, labels: new Set(body.filter((l) => l.kind === 'label').map((l) => l.text.replace(/:$/, ''))),
-    coverage, ir, ctx: { runtime, suppressed: ctx.suppressed, inductions: ctx.inductions, emittedInductionNames: ctx.emittedInductionNames || new Map(), irPrimary: true, unknownInstructions: ctx.unknown, phase8Optimize: opts.phase8Optimize === true },
+    coverage, ir, ctx: { runtime, suppressed: ctx.suppressed, inductions: ctx.inductions, emittedInductionNames: ctx.emittedInductionNames || new Map(), irPrimary: true, unknownInstructions: ctx.unknown, phase8Optimize: opts.phase8Optimize === true,
+      renderedGlobals: Object.freeze([...ctx.renderedGlobals].map(([name, entry]) => Object.freeze({
+        name,
+        address: entry.conflict ? null : entry.address,
+        size: !entry.conflict && entry.sizes.size === 1 ? [...entry.sizes][0] : null,
+      }))) },
     semantic: true,
     ...(lossReasons.length ? { completeness:'partial', partial:true, lossReasons } : {}),
     objcSyntax: opts?.objcSyntax === 'c' ? 'c' : 'objc',
