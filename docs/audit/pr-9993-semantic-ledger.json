@@ -2238,7 +2238,7 @@
     {
       "batch": 4,
       "path": "js/analysis/types/core/dirty-cone.js",
-      "blob": "61868e68e85579e01acb6ad771368ece7791ae88",
+      "blob": "9ad60f55661a91da8f8950aceaa9afe3e61799ef",
       "priorStatus": "review",
       "unresolvedEdits": 2,
       "status": "contract_reconciled_round67",
@@ -2251,12 +2251,19 @@
         "testedBlob": "61868e68e85579e01acb6ad771368ece7791ae88",
         "replay": "docs/audit/repro-pr-9993-dirty-cone.mjs",
         "replayBlob": "ab38a2e5c5cfa93f8ab0430b32c8fe6e810ff52a"
+      },
+      "round78Refresh": {
+        "head": "ca51e448d374060afdd6ff5797bd66507d61c58f",
+        "testedBlob": "9ad60f55661a91da8f8950aceaa9afe3e61799ef",
+        "replay": "docs/audit/repro-pr-9993-document-index.mjs",
+        "replayBlob": "91bd559467401be9b95c59b9181228d55282435b",
+        "note": "Document replacement clears the same owned index object to preserve viewer/transaction references and isolate per-document restore. Earlier row replays also passed."
       }
     },
     {
       "batch": 6,
       "path": "js/analysis/types/core/dirty-cone.js",
-      "blob": "71a4f198cc7aa8b99228761eb1f93b0e480735ed",
+      "blob": "9ad60f55661a91da8f8950aceaa9afe3e61799ef",
       "priorStatus": "review",
       "unresolvedEdits": 7,
       "status": "contract_reconciled_round74",
@@ -2271,12 +2278,19 @@
         "replayBlob": "97b5a36439f9f277227a669a1aa7bbf228ccc235",
         "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
         "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      },
+      "round78Refresh": {
+        "head": "ca51e448d374060afdd6ff5797bd66507d61c58f",
+        "testedBlob": "9ad60f55661a91da8f8950aceaa9afe3e61799ef",
+        "replay": "docs/audit/repro-pr-9993-document-index.mjs",
+        "replayBlob": "91bd559467401be9b95c59b9181228d55282435b",
+        "note": "Document replacement clears the same owned index object to preserve viewer/transaction references and isolate per-document restore. Earlier row replays also passed."
       }
     },
     {
       "batch": 8,
       "path": "js/analysis/types/core/dirty-cone.js",
-      "blob": "71a4f198cc7aa8b99228761eb1f93b0e480735ed",
+      "blob": "9ad60f55661a91da8f8950aceaa9afe3e61799ef",
       "priorStatus": "review",
       "unresolvedEdits": 6,
       "status": "contract_reconciled_round74",
@@ -2291,12 +2305,19 @@
         "replayBlob": "97b5a36439f9f277227a669a1aa7bbf228ccc235",
         "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
         "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      },
+      "round78Refresh": {
+        "head": "ca51e448d374060afdd6ff5797bd66507d61c58f",
+        "testedBlob": "9ad60f55661a91da8f8950aceaa9afe3e61799ef",
+        "replay": "docs/audit/repro-pr-9993-document-index.mjs",
+        "replayBlob": "91bd559467401be9b95c59b9181228d55282435b",
+        "note": "Document replacement clears the same owned index object to preserve viewer/transaction references and isolate per-document restore. Earlier row replays also passed."
       }
     },
     {
       "batch": 4,
       "path": "js/analysis/types/core/global-type-map.js",
-      "blob": "19a5a2b208b3408542f52f129b6c723cb0d40a0c",
+      "blob": "d1ea6695b7ee8e4738dfc42111e80a401ac369e4",
       "priorStatus": "review",
       "unresolvedEdits": 4,
       "status": "contract_reconciled_round74",
@@ -2311,12 +2332,19 @@
         "replayBlob": "5b36ceb54cf2841f519ef151d7fe3d028e39f95b",
         "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
         "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      },
+      "round78Refresh": {
+        "head": "ca51e448d374060afdd6ff5797bd66507d61c58f",
+        "testedBlob": "d1ea6695b7ee8e4738dfc42111e80a401ac369e4",
+        "replay": "docs/audit/repro-pr-9993-document-index.mjs",
+        "replayBlob": "91bd559467401be9b95c59b9181228d55282435b",
+        "note": "Document replacement clears the same owned index object to preserve viewer/transaction references and isolate per-document restore. Earlier row replays also passed."
       }
     },
     {
       "batch": 6,
       "path": "js/analysis/types/core/global-type-map.js",
-      "blob": "19a5a2b208b3408542f52f129b6c723cb0d40a0c",
+      "blob": "d1ea6695b7ee8e4738dfc42111e80a401ac369e4",
       "priorStatus": "review",
       "unresolvedEdits": 4,
       "status": "contract_reconciled_round74",
@@ -2331,12 +2359,19 @@
         "replayBlob": "5b36ceb54cf2841f519ef151d7fe3d028e39f95b",
         "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
         "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      },
+      "round78Refresh": {
+        "head": "ca51e448d374060afdd6ff5797bd66507d61c58f",
+        "testedBlob": "d1ea6695b7ee8e4738dfc42111e80a401ac369e4",
+        "replay": "docs/audit/repro-pr-9993-document-index.mjs",
+        "replayBlob": "91bd559467401be9b95c59b9181228d55282435b",
+        "note": "Document replacement clears the same owned index object to preserve viewer/transaction references and isolate per-document restore. Earlier row replays also passed."
       }
     },
     {
       "batch": 8,
       "path": "js/analysis/types/core/global-type-map.js",
-      "blob": "19a5a2b208b3408542f52f129b6c723cb0d40a0c",
+      "blob": "d1ea6695b7ee8e4738dfc42111e80a401ac369e4",
       "priorStatus": "review",
       "unresolvedEdits": 5,
       "status": "contract_reconciled_round74",
@@ -2351,6 +2386,13 @@
         "replayBlob": "5b36ceb54cf2841f519ef151d7fe3d028e39f95b",
         "registeredReplay": "tests/v6-track07-dirty-cone-recovery.test.mjs",
         "registeredReplayBlob": "d5bba4eddebeae2fa95a2ae3c359b9f107b97ad6"
+      },
+      "round78Refresh": {
+        "head": "ca51e448d374060afdd6ff5797bd66507d61c58f",
+        "testedBlob": "d1ea6695b7ee8e4738dfc42111e80a401ac369e4",
+        "replay": "docs/audit/repro-pr-9993-document-index.mjs",
+        "replayBlob": "91bd559467401be9b95c59b9181228d55282435b",
+        "note": "Document replacement clears the same owned index object to preserve viewer/transaction references and isolate per-document restore. Earlier row replays also passed."
       }
     },
     {
@@ -12530,5 +12572,14 @@
     "remaining": 172,
     "provisional": 0,
     "execution": "Local integration 14/14, registry 5043/5043. Two 972-case synthetic assignment matrices preserve optimum and stable identity order."
+  },
+  "round78": {
+    "head": "ca51e448d374060afdd6ff5797bd66507d61c58f",
+    "previousLedger": "4c8d40572f31d47d94cbc80613da582dc4c89962",
+    "resolvedUnresolved": 0,
+    "resolvedProvisional": 0,
+    "remaining": 172,
+    "provisional": 0,
+    "execution": "Local workbench/Track7 Node integration 15/15, alternate synthetic document restore 3/3, zero stale entries or unexpected writes. Removes leakage across documents, no new historical ledger closure."
   }
 }

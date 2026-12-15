@@ -42,6 +42,13 @@ export class GlobalTypeMap {
     this._sortedDirty = false;
   }
 
+  clear() {
+    this.entries.clear();
+    this._sortedVas.length = 0;
+    this._prefixMaxEnd.length = 0;
+    this._sortedDirty = false;
+  }
+
   _ensureSorted() {
     if (!this._sortedDirty) return;
     this._sortedVas = [...this.entries.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));

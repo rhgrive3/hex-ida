@@ -2592,11 +2592,9 @@ export class V6Workbench {
     this._progressiveVirtualTree = null;
     this._progressiveVirtualTreeKey = null;
     this._clearRecoveryStores();
-    if (this.globalTypeMap) {
-      this.globalTypeMap.entries?.clear?.();
-      if (Array.isArray(this.globalTypeMap._sortedVas)) this.globalTypeMap._sortedVas.length = 0;
-      this.globalTypeMap._sortedDirty = false;
-    }
+    // Transactions and the viewer retain these objects across document changes.
+    this.dirtyCone.clear();
+    this.globalTypeMap.clear();
     this.displayHints = Object.create(null);
     this.pinnedMasks = Object.create(null);
     this._hexsigHubLoader = clearInjectedHexSigLoader ? null : this._injectedHexSigHubLoader;
@@ -3109,7 +3107,6 @@ export class V6Workbench {
         });
       }
       this.closeActivePopover();
-      this.dirtyCone?.clear?.();
       this.typeTx?.clear?.();
       this.manualRecoveryController?.loadState?.({});
       this.typeEditController?.reset?.();
@@ -4192,7 +4189,6 @@ export class V6Workbench {
     this._hexsigHubLoader = null;
     this._binaryKey = null;
     this._binarySha256 = null;
-    this.dirtyCone?.clear?.();
     this.typeTx?.clear?.();
     this.manualRecoveryController?.loadState?.({});
     this.typeEditController?.reset?.();

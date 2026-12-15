@@ -44,6 +44,15 @@ export class DirtyConeIndex {
     this.pinMasks = new Map();
   }
 
+  clear() {
+    this.calleesOf.clear();
+    this.callersOf.clear();
+    this.structRefs.clear();
+    this.globalRefs.clear();
+    this.polymorphicFuncs.clear();
+    this.pinMasks.clear();
+  }
+
   addCallEdge(callerId, calleeId) {
     if (callerId === undefined || calleeId === undefined) return;
     addToSetMap(this.calleesOf, callerId, calleeId);
