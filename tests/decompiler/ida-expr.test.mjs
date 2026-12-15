@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { tidyExpressions } from '../../js/decompiler/ida-expr.js';
+import { __test, tidyExpressions } from '../../js/decompiler/ida-expr.js';
 
 function runTidy({ sig = 'int f(int a, int b)', params = [], decls = [], stmts = [], ret = 'int', globalTypes = null }) {
   const sigRec = { kind: 'sig', code: sig, indent: 0 };
@@ -882,4 +882,98 @@ test('W7-L2 safety: preserves POSIX < 0 / >= 0 casts, unsigned array reads, and 
   assert.match(out.stmts[2], /\(int\)listen\(/);
   assert.match(out.stmts[3], /\(unsigned __int64\)stack_buf/);
   assert.match(out.stmts[6], /\(int\)recv\(/);
+});
+
+// The registry can run the native engine. Exercise the fallback itself here.
+function testJS(name, fn) {
+  test(name, () => {
+    const saved = globalThis.HEX_ENGINE;
+    const hadEngine = Object.hasOwn(globalThis, 'HEX_ENGINE');
+    try {
+      globalThis.HEX_ENGINE = 'js';
+      fn();
+    } finally {
+      if (hadEngine) globalThis.HEX_ENGINE = saved;
+      else delete globalThis.HEX_ENGINE;
+    }
+  });
+}
+
+testJS('JS fallback respects product and shift precedence', () => {
+  for (const [source, expected] of [
+    ['(a * b) >> c', 'a * b >> c'],
+    ['a << (b / c)', 'a << b / c'],
+    ['(a % b) << c', 'a % b << c'],
+    ['(a + b) << c', '(a + b) << c'],
+    ['(a >> b) * c', '(a >> b) * c'],
+    ['a >> (b >> c)', 'a >> (b >> c)'],
+  ]) {
+    const tree = __test.parseExpr(source, () => true);
+    assert.equal(__test.print(tree), expected);
+    assert.deepEqual(__test.parseExpr(expected, () => true), tree);
+  }
+});
+
+testJS('JS fallback handles local shifts before rendering starts', () => {
+  for (const stmts of [['return v << 40;'], ['v <<= 0x1Fu;', 'return v;']]) {
+    const decls = ['unsigned __int64 v = x;'];
+    const out = runTidy({
+      sig: 'unsigned __int64 probe(unsigned __int64 x)',
+      ret: 'unsigned __int64', params: [['x', 'unsigned __int64']], decls, stmts,
+    });
+    assert.deepEqual(out.decls, decls);
+    assert.deepEqual(out.stmts, stmts);
+  }
+});
+
+testJS('JS fallback retains shift signedness except at a direct unsigned sink', () => {
+  const stmts = [
+    'y = (int32_t)(x & 0x7FFFFFFFu) >> 1;',
+    'y = (int)(1 & x) >> 0x1Fu;',
+    'y = ((int32_t)(x & 1) >> 1) - 1 < 0;',
+    'y = (int32_t)(x & 0x80000000u) >> 1;',
+    'y = (int32_t)(x & 1) >> c;',
+    'y = (int32_t)((x | 1u) & 1) >> 1;',
+    'return (int32_t)(x & 1) >> 1;',
+  ];
+  const out = runTidy({
+    sig: 'int f(unsigned int x, unsigned int c)', params: [['x', 'unsigned int'], ['c', 'unsigned int']],
+    decls: ['unsigned int y;'], stmts,
+  });
+  assert.deepEqual(out.stmts, ['y = (x & 0x7FFFFFFFu) >> 1;', 'y = (1 & x) >> 0x1Fu;', ...stmts.slice(2)]);
+  const opposite = 'return ((unsigned int)(a & 1) >> 1) - 1 < 0;';
+  assert.equal(runTidy({ sig: 'int f(int a)', params: [['a', 'int']], stmts: [opposite] }).stmts[0], opposite);
+  const assignment = 'y = (int32_t)(x & 1) >> 1;';
+  for (const type of ['int', 'unsigned long long']) {
+    const probe = runTidy({
+      sig: 'int f(unsigned int x)', params: [['x', 'unsigned int']],
+      decls: [type + ' y;'], stmts: [assignment, 'return (unsigned int)y;'],
+    });
+    assert.equal(probe.stmts[0], assignment);
+  }
+});
+
+testJS('JS fallback does not shrink a shift to fewer bits than its count requires', () => {
+  const f = { sig: 'int f(unsigned long long x, unsigned int c)', params: [['x', 'unsigned long long'], ['c', 'unsigned int']] };
+  const decls = ['unsigned long long v = x;'];
+  for (const stmts of [
+    ['v <<= 40;', 'return (unsigned int)v;'],
+    ['return (unsigned int)((v + 1) << 32);'],
+    ['return (unsigned int)(v << (c & 63));'],
+    ['v <<= c;', 'return (unsigned int)v;'],
+    ['return (unsigned int)(v >> 40);'],
+  ]) {
+    const out = runTidy({ ...f, decls, stmts });
+    assert.equal(out.sig, f.sig);
+    assert.deepEqual(out.decls, decls);
+  }
+  for (const count of ['31', '(c & 31)']) {
+    const narrow = runTidy({ ...f, decls, stmts: ['v <<= ' + count + ';', 'return (int)v;'] });
+    assert.deepEqual(narrow.decls, ['unsigned int v = x;']);
+  }
+  const cast = runTidy({
+    sig: 'int f(unsigned int x)', params: [['x', 'unsigned int']],
+    stmts: ['return (unsigned int)((unsigned long long)x << 40);'],
+  });
+  assert.equal(cast.stmts[0], 'return (unsigned long long)x << 40;');
 });
