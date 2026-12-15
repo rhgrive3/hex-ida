@@ -4637,6 +4637,44 @@ static bool w_select_may_target_local_literal(const IrCBackendInput& input, uint
   return false;
 }
 
+// #10016 / 4933060031, test_sparse_stack_window. A branch can skip
+// the sole transfer entirely. Only a path back to that call can read
+// earlier callee writes outside the caller's accessed prefix.
+static bool transfer_runs_at_most_once(const IrCBackendInput& input, uint32_t block,
+                                       hex::Arena& scratch) {
+  if (block >= input.block_count) return false;
+  hex::ArenaScope scope(scratch);
+  auto* seen = hex::arena_alloc_zeroed<uint8_t>(scratch, input.block_count);
+  auto* work = hex::arena_alloc_zeroed<uint32_t>(scratch, input.block_count);
+  if (!seen || !work) return false;
+  uint32_t n = 0u;
+  auto visit = [&](int32_t target) {
+    if (target < 0 || static_cast<uint32_t>(target) >= input.block_count ||
+        static_cast<uint32_t>(target) == block) return false;
+    if (!seen[target]) {
+      seen[target] = 1u;
+      work[n++] = static_cast<uint32_t>(target);
+    }
+    return true;
+  };
+  work[n++] = block;
+  while (n) {
+    const auto& term = input.block_terms[work[--n]];
+    switch (term.op) {
+      case TERM_BR:
+        if (!visit(term.succ_true)) return false;
+        break;
+      case TERM_COND_FLAG: case TERM_COND_ZERO: case TERM_COND_BIT:
+        if (!visit(term.succ_true) || !visit(term.succ_false)) return false;
+        break;
+      case TERM_RET: case TERM_TAILCALL: case TERM_TRAP:
+        break;
+      default: return false;
+    }
+  }
+  return true;
+}
+
 // #10016, test_jump_table_and_unresolvable_local_branch, corpus 1393,
 // 2070. ADR + a scaled byte/halfword or signed word from a table gives
 // a target expression even without the table bytes. Only a recovered
@@ -4661,6 +4699,24 @@ static bool is_relative_table_branch(const IrCBackendInput& input, uint32_t coun
     offset = get(offset->src0);
   }
   if (!offset || offset->op != OP_MEM_LOAD || offset->reg_class != REG_CLASS_GP) return false;
+  // #10016 / 4933060009, test_jump_table_and_unresolvable_local_branch.
+  // A displacement from LDRB [X1] is a scalar field. Require the
+  // effective address to include a dynamic index into a static table.
+  const auto* addr = get(offset->src0);
+  if (!addr || addr->op != OP_ADD || addr->width != 64u) return false;
+  const auto* table = get(addr->src0);
+  const auto* index = get(addr->src1);
+  // ADRP with a page offset can lower as (page + offset) + index
+  // or (page + index) + offset. Strip exactly one constant addend.
+  if (table && table->op == OP_ADD && table->width == 64u) {
+    const auto* part = get(table->src1);
+    if (!part || !index) return false;
+    if (index->op == OP_CONST) index = part;
+    else if (part->op != OP_CONST) return false;
+    table = get(table->src0);
+  }
+  if (!table || table->op != OP_ADDR_GLOBAL || !index ||
+      index->op == OP_CONST || index->op == OP_ADDR_GLOBAL) return false;
   const bool sign = (offset->mem_flags & IR_MEM_SIGNED) || offset->is_signed_hint;
   return scaled ? (!sign && offset->width == 32u && (offset->mem_bytes == 1u || offset->mem_bytes == 2u))
                 : (sign && offset->width == 64u && offset->mem_bytes == 4u);
@@ -5489,6 +5545,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool unresolved_saved_stack = false;
   bool private_call_frame = false;
   uint32_t stack_transfer_count = 0u;
+  uint32_t transfer_block = input.block_count;
   bool stack_arg_candidates = false;
   uint32_t indirect_targets = 0u;
   uint32_t mirrored_gp = 0u;
@@ -5503,6 +5560,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (site.outgoing_frame_bytes && !config.display_abi_gaps) {
         private_call_frame = true;
         ++stack_transfer_count;
+        if (site.call_inst_id < inst_count) transfer_block = input.insts[site.call_inst_id].block;
         // #10016, test_opaque_stack_chain. An entry X19 used only
         // as BLR's target cannot also supply a spill slot. The entry
         // shim already passes saved GP registers outside the public ABI.
@@ -6133,8 +6191,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           // #10016 / 4931948641, test_opaque_stack_chain. Only one
           // non-repeating transfer can discard writes beyond that bound.
           // Another call (including the next iteration) can read them.
-          if (private_prefix && stack_transfer_count == 1u && !sp_exposed &&
-              end_off > min_off && end_off < -16)
+          if (stack_transfer_count == 1u && !sp_exposed && end_off > min_off && end_off < -16 &&
+              (private_prefix || transfer_runs_at_most_once(input, transfer_block, scratch_arena)))
             private_stack_bytes = (static_cast<uint32_t>(static_cast<int64_t>(frame_size) + end_off) + 15u) & ~15u;
           // A dense or aliased frame cannot use the compact layout.
           // Do not accept a bridge that would duplicate a large stack

@@ -7602,6 +7602,25 @@ static void test_private_gp_save_area() {
 // record is not 64 KiB of stacked arguments. A later load from SP+40
 // still requires copy-back even if the only explicit store is at SP+8.
 static void test_sparse_stack_window() {
+  // #10016 / 4933060031. Skipping the only BL is safe. A back edge
+  // to that same BL could consume writes outside the 16-byte prefix.
+  for (bool repeat : {false, true}) {
+    const uint32_t words[] = {
+        enc_sub_sp(16u), enc_stp_x_off(29u, 30u, 31u, 0u), enc_add_x_sp(29u, 0u),
+        enc_sub_sp(16u) | (1u << 22u), enc_str_x_sp(1u, 8u), enc_mov_x(0u, 2u),
+        enc_cbz(0u, 3), enc_bl(32), repeat ? enc_cbz(0u, -1) : 0xd503201fu,
+        enc_ldr_x_sp(0u, 8u), enc_add_sp(16u) | (1u << 22u),
+        enc_ldp_x_off(29u, 30u, 31u, 0u), enc_add_sp(16u), enc_ret()};
+    IrV2Result r{};
+    const auto st = recompile_x8_calls(words, r);
+    if (repeat) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    } else {
+      CHECK(st == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "uint8_t stack_frame[16];"));
+      CHECK(std::strstr(r.text, "stack_frame, 16, 65520}"));
+    }
+  }
   for (unsigned offset : {8u, 40u, 4096u}) {
     const uint32_t words[] = {
         enc_sub_sp(16u), enc_stp_x_off(29u, 30u, 31u, 0u), enc_add_x_sp(29u, 0u),
