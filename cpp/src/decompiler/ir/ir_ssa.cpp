@@ -9645,8 +9645,17 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     // 3. Side-effect-aware Dead-Code Elimination
     hex::mem_set(live, 0, ni);
     uint32_t wt = 0u;
-    auto mark_live = [&](uint32_t v) {
-      if (v != kNoVal && v < ni && !live[v]) {
+    // #10016, test_recursive_saved_input: the next invocation reads
+    // X19 even when its current PHI has no other users. A store of X19
+    // solely for a proven spill/restore (idx 3950) is not an input.
+    uint32_t saved_gp = 0u;
+    auto mark_live = [&](uint32_t v, bool spill = false) {
+      if (v >= ni) return;
+      const IrInst& def = fn.insts[v];
+      if (!spill && def.op == OP_CALLEE_SAVED && def.reg_class == REG_CLASS_GP &&
+          def.imm >= 19u && def.imm <= 28u)
+        saved_gp |= 1u << def.imm;
+      if (!live[v]) {
         live[v] = 1u;
         work[wt++] = v;
       }
@@ -9812,7 +9821,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
         }
       } else {
         mark_live(ins.src0);
-        mark_live(ins.src1);
+        mark_live(ins.src1, ins.op == OP_MEM_STORE && (ins.mem_flags & IR_MEM_CALLEE_SPILL));
         mark_live(ins.src2);
       }
       mark_live(ins.mem_token);
@@ -9834,6 +9843,7 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
     }
     if (!has_unprototyped_self) break;
     const uint32_t before = wt;
+    const uint32_t before_saved = saved_gp;
     uint32_t gp_count = 0u, fp_count = 0u;
     for (uint32_t i = 0u; i < ni; ++i) {
       const IrInst& v = fn.insts[i];
@@ -9848,10 +9858,14 @@ HexStatus optimize_arm64_ssa(hex::Arena& arena, SsaFunction& fn) {
       const IrInst& ins = fn.insts[sn.call_inst];
       if (!is_self_call(ins) || resolve_call_root_info(sn.call_inst, ins).proto_known) continue;
       for (uint32_t r = 0u; r < gp_count; ++r) mark_live(sn.gp[r]);
+      for (uint32_t r = 19u; r <= 28u; ++r)
+        if (saved_gp & (1u << r)) mark_live(sn.gp[r]);
       for (uint32_t r = 0u; r < fp_count && r < kCallSnapVecRegs; ++r) mark_live(sn.vec[r]);
     }
-    // Every repeat adds at least one live SSA node: bounded by ni.
-    if (wt == before) break;
+    // A live spill can acquire a second use via a different saved
+    // register. Reach a fixed point over both SSA nodes and the ten bits.
+    fn.recursive_saved_gp_mask = saved_gp;
+    if (wt == before && saved_gp == before_saved) break;
     }
 
     for (uint32_t i = 0u; i < ni; ++i) {

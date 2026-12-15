@@ -1695,6 +1695,15 @@ struct LoweringCtx {
                               args, argc, load ? elem_ty : CType::u(32u), pc, blk);
   }
 
+  CExpr* unknown_post_call_gp(uint64_t call_pc, uint32_t reg, uint64_t pc, uint32_t blk) const {
+    CExpr* args[] = {
+        builder->make_const_int(call_pc, CType::u(64u), false, true, pc, blk),
+        builder->make_const_int(reg, CType::u(32u), false, false, pc, blk)};
+    post_call_gp_used = true;
+    return builder->make_call(hex::StringView("__hex_unknown_post_call_x"),
+                              args, 2u, CType::u(64u), pc, blk);
+  }
+
   CExpr* build_call_expr(uint32_t idx, uint32_t depth) const {
     const SsaCallSite* site = find_call_site(call_abi, idx);
     const bool stack_unknown = site && site->unprototyped_stack_args_unknown;
@@ -1905,6 +1914,22 @@ struct LoweringCtx {
       for (uint32_t a = 0u; a < lc->msg_arg_count; ++a) arg_buf[2u + a] = operands[1u + a];
       return builder->make_call(hex::StringView(callee, cstr_len_bounded(callee, 32u)),
                                 arg_buf, operand_count + 1u, ret_ty, ins.pc, ins.block);
+    }
+
+    // The enclosing function fixes the register order of a recursive call.
+    uint32_t self_gp = 0u, self_fp = 0u;
+    if (self_call && name_table && self_fp_widths) {
+      for (uint32_t k = 0u; k < name_table->var_count; ++k) {
+        const IrVarNameEntry& v = name_table->vars[k];
+        if (v.kind != IR_VAR_PARAM) continue;
+        if (v.slot <= kSlotX0 + 7u) {
+          const uint32_t n = v.slot - kSlotX0 + 1u;
+          if (n > self_gp) self_gp = n;
+        } else if (v.slot >= kSlotV0 && v.slot <= kSlotV0 + 7u) {
+          const uint32_t n = v.slot - kSlotV0 + 1u;
+          if (n > self_fp) self_fp = n;
+        }
+      }
     }
 
     // Collect arguments for normal / indirect calls.
@@ -2149,11 +2174,17 @@ struct LoweringCtx {
                 }
               }
             }
-            if (!has_later_valid) {
+            // #10016, idx 3064, test_recursive_trailing_gp_holes: after
+            // BL, the call back to a three-parameter function has only X0.
+            // Display must keep X1 and X2 as unknowns in their original
+            // slots. Without a matching GP-only signature the tail is a guess.
+            const bool self_gp_slot = display_abi_gaps && self_call && !self_fp &&
+                                      self_gp == ins.call_arg_cnt;
+            if (!has_later_valid && !self_gp_slot) {
               // Trailing uninitialized/clobbered slots: truncate the guessed list.
               break;
             }
-            if (!has_later_gp && aid != kNoVal && aid < inst_count &&
+            if (!self_gp_slot && !has_later_gp && aid != kNoVal && aid < inst_count &&
                 insts[aid].reg_class == REG_CLASS_GP) {
               // Trailing GP missing slot followed only by FP args: drop without shifting FP bank.
               if (!counted_guessed && guessed_call_count) {
@@ -2166,12 +2197,12 @@ struct LoweringCtx {
             // a literal zero. Preserve its bank and position for Display.
             // See test_unprototyped_args_preserve_aligned_register_hole.
             arg_src[argc] = kNoVal;
-            const CType hole_type = has_later_gp ? CType::u(64u) : CType::f(later_fp_width);
+            const CType hole_type = (self_gp_slot || has_later_gp) ? CType::u(64u) : CType::f(later_fp_width);
             // #10016: keep each unknown input explicit and typed. The
             // two FP views can occur at different calls in one function.
             auto label = hex::StringView("?");
             if (display_abi_gaps) {
-              if (has_later_gp) {
+              if (self_gp_slot || has_later_gp) {
                 unknown_gp_arg = true;
                 label = hex::StringView("__unknown_gp");
               } else {
@@ -2488,26 +2519,14 @@ struct LoweringCtx {
         *self_arity = argc;
       }
       if (self_fp_widths) {
-        uint32_t gp = 0u, fp = 0u;
-        for (uint32_t k = 0u; k < name_table->var_count; ++k) {
-          const IrVarNameEntry& v = name_table->vars[k];
-          if (v.kind != IR_VAR_PARAM) continue;
-          if (v.slot <= kSlotX0 + 7u) {
-            const uint32_t n = v.slot - kSlotX0 + 1u;
-            if (n > gp) gp = n;
-          } else if (v.slot >= kSlotV0 && v.slot <= kSlotV0 + 7u) {
-            const uint32_t n = v.slot - kSlotV0 + 1u;
-            if (n > fp) fp = n;
-          }
-        }
-        bool canonical = argc == gp + fp;
+        bool canonical = argc == self_gp + self_fp;
         if (site && site->has_proto) {
           using Kind = hex::decomp::ir::CallArgBindingKind;
           canonical = canonical && site->arg_count == argc;
           for (uint32_t k = 0u; canonical && k < argc; ++k) {
             const auto& b = site->abi.args[k];
-            const auto bank = k < gp ? hex::abi::RegBank::GP : hex::abi::RegBank::FP;
-            const uint32_t reg = k < gp ? k : k - gp;
+            const auto bank = k < self_gp ? hex::abi::RegBank::GP : hex::abi::RegBank::FP;
+            const uint32_t reg = k < self_gp ? k : k - self_gp;
             canonical = b.kind == Kind::REG && b.reg_count == 1u &&
                         b.regs[0].bank == bank && b.regs[0].index == reg;
           }
@@ -2515,8 +2534,8 @@ struct LoweringCtx {
         if (!canonical) {
           if (unknown_arg_count) ++*unknown_arg_count;
         } else {
-          for (uint32_t k = 0u; k < fp; ++k) {
-            const CExpr* arg = arg_buf[gp + k];
+          for (uint32_t k = 0u; k < self_fp; ++k) {
+            const CExpr* arg = arg_buf[self_gp + k];
             const uint8_t width =
                 (arg && arg->type.ptr_depth == 0u)
                     ? (arg->type.kind == CTYPE_FLOAT &&
@@ -2538,8 +2557,8 @@ struct LoweringCtx {
             else if (known != width) known = 255u;
             // A Q parameter is declared hex_vec128_t; pass the body's bits as that type.
             if (width == 128u && arg->type.kind == CTYPE_UINT) {
-              arg_buf[gp + k] = builder->make_bit_cast(
-                  CType::custom(hex::StringView("hex_vec128_t", 12u), 128u), arg_buf[gp + k], ins.pc, ins.block);
+              arg_buf[self_gp + k] = builder->make_bit_cast(
+                  CType::custom(hex::StringView("hex_vec128_t", 12u), 128u), arg_buf[self_gp + k], ins.pc, ins.block);
             }
           }
         }
@@ -4378,12 +4397,7 @@ struct LoweringCtx {
             ins.reg_class == REG_CLASS_GP && ins.width == 64u && ins.imm >= 4u && ins.imm <= 17u &&
             ins.src0 < inst_count && insts[ins.src0].block == blk &&
             (insts[ins.src0].op == OP_CALL || insts[ins.src0].op == OP_ICALL)) {
-          CExpr* args[] = {
-              builder->make_const_int(insts[ins.src0].pc, CType::u(64u), false, true, pc, blk),
-              builder->make_const_int(ins.imm, CType::u(32u), false, false, pc, blk)};
-          post_call_gp_used = true;
-          return builder->make_call(hex::StringView("__hex_unknown_post_call_x"),
-                                    args, 2u, CType::u(64u), pc, blk);
+          return unknown_post_call_gp(insts[ins.src0].pc, static_cast<uint32_t>(ins.imm), pc, blk);
         }
         // Reuse the one evaluated call result, but only for a proven x1
         // return piece. A caller-saved x1 read alone does not prove an ABI.
@@ -4875,6 +4889,25 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       seed_phi(t.val);
     }
     if (input.fp_returns) input.fp_returns[b].for_each(seed_phi);
+  }
+  // #10016, test_recursive_saved_input: X19 at the recursive BL may
+  // be a PHI used only as an implicit input. The argument is appended
+  // after out-of-SSA, so expose its use before PHI materialization.
+  if (input.recursive_saved_gp_mask && input.call_snaps && input.code_end > input.code_begin) {
+    for (uint32_t c = 0; c < input.call_snap_count; ++c) {
+      const auto& sn = input.call_snaps[c];
+      if (sn.call_inst >= inst_count) continue;
+      const auto& call = input.insts[sn.call_inst];
+      if (call.dead || call.imm != input.code_begin ||
+          !(call.op == OP_CALL || (call.op == OP_TAILCALL && call.subop == 0u))) continue;
+      for (uint32_t r = 19u; r <= 28u; ++r) {
+        if (!(input.recursive_saved_gp_mask & (1u << r))) continue;
+        const uint32_t id = follow_copies(input.insts, inst_count, sn.gp[r]);
+        if (id >= inst_count || input.insts[id].dead) continue;
+        seed_phi(id);
+        ++use_counts[id];
+      }
+    }
   }
   // Mark-sweep backward along OP_PHI edges from all non-PHI seeds so dead
   // self-referencing loop-carried PHI cycles are never materialized.
@@ -7391,6 +7424,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.referenced_unnamed = referenced_unnamed;
 
   StructurerBlock* sblocks = hex::arena_alloc_zeroed<StructurerBlock>(scratch_arena, input.block_count);
+  // #10016, idx 3253, test_recursive_void_gp_use: BL self; B external
+  // consumes X0 after a void call. Preserve the call once, then label its
+  // unknown register state. Assigning a void expression produces invalid C.
+  auto void_self_gp_use = [&](uint32_t id) {
+    const IrInst& call = input.insts[id];
+    return call.op == OP_CALL && call.reg_class == REG_CLASS_GP && lctx.self_addr_known &&
+           call.imm == lctx.self_addr && materialized[id] && use_counts[id] &&
+           function_returns_void(input, config);
+  };
   uint32_t* blk_stmt_counts = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
   if (!sblocks || !blk_stmt_counts) {
     res.arena_oom = true;
@@ -7418,6 +7460,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                call_ret_plans->get(i).kind != kRetPlanSingleFp &&
                call_ret_plans->get(i).kind != kRetPlanVec128) {
       blk_stmt_counts[ins.block] += 1u + static_cast<uint32_t>(call_ret_plans->get(i).piece_count);
+    } else if (void_self_gp_use(i)) {
+      blk_stmt_counts[ins.block] += 2u;
     } else {
       ++blk_stmt_counts[ins.block];
     }
@@ -7818,6 +7862,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
       } else if (materialized[i] != 0u && use_counts[i] > 0u) {
         CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
+        if (void_self_gp_use(i)) {
+          blk_stmts[b][blk_stmt_written[b]++] = builder.make_expr_stmt(call_e, ins.pc, b);
+          call_e = lctx.unknown_post_call_gp(ins.pc, 0u, ins.pc, b);
+        }
         if (lhs) call_e = lctx.coerce_assign_rhs(lhs->type, call_e, ins.pc, b);
         stmt = builder.make_assign(lhs, call_e, CASSIGN_EQ, ins.pc, b);
       } else {

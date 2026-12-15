@@ -70,6 +70,7 @@ struct IrCBackendInput {
   const IrTypeMap* types = nullptr;              // W2b: value id -> IrType (value ids = inst ids)
   const SsaCallAbiTable* call_abi = nullptr;     // W2a: per-call argument / return bindings
   const SsaCallRegSnapshot* call_snaps = nullptr;  // ObjC physical-register bindings
+  uint32_t recursive_saved_gp_mask = 0u;  // Live, non-spill entry registers at self-calls.
   uint32_t call_snap_count = 0u;
 };
 

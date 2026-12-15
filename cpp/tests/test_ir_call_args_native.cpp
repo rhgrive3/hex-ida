@@ -753,6 +753,55 @@ static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const ch
   return res;
 }
 
+// #10016: the recursive callee consumes X2 at entry and X1 in ADD.
+// A preceding BL kills both. Their positions are known even at the end.
+static void test_recursive_trailing_gp_holes() {
+  const uint32_t words[] = {
+      0xb4000102u, 0xa9bf7bfdu, 0x8b010000u, enc_bl(16),
+      enc_movz_x(0, 5), enc_bl(-5), 0x91000400u, 0xa8c17bfdu, enc_ret(),
+  };
+  const auto d = decompile_words(words, 9, "rec_hole");
+  CHECK(d.validate.ok && d.text);
+  CHECK(std::strstr(d.text, "rec_hole(5, __unknown_gp, __unknown_gp)"));
+  CHECK(d.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  const auto r = decompile_words(words, 9, "rec_hole", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  CHECK(!r.validate.ok && r.validate.unknown_arg_count > 0u);
+}
+
+// #10016: the base case returns incoming X19. X1 selects whether the
+// next invocation receives the same X19 or 7. No other use keeps the PHI live.
+static void test_recursive_saved_input() {
+  const uint32_t words[] = {
+      0xb4000160u, 0xa9be4ff4u, 0xa9017bfdu, 0xb4000041u, enc_movz_x(19, 7),
+      0xd1000400u, enc_bl(-6), 0x91000400u, 0xa9417bfdu, 0xa8c24ff4u, enc_ret(),
+      0xaa1303e0u, enc_ret(),
+  };
+  for (auto mode : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+    const auto r = decompile_words(words, 13, "rec_saved", HEX_OK, mode);
+    CHECK(r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "return in_x19;"));
+    CHECK(std::strstr(r.text, "v1 = in_x19;") && std::strstr(r.text, "v1 = 7;"));
+    CHECK(std::strstr(r.text, "rec_saved(a1 - 1, a2, v1)"));
+    CHECK(!std::strstr(r.text, "__unknown_gp"));
+  }
+}
+
+// #10016, idx 3253: a void recursive call followed by a use of X0
+// must not become a C assignment of a void expression.
+static void test_recursive_void_gp_use() {
+  const uint32_t words[] = {0xa9bf7bfdu, enc_bl(-1), 0xa8c17bfdu, enc_b(48)};
+  const auto d = decompile_words(words, 4, "rec_void");
+  CHECK(d.validate.ok && d.validate.unresolved_post_call_gp && d.text);
+  const char* body = std::strchr(d.text, '{');
+  const char* call = body ? std::strstr(body, "rec_void();") : nullptr;
+  CHECK(call && !std::strstr(body, "= rec_void("));
+  CHECK(!std::strstr(call + 1, "rec_void("));
+  CHECK(std::strstr(call, "__hex_unknown_post_call_x(0x100004, 0)"));
+  CHECK(d.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN);
+  const auto r = decompile_words(words, 4, "rec_void", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  CHECK(!r.validate.ok && r.validate.unresolved_post_call_gp);
+}
+
 // #10016: a branch can consume the post-call X8 even though its value is
 // outside the standard result registers. Keep the original call and its use.
 static void test_display_post_call_gp() {
@@ -1486,6 +1535,9 @@ int main() {
   test_unprototyped_inline_args_end_at_partly_clobbered_phi();
   test_unprototyped_args_preserve_aligned_register_hole();
   test_unprototyped_args_preserve_q_candidate();
+  test_recursive_trailing_gp_holes();
+  test_recursive_saved_input();
+  test_recursive_void_gp_use();
   test_display_post_call_gp();
   test_missing_wide_candidate_at_join();
   test_unprototyped_call_may_read_saved_stack_argument();

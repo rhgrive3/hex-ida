@@ -280,6 +280,7 @@ struct SsaFunction {
 
   // Pre-call register snapshots (one per emitted OP_CALL / OP_ICALL, dominator-walk order).
   SsaCallRegSnapshot* call_snaps = nullptr;
+  uint32_t recursive_saved_gp_mask = 0u;  // Live, non-spill entry registers at self-calls.
   uint32_t num_call_snaps = 0u;
   uint32_t call_snap_cap = 0u;
 

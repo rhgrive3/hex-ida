@@ -1362,6 +1362,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_in.call_args = fn.call_args;
   backend_in.call_arg_count = fn.num_call_args;
   backend_in.call_snaps = fn.call_snaps;
+  backend_in.recursive_saved_gp_mask = fn.recursive_saved_gp_mask;
   backend_in.call_snap_count = fn.num_call_snaps;
   backend_in.block_terms = fn.terms;
   if (fn.ret_abi_ambiguous || fn.hfa_count) backend_in.fp_returns = fn.fp_returns;
