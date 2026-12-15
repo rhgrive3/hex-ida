@@ -22,7 +22,6 @@ static constexpr uint32_t kMaxWords = hex::decompiler::ir::kMaxSsaWords;
 static constexpr uint32_t kMaxNormNameLen = 128u;
 // User call prototype flag: a verified import may resolve a known library symbol.
 static constexpr uint8_t kCallProtoInferred = 1u << 1u;
-static constexpr uint8_t kCallProtoLeafEvidence = 1u << 3u;
 static constexpr uint8_t kCallProtoVerifiedImport = 1u << 2u;
 
 static inline bool is_ascii_digit(char c) {
@@ -278,7 +277,7 @@ static bool fill_proto_from_entry(
   out->ret = make_ret_type_desc(pe->ret_kind);
   // Body evidence determines the return bank. A caller-only scan cannot.
   const bool inferred = (pe->proto_flags & kCallProtoInferred) != 0u;
-  out->callee_inferred = inferred && (pe->proto_flags & kCallProtoLeafEvidence) != 0u;
+  out->callee_inferred = inferred && pe->leaf_evidence;
   out->caller_inferred = inferred && !out->callee_inferred;
   return true;
 }
@@ -582,7 +581,7 @@ HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx,
   for (; mask; mask >>= 1u)
     args[count++] = fp_width == 32u ? PK_FLOAT : fp_width ? PK_DOUBLE : PK_UINT64;
   const auto ret = fp_width == 32u ? RET_FLOAT : fp_width ? RET_DOUBLE : RET_UINT64;
-  return ctx.add_call_proto(addr, count, ret, kCallProtoInferred | kCallProtoLeafEvidence, args, count);
+  return ctx.add_call_proto(addr, count, ret, kCallProtoInferred, args, count, true);
 }
 
 void set_ir_pipeline_scratch_arena(hex::Arena* scratch) {

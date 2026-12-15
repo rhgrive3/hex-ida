@@ -3353,6 +3353,7 @@ HexStatus build_arm64_ssa(
     auto emit_call_clobbers = [&](uint32_t blk, uint32_t call_id, uint64_t pc) -> bool {
       uint64_t ret_reg_mask = 0ULL;
       uint8_t ret_fp_bits = 0u;
+      bool preserve_arg_tail = false;
       if (opts.call_arg_roots_v2 != nullptr && call_id < out->num_insts) {
         const IrInst& call_ins = out->insts[call_id];
         const uint64_t target = (call_ins.op == OP_CALL) ? call_ins.imm : 0ULL;
@@ -3360,11 +3361,19 @@ HexStatus build_arm64_ssa(
         if (opts.call_arg_roots_v2(opts.call_arg_roots_user, call_id, target, &info)) {
           ret_reg_mask = info.ret_reg_mask;
           ret_fp_bits = info.ret_fp_bits;
+          preserve_arg_tail = info.leaf_preserves_arg_tail;
         }
       }
       for (uint32_t slot = 0u; slot < kNumArchSlots; ++slot) {
         const SlotClobber k = call_clobber_for_slot(slot, opts);
         if (k == SLOT_PRESERVED) continue;
+        // #10016 review 4927999935, test_leaf_call_evidence: ADD X0,X0,X1
+        // leaves X1 intact even when it is the second field of a result.
+        // The leaf summary excludes every write to secondary argument
+        // registers, including base writeback. Retain the original SSA
+        // values without imposing an aggregate return type on the caller.
+        if (preserve_arg_tail && ((slot > kSlotX0 && slot <= kSlotX0 + 7u) ||
+                                  (slot > kSlotV0 && slot <= kSlotV0 + 7u))) continue;
         IrInst c = make_base_inst(OP_CALL_CLOBBER, 64u, blk, pc);
         c.src0 = call_id;
         c.subop = CLOBBER_FULL;

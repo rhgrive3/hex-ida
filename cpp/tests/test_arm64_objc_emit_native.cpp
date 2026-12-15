@@ -48,6 +48,26 @@ void test_leaf_call_evidence() {
   assert(bind(0x8b010000u) == HEX_OK);  // add x0,x0,x1
   assert(decompile_ir(gp, 3, 0x4000, "parent").find("combine(1, a2)") != std::string::npos);
   assert(hex_engine_decompile_get_loss_flags() == HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  // Review 4927999935: the same add can update only the first field
+  // of a pair. The parent consumes the untouched second field after BL.
+  for (uint32_t add : {0x8b010000u, 0x1e212800u, 0x1e612800u}) {
+    assert(bind(add) == HEX_OK);
+    const uint32_t use[] = {0xa9bf7bfdu, 0x9400003fu, add, 0xa8c17bfdu, ret};
+    for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_NONE), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C)}) {
+      assert(hex_engine_decompile_arm64(use, 5, 0x4000, "parent", 6, flags) == HEX_OK);
+      const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+      assert(c.find(add == 0x8b010000u ? " + a2;" : " + fa2;") != std::string::npos);
+      assert(hex_engine_decompile_get_loss_flags() == HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    }
+    // Even matching user-supplied kinds and flag bits do not prove
+    // that the implementation of another target preserves X1/D1/S1.
+    const auto pe = *ctx.lookup_call_proto(target);
+    assert(hex_engine_user_ctx_add_call_proto(target, pe.arg_count, pe.ret_kind, 0,
+                                              pe.arg_kinds, pe.arg_count) == HEX_OK);
+    assert(!ctx.lookup_call_proto(target)->leaf_evidence);
+    assert(hex_engine_decompile_arm64(use, 5, 0x4000, "parent", 6,
+                                     HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
+  }
   assert(bind(0xf9400000u) == HEX_OK);  // ldr x0,[x0] reads the address
   assert(ctx.lookup_call_proto(target)->arg_count == 1u);
   for (bool single : {true, false}) {

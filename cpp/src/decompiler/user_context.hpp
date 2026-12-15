@@ -165,6 +165,7 @@ struct CallProtoEntry {
   uint8_t arg_count;
   uint8_t ret_kind;
   uint8_t proto_flags;
+  bool leaf_evidence;  // Set only by analysis of the target body, never by external flags.
   uint8_t arg_kinds[HEX_USER_CTX_MAX_CALL_PROTO_ARGS];
 };
 
@@ -279,7 +280,8 @@ struct UserDecompileContext {
       uint32_t ret_kind,
       uint32_t proto_flags,
       const uint8_t* arg_kinds,
-      uint32_t arg_kinds_len);
+      uint32_t arg_kinds_len,
+      bool leaf_evidence = false);
 
   // Accessors for function-level overrides and option flags.
   bool has_func_name() const { return func_name_len > 0u; }

@@ -288,6 +288,7 @@ static bool resolve_call_arg_roots_v2(void* user,
     const uint64_t fp_bits =
         static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
     out->reg_mask = gp_bits | fp_bits;
+    out->leaf_preserves_arg_tail = proto.callee_inferred;
   }
 
   const bool ret_kind_allows_aggregate =

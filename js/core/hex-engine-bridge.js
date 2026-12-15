@@ -7642,6 +7642,12 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     return noteFallback('decompile', 'empty_words');
   }
 
+  // #10016 review 4927999941: readBytes may grow WASM memory while
+  // fetching the first BL target. Keep the caller for both scans, even
+  // when its source view was allocated in the same scratch arena.
+  if (ArrayBuffer.isView(words) && words.buffer === ex.memory.buffer) {
+    words = Uint32Array.from(words);
+  }
   const count = words.length >>> 0;
   const checkStrictTinyFilter = count <= 3;
   for (let i = 0; i < count; i += 1) {
@@ -7773,19 +7779,24 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
         let bodyPtr = 0;
         // One inference attempt per target, independent of name-registration
         // success. Never let a later, weaker scan overwrite the first prototype.
-        const processedTargets = new Set(userCtxState.namedAddrs || []);
+        const processedTargets = new Set();
         let verifiedImports = null;
         for (const { i, target } of directArm64Targets(words, BigInt(baseAddr))) {
           if (processedTargets.has(target)) continue;
+          // #10016 review 4927999954: a user rename of add(X0,X1)
+          // takes precedence over symbolFor, but says nothing about X1.
+          // The native inference API preserves existing prototypes.
+          const body = leafBodies.get(target);
+          const userNamed = userCtxState.namedAddrs.has(target);
+          if (userNamed && !body) continue;
           let rawSym = null;
           try {
-            rawSym = symbolFor?.(target);
+            if (!userNamed) rawSym = symbolFor?.(target);
           } catch (err) {
             recordFallback('decompile:symbol_for_error');
             void err;
             continue;
           }
-          const body = leafBodies.get(target);
           const trimmed = typeof rawSym === 'string' ? rawSym.trim() : '';
           if (!trimmed && !body) continue;
           const baseSym = trimmed.replace(/@[A-Za-z0-9_.-]+$/, '');
