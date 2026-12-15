@@ -1743,6 +1743,11 @@ class CPrinter {
         emit_unk_extern_decls(func);
       }
       emit_call_extern_decls(func, call_decls);
+      if (func.arm64_heap_frame_bytes) {
+        emit_c("#ifndef HEX_A64_RELEASE_STACK_FRAME\n#define HEX_A64_RELEASE_STACK_FRAME\n"
+               "static inline void hex_release_stack_frame(uint8_t **p) { __builtin_free(*p); }\n"
+               "#endif\n");
+      }
       // #10014: a failed extern worklist allocation must terminate printing
       // before a strict signed-narrow initializer can mask OOM as unsupported.
       // See test_extern_worklist_oom_precedes_initializer_conflict.
@@ -1802,6 +1807,14 @@ class CPrinter {
 
     const uint32_t body_indent = opts_.emit_function_header ? 1u : 0u;
     bool emitted_decls = false;
+    if (func.arm64_heap_frame_bytes) {
+      // #10016 / 4931960300. Release on every return, including early exits.
+      emit_c("    uint8_t *stack_frame __attribute__((cleanup(hex_release_stack_frame))) = "
+             "(uint8_t *)__builtin_calloc(1, ");
+      emit_u64_dec(func.arm64_heap_frame_bytes);
+      emit_c(");\n    if (!stack_frame) __builtin_trap();\n");
+      emitted_decls = true;
+    }
     if (call_decls_ && call_decls_->needs_gp_bank()) {
       // #10016 / 4927999910. Only entry leaves need initialization.
       // Other omitted registers are defined by a dominating bridge or

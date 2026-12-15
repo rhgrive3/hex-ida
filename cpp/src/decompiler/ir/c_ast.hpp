@@ -328,6 +328,7 @@ struct CFuncAst {
   bool arm64_vec128_typedef = false;
   hex::StringView arm64_x8_gp_name{};
   uint8_t arm64_x8_gp_inputs = 0u;
+  uint32_t arm64_heap_frame_bytes = 0u;  // Large C backing store for the stack bridge.
   uint32_t arm64_stack_padding = 0u;  // Reserved above the copied prefix, below the frame record.
   uint32_t arm64_stack_saved_gp = 0u;  // Private entry registers after the two HVA groups.
   bool arm64_q_helpers = false;

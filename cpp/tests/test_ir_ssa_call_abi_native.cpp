@@ -7569,7 +7569,11 @@ static void test_sparse_stack_window() {
         enc_ldp_x_off(29u, 30u, 31u, 0u), enc_add_sp(16u), enc_ret()};
     IrV2Result r{};
     CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok);
-    CHECK(std::strstr(r.text, "uint8_t stack_frame[65552];"));
+    // #10016 / 4931960300. Only the bridge needs the full size on SP.
+    CHECK(!std::strstr(r.text, "uint8_t stack_frame[65552];"));
+    CHECK(std::strstr(r.text, "__builtin_calloc(1, 65552)"));
+    CHECK(std::strstr(r.text, "cleanup(hex_release_stack_frame)"));
+    CHECK(std::strstr(r.text, "__builtin_free(*p)"));
     CHECK(std::strstr(r.text, offset == 8u ? "stack_frame, 16," : "stack_frame, 48,"));
     CHECK(!std::strstr(r.text, "stack_frame, 65536}"));
     // #10016. The callee may still write SP+16 in the first case.
@@ -7738,6 +7742,18 @@ static void test_opaque_stack_chain() {
     CHECK(std::strstr(second, "&in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
     CHECK(!std::strstr(r.text, "unresolved stack") && std::strstr(second, "return v10;"));
   }
+  // #10016 / 4931948641. Only SP+8 is touched here, but the first
+  // callee can write SP+16 and the second callee can consume it.
+  const uint32_t chain[] = {
+      enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      enc_str_x_sp(1u, 8u), enc_mov_x(0u, 2u), enc_bl(32),
+      enc_ldr_x_sp(0u, 8u), enc_blr(19u), enc_ldr_x_sp(0u, 8u),
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(chain, r) == HEX_OK && r.validate.ok);
+  const auto* first = std::strstr(r.text, "hex_gp, stack_frame, 48}");
+  CHECK(first && std::strstr(first + 1, "hex_gp, stack_frame, 48}"));
+  CHECK(!std::strstr(r.text, "__builtin_calloc"));
 }
 
 // PR #10016 / 4930033542, corpus 1198. BLR through the first
@@ -8291,14 +8307,19 @@ static void test_guard_with_later_local_store() {
 // #10016: a guarded local passed by address has a field at SP+32.
 // Independent outgoing arguments below it must remain visible.
 static void test_guarded_object_fields() {
-  for (unsigned control = 0; control < 7; ++control) {
+  auto check = [](unsigned control, unsigned frame) {
+    // #10016 / 4931948652. The reload at +32 cannot rule out a
+    // stacked Q lane covering +40. Keep both successful variants
+    // with the field and guard beyond the last possible lane.
+    const bool wide = frame == 96u;
     uint32_t words[] = {
-        enc_sub_sp(64), 0xa9037bfdu, 0x9100c3fdu,
-        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 40u),
-        enc_str_x_sp(0u, 32u), enc_add_x_sp(0u, 8u), 0xd503201fu, enc_bl(32),
-        enc_ldr_x_sp(0u, 32u), enc_ldr_x_sp(8u, 40u),
+        enc_sub_sp(frame), enc_stp_x_off(29u, 30u, 31u, frame - 16u), enc_add_x_sp(29u, frame - 16u),
+        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, frame - 24u),
+        enc_str_x_sp(0u, frame - 32u), enc_add_x_sp(0u, 8u), 0xd503201fu, enc_bl(32),
+        enc_ldr_x_sp(0u, frame - 32u), enc_ldr_x_sp(8u, frame - 24u),
         0x90000009u, 0xf9404129u, 0xf9400129u,
-        0xeb08013fu, 0x54000081u, 0xa9437bfdu, enc_add_sp(64), enc_ret(), enc_bl(64), enc_bl(96),
+        0xeb08013fu, 0x54000081u, enc_ldp_x_off(29u, 30u, 31u, frame - 16u), enc_add_sp(frame),
+        enc_ret(), enc_bl(64), enc_bl(96),
     };
     if (control == 1u) words[8] = 0xd503201fu; // no by-address object evidence
     if (control == 2u) words[9] = enc_str_x_sp(1u, 8u); // possible padded argument
@@ -8309,7 +8330,7 @@ static void test_guarded_object_fields() {
       words[11] = enc_ldr_x_sp(0u, 24u);
     }
     const bool cleanup = control == 5u;
-    const bool unknown = control && !cleanup;
+    const bool unknown = !wide || (control != 0u && !cleanup);
     const uint32_t count = cleanup ? 23u : 22u;
     Built b;
     build_unproto(b, words, count, true, Arm64AbiVariant::DARWIN_ARM64);
@@ -8326,8 +8347,21 @@ static void test_guarded_object_fields() {
     in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result r{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == (unknown ? HEX_ERR_UNSUPPORTED : HEX_OK));
+    if (unknown) {
+      out.init_fixed(g_site_buf, sizeof(g_site_buf));
+      scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      in.output_intent = IrV2OutputIntent::Display;
+      r = {};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "unresolved stack arguments") && std::strstr(r.text, " != "));
+    }
     if (cleanup) CHECK(std::strstr(r.text, "sub_100154(") && std::strstr(r.text, "sub_1001D8("));
-    if (!unknown) CHECK(std::strstr(r.text, "stack_frame") && std::strstr(r.text, "sub_1000A8("));
+    CHECK(std::strstr(r.text, "sub_1000A8("));
+    if (control != 1u) CHECK(std::strstr(r.text, "stack_frame"));
+  };
+  for (unsigned control = 0u; control < 7u; ++control) {
+    check(control, 64u);
+    check(control, 96u);
   }
 }
 

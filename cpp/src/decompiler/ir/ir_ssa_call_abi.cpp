@@ -1165,8 +1165,6 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       !__builtin_sub_overflow(scratch.local_object_base, snap_sp_off, &object_off) &&
       object_off >= 0 && object_off < 16;
 
-  bool adjacent_local_field = false;
-
   const bool darwin_cold_noreturn =
       (variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
        variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) &&
@@ -1232,6 +1230,8 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
         // #10016, test_forwarded_guard_window. Even the high half
         // of Q3 at SP+56 is observable. Preserve the requirement
         // when the frame bound is missing so Display reports the gap.
+        // #10016 / 4931948652, test_guarded_object_fields. Reloading
+        // the other half of this Q lane cannot exclude a stacked HVA.
         mirror_guard = true;
       }
       // On the mismatch edge the normal epilogue is bypassed. Only
@@ -1245,11 +1245,6 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       // (review 4924150584, test_guard_hfa_window, SP+48 below guard).
       const bool local_field = guarded_object && off >= 32 && off >= field_window &&
                                scratch.local_field_store[id];
-      // #10016, test_guarded_object_fields. Preserve the checked
-      // local object when its reloaded field occupies the other half
-      // of the same lane. A bare escape alone is not field evidence.
-      if (local_field && off == field_window && end == guard_off && off % 16 == 0 &&
-          may_reach_sp_rel(call.mem_token, id, off, end)) adjacent_local_field = true;
       if (end > 0LL && !above_returning_frame_record && !checked_guard && !failure_save && !local_field) {
         const bool full_slot_no_other_killer =
             (off >= 0LL && scratch.store_no_other_killer &&
@@ -1282,7 +1277,6 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       }
     }
   }
-  if (adjacent_local_field && !frame_bytes) mirror_guard = false;
   return false;
 }
 

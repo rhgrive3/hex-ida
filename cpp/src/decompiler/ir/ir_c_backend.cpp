@@ -5430,6 +5430,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // A reaching store that an unknown callee may read is not a proven spill.
   bool unresolved_saved_stack = false;
   bool private_call_frame = false;
+  uint32_t stack_transfer_count = 0u;
   bool stack_arg_candidates = false;
   uint32_t indirect_targets = 0u;
   uint32_t last_entry_transfer = 0u;
@@ -5442,6 +5443,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       stack_arg_candidates |= site.unprototyped_stack_args_unknown;
       if (site.outgoing_frame_bytes && !config.display_abi_gaps) {
         private_call_frame = true;
+        ++stack_transfer_count;
         // #10016, test_opaque_stack_chain. An entry X19 used only
         // as BLR's target cannot also supply a spill slot. The entry
         // shim already passes saved GP registers outside the public ABI.
@@ -6063,7 +6065,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           // Offsets are relative to entry SP. Keep any holes before
           // the last access and round the copy up to the ABI alignment.
           private_stack_bytes = static_cast<uint32_t>(frame_size) - 16u;
-          if (!sp_exposed && end_off > min_off && end_off < -16)
+          // #10016 / 4931948641, test_opaque_stack_chain. Only one
+          // non-repeating transfer can discard writes beyond that bound.
+          // Another call (including the next iteration) can read them.
+          if (private_prefix && stack_transfer_count == 1u && !sp_exposed &&
+              end_off > min_off && end_off < -16)
             private_stack_bytes = (static_cast<uint32_t>(static_cast<int64_t>(frame_size) + end_off) + 15u) & ~15u;
         }
       }
@@ -8959,7 +8965,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       locals[li++] = builder.make_decl(nm, stack_slots[s].type, nullptr, {}, 0ULL, input.entry_block, false);
     }
   }
-  if (frame_size != 0u) {
+  // #10016 / 4931960300, test_sparse_stack_window. The bridge
+  // reserves the whole frame on SP. Limit the second, C-side copy
+  // to one page of stack while retaining all entry-relative offsets.
+  const bool heap_frame = lctx.private_stack_bytes && frame_size > 4096u;
+  if (frame_size != 0u && !heap_frame) {
     char fbuf[40];
     const char* pre = "stack_frame[";
     uint32_t n = 0u;
@@ -9252,6 +9262,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     func_ast.arm64_x8_gp_name = builder.clone_str(bank);
     func_ast.arm64_x8_gp_inputs = lctx.seed_gp_inputs;
+  }
+  if (heap_frame) {
+    if (helper_conflict("hex_release_stack_frame") || helper_conflict("stack_frame"))
+      ++res.unhandled_op_count;
+    func_ast.arm64_heap_frame_bytes = static_cast<uint32_t>(frame_size);
   }
   if (lctx.private_stack_bytes)
     func_ast.arm64_stack_padding = static_cast<uint32_t>(frame_size) - 16u - lctx.private_stack_bytes;
