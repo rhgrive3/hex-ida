@@ -236,7 +236,9 @@ self.onmessage = async (event) => {
         if (latestOpen === scheduledEntry) latestOpen = null;
       }, () => {
         if (latestOpen === scheduledEntry) {
-          currentEpoch = committedEpoch;
+          // A standalone open of an empty worker still owns the empty epoch.
+          // Rewind only to restore a visible file or a backend transaction.
+          if (image !== null || msg.transactional) currentEpoch = committedEpoch;
           latestOpen = null;
         }
       });
