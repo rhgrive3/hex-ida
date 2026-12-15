@@ -327,6 +327,155 @@ test('Type-Edit Popover: C-type syntax validation, debounce, undo/redo, XSS safe
   assert.equal(ctrl.getState().open, true, 'Listeners must not fire after destroy()');
 });
 
+for (const operation of ['commit', 'undo', 'redo']) {
+  test(`Type-Edit Popover: #9993 failed ${operation} leaves draft and history retryable`, () => {
+    let fail = false;
+    const callback = () => { if (fail) throw new Error('save failed'); };
+    const ctrl = createTypeEditPopoverController({
+      onCommit: callback, onUndo: callback, onRedo: callback,
+    });
+    ctrl.openForTarget({ kind: 'local', va: '0x1000', name: 'count', currentType: 'int', persistedType: null });
+    ctrl.setDraft('long');
+    ctrl.togglePinned(true);
+    assert.equal(ctrl.commit().ok, true);
+    if (operation !== 'undo') assert.equal(ctrl.undo().ok, true);
+    if (operation === 'commit') ctrl.setDraft('double');
+    const before = ctrl.getState();
+    const events = [];
+    ctrl.subscribe(s => events.push(s));
+    fail = true;
+    assert.throws(() => ctrl[operation](), /save failed/);
+    assert.deepEqual(ctrl.getState(), before);
+    assert.equal(events.length, 0);
+    fail = false;
+    assert.equal(ctrl[operation]().ok, true);
+    assert.equal(events.length, 1);
+    const after = ctrl.getState();
+    assert.equal(after.revision, before.revision + 1);
+    assert.equal(after.draftText, { commit: 'double', undo: 'int', redo: 'long' }[operation]);
+    assert.equal(after.target.persistedType, operation === 'undo' ? null : after.draftText);
+    assert.equal(after.pinned, operation === 'redo');
+    assert.equal(after.canRedo, operation === 'undo');
+  });
+}
+
+test('Type-Edit Popover: #9993 one address across saved slots, reopen, undo, redo and external sync', () => {
+  const ctrl = createTypeEditPopoverController();
+  const target = { kind: 'local', name: 'count', notesKey: '4096:count', va: 4096n, currentType: 'int' };
+  ctrl.openForTarget(target);
+  ctrl.setDraft('unsigned long');
+  const tx = ctrl.commit().transaction;
+  assert.equal(tx.target.va, '0x1000');
+  assert.equal(tx.notesDelta['type:0x1000'], 'unsigned long');
+  ctrl.close();
+  ctrl.openForTarget({ ...target, va: '0X001000', currentType: tx.afterType });
+  assert.equal(ctrl.undo().ok, true);
+  assert.equal(ctrl.getState().draftText, 'int');
+  assert.equal(ctrl.redo().ok, true);
+  assert.equal(ctrl.getState().draftText, 'unsigned long');
+  ctrl.syncFromExternal({ va: '4096', currentType: 'short', persistedType: 'short' });
+  assert.equal(ctrl.getState().draftText, 'short');
+  ctrl.syncFromExternal({ va: 4097, currentType: 'float' });
+  ctrl.syncFromExternal({ va: 4096, notesKey: '4096:other', currentType: 'double' });
+  assert.equal(ctrl.getState().draftText, 'short');
+  const longArg = 'const char *' + 'value'.repeat(18);
+  const proto = validateCTypeSyntax(`void (*choose(int, void (*)(int), ${longArg}))(int)`, 'function');
+  assert.equal(proto.valid, true);
+  const slots = buildNotesTypeSlots('9007199254740993', proto);
+  assert.equal(slots['fn:0x20000000000001:ret'], 'void (*)(int)');
+  assert.equal(slots['fn:0x20000000000001:arg1'], 'void (*)(int)');
+  assert.equal(slots['fn:0x20000000000001:arg2'], longArg);
+});
+
+test('Type-Edit Popover: #9993 pin change during a pending draft survives the synchronous redraw', () => {
+  for (const pinned of [false, true]) {
+    const commits = [];
+    let closed = 0;
+    const ctrl = createTypeEditPopoverController({ onCommit: tx => commits.push(tx) });
+    ctrl.openForTarget({ kind: 'local', name: 'count', va: '0x1000', currentType: 'int', pinned });
+    const view = renderTypeEditPopover(ctrl, {
+      document: createStrictMockDocument(), debounceMs: 1000, onClose: () => closed++,
+    });
+    const input = view.element.findAll(n => n.getAttribute('data-field') === 'type-input')[0];
+    const pin = view.element.findAll(n => n.getAttribute('data-field') === 'user-pinned')[0];
+    input.value = '  unsigned   long  ';
+    input.dispatchEvent('input');
+    assert.equal(ctrl.getState().draftText, 'int');
+    pin.checked = !pinned;
+    pin.dispatchEvent('change');
+    assert.equal(pin.checked, !pinned);
+    assert.equal(ctrl.getState().diffPreview.afterPinned, !pinned);
+    view.element.findAll(n => n.className === 'hex-btn-apply')[0].click();
+    assert.equal(commits.length, 1);
+    assert.equal(commits[0].afterType, 'unsigned long');
+    assert.equal(commits[0].afterPinned, !pinned);
+    assert.equal(closed, 1);
+    assert.equal(ctrl.getState().open, false);
+  }
+});
+
+test('Type-Edit Popover: #9993 saving may close the view without reopening it or replacing another draft', () => {
+  const ctrl = createTypeEditPopoverController({ onCommit: () => ctrl.close() });
+  const target = { kind: 'local', va: 4096, name: 'count', notesKey: '4096:a', currentType: 'int' };
+  ctrl.openForTarget(target);
+  ctrl.setDraft('long');
+  assert.equal(ctrl.commit().ok, true);
+  assert.equal(ctrl.getState().open, false);
+  assert.equal(ctrl.getState().target.persistedType, 'long');
+  ctrl.openForTarget({ ...target, va: '0x1000', notesKey: '4096:b', currentType: 'double' });
+  assert.equal(ctrl.undo().ok, true);
+  assert.equal(ctrl.getState().draftText, 'double');
+  assert.equal(ctrl.redo().ok, true);
+  assert.equal(ctrl.getState().draftText, 'double');
+});
+
+test('Type-Edit Popover: #9993 a newer same-target update supersedes a pending draft, unrelated updates do not', () => {
+  const ctrl = createTypeEditPopoverController();
+  ctrl.openForTarget({ kind: 'local', va: '0x1000', name: 'count', currentType: 'int' });
+  const view = renderTypeEditPopover(ctrl, { document: createStrictMockDocument(), debounceMs: 1000 });
+  const input = view.element.findAll(n => n.getAttribute('data-field') === 'type-input')[0];
+  try {
+    input.value = 'long';
+    input.dispatchEvent('input');
+    ctrl.syncFromExternal({ va: '0x2000', currentType: 'float' });
+    assert.equal(input.value, 'long');
+    ctrl.syncFromExternal({ va: '0x1000', currentType: 'short', persistedType: 'short' });
+    assert.equal(input.value, 'short');
+    view.flushDebouncedDraft();
+    assert.equal(ctrl.getState().draftText, 'short');
+  } finally {
+    view.destroy();
+  }
+});
+
+test('Type-Edit Popover: #9993 synchronous refresh keeps internal history, explicit reset clears it', () => {
+  const target = { kind: 'local', va: '0x1000', name: 'count', currentType: 'int' };
+  const refresh = (text, pinned) => ctrl.syncFromExternal({
+    va: target.va, currentType: text, persistedType: text, pinned,
+  });
+  const ctrl = createTypeEditPopoverController({
+    onCommit: tx => refresh(tx.afterType, tx.afterPinned),
+    onUndo: tx => refresh(tx.beforeType, tx.beforePinned),
+    onRedo: tx => refresh(tx.afterType, tx.afterPinned),
+  });
+  ctrl.openForTarget(target);
+  ctrl.setDraft('long');
+  ctrl.togglePinned(true);
+  for (const op of ['commit', 'undo', 'redo']) {
+    assert.equal(ctrl[op]().ok, true);
+    const s = ctrl.getState();
+    assert.deepEqual([s.undoDepth, s.redoDepth], op === 'undo' ? [0, 1] : [1, 0]);
+    assert.equal(s.draftText, op === 'undo' ? 'int' : 'long');
+    assert.equal(s.pinned, op !== 'undo');
+  }
+  const cleared = createTypeEditPopoverController({ onCommit: () => cleared.reset() });
+  cleared.openForTarget(target);
+  cleared.setDraft('long');
+  cleared.commit();
+  assert.equal(cleared.getState().target, null);
+  assert.equal(cleared.getState().undoDepth, 0);
+});
+
 /* ── 3. Value-Slice Panel (js/ui/slice-panel.js) ─────────────── */
 
 test('Slice Panel: event delegation, VA jump link, deobf badges, XSS safety & destroy() cleanup', () => {

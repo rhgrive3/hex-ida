@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { probeCil as probeBase } from '../../../js/managed/cil/parser-base.js';
 import { parseCil, probeCil } from '../../../js/managed/cil/parser.js';
 
 console.log('[phase11] running CIL #Strings UTF-8 regression (#3764)...');
@@ -81,5 +82,18 @@ assert.throws(
   () => parseCil(buildPeCliFixture(Uint8Array.from([0x00, 0xe3, 0x28, 0xa1, 0x00]))),
   /cil-invalid-strings-utf8/,
 );
+
+// #9993: direct and public probes must agree about caller configuration,
+// bounded stops and invalid UTF-8. Parsing still reports the original error.
+for (const probe of [probeBase, probeCil]) {
+  assert.equal(probe(structuralBytes).supported, true);
+  const badText = buildPeCliFixture(Uint8Array.from([0, 0xe3, 0x81, 0]));
+  assert.equal(probe(badText).reason, 'cil-invalid-strings-utf8');
+  assert.throws(() => probe(structuralBytes, { metadataBudget: { maxStringBytes: -1 } }),
+    /cil-metadata-budget-limit-invalid:maxStringBytes/);
+  const stopped = probe(structuralBytes, { metadataBudget: { maxStringBytes: 1 } });
+  assert.equal(stopped.status, 'resource-limited');
+  assert.equal(stopped.reason, 'cil-metadata-resource-limit-string-bytes');
+}
 
 console.log('  ok CIL #Strings UTF-8 regression passed');

@@ -411,3 +411,81 @@ describe('virtual-tree (Track T3)', () => {
     assert.ok(found.matches.some((m) => m.kind === 'function' && m.addr === fnVa && m.label === 'Game::Wallet::addCoins'));
   });
 });
+
+it('#9993 175 normalize all mixed keys in both metadata sources without losing search aliases', () => {
+  for (const unified of [true, false]) {
+    const map = new Map([['0x10', { className: 'Old', primaryOwner: 'Old' }],
+      [16, { className: 'UI::View', primaryOwner: 'UI::View', methodName: 'redraw' }],
+      [32n, { className: 'UI::Model', primaryOwner: 'UI::Model' }],
+      ['oops', { className: 'Ignored', primaryOwner: 'Ignored' }]]);
+    const tree = buildVirtualFolderTree({
+      functions: [16n, 32n],
+      ...(unified ? { unifiedMetadata: { methodsByFn: map } } : { cxxRtti: { byFunction: map } }),
+    });
+    assert.equal(tree.functionToFolderId.get(16n), 'UI/View');
+    assert.equal(tree.functionToFolderId.get(32n), 'UI/Model');
+    assert.equal(tree.functionToFolderId.size, 2);
+    assert.equal(tree.stats.tier1Count, 2);
+    if (unified) assert.ok(tree.search('redraw').matches.some(m => m.addr === 16n));
+  }
+});
+
+it('#9993 175 clamp shared-owner placement to the one-level budget', () => {
+  for (const unified of [true, false]) {
+    const meta = new Map([[4n, { isShared: true, sharedOwners: ['App::UI::A', 'App::UI::B'] }]]);
+    const input = unified ? { unifiedMetadata: { methodsByFn: meta } } : { cxxRtti: { byFunction: meta } };
+    assert.equal(buildVirtualFolderTree({ ...input, maxDepth: 1 }).functionToFolderId.get(4n), 'Shared');
+    assert.equal(buildVirtualFolderTree({ ...input, maxDepth: 4 }).functionToFolderId.get(4n), 'App/UI/Shared');
+  }
+});
+
+it('#9993 175 preserve optimized callback-backed sources that do not expose ordinary keys', () => {
+  for (const unified of [true, false]) {
+    const m = new Map([[8n, { className: 'App::Root', primaryOwner: 'App::Root', language: 'cpp' }]]);
+    m.keys = m.entries = () => { throw new Error('unexpected bulk enumeration'); };
+    if (unified) m._forEachUnified = visit => visit(8n, 'cpp', 'App::Root', null, false);
+    else m._forEachPrimary = visit => visit(8n, 'App::Root', false, []);
+    const input = unified ? { unifiedMetadata: { methodsByFn: m } } : { cxxRtti: { byFunction: m } };
+    assert.equal(buildVirtualFolderTree(input).functionToFolderId.get(8n), 'App/Root');
+  }
+});
+
+it('#9993 175 a failed late provider preserves explicit names and counts each valid cluster address once', () => {
+  const tree = buildVirtualFolderTree({
+    functions: { funcs: [{ start: 4n, name: 'declared' }, 8, 16], functionList() { throw new Error('partial'); } },
+    cocitationClusters: { clusters: [{ hubVa: 'nan' }, { hubVa: '4',
+      subClusters: [{ memberVas: ['8', 'bad'] }], members: [{ va: '0x10' }, 8] }] },
+  });
+  assert.equal(tree.stats.tier3Count, 3);
+  assert.equal(tree.stats.totalFunctions, 3);
+  assert.equal(tree.functionToFolderId.get(16n), 'Subsystems/hub_0x4');
+  assert.ok(tree.search('declared').matches.some(m => m.addr === 4n));
+});
+
+it('#9993 176 a failed primary provider can still use symbol fallback without manufacturing cluster-only addresses', () => {
+  const t = buildVirtualFolderTree({
+    functions: { functionList() { throw new Error('provider'); } },
+    symbols: { funcs: [4, 8, 16] },
+    cocitationClusters: { clusters: [{ hubVa: '4', members: ['8', -1, 32], subClusters: [{memberVas: ['16', 64]}] }] },
+  });
+  assert.equal(t.stats.tier3Count, 3);
+  assert.equal(t.stats.totalFunctions, 3);
+  assert.equal(t.functionToFolderId.has(32n), false);
+  assert.equal(t.functionToFolderId.has(64n), false);
+});
+
+it('#9993 176 BigInt fast path enforces the same membership as ordinary arrays, including unsorted inputs', () => {
+  for (const functions of [[4, 8, 16], [4n, 8n, 16n], new BigUint64Array([4n, 8n, 16n]), new BigInt64Array([16n, 4n, 8n])]) {
+    const t = buildVirtualFolderTree({
+      functions,
+      cxxRtti: { byFunction: new Map([[4n, { primaryOwner: 'Fixed' }]]) },
+      cocitationClusters: { clusters: [{ hubVa: '0x4', members: ['8', 16, 32, 8], subClusters: [{memberVas: [8, 64]}] }] },
+    });
+    assert.equal(t.functionToFolderId.get(4n), 'Fixed');
+    assert.equal(t.functionToFolderId.get(8n), 'Subsystems/hub_0x4');
+    assert.equal(t.stats.tier3Count, 2);
+    assert.equal(t.stats.totalFunctions, 3);
+    assert.equal(t.functionToFolderId.size, 3);
+    assert.equal(t.functionToFolderId.has(32n), false);
+  }
+});

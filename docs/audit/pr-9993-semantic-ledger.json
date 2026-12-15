@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 302,
+    "unresolved": 284,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "limited_execution_retained": 5,
@@ -25,7 +25,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 52,
+    "reviewed_unresolved_round2": 49,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
@@ -65,7 +65,10 @@
     "contract_reconciled_round33": 1,
     "bounded_execution_retained_round34": 23,
     "contract_reconciled_round34": 4,
-    "bounded_execution_repaired_round34": 5
+    "bounded_execution_repaired_round34": 5,
+    "bounded_execution_retained_round35": 10,
+    "bounded_execution_repaired_round35": 10,
+    "contract_reconciled_round35": 1
   },
   "batches": {
     "4": {
@@ -1757,7 +1760,18 @@
       "blob": "765c9d949a1acfe5d16f49ae931f50f834a9f4f3",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round35",
+      "note": "Separates default widths, qualifiers, pointer-to-array and array-of-pointer distinctions in ordinary input.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorBlob": "fa24f9e80643daeb934692cd0171e91a7dcb7c68",
+        "sourceBlob": "00c7cbbe08768fae3eac541bc70ea3aaa0370443",
+        "previousPrBlob": "765c9d949a1acfe5d16f49ae931f50f834a9f4f3",
+        "mainBlob": "52b8af0c4c39cce4bedcec3028abd093e3dcae81",
+        "testedBlob": "765c9d949a1acfe5d16f49ae931f50f834a9f4f3",
+        "replay": "docs/audit/repro-pr-9993-b-safe-width.mjs",
+        "replayBlob": "925df98137b50de5042467e2c5c557c7ea00e987"
+      }
     },
     {
       "batch": 6,
@@ -1765,7 +1779,18 @@
       "blob": "765c9d949a1acfe5d16f49ae931f50f834a9f4f3",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round35",
+      "note": "Known structures and scale factors validate widths without changing architectural pointer sizes.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorBlob": "fa24f9e80643daeb934692cd0171e91a7dcb7c68",
+        "sourceBlob": "d478e378960388fbbfd359561459de78801ac753",
+        "previousPrBlob": "765c9d949a1acfe5d16f49ae931f50f834a9f4f3",
+        "mainBlob": "52b8af0c4c39cce4bedcec3028abd093e3dcae81",
+        "testedBlob": "765c9d949a1acfe5d16f49ae931f50f834a9f4f3",
+        "replay": "docs/audit/repro-pr-9993-b-safe-width.mjs",
+        "replayBlob": "925df98137b50de5042467e2c5c557c7ea00e987"
+      }
     },
     {
       "batch": 8,
@@ -1773,7 +1798,18 @@
       "blob": "765c9d949a1acfe5d16f49ae931f50f834a9f4f3",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "contract_reconciled_round35",
+      "note": "14,000 nested dimensions, integer bounds, supported struct keys and width-driven release of stale names. Current implementation additionally handles structures with byteSize via both direct and prefixed keys.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorBlob": "fa24f9e80643daeb934692cd0171e91a7dcb7c68",
+        "sourceBlob": "44b0679ea409966a4ca9a7387d00486a1559f28a",
+        "previousPrBlob": "765c9d949a1acfe5d16f49ae931f50f834a9f4f3",
+        "mainBlob": "52b8af0c4c39cce4bedcec3028abd093e3dcae81",
+        "testedBlob": "765c9d949a1acfe5d16f49ae931f50f834a9f4f3",
+        "replay": "docs/audit/repro-pr-9993-b-safe-width.mjs",
+        "replayBlob": "925df98137b50de5042467e2c5c557c7ea00e987"
+      }
     },
     {
       "batch": 6,
@@ -1862,7 +1898,19 @@
       "blob": "017cb99cb8f3b3384a576234c7db825b751ffc09",
       "priorStatus": "review",
       "unresolvedEdits": 10,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round35",
+      "note": "General SDK matching now safely normalizes null catalogues and noncanonical IDs; the priority/version ordering remains stable with no spurious roots after invalid or circular dependencies.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "priorBlob": "8ebaff0e2cb0e7aff3418ae3666f5eeaac10c06d",
+        "sourceBlob": "b89b7d1d85b4e74c7beb290e719c016946aae622",
+        "previousPrBlob": "017cb99cb8f3b3384a576234c7db825b751ffc09",
+        "mainBlob": "18d78174ceecffb99623db091df769f2895366d9",
+        "testedBlob": "10eba1d5eb2c730dc4bebe2191cd0d49ba2a120a",
+        "replay": "tests/sdk-fingerprint-crt-regression.test.mjs",
+        "replayBlob": "22a3839ee636a81ab12366c3f69591faa54cbc54"
+      }
     },
     {
       "batch": 6,
@@ -1870,7 +1918,19 @@
       "blob": "017cb99cb8f3b3384a576234c7db825b751ffc09",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round35",
+      "note": "Platform/libc/architecture eligibility is evaluated for dependencies and roots, and an empty nested architecture list no longer suppresses the actual pack-level architecture constraint.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "priorBlob": "8ebaff0e2cb0e7aff3418ae3666f5eeaac10c06d",
+        "sourceBlob": "7ffef828d38378f9de107b08d03548d91e8595fc",
+        "previousPrBlob": "017cb99cb8f3b3384a576234c7db825b751ffc09",
+        "mainBlob": "18d78174ceecffb99623db091df769f2895366d9",
+        "testedBlob": "10eba1d5eb2c730dc4bebe2191cd0d49ba2a120a",
+        "replay": "tests/sdk-fingerprint-crt-regression.test.mjs",
+        "replayBlob": "22a3839ee636a81ab12366c3f69591faa54cbc54"
+      }
     },
     {
       "batch": 8,
@@ -1878,7 +1938,19 @@
       "blob": "017cb99cb8f3b3384a576234c7db825b751ffc09",
       "priorStatus": "review",
       "unresolvedEdits": 15,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round35",
+      "note": "A root can no longer pass a conflict hidden in its descendants. Affinity/dylib boundary and version order are preserved, shared descendants are counted only once, and a depth/capacity failure leaves no partial plan.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "priorBlob": "8ebaff0e2cb0e7aff3418ae3666f5eeaac10c06d",
+        "sourceBlob": "72e9c656e148ed7e50a67600f7c41a5be57ad352",
+        "previousPrBlob": "017cb99cb8f3b3384a576234c7db825b751ffc09",
+        "mainBlob": "18d78174ceecffb99623db091df769f2895366d9",
+        "testedBlob": "10eba1d5eb2c730dc4bebe2191cd0d49ba2a120a",
+        "replay": "tests/sdk-fingerprint-crt-regression.test.mjs",
+        "replayBlob": "22a3839ee636a81ab12366c3f69591faa54cbc54"
+      }
     },
     {
       "batch": 4,
@@ -2341,7 +2413,18 @@
       "blob": "dcf4fb6ad0c37ca649bb72b061b647d609a057e6",
       "priorStatus": "review",
       "unresolvedEdits": 10,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round35",
+      "note": "BigInt array and cocitation selection now share numeric address identities instead of splitting a function into string and BigInt entries. Sorted sources use binary search; the unsorted fallback uses equivalent membership.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorBlob": "8df75f196541e79fc41963115835ecf9b2be933b",
+        "sourceBlob": "1a46cb6e9edf44897a0c2b5d064261b15b7da63a",
+        "previousPrBlob": "dcf4fb6ad0c37ca649bb72b061b647d609a057e6",
+        "mainBlob": "ba05a09b35334b7ab285bc4a38e19f95496b8da8",
+        "testedBlob": "5eee937ba4e16947a16d34d167cab8fefcb2b9d9",
+        "replay": "tests/virtual-tree.test.mjs",
+        "replayBlob": "115c0f4e193a5c4cc5057d773e5136e1eb177259"
+      }
     },
     {
       "batch": 8,
@@ -2349,7 +2432,18 @@
       "blob": "dcf4fb6ad0c37ca649bb72b061b647d609a057e6",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round35",
+      "note": "Bound Shared groups at maxDepth=1 and preserve deferred expansion callbacks. Sorted and unsorted BigInt-only paths honor the same membership and do not dereference null address sets.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorBlob": "c24fb0056d60236dd541a33edece44c2798cf1a5",
+        "sourceBlob": "e29d983c44aff2f6f0e9c4756d6720b18d697c71",
+        "previousPrBlob": "dcf4fb6ad0c37ca649bb72b061b647d609a057e6",
+        "mainBlob": "ba05a09b35334b7ab285bc4a38e19f95496b8da8",
+        "testedBlob": "5eee937ba4e16947a16d34d167cab8fefcb2b9d9",
+        "replay": "tests/virtual-tree.test.mjs",
+        "replayBlob": "115c0f4e193a5c4cc5057d773e5136e1eb177259"
+      }
     },
     {
       "batch": 5,
@@ -5214,7 +5308,19 @@
       "blob": "c983412bedf7a130e50df7e65e55306787049e66",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round35",
+      "note": "Both refs preserve wide addresses and sizes beyond 2^53, omit all zero offset forms, distinguish Wasm64 memory authorities and reject 40 malformed numeric inputs and 4 malformed records.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "priorBlob": "f5202379cb7eabc517bdb875fe051ea6c762ff09",
+        "sourceBlob": "5048fb017fe0ee79afccb815b5b9d2f0d1a6dcc2",
+        "previousPrBlob": "c983412bedf7a130e50df7e65e55306787049e66",
+        "mainBlob": "86d2ea63a2f78f29489842336e83d11b05d5f08c",
+        "testedBlob": "c983412bedf7a130e50df7e65e55306787049e66",
+        "replay": "docs/audit/repro-pr-9993-c-dex.mjs",
+        "replayBlob": "620fe4361f159f0f8a7ce2dbc69fc3efe06549db"
+      }
     },
     {
       "batch": 4,
@@ -5222,7 +5328,19 @@
       "blob": "904dd5ad7d48efc3e18130162af74d66d93d4775",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round35",
+      "note": "Direct TypeSpec accepts all six canonical signed lower-bound controls (including -8192/-268435456), rejects seven overlong/truncated forms. Generic arity zero and cycles rejected; positive arity and shared acyclic sibling substitutions accepted.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "testedBlob": "904dd5ad7d48efc3e18130162af74d66d93d4775",
+        "base": "29edc7e30fc6bb46e0746ff58e689648dcdcc02f",
+        "source": "fd2c705e8db5c9400ca4bc6425612ec711040bba",
+        "pr": "904dd5ad7d48efc3e18130162af74d66d93d4775",
+        "main": "06580a8be720f5da4ccf692eaa98583ff9d4fdd6",
+        "replay": "docs/audit/repro-pr-9993-c-cil.mjs",
+        "replayBlob": "b8976412a88a1f473e35b96155a321026eb7f4ef"
+      }
     },
     {
       "batch": 4,
@@ -5230,7 +5348,19 @@
       "blob": "8ea5409f0f01e6898d94acd07e4a4dd810c89075",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round35",
+      "note": "Ten null arithmetic operations and string/object arguments stay partial with no fabricated widths. Proven I4/R4 add retains 32-bit integer/IEEE results. #4043 requires missing widths on ambiguity, superseding the old diagnostic when no width is established.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "testedBlob": "8ea5409f0f01e6898d94acd07e4a4dd810c89075",
+        "base": "18147d7f9debbc2d1f83722c7e8a75e952b0127c",
+        "source": "5f19cba69eedcf52de8829eee7f42c935731daa2",
+        "pr": "8ea5409f0f01e6898d94acd07e4a4dd810c89075",
+        "main": "02ac6fb406c4d652750d2e80761edecbdd9b1d80",
+        "replay": "docs/audit/repro-pr-9993-c-cil.mjs",
+        "replayBlob": "b8976412a88a1f473e35b96155a321026eb7f4ef"
+      }
     },
     {
       "batch": 4,
@@ -5238,9 +5368,9 @@
       "blob": "54ca68f3fb39d1457f782b8dcee86bcbe6d046fe",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round35",
       "round2Index": 50,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "After the managed-array overlay consumes ldelem.i4, both catch and filter entries drop stale integer stack authority, retaining original offsets and 32/64-bit metadata. Identical non-handler arithmetic stays exact.",
       "round2Evidence": {
         "sourceSha": "54ca68f3fb39d1457f782b8dcee86bcbe6d046fe",
         "edits": [
@@ -5255,7 +5385,19 @@
       },
       "round3Id": "r50",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "testedBlob": "54ca68f3fb39d1457f782b8dcee86bcbe6d046fe",
+        "base": "fe79a163f478cbdc75ee4e8b47acc9bf5fcc650c",
+        "source": "7e2679ea7f800d62520227bab668e5ee44da7b00",
+        "pr": "54ca68f3fb39d1457f782b8dcee86bcbe6d046fe",
+        "main": "54ca68f3fb39d1457f782b8dcee86bcbe6d046fe",
+        "replay": "docs/audit/repro-pr-9993-c-cil.mjs",
+        "replayBlob": "b8976412a88a1f473e35b96155a321026eb7f4ef",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 4,
@@ -5263,7 +5405,19 @@
       "blob": "91041f1aeb851ca8ec6f21cfdebe777cc6e040a0",
       "priorStatus": "review",
       "unresolvedEdits": 9,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round35",
+      "note": "Repaired direct base probe misclassifying caller budgets or throwing for UTF-8 and budget exhaustion instead of returning structured diagnostics. Verified both public/base probes, 4 input forms, 5 bad offsets, 13 LocalVarSig bounds, strings and operation stops. #8704 keeps definition counts separate from text charged to string/operation limits.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "testedBlob": "03ef73c8bad1b2905092babf908c2b0b49b89753",
+        "base": "df8eec0450c5f9554f66af9daa6ee8aaadcc29e6",
+        "source": "da1a7ab0c91f859e2a69a32c42cef1b12ee0ee57",
+        "pr": "91041f1aeb851ca8ec6f21cfdebe777cc6e040a0",
+        "main": "e6f62a338a5f743e2cf61670d20600ddd9367925",
+        "replay": "docs/audit/repro-pr-9993-c-cil.mjs",
+        "replayBlob": "b8976412a88a1f473e35b96155a321026eb7f4ef"
+      }
     },
     {
       "batch": 4,
@@ -5280,9 +5434,9 @@
       "blob": "638f514316a23088959d1465f480f281c5f335a1",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round35",
       "round2Index": 51,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Fixed the prefix-entry alias: a real br.s may land on the first byte of a prefix sequence but not the later opcode. Nine single/double-prefix targets plus fallthrough, native and inferred widths, catch/filter maxStack and protected entry/exit controls verified. #1142 regression red to green.",
       "round2Evidence": {
         "sourceSha": "638f514316a23088959d1465f480f281c5f335a1",
         "edits": [
@@ -5297,7 +5451,19 @@
       },
       "round3Id": "r51",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "testedBlob": "76aada085aaa26c38b1e51f2cd3a5b79343ac67f",
+        "base": "e67a553a22ab8fb221be2e4a3a2884e9033d3b5c",
+        "source": "780d1dfd9310acd37e866631684ef11a94189e69",
+        "pr": "638f514316a23088959d1465f480f281c5f335a1",
+        "main": "122ef4da009562fa437a657d95e15a02244b5585",
+        "replay": "docs/audit/repro-pr-9993-c-cil.mjs",
+        "replayBlob": "b8976412a88a1f473e35b96155a321026eb7f4ef",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 4,
@@ -5389,7 +5555,19 @@
       "blob": "05cfb30c66547734123ebf1a910a30705d8e9e8f",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round35",
+      "note": "Both refs diagnose bad method/header/instruction boundaries, empty methods and all three orphan result variants. Fallthrough or direct branch to a move-exception handler is partial; return or throw as predecessor allows a valid handler.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "priorBlob": "9cbeac681fe0337709f13feef6b88b6053910f32",
+        "sourceBlob": "220c4374cfcc81e4f1aea6edbfa31ea810c6cefb",
+        "previousPrBlob": "05cfb30c66547734123ebf1a910a30705d8e9e8f",
+        "mainBlob": "168893918353d9dfe8dd7d67732edad83da8fbbb",
+        "testedBlob": "6a82c4df6258bb08b012002f9c1562f9d484a99b",
+        "replay": "docs/audit/repro-pr-9993-c-dex.mjs",
+        "replayBlob": "620fe4361f159f0f8a7ce2dbc69fc3efe06549db"
+      }
     },
     {
       "batch": 6,
@@ -5397,9 +5575,9 @@
       "blob": "05cfb30c66547734123ebf1a910a30705d8e9e8f",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round35",
       "round2Index": 55,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Fixed snapshot and main incorrectly certified return-void with a supplied prototype missing its return type. The repair reports dex-return-type-unresolved there, preserving exact #3945 standalone instructions, valid V, explicit I mismatch and reserved high-byte checks. #7909 went red to green.",
       "round2Evidence": {
         "sourceSha": "05cfb30c66547734123ebf1a910a30705d8e9e8f",
         "edits": [
@@ -5414,7 +5592,19 @@
       },
       "round3Id": "r55",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "priorBlob": "1f34cfc97bba8eec7149a6bd219ed18c316b6e3c",
+        "sourceBlob": "f7d8d668371b14f340f50c2f3efea0b741dca79a",
+        "previousPrBlob": "05cfb30c66547734123ebf1a910a30705d8e9e8f",
+        "mainBlob": "168893918353d9dfe8dd7d67732edad83da8fbbb",
+        "testedBlob": "6a82c4df6258bb08b012002f9c1562f9d484a99b",
+        "replay": "docs/audit/repro-pr-9993-c-dex.mjs",
+        "replayBlob": "620fe4361f159f0f8a7ce2dbc69fc3efe06549db",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 4,
@@ -5422,7 +5612,19 @@
       "blob": "251ede184748bdef13565ac7327c2a4ea7ebf0ab",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round35",
+      "note": "Offset DataView, buffer, array and bytes decode identically; illegal field names, void fields and empty streams are diagnosed on both refs.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "priorBlob": "a076dee16c78363b67a2134b0c1621a437db1154",
+        "sourceBlob": "245fed73cdfe8273d9e5b5ac1effbdd0ded33681",
+        "previousPrBlob": "251ede184748bdef13565ac7327c2a4ea7ebf0ab",
+        "mainBlob": "dcbb0cfc0bfc4e12bb3730021f0a9133d418e601",
+        "testedBlob": "251ede184748bdef13565ac7327c2a4ea7ebf0ab",
+        "replay": "docs/audit/repro-pr-9993-c-dex.mjs",
+        "replayBlob": "620fe4361f159f0f8a7ce2dbc69fc3efe06549db"
+      }
     },
     {
       "batch": 6,
@@ -5430,7 +5632,19 @@
       "blob": "251ede184748bdef13565ac7327c2a4ea7ebf0ab",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round35",
+      "note": "Both refs reject nine integrity-recalculated mutations covering link/data, annotation offsets, code/tries lengths and map anchors/counts, and accept the valid control.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "priorBlob": "e75e8fecaf00bd6d70f0e866adc257e8b8547d6f",
+        "sourceBlob": "c6023344d8083051c5bbc887a7ca0d54f19e5078",
+        "previousPrBlob": "251ede184748bdef13565ac7327c2a4ea7ebf0ab",
+        "mainBlob": "dcbb0cfc0bfc4e12bb3730021f0a9133d418e601",
+        "testedBlob": "251ede184748bdef13565ac7327c2a4ea7ebf0ab",
+        "replay": "docs/audit/repro-pr-9993-c-dex.mjs",
+        "replayBlob": "620fe4361f159f0f8a7ce2dbc69fc3efe06549db"
+      }
     },
     {
       "batch": 6,
@@ -5484,7 +5698,19 @@
       "blob": "d0dbdb72cae320a09c14c19e968a608b23a57e42",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round35",
+      "note": "Both refs distinguish ordinary transfer into an exception handler from valid terminated predecessors and reject orphan exception use. Format 35c filled-new-array accepts counts zero/five, rejects six/fifteen.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorDisposition": "unresolved",
+        "priorBlob": "d7de7fc1090a94fb922603320f186a186b8f430c",
+        "sourceBlob": "a21ce78baa95fafa3e6868ea22fff79c312ddae5",
+        "previousPrBlob": "d0dbdb72cae320a09c14c19e968a608b23a57e42",
+        "mainBlob": "0aa06fd7b5f461cbe8d0eb9313996284f6d42691",
+        "testedBlob": "d0dbdb72cae320a09c14c19e968a608b23a57e42",
+        "replay": "docs/audit/repro-pr-9993-c-dex.mjs",
+        "replayBlob": "620fe4361f159f0f8a7ce2dbc69fc3efe06549db"
+      }
     },
     {
       "batch": 4,
@@ -8480,10 +8706,21 @@
       "blob": "61d39c0c6134f90daf5ad11fc7de7ef24a219793",
       "priorStatus": "review",
       "unresolvedEdits": 10,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round35",
       "round3Id": "n50",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Save/Undo/Redo only advance after successful callback, and synchronized refresh does not drop internal history; explicit reset still clears it. Pending typed draft survives unrelated redraws and the immediate pin click is saved.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorBlob": "15d0aaf8dc8674c5da2eb1e9ef595a946d88e65f",
+        "sourceBlob": "3ff550d95dc9fef9997ebaada244724d754f3f4f",
+        "previousPrBlob": "61d39c0c6134f90daf5ad11fc7de7ef24a219793",
+        "mainBlob": "d8f0bad68361b442ae2a9825e48fd55dfe3e4d96",
+        "testedBlob": "7a76653858bf404154b4ee936482de214da4d3b7",
+        "replay": "tests/v6-track10-ui-gate-e.test.mjs",
+        "replayBlob": "a5896f7b3be9a0a4de449e3fed04fe0bf7215bef"
+      }
     },
     {
       "batch": 7,
@@ -8491,10 +8728,21 @@
       "blob": "61d39c0c6134f90daf5ad11fc7de7ef24a219793",
       "priorStatus": "review",
       "unresolvedEdits": 9,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round35",
       "round3Id": "n47",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Numeric/BigInt/decimal/uppercase and padded hex addresses identify the same UI target without conflating variables with different notes keys. Existing saved-note lookup behavior is unchanged in 14 compatibility controls.",
+      "round35Evidence": {
+        "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+        "priorBlob": "15d0aaf8dc8674c5da2eb1e9ef595a946d88e65f",
+        "sourceBlob": "48becdd70f2b5fbaf1a0f531c228c98cfcd3734a",
+        "previousPrBlob": "61d39c0c6134f90daf5ad11fc7de7ef24a219793",
+        "mainBlob": "d8f0bad68361b442ae2a9825e48fd55dfe3e4d96",
+        "testedBlob": "7a76653858bf404154b4ee936482de214da4d3b7",
+        "replay": "tests/v6-track10-ui-gate-e.test.mjs",
+        "replayBlob": "a5896f7b3be9a0a4de449e3fed04fe0bf7215bef"
+      }
     },
     {
       "batch": 8,
@@ -9689,5 +9937,14 @@
     "native": "Focused C++ replay verified PHI fan-in up to 300 (3210 checks). Baseline 927c186 native and ASan/UBSan each 100/100 after matching runtime installation. No claim of formal CI for the new commit.",
     "node": "A04 six per-operation replay groups, B TIL compiler and storage 16/16, combined Swift and TIL replay registered tests 30/30, and production TIL Hub 35/35 with regression cases. Managed-IR bridge nine focused groups and 22/22 registered tests, including #4016/#8767 legacy widened counts and #8999 mixed-width rejection. SDK fingerprints and structure shapes 5/5 on current PR, historical base 0/5.",
     "indexedDb": "Headless Chrome 159.0.8154.59 disposable profile, production IndexedDbTilStorage import. 14 checks including DataView slice, read isolation, abort after a real put request succeeded, atomic rollback of put and attempted eviction, successful retry, malformed record miss, real delete and clear. Controlled abort used native IDB transactions. No cross-browser claim."
+  },
+  "round35": {
+    "head": "91f0a98700d848663b22a4768b3a6310090526a1",
+    "previousLedger": "7785ff869b168f663d07a6961a898fddf0d99252",
+    "resolvedUnresolved": 21,
+    "resolvedProvisional": 0,
+    "remaining": 333,
+    "provisional": 0,
+    "execution": "Direct DEX replay six groups and full DEX suite 130/130. SDK matcher registered regression 8/8 and TIL Hub 35/35. No formal CI result asserted for the new source. Additional safe-width 5/5, virtual-tree/cocitation 29/29, focused popover 9/9 (old PR/main 3/9), related UI 30/30 and actual Chrome 159 popover 18/18 (old 9/18). Existing integration snapshots and old-note lookup behavior unchanged. CIL seven independent replay groups and full test suite 388/388 after preserving resource-budget and managed instruction-boundary contracts."
   }
 }

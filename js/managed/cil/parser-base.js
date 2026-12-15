@@ -2,7 +2,7 @@ import { deepFreeze } from '../../core/identity/index.js';
 import { createManagedImageId, createManagedModuleId } from '../shared/identity.js';
 import { CLI_HEADER_SIZE, validateCliHeaderSize } from './cli-header.js';
 import { validateMetadataTableValidMask } from './metadata-layout.js';
-import { createCilMetadataAdmission } from './metadata-budget.js';
+import { createCilMetadataAdmission, isCilMetadataResourceLimit, isCilMetadataBudgetConfigError } from './metadata-budget.js';
 
 function fail(code) { throw new TypeError(code); }
 
@@ -847,8 +847,8 @@ export function probeCil(bytes, options = {}) {
       const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
       const layout = readPeCliLayout(u8, view);
       if (layout?.cliPresent) {
-        const admission = options?.metadataAdmission
-          ?? (options?.metadataBudget ? createCilMetadataAdmission(options.metadataBudget) : null);
+        const admission = options?.headerOnly === true ? null
+          : (options?.metadataAdmission ?? createCilMetadataAdmission(options?.metadataBudget ?? {}));
         parseMetadataRoot(u8, view, layout.metadataOffset, layout.metadataSize, {
           headerOnly: options?.headerOnly === true,
           admission,
@@ -857,7 +857,13 @@ export function probeCil(bytes, options = {}) {
       }
       return { supported: false, confidence: 0, reason: layout?.cliPresent === false ? 'cli-directory-missing' : 'invalid-pe-cli' };
     } catch (error) {
-      if (error?.resourceLimited === true || error?.cancelled === true || error?.message === 'cil-invalid-strings-utf8') throw error;
+      if (isCilMetadataResourceLimit(error)) {
+        return { supported: false, confidence: 0, reason: error.code, status: 'resource-limited', resourceLimited: true };
+      }
+      if (isCilMetadataBudgetConfigError(error)) throw error;
+      if (error?.message === 'cil-invalid-strings-utf8') {
+        return { supported: false, confidence: 0, reason: error.message };
+      }
       return { supported: false, confidence: 0, reason: 'malformed-pe-cli' };
     }
   }

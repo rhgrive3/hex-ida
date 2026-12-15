@@ -95,11 +95,14 @@ export function scorePackAgainstFingerprint(pack, fp) {
   }
 
   // Optional arch check (HEX-758)
-  const rawArchs = Array.isArray(rules.archs)
-    ? rules.archs
-    : Array.isArray(pack.archs)
-      ? pack.archs
-      : (rules.arch ? [rules.arch] : pack.arch ? [pack.arch] : []);
+  // #9993: matchRules.archs=[] must not hide a top-level x64 limit on
+  // arm64. Match the loader's two-list union, retaining singular aliases.
+  // Regression: sdk-fingerprint-crt-regression.test.mjs, 153 / 154.
+  const rawArchs = [
+    ...(Array.isArray(rules.archs) ? rules.archs : []),
+    ...(Array.isArray(pack.archs) ? pack.archs : []),
+  ];
+  if (!rawArchs.length && (rules.arch || pack.arch)) rawArchs.push(rules.arch || pack.arch);
   if (rawArchs.length > 0 && fp.arch) {
     const normPackArchs = rawArchs.map(normArch).filter(Boolean);
     if (normPackArchs.length > 0 && !normPackArchs.includes('any') && !normPackArchs.includes(normArch(fp.arch))) {
@@ -231,14 +234,14 @@ function compareCandidates(a, b, fpSdkVersion) {
  * and a slot assignment plan (`packA`, `packB`, `jsLru`).
  */
 export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } = {}) {
+  // #9993: validate before iterating, not after the first for-of (null
+  // catalog). Use the loader's first definition for both scoring and DAG
+  // references. Regression: sdk-fingerprint-crt-regression.test.mjs, 152.
   const packById = new Map();
-  for (const p of catalogPacks) {
-    if (p && p.id) packById.set(p.id, p);
+  for (const p of Array.isArray(catalogPacks) ? catalogPacks : []) {
+    if (p && typeof p.id === 'string' && p.id && !packById.has(p.id)) packById.set(p.id, p);
   }
-
-  // Score all valid packs
-  const validPacks = (Array.isArray(catalogPacks) ? catalogPacks : []).filter((p) => p && typeof p === 'object');
-  const scored = validPacks.map((pack) => {
+  const scored = Array.from(packById.values(), (pack) => {
     const res = scorePackAgainstFingerprint(pack, fingerprint);
     return { pack, ...res };
   });
@@ -257,7 +260,8 @@ export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } =
   function hasConflictWith(entryA, entryB) {
     const idA = entryA.pack.id;
     const idB = entryB.pack.id;
-    return (entryA.pack.conflicts || []).includes(idB) || (entryB.pack.conflicts || []).includes(idA);
+    return (Array.isArray(entryA.pack.conflicts) && entryA.pack.conflicts.includes(idB)) ||
+      (Array.isArray(entryB.pack.conflicts) && entryB.pack.conflicts.includes(idA));
   }
 
   function addWithDependencies(entry) {
@@ -283,12 +287,10 @@ export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } =
           return false;
         }
       }
-      for (const pending of toAdd) {
-        if (hasConflictWith(cur, pending)) {
-          return false;
-        }
-      }
-
+      // #9993: even an unresolved dependency chain occupies at least one
+      // slot per distinct ancestor. A malformed list is not an empty list.
+      if (selected.length + visiting.size + toAdd.length + 1 > maxPacks) return false;
+      if (cur.pack.requires != null && !Array.isArray(cur.pack.requires)) return false;
       visiting.add(cid);
       for (const reqId of (cur.pack.requires || [])) {
         if (selectedIds.has(reqId) || toAddIds.has(reqId)) continue;
@@ -309,6 +311,11 @@ export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } =
       }
       visiting.delete(cid);
 
+      // #9993: a root may conflict with a grandchild added by collect().
+      // Compare on unwind, when every descendant and earlier sibling is
+      // visible; reject the whole plan, not the reusable child.
+      // Regression: sdk-fingerprint-crt-regression.test.mjs, 154.
+      if (toAdd.some((other) => hasConflictWith(cur, other))) return false;
       if (!selectedIds.has(cid) && !toAddIds.has(cid)) {
         toAddIds.add(cid);
         toAdd.push(cur);

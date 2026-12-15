@@ -331,6 +331,17 @@ function normalizeFunctionMap(input) {
   return out;
 }
 
+// #9993: string/number metadata keys otherwise shadow the same bigint VA
+// as a second function. Preserve callback-backed lazy inputs (virtual-tree.test).
+function canonicalFunctionMap(input) {
+  if (!(input instanceof Map)) return normalizeFunctionMap(input);
+  if (typeof input._forEachUnified === 'function' || typeof input._forEachPrimary === 'function') return input;
+  for (const key of input.keys()) {
+    if (typeof key !== 'bigint' || key < 0n) return normalizeFunctionMap(input);
+  }
+  return input;
+}
+
 function extractTextList(raw) {
   if (!raw) return [];
   if (typeof raw === 'string') return raw ? [raw] : [];
@@ -557,7 +568,7 @@ function collectFunctionAddrs(functions, symbols) {
 }
 
 function commonNamespacePrefix(ownerNames, maxDepth) {
-  if (!Array.isArray(ownerNames) || ownerNames.length === 0) return [];
+  if (!Array.isArray(ownerNames) || ownerNames.length === 0 || maxDepth < 1) return [];
   const first = splitCppSegments(ownerNames[0], maxDepth);
   if (first.length <= 1) return [];
   let prefixLen = first.length - 1;
@@ -1293,9 +1304,21 @@ export function buildVirtualFolderTree(opts = {}) {
   const assignCocitationClusters = () => {
     const ccList = Array.isArray(/** @type {any} */ (o).cocitationClusters?.clusters) ? /** @type {any} */ (o).cocitationClusters.clusters : null;
     if (!ccList || ccList.length === 0) return;
+    // #9993: fast BigInt lists intentionally have no addrSet. Preserve
+    // membership without materializing a second index for sorted lists.
+    // Regression: virtual-tree.test, typed and unordered cocitation inputs.
+    let members = addrSet;
+    if (!members) {
+      for (let i = 1; i < o.functions.length; i++) {
+        if (o.functions[i] < o.functions[i - 1]) {
+          members = new Set(o.functions);
+          break;
+        }
+      }
+    }
     const assignNormalized = (rawVa, folderId) => {
       const va = toBigIntOrNull(rawVa);
-      if (va == null || !addrSet.has(va)) return;
+      if (va == null || !(members ? members.has(va) : binarySearchBigInt(o.functions, va))) return;
       if (assignFunction(va, folderId)) tier3Count++;
     };
     for (let ci = 0; ci < ccList.length; ci++) {
@@ -1553,9 +1576,7 @@ export function buildVirtualFolderTree(opts = {}) {
     const um = o.unifiedMetadata;
     if (um.completeness === 'partial' || um.truncated === true) inputPartial = true;
 
-    const methodsByFn = um.methodsByFn instanceof Map
-      ? um.methodsByFn
-      : normalizeFunctionMap(um.methodsByFn);
+    const methodsByFn = canonicalFunctionMap(um.methodsByFn);
     if (methodsByFn.size > 0) searchMethodsByFn = methodsByFn;
 
     let lazyUnifiedCount = 0;
@@ -1815,9 +1836,7 @@ export function buildVirtualFolderTree(opts = {}) {
       const rtti = o.cxxRtti;
       if (rtti.completeness === 'partial' || rtti.truncated === true) inputPartial = true;
 
-      const byFn = rtti.byFunction instanceof Map
-        ? rtti.byFunction
-        : normalizeFunctionMap(rtti.byFunction);
+      const byFn = canonicalFunctionMap(rtti.byFunction);
 
       if (functionToFolderId.size === 0 && byFn.size > 0) {
         let lazyRttiCount = 0;
