@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 149,
+    "unresolved": 148,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -25,6 +25,7 @@
     "bounded_execution_retained_round52": 2,
     "contract_reconciled_round76": 2,
     "bounded_execution_repaired_round57": 1,
+    "contract_reconciled_round87": 1,
     "contract_reconciled_round66": 7,
     "contract_reconciled_round60": 1,
     "bounded_execution_repaired_round59": 2,
@@ -652,8 +653,35 @@
       "path": "cpp/src/decompiler/ida_expr_wasm.cpp",
       "blob": "1255cde5dbb55a00e65671a4ed24299f1eff1665",
       "priorStatus": "review",
-      "unresolvedEdits": 2,
-      "status": "unresolved"
+      "unresolvedEdits": 0,
+      "status": "contract_reconciled_round87",
+      "note": "Ordinary Unicode separators between tokens or in a type name retain the native-to-JS display fallback. Quoted labels instead preserve their internal spacing natively; the historical source routed these labels to the same JS display. The original escaped-line separator rejection remains. This is public display behavior and a host-source lexer test, not a shipping WASM artifact verification.",
+      "round87Evidence": {
+        "parentHead": "ddf87b528fcb5f807ac989b102d4a7325482125a",
+        "baseBlob": "c88813bd213ca35747f76ccefeaf5d0146e7564d",
+        "sourceBlob": "e819f5dd09cac9f4ad19a8e9ea8ddd93e5e0ed87",
+        "liveBlob": "1255cde5dbb55a00e65671a4ed24299f1eff1665",
+        "registeredReplay": "tests/decompiler/ida-expr.test.mjs",
+        "registeredReplayBlob": "d9e1a5513391bc8a6a6bfe2e49cfaa5b1e296d4d",
+        "authorHostTextCasesPerCompiler": 435,
+        "quotedJapaneseFastPathCases": 228,
+        "JSFallbackExpressionCases": 76,
+        "JSFallbackTypeCases": 19,
+        "rootExactRegistered": {
+          "historicalSourceNewTest": "RED (old path uses fallback for quoted labels)",
+          "currentFocusedPassed": 3,
+          "skipped": 0,
+          "compiler": "Clang 19"
+        },
+        "independent": {
+          "hostExpressions": 9,
+          "hostTypeLabels": 2,
+          "publicJsAssertions": 15,
+          "historicalNativeRoutingDiff": "Quoted whitespace native now; public fallback remains where required."
+        },
+        "compilerUnavailable": "Explicit failing test with diagnostics; no skip.",
+        "boundary": "Benign display text fixtures and host-compiled source only."
+      }
     },
     {
       "batch": 9,
@@ -12848,5 +12876,14 @@
     "unresolvedBefore": 167,
     "unresolvedAfter": 166,
     "method": "Exact B4 reader metadata comparison; diagnostic text drift left unchanged and documented."
+  },
+  "round87": {
+    "parentHead": "ddf87b528fcb5f807ac989b102d4a7325482125a",
+    "closedRowIndexes": [
+      37
+    ],
+    "unresolvedBefore": 166,
+    "unresolvedAfter": 165,
+    "method": "Exact source hunk comparison with ordinary quoted label and Unicode separator display behavior, host C++ fixtures, and explicit compiler requirement."
   }
 }

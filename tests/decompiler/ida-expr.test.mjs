@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { __test, tidyExpressions } from '../../js/decompiler/ida-expr.js';
 
@@ -45,6 +50,71 @@ test('JS display ignores trailing separators but keeps every quoted character', 
     assert.throws(() => render(text));
   }
 }));
+
+test('#9993 B7 normal quoted Japanese tokens retain their spaces in the native lexer', async () => {
+  await checkTextJS(() => {
+    const label = '"東京\u00a0大阪\u3000駅"';
+    const render = (text) => __test.print(__test.parseExpr(text, () => true));
+    assert.equal(render('label(' + label + ',name\u3000+2)'), 'label(' + label + ', name + 2)');
+    assert.deepEqual(__test.parseType('unsigned\u3000int'), { k: 'int', w: 32, s: false });
+    assert.throws(() => render('"東京\\\u2028大阪"'));
+  });
+
+  const candidates = [...new Set([process.env.CLANGXX, process.env.CXX, 'clang++', 'g++'].filter(Boolean))];
+  const failures = [];
+  const cxx = candidates.find(cc => {
+    const probe = spawnSync(cc, ['--version'], { encoding: 'utf8' });
+    if (probe.status === 0) return true;
+    failures.push(cc + ': ' + (probe.error?.message ?? (probe.stderr?.trim() || 'exit ' + probe.status)));
+    return false;
+  });
+  assert.ok(cxx, 'C++20 compiler required for the native quoted-label fixture: ' + failures.join('; '));
+  const root = fileURLToPath(new URL('../..', import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-quoted-label-'));
+  try {
+    const harness = path.join(dir, 'label.cpp');
+    const binary = path.join(dir, 'label');
+    fs.writeFileSync(harness, String.raw`
+#include "hex_ida_expr.hpp"
+#include <cassert>
+#include <string>
+#include <string_view>
+
+int main() {
+  HexExprToken tokens[24]{};
+  const std::string label = "\"東京\u00a0大阪\u3000駅\"";
+  const std::string expression = "label(" + label + ",name + 2)";
+  const auto count = hex_expr_tokenize(expression.data(), expression.size(), tokens, 24);
+  assert(count > 0);
+  int strings = 0;
+  for (int i = 0; i < count; ++i) {
+    const auto& tok = tokens[i];
+    if (tok.kind == HEX_EXPR_TOK_STR) {
+      assert(std::string_view(expression.data() + tok.off, tok.len) == label);
+      ++strings;
+    }
+  }
+  assert(strings == 1);
+
+  const std::string separator = "name\u3000+2";
+  assert(hex_expr_tokenize(separator.data(), separator.size(), tokens, 24) == -HEX_ERR_INVALID_ARG);
+  const std::string type = "unsigned\u3000int";
+  HexExprTypeOut type_out{};
+  char type_name[24]{};
+  assert(hex_expr_parse_type(type.data(), type.size(), type_name, sizeof(type_name), &type_out) == -HEX_ERR_INVALID_ARG);
+  const std::string escaped = "\"東京\\\u2028大阪\"";
+  assert(hex_expr_tokenize(escaped.data(), escaped.size(), tokens, 24) == HEX_EXPR_ERR_PARSE);
+}
+`);
+    execFileSync(cxx, [
+      '-std=c++20', '-O0', '-I' + path.join(root, 'cpp/include'), harness,
+      path.join(root, 'cpp/src/decompiler/ida_expr_wasm.cpp'), '-o', binary,
+    ], { stdio: 'pipe' });
+    execFileSync(binary, [], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('JS display recognizes statement shapes containing Unicode separators', () => checkTextJS(() => {
   for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
