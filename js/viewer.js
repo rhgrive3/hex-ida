@@ -25,7 +25,7 @@ const TARGET_MN_RE = /^(?:b|bl|b\.[a-z0-9]+|cbz|cbnz|tbz|tbnz|adrp|adr|callq?|jm
 const HEX_TARGET_RE = /^#?0x[0-9a-f]+$/i;
 const MAX_SAFE_ROW = BigInt(Number.MAX_SAFE_INTEGER);
 
-const BIGINT_STR_RE = /^[+-]?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|\d+)$/;
+const BIGINT_STR_RE = /^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|[+-]?\d+)$/;
 function rowIdentity(rowBig) { return rowBig <= MAX_SAFE_ROW ? Number(rowBig) : rowBig; }
 function tryRowBig(row) {
   if (typeof row === 'bigint') return row;
@@ -224,7 +224,8 @@ export class CodeViewer {
     if (!this.totalRows) return 0;
     const rawSt = Number(this.vp.scrollTop);
     const st = Number.isFinite(rawSt) ? Math.max(0, rawSt) : 0;
-    const local = Math.max(0, this.baseRow + Math.floor(st / this.rowH));
+    const rowH = Number.isFinite(this.rowH) && this.rowH > 0 ? this.rowH : 24;
+    const local = Math.max(0, this.baseRow + Math.floor(st / rowH));
     if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, this.pageRow + BigInt(local))));
     return Math.max(0, Math.min(this.totalRows - 1, local));
   }
@@ -255,13 +256,19 @@ export class CodeViewer {
 
   rowAddress(row) {
     if (!this.region) return null;
-    if (typeof row === 'number' && !Number.isFinite(row)) return null;
-    const norm = typeof row === 'bigint' ? row : (Number.isFinite(Number(row)) ? Math.trunc(Number(row)) : null);
+    // Use the same exact row identity as goToRow; numeric strings may exceed 2^53.
+    let norm = tryRowBig(row);
+    // Preserve historical text-only, fractional display labels without routing
+    // integer strings through Number or treating empty text as the first row.
+    if (norm == null && typeof row === 'string' && row.trim()) {
+      const n = Math.trunc(Number(row));
+      if (Number.isSafeInteger(n)) norm = BigInt(n);
+    }
     if (norm == null) return null;
     if (this.isVariableAsm()) return this.variableRows[Number(norm)]?.address ?? (Number(norm) === 0 ? this.variableError?.address ?? null : null);
     const width = this.mode === 'hex' ? HEX_ROW_BYTES : this.fixedInstructionSize();
     if (!width) return null;
-    return this.region.vmAddr + BigInt(norm) * BigInt(width);
+    return this.region.vmAddr + norm * BigInt(width);
   }
 
   setRegion(region) {
@@ -570,8 +577,7 @@ export class CodeViewer {
     const parsed = tryRowBig(row);
     if (parsed == null) return 0;
     if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, parsed)));
-    const num = Number(parsed);
-    return Math.max(0, Math.min(this.totalRows - 1, Number.isFinite(num) ? num : 0));
+    return Number(bigMax(0n, bigMin(BigInt(this.totalRows - 1), parsed)));
   }
 
   goToRow(row, where = 'third') {
@@ -909,17 +915,20 @@ export class CodeViewer {
   invalidate() { if (!this.frame) this.frame=requestAnimationFrame(this._render); }
   _onScroll() { this.invalidate(); clearTimeout(this.idleTimer); this.idleTimer=setTimeout(() => this._rebase(), IDLE_MS); }
   _rebase() {
-    if (!this.maxBase || !this.totalRows || this.isVariableAsm()) return;
+    const big = this._bigRows();
+    if ((!big && !this.maxBase) || !this.totalRows || this.isVariableAsm()) return;
+    // Wait for settled layout rather than rebasing an existing page to zero.
+    if (!(Number.isFinite(this.rowH) && this.rowH > 0 && Number.isFinite(this.vp.clientHeight)
+      && Number.isFinite(this.vp.scrollTop))) return;
     const windowPx = this.windowRows * this.rowH;
-    const vpH = this.vp.clientHeight;
-    const st = this.vp.scrollTop;
+    const vpH = Math.max(0, this.vp.clientHeight);
+    const st = Math.max(0, this.vp.scrollTop);
     const maxScroll = Math.max(1, windowPx - vpH);
     const prevSt = Number.isFinite(this._settledScrollTop) ? this._settledScrollTop : st;
     const visible = this.visibleRows();
-    const big = this._bigRows();
     const atStart = big ? (this.pageRow === 0n && this.baseRow === 0) : (this.baseRow === 0);
     const maxPage = big ? (this.totalRowsBig > BigInt(this.windowRows) ? this.totalRowsBig - BigInt(this.windowRows) : 0n) : 0n;
-    const atEnd = big ? (this.pageRow >= maxPage && this.baseRow >= this.maxBase) : (this.baseRow >= this.maxBase);
+    const atEnd = big ? this.pageRow >= maxPage : this.baseRow >= this.maxBase;
     const jumpThreshold = Math.max(vpH * 2, this.rowH * 40);
     const isScrollbarJump = Math.abs(st - prevSt) > jumpThreshold
       || (st <= 1 && !atStart)
@@ -934,7 +943,7 @@ export class CodeViewer {
         const desiredTop = (totalSpan * scaled) / 1_000_000n;
         let page = desiredTop - BigInt(localRow);
         if (page < 0n) page = 0n;
-        if (maxPage > 0n && page > maxPage) page = maxPage;
+        if (page > maxPage) page = maxPage;
         this.pageRow = page;
         this.baseRow = 0;
         this.vp.scrollTop = desiredScroll;
@@ -958,7 +967,7 @@ export class CodeViewer {
     if (big) {
       let page = this.pageRow + BigInt(delta);
       if (page < 0n) page = 0n;
-      if (maxPage > 0n && page > maxPage) page = maxPage;
+      if (page > maxPage) page = maxPage;
       const shift = Number(page - this.pageRow);
       if (!shift) { this._settledScrollTop = st; return; }
       this.pageRow = page;

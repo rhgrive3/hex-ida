@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 244,
+    "unresolved": 237,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -36,6 +36,8 @@
     "limited_default_retained": 1,
     "bounded_execution_repaired_round33": 1,
     "bounded_execution_repaired_round34": 5,
+    "bounded_execution_repaired_round42": 4,
+    "contract_reconciled_round42": 2,
     "bounded_execution_repaired_round41": 3,
     "bounded_execution_retained_round39": 6,
     "bounded_execution_repaired_round39": 2,
@@ -84,6 +86,7 @@
     "bounded_execution_repaired_round23": 1,
     "contract_reconciled_round16": 1,
     "bounded_execution_retained_round14": 1,
+    "bounded_execution_retained_round42": 1,
     "bounded_execution_repaired_round30": 1,
     "bounded_execution_retained_round16": 1
   },
@@ -93,20 +96,20 @@
       "selected": 48,
       "static": 25,
       "fixed": 10,
-      "retained": 51,
+      "retained": 52,
       "provisional": 0,
       "reviewedOpen": 9,
-      "notSelectedOpen": 44
+      "notSelectedOpen": 43
     },
     "5": {
       "total": 64,
       "selected": 35,
       "static": 15,
-      "fixed": 1,
+      "fixed": 3,
       "retained": 19,
       "provisional": 0,
       "reviewedOpen": 10,
-      "notSelectedOpen": 19
+      "notSelectedOpen": 17
     },
     "6": {
       "total": 42,
@@ -122,21 +125,21 @@
       "total": 86,
       "selected": 33,
       "static": 7,
-      "fixed": 6,
-      "retained": 14,
+      "fixed": 7,
+      "retained": 15,
       "provisional": 0,
       "reviewedOpen": 17,
-      "notSelectedOpen": 42
+      "notSelectedOpen": 40
     },
     "8": {
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 17,
-      "retained": 41,
+      "fixed": 18,
+      "retained": 42,
       "provisional": 0,
       "reviewedOpen": 19,
-      "notSelectedOpen": 75
+      "notSelectedOpen": 73
     },
     "9": {
       "total": 63,
@@ -2637,7 +2640,18 @@
       "blob": "b65151686fa71e21b568ad1b9c2ee591ee155f68",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round42",
+      "note": "Forward the actual failure diagnostic, including whole-job allocation failure or failed task, without hiding the next usable result or changing its reason.",
+      "round42Evidence": {
+        "head": "6e10ed2e0f071e128195a06ecd333a91eb26377a",
+        "priorBlob": "799f8f0d87a45609088cf3880dead385e10ea44d",
+        "sourceBlob": "652955c06172066c20597eb8a4e0827372caddef",
+        "previousPrBlob": "b65151686fa71e21b568ad1b9c2ee591ee155f68",
+        "mainBlob": "88d72fa02424840ba26a7b9fb5e1bc230e2720fd",
+        "testedBlob": "92bc56a36d9b2b05887caa27d8974b854ee67ece",
+        "replay": "tests/audit-9993-batch-report.test.mjs",
+        "replayBlob": "d345873f7a6e9d90b438f04797f376154429766d"
+      }
     },
     {
       "batch": 7,
@@ -2645,7 +2659,18 @@
       "blob": "b65151686fa71e21b568ad1b9c2ee591ee155f68",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round42",
+      "note": "The legacy all-false policy would discard usable mixed results in the sole existing consumer. Preserve successful prefix and ordering; expose the first incomplete-worker detail. Synthetic matrix preserves all preexisting outcome fields other than detail.",
+      "round42Evidence": {
+        "head": "6e10ed2e0f071e128195a06ecd333a91eb26377a",
+        "priorBlob": "799f8f0d87a45609088cf3880dead385e10ea44d",
+        "sourceBlob": "76c29c5ee5626b8c5032aca5d995989e211c9ba9",
+        "previousPrBlob": "b65151686fa71e21b568ad1b9c2ee591ee155f68",
+        "mainBlob": "88d72fa02424840ba26a7b9fb5e1bc230e2720fd",
+        "testedBlob": "92bc56a36d9b2b05887caa27d8974b854ee67ece",
+        "replay": "tests/audit-9993-batch-report.test.mjs",
+        "replayBlob": "d345873f7a6e9d90b438f04797f376154429766d"
+      }
     },
     {
       "batch": 8,
@@ -2653,7 +2678,18 @@
       "blob": "b65151686fa71e21b568ad1b9c2ee591ee155f68",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "contract_reconciled_round42",
+      "note": "Whole failures and partial suffixes now have explicit detail without hiding a success. Older unconditional false conflicts with existing consumer behavior and would destroy 16/39 synthetic usable cases; the safer contract keeps results unchanged.",
+      "round42Evidence": {
+        "head": "6e10ed2e0f071e128195a06ecd333a91eb26377a",
+        "priorBlob": "781d53e718b29ae454680712b699db09c44e8972",
+        "sourceBlob": "a6e077a0f283cd34f56c228ced646277da0db4ae",
+        "previousPrBlob": "b65151686fa71e21b568ad1b9c2ee591ee155f68",
+        "mainBlob": "88d72fa02424840ba26a7b9fb5e1bc230e2720fd",
+        "testedBlob": "92bc56a36d9b2b05887caa27d8974b854ee67ece",
+        "replay": "tests/audit-9993-batch-report.test.mjs",
+        "replayBlob": "d345873f7a6e9d90b438f04797f376154429766d"
+      }
     },
     {
       "batch": 7,
@@ -9483,7 +9519,19 @@
       "blob": "9d15adf5ffd516268ffb7ffb549e6612d56fbb37",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round42",
+      "note": "Synthetic scroll and paint ranges: negative, fractional, and missing viewport positions, truncated fixed and variable labels, and clipped row intervals agree. A stale viewport strictly beyond the end stays empty, not the obsolete batch-4 phantom last cell.",
+      "round42Evidence": {
+        "head": "6e10ed2e0f071e128195a06ecd333a91eb26377a",
+        "priorBlob": "0e25a84bc2ca7f78b7304cba7bd38e8d07d0ebaf",
+        "sourceBlob": "c86593cba9d71d7cfe479b75ab307d7f48f26b38",
+        "previousPrBlob": "9d15adf5ffd516268ffb7ffb549e6612d56fbb37",
+        "mainBlob": "cd725313016a15be4d47d14ee7d6efa1910eea00",
+        "testedBlob": "bfd8e8c27bf0cbaf258f2c84b34f3c6f5c9d15ea",
+        "replay": "docs/audit/repro-pr-9993-viewer-rows.mjs",
+        "replayBlob": "c82f12a9ac8817151cd9b462a427d1a9bb187c6a",
+        "registryReplay": "tests/issue-9499-viewer-overscroll-rowcount.test.mjs"
+      }
     },
     {
       "batch": 5,
@@ -9491,7 +9539,19 @@
       "blob": "9d15adf5ffd516268ffb7ffb549e6612d56fbb37",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round42",
+      "note": "Fixed textual row identity beyond 2^53 losing one row, ignored unfinished radix text, and kept ordinary/variable list labels and no-op selections. Rebase waits for measurable dimensions and preserves existing anchors; missing scroll no longer throws or resets a populated page. Historical text-only decimal fractions and scientific-notation display still work; blank/undefined never selects row zero.",
+      "round42Evidence": {
+        "head": "6e10ed2e0f071e128195a06ecd333a91eb26377a",
+        "priorBlob": "0e25a84bc2ca7f78b7304cba7bd38e8d07d0ebaf",
+        "sourceBlob": "a4b3a20dcdd531e7bb2aa01f21ede3401db7eea9",
+        "previousPrBlob": "9d15adf5ffd516268ffb7ffb549e6612d56fbb37",
+        "mainBlob": "cd725313016a15be4d47d14ee7d6efa1910eea00",
+        "testedBlob": "bfd8e8c27bf0cbaf258f2c84b34f3c6f5c9d15ea",
+        "replay": "docs/audit/repro-pr-9993-viewer-rows.mjs",
+        "replayBlob": "c82f12a9ac8817151cd9b462a427d1a9bb187c6a",
+        "registryReplay": "tests/issue-9499-viewer-overscroll-rowcount.test.mjs"
+      }
     },
     {
       "batch": 7,
@@ -9499,7 +9559,19 @@
       "blob": "9d15adf5ffd516268ffb7ffb549e6612d56fbb37",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round42",
+      "note": "Restored null-vs-zero labels and exact clamping of finite bigint overshoot. Text and painted synthetic cells agree at widths 2/4/8, including tail rows. Cross-2^53 range, tiny thumb and leave cancellation pass. Nonfinite clamp follows main and batches 4/5/8 (zero, not batch 7 +Infinity-end); navigation ignores infinity.",
+      "round42Evidence": {
+        "head": "6e10ed2e0f071e128195a06ecd333a91eb26377a",
+        "priorBlob": "0e25a84bc2ca7f78b7304cba7bd38e8d07d0ebaf",
+        "sourceBlob": "fbd839b1b8ab9d2518d7a4355dd1c149be2fbac7",
+        "previousPrBlob": "9d15adf5ffd516268ffb7ffb549e6612d56fbb37",
+        "mainBlob": "cd725313016a15be4d47d14ee7d6efa1910eea00",
+        "testedBlob": "bfd8e8c27bf0cbaf258f2c84b34f3c6f5c9d15ea",
+        "replay": "docs/audit/repro-pr-9993-viewer-rows.mjs",
+        "replayBlob": "c82f12a9ac8817151cd9b462a427d1a9bb187c6a",
+        "registryReplay": "tests/issue-9499-viewer-overscroll-rowcount.test.mjs"
+      }
     },
     {
       "batch": 8,
@@ -9507,7 +9579,19 @@
       "blob": "9d15adf5ffd516268ffb7ffb549e6612d56fbb37",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round42",
+      "note": "Selection callbacks emit the remapped row or -1 on layout change; outside release/cancel and unrelated pointer are distinguished. Repaired large-page recentring when the local base is zero; retained current scrollbar jumps to both ends, tiny/empty and nonfinite controls.",
+      "round42Evidence": {
+        "head": "6e10ed2e0f071e128195a06ecd333a91eb26377a",
+        "priorBlob": "0e25a84bc2ca7f78b7304cba7bd38e8d07d0ebaf",
+        "sourceBlob": "a7f1d050cb49bd644a55f8c0421a86d83e4f09e4",
+        "previousPrBlob": "9d15adf5ffd516268ffb7ffb549e6612d56fbb37",
+        "mainBlob": "cd725313016a15be4d47d14ee7d6efa1910eea00",
+        "testedBlob": "bfd8e8c27bf0cbaf258f2c84b34f3c6f5c9d15ea",
+        "replay": "docs/audit/repro-pr-9993-viewer-rows.mjs",
+        "replayBlob": "c82f12a9ac8817151cd9b462a427d1a9bb187c6a",
+        "registryReplay": "tests/issue-9499-viewer-overscroll-rowcount.test.mjs"
+      }
     },
     {
       "batch": 8,
@@ -10681,5 +10765,14 @@
       "tests/audit-9993-app-state.test.mjs": "ac5df392ee2c0e3c5f03edfac5d8ca6f6a74b1b5",
       "tests/audit-9993-objc-records.test.mjs": "7fbada629d116d2f82e3ac67fd9cc50ea94e1f79"
     }
+  },
+  "round42": {
+    "head": "6e10ed2e0f071e128195a06ecd333a91eb26377a",
+    "previousLedger": "0cb76acff4c29d740592afc96dfb9e235c3758fc",
+    "resolvedUnresolved": 7,
+    "resolvedProvisional": 0,
+    "remaining": 282,
+    "provisional": 0,
+    "execution": "Batch reporting eight registered cases pass; synthetic 46 input matrix changes only diagnostic detail and existing consumer 39 control rows remain identical. Viewer synthetic replay 15/15, registered plus neighboring 18/18, independent 64,800 coordinate comparisons on inert fake rows. No formal CI claim."
   }
 }

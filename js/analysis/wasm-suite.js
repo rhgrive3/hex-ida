@@ -1745,8 +1745,6 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     };
   }
 
-  let succeededCount = 0;
-  let failedCount = 0;
   let failureDetail = null;
   let cursor = 0;
   let lastFailureReason = null;
@@ -1764,7 +1762,6 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
           // Single task exceeds scratch budget: fail-closed for this task.
           lastFailureReason = lastFailureReason || 'scratch-budget-exceeded';
           results[chunkEnd] = makeUnavailableFieldVerifyResult('wasm-unavailable');
-          failedCount++;
           if (!failureDetail) failureDetail = 'scratch-budget';
           chunkEnd++;
         }
@@ -1806,7 +1803,6 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         for (let i = cursor; i < chunkEnd; i++) {
           results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
         }
-        failedCount += chunkCount;
         if (!failureDetail) failureDetail = 'scratch-oom';
         cursor = chunkEnd;
         continue;
@@ -1878,7 +1874,6 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       for (let j = 0; j < chunkCount; j++) {
         if (j >= processed) {
           results[cursor + j] = makeUnavailableFieldVerifyResult('wasm-unavailable');
-          failedCount++;
           if (!failureDetail) failureDetail = 'partial-processed';
           continue;
         }
@@ -1920,7 +1915,6 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
           engine: 'wasm',
           reason: null,
         };
-        succeededCount++;
       }
       recordWasmCall('field_access_verifier');
     } catch (err) {
@@ -1932,7 +1926,6 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       for (let i = cursor; i < chunkEnd; i++) {
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
       }
-      failedCount += chunkCount;
       if (!failureDetail) failureDetail = 'wasm-exception';
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('field_access_verifier:scratch_reset_failed'); }
@@ -1941,32 +1934,16 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     cursor = chunkEnd;
   }
 
-  const allFailed = normTasks.length > 0 && results.every((r) => !r || r.engine === 'none');
-  if (allFailed) {
-    return {
-      ok: false,
-      engine: 'none',
-      reason: lastFailureReason || 'wasm-unavailable',
-      detail: null,
-      results,
-    };
-  }
-
-  if (failedCount > 0 && succeededCount === 0) {
-    return {
-      ok: false,
-      engine: succeededCount > 0 ? 'wasm' : 'none',
-      reason: 'wasm-unavailable',
-      detail: failureDetail || 'wasm-unavailable',
-      results,
-    };
-  }
-
+  // #9993 B186–188: the consumer discards every row on !ok, so a
+  // partially processed batch is still usable. Preserve its successful rows
+  // and legacy reason, but expose the first failure through detail instead of
+  // silently treating the suffix as complete (tests/audit-9993-batch-report.test.mjs).
+  const allFailed = results.every((r) => !r || r.engine === 'none');
   return {
-    ok: true,
-    engine: 'wasm',
-    reason: lastFailureReason,
-    detail: null,
+    ok: !allFailed,
+    engine: allFailed ? 'none' : 'wasm',
+    reason: lastFailureReason || (allFailed ? 'wasm-unavailable' : null),
+    detail: failureDetail,
     results,
   };
 }
