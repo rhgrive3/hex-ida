@@ -2387,6 +2387,10 @@ static void test_selector_dispatch_does_not_share_return_bank() {
       {"_objc_msgSend", Callback, true},
       {"_objc_msgSendSuper2", Til, true},
       {"_objc_msgSendSuper", Context, true},
+      {"imp___stubs___objc_msgSend$foo", Callback, true},
+      {"_imp___stubs___objc_msgSendSuper2", Til, true},
+      {"imp___stubs___objc_msgSend", Context, true},
+      {"imp___stubs___objc_msgSend_wrapper", Callback, false},
   };
   const auto resolver = [](void* ptr, uint64_t addr, uint32_t* len) -> const char* {
     if (addr != target) return nullptr;

@@ -720,6 +720,17 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       const auto is_objc_dispatch = [](const char* name, uint32_t len) -> bool {
         if (!name) return false;
         if (len == 0u) len = cstr_len_bounded(name, kIrCallSymbolCap);
+        // #10016: the import name carries the real dispatcher after the
+        // producer's stub prefix. Keep the selector for exact classification.
+        static constexpr char kImportStubPrefix[] = "imp___stubs__";
+        while (len && *name == '_') { ++name; --len; }
+        constexpr uint32_t kPrefixLen = sizeof(kImportStubPrefix) - 1u;
+        uint32_t n = 0u;
+        while (n < kPrefixLen && n < len && name[n] == kImportStubPrefix[n]) ++n;
+        if (n == kPrefixLen) {
+          name += n;
+          len -= n;
+        }
         switch (classify_objc_swift_symbol(name, len, nullptr, nullptr, nullptr, 0u, nullptr)) {
           case CALL_KIND_OBJC_MSG_SEND:
           case CALL_KIND_OBJC_MSG_SEND_SUPER:
