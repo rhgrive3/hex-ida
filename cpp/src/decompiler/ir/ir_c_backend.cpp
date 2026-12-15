@@ -600,6 +600,7 @@ struct LoweringCtx {
   static constexpr hex::StringView entry_vectors[2] = {
       hex::StringView("in_q0_q3", 8u), hex::StringView("in_q4_q7", 8u)};
   bool display_abi_gaps = false;
+  bool swift_abi = false;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
   uint32_t* undeclared_ref_count = nullptr;   // reference to a variable that has no declaration
@@ -1773,7 +1774,10 @@ struct LoweringCtx {
         site->outgoing_frame_bytes == frame_size && frame_size >= 32u && !(frame_size % 16u);
     if ((result_unknown || capture) && !display_abi_gaps && (!stack_unknown || transfer_stack) && !simd_unknown &&
         (capture || site->indirect_result_offset < 0) && frame_size &&
-        (!bridge || site->pass_entry_vectors) &&
+        // #10016 / 4935504272, test_bridge_pointer_result. Only the
+        // stack bridge restores X20 before BLR. Even the first direct
+        // call can read Swift self instead of the helper descriptor.
+        (!bridge || (site->pass_entry_vectors && (!swift_abi || transfer_stack))) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
         value_uses && (!value_uses[idx] || pointer_result || (call &&
             !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
@@ -7205,10 +7209,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (p < input.phi_arg_count && !proven_guessed_q_arg(input.phi_args[p].val)) {
           const uint32_t arm = follow_copies(input.insts, inst_count, input.phi_args[p].val);
           if (scalar_vec_phi_bitcopy_ok && is_narrow_neon_val(arm)) continue;
-          // #10016, test_call_q_phi. LDR Q0 on one path
-          // and a call on the other can both deliver all 128 bits.
-          // Check every edge once the call return plan is available.
-          if (full_q_phi && arm < inst_count && vec128_wide[arm]) {
+          // #10016 / 4935504283, test_call_q_phi. Both arms can
+          // come from calls, in which case neither sets vec128_wide.
+          // Only full_q_edge can prove the exact return piece later.
+          if (full_q_phi && arm < inst_count && (vec128_wide[arm] ||
+              (input.insts[arm].op == OP_CALL_CLOBBER && input.insts[arm].subop == CLOBBER_FULL &&
+               input.insts[arm].reg_class == REG_CLASS_VEC && input.insts[arm].width == 128u))) {
             if (!call_q_phi) {
               call_q_phi = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, inst_count);
               if (!call_q_phi) {
@@ -7821,6 +7827,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.value_uses = use_counts;
   lctx.display_abi_gaps = config.display_abi_gaps;
+  lctx.swift_abi = naming_cfg.is_swift_abi;
   lctx.annotate_clobber = annotate_clobber;
   lctx.annotated_arg_count = &res.annotated_arg_count;
   lctx.unhandled_op_count = &res.unhandled_op_count;

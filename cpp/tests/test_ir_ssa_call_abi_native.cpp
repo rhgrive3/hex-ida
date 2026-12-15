@@ -8261,6 +8261,29 @@ static void test_bridge_pointer_result() {
   CHECK(recompile_x8_calls(shared, r) == HEX_OK && r.validate.ok);
   CHECK(std::strstr(r.text, "(uint64_t*)hex_call_x8_gp8("));
   CHECK(std::strstr(r.text, "sub_100094, stack_frame, &in_q0_q3"));
+
+  // #10016 / 4935504272. The first BL can read [X20+8] as Swift
+  // self. The vector-only helper would expose its X8 slot instead.
+  for (const auto intent : {IrV2OutputIntent::Recompile, IrV2OutputIntent::Display}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = shared;
+    in.word_count = sizeof(shared) / sizeof(shared[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    in.output_intent = intent;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (intent == IrV2OutputIntent::Display) {
+      CHECK(status == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "unresolved X8 indirect result"));
+    } else {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      CHECK(r.validate.unknown_arg_count > 0u);
+    }
+    CHECK(!r.text || !std::strstr(r.text, "hex_call_x8_gp8("));
+  }
 }
 
 // #10016, corpus 1324. A constructor with an interior argument

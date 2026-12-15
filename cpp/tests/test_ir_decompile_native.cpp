@@ -3673,6 +3673,10 @@ static void test_call_q_phi() {
     bool supported;
   };
   for (const auto test : {
+           // #10016 / 4935504283. Neither edge is a vector load.
+           Case{enc_bl(48), 0x3d800260u, true},   // both return Q0
+           Case{enc_bl(48), 0xad000660u, true},   // both return Q0 and Q1
+           Case{enc_bl(48), 0x3d800264u, false},  // no Q4 return plan
            Case{0x3dc00020u, 0x3d800260u, true},   // Q0
            Case{0xad400420u, 0xad000660u, true},   // Q0 and Q1
            Case{0x3dc00021u, 0x3d800261u, true},   // only Q1 used
@@ -3700,11 +3704,22 @@ static void test_call_q_phi() {
       }
       CHECK(status == HEX_OK && r.validate.ok && r.text);
       CHECK(std::strstr(r.text, "hex_vec128_t v1;"));
-      CHECK(std::strstr(r.text, "__hex_a64_load_q(a2)"));
+      if (test.load == enc_bl(48)) {
+        const char* other = std::strstr(r.text, ")sub_1000D4)(");
+        CHECK(other && !std::strstr(other + 1u, ")sub_1000D4)("));
+        CHECK(!std::strstr(r.text, "__hex_a64_load_q(a2)"));
+        if (test.store == 0xad000660u) {
+          const char* piece = std::strstr(r.text, ".v1 }).to;");
+          CHECK(piece && std::strstr(piece + 1u, ".v1 }).to;"));
+          CHECK(std::strstr(r.text, "(unsigned __int128)v2);"));
+        }
+      } else {
+        CHECK(std::strstr(r.text, "__hex_a64_load_q(a2)"));
+      }
       CHECK(std::strstr(r.text, "__hex_a64_store_q(a3, (unsigned __int128)v1);"));
       const char* call = std::strstr(r.text, ")sub_10009C)(");
       CHECK(call && !std::strstr(call + 1u, ")sub_10009C)("));
-      if (test.load != 0x3dc00020u) CHECK(std::strstr(r.text, ".v1 }).to;"));
+      if (test.load != 0x3dc00020u && test.load != enc_bl(48)) CHECK(std::strstr(r.text, ".v1 }).to;"));
       if (test.load == 0xad400420u) CHECK(std::strstr(r.text, "(unsigned __int128)v2);"));
     }
   }
