@@ -4176,6 +4176,17 @@ static void test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue() {
       CHECK(str_contains(res.text, res.text_len, "in_x19"));
       CHECK(str_contains(res.text, res.text_len, "in_x20"));
       CHECK(str_contains(res.text, res.text_len, "1.0f"));
+      // #10016 review 4923053744: a known integer caller overrides
+      // the inferred FP selection even when both exits also define S0.
+      auto user = std::make_unique<hex::decompiler::UserDecompileContext>();
+      CHECK(user->set_func("f", 1u, "uint64_t", 8u) == HEX_OK);
+      in.user_ctx = user.get();
+      out.reset();
+      scratch.reset();
+      IrV2Result gp{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &gp) == HEX_OK && gp.validate.ok);
+      CHECK(str_contains(gp.text, gp.text_len, "uint64_t f("));
+      CHECK(str_contains(gp.text, gp.text_len, "target("));
     } else {
       CHECK(status == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
     }
@@ -4337,6 +4348,13 @@ static void test_shared_ret_fcvt_views() {
   conflict[5] = 0xBD000120u;  // str s0, [x9], but fcvt reads d0
   check(conflict, nullptr, nullptr, nullptr);
   check(conflict, "float", nullptr, nullptr);
+  // #10016 review 4922902933: a matching inferred D0 binding must
+  // not override the actual S0 store on either RET shape.
+  check(conflict, nullptr, nullptr, nullptr, 64u);
+  uint32_t direct_conflict[sizeof(direct) / sizeof(direct[0])];
+  std::memcpy(direct_conflict, direct, sizeof(direct));
+  direct_conflict[5] = 0xBD000120u;
+  check(direct_conflict, nullptr, nullptr, nullptr, 64u);
   conflict[5] = 0x3D800120u;  // str q0, [x9], not a scalar store
   check(conflict, nullptr, nullptr, nullptr);
   check(joined, nullptr, nullptr, nullptr);   // a sibling constant is not a declaration

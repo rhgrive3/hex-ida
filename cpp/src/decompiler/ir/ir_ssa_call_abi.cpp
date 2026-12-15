@@ -938,7 +938,7 @@ bool memory_store_may_reach_indexed(const SsaFunction& fn, uint32_t start_tok, u
 // observable stack argument is absent.
 bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst_id,
                                         const SsaCallRegSnapshot* snap, bool check_all_stores,
-                                        hex::abi::Arm64AbiVariant variant,
+                                        hex::abi::Arm64AbiVariant variant, bool fp_bank_pressure,
                                         CallAbiScratch& scratch) {
   const uint32_t ni = fn.num_insts;
   if (call_inst_id >= ni || !snap || snap->sp >= ni) return true;
@@ -1029,7 +1029,7 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
 
   // Review 4923359858, test_checked_frame_guard. A padded aggregate
   // can have its only initialized word at SP+8. Require the guard to be
-  // outside the first direct aggregate (16 bytes). Other outgoing stores
+  // outside the first direct aggregate. Other outgoing stores
   // are checked for reachability below, including every lower argument.
   // A store on a later, disjoint exit cannot be such an argument
   // (test_guard_with_later_local_store).
@@ -1038,10 +1038,14 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
   const bool on_failure_path = scratch.guard_failure_block != kNoVal &&
       (scratch.guard_failure_block == call.block ||
        (fn.cfg.dom_tin && fn.cfg.dom_tout && fn.dominates(scratch.guard_failure_block, call.block)));
+  // #10016 review 4923537849, test_guard_hfa_window: five observed
+  // FP arguments leave fewer than four registers for an HFA. Its last
+  // double can occupy SP+24 even when no lower field was initialized.
+  const int64_t first_arg_bytes = fp_bank_pressure ? 32 : 16;
   int64_t guard_off = 0;
   const bool guard_above_arg_window =
       scratch.guard_store != kNoVal && (returning_call || on_failure_path) &&
-      sp_rel_lambda(fn.insts[scratch.guard_store].src0, &guard_off) && guard_off >= 16;
+      sp_rel_lambda(fn.insts[scratch.guard_store].src0, &guard_off) && guard_off >= first_arg_bytes;
 
   // The explicit object address must start inside an unwritten first
   // argument window. Keep SP+0 and padded SP+8 arguments unresolved.
@@ -2029,11 +2033,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // Materialized unprototyped call_args are a GP prefix (0..8) followed by
       // an FP prefix (0..8), where either prefix may contain kNoVal positional
       // holes. Check all valid (g, f) splits so holes cannot mask bank overflow.
+      bool fp_bank_pressure = !valid_args;
       bool possible_bank_overflow = !snap || !valid_args;
       if (valid_args && ins.call_arg_cnt > 0u) {
         const uint32_t cnt = ins.call_arg_cnt;
         if (cnt > 8u + kCallSnapVecRegs) {
           // More materialized arguments than both register banks combined: fail closed.
+          fp_bank_pressure = true;
           possible_bank_overflow = true;
         } else {
           bool any_match = false;
@@ -2065,7 +2071,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               if (f > max_fp_prefix) max_fp_prefix = f;
             }
           }
-          possible_bank_overflow = (cnt > 0u && !any_match) || max_gp_prefix >= 7u || max_fp_prefix >= 5u;
+          fp_bank_pressure = !any_match || max_fp_prefix >= 5u;
+          possible_bank_overflow = fp_bank_pressure || max_gp_prefix >= 7u;
         }
       }
       // Bank overflow can also occur when a wrapper modifies only a leading
@@ -2125,7 +2132,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       s.unprototyped_stack_args_unknown =
           !proven_zero_stack_self_call &&
           ((has_stack_store && check_all_stores) || darwin_cold_has_sp_store) &&
-          unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, scratch);
+          unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, fp_bank_pressure, scratch);
       continue;
     }
 

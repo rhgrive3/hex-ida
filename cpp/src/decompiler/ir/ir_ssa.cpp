@@ -7557,6 +7557,13 @@ HexStatus build_arm64_ssa(
           }
           // Rule C-1: untouched entry X0 parameter.
           if (v.op == OP_PARAM && v.reg_class == REG_CLASS_GP && v.imm == 0u) {
+            // #10016 review 4923053744: the short arm of a declared
+            // integer wrapper forwards its input even if S0 holds 1.0.
+            // See test_fp_return_from_ret_only_fcvt_and_consumed_gp_residue.
+            if (eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::GP) {
+              evidence |= kNeutral;
+              continue;
+            }
             if (peer_valid && out->insts[peer].op == OP_PARAM &&
                 out->insts[peer].reg_class == REG_CLASS_VEC && out->insts[peer].imm == 0u) {
               evidence |= kNeutral;
@@ -8338,17 +8345,20 @@ HexStatus build_arm64_ssa(
             // #10016: even without a PHI, str d0 followed by fcvt s0,d0
             // needs the full D0. A caller-inferred float binding loses its
             // upper bits. See test_shared_ret_fcvt_views.
+            // Review 4922902933: check the inferred binding and the
+            // independent source uses separately. A guessed double must
+            // not mask STR S0 before FCVT S0,D0 on a direct RET either.
             if (shared_cvt_views[cid] && shared_cvt_views[cid] != cvt.imm) return false;
+            const bool used = (live_non_ret[cvt.src0 >> 5u] >> (cvt.src0 & 31u)) & 1u;
+            if (used && shared_cvt_views[cvt.src0] != cvt.imm) return false;
             if (root.op != OP_PHI && root.op != OP_COPY) return root.width == cvt.width;
             // A sibling constant alone cannot establish the call's FP bank.
             // Require an enclosing FP declaration or an independent same-view
             // store. A narrower binding would fabricate D0's upper half.
             using Bank = SsaBuildOptions::ExplicitRetBank;
-            const bool used = (live_non_ret[cvt.src0 >> 5u] >> (cvt.src0 & 31u)) & 1u;
             if (eff_opts.explicit_ret_bank == Bank::GP ||
                 (eff_opts.explicit_ret_bank != Bank::FP && !used) ||
-                (cvt.imm != 32u && cvt.imm != 64u) ||
-                (used && shared_cvt_views[cvt.src0] != cvt.imm)) return false;
+                (cvt.imm != 32u && cvt.imm != 64u)) return false;
             return is_unused_explicit_scalar_fp(v0_root, &cvt);
           };
           uint32_t vw[128] = {v0_root};

@@ -7273,6 +7273,26 @@ static void test_checked_frame_guard() {
   }
 }
 
+// #10016 review 4923537849: five FP arguments leave only three
+// registers for a four-double HFA. Its last field can share SP+24.
+static void test_guard_hfa_window() {
+  for (unsigned count : {4u, 5u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
+        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 24u),
+        0x1e6e1000u, 0x1e6e1001u, 0x1e6e1002u, 0x1e6e1003u,
+        count == 5u ? 0x1e6e1004u : 0xd503201fu, enc_bl(32),
+        enc_ldr_x_sp(8u, 24u), 0x90000009u, 0xf9404129u, 0xf9400129u,
+        0xeb08013fu, 0x54000081u, 0xa9427bfdu, enc_add_sp(48u), enc_ret(), enc_bl(64),
+    };
+    Built b;
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (count == 5u));
+    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+  }
+}
+
 // #10016, corpus 1198. A call writes an indirect result via X8, then
 // the caller reads a field of the local object. A standard GP argument
 // copied from X8 can instead be an ordinary output pointer.
@@ -7432,6 +7452,7 @@ int main() {
   test_guard_with_later_local_store();
   test_unprototyped_indirect_result();
   test_checked_frame_guard();
+  test_guard_hfa_window();
   test_self_recursive_stack_args_proof();
   test_swift_moved_param_x0_is_written();
   test_self_loop_fp_accumulator_is_hfa_piece();
