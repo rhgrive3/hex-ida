@@ -99,19 +99,35 @@ export function isSimpleCTypeCastInner(inner) {
   for (let i = 1; i < parts.length; i++) {
     if (parts[i].trim().split(/\s+/).some(w => w && w !== 'const' && w !== 'volatile')) return false;
   }
-  let base = false, tagged = false, known = false;
+  // C permits the same type specifiers in different orders (e.g. int
+  // unsigned). Collect the components before deciding whether to fold.
+  let base = '', tagged = false, sign = false, short = false, longs = 0;
   for (const word of words) {
     if (word === 'const' || word === 'volatile') continue;
-    if (base || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) return false;
-    if (word === 'struct' || word === 'enum' || word === 'union') { tagged = true; continue; }
-    if (word === 'short' || word === 'long' || word === 'unsigned' || word === 'signed') {
-      known = true;
-      continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) return false;
+    if (word === 'struct' || word === 'enum' || word === 'union') {
+      if (tagged || base) return false;
+      tagged = true;
+    } else if (word === 'unsigned' || word === 'signed') {
+      if (sign) return false;
+      sign = true;
+    } else if (word === 'short') {
+      if (short || longs) return false;
+      short = true;
+    } else if (word === 'long') {
+      if (short || ++longs > 2) return false;
+    } else {
+      if (base) return false;
+      base = word;
     }
-    base = true;
-    known = tagged || ARC_SIMPLE_C_CAST_WORDS.has(word);
   }
-  return known || (base && parts.length > 1);
+  if (sign || short || longs) {
+    if (tagged) return false;
+    if (!base || base === 'int') return true;
+    if (base === 'double') return !sign && longs === 1;
+    return !short && !longs && (base === 'char' || /^__int(?:8|16|32|64|128)$/.test(base));
+  }
+  return !!base && (tagged || parts.length > 1 || ARC_SIMPLE_C_CAST_WORDS.has(base));
 }
 
 function hasIndirectCallInArcArg(t) {

@@ -688,13 +688,16 @@ static bool preserve_label_before_closing_brace(
 // callback. A type-like prefix or suffix alone is not enough to hide it.
 static bool is_simple_c_type_cast_inner(Str inner) {
   const Str s = str_trim(inner);
-  bool seen_base = false, seen_star = false, tagged = false;
-  bool known = false;
+  // As in the JS display pass, collect sign and width independently
+  // of the base type. Both "unsigned int" and "int unsigned" are valid.
+  Str base{};
+  bool seen_star = false, tagged = false, sign = false, is_short = false;
+  uint32_t longs = 0;
   uint32_t i = 0;
   while (i < s.n) {
     if (is_ws(s.p[i])) { ++i; continue; }
     if (s.p[i] == '*') {
-      if (!seen_base && !known) return false;
+      if (!base.n && !sign && !is_short && !longs) return false;
       seen_star = true;
       ++i;
       continue;
@@ -709,29 +712,43 @@ static bool is_simple_c_type_cast_inner(Str inner) {
       continue;
     }
     if (cv) continue;
-    if (seen_base) return false;
     if (str_eq_c(w, "struct") || str_eq_c(w, "union") || str_eq_c(w, "enum")) {
+      if (tagged || base.n) return false;
       tagged = true;
-      continue;
-    }
-    if (str_eq_c(w, "signed") || str_eq_c(w, "unsigned") || str_eq_c(w, "long") || str_eq_c(w, "short")) {
-      known = true;
-      continue;
-    }
-    seen_base = true;
-    known = tagged;
-    static constexpr const char* types[] = {
-      "void", "char", "int", "float", "double", "bool", "_Bool", "size_t", "ssize_t",
-      "intptr_t", "uintptr_t", "ptrdiff_t", "intmax_t", "uintmax_t", "wchar_t", "char16_t", "char32_t",
-      "id", "SEL", "Class", "BOOL", "int8", "int16", "int32", "int64", "int128",
-      "uint8", "uint16", "uint32", "uint64", "uint128", "__int8", "__int16", "__int32", "__int64", "__int128",
-      "int8_t", "int16_t", "int32_t", "int64_t", "int128_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "uint128_t",
-    };
-    for (const char* type : types) {
-      if (str_eq_c(w, type)) { known = true; break; }
+    } else if (str_eq_c(w, "signed") || str_eq_c(w, "unsigned")) {
+      if (sign) return false;
+      sign = true;
+    } else if (str_eq_c(w, "short")) {
+      if (is_short || longs) return false;
+      is_short = true;
+    } else if (str_eq_c(w, "long")) {
+      if (is_short || ++longs > 2) return false;
+    } else {
+      if (base.n) return false;
+      base = w;
     }
   }
-  return known || (seen_base && seen_star);
+  if (sign || is_short || longs) {
+    if (tagged) return false;
+    if (!base.n || str_eq_c(base, "int")) return true;
+    if (str_eq_c(base, "double")) return !sign && longs == 1;
+    return !is_short && !longs && (str_eq_c(base, "char") ||
+      str_eq_c(base, "__int8") || str_eq_c(base, "__int16") || str_eq_c(base, "__int32") ||
+      str_eq_c(base, "__int64") || str_eq_c(base, "__int128"));
+  }
+  if (!base.n) return false;
+  if (tagged || seen_star) return true;
+  static constexpr const char* types[] = {
+    "void", "char", "int", "float", "double", "bool", "_Bool", "size_t", "ssize_t",
+    "intptr_t", "uintptr_t", "ptrdiff_t", "intmax_t", "uintmax_t", "wchar_t", "char16_t", "char32_t",
+    "id", "SEL", "Class", "BOOL", "int8", "int16", "int32", "int64", "int128",
+    "uint8", "uint16", "uint32", "uint64", "uint128", "__int8", "__int16", "__int32", "__int64", "__int128",
+    "int8_t", "int16_t", "int32_t", "int64_t", "int128_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "uint128_t",
+  };
+  for (const char* type : types) {
+    if (str_eq_c(base, type)) return true;
+  }
+  return false;
 }
 
 static bool has_indirect_call_in_expr(Str t) {

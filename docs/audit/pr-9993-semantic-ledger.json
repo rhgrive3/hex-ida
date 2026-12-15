@@ -547,7 +547,7 @@
     {
       "batch": 7,
       "path": "cpp/src/decompiler/clean_view_wasm.cpp",
-      "blob": "de9a44db637f0e8410f11f13e3fc9f61867fc44d",
+      "blob": "4a9973e49903e37a9510328aa91e9deca17bd785",
       "priorStatus": "review",
       "unresolvedEdits": 16,
       "status": "contract_reconciled_round76",
@@ -573,12 +573,21 @@
             "testedBlob": "4c4a080dba80cdf7ff33fc54c6d1523201ede89e"
           }
         }
+      },
+      "round79Refresh": {
+        "head": "c026cc0d7150b5a5068f6a1985ab21401b78701e",
+        "testedBlob": "4a9973e49903e37a9510328aa91e9deca17bd785",
+        "jsPath": "js/decompiler/apple-arc-swift-pass.js",
+        "jsBlob": "e3af59eb3fcf1576b6f6a57be6a1e21b9ffb1c95",
+        "replay": "docs/audit/repro-pr-9993-clean-captions.mjs",
+        "replayBlob": "ca6f0138baacbbd97a85f04f4b0e0289153cce87",
+        "note": "Expanded ordinary C caption checks caught valid reordered type spellings being mistaken for calls. Preserve equivalent declarations while keeping identifiers, volatile and contradictory decorations visible as before."
       }
     },
     {
       "batch": 8,
       "path": "cpp/src/decompiler/clean_view_wasm.cpp",
-      "blob": "de9a44db637f0e8410f11f13e3fc9f61867fc44d",
+      "blob": "4a9973e49903e37a9510328aa91e9deca17bd785",
       "priorStatus": "review",
       "unresolvedEdits": 24,
       "status": "contract_reconciled_round76",
@@ -604,6 +613,15 @@
             "testedBlob": "4c4a080dba80cdf7ff33fc54c6d1523201ede89e"
           }
         }
+      },
+      "round79Refresh": {
+        "head": "c026cc0d7150b5a5068f6a1985ab21401b78701e",
+        "testedBlob": "4a9973e49903e37a9510328aa91e9deca17bd785",
+        "jsPath": "js/decompiler/apple-arc-swift-pass.js",
+        "jsBlob": "e3af59eb3fcf1576b6f6a57be6a1e21b9ffb1c95",
+        "replay": "docs/audit/repro-pr-9993-clean-captions.mjs",
+        "replayBlob": "ca6f0138baacbbd97a85f04f4b0e0289153cce87",
+        "note": "Expanded ordinary C caption checks caught valid reordered type spellings being mistaken for calls. Preserve equivalent declarations while keeping identifiers, volatile and contradictory decorations visible as before."
       }
     },
     {
@@ -12581,5 +12599,14 @@
     "remaining": 172,
     "provisional": 0,
     "execution": "Local workbench/Track7 Node integration 15/15, alternate synthetic document restore 3/3, zero stale entries or unexpected writes. Removes leakage across documents, no new historical ledger closure."
+  },
+  "round79": {
+    "head": "c026cc0d7150b5a5068f6a1985ab21401b78701e",
+    "previousLedger": "1d2950f687016af44b6eb097854e6fdb80b7eff1",
+    "resolvedUnresolved": 0,
+    "resolvedProvisional": 0,
+    "remaining": 172,
+    "provisional": 0,
+    "execution": "Independent extended caption matrix passed 149/149 in both JS and fresh source-only C++/WASM (candidate 114/149 each before correction). No source-branch generated artifact changes."
   }
 }

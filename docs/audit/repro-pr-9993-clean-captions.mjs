@@ -86,18 +86,17 @@ for (const [note, empty] of [['/* first */ // next', true], ['/* first */ /* nex
 for (const header of ['case 1:', 'default:', 'exit :']) {
   check([header, '}'], dead, [header, '  ;', '}']);
 }
-for (const [pure, names] of [
-  [true, ['unsigned long', 'int', 'uint32_t', 'const Item *const', 'Item const *', 'struct Widget *', '__int64', 'id']],
-  [false, ['choose', 'interest', 'uintLabel', 'select_t', '*choose', '(choose)', 'menu[i]', 'menu.pick']],
-]) {
+function checkCastNames(pure, names, foldRows = pure) {
   for (const name of names) {
     const arg = '(' + name + ')(item)';
     const rows = ['Title', 'int var_a;', 'var_a = ' + arg + ';', 'End'];
-    check(rows, dead, pure ? ['Title', 'End'] : rows, { deadSpillsElided: +pure, deadDeclsElided: +pure });
+    check(rows, dead, foldRows ? ['Title', 'End'] : rows, { deadSpillsElided: +foldRows, deadDeclsElided: +foldRows });
     const arc = ['Title', 'objc_release(' + arg + ');', 'End'];
     check(arc, apple | cv.HEX_CV_FLAG_APPLE_FOLD_ARC, pure ? ['Title', 'End'] : arc, { arcLinesRemoved: +pure });
   }
 }
+checkCastNames(true, ['unsigned long', 'int', 'uint32_t', 'const Item *const', 'Item const *', 'struct Widget *', '__int64', 'id']);
+checkCastNames(false, ['choose', 'interest', 'uintLabel', 'select_t', '*choose', '(choose)', 'menu[i]', 'menu.pick']);
 for (const gap of [' ', '\t', '\r', '\v', '\f']) {
   const rows = ['Title', 'var_a = (choose)' + gap + '(item);', 'End'];
   check(rows, dead, rows, { deadSpillsElided: 0 });
@@ -125,4 +124,20 @@ for (const [key, name] of [['_Z3addii', 'add'], ['?add@@YAHHH@Z', 'add'], ['?sum
   check([key + ' (value);', key, literal], apple | cv.HEX_CV_FLAG_APPLE_DEMANGLE,
     [name + ' (value);', demangleSymbol(key), literal], { symbolsDemangled: 2 });
 }
+// C type-specifier order is flexible, but signs, widths and arbitrary
+// identifiers cannot be combined freely. Check both display passes.
+checkCastNames(true, [
+  'int unsigned', 'int long', 'int short', 'char signed', 'char unsigned', 'double long',
+  'int long long unsigned', 'int const long', 'int long *', 'long double', 'unsigned int',
+  'int const', 'long long unsigned int', 'signed char', 'unsigned __int64', '__int128 unsigned',
+  'signed short', 'short int signed', 'long long', 'long const unsigned *const',
+]);
+// Volatile assignments are always visible, independently of the cast type.
+checkCastNames(true, ['int volatile long', 'long const unsigned *volatile'], false);
+checkCastNames(false, [
+  'intake', 'longer', 'short_t', 'signedness', 'Tag long', 'unsigned Label *',
+  'short long', 'long long long', 'signed unsigned', 'int unsigned unsigned', 'char short',
+  'double long long', 'unsigned double', 'long float', 'int int', 'struct Node long *',
+  'uint32_t long', 'char long *', 'int * long', 'unsigned __int256',
+]);
 console.log('Clean captions:', checks, 'JS + freshly built C++/WASM checks passed');
