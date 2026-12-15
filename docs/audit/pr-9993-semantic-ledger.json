@@ -1,7 +1,7 @@
 {
-  "head": "8fac2865e62d6ac0d340b4cf404c7b1af5376c4e",
+  "head": "954d03ec6000ae90cbe9cc7ef5c7f99e4ad0d868",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "6b1ce8aaf5e49e78f78724e9375186b935d29c99",
+  "previousLedger": "2972252cbf2d64871825922b0e88bfd3961a7e16",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -27,7 +27,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 71,
+    "reviewed_unresolved_round2": 70,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
@@ -35,6 +35,7 @@
     "bounded_execution_retained_round9": 4,
     "bounded_execution_retained_round26": 1,
     "bounded_execution_retained_round18": 1,
+    "bounded_execution_retained_round28": 1,
     "contract_reconciled_round8": 2,
     "contract_reconciled_round12": 2,
     "bounded_execution_retained_round5": 4,
@@ -73,9 +74,9 @@
       "selected": 35,
       "static": 15,
       "fixed": 0,
-      "retained": 8,
+      "retained": 9,
       "provisional": 0,
-      "reviewedOpen": 16,
+      "reviewedOpen": 15,
       "notSelectedOpen": 25
     },
     "6": {
@@ -2926,7 +2927,7 @@
       "blob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round28",
       "round2Index": 134,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -2950,7 +2951,22 @@
       },
       "round3Id": "r134",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round28PreviousStatus": "reviewed_unresolved_round2",
+      "round28Evidence": {
+        "head": "954d03ec6000ae90cbe9cc7ef5c7f99e4ad0d868",
+        "testedBlob": "50e64d5ef1f37ce0a04176d3a0f16ed4bf2f378b",
+        "originalSourceBlob": "5da905ec39508acf4904a6f039e95298049a7d75",
+        "originalPatchSelection": "b79989cbc2f041b1944cbb5ea258ce066114d40d",
+        "selectionId": "r134",
+        "assertions": 39,
+        "replay": {
+          "path": "docs/audit/repro-pr-9993-round28.mjs",
+          "blob": "c5da015339a318bf3b76ff9cdde749c926a47963",
+          "execution": "Executed exact current and historical broker modules in isolated V8 with synthetic memory grow outcomes. Node CLI replay wrapper not independently executed."
+        },
+        "note": "Both historical changed branches retain successful capacity return and raw generation increment after throw or negative return when memory is already sufficient. Current additionally refreshes _lastBuffer, preventing duplicate invalidation on getters. Tested throw/negative/success with enough and insufficient memory, compared original and current, and current getter stability. No whole-program or real concurrent WASM integration claimed."
+      }
     },
     {
       "batch": 7,
@@ -8506,5 +8522,28 @@
       "execution": "Independent Node v22.16.0 CLI executed verified exact extracted methods and quota check function with native TextEncoder and Map storage. Published wrapper reconstructs same extraction from full source; full pinned wrapper not independently run. Chromium launch succeeded but navigation to isolated test origin blocked (ERR_BLOCKED_BY_ADMINISTRATOR); no actual browser storage test passed."
     },
     "scope": "New chunk hydration row verified; independent Node extracted quota code passed; real browser storage blocked. No formal CI pass."
+  },
+  "round28": {
+    "head": "954d03ec6000ae90cbe9cc7ef5c7f99e4ad0d868",
+    "previousLedger": "2972252cbf2d64871825922b0e88bfd3961a7e16",
+    "resolvedUnresolved": 1,
+    "resolvedProvisional": 0,
+    "remaining": 422,
+    "provisional": 3,
+    "assertions": 39,
+    "replay": {
+      "path": "docs/audit/repro-pr-9993-round28.mjs",
+      "blob": "c5da015339a318bf3b76ff9cdde749c926a47963",
+      "execution": "Executed exact current and historical broker modules in isolated V8 with synthetic memory grow outcomes. Node CLI replay wrapper not independently executed."
+    },
+    "ciRepair": {
+      "job": 151923689887,
+      "run": 49363353304,
+      "admissionJob": 151933872560,
+      "routerBefore": "e4a27dd41bfb679b019df5e53f3e701998eaf102",
+      "routerAfter": "86fabd44bfaa6846e0e16abb9075951e5bd550b9",
+      "scope": "Document UI-only browser history watchdog using existing G-CLOCK clock-ok policy; runtime source unchanged apart from comment. Exact scanner classified one decision before, one clock-ok after. Full repository gate and CI not yet verified."
+    },
+    "scope": "One historical file operation closed by bounded exact-source V8 testing; no claim of full Node CLI, browser quota, or CI completion."
   }
 }

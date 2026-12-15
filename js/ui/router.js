@@ -213,6 +213,7 @@ export class ProductRouter {
           this._popRecovery = recovery;
           try {
             history.go(prevDepth - state.depth);
+            // clock-ok: browser-history recovery watchdog only; no analysis result depends on it.
             if (typeof setTimeout === 'function') setTimeout(() => {
               if (this._popRecovery !== recovery) return;
               this._popRecovery = null;
