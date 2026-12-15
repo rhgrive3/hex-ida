@@ -72,7 +72,7 @@
     "bounded_execution_retained_round8": 2,
     "contract_reconciled_round64": 4,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 23,
+    "reviewed_unresolved_round2": 20,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -86,6 +86,7 @@
     "contract_reconciled_round29": 2,
     "bounded_execution_retained_round28": 1,
     "bounded_execution_repaired_round55": 1,
+    "contract_reconciled_round69": 3,
     "bounded_execution_repaired_round48": 1,
     "bounded_execution_retained_round46": 1,
     "bounded_execution_repaired_round56": 2,
@@ -4725,9 +4726,9 @@
       "blob": "5471270f1b2af8e3c66c844d3dec0b0edbc46b10",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round69",
       "round2Index": 18,
-      "note": "Arity upper bound differs; verify ABI contract.",
+      "note": "B9 removed the upper arity bound but range() and semantic-core collect only X0..X7. Direct original-vs-current replay: B9 converts arity 9 to 8, even overriding a fixed two-arg API or puts. Preserve the current contract (issue 3811): unknown if no supporting evidence, API 2, puts 1; 8-register default retained and 9-register default returns unknown instead of the old clipped 8. Explicitly supersedes B9, no source change.",
       "round2Evidence": {
         "sourceSha": "5471270f1b2af8e3c66c844d3dec0b0edbc46b10",
         "edits": [
@@ -4742,7 +4743,19 @@
       },
       "round3Id": "r18",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round69Evidence": {
+        "batch": 9,
+        "path": "js/decompiler/call-prototypes.js",
+        "head": "2c38d5f1c7e4f48a6a06e1b76a7bf36482f699a7",
+        "priorBlob": "2a5ad866d97fac56182cf39dc169ee381b048809",
+        "sourceBlob": "0bd67eb6cf4c1381f0a682315d9c647d2065f296",
+        "previousPrBlob": "5471270f1b2af8e3c66c844d3dec0b0edbc46b10",
+        "mainBlob": "2a5ad866d97fac56182cf39dc169ee381b048809",
+        "testedBlob": "5471270f1b2af8e3c66c844d3dec0b0edbc46b10",
+        "replay": "tests/issue-3811-decompiler-call-prototype-arity.test.mjs",
+        "replayBlob": "5f41ddbbac528b798ad5f19c9e495952183e60dc"
+      }
     },
     {
       "batch": 7,
@@ -5007,12 +5020,12 @@
     {
       "batch": 5,
       "path": "js/decompiler/ida-passes-wasm-bridge.js",
-      "blob": "5f2d8dfd8ea3db773089b397fdc7b680fc9b0d1c",
+      "blob": "c1131614f8e2d020bc5f4bdd0024aa533565e3ed",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round69",
       "round2Index": 135,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Both B5 edits checked. Retain trim() on decoded masked code and both plain paths to match the JS formatter: main and previous PR dropped VT/FF handling (4/6 plain); restored 6/6 plain plus 6/6 quoted/comment round trips. Typed names validated before the 16-bit write by the earlier name_len_overflow check, not the later var_name_len spelling. Actual WASM returns ++a; for a 65535-byte local, 65536 falls back once.",
       "round2Evidence": {
         "sourceSha": "5f2d8dfd8ea3db773089b397fdc7b680fc9b0d1c",
         "edits": [
@@ -5034,17 +5047,29 @@
       },
       "round3Id": "r135",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round69Evidence": {
+        "batch": 5,
+        "path": "js/decompiler/ida-passes-wasm-bridge.js",
+        "head": "2c38d5f1c7e4f48a6a06e1b76a7bf36482f699a7",
+        "priorBlob": "06c7416f67f55787a67176f7ed27a1dba74d40cb",
+        "sourceBlob": "452bd448d7d1e593704997b9ad9cca5ef23adfb4",
+        "previousPrBlob": "5f2d8dfd8ea3db773089b397fdc7b680fc9b0d1c",
+        "mainBlob": "9a127ad3c6ef7d994a209848f1942efe5dcae522",
+        "testedBlob": "c1131614f8e2d020bc5f4bdd0024aa533565e3ed",
+        "replay": "tests/wasm-phase5-ida-style-parity.test.mjs",
+        "replayBlob": "2c58af0f3f7bde207f3bc65a06db0b08015ca0c1"
+      }
     },
     {
       "batch": 7,
       "path": "js/decompiler/ida-passes-wasm-bridge.js",
-      "blob": "5f2d8dfd8ea3db773089b397fdc7b680fc9b0d1c",
+      "blob": "c1131614f8e2d020bc5f4bdd0024aa533565e3ed",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round69",
       "round2Index": 136,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "All B7 edits retained: 19 Unicode spaces on plain and quoted inputs route to JS (0/38 before B7 and main vs 38/38 B7 and PR, matching telemetry). 1024 UTF-8 bytes return native no-match, 1025 fall back once; 65535/65536-byte local cases use the earlier name_len_overflow check. Scoped Phase 5 tests pass; broad end-to-end formatter test marked knownFailing differs identically on unmodified PR and candidate (independent local names/type and inlining).",
       "round2Evidence": {
         "sourceSha": "5f2d8dfd8ea3db773089b397fdc7b680fc9b0d1c",
         "edits": [
@@ -5066,7 +5091,19 @@
       },
       "round3Id": "r136",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round69Evidence": {
+        "batch": 7,
+        "path": "js/decompiler/ida-passes-wasm-bridge.js",
+        "head": "2c38d5f1c7e4f48a6a06e1b76a7bf36482f699a7",
+        "priorBlob": "06c7416f67f55787a67176f7ed27a1dba74d40cb",
+        "sourceBlob": "65a2f97970fdd7e93601305719cd387c2c3f226c",
+        "previousPrBlob": "5f2d8dfd8ea3db773089b397fdc7b680fc9b0d1c",
+        "mainBlob": "9a127ad3c6ef7d994a209848f1942efe5dcae522",
+        "testedBlob": "c1131614f8e2d020bc5f4bdd0024aa533565e3ed",
+        "replay": "tests/wasm-phase5-ida-style-parity.test.mjs",
+        "replayBlob": "2c58af0f3f7bde207f3bc65a06db0b08015ca0c1"
+      }
     },
     {
       "batch": 8,
@@ -12111,5 +12148,14 @@
     "remaining": 197,
     "provisional": 0,
     "execution": "Integrated Node 107/107; registry 5040/5040. Paired transport-file rollback, backend job ownership and cancellation, bundled WASM/JS parity, ordinary protobuf round trips and FP-return signatures. No formal CI claim."
+  },
+  "round69": {
+    "head": "2c38d5f1c7e4f48a6a06e1b76a7bf36482f699a7",
+    "previousLedger": "a383d391789191ef5c89c0df211d2bdb3c9e9b48",
+    "resolvedUnresolved": 3,
+    "resolvedProvisional": 0,
+    "remaining": 194,
+    "provisional": 0,
+    "execution": "Scoped Node 14/14. Existing full formatter parity case fails identically on the original and candidate; not counted as fixed."
   }
 }

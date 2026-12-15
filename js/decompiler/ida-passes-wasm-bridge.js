@@ -455,10 +455,6 @@ export function bareCallWasm(expr, opts = null) {
   }
 }
 
-function trimAsciiWhitespace(str) {
-  return str.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
-}
-
 export function maskWasm(text, opts = null) {
   const ex = getWasmExports(opts, 'hex_ida_mask');
   if (!ex) return null;
@@ -469,7 +465,7 @@ export function maskWasm(text, opts = null) {
   }
   if (!s.includes('"') && !s.includes("'") && !s.includes('//') && !s.includes('/*')) {
     recordWasmCall('ida_passes');
-    return { code: trimAsciiWhitespace(s), lits: [], cmt: '' };
+    return { code: s.trim(), lits: [], cmt: '' };
   }
   try {
     const bytes = textEncoder.encode(s);
@@ -491,7 +487,7 @@ export function maskWasm(text, opts = null) {
       return null;
     }
     recordWasmCall('ida_passes');
-    if (rc === 0) return { code: trimAsciiWhitespace(s), lits: [], cmt: '' };
+    if (rc === 0) return { code: s.trim(), lits: [], cmt: '' };
     const buf = ex.memory.buffer;
     const mem = new Uint8Array(buf);
     const metaDv = new DataView(buf, metaPtr, 16);
@@ -499,7 +495,7 @@ export function maskWasm(text, opts = null) {
     const litCount = metaDv.getUint32(4, true);
     const cmtOff = metaDv.getUint32(8, true);
     const cmtLen = metaDv.getUint32(12, true);
-    const code = trimAsciiWhitespace(textDecoder.decode(mem.subarray(outCodePtr, outCodePtr + codeLen)));
+    const code = textDecoder.decode(mem.subarray(outCodePtr, outCodePtr + codeLen)).trim();
     const lits = new Array(litCount);
     const litsDv = new DataView(buf, outLitsPtr, litCount * 8);
     for (let i = 0; i < litCount; i++) {
