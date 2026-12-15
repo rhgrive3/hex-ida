@@ -7540,6 +7540,46 @@ static void test_x8_active_fp_input() {
   CHECK(std::strstr(r.text, "sub_100094(stack_frame, a2, a2, a3, a4, a5, a6, a7, a8, in_q0_q3, in_q4_q7);"));
 }
 
+// #10016, corpus 1324. A constructor with an interior argument
+// can observe X1/Q0 returned by the previous untyped direct call.
+static void test_x8_capture_direct_predecessor() {
+  for (unsigned variant : {0u, 1u, 2u}) {
+    const bool indirect = variant == 1u;
+    const bool chain = variant == 2u;
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, enc_mov_x(0u, 1u),
+        indirect ? 0xd63f0120u : enc_bl(32),
+        chain ? enc_mov_x(1u, 0u) : 0xd503201fu,
+        chain ? enc_bl(48) : 0xd503201fu, enc_add_x_sp(8u, 0u),
+        enc_add_x_sp(0u, 8u), enc_bl(32), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (indirect) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    if (chain) {
+      CHECK(std::strstr(r.text, "hex_call_x8_gp2(v4, v4, &(hex_vector_call){(void (*)(void))sub_1000D8, 0, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    }
+    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100090, 0, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    CHECK(std::strstr(r.text, "sub_1000A4, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    CHECK(std::strstr(r.text, "ldr x1, [x11, #8]"));
+    CHECK(!std::strstr(r.text, "hex_gp[1] ="));
+    CHECK(!std::strstr(r.text, "unresolved"));
+  }
+}
+
 // #10016, corpus 3030. The first BL leaves V0..V7 unmodified
 // on entry, but a second call to the same target has clobbered V0.
 // Both calls must agree on one register signature.
@@ -7869,6 +7909,7 @@ int main() {
   test_fp_reload_across_opaque_call();
   test_x8_gp_register_bits();
   test_x8_active_fp_input();
+  test_x8_capture_direct_predecessor();
   test_x8_repeated_target_vectors();
   test_checked_frame_guard();
   test_guard_hfa_window();

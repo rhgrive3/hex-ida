@@ -123,9 +123,10 @@ struct SsaCallSite {
   // An unprototyped call may observe a reaching callee-save-derived stack store.
   bool unprototyped_stack_args_unknown;
   bool indirect_result_unknown;  // X8 points at a subsequently read local object.
-  bool forward_entry_gp_tail;   // arg_value_ids[0..7] hold a complete X0..X7 snapshot.
+  bool forward_entry_gp_tail;   // All omitted GP lanes are untouched entry values.
   bool forwards_entry_vectors;  // V0..V7 all reach this call unchanged.
   bool pass_entry_vectors;      // Common inferred ABI for the direct target.
+  bool capture_call_outputs;    // Ordinary producer for a later X8 bridge.
   uint8_t bridge_gp_prefix;     // Explicit arguments before entry-tail expansion.
   uint8_t bridge_gp_inputs;     // Omitted X registers reachable directly from entry.
   bool vector_bank_inout;       // V0..V7 are updated at each call in this group.

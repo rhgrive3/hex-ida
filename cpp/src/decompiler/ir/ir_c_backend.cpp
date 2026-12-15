@@ -1728,9 +1728,12 @@ struct LoweringCtx {
     // Shared buffers use the register bridge instead of a noalias
     // call. A live X0 also needs the bridge, independently of aliasing
     // or use of the vector outputs (test_x8_local_result_binding).
-    const bool bridge = site && (site->vector_bank_inout || (value_uses && value_uses[idx]));
-    if (result_unknown && !display_abi_gaps && !stack_unknown && !simd_unknown &&
-        site->indirect_result_offset < 0 && frame_size &&
+    // #10016, test_x8_capture_direct_predecessor. An ordinary
+    // producer uses the same register bank but has no result address.
+    const bool capture = site && site->capture_call_outputs && !display_abi_gaps;
+    const bool bridge = site && (capture || site->vector_bank_inout || (value_uses && value_uses[idx]));
+    if ((result_unknown || capture) && !display_abi_gaps && !stack_unknown && !simd_unknown &&
+        (capture || site->indirect_result_offset < 0) && frame_size &&
         (!bridge || site->pass_entry_vectors) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
         value_uses && (!value_uses[idx] || (call &&
@@ -1741,9 +1744,13 @@ struct LoweringCtx {
       const auto& ins = insts[idx];
       CExpr* args[11]{};
       CType params[11]{};
-      params[0] = CType::ptr_to(CType::void_t());
-      args[0] = build_sp_const_expr(site->indirect_result_offset, ins.pc, ins.block);
-      bool complete = args[0] != nullptr;
+      const uint32_t first = capture ? 0u : 1u;
+      if (!capture) {
+        params[0] = CType::ptr_to(CType::void_t());
+        args[0] = build_sp_const_expr(site->indirect_result_offset, ins.pc, ins.block);
+      }
+      bool complete = capture ? call->arg_count == (site->forward_entry_gp_tail ? 8u : site->bridge_gp_prefix)
+                              : args[0] != nullptr;
       for (uint32_t a = 0u; a < call->arg_count; ++a) {
         CExpr* arg = call->args[a];
         if (!arg || (!arg->type.ptr_depth && arg->type.kind != CTYPE_PTR &&
@@ -1763,11 +1770,11 @@ struct LoweringCtx {
           arg = int_register_bits_u64(arg, ins.pc, ins.block, id);
           if (!arg) return nullptr;
         }
-        args[a + 1u] = arg;
-        params[a + 1u] = arg->type;
+        args[a + first] = arg;
+        params[a + first] = arg->type;
       }
       if (complete) {
-        uint32_t n = call->arg_count + 1u;
+        uint32_t n = call->arg_count + first;
         // #10016, test_x8_local_result_binding. An untouched D0 can
         // be forwarded to BL. With -ftrivial-auto-var-init=zero Clang
         // otherwise overwrites it while initializing the X8 buffer.
@@ -1788,7 +1795,7 @@ struct LoweringCtx {
         const CType result = value_uses[idx] ? call->type : CType::void_t();
         CExpr* bound = builder->make_call(call->text, args, n, result, ins.pc, ins.block);
         if (bound) {
-          bound->call_sig = builder->make_func_sig(CType::void_t(), params, n, false, true, bridge);
+          bound->call_sig = builder->make_func_sig(capture ? result : CType::void_t(), params, n, false, !capture, bridge);
           if (bound->call_sig) {
             forward_entry_vectors |= forward;
             if (bridge && call->arg_count < 8u) bridge_gp_inputs |= site->bridge_gp_inputs;
@@ -1797,6 +1804,7 @@ struct LoweringCtx {
         }
       }
     }
+    if (capture && unhandled_op_count) ++*unhandled_op_count;
     if (result_unknown) record_gap(kCExprFlagUnknownIndirectResult);
     if (stack_unknown) record_gap(kCExprFlagUnknownStackArgs);
     if (simd_unknown) record_gap(kCExprFlagUnknownSimdArg);

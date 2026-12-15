@@ -202,7 +202,7 @@ static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
 
 static bool sig_requires_proto(const CFuncSig* sig) {
   if (!sig) return false;
-  if (sig->is_variadic || sig->indirect_result_x8) return true;
+  if (sig->is_variadic || sig->indirect_result_x8 || sig->x8_vector_inout) return true;
   for (uint32_t i = 0u; sig->param_types && i < sig->param_count; ++i) {
     const CType& pt = sig->param_types[i];
     if (pt.ptr_depth == 0u && pt.kind == CTYPE_FLOAT && pt.width_bits == 32u) return true;
@@ -442,15 +442,20 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     call_sig = nullptr;
   }
   if (call_sig && call_sig->x8_vector_inout) {
-    if (!call_sig->indirect_result_x8 || call_sig->param_count < 3u || call_sig->param_count > 11u) {
+    const uint32_t extra = call_sig->indirect_result_x8 ? 3u : 2u;
+    if (call_sig->param_count < extra || call_sig->param_count > 8u + extra) {
       set.state[i] = CallExternState::Conflict;
       return;
     }
-    set.x8_bridges |= 1u << (call_sig->param_count - 3u);
+    set.x8_bridges |= 1u << (call_sig->param_count - extra);
     // #10016, test_x8_repeated_target_vectors. Only the address of this
     // symbol is used by a bridge. Keep the widest declaration, but let
     // each wrapper carry its own proven GP operands.
     if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i] && set.sigs[i]->x8_vector_inout) {
+      if (call_sig->indirect_result_x8 != set.sigs[i]->indirect_result_x8) {
+        set.state[i] = CallExternState::Conflict;
+        return;
+      }
       if (call_sig->param_count > set.sigs[i]->param_count) set.sigs[i] = call_sig;
       return;
     }
@@ -2127,16 +2132,17 @@ class CPrinter {
   }
 
   void emit_x8_vector_call(const CExpr* e, uint32_t depth) {
-    if (!e->args || e->arg_count < 3u || e->arg_count > 11u || e->lhs ||
+    const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
+    if (!e->args || e->arg_count < first + 2u || e->arg_count > first + 10u || e->lhs ||
         e->arg_count != e->call_sig->param_count) {
       declaration_conflict_ = true;
       return;
     }
-    const uint32_t gp = e->arg_count - 3u;
+    const uint32_t gp = e->arg_count - first - 2u;
     emit_c("hex_call_x8_gp");
     emit_u64_dec(gp);
     emit_ch('(');
-    for (uint32_t j = 1u; j <= gp; ++j) {
+    for (uint32_t j = first; j < first + gp; ++j) {
       // #10016, test_x8_repeated_target_vectors. The wrapper takes
       // uint64_t regardless of the declaration selected for the target.
       // A sibling pointer argument must not cast this site's integer.
@@ -2150,8 +2156,9 @@ class CPrinter {
     emit_c("&(hex_vector_call){(void (*)(void))");
     emit_sv(e->text);
     emit_c(", ");
-    emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
-    for (uint32_t j = gp + 1u; j < e->arg_count; ++j) {
+    if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
+    else emit_ch('0');
+    for (uint32_t j = gp + first; j < e->arg_count; ++j) {
       emit_c(", &");
       emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 15u, depth);
     }

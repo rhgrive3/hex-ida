@@ -1761,6 +1761,7 @@ void clear_site(SsaCallSite& s) {
   __builtin_memset(&s, 0, sizeof(s));
   s.call_inst_id = kNoVal;
   s.sret_value_id = kNoVal;
+  s.bridge_gp_prefix = 0xffu;
   for (uint32_t i = 0u; i < hex::abi::kMaxClassifierArgs; ++i) {
     s.arg_value_ids[i] = kNoVal;
     for (uint32_t p = 0u; p < hex::abi::kMaxClassifierPieces; ++p) s.arg_piece_value_ids[i][p] = kNoVal;
@@ -2086,11 +2087,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // even if DCE removes ADD X8,SP,#n. A shared base requires
       // explicit register binding without Clang's noalias sret. Do not infer
       // a prototype for holes, reordered inputs or mixed register banks.
-      if (s.indirect_result_unknown && valid_args && ins.op == OP_CALL &&
+      if (valid_args && ins.op == OP_CALL &&
           !(resolved && proto.has_return && !proto.caller_inferred) && ins.call_arg_cnt <= 8u) {
         bool eligible = true, shared = false;
         const auto& sp = scratch.sp_table;
-        const int64_t base = sp.offset_of(snap->gp[8]);
         const uint32_t fallback[] = {ins.src0, ins.src1, ins.src2};
         const uint32_t count = ins.call_arg_cnt ? ins.call_arg_cnt : 3u;
         uint32_t prefix = 0u;
@@ -2112,7 +2112,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
         }
         if (eligible) {
-          s.indirect_result_offset = base;
+          if (s.indirect_result_unknown) s.indirect_result_offset = sp.offset_of(snap->gp[8]);
           s.bridge_gp_prefix = static_cast<uint8_t>(prefix);
           // #10016, test_x8_local_result_binding: MOV X0,X1 before
           // BL need not be the last argument. The callee may store
@@ -2120,12 +2120,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           s.forward_entry_gp_tail = true;
           for (uint32_t r = 0u; r < 8u; ++r) {
             const auto id = snap->gp[r];
-            s.arg_value_ids[r] = id;
+            if (s.indirect_result_unknown) s.arg_value_ids[r] = id;
             if (r >= prefix && (id >= fn.num_insts || fn.insts[id].op != OP_PARAM ||
                 fn.insts[id].reg_class != REG_CLASS_GP || fn.insts[id].imm != r))
               s.forward_entry_gp_tail = false;
           }
-          s.vector_bank_inout = shared;
+          s.vector_bank_inout = shared && s.indirect_result_unknown;
           s.forwards_entry_vectors = true;
           for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
             const uint32_t id = snap->vec[r];
@@ -2382,7 +2382,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   // callee's updated D0 (7.0). Share the signature, not the entry value.
   uint32_t result_count = 0u;
   for (uint32_t j = 0u; j < k; ++j) {
-    sites[j].pass_entry_vectors = sites[j].forwards_entry_vectors;
+    sites[j].pass_entry_vectors = sites[j].indirect_result_unknown && sites[j].forwards_entry_vectors;
     if (sites[j].indirect_result_offset < 0) ++result_count;
   }
   if (result_count != 0u) {
@@ -2479,6 +2479,62 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       if (!tracked) flow[root(j)].untracked = true;
     }
+    // #10016, test_x8_capture_direct_predecessor. In corpus 1324
+    // a BL precedes the constructor with X0=X8+23. Capture the actual
+    // outgoing bank of that BL. Reusing the entry bank loses X1/Q0.
+    // Only an uninterrupted set of clobbers from one register-only
+    // producer is sufficient. Mixed PHIs still need the full walk above.
+    // Walk toward entry with strictly decreasing SSA indices. Publish
+    // only complete chains and reuse an already captured prefix. The
+    // reachability scratch worklist is idle after the PHI walks.
+    auto capture_predecessors = [&](const SsaCallSite& consumer) {
+      if (!scratch.ms.worklist || scratch.ms.cap < k) return false;
+      auto snapshot = [&](uint32_t i) {
+        return scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
+      };
+      uint32_t count = 0u;
+      const SsaCallSite* current = &consumer;
+      while (true) {
+        const auto id = current->call_inst_id;
+        const auto* after = snapshot(id);
+        if (!after || after->vec[0] >= fn.num_insts) return false;
+        const auto source = fn.insts[after->vec[0]].src0;
+        if (source >= id || fn.insts[source].op != OP_CALL) return false;
+        auto clobber = [&](uint32_t val, uint32_t r, bool gp) {
+          if (val >= fn.num_insts) return false;
+          const auto& v = fn.insts[val];
+          return v.op == OP_CALL_CLOBBER && v.subop == CLOBBER_FULL && v.src0 == source &&
+                 v.reg_class == (gp ? REG_CLASS_GP : REG_CLASS_VEC) && v.imm == r;
+        };
+        for (uint32_t r = 0u; r < 8u; ++r) {
+          if (!clobber(after->vec[r], r, false) ||
+              (r >= current->bridge_gp_prefix && !clobber(after->gp[r], r, true))) return false;
+        }
+        uint32_t lo = 0u, hi = k;
+        while (lo < hi) {
+          const auto mid = lo + (hi - lo) / 2u;
+          if (sites[mid].call_inst_id < source) lo = mid + 1u;
+          else hi = mid;
+        }
+        if (lo >= k || sites[lo].call_inst_id != source) return false;
+        current = &sites[lo];
+        if (current->capture_call_outputs) break;
+        const auto* before = snapshot(source);
+        if (!before || current->bridge_gp_prefix > 8u || current->ret_only_bound ||
+            current->indirect_result_unknown || current->unprototyped_stack_args_unknown ||
+            current->target == fn.base_addr || scratch.sp_table.is_derived(before->gp[8]) ||
+            (fn.insts[source].call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) return false;
+        scratch.ms.worklist[count++] = lo;
+        if (current->forwards_entry_vectors && current->forward_entry_gp_tail) break;
+      }
+      for (uint32_t i = 0u; i < count; ++i) {
+        auto& producer = sites[scratch.ms.worklist[i]];
+        const auto* before = snapshot(producer.call_inst_id);
+        for (uint32_t r = 0u; r < 8u; ++r) producer.arg_value_ids[r] = before->gp[r];
+        producer.capture_call_outputs = producer.pass_entry_vectors = true;
+      }
+      return true;
+    };
     for (uint32_t begin = 0u; begin < result_count;) {
       const auto& bank = flow[root(order[begin])];
       const bool bridge = bank.entry && bank.updated && !bank.untracked;
@@ -2493,6 +2549,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         auto& site = *flow[order[j]].site;
         site.vector_bank_inout = bridge || shared;
         site.pass_entry_vectors |= bridge;
+        if (!bank.entry && bank.untracked && shared && !site.unprototyped_stack_args_unknown &&
+            capture_predecessors(site)) site.pass_entry_vectors = true;
         // A PHI can mix a captured X8 output with an ordinary BL clobber
         // even when the calls have distinct targets. A partial bank would
         // read stale values along the untracked edge.
@@ -2518,7 +2576,7 @@ HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaC
       // frame Clang's zero-init memset overwrites X1/X2 before BL. Keep
       // the trailing parameters live even when DCE pruned their only use.
       const auto prefix = fn.insts[s.call_inst_id].call_arg_cnt;
-      if (!bind_entry_gp || !s.forward_entry_gp_tail || s.indirect_result_offset >= 0 ||
+      if (!bind_entry_gp || !s.forward_entry_gp_tail || (!s.capture_call_outputs && s.indirect_result_offset >= 0) ||
           s.unprototyped_stack_args_unknown || prefix >= 8u) continue;
       for (uint32_t r = 0u; r < 8u; ++r)
         if (s.arg_value_ids[r] >= fn.num_insts) return HEX_ERR_INVALID_ARG;
