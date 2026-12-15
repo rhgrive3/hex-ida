@@ -77,7 +77,7 @@
     "bounded_execution_retained_round8": 2,
     "contract_reconciled_round64": 4,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 19,
+    "reviewed_unresolved_round2": 18,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -115,6 +115,7 @@
     "contract_reconciled_round77": 1,
     "bounded_execution_repaired_round38": 1,
     "bounded_execution_repaired_round13": 1,
+    "contract_reconciled_round80": 1,
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round55": 2,
     "bounded_execution_retained_round41": 1,
@@ -8285,12 +8286,12 @@
     {
       "batch": 7,
       "path": "js/semantics/compat/legacy-value-ranges.js",
-      "blob": "7bad6e500b392e98c4d6716d05e0f41a879cafd7",
+      "blob": "7409da935714712e5bf39a692ffd2f49700d36fd",
       "priorStatus": "review",
-      "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "unresolvedEdits": 0,
+      "status": "contract_reconciled_round80",
       "round2Index": 79,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "The single B7 scalar zero-extension hunk is reproduced: cap retained width and keep the declared signedness (including unknown). Proven same-pass direct consumers retain existing sound ranges without changing generic unknown-domain behavior.",
       "round2Evidence": {
         "sourceSha": "7bad6e500b392e98c4d6716d05e0f41a879cafd7",
         "edits": [
@@ -8305,7 +8306,35 @@
       },
       "round3Id": "r79",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round80Evidence": {
+        "parentHead": "9ec6cd16516f305c89a8f3dc247c978fc71537df",
+        "baseBlob": "6b11c02f0883a56e545bf7d31a0e1b7931a514fd",
+        "sourceBlob": "155d8a4bce126eb90bf5e9c606443e0ffb35953b",
+        "previousPrBlob": "7bad6e500b392e98c4d6716d05e0f41a879cafd7",
+        "testedBlob": "7409da935714712e5bf39a692ffd2f49700d36fd",
+        "test": "tests/deep-audit-track-05.test.mjs",
+        "testBlob": "16ae6ab88790ea096d0d8b0696cd891963ecd227",
+        "selector": "N5-3|#9993 B7",
+        "rootRegistered": {
+          "beforePassed": 2,
+          "beforeFailed": 3,
+          "afterPassed": 5,
+          "afterFailed": 0
+        },
+        "independent": {
+          "historicalAndDirectPairs": 4875,
+          "auxiliaryCases": 2286,
+          "concreteResidueChecks": 38250,
+          "preservedTypedCopyIntervals": 1002,
+          "restoredUnknownCopies": 1755,
+          "additionalDirectArithmeticCases": 2160,
+          "previousArithmeticIntervalsPreserved": 1485,
+          "otherGuardCases": 432,
+          "mutationControlsKilled": 14
+        },
+        "closureScope": "Only the historical B7 edit at this row; adjacent B8 and other contracts were not credited."
+      }
     },
     {
       "batch": 8,
@@ -12608,5 +12637,14 @@
     "remaining": 172,
     "provisional": 0,
     "execution": "Independent extended caption matrix passed 149/149 in both JS and fresh source-only C++/WASM (candidate 114/149 each before correction). No source-branch generated artifact changes."
+  },
+  "round80": {
+    "parentHead": "9ec6cd16516f305c89a8f3dc247c978fc71537df",
+    "method": "Exact base/source blob comparison, registered toy integer ranges, independent concrete residues and control mutations.",
+    "closedRowIndexes": [
+      415
+    ],
+    "unresolvedBefore": 172,
+    "unresolvedAfter": 171
   }
 }

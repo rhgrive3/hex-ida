@@ -115,6 +115,144 @@ test('N5-3: annotateValueRanges does not attach unsound range for shifted variab
   assert.equal(dst.range, null);
 });
 
+function plainZeroExtendRangeFixture(retained, bits, signed, copies) {
+  const input = { id: 1, bits: 64, range: null };
+  const output = { id: 2, bits, signed, range: null };
+  const extension = { op: OP.UN, sub: 'uxt' + retained, dst: output,
+    args: [{ value: input, bits: 64 }] };
+  output.def = extension;
+  const program = { values: [input, output], instructions: [extension] };
+  function addCopy({ from = output, width = bits, argBits = bits, toSigned, shift, extend }) {
+    const copied = { id: program.values.length + 1, bits: width, signed: toSigned, range: null };
+    const arg = { value: from, bits: argBits, shift, extend };
+    const move = { op: OP.MOV, dst: copied, args: [arg] };
+    copied.def = move;
+    program.instructions.push(move);
+    program.values.push(copied);
+    return copied;
+  }
+  const direct = copies.map(addCopy);
+  return { input, output, extension, direct, program, addCopy };
+}
+
+test('#9993 B7: scalar zero-extension keeps unknown signedness and sound direct copies', () => {
+  for (const retained of [8, 16, 32]) {
+    for (let bits = 1; bits <= 64; bits++) {
+      for (const signed of [true, false, null, undefined]) {
+        const expectedPreserved = typeof signed === 'boolean' ? [{ toSigned: signed }]
+          : [{ toSigned: signed }, { toSigned: false }, { toSigned: true }];
+        const { input, output, direct, program } = plainZeroExtendRangeFixture(retained, bits, signed, expectedPreserved);
+        annotateValueRanges(program);
+        const width = Math.min(retained, bits);
+        const atSignedBoundary = signed === true && width === bits;
+        const signBit = 1n << BigInt(bits - 1);
+        const expected = {
+          min: atSignedBoundary ? -signBit : 0n,
+          max: atSignedBoundary ? signBit - 1n : (1n << BigInt(width)) - 1n,
+          signed: signed ?? null,
+          bits,
+        };
+        const label = [retained, bits, String(signed)].join('/');
+        assert.deepEqual(output.range, expected, label);
+        assert.deepEqual(direct[0].range, expected, 'unretyped direct copy ' + label);
+        if (typeof signed !== 'boolean') {
+          assert.deepEqual(direct[1].range, { ...expected, signed: false }, 'unsigned direct copy ' + label);
+          assert.deepEqual(direct[2].range, width < bits ? { ...expected, signed: true } : null,
+            'signed direct copy ' + label);
+        }
+        assert.equal(input.range, null, 'source untouched ' + label);
+      }
+    }
+  }
+});
+
+test('#9993 B7: signed direct copy needs an actual same-pass producer and a plain same-width operand', () => {
+  const f = plainZeroExtendRangeFixture(8, 32, null, []);
+  const range = { min: 0n, max: 255n, bits: 32, signed: null };
+  const dangling = { id: 100, bits: 32, signed: null, range, def: f.extension };
+  const copiedWithoutProof = f.addCopy({ toSigned: null });
+  const cases = [
+    { from: dangling, toSigned: true },
+    { from: copiedWithoutProof, toSigned: true },
+    { toSigned: true, shift: { op: 'lsl', amount: 1 } },
+    { toSigned: false, extend: { kind: 'uxt', bits: 8 } },
+    { toSigned: true, width: 64 },
+    { toSigned: true, width: 64, argBits: 64 }, // Operand tag agrees, producer width does not.
+    { toSigned: false, argBits: 16 },
+  ].map(f.addCopy);
+  const good = f.addCopy({ toSigned: true });
+  f.program.values.push(dangling);
+  f.output.range = range;
+  f.program.instructions.reverse(); // Source is already annotated but occurs after consumers.
+  for (let repeat = 0; repeat < 2; repeat++) {
+    good.range = null;
+    annotateValueRanges(f.program);
+    assert.deepEqual(good.range, { ...range, signed: true });
+    assert.deepEqual(copiedWithoutProof.range, range);
+    for (const { range: inferred } of cases) assert.equal(inferred, null);
+  }
+  const noProducer = f.addCopy({ toSigned: true });
+  f.program.instructions.splice(f.program.instructions.indexOf(f.extension), 1);
+  annotateValueRanges(f.program);
+  assert.equal(noProducer.range, null);
+});
+
+test('#9993 B7: typed binary and join operands retain sound direct zero-extension facts', () => {
+  for (const signed of [false, true]) {
+    const cases = [
+      [OP.BIN, 'add', false, 1n, 1n, 256n],
+      [OP.BIN, 'add', true, 1n, 1n, 256n],
+      [OP.BIN, 'lshr', false, 1n, 0n, 127n],
+      [OP.BIN, 'shl', false, 1n, 0n, 510n],
+      [OP.SEL, undefined, false, 300n, 0n, 300n],
+      [OP.SEL, undefined, true, 300n, 0n, 300n],
+      [OP.PHI, undefined, false, 300n, 0n, 300n],
+      [OP.PHI, undefined, true, 300n, 0n, 300n],
+    ];
+    if (signed) cases.push([OP.BIN, 'sub', false, 1n, -1n, 254n],
+      [OP.BIN, 'ashr', false, 1n, 0n, 127n]);
+    for (const [op, sub, swap, constant, min, max] of cases) {
+      for (const reverseTraversal of [false, true]) {
+        const f = plainZeroExtendRangeFixture(8, 16, null, []);
+        const other = { id: 3, bits: 16, signed, const: constant };
+        const dst = { id: 4, bits: 16, signed, range: null };
+        const args = [{ value: f.output, bits: 16 }, { value: other, bits: 16 }];
+        if (swap) args.reverse();
+        f.program.values.push(other, dst);
+        f.program.instructions.push({ op, sub, dst, args });
+        if (reverseTraversal) {
+          f.output.range = { min: 0n, max: 255n, bits: 16, signed: null };
+          f.program.instructions.reverse();
+        }
+        annotateValueRanges(f.program);
+        assert.deepEqual(dst.range, { min, max, bits: 16, signed },
+          [op, sub, signed, swap, reverseTraversal].join('/'));
+      }
+    }
+  }
+});
+
+test('#9993 B7: direct arithmetic and joins never promote anonymous or transformed ranges', () => {
+  const f = plainZeroExtendRangeFixture(8, 16, null, []);
+  const unknown = { id: 30, bits: 16, range: { min: 0n, max: 255n, bits: 16, signed: null } };
+  const one = { id: 31, bits: 16, signed: true, const: 1n };
+  f.program.values.push(unknown, one);
+  for (const [op, sub] of [[OP.BIN, 'add'], [OP.SEL], [OP.PHI]]) {
+    for (const operand of [
+      { value: unknown, bits: 16 },
+      { value: f.output, bits: 8 },
+      { value: f.output, bits: 16, shift: { op: 'lsl', amount: 1 } },
+      { value: f.output, bits: 16, extend: { op: 'uxtb' } },
+    ]) {
+      const dst = { id: f.program.values.length + 100, bits: 16, signed: true, range: null };
+      f.program.values.push(dst);
+      f.program.instructions.push({ op, sub, dst, args: [operand, { value: one, bits: 16 }] });
+    }
+  }
+  annotateValueRanges(f.program);
+  for (const dst of f.program.values.slice(4)) assert.equal(dst.range, null);
+});
+
 // N5-4: pretty/c.js parenthesizes mul(a, div(b, c)) and madd/msub div RHS without breaking mul(a, mul(b, c))
 test('N5-4: printExpression parenthesizes non-associative div/mod RHS under mul and madd/msub', () => {
   const a = expr.variable('a', 64, false);

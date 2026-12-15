@@ -98,13 +98,6 @@ function rangeEq(a, b) {
   ));
 }
 
-function argumentRange(arg, bits = null, signed = undefined) {
-  if (arg?.shift != null || arg?.extend != null) return null;
-  const range = arg && arg.value ? arg.value.range : null;
-  if (!range || bits == null) return range;
-  return normalizeRangeDomain(range, bits, signed);
-}
-
 export function annotateValueRanges(ir) {
   if (!ir || !ir.values) return ir;
   const previous = rangeAnnotations.get(ir);
@@ -129,6 +122,29 @@ export function annotateValueRanges(ir) {
     }
   }
 
+  // A zero extension supplies stronger bit-pattern evidence than an
+  // arbitrary interval with unknown signedness. Keep this proof local to
+  // this run and to the exact destination/range the extension publishes.
+  const zeroExtended = new WeakMap();
+  function argumentRange(arg, bits, signed) {
+    if (arg?.shift != null || arg?.extend != null) return null;
+    const value = arg?.value;
+    const range = value?.range;
+    if (!range) return null;
+    const normalized = normalizeRangeDomain(range, bits, signed);
+    if (normalized || typeof signed !== 'boolean' ||
+        (arg.bits != null && arg.bits !== bits) || range.bits !== bits ||
+        range.signed !== null || range.min !== 0n || range.max > typeBounds(bits, signed).max) {
+      return normalized;
+    }
+    const known = zeroExtended.get(value);
+    if (known === range) return rangeWithDomain(range.min, range.max, bits, signed);
+    if (known === undefined) {
+      // The producer can occur later in the traversal.
+      zeroExtended.set(value, null);
+    }
+    return null;
+  }
   const maxRounds = 6;
   for (let round = 0; round < maxRounds; round++) {
     let changed = false;
@@ -137,6 +153,7 @@ export function annotateValueRanges(ir) {
       const bits = inst.dst.bits ?? 64;
       if (!Number.isSafeInteger(bits) || bits < 1 || bits > 64) continue;
       let next = null;
+      let unknownZeroExtension = false;
       if (inst.op === OP.MOV && inst.args[0]) next = argumentRange(inst.args[0], bits, inst.dst.signed);
       else if (inst.op === OP.UN && inst.args[0] && /^(uxt8|uxt16|uxt32)$/.test(inst.sub || '')) {
         const b = Math.min(bits, Number((inst.sub.match(/\d+/) || ['64'])[0]));
@@ -148,7 +165,8 @@ export function annotateValueRanges(ir) {
             next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, true);
           }
         } else {
-          next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, false);
+          next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, inst.dst.signed);
+          unknownZeroExtension = next.signed === null;
         }
       } else if (inst.op === OP.BIN && inst.args.length >= 2) {
         const a = argumentRange(inst.args[0], bits, inst.dst.signed);
@@ -204,6 +222,12 @@ export function annotateValueRanges(ir) {
       }
       if (next && next.bits == null) next = rangeWithDomain(next.min, next.max, bits, inst.dst.signed);
       if (next && !rangeEq(inst.dst.range, next)) { writeRange(inst.dst, { ...next }); changed = true; }
+      if (unknownZeroExtension) {
+        if (zeroExtended.get(inst.dst) === null) changed = true;
+        zeroExtended.set(inst.dst, inst.dst.range);
+      } else {
+        zeroExtended.delete(inst.dst);
+      }
     }
     if (!changed) break;
   }
