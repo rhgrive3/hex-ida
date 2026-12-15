@@ -331,6 +331,7 @@ export function createSearchPager(queries, snapshot, query) {
   let offset = 0;
   let done = false;
   let completeness = 'complete';
+  let resultCapped = false;
   let inflight = null;
   const runNext = async (options = {}) => {
     if (done) return { value:[], completeness, done:true };
@@ -350,6 +351,9 @@ export function createSearchPager(queries, snapshot, query) {
       completeness = 'partial'; done = true;
     } else if (page.next === null) {
       done = true;
+      // Partial responses also cover cancellation and missing page metadata.
+      // Only a confirmed terminal result cap justifies "the first N".
+      resultCapped = (response?.status?.reason ?? response?.reason) === 'search-result-cap';
     } else {
       const expectedNext = currentOffset + value.length;
       if (!Number.isSafeInteger(page.next) || page.next <= currentOffset || page.next !== expectedNext) {
@@ -361,6 +365,7 @@ export function createSearchPager(queries, snapshot, query) {
   return {
     get hasMore() { return !done; },
     get completeness() { return completeness; },
+    get resultCapped() { return resultCapped; },
     next(options = {}) {
       const prev = inflight;
       const task = prev ? prev.then(() => runNext(options), () => runNext(options)) : runNext(options);
@@ -378,6 +383,8 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
   let completeness = 'complete';
   let done = listRegions.length === 0;
   let unsupportedRegions = 0;
+  let hasPartialRegions = false;
+  let hasCappedRegions = false;
   // #9993: after 1000 rows in A, B's first hit is 1001, not 1.
   // Track completed regions, not page lengths: a region can span pages.
   // See audit-9993-search-continuation.test.mjs (region progress).
@@ -389,6 +396,8 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
     get hasMore() { return !done; },
     get completeness() { return completeness; },
     get hasUnsupportedRegions() { return unsupportedRegions > 0; },
+    get hasPartialRegions() { return hasPartialRegions; },
+    get hasCappedRegions() { return hasCappedRegions; },
     async next(options = {}) {
       if (done) return { value: [], completeness, done: true };
       if (options.signal?.aborted) throw Object.assign(new Error('Search stopped'), { name:'AbortError' });
@@ -420,7 +429,11 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
           // An unsupported list is terminal; count it only once, even on resume.
           unsupportedRegions++;
           completeness = unsupportedRegions === listRegions.length ? 'unsupported' : 'partial';
-        } else if (currentPager.completeness !== 'complete') completeness = 'partial';
+        } else if (currentPager.completeness !== 'complete') {
+          completeness = 'partial';
+          hasPartialRegions = true;
+          if (currentPager.resultCapped) hasCappedRegions = true;
+        }
         for (const item of res.value || []) {
           const row = item && typeof item === 'object' ? { ...item, regionName: item.regionName || regLabel, region: item.region || reg } : item;
           (value.length < SEARCH_PAGE_LIMIT ? value : pendingRows).push(row);
@@ -564,7 +577,9 @@ export function showSearch(app) {
   const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=app.store?.get?.('searchQuery') || '';
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
-  sheet.body.append(chips, scopeRow, field, bar, status, results); setKind(kind, {initial:true});
+  const resultArea = el('div', 'search-results-area');
+  resultArea.append(results);
+  sheet.body.append(chips, scopeRow, field, bar, status, resultArea); setKind(kind, {initial:true});
   focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50); // clock-ok: defers input focus after the search sheet opens (UI only)
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
@@ -668,19 +683,31 @@ export function showSearch(app) {
     });
   };
   const updateStatus = (items, pager, scopeLabel) => {
-    if (!items.length && pager.completeness === 'unsupported') {
-      status.textContent = pick('この領域または形式では検索に対応していません', 'Search is not supported for this region or format');
+    const n = items.length;
+    if (pager.completeness === 'unsupported') {
+      status.textContent = n
+        ? t('search.count', {n}) + pick('（続きの検索は非対応）', '. Further search is not supported.')
+        : pick('この領域または形式では検索に対応していません', 'Search is not supported for this region or format');
       return;
     }
-    if (pager.hasUnsupportedRegions) {
-      const matches = items.length ? t('search.count', {n:items.length}) : pick('検索できた範囲では一致なし', 'No matches in the regions searched');
-      status.textContent = matches + pick('（一部の領域は検索非対応）', '. Some regions do not support search.');
-    } else if (!items.length && pager.completeness === 'partial') {
-      status.textContent = pick('検索は未完了です。確認できた範囲では一致なし。', 'Search incomplete. No matches in the results checked.');
-    } else {
-      status.textContent = !items.length ? t('search.none', {region:scopeLabel}) : t('search.count', {n:items.length}) +
-        (pager.completeness !== 'complete' ? t('search.capped', {n:items.length}) : '');
+    const mixed = pager.hasUnsupportedRegions;
+    const partial = mixed ? pager.hasPartialRegions : pager.completeness === 'partial';
+    if (!n && partial) {
+      status.textContent = pick('検索は未完了です。確認できた範囲では一致なし。', 'Search incomplete. No matches in the results checked.')
+        + (mixed ? pick('一部の領域は検索非対応です。', ' Some regions do not support search.') : '');
+      return;
     }
+    let message = n ? t('search.count', {n}) : mixed
+      ? pick('検索できた範囲では一致なし', 'No matches in the regions searched')
+      : t('search.none', {region:scopeLabel});
+    if (partial) {
+      if (pager.hasMore) message += pick('（検索は未完了・続行できます）', ' (search incomplete; you can continue)');
+      else if (pager.resultCapped) message += t('search.capped', {n});
+      else if (pager.hasCappedRegions) message += pick('（一部の領域で件数上限に到達）', ' (result limit reached in some regions)');
+      else message += pick('（検索は未完了）', ' (search incomplete)');
+    }
+    if (mixed) message += pick('（一部の領域は検索非対応）', '. Some regions do not support search.');
+    status.textContent = message;
   };
   function renderUnified(searchResult) {
     results.replaceChildren();
@@ -787,6 +814,22 @@ export function showSearch(app) {
       }));
     }
     const more=tapRow(t('search.more'),{onTap:()=>{if(more.isConnected)void page();}});
+    // Keep Stop beside a pending page without nesting it inside the disabled
+    // "more" control or scrolling a long list back to the search field.
+    const mountPageStop = controller => {
+      const local = button(t('btn.stop'), 'chip search-page-stop', () => {
+        if (runs.active === controller && local.isConnected) stop();
+      });
+      resultArea.append(local);
+      const remove = () => {
+        controller.signal.removeEventListener('abort', remove);
+        const restore = document.activeElement === local && more.isConnected;
+        local.remove();
+        if (restore) more.focus({preventScroll:true});
+      };
+      controller.signal.addEventListener('abort', remove, {once:true});
+      return remove;
+    };
     const setMoreLoading=(isLoading)=>{
       more.classList.toggle('disabled',isLoading);
       more.setAttribute('aria-disabled',isLoading?'true':'false');
@@ -804,15 +847,17 @@ export function showSearch(app) {
       const remaining=items.length-shown;
       const label = remaining > 0 ? t('search.showMore', {n: Math.min(PAGE, remaining)}) : t('search.more');
       more.replaceChildren(el('div', null, label));
-      results.append(more);
+      if (!more.isConnected) results.append(more);
     };
     const page=async()=>{
       if(loading)return;
+      let followPage = false;
       if(shown>=items.length&&pager.hasMore){
         const controller=runs.start();
         if(!controller){addMore();return;}
         loading=true; goBtn.textContent=t('btn.stop');
         setMoreLoading(true);
+        const removePageStop = mountPageStop(controller);
         try {
           const response=await pager.next({ signal:controller.signal, onProgress:progressFor(controller) });
           if(!isCurrentBinary() || !sheet.root.isConnected) return;
@@ -834,14 +879,18 @@ export function showSearch(app) {
           }
           return;
         } finally {
+          removePageStop();
+          followPage = document.activeElement === more;
           loading=false;
           runs.finish(controller,()=>{goBtn.textContent=t('btn.find');});
         }
       }
       more.remove();
+      const firstNew = results.children.length;
       const frag=document.createDocumentFragment();const end=Math.min(items.length,shown+PAGE);
       for(;shown<end;shown++){const item=items[shown];const subText=item?.regionName?(item.regionName+(item?.text?' · '+item.text:'')):(item?.text??'');frag.append(tapRow(item?.addr!=null?addrText(item.addr):'—',{sub:subText,onTap:()=>navigateToAddress(item)}));}
       results.append(frag);addMore();
+      if (followPage) (results.children[firstNew] || results.lastElementChild || sheet.root).focus({preventScroll:true});
     };
     if(items.length)void page();
     else addMore();

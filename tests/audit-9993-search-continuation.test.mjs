@@ -238,8 +238,8 @@ function openOrchardList(ctx, multi = false, snapshot = async () => ({}), initia
     analysisQueries:{
       snapshot,
       search:(_s, {regionId, kind}, {offset}, {onProgress, signal}) => new Promise((resolve, reject) => {
-        calls.push({regionId, kind, offset, onProgress, signal, reject, respond(names, next = null, completeness = 'complete', page = {}) {
-          resolve({value:names.map(text => ({text})), completeness, page:{...page, next}});
+        calls.push({regionId, kind, offset, onProgress, signal, reject, respond(names, next = null, completeness = 'complete', page = {}, reason = null) {
+          resolve({value:names.map(text => ({text})), completeness, status:{completeness, reason}, page:{...page, next}});
         }});
       }),
     },
@@ -487,6 +487,71 @@ for (const locale of ['ja_JP', 'en-US']) {
     assert.ok(body.textContent.includes('orchard basil'));
     assert.equal(await run('complete', 'complete', ['orchard pear']), t('search.count', {n:1}));
   });
+
+  test(`#9993: partial pages can continue; only a confirmed terminal cap says first N (${locale})`, async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    const {body, calls, go, more, status, flush} = openOrchardList(ctx);
+    const ja = lang() === 'ja';
+    const count = n => t('search.count', {n});
+    const unfinished = ja ? '（検索は未完了）' : ' (search incomplete)';
+    const continueHint = ja ? '（検索は未完了・続行できます）' : ' (search incomplete; you can continue)';
+    const rows = ['orchard pear', 'orchard plum'];
+    go.click(); await flush();
+    calls[0].respond(rows, 2, 'partial'); await flush();
+    assert.equal(status(), count(2) + continueHint);
+    more().click(); await flush();
+    calls[1].respond(['orchard lime']); await flush();
+    assert.equal(status(), count(3) + unfinished);
+    assert.equal(more(), undefined);
+    assert.equal(body.querySelector('.list').children.length, 3);
+    go.click(); await flush();
+    calls[2].respond(rows, 2, 'truncated', {}, 'search-result-cap'); await flush();
+    assert.equal(status(), count(2) + continueHint);
+    more().click(); await flush();
+    calls[3].respond(['orchard lime'], null, 'truncated', {}, 'search-result-cap'); await flush();
+    assert.equal(status(), count(3) + t('search.capped', {n:3}));
+    assert.equal(more(), undefined);
+    go.click(); await flush();
+    calls[4].respond(rows, null, 'partial', {}, 'cancelled'); await flush();
+    assert.equal(status(), count(2) + unfinished);
+    assert.deepEqual(calls.map(c => c.offset), [0,2,0,2,0]);
+  });
+
+  test(`#9993: unsupported continuation keeps earlier matches, not a fabricated limit (${locale})`, async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    const {body, calls, go, more, status, flush} = openOrchardList(ctx);
+    go.click(); await flush();
+    calls[0].respond(['orchard pear','orchard plum'], 2); await flush();
+    more().click(); await flush();
+    calls[1].respond([], null, 'unsupported'); await flush();
+    assert.equal(status(), t('search.count', {n:2}) + (lang() === 'ja'
+      ? '（続きの検索は非対応）' : '. Further search is not supported.'));
+    assert.equal(more(), undefined);
+    assert.deepEqual(calls.map(c => c.offset), [0,2]);
+    assert.deepEqual(body.querySelectorAll('.sub').map(n => n.textContent), ['orchard pear','orchard plum']);
+  });
+
+  test(`#9993: unsupported and incomplete lists retain both warnings, not a global cap (${locale})`, async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    const {calls, go, status, flush} = openOrchardList(ctx, true);
+    const ja = lang() === 'ja';
+    const rows = ['orchard pear','orchard plum'];
+    for (const names of [[],rows]) {
+      for (const left of [true,false]) {
+        go.click(); await flush();
+        calls.at(-1).respond(left ? names : [], null, left ? 'partial' : 'unsupported'); await flush();
+        calls.at(-1).respond(left ? [] : names, null, left ? 'unsupported' : 'partial'); await flush();
+        assert.match(status(), ja ? /検索は未完了/ : /search incomplete/i);
+        assert.match(status(), ja ? /一部の領域は検索非対応/ : /Some regions do not support search/);
+        if (names.length) assert.ok(status().startsWith(t('search.count', {n:2})));
+      }
+    }
+    go.click(); await flush();
+    calls.at(-1).respond(rows, null, 'truncated', {}, 'search-result-cap'); await flush();
+    calls.at(-1).respond(['orchard lime']); await flush();
+    assert.equal(status(), t('search.count',{n:3}) + (ja
+      ? '（一部の領域で件数上限に到達）' : ' (result limit reached in some regions)'));
+  });
 }
 
 for (const locale of ['ja_JP', 'en-US']) {
@@ -591,7 +656,7 @@ test('#9993: region progress counts previous lists once across Stop, retry and p
   assert.deepEqual(calls.map(c => [c.regionId,c.offset]), [
     ['orchard',0], ['orchard',1000], ['herbs',0], ['herbs',0],
   ]);
-  assert.equal(status(), t('search.count', {n:1002}) + t('search.capped', {n:1002}));
+  assert.equal(status(), t('search.count', {n:1002}) + (lang() === 'ja' ? '（検索は未完了）' : ' (search incomplete)'));
   assert.equal(body.querySelector('.list').children.length, 1002);
   assert.equal(body.textContent.includes('orchard stale'), false);
 });
@@ -639,5 +704,57 @@ for (const locale of ['ja_JP','en-US']) {
     unified.go.click(); await unified.flush();
     assert.equal(unified.status(), lang() === 'ja' ? '見つかりませんでした。' : 'No matches found.');
     assert.equal(unified.calls.length, 0);
+  });
+}
+
+for (const locale of ['ja', 'en']) {
+  test('#9993: the in-place Stop belongs only to the current continuation (' + locale + ')', async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    const {body, calls, go, more, hint, scope, flush} = openOrchardList(ctx);
+    const localStop = () => body.querySelector('.search-page-stop');
+    go.click(); await flush();
+    assert.equal(localStop(), null);
+    calls[0].respond(['orchard plum'], 1); await flush();
+    const row = more();
+    row.focus(); row.click(); row.click(); await flush();
+    assert.equal(calls.length, 2);
+    const stop = localStop();
+    assert.equal(stop?.textContent, t('btn.stop'));
+    assert.equal(document.activeElement, row);
+    stop.focus(); stop.click();
+    assert.equal(document.activeElement, row);
+    assert.equal(localStop(), null);
+    assert.equal(calls[1].signal.aborted, true);
+    assert.ok(hint('search.stopped', 1));
+    calls[1].respond(['orchard stale']); await flush();
+    assert.equal(more(), row);
+    assert.equal(document.activeElement, row);
+    row.click(); await flush();
+    const nextStop = localStop();
+    assert.ok(nextStop && nextStop !== stop);
+    stop.click();
+    assert.equal(calls[2].signal.aborted, false);
+    assert.equal(localStop(), nextStop);
+    go.focus(); go.click();
+    assert.equal(document.activeElement, go);
+    assert.equal(localStop(), null);
+    calls[2].reject(Object.assign(new Error('cancelled'), {name:'AbortError'})); await flush();
+    more().click(); await flush();
+    calls[3].respond(['orchard pear']); await flush();
+    assert.equal(localStop(), null);
+    assert.equal(more(), undefined);
+    assert.deepEqual(calls.map(c => c.offset), [0, 1, 1, 1]);
+    assert.ok(hint('search.count', 2));
+    assert.equal(body.textContent.includes('orchard stale'), false);
+    assert.equal(document.activeElement, go);
+    go.click(); await flush(); calls[4].respond(['orchard leaf'], 1); await flush();
+    more().click(); await flush();
+    assert.ok(localStop());
+    scope('all').click();
+    assert.equal(localStop(), null);
+    assert.equal(calls[5].signal.aborted, true);
+    calls[5].respond(['orchard stale']); await flush();
+    assert.equal(localStop(), null);
+    assert.equal(body.textContent.includes('orchard stale'), false);
   });
 }
