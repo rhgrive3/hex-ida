@@ -7417,6 +7417,31 @@ static void test_x8_repeated_target_vectors() {
     CHECK(b.table.sites[1].indirect_result_offset == -40);
     CHECK(b.table.sites[0].forwards_entry_vectors == !same);
     CHECK(!b.table.sites[1].forwards_entry_vectors);
+
+    // Only one path calls the first target. At the join, V0 is a PHI
+    // of the entry value and a clobber, while X0 is the field or zero.
+    const uint32_t joined[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xb40000c0u,
+        enc_mov_x(0u, 1u), enc_add_x_sp(8u, 8u), enc_bl(32),
+        enc_ldr_x_sp(0u, 24u), 0x14000002u, 0xd2800000u,
+        enc_add_x_sp(8u, 8u), enc_bl(same ? 27 : 32),
+        enc_ldr_x_sp(0u, 24u), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = joined;
+    in.word_count = sizeof(joined) / sizeof(joined[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "swift_indirect_result"));
+    CHECK((std::strstr(r.text, "in_q0_q3") != nullptr) == !same);
+    CHECK(std::strstr(r.text, "sub_100098(stack_frame + 8, a2"));
+    CHECK(std::strstr(r.text, same ? "sub_100098(stack_frame + 8, v1);"
+                                   : "sub_1000AC(stack_frame + 8, v1);"));
   }
 }
 

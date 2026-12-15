@@ -2325,10 +2325,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.partial = partial;
   }
 
-  // #10016, test_x8_repeated_target_vectors. A second invocation
-  // with V0 clobbered is evidence against an incoming FP prefix for
-  // the same direct target. Group the sites once, independently of
-  // block order, before constructing any C prototypes.
+  // #10016, test_x8_repeated_target_vectors. A conditional BL
+  // leaves a PHI of entry V0 and clobbered V0 at the next BL. Require
+  // every site of the target to supply the same entry bank before
+  // extending its prototype, regardless of block order.
   uint32_t result_count = 0u;
   for (uint32_t j = 0u; j < k; ++j)
     if (sites[j].indirect_result_offset < 0) ++result_count;
@@ -2343,16 +2343,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     });
     for (uint32_t begin = 0u; begin < result_count;) {
       uint32_t end = begin;
-      bool clobber = false;
+      bool all_forward = true;
       while (end < result_count && group[end]->target == group[begin]->target) {
-        const auto& site = *group[end++];
-        if (site.forwards_entry_vectors || clobber) continue;
-        const auto* sn = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[site.call_inst_id]
-                                                    : find_snapshot(fn, site.call_inst_id);
-        if (sn && is_definitely_call_clobbered(fn, sn->vec[0], scratch.ms)) clobber = true;
+        all_forward &= group[end++]->forwards_entry_vectors;
       }
-      if (clobber)
+      if (!all_forward) {
         for (uint32_t j = begin; j < end; ++j) group[j]->forwards_entry_vectors = false;
+      }
       begin = end;
     }
   }
