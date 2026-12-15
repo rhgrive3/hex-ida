@@ -2021,28 +2021,30 @@ class CPrinter {
 
   // #10016 / 4924499392. Clang moves swift_indirect_result from X8
   // to X0 if the function also returns a vector. Keep the void ABI and
-  // transfer Q0..Q7 through the X20 context around the actual call. The
-  // helper is for LP64 AArch64 register-only calls, never stacked args.
+  // transfer X8 and Q0..Q7 through the X20 context. Passing X8 as
+  // ordinary data also permits an alias with X0 without noalias sret.
+  // Only LP64 AArch64 register-only calls are eligible.
   void emit_x8_vector_bridge(uint32_t gp) {
     emit_c("#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n"
-           "typedef struct { void (*target)(void); hex_ret_v128x4_t *lo, *hi; } hex_vector_call;\n"
+           "typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; } hex_vector_call;\n"
            "#endif\n#ifndef HEX_A64_CALL_X8_GP");
     emit_u64_dec(gp);
     emit_c("\n#define HEX_A64_CALL_X8_GP");
     emit_u64_dec(gp);
     emit_c("\n__attribute__((naked, swiftcall)) static void hex_call_x8_gp");
     emit_u64_dec(gp);
-    emit_c("(void *out __attribute__((swift_indirect_result))");
+    emit_ch('(');
     for (uint32_t j = 0; j < gp; ++j) {
-      emit_c(", uint64_t x");
+      emit_c("uint64_t x");
       emit_u64_dec(j);
+      emit_c(", ");
     }
-    emit_c(", hex_vector_call *io __attribute__((swift_context)))\n");
+    emit_c("hex_vector_call *io __attribute__((swift_context)))\n");
     emit_c(R"bridge({
     __asm__("stp x29, x30, [sp, #-32]!\n"
             "mov x29, sp\n"
-            "ldr x16, [x20]\n"
-            "ldp x9, x10, [x20, #8]\n"
+            "ldp x16, x8, [x20]\n"
+            "ldp x9, x10, [x20, #16]\n"
             "stp x9, x10, [sp, #16]\n"
             "ldp q0, q1, [x9]\n"
             "ldp q2, q3, [x9, #32]\n"
@@ -2071,14 +2073,15 @@ class CPrinter {
     emit_c("hex_call_x8_gp");
     emit_u64_dec(gp);
     emit_ch('(');
-    emit_call_arg(e, 0u, e->args[0], depth);
     for (uint32_t j = 1u; j <= gp; ++j) {
-      emit_c(", (uint64_t)(");
+      emit_c("(uint64_t)(");
       emit_call_arg(e, j, e->args[j], depth);
-      emit_ch(')');
+      emit_c("), ");
     }
-    emit_c(", &(hex_vector_call){(void (*)(void))");
+    emit_c("&(hex_vector_call){(void (*)(void))");
     emit_sv(e->text);
+    emit_c(", ");
+    emit_call_arg(e, 0u, e->args[0], depth);
     for (uint32_t j = gp + 1u; j < e->arg_count; ++j) {
       emit_c(", &");
       emit_call_arg(e, j, e->args[j], depth);

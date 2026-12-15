@@ -1689,20 +1689,10 @@ bool reads_indirect_result(const SsaFunction& fn, CallAbiScratch& scratch,
       fn.insts[call].op == OP_TAILCALL || scratch.sp_stores_has_overflow) return false;
   const int64_t base = sp.offset_of(x8);
   if (base < sp.offset_of(snap.sp) || base >= 0) return false;
-  // X8 can be a scratch address copied to an ordinary output argument.
-  // Compare the actual GP prefix, not every register left in the snapshot.
-  // Only a copy out of X8 supports that inference. Preparing X8 from
-  // an argument or recomputing its address may set up a shared result.
-  // See test_unprototyped_indirect_result.
+  // #10016, test_unprototyped_indirect_result. MOV X0,X8 leaves
+  // both registers pointing at the object. Neither copy direction
+  // rules out a callee writing [X8+24]. Follow the actual memory use.
   const auto& site = fn.insts[call];
-  if (fn.call_args && site.call_arg_off <= fn.num_call_args &&
-      site.call_arg_cnt <= fn.num_call_args - site.call_arg_off) {
-    for (uint32_t r = 0u; r < site.call_arg_cnt && r < 8u; ++r) {
-      const uint32_t arg = fn.call_args[site.call_arg_off + r];
-      if ((snap.gp_from_x8 & (1u << r)) && arg == snap.gp[r] &&
-          sp.has_offset(arg) && sp.offset_of(arg) == base) return false;
-    }
-  }
   // Bound the candidate object by the protected frame area. A restore
   // above it is not evidence of an indirect result. Use memory SSA across
   // CFG edges: an earlier initializer or a later write cannot kill the
@@ -2064,22 +2054,26 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
            (fn.call_args && ins.call_arg_off <= fn.num_call_args &&
             ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off));
       // #10016, test_unprototyped_indirect_result. Preserve the address
-      // even if DCE removes ADD X8,SP,#n. Clang's indirect result is
-      // noalias, so a second local address is not eligible. Do not infer
+      // even if DCE removes ADD X8,SP,#n. A shared base requires
+      // explicit register binding without Clang's noalias sret. Do not infer
       // a prototype for holes, reordered inputs or mixed register banks.
       if (s.indirect_result_unknown && valid_args && ins.op == OP_CALL &&
           !(resolved && proto.has_return && !proto.caller_inferred) && ins.call_arg_cnt <= 8u) {
-        bool independent = true;
+        bool eligible = true, shared = false;
+        const auto& sp = scratch.sp_table;
+        const int64_t base = sp.offset_of(snap->gp[8]);
         const uint32_t fallback[] = {ins.src0, ins.src1, ins.src2};
         const uint32_t count = ins.call_arg_cnt ? ins.call_arg_cnt : 3u;
         for (uint32_t a = 0u; a < count; ++a) {
           const uint32_t id = ins.call_arg_cnt ? fn.call_args[ins.call_arg_off + a] : fallback[a];
           if (!ins.call_arg_cnt && id == kNoVal) break;
-          if (id >= fn.num_insts || id != snap->gp[a] || scratch.sp_table.is_derived(id) ||
-              scratch.sp_table.has_offset(id)) independent = false;
+          if (id >= fn.num_insts || id != snap->gp[a]) { eligible = false; break; }
+          if (sp.has_offset(id) && sp.offset_of(id) == base) shared = true;
+          else if (sp.is_derived(id) || sp.has_offset(id)) { eligible = false; break; }
         }
-        if (independent) {
-          s.indirect_result_offset = scratch.sp_table.offset_of(snap->gp[8]);
+        if (eligible) {
+          s.indirect_result_offset = base;
+          s.vector_bank_inout = shared;
           s.forwards_entry_vectors = true;
           for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
             const uint32_t id = snap->vec[r];
@@ -2350,8 +2344,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     });
     for (uint32_t begin = 0u; begin < result_count;) {
       uint32_t end = begin;
-      bool have_entry = false, have_other = false;
+      bool have_entry = false, have_other = false, shared = false;
       while (end < result_count && group[end]->target == group[begin]->target) {
+        shared |= group[end]->vector_bank_inout;
         if (group[end++]->forwards_entry_vectors) have_entry = true;
         else have_other = true;
       }
@@ -2385,7 +2380,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       for (uint32_t j = begin; j < end; ++j) {
         group[j]->pass_entry_vectors = have_entry;
-        group[j]->vector_bank_inout = inout && tracked;
+        group[j]->vector_bank_inout = shared || (inout && tracked);
         if (!tracked) group[j]->indirect_result_offset = 0;
       }
       begin = end;

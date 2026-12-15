@@ -1716,11 +1716,11 @@ struct LoweringCtx {
     // #10016 test_unprototyped_indirect_result. Bind the output pointer
     // to X8 without guessing a C struct size or moving the GP prefix.
     // Clang lowers a single swift_indirect_result to X8 on AArch64.
-    // The attribute requires an independent result buffer. A live
-    // scalar result or a call-site cast needs a different signature.
+    // Shared buffers use the register bridge instead of a noalias
+    // call. A live scalar result or site cast needs a different signature.
     if (result_unknown && !display_abi_gaps && !stack_unknown && !simd_unknown &&
         site->indirect_result_offset < 0 && frame_size &&
-        !(site->vector_bank_inout && has_entry_fp_param) &&
+        !(site->vector_bank_inout && (!site->pass_entry_vectors || has_entry_fp_param)) &&
         (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
         value_uses && !value_uses[idx] && !(self_addr_known && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->lhs && !call->call_sig && !call->flags &&

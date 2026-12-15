@@ -126,7 +126,7 @@ struct SsaCallSite {
   bool pass_entry_vectors;      // Common inferred ABI for the direct target.
   bool vector_bank_inout;       // V0..V7 are updated at each call in this group.
   // Negative entry-SP displacement for a direct, register-only call
-  // whose X8 buffer is independent of the explicit GP arguments.
+  // whose X8 buffer is either independent or shared at the same base.
   int64_t indirect_result_offset;
   uint32_t variadic_arg_count;
   uint32_t variadic_arg_ids[16];

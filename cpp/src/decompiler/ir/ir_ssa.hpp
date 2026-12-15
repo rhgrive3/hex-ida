@@ -202,7 +202,6 @@ struct SsaCallRegSnapshot {
   uint32_t gp[kCallSnapGpRegs];       // value in x0..x30 before the call (kNoVal if none)
   uint32_t vec[kCallSnapVecRegs];     // value in v0..v7 before the call
   uint32_t sp;                        // value in sp before the call
-  uint8_t gp_from_x8;                 // X0..X7 copied from X8 before SSA folding
 };
 
 struct SsaFunction {

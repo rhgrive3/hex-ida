@@ -7324,8 +7324,8 @@ static void test_unprototyped_indirect_result() {
         enc_add_x_sp(c == 1u ? 0u : 8u, 0u), enc_bl(32),
         enc_ldr_x_sp(0u, 24u), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
     if (c == 2u) words[6] = 0xd503201fu; // no read of the object
-    // An address computed through X8 and then passed normally in X0
-    // is not evidence of an additional result. Distinct bases still are.
+    // #10016, X0 and X8 may name the same result area.
+    // Whether the callee writes through X0 or X8, preserve both.
     if (c == 3u || c == 4u) {
       words[3] = enc_add_x_sp(8u, 0u);
       words[4] = c == 3u ? enc_mov_x(0u, 8u) : enc_add_x_sp(0u, 8u);
@@ -7336,7 +7336,7 @@ static void test_unprototyped_indirect_result() {
       words[3] = enc_add_x_sp(0u, 0u);
       words[4] = c == 5u ? enc_add_x_sp(8u, 0u) : enc_mov_x(8u, 0u);
     }
-    const bool hidden = c == 0u || c >= 4u;
+    const bool hidden = c == 0u || c >= 3u;
     hex::Arena out, scratch;
     out.init_fixed(g_site_buf, sizeof(g_site_buf));
     scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -7360,10 +7360,14 @@ static void test_unprototyped_indirect_result() {
       // Passing the entry bank explicitly preserves D0 even when Clang
       // zero-initializes stack_frame with a vector store before BL.
       CHECK(std::strstr(r.text, "hex_ret_v128x4_t in_q0_q3, hex_ret_v128x4_t in_q4_q7)"));
+    } else if (c == 3u || c >= 5u) {
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "hex_call_x8_gp1((uint64_t)(stack_frame), &(hex_vector_call){(void (*)(void))sub_100094, stack_frame, &in_q0_q3, &in_q4_q7});"));
+      CHECK(std::strstr(r.text, "ldp x16, x8, [x20]"));
+      CHECK(!std::strstr(r.text, "unresolved X8"));
     } else {
       CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == (hidden ? HEX_ERR_UNSUPPORTED : HEX_OK));
     }
-    if (c == 3u) CHECK(std::strstr(r.text, "stack_frame") && std::strstr(r.text, "sub_100094("));
   }
 }
 
@@ -7447,8 +7451,8 @@ static void test_x8_repeated_target_vectors() {
       // #10016 / 4924499392. A callee writing D0 to X8+16 and
       // doubling D0 must see 7.0 after the first BL and 3.5 when
       // that BL is skipped. Both calls use the live bank by address.
-      CHECK(std::strstr(r.text, "hex_call_x8_gp1(stack_frame + 8, (uint64_t)(a2), &(hex_vector_call){(void (*)(void))sub_100098, &in_q0_q3, &in_q4_q7});"));
-      CHECK(std::strstr(r.text, "hex_call_x8_gp1(stack_frame + 8, (uint64_t)(v1), &(hex_vector_call){(void (*)(void))sub_100098, &in_q0_q3, &in_q4_q7});"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp1((uint64_t)(a2), &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp1((uint64_t)(v1), &(hex_vector_call){(void (*)(void))sub_100098, stack_frame + 8, &in_q0_q3, &in_q4_q7});"));
       CHECK(!std::strstr(r.text, "sub_100098(stack_frame"));
       CHECK(std::strstr(r.text, "ldp q0, q1, [x9]"));
       CHECK(std::strstr(r.text, "stp q0, q1, [x9]"));
