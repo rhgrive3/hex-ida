@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 174,
+    "unresolved": 172,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -51,6 +51,7 @@
     "bounded_execution_repaired_round44": 3,
     "bounded_execution_repaired_round46": 1,
     "bounded_execution_retained_round45": 3,
+    "contract_reconciled_round70": 2,
     "contract_reconciled_round67": 2,
     "bounded_execution_repaired_round37": 4,
     "bounded_execution_retained_round35": 10,
@@ -2120,10 +2121,20 @@
     {
       "batch": 6,
       "path": "js/analysis/types/core/c11-header-parser.js",
-      "blob": "9cc3f7f8cd042f1114dfd617eaea6ff05ba9cd1c",
+      "blob": "b983647153a7afd695fd90b54448cebed729927f",
       "priorStatus": "review",
       "unresolvedEdits": 45,
-      "status": "unresolved"
+      "status": "contract_reconciled_round70",
+      "note": "Use the line-scoped pack state for definitions and forwards, including conditional joins. Missing named pops leave the inner frame as confirmed by Clang Linux/MSVC controls. Verified ordinary enum, declarator, primitive width, packing, bitfield and aggregate layouts; do not revive old 32-to-64-bit alias inflation.",
+      "round70Evidence": {
+        "head": "4aa47dfc4112bbc834d754c4aaddcee7db17bb73",
+        "baseBlob": "1a5afbbefeb1dd76e25730725002f7d9f4f99ddc",
+        "sourceBlob": "eec7c15b078501ff653436c8a47336501c641919",
+        "previousPrBlob": "77f48fced657e3d12ca31be5cea3f708aa5d7709",
+        "testedBlob": "b983647153a7afd695fd90b54448cebed729927f",
+        "replay": "tests/issue-9993-c11-header-attribute-enum.test.mjs",
+        "replayBlob": "52589e738f4b776efc73cc9ef6ad2b494e423117"
+      }
     },
     {
       "batch": 8,
@@ -2136,10 +2147,20 @@
     {
       "batch": 9,
       "path": "js/analysis/types/core/c11-header-parser.js",
-      "blob": "9cc3f7f8cd042f1114dfd617eaea6ff05ba9cd1c",
+      "blob": "b983647153a7afd695fd90b54448cebed729927f",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "contract_reconciled_round70",
+      "note": "Restore ordinary conditional header parsing for supported suffixed integers and C signed division/remainder; preserve both arms for unsupported promotions and invalid active expressions. Original 16-case agreement 7 to 16; 3,940 comparison cases checked with GCC and Clang. Extern forms, ABI aliases and nested inactive branches retained.",
+      "round70Evidence": {
+        "head": "4aa47dfc4112bbc834d754c4aaddcee7db17bb73",
+        "baseBlob": "fb4c8b4530049acff43aab54f0c710b1b9e67274",
+        "sourceBlob": "07611b66e995204c95a8d7a1d6ab5699dde52ad1",
+        "previousPrBlob": "77f48fced657e3d12ca31be5cea3f708aa5d7709",
+        "testedBlob": "b983647153a7afd695fd90b54448cebed729927f",
+        "replay": "tests/issue-9993-c11-header-attribute-enum.test.mjs",
+        "replayBlob": "52589e738f4b776efc73cc9ef6ad2b494e423117"
+      }
     },
     {
       "batch": 4,
@@ -12157,5 +12178,14 @@
     "remaining": 194,
     "provisional": 0,
     "execution": "Scoped Node 14/14. Existing full formatter parity case fails identically on the original and candidate; not counted as fixed."
+  },
+  "round70": {
+    "head": "4aa47dfc4112bbc834d754c4aaddcee7db17bb73",
+    "previousLedger": "6e3bb40349b998988ec5b78b67397da9ea68e64f",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 192,
+    "provisional": 0,
+    "execution": "Integrated C11 Node test suites 211/211; compiler differential for ordinary conditions and packing. Other historical C11 ledger records not credited."
   }
 }

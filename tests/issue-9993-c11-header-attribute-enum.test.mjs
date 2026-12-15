@@ -873,3 +873,88 @@ test('PR #9993: explicit MSVC member alignment can exceed pragma pack, unlike Wi
     }
   }
 });
+
+test('PR #9993 A132: forward tags observe the same labelled pack stack as complete records', () => {
+  for (const outer of [1, 2, 4]) for (const inner of [1, 2, 4]) {
+    for (const [pop, expected, next] of [
+      ['absent', inner, outer], ['inner', outer, 0], ['outer', 0, 0],
+      ['absent, 4', 4, outer], ['inner, 2', 2, 0],
+    ]) {
+      const parsed = parseLocalTypesHeader([
+        '#pragma pack(push, outer, ' + outer + ')',
+        '#pragma pack(push, inner, ' + inner + ')',
+        '#pragma pack(pop, ' + pop + ')',
+        '#pragma pack(show)',
+        'struct F; union U; struct S { char x; double y; };',
+        '#pragma pack(pop)',
+        'struct G; struct T { char x; double y; };',
+      ].join('\n'));
+      const s = parsed.structs.get('S'), t = parsed.structs.get('T');
+      assert.deepEqual([parsed.structs.get('F').pack, parsed.unions.get('U').pack, s.pack, s.members[1].offset],
+        [expected, expected, expected, expected || 8], [outer, inner, pop].join(':'));
+      assert.deepEqual([parsed.structs.get('G').pack, t.pack, t.members[1].offset], [next, next, next || 8]);
+    }
+  }
+});
+
+test('PR #9993 A132: forward tags use merged conditional packing, not the synthetic-token stack', () => {
+  for (const other of [2, 4]) {
+    const parsed = parseLocalTypesHeader([
+      '#pragma pack(push, outer, 1)',
+      '#if feature(1)',
+      '#pragma pack(push, branch, 2)',
+      '#else',
+      '#pragma pack(push, branch, ' + other + ')',
+      '#endif',
+      'struct F; union U; struct S { char x; double y; };',
+      '#pragma pack(pop, branch)',
+      'struct G; struct T { char x; double y; };',
+      '#pragma pack(pop, outer)',
+    ].join('\n'));
+    const s = parsed.structs.get('S');
+    assert.deepEqual([parsed.structs.get('F').pack, parsed.unions.get('U').pack, s.pack, s.layoutState],
+      other === 2 ? [2, 2, 2, 'defined'] : [0, 0, 0, 'partial']);
+    assert.equal(parsed.structs.get('G').pack, 1);
+    assert.equal(parsed.structs.get('T').members[1].offset, 1);
+  }
+});
+
+test('PR #9993 A134: proven integer conditions retain exactly one local type and its users', () => {
+  const cases = [
+    ['1', 4], ['0', 8], ['1-1', 8], ['1 / 1', 4], ['0 / 1', 8], ['1 % 1', 8],
+    ['0x0', 8], ['0x1', 4], ['1 << 1', 4], ['0 << 1', 8],
+    ['-7 / 3 == -2', 4], ['-7 % 3 == -1', 4], ['7 % -3 == 1', 4],
+    ['1 || 1/0', 4], ['0 && 1%0', 8], ['0 ? 1/0 : 1', 4],
+    ['1L + 2LL == 3', 4], ['!0x0u', 4], ['(00llU)', 8],
+  ];
+  for (const suffix of ['U', 'L', 'ULL', 'u', 'ul', 'lu', 'LL', 'll', 'uLL', 'LLU']) {
+    cases.push(['1' + suffix, 4], ['0' + suffix, 8]);
+  }
+  for (const [expr, size] of cases) {
+    const parsed = parseLocalTypesHeader([
+      '#define OPTION (' + expr + ')',
+      '#if 0', 'typedef char Widget;', '#elif OPTION',
+      'typedef int Widget;', '#else', 'typedef long long Widget;', '#endif',
+      'struct View { Widget item; };', 'Widget item(void);',
+    ].join('\n'));
+    const ir = compileParsedHeaderToIr(parsed);
+    assert.deepEqual(parsed.diagnostics, [], expr);
+    assert.equal(ir.types.find(t => t.name === 'Widget')?.bits, size * 8, expr);
+    assert.equal(ir.structLayouts.find(s => s.name === 'View')?.totalSize, size, expr);
+    assert.deepEqual(ir.functions.map(f => f.name), ['item'], expr);
+  }
+});
+
+test('PR #9993 A134: unsafe promotions and unevaluable active quotients stay unresolved', () => {
+  for (const expr of [
+    '-1 < 1U', '~0U > 0', '(1 ? -1 : 0U) < 0', '1U / 2', '1UU', '1lL', '08U',
+    '1 / 0', '1 % 0', '(-9223372036854775807 - 1) / -1', '(-9223372036854775807 - 1) % -1',
+    '0xffffffffffffffff / 2', '9223372036854775808L', '1LL << 63',
+  ]) {
+    const parsed = parseLocalTypesHeader([
+      '#if ' + expr, 'int left(void);', '#else', 'int right(void);', '#endif',
+    ].join('\n'));
+    assert.deepEqual(parsed.functions.map(f => f.name), ['left', 'right'], expr);
+    assert.ok(parsed.diagnostics.some(d => /Unresolved preprocessor condition/.test(d.message)), expr);
+  }
+});
