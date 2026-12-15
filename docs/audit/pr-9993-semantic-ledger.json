@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 262,
+    "unresolved": 254,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -36,14 +36,17 @@
     "limited_default_retained": 1,
     "bounded_execution_repaired_round33": 1,
     "bounded_execution_repaired_round34": 5,
+    "bounded_execution_retained_round39": 6,
+    "bounded_execution_repaired_round39": 2,
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 48,
+    "reviewed_unresolved_round2": 46,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
     "bounded_execution_retained_round25": 2,
+    "contract_reconciled_round39": 2,
     "bounded_execution_retained_round9": 4,
     "bounded_execution_retained_round26": 1,
     "bounded_execution_retained_round18": 1,
@@ -83,61 +86,61 @@
       "total": 139,
       "selected": 48,
       "static": 25,
-      "fixed": 0,
-      "retained": 19,
+      "fixed": 9,
+      "retained": 48,
       "provisional": 0,
-      "reviewedOpen": 19,
-      "notSelectedOpen": 76
+      "reviewedOpen": 10,
+      "notSelectedOpen": 47
     },
     "5": {
       "total": 64,
       "selected": 35,
       "static": 15,
-      "fixed": 0,
-      "retained": 9,
+      "fixed": 1,
+      "retained": 18,
       "provisional": 0,
-      "reviewedOpen": 15,
-      "notSelectedOpen": 25
+      "reviewedOpen": 11,
+      "notSelectedOpen": 19
     },
     "6": {
       "total": 42,
       "selected": 9,
       "static": 4,
-      "fixed": 0,
-      "retained": 4,
+      "fixed": 5,
+      "retained": 16,
       "provisional": 0,
-      "reviewedOpen": 4,
-      "notSelectedOpen": 30
+      "reviewedOpen": 1,
+      "notSelectedOpen": 16
     },
     "7": {
       "total": 86,
       "selected": 33,
       "static": 7,
-      "fixed": 3,
-      "retained": 7,
+      "fixed": 6,
+      "retained": 13,
       "provisional": 0,
-      "reviewedOpen": 20,
-      "notSelectedOpen": 49
+      "reviewedOpen": 18,
+      "notSelectedOpen": 42
     },
     "8": {
       "total": 174,
       "selected": 62,
       "static": 22,
-      "fixed": 3,
-      "retained": 17,
-      "provisional": 1,
-      "reviewedOpen": 33,
-      "notSelectedOpen": 98
+      "fixed": 14,
+      "retained": 40,
+      "provisional": 0,
+      "reviewedOpen": 21,
+      "notSelectedOpen": 77
     },
     "9": {
       "total": 63,
       "selected": 25,
       "static": 6,
-      "fixed": 0,
-      "retained": 9,
+      "fixed": 3,
+      "retained": 16,
       "provisional": 0,
-      "reviewedOpen": 13,
-      "notSelectedOpen": 35
+      "reviewedOpen": 10,
+      "notSelectedOpen": 28
     }
   },
   "execution": {
@@ -2693,7 +2696,18 @@
       "blob": "ae263749b5c25214a5d952b25b0b9dba2d200c76",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round39",
+      "note": "Verified disposal clears the file loading state and DOM marker; incomplete stages do not show complete. A superseded metadata wait never republishes the prior file.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "a8ae043d87c20fe033c11c1cea8edc56f7fb1a7d",
+        "sourceBlob": "ca201331f9f7ad6dc8f74cbc45a7588034e12fcd",
+        "previousPrBlob": "ae263749b5c25214a5d952b25b0b9dba2d200c76",
+        "mainBlob": "6822bd16c8e5377fd40e8751493c92a5e3b1c5a1",
+        "testedBlob": "7202ec4c71053d121d0a229fa0252ab8af2df801",
+        "replay": "tests/audit-9993-app-state.test.mjs",
+        "replayBlob": "df138d10e28f3d926f9739ce58b245614aae59b9"
+      }
     },
     {
       "batch": 5,
@@ -2701,7 +2715,18 @@
       "blob": "ae263749b5c25214a5d952b25b0b9dba2d200c76",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round39",
+      "note": "Verified finite invalid-sample fallback and monotone per-region and per-generation HUD progress. New generations reset; persisted raw history is unchanged by invalid samples.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "a8ae043d87c20fe033c11c1cea8edc56f7fb1a7d",
+        "sourceBlob": "6c5698deca489406aac5988b7b287bd8ec91d78b",
+        "previousPrBlob": "ae263749b5c25214a5d952b25b0b9dba2d200c76",
+        "mainBlob": "6822bd16c8e5377fd40e8751493c92a5e3b1c5a1",
+        "testedBlob": "7202ec4c71053d121d0a229fa0252ab8af2df801",
+        "replay": "tests/audit-9993-app-state.test.mjs",
+        "replayBlob": "df138d10e28f3d926f9739ce58b245614aae59b9"
+      }
     },
     {
       "batch": 7,
@@ -2709,7 +2734,18 @@
       "blob": "ae263749b5c25214a5d952b25b0b9dba2d200c76",
       "priorStatus": "review",
       "unresolvedEdits": 15,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round39",
+      "note": "Settings accept only known themes, bounded font sizes and recognized comment mode; dispose drops pending selection callbacks. Current and frozen main both failed the focused checks before repair.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "a8ae043d87c20fe033c11c1cea8edc56f7fb1a7d",
+        "sourceBlob": "eff83af3bd128627c1298079fe3f15a0738bb001",
+        "previousPrBlob": "ae263749b5c25214a5d952b25b0b9dba2d200c76",
+        "mainBlob": "6822bd16c8e5377fd40e8751493c92a5e3b1c5a1",
+        "testedBlob": "7202ec4c71053d121d0a229fa0252ab8af2df801",
+        "replay": "tests/audit-9993-app-state.test.mjs",
+        "replayBlob": "df138d10e28f3d926f9739ce58b245614aae59b9"
+      }
     },
     {
       "batch": 8,
@@ -2717,7 +2753,18 @@
       "blob": "ae263749b5c25214a5d952b25b0b9dba2d200c76",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round39",
+      "note": "Each cancelling caller detaches cleanly during resume and busy waits; unrelated caller and next-file work continue. File-switch guards stale app updates, and optional restore errors do not suppress discovery.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "9068d8f49a8e2c1bbd5fbfd1e3eeb1ddee85d3da",
+        "sourceBlob": "f9869435b1c0092cac6ce407f74e103ea4381f5e",
+        "previousPrBlob": "ae263749b5c25214a5d952b25b0b9dba2d200c76",
+        "mainBlob": "6822bd16c8e5377fd40e8751493c92a5e3b1c5a1",
+        "testedBlob": "7202ec4c71053d121d0a229fa0252ab8af2df801",
+        "replay": "tests/audit-9993-app-state.test.mjs",
+        "replayBlob": "df138d10e28f3d926f9739ce58b245614aae59b9"
+      }
     },
     {
       "batch": 8,
@@ -3220,9 +3267,9 @@
       "blob": "195733d0f1b5d3a3a2dfb6f64d97e868de211062",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round39",
       "round2Index": 131,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "A real Chromium IndexedDB File and 12 session records survive reload with exact supersession: only the three base slices (0, 12, MAX_SAFE_INTEGER) disappear; nine base:1, base:1:child and base2 records keep their values. Old prefix matching erased six neighbors; audit and PR both pass. Canonical save() supplies the numeric suffix and stale identity guards retain Object.is.",
       "round2Evidence": {
         "sourceSha": "195733d0f1b5d3a3a2dfb6f64d97e868de211062",
         "edits": [
@@ -3244,7 +3291,17 @@
       },
       "round3Id": "r131",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "a7533292d4f6d772fc92a7c0c47920fb5b34ae55",
+        "sourceBlob": "9b23a31d2378ef0b2622c9dcec37e41bef190a63",
+        "previousPrBlob": "195733d0f1b5d3a3a2dfb6f64d97e868de211062",
+        "mainBlob": "195733d0f1b5d3a3a2dfb6f64d97e868de211062",
+        "testedBlob": "195733d0f1b5d3a3a2dfb6f64d97e868de211062",
+        "replay": "tests/cache/issue-9993-cache-roundtrip.mjs",
+        "replayBlob": "1119f4a51a06a4636f008c0dfccf83cb18ef046b"
+      }
     },
     {
       "batch": 8,
@@ -3468,9 +3525,9 @@
       "blob": "31eb5d18fb4b55fb1f03e9a7e175033ab0317504",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round39",
       "round2Index": 8,
-      "note": "WAL dirty vs all records semantics require storage tests.",
+      "note": "Real Chromium IndexedDB: two separator-ambiguous shard/key pairs plus Unicode survive WAL replay (3 records), checkpoint reload (0 replay), deletion and overwrite. Clean LRU eviction is durable without an extra DEL (already checkpointed); dirty PUT needs exactly one DEL. Both gone after reopening and untouched key preserved. Batch 5 wrote two DELs; batch 8 narrows to one without data loss.",
       "round2Evidence": {
         "sourceSha": "31eb5d18fb4b55fb1f03e9a7e175033ab0317504",
         "edits": [
@@ -3485,7 +3542,17 @@
       },
       "round3Id": "r8",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "ae9aaaf99de7283818ec224ac35f6c13135732ff",
+        "sourceBlob": "aba8050d23b914cd320675871fddd55f072c0378",
+        "previousPrBlob": "31eb5d18fb4b55fb1f03e9a7e175033ab0317504",
+        "mainBlob": "1dd28afa3d009a3758309444563c67ba8407135e",
+        "testedBlob": "31eb5d18fb4b55fb1f03e9a7e175033ab0317504",
+        "replay": "tests/cache/issue-9993-cache-roundtrip.mjs",
+        "replayBlob": "1119f4a51a06a4636f008c0dfccf83cb18ef046b"
+      }
     },
     {
       "batch": 8,
@@ -3493,10 +3560,21 @@
       "blob": "31eb5d18fb4b55fb1f03e9a7e175033ab0317504",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round39",
       "round3Id": "n32",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Protected LRU entry preserved while two evictions remove checkpointed and WAL-only values; actual native reopen replays the dirty DEL without resurrecting it, corruption count 0 and fresh eviction/degradation counters 0/false. Old backend replayed the dirty key. Existing N8-1 and T8-H2 controls independently exercise retry and bookkeeping with mocks; no browser quota exhaustion asserted.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "ae9aaaf99de7283818ec224ac35f6c13135732ff",
+        "sourceBlob": "2d08ec13bd562d21ba03542bdf2ec900b9e6b125",
+        "previousPrBlob": "31eb5d18fb4b55fb1f03e9a7e175033ab0317504",
+        "mainBlob": "1dd28afa3d009a3758309444563c67ba8407135e",
+        "testedBlob": "31eb5d18fb4b55fb1f03e9a7e175033ab0317504",
+        "replay": "tests/cache/issue-9993-cache-roundtrip.mjs",
+        "replayBlob": "1119f4a51a06a4636f008c0dfccf83cb18ef046b"
+      }
     },
     {
       "batch": 4,
@@ -3614,10 +3692,21 @@
       "blob": "d28dace9eb04997c6905ea20049b69b2e1e8cb1e",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round39",
       "round3Id": "n23",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "True module Worker + client: IDB A holds one queued job, open B resets progress and memory accounting, close/reopen A yields its byte 42. Local host close detaches store, clears pending and zeroes budget. Old/main leak the job on switch; audit switched correctly but retained a job at close; PR cleans both.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "0c1d6786d6a8f61a9b1bc210cadb790c27f6b118",
+        "sourceBlob": "8907225059fa2cd352b6273c12d1bcd64553f2f3",
+        "previousPrBlob": "d28dace9eb04997c6905ea20049b69b2e1e8cb1e",
+        "mainBlob": "a0954f70cba2e4c4a83542640f5fad67be5d9788",
+        "testedBlob": "d28dace9eb04997c6905ea20049b69b2e1e8cb1e",
+        "replay": "tests/cache/issue-9993-cache-roundtrip.mjs",
+        "replayBlob": "1119f4a51a06a4636f008c0dfccf83cb18ef046b"
+      }
     },
     {
       "batch": 5,
@@ -4511,7 +4600,18 @@
       "blob": "8d260847f93e45a4ffe4619848b357af272b8560",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round39",
+      "note": "Quoted parentheses, escaped quotes and comment-like text in names survive bilingual captions. Block and trailing comments vanish; a separator is retained so return/**/caption; does not become a fused name. Existing labels preserved; old 0/4, source 3/4 (separator lost), frozen main and current 4/4 each.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "6869795609de36ac1614a79bef0b6c442e373583",
+        "sourceBlob": "d706bd989bde46c8cd2478df08c9b6476a70bacc",
+        "previousPrBlob": "8d260847f93e45a4ffe4619848b357af272b8560",
+        "mainBlob": "0b968dc5ff0cfa98db00d308677bc372be92dca1",
+        "testedBlob": "8d260847f93e45a4ffe4619848b357af272b8560",
+        "replay": "docs/audit/repro-pr-9993-caption-format.mjs",
+        "replayBlob": "28f222b01926f439375b325466c5f414aa0487e7"
+      }
     },
     {
       "batch": 7,
@@ -8255,10 +8355,21 @@
       "blob": "6595ad26291775a0834e62ff1383b43cdf8eb1f1",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round39",
       "round3Id": "n26",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Only recorded verdicts enter the localized report. CR/LF/CRLF collapse once in names, note rows, dates and before/after display columns; parentheses and ! treated as text in Markdown captions; JA/EN file contents match requested renderer. Old, frozen main and original ledger blob 1/4 each vs source/current 4/4 each.",
+      "round39Evidence": {
+        "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+        "priorBlob": "d3eabf82010dcf7429fb6c475c8c0fd18bb195c4",
+        "sourceBlob": "eca377f48bb6427d81fc8db5315818cd105c1eb2",
+        "previousPrBlob": "b03c397acbbdea83da54828e45e42004355bd151",
+        "mainBlob": "1fb35b5934f78258b27ffb8fc815bb04a69b3907",
+        "testedBlob": "b03c397acbbdea83da54828e45e42004355bd151",
+        "replay": "docs/audit/repro-pr-9993-caption-format.mjs",
+        "replayBlob": "28f222b01926f439375b325466c5f414aa0487e7"
+      }
     },
     {
       "batch": 8,
@@ -10273,5 +10384,76 @@
       "tests/virtual-tree.test.mjs": "0dbed363cc189a0dcd1f8d843f98ec0f896f7e6c",
       "tests/phase11/cil/issue-8704-cil-metadata-budget.test.mjs": "fb6531f2017ef587f23ab7b7e448ce3a095dda05"
     }
+  },
+  "historicalBatchSummaryRound31": {
+    "4": {
+      "total": 139,
+      "selected": 48,
+      "static": 25,
+      "fixed": 0,
+      "retained": 19,
+      "provisional": 0,
+      "reviewedOpen": 19,
+      "notSelectedOpen": 76
+    },
+    "5": {
+      "total": 64,
+      "selected": 35,
+      "static": 15,
+      "fixed": 0,
+      "retained": 9,
+      "provisional": 0,
+      "reviewedOpen": 15,
+      "notSelectedOpen": 25
+    },
+    "6": {
+      "total": 42,
+      "selected": 9,
+      "static": 4,
+      "fixed": 0,
+      "retained": 4,
+      "provisional": 0,
+      "reviewedOpen": 4,
+      "notSelectedOpen": 30
+    },
+    "7": {
+      "total": 86,
+      "selected": 33,
+      "static": 7,
+      "fixed": 3,
+      "retained": 7,
+      "provisional": 0,
+      "reviewedOpen": 20,
+      "notSelectedOpen": 49
+    },
+    "8": {
+      "total": 174,
+      "selected": 62,
+      "static": 22,
+      "fixed": 3,
+      "retained": 17,
+      "provisional": 1,
+      "reviewedOpen": 33,
+      "notSelectedOpen": 98
+    },
+    "9": {
+      "total": 63,
+      "selected": 25,
+      "static": 6,
+      "fixed": 0,
+      "retained": 9,
+      "provisional": 0,
+      "reviewedOpen": 13,
+      "notSelectedOpen": 35
+    }
+  },
+  "round39": {
+    "head": "be3883c4757e03e8bce78d34bbd29bd6df7d06c3",
+    "previousLedger": "563203f36adf3a1330d7de6946f63626d23d7b58",
+    "resolvedUnresolved": 10,
+    "resolvedProvisional": 0,
+    "remaining": 300,
+    "provisional": 0,
+    "execution": "Caption replay 8/8 and registered related tests 29/29. App 15/15 targeted (prior PR 7/15), 114/114 related local tests. A separately tracked UX suite case predates this patch and is not counted as passing. Refreshed live batch arithmetic while preserving round31 data. Cache: actual headless Chromium six groups passed; IndexedDB supersession, WAL reloading, exact clean/dirty eviction and real Worker roundtrip. Registration gate 5024/5024. Manual pause semantics tested separately and left open. No formal CI claim."
   }
 }

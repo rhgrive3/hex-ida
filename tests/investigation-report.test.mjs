@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { collectReport, reportHtml, reportMarkdown } from '../js/ui/investigation-report.js';
+// Keep the two caption-formatting audit rows exercised by the registered suite.
+import '../docs/audit/repro-pr-9993-caption-format.mjs';
 
 function fakeApp() {
   const names = new Map([['4096', '<img src=x onerror=alert(1)>coin']]);

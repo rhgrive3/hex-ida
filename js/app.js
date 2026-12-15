@@ -44,7 +44,7 @@ import { isNotesIdbAvailable, NotesIdbBackend } from './platform/notes-idb.js';
 import { formatProjectError } from './project/errors.js';
 import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter.js';
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
-import { appProducerAbortError, waitForAppProducer } from './analysis/producer-wait.js';
+import { appProducerAbortError, waitForAppDependency, waitForAppProducer } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
 import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState } from './cache/analysis-resume.js';
 import {
@@ -99,6 +99,12 @@ const showAccuracyNotes = lazyPanel('showAccuracyNotes');
 
 const $ = (id) => document.getElementById(id);
 const FUNCTION_DISCOVERY_GLOBAL_CAP = 400_000;
+
+// #9993 B195: reject unknown menu values before saving; stale stored values
+// must retain the default theme, font size and note style (audit-9993-app-state).
+const APP_THEMES = ['system', 'light', 'dark'];
+const APP_TEXT_SIZES = ['s', 'm', 'l', 'xl'];
+const APP_NOTE_STYLES = ['ja', 'pseudo', 'both'];
 
 // Recognition coverage budgets are analysis authority (#5447): only a
 // primitive finite number may set them. Structured/junk values fall back to
@@ -237,6 +243,9 @@ export class App {
   constructor() {
     this.store = new Store();
     this.prefs = loadPrefs();
+    if (!APP_THEMES.includes(this.prefs.theme)) delete this.prefs.theme;
+    if (!APP_TEXT_SIZES.includes(this.prefs.textSize)) delete this.prefs.textSize;
+    if (!APP_NOTE_STYLES.includes(this.prefs.noteStyle)) delete this.prefs.noteStyle;
     this.detailRefresh = null;
     this.capstoneVersion = '5';
     this.preferredMode = 'asm';
@@ -740,6 +749,8 @@ export class App {
     this._sampleGuideTimer = null;
     clearTimeout(this._v6AutoDeferTimer);
     this._v6AutoDeferTimer = null;
+    clearTimeout(this._detailTimer);
+    this._detailTimer = 0;
     this._unsubAutoAnalysisStatus?.();
     this._unsubAutoAnalysisStatus = null;
     this._resetDeltaReadiness();
@@ -1181,27 +1192,31 @@ export class App {
   saveSettings() { savePrefs(this.prefs); }
 
   setTheme(theme) {
+    if (!APP_THEMES.includes(theme)) return;
     this.applyTheme(theme);
     this.prefs.theme = theme;
     this.saveSettings();
   }
 
   applyTheme(theme) {
+    if (!APP_THEMES.includes(theme)) theme = 'system';
     this.store.set({ theme });
     if (theme === 'system') uiRoot()?.removeAttribute('data-theme');
     else uiRoot()?.setAttribute('data-theme', theme);
   }
 
   setTextSize(size) {
+    if (!APP_TEXT_SIZES.includes(size)) return;
     this.applyTextSize(size);
     this.prefs.textSize = size;
     this.saveSettings();
   }
 
   applyTextSize(size) {
+    if (!APP_TEXT_SIZES.includes(size)) size = 'm';
     const root = uiRoot();
     if (root) {
-      for (const s of ['s', 'm', 'l', 'xl']) root.classList.toggle('size-' + s, s === size);
+      for (const s of APP_TEXT_SIZES) root.classList.toggle('size-' + s, s === size);
     }
     if (this.viewer) this.viewer.measure();
   }
@@ -1221,6 +1236,7 @@ export class App {
   }
 
   setNoteStyle(style) {
+    if (!APP_NOTE_STYLES.includes(style)) return;
     this.prefs.noteStyle = style;
     this.viewer.setNotes(this.prefs.explain, style);
     this.saveSettings();
@@ -1377,7 +1393,6 @@ export class App {
    * exact seedの正確さと一覧の網羅性は分離し、全region走査済みの時だけcompleteにする。
    */
   async ensureFunctions(region, onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L1378'); /* best effort */ } }
     // A non-function progress observer must never reach the backend callback:
     // truthy junk (true, {}, []) would be invoked by the backend at the first
     // progress tick and abort discovery with a raw TypeError. Normalize the
@@ -1388,7 +1403,14 @@ export class App {
     const signal = (onProgress && typeof onProgress === 'object' && onProgress.signal) ? onProgress.signal : null;
     if (signal?.aborted) throw appProducerAbortError(signal);
     const epoch=this.backend.gen;
-    if(this.symbolsReady){try{await this.symbolsReady;}catch{ recordFallback('app:catch_L1389');/* names are optional */}}
+    if (this.analysisResumeReady) {
+      await waitForAppDependency(Promise.resolve(this.analysisResumeReady).catch(() => recordFallback('app:catch_L1378')), signal);
+      if (signal?.aborted) throw appProducerAbortError(signal);
+      if (epoch !== this.backend.gen) return null;
+    }
+    if (this.symbolsReady) {
+      await waitForAppDependency(Promise.resolve(this.symbolsReady).catch(() => recordFallback('app:catch_L1389')), signal);
+    }
     if(signal?.aborted) throw appProducerAbortError(signal);
     if(epoch!==this.backend.gen)return null;
     if(this.symbols===EMPTY_INDEX){this.symbols = new SymbolIndex({ regions: this.store.get('regions') || [] });this.viewer.setSymbols(this.symbols);this.syncSymbolsStore();}
@@ -1398,7 +1420,7 @@ export class App {
       if(this._functionsBusyControl && !this._functionsBusyControl.controller.signal.aborted){
         return waitForAppProducer(this._functionsBusyControl, signal);
       }
-      return this.functionsBusy;
+      return waitForAppDependency(this.functionsBusy, signal);
     }
     const targets=this.programRegions();
     const totalExecBytes = targets.reduce((n, r) => n + BigInt(r.size || 0n), 0n);
@@ -1485,7 +1507,6 @@ export class App {
 
   /** Build one global ProgramIndex from every executable region. */
   async ensureProgram(onProgress) {
-    if (this.analysisResumeReady) { try { await this.analysisResumeReady; } catch { recordFallback('app:catch_L1485'); /* best effort */ } }
     const options = (onProgress && typeof onProgress === 'object') ? onProgress : {};
     const progressFn = typeof onProgress === 'function' ? onProgress : (typeof options.onProgress === 'function' ? options.onProgress : null);
     const signal = options.signal || null;
@@ -1496,18 +1517,23 @@ export class App {
       return err;
     };
     if (signal?.aborted) throw makeAbortError(signal);
+    const epoch=this.backend.gen;
+    if (this.analysisResumeReady) {
+      await waitForAppDependency(Promise.resolve(this.analysisResumeReady).catch(() => recordFallback('app:catch_L1485')), signal);
+      if (signal?.aborted) throw makeAbortError(signal);
+      if (epoch !== this.backend.gen) return null;
+    }
     const regions=this.programRegions();
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
     if(this.program&&this.programKey===key&&this.program.gen===this.symbols.gen)return this.program;
     if(this.programScan&&this.programKey===key){this.program=new ProgramIndex(this.programScan,this.symbols,primary);return this.program;}
-    const epoch=this.backend.gen;
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (this._programBusyControl && !this._programBusyControl.controller.signal.aborted) {
         return waitForAppProducer(this._programBusyControl, signal);
       }
-      return this.programBusy;
+      return waitForAppDependency(this.programBusy, signal);
     }
     const controller = new AbortController();
     const control = { controller, waiters: 0, settled: false, promise: null };
@@ -1605,6 +1631,8 @@ export class App {
           if(checked>0 && unnamed*2>=checked){
             try{
               const { runLocalHexSigScan } = await import('./analysis/signature/hexsig-wasm-runner.js');
+              // A file switch during module loading must not start work for the new file.
+              if (controller.signal.aborted || epoch !== this.backend.gen) return null;
               await runLocalHexSigScan(this);
               if (!controller.signal.aborted && epoch === this.backend.gen) {
                 this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
