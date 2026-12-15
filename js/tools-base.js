@@ -999,6 +999,18 @@ export async function showStructRecover(app, addr) {
   sheet.body.append(actions);
 }
 
+// Match structToC for display only. A missing offset follows the high-water
+// mark; negative offsets are comments and never advance that cursor.
+function visitSavedMembers(members, visit) {
+  let cursor = 0;
+  for (const m of members) {
+    const offset = Number.isFinite(m.offset) ? m.offset : cursor;
+    if (offset >= 0) cursor = Math.max(cursor, offset + (m.size || 8));
+    visit?.(m, offset);
+  }
+  return cursor;
+}
+
 export function showStructs(app) {
   const sheet = new Sheet('構造体');
   sheet.body.append(el('div', 'hint',
@@ -1010,8 +1022,9 @@ export function showStructs(app) {
     const l = list();
     if (!store.list().length) l.append(tapRow('まだ 1 つもありません', { disabled: true }));
     for (const s of store.list()) {
+      const members = store.membersOf(s);
       l.append(tapRow(s.name, {
-        sub: store.membersOf(s).length + ' 項目  ·  ' + (s.size ?? store.memberSpan(s)) + ' バイト',
+        sub: members.length + ' 項目  ·  ' + (s.size ?? visitSavedMembers(members)) + ' バイト',
         onTap: () => showStructDetail(app, s, render),
       }));
     }
@@ -1034,9 +1047,13 @@ function showStructDetail(app, s, onChange) {
     sheet.body.replaceChildren();
     sheet.body.append(codeBlock(structToC(s)));
     const l = list();
-    for (const m of store.membersOf(s)) {
-      l.append(tapRow('+0x' + m.offset.toString(16).toUpperCase() + '  ' + m.type + ' ' + m.name, {
-        sub: (m.size || 8) + ' バイト',
+    visitSavedMembers(store.membersOf(s), (m, offset) => {
+      const label = (offset < 0 ? '-0x' : '+0x') + Math.abs(offset).toString(16).toUpperCase();
+      // A preview position is not an identity for edits or mirrored fields.
+      const inferred = !Number.isFinite(m.offset);
+      l.append(tapRow(label + '  ' + m.type + ' ' + m.name, {
+        sub: (m.size || 8) + ' バイト' + (inferred ? '  ·  ' + pick('推定位置（表示のみ）', 'Inferred offset (read-only)') : ''),
+        disabled: inferred,
         onTap: () => {
           const nameIn = input('項目の名前', m.name);
           const d = el('div');
@@ -1060,7 +1077,7 @@ function showStructDetail(app, s, onChange) {
           sh.body.append(d);
         },
       }));
-    }
+    });
     sheet.body.append(l);
     const chips = el('div', 'chips');
     chips.append(button('C としてコピー', 'chip', () => {

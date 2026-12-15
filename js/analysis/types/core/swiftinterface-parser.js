@@ -369,6 +369,9 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
 
   const types = []; // { kind, name, moduleName, conformances, fields, methods }
   const typesByPath = new Map();
+  const nominalRoots = [];
+  const extensionMembers = new Map();
+  const literalExtensions = new Set();
   const functions = []; // top-level + member funcs
   const typealiases = [];
 
@@ -378,7 +381,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
   }
 
   // Recursive block scanner: scans top-level or inside a type body (depth-capped for HEX-750)
-  function scanBlock(blockText, enclosingType = null, depth = 0) {
+  function scanBlock(blockText, enclosingType = null, depth = 0, declarations = null) {
     if (depth >= maxDepth) return;
     let i = 0;
     const len = blockText.length;
@@ -480,14 +483,26 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
       // Type declaration: public/open struct | class | actor | enum | protocol | extension
       const typeM = /^(?:(?:public|open|internal|private|final|indirect|nonisolated)\s+)*(struct|class|actor|enum|protocol|extension)\s+([A-Za-z0-9_.]+)(?:<[^>]*>)?(?:\s*:\s*([^{]+))?/.exec(header);
       if (typeM) {
-        const [, kind, name, inheritRaw] = typeM;
+        const [, kind, spelling, inheritRaw] = typeM;
+        const qualified = kind === 'extension' && moduleName && spelling.startsWith(moduleName + '.');
+        let members = null;
+        if (declarations) {
+          if (kind === 'extension') {
+            members = extensionMembers.get(spelling) || [];
+            extensionMembers.set(spelling, members);
+          } else if (!spelling.includes('.')) {
+            members = hasBody ? [] : null;
+            declarations.push([spelling, members]);
+          }
+        }
+        const name = qualified && literalExtensions.has(spelling) ? moduleName + '.' + spelling : spelling;
         const conformances = inheritRaw
           ? inheritRaw.split(',').map((s) => s.trim()).filter(Boolean)
           : [];
         const parent = enclosingType?.declarationPath || enclosingType?.name;
         // An extension can precede or follow the original declaration.
         // A module prefix here refers to that declaration, not a new parent.
-        const local = kind === 'extension' && moduleName && name.startsWith(moduleName + '.')
+        const local = qualified
           ? name.slice(moduleName.length + 1) : name;
         const path = parent ? parent + '.' + local : local;
         let typeObj = typesByPath.get(path);
@@ -510,7 +525,7 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
         }
         if (parent || path !== name) typeObj.declarationPath = path;
         if (hasBody) {
-          scanBlock(bodyText, typeObj, depth + 1);
+          scanBlock(bodyText, typeObj, depth + 1, members);
         }
         continue;
       }
@@ -597,7 +612,42 @@ export function parseSwiftInterface(source, { moduleName: overrideModule = '', m
     }
   }
 
-  scanBlock(noComments, null);
+  scanBlock(noComments, null, 0, moduleName ? nominalRoots : null);
+
+  // #9993: extension Demo.Choice normally extends the module's Choice.
+  // Traverse real declarations breadth-first: a shorter module path, if
+  // present, is always known before its same-named local alternative.
+  // Extension children are reachable only through a declared owner.
+  // Regression: audit-9993-swiftinterface (fallback extensions).
+  if (extensionMembers.size && nominalRoots.some(([name]) => name === moduleName)) {
+    const prefix = moduleName + '.';
+    const known = new Set();
+    const queue = [['', nominalRoots]];
+    for (const [parent, declarations] of queue) {
+      for (const [name, children] of declarations) {
+        const path = parent + name;
+        if (children?.length) queue.push([path + '.', children]);
+        if (known.has(path)) continue;
+        known.add(path);
+        const absolute = extensionMembers.get(prefix + path);
+        if (absolute?.length) queue.push([path + '.', absolute]);
+        const local = extensionMembers.get(path);
+        if (!local) continue;
+        if (path.startsWith(prefix)) {
+          if (known.has(path.slice(prefix.length))) continue;
+          literalExtensions.add(path);
+        }
+        if (local.length) queue.push([path + '.', local]);
+      }
+    }
+  }
+  // Replay only the exceptional case, once, with canonical owners so
+  // declaration order, nested types, aliases and method keys stay aligned.
+  if (literalExtensions.size) {
+    typesByPath.clear();
+    types.length = functions.length = typealiases.length = 0;
+    scanBlock(noComments, null);
+  }
 
   // Keep the original public names and keys unless a short name collides.
   // The exact declaration path is retained even for a unique nested type.

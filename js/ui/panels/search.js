@@ -378,6 +378,10 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
   let completeness = 'complete';
   let done = listRegions.length === 0;
   let unsupportedRegions = 0;
+  // #9993: after 1000 rows in A, B's first hit is 1001, not 1.
+  // Track completed regions, not page lengths: a region can span pages.
+  // See audit-9993-search-continuation.test.mjs (region progress).
+  let accepted = 0, regionBase = 0;
   // A display page can span lists. Preserve any already-consumed prefix if
   // a later list is interrupted, and carry overflow into the next page.
   let pendingRows = [];
@@ -392,21 +396,26 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
       while (idx < listRegions.length && value.length < SEARCH_PAGE_LIMIT) {
         const reg = listRegions[idx];
         if (!currentPager) {
+          regionBase = accepted;
           currentPager = createSearchPager(queries, snapshot, { ...baseQuery, regionId: reg.id });
         }
         const regLabel = reg.section || reg.name || '';
+        const startIndex = idx, startCount = accepted;
         const res = await currentPager.next({
           ...options,
           onProgress: options.onProgress
             ? (p) => {
+                if (idx !== startIndex || accepted !== startCount) return;
                 const frac = p?.all ? Math.min(1, (p.done || 0) / p.all) : 0;
-                options.onProgress({ done: idx + frac, all: listRegions.length, hits: (p?.hits || 0) + value.length });
+                const hits = Number.isSafeInteger(p?.hits) ? p.hits : 0;
+                options.onProgress({ done: idx + frac, all: listRegions.length, hits: Math.max(accepted, regionBase + hits) });
               }
             : undefined,
         }).catch(error => {
           pendingRows = value.concat(pendingRows);
           throw error;
         });
+        accepted += res.value.length;
         if (currentPager.completeness === 'unsupported') {
           // An unsupported list is terminal; count it only once, even on resume.
           unsupportedRegions++;
@@ -487,7 +496,10 @@ export function showSearch(app) {
     },
   });
   let kind = app.store?.get?.('searchKind') || 'unified';
-  let searchScope = app.store?.get?.('searchScope') || 'current';
+  // #9993: with no current region, the existing search falls back to all
+  // regions. Show that selection instead of an empty region caption.
+  const validScope = value => !region || value === 'all' ? 'all' : 'current';
+  let searchScope = validScope(app.store?.get?.('searchScope'));
   const chips = el('div', 'chips');
   const defs = [
     ['unified', pick('すべて', 'All')],
@@ -517,10 +529,10 @@ export function showSearch(app) {
   const scopeRow = el('div', 'chips');
   scopeRow.dataset.role = 'search-scope';
   const scopeChips = new Map();
-  const scopeDefs = [
-    ['current', pick('現在セクション', 'Current section')],
-    ['all', pick('全コード・全データ領域', 'All code & data')],
-  ];
+  const currentLabel = pick('現在セクション', 'Current section');
+  const allLabel = pick('全コード・全データ領域', 'All code & data');
+  const scopeDefs = [['current', currentLabel], ['all', allLabel]];
+  const regionLabel = r => r?.name || r?.section || currentLabel;
   // Rows, continuations and late callbacks belong to one scope and kind.
   function retireResults(reason) {
     runs.cancel(reason);
@@ -530,20 +542,21 @@ export function showSearch(app) {
     goBtn.textContent = t('btn.find');
   }
   const setScope = (nextScope) => {
-    const safe = scopeChips.has(nextScope) ? nextScope : 'current';
+    const safe = validScope(nextScope);
     if (searchScope === safe) return;
     retireResults('search-scope-changed');
     searchScope = safe;
     app.store?.set?.({ searchScope: safe });
     for (const [k, chip] of scopeChips) chip.setAttribute('aria-pressed', String(k === safe));
     if (kind !== 'unified' && kind !== 'addr') {
-      const scopeLabel = safe === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
+      const scopeLabel = safe === 'all' ? allLabel : regionLabel(region);
       status.textContent = t('search.help.' + kind, { region: scopeLabel });
     }
   };
   for (const [key, label] of scopeDefs) {
     const chip = button(label, 'chip', () => setScope(key));
     chip.dataset.scope = key;
+    if (key === 'current' && !region) chip.disabled = true;
     chip.setAttribute('aria-pressed', String(key === searchScope));
     scopeChips.set(key, chip);
     scopeRow.append(chip);
@@ -568,7 +581,7 @@ export function showSearch(app) {
       input.placeholder = pick('例: HP, 攻撃, Player, _hp', 'e.g. HP, attack, Player, _hp');
       status.textContent = pick('関数・文字列・クラス・フィールドを関連度順で検索します。', 'Search functions, strings, classes, and fields ranked by relevance.');
     } else {
-      const scopeLabel = searchScope === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
+      const scopeLabel = searchScope === 'all' ? allLabel : regionLabel(region);
       input.placeholder = t('search.ph.' + safeKind); status.textContent = t('search.help.' + safeKind, { region: scopeLabel });
     }
   }
@@ -650,15 +663,15 @@ export function showSearch(app) {
     if (!progress?.all || !isCurrentBinary()) return;
     runs.runIfActive(controller, () => {
       fill.style.width=Math.min(100,Math.round(progress.done/progress.all*100))+'%';
-      status.textContent=t('search.searchingN',{n:progress.hits??0});
+      const hits = Number.isSafeInteger(progress.hits) ? progress.hits : 0;
+      status.textContent=t('search.searchingN',{n:Math.max(currentMatchCount, hits)});
     });
   };
-  const updateStatus = (items, pager) => {
+  const updateStatus = (items, pager, scopeLabel) => {
     if (!items.length && pager.completeness === 'unsupported') {
       status.textContent = pick('この領域または形式では検索に対応していません', 'Search is not supported for this region or format');
       return;
     }
-    const scopeLabel = searchScope === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
     if (pager.hasUnsupportedRegions) {
       const matches = items.length ? t('search.count', {n:items.length}) : pick('検索できた範囲では一致なし', 'No matches in the regions searched');
       status.textContent = matches + pick('（一部の領域は検索非対応）', '. Some regions do not support search.');
@@ -675,7 +688,7 @@ export function showSearch(app) {
     const { goalAction, items } = searchResult;
     if (goalAction) results.append(createGoalBridgeRow(goalAction));
     if (!items.length && !goalAction) {
-      status.textContent = t('search.none', { region: region?.name || pick('バイナリ全体', 'binary') });
+      status.textContent = pick('見つかりませんでした。', 'No matches found.');
       return;
     }
     status.textContent = items.length
@@ -717,6 +730,7 @@ export function showSearch(app) {
     const allRegions = (app.store?.get?.('regions') || []).filter((r) => r && r.size > 0n && !r.zerofill && (kind !== 'asm' || r.exec));
     const targetRegions = searchScope === 'all' && allRegions.length ? allRegions : (region ? [region] : allRegions);
     if (!targetRegions.length) return;
+    const scopeLabel = targetRegions === allRegions ? allLabel : regionLabel(targetRegions[0]);
     const query={regionId:targetRegions[0].id,kind,from:0};
     if(kind==='hex'||kind==='num') {
       const patternText=kind==='num'?numberPattern(text):text; const pattern=patternText?parseHexPattern(patternText):null;
@@ -741,8 +755,8 @@ export function showSearch(app) {
           : rawItems;
         currentMatchCount = items.length;
         fill.style.width='100%';
-        updateStatus(items,pager);
-        render(items,pager,text);
+        updateStatus(items,pager,scopeLabel);
+        render(items,pager,text,scopeLabel);
       });
     } catch(error) {
       if (!isCurrentBinary() || !sheet.root.isConnected) return;
@@ -757,7 +771,7 @@ export function showSearch(app) {
     goBtn.textContent=t('btn.find');status.textContent=t('search.stopped',{n:currentMatchCount});
   }
   const PAGE=150;
-  function render(initialItems,pager,queryText=''){
+  function render(initialItems,pager,queryText,scopeLabel){
     const items=[...initialItems];
     results.replaceChildren(); let shown=0; let loading=false;
     const goalMatch = (kind === 'text' || kind === 'asm') ? matchGoalForQuery(queryText) : null;
@@ -803,7 +817,7 @@ export function showSearch(app) {
           const response=await pager.next({ signal:controller.signal, onProgress:progressFor(controller) });
           if(!isCurrentBinary() || !sheet.root.isConnected) return;
           if(!runs.runIfActive(controller, () => {
-            items.push(...response.value); currentMatchCount = items.length; fill.style.width='100%'; updateStatus(items,pager);
+            items.push(...response.value); currentMatchCount = items.length; fill.style.width='100%'; updateStatus(items,pager,scopeLabel);
           })){
             if(controller.signal.aborted&&controller.signal.reason==='search-stopped'&&sheet.root.isConnected&&more.isConnected)addMore();
             return;

@@ -358,3 +358,84 @@ test('#9993: a type sharing its module name keeps its own child when no module-l
   const placeholder = lower('public extension Demo { public enum Choice { } }\n' + use);
   assert.deepEqual(tags(placeholder.functions[0]), [unknown, choice(0x1001), unknown]);
 });
+
+test('#9993: an extension on a type sharing the module name uses a real local owner in either order', () => {
+  const lower = body => swiftInterfaceToSdkIrUnit(parseSwiftInterface('// swift-module-flags: -module-name Demo\n' + body));
+  const owner = 'public struct Demo { public class Choice { } }';
+  const extension = `extension Demo.Choice {
+    public init()
+    @objc public func echo(_ x: Choice, y: Demo.Choice) -> Demo.Demo.Choice
+  }`;
+  const tail = 'public class C { }\npublic func last(_ x: C) -> C';
+  for (const first of [false, true]) {
+    const source = (first ? [extension, owner, tail] : [owner, extension, tail]).join('\n');
+    const unit = lower(source);
+    assert.deepEqual(unit, lower(source.replace('extension Demo.Choice', 'extension Demo.Demo.Choice')));
+    assert.equal(unit.types.length, 3);
+    const child = makeHexTypeId({ baseTilId: first ? 0x1000 : 0x1001, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+    const next = makeHexTypeId({ baseTilId: 0x1002, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+    const [init, echo, last] = unit.functions;
+    assert.equal(init.retHexType, child);
+    assert.deepEqual([...echo.paramHexTypes, echo.retHexType], [child, child, child]);
+    assert.deepEqual([...last.paramHexTypes, last.retHexType], [next, next]);
+
+    // A genuine module-level declaration still wins, including when it comes last.
+    const actual = lower(source + '\npublic struct Choice { }');
+    const root = actual.types.find(t => t.name === 'Demo.Choice');
+    const nested = actual.types.find(t => t.name === 'Demo.Demo.Choice');
+    const rootTag = makeHexTypeId({ baseTilId: root.tid, kindTag: HEX_KIND.STRUCT });
+    const nestedTag = makeHexTypeId({ baseTilId: nested.tid, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+    assert.equal(actual.functions[0].retHexType, rootTag);
+    assert.deepEqual(actual.functions[1].paramHexTypes, [rootTag, rootTag]);
+    assert.equal(actual.functions[1].retHexType, nestedTag);
+  }
+});
+
+test('#9993: fallback extensions move their declared descendants together, not their siblings', () => {
+  const lower = body => swiftInterfaceToSdkIrUnit(parseSwiftInterface(body, { moduleName: 'Demo' }));
+  const root = 'public struct Demo { public class Choice { } }';
+  const branch = 'extension Demo.Choice { public struct Seed { } }';
+  const leaf = 'extension Demo.Choice.Seed { public func use(_ x: Seed, y: Demo.Demo.Choice.Seed) -> Seed }';
+  const tail = 'public class C { }\npublic func last(_ x: C) -> C';
+  for (const order of [[root, branch, leaf], [root, leaf, branch], [branch, root, leaf],
+    [branch, leaf, root], [leaf, root, branch], [leaf, branch, root]]) {
+    const source = [...order, tail].join('\n');
+    const unit = lower(source);
+    assert.deepEqual(unit, lower(source.replaceAll('extension Demo.Choice', 'extension Demo.Demo.Choice')));
+    const [use, last] = unit.functions;
+    const seed = unit.types.find(t => t.name === 'Demo.Seed');
+    const value = makeHexTypeId({ baseTilId: seed.tid, kindTag: HEX_KIND.STRUCT });
+    assert.deepEqual([...use.paramHexTypes, use.retHexType], [value, value, value]);
+    assert.deepEqual(unit.types.map(t => t.tid), [0x1000, 0x1001, 0x1002, 0x1003]);
+    assert.equal(last.retHexType, makeHexTypeId({ baseTilId: 0x1003, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ }));
+  }
+  const unknown = makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
+  const missing = lower(`public struct Demo { }
+extension Demo.Demo.Missing { public struct Seed { } }
+extension Demo.Missing.Seed { public func missing() -> Seed }
+`);
+  assert.equal(missing.functions[0].retHexType, unknown);
+  const sibling = lower([root, branch, 'extension Other.Choice.Seed { public func external() -> Seed }'].join('\n'));
+  assert.equal(sibling.functions[0].retHexType, unknown);
+});
+
+test('#9993: short and fully qualified extension paths can alternate without extra nominal rows', () => {
+  const lower = body => swiftInterfaceToSdkIrUnit(parseSwiftInterface(body, { moduleName: 'Demo' }));
+  const owner = 'public struct Demo { public class Choice { } }';
+  const pieces = [
+    'extension Demo.Choice { public struct Seed { } }',
+    'extension Demo.Choice.Seed { public enum State { } }',
+    'extension Demo.Choice.Seed.State { public func state(_ s: State, seed: Seed) -> Choice }',
+  ];
+  const tail = 'public class C { }\npublic func last(_ x: C) -> C';
+  const full = line => line.replace('extension Demo.', 'extension Demo.Demo.');
+  const order = (parts, first) => (first ? [owner, ...parts, tail] : [...parts].reverse().concat(owner, tail)).join('\n');
+  for (const first of [true, false]) {
+    const canonical = lower(order(pieces.map(full), first));
+    assert.equal(canonical.types.length, 5);
+    for (let mask = 0; mask < 8; mask++) {
+      const mixed = pieces.map((line, i) => (mask & (1 << i)) ? full(line) : line);
+      assert.deepEqual(lower(order(mixed, first)), canonical, 'qualification mask ' + mask);
+    }
+  }
+});

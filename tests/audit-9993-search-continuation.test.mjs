@@ -225,14 +225,15 @@ test('#9993 387: signed label captions keep their sign before the prefix', () =>
     ['-0x2a', '-0x11', '+0x0', '+0x11', '']);
 });
 
-function openOrchardList(ctx, multi = false, snapshot = async () => ({})) {
+function openOrchardList(ctx, multi = false, snapshot = async () => ({}), initial = {}) {
   closeAllSheets();
   const {body} = installFakeDom();
   const region = {id:'orchard', name:'Orchard', size:64n};
   const regions = multi ? [region, {id:'herbs', name:'Herbs', size:64n}] : [region];
-  const state = {currentRegion:region, regions, searchScope:multi ? 'all' : 'current', searchKind:'text', searchQuery:'orchard'};
+  const state = {currentRegion:region, regions, searchScope:multi ? 'all' : 'current', searchKind:'text', searchQuery:'orchard', ...initial};
   const calls = [];
   showSearch({
+    fields:[],
     store:{get:k => state[k], set:p => Object.assign(state, p)},
     analysisQueries:{
       snapshot,
@@ -566,5 +567,77 @@ for (const locale of ['ja_JP', 'en-US']) {
     assert.deepEqual(calls.map(c => c.offset), [0,0,1000,1000]);
     assert.ok(hint('search.count', 1001));
     assert.deepEqual(entries().map(e => e.querySelector('.sub')?.textContent), names);
+  });
+}
+
+test('#9993: region progress counts previous lists once across Stop, retry and partial completion', async ctx => {
+  const {body, calls, go, more, hint, status, flush} = openOrchardList(ctx, true);
+  go.click(); await flush();
+  calls[0].respond(Array.from({length:1000}, (_, n) => 'orchard apple ' + n), 1000);
+  await flush();
+  for (let shown = 150; shown < 1000; shown += 150) body.querySelector('.list').children.at(-1).click();
+  more().click(); await flush();
+  const progress = (i, hits) => calls[i].onProgress({done:1, all:2, hits});
+  progress(1, 1); assert.ok(hint('search.searchingN', 1000));
+  progress(1, 1001); assert.ok(hint('search.searchingN', 1001));
+  calls[1].respond(['orchard pear']); await flush();
+  progress(2, 1); assert.ok(hint('search.searchingN', 1002));
+  progress(1, 3000); assert.ok(hint('search.searchingN', 1002));
+  go.click(); calls[2].respond(['orchard stale']); await flush();
+  assert.ok(hint('search.stopped', 1000));
+  more().click(); await flush();
+  progress(3, 1); assert.ok(hint('search.searchingN', 1002));
+  calls[3].respond(['orchard basil'], null, 'partial'); await flush();
+  assert.deepEqual(calls.map(c => [c.regionId,c.offset]), [
+    ['orchard',0], ['orchard',1000], ['herbs',0], ['herbs',0],
+  ]);
+  assert.equal(status(), t('search.count', {n:1002}) + t('search.capped', {n:1002}));
+  assert.equal(body.querySelector('.list').children.length, 1002);
+  assert.equal(body.textContent.includes('orchard stale'), false);
+});
+
+test('#9993: single-list progress has a retained floor, not a second copy of the previous page', async ctx => {
+  const {calls, go, more, hint, flush} = openOrchardList(ctx);
+  go.click(); await flush();
+  calls[0].respond(['orchard pear','orchard cherry'], 2); await flush();
+  more().click(); await flush();
+  for (const [hits, n] of [[undefined,2],[0,2],[3,3]]) {
+    calls[1].onProgress({done:1, all:2, hits});
+    assert.ok(hint('search.searchingN', n));
+  }
+  calls[1].respond(['orchard plum']); await flush();
+  assert.ok(hint('search.count', 3));
+});
+
+for (const locale of ['ja_JP','en-US']) {
+  test(`#9993: scope captions identify actual targets, not missing or obsolete selections (${locale})`, async ctx => {
+    const previous = lang(); ctx.after(() => setLang(previous)); setLang(locale);
+    const open = initial => openOrchardList(ctx, true, undefined, initial);
+    const legacy = open({searchScope:'obsolete'});
+    assert.equal(legacy.scope('current').getAttribute('aria-pressed'), 'true');
+    legacy.go.click(); await legacy.flush();
+    legacy.calls[0].respond([]); await legacy.flush();
+    assert.deepEqual(legacy.calls.map(c => c.regionId), ['orchard']);
+    assert.equal(legacy.status(), t('search.none',{region:'Orchard'}));
+    const missing = open({currentRegion:null,searchScope:'current'});
+    const all = missing.scope('all');
+    assert.equal(all.getAttribute('aria-pressed'), 'true');
+    assert.equal(missing.scope('current').disabled, true);
+    assert.equal(missing.status(), t('search.help.text',{region:all.textContent}));
+    missing.go.click(); await missing.flush();
+    missing.calls[0].respond([]); await missing.flush();
+    missing.calls[1].respond([]); await missing.flush();
+    assert.deepEqual(missing.calls.map(c => c.regionId), ['orchard','herbs']);
+    assert.equal(missing.status(), t('search.none',{region:all.textContent}));
+    const currentRegion = {id:'orchard',section:'Garden',size:64n};
+    const fallback = open({currentRegion,regions:[]});
+    fallback.go.click(); await fallback.flush();
+    currentRegion.section = 'Later';
+    fallback.calls[0].respond([]); await fallback.flush();
+    assert.equal(fallback.status(), t('search.none',{region:'Garden'}));
+    const unified = open({searchKind:'unified'});
+    unified.go.click(); await unified.flush();
+    assert.equal(unified.status(), lang() === 'ja' ? '見つかりませんでした。' : 'No matches found.');
+    assert.equal(unified.calls.length, 0);
   });
 }
