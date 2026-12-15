@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import { HexDbIdbBackend } from '../js/cache/hexdb/hexdb-idb.js';
@@ -250,11 +251,40 @@ test('N8-3: HexDbOpfsBackend handles dot segments and avoids shard/binaryKey col
   await reopen.close();
 });
 
-test('N8-4: js/worker-legacy.js updates currentEpoch synchronously on open and chains non-open requests', () => {
+test('N8-4: js/worker-legacy.js updates currentEpoch synchronously on open and chains non-open requests', async () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, 'js/worker-legacy.js'), 'utf8');
-  assert.match(src, /const isOpen = msg\.t === 'open';\s*\n\s*if \(isOpen\) \{\s*\n\s*currentEpoch = msg\.epoch;/);
   assert.match(src, /const task = isOpen \? openChain\.then\(run, run\) : openChain\.then\(run\);/);
   assert.match(src, /if \(isOpen\) openChain = task\.then\(\(\) => undefined, \(\) => undefined\);/);
+
+  // Observe admission before yielding, not the spelling of the epoch assignment.
+  const entry = new URL('../js/worker.js', import.meta.url);
+  const replies = [];
+  const worker = vm.createContext({
+    URL, TextDecoder, TextEncoder, console, setTimeout, clearTimeout,
+    location: { href: entry.href },
+    postMessage(message) { replies.push(message); },
+    importScripts(...paths) {
+      for (const name of paths) {
+        if (name === '../capstone.js') continue; // Raw text reads do not need the external engine.
+        vm.runInContext(fs.readFileSync(new URL(name, entry), 'utf8'), worker, { filename: name });
+      }
+    },
+  });
+  worker.self = worker;
+  worker.importScripts('./worker.js');
+  const send = data => worker.onmessage({ data });
+  const opening = send({ t: 'open', id: 1, epoch: 8, file: new Blob(['live']) });
+  assert.equal(vm.runInContext('currentEpoch', worker), 8);
+  const stale = send({ t: 'open', id: 2, epoch: 7, file: new Blob(['old']) });
+  assert.equal(vm.runInContext('currentEpoch', worker), 8);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].id, 2);
+  assert.equal(replies[0].t, 'err');
+  assert.match(replies[0].error, /Stale/);
+  const read = send({ t: 'chunk', id: 3, regionId: 'raw', chunk: 0 });
+  await Promise.all([opening, stale, read]);
+  assert.deepEqual(replies.map(m => [m.id, m.epoch, m.t]), [[2, 7, 'err'], [1, 8, 'ok'], [3, 8, 'ok']]);
+  assert.equal(DEC.decode(replies[2].result.bytes), 'live');
 });
 
 test('N8-5: js/platform/worker.js scanStrings detects cap overflow accurately (out.length <= cap / > cap)', () => {

@@ -654,7 +654,7 @@ test('#9993 documents: bitfield gaps, conflicting aliases and the following byte
   assert.match(header, /uint8_t _pad_0x5\[3\];/);
 });
 
-test('#9993 documents: C11 compiler checks actual byte positions after packed and aligned bitfield units', (t) => {
+test('#9993 documents: C11 compiler checks actual byte positions after packed and aligned bitfield units', () => {
   const structs = [];
   const checks = [];
   for (const size of [1, 2, 4, 8]) {
@@ -672,7 +672,7 @@ test('#9993 documents: C11 compiler checks actual byte positions after packed an
   const cc = spawnSync('cc', ['-std=c11', '-fsyntax-only', '-x', 'c', '-'], {
     input: exportCHeader({ structs }) + '\n' + checks.join('\n') + '\n', encoding: 'utf8',
   });
-  if (cc.error?.code === 'ENOENT') return t.skip('No local C compiler');
+  assert.ifError(cc.error);
   assert.equal(cc.status, 0, cc.stderr);
 });
 
