@@ -1134,6 +1134,10 @@ class CPrinter {
       if (func.arm64_post_call_gp_helper) {
         emit_c("extern uint64_t __hex_unknown_post_call_x(uint64_t call_pc, uint32_t reg); // unresolved caller-saved register\n");
       }
+      if (func.arm64_jumpout_helper) {
+        emit_c("extern __attribute__((noreturn)) void __hex_jumpout(uint64_t target); "
+               "// unresolved jump table, destinations omitted\n");
+      }
       if (func.arm64_entry_register_helper) {
         emit_c("extern uint64_t __hex_entry_register(uint32_t); // implicit register value at entry\n");
       }

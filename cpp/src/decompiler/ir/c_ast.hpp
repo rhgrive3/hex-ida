@@ -343,6 +343,7 @@ struct CFuncAst {
   bool arm64_post_call_s_helper = false;
   bool arm64_post_call_d_helper = false;
   bool arm64_post_call_gp_helper = false; // Display-only unknown register after a call.
+  bool arm64_jumpout_helper = false; // Display only, table destinations unavailable.
   bool arm64_entry_register_helper = false; // Display only; snapshot of implicit entry state.
   bool diagnostic_unsupported_calls = false;  // backend validation must reject these diagnostics
 };

@@ -1636,7 +1636,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   if (res.printed.truncated) {
     loss |= HEX_DECOMP_LOSS_TRUNCATED;
   }
-  if (val.unhandled_op_count > 0u || val.unresolved_post_call_gp || val.unresolved_post_call_fp) {
+  if (val.unhandled_op_count > 0u || val.unresolved_jump_table ||
+      val.unresolved_post_call_gp || val.unresolved_post_call_fp) {
     loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
   }
   out->loss_flags = loss;

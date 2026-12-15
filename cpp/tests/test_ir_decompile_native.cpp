@@ -1047,7 +1047,8 @@ static void test_jump_table_and_unresolvable_local_branch() {
     CHECK(!str_contains(res.text, res.text_len, "case 10:"));
   }
 
-  // 2. External .rodata PIC jump table: fails closed without read_mem, succeeds with read_mem.
+  // 2. External .rodata PIC jump table: only a readable table can
+  // become a switch. Recompile still requires all destination edges.
   // adrp x9, 0x2000 (pc=0x1008 -> page delta +0x1000 -> imm21=1 -> 0xB0000009)
   // add x9, x9, #0 (0x91000129)
   const uint32_t jtbl_rodata[] = {
@@ -1074,6 +1075,21 @@ static void test_jump_table_and_unresolvable_local_branch() {
     in.base_addr = 0x1000u;
     in.name = "jtbl_rodata";
     in.name_len = 11u;
+    // #10016, corpus 1393. With no table bytes, Display must show the
+    // loaded offset and transfer, never an invented tail call or cases.
+    IrV2Result partial{};
+    CHECK(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &partial) == HEX_OK);
+    CHECK(partial.validate.unresolved_jump_table);
+    CHECK(partial.validate.ok && (partial.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+    CHECK(str_contains(partial.text, partial.text_len, "unresolved jump table"));
+    CHECK(str_contains(partial.text, partial.text_len, "    __hex_jumpout("));
+    CHECK(str_contains(partial.text, partial.text_len, " << 2"));
+    CHECK(str_contains(partial.text, partial.text_len, "return 99;"));
+    CHECK(!str_contains(partial.text, partial.text_len, "case "));
+    CHECK(!str_contains(partial.text, partial.text_len, "return __hex_jumpout"));
+    out_arena.reset();
+    scratch_arena.reset();
+    in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result res_no_mem{};
     assert(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res_no_mem) == HEX_ERR_UNSUPPORTED);
     assert(res_no_mem.failed_stage == IRV2_VALIDATE);
@@ -1089,10 +1105,35 @@ static void test_jump_table_and_unresolvable_local_branch() {
     in.read_mem_user = const_cast<uint8_t*>(rodata);
     out_arena.reset();
     scratch_arena.reset();
+    in.output_intent = IrV2OutputIntent::Display;
     IrV2Result res_with_mem{};
     assert(decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res_with_mem) == HEX_OK);
     assert(str_contains(res_with_mem.text, res_with_mem.text_len, "switch ("));
     assert(str_contains(res_with_mem.text, res_with_mem.text_len, "case 2:"));
+    CHECK(!res_with_mem.validate.unresolved_jump_table);
+    CHECK(!str_contains(res_with_mem.text, res_with_mem.text_len, "__hex_jumpout"));
+
+    uint32_t entries[16];
+    std::memcpy(entries, jtbl_rodata, sizeof(entries));
+    in.words = entries;
+    in.read_mem = nullptr;
+    in.read_mem_user = nullptr;
+    for (unsigned variant = 0; variant < 3u; ++variant) {
+      // LDRH + LSL #2, LDRSW + ADD, and an invalid LDRB + LSL #1.
+      entries[5] = variant == 0u ? 0x7860792bu : variant == 1u ? 0xb8a0792bu : jtbl_rodata[5];
+      entries[6] = variant == 0u ? jtbl_rodata[6] : variant == 1u ? 0x8b0b014au : 0x8b0b054au;
+      out_arena.reset();
+      scratch_arena.reset();
+      IrV2Result r{};
+      const auto status = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &r);
+      if (variant == 2u) {
+        CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      } else {
+        CHECK(status == HEX_OK && r.validate.unresolved_jump_table);
+        CHECK(str_contains(r.text, r.text_len, "    __hex_jumpout("));
+        CHECK(str_contains(r.text, r.text_len, " << 2") == (variant == 0u));
+      }
+    }
     ++g_checks;
   }
 
@@ -1143,7 +1184,7 @@ static void test_known_noreturn_bl_cfg_termination() {
   //   5: ret
   // If BL is known noreturn (___stack_chk_fail), block 3 has NO fall-through to block 4,
   // so w8 is NOT merged with OP_CALL_CLOBBER and decompilation succeeds with ___stack_chk_fail().
-  // If BL is unknown (sub_10010c), block 3 falls through to block 4 and MUST fail closed.
+  // If BL is unknown, preserve the fallthrough and reject executable output.
   const uint32_t words[] = {
       0x2A0003E8u,  // mov w8, w0
       0x7100003Fu,  // cmp w1, #0
@@ -1178,7 +1219,7 @@ static void test_known_noreturn_bl_cfg_termination() {
     CHECK(str_contains(res.text, res.text_len, "___stack_chk_fail("));
   }
 
-  // 2) Negative fail-closed: unknown sub_* target still falls through and rejects clobbered w8
+  // 2) Unknown target: show the clobber on the fallthrough edge only.
   {
     hex::Arena out, scratch;
     out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
@@ -1196,6 +1237,14 @@ static void test_known_noreturn_bl_cfg_termination() {
       }
       return nullptr;
     };
+    IrV2Result shown{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &shown) == HEX_OK);
+    CHECK(shown.validate.unresolved_post_call_gp && (shown.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+    CHECK(str_contains(shown.text, shown.text_len, "sub_10010c("));
+    CHECK(str_contains(shown.text, shown.text_len, "__hex_unknown_post_call_x(0x10000C, 8)"));
+    out.reset();
+    scratch.reset();
+    in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result res{};
     const auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
     CHECK(st == HEX_ERR_UNSUPPORTED && res.validate.unhandled_op_count > 0u);

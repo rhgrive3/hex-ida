@@ -7557,6 +7557,47 @@ static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
   return decompile_arm64_ir_v2(out, scratch, in, &r);
 }
 
+// #10016 / 4932422445, corpus 739 and 478. A complete X20/X19
+// save pair can also be read as stacked arguments. Neither value
+// comes from the caller's argument stack. The second BL observes
+// writes by the first, even if this function never reads the slot.
+static void test_private_gp_save_area() {
+  for (unsigned mode = 0; mode < 5u; ++mode) {
+    uint32_t words[] = {
+        0xa9be4ff4u,  // stp x20,x19,[sp,#-32]!
+        enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        0xf9400294u, 0xd503201fu, enc_bl(32), enc_bl(48),
+        enc_ldp_x_off(29u, 30u, 31u, 16u), 0xa8c24ff4u, enc_ret()};
+    if (mode == 1u) words[0] = 0xf81e0ff4u;           // only X20
+    if (mode == 2u) words[4] = enc_str_x_sp(0u, 0u);  // overlapping argument
+    if (mode == 3u) words[4] = enc_add_x_sp(0u, 8u);  // exposed alias
+    if (mode == 4u) words[6] = enc_bl(-6);            // recursive call
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "in_q4_q7);"));
+    CHECK(std::strstr(r.text, "str x19, [sp, #16]") && std::strstr(r.text, "str x20, [sp, #24]"));
+    CHECK(std::strstr(r.text, "hex_entry_x20, uint64_t in_x19, uint64_t in_x20)"));
+    CHECK(std::strstr(r.text, "*(uint64_t*)stack_frame = in_x20;"));
+    CHECK(std::strstr(r.text, "- 24) = in_x19;"));
+    const auto* first = std::strstr(r.text, "stack_frame, 16}");
+    CHECK(first && std::strstr(first + 1, "stack_frame, 16}"));
+  }
+}
+
 // #10016 / 4929568017. A 64 KiB reservation below the frame
 // record is not 64 KiB of stacked arguments. A later load from SP+40
 // still requires copy-back even if the only explicit store is at SP+8.
@@ -8462,6 +8503,7 @@ int main() {
   test_x8_gp_register_bits();
   test_x8_active_fp_input();
   test_x8_restored_argument_and_symbol();
+  test_private_gp_save_area();
   test_sparse_stack_window();
   test_stack_entry_context();
   test_reused_stack_arguments();

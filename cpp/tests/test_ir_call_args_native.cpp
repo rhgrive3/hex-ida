@@ -901,6 +901,19 @@ static void test_display_post_call_gp() {
     CHECK(std::strstr(shown.text, "__hex_unknown_post_call_x(0x100000, 8)"));
     decompile_words(bits, 5u, "scratch_bits", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
   }
+  // #10016, corpus 1007. Only the BL path has an unknown X8. A PHI
+  // must read a single snapshot taken after that call.
+  const uint32_t merged[] = {enc_movz_x(8u, 42u), 0xb4000040u, enc_bl(16), 0xf9000268u,
+                             enc_movz_x(0u, 1u), enc_ret()};
+  const auto phi = decompile_words(merged, 6u, "phi_gp");
+  CHECK(phi.validate.ok && phi.validate.unresolved_post_call_gp);
+  CHECK(phi.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN);
+  const auto* body = std::strchr(phi.text, '{');
+  const auto* call_site = body ? std::strstr(body, "sub_100048(") : nullptr;
+  const auto* snap = call_site ? std::strstr(call_site, "__hex_unknown_post_call_x(0x100008, 8)") : nullptr;
+  CHECK(snap && !std::strstr(snap + 1, "__hex_unknown_post_call_x("));
+  CHECK(std::strstr(body, "42;") && std::strstr(body, "*in_x19 = "));
+  decompile_words(merged, 6u, "phi_gp", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
   // A second use in a successor block is outside the local proof.
   const uint32_t split[] = {enc_bl(16), 0xf9000268u, 0xb4000040u, 0xf9000668u,
                             enc_movz_x(0u, 1u), enc_ret()};

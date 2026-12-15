@@ -4637,6 +4637,35 @@ static bool w_select_may_target_local_literal(const IrCBackendInput& input, uint
   return false;
 }
 
+// #10016, test_jump_table_and_unresolvable_local_branch, corpus 1393,
+// 2070. ADR + a scaled byte/halfword or signed word from a table gives
+// a target expression even without the table bytes. Only a recovered
+// CFG may turn it into a switch. Keep arbitrary local BRs rejected.
+static bool is_relative_table_branch(const IrCBackendInput& input, uint32_t count,
+                                     uint32_t root) {
+  const auto* insts = input.insts;
+  const auto get = [&](uint32_t id) -> const IrInst* {
+    id = follow_copies(insts, count, id);
+    return id < count && !insts[id].dead ? &insts[id] : nullptr;
+  };
+  const auto* sum = get(root);
+  if (!sum || sum->op != OP_ADD || sum->width != 64u || sum->reg_class != REG_CLASS_GP) return false;
+  const auto* base = get(sum->src0);
+  const auto* offset = get(sum->src1);
+  if (!base || base->op != OP_ADDR_GLOBAL || base->subop != 0u ||
+      base->imm < input.code_begin || base->imm >= input.code_end || !offset) return false;
+  const bool scaled = offset->op == OP_SHL;
+  if (scaled) {
+    const auto* shift = get(offset->src1);
+    if (offset->width != 64u || !shift || shift->op != OP_CONST || shift->imm != 2u) return false;
+    offset = get(offset->src0);
+  }
+  if (!offset || offset->op != OP_MEM_LOAD || offset->reg_class != REG_CLASS_GP) return false;
+  const bool sign = (offset->mem_flags & IR_MEM_SIGNED) || offset->is_signed_hint;
+  return scaled ? (!sign && offset->width == 32u && (offset->mem_bytes == 1u || offset->mem_bytes == 2u))
+                : (sign && offset->width == 64u && offset->mem_bytes == 4u);
+}
+
 // A computed branch derived from a local code label is not an external tail call.
 // Follow PHIs as well as arithmetic; exhaustion is not proof of an external target.
 static bool indirect_branch_targets_own_code(const IrCBackendInput& input, uint32_t count,
@@ -5129,12 +5158,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // #10016, test_display_post_call_scalar (1481, 2328). Branch
   // comparisons may have moved from a flag instruction to the term.
   // Reuse the drained PHI queue. Display can name an unknown scratch register
-  // at local uses. Do not imply a return binding, propagate it across
-  // PHI edges or evaluate the same snapshot independently at multiple uses.
+  // at local uses. A GP value passed to a PHI must be captured once
+  // at its definition, without implying an ABI return binding.
   uint32_t* annotate_clobber = nullptr;
   if (config.display_abi_gaps) {
     annotate_clobber = phi_work;
     for (uint32_t i = 0u; i < phi_wt; ++i) annotate_clobber[i] = 0u;
+    auto scratch_gp = [](const IrInst& v) {
+      return v.reg_class == REG_CLASS_GP && v.width == 64u &&
+          v.imm >= 4u && v.imm <= 17u && v.subop == CLOBBER_FULL;
+    };
     auto mark_local = [&](uint32_t id, uint32_t limit, uint32_t block, bool snapshot = false) {
       id = follow_copies(input.insts, inst_count, id);
       if (id >= limit || !use_counts[id]) return;
@@ -5142,8 +5175,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (v.block != block || v.op != OP_CALL_CLOBBER) return;
       // #10016, test_display_post_call_scalar. CMP X8,#1; CSEL VS
       // expands one SSA use into several reads of X8 in packed NZCV.
-      const bool gp = v.reg_class == REG_CLASS_GP && v.width == 64u &&
-          v.imm >= 4u && v.imm <= 17u && v.subop == CLOBBER_FULL;
+      const bool gp = scratch_gp(v);
       // #10016, test_display_post_call_gp. STR X8 and a subsequent
       // CSEL may both consume this snapshot. Count only recognized
       // same-block operands. Finalize after seeing every use.
@@ -5169,6 +5201,21 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     for (uint32_t i = 0u; i < inst_count; ++i) {
       const auto& u = input.insts[i];
       if (u.dead) continue;
+      // #10016, test_display_post_call_gp. An edge copy reads the
+      // named value even when its defining call only runs on one path.
+      if (u.op == OP_PHI && phi_live[i] && u.reg_class == REG_CLASS_GP && input.phi_args &&
+          u.phi_off <= input.phi_arg_count && u.phi_cnt <= input.phi_arg_count - u.phi_off) {
+        for (uint32_t k = 0u; k < u.phi_cnt; ++k) {
+          const auto id = follow_copies(input.insts, inst_count, input.phi_args[u.phi_off + k].val);
+          if (id >= inst_count) continue;
+          const auto& v = input.insts[id];
+          if (v.dead || v.op != OP_CALL_CLOBBER || !scratch_gp(v) || v.src0 >= id) continue;
+          const auto& call = input.insts[v.src0];
+          if (call.block == v.block && !call.dead && (call.op == OP_CALL || call.op == OP_ICALL))
+            mark_local(id, inst_count, v.block, true);
+        }
+        continue;
+      }
       auto mark_operand = [&](uint32_t id) { mark_local(id, i, u.block); };
       if (u.op == OP_FLAG_ADD || u.op == OP_FLAG_SUB || u.op == OP_FLAG_TST) {
         mark_local(u.src0, i, u.block, true);
@@ -5444,6 +5491,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   uint32_t stack_transfer_count = 0u;
   bool stack_arg_candidates = false;
   uint32_t indirect_targets = 0u;
+  uint32_t mirrored_gp = 0u;
   uint32_t last_entry_transfer = 0u;
   bool entry_transfers_only = true;
   uint32_t private_stack_bytes = 0u;
@@ -5459,7 +5507,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         // as BLR's target cannot also supply a spill slot. The entry
         // shim already passes saved GP registers outside the public ABI.
         if (site.call_inst_id < inst_count && input.insts[site.call_inst_id].op == OP_ICALL) {
-          const auto id = input.insts[site.call_inst_id].src0;
+          const auto id = follow_copies(input.insts, inst_count, input.insts[site.call_inst_id].src0);
           if (id < inst_count && use_counts[id] == 1u && input.insts[id].op == OP_CALLEE_SAVED &&
               input.insts[id].slot >= kSlotX0 + 19u && input.insts[id].slot <= kSlotX0 + 28u)
             indirect_targets |= 1u << (input.insts[id].slot - kSlotX0);
@@ -6094,6 +6142,41 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           if (frame_size > kMaxStackMirrorBytes &&
               (private_stack_bytes > kMaxStackMirrorBytes || touches_record || sp_exposed || bounded_frame_access))
             private_stack_bytes = 0u;
+          // #10016 / 4932422445, test_private_gp_save_area. STP X20,X19
+          // at SP+0 can supply two stacked arguments. The private entry
+          // shim saves those exact registers before the C prologue. Only
+          // use it for a complete, unaliased GP save area established
+          // before any call. A gap or a mixed store (cubic_p1_spill_preserved)
+          // must not be mistaken for a saved register.
+          if (stack_arg_candidates && !sp_exposed && !bounded_frame_access &&
+              private_stack_bytes == frame_size - 16u && private_stack_bytes <= 80u) {
+            uint32_t slots = 0u, regs = 0u;
+            bool called = false;
+            for (uint32_t i = 0u; i < inst_count; ++i) {
+              const auto& v = input.insts[i];
+              if (v.dead) continue;
+              if (v.op == OP_CALL || v.op == OP_ICALL || v.op == OP_TAILCALL) {
+                if (v.block == input.entry_block) called = true;
+                continue;
+              }
+              if (v.op != OP_MEM_STORE && !ir_op_is_atomic(v.op)) continue;
+              const uint32_t a = follow_copies(input.insts, inst_count, v.src0);
+              if (a >= inst_count || !has_sp_off[a] || sp_off[a] >= -16) continue;
+              const uint32_t id = follow_copies(input.insts, inst_count, v.src1);
+              const int64_t byte = static_cast<int64_t>(frame_size) + sp_off[a];
+              if (called || v.block != input.entry_block || v.op != OP_MEM_STORE ||
+                  byte < 0 || byte % 8 || mem_bytes_of(v) != 8u || id >= inst_count ||
+                  input.insts[id].op != OP_CALLEE_SAVED || input.insts[id].width != 64u ||
+                  input.insts[id].slot < kSlotX0 + 19u || input.insts[id].slot > kSlotX0 + 28u ||
+                  is_elided_callee_store(v) || (slots & (1u << (byte / 8)))) {
+                slots = 0u;
+                break;
+              }
+              slots |= 1u << (byte / 8);
+              regs |= 1u << (input.insts[id].slot - kSlotX0);
+            }
+            if (slots == (1u << (private_stack_bytes / 8u)) - 1u) mirrored_gp = regs;
+          }
         }
       }
       // Equal-offset SP PHIs lower directly to stack_frame/in_sp expressions
@@ -7590,9 +7673,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // in_x19 would substitute unrelated caller stack bytes for X19.
     // A checked guard can require a mirror without any unresolved
     // argument store. Pass the real saved GP values privately in that
-    // case. Keep ordinary stack-argument/spill overlaps unresolved.
+    // case and for proven complete saves. Keep mixed stores unresolved.
     if (ins.slot < kSlotX0 + 19u || ins.slot > kSlotX0 + 28u ||
-        (stack_arg_candidates && !(indirect_targets & (1u << (ins.slot - kSlotX0)))))
+        (stack_arg_candidates && !((indirect_targets | mirrored_gp) & (1u << (ins.slot - kSlotX0)))))
       lctx.private_stack_bytes = 0u;
     if (reg_slot_is_vec(ins.slot)) continue;
     const CType raw_ct = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
@@ -7709,6 +7792,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         builder.make_decl(hfa_name, hfa_type, nullptr, {}, 0u, input.entry_block, false);
   }
 
+  bool jumpout_used = false;
   CStmt*** blk_stmts = hex::arena_alloc_zeroed<CStmt**>(scratch_arena, input.block_count);
   uint32_t* blk_stmt_written = hex::arena_alloc_zeroed<uint32_t>(scratch_arena, input.block_count);
   if (!blk_stmts || !blk_stmt_written) {
@@ -8007,16 +8091,24 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
       stmt = builder.make_assign(lhs, rhs, CASSIGN_EQ, ins.pc, b);
     } else if (ins.op == OP_TAILCALL) {
-      if (ins.subop == 1u && indirect_branch_targets_own_code(input, inst_count, ins.src0))
-        ++res.unhandled_op_count;
-      CExpr* call_e = lctx.build_call_expr(i, 0u);
-      const bool void_fn = function_returns_void(input, config);
-      if (void_fn) {
-        // `return f(x);` is not valid in a void function: call, then return.
-        CStmt* pair[2] = {builder.make_expr_stmt(call_e, ins.pc, b), builder.make_return(nullptr, ins.pc, b)};
-        stmt = builder.make_block(pair, 2u, ins.pc, b);
+      const bool local = ins.subop == 1u && indirect_branch_targets_own_code(input, inst_count, ins.src0);
+      if (local && config.display_abi_gaps && is_relative_table_branch(input, inst_count, ins.src0)) {
+        // A BR has no call arguments or return. Preserve the actual
+        // target SSA value, including the load and its sign extension.
+        CExpr* target = lctx.integer_register_bits(lctx.build_val_expr(ins.src0), ins.pc, b);
+        CExpr* jump = builder.make_call("__hex_jumpout", &target, 1u, CType::void_t(), ins.pc, b);
+        stmt = builder.make_expr_stmt(jump, ins.pc, b);
+        jumpout_used = true;
       } else {
-        stmt = builder.make_return(call_e, ins.pc, b);
+        if (local) ++res.unhandled_op_count;
+        CExpr* call_e = lctx.build_call_expr(i, 0u);
+        if (function_returns_void(input, config)) {
+          // A void tail call needs a separate return statement.
+          CStmt* pair[2] = {builder.make_expr_stmt(call_e, ins.pc, b), builder.make_return(nullptr, ins.pc, b)};
+          stmt = builder.make_block(pair, 2u, ins.pc, b);
+        } else {
+          stmt = builder.make_return(call_e, ins.pc, b);
+        }
       }
     } else if (ins.op == OP_CALL || ins.op == OP_ICALL) {
       CExpr* call_e = lctx.build_call_expr(i, 0u);
@@ -9269,6 +9361,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if (lctx.post_call_d_used) {
     if (helper_conflict("__hex_unknown_post_call_d")) ++res.unhandled_op_count;
     func_ast.arm64_post_call_d_helper = true;
+  }
+  if (jumpout_used) {
+    if (helper_conflict("__hex_jumpout") ||
+        hex::StringView(name_table.func_name, name_table.func_name_len) == hex::StringView("__hex_jumpout"))
+      ++res.unhandled_op_count;
+    func_ast.arm64_jumpout_helper = true;
   }
   if (lctx.post_call_gp_used) {
     if (helper_conflict("__hex_unknown_post_call_x")) ++res.unhandled_op_count;

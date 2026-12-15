@@ -24,7 +24,8 @@ alignas(64) uint8_t output[4u * 1024u * 1024u];
 template <size_t N>
 std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_success = true,
                       const char* declared_return = nullptr,
-                      const hex::decompiler::UserDecompileContext* ctx = nullptr) {
+                      const hex::decompiler::UserDecompileContext* ctx = nullptr,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Display) {
   hex::Arena sa, oa;
   sa.init_fixed(scratch, sizeof(scratch));
   oa.init_fixed(output, sizeof(output));
@@ -36,6 +37,7 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
   in.name_len = std::strlen(name);
   in.emit_stdint_header = true;
   in.user_ctx = ctx;
+  in.output_intent = intent;
   static hex::decompiler::UserDecompileContext user{};
   if (declared_return) {
     user.reset();
@@ -62,6 +64,7 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
     session.emit = &oa;
     session.scratch = &sa;
     session.uctx = in.user_ctx;
+    if (intent == IrV2OutputIntent::Recompile) session.emit_flags = HEX_EMIT_FLAG_RECOMPILE_C;
     const auto published = hex::decompiler::passes::try_emit_arm64_ir_pipeline_session(
         session, words, N, in.base_addr, name, in.name_len);
     if (published != HEX_ERR_UNSUPPORTED || session.result.text != nullptr || session.result.text_len != 0u) {
@@ -457,7 +460,12 @@ int main() {
   decompile(q_mix, "q_mix", true);
   const uint32_t q_mix_1b[] = {0x3dc00020u, 0x3d000000u, 0xd65f03c0u};
   decompile(q_mix_1b, "q_mix_1b", false);
-  decompile(jump_table, "jump_table", false);
+  // #10016. Keep the destination expression visible, but never
+  // publish an unresolved transfer as recompile-ready C.
+  const auto partial = decompile_text(jump_table, "jump_table");
+  assert(partial.find("    __hex_jumpout(") != std::string::npos);
+  assert(partial.find("unresolved jump table") != std::string::npos);
+  decompile(jump_table, "jump_table", false, nullptr, nullptr, IrV2OutputIntent::Recompile);
 
   // BFM (Rd=0, Rn=1), preserving the old destination. Exercise BFXIL,
   // wrapped BFI, and the full-width masks on both register widths.
