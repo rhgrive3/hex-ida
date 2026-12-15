@@ -594,7 +594,7 @@ struct LoweringCtx {
   uint32_t* guessed_call_count = nullptr;
   const uint32_t* value_uses = nullptr;
   mutable bool forward_entry_vectors = false;
-  mutable bool forward_entry_x8 = false;
+  mutable bool entry_stub_saves_x8 = false;
   mutable uint8_t bridge_gp_inputs = 0u;
   mutable uint8_t seed_gp_inputs = 0u;
   mutable bool needs_gp_bank = false;
@@ -1880,10 +1880,12 @@ struct LoweringCtx {
             }
             // #10016, test_mixed_x8_stack_target. An earlier BL may
             // forward X8 even if only its consumer transfers the stack.
-            if (capture && site->forwards_entry_x8) {
-              bound->flags |= kCExprFlagEntryX8;
-              forward_entry_x8 = true;
-            }
+            const bool pass_entry_x8 = capture && site->forwards_entry_x8;
+            if (pass_entry_x8) bound->flags |= kCExprFlagEntryX8;
+            // #10016, test_stack_entry_x8_local_view. After STR X1,[X8]
+            // and MOV X8,X0 the stack stub still saves the original X8
+            // for the store, but BL must receive X0.
+            entry_stub_saves_x8 |= transfer_stack || pass_entry_x8;
             forward_entry_vectors |= forward;
             if (stack_gp) needs_gp_bank = true;
             if (site->zero_q0) bound->flags |= kCExprFlagZeroQ0;
@@ -9281,7 +9283,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // STR X0,[X8] and a BL may both read the original X8 (corpus
   // 2334). A ninth integer parameter would read the caller's stack.
   auto entry_x8_view = [&](const IrVarNameEntry& ve) {
-    return lctx.forward_entry_x8 && ve.kind == IR_VAR_PARAM && ve.slot == kSlotX0 + 8u &&
+    return lctx.entry_stub_saves_x8 && ve.kind == IR_VAR_PARAM && ve.slot == kSlotX0 + 8u &&
            ve.inst_idx < inst_count && input.insts[ve.inst_idx].op == OP_PARAM &&
            input.insts[ve.inst_idx].reg_class == REG_CLASS_GP && input.insts[ve.inst_idx].imm == 8u;
   };
@@ -9744,7 +9746,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // #10016 / 4936074143, test_vector_entry_x8_execution. A vector
   // entry stub must also pass the original X29/X30 for a frame record
   // exposed to the second call. These are not caller stack arguments.
-  if ((lctx.private_stack_bytes || lctx.forward_entry_x8) && !self_call_count) {
+  if ((lctx.private_stack_bytes || lctx.entry_stub_saves_x8) && !self_call_count) {
     for (uint32_t r = 19u; r <= 30u; ++r)
       if (callee_in_used[kSlotX0 + r]) func_ast.arm64_stack_saved_gp |= 1u << r;
   }

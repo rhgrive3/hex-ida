@@ -8453,6 +8453,33 @@ static void test_vector_entry_x8_local_view() {
   test_vector_entry_x8_execution(r.text, true);
 }
 
+// #10016, corpus 778 and 2327. A stack call can replace X8 even
+// when the body needs the original X8. A pointer into the copied
+// argument area would alias the callee's stack and must stay rejected.
+static void test_stack_entry_x8_local_view() {
+  const uint32_t setup[] = {0xd2800548u, enc_mov_x(8u, 0u), 0xd503201fu, enc_add_x_sp(8u, 8u)};
+  const char* expected[] = {"sub_10009C, (void*)42,", "sub_10009C, (void*)a1,",
+                            "sub_10009C, hex_entry_x8,", nullptr};
+  for (unsigned i = 0u; i < 4u; ++i) {
+    const uint32_t words[] = {
+        enc_sub_sp(32u), 0xa9017bfdu, enc_add_x_sp(29u, 16u),
+        0xf9000101u, 0xf90007e1u, // STR X1,[X8] and STR X1,[SP,#8]
+        setup[i], enc_mov_x(0u, 2u), enc_bl(32),
+        enc_ldr_x_sp(0u, 8u), 0xa9417bfdu, enc_add_sp(32u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (!expected[i]) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "uint64_t* in_x8 = (uint64_t*)hex_entry_x8;"));
+    CHECK(std::strstr(r.text, "*in_x8 = a2;"));
+    CHECK(std::strstr(r.text, "hex_call_stack_gp8(a3,"));
+    CHECK(std::strstr(r.text, expected[i]));
+  }
+}
+
 // #10016, corpus 2233. FMOV S0,WZR replaces all of Q0 after
 // BL. Q1 and X1 must still carry that BL's outputs into the next call.
 static void test_x8_zero_q0_after_call() {
@@ -9087,6 +9114,7 @@ int main() {
   test_entry_symbol_collisions();
   test_x8_store_only_status();
   test_vector_entry_x8_local_view();
+  test_stack_entry_x8_local_view();
   test_x8_zero_q0_after_call();
   test_x8_capture_predecessor_join();
   test_bridge_pointer_result();
