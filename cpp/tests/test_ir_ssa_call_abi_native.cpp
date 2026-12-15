@@ -7777,6 +7777,32 @@ static void test_mixed_x8_stack_target() {
   CHECK(std::strstr(entry.text, "hex_stack_call){(void (*)(void))sub_100094, (void*)v7,"));
 }
 
+// #10016, corpus 2291 and 4199. The first BL takes an X8 buffer and
+// returns an X0 status. The next BL to the same symbol uses an ordinary
+// GP call. Only the latter determines the C declaration of the target.
+static void test_x8_bridge_and_direct_call() {
+  for (bool both : {false, true}) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, enc_mov_x(0u, 1u),
+        enc_add_x_sp(8u, 8u), enc_bl(32), enc_ldr_x_sp(1u, 24u), 0x8b010000u,
+        both ? enc_add_x_sp(8u, 8u) : 0xd503201fu, enc_bl(28), enc_ldr_x_sp(1u, 24u),
+        0x8b010000u, 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok && r.text);
+    const auto* bridge = std::strstr(r.text, "hex_vector_call){(void (*)(void))sub_100094, stack_frame + 8,");
+    CHECK(bridge);
+    if (both) {
+      CHECK(std::strstr(r.text, "swift_indirect_result"));
+      CHECK(std::strstr(bridge + 1, "hex_vector_call){(void (*)(void))sub_100094, stack_frame + 8,"));
+    } else {
+      CHECK(std::strstr(r.text, "extern uint64_t sub_100094();"));
+      CHECK(!std::strstr(r.text, "swift_indirect_result"));
+      CHECK(std::strstr(bridge, " = sub_100094(v4 + v6, v6);"));
+      CHECK(std::strstr(bridge, "return v8 + v10;"));
+    }
+  }
+}
+
 // #10016 / 4929569951. The two paths are disjoint. No stack store
 // reaches the second BL, which still uses the direct C declaration.
 static void test_stack_bridge_and_direct_call() {
@@ -8549,6 +8575,7 @@ int main() {
   test_stack_entry_context();
   test_reused_stack_arguments();
   test_mixed_x8_stack_target();
+  test_x8_bridge_and_direct_call();
   test_stack_bridge_and_direct_call();
   test_opaque_stack_chain();
   test_indirect_stack_window();

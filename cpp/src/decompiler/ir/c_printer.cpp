@@ -162,7 +162,8 @@ struct CallExternSet {
   hex::StringView names[kCap]{};
   // Declared return type for DirectAgreed; unknown for CastOnly / DirectX0Widened.
   CType ret_types[kCap]{};
-  // Canonical prototype when all direct sites agree on a CFuncSig.
+  // Canonical direct prototype, or an address-only X8 hint until
+  // a direct site supplies the declaration.
   const CFuncSig* sigs[kCap]{};
   CallExternState state[kCap]{};
   // At least one unprototyped void direct site was observed (conflicts with
@@ -425,17 +426,19 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     return;
   }
   if (call_sig && call_sig->x8_vector_inout) {
-    // #10016 / 4929887193, test_mixed_x8_stack_target. The stack
-    // helper takes the target address even when its explicit X8
-    // changes between calls. A void use must not introduce an
-    // unprototyped direct call, nor erase another site's signature.
-    if (stack_bridge) {
-      if (!is_void_site && set.state[i] == CallExternState::Empty)
-        set.state[i] = CallExternState::CastOnly;
-      return;
+    // #10016, corpus 2291/4199, test_x8_bridge_and_direct_call.
+    // Both helpers take the address of the target. Their private HVA
+    // operands and X8 binding must never constrain a direct BL to the
+    // same address, in either traversal order. Keep the widest X8 hint
+    // for address-only symbols (test_x8_repeated_target_vectors).
+    if (!stack_bridge && call_sig->indirect_result_x8 && !set.has_unproto_void[i] &&
+        (set.state[i] == CallExternState::Empty || set.state[i] == CallExternState::CastOnly) &&
+        (!set.sigs[i] || call_sig->param_count > set.sigs[i]->param_count)) {
+      set.sigs[i] = call_sig;
     }
-    // The HVA operands of an ordinary producer belong to the helper.
-    if (!call_sig->indirect_result_x8) call_sig = nullptr;
+    if (!is_void_site && set.state[i] == CallExternState::Empty)
+      set.state[i] = CallExternState::CastOnly;
+    return;
   }
   if (is_void_site && !call_sig) {
     // Unprototyped void direct site: conflicts if an existing signature requires
@@ -456,14 +459,6 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
       return;
     }
     call_sig = nullptr;
-  }
-  // #10016, test_x8_repeated_target_vectors. Only the address of this
-  // symbol is used by the X8 bridges. Keep the widest declaration, but
-  // let each wrapper carry its own proven GP operands.
-  if (call_sig && call_sig->x8_vector_inout && set.state[i] == CallExternState::DirectAgreed &&
-      set.sigs[i] && set.sigs[i]->x8_vector_inout) {
-    if (call_sig->param_count > set.sigs[i]->param_count) set.sigs[i] = call_sig;
-    return;
   }
   switch (set.state[i]) {
     case CallExternState::Conflict:
@@ -2510,7 +2505,8 @@ class CPrinter {
           break;
       }
       emit_c("extern ");
-      if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i]) {
+      if (set.sigs[i] && (set.state[i] == CallExternState::DirectAgreed ||
+                          (!set.has_unproto_void[i] && set.sigs[i]->x8_vector_inout))) {
         const CFuncSig* sig = set.sigs[i];
         if (sig->indirect_result_x8) emit_c("__attribute__((swiftcall)) ");
         emit_type(sig->ret_type);

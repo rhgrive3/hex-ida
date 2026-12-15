@@ -1753,6 +1753,44 @@ static void test_math_ext_guards_narrow_uintptr_state_machine_and_bool() {
     }
   }
 
+  // #10016, corpus 2291. Only direct calls constrain the symbol.
+  // An intervening X8 bridge must not hide two incompatible direct sites.
+  for (bool bridge_first : {true, false}) {
+    const auto group = CType::custom("hex_ret_v128x4_t", 128u);
+    const auto ptr = CType::ptr_to(CType::void_t());
+    CType types[11] = {ptr};
+    CExpr* args[11] = {b.make_var("p", ptr)};
+    for (uint32_t i = 1u; i <= 8u; ++i) {
+      types[i] = CType::u(64u);
+      args[i] = b.make_const_int(i, types[i]);
+    }
+    types[9] = types[10] = group;
+    args[9] = b.make_var("lo", group);
+    args[10] = b.make_var("hi", group);
+    auto* bridge = b.make_call("mixed_x8", args, 11u, CType::void_t());
+    bridge->call_sig = b.make_func_sig(CType::void_t(), types, 11u, false, true, true);
+    auto* direct = b.make_call("mixed_x8", args, 1u, CType::u(64u));
+    auto* other = b.make_call("mixed_x8", args, 1u, CType::f(64u));
+    CStmt* stmts[] = {b.make_expr_stmt(bridge_first ? bridge : direct),
+                      b.make_expr_stmt(bridge_first ? direct : bridge),
+                      b.make_expr_stmt(other)};
+    CDecl params[] = {b.make_decl("p", ptr), b.make_decl("lo", group), b.make_decl("hi", group)};
+    CFuncAst fn{};
+    fn.name = "mixed_caller";
+    fn.ret_type = CType::void_t();
+    fn.params = params;
+    fn.param_count = 3u;
+    fn.arm64_ret_typedef_mask = kRetTypedefV128x4;
+    fn.arm64_vec128_typedef = true;
+    fn.body = b.make_block(stmts, 2u);
+    const auto ok = print_c_function(arena, fn, opts);
+    assert(ok.ok && contains(ok.text, "extern uint64_t mixed_x8();"));
+    assert(contains(ok.text, "mixed_x8(p);") && contains(ok.text, "(void (*)(void))mixed_x8, p,"));
+    fn.body = b.make_block(stmts, 3u);
+    const auto bad = print_c_function(arena, fn, opts);
+    assert(!bad.ok && bad.declaration_conflict && !bad.text);
+  }
+
   //   5) emit_call_arg converts integer arg to pointer fixed param of a
   //      prototyped direct call, and param_count==0 && is_variadic emits `()`.
   {
