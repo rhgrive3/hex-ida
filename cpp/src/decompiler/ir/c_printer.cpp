@@ -437,7 +437,10 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     // not the target. A second sub_101997044(x0) uses the same address.
     // Merge only the observed return type, keeping an actual X8 binding
     // and its required prototype distinct from an ordinary call.
-    if (!call_sig->indirect_result_x8) call_sig = nullptr;
+    // #10016 / 4929569951. On consecutive stack bridges X8 can
+    // change from an incoming register to a local computation. It
+    // travels in the helper context and is not a C parameter.
+    if (stack_bridge || !call_sig->indirect_result_x8) call_sig = nullptr;
   }
   if (is_void_site && !call_sig) {
     // Unprototyped void direct site: conflicts if an existing signature requires

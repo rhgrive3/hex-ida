@@ -7556,15 +7556,47 @@ static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
   return decompile_arm64_ir_v2(out, scratch, in, &r);
 }
 
-// PR #10016, corpus 1383. Only the first BL needs a stack transfer.
-// The later BL to the same address takes X0 directly. Its C prototype
-// must not acquire the helper's eight GP and two vector-bank operands.
-static void test_stack_bridge_and_direct_call() {
-  const uint32_t words[] = {
+// PR #10016, corpus 1383, review 4929569951. The same callee may
+// read and change SP+0 twice. Test the updated GP bank and stack at
+// the second site, including the X8 value reloaded from that area.
+static void test_reused_stack_arguments() {
+  uint32_t words[] = {
       enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
       enc_str_x_sp(0u, 8u), enc_ldr_x_sp(0u, 8u), enc_str_x_sp(0u, 0u),
       enc_bl(11), enc_ldr_x_sp(8u, 0u), 0x91006100u, enc_bl(8),
       enc_ldr_x_sp(0u, 0u), enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  for (auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = abi;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+    const auto* first = std::strstr(r.text, "hex_stack_call){(void (*)(void))sub_100044,");
+    CHECK(first && std::strstr(first, "hex_gp, stack_frame, 16}"));
+    const auto* next = std::strstr(first, "hex_call_stack_gp8(v8 + 24, hex_gp[1],");
+    CHECK(next && std::strstr(next, "sub_100044, (void*)v8, &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
+    CHECK(std::strstr(next, "return v11;") && !std::strstr(first, "sub_100044("));
+  }
+  // The second BL now also receives a pointer into the stack window.
+  // A register-only fallback or an unrebased copy loses the alias.
+  words[8] = enc_add_x_sp(0u, 8u);
+  IrV2Result darwin{};
+  CHECK(recompile_x8_calls(words, darwin) == HEX_ERR_UNSUPPORTED && !darwin.validate.ok);
+}
+
+// #10016 / 4929569951. The two paths are disjoint. No stack store
+// reaches the second BL, which still uses the direct C declaration.
+static void test_stack_bridge_and_direct_call() {
+  const uint32_t words[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      0xb40000a0u, enc_str_x_sp(0u, 8u), enc_str_x_sp(0u, 0u), enc_bl(11), 0x14000003u,
+      0x91006020u, enc_bl(8), 0xd2800020u, enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
   hex::Arena out, scratch;
   out.init_fixed(g_site_buf, sizeof(g_site_buf));
   scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -7579,12 +7611,7 @@ static void test_stack_bridge_and_direct_call() {
   CHECK(std::strstr(r.text, "extern uint64_t sub_100044();"));
   const auto* transfer = std::strstr(r.text, "hex_stack_call){(void (*)(void))sub_100044,");
   CHECK(transfer && std::strstr(transfer, "stack_frame, 16}"));
-  const auto* direct = std::strstr(transfer, "sub_100044(");
-  CHECK(direct && std::strstr(direct, " + 24);"));
-  // Darwin also needs to account for anonymous stack arguments at
-  // the second call. Resolving the declaration cannot resolve that gap.
-  IrV2Result darwin{};
-  CHECK(recompile_x8_calls(words, darwin) == HEX_ERR_UNSUPPORTED && !darwin.validate.ok);
+  CHECK(std::strstr(r.text, "sub_100044(a2 + 24);"));
 }
 
 // PR #10016, corpus 1552. The first BL can overwrite SP+8, X1 and
@@ -8163,6 +8190,7 @@ int main() {
   test_x8_gp_register_bits();
   test_x8_active_fp_input();
   test_x8_restored_argument_and_symbol();
+  test_reused_stack_arguments();
   test_stack_bridge_and_direct_call();
   test_opaque_stack_chain();
   test_forwarded_guard_window();

@@ -2098,6 +2098,22 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
   }
 
+  bool has_stack_bridge = false;
+  auto bind_stack = [&](SsaCallSite& s, const SsaCallRegSnapshot& snap, uint32_t frame_bytes, bool mirror_guard) {
+    const auto& ins = fn.insts[s.call_inst_id];
+    if ((s.unprototyped_stack_args_unknown || mirror_guard) && frame_bytes && !s.indirect_result_unknown &&
+        s.bridge_gp_prefix <= 8u &&
+        !scratch.sp_table.is_derived(snap.gp[8]) && !scratch.sp_table.has_offset(snap.gp[8]) &&
+        ins.imm != fn.base_addr &&
+        !(ins.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) {
+      s.outgoing_frame_bytes = frame_bytes;
+      has_stack_bridge = true;
+      if (!s.forward_entry_gp_tail || !s.forwards_entry_vectors) return;
+      s.capture_call_outputs = true;
+      for (uint32_t r = 0u; r < 8u; ++r) s.arg_value_ids[r] = snap.gp[r];
+      bind_prepared_x8(fn, s, snap);
+    }
+  };
   uint32_t k = 0u;
   for (uint32_t i = 0u; i < fn.num_insts && k < n; ++i) {
     const IrInst& ins = fn.insts[i];
@@ -2314,17 +2330,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           ((has_stack_store && check_all_stores) || darwin_cold_has_sp_store) &&
           unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, fp_bank_pressure,
                                             scratch, frame_bytes, mirror_guard);
-      if ((s.unprototyped_stack_args_unknown || mirror_guard) && frame_bytes && !s.indirect_result_unknown &&
-          s.bridge_gp_prefix <= 8u &&
-          !scratch.sp_table.is_derived(snap->gp[8]) && !scratch.sp_table.has_offset(snap->gp[8]) &&
-          ins.imm != fn.base_addr &&
-          !(ins.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) {
-        s.outgoing_frame_bytes = frame_bytes;
-        if (!s.forward_entry_gp_tail || !s.forwards_entry_vectors) continue;
-        s.capture_call_outputs = true;
-        for (uint32_t r = 0u; r < 8u; ++r) s.arg_value_ids[r] = snap->gp[r];
-        bind_prepared_x8(fn, s, *snap);
-      }
+      if (snap) bind_stack(s, *snap, frame_bytes, mirror_guard);
       continue;
     }
 
@@ -2460,6 +2466,39 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       partial = true;
     }
     s.partial = partial;
+  }
+
+  // #10016 / 4929569951, test_stack_bridge_and_direct_call. A BL
+  // may overwrite all volatile registers while leaving its argument
+  // at SP+0 in place for the next BL to the same target. Re-evaluate
+  // each such site's incoming memory, independent of traversal order.
+  if (has_stack_bridge && k > 1u && variant == hex::abi::Arm64AbiVariant::AAPCS64) {
+    hex::ArenaScope scope(out_arena);
+    auto* targets = out_arena.alloc<uint64_t>(k);
+    if (!targets) return HEX_ERR_OOM;
+    uint32_t count = 0u;
+    for (uint32_t j = 0; j < k; ++j)
+      if (sites[j].outgoing_frame_bytes) targets[count++] = sites[j].target;
+    sort_entries(targets, count, [](uint64_t a, uint64_t b) { return a < b; });
+    for (uint32_t j = 0; j < k; ++j) {
+      auto& site = sites[j];
+      if (site.has_proto || site.unprototyped_stack_args_unknown || site.outgoing_frame_bytes ||
+          fn.insts[site.call_inst_id].op != OP_CALL) continue;
+      uint32_t lo = 0u, hi = count;
+      while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2u;
+        if (targets[mid] < site.target) lo = mid + 1u;
+        else hi = mid;
+      }
+      if (lo == count || targets[lo] != site.target) continue;
+      const auto id = site.call_inst_id;
+      const auto* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[id] : find_snapshot(fn, id);
+      uint32_t frame_bytes = 0u;
+      bool mirror_guard = false;
+      site.unprototyped_stack_args_unknown = unknown_stack_args_may_read_store(
+          fn, id, snap, true, variant, false, scratch, frame_bytes, mirror_guard);
+      if (snap) bind_stack(site, *snap, frame_bytes, mirror_guard);
+    }
   }
 
   // #10016 / 4924499392, test_x8_repeated_target_vectors. After a
