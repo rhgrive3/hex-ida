@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 350,
+    "unresolved": 337,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
     "limited_execution_retained": 5,
@@ -26,7 +26,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 67,
+    "reviewed_unresolved_round2": 62,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
     "bounded_execution_retained_round24": 1,
@@ -58,7 +58,9 @@
     "contract_reconciled_round29": 2,
     "contract_reconciled_round30": 2,
     "bounded_execution_repaired_round30": 1,
-    "bounded_execution_repaired_round31": 2
+    "bounded_execution_repaired_round31": 2,
+    "bounded_execution_retained_round32": 16,
+    "contract_reconciled_round32": 2
   },
   "batches": {
     "4": {
@@ -983,7 +985,27 @@
       "blob": "df6af5fa4954b8f72814f003117b1aa7ce66881f",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round32",
+      "note": "Original frame c5568777 hashes to e7CPn9H2…; PR/main frame 5cf242c8 hashes to 48hn2f8z…. Recomputed SHA-256 on the actual buildFrameSrcdoc() inline script, verified its unique digest in current script-src, with unsafe-inline/eval absent. Old index against current frame fails. tests/index-csp-and-fonts.test.mjs passed; no browser CSP claim.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "df6af5fa4954b8f72814f003117b1aa7ce66881f",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "baseBlob": "df6af5fa4954b8f72814f003117b1aa7ce66881f",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "sourceBlob": "fd6fc38ae74e6c7ef12ade457b00e7280cbc6779",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "df6af5fa4954b8f72814f003117b1aa7ce66881f",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a01.mjs",
+            "blob": "2a86938b3bbd02a3e08287783b52f54a759b1c5d"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a01.mjs 99",
+        "checks": 4,
+        "note": "Original frame c5568777 hashes to e7CPn9H2…; PR/main frame 5cf242c8 hashes to 48hn2f8z…. Recomputed SHA-256 on the actual buildFrameSrcdoc() inline script, verified its unique digest in current script-src, with unsafe-inline/eval absent. Old index against current frame fails. tests/index-csp-and-fonts.test.mjs passed; no browser CSP claim."
+      }
     },
     {
       "batch": 5,
@@ -991,7 +1013,27 @@
       "blob": "dea72e76d43c4b1747ccb24216e8a302250856a7",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round32",
+      "note": "Search match score after Unicode lower-case expansion: İ_foo, İİHTTPHeader and camel/digit boundaries plus prefix, infix and no-match controls. Prior module fails on İ_foo (100 not 300); source, PR and main pass all 12.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "dea72e76d43c4b1747ccb24216e8a302250856a7",
+        "baseHead": "572e8e61e760f4c0f6ffda5417121c47cdc08d77",
+        "baseBlob": "a120f5218afb476c6512e52fcf3a59e9244d11e1",
+        "sourceHead": "5d087eddcdec6e9c3d79d430af473135cb0e51c6",
+        "sourceBlob": "5d068a9869c27b68be057863360465f3da910494",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "dea72e76d43c4b1747ccb24216e8a302250856a7",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a01.mjs",
+            "blob": "2a86938b3bbd02a3e08287783b52f54a759b1c5d"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a01.mjs 100",
+        "checks": 12,
+        "note": "Search match score after Unicode lower-case expansion: İ_foo, İİHTTPHeader and camel/digit boundaries plus prefix, infix and no-match controls. Prior module fails on İ_foo (100 not 300); source, PR and main pass all 12."
+      }
     },
     {
       "batch": 9,
@@ -1149,7 +1191,27 @@
       "blob": "e395668453e11ca03f831e58738abce785e321a4",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round32",
+      "note": "JS custom ABI pair parse, NONE args, kind×width×arg/return checks, serialized omitted widths, FP/LR opt-in for scalar and high pair register, args and returns, stack intervals and uint16 purge cap. Base and main accept an extra colon; source and PR reject it and pass all 231.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "e395668453e11ca03f831e58738abce785e321a4",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "baseBlob": "e0dac6636577609fd08b5c9d7f0547aa0544fed6",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "sourceBlob": "cce230e06af4ac825a6d28e21d39c24bf872c683",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "e0dac6636577609fd08b5c9d7f0547aa0544fed6",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a01.mjs",
+            "blob": "2a86938b3bbd02a3e08287783b52f54a759b1c5d"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a01.mjs 114",
+        "checks": 231,
+        "note": "JS custom ABI pair parse, NONE args, kind×width×arg/return checks, serialized omitted widths, FP/LR opt-in for scalar and high pair register, args and returns, stack intervals and uint16 purge cap. Base and main accept an extra colon; source and PR reject it and pass all 231."
+      }
     },
     {
       "batch": 8,
@@ -1157,7 +1219,27 @@
       "blob": "e395668453e11ca03f831e58738abce785e321a4",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round32",
+      "note": "Export 192B with non-finite, empty and malformed VAs, integer/string controls; purge amount × USERPURGE flag. Prior module and main throw on NaN; source and PR serialize 0 and pass all 21.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "e395668453e11ca03f831e58738abce785e321a4",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "baseBlob": "e0dac6636577609fd08b5c9d7f0547aa0544fed6",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "sourceBlob": "bfd97469916e1e081a360bf04e03168dc63f3aae",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "e0dac6636577609fd08b5c9d7f0547aa0544fed6",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a01.mjs",
+            "blob": "2a86938b3bbd02a3e08287783b52f54a759b1c5d"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a01.mjs 115",
+        "checks": 21,
+        "note": "Export 192B with non-finite, empty and malformed VAs, integer/string controls; purge amount × USERPURGE flag. Prior module and main throw on NaN; source and PR serialize 0 and pass all 21."
+      }
     },
     {
       "batch": 5,
@@ -1165,7 +1247,27 @@
       "blob": "38b213afd68838b0bcd3656571bcdb6e85328300",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round32",
+      "note": "Invalid VAs and view offsets rejected/preserved, including Uint32Array and DataView over a 32-byte slice. The old split of cold+primary contradicts registered A08-17 (tests/audit-fix-lane04.test.mjs, passed): mergedCount=1 with PRIMARY promotion and interior owner 0x1010 retained on both sides through export/import. Historical source returns 0 merges, base accepts invalid VA. PR and main pass all 31.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "38b213afd68838b0bcd3656571bcdb6e85328300",
+        "baseHead": "572e8e61e760f4c0f6ffda5417121c47cdc08d77",
+        "baseBlob": "fdf4ebabbf975b6641978502518891e8735146e7",
+        "sourceHead": "5d087eddcdec6e9c3d79d430af473135cb0e51c6",
+        "sourceBlob": "26e16063aee1b1b2edc3707a5ffa042ccea43238",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "38b213afd68838b0bcd3656571bcdb6e85328300",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a01.mjs",
+            "blob": "2a86938b3bbd02a3e08287783b52f54a759b1c5d"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a01.mjs 116",
+        "checks": 31,
+        "note": "Invalid VAs and view offsets rejected/preserved, including Uint32Array and DataView over a 32-byte slice. The old split of cold+primary contradicts registered A08-17 (tests/audit-fix-lane04.test.mjs, passed): mergedCount=1 with PRIMARY promotion and interior owner 0x1010 retained on both sides through export/import. Historical source returns 0 merges, base accepts invalid VA. PR and main pass all 31."
+      }
     },
     {
       "batch": 8,
@@ -1205,7 +1307,27 @@
       "blob": "e850af501eb5173d76f722ead0f3a90707ad34a3",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round32",
+      "note": "HSIG1 default and alias arch normalization, unknown arch and invalid lengths, every 4..32 x64 length and ARM64 alignment on encode AND decode with independently re-checksummed bad lengths. Historical base accepts unknown arch. Source, PR and main pass 94.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "e850af501eb5173d76f722ead0f3a90707ad34a3",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "baseBlob": "b1062b9a2f5032df211b4884b9c35f1dd0e84299",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "sourceBlob": "e3c1c1cfbac8a4ade38b462babf0e022491c0ea6",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "f0b49dd57f2678998b20f63c895a7fe181d81dc1",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a01.mjs",
+            "blob": "2a86938b3bbd02a3e08287783b52f54a759b1c5d"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a01.mjs 121",
+        "checks": 94,
+        "note": "HSIG1 default and alias arch normalization, unknown arch and invalid lengths, every 4..32 x64 length and ARM64 alignment on encode AND decode with independently re-checksummed bad lengths. Historical base accepts unknown arch. Source, PR and main pass 94."
+      }
     },
     {
       "batch": 6,
@@ -1213,7 +1335,27 @@
       "blob": "e850af501eb5173d76f722ead0f3a90707ad34a3",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round32",
+      "note": "HSIG1 UTF-8 byte length 65535 round-trips and 65536 rejects; all 4..32 ARM64/x64 prologue lengths and re-checksummed misaligned ARM64 decode. Historical base accepts oversized name; source, PR and main pass 81.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "e850af501eb5173d76f722ead0f3a90707ad34a3",
+        "baseHead": "c0c2d426c9c731d9a1b7462d38b2cfde69e7ff4c",
+        "baseBlob": "b1062b9a2f5032df211b4884b9c35f1dd0e84299",
+        "sourceHead": "2544ec0872fd2495f58d730a29deccbe10203f46",
+        "sourceBlob": "497c05eade7ce97917fc710aef71f2443ea2f0a8",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "f0b49dd57f2678998b20f63c895a7fe181d81dc1",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a01.mjs",
+            "blob": "2a86938b3bbd02a3e08287783b52f54a759b1c5d"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a01.mjs 122",
+        "checks": 81,
+        "note": "HSIG1 UTF-8 byte length 65535 round-trips and 65536 rejects; all 4..32 ARM64/x64 prologue lengths and re-checksummed misaligned ARM64 decode. Historical base accepts oversized name; source, PR and main pass 81."
+      }
     },
     {
       "batch": 8,
@@ -1221,7 +1363,27 @@
       "blob": "e850af501eb5173d76f722ead0f3a90707ad34a3",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round32",
+      "note": "All 4..32 prologue lengths on ARM64/x64; for each non-multiple of four reject both ARM64 encode and decode with repaired FNV checksum. Historical base encodes length 5; source, PR and main pass 79.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "testedBlob": "e850af501eb5173d76f722ead0f3a90707ad34a3",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "baseBlob": "b1062b9a2f5032df211b4884b9c35f1dd0e84299",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "sourceBlob": "a980b6bde95d86ce70c6e380b1ac24970863030a",
+        "main": "73fdff23f883f15ab6a9629ad1e15a57df7d9593",
+        "mainBlob": "f0b49dd57f2678998b20f63c895a7fe181d81dc1",
+        "replay": [
+          {
+            "path": "docs/audit/repro-pr-9993-a01.mjs",
+            "blob": "2a86938b3bbd02a3e08287783b52f54a759b1c5d"
+          }
+        ],
+        "command": "node docs/audit/repro-pr-9993-a01.mjs 123",
+        "checks": 79,
+        "note": "All 4..32 prologue lengths on ARM64/x64; for each non-multiple of four reject both ARM64 encode and decode with repaired FNV checksum. Historical base encodes length 5; source, PR and main pass 79."
+      }
     },
     {
       "batch": 6,
@@ -1511,7 +1673,18 @@
       "blob": "4652f04e1112bbc6a827e590f834ad162f18b79a",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round32",
+      "note": "Batch 4 Swift interface parsing contracts retained: repeated ownership modifiers, nested comments and depth limit, string-literal parentheses, closure arguments, failable initializer, and async/rethrows. The historical base fails the focused replay; source, main, and pinned PR pass.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorBlob": "cfa02a87481e83835855c9f6bd1d4acdc7710a7a",
+        "sourceBlob": "9d7edbd6f915e889027f2c4aa2ad868896fa6fad",
+        "mainBlob": "95dd93debc8796ff7525d5fc1bed18d7f0824389",
+        "testedBlob": "2cec09c1807eccd124c905f0a479da9d5f92d974",
+        "replay": "docs/audit/repro-pr-9993-b-swift4.mjs",
+        "replayBlob": "19ef61514f5fda1d244fad46a1d2f7769acd8639",
+        "assertions": 15
+      }
     },
     {
       "batch": 6,
@@ -6125,7 +6298,18 @@
       "blob": "79388aaa85a1a3b20c576378f75a657320342f5e",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round32",
+      "note": "AAPCS64 64/128-bit explicit long double vectors agree with independent v0 FP assertions; 5 spelling/qualifier pairs x scalar and pointer discrimination cover arguments and both return sites. Both main and PR pass. ABI suite 9/9, including 166 bundled wasm vectors plus a separately compiled bridge (LLVM 19).",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "unresolved",
+        "base": "873d81125f5baa147fdfd77b45e1e56f61bbbdc1",
+        "source": "004b54ef92576dac7d7cfe1b19953eed77158ed6",
+        "pr": "79388aaa85a1a3b20c576378f75a657320342f5e",
+        "main": "79388aaa85a1a3b20c576378f75a657320342f5e",
+        "replay": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "replayBlob": "32c422202e2309f0d01ac51a8391471d7c70fa98"
+      }
     },
     {
       "batch": 8,
@@ -6307,9 +6491,9 @@
       "blob": "655700071347aa8ecebc6bbbb50fa9042a8516d6",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round32",
       "round2Index": 97,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "All 5 EVEX broadcasts classified SIMD; 2 arithmetic controls FP. Existing independent 1,487-witness replay checks 43 promoted families including all 6 four-register accumulates, complete register groups, no spurious MXCSR/#XM on broadcasts. Main fails vbroadcastf32x4 and omits accumulator read on v4fmaddps #755; PR passes both.",
       "round2Evidence": {
         "sourceSha": "655700071347aa8ecebc6bbbb50fa9042a8516d6",
         "edits": [
@@ -6324,7 +6508,18 @@
       },
       "round3Id": "r97",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "base": "ed462c975308a124d925ca77f4527d9177e2bce2",
+        "source": "71a547f5ae6742afae60b93cb617a4a9d87145ab",
+        "pr": "655700071347aa8ecebc6bbbb50fa9042a8516d6",
+        "main": "ed462c975308a124d925ca77f4527d9177e2bce2",
+        "replay": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "replayBlob": "32c422202e2309f0d01ac51a8391471d7c70fa98",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 8,
@@ -6332,7 +6527,18 @@
       "blob": "655700071347aa8ecebc6bbbb50fa9042a8516d6",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round32",
+      "note": "All 5 EVEX broadcasts classified SIMD; 2 arithmetic controls FP. Existing independent 1,487-witness replay checks 43 promoted families including all 6 four-register accumulates, complete register groups, no spurious MXCSR/#XM on broadcasts. Main fails vbroadcastf32x4 and omits accumulator read on v4fmaddps #755; PR passes both.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "unresolved",
+        "base": "ed462c975308a124d925ca77f4527d9177e2bce2",
+        "source": "ca592a42f5918c6d11c187d604ed116d91731efd",
+        "pr": "655700071347aa8ecebc6bbbb50fa9042a8516d6",
+        "main": "ed462c975308a124d925ca77f4527d9177e2bce2",
+        "replay": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "replayBlob": "32c422202e2309f0d01ac51a8391471d7c70fa98"
+      }
     },
     {
       "batch": 8,
@@ -6340,9 +6546,9 @@
       "blob": "4bae6e85e1bf95d7afc0dde4852316bddcb277db",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round32",
       "round2Index": 98,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "EMMS preserves and FEMMS invalidates physical x87 stack data, both write fptw. Raw or metadata LOCK remains partial. Main misses FEMMS stack write; PR passes both forms and both negative input variants.",
       "round2Evidence": {
         "sourceSha": "4bae6e85e1bf95d7afc0dde4852316bddcb277db",
         "edits": [
@@ -6357,7 +6563,18 @@
       },
       "round3Id": "r98",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "base": "0c8a739b3a0f3270d54f7a985f9e2efc8847c861",
+        "source": "be906e203858560ebc505dfc3d05082ffa2863ff",
+        "pr": "4bae6e85e1bf95d7afc0dde4852316bddcb277db",
+        "main": "0c8a739b3a0f3270d54f7a985f9e2efc8847c861",
+        "replay": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "replayBlob": "32c422202e2309f0d01ac51a8391471d7c70fa98",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 8,
@@ -6395,9 +6612,9 @@
       "blob": "01c8e546b0dd602c57d8282d397d393727f75140",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round32",
       "round2Index": 100,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "LEA preserves f0 displacement, rejects 4 raw LOCK forms including after REX plus metadata-only LOCK. Public dispatch and owner retain partial; main misses raw LOCK.",
       "round2Evidence": {
         "sourceSha": "01c8e546b0dd602c57d8282d397d393727f75140",
         "edits": [
@@ -6412,7 +6629,18 @@
       },
       "round3Id": "r100",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "base": "873eb1522196f9e95949c449505ce444bd623bbf",
+        "source": "527318a2c7271e51179c0f9b7e35f904607a0e59",
+        "pr": "01c8e546b0dd602c57d8282d397d393727f75140",
+        "main": "873eb1522196f9e95949c449505ce444bd623bbf",
+        "replay": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "replayBlob": "32c422202e2309f0d01ac51a8391471d7c70fa98",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 8,
@@ -6420,9 +6648,9 @@
       "blob": "b4d10de425bc8b2c53add1b3bf8c962f36208ba2",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round32",
       "round2Index": 101,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "All 4 EVEX embedded rounding codes keep a 512-bit packed register path; memory control maps to 128/256/512/invalid. VZERO prefix and vvvv checks, VPSRLW mixed-width rejection pass; main misclassifies LL=00 embedded rounding as 128.",
       "round2Evidence": {
         "sourceSha": "b4d10de425bc8b2c53add1b3bf8c962f36208ba2",
         "edits": [
@@ -6437,7 +6665,18 @@
       },
       "round3Id": "r101",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "base": "8867d62a01d6ac2e81f5bd7dcb1a92465719ad57",
+        "source": "6e3d7952899ed74b3bc279acdd95bec1177337df",
+        "pr": "b4d10de425bc8b2c53add1b3bf8c962f36208ba2",
+        "main": "6ff72995e4dc2271d144a5dd1316becccf53e1e5",
+        "replay": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "replayBlob": "32c422202e2309f0d01ac51a8391471d7c70fa98",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 8,
@@ -8041,10 +8280,21 @@
       "blob": "5f93163966e1556aa433729f32838bf1bb817d0d",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round32",
       "round3Id": "n42",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "AAPCS64 64/128-bit explicit long double vectors agree with independent v0 FP assertions; 5 spelling/qualifier pairs x scalar and pointer discrimination cover arguments and both return sites. Both main and PR pass. ABI suite 9/9, including 166 bundled wasm vectors plus a separately compiled bridge (LLVM 19).",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "unresolved",
+        "base": "4a58aa7352cc111eb8d126c8e43f977a27a33451",
+        "source": "6ca6b74d7cda262f773ad392eb86badd744f6f15",
+        "pr": "5f93163966e1556aa433729f32838bf1bb817d0d",
+        "main": "5f93163966e1556aa433729f32838bf1bb817d0d",
+        "replay": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "replayBlob": "32c422202e2309f0d01ac51a8391471d7c70fa98"
+      }
     },
     {
       "batch": 8,
@@ -8077,9 +8327,9 @@
       "blob": "bd8b48b70c435bc7f11d114bc2408a43e0d492f7",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round32",
       "round2Index": 126,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "112 ROL/ROR memory cases over widths 8/16/32/64 and counts 0..255 (14 samples each), distinguishing mask zero from modulo zero via read/write and CF/OF. Both main and PR pass. PR fixture covers both 8 and 32 explicitly.",
       "round2Evidence": {
         "sourceSha": "bd8b48b70c435bc7f11d114bc2408a43e0d492f7",
         "edits": [
@@ -8094,7 +8344,18 @@
       },
       "round3Id": "r126",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "reviewed_unresolved_round2",
+        "base": "839e150cefd5cd7b5ced38177704fd4e99c6ca71",
+        "source": "9b00b7377ef71b1b7209c9056fd2c2f2454bc546",
+        "pr": "bd8b48b70c435bc7f11d114bc2408a43e0d492f7",
+        "main": "898ab6430f27e63b23a2ae5380aed46723f88651",
+        "replay": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "replayBlob": "32c422202e2309f0d01ac51a8391471d7c70fa98",
+        "priorNote": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test."
+      }
     },
     {
       "batch": 8,
@@ -8102,10 +8363,21 @@
       "blob": "109b60c5994a2e2d99dc323c50e574d935ccd067",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round32",
       "round3Id": "n30",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "72 DWARF v5 format/unit/root combinations, all 6 unit types x DWARF32/64 x 6 tags. Both main and PR accept DW_TAG_partial_unit 0x3c, reject nonunit 0x12 from earlier patch; valid DIE offsets and invalid roots tested.",
+      "round32Evidence": {
+        "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+        "priorDisposition": "unresolved",
+        "base": "2d0a6802765f47d4540cffd0081ca37a47c0e5ed",
+        "source": "a915f285d8e08a624c64ecab5d525ea6bd58c5e5",
+        "pr": "109b60c5994a2e2d99dc323c50e574d935ccd067",
+        "main": "109b60c5994a2e2d99dc323c50e574d935ccd067",
+        "replay": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "replayBlob": "32c422202e2309f0d01ac51a8391471d7c70fa98"
+      }
     },
     {
       "batch": 4,
@@ -8665,5 +8937,44 @@
       "blob": "15325b16da29d96648784476074bc63e53f4ef5c"
     },
     "execution": "Node v24.24.0, same test files and imports with three provisional source blobs substituted for baseline. tests/phase7/pointsto/lattice-laws.test.mjs (e01715d44723534ea9735e36ec8f0f639b634db4) 18/20 -> 20/20. tests/v6-track06-til-hub.test.mjs (f257e631ef46724db098b859598fdcb3d5dee4cd) 22/25 -> 25/25. Round31 current 315 range results and 91 editor cases. Prior range and isolated hex checks each failed on first mismatch. No runtime edits in this round."
+  },
+  "round32": {
+    "head": "927c1864c4cc9d9730ff14821d7993b94f13d69a",
+    "previousLedger": "fc307587254ac406f2cc9c4699e07622bcec58c5",
+    "resolvedUnresolved": 18,
+    "resolvedProvisional": 0,
+    "remaining": 399,
+    "provisional": 1,
+    "execution": "Node 24.24.0: Swift replay 15, targeted Swift tests 8/8, C1 replay 7 groups, supplementary regression files 106/106 and AAPCS64 WASM parity 9/9 (Clang 19.1.7, 166 vectors). Round31 replay 315 range results and 91 editor cases. A01 replay 553 checks across eight ledger rows (two explicit contract reconciliations). No runtime edits in this batch; no formal CI asserted for this ledger update.",
+    "browserQuotaFollowup": {
+      "runtime": "Headless Chromium 159.0.8154.59, disposable blank file origin",
+      "productionBlob": "7b4362b8ef621e15f172935bddb9e84a217725d0",
+      "extractedAssertions": 24,
+      "productionModuleAssertions": 14,
+      "integration": "Full DeltaSessionStore module, actual public save/load/listRecent on native localStorage with IndexedDB disabled. A valid 252114-byte record hit real QuotaExceededError under unrelated storage pressure; eviction bookkeeping and recents stayed consistent. Configured total-cap rejection did not evict existing records. This supplements an already-closed row; no new row counted for quota."
+    },
+    "replays": [
+      {
+        "path": "docs/audit/repro-pr-9993-b-swift4.mjs",
+        "blob": "19ef61514f5fda1d244fad46a1d2f7769acd8639",
+        "scope": "one Swift interface row"
+      },
+      {
+        "path": "docs/audit/repro-pr-9993-c-projection.mjs",
+        "blob": "32c422202e2309f0d01ac51a8391471d7c70fa98",
+        "scope": "nine ABI, EVEX, x87, LEA, SIMD, rotate and DWARF5 rows",
+        "commands": [
+          "node docs/audit/repro-pr-9993-c-projection.mjs",
+          "node --test tests/abi/arm64-abi-wasm-js-conformance.test.mjs",
+          "node --test tests/machine-effects/x86-long64-control-denominator.test.mjs tests/phase5/integration/x86-cross-lane.test.mjs tests/phase7/debug/dwarf5-unit-type-header-3810.test.mjs tests/semantic-v2/x86-evex-43-independent-audit.test.mjs tests/issue-9993-review-semantic-regressions.test.mjs tests/phase5/effects/int-control/shift-mul-div.test.mjs"
+        ]
+      },
+      {
+        "path": "docs/audit/repro-pr-9993-a01.mjs",
+        "blob": "2a86938b3bbd02a3e08287783b52f54a759b1c5d",
+        "scope": "eight UI, custom ABI, chunk and signature rows",
+        "command": "node docs/audit/repro-pr-9993-a01.mjs"
+      }
+    ]
   }
 }
