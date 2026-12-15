@@ -2326,12 +2326,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   }
 
   // #10016, test_x8_repeated_target_vectors. A conditional BL
-  // leaves a PHI of entry V0 and clobbered V0 at the next BL. Require
-  // every site of the target to supply the same entry bank before
-  // extending its prototype, regardless of block order.
+  // leaves a PHI of entry V0 and clobbered V0 at the next BL. The
+  // clobber alone cannot rule out a target that stores D0 through
+  // X8 and preserves D0. Keep the observed entry inputs for that
+  // target's GP-only sites, including on the path skipping the BL.
+  // Actual FP definitions are not eligible for indirect_result_offset.
+  // This is still a guessed signature (HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS).
   uint32_t result_count = 0u;
-  for (uint32_t j = 0u; j < k; ++j)
+  for (uint32_t j = 0u; j < k; ++j) {
+    sites[j].pass_entry_vectors = sites[j].forwards_entry_vectors;
     if (sites[j].indirect_result_offset < 0) ++result_count;
+  }
   if (result_count > 1u) {
     auto** group = out_arena.alloc<SsaCallSite*>(result_count);
     if (!group) return HEX_ERR_OOM;
@@ -2343,13 +2348,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     });
     for (uint32_t begin = 0u; begin < result_count;) {
       uint32_t end = begin;
-      bool all_forward = true;
+      bool have_entry = false;
       while (end < result_count && group[end]->target == group[begin]->target) {
-        all_forward &= group[end++]->forwards_entry_vectors;
+        have_entry |= group[end++]->forwards_entry_vectors;
       }
-      if (!all_forward) {
-        for (uint32_t j = begin; j < end; ++j) group[j]->forwards_entry_vectors = false;
-      }
+      for (uint32_t j = begin; j < end; ++j) group[j]->pass_entry_vectors = have_entry;
       begin = end;
     }
   }

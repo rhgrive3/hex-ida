@@ -7415,7 +7415,9 @@ static void test_x8_repeated_target_vectors() {
     CHECK(b.table.count == 2u);
     CHECK(b.table.sites[0].indirect_result_offset == -40);
     CHECK(b.table.sites[1].indirect_result_offset == -40);
-    CHECK(b.table.sites[0].forwards_entry_vectors == !same);
+    CHECK(b.table.sites[0].forwards_entry_vectors);
+    CHECK(b.table.sites[0].pass_entry_vectors);
+    CHECK(b.table.sites[1].pass_entry_vectors == same);
     CHECK(!b.table.sites[1].forwards_entry_vectors);
 
     // Only one path calls the first target. At the join, V0 is a PHI
@@ -7438,9 +7440,11 @@ static void test_x8_repeated_target_vectors() {
     IrV2Result r{};
     CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
     CHECK(std::strstr(r.text, "swift_indirect_result"));
-    CHECK((std::strstr(r.text, "in_q0_q3") != nullptr) == !same);
-    CHECK(std::strstr(r.text, "sub_100098(stack_frame + 8, a2"));
-    CHECK(std::strstr(r.text, same ? "sub_100098(stack_frame + 8, v1);"
+    CHECK(std::strstr(r.text, "hex_ret_v128x4_t in_q0_q3, hex_ret_v128x4_t in_q4_q7)"));
+    CHECK(std::strstr(r.text, "sub_100098(stack_frame + 8, a2, in_q0_q3, in_q4_q7);"));
+    // A callee that stores D0 to [X8+16] and leaves D0 unchanged
+    // must see 3.5 on both paths, including with automatic zero-init.
+    CHECK(std::strstr(r.text, same ? "sub_100098(stack_frame + 8, v1, in_q0_q3, in_q4_q7);"
                                    : "sub_1000AC(stack_frame + 8, v1);"));
   }
 }

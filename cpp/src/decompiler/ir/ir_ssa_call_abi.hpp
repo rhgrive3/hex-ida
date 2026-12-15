@@ -122,7 +122,8 @@ struct SsaCallSite {
   // An unprototyped call may observe a reaching callee-save-derived stack store.
   bool unprototyped_stack_args_unknown;
   bool indirect_result_unknown;  // X8 points at a subsequently read local object.
-  bool forwards_entry_vectors;  // V0..V7 all reach the call unchanged.
+  bool forwards_entry_vectors;  // V0..V7 all reach this call unchanged.
+  bool pass_entry_vectors;      // Common inferred ABI for the direct target.
   // Negative entry-SP displacement for a direct, register-only call
   // whose X8 buffer is independent of the explicit GP arguments.
   int64_t indirect_result_offset;

@@ -1749,7 +1749,7 @@ struct LoweringCtx {
         // Two homogeneous groups of four Q registers preserve all
         // unknown lanes without guessing scalar widths or consuming GP
         // slots. Never append them after existing FP parameters.
-        const bool forward = site->forwards_entry_vectors && !has_entry_fp_param;
+        const bool forward = site->pass_entry_vectors && !has_entry_fp_param;
         if (forward) {
           uint16_t bit = 0u;
           const CType group = ret_struct_ctype(kRetPlanHvaV128, 4u, &bit);
