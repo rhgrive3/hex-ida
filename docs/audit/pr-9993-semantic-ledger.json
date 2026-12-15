@@ -17,8 +17,9 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 232,
+    "unresolved": 231,
     "static_intent_retained": 20,
+    "contract_reconciled_round47": 1,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
     "bounded_execution_retained_round34": 23,
@@ -49,7 +50,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 38,
+    "reviewed_unresolved_round2": 37,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -66,6 +67,7 @@
     "contract_reconciled_round30": 2,
     "contract_reconciled_round8": 2,
     "bounded_execution_repaired_round45": 1,
+    "bounded_execution_repaired_round47": 1,
     "contract_reconciled_round12": 2,
     "bounded_execution_retained_round44": 2,
     "bounded_execution_retained_round5": 4,
@@ -132,10 +134,10 @@
       "total": 86,
       "selected": 33,
       "static": 7,
-      "fixed": 8,
+      "fixed": 9,
       "retained": 15,
       "provisional": 0,
-      "reviewedOpen": 16,
+      "reviewedOpen": 15,
       "notSelectedOpen": 40
     },
     "8": {
@@ -153,10 +155,10 @@
       "selected": 25,
       "static": 6,
       "fixed": 5,
-      "retained": 17,
+      "retained": 18,
       "provisional": 0,
       "reviewedOpen": 8,
-      "notSelectedOpen": 27
+      "notSelectedOpen": 26
     }
   },
   "execution": {
@@ -684,7 +686,17 @@
       "blob": "b737d9b11b53ee5c1b402f5b1a2d9decef5728bb",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round47",
+      "round47Evidence": {
+        "scope": "A57: built-in type names, qualifiers and pointer levels; keep current width and explicit spelling contracts",
+        "baseBlob": "b637ef218067850c5ddc33a5553ca0e8c00a738a",
+        "originalBlob": "4b16c446ff1065626057e64cee34381417e8dc1e",
+        "mainBlob": "3897223d4220a1157d8b9354418524ddfce9fe4e",
+        "testedBlob": "96a22a704f3640e6ab86a9f348f1ed28e9a271c4",
+        "replay": "cpp/tests/test_ir_ctype_bridge_native.cpp",
+        "replayBlob": "92d5257521405dee0e20d9882c09f19159d3ad3d",
+        "matrix": "Original and current agree on 1032 core observations; preserve 24 explicit long spelling and 72 qualifier normalization observations according to the existing test contract. Native test passes 161 checks."
+      }
     },
     {
       "batch": 8,
@@ -5280,7 +5292,7 @@
       "blob": "c65fcc917f82f0666ca7ec3e2b1be9fe53fd3785",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round47",
       "round2Index": 40,
       "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
       "round2Evidence": {
@@ -5297,7 +5309,17 @@
       },
       "round3Id": "r40",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round47Evidence": {
+        "scope": "B265: committed comparison display ordering with attached and detached labels",
+        "baseBlob": "13534bb95b0d3ed675609de56e934f4db66cb11c",
+        "originalBlob": "aa94adc6454b1b0556c5e326bf8e89aa812e943a",
+        "mainBlob": "e05b5efb9ccdc894ff72ba3f4b10523208e7c4b6",
+        "testedBlob": "f7a207004c377edb31ccae6dcfe7f81886c8b4d8",
+        "replay": "tests/phase8/provenance/issue-9993-comparison-display-order.test.mjs",
+        "replayBlob": "c2f9292b173986e72ffddf14911cd6bfcb4ce21c",
+        "matrix": "4,836 original versus patched observations, all matched. Attached comparisons use block order; detached use a strict numeric interval as originally implemented. 12/12 synthetic mutants detected, 10 provenance tests passed."
+      }
     },
     {
       "batch": 4,
@@ -11112,5 +11134,14 @@
     "remaining": 270,
     "provisional": 0,
     "execution": "A129 (complete synthetic declaration matrix and isolated fix) and B242 (conditional display and balanced expression recognition). Both original changes fully verified. Partial or disputed findings remain open."
+  },
+  "round47": {
+    "head": "af4f5406a8909fe47b7a424f72db6a2a32f45a3e",
+    "previousLedger": "7a5b9aee58688e8cec7281bcb321c0c030817f19",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 268,
+    "provisional": 0,
+    "execution": "A57 native type names and qualifiers with the current display contract; B265 preserve actual within-block comparison order and historical detached-label fallback. Partial rows remain open."
   }
 }

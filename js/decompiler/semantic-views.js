@@ -463,57 +463,48 @@ function projectCommittedSnapshotViews(ir, writer) {
  * collapsing register/cast provenance (which would break threshold evidence).
  */
 function projectCommittedComparisonViews(ir, writer) {
-  // Index the last preceding memory barrier once per block (O(N) per block).
-  const blockIndices = new Map();
+  // Source row numbers are display labels. They need not be unique or ordered.
+  // Use the actual preceding barrier for each comparison in a block, including
+  // a barrier with no display row. Index once rather than scanning per argument.
+  const indices = new Map();
   const indexBlock = (block) => {
-    let entry = blockIndices.get(block);
-    if (entry) return entry;
-    const positions = new Map(), preceding = [];
-    let barrier = null, rowMonotonic = true, prevRow = -Infinity;
+    if (indices.has(block)) return indices.get(block);
+    const preceding = new Map();
+    let barrier = null;
     for (const inst of block.insts || []) {
-      if (!positions.has(inst)) positions.set(inst, preceding.length);
-      if (inst.row != null) {
-        const r = Number(inst.row);
-        if (r < prevRow) rowMonotonic = false;
-        prevRow = r;
-      }
-      preceding.push(barrier);
+      if (inst.op === OP.CMP && !preceding.has(inst)) preceding.set(inst, barrier);
       if (isMemoryBarrier(inst)) barrier = inst;
     }
-    blockIndices.set(block, entry = { positions, preceding, rowMonotonic });
-    return entry;
+    indices.set(block, preceding);
+    return preceding;
+  };
+  const matches = (inst, value) => inst?.op === OP.STORE && inst.loc?.kind !== MK.UNKNOWN
+    && inst.row != null && sameExactView(inst.args?.[0]?.value, value);
+  // A detached comparison has no position. Preserve the old row fallback:
+  // take the last matching entry in list order, unless an intervening row
+  // contains a barrier. Equal endpoint rows are not strictly between them.
+  const detachedStore = (block, row, value) => {
+    let selected = null, latestRow = -Infinity;
+    for (const inst of block.insts || []) {
+      if (!isMemoryBarrier(inst)) continue;
+      const r = Number(inst.row);
+      if (!(r < row)) continue;
+      if (r > latestRow) latestRow = r;
+      if (matches(inst, value)) selected = inst;
+    }
+    return selected && Number(selected.row) === latestRow ? selected : null;
   };
   for (const cmp of ir?.instructions || []) {
     if (cmp.op !== OP.CMP || cmp.row == null) continue;
     const block = ir.blocks?.[cmp.block];
     if (!block) continue;
-    const insts = block.insts || [], cmpRow = Number(cmp.row);
-    const { positions, preceding, rowMonotonic } = indexBlock(block);
-    const cmpPos = positions.get(cmp) ?? -1;
-    let lastBarrier = null;
-    if (rowMonotonic && cmpPos >= 0) {
-      lastBarrier = preceding[cmpPos];
-    } else {
-      let bestRow = -Infinity, bestPos = -1, lastNullBarrierPos = -1;
-      for (let i = 0; i < insts.length; i++) {
-        const inst = insts[i];
-        if (!isMemoryBarrier(inst)) continue;
-        if (inst.row == null) {
-          if (cmpPos < 0 || i < cmpPos) lastNullBarrierPos = i;
-          continue;
-        }
-        const r = Number(inst.row);
-        if (r > cmpRow || (r === cmpRow && !(cmpPos >= 0 && i < cmpPos))) continue;
-        if (r >= bestRow) { bestRow = r; bestPos = i; lastBarrier = inst; }
-      }
-      if (lastBarrier && lastNullBarrierPos > bestPos) lastBarrier = null;
-    }
+    const preceding = indexBlock(block);
+    const lastBarrier = preceding.get(cmp);
     for (let index = 0; index < (cmp.args?.length ?? 0); index++) {
       const value = cmp.args[index]?.value;
       if (!value) continue;
-      const store = (lastBarrier?.op === OP.STORE && lastBarrier.loc?.kind !== MK.UNKNOWN
-        && lastBarrier.row != null && Number(lastBarrier.row) < cmpRow
-        && sameExactView(lastBarrier.args?.[0]?.value, value)) ? lastBarrier : null;
+      const store = !preceding.has(cmp) ? detachedStore(block, Number(cmp.row), value)
+        : matches(lastBarrier, value) ? lastBarrier : null;
       if (!store) continue;
       performView(ir, writer, cmp, 'project-committed-comparison-view', value, store.args[0].value,
         [value, store.args[0].value], [store], [block], () => {
