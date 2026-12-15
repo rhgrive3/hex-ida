@@ -97,4 +97,48 @@ test('#9993: a narrow signed operation uses its own sign bit, not the wider carr
   assert.doesNotMatch(printExpression({ ...add, bits: 8, signed: true }), /\^/);
 });
 
+test('#9993: legal preprocessing tokens can follow comments or use the C digraph', () => {
+  const body = ' ORCHARD (111111 + 222222 + 333333 + 444444 + 555555)';
+  for (const lead of ['/* note */ #define', '/**//**/ #define', '/* note\n */ #define', '%:define', '/* note */ %:define']) {
+    const raw = lead + body;
+    const expected = raw.split('\n');
+    const result = print(raw, 'directive');
+    assert.deepEqual(result.lines, expected, lead);
+    assert.equal(result.mapping[0].outputEndLine, expected.length);
+  }
+});
+
+test('#9993: continued literals and ordinary lines do not hide the next directive', () => {
+  const text = [
+    'const char *label = "orchard ' + '\\',
+    '/* literal %: not a directive";',
+    '// ordinary note with /* and %:',
+    'return first_quantity_that_is_long + second_quantity_that_is_long;',
+    '/* note */ #define PEARS (111111 + ' + '\\',
+    '    222222 + 333333 + 444444 + 555555 + 666666)',
+    'done();',
+  ];
+  const result = print(text.join('\n'));
+  assert.deepEqual(result.lines, [
+    ...text.slice(0, 3),
+    'return first_quantity_that_is_long +',
+    '    second_quantity_that_is_long;',
+    ...text.slice(4),
+  ]);
+});
+
+test('#9993: spliced comment markers establish the directive spelling on the next line', () => {
+  const text = [
+    '/' + '\\',
+    '* orchard',
+    '*/ %:define BASKET (111111 + 222222 + 333333 + 444444 + 555555)',
+    'return first_quantity_that_is_long + second_quantity_that_is_long;',
+  ];
+  assert.deepEqual(print(text.join('\n')).lines, [
+    ...text.slice(0, 3),
+    'return first_quantity_that_is_long +',
+    '    second_quantity_that_is_long;',
+  ]);
+});
+
 console.log('issue-5537 literal-safe C wrapping PASS');

@@ -757,11 +757,11 @@ function printExprBody(n, parentPrec, opts, ptrSet, ptrMemo) {
   }
 }
 
-function safeSeparatorIndexes(text, separator) {
+function scanCLine(text, separator, blockComment) {
   const indexes = [];
   let quote = null;
   let escaped = false;
-  let blockComment = false;
+  let firstToken = -1;
 
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index];
@@ -783,30 +783,35 @@ function safeSeparatorIndexes(text, separator) {
       }
       continue;
     }
-    if (char === '"' || char === "'") {
-      quote = char;
-      continue;
-    }
     if (char === '/' && next === '*') {
       blockComment = true;
       index += 1;
       continue;
     }
     if (char === '/' && next === '/') break;
-    if (text.startsWith(separator, index)) {
+    if (firstToken < 0 && /\S/.test(char)) firstToken = index;
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (separator && text.startsWith(separator, index)) {
       indexes.push(index);
       index += separator.length - 1;
     }
   }
-  return indexes;
+  return { indexes, blockComment, firstToken };
 }
 
-function splitLong(text, width, indent) {
-  if (text.trimStart().startsWith('#')) return [text];
+function beginsDirective(text, offset = 0) {
+  return text[offset] === '#' || text.startsWith('%:', offset);
+}
+
+function splitLong(text, width, indent, startsInComment) {
+  if (beginsDirective(text.trimStart())) return [text];
   if (text.length + indent.length <= width) return [text];
   const candidates = [' && ', ' || ', ', ', ' + ', ' - '];
   for (const sep of candidates) {
-    const indexes = safeSeparatorIndexes(text, sep);
+    const { indexes } = scanCLine(text, sep, startsInComment);
     if (indexes.length === 0) continue;
     const out = [];
     let start = 0;
@@ -825,6 +830,8 @@ export function printProgram(cAst, opts = {}) {
   const lines = [];
   const mapping = [];
   let continued = false;
+  let blockComment = false;
+  const splicedParts = [];
   for (const n of cAst?.body || []) {
     const indent = '    '.repeat(Math.max(0, n.indent || 0));
     const rawLines = String(n.text ?? '').split(/\r\n?|\n/);
@@ -835,8 +842,23 @@ export function printProgram(cAst, opts = {}) {
       const joinsNext = rawLine.endsWith('\\');
       if (continued || joinsNext) {
         lines.push(continued ? rawLine : indent + rawLine);
+        if (joinsNext) {
+          splicedParts.push(rawLine.slice(0, -1));
+        } else {
+          // Track comments after splicing, including markers split across
+          // physical lines and marker-like text inside continued strings.
+          splicedParts.push(rawLine);
+          blockComment = scanCLine(splicedParts.join(''), null, blockComment).blockComment;
+          splicedParts.length = 0;
+        }
       } else {
-        for (const chunk of splitLong(rawLine, width, indent)) lines.push(indent + chunk);
+        const startsInComment = blockComment;
+        const lex = blockComment || rawLine.includes('/*') ? scanCLine(rawLine, null, blockComment) : null;
+        blockComment = lex?.blockComment ?? false;
+        // Comments count as whitespace before the first preprocessing token.
+        const directive = lex && lex.firstToken >= 0 && beginsDirective(rawLine, lex.firstToken);
+        const chunks = directive ? [rawLine] : splitLong(rawLine, width, indent, startsInComment);
+        for (const chunk of chunks) lines.push(indent + chunk);
       }
       continued = joinsNext;
     }
