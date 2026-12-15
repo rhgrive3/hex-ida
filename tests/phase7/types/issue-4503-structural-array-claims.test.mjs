@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import { claimsConflict, createTypeClaim } from '../../../js/analysis/types/constraints.js';
 import { TypeConstraintGraph } from '../../../js/analysis/types/graph.js';
@@ -230,3 +232,14 @@ test('#9993: only an array of aliases can identify a differently named element t
 });
 
 console.log('issue-4503-structural-array-claims: ok');
+
+test('#9993 audit A130: synthetic union identity and width matrix', () => {
+  const script = fileURLToPath(new URL('../../../docs/audit/repro-pr-9993-a130.mjs', import.meta.url));
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const replay = spawnSync(process.execPath, [script, root], { encoding:'utf8', timeout:10000 });
+  assert.equal(replay.error, undefined);
+  assert.equal(replay.status, 0, replay.stderr + replay.stdout);
+  const result = JSON.parse(replay.stdout);
+  assert.equal(result.checks, 128);
+  assert.equal(result.pass, 128);
+});

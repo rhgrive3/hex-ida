@@ -15875,6 +15875,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/phase8/provenance/issue-9993-display-origin-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/phase8/provenance/forward.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

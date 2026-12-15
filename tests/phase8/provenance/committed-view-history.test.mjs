@@ -201,3 +201,27 @@ test('native x86 switch retains all rendered provenance and carried constants th
   assert.equal(history.isCurrent(), false);
   assert.ok(lines.every(line => readLineExpressionHistory(line, result.ir) === null));
 });
+
+test('#9993 audit B264: ignore a stale use but preserve a wide value with a live non-truncating role', () => {
+  const roles = [
+    ['stale', () => {}],
+    ['argument', (ret, value) => { ret.args = [{ value }]; }],
+    ['incoming', (ret, value) => { ret.incoming = [{ value }]; }],
+    ['condition', (ret, value) => { ret.conditionValue = value; }],
+    ['return target', (ret, value) => { ret.returnTargetValue = value; }],
+    ['address base', (ret, value) => { ret.addr = { base:value }; }],
+    ['address index', (ret, value) => { ret.addr = { index:value }; }],
+  ];
+  for (const bits of [8, 16, 32]) for (const [role, configure] of roles) {
+    const { ir } = fixture('phi', bits);
+    const phi = ir.instructions.find(inst => inst.op === 'phi');
+    const stale = phi.dst.uses.find(use => use.op === 'ret');
+    assert.ok(stale);
+    assert.ok(!stale.args.some(arg => arg?.value === phi.dst));
+    configure(stale, phi.dst);
+    projectSemanticViews(ir);
+    assert.equal(phi.op, role === 'stale' ? 'load' : 'phi', role + '/' + bits);
+    const events = readSemanticViewHistory(ir)?.events ?? [];
+    assert.equal(events.some(event => event.operation === 'project-committed-phi-snapshot'), role === 'stale', role);
+  }
+});

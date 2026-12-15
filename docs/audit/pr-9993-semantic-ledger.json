@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 234,
+    "unresolved": 233,
     "static_intent_retained": 20,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
@@ -29,6 +29,7 @@
     "bounded_execution_repaired_round31": 2,
     "limited_execution_retained": 5,
     "bounded_execution_repaired_round44": 3,
+    "bounded_execution_retained_round45": 3,
     "bounded_execution_repaired_round37": 4,
     "bounded_execution_retained_round35": 10,
     "contract_reconciled_round35": 1,
@@ -47,7 +48,7 @@
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 42,
+    "reviewed_unresolved_round2": 39,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -62,6 +63,7 @@
     "bounded_execution_retained_round28": 1,
     "contract_reconciled_round30": 2,
     "contract_reconciled_round8": 2,
+    "bounded_execution_repaired_round45": 1,
     "contract_reconciled_round12": 2,
     "bounded_execution_retained_round44": 2,
     "bounded_execution_retained_round5": 4,
@@ -99,9 +101,9 @@
       "selected": 48,
       "static": 25,
       "fixed": 11,
-      "retained": 52,
+      "retained": 53,
       "provisional": 0,
-      "reviewedOpen": 9,
+      "reviewedOpen": 8,
       "notSelectedOpen": 42
     },
     "5": {
@@ -109,9 +111,9 @@
       "selected": 35,
       "static": 15,
       "fixed": 3,
-      "retained": 19,
+      "retained": 20,
       "provisional": 0,
-      "reviewedOpen": 10,
+      "reviewedOpen": 9,
       "notSelectedOpen": 17
     },
     "6": {
@@ -128,10 +130,10 @@
       "total": 86,
       "selected": 33,
       "static": 7,
-      "fixed": 7,
+      "fixed": 8,
       "retained": 15,
       "provisional": 0,
-      "reviewedOpen": 17,
+      "reviewedOpen": 16,
       "notSelectedOpen": 40
     },
     "8": {
@@ -149,10 +151,10 @@
       "selected": 25,
       "static": 6,
       "fixed": 5,
-      "retained": 16,
+      "retained": 17,
       "provisional": 0,
       "reviewedOpen": 8,
-      "notSelectedOpen": 28
+      "notSelectedOpen": 27
     }
   },
   "execution": {
@@ -1738,7 +1740,29 @@
       "blob": "c2f00c13893545765ec996e97af80fb3dac9f05c",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round45",
+      "note": "All 5 batch 9 hunks exercised with ordinary synthetic declarations (32 pairs x both orders x direct and real graph = 128). Different named or both unnamed union members overlap, whether given as lists, fields or one of each; duplicate entries merge, alternative names and 16/32/64-bit types survive. Same-name position, size, alignment, member facts and type conflicts stay contradictory; ordinary structs do not inherit union rules. Parent and frozen main pass 80/128; original post-change passes 124/128, missing only a supplemental whole-aggregate alignment bound, retained by PR. PR passes 128/128; twelve independent local variants reversing the five hunks each fail. Parent/source constraints were independently substituted over fixed PR dependencies; frozen main and PR also ran against their own consumers. Not a historical full-tree replay.",
+      "round45Evidence": {
+        "base": "25776d0d1c95790b07e32772bcb42b2edef4e68f",
+        "source": "85e03349da863a1439a3d4a9da43e00b63fe68e7",
+        "main": "25776d0d1c95790b07e32772bcb42b2edef4e68f",
+        "pr": "c2f00c13893545765ec996e97af80fb3dac9f05c",
+        "testedBlob": "c2f00c13893545765ec996e97af80fb3dac9f05c",
+        "consumer": "js/analysis/types/graph.js",
+        "consumerBlob": "8eb2abdc1bb86a3cad8ba6898e113b94473dcfb0",
+        "replay": "docs/audit/repro-pr-9993-a130.mjs",
+        "replayBlob": "c9225045824fcecdc2f11d53043e6c38eb81f161",
+        "registeredWrapper": "tests/phase7/types/issue-4503-structural-array-claims.test.mjs",
+        "wrapperBlob": "bd40edd1198020cb8e0ee65c0d43d664e2cf8bd6",
+        "comparisons": {
+          "cases": 128,
+          "basePass": 80,
+          "originalPass": 124,
+          "mainPass": 80,
+          "presentPass": 128,
+          "mutationsDetected": 12
+        }
+      }
     },
     {
       "batch": 4,
@@ -4968,9 +4992,9 @@
       "blob": "348e32f5ce71adf4eff0d30dd4e1868521c7edd4",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round45",
       "round2Index": 140,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "All five original display-history hunks compared. Origins are numerically ordered and deduplicated; missing or malformed origin containers and reason labels cannot claim complete display evidence. Explicitly empty origins remain a valid structural fixture. Candidate matches original in 517/517 synthetic cases. Separate batch 9 truncation guard unchanged in 12 controls. Index reads stayed 480 with the same threshold.",
       "round2Evidence": {
         "sourceSha": "348e32f5ce71adf4eff0d30dd4e1868521c7edd4",
         "edits": [
@@ -4992,7 +5016,22 @@
       },
       "round3Id": "r140",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round45Evidence": {
+        "baseAndMainBlob": "b18adc3062c70fb6f5fc2a167d0d33e5acfc40e6",
+        "originalBlob": "ca716e27b543828c450366c41208ce49bcf6cae9",
+        "priorBlob": "cf0a0fdfb37c59de982b98e1568aa4ec01425815",
+        "testedBlob": "9d0e86564127822567916f9ba58d36586c541012",
+        "replay": "tests/phase8/provenance/issue-9993-display-origin-labels.test.mjs",
+        "replayBlob": "8d5c2bd5acf0fdc7eaa591453f256b10f581ce1f",
+        "comparisons": {
+          "syntheticCases": 517,
+          "differenceAgainstPrior": 42,
+          "mismatchesAgainstOriginal": 0,
+          "batch9Unchanged": 12,
+          "mutationsDetected": 10
+        }
+      }
     },
     {
       "batch": 9,
@@ -5155,9 +5194,9 @@
       "blob": "c65fcc917f82f0666ca7ec3e2b1be9fe53fd3785",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round45",
       "round2Index": 39,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "A wide merged value with only true narrow uses is projected; stale use-list entries are ignored. A real use through arguments, incoming edges, condition, return target, address base or index blocks the narrower view. At 8/16/32 bits current matches the original result and recorded projection event in 21/21 synthetic cases. The separate comparison-order row is not covered.",
       "round2Evidence": {
         "sourceSha": "c65fcc917f82f0666ca7ec3e2b1be9fe53fd3785",
         "edits": [
@@ -5172,7 +5211,22 @@
       },
       "round3Id": "r39",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round45Evidence": {
+        "baseBlob": "13534bb95b0d3ed675609de56e934f4db66cb11c",
+        "originalBlob": "ab06290ffcb08486d0006d74fbf557b99fc9f514",
+        "mainBlob": "e05b5efb9ccdc894ff72ba3f4b10523208e7c4b6",
+        "testedBlob": "c65fcc917f82f0666ca7ec3e2b1be9fe53fd3785",
+        "replay": "tests/phase8/provenance/committed-view-history.test.mjs",
+        "replayBlob": "2d90560b903d2b6ffd63c227aee02b22d727ccdf",
+        "comparisons": {
+          "cases": 21,
+          "basePass": 18,
+          "originalPass": 21,
+          "mainPass": 15,
+          "presentPass": 21
+        }
+      }
     },
     {
       "batch": 7,
@@ -5331,9 +5385,9 @@
       "blob": "d71c6333f1cf03ba30da7936f7951dfb9c737edc",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round45",
       "round2Index": 145,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "All eight original text-presentation hunks compared: reserved identifiers are not accepted as variables, keywords and types in declarations stay in place, and comments are not misread as message-label delimiters. 374 synthetic original-contract conditions match; the later non-message/capture-list guard is separately covered in 12 cases without changing valid comma-bearing recipients.",
       "round2Evidence": {
         "sourceSha": "d71c6333f1cf03ba30da7936f7951dfb9c737edc",
         "edits": [
@@ -5355,7 +5409,23 @@
       },
       "round3Id": "r145",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round45Evidence": {
+        "baseBlob": "4d0ad70e16e7aaf3f8270c4fe494f2fcf5f05153",
+        "originalBlob": "2d2b0ca23bf1b19eb5d4da52991518027a069466",
+        "mainBlob": "db622c7d766ec2db03f2bb22ea1663a36a3a37cf",
+        "testedBlob": "d71c6333f1cf03ba30da7936f7951dfb9c737edc",
+        "replay": "tests/decompiler/wasm-user-overlay.test.mjs",
+        "replayBlob": "f7903534a7503c40f16fc7b3b5521a6795522fdb",
+        "comparisons": {
+          "originalConditions": 374,
+          "basePass": 189,
+          "originalPass": 374,
+          "mainPass": 374,
+          "presentPass": 374,
+          "additionalControls": 12
+        }
+      }
     },
     {
       "batch": 7,
@@ -10978,5 +11048,14 @@
     "remaining": 276,
     "provisional": 0,
     "execution": "Resolved five frozen lines: A128, B240, B258, B271, D372. Exact source comparisons and synthetic product cases; tests are registered. A128 already retained both isolated claim rules; the same existing canonical dependency identity now also survives array selection. We did not count partial results on any other lines. No hosted CI claim."
+  },
+  "round45": {
+    "head": "8511d168f16eb3fa49da84cb6bb26236a7ba3753",
+    "previousLedger": "1a3ed7bcd8907d6079eb0a55031944d2b7123c8a",
+    "resolvedUnresolved": 4,
+    "resolvedProvisional": 0,
+    "remaining": 272,
+    "provisional": 0,
+    "execution": "Resolved A130 (synthetic union type claims), B257 (display origin validation), B264 (true versus stale uses of a wide value), B269 (rendered type and label text). Covered every original hunk of each row; independent controls cover later behavior and the separate comparison and overlay rows remain open. Registered automated local replay; no official current-head CI claim."
   }
 }

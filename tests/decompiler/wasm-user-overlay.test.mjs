@@ -570,3 +570,80 @@ for (const [label, body, expected = body] of [
 ]) {
   checkSignature(label, 'void', 'void', {}, { field: 'Widget', tag: 'Count' }, body, expected);
 }
+
+// #9993 B269, batch 5: user-supplied display labels and commented selectors.
+// The newer capture-list checks must exclude non-messages without blocking a
+// legitimate receiver whose nested expression contains a comma.
+const reservedDisplayNames = (
+  'auto break case char const continue default do double else enum extern float for goto if inline ' +
+  'int long register restrict return short signed sizeof static struct switch typedef union unsigned ' +
+  'void volatile while _Bool _Complex _Imaginary bool true false NULL nil nullptr class namespace template'
+).split(' ');
+
+test('#9993 B269: reserved names cannot replace a parameter or its references', () => {
+  const text = 'int show(int v)\n{\n    return v;\n}';
+  for (const word of reservedDisplayNames) {
+    checkDisplayNameCase(text, text, { v: '  ' + word + '  ' }, {});
+  }
+});
+
+test('#9993 B269: whole identifiers only, not keyword prefixes', () => {
+  for (const word of reservedDisplayNames) {
+    const name = word + '_caption';
+    checkDisplayNameCase('int show(int v)\n{\n    return v;\n}',
+      'int show(int ' + name + ')\n{\n    return ' + name + ';\n}', { v: name }, {});
+  }
+});
+
+test('#9993 B269: unnamed type keywords are not variable slots', () => {
+  for (const p of ['int', 'unsigned int', 'signed char', 'long long', 'const bool', 'const _Bool', 'double']) {
+    const text = 'int show(' + p + ')\n{\n}';
+    checkDisplayNameCase(text, text, {}, { [p.split(' ').at(-1)]: 'Amount' });
+  }
+  checkDisplayNameCase('int show(Widget v, int Widget)\n{\n    return Widget;\n}',
+    'int show(Widget title, int spot)\n{\n    return spot;\n}', { Widget: 'spot', v: 'title' }, {});
+});
+
+function checkSelectorLabel(expression, expected = expression) {
+  const wrap = s => 'int show(void)\n{\n    ' + s + ';\n}';
+  const input = { pseudocode: wrap(expression) };
+  assert.equal(applyWasmUserOverlay(input, { objcSyntax: 'c' }).pseudocode, wrap(expected), expression);
+  assert.equal(applyWasmUserOverlay(input, {}).pseudocode, wrap(expression), expression);
+  assert.deepEqual(input, { pseudocode: wrap(expression) });
+}
+
+test('#9993 B269: receiver and label can be separated by adjacent comments', () => {
+  for (const gap of [' ', '\t', '/*a*/', ' /*a*/', '/*a*/ ', '/*a*//*b*/', '\t/*a*/ /*b*/\t', '/* ] ? : */']) {
+    checkSelectorLabel('[box' + gap + 'title]', 'objc_msgSend(box, "title")');
+    checkSelectorLabel('[box' + gap + 'set:x forKey:y]', 'objc_msgSend(box, "set:forKey:", x, y)');
+  }
+  checkSelectorLabel('[(choose(a, b))/*ok*/title]', 'objc_msgSend((choose(a, b)), "title")');
+  checkSelectorLabel('[(x /*nested*/ + y) title]', 'objc_msgSend((x /*nested*/ + y), "title")');
+  checkSelectorLabel('[[box/*node*/child] /*outer*/title]', 'objc_msgSend(objc_msgSend(box, "child"), "title")');
+  checkSelectorLabel('["/*literal*/" /*bad:*/name]', 'objc_msgSend("/*literal*/", "name")');
+});
+
+test('#9993 B269: a real next selector after */ wins over fake labels inside the comment', () => {
+  for (const gap of ['/**/', '/* fake: ]*/', '/*one*//*two*/', '/* ? : */', '/*( { [*/']) {
+    checkSelectorLabel('[box set:x' + gap + 'forKey:y]', 'objc_msgSend(box, "set:forKey:", x' + gap + ', y)');
+  }
+  checkSelectorLabel('[box set:choice ? a : b/*]*/forKey:y]', 'objc_msgSend(box, "set:forKey:", choice ? a : b/*]*/, y)');
+  checkSelectorLabel('[box set:"/*x:*/"/*gap*/forKey:"key"]', 'objc_msgSend(box, "set:forKey:", "/*x:*/"/*gap*/, "key")');
+  checkSelectorLabel('[box set:[other /*inner*/ name]/*x*/forKey:k]',
+    'objc_msgSend(box, "set:forKey:", objc_msgSend(other, "name")/*x*/, k)');
+});
+
+test('#9993 B269: malformed labels, quoted text, comments and array subscripts stay literal', () => {
+  for (const expr of ['[box /* broken title]', '[box set:x /* broken]', '[box /**/]', '[box/*a*/]',
+    '[box value:]', 'table[i /*preserve*/ + j]', '"[box/*tag*/title]"', '/* [box title] */',
+    'value // [box title]']) {
+    checkSelectorLabel(expr);
+  }
+});
+
+test('#9993 B269: keep capture lists and partial capture text out of the selector display', () => {
+  for (const expr of ['[left, right]() { return left; }', '[left, right]', '[left,/*note*/right]',
+    '[= /*note*/ item]', '[&/*note*/item]', '[=, &item]() { return item; }']) {
+    checkSelectorLabel(expr);
+  }
+});
