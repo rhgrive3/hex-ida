@@ -1813,7 +1813,10 @@ struct LoweringCtx {
         if (bound) {
           bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n, false, bind_x8, bridge);
           if (bound->call_sig) {
-            if (transfer_stack) bound->outgoing_stack_bytes = site->outgoing_frame_bytes - 16u;
+            if (transfer_stack) {
+              bound->outgoing_stack_bytes = site->outgoing_frame_bytes - 16u;
+              if (site->forwards_entry_x8) bound->flags |= kCExprFlagEntryX8;
+            }
             forward_entry_vectors |= forward;
             if (bridge && call->arg_count < 8u) {
               needs_gp_bank = true;

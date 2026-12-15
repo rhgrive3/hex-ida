@@ -7556,6 +7556,44 @@ static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
   return decompile_arm64_ir_v2(out, scratch, in, &r);
 }
 
+// #10016 / 4929567996, 4929568008. A BL with a padded argument
+// at SP+8 can still read [X20+8] and store the result through X8.
+static void test_stack_entry_context() {
+  uint32_t words[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      enc_str_x_sp(1u, 8u), enc_mov_x(0u, 2u), enc_bl(32), enc_ldr_x_sp(0u, 8u),
+      enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  for (auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                   Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = abi;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "stp x8, x20, [sp, #-32]!"));
+    CHECK(std::strstr(r.text, "void *hex_entry_x8, uint64_t hex_entry_x20)"));
+    CHECK(std::strstr(r.text, "sub_100094, hex_entry_x8, &in_q0_q3, &in_q4_q7, 0, stack_frame, 16}, hex_entry_x20)"));
+    const auto* self = std::strstr(r.text, "ldr x20, [x29, #32]");
+    const auto* call = self ? std::strstr(self, "blr x16") : nullptr;
+    CHECK(call && std::strstr(call, "ldr x20, [x29, #16]"));
+    CHECK(!std::strstr(r.text, "sub_100094, 0,"));
+    if (abi == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      // A new self value is not the entry context.
+      words[4] = enc_mov_x(20u, 2u);
+      out.init_fixed(g_site_buf, sizeof(g_site_buf));
+      scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      IrV2Result changed{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &changed) == HEX_ERR_UNSUPPORTED && !changed.validate.ok);
+    }
+  }
+}
+
 // PR #10016, corpus 1383, review 4929569951. The same callee may
 // read and change SP+0 twice. Test the updated GP bank and stack at
 // the second site, including the X8 value reloaded from that area.
@@ -7630,7 +7668,7 @@ static void test_opaque_stack_chain() {
       continue;
     }
     CHECK(status == HEX_OK && r.validate.ok);
-    const auto* first = std::strstr(r.text, "sub_100094, 0, &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}");
+    const auto* first = std::strstr(r.text, "sub_100094, hex_entry_x8, &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}, hex_entry_x20)");
     CHECK(first && std::strstr(first, "hex_call_stack_gp8(v7, hex_gp[1], hex_gp[2], hex_gp[3], hex_gp[4], hex_gp[5], hex_gp[6], hex_gp[7],"));
     const auto* second = std::strstr(first, "hex_call_stack_gp8(");
     CHECK(second && std::strstr(second, mode == 2u ? "sub_100094," : "sub_1000DC,"));
@@ -8190,6 +8228,7 @@ int main() {
   test_x8_gp_register_bits();
   test_x8_active_fp_input();
   test_x8_restored_argument_and_symbol();
+  test_stack_entry_context();
   test_reused_stack_arguments();
   test_stack_bridge_and_direct_call();
   test_opaque_stack_chain();

@@ -1749,21 +1749,32 @@ class CPrinter {
         renamed_main_ = hex::StringView{};
       }
       if (opts_.ambiguous_return) emit_c("/* unresolved GP/FP return */ ");
-      emit_type(func.ret_type);
-      emit_ch(' ');
-      emit_sv(emitted_name);
-      emit_ch('(');
-      if (func.param_count == 0u || !func.params) {
-        emit_c("void");
-      } else {
-        for (uint32_t i = 0u; i < func.param_count; ++i) {
-          if (i > 0u) emit_c(", ");
-          emit_type(func.params[i].type);
-          if (!func.params[i].name.empty()) {
-            emit_ch(' ');
-            emit_sv(func.params[i].name);
+      auto signature = [&](bool body) {
+        emit_type(func.ret_type);
+        emit_ch(' ');
+        if (body) emit_c("hex_body_");
+        emit_sv(emitted_name);
+        emit_ch('(');
+        if (func.param_count == 0u || !func.params) {
+          emit_c("void");
+        } else {
+          for (uint32_t i = 0u; i < func.param_count; ++i) {
+            if (i > 0u) emit_c(", ");
+            emit_type(func.params[i].type);
+            if (!func.params[i].name.empty()) {
+              emit_ch(' ');
+              emit_sv(func.params[i].name);
+            }
           }
         }
+        if (body) emit_c(", void *hex_entry_x8, uint64_t hex_entry_x20");
+      };
+      signature(false);
+      if (call_decls.stack_bridges) {
+        emit_c(");\n");
+        emit_stack_entry(func, emitted_name);
+        emit_c("__attribute__((used, noinline)) static ");
+        signature(true);
       }
       emit_c(")\n{\n");
     }
@@ -2066,6 +2077,41 @@ class CPrinter {
     emit_child_expr(rhs, expr_precedence(rhs) < 2u, depth);
   }
 
+  // #10016 / 4929567996, 4929568008, test_stack_entry_context.
+  // An ordinary C prologue can overwrite X8 and X20. Capture them
+  // before any compiler-generated code, without changing the public
+  // prototype or attributing noalias/sret semantics to an opaque X8.
+  // Eight GP arguments and two four-vector HVAs exhaust both register
+  // banks, so the private pair arrives at SP+0 and SP+8 on both ABIs.
+  void emit_stack_entry(const CFuncAst& func, hex::StringView name) {
+    bool layout = func.params && func.param_count == 10u;
+    for (uint32_t i = 0u; layout && i < 10u; ++i) {
+      const CType& t = func.params[i].type;
+      layout = i < 8u ? is_data_ptr(t) || (is_gp_int(t) && t.width_bits <= 64u)
+                      : !t.ptr_depth && t.custom_name == hex::StringView("hex_ret_v128x4_t", 16u);
+    }
+    if (!layout || func_declares_name(func, hex::StringView("hex_entry_x8", 12u)) ||
+        func_declares_name(func, hex::StringView("hex_entry_x20", 13u))) {
+      declaration_conflict_ = true;
+      return;
+    }
+    emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(R"entry() ":\n.cfi_startproc\n"
+        "stp x8, x20, [sp, #-32]!\n.cfi_def_cfa_offset 32\n"
+        "stp x29, x30, [sp, #16]\n.cfi_offset x29, -16\n.cfi_offset x30, -8\n"
+        "add x29, sp, #16\n"
+        "bl " HEX_A64_SYMBOL(hex_body_)entry");
+    emit_sv(name);
+    emit_c(R"entry() "\n"
+        "ldp x29, x30, [sp, #16]\n"
+        "add sp, sp, #32\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+        "ret\n.cfi_endproc\n");
+)entry");
+  }
+
   // #10016 / 4924499392. Clang moves swift_indirect_result from X8
   // to X0 if the function also returns a vector. Keep the void ABI and
   // transfer X8 and Q0..Q7 through the X20 context. Passing X8 as
@@ -2080,7 +2126,9 @@ class CPrinter {
                    "#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n");
     emit_c("typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; ");
     emit_c(stack ? "unsigned char *area; uint64_t bytes; } hex_stack_call;\n" : "} hex_vector_call;\n");
-    if (!stack) {
+    if (stack) {
+      emit_c("#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n");
+    } else {
       emit_c("#endif\n#ifndef HEX_A64_CALL_X8_GP");
       emit_u64_dec(gp);
       emit_c("\n#define HEX_A64_CALL_X8_GP");
@@ -2099,7 +2147,9 @@ class CPrinter {
     // on throw. Own the complete procedure so the CFA is defined even
     // when the enclosing C function has no compiler-generated CFI.
     emit_c(stack ? "hex_stack_call" : "hex_vector_call");
-    emit_c(" *io __attribute__((swift_context))) __asm__(\"");
+    emit_c(" *io __attribute__((swift_context))");
+    if (stack) emit_c(", uint64_t self");
+    emit_c(") __asm__(\"");
     name();
     emit_c("\");\n__asm__(\".text\\n.p2align 2\\n");
     name();
@@ -2109,14 +2159,17 @@ class CPrinter {
             "mov x29, sp\n"
             "ldp x16, x8, [x20]\n"
             "ldp x9, x10, [x20, #16]\n"
-            "stp x9, x10, [sp, #16]\n"
-            "ldp q0, q1, [x9]\n"
+)bridge");
+    emit_c(stack ? "\"str x20, [sp, #16]\\n.cfi_offset x20, -16\\n\"\n" :
+                   "\"stp x9, x10, [sp, #16]\\n\"\n");
+    emit_c(R"bridge("ldp q0, q1, [x9]\n"
             "ldp q2, q3, [x9, #32]\n"
             "ldp q4, q5, [x10]\n"
             "ldp q6, q7, [x10, #32]\n"
 )bridge");
     // #10016 / 4927999910: the explicit prefix starts at X0.
-    // Restore only its suffix. X20 is callee-saved across the BLR.
+    // Restore only its suffix. The stack helper takes the original
+    // X20 in its ninth GP slot and saves the descriptor across BLR.
     if (gp < 8u) {
       emit_c("\"ldr x11, [x20, #32]\\n\"\n");
       for (uint32_t r = gp; r < 8u; ++r) {
@@ -2139,11 +2192,13 @@ class CPrinter {
             "str q16, [sp, #-16]!\n"
             "subs x13, x13, #16\n"
             "b.ne 2b\n"
+            "ldr x20, [x29, #32]\n"
 )bridge");
     }
     emit_c("\"blr x16\\n\"\n");
     if (stack) {
-      emit_c(R"bridge("ldp x12, x13, [x20, #40]\n"
+      emit_c(R"bridge("ldr x20, [x29, #16]\n.cfi_restore x20\n"
+            "ldp x12, x13, [x20, #40]\n"
             "3: ldr q16, [sp], #16\n"
             "str q16, [x12], #16\n"
             "subs x13, x13, #16\n"
@@ -2157,8 +2212,10 @@ class CPrinter {
             "stp x2, x3, [x11, #16]\n"
             "stp x4, x5, [x11, #32]\n"
             "stp x6, x7, [x11, #48]\n"
-            "1: ldp x9, x10, [sp, #16]\n"
-            "stp q0, q1, [x9]\n"
+)bridge");
+    emit_c(stack ? "\"1: ldp x9, x10, [x20, #16]\\n\"\n" :
+                   "\"1: ldp x9, x10, [sp, #16]\\n\"\n");
+    emit_c(R"bridge("stp q0, q1, [x9]\n"
             "stp q2, q3, [x9, #32]\n"
             "stp q4, q5, [x10]\n"
             "stp q6, q7, [x10, #32]\n"
@@ -2238,6 +2295,7 @@ class CPrinter {
     emit_sv(e->text);
     emit_c(", ");
     if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
+    else if (stack && (e->flags & kCExprFlagEntryX8)) emit_c("hex_entry_x8");
     else emit_ch('0');
     for (uint32_t j = gp + first; j < e->arg_count; ++j) {
       emit_c(", &");
@@ -2253,7 +2311,7 @@ class CPrinter {
       emit_c(", stack_frame, ");
       emit_u64_dec(e->outgoing_stack_bytes);
     }
-    emit_c("})");
+    emit_c(stack ? "}, hex_entry_x20)" : "})");
     if (e->restore_entry_gp) emit_ch(')');
   }
 

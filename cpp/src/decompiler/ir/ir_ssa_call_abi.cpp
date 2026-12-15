@@ -1822,8 +1822,8 @@ void bind_prepared_x8(const SsaFunction& fn, SsaCallSite& site, const SsaCallReg
   // call clobber does not itself establish a result argument.
   if (before.gp[8] < fn.num_insts) {
     const auto& x8 = fn.insts[before.gp[8]];
-    if (x8.op != OP_CALL_CLOBBER && !(x8.op == OP_PARAM &&
-        x8.reg_class == REG_CLASS_GP && x8.imm == 8u))
+    site.forwards_entry_x8 = x8.op == OP_PARAM && x8.reg_class == REG_CLASS_GP && x8.imm == 8u;
+    if (x8.op != OP_CALL_CLOBBER && !site.forwards_entry_x8)
       site.sret_value_id = before.gp[8];
   }
 }
@@ -2101,6 +2101,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   bool has_stack_bridge = false;
   auto bind_stack = [&](SsaCallSite& s, const SsaCallRegSnapshot& snap, uint32_t frame_bytes, bool mirror_guard) {
     const auto& ins = fn.insts[s.call_inst_id];
+    // #10016 / 4929568008, test_stack_entry_context. A changed
+    // swift_self cannot be recovered from the function entry pair.
+    if (variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      const uint32_t self = snap.gp[20];
+      if (self >= fn.num_insts || fn.insts[self].op != OP_PARAM ||
+          fn.insts[self].reg_class != REG_CLASS_GP || fn.insts[self].imm != 20u) return;
+    }
     if ((s.unprototyped_stack_args_unknown || mirror_guard) && frame_bytes && !s.indirect_result_unknown &&
         s.bridge_gp_prefix <= 8u &&
         !scratch.sp_table.is_derived(snap.gp[8]) && !scratch.sp_table.has_offset(snap.gp[8]) &&
