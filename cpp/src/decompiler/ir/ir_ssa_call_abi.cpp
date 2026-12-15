@@ -1221,9 +1221,14 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       // #10016 / 4924167773, test_forwarded_guard_window. SP+24 may
       // also be consumed by a stacked HFA. Keep the guard inference,
       // but transfer its actual bytes and copy back before the check.
-      if (checked_guard && forwarded && frame_bytes && off < 64 && !above_returning_frame_record &&
-          may_reach_sp_rel(call.mem_token, id, off, end))
-        mirror_guard = true;
+      if (checked_guard && forwarded && off < 64 && !above_returning_frame_record &&
+          may_reach_sp_rel(call.mem_token, id, off, end)) {
+        // #10016 / 4930033542. Swift self can expose the guarded
+        // frame itself, invalidating its private-copy bound.
+        if (variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64 &&
+            scratch.sp_table.is_derived(snap->gp[20])) return true;
+        mirror_guard = frame_bytes != 0u;
+      }
       // On the mismatch edge the normal epilogue is bypassed. Only
       // independently verified saves above the guard remain frame data.
       const bool failure_save = guard_above_arg_window && on_failure_path &&
@@ -2101,25 +2106,27 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   bool has_stack_bridge = false;
   auto bind_stack = [&](SsaCallSite& s, const SsaCallRegSnapshot& snap, uint32_t frame_bytes, bool mirror_guard) {
     const auto& ins = fn.insts[s.call_inst_id];
-    // #10016 / 4929568008, test_stack_entry_context. A changed
-    // swift_self cannot be recovered from the function entry pair.
-    if (variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
-      const uint32_t self = snap.gp[20];
-      if (self >= fn.num_insts || fn.insts[self].op != OP_PARAM ||
-          fn.insts[self].reg_class != REG_CLASS_GP || fn.insts[self].imm != 20u) return;
+    if (!s.unprototyped_stack_args_unknown && !mirror_guard) return;
+    // #10016 / 4930033542, test_swift_guard_context. A guard at SP+24
+    // can be the only observable stack argument. Losing the transfer
+    // plan must not turn that requirement into a register-only call.
+    // Copies and joins of the same Swift entry context are reversible.
+    const bool entry_self = variant != hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64 ||
+        all_reaching_leaves(fn, snap.gp[20], scratch.ms, [](const IrInst& v) {
+          return v.op == OP_PARAM && v.reg_class == REG_CLASS_GP && v.imm == 20u;
+        });
+    if (!entry_self || !frame_bytes || s.indirect_result_unknown || s.bridge_gp_prefix > 8u ||
+        scratch.sp_table.is_derived(snap.gp[8]) || scratch.sp_table.has_offset(snap.gp[8]) ||
+        ins.imm == fn.base_addr || (ins.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) {
+      s.unprototyped_stack_args_unknown = true;
+      return;
     }
-    if ((s.unprototyped_stack_args_unknown || mirror_guard) && frame_bytes && !s.indirect_result_unknown &&
-        s.bridge_gp_prefix <= 8u &&
-        !scratch.sp_table.is_derived(snap.gp[8]) && !scratch.sp_table.has_offset(snap.gp[8]) &&
-        ins.imm != fn.base_addr &&
-        !(ins.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) {
-      s.outgoing_frame_bytes = frame_bytes;
-      has_stack_bridge = true;
-      if (!s.forward_entry_gp_tail || !s.forwards_entry_vectors) return;
-      s.capture_call_outputs = true;
-      for (uint32_t r = 0u; r < 8u; ++r) s.arg_value_ids[r] = snap.gp[r];
-      bind_prepared_x8(fn, s, snap);
-    }
+    s.outgoing_frame_bytes = frame_bytes;
+    has_stack_bridge = true;
+    if (!s.forward_entry_gp_tail || !s.forwards_entry_vectors) return;
+    s.capture_call_outputs = true;
+    for (uint32_t r = 0u; r < 8u; ++r) s.arg_value_ids[r] = snap.gp[r];
+    bind_prepared_x8(fn, s, snap);
   };
   uint32_t k = 0u;
   for (uint32_t i = 0u; i < fn.num_insts && k < n; ++i) {
@@ -2732,8 +2739,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     if (stacked_consumer) {
       for (uint32_t j = 0u; j < k; ++j) {
         auto& site = sites[j];
-        if (site.outgoing_frame_bytes && !site.capture_call_outputs && !capture_predecessors(site))
+        if (site.outgoing_frame_bytes && !site.capture_call_outputs && !capture_predecessors(site)) {
+          site.unprototyped_stack_args_unknown = true;
           site.outgoing_frame_bytes = 0u;
+        }
       }
     }
   }

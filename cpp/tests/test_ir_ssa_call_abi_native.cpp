@@ -7713,6 +7713,46 @@ static void test_opaque_stack_chain() {
   }
 }
 
+// #10016 / 4930033542. Only the guard at SP+24 needs mirroring.
+// X20 restored through either PHI arm is still the original self.
+// An overwritten or escaping self cannot use the entry snapshot.
+static void test_swift_guard_context() {
+  for (unsigned mode : {0u, 1u, 2u, 3u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 24u),
+        enc_mov_x(9u, 20u), mode < 2u ? 0xb4000040u : 0xd503201fu,
+        mode == 3u ? enc_add_x_sp(20u, 8u) : enc_mov_x(20u, mode == 0u ? 9u : 7u),
+        enc_bl(32), enc_ldr_x_sp(8u, 24u), 0x90000009u, 0xf9404129u, 0xf9400129u,
+        0xeb08013fu, 0x54000081u, enc_ldp_x_off(29u, 30u, 31u, 32u),
+        enc_add_sp(48u), enc_ret(), enc_bl(64)};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "stack_frame, 32}, hex_entry_x20)"));
+      CHECK(std::strstr(r.text, " != ") && std::strstr(r.text, "__builtin_unreachable()"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok && r.validate.unknown_arg_count > 0u);
+      out.reset();
+      scratch.reset();
+      in.output_intent = IrV2OutputIntent::Display;
+      IrV2Result display{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &display) == HEX_OK && display.validate.ok);
+      CHECK(std::strstr(display.text, "unresolved stack arguments"));
+    }
+  }
+}
+
 // PR #10016 / 4924167773 and 4924831895. An untouched V0..V4
 // prefix can push a four-member aggregate onto the stack even when
 // all the materialized arguments are in GP registers.
@@ -8270,6 +8310,7 @@ int main() {
   test_mixed_x8_stack_target();
   test_stack_bridge_and_direct_call();
   test_opaque_stack_chain();
+  test_swift_guard_context();
   test_forwarded_guard_window();
   test_opaque_stack_window();
   test_capture_nonlocal_x8();
