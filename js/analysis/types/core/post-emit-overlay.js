@@ -16,11 +16,26 @@ function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function formatDisplayHint(valueNum, hint) {
-  if (!hint || typeof valueNum !== 'number' || !Number.isFinite(valueNum)) return null;
+// #9993: do not coerce absent data to zero or round wide display integers.
+// See tests/audit-9993-display-numbers.test.mjs.
+function displayNumber(raw) {
+  if (typeof raw === 'bigint') return raw;
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (typeof raw !== 'number' && !text) return null;
+  const n = typeof raw === 'number' ? raw : Number(text);
+  if (Number.isFinite(n) && (!Number.isInteger(n) || Number.isSafeInteger(n))) return n;
+  // An already-rounded Number cannot be recovered. Only reparse exact text.
+  if (!/^[+-]?(?:[0-9]+|0x[0-9a-f]+|0o[0-7]+|0b[01]+)$/i.test(text)) return null;
+  const magnitude = BigInt(text.replace(/^[+-]/, ''));
+  return text.startsWith('-') ? -magnitude : magnitude;
+}
+
+function formatDisplayHint(lit, hint) {
+  const valueNum = displayNumber(hint.numericValue ?? lit);
+  if (valueNum == null) return null;
   if (hint.enumLabel) return hint.enumLabel;
   if (hint.radix === 'hex') {
-    return valueNum < 0 ? `-0x${Math.abs(valueNum).toString(16)}` : `0x${valueNum.toString(16)}`;
+    return valueNum < 0 ? `-0x${(-valueNum).toString(16)}` : `0x${valueNum.toString(16)}`;
   }
   if (hint.radix === 'dec') {
     return String(valueNum);
@@ -203,18 +218,15 @@ function applyCodeOverlay(line, lineIdx, state) {
   // 5. Display hints (Enum / Bitmask / Hex / Dec / Sign flip) with word boundaries
   if (state.displayHints.size > 0) {
     for (const [key, hint] of state.displayHints.entries()) {
-      if (hint.lineIndex !== undefined && hint.lineIndex !== lineIdx) continue;
+      if (!hint || (hint.lineIndex !== undefined && hint.lineIndex !== lineIdx)) continue;
       let lit = null;
-      let numVal = null;
       if (hint.literalText != null && hint.literalText !== '') {
         lit = String(hint.literalText);
-        numVal = hint.numericValue !== undefined ? Number(hint.numericValue) : Number(lit);
       } else if (key.startsWith(`L${lineIdx}:`)) {
         lit = key.slice(`L${lineIdx}:`.length);
-        numVal = hint.numericValue !== undefined ? Number(hint.numericValue) : Number(lit);
       }
       if (lit) {
-        const replacement = formatDisplayHint(numVal, hint);
+        const replacement = formatDisplayHint(lit, hint);
         if (replacement) {
           const litRe = new RegExp(`(?<![A-Za-z0-9_.])${escapeRegExp(lit)}(?![A-Za-z0-9_.])`, 'g');
           line = line.replace(litRe, () => replacement);
@@ -412,8 +424,7 @@ export class PostEmitOverlayEngine {
     if (!hint) {
       this.displayHints.delete(key);
     } else {
-      const numericValue = hint.numericValue !== undefined ? Number(hint.numericValue) : Number(lit);
-      this.displayHints.set(key, { ...hint, lineIndex: idx, literalText: lit, numericValue });
+      this.displayHints.set(key, { ...hint, lineIndex: idx, literalText: lit });
     }
     return this._reprojectLines([idx]);
   }

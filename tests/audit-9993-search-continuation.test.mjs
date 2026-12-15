@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { showSearch, unifiedSearch } from '../js/ui/panels/search.js';
+import { createMultiRegionSearchPager, showSearch, unifiedSearch } from '../js/ui/panels/search.js';
 import { t } from '../js/i18n.js';
 import { closeAllSheets } from '../js/ui.js';
 
@@ -374,4 +374,37 @@ test('#9993 387: a page spanning two lists keeps the first list tail through rep
   assert.ok(labels.indexOf('orchard pear') < labels.indexOf('orchard basil'));
   assert.equal(labels.includes('orchard stale'), false);
   assert.equal(more(), undefined);
+});
+
+test('#9993 387: resumed region pages remain bounded and drain the overflow once', async () => {
+  const rows = [Array.from({length:500}, (_, i) => ({ id:i })),
+                Array.from({length:1000}, (_, i) => ({ id:i + 500 }))];
+  const controller = new AbortController();
+  let attempts = 0;
+  const queries = {
+    async search(_snapshot, { regionId }, { offset, limit }) {
+      assert.equal(limit, 1000);
+      assert.equal(offset, 0);
+      if (regionId === 1 && ++attempts === 1) controller.abort();
+      return { value: rows[regionId], completeness: 'complete', page: { next: null } };
+    },
+  };
+  const pager = createMultiRegionSearchPager(queries, {}, [
+    { id:0, name:'first' }, { id:1, name:'second' },
+  ], {});
+  await assert.rejects(pager.next({ signal:controller.signal }), { name:'AbortError' });
+  assert.equal(pager.hasMore, true);
+  const first = await pager.next();
+  assert.equal(first.done, false);
+  assert.equal(first.value.length, 1000);
+  assert.deepEqual(first.value.map(row => row.id), Array.from({length:1000}, (_, i) => i));
+  assert.equal(pager.hasMore, true);
+  await assert.rejects(pager.next({ signal:controller.signal }), { name:'AbortError' });
+  const second = await pager.next();
+  assert.equal(second.done, true);
+  assert.deepEqual(second.value.map(row => row.id), Array.from({length:500}, (_, i) => 1000 + i));
+  assert.ok(second.value.every(row => row.regionName === 'second'));
+  assert.equal(pager.hasMore, false);
+  assert.deepEqual(await pager.next(), { value:[], completeness:'complete', done:true });
+  assert.equal(attempts, 2);
 });

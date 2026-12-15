@@ -7567,7 +7567,7 @@
       "priorStatus": "review",
       "unresolvedEdits": 2,
       "status": "bounded_execution_retained_round41",
-      "note": "In-memory display rows only: upper-case hex and decimal metadata labels agree across object and Map, numeric and bare hex global keys stay distinct, last duplicate/rename win across lists. Overlapping named rows return to the outer entry when the shorter row ends. Original batch 4 passed 3/6 combined groups and read bare digits as decimal; current keeps the later hex contract.",
+      "note": "In-memory display rows only: upper-case hex and decimal metadata labels agree across object and Map, numeric and bare hex global keys stay distinct, nameAt, label and functionList use the last duplicate unless renamed; symbolList keeps every raw alias in source order even after a rename. Overlapping named rows return to the outer entry when the shorter row ends. Original batch 4 passed 3/6 combined groups and read bare digits as decimal; current keeps the later hex contract.",
       "round41Evidence": {
         "head": "15e6c76d58a1468cee8ddbcc96f9d635c6daab3a",
         "priorBlob": "9cb659c0473e383975cf745dd31cb3c27cbfd18d",
@@ -7576,7 +7576,8 @@
         "mainBlob": "022b661eccdae9bbfb2b836a6c9a09de8ea14137",
         "testedBlob": "018aa4c2bb46a1cc0478ceade4dffef145660d6c",
         "replay": "docs/audit/repro-pr-9993-symbol-labels.mjs",
-        "replayBlob": "f7a380c962a83d735d764fa94d43867b155205a7"
+        "replayBlob": "deab27a0d96910181e90063435a9d46fe66fc23f",
+        "preReviewReplayBlob": "f7a380c962a83d735d764fa94d43867b155205a7"
       }
     },
     {
@@ -7586,7 +7587,7 @@
       "priorStatus": "review",
       "unresolvedEdits": 5,
       "status": "bounded_execution_repaired_round41",
-      "note": "Nested and equal-start bands, end/gap boundaries, duplicate aliases and rename/clear are correct in display data. Restored the audited prefix-max stop absent in the PR: trailing-gap label lookup on 128 bands reads 129 ends before, 1 after, same null. 25 layouts × two rename states × 85 positions yielded identical 4,250 labels and 4,250 lists. PR 5/6 groups before, fixed 6/6.",
+      "note": "Nested and equal-start bands, end/gap boundaries, rename/clear in nameAt, label and functionList, and unchanged raw aliases in symbolList are verified separately. Restored the audited prefix-max stop absent in the PR: trailing-gap label lookup on 128 bands reads 129 ends before, 1 after, same null. 25 layouts × two rename states × 85 positions yielded identical 4,250 labels and 4,250 lists. PR 5/6 groups before, fixed 6/6.",
       "round41Evidence": {
         "head": "15e6c76d58a1468cee8ddbcc96f9d635c6daab3a",
         "priorBlob": "9cb659c0473e383975cf745dd31cb3c27cbfd18d",
@@ -7595,7 +7596,8 @@
         "mainBlob": "022b661eccdae9bbfb2b836a6c9a09de8ea14137",
         "testedBlob": "018aa4c2bb46a1cc0478ceade4dffef145660d6c",
         "replay": "docs/audit/repro-pr-9993-symbol-labels.mjs",
-        "replayBlob": "f7a380c962a83d735d764fa94d43867b155205a7"
+        "replayBlob": "deab27a0d96910181e90063435a9d46fe66fc23f",
+        "preReviewReplayBlob": "f7a380c962a83d735d764fa94d43867b155205a7"
       }
     },
     {
@@ -8245,10 +8247,10 @@
         "sourceBlob": "5f396a3c099bf88912584839461a478154f8a62b",
         "previousPrBlob": "804b16250abe32e4267c8052c7a1398b1843d9e5",
         "mainBlob": "fd195a55ec4bd0518b2829d9ed8bb5a6d139c7b8",
-        "testedBlob": "2647de6e2b7d9597156051b43536df46070b7924",
+        "testedBlob": "b4b1c31c9e3cadf8f9cc58ab03b8678cc1495f3a",
         "replay": "docs/audit/repro-pr-9993-explorer-labels.mjs",
         "replayBlob": "ef7b091a335bf66af8304993d2bbad37b5eca958",
-        "relatedTestBlob": "715d9d7a6f76fc55cd33f883c585e1bff948b4da",
+        "relatedTestBlob": "aa6859804676e34e596a04274faab418c3655fef",
         "comparisons": {
           "old": {
             "passed": 0,
@@ -8270,7 +8272,10 @@
             "passed": 3,
             "total": 3
           }
-        }
+        },
+        "preReviewTestedBlob": "2647de6e2b7d9597156051b43536df46070b7924",
+        "preReviewRelatedTestBlob": "715d9d7a6f76fc55cd33f883c585e1bff948b4da",
+        "registryReplay": "tests/ux-search-xref-explorer-reliability.test.mjs"
       }
     },
     {
@@ -8290,10 +8295,10 @@
         "sourceBlob": "45526ef8c29a22c389602a86c59abe9c7c1899c4",
         "previousPrBlob": "804b16250abe32e4267c8052c7a1398b1843d9e5",
         "mainBlob": "fd195a55ec4bd0518b2829d9ed8bb5a6d139c7b8",
-        "testedBlob": "2647de6e2b7d9597156051b43536df46070b7924",
+        "testedBlob": "b4b1c31c9e3cadf8f9cc58ab03b8678cc1495f3a",
         "replay": "docs/audit/repro-pr-9993-explorer-labels.mjs",
         "replayBlob": "ef7b091a335bf66af8304993d2bbad37b5eca958",
-        "relatedTestBlob": "715d9d7a6f76fc55cd33f883c585e1bff948b4da",
+        "relatedTestBlob": "aa6859804676e34e596a04274faab418c3655fef",
         "comparisons": {
           "old": {
             "passed": 0,
@@ -8315,7 +8320,10 @@
             "passed": 4,
             "total": 4
           }
-        }
+        },
+        "preReviewTestedBlob": "2647de6e2b7d9597156051b43536df46070b7924",
+        "preReviewRelatedTestBlob": "715d9d7a6f76fc55cd33f883c585e1bff948b4da",
+        "registryReplay": "tests/ux-search-xref-explorer-reliability.test.mjs"
       }
     },
     {
@@ -8350,17 +8358,17 @@
       "round3Id": "n38",
       "round3Selected": true,
       "round3Evidence": "Not fully resolved in round 3; previous status retained.",
-      "note": "Repaired two UI discrepancies: an independently out-of-order label table hid July under sub_9, while an alphabetic sub_abcd label lost to the numeric row Tea in indexed results. Tested 576 independent list/name permutations, duplicate names, blank and off-end pages, filtering/sorting, edited text + row replacement, stale/aborted label generation.",
+      "note": "Repaired two UI discrepancies: an independently out-of-order label table hid July under sub_9, while an alphabetic sub_abcd label lost to the numeric row Tea in indexed results. Tested 576 independent list/name permutations, duplicate names, blank and off-end pages, filtering/sorting, edited text + row replacement, stale/aborted label generation. Follow-up: if neither the recorded name nor the ID is exact, generated label prefixes are searchable again. The registered suite now imports all 11 original replay tests; the separate prefix regression failed before the fix and passes after it.",
       "round40Evidence": {
         "head": "90c9460598ce4f41eae187eb48aa9980186437ed",
         "priorBlob": "fd195a55ec4bd0518b2829d9ed8bb5a6d139c7b8",
         "sourceBlob": "448b2a896de4cec1caec2b33060ed02d68b8e19d",
         "previousPrBlob": "804b16250abe32e4267c8052c7a1398b1843d9e5",
         "mainBlob": "fd195a55ec4bd0518b2829d9ed8bb5a6d139c7b8",
-        "testedBlob": "2647de6e2b7d9597156051b43536df46070b7924",
+        "testedBlob": "b4b1c31c9e3cadf8f9cc58ab03b8678cc1495f3a",
         "replay": "docs/audit/repro-pr-9993-explorer-labels.mjs",
         "replayBlob": "ef7b091a335bf66af8304993d2bbad37b5eca958",
-        "relatedTestBlob": "715d9d7a6f76fc55cd33f883c585e1bff948b4da",
+        "relatedTestBlob": "aa6859804676e34e596a04274faab418c3655fef",
         "comparisons": {
           "old": {
             "passed": 0,
@@ -8382,7 +8390,10 @@
             "passed": 4,
             "total": 4
           }
-        }
+        },
+        "preReviewTestedBlob": "2647de6e2b7d9597156051b43536df46070b7924",
+        "preReviewRelatedTestBlob": "715d9d7a6f76fc55cd33f883c585e1bff948b4da",
+        "registryReplay": "tests/ux-search-xref-explorer-reliability.test.mjs"
       }
     },
     {

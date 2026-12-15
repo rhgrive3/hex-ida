@@ -1,3 +1,4 @@
+import '../docs/audit/repro-pr-9993-explorer-labels.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { scanUtf16Buffer } from '../js/binary/strings.js';
@@ -242,4 +243,28 @@ test('#9993 batch 9: interrupted label-order check must not publish stale captio
   controller.abort();
   await assert.rejects(cancelled,{name:'AbortError'});
   assert.deepEqual((await queryFunctionsFast({symbols},'')).items.map(r=>r.name),['Day 1']);
+});
+
+test('#9993 batch 9: a generated label remains a prefix match only after exact matches miss', async () => {
+  // The middle of sub_1AB is not a label prefix, and a named row is not sub_AB34.
+  const ids = [1n, 0x1abn, 0xab12n, 0xab34n, 0xabffn];
+  const symbols = { funcs: ids, addrs: ids, names: ['old_sub_ab', null, null, 'Citrus', null] };
+  const page = options => queryFunctionsFast({ symbols }, '  Sub_aB  ', options);
+  const first = await page({ limit: 1 });
+  assert.equal(first.total, 3);
+  assert.deepEqual(first.items.map(row => row.name), ['sub_AB12']);
+  const later = await page({ offset: 1, limit: 2 });
+  assert.deepEqual(later.items.map(row => row.name), ['sub_ABFF', 'old_sub_ab']);
+  const filtered = await page({ filterSet: new Set(ids.slice(1)), excludeSet: new Set([0xab12n]) });
+  assert.deepEqual([filtered.total, filtered.excludedCount], [1, 1]);
+  assert.deepEqual(filtered.items.map(row => row.name), ['sub_ABFF']);
+
+  symbols.renames = new Map([[1n, 'sub_AB']]);
+  symbols.gen = 1;
+  assert.deepEqual((await page({})).items.map(row => row.addr), [1n]);
+  assert.equal((await page({ excludeSet: new Set([1n]) })).total, 0);
+  symbols.renames.clear();
+  symbols.funcs = [1n, 0xabn, ...ids.slice(1)];
+  symbols.gen = 2;
+  assert.deepEqual((await page({})).items.map(row => row.addr), [0xabn]);
 });

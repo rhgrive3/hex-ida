@@ -378,15 +378,15 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
   let completeness = 'complete';
   let done = listRegions.length === 0;
   // A display page can span lists. Preserve any already-consumed prefix if
-  // a later list is interrupted, and deliver it exactly once on retry.
+  // a later list is interrupted, and carry overflow into the next page.
   let pendingRows = [];
   return {
     get hasMore() { return !done; },
     get completeness() { return completeness; },
     async next(options = {}) {
       if (done) return { value: [], completeness, done: true };
-      const value = pendingRows;
-      pendingRows = [];
+      if (options.signal?.aborted) throw Object.assign(new Error('Search stopped'), { name:'AbortError' });
+      const value = pendingRows.splice(0, SEARCH_PAGE_LIMIT);
       while (idx < listRegions.length && value.length < SEARCH_PAGE_LIMIT) {
         const reg = listRegions[idx];
         if (!currentPager) {
@@ -402,12 +402,13 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
               }
             : undefined,
         }).catch(error => {
-          pendingRows = value;
+          pendingRows = value.concat(pendingRows);
           throw error;
         });
         if (currentPager.completeness !== 'complete') completeness = 'partial';
         for (const item of res.value || []) {
-          value.push(item && typeof item === 'object' ? { ...item, regionName: item.regionName || regLabel, region: item.region || reg } : item);
+          const row = item && typeof item === 'object' ? { ...item, regionName: item.regionName || regLabel, region: item.region || reg } : item;
+          (value.length < SEARCH_PAGE_LIMIT ? value : pendingRows).push(row);
         }
         if (!currentPager.hasMore) {
           idx += 1;
@@ -416,7 +417,7 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
           break;
         }
       }
-      if (idx >= listRegions.length && !currentPager) done = true;
+      if (idx >= listRegions.length && !currentPager && pendingRows.length === 0) done = true;
       return { value, completeness, done };
     },
   };

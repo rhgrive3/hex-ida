@@ -13,6 +13,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from collections import Counter
 from pathlib import Path
 
@@ -69,6 +70,14 @@ def derive(doc):
             require(b[field] == historical[key][field], f"Frozen batch {key} {field} changed")
     latest = max(int(k[5:]) for k in doc if re.fullmatch(r"round[0-9]+", k))
     report = doc[f"round{latest}"]
+    previous = doc.get(f"round{latest - 1}")
+    require(previous is not None and {"remaining", "provisional"} <= previous.keys(),
+            f"Missing preceding round {latest - 1} totals")
+    for count, balance in (("resolvedUnresolved", "remaining"),
+                           ("resolvedProvisional", "provisional")):
+        delta = previous[balance] - report[balance]
+        require(delta >= 0 and canonical(report[count]) == canonical(delta),
+                f"Round {latest} {count} differs from preceding round delta")
     totals = Counter()
     for batch in batches.values():
         totals.update(batch)
@@ -82,10 +91,24 @@ def derive(doc):
                                      open=opened, provisional=pending, outstanding=opened+pending)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write", action="store_true", help="Refresh summary only, not statuses")
-    args = parser.parse_args()
+@contextmanager
+def refresh_lock():
+    # Lock a stable path, not the ledger inode: os.replace changes that inode.
+    # Other ledger writers must take this same lock or operate in separate worktrees.
+    lock = LEDGER.with_name(f".{LEDGER.name}.refresh.lock")
+    try:
+        handle = lock.open("x")
+    except FileExistsError:
+        raise SystemExit(f"Another ledger writer holds {lock.name}; no files written.") from None
+    try:
+        with handle:
+            handle.write(f"{os.getpid()}\n")
+        yield
+    finally:
+        lock.unlink()
+
+
+def refresh(write):
     raw = LEDGER.read_bytes()
     doc = json.loads(raw)
     batches, historical, totals = derive(doc)
@@ -94,7 +117,7 @@ def main():
     print(json.dumps({**totals, "stale": stale, "archiveMissing": archive}))
     if not stale and not archive:
         return
-    if not args.write:
+    if not write:
         raise SystemExit("Ledger batch summary needs refresh; no files written.")
     doc[HISTORY] = historical
     doc["batches"] = batches
@@ -106,6 +129,17 @@ def main():
         require(LEDGER.read_bytes() == raw, "Ledger changed during refresh")
         os.replace(staged, LEDGER)
     print("Refreshed batches; preserved R31 history. No row statuses changed.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write", action="store_true", help="Refresh summary only, not statuses")
+    args = parser.parse_args()
+    if args.write:
+        with refresh_lock():
+            refresh(write=True)
+    else:
+        refresh(write=False)
 
 
 if __name__ == "__main__":

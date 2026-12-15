@@ -1,5 +1,7 @@
-// #9993 C398–401: exercise only a virtual list of synthetic labels. No files,
-// native backend, browser, worker or service. The CodeViewer methods are real.
+// #9993 C398–401: run CodeViewer row mapping, selection, scrolling and pointer
+// handlers on synthetic rows and a fake viewport, bypassing the constructor.
+// _render tests stub _ensurePool and _renderFixed; _paintFixedRow is exercised
+// separately with _paintBase recording its inputs. No browser or backend.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CodeViewer } from '../../js/viewer.js';

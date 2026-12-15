@@ -314,7 +314,8 @@ function resolveAmbiguousLabel(entries, query, hexQuery) {
   const exact = entries.filter(e => !e.syntheticName && e.nameLower === query);
   if (exact.length) return exact;
   const byId = entries.find(e => e.hexLower === hexQuery);
-  return byId ? [byId] : entries.filter(e => !e.syntheticName && e.nameLower.includes(query));
+  // If neither is exact, search the visible label, including generated prefixes.
+  return byId ? [byId] : entries.filter(e => e.nameLower.includes(query));
 }
 
 export async function queryFunctionsFast(

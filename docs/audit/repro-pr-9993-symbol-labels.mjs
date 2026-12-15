@@ -31,7 +31,7 @@ test('351/352: bare global string IDs are hexadecimal; numeric IDs stay numeric'
   assert.deepEqual([...labels.allDwarfGlobals().keys()], ['0', 'a', '10']);
 });
 
-test('351/352: the last alias agrees across lists and labels, before and after rename', () => {
+test('351/352: labels and functionList honor renames and the last alias; symbolList keeps raw aliases', () => {
   const symbols = new SymbolIndex({
     addrs: ids(4n, 8n, 8n, 8n, 24n), names: ['A', 'B', 'C', 'D', 'E'],
     funcs: ids(4n, 8n, 16n, 24n), funcEnds: ids(8n, 16n, 24n, 32n),
@@ -44,6 +44,7 @@ test('351/352: the last alias agrees across lists and labels, before and after r
     assert.equal(symbols.label(16n), null);
     assert.deepEqual(symbols.functionList(range).map(x => x.name), [name, null]);
     assert.equal(symbols.functionList(range, 1)[0].name, name);
+    // Raw entries keep their original order and names, even while the display label is overridden.
     assert.deepEqual(symbols.symbolList({ region: range }).map(x => x.name), ['B', 'C', 'D']);
   }
 });
