@@ -5743,6 +5743,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // A reaching store that an unknown callee may read is not a proven spill.
   bool unresolved_saved_stack = false;
   bool private_call_frame = false;
+  uint8_t frame_gp_mask = 0u;
   uint32_t stack_transfer_count = 0u;
   uint32_t transfer_block = input.block_count;
   bool stack_arg_candidates = false;
@@ -5758,6 +5759,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       stack_arg_candidates |= site.unprototyped_stack_args_unknown;
       if (site.outgoing_frame_bytes && !config.display_abi_gaps) {
         private_call_frame = true;
+        frame_gp_mask = site.frame_gp_mask;
         ++stack_transfer_count;
         if (site.call_inst_id < inst_count) transfer_block = input.insts[site.call_inst_id].block;
         // #10016, test_opaque_stack_chain. An entry X19 used only
@@ -6076,16 +6078,33 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           ((t.op == TERM_COND_FLAG || t.op == TERM_COND_ZERO || t.op == TERM_COND_BIT) &&
            (t.succ_true == entry || t.succ_false == entry))) private_prefix = false;
     }
+    // #10016, test_frame_gp_alias. Permit only the GP arguments
+    // of a single terminating call to see this frame. An address
+    // stored in memory would still point at the original array.
+    if (frame_gp_mask) {
+      // Comparing a returned pointer to the local array after BL
+      // would compare two different copies of the same object.
+      if (!private_prefix || input.call_abi->count != 1u || input.entry_block >= input.block_count ||
+          input.block_terms[input.entry_block].op != TERM_RET ||
+          input.block_terms[input.entry_block].val != last_entry_transfer) private_call_frame = false;
+    }
     bool sp_exposed = false;
     for (uint32_t i = 0u; i < inst_count; ++i) {
       const IrInst& ins = input.insts[i];
-      if (sp_exposed && (!private_prefix || i > last_entry_transfer)) break;
+      if (sp_exposed && (!private_prefix || (!frame_gp_mask && i > last_entry_transfer))) break;
       if (sp_exposed && ins.block != input.entry_block) continue;
       if (ins.dead != 0u || ins.op == OP_NOP || ins.op == OP_PARAM) continue;
       if (ins.op == OP_COPY) continue;
       if ((ins.op == OP_ADD || ins.op == OP_SUB) && has_sp_off[i] != 0u) continue;
       if (ins.op == OP_PHI && ins.reg_class == REG_CLASS_SP && has_sp_off[i] != 0u) continue;
       if (record_bounded_frame_call(i)) continue;
+      if (frame_gp_mask && i == last_entry_transfer) {
+        sp_exposed = true;
+        continue;
+      }
+      if (frame_gp_mask && i > last_entry_transfer &&
+          (ins.op == OP_MEM_STORE || ins.op == OP_MEM_LOAD || ins.op == OP_LOAD || ir_op_is_atomic(ins.op)))
+        private_call_frame = false;
       auto expose = [&] {
         sp_exposed = true;
         if (ins.block == input.entry_block && i <= last_entry_transfer) private_prefix = false;
@@ -6201,6 +6220,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // PR #10016 / 4867976228, test_opaque_stack_window. Copying a
     // private frame to call SP is reversible. An escaping pointer could
     // alias one of those bytes and must not refer to a disjoint copy.
+    if (frame_gp_mask && !private_prefix) private_call_frame = false;
     private_call_frame &= (!sp_exposed || (private_prefix && !bounded_frame_exposure));
     bool requires_frame = private_call_frame;
     for (uint32_t i = 0u; i < inst_count && !requires_frame; ++i) {
@@ -6385,7 +6405,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (private_call_frame && frame_size >= 32u) {
           // Offsets are relative to entry SP. Keep any holes before
           // the last access and round the copy up to the ABI alignment.
-          private_stack_bytes = static_cast<uint32_t>(frame_size) - 16u;
+          private_stack_bytes = static_cast<uint32_t>(frame_size) - (frame_gp_mask ? 0u : 16u);
           // #10016 / 4931948641, test_opaque_stack_chain. Only one
           // non-repeating transfer can discard writes beyond that bound.
           // Another call (including the next iteration) can read them.
@@ -8022,8 +8042,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // #10016 / 4932422433, test_private_gp_save_area. Recursive C
     // calls append saved inputs. The public stack entry instead reads
     // physical registers. Reject the incompatible binding before printing.
-    if (recursive_entry || ins.slot < kSlotX0 + 19u || ins.slot > kSlotX0 + 28u ||
-        (stack_arg_candidates && !((indirect_targets | mirrored_gp) & (1u << (ins.slot - kSlotX0)))))
+    const bool frame_input = frame_gp_mask && (ins.slot == kSlotX0 + 29u || ins.slot == kSlotX0 + 30u);
+    const bool saved_gp = ins.slot >= kSlotX0 + 19u && ins.slot <= kSlotX0 + 28u &&
+        (!stack_arg_candidates || ((indirect_targets | mirrored_gp) & (1u << (ins.slot - kSlotX0))));
+    if (recursive_entry || (!frame_input && !saved_gp))
       lctx.private_stack_bytes = 0u;
     if (reg_slot_is_vec(ins.slot)) continue;
     const CType raw_ct = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
@@ -9645,6 +9667,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // GP argument register, add unused placeholders so a2 stays the 2nd param.
   {
     uint32_t max_gp = 0u;   // highest x-register index + 1 among params
+    // #10016, test_frame_gp_alias. If X7 holds an address, the
+    // private FP/LR inputs still follow eight public GP positions.
+    if (frame_gp_mask && lctx.private_stack_bytes) max_gp = 8u;
     uint32_t have_mask = 0u;
     for (uint32_t i = 0u; i < name_table.var_count; ++i) {
       const IrVarNameEntry& ve = name_table.vars[i];
@@ -9880,7 +9905,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     func_ast.arm64_x8_gp_inputs = lctx.seed_gp_inputs;
   }
-  if (lctx.private_stack_bytes)
+  if (lctx.private_stack_bytes && frame_gp_mask) {
+    if (func_ast.arm64_capture_x8 || helper_conflict("hex_call_frame_gp8") || helper_conflict("hex_frame_call"))
+      ++res.unhandled_op_count;
+    func_ast.arm64_frame_gp_mask = frame_gp_mask;
+  } else if (lctx.private_stack_bytes)
     func_ast.arm64_stack_padding = static_cast<uint32_t>(frame_size) - 16u - lctx.private_stack_bytes;
   // #10016 / 4936074143, test_vector_entry_x8_execution. A vector
   // entry stub must also pass the original X29/X30 for a frame record

@@ -2302,12 +2302,14 @@ class CPrinter {
   // both eight-word and nine-word banks. Keep the extra store in a
   // distinct helper so inclusion order cannot change the layout.
   const char* vector_helper_name(bool stack) const {
+    if (stack && cur_func_ && cur_func_->arm64_frame_gp_mask) return "hex_call_frame_gp";
     if (stack) return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_stack_gp" : "hex_call_stack_gp";
     return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_x8_gp" : "hex_call_x8_gp";
   }
 
   const char* bridge_context_name(bool stack) const {
     if (!stack) return "hex_vector_call";
+    if (cur_func_ && cur_func_->arm64_frame_gp_mask) return "hex_frame_call";
     return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_stack_call" : "hex_stack_call";
   }
 
@@ -2324,11 +2326,15 @@ class CPrinter {
     // #10016, test_stack_x8_capture_join. An eight-word stack
     // helper must coexist with a nine-word helper in either order.
     if (!stack) emit_c("#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n");
+    else if (cur_func_->arm64_frame_gp_mask)
+      emit_c("#ifndef HEX_A64_FRAME_CALL\n#define HEX_A64_FRAME_CALL\n");
     else if (cur_func_->arm64_capture_x8)
       emit_c("#ifndef HEX_A64_CAPTURE_STACK_CALL\n#define HEX_A64_CAPTURE_STACK_CALL\n");
     else emit_c("#ifndef HEX_A64_STACK_CALL\n#define HEX_A64_STACK_CALL\n");
     emit_c("typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; ");
-    if (stack) emit_c("unsigned char *area; uint64_t bytes, padding; ");
+    const bool frame = stack && cur_func_->arm64_frame_gp_mask;
+    if (frame) emit_c("unsigned char *area; uint64_t bytes, gp_mask; ");
+    else if (stack) emit_c("unsigned char *area; uint64_t bytes, padding; ");
     emit_c("} ");
     emit_c(bridge_context_name(stack));
     emit_c(";\n");
@@ -2399,18 +2405,38 @@ class CPrinter {
     if (stack) {
       emit_c(R"bridge(".cfi_def_cfa_register x29\n"
             "ldr x14, [x20, #56]\n"
-            "cbz x14, 5f\n"
+)bridge");
+      if (!frame) emit_c(R"bridge(            "cbz x14, 5f\n"
             "4: stp xzr, xzr, [sp, #-16]!\n"
             "subs x14, x14, #16\n"
             "b.ne 4b\n"
             "5:\n"
-            "ldp x12, x13, [x20, #40]\n"
+)bridge");
+      emit_c(R"bridge(            "ldp x12, x13, [x20, #40]\n"
             "add x12, x12, x13\n"
             "2: ldr q16, [x12, #-16]!\n"
             "str q16, [sp, #-16]!\n"
             "subs x13, x13, #16\n"
             "b.ne 2b\n"
-            "ldr x20, [x29, #32]\n"
+)bridge");
+      // #10016, test_frame_gp_alias. X12 now points at the original
+      // base. Keep all pointer displacements, including interior aliases.
+      if (frame) {
+        for (uint32_t r = 0u; r < 8u; ++r) {
+          emit_c("\"tbz x14, #");
+          emit_u64_dec(r);
+          emit_c(", 6f\\nsub x");
+          emit_u64_dec(r);
+          emit_c(", x");
+          emit_u64_dec(r);
+          emit_c(", x12\\nadd x");
+          emit_u64_dec(r);
+          emit_c(", sp, x");
+          emit_u64_dec(r);
+          emit_c("\\n6:\\n\"\n");
+        }
+      }
+      emit_c(R"bridge(            "ldr x20, [x29, #32]\n"
 )bridge");
     }
     emit_c("\"blr x16\\n\"\n");
@@ -2572,7 +2598,11 @@ class CPrinter {
     if (stack) {
       emit_c(", stack_frame, ");
       emit_u64_dec(e->outgoing_stack_bytes);
-      if (cur_func_->arm64_stack_padding) {
+      if (cur_func_->arm64_frame_gp_mask) {
+        if (cur_func_->arm64_frame_gp_mask >> gp) { declaration_conflict_ = true; return; }
+        emit_c(", ");
+        emit_u64_dec(cur_func_->arm64_frame_gp_mask);
+      } else if (cur_func_->arm64_stack_padding) {
         emit_c(", ");
         emit_u64_dec(cur_func_->arm64_stack_padding);
       }

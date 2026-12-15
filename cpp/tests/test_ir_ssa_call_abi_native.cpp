@@ -7561,6 +7561,47 @@ static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
   return decompile_arm64_ir_v2(out, scratch, in, &r);
 }
 
+// #10016 / 4867976228, corpus 495 and 700. A callee can read the
+// same word via its stack arguments and a GP pointer. Saved X29/X30
+// above that word remain observable via positive displacements.
+static void test_frame_gp_alias() {
+  for (uint32_t mode = 0u; mode < 7u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(1u, 8u), enc_add_x_sp(0u, 8u), 0xd503201fu, enc_bl(64),
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    if (mode == 1u) words[5] = enc_add_x_sp(1u, 0u);
+    if (mode == 2u) words[5] = enc_str_x_sp(0u, 0u);  // embedded pointer
+    if (mode == 3u) words[4] = enc_add_x_sp(0u, 16u); // frame record
+    if (mode == 4u) words[5] = enc_bl(32);            // may retain the pointer
+    if (mode == 5u) words[5] = enc_add_x_sp(8u, 0u);  // independent result
+    if (mode == 6u) words[4] = enc_add_x_sp(7u, 8u);  // no trailing inputs
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode >= 2u && mode < 6u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_call_frame_gp8("));
+    CHECK(std::strstr(r.text, mode == 6u ? "stack_frame, 32, 128}" :
+                              mode ? "stack_frame, 32, 3}" : "stack_frame, 32, 1}"));
+    CHECK(std::strstr(r.text, "sub x0, x0, x12"));
+    CHECK(std::strstr(r.text, "add x0, sp, x0"));
+    CHECK(std::strstr(r.text, "str x29, [sp, #16]"));
+    CHECK(std::strstr(r.text, "str x30, [sp, #24]"));
+  }
+  // A returned copy of X0 points into the helper's stack, so it
+  // cannot be compared to the C array after the helper returns.
+  const uint32_t compare[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      enc_str_x_sp(1u, 8u), enc_add_x_sp(0u, 8u), enc_bl(64),
+      enc_add_x_sp(1u, 8u), 0xeb01001fu, 0x9a9f17e0u,
+      enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  IrV2Result result{};
+  CHECK(recompile_x8_calls(compare, result) == HEX_ERR_UNSUPPORTED && !result.validate.ok);
+}
+
 // #10016 / 4932422445, corpus 739 and 478. A complete X20/X19
 // save pair can also be read as stacked arguments. Neither value
 // comes from the caller's argument stack. The second BL observes
@@ -9568,6 +9609,7 @@ int main() {
   test_loaded_x8_paths();
   test_stack_x8_source_lane();
   test_stack_gp_source_lanes();
+  test_frame_gp_alias();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();

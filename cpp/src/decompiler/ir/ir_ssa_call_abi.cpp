@@ -2120,6 +2120,42 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         all_reaching_leaves(fn, snap.gp[20], scratch.ms, [](const IrInst& v) {
           return v.op == OP_PARAM && v.reg_class == REG_CLASS_GP && v.imm == 20u;
         });
+    // #10016 / 4867976228, test_frame_gp_alias. A fixed pointer
+    // into the outgoing arguments can also observe the saved FP/LR.
+    // Keep both stores, and copy the complete frame for a single BL.
+    // The prologue evidence alone never permits spill elimination.
+    if (!frame_bytes && n == 1u && ins.op == OP_CALL && s.forward_entry_gp_tail &&
+        s.forwards_entry_vectors && s.bridge_gp_prefix <= 8u && scratch.sp_table.has_offset(snap.sp)) {
+      const auto sp = scratch.sp_table.offset_of(snap.sp);
+      uint8_t mask = 0u;
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        const auto id = snap.gp[r];
+        if (!scratch.sp_table.is_derived(id) && !scratch.sp_table.has_offset(id)) continue;
+        if (id >= fn.num_insts || r >= s.bridge_gp_prefix || fn.insts[id].width != 64u ||
+            !scratch.sp_table.has_offset(id) || scratch.sp_table.offset_of(id) < sp ||
+            scratch.sp_table.offset_of(id) >= -16) { mask = 0u; break; }
+        mask |= 1u << r;
+      }
+      if (mask && sp <= -32 && sp >= -4096 && sp % 16 == 0) {
+        for (uint32_t j = 0u; j < scratch.num_frame_record_stores; ++j) {
+          const auto id = scratch.frame_record_stores[j];
+          if (id + 1u >= s.call_inst_id) continue;
+          const auto& fp = fn.insts[id];
+          const auto& lr = fn.insts[id + 1u];
+          auto saved = [&](const IrInst& v, uint32_t reg, int64_t off) {
+            return !v.dead && v.block == ins.block && v.op == OP_MEM_STORE && v.mem_bytes == 8u &&
+                   (v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) && v.src1 < fn.num_insts &&
+                   fn.insts[v.src1].op == OP_CALLEE_SAVED && fn.insts[v.src1].slot == kSlotX0 + reg &&
+                   scratch.sp_table.has_offset(v.src0) && scratch.sp_table.offset_of(v.src0) == off;
+          };
+          if (fp.pc == lr.pc && saved(fp, 29u, -16) && saved(lr, 30u, -8)) {
+            frame_bytes = static_cast<uint32_t>(-sp);
+            s.frame_gp_mask = mask;
+            break;
+          }
+        }
+      }
+    }
     if (!entry_self || !frame_bytes || s.indirect_result_unknown || s.bridge_gp_prefix > 8u ||
         scratch.sp_table.is_derived(snap.gp[8]) || scratch.sp_table.has_offset(snap.gp[8]) ||
         (ins.op == OP_CALL && ins.imm == fn.base_addr) || (ins.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) {
