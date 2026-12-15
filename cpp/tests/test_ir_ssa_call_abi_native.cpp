@@ -7957,10 +7957,14 @@ static void test_opaque_stack_chain() {
     }
     CHECK(status == HEX_OK && r.validate.ok);
     const auto* first = std::strstr(r.text, "sub_100094, hex_entry_x8, &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}, hex_entry_x20)");
-    CHECK(first && std::strstr(first, "hex_call_stack_gp8(v7, hex_gp[1], hex_gp[2], hex_gp[3], hex_gp[4], hex_gp[5], hex_gp[6], hex_gp[7],"));
-    const auto* second = std::strstr(first, "hex_call_stack_gp8(");
+    CHECK(first && std::strstr(first, "hex_capture_stack_gp8(v7, hex_gp[1], hex_gp[2], hex_gp[3], hex_gp[4], hex_gp[5], hex_gp[6], hex_gp[7],"));
+    const auto* second = std::strstr(first, "hex_capture_stack_gp8(");
     CHECK(second && std::strstr(second, mode == 3u ? "(void (*)(void))in_x19," : mode == 2u ? "sub_100094," : "sub_1000DC,"));
-    CHECK(std::strstr(second, "&in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
+    // #10016 / 4937271996. Both direct and indirect consumers
+    // must see the X8 written by the first, direct BL.
+    CHECK(std::strstr(r.text, "uint64_t hex_gp[9];"));
+    CHECK(std::strstr(r.text, "str x8, [x11, #64]"));
+    CHECK(std::strstr(second, "(void*)hex_gp[8], &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
     CHECK(!std::strstr(r.text, "unresolved stack") && std::strstr(second, "return v10;"));
   }
   // #10016 / 4932422445. BLR X9 selects one of two saved target
@@ -8453,10 +8457,11 @@ static void test_stack_gp_results() {
       0xa9417bfdu, 0xa8c24ff4u, enc_ret()};
   IrV2Result r{};
   CHECK(recompile_x8_calls(chain, r) == HEX_OK && r.validate.ok);
-  const auto* first = std::strstr(r.text, " = hex_call_stack_gp8(");
+  const auto* first = std::strstr(r.text, " = hex_capture_stack_gp8(");
   CHECK(first);
-  const auto* second = std::strstr(first, " = (hex_call_stack_gp8(");
+  const auto* second = std::strstr(first, " = (hex_capture_stack_gp8(");
   CHECK(second && std::strstr(second, ", hex_gp[1], hex_gp[2]"));
+  CHECK(std::strstr(second, "(void*)hex_gp[8], &in_q0_q3,"));
   CHECK(std::strstr(second, ", (hex_ret_gp2_t){hex_gp[0], hex_gp[1]})"));
 }
 
@@ -8792,9 +8797,11 @@ static void test_x8_capture_direct_predecessor() {
     CHECK(saved && std::strstr(saved, "str x30, [sp, #24]"));
     CHECK(std::strstr(saved, "add x29, sp, #32"));
     if (chain) {
-      CHECK(std::strstr(r.text, "hex_call_x8_gp2(v4, v4, &(hex_vector_call){(void (*)(void))sub_1000D8, 0, &in_q0_q3, &in_q4_q7, hex_gp});"));
+      CHECK(std::strstr(r.text, "hex_capture_x8_gp2(v4, v4, &(hex_vector_call){(void (*)(void))sub_1000D8, (void*)hex_gp[8], &in_q0_q3, &in_q4_q7, hex_gp});"));
     }
-    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100090, hex_entry_x8, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    CHECK(std::strstr(r.text, chain ?
+        "hex_capture_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100090, hex_entry_x8, &in_q0_q3, &in_q4_q7, hex_gp});" :
+        "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100090, hex_entry_x8, &in_q0_q3, &in_q4_q7, hex_gp});"));
     CHECK(std::strstr(r.text, "sub_1000A4, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp});"));
     CHECK(std::strstr(r.text, "ldr x1, [x11, #8]"));
     CHECK(!std::strstr(r.text, "hex_gp[1] ="));

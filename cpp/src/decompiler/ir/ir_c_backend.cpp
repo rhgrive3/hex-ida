@@ -1889,10 +1889,11 @@ struct LoweringCtx {
             // declaration for the consumer (1063, 2379, 2617).
             if (capture && site->captured_x8 != CapturedX8::None) {
               bound->flags |= kCExprFlagCapturedX8;
-              if (site->captured_x8 == CapturedX8::LoadedTarget) {
-                forward_captured_x8 = true;
-                needs_gp_bank = true;
-              }
+              // #10016 / 4937271996, test_opaque_stack_chain.
+              // A direct-only chain has no BLR to request the ninth
+              // lane on its behalf. Save it at the producer as well.
+              forward_captured_x8 = true;
+              needs_gp_bank = true;
             }
             // #10016, test_stack_entry_x8_local_view. After STR X1,[X8]
             // and MOV X8,X0 the stack stub still saves the original X8
