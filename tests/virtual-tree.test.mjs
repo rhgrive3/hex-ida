@@ -489,3 +489,22 @@ it('#9993 176 BigInt fast path enforces the same membership as ordinary arrays, 
     assert.equal(t.functionToFolderId.has(32n), false);
   }
 });
+
+it('#9993 cocitation keeps metadata-only members across array representations without inventing addresses', () => {
+  for (const functions of [[4, 8, 16], [4n, 8n, 16n], new BigUint64Array([4n, 8n, 16n]), new BigInt64Array([16n, 4n, 8n])]) {
+    const t = buildVirtualFolderTree({
+      functions,
+      unifiedMetadata: { methodsByFn: new Map([
+        [32n, { language: 'cpp' }],
+        [40n, { language: 'cpp', className: 'Kept' }],
+      ]) },
+      cocitationClusters: { clusters: [
+        { hubVa: 4n, members: ['32', 40, 64] },
+      ] },
+    });
+    assert.equal(t.functionToFolderId.get(32n), 'Subsystems/hub_0x4');
+    assert.equal(t.functionToFolderId.get(40n), 'Kept');
+    assert.equal(t.functionToFolderId.has(64n), false);
+    assert.equal(t.stats.totalFunctions, 5);
+  }
+});

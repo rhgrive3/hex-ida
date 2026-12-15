@@ -10258,5 +10258,20 @@
       "docs/audit/repro-pr-9993-c-arm.mjs": "38d7ebc5b7ccefcf4abe4cd83520c322251017ad",
       "docs/audit/repro-pr-9993-c-bridge.mjs": "9b93e41d74ede8bde79cce1a7754f8a272f0630a"
     }
+  },
+  "reviewFollowupRound38": {
+    "head": "fd39c190d3d3242bc279e5143c89be17e0a9c5d6",
+    "previousLedger": "e08785fb50b91646d3ad288e3c2cbfda2a9885a3",
+    "changedClosureCount": 0,
+    "observations": "Local suites: types/editor model, virtual-tree, cocitation and CIL 74/74; JVM 169/169; registry 5022/5022. Handles same-name Swift types, registered evidence, exact extended widths, bitfield/store assertions, JVM handler stack integrity, matching typed-array cocitation metadata addresses, and explicit CIL header-only budget validation. Historical test blobs remain separate; no formal CI result claimed.",
+    "registeredEvidenceBlobs": {
+      "tests/registry/common.json": "2f051f2173f385b77c007f7af915f7e1c5dfa5af",
+      "tests/audit-9993-type-contracts.test.mjs": "b598253063d6c9ca117b9cad36de091aa9e8e7dc",
+      "tests/audit-9993-swiftinterface.test.mjs": "1d6475b5fb1adb7ce0bfe3e9804715cbcc2f4b06",
+      "tests/phase11/jvm/issue-9993-jvm-audit-replay.test.mjs": "2ef450a104f747a85d05fc4a8962879fa669ce2d",
+      "tests/phase11/jvm/jvm-verifier-authority-3899.test.mjs": "86632c567159e3f2fd67185e1425c9e8384b23a1",
+      "tests/virtual-tree.test.mjs": "0dbed363cc189a0dcd1f8d843f98ec0f896f7e6c",
+      "tests/phase11/cil/issue-8704-cil-metadata-budget.test.mjs": "fb6531f2017ef587f23ab7b7e448ce3a095dda05"
+    }
   }
 }

@@ -847,10 +847,13 @@ export function probeCil(bytes, options = {}) {
       const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
       const layout = readPeCliLayout(u8, view);
       if (layout?.cliPresent) {
-        const admission = options?.headerOnly === true ? null
-          : (options?.metadataAdmission ?? createCilMetadataAdmission(options?.metadataBudget ?? {}));
+        const headerOnly = options?.headerOnly === true;
+        // An explicit budget is validated even for header probes. No budget
+        // is allocated on the default header-only path or consumed by it.
+        const admission = options?.metadataAdmission ?? (headerOnly && options?.metadataBudget == null
+          ? null : createCilMetadataAdmission(options?.metadataBudget ?? {}));
         parseMetadataRoot(u8, view, layout.metadataOffset, layout.metadataSize, {
-          headerOnly: options?.headerOnly === true,
+          headerOnly,
           admission,
         });
         return { supported: true, confidence: 1.0, formatVersion: 'pe-cli', vmSpecEdition: 'clr-v4' };

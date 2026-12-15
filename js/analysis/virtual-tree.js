@@ -1301,8 +1301,8 @@ export function buildVirtualFolderTree(opts = {}) {
     return true;
   };
 
+  const ccList = Array.isArray(/** @type {any} */ (o).cocitationClusters?.clusters) ? /** @type {any} */ (o).cocitationClusters.clusters : null;
   const assignCocitationClusters = () => {
-    const ccList = Array.isArray(/** @type {any} */ (o).cocitationClusters?.clusters) ? /** @type {any} */ (o).cocitationClusters.clusters : null;
     if (!ccList || ccList.length === 0) return;
     // #9993: fast BigInt lists intentionally have no addrSet. Preserve
     // membership without materializing a second index for sorted lists.
@@ -1318,7 +1318,8 @@ export function buildVirtualFolderTree(opts = {}) {
     }
     const assignNormalized = (rawVa, folderId) => {
       const va = toBigIntOrNull(rawVa);
-      if (va == null || !(members ? members.has(va) : binarySearchBigInt(o.functions, va))) return;
+      if (va == null || !(members?.has(va) || (!members && binarySearchBigInt(o.functions, va))
+          || metadataClusterMembership?.get(va) === true)) return;
       if (assignFunction(va, folderId)) tier3Count++;
     };
     for (let ci = 0; ci < ccList.length; ci++) {
@@ -1388,6 +1389,33 @@ export function buildVirtualFolderTree(opts = {}) {
   const { addrSet, explicitFnNames } = fastBigIntFunctions
     ? { addrSet: null, explicitFnNames: null }
     : collectFunctionAddrs(o.functions, o.symbols);
+
+  // Only remember addresses that a cocitation actually asks about. This
+  // keeps the typed fast path from duplicating the whole metadata index.
+  let metadataClusterMembership = null;
+  if (fastBigIntFunctions && ccList?.length && (o.unifiedMetadata || o.cxxRtti || o.objcSwift)) {
+    metadataClusterMembership = new Map();
+    const ask = (raw) => {
+      const va = toBigIntOrNull(raw);
+      if (va != null) metadataClusterMembership.set(va, false);
+    };
+    for (const cluster of ccList) {
+      if (!cluster || toBigIntOrNull(cluster.hubVa) == null) continue;
+      ask(cluster.hubVa);
+      if (Array.isArray(cluster.members)) {
+        for (const m of cluster.members) ask(m?.va ?? m);
+      }
+      if (Array.isArray(cluster.subClusters)) {
+        for (const sub of cluster.subClusters) {
+          if (Array.isArray(sub?.memberVas)) for (const va of sub.memberVas) ask(va);
+        }
+      }
+    }
+  }
+  const noteMetadataAddress = (va) => {
+    if (addrSet) addrSet.add(va);
+    else if (metadataClusterMembership?.has(va)) metadataClusterMembership.set(va, true);
+  };
 
   let tier1Count = 0;
   let tier2Count = 0;
@@ -1519,7 +1547,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const placeCppClass = (fnVa, className, isShared = false, sharedOwners = null) => {
     if (fnVa == null) return;
-    if (addrSet) addrSet.add(fnVa);
+    noteMetadataAddress(fnVa);
     if (functionToFolderId.has(fnVa)) return;
 
     if (typeof className === 'string' && className.trim()) {
@@ -1542,7 +1570,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const placeObjcClass = (fnVa, className) => {
     if (fnVa == null || typeof className !== 'string' || !className.trim()) return;
-    if (addrSet) addrSet.add(fnVa);
+    noteMetadataAddress(fnVa);
     if (functionToFolderId.has(fnVa)) return;
     const node = resolveObjcClassFolderNode(className);
     if (node) {
@@ -1554,7 +1582,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const placeSwiftClass = (fnVa, className) => {
     if (fnVa == null || typeof className !== 'string' || !className.trim()) return;
-    if (addrSet) addrSet.add(fnVa);
+    noteMetadataAddress(fnVa);
     if (functionToFolderId.has(fnVa)) return;
     const node = resolveSwiftClassFolderNode(className);
     if (node) {
@@ -1595,7 +1623,7 @@ export function buildVirtualFolderTree(opts = {}) {
       }
     };
     const processUnifiedEntry = (fnVa, rawLang, cn, isShared, sharedOwners) => {
-      if (addrSet) addrSet.add(fnVa);
+      noteMetadataAddress(fnVa);
       if (rawLang === 'cpp' || rawLang === undefined || rawLang === null || rawLang === '') {
         let node = cn ? cppFolderNodeCache.get(cn) : undefined;
         if (node === undefined && typeof cn === 'string' && cn.length > 0 && cn.trim()) {
@@ -1711,7 +1739,7 @@ export function buildVirtualFolderTree(opts = {}) {
       const buf = assignedBuf;
       const bufCap = buf !== null ? buf.length : 0;
       methodsByFn._forEachUnified((fnVa, lang, cn, _methodName, isShared) => {
-        if (addrSet) addrSet.add(fnVa);
+        noteMetadataAddress(fnVa);
         if (lang === 'cpp') {
           let node;
           if (cn && cn === lastCppCn) {
@@ -1846,7 +1874,7 @@ export function buildVirtualFolderTree(opts = {}) {
         }
         const useLazyMap = typeof byFn._forEachPrimary === 'function';
         const placeFast = (fnVa, className, isShared, sharedOwners) => {
-          if (addrSet) addrSet.add(fnVa);
+          noteMetadataAddress(fnVa);
           let node = className ? cppFolderNodeCache.get(className) : undefined;
           if (node === undefined && typeof className === 'string' && className.length > 0 && className.trim()) {
             node = resolveCppClassFolderNode(className);

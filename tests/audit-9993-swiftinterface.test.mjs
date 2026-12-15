@@ -134,3 +134,30 @@ test('#9993: default expressions cannot swallow later parameters or the next dec
     assert.deepEqual(fs[0].params.map(p=>p.type), ['Bool', 'Int'], expr);
   }
 });
+
+test('#9993: local nominal types take precedence over opaque Swift collection fallbacks', () => {
+  const unit = swiftInterfaceToSdkIrUnit(parseSwiftInterface(`// swift-module-flags: -module-name Demo
+public enum Result<T, E> { }
+public struct Range<T> { }
+public class Set<T> { }
+public struct Container {
+  public struct Child { }
+}
+public func local(_ a: Result<Int, Bool>, b: Swift.Optional<Range<Int>>, c: Set<Int>?, d: Demo.Set<Int>) -> Result<Int, Bool>
+public func external(_ a: Swift.Result<Int, Bool>, b: Swift.Range<Int>, c: Swift.Set<Int>, d: [Demo.Set<Int>]) -> Other.Result<Int, Bool>
+public func nested(_ x: Container.Child) -> Demo.Container.Child
+`), {baseTid: 0x5000});
+  const declared = (name) => {
+    const type = unit.types.find((t) => t.name === 'Demo.' + name);
+    assert.ok(type, name);
+    return makeHexTypeId({baseTilId: type.tid, kindTag: type.kind});
+  };
+  const [local, external, nested] = unit.functions;
+  const value = makeHexTypeId({baseTilId: TIL_PRIM.VOID, kindTag: HEX_KIND.STRUCT});
+  assert.deepEqual(local.paramHexTypes, [declared('Result'), declared('Range'), declared('Set'), declared('Set')]);
+  assert.equal(local.retHexType, declared('Result'));
+  assert.deepEqual(external.paramHexTypes, [value, value, value, value]);
+  assert.equal(external.retHexType, makeHexTypeId({baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ}));
+  assert.deepEqual(nested.paramHexTypes, [declared('Child')]);
+  assert.equal(nested.retHexType, declared('Child'));
+});

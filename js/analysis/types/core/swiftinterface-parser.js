@@ -48,7 +48,7 @@ const SWIFT_TYPE_MAP = new Map([
   ['Selector', makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_SEL })],
 ]);
 
-function mapSwiftTypeToHex(typeStr, typeNameToTid) {
+function mapSwiftTypeToHex(typeStr, typeNameToTid, moduleName) {
   let clean = String(typeStr || '').trim();
   while (/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor|@autoclosure|any|some)\s+/.test(clean)) {
     clean = clean.replace(/^(?:inout|__owned|__shared|borrowing|consuming|@escaping|@Sendable|@MainActor|@autoclosure|any|some)\s+/, '');
@@ -75,6 +75,17 @@ function mapSwiftTypeToHex(typeStr, typeNameToTid) {
   if (unqualified.startsWith('UnsafeMutablePointer<')) {
     return hexPtr(TIL_PRIM.VOID);
   }
+  // #9993: Demo's Set<Int> must keep its class TID, but Swift.Set<Int>
+  // must remain a value and Other.Set<Int> must not acquire Demo's TID.
+  // Allow local enclosing types (Container.Child) as well as Demo.Child.
+  // Regression: audit-9993-swiftinterface.test.mjs, local nominal types.
+  const scope = clean.split('<', 1)[0].trim().split('.');
+  const baseName = scope.pop();
+  if (scope[0] === moduleName) scope.shift();
+  const declared = typeNameToTid.get(baseName);
+  if (declared && !clean.startsWith('Swift.') && scope.every((name) => typeNameToTid.has(name))) {
+    return makeHexTypeId({ baseTilId: declared.tid, kindTag: declared.kind });
+  }
   // #9993 batch 8: Swift collections are values, not ObjC references.
   // Likewise [String: Int] and Swift.Optional<Array<Int>>. The opaque
   // struct tag describes kind only (audit-9993-swiftinterface.test.mjs).
@@ -82,11 +93,6 @@ function mapSwiftTypeToHex(typeStr, typeNameToTid) {
       /^(?:Range|ClosedRange|Result|ContiguousArray|ArraySlice)</.test(unqualified) ||
       unqualified === 'String' || /^(?:Array|Dictionary|Set)</.test(unqualified) || unqualified.startsWith('[')) {
     return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, kindTag: HEX_KIND.STRUCT });
-  }
-  const baseName = clean.split('<')[0].split('.').pop();
-  if (typeNameToTid && typeNameToTid.has(baseName)) {
-    const { tid, kind } = typeNameToTid.get(baseName);
-    return makeHexTypeId({ baseTilId: tid, kindTag: kind });
   }
   return makeHexTypeId({ baseTilId: TIL_PRIM.OBJC_ID, kindTag: HEX_KIND.OBJC_OR_SWIFT_OBJ });
 }
@@ -581,8 +587,8 @@ export function swiftInterfaceToSdkIrUnit(parsed, { baseTid = 0x1000 } = {}) {
   }
 
   for (const f of parsed.functions) {
-    const retHex = mapSwiftTypeToHex(f.returnType, typeNameToTid);
-    const paramHexTypes = f.params.map((p) => mapSwiftTypeToHex(p.type, typeNameToTid));
+    const retHex = mapSwiftTypeToHex(f.returnType, typeNameToTid, parsed.moduleName);
+    const paramHexTypes = f.params.map((p) => mapSwiftTypeToHex(p.type, typeNameToTid, parsed.moduleName));
 
     // Normalized Swift key with swiftcall convention (§18.3)
     functions.push({

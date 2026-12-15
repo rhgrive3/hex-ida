@@ -207,6 +207,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/audit-9993-type-contracts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-fix-lane02.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
@@ -9326,6 +9331,11 @@
     {
       "path": "tests/phase11/jvm/issue-8955-jvm-field-float-double-machine-type.test.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/jvm/issue-9993-jvm-audit-replay.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {

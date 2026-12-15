@@ -60,5 +60,6 @@ test('145 changing width drops stale nominal type but preserves a same-width mem
     assert.equal(p.ok,true);
     assert.equal(p.member.type,size===4?'int':'uint8_t[5]');
     assert.equal(p.member.size,width(p.member.type));
+    assert.deepEqual(s.S.members.map(m=>[m.offset,m.size,m.type]), [[0,size,p.member.type]]);
   }
 });

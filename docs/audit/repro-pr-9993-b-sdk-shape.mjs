@@ -84,3 +84,18 @@ test('156 neutral copy cannot flip signedness; preserve integer sections only an
   assert.equal(overlap.variants.length,3);
   assert.equal(new Set(overlap.variants.map(v=>v.name)).size,3);
 });
+
+test('156 neutral copies count as bitfield evidence, not unsigned votes', () => {
+  const bitfield = {bfLsb:1, bfWidth:3};
+  const signed = obs(4,{...bitfield,typeHint:T.INT,obsFlags:F.SIGNED_EV});
+  for (const neutral of [true,false]) {
+    const other = obs(4,{...bitfield,typeHint:T.UINT,
+      obsFlags:F.UNSIGNED_EV | (neutral ? F.IS_NEUTRAL_COPY : 0)});
+    const [member] = layout([signed,other,other]).members;
+    assert.equal(member.kind,'bitfield_group');
+    assert.equal(member.bitfields.length,1);
+    const [field] = member.bitfields;
+    assert.deepEqual([field.lsb,field.width,field.evidenceCount],[1,3,3]);
+    assert.equal(field.signed,neutral);
+  }
+});
