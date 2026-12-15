@@ -6,6 +6,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { App } from '../js/app.js';
+import { NoteStore } from '../js/names.js';
+import { decodeSessionSnapshot } from '../js/cache/hexdb/session-persistence.js';
+import { V6Workbench } from '../js/ui/v6-workbench-bridge.js';
 import { PRIMARY_NAV } from '../js/ui/registry.js';
 import {
   DELTA_SESSION_FORMAT,
@@ -358,6 +362,98 @@ for (const operation of ['commit', 'undo', 'redo']) {
     assert.equal(after.canRedo, operation === 'undo');
   });
 }
+
+// #9993: production undo/redo go through App and V6Workbench, not the
+// controller's private stacks. Fail snapshot capture *after* the note changes.
+for (const operation of ['commit', 'undo', 'redo']) {
+  test(`Type-Edit Popover: #9993 workbench retries failed ${operation} without losing saved state`, (t) => {
+    const app = Object.assign(Object.create(App.prototype), {
+      notes: new NoteStore(), _undoStack: [], _redoStack: [], _pseudocodeCache: new Map(),
+    });
+    const events = [];
+    const wb = app.v6 = new V6Workbench(app, { dispatchEvent: (name, detail) => events.push([name, detail.action]) });
+    t.after(() => wb.dispose());
+    const key = '4096:count';
+    app.notes.types.set(key, 'int');
+    wb.openTypeEditPopover({ kind: 'local', va: 4096n, varKey: 'count', name: 'count' });
+    const ctrl = wb.typeEditController;
+    ctrl.setDraft('long');
+    ctrl.togglePinned(true);
+    assert.equal(ctrl.commit().ok, true);
+    if (operation !== 'undo') assert.equal(ctrl.undo().ok, true);
+    if (operation === 'commit') {
+      ctrl.setDraft('double');
+      ctrl.togglePinned(true);
+    }
+    const tx = wb.typeTx;
+    wb.sessionPersistence.attachBinary('type-edit-test');
+    app._pseudocodeCache.set('0x1000', 'cached');
+    events.length = 0;
+    const snapshot = () => structuredClone({
+      editor: ctrl.getState(), notes: app.notes.types, noteRevision: app.notes._revCounter,
+      pins: wb.pinnedMasks, cache: app._pseudocodeCache, sequence: app._editHistorySeq,
+      undo: tx.undoStack, redo: tx.redoStack, bytes: tx.totalBytes, revision: tx.revision,
+    });
+    const before = snapshot();
+    if (operation === 'commit') {
+      const capture = tx.captureSnapshot;
+      tx.captureSnapshot = () => {
+        if (tx.activeTx) throw new Error('snapshot failed');
+        return capture();
+      };
+      assert.equal(ctrl.commit().ok, false);
+      tx.captureSnapshot = capture;
+    } else {
+      const restore = tx.restoreSnapshot;
+      tx.restoreSnapshot = () => { throw new Error('restore failed'); };
+      assert.throws(() => ctrl[operation](), /restore failed/);
+      tx.restoreSnapshot = restore;
+      assert.equal(app._applyingTypeTx, false);
+    }
+    assert.equal(tx.activeTx, null);
+    assert.deepEqual(snapshot(), before);
+    assert.deepEqual(events, []);
+    assert.equal(wb.sessionPersistence.hasPendingSave(), false);
+
+    assert.equal(ctrl[operation]().ok, true);
+    assert.equal(tx.revision, before.revision + 1);
+    assert.equal(ctrl.getState().revision, before.editor.revision + 1);
+    assert.deepEqual([tx.undoStack.length, tx.redoStack.length], operation === 'undo' ? [0, 1] : [1, 0]);
+    assert.deepEqual(events, [['hex:type-changed', operation]]);
+    assert.equal(app._pseudocodeCache.has('0x1000'), false);
+    const saved = decodeSessionSnapshot(wb.sessionPersistence.takePendingSavePayload().bytes);
+    const expected = { commit: 'double', undo: 'int', redo: 'long' }[operation];
+    assert.equal(saved.notes.types[key], expected);
+    assert.equal(Boolean(saved.v2Delta.pinnedMasks[key]), operation !== 'undo');
+    assert.equal(ctrl.getState().target.persistedType, expected);
+  });
+}
+
+test('Type-Edit Popover: #9993 workbench failed Apply keeps draft open and does not create an unsaved note', (t) => {
+  const notes = new NoteStore();
+  const wb = new V6Workbench({ notes });
+  t.after(() => wb.dispose());
+  const ctrl = wb.typeEditController;
+  ctrl.openForTarget({ kind: 'local', va: '0x1000', currentType: 'int' });
+  const view = renderTypeEditPopover(ctrl, { document: createStrictMockDocument(), debounceMs: 100 });
+  t.after(() => view.destroy());
+  const input = view.element.findAll(n => n.getAttribute('data-field') === 'type-input')[0];
+  input.value = 'long';
+  input.dispatchEvent('input');
+  const commit = wb.typeTx.commit;
+  wb.typeTx.commit = () => { throw new Error('save failed'); };
+  view.element.findAll(n => n.className === 'hex-btn-apply')[0].click();
+  assert.equal(ctrl.getState().open, true);
+  assert.equal(ctrl.getState().draftText, 'long');
+  assert.equal(notes.types.has('0x1000'), false);
+  assert.match(view.element.findAll(n => n.getAttribute('data-role') === 'validation-status')[0].textContent,
+    /保存できません|Could not save/);
+  wb.typeTx.commit = commit;
+  input.dispatchEvent('keydown', { key: 'Enter' });
+  assert.equal(ctrl.getState().open, false);
+  assert.equal(notes.types.get('0x1000'), 'long');
+  assert.equal(wb.typeTx.undoStack.length, 1);
+});
 
 test('Type-Edit Popover: #9993 one address across saved slots, reopen, undo, redo and external sync', () => {
   const ctrl = createTypeEditPopoverController();

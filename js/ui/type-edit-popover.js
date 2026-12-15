@@ -636,7 +636,10 @@ export function createTypeEditPopoverController(options = {}) {
   function publishEdit(tx, nextState, callback, from, to) {
     const previous = state;
     const epoch = historyEpoch;
-    if (callback) callback(tx);
+    // Workbench rolls back failed saves and returns a rejection instead of
+    // throwing. Never publish that draft as persisted or consume its history.
+    const result = callback?.(tx);
+    if (result?.ok === false) return result;
     // A synchronous refresh can replace the target without owning our
     // history. Only a reset or another edit invalidates the stack operation.
     if (historyEpoch === epoch) {
@@ -984,12 +987,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     if (ev?.isComposing || ev?.keyCode === 229) return;
     if (ev?.key === 'Enter') {
       ev.preventDefault?.();
-      flushDebouncedDraft();
-      const res = controller.commit();
-      if (res?.ok && options.closeOnApply !== false) {
-        controller.close();
-        notifyClosed();
-      }
+      applyDraft();
     }
   }, { signal });
 
@@ -1032,14 +1030,18 @@ export function renderTypeEditPopover(controller, options = {}) {
 
   const applyBtn = el('button', 'hex-btn-apply', pick('適用', 'Apply'));
   applyBtn.type = 'button';
-  applyBtn.addEventListener('click', () => {
+  function applyDraft() {
     flushDebouncedDraft();
     const res = controller.commit();
-    if (res?.ok && options.closeOnApply !== false) {
+    if (res?.reason === 'type-edit-commit-failed') {
+      statusEl.className = 'hex-validation-status is-invalid';
+      statusEl.textContent = pick('型を保存できませんでした。もう一度お試しください。', 'Could not save the type. Try again.');
+    } else if (res?.ok && options.closeOnApply !== false) {
       controller.close();
       notifyClosed();
     }
-  }, { signal });
+  }
+  applyBtn.addEventListener('click', applyDraft, { signal });
 
   actions.appendChild(undoBtn);
   actions.appendChild(redoBtn);

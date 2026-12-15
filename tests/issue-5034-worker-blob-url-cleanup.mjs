@@ -25,15 +25,17 @@ function assetResponses(responses) {
 async function runWorkerAssetsScenario({ manifest, responses, body }) {
   const created = [];
   const revoked = [];
+  const blobs = new Map();
   const realCreate = URL.createObjectURL;
   const realRevoke = URL.revokeObjectURL;
-  URL.createObjectURL = (blob) => { const url = `blob:hex-5034-${created.length + 1}`; created.push(url); return url; };
+  URL.createObjectURL = (blob) => { const url = `blob:hex-5034-${created.length + 1}`; created.push(url); blobs.set(url, blob); return url; };
   URL.revokeObjectURL = (url) => { revoked.push(url); };
   const nativeWorker = class { constructor(url) { this.url = url; } terminate() {} };
   const saved = {
     fetch: globalThis.fetch,
     worker: globalThis.Worker,
     addEventListener: globalThis.addEventListener,
+    removeEventListener: globalThis.removeEventListener,
     runtime: globalThis.__HEX_WORKER_RUNTIME__,
   };
   globalThis.fetch = assetResponses(responses);
@@ -41,7 +43,7 @@ async function runWorkerAssetsScenario({ manifest, responses, body }) {
   globalThis.addEventListener = () => {};
   delete globalThis.__HEX_WORKER_RUNTIME__;
   try {
-    await body({ nativeWorker, manifest, created, revoked });
+    await body({ nativeWorker, manifest, created, revoked, blobs });
     return { created: [...created], revoked: [...revoked] };
   } finally {
     URL.createObjectURL = realCreate;
@@ -49,6 +51,7 @@ async function runWorkerAssetsScenario({ manifest, responses, body }) {
     globalThis.fetch = saved.fetch;
     if (saved.worker === undefined) delete globalThis.Worker; else globalThis.Worker = saved.worker;
     if (saved.addEventListener === undefined) delete globalThis.addEventListener; else globalThis.addEventListener = saved.addEventListener;
+    if (saved.removeEventListener === undefined) delete globalThis.removeEventListener; else globalThis.removeEventListener = saved.removeEventListener;
     if (saved.runtime === undefined) delete globalThis.__HEX_WORKER_RUNTIME__; else globalThis.__HEX_WORKER_RUNTIME__ = saved.runtime;
   }
 }
@@ -155,6 +158,72 @@ await runWorkerAssetsScenario({
   assert.equal(created.length, 3, 'WASM + classic entry + module bundle URLs');
   assert.deepEqual(revoked, created, 'cleanup must revoke each owned URL exactly once');
 });
+
+// Inspect the actual assembled classic worker, not the build-time inliner.
+// Non-call text must survive unchanged and local calls must expand in order.
+{
+  const inert = [
+    '// importScripts("ignored.js");',
+    '/* importScripts("ignored.js"); */',
+    "const label = 'importScripts(\"ignored.js\");';",
+    'const template = `importScripts("ignored.js");`;',
+    'const pattern = /importScripts("ignored.js");/;',
+    'obj.importScripts("ignored.js");',
+  ].join('\n');
+  await runWorkerAssetsScenario({
+    manifest: legacyManifest({
+      classicAssets: ['js/scan-worker.js', 'js/a.js', 'js/b.js'],
+      classicEntries: ['js/scan-worker.js'], moduleBundles: {},
+    }),
+    responses: {
+      'capstone.wasm': {},
+      'js/scan-worker.js': { text: inert + '\nimportScripts("a.js", "b.js")\nself.ready = true;' },
+      'js/a.js': { text: 'self.first = 1;' },
+      'js/b.js': { text: 'self.second = 2;' },
+    },
+    body: async ({ manifest, blobs }) => {
+      const runtime = await prepareUserscriptWorkers({ origin, manifest });
+      const text = await blobs.get(runtime.workers.get('js/scan-worker.js')).text();
+      assert.ok(text.startsWith(inert));
+      assert.equal(text.match(/self\.first = 1;/g)?.length, 1);
+      assert.equal(text.match(/self\.second = 2;/g)?.length, 1);
+      assert.ok(text.indexOf('self.first') < text.indexOf('self.second'));
+      assert.ok(text.endsWith('self.ready = true;'));
+      runtime.cleanup();
+    },
+  }).then(assertFullyRevoked);
+}
+
+for (const failRemoval of [false, true]) {
+  await runWorkerAssetsScenario({
+    manifest: legacyManifest({ classicAssets: [], classicEntries: [], moduleBundles: {} }),
+    responses: { 'capstone.wasm': {} },
+    body: async ({ manifest, nativeWorker, created, revoked }) => {
+      let onHide;
+      const removals = [];
+      globalThis.addEventListener = (type, handler) => { if (type === 'pagehide') onHide = handler; };
+      globalThis.removeEventListener = (type, handler) => {
+        removals.push([type, handler]);
+        if (failRemoval) throw new Error('listener removal failed');
+      };
+      const runtime = await prepareUserscriptWorkers({ origin, manifest });
+      assert.equal(typeof onHide, 'function');
+      const stale = onHide;
+      assert.doesNotThrow(() => runtime.cleanup());
+      assert.deepEqual(removals, [['pagehide', stale]]);
+      assert.equal(globalThis.Worker, nativeWorker);
+      assert.equal(globalThis.__HEX_WORKER_RUNTIME__, undefined);
+      assertFullyRevoked({ created, revoked });
+      const next = await prepareUserscriptWorkers({ origin, manifest });
+      stale();
+      assert.equal(globalThis.__HEX_WORKER_RUNTIME__, next);
+      assert.notEqual(globalThis.Worker, nativeWorker);
+      assert.equal(revoked.length, 1);
+      next.cleanup();
+      assert.deepEqual(removals, [['pagehide', stale], ['pagehide', onHide]]);
+    },
+  }).then(assertFullyRevoked);
+}
 
 const hostLocationSource = (await readFile(new URL('../js/userscript/runtime-host-location.js', import.meta.url), 'utf8')).replace(/^export /gm, '');
 const protectedSource = hostLocationSource + '\n' + (await readFile(new URL('../js/userscript/protected-workers.js', import.meta.url), 'utf8'))

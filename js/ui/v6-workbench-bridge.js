@@ -652,7 +652,10 @@ export class V6Workbench {
       captureSnapshot: () => this.exportV2DeltaFields(),
       restoreSnapshot: (snap) => {
         if (snap && typeof snap === 'object') {
-          this.importV2DeltaFields(snap);
+          // #9993: rollback restores the original state, not a new user edit.
+          // Do not queue a save for a rejected draft. Undo/redo have no active tx.
+          const rollingBackEdit = this._syncingTypeTx && this.typeTx.activeTx?.label === 'type-edit';
+          this.importV2DeltaFields(snap, { silent: rollingBackEdit });
         }
       },
     });
@@ -681,14 +684,19 @@ export class V6Workbench {
         },
       },
       onCommit: (tx) => {
-        if (this._syncingTypeTx || !tx?.target) return;
-        this._syncingTypeTx = true;
+        if (this._syncingTypeTx || !tx?.target) return { ok: false, reason: 'type-edit-commit-failed' };
         let began = false;
         let pendingEvent = null;
         const vaKey = normalizeVaHex(tx?.target?.va) || String(tx?.target?.va ?? '0x0');
         const notesKey = tx?.target?.notesKey || vaKey;
-        const hasBeforeType = tx?.beforeType != null && tx.beforeType !== '';
+        // The editor may display a supplied type not present in the notes map.
+        // A failed commit must restore the actual saved entry, not that display.
+        const types = this.app?.notes?.types;
+        const hadType = types instanceof Map && types.has(notesKey);
+        const savedType = hadType ? types.get(notesKey) : null;
+        const savedPin = this.pinnedMasks[notesKey];
         const afterType = tx?.afterType != null && tx.afterType !== '' ? String(tx.afterType) : null;
+        this._syncingTypeTx = true;
         try {
           if (!this.typeTx.activeTx) {
             this.typeTx.begin({
@@ -699,9 +707,9 @@ export class V6Workbench {
           }
           if (tx.afterPinned) this.pinnedMasks[notesKey] = 1;
           else delete this.pinnedMasks[notesKey];
-          if (this.app?.notes?.types instanceof Map) {
-            if (afterType == null) this.app.notes.types.delete(notesKey);
-            else this.app.notes.types.set(notesKey, afterType);
+          if (types instanceof Map) {
+            if (afterType == null) types.delete(notesKey);
+            else types.set(notesKey, afterType);
           }
           if (began) {
             this.typeTx.recordDelta('pinMaskDelta', {
@@ -731,16 +739,16 @@ export class V6Workbench {
             bulk: false,
           };
         } catch {
-          pendingEvent = null;
-          if (tx?.beforePinned) this.pinnedMasks[notesKey] = 1;
+          if (savedPin !== undefined) this.pinnedMasks[notesKey] = savedPin;
           else delete this.pinnedMasks[notesKey];
-          if (this.app?.notes?.types instanceof Map) {
-            if (hasBeforeType) this.app.notes.types.set(notesKey, tx.beforeType);
-            else this.app.notes.types.delete(notesKey);
+          if (types instanceof Map) {
+            if (hadType) types.set(notesKey, savedType);
+            else types.delete(notesKey);
           }
           if (began && this.typeTx.activeTx) {
             try { this.typeTx.rollback(); } catch { recordFallback('v6-workbench-bridge:catch_L713'); }
           }
+          return { ok: false, reason: 'type-edit-commit-failed' };
         } finally {
           this._syncingTypeTx = false;
         }

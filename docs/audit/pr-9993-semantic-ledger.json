@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 200,
+    "unresolved": 197,
     "static_intent_retained": 20,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
@@ -66,8 +66,9 @@
     "contract_reconciled_round40": 1,
     "bounded_execution_retained_round7": 3,
     "bounded_execution_retained_round8": 2,
+    "contract_reconciled_round64": 4,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 30,
+    "reviewed_unresolved_round2": 29,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -3419,18 +3420,42 @@
     {
       "batch": 4,
       "path": "js/binary/fingerprint.js",
-      "blob": "e00ea03d72e89ee242e6125914a77a286666413e",
+      "blob": "81fc2304289f77e17dacb4d158c7842516b56aa7",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round64",
+      "note": "Exact permissions and integer size/budget behavior verified; ordinary function budget fallback retained. A deferred read now captures address and known-or-unknown size together.",
+      "round64Evidence": {
+        "head": "24b9429ed0f8a5d23ac46dd6c55bd7326bcfaacf",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "baseBlob": "7f9fb77cb01e7cfc1ae33b24b8ddbf80a2583dc8",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "sourceBlob": "2d078d35faa488c9abc489e352cdf7675cb72b4c",
+        "previousPrBlob": "e00ea03d72e89ee242e6125914a77a286666413e",
+        "testedBlob": "81fc2304289f77e17dacb4d158c7842516b56aa7",
+        "replay": "tests/issue-5683-fingerprint-budget-strict.mjs",
+        "replayBlob": "4bf28332f7ed9084a5ed7371c4469287ff486a5d"
+      }
     },
     {
       "batch": 8,
       "path": "js/binary/fingerprint.js",
-      "blob": "e00ea03d72e89ee242e6125914a77a286666413e",
+      "blob": "81fc2304289f77e17dacb4d158c7842516b56aa7",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round64",
+      "note": "Permission identity is retained with canonical ordering, including additional keys. Strict image-budget rejection agrees for resident and source-backed reads.",
+      "round64Evidence": {
+        "head": "24b9429ed0f8a5d23ac46dd6c55bd7326bcfaacf",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "baseBlob": "7f9fb77cb01e7cfc1ae33b24b8ddbf80a2583dc8",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "sourceBlob": "45ddc9f81e31010206b4368df34be773fa2e2f5f",
+        "previousPrBlob": "e00ea03d72e89ee242e6125914a77a286666413e",
+        "testedBlob": "81fc2304289f77e17dacb4d158c7842516b56aa7",
+        "replay": "tests/issue-5683-fingerprint-budget-strict.mjs",
+        "replayBlob": "4bf28332f7ed9084a5ed7371c4469287ff486a5d"
+      }
     },
     {
       "batch": 4,
@@ -10217,12 +10242,12 @@
     {
       "batch": 9,
       "path": "js/userscript/protected-workers.js",
-      "blob": "e40840d61153038c702c401f8765f0118472eb0d",
+      "blob": "0ad6b2b0f2ed00574b96250343703a280e157846",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round64",
       "round2Index": 121,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "The exact owner listener is detached when possible. A browser host refusing detachment no longer leaves the runtime and engine bytes installed. A stale callback cannot undo a later install.",
       "round2Evidence": {
         "sourceSha": "e40840d61153038c702c401f8765f0118472eb0d",
         "edits": [
@@ -10237,15 +10262,38 @@
       },
       "round3Id": "r121",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round64Evidence": {
+        "head": "24b9429ed0f8a5d23ac46dd6c55bd7326bcfaacf",
+        "baseHead": "a9730140e1f1ecb6768fdf7d1270fa40d8a0c199",
+        "baseBlob": "3bd0ce4581aece4b49d51e472d2e58bc312eaf34",
+        "sourceHead": "a38f600c5983c34901119d6f3f06038418d77141",
+        "sourceBlob": "4a5b4ea71a0e392a5f9ada5987d23dedc8b5fd43",
+        "previousPrBlob": "e40840d61153038c702c401f8765f0118472eb0d",
+        "testedBlob": "0ad6b2b0f2ed00574b96250343703a280e157846",
+        "replay": "tests/issue-5017-protected-worker-cleanup-ownership.mjs",
+        "replayBlob": "a8efa3424c299a56c91226d5371fab1e942e20df"
+      }
     },
     {
       "batch": 9,
       "path": "js/userscript/worker-assets.js",
-      "blob": "019e9aad7f0194f12b4926267224f9ebee2e471d",
+      "blob": "ba095c3d9ed3e39643191a41cf19c7e4f1461e71",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round64",
+      "note": "Retained listener ownership and assembled source import behavior. Release owned URLs and restore the worker override even if host listener detachment throws.",
+      "round64Evidence": {
+        "head": "24b9429ed0f8a5d23ac46dd6c55bd7326bcfaacf",
+        "baseHead": "a9730140e1f1ecb6768fdf7d1270fa40d8a0c199",
+        "baseBlob": "6b98e033893ad3242d0f4c26bebf2faf8f35480c",
+        "sourceHead": "a38f600c5983c34901119d6f3f06038418d77141",
+        "sourceBlob": "0ea59dbf42cf1f5a23b06a4258d94c7b18e9c3d8",
+        "previousPrBlob": "019e9aad7f0194f12b4926267224f9ebee2e471d",
+        "testedBlob": "ba095c3d9ed3e39643191a41cf19c7e4f1461e71",
+        "replay": "tests/issue-5034-worker-blob-url-cleanup.mjs",
+        "replayBlob": "0411c9fcdb3be33d0682b2ce57fde9623d087639"
+      }
     },
     {
       "batch": 4,
@@ -11697,5 +11745,14 @@
     "remaining": 230,
     "provisional": 0,
     "execution": "Found a failed known-type upgrade when the unknown type carries a display name. Existing suite plus related tests: 16/16 local Node after the fix, including distinct known integer/pointer groups. No formal CI claim."
+  },
+  "round64": {
+    "head": "24b9429ed0f8a5d23ac46dd6c55bd7326bcfaacf",
+    "previousLedger": "32e361bd1630c1fc9f53c4f17d6117e59e03e938",
+    "resolvedUnresolved": 4,
+    "resolvedProvisional": 0,
+    "remaining": 226,
+    "provisional": 0,
+    "execution": "Worker cleanup and fingerprint regressions with the bridge-backed UI review fixes; integrated local Node verification 65/65. Formal CI not claimed."
   }
 }
