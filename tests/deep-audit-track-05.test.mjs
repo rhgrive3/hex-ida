@@ -509,7 +509,7 @@ test('N5-11: renderValue does not emit 64-bit min/max for 32-bit csel or shifted
 // N5-12: pretty/c.js INT64_MIN literal and out-of-range constant shift normalization
 test('N5-12: printExpression formats INT64_MIN safely and normalizes out-of-range constant shifts', () => {
   const int64Min = expr.constant(-(1n << 63n), 64, true);
-  assert.equal(printExpression(int64Min), '-9223372036854775808');
+  assert.equal(printExpression(int64Min), '(-9223372036854775807LL - 1LL)');
 
   const x = expr.variable('x', 32, false);
   const shl33 = expr.binary('shl', x, expr.constant(33n, 32, false), 32, false);
