@@ -1761,7 +1761,7 @@ struct LoweringCtx {
             !call->type.ptr_depth && (call->type.kind == CTYPE_INT || call->type.kind == CTYPE_UINT) &&
             call->type.width_bits <= 64u)) && !(self_addr_known && insts[idx].op == OP_CALL && insts[idx].imm == self_addr) &&
         call && call->kind == CEXPR_CALL && !call->call_sig && !call->flags &&
-        (call->lhs ? (transfer_stack && insts[idx].op == OP_ICALL) : !call->text.empty()) &&
+        (call->lhs ? (capture && insts[idx].op == OP_ICALL) : !call->text.empty()) &&
         call->arg_count <= 8u) {
       const auto& ins = insts[idx];
       CExpr* args[11]{};
@@ -1796,9 +1796,11 @@ struct LoweringCtx {
         // both lower to int8_t. Only the W write clears bits 63..32.
         if (!arg->type.ptr_depth && arg->type.kind != CTYPE_PTR) {
           const uint32_t fallback[] = {ins.src0, ins.src1, ins.src2};
+          // BLR keeps its target in src0, before the inline GP arguments.
+          const uint32_t slot = a + (ins.op == OP_ICALL ? 1u : 0u);
           const uint32_t id = a < ins.call_arg_cnt && call_args && ins.call_arg_off <= call_arg_count &&
               a < call_arg_count - ins.call_arg_off ? call_args[ins.call_arg_off + a] :
-              (a < 3u ? fallback[a] : kNoVal);
+              (slot < 3u ? fallback[slot] : kNoVal);
           if (id >= inst_count) { complete = false; break; }
           arg = int_register_bits_u64(arg, ins.pc, ins.block, id);
           if (!arg) return nullptr;
@@ -2566,7 +2568,7 @@ struct LoweringCtx {
     if ((ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) && ins.src0 != kNoVal && ins.src0 < inst_count) {
       auto* target = build_val_expr(ins.src0, depth + 1u);
       // A captured BLR consumes only the address, not a C prototype.
-      if (site && site->capture_call_outputs && !display_abi_gaps && site->outgoing_frame_bytes)
+      if (site && site->capture_call_outputs && !display_abi_gaps)
         return builder->make_indirect_call(target, arg_buf, argc, normalize_sig_type(effective_call_ret(), false),
                                            ins.pc, ins.block);
       return make_typed_call(target);

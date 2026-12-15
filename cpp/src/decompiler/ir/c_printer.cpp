@@ -2368,7 +2368,8 @@ class CPrinter {
 
   void emit_x8_vector_call(const CExpr* e, uint32_t depth) {
     const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
-    if (!e->args || e->arg_count < first + 2u || e->arg_count > first + 10u || (e->lhs && !e->outgoing_stack_bytes) ||
+    if (!e->args || e->arg_count < first + 2u || e->arg_count > first + 10u ||
+        (e->lhs && !e->outgoing_stack_bytes && !first) ||
         e->arg_count != e->call_sig->param_count) {
       declaration_conflict_ = true;
       return;

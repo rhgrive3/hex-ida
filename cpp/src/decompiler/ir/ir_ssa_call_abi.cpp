@@ -2660,11 +2660,21 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       uint32_t count = 0u;
       bool has_input = false;
       auto enqueue = [&](uint32_t source) {
-        // #10016, test_opaque_stack_chain. BLR X19 may consume the
-        // bank from BL. Only direct calls are supported as producers.
-        if (source >= fn.num_insts || (fn.insts[source].op != OP_CALL &&
-            !(source == consumer.call_inst_id && consumer.outgoing_frame_bytes &&
-              fn.insts[source].op == OP_ICALL))) return false;
+        if (source >= fn.num_insts) return false;
+        const auto& call = fn.insts[source];
+        if (call.op == OP_ICALL) {
+          // #10016, test_x8_capture_loaded_target. LDR X8,[X0]
+          // followed by BLR X8 supplies the same full-width SSA value
+          // for the branch and X8. Reuse that load for both operands.
+          // Keep the separate stack-consumer proof for BLR X19.
+          if (source != consumer.call_inst_id || !consumer.outgoing_frame_bytes) {
+            const auto* before = snapshot(source);
+            if (!before || call.src0 >= fn.num_insts || before->gp[8] != call.src0) return false;
+            const auto& target = fn.insts[call.src0];
+            if (target.dead || target.op != OP_MEM_LOAD || target.reg_class != REG_CLASS_GP ||
+                target.mem_bytes != 8u) return false;
+          }
+        } else if (call.op != OP_CALL) return false;
         if (walk.stamp[source] == stamp) return true;
         uint32_t lo = 0u, hi = k;
         while (lo < hi) {

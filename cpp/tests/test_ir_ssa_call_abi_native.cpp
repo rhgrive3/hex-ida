@@ -8084,6 +8084,30 @@ static void test_opaque_stack_window() {
   }
 }
 
+// #10016, corpus 2310 and 2617. Capture the bank returned by BLR X8
+// before the next BL writes through X8 and reads the returned X1/Q0.
+static void test_x8_capture_loaded_target() {
+  for (uint32_t load : {0xf9400008u, 0xb9400008u, 0xf9400009u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        load, enc_blr(load & 31u),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(32), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (load != 0xf9400008u) {  // LDR W8 or a target distinct from X8.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    const auto* read = std::strstr(r.text, "v4 = (void*)(uintptr_t)*a1;");
+    CHECK(read && !std::strstr(read + std::strlen("v4 = (void*)(uintptr_t)*a1;"), "*a1"));
+    const auto* producer = std::strstr(read, "(void (*)(void))v4, v4, &in_q0_q3, &in_q4_q7, hex_gp}");
+    CHECK(producer && std::strstr(producer, "sub_10009C, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}"));
+    CHECK(std::strstr(r.text, "ldr x1, [x11, #8]"));
+  }
+}
+
 // #10016, corpus 1324. A constructor with an interior argument
 // can observe X1/Q0 returned by the previous untyped direct call.
 static void test_x8_capture_direct_predecessor() {
@@ -8586,6 +8610,7 @@ int main() {
   test_computed_capture_address();
   test_x8_capture_predecessor_join();
   test_x8_capture_direct_predecessor();
+  test_x8_capture_loaded_target();
   test_x8_repeated_target_vectors();
   test_checked_frame_guard();
   test_guard_hfa_window();
