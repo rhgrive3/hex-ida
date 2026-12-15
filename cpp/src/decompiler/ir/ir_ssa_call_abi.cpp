@@ -22,7 +22,7 @@ uint32_t snapshot_value(const SsaCallRegSnapshot* snap, hex::abi::RegRef reg) {
   return kNoVal;
 }
 
-struct SpStoreEntry {
+struct SpAccessEntry {
   uint32_t inst_id;
   int64_t lo;
   int64_t hi;
@@ -176,7 +176,9 @@ struct CallAbiScratch {
   MemSsaScratch ms_kill;
   WalkScratch walk;
   CleanWalkScratch clean_walk;
-  SpStoreEntry* sp_stores = nullptr;
+  SpAccessEntry* sp_loads = nullptr;
+  uint32_t num_sp_loads = 0u;
+  SpAccessEntry* sp_stores = nullptr;
   int64_t* sp_stores_prefix_max_hi = nullptr;
   uint32_t num_sp_stores = 0u;
   int64_t sp_stores_min_lo = 0LL;
@@ -270,10 +272,20 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
     return false;
   }
 
+  // #10016 review 4924150601: repeated ADD X8,SP,#n; BL sites
+  // share a single sorted index of possible result reads. A proven
+  // restore is never an aggregate field (test_x8_spill_paths).
+  auto result_load = [&](const IrInst& ins) {
+    return !ins.dead && ins.op == OP_MEM_LOAD && ins.mem_bytes &&
+           !(ins.mem_flags & IR_MEM_CALLEE_SPILL) && out->sp_table.has_offset(ins.src0) &&
+           out->sp_table.offset_of(ins.src0) < 0;
+  };
+  uint32_t load_cnt = 0u;
   uint32_t store_cnt = 0u;
   uint32_t frame_store_cnt = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
+    if (result_load(ins)) ++load_cnt;
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
       // IR_MEM_CALLEE_SPILL and IR_MEM_PROLOGUE_CALLEE_SAVE pass the full
       // Memory SSA epilogue-restore proof. IR_MEM_PRE_ESCAPE_SAVE is also a
@@ -296,7 +308,11 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
     }
   }
 
-  out->sp_stores = arena.alloc<SpStoreEntry>(store_cnt > 0u ? store_cnt : 1u);
+  if (load_cnt) {
+    out->sp_loads = arena.alloc<SpAccessEntry>(load_cnt);
+    if (!out->sp_loads) return false;
+  }
+  out->sp_stores = arena.alloc<SpAccessEntry>(store_cnt > 0u ? store_cnt : 1u);
   out->sp_stores_prefix_max_hi = arena.alloc<int64_t>(store_cnt > 0u ? store_cnt : 1u);
   out->frame_record_stores = arena.alloc<uint32_t>(frame_store_cnt > 0u ? frame_store_cnt : 1u);
   if (!out->sp_stores || !out->sp_stores_prefix_max_hi || !out->frame_record_stores) {
@@ -306,6 +322,10 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
   out->num_frame_record_stores = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
+    if (result_load(ins)) {
+      const int64_t lo = out->sp_table.offset_of(ins.src0);
+      out->sp_loads[out->num_sp_loads++] = SpAccessEntry{i, lo, lo + ins.mem_bytes};
+    }
     if (!ins.dead && ins.op == OP_MEM_STORE && ins.mem_bytes != 0u) {
       if (((ins.mem_flags & IR_MEM_CALLEE_SPILL) != 0u ||
            (ins.call_arg_flags & (IR_MEM_PROLOGUE_CALLEE_SAVE | IR_MEM_PRE_ESCAPE_SAVE)) != 0u) &&
@@ -316,12 +336,13 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
         const int64_t slo = out->sp_table.offset_of(ins.src0);
         int64_t shi = 0LL;
         if (!__builtin_add_overflow(slo, static_cast<int64_t>(ins.mem_bytes), &shi)) {
-          out->sp_stores[out->num_sp_stores++] = SpStoreEntry{i, slo, shi};
+          out->sp_stores[out->num_sp_stores++] = SpAccessEntry{i, slo, shi};
         }
       }
     }
   }
 
+  sort_sp_entries(out->sp_loads, out->num_sp_loads);
   sort_sp_entries(out->sp_stores, out->num_sp_stores);
   for (uint32_t i = 0u; i < out->num_sp_stores; ++i) {
     const int64_t hi = out->sp_stores[i].hi;
@@ -337,7 +358,7 @@ bool init_call_abi_scratch(const SsaFunction& fn, hex::Arena& arena, CallAbiScra
     uint8_t* no_killer = hex::arena_alloc_zeroed<uint8_t>(arena, fn.num_insts);
     if (no_killer) {
       for (uint32_t i = 0u; i < out->num_sp_stores; ++i) {
-        const SpStoreEntry& se = out->sp_stores[i];
+        const SpAccessEntry& se = out->sp_stores[i];
         const bool covered_left = (i > 0u && out->sp_stores_prefix_max_hi[i - 1u] >= se.hi);
         const bool covered_right =
             (i + 1u < out->num_sp_stores && out->sp_stores[i + 1u].lo == se.lo);
@@ -583,7 +604,7 @@ void identify_guarded_fields(const SsaFunction& fn, CallAbiScratch& scratch, hex
     if (load.dead || load.op != OP_MEM_LOAD || !sp.has_offset(load.src0)) continue;
     const int64_t off = sp.offset_of(load.src0);
     if (off < scratch.local_object_base || off >= guard || !load.mem_bytes) continue;
-    const SpStoreEntry key{0u, off, off + load.mem_bytes};
+    const SpAccessEntry key{0u, off, off + load.mem_bytes};
     uint32_t lo = 0, hi = scratch.num_sp_stores;
     while (lo < hi) {
       const uint32_t mid = lo + (hi - lo) / 2u;
@@ -770,7 +791,7 @@ bool memory_store_may_reach_indexed(const SsaFunction& fn, uint32_t start_tok, u
     for (uint32_t i = end_idx; i > 0u; --i) {
       if (scratch.work) ++scratch.work->killer_candidates;
       if (scratch.sp_stores_prefix_max_hi[i - 1u] < abs_hi) break;
-      const SpStoreEntry& se = scratch.sp_stores[i - 1u];
+      const SpAccessEntry& se = scratch.sp_stores[i - 1u];
       if (se.hi < abs_hi || se.inst_id == target_id) continue;
       if (check_rel_ovf) {
         int64_t rel_s = 0LL, rel_e = 0LL;
@@ -1039,9 +1060,11 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
       (scratch.guard_failure_block == call.block ||
        (fn.cfg.dom_tin && fn.cfg.dom_tout && fn.dominates(scratch.guard_failure_block, call.block)));
   // #10016 review 4923537849, test_guard_hfa_window: five observed
-  // FP arguments leave fewer than four registers for an HFA. Its last
-  // double can occupy SP+24 even when no lower field was initialized.
-  const int64_t first_arg_bytes = fp_bank_pressure ? 32 : 16;
+  // FP arguments leave fewer than four registers for an HFA or HVA.
+  // The latter can use SP+56 even when no lower field is initialized
+  // (review 4924150584). Unused incoming registers alone are not a
+  // materialized prefix, so keep the ordinary guard inference for them.
+  const int64_t first_arg_bytes = fp_bank_pressure ? 64 : 16;
   int64_t guard_off = 0;
   const bool guard_above_arg_window =
       scratch.guard_store != kNoVal && (returning_call || on_failure_path) &&
@@ -1117,8 +1140,10 @@ bool unknown_stack_args_may_read_store(const SsaFunction& fn, uint32_t call_inst
           scratch.sp_table.has_offset(v.src0) && scratch.sp_table.offset_of(v.src0) >
               scratch.sp_table.offset_of(fn.insts[scratch.guard_store].src0);
       // An object address passed elsewhere cannot distinguish a slot
-      // inside a four-double HFA from an ordinary reloaded field.
-      const bool local_field = guarded_object && off >= 32 && scratch.local_field_store[id];
+      // inside a four-double HFA or a stacked HVA from a reloaded field
+      // (review 4924150584, test_guard_hfa_window, SP+48 below guard).
+      const bool local_field = guarded_object && off >= 32 && off >= first_arg_bytes &&
+                               scratch.local_field_store[id];
       if (end > 0LL && !above_returning_frame_record && !checked_guard && !failure_save && !local_field) {
         const bool full_slot_no_other_killer =
             (off >= 0LL && scratch.store_no_other_killer &&
@@ -1655,7 +1680,7 @@ bool reads_indirect_result(const SsaFunction& fn, CallAbiScratch& scratch,
                            const SsaCallRegSnapshot& snap, uint32_t call) {
   const auto& sp = scratch.sp_table;
   const uint32_t x8 = snap.gp[8];
-  if (!sp.has_offset(x8) || !sp.has_offset(snap.sp) ||
+  if (!scratch.num_sp_loads || !sp.has_offset(x8) || !sp.has_offset(snap.sp) ||
       fn.insts[call].op == OP_TAILCALL || scratch.sp_stores_has_overflow) return false;
   const int64_t base = sp.offset_of(x8);
   if (base < sp.offset_of(snap.sp) || base >= 0) return false;
@@ -1696,14 +1721,14 @@ bool reads_indirect_result(const SsaFunction& fn, CallAbiScratch& scratch,
   bound_by(scratch.guard_store);
   for (uint32_t k = 0u; k < scratch.num_frame_record_stores; ++k)
     bound_by(scratch.frame_record_stores[k]);
-  for (uint32_t i = 0u; i < fn.num_insts; ++i) {
-    const IrInst& v = fn.insts[i];
-    if (v.dead || v.op != OP_MEM_LOAD || !sp.has_offset(v.src0) || !v.mem_bytes) continue;
-    const int64_t off = sp.offset_of(v.src0);
-    if ((v.mem_flags & IR_MEM_CALLEE_SPILL) || off < base || off >= 0 || off + v.mem_bytes > limit)
-      continue;
-    if (memory_store_may_reach_indexed(fn, v.mem_token, call, off, off + v.mem_bytes,
-                                       false, 0LL, scratch)) return true;
+  if (limit <= base) return false;
+  uint32_t k = upper_bound_sp_lo(scratch.sp_loads, scratch.num_sp_loads, limit - 1);
+  while (k) {
+    const auto& row = scratch.sp_loads[--k];
+    if (row.lo < base) break;
+    if (row.hi > limit) continue;
+    if (memory_store_may_reach_indexed(fn, fn.insts[row.inst_id].mem_token, call,
+                                       row.lo, row.hi, false, 0LL, scratch)) return true;
   }
   return false;
 }
@@ -1996,14 +2021,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // 64-bit result. Dropping it here let C lowering infer the call's type
       // from an S0 read and call g as `float (*)()`. Bind the declared scalar
       // FP result; the arguments stay unprototyped.
-      if (resolved && proto.has_return && !proto.caller_inferred && ins.op != OP_TAILCALL) {
+      // #10016 review 4924150592, test_x8_tail_result_only: B target
+      // still needs the declared X8 binding, but defines no local D0.
+      if (resolved && proto.has_return && !proto.caller_inferred) {
         hex::decomp::ir::IrCallSiteMaterialization rm{};
         hex::decomp::ir::materialize_call_abi(variant, s.target, proto, rm);
         // A declared indirect return does not supply the absent input
         // prototype. Report the missing binding without claiming a
         // materialized sret argument on this unprototyped site.
         if (rm.uses_x8_sret) s.indirect_result_unknown = true;
-        if (rm.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR && !rm.ret.partial &&
+        if (ins.op != OP_TAILCALL && !rm.ret.partial &&
+            rm.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR &&
             !rm.uses_x8_sret && rm.ret.reg_count == 1u && (rm.ret.bits == 32u || rm.ret.bits == 64u) &&
             rm.ret.regs[0].bank == hex::abi::RegBank::FP && rm.ret.regs[0].index == 0u) {
           const uint32_t v = find_call_defined_value(fn, i, rm.ret.regs[0]);

@@ -7277,19 +7277,40 @@ static void test_checked_frame_guard() {
 // registers for a four-double HFA. Its last field can share SP+24.
 static void test_guard_hfa_window() {
   for (unsigned count : {4u, 5u}) {
+    for (unsigned off : {24u, 56u, 72u}) {
+      const unsigned frame = off + 8u;
+      // Review 4924150584: a four-vector HVA can consume all 64 bytes.
+      const uint32_t words[] = {
+          enc_sub_sp(frame + 16u), enc_stp_x_off(29u, 30u, 31u, frame), enc_add_x_sp(29u, frame),
+          0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, off),
+          0x1e6e1000u, 0x1e6e1001u, 0x1e6e1002u, 0x1e6e1003u,
+          count == 5u ? 0x1e6e1004u : 0xd503201fu, enc_bl(32),
+          enc_ldr_x_sp(8u, off), 0x90000009u, 0xf9404129u, 0xf9400129u,
+          0xeb08013fu, 0x54000081u, enc_ldp_x_off(29u, 30u, 31u, frame),
+          enc_add_sp(frame + 16u), enc_ret(), enc_bl(64),
+      };
+      Built b;
+      build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::DARWIN_ARM64);
+      CHECK(b.table.count == 2u);
+      CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (count == 5u && off < 64u));
+      CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
+    }
+
+    // A guard above the HVA does not make a reloaded field within it local.
     const uint32_t words[] = {
-        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
-        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 24u),
+        enc_sub_sp(96u), enc_stp_x_off(29u, 30u, 31u, 80), enc_add_x_sp(29u, 80u),
+        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 72u),
+        enc_str_x_sp(0u, 48u), enc_add_x_sp(0u, 8u),
         0x1e6e1000u, 0x1e6e1001u, 0x1e6e1002u, 0x1e6e1003u,
         count == 5u ? 0x1e6e1004u : 0xd503201fu, enc_bl(32),
-        enc_ldr_x_sp(8u, 24u), 0x90000009u, 0xf9404129u, 0xf9400129u,
-        0xeb08013fu, 0x54000081u, 0xa9427bfdu, enc_add_sp(48u), enc_ret(), enc_bl(64),
+        enc_ldr_x_sp(0u, 48u), enc_ldr_x_sp(8u, 72u),
+        0x90000009u, 0xf9404129u, 0xf9400129u, 0xeb08013fu, 0x54000081u,
+        enc_ldp_x_off(29u, 30u, 31u, 80), enc_add_sp(96u), enc_ret(), enc_bl(64),
     };
     Built b;
     build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::DARWIN_ARM64);
     CHECK(b.table.count == 2u);
     CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (count == 5u));
-    CHECK(!b.table.sites[1].unprototyped_stack_args_unknown);
   }
 }
 
@@ -7445,7 +7466,23 @@ static void test_x8_spill_paths() {
   CHECK(b.table.sites[0].indirect_result_unknown);
 }
 
+// #10016 review 4924150592: a tail branch has no post-call FP result
+// definition, but its declared indirect result still needs X8.
+static void test_x8_tail_result_only() {
+  const uint32_t words[] = {0x14000010u};  // b target
+  ProtoEntry entry{kBase + 64u, {}};
+  entry.proto.has_return = true;
+  entry.proto.ret = t_struct_indirect("struct Result", 32u);
+  ProtoTable proto{&entry, 1u, 0u};
+  Built b;
+  build(b, words, 1u, true, Arm64AbiVariant::DARWIN_ARM64, &proto);
+  CHECK(b.table.count == 1u);
+  CHECK(b.table.sites[0].indirect_result_unknown);
+  CHECK(!b.table.sites[0].ret_only_bound);
+}
+
 int main() {
+  test_x8_tail_result_only();
   test_x8_spill_paths();
   test_x8_result_memory_paths();
   test_guarded_object_fields();
