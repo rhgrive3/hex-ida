@@ -1,7 +1,7 @@
 {
-  "head": "07ef9b78e9467e99887c4bf909d39ef7b6b930e6",
+  "head": "b88d7c6b30a6dac73c39f19c200c234abf44afe7",
   "candidate": "acadbabde30eb1412f2052e89fe7daa5cb8dbe62",
-  "previousLedger": "ef43d8fa2c9d74307a7edd98e1265669c9bc4ca2",
+  "previousLedger": "619d43eb65652d3467d7868663b4e982dfff9792",
   "selection": "2a3ea9408fe928caf1da053ddf2c2f65d26cbcb2",
   "originalSourceMetadata": "973d543dff5022c5173cca59b6de0a34c996c2a2",
   "evidenceBlobs": [
@@ -20,7 +20,6 @@
     "unresolved": 350,
     "static_intent_retained": 20,
     "contract_reconciled_round13": 4,
-    "candidate_only": 1,
     "limited_execution_retained": 5,
     "limited_default_retained": 1,
     "partial_candidate_repair": 1,
@@ -49,7 +48,6 @@
     "bounded_execution_retained_round10": 2,
     "contract_reconciled_round10": 2,
     "contract_reconciled_round21": 1,
-    "candidate_fixed_round2": 1,
     "contract_reconciled_round20": 3,
     "contract_reconciled_round15": 1,
     "bounded_execution_repaired_round22": 1,
@@ -59,7 +57,8 @@
     "bounded_execution_retained_round16": 1,
     "contract_reconciled_round29": 2,
     "contract_reconciled_round30": 2,
-    "bounded_execution_repaired_round30": 1
+    "bounded_execution_repaired_round30": 1,
+    "bounded_execution_repaired_round31": 2
   },
   "batches": {
     "4": {
@@ -96,9 +95,9 @@
       "total": 86,
       "selected": 33,
       "static": 7,
-      "fixed": 1,
+      "fixed": 3,
       "retained": 7,
-      "provisional": 2,
+      "provisional": 0,
       "reviewedOpen": 20,
       "notSelectedOpen": 49
     },
@@ -1131,11 +1130,18 @@
     {
       "batch": 7,
       "path": "js/analysis/pointsto/lattice.js",
-      "blob": "732e36d134f470131274415bde384c5bfaf673f4",
+      "blob": "73c45759d7f2a2f6c1caf3109786f80d1dfb4293",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "candidate_only",
-      "note": "Confirmed missing on current head in previous checkpoint; detached candidate retains previous 24-case repair. Not reexecuted this turn."
+      "status": "bounded_execution_repaired_round31",
+      "note": "Current addRange and addRanges account for outward shifts at unknown endpoints. Reproduced both failures on prior source, now pass. Checked both operand orders and scalar shifts at seven widths from 2 to 512 bits.",
+      "round31Evidence": {
+        "head": "b88d7c6b30a6dac73c39f19c200c234abf44afe7",
+        "priorBlob": "732e36d134f470131274415bde384c5bfaf673f4",
+        "testedBlob": "73c45759d7f2a2f6c1caf3109786f80d1dfb4293",
+        "priorNote": "Confirmed missing on current head in previous checkpoint; detached candidate retains previous 24-case repair. Not reexecuted this turn.",
+        "priorDisposition": "candidate_only"
+      }
     },
     {
       "batch": 7,
@@ -1519,11 +1525,18 @@
     {
       "batch": 8,
       "path": "js/analysis/types/core/swiftinterface-parser.js",
-      "blob": "4652f04e1112bbc6a827e590f834ad162f18b79a",
+      "blob": "2cec09c1807eccd124c905f0a479da9d5f92d974",
       "priorStatus": "review",
       "unresolvedEdits": 20,
       "status": "partial_candidate_repair",
-      "note": "Three Swift regression families pass focused tests on detached candidate; other edits in this operation still need semantic review."
+      "note": "Current PR passes previously failing quoted defaults/generic parameter boundaries, declared type kind propagation and target-specific C ABI tests. Other historical hunks not fully reconciled. Still provisional.",
+      "round31Evidence": {
+        "head": "b88d7c6b30a6dac73c39f19c200c234abf44afe7",
+        "priorBlob": "4652f04e1112bbc6a827e590f834ad162f18b79a",
+        "testedBlob": "2cec09c1807eccd124c905f0a479da9d5f92d974",
+        "priorNote": "Three Swift regression families pass focused tests on detached candidate; other edits in this operation still need semantic review.",
+        "priorDisposition": "partial_candidate_repair"
+      }
     },
     {
       "batch": 4,
@@ -7129,12 +7142,12 @@
     {
       "batch": 7,
       "path": "js/ui/patch-studio-model.js",
-      "blob": "eada6b9ef59298f747686d6d1d0e291c2f655d15",
+      "blob": "0ce936c7b71b7cdbe9875455e8aac2996c909a0b",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "candidate_fixed_round2",
+      "status": "bounded_execution_repaired_round31",
       "round2Index": 112,
-      "note": "Each hex token must contain whole bytes; no silent nibble concatenation.",
+      "note": "Original 34756f967ec30fd265d739e6debb33b3fc0ab68e requires a nonempty even count of hex digits per token after optional prefix. Current pair regex enforces it before concatenation. Verified 91 cases with real parseHexBytes and isHexBytes (js/patch.js b99895f7e5ab2845e39e555637824e3236d0fe4c), decoder stubbed.",
       "round2Evidence": {
         "sourceSha": "eada6b9ef59298f747686d6d1d0e291c2f655d15",
         "edits": [
@@ -7146,6 +7159,13 @@
             "candidateLen": 550
           }
         ]
+      },
+      "round31Evidence": {
+        "head": "b88d7c6b30a6dac73c39f19c200c234abf44afe7",
+        "priorBlob": "eada6b9ef59298f747686d6d1d0e291c2f655d15",
+        "testedBlob": "0ce936c7b71b7cdbe9875455e8aac2996c909a0b",
+        "priorNote": "Each hex token must contain whole bytes; no silent nibble concatenation.",
+        "priorDisposition": "candidate_fixed_round2"
       }
     },
     {
@@ -8632,5 +8652,18 @@
       "blob": "cd225bb8e360c2e787b79b8e302416db82e5ae5b",
       "execution": "Node v24.24.0. Extracted frameSlotRefMatchesWasm with recording matcher stub: 24 offset cases. Direct module import for 16 viewer lookup cases: failed on true before change and passed after. No native matcher or full UI claim."
     }
+  },
+  "round31": {
+    "head": "b88d7c6b30a6dac73c39f19c200c234abf44afe7",
+    "previousLedger": "619d43eb65652d3467d7868663b4e982dfff9792",
+    "resolvedUnresolved": 0,
+    "resolvedProvisional": 2,
+    "remaining": 417,
+    "provisional": 1,
+    "replay": {
+      "path": "docs/audit/repro-pr-9993-round31.mjs",
+      "blob": "15325b16da29d96648784476074bc63e53f4ef5c"
+    },
+    "execution": "Node v24.24.0, same test files and imports with three provisional source blobs substituted for baseline. tests/phase7/pointsto/lattice-laws.test.mjs (e01715d44723534ea9735e36ec8f0f639b634db4) 18/20 -> 20/20. tests/v6-track06-til-hub.test.mjs (f257e631ef46724db098b859598fdcb3d5dee4cd) 22/25 -> 25/25. Round31 current 315 range results and 91 editor cases. Prior range and isolated hex checks each failed on first mismatch. No runtime edits in this round."
   }
 }
