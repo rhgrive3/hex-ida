@@ -9277,6 +9277,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     return lctx.forward_entry_vectors && ve.kind == IR_VAR_PARAM &&
            ve.slot >= kSlotV0 && ve.slot < kSlotV0 + 8u;
   };
+  // #10016 / 4936074143, test_vector_entry_x8_local_view.
+  // STR X0,[X8] and a BL may both read the original X8 (corpus
+  // 2334). A ninth integer parameter would read the caller's stack.
+  auto entry_x8_view = [&](const IrVarNameEntry& ve) {
+    return lctx.forward_entry_x8 && ve.kind == IR_VAR_PARAM && ve.slot == kSlotX0 + 8u &&
+           ve.inst_idx < inst_count && input.insts[ve.inst_idx].op == OP_PARAM &&
+           input.insts[ve.inst_idx].reg_class == REG_CLASS_GP && input.insts[ve.inst_idx].imm == 8u;
+  };
   uint32_t param_count = lctx.forward_entry_vectors ? 2u : 0u;
   uint32_t extra_saved_locals = lctx.frame_entry_used[0] + lctx.frame_entry_used[1];
   for (uint32_t sl = 0u; sl < kSlotV0 + 32u; ++sl) {
@@ -9289,7 +9297,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const IrVarNameEntry& ve = name_table.vars[i];
     if (ve.kind == IR_VAR_PARAM || ve.kind == IR_VAR_SWIFT_SPECIAL) {
       if ((promote_sp || frame_size != 0u) && ve.inst_idx == entry_sp_id) continue;
-      if (bank_view(ve)) ++local_count;
+      if (bank_view(ve) || entry_x8_view(ve)) ++local_count;
       else ++param_count;
     } else if (ve.kind == IR_VAR_LOCAL && ve.inst_idx < inst_count &&
                materialized[ve.inst_idx] != 0u) {
@@ -9352,7 +9360,15 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           (!gp && !fp)) ++res.unhandled_op_count;
       next_hfa_slot = ve.slot + 1u;
     }
-    if (bank_view(ve)) {
+    if (entry_x8_view(ve)) {
+      if (!ty.ptr_depth && ty.kind != CTYPE_PTR &&
+          !((ty.kind == CTYPE_INT || ty.kind == CTYPE_UINT) && ty.width_bits == 64u)) {
+        ++res.unhandled_op_count;
+        continue;
+      }
+      auto* raw = builder.make_var(hex::StringView("hex_entry_x8"), CType::ptr_to(CType::void_t()), pc, blk);
+      locals[li++] = builder.make_decl(nm, ty, lctx.required_cast(ty, raw, pc, blk), {}, pc, blk, false);
+    } else if (bank_view(ve)) {
       if (ty.ptr_depth || (ty.width_bits != 32u && ty.width_bits != 64u && ty.width_bits != 128u)) {
         ++res.unhandled_op_count;
         continue;

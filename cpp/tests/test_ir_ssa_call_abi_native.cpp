@@ -8378,7 +8378,7 @@ static void test_bridge_pointer_result() {
 
 // #10016 / 4936074143. The first BL writes through the caller's X8.
 // A different local buffer receives the second result alongside X0.
-static void test_vector_entry_x8_execution(const char* text) {
+static void test_vector_entry_x8_execution(const char* text, bool local_write = false) {
   namespace fs = std::filesystem;
   char path[] = "/tmp/hex-vector-entry-XXXXXX";
   CHECK(mkdtemp(path));
@@ -8399,12 +8399,16 @@ _start:
   cmp x0, #122
   b.ne 1f
   ldr x1, [sp]
-  cmp x1, #17
+  cmp x1, #18
   b.ne 1f
   mov x0, #0
   b 2f
 sub_1000D0:
   cbz x8, 1f
+  ldr x2, [x8]
+  cmp x2, #BEFORE
+  b.ne 1f
+  add x0, x0, #1
   str x0, [x8]
   mov x0, #88
   ret
@@ -8424,11 +8428,27 @@ sub_10009C:
       " && (if command -v aarch64-linux-gnu-ld >/dev/null; then ld=aarch64-linux-gnu-ld; else ld=ld.lld; fi; "
       "if command -v clang-18 >/dev/null; then cc=clang-18; else cc=clang; fi; "
       "$cc -target aarch64-linux-gnu -std=gnu11 -O2 -ffreestanding -include stdint.h -c entry.c && "
-      "$cc -target aarch64-linux-gnu -c probe.S && "
+      "$cc -target aarch64-linux-gnu -DBEFORE=" + (local_write ? "17" : "0") + " -c probe.S && "
       "$ld -static -o probe entry.o probe.o && qemu-aarch64 ./probe)";
   const int status = std::system(cmd.c_str());
   fs::remove_all(dir);
   CHECK(status == 0);
+}
+
+// #10016 / 4936074143. X8 must refer to one buffer both in
+// the function body and in the first BL. The next BL uses a new X8.
+static void test_vector_entry_x8_local_view() {
+  const uint32_t words[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+      0xf9000101u, // STR X1,[X8]
+      enc_mov_x(0u, 1u), enc_bl(47), 0xd2800041u, enc_add_x_sp(8u, 0u), enc_bl(31),
+      enc_ldr_x_sp(1u, 24u), 0x8b010000u, 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words, r, nullptr, kBase, "vector_entry") == HEX_OK && r.validate.ok);
+  CHECK(std::strstr(r.text, "uint64_t* in_x8 = (uint64_t*)hex_entry_x8;"));
+  CHECK(std::strstr(r.text, "*in_x8 = a2;"));
+  CHECK(std::strstr(r.text, "sub_1000D0, hex_entry_x8, &in_q0_q3,"));
+  test_vector_entry_x8_execution(r.text, true);
 }
 
 // #10016, corpus 2233. FMOV S0,WZR replaces all of Q0 after
@@ -9012,6 +9032,7 @@ int main() {
   test_capture_nonlocal_x8();
   test_computed_capture_address();
   test_x8_status_after_call();
+  test_vector_entry_x8_local_view();
   test_x8_zero_q0_after_call();
   test_x8_capture_predecessor_join();
   test_bridge_pointer_result();
