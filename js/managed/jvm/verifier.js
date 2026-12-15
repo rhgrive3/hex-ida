@@ -573,7 +573,10 @@ export function verifyJvmMethod(decoded, options = {}) {
     if (bundle.opcode === 0xca || bundle.opcode === 0xfe || bundle.opcode === 0xff) {
       errors.push({ code: 'jvm-reserved-opcode-forbidden', offset: bundle.bytecodeOffset, opcode: bundle.opcode });
     }
-    if (classMajor != null && classMajor >= 51 && (bundle.opcode === 0xa8 || bundle.opcode === 0xa9 || bundle.opcode === 0xc9)) {
+    // JVMS §4.9.1 includes ret when modified by wide. Use the decoded
+    // subopcode, not a display mnemonic or an operand byte.
+    const wideRet = bundle.opcode === 0xc4 && bundle.metadata?.wideOpcode === 0xa9;
+    if (classMajor != null && classMajor >= 51 && (bundle.opcode === 0xa8 || bundle.opcode === 0xa9 || bundle.opcode === 0xc9 || wideRet)) {
       errors.push({ code: 'jvm-jsr-ret-forbidden', offset: bundle.bytecodeOffset, opcode: bundle.opcode });
     }
     validateConstantPoolOperand(bundle, options.image ?? null, classMajor, errors, unsupported);
@@ -594,6 +597,10 @@ export function verifyJvmMethod(decoded, options = {}) {
     for (const region of decoded.exceptionRegions) {
       if (!starts.has(region.startOffset) || !starts.has(region.handlerOffset) || (region.endOffset !== codeLength && !starts.has(region.endOffset))) {
         errors.push({ code: 'jvm-invalid-exception-handler-boundary', regionId: region.id ?? null });
+      } else if (maxStack === 0) {
+        // Exception dispatch pushes one reference before the first handler
+        // instruction executes, even if that instruction immediately pops it.
+        errors.push({ code: 'jvm-max-stack-exceeded', offset: region.handlerOffset, actual: 1, maxStack });
       }
     }
   }

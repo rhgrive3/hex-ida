@@ -1,8 +1,17 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { VariableInstructionIndex } from '../../js/viewer/variable-instruction-index.js';
 
-// Exercise the bridge itself with a recording export instead of the native matcher.
+for (const [file, expected] of [
+  ['decompiler/ida-stages-wasm-bridge.js', '3b30c7c0dd1d28c0e9def018b44e85bfcb8ab124'],
+  ['viewer/variable-instruction-index.js', '40c9b937b5a69ef4d3bb4d2a91d3c818031d703b'],
+]) {
+  const buf = readFileSync(new URL('../../js/'+file, import.meta.url));
+  assert.equal(createHash('sha1').update('blob '+buf.length+'\0').update(buf).digest('hex'), expected, file);
+}
+// Extracted frameSlotRefMatchesWasm with stubbed hooks and exports.
+// Neither getWasmExports gating nor the native matcher is exercised.
 const source = readFileSync(new URL('../../js/decompiler/ida-stages-wasm-bridge.js', import.meta.url), 'utf8');
 const start = source.indexOf('export function frameSlotRefMatchesWasm(');
 const end = source.indexOf('export function frameClassifyLineWasm(', start);

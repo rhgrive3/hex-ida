@@ -12,7 +12,7 @@ import {
   isPauthBlr,
 } from '../js/analysis/arm64-insn-bits.js';
 import { closeFunctionOutput } from '../js/decompiler/c-output-closure.js';
-import { parseTbd } from '../js/analysis/types/core/tbd-parser.js';
+import { parseTbd, tbdToSdkIrUnit } from '../js/analysis/types/core/tbd-parser.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = path.resolve(__dirname, '../wasm/hex_engine.wasm');
@@ -206,4 +206,93 @@ describe('Round 12 deep audit regression tests', () => {
       assert.equal(parsed.symbols[count - 1], `_sym_${count - 1}`);
     });
   });
+});
+
+it('#9993 161 malformed v5 JSON is distinguishable from an empty valid document', () => {
+  for (const input of ['{', '{"main_library":', '[]']) {
+    const result = parseTbd(input);
+    assert.equal(result.tbdVersion, 0);
+    assert.match(result.error, /Invalid TBD v5 JSON/);
+    assert.deepEqual(result.symbols, []);
+  }
+  assert.equal(parseTbd('{}').tbdVersion,5);
+  assert.equal(parseTbd('').tbdVersion,0);
+});
+
+it('#9993 161 keep valid text and data exports even when other fields are wrong shapes', () => {
+  const info = parseTbd(JSON.stringify({main_library:{
+    target_info:[null,{target:42},{target:'arm64-ios'}],
+    install_names:[{name:88}],install_name:'/lib/safe.dylib',current_versions:{},compatibility_versions:[{version:[]}],
+    swift_abi:[null],reexported_libraries:[null,{names:[2,'/base']}],
+    exported_symbols:[null,{targets:[null,'arm64-ios'],text:{global:['_A',42],weak:['_W']},
+      data:{global:['_B',null],objc_class:['View',{}],objc_ivar:['View.field'],objc_eh_type:['E'],weak:['_W']}}],
+  }}));
+  assert.deepEqual(info.targets,['arm64-ios']);
+  assert.deepEqual(info.archs,['arm64']);
+  assert.equal(info.installName,'/lib/safe.dylib');
+  assert.equal(info.compatibilityVersion,'1.0.0');
+  assert.equal(info.swiftAbiVersion,null);
+  assert.deepEqual(info.symbols,['_A','_B']);
+  assert.deepEqual(info.reExports,['/base']);
+  assert.deepEqual(info.objcClasses,['View']);
+  assert.deepEqual(info.objcIvars,['View.field']);
+  assert.deepEqual(info.objcEhTypes,['E']);
+  assert.deepEqual(tbdToSdkIrUnit(info).functions.map(f=>f.name),['A','B','W']);
+});
+
+it('#9993 161 nested YAML lists retain boundaries between ordinary slices and trailing library sections', () => {
+  const p = parseTbd([
+    '--- !tapi-tbd','tbd-version: 4',"install-name: '/path # version' # outer","targets:","  - arm64-ios",
+    'exports:','  - symbols:','      - _a','      - _b # ignore','    objc-classes:','      - V',
+    '  - symbols:',"      - '_c#d'",'reexported-libraries:','  - libraries:',"      - '/one'","      - '/two'",
+  ].join('\n'));
+  assert.equal(p.installName,'/path # version');
+  assert.deepEqual(p.targets,['arm64-ios']);
+  assert.deepEqual(p.exportSlices.map(s=>s.symbols),[['_a','_b'],['_c#d']]);
+  assert.deepEqual(p.objcClasses,['V']);
+  assert.deepEqual(p.reExports,['/one','/two']);
+});
+
+it('#9993 162 weak C symbols are included once and mangled prefixes are not trimmed',()=>{
+  const mangled=['_Z1fv','__Z1gv','___Z1hv','_$s1f','_$S1g','_T01h'];
+  const d=parseTbd('exports:\n  - symbols: [ _call, '+mangled.join(', ')+' ]\n    weak-def-symbols: [ _call, _second ]');
+  assert.deepEqual(tbdToSdkIrUnit(d).functions.map(f=>f.name),['call',...mangled,'second']);
+});
+
+it('#9993 162 quoted brackets, hashes and indentation do not terminate the current list',()=>{
+  const p=parseTbd("exports:\n  - targets: [ arm64-ios ]\n    symbols: [ '_a]#b', # ]\n               '_c', _d ]\n    weak-symbols:\n      - _e\n  - targets: [ arm64-macos ]\n    symbols: [ _f ]");
+  assert.deepEqual(p.exportSlices[0].symbols,['_a]#b','_c','_d']);
+  assert.deepEqual(p.exportSlices[1].symbols,['_f']);
+  assert.deepEqual(p.weakDefSymbols,['_e']);
+  assert.deepEqual(p.archs,['arm64']);
+});
+
+it('#9993 163 v5 exports inherit valid targets, preserve thread locals and avoid array roots',()=>{
+  const d=parseTbd(JSON.stringify({
+    main_library:[],install_name:'/fallback',target_info:[{target:'x86_64-macos'}],
+    exported_symbols:[{targets:[],text:{thread_local:['_t']},data:{thread_local:['_u']}}],
+  }));
+  assert.equal(d.installName,'/fallback');
+  assert.deepEqual(d.exportSlices[0].targets,['x86_64-macos']);
+  assert.deepEqual(d.exportSlices[0].threadLocalSymbols,['_t','_u']);
+});
+
+it('#9993 163 YAML escapes and multiline quote state survive a literal closing bracket, comma and comment',()=>{
+  const d=parseTbd([
+    'exports:',"  - symbols: [ '_a''b,]', \"_x\\\"y\", '_line",
+    "        # ] end', _last ] # not another symbol",
+    "    objc-classes: [ Box ]",
+  ].join('\n'));
+  assert.deepEqual(d.symbols,["_a'b,]",'_x"y','_line # ] end','_last']);
+  assert.deepEqual(d.objcClasses,['Box']);
+});
+
+it('#9993 163 indentless sequences preserve top-level targets, re-export groups and slice separation',()=>{
+  const d=parseTbd([
+    'targets:','- arm64-ios','exports:','- targets: [ arm64-ios ]','  symbols:',"  - '_one''s'",'- symbols: [ _two ]',
+    'reexported-libraries:', '- libraries:', '  - /one', '- libraries:', '  - /two',
+  ].join('\n'));
+  assert.deepEqual(d.targets,['arm64-ios']);
+  assert.deepEqual(d.exportSlices.map(s=>s.symbols),[["_one's"],['_two']]);
+  assert.deepEqual(d.reExports,['/one','/two']);
 });

@@ -101,7 +101,10 @@ test('#8718 array-type class names keep their asymmetric rules under aliases', (
   // '[I' is a legal CONSTANT_Class_info name (JVMS §4.4.1)…
   const entries = aliasEntries('[I', 500);
   entries.push({ utf8: 'java/lang/Object' }, { tag: 7, a: entries.length + 1 });
-  const asMember = assembleClass({ entries, thisClass: 503, superClass: 503 });
+  // The alias payload is unchanged. Object is a root class, not its own superclass.
+  const asMember = assembleClass({ entries, thisClass: 503, superClass: 0 });
+  assert.throws(() => parseJvm(assembleClass({ entries, thisClass: 503, superClass: 503 })),
+    /jvm-object-cannot-have-super-class/);
   assert.equal(parseJvm(asMember).thisClassName, 'java/lang/Object');
 
   // …but never a defining-class identity (#7162).
@@ -122,11 +125,13 @@ test('#8718 thousands of NameAndType aliases of one 60 KiB field descriptor pars
   const oIdx = entries.length + 1;
   entries.push({ utf8: 'java/lang/Object' }, { tag: 7, a: oIdx });
   const started = process.hrtime.bigint();
-  const image = parseJvm(assembleClass({ entries, thisClass: oIdx + 1, superClass: oIdx + 1 }));
+  const image = parseJvm(assembleClass({ entries, thisClass: oIdx + 1, superClass: 0 }));
   const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
   assert.equal(image.thisClassName, 'java/lang/Object');
   assert.ok(elapsedMs < 1500, `parse took ${elapsedMs}ms`);
 
+  assert.throws(() => parseJvm(assembleClass({ entries, thisClass: oIdx + 1, superClass: oIdx + 1 })),
+    /jvm-object-cannot-have-super-class/);
   // An invalid shared descriptor still fails closed.
   const badEntries = [{ utf8: 'm' }, { utf8: `[L${'a//'.repeat(200)}b;` }];
   for (let i = 0; i < 10; i++) badEntries.push({ tag: 12, a: nameIdx, b: descIdx });

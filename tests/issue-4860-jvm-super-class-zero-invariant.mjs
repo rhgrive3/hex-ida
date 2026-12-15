@@ -103,3 +103,12 @@ test('#4860 module-info with nonzero java/lang/Object super_class is rejected pe
     /jvm-invalid-module-super-class/,
   );
 });
+
+test('#9993 java/lang/Object has no direct superclass, even when a CP class resolves', () => {
+  for (const superName of ['Parent', 'java/lang/Object']) {
+    assert.throws(
+      () => parseJvm(classFixture({ thisName: 'java/lang/Object', superName })),
+      /jvm-object-cannot-have-super-class/,
+    );
+  }
+});

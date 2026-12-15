@@ -106,4 +106,31 @@ async function validate(bytes, { withImageContext = false } = {}) {
   assert.equal(report.completeness.specValidation, 'partial');
 }
 
+// #9993: wide ret also uses the ret opcode (JVMS 4.9.1). Its index
+// bytes are data; a wide load with 0xa9 in its index is not a ret.
+for (const [major, subop, wantForbidden] of [[50, 0xa9, false], [51, 0xa9, true], [61, 0x15, false]]) {
+  const report = await validate(mutateCode((bytes, code) => {
+    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint16(6, major, false);
+    bytes.set([0xc4, subop, 0, 0xa9, 0xb1, 0xb1], code);
+  }));
+  assert.equal(report.errors.some(e => e.code === 'jvm-jsr-ret-forbidden'), wantForbidden);
+}
+
+// An exception handler receives a reference before its first instruction;
+// popping it immediately does not make max_stack = 0 legal.
+{
+  const frontend = new JvmFrontend();
+  const bytes = mutateCode((data, code) => data.set([0xb1, 0x57, 0xb1, 0xb1, 0xb1, 0xb1], code));
+  const image = await frontend.open(bytes);
+  const decoded = await frontend.decodeMethod({ methodIdx: 0 }, { image });
+  for (const maxStack of [0, 1]) {
+    const report = await frontend.validateMethod({
+      ...decoded,
+      entryState: { ...decoded.entryState, maxStack },
+      exceptionRegions: [{ id: 'handler', startOffset: 0, endOffset: 1, handlerOffset: 1 }],
+    }, { image });
+    assert.equal(report.errors.some(e => e.code === 'jvm-max-stack-exceeded' && e.offset === 1), !maxStack);
+  }
+}
+
 console.log('  ok JVM verifier authority #3899 tests passed');

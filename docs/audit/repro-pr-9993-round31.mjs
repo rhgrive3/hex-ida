@@ -1,6 +1,18 @@
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { buildPatchInput as build } from '../../js/ui/patch-studio-model.js';
 import assert from 'node:assert/strict';
 import { addRange, addRanges, createOffsetRange } from '../../js/analysis/pointsto/lattice.js';
+
+const hashes = {
+  'analysis/pointsto/lattice.js': '73c45759d7f2a2f6c1caf3109786f80d1dfb4293',
+  'ui/patch-studio-model.js': '0ce936c7b71b7cdbe9875455e8aac2996c909a0b',
+  'patch.js': 'b99895f7e5ab2845e39e555637824e3236d0fe4c',
+};
+for (const [file, expected] of Object.entries(hashes)) {
+  const buf = readFileSync(new URL('../../js/'+file, import.meta.url));
+  assert.equal(createHash('sha1').update('blob '+buf.length+'\0').update(buf).digest('hex'), expected, file);
+}
 
 // Compare with the finite extrema represented by each open end.
 let count = 0;
@@ -12,9 +24,16 @@ for (const width of [2, 8, 16, 32, 64, 128, 512]) {
     for (const d of [-1n,0n,1n]) {
       const b = createOffsetRange(d,d);
       const overflow = (lo ?? min) + d < min || (hi ?? max) + d > max;
-      for (const result of [addRange(a,d,width),addRanges(a,b,width),addRanges(b,a,width)]) {
+      const scalar = [lo === null ? null : lo+d, hi === null ? null : hi+d];
+      const ranged = lo === null || hi === null ? [null,null] : [lo+d,hi+d];
+      const noBound = [null,null];
+      for (const [result, expected] of [
+        [addRange(a,d,width), scalar], [addRanges(a,b,width), ranged], [addRanges(b,a,width), ranged],
+      ]) {
         assert.equal(result.lost, overflow ? 'width-overflow' : null);
-        if (overflow) assert.deepEqual([result.range.min, result.range.max], [null,null]);
+        const [expectedMin, expectedMax] = overflow ? noBound : expected;
+        assert.deepEqual([result.range.min, result.range.max, result.range.exact],
+          [expectedMin, expectedMax, expectedMin !== null && expectedMin === expectedMax]);
         count++;
       }
     }
@@ -22,19 +41,7 @@ for (const width of [2, 8, 16, 32, 64, 128, 512]) {
 }
 console.log(count, 'range results passed');
 
-// Exercise only hex text validation and byte output. Assembly is unreachable.
-const read = file => readFileSync(new URL('../../js/'+file,import.meta.url),'utf8');
-const model = read('ui/patch-studio-model.js');
-const bytes = read('patch.js');
-const extract = (s, name) => {
-  const start = s.indexOf('export function '+name+'(');
-  assert.ok(start >= 0);
-  const end = s.indexOf('\n}', start);
-  assert.ok(end > start);
-  return s.slice(start+7,end+2);
-};
-const helpers = bytes.split('\n').filter(line => /^export function (parseHexBytes|isHexBytes)\(/.test(line)).map(line=>line.slice(7)).join('\n');
-const build = Function('pick','decodeArm64PatchWord',helpers+'\n'+extract(model,'buildPatchInput')+'\nreturn buildPatchInput;')((a,b)=>b,()=>null);
+// Exercise hex input through the public editor model without entering its assembly branch.
 let tested = 0;
 for (let i=1;i<=7;i++) for (const sep of [' ', ',', '\t', ', ']) for (const prefix of ['', '0x', '0X']) {
   const digits = '0123abcd';
