@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 153,
+    "unresolved": 151,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -116,6 +116,7 @@
     "bounded_execution_repaired_round38": 1,
     "bounded_execution_repaired_round13": 1,
     "contract_reconciled_round80": 1,
+    "contract_reconciled_round81": 2,
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round55": 2,
     "bounded_execution_retained_round41": 1,
@@ -8478,16 +8479,66 @@
       "path": "js/semantics/ir/types.js",
       "blob": "32514b142a218d99d6d5ef0deea0ae759a27d7eb",
       "priorStatus": "review",
-      "unresolvedEdits": 4,
-      "status": "unresolved"
+      "unresolvedEdits": 0,
+      "status": "contract_reconciled_round81",
+      "note": "Ordinary public flat-vector type contract retained. The current parser rejects trimmed vector and address children before its sole recursive call; the historical explicit third argument is not a supported public option.",
+      "round81Evidence": {
+        "parentHead": "0427f0b8529cbf0fc73893dd0575e99d56c4cf3b",
+        "baseBlob": "7dff0fbece058cb11ee48a9b740aa1b33dc092d7",
+        "testedBlob": "32514b142a218d99d6d5ef0deea0ae759a27d7eb",
+        "unchangedCommonBlob": "438ab37cbfbcddc16f812eec61d350488c647a8c",
+        "registeredTest": "tests/semantic-v2/contract-ir.test.mjs",
+        "registeredTestBlob": "bdf36d139c196b5cdce095e4527269400d8bb81e",
+        "registeredAssertions": 18,
+        "rootHistoryFixture": {
+          "casesPerBlob": 116,
+          "ordinaryTopLevel": 20,
+          "validVectors": 64,
+          "excludedChildLabels": 32,
+          "baseIncorrectPaddedAccepts": 24
+        },
+        "independent": {
+          "validOrdinaryRecordsPerVersion": 485,
+          "excludedChildLabels": 50,
+          "baseIncorrectPaddedAccepts": 40
+        },
+        "scope": "Stable plain JSON through the one-argument public type/value contract. The third historical recursion-propagation argument was internal, and explicitly supplying that extra argument is not equivalent. No stress/deep-input claim.",
+        "sourceBlob": "2a10e4852f2242b846cb5f1dfaa03106737ea6f1",
+        "originalIntent": "B7 trims labels before blocking vector/address children and tracks vector entry depth."
+      }
     },
     {
       "batch": 8,
       "path": "js/semantics/ir/types.js",
       "blob": "32514b142a218d99d6d5ef0deea0ae759a27d7eb",
       "priorStatus": "review",
-      "unresolvedEdits": 5,
-      "status": "unresolved"
+      "unresolvedEdits": 0,
+      "status": "contract_reconciled_round81",
+      "note": "Ordinary public flat-vector type contract retained. The current parser rejects trimmed vector and address children before its sole recursive call; the historical explicit third argument is not a supported public option.",
+      "round81Evidence": {
+        "parentHead": "0427f0b8529cbf0fc73893dd0575e99d56c4cf3b",
+        "baseBlob": "7dff0fbece058cb11ee48a9b740aa1b33dc092d7",
+        "testedBlob": "32514b142a218d99d6d5ef0deea0ae759a27d7eb",
+        "unchangedCommonBlob": "438ab37cbfbcddc16f812eec61d350488c647a8c",
+        "registeredTest": "tests/semantic-v2/contract-ir.test.mjs",
+        "registeredTestBlob": "bdf36d139c196b5cdce095e4527269400d8bb81e",
+        "registeredAssertions": 18,
+        "rootHistoryFixture": {
+          "casesPerBlob": 116,
+          "ordinaryTopLevel": 20,
+          "validVectors": 64,
+          "excludedChildLabels": 32,
+          "baseIncorrectPaddedAccepts": 24
+        },
+        "independent": {
+          "validOrdinaryRecordsPerVersion": 485,
+          "excludedChildLabels": 50,
+          "baseIncorrectPaddedAccepts": 40
+        },
+        "scope": "Stable plain JSON through the one-argument public type/value contract. The third historical recursion-propagation argument was internal, and explicitly supplying that extra argument is not equivalent. No stress/deep-input claim.",
+        "sourceBlob": "ed0427b944e75aa83bce1055e831586a1c2826a0",
+        "originalIntent": "B8 adds depth checkpoint and rejects nested vector/address types at the allowed child boundary."
+      }
     },
     {
       "batch": 4,
@@ -12646,5 +12697,15 @@
     ],
     "unresolvedBefore": 172,
     "unresolvedAfter": 171
+  },
+  "round81": {
+    "parentHead": "0427f0b8529cbf0fc73893dd0575e99d56c4cf3b",
+    "closedRowIndexes": [
+      427,
+      428
+    ],
+    "unresolvedBefore": 171,
+    "unresolvedAfter": 169,
+    "method": "Exact comparison of distinct B7/B8 source hunks, ordinary schema fixtures and independent one-argument public contract check."
   }
 }
