@@ -2291,11 +2291,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           unknown_stack_args_may_read_store(fn, i, snap, check_all_stores, variant, fp_bank_pressure,
                                             scratch, frame_bytes);
       if (s.unprototyped_stack_args_unknown && frame_bytes && !s.indirect_result_unknown &&
-          s.forward_entry_gp_tail && s.forwards_entry_vectors &&
+          s.bridge_gp_prefix <= 8u &&
           !scratch.sp_table.is_derived(snap->gp[8]) && !scratch.sp_table.has_offset(snap->gp[8]) &&
           ins.imm != fn.base_addr &&
           !(ins.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) {
         s.outgoing_frame_bytes = frame_bytes;
+        if (!s.forward_entry_gp_tail || !s.forwards_entry_vectors) continue;
         s.capture_call_outputs = true;
         for (uint32_t r = 0u; r < 8u; ++r) s.arg_value_ids[r] = snap->gp[r];
         bind_prepared_x8(fn, s, *snap);
@@ -2441,12 +2442,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   // conditional BL, V0 may be either the entry D0 (3.5) or the first
   // callee's updated D0 (7.0). Share the signature, not the entry value.
   uint32_t result_count = 0u;
+  bool stacked_consumer = false;
   for (uint32_t j = 0u; j < k; ++j) {
-    sites[j].pass_entry_vectors = (sites[j].indirect_result_unknown || sites[j].outgoing_frame_bytes) &&
+    sites[j].pass_entry_vectors = (sites[j].indirect_result_unknown || sites[j].capture_call_outputs) &&
                                   sites[j].forwards_entry_vectors;
     if (sites[j].indirect_result_offset < 0) ++result_count;
+    if (sites[j].outgoing_frame_bytes && !sites[j].capture_call_outputs) stacked_consumer = true;
   }
-  if (result_count != 0u) {
+  if (result_count || stacked_consumer) {
     // A declaration must be consistent for each target. A vector value
     // reaching a different target also requires both ends to use the
     // bridge. Keep failures local to those connected calls (#10016,
@@ -2458,7 +2461,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     };
     auto* flow = out_arena.alloc<Flow>(result_count);
     auto* order = out_arena.alloc<uint32_t>(result_count);
-    if (!flow || !order) return HEX_ERR_OOM;
+    if (result_count && (!flow || !order)) return HEX_ERR_OOM;
     uint32_t pos = 0u;
     for (uint32_t j = 0u; j < k; ++j) {
       if (sites[j].indirect_result_offset >= 0) continue;
@@ -2588,7 +2591,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         const auto id = site.call_inst_id;
         const auto* snap = snapshot(id);
         if (!snap || site.bridge_gp_prefix > 8u || site.ret_only_bound ||
-            site.unprototyped_stack_args_unknown || site.target == fn.base_addr ||
+            (site.unprototyped_stack_args_unknown && !site.outgoing_frame_bytes) ||
+            site.target == fn.base_addr ||
             (fn.insts[id].call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) return false;
         if (site.indirect_result_unknown ? site.indirect_result_offset >= 0 :
             scratch.sp_table.is_derived(snap->gp[8])) return false;
@@ -2651,6 +2655,16 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (!bank.entry && bank.untracked && site.vector_bank_inout &&
           !site.pass_entry_vectors && !site.unprototyped_stack_args_unknown)
         capture_predecessors(site);
+    }
+    // PR #10016, test_opaque_stack_chain. The second BL reads both
+    // the first BL's modified SP+8 and its returned X1/Q0. Require a
+    // complete bank on every incoming path, just as for X8 consumers.
+    if (stacked_consumer) {
+      for (uint32_t j = 0u; j < k; ++j) {
+        auto& site = sites[j];
+        if (site.outgoing_frame_bytes && !site.capture_call_outputs && !capture_predecessors(site))
+          site.outgoing_frame_bytes = 0u;
+      }
     }
   }
 

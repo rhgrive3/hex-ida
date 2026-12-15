@@ -7587,6 +7587,31 @@ static void test_stack_bridge_and_direct_call() {
   CHECK(recompile_x8_calls(words, darwin) == HEX_ERR_UNSUPPORTED && !darwin.validate.ok);
 }
 
+// PR #10016, corpus 1552. The first BL can overwrite SP+8, X1 and
+// Q0. Feed all three to the second BL even when it has the same target.
+static void test_opaque_stack_chain() {
+  for (unsigned mode : {0u, 1u, 2u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(1u, 8u), enc_mov_x(0u, 2u), mode == 1u ? 0xd63f0120u : enc_bl(32),
+        enc_ldr_x_sp(0u, 8u), enc_bl(mode == 2u ? 30 : 48), enc_ldr_x_sp(0u, 8u),
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (mode == 1u) {  // An indirect producer has no captured register bank.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    const auto* first = std::strstr(r.text, "sub_100094, 0, &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}");
+    CHECK(first && std::strstr(first, "hex_call_stack_gp8(v7, hex_gp[1], hex_gp[2], hex_gp[3], hex_gp[4], hex_gp[5], hex_gp[6], hex_gp[7],"));
+    const auto* second = std::strstr(first, "hex_call_stack_gp8(");
+    CHECK(second && std::strstr(second, mode == 2u ? "sub_100094," : "sub_1000DC,"));
+    CHECK(std::strstr(second, "&in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
+    CHECK(!std::strstr(r.text, "unresolved stack") && std::strstr(second, "return v10;"));
+  }
+}
+
 // PR #10016 / 4867976228. A read-only or writable padded argument
 // can reside at SP+8 even if it is reloaded after BL. Reproduce both
 // directions of the transfer and keep address aliases unresolved.
@@ -8085,6 +8110,7 @@ int main() {
   test_x8_active_fp_input();
   test_x8_restored_argument_and_symbol();
   test_stack_bridge_and_direct_call();
+  test_opaque_stack_chain();
   test_opaque_stack_window();
   test_capture_nonlocal_x8();
   test_computed_capture_address();

@@ -169,7 +169,10 @@ struct CallExternSet {
   // any prototyped call_sig on the same symbol, regardless of visit order).
   bool has_unproto_void[kCap]{};
   uint32_t x8_bridges = 0u;
-  bool stack_bridge = false;
+  uint32_t stack_bridges = 0u;
+
+  bool needs_gp_bank() const { return ((x8_bridges | stack_bridges) & 0xffu) != 0u; }
+
   uint32_t count = 0u;
   bool incomplete = false;
   bool worklist_oom = false;
@@ -427,8 +430,8 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
       set.state[i] = CallExternState::Conflict;
       return;
     }
-    if (stack_bridge) set.stack_bridge = true;
-    else set.x8_bridges |= 1u << (call_sig->param_count - extra);
+    auto& bridges = stack_bridge ? set.stack_bridges : set.x8_bridges;
+    bridges |= 1u << (call_sig->param_count - extra);
     // PR #10016, test_stack_bridge_and_direct_call (corpus 1383).
     // For an ordinary BL the two HVA parameters describe the helper,
     // not the target. A second sub_101997044(x0) uses the same address.
@@ -1764,7 +1767,7 @@ class CPrinter {
 
     const uint32_t body_indent = opts_.emit_function_header ? 1u : 0u;
     bool emitted_decls = false;
-    if (call_decls_ && (call_decls_->x8_bridges & 0xffu)) {
+    if (call_decls_ && call_decls_->needs_gp_bank()) {
       // #10016 / 4927999910. Only entry leaves need initialization.
       // Other omitted registers are defined by a dominating bridge or
       // by bridges on every incoming edge (test_x8_repeated_target_vectors).
@@ -2198,12 +2201,13 @@ class CPrinter {
       }
     }
     const bool stack = e->outgoing_stack_bytes != 0u;
-    if (stack && (gp != 8u || e->outgoing_stack_bytes % 16u)) {
+    if (stack && (e->outgoing_stack_bytes % 16u ||
+                  (gp < 8u && (!call_decls_ || !call_decls_->needs_gp_bank())))) {
       declaration_conflict_ = true;
       return;
     }
     emit_c(stack ? "hex_call_stack_gp" : "hex_call_x8_gp");
-    emit_u64_dec(gp);
+    emit_u64_dec(stack ? 8u : gp);
     emit_ch('(');
     for (uint32_t j = first; j < first + gp; ++j) {
       // #10016, test_x8_repeated_target_vectors. The wrapper takes
@@ -2216,6 +2220,17 @@ class CPrinter {
       if (pointer) emit_ch(')');
       emit_c(", ");
     }
+    // PR #10016, test_opaque_stack_chain. The stack helper always
+    // receives eight GP lanes. Feed its suffix from the preceding BL,
+    // never from stale entry arguments.
+    if (stack) {
+      for (uint32_t r = gp; r < 8u; ++r) {
+        emit_sv(cur_func_->arm64_x8_gp_name);
+        emit_ch('[');
+        emit_u64_dec(r);
+        emit_c("], ");
+      }
+    }
     emit_c(stack ? "&(hex_stack_call){(void (*)(void))" : "&(hex_vector_call){(void (*)(void))");
     emit_sv(e->text);
     emit_c(", ");
@@ -2225,7 +2240,7 @@ class CPrinter {
       emit_c(", &");
       emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 15u, depth);
     }
-    if (call_decls_ && (call_decls_->x8_bridges & 0xffu)) {
+    if (call_decls_ && call_decls_->needs_gp_bank()) {
       emit_c(", ");
       emit_sv(cur_func_->arm64_x8_gp_name);
     } else if (stack) {
@@ -2339,7 +2354,7 @@ class CPrinter {
     }
     for (uint32_t gp = 0u; gp <= 8u; ++gp)
       if (set.x8_bridges & (1u << gp)) emit_x8_vector_bridge(gp);
-    if (set.stack_bridge) emit_x8_vector_bridge(8u, true);
+    if (set.stack_bridges) emit_x8_vector_bridge(8u, true);
   }
 
   bool ensure_capacity_for_text(size_t needed_text_len) {
