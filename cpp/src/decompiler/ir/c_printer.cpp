@@ -1119,6 +1119,12 @@ class CPrinter {
         if (func.mixed_fp_arg_holes)
           emit_c(single ? "extern volatile double __unknown_fp_alt;\n" : "extern volatile float __unknown_fp_alt;\n");
       }
+      if (func.arm64_post_call_s_helper) {
+        emit_c("extern float __hex_unknown_post_call_s(uint64_t call_pc, uint32_t reg); // unresolved scalar FP lane\n");
+      }
+      if (func.arm64_post_call_d_helper) {
+        emit_c("extern double __hex_unknown_post_call_d(uint64_t call_pc, uint32_t reg); // unresolved scalar FP lane\n");
+      }
       if (func.arm64_post_call_gp_helper) {
         emit_c("extern uint64_t __hex_unknown_post_call_x(uint64_t call_pc, uint32_t reg); // unresolved caller-saved register\n");
       }

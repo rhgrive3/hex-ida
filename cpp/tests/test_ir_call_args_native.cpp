@@ -802,6 +802,34 @@ static void test_recursive_void_gp_use() {
   CHECK(!r.validate.ok && r.validate.unresolved_post_call_gp);
 }
 
+// #10016, corpus 1338, 1481 and 2328. X0 remains live while
+// another lane is tested or stored. One FCMP expands to several
+// comparisons, all of which must read the very same snapshot.
+static void test_display_post_call_scalar() {
+  const uint32_t cmp[] = {enc_bl(16), 0x1e202008u, 0x9a9f0000u, enc_ret()}; // fcmp s0,#0; csel x0,x0,xzr,eq
+  const auto f = decompile_words(cmp, 4u, "fp_compare");
+  CHECK(f.validate.ok && f.validate.unresolved_post_call_fp && (f.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  CHECK(std::strstr(f.text, "extern float __hex_unknown_post_call_s("));
+  const auto* call = std::strstr(f.text, "= sub_100040(");
+  const auto* value = call ? std::strstr(call, " = __hex_unknown_post_call_s(0x100000, 0);") : nullptr;
+  CHECK(value && !std::strstr(value + 4, "__hex_unknown_post_call_s("));
+  CHECK(std::strstr(value, "== 0.0f") && std::strstr(value, "< 0.0f") && std::strstr(value, "> 0.0f"));
+  CHECK(!std::strstr(call + 3, "sub_100040("));
+  decompile_words(cmp, 4u, "fp_compare", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  const uint32_t copy[] = {enc_bl(16), 0x1e604008u, 0xfd000268u, 0x91000400u, enc_ret()};
+  const auto d = decompile_words(copy, 5u, "fp_copy");
+  CHECK(d.validate.ok && d.validate.unresolved_post_call_fp && (d.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  CHECK(std::strstr(d.text, "extern double __hex_unknown_post_call_d("));
+  CHECK(std::strstr(d.text, " = __hex_unknown_post_call_d(0x100000, 0);"));
+  CHECK(std::strstr(d.text, "*in_x19 = ") && std::strstr(d.text, " + 1;"));
+  decompile_words(copy, 5u, "fp_copy", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  const uint32_t flags[] = {enc_bl(16), 0xf100011fu, 0x9a9f0000u, enc_ret()}; // cmp x8,#0
+  const auto x = decompile_words(flags, 4u, "gp_cmp");
+  CHECK(x.validate.ok && x.validate.unresolved_post_call_gp);
+  CHECK(std::strstr(x.text, "__hex_unknown_post_call_x(0x100000, 8) == 0 ? "));
+  decompile_words(flags, 4u, "gp_cmp", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+}
+
 // #10016: a branch can consume the post-call X8 even though its value is
 // outside the standard result registers. Keep the original call and its use.
 static void test_display_post_call_gp() {
@@ -1539,6 +1567,7 @@ int main() {
   test_recursive_saved_input();
   test_recursive_void_gp_use();
   test_display_post_call_gp();
+  test_display_post_call_scalar();
   test_missing_wide_candidate_at_join();
   test_unprototyped_call_may_read_saved_stack_argument();
   test_tail_call_after_stack_restore();

@@ -568,6 +568,9 @@ static inline uint8_t infer_vec_ret_elem_bits(const IrInst* insts, uint32_t inst
   return (saw_32 && !saw_64) ? 32u : 64u;
 }
 
+static constexpr uint32_t kLocalClobber = 1u;
+static constexpr uint32_t kScalarSnapshot = 2u;
+
 struct LoweringCtx {
   CAstBuilder* builder = nullptr;
   const IrInst* insts = nullptr;
@@ -638,6 +641,8 @@ struct LoweringCtx {
   mutable bool mixed_fp_arg_holes = false;
   const uint32_t* annotate_clobber = nullptr;
   mutable bool post_call_gp_used = false;
+  mutable bool post_call_s_used = false;
+  mutable bool post_call_d_used = false;
   mutable bool frame_entry_used[2]{}; // Display-only x29 (FP) and x30 (LR) snapshots.
   bool objc_c_syntax = false;
   bool emit_stdint_header = false;
@@ -4429,10 +4434,20 @@ struct LoweringCtx {
         // #10016: keep the call PC and register visible at the use,
         // without substituting X0 or the pre-call value. See test_display_post_call_gp.
         if (annotate_clobber && annotate_clobber[idx] && ins.subop == CLOBBER_FULL &&
-            ins.reg_class == REG_CLASS_GP && ins.width == 64u && ins.imm >= 4u && ins.imm <= 17u &&
             ins.src0 < inst_count && insts[ins.src0].block == blk &&
             (insts[ins.src0].op == OP_CALL || insts[ins.src0].op == OP_ICALL)) {
-          return unknown_post_call_gp(insts[ins.src0].pc, static_cast<uint32_t>(ins.imm), pc, blk);
+          if (ins.reg_class == REG_CLASS_GP && ins.width == 64u && ins.imm >= 4u && ins.imm <= 17u)
+            return unknown_post_call_gp(insts[ins.src0].pc, static_cast<uint32_t>(ins.imm), pc, blk);
+          if (annotate_clobber[idx] == kScalarSnapshot) {
+            CExpr* args[] = {builder->make_const_int(insts[ins.src0].pc, CType::u(64u), false, true, pc, blk),
+                             builder->make_const_int(ins.imm, CType::u(32u), false, false, pc, blk)};
+            const bool single = ty.width_bits == 32u;
+            if (single) post_call_s_used = true;
+            else post_call_d_used = true;
+            const auto name = single ? hex::StringView("__hex_unknown_post_call_s") :
+                                       hex::StringView("__hex_unknown_post_call_d");
+            return builder->make_call(name, args, 2u, ty, pc, blk);
+          }
         }
         // Reuse the one evaluated call result, but only for a proven x1
         // return piece. A caller-saved x1 read alone does not prove an ABI.
@@ -5092,6 +5107,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (input.fp_returns) input.fp_returns[b].for_each(bump_use);
   }
 
+  // #10016, test_display_post_call_scalar (1481, 2328). Branch
+  // comparisons may have moved from a flag instruction to the term.
   // Reuse the drained PHI queue. Display can name an unknown scratch register
   // at a single local use. Do not imply a return binding, propagate it across
   // PHI edges or evaluate the same snapshot independently at multiple uses.
@@ -5099,18 +5116,31 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if (config.display_abi_gaps) {
     annotate_clobber = phi_work;
     for (uint32_t i = 0u; i < phi_wt; ++i) annotate_clobber[i] = 0u;
+    auto mark_local = [&](uint32_t id, uint32_t limit, uint32_t block) {
+      id = follow_copies(input.insts, inst_count, id);
+      if (id < limit && use_counts[id] == 1u && input.insts[id].block == block &&
+          input.insts[id].op == OP_CALL_CLOBBER)
+        annotate_clobber[id] = kLocalClobber;
+    };
+    for (uint32_t b = 0u; b < input.block_count; ++b) {
+      const auto& t = input.block_terms[b];
+      if (t.op == TERM_COND_FLAG && block_cmps[b].op != CMP_NONE && !block_cmps[b].is_const) {
+        mark_local(block_cmps[b].lhs, inst_count, b);
+        mark_local(block_cmps[b].rhs, inst_count, b);
+      } else if (t.op != TERM_RET) {
+        mark_local(t.val, inst_count, b);
+      }
+    }
     for (uint32_t i = 0u; i < inst_count; ++i) {
       const auto& u = input.insts[i];
       if (u.dead) continue;
-      auto mark_operand = [&](uint32_t id) {
-        if (id < i && use_counts[id] == 1u && input.insts[id].block == u.block &&
-            input.insts[id].op == OP_CALL_CLOBBER)
-          annotate_clobber[id] = 1u;
-      };
+      auto mark_operand = [&](uint32_t id) { mark_local(id, i, u.block); };
       if (u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u) ||
           u.op == OP_MEM_LOAD || u.op == OP_LOAD) {
         mark_operand(u.src0);
-      } else if (u.op == OP_MEM_STORE ||
+      } else if (u.op == OP_MEM_STORE || u.op == OP_FLAG_ADD || u.op == OP_FLAG_SUB ||
+                 u.op == OP_FLAG_TST || u.op == OP_FP_CMP || u.op == OP_FP_MOV ||
+                 u.op == OP_FP_ADD || u.op == OP_FP_SUB || u.op == OP_FP_MUL || u.op == OP_FP_DIV ||
                  (u.reg_class == REG_CLASS_GP &&
                   (u.op == OP_ADD || u.op == OP_SUB || u.op == OP_AND ||
                    u.op == OP_MUL || u.op == OP_SHL))) {
@@ -7339,6 +7369,26 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     }
   }
+  // #10016, test_display_post_call_scalar. Only snapshot unbound
+  // lanes after return planning. A floating comparison can read
+  // the same snapshot several times in C.
+  if (annotate_clobber) {
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      const auto& v = input.insts[i];
+      if (!annotate_clobber[i] || materialized[i] || v.dead || v.subop != CLOBBER_FULL ||
+          v.reg_class != REG_CLASS_VEC || v.imm >= 8u || v.width != 128u ||
+          v.src0 >= i || input.insts[v.src0].block != v.block ||
+          (input.insts[v.src0].op != OP_CALL && input.insts[v.src0].op != OP_ICALL)) continue;
+      // #10016, test_forwarded_v0_with_hi_piece_returns_this. A
+      // separate D1 store can be evidence for a D0:D1 return. Do not
+      // detach a high piece from an unresolved GP/FP return at RET.
+      if (config.printer.ambiguous_return && v.imm > 0u && v.imm < 4u) continue;
+      const CType ty = resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false);
+      if (ty.kind != CTYPE_FLOAT || (ty.width_bits != 32u && ty.width_bits != 64u)) continue;
+      annotate_clobber[i] = kScalarSnapshot;
+      materialized[i] = 1u;
+    }
+  }
   // A scalar SIMD/FP load into S/D clears the upper vector bits.
   // Do not generalize to arbitrary FP arithmetic, PHIs, or call clobbers.
   auto scalar_load_zero_ext_bits = [&](uint32_t id) -> uint8_t {
@@ -7961,7 +8011,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       CExpr* trap_call = builder.make_call(hex::StringView("__builtin_trap", 14u),
                                            nullptr, 0u, CType::void_t(), ins.pc, b);
       stmt = builder.make_expr_stmt(trap_call, ins.pc, b);
-    } else if (materialized[i] != 0u && ins.op != OP_PARAM && ins.op != OP_CALLEE_SAVED && ins.op != OP_PHI && ins.op != OP_CALL_CLOBBER) {
+    } else if (materialized[i] != 0u && ins.op != OP_PARAM && ins.op != OP_CALLEE_SAVED && ins.op != OP_PHI &&
+               (ins.op != OP_CALL_CLOBBER || (annotate_clobber && annotate_clobber[i] == kScalarSnapshot))) {
       CExpr* lhs = lctx.make_var_for_inst(i, ins.pc, b);
       CExpr* rhs = lctx.build_inst_rhs(i, 0u);
       if (lhs) rhs = lctx.coerce_assign_rhs(lhs->type, rhs, ins.pc, b, i);
@@ -9107,6 +9158,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if ((lctx.unknown_gp_arg && helper_conflict("__unknown_gp")) ||
       (lctx.unknown_fp_arg_bits && helper_conflict("__unknown_fp")) ||
       (lctx.mixed_fp_arg_holes && helper_conflict("__unknown_fp_alt"))) ++res.unhandled_op_count;
+  if (lctx.post_call_s_used) {
+    if (helper_conflict("__hex_unknown_post_call_s")) ++res.unhandled_op_count;
+    func_ast.arm64_post_call_s_helper = true;
+  }
+  if (lctx.post_call_d_used) {
+    if (helper_conflict("__hex_unknown_post_call_d")) ++res.unhandled_op_count;
+    func_ast.arm64_post_call_d_helper = true;
+  }
   if (lctx.post_call_gp_used) {
     if (helper_conflict("__hex_unknown_post_call_x")) ++res.unhandled_op_count;
     func_ast.arm64_post_call_gp_helper = true;

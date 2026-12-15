@@ -62,7 +62,8 @@ IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend,
   // test_ir_indirect_call_native and test_outgoing_stack_at_equal_or_distinct_sp_join.
   const bool display = intent == IrV2OutputIntent::Display;
   res.unresolved_post_call_gp = backend.func_ast.arm64_post_call_gp_helper;
-  res.ok = ((display || (!res.ambiguous_return && !res.unresolved_post_call_gp)) &&
+  res.unresolved_post_call_fp = backend.func_ast.arm64_post_call_s_helper || backend.func_ast.arm64_post_call_d_helper;
+  res.ok = ((display || (!res.ambiguous_return && !res.unresolved_post_call_gp && !res.unresolved_post_call_fp)) &&
             res.unhandled_op_count == 0u &&
             res.undeclared_ref_count == 0u &&
             res.unknown_arg_count == (display ? res.annotated_arg_count : 0u) &&

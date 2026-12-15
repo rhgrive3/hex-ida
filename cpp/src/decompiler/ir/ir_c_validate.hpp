@@ -16,6 +16,7 @@ struct IrCValidateResult {
   bool ok = true;  // valid for the requested intent
   bool ambiguous_return = false;
   bool unresolved_post_call_gp = false;
+  bool unresolved_post_call_fp = false;
   uint32_t annotated_arg_count = 0u;
   uint32_t unhandled_op_count = 0u;
   uint32_t undeclared_ref_count = 0u;
