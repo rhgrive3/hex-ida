@@ -2058,6 +2058,23 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           (ins.call_arg_cnt == 0u ||
            (fn.call_args && ins.call_arg_off <= fn.num_call_args &&
             ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off));
+      // #10016, test_unprototyped_indirect_result. Preserve the address
+      // even if DCE removes ADD X8,SP,#n. Clang's indirect result is
+      // noalias, so a second local address is not eligible. Do not infer
+      // a prototype for holes, reordered inputs or mixed register banks.
+      if (s.indirect_result_unknown && valid_args && ins.op == OP_CALL &&
+          !(resolved && proto.has_return && !proto.caller_inferred) && ins.call_arg_cnt <= 8u) {
+        bool independent = true;
+        const uint32_t fallback[] = {ins.src0, ins.src1, ins.src2};
+        const uint32_t count = ins.call_arg_cnt ? ins.call_arg_cnt : 3u;
+        for (uint32_t a = 0u; a < count; ++a) {
+          const uint32_t id = ins.call_arg_cnt ? fn.call_args[ins.call_arg_off + a] : fallback[a];
+          if (!ins.call_arg_cnt && id == kNoVal) break;
+          if (id >= fn.num_insts || id != snap->gp[a] || scratch.sp_table.is_derived(id) ||
+              scratch.sp_table.has_offset(id)) independent = false;
+        }
+        if (independent) s.indirect_result_offset = scratch.sp_table.offset_of(snap->gp[8]);
+      }
       // Materialized unprototyped call_args are a GP prefix (0..8) followed by
       // an FP prefix (0..8), where either prefix may contain kNoVal positional
       // holes. Check all valid (g, f) splits so holes cannot mask bank overflow.

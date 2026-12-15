@@ -122,6 +122,9 @@ struct SsaCallSite {
   // An unprototyped call may observe a reaching callee-save-derived stack store.
   bool unprototyped_stack_args_unknown;
   bool indirect_result_unknown;  // X8 points at a subsequently read local object.
+  // Negative entry-SP displacement for a direct, register-only call
+  // whose X8 buffer is independent of the explicit GP arguments.
+  int64_t indirect_result_offset;
   uint32_t variadic_arg_count;
   uint32_t variadic_arg_ids[16];
   bool is_variadic;

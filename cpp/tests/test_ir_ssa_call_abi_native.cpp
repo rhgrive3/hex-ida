@@ -7351,8 +7351,49 @@ static void test_unprototyped_indirect_result() {
     out.reset();
     scratch.reset();
     in.output_intent = IrV2OutputIntent::Recompile;
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == (hidden ? HEX_ERR_UNSUPPORTED : HEX_OK));
+    if (c == 0u) {
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "__attribute__((swiftcall))"));
+      CHECK(std::strstr(r.text, "__attribute__((swift_indirect_result))"));
+      CHECK(std::strstr(r.text, "sub_100094(stack_frame, a1, a2, a3)"));
+      CHECK(!std::strstr(r.text, "unresolved X8"));
+    } else {
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == (hidden ? HEX_ERR_UNSUPPORTED : HEX_OK));
+    }
     if (c == 3u) CHECK(std::strstr(r.text, "stack_frame") && std::strstr(r.text, "sub_100094("));
+  }
+}
+
+// #10016: X8 points eight bytes into a local array. Binding this
+// address must preserve X0, and must not discard a second live GP result.
+static void test_x8_local_result_binding() {
+  for (unsigned c = 0u; c < 3u; ++c) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu,
+        enc_mov_x(0u, 1u), enc_add_x_sp(8u, 8u),
+        c == 2u ? 0xd63f0120u : enc_bl(32), // blr x9 or bl target
+        enc_ldr_x_sp(c == 1u ? 1u : 0u, 24u),
+        c == 1u ? 0x8b010000u : 0xd503201fu, // add x0,x0,x1
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (c == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok);
+      CHECK(std::strstr(r.text, "__attribute__((swiftcall)) void sub_100094("));
+      CHECK(std::strstr(r.text, "void* __attribute__((swift_indirect_result)), uint64_t)"));
+      CHECK(std::strstr(r.text, "sub_100094(stack_frame + 8, a2);"));
+      CHECK((r.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok && r.failed_stage == IRV2_VALIDATE);
+    }
   }
 }
 
@@ -7488,6 +7529,7 @@ int main() {
   test_guarded_object_fields();
   test_guard_with_later_local_store();
   test_unprototyped_indirect_result();
+  test_x8_local_result_binding();
   test_checked_frame_guard();
   test_guard_hfa_window();
   test_self_recursive_stack_args_proof();

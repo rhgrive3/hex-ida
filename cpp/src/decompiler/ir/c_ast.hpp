@@ -104,6 +104,7 @@ struct CFuncSig {
   const CType* param_types = nullptr;
   uint32_t param_count = 0u;
   bool is_variadic = false;
+  bool indirect_result_x8 = false;
 };
 
 inline bool CType::equals(const CType& o) const {
@@ -119,7 +120,8 @@ inline bool CType::equals(const CType& o) const {
     if (func_sig == o.func_sig) return true;
     if (!func_sig || !o.func_sig) return false;
     if (func_sig->param_count != o.func_sig->param_count) return false;
-    if (func_sig->is_variadic != o.func_sig->is_variadic) return false;
+    if (func_sig->is_variadic != o.func_sig->is_variadic ||
+        func_sig->indirect_result_x8 != o.func_sig->indirect_result_x8) return false;
     if (!func_sig->ret_type.equals(o.func_sig->ret_type)) return false;
     for (uint32_t i = 0u; i < func_sig->param_count; ++i) {
       if (!func_sig->param_types[i].equals(o.func_sig->param_types[i])) return false;
@@ -712,11 +714,12 @@ class CAstBuilder {
   }
 
   const CFuncSig* make_func_sig(CType ret_type, const CType* param_types, uint32_t param_count,
-                                bool is_variadic = false) {
+                                bool is_variadic = false, bool indirect_result_x8 = false) {
     CFuncSig* sig = alloc_zero<CFuncSig>();
     if (!sig) return nullptr;
     sig->ret_type = ret_type.is_known() ? ret_type : CType::u(64u);
     sig->is_variadic = is_variadic;
+    sig->indirect_result_x8 = indirect_result_x8;
     if (param_count > 0u && param_types) {
       CType* pts = alloc_zero<CType>(param_count);
       if (!pts) return nullptr;

@@ -588,6 +588,7 @@ struct LoweringCtx {
   const SsaCallAbiTable* call_abi = nullptr;
   uint32_t* partial_call_count = nullptr;
   uint32_t* guessed_call_count = nullptr;
+  const uint32_t* value_uses = nullptr;
   bool display_abi_gaps = false;
   // Fail-closed validation counters (see IrCBackendResult validate counters).
   uint32_t* unhandled_op_count = nullptr;     // IR op with no C lowering
@@ -1708,6 +1709,43 @@ struct LoweringCtx {
         if (display_abi_gaps && annotated_arg_count) ++*annotated_arg_count;
       }
     };
+    // #10016 test_unprototyped_indirect_result. Bind the output pointer
+    // to X8 without guessing a C struct size or moving the GP prefix.
+    // Clang lowers a single swift_indirect_result to X8 on AArch64.
+    // The attribute requires an independent result buffer. A live
+    // scalar result or a call-site cast needs a different signature.
+    if (result_unknown && !display_abi_gaps && !stack_unknown && !simd_unknown &&
+        site->indirect_result_offset < 0 && frame_size &&
+        (0ULL - static_cast<uint64_t>(site->indirect_result_offset)) <= frame_size &&
+        value_uses && !value_uses[idx] && !(self_addr_known && insts[idx].imm == self_addr) &&
+        call && call->kind == CEXPR_CALL && !call->lhs && !call->call_sig && !call->flags &&
+        !call->text.empty() && call->arg_count <= 8u) {
+      const auto& ins = insts[idx];
+      CExpr* args[9]{};
+      CType params[9]{};
+      params[0] = CType::ptr_to(CType::void_t());
+      args[0] = build_sp_const_expr(site->indirect_result_offset, ins.pc, ins.block);
+      bool complete = args[0] != nullptr;
+      for (uint32_t a = 0u; a < call->arg_count; ++a) {
+        CExpr* arg = call->args[a];
+        if (!arg || (!arg->type.ptr_depth && arg->type.kind != CTYPE_PTR &&
+            !((arg->type.kind == CTYPE_INT || arg->type.kind == CTYPE_UINT) &&
+              arg->type.width_bits <= 64u))) {
+          complete = false;
+          break;
+        }
+        args[a + 1u] = arg;
+        params[a + 1u] = arg->type;
+      }
+      if (complete) {
+        const auto n = call->arg_count + 1u;
+        CExpr* bound = builder->make_call(call->text, args, n, CType::void_t(), ins.pc, ins.block);
+        if (bound) {
+          bound->call_sig = builder->make_func_sig(CType::void_t(), params, n, false, true);
+          if (bound->call_sig) return bound;
+        }
+      }
+    }
     if (result_unknown) record_gap(kCExprFlagUnknownIndirectResult);
     if (stack_unknown) record_gap(kCExprFlagUnknownStackArgs);
     if (simd_unknown) record_gap(kCExprFlagUnknownSimdArg);
@@ -5532,7 +5570,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
       if (input.call_abi && (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL)) {
         if (const SsaCallSite* cs = find_call_site(input.call_abi, i)) {
-          if ((cs->abi.uses_x8_sret && is_sp_val(cs->sret_value_id)) ||
+          if ((!config.display_abi_gaps && cs->indirect_result_offset < 0) ||
+              (cs->abi.uses_x8_sret && is_sp_val(cs->sret_value_id)) ||
               cs->variadic_arg_count > 16u) sp_exposed = true;
           for (uint32_t v = 0u; v < cs->variadic_arg_count && v < 16u; ++v) {
             if (is_sp_val(cs->variadic_arg_ids[v])) sp_exposed = true;
@@ -7192,6 +7231,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
   res.ambiguous_return = config.printer.ambiguous_return;
+  lctx.value_uses = use_counts;
   lctx.display_abi_gaps = config.display_abi_gaps;
   lctx.target_only = target_only;
   lctx.annotated_arg_count = &res.annotated_arg_count;

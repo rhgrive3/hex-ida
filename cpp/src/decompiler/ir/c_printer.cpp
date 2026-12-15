@@ -189,7 +189,8 @@ static bool same_decl_type(const CType& a, const CType& b) {
 static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
   if (a == b) return true;
   if (!a || !b) return false;
-  if (a->param_count != b->param_count || a->is_variadic != b->is_variadic) return false;
+  if (a->param_count != b->param_count || a->is_variadic != b->is_variadic ||
+      a->indirect_result_x8 != b->indirect_result_x8) return false;
   if (!same_decl_type(a->ret_type, b->ret_type)) return false;
   for (uint32_t i = 0u; i < a->param_count; ++i) {
     if (!a->param_types || !b->param_types) return false;
@@ -200,7 +201,7 @@ static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
 
 static bool sig_requires_proto(const CFuncSig* sig) {
   if (!sig) return false;
-  if (sig->is_variadic) return true;
+  if (sig->is_variadic || sig->indirect_result_x8) return true;
   for (uint32_t i = 0u; sig->param_types && i < sig->param_count; ++i) {
     const CType& pt = sig->param_types[i];
     if (pt.ptr_depth == 0u && pt.kind == CTYPE_FLOAT && pt.width_bits == 32u) return true;
@@ -2082,6 +2083,7 @@ class CPrinter {
       emit_c("extern ");
       if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i]) {
         const CFuncSig* sig = set.sigs[i];
+        if (sig->indirect_result_x8) emit_c("__attribute__((swiftcall)) ");
         emit_type(sig->ret_type);
         emit_ch(' ');
         emit_sv(set.names[i]);
@@ -2092,6 +2094,7 @@ class CPrinter {
           for (uint32_t p = 0u; p < sig->param_count; ++p) {
             if (p > 0u) emit_c(", ");
             emit_type(sig->param_types[p]);
+            if (!p && sig->indirect_result_x8) emit_c(" __attribute__((swift_indirect_result))");
           }
           if (sig->is_variadic) {
             emit_c(", ...");
