@@ -1731,7 +1731,7 @@ struct LoweringCtx {
     // call. A live X0 also needs the bridge, independently of aliasing
     // or use of the vector outputs (test_x8_local_result_binding).
     // #10016, test_x8_capture_direct_predecessor. An ordinary
-    // producer uses the same register bank but has no result address.
+    // producer uses the same bank and can also prepare a nonlocal X8.
     const bool capture = site && site->capture_call_outputs && !display_abi_gaps;
     const bool bridge = site && (capture || site->vector_bank_inout || (value_uses && value_uses[idx]));
     if ((result_unknown || capture) && !display_abi_gaps && !stack_unknown && !simd_unknown &&
@@ -1746,13 +1746,24 @@ struct LoweringCtx {
       const auto& ins = insts[idx];
       CExpr* args[11]{};
       CType params[11]{};
-      const uint32_t first = capture ? 0u : 1u;
-      if (!capture) {
+      const bool bind_x8 = !capture || site->sret_value_id != kNoVal;
+      const uint32_t first = bind_x8 ? 1u : 0u;
+      if (bind_x8) {
         params[0] = CType::ptr_to(CType::void_t());
-        args[0] = build_sp_const_expr(site->indirect_result_offset, ins.pc, ins.block);
+        const auto id = site->sret_value_id;
+        if (!capture) {
+          args[0] = build_sp_const_expr(site->indirect_result_offset, ins.pc, ins.block);
+        } else if (id < inst_count && !insts[id].dead && insts[id].reg_class == REG_CLASS_GP) {
+          // #10016 / 4928805205. Preserve the exact register bits
+          // for a prepared nonlocal X8, including a zero-extended W8.
+          auto* addr = build_val_expr(id, depth + 1u);
+          if (addr && !addr->type.ptr_depth && addr->type.kind != CTYPE_PTR)
+            addr = int_register_bits_u64(addr, ins.pc, ins.block, id);
+          if (addr) args[0] = required_cast(params[0], addr, ins.pc, ins.block);
+        }
       }
-      bool complete = capture ? call->arg_count == (site->forward_entry_gp_tail ? 8u : site->bridge_gp_prefix)
-                              : args[0] != nullptr;
+      bool complete = (!bind_x8 || args[0]) &&
+          (!capture || call->arg_count == (site->forward_entry_gp_tail ? 8u : site->bridge_gp_prefix));
       for (uint32_t a = 0u; a < call->arg_count; ++a) {
         CExpr* arg = call->args[a];
         if (!arg || (!arg->type.ptr_depth && arg->type.kind != CTYPE_PTR &&
@@ -1797,7 +1808,7 @@ struct LoweringCtx {
         const CType result = value_uses[idx] ? call->type : CType::void_t();
         CExpr* bound = builder->make_call(call->text, args, n, result, ins.pc, ins.block);
         if (bound) {
-          bound->call_sig = builder->make_func_sig(capture ? result : CType::void_t(), params, n, false, !capture, bridge);
+          bound->call_sig = builder->make_func_sig(bind_x8 ? CType::void_t() : result, params, n, false, bind_x8, bridge);
           if (bound->call_sig) {
             forward_entry_vectors |= forward;
             if (bridge && call->arg_count < 8u) {
@@ -4836,6 +4847,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
          (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL))
             ? find_call_site(input.call_abi, i)
             : nullptr;
+    if (call_site && call_site->capture_call_outputs && !config.display_abi_gaps &&
+        call_site->sret_value_id < inst_count) seed_phi(call_site->sret_value_id);
     if (call_site && call_site->has_proto) {
       if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) seed_phi(ins.src0);
       uint32_t bound_pieces = 0u;
@@ -4973,6 +4986,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
       }
     }
+    if (call_site && call_site->capture_call_outputs && !config.display_abi_gaps &&
+        call_site->sret_value_id < inst_count) bump_use(call_site->sret_value_id);
     if (call_site && call_site->has_proto) {
       if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) bump_use(ins.src0);
       uint32_t bound_pieces = 0u;

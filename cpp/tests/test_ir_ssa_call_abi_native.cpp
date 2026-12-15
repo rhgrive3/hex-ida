@@ -7540,6 +7540,22 @@ static void test_x8_active_fp_input() {
   CHECK(std::strstr(r.text, "sub_100094(stack_frame, a2, a2, a3, a4, a5, a6, a7, a8, in_q0_q3, in_q4_q7);"));
 }
 
+template <size_t N>
+static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
+                                    const TilSymbolTable* til = nullptr) {
+  hex::Arena out, scratch;
+  out.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = N;
+  in.base_addr = kBase;
+  in.til_syms = til;
+  in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+  in.output_intent = IrV2OutputIntent::Recompile;
+  return decompile_arm64_ir_v2(out, scratch, in, &r);
+}
+
 // #10016, corpus 1324. A constructor with an interior argument
 // can observe X1/Q0 returned by the previous untyped direct call.
 static void test_x8_capture_direct_predecessor() {
@@ -7553,17 +7569,8 @@ static void test_x8_capture_direct_predecessor() {
         chain ? enc_bl(48) : 0xd503201fu, enc_add_x_sp(8u, 0u),
         enc_add_x_sp(0u, 8u), enc_bl(32), enc_ldr_x_sp(0u, 24u),
         0xa9427bfdu, enc_add_sp(48u), enc_ret()};
-    hex::Arena out, scratch;
-    out.init_fixed(g_site_buf, sizeof(g_site_buf));
-    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
-    IrV2Inputs in{};
-    in.words = words;
-    in.word_count = sizeof(words) / sizeof(words[0]);
-    in.base_addr = kBase;
-    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-    in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result r{};
-    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    const auto status = recompile_x8_calls(words, r);
     if (indirect) {
       CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
       continue;
@@ -7600,23 +7607,15 @@ static void test_x8_restored_argument_and_symbol() {
   build_unproto(mixed, conditional, 18u, true, Arm64AbiVariant::DARWIN_ARM64);
   CHECK(mixed.table.count == 2u);
   CHECK(!mixed.table.sites[1].pass_entry_vectors);
+  IrV2Result unresolved{};
+  CHECK(recompile_x8_calls(conditional, unresolved) == HEX_ERR_UNSUPPORTED && !unresolved.validate.ok);
   for (bool named : {false, true}) {
     const TilAddrSymbol sym{kBase + 0x9cu, "hex_gp", 6u};
     TilSymbolTable til{};
     til.addr_syms = &sym;
     til.addr_sym_count = 1u;
-    hex::Arena out, scratch;
-    out.init_fixed(g_site_buf, sizeof(g_site_buf));
-    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
-    IrV2Inputs in{};
-    in.words = words;
-    in.word_count = sizeof(words) / sizeof(words[0]);
-    in.base_addr = kBase;
-    in.til_syms = named ? &til : nullptr;
-    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
-    in.output_intent = IrV2OutputIntent::Recompile;
     IrV2Result r{};
-    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+    CHECK(recompile_x8_calls(words, r, named ? &til : nullptr) == HEX_OK && r.validate.ok);
     const char* first = std::strstr(r.text, "hex_call_x8_gp8((uint64_t)");
     CHECK(first);
     if (named) {
@@ -7626,6 +7625,46 @@ static void test_x8_restored_argument_and_symbol() {
     }
     CHECK(std::strstr(first, named ? "hex_gp_1[1] = (uint64_t)a2, hex_call_x8_gp1(" :
                                      "hex_gp[1] = (uint64_t)a2, hex_call_x8_gp1("));
+  }
+}
+
+// #10016 / 4928805205. A result buffer can be supplied by the
+// caller in X1. The first BL writes there, not to a null pointer.
+static void test_capture_nonlocal_x8() {
+  const uint32_t words[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, enc_mov_x(0u, 1u),
+      enc_mov_x(8u, 1u), enc_bl(32), enc_add_x_sp(8u, 0u),
+      enc_add_x_sp(0u, 8u), enc_bl(32), enc_ldr_x_sp(0u, 24u),
+      0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words, r) == HEX_OK && r.validate.ok);
+  CHECK(std::strstr(r.text, "(void (*)(void))sub_100094, (void*)a2, &in_q0_q3, &in_q4_q7, hex_gp}"));
+  CHECK(!std::strstr(r.text, "sub_100094, 0,"));
+  CHECK(std::strstr(r.text, "sub_1000A0, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}"));
+}
+
+// #10016. Both arms write X1 and Q0. Only the arm actually taken
+// can supply their values to the constructor at the join.
+static void test_x8_capture_predecessor_join() {
+  for (bool indirect : {false, true}) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, 0xb4000080u,
+        enc_mov_x(0u, 1u), enc_bl(32), 0x14000003u, enc_mov_x(0u, 2u),
+        indirect ? 0xd63f0120u : enc_bl(36), enc_add_x_sp(8u, 0u),
+        enc_add_x_sp(0u, 8u), enc_bl(32), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r);
+    if (indirect) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "if (a1 == 0)"));
+    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a3, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_1000B0, 0, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    CHECK(std::strstr(r.text, "hex_call_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8, &(hex_vector_call){(void (*)(void))sub_100094, 0, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    CHECK(std::strstr(r.text, "sub_1000AC, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp});"));
+    CHECK(!std::strstr(r.text, "hex_gp[1] ="));
   }
 }
 
@@ -7959,6 +7998,8 @@ int main() {
   test_x8_gp_register_bits();
   test_x8_active_fp_input();
   test_x8_restored_argument_and_symbol();
+  test_capture_nonlocal_x8();
+  test_x8_capture_predecessor_join();
   test_x8_capture_direct_predecessor();
   test_x8_repeated_target_vectors();
   test_checked_frame_guard();
