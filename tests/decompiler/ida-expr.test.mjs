@@ -193,6 +193,112 @@ test('JS merged text treats only unquoted LS and PS as inter-token spaces', () =
   }
 }));
 
+test('JS quoted notes: carry a single comment when removing an assignment', () => checkMergedLabels((render) => {
+  for (const sep of [' ', '\u3000', '\u2028', '\u2029']) {
+    const note = ' // 東' + sep + '側';
+    const start = ['const char * temp;', 'temp = "東京";' + note];
+    assert.deepEqual(render([...start, 'return label(temp,"大阪");']),
+      ['return label("東京", "大阪");' + note]);
+    assert.deepEqual(render([...start, 'return label(temp,"大阪");' + note]),
+      ['return label("東京", "大阪");' + note]);
+    const typed = ['int temp;', 'temp = strcmp("東京", "大阪");' + note, 'return label("駅",temp);'];
+    assert.deepEqual(render(typed), ['return label("駅", strcmp("東京", "大阪"));' + note]);
+  }
+}));
+
+test('JS quoted notes: different notes retain their original expressions', () => checkMergedLabels((render) => {
+  for (const [ret, decl, assign, use] of [
+    ['const char *', 'const char * temp;', '"東京"', 'temp'],
+    ['int', 'const char * temp;', '"東京"', 'label(temp)'],
+    ['int', 'int temp;', 'strcmp("東京", "大阪")', 'temp'],
+    ['int', 'int temp;', 'strcmp("東京", "大阪")', 'label(temp)'],
+  ]) {
+    const rows = [decl, 'temp = ' + assign + '; // 名前', 'return ' + use + '; // 表示'];
+    const out = render(rows, ret);
+    assert.ok(out.some((r) => r.endsWith(assign + '; // 名前')), out.join('\n'));
+    assert.ok(out.includes(rows[2]), out.join('\n'));
+  }
+}));
+
+test('JS quoted notes: keep a note on the common return of a branch', () => checkMergedLabels((render) => {
+  const rows = ['const char * temp;', 'if (name) {', '    temp = "東京"; // 東',
+    '} else {', '    temp = "大阪"; // 西', '}', 'return temp; // 行先'];
+  const out = render(rows, 'const char *');
+  for (const i of [2, 4, 6]) assert.ok(out.includes(rows[i].trim()), out.join('\n'));
+}));
+
+test('JS quoted notes: retain the trailing note in the direct return pass', () => checkMergedLabels((render) => {
+  for (const type of ['unsigned int', 'char', 'short']) {
+    const rows = [type + ' temp;', 'temp = label("東京"); // 東　側'];
+    const folded = render([...rows, 'return temp;']);
+    assert.equal(folded.filter((s) => s.includes('// 東　側')).length, 1);
+    assert.ok(folded.some((s) => s.includes('"東京"') && s.endsWith('// 東　側')));
+    assert.deepEqual(render([...rows, 'return temp; // 東　側']), folded);
+    const distinct = render([...rows, 'return temp; // 入口']);
+    assert.ok(distinct.includes(rows[1]) && distinct.includes('return temp; // 入口'));
+  }
+}));
+
+test('JS quoted notes: braced branches own their case notes, not the switch or break', () => checkMergedLabels((render) => {
+  const cities = ['東京', '大阪', '京都', '神戸'];
+  for (const verb of ['return ', '']) {
+    const rows = cities.flatMap((city, i) => [
+      (i === 3 ? '} else {' : (i ? '} else if' : 'if') + ' (name == ' + i + ') {') + ' // 枝　' + city,
+      '    ' + verb + 'label("' + city + '"); // 式　' + city,
+    ]);
+    const result = render([...rows, '} // 終了', ...(verb ? [] : ['return name;'])]);
+    const expected = cities.flatMap((city, i) => [
+      (i === 3 ? 'default:' : 'case ' + i + ':') + ' // 枝　' + city,
+      verb + 'label("' + city + '"); // 式　' + city,
+    ]);
+    assert.deepEqual(result.filter((s) => s.includes('//')), [...expected, '} // 終了']);
+    assert.equal(result.filter((s) => s === 'break;').length, verb ? 0 : 4);
+  }
+}));
+
+test('JS quoted notes: else and closing notes survive removal of an assignment or braces', () => checkMergedLabels((render) => {
+  for (const branch of [' // その他', '']) for (const end of [' // 終了', '']) {
+    if (!branch && !end) continue;
+    for (const assign of [false, true]) {
+      const op = assign ? 'temp = ' : 'return ';
+      const rows = [...(assign ? ['const char * temp;'] : []), 'if (name) {',
+        '    ' + op + '"東京";', '} else {' + branch, '    ' + op + '"大阪";',
+        '}' + end, ...(assign ? ['return temp;'] : [])];
+      const out = render(rows, 'const char *');
+      for (const row of [branch && 'else' + branch, end && '}' + end].filter(Boolean)) {
+        assert.ok(out.includes(row), out.join('\n'));
+      }
+      assert.equal(out.filter((row) => row.includes('//')).length, Number(!!branch) + Number(!!end));
+    }
+  }
+}));
+
+test('JS quoted notes: protect outer notes in nested and inverted branches', () => checkMergedLabels((render) => {
+  for (const cond of ['name', 'test("東京")']) {
+    const out = render(['if (' + cond + ') {', '    return "甲";',
+      '} else { // 他', '    if (check(name)) {', '        return "乙";', '    }',
+      '} // 終', 'return "丙";'], 'const char *');
+    assert.deepEqual(out.filter((s) => s.includes('//')), ['else // 他', '} // 終']);
+  }
+  const out = render(['if (name > 0) { // 正', '    if (check(name)) {',
+    '        return "甲";', '    } else {', '        return "乙";', '    }',
+    '} else { // 非正', '    return "丙";', '}'], 'const char *');
+  assert.deepEqual(out.filter((s) => s.includes('//')), ['if ( name > 0 ) // 正', 'else // 非正']);
+}));
+
+test('JS quoted notes: a return ternary must not erase any annotated row', () => checkMergedLabels((render) => {
+  for (const closed of [false, true]) {
+    const body = ['if (temp) {', '    return 1;', ...(closed ? ['} else {', '    return 0;', '}'] : ['}', 'return 0;'])];
+    for (let i = 0; i < body.length; i++) {
+      const rows = ['int temp;', 'temp = strcmp("東京","大阪"); // 都市',
+        ...body.map((s, j) => i === j ? s + ' // 判定' : s)];
+      const out = render(rows);
+      assert.deepEqual(out.filter((s) => s.includes('//')).map((s) => s.slice(s.indexOf('//'))),
+        ['// 都市', '// 判定'], out.join('\n'));
+    }
+  }
+}));
+
 /* ── Rewrites that MUST happen ────────────────────────────────────────────── */
 
 test('removes redundant casts on same-type values, double casts, and outer parens', () => {
