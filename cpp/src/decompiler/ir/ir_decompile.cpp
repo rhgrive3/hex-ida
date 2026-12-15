@@ -45,7 +45,7 @@ static inline bool post_call_dce_has_side_effect(const IrInst& ins) {
 static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
                                           SsaFunction& fn,
                                           const SsaCallAbiTable& table,
-                                          uint64_t self_addr) {
+                                          uint64_t self_addr, bool recompile) {
   const uint32_t ni = fn.num_insts;
   if (ni == 0u) return;
   uint8_t* live = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, ni);
@@ -53,8 +53,16 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
   if (!live || !work) return;  // OOM: skip DCE cleanly rather than corrupting IR.
 
   uint32_t wt = 0u;
-  auto mark_live = [&](uint32_t v) {
-    if (v != kNoVal && v < ni && !fn.insts[v].dead && !live[v]) {
+  // PR #10016 / 4929016482, test_computed_capture_address.
+  // ADD X8,X1,#8 need not have any ordinary users. The captured BL
+  // introduces a new SSA use after initial DCE. Restore only the
+  // selected address and its dependencies, including shared PHIs.
+  // Keeping all X8 snapshots live produces a spurious in_x8 on 1182.
+  auto mark_live = [&](uint32_t v, bool new_use = false) {
+    if (v >= ni) return;
+    auto& def = fn.insts[v];
+    if (new_use && def.use_count < 0xffffu) ++def.use_count;
+    if (!live[v] && (!def.dead || new_use)) {
       live[v] = 1u;
       work[wt++] = v;
     }
@@ -82,9 +90,8 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
     if (site.call_inst_id >= ni) continue;
     const IrInst& ci = fn.insts[site.call_inst_id];
     if (ci.dead || ci.block >= fn.num_blocks || !fn.cfg.reachable_mask[ci.block]) continue;
-    if (site.abi.uses_x8_sret && site.sret_value_id != kNoVal) {
-      mark_live(site.sret_value_id);
-    }
+    if (site.abi.uses_x8_sret) mark_live(site.sret_value_id);
+    else if (recompile && site.capture_call_outputs) mark_live(site.sret_value_id, true);
     const uint32_t max_args = (site.arg_count < hex::abi::kMaxClassifierArgs)
                                   ? site.arg_count
                                   : hex::abi::kMaxClassifierArgs;
@@ -115,25 +122,31 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
 
   uint32_t wh = 0u;
   while (wh < wt) {
-    const IrInst& ins = fn.insts[work[wh++]];
-    mark_live(ins.src0);
-    mark_live(ins.src1);
-    mark_live(ins.src2);
-    mark_live(ins.mem_token);
+    auto& ins = fn.insts[work[wh++]];
+    const bool restored = ins.dead;
+    if (restored) {
+      ins.dead = 0u;
+      ++fn.live_inst_count;
+    }
+    auto operand = [&](uint32_t id) { mark_live(id, restored); };
+    operand(ins.src0);
+    operand(ins.src1);
+    operand(ins.src2);
+    operand(ins.mem_token);
     if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
-      mark_live(static_cast<uint32_t>(ins.imm));
+      operand(static_cast<uint32_t>(ins.imm));
     }
     if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
         ins.phi_off <= fn.num_phi_args && ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
       for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
-        mark_live(fn.phi_args[ins.phi_off + k].val);
+        operand(fn.phi_args[ins.phi_off + k].val);
       }
     }
     if (fn.call_args && ins.call_arg_cnt > 0u &&
         ins.call_arg_off <= fn.num_call_args &&
         ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
       for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
-        mark_live(fn.call_args[ins.call_arg_off + k]);
+        operand(fn.call_args[ins.call_arg_off + k]);
       }
     }
   }
@@ -983,7 +996,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     }
   }
 
-  sweep_dead_ssa_after_callargs(scratch_arena, fn, table, in.base_addr);
+  sweep_dead_ssa_after_callargs(scratch_arena, fn, table, in.base_addr,
+                                in.output_intent == IrV2OutputIntent::Recompile);
 
   // (4) Resolve callee names and build TypePropConfig::call_sites + merged TilSymbolTable.
   const char** callee_names = nullptr;

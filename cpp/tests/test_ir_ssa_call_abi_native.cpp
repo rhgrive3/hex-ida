@@ -7672,6 +7672,32 @@ static void test_capture_nonlocal_x8() {
   CHECK(std::strstr(r.text, "sub_1000A0, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}"));
 }
 
+// PR #10016 / 4929016482. The address calculation feeds only X8
+// at the first call. Neither a GP argument nor a load keeps it alive.
+static void test_computed_capture_address() {
+  const uint32_t add[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, enc_mov_x(0u, 1u),
+      0x91002028u, enc_bl(32), enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u),
+      enc_bl(32), enc_ldr_x_sp(0u, 24u), 0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(add, r) == HEX_OK && r.validate.ok);
+  CHECK(std::strstr(r.text, "sub_100094, (void*)(a2 + 8), &in_q0_q3"));
+  CHECK(std::strstr(r.text, "sub_1000A0, stack_frame, &in_q0_q3"));
+
+  // CBZ X3 selects X1+16 instead of X1+8. Reviving just the PHI
+  // would leave both operands dead.
+  const uint32_t branch[] = {
+      enc_sub_sp(48u), 0xa9027bfdu, 0x910083fdu, enc_mov_x(0u, 1u),
+      0xb4000063u, 0x91002028u, 0x14000002u, 0x91004028u, enc_bl(29),
+      enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(29), enc_ldr_x_sp(0u, 24u),
+      0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+  IrV2Result joined{};
+  CHECK(recompile_x8_calls(branch, joined) == HEX_OK && joined.validate.ok);
+  CHECK(std::strstr(joined.text, "if (a4 == 0)"));
+  CHECK(std::strstr(joined.text, "a2 + 16;") && std::strstr(joined.text, "a2 + 8;"));
+  CHECK(std::strstr(joined.text, "sub_100094, (void*)v1, &in_q0_q3"));
+}
+
 // #10016. Both arms write X1 and Q0. Only the arm actually taken
 // can supply their values to the constructor at the join.
 static void test_x8_capture_predecessor_join() {
@@ -8029,6 +8055,7 @@ int main() {
   test_x8_restored_argument_and_symbol();
   test_opaque_stack_window();
   test_capture_nonlocal_x8();
+  test_computed_capture_address();
   test_x8_capture_predecessor_join();
   test_x8_capture_direct_predecessor();
   test_x8_repeated_target_vectors();

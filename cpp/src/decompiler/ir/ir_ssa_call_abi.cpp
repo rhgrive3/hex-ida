@@ -2669,15 +2669,6 @@ HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaC
       // #10016 test_x8_local_result_binding. With a 1536-byte local
       // frame Clang's zero-init memset overwrites X1/X2 before BL. Keep
       // the trailing parameters live even when DCE pruned their only use.
-      if (bind_entry_gp && s.capture_call_outputs && s.sret_value_id < fn.num_insts) {
-        auto& address = fn.insts[s.sret_value_id];
-        if (address.op == OP_PARAM && address.reg_class == REG_CLASS_GP && address.imm < 8u &&
-            address.dead) {
-          address.dead = 0u;
-          ++fn.live_inst_count;
-        }
-        if (!address.dead && address.use_count < 0xffffu) ++address.use_count;
-      }
       const auto prefix = fn.insts[s.call_inst_id].call_arg_cnt;
       if (!bind_entry_gp || !s.forward_entry_gp_tail || (!s.capture_call_outputs && s.indirect_result_offset >= 0) ||
           (s.unprototyped_stack_args_unknown && !s.outgoing_frame_bytes) || prefix >= 8u) continue;
