@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 147,
+    "unresolved": 146,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -42,6 +42,7 @@
     "contract_reconciled_round56": 1,
     "contract_reconciled_round50": 2,
     "contract_reconciled_round51": 2,
+    "contract_reconciled_round89": 1,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
     "bounded_execution_retained_round34": 23,
@@ -1341,8 +1342,28 @@
       "path": "cpp/src/decompiler/passes/arm64_ir_pipeline.cpp",
       "blob": "91e079c707112667671fa521065bf31a12aeb8ad",
       "priorStatus": "review",
-      "unresolvedEdits": 1,
-      "status": "unresolved"
+      "unresolvedEdits": 0,
+      "status": "contract_reconciled_round89",
+      "note": "The historical B4 diagnostic is retained: a positive partial or guessed count contributes its advisory bit and result publication forwards the mask. The current display may deliberately clear a stale warning after the finalized explanation resolves it; unrelated advisory bits stay intact. No decompiler invocation was used to verify this.",
+      "round89Evidence": {
+        "parentHead": "23ad24a48fd1eea293d6edb0817ab4459191774d",
+        "historicalBaseCommit": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "historicalSourceCommit": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "baseBlob": "d4eee9739eb1d322f75a9a14e2a6312d14cbcfd7",
+        "sourceBlob": "3a50a75de8abc8ff1a211a9bfa2e4f627fe55184",
+        "testedPipelineBlob": "91e079c707112667671fa521065bf31a12aeb8ad",
+        "exactCurrentProducer": "4cefa4cdd25256f2f87f07f559bfd8751cba68fa",
+        "registeredReplay": "tests/platform/stage-c-limitations-openjev-memory.test.mjs",
+        "registeredReplayBlob": "ae67af76e62d05a5591318335b9dfaf302101cf8",
+        "verification": {
+          "pureSummaryCountCases": 128,
+          "syntheticUiPublicationCases": 320,
+          "registeredCases": 12,
+          "rootRelatedTestsPassed": 2,
+          "ordinaryUiWiringMutantsKilled": 5
+        },
+        "scope": "Static publication path and inert provided metadata only; no real analysis, raw instruction inputs, actual target behavior, or claim of native engine parity."
+      }
     },
     {
       "batch": 7,
@@ -12917,5 +12938,14 @@
     "unresolvedBefore": 165,
     "unresolvedAfter": 164,
     "method": "Exact two historical caption hunks, static initialization review, and independent ordinary source-only output comparison of the vetted versions."
+  },
+  "round89": {
+    "parentHead": "23ad24a48fd1eea293d6edb0817ab4459191774d",
+    "closedRowIndexes": [
+      89
+    ],
+    "unresolvedBefore": 164,
+    "unresolvedAfter": 163,
+    "method": "Exact B4 diagnostic data forwarding hunk, bounded count-mask projection and localized result UI with inert metadata."
   }
 }
