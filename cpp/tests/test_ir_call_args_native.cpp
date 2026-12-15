@@ -773,6 +773,15 @@ static void test_display_post_call_gp() {
                                    IrV2OutputIntent::Recompile);
     CHECK(!r.validate.ok && r.validate.unhandled_op_count > 0u);
   }
+  // Corpus 1439: a select between two post-call address expressions.
+  uint32_t computed[] = {enc_bl(16), 0xd503201fu, 0x7100001fu, 0x8b0a0129u,
+                         0x9a890108u, 0xd61f0100u}; // cmp w0,0; add x9,x9,x10; csel x8,x8,x9,eq; br x8
+  const auto d = decompile_words(computed, 6u, "computed_branch");
+  CHECK(d.validate.unresolved_post_call_gp && std::strstr(d.text, " ? "));
+  CHECK(std::strstr(d.text, ", 8)") && std::strstr(d.text, ", 9)") && std::strstr(d.text, ", 10)"));
+  decompile_words(computed, 6u, "computed_branch", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  computed[1] = 0xf9000268u; // str x8,[x19]: same input escapes through a store
+  decompile_words(computed, 6u, "shared_branch", HEX_ERR_UNSUPPORTED);
 }
 
 // 13. A register hole can be AAPCS64 128-bit alignment. Retain the

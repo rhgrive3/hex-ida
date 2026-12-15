@@ -628,6 +628,7 @@ struct LoweringCtx {
   mutable bool unknown_gp_arg = false;
   mutable uint8_t unknown_fp_arg_bits = 0u;
   mutable bool mixed_fp_arg_holes = false;
+  const uint32_t* target_only = nullptr;
   mutable bool post_call_gp_used = false;
   mutable bool frame_entry_used[2]{}; // Display-only x29 (FP) and x30 (LR) snapshots.
   bool objc_c_syntax = false;
@@ -2385,23 +2386,6 @@ struct LoweringCtx {
     }
 
     if ((ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) && ins.src0 != kNoVal && ins.src0 < inst_count) {
-      // #10016: BL; BR X8 may use a private calling convention. Show the
-      // indirect transfer with its producer and register, never the preceding
-      // X8 or the regular X0 result. A PHI or loop-carried input has no such
-      // local producer. See test_display_post_call_gp and
-      // test_post_callargs_dce_dead_vs_live_x8_loop.
-      const auto& target = insts[ins.src0];
-      if (display_abi_gaps && target.op == OP_CALL_CLOBBER && target.subop == CLOBBER_FULL &&
-          target.block == ins.block && target.reg_class == REG_CLASS_GP &&
-          target.width == 64u && target.imm >= 4u && target.imm <= 17u &&
-          target.src0 < inst_count && (insts[target.src0].op == OP_CALL || insts[target.src0].op == OP_ICALL)) {
-        CExpr* args[] = {
-            builder->make_const_int(insts[target.src0].pc, CType::u(64u), false, true, ins.pc, ins.block),
-            builder->make_const_int(target.imm, CType::u(32u), false, false, ins.pc, ins.block)};
-        post_call_gp_used = true;
-        return make_typed_call(builder->make_call(hex::StringView("__hex_unknown_post_call_x"),
-                                                  args, 2u, CType::u(64u), ins.pc, ins.block));
-      }
       return make_typed_call(build_val_expr(ins.src0, depth + 1u));
     }
 
@@ -4295,6 +4279,19 @@ struct LoweringCtx {
           }
           return build_val_expr(cur, depth + 1u);
         }
+        // #10016: keep the call PC and register visible at the use,
+        // without substituting X0 or the pre-call value. See test_display_post_call_gp.
+        if (target_only && target_only[idx] && ins.subop == CLOBBER_FULL &&
+            ins.reg_class == REG_CLASS_GP && ins.width == 64u && ins.imm >= 4u && ins.imm <= 17u &&
+            ins.src0 < inst_count && insts[ins.src0].block == blk &&
+            (insts[ins.src0].op == OP_CALL || insts[ins.src0].op == OP_ICALL)) {
+          CExpr* args[] = {
+              builder->make_const_int(insts[ins.src0].pc, CType::u(64u), false, true, pc, blk),
+              builder->make_const_int(ins.imm, CType::u(32u), false, false, pc, blk)};
+          post_call_gp_used = true;
+          return builder->make_call(hex::StringView("__hex_unknown_post_call_x"),
+                                    args, 2u, CType::u(64u), pc, blk);
+        }
         // Reuse the one evaluated call result, but only for a proven x1
         // return piece. A caller-saved x1 read alone does not prove an ABI.
         const auto* site = direct_wide_return(ins.src0);
@@ -4928,6 +4925,35 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       bump_use(t.val);
     }
     if (input.display_returns) input.display_returns[b].for_each(bump_use);
+  }
+
+  // Reuse the drained PHI queue. Follow single-use address computations
+  // backwards from indirect transfers, never a condition, PHI or other use.
+  // A shared scratch value could also supply a store or return; annotating
+  // a branch must not implicitly authorize those consumers.
+  uint32_t* target_only = nullptr;
+  if (config.display_abi_gaps) {
+    target_only = phi_work;
+    for (uint32_t i = 0u; i < phi_wt; ++i) target_only[i] = 0u;
+    for (uint32_t i = inst_count; i-- > 0u;) {
+      const auto& u = input.insts[i];
+      if (u.dead) continue;
+      auto mark_operand = [&](uint32_t id) {
+        if (id < i && use_counts[id] == 1u && input.insts[id].block == u.block)
+          target_only[id] = 1u;
+      };
+      if (u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u)) {
+        mark_operand(u.src0);
+      } else if (target_only[i] && u.reg_class == REG_CLASS_GP && u.width == 64u) {
+        if (u.op == OP_SELECT) {
+          mark_operand(u.src1);
+          mark_operand(u.src2);
+        } else if (u.op == OP_ADD || u.op == OP_SUB) {
+          mark_operand(u.src0);
+          mark_operand(u.src1);
+        }
+      }
+    }
   }
 
   // Integer NZCV producers can be evaluated once at their SSA definition.
@@ -7152,6 +7178,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.guessed_call_count = &res.guessed_call_count;
   res.ambiguous_return = config.printer.ambiguous_return;
   lctx.display_abi_gaps = config.display_abi_gaps;
+  lctx.target_only = target_only;
   lctx.annotated_arg_count = &res.annotated_arg_count;
   lctx.unhandled_op_count = &res.unhandled_op_count;
   lctx.undeclared_ref_count = &res.undeclared_ref_count;
