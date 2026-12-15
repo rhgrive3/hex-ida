@@ -396,7 +396,6 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
        site.custom_name == hex::StringView("hex_hva_t", 9u) ||
        site.custom_name == hex::StringView("hex_pair128_t", 13u))) return;
   const bool is_void_site = direct_ret && site.ptr_depth == 0u && site.kind == CTYPE_VOID;
-  const bool constrains = !direct_ret || !is_void_site || call_sig != nullptr || no_unproto_decl;
   uint32_t i = 0u;
   while (i < set.count && set.names[i] != name) ++i;
   if (i == set.count) {
@@ -407,18 +406,6 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     set.state[i] = CallExternState::Empty;
     set.has_unproto_void[i] = false;
     ++set.count;
-  }
-  if (!constrains) {
-    // Unprototyped void direct site: conflicts if an existing signature requires
-    // a prototype, otherwise degrades an optional prototype to unprototyped.
-    set.has_unproto_void[i] = true;
-    if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i] != nullptr) {
-      if (sig_requires_proto(set.sigs[i])) {
-        set.state[i] = CallExternState::Conflict;
-      }
-      set.sigs[i] = nullptr;
-    }
-    return;
   }
   if (!direct_ret) {
     if (set.state[i] == CallExternState::Empty) {
@@ -434,14 +421,6 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     set.sigs[i] = nullptr;
     return;
   }
-  if (call_sig != nullptr && set.has_unproto_void[i]) {
-    if (sig_requires_proto(call_sig)) {
-      set.state[i] = CallExternState::Conflict;
-      set.sigs[i] = nullptr;
-      return;
-    }
-    call_sig = nullptr;
-  }
   if (call_sig && call_sig->x8_vector_inout) {
     const uint32_t extra = call_sig->indirect_result_x8 ? 3u : 2u;
     if (call_sig->param_count < extra || call_sig->param_count > 8u + extra) {
@@ -450,17 +429,40 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
     }
     if (stack_bridge) set.stack_bridge = true;
     else set.x8_bridges |= 1u << (call_sig->param_count - extra);
-    // #10016, test_x8_repeated_target_vectors. Only the address of this
-    // symbol is used by a bridge. Keep the widest declaration, but let
-    // each wrapper carry its own proven GP operands.
-    if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i] && set.sigs[i]->x8_vector_inout) {
-      if (call_sig->indirect_result_x8 != set.sigs[i]->indirect_result_x8) {
+    // PR #10016, test_stack_bridge_and_direct_call (corpus 1383).
+    // For an ordinary BL the two HVA parameters describe the helper,
+    // not the target. A second sub_101997044(x0) uses the same address.
+    // Merge only the observed return type, keeping an actual X8 binding
+    // and its required prototype distinct from an ordinary call.
+    if (!call_sig->indirect_result_x8) call_sig = nullptr;
+  }
+  if (is_void_site && !call_sig) {
+    // Unprototyped void direct site: conflicts if an existing signature requires
+    // a prototype, otherwise degrades an optional prototype to unprototyped.
+    set.has_unproto_void[i] = true;
+    if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i] != nullptr) {
+      if (sig_requires_proto(set.sigs[i])) {
         set.state[i] = CallExternState::Conflict;
-        return;
       }
-      if (call_sig->param_count > set.sigs[i]->param_count) set.sigs[i] = call_sig;
+      set.sigs[i] = nullptr;
+    }
+    return;
+  }
+  if (call_sig != nullptr && set.has_unproto_void[i]) {
+    if (sig_requires_proto(call_sig)) {
+      set.state[i] = CallExternState::Conflict;
+      set.sigs[i] = nullptr;
       return;
     }
+    call_sig = nullptr;
+  }
+  // #10016, test_x8_repeated_target_vectors. Only the address of this
+  // symbol is used by the X8 bridges. Keep the widest declaration, but
+  // let each wrapper carry its own proven GP operands.
+  if (call_sig && call_sig->x8_vector_inout && set.state[i] == CallExternState::DirectAgreed &&
+      set.sigs[i] && set.sigs[i]->x8_vector_inout) {
+    if (call_sig->param_count > set.sigs[i]->param_count) set.sigs[i] = call_sig;
+    return;
   }
   switch (set.state[i]) {
     case CallExternState::Conflict:
