@@ -1,7 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-// Supply only an invented list of already-rendered captions. No analyzer is loaded.
+// Use invented display captions. The final test also checks the bundled formatter.
 const url = new URL('../../../js/decompiler/clean-view-wasm-bridge.js?labels-only', import.meta.url);
 const hooks = registerHooks({resolve(spec, ctx, next) {
   if(ctx.parentURL !== url.href) return next(spec,ctx);
@@ -117,4 +118,39 @@ test('#9993: an indexed display group needs no fabricated labels to retain its o
   const nested=[{text:apple,_origIdx:5,_origIdxs:[4,5]},{text:apple,_origIdx:7,_origIdxs:[5,-1,null,6]}];
   assert.deepEqual(show(nested,[[0,apple+twice]])[0],{...nested[0],text:apple+twice,_origIdxs:[4,5,6,7]});
   assert.deepEqual(show([{text:apple},{text:apple}],[[0,apple+twice]])[0],{text:apple+twice});
+});
+
+test('#9993 B239: grouped source labels retain their original positions, not local array offsets', () => {
+  const lines = [
+    { ...item(11, apple, 1), _origIdx: 4, _origIdxs: [3, 4] },
+    { ...item(12, ' ' + apple, 3), _origIdx: 7, _origIdxs: [4, 6] },
+    { ...item(13, 'Title'), _origIdx: 11 },
+    { ...item(14, apple, 1), _origIdx: 12 },
+  ];
+  const [shown] = show(lines, [[0, apple + twice], [2], [3]]);
+  assert.deepEqual(shown._origIdxs, [3, 4, 6, 7]);
+  assert.deepEqual(shown.source.rows, [11, 12]);
+  assert.deepEqual(shown.source.addresses, ['r11', 'r12']);
+});
+
+test('#9993 B237/B239: bundled formatter preserves large UTF-8 captions and joins across indentation', () => {
+  const bytes = readFileSync(new URL('../../../wasm/hex_engine.wasm', import.meta.url));
+  const fixture = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+  fixture.hex_engine_init();
+  const flags = api.HEX_CV_FLAG_USES_LINE_OBJECTS | api.HEX_CV_FLAG_COLLAPSE_DUP_ASM;
+  // Both results exceed the old 384 KiB ceiling. With 360k characters, a
+  // blind 3x output reservation plus the input would exceed 8 MiB of scratch.
+  for (const n of [140000, 360000]) {
+    const title = '__asm("semantic-v2 ' + '葉'.repeat(n) + '");';
+    const lines = [item(11, title, 1), item(12, title, 4), item(13, 'Title'), item(14, title, 1)];
+    const result = api.runCleanViewWasm(lines, flags, null, { fixture });
+    assert.ok(result);
+    assert.equal(result.stats.duplicateAsmCollapsed, 1);
+    assert.equal(result.lines.length, 3);
+    assert.equal(result.lines[0].text, title + twice);
+    assert.deepEqual(result.lines[0].source.rows, [11, 12]);
+    assert.deepEqual(result.lines[0]._origIdxs, [0, 1]);
+    assert.equal(result.lines[1], lines[2]);
+    assert.equal(result.lines[2], lines[3]);
+  }
 });

@@ -17,13 +17,14 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 191,
+    "unresolved": 187,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
     "bounded_execution_repaired_round57": 1,
+    "contract_reconciled_round66": 7,
     "contract_reconciled_round60": 1,
     "bounded_execution_repaired_round59": 2,
     "contract_reconciled_round57": 2,
@@ -69,7 +70,7 @@
     "bounded_execution_retained_round8": 2,
     "contract_reconciled_round64": 4,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 29,
+    "reviewed_unresolved_round2": 26,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -577,10 +578,20 @@
     {
       "batch": 9,
       "path": "cpp/src/decompiler/ida_frame_match.cpp",
-      "blob": "67c51a0bfdfa96074fc63d9281f1f470796a920f",
+      "blob": "f59b6c9af880717345397236eb0b7ac24c777695",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round66",
+      "note": "Historical prefix mutation, address-of and shift assignment retained. Fixed grouped multiplication with a numeric token being mistaken for a cast; ambiguous bare identifiers remain conservative. Actual C++ helper: 18 checks.",
+      "round66Evidence": {
+        "head": "f462c640bb942f98b670ea61b5cee37293992909",
+        "baseBlob": "e7fae5742d1ed946aeaf8bd0963406084295bed7",
+        "sourceBlob": "9b3dfe87a262efafedb250576fef7ddec21342ec",
+        "previousPrBlob": "67c51a0bfdfa96074fc63d9281f1f470796a920f",
+        "testedBlob": "f59b6c9af880717345397236eb0b7ac24c777695",
+        "replay": "docs/audit/repro-pr-9993-a35.cpp",
+        "replayBlob": "f0fdddbe7d55b47af35ab0c538a52a3b3cbe74b9"
+      }
     },
     {
       "batch": 7,
@@ -4665,12 +4676,12 @@
     {
       "batch": 7,
       "path": "js/decompiler/clean-view-wasm-bridge.js",
-      "blob": "b948b70533d30466eea5825b9fa776ae60a2f888",
+      "blob": "f95542ce536e76721626834fd2f0ec0c7b014825",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round66",
       "round2Index": 19,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Bundled formatter on synthetic UTF-8 captions: prior 384 KiB output limit fails both 420032 and 1080032 byte results. Audit 7 permits the first, but its 3x reservation and input exceed 8 MiB on the second. PR bounds output by available scratch and returns both complete, preserving source rows 11/12 and not joining the later title. Not a generic 16 MiB guarantee.",
       "round2Evidence": {
         "sourceSha": "b948b70533d30466eea5825b9fa776ae60a2f888",
         "edits": [
@@ -4685,7 +4696,16 @@
       },
       "round3Id": "r19",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round66Evidence": {
+        "head": "f462c640bb942f98b670ea61b5cee37293992909",
+        "baseBlob": "114cabe7fc9289f1cd500e92ddbf5cf986be6ae9",
+        "sourceBlob": "a753803e1fdbeed81f03b9d2233d4f824063cc53",
+        "previousPrBlob": "09fa701c685ee97c967601a3447a914cf4b9b282",
+        "testedBlob": "f95542ce536e76721626834fd2f0ec0c7b014825",
+        "replay": "tests/phase8/provenance/issue-9993-collapsed-display-labels.test.mjs",
+        "replayBlob": "c1a38a6daf71b988b4771de427622a4337269572"
+      }
     },
     {
       "batch": 8,
@@ -4708,10 +4728,20 @@
     {
       "batch": 9,
       "path": "js/decompiler/clean-view-wasm-bridge.js",
-      "blob": "b948b70533d30466eea5825b9fa776ae60a2f888",
+      "blob": "f95542ce536e76721626834fd2f0ec0c7b014825",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round66",
+      "note": "The C++ formatter and JS reference group equal trimmed titles across indent levels. Audit 9 matched only 216/432 label cases due to indent filtering. Use the actual next output boundary and title matching to keep 432/432 texts and label sets; preserve explicit nested origin positions even when addresses or row labels exist (54/216 to 216/216 matches to JS). Retain local indices only as a fallback for labelled lines without explicit positions.",
+      "round66Evidence": {
+        "head": "f462c640bb942f98b670ea61b5cee37293992909",
+        "baseBlob": "93d6d8b91d9de33298b0a4d9b3eaba14fa6b1d92",
+        "sourceBlob": "90958837397a51b4a70b53a9e7f2435908731674",
+        "previousPrBlob": "09fa701c685ee97c967601a3447a914cf4b9b282",
+        "testedBlob": "f95542ce536e76721626834fd2f0ec0c7b014825",
+        "replay": "tests/phase8/provenance/issue-9993-collapsed-display-labels.test.mjs",
+        "replayBlob": "c1a38a6daf71b988b4771de427622a4337269572"
+      }
     },
     {
       "batch": 8,
@@ -7527,9 +7557,9 @@
       "blob": "8a70b15522580bfc633533de27fca806013c9fe9",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round66",
       "round2Index": 72,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Mode-aware current fingerprint checks retained. Fast mode can additionally consume a current full fingerprint: ordinary candidate results agree with the fast projection.",
       "round2Evidence": {
         "sourceSha": "8a70b15522580bfc633533de27fca806013c9fe9",
         "edits": [
@@ -7544,7 +7574,16 @@
       },
       "round3Id": "r72",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round66Evidence": {
+        "head": "f462c640bb942f98b670ea61b5cee37293992909",
+        "baseBlob": "5ac2d2c4db2acdf5c556fe3821aaf5e6e22033ce",
+        "sourceBlob": "2b809d86e63bb65c58a17c39d23c11600b1fb53f",
+        "previousPrBlob": "8a70b15522580bfc633533de27fca806013c9fe9",
+        "testedBlob": "8a70b15522580bfc633533de27fca806013c9fe9",
+        "replay": "tests/stage2/s2-02-recognition-collision-acceptance.test.mjs",
+        "replayBlob": "538cfabced6a0eca21462688cec92009aa66e8d6"
+      }
     },
     {
       "batch": 8,
@@ -7552,9 +7591,9 @@
       "blob": "d87b7cf62795134ef96d2d38d4414d0f47706cbf",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round66",
       "round2Index": 73,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Canonical identity and mode-aware calls retained at the changed matcher sites. Exact hexadecimal, decimal and bigint agree in actual metrics; rounded numbers and different addresses do not. Original base failed the mixed-representation metrics check.",
       "round2Evidence": {
         "sourceSha": "d87b7cf62795134ef96d2d38d4414d0f47706cbf",
         "edits": [
@@ -7569,7 +7608,16 @@
       },
       "round3Id": "r73",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round66Evidence": {
+        "head": "f462c640bb942f98b670ea61b5cee37293992909",
+        "baseBlob": "a2594f6fac75f9ee67d1c5c6ef2b7f3dfe05f300",
+        "sourceBlob": "de241e60b64000b3b17ef44f0a03c59acf0b39b0",
+        "previousPrBlob": "d87b7cf62795134ef96d2d38d4414d0f47706cbf",
+        "testedBlob": "d87b7cf62795134ef96d2d38d4414d0f47706cbf",
+        "replay": "tests/stage2/s2-02-recognition-collision-acceptance.test.mjs",
+        "replayBlob": "538cfabced6a0eca21462688cec92009aa66e8d6"
+      }
     },
     {
       "batch": 4,
@@ -9456,24 +9504,44 @@
     {
       "batch": 7,
       "path": "js/ui/manual-recovery-popover.js",
-      "blob": "cc2230a207e812fbe4f245e7f9ab825a26f9fa14",
+      "blob": "48222b6f457d065097289d2b4fe1af0e1d136b41",
       "priorStatus": "review",
       "unresolvedEdits": 11,
-      "status": "unresolved",
+      "status": "contract_reconciled_round66",
       "round3Id": "n51",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Physical register aliases compared inside and across valid pairs. Integer input accepts valid zero VA; real form now calls the existing add/update operation.",
+      "round66Evidence": {
+        "head": "f462c640bb942f98b670ea61b5cee37293992909",
+        "baseBlob": "8c1f972fdc38be70d2b39112bd78c06037adb034",
+        "sourceBlob": "a39145232aa35d69b3d70a0cb56715bc5f9242d2",
+        "previousPrBlob": "cc2230a207e812fbe4f245e7f9ab825a26f9fa14",
+        "testedBlob": "48222b6f457d065097289d2b4fe1af0e1d136b41",
+        "replay": "tests/v6-track10-ui-gate-e.test.mjs",
+        "replayBlob": "6ebec55ce21e46959043e5c1bd79720acd817209"
+      }
     },
     {
       "batch": 8,
       "path": "js/ui/manual-recovery-popover.js",
-      "blob": "cc2230a207e812fbe4f245e7f9ab825a26f9fa14",
+      "blob": "48222b6f457d065097289d2b4fe1af0e1d136b41",
       "priorStatus": "review",
       "unresolvedEdits": 14,
-      "status": "unresolved",
+      "status": "contract_reconciled_round66",
       "round3Id": "n54",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "All five recovery collections revalidate on import. No-op removal/detach preserve history, and modifying nested copies cannot mutate snapshots.",
+      "round66Evidence": {
+        "head": "f462c640bb942f98b670ea61b5cee37293992909",
+        "baseBlob": "8c1f972fdc38be70d2b39112bd78c06037adb034",
+        "sourceBlob": "b303e66f652f1c480c7803633cfa79a72850f78e",
+        "previousPrBlob": "cc2230a207e812fbe4f245e7f9ab825a26f9fa14",
+        "testedBlob": "48222b6f457d065097289d2b4fe1af0e1d136b41",
+        "replay": "tests/v6-track10-ui-gate-e.test.mjs",
+        "replayBlob": "6ebec55ce21e46959043e5c1bd79720acd817209"
+      }
     },
     {
       "batch": 5,
@@ -11845,5 +11913,14 @@
     "remaining": 220,
     "provisional": 0,
     "execution": "Omnibox and WASM broker Node checks 17/17, JS audits 39 assertions and 2601 cases, native page broker and structurer passed. Six bounded dispositions; none for the different A78 contract; formal CI not claimed."
+  },
+  "round66": {
+    "head": "f462c640bb942f98b670ea61b5cee37293992909",
+    "previousLedger": "101740599e9a60d834dfc1ac930119bad48b0ee2",
+    "resolvedUnresolved": 7,
+    "resolvedProvisional": 0,
+    "remaining": 213,
+    "provisional": 0,
+    "execution": "Integrated Node UI/recognition/bundled WASM formatter: 42/42. Caption replay on actual production C++ helper 18/18. No formal CI claim."
   }
 }

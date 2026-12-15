@@ -831,6 +831,127 @@ test('Manual Recovery Popover: 64-bit BigInt VAs, validators, undo/redo, XSS saf
   assert.equal(ctrl.getState().activeTab, 'stack', 'Manual recovery listeners must not fire after destroy()');
 });
 
+test('#9993 recovery form submits to the live controller and validates before recording history', () => {
+  const ctrl = createManualRecoveryPopoverController();
+  const view = renderManualRecoveryPopover(ctrl, { document: createStrictMockDocument(), targetVa: 0n });
+  try {
+    ctrl.open('segment');
+    const byRole = (role) => view.element.findAll((n) => n.getAttribute('data-role') === role)[0];
+    const form = byRole('segment-form');
+    const [start, len, kind] = form.children;
+    let submits = 0;
+    const submit = () => form.dispatchEvent('submit', { preventDefault() { submits++; } });
+    const defaultVa = start.value;
+    start.value = ' 0x1000 ';
+    len.value = '4';
+    kind.value = String(MANUAL_SEG_KINDS.CODE);
+    submit();
+    assert.equal(ctrl.exportState().manualSegments[0].startVa, '0x1000');
+    assert.match(byRole('entry-list').collectText(), /0x1000 .*4B/);
+    len.value = '8';
+    submit();
+    assert.deepEqual(ctrl.exportState().manualSegments.map((x) => x.byteLen), [8]);
+    assert.equal(ctrl.undo().ok, true);
+    for (const bad of ['', '4e0', '4.0', '6']) {
+      len.value = bad;
+      submit();
+      assert.match(byRole('error-banner').textContent, /byteLen/);
+      assert.equal(ctrl.getState().canRedo, true);
+    }
+    assert.equal(ctrl.redo().ok, true);
+    assert.match(byRole('entry-list').collectText(), /0x1000 .*8B/);
+    assert.equal(submits, 6);
+    assert.equal(defaultVa, '0');
+  } finally {
+    view.destroy();
+  }
+});
+
+test('#9993 recovery integer fields reject coercion and retain decimal, signed hex, bigint and size aliases', () => {
+  const seg = { startVa: 0n, size: '0x10', kind: '1' };
+  const slot = { spOffset: '-0x20', byteSize: 8n, type: 'long' };
+  const ptr = { varKey: 'p', parentType: 'Node', shiftOffset: '-24' };
+  const abi = { funcVa: 0, spPurgeBytes: '0x10' };
+  const updates = [
+    [validateManualSegment, seg, 'byteLen'], [validateManualSegment, seg, 'kind'],
+    [validateStackSlotOverride, slot, 'spOffset'], [validateStackSlotOverride, slot, 'byteSize'],
+    [validateStackSlotOverride, slot, 'arrayLen'], [validateShiftedPtr, ptr, 'shiftOffset'],
+    [validateCustomAbi, abi, 'spPurgeBytes'],
+  ];
+  for (const [validate, valid, key] of updates) {
+    for (const bad of [null, false, true, '', '  ', '16e0', '1.0', [16], 1.5, Infinity, NaN, 2n ** 1024n]) {
+      assert.equal(validate({ ...valid, [key]: bad }).valid, false, key);
+    }
+  }
+  assert.equal(validateManualSegment(seg).normalized.byteLen, 16);
+  assert.equal(validateStackSlotOverride(slot).normalized.spOffset, -32);
+  assert.equal(validateShiftedPtr(ptr).normalized.shiftOffset, -24);
+  assert.equal(validateCustomAbi(abi).normalized.spPurgeBytes, 16);
+  assert.equal(validateManualSegment({ ...seg, startVa: [0] }).valid, false);
+});
+
+test('#9993 recovery compares physical aliases within and across argument pairs, not with the return', () => {
+  const abi = (args) => validateCustomAbi({ funcVa: 0, retLoc: 'x0', args });
+  for (const [a, b] of [['X0', 'w0'], ['q1', 'v1'], ['b3', 's3'], ['rax', 'EAX']]) {
+    assert.equal(abi([a + ':' + b]).valid, false);
+    assert.equal(abi([a, { loc: b }]).valid, false);
+  }
+  assert.equal(abi(['x1:x2', 'W2']).valid, false);
+  assert.equal(abi(['x1:x2:x3']).valid, false);
+  assert.equal(abi(['x0', 'v0', 'x2:x1', '16[sp]']).valid, true);
+  assert.equal(validateCustomAbi({ funcVa: 0, signature: 'void __usercall f(int a@<x0>, int b@<w0>)' }).valid, false);
+});
+
+test('#9993 recovery no-op removal/detach preserves history, observers, and redo', () => {
+  const changes = [];
+  const ctrl = createManualRecoveryPopoverController({ onChange: (_, m) => changes.push(m.source) });
+  let emitted = 0;
+  ctrl.subscribe(() => emitted++);
+  assert.equal(ctrl.addOrUpdateManualSegment({ startVa: 0, byteLen: 4, kind: 1 }).ok, true);
+  assert.equal(ctrl.addOrUpdateFuncChunk({ funcVa: 4, startVa: 8, endVa: 12 }).ok, true);
+  assert.equal(ctrl.setCustomAbi({ funcVa: 4, args: ['x0'] }).ok, true);
+  const remove = [() => ctrl.removeManualSegment('0x0'), () => ctrl.detachFuncChunk('4', '0x08'), () => ctrl.removeCustomAbi(4n)];
+  for (const operation of remove) assert.deepEqual(operation(), { ok: true, changed: true });
+  assert.equal(ctrl.addOrUpdateManualSegment({ startVa: 32, byteLen: 4, kind: 1 }).ok, true);
+  assert.equal(ctrl.undo().ok, true);
+  const before = ctrl.getState();
+  for (const operation of [...remove, () => ctrl.detachFuncChunk(4, 32)]) {
+    assert.deepEqual(operation(), { ok: true, changed: false });
+  }
+  assert.deepEqual(ctrl.getState(), before);
+  assert.equal(emitted, 8);
+  assert.equal(changes.length, 8);
+  assert.equal(ctrl.redo().ok, true);
+  assert.equal(ctrl.exportState().manualSegments[0].startVa, '0x20');
+});
+
+test('#9993 recovery revalidates all five collections, round-trips zero shifts and isolates nested snapshots', () => {
+  const ctrl = createManualRecoveryPopoverController();
+  const seg = { startVa: '0x10', byteLen: 4, kind: 1 };
+  const chunk = { funcVa: 4, startVa: 8, endVa: 12 };
+  const slot = { type: 'char', spOffset: -4, byteSize: 1 };
+  const ptr = { parentType: 'Item', varKey: 'ctx', shiftOffset: 0, allowZeroShift: true };
+  const abi = { funcVa: 0, args: [{ loc: 'x0' }] };
+  const junk = [null, 4, [], {}];
+  const snap = ctrl.loadState({
+    manualSegments: [...junk, seg, { ...seg, kind: '' }],
+    funcChunks: [...junk, chunk, { ...chunk, endVa: 4 }],
+    stackSlotOverrides: [...junk, slot, { ...slot, arrayLen: false }],
+    shiftedPtrs: [...junk, ptr, { ...ptr, shiftOffset: null }],
+    customAbis: [...junk, abi, { ...abi, args: {} }, { ...abi, args: [null] }, { ...abi, args: [{ loc: ['x0'] }] }],
+  });
+  const normalized = ctrl.exportState();
+  for (const rows of Object.values(normalized)) assert.equal(rows.length, 1);
+  assert.equal(snap.canUndo || snap.canRedo, false);
+  abi.args[0].loc = 'x2';
+  assert.equal(snap.customAbis[0].args[0].loc, 'x0');
+  assert.throws(() => { snap.customAbis[0].args[0].loc = 'x3'; }, TypeError);
+  assert.throws(() => snap.customAbis[0].args.pop(), TypeError);
+  assert.deepEqual(ctrl.exportState(), normalized);
+  ctrl.loadState(JSON.parse(JSON.stringify(normalized)));
+  assert.deepEqual(ctrl.exportState(), normalized);
+});
+
 /* ── 7. Gate E 10-Axis Scorecard (Fail-Closed UNMEASURED vs PASS) */
 
 test('Gate E Scorecard: default local probe reports UNMEASURED (exit 1), NaN/missing UI FAIL, and full --input PASS (exit 0)', () => {

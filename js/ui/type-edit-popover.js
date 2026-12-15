@@ -75,7 +75,7 @@ function checkBalancedDelimiters(str) {
   return stack.length === 0;
 }
 
-function canonicalPhysicalReg(reg) {
+export function canonicalPhysicalReg(reg) {
   const r = String(reg ?? '').trim().toLowerCase();
   let m;
   if ((m = /^[xw](\d{1,2})$/.exec(r))) return `arm64:gp:${m[1]}`;

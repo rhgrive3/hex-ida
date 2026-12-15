@@ -244,12 +244,10 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
               if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
               addRow(it.row);
             }
-            if (matchedIdxs.length > 1 && (addrList.length > 0 || rowList.length > 0)) {
-              const prevSrc = (outObj.source && typeof outObj.source === 'object') ? outObj.source : {};
-              outObj = { ...outObj, _origIdxs: matchedIdxs, source: { ...prevSrc, addresses: addrList, rows: rowList } };
-            } else if (matchedIdxs.length > 1) {
-              // Indexed display lines can lack both kinds of origin label.
-              // Keep their explicit positions without inventing source labels.
+            if (matchedIdxs.length > 1) {
+              // #9993: prior display passes may already have grouped the
+              // origins. Local positions are only a fallback for labelled
+              // lines without explicit positions, not a replacement for them.
               const positions = new Set();
               const addPosition = (p) => {
                 if (Number.isInteger(p) && p >= 0) positions.add(p);
@@ -259,7 +257,16 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
                 if (Array.isArray(line._origIdxs)) line._origIdxs.forEach(addPosition);
                 addPosition(line._origIdx);
               }
-              if (positions.size) outObj = { ...outObj, _origIdxs: [...positions] };
+              if (addrList.length || rowList.length) {
+                const prevSrc = (outObj.source && typeof outObj.source === 'object') ? outObj.source : {};
+                outObj = {
+                  ...outObj,
+                  _origIdxs: positions.size ? [...positions] : matchedIdxs,
+                  source: { ...prevSrc, addresses: addrList, rows: rowList },
+                };
+              } else if (positions.size) {
+                outObj = { ...outObj, _origIdxs: [...positions] };
+              }
             }
           }
         }

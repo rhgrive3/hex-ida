@@ -333,7 +333,10 @@ bool has_mut_re(Str code, Str var) {
                 bool looks_cast = !inner.empty();
                 for (uint32_t k = 0u; k < inner.n && looks_cast; ++k) {
                   char ic = inner.p[k];
-                  if (!(is_ident_char(ic) || is_ws(ic) || ic == '*' || ic == ':')) {
+                  // A number token, even after '*' as in (rows * 4), cannot
+                  // name a type. Digits within names such as int32_t are fine.
+                  if ((is_digit(ic) && (k == 0u || !is_ident_char(inner.p[k - 1u]))) ||
+                      !(is_ident_char(ic) || is_ws(ic) || ic == '*' || ic == ':')) {
                     looks_cast = false;
                   }
                 }
