@@ -714,10 +714,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // bank. Suppress only cross-call inference, not local/prototype evidence.
   // See test_selector_dispatch_does_not_share_return_bank.
   if (in.callee_name || in.user_ctx || in.til_syms) {
-    ssa_opts.is_dynamic_dispatch_target = [](void* user, uint64_t target) -> bool {
+    ssa_opts.can_share_direct_return_bank = [](void* user, uint64_t target) -> bool {
       const auto& inp = *static_cast<const IrV2Inputs*>(user);
       if (target == 0ULL) return false;
-      const auto is_objc_dispatch = [](const char* name, uint32_t len) -> bool {
+      bool resolved = false;
+      const auto is_objc_dispatch = [&](const char* name, uint32_t len) -> bool {
         if (!name) return false;
         if (len == 0u) len = cstr_len_bounded(name, kIrCallSymbolCap);
         // #10016: the import name carries the real dispatcher after the
@@ -731,6 +732,18 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
           name += n;
           len -= n;
         }
+        // #10016: names like sub_100050 encode the same address we already
+        // have, not an implementation. Don't treat those as positive evidence.
+        while (len && *name == '_') { ++name; --len; }
+        if (!len || *name == '\0') return false;
+        if (len > 4u && name[0] == 's' && name[1] == 'u' && name[2] == 'b' && name[3] == '_') {
+          uint32_t i = 4u;
+          while (i < len && ((name[i] >= '0' && name[i] <= '9') ||
+                             (name[i] >= 'a' && name[i] <= 'f') ||
+                             (name[i] >= 'A' && name[i] <= 'F'))) ++i;
+          if (i == len) return false;
+        }
+        resolved = true;
         switch (classify_objc_swift_symbol(name, len, nullptr, nullptr, nullptr, 0u, nullptr)) {
           case CALL_KIND_OBJC_MSG_SEND:
           case CALL_KIND_OBJC_MSG_SEND_SUPER:
@@ -743,14 +756,15 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       if (inp.callee_name) {
         uint32_t len = 0u;
         const char* name = inp.callee_name(inp.callee_name_user, target, &len);
-        if (is_objc_dispatch(name, len)) return true;
+        if (is_objc_dispatch(name, len)) return false;
       }
-      if (inp.user_ctx && is_objc_dispatch(inp.user_ctx->lookup_name(target), 0u)) return true;
+      if (inp.user_ctx && is_objc_dispatch(inp.user_ctx->lookup_name(target), 0u)) return false;
       uint32_t len = 0u;
       const char* til_name = find_til_addr_sym(inp.til_syms, target, &len);
-      return is_objc_dispatch(til_name, len);
+      if (is_objc_dispatch(til_name, len)) return false;
+      return resolved;
     };
-    ssa_opts.is_dynamic_dispatch_user = const_cast<IrV2Inputs*>(&in);
+    ssa_opts.direct_return_bank_user = const_cast<IrV2Inputs*>(&in);
   }
 
   SsaFunction fn{};

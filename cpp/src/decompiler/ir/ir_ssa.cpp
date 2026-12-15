@@ -6758,13 +6758,13 @@ HexStatus build_arm64_ssa(
           }
         }
       }
-      // #10016, test_repeated_direct_call_return_bank: when a BL result
-      // is tested in X0 and a second BL to the same address is forwarded,
-      // AAPCS64 gives both calls the same result bank. Do not transfer
-      // argument counts, local liveness, or evidence across indirect calls,
-      // conflicting observations, known dispatchers, or Swift's mixed-bank ABI.
+      // #10016, review 4922437531, test_selector_dispatch_does_not_share_return_bank:
+      // a second BL may return D0 even if X0 from the first was tested (e.g.
+      // an unnamed objc_msgSend with a different selector). Require a resolved
+      // ordinary target, not just equal addresses. Keep local reads and explicit
+      // prototypes independent of this inference; never share Swift mixed banks.
       constexpr uint8_t kSameTargetGp = 4u;
-      if (!eff_opts.is_swift_abi && out->num_call_snaps > 1u) {
+      if (!eff_opts.is_swift_abi && eff_opts.can_share_direct_return_bank && out->num_call_snaps > 1u) {
         hex::ArenaScope scope(arena);
         enum : uint8_t { gp = 1u, conflict = 2u, checked_gp = 4u };
         hex::OrderedMap<uint64_t, uint8_t> banks(&arena);
@@ -6789,9 +6789,8 @@ HexStatus build_arm64_ssa(
           auto* bank = banks.find(call.imm);
           if (!bank) continue;
           if (*bank == gp) {
-            const bool dispatch = eff_opts.is_dynamic_dispatch_target &&
-                eff_opts.is_dynamic_dispatch_target(eff_opts.is_dynamic_dispatch_user, call.imm);
-            *bank = dispatch ? conflict : checked_gp;
+            *bank = eff_opts.can_share_direct_return_bank(eff_opts.direct_return_bank_user, call.imm)
+                        ? checked_gp : conflict;
           }
           if (*bank == checked_gp) call_has_genuine_gp_use[id] |= kSameTargetGp;
         }

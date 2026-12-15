@@ -2332,8 +2332,9 @@ static void test_forwarded_v0_with_hi_piece_returns_this() {
   run(used_pair, sizeof(used_pair) / sizeof(used_pair[0]), HEX_ERR_UNSUPPORTED, HEX_ERR_UNSUPPORTED, nullptr);
 }
 
-// #10016: both paths return a call to the same direct target. Its
-// first X0 result is tested. Changing the second target loses that fact.
+// #10016: both paths return a call to a resolved, ordinary direct target.
+// Its first X0 result is tested. A different or anonymous target does not
+// carry a shared result contract; keep the anonymous body in Display.
 static void test_repeated_direct_call_return_bank() {
   for (bool same : {true, false}) {
     const uint32_t words[] = {
@@ -2357,6 +2358,7 @@ static void test_repeated_direct_call_return_bank() {
       in.base_addr = kBase;
       in.abi_variant = abi;
       in.output_intent = IrV2OutputIntent::Recompile;
+      in.callee_name = resolve_tail_target;
       IrV2Result res{};
       const bool gp = same && abi != Arm64AbiVariant::DARWIN_SWIFT_ARM64;
       const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
@@ -2367,6 +2369,23 @@ static void test_repeated_direct_call_return_bank() {
         CHECK(str_contains(res.text, res.text_len, "return v"));
       } else {
         CHECK(!res.validate.ok && res.failed_stage == IRV2_VALIDATE);
+      }
+      in.callee_name = nullptr;
+      out.reset();
+      scratch.reset();
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+      CHECK(!res.validate.ok && res.failed_stage == IRV2_VALIDATE);
+      if (gp) {
+        in.output_intent = IrV2OutputIntent::Display;
+        out.reset();
+        scratch.reset();
+        CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+        CHECK(str_contains(res.text, res.text_len, "/* unresolved GP/FP return */"));
+        CHECK(str_contains(res.text, res.text_len, "return v"));
+        const char* body = body_text(res.text);
+        CHECK(body != nullptr);
+        const char* first = std::strstr(body, "sub_100048(");
+        CHECK(first && std::strstr(first + 1, "sub_100048("));
       }
     }
   }
@@ -2380,9 +2399,16 @@ static void test_selector_dispatch_does_not_share_return_bank() {
       0xa8c17bfdu, enc_ret(),
   };
   constexpr uint64_t target = kBase + 80u;
-  enum SymbolSource { Callback, Context, Til };
-  const struct { const char* name; SymbolSource source; bool objc; } cases[] = {
+  enum SymbolSource { Callback, Context, Til, Absent };
+  const struct { const char* name; SymbolSource source; bool ambiguous; } cases[] = {
+      {nullptr, Absent, true},
+      {nullptr, Callback, true},
+      {"", Callback, true},
+      {"sub_100050", Context, true},
+      {"_sub_100050", Til, true},
       {"ordinary_target", Callback, false},
+      {"ordinary_target", Til, false},
+      {"ordinary_target", Context, false},
       {"_objc_msgSend_wrapper", Callback, false},
       {"_objc_msgSend", Callback, true},
       {"_objc_msgSendSuper2", Til, true},
@@ -2399,7 +2425,7 @@ static void test_selector_dispatch_does_not_share_return_bank() {
   };
   for (const auto& c : cases) {
     auto ctx = std::make_unique<hex::decompiler::UserDecompileContext>();
-    const uint32_t name_len = static_cast<uint32_t>(std::strlen(c.name));
+    const uint32_t name_len = c.name ? static_cast<uint32_t>(std::strlen(c.name)) : 0u;
     const TilAddrSymbol sym{target, c.name, name_len};
     TilSymbolTable til{};
     til.addr_syms = &sym;
@@ -2420,19 +2446,19 @@ static void test_selector_dispatch_does_not_share_return_bank() {
         in.callee_name_user = const_cast<char*>(c.name);
       } else if (c.source == Context) {
         in.user_ctx = ctx.get();
-      } else {
+      } else if (c.source == Til) {
         in.til_syms = &til;
       }
       IrV2Result res{};
       const bool strict = intent == IrV2OutputIntent::Recompile;
       const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
-      CHECK(st == (strict && c.objc ? HEX_ERR_UNSUPPORTED : HEX_OK));
-      if (strict && c.objc) {
+      CHECK(st == (strict && c.ambiguous ? HEX_ERR_UNSUPPORTED : HEX_OK));
+      if (strict && c.ambiguous) {
         CHECK(res.failed_stage == IRV2_VALIDATE);
       } else {
         CHECK(res.validate.ok && res.text != nullptr && res.text_len > 0u);
       }
-      if (!strict && c.objc) {
+      if (!strict && c.ambiguous) {
         CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
         CHECK(str_contains(res.text, res.text_len, "/* unresolved GP/FP return */"));
         bool first = false, second = false;
@@ -2443,6 +2469,37 @@ static void test_selector_dispatch_does_not_share_return_bank() {
         CHECK(first && second);
       }
     }
+  }
+  // A missing symbol must not invalidate a local X0 read at each site,
+  // or a declared result on an otherwise ambiguous call.
+  const uint32_t local_read[] = {
+      0xa9bf7bfdu, 0x1e6e1000u, enc_movz_x(1u, 0x100u), enc_bl(17),
+      0xb40000a0u, 0x1e601000u, enc_movz_x(1u, 0x200u), enc_bl(13),
+      0xf9000260u,  // str x0, [x19]
+      0xa8c17bfdu, enc_ret(),
+  };
+  TypeDesc gp{};
+  gp.type_name = "uint64_t";
+  gp.bits = 64u;
+  gp.bytes = 8u;
+  gp.is_signed = TriBool::FALSE_VAL;
+  TailProtoCtx result{target, &gp};
+  const SsaCallProtoLookup lookup{resolve_tail_proto, &result};
+  for (bool declared : {false, true}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = declared ? words : local_read;
+    in.word_count = declared ? sizeof(words) / sizeof(words[0]) : sizeof(local_read) / sizeof(local_read[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    if (declared) in.protos = &lookup;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && !res.validate.ambiguous_return);
+    CHECK(str_contains(res.text, res.text_len, "return v"));
   }
 }
 

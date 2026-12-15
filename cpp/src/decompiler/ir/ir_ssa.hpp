@@ -182,10 +182,10 @@ struct SsaBuildOptions {
   bool preserve_display_returns = false;
   // Width restoration must not silently drop an ABI return piece in executable C.
   bool check_executable_return_abi = false;
-  // A dispatcher can select different implementations at a single address.
-  // When true, do not transfer inferred return banks across its call sites.
-  bool (*is_dynamic_dispatch_target)(void* user, uint64_t target) = nullptr;
-  void* is_dynamic_dispatch_user = nullptr;
+  // Only an identified ordinary target can share inferred result banks.
+  // Missing names and dynamic dispatch entries do not establish identity.
+  bool (*can_share_direct_return_bank)(void* user, uint64_t target) = nullptr;
+  void* direct_return_bank_user = nullptr;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL
