@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 204,
+    "unresolved": 202,
     "static_intent_retained": 20,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
@@ -120,7 +120,8 @@
     "bounded_execution_retained_round14": 1,
     "bounded_execution_retained_round42": 1,
     "bounded_execution_repaired_round30": 1,
-    "bounded_execution_retained_round16": 1
+    "bounded_execution_retained_round16": 1,
+    "contract_reconciled_round61": 2
   },
   "batches": {
     "4": {
@@ -158,20 +159,20 @@
       "selected": 33,
       "static": 7,
       "fixed": 13,
-      "retained": 19,
+      "retained": 20,
       "provisional": 0,
       "reviewedOpen": 14,
-      "notSelectedOpen": 33
+      "notSelectedOpen": 32
     },
     "8": {
       "total": 174,
       "selected": 62,
       "static": 22,
       "fixed": 23,
-      "retained": 49,
+      "retained": 50,
       "provisional": 0,
       "reviewedOpen": 15,
-      "notSelectedOpen": 65
+      "notSelectedOpen": 64
     },
     "9": {
       "total": 63,
@@ -863,7 +864,17 @@
       "blob": "fe5c16c89efba06469de79d1ff28edcce625b67e",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "contract_reconciled_round61",
+      "round61Evidence": {
+        "scope": "A60: clear the stale comparison operand for a signed sign-bit test and preserve result width in ordinary integer identity folds.",
+        "baseBlob": "0fc131e3cd016539bc8c6a2b9d3b7c53e313633c",
+        "originalBlob": "80d5ffe93fe69290ed9f220352e1bcdb992bd0dc",
+        "mainBlob": "865e5971d8924b3e5bdb5acdaf6be042c937fcd9",
+        "testedBlob": "fe5c16c89efba06469de79d1ff28edcce625b67e",
+        "replay": "docs/audit/repro-pr-9993-a60.cpp",
+        "replayBlob": "ee90ee680991695cb3da4de4354b087ce1323e26",
+        "matrix": "The direct replay passes 176/176; an independent additional 238 cases give 414/414 on both the original fix and current source, versus 338/414 on the original base. Eleven ordered identities preserve width and downstream uses; sign/non-sign masks and non-identity controls are checked. GCC and Clang direct replays pass; five localized mutations are detected. No product change in this row."
+      }
     },
     {
       "batch": 9,
@@ -1027,7 +1038,18 @@
       "blob": "312e646f90c3a543437715534e99224d116206f1",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round61",
+      "round61Evidence": {
+        "scope": "A77: preserve a single shared in-loop continuation at a valid join and print a syntactically valid terminal label.",
+        "baseBlob": "b7992139cd27cc440391fbdf2cc0734d0f1c081a",
+        "originalBlob": "d68258823c0e8e12b1feef1c413a1612412308c4",
+        "mainBlob": "e35e38cf8617ca22ab46a39845d9f752191e6c4f",
+        "testedBlob": "e60d7e730a4ad29eb90dd8e356a7cae488e56b16",
+        "printerBlob": "ec2eb8bcbbbc29feb39dd371e0a7bfc9e46ff61e",
+        "replay": "docs/audit/repro-pr-9993-a77.cpp",
+        "replayBlob": "552f45605af46cbc2c55744628bd123b729d82cd",
+        "matrix": "Four ordinary loop and branch polarity variants keep the common continuation once inside the loop, after both arms. Four final-label layouts emit a null statement at the display boundary. GCC 14 and Clang 19 accept all eight bodies in C99/C11/C17; the bare-label negative is rejected in all six combinations. Independent static branch and mutation controls agree. No AST identity or generated-C execution is claimed."
+      }
     },
     {
       "batch": 8,
@@ -11601,5 +11623,14 @@
     "remaining": 236,
     "provisional": 0,
     "execution": "A36 verifies native spacing and text preservation under the current display contract. Quoted-text JS repairs are separate and do not close additional rows."
+  },
+  "round61": {
+    "head": "2552cf7cdb934d0eb8008b56bd56c5efe342a22b",
+    "previousLedger": "633709569e0836db9c3fa7ff21c838b0924db42f",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 234,
+    "provisional": 0,
+    "execution": "A60 and A77 reconcile the original ordinary integer-expression and structured-display contracts. Partial A79 exit-display and A131 member-alignment repairs do not close those rows."
   }
 }

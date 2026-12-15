@@ -796,3 +796,80 @@ test('#10046: unknown array extents cannot publish a fabricated size',()=>{
  assert.equal(p.structs.get('S').layoutState,'partial');assert.equal(p.structs.get('P').layoutState,'partial');
  assert.ok(compileParsedHeaderToIr(p).functions.some(f=>f.name==='f'));
 });
+
+test('PR #9993: trailing alignment belongs to its declarator, not the next member', () => {
+  for (const [source, size, align, expected] of [
+    ['struct S { char a; int b __attribute__((aligned(16))), c; char d; };',
+      32, 16, [['a',0,1],['b',16,4],['c',20,4],['d',24,1]]],
+    ['struct S { char a; _Alignas(8) int b __attribute__((aligned(16))), c; char d; };',
+      32, 16, [['a',0,1],['b',16,4],['c',24,4],['d',28,1]]],
+    ['struct S { char a; int b[2] __attribute__((aligned(8))), c[2]; };',
+      24, 8, [['a',0,1],['b',8,8],['c',16,8]]],
+    ['union S { int a __attribute__((aligned(16))); char b; };',
+      16, 16, [['a',0,4],['b',0,1]]],
+    ['struct S { char a; int b __attribute__((unused)), c; };',
+      12, 4, [['a',0,1],['b',4,4],['c',8,4]]],
+    ['typedef int Item; struct S { char a; Item b __attribute__((aligned(16))), c; char d; };',
+      32, 16, [['a',0,1],['b',16,4],['c',20,4],['d',24,1]]],
+    ['#pragma pack(push,1)\nstruct S { char a; int b __attribute__((aligned(16))); char c; };\n#pragma pack(pop)',
+      6, 1, [['a',0,1],['b',1,4],['c',5,1]]],
+    ['#pragma pack(push,2)\nstruct S { char a; int b __attribute__((aligned(16))), c; char d; };\n#pragma pack(pop)',
+      12, 2, [['a',0,1],['b',2,4],['c',6,4],['d',10,1]]],
+    ['struct __attribute__((packed)) S { char a; int b __attribute__((aligned(16))); char c; };',
+      32, 16, [['a',0,1],['b',16,4],['c',20,1]]],
+    ['#pragma pack(push,2)\nstruct S { char a; _Alignas(8) int b __attribute__((aligned(16))), c; char d; };\n#pragma pack(pop)',
+      12, 2, [['a',0,1],['b',2,4],['c',6,4],['d',10,1]]],
+    ['typedef int Item; struct S { char a; Item b __attribute__((packed)), c; char d; };',
+      16, 4, [['a',0,1],['b',1,4],['c',8,4],['d',12,1]]],
+    ['struct S { char a; int b __attribute__((packed, aligned(2))), c; char d; };',
+      16, 4, [['a',0,1],['b',2,4],['c',8,4],['d',12,1]]],
+  ]) {
+    const parsed = parseLocalTypesHeader(source);
+    const def = parsed.structs.get('S') ?? parsed.unions.get('S');
+    const layout = compileParsedHeaderToIr(parsed).structLayouts.find(item => item.name === 'S');
+    assert.deepEqual([def.size, def.align, layout.totalSize], [size, align, size], source);
+    for (const fields of [def.members, layout.members]) {
+      assert.deepEqual(fields.map(m => [m.name, m.offset, m.size]), expected, source);
+    }
+  }
+});
+
+test('PR #9993: an unknown suffix keeps member names but cannot certify the layout', () => {
+  const parsed = parseLocalTypesHeader(
+    'struct S { char a; int b __attribute__((aligned(MISSING))), c; }; struct Plain { int n; };',
+  );
+  const def = parsed.structs.get('S');
+  assert.equal(def.layoutState, 'partial');
+  assert.deepEqual(def.fields.map(f => [f.name, f.alignUnknown]), [['a',false],['b',true],['c',false]]);
+  assert.deepEqual(compileParsedHeaderToIr(parsed).structLayouts.map(s => s.name), ['Plain']);
+});
+
+test('PR #9993: explicit MSVC member alignment can exceed pragma pack, unlike Windows GNU', () => {
+  for (const [options, ms] of [
+    [{ target: 'x86_64-pc-windows-msvc' }, true],
+    [{ abiAdapter: { targetTriple: 'aarch64-pc-windows-msvc19.40' } }, true],
+    [{ triple: 'i686-pc-windows-msvc' }, true],
+    [{ target: 'x86_64-w64-windows-gnu' }, false],
+    [{ platform: 'mingw32' }, false],
+    [{ target: 'x86_64-unknown-linux-gnu' }, false],
+    [{ targetTriple: 'aarch64-apple-darwin' }, false],
+    [{}, false],
+  ]) {
+    for (const [declaration, expected] of [
+      ['__declspec(align(8)) int y;', ms ? [16, 8, 0, 8, 12] : [6, 1, 0, 1, 5]],
+      ['_Alignas(8) int y;', ms ? [16, 8, 0, 8, 12] : [6, 1, 0, 1, 5]],
+      ['int y __attribute__((aligned(8))), next;', ms ? [24, 8, 0, 8, 12, 16] : [10, 1, 0, 1, 5, 9]],
+      ['int y;', [6, 1, 0, 1, 5]],
+    ]) {
+      const parsed = parseLocalTypesHeader([
+        '#pragma pack(push,1)', 'struct X { char x; ' + declaration + ' char z; };',
+        '#pragma pack(pop)', 'struct Y { char x; int y; };',
+      ].join('\n'), options);
+      const x = parsed.structs.get('X');
+      const ir = compileParsedHeaderToIr(parsed).structLayouts.find(row => row.name === 'X');
+      assert.deepEqual([x.size, x.align, ...x.members.map(m => m.offset)], expected);
+      assert.deepEqual([ir.totalSize, ...ir.members.map(m => m.offset)], [expected[0], ...expected.slice(2)]);
+      assert.equal(parsed.structs.get('Y').members[1].offset, 4);
+    }
+  }
+});

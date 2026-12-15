@@ -1351,7 +1351,11 @@ const TYPE_SPEC_KEYWORDS = new Set([
 // Stage 3 & 4: Recursive-Descent Parser + 2-Pass Layout Calculation
 // ---------------------------------------------------------------------------
 export function parseLocalTypesHeader(source, options = {}) {
-  const { abi } = resolveTargetAbi(options);
+  const { abi, targetHint } = resolveTargetAbi(options);
+  // On explicit MSVC targets, a requested field alignment can exceed
+  // #pragma pack. Windows GNU and unspecified targets keep the usual cap.
+  const msMemberAlignment = /\bmsvc(?:\d+)?\b/.test(targetHint)
+    && !/\b(?:gnu|mingw(?:32|64)?|cygwin)\b/.test(targetHint);
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
   const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine, macroByLine, uncertainConditionByLine, uncertainConditionalMeta } = preprocessC11Header(source, options);
   const tokens = tokenizeC11(code);
@@ -2146,7 +2150,11 @@ export function parseLocalTypesHeader(source, options = {}) {
           panicRecover();
           continue;
         }
-        const fieldAlignAs = Math.max(fieldAttr.alignAs || 0, baseType.explicitAlign || 0);
+        // #pragma pack normally caps member alignment. A packed tag by
+        // itself only lowers the natural alignment, not an explicit request.
+        const pragma = packByLine.has(fieldLine) ? packByLine.get(fieldLine) : currentPack();
+        const alignLimit = !msMemberAlignment && pragma > 0 ? pragma : Infinity;
+        const fieldAlignAs = Math.min(alignLimit, Math.max(fieldAttr.alignAs || 0, baseType.explicitAlign || 0));
         const fieldAlignUnknown = Boolean(fieldAttr.alignUnknown || baseType.alignUnknown);
 
         if (peek()?.value === ';') {
@@ -2187,6 +2195,11 @@ export function parseLocalTypesHeader(source, options = {}) {
               }
             }
           }
+          // A suffix belongs to this declarator only. Consume it before checking
+          // for the comma so the next member still gets its own declarator.
+          const suffix = peek()?.value;
+          const postField = suffix === '__attribute__' || suffix === '__declspec'
+            || suffix === '_Alignas' || suffix === 'alignas' ? skipAttributes() : null;
           fields.push({
             name: decl.name || '',
             anonymous: !decl.name,
@@ -2194,8 +2207,9 @@ export function parseLocalTypesHeader(source, options = {}) {
             arrayLen: decl.arrayLen,
             arrayLayoutUnknown: decl.arrayLayoutUnknown,
             bitWidth,
-            explicitAlign: fieldAlignAs,
-            alignUnknown: fieldAlignUnknown,
+            ...(postField?.isPacked ? { isPacked: true } : {}),
+            explicitAlign: Math.min(alignLimit, Math.max(fieldAlignAs, postField?.alignAs ?? 0)),
+            alignUnknown: fieldAlignUnknown || !!postField?.alignUnknown,
             line: fieldLine,
           });
           if (!match(',')) break;
@@ -3106,7 +3120,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         if(!fieldBinding)fieldBinding=resolveRefBinding(f.type,compositeDefUnitId.get(def)??0,new Set(),false,true);
         const [described,placeholder]=describeCompositeBinding(fieldBinding,f.type);
         if(placeholder)hasPlaceholder=true;
-        return [f.name,f.arrayLen??null,f.bitWidth??null,f.explicitAlign||0,f.alignUnknown?1:0,described];
+        return [f.name,f.arrayLen??null,f.bitWidth??null,f.explicitAlign||0,f.alignUnknown?1:0,described,...(f.isPacked?[1]:[])];
       });
     }finally{compositeFingerprintActive.delete(def);}
     const shallowKey=fingerprint([def.kind,def.name,def.pack,def.explicitAlign,!!def.layoutUnknown,def.layoutState||null,fields]);
@@ -3669,7 +3683,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         def.layoutState = 'partial';
         return;
       }
-      const baseEffAlign = Math.max(1, Math.min(rawAlign, packLimit));
+      const baseEffAlign = f.isPacked ? 1 : Math.max(1, Math.min(rawAlign, packLimit));
       const effAlign = Math.max(baseEffAlign, f.explicitAlign || f.type?.explicitAlign || 0);
       maxAlign = Math.max(maxAlign, effAlign);
 

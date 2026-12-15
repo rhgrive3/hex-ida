@@ -356,6 +356,48 @@ static void test_reference_switch_transfers() {
   assert(!structure_cfg_reference_for_test(b, {guarded, 7u, 4u}, {}).ok);
 }
 
+static void test_switch_exit_in_top_tested_loop(bool nested) {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  CExpr* run = b.make_var("run", CType::i(32u));
+  CExpr* tag = b.make_var("tag", CType::i(32u));
+  CExpr* arm = b.make_var("arm", CType::i(32u));
+  CStmt* finish[] = {b.make_expr_stmt(b.make_call("finish", nullptr, 0u, CType::void_t()))};
+  StructurerSwitchTarget targets[] = {{1, 2}, {2, 3}};
+  // The region stops at B0. Case 1 repeats; case 2 and default join the
+  // false header edge at B3. Never print B3 both inside and after the loop.
+  StructurerBlock blocks[] = {
+      {0u, 1u, 1u, nullptr, 0u, TERM_COND_FLAG, run, nullptr, 1, 3},
+      {1u, 2u, 2u, nullptr, 0u, TERM_SWITCH, tag, nullptr, -1, -1, targets, 2u, 3},
+      {2u, 3u, 3u, nullptr, 0u, TERM_BR, nullptr, nullptr, 0, -1},
+      {3u, 4u, 4u, finish, 1u, TERM_RET},
+      {4u, 5u, 5u, nullptr, 0u, TERM_COND_FLAG, arm, nullptr, 1, 5},
+      {5u, 6u, 6u, nullptr, 0u, TERM_BR, nullptr, nullptr, 0, -1},
+  };
+  if (nested) blocks[0].succ_true = 4;
+  const StructurerResult sr = structure_cfg(b, {blocks, nested ? 6u : 4u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.root_block && sr.root_block->stmt_count == 3u);
+  assert(sr.root_block->stmts[1] == finish[0] && sr.root_block->stmts[2]->kind == CSTMT_RETURN);
+  const CStmt* loop = sr.root_block->stmts[0];
+  assert(loop->kind == CSTMT_WHILE && loop->body);
+  const CStmt* body = loop->body;
+  if (nested) {
+    assert(body->stmt_count == 1u && body->stmts[0]->kind == CSTMT_IF);
+    const CStmt* other = body->stmts[0]->else_body;
+    assert(other && other->stmt_count == 1u && other->stmts[0]->kind == CSTMT_CONTINUE);
+    body = body->stmts[0]->body;
+  }
+  assert(body && body->stmt_count == 2u);
+  const CStmt* sw = body->stmts[0];
+  assert(sw->kind == CSTMT_SWITCH && sw->case_count == 2u);
+  assert(sw->cases[0].body->stmt_count == 1u && sw->cases[0].body->stmts[0]->kind == CSTMT_CONTINUE);
+  assert(sw->cases[1].body->stmt_count == 1u && sw->cases[1].body->stmts[0]->kind == CSTMT_BREAK);
+  assert(body->stmts[1]->kind == CSTMT_BREAK);
+}
+
 static void test_switch_merge_inside_while_inf(bool merge_exits_loop) {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -888,6 +930,8 @@ int main() {
   test_for_recovery_preserves_deep_continue(false, true);
   test_switch_case_default();
   test_reference_switch_transfers();
+  test_switch_exit_in_top_tested_loop(false);
+  test_switch_exit_in_top_tested_loop(true);
   test_switch_merge_inside_while_inf(true);
   test_switch_merge_inside_while_inf(false);
   test_switch_header_merge_preserves_following_computations(false);

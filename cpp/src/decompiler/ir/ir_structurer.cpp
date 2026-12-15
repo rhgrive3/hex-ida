@@ -1200,9 +1200,9 @@ class CfgStructurer {
         int32_t merge = ipdom_[cur];
         if (merge < 0) merge = stop_block;
         if (!structure_switch(blk, merge, loop_header, loop_exit, depth + 1u, out)) return false;
-        if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
-          // Case breaks leave only the switch. Fallthrough from this switch
-          // reaches the enclosing loop's exit, not its next iteration.
+        if (loop_exit >= 0 && merge == loop_exit) {
+          // A case break leaves only the switch. Exit the enclosing scope as
+          // well, even when the region stops at a loop header, not its exit.
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           if (!brk || !out.push_back(brk)) return false;
           ++stats_.num_break;
@@ -1381,6 +1381,15 @@ class CfgStructurer {
           CStmt* ifs = builder_.make_if(blk.cond, then_blk, else_blk, effective_term_addr(blk), blk.id);
           if (!ifs || !out.push_back(ifs)) return false;
           ++stats_.num_if;
+        }
+        // In a top-tested loop, both arms may already transfer control
+        // (e.g. a switch ending in break versus a continue). There is no
+        // fallthrough to print a second copy of the loop exit here.
+        if (loop_exit >= 0 && merge == loop_exit && stop_block == loop_header &&
+            !then_stmts.empty() && !else_stmts.empty() &&
+            block_ends_with_terminator_stmt(then_stmts.back()) &&
+            block_ends_with_terminator_stmt(else_stmts.back())) {
+          return true;
         }
         if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
