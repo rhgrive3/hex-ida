@@ -5505,6 +5505,70 @@ export function irV2SignatureLeaksCalleeSavedInputs(text) {
   return Boolean(sig) && IR_V2_CALLEE_SAVED_INPUT_RE.test(sig[0]);
 }
 
+/*
+ * REG-IR-V2-UNK-SYMBOL-NAME (found by using the app on a clang -O2 ARM64 ELF:
+ * `int garr[16]; int get_arr(int i){ return garr[i & 15] * 3; }`).  The IR v2
+ * printer spells every data address it has no name for as `unk_<hex>`, and
+ * nothing ever put the symbol table's name back: `garr` (symbol at 0x220368)
+ * was shown as `unk_220368` backed by `__hex_unk_seg_220368`, while the JS
+ * path showed `garr`.  An `unk_<hex>` whose address is exactly a symbol's start
+ * is that symbol, so the token is renamed (definition, macro and uses alike;
+ * line structure unchanged).  `unk_<hex>` denotes the address, which is what a
+ * C array name denotes, so only tokens used as an address (indexed, offset or
+ * passed on) are renamed: a token whose every use is a plain `*(T *)unk_X`
+ * load or store denotes a scalar, and naming its address `gA` would contradict
+ * the value meaning `gA` has everywhere else (`extern uint32 gA;`).  Names that
+ * are not C identifiers, are keywords, collide with an identifier already in
+ * the text, or name two addresses keep the `unk_` spelling too.
+ * Regression: tests/reg-ir-v2-unk-symbol-name.test.mjs.
+ */
+const IR_V2_UNK_NAME_KEYWORDS = new Set(['auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline', 'int', 'long', 'register', 'restrict', 'return', 'short', 'signed', 'sizeof', 'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while', '_Bool', '_Alignas', '_Alignof', '_Atomic', '_Static_assert', '_Thread_local', 'bool', 'true', 'false']);
+
+export function nameIrV2UnkGlobals(text, symbolFor) {
+  if (typeof text !== 'string' || typeof symbolFor !== 'function' || !/\bunk_[0-9a-fA-F]+\b/.test(text)) return text;
+  const present = new Set(text.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []);
+  const byToken = new Map();
+  const tokensByName = new Map();
+  for (const [token, hex] of text.matchAll(/\bunk_([0-9a-fA-F]+)\b/g)) {
+    if (byToken.has(token)) continue;
+    let name = null;
+    try { name = symbolFor(BigInt(`0x${hex}`)); } catch { name = null; }
+    if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+    if (IR_V2_UNK_NAME_KEYWORDS.has(name) || /^(?:unk_|__hex_|sub_|loc_)/.test(name) || present.has(name)) continue;
+    byToken.set(token, name);
+    if (!tokensByName.has(name)) tokensByName.set(name, new Set());
+    tokensByName.get(name).add(token.toLowerCase());
+  }
+  for (const [token, name] of [...byToken]) {
+    if (tokensByName.get(name).size > 1 || !irV2UnkTokenUsedAsAddress(text, token)) byToken.delete(token);
+  }
+  if (!byToken.size) return text;
+  return text.replace(/\bunk_[0-9a-fA-F]+\b/g, (token) => byToken.get(token) ?? token);
+}
+
+function irV2UnkTokenUsedAsAddress(text, token) {
+  const definition = new RegExp(`^\\s*(?:#define\\s+${token}\\b|(?:_Alignas\\(\\d+\\)\\s+)?(?:static|extern)\\b[^;=]*\\b${token}\\s*\\[)`);
+  const scalarUse = new RegExp(`\\*\\s*\\(\\s*(?:const\\s+)?[A-Za-z_][A-Za-z0-9_ ]*\\*\\s*\\)\\s*${token}\\b(?!\\s*[-+\\[])`, 'g');
+  const anyUse = new RegExp(`\\b${token}\\b`, 'g');
+  let uses = 0;
+  let scalar = 0;
+  for (const line of text.split('\n')) {
+    if (definition.test(line)) continue;
+    uses += (line.match(anyUse) || []).length;
+    scalar += (line.match(scalarUse) || []).length;
+  }
+  return uses > 0 && scalar < uses;
+}
+
+export function applyIrV2UnkSymbolNames(post, symbolFor) {
+  if (!post || typeof post.text !== 'string') return post;
+  const named = nameIrV2UnkGlobals(post.text, symbolFor);
+  if (named === post.text) return post;
+  post.text = named;
+  post.lines = named.split('\n');
+  return post;
+}
+
 // Applies a materializeIrV2UnkGlobals() result to an IR v2 postprocess
 // result. Every line the materializer adds or removes is above the signature
 // line, so the linemap shifts uniformly by the net `addedLines`, which can be
@@ -7939,6 +8003,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
       applyIrV2UnkMaterialization(post, mat);
     }
+    if (post.bypassedForIrV2) applyIrV2UnkSymbolNames(post, symbolFor);
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');

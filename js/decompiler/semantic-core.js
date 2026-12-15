@@ -1914,8 +1914,8 @@ export function renderMemoryLocation(loc, inst, ctx) {
     const fallback = `global_${hex(loc.address)}`;
     const name = ctx.opts.symbolFor?.(loc.address);
     const rendered = name ? safeIdent(name, fallback) : fallback;
-    // REG-NAMED-GLOBAL-STORAGE: see rendered-globals.js.
-    if (rendered !== fallback) recordRenderedGlobalValue(ctx.renderedGlobalLedger, rendered, loc.address, loc.size ?? inst?.size);
+    // REG-NAMED-GLOBAL-STORAGE / REG-GLOBAL-WINDOW-ALIAS: see rendered-globals.js.
+    recordRenderedGlobalValue(ctx.renderedGlobalLedger, rendered, loc.address, loc.size ?? inst?.size);
     return rendered;
   }
   const addr = inst?.addr || {};

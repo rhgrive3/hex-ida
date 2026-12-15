@@ -13,6 +13,12 @@
  * denotes, so every renderer records it here and the result publishes the
  * ledger in `result.ctx` (an internal field) for `closeFunctionOutput`.
  *
+ * REG-GLOBAL-WINDOW-ALIAS: value spellings are recorded for unnamed
+ * `global_X` too, so the closure knows the access width of a global that lies
+ * inside another global's storage window (`garr[3]` read as `global_22018C`
+ * while `garr` is stored through) and can alias it instead of inventing
+ * separate storage.
+ *
  * Regression: tests/reg-named-global-storage.test.mjs.
  */
 

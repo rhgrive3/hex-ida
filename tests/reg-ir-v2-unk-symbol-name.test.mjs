@@ -1,0 +1,100 @@
+// REG-IR-V2-UNK-SYMBOL-NAME
+//
+// Found by using the app on a clang-18 -O2 ARM64 ELF built from
+//   int garr[16]; int get_arr(int i){ return garr[i & 15] * 3; }
+// (symbol garr @ 0x220368):
+//   and w8, w0, #0xf ; nop ; adr x9, 0x220368 ; ldr w8, [x9, w8, uxtw #2]
+//   add w0, w8, w8, lsl #1 ; ret
+// The IR v2 printer spells the array's address `unk_220368` and nothing put the
+// symbol table's name back, so the WASM path showed `unk_220368` (backed by
+// `__hex_unk_seg_220368`) where the JS path showed `garr`. Expected: an
+// `unk_<hex>` used as an address and starting exactly at a symbol takes the
+// symbol's name; scalars, collisions and non-identifiers keep `unk_`.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyIrV2UnkSymbolNames,
+  initHexEngineWasmAsync,
+  nameIrV2UnkGlobals,
+  wasmDecompileArm64Function,
+} from '../js/core/hex-engine-bridge.js';
+
+// Minimal ELF64 with one writable PT_LOAD so the IR v2 globals materialize.
+function elfWithData(vaddr, bytes) {
+  const ehdr = 64;
+  const phdr = 56;
+  const start = ehdr + phdr;
+  const buf = new Uint8Array(start + bytes);
+  const dv = new DataView(buf.buffer);
+  buf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  dv.setUint16(16, 2, true); // ET_EXEC
+  dv.setUint16(18, 183, true); // EM_AARCH64
+  dv.setUint32(20, 1, true);
+  dv.setBigUint64(32, BigInt(ehdr), true);
+  dv.setUint16(52, ehdr, true);
+  dv.setUint16(54, phdr, true);
+  dv.setUint16(56, 1, true);
+  dv.setUint16(58, 64, true);
+  dv.setUint32(ehdr, 1, true); // PT_LOAD
+  dv.setUint32(ehdr + 4, 6, true); // R | W
+  dv.setBigUint64(ehdr + 8, BigInt(start), true);
+  dv.setBigUint64(ehdr + 16, BigInt(vaddr), true);
+  dv.setBigUint64(ehdr + 24, BigInt(vaddr), true);
+  dv.setBigUint64(ehdr + 32, BigInt(bytes), true);
+  dv.setBigUint64(ehdr + 40, BigInt(bytes), true);
+  dv.setBigUint64(ehdr + 48, 0x1000n, true);
+  return buf;
+}
+
+const GET_ARR = [0x12000c08, 0xd503201f, 0x10080e29, 0xb8685928, 0x0b080500, 0xd65f03c0];
+
+function decompileGetArr(symbolFor) {
+  const res = wasmDecompileArm64Function({
+    words: Uint32Array.from(GET_ARR),
+    baseAddr: 0x21019cn,
+    funcName: 'get_arr',
+    fileBytes: elfWithData(0x220000, 0x1000),
+    symbolFor,
+  });
+  assert.ok(res && typeof res.pseudocode === 'string', 'the WASM path produced output');
+  return res;
+}
+
+test('REG-IR-V2-UNK-SYMBOL-NAME: the WASM path names a global array after its symbol', async () => {
+  await initHexEngineWasmAsync();
+  const unnamed = decompileGetArr(null).pseudocode;
+  assert.match(unnamed, /^#define unk_220368 \(__hex_unk_seg_220368 \+ 8\)$/m, 'negative control: no symbol keeps unk_');
+  const res = decompileGetArr((a) => (BigInt(a) === 0x220368n ? 'garr' : null));
+  const code = res.pseudocode;
+  assert.doesNotMatch(code, /\bunk_220368\b/, code);
+  assert.match(code, /^#define garr \(__hex_unk_seg_220368 \+ 8\)$/m, code);
+  assert.match(code, /\(uint64_t\)garr \+/, code);
+  // Pure renaming: same number of lines, so the line/source map is unchanged.
+  assert.equal(code.split('\n').length, unnamed.split('\n').length);
+  assert.ok(res.lines.some((l) => /\bgarr\b/.test(String(l.text ?? ''))), 'structured lines are renamed too');
+});
+
+test('REG-IR-V2-UNK-SYMBOL-NAME: scalars, collisions and non-identifiers keep the unk_ spelling', () => {
+  const sym = (map) => (a) => map[BigInt(a)] ?? null;
+  const text = [
+    '#define unk_220368 (__hex_unk_seg_220368 + 8)',
+    '#define unk_2203a8 (__hex_unk_seg_220368 + 0x48)',
+    'void f(int i) { *(uint32_t*)unk_2203a8 = ((uint32_t*)unk_220368)[i]; }',
+  ].join('\n');
+  // The array is renamed; the scalar (only ever `*(T *)unk_X`) is not.
+  assert.equal(nameIrV2UnkGlobals(text, sym({ 0x220368n: 'garr', 0x2203a8n: 'gA' })), text.replace(/unk_220368\b/g, 'garr'));
+  // An identifier already in the text is never reused.
+  assert.equal(nameIrV2UnkGlobals(`${text}\nint garr;`, sym({ 0x220368n: 'garr' })), `${text}\nint garr;`);
+  // Non-identifiers and keywords are refused.
+  assert.equal(nameIrV2UnkGlobals(text, sym({ 0x220368n: 'g.arr' })), text);
+  assert.equal(nameIrV2UnkGlobals(text, sym({ 0x220368n: 'int' })), text);
+  // One name for two addresses is ambiguous.
+  const two = `${text}\nvoid g(int i) { ((uint32_t*)unk_2203b0)[i] = 0; }`;
+  assert.equal(nameIrV2UnkGlobals(two, sym({ 0x220368n: 'g', 0x2203b0n: 'g' })), two);
+  // No resolver, no change; the post wrapper keeps lines in step.
+  assert.equal(nameIrV2UnkGlobals(text, null), text);
+  const post = { text, lines: text.split('\n') };
+  applyIrV2UnkSymbolNames(post, sym({ 0x220368n: 'garr' }));
+  assert.deepEqual(post.lines, post.text.split('\n'));
+  assert.ok(post.text.includes('((uint32_t*)garr)[i]'));
+});

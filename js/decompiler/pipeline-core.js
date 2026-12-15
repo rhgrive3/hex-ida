@@ -1109,7 +1109,7 @@ function memoryLocation(inst, state) {
   if (loc.kind === 'global') {
     const name = state.opts?.symbolFor?.(loc.address);
     const text = name ? safeIdent(name) : `global_${BigInt(loc.address || 0).toString(16).toUpperCase()}`;
-    if (name) recordRenderedGlobalValue(state.renderedGlobalLedger, text, loc.address, loc.size ?? inst?.size);
+    recordRenderedGlobalValue(state.renderedGlobalLedger, text, loc.address, loc.size ?? inst?.size);
     return { kind: 'global', key: loc.key, address: loc.address, name: text, text };
   }
   if (loc.kind === 'field') {

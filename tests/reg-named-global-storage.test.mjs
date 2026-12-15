@@ -15,6 +15,10 @@
 // and the store survives every view.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 import { buildSemanticModel } from '../js/blocks.js';
 import { decompile } from '../js/decompile.js';
@@ -131,4 +135,73 @@ test('REG-NAMED-GLOBAL-STORAGE negative control: only the marked form is a strip
   assert.equal(isStandaloneGlobalPreludeDeclaration('extern uint8 garr[]; /* hex: named global address 0x220180 */'), true);
   assert.equal(isStandaloneGlobalPreludeDeclaration('extern uint32 garr[]; /* hex: named global address 0x220180 */'), false);
   assert.equal(isStandaloneGlobalPreludeDeclaration('extern uint8 garr[];'), false);
+});
+
+// REG-GLOBAL-WINDOW-ALIAS (same `mix` function): the reload of `garr[3]` is
+// spelled `global_22018C` and was declared as its own zero-initialised static,
+// so it never saw the store through `garr` / `&global_220180`. With gA = 5 and
+// i = 3 the closure returned 1; the machine code returns 6. Expected: the value
+// global is spelled as bytes of the storage window it lies in.
+function hostCompiler() {
+  for (const bin of [process.env.CLANG, '/usr/bin/clang', 'clang', 'gcc', '/usr/bin/gcc'].filter(Boolean)) {
+    const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    if (!probe.error && probe.status === 0) return bin;
+  }
+  return null;
+}
+
+function runC(source) {
+  const bin = hostCompiler();
+  assert.ok(bin, 'a host C compiler (clang or gcc) is required for the execution check');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-window-alias-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'case.c'), source);
+    const exe = path.join(dir, 'case');
+    const cc = spawnSync(bin, ['-w', '-O1', '-o', exe, path.join(dir, 'case.c')], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(cc.status, 0, cc.stderr);
+    const ran = spawnSync(exe, [], { encoding: 'utf8', timeout: 10000 });
+    return { status: ran.status, stdout: ran.stdout };
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const textOf = (result) => result.lines.map((l) => String(l.text ?? '')).join('\n');
+
+test('REG-GLOBAL-WINDOW-ALIAS: a constant-offset reload aliases the named array it lies in', () => {
+  const result = run(MIX, { name: 'mix', symbolFor: mixSymbols });
+  const prelude = preludeOf(result);
+  const alias = '#define global_22018C (*(uint32 *)((uint8_t *)garr + 0xC)) /* hex: global window alias of garr */';
+  assert.ok(prelude.includes(alias), prelude.join('\n'));
+  assert.ok(!prelude.some((t) => /^static\s+\w+\s+global_22018C\b/.test(t)), 'no separate storage for garr[3]');
+  assert.ok(isStandaloneGlobalPreludeDeclaration(alias), 'the translation unit packager strips the alias');
+  const harness = `${textOf(result)}
+uint8 garr[64] __attribute__((aligned(16)));
+uint32 gA;
+int main(void) { gA = 5; int r = mix(3); return (r == 6 && ((uint32 *)garr)[3] == 5 && gA == 6) ? 0 : 1; }
+`;
+  assert.equal(runC(harness).status, 0, harness);
+});
+
+test('REG-GLOBAL-WINDOW-ALIAS: the unnamed spelling aliases the address-taken buffer', () => {
+  const result = run(MIX, { name: 'mix' });
+  const prelude = preludeOf(result);
+  assert.ok(prelude.includes('#define global_22018C (*(uint32 *)((uint8_t *)__hex_global_220180_buf + 0xC)) /* hex: global window alias of global_220180 */'), prelude.join('\n'));
+  const harness = `${textOf(result)}
+int main(void) { global_22017C = 5; int r = mix(3); return (r == 6 && global_22017C == 6) ? 0 : 1; }
+`;
+  assert.equal(runC(harness).status, 0, harness);
+});
+
+test('REG-GLOBAL-WINDOW-ALIAS negative controls: globals outside every window keep their own storage', () => {
+  // gA (0x22017C) lies below garr's window and keeps its own declaration.
+  const prelude = preludeOf(run(MIX, { name: 'mix' }));
+  assert.ok(prelude.includes('static uint64 global_22017C = 0;'), prelude.join('\n'));
+  // Mixed access widths are never aliased.
+  const mixed = ['adrp x8, 0x220000', 'adr x10, 0x220180', 'str w0, [x10, w0, sxtw #2]',
+    'ldr w9, [x10, #0x10]', 'ldr x11, [x10, #0x10]', 'add x0, x11, x9', 'ret'];
+  const mixedPrelude = preludeOf(run(mixed, { name: 'mixw' }));
+  assert.ok(!mixedPrelude.some((t) => t.includes('global window alias')), mixedPrelude.join('\n'));
+  assert.equal(isStandaloneGlobalPreludeDeclaration('#define global_22018C (*(uint32 *)((uint8_t *)garr + 0xC))'), false);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('#define global_22018C (*(uint32 *)((uint8_t *)garr + 0xC)) /* hex: global window alias of garr */'), true);
 });

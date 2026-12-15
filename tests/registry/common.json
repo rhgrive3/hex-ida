@@ -47,6 +47,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/reg-ida-nested-decl-kind.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-ir-v2-unk-symbol-name.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/analysis-query-api.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

@@ -16553,6 +16553,33 @@ function finishTranslationUnit(lines, options) {
 }
 
 /** Splits a translation unit into one chunk per function definition. */
+/*
+ * REG-IDA-NESTED-DECL-KIND (found by using the app on a clang -O2 ARM64
+ * `fact` whose IR-v2 output carries the `__hex_neon_tail_binop` helper).
+ * A line kind of `decl` means a function-scope local declaration, and the
+ * rewrite passes trust it without checking the indent.  The WASM line
+ * classifier also tags block-scoped declarations (`uint64_t ua = ...;` inside an
+ * `if`/`for`) and every helper line before the function as `decl`, so two
+ * block-local `ua` in one helper were folded into one: the `op == 105u` branch
+ * got the loop's `ua = (a >> i * esize) & mask` and lost `ub` (`i`/`ub`
+ * undeclared, the helper no longer compiled).  Inside a function only the body
+ * level can hold function-scope declarations; deeper `decl` lines are plain
+ * statements of their block, exactly as untyped text lines are treated.
+ * Regression: tests/reg-ida-nested-decl-kind.test.mjs.
+ */
+function demoteNestedDeclKinds(part, sigIndent) {
+  if (!Number.isInteger(sigIndent)) return part;
+  let out = null;
+  for (let i = 0; i < part.length; i++) {
+    const item = part[i];
+    if (!item || typeof item !== 'object' || item.kind !== 'decl') continue;
+    if (!Number.isInteger(item.indent) || item.indent <= sigIndent + 1) continue;
+    if (!out) out = part.slice();
+    out[i] = { ...item, kind: 'stmt' };
+  }
+  return out ?? part;
+}
+
 function functionChunks(recs) {
   const chunks = [];
   let start = 0;
@@ -16631,7 +16658,7 @@ export function idaStyleLines(lines, options = {}) {
     const segments = [];
     for (let c = 0; c < chunks.length; c++) {
       const [from, to] = chunks[c];
-      const part = lines.slice(from, to);
+      const part = demoteNestedDeclKinds(lines.slice(from, to), sigs[c]?.indent);
       const chunkOpts = reexecutable
         ? { ...options, reexecutable: true, hideCompilePrelude: false, hideHelpers: false }
         : (from === 0 ? options : { ...options, hideCompilePrelude: true });
