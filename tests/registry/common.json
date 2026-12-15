@@ -237,6 +237,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/audit-9993-matching.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-9993-program.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

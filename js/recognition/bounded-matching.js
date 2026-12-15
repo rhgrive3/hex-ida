@@ -4,6 +4,27 @@ function isValidConfidence(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
 }
 
+// Map distinguishes 1, 1n and '1'. Relational comparison alone makes
+// them tie, and mixed text/number coercion can even be non-transitive.
+// Keep numeric value order (without converting BigInt), then numeric type,
+// then text in native code-unit order. Equal endpoints keep their input order.
+function compareIds(a, b) {
+  if (a === b) return 0;
+  const numericA = typeof a === 'number' || typeof a === 'bigint';
+  const numericB = typeof b === 'number' || typeof b === 'bigint';
+  if (numericA !== numericB) return numericA ? -1 : 1;
+  if (a < b) return -1;
+  if (a > b) return 1;
+  if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1;
+  if (Number.isNaN(b)) return -1;
+  if (numericA) return typeof a === 'number' ? -1 : 1;
+  return 0;
+}
+
+function compareEdges(a, b) {
+  return compareIds(a.i, b.i) || compareIds(a.j, b.j);
+}
+
 function candidateComponents(candidates, budget) {
   const left = new Map(), right = new Map();
   // #8914: the public matcher accepts arbitrary iterable / generator
@@ -47,9 +68,8 @@ function candidateComponents(candidates, budget) {
       retain(c);
     }
   }
-  const cmpId = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   const seenLeft = new Set(), seenRight = new Set(), components = [];
-  for (const start of [...left.keys()].sort(cmpId)) {
+  for (const start of [...left.keys()].sort(compareIds)) {
     if (seenLeft.has(start)) continue;
     const queue = [{ side:'left', id:start }], edges = new Set();
     seenLeft.add(start);
@@ -62,7 +82,7 @@ function candidateComponents(candidates, budget) {
         if (!seenRight.has(c.j)) { seenRight.add(c.j); queue.push({ side:'right', id:c.j }); }
       }
     }
-     components.push([...edges].sort((a,b)=>cmpId(a.i, b.i) || cmpId(a.j, b.j)));
+    components.push([...edges].sort(compareEdges));
    }
    return { components, admissionTruncated };
  }
@@ -74,9 +94,8 @@ function componentShape(candidates) {
 }
 
 function maximumWeightComponent(candidates, budget) {
-  const cmpId = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-  const leftIds = [...new Set(candidates.map((c)=>c.i))].sort(cmpId);
-  const rightIds = [...new Set(candidates.map((c)=>c.j))].sort(cmpId);
+  const leftIds = [...new Set(candidates.map((c)=>c.i))].sort(compareIds);
+  const rightIds = [...new Set(candidates.map((c)=>c.j))].sort(compareIds);
   const leftIndex = new Map(leftIds.map((id,k)=>[id,k]));
   const rightIndex = new Map(rightIds.map((id,k)=>[id,k]));
   const source = 0, leftBase = 1, rightBase = leftBase + leftIds.length, sink = rightBase + rightIds.length;
@@ -139,7 +158,7 @@ export function solveCandidateMatching(candidates = [], budget = createMatchBudg
     if (solved.truncated) { markAmbiguous(budget.reason || 'solver-budget'); continue; }
     selected.push(...solved.selected);
   }
-  selected.sort((a,b)=>(a.i < b.i ? -1 : a.i > b.i ? 1 : (a.j < b.j ? -1 : a.j > b.j ? 1 : 0)));
+  selected.sort(compareEdges);
   return { selected, ambiguousLeft, ambiguousRight, truncatedComponents, budget:budget.snapshot() };
 }
 
