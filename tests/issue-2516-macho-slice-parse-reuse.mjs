@@ -55,7 +55,29 @@ test('#9993 string options distinguish cycles from shared references and ordinar
   const serialized = key({ loop });
   assert.equal(serialized, key({ loop: structuredClone(loop) }));
   assert.notEqual(serialized, key({ loop: { children: ['[Circular]'] } }));
+  assert.notEqual(serialized, key({ loop: { children: [{ nonPrimitive: '[Circular]' }] } }));
+  assert.notEqual(serialized, key({ loop: { children: [['ref', 1]] } }), 'caller array is not a back-edge');
+  const childLoop = { children: [] };
+  childLoop.children.push(childLoop.children);
+  assert.notEqual(serialized, key({ loop: childLoop }), 'back-edges to different ancestors are distinct');
+  assert.notEqual(key({ index: 12n }), key({ index: { nonPrimitive: '12' } }));
+  assert.notEqual(key({ index: 12n }), key({ index: ['bigint', '12'] }));
   assert.equal(loop.children[0], loop, 'serialization must not mutate caller data');
+});
+
+test('#9993 lookalike option records do not reuse a cyclic parse', async () => {
+  const source = countedSource(fatFixture());
+  const read = groups => parseMachOSource(source, { sliceIndex: 1, ranges: RANGES, strings: { groups } });
+  const cyclic = [];
+  cyclic.push(cyclic);
+  await read(cyclic);
+  const initial = source.reads;
+  assert.ok(initial > 0);
+  await read([{ nonPrimitive: '[Circular]' }]);
+  assert.equal(source.reads, initial * 2, 'ordinary data needs its own parse');
+  await read(structuredClone(cyclic));
+  await read([{ nonPrimitive: '[Circular]' }]);
+  assert.equal(source.reads, initial * 2, 'both equivalent inputs should hit their own cached parse');
 });
 
 test('#9993 shared options reuse cache across calls, not across source or revision changes', async () => {
