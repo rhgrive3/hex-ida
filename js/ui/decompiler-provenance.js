@@ -631,6 +631,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
   let action = 0;
   let renderSeq = 0;
   let activeOrigIndices = null;
+  // A later render chunk can contain more rows for an already selected origin.
+  let selectedOrigIndices = null;
   let ensureRenderedThrough = null;
   const scrollRowIntoView = (row) => {
     if (!row || typeof row.scrollIntoView !== 'function') return;
@@ -695,6 +697,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     history.replaceChildren();
     setToolbarAddresses([], null);
     const active = new Set(outcome.entities.map(entity => entity.lineIndex));
+    selectedOrigIndices = active;
     const selectedRows = new Set();
     for (const [origKey, group] of rowsByOrig) {
       if (active.has(origKey)) {
@@ -876,6 +879,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setToolbarAddresses([], null);
     const addrs = sourceAddrsOf(idx, idxList);
     const activeSet = new Set(idxList);
+    selectedOrigIndices = activeSet;
     const selectedRows = new Set();
     for (const [origKey, group] of rowsByOrig) {
       if (activeSet.has(origKey)) {
@@ -965,6 +969,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         details.replaceChildren();
         history.replaceChildren();
         setToolbarAddresses([], null);
+        selectedOrigIndices = null;
         for (const group of rowsByOrig.values()) {
           for (const row of group) {
             row.classList.remove('selected');
@@ -1246,6 +1251,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       code.replaceChildren();
       rows.length = 0;
       rowsByOrig.clear();
+      selectedOrigIndices = null;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
       const activePrelude = preludeLength(activeLines);
       syncPreludeUi(activePrelude);
@@ -1366,6 +1372,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
               if (event.defaultPrevented) return;
               if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectSource(primaryOrigIdx, mergedOrigIdxs); }
             });
+          }
+          if (selectedOrigIndices?.size && mergedOrigIdxs.some(oi => selectedOrigIndices.has(oi))) {
+            row.classList.add('selected');
+            row.setAttribute('aria-current', 'true');
           }
           for (const oi of mergedOrigIdxs) {
             if (!rows[oi]) rows[oi] = row;

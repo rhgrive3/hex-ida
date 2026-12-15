@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 219,
+    "unresolved": 217,
     "static_intent_retained": 20,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -74,6 +74,7 @@
     "bounded_execution_repaired_round48": 1,
     "bounded_execution_retained_round46": 1,
     "contract_reconciled_round30": 2,
+    "bounded_execution_retained_round54": 1,
     "contract_reconciled_round8": 2,
     "bounded_execution_repaired_round45": 1,
     "bounded_execution_repaired_round47": 1,
@@ -93,6 +94,7 @@
     "bounded_execution_retained_round41": 1,
     "bounded_execution_retained_round43": 1,
     "bounded_execution_retained_round17": 2,
+    "bounded_execution_repaired_round54": 1,
     "bounded_execution_retained_round4": 3,
     "limited_execution_retained_round3": 3,
     "contract_reconciled_round11": 3,
@@ -145,11 +147,11 @@
       "total": 86,
       "selected": 33,
       "static": 7,
-      "fixed": 10,
-      "retained": 17,
+      "fixed": 11,
+      "retained": 18,
       "provisional": 0,
-      "reviewedOpen": 15,
-      "notSelectedOpen": 37
+      "reviewedOpen": 14,
+      "notSelectedOpen": 36
     },
     "8": {
       "total": 174,
@@ -4916,7 +4918,17 @@
       "blob": "234d4fa4c830c275791c30e05a186891d178f5e5",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round54",
+      "round54Evidence": {
+        "scope": "B247: origin labels through two stages of ordinary display formatting",
+        "baseBlob": "6a3df7b62384003bc3250e298ae5a462e24e07d3",
+        "originalBlob": "82b6c766537b7915f6955a11563470bbd3b194a8",
+        "mainBlob": "87a2f5ac2248cb6e3583e12b92304ed3aab1e650",
+        "testedBlob": "234d4fa4c830c275791c30e05a186891d178f5e5",
+        "replay": "tests/phase8/provenance/issue-9993-staged-display-labels.test.mjs",
+        "replayBlob": "ed10c4b069f513b534df5c8800cac98332ecf90a",
+        "matrix": "Original and current agree in 192 single-stage and 960 two-stage conditions; 128 newer display controls maintained, ten mutants detected. Mixed text-only origin omissions shared by original and current are not asserted fixed."
+      }
     },
     {
       "batch": 7,
@@ -8580,10 +8592,20 @@
       "blob": "bfdab4821a5735b884faa4947f935b21e56c1665",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round54",
       "round3Id": "n25",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round54Evidence": {
+        "scope": "C371: group row selection, keyboard and delayed paint of selected rows",
+        "baseBlob": "82799944fb108c4cef01d9b3d518d3618bc7e2de",
+        "originalBlob": "a4bb3ee6cbbc7a2bcfc8cf5bc0e53f5ccd0a0d3b",
+        "mainBlob": "56b17b6dbdfce218adc2551b3a160dbac53f8577",
+        "testedBlob": "b1bdefcc315d36b7f4dd1ea8cf0353c88fa12058",
+        "replay": "tests/ui/decompiler-provenance-initial-jump.test.mjs",
+        "replayBlob": "3f464ed40b11ba5207cfa0ed5bfef90004547b91",
+        "matrix": "77/77 ordinary group-selection checks preserved; delayed rows 147→162/162, selection replacement 34→40/40, clear and rerender 40/40. No extra rows in initial render and no additional notifications or scroll. The separate empty manual field behavior is unchanged."
+      }
     },
     {
       "batch": 5,
@@ -11358,5 +11380,14 @@
     "remaining": 253,
     "provisional": 0,
     "execution": "A29 native nested comparison parentheses and B262 consistent integer comparison display widths. Preserve explicit truncations and unrelated output."
+  },
+  "round54": {
+    "head": "47db5d602a9a853169e017a35b04d8c6bb1d2794",
+    "previousLedger": "3756f2cd2243cb0c86d922eb9fddd117fd10c044",
+    "resolvedUnresolved": 2,
+    "resolvedProvisional": 0,
+    "remaining": 251,
+    "provisional": 0,
+    "execution": "B247 origin labels across ordinary display formatting stages; C371 accurately show grouped selection when more rows render. Unrelated existing display differences are not counted."
   }
 }
