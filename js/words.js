@@ -108,7 +108,10 @@
   function isRet(w) {
     return masked(w, 0xfffffc1f) === 0xd65f0000 ||
            masked(w, 0xfffffbff) === 0xd65f0bff ||
-           masked(w, 0xffdfe01f) === 0x5500001f ||
+           // Guard PR9993-B8-98-JS (tests/audit-9993-retsppc-imm16.test.mjs): RETAASPPC/RETABSPPC
+           // keep M at bit 21 and imm16 in bits 20..5; 0xffdfe01f wrongly required imm16[15:8]==0,
+           // so 0x5500201f (retaasppc #-1024, llvm-mc-18) was not a RET. Matches arm64_decode.cpp.
+           masked(w, 0xffc0001f) === 0x5500001f ||
            masked(w, 0xfffffbe0) === 0xd65f0be0;
   }
 
@@ -127,7 +130,7 @@
     // Authenticated branches & returns
     if (masked(w, 0xfffffbff) === 0xd65f0bff) return true;
     if (masked(w, 0xfffffbff) === 0xd69f0bff) return true;
-    if (masked(w, 0xffdfe01f) === 0x5500001f) return true;
+    if (masked(w, 0xffc0001f) === 0x5500001f) return true; // PR9993-B8-98-JS: full imm16
     if (masked(w, 0xfffffbe0) === 0xd65f0be0) return true;
     if (masked(w, 0xfffff81f) === 0xd61f081f) return true;
     if (masked(w, 0xfffff81f) === 0xd63f081f) return true;
