@@ -3291,6 +3291,44 @@ static void test_reused_dead_slot_clears_stale_type_map(bool compact) {
   CHECK(std::strstr(res.printed.text, "hex_vec64_t") == nullptr);
 }
 
+// The matcher uses historical OP_MUL tags; current SSA emits OP_MULH.
+// Unmatched high products must not silently turn into low products.
+static void test_tagged_mulh_fallback() {
+  auto emit = [](IrOp op, uint8_t tag) {
+    MiniIrBuilder b;
+    auto x = b.param(reg_slot_gp(0u), 64u, 0x1000ULL);
+    auto y = b.param(reg_slot_gp(1u), 64u, 0x1004ULL);
+    auto product = b.add(op, 64u, x, y, kNoVal, 0ULL, 0x1008ULL);
+    b.insts[product].subop = tag;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.val = product;
+    term.succ_true = term.succ_false = -1;
+    term.pc = 0x100CULL;
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &b.count;
+    in.inst_cap = 128u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    IrCBackendConfig cfg{};
+    cfg.ret_type = CType::u(64u);
+    static uint8_t mem[512u * 1024u];
+    hex::Arena arena;
+    arena.init_fixed(mem, sizeof(mem));
+    const auto r = run_ir_c_backend(arena, in, cfg);
+    CHECK(r.ok && !r.validate_failed() && r.printed.text);
+    return std::string(r.printed.text);
+  };
+  for (uint8_t tag : {kMulSubopUmulh, kMulSubopSmulh}) {
+    const auto legacy = emit(OP_MUL, tag);
+    CHECK(legacy == emit(OP_MULH, tag));
+    CHECK(legacy.find(">> 64") != std::string::npos);
+    CHECK((legacy.find("(__int128)(int64_t)") != std::string::npos) == (tag == kMulSubopSmulh));
+  }
+  CHECK(emit(OP_MUL, kMulSubopNormal).find("return a1 * a2;") != std::string::npos);
+}
+
 static void test_magic_division_provenance() {
   // Case C: full-width multiplier cannot be masked into a valid /7 magic.
   for (uint64_t m : {0x24924925ULL, 0x124924925ULL}) {
@@ -3722,6 +3760,7 @@ static void test_user_named_base_w_index_zero_extends() {
 
 int main() {
   test_user_named_base_w_index_zero_extends();
+  test_tagged_mulh_fallback();
   test_magic_division_provenance();
   test_end_to_end_single_arena_pipeline(false);
   test_end_to_end_single_arena_pipeline(true);

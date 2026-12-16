@@ -24,7 +24,7 @@
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
-    "unresolved": 8,
+    "unresolved": 0,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -184,7 +184,10 @@
     "bounded_execution_repaired_round102": 3,
     "contract_reconciled_round103": 4,
     "bounded_execution_retained_round103": 2,
-    "bounded_execution_repaired_round103": 2
+    "bounded_execution_repaired_round103": 2,
+    "contract_reconciled_round104": 5,
+    "bounded_execution_retained_round104": 1,
+    "bounded_execution_repaired_round104": 2
   },
   "batches": {
     "4": {
@@ -1350,7 +1353,20 @@
       "blob": "ec2eb8bcbbbc29feb39dd371e0a7bfc9e46ff61e",
       "priorStatus": "review",
       "unresolvedEdits": 13,
-      "status": "unresolved"
+      "status": "contract_reconciled_round104",
+      "note": "B4 base/source/live C printer: four pointer depths, six array types, comma grouping (initializer, argument, assignment), conditional lhs display, comments with exact source maps, six unary forms, three shift casts with/without elision, all 256 bytes + 25 adjacent characters, empty and populated switches, and 24/132-level chains. Live separates hex escapes before digits, elides only the identity shift cast by default, and rejects over-budget output rather than returning partial C. GCC ASan+UBSan, leak checks disabled under ptrace. Selected source/live C11 output and literal sizes checked by GCC and Clang 19; native test_c_printer_native ALL PASS. Ordinary AST only.",
+      "round104Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- cpp/src/decompiler/ir/c_printer.cpp",
+        "baseBlob": "17542f9b5972e1c755f68db324fab9b9b7a2f167",
+        "originalBlob": "d87dd8a3d360e9152af72b3fed870305bbbc8fc1",
+        "testedBlob": "ec2eb8bcbbbc29feb39dd371e0a7bfc9e46ff61e",
+        "replay": "docs/audit/repro-pr-9993-row54-printer.cpp",
+        "matrix": "B4 base/source/live C printer: four pointer depths, six array types, comma grouping (initializer, argument, assignment), conditional lhs display, comments with exact source maps, six unary forms, three shift casts with/without elision, all 256 bytes + 25 adjacent characters, empty and populated switches, and 24/132-level chains. Live separates hex escapes before digits, elides only the identity shift cast by default, and rejects over-budget output rather than returning partial C. GCC ASan+UBSan, leak checks disabled under ptrace. Selected source/live C11 output and literal sizes checked by GCC and Clang 19; native test_c_printer_native ALL PASS. Ordinary AST only.",
+        "runner": "docs/audit/repro-pr-9993-row54-printer.sh",
+        "replayBlob": "b8a8ad64fae81d7a9d4ea5643e54271154e30989",
+        "runnerBlob": "8a460d808bde3236b1282c266a68827768d56229"
+      }
     },
     {
       "batch": 7,
@@ -1376,7 +1392,21 @@
       "blob": "b53de4cb0f469f36f0876b4997b4e5cd6976bf39",
       "priorStatus": "review",
       "unresolvedEdits": 12,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round104",
+      "note": "B4 narrowed W signed/unsigned comparisons, arithmetic/logical shifts, SDIV, 8/16/32 extensions and non-unit indexing absent on base, present on isolated source. GCC/UBSan and Clang executed live C on 4721 input pairs (including zero, MIN/-1, high garbage bits and masked counts) and 16 stride-8 4-byte loads. Native backend 427 checks includes known vs inferred/unknown call-count controls. Not a general prototype or alias proof.",
+      "round104Evidence": {
+        "head": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+        "baseBlob": "14aeffec926481a0fd0bc83ca0ae2b8c5eb4bdaa",
+        "sourceBlob": "a03fd4f807a27842bc5bfcb8694214b00c1206b2",
+        "previousPrBlob": "1f80f4bf90fba57177a3b70af8fac01e30c9ce65",
+        "testedBlob": "eb6b15ac8bb8630f29222f1fa2062d5bfe75a660",
+        "replay": "docs/audit/repro-pr-9993-cpp-backend.sh",
+        "replayBlob": "fb17f0bc57e7ebb526126c7de38d855bce069eaf",
+        "driver": "docs/audit/repro-pr-9993-cpp-backend.cpp",
+        "driverBlob": "f0fe9b5732517cbab2993919a2e0d75fa9f0d008",
+        "test": "cpp/tests/test_ir_c_backend_native.cpp",
+        "testBlob": "5de36758dfb90b04b8da73c7ef2fdd14dc29b72a"
+      }
     },
     {
       "batch": 5,
@@ -1403,7 +1433,21 @@
       "blob": "b53de4cb0f469f36f0876b4997b4e5cd6976bf39",
       "priorStatus": "review",
       "unresolvedEdits": 13,
-      "status": "unresolved"
+      "status": "contract_reconciled_round104",
+      "note": "B7: duplicate lowering of a 12-way rotation plus counter gave 52 copies on base, 26 on source/live. Entry seeds restored; live uses 13 typed snapshots instead of the old shared temp. Executed 49 iterations each of direct, caller-entry and computed-source cycles. INT64_MIN stack magnitude prints 9223372036854775808; source wrapped overflowing offsets, live preserves explicit SP arithmetic rather than inventing stack slots. No historical signed overflow executed.",
+      "round104Evidence": {
+        "head": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+        "baseBlob": "10149c64b9322541bd30462b38d47759083bfea8",
+        "sourceBlob": "f03bab90655ab4b5d1546003be58d8fd9236e55d",
+        "previousPrBlob": "1f80f4bf90fba57177a3b70af8fac01e30c9ce65",
+        "testedBlob": "eb6b15ac8bb8630f29222f1fa2062d5bfe75a660",
+        "replay": "docs/audit/repro-pr-9993-cpp-backend.sh",
+        "replayBlob": "fb17f0bc57e7ebb526126c7de38d855bce069eaf",
+        "driver": "docs/audit/repro-pr-9993-cpp-backend.cpp",
+        "driverBlob": "f0fe9b5732517cbab2993919a2e0d75fa9f0d008",
+        "test": "cpp/tests/test_ir_c_backend_native.cpp",
+        "testBlob": "5de36758dfb90b04b8da73c7ef2fdd14dc29b72a"
+      }
     },
     {
       "batch": 8,
@@ -1411,7 +1455,21 @@
       "blob": "b53de4cb0f469f36f0876b4997b4e5cd6976bf39",
       "priorStatus": "review",
       "unresolvedEdits": 13,
-      "status": "unresolved"
+      "status": "contract_reconciled_round104",
+      "note": "B8: source restores signed/unsigned W comparison, SCVTF/UCVTF, dissimilar stride and field-offset bytes missing on base. Live C passed 4721 numeric pairs and 32 loads, including stride 8 + offset 4. Duplicate PHI pass removed (52→26); generated __phi_tmp10..13 compile and execute. The source alone dropped virtual entry copies, recovered by B9/live. No claim of arbitrary pointer validity.",
+      "round104Evidence": {
+        "head": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+        "baseBlob": "10149c64b9322541bd30462b38d47759083bfea8",
+        "sourceBlob": "9e499fd7caf646888d0c4579db294286ae32a62e",
+        "previousPrBlob": "1f80f4bf90fba57177a3b70af8fac01e30c9ce65",
+        "testedBlob": "eb6b15ac8bb8630f29222f1fa2062d5bfe75a660",
+        "replay": "docs/audit/repro-pr-9993-cpp-backend.sh",
+        "replayBlob": "fb17f0bc57e7ebb526126c7de38d855bce069eaf",
+        "driver": "docs/audit/repro-pr-9993-cpp-backend.cpp",
+        "driverBlob": "f0fe9b5732517cbab2993919a2e0d75fa9f0d008",
+        "test": "cpp/tests/test_ir_c_backend_native.cpp",
+        "testBlob": "5de36758dfb90b04b8da73c7ef2fdd14dc29b72a"
+      }
     },
     {
       "batch": 9,
@@ -1419,7 +1477,21 @@
       "blob": "b53de4cb0f469f36f0876b4997b4e5cd6976bf39",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round104",
+      "note": "B9 entry swap: 4 unassigned on base, 0 on source/live; duplicate and missing caller values fail validation. UDIV narrows both operands. Historical OP_MUL signed/unsigned high tags regressed to low products on PR; dispatch both to the existing OP_MULH lowering. Registered test failed before and passed after (427 backend checks). Compiled live C agrees with independent carry/sign decomposition for 4721 pairs; every 128-bit product shift/extract proven by Z3 (low-half mutant SAT). Ordinary MUL retained.",
+      "round104Evidence": {
+        "head": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+        "baseBlob": "288b6cdc0a8fcbc94a898702df293fe05f25f2fc",
+        "sourceBlob": "b2343cc738a83107414d9322f61b3d303e892d24",
+        "previousPrBlob": "1f80f4bf90fba57177a3b70af8fac01e30c9ce65",
+        "testedBlob": "eb6b15ac8bb8630f29222f1fa2062d5bfe75a660",
+        "replay": "docs/audit/repro-pr-9993-cpp-backend.sh",
+        "replayBlob": "fb17f0bc57e7ebb526126c7de38d855bce069eaf",
+        "driver": "docs/audit/repro-pr-9993-cpp-backend.cpp",
+        "driverBlob": "f0fe9b5732517cbab2993919a2e0d75fa9f0d008",
+        "test": "cpp/tests/test_ir_c_backend_native.cpp",
+        "testBlob": "5de36758dfb90b04b8da73c7ef2fdd14dc29b72a"
+      }
     },
     {
       "batch": 8,
@@ -10264,7 +10336,30 @@
       "blob": "2c5d27da28a3ecfbab6f1b4e2e3915b6b190c7b3",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round104",
+      "note": "Retain B4 address normalization and intrinsic summary behavior while honoring closure of typed control inputs, v1 flags and live unknowns.",
+      "round104Evidence": {
+        "batch": 4,
+        "path": "js/semantics/compat/machine-effects-to-v1.js",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "baseBlob": "a68aa1325f927c1b41f11c0e2524f9e3c2e1cf84",
+        "originalBlob": "1645f5498db7079f888410df487a8bc91c87de91",
+        "testedBlob": "4713db1b56c9fe34b6f9649e1e30f6a310e452a2",
+        "priorBlob": "2c5d27da28a3ecfbab6f1b4e2e3915b6b190c7b3",
+        "replay": "docs/audit/repro-pr-9993-j2-awc.mjs",
+        "replayBlob": "240c2545e37346251dfaf44f12526e86d2396ead",
+        "registeredTest": "tests/machine-effects/compat-lowering.test.mjs",
+        "registeredTestBlob": "6c0a2dc4b3553b6257107c8ddefe6b60f62b9e4d",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "74/238. Base treats unproved/raw RHS as subtrahend. 2/14 address, 0/2 summary, 3/6 control.",
+          "sourceGroups": "155/238. B4 restored signed +/- address including nested absolute (14/14) and intrinsic summaries (2/2), only 3/6 branch controls; drops folded raw RHS.",
+          "priorGroups": "156/238. All B4 address/summary and 4/6 control; binary NOT or future defs admitted. No immediate subtraction.",
+          "repairedGroups": "238/238. Widths 1..64, 320 typed positives + 576 matcher negatives; exact one-bit carry/borrow induction plus emitted word + complement = mask checked by matcher. Ambiguous and stale operands unknown; preserve live C/V as unknown. 14/14 addresses, summary 2/2 and control 6/6. Registered 30 files 57/57 plus J2 compat 5/5; real lifter 2112 arithmetic bundles before/after byte-identical sha256 c42a92905f1ad29a43038375aa71ab4761379b2b9582422eabbb89798059669c.",
+          "registeredTest": "tests/machine-effects/compat-lowering.test.mjs red on 2c5d27da2 OP.UNKNOWN instead of BIN for x + 0xfffffffa + 1; green candidate."
+        }
+      }
     },
     {
       "batch": 7,
@@ -10272,7 +10367,30 @@
       "blob": "2c5d27da28a3ecfbab6f1b4e2e3915b6b190c7b3",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round104",
+      "note": "Recover verified literal-complement subtraction for equal explicitly typed widths, rejecting inexact/stale operands and preserving physical flags as unknown where required. Width-semantic certificate is checked.",
+      "round104Evidence": {
+        "batch": 7,
+        "path": "js/semantics/compat/machine-effects-to-v1.js",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "a68aa1325f927c1b41f11c0e2524f9e3c2e1cf84",
+        "originalBlob": "2eaa9584e0b76b7df3b546fed1a7fef0c6a6d0bb",
+        "testedBlob": "4713db1b56c9fe34b6f9649e1e30f6a310e452a2",
+        "priorBlob": "2c5d27da28a3ecfbab6f1b4e2e3915b6b190c7b3",
+        "replay": "docs/audit/repro-pr-9993-j2-awc.mjs",
+        "replayBlob": "240c2545e37346251dfaf44f12526e86d2396ead",
+        "registeredTest": "tests/machine-effects/compat-lowering.test.mjs",
+        "registeredTestBlob": "6c0a2dc4b3553b6257107c8ddefe6b60f62b9e4d",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "74/238. Base treats unproved/raw RHS as subtrahend. 2/14 address, 0/2 summary, 3/6 control.",
+          "sourceGroups": "147/238. B7 restores 64/64 typed literal complements but admits wrong widths; 0/64 guard groups; 8/14 address, 0/2 summaries, 4/6 control.",
+          "priorGroups": "156/238. All B4 address/summary and 4/6 control; binary NOT or future defs admitted. No immediate subtraction.",
+          "repairedGroups": "238/238. Widths 1..64, 320 typed positives + 576 matcher negatives; exact one-bit carry/borrow induction plus emitted word + complement = mask checked by matcher. Ambiguous and stale operands unknown; preserve live C/V as unknown. 14/14 addresses, summary 2/2 and control 6/6. Registered 30 files 57/57 plus J2 compat 5/5; real lifter 2112 arithmetic bundles before/after byte-identical sha256 c42a92905f1ad29a43038375aa71ab4761379b2b9582422eabbb89798059669c.",
+          "registeredTest": "tests/machine-effects/compat-lowering.test.mjs red on 2c5d27da2 OP.UNKNOWN instead of BIN for x + 0xfffffffa + 1; green candidate."
+        }
+      }
     },
     {
       "batch": 8,
@@ -10280,7 +10398,30 @@
       "blob": "2c5d27da28a3ecfbab6f1b4e2e3915b6b190c7b3",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round104",
+      "note": "Keep B8 unary and memory displacement rules, with stricter current provenance and typed immediate cases from B4/B7.",
+      "round104Evidence": {
+        "batch": 8,
+        "path": "js/semantics/compat/machine-effects-to-v1.js",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "a68aa1325f927c1b41f11c0e2524f9e3c2e1cf84",
+        "originalBlob": "27e6b26e1cc9be1b92b299f4c075ade6dc777ad7",
+        "testedBlob": "4713db1b56c9fe34b6f9649e1e30f6a310e452a2",
+        "priorBlob": "2c5d27da28a3ecfbab6f1b4e2e3915b6b190c7b3",
+        "replay": "docs/audit/repro-pr-9993-j2-awc.mjs",
+        "replayBlob": "240c2545e37346251dfaf44f12526e86d2396ead",
+        "registeredTest": "tests/machine-effects/compat-lowering.test.mjs",
+        "registeredTestBlob": "6c0a2dc4b3553b6257107c8ddefe6b60f62b9e4d",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "74/238. Base treats unproved/raw RHS as subtrahend. 2/14 address, 0/2 summary, 3/6 control.",
+          "sourceGroups": "154/238. B8 unary arity check and 14/14 address; drops literal complements; accepts future and stale defs; 0/2 summaries, 3/6 control.",
+          "priorGroups": "156/238. All B4 address/summary and 4/6 control; binary NOT or future defs admitted. No immediate subtraction.",
+          "repairedGroups": "238/238. Widths 1..64, 320 typed positives + 576 matcher negatives; exact one-bit carry/borrow induction plus emitted word + complement = mask checked by matcher. Ambiguous and stale operands unknown; preserve live C/V as unknown. 14/14 addresses, summary 2/2 and control 6/6. Registered 30 files 57/57 plus J2 compat 5/5; real lifter 2112 arithmetic bundles before/after byte-identical sha256 c42a92905f1ad29a43038375aa71ab4761379b2b9582422eabbb89798059669c.",
+          "registeredTest": "tests/machine-effects/compat-lowering.test.mjs red on 2c5d27da2 OP.UNKNOWN instead of BIN for x + 0xfffffffa + 1; green candidate."
+        }
+      }
     },
     {
       "batch": 8,
@@ -15692,5 +15833,21 @@
     "unresolvedBefore": 16,
     "unresolvedAfter": 8,
     "method": "Replay exact historical and live compiler cases: canonical expression naming and bit-vector obligations, nominal PE typed metadata only, bounded expression display and safe modifiers, and sparse byte-range def-use. Covered runs are scoped; no platform-unknown or malformed executable runtime claim. Existing gate policy unchanged."
+  },
+  "round104": {
+    "parentHead": "315149b39505e36741ae4d3fa469e3e717a6e723",
+    "closedRowIndexes": [
+      54,
+      56,
+      58,
+      59,
+      60,
+      417,
+      418,
+      419
+    ],
+    "unresolvedBefore": 8,
+    "unresolvedAfter": 0,
+    "method": "Complete eight recorded audit rows with historical source replays, independent emitted C oracle, scoped native printer, high-half signed/unsigned arithmetic, and types/flags compatibility tests. This closes the enumerated ledger, not fresh review threads or final merge admission. No CI or generated artifact change."
   }
 }

@@ -226,6 +226,44 @@ function outputsAreDeadTemporaries(operation, options) {
   return outputs.length > 0 && outputs.every((value) => value?.kind === 'temporary' && !outputIsUsed(value, options));
 }
 
+function isIntegerWord(value, bits) {
+  const type = value?.kind === 'temporary' ? value.valueType : value;
+  return (type?.kind === 'bitvector' || type?.kind === 'register') && type.widthBits === bits;
+}
+
+// #9993, docs/audit/repro-pr-9993-j2-awc.mjs: x + 0xfffffffa + 1
+// is x - 5 at 32 bits, not x - 0xfffffffa. Prove the *actual* subtrahend
+// is the same-width complement. The carry/overflow outputs stay unknown.
+function subtractionRhs(operation, options) {
+  const [lhs, raw, carry] = operation.inputs;
+  const out = operation.outputs[0];
+  const bits = valueWidth(out);
+  if (operation.inputs.length !== 3 || carry.kind !== 'bitvector' || carry.widthBits !== 1
+      || !Number.isSafeInteger(bits) || bits <= 0 || bits > 64
+      || (operation.metadata?.widthBits != null && operation.metadata.widthBits !== bits)
+      || !isIntegerWord(out, bits) || !isIntegerWord(raw, bits) || !isIntegerWord(lhs, bits)) return null;
+  if (raw.kind === 'bitvector') {
+    const word = safeBigInt(raw.value);
+    if (word == null) return null;
+    const complement = BigInt.asUintN(bits, ~word);
+    if (word + complement !== (1n << BigInt(bits)) - 1n) return null;
+    return { ...raw, value: complement };
+  }
+  if (raw.kind !== 'temporary') return null;
+  // #9993: NOT(x2); x2 = 7; AWC(x1, tmp, 1) cannot become x1 - x2.
+  // Follow the reaching definition, not the last writer of the whole bundle.
+  const index = options.tempWrites.get(raw.temporaryId);
+  const producer = options.operations[index];
+  if (producer?.kind !== 'value' || opcodeHead(normalizeOpcode(producer.opcode)) !== 'not'
+      || producer.undefinedResult != null || producer.inputs.length !== 1 || producer.outputs.length !== 1
+      || !isIntegerWord(producer.outputs[0], bits) || !isIntegerWord(producer.inputs[0], bits)
+      || (producer.metadata?.widthBits != null && producer.metadata.widthBits !== bits)) return null;
+  const input = producer.inputs[0];
+  if (input.kind === 'temporary' && options.tempWrites.get(input.temporaryId) >= index) return null;
+  if (input.kind === 'register' && options.lastStateWrite >= index) return null;
+  return input;
+}
+
 function addWithCarryOperands(operation, options) {
   const inputs = operation.inputs || [];
   if (inputs.length < 3) return null;
@@ -233,13 +271,7 @@ function addWithCarryOperands(operation, options) {
   const carry = directTargetOf(inputs[2]);
   if (carry !== (subtract ? 1n : 0n)) return null;
 
-  let rhsValue = inputs[1];
-  if (subtract) {
-    if (rhsValue?.kind !== 'temporary') return null;
-    const producer = options.producerByTemporary?.get(String(rhsValue.temporaryId));
-    if (!producer || opcodeHead(normalizeOpcode(producer.opcode)) !== 'not' || !producer.inputs?.[0]) return null;
-    rhsValue = producer.inputs[0];
-  }
+  const rhsValue = subtract ? subtractionRhs(operation, options) : inputs[1];
   const lhs = sourceOf(inputs[0]);
   const rhs = sourceOf(rhsValue);
   return lhs && rhs ? { subtract, lhs, rhs } : null;
@@ -262,7 +294,7 @@ function lowerValue(bundle, operation, options) {
       sub: operands.subtract ? 'sub' : 'add',
       srcs: [operands.lhs, operands.rhs],
     })];
-    const liveFlagOutputs = outputs.slice(1).filter((value) => outputIsUsed(value, options));
+    const liveFlagOutputs = outputs.slice(1).filter((value) => value.kind !== 'temporary' || outputIsUsed(value, options));
     if (liveFlagOutputs.length) {
       out.push(unknownInstruction(bundle, operation, options,
         'add-with-carry-flag-results-not-representable-in-v1', ['flags'], writeFields(liveFlagOutputs)));
@@ -589,7 +621,11 @@ function controlSource(value) {
 function lowerControl(bundle, options, unknownControlAlreadyRepresented) {
   const effect = bundle.controlEffect;
   const base = baseFields(bundle, null, options);
-  const primaryTarget = effect.target ?? (Array.isArray(effect.targets) ? effect.targets[0] : null);
+  // #9993: dynamic target x4 with successors [A,B] is not direct A.
+  // Only an absent conditional target or a singleton direct BR can use [0].
+  const targets = Array.isArray(effect.targets) ? effect.targets : [];
+  const primaryTarget = effect.target ?? (effect.kind === 'conditional-branch'
+    || (effect.kind === 'branch' && targets.length === 1) ? targets[0] : null);
   const target = directTargetOf(primaryTarget);
   const targetSrc = controlSource(primaryTarget);
 
@@ -620,12 +656,10 @@ function lowerControl(bundle, options, unknownControlAlreadyRepresented) {
       const cond = effect.condition;
       const condSrc = controlSource(cond);
       const conditionCode = cond && typeof cond === 'object' ? (cond.conditionCode ?? cond.cond ?? cond.code ?? null) : null;
-      const cbrTargets = Array.isArray(effect.targets) ? effect.targets : [];
-      const cbrTarget = target ?? (cbrTargets.length > 0 ? directTargetOf(cbrTargets[0]) : null);
-      const fallthrough = effect.fallthrough ?? (cbrTargets.length > 1 ? cbrTargets[1] : null);
+      const fallthrough = effect.fallthrough ?? targets[1] ?? null;
       return [{ ...base, op: OP.CBR, kind: conditionCode ? 'cond' : 'cbnz', cond: conditionCode,
-        target: cbrTarget,
-        ...(cbrTargets.length > 0 ? { targets: cbrTargets } : {}),
+        target,
+        ...(targets.length > 0 ? { targets } : {}),
         srcs: condSrc ? [condSrc] : [], fallthrough,
         rawCondition: cond ?? null, architectureControlEffect: effect }];
     }
@@ -648,12 +682,8 @@ function addTemporaryUse(used, value) {
 }
 
 function loweringContext(bundle, options) {
-  const producerByTemporary = new Map();
   const usedTemporaryIds = new Set();
   for (const operation of bundle.operations) {
-    for (const output of operation.outputs || []) {
-      if (output?.kind === 'temporary' && output.temporaryId != null) producerByTemporary.set(String(output.temporaryId), operation);
-    }
     for (const input of operation.inputs || []) addTemporaryUse(usedTemporaryIds, input);
     for (const input of operation.effectSummary?.inputs || []) addTemporaryUse(usedTemporaryIds, input);
     for (const scope of [operation.effectSummary?.memoryRead, operation.effectSummary?.memoryWrite]) {
@@ -668,7 +698,18 @@ function loweringContext(bundle, options) {
   }
   addTemporaryUse(usedTemporaryIds, bundle.controlEffect?.condition);
   addTemporaryUse(usedTemporaryIds, bundle.controlEffect?.fallthrough);
-  return { ...options, producerByTemporary, usedTemporaryIds };
+  return { ...options, operations: bundle.operations, tempWrites: new Map(), lastStateWrite: -1, usedTemporaryIds };
+}
+
+function recordWrites(context, operation, index) {
+  if (operation.kind === 'register-write' || operation.kind === 'flag-write'
+      || operation.kind === 'intrinsic' || operation.kind === 'unknown') context.lastStateWrite = index;
+  const outputs = operation.outputs ?? operation.effectSummary?.outputs
+    ?? (operation.kind.endsWith('-read') ? [operation.value] : []);
+  for (const output of outputs) {
+    if (output.kind === 'temporary') context.tempWrites.set(output.temporaryId, index);
+    else if (output.kind === 'register' || output.kind === 'flag') context.lastStateWrite = index;
+  }
 }
 
 /**
@@ -687,7 +728,11 @@ export function lowerMachineEffectsToLegacyV1(input, options = {}) {
 
   const context = loweringContext(bundle, options);
   const out = [];
-  for (const operation of bundle.operations) out.push(...lowerOperation(bundle, operation, context));
+  for (let i = 0; i < bundle.operations.length; i += 1) {
+    const operation = bundle.operations[i];
+    out.push(...lowerOperation(bundle, operation, context));
+    recordWrites(context, operation, i);
+  }
 
   let unknownControlAlreadyRepresented = false;
   if (bundle.unknownEffects) {

@@ -233,4 +233,41 @@ assert.throws(() => lowerMachineEffectsToLegacyV1(createMachineEffectBundle({
   statePreservation: { proven: true, reason: 'test no-op' },
 })), /unsupported-architecture/);
 
+// PR #9993: the machine RHS is already complemented. Never subtract a raw
+// literal unchanged, or borrow a non-unary, stale or future NOT definition.
+{
+  const negated = tmp('complement', 32);
+  const result = tmp('result', 32);
+  const invert = { kind: 'value', opcode: 'not', inputs: [reg('x2', 32)], outputs: [negated] };
+  const projected = (rhs, before = [], after = []) => lowerMachineEffectsToLegacyV1(exactWithOperations([
+    ...before,
+    { id: 'arith', kind: 'value', opcode: 'add-with-carry', inputs: [reg('x1', 32), rhs, createBitVectorValue(1, 1n)],
+      outputs: [result], metadata: { widthBits: 32, subtract: true } },
+    ...after,
+    { kind: 'register-write', register: reg('x0', 32), value: result },
+  ])).find((item) => item.effectOperationId === 'arith');
+  const folded = projected(createBitVectorValue(32, 0xfffffffan));
+  assert.equal(folded.op, OP.BIN);
+  assert.equal(folded.sub, 'sub');
+  assert.deepEqual(folded.srcs[1], { t: 'imm', bits: 32, value: 5n });
+  assert.equal(projected(negated, [invert]).srcs[1].reg, 'x2');
+  assert.equal(projected(negated, [{ ...invert, inputs: [reg('x2', 32), reg('x3', 32)] }]).op, OP.UNKNOWN);
+  assert.equal(projected(negated, [], [invert]).op, OP.UNKNOWN);
+  assert.equal(projected(negated, [invert, { kind: 'register-write', register: reg('x2', 32), value: createBitVectorValue(32, 0n) }]).op, OP.UNKNOWN);
+  assert.equal(projected(createBitVectorValue(8, 0xfan)).op, OP.UNKNOWN);
+}
+
+// #9993: an enumerated successor set is not a fixed branch destination.
+{
+  const targets = [createBitVectorValue(64, 0x4000n), createBitVectorValue(64, 0x4004n)];
+  for (const controlEffect of [
+    { kind: 'conditional-branch', target: reg('x4'), condition: reg('x5'), targets },
+    { kind: 'indirect', targets },
+  ]) {
+    const [out] = lowerMachineEffectsToLegacyV1(exactWithOperations([], { controlEffect }));
+    assert.equal(out.target, null);
+    assert.deepEqual(out.architectureControlEffect.targets, targets);
+  }
+}
+
 console.log('machine-effects v1 compat lowering: PASS');

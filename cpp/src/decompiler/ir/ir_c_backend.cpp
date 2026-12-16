@@ -2590,7 +2590,12 @@ struct LoweringCtx {
       }
     }
 
-    switch (ins.op) {
+    // ir_expr_simplify.hpp also defines tagged OP_MUL high products. On a
+    // matcher miss use the same wide lowering as OP_MULH, not the low half.
+    // Regression: test_tagged_mulh_fallback in test_ir_c_backend_native.cpp.
+    const bool tagged_mulh = ins.op == OP_MUL &&
+        (ins.subop == kMulSubopUmulh || ins.subop == kMulSubopSmulh);
+    switch (tagged_mulh ? OP_MULH : ins.op) {
       case OP_PARAM:
       case OP_CALLEE_SAVED:
       case OP_PHI:
