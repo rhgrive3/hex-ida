@@ -10038,22 +10038,24 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       ++res.unhandled_op_count;
     func_ast.arm64_frame_bytes = lctx.private_stack_bytes;
     if (frame_tail != kNoVal) {
-      // #10016, test_frame_tail_transfer. The assembly branch needs
-      // an unambiguous external symbol with the platform prefix.
-      char buf[40];
-      const auto len = format_prefixed_hex("sub_", input.insts[frame_tail].imm, buf, sizeof(buf));
-      // ir_naming uses uppercase digits in its default sub_<address>.
+      // #10016 / 4939159354, test_frame_tail_transfer. The tail of
+      // BL; LDP; ADD; B target_func needs the resolved name. A truncated
+      // or sanitized label and a second address with the same spelling
+      // cannot identify an external branch destination.
       const auto* cs = name_table.find_call_by_inst(frame_tail);
-      if (cs && cs->name_len == len) {
-        for (uint32_t j = 4u; j < len; ++j)
-          if (buf[j] >= 'a' && buf[j] <= 'f' && cs->name[j] == buf[j] - 'a' + 'A')
-            buf[j] = cs->name[j];
+      const auto addr = input.insts[frame_tail].imm;
+      char buf[40];
+      const auto symbol = cs && cs->name_len ? hex::StringView(cs->name, cs->name_len)
+          : hex::StringView(buf, format_prefixed_hex("sub_", addr, buf, sizeof(buf)));
+      bool conflict = (cs && (cs->from_user_ctx || cs->from_til) && !cs->exact_identifier) ||
+          symbol == func_ast.name || name_table_has_name(&name_table, symbol.data(), symbol.size());
+      for (uint32_t i = 0u; i < name_table.call_count; ++i) {
+        const auto& other = name_table.calls[i];
+        if (other.target_addr != addr && hex::StringView(other.name, other.name_len) == symbol)
+          conflict = true;
       }
-      const hex::StringView symbol(buf, len);
-      if ((cs && cs->name_len && hex::StringView(cs->name, cs->name_len) != symbol) ||
-          symbol == func_ast.name || name_table_has_name(&name_table, buf, len))
-        ++res.unhandled_op_count;
-      func_ast.arm64_frame_tail = builder.clone_str(symbol);
+      if (conflict) ++res.unhandled_op_count;
+      else func_ast.arm64_frame_tail = builder.clone_str(symbol);
     }
     if (frame_result_load != kNoVal)
       func_ast.arm64_frame_reload = static_cast<uint32_t>(static_cast<int64_t>(frame_size) +

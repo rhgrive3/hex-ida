@@ -1051,7 +1051,10 @@ class CPrinter {
   // Pick once after collecting externs so C and assembly agree.
   hex::StringView private_name(hex::StringView base, hex::StringView tail = {}) {
     const auto taken = [&](hex::StringView name) {
-      if (name == cur_func_->name || name == resolve_emitted_func_name(*cur_func_) ||
+      // #10016 / 4939159354, test_frame_tail_transfer. A tail label
+      // like hex_body_frame_entry has no ordinary C call declaration.
+      if (name == cur_func_->arm64_frame_tail || name == cur_func_->name ||
+          name == resolve_emitted_func_name(*cur_func_) ||
           func_declares_name(*cur_func_, name)) return true;
       for (uint32_t i = 0u; i < call_decls_->count; ++i)
         if (name == call_decls_->names[i]) return true;
@@ -1796,6 +1799,7 @@ class CPrinter {
       }
       record_line(func.entry_addr, func.entry_block);
       const hex::StringView emitted_name = resolve_emitted_func_name(func);
+      if (emitted_name == func.arm64_frame_tail) declaration_conflict_ = true;
       if (func.name == hex::StringView("main", 4u) && emitted_name != func.name &&
           !func_declares_name(func, func.name)) {
         renamed_main_ = emitted_name;

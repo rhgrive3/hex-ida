@@ -7545,7 +7545,8 @@ static void test_x8_active_fp_input() {
 template <size_t N>
 static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
                                     const TilSymbolTable* til = nullptr, uint64_t base = kBase,
-                                    const char* name = nullptr) {
+                                    const char* name = nullptr,
+                                    const hex::decompiler::UserDecompileContext* user = nullptr) {
   hex::Arena out, scratch;
   out.init_fixed(g_site_buf, sizeof(g_site_buf));
   scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -7555,6 +7556,7 @@ static HexStatus recompile_x8_calls(const uint32_t (&words)[N], IrV2Result& r,
   in.base_addr = base;
   in.name = name;
   in.name_len = name ? static_cast<uint32_t>(std::strlen(name)) : 0u;
+  in.user_ctx = user;
   in.til_syms = til;
   in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
   in.output_intent = IrV2OutputIntent::Recompile;
@@ -9098,6 +9100,31 @@ original:
       else probe += ".inst " + std::to_string(word) + "\n";
     }
     run_entry_probe(r.text, probe.c_str(), false, "sub_1000A0");
+    // #10016 / 4939159354. The resolved external name must survive the
+    // assembly branch, including a user override of the TIL symbol.
+    const uint64_t target = kBase + 0x12cu;
+    TilAddrSymbol sym{target, "target_func", 11u};
+    TilSymbolTable til{};
+    til.addr_syms = &sym;
+    til.addr_sym_count = 1u;
+    CHECK(recompile_x8_calls(words, r, &til, kBase, "frame_entry") == HEX_OK && r.validate.ok);
+    CHECK(r.text && std::strstr(r.text, "b \" HEX_A64_SYMBOL(target_func)") &&
+          !std::strstr(r.text, "sub_10012C"));
+    for (size_t at = 0u; (at = probe.find("sub_10012C", at)) != std::string::npos;)
+      probe.replace(at, 10u, "target_func");
+    run_entry_probe(r.text, probe.c_str(), false, "sub_1000A0");
+    hex::decompiler::UserDecompileContext user{};
+    CHECK(user.add_name(target, "hex_body_frame_entry", 20u) == HEX_OK);
+    CHECK(recompile_x8_calls(words, r, &til, kBase, "frame_entry", &user) == HEX_OK && r.validate.ok);
+    CHECK(r.text && std::strstr(r.text, "b \" HEX_A64_SYMBOL(hex_body_frame_entry)") &&
+          std::strstr(r.text, "bl \" HEX_A64_SYMBOL(hex_body_frame_entry_1)"));
+    const std::string truncated(kIrCallSymbolCap, 'a');
+    for (const char* invalid : {"frame_entry", "target-func", "sub_1000A0", "for",
+                                "objc_msgSend$foo:", truncated.c_str()}) {
+      sym = TilAddrSymbol{target, invalid, static_cast<uint32_t>(std::strlen(invalid))};
+      CHECK(recompile_x8_calls(words, r, &til, kBase, "frame_entry") == HEX_ERR_UNSUPPORTED &&
+            !r.validate.ok);
+    }
   }
 }
 
