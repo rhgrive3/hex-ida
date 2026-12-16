@@ -24,7 +24,7 @@
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
-    "unresolved": 35,
+    "unresolved": 30,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -171,7 +171,10 @@
     "contract_reconciled_round97": 1,
     "bounded_execution_repaired_round98": 3,
     "bounded_execution_retained_round98": 3,
-    "contract_reconciled_round98": 2
+    "contract_reconciled_round98": 2,
+    "bounded_execution_repaired_round99": 2,
+    "bounded_execution_retained_round99": 1,
+    "contract_reconciled_round99": 2
   },
   "batches": {
     "4": {
@@ -4423,7 +4426,17 @@
       "blob": "33d523eb041e31b51c1ac8eb1a60991ba2d89e13",
       "priorStatus": "review",
       "unresolvedEdits": 11,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round99",
+      "note": "B7 base/source plus live public-linker replay: 308 trials on low/high addresses and 3 range controls per revision. Restored full bounds checking for overlapping function metadata (2^53+1), indexed access and shared unconditional-transfer classification. Fixed B7 post-index semantics rather than carrying its offset mistake: read the unshifted base before writeback; pre-index uses the signed displacement. tests/wasm-xref-linker.test.mjs 11/13 before -> 13/13 after; all six isolated mutations rejected. Read-only metadata, no execution.",
+      "round99Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 7 original diff 64aa023df..53890d15dd9f -- js/analysis/wasm-xref-linker.js",
+        "baseBlob": "a81a76a2689d5361e2c59e03b17e1763abf69e21",
+        "originalBlob": "d8067fc2ba4d6ceebc51effc179f5e30d233914b",
+        "testedBlob": "4ad708e496b76d6ce89798c01885777ab1b2a73d",
+        "replay": "docs/audit/repro-pr-9993-row203-204-xrefs.mjs",
+        "matrix": "B7 base/source plus live public-linker replay: 308 trials on low/high addresses and 3 range controls per revision. Restored full bounds checking for overlapping function metadata (2^53+1), indexed access and shared unconditional-transfer classification. Fixed B7 post-index semantics rather than carrying its offset mistake: read the unshifted base before writeback; pre-index uses the signed displacement. tests/wasm-xref-linker.test.mjs 11/13 before -> 13/13 after; all six isolated mutations rejected. Read-only metadata, no execution."
+      }
     },
     {
       "batch": 8,
@@ -4431,7 +4444,17 @@
       "blob": "33d523eb041e31b51c1ac8eb1a60991ba2d89e13",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round99",
+      "note": "B8 base/source plus live public-linker replay: 256 page-lifetime combinations per revision across ordinary integer and floating-point single/pair load/store, base, rt, rt2 and unrelated GP lanes, low numeric and wide BigInt paths. Base leaves stale pages on fast pre/post writes; source/live expire on writeback while non-updating FP accesses leave same-number GP hints intact. Shared matrix has 308 trials and 3 range controls per revision, plus 13/13 current tests.",
+      "round99Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- js/analysis/wasm-xref-linker.js",
+        "baseBlob": "a81a76a2689d5361e2c59e03b17e1763abf69e21",
+        "originalBlob": "72c77662996ce7d58dec4977cf930041217577f0",
+        "testedBlob": "4ad708e496b76d6ce89798c01885777ab1b2a73d",
+        "replay": "docs/audit/repro-pr-9993-row203-204-xrefs.mjs",
+        "matrix": "B8 base/source plus live public-linker replay: 256 page-lifetime combinations per revision across ordinary integer and floating-point single/pair load/store, base, rt, rt2 and unrelated GP lanes, low numeric and wide BigInt paths. Base leaves stale pages on fast pre/post writes; source/live expire on writeback while non-updating FP accesses leave same-number GP hints intact. Shared matrix has 308 trials and 3 range controls per revision, plus 13/13 current tests."
+      }
     },
     {
       "batch": 4,
@@ -7315,7 +7338,29 @@
       "blob": "6ea4e91247fa91bfe7f4029d84f905ac28a9cc6a",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round99",
+      "note": "Retain both control-flow arms when destination widths disagree without an explicit conversion. Existing explicit truncation remains useful and still prunes the provably false edge. Reproduced the legacy condition with unknown and concrete inputs.",
+      "round99Evidence": {
+        "batch": 7,
+        "path": "js/decompiler/phase8/sccp.js",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "8ea37d848c8e74bab34445e325a69f58fdca46fe",
+        "originalBlob": "b3c2ae8005d09944ab4095d35e3f616c39171d60",
+        "testedBlob": "6ea4e91247fa91bfe7f4029d84f905ac28a9cc6a",
+        "priorBlob": "6ea4e91247fa91bfe7f4029d84f905ac28a9cc6a",
+        "replay": "docs/audit/repro-pr-9993-j2-phase8.mjs",
+        "replayBlob": "eff8a67348e990638fd8c9e805e458fb95a2a2a7",
+        "registeredTest": "tests/phase8/scalar/sccp.test.mjs",
+        "registeredTestBlob": "9bb6107f5c597ef7df9f4493cb34fdb37737a4a6",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "1/3. Product/compatibility range and projected constant leak 16 bits through 1-bit destination in malformed AND.",
+          "sourceGroups": "2/3. B7 fixes destination width but invents truncation only on unknown input. AND16(x,0) declared u1, no cast: B7 prunes one branch when x opaque, both arms remain when x=1.",
+          "priorGroups": "3/3. Keep current full destination range on missing casts, whether constant or opaque. Explicit truncation prunes exactly the false-predicate true edge for both inputs; explicit mask 15 and trunc preserves [0,15]. 432 binary products (1/8/16/32/64/128), origin and one-bit comparison tested. Third provenance argument to truncateFact ignored; 2 and 3 arguments give identical facts.",
+          "registeredTest": "73/73 across SCCP, structuring/edge-accounting, structuring-edge-indexing, sccp-switch-case-indexing with row 318."
+        }
+      }
     },
     {
       "batch": 8,
@@ -7323,7 +7368,30 @@
       "blob": "60eae479bed92e1431fe1a1e01761450dd242fd9",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round99",
+      "note": "Per-pass index only explicitly provided iterable post-dominator facts; preserve minimum common member, arm joins and ipdom fallback. Array observations fall from 512 to 1 without caching implicit chains or changing the next pass.",
+      "round99Evidence": {
+        "batch": 8,
+        "path": "js/decompiler/phase8/structuring.js",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "0c4473179dfc8b2c4eff2a43bc86dbf3b7d86443",
+        "originalBlob": "4b2097ca6c136f4f0a18954a58489135e9a25d9c",
+        "testedBlob": "93b771a8bf73e2108355913a57b525d08754d7b2",
+        "priorBlob": "60eae479bed92e1431fe1a1e01761450dd242fd9",
+        "replay": "docs/audit/repro-pr-9993-j2-phase8.mjs",
+        "replayBlob": "eff8a67348e990638fd8c9e805e458fb95a2a2a7",
+        "registeredTest": "tests/performance/structuring-edge-indexing.test.mjs",
+        "registeredTestBlob": "05b6b085cb6b44347eeed10411bff5dc8c81c571",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "1/4. Wrong break for mismatched guard target, quadratic array walks and skipped arm joins.",
+          "sourceGroups": "3/4: historical B8 fixes guard and quadratic intersection but wrongly rejects a join at either arm; no ipdom fallback.",
+          "priorGroups": "3/4: correct arm join, unknown ipdom and guard; 512 walks of RHS on four edges and 128 candidates.",
+          "repairedGroups": "4/4. Pass-local raw iterable indexing, exact min intersection including arm and no retained expanded chains. Replayed 1,024 mixed array/set pairs, five exit patterns and ipdom-only fallback. RHS walks 512→1.",
+          "registeredTest": "Repeated reads [4,20] before, [1,1] after and [2,2] after a second pass consuming modified arrays. 73/73 in four registered suites."
+        }
+      }
     },
     {
       "batch": 4,
@@ -9291,7 +9359,17 @@
       "blob": "662f746e95769b8130e4c24ee89066cd6f9f5a77",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "contract_reconciled_round99",
+      "note": "B4 base/source/live differential over 46 legal modules checked by WebAssembly.validate and parseWasm, no instantiation. Source/live type 23 additional operations (typed select, narrow i64 memory widths and alignments, size/grow, eqz); 16 unsupported literal/reference/bulk/SIMD/atomic prefixes preserve the subsequent typed select while remaining partial. Four br_table cases include both polymorphic label orders; 3 unchanged controls. Two unfinished editor float literals retain partial rather than B4 throw, per existing #3934. #3884/#3939/#3934 suites pass on current host. This covers memory32, not memory64.",
+      "round99Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- js/managed/wasm/validator.js",
+        "baseBlob": "87294d65858ae032630eb14a2633d137f5b74467",
+        "originalBlob": "befea0bb80b70335e59aaea573edfe4bdb9983c4",
+        "testedBlob": "662f746e95769b8130e4c24ee89066cd6f9f5a77",
+        "replay": "docs/audit/repro-pr-9993-row390-validation.mjs",
+        "matrix": "B4 base/source/live differential over 46 legal modules checked by WebAssembly.validate and parseWasm, no instantiation. Source/live type 23 additional operations (typed select, narrow i64 memory widths and alignments, size/grow, eqz); 16 unsupported literal/reference/bulk/SIMD/atomic prefixes preserve the subsequent typed select while remaining partial. Four br_table cases include both polymorphic label orders; 3 unchanged controls. Two unfinished editor float literals retain partial rather than B4 throw, per existing #3934. #3884/#3939/#3934 suites pass on current host. This covers memory32, not memory64."
+      }
     },
     {
       "batch": 4,
@@ -15234,5 +15312,18 @@
     "unresolvedBefore": 43,
     "unresolvedAfter": 35,
     "method": "Three source-separated Astra audits verified exact historical changes against current modules. Integration independently reran mixed comparison failures/proofs, live host decoder replay and affected native tests under ASan/UBSan (LSan not run); original snapshot executions documented in replay receipts. Scope excludes wider corpus coverage and any platform-ambiguous AMD decoder behavior."
+  },
+  "round99": {
+    "parentHead": "d6e2741b029b65ae5830242b6bc8850f54a49248",
+    "closedRowIndexes": [
+      203,
+      204,
+      317,
+      318,
+      390
+    ],
+    "unresolvedBefore": 35,
+    "unresolvedAfter": 30,
+    "method": "Separate bounded ordinary-operation replays for indexed metadata, explicit-width inference and structuring, plus parsed legal WebAssembly memory32 operations (not executed). Independent integration reran the registered same-scope tests and the node replays; existing partial editor behavior retained. No broader coverage or platform support claim."
   }
 }
