@@ -17,7 +17,7 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 65,
+    "unresolved": 55,
     "contract_reconciled_round91": 5,
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
@@ -145,6 +145,8 @@
     "bounded_execution_repaired_round54": 1,
     "bounded_execution_retained_round4": 3,
     "limited_execution_retained_round3": 3,
+    "bounded_execution_retained_round95": 4,
+    "contract_reconciled_round95": 5,
     "contract_reconciled_round11": 3,
     "bounded_execution_retained_round11": 1,
     "bounded_execution_retained_round10": 2,
@@ -158,6 +160,7 @@
     "bounded_execution_retained_round14": 1,
     "bounded_execution_retained_round42": 1,
     "bounded_execution_repaired_round30": 1,
+    "superseded_by_wasm_round95": 1,
     "bounded_execution_retained_round16": 1,
     "contract_reconciled_round75": 4
   },
@@ -11353,10 +11356,20 @@
       "blob": "641b1aea420cb89150b0f607be933bd8ec81bd40",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round95",
       "round3Id": "n43",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "B4 base/source/live matrix: cyclic delta clone -> self:null while shared subobjects are still cloned; null model/options accepted by exportCHeader/exportInteropJson/exportDwarfSummaryJson/exportFridaSnippet/exportBinExport2 (base TypeError); bigint/null/string member offsets sorted safely; bfLsb bigint/null -> bitOffset 5/0; object DWARF summary over 8 MiB -> size-cap error; updatedAt \"\" -> now; bigint architecture serialisable. Static: download link teardown with revoke-on-failure (now recordFallback-owned catches) and BinExport section size > 2^53 kept exact.",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- js/ui/export-interop.js",
+        "baseBlob": "4e2f3ed23d599061f844adb75885c8c49b598436",
+        "originalBlob": "57c78a1eb86c9f34d91b6e41c2fcd313c1be8da6",
+        "testedBlob": "f7dcd1bb50bff0c39da3c567d2df4523239e935e",
+        "replay": "docs/audit/repro-pr-9993-row483-export-interop.mjs",
+        "matrix": "B4 base/source/live matrix: cyclic delta clone -> self:null while shared subobjects are still cloned; null model/options accepted by exportCHeader/exportInteropJson/exportDwarfSummaryJson/exportFridaSnippet/exportBinExport2 (base TypeError); bigint/null/string member offsets sorted safely; bfLsb bigint/null -> bitOffset 5/0; object DWARF summary over 8 MiB -> size-cap error; updatedAt \"\" -> now; bigint architecture serialisable"
+      }
     },
     {
       "batch": 5,
@@ -11403,10 +11416,20 @@
       "blob": "641b1aea420cb89150b0f607be933bd8ec81bd40",
       "priorStatus": "review",
       "unresolvedEdits": 10,
-      "status": "unresolved",
+      "status": "contract_reconciled_round95",
       "round3Id": "n48",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Retained by execution: sanitizeCFunctionSigStrict without a VA or with a bigint VA (base TypeError); importHexDbDeltaBundle keeps architecture/updatedAt/resume/projectAnnotations; Frida RVA > 2^53 -> ptr(\"0x..\"). Reconciled: (a) B8 made validateInteropJson/validateHexDbDeltaBundle accept raw-bigint objects; live keeps the T7-09 contract (tests/fe-sweep-r1-track-07.test.mjs:476, tests/ux-persistence-recovery-interop.test.mjs:192). (b) Unsafe bigint offsets: B8 mapped them to 0, live places the member at the layout cursor, and neither emits a rounded offset or a giant pad. (c) BinExport size > 2^53: B8 returned a hex string plus sizeBigInt, live keeps the exact bigint (static).",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- js/ui/export-interop.js",
+        "baseBlob": "d4ca37f618100f6a70652d52f7a25db69872b490",
+        "originalBlob": "69a39adf5252f8c8cf72698d2ec839399e5f0dbc",
+        "testedBlob": "f7dcd1bb50bff0c39da3c567d2df4523239e935e",
+        "replay": "docs/audit/repro-pr-9993-row486-487-export-interop.mjs",
+        "matrix": "Retained by execution: sanitizeCFunctionSigStrict without a VA or with a bigint VA (base TypeError); importHexDbDeltaBundle keeps architecture/updatedAt/resume/projectAnnotations; Frida RVA > 2^53 -> ptr(\"0x..\")"
+      }
     },
     {
       "batch": 9,
@@ -11414,10 +11437,20 @@
       "blob": "641b1aea420cb89150b0f607be933bd8ec81bd40",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved",
+      "status": "contract_reconciled_round95",
       "round3Id": "n2",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Retained by execution: sanitizeCFunctionSigStrict via formatHexVa (sub_1000 for 0x1000n); overlapping struct members emitted as comments with a monotonic layout (identical to the B9 source); updatedAt string/finite preserved on import; Frida ptr(). Reconciled: the B9 bigint replacer in validateInteropJson is not taken (T7-09 raw-BigInt contract, as row 486).",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 9 original diff a9730140e..a38f600c5983 -- js/ui/export-interop.js",
+        "baseBlob": "ff3498cd6f317629975ad0c2a1d183be62a602b3",
+        "originalBlob": "f96429510d5f3c2977412bad456d0d3899bf72a9",
+        "testedBlob": "f7dcd1bb50bff0c39da3c567d2df4523239e935e",
+        "replay": "docs/audit/repro-pr-9993-row486-487-export-interop.mjs",
+        "matrix": "Retained by execution: sanitizeCFunctionSigStrict via formatHexVa (sub_1000 for 0x1000n); overlapping struct members emitted as comments with a monotonic layout (identical to the B9 source); updatedAt string/finite preserved on import; Frida ptr()"
+      }
     },
     {
       "batch": 4,
@@ -11533,10 +11566,20 @@
       "blob": "7f4d7eb41721fb221c6195983a9c8e76b637bfc5",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round95",
       "round3Id": "n16",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "Harness from tests/patch-studio-ui.test.mjs. B7 base: `b _check` -> ✗ (no resolver passed). B7 source and live: ✓ via the default app.symbols resolver (live inlines it, and hooks.resolveSymbol still wins). Static: moveTo Math.trunc and ceil(bytes/4) at both call sites, tightened in live with isSafeInteger and a boundary check.",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 7 original diff 64aa023df..53890d15dd9f -- js/ui/inline-patch.js",
+        "baseBlob": "3c7cee9bb7cc44553568e044148d57d61009a972",
+        "originalBlob": "63430300a15d097722607503c714caafddf93ade",
+        "testedBlob": "2ede460bff33149c9b2c4816b9404d9511e53d8f",
+        "replay": "docs/audit/repro-pr-9993-row493-494-inline-patch.mjs",
+        "matrix": "Harness from tests/patch-studio-ui.test.mjs"
+      }
     },
     {
       "batch": 8,
@@ -11544,10 +11587,20 @@
       "blob": "7f4d7eb41721fb221c6195983a9c8e76b637bfc5",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved",
+      "status": "contract_reconciled_round95",
       "round3Id": "n35",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "B8 base: a superseded pending open still mounts a second editor (first=true, 2 editors). B8 source and live: first=false, second=true, 1 editor (openSeq, plus an app.viewer identity/disposed check in live). Static: render n=ceil(bytes/4) retained. Not taken: calling hooks.fallback when the mode changes during the frame wait. tests/patch-studio-ui.test.mjs (\"mode changes invalidate a pending editor\") requires a silent false.",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- js/ui/inline-patch.js",
+        "baseBlob": "3c7cee9bb7cc44553568e044148d57d61009a972",
+        "originalBlob": "3e6b4135b53eadfa87ebe43558359c5466264b85",
+        "testedBlob": "2ede460bff33149c9b2c4816b9404d9511e53d8f",
+        "replay": "docs/audit/repro-pr-9993-row493-494-inline-patch.mjs",
+        "matrix": "B8 base: a superseded pending open still mounts a second editor (first=true, 2 editors)"
+      }
     },
     {
       "batch": 4,
@@ -11904,10 +11957,20 @@
       "blob": "eada6b9ef59298f747686d6d1d0e291c2f655d15",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round95",
       "round3Id": "n40",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "B4 base/source/live: null options accepted by patchQuickActions/buildPatchInput/planPatchPreview; hex mode rejects non-hex tokens (live also rejects odd-length 0x tokens that the source glued together); a 6-byte preview reports 6 bytes and zero-pads .inst 0x0000bbaa (base reported 8); non-Uint8Array bytes and non-array originals tolerated.",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- js/ui/patch-studio-model.js",
+        "baseBlob": "e8ac62f01ceb695e13140fcd5e504b68c58b7c99",
+        "originalBlob": "96d50676e8d95f6966ef97eb0b08d237fdd3ac25",
+        "testedBlob": "0ce936c7b71b7cdbe9875455e8aac2996c909a0b",
+        "replay": "docs/audit/repro-pr-9993-row511-patch-studio-model.mjs",
+        "matrix": "B4 base/source/live: null options accepted by patchQuickActions/buildPatchInput/planPatchPreview; hex mode rejects non-hex tokens (live also rejects odd-length 0x tokens that the source glued together); a 6-byte preview reports 6 bytes and zero-pads .inst 0x0000bbaa (base reported 8); non-Uint8Array bytes and non-array originals tolerated."
+      }
     },
     {
       "batch": 5,
@@ -12703,7 +12766,17 @@
       "blob": "9e9475f61a3455d4d749396629a5c2e6071421eb",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round95",
+      "note": "Live retains every B4 hunk by execution: LDAPR/LDAPUR/STLUR -> ATOMIC with memory, LDRAA/LDRAB -> LOAD offset/pre, signed loads carry signed/signExtendTo (bytes), UDF #0 -> TRAP, PACGA/PACIA/AUTIB -> SYS (base: OTHER/SHIFT). Not taken: looksLikeEnd(ERETAA)=true, which conflicts with tests/issue-4180-words-pac-branch-terminators.test.mjs:101 (end-candidate truth must agree with the classifier). Out of scope: C++ hex_arm64_looks_like_end still treats ERET as an end.",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- js/words.js",
+        "baseBlob": "e8f726bf5ed204e7ff1737dda8d294b871a7c2e2",
+        "originalBlob": "5e83eab59173eb5ed7510c12bab29fe2f5f3e9ce",
+        "testedBlob": "766c35cacdfd754dd134c4bd00fa97f04a94f1d7",
+        "replay": "docs/audit/repro-pr-9993-row545-546-words.mjs",
+        "matrix": "Live retains every B4 hunk by execution: LDAPR/LDAPUR/STLUR -> ATOMIC with memory, LDRAA/LDRAB -> LOAD offset/pre, signed loads carry signed/signExtendTo (bytes), UDF #0 -> TRAP, PACGA/PACIA/AUTIB -> SYS (base: OTHER/SHIFT)"
+      }
     },
     {
       "batch": 6,
@@ -12711,7 +12784,17 @@
       "blob": "9e9475f61a3455d4d749396629a5c2e6071421eb",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round95",
+      "note": "Live retains the B6 hunks by execution: RETAA/RETAB -> RET, PAC words -> SYS (internal isPacWord), LDRAA in classifyMemoryKind, looksLikeEnd(BR)=looksLikeEnd(BRK)=true. Not taken: looksLikeEnd(ERETAA)=true (#4180 contract, as row 545).",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 6 original diff c0c2d426c..2544ec0872fd -- js/words.js",
+        "baseBlob": "e8f726bf5ed204e7ff1737dda8d294b871a7c2e2",
+        "originalBlob": "b82bfa4d5d9e13e5327e3270163411b21548ca65",
+        "testedBlob": "766c35cacdfd754dd134c4bd00fa97f04a94f1d7",
+        "replay": "docs/audit/repro-pr-9993-row545-546-words.mjs",
+        "matrix": "Live retains the B6 hunks by execution: RETAA/RETAB -> RET, PAC words -> SYS (internal isPacWord), LDRAA in classifyMemoryKind, looksLikeEnd(BR)=looksLikeEnd(BRK)=true"
+      }
     },
     {
       "batch": 8,
@@ -12719,7 +12802,17 @@
       "blob": "9e9475f61a3455d4d749396629a5c2e6071421eb",
       "priorStatus": "review",
       "unresolvedEdits": 10,
-      "status": "unresolved"
+      "status": "superseded_by_wasm_round95",
+      "note": "Owner decision 2026-12-16: JS code that has a C++/WASM replacement is out of production scope. js/words.js classification is replaced by hex_arm64_classify_word on the WASM path. The B8 classification hunks that never took effect (NEON LD1-4/ST1-4/LD1R-4R struct decode, ADC/SBC via the defined-but-uncalled isAdcSbc) were ported, checked and then discarded unmerged: llvm-mc-18 oracle 0 mismatches over 23,383 NEON and 30,007 ADC/SBC sampled words, 0 classify diffs vs C++ apart from EXTR, and no change to 118 words-related test exits. EXTR/ROR stays OTHER on purpose (worker-kind-fix.js canonicalises it; tests/scan-parallel-equivalence.test.mjs 1.4). Other B8 hunks: decodeWord target/memory for all kinds is retained (only additive signed/signExtendTo/release fields differ); the stnp/ldr-literal fixes are retained; bare/j BTI as a prologue is excluded by tests/binary/elf-bti-and-tail-callees.test.mjs:37; ERET is per the #4180 contract.",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- js/words.js",
+        "baseBlob": "e8f726bf5ed204e7ff1737dda8d294b871a7c2e2",
+        "originalBlob": "aee48c9174e9ff04bcb89af4e862e3844e540328",
+        "testedBlob": "766c35cacdfd754dd134c4bd00fa97f04a94f1d7",
+        "replay": null,
+        "matrix": "Owner decision 2026-12-16: JS code that has a C++/WASM replacement is out of production scope"
+      }
     },
     {
       "batch": 9,
@@ -12727,7 +12820,17 @@
       "blob": "9e9475f61a3455d4d749396629a5c2e6071421eb",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round95",
+      "note": "Executed with stub bridge/engine modules through real js/words.js (node --experimental-vm-modules). Live and the B9 source both retry initWasmBridge after a failed import and record arm64_decode:scratch_oom / wasm_status_3 / wasm_exception(isWasmTrap) / js_exception. Both invalidate the engine on a WebAssembly.RuntimeError, run scratch_reset in finally, and return the JS classifier result. The B9 base fails: 1 import attempt, no telemetry. The B9 try{}catch{} wrappers around recordFallback/invalidate are dropped under the silent-catch policy. Neither callee throws: wasm-telemetry.js already guards its observers.",
+      "round95Evidence": {
+        "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+        "scope": "batch 9 original diff a9730140e..a38f600c5983 -- js/words.js",
+        "baseBlob": "01e2466ddcfacb414dec26368ed40aaa6f3136cd",
+        "originalBlob": "b9c423c885db923c31330cfc1ada591ece53e067",
+        "testedBlob": "766c35cacdfd754dd134c4bd00fa97f04a94f1d7",
+        "replay": "docs/audit/repro-pr-9993-row548-words-bridge.mjs",
+        "matrix": "Executed with stub bridge/engine modules through real js/words.js (node --experimental-vm-modules)"
+      }
     },
     {
       "batch": 5,
@@ -14777,5 +14880,23 @@
       "tools/validation/no-silent-catch.mjs baseline is stale at the PR head (counts decreased in files outside this lane).",
       "js/binary/pe-loader-core.js peInstructionAlignment(): ARM64EC/ARM64X get alignment 1, inconsistent with pe.js seedValidatedEntrypoint (4) despite the mirror comments; candidate regression from the B6 refactor (row 243/244, unresolved)"
     ]
+  },
+  "round95": {
+    "parentHead": "ce2cc4039da63904bef6bba20a60e5eb54bdbc77",
+    "closedRowIndexes": [
+      483,
+      486,
+      487,
+      493,
+      494,
+      511,
+      545,
+      546,
+      547,
+      548
+    ],
+    "unresolvedBefore": 66,
+    "unresolvedAfter": 56,
+    "method": "Processed by the integrating agent directly (no lane), 10 rows per round. For each row the original batch patch was recovered and every behavioural hunk was run against the batch base, the batch source blob and live code (replays under docs/audit/). Hunks conflicting with a live tested contract are recorded as reconciled with the test reference. Owner decision 2026-12-16: JS whose function has a C++/WASM replacement is out of production scope; such hunks are marked superseded_by_wasm and not ported."
   }
 }
