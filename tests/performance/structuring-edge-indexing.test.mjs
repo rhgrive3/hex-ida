@@ -82,8 +82,12 @@ test('#9993 B8 shared post-dominators consume each array once per pass and keep 
     let facts;
     const analysis = new Map([['cfg', {blocks}], ['dominators', {postDominators,ipdom}]]);
     runStructuringPass({analysis}, {}, {stage:(_, value)=>{ facts=value; }});
-    assert.equal(facts.edges.length, 4);
-    return facts.edges;
+    // Check both arms of each conditional, not unrelated accounting edges.
+    return [[0,1], [0,2], [3,1], [3,2]].map(([from, to]) => {
+      const edge = facts.edges.find(e => e.from === from && e.to === to);
+      assert.ok(edge, `missing conditional edge ${from}->${to}`);
+      return edge;
+    });
   };
   const visits = [0,0];
   const observed = (values, i) => {

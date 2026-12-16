@@ -257,17 +257,30 @@ assert.throws(() => lowerMachineEffectsToLegacyV1(createMachineEffectBundle({
   assert.equal(projected(createBitVectorValue(8, 0xfan)).op, OP.UNKNOWN);
 }
 
-// #9993: an enumerated successor set is not a fixed branch destination.
+// #9993: conditional targets are ordered taken/fallthrough arms; an
+// indirect successor set is not a fixed destination.
 {
   const targets = [createBitVectorValue(64, 0x4000n), createBitVectorValue(64, 0x4004n)];
-  for (const controlEffect of [
-    { kind: 'conditional-branch', target: reg('x4'), condition: reg('x5'), targets },
-    { kind: 'indirect', targets },
-  ]) {
+  const lower = (controlEffect) => {
     const [out] = lowerMachineEffectsToLegacyV1(exactWithOperations([], { controlEffect }));
-    assert.equal(out.target, null);
     assert.deepEqual(out.architectureControlEffect.targets, targets);
-  }
+    return out;
+  };
+  const conditional = { kind: 'conditional-branch', condition: reg('x5'), targets };
+  const ordered = lower(conditional);
+  assert.equal(ordered.op, OP.CBR);
+  assert.equal(ordered.target, 0x4000n);
+  assert.deepEqual(ordered.fallthrough, targets[1]);
+
+  // An explicit dynamic target takes precedence over the ordered fallback.
+  const dynamic = lower({ ...conditional, target: reg('x4') });
+  assert.equal(dynamic.target, null);
+  assert.deepEqual(dynamic.architectureControlEffect.target, reg('x4'));
+
+  const indirect = lower({ kind: 'indirect', targets });
+  assert.equal(indirect.op, OP.BR);
+  assert.equal(indirect.indirect, true);
+  assert.equal(indirect.target, null);
 }
 
 console.log('machine-effects v1 compat lowering: PASS');

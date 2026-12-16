@@ -759,6 +759,23 @@ function checkShortMetadata(encoding, slots, withHeader, count) {
     assert.equal(result.engine, engine);
     assert.equal(result.truncated, false);
     assert.deepEqual(result.vtables, expected, encoding + ' ' + slots + ' ' + engine);
+    if (withHeader && slots === 'a0a') {
+      // Public records describe a span, not a list of decoded functions.
+      // The last function is in physical slot 2, not compacted into slot 1.
+      const { vtableOff, entryCount } = result.vtables[0];
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const last = vtableOff + (entryCount - 1) * width;
+      const lastVa = relative
+        ? dataVa + BigInt(last) + BigInt(view.getInt32(last, true))
+        : imageBase + view.getBigUint64(last, true);
+      assert.equal(relative ? BigInt(view.getInt32(vtableOff + width, true))
+                            : view.getBigUint64(vtableOff + width, true), 0n);
+      assert.equal(lastVa, firstFnVa + 32n);
+      // Excluding only the final target must invalidate the single-null run.
+      const excluded = scanVtables(bytes, baseOpts({ ...opts, engine, textHi: lastVa }));
+      assert.equal(excluded.engine, engine);
+      assert.deepEqual(excluded.vtables, []);
+    }
   }
 }
 

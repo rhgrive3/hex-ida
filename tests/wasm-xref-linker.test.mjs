@@ -411,12 +411,14 @@ test('203. an overlapping outer function end must survive without numeric roundi
   const end = 2n**53n + 1n;
   for (const outerEnd of [0x2000n, end-2n, end]) {
     const functions = normalizeFunctions([
-      {start:0x1000n,end:outerEnd,name:'outer'}, {start:0x1010n,end:0x1020n,name:'inner'},
+      {start:0x1010n,end:0x1020n,name:'inner'}, {start:0x1000n,end:outerEnd,name:'outer'},
     ]);
-    assert.equal(functions[0].end,outerEnd);
+    const outer = functions.findIndex(fn => fn.name === 'outer');
+    assert.notEqual(outer, -1, 'normalization must preserve the outer function');
+    assert.equal(functions[outer].end,outerEnd);
     const meta = functions[Symbol.for('hex.normalizedFunctions')];
     assert.equal(meta.safe53,outerEnd < 2n**53n);
-    if (meta.safe53) assert.equal(BigInt(meta.endsNum[0]),outerEnd);
+    if (meta.safe53) assert.equal(BigInt(meta.endsNum[outer]),outerEnd);
     else assert.equal(meta.endsNum,null);
   }
 });
