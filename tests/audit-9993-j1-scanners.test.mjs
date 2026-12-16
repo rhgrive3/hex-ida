@@ -68,3 +68,41 @@ test('PR9993-B8-133: anchor fallback names a stripped function from its constant
   const none = await run([{ vaHex: '0x100100800', name: 'sub_100100800', size: 64 }]);
   assert.equal(none.named, 0);
 });
+
+// PR9993-B8-135: gunzipWithLimit must decode every member of a multi-member
+// gzip stream (RFC 1952 §2.2) and must not turn a 1-byte non-gzip payload into
+// an empty pack. Input: gzip(100 random bytes) || gzip('hello' x 5000).
+// Expected: 25,100 bytes equal to the concatenation. Unmodified PR head: 100
+// bytes (second member silently dropped) and Uint8Array(0) for [0x41].
+// A cut or corrupt member (checked against its CRC32/ISIZE trailer) throws.
+test('PR9993-B8-135: hub gunzip keeps every gzip member and rejects 1-byte input', async () => {
+  const { gzipSync } = await import('node:zlib');
+  const { gunzipWithLimit } = await import('../js/analysis/signature/hexsig-hub-loader.js');
+  const first = Uint8Array.from({ length: 100 }, (_, i) => (i * 37 + 11) & 0xff);
+  const second = new TextEncoder().encode('hello'.repeat(5000));
+  const multi = new Uint8Array([...gzipSync(first), ...gzipSync(second)]);
+  const out = gunzipWithLimit(multi, 200000);
+  assert.equal(out.length, first.length + second.length);
+  assert.deepEqual(out.subarray(0, 100), first);
+  assert.deepEqual(out.subarray(100), second);
+  assert.throws(() => gunzipWithLimit(new Uint8Array([0x41]), 200000), /truncated or invalid gzip input/);
+  assert.throws(() => gunzipWithLimit(new Uint8Array([0x1f]), 200000), /truncated gzip/);
+  // Limits still apply across members, and a deflate stream cut mid-block fails closed.
+  assert.throws(() => gunzipWithLimit(multi, 25000), RangeError);
+  const single = gzipSync(Uint8Array.from({ length: 40000 }, (_, i) => (i * 7919) & 0xff));
+  assert.equal(gunzipWithLimit(single, 200000).length, 40000);
+  assert.throws(() => gunzipWithLimit(single.subarray(0, single.length >> 1), 200000));
+  // The final=false flush alone returned 2,741 of 30,000 bytes for this
+  // half-length member; member trailers (CRC32/ISIZE) are verified instead.
+  const repetitive = gzipSync(Uint8Array.from({ length: 30000 }, (_, i) => (i * 2654435761) >>> 24));
+  assert.equal(gunzipWithLimit(repetitive, 200000).length, 30000);
+  assert.throws(() => gunzipWithLimit(repetitive.subarray(0, repetitive.length >> 1), 200000), /trailer|truncated/);
+  assert.throws(() => gunzipWithLimit(repetitive.subarray(0, repetitive.length - 8), 200000), /trailer|truncated/);
+  const corrupt = Uint8Array.from(repetitive);
+  corrupt[corrupt.length - 6] ^= 1;
+  assert.throws(() => gunzipWithLimit(corrupt, 200000), /trailer/);
+  const cutSecond = new Uint8Array([...gzipSync(first), ...repetitive.subarray(0, repetitive.length - 3)]);
+  assert.throws(() => gunzipWithLimit(cutSecond, 200000), /trailer|truncated/);
+  // Controls: plain (non-gzip) payloads still pass through unchanged.
+  assert.deepEqual(gunzipWithLimit(second.subarray(0, 100), 200000), second.subarray(0, 100));
+});
