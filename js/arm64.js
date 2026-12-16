@@ -126,7 +126,10 @@ function sameGeneralRegister(a, b) {
 function adrpPairedMemoryAddress(mem, addr, c) {
   if (!mem || !c || !c.prev || !/^adrp$/i.test(c.prev.mn || '')) return null;
   if (mem.index || mem.mode === 'post' || mem.mode === 'pre') return null;
-  if (c.isRelocatableObject || c.isBranchTarget) return null;
+  const branchTarget = typeof c.isBranchTarget === 'function'
+    ? (addr != null ? Boolean(c.isBranchTarget(addr)) : false)
+    : Boolean(c.isBranchTarget);
+  if (c.isRelocatableObject || branchTarget) return null;
   if (addr != null && c.prev.address != null) {
     try {
       if (BigInt(c.prev.address) + 4n !== BigInt(addr)) return null;

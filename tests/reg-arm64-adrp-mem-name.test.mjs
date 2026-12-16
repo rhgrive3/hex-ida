@@ -98,3 +98,22 @@ test('REG-ARM64-ADRP-MEM-NAME: relocationFor suppresses adrp pairing on current 
     assert.doesNotMatch(prevReloc.summary, /g_counter|0x220/);
   });
 });
+
+test('REG-ARM64-ADRP-MEM-NAME: isBranchTarget predicate function suppresses only matching targets', () => {
+  const ctxNotTarget = {
+    symbolFor: (a) => (BigInt(a) === 0x220438n ? 'g_counter' : null),
+    prev: { mn: 'adrp', ops: 'x8, #0x220000', address: 0x210344n },
+    isBranchTarget: (a) => BigInt(a) === 0x210399n,
+  };
+  const resolved = explain('ldr', 'w9, [x8, #0x438]', 0x210348n, ctxNotTarget);
+  assert.equal(resolved.dataTarget, 0x220438n);
+  assert.match(resolved.summary, /g_counter/);
+
+  const ctxIsTarget = {
+    ...ctxNotTarget,
+    isBranchTarget: (a) => BigInt(a) === 0x210348n,
+  };
+  const suppressed = explain('ldr', 'w9, [x8, #0x438]', 0x210348n, ctxIsTarget);
+  assert.equal(suppressed.dataTarget ?? null, null);
+  assert.doesNotMatch(suppressed.summary, /g_counter/);
+});
