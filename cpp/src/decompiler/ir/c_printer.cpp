@@ -2374,7 +2374,6 @@ class CPrinter {
   // both eight-word and nine-word banks. Keep the extra store in a
   // distinct helper so inclusion order cannot change the layout.
   const char* vector_helper_name(bool stack) const {
-    if (stack && cur_func_ && cur_func_->arm64_frame_bytes) return "hex_call_frame_gp";
     if (stack) return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_stack_gp" : "hex_call_stack_gp";
     return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_x8_gp" : "hex_call_x8_gp";
   }
@@ -2410,16 +2409,6 @@ typedef struct {
     uint64_t gp[8];
     hex_ret_v128x4_t lo, hi;
 } hex_frame_call;
-static inline void hex_call_frame_gp8(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
-    uint64_t x4, uint64_t x5, uint64_t x6, uint64_t x7, void (*target)(void), void *result,
-    const hex_ret_v128x4_t *lo, const hex_ret_v128x4_t *hi, hex_frame_call *out) {
-    out->target = target;
-    out->result = result;
-    out->gp[0] = x0; out->gp[1] = x1; out->gp[2] = x2; out->gp[3] = x3;
-    out->gp[4] = x4; out->gp[5] = x5; out->gp[6] = x6; out->gp[7] = x7;
-    out->lo.v0 = lo->v0; out->lo.v1 = lo->v1; out->lo.v2 = lo->v2; out->lo.v3 = lo->v3;
-    out->hi.v0 = hi->v0; out->hi.v1 = hi->v1; out->hi.v2 = hi->v2; out->hi.v3 = hi->v3;
-}
 #endif
 )frame");
       return;
@@ -2570,12 +2559,60 @@ static inline void hex_call_frame_gp8(uint64_t x0, uint64_t x1, uint64_t x2, uin
     emit_sv(p.name);
   }
 
+  // #10016 / 4938781432, test_frame_gp_alias, corpus 495. A separate
+  // inline definition hides the actual C body from single-function
+  // consumers. Prepare this terminal BL directly in its private body.
+  // Store each vector individually so -O0 needs no external memcpy.
+  void emit_frame_arguments(const CExpr* e, uint32_t indent, uint32_t depth) {
+    const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
+    if (!e->args || e->arg_count != first + 10u || e->arg_count != e->call_sig->param_count ||
+        e->outgoing_stack_bytes != cur_func_->arm64_frame_bytes || e->lhs || e->text.empty() ||
+        e->rhs || e->third || e->restore_entry_gp || e->call_sig->bridge_gp_results ||
+        (e->flags & (kCExprFlagZeroQ0 | kCExprFlagCapturedX8)) || frame_out_.empty()) {
+      declaration_conflict_ = true;
+      return;
+    }
+    auto field = [&](const char* member) {
+      emit_c(";\n");
+      emit_indent(indent);
+      emit_sv(frame_out_);
+      emit_c("->");
+      emit_c(member);
+    };
+    emit_sv(frame_out_);
+    emit_c("->target = (void (*)(void))");
+    emit_sv(e->text);
+    field("result = ");
+    if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
+    else if (e->flags & kCExprFlagEntryX8) emit_sv(entry_x8_);
+    else emit_ch('0');
+    for (uint32_t j = 0u; j < 8u; ++j) {
+      field("gp[");
+      emit_u64_dec(j);
+      emit_c("] = ");
+      const auto* arg = e->args[first + j];
+      const auto type = printed_type(arg);
+      if (type.ptr_depth || type.kind == CTYPE_PTR) emit_c("(uint64_t)");
+      emit_child_expr(arg, expr_precedence(arg) < 14u, depth);
+    }
+    for (uint32_t j = 0u; j < 8u; ++j) {
+      const auto* group = e->args[first + 8u + j / 4u];
+      if (!group || group->kind != CEXPR_VAR) { declaration_conflict_ = true; return; }
+      field(j < 4u ? "lo.v" : "hi.v");
+      emit_u64_dec(j % 4u);
+      emit_c(" = ");
+      emit_sv(group->text);
+      emit_c(".v");
+      emit_u64_dec(j % 4u);
+    }
+  }
+
   void emit_x8_vector_call(const CExpr* e, uint32_t depth) {
     const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
     // #10016 / 4938269480, test_direct_call_extern_decls_and_x0_casts.
     // A standalone GP8 stack call has no function to select its frame
     // layout, even though it needs no additional GP arguments.
-    if ((e->outgoing_stack_bytes && !cur_func_) ||
+    if ((e->outgoing_stack_bytes && (!cur_func_ || cur_func_->arm64_frame_bytes)) ||
         !e->args || e->arg_count < first + 2u || e->arg_count > first + 10u ||
         (e->lhs && !e->outgoing_stack_bytes && !first) ||
         e->arg_count != e->call_sig->param_count) {
@@ -2649,16 +2686,9 @@ static inline void hex_call_frame_gp8(uint64_t x0, uint64_t x1, uint64_t x2, uin
         emit_c("], ");
       }
     }
-    const bool frame = stack && cur_func_->arm64_frame_bytes;
-    if (frame) {
-      if (gp != 8u || e->outgoing_stack_bytes != cur_func_->arm64_frame_bytes ||
-          e->rhs || result_count || frame_out_.empty()) { declaration_conflict_ = true; return; }
-      emit_c("(void (*)(void))");
-    } else {
-      emit_c("&(");
-      emit_c(bridge_context_name(stack));
-      emit_c("){(void (*)(void))");
-    }
+    emit_c("&(");
+    emit_c(bridge_context_name(stack));
+    emit_c("){(void (*)(void))");
     if (e->lhs) emit_child_expr(e->lhs, expr_precedence(e->lhs) < 14u, depth);
     else emit_sv(e->text);
     emit_c(", ");
@@ -2683,13 +2713,6 @@ static inline void hex_call_frame_gp8(uint64_t x0, uint64_t x1, uint64_t x2, uin
     for (uint32_t j = gp + first; j < e->arg_count; ++j) {
       emit_c(", &");
       emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 15u, depth);
-    }
-    if (frame) {
-      emit_c(", ");
-      emit_sv(frame_out_);
-      emit_ch(')');
-      if (e->restore_entry_gp || zero_q0 || e->third) emit_ch(')');
-      return;
     }
     if (call_decls_ && call_decls_->needs_gp_bank()) {
       emit_c(", ");
@@ -4201,7 +4224,10 @@ static inline void hex_call_frame_gp8(uint64_t x0, uint64_t x1, uint64_t x2, uin
         emit_c("; ");
         if (s->cond) emit_expr(s->cond, depth + 1u);
         emit_c("; ");
-        if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
+        if (cur_func_ && cur_func_->arm64_frame_bytes && s->expr && s->expr->kind == CEXPR_CALL &&
+            s->expr->call_sig && s->expr->call_sig->x8_vector_inout && s->expr->outgoing_stack_bytes)
+          emit_frame_arguments(s->expr, indent, depth + 1u);
+        else if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
         emit_c(") {\n");
         emit_block_body(s->body, indent + 1u, depth);
         emit_indent(indent);
@@ -4316,7 +4342,10 @@ static inline void hex_call_frame_gp8(uint64_t x0, uint64_t x1, uint64_t x2, uin
       case CSTMT_EXPR:
         record_line(s->source_addr, s->source_block);
         emit_indent(indent);
-        if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
+        if (cur_func_ && cur_func_->arm64_frame_bytes && s->expr && s->expr->kind == CEXPR_CALL &&
+            s->expr->call_sig && s->expr->call_sig->x8_vector_inout && s->expr->outgoing_stack_bytes)
+          emit_frame_arguments(s->expr, indent, depth + 1u);
+        else if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
         emit_ch(';');
         emit_trailing_comment(s);
         emit_ch('\n');

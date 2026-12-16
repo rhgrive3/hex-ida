@@ -7583,7 +7583,8 @@ static void test_frame_gp_alias() {
       continue;
     }
     CHECK(status == HEX_OK && r.validate.ok && r.text);
-    CHECK(std::strstr(r.text, "hex_call_frame_gp8("));
+    CHECK(std::strstr(r.text, "hex_frame_out->target = (void (*)(void))sub_"));
+    CHECK(std::strstr(r.text, "hex_frame_out->hi.v3 = in_q4_q7.v3"));
     // #10016 / 4938781440. The actual frame is the private
     // parameter. No masked rebasing may survive in the helper.
     CHECK(std::strstr(r.text, "unsigned char *stack_frame, hex_frame_call *hex_frame_out"));
@@ -9014,7 +9015,8 @@ static void test_terminal_frame_after_branch() {
       continue;
     }
     CHECK(status == HEX_OK && r.validate.ok && r.text);
-    CHECK(std::strstr(r.text, "hex_call_frame_gp8("));
+    CHECK(std::strstr(r.text, "hex_frame_out->target = (void (*)(void))sub_"));
+    CHECK(std::strstr(r.text, "hex_frame_out->hi.v3 = in_q4_q7.v3"));
     CHECK(std::strstr(r.text, "add sp, sp, #256\\nblr x16"));
   }
 }
@@ -9029,7 +9031,8 @@ static void test_frame_result_reload() {
       enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
   IrV2Result r{};
   CHECK(recompile_x8_calls(words, r, nullptr, kBase, "reload_entry") == HEX_OK && r.validate.ok);
-  CHECK(std::strstr(r.text, "hex_call_frame_gp8("));
+  CHECK(std::strstr(r.text, "hex_frame_out->target = (void (*)(void))sub_"));
+  CHECK(std::strstr(r.text, "hex_frame_out->hi.v3 = in_q4_q7.v3"));
   std::string probe = R"asm(
 .text
 .globl _start, sub_10003C

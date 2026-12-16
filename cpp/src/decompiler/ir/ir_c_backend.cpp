@@ -10016,7 +10016,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.arm64_x8_gp_inputs = lctx.seed_gp_inputs;
   }
   if (lctx.private_stack_bytes && frame_gp_mask) {
-    if (func_ast.arm64_capture_x8 || helper_conflict("hex_call_frame_gp8") || helper_conflict("hex_frame_call"))
+    if (func_ast.arm64_capture_x8 || helper_conflict("hex_frame_call"))
       ++res.unhandled_op_count;
     func_ast.arm64_frame_bytes = lctx.private_stack_bytes;
     if (frame_result_load != kNoVal)
