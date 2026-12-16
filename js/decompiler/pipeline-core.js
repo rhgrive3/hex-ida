@@ -3689,7 +3689,7 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
   const explanation = explainSemanticFacts(advanced.facts, result.summary);
   if (!(rawOpts._forceUnnamedValueGlobals instanceof Set)) {
     const printedText = advanced.printed?.text || '';
-    const overlapAddrs = new Set();
+    const overlapAddrs = new Set(state.renderedGlobalLedger.conflictAddresses || []);
     for (const entry of state.renderedGlobalLedger.values.values()) {
       if (entry?.conflict && entry.addresses) {
         for (const a of entry.addresses) overlapAddrs.add(a);

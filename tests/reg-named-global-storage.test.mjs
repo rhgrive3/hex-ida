@@ -425,4 +425,21 @@ test('REG-NAMED-GLOBAL-STORAGE: standard macro names (stdout/errno) are never fa
   const text = (closed.lines || []).map((l) => l.text).join('\n');
   assert.doesNotMatch(text, /extern\s+\w+\s+errno;/, text);
   assert.doesNotMatch(text, /\buint(?:32|64)\s+errno\b/, text);
+  assert.match(text, /#include <errno\.h>/, text);
+});
+
+test('REG-NAMED-GLOBAL-ADDRESS: same symbol name across different addresses keeps distinct global_HEX buffers', () => {
+  const twoArr = [
+    'adr x10, 0x220180',
+    'str w0, [x10]',
+    'adr x11, 0x220200',
+    'ldr w0, [x11]',
+    'ret',
+  ];
+  const dupAddrSym = (a) => (BigInt(a) === 0x220180n || BigInt(a) === 0x220200n ? 'dup_arr' : null);
+  const res = run(twoArr, { name: 'dup_addr', symbolFor: dupAddrSym });
+  const code = textOf(res);
+  assert.match(code, /global_220180/, code);
+  assert.match(code, /global_220200/, code);
+  assert.doesNotMatch(code, /extern uint8 dup_arr\[\];/, code);
 });

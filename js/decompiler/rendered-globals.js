@@ -43,12 +43,22 @@ export function recordRenderedGlobalValue(ledger, name, address, size) {
 export function recordRenderedGlobalAddress(ledger, name, address) {
   const addr = toAddress(address);
   if (!(ledger?.addresses instanceof Map) || !name || addr == null) return;
-  if (!ledger.addresses.has(name)) ledger.addresses.set(name, addr);
-  else if (ledger.addresses.get(name) !== addr) ledger.addresses.set(name, null);
+  if (!ledger.addresses.has(name)) {
+    ledger.addresses.set(name, addr);
+    return;
+  }
+  const prev = ledger.addresses.get(name);
+  if (prev !== addr) {
+    ledger.addresses.set(name, null);
+    if (ledger.conflictAddresses instanceof Set) {
+      if (prev != null) ledger.conflictAddresses.add(prev);
+      ledger.conflictAddresses.add(addr);
+    }
+  }
 }
 
 export function createRenderedGlobalLedger() {
-  return { values: new Map(), addresses: new Map() };
+  return { values: new Map(), addresses: new Map(), conflictAddresses: new Set() };
 }
 
 /*

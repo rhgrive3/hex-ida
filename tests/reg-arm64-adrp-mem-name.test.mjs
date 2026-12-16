@@ -117,3 +117,17 @@ test('REG-ARM64-ADRP-MEM-NAME: isBranchTarget predicate function suppresses only
   assert.equal(suppressed.dataTarget ?? null, null);
   assert.doesNotMatch(suppressed.summary, /g_counter/);
 });
+
+test('REG-ARM64-ADRP-MEM-NAME: CodeViewer._asmBranchTargets handles tbz/tbnz hex bit indices and bl targets', async () => {
+  const { CodeViewer } = await import('../js/viewer.js');
+  const targets = CodeViewer.prototype._asmBranchTargets({
+    mn: ['tbz', 'tbnz', 'bl', 'b.eq'],
+    ops: ['w0, #0x5, 0x210348', 'x1, #0x1f, #0x210350', '0x210360', '0x210370'],
+  });
+  assert.equal(targets.has(0x5n.toString()), false);
+  assert.equal(targets.has(0x1fn.toString()), false);
+  assert.equal(targets.has(0x210348n.toString()), true);
+  assert.equal(targets.has(0x210350n.toString()), true);
+  assert.equal(targets.has(0x210360n.toString()), true);
+  assert.equal(targets.has(0x210370n.toString()), true);
+});

@@ -1843,7 +1843,10 @@ export function localDeclarationTypeFor(name, result, prebuiltEvidence = null) {
   ...['PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED'].map((m) => [m, '<sys/mman.h>']),
   ...['SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'STDIN_FILENO', 'STDOUT_FILENO', 'STDERR_FILENO'].map((m) => [m, '<unistd.h>']),
   ...['SIGINT', 'SIGTERM', 'SIGKILL', 'SIGSEGV', 'SIGABRT'].map((m) => [m, '<signal.h>']),
-  ...['EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE'].map((m) => [m, '<errno.h>']),
+  ...['EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE', 'errno'].map((m) => [m, '<errno.h>']),
+  ...['EOF', 'stdin', 'stdout', 'stderr'].map((m) => [m, '<stdio.h>']),
+  ['NULL', '<stddef.h>'],
+  ...['NAN', 'INFINITY', 'HUGE_VAL', 'HUGE_VALF', 'HUGE_VALL'].map((m) => [m, '<math.h>']),
 ]);
 
 function isDeclarableLocal(entry, declared, declaredMemberBases = null, existingTypes = null) {

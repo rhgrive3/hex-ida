@@ -534,10 +534,12 @@ export class CodeViewer {
     if (!asmEntry || !Array.isArray(asmEntry.mn) || !Array.isArray(asmEntry.ops)) return null;
     if (asmEntry._branchTargets) return asmEntry._branchTargets;
     const targets = new Set();
-    const branchMnRe = /^(?:b(?:\.[a-z]{2})?|cbn?z|tbn?z)$/i;
+    const branchMnRe = /^(?:b(?:\.[a-z]{2})?|bl|cbn?z|tbn?z)$/i;
     for (let i = 0; i < asmEntry.mn.length; i++) {
       if (!branchMnRe.test(String(asmEntry.mn[i] || ''))) continue;
-      const m = /#?0x([0-9a-fA-F]+)/.exec(String(asmEntry.ops[i] || ''));
+      const opsStr = String(asmEntry.ops[i] || '');
+      const lastOp = opsStr.split(',').pop()?.trim() || '';
+      const m = /^#?0x([0-9a-fA-F]+)$/.exec(lastOp);
       if (m) targets.add(BigInt('0x' + m[1]).toString());
     }
     asmEntry._branchTargets = targets;
@@ -549,7 +551,15 @@ export class CodeViewer {
     if (b == null) return false;
     if (this.symbols?.nameAt?.(b)) return true;
     const key = b.toString();
-    const localTargets = this._asmBranchTargets(asmEntry);
+    let entry = asmEntry;
+    if (!entry && this.region && this.backend?.peek && typeof this.rowForAddress === 'function') {
+      const row = this.rowForAddress(b);
+      if (row != null && this.chunkRows) {
+        const chunkIdx = typeof row === 'bigint' ? Number(row / BigInt(this.chunkRows)) : Math.floor(row / this.chunkRows);
+        entry = this.backend.peek(this.region.id, chunkIdx, true);
+      }
+    }
+    const localTargets = this._asmBranchTargets(entry);
     if (localTargets?.has(key)) return true;
     return false;
   }

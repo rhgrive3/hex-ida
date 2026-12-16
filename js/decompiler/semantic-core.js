@@ -5662,9 +5662,9 @@ export function decompileSemantic(model, rawOpts = {}) {
         && [...bindings.values()].every((binding) => values.includes(binding.value) && binding.value.def === binding.definition),
     }));
   }
-  if (!opts._forceUnnamedValueGlobals && ctx.renderedGlobalLedger.values.size) {
+  if (!opts._forceUnnamedValueGlobals && (ctx.renderedGlobalLedger.values.size || ctx.renderedGlobalLedger.conflictAddresses?.size)) {
     const renderedText = ctx.renderedGlobalLedger.addresses.size ? (result.lines || []).map((l) => l?.text || '').join('\n') : '';
-    const forceUnnamedAddrs = new Set();
+    const forceUnnamedAddrs = new Set(ctx.renderedGlobalLedger.conflictAddresses || []);
     for (const entry of ctx.renderedGlobalLedger.values.values()) {
       if (entry?.conflict && entry.addresses) {
         for (const a of entry.addresses) forceUnnamedAddrs.add(a);
