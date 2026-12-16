@@ -1849,7 +1849,7 @@ class CPrinter {
           if (func.arm64_frame_bytes) {
             emit_c(", unsigned char *stack_frame, hex_frame_call *");
             emit_sv(frame_out_);
-          }
+          } else if (func.arm64_guard_frame_bytes) emit_c(", unsigned char *stack_frame");
         }
       };
       if (func.arm64_hfa_prefix) {
@@ -2356,16 +2356,41 @@ class CPrinter {
       emit_terminal_frame(func, count);
       return;
     }
-    const uint32_t bytes = (32u + 8u * count + 15u) & ~15u;
+    // #10016 / 4939459880, test_guard_before_frame_escape. If X0
+    // equals entry SP, X1=SP+8 in a 64-byte frame must satisfy X1+56==X0
+    // at the later BL. Keep private arguments and unwind slots below it.
+    const uint32_t frame = func.arm64_guard_frame_bytes;
+    if (frame && (frame < 64u || frame > 4096u || frame % 16u)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    const uint32_t bytes = (32u + 8u * count + (frame ? 8u : 0u) + 15u) & ~15u;
     emit_c(R"entry() ":\n.cfi_startproc\n"
-        "stp x8, x20, [sp, #-)entry");
+)entry");
+    if (frame) {
+      emit_c("        \"sub sp, sp, #");
+      emit_u64_dec(frame);
+      emit_c("\\n.cfi_def_cfa_offset ");
+      emit_u64_dec(frame);
+      emit_c("\\nmov x9, sp\\n\"\n");
+    }
+    emit_c("        \"stp x8, x20, [sp, #-");
     emit_u64_dec(bytes);
     emit_c("]!\\n.cfi_def_cfa_offset ");
-    emit_u64_dec(bytes);
+    emit_u64_dec(bytes + frame);
     emit_c("\\n\"\n        \"stp x29, x30, [sp, #");
     emit_u64_dec(bytes - 16u);
-    emit_c("]\\n.cfi_offset x29, -16\\n.cfi_offset x30, -8\\n\"\n");
+    emit_c("]\\n.cfi_offset x29, -");
+    emit_u64_dec(frame + 16u);
+    emit_c("\\n.cfi_offset x30, -");
+    emit_u64_dec(frame + 8u);
+    emit_c("\\n\"\n");
     emit_saved_inputs(func);
+    if (frame) {
+      emit_c("        \"str x9, [sp, #");
+      emit_u64_dec(16u + count * 8u);
+      emit_c("]\\n\"\n");
+    }
     emit_c("        \"add x29, sp, #");
     emit_u64_dec(bytes - 16u);
     emit_c("\\n\"\n");
@@ -2375,8 +2400,16 @@ class CPrinter {
     emit_u64_dec(bytes - 16u);
     emit_c("]\\n\"\n        \"add sp, sp, #");
     emit_u64_dec(bytes);
-    emit_c(R"entry(\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
-        "ret\n.cfi_endproc\n");
+    if (frame) {
+      emit_c("\\n.cfi_def_cfa_offset ");
+      emit_u64_dec(frame);
+      emit_c("\\n.cfi_restore x29\\n.cfi_restore x30\\nadd sp, sp, #");
+      emit_u64_dec(frame);
+      emit_c("\\n.cfi_def_cfa_offset 0\\n\"\n");
+    } else {
+      emit_c("\\n.cfi_def_cfa_offset 0\\n.cfi_restore x29\\n.cfi_restore x30\\n\"\n");
+    }
+    emit_c(R"entry(        "ret\n.cfi_endproc\n");
 )entry");
   }
 

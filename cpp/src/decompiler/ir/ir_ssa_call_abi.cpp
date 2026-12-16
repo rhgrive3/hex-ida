@@ -554,6 +554,17 @@ bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScr
   return all_reaching_leaves(fn, val, ms, [](const IrInst& ins) { return ins.op == OP_CALL_CLOBBER; });
 }
 
+bool direct_global_address(const SsaFunction& fn, uint32_t addr, uint64_t& address) {
+  if (addr >= fn.num_insts) return false;
+  const auto& sum = fn.insts[addr];
+  if (sum.op == OP_ADDR_GLOBAL) { address = sum.imm; return true; }
+  if (sum.op != OP_ADD || sum.width != 64u || sum.src0 >= fn.num_insts ||
+      sum.src1 >= fn.num_insts || fn.insts[sum.src0].op != OP_ADDR_GLOBAL ||
+      fn.insts[sum.src1].op != OP_CONST) return false;
+  address = fn.insts[sum.src0].imm + fn.insts[sum.src1].imm;
+  return true;
+}
+
 // #10016, test_checked_frame_guard. A compiler stack guard can be the
 // sole apparent outgoing argument at every call. Identify its entry store
 // from the exit check, not just a reload: the same indirect global must be
@@ -569,14 +580,7 @@ void identify_checked_frame_guard(const SsaFunction& fn, CallAbiScratch& scratch
   const auto global_slot = [&](uint32_t id, uint64_t& address) {
     if (!load64(id) || !load64(fn.insts[id].src0)) return false;
     const uint32_t addr = fn.insts[fn.insts[id].src0].src0;
-    if (addr >= fn.num_insts) return false;
-    const auto& sum = fn.insts[addr];
-    if (sum.op == OP_ADDR_GLOBAL) { address = sum.imm; return true; }
-    if (sum.op != OP_ADD || sum.width != 64u || sum.src0 >= fn.num_insts ||
-        sum.src1 >= fn.num_insts || fn.insts[sum.src0].op != OP_ADDR_GLOBAL ||
-        fn.insts[sum.src1].op != OP_CONST) return false;
-    address = fn.insts[sum.src0].imm + fn.insts[sum.src1].imm;
-    return true;
+    return direct_global_address(fn, addr, address);
   };
 
   for (uint32_t b = 0; b < fn.num_blocks; ++b) {
@@ -2197,6 +2201,26 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                    scratch.sp_table.has_offset(v.src0) && scratch.sp_table.offset_of(v.src0) == off;
           };
           if (fp.pc == lr.pc && saved(fp, 29u, -16) && saved(lr, 30u, -8)) {
+            // #10016 / 4939459887, test_frame_tail_transfer. A terminal
+            // shim saves FP/LR before C runs. LDR D0,[X1] can still see
+            // the old bytes at entry SP-16. Do not hoist the save past
+            // a possible reader, including an earlier control-flow block.
+            if (mask) {
+              for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+                const auto& v = fn.insts[k];
+                if (v.dead || (v.block == fp.block && k >= id)) continue;
+                // A direct global load (test_terminal_frame_after_branch,
+                // corpus 1038) cannot alias the stack. Its result can.
+                uint64_t address;
+                if ((v.op == OP_MEM_LOAD || v.op == OP_LOAD) &&
+                    direct_global_address(fn, v.src0, address)) continue;
+                if (v.op == OP_LOAD || v.op == OP_MEM_LOAD || ir_op_is_atomic(v.op) ||
+                    v.op == OP_NEON_INTRINSIC || v.op == OP_SYS_INTRINSIC) {
+                  s.unprototyped_stack_args_unknown = true;
+                  return;
+                }
+              }
+            }
             frame_bytes = static_cast<uint32_t>(-sp);
             s.frame_gp_mask = mask;
             s.frame_tail = tail;
@@ -2328,6 +2352,22 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             const auto word = (v.pc - fn.base_addr) / 4u;
             const auto* d = fn.dec && word < fn.word_count ? &fn.dec[word] : nullptr;
             const bool wide = ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE;
+            // #10016, test_immediate_s0_after_call (4181). FMOV
+            // S0,#30.0 after BL overwrites Q0 and clears bits 32..127.
+            // Require the decoded literal and the matching SSA value.
+            // Restrict this to AAPCS64 local results. Unknown Darwin
+            // variadic arguments can occupy a different stack slot.
+            if (!wide && variant == hex::abi::Arm64AbiVariant::AAPCS64 &&
+                shared && s.indirect_result_unknown && d && d->pc == v.pc &&
+                d->kind == DEC_FP_MOV && d->subop == FP_MOV_IMM && d->rd == 0u &&
+                d->width == 32u && d->imm_u == v.imm && v.imm <= UINT32_MAX &&
+                !v.dead && v.op == OP_FP_MOV && v.subop == FP_MOV_IMM && v.width == 32u &&
+                v.reg_class == REG_CLASS_VEC && v.block == ins.block &&
+                peer.op == OP_CALL_CLOBBER && peer.subop == CLOBBER_FULL &&
+                peer.reg_class == REG_CLASS_VEC && peer.imm == 1u) {
+              s.q0_input = SsaCallSite::Q0Input::Immediate;
+              break;
+            }
             const bool full = wide ? v.mem_bytes == 16u && v.width == 128u :
                 v.mem_bytes == 8u && v.width == 64u && d && d->pc == v.pc &&
                 d->kind == DEC_MEM_LOAD && (d->flags & DEC_FLAG_FP_SIMD) &&

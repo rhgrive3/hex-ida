@@ -8950,17 +8950,21 @@ static void run_entry_probe(const char* text, const char* assembly, bool local_w
 // with incoming vector lanes. A pointer already visible to that BL
 // would make a private copy invalid.
 static void test_guard_before_frame_escape() {
-  for (unsigned mode = 0u; mode < 5u; ++mode) {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    // The shorter frame cannot include all 64 bytes of the HVA.
+    const unsigned frame = mode == 5u ? 48u : 64u;
+    const unsigned saves = mode == 5u ? 8u : 32u;
     const uint32_t words[] = {
-        enc_sub_sp(64u), enc_stp_x_off(20u, 19u, 31u, 32u), enc_stp_x_off(29u, 30u, 31u, 48u),
-        enc_add_x_sp(29u, mode == 2u ? 32u : 48u), enc_mov_x(19u, 0u),
+        enc_sub_sp(frame), enc_stp_x_off(20u, 19u, 31u, saves),
+        enc_stp_x_off(29u, 30u, 31u, frame - 16u),
+        enc_add_x_sp(29u, mode == 2u ? 32u : frame - 16u), enc_mov_x(19u, 0u),
         0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 24u),
         mode == 1u ? enc_add_x_sp(0u, 8u) : 0x52800400u,
         enc_bl(32), enc_add_x_sp(1u, 8u),
         mode == 4u ? enc_str_x_sp(0u, 8u) : enc_mov_x(0u, 19u), enc_bl(64),
         enc_ldr_x_sp(8u, 24u), 0x90000009u, 0xf9404129u, 0xf9400129u, 0xeb08013fu,
-        0x540000c1u, enc_mov_x(0u, 19u), enc_ldp_x_off(29u, 30u, 31u, mode == 3u ? 32u : 48u),
-        enc_ldp_x_off(20u, 19u, 31u, 32u), enc_add_sp(64u), enc_ret(), enc_bl(96)};
+        0x540000c1u, enc_mov_x(0u, 19u), enc_ldp_x_off(29u, 30u, 31u, mode == 3u ? 32u : frame - 16u),
+        enc_ldp_x_off(20u, 19u, 31u, saves), enc_add_sp(frame), enc_ret(), enc_bl(96)};
     hex::Arena out, scratch;
     out.init_fixed(g_site_buf, sizeof(g_site_buf));
     scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
@@ -8991,7 +8995,7 @@ static void test_guard_before_frame_escape() {
       continue;
     }
     CHECK(status == HEX_OK && r.validate.ok && r.text);
-    CHECK(std::strstr(r.text, "stack_frame, 48}"));
+    CHECK(std::strstr(r.text, "stack_frame, 64}"));
     CHECK(std::strstr(r.text, "str x29, [sp, #32]") && std::strstr(r.text, "str x30, [sp, #40]"));
     const char* probe = R"asm(
 .data
@@ -9005,16 +9009,17 @@ guard_value:
 .text
 .globl _start, sub_1000A8, sub_100134, sub_1001E4
 _start:
-  mov x0, #41
+  mov x0, sp
+  mov x21, sp
   mov x19, #51
   mov x20, #52
   mov x29, #71
-  mov x22, #BEFORE
   movi v7.16b, #91
   bl guard_entry
 returned:
-  cbnz x22, fail
-  cmp x0, #41
+  mov x9, #BEFORE
+  cbnz x9, fail
+  cmp x0, x21
   b.ne fail
   cmp x29, #71
   b.ne fail
@@ -9029,17 +9034,27 @@ done:
 sub_1000A8:
   cmp x0, #32
   b.ne fail
+  // #10016 / 4939453155. The last vector of a stacked HVA
+  // contains the caller's saved FP/LR, even at the first BL.
+  ldp x9, x10, [sp, #48]
+  cmp x9, #71
+  b.ne fail
+  adr x11, returned
+  cmp x10, x11
+  b.ne fail
   umov w9, v7.b[15]
   cmp w9, #91
   b.ne fail
   ldr x9, [sp, #24]
   cmp x9, #83
   b.ne fail
-  add x9, x9, x22
+  add x9, x9, #BEFORE
   str x9, [sp, #24]
   ret
 sub_100134:
-  cmp x0, #41
+  // #10016 / 4939459880. X1 points into the original frame.
+  add x9, x1, #56
+  cmp x9, x0
   b.ne fail
   ldp x9, x10, [x1, #24]
   cmp x9, #52
@@ -9053,12 +9068,13 @@ sub_100134:
   cmp x10, x11
   b.ne fail
   ldr x9, [x1, #16]
-  sub x9, x9, x22
+  sub x9, x9, #BEFORE
   cmp x9, #83
   b.ne fail
   ret
 sub_1001E4:
-  cbnz x22, pass
+  mov x9, #BEFORE
+  cbnz x9, pass
   b fail
 )asm";
     run_entry_probe(r.text, probe, false, "sub_1000A8");
@@ -9112,8 +9128,8 @@ sub_10009C:
 // the returned registers, not the arguments that entered the wrapper.
 // Check X0/X1, X8, D0, Q7, original LR and the restored caller SP.
 static void test_frame_tail_transfer() {
-  for (unsigned mode = 0u; mode < 8u; ++mode) {
-    const uint32_t words[] = {
+  for (unsigned mode = 0u; mode < 9u; ++mode) {
+    uint32_t words[] = {
         enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
         mode == 7u ? 0x9e670001u : 0xd503201fu, // FMOV D1,X0
         mode == 6u ? 0xd503201fu : mode == 1u ? 0xfd400021u : 0xfd400020u, // LDR D1/D0,[X1]
@@ -9121,6 +9137,13 @@ static void test_frame_tail_transfer() {
         enc_str_x_sp(0u, 8u), enc_add_x_sp(0u, 8u), enc_bl(32),
         mode == 2u ? enc_mov_x(0u, 1u) : enc_ldp_x_off(29u, 30u, 31u, mode == 3u ? 0u : 16u),
         enc_add_sp(mode == 4u ? 16u : 32u), mode == 5u ? 0xd61f0120u : 0x14000040u};
+    // #10016 / 4939459887. If X1 == entry SP - 16, hoisting the
+    // frame record before LDR D0,[X1] changes the input to BL.
+    if (mode == 8u) {
+      words[1] = 0xfd400020u;
+      words[2] = enc_stp_x_off(29u, 30u, 31u, 16u);
+      words[4] = enc_add_x_sp(29u, 16u);
+    }
     IrV2Result r{};
     const auto status = recompile_x8_calls(words, r, nullptr, kBase, "frame_entry");
     if (mode && mode != 6u) {
@@ -9264,17 +9287,19 @@ static void test_terminal_frame_bypass() {
 // #10016, corpus 1038. A conditional store precedes a common
 // prologue. Only the returning block allocates the outgoing frame.
 static void test_terminal_frame_after_branch() {
-  for (unsigned mode = 0u; mode < 3u; ++mode) {
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
     const uint32_t words[] = {
-        mode == 1u ? enc_add_x_sp(9u, 0u) : 0xd503201fu,
-        enc_cbz(2u, 2), enc_str_x_rn(mode == 1u ? 9u : 31u, 3u),
+        mode == 1u ? enc_add_x_sp(9u, 0u) : mode >= 3u ? 0x90000009u : 0xd503201fu,
+        mode >= 3u ? 0xf9400129u : 0xd503201fu, // LDR X9,[global]
+        mode == 4u ? 0xf9400129u : 0xd503201fu, // LDR X9,[X9] may alias FP/LR
+        enc_cbz(mode >= 3u ? 9u : 2u, 2), enc_str_x_rn(mode == 1u ? 9u : 31u, 3u),
         enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
         enc_stp_x_off(0u, 1u, 31u, 0u), enc_add_x_sp(0u, 0u), enc_bl(64),
         mode == 2u ? enc_str_x_rn(0u, 3u) : 0xd503201fu,
         enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
     IrV2Result r{};
     const auto status = recompile_x8_calls(words, r);
-    if (mode) {  // Earlier SP exposure or a store after returning from BL.
+    if (mode && mode != 3u) {  // SP exposure, a later store or a potential frame read.
       CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
       continue;
     }
@@ -9493,6 +9518,98 @@ static void test_x8_zero_q0_after_call() {
     CHECK(first && std::strstr(first, "(in_q0_q3.v0 = (hex_vec128_t){0}, hex_call_x8_gp1("));
     CHECK(std::strstr(r.text, "sub_1000A4, stack_frame, &in_q0_q3, &in_q4_q7, hex_gp}));"));
     CHECK(std::strstr(r.text, "ldr x1, [x11, #8]"));
+  }
+}
+
+// #10016, corpus 4181. After BL, FMOV S0,#30.0 or #25.0 supplies
+// the last argument while X8 and X0 address different local slots.
+static void test_immediate_s0_after_call() {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), mode == 3u ? enc_blr(9u) : enc_bl(32),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 16u), enc_movz(1u, 11u),
+        mode == 4u ? 0x1e27d001u : 0xd503201fu, // also replace S1
+        mode == 1u ? 0x1e273000u : mode == 2u ? 0x1e270020u : 0x1e27d000u,
+        enc_bl(32), enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "immediate_entry";
+    in.name_len = 15u;
+    in.abi_variant = mode == 5u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode >= 2u) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, mode ? "0x41C80000" : "0x41F00000"));
+    std::string probe = R"asm(
+.text
+.globl _start, sub_100090, sub_1000A8
+_start:
+  bl original
+  cmp x0, #83
+  b.ne fail
+  bl immediate_entry
+  cmp x0, #83
+  b.ne fail
+  mov x0, #0
+  b done
+fail:
+  mov x0, #1
+done:
+  mov x8, #93
+  svc #0
+sub_100090:
+  mov x2, #79
+  movi v0.16b, #255
+  movi v1.16b, #17
+  movi v7.16b, #31
+  ret
+sub_1000A8:
+  add x9, x8, #16
+  cmp x9, x0
+  b.ne fail
+  cmp x1, #11
+  b.ne fail
+  cmp x2, #79
+  b.ne fail
+  umov w9, v1.b[15]
+  cmp w9, #17
+  b.ne fail
+  umov w9, v7.b[15]
+  cmp w9, #31
+  b.ne fail
+  umov x9, v0.d[1]
+  cbnz x9, fail
+  fmov x9, d0
+#if BEFORE
+  mov x10, #0x41c80000
+#else
+  mov x10, #0x41f00000
+#endif
+  cmp x9, x10
+  b.ne fail
+  mov x9, #83
+  str x9, [x8]
+  ret
+original:
+)asm";
+    for (unsigned i = 0u; i < in.word_count; ++i) {
+      if (i == 4u) probe += "bl sub_100090\n";
+      else if (i == 10u) probe += "bl sub_1000A8\n";
+      else probe += ".inst " + std::to_string(words[i]) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), mode == 1u, "sub_100090");
   }
 }
 
@@ -10200,6 +10317,7 @@ int main() {
   test_vector_entry_x8_local_view();
   test_stack_entry_x8_local_view();
   test_x8_zero_q0_after_call();
+  test_immediate_s0_after_call();
   test_loaded_q0_after_call();
   test_scalar_q0_after_call();
   test_x8_capture_predecessor_join();

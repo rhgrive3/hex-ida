@@ -135,7 +135,8 @@ struct SsaCallSite {
   uint8_t bridge_gp_prefix;     // Explicit arguments before entry-tail expansion.
   uint8_t bridge_gp_inputs;     // Omitted X registers reachable directly from entry.
   uint8_t restore_entry_gp;     // All reaching values equal the original input.
-  enum class Q0Input : uint8_t { Forward, Zero, Load };
+  enum class Q0Input : uint8_t { Forward, Zero, Load, Immediate };
+  bool has_q0_expression() const { return q0_input == Q0Input::Load || q0_input == Q0Input::Immediate; }
   Q0Input q0_input;              // Source of all 128 bits before the direct call.
   bool vector_bank_inout;       // V0..V7 are updated at each call in this group.
   enum class CapturedX8 : uint8_t { None, LoadedTarget, Direct, Unresolved };

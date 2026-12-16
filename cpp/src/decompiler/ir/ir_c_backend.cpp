@@ -1861,7 +1861,7 @@ struct LoweringCtx {
         }
       }
       bool complete = (!bind_x8 || args[0]) &&
-          (site->q0_input != SsaCallSite::Q0Input::Load || (bridge && call->third)) &&
+          (!site->has_q0_expression() || (bridge && call->third)) &&
           (!capture || call->arg_count == (site->forward_entry_gp_tail ? 8u : site->bridge_gp_prefix));
       for (uint32_t a = 0u; a < call->arg_count; ++a) {
         CExpr* arg = call->args[a];
@@ -1965,7 +1965,7 @@ struct LoweringCtx {
             forward_entry_vectors |= forward;
             if (gp_tuple) needs_gp_bank = true;
             if (site->q0_input == SsaCallSite::Q0Input::Zero) bound->flags |= kCExprFlagZeroQ0;
-            if (site->q0_input == SsaCallSite::Q0Input::Load) bound->third = call->third;
+            if (site->has_q0_expression()) bound->third = call->third;
             if (bridge && call->arg_count < 8u) {
               needs_gp_bank = true;
               // #10016, test_stack_entry_join. A mixed path can
@@ -2827,7 +2827,7 @@ struct LoweringCtx {
               : call_ret_plans->get(idx).kind == kRetPlanVec128));
     // #10016, test_loaded_q0_after_call. Preserve the vector argument
     // as an expression with its own load, outside the GP prefix.
-    if (site && site->q0_input == SsaCallSite::Q0Input::Load && !display_abi_gaps &&
+    if (site && site->has_q0_expression() && !display_abi_gaps &&
         !site->has_proto && site->pass_entry_vectors && !fail_closed_unproto_decl && !direct_call_sig &&
         ((site->vector_bank_inout && !site->forward_entry_gp_tail && argc == site->bridge_gp_prefix + 1u) ||
          // #10016, test_frame_tail_transfer. D0 follows all eight
@@ -2839,8 +2839,16 @@ struct LoweringCtx {
       // retains the exact 64 bits, including NaN payloads and -0.
       // Widen the unsigned representation, never the double value.
       if (!(ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE)) {
-        if (!value->type.equals(CType::f(64u))) return nullptr;
-        value = builder->make_bit_cast(CType::u(64u), value, ins.pc, ins.block);
+        if (site->q0_input == SsaCallSite::Q0Input::Immediate) {
+          // #10016, test_immediate_s0_after_call. Widen the exact
+          // binary32 bits, without default argument promotion to double.
+          if (!value->type.equals(CType::f(32u)) || value->kind != CEXPR_CONST_FLOAT ||
+              value->int_val > UINT32_MAX) return nullptr;
+          value = builder->make_const_int(value->int_val, CType::u(32u), false, true, ins.pc, ins.block);
+        } else {
+          if (!value->type.equals(CType::f(64u))) return nullptr;
+          value = builder->make_bit_cast(CType::u(64u), value, ins.pc, ins.block);
+        }
         if (value) value = builder->make_cast(CType::u(128u), value, ins.pc, ins.block);
         if (value) value = builder->make_bit_cast(vector, value, ins.pc, ins.block);
       }
@@ -5810,6 +5818,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     }
   }
+  // #10016 / 4939453155, test_guard_before_frame_escape. With a
+  // 64-byte HVA, SP+48 and SP+56 may hold the caller's saved FP/LR.
+  // Copy the whole frame for this first BL. The helper's own frame
+  // record must stay outside the copy, including on the return path.
+  const bool guard_prefix = private_call_frame && input.call_abi->sites[0].guard_before_escape;
+  if (guard_prefix && (stack_arg_candidates || stack_transfer_count != 1u ||
+                       !entry_transfers_only || input.call_abi->sites[0].outgoing_frame_bytes < 64u))
+    private_call_frame = false;
   // A bounded, noncapturing library call can force byte-array frame lowering
   // without making every byte of that frame observable. Keep the conservative
   // union of all such ranges; unknown calls/escapes still block spill elision.
@@ -6338,7 +6354,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // PR #10016 / 4867976228, test_opaque_stack_window. Copying a
     // private frame to call SP is reversible. An escaping pointer could
     // alias one of those bytes and must not refer to a disjoint copy.
-    if (frame_gp_mask && !private_prefix) private_call_frame = false;
+    if ((frame_gp_mask || guard_prefix) && !private_prefix) private_call_frame = false;
     private_call_frame &= (!sp_exposed || (private_prefix && !bounded_frame_exposure));
     bool requires_frame = private_call_frame;
     for (uint32_t i = 0u; i < inst_count && !requires_frame; ++i) {
@@ -6523,11 +6539,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (private_call_frame && frame_size >= 32u) {
           // Offsets are relative to entry SP. Keep any holes before
           // the last access and round the copy up to the ABI alignment.
-          private_stack_bytes = static_cast<uint32_t>(frame_size) - (frame_gp_mask ? 0u : 16u);
+          private_stack_bytes = static_cast<uint32_t>(frame_size) - ((frame_gp_mask || guard_prefix) ? 0u : 16u);
           // #10016 / 4931948641, test_opaque_stack_chain. Only one
           // non-repeating transfer can discard writes beyond that bound.
           // Another call (including the next iteration) can read them.
-          if (stack_transfer_count == 1u && !sp_exposed && end_off > min_off && end_off < -16 &&
+          if (!guard_prefix && stack_transfer_count == 1u && !sp_exposed && end_off > min_off && end_off < -16 &&
               (private_prefix || transfer_runs_at_most_once(input, transfer_block, scratch_arena)))
             private_stack_bytes = (static_cast<uint32_t>(static_cast<int64_t>(frame_size) + end_off) + 15u) & ~15u;
           // A dense or aliased frame cannot use the compact layout.
@@ -8163,9 +8179,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // #10016, test_guard_before_frame_escape (1204). Preserve both
     // original values in the C frame after copying back the prefix.
     // The second BL can observe them through a local pointer.
-    const bool guard_prefix = private_call_frame && !stack_arg_candidates &&
-        stack_transfer_count == 1u && entry_transfers_only &&
-        input.call_abi->sites[0].guard_before_escape;
     const bool frame_input = (frame_gp_mask || guard_prefix) &&
         (ins.slot == kSlotX0 + 29u || ins.slot == kSlotX0 + 30u);
     const bool saved_gp = ins.slot >= kSlotX0 + 19u && ins.slot <= kSlotX0 + 28u &&
@@ -8311,6 +8324,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
 
   const bool terminal_frame = frame_gp_mask && lctx.private_stack_bytes;
+  const bool entry_frame = terminal_frame || (guard_prefix && lctx.private_stack_bytes);
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u || ins.block >= input.block_count) continue;
@@ -9586,7 +9600,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (callee_saved_local_used[sl] != 0u) ++extra_saved_locals;
   }
   uint32_t local_count = (promote_sp ? stack_slot_count : 0u) +
-                         res.phi_temp_count + (frame_size != 0u && !terminal_frame ? 1u : 0u) +
+                         res.phi_temp_count + (frame_size != 0u && !entry_frame ? 1u : 0u) +
                          unnamed_local_count + extra_atomic_count + extra_call_ret_count + extra_saved_locals;
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
     const IrVarNameEntry& ve = name_table.vars[i];
@@ -9720,7 +9734,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       locals[li++] = builder.make_decl(nm, stack_slots[s].type, nullptr, {}, 0ULL, input.entry_block, false);
     }
   }
-  if (frame_size != 0u && !terminal_frame) {
+  if (frame_size != 0u && !entry_frame) {
     // #10016 / 4931960300, 4932158615, 4932158867, test_sparse_stack_window.
     // The bridge already reserves the entire logical frame. A second
     // large array can exhaust SP, and longjmp bypasses heap cleanup.
@@ -10067,6 +10081,12 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (frame_result_load != kNoVal)
       func_ast.arm64_frame_reload = static_cast<uint32_t>(static_cast<int64_t>(frame_size) +
           sp_off[input.insts[frame_result_load].src0]);
+  } else if (lctx.private_stack_bytes && guard_prefix) {
+    func_ast.arm64_guard_frame_bytes = lctx.private_stack_bytes;
+    // #10016 / 4939453155. No gap or substitute frame record at
+    // SP+48. Both lanes must come from the original entry registers.
+    if (lctx.private_stack_bytes != frame_size || !callee_in_used[kSlotX0 + 29u] ||
+        !callee_in_used[kSlotX0 + 30u]) ++res.unhandled_op_count;
   } else if (lctx.private_stack_bytes)
     func_ast.arm64_stack_padding = static_cast<uint32_t>(frame_size) - 16u - lctx.private_stack_bytes;
   // #10016 / 4936074143, test_vector_entry_x8_execution. A vector
