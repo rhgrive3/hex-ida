@@ -354,4 +354,45 @@ let diamond;
   assert.equal(targetPattern.test(stableStringify(diamond.ssa)), false);
 }
 
+// #9993 [436]: node ids and value ids occupy different namespaces. An
+// unknown seed named like a clobber is available before that clobber, too.
+{
+  const blocks = ['entry'];
+  const values = [entryValue('overwrite', bit32, 'state.a', 'unknown'),
+    definitionValue('v1', 'r1', bit32), definitionValue('v2', 'r2', bit32)];
+  const nodes = [stateRead('r1', 'entry', 'state.a', 'v1'), unknownStateWrite('overwrite', 'entry'),
+    stateRead('r2', 'entry', 'state.a', 'v2')];
+  const unknowns = [{ reason: 'state effect unavailable', categories: ['state'], detail: { nodeId: 'overwrite' } }];
+  const ir = semanticFunction({ blocks, nodes, values, completeness: 'partial', unknowns });
+  const cfg = semanticCfg({ blocks, edges: [] });
+  const ssa = buildSemanticSsa(ir, cfg);
+  validateSemanticSsa(ssa, ir, cfg);
+  assert.equal(getDefinitionForUse(ssa, renamedUse(ssa, 'r1')).proof.kind, 'entry-seed');
+  assert.equal(getDefinitionForUse(ssa, renamedUse(ssa, 'r2')).proof.kind, 'unknown-state-definition');
+  assert.notEqual(renamedUse(ssa, 'r1').valueId, renamedUse(ssa, 'r2').valueId);
+}
+
+// #9993 [437,438]: dominance alone does not imply a current state value.
+for (const where of ['entry', 'middle', 'last']) {
+  const blocks = ['entry', 'middle', 'last'];
+  const values = [entryValue('arg', bit32), definitionValue('va', 'r', bit32), definitionValue('vb', 'r', bit32)];
+  const nodes = [
+    stateWrite('a1', 'entry', 'state.a', 'arg'), stateWrite('b1', 'entry', 'state.b', 'arg'),
+    stateWrite('a2', where, 'state.a', 'arg'), { ...stateRead('r', 'last', 'state.a', 'va'), outputs: ['va', 'vb'] },
+  ];
+  const ir = semanticFunction({ blocks, nodes, values });
+  const cfg = semanticCfg({ blocks, edges: [['entry', 'middle'], ['middle', 'last']] });
+  const ssa = buildSemanticSsa(ir, cfg);
+  validateSemanticSsa(ssa, ir, cfg);
+  for (const [source, expected] of [['a1', /stale-reaching-definition/], ['b1', /use-variable-mismatch/]]) {
+    const stale = structuredClone(ssa);
+    stale.uses.find(use => use.sourceEntityId === 'r').valueId =
+      stale.definitions.find(def => def.sourceEntityId === source).valueId;
+    assert.throws(() => validateSemanticSsa(stale, ir, cfg), expected);
+  }
+  const missing = structuredClone(ssa);
+  missing.uses = missing.uses.filter(use => use.proof.sourceSemanticValueId !== 'vb');
+  assert.throws(() => validateSemanticSsa(missing, ir, cfg), /missing-ir-use/);
+}
+
 console.log('semantic-v2 generic scalar SSA: PASS');

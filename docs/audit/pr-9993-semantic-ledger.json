@@ -24,7 +24,7 @@
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
-    "unresolved": 20,
+    "unresolved": 16,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -179,7 +179,9 @@
     "bounded_execution_retained_round100": 1,
     "bounded_execution_repaired_round101": 2,
     "bounded_execution_retained_round101": 1,
-    "contract_reconciled_round101": 2
+    "contract_reconciled_round101": 2,
+    "contract_reconciled_round102": 1,
+    "bounded_execution_repaired_round102": 3
   },
   "batches": {
     "4": {
@@ -4546,7 +4548,17 @@
       "blob": "9e8d04d05b1fef63a66891089b37f2b737b25297",
       "priorStatus": "review",
       "unresolvedEdits": 16,
-      "status": "unresolved"
+      "status": "contract_reconciled_round102",
+      "note": "B8 base/source/live JS and embedded WASM metadata-only public replay: 208 synthetic tables/controls per engine across three encodings and both pointer widths. 44/208 returned by base, 140 by source, corrected fallback and actual WASM, with 68 deliberate non-tables. Restored existing WASM behavior for short RTTI-backed and internal-null tables and bounded internal binds; retained host overlap and a 12-byte relative working window to avoid the B8 source loss for an 8-byte chunk hint. Eight option controls, 13/16 tests before -> 16/16 after, seven single changes rejected. No executable image input.",
+      "round102Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- js/analysis/wasm-vtable-scanner.js",
+        "baseBlob": "d61014bc7f078a4958175c23a0347039c4486679",
+        "originalBlob": "f799e8b4b3f48c17139cf13676b09a5e6a330779",
+        "testedBlob": "69e2af6b09bc84f0ee40f581255cb2735ce75aab",
+        "replay": "docs/audit/repro-pr-9993-row202-vtables.mjs",
+        "matrix": "B8 base/source/live JS and embedded WASM metadata-only public replay: 208 synthetic tables/controls per engine across three encodings and both pointer widths. 44/208 returned by base, 140 by source, corrected fallback and actual WASM, with 68 deliberate non-tables. Restored existing WASM behavior for short RTTI-backed and internal-null tables and bounded internal binds; retained host overlap and a 12-byte relative working window to avoid the B8 source loss for an 8-byte chunk hint. Eight option controls, 13/16 tests before -> 16/16 after, seven single changes rejected. No executable image input."
+      }
     },
     {
       "batch": 7,
@@ -10668,7 +10680,30 @@
       "blob": "bc39c3e38c18d9fab0cb038791f8aa0515a69f36",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round102",
+      "note": "Separate entry unknown and explicit undef IDs from similarly named later writes. Keep existing unaffected canonical identities and preserve actual early readings.",
+      "round102Evidence": {
+        "batch": 9,
+        "path": "js/semantics/ssa/build-core.js",
+        "baseHead": "a9730140e1f1ecb6768fdf7d1270fa40d8a0c199",
+        "sourceHead": "a38f600c5983c34901119d6f3f06038418d77141",
+        "baseBlob": "81cee749013c67612717ad36fab9b8709a56ee09",
+        "originalBlob": "f8d5a0bd312d95cb6c42cb80642189f84b183b98",
+        "testedBlob": "accb8b9d1ffe047a6294b6f6d342267becee3f0d",
+        "priorBlob": "bc39c3e38c18d9fab0cb038791f8aa0515a69f36",
+        "replay": "docs/audit/repro-pr-9993-j2-ssa.mjs",
+        "replayBlob": "5204d3a1827eaf6c8452494773b35b6f85f90ea9",
+        "registeredTest": "tests/semantic-v2/ssa-build.test.mjs",
+        "registeredTestBlob": "33f9828a229e05a6d023d8023fe992810a6d8aa2",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "0/4",
+          "sourceGroups": "2/4. B9 fixes unknown seed/write name collision and implicit vs explicit undef, but a read before the namesake clobber still fails definition-after-use (including a scalar input).",
+          "priorGroups": "0/4. duplicate-value-id on both unknown same-name writes, undef ids conflated, and scalar source id mistaken for later write node.",
+          "repairedGroups": "4/4. Namespace explicit unknown/undef seed IDs only; keep unaffected entry/write IDs. Treat actual entry seeds as initial values, not the same-spelled IR node. Early and late reads bind to the distinct expected definitions and repeated builds agree.",
+          "registeredTest": "18/18 synthetic groups, 126/126 across 50 registered files incl 14 SSA, 12 partial/alias/performance and 24 compat suites. 256 mixed partial/summary/alias/detached graphs: 64 accepted before vs 256 after, 256 missing-proof mutants rejected. 1536-block chain, 16384-node linear, 4096-phi stress passed, no budget adjustment. A separate 4096-block chain fails CFG build budget on both prior and changed before reaching validation."
+        }
+      }
     },
     {
       "batch": 5,
@@ -10676,7 +10711,30 @@
       "blob": "db021906a494581378743d9c59e0f484273d988f",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round102",
+      "note": "Check typed state-write coverage and latest reaching definition in budgeted dominator order, including partial state definitions that previously failed the generic validator.",
+      "round102Evidence": {
+        "batch": 5,
+        "path": "js/semantics/ssa/validate.js",
+        "baseHead": "572e8e61e760f4c0f6ffda5417121c47cdc08d77",
+        "sourceHead": "5d087eddcdec6e9c3d79d430af473135cb0e51c6",
+        "baseBlob": "e27121597708f0f35a7ece246bc00c95b9e3970d",
+        "originalBlob": "25a4058d4a2b45747c482963d6834760831cc98b",
+        "testedBlob": "13ab83b0cb98ced6e6d572e2fcaec2bb95204aa5",
+        "priorBlob": "db021906a494581378743d9c59e0f484273d988f",
+        "replay": "docs/audit/repro-pr-9993-j2-ssa.mjs",
+        "replayBlob": "5204d3a1827eaf6c8452494773b35b6f85f90ea9",
+        "registeredTest": "tests/semantic-v2/ssa-build.test.mjs",
+        "registeredTestBlob": "33f9828a229e05a6d023d8023fe992810a6d8aa2",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "0/3",
+          "sourceGroups": "2/3. B5 catches overwritten and missing writes but a scalar with the same source spelling satisfies its raw node-id coverage.",
+          "priorGroups": "1/3. Only missing write caught; stale use and wrong definition kind accepted.",
+          "repairedGroups": "3/3. Replace duplicated node counts with source-variable/type/input coverage and replay the reaching definition, including same-block kills, via a budgeted iterative dominator-tree traversal.",
+          "registeredTest": "18/18 synthetic groups, 126/126 across 50 registered files incl 14 SSA, 12 partial/alias/performance and 24 compat suites. 256 mixed partial/summary/alias/detached graphs: 64 accepted before vs 256 after, 256 missing-proof mutants rejected. 1536-block chain, 16384-node linear, 4096-phi stress passed, no budget adjustment. A separate 4096-block chain fails CFG build budget on both prior and changed before reaching validation."
+        }
+      }
     },
     {
       "batch": 7,
@@ -10684,7 +10742,30 @@
       "blob": "db021906a494581378743d9c59e0f484273d988f",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round102",
+      "note": "Check each typed read/write observation and call summary without alias duplication; existing legal detached blocks and partial nodes retain useful results.",
+      "round102Evidence": {
+        "batch": 7,
+        "path": "js/semantics/ssa/validate.js",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "e27121597708f0f35a7ece246bc00c95b9e3970d",
+        "originalBlob": "aac15dc09e2d341b7ecdbf36b79f9ed6c142cd10",
+        "testedBlob": "13ab83b0cb98ced6e6d572e2fcaec2bb95204aa5",
+        "priorBlob": "db021906a494581378743d9c59e0f484273d988f",
+        "replay": "docs/audit/repro-pr-9993-j2-ssa.mjs",
+        "replayBlob": "5204d3a1827eaf6c8452494773b35b6f85f90ea9",
+        "registeredTest": "tests/semantic-v2/ssa-build.test.mjs",
+        "registeredTestBlob": "33f9828a229e05a6d023d8023fe992810a6d8aa2",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "1/11",
+          "sourceGroups": "6/11. B7 catches intervening writes, phi, other variable, missing output but rejects valid repeated summary refs, accepts missing typed reads, swapped output types and unlocated unknown omissions.",
+          "priorGroups": "1/11. Valid control passed; ten malformed-link or missing coverage groups accepted.",
+          "repairedGroups": "11/11. Verify latest SSA value by typed variable at each observation; proof identity, typed outputs, deduplicated call/intrinsic read-before-write summaries, same/intermediate/defining block overwrites, merge-phi and conservative unknowns. Siblings, aliases and detached blocks stay valid. Bitvector fast path exact for normalized two-field types, other fields compared canonically.",
+          "registeredTest": "18/18 synthetic groups, 126/126 across 50 registered files incl 14 SSA, 12 partial/alias/performance and 24 compat suites. 256 mixed partial/summary/alias/detached graphs: 64 accepted before vs 256 after, 256 missing-proof mutants rejected. 1536-block chain, 16384-node linear, 4096-phi stress passed, no budget adjustment. A separate 4096-block chain fails CFG build budget on both prior and changed before reaching validation."
+        }
+      }
     },
     {
       "batch": 4,
@@ -15479,5 +15560,17 @@
     "unresolvedBefore": 25,
     "unresolvedAfter": 20,
     "method": "Exact role/rounding facts and virtual entry were checked in historical and live SSA. Preserve valid case labels sharing the existing bounded argument pool. Replayed two existing native tests, main SSA reproducer and arithmetic display outputs under matching ordinary architecture controls. All integration replays fixture-scoped."
+  },
+  "round102": {
+    "parentHead": "da6a6ebe601db7ee84dd9a34c2d9f964902a1323",
+    "closedRowIndexes": [
+      202,
+      436,
+      437,
+      438
+    ],
+    "unresolvedBefore": 20,
+    "unresolvedAfter": 16,
+    "method": "Validate ordinary compiler metadata through original/live JS and existing WASM, and constructive typed SSA. Integration reran 208 data-only metadata controls per engine, 16/16 registered, 18/18 typed SSA replay and 74/74 adjacent host Node tests with pinned existing Capstone JS/WASM. Additional stress covers partial, mixed variants and thousands of graph nodes; not full corpus or broad speed claim."
   }
 }

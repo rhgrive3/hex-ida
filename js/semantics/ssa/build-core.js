@@ -81,7 +81,7 @@ function transformOrigin(origin, { ruleId, proofKind, consumedEntityIds = [], pr
     preconditions,
   }));
 }
-function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId) {
+function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId, role = null) {
   return createValueId({
     functionId,
     canonicalDefinitionIdentity: {
@@ -91,6 +91,7 @@ function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId) {
       variableKey,
       blockId,
       sourceEntityId,
+      ...(role == null ? {} : { role }),
     },
   });
 }
@@ -659,7 +660,11 @@ function computePhiBlocks(model, dominance, reachable, options, tick) {
 function seedDefinition(ir, cfg, variant, semanticValue) {
   const kind = semanticValue?.kind ?? 'undef';
   const sourceEntityId = semanticValue?.id ?? cfg.entryBlockId;
-  const valueId = valueIdentity(ir.functionId, kind, variant.key, cfg.entryBlockId, sourceEntityId);
+  // #9993 [436]: an unknown seed can share an id with a later unknown
+  // write; an explicit undef may use the entry block id. Disambiguate only
+  // these seed kinds (tests/semantic-v2/ssa-build.test.mjs), not all ids.
+  const role = semanticValue && kind !== 'entry' ? 'entry-seed' : null;
+  const valueId = valueIdentity(ir.functionId, kind, variant.key, cfg.entryBlockId, sourceEntityId, role);
   const baseOrigin = semanticValue?.origin ?? safeOrigin(ir.origin, createOriginSet({ parentEntityIds: [cfg.entryBlockId] }));
   const origin = transformOrigin(baseOrigin, {
     ruleId: semanticValue ? 'entry-seed' : 'implicit-undef',
