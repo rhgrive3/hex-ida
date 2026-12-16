@@ -1221,11 +1221,15 @@ function renderDetail(app, sheet, root, d, row, region) {
       const targetReg = typeof app.regionForAddress === 'function'
         ? app.regionForAddress(e.dataTarget)
         : (matchRegion(false) || matchRegion(true));
+      const regStart = targetReg ? safeBig(targetReg.vmAddr) : null;
       const regByteSize = targetReg ? safeBig(targetReg.size ?? 0n) : null;
+      const pastFileBytes = regStart != null && regByteSize != null
+        && (e.dataTarget < regStart || e.dataTarget >= regStart + regByteSize);
       const isZerofillOrUnmapped = !targetReg
         || targetReg.zerofill === true
         || isUnmappedFileRegion(targetReg)
-        || regByteSize === 0n;
+        || regByteSize === 0n
+        || pastFileBytes;
       const ul = list();
       ul.append(tapRow(name || addrHex(e.dataTarget), {
         sub: (name ? addrHex(e.dataTarget) + '  ·  ' : '') + (isZerofillOrUnmapped ? pick('参照元を見る', 'Show xrefs') : t('detail.targetTap')),

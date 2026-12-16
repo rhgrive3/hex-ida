@@ -2544,6 +2544,7 @@ export function createAppAnalysisQueryAdapter(app) {
           semanticIR:producer.semanticIR ?? result.value.semanticIR ?? null,
           types:producer.types ?? result.value.types ?? null,
           locationTypes:producer.locationTypes ?? result.value.locationTypes ?? null,
+          ctx:producer.ctx ?? result.value.ctx ?? null,
           globalEvidence:mergeGlobalEvidence(result.value.globalEvidence, producer.globalEvidence),
         });
       }

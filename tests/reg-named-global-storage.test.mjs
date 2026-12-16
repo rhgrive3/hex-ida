@@ -84,12 +84,20 @@ test('REG-NAMED-GLOBAL-STORAGE: the IDA-style Pseudo-C view keeps the store to t
   assert.ok(!body.some((t) => /^(?:unsigned\s+int|int|_DWORD|u?int\d+)\s+g_counter\s*;/.test(t)), `g_counter declared as local:\n${body.join('\n')}`);
 });
 
-test('REG-NAMED-GLOBAL-STORAGE: mixed access widths fall back to a 64-bit declaration', () => {
+test('REG-NAMED-GLOBAL-STORAGE: mixed access widths fall back to a 64-bit declaration and preserve narrow stores', () => {
   const lines = ['adrp x8, 0x220000', 'ldr x9, [x8, #0x438]', 'add w0, w9, #0x1', 'str w0, [x8, #0x438]', 'ret'];
-  const result = run(lines, { symbolFor });
+  const result = run(lines, { name: 'bump_mixed', symbolFor });
   const decl = preludeOf(result).filter((t) => /\bg_counter\b/.test(t));
   assert.deepEqual(decl, ['extern uint64 g_counter; /* hex: named global storage at 0x220438 */']);
   assert.ok(!bodyOf(result).some((t) => /^\w+\s+g_counter\s*;/.test(t)));
+  const code = textOf(result);
+  assert.match(code, /\*\(uint32 \*\)&g_counter\s*=/, code);
+  const harness = `${code}
+uint64 g_counter = 0x1122334400000000ULL;
+int main(void) { bump_mixed(); return g_counter == 0x1122334400000001ULL ? 0 : 1; }
+`;
+  const ran = runC(harness);
+  assert.equal(ran.status, 0, `${ran.stderr}\n${harness}`);
 });
 
 // REG-NAMED-GLOBAL-ADDRESS (found by a review run of the app):
@@ -406,26 +414,14 @@ test('REG-NAMED-GLOBAL-ADDRESS: pointer-call detection checks only true pointer 
   assert.equal(isRenderedGlobalUsedAsAddress('void f(char *b) { snprintf(b, 32, g_fmt, 1); }', 'g_fmt'), true);
 });
 
-test('REG-NAMED-GLOBAL-STORAGE: standard macro names (stdout/errno) are never fabricated as local variables', async () => {
-  const { closeFunctionOutput } = await import('../js/decompiler/c-output-closure.js');
-  const baseResult = {
-    name: 'read_errno',
-    lines: [
-      { kind: 'sig', indent: 0, text: 'uint32 read_errno(void)' },
-      { kind: 'ctrl', indent: 0, text: '{' },
-      { kind: 'stmt', indent: 1, text: '    return errno;' },
-      { kind: 'ctrl', indent: 0, text: '}' },
-    ],
-    ctx: {
-      renderedGlobals: [{ name: 'errno', address: 0x220400n, size: 4, mixedSize: false }],
-      renderedGlobalAddresses: [],
-    },
-  };
-  const closed = closeFunctionOutput(baseResult);
-  const text = (closed.lines || []).map((l) => l.text).join('\n');
-  assert.doesNotMatch(text, /extern\s+\w+\s+errno;/, text);
-  assert.doesNotMatch(text, /\buint(?:32|64)\s+errno\b/, text);
-  assert.match(text, /#include <errno\.h>/, text);
+test('REG-NAMED-GLOBAL-STORAGE: standard macro names (stdout/errno) fall back to global_HEX without host header aliasing', () => {
+  const lines = ['adrp x8, 0x220000', 'ldr w0, [x8, #0x400]', 'ret'];
+  const result = run(lines, { name: 'read_errno', symbolFor: (a) => (BigInt(a) === 0x220400n ? 'errno' : null) });
+  const code = textOf(result);
+  assert.match(code, /global_220400/, code);
+  assert.doesNotMatch(code, /extern\s+\w+\s+errno;/, code);
+  assert.doesNotMatch(code, /\buint(?:32|64)\s+errno\b/, code);
+  assert.doesNotMatch(code, /#include <errno\.h>/, code);
 });
 
 test('REG-NAMED-GLOBAL-ADDRESS: same symbol name across different addresses keeps distinct global_HEX buffers', () => {

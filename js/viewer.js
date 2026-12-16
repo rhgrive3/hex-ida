@@ -551,16 +551,18 @@ export class CodeViewer {
     if (b == null) return false;
     if (this.symbols?.nameAt?.(b)) return true;
     const key = b.toString();
-    let entry = asmEntry;
-    if (!entry && this.region && this.backend?.peek && typeof this.rowForAddress === 'function') {
-      const row = this.rowForAddress(b);
-      if (row != null && this.chunkRows) {
-        const chunkIdx = typeof row === 'bigint' ? Number(row / BigInt(this.chunkRows)) : Math.floor(row / this.chunkRows);
-        entry = this.backend.peek(this.region.id, chunkIdx, true);
+    if (this._asmBranchTargets(asmEntry)?.has(key)) return true;
+    if (this.region && this.backend?.peek && typeof this.rowOfAddress === 'function') {
+      const row = this.rowOfAddress(b);
+      if (row != null) {
+        const centerChunk = typeof row === 'bigint' ? Number(row / BigInt(CHUNK_ROWS)) : Math.floor(row / CHUNK_ROWS);
+        const maxChunk = this.totalRows ? Math.floor((Number(this.totalRows) - 1) / CHUNK_ROWS) : centerChunk;
+        for (let c = Math.max(0, centerChunk - 4); c <= Math.min(maxChunk, centerChunk + 4); c++) {
+          const entry = this.backend.peek(this.region.id, c, true);
+          if (entry && entry !== asmEntry && this._asmBranchTargets(entry)?.has(key)) return true;
+        }
       }
     }
-    const localTargets = this._asmBranchTargets(entry);
-    if (localTargets?.has(key)) return true;
     return false;
   }
   _noteFor(row, idx, mn, ops, asmEntry) {

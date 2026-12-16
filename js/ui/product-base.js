@@ -431,12 +431,16 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
     return lo != null && sz != null && sz > 0n && big >= lo && big < lo + sz;
   }) || null;
   const resolvedRegion = region || findRegByVa(false) || findRegByVa(true);
+  const resolvedStart = resolvedRegion ? safeNonNegativeBigInt(resolvedRegion.vmAddr) : null;
   const resolvedByteSize = resolvedRegion ? safeNonNegativeBigInt(resolvedRegion.size ?? 0n) : null;
+  const pastFileBytes = resolvedStart != null && resolvedByteSize != null
+    && (big < resolvedStart || big >= resolvedStart + resolvedByteSize);
   const isZerofillOrUnmapped = (!resolvedRegion && allRegions.length > 0)
     || (!!resolvedRegion && (
       resolvedRegion.zerofill === true
       || isUnmappedFileRegion(resolvedRegion)
       || resolvedByteSize === 0n
+      || pastFileBytes
     ));
   if (isZerofillOrUnmapped) {
     if (typeof document !== 'undefined') {
@@ -2176,10 +2180,37 @@ export function dataItems(app, query) {
   const all = getDataEntities(app);
   if (!q) return all;
   const list = [];
+  const seenAddrs = new Set();
   for (const item of all) {
     if (item.normalizedName.includes(q)) {
       list.push(item);
+      if (item.addr != null) seenAddrs.add('global:' + item.addr);
     }
+  }
+  // If the Explorer global cache was capped at 400 items, search beyond it so exact/named data queries still match.
+  if (app?.symbols) {
+    try {
+      const regions = app.store?.get?.('regions') || [];
+      const extraGlobals = findGlobals(app.symbols, app.program || null, regions, { limit: 10000 });
+      for (const g of extraGlobals) {
+        if (g.named === false || g.addr == null) continue;
+        const key = 'global:' + g.addr;
+        if (seenAddrs.has(key)) continue;
+        const name = String(g.readable || addressText(g.addr));
+        const norm = (name + ' ' + (g.region || '')).toLowerCase();
+        if (!norm.includes(q)) continue;
+        seenAddrs.add(key);
+        list.push({
+          name,
+          normalizedName: norm,
+          kind: 'global',
+          named: true,
+          region: g.region || '',
+          addr: g.addr,
+          meta: [text('グローバル変数', 'Global Variable'), g.region || ''].filter(Boolean).join(' · '),
+        });
+      }
+    } catch { recordFallback('product-base:catch_dataItems_extra'); }
   }
   return list;
 }
@@ -6888,6 +6919,8 @@ export function installProductUI(app) {
     }
     if (!hasOverlay && ((event.altKey && event.key === 'ArrowLeft') || (event.metaKey && event.key === '['))) { event.preventDefault(); goBack(); return; }
     if (!hasOverlay && ((event.altKey && event.key === 'ArrowRight') || (event.metaKey && event.key === ']'))) { event.preventDefault(); goForward(); return; }
+    const hudDismissibleTarget = !!target?.closest?.('.auto-hud[data-state="done"], .auto-hud[data-state="cancelled"]');
+    if (hudDismissibleTarget && (event.key === 'Escape' || event.key === ' ' || event.key === 'Enter')) return;
     if (event.key === 'Escape' && !hasOverlay && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const aiOpen = !!(assistant?.isOpen?.() || uiRoot()?.classList.contains('ai-open'));
       const hasRangeMode = !!app.viewer?.rangeMode;

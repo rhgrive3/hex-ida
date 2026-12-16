@@ -7736,7 +7736,7 @@ function idaStyleCore(lines, options) {
     for (const [pk, pv] of curSigU64.params) uptrVarTypes.set(pk, pv);
     for (let bi = 0; bi < body.length; bi++) {
       const r = body[bi];
-      if (r.removed || r.blank || r.kind !== 'decl') continue;
+      if (r.removed || r.blank || (r.kind !== 'decl' && !looksLikeBodyDeclLine(r.code))) continue;
       const rc = r.code.trim();
       if (!rc.endsWith(';')) continue;
       const parts = splitTop(rc.slice(0, -1).trim(), ',');
@@ -16231,7 +16231,7 @@ function idaStyleCore(lines, options) {
       const c = out[i + 2];
       if (!/^(?:\}\s*)?(?:(?:else\s+)?if\s*\(.*\)|else|while\s*\(.*\))\s*\{$/.test(h.code)) continue;
       if (s.indent !== h.indent + 1 || c.indent !== h.indent) continue;
-      if (/[{}]/.test(s.code) || LABEL_RE.test(s.code) || BRACELESS_HEAD_RE.test(s.code) || !/;$/.test(s.code) || s.kind === 'decl') continue;
+      if (/[{}]/.test(s.code) || LABEL_RE.test(s.code) || BRACELESS_HEAD_RE.test(s.code) || !/;$/.test(s.code) || s.kind === 'decl' || looksLikeBodyDeclLine(s.code)) continue;
       if (!/^\}(?:\s*else\b.*\{)?$/.test(c.code)) continue;
       if (h.cmt && c.code === '}' && c.cmt) continue;
       h.code = h.code.replace(/\s*\{$/, '');

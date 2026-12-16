@@ -4,7 +4,7 @@
  * re-interpret ARM64 instruction text. The legacy decompiler remains an isolated
  * fallback at the public facade.
  */
-import { createRenderedGlobalLedger, isRenderedGlobalUsedAsAddress, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
+import { C_STANDARD_MACRO_NAMES, createRenderedGlobalLedger, isRenderedGlobalUsedAsAddress, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
 import { children, expr, mergeSource, sourceOf, mapChildren, structuralKey, sameExpr } from './ast/nodes.js';
 import { RewriteEngine, createExpressionOriginHistoryRecorder } from './rewrite/engine.js';
 import { DEFAULT_RULES } from './rewrite/rules.js';
@@ -3192,8 +3192,12 @@ function knownStatementForLine(line, state, lineIndex, initialStore = null, init
       };
     }
     const location = memoryLocation(store, state), value = valueOf(store.args?.[0]), e = expressionFor(value, state);
-    let text = `${location.text} = ${printExpression(e, 0, exprPrintOpts(state))};`, rendered = null, form = 'assignment';
-    if (e?.kind === 'binary' && ['add','sub','mul'].includes(e.op) && compoundStoreLeftOperand(e.left, location, store, state)) {
+    const storeNarrowTy = store.loc?.kind === 'global' && state.mixedWidthNamedGlobals?.has?.(location.text)
+      ? ({ 1: 'uint8', 2: 'uint16', 4: 'uint32' })[Number(store.loc?.size ?? store.size ?? 0)]
+      : null;
+    const storeLhs = storeNarrowTy ? `*(${storeNarrowTy} *)&${location.text}` : location.text;
+    let text = `${storeLhs} = ${printExpression(e, 0, exprPrintOpts(state))};`, rendered = null, form = 'assignment';
+    if (!storeNarrowTy && e?.kind === 'binary' && ['add','sub','mul'].includes(e.op) && compoundStoreLeftOperand(e.left, location, store, state)) {
       const rhs = printExpression(e.right, 0, exprPrintOpts(state));
       if (e.op === 'add' && e.right?.kind === 'const' && e.right.value === 1n) {
         if (location.kind === 'deref') { text = `${location.text} += 1;`; form = 'add-assignment'; }
@@ -3212,7 +3216,8 @@ function knownStatementForLine(line, state, lineIndex, initialStore = null, init
       rendered = { records:Object.freeze([...(current?.records || []), ...initialStore.records, ...expanded]),
         isCurrent:() => (!current || current.isCurrent()) && initialStore.isCurrent() };
     }
-    return { text, semantic: semanticExpressionConsumer({ op: 'store', location, expression: e, ir: store.id }, value, store, state, false, rendered),
+    const storeLocation = storeNarrowTy ? { ...location, text: storeLhs } : location;
+    return { text, semantic: semanticExpressionConsumer({ op: 'store', location: storeLocation, expression: e, ir: store.id }, value, store, state, false, rendered),
       source: mergeSource(line.source, e?.source, origin(store, store.dst)), storeSpelling:{ form, valueId:value?.id ?? null } };
   }
   const ret = insts.find((i) => i.op === 'ret');
@@ -3581,6 +3586,9 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     warnings: [],
     renderedGlobalLedger: createRenderedGlobalLedger(),
     forceUnnamedValueGlobals: rawOpts._forceUnnamedValueGlobals instanceof Set ? rawOpts._forceUnnamedValueGlobals : null,
+    mixedWidthNamedGlobals: rawOpts._mixedWidthNamedGlobals instanceof Set
+      ? rawOpts._mixedWidthNamedGlobals
+      : new Set((result?.ctx?.renderedGlobals || []).filter((g) => g?.mixedSize && g?.name && !/^global_[0-9A-F]+$/.test(g.name)).map((g) => g.name)),
   };
   // Phase 8 runs as its own stage with its own declared budget, before the
   // representation passes. It observes canonical semantic facts and publishes a
@@ -3690,9 +3698,11 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
   if (!(rawOpts._forceUnnamedValueGlobals instanceof Set)) {
     const printedText = advanced.printed?.text || '';
     const overlapAddrs = new Set(state.renderedGlobalLedger.conflictAddresses || []);
-    for (const entry of state.renderedGlobalLedger.values.values()) {
+    for (const [name, entry] of state.renderedGlobalLedger.values) {
       if (entry?.conflict && entry.addresses) {
         for (const a of entry.addresses) overlapAddrs.add(a);
+      } else if (C_STANDARD_MACRO_NAMES.has(name) && entry?.address != null) {
+        overlapAddrs.add(entry.address);
       }
     }
     const priorValueNames = new Set((result?.ctx?.renderedGlobals || []).map((e) => e?.name).filter(Boolean));
@@ -3701,7 +3711,9 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
       if (e?.name && typeof e.address === 'bigint' && !addrEntries.has(e.name)) addrEntries.set(e.name, e.address);
     }
     for (const [name, addr] of addrEntries) {
-      if (addr != null && (state.renderedGlobalLedger.values.has(name) || priorValueNames.has(name)) && isRenderedGlobalUsedAsAddress(printedText, name)) {
+      if (addr != null && C_STANDARD_MACRO_NAMES.has(name)) {
+        overlapAddrs.add(addr);
+      } else if (addr != null && (state.renderedGlobalLedger.values.has(name) || priorValueNames.has(name)) && isRenderedGlobalUsedAsAddress(printedText, name)) {
         overlapAddrs.add(addr);
       }
     }

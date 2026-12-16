@@ -147,3 +147,21 @@ test('REG-IDA-NESTED-DECL-KIND: hideCompilePrelude strips __hex_alias_u* typedef
     assert.match(out, /return a1;/, out);
   }
 });
+
+test('REG-IDA-NESTED-DECL-KIND: looksLikeBodyDeclLine guards both shadow ambiguity and brace elision even when kind is stmt', () => {
+  const sample = [
+    { kind: 'sig', indent: 0, text: 'uint64_t f(uint64_t a1)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'stmt', indent: 1, text: '    uint64_t x = a1;' },
+    { kind: 'ctrl', indent: 1, text: '    if (a1 > 1) {' },
+    { kind: 'stmt', indent: 2, text: '        int x = (int)((uintptr_t)x >> 1);' },
+    { kind: 'ctrl', indent: 1, text: '    }' },
+    { kind: 'ctrl', indent: 1, text: '    if (a1 > 2) {' },
+    { kind: 'stmt', indent: 2, text: '        uint64_t tmp = a1 + 3;' },
+    { kind: 'ctrl', indent: 1, text: '    }' },
+    { kind: 'stmt', indent: 1, text: '    return x;' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+  const out = texts(idaStyleLines(sample, { _engine: 'js', hideCompilePrelude: true }).lines).join('\n');
+  assert.match(out, /if \( a1 > 2 \)\n\{/, `brace around decl-like stmt must not be elided:\n${out}`);
+});

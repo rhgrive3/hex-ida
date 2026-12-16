@@ -25,7 +25,7 @@ import {
   isCanonicalExactMemoryForwarding,
 } from '../semantics/memoryssa/queries.js';
 import { applyDecompilerProfile } from './profiles.js';
-import { createRenderedGlobalLedger, isRenderedGlobalUsedAsAddress, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
+import { C_STANDARD_MACRO_NAMES, createRenderedGlobalLedger, isRenderedGlobalUsedAsAddress, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
 export { resolveDecompilerProfile, applyDecompilerProfile } from './profiles.js';
 
 const MAX_EXPR_DEPTH = 48;
@@ -4080,7 +4080,12 @@ export function readSemanticStoreCompoundAdmission(ir, store) {
 }
 
 function statementForStore(inst, ctx) {
-  const lhs = renderMemoryLocation(inst.loc, inst, ctx);
+  let lhs = renderMemoryLocation(inst.loc, inst, ctx);
+  if (inst.loc?.kind === MK.GLOBAL && ctx.mixedWidthNamedGlobals?.has?.(lhs)) {
+    const storeSz = Number(inst.loc?.size ?? inst.size ?? 0);
+    const storeTy = ({ 1: 'uint8', 2: 'uint16', 4: 'uint32' })[storeSz];
+    if (storeTy) lhs = `*(${storeTy} *)&${lhs}`;
+  }
   const rmw = ctx.rmwByStore.get(inst.id);
   if (rmw) {
     const hasSelect = (rmw.chain || []).some((x) => x.op === OP.SEL);
@@ -5363,6 +5368,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     callCache: new Map(), depSourceCache: new Map(), validationBatch: null,
     renderedGlobalLedger: createRenderedGlobalLedger(),
     forceUnnamedValueGlobals: opts._forceUnnamedValueGlobals instanceof Set ? opts._forceUnnamedValueGlobals : null,
+    mixedWidthNamedGlobals: opts._mixedWidthNamedGlobals instanceof Set ? opts._mixedWidthNamedGlobals : null,
     callByRow: (() => {
       const map = new Map();
       for (const c of model.calls || []) {
@@ -5662,21 +5668,32 @@ export function decompileSemantic(model, rawOpts = {}) {
         && [...bindings.values()].every((binding) => values.includes(binding.value) && binding.value.def === binding.definition),
     }));
   }
-  if (!opts._forceUnnamedValueGlobals && (ctx.renderedGlobalLedger.values.size || ctx.renderedGlobalLedger.conflictAddresses?.size)) {
+  if (!opts._forceUnnamedValueGlobals && !opts._mixedWidthNamedGlobals && (ctx.renderedGlobalLedger.values.size || ctx.renderedGlobalLedger.conflictAddresses?.size || ctx.renderedGlobalLedger.addresses.size)) {
     const renderedText = ctx.renderedGlobalLedger.addresses.size ? (result.lines || []).map((l) => l?.text || '').join('\n') : '';
     const forceUnnamedAddrs = new Set(ctx.renderedGlobalLedger.conflictAddresses || []);
-    for (const entry of ctx.renderedGlobalLedger.values.values()) {
+    const mixedNamed = new Set();
+    for (const [name, entry] of ctx.renderedGlobalLedger.values) {
       if (entry?.conflict && entry.addresses) {
         for (const a of entry.addresses) forceUnnamedAddrs.add(a);
+      } else if (C_STANDARD_MACRO_NAMES.has(name) && entry?.address != null) {
+        forceUnnamedAddrs.add(entry.address);
+      } else if (!/^global_[0-9A-F]+$/.test(name) && entry?.sizes?.size > 1) {
+        mixedNamed.add(name);
       }
     }
     for (const [name, addr] of ctx.renderedGlobalLedger.addresses) {
-      if (addr != null && ctx.renderedGlobalLedger.values.has(name) && isRenderedGlobalUsedAsAddress(renderedText, name)) {
+      if (addr != null && C_STANDARD_MACRO_NAMES.has(name)) {
+        forceUnnamedAddrs.add(addr);
+      } else if (addr != null && ctx.renderedGlobalLedger.values.has(name) && isRenderedGlobalUsedAsAddress(renderedText, name)) {
         forceUnnamedAddrs.add(addr);
       }
     }
-    if (forceUnnamedAddrs.size) {
-      return decompileSemantic(model, { ...rawOpts, _forceUnnamedValueGlobals: forceUnnamedAddrs });
+    if (forceUnnamedAddrs.size || mixedNamed.size) {
+      return decompileSemantic(model, {
+        ...rawOpts,
+        ...(forceUnnamedAddrs.size ? { _forceUnnamedValueGlobals: forceUnnamedAddrs } : {}),
+        ...(mixedNamed.size ? { _mixedWidthNamedGlobals: mixedNamed } : {}),
+      });
     }
   }
   return result;

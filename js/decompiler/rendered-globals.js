@@ -57,6 +57,12 @@ export function recordRenderedGlobalAddress(ledger, name, address) {
   }
 }
 
+
+export const C_STANDARD_MACRO_NAMES = new Set([
+  'errno', 'EOF', 'stdin', 'stdout', 'stderr', 'NULL', 'NAN', 'INFINITY',
+  'HUGE_VAL', 'HUGE_VALF', 'HUGE_VALL', 'defined', 'linux', 'unix',
+]);
+
 export function createRenderedGlobalLedger() {
   return { values: new Map(), addresses: new Map(), conflictAddresses: new Set() };
 }

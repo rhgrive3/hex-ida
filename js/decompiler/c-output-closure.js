@@ -1252,8 +1252,11 @@ function declaredNamesFromLines(lines) {
     const cleanedRaw = declarationBearingSource(item?.text ?? '');
     if (item?.kind === 'decl') {
       if (braceDepth <= 1) {
-        const defineGlobal = /^\s*#define\s+(global_[A-Za-z0-9_]+)\s+(?:\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?__hex_global_[A-Za-z0-9_]+_buf\s*\[\s*0\s*\]\s*\)|__hex_global_[A-Za-z0-9_]+_buf)\s*$/.exec(String(item?.text ?? ''));
+        const rawLine = String(item?.text ?? '');
+        const defineGlobal = /^\s*#define\s+(global_[A-Za-z0-9_]+)\s+(?:\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?__hex_global_[A-Za-z0-9_]+_buf\s*\[\s*0\s*\]\s*\)|__hex_global_[A-Za-z0-9_]+_buf)\s*$/.exec(rawLine);
         if (defineGlobal) declared.add(defineGlobal[1]);
+        const aliasGlobal = GLOBAL_WINDOW_ALIAS_RE.exec(rawLine.trim());
+        if (aliasGlobal) declared.add(aliasGlobal[1]);
         extractDeclaredNamesFromDeclText(cleanedRaw, declared);
       }
     } else if (item?.kind === 'stmt') {
@@ -1843,10 +1846,7 @@ export function localDeclarationTypeFor(name, result, prebuiltEvidence = null) {
   ...['PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED'].map((m) => [m, '<sys/mman.h>']),
   ...['SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'STDIN_FILENO', 'STDOUT_FILENO', 'STDERR_FILENO'].map((m) => [m, '<unistd.h>']),
   ...['SIGINT', 'SIGTERM', 'SIGKILL', 'SIGSEGV', 'SIGABRT'].map((m) => [m, '<signal.h>']),
-  ...['EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE', 'errno'].map((m) => [m, '<errno.h>']),
-  ...['EOF', 'stdin', 'stdout', 'stderr'].map((m) => [m, '<stdio.h>']),
-  ['NULL', '<stddef.h>'],
-  ...['NAN', 'INFINITY', 'HUGE_VAL', 'HUGE_VALF', 'HUGE_VALL'].map((m) => [m, '<math.h>']),
+  ...['EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE'].map((m) => [m, '<errno.h>']),
 ]);
 
 function isDeclarableLocal(entry, declared, declaredMemberBases = null, existingTypes = null) {
@@ -2511,10 +2511,10 @@ function isNonStructPointerTypeText(typeText) {
   return false;
 }
 
-function buildSymbolTypeTable(sigText, lines, standaloneGlobals, arrayGlobalNames = null) {
+function buildSymbolTypeTable(sigText, lines, standaloneGlobals, arrayGlobalNames = null, namedScalarGlobalNames = null) {
   const ptrNames = new Set();
   const nonStructPtrNames = new Set();
-  const intNames = new Set();
+  const intNames = new Set(namedScalarGlobalNames || []);
   const floatNames = new Set();
   const floatTypes = new Map();
   const selfParams = [];
@@ -5161,7 +5161,8 @@ export function closeFunctionOutput(result, options = {}) {
     existingTypes.add(parsed.name);
   }
   for (const name of namedAddressGlobalNames) arrayGlobalNames.add(name);
-  const symTable = buildSymbolTypeTable(sigText, withDeclarationsRaw, standaloneGlobals, arrayGlobalNames);
+  const namedScalarGlobalNames = new Set([...namedValueGlobals.keys()].filter((n) => declared.has(n) && !arrayGlobalNames.has(n)));
+  const symTable = buildSymbolTypeTable(sigText, withDeclarationsRaw, standaloneGlobals, arrayGlobalNames, namedScalarGlobalNames);
   const { lines: withArrowRewrites, changed: arrowChanged, syntheticArrowStructs } = rewriteNonStructArrowAccesses(withDeclarationsRaw, bodyOpen, symTable, existingTypes, existingStructFields);
   for (const structType of [...syntheticArrowStructs.keys()].sort(compareAscii)) {
     if (existingTypes.has(structType)) continue;
