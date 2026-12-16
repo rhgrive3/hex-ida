@@ -239,7 +239,7 @@ int main(void) { ((uint32 *)garr)[0] = 41; return (mix_both(2) == 41 && ((uint32
   assert.equal(ran.status, 0, `${ran.stderr}\n${harness}`);
 });
 
-test('REG-NAMED-GLOBAL-STORAGE: symbol name collision across addresses emits fallback extern instead of undeclared identifier', () => {
+test('REG-NAMED-GLOBAL-STORAGE: symbol name collision across addresses keeps distinct global_HEX storage', () => {
   const collided = [
     'adrp x8, 0x220000',
     'ldr w9, [x8, #0x438]',
@@ -249,17 +249,18 @@ test('REG-NAMED-GLOBAL-STORAGE: symbol name collision across addresses emits fal
   ];
   const dupSym = (addr) => (BigInt(addr) === 0x220438n || BigInt(addr) === 0x22043cn ? 'dup_g' : null);
   const result = run(collided, { name: 'read_dup', symbolFor: dupSym });
-  const prelude = preludeOf(result);
-  assert.ok(prelude.some((t) => /extern uint64 dup_g;/.test(t)), prelude.join('\n'));
-  const harness = `${textOf(result)}
-uint64 dup_g = 3;
-int main(void) { return read_dup() == 6 ? 0 : 1; }
+  const code = textOf(result);
+  assert.match(code, /global_220438/, code);
+  assert.match(code, /global_22043C/, code);
+  assert.doesNotMatch(code, /extern uint64 dup_g;/, code);
+  const harness = `${code}
+int main(void) { global_220438 = 3; global_22043C = 4; return read_dup() == 7 ? 0 : 1; }
 `;
   const ran = runC(harness, ['-fsanitize=undefined', '-fno-sanitize-recover=all']);
   assert.equal(ran.status, 0, `${ran.stderr}\n${harness}`);
 });
 
-test('REG-NAMED-GLOBAL-ADDRESS: translation unit packager declares renderedGlobalAddresses without degrading to trap', () => {
+test('REG-NAMED-GLOBAL-ADDRESS: translation unit packager declares renderedGlobalAddresses without uncovered-identifier', () => {
   const result = run(MIX, { name: 'mix', symbolFor: mixSymbols });
   const tu = buildCTranslationUnit([{
     address: 0x210000n,
@@ -270,6 +271,7 @@ test('REG-NAMED-GLOBAL-ADDRESS: translation unit packager declares renderedGloba
   const tuText = String(tu?.source ?? '');
   assert.match(tuText, /extern uint8_t garr\[\];/);
   assert.doesNotMatch(tuText, /uncovered-identifier:garr/);
+  assert.doesNotMatch(tuText, /body-extent-unaccounted/);
 });
 
 test('REG-NAMED-GLOBAL-STORAGE: publishRenderedGlobals preserves concrete width when merged with unobserved size', () => {
@@ -385,4 +387,42 @@ test('REG-NAMED-GLOBAL-ADDRESS: hasPointerReturn inspects only function signatur
     isRenderedGlobalUsedAsAddress('static const uint8_t **get_pp(int x)\n{\n    return g_val;\n}', 'g_val'),
     true,
   );
+});
+
+test('REG-NAMED-GLOBAL-ADDRESS: pointer-call detection checks only true pointer parameter positions', async () => {
+  const { isRenderedGlobalUsedAsAddress } = await import('../js/decompiler/rendered-globals.js');
+  // Non-pointer argument positions must NOT trigger address classification.
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(void *buf) { memset(buf, g_fill, g_len); }', 'g_fill'), false);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(void *buf) { memset(buf, g_fill, g_len); }', 'g_len'), false);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(void *d, void *s) { memcpy(d, s, g_len); }', 'g_len'), false);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(void *buf) { write(g_fd, buf, g_len); }', 'g_fd'), false);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(void *buf) { write(g_fd, buf, g_len); }', 'g_len'), false);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(char *b) { snprintf(b, g_cap, "%d", g_val); }', 'g_cap'), false);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(char *b) { snprintf(b, g_cap, "%d", g_val); }', 'g_val'), false);
+  // True pointer argument positions DO trigger address classification.
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(void) { memset(g_buf, 0, 16); }', 'g_buf'), true);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(void *d) { memcpy(d, g_src, 16); }', 'g_src'), true);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(int fd) { write(fd, g_buf, 16); }', 'g_buf'), true);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(char *b) { snprintf(b, 32, g_fmt, 1); }', 'g_fmt'), true);
+});
+
+test('REG-NAMED-GLOBAL-STORAGE: standard macro names (stdout/errno) are never fabricated as local variables', async () => {
+  const { closeFunctionOutput } = await import('../js/decompiler/c-output-closure.js');
+  const baseResult = {
+    name: 'read_errno',
+    lines: [
+      { kind: 'sig', indent: 0, text: 'uint32 read_errno(void)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+      { kind: 'stmt', indent: 1, text: '    return errno;' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ],
+    ctx: {
+      renderedGlobals: [{ name: 'errno', address: 0x220400n, size: 4, mixedSize: false }],
+      renderedGlobalAddresses: [],
+    },
+  };
+  const closed = closeFunctionOutput(baseResult);
+  const text = (closed.lines || []).map((l) => l.text).join('\n');
+  assert.doesNotMatch(text, /extern\s+\w+\s+errno;/, text);
+  assert.doesNotMatch(text, /\buint(?:32|64)\s+errno\b/, text);
 });

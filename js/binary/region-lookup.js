@@ -51,3 +51,23 @@ export function regionContainingAddress(regions, addr, accept = null) {
   }
   return fallback;
 }
+
+/**
+ * REG-UI-UNMAPPED-STRINGS: true when a region is a non-loaded file section
+ * (e.g. `.shstrtab`, `.strtab`, `.comment`, `.debug_*`) that does not occupy
+ * virtual address space.
+ */
+export function isUnmappedFileRegion(region) {
+  if (!region || typeof region !== 'object') return false;
+  if (region.mapped === false || region.unmapped === true) return true;
+  if (region.read !== false || region.write !== false || region.exec !== false) return false;
+  const va = region.vmAddr;
+  if (va == null) return true;
+  if (typeof va === 'bigint') return va === 0n;
+  if (typeof va === 'number') return va === 0;
+  if (typeof va === 'string') {
+    const t = va.trim();
+    return t !== '' && /^(?:0x0+|0+)$/i.test(t);
+  }
+  return false;
+}

@@ -1,4 +1,3 @@
-import { isUnmappedFileRegion } from './analysis/query/product-surface.js';
 /*
  * Design philosophy: 「証拠の地図帳」。結果の根拠・関係・次の行動を
  * 一画面の中で接続し、同じ機能への入口を重複させない。
@@ -11,7 +10,7 @@ import { isUnmappedFileRegion } from './analysis/query/product-surface.js';
  * どれも store を読んで app を呼び返すだけで、worker や Capstone には触らない。
  */
 import { recordFallback } from './core/wasm-telemetry.js';
-import { regionContainingAddress } from './binary/region-lookup.js';
+import { regionContainingAddress, isUnmappedFileRegion } from './binary/region-lookup.js';
 import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, toast, copyText, alertDialog, menu,
   heading, para, codeBlock, noteBox, bullets, termChips, block, bigValue, disclosure, userError,
@@ -996,6 +995,12 @@ function renderDetail(app, sheet, root, d, row, region) {
     prev: prevRow(app, row),
     next: null,
     isRelocatableObject,
+    isBranchTarget: (a) => {
+      if (a == null) return false;
+      const b = typeof a === 'bigint' ? a : (Number.isSafeInteger(a) && a >= 0 ? BigInt(a) : null);
+      if (b == null) return false;
+      return Boolean(sym?.nameAt?.(b) || app.viewer?._isBranchTarget?.(b));
+    },
     relocationFor: (a) => {
       if (a == null) return null;
       let key;

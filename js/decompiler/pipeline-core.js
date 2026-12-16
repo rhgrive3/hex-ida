@@ -3690,6 +3690,11 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
   if (!(rawOpts._forceUnnamedValueGlobals instanceof Set)) {
     const printedText = advanced.printed?.text || '';
     const overlapAddrs = new Set();
+    for (const entry of state.renderedGlobalLedger.values.values()) {
+      if (entry?.conflict && entry.addresses) {
+        for (const a of entry.addresses) overlapAddrs.add(a);
+      }
+    }
     const priorValueNames = new Set((result?.ctx?.renderedGlobals || []).map((e) => e?.name).filter(Boolean));
     const addrEntries = new Map(state.renderedGlobalLedger.addresses);
     for (const e of result?.ctx?.renderedGlobalAddresses || []) {

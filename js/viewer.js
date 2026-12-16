@@ -530,6 +530,29 @@ export class CodeViewer {
     this._ctx = null;
   }
 
+  _asmBranchTargets(asmEntry) {
+    if (!asmEntry || !Array.isArray(asmEntry.mn) || !Array.isArray(asmEntry.ops)) return null;
+    if (asmEntry._branchTargets) return asmEntry._branchTargets;
+    const targets = new Set();
+    const branchMnRe = /^(?:b(?:\.[a-z]{2})?|cbn?z|tbn?z)$/i;
+    for (let i = 0; i < asmEntry.mn.length; i++) {
+      if (!branchMnRe.test(String(asmEntry.mn[i] || ''))) continue;
+      const m = /#?0x([0-9a-fA-F]+)/.exec(String(asmEntry.ops[i] || ''));
+      if (m) targets.add(BigInt('0x' + m[1]).toString());
+    }
+    asmEntry._branchTargets = targets;
+    return targets;
+  }
+  _isBranchTarget(addr, asmEntry = null) {
+    if (addr == null) return false;
+    const b = typeof addr === 'bigint' ? addr : (Number.isSafeInteger(addr) && addr >= 0 ? BigInt(addr) : null);
+    if (b == null) return false;
+    if (this.symbols?.nameAt?.(b)) return true;
+    const key = b.toString();
+    const localTargets = this._asmBranchTargets(asmEntry);
+    if (localTargets?.has(key)) return true;
+    return false;
+  }
   _noteFor(row, idx, mn, ops, asmEntry) {
     const arch = this.architectureId();
     if (!supportsBeginnerInstructionNotes(arch)) return '';
@@ -537,7 +560,9 @@ export class CodeViewer {
     const previous = idx > 0 && asmEntry?.mn
       ? { mnemonic:asmEntry.mn[idx - 1], operands:asmEntry.ops[idx - 1] || '', address:this.rowAddress(prevRowIdx) }
       : null;
-    return instructionNote(arch, { mnemonic:mn, operands:ops, address:this.rowAddress(row), style:this.noteStyle, context:this._explainCtx(), previous });
+    const baseCtx = this._explainCtx();
+    const ctx = asmEntry ? { ...baseCtx, isBranchTarget: (a) => this._isBranchTarget(a, asmEntry) } : baseCtx;
+    return instructionNote(arch, { mnemonic:mn, operands:ops, address:this.rowAddress(row), style:this.noteStyle, context:ctx, previous });
   }
   _explainCtx() {
     if (!this._ctx || this._ctx.gen !== this.symbols.gen || this._ctx.lang !== lang()) {
@@ -548,6 +573,7 @@ export class CodeViewer {
         gen: sym.gen,
         lang: lang(),
         symbolFor: (addr) => sym.nameAt(addr),
+        isBranchTarget: (addr) => this._isBranchTarget(addr),
         isRelocatableObject,
         relocationFor: relocMap
           ? (addr) => {

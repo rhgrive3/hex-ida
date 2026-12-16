@@ -1,4 +1,3 @@
-import { isUnmappedFileRegion } from './analysis/query/product-surface.js';
 /*
  * Design philosophy: 「証拠の地図帳」。日本語を主軸に、現在地・根拠・次の行動を接続する。
  *
@@ -6,7 +5,7 @@ import { isUnmappedFileRegion } from './analysis/query/product-surface.js';
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
-import { regionContainingAddress } from './binary/region-lookup.js';
+import { regionContainingAddress, isUnmappedFileRegion } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { scanBinaryRegionsCrypto } from './analysis/crypto-entropy.js';
 import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';

@@ -5662,16 +5662,21 @@ export function decompileSemantic(model, rawOpts = {}) {
         && [...bindings.values()].every((binding) => values.includes(binding.value) && binding.value.def === binding.definition),
     }));
   }
-  if (!opts._forceUnnamedValueGlobals && ctx.renderedGlobalLedger.values.size && ctx.renderedGlobalLedger.addresses.size) {
-    const renderedText = (result.lines || []).map((l) => l?.text || '').join('\n');
-    const overlapAddrs = new Set();
-    for (const [name, addr] of ctx.renderedGlobalLedger.addresses) {
-      if (addr != null && ctx.renderedGlobalLedger.values.has(name) && isRenderedGlobalUsedAsAddress(renderedText, name)) {
-        overlapAddrs.add(addr);
+  if (!opts._forceUnnamedValueGlobals && ctx.renderedGlobalLedger.values.size) {
+    const renderedText = ctx.renderedGlobalLedger.addresses.size ? (result.lines || []).map((l) => l?.text || '').join('\n') : '';
+    const forceUnnamedAddrs = new Set();
+    for (const entry of ctx.renderedGlobalLedger.values.values()) {
+      if (entry?.conflict && entry.addresses) {
+        for (const a of entry.addresses) forceUnnamedAddrs.add(a);
       }
     }
-    if (overlapAddrs.size) {
-      return decompileSemantic(model, { ...rawOpts, _forceUnnamedValueGlobals: overlapAddrs });
+    for (const [name, addr] of ctx.renderedGlobalLedger.addresses) {
+      if (addr != null && ctx.renderedGlobalLedger.values.has(name) && isRenderedGlobalUsedAsAddress(renderedText, name)) {
+        forceUnnamedAddrs.add(addr);
+      }
+    }
+    if (forceUnnamedAddrs.size) {
+      return decompileSemantic(model, { ...rawOpts, _forceUnnamedValueGlobals: forceUnnamedAddrs });
     }
   }
   return result;

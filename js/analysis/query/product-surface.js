@@ -1,3 +1,4 @@
+import { isUnmappedFileRegion } from '../../binary/region-lookup.js';
 import { classifyFunction, discoverSubsystems } from '../../recognition/classifier.js';
 import { recognitionVendorContext } from '../library-code.js';
 import { assertAnalysisSnapshot } from './snapshot.js';
@@ -112,20 +113,7 @@ function queryEnvelope(snapshot, value, completeness, status = {}, page = null) 
  * regions are scanned last and rendered with their file offset.
  * Regression: tests/reg-ui-unmapped-strings.test.mjs.
  */
-export function isUnmappedFileRegion(region) {
-  if (!region || typeof region !== 'object') return false;
-  if (region.mapped === false || region.unmapped === true) return true;
-  if (region.read !== false || region.write !== false || region.exec !== false) return false;
-  const va = region.vmAddr;
-  if (va == null) return true;
-  if (typeof va === 'bigint') return va === 0n;
-  if (typeof va === 'number') return va === 0;
-  if (typeof va === 'string') {
-    const t = va.trim();
-    return t !== '' && /^(?:0x0+|0+)$/i.test(t);
-  }
-  return false;
-}
+export { isUnmappedFileRegion };
 
 /** REG-UI-UNMAPPED-STRINGS: file offset of a string from a non-loaded section. */
 export function unmappedStringFileOffset(item) {

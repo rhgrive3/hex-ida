@@ -34,9 +34,9 @@ export function recordRenderedGlobalValue(ledger, name, address, size) {
   if (!(ledger?.values instanceof Map) || !name || addr == null) return;
   const bytes = (typeof size === 'number' && Number.isSafeInteger(size) && size > 0) ? size : 0;
   const prior = ledger.values.get(name);
-  if (!prior) ledger.values.set(name, { address: addr, sizes: new Set(bytes > 0 ? [bytes] : []), conflict: false });
+  if (!prior) ledger.values.set(name, { address: addr, addresses: new Set([addr]), sizes: new Set(bytes > 0 ? [bytes] : []), conflict: false });
   else if (prior.address === addr) { if (bytes > 0) prior.sizes.add(bytes); }
-  else prior.conflict = true;
+  else { prior.conflict = true; prior.addresses.add(addr); }
 }
 
 /** Records `name` as the spelling of the address `address` (not its value). */
@@ -96,6 +96,66 @@ export function publishRenderedGlobals(ledger, prior = null) {
   };
 }
 
+const POINTER_CALL_ARG_INDICES = {
+  memset: [0],
+  strlen: [0],
+  free: [0],
+  memcpy: [0, 1],
+  memmove: [0, 1],
+  memcmp: [0, 1],
+  strcpy: [0, 1],
+  strncpy: [0, 1],
+  strcat: [0, 1],
+  strncat: [0, 1],
+  strcmp: [0, 1],
+  strncmp: [0, 1],
+  sprintf: [0, 1],
+  snprintf: [0, 2],
+  read: [1],
+  write: [1],
+  send: [1],
+  recv: [1],
+};
+const POINTER_CALL_RE = /\b(memcpy|memmove|memset|memcmp|strcpy|strncpy|strcat|strncat|strcmp|strncmp|strlen|sprintf|snprintf|free|read|write|send|recv)\s*\(/g;
+
+function hasPointerCallArg(cText, name, nameWordRe) {
+  POINTER_CALL_RE.lastIndex = 0;
+  let m;
+  while ((m = POINTER_CALL_RE.exec(cText)) !== null) {
+    const ptrIndices = POINTER_CALL_ARG_INDICES[m[1]];
+    if (!ptrIndices) continue;
+    const args = [];
+    let depth = 1;
+    let start = POINTER_CALL_RE.lastIndex;
+    let inStr = null;
+    for (let i = start; i < cText.length && depth > 0; i++) {
+      const ch = cText[i];
+      if (inStr) {
+        if (ch === '\\') { i++; continue; }
+        if (ch === inStr) inStr = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { inStr = ch; continue; }
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) args.push(cText.slice(start, i));
+      } else if (ch === ',' && depth === 1) {
+        args.push(cText.slice(start, i));
+        start = i + 1;
+      }
+    }
+    for (const idx of ptrIndices) {
+      const arg = args[idx];
+      if (!arg || !nameWordRe.test(arg)) continue;
+      // Ignore dereferenced scalar loads like `*g_ptr` (only bare/cast/offset address uses).
+      if (new RegExp(`\\*\\s*\\(?\\s*${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(arg)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isRenderedGlobalUsedAsAddress(cText, name) {
   if (typeof cText !== 'string' || !cText || typeof name !== 'string' || !name) return false;
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -103,10 +163,10 @@ export function isRenderedGlobalUsedAsAddress(cText, name) {
   // array subscripting, or passing as a pointer argument to memory/string calls.
   const re = new RegExp(
     `\\(\\s*(?:u?intptr_t|(?:(?:const|volatile|restrict|unsigned|signed|struct|union|enum)\\s+)*[A-Za-z_][A-Za-z0-9_]*\\s*\\*+)\\s*\\)\\s*\\(?\\s*${esc}\\b` +
-    `|\\b${esc}\\s*\\[` +
-    `|\\b(?:memcpy|memmove|memset|memcmp|strcpy|strncpy|strcat|strncat|strcmp|strncmp|strlen|sprintf|snprintf|free|read|write|send|recv)\\s*\\([^;]*\\b${esc}\\b`,
+    `|\\b${esc}\\s*\\[`,
   );
   if (re.test(cText)) return true;
+  if (hasPointerCallArg(cText, name, new RegExp(`\\b${esc}\\b`))) return true;
   // Bare `return name;` is only an address use when the function itself returns a pointer;
   // otherwise a scalar load folded from `adr` + `ldr` (`return garr;`) would false-positive.
   const braceIdx = cText.indexOf('{');
