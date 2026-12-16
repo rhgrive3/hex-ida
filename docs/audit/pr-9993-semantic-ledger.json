@@ -17,11 +17,14 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 55,
+    "bounded_execution_retained_round96": 6,
+    "contract_reconciled_round96": 3,
+    "bounded_execution_repaired_round96": 1,
     "contract_reconciled_round91": 5,
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
+    "unresolved": 45,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -258,7 +261,18 @@
       "blob": "af168429257270292bb84089f50a39fdd4424c5c",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round96",
+      "note": "B4 base/source/live matrix (g++ ASan/UBSan): null args with arg_count=2 (T01) and a null padding array (T16) abort the base with SEGV. The source and live fall back conservatively with identical output. An invalid Swift role (T14) is conservative in the source and live. Every B4 hunk is present in live, several in wider 64-bit form. Additional uncommitted evidence: a 60k-case random sanitizer run is clean on live, while the B4/B5/B7/B8 bases write past RegRef[4] (darwin regs_needed > 4).",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- cpp/src/abi/arm64_abi_classifier.cpp",
+        "baseBlob": "f20a1cb0f8d89937ca0a263027c4ac226f74583a",
+        "originalBlob": "5281d6f12cf4a8025f5c35dde012ef2939e62722",
+        "testedBlob": "af168429257270292bb84089f50a39fdd4424c5c",
+        "replay": "docs/audit/repro-pr-9993-row1-5-abi-classifier.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "B4 base/source/live matrix (g++ ASan/UBSan): null args with arg_count=2 (T01) and a null padding array (T16) abort the base with SEGV"
+      }
     },
     {
       "batch": 5,
@@ -266,7 +280,18 @@
       "blob": "af168429257270292bb84089f50a39fdd4424c5c",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round96",
+      "note": "B5 matrix: 10 AAPCS int args with bytes=0 (T04) are classified the same in the B5 source and live; the base and B4 source differ. T01/T16 abort the base and match live in the source. All B5 hunks are present in live.",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 5 original diff 572e8e61e..5d087eddcdec -- cpp/src/abi/arm64_abi_classifier.cpp",
+        "baseBlob": "e19fc4445ce132de2d070d436ac6cd656e4bfced",
+        "originalBlob": "7c95fc04f053d1932dd79b93cdea46d08a81e2b8",
+        "testedBlob": "af168429257270292bb84089f50a39fdd4424c5c",
+        "replay": "docs/audit/repro-pr-9993-row1-5-abi-classifier.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "B5 matrix: 10 AAPCS int args with bytes=0 (T04) are classified the same in the B5 source and live; the base and B4 source differ"
+      }
     },
     {
       "batch": 7,
@@ -274,7 +299,18 @@
       "blob": "af168429257270292bb84089f50a39fdd4424c5c",
       "priorStatus": "review",
       "unresolvedEdits": 13,
-      "status": "unresolved"
+      "status": "contract_reconciled_round96",
+      "note": "Retained by execution: an aggregate with a 16-byte-aligned __int128 member after an int (T07) goes to x2,x3, identical in the B7 source and live (the base differs). T01/T16 abort the base. Reconciled: B7 clamps Darwin stack alignment above 16 to 16 and places the argument (T09/T09b: x0,x1 al32). Live fails closed with darwin-arm64-stack-overalignment-not-proven / darwin-arm64-aggregate-size-layout-not-proven, pinned by cpp/tests/test_arm64_abi_classifier_native.cpp:1093,1157,1188, tests/issue-9993-review-semantic-regressions.test.mjs:396 and tests/phase6/abi/issue-8527-darwin-vararg-word-slots.test.mjs:117.",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 7 original diff 64aa023df..53890d15dd9f -- cpp/src/abi/arm64_abi_classifier.cpp",
+        "baseBlob": "e19fc4445ce132de2d070d436ac6cd656e4bfced",
+        "originalBlob": "0fda604a28e0a0be7412045b4ab40ef38a75f2ad",
+        "testedBlob": "af168429257270292bb84089f50a39fdd4424c5c",
+        "replay": "docs/audit/repro-pr-9993-row1-5-abi-classifier.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "Retained by execution: an aggregate with a 16-byte-aligned __int128 member after an int (T07) goes to x2,x3, identical in the B7 source and live (the base differs)"
+      }
     },
     {
       "batch": 8,
@@ -282,7 +318,18 @@
       "blob": "af168429257270292bb84089f50a39fdd4424c5c",
       "priorStatus": "review",
       "unresolvedEdits": 9,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round96",
+      "note": "B8 matrix: a nested HFA return of 2 x struct{float,float} (T13) gets 4 s-registers in the B8 source and live (base: 2). An SVE return (T10) is unsupported/sve-scalable-vector in the source and live; the base reports void, and live uses the later B9 reason string. Darwin _BitInt(96) (T03) is scalar-layout-unproven in the source and live. T01/T16 abort the base.",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- cpp/src/abi/arm64_abi_classifier.cpp",
+        "baseBlob": "e19fc4445ce132de2d070d436ac6cd656e4bfced",
+        "originalBlob": "259527540f54e341106a1f8d85ee908a3289a6aa",
+        "testedBlob": "af168429257270292bb84089f50a39fdd4424c5c",
+        "replay": "docs/audit/repro-pr-9993-row1-5-abi-classifier.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "B8 matrix: a nested HFA return of 2 x struct{float,float} (T13) gets 4 s-registers in the B8 source and live (base: 2)"
+      }
     },
     {
       "batch": 9,
@@ -290,7 +337,18 @@
       "blob": "af168429257270292bb84089f50a39fdd4424c5c",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round96",
+      "note": "B9 matrix: a 128-bit pointer return (T12) is POINTER/x0 in the B9 source and live. Darwin _BitInt(256) (T03) gives darwin-arm64-scalar-width-exceeds-128 in the source and live; live combines it with the B8 >64&&!=128 rule. The Swift invalid role (T14) matches. Static: the B9 has_fp_prefix(_Float128) check is split into has_fp128_prefix in live, which is equivalent.",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 9 original diff a9730140e..a38f600c5983 -- cpp/src/abi/arm64_abi_classifier.cpp",
+        "baseBlob": "cb49383c251e81c077b78ec9b5e8e42a3c54da3b",
+        "originalBlob": "d17e1538b974c9ca39c308b7ce6c51dd961d5205",
+        "testedBlob": "af168429257270292bb84089f50a39fdd4424c5c",
+        "replay": "docs/audit/repro-pr-9993-row1-5-abi-classifier.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "B9 matrix: a 128-bit pointer return (T12) is POINTER/x0 in the B9 source and live"
+      }
     },
     {
       "batch": 7,
@@ -298,7 +356,18 @@
       "blob": "bb0ebfb75e440bbd93e4e4676ee076d31d39ccce",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round96",
+      "note": "B7 matrix for hex_infer_arm64_abi_v2: `stp x29,x30,[sp,#-32]!; ldr x9,[sp,#48]` (P6) gives frame=32, stack_arg_bytes=24 in the B7 source and live; the base gives frame=0, stack_arg_bytes=56. Static: the is_stack_spill_store Swift-register suppression is retained, and is equivalent to the later B9 callee-save spill mask for x20-x22.",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 7 original diff 64aa023df..53890d15dd9f -- cpp/src/analysis/abi_param_scanner.cpp",
+        "baseBlob": "cae4fb6f90acb79e233c90d6e5af057d21933e12",
+        "originalBlob": "6fbc115711f7103ade94fd8fe0f0eb10b739abf2",
+        "testedBlob": "9f8869df3811d8fb74242d5f5e71a34a664338f2",
+        "replay": "docs/audit/repro-pr-9993-row6-7-abi-scan.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "B7 matrix for hex_infer_arm64_abi_v2: `stp x29,x30,[sp,#-32]!; ldr x9,[sp,#48]` (P6) gives frame=32, stack_arg_bytes=24 in the B7 source and live; the base gives frame=0, stack_arg_bytes=56"
+      }
     },
     {
       "batch": 9,
@@ -306,7 +375,18 @@
       "blob": "bb0ebfb75e440bbd93e4e4676ee076d31d39ccce",
       "priorStatus": "review",
       "unresolvedEdits": 11,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round96",
+      "note": "Repaired in this round: post-index loads read at [Rn] before writeback. `ldr x9,[sp],#16` (P1) now gives 8, `ldp x9,x10,[sp],#16` (P2) 16 and `ldr w9,[sp],#4` (P5) 4. These match the B9 source; live and the base gave 24/32/8. The controls are unchanged: offset (P3) and pre-index (P4) give 24, LDP offset gives 32. Regression: cpp/tests/test_pr9993_c2_contracts_native.cpp abi_scan_post_index(), which fails 3 checks (174/177) without the fix. The B9 v1 pre-index frame accounting was already retained (P6). The JS fallback js/analysis/wasm-abi-scanner.js already used effDisp.",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 9 original diff a9730140e..a38f600c5983 -- cpp/src/analysis/abi_param_scanner.cpp",
+        "baseBlob": "cae4fb6f90acb79e233c90d6e5af057d21933e12",
+        "originalBlob": "445471565ce03cf3e77091da0824399d67ff4fe9",
+        "testedBlob": "9f8869df3811d8fb74242d5f5e71a34a664338f2",
+        "replay": "docs/audit/repro-pr-9993-row6-7-abi-scan.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "Repaired in this round: post-index loads read at [Rn] before writeback"
+      }
     },
     {
       "batch": 4,
@@ -314,7 +394,18 @@
       "blob": "285b9f2f47503562cd26b723bc286a263a6aac7e",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "contract_reconciled_round96",
+      "note": "Retained by execution (arena-stub probe, B4 base/source/live): (S1) min_confidence gates the computed score, not base_confidence: with gate 833, score 832 and base 920, the base matches while the source and live return none, both for match_fn_ex and for candidates. (S2a/S2b) The masked scan runs even after an exact hit, and HAS_WILDCARDS entries are in the masked index: the source and live pick the longer masked entry, the base the shorter exact one, and the base cannot reach a wildcard-only entry at all. (S3) match_fn prefers the longest prologue (live idx1 conf 720, base idx0 conf 1000), and same-name duplicates are not AMBIGUOUS. (S4) With more than 32 candidates the longest is kept (the base drops entry 40). Not taken: the B4 landing-pad skip of 3. Live keeps kDefaultArm64MaxLandingPadSkip=2, as the later B8 batch set it (252356c1d); the JS mirror default is pinned to 2 by tests/binary/elf-bti-and-tail-callees.test.mjs:225. Out of scope: tools/hexsig/build-glibc-arm64-pack.mjs strips up to 3 pads when building packs, while the matcher strips 2.",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- cpp/src/analysis/hexsig_engine.cpp",
+        "baseBlob": "b9d371487565fab1665220573b0c4d67d40aa253",
+        "originalBlob": "1745d5147c11519630b0676b599f0077b68cb900",
+        "testedBlob": "285b9f2f47503562cd26b723bc286a263a6aac7e",
+        "replay": "docs/audit/repro-pr-9993-row8-10-hexsig.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "Retained by execution (arena-stub probe, B4 base/source/live): (S1) min_confidence gates the computed score, not base_confidence: with gate 833, score 832 and base 920, the base matches while the source and live return none, both for match_fn_ex and for candidates"
+      }
     },
     {
       "batch": 6,
@@ -322,7 +413,18 @@
       "blob": "285b9f2f47503562cd26b723bc286a263a6aac7e",
       "priorStatus": "review",
       "unresolvedEdits": 24,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round96",
+      "note": "Every B6 hunk is retained, by execution against the B6 base/source and live. ARM64 ADRP-base tracking: BL (N1) and BLR (N2) clobber x0-x18/x30; an LDP Rt2 overwrite (N4) and LDUR (N8) clear tracking; STP (N3) and STRB (N7) preserve it; a legacy ADD masks sh+imm12 0xFF8003FF (N5); FP literal loads keep tracking (N6). The x64 normalizer skips immediates for PUSH imm32, IMUL imm32 and F6 /0 imm8 (X1/X3/X4), so the following RIP-relative/rel32 displacement is masked. The mount rejects base_confidence > 1000 (M1) and an all-wildcard prologue (M2). AMBIGUOUS requires margin < 40 (A1). The hash-prefilter completeness check counts masked entries. The candidates top-32 ranking is as for row 8.",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 6 original diff c0c2d426c..2544ec0872fd -- cpp/src/analysis/hexsig_engine.cpp",
+        "baseBlob": "b9d371487565fab1665220573b0c4d67d40aa253",
+        "originalBlob": "9191057a9127f8d7a2f4461d11253efabd64edb5",
+        "testedBlob": "285b9f2f47503562cd26b723bc286a263a6aac7e",
+        "replay": "docs/audit/repro-pr-9993-row8-10-hexsig.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "Every B6 hunk is retained, by execution against the B6 base/source and live"
+      }
     },
     {
       "batch": 8,
@@ -330,7 +432,18 @@
       "blob": "285b9f2f47503562cd26b723bc286a263a6aac7e",
       "priorStatus": "review",
       "unresolvedEdits": 29,
-      "status": "unresolved"
+      "status": "contract_reconciled_round96",
+      "note": "Retained by execution (B8 base/source/live): a mount rejects an empty name (T3; the base accepts). Misaligned out_result/out_candidates are rejected (T4; the base aborts under UBSan with a misaligned access). Name dedupe keeps a consistent (name_off, entry) pair (T6; the base pairs entry 2 with entry 0 name_off). Landing-pad skip is unified on kDefaultArm64MaxLandingPadSkip. Reconciled: B8 changed v1 tail-CRC semantics so that ARM64 ADRP tracking (T1) and x64 instruction decoding (T2) stream across 32-byte windows. Live keeps v1 packs on the original windowed CRC, so shipped packs still verify, and applies the streaming CRC to HSIG version 2 packs (b3889bc73). In T1/T2, v2 live equals B8-source v1, and v1 live equals the base. Static: the g_index_complete guard for entry_count > 4096 is retained but unreachable (kMaxPackBytes 224 KiB / 96 B < 4096), and live rejects base_confidence > 1000 at mount instead of clamping.",
+      "round96Evidence": {
+        "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- cpp/src/analysis/hexsig_engine.cpp",
+        "baseBlob": "b9d371487565fab1665220573b0c4d67d40aa253",
+        "originalBlob": "08b2aac12e29bff8b7e01785351cf32708b4becc",
+        "testedBlob": "285b9f2f47503562cd26b723bc286a263a6aac7e",
+        "replay": "docs/audit/repro-pr-9993-row8-10-hexsig.cpp",
+        "runner": "docs/audit/repro-pr-9993-round96.sh",
+        "matrix": "Retained by execution (B8 base/source/live): a mount rejects an empty name (T3; the base accepts)"
+      }
     },
     {
       "batch": 8,
@@ -14898,5 +15011,23 @@
     "unresolvedBefore": 66,
     "unresolvedAfter": 56,
     "method": "Processed by the integrating agent directly (no lane), 10 rows per round. For each row the original batch patch was recovered and every behavioural hunk was run against the batch base, the batch source blob and live code (replays under docs/audit/). Hunks conflicting with a live tested contract are recorded as reconciled with the test reference. Owner decision 2026-12-16: JS whose function has a C++/WASM replacement is out of production scope; such hunks are marked superseded_by_wasm and not ported."
+  },
+  "round96": {
+    "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
+    "closedRowIndexes": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "unresolvedBefore": 56,
+    "unresolvedAfter": 46,
+    "method": "Processed by the integrating agent directly, 10 rows per round. For each row the original batch patch was recovered and its behavioural hunks were executed against the batch base, the batch source blob and live code. The C++ replays are built with g++ ASan/UBSan by docs/audit/repro-pr-9993-round96.sh. Hunks missing from live were repaired with a fail-before/pass-after native regression (row 7). Hunks conflicting with a live tested contract are recorded as reconciled, with the test or commit reference."
   }
 }

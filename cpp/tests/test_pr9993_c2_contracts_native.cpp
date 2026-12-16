@@ -10,6 +10,8 @@
 #include "../src/targets/arm64_decode.hpp"
 #include "../include/hex_type_system.hpp"
 
+extern "C" uint32_t hex_infer_arm64_abi_v2(const uint8_t* code_ptr, uint32_t code_len,
+                                          uint8_t* out_ptr, uint32_t out_cap);
 extern "C" uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi);
 
@@ -134,11 +136,38 @@ static void type_arena_alignment_and_profile() {
   }
 }
 
+// Row 7 (PR9993-B9-7): post-index loads read at [Rn]; the writeback immediate is not
+// the access offset. Encodings from llvm-mc-18 -show-encoding. stack_arg_bytes is the
+// uint32 at byte offset 36 of HexArm64AbiScanV2 (static_assert in abi_param_scanner.cpp).
+static uint32_t abi_scan_stack_arg_bytes(std::initializer_list<uint32_t> words) {
+  uint8_t code[64]{};
+  uint32_t n = 0u;
+  for (uint32_t w : words) {
+    for (int b = 0; b < 4; ++b) code[n++] = static_cast<uint8_t>(w >> (8 * b));
+  }
+  alignas(8) uint8_t out[128]{};
+  if (hex_infer_arm64_abi_v2(code, n, out, sizeof out) != 1u) return 0xffffffffu;
+  uint32_t v = 0u;
+  std::memcpy(&v, out + 36, sizeof v);
+  return v;
+}
+static void abi_scan_post_index() {
+  const uint32_t ret = 0xd65f03c0u;
+  test(abi_scan_stack_arg_bytes({0xf84107e9u, ret}) == 8u, "ldr x9, [sp], #16 reads sp+0 (8 bytes)");
+  test(abi_scan_stack_arg_bytes({0xb84047e9u, ret}) == 4u, "ldr w9, [sp], #4 reads sp+0 (4 bytes)");
+  test(abi_scan_stack_arg_bytes({0xa8c12be9u, ret}) == 16u, "ldp x9, x10, [sp], #16 reads sp+0 (16 bytes)");
+  // Negative controls: offset and pre-index forms do access sp+16.
+  test(abi_scan_stack_arg_bytes({0xf9400be9u, ret}) == 24u, "ldr x9, [sp, #16] reads sp+16");
+  test(abi_scan_stack_arg_bytes({0xf8410fe9u, ret}) == 24u, "ldr x9, [sp, #16]! reads sp+16");
+  test(abi_scan_stack_arg_bytes({0xa9412be9u, ret}) == 32u, "ldp x9, x10, [sp, #16] reads sp+16");
+}
+
 int main() {
   type_arena_alignment_and_profile();
   arm64_retaasppc_imm16();
   engine_probe_scratch();
   engine_rewrite_aliasing();
+  abi_scan_post_index();
   std::printf("test_pr9993_c2_contracts_native: %d/%d checks passed\n", checks - failed, checks);
   return failed ? 1 : 0;
 }

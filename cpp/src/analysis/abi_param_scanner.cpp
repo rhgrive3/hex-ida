@@ -297,7 +297,12 @@ uint32_t hex_infer_arm64_abi_v2(
         stack_frame_bytes += static_cast<uint32_t>(-mem.disp);
       }
       if (!mem.is_store) {
-        record_stack_arg_load(mem.rn, mem.disp, mem.width);
+        // PR9993-B9-7: a post-index load reads [Rn] and only then adds the
+        // immediate to Rn. `ldr x9, [sp], #16` (0xf84107e9) reads 8 bytes at
+        // sp+0, so stack_arg_bytes must be 8. Recording the writeback
+        // immediate as the access offset gave 24. Regression:
+        // cpp/tests/test_pr9993_c2_contracts_native.cpp abi_scan_post_index().
+        record_stack_arg_load(mem.rn, mem.is_post_index ? 0 : mem.disp, mem.width);
       } else {
         if (mem.rn == 31u || (mem.rn == 29u && has_frame != 0u)) {
           is_stack_spill_store = true;
@@ -314,7 +319,9 @@ uint32_t hex_infer_arm64_abi_v2(
       int32_t disp = 0;
       if (decode_ldp_stp_stack_disp(w, ldp_load, ldp_fp, rn, rt, rt2, disp, pair_bytes, &ldp_mode)) {
         if (ldp_load) {
-          record_stack_arg_load(rn, disp, pair_bytes);
+          // PR9993-B9-7: LDP post-index (mode 1) also reads at [Rn].
+          // `ldp x9, x10, [sp], #16` (0xa8c12be9) -> 16 bytes, not 32.
+          record_stack_arg_load(rn, ldp_mode == 1u ? 0 : disp, pair_bytes);
         } else {
           if (rn == 31u && ldp_mode == 3u && disp < 0) {
             stack_frame_bytes += static_cast<uint32_t>(-disp);
