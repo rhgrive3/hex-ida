@@ -395,4 +395,35 @@ for (const where of ['entry', 'middle', 'last']) {
   assert.throws(() => validateSemanticSsa(missing, ir, cfg), /missing-ir-use/);
 }
 
+// #9993: state observations carry a variable identity; consuming their
+// scalar result uses the separate null-identity semantic-value channel.
+{
+  const blocks = ['entry'];
+  const values = [entryValue('arg', bit32), definitionValue('v1', 'r1', bit32), definitionValue('v2', 'r2', bit32)];
+  const nodes = [stateWrite('w', 'entry', 'state.a', 'arg'), stateRead('r1', 'entry', 'state.a', 'v1'),
+    stateRead('r2', 'entry', 'state.a', 'v2'), ret('use', 'entry', ['v1', 'v2'])];
+  const ir = semanticFunction({ blocks, nodes, values, completeness: 'partial',
+    unknowns: [{ reason: 'unlocated state effect', categories: ['state'] }] });
+  const cfg = semanticCfg({ blocks, edges: [] });
+  const ssa = buildSemanticSsa(ir, cfg);
+  validateSemanticSsa(structuredClone(ssa), ir, cfg);
+  for (const use of ssa.uses) {
+    const def = getDefinitionForUse(ssa, use);
+    const read = use.proof.kind === 'renamed-use';
+    assert.deepEqual(use.proof.variableIdentity, read ? variable('state.a') : null);
+    assert.deepEqual(def.proof.variableIdentity, use.proof.variableIdentity);
+    if (read) assert.equal(def.sourceEntityId, '@function-level-state-unknown:' + use.sourceEntityId);
+  }
+  for (const source of ['w', '@function-level-state-unknown', '@function-level-state-unknown:r1']) {
+    const stale = structuredClone(ssa);
+    renamedUse(stale, 'r2').valueId = stale.definitions.find(def => def.sourceEntityId === source).valueId;
+    assert.throws(() => validateSemanticSsa(stale, ir, cfg), /stale-reaching-definition/);
+  }
+  for (const kind of ['state-read', 'state-write']) {
+    const malformed = structuredClone(ir);
+    delete malformed.nodes.find(node => node.kind === kind).variable;
+    assert.throws(() => validateSemanticSsa(ssa, malformed, cfg), /semantic-ir-state-node-requires-variable/);
+  }
+}
+
 console.log('semantic-v2 generic scalar SSA: PASS');

@@ -100,3 +100,25 @@ for (const bits of [32, 64]) {
   }
   assert.equal(printExpression(expr.binary('sub', v('x', bits, false), literal(1), bits, false)), 'x - 1');
 }
+
+// #9993: the explicit unsigned operation selects wrapping even for
+// expr.constant's default sign or a negative signed literal.
+for (const bits of [32, 64]) {
+  const k = x => expr.constant(x, bits);
+  const unsigned = x => expr.constant(x, bits, false);
+  const signed = x => expr.constant(x, bits, true);
+  const bare = value => ({ kind: 'const', value, bits });
+  const sub = (a, b, sign = false) => printExpression(expr.binary('sub', a, b, bits, sign));
+  for (const left of [k, unsigned, signed, bare]) for (const right of [k, unsigned, signed, bare]) {
+    assert.equal(sub(left(0), right(1)), `((uint${bits}_t)0 - (uint${bits}_t)1)`);
+  }
+  assert.equal(sub(signed(-1), k(1)), `((uint${bits}_t)-1 - (uint${bits}_t)1)`);
+  assert.equal(sub(k(0), k(1), null), '0 - 1');
+  assert.equal(sub(k(0), k(1), true), `(int${bits}_t)((uint${bits}_t)0 - (uint${bits}_t)1)`);
+  assert.equal(sub(expr.constant(0, 16), k(1)), '0 - 1');
+  assert.equal(sub(k(0), expr.constant(1, 16)), '0 - 1');
+  assert.equal(sub(v('x', bits, true), signed(1)), 'x - 1');
+  assert.equal(sub({ ...k(0), isPointer: true }, signed(1)), '0 - 1');
+  assert.equal(sub(signed(0), { ...k(1), floating: true }), '0 - 1');
+  assert.equal(printExpression(expr.binary('fsub', k(0), k(1), bits, false)), '0 - 1');
+}

@@ -16,7 +16,7 @@ extern "C" {
 // ----------------------------------------------------------------------------
 // 1. ida-webs.js: Reaching Definitions & Backward Liveness + Interference
 // ----------------------------------------------------------------------------
-struct alignas(4) HexWebsRdArgs {
+struct HexWebsRdArgs {
   uint32_t node_count;          // +0x00: N
   uint32_t var_count;           // +0x04: V
   uint32_t word_count;          // +0x08: W = (D + 31) >>> 5
@@ -43,7 +43,7 @@ int32_t hex_webs_run_rd(const struct HexWebsRdArgs* args);
 static const uint8_t HEX_WEBS_NODE_REMOVED = 1u << 0;
 static const uint8_t HEX_WEBS_NODE_IS_FOR  = 1u << 1;
 
-struct alignas(4) HexWebsLivenessArgs {
+struct HexWebsLivenessArgs {
   uint32_t node_count;            // +0x00: N
   uint32_t web_count;             // +0x04: K
   uint32_t word_count;            // +0x08: Ww = (K + 31) >>> 5

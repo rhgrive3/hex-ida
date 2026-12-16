@@ -194,9 +194,9 @@ void test_status_codes_and_error_handling() {
 // Conversely, reducing a widened byte offset to an index must not shift
 // in 32 bits: ((uint64_t)0x40000000u << 4) / 4 == 0x100000000, not 0.
 void test_shift_and_element_provenance() {
-  auto render = [](const char* ty, const char* expr, bool readable) {
+  auto render = [](const char* ty, const char* expr, bool readable, const char* base = "uint32_t") {
     const std::string source = std::string(
-        "int64_t get(uint32_t *p, uint32_t x, uint64_t y) {\n    return *(")
+        "int64_t get(") + base + " *p, uint32_t x, uint64_t y) {\n    return *("
         + ty + " *)((uintptr_t)p + " + expr + ");\n}\n";
     char out[1024];
     uint32_t n = 0;
@@ -205,7 +205,7 @@ void test_shift_and_element_provenance() {
     assert(status == PtrArrayRewriteStatus::Unchanged || status == PtrArrayRewriteStatus::Rewritten);
     return status == PtrArrayRewriteStatus::Unchanged ? source : std::string(out, n);
   };
-  for (const bool readable : {false, true}) {
+  for (const bool readable : {true, false}) {
     for (const auto* expr : {"(x << 2)", "(x << 3)", "((uint32_t)y << 2)", "(8u << 2)"}) {
       const auto s = render("uint32_t", expr, readable);
       assert(s.find(expr) != std::string::npos && s.find("p[") == std::string::npos);
@@ -220,6 +220,35 @@ void test_shift_and_element_provenance() {
         "return p[(uint32_t)y];") != std::string::npos);
     assert(render("uint32_t", "((uint64_t)x << 4)", readable).find(
         "return p[((uint64_t)x) << 2];") != std::string::npos);
+    // Nested casts preserve y's low word. For y=0x100000001 the index
+    // must be 1 in both display and executable output, never y.
+    for (auto* expr : {"((uint64_t)(uint32_t)y * 4)", "(4 * (uint64_t)(uint32_t)y)"}) {
+      assert(render("uint32_t", expr, readable).find("return p[(uint32_t)y];") != std::string::npos);
+    }
+    assert(render("uint32_t", "((uint64_t)x * 8)", readable).find(
+        "return p[((uint64_t)x) * 2];") != std::string::npos);
+    assert(render("uint32_t", "(4 * y)", readable).find("return p[y];") != std::string::npos);
+    // For x=1 the original left-associated expressions give 4 and 2
+    // bytes respectively. Moving / or % inside the factor changes both.
+    for (auto* expr : {"(8 * (uint64_t)x / 2)", "(8 * (uint64_t)x % 6)"}) {
+      assert(render("uint32_t", expr, readable).find(expr) != std::string::npos);
+    }
+    assert(render("uint32_t", "(8 * ((uint64_t)x / 2))", readable).find(
+        "return p[((uint64_t)x / 2) * 2];") != std::string::npos);
+    assert(render("uint32_t", "(0100 * y)", readable).find("return p[y * 16];") != std::string::npos);
+    assert(render("uint32_t", "(8ULL * y)", readable).find("return p[y * 2];") != std::string::npos);
+    // W multiplication may wrap before addition. Do not rewrite it as a wide subscript.
+    for (auto* expr : {"(x * 4)", "(4 * (uint32_t)y)", "(x * 8ULL)", "((int64_t)y * 8ULL)",
+                       "(-4 * (uint64_t)x)", "((uint64_t)x * -4)"}) {
+      assert(render("uint32_t", expr, readable).find(expr) != std::string::npos);
+    }
+    for (auto* expr : {"(uint32_t)y", "(int32_t)y", "(uint64_t)(int32_t)y",
+                       "(uint64_t)(uint32_t)y * 4", "(uint8_t)256", "(int8_t)128",
+                       "(uint32_t)-1", "(int32_t)-1"}) {
+      const auto text = render("uint8_t", expr, readable, "uint8_t");
+      assert(text.find(expr) != std::string::npos);
+      if (readable) assert(text.find("return p[") != std::string::npos);
+    }
   }
 }
 

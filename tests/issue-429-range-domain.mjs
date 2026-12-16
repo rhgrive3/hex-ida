@@ -205,3 +205,19 @@ for (const bits of [8, 16, 32, 64]) {
 }
 
 console.log('issue #429/#3293 range-domain regressions passed');
+
+// PR #9993 review: call the proof directly (not through match). A
+// malformed left width cannot get past normalizeRangeDomain into BigInt.
+{
+  const rule = DEFAULT_RULES.find(r => r.name === 'range-proven-compare');
+  const raw = expr.compare('lt', variable('x', 8, false, 1n, 1n),
+    constant(6n, 16, false), false);
+  const out = expr.constant(1n, 1, false);
+  assert.ok(rule.proof(raw, out, { value: 1 }), 'positive direct-proof control');
+  for (const bits of [0, -1, -129, 1.5, 65, 129]) {
+    for (const rangeBits of [8, bits]) {
+      const bad = { ...raw, left: { ...raw.left, bits, range: { ...raw.left.range, bits: rangeBits } } };
+      assert.equal(rule.proof(bad, out, { value: 1 }), null, 'direct proof rejects invalid width ' + bits);
+    }
+  }
+}
