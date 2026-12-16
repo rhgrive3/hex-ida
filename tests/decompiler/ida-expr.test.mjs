@@ -1329,3 +1329,12 @@ testJS('JS fallback does not shrink a shift to fewer bits than its count require
   });
   assert.equal(cast.stmts[0], 'return (unsigned long long)x << 40;');
 });
+
+test('#9993 B4 / 337: small explicit display widths still cap all output', async () => {
+  const { regNode, render } = await import('../../js/expr.js');
+  const value = regNode('reference_value', 0);
+  for (const width of [1, 2, 3, 4, 8]) {
+    assert.equal(render(value, { maxLen: width }).length, width);
+  }
+  assert.equal(render(value, { maxLen: 64 }), 'reference_value');
+});

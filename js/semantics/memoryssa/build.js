@@ -383,6 +383,44 @@ function disjointIntervalReason(leftRegion, rightRegion) {
   return 'disjoint-memory-ranges';
 }
 
+// #9993: 4-byte loads through T+0 and T+16 leave a hole at T+8.
+// A hull invents a clobber there; using the declared root instead loses
+// real overlaps at T+16. Keep the exact union of observed half-open spans.
+// Unknown/broad accesses disable this refinement for the whole region.
+function observedByteRange(entry, domain, tick) {
+  if (entry.unbounded || domain == null || !entry.spans.length) return null;
+  const spans = entry.spans;
+  if (spans.length === 1) return { domain, start: spans[0].start, end: spans[0].end };
+  spans.sort((a, b) => {
+    tick();
+    return a.start < b.start ? -1 : a.start > b.start ? 1 : 0;
+  });
+  let last = 0;
+  for (let i = 1; i < spans.length; i += 1) {
+    tick();
+    const span = spans[i];
+    if (span.start > spans[last].end) spans[++last] = span;
+    else if (span.end > spans[last].end) spans[last].end = span.end;
+  }
+  spans.length = last + 1;
+  return { domain, start: spans[0].start, end: spans[last].end, spans: last ? spans : null };
+}
+
+function overlapsObservedRange(range, start, end) {
+  if (end <= range.start || range.end <= start) return false;
+  if (!range.spans) return true;
+  // Merged intervals are disjoint, so their ends are increasing too.
+  // Locate the first possible overlap without scanning each descriptor.
+  let lo = 0;
+  let hi = range.spans.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (range.spans[mid].end <= start) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < range.spans.length && range.spans[lo].start < end;
+}
+
 function rangeDisjointAlias(
   descriptor,
   sourceRegion,
@@ -415,7 +453,7 @@ function rangeDisjointAlias(
   if (displacement == null) return relation;
   const sourceStart = sourceBase + displacement;
   const sourceEnd = sourceStart + BigInt(sourceWidthBits / 8);
-  if (!(sourceEnd <= targetRange.start || targetRange.end <= sourceStart)) return relation;
+  if (overlapsObservedRange(targetRange, sourceStart, sourceEnd)) return relation;
   const reason = disjointIntervalReason(sourceRegion, targetRegion);
   if (reason == null) return relation;
   const reasonCodes = [reason];
@@ -1506,7 +1544,7 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
       tick();
       let entry = regionAccessedBounds.get(region.id);
       if (!entry) {
-        entry = { unbounded: false, minStart: null, maxEnd: null };
+        entry = { unbounded: false, spans: [] };
         regionAccessedBounds.set(region.id, entry);
       }
       if (entry.unbounded) continue;
@@ -1523,47 +1561,16 @@ export function buildMemorySsa(irFunction, cfg, options = {}) {
       }
       const start = base + disp;
       const end = start + BigInt(widthBits / 8);
-      if (entry.minStart === null || start < entry.minStart) entry.minStart = start;
-      if (entry.maxEnd === null || end > entry.maxEnd) entry.maxEnd = end;
+      entry.spans.push({ start, end });
     }
   }
   const regionMetaById = new Map(regions.map((region) => {
     const base = memoryRegionBase(region);
     const domain = memoryRegionDomain(region);
     const bounds = regionAccessedBounds.get(region.id);
-    let byteRange;
-    if (bounds) {
-      byteRange = (!bounds.unbounded && domain != null && bounds.minStart !== null && bounds.maxEnd !== null)
-        ? { domain, start: bounds.minStart, end: bounds.maxEnd }
-        : null;
-    } else {
-      byteRange = memoryRegionByteRange(region);
-    }
+    const byteRange = bounds ? observedByteRange(bounds, domain, tick) : memoryRegionByteRange(region);
     return [region.id, { base, domain, byteRange }];
   }));
-  for (const descriptor of descriptors) {
-    if (!descriptor?.memory || descriptor.broad) continue;
-    const widthBits = Number(descriptor.memory.widthBits);
-    const widthValid = Number.isSafeInteger(widthBits) && widthBits > 0 && widthBits % 8 === 0;
-    for (const region of descriptor.regions ?? []) {
-      const meta = regionMetaById.get(region.id);
-      if (!meta || meta.base == null || meta.byteRange == null) continue;
-      const disp = memoryAccessDisplacement(region, descriptor.node);
-      if (disp == null || !widthValid) {
-        meta.byteRange = null;
-        continue;
-      }
-      const start = meta.base + disp;
-      const end = start + BigInt(widthBits / 8);
-      if (start < meta.byteRange.start || end > meta.byteRange.end) {
-        meta.byteRange = {
-          domain: meta.byteRange.domain,
-          start: start < meta.byteRange.start ? start : meta.byteRange.start,
-          end: end > meta.byteRange.end ? end : meta.byteRange.end,
-        };
-      }
-    }
-  }
   const aliasCache = new Map();
   const aliasNoProofCache = new Map();
   const queryAlias = (left, right, purpose, skipProofIfNo = false) => {

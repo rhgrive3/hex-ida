@@ -24,7 +24,7 @@
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
-    "unresolved": 16,
+    "unresolved": 8,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -181,7 +181,10 @@
     "bounded_execution_retained_round101": 1,
     "contract_reconciled_round101": 2,
     "contract_reconciled_round102": 1,
-    "bounded_execution_repaired_round102": 3
+    "bounded_execution_repaired_round102": 3,
+    "contract_reconciled_round103": 4,
+    "bounded_execution_retained_round103": 2,
+    "bounded_execution_repaired_round103": 2
   },
   "batches": {
     "4": {
@@ -1481,7 +1484,22 @@
       "blob": "fe5c16c89efba06469de79d1ff28edcce625b67e",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "contract_reconciled_round103",
+      "note": "B7 unsigned /10: base accepts 6/6 with 6 forward divisor references; isolated source and current accept 4/6, all ordered, rejecting unbounded X and SEXT inputs. Live also retains an 8-bit mask lost by the source. A shared product and shift used by RET remain intact. MBA 7*x in 32/64 bits uses only a dead same-block slot, rolls back on missing/wrong-block slots; both bit-vector obligations UNSAT. Canonical GP widths only.",
+      "round103Evidence": {
+        "head": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+        "baseBlob": "0fc131e3cd016539bc8c6a2b9d3b7c53e313633c",
+        "sourceBlob": "372276dfe25999d60c30666400a26ecba07c5972",
+        "previousPrBlob": "fe5c16c89efba06469de79d1ff28edcce625b67e",
+        "testedBlob": "fe5c16c89efba06469de79d1ff28edcce625b67e",
+        "replay": "docs/audit/repro-pr-9993-cpp-expr.sh",
+        "replayBlob": "583e3ade71c5e38cd1ab0409e6ad8a989181530c",
+        "driver": "docs/audit/repro-pr-9993-cpp-expr.cpp",
+        "driverBlob": "fe41d1dadf7026fde494d822c4f6f2787d419774",
+        "test": "cpp/tests/test_ir_expr_naming_native.cpp",
+        "testBlob": "5a97d5f6a844673b96173964641ee7143cfe139b",
+        "otherReplay": "tools/validation/magic-division-proof.py"
+      }
     },
     {
       "batch": 8,
@@ -1507,7 +1525,22 @@
       "blob": "fe5c16c89efba06469de79d1ff28edcce625b67e",
       "priorStatus": "review",
       "unresolvedEdits": 15,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round103",
+      "note": "B9 signed /3: base accepts both SEXT and ZEXT; source/current retain SEXT and reject ZEXT. Thirteen GP identities at 10 legal width pairs 8..64 feed a wide consumer. Narrowings preserved 0/78 -> 78/78. Actual operand/mask outputs checked against SMT (130 UNSAT), including same-width controls. Existing magic-division numerical proof and shift mutant passed, native expression/naming 482 checks. No claim about arbitrary graph inputs.",
+      "round103Evidence": {
+        "head": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+        "baseBlob": "665dd561fa47e27c3e1fc092fe1d26683a95f4fb",
+        "sourceBlob": "f9294e32e61dc0ffcf9befabe3c9f6b53e6f2d5f",
+        "previousPrBlob": "fe5c16c89efba06469de79d1ff28edcce625b67e",
+        "testedBlob": "fe5c16c89efba06469de79d1ff28edcce625b67e",
+        "replay": "docs/audit/repro-pr-9993-cpp-expr.sh",
+        "replayBlob": "583e3ade71c5e38cd1ab0409e6ad8a989181530c",
+        "driver": "docs/audit/repro-pr-9993-cpp-expr.cpp",
+        "driverBlob": "fe41d1dadf7026fde494d822c4f6f2787d419774",
+        "test": "cpp/tests/test_ir_expr_naming_native.cpp",
+        "testBlob": "5a97d5f6a844673b96173964641ee7143cfe139b",
+        "otherReplay": "tools/validation/magic-division-proof.py"
+      }
     },
     {
       "batch": 4,
@@ -5371,7 +5404,17 @@
       "blob": "5e78eebb362ce85bda6c3ce91c0ed8bc50218ecf",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round103",
+      "note": "B6 base/source, B8 base/source and live PE directory metadata replay: nine normal machine layouts for ordinary and delay imports, COFF function/data symbols, relocation and aligned TLS/load-config address lists, two unwind directories and 16 quota/reader cases per version. x64 chain: base emits one primary twice; B6/live retain one seed plus its distinct fragment. ARM64 packed, fragment and final-unit epilog keep declared extents. 39 of 40 novel B6 lines within owning functions identical; lone remaining overflow branch follows the B8 section check with else. Static provenance only for exceptional conditions; no malformed image or security claims.",
+      "round103Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 6 original diff c0c2d426c..2544ec0872fd -- js/binary/pe-loader-core.js",
+        "baseBlob": "64bec2051d9e3c2270afd2575eeac2283cac51f3",
+        "originalBlob": "adc47b95cbef80a182b7e8ffa6d38a1ee3d796b1",
+        "testedBlob": "5e78eebb362ce85bda6c3ce91c0ed8bc50218ecf",
+        "replay": "docs/audit/repro-pr-9993-row243-244-metadata.mjs",
+        "matrix": "B6 base/source, B8 base/source and live PE directory metadata replay: nine normal machine layouts for ordinary and delay imports, COFF function/data symbols, relocation and aligned TLS/load-config address lists, two unwind directories and 16 quota/reader cases per version. x64 chain: base emits one primary twice; B6/live retain one seed plus its distinct fragment. ARM64 packed, fragment and final-unit epilog keep declared extents. 39 of 40 novel B6 lines within owning functions identical; lone remaining overflow branch follows the B8 section check with else. Static provenance only for exceptional conditions; no malformed image or security claims."
+      }
     },
     {
       "batch": 8,
@@ -5379,7 +5422,17 @@
       "blob": "5e78eebb362ce85bda6c3ce91c0ed8bc50218ecf",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "contract_reconciled_round103",
+      "note": "B8 original differential plus B6 and current public replay: 27 metadata cases/version, including 16 string-budget controls (ByteView and slice fallback, library RVA and symbol offset); B8/live stop after exhausting a short quota, accept exact fit. x64 chain dedup retained with B6 full-range accounting; COFF combines both checks. 20 of 29 function-local B8 novel lines exact, remaining nine mapped to equivalent ordinal truthiness, merged checks or B6 common machine alignment. Prefer B6 helper over file-wide 4-byte assumptions for mixed ARM64EC/X and distinguish ARM vs Thumb-2 per cited Microsoft PE docs. Static provenance only for exceptional conditions, no malformed image or security claims.",
+      "round103Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- js/binary/pe-loader-core.js",
+        "baseBlob": "64bec2051d9e3c2270afd2575eeac2283cac51f3",
+        "originalBlob": "93dd534e36feecbdeb82239ed4154dfeacb944b0",
+        "testedBlob": "5e78eebb362ce85bda6c3ce91c0ed8bc50218ecf",
+        "replay": "docs/audit/repro-pr-9993-row243-244-metadata.mjs",
+        "matrix": "B8 original differential plus B6 and current public replay: 27 metadata cases/version, including 16 string-budget controls (ByteView and slice fallback, library RVA and symbol offset); B8/live stop after exhausting a short quota, accept exact fit. x64 chain dedup retained with B6 full-range accounting; COFF combines both checks. 20 of 29 function-local B8 novel lines exact, remaining nine mapped to equivalent ordinal truthiness, merged checks or B6 common machine alignment. Prefer B6 helper over file-wide 4-byte assumptions for mixed ARM64EC/X and distinguish ARM vs Thumb-2 per cited Microsoft PE docs. Static provenance only for exceptional conditions, no malformed image or security claims."
+      }
     },
     {
       "batch": 8,
@@ -8221,7 +8274,19 @@
       "blob": "c8aa9ee38de69493427dbdd32c8fe996f58743cb",
       "priorStatus": "review",
       "unresolvedEdits": 9,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round103",
+      "note": "Honor an explicit one- or two-character expression display cap while retaining B4's iterative expression traversal and newer width-aware equality.",
+      "round103Evidence": {
+        "parentHead": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+        "baseBlob": "26c60415edc183a423d66319b72aabcb783e9b25",
+        "originalBlob": "258e7962c51a17426945c65be5603873b471ae44",
+        "priorBlob": "c8aa9ee38de69493427dbdd32c8fe996f58743cb",
+        "testedBlob": "443ec966f271b6ccf41753029f5035632ced4dcb",
+        "replay": "docs/audit/repro-pr-9993-row337-expr.mjs",
+        "registeredTest": "tests/decompiler/ida-expr.test.mjs",
+        "registeredTestBlob": "65f8dada74d0e992ae522545dff5788c8856551e",
+        "result": "For maxLen 1/2, the former 3/3 violates the cap; new 1/2. Normal output and long-depth DAG shape unchanged, current bit-width guard retained. Broad exact scratch Node tests 51/53 before, 52/53 after with same unrelated native lexer test failure in this incomplete environment."
+      }
     },
     {
       "batch": 8,
@@ -8353,7 +8418,15 @@
       "blob": "1882a8deb503897440b40a8c35b9c648f8762f81",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round103",
+      "note": "Retain valid typed extension and shift folding; keep unknown-tail control edges conservative, with ordinary fallthrough protected.",
+      "round103Evidence": {
+        "parentHead": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+        "baseBlob": "5b31e06b2abdae58b4a52d5f796bb156fd5a7ee8",
+        "originalBlob": "a86d3f7a63aea18b8534f128e48eb2c46a8a9030",
+        "replay": "docs/audit/repro-pr-9993-row343-344-constants.mjs",
+        "result": "B7 base 155/356, source/live each 356/356 matched ordinary rotate/shift/extension BigInt reference. Canonical facade marks unknown instruction tail as unknown, normal NOP fallthrough unchanged, over-width shift refused."
+      }
     },
     {
       "batch": 5,
@@ -8361,7 +8434,15 @@
       "blob": "1882a8deb503897440b40a8c35b9c648f8762f81",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "contract_reconciled_round103",
+      "note": "Keep B8 exact numeric width and shift bounds, but retain B7's sound modifiers rather than blanket rejection.",
+      "round103Evidence": {
+        "parentHead": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+        "baseBlob": "5b31e06b2abdae58b4a52d5f796bb156fd5a7ee8",
+        "originalBlob": "21bc2d925e5f8eb679bad65a222df312eeed58b2",
+        "replay": "docs/audit/repro-pr-9993-row343-344-constants.mjs",
+        "result": "B8 bound guards retained current in all 36 1..128-bit arithmetic cases plus out-of-domain and signed/overshift controls. Its historical blanket rejection of operand modifiers gave 0/356, superseded by current B7 behavior 356/356 with explicit bounds."
+      }
     },
     {
       "batch": 5,
@@ -10543,7 +10624,30 @@
       "blob": "00658db6ddc5460de6f169289cf23b201c54c891",
       "priorStatus": "review",
       "unresolvedEdits": 13,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round103",
+      "note": "Use the union of accessed half-open ranges without inventing aliasing in sparse gaps. Unbounded/unknown accesses stay conservative.",
+      "round103Evidence": {
+        "batch": 8,
+        "path": "js/semantics/memoryssa/build.js",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "d79fe8552abe7433d4544c8cd7ac68c53b49a402",
+        "originalBlob": "c65823978ceed347c7738fecbd4c84c68aa2fc51",
+        "testedBlob": "aaefb4e43600f2551d019a2c7af662b7c669bc0e",
+        "priorBlob": "00658db6ddc5460de6f169289cf23b201c54c891",
+        "replay": "docs/audit/repro-pr-9993-j2-intervals.mjs",
+        "replayBlob": "a7da6e340f2629948e9de695d4be260152900b33",
+        "registeredTest": "tests/semantic-v2/memoryssa-audit-fixes.test.mjs",
+        "registeredTestBlob": "347b6bfc6deacf525e7d14c5e3d5ae8d6b9eb0bc",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "87/135 sparse byte ranges, 0/1 unknown, 1/1 must, 1/2 nested phi, 6/42 partial writes and 36/36 full kills",
+          "sourceGroups": "128/135; B8 carried declared root at T when only T+16 is observed, giving 7 false clobbers; unknown/must/phi/partial/full all 82/82",
+          "priorGroups": "117/135; 18 false may-clobbers through sparse gaps in the B7 hull; all other 82/82",
+          "repairedGroups": "217/217. Actual descriptor union, half-open BigInt intervals above 2^53 with unsorted/negative/duplicate/adjacent spans, all 14 partial argument writes x3 positions, 12 full kills x3, nested read-only loop phi collapses, updated one retained; prior memoryssa replay 9/9.",
+          "registeredTest": "New sparse assertion red on 00658db6d, green now. 23 registered MemorySSA suites 32/32 passed."
+        }
+      }
     },
     {
       "batch": 9,
@@ -15572,5 +15676,21 @@
     "unresolvedBefore": 20,
     "unresolvedAfter": 16,
     "method": "Validate ordinary compiler metadata through original/live JS and existing WASM, and constructive typed SSA. Integration reran 208 data-only metadata controls per engine, 16/16 registered, 18/18 typed SSA replay and 74/74 adjacent host Node tests with pinned existing Capstone JS/WASM. Additional stress covers partial, mixed variants and thousands of graph nodes; not full corpus or broad speed claim."
+  },
+  "round103": {
+    "parentHead": "2d63ef9c999616291efc5df29fed5b21ed84b27a",
+    "closedRowIndexes": [
+      64,
+      66,
+      243,
+      244,
+      337,
+      343,
+      344,
+      431
+    ],
+    "unresolvedBefore": 16,
+    "unresolvedAfter": 8,
+    "method": "Replay exact historical and live compiler cases: canonical expression naming and bit-vector obligations, nominal PE typed metadata only, bounded expression display and safe modifiers, and sparse byte-range def-use. Covered runs are scoped; no platform-unknown or malformed executable runtime claim. Existing gate policy unchanged."
   }
 }
