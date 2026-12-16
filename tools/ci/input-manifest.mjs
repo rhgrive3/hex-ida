@@ -10,6 +10,10 @@ export const sha256 = s=>createHash('sha256').update(s).digest('hex');
 const git=(root,args)=>{const r=spawnSync('git',args,{cwd:root,encoding:null,maxBuffer:128*1024*1024});if(r.error||r.status!==0)throw Error('git '+args[0]+' failed');return r.stdout;};
 const decode=b=>new TextDecoder('utf-8',{fatal:true}).decode(b);
 function validPath(p){return typeof p==='string'&&p!==''&&!p.startsWith('/')&&!p.includes('\\')&&p.split('/').every(x=>x!==''&&x!=='.'&&x!=='..');}
+// True when repository path p is the input root itself or lies beneath it.
+const isUnder=(p,root)=>p===root||p.startsWith(root+'/');
+// Code-unit (not locale) ordering, so digests are stable across hosts.
+const byKey=key=>(a,b)=>a[key]<b[key]?-1:a[key]>b[key]?1:0;
 export function parseTree(bytes){
   const rows=decode(bytes).split('\0');if(rows.pop()!=='')throw Error('truncated tree');
   const names=new Set();
@@ -23,14 +27,12 @@ export async function manifest({root,head,paths,external}){
   if(!/^[a-f0-9]{40}$/.test(head)||!Array.isArray(paths)||!paths.length||!paths.every(validPath)||!Array.isArray(external))throw Error('invalid manifest inputs');
   root=fs.realpathSync(root);
   if(decode(git(root,['rev-parse','HEAD'])).trim()!==head)throw Error('HEAD mismatch');
-  // Include untracked and ignored files under input roots; a stale generated
-  // or local header must not create an apparently identical input key.
   const rows=parseTree(git(root,['ls-tree','-r','-z',head]));
   const roots=[...new Set(paths)].sort();
-  const inScope=p=>roots.some(x=>p===x||p.startsWith(x+'/'));
+  const inScope=p=>roots.some(r=>isUnder(p,r));
   const selected=rows.filter(x=>inScope(x.path));
   if(!selected.length)throw Error('empty selection');
-  for(const required of roots)if(!selected.some(e=>e.path===required||e.path.startsWith(required+'/')))throw Error('missing required input root: '+required);
+  for(const required of roots)if(!selected.some(e=>isUnder(e.path,required)))throw Error('missing required input root: '+required);
   const entries=[];
   for(const row of selected){
     if(!['100644','100755'].includes(row.mode))throw Error('symlink or gitlink requires explicit closure: '+row.path);
@@ -48,14 +50,17 @@ export async function manifest({root,head,paths,external}){
     if(st.size<1024&&fs.readFileSync(file,'utf8').startsWith('version https://git-lfs.github.com/spec/v1'))throw Error('LFS input unresolved: '+row.path);
     entries.push({path:row.path,mode:row.mode,sha256:digest.digest('hex')});
   }
+  // Reject (never silently skip) untracked and ignored files under input
+  // roots: a stale generated or local header must not create an apparently
+  // identical input key. `--others` without --exclude-standard lists both.
   const untracked=decode(git(root,['ls-files','--others','-z'])).split('\0').filter(Boolean);
   if(untracked.some(inScope))throw Error('untracked or ignored input in scope');
   if(decode(git(root,['rev-parse','HEAD'])).trim()!==head)throw Error('HEAD moved');
-  entries.sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);
+  entries.sort(byKey('path'));
   const ext=external.map(e=>{
     if(!e||typeof e.id!=='string'||!e.id||!/^[a-f0-9]{64}$/.test(e.sha256))throw Error('unresolved external input');
     return {id:e.id,sha256:e.sha256};
-  }).sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+  }).sort(byKey('id'));
   if(new Set(ext.map(e=>e.id)).size!==ext.length)throw Error('duplicate external input');
   return {head,entries,external:ext,inputDigest:digestRecord(sha256,'checkout-inputs',{roots,entries,external:ext})};
 }

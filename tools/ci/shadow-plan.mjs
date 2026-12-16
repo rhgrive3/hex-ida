@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+// Advisory shard-plan report (ci-optimization-shadow.yml). Scores only the
+// partitions run-registry.mjs --shard i/n actually executes and prints the
+// hex-ci-shadow-plan-v2 JSON to stdout; it never selects, skips or reorders
+// tests for any required check.
 import {chooseActualPartition} from './cache-contract.mjs';
 import {loadTimings,selectEntries} from '../validation/run-registry.mjs';
 const timing=loadTimings();

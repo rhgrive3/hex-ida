@@ -1,15 +1,26 @@
 // Use only from a protected checkout with independently loaded expected input
 // and signer pin. The result is data; never execute an artifact.
 import {spawnSync} from 'node:child_process';
-import {extractResultArchive} from './result-archive.mjs';
-import {observeProtectedRun} from './observe-protected-run.mjs';
+import {extractResultArchive,MAX_ARCHIVE_BYTES} from './result-archive.mjs';
+import {isValidRepository,observeProtectedRun} from './observe-protected-run.mjs';
 import {verifySignedReceipt} from './verify-receipt.mjs';
-const validRepo=s=>typeof s==='string'&&/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+$/.test(s)&&!['.','..'].includes(s.split('/')[1]);
+// Exactly the endpoints observeProtectedRun and the artifact download request,
+// relative to repos/<owner>/<name>/:
+//   actions/runs/<id>[/attempts/<n>[/jobs[?per_page=100]]]
+//   contents/.github/workflows/<file>.y(a)ml?ref=<40-hex sha>
+//   actions/artifacts/<id>[/zip]
+const READ_ONLY_ENDPOINT=/^(?:actions\/runs\/[0-9]+(?:\/attempts\/[0-9]+(?:\/jobs(?:\?per_page=100)?)?)?|contents\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml\?ref=[a-f0-9]{40}|actions\/artifacts\/[0-9]+(?:\/zip)?)$/;
+const MAX_JSON_BYTES=8*1024*1024;
+/**
+ * `gh api` GET transport restricted to READ_ONLY_ENDPOINT for one repository.
+ * The child receives only PATH, GH_HOST and GH_TOKEN/GITHUB_TOKEN (when set);
+ * no other caller environment variable (e.g. GH_REPO, proxies) is forwarded.
+ */
 export function createGhReadOnlyClient(repository){
- if(!validRepo(repository))throw Error('invalid repository');
+ if(!isValidRepository(repository))throw Error('invalid repository');
  const base='repos/'+repository+'/';
  const get=(p,maxBuffer)=>{
-  if(!p.startsWith(base)||!(/^(?:actions\/runs\/[0-9]+(?:\/attempts\/[0-9]+(?:\/jobs(?:\?per_page=100)?)?)?|contents\/\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml\?ref=[a-f0-9]{40}|actions\/artifacts\/[0-9]+(?:\/zip)?)$/.test(p.slice(base.length))))throw Error('unsupported read-only endpoint');
+  if(!p.startsWith(base)||!READ_ONLY_ENDPOINT.test(p.slice(base.length)))throw Error('unsupported read-only endpoint');
   const safeEnv={PATH:process.env.PATH||'/usr/bin:/bin',GH_HOST:'github.com'};
   if(process.env.GH_TOKEN)safeEnv.GH_TOKEN=process.env.GH_TOKEN;
   if(process.env.GITHUB_TOKEN)safeEnv.GITHUB_TOKEN=process.env.GITHUB_TOKEN;
@@ -17,10 +28,10 @@ export function createGhReadOnlyClient(repository){
   if(r.error||r.status!==0)throw Error('GitHub evidence request failed');
   return r.stdout;
  };
- return {api:async p=>JSON.parse(get(p,8*1024*1024).toString('utf8')),
+ return {api:async p=>JSON.parse(get(p,MAX_JSON_BYTES).toString('utf8')),
   download:async artifactId=>{
    if(!Number.isSafeInteger(artifactId)||artifactId<=0)throw Error('invalid artifact ID');
-   return get(base+'actions/artifacts/'+artifactId+'/zip',256*1024*1024);
+   return get(base+'actions/artifacts/'+artifactId+'/zip',MAX_ARCHIVE_BYTES);
   }};
 }
 export async function readAuthenticatedResult({api,download,policy,expected,receipt,signature,publicKey,publicKeyDigest,clock=Date.now}){

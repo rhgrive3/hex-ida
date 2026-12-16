@@ -2,14 +2,30 @@
 // a protected revision, never from the PR or candidate receipt.
 const isSha=s=>typeof s==='string'&&/^[a-f0-9]{40}$/.test(s);
 const id=n=>Number.isSafeInteger(n)&&n>0;
-const validRepo=s=>typeof s==='string'&&/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+$/.test(s)&&!['.','..'].includes(s.split('/')[1]);
-const validPath=s=>typeof s==='string'&&/^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/.test(s);
-const time=s=>typeof s==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(s)?Date.parse(s):NaN;
+/** `owner/name` GitHub repository slug; shared with read-authenticated-result.mjs. */
+export const isValidRepository=s=>typeof s==='string'&&/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\/[A-Za-z0-9_.-]+$/.test(s)&&!['.','..'].includes(s.split('/')[1]);
+const isWorkflowPath=s=>typeof s==='string'&&/^\.github\/workflows\/[A-Za-z0-9_.-]+\.ya?ml$/.test(s);
+// Strict UTC ISO-8601 (GitHub API form) to epoch ms; anything else is NaN.
+const parseUtcMs=s=>typeof s==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(s)?Date.parse(s):NaN;
 
+/**
+ * Independently observe the GitHub run that claims to have produced `receipt`.
+ *
+ * Fail-closed contract: returns `null` on any mismatch, missing field, API
+ * error or thrown exception, and otherwise the observed-run record consumed by
+ * `reuseDecision` / `verifySignedReceipt` (`trusted`, `revoked`, `status`,
+ * `conclusion`, `runId`, `attempt`, `headSha`, `repository`,
+ * `workflowIdentity`, `completedAtMs`, `artifactId`, `artifactDigest`).
+ * The run is re-read after all other checks so that a re-run or status change
+ * observed mid-verification is rejected.
+ *
+ * @param {{api:(path:string)=>Promise<any>, policy:object, receipt:object, nowMs:number}} args
+ * @returns {Promise<object|null>}
+ */
 export async function observeProtectedRun({api,policy,receipt,nowMs}){
   try{
-    if(typeof api!=='function'||!policy||!receipt||!validRepo(policy.repository)||
-      !id(policy.repositoryId)||!id(policy.workflowId)||!validPath(policy.workflowPath)||
+    if(typeof api!=='function'||!policy||!receipt||!isValidRepository(policy.repository)||
+      !id(policy.repositoryId)||!id(policy.workflowId)||!isWorkflowPath(policy.workflowPath)||
       !isSha(policy.workflowBlobSha)||!id(receipt.producerRunId)||!id(receipt.producerAttempt)||
       !id(receipt.artifactId)||!isSha(receipt.sourceHead)||
       !Number.isSafeInteger(nowMs)||nowMs<0||
@@ -28,7 +44,7 @@ export async function observeProtectedRun({api,policy,receipt,nowMs}){
     const attempt=await api(runPath+'/attempts/'+receipt.producerAttempt);
     if(attempt.id!==run.id||attempt.run_attempt!==run.run_attempt||attempt.head_sha!==run.head_sha||
       attempt.status!=='completed'||attempt.conclusion!=='success')return null;
-    const completedAtMs=time(attempt.updated_at);
+    const completedAtMs=parseUtcMs(attempt.updated_at);
     if(!Number.isSafeInteger(completedAtMs)||completedAtMs>nowMs||completedAtMs<0)return null;
     // Verify the workflow at the actual producer SHA, not the mutable main ref.
     const workflow=await api(base+'/contents/'+policy.workflowPath+'?ref='+receipt.sourceHead);
@@ -45,7 +61,7 @@ export async function observeProtectedRun({api,policy,receipt,nowMs}){
       artifact.name!==policy.artifactName||artifact.workflow_run?.id!==run.id||
       artifact.workflow_run?.head_sha!==run.head_sha||
       !/^sha256:[a-f0-9]{64}$/.test(artifact.digest??''))return null;
-    const attemptStartMs=time(attempt.run_started_at), artCreatedMs=time(artifact.created_at);
+    const attemptStartMs=parseUtcMs(attempt.run_started_at), artCreatedMs=parseUtcMs(artifact.created_at);
     if(!Number.isSafeInteger(attemptStartMs)||!Number.isSafeInteger(artCreatedMs)||
       attemptStartMs<0||attemptStartMs>completedAtMs||artCreatedMs<attemptStartMs||
       artCreatedMs>completedAtMs+60000||artCreatedMs>nowMs)return null;
