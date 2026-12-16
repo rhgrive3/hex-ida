@@ -26,6 +26,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_pr9993_c2_contracts_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_arm64_abi_classifier_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
