@@ -141,7 +141,12 @@ export function computeIntraSsaSlice(ssa, seedValue, opts = {}) {
   const direction = safeOpts.direction === SLICE_DIRECTION.FORWARD
     ? SLICE_DIRECTION.FORWARD
     : SLICE_DIRECTION.BACKWARD;
-  const rawMaxNodes = safeOpts.maxNodes;
+  // PR9993-B4-439 / B7-441 / B8-442: coerce like the historical
+  // `Math.min(MAX, opts.maxNodes)` did, so a numeric-string budget such as
+  // `maxNodes: '2'` stays a 2-node budget instead of silently widening to
+  // MAX_INTRA_SSA_NODES; null/undefined/NaN/non-numeric keep the hard default.
+  // Regression: tests/semantic-v2/pr9993-j2-value-slice-budget.test.mjs.
+  const rawMaxNodes = safeOpts.maxNodes == null ? MAX_INTRA_SSA_NODES : Number(safeOpts.maxNodes);
   const maxNodes = Number.isFinite(rawMaxNodes)
     ? Math.max(1, Math.min(MAX_INTRA_SSA_NODES, Math.trunc(rawMaxNodes)))
     : MAX_INTRA_SSA_NODES;

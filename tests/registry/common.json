@@ -18524,6 +18524,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/semantic-v2/pr9993-j2-value-slice-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/semantic-v2/regions-classification.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
