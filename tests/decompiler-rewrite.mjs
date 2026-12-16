@@ -88,3 +88,15 @@ for (const bits of [8, 16, 32, 64]) {
 }
 assert.ok(checks > 5000);
 console.log(`decompiler rewrite property tests: ${checks} signed/unsigned semantic checks PASS`);
+
+// #9993 B4 row 319: a pair of bare decimal literals has C type int. The
+// operation must already wrap before conversion to a wider result or use by
+// a comparison. See docs/audit/repro-pr-9993-j2-print.mjs for compiled checks.
+for (const bits of [32, 64]) {
+  const literal = x => c(x, bits, false);
+  for (const [op, glyph] of [['sub', '-'], ['add', '+'], ['mul', '*']]) {
+    const node = expr.binary(op, literal(0), literal(1), bits, false);
+    assert.equal(printExpression(node), `((uint${bits}_t)0 ${glyph} (uint${bits}_t)1)`);
+  }
+  assert.equal(printExpression(expr.binary('sub', v('x', bits, false), literal(1), bits, false)), 'x - 1');
+}

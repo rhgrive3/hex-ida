@@ -177,7 +177,14 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
   // that only for unsigned types whose rank is not promoted away, so print the
   // wrapping view exactly where C would otherwise be undefined -- and nowhere else.
   const unsignedNaturalWidth = bits === 32 || bits === 64;
-  if (n.signed !== true && n.op !== 'shl' && unsignedNaturalWidth) return null;
+  // #9993 B4 row 319: 0u32 - 1u32 printed as 0 - 1 becomes int -1,
+  // not UINT32_MAX, before it is widened. With only literals there is no
+  // variable declaration to impose the unsigned rank. Keep the operation
+  // in its declared carrier (tests/decompiler-rewrite.mjs and the compiled
+  // C checks in docs/audit/repro-pr-9993-j2-print.mjs).
+  const unsignedLiterals = n.signed === false && n.left?.kind === 'const' && n.right?.kind === 'const'
+    && n.left.bits === bits && n.right.bits === bits && n.left.signed === false && n.right.signed === false;
+  if (n.signed !== true && n.op !== 'shl' && unsignedNaturalWidth && !unsignedLiterals) return null;
   // Arithmetic type: wide enough that integer promotion cannot reintroduce `int`.
   const arithmetic = bits <= 32 ? 'uint32_t' : bits <= 64 ? 'uint64_t' : 'unsigned __int128';
   const leftIsPtr = exprIsPointerTypedInternal(n.left, ptrSet, ptrMemo);

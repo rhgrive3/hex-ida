@@ -24,7 +24,7 @@
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
-    "unresolved": 45,
+    "unresolved": 42,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -165,7 +165,10 @@
     "bounded_execution_repaired_round30": 1,
     "superseded_by_wasm_round95": 1,
     "bounded_execution_retained_round16": 1,
-    "contract_reconciled_round75": 4
+    "contract_reconciled_round75": 4,
+    "bounded_execution_repaired_round97": 1,
+    "bounded_execution_retained_round97": 1,
+    "contract_reconciled_round97": 1
   },
   "batches": {
     "4": {
@@ -7245,7 +7248,7 @@
       "blob": "a30e995d2bafdedb34b3a9bafbc14895c1879d67",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved",
+      "status": "bounded_execution_repaired_round97",
       "round76Partial": {
         "head": "7123e88e754722a75f4d9b41ec542f2eecef1c4e",
         "previousPrBlob": "395e62b42fe66e51ad13d98214f846d8eb789619",
@@ -7257,6 +7260,30 @@
         "registeredReplay": "tests/phase8/integration/issue-5537-literal-safe-wrap.test.mjs",
         "registeredReplayBlob": "48ce45689b1f36bb904c17e78f9ff1dd6b4fc2b4",
         "note": "Ordinary continued macros and signed narrow integer formatting were fixed. Local registered tests 6/6 and 5347 compile-only static assertions each GCC and Clang. The separate historical depth/cycle contract is not fully verified, so this row stays open."
+      },
+      "note": "Restore declared unsigned carrier before ordinary C integer promotion for same-width unsigned literals. Live emitted 0 - 1 as int -1 before widening; now preserves the finite-width wrap. Targeted JavaScript and compiler-generated C replays cover the historical B4 printer cases.",
+      "round97Evidence": {
+        "batch": 4,
+        "path": "js/decompiler/pretty/c.js",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "baseBlob": "a97cffd5767a8eb84ac7440b41828dd640a08547",
+        "originalBlob": "73634794c2b02cacf3077a16d370b8ff74ff73a5",
+        "testedBlob": "dc141107e9615ad75a2500fff1f68db2d5f2e72b",
+        "priorBlob": "73f28b5cabbe7d9bfb88eefc3be90ecdb215d12c",
+        "replay": "docs/audit/repro-pr-9993-j2-print.mjs",
+        "replayBlob": "b3a890695d0d0108bd9482df64f28dbe8bf9b4bd",
+        "registeredTest": "tests/decompiler-rewrite.mjs",
+        "registeredTestBlob": "19c86fc9b986f5e12e3f2365b59746a8ca91a5f1",
+        "method": "One-file substitutions on d07f3eee0d139f0413614f2989215575e54da994; Node 24.24.0 and GCC 14.2.0 with -std=gnu11 -fsyntax-only. B4 checksums per row. No whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "0/6",
+          "sourceGroups": "4/6: B4 restored nonstandard unsigned masks but signed carriers and natural unsigned ranks still failed",
+          "priorGroups": "5/6: 0-1 escaped as int -1 for unsigned 32/64 before widening",
+          "repairedGroups": "6/6: 1024 compiled static assertions (1..128 x both signs x add/sub/mul/shl), Number and BigInt shifts, cycle/depth vs shared DAG, signed/unsigned 128 indexes, directive plus line mapping",
+          "registeredTest": "prior fails unsigned u32 0-1; repaired passes 5800 existing checks and new print controls",
+          "broaderTests": "7 adjacent pretty tests: same 32/37 on prior and candidate, 5 unchanged failures; no green claim"
+        }
       }
     },
     {
@@ -12091,10 +12118,22 @@
       "blob": "eada6b9ef59298f747686d6d1d0e291c2f655d15",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved",
+      "status": "bounded_execution_retained_round97",
       "round3Id": "n27",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "B5 base/source/live: reject embedded 0x, accept byte sequences with optional 0x per token; live applies the stricter whole-byte rule from row 513. Three non-ARM64 formats use one .byte row with exact contents, original, unchanged/overrun warnings, line override and empty state. ARM64, arm64e and AArch64 retain 4-byte addressing. Display only.",
+      "round97Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 5 original diff 572e8e61e..5d087eddcdec -- js/ui/patch-studio-model.js",
+        "baseBlob": "e8ac62f01ceb695e13140fcd5e504b68c58b7c99",
+        "originalBlob": "21b49c7f90c6926bd6f1e879d265c2d135a774e3",
+        "testedBlob": "0ce936c7b71b7cdbe9875455e8aac2996c909a0b",
+        "replay": "docs/audit/repro-pr-9993-row512-514-preview.mjs",
+        "matrix": "B5 base/source/live: reject embedded 0x, accept byte sequences with optional 0x per token; live applies the stricter whole-byte rule from row 513. Three non-ARM64 formats use one .byte row with exact contents, original, unchanged/overrun warnings, line override and empty state. ARM64, arm64e and AArch64 retain 4-byte addressing. Display only.",
+        "replayBlob": "125da2cc19dca02a354086cd411b61ff2f1db5a9",
+        "row511Control": "docs/audit/repro-pr-9993-row511-patch-studio-model.mjs"
+      }
     },
     {
       "batch": 7,
@@ -12131,10 +12170,22 @@
       "blob": "eada6b9ef59298f747686d6d1d0e291c2f655d15",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved",
+      "status": "contract_reconciled_round97",
       "round3Id": "n41",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "note": "B8 base/source, B4 source and live: normalized arrays and 8/16-bit views, empty input, exact 5–8-byte lengths, last-instruction and 1-byte overrun warnings verified. Two deliberately divergent conventions reconciled against the B4 source 96d50676 and row 511 replay: live previews missing/null addresses relative to zero and uses a zero-extended trailing .inst, not B8 suppression/.byte. The displayed hex and count only include provided bytes. No editing or application invoked.",
+      "round97Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- js/ui/patch-studio-model.js",
+        "baseBlob": "e8ac62f01ceb695e13140fcd5e504b68c58b7c99",
+        "originalBlob": "897735182f10b3f11b31399ea7338cb3b16c05cd",
+        "testedBlob": "0ce936c7b71b7cdbe9875455e8aac2996c909a0b",
+        "replay": "docs/audit/repro-pr-9993-row512-514-preview.mjs",
+        "matrix": "B8 base/source, B4 source and live: normalized arrays and 8/16-bit views, empty input, exact 5–8-byte lengths, last-instruction and 1-byte overrun warnings verified. Two deliberately divergent conventions reconciled against the B4 source 96d50676 and row 511 replay: live previews missing/null addresses relative to zero and uses a zero-extended trailing .inst, not B8 suppression/.byte. The displayed hex and count only include provided bytes. No editing or application invoked.",
+        "replayBlob": "125da2cc19dca02a354086cd411b61ff2f1db5a9",
+        "row511Control": "docs/audit/repro-pr-9993-row511-patch-studio-model.mjs"
+      }
     },
     {
       "batch": 5,
@@ -15029,5 +15080,16 @@
     "unresolvedBefore": 56,
     "unresolvedAfter": 46,
     "method": "Processed by the integrating agent directly, 10 rows per round. For each row the original batch patch was recovered and its behavioural hunks were executed against the batch base, the batch source blob and live code. The C++ replays are built with g++ ASan/UBSan by docs/audit/repro-pr-9993-round96.sh. Hunks missing from live were repaired with a fail-before/pass-after native regression (row 7). Hunks conflicting with a live tested contract are recorded as reconciled, with the test or commit reference."
+  },
+  "round97": {
+    "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+    "closedRowIndexes": [
+      319,
+      512,
+      514
+    ],
+    "unresolvedBefore": 46,
+    "unresolvedAfter": 43,
+    "method": "Exact base/source/live verification by 6.3 Astra audit workers with independent integration replays; three row-level dispositions only. Registered decompiler test fails on d07f3eee and passes candidate; historic preview deltas reconciled without modifying application behavior. No gate or canonical generated artifact changes."
   }
 }
