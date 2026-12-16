@@ -764,6 +764,15 @@ export function analyzeGraph(successors, entry = 0, terminating = null, options 
       walkSteps += 1;
       if (walkSteps > limits.maxLoopWalkSteps) { walkExhausted = true; break; }
       for (const p of predecessors[x]) {
+        // PR9993-B4-268: every predecessor visit is walk work. Charging only the
+        // popped node let a complete m-node loop (every node a latch) do ~m^3
+        // predecessor visits under a ~m^2 charge and still report `complete`
+        // (m=700 with maxEdges raised: walkSteps 977902 vs >= 3.4e8 visits). Charged identically in
+        // cpp/src/cfg/loop_engine.cpp so the JS fallback and WASM agree.
+        // Regressions: tests/performance/issue-8887-natural-loop-membership-budget.test.mjs,
+        // cpp/tests/test_loops_native.cpp.
+        walkSteps += 1;
+        if (walkSteps > limits.maxLoopWalkSteps) { walkExhausted = true; break; }
         if (!reachable.has(p) || members.has(p)) continue;
         // Side-entry nodes make the region irreducible; do not absorb them.
         if (!dominators[p].has(header)) continue;
