@@ -62,10 +62,17 @@ constexpr bool is_prefetch_literal(uint32_t w) {
 constexpr bool is_call_imm(uint32_t w) { return masked(w, 0xfc000000U) == 0x94000000U; }
 constexpr bool is_branch_imm(uint32_t w) { return masked(w, 0xfc000000U) == 0x14000000U; }
 
+// RETAASPPC / RETABSPPC <label> (FEAT_PAuth_LR): 0101 0101 00 M imm16 11111, target = PC - imm16*4.
+// Guard PR9993-B8-98 (ledger row 98, docs/audit/repro-pr-9993-c2-arm64.mjs,
+// cpp/tests/test_pr9993_c2_contracts_native.cpp): all 16 imm16 bits are free. The previous mask
+// 0xffdfe01f also required imm16[15:8] == 0, so e.g. 0x5500201f (retaasppc #-1024, llvm-mc-18) and
+// 0x553fffff (retabsppc #-262140) decoded as OTHER, not RET/end/PAC.
+constexpr bool is_ret_sppc_imm(uint32_t w) { return masked(w, 0xffc0001fU) == 0x5500001fU; }
+
 constexpr bool is_ret(uint32_t w) {
   return masked(w, 0xfffffc1fU) == 0xd65f0000U ||  // ret [Xn]
          masked(w, 0xfffffbffU) == 0xd65f0bffU ||  // retaa / retab
-         masked(w, 0xffdfe01fU) == 0x5500001fU ||  // retaasppc / retabsppc
+         is_ret_sppc_imm(w) ||                     // retaasppc / retabsppc
          masked(w, 0xfffffbe0U) == 0xd65f0be0U ||  // retaasppcr / retabsppcr
          masked(w, 0xfffffbffU) == 0xd69f0bffU;    // eretaa / eretab
 }
@@ -637,7 +644,7 @@ void format_instruction_text(const HexArm64Decoded& d, char mn_out[16], char ops
     ops.append_gp_reg(reg_rd(w), true, false);
     return;
   }
-  if (masked(w, 0xffdfe01fU) == 0x5500001fU) {
+  if (is_ret_sppc_imm(w)) {
     mn.append(((w >> 21) & 1U) ? "retabsppc" : "retaasppc");
     const uint64_t imm16 = static_cast<uint64_t>((w >> 5) & 0xffffU);
     ops.append_imm_hex(d.pc - (imm16 << 2U));
@@ -1201,7 +1208,7 @@ int32_t hex_arm64_is_pac_word(uint32_t w) {
   //    RETAA / RETAB / RETAASPPCR / RETABSPPCR
   if (masked(w, 0xfffffbe0U) == 0xd65f0be0U) return 1;
   //    RETAASPPC / RETABSPPC (FEAT_PAuth_LR)
-  if (masked(w, 0xffdfe01fU) == 0x5500001fU) return 1;
+  if (is_ret_sppc_imm(w)) return 1;
   //    ERETAA / ERETAB
   if (masked(w, 0xfffffbffU) == 0xd69f0bffU) return 1;
   //    BRAAZ Xn / BRABZ Xn

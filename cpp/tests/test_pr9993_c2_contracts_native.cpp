@@ -4,8 +4,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #include "../src/engine_runtime.hpp"
+#include "../src/targets/arm64_decode.hpp"
 
 extern "C" uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi);
@@ -72,7 +74,42 @@ static void engine_rewrite_aliasing() {
   test(ok == HEX_OK && len < sizeof(dst), "disjoint buffers are still accepted");
 }
 
+// Row 98 (PR9993-B8-98): RETAASPPC/RETABSPPC <label> keep all 16 imm16 bits. Encodings and
+// targets from llvm-mc-18/llvm-objdump-18 (-mattr=+pauth-lr). The PR head mask 0xffdfe01f
+// rejected imm16 >= 256, so these returns decoded as OTHER (not RET, not end, not PAC).
+static void arm64_retaasppc_imm16() {
+  struct Case { uint32_t w; uint64_t pc; const char* mn; uint64_t target; };
+  static const Case kCases[] = {
+      {0x5500001fU, 0x8U, "retaasppc", 0x8U},
+      {0x55001fffU, 0x40U, "retaasppc", 0xfffffffffffffc44ULL},
+      {0x5500201fU, 0x0U, "retaasppc", 0xfffffffffffffc00ULL},          // retaasppc #-1024
+      {0x5520201fU, 0xcU, "retabsppc", 0xfffffffffffffc0cULL},
+      {0x553fffffU, 0x4U, "retabsppc", 0xfffffffffffc0008ULL},          // retabsppc #-262140
+      {0x5510001fU, 0xcU, "retaasppc", 0xfffffffffffe000cULL},
+      {0x5520e01fU, 0x10044U, "retabsppc", 0xe444ULL},
+  };
+  for (const Case& c : kCases) {
+    HexArm64Decoded d{};
+    test(hex_arm64_decode_word(c.w, c.pc, &d) == HEX_OK, "retaasppc decode status");
+    test(d.kind == HEX_ARM64_KIND_RET && d.is_end == 1U, "retaasppc is RET and end");
+    test(hex_arm64_classify_word(c.w) == HEX_ARM64_KIND_RET, "retaasppc classify RET");
+    test(hex_arm64_is_pac_word(c.w) == 1 && hex_arm64_is_decompiler_supported(c.w) == 0,
+         "retaasppc is fail-closed PAC");
+    test(std::strcmp(d.mn, c.mn) == 0, "retaasppc mnemonic");
+    char expect[32];
+    std::snprintf(expect, sizeof(expect), "#0x%llx", static_cast<unsigned long long>(c.target));
+    test(std::strcmp(d.ops, expect) == 0, "retaasppc target operand");
+  }
+  // Negative controls (llvm-objdump-18: <unknown>): bit 22 / bit 23 set, Rt != 31.
+  for (uint32_t w : {0x5540001fU, 0x5580201fU, 0x5500001eU}) {
+    test(hex_arm64_classify_word(w) != HEX_ARM64_KIND_RET && hex_arm64_is_pac_word(w) == 0 &&
+             hex_arm64_looks_like_end(w) == 0U,
+         "non-retaasppc neighbours stay non-returns");
+  }
+}
+
 int main() {
+  arm64_retaasppc_imm16();
   engine_probe_scratch();
   engine_rewrite_aliasing();
   std::printf("test_pr9993_c2_contracts_native: %d/%d checks passed\n", checks - failed, checks);
