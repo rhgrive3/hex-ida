@@ -336,6 +336,7 @@ struct CFuncAst {
   uint8_t arm64_x8_gp_inputs = 0u;
   bool arm64_capture_x8 = false;
   uint32_t arm64_frame_bytes = 0u;  // Single terminal BL at entry SP minus this size.
+  hex::StringView arm64_frame_tail{};  // Direct branch with the target's register results.
   uint32_t arm64_frame_reload = UINT32_MAX;  // Optional X0 reload, relative to SP at BL.
   uint32_t arm64_stack_padding = 0u;  // Reserved above the copied prefix, below the frame record.
   uint8_t arm64_hfa_prefix = 0u;  // Locally defined lanes. Preserve the remaining Q registers through Q3.

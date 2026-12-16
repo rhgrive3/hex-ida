@@ -8985,6 +8985,122 @@ sub_10009C:
 )asm", local_write, first_symbol);
 }
 
+// #10016, corpus 1878, 1879 and 1982. After BL a direct B forwards
+// the returned registers, not the arguments that entered the wrapper.
+// Check X0/X1, X8, D0, Q7, original LR and the restored caller SP.
+static void test_frame_tail_transfer() {
+  for (unsigned mode = 0u; mode < 8u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        mode == 7u ? 0x9e670001u : 0xd503201fu, // FMOV D1,X0
+        mode == 6u ? 0xd503201fu : mode == 1u ? 0xfd400021u : 0xfd400020u, // LDR D1/D0,[X1]
+        mode == 6u ? enc_str_x_sp(1u, 0u) : mode == 1u ? 0xfd0003e1u : 0xfd0003e0u, // STR D1/D0,[SP]
+        enc_str_x_sp(0u, 8u), enc_add_x_sp(0u, 8u), enc_bl(32),
+        mode == 2u ? enc_mov_x(0u, 1u) : enc_ldp_x_off(29u, 30u, 31u, mode == 3u ? 0u : 16u),
+        enc_add_sp(mode == 4u ? 16u : 32u), mode == 5u ? 0xd61f0120u : 0x14000040u};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r, nullptr, kBase, "frame_entry");
+    if (mode && mode != 6u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "b \" HEX_A64_SYMBOL(sub_10012C)"));
+    CHECK(std::strstr(r.text, "hex_frame_out->lo.v0 = "));
+    if (mode == 6u) {
+      CHECK(std::strstr(r.text, "hex_frame_out->lo.v0 = in_q0_q3.v0;"));
+      continue;
+    }
+    std::string probe = R"asm(
+.text
+.globl _start, sub_1000A0, sub_10012C
+_start:
+  sub sp, sp, #16
+  mov x19, sp
+  mov x29, #71
+  ldr x9, =0x7ff800007fc00051
+  str x9, [sp]
+  bl prepare
+  bl original
+  cmp x0, #91
+  b.ne fail
+  bl prepare
+  bl frame_entry
+  cmp x0, #91
+  b.ne fail
+  mov x0, #0
+  b done
+fail:
+  mov x0, #1
+done:
+  mov x8, #93
+  svc #0
+prepare:
+  mov x0, #41
+  mov x1, sp
+  mov x8, #13
+  movi v0.16b, #255
+  movi v7.16b, #17
+  ret
+sub_1000A0:
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne fail
+  cmp x1, x19
+  b.ne fail
+  cmp x8, #13
+  b.ne fail
+  ldr x9, [x0]
+  cmp x9, #41
+  b.ne fail
+  ldr x9, [sp]
+  ldr x10, =0x7ff800007fc00051
+  cmp x9, x10
+  b.ne fail
+  fmov x9, d0
+  cmp x9, x10
+  b.ne fail
+  umov x9, v0.d[1]
+  cbnz x9, fail
+  umov w9, v7.b[15]
+  cmp w9, #17
+  b.ne fail
+  mov x0, #59
+  mov x1, #97
+  mov x8, #83
+  fmov d0, x1
+  movi v7.16b, #19
+  ret
+sub_10012C:
+  cmp sp, x19
+  b.ne fail
+  cmp x29, #71
+  b.ne fail
+  cmp x0, #59
+  b.ne fail
+  cmp x1, #97
+  b.ne fail
+  cmp x8, #83
+  b.ne fail
+  fmov x9, d0
+  cmp x9, #97
+  b.ne fail
+  umov w9, v7.b[15]
+  cmp w9, #19
+  b.ne fail
+  mov x0, #91
+  ret
+original:
+)asm";
+    for (const auto word : words) {
+      if (word == enc_bl(32)) probe += "bl sub_1000A0\n";
+      else if (word == 0x14000040u) probe += "b sub_10012C\n";
+      else probe += ".inst " + std::to_string(word) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_1000A0");
+  }
+}
+
 // #10016 / 4938781432. A conditional early return would leave
 // the private preparation record undefined on the bypass edge.
 static void test_terminal_frame_bypass() {
@@ -9957,6 +10073,7 @@ int main() {
   test_frame_gp_alias();
   test_frame_gp_alias_execution();
   test_frame_result_reload();
+  test_frame_tail_transfer();
   test_terminal_frame_bypass();
   test_terminal_frame_after_branch();
   test_stack_x8_capture_join();

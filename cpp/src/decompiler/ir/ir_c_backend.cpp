@@ -2828,9 +2828,11 @@ struct LoweringCtx {
     // #10016, test_loaded_q0_after_call. Preserve the vector argument
     // as an expression with its own load, outside the GP prefix.
     if (site && site->q0_input == SsaCallSite::Q0Input::Load && !display_abi_gaps &&
-        !site->has_proto && site->pass_entry_vectors && site->vector_bank_inout &&
-        !site->forward_entry_gp_tail && !fail_closed_unproto_decl && !direct_call_sig &&
-        argc == site->bridge_gp_prefix + 1u && arg_buf[argc - 1u]) {
+        !site->has_proto && site->pass_entry_vectors && !fail_closed_unproto_decl && !direct_call_sig &&
+        ((site->vector_bank_inout && !site->forward_entry_gp_tail && argc == site->bridge_gp_prefix + 1u) ||
+         // #10016, test_frame_tail_transfer. D0 follows all eight
+         // explicit GP inputs after attaching the untouched suffix.
+         (site->frame_tail && site->forward_entry_gp_tail && argc == 9u)) && arg_buf[argc - 1u]) {
       auto* value = arg_buf[argc - 1u];
       const auto vector = CType::custom(hex::StringView("hex_vec128_t"), 128u);
       // #10016, test_scalar_q0_after_call (2451). LDR D0,[X8,#n]
@@ -5774,6 +5776,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool private_call_frame = false;
   uint8_t frame_gp_mask = 0u;
   uint32_t frame_result_load = kNoVal;
+  uint32_t frame_tail = kNoVal;
   uint32_t stack_transfer_count = 0u;
   uint32_t transfer_block = input.block_count;
   bool stack_arg_candidates = false;
@@ -6141,8 +6144,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         if (op != TERM_BR && op != TERM_COND_FLAG && op != TERM_COND_ZERO && op != TERM_COND_BIT)
           private_prefix = false;
       }
-      if (!private_prefix || input.call_abi->count != 1u || frame_block >= input.block_count ||
-          input.block_terms[frame_block].op != TERM_RET) {
+      // #10016, test_frame_tail_transfer. Only the decoded epilogue
+      // may follow the first BL. Its final branch must be the second
+      // site, with no separate prototype or unresolved arguments.
+      if (private_prefix && input.call_abi->count == 2u && input.block_count == 1u &&
+          input.call_abi->sites[0].frame_tail && input.call_abi->sites[0].call_inst_id == last_frame_transfer &&
+          input.block_terms[0].op == TERM_TAILCALL) {
+        const auto& tail = input.call_abi->sites[1];
+        const auto id = tail.call_inst_id;
+        if (id > last_frame_transfer && id < inst_count && input.block_terms[0].val == id &&
+            input.insts[id].op == OP_TAILCALL && !input.insts[id].subop && !input.insts[id].dead &&
+            !tail.has_proto && !tail.ret_only_bound && !tail.unprototyped_stack_args_unknown &&
+            !tail.indirect_result_unknown && !tail.outgoing_frame_bytes && !tail.capture_call_outputs)
+          frame_tail = id;
+        else private_call_frame = false;
+      } else if (!private_prefix || input.call_abi->count != 1u || frame_block >= input.block_count ||
+                 input.block_terms[frame_block].op != TERM_RET) {
         private_call_frame = false;
       } else {
         // #10016, test_frame_result_reload (499). BL receives X0=SP+8,
@@ -8290,7 +8307,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u || ins.block >= input.block_count) continue;
-    if (terminal_frame && i == frame_result_load) continue;  // Executed in the shim after BL.
+    // The shim executes the proven epilogue after the actual BL.
+    if (terminal_frame && (i == frame_result_load || i == frame_tail)) continue;
     const uint32_t b = ins.block;
     if (sblocks[b].addr == 0ULL && ins.pc != 0ULL) {
       sblocks[b].addr = ins.pc;
@@ -10019,6 +10037,24 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (func_ast.arm64_capture_x8 || helper_conflict("hex_frame_call"))
       ++res.unhandled_op_count;
     func_ast.arm64_frame_bytes = lctx.private_stack_bytes;
+    if (frame_tail != kNoVal) {
+      // #10016, test_frame_tail_transfer. The assembly branch needs
+      // an unambiguous external symbol with the platform prefix.
+      char buf[40];
+      const auto len = format_prefixed_hex("sub_", input.insts[frame_tail].imm, buf, sizeof(buf));
+      // ir_naming uses uppercase digits in its default sub_<address>.
+      const auto* cs = name_table.find_call_by_inst(frame_tail);
+      if (cs && cs->name_len == len) {
+        for (uint32_t j = 4u; j < len; ++j)
+          if (buf[j] >= 'a' && buf[j] <= 'f' && cs->name[j] == buf[j] - 'a' + 'A')
+            buf[j] = cs->name[j];
+      }
+      const hex::StringView symbol(buf, len);
+      if ((cs && cs->name_len && hex::StringView(cs->name, cs->name_len) != symbol) ||
+          symbol == func_ast.name || name_table_has_name(&name_table, buf, len))
+        ++res.unhandled_op_count;
+      func_ast.arm64_frame_tail = builder.clone_str(symbol);
+    }
     if (frame_result_load != kNoVal)
       func_ast.arm64_frame_reload = static_cast<uint32_t>(static_cast<int64_t>(frame_size) +
           sp_off[input.insts[frame_result_load].src0]);

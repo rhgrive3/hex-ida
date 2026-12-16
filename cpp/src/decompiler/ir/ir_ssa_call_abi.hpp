@@ -122,6 +122,7 @@ struct SsaCallSite {
   bool variadic_extent_unknown;
   // An unprototyped call may observe a reaching callee-save-derived stack store.
   bool unprototyped_stack_args_unknown;
+  bool frame_tail;  // Verified direct tail branch after restoring FP, LR and SP.
   uint8_t frame_gp_mask;  // GP pointers into a single call's outgoing frame.
   uint32_t outgoing_frame_bytes;  // Constant call SP depth, including the final frame record.
   bool indirect_result_unknown;  // X8 points at a subsequently read local object.

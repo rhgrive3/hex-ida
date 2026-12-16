@@ -2108,6 +2108,33 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
   }
 
+  // #10016, test_frame_tail_transfer (1878, 1879, 1982). BL with a
+  // stack pointer in X0 is followed by LDP FP,LR; ADD SP; B target.
+  // Only that complete epilogue can forward every returned register
+  // without a C call between BL and B. Reject additional instructions,
+  // partial restores, indirect branches and non-entry paths.
+  auto restores_before_tail = [&](const IrInst& call, int64_t sp) {
+    if (n != 2u || fn.num_blocks != 1u || !fn.terms || !fn.dec || fn.word_count < 4u ||
+        call.op != OP_CALL || call.block != 0u || sp > -32 || sp < -4096 ||
+        fn.terms[0].op != TERM_TAILCALL || fn.terms[0].val >= fn.num_insts) return false;
+    const auto& tail = fn.insts[fn.terms[0].val];
+    const auto* d = fn.dec + fn.word_count - 4u;
+    return d[0].pc == call.pc && d[0].kind == DEC_BL && d[0].target_addr == call.imm &&
+           d[1].pc == call.pc + 4u && d[2].pc == call.pc + 8u && d[3].pc == call.pc + 12u &&
+           d[1].kind == DEC_LDP && !d[1].subop && !d[1].flags && d[1].width == 64u &&
+           d[1].rn == 31u && d[1].rd == 29u && d[1].rm == 30u && d[1].imm_s == -sp - 16 &&
+           d[2].kind == DEC_SP_ADD_IMM && d[2].imm_s == -sp &&
+           d[3].kind == DEC_B_TAIL && d[3].pc == tail.pc && d[3].target_addr == tail.imm &&
+           tail.op == OP_TAILCALL && !tail.dead && !tail.subop && tail.imm != fn.base_addr;
+  };
+  auto entry_vectors_from = [&](const SsaCallRegSnapshot& snap, uint32_t first) {
+    for (uint32_t r = first; r < kCallSnapVecRegs; ++r) {
+      const auto id = snap.vec[r];
+      if (id >= fn.num_insts || fn.insts[id].op != OP_PARAM ||
+          fn.insts[id].reg_class != REG_CLASS_VEC || fn.insts[id].imm != r) return false;
+    }
+    return true;
+  };
   bool has_stack_bridge = false;
   auto bind_stack = [&](SsaCallSite& s, const SsaCallRegSnapshot& snap, uint32_t frame_bytes, bool mirror_guard) {
     const auto& ins = fn.insts[s.call_inst_id];
@@ -2124,8 +2151,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // into the outgoing arguments can also observe the saved FP/LR.
     // Keep both stores, and reserve the frame at its original SP for BL.
     // The prologue evidence alone never permits spill elimination.
-    if (!frame_bytes && n == 1u && ins.op == OP_CALL && s.forward_entry_gp_tail &&
-        s.forwards_entry_vectors && s.bridge_gp_prefix <= 8u && scratch.sp_table.has_offset(snap.sp) &&
+    const bool tail = !frame_bytes && scratch.sp_table.has_offset(snap.sp) &&
+        restores_before_tail(ins, scratch.sp_table.offset_of(snap.sp));
+    // LDR D0 is a prepared input, not a forwarded entry value.
+    // All other lanes must independently reach this BL from entry.
+    const bool vectors = s.forwards_entry_vectors ||
+        (tail && s.q0_input == SsaCallSite::Q0Input::Load && entry_vectors_from(snap, 1u));
+    if (!frame_bytes && (n == 1u || tail) && ins.op == OP_CALL && s.forward_entry_gp_tail &&
+        vectors && s.bridge_gp_prefix <= 8u && scratch.sp_table.has_offset(snap.sp) &&
         // #10016 / 4938219629, test_frame_gp_alias_execution. The saved
         // pair does not by itself prove that X29 points at the record.
         scratch.sp_table.has_offset(snap.gp[29]) && scratch.sp_table.offset_of(snap.gp[29]) == -16) {
@@ -2154,6 +2187,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           if (fp.pc == lr.pc && saved(fp, 29u, -16) && saved(lr, 30u, -8)) {
             frame_bytes = static_cast<uint32_t>(-sp);
             s.frame_gp_mask = mask;
+            s.frame_tail = tail;
             break;
           }
         }
@@ -2167,7 +2201,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     s.outgoing_frame_bytes = frame_bytes;
     has_stack_bridge = true;
-    if (!s.forward_entry_gp_tail || !s.forwards_entry_vectors) return;
+    if (!s.forward_entry_gp_tail || !vectors) return;
     s.capture_call_outputs = true;
     for (uint32_t r = 0u; r < 8u; ++r) s.arg_value_ids[r] = snap.gp[r];
     bind_prepared_x8(fn, s, snap);
@@ -2287,8 +2321,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 d->rd == 0u && d->aux == 8u && d->width == 64u;
             if (!v.dead && v.op == OP_MEM_LOAD && full &&
                 v.reg_class == REG_CLASS_VEC && v.block == ins.block &&
-                peer.op == OP_CALL_CLOBBER && peer.subop == CLOBBER_FULL &&
-                peer.reg_class == REG_CLASS_VEC && peer.imm == 1u) {
+                ((peer.op == OP_CALL_CLOBBER && peer.subop == CLOBBER_FULL &&
+                  peer.reg_class == REG_CLASS_VEC && peer.imm == 1u) ||
+                 // #10016, test_frame_tail_transfer. LDR D0 replaces Q0
+                 // while Q1..Q7 are still the entry values. The frame
+                 // transfer below checks each remaining vector separately.
+                 (!wide && shared && peer.op == OP_PARAM && peer.imm == 1u &&
+                  peer.reg_class == REG_CLASS_VEC && sp.has_offset(snap->sp) &&
+                  restores_before_tail(ins, sp.offset_of(snap->sp))))) {
               s.q0_input = SsaCallSite::Q0Input::Load;
               break;
             }
@@ -2322,15 +2362,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               s.forward_entry_gp_tail = false;
           }
           s.vector_bank_inout = shared && s.indirect_result_unknown;
-          s.forwards_entry_vectors = true;
-          for (uint32_t r = 0u; r < kCallSnapVecRegs; ++r) {
-            const uint32_t id = snap->vec[r];
-            if (id >= fn.num_insts || fn.insts[id].op != OP_PARAM ||
-                fn.insts[id].reg_class != REG_CLASS_VEC || fn.insts[id].imm != r) {
-              s.forwards_entry_vectors = false;
-              break;
-            }
-          }
+          s.forwards_entry_vectors = entry_vectors_from(*snap, 0u);
         }
       }
       // Materialized unprototyped call_args are a GP prefix (0..8) followed by
@@ -2620,7 +2652,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   bool stacked_consumer = false;
   for (uint32_t j = 0u; j < k; ++j) {
     sites[j].pass_entry_vectors = (sites[j].indirect_result_unknown || sites[j].capture_call_outputs) &&
-                                  sites[j].forwards_entry_vectors;
+                                  (sites[j].forwards_entry_vectors || sites[j].frame_tail);
     if (sites[j].indirect_result_offset < 0) ++result_count;
     if (sites[j].outgoing_frame_bytes && !sites[j].capture_call_outputs) stacked_consumer = true;
   }
@@ -3000,12 +3032,24 @@ HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaC
       // #10016 test_x8_local_result_binding. With a 1536-byte local
       // frame Clang's zero-init memset overwrites X1/X2 before BL. Keep
       // the trailing parameters live even when DCE pruned their only use.
-      const auto prefix = fn.insts[s.call_inst_id].call_arg_cnt;
+      const auto& call = fn.insts[s.call_inst_id];
+      const bool loaded = s.frame_tail && s.q0_input == SsaCallSite::Q0Input::Load;
+      const auto prefix = loaded ? s.bridge_gp_prefix : call.call_arg_cnt;
       if (!bind_entry_gp || !s.forward_entry_gp_tail || (!s.capture_call_outputs && s.indirect_result_offset >= 0) ||
           (s.unprototyped_stack_args_unknown && !s.outgoing_frame_bytes) || prefix >= 8u) continue;
-      for (uint32_t r = 0u; r < 8u; ++r)
+      // #10016, test_frame_tail_transfer. Inserting the untouched
+      // GP suffix before D0 must keep the original load live.
+      uint32_t args[9]{};
+      for (uint32_t r = 0u; r < 8u; ++r) {
         if (s.arg_value_ids[r] >= fn.num_insts) return HEX_ERR_INVALID_ARG;
-      const auto st = set_ssa_call_args(arena, fn, s.call_inst_id, s.arg_value_ids, 8u);
+        args[r] = s.arg_value_ids[r];
+      }
+      if (loaded) {
+        if (call.call_arg_cnt != prefix + 1u || !fn.call_args || call.call_arg_off >= fn.num_call_args ||
+            prefix >= fn.num_call_args - call.call_arg_off) return HEX_ERR_INVALID_ARG;
+        args[8] = fn.call_args[call.call_arg_off + prefix];
+      }
+      const auto st = set_ssa_call_args(arena, fn, s.call_inst_id, args, loaded ? 9u : 8u);
       if (st != HEX_OK) return st;
       for (uint32_t r = prefix; r < 8u; ++r) {
         auto& arg = fn.insts[s.arg_value_ids[r]];

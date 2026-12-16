@@ -2311,8 +2311,14 @@ class CPrinter {
     }
     emit_c(R"entry(        "mov sp, x29\n.cfi_def_cfa_register sp\n"
         "ldp x29, x30, [sp], #16\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
-        "ret\n.cfi_endproc\n");
 )entry");
+    // #10016, test_frame_tail_transfer. B preserves the restored LR
+    // and forwards all GP and SIMD lanes produced by the previous BL.
+    if (!func.arm64_frame_tail.empty()) {
+      emit_c("        \"b \" HEX_A64_SYMBOL(");
+      emit_sv(func.arm64_frame_tail);
+      emit_c(") \"\\n.cfi_endproc\\n\");\n");
+    } else emit_c("        \"ret\\n.cfi_endproc\\n\");\n");
   }
 
   void emit_stack_entry(const CFuncAst& func, hex::StringView name) {
@@ -2567,7 +2573,8 @@ typedef struct {
     const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
     if (!e->args || e->arg_count != first + 10u || e->arg_count != e->call_sig->param_count ||
         e->outgoing_stack_bytes != cur_func_->arm64_frame_bytes || e->lhs || e->text.empty() ||
-        e->rhs || e->third || e->restore_entry_gp || e->call_sig->bridge_gp_results ||
+        e->rhs || (e->third && cur_func_->arm64_frame_tail.empty()) ||
+        e->restore_entry_gp || e->call_sig->bridge_gp_results ||
         (e->flags & (kCExprFlagZeroQ0 | kCExprFlagCapturedX8)) || frame_out_.empty()) {
       declaration_conflict_ = true;
       return;
@@ -2601,9 +2608,13 @@ typedef struct {
       field(j < 4u ? "lo.v" : "hi.v");
       emit_u64_dec(j % 4u);
       emit_c(" = ");
-      emit_sv(group->text);
-      emit_c(".v");
-      emit_u64_dec(j % 4u);
+      if (!j && e->third) {
+        emit_child_expr(e->third, expr_precedence(e->third) < 2u, depth);
+      } else {
+        emit_sv(group->text);
+        emit_c(".v");
+        emit_u64_dec(j % 4u);
+      }
     }
   }
 
