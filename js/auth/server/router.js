@@ -8,17 +8,25 @@ import { AuthError, SESSION_COOKIE, OAUTH_COOKIE, SESSION_TTL_MS, TRANSACTION_TT
 
 const RETURN_PATHS = new Set(['/', '/admin/']);
 const ADMIN_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+// Each root owns itself and every path below it ('/auth', '/auth/…').
+const AUTH_ROUTE_ROOTS = ['/auth', '/admin', '/api/auth', '/api/admin', '/_privileged'];
 export function isAuthRoute(path) {
-  return path === '/auth' || path.startsWith('/auth/') || path === '/admin' || path.startsWith('/admin/') || path === '/api/auth' || path.startsWith('/api/auth/') || path === '/api/admin' || path.startsWith('/api/admin/') || path === '/_privileged' || path.startsWith('/_privileged/');
+  return AUTH_ROUTE_ROOTS.some((root) => path === root || path.startsWith(`${root}/`));
 }
 const DEFAULT_OAUTH_START_RATE_LIMIT = Object.freeze({ windowMs: 60_000, maxRequests: 30, maxEntries: 2048 });
+// Missing, zero or non-numeric settings use the default; the result is >= 1.
+const positiveSetting = (value, fallback) => Math.max(1, Math.floor(Number(value) || fallback));
+const rateLimited = (retryAfterSec) => json({ error: 'rate-limited' }, 429, { 'retry-after': String(retryAfterSec) });
 export function createAuthHandler({ privileged = null, aiCapability = null, fetchRef = (...args) => fetch(...args), now = Date.now, discordTimeoutMs = 8000, oauthStartRateLimit = null } = {}) {
   const rateLimit = {
-    windowMs: Math.max(1, Math.floor(Number(oauthStartRateLimit?.windowMs) || DEFAULT_OAUTH_START_RATE_LIMIT.windowMs)),
-    maxRequests: Math.max(1, Math.floor(Number(oauthStartRateLimit?.maxRequests) || DEFAULT_OAUTH_START_RATE_LIMIT.maxRequests)),
-    maxEntries: Math.max(1, Math.floor(Number(oauthStartRateLimit?.maxEntries) || DEFAULT_OAUTH_START_RATE_LIMIT.maxEntries)),
+    windowMs: positiveSetting(oauthStartRateLimit?.windowMs, DEFAULT_OAUTH_START_RATE_LIMIT.windowMs),
+    maxRequests: positiveSetting(oauthStartRateLimit?.maxRequests, DEFAULT_OAUTH_START_RATE_LIMIT.maxRequests),
+    maxEntries: positiveSetting(oauthStartRateLimit?.maxEntries, DEFAULT_OAUTH_START_RATE_LIMIT.maxEntries),
   };
   const oauthStartBuckets = new Map();
+  // Per-IP fixed window shared by both OAuth start routes. Returns null when
+  // the request may proceed, otherwise the Retry-After value in seconds.
+  // Requests without cf-connecting-ip are not limited here.
   const checkOAuthStartRateLimit = (request) => {
     const ip = request.headers.get('cf-connecting-ip')?.trim();
     if (!ip) return null;
@@ -75,7 +83,7 @@ export function createAuthHandler({ privileged = null, aiCapability = null, fetc
         requireMethod(request, ['GET']);
         const retryAfterSec = checkOAuthStartRateLimit(request);
         if (retryAfterSec !== null) {
-          response = json({ error: 'rate-limited' }, 429, { 'retry-after': String(retryAfterSec) });
+          response = rateLimited(retryAfterSec);
         } else {
           const returnPath = url.searchParams.get('return_to') || '/';
           if (!RETURN_PATHS.has(returnPath)) throw new AuthError('invalid-return-path');
@@ -117,7 +125,7 @@ export function createAuthHandler({ privileged = null, aiCapability = null, fetc
         requireMethod(request, ['POST']);
         const retryAfterSec = checkOAuthStartRateLimit(request);
         if (retryAfterSec !== null) {
-          response = json({ error: 'rate-limited' }, 429, { 'retry-after': String(retryAfterSec) });
+          response = rateLimited(retryAfterSec);
         } else {
           const input = objectShape(await readJson(request), ['openerOrigin'], ['openerOrigin']);
           if (!CHATGPT_ORIGINS.has(input.openerOrigin)) throw new AuthError('origin-not-allowed', 403);

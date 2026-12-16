@@ -69,6 +69,9 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
     mutationTail = result.then(() => {}, () => {});
     return result.finally(() => { mutationCount--; });
   }
+  // Server-side revocation of an explicit token (which may no longer be the
+  // live bearer). Serialized with every other mutation of this client.
+  const revokeSession = (token) => mutation('/auth/logout', {}, { tokenOverride: token });
   const client = Object.freeze({
     getIdentity: () => identity,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
@@ -120,7 +123,7 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
       bearer = null;
       storageGeneration = null;
       invalidate();
-      try { await mutation('/auth/logout', {}, { tokenOverride: token }); }
+      try { await revokeSession(token); }
       finally {
         if (token && bearer === token) { bearer = null; storageGeneration = null; invalidate(); }
         if (!web && token && manager?.deleteValue) await privateStorageDeleteIfValue(manager, generation, token);
@@ -135,7 +138,7 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
       const result = await request('/api/auth/userscript/complete', { method: 'POST', body: { transactionId, pollSecret, completionProof }, signal });
       if (typeof result?.token !== 'string' || !SECRET.test(result.token)) throw new Error('Invalid HEX session.');
       if (closed || signal?.aborted || current !== epoch) {
-        try { await mutation('/auth/logout', {}, { tokenOverride: result.token }); } catch { recordFallback('client:catch_L137'); }
+        try { await revokeSession(result.token); } catch { recordFallback('client:catch_L137'); }
         throw new Error('Login was cancelled.');
       }
       const token = result.token;
@@ -143,19 +146,23 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
       bearer = token;
       const persistence = privateStorageMutation(manager, () => manager.setValue(STORAGE_KEY, token));
       storageGeneration = persistence.generation;
+      // Drop this pairing's bearer only if no newer pairing/logout replaced it,
+      // and its storage generation only if no newer storage mutation owns it.
+      const releasePairing = () => {
+        if (bearer !== token) return;
+        bearer = null;
+        if (storageGeneration === persistence.generation) storageGeneration = null;
+        invalidate();
+      };
       try { await persistence.done; }
       catch {
         // A timed-out GM write keeps running.  Cleanup is ordered behind that
         // physical write, but only while this pairing still owns the newest
         // storage generation.  A newer pairing must never be deleted by an
         // older failure path.
-        try { if (bearer === token) await mutation('/auth/logout', {}, { tokenOverride: token }); }
+        try { if (bearer === token) await revokeSession(token); }
         finally {
-          if (bearer === token) {
-            bearer = null;
-            if (storageGeneration === persistence.generation) storageGeneration = null;
-            invalidate();
-          }
+          releasePairing();
           try { await privateStorageCleanup(manager, persistence.generation, () => manager.deleteValue(STORAGE_KEY)); } catch { recordFallback('client:catch_L158'); }
         }
         throw new Error('Unable to save the private HEX session.');
@@ -163,15 +170,9 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
       if (closed || signal?.aborted || pairingEpoch !== epoch) {
         // Cancellation during asynchronous GM storage must not survive reload,
         // unless a newer lifecycle generation already owns the same storage.
-        try { await mutation('/auth/logout', {}, { tokenOverride: token }); } catch { recordFallback('client:catch_L165'); }
+        try { await revokeSession(token); } catch { recordFallback('client:catch_L165'); }
         try { await privateStorageCleanup(manager, persistence.generation, () => manager.deleteValue(STORAGE_KEY)); }
-        finally {
-          if (bearer === token) {
-            bearer = null;
-            if (storageGeneration === persistence.generation) storageGeneration = null;
-            invalidate();
-          }
-        }
+        finally { releasePairing(); }
         throw new Error('Login was cancelled.');
       }
       await refresh();
@@ -180,6 +181,12 @@ export function createSessionClient({ apiOrigin, privilegedManifest, manager = n
   });
   return client;
 }
+/**
+ * Queue a GM storage mutation behind every earlier mutation of the same
+ * manager (shared by all clients of that manager). Returns the mutation's
+ * generation number, which identifies the newest writer, and `done`, which
+ * settles when the mutation does or rejects after PRIVATE_STORAGE_TIMEOUT_MS.
+ */
 function privateStorageMutation(manager, operation) {
   let state = PRIVATE_STORAGE_MUTATIONS.get(manager);
   if (!state) {
@@ -187,21 +194,26 @@ function privateStorageMutation(manager, operation) {
     PRIVATE_STORAGE_MUTATIONS.set(manager, state);
   }
   const generation = ++state.generation;
-  const actual = state.tail.then(
-    () => Promise.resolve().then(operation),
-    () => Promise.resolve().then(operation),
-  );
+  const run = () => Promise.resolve().then(operation);
+  const actual = state.tail.then(run, run);
   // Caller timeouts do not release ordering authority: a late physical GM
   // mutation must settle before any newer mutation against the same manager.
   state.tail = actual.then(() => {}, () => {});
   return { generation, done: privateStorage(() => actual) };
 }
+/** Run `operation` only while `generation` is still the newest mutation; resolves whether it ran. */
 async function privateStorageCleanup(manager, generation, operation) {
   const state = PRIVATE_STORAGE_MUTATIONS.get(manager);
   if (!state || state.generation !== generation) return false;
   await privateStorageMutation(manager, operation).done;
   return true;
 }
+/**
+ * Serialized compare-before-delete of the stored session. A non-null
+ * `generation` must still be the newest mutation; a null one (e.g. a token
+ * read from storage by initialize() rather than written by this client) skips
+ * that check and relies on the value comparison alone.
+ */
 async function privateStorageDeleteIfValue(manager, generation, expected) {
   const state = PRIVATE_STORAGE_MUTATIONS.get(manager);
   if (generation != null && (!state || state.generation !== generation)) return false;
@@ -212,6 +224,7 @@ async function privateStorageDeleteIfValue(manager, generation, expected) {
     return true;
   }).done;
 }
+/** Bound a GM storage call by PRIVATE_STORAGE_TIMEOUT_MS; the call itself keeps running. */
 async function privateStorage(operation) {
   let timer;
   const op = Promise.resolve().then(operation);

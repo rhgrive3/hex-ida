@@ -1,10 +1,12 @@
+const ALLOWED_AUTH_ROUTES = new Set(['/api/auth/me', '/api/auth/csrf', '/api/auth/ai-capability', '/api/auth/dev/authorize', '/api/auth/userscript/start', '/api/auth/userscript/poll', '/api/auth/userscript/complete', '/auth/logout']);
+const PRIVILEGED_SOURCE_ROUTE = /^\/_privileged\/dev\/[a-f0-9]{24}\.[a-f0-9]{24}\/(parent|child)\.js$/;
 /** Credential-bearing requests are confined to an exact Worker origin. */
 export function createAuthTransport({ apiOrigin, fetchRef = globalThis.fetch?.bind(globalThis), manager = null, token = () => null, web = false, timeoutMs = 12000 } = {}) {
-  const allowed = new Set(['/api/auth/me', '/api/auth/csrf', '/api/auth/ai-capability', '/api/auth/dev/authorize', '/api/auth/userscript/start', '/api/auth/userscript/poll', '/api/auth/userscript/complete', '/auth/logout']);
   const base = new URL(apiOrigin);
-  if (base.origin !== apiOrigin || (!['https:'].includes(base.protocol) && !(base.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(base.hostname)))) throw new Error('Invalid HEX auth origin.');
+  const loopbackHttp = base.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(base.hostname);
+  if (base.origin !== apiOrigin || (base.protocol !== 'https:' && !loopbackHttp)) throw new Error('Invalid HEX auth origin.');
   return async function request(path, { method = 'GET', body, csrf = null, source = false, signal = null } = {}) {
-    if (!allowed.has(path) && !/^\/_privileged\/dev\/[a-f0-9]{24}\.[a-f0-9]{24}\/(parent|child)\.js$/.test(path)) throw new Error('Auth route is not allowed.');
+    if (!ALLOWED_AUTH_ROUTES.has(path) && !PRIVILEGED_SOURCE_ROUTE.test(path)) throw new Error('Auth route is not allowed.');
     const url = new URL(path, base);
     if (url.origin !== base.origin) throw new Error('Auth origin mismatch.');
     const headers = { accept: source ? 'application/javascript' : 'application/json' };
@@ -61,12 +63,14 @@ function gmRequest(manager, url, init, timeoutMs) {
     try {
       handle = manager.xmlHttpRequest({ method: init.method, url, headers: init.headers, data: init.body, responseType: 'text', anonymous: true, redirect: 'error', timeout: timeoutMs,
         onload(result) {
+          // Any malformed finalUrl, header line or status (e.g. Response
+          // rejects status 0) is reported as one invalid-response error.
           try {
-          // Managers may follow redirects. Never accept an off-origin response.
-          if (result.finalUrl && new URL(result.finalUrl).origin !== new URL(url).origin) { finish(new Error('HEX auth redirect denied.')); return; }
-          const headers = new Headers();
-          for (const line of String(result.responseHeaders || '').split(/\r?\n/)) { const colon = line.indexOf(':'); if (colon > 0) headers.append(line.slice(0, colon), line.slice(colon + 1).trim()); }
-          try { finish(null, new Response(String(result.responseText || ''), { status: Number(result.status), headers })); } catch { finish(new Error('HEX auth response invalid.')); }
+            // Managers may follow redirects. Never accept an off-origin response.
+            if (result.finalUrl && new URL(result.finalUrl).origin !== new URL(url).origin) { finish(new Error('HEX auth redirect denied.')); return; }
+            const headers = new Headers();
+            for (const line of String(result.responseHeaders || '').split(/\r?\n/)) { const colon = line.indexOf(':'); if (colon > 0) headers.append(line.slice(0, colon), line.slice(colon + 1).trim()); }
+            finish(null, new Response(String(result.responseText || ''), { status: Number(result.status), headers }));
           } catch { finish(new Error('HEX auth response invalid.')); }
         },
         onerror: () => finish(new Error('HEX auth request failed.')),

@@ -1,3 +1,5 @@
+// Same 43-char base64url shape as client.js/server SECRET_RE. Duplicated on
+// purpose: this file must stay import-free (tests inject it as a plain script).
 const SECRET = /^[A-Za-z0-9_-]{43}$/;
 export function validCompletionMessage(event, { workerOrigin, transactionId, popup = null }) {
   const value = event?.data;
@@ -50,21 +52,22 @@ export function createUserscriptLogin({ auth, apiOrigin, windowRef = globalThis.
       open.onclick = () => { state.popup = windowRef.open(url.href, '_blank'); };
       complete.onclick = () => { void finish(proof.value.trim(), { manual: true }); };
       open.disabled = false; complete.disabled = false; status.textContent = 'Open Discord, then return here. Do not share the completion code.';
+      const schedulePoll = () => { state.timer = setTimeout(poll, Math.max(500, intervalMs)); };
       const poll = async () => {
         if (active !== state || state.controller.signal.aborted) return;
-        if (state.completing) { state.timer = setTimeout(poll, Math.max(500, intervalMs)); return; }
+        if (state.completing) { schedulePoll(); return; }
         if (Date.now() >= state.expiresAt) { failure('Login expired. Cancel and start again.'); return; }
         try {
           const result = await auth.pollPairing(state.id, state.pollSecret, state.controller.signal);
           if (active !== state || state.controller.signal.aborted) return;
-          if (state.completing) { state.timer = setTimeout(poll, Math.max(500, intervalMs)); return; }
+          if (state.completing) { schedulePoll(); return; }
           if (!result || Object.keys(result).length !== 1 || !['pending', 'completed', 'expired', 'consumed'].includes(result.status)) throw new Error('invalid status');
           if (result.status === 'expired' || result.status === 'consumed') { failure('Login expired or already used.'); return; }
           if (result.status === 'completed' && !state.confirmed) { state.confirmed = true; status.textContent = 'Discord confirmed. Paste the completion code if login did not finish automatically.'; }
-          state.timer = setTimeout(poll, Math.max(500, intervalMs));
+          schedulePoll();
         } catch {
           if (active !== state || state.controller.signal.aborted) return;
-          if (state.completing) { state.timer = setTimeout(poll, Math.max(500, intervalMs)); return; }
+          if (state.completing) { schedulePoll(); return; }
           failure('Status check failed. Cancel and start again.');
         }
       };

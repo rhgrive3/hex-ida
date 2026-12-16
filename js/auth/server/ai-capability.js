@@ -20,12 +20,12 @@ export async function mintAICapability({ signingKey, buildId, subject, now = Dat
   const maxExpiresAt = issuedAt + Math.floor(AI_CAPABILITY_TTL_MS / 1000);
   const expiresAt = Math.min(maxExpiresAt, Math.max(issuedAt + 1, Math.floor(expiryMs / 1000)));
   const nonce = new Uint8Array(16); crypto.getRandomValues(nonce);
-  const sessionBinding = encodeBase64URL((await hmac(`session:${subject}`, key)).slice(0, 16));
+  const sid = await sessionBinding(subject, key);
   const payload = {
     v: 1,
     aud: AI_CAPABILITY_AUDIENCE,
     bid: String(buildId),
-    sid: sessionBinding,
+    sid,
     iat: issuedAt,
     exp: expiresAt,
     jti: encodeBase64URL(nonce),
@@ -54,11 +54,7 @@ export async function verifyAICapability(value, options = {}) {
     if (!Number.isSafeInteger(payload.iat) || !Number.isSafeInteger(payload.exp) || payload.exp <= nowSeconds || payload.iat > nowSeconds + 5 || payload.exp - payload.iat > Math.ceil(AI_CAPABILITY_TTL_MS / 1000)) return null;
     if (requireSubject || Object.hasOwn(opts, 'subject')) {
       if (typeof subject !== 'string' || !SUBJECT.test(subject)) return null;
-      const expectedBinding = encodeBase64URL((await hmac(`session:${subject}`, key)).slice(0, 16));
-      let diff = 0;
-      if (payload.sid.length !== expectedBinding.length) return null;
-      for (let i = 0; i < payload.sid.length; i++) diff |= payload.sid.charCodeAt(i) ^ expectedBinding.charCodeAt(i);
-      if (diff !== 0) return null;
+      if (!constantTimeString(payload.sid, await sessionBinding(subject, key))) return null;
     }
     return payload;
   } catch { return null; }
@@ -71,6 +67,15 @@ function normalizeKey(value) {
 async function hmac(value, rawKey) {
   const key = await crypto.subtle.importKey('raw', rawKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   return new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(String(value))));
+}
+// `sid` claim: binds a capability to one session (subject = session token
+// hash) through a keyed digest truncated to 16 bytes. Used by mint and verify.
+async function sessionBinding(subject, key) {
+  return encodeBase64URL((await hmac(`session:${subject}`, key)).slice(0, 16));
+}
+function constantTimeString(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0; for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i); return diff === 0;
 }
 function constantTimeBytes(a, b) {
   if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) return false;
