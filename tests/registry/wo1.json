@@ -1510,6 +1510,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/decompiler/pr9993-stack-join-controller-rowless.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/decompiler/recompilation-watchdog.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
