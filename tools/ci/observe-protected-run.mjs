@@ -52,7 +52,11 @@ export async function observeProtectedRun({api,policy,receipt,nowMs}){
     if(typeof policy.jobName==='string'&&policy.jobName.length>0){
       const jobsRes=await api(runPath+'/attempts/'+receipt.producerAttempt+'/jobs?per_page=100');
       const jobs=Array.isArray(jobsRes?.jobs)?jobsRes.jobs:null;
-      if(!jobs||(Number.isSafeInteger(jobsRes?.total_count)&&jobsRes.total_count!==jobs.length))return null;
+      // EP-032 / regression CI-OBS-JOBS-TOTAL (tests/ci/ci-hardening-and-workflows.test.mjs):
+      // completeness needs an exact numeric total_count equal to the page
+      // length. A missing or non-number total_count ({jobs:[passingJob]} or
+      // total_count:'2') used to skip this check and admit the run.
+      if(!jobs||!Number.isSafeInteger(jobsRes?.total_count)||jobsRes.total_count!==jobs.length)return null;
       const matching=jobs.filter(j=>j&&j.name===policy.jobName);
       if(matching.length===0||!matching.every(j=>j.status==='completed'&&j.conclusion==='success'))return null;
     }

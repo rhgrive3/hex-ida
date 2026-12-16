@@ -103,10 +103,10 @@ test('observeProtectedRun enforces optional jobName success and attempt time win
     revokedRunIds: [],
   };
   const receipt = { producerRunId: 500, producerAttempt: 2, artifactId: 900, sourceHead: SHA };
-  const makeApi = ({ jobConclusion = 'success', artCreated = '2026-12-07T10:05:00Z' } = {}) => async (p) => {
+  const makeApi = ({ jobConclusion = 'success', artCreated = '2026-12-07T10:05:00Z', jobsResponse = null } = {}) => async (p) => {
     if (p.endsWith('/runs/500')) return { id: 500, run_attempt: 2, repository: { id: 42, full_name: policy.repository }, head_repository: { id: 42 }, workflow_id: 7, path: policy.workflowPath, event: 'push', head_branch: 'main', head_sha: SHA, status: 'completed', conclusion: 'success' };
     if (p.endsWith('/attempts/2')) return { id: 500, run_attempt: 2, head_sha: SHA, status: 'completed', conclusion: 'success', run_started_at: '2026-12-07T10:00:00Z', updated_at: '2026-12-07T10:10:00Z' };
-    if (p.endsWith('/attempts/2/jobs?per_page=100')) return { total_count: 1, jobs: [{ name: policy.jobName, status: 'completed', conclusion: jobConclusion }] };
+    if (p.endsWith('/attempts/2/jobs?per_page=100')) return jobsResponse ?? { total_count: 1, jobs: [{ name: policy.jobName, status: 'completed', conclusion: jobConclusion }] };
     if (p.includes('/contents/')) return { type: 'file', path: policy.workflowPath, sha: SHA };
     if (p.endsWith('/artifacts/900')) return { id: 900, expired: false, name: policy.artifactName, created_at: artCreated, workflow_run: { id: 500, head_sha: SHA }, digest: 'sha256:' + H('9') };
     throw new Error('unexpected ' + p);
@@ -116,6 +116,22 @@ test('observeProtectedRun enforces optional jobName success and attempt time win
   assert.equal(await observeProtectedRun({ api: makeApi({ jobConclusion: 'skipped' }), policy, receipt, nowMs }), null);
   // Artifact created during attempt 1 (before attempt 2 started) must be rejected
   assert.equal(await observeProtectedRun({ api: makeApi({ artCreated: '2026-12-07T09:50:00Z' }), policy, receipt, nowMs }), null);
+  // Regression CI-OBS-JOBS-TOTAL (EP-032): job-list completeness must be
+  // proven by an exact numeric total_count. A page without total_count, or
+  // with a non-number total_count, previously skipped the check and was
+  // accepted as trusted; it must be rejected (null).
+  const passingJob = { name: policy.jobName, status: 'completed', conclusion: 'success' };
+  for (const jobsResponse of [
+    { jobs: [passingJob] },
+    { total_count: '1', jobs: [passingJob] },
+    { total_count: '2', jobs: [passingJob] },
+    { total_count: null, jobs: [passingJob] },
+    { total_count: 1.5, jobs: [passingJob] },
+    { total_count: 2, jobs: [passingJob] },
+  ]) {
+    assert.equal(await observeProtectedRun({ api: makeApi({ jobsResponse }), policy, receipt, nowMs }), null, JSON.stringify(jobsResponse));
+  }
+  assert.ok(await observeProtectedRun({ api: makeApi({ jobsResponse: { total_count: 1, jobs: [passingJob] } }), policy, receipt, nowMs }));
 });
 
 test('consolidated CI workflows preserve required checks, shadow separation, and CircleCI main deduplication', () => {
