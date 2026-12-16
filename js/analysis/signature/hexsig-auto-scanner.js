@@ -12,6 +12,11 @@ import {
   HEXSIG_ARCH_NONE,
   HEXSIG_ARCH_ARM64,
   HEXSIG_ARCH_X86_64,
+  // PR9993-B8-133: countMaskedPrefixMatches reads HEXSIG_ENTRY_FLAGS; without
+  // this import every anchor-fallback candidate threw a ReferenceError and a
+  // stripped function with crc32 table constants was not named (expected
+  // 'crc32'/zlib). Regression: tests/audit-9993-j1-scanners.test.mjs.
+  HEXSIG_ENTRY_FLAGS,
   assertNormalizationMode,
   fnv1a64,
   crc16Ccitt,

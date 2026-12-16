@@ -25,8 +25,13 @@ export function liveBlob(relPath) {
 }
 
 let seq = 0;
-export async function loadHistorical(commit, relPath) {
-  const source = execFileSync('git', ['show', `${commit}:${relPath}`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 64 << 20 });
+// `commit === null` loads the working-tree (live) file through the same path.
+// `append` is extra module text (e.g. `export { privateFn as __probe };`) used
+// only to reach an unexported production function without copying its body.
+export async function loadHistorical(commit, relPath, { append = '' } = {}) {
+  const source = commit == null
+    ? fs.readFileSync(path.join(repoRoot, relPath), 'utf8')
+    : execFileSync('git', ['show', `${commit}:${relPath}`], { cwd: repoRoot, encoding: 'utf8', maxBuffer: 64 << 20 });
   const dir = path.dirname(path.join(repoRoot, relPath));
   const rewrite = (spec) => (spec.startsWith('./') || spec.startsWith('../'))
     ? pathToFileURL(path.resolve(dir, spec)).href
@@ -34,8 +39,9 @@ export async function loadHistorical(commit, relPath) {
   const rewritten = source
     .replace(/(\bfrom\s*)(['"])(\.{1,2}\/[^'"]+)\2/g, (_m, a, q, s) => `${a}${q}${rewrite(s)}${q}`)
     .replace(/(\bimport\s*)(['"])(\.{1,2}\/[^'"]+)\2/g, (_m, a, q, s) => `${a}${q}${rewrite(s)}${q}`)
-    .replace(/(\bimport\(\s*)(['"])(\.{1,2}\/[^'"]+)\2/g, (_m, a, q, s) => `${a}${q}${rewrite(s)}${q}`);
-  const out = path.join(tmpDir, `${seq++}-${commit.slice(0, 9)}-${path.basename(relPath)}`.replace(/\.js$/, '.mjs'));
+    .replace(/(\bimport\(\s*)(['"])(\.{1,2}\/[^'"]+)\2/g, (_m, a, q, s) => `${a}${q}${rewrite(s)}${q}`)
+    + (append ? `\n${append}\n` : '');
+  const out = path.join(tmpDir, `${seq++}-${commit == null ? 'live' : commit.slice(0, 9)}-${path.basename(relPath)}`.replace(/\.js$/, '.mjs'));
   fs.writeFileSync(out, rewritten);
   return import(pathToFileURL(out).href);
 }
