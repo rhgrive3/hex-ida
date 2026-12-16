@@ -89,6 +89,8 @@ for mode in (0, 1):
     cases.append((4, mode, '(0100 * y)', times('y', 64)))
     cases.append((4, mode, '(8ULL * y)', times('y', 8)))
     for op in ('(x * 4)', '(4 * (uint32_t)y)', '(x * 8ULL)', '((int64_t)y * 8ULL)',
+               '(8 * ((uint64_t)x ? (uint32_t)y : 0))', '(8 * ((uint64_t)x, (uint32_t)y))',
+               '(((uint64_t)x ? (uint32_t)y : 0) << 2)',
                '(8 * (uint64_t)x / 2)', '(8 * (uint64_t)x % 6)'):
         cases.append((4, mode, op, None))
 

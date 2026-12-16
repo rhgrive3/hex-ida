@@ -378,7 +378,8 @@ static bool parse_u64_lit(const char* src, Slice raw, uint64_t* out) {
     *out = v;
     return true;
   }
-  // A leading zero makes a C integer literal octal, including in a scale.
+  // PR #9993: 0100 * y is 64 * y, not 100 * y (C octal).
+  // Regression: test_shift_and_element_provenance; repro-pr-9993-cpp-index.py.
   const uint64_t radix = n > 1u && src[s.off] == '0' ? 8ULL : 10ULL;
   uint64_t v = 0ULL;
   for (uint32_t i = 0u; i < n; ++i) {
@@ -1221,7 +1222,13 @@ static bool is_wide_index_operand(
     uint32_t close = match_delim(src, s.off + s.len, s.off, '(', ')');
     if (close < s.off + s.len - 1u) {
       Slice cast_ty = trim_slice(src, s.off + 1u, close);
-      if (matches(cast_ty)) return true;
+      // PR #9993: in ((uint64_t)x ? (uint32_t)y : 0) or
+      // ((uint64_t)x, (uint32_t)y), only x is widened. Keep the W
+      // product/shift intact. See test_shift_and_element_provenance.
+      Slice left{}, right{};
+      if (split_top_binary(src, s, '?', '\0', &left, &right) ||
+          split_top_binary(src, s, ',', '\0', &left, &right)) return false;
+      return matches(cast_ty);
     }
   }
   if (is_simple_ident(src, s)) {
@@ -1416,17 +1423,10 @@ static bool match_offset_expr(
     }
     *out_kind = EditKind::DEREF_EXPR_IDX;
     *out_num = 0ULL;
-    // Keep the exact byte offset. Only peel a standalone pointer-width
-    // wrapper around a scalar name, never a conversion inside arithmetic.
-    // The caller excludes pointer/array identifiers before emitting [].
+    // PR #9993: p[(uint32_t)y] must select byte 1 for y=0x100000001.
+    // See test_shift_and_element_provenance and repro-pr-9993-cpp-index.py.
+    // Retain casts until the declaration-aware pass can check their type.
     *out_expr = s;
-    if (src[s.off] == '(') {
-      const uint32_t close = match_delim(src, s.off + s.len, s.off, '(', ')');
-      if (close < s.off + s.len - 1u && norm_type_eq(src, trim_slice(src, s.off + 1u, close), "uintptr_t")) {
-        const Slice ident = strip_outer_parens(src, trim_slice(src, close + 1u, s.off + s.len));
-        if (is_simple_ident(src, ident)) *out_expr = ident;
-      }
-    }
     return true;
   }
 
@@ -2717,9 +2717,27 @@ static PtrArrayRewriteStatus strip_redundant_casts_pass_b(
     if (after_cast >= body_end) continue;
 
     // IRON RULE: NEVER strip `(uintptr_t)` / `(intptr_t)` when converting pointer->integer!
-    // ONLY strip `(uintptr_t)` when immediately preceded by a pointer cast `(T *)` AND its operand is `0` or already a pointer.
+    // Strip in the pointer round-trip below, or for a proven lossless
+    // unsigned integer conversion on a complete, readable subscript.
     if (ct.is_uintptr) {
       bool safe_ptr_ctx = false;
+      // PR #9993: double y requires p[(uintptr_t)y], not invalid p[y].
+      // Keep signed conversions and promotions inside larger expressions.
+      // See test_shift_and_element_provenance and the mixed offset,p case.
+      if (readable_mode && prev_nb > body_start && in[prev_nb - 1u] == '[' &&
+          ct.sign_kind == SignKind::UNSIGNED) {
+        const CastOperand index = inspect_cast_operand(in, body_end, after_cast);
+        if (index.kind == OpKind::IDENT && !index.has_postfix) {
+          const int32_t vi = find_decl_var(in, dvars, dvar_count, index.ident_slice);
+          uint32_t end = index.end;
+          while (end < body_end && is_space(in[end])) ++end;
+          if (vi >= 0 && end < body_end && in[end] == ']') {
+            const auto& type = dvars[vi].type;
+            safe_ptr_ctx = type.valid && !type.is_ptr && !type.is_float &&
+                type.sign_kind == SignKind::UNSIGNED && type.size <= ct.size;
+          }
+        }
+      }
       if (prev_nb > body_start && in[prev_nb - 1u] == ')') {
         uint32_t d = 1u;
         uint32_t po = prev_nb - 1u;
@@ -2832,7 +2850,8 @@ static PtrArrayRewriteStatus strip_redundant_casts_pass_b(
     // Rule B3: Context-safe integer literal cast `(T)L` -> `L`
     if (!should_strip && op.kind == OpKind::INT_LIT && !ct.is_ptr && !ct.is_float &&
         op.lit_val <= 0x7FFFFFFFULL && !inside_varargs_call(in, body_start, i)) {
-      // Keep narrowing casts both before and after forming an index.
+      // PR #9993: test_shift_and_element_provenance covers this before
+      // and after forming an index.
       // For example (uint8_t)256 denotes byte zero, not byte 256.
       if (ct.size < 4u) {
         if (ct.size == 0u) continue;
@@ -3085,7 +3104,8 @@ static PtrArrayRewriteStatus strip_redundant_casts_pass_b(
       if (op.kind == OpKind::CAST_PREFIX && !op.next_cast.is_ptr && !op.next_cast.is_float &&
           !op.next_cast.is_uintptr && ct.size >= op.next_cast.size &&
           ct.sign_kind == op.next_cast.sign_kind) {
-        // A leading promotion may set the width of a subsequent product
+        // PR #9993: keep the promotion in (uint64_t)(uint32_t)y * 4
+        // (test_shift_and_element_provenance). It sets the width of the product
         // or shift. Drop it only when the inner cast is the complete index.
         const CastOperand inner = inspect_cast_operand(in, body_end, op.end);
         if (inner.kind != OpKind::NONE && inner.kind != OpKind::CAST_PREFIX && !inner.has_postfix) {

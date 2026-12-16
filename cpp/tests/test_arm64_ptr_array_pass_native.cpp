@@ -194,9 +194,10 @@ void test_status_codes_and_error_handling() {
 // Conversely, reducing a widened byte offset to an index must not shift
 // in 32 bits: ((uint64_t)0x40000000u << 4) / 4 == 0x100000000, not 0.
 void test_shift_and_element_provenance() {
-  auto render = [](const char* ty, const char* expr, bool readable, const char* base = "uint32_t") {
+  auto render = [](const char* ty, const char* expr, bool readable,
+                   const char* base = "uint32_t", const char* y_type = "uint64_t") {
     const std::string source = std::string(
-        "int64_t get(") + base + " *p, uint32_t x, uint64_t y) {\n    return *("
+        "int64_t get(") + base + " *p, uint32_t x, " + y_type + " y) {\n    return *("
         + ty + " *)((uintptr_t)p + " + expr + ");\n}\n";
     char out[1024];
     uint32_t n = 0;
@@ -241,6 +242,26 @@ void test_shift_and_element_provenance() {
     for (auto* expr : {"(x * 4)", "(4 * (uint32_t)y)", "(x * 8ULL)", "((int64_t)y * 8ULL)",
                        "(-4 * (uint64_t)x)", "((uint64_t)x * -4)"}) {
       assert(render("uint32_t", expr, readable).find(expr) != std::string::npos);
+    }
+    // W result despite the 64-bit condition: x=1, y=0x40000000 must
+    // wrap to zero before the byte offset is applied.
+    for (auto* expr : {"(8 * ((uint64_t)x ? (uint32_t)y : 0))",
+                       "(((uint64_t)x ? (uint32_t)y : 0) << 2)",
+                       "(8 * ((uint64_t)x, (uint32_t)y))"}) {
+      assert(render("uint32_t", expr, readable).find("p[") == std::string::npos);
+    }
+    for (auto* ty : {"double", "float", "int64_t"}) {
+      const auto text = render("uint8_t", "(uintptr_t)y", readable, "uint8_t", ty);
+      assert(text.find("(uintptr_t)y") != std::string::npos);
+      if (readable) assert(text.find("return p[(uintptr_t)y];") != std::string::npos);
+    }
+    if (readable) {
+      for (auto* ty : {"uint8_t", "uint32_t", "uint64_t"}) {
+        assert(render("uint8_t", "(uintptr_t)y", true, "uint8_t", ty).find(
+            "return p[y];") != std::string::npos);
+      }
+      assert(render("uint8_t", "(uintptr_t)x * 2", true, "uint8_t").find(
+          "return p[(uintptr_t)x * 2];") != std::string::npos);
     }
     for (auto* expr : {"(uint32_t)y", "(int32_t)y", "(uint64_t)(int32_t)y",
                        "(uint64_t)(uint32_t)y * 4", "(uint8_t)256", "(int8_t)128",

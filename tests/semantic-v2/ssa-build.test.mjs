@@ -419,10 +419,45 @@ for (const where of ['entry', 'middle', 'last']) {
     renamedUse(stale, 'r2').valueId = stale.definitions.find(def => def.sourceEntityId === source).valueId;
     assert.throws(() => validateSemanticSsa(stale, ir, cfg), /stale-reaching-definition/);
   }
+  // #9993: deleting the clobber must not make a stale binding current.
+  for (const all of [false, true]) {
+    const stale = structuredClone(ssa);
+    const source = all ? 'w' : '@function-level-state-unknown:r1';
+    const prior = stale.definitions.find(def => def.sourceEntityId === source);
+    stale.definitions = stale.definitions.filter(def => all ? !def.proof.broadUnknown
+      : def.sourceEntityId !== '@function-level-state-unknown:r2');
+    for (const use of stale.uses) {
+      if (use.sourceEntityId === 'r2' || (all && use.sourceEntityId === 'r1')) use.valueId = prior.valueId;
+    }
+    assert.throws(() => validateSemanticSsa(stale, ir, cfg), /missing-read-clobber/);
+  }
   for (const kind of ['state-read', 'state-write']) {
     const malformed = structuredClone(ir);
     delete malformed.nodes.find(node => node.kind === kind).variable;
     assert.throws(() => validateSemanticSsa(ssa, malformed, cfg), /semantic-ir-state-node-requires-variable/);
+  }
+}
+
+// #9993: real IR node IDs are opaque. A write named like an unlocated
+// read clobber must not move that clobber to the end of the block.
+{
+  const blocks = ['entry'];
+  const cfg = semanticCfg({ blocks, edges: [] });
+  const base = '@function-level-state-unknown';
+  for (const ids of [[base], [base + ':r:1'], [base, base + '#1:r:1', base + '#2']]) {
+    const values = [entryValue('arg', bit32), definitionValue('v', 'r:1', bit32)];
+    const nodes = [stateWrite('w', 'entry', 'a', 'arg'), stateRead('r:1', 'entry', 'a', 'v'),
+      ...ids.map(id => stateWrite(id, 'entry', 'b', 'v'))];
+    const ir = semanticFunction({ blocks, nodes, values, completeness: 'partial',
+      unknowns: [{ reason: 'unlocated state effect', categories: ['state'] }] });
+    const ssa = buildSemanticSsa(ir, cfg);
+    validateSemanticSsa(structuredClone(ssa), ir, cfg);
+    const read = getDefinitionForUse(ssa, renamedUse(ssa, 'r:1'));
+    assert.equal(read.proof.broadUnknown, true);
+    for (const def of ssa.definitions) if (def.proof.broadUnknown) assert.ok(!ids.includes(def.sourceEntityId));
+    const stale = structuredClone(ssa);
+    renamedUse(stale, 'r:1').valueId = stale.definitions.find(def => def.sourceEntityId === 'w').valueId;
+    assert.throws(() => validateSemanticSsa(stale, ir, cfg), /stale-reaching-definition/);
   }
 }
 

@@ -6,6 +6,9 @@ import {
   analyzeSemanticSsaDominance,
   createSemanticSsaContract,
   semanticSsaPhiPredecessors,
+  functionLevelStateEvidenceMissing,
+  isStateUnknown,
+  semanticSsaUnknownStatePrefix,
   semanticSsaVirtualEntryPredecessor,
   SEMANTIC_SSA_DEFAULT_BUDGET,
 } from './contract.js';
@@ -18,7 +21,6 @@ export const SEMANTIC_SSA_BUILD_DEFAULT_BUDGET = Object.freeze({
 
 const PASS_ID = 'semantic-ssa';
 const SYNTHETIC_UNKNOWN_STATE_KEY = '@unknown-state';
-const FUNCTION_LEVEL_STATE_UNKNOWN_NODE_ID = '@function-level-state-unknown';
 
 function fail(code) { throw new TypeError(code); }
 function compareText(a, b) {
@@ -162,25 +164,6 @@ function variableProof(variant, extra = {}) {
     ...extra,
   };
 }
-function isStateUnknown(node) {
-  if (node.kind === 'unknown-state-write') return true;
-  if (node.unknown?.categories?.includes('state')) return true;
-  if (node.kind === 'call' && node.call?.unknownEffects?.categories?.includes('state')) return true;
-  return false;
-}
-function functionLevelStateEvidenceMissing(ir) {
-  if (ir.completeness === 'complete') return false;
-  const locatedStateUnknowns = new Set();
-  for (const node of ir.nodes) {
-    if (isStateUnknown(node)) locatedStateUnknowns.add(node.id);
-  }
-  // Reasons describe uncertainty, not its identity or position. Only an
-  // explicit reference to a represented state clobber locates this record;
-  // another record with the same reason may still describe a missing region.
-  return ir.unknowns.some((entry) =>
-    (entry.categories.length === 0 || entry.categories.includes('state'))
-    && !locatedStateUnknowns.has(entry.detail?.nodeId));
-}
 function scalarReferences(node, tick) {
   const roles = new Map();
   const add = (valueId, role) => {
@@ -292,7 +275,7 @@ function collectModel(ir, options, tick) {
   }
 
   const functionLevelUnknownNode = unlocatedStateUnknown ? deepFreeze({
-    id: FUNCTION_LEVEL_STATE_UNKNOWN_NODE_ID,
+    id: semanticSsaUnknownStatePrefix(nodes, tick),
     kind: 'unknown-state-write',
     blockId: ir.entryBlockId,
     inputs: [],
@@ -439,7 +422,7 @@ function collectModel(ir, options, tick) {
       // conservative definition, including call/intrinsic summary reads.
       const readClobber = functionLevelUnknownNode && raw.kind === 'read' ? {
         ...functionLevelUnknownNode,
-        id: `${FUNCTION_LEVEL_STATE_UNKNOWN_NODE_ID}:${raw.node.id}`,
+        id: `${functionLevelUnknownNode.id}:${raw.node.id}`,
         blockId: block.id,
         origin: safeOrigin(ir.origin, raw.node.origin),
       } : null;

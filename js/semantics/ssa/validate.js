@@ -5,6 +5,8 @@ import { isCanonicalSemanticSsaProducerArtifact } from './build.js';
 import {
   analyzeSemanticSsaDominance,
   createSemanticSsaContract,
+  functionLevelStateEvidenceMissing,
+  semanticSsaUnknownStatePrefix,
   semanticSsaVirtualEntryPredecessor,
 } from './contract.js';
 
@@ -336,6 +338,8 @@ function validateStateFlow(ir, ssa, dominance, nodePosition, definitionByValue, 
     if (parent == null) stack.push({ block });
     else add(children, parent, block);
   }
+  const unlocated = functionLevelStateEvidenceMissing(ir);
+  const unknownPrefix = beforeRead.size ? semanticSsaUnknownStatePrefix(nodePosition, tick) : null;
   const active = new Map();
   const nodes = new Map(ir.nodes.map(node => [node.id, node]));
   while (stack.length) {
@@ -359,16 +363,24 @@ function validateStateFlow(ir, ssa, dominance, nodePosition, definitionByValue, 
     };
     apply(seeds.get(block.id));
     apply(phis.get(block.id));
-    if (block.id === ir.entryBlockId) apply(beforeRead.get('@function-level-state-unknown'));
+    if (block.id === ir.entryBlockId) apply(beforeRead.get(unknownPrefix));
     for (const id of block.nodeIds) {
       tick();
       const node = nodes.get(id);
-      if (beforeRead.size) apply(beforeRead.get('@function-level-state-unknown:' + id));
+      const clobberId = beforeRead.size ? unknownPrefix + ':' + id : null;
+      if (clobberId != null) apply(beforeRead.get(clobberId));
       const reads = observations.get(id) ?? [];
       const defs = writes.get(id) ?? [];
       for (const { def } of reads) {
         tick();
         if (active.get(def.variableKey) !== def.valueId) fail('semantic-ssa-stale-reaching-definition');
+        // #9993: if r2's clobber is deleted, r1's value could appear
+        // current. The IR still requires r2's own conservative definition.
+        // tests/semantic-v2/ssa-build.test.mjs drops one and all clobbers.
+        if (unlocated && (clobberId == null || def.kind !== 'unknown'
+          || def.proof.broadUnknown !== true || def.sourceEntityId !== clobberId)) {
+          fail('semantic-ssa-missing-read-clobber');
+        }
       }
       if (node.kind === 'state-read' && node.outputs.length) {
         // Alias reads may accompany the primary read, but cannot replace it.
