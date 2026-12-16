@@ -5773,6 +5773,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   bool unresolved_saved_stack = false;
   bool private_call_frame = false;
   uint8_t frame_gp_mask = 0u;
+  uint32_t frame_result_load = kNoVal;
   uint32_t stack_transfer_count = 0u;
   uint32_t transfer_block = input.block_count;
   bool stack_arg_candidates = false;
@@ -6130,21 +6131,24 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           ((t.op == TERM_COND_FLAG || t.op == TERM_COND_ZERO || t.op == TERM_COND_BIT) &&
            (t.succ_true == entry || t.succ_false == entry))) private_prefix = false;
     }
-    // #10016, test_frame_gp_alias. Permit only the GP arguments
-    // of a single terminating call to see this frame. An address
-    // stored in memory would still point at the original array.
-    uint32_t frame_result_load = kNoVal;
+    // #10016 / 4938781440, test_frame_gp_alias_execution. The
+    // private C body prepares a single terminal BL for the entry shim.
+    // A second return would reach the shim with no prepared target.
     if (frame_gp_mask) {
-      // Comparing a returned pointer to the local array after BL
-      // would compare two different copies of the same object.
+      for (uint32_t b = 0u; private_prefix && b < input.block_count; ++b) {
+        if (b == frame_block) continue;
+        const auto op = input.block_terms[b].op;
+        if (op != TERM_BR && op != TERM_COND_FLAG && op != TERM_COND_ZERO && op != TERM_COND_BIT)
+          private_prefix = false;
+      }
       if (!private_prefix || input.call_abi->count != 1u || frame_block >= input.block_count ||
           input.block_terms[frame_block].op != TERM_RET) {
         private_call_frame = false;
       } else {
         // #10016, test_frame_result_reload (499). BL receives X0=SP+8,
-        // writes [X0] and returns an unrelated X0. The helper copies
-        // the entire frame back before LDR X0,[SP,#8]. Admit only the
-        // returned word itself, inside the copied area below saved FP/LR.
+        // writes [X0] and returns an unrelated X0. The shim performs
+        // LDR X0,[SP,#8] after the actual BL. Only the returned word
+        // itself may be read, below the saved FP/LR pair.
         const auto result = input.block_terms[frame_block].val;
         auto returned_slot = [&]() {
           if (result >= inst_count || result <= last_frame_transfer) return false;
@@ -8282,9 +8286,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
   }
 
+  const bool terminal_frame = frame_gp_mask && lctx.private_stack_bytes;
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u || ins.block >= input.block_count) continue;
+    if (terminal_frame && i == frame_result_load) continue;  // Executed in the shim after BL.
     const uint32_t b = ins.block;
     if (sblocks[b].addr == 0ULL && ins.pc != 0ULL) {
       sblocks[b].addr = ins.pc;
@@ -8581,7 +8587,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       CExpr* call_e = lctx.build_call_expr(i, 0u);
       const SsaCallSite* call_site = find_call_site(input.call_abi, i);
       const CallReturnPlan& rp = call_ret_plans->get(i);
-      if (call_site && call_site->has_proto && call_site->abi.uses_x8_sret &&
+      if (terminal_frame) {
+        // #10016 / 4938781432, test_frame_result_reload. The target
+        // executes only after this private C activation has returned.
+        if (i != last_frame_transfer || !call_e || call_e->kind != CEXPR_CALL ||
+            !call_e->call_sig || call_e->outgoing_stack_bytes != frame_size ||
+            rp.kind != kRetPlanNone) ++res.unhandled_op_count;
+        stmt = builder.make_expr_stmt(call_e, ins.pc, b);
+      } else if (call_site && call_site->has_proto && call_site->abi.uses_x8_sret &&
           call_site->sret_value_id != kNoVal && call_site->sret_value_id < inst_count) {
         const CType sret_val_ty = resolve_inst_ctype(
             builder, input.insts, inst_count, i, input.types, input.call_abi, true);
@@ -8768,7 +8781,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (term.op == TERM_COND_FLAG || term.op == TERM_COND_ZERO ||
         term.op == TERM_COND_BIT || term.op == TERM_SWITCH) {
       sblocks[b].cond = build_term_cond(lctx, term, &block_cmps[b], b);
-    } else if (term.op == TERM_RET && term.val != kNoVal) {
+    } else if (term.op == TERM_RET && term.val != kNoVal && !terminal_frame) {
       if (ret_is_void) {
         // The return type was decided as void: x0 at the RET is not a result.
         ++res.void_ret_value_drops;
@@ -9548,7 +9561,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     if (callee_saved_local_used[sl] != 0u) ++extra_saved_locals;
   }
   uint32_t local_count = (promote_sp ? stack_slot_count : 0u) +
-                         res.phi_temp_count + (frame_size != 0u ? 1u : 0u) +
+                         res.phi_temp_count + (frame_size != 0u && !terminal_frame ? 1u : 0u) +
                          unnamed_local_count + extra_atomic_count + extra_call_ret_count + extra_saved_locals;
   for (uint32_t i = 0u; i < name_table.var_count; ++i) {
     const IrVarNameEntry& ve = name_table.vars[i];
@@ -9682,7 +9695,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       locals[li++] = builder.make_decl(nm, stack_slots[s].type, nullptr, {}, 0ULL, input.entry_block, false);
     }
   }
-  if (frame_size != 0u) {
+  if (frame_size != 0u && !terminal_frame) {
     // #10016 / 4931960300, 4932158615, 4932158867, test_sparse_stack_window.
     // The bridge already reserves the entire logical frame. A second
     // large array can exhaust SP, and longjmp bypasses heap cleanup.
@@ -10005,7 +10018,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   if (lctx.private_stack_bytes && frame_gp_mask) {
     if (func_ast.arm64_capture_x8 || helper_conflict("hex_call_frame_gp8") || helper_conflict("hex_frame_call"))
       ++res.unhandled_op_count;
-    func_ast.arm64_frame_gp_mask = frame_gp_mask;
+    func_ast.arm64_frame_bytes = lctx.private_stack_bytes;
+    if (frame_result_load != kNoVal)
+      func_ast.arm64_frame_reload = static_cast<uint32_t>(static_cast<int64_t>(frame_size) +
+          sp_off[input.insts[frame_result_load].src0]);
   } else if (lctx.private_stack_bytes)
     func_ast.arm64_stack_padding = static_cast<uint32_t>(frame_size) - 16u - lctx.private_stack_bytes;
   // #10016 / 4936074143, test_vector_entry_x8_execution. A vector

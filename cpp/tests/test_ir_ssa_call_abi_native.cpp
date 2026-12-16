@@ -7584,15 +7584,18 @@ static void test_frame_gp_alias() {
     }
     CHECK(status == HEX_OK && r.validate.ok && r.text);
     CHECK(std::strstr(r.text, "hex_call_frame_gp8("));
-    CHECK(std::strstr(r.text, mode == 6u ? "stack_frame, 32, 128}" :
-                              mode ? "stack_frame, 32, 3}" : "stack_frame, 32, 1}"));
-    CHECK(std::strstr(r.text, "sub x0, x0, x12"));
-    CHECK(std::strstr(r.text, "add x0, sp, x0"));
+    // #10016 / 4938781440. The actual frame is the private
+    // parameter. No masked rebasing may survive in the helper.
+    CHECK(std::strstr(r.text, "unsigned char *stack_frame, hex_frame_call *hex_frame_out"));
+    CHECK(std::strstr(r.text, "mov x9, sp\\nsub sp, sp, #256"));
+    CHECK(std::strstr(r.text, "stp x9, x10, [sp, #32]"));
+    CHECK(std::strstr(r.text, "add sp, sp, #256\\nblr x16"));
+    CHECK(!std::strstr(r.text, "sub x0, x0, x12") && !std::strstr(r.text, "add x0, sp, x0"));
     CHECK(std::strstr(r.text, "str x29, [sp, #16]"));
     CHECK(std::strstr(r.text, "str x30, [sp, #24]"));
   }
-  // A returned copy of X0 points into the helper's stack, so it
-  // cannot be compared to the C array after the helper returns.
+  // The entry shim supports a direct return or a single reload.
+  // A comparison using the post-BL pointer requires more lowering.
   const uint32_t compare[] = {
       enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
       enc_str_x_sp(1u, 8u), enc_add_x_sp(0u, 8u), enc_bl(64),
@@ -8981,6 +8984,18 @@ sub_10009C:
 )asm", local_write, first_symbol);
 }
 
+// #10016 / 4938781432. A conditional early return would leave
+// the private preparation record undefined on the bypass edge.
+static void test_terminal_frame_bypass() {
+  const uint32_t words[] = {
+      enc_cbz(2u, 2), enc_ret(),
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      enc_stp_x_off(0u, 1u, 31u, 0u), enc_add_x_sp(0u, 0u), enc_bl(64),
+      enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words, r) == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+}
+
 // #10016, corpus 1038. A conditional store precedes a common
 // prologue. Only the returning block allocates the outgoing frame.
 static void test_terminal_frame_after_branch() {
@@ -9000,7 +9015,7 @@ static void test_terminal_frame_after_branch() {
     }
     CHECK(status == HEX_OK && r.validate.ok && r.text);
     CHECK(std::strstr(r.text, "hex_call_frame_gp8("));
-    CHECK(std::strstr(r.text, "stack_frame, 32, 1}"));
+    CHECK(std::strstr(r.text, "add sp, sp, #256\\nblr x16"));
   }
 }
 
@@ -9062,24 +9077,29 @@ original:
   }
 }
 
-// #10016 / 4938219629. Both the original instructions and the
-// generated call must expose the same FP relative to the GP pointer.
+// #10016 / 4938219629, 4938781425, 4938781432, 4938781440.
+// Observe FP, an untouched word, a caller argument above the frame,
+// and a forwarded pointer to the incoming SP, in both executions.
 static void test_frame_gp_alias_execution() {
-  uint32_t words[] = {
-      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
-      enc_str_x_sp(1u, 8u), enc_add_x_sp(0u, 8u), enc_bl(64),
-      enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
-  IrV2Result r{};
-  CHECK(recompile_x8_calls(words, r, nullptr, kBase, "alias_entry") == HEX_OK && r.validate.ok);
-  std::string probe = R"asm(
+  for (unsigned mode = 0; mode < 3u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(1u, 8u), enc_add_x_sp(mode == 2u ? 7u : 0u, 8u),
+        mode == 1u ? enc_add_x_sp(1u, 0u) : 0xd503201fu, enc_bl(64),
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result r{};
+    CHECK(recompile_x8_calls(words, r, nullptr, kBase, "alias_entry") == HEX_OK && r.validate.ok);
+    std::string probe = R"asm(
 .text
-.globl _start, sub_100114
+.globl _start, sub_100118
 _start:
+  sub sp, sp, #16
   mov x29, #71
-  mov x1, #37
+  bl prepare
   bl original
   cmp x0, #1
   b.ne 1f
+  bl prepare
   bl alias_entry
   cmp x0, #1
   b.ne 1f
@@ -9090,25 +9110,51 @@ _start:
 1: mov x0, #1
 2: mov x8, #93
   svc #0
-sub_100114:
+prepare:
+  mov x1, #37
+  mov x2, sp
+  mov x3, #83
+  str x3, [sp]
+  mov x3, #59
+  str x3, [sp, #-32]!
+  add sp, sp, #32
+  ret
+sub_100118:
+)asm";
+    if (mode == 2u) probe += "mov x0, x7\n";
+    if (mode == 1u) probe += "cmp sp, x1\nb.ne 1b\n";
+    probe += R"asm(
   sub x9, x29, #8
   cmp x9, x0
+  b.ne 1b
+  ldr x9, [x0]
+  cmp x9, #37
+  b.ne 1b
+  ldur x9, [x0, #-8]
+  cmp x9, #59
+  b.ne 1b
+  ldr x9, [x0, #24]
+  cmp x9, #83
+  b.ne 1b
+  add x9, x0, #24
+  cmp x9, x2
   cset x0, eq
   ret
 original:
 )asm";
-  // Relocate just BL. All other instructions are the decompiler input.
-  for (uint32_t word : words) {
-    if (word == enc_bl(64)) probe += "bl sub_100114\n";
-    else probe += ".inst " + std::to_string(word) + "\n";
-  }
-  run_entry_probe(r.text, probe.c_str(), false, "sub_100114");
-  CHECK(std::strstr(r.text, "sub x29, x29, #16\\n.cfi_def_cfa_offset 48"));
-  CHECK(std::strstr(r.text, "add x29, x29, #16\\n.cfi_def_cfa_offset 32"));
-  for (uint32_t setup : {enc_add_x_sp(29u, 0u), 0xd503201fu}) {
-    words[2] = setup;  // Different offset or no frame pointer.
-    IrV2Result bad{};
-    CHECK(recompile_x8_calls(words, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+    for (uint32_t word : words) {
+      if (word == enc_bl(64)) probe += "bl sub_100118\n";
+      else probe += ".inst " + std::to_string(word) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_100118");
+    CHECK(std::strstr(r.text, "add x29, x9, #16\\n.cfi_def_cfa x29, 16"));
+    CHECK(std::strstr(r.text, "mov sp, x29\\n.cfi_def_cfa_register sp"));
+    CHECK(std::strstr(r.text, ".cfi_restore x29\\n.cfi_restore x30"));
+    for (uint32_t setup : {enc_add_x_sp(29u, 0u), 0xd503201fu}) {
+      words[2] = setup;
+      IrV2Result bad{};
+      CHECK(recompile_x8_calls(words, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+    }
   }
 }
 
@@ -9908,6 +9954,7 @@ int main() {
   test_frame_gp_alias();
   test_frame_gp_alias_execution();
   test_frame_result_reload();
+  test_terminal_frame_bypass();
   test_terminal_frame_after_branch();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();

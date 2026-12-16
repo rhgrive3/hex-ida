@@ -1810,9 +1810,11 @@ class CPrinter {
       if (entry_stub) {
         entry_x8_ = private_name("hex_entry_x8");
         entry_x20_ = private_name("hex_entry_x20");
+        if (func.arm64_frame_bytes) frame_out_ = private_name("hex_frame_out");
       }
       auto signature = [&](bool body) {
-        emit_type(func.ret_type);
+        if (body && func.arm64_frame_bytes) emit_c("void");
+        else emit_type(func.ret_type);
         emit_ch(' ');
         emit_sv(body ? body_name_ : emitted_name);
         emit_ch('(');
@@ -1839,6 +1841,10 @@ class CPrinter {
             emit_type(func.params[i].type);
             emit_ch(' ');
             emit_sv(func.params[i].name);
+          }
+          if (func.arm64_frame_bytes) {
+            emit_c(", unsigned char *stack_frame, hex_frame_call *");
+            emit_sv(frame_out_);
           }
         }
       };
@@ -2224,6 +2230,91 @@ class CPrinter {
   // prototype or attributing noalias/sret semantics to an opaque X8.
   // Eight GP arguments and two four-vector HVAs exhaust both register
   // banks. Any captured spill inputs follow the private X8/X20 pair.
+  void emit_saved_inputs(const CFuncAst& func) {
+    const uint32_t saved = func.arm64_stack_saved_gp;
+    const uint32_t saved_fp = func.arm64_stack_saved_fp;
+    // The private GP slots can include the original frame pointer
+    // and link register. Save both before changing X29 or using BL.
+    uint32_t off = 16u;
+    for (uint32_t reg = 19u; reg <= 30u; ++reg) {
+      if (!(saved & (1u << reg))) continue;
+      emit_c("        \"str x");
+      emit_u64_dec(reg);
+      emit_c(", [sp, #");
+      emit_u64_dec(off);
+      emit_c("]\\n\"\n");
+      off += 8u;
+    }
+    // #10016 / 4937295478, test_x8_memory_address. ST1 {V8.D}[0]
+    // needs the caller's low 64 bits. The two HVA groups have
+    // exhausted V0..V7, so the private doubles follow the GP saves.
+    for (uint32_t reg = 8u; reg <= 15u; ++reg) {
+      if (!(saved_fp & (1u << (reg - 8u)))) continue;
+      emit_c("        \"str d");
+      emit_u64_dec(reg);
+      emit_c(", [sp, #");
+      emit_u64_dec(off);
+      emit_c("]\\n\"\n");
+      off += 8u;
+    }
+  }
+
+  // #10016 / 4938781425, 4938781432, 4938781440, test_frame_gp_alias_execution.
+  // X0=SP+8 can observe [X0,-8], [X0,24] and X0+24==incoming X2.
+  // Reserve the actual frame before calling C. The private argument slots
+  // and register record are below it and dead by the time BLR runs.
+  void emit_terminal_frame(const CFuncAst& func, uint32_t count) {
+    const auto bytes = func.arm64_frame_bytes;
+    const auto reload = func.arm64_frame_reload;
+    if (bytes < 32u || bytes > 4096u || bytes % 16u ||
+        (reload != UINT32_MAX && (reload % 8u || reload > bytes - 24u))) {
+      declaration_conflict_ = true;
+      return;
+    }
+    const uint32_t args = (32u + 8u * count + 15u) & ~15u;
+    const uint32_t scratch = args + 208u;  // target + X8, X0..X7, Q0..Q7.
+    emit_c(R"entry() ":\n.cfi_startproc\n"
+        "stp x29, x30, [sp, #-16]!\n.cfi_def_cfa_offset 16\n.cfi_offset x29, -16\n.cfi_offset x30, -8\n"
+        "sub sp, sp, #)entry");
+    emit_u64_dec(bytes - 16u);
+    emit_c("\\n.cfi_def_cfa_offset ");
+    emit_u64_dec(bytes);
+    emit_c("\\n\"\n        \"mov x9, sp\\nsub sp, sp, #");
+    emit_u64_dec(scratch);
+    emit_c("\\n.cfi_def_cfa_offset ");
+    emit_u64_dec(bytes + scratch);
+    emit_c("\\n\"\n        \"stp x8, x20, [sp]\\n\"\n");
+    emit_saved_inputs(func);
+    emit_c("        \"add x10, sp, #");
+    emit_u64_dec(args);
+    emit_c("\\nstp x9, x10, [sp, #");
+    emit_u64_dec(16u + count * 8u);
+    emit_c("]\\nadd x29, x9, #");
+    emit_u64_dec(bytes - 16u);
+    emit_c("\\n.cfi_def_cfa x29, 16\\n\"\n        \"bl \" HEX_A64_SYMBOL(");
+    emit_sv(body_name_);
+    emit_c(") \"\\n\"\n        \"add x9, sp, #");
+    emit_u64_dec(args);
+    emit_c(R"entry(\n"
+        "ldp x16, x8, [x9]\n"
+        "ldp x0, x1, [x9, #16]\nldp x2, x3, [x9, #32]\n"
+        "ldp x4, x5, [x9, #48]\nldp x6, x7, [x9, #64]\n"
+        "ldp q0, q1, [x9, #80]\nldp q2, q3, [x9, #112]\n"
+        "ldp q4, q5, [x9, #144]\nldp q6, q7, [x9, #176]\n"
+        "add sp, sp, #)entry");
+    emit_u64_dec(scratch);
+    emit_c("\\nblr x16\\n\"\n");
+    if (reload != UINT32_MAX) {
+      emit_c("        \"ldr x0, [sp, #");
+      emit_u64_dec(reload);
+      emit_c("]\\n\"\n");
+    }
+    emit_c(R"entry(        "mov sp, x29\n.cfi_def_cfa_register sp\n"
+        "ldp x29, x30, [sp], #16\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+        "ret\n.cfi_endproc\n");
+)entry");
+  }
+
   void emit_stack_entry(const CFuncAst& func, hex::StringView name) {
     const uint32_t saved = func.arm64_stack_saved_gp;
     const uint32_t saved_fp = func.arm64_stack_saved_fp;
@@ -2251,6 +2342,10 @@ class CPrinter {
     emit_sv(name);
     emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
     emit_sv(name);
+    if (func.arm64_frame_bytes) {
+      emit_terminal_frame(func, count);
+      return;
+    }
     const uint32_t bytes = (32u + 8u * count + 15u) & ~15u;
     emit_c(R"entry() ":\n.cfi_startproc\n"
         "stp x8, x20, [sp, #-)entry");
@@ -2260,30 +2355,7 @@ class CPrinter {
     emit_c("\\n\"\n        \"stp x29, x30, [sp, #");
     emit_u64_dec(bytes - 16u);
     emit_c("]\\n.cfi_offset x29, -16\\n.cfi_offset x30, -8\\n\"\n");
-    // The private GP slots can include the original frame pointer
-    // and link register. Save both before changing X29 or using BL.
-    uint32_t off = 16u;
-    for (uint32_t reg = 19u; reg <= 30u; ++reg) {
-      if (!(saved & (1u << reg))) continue;
-      emit_c("        \"str x");
-      emit_u64_dec(reg);
-      emit_c(", [sp, #");
-      emit_u64_dec(off);
-      emit_c("]\\n\"\n");
-      off += 8u;
-    }
-    // #10016 / 4937295478, test_x8_memory_address. ST1 {V8.D}[0]
-    // needs the caller's low 64 bits. The two HVA groups have
-    // exhausted V0..V7, so the private doubles follow the GP saves.
-    for (uint32_t reg = 8u; reg <= 15u; ++reg) {
-      if (!(saved_fp & (1u << (reg - 8u)))) continue;
-      emit_c("        \"str d");
-      emit_u64_dec(reg);
-      emit_c(", [sp, #");
-      emit_u64_dec(off);
-      emit_c("]\\n\"\n");
-      off += 8u;
-    }
+    emit_saved_inputs(func);
     emit_c("        \"add x29, sp, #");
     emit_u64_dec(bytes - 16u);
     emit_c("\\n\"\n");
@@ -2302,14 +2374,13 @@ class CPrinter {
   // both eight-word and nine-word banks. Keep the extra store in a
   // distinct helper so inclusion order cannot change the layout.
   const char* vector_helper_name(bool stack) const {
-    if (stack && cur_func_ && cur_func_->arm64_frame_gp_mask) return "hex_call_frame_gp";
+    if (stack && cur_func_ && cur_func_->arm64_frame_bytes) return "hex_call_frame_gp";
     if (stack) return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_stack_gp" : "hex_call_stack_gp";
     return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_x8_gp" : "hex_call_x8_gp";
   }
 
   const char* bridge_context_name(bool stack) const {
     if (!stack) return "hex_vector_call";
-    if (cur_func_ && cur_func_->arm64_frame_gp_mask) return "hex_frame_call";
     return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_stack_call" : "hex_stack_call";
   }
 
@@ -2323,19 +2394,45 @@ class CPrinter {
       emit_c(vector_helper_name(stack));
       emit_u64_dec(gp);
     };
+    if (stack && func.arm64_frame_bytes) {
+      // #10016, test_frame_gp_alias. Save the arguments by value before
+      // leaving C. The target must never see a pointer to this record.
+      emit_c(R"frame(#ifndef HEX_A64_FRAME_CALL
+#define HEX_A64_FRAME_CALL
+#ifdef __APPLE__
+#define HEX_A64_SYMBOL(x) "_" #x
+#else
+#define HEX_A64_SYMBOL(x) #x
+#endif
+typedef struct {
+    void (*target)(void);
+    void *result;
+    uint64_t gp[8];
+    hex_ret_v128x4_t lo, hi;
+} hex_frame_call;
+static inline void hex_call_frame_gp8(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
+    uint64_t x4, uint64_t x5, uint64_t x6, uint64_t x7, void (*target)(void), void *result,
+    const hex_ret_v128x4_t *lo, const hex_ret_v128x4_t *hi, hex_frame_call *out) {
+    out->target = target;
+    out->result = result;
+    out->gp[0] = x0; out->gp[1] = x1; out->gp[2] = x2; out->gp[3] = x3;
+    out->gp[4] = x4; out->gp[5] = x5; out->gp[6] = x6; out->gp[7] = x7;
+    out->lo.v0 = lo->v0; out->lo.v1 = lo->v1; out->lo.v2 = lo->v2; out->lo.v3 = lo->v3;
+    out->hi.v0 = hi->v0; out->hi.v1 = hi->v1; out->hi.v2 = hi->v2; out->hi.v3 = hi->v3;
+}
+#endif
+)frame");
+      return;
+    }
     // #10016, test_stack_x8_capture_join. An eight-word stack
     // helper must coexist with a nine-word helper in either order.
     // The final #endif after .cfi_endproc closes each stack helper.
     if (!stack) emit_c("#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n");
-    else if (func.arm64_frame_gp_mask)
-      emit_c("#ifndef HEX_A64_FRAME_CALL\n#define HEX_A64_FRAME_CALL\n");
     else if (func.arm64_capture_x8)
       emit_c("#ifndef HEX_A64_CAPTURE_STACK_CALL\n#define HEX_A64_CAPTURE_STACK_CALL\n");
     else emit_c("#ifndef HEX_A64_STACK_CALL\n#define HEX_A64_STACK_CALL\n");
     emit_c("typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; ");
-    const bool frame = stack && func.arm64_frame_gp_mask;
-    if (frame) emit_c("unsigned char *area; uint64_t bytes, gp_mask; ");
-    else if (stack) emit_c("unsigned char *area; uint64_t bytes, padding; ");
+    if (stack) emit_c("unsigned char *area; uint64_t bytes, padding; ");
     emit_c("} ");
     emit_c(bridge_context_name(stack));
     emit_c(";\n");
@@ -2407,7 +2504,7 @@ class CPrinter {
       emit_c(R"bridge(".cfi_def_cfa_register x29\n"
             "ldr x14, [x20, #56]\n"
 )bridge");
-      if (!frame) emit_c(R"bridge(            "cbz x14, 5f\n"
+      emit_c(R"bridge(            "cbz x14, 5f\n"
             "4: stp xzr, xzr, [sp, #-16]!\n"
             "subs x14, x14, #16\n"
             "b.ne 4b\n"
@@ -2420,36 +2517,10 @@ class CPrinter {
             "subs x13, x13, #16\n"
             "b.ne 2b\n"
 )bridge");
-      // #10016, test_frame_gp_alias. X12 now points at the original
-      // base. Keep all pointer displacements, including interior aliases.
-      // #10016 / 4938269498. One helper serves all functions in the
-      // translation unit. test_frame_gp_alias uses masks 1, 3 and 128,
-      // so test the current caller's mask at runtime for every lane.
-      if (frame) {
-        for (uint32_t r = 0u; r < 8u; ++r) {
-          emit_c("\"tbz x14, #");
-          emit_u64_dec(r);
-          emit_c(", 6f\\nsub x");
-          emit_u64_dec(r);
-          emit_c(", x");
-          emit_u64_dec(r);
-          emit_c(", x12\\nadd x");
-          emit_u64_dec(r);
-          emit_c(", sp, x");
-          emit_u64_dec(r);
-          emit_c("\\n6:\\n\"\n");
-        }
-      }
       emit_c(R"bridge(            "ldr x20, [x29, #32]\n"
 )bridge");
     }
-    // #10016 / 4938219629, test_frame_gp_alias_execution. The
-    // copied frame ends at the bridge's X29. Expose its last pair
-    // as the target's incoming frame record. Keep the same CFA and
-    // restore our descriptor base before reading the private slots.
-    if (frame) emit_c("\"sub x29, x29, #16\\n.cfi_def_cfa_offset 48\\n\"\n");
     emit_c("\"blr x16\\n\"\n");
-    if (frame) emit_c("\"add x29, x29, #16\\n.cfi_def_cfa_offset 32\\n\"\n");
     if (stack) {
       emit_c(R"bridge("ldr x20, [x29, #16]\n.cfi_restore x20\n"
             "ldp x12, x13, [x20, #40]\n"
@@ -2578,9 +2649,16 @@ class CPrinter {
         emit_c("], ");
       }
     }
-    emit_c("&(");
-    emit_c(bridge_context_name(stack));
-    emit_c("){(void (*)(void))");
+    const bool frame = stack && cur_func_->arm64_frame_bytes;
+    if (frame) {
+      if (gp != 8u || e->outgoing_stack_bytes != cur_func_->arm64_frame_bytes ||
+          e->rhs || result_count || frame_out_.empty()) { declaration_conflict_ = true; return; }
+      emit_c("(void (*)(void))");
+    } else {
+      emit_c("&(");
+      emit_c(bridge_context_name(stack));
+      emit_c("){(void (*)(void))");
+    }
     if (e->lhs) emit_child_expr(e->lhs, expr_precedence(e->lhs) < 14u, depth);
     else emit_sv(e->text);
     emit_c(", ");
@@ -2606,6 +2684,13 @@ class CPrinter {
       emit_c(", &");
       emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 15u, depth);
     }
+    if (frame) {
+      emit_c(", ");
+      emit_sv(frame_out_);
+      emit_ch(')');
+      if (e->restore_entry_gp || zero_q0 || e->third) emit_ch(')');
+      return;
+    }
     if (call_decls_ && call_decls_->needs_gp_bank()) {
       emit_c(", ");
       emit_sv(cur_func_->arm64_x8_gp_name);
@@ -2615,11 +2700,7 @@ class CPrinter {
     if (stack) {
       emit_c(", stack_frame, ");
       emit_u64_dec(e->outgoing_stack_bytes);
-      if (cur_func_->arm64_frame_gp_mask) {
-        if (cur_func_->arm64_frame_gp_mask >> gp) { declaration_conflict_ = true; return; }
-        emit_c(", ");
-        emit_u64_dec(cur_func_->arm64_frame_gp_mask);
-      } else if (cur_func_->arm64_stack_padding) {
+      if (cur_func_->arm64_stack_padding) {
         emit_c(", ");
         emit_u64_dec(cur_func_->arm64_stack_padding);
       }
@@ -4307,6 +4388,7 @@ class CPrinter {
   hex::StringView renamed_main_{};
   hex::StringView entry_x8_{"hex_entry_x8"};
   hex::StringView entry_x20_{"hex_entry_x20"};
+  hex::StringView frame_out_{};
   hex::StringView body_name_{};
   const CallExternSet* call_decls_ = nullptr;
   const CExpr* suppress_call_site_cast_expr_ = nullptr;

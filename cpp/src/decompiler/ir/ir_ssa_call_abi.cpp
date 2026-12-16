@@ -2122,7 +2122,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         });
     // #10016 / 4867976228, test_frame_gp_alias. A fixed pointer
     // into the outgoing arguments can also observe the saved FP/LR.
-    // Keep both stores, and copy the complete frame for a single BL.
+    // Keep both stores, and reserve the frame at its original SP for BL.
     // The prologue evidence alone never permits spill elimination.
     if (!frame_bytes && n == 1u && ins.op == OP_CALL && s.forward_entry_gp_tail &&
         s.forwards_entry_vectors && s.bridge_gp_prefix <= 8u && scratch.sp_table.has_offset(snap.sp) &&
