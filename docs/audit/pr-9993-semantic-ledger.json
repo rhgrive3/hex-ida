@@ -24,7 +24,7 @@
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
-    "unresolved": 30,
+    "unresolved": 25,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -174,7 +174,9 @@
     "contract_reconciled_round98": 2,
     "bounded_execution_repaired_round99": 2,
     "bounded_execution_retained_round99": 1,
-    "contract_reconciled_round99": 2
+    "contract_reconciled_round99": 2,
+    "contract_reconciled_round100": 4,
+    "bounded_execution_retained_round100": 1
   },
   "batches": {
     "4": {
@@ -1453,7 +1455,20 @@
       "blob": "0dd7b57f2a3f784a0c6be103f417e90a8388f442",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round100",
+      "note": "B8 ABI root masks: 162 combinations of Swift/AAPCS64 and 0..8 GP/FP inputs per phase. Spurious vector masks 63 on base, zero on isolated B8 and current. Exercised both current callbacks and SSA DCE for 18 typed calls per phase: live x20..22 for Swift only, v4..6 iff required. 64-bit layout supersedes B8 packing; no fallback change.",
+      "round100Evidence": {
+        "head": "d6e2741b029b65ae5830242b6bc8850f54a49248",
+        "baseBlob": "a2fd6dfb6f0b507014b9f0cf36315faf9d442576",
+        "sourceBlob": "5576ce9f71f43d9aa5e9715e5b398f3d83d7d92c",
+        "previousPrBlob": "4cefa4cdd25256f2f87f07f559bfd8751cba68fa",
+        "testedBlob": "4cefa4cdd25256f2f87f07f559bfd8751cba68fa",
+        "replay": "docs/audit/repro-pr-9993-cpp-graphs.sh",
+        "replayBlob": "f74e9db95264e9e801a970bb11d3b8135aaa4506",
+        "driver": "docs/audit/repro-pr-9993-cpp-roots.cpp",
+        "driverBlob": "d9767d0e610f3fd17ab47fef39910fa384f2c415",
+        "consumerBlob": "2d3283a6b6d595f89476706033495e273afd84c6"
+      }
     },
     {
       "batch": 7,
@@ -1725,7 +1740,19 @@
       "blob": "312e646f90c3a543437715534e99224d116206f1",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round100",
+      "note": "B4 dominance: ASan/UBSan probe queries the actual structurer at the internal graph boundary. Exhausted all 65,536 directed four-node graphs with each of four entry vertices and all 16 vertex pairs. 4,194,304/4,194,304 match an independent vertex-deletion oracle on each of base, isolated source and live; current Euler interval test retained. No performance claim.",
+      "round100Evidence": {
+        "head": "d6e2741b029b65ae5830242b6bc8850f54a49248",
+        "baseBlob": "b7992139cd27cc440391fbdf2cc0734d0f1c081a",
+        "sourceBlob": "601d49eaf559e301a5efd88cff95436d526b05b9",
+        "previousPrBlob": "e60d7e730a4ad29eb90dd8e356a7cae488e56b16",
+        "testedBlob": "e60d7e730a4ad29eb90dd8e356a7cae488e56b16",
+        "replay": "docs/audit/repro-pr-9993-cpp-graphs.sh",
+        "replayBlob": "f74e9db95264e9e801a970bb11d3b8135aaa4506",
+        "driver": "docs/audit/repro-pr-9993-cpp-dom.cpp",
+        "driverBlob": "a9b9932b18ccc5a6be173d00b51e1e7ba0c056b4"
+      }
     },
     {
       "batch": 5,
@@ -2418,7 +2445,18 @@
       "blob": "7ec4a30ed4cda671d6a5646a2bdcaf9b0943b702",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round100",
+      "note": "DWARF B6 base/source and live parse/provider replay. Resolved no-type typedef, const and volatile now denote void; dangling specification stays incomplete, int alias remains 32-bit. Signed min-offset cancellation preserved; below-min rejected per B9. B6 width restriction and root tags reconciled to #10044: DW_FORM_addr widths 1 through 8, DW_TAG_partial_unit=0x3c, type/skeleton headers recognized. Shared matrix 74 controls per revision; #3810/#5738/#8814/#5237/#5728 companions 31/31.",
+      "round100Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 6 original diff c0c2d426c..2544ec0872fd -- js/analysis/debug/dwarf.js",
+        "baseBlob": "5ded4b3f75e5e6f37cc30a3209d2de3ac0d230f7",
+        "originalBlob": "aa806db7c8d0bae9efac9594ec3d7802d1280aed",
+        "testedBlob": "7ec4a30ed4cda671d6a5646a2bdcaf9b0943b702",
+        "replay": "docs/audit/repro-pr-9993-row111-113-dwarf.mjs",
+        "matrix": "DWARF B6 base/source and live parse/provider replay. Resolved no-type typedef, const and volatile now denote void; dangling specification stays incomplete, int alias remains 32-bit. Signed min-offset cancellation preserved; below-min rejected per B9. B6 width restriction and root tags reconciled to #10044: DW_FORM_addr widths 1 through 8, DW_TAG_partial_unit=0x3c, type/skeleton headers recognized. Shared matrix 74 controls per revision; #3810/#5738/#8814/#5237/#5728 companions 31/31.",
+        "replayBlob": "43c149d437ee64945646f0cebdb25e179197aab0"
+      }
     },
     {
       "batch": 8,
@@ -2426,7 +2464,18 @@
       "blob": "7ec4a30ed4cda671d6a5646a2bdcaf9b0943b702",
       "priorStatus": "review",
       "unresolvedEdits": 14,
-      "status": "unresolved"
+      "status": "contract_reconciled_round100",
+      "note": "DWARF B8 base/source and live: alias cycle, enum forward declaration, ambiguous abbreviation, negative address, typed views/inner buffer and dedicated decompression/scan limits. Actual cycles collapse to unknown; named deep acyclic aliases remain incomplete but retain name per #10044. Reconciled B8 conflated budgets: live reads 512-byte compressed string table under scan 128 + expansion 512; expansion 128 reports exhaustion. BigInt address display and spec-correct 0x3c roots in shared matrix; 31/31 companions.",
+      "round100Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- js/analysis/debug/dwarf.js",
+        "baseBlob": "5ded4b3f75e5e6f37cc30a3209d2de3ac0d230f7",
+        "originalBlob": "e3400c01e87d402228c289095ad8d85dd570bb18",
+        "testedBlob": "7ec4a30ed4cda671d6a5646a2bdcaf9b0943b702",
+        "replay": "docs/audit/repro-pr-9993-row111-113-dwarf.mjs",
+        "matrix": "DWARF B8 base/source and live: alias cycle, enum forward declaration, ambiguous abbreviation, negative address, typed views/inner buffer and dedicated decompression/scan limits. Actual cycles collapse to unknown; named deep acyclic aliases remain incomplete but retain name per #10044. Reconciled B8 conflated budgets: live reads 512-byte compressed string table under scan 128 + expansion 512; expansion 128 reports exhaustion. BigInt address display and spec-correct 0x3c roots in shared matrix; 31/31 companions.",
+        "replayBlob": "43c149d437ee64945646f0cebdb25e179197aab0"
+      }
     },
     {
       "batch": 9,
@@ -2434,7 +2483,18 @@
       "blob": "7ec4a30ed4cda671d6a5646a2bdcaf9b0943b702",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "contract_reconciled_round100",
+      "note": "DWARF B9 base/source and live: widths 4 and 8 in both byte orders at max-1, max and plus_uconst overflow; signed minimum offset cancellation succeeds but below-min does not. Negative low_pc never manufactures a symbol address or a positive absolute extent; ordinary 32-byte range stays exact. Both DWARF formats, six unit types, root/tag controls and child/duplicate records. Corrected partial-unit tag 0x3c per #10044; shared #3810/#5738/#8814/#5237/#5728 companions 31/31.",
+      "round100Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 9 original diff a9730140e..a38f600c5983 -- js/analysis/debug/dwarf.js",
+        "baseBlob": "5ded4b3f75e5e6f37cc30a3209d2de3ac0d230f7",
+        "originalBlob": "a1b22d62a44c45df2a89eb6f3b1d42e34bfd7934",
+        "testedBlob": "7ec4a30ed4cda671d6a5646a2bdcaf9b0943b702",
+        "replay": "docs/audit/repro-pr-9993-row111-113-dwarf.mjs",
+        "matrix": "DWARF B9 base/source and live: widths 4 and 8 in both byte orders at max-1, max and plus_uconst overflow; signed minimum offset cancellation succeeds but below-min does not. Negative low_pc never manufactures a symbol address or a positive absolute extent; ordinary 32-byte range stays exact. Both DWARF formats, six unit types, root/tag controls and child/duplicate records. Corrected partial-unit tag 0x3c per #10044; shared #3810/#5738/#8814/#5237/#5728 companions 31/31.",
+        "replayBlob": "43c149d437ee64945646f0cebdb25e179197aab0"
+      }
     },
     {
       "batch": 4,
@@ -15325,5 +15385,18 @@
     "unresolvedBefore": 35,
     "unresolvedAfter": 30,
     "method": "Separate bounded ordinary-operation replays for indexed metadata, explicit-width inference and structuring, plus parsed legal WebAssembly memory32 operations (not executed). Independent integration reran the registered same-scope tests and the node replays; existing partial editor behavior retained. No broader coverage or platform support claim."
+  },
+  "round100": {
+    "parentHead": "3c8fc4045af5a5532db1c530836ef077bfa37596",
+    "closedRowIndexes": [
+      63,
+      80,
+      111,
+      112,
+      113
+    ],
+    "unresolvedBefore": 30,
+    "unresolvedAfter": 25,
+    "method": "Evidence-only inspection: host C++ typed ABI roots and actual structurer against the graph-deletion oracle, plus three ordinary DWARF historical parser deltas. Retain current correct platform contracts. Independent integration observed 162 ABI masks, 4,194,304 live dominance queries, 74 DWARF controls per revision and 31 adjacent passing tests. Production source is unchanged."
   }
 }
