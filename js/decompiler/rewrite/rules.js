@@ -316,6 +316,78 @@ const compareCanonicalRules = [{
   rewrite:(n)=>expr.unary('lnot',n.left,1,false,n.source), proof:proof('boolean-normalization','bool != 1'), cost,
 }];
 
+// PR #9993 (4944223297). RewriteEngine requires truthy evidence before
+// committing a replacement. Check the *emitted expression* independently
+// of the matcher's inferred endpoints, literal interpretation and answer.
+//
+// For x in the original contiguous interval, -2^(w-1) <= x < 2^w.
+// u_w(x) wraps only at 0; s_w(x) jumps only at 2^(w-1). Between jumps
+// each is x + a constant. Every comparison with a fixed word C therefore
+// has constant truth on pieces cut at the jumps and at C and C-2^w
+// (and their successors to isolate equality). Testing the first integer
+// of each piece is exact, including unknown signedness and negative aliases.
+// tests/issue-429-range-domain.mjs: 0x100000001:u32 denotes 1; with no
+// operand widths, 255 <s 0 must not fold true from an 8-bit range hint.
+function proveRangeComparison(n, out, match) {
+  if (!integerComparison(n) || !isPure(n.left) || !isConst(n.right) ||
+      !isConst(out) || out.bits !== 1 || n.bits !== 1 ||
+      (out.value !== 0n && out.value !== 1n) || Number(out.value) !== match.value) return null;
+  const bits = Number(n.left.bits ?? n.right.bits ?? 64);
+  const domain = normalizeRangeDomain(n.left.range, bits, n.left.range?.signed);
+  if (!domain || (n.right.bits != null && !sameWidthDomain(n.left, n.right))) return null;
+  if (!['eq', 'ne'].includes(n.op) && typeof n.compareSigned !== 'boolean') return null;
+  const word = BigInt.asUintN(bits, BigInt(n.right.value));
+  const mod = 1n << BigInt(bits);
+  const cuts = [domain.min, 0n, mod >> 1n, word, word + 1n, word - mod, word - mod + 1n];
+  for (const x of cuts) {
+    if (x < domain.min || x > domain.max) continue;
+    if (evalBinary(n.op, x, word, bits, n.compareSigned) !== out.value) return null;
+  }
+  return {
+    kind: 'range-proof', relation: n.op, range: match.range, constant: match.constant, result: match.value,
+    ...(match.constantAlias != null ? { constantAlias: match.constantAlias } : {}),
+    verifiedBy: 'integer-interval-partition', bits,
+  };
+}
+
+// PR #9993 (4944223297). Verify that both orders see the same two
+// bitvectors, then discharge the three exhaustive classes a<b, a=b, a>b.
+// Only a fitting literal can have extra zero high bits. A wider signed
+// comparison can nevertheless move the sign bit (1:i16 vs 255:u8), and
+// widths >128 fall back to 64 in truth/integer (1:u129 vs 2^64:u128
+// must select 2^64, not min=1). See tests/phase8/issue-8866-rewrite-width-domain.test.mjs.
+function proveSelectOrder(n, out) {
+  const q = n.condition;
+  const bits = widthOf(n);
+  if (n.kind !== 'select' || !integerComparison(q) || typeof q.compareSigned !== 'boolean' ||
+      bits == null || bits > 128 || out.kind !== 'intrinsic' || widthOf(out) !== bits ||
+      out.signed !== q.compareSigned || out.compareSigned !== q.compareSigned ||
+      out.args.length !== 2 || out.args[0] !== q.left || out.args[1] !== q.right ||
+      !['min', 'max'].includes(out.name) || !['lt', 'le', 'gt', 'ge'].includes(q.op)) return null;
+  if (q.compareSigned && widthOf(q.left) !== bits) return null;
+  const modulus = 1n << BigInt(bits);
+  const value = x => BigInt.asUintN(widthOf(x), BigInt(x.value));
+  for (const x of [q.left, q.right, n.whenTrue, n.whenFalse]) {
+    const width = widthOf(x);
+    if (!isStable(x) || width == null || width < bits || width > 128) return null;
+    if (width !== bits && (!isConst(x) || value(x) >= modulus)) return null;
+  }
+  const denotes = (arm, operand) => {
+    if (isConst(arm) && isConst(operand)) return value(arm) === value(operand);
+    const a = unwrapSameWidthCast(arm), b = unwrapSameWidthCast(operand);
+    // Do not infer identity from the generic structural key of a residual cast.
+    return a === b || (a.kind !== 'cast' && b.kind !== 'cast' && sameExpr(a, b));
+  };
+  for (const order of [-1, 0, 1]) {
+    const takeTrue = { lt: order < 0, le: order <= 0, gt: order > 0, ge: order >= 0 }[q.op];
+    const arm = takeTrue ? n.whenTrue : n.whenFalse;
+    const expected = (out.name === 'min' ? order < 0 : order > 0) ? q.left : q.right;
+    if (!denotes(arm, expected) && !(order === 0 && denotes(arm, q.left))) return null;
+  }
+  return { kind: 'select-comparison-equivalence', operation: out.name, signed: q.compareSigned,
+    comparisonDomain: q.comparisonDomain, bits, verifiedBy: 'integer-order-partition' };
+}
+
 const rangeRules = [{
   name:'range-proven-compare', phase:'range',
   match:(n)=>{
@@ -359,10 +431,7 @@ const rangeRules = [{
   // Knowing the result does not make evaluation of a load disappear.
   precondition:(n)=>isPure(n.left),
   rewrite:(n,m)=>c(m.value,n,1),
-  proof:(before,after,m)=>({
-    kind:'range-proof',relation:before.op,range:m.range,constant:m.constant,result:m.value,
-    ...(m.constantAlias != null ? { constantAlias: m.constantAlias } : {}),
-  }),
+  proof: proveRangeComparison,
   cost,
 }];
 
@@ -438,8 +507,7 @@ const selectRules = [{
   // from the result storage type. This matters at -O0 where Clang spills both
   // arms to stack slots whose recovered value type can remain unsigned/unknown.
   rewrite: (n, m) => expr.intrinsic(m.name, [n.condition.left, n.condition.right], n.bits, n.condition.compareSigned ?? n.signed, n.source, { compareSigned: n.condition.compareSigned }),
-  proof: (before, after, m) => ({ kind: 'select-comparison-equivalence', operation: m.name, signed: before.condition.compareSigned,
-    comparisonDomain: before.condition.comparisonDomain, bits: widthOf(before) ?? null }), cost,
+  proof: proveSelectOrder, cost,
 }, {
   name: 'select-abs', phase: 'select',
   match: (n) => {

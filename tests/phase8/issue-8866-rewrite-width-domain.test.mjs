@@ -132,3 +132,58 @@ test('#8866 seeded mixed-width differential corpus preserves values and result w
   }
   assert.ok(checked > 100000, `mixed-width corpus too small: ${checked}`);
 });
+
+test('#9993 unsupported compare widths cannot change the sign or truncation boundary', () => {
+  const a = k(1n, 129), x = v('x', 128);
+  const root = expr.select(expr.compare('lt', a, x, false), k(1n, 128), x, 128);
+  // truth/integer normalizes 129 to 64, so the compare sees 1 < 0,
+  // not 1 < 2^64. A 128-bit min here would incorrectly return 1.
+  const out = assertEquivalent(root, { x: 1n << 64n });
+  assert.ok(!rulesOf(out).includes('select-min-max'));
+});
+
+test('#9993 real select proof rejects mutations; reduced order domains agree exhaustively', () => {
+  const rule = DEFAULT_RULES.find(r => r.name === 'select-min-max');
+  for (let bits = 1; bits <= 128; ++bits) {
+    for (const signed of [true, false]) for (const op of ['lt', 'le', 'gt', 'ge']) {
+      const a = v('a', bits), b = v('b', bits);
+      const cond = expr.compare(op, a, b, signed);
+      for (const swap of [false, true]) {
+        const root = expr.select(cond, swap ? b : a, swap ? a : b, bits);
+        const match = rule.match(root);
+        assert.ok(match && rule.precondition(root, match));
+        const next = rule.rewrite(root, match);
+        assert.ok(rule.proof(root, next, match));
+        const wrong = next.name === 'min' ? 'max' : 'min';
+        // Even if the matcher and output agree on a wrong answer, reject it.
+        assert.ok(!rule.proof(root, { ...next, name: wrong }, { ...match, name: wrong }));
+        assert.ok(!rule.proof(root, { ...next, signed: !signed }, match));
+        assert.ok(!rule.proof(root, { ...next, bits: bits + 1 }, match));
+        assert.ok(!rule.proof(root, { ...next, args: [a, a] }, match));
+        if (bits > 4) continue;
+        for (let i = 0; i < 2 ** bits; ++i) for (let j = 0; j < 2 ** bits; ++j) {
+          const env = { a: i, b: j };
+          assert.equal(evaluateExpression(root, env), evaluateExpression(next, env));
+        }
+      }
+    }
+  }
+  // Simulate a weakened matcher on a signed 16-bit compare of 1 vs
+  // 8-bit 255: the select takes 1, a signed 8-bit min takes -1.
+  const a = k(1, 16), b = v('x', 8, true);
+  const root = expr.select(expr.compare('lt', a, b, true), k(1, 8), b, 8);
+  const m = rule.match(root);
+  assert.ok(m && !rule.precondition(root, m));
+  assert.ok(!rule.proof(root, rule.rewrite(root, m), m));
+
+  // A pair of distinct cast operands can share a generic structural key.
+  // A bit-preserving cast can be stripped, but its source must still agree.
+  const cast = arg => ({ kind: 'cast', bits: 8, arg });
+  const x = v('x', 8), y = v('y', 8), z = v('z', 8);
+  const condition = expr.compare('lt', cast(x), y, false);
+  const good = expr.select(condition, cast(x), y, 8);
+  const bad = expr.select(condition, cast(z), y, 8);
+  const proposed = rule.rewrite(good, { name: 'min' });
+  assert.ok(rule.proof(good, proposed, { name: 'min' }));
+  assert.ok(!rule.proof(bad, proposed, { name: 'min' }));
+});

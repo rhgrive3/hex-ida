@@ -199,14 +199,30 @@ function normalizeAnchorConstants(rawConstants) {
   return out;
 }
 
+function entryNormalizationMode(entry) {
+  return (((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0 || entry.normalizationMode === 'cross-toolchain')
+    ? 'cross-toolchain'
+    : 'legacy';
+}
+
+// #9993: normalized E8 displacement + one shared string used to override a
+// mismatched tail. As in HexSigIndex, an empty window needs no checksum;
+// otherwise re-read this entry's window, never a different query window.
+// Regression: tests/audit-9993-j1-scanners.test.mjs (changed byte 55: no name).
+function hasVerifiedTail(codeBytes, archId, entry) {
+  if (entry.tailLen == null || entry.tailLen === 0) return true;
+  const expected = entry.crc16 ?? entry.tailCrc16;
+  const actual = computeSignatureWindowCRC(codeBytes, archId, entry.normalizerVersion ?? 1,
+    entry.tailOffset, entry.tailLen, entryNormalizationMode(entry));
+  return Number.isInteger(actual) && Number.isInteger(expected) && actual === (expected & 0xffff);
+}
+
 function countMaskedPrefixMatches(codeBytes, entry) {
   if (!codeBytes || !entry?.pattern || !entry?.mask) return { matchedBytes: 0, totalBytes: 0, fullMatch: false };
   const len = Math.min(entry.prologueLen ?? entry.length ?? 0, entry.pattern.length, entry.mask.length, codeBytes.length);
   if (len <= 0) return { matchedBytes: 0, totalBytes: 0, fullMatch: false };
   const entryArch = entry.arch ?? entry.archId ?? HEXSIG_ARCH_NONE;
-  const entryMode = (((entry.flags ?? 0) & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0 || entry.normalizationMode === 'cross-toolchain')
-    ? 'cross-toolchain'
-    : 'legacy';
+  const entryMode = entryNormalizationMode(entry);
   const cmpBytes = (entryArch === HEXSIG_ARCH_ARM64 || entryArch === HEXSIG_ARCH_X86_64)
     ? normalizePrologueBytesForHash(codeBytes, entryArch, entry.normalizerVersion ?? 1, len, entryMode)
     : codeBytes;
@@ -365,6 +381,8 @@ function matchByAnchors(hexSigIndex, codeBytes, archId, query, matchOpts = {}) {
     const hasConstSignal = exactConstHashHit || matchedConstants >= 2 || (matchedConstants === 1 && eConstants.length === 1 && hasLargeConstHit);
 
     if (!hasStrSignal && !hasConstSignal) continue;
+    // Exclude invalid competitors before computing uniqueness and margins.
+    if (!hasVerifiedTail(codeBytes, archId, entry)) continue;
 
     // Compute anchor confidence score (0..1000)
     let anchorScore = 0;
@@ -1266,7 +1284,9 @@ export function createHexSigAutoScanner({
                         )
                           ? hexSigIndex.entries[res.entryIndex]
                           : null;
-                        if (matchedEntry?.requireAnchor === true && !hasCorroboratingAnchor(query, matchedEntry)) {
+                        // Includes prologue-only promotions from the WASM path.
+                        if ((matchedEntry && !hasVerifiedTail(codeBytes, archId, matchedEntry))
+                          || (matchedEntry?.requireAnchor === true && !hasCorroboratingAnchor(query, matchedEntry))) {
                           res = {
                             ...res,
                             matched: false,

@@ -97,4 +97,58 @@ for (const bits of [8, 16, 32, 64]) {
   assert.equal(rw(widerLiteral).kind, 'compare', 'mixed-width guard remains');
 }
 
+// #9993: a missing operand width means a 64-bit compare, not the
+// width of an unrelated range hint. 255 is positive, not -1, in 64 bits.
+{
+  const left = { ...variable('x', 8, false, 255, 255), bits: undefined };
+  const right = { ...constant(0n, 8, true), bits: undefined };
+  const root = expr.compare('lt', left, right, true);
+  assert.equal(rw(root).kind, 'compare', 'no proof for contradictory width metadata');
+}
+
+// Cross-check the real proof gate, including its preconditions, by exhaustive
+// reduced domains. Include both representations of unknown-signed constants.
+{
+  const rule = DEFAULT_RULES.find(r => r.name === 'range-proven-compare');
+  for (let bits = 1; bits <= 64; ++bits) {
+    const modulus = 1n << BigInt(bits);
+    const check = (left, raw, op, sign) => {
+      const root = expr.compare(op, left, constant(raw, bits, sign), sign);
+      const m = rule.match(root);
+      if (!m || !rule.precondition(root, m)) return false;
+      const next = rule.rewrite(root, m);
+      assert.ok(rule.proof(root, next, m));
+      const bad = { ...m, value: 1 - m.value };
+      assert.ok(!rule.proof(root, rule.rewrite(root, bad), bad));
+      if (bits <= 3) {
+        for (let x = left.range.min; x <= left.range.max; ++x) {
+          const order = sign ? BigInt.asIntN : BigInt.asUintN;
+          const a = order(bits, x), b = order(bits, raw);
+          assert.equal(next.value, BigInt({ eq: a === b, ne: a !== b, lt: a < b,
+            le: a <= b, gt: a > b, ge: a >= b }[op]));
+        }
+      }
+      return true;
+    };
+    const lo = variable('x', bits, false, 0n, 0n);
+    assert.ok(check(lo, modulus + 1n, 'lt', false));
+    const negative = variable('x', bits, null, -1n, -1n);
+    const alias = expr.compare('eq', negative, constant(modulus - 1n, bits, null));
+    assert.ok(!rule.proof(alias, constant(0, 1, false), { value: 0 }));
+    if (bits > 3) continue;
+    for (const domain of [false, true, null]) {
+      const start = domain === false ? 0n : -(modulus >> 1n);
+      const end = domain === true ? modulus >> 1n : modulus;
+      for (let min = start; min < end; ++min) for (let max = min; max < end; ++max) {
+        const left = variable('x', bits, domain, min, max);
+        for (let raw = -modulus; raw < 2n * modulus; ++raw) {
+          for (const sign of [true, false, null]) for (const op of ['lt', 'le', 'gt', 'ge', 'eq', 'ne']) {
+            check(left, raw, op, sign);
+          }
+        }
+      }
+    }
+  }
+}
+
 console.log('issue #429/#3293 range-domain regressions passed');
