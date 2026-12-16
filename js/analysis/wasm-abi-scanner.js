@@ -556,8 +556,12 @@ export function inferArm64Abi(bytes, opts = {}) {
     return makeEmptyResult({ engine: 'js', truncated: false, unsupportedArch: false });
   }
 
-  const truncated = raw.length > SCRATCH_CHUNK_MAX;
-  const u8 = truncated ? raw.subarray(0, SCRATCH_CHUNK_MAX) : raw;
+  // PR9993-B7-189: the engines cap a body at MAX_FUNC_INSNS (4096) as well as
+  // at the scratch window. The v1 export does not report that cap, so a 5000
+  // instruction body returned truncated:false; it must be truncated:true
+  // (v2/JS already agree). Regression: tests/audit-9993-j1-scanners.test.mjs.
+  const truncated = raw.length > SCRATCH_CHUNK_MAX || (raw.length >>> 2) > MAX_FUNC_INSNS;
+  const u8 = raw.length > SCRATCH_CHUNK_MAX ? raw.subarray(0, SCRATCH_CHUNK_MAX) : raw;
 
   const ex = getWasmExports(opts);
   if (ex && ex.memory && ex.memory.buffer) {

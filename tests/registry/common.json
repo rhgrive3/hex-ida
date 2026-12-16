@@ -242,6 +242,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/audit-9993-j1-scanners.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/audit-9993-program.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
