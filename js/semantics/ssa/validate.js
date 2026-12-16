@@ -302,6 +302,7 @@ function isInitialDefinition(definition) {
 function validateStateFlow(ir, ssa, dominance, nodePosition, definitionByValue, sameMachineType, tick) {
   const seeds = new Map(), phis = new Map(), writes = new Map(), observations = new Map();
   const beforeRead = new Map(), variants = new Map();
+  let phiInputsByPredecessor;
   const types = new Map(ir.values.map(value => [value.id, value.machineType]));
   const add = (map, id, value) => {
     const list = map.get(id);
@@ -316,8 +317,14 @@ function validateStateFlow(ir, ssa, dominance, nodePosition, definitionByValue, 
     if (!variants.has(key)) variants.set(key, new Set());
     variants.get(key).add(def.variableKey);
     if (isInitialDefinition(def)) add(seeds, def.blockId, def);
-    else if (def.kind === 'phi') add(phis, def.blockId, def);
-    else {
+    else if (def.kind === 'phi') {
+      add(phis, def.blockId, def);
+      phiInputsByPredecessor ??= new Map();
+      for (const input of def.incoming) {
+        tick();
+        add(phiInputsByPredecessor, input.predecessorBlockId, input.valueId);
+      }
+    } else {
       const id = def.proof.sourceDefinitionNodeId ?? def.sourceEntityId;
       // Unlocated state effects materialize immediately before each read,
       // not after the read as an ordinary call's state writes would.
@@ -424,6 +431,18 @@ function validateStateFlow(ir, ssa, dominance, nodePosition, definitionByValue, 
         }
       }
       apply(defs);
+    }
+    // #9993: a dominating incoming definition can be stale after the
+    // predecessor's final write (including a loop body or detached block).
+    // A virtual entry predecessor is not a real block and keeps its
+    // separate entry-seed checks in validateSemanticSsa.
+    const phiValues = phiInputsByPredecessor?.get(block.id);
+    if (phiValues) {
+      for (const valueId of phiValues) {
+        tick();
+        const incoming = definitionByValue.get(valueId); // Validated above by validateSemanticSsa.
+        if (active.get(incoming.variableKey) !== valueId) fail('semantic-ssa-phi-stale-reaching-definition');
+      }
     }
     stack.push({ restore: old });
     for (const child of children.get(block.id) ?? []) stack.push({ block: child });

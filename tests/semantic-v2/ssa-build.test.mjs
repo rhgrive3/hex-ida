@@ -152,6 +152,18 @@ let diamond;
   assert.ok(phi);
   assert.deepEqual(phi.incoming.map((item) => item.predecessorBlockId), ['body', 'entry']);
   assert.equal(getDefinitionForUse(ssa, renamedUse(ssa, 'header_read')).valueId, phi.valueId);
+
+  // #9993: the entry definition dominates the body but stops reaching the
+  // loop backedge after body_write. Editing only that input keeps the phi's
+  // type and origin valid; predecessor dominance alone cannot spot it.
+  const stale = structuredClone(ssa);
+  const inputs = stale.definitions.find((def) => def.valueId === phi.valueId).incoming;
+  const backedge = inputs.find((input) => input.predecessorBlockId === 'body');
+  const entry = inputs.find((input) => input.predecessorBlockId === 'entry');
+  assert.notEqual(backedge.valueId, entry.valueId);
+  backedge.valueId = entry.valueId;
+  assert.throws(() => validateSemanticSsa(stale, ir, cfg),
+    { name: 'TypeError', message: 'semantic-ssa-phi-stale-reaching-definition' });
 }
 
 // Nested loops remain bounded and dominance-correct.
