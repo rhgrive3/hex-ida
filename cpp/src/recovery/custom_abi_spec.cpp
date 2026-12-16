@@ -32,8 +32,19 @@ uint32_t g_shifted_ptr_count = 0u;
 // Validation Helpers (§15.3 / §15.4 Fail-Closed Rules)
 // ============================================================================
 
-bool is_valid_abi_width(uint8_t w) {
-  return w == 1u || w == 2u || w == 4u || w == 8u || w == 16u;
+bool is_valid_abi_width_for_kind(uint8_t kind, uint8_t w) {
+  switch (kind) {
+    case HEX_ABILOC_GPR:
+      return w == 1u || w == 2u || w == 4u || w == 8u;
+    case HEX_ABILOC_GPR_PAIR:
+    case HEX_ABILOC_FPR_PAIR:
+      return w == 8u || w == 16u;
+    case HEX_ABILOC_FPR_SIMD:
+    case HEX_ABILOC_STACK:
+      return w == 1u || w == 2u || w == 4u || w == 8u || w == 16u;
+    default:
+      return false;
+  }
 }
 
 bool is_fp_or_lr(uint8_t reg_id) {
@@ -47,14 +58,14 @@ bool validate_abi_loc(
     uint32_t* used_fp_mask) {
   if (loc.loc_kind > static_cast<uint8_t>(HEX_ABILOC_STACK)) return false;
   if (loc.loc_kind == static_cast<uint8_t>(HEX_ABILOC_NONE)) return allow_none;
-  if (!is_valid_abi_width(loc.byte_width)) return false;
+  if (!is_valid_abi_width_for_kind(loc.loc_kind, loc.byte_width)) return false;
 
   const bool allow_fp_lr = (loc.loc_flags & HEX_ABILOC_FLAG_ALLOW_FP_LR) != 0u;
 
   switch (loc.loc_kind) {
     case HEX_ABILOC_GPR: {
       // §15.3: SP (reg 31) is forbidden; FP (29) / LR (30) require ALLOW_FP_LR.
-      if (loc.reg_id > 30u) return false;
+      if (loc.reg_id > 30u || loc.byte_width > 8u) return false;
       if (is_fp_or_lr(loc.reg_id) && !allow_fp_lr) return false;
       if (used_gp_mask != nullptr) {
         const uint32_t bit = 1u << loc.reg_id;
@@ -64,7 +75,8 @@ bool validate_abi_loc(
       return true;
     }
     case HEX_ABILOC_GPR_PAIR: {
-      if (loc.reg_id > 30u || loc.reg_id_hi > 30u || loc.reg_id == loc.reg_id_hi) return false;
+      if (loc.reg_id > 30u || loc.reg_id_hi > 30u || loc.reg_id == loc.reg_id_hi ||
+          loc.byte_width < 8u) return false;
       if ((is_fp_or_lr(loc.reg_id) || is_fp_or_lr(loc.reg_id_hi)) && !allow_fp_lr) return false;
       if (used_gp_mask != nullptr) {
         const uint32_t bits = (1u << loc.reg_id) | (1u << loc.reg_id_hi);
@@ -83,7 +95,8 @@ bool validate_abi_loc(
       return true;
     }
     case HEX_ABILOC_FPR_PAIR: {
-      if (loc.reg_id > 31u || loc.reg_id_hi > 31u || loc.reg_id == loc.reg_id_hi) return false;
+      if (loc.reg_id > 31u || loc.reg_id_hi > 31u || loc.reg_id == loc.reg_id_hi ||
+          loc.byte_width < 8u) return false;
       if (used_fp_mask != nullptr) {
         const uint32_t bits = (1u << loc.reg_id) | (1u << loc.reg_id_hi);
         if ((*used_fp_mask & bits) != 0u) return false;
