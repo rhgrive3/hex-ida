@@ -17,7 +17,9 @@
   "scope": "150 previously unresolved batch/file operations selected by <=2 recorded changed edits, 119 distinct current blobs. Static dispositions verify the stated guard/intent only, not whole-program equivalence. Remaining reviewed rows not closed. Candidate detached, CI not run.",
   "counts": {
     "documentation_only": 1,
-    "unresolved": 146,
+    "unresolved": 65,
+    "contract_reconciled_round91": 5,
+    "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
     "bounded_execution_repaired_round58": 1,
@@ -33,6 +35,8 @@
     "contract_reconciled_round88": 1,
     "contract_reconciled_round58": 2,
     "bounded_execution_retained_round49": 1,
+    "bounded_execution_retained_round90": 5,
+    "contract_reconciled_round90": 4,
     "bounded_execution_retained_round48": 1,
     "contract_reconciled_round62": 3,
     "contract_reconciled_round47": 1,
@@ -40,17 +44,22 @@
     "contract_reconciled_round48": 1,
     "contract_reconciled_round49": 1,
     "contract_reconciled_round56": 1,
+    "static_retained_round90": 3,
     "contract_reconciled_round50": 2,
     "contract_reconciled_round51": 2,
     "contract_reconciled_round89": 1,
     "bounded_execution_retained_round33": 12,
     "contract_reconciled_round33": 1,
     "bounded_execution_retained_round34": 23,
+    "bounded_execution_repaired_round91": 1,
     "contract_reconciled_round32": 2,
     "bounded_execution_retained_round32": 16,
     "contract_reconciled_round34": 4,
+    "bounded_execution_retained_round92": 17,
+    "contract_reconciled_round92": 4,
     "contract_reconciled_round13": 4,
     "bounded_execution_repaired_round31": 2,
+    "bounded_execution_repaired_round92": 3,
     "limited_execution_retained": 5,
     "bounded_execution_repaired_round44": 3,
     "bounded_execution_repaired_round46": 1,
@@ -78,9 +87,10 @@
     "bounded_execution_retained_round7": 3,
     "contract_reconciled_round68": 14,
     "bounded_execution_retained_round8": 2,
+    "contract_reconciled_round94": 6,
+    "bounded_execution_retained_round94": 15,
     "contract_reconciled_round64": 4,
     "static_retained_round2": 58,
-    "reviewed_unresolved_round2": 17,
     "contract_reconciled_round41": 1,
     "bounded_execution_retained_round19": 1,
     "bounded_execution_retained_round27": 1,
@@ -91,6 +101,8 @@
     "bounded_execution_retained_round9": 4,
     "bounded_execution_retained_round26": 1,
     "bounded_execution_retained_round18": 1,
+    "bounded_execution_retained_round93": 16,
+    "bounded_execution_repaired_round93": 4,
     "contract_reconciled_round29": 2,
     "bounded_execution_retained_round28": 1,
     "bounded_execution_repaired_round55": 1,
@@ -103,6 +115,7 @@
     "bounded_execution_retained_round54": 1,
     "contract_reconciled_round8": 2,
     "bounded_execution_repaired_round45": 1,
+    "reviewed_unresolved_round2": 1,
     "bounded_execution_repaired_round47": 1,
     "contract_reconciled_round63": 1,
     "contract_reconciled_round12": 2,
@@ -123,6 +136,7 @@
     "contract_reconciled_round80": 1,
     "contract_reconciled_round85": 1,
     "contract_reconciled_round81": 2,
+    "contract_reconciled_round93": 1,
     "bounded_execution_retained_round6": 2,
     "bounded_execution_retained_round55": 2,
     "bounded_execution_retained_round41": 1,
@@ -321,7 +335,21 @@
       "blob": "6bf4957dec36d2c763ac7c7ec68cac3c9e60c9ca",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round91",
+      "note": "Shared ADRP/ADR clang PIC tables (llvm-mc-18 encodings, 4 VAs) resolve correctly. Main dc10719d6 (#9987) gated the 2b path with !has_load; ba76cef19 set base_va=table_va. base_va is not emitted in records, so the original steal hunk is superseded with no loss.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/jumptable_scanner.cpp",
+        "baseBlob": "d675ba8c08ec5aa3da568ed2f18c929adc0944c2",
+        "originalBlob": "596b14e0c315eb36b775aad846223e40ce9a1ea6",
+        "testedBlob": "6bf4957dec36d2c763ac7c7ec68cac3c9e60c9ca",
+        "replay": "docs/audit/repro-pr-9993-c2-jumptable.cpp",
+        "matrix": "lane head 40/40; batch-8 original bdb70d2b8 40/40; batch-8 base 7fd4d3082 28/40",
+        "commits": [
+          "880aa576dd36bd2cb51b8c6926f0b87ae984971d"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -329,7 +357,21 @@
       "blob": "93418ef032f76c678f9367a9faa0f21c5b93e5ae",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "Itanium entry guards (NUL, overlap, null-input clear, U/M chain, decltype ops) are present and execute on linked wasm32 units.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/llvm_demangle_wasm.cpp",
+        "baseBlob": "339e4360756134540f48fe6982eda370caffd612",
+        "originalBlob": "b8136f117ca7ce57324635ba4956753785c7bc54",
+        "testedBlob": "93418ef032f76c678f9367a9faa0f21c5b93e5ae",
+        "replay": "docs/audit/repro-pr-9993-c2-demangle.mjs",
+        "matrix": "lane head 42/42; base fd1781379 15/42; base c0c2d426c 15/42; base 7fd4d3082 15/42 (--src-dir)",
+        "commits": [
+          "6d7e78eac2406fc0c63f824a3a5e43bb0867d11b"
+        ]
+      }
     },
     {
       "batch": 5,
@@ -346,7 +388,21 @@
       "blob": "93418ef032f76c678f9367a9faa0f21c5b93e5ae",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "Itanium substitution-bomb and alternating-call bounds are present.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/llvm_demangle_wasm.cpp",
+        "baseBlob": "339e4360756134540f48fe6982eda370caffd612",
+        "originalBlob": "bba24e3e08aaad58aca67b310ec9d4410b199a21",
+        "testedBlob": "93418ef032f76c678f9367a9faa0f21c5b93e5ae",
+        "replay": "docs/audit/repro-pr-9993-c2-demangle.mjs",
+        "matrix": "lane head 42/42; base fd1781379 15/42; base c0c2d426c 15/42; base 7fd4d3082 15/42 (--src-dir)",
+        "commits": [
+          "6d7e78eac2406fc0c63f824a3a5e43bb0867d11b"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -354,7 +410,21 @@
       "blob": "93418ef032f76c678f9367a9faa0f21c5b93e5ae",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "Itanium decltype/expression bound and output clearing are present.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/llvm_demangle_wasm.cpp",
+        "baseBlob": "339e4360756134540f48fe6982eda370caffd612",
+        "originalBlob": "9c780b15b131bd12a5d2fb052e484bc118925672",
+        "testedBlob": "93418ef032f76c678f9367a9faa0f21c5b93e5ae",
+        "replay": "docs/audit/repro-pr-9993-c2-demangle.mjs",
+        "matrix": "lane head 42/42; base fd1781379 15/42; base c0c2d426c 15/42; base 7fd4d3082 15/42 (--src-dir)",
+        "commits": [
+          "6d7e78eac2406fc0c63f824a3a5e43bb0867d11b"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -362,7 +432,21 @@
       "blob": "63ef71f0b00d9cb42345fa2b3e143210882cbfd6",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "MSVC entry guards (NUL, overlap, null clear) are present.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/msvc_demangle_wasm.cpp",
+        "baseBlob": "1f05718f4b5893921adde0499d270d2cb5987306",
+        "originalBlob": "788d095aa9eba479f290570ef61d7c932372e34e",
+        "testedBlob": "63ef71f0b00d9cb42345fa2b3e143210882cbfd6",
+        "replay": "docs/audit/repro-pr-9993-c2-demangle.mjs",
+        "matrix": "lane head 42/42; base fd1781379 15/42; base c0c2d426c 15/42; base 7fd4d3082 15/42 (--src-dir)",
+        "commits": [
+          "6d7e78eac2406fc0c63f824a3a5e43bb0867d11b"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -370,7 +454,21 @@
       "blob": "63ef71f0b00d9cb42345fa2b3e143210882cbfd6",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "MSVC template depth and PA prefix-chain bounds are present.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/msvc_demangle_wasm.cpp",
+        "baseBlob": "1f05718f4b5893921adde0499d270d2cb5987306",
+        "originalBlob": "f02a6ff8cc1ad72341da8f93a254e4bcee5f9caf",
+        "testedBlob": "63ef71f0b00d9cb42345fa2b3e143210882cbfd6",
+        "replay": "docs/audit/repro-pr-9993-c2-demangle.mjs",
+        "matrix": "lane head 42/42; base fd1781379 15/42; base c0c2d426c 15/42; base 7fd4d3082 15/42 (--src-dir)",
+        "commits": [
+          "6d7e78eac2406fc0c63f824a3a5e43bb0867d11b"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -378,7 +476,21 @@
       "blob": "63ef71f0b00d9cb42345fa2b3e143210882cbfd6",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "MSVC PEA×70 pointer-total bound is present.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/msvc_demangle_wasm.cpp",
+        "baseBlob": "1f05718f4b5893921adde0499d270d2cb5987306",
+        "originalBlob": "e4d92dbc6af53e04f5d0ad378c2bf801103f3e58",
+        "testedBlob": "63ef71f0b00d9cb42345fa2b3e143210882cbfd6",
+        "replay": "docs/audit/repro-pr-9993-c2-demangle.mjs",
+        "matrix": "lane head 42/42; base fd1781379 15/42; base c0c2d426c 15/42; base 7fd4d3082 15/42 (--src-dir)",
+        "commits": [
+          "6d7e78eac2406fc0c63f824a3a5e43bb0867d11b"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -386,7 +498,21 @@
       "blob": "96cb7ecf49b5f1e17ddb53ed49c14af0ed2ba1ae",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "Swift y/Sg limits and entry guards are present.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/swift_demangle_wasm.cpp",
+        "baseBlob": "e86b9945a000b7904e481025077cfce9c36db330",
+        "originalBlob": "8bbf9b2fbefc42726514ae8d4f2f510ff95418bc",
+        "testedBlob": "96cb7ecf49b5f1e17ddb53ed49c14af0ed2ba1ae",
+        "replay": "docs/audit/repro-pr-9993-c2-demangle.mjs",
+        "matrix": "lane head 42/42; base fd1781379 15/42; base c0c2d426c 15/42; base 7fd4d3082 15/42 (--src-dir)",
+        "commits": [
+          "6d7e78eac2406fc0c63f824a3a5e43bb0867d11b"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -394,7 +520,21 @@
       "blob": "96cb7ecf49b5f1e17ddb53ed49c14af0ed2ba1ae",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "The Swift AST depth guard is implemented equivalently by is_swift_node_tree_safe (depth 96 / nodes 4096) instead of a literal depth of 64. The replay confirms deep inputs fail closed.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/swift_demangle_wasm.cpp",
+        "baseBlob": "e86b9945a000b7904e481025077cfce9c36db330",
+        "originalBlob": "3d003dd43799cfe1a16e656d2bd7ac0481715e8b",
+        "testedBlob": "96cb7ecf49b5f1e17ddb53ed49c14af0ed2ba1ae",
+        "replay": "docs/audit/repro-pr-9993-c2-demangle.mjs",
+        "matrix": "lane head 42/42; base fd1781379 15/42; base c0c2d426c 15/42; base 7fd4d3082 15/42 (--src-dir)",
+        "commits": [
+          "6d7e78eac2406fc0c63f824a3a5e43bb0867d11b"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -402,7 +542,21 @@
       "blob": "0a1630fba7871237668ad08720bb1e5db8d13723",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round91",
+      "note": "The user-header slot now intentionally allows mounting the local tid_base range (B4 original rejected it); the other ExtChunk and slot-first lookup hunks are retained.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/til_engine.cpp",
+        "baseBlob": "cbe1114fe2248ec55f303b4075979ae8ac121d12",
+        "originalBlob": "9f0610f0ddc8ced214c90ae945f14e7491f69ae1",
+        "testedBlob": "0a1630fba7871237668ad08720bb1e5db8d13723",
+        "replay": "docs/audit/repro-pr-9993-c2-til.mjs",
+        "matrix": "lane head 25/25; base fd1781379 7/25; batch-4 original 72ed8f6a4 12/25",
+        "commits": [
+          "568b6ca311ac03c1d8553a7e840b98e60df5819b"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -410,7 +564,21 @@
       "blob": "0a1630fba7871237668ad08720bb1e5db8d13723",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round91",
+      "note": "The ext layout size is restricted to STRUCT/UNION per the B4 contract, and member_count is validated. The B6 original applied the ext size to every kind.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/til_engine.cpp",
+        "baseBlob": "cbe1114fe2248ec55f303b4075979ae8ac121d12",
+        "originalBlob": "1856124f79313ae604c9915c2daa4a422e4f6bb5",
+        "testedBlob": "0a1630fba7871237668ad08720bb1e5db8d13723",
+        "replay": "docs/audit/repro-pr-9993-c2-til.mjs",
+        "matrix": "lane head 25/25; base c0c2d426c 7/25; batch-6 original 2544ec087 13/25",
+        "commits": [
+          "568b6ca311ac03c1d8553a7e840b98e60df5819b"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -418,7 +586,21 @@
       "blob": "0a1630fba7871237668ad08720bb1e5db8d13723",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "contract_reconciled_round91",
+      "note": "RAW_ONLY is enforced before normalization (deliberate later fix 0a5bbe513). ___Z handling and the kind>=7 rejection are also present on the head.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/til_engine.cpp",
+        "baseBlob": "cbe1114fe2248ec55f303b4075979ae8ac121d12",
+        "originalBlob": "c870d6321e1ff75767027cf610f12596c40527e9",
+        "testedBlob": "0a1630fba7871237668ad08720bb1e5db8d13723",
+        "replay": "docs/audit/repro-pr-9993-c2-til.mjs",
+        "matrix": "lane head 25/25; base 7fd4d3082 7/25; batch-8 original bdb70d2b8 18/25",
+        "commits": [
+          "568b6ca311ac03c1d8553a7e840b98e60df5819b"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -435,7 +617,21 @@
       "blob": "640f1c85c2210eb374a347f48b14f4d5de66ef48",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "A standalone wasm32 type_arena with JS memory.grow: foreign growth after the first commit fails closed, and growth before the first commit rebases.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/type_arena.cpp",
+        "baseBlob": "b58c7a02966f4e40255d59433e9a7cddc43830bb",
+        "originalBlob": "093d268b9ce6749a5f70f875a8cba6feca2e0ee9",
+        "testedBlob": "640f1c85c2210eb374a347f48b14f4d5de66ef48",
+        "replay": "docs/audit/repro-pr-9993-c2-type-arena.mjs",
+        "matrix": "lane head 39/39; batch-7 original 6980fb788 39/39; base c0c2d426c 25/39; 7fd4d3082 25/39; bdb70d2b8 25/39",
+        "commits": [
+          "437313d53ccc1f4905b2f16df3aee7f3031206b9"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -443,7 +639,21 @@
       "blob": "640f1c85c2210eb374a347f48b14f4d5de66ef48",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round91",
+      "note": "The desktop backing hunk is superseded by a fail-closed desktop profile switch (capacity check). Absolute alignment is present, but its evidence is static only because the mutation was not discriminating.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/analysis/type_arena.cpp",
+        "baseBlob": "217207a4ea10a0757dd05e0640259c2ad0174f12",
+        "originalBlob": "f7a17887cb77f4f793115b2f030ba1ff1ba7fd41",
+        "testedBlob": "640f1c85c2210eb374a347f48b14f4d5de66ef48",
+        "replay": "cpp/tests/test_pr9993_c2_contracts_native.cpp (node scripts/run-cpp-native-tests.mjs --filter pr9993_c2 --jobs 2); existing test_profile_switch_checks_capacity",
+        "matrix": "C2 native type_arena_alignment_and_profile passes on the lane head. The relative-alignment mutation only broke bump-success checks; the alignment checks did not discriminate on this host (backing 64 KiB aligned).",
+        "commits": [
+          "437313d53ccc1f4905b2f16df3aee7f3031206b9"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -899,7 +1109,21 @@
       "blob": "1ddb1e609a0492cb0dcec598fee5d9ddc2bd5d06",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round90",
+      "note": "Current code text equals the B4 hunk.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B4 BRABZ/BLRABZ zero-modifier mask 0xFFDFF81F (bit 10 = key B)",
+        "baseBlob": "3ccc38c08b80d350cb27b74788b39295125d55e8",
+        "originalBlob": "bd73789b2a632fe1dd0adbb03f0075c063c5d99a",
+        "testedBlob": "1ddb1e609a0492cb0dcec598fee5d9ddc2bd5d06",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp; cpp/tests/test_arm64_pac_partial_native.cpp",
+        "matrix": "4 zero-modifier branch words decoded with exact subop/rn/tailcall flag; B4/B6 base decoder (compiled standalone from blob 3ccc38c0) rejects BRABZ/BLRABZ; mutation back to base mask 0xFFDFFC1F fails the lane test (CHECK line 106).",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -907,7 +1131,21 @@
       "blob": "1ddb1e609a0492cb0dcec598fee5d9ddc2bd5d06",
       "priorStatus": "review",
       "unresolvedEdits": 19,
-      "status": "unresolved"
+      "status": "contract_reconciled_round90",
+      "note": "Main deliberately replaced B6 per-instruction enums with opaque PAC_DATA/PAC_DATA_Z/PAC_GA (raw word preserved, fail-closed). B6 had no consumer for its new subops and its ir_ssa (blob at 2544ec087) lifted every unrecognised DEC_PAC subop through the authenticated-tailcall else-branch, so B6 would have turned LDRAA (a load) or PACM into a tail call; main rejecting them is strictly safer. No wrong code either way in current; only diagnostics coverage differs.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "All 19 B6 decoder hunks: BTI, PAC hints (Z/1716), PACM, ERETAA/B, RETA*SPPC(R), BRABZ/BLRABZ, 1-src PAC/AUT (+Z), PACI*SPPC, PACGA, LDRAA/LDRAB",
+        "baseBlob": "3ccc38c08b80d350cb27b74788b39295125d55e8",
+        "originalBlob": "75d7cfda31c8316f54376145f0c116714fc57693",
+        "testedBlob": "1ddb1e609a0492cb0dcec598fee5d9ddc2bd5d06",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "matrix": "30 encodings probed against base (all DEC_INVALID) and current. Retained: BTI x4 -> DEC_NOP; 8 hint forms, 4 1-src PAC/AUT, PACGA -> opaque DEC_PAC (PAC_DATA/PAC_DATA_Z/PAC_GA, raw word, exact rd/rn/rm); BRABZ/BLRABZ exact. Reconciled: 13 words (PACM, ERETAA/B, RETAASPPCR/RETABSPPCR, RETAASPPC/RETABSPPC, PACIASPPC/PACIBSPPC, LDRAA/LDRAB offset+pre-index) stay DEC_INVALID and decompile_arm64_ir_v2 returns HEX_ERR_UNSUPPORTED for each.",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -915,7 +1153,21 @@
       "blob": "71e2d9e0da2bb9e42faf4d0cd5086c22f2cd3d8f",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round90",
+      "note": "Enum surface intentionally narrower in main; see row 52.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B6 DecPacOp enum additions PAC_BRABZ..PAC_LDRAB",
+        "baseBlob": "ab4065551ff2b6956e017c620240146fbde5f5cd",
+        "originalBlob": "d5f33e8cf3ff7a2dcfe076d7d9fb6290eab8fdc0",
+        "testedBlob": "71e2d9e0da2bb9e42faf4d0cd5086c22f2cd3d8f",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "matrix": "Same matrix as row 52: PAC_BRABZ/PAC_BLRABZ kept (values 15/16); remaining B6 members replaced by PAC_DATA(17)/PAC_DATA_Z(18)/PAC_GA(19); every affected encoding verified decoded-opaque or rejected end to end.",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -1138,7 +1390,21 @@
       "blob": "2d3283a6b6d595f89476706033495e273afd84c6",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round90",
+      "note": "Current reads read_vec(d.rn, d.width); all 7 DEC_SIMD_BINOP decoder producers set width 64/128, so B9 width==0 fallback is unreachable. The three B9 virtual-entry PHI hunks are present verbatim (static, not the unresolved edit).",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B9 DEC_SIMD_BINOP operand read width = instruction width (64-bit ops look through CLOBBER_KEEP_LO64)",
+        "baseBlob": "b12cec4d703cdb7c12ea8bdb73de791ceb9cdb88",
+        "originalBlob": "83d315a6a4054e20e8beffa2d7e320f07d4615dc",
+        "testedBlob": "2d3283a6b6d595f89476706033495e273afd84c6",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "matrix": "BL; ADD V0.8B,V8.8B,V8.8B; RET: src0 is v8 entry value (not OP_CALL_CLOBBER); control Q-form sees CLOBBER_KEEP_LO64. Mutation to base 128-bit read fails (CHECK line 171).",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -1162,7 +1428,21 @@
       "blob": "eeb15fd1afa1226d3a65eb6c2570ee1962745b7d",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round90",
+      "note": "B5 forced partial for every Swift throwing call; main (B8 design) binds x21 into swift_error_value_id and is partial only when unbound, so the B5 defect (x21 silently assumed preserved) cannot occur.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B5 dead-call, non-GP/FP bank, dead-clobber guards; Swift-throws partial",
+        "baseBlob": "ab264fa9394ae19f9e3544a2da48e179437a3e36",
+        "originalBlob": "50845829f695343a2350c9f5b44bb95c47135438",
+        "testedBlob": "eeb15fd1afa1226d3a65eb6c2570ee1962745b7d",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "matrix": "Dead call/clobber -> kNoVal and no site; bank 3 -> kNoVal; Swift throwing void call: swift_error_value_id equals x21 call-defined value, else site partial. Mutations removing bank check, dead-call check, dead-clobber check each fail the lane test.",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -1170,7 +1450,21 @@
       "blob": "eeb15fd1afa1226d3a65eb6c2570ee1962745b7d",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round90",
+      "note": "All B7 hunks present in current text.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B7 null fn.insts / null call_snaps / non-GP-FP bank / dead guards",
+        "baseBlob": "ab264fa9394ae19f9e3544a2da48e179437a3e36",
+        "originalBlob": "2f9dfb80299fe1d36c412fd709e1781674118d9e",
+        "testedBlob": "eeb15fd1afa1226d3a65eb6c2570ee1962745b7d",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "matrix": "Null insts: HEX_OK with 0 insts, HEX_ERR_INVALID_ARG with 3; find_call_defined_value null -> kNoVal; call_snaps=nullptr -> partial, arg unbound. Mutations (g++ ASan/UBSan) removing null-insts or null-snaps guard halt with UBSan null dereference; bank/dead mutations fail plainly.",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -1178,7 +1472,21 @@
       "blob": "eeb15fd1afa1226d3a65eb6c2570ee1962745b7d",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round90",
+      "note": "Current uses swift_error_reg == 21u instead of < 31u; classifier only ever sets 21 or kNoReg(0xFF) (arm64_abi_classifier.cpp), so identical on reachable inputs (static).",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B8 dead guards, has_args||has_return, no args without has_args, swift_error_value_id binding, clear_site init",
+        "baseBlob": "ab264fa9394ae19f9e3544a2da48e179437a3e36",
+        "originalBlob": "6cb9b0a4157509fe2dbd8ce85bc7af30e240a4c4",
+        "testedBlob": "eeb15fd1afa1226d3a65eb6c2570ee1962745b7d",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "matrix": "Return-only prototype: has_proto, arg_count 0, partial, ret bound to call; swift_error_value_id kNoVal for non-Swift; Swift binding checked. Mutation has_args-only resolve fails (CHECK line 246).",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -1186,7 +1494,21 @@
       "blob": "cf064ae7252d21dae65f76d05cbd6f18957f79f3",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round90",
+      "note": "Field text identical.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B8 SsaCallSite::swift_error_value_id field",
+        "baseBlob": "5e90de120d05a1da5d32265a3a00d3720e6b972e",
+        "originalBlob": "03bfc2b86fb354053692e6624a425e662b0673d4",
+        "testedBlob": "cf064ae7252d21dae65f76d05cbd6f18957f79f3",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "matrix": "Field present and exercised (initialised kNoVal, bound for Swift throwing call).",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -1194,7 +1516,21 @@
       "blob": "149ecac2f6997a3334ea6c34b229324edfec1c44",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round90",
+      "note": "B8 used wrapping negation (offset = INT64_MIN); main refuses to decompose that offset / skips the pointer delta. Both remove the UB; main is more conservative (no struct-offset inference for that single constant). Not a value rewrite, so no SMT proof needed: guarded path keeps -c only when c != INT64_MIN, where it is exact.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B8 INT64_MIN negation UB in decompose_addr and pointer-arithmetic transfer",
+        "baseBlob": "365ea81aaefb73c323077e089be16d9ea3d42f8a",
+        "originalBlob": "99f659e7e818d09899323444e7b27dfa7c4da0cc",
+        "testedBlob": "1feeaebe6193ba2a86be0cbb6926311289d77cb0",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "matrix": "mov x1,#INT64_MIN; ldr x4,[x0]; sub x2,x0,x1; ldr; str; ret, raw and optimized SSA, propagate_ssa_types OK under g++ ASan+UBSan. Removing either INT64_MIN guard makes UBSan halt (ir_ssa_types.cpp:571 and :642 negation of -9223372036854775808).",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 9,
@@ -1202,7 +1538,21 @@
       "blob": "149ecac2f6997a3334ea6c34b229324edfec1c44",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "static_retained_round90",
+      "note": "Row left at static_retained because hunk 3 has no executable discriminating test; a follow-up test is needed to raise it.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B9: hunks 1-2 INT64_MIN negation (as row 78), hunk 3 OP_CONST sign-extension only with is_signed_hint, hunk 4 FP/vector TIL return seeded on v0",
+        "baseBlob": "518be29d58ddbba1b244a663e0cca3b03b4860d7",
+        "originalBlob": "8961e9b0a86d48829102becb846b3b9031086416",
+        "testedBlob": "1feeaebe6193ba2a86be0cbb6926311289d77cb0",
+        "replay": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp; cpp/tests/test_ir_ssa_types_native.cpp",
+        "matrix": "Hunks 1-2: bounded (row 78 UBSan matrix). Hunk 4: current classifies TIL return via ABI and seeds the v0 clobber; mutation forcing x0 fails test_ir_ssa_types_native (test_til_mixed_abi_frexp_and_returns). Hunk 3: code identical to B9 text, but mutation to unconditional sign-extension SURVIVES existing tests -> static only.",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -1218,7 +1568,21 @@
       "blob": "312e646f90c3a543437715534e99224d116206f1",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "static_retained_round90",
+      "note": "Structurer rewritten (loop forest, layout goto fallback); ledger blob 312e646f differs from tested blob.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B5: null switch_targets guards, do-while forbidden with other back edges, LOOP_WHILE_INF body_stop",
+        "baseBlob": "b7992139cd27cc440391fbdf2cc0734d0f1c081a",
+        "originalBlob": "f10a5de458c625ec62b402782b8c92304baeadcd",
+        "testedBlob": "e60d7e730a4ad29eb90dd8e356a7cae488e56b16",
+        "replay": "cpp/tests/test_pr9993_lane_c1_structurer_native.cpp",
+        "matrix": "Bounded: null-switch-target block refused (sr.ok false, both switch-recovery modes); removing the CFG-build guard (line 413) halts UBSan at :414 (g++). Two-back-edge loop never printed as do-while; mutation latch_count==1 -> primary_latch>=0 prints do { (CHECK line 59); single-latch control stays do-while. Static: body_stop present (line 887); later switch-target null checks unreachable because CFG build refuses first; goto fallback rewritten.",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -1245,7 +1609,21 @@
       "blob": "312e646f90c3a543437715534e99224d116206f1",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "static_retained_round90",
+      "note": "Only the latch hunk has discriminating execution.",
+      "round90Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C1",
+        "scope": "B8: latch_count do-while gate, loop-header reach ends iteration, both-fallthrough conditional goto",
+        "baseBlob": "b7992139cd27cc440391fbdf2cc0734d0f1c081a",
+        "originalBlob": "1e097e06a0bfae6443da14cce1a608612881fb38",
+        "testedBlob": "e60d7e730a4ad29eb90dd8e356a7cae488e56b16",
+        "replay": "cpp/tests/test_pr9993_lane_c1_structurer_native.cpp",
+        "matrix": "Bounded: latch_count gate (same mutation as row 81). Static: header-reach return present (line 1128); goto fallback rewritten (emit_layout_block emits no goto when both edges fall through: !t && !f).",
+        "commits": [
+          "caf3fbc6bc5ab87a924bd21496961fe1e3a44975"
+        ]
+      }
     },
     {
       "batch": 9,
@@ -1371,7 +1749,21 @@
       "blob": "f74c11cf82ca0498013056355b8c55800543bde9",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "The IR v2 probe preserves caller scratch bytes and the high-water mark.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/engine_runtime.cpp",
+        "baseBlob": "722cfbfc1aa41dd256f9f9b12e320c526876b574",
+        "originalBlob": "d8169b64e18d625deeeb18dbdbfe936b17ca3f7f",
+        "testedBlob": "f74c11cf82ca0498013056355b8c55800543bde9",
+        "replay": "cpp/tests/test_pr9993_c2_contracts_native.cpp (node scripts/run-cpp-native-tests.mjs --filter pr9993_c2 --jobs 2)",
+        "matrix": "lane head 171/171 (with official runner PASS); restoring pre-fix engine_runtime lines → 18 failures (6/24 in engine sections)",
+        "commits": [
+          "5ac84e4e3f756096405e5f79cb3d1c834d50f862"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -1379,7 +1771,21 @@
       "blob": "f74c11cf82ca0498013056355b8c55800543bde9",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "Rewrite aliasing: out_len inside src is rejected with src untouched, a null dst clears out_len, and disjoint buffers return HEX_OK.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/engine_runtime.cpp",
+        "baseBlob": "6855999bf46ea4322f36807dc73a48c94c9c9a75",
+        "originalBlob": "4f8bd172b3d38dd81af7711e21db30da4d0a8175",
+        "testedBlob": "f74c11cf82ca0498013056355b8c55800543bde9",
+        "replay": "cpp/tests/test_pr9993_c2_contracts_native.cpp (node scripts/run-cpp-native-tests.mjs --filter pr9993_c2 --jobs 2)",
+        "matrix": "lane head PASS; mutation restoring pre-fix aliasing checks → failures",
+        "commits": [
+          "5ac84e4e3f756096405e5f79cb3d1c834d50f862"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -1499,7 +1905,21 @@
       "blob": "f81a3bf07c4d38cf8c6d5c1e4f1b418375182268",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "All B4 hunks are present on the head and agree with llvm-objdump-18 on the oracle corpus.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/targets/arm64_decode.cpp",
+        "baseBlob": "68ed1d42cae7d69fbfd060075786574a8bb04a1a",
+        "originalBlob": "20b1dfa71ac527967e9e7acddb16c24dd8e0a09c",
+        "testedBlob": "e86d751a24bb2a6fc85f0762a9c63a8a73f875a7",
+        "replay": "docs/audit/repro-pr-9993-c2-arm64.mjs (llvm-objdump-18 oracle; fixtures docs/audit/fixtures/pr9993-c2-arm64-*.s)",
+        "matrix": "lane head 238/238; base fd1781379 59/142; batch-4 original 72ed8f6a4 97/148",
+        "commits": [
+          "88611e7a2cf6d46940b7efbdb1de09622c06fb00"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -1507,7 +1927,21 @@
       "blob": "f81a3bf07c4d38cf8c6d5c1e4f1b418375182268",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round91",
+      "note": "All B6 hunks are present on the head and agree with llvm-objdump-18.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/targets/arm64_decode.cpp",
+        "baseBlob": "2cb70d6b84960dabee8d1b1a0e8fade077c2f5fe",
+        "originalBlob": "5f21a59864934a4990df7e6c819f2008faa9a8ca",
+        "testedBlob": "e86d751a24bb2a6fc85f0762a9c63a8a73f875a7",
+        "replay": "docs/audit/repro-pr-9993-c2-arm64.mjs",
+        "matrix": "lane head 238/238; base c0c2d426c 91/144; batch-6 original 2544ec087 202/220",
+        "commits": [
+          "88611e7a2cf6d46940b7efbdb1de09622c06fb00"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -1515,7 +1949,27 @@
       "blob": "f81a3bf07c4d38cf8c6d5c1e4f1b418375182268",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round91",
+      "note": "Guard PR9993-B8-98: the RETAASPPC/RETABSPPC mask 0xffdfe01f also required imm16[15:8]==0, so 0x5500201f (retaasppc #-1024) and 0x553fffff (retabsppc #-262140) decoded as OTHER. The mask was corrected to 0xffc0001f==0x5500001f in is_ret, the formatter and hex_arm64_is_pac_word.",
+      "round91Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "C2",
+        "scope": "cpp/src/targets/arm64_decode.cpp",
+        "baseBlob": "2cb70d6b84960dabee8d1b1a0e8fade077c2f5fe",
+        "originalBlob": "627408fe370fd5f0906ddeff58110d84be306da1",
+        "testedBlob": "e86d751a24bb2a6fc85f0762a9c63a8a73f875a7",
+        "replay": "docs/audit/repro-pr-9993-c2-arm64.mjs; cpp/tests/test_pr9993_c2_contracts_native.cpp (node scripts/run-cpp-native-tests.mjs --filter pr9993_c2 --jobs 2) (arm64_retaasppc_imm16)",
+        "matrix": "fixed lane head 238/238 and native 171/171; unfixed PR head 210/224 and native 44/69 (25 failures); base 7fd4d3082 91/144; batch-8 original bdb70d2b8 149/170",
+        "commits": [
+          "88611e7a2cf6d46940b7efbdb1de09622c06fb00"
+        ],
+        "followUp": {
+          "commit": "2a4e79afeb930a9421b827bedd38ed76ba701c84",
+          "scope": "Same RETAASPPC/RETABSPPC imm16 mask fix applied to js/words.js (isRet, isPacWord) and js/analysis/function-end-proof.js for JS/WASM parity",
+          "replay": "tests/audit-9993-retsppc-imm16.test.mjs",
+          "matrix": "0/2 before, 2/2 after; related words/function-end suites unchanged (36 pass / 3 pre-existing fail)"
+        }
+      }
     },
     {
       "batch": 4,
@@ -1783,7 +2237,21 @@
       "blob": "1d78a7011250d2e8ce409577e439bb356ef5fd65",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained; no production change.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B4 HEX-381 field-list padding: 0xf1..0xff at an aligned position is not padding; padding stops at the 4-byte boundary",
+        "baseBlob": "1ee0aa3296ddbe640dfa3bb44267064b316d355b",
+        "originalBlob": "8c3360107aba24f2645871d91ec49a0955f7431b",
+        "testedBlob": "1d78a7011250d2e8ce409577e439bb356ef5fd65",
+        "replay": "docs/audit/repro-pr-9993-j1-pdb.mjs",
+        "matrix": "parseTpiStream on crafted LF_FIELDLIST records: live 3/3, original 3/3, base 1/3 (aligned-pad and pad-overrun accepted as complete). Live measures alignment relative to the record body (equal to absolute for 4-aligned TPI records).",
+        "commits": [
+          "481885396d6a6635adf680df5016135dcec5fc23"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -1791,7 +2259,21 @@
       "blob": "1d78a7011250d2e8ce409577e439bb356ef5fd65",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained; no production change.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B6 renderTypeIndex: non-canonical index fails closed; LF_POINTER mode sigils (&, &&), const/volatile/unaligned/restrict qualifiers; unsupported modes 2/3/5..7 incomplete",
+        "baseBlob": "1ee0aa3296ddbe640dfa3bb44267064b316d355b",
+        "originalBlob": "0cbdaa184cd23577cb21da68349dcd0ead1bde86",
+        "testedBlob": "1d78a7011250d2e8ce409577e439bb356ef5fd65",
+        "replay": "docs/audit/repro-pr-9993-j1-pdb.mjs",
+        "matrix": "describeTypeIndex: live 8/8, original 8/8, base 1/8 (index -1 rendered as 128-bit pointer, 2^32+0x1000 key rendered, references rendered as int *, member pointers complete, qualifiers dropped). Live unsupportedMode predicate is equivalent to the original for the 3-bit field.",
+        "commits": [
+          "481885396d6a6635adf680df5016135dcec5fc23"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -1799,7 +2281,21 @@
       "blob": "1d78a7011250d2e8ce409577e439bb356ef5fd65",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained; no production change.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B8 simple-type mode mask 0x0f00; aggregate completeness requires memberCount members and no enumerators",
+        "baseBlob": "1ee0aa3296ddbe640dfa3bb44267064b316d355b",
+        "originalBlob": "5a7005bc2ac08127a6c02215640b3efeb63f0de3",
+        "testedBlob": "1d78a7011250d2e8ce409577e439bb356ef5fd65",
+        "replay": "docs/audit/repro-pr-9993-j1-pdb.mjs",
+        "matrix": "live 5/5, original 5/5, base 2/5 (0x0c74..0x0f74 rendered as complete int *, count mismatch and enumerator lists complete). Live implements via completeAggregateFields (#10044), also covered by registered tests/phase7/debug/issue-6045-pdb-union-fieldlist.test.mjs.",
+        "commits": [
+          "481885396d6a6635adf680df5016135dcec5fc23"
+        ]
+      }
     },
     {
       "batch": 9,
@@ -1807,7 +2303,21 @@
       "blob": "1d78a7011250d2e8ce409577e439bb356ef5fd65",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "contract_reconciled_round92",
+      "note": "firstIndex hunk retained; memberCount-null tolerance intentionally not adopted.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B9 TPI firstIndex < 0x1000 rejected (retained); B9 null-memberCount tolerance reconciled to the stricter B8/live rule",
+        "baseBlob": "1ee0aa3296ddbe640dfa3bb44267064b316d355b",
+        "originalBlob": "b7d5a72fc865f1b9ed77a86ca5409f0ae5ef96de",
+        "testedBlob": "1d78a7011250d2e8ce409577e439bb356ef5fd65",
+        "replay": "docs/audit/repro-pr-9993-j1-pdb.mjs",
+        "matrix": "live 3/3, base 1/3, original 2/3: original treats an aggregate with missing memberCount as complete; live fails closed. The parser always sets memberCount from the u16 record field, so the null case only arises for hand-built maps passed to describeTypeIndex, where fail-closed is the conservative contract.",
+        "commits": [
+          "481885396d6a6635adf680df5016135dcec5fc23"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -1973,7 +2483,21 @@
       "blob": "0d5f1b6f4753907d5383bd93f8c57fbfa9ad765f",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "contract_reconciled_round92",
+      "note": "B8 null, simhash, minhash, L2 and tail-CRC guards retained by execution. The B8 l1OpProfile32 null-guard was removed by aa144ee2e. Restoring it makes the pre-existing contract test tests/wave3-hexsig-til-analyze.test.mjs (#9765) fail (line 150, 3 !== 1). All producers (extractHexSig, decodeFingerprint64, builtin DB default 0x40206040) set l1OpProfile32, so the hunk is reconciled to the pre-PR contract. The simhash-zero minhash fallback (4fc953850) is deliberate later behaviour.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "bounded execution of the live production module, the batch base blob and the batch source blob (loaded via git show)",
+        "baseBlob": "2d2d7956a277d427d6384d47a60e592c36c6e817",
+        "originalBlob": "dfb5fdff951c59ca3d9bb66c7ef298bb47f2790d",
+        "testedBlob": "0d5f1b6f4753907d5383bd93f8c57fbfa9ad765f",
+        "replay": "node docs/audit/repro-pr-9993-j1-sig-extractor.mjs",
+        "matrix": "Live passes 6/6 positive cases plus 2 controls. Base fails all 6: null fingerprint throws, zero simhashes give false L1, short minhash gives phantom hits, empty L2 gives sL2=90, NaN or fractional tail window gives a CRC. B8 source fails null-query (its L3 still dereferenced queryFp). Profile-less sL1: live 350 = base 350, B8 source 320.",
+        "commits": [
+          "6111fbad099f4caf4fa691c54f57e12ddfcd4ccc"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -1981,7 +2505,21 @@
       "blob": "8dc763dfa2bb6e2a0ac2ac8929713c0a12f96152",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "All B4 hunks retained (full-prologue requirement, minFuncLen gate, longest verified pattern wins, same-symbol duplicate not a runner-up).",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "bounded execution of the live production module, the batch base blob and the batch source blob (loaded via git show)",
+        "baseBlob": "67eae9c3e542f57e180109b7fade0c0f3c69f8e8",
+        "originalBlob": "d798e2aaa2d3d74a2a774a755bda1a681968d441",
+        "testedBlob": "8dc763dfa2bb6e2a0ac2ac8929713c0a12f96152",
+        "replay": "node docs/audit/repro-pr-9993-j1-sig-index.mjs",
+        "matrix": "HexSigIndex.match JS path: live 6/6 positive plus 3 controls; base 67eae9c3e fails all 6 and passes the controls; B4 source passes short-prefix, minFuncLen, longest-pattern and duplicate-runner-up.",
+        "commits": [
+          "b3ea88114303d3ba0c17e3b328aee7bc7da38634"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -1989,7 +2527,21 @@
       "blob": "8dc763dfa2bb6e2a0ac2ac8929713c0a12f96152",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Executed hunks retained. Two hunks are not execution-evidenced. (1) WASM status-1 to AUTO_NAME promotion is present in live but needs a current engine; the committed WASM is a stale projection. (2) The derived pattern-hash candidate index is static only, because base already reaches the same candidates on the control inputs.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "bounded execution of the live production module, the batch base blob and the batch source blob (loaded via git show)",
+        "baseBlob": "67eae9c3e542f57e180109b7fade0c0f3c69f8e8",
+        "originalBlob": "c03bcb142fd792886aa221513ed4ce293e87fef3",
+        "testedBlob": "8dc763dfa2bb6e2a0ac2ac8929713c0a12f96152",
+        "replay": "node docs/audit/repro-pr-9993-j1-sig-index.mjs",
+        "matrix": "B6 source passes short-prefix, minFuncLen, tail-crc-missing and tail-crc-mismatch (base fails all four); live passes all.",
+        "commits": [
+          "b3ea88114303d3ba0c17e3b328aee7bc7da38634"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -1997,7 +2549,21 @@
       "blob": "8dc763dfa2bb6e2a0ac2ac8929713c0a12f96152",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Executed hunks retained. The B8 HAS_TAIL_CRC-flag-only requirement is reconciled to the live rule: tailLen is the authority, and legacy packs may carry the flag with an empty window (in-code comment at the requiresTailCrc site).",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "bounded execution of the live production module, the batch base blob and the batch source blob (loaded via git show)",
+        "baseBlob": "67eae9c3e542f57e180109b7fade0c0f3c69f8e8",
+        "originalBlob": "380d46ae5df551992750cf5180e0efd0e07c3c70",
+        "testedBlob": "8dc763dfa2bb6e2a0ac2ac8929713c0a12f96152",
+        "replay": "node docs/audit/repro-pr-9993-j1-sig-index.mjs",
+        "matrix": "B8 source passes short-prefix, minFuncLen, tail-crc-missing and tail-crc-mismatch (base fails all four); live passes all.",
+        "commits": [
+          "b3ea88114303d3ba0c17e3b328aee7bc7da38634"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -2089,7 +2655,21 @@
       "blob": "fa19c415e7c6f850613b38b847f2083cb1f25e15",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B6 relocation-normalized prologue for patternHash64 (ARM64 and x86-64)",
+        "baseBlob": "35084ef3a35a75cac42cd1b9d622f2fd488eda9f",
+        "originalBlob": "9aa574e56479e0b931d910040e54ac8c09145f1e",
+        "testedBlob": "d5f3c09b3cdd5bc0d4b0a4db171e64b4326fc218",
+        "replay": "docs/audit/repro-pr-9993-j1-hexsig-query.mjs",
+        "matrix": "buildHexSigMatchQuery: live 3/3, original 3/3, base 1/3. Live implements it through the versioned normalizePrologueBytesForHash in hex-sig-extractor.js.",
+        "commits": [
+          "379afe3557d3b5bdf1103d85b34c1cf6f4f51b69"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -2097,7 +2677,21 @@
       "blob": "fa19c415e7c6f850613b38b847f2083cb1f25e15",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round92",
+      "note": "Guard PR9993-B8-133 at the import.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B8 normalized CRC16 tail (retained) and normalized masked prefix compare in the anchor fallback (present but crashed: HEXSIG_ENTRY_FLAGS not imported)",
+        "baseBlob": "35084ef3a35a75cac42cd1b9d622f2fd488eda9f",
+        "originalBlob": "c49a59d5bb27cc8dd3e1796e35e539e0ad973487",
+        "testedBlob": "d5f3c09b3cdd5bc0d4b0a4db171e64b4326fc218",
+        "replay": "docs/audit/repro-pr-9993-j1-hexsig-query.mjs ; tests/audit-9993-j1-scanners.test.mjs (PR9993-B8-133)",
+        "matrix": "At PR head countMaskedPrefixMatches threw ReferenceError for every anchor candidate; replay live 3/3 after fix, original 3/3, base 0/3. Registered test via createHexSigAutoScanner: PR head named 0, fixed names crc32/zlib (negative control 0). Nightly tests/ux-review-52-ios-arm64-signatures.test.mjs anchor subtest goes from 0/14 to passing.",
+        "commits": [
+          "379afe3557d3b5bdf1103d85b34c1cf6f4f51b69"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -2114,7 +2708,21 @@
       "blob": "7e94d63cf59564851629e0ed306a0a9c71a46b84",
       "priorStatus": "review",
       "unresolvedEdits": 8,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round92",
+      "note": "Guard PR9993-B8-135. Repaired beyond the literal original hunk to avoid a fail-open regression the original would introduce.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B8 gunzipWithLimit: reject <2-byte input, decode all gzip members, keep limits; plus member CRC32/ISIZE verification so the B8 flush does not accept cut streams",
+        "baseBlob": "f6691d8c8053dd7d3bab17c589513f1b3654d861",
+        "originalBlob": "50b3a1c7c4c3b68114f02cc888eb4d3660889225",
+        "testedBlob": "addc5cde6b7d3bd5487d619032b63db3565b8b59",
+        "replay": "docs/audit/repro-pr-9993-j1-hub-gunzip.mjs ; tests/audit-9993-j1-scanners.test.mjs (PR9993-B8-135)",
+        "matrix": "12 cases: live 12/12, base 4/12, original 8/12. PR head returned 100 of 25,100 bytes for a two-member stream and Uint8Array(0) for [0x41]. The original flush alone returned 2,741 of 30,000 bytes for a half-length member and accepted trailer-cut/CRC-corrupt streams; the repair verifies every member trailer. Registered test fails on PR head, passes after.",
+        "commits": [
+          "f88129630dedde07b772db01a04c954fd0456fdc"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -2122,7 +2730,21 @@
       "blob": "84d957ec78e441611e8b6210e88ebf30b5712e8f",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained; partly static evidence for the runLocalHexSigScan hunks.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B8 computeArm64TailCrc16 integer window validation and continuous tail normalization; GENERIC_NAME_RE; funcs de-dup and hsMatchedAddrs skips",
+        "baseBlob": "3beb5a6bdfc121cef873e17da41d91fdd5843214",
+        "originalBlob": "4fe73ff84f0ca3881b2ceeb94c681ad3d0b2e67b",
+        "testedBlob": "84d957ec78e441611e8b6210e88ebf30b5712e8f",
+        "replay": "docs/audit/repro-pr-9993-j1-wasm-runner.mjs",
+        "matrix": "live 6/6, original 6/6, base 2/6. De-dup (new Set(symbols.funcs)) and the two hsMatchedAddrs skips in runLocalHexSigScan are verified statically only (present verbatim).",
+        "commits": [
+          "996e4fb60ac72540f45f17aca33511ee74b5d197"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -3303,7 +3925,21 @@
       "blob": "fdb0c8c457207392655272d3b5d0eb9ad20fe8d2",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B5 ABI v2 JS parity: 32-insn return lookback, stack-arg bytes, variadic evidence, Swift context registers, retClass/completeness, 4096-insn truncation",
+        "baseBlob": "ec3d95b3751c4a624e78dc9ee3cd3f998a60df2c",
+        "originalBlob": "da205499b1384d725698a55cf82d64731d0fc077",
+        "testedBlob": "804441ac9185e7796ac5813b1f0a708892eae2c2",
+        "replay": "docs/audit/repro-pr-9993-j1-abi-scanner.mjs",
+        "matrix": "JS engine: live 8/8, original 8/8, base 0/8.",
+        "commits": [
+          "fc37917081a92faab5ad69444589e83660fad949"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -3311,7 +3947,21 @@
       "blob": "fdb0c8c457207392655272d3b5d0eb9ad20fe8d2",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round92",
+      "note": "Guard PR9993-B7-189 in inferArm64Abi.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B7 lookback 32 and JS truncation (retained) plus inferArm64Abi truncation predicate including the 4096-instruction cap (missing, repaired)",
+        "baseBlob": "ec3d95b3751c4a624e78dc9ee3cd3f998a60df2c",
+        "originalBlob": "4fbdad017d2888cc419b0add0975a419bebcd985",
+        "testedBlob": "804441ac9185e7796ac5813b1f0a708892eae2c2",
+        "replay": "docs/audit/repro-pr-9993-j1-abi-scanner.mjs ; tests/audit-9993-j1-scanners.test.mjs (PR9993-B7-189)",
+        "matrix": "v1 WASM path with the real committed hex_infer_arm64_abi: 5000-insn body reported truncated:false at PR head, truncated:true after fix; 4096-insn control false. Replay live 3/3, original 3/3, base 0/3. Registered test fails on PR head (expected true, actual false) and passes after.",
+        "commits": [
+          "fc37917081a92faab5ad69444589e83660fad949"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -3319,7 +3969,21 @@
       "blob": "fdb0c8c457207392655272d3b5d0eb9ad20fe8d2",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B8 MAX_RET_LOOKBACK 32 and JS effective truncation",
+        "baseBlob": "ec3d95b3751c4a624e78dc9ee3cd3f998a60df2c",
+        "originalBlob": "106878d1a810ff319c1fbea9d2b28d759ff32919",
+        "testedBlob": "804441ac9185e7796ac5813b1f0a708892eae2c2",
+        "replay": "docs/audit/repro-pr-9993-j1-abi-scanner.mjs",
+        "matrix": "live 2/2, original 2/2, base 0/2.",
+        "commits": [
+          "fc37917081a92faab5ad69444589e83660fad949"
+        ]
+      }
     },
     {
       "batch": 9,
@@ -3327,7 +3991,21 @@
       "blob": "fdb0c8c457207392655272d3b5d0eb9ad20fe8d2",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained. Note: registered tests/wasm-abi-scanner.test.mjs case 1 fails at PR head because the committed main-projection WASM reports 32 instead of 48 frame bytes (stale generated engine, not source).",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B9 pre-index push frame accounting, post-index load displacement 0, callee-save spills excluded from Swift context detection",
+        "baseBlob": "a46821218ebb78347844a8e2b336daf6444df596",
+        "originalBlob": "37d30594103e2ccd373758fabea29fc4e96aae2b",
+        "testedBlob": "804441ac9185e7796ac5813b1f0a708892eae2c2",
+        "replay": "docs/audit/repro-pr-9993-j1-abi-scanner.mjs",
+        "matrix": "JS engine: live 5/5, original 5/5, base 1/5 (positive control only).",
+        "commits": [
+          "fc37917081a92faab5ad69444589e83660fad949"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -3344,7 +4022,21 @@
       "blob": "68ff1689b8fbeb2ecb99dfd6ecf4417206084795",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "B4 hunks retained; live is a strict superset (also rejects empty-string and unsafe-number textVa). Committed WASM agrees with JS on patterns A-H.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "bounded execution of the live production module, the batch base blob and the batch source blob (loaded via git show)",
+        "baseBlob": "e0b6a97714beb31b0b9ee003fea7764074f4a9b0",
+        "originalBlob": "13e0d0b9fe234236c76547531043f5399c21b76d",
+        "testedBlob": "68ff1689b8fbeb2ecb99dfd6ecf4417206084795",
+        "replay": "node docs/audit/repro-pr-9993-j1-jumptable.mjs",
+        "matrix": "llvm-mc-assembled ARM64 jump-table patterns A-H plus textVa/chunking cases: live 11/11, B4 base 3/11, B4 source 5/11.",
+        "commits": [
+          "ebc7f4d0f6e4bad32fe64d71d50609c5524df082"
+        ]
+      }
     },
     {
       "batch": 5,
@@ -3352,7 +4044,21 @@
       "blob": "68ff1689b8fbeb2ecb99dfd6ecf4417206084795",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "B5 hunks retained as executed.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "bounded execution of the live production module, the batch base blob and the batch source blob (loaded via git show)",
+        "baseBlob": "e0b6a97714beb31b0b9ee003fea7764074f4a9b0",
+        "originalBlob": "c151ac0e709c5c9b83ca1961d22dd2f9b1cd4c02",
+        "testedBlob": "68ff1689b8fbeb2ecb99dfd6ecf4417206084795",
+        "replay": "node docs/audit/repro-pr-9993-j1-jumptable.mjs",
+        "matrix": "B5 source 11/11, matching live (live = B5 source plus PIC-base reuse and the cmp-register constraint).",
+        "commits": [
+          "ebc7f4d0f6e4bad32fe64d71d50609c5524df082"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -3360,7 +4066,21 @@
       "blob": "68ff1689b8fbeb2ecb99dfd6ecf4417206084795",
       "priorStatus": "review",
       "unresolvedEdits": 17,
-      "status": "unresolved"
+      "status": "contract_reconciled_round92",
+      "note": "B7 intent (tolerant textVa) reconciled to the live fail-closed textVa contract; chunkSize \"\" harmless (results chunk-invariant, executed); table-base resolution reimplemented correctly in live.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "bounded execution of the live production module, the batch base blob and the batch source blob (loaded via git show)",
+        "baseBlob": "e0b6a97714beb31b0b9ee003fea7764074f4a9b0",
+        "originalBlob": "4f39756416692de5ea104b948a08d85950acec68",
+        "testedBlob": "68ff1689b8fbeb2ecb99dfd6ecf4417206084795",
+        "replay": "node docs/audit/repro-pr-9993-j1-jumptable.mjs",
+        "matrix": "B7 source 5/11: it loses tableVa for the LLVM word table and its normalizeTextVa falls back to 0n for invalid strings; live fails closed.",
+        "commits": [
+          "ebc7f4d0f6e4bad32fe64d71d50609c5524df082"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -3368,7 +4088,21 @@
       "blob": "68ff1689b8fbeb2ecb99dfd6ecf4417206084795",
       "priorStatus": "review",
       "unresolvedEdits": 16,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "B8 hunks retained; live fixes the remaining throw.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "bounded execution of the live production module, the batch base blob and the batch source blob (loaded via git show)",
+        "baseBlob": "e0b6a97714beb31b0b9ee003fea7764074f4a9b0",
+        "originalBlob": "3343e311daede29b395f7cdf7139b07fd10b2363",
+        "testedBlob": "68ff1689b8fbeb2ecb99dfd6ecf4417206084795",
+        "replay": "node docs/audit/repro-pr-9993-j1-jumptable.mjs",
+        "matrix": "B8 source 10/11 (it throws on non-canonical textVa where live rejects cleanly); live 11/11.",
+        "commits": [
+          "ebc7f4d0f6e4bad32fe64d71d50609c5524df082"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -3376,7 +4110,21 @@
       "blob": "891f53e6a482be42429475ff88a9ce12dff67ead",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B8 arm64e chained pointer decode in JS ObjC pointer-list fallback (auth rebase, bind skip, 43-bit rebase)",
+        "baseBlob": "7f803dc9703d1e213b8b8772c0b00bb25461208f",
+        "originalBlob": "1b77aafda60afc8c812366dae508356d8367526f",
+        "testedBlob": "891f53e6a482be42429475ff88a9ce12dff67ead",
+        "replay": "docs/audit/repro-pr-9993-j1-objc-ptr.mjs",
+        "matrix": "JS engine: live 10/10, original 10/10, base 4/10; committed WASM engine through the live module 10/10 (parity).",
+        "commits": [
+          "6545dbef73bd70de1fb49791e09f7e3973671b6e"
+        ]
+      }
     },
     {
       "batch": 5,
@@ -3584,7 +4332,21 @@
       "blob": "b8e1a91b81b5a6da133054b257a033d514e4c31e",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B8 SuperBlob duplicate slot type rejected; unknown blob magic makes the signature unsupported",
+        "baseBlob": "d570690824a2689ce03f79a57d98dbfe09ab5637",
+        "originalBlob": "9f8d458d3b653269c3c4cc719753cd9407b73045",
+        "testedBlob": "b8e1a91b81b5a6da133054b257a033d514e4c31e",
+        "replay": "docs/audit/repro-pr-9993-j1-apple-signature.mjs",
+        "matrix": "parseAppleCodeSignature on independently built SuperBlobs: live 6/6, original 6/6, base 3/6 (duplicate types and unknown magic reported structurally-valid).",
+        "commits": [
+          "bda56b66502828d3db811c088aef7589c68a47b6"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -3746,10 +4508,24 @@
       "blob": "ccdf5805da16e6bca593bc73273d04ed4460751c",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved",
+      "status": "contract_reconciled_round94",
       "round7Evidence": {
         "status": "still unresolved",
         "method": "Original returns null for out-of-range shifted rebase addresses; current throws RangeError. Null-target and lookup guard retained, but caller contract must be checked before disposition."
+      },
+      "note": "Lookup guard and null-target hunks retained. Out-of-range re-slide: original returned rebase:null, current main deliberately throws RangeError (present since 07412c69f, kept in #9987); js/ui/dyld-runtime-worker.js catches and replies {ok:false} (static). No wrapped/negative address can be published. Producers never emit null runtimeTargetAddress (dyld-shared-cache-core.js/slide-v5.js), so the original null-runtimeTarget branch is unreachable.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b8 -- js/binary/dyld-runtime.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "78ea99fb012ae18d0d658d99b8a218e8545028d6",
+        "originalBlob": "a319763930d7279e98734980b96b7b6d07fbb09a",
+        "testedBlob": "ccdf5805da16e6bca593bc73273d04ed4460751c",
+        "replay": "docs/audit/repro-pr-9993-J3-221.mjs",
+        "matrix": "mapDyldRuntimeAddress base 7fd4d3082 vs head: lookup overflow (base mapped, head unmapped); null target storage re-slide (base t=16, head 0); null target matched as target role at 0 (base target, head none); negative re-slid target (base publishes -176, head RangeError); control identical.",
+        "commits": [
+          "86b1b04a1ba3c2b0d6fb9179972277cfc7038135"
+        ]
       }
     },
     {
@@ -3758,7 +4534,21 @@
       "blob": "bfe7b9bb552e0736ceaa3f8fa3ddbf321914ecc8",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "contract_reconciled_round94",
+      "note": "shstrtab EOF hunk retained (BigInt add has no overflow; different reason id). NOBITS unwind hunk: original fell back to PT_GNU_EH_FRAME; main deliberately reports eh-frame-header:nobits and does not fall back (separate-debuginfo files keep stale program-header offsets); NOBITS bytes are never read either way (elf-unwind.js also refuses NOBITS). relrRelocations/relocationLimits/dynamicSymbolLimits forwarding present (static; RELR attach path executed in the 223/224 replay).",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b8 -- js/binary/elf-core-original.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "2b42ffe28283d60425ea37a411060da83760d11b",
+        "originalBlob": "c772e6203d24991b3a6cd94e996d88018a4f328c",
+        "testedBlob": "bfe7b9bb552e0736ceaa3f8fa3ddbf321914ecc8",
+        "replay": "docs/audit/repro-pr-9993-J3-222.mjs",
+        "matrix": "parseELF base 7fd4d3082 vs head on crafted ELF64: .shstrtab past EOF (base no reason, head section-names:shstrtab-out-of-bounds); NOBITS .eh_frame_hdr with and without PT_GNU_EH_FRAME (head eh-frame-header:nobits, header never parsed); controls identical.",
+        "commits": [
+          "4458e0d2e19bec235fb7a33de993c4ce4f8fc995"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -3766,7 +4556,20 @@
       "blob": "ae3d734eed4ed715d8d909f3f83611246c369742",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 6 original diff c0c2d426c..2544ec087 -- js/binary/elf-dynamic-original.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "c4db21d64118f4b05ec46e6ff9f260125c299d0c",
+        "originalBlob": "cc9ef98b2be3f58ec298df7facbe63455a1adb4e",
+        "testedBlob": "ae3d734eed4ed715d8d909f3f83611246c369742",
+        "replay": "docs/audit/repro-pr-9993-J3-223-224.mjs",
+        "matrix": "parseProgramDynamic base blob c4db21d64 vs head: relocation with symIndex but no DT_SYMTAB (base attaches 2 relocs, head 0 + partial), symIndex 7 >= count 3 (base attaches, head drops + partial); in-range control identical.",
+        "commits": [
+          "9be176a9616b24d44252529d47cab477b7d002bc"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -3774,7 +4577,21 @@
       "blob": "ae3d734eed4ed715d8d909f3f83611246c369742",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "note": "GNU-hash onMalformed on cancellation/global-budget paths verified statically only.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b8 -- js/binary/elf-dynamic-original.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "c4db21d64118f4b05ec46e6ff9f260125c299d0c",
+        "originalBlob": "b9ab1e2857ba28a03d48f01bcb97c9b74d177d8c",
+        "testedBlob": "ae3d734eed4ed715d8d909f3f83611246c369742",
+        "replay": "docs/audit/repro-pr-9993-J3-223-224.mjs",
+        "matrix": "metadataLimits.records=1 (base 2 relocs, head 0 + budget partial); relocations:false+relrRelocations:true (base none, head RELR only); RELR entry 4 bytes before segment end (base attaches, head crosses-end partial); DT_GNU_HASH header not file-backed with symtab/strtab layout (base layout-heuristic count, head refuses heuristic); 6 controls identical.",
+        "commits": [
+          "9be176a9616b24d44252529d47cab477b7d002bc"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -3782,7 +4599,20 @@
       "blob": "8f2b5b7f78b60823ee43b8a6745e8374ffa4d83f",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b8 -- js/binary/elf-extended.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "0a9c6b3d969fa75b30e0322bafce13090cf2ec5a",
+        "originalBlob": "f9c7e94ac6c02b01cb589f4ee556d37addad6617",
+        "testedBlob": "8f2b5b7f78b60823ee43b8a6745e8374ffa4d83f",
+        "replay": "docs/audit/repro-pr-9993-J3-225.mjs",
+        "matrix": "Base 7fd4d3082 vs head: RELR lone top address entry 64/32-bit (base partial, head complete), top+bitmap (both partial); APS2 ELF32 addend 0x80000000 and ELF64 i64max+1 sum (base accepted, head partial/rejected); Verneed vn_aux=8 with vn_cnt=1 (base silent, head partial); 4 controls identical.",
+        "commits": [
+          "b1e6a02d7287de2fa7a47bb1802c911091d729cd"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -3808,7 +4638,20 @@
       "blob": "8b179227a2c50ea19b078060c270029bed14f005",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a4 -- js/binary/elf-unwind.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "5b71b236e613dc1979d074e4355c371c308b44bd",
+        "originalBlob": "30356ba03a47e77fbeecaff7c2fb48c22c562747",
+        "testedBlob": "8b179227a2c50ea19b078060c270029bed14f005",
+        "replay": "docs/audit/repro-pr-9993-J3-228.mjs",
+        "matrix": "parseEhFrameHeader base fd1781379 vs head: FDE inside non-exec .rodata of exec segment (base seed 0x1090, head none); header offset null (base TypeError, head ignored); offset -1 (base BinaryReadError, head ignored); 2 controls identical.",
+        "commits": [
+          "9be176a9616b24d44252529d47cab477b7d002bc"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -3816,7 +4659,21 @@
       "blob": "8b179227a2c50ea19b078060c270029bed14f005",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "note": "Header/section-scan/datarel hunks retained by bounded execution, diverging from base. The range-raw/asUintN hunk could only be checked statically (no reachable divergent input was constructed).",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff -- js/binary/elf-unwind.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "c40f8dd749d0b3bb7d9d9c442dee363178619f70",
+        "originalBlob": "15c6d8e38e9fa773c75375a150ab745aa8f093d4",
+        "testedBlob": "8b179227a2c50ea19b078060c270029bed14f005",
+        "replay": "docs/audit/repro-pr-9993-J3-229.mjs",
+        "matrix": "elf-unwind base vs head on crafted ELF: NOBITS .eh_frame_hdr header (base parses zero-fill, head rejects), section-scan FDE domain outside .eh_frame (base admits, head rejects), DW_EH_PE_datarel base from PT_GNU_EH_FRAME header (base wrong base, head header VA); control identical.",
+        "commits": [
+          "f9a320f7f63c2e53de3845f757bdab7f8b0da138"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -3893,7 +4750,21 @@
       "blob": "4e727417439895914edc7c1d9d8d43289a350d2e",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "note": "Thread-state and unsupported-CPU hunks retained by bounded execution. The duplicate code-signature, raw-symbol budget, chained-sites-without-imports and FAT tableEnd hunks were confirmed statically only (present in the live code; no divergent input executed).",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff -- js/binary/macho-core.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "edef5ce79f804575e9c386ce3ebc13fd51d02f81",
+        "originalBlob": "0bf3257ef305806b3db61bb1ec3b840efd8b3ae3",
+        "testedBlob": "4e727417439895914edc7c1d9d8d43289a350d2e",
+        "replay": "docs/audit/repro-pr-9993-J3-233.mjs",
+        "matrix": "Mach-O base vs head: i386 LC_UNIXTHREAD EIP (base entry null, head 0x1100); unsupported CPU 0x0100000e LC_FUNCTION_STARTS (base seeds 2 starts, head partial unsupported-cpu-architecture, 0 seeds); control identical.",
+        "commits": [
+          "1b8d3fb59a148b7c026c48b322e41cfa1947eacf"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -3901,9 +4772,9 @@
       "blob": "24b344b02fb54ab24f78e6a9b0b0f21ac13e7414",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round94",
       "round2Index": 129,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Both reviewed edits (line 698 chained ordinal, line 1830 export isInstructionAllowed) and the remaining classic-bind width hunks retained. Skip-overflow case is now caught by the generic ULEB128 64-bit guard before the per-op guard (same fail-closed result).",
       "round2Evidence": {
         "sourceSha": "24b344b02fb54ab24f78e6a9b0b0f21ac13e7414",
         "edits": [
@@ -3925,7 +4796,20 @@
       },
       "round3Id": "r129",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 6 original diff c0c2d426c..2544ec087 -- js/binary/macho-dyld.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "25ac37208c59ab275c86e7a4498f28f2d8457c38",
+        "originalBlob": "1b6ab685fafd0f01c4f6f479f4c20c202b1f2715",
+        "testedBlob": "24b344b02fb54ab24f78e6a9b0b0f21ac13e7414",
+        "replay": "docs/audit/repro-pr-9993-J3-234.mjs",
+        "matrix": "Base c0c2d426c vs head, production ByteView/BinaryImage: 11 crafted malformed inputs all diverge (chained import ordinal -5/-4 fmt1 and -5 fmt3 -> invalid-dylib-ordinal; BIND special imm -4; addend +2^64 and -2^63-1; SET_SEGMENT/ADD_ADDR/DO_BIND_ADD_ADDR/ULEB_TIMES_SKIPPING operands 2^64+5; export with isInstructionAllowed=false -> no seed), 6 controls (ordinal -3/-1, special -2, addend i64 max, plain bind, allowed export) identical.",
+        "commits": [
+          "83eab5d057ee6c982d5a11d9a3c4cdff06be8ccc"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -3933,7 +4817,21 @@
       "blob": "24b344b02fb54ab24f78e6a9b0b0f21ac13e7414",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "note": "Retained by bounded execution. The maxValidPointer>0 hunk is static (the observed path did not diverge). The special-ordinal hunk is kept under the B6 reason name invalid-dylib-ordinal (newer deliberate naming on main).",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff -- js/binary/macho-dyld.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "25ac37208c59ab275c86e7a4498f28f2d8457c38",
+        "originalBlob": "2440902c0d8a1f82d3f1ab90fa1d4f9707b3ee83",
+        "testedBlob": "24b344b02fb54ab24f78e6a9b0b0f21ac13e7414",
+        "replay": "docs/audit/repro-pr-9993-J3-235.mjs",
+        "matrix": "chained fixups base vs head: imports null (base TypeError, head fail-closed); dc.size 20 (reason differs); chained-fixups version 1 (base 1 site, head 0 + not-supported); offset-format rebase overflow (head precise reason); control identical.",
+        "commits": [
+          "c2b277e45eecf162952d85493ecdc778be65ed4d"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -3985,7 +4883,21 @@
       "blob": "fc684a088bbd59c0148c0d275d4e248bb1b8ae76",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "note": "Function-level execution; both production callers (source-loaders.js, macho-core.js) pass tableEnd (static). An end-to-end FAT whose slice overlaps the table while carrying a valid thin header is not constructible without conflicting bytes.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b8 -- js/binary/macho-fat.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "3705827d5683518fe6162c0a1113da0d74ed0dbd",
+        "originalBlob": "6c1e1be2c3b3648a848d2899fd0257dc0d36c4a5",
+        "testedBlob": "fc684a088bbd59c0148c0d275d4e248bb1b8ae76",
+        "replay": "docs/audit/repro-pr-9993-J3-238.mjs",
+        "matrix": "validateFatSlice/validateFatContainer base 7fd4d3082 vs head: slice at 40 with tableEnd 48, slice at 8 with default, container slice inside 8+2*20 and fat64 8+2*32 -> base accepted, head rejected (4); 2 controls accepted on both.",
+        "commits": [
+          "4508fec75b8e9f405014c5708daa05831876cc55"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -4072,7 +4984,21 @@
       "blob": "1766c69e8d1521e67a2ec230487a7f05a1456509",
       "priorStatus": "review",
       "unresolvedEdits": 5,
-      "status": "unresolved"
+      "status": "contract_reconciled_round94",
+      "note": "ARM64X hunk retained. Hybrid-flag-after-validation hunk conflicts with newer main contract tests/audit-track-7.test.mjs T7-P1-3 and issue-8184 Criterion 6 (hybrid preserved on invalid metadata); the guarded defect cannot occur because invalid metadata yields no ISA ranges and archAt returns null.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b8 -- js/binary/pe-chpe.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "b4baac711742cc86c0102a6e635c220489edb266",
+        "originalBlob": "d1e4d8cdb448b295b8c5fff94e8cb2bf5a0bb30a",
+        "testedBlob": "1766c69e8d1521e67a2ec230487a7f05a1456509",
+        "replay": "docs/audit/repro-pr-9993-J3-242.mjs",
+        "matrix": "parseCHPELoadConfig base 7fd4d3082 vs head on PE built by the #8184 fixture builder: ARM64X (0xA64E) valid code map -> base arch arm64ec, head arm64x; invalid metadata pointer / unbacked code map -> both hybrid=true, code map empty, chpeCodeMapInvalid, archAt null, arch unchanged; ARM64EC control identical.",
+        "commits": [
+          "9e1cb40b4aa32837becab9295cb0fc371edbc680"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -4684,7 +5610,24 @@
       "blob": "fad375c8749892f53747f462b0996f96de12ea88",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round93",
+      "note": "All 3 B4 hunks present in current buildCfg: indirect tail call -> UNKNOWN+isExit; conditional branch with null target -> UNKNOWN+FALL (now via the shared `indirect` path); call with target and no physical fallthrough -> isExit.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/cfg.js buildCfg terminator classification (B4 hunks 1-3)",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "baseBlob": "1cd9a0cdd11d131723004dbc34afd38cf27164d1",
+        "originalBlob": "bb1ab4adb008a4a93aaa4a857546f746756e9f4d",
+        "testedBlob": "fad375c8749892f53747f462b0996f96de12ea88",
+        "replay": "docs/audit/repro-pr-9993-j2-cfg.mjs",
+        "replayBlob": "0dbc6ababd3bdb53a5ecd944b9f8c227ef37c742",
+        "matrix": "group buildcfg 7 checks: base 1cd9a0cd 6 fail; B4 source bb1ab4ad 3 fail (sparse x2, merge = other batches' hunks), PR head 0 fail. B4-specific checks (indirect tail call, unresolved conditional target, call at listing end exits) fail on base and pass on source and head.",
+        "commits": [
+          "0cf317089ed61632e2cb2edb7aca51a85e190caa"
+        ]
+      }
     },
     {
       "batch": 5,
@@ -4692,7 +5635,24 @@
       "blob": "fad375c8749892f53747f462b0996f96de12ea88",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round93",
+      "note": "B5 sparse terminator lookup (rawBlock.rows, binary search over instructions) is the current code; indirect tail call and conditional indirect UNKNOWN+FALL retained. Note: the B8 helper nonDataInsns/lastNonDataInsnInRange is defined but unused in current buildCfg (dead code, no behaviour impact).",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/cfg.js buildCfg terminator lookup + indirect classification (B5 hunks 1-4)",
+        "baseHead": "572e8e61e760f4c0f6ffda5417121c47cdc08d77",
+        "sourceHead": "5d087eddcdec6e9c3d79d430af473135cb0e51c6",
+        "baseBlob": "1cd9a0cdd11d131723004dbc34afd38cf27164d1",
+        "originalBlob": "1eae4453164551a10dfeff653d01c563e393f802",
+        "testedBlob": "fad375c8749892f53747f462b0996f96de12ea88",
+        "replay": "docs/audit/repro-pr-9993-j2-cfg.mjs",
+        "replayBlob": "0dbc6ababd3bdb53a5ecd944b9f8c227ef37c742",
+        "matrix": "group buildcfg: base fails sparse-rows/sparse-no-rows (O(endRow-startRow) scan, ~100-500 ms at 1e8 rows) and indirect/cond checks; B5 source 1eae4453 passes all B5 checks; head 0 fail.",
+        "commits": [
+          "0cf317089ed61632e2cb2edb7aca51a85e190caa"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -4700,7 +5660,24 @@
       "blob": "fad375c8749892f53747f462b0996f96de12ea88",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round93",
+      "note": "B8 hunks retained: O(log N)/sparse terminator lookup (via B5 implementation), conditional unresolved -> UNKNOWN+FALL, tail call with null target -> UNKNOWN+exit, `merge = ipdom != null ? pd : firstMerge(...)`. The B8 lastNonDataInsnInRange helper survives only as dead code.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/cfg.js buildCfg + classifyShapes merge (B8 hunks 1-3)",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "1cd9a0cdd11d131723004dbc34afd38cf27164d1",
+        "originalBlob": "945d2aac1b8d8b7356c78b4161d2782f78840029",
+        "testedBlob": "fad375c8749892f53747f462b0996f96de12ea88",
+        "replay": "docs/audit/repro-pr-9993-j2-cfg.mjs",
+        "replayBlob": "0dbc6ababd3bdb53a5ecd944b9f8c227ef37c742",
+        "matrix": "group buildcfg: merge check 'no post-dominator merge -> no heuristic if shape' fails on base, B4 and B5 sources, passes on B8 source 945d2aac and head; control graph keeps its proven if shape on all versions.",
+        "commits": [
+          "0cf317089ed61632e2cb2edb7aca51a85e190caa"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -4708,9 +5685,9 @@
       "blob": "c1b8e3820000c6e4d6274e3aeb3d1839e70891b1",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round93",
       "round2Index": 13,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Repaired in 48506b0fd: JS and C++ now charge every predecessor visit; dense loops over the budget are budget-limited, never complete. Disclosed consequence: the existing nesting-family bound in issue-8887 test was recalibrated from walkSteps <= maxLoopMemberships+n to (1+maxInDegree)*(maxLoopMemberships+n) (maxInDegree=2; n=2600 gives 3146976 <= 3153528) because per-visit charging legitimately counts predecessor visits; other assertions unchanged. Generated WASM (wasm/hex_engine.wasm, js/core/hex-engine-wasm.js) NOT committed: the committed inline engine keeps the old accounting until the generated-train owner regenerates it, so the default-engine path differs from the JS fallback in walkSteps (and in complete for over-budget dense loops) until then. Correction to an earlier interim note: the n=2600 nesting-family 'parity' measured before was the JS fallback (WASM falls back on that graph), not WASM.",
       "round2Evidence": {
         "sourceSha": "c1b8e3820000c6e4d6274e3aeb3d1839e70891b1",
         "edits": [
@@ -4725,7 +5702,27 @@
       },
       "round3Id": "r13",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/controlflow.js analyzeGraph natural-loop walk budget + cpp/src/cfg/loop_engine.cpp hex_loop_analyze_arena (identical accounting)",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "baseBlob": "0cc004f05332562cae1e60a7d4b7f4f4b92da286",
+        "originalBlob": "3dfe963e78dcc498b6d691603426809dd360af4e",
+        "testedBlob": "053d311c3ab39505909817f267273fcc4aa9346c",
+        "replay": "docs/audit/repro-pr-9993-j2-268.mjs",
+        "replayBlob": "4b22d794f4ba1dd9145ce25f81f86a35ca3ab08b",
+        "matrix": "Base measurement (pre-fix, maxEdges raised): complete m=200/400/700 loop walkSteps 79402/318802/977902 vs >=7.9e6/6.4e7/3.4e8 predecessor visits, 181/701/2845 ms, reported complete. Fix: one walk step per predecessor visit before membership tests, JS and C++ identical; exhaustion = budget+1, stop loop-walk-budget, no loops published. JS regression tests/performance/issue-8887-natural-loop-membership-budget.test.mjs: fixed 10/10; with pre-fix js/controlflow.js 8/10 (2 new PR9993-B4-268 tests fail). Native cpp/tests/test_loops_native.cpp (clang-18): fixed PASS; with pre-fix loop_engine.cpp FAIL (res.walk_steps == ref.walk_steps). ASan+UBSan (g++ --sanitize) PASS; clang-18 sanitizer build blocked by missing libclang_rt.asan on host. JS/WASM parity replay with ephemeral WASM built from the fixed tree (source=injected-bytes, WASM loop engine use verified per case by telemetry): 407/407 identical (complete/stopReason/walkSteps/retainedMemberships/backEdges/loops) incl. small=5, m=40 complete 62401, m=40 budget 6400 -> 6401 loop-walk-budget, m=100 complete 990001, m=100 budget 500000 -> 500001, nesting n=300 memberships 20000, 400 seeded random graphs (309 complete, 97 loop-walk-budget). Same replay vs committed inline WASM (old accounting): 218/407 mismatch (expected until regeneration). 4 large graphs (m=200, m=300, nesting n=300, n=2600) fall back to JS on both the committed and fixed WASM (cfg_analyze / hex_loop_analyze non-zero, cfg:wasm_error); pre-existing, recorded as fallback, not parity evidence; they stay budget-limited (m=200/300 -> 4194305 loop-walk-budget).",
+        "testedBlobCpp": "30fed1bceca237da4d570fb8e514158fe2c918ec",
+        "preFixBlob": "c1b8e3820000c6e4d6274e3aeb3d1839e70891b1",
+        "preFixBlobCpp": "18066ad809e896478852504acef71bc540818ae3",
+        "commits": [
+          "7601a133fad8f2b71c9c5b38de7cb72005f4f8c3",
+          "ba25de20b883a6810d9d0bbe9c556fc4e876b1be"
+        ]
+      }
     },
     {
       "batch": 9,
@@ -4733,9 +5730,9 @@
       "blob": "3e42bb4434dbff459b864011ec9c766592c59bd2",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round92",
       "round2Index": 14,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Only deviation from the original is the deliberate v2 widening. The committed WASM is the main projection (60e348203) and still answers HEX_ERR_UNSUPPORTED for v2, so v2 is verified only at the JS validator; native v2 mount needs a rebuilt engine.",
       "round2Evidence": {
         "sourceSha": "3e42bb4434dbff459b864011ec9c766592c59bd2",
         "edits": [
@@ -4750,7 +5747,20 @@
       },
       "round3Id": "r14",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B9 JS HSIG header validator (magic/version/arch/size/section bounds/FNV-1a/224 KiB) before hex_hexsig_mount and scratch staging",
+        "baseBlob": "07162bf233f466d398cc5c904833451ddb781cca",
+        "originalBlob": "a3e84d45a1de59c27c9438af4a3795fac5a23fd3",
+        "testedBlob": "3e42bb4434dbff459b864011ec9c766592c59bd2",
+        "replay": "docs/audit/repro-pr-9993-j1-bridge-hexsig.mjs",
+        "matrix": "Real committed wasm/hex_engine.wasm, both module copies on one engine: live 17/17, base 3/17, original 16/17. Seven malformed packs: base overwrote the mounted pack (previous signature no longer matched) for all seven; live rejects with hexsig:invalid_pack and keeps it matchable. Version 2 accepted by live per reviewed commit 3217d6307/b3889bc73 (original accepted only v1).",
+        "commits": [
+          "6d5c2c2cba9ac1645791ca05dff0afd14fa941b3"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -5703,7 +6713,21 @@
       "blob": "5c22f82d5d44e9b847dd90843b01ffe8c4e72aa2",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "note": "Guards retained. Reason name: B7 used nul_candidate/nul_taken; main keeps the B5 embedded_nul name (reason-name contract only, same fail-closed behaviour). The taken-list hunk is static.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 5 original diff -- js/decompiler/ida-webs-wasm-bridge.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "75853dba378dff07209805b5e0ea316d73801db8",
+        "originalBlob": "ab7c933bb38b027f0073aa4dff20726cf712f276",
+        "testedBlob": "5c22f82d5d44e9b847dd90843b01ffe8c4e72aa2",
+        "replay": "docs/audit/repro-pr-9993-J3-304-305.mjs",
+        "matrix": "webs WASM bridge, committed engine with _engine:wasm: NUL-containing candidate (base sends it to WASM, 1 call; head falls back with ida_webs_full:embedded_nul, 0 WASM calls); non-iterable candidates x5 (base TypeError, head ida_webs_full:invalid_candidates); plain-candidates control identical.",
+        "commits": [
+          "1ac275f88fbd58edde6663f6b9b44e472bef0055"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -5711,7 +6735,21 @@
       "blob": "5c22f82d5d44e9b847dd90843b01ffe8c4e72aa2",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "note": "Guards retained. Reason name: B7 used nul_candidate/nul_taken; main keeps the B5 embedded_nul name (reason-name contract only, same fail-closed behaviour). The taken-list hunk is static.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 7 original diff -- js/decompiler/ida-webs-wasm-bridge.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "75853dba378dff07209805b5e0ea316d73801db8",
+        "originalBlob": "8a2fcdd583a82cd04e8ba5a5f7bd6f48762d80a1",
+        "testedBlob": "5c22f82d5d44e9b847dd90843b01ffe8c4e72aa2",
+        "replay": "docs/audit/repro-pr-9993-J3-304-305.mjs",
+        "matrix": "webs WASM bridge, committed engine with _engine:wasm: NUL-containing candidate (base sends it to WASM, 1 call; head falls back with ida_webs_full:embedded_nul, 0 WASM calls); non-iterable candidates x5 (base TypeError, head ida_webs_full:invalid_candidates); plain-candidates control identical.",
+        "commits": [
+          "1ac275f88fbd58edde6663f6b9b44e472bef0055"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -5855,7 +6893,21 @@
       "blob": "a45970470c8613a32af3744951786fded960815b",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "note": "Controller hunks now live once in js/decompiler/passes/stack-join-arm-proof.js controllerForMerge (start at idom, seen={merge}, dominator scan filters merge) plus uniqueReachableMergePredecessorIndex rejecting controller===merge.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a4 -- js/decompiler/passes/stack-phi-recovery.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "799eccb815bf164cdad1b93f41fd0b8b7ad8eb35",
+        "originalBlob": "187fb54ae74629e2dc5ccd8e9c98d85d6e5081a8",
+        "testedBlob": "a45970470c8613a32af3744951786fded960815b",
+        "replay": "docs/audit/repro-pr-9993-J3-311-314.mjs; tests/decompiler/pr9993-stack-join-controller-rowless.test.mjs (registered wo1.json)",
+        "matrix": "Base fd1781379 phi/return modules (with base stack-join-arm-proof) materialised and run: merge block 3 with own cbr -> base controller t3 (the merge itself), head shared controllerForMerge -> t0 (idom walk and no-idom dominator scan).",
+        "commits": [
+          "3f035833aac09a478c428e5dfc98d52f56561be6"
+        ]
+      }
     },
     {
       "batch": 5,
@@ -5863,9 +6915,9 @@
       "blob": "a45970470c8613a32af3744951786fded960815b",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round94",
       "round2Index": 138,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Row-less instructions retained by shared instructionsBefore. Out-of-scope observation: stack-phi resolve accepts a row-less matching store without the fail-closed guard stack-return uses (matches original B5 intent; reported in bugsOutOfScope).",
       "round2Evidence": {
         "sourceSha": "a45970470c8613a32af3744951786fded960815b",
         "edits": [
@@ -5887,7 +6939,20 @@
       },
       "round3Id": "r138",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 5 original diff 572e8e61e..5d087eddc -- js/decompiler/passes/stack-phi-recovery.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "799eccb815bf164cdad1b93f41fd0b8b7ad8eb35",
+        "originalBlob": "1008bbcf9115e2211cee36ef14c4ef8d6f938a19",
+        "testedBlob": "a45970470c8613a32af3744951786fded960815b",
+        "replay": "docs/audit/repro-pr-9993-J3-311-314.mjs; tests/decompiler/pr9993-stack-join-controller-rowless.test.mjs",
+        "matrix": "instructionsBefore with a row-less store: base phi -> [old], head -> [old, synth] (scan and passIndex paths both tested).",
+        "commits": [
+          "3f035833aac09a478c428e5dfc98d52f56561be6"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -5895,7 +6960,21 @@
       "blob": "beaf9edfd81ed47ac22aa24ef9a0f3e98f55902e",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round94",
+      "note": "Same shared controllerForMerge as row 311.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a4 -- js/decompiler/passes/stack-return-recovery.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "10f4cf0123d7cb0a111c239f252d9193057bba70",
+        "originalBlob": "afa60c220436de4cfc94a1243f53ec6f3807c693",
+        "testedBlob": "beaf9edfd81ed47ac22aa24ef9a0f3e98f55902e",
+        "replay": "docs/audit/repro-pr-9993-J3-311-314.mjs; tests/decompiler/pr9993-stack-join-controller-rowless.test.mjs",
+        "matrix": "Same crafted self-loop merge: base stack-return controller -> t3, head -> t0.",
+        "commits": [
+          "3f035833aac09a478c428e5dfc98d52f56561be6"
+        ]
+      }
     },
     {
       "batch": 5,
@@ -5903,9 +6982,9 @@
       "blob": "beaf9edfd81ed47ac22aa24ef9a0f3e98f55902e",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round94",
       "round2Index": 139,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "All three hunks present (row-less filter, rowless store/barrier fail-closed in resolveInner). Note: a row-less store that sorts after a rowed matching store in the same block is still not considered (identical to the original hunk ordering); reported in bugsOutOfScope.",
       "round2Evidence": {
         "sourceSha": "beaf9edfd81ed47ac22aa24ef9a0f3e98f55902e",
         "edits": [
@@ -5927,7 +7006,20 @@
       },
       "round3Id": "r139",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 5 original diff 572e8e61e..5d087eddc -- js/decompiler/passes/stack-return-recovery.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "10f4cf0123d7cb0a111c239f252d9193057bba70",
+        "originalBlob": "4e11471cae63268d4136a4d2ca915d920eca8dd7",
+        "testedBlob": "beaf9edfd81ed47ac22aa24ef9a0f3e98f55902e",
+        "replay": "tests/decompiler/pr9993-stack-join-controller-rowless.test.mjs (registered wo1.json); docs/audit/repro-pr-9993-J3-311-314.mjs",
+        "matrix": "recoverExactStackReturn: block0 store 42 -> block1 row-less store 7, load, ret. Base stack-return-recovery.js swapped in: rewrites \"return 42;\" (test 3 FAILS); head keeps \"return var_8;\" (PASS); positive control without row-less store recovers 42 on head. Registered test 3/3 PASS on head.",
+        "commits": [
+          "3f035833aac09a478c428e5dfc98d52f56561be6"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -6842,7 +7934,21 @@
       "blob": "931ff38d279343447ba090af68ab27ba6e068014",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round92",
+      "note": "Retained.",
+      "round92Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J1",
+        "scope": "B8 typed source-entity normalizer in recognizeWithKnowledgeDB",
+        "baseBlob": "7410a9df5875671e042141b5acdf4541b2e23b3d",
+        "originalBlob": "91e9c2a1d17da450545db16002ef5d6c811ab401",
+        "testedBlob": "931ff38d279343447ba090af68ab27ba6e068014",
+        "replay": "docs/audit/repro-pr-9993-j1-recognition.mjs",
+        "matrix": "live 8/8, original 8/8, base 4/8 (entity 0 replaced by address; bigint address, whitespace id and Infinity id threw TypeError).",
+        "commits": [
+          "b5b9d7dba021a6768d5687906c56ecfd5986892a"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -8356,7 +9462,24 @@
       "blob": "e741b749a38ac113a46a4790add667f7f0742137",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round93",
+      "note": "Dominator-chain copies are charged (workUsed += len + 1 per chain, equivalent to B5's per-element tick()).",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/cfg/index.js analyzeSemanticDominance dominator-chain work charging",
+        "baseHead": "572e8e61e760f4c0f6ffda5417121c47cdc08d77",
+        "sourceHead": "5d087eddcdec6e9c3d79d430af473135cb0e51c6",
+        "baseBlob": "d0169c6008c9e8166261250be6cdaa9ec4d182c5",
+        "originalBlob": "6a0ca504f30e29d4b7319eb35a0d001771c5adc1",
+        "testedBlob": "e741b749a38ac113a46a4790add667f7f0742137",
+        "replay": "docs/audit/repro-pr-9993-j2-cfg.mjs",
+        "replayBlob": "0dbc6ababd3bdb53a5ecd944b9f8c227ef37c742",
+        "matrix": "group dom: 600-block line, maxWorkItems 20n/100n: base d0169c60 completes (2 fail), B5 source 6a0ca504 and head throw semantic-cfg-budget-exceeded-maxWorkItems; n^2 succeeds everywhere.",
+        "commits": [
+          "0cf317089ed61632e2cb2edb7aca51a85e190caa"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -8364,7 +9487,24 @@
       "blob": "e741b749a38ac113a46a4790add667f7f0742137",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round93",
+      "note": "Retained: raw successor slots charged against maxEdges before normalization, sortedSuccessorTargets / predecessors shape guards, chain-copy charging. The B7 final `assertNotAborted(options)` before building the result is not present; contract note: every loop that can run long already polls abort through tick(), the result at that point is complete and deterministic, and a cached result is re-guarded by the entry assertNotAborted on the next call, so a late abort only changes whether an already-finished computation is returned (no semantic defect). Recorded, not counted as executed.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/cfg/index.js createSemanticCfg/sortedSuccessorTargets/analyzeSemanticDominance (B7 hunks 1-4)",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "d0169c6008c9e8166261250be6cdaa9ec4d182c5",
+        "originalBlob": "209d10601f2617ba7d3feab951336f77dcfd2795",
+        "testedBlob": "e741b749a38ac113a46a4790add667f7f0742137",
+        "replay": "docs/audit/repro-pr-9993-j2-cfg.mjs",
+        "replayBlob": "0dbc6ababd3bdb53a5ecd944b9f8c227ef37c742",
+        "matrix": "groups dom+guards (7 checks): base fails 6, B5 source fails 4 guards, B7 source 209d1060 and head pass all.",
+        "commits": [
+          "0cf317089ed61632e2cb2edb7aca51a85e190caa"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -8394,9 +9534,9 @@
       "blob": "dff328749ea930826992b0e70366320063319609",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round93",
       "round2Index": 77,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Current conditionalFallthroughTarget returns targets[1] only for exactly 2 targets (=== 2, tightened by 160fcf048 cubic review from the B8 >= 2) and filterUnresolvedConditionalFallthrough uses the B8 guard verbatim.",
       "round2Evidence": {
         "sourceSha": "dff328749ea930826992b0e70366320063319609",
         "edits": [
@@ -8411,7 +9551,23 @@
       },
       "round3Id": "r77",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/compat/index.js conditional fallthrough of targets[] encoded conditional branches",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "ab89ccb6a32e06cf7ad37ebb465716e6cdfc2599",
+        "originalBlob": "a767dd9caa197cc043dfad0615dcf03107f92044",
+        "testedBlob": "dff328749ea930826992b0e70366320063319609",
+        "replay": "docs/audit/repro-pr-9993-j2-compat.mjs",
+        "replayBlob": "39defe76cb03c5e132493a9e66deda936412b0dc",
+        "matrix": "group cond 3 shapes: base ab89ccb6 fails targets2 (semantic-cfg-missing-fallthrough, edges [conditional-true, unknown], truncated); B8 source a767dd9c and head pass 3/3.",
+        "commits": [
+          "db636c4ec967f5449e5890ab8869907ac8b45634"
+        ]
+      }
     },
     {
       "batch": 9,
@@ -8419,9 +9575,9 @@
       "blob": "dff328749ea930826992b0e70366320063319609",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round93",
       "round2Index": 78,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "B9 intent (no synthesized continuation when targets already has both arms) retained through the B8 guard `fallthrough != null || rawTargets.length < 2`; unlike B9 it still appends an explicit fallthrough field, which the replay shows resolves identically.",
       "round2Evidence": {
         "sourceSha": "dff328749ea930826992b0e70366320063319609",
         "edits": [
@@ -8436,7 +9592,23 @@
       },
       "round3Id": "r78",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/compat/index.js filterUnresolvedConditionalFallthrough",
+        "baseHead": "a9730140e1f1ecb6768fdf7d1270fa40d8a0c199",
+        "sourceHead": "a38f600c5983c34901119d6f3f06038418d77141",
+        "baseBlob": "c93bf273d3e8cae5c27e762124df64809ee778b7",
+        "originalBlob": "c2ca17b18efb7323b504adaadf2e3dfbbf8e6e5d",
+        "testedBlob": "dff328749ea930826992b0e70366320063319609",
+        "replay": "docs/audit/repro-pr-9993-j2-compat.mjs",
+        "replayBlob": "39defe76cb03c5e132493a9e66deda936412b0dc",
+        "matrix": "group cond: B9 base c93bf273 fails targets2; B9 source c2ca17b1 and head pass 3/3, including targets2+fallthrough.",
+        "commits": [
+          "db636c4ec967f5449e5890ab8869907ac8b45634"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -8547,9 +9719,9 @@
       "blob": "1ddcdd6599a288264b01da556c66f6d4d47d8780",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round93",
       "round2Index": 80,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "rebuildDefUse re-adds uses via inst.extra.targetValueIds (alias-resolved). The rawAddressValueId hunk is also present verbatim but no producer of addr.rawAddressValueId exists in the current tree, so that half is static only.",
       "round2Evidence": {
         "sourceSha": "1ddcdd6599a288264b01da556c66f6d4d47d8780",
         "edits": [
@@ -8564,7 +9736,23 @@
       },
       "round3Id": "r80",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/compat/semantic-ir-v2-to-v1-finalize.js rebuildDefUse",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "1a5ab17e5231f36aaee47c7a5acce2cff78a9f7c",
+        "originalBlob": "80668596a57e55536960fb863c0602f6ec8c06cf",
+        "testedBlob": "1ddcdd6599a288264b01da556c66f6d4d47d8780",
+        "replay": "docs/audit/repro-pr-9993-j2-compat.mjs",
+        "replayBlob": "39defe76cb03c5e132493a9e66deda936412b0dc",
+        "matrix": "group call: base 1a5ab17e loses the indirect call target's CALL use after finalize (usedBy 0); B8 source 80668596 and head keep it.",
+        "commits": [
+          "db636c4ec967f5449e5890ab8869907ac8b45634"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -8572,9 +9760,9 @@
       "blob": "7e365ba84e0e33e5d3f387f66cd8490e23310d21",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round93",
       "round2Index": 81,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Hunk 3 (skip only the first address occurrence) executed. Hunks 1-2 (const/address bits guard 0<bits<=4096 around BigInt.asUintN) are present verbatim in current projectNode; static only (no admitted input reaches an invalid width).",
       "round2Evidence": {
         "sourceSha": "7e365ba84e0e33e5d3f387f66cd8490e23310d21",
         "edits": [
@@ -8589,7 +9777,23 @@
       },
       "round3Id": "r81",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/compat/semantic-ir-v2-to-v1-nodes.js const/address/store projection",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "8181c32ad5bf9d02280a30ed8e03f6051f931e77",
+        "originalBlob": "a82bc2ce00a5a1fa3d344686324f69413745f542",
+        "testedBlob": "7e365ba84e0e33e5d3f387f66cd8490e23310d21",
+        "replay": "docs/audit/repro-pr-9993-j2-compat.mjs",
+        "replayBlob": "39defe76cb03c5e132493a9e66deda936412b0dc",
+        "matrix": "group store: store whose address value is also the stored value (inputs [v,v]): base 8181c32a projects 0 stored args, B8 source a82bc2ce and head project exactly 1.",
+        "commits": [
+          "db636c4ec967f5449e5890ab8869907ac8b45634"
+        ]
+      }
     },
     {
       "batch": 9,
@@ -8597,7 +9801,24 @@
       "blob": "7e365ba84e0e33e5d3f387f66cd8490e23310d21",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round93",
+      "note": "Both B9 hunks (stored values and storedValueIds drop only the first address occurrence) implemented with skip-first filters.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/compat/semantic-ir-v2-to-v1-nodes.js store projection",
+        "baseHead": "a9730140e1f1ecb6768fdf7d1270fa40d8a0c199",
+        "sourceHead": "a38f600c5983c34901119d6f3f06038418d77141",
+        "baseBlob": "1885ee84a581129625d1e76c612709e0fe235314",
+        "originalBlob": "cf71b25de4926417130f8c0bad59a23a7698c6e0",
+        "testedBlob": "7e365ba84e0e33e5d3f387f66cd8490e23310d21",
+        "replay": "docs/audit/repro-pr-9993-j2-compat.mjs",
+        "replayBlob": "39defe76cb03c5e132493a9e66deda936412b0dc",
+        "matrix": "group store: B9 base 1885ee84 0 stored args; B9 source cf71b25d and head 1.",
+        "commits": [
+          "db636c4ec967f5449e5890ab8869907ac8b45634"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -8636,7 +9857,24 @@
       "blob": "93b75a8503ce66906c775efbc4043c00f72258fe",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round93",
+      "note": "All B7 hunks present (includeUndefinedResult=false for const/implicit state reads, value-operation-arity-mismatch partial intrinsic, branch-target-cardinality, no synthesized continuation for 2-target conditionals).",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/ir/from-machine-effects.js lowering (B7)",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "5d430b324d5875855b59487bc33df2532cfb1d07",
+        "originalBlob": "3c4fe7a7f6f0fe1323d2996f2ecee35bc9812517",
+        "testedBlob": "93b75a8503ce66906c775efbc4043c00f72258fe",
+        "replay": "docs/audit/repro-pr-9993-j2-lowering.mjs",
+        "replayBlob": "9cc06486a6e503ba89c6e43f993d47ba2db7a9ac",
+        "matrix": "4 checks: base 5d430b32 fails 4 (two-target branch and 1-input binary throw semantic-ir validation errors, targets[2] conditional becomes not-fully-representable, constant inherits undefinedResult); B7 source 3c4fe7a7 and head pass 4/4.",
+        "commits": [
+          "d6646983a7c98ffb14483ed6b9ae8ac3c7351cda"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -8644,7 +9882,24 @@
       "blob": "93b75a8503ce66906c775efbc4043c00f72258fe",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round93",
+      "note": "B8 branch cardinality (current reason code is B7's 'branch-target-cardinality' instead of B8's 'branch-multiple-targets-not-representable'; both explicit control unknowns) and conditional targets[2] retained; rawConstant width>4096 guard present verbatim (static).",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/ir/from-machine-effects.js lowering (B8)",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "5d430b324d5875855b59487bc33df2532cfb1d07",
+        "originalBlob": "bac94c17e2118c05904cb51d0fed1af4dfd8dbfe",
+        "testedBlob": "93b75a8503ce66906c775efbc4043c00f72258fe",
+        "replay": "docs/audit/repro-pr-9993-j2-lowering.mjs",
+        "replayBlob": "9cc06486a6e503ba89c6e43f993d47ba2db7a9ac",
+        "matrix": "branch2/condTargets2: base fails, B8 source bac94c17 and head pass (B8 source fails arity/undefConst = B7-only hunks).",
+        "commits": [
+          "d6646983a7c98ffb14483ed6b9ae8ac3c7351cda"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -8718,9 +9973,9 @@
       "blob": "00658db6ddc5460de6f169289cf23b201c54c891",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round93",
       "round2Index": 83,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "B4 widening loop is present after the B7 accessed-bounds map (now a no-op because accessed bounds already cover every access).",
       "round2Evidence": {
         "sourceSha": "00658db6ddc5460de6f169289cf23b201c54c891",
         "edits": [
@@ -8735,7 +9990,23 @@
       },
       "round3Id": "r83",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/memoryssa/build.js regionMetaById byteRange",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "baseBlob": "d79fe8552abe7433d4544c8cd7ac68c53b49a402",
+        "originalBlob": "40ef0997de17fcc596d554eb5b15b845c67d00a4",
+        "testedBlob": "00658db6ddc5460de6f169289cf23b201c54c891",
+        "replay": "docs/audit/repro-pr-9993-j2-memoryssa.mjs",
+        "replayBlob": "43167f43a9891b2337a79b5aeabeaba2de71d2fb",
+        "matrix": "group range: load through region T (decl [0x4000,0x4004)) with disp 8 vs store through S at 0x4008, alias oracle 'may': base d79fe855 reaches entry (false no-alias); B4 source 40ef0997, B7 09aca968, B8 c6582397, head reach the may-alias-clobber store. Negative controls disp 0/4 reach entry everywhere.",
+        "commits": [
+          "6e7a5f38605a8c7ae9c9674f5b62122e363ecce9"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -8743,9 +10014,9 @@
       "blob": "00658db6ddc5460de6f169289cf23b201c54c891",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round93",
       "round2Index": 84,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "B7 regionAccessedBounds (accessed footprint; any broad/unknown-displacement access -> null range) is the current implementation.",
       "round2Evidence": {
         "sourceSha": "00658db6ddc5460de6f169289cf23b201c54c891",
         "edits": [
@@ -8760,7 +10031,23 @@
       },
       "round3Id": "r84",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/memoryssa/build.js regionMetaById byteRange",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "d79fe8552abe7433d4544c8cd7ac68c53b49a402",
+        "originalBlob": "09aca9684f52f57903ca7d876675080aac78ea2a",
+        "testedBlob": "00658db6ddc5460de6f169289cf23b201c54c891",
+        "replay": "docs/audit/repro-pr-9993-j2-memoryssa.mjs",
+        "replayBlob": "43167f43a9891b2337a79b5aeabeaba2de71d2fb",
+        "matrix": "same group range matrix as row 429.",
+        "commits": [
+          "6e7a5f38605a8c7ae9c9674f5b62122e363ecce9"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -8798,7 +10085,24 @@
       "blob": "d0f4f8ae46be1818edf2e09910a2f460664189b6",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round93",
+      "note": "All 3 B4 hunks retained (self-cycle rejected as memory-ssa-cyclic-definition instead of B4's memory-ssa-self-cyclic-definition, unreachable predecessors skipped, definition-must-dominate-reachable-use).",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/memoryssa/contract.js",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "baseBlob": "8d7e559b0803eceb69d886fa7070fa776a76e14e",
+        "originalBlob": "8e031724b8b403a3b17d82accc71372252c5993c",
+        "testedBlob": "d0f4f8ae46be1818edf2e09910a2f460664189b6",
+        "replay": "docs/audit/repro-pr-9993-j2-memoryssa.mjs",
+        "replayBlob": "43167f43a9891b2337a79b5aeabeaba2de71d2fb",
+        "matrix": "groups deadchain+contract: base 8d7e559b rejects builder output for an unreachable store chain and accepts self-cycle and non-dominated use; B4 source 8e031724 and head pass 6/6.",
+        "commits": [
+          "6e7a5f38605a8c7ae9c9674f5b62122e363ecce9"
+        ]
+      }
     },
     {
       "batch": 7,
@@ -8806,9 +10110,9 @@
       "blob": "d0f4f8ae46be1818edf2e09910a2f460664189b6",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round93",
       "round2Index": 86,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "B7 additionally rejected a phi incoming on an unreachable predecessor unless its argument block is itself unreachable and reaches the predecessor. Main keeps B4/B8's skip: an unreachable edge never executes, so no execution can observe the argument; the builder's own dead-chain output (argument in an unreachable block) is accepted by B7 and head alike, and reachable mismatches (#5411) stay rejected on every version.",
       "round2Evidence": {
         "sourceSha": "d0f4f8ae46be1818edf2e09910a2f460664189b6",
         "edits": [
@@ -8823,7 +10127,23 @@
       },
       "round3Id": "r86",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/memoryssa/contract.js phi incoming on unreachable predecessors",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "8d7e559b0803eceb69d886fa7070fa776a76e14e",
+        "originalBlob": "f6e6d29fa18494d7a6e32c256bd8984b2b2704f1",
+        "testedBlob": "d0f4f8ae46be1818edf2e09910a2f460664189b6",
+        "replay": "docs/audit/repro-pr-9993-j2-memoryssa.mjs",
+        "replayBlob": "43167f43a9891b2337a79b5aeabeaba2de71d2fb",
+        "matrix": "B7 source f6e6d29f: deadchain pass; contract rejects 'dead predecessor edge with reachable argument block' (and lacks B4 checks); head accepts that case like B4/B8 sources.",
+        "commits": [
+          "6e7a5f38605a8c7ae9c9674f5b62122e363ecce9"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -8831,9 +10151,9 @@
       "blob": "d0f4f8ae46be1818edf2e09910a2f460664189b6",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_retained_round93",
       "round2Index": 87,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "B8 skip of unreachable predecessors in the phi dominance check is the current code.",
       "round2Evidence": {
         "sourceSha": "d0f4f8ae46be1818edf2e09910a2f460664189b6",
         "edits": [
@@ -8848,7 +10168,23 @@
       },
       "round3Id": "r87",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/memoryssa/contract.js",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "8d7e559b0803eceb69d886fa7070fa776a76e14e",
+        "originalBlob": "c861a0235e8ecec3a8e702d44e2f8911eeb2daa7",
+        "testedBlob": "d0f4f8ae46be1818edf2e09910a2f460664189b6",
+        "replay": "docs/audit/repro-pr-9993-j2-memoryssa.mjs",
+        "replayBlob": "43167f43a9891b2337a79b5aeabeaba2de71d2fb",
+        "matrix": "deadchain: base rejects, B8 source c861a023 and head accept; reachable #5411 mismatch rejected everywhere.",
+        "commits": [
+          "6e7a5f38605a8c7ae9c9674f5b62122e363ecce9"
+        ]
+      }
     },
     {
       "batch": 9,
@@ -8880,7 +10216,24 @@
       "blob": "99fd1413a11fe085837e3f5764151ace8cb6d69d",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round93",
+      "note": "Retained B4 hunks: malformed node/phi slots skipped, duplicate sources counted once, forward edge dedupe, finite budget. Repaired regression: PR head used bare Number.isFinite(opts.maxNodes), ignoring numeric strings that base (Math.min coercion) and B4/B7/B8 (Number()) honoured; now Number() with null/undefined -> hard default.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/ssa/value-slice.js",
+        "baseHead": "fd178137927bd2c9af711222b66498cdf2de9d9e",
+        "sourceHead": "72ed8f6a483ea0af28cc79394881652f5afe0bdc",
+        "baseBlob": "dd7552c66f06ebd9a153513cb49869b9e435e854",
+        "originalBlob": "9e616e494c7ed9f4411ef55ddcd76177c0c6bf6b",
+        "testedBlob": "049bb0437c89efb7b08ba0326aa2a61d6b00be5e",
+        "replay": "tests/semantic-v2/pr9993-j2-value-slice-budget.test.mjs",
+        "replayBlob": "b77a85d6868d4bb742de54bbfe00efb0cb9efb38",
+        "matrix": "node --test: PR head 96872f0d 3/4 (numeric-string maxNodes '2' widened to 512); after fix 4/4. Base dd7552c6 0/4, B4 source 9e616e49 1/4 (B7/B8 hunks and null-default), B7 source 8898a4a7 2/4, B8 source 87175091 2/4.",
+        "commits": [
+          "6c8d964b7251818fcfc7a9499a99de381b902b99"
+        ]
+      }
     },
     {
       "batch": 5,
@@ -8910,7 +10263,24 @@
       "blob": "99fd1413a11fe085837e3f5764151ace8cb6d69d",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round93",
+      "note": "B7 canonical definitions/uses schema and valueId incoming retained; maxNodes coercion repaired as for row 439.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/ssa/value-slice.js",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "dd7552c66f06ebd9a153513cb49869b9e435e854",
+        "originalBlob": "8898a4a73fa05cf6a89dc26db2872bd83274988c",
+        "testedBlob": "049bb0437c89efb7b08ba0326aa2a61d6b00be5e",
+        "replay": "tests/semantic-v2/pr9993-j2-value-slice-budget.test.mjs",
+        "replayBlob": "b77a85d6868d4bb742de54bbfe00efb0cb9efb38",
+        "matrix": "same test; B7 test (definitions/uses schema, valueId phi incoming) fails on base and B4/B8 sources, passes on B7 source and head.",
+        "commits": [
+          "6c8d964b7251818fcfc7a9499a99de381b902b99"
+        ]
+      }
     },
     {
       "batch": 8,
@@ -8918,7 +10288,24 @@
       "blob": "99fd1413a11fe085837e3f5764151ace8cb6d69d",
       "priorStatus": "review",
       "unresolvedEdits": 3,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round93",
+      "note": "B8 truncation-only-on-new-node retained (current continues with a bounded post-truncation drain instead of break); maxNodes coercion repaired.",
+      "round93Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J2",
+        "scope": "js/semantics/ssa/value-slice.js",
+        "baseHead": "7fd4d3082630c7be069983b861f6dcab9bced2d7",
+        "sourceHead": "bdb70d2b81c6a4f63efceea6160b796138a10b6f",
+        "baseBlob": "dd7552c66f06ebd9a153513cb49869b9e435e854",
+        "originalBlob": "87175091a7f428650d4b8a3611456500586a59e3",
+        "testedBlob": "049bb0437c89efb7b08ba0326aa2a61d6b00be5e",
+        "replay": "tests/semantic-v2/pr9993-j2-value-slice-budget.test.mjs",
+        "replayBlob": "b77a85d6868d4bb742de54bbfe00efb0cb9efb38",
+        "matrix": "same test; exact-fit (maxNodes 3 on 3-node chain) not truncated fails on base, B4 and B7 sources, passes on B8 source and head.",
+        "commits": [
+          "6c8d964b7251818fcfc7a9499a99de381b902b99"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -9225,9 +10612,9 @@
       "blob": "e38c309c2cd44c6339b9258191105a95ceebba8e",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round94",
       "round2Index": 94,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Hunks 2-3 (PSTATE_IMMEDIATE_ONLY_FIELDS rejecting MSR(register)/MRS forms) retained and executed. Hunk 1 (svcrm [0,1] CRm domain) deliberately not admitted: SVCR MSR(immediate) CRm<3:1>=000 is unallocated and no decoder in the repo emits an svcrm selector, so admitting it would only enable an invalid encoding; head keeps msr svcrm,#0/#1 partial (pinned in the registered test). Guard comment PR9993-B8-457 added beside the new cases.",
       "round2Evidence": {
         "sourceSha": "e38c309c2cd44c6339b9258191105a95ceebba8e",
         "edits": [
@@ -9242,7 +10629,20 @@
       },
       "round3Id": "r94",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b8 -- js/targets/architecture/arm64/effects/system.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "dd93106bf278ccbbdd9c91caba406b4e72016630",
+        "originalBlob": "44b12017f5203d61223971b15a8a05604d64e2f1",
+        "testedBlob": "e38c309c2cd44c6339b9258191105a95ceebba8e",
+        "replay": "tests/machine-effects/arm64-system-register-encoding-shape.test.mjs (registered, tests/registry/common.json)",
+        "matrix": "Base 7fd4d3082 system.js vs head via liftArm64SystemEffects: msr daifset/daifclr/svcrsm/svcrza/svcrsmza, Xt and mrs Xt, daifset/svcr* (10 forms) base exact-with-intrinsic -> head partial *-operand-shape-invalid; controls msr/mrs daif and svcr exact on both. Registered test: 12 added negatives, FAILS with base system.js swapped in (first failure bad-msr-daifset-x0), PASSES on head.",
+        "commits": [
+          "bfb760600c66c8cc7d0a18910339f5f1dd3021e7"
+        ]
+      }
     },
     {
       "batch": 6,
@@ -9343,9 +10743,9 @@
       "blob": "315184f5074d8f04e1b29cd5262d34ac7a44bd72",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round94",
       "round2Index": 96,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "B8 hunk made 0x66 CALL/RET without REX.W partial (x86-control-16bit-operand-size-unmodelled). Main deliberately keeps exact: the long-64 profile is bound to intel-sdm-vol1-64-bit-mode-near-branch-semantics (near-branch operand size forced to 64 in 64-bit mode) and the deployed decoder already commits to the Intel length (66 E8 = 6 bytes). An AMD rel16 reading changes the instruction length itself, which an effect-level guard cannot repair. Static citation of the SDM rule; no hardware execution.",
       "round2Evidence": {
         "sourceSha": "315184f5074d8f04e1b29cd5262d34ac7a44bd72",
         "edits": [
@@ -9360,7 +10760,20 @@
       },
       "round3Id": "r96",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b8 -- js/targets/architecture/x86_64/effects/control.js; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "315184f5074d8f04e1b29cd5262d34ac7a44bd72",
+        "originalBlob": "4f5fc09613b1aaff2682010cb92cbd8536f3bd3e",
+        "testedBlob": "315184f5074d8f04e1b29cd5262d34ac7a44bd72",
+        "replay": "docs/audit/repro-pr-9993-J3-462-564.mjs",
+        "matrix": "Production Capstone decoder + liftX86MachineEffects on 10 forms (66 E8 rel32, 66 FF/2 reg+mem, 66 C3, 66 C2 imm16, 66 REX.W call/ret, 66 E9, plain call/ret): all exact, 64-bit stack delta/return-address width, Intel instruction lengths. Denominator test 63/63 PASS unchanged.",
+        "commits": [
+          "9f6d40f4f50b49e9da5356569764affbfa12640b"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -11654,9 +13067,9 @@
       "blob": "8612b8f6607c189ea09ae1e289755cf55d7fb401",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "contract_reconciled_round94",
       "round2Index": 125,
-      "note": "Denominator assertion must be checked against actual test scope.",
+      "note": "Paired with row 462: the B8 edit flipped prefix:66-call to partial. The denominator source documents 66 as ignored for near-branch operand size in 64-bit mode (Intel profile). No assertion or denominator was weakened or changed.",
       "round2Evidence": {
         "sourceSha": "8612b8f6607c189ea09ae1e289755cf55d7fb401",
         "edits": [
@@ -11671,7 +13084,20 @@
       },
       "round3Id": "r125",
       "round3Selected": true,
-      "round3Evidence": "Not fully resolved in round 3; previous status retained."
+      "round3Evidence": "Not fully resolved in round 3; previous status retained.",
+      "round94Evidence": {
+        "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+        "lane": "J3",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b8 -- tests/machine-effects/x86-long64-control-denominator.test.mjs; executed actual production modules with node; base variant materialised via docs/audit/pr-9993-J3-base-loader.mjs",
+        "baseBlob": "8612b8f6607c189ea09ae1e289755cf55d7fb401",
+        "originalBlob": "ce20adae514d97fc4be7f59b3fd93046e09b2f7c",
+        "testedBlob": "8612b8f6607c189ea09ae1e289755cf55d7fb401",
+        "replay": "tests/machine-effects/x86-long64-control-denominator.test.mjs; docs/audit/repro-pr-9993-J3-462-564.mjs",
+        "matrix": "Denominator test PASS with 63 encoding + 14 alias cases (assertions and denominator unchanged).",
+        "commits": [
+          "9f6d40f4f50b49e9da5356569764affbfa12640b"
+        ]
+      }
     },
     {
       "batch": 4,
@@ -12947,5 +14373,409 @@
     "unresolvedBefore": 164,
     "unresolvedAfter": 163,
     "method": "Exact B4 diagnostic data forwarding hunk, bounded count-mask projection and localized result UI with inert metadata."
+  },
+  "round90": {
+    "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+    "lane": "C1",
+    "closedRowIndexes": [
+      51,
+      52,
+      53,
+      72,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      81,
+      83
+    ],
+    "unresolvedBefore": 163,
+    "unresolvedAfter": 151,
+    "method": "Lane C1: per-row original batch patch recovery, exact current production code executed against the batch base/source behaviour (native C++, node, or replay under docs/audit/), static review recorded only where execution was impossible. Rows without adequate evidence stay open.",
+    "outOfScopeFindings": [
+      "clang-18 --sanitize cannot link on this host (missing libclang_rt.asan_cxx-x86_64.a); sanitizer runs need CXX=g++.",
+      "ir_ssa_types.cpp OP_CONST is_signed_hint sign-extension (B9 hunk 3) has no discriminating test."
+    ]
+  },
+  "round91": {
+    "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+    "lane": "C2",
+    "closedRowIndexes": [
+      11,
+      12,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      25,
+      26,
+      90,
+      91,
+      96,
+      97,
+      98
+    ],
+    "unresolvedBefore": 151,
+    "unresolvedAfter": 132,
+    "method": "Lane C2: per-row original batch patch recovery, exact current production code executed against the batch base/source behaviour (native C++, node, or replay under docs/audit/), static review recorded only where execution was impossible. Rows without adequate evidence stay open.",
+    "openRowNotes": [
+      {
+        "rowIndex": 1,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 2,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 3,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 4,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 5,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 6,
+        "note": "Not reached in the time budget (coordinator wrap-up). Partial static read: the B7 pre-index frame bytes and the is_stack_spill_store Swift suppression appear present on the head, but no execution evidence was produced."
+      },
+      {
+        "rowIndex": 7,
+        "note": "Not reached in the time budget (coordinator wrap-up). Static read: the B9 original used eff_disp=0 for post-index loads (ldr ...,[sp],#imm / ldp mode 1); the head calls record_stack_arg_load(mem.rn, mem.disp, ...) with no post-index adjustment. A suspected false positive (leaf epilogue ldp x29,x30,[sp],#16 counted as stack_arg_bytes=16) is NOT yet verified by execution. The probe encodings were assembled with llvm-mc-18 but not run."
+      },
+      {
+        "rowIndex": 8,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 9,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 10,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 99,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 100,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 101,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      },
+      {
+        "rowIndex": 102,
+        "note": "Not reached in the time budget. Static glance: the NOP coalescing and internal-target UNSUPPORTED hunks appear present, and the off<byte_len RESOURCE_LIMIT check is unconfirmed. No execution evidence."
+      },
+      {
+        "rowIndex": 103,
+        "note": "Not reached in the lane time budget (coordinator wrap-up); no evidence produced. Prioritization was reviewed_unresolved first, then fewest unresolvedEdits."
+      }
+    ],
+    "outOfScopeFindings": [
+      "js/words.js isRet (~line 111) and isPacWord (~line 130), and js/analysis/function-end-proof.js:240, still use the incorrect RETAASPPC/RETABSPPC mask 0xffdfe01f (same bug as row 98; imm16[15:8] must be free). js/platform/capstone-disasm-worker.js is correct.",
+      "cpp/src/targets/arm64_decode.cpp classify: some unallocated AdvSIMD scalar words (e.g. 0x5e200800, 0x5f000000) are classed as SIMD (FALLBACK capability, so harmless but imprecise).",
+      "cpp/src/targets/arm64_decode.cpp is_cond_compare does not check the o2/o3 bits (accepts some unallocated encodings).",
+      "cpp/src/analysis/abi_param_scanner.cpp (row 7, unverified): post-index sp loads may be counted as stack-argument loads (no eff_disp=0 adjustment)."
+    ]
+  },
+  "round92": {
+    "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+    "lane": "J1",
+    "closedRowIndexes": [
+      114,
+      115,
+      116,
+      117,
+      125,
+      126,
+      127,
+      128,
+      132,
+      133,
+      135,
+      136,
+      188,
+      189,
+      190,
+      191,
+      193,
+      194,
+      195,
+      196,
+      197,
+      210,
+      269,
+      347
+    ],
+    "unresolvedBefore": 132,
+    "unresolvedAfter": 108,
+    "method": "Lane J1: per-row original batch patch recovery, exact current production code executed against the batch base/source behaviour (native C++, node, or replay under docs/audit/), static review recorded only where execution was impossible. Rows without adequate evidence stay open.",
+    "openRowNotes": [
+      {
+        "rowIndex": 111,
+        "note": "Not started: the coordinator stopped the lane before this row (wrap-up instruction). Original batch diff extracted, fork point verified; no execution evidence; status unchanged."
+      },
+      {
+        "rowIndex": 112,
+        "note": "Not started: the coordinator stopped the lane before this row (wrap-up instruction). Original batch diff extracted, fork point verified; no execution evidence; status unchanged."
+      },
+      {
+        "rowIndex": 113,
+        "note": "Not started: the coordinator stopped the lane before this row (wrap-up instruction). Original batch diff extracted, fork point verified; no execution evidence; status unchanged."
+      },
+      {
+        "rowIndex": 202,
+        "note": "Not started: the coordinator stopped the lane before this row (wrap-up instruction). Original batch diff extracted, fork point verified; no execution evidence; status unchanged."
+      },
+      {
+        "rowIndex": 203,
+        "note": "Not started: the coordinator stopped the lane before this row (wrap-up instruction). Original batch diff extracted, fork point verified; no execution evidence; status unchanged."
+      },
+      {
+        "rowIndex": 204,
+        "note": "Not started: the coordinator stopped the lane before this row (wrap-up instruction). Original batch diff extracted, fork point verified; no execution evidence; status unchanged."
+      },
+      {
+        "rowIndex": 390,
+        "note": "Not started: the coordinator stopped the lane before this row (wrap-up instruction). Original batch diff extracted, fork point verified; no execution evidence; status unchanged."
+      }
+    ],
+    "outOfScopeFindings": [
+      "Committed wasm/hex_engine.wasm is the main projection 60e348203 and lags PR source: hex_hexsig_mount rejects HSIG v2 (status 4) although cpp/src/analysis/hexsig_engine.cpp accepts v2; ABI v2 frame bytes differ (tests/wasm-abi-scanner.test.mjs case 1). Needs the generated-train rebuild, not a source change.",
+      "tests/ux-review-52-ios-arm64-signatures.test.mjs (nightly lane) exact-prologue subtest names 6/9 libraries at PR head and lane head; not investigated.",
+      "tests/deep-audit-r17.test.mjs R17-T09-1 (A4 NZCV elimination) fails at PR head; unrelated to lane files.",
+      "tests/wasm-hexsig-unification.test.mjs subtests 1, 12, 13, 14 fail at PR head (likely the stale engine projection); unchanged by this lane."
+    ]
+  },
+  "round93": {
+    "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+    "lane": "J2",
+    "closedRowIndexes": [
+      265,
+      266,
+      267,
+      268,
+      410,
+      411,
+      413,
+      414,
+      420,
+      421,
+      422,
+      425,
+      426,
+      429,
+      430,
+      433,
+      434,
+      435,
+      439,
+      441,
+      442
+    ],
+    "unresolvedBefore": 108,
+    "unresolvedAfter": 87,
+    "method": "Lane J2: per-row original batch patch recovery, exact current production code executed against the batch base/source behaviour (native C++, node, or replay under docs/audit/), static review recorded only where execution was impossible. Rows without adequate evidence stay open.",
+    "openRowNotes": [
+      {
+        "rowIndex": 337,
+        "note": "Not attempted in this lane (9 unresolved edits in js/expr.js); time budget spent on reviewed rows and lower-edit rows."
+      },
+      {
+        "rowIndex": 343,
+        "note": "Not attempted in this lane (js/ir-core.js B4, 3 edits)."
+      },
+      {
+        "rowIndex": 344,
+        "note": "Not attempted in this lane (js/ir-core.js B5, 6 edits)."
+      },
+      {
+        "rowIndex": 417,
+        "note": "Not attempted in this lane (machine-effects-to-v1.js B4)."
+      },
+      {
+        "rowIndex": 418,
+        "note": "Not attempted in this lane (machine-effects-to-v1.js B7)."
+      },
+      {
+        "rowIndex": 419,
+        "note": "Not attempted in this lane (machine-effects-to-v1.js B8)."
+      },
+      {
+        "rowIndex": 431,
+        "note": "Not attempted beyond the regionMetaById hunk shared with rows 429/430 (13 B8 edits in memoryssa/build.js)."
+      },
+      {
+        "rowIndex": 436,
+        "note": "Not attempted in this lane (ssa/build-core.js B9)."
+      },
+      {
+        "rowIndex": 437,
+        "note": "Analysed, not closed: the B5 HEX-591 coverage checks (semantic-ssa-missing-ir-definition/-use) are present (duplicated loop, harmless), but the B5 intervening-kill check (semantic-ssa-use-killed-by-intervening-definition) was deliberately removed by aa144ee2e ('resolve all 25 CI test regressions'), so the validator currently accepts a use whose reaching definition is killed by a same-block later definition. Reinstating needs identifying which builder shapes it rejected; no evidence that the defect cannot occur."
+      },
+      {
+        "rowIndex": 438,
+        "note": "Analysed, not closed: B7 stale-reaching-definition, variableIdentity/state-read key mismatch and call/intrinsic stateReads use-count checks are absent from current validate.js (stale/intervening checks removed by aa144ee2e to clear CI regressions). Same blocker as row 437."
+      }
+    ],
+    "outOfScopeFindings": [
+      {
+        "path": "js/semantics/ssa/validate.js",
+        "issue": "Validator no longer rejects a use killed by an intervening same-variable definition (B5 HEX-591 / B7 stale-reaching checks removed in aa144ee2e); the HEX-591 coverage loop is also duplicated verbatim (harmless).",
+        "evidence": "rows 437/438 notes"
+      },
+      {
+        "path": "js/semantics/compat/index.js",
+        "issue": "For a conditional branch with >2 targets and no fallthrough field, filterUnresolvedConditionalFallthrough treats targets[last] as the fallthrough while conditionalFallthroughTarget (=== 2) yields a synthesized continuation for conditionalFalseTargetByBlock; the two consumers disagree. Not exercised by any admitted lifter shape found here.",
+        "evidence": "static reading only"
+      },
+      {
+        "path": "js/cfg.js",
+        "issue": "nonDataInsns/lastNonDataInsnInRange (B8) is built and sorted on every buildCfg call but never used (dead O(N log N) work).",
+        "evidence": "static reading only"
+      },
+      {
+        "path": "js/controlflow.js tryAnalyzeGraphWasm / cpp cfg+loop engines",
+        "issue": "WASM path returns non-zero (cfg_analyze for a complete 200-node loop; hex_loop_analyze for nesting family n>=300, likely arena OOM) and silently falls back to JS (cfg:wasm_error) on both committed and fixed WASM. Results stay correct via JS, but WASM coverage of large graphs is absent.",
+        "evidence": "docs/audit/repro-pr-9993-j2-268.mjs fallbackNotes"
+      },
+      {
+        "path": "wasm/hex_engine.wasm, js/core/hex-engine-wasm.js",
+        "issue": "Generated engine must be regenerated by the generated-train owner to pick up the PR9993-B4-268 loop_engine.cpp accounting; until then default-engine walkSteps differ from the JS fallback.",
+        "evidence": "commit 48506b0fd"
+      }
+    ]
+  },
+  "round94": {
+    "parentHead": "96872f0dbf9c2b3d7a273ad2b1aed12fac5161d2",
+    "lane": "J3",
+    "closedRowIndexes": [
+      221,
+      222,
+      223,
+      224,
+      225,
+      228,
+      229,
+      233,
+      234,
+      235,
+      238,
+      242,
+      304,
+      305,
+      311,
+      312,
+      313,
+      314,
+      457,
+      462,
+      564
+    ],
+    "unresolvedBefore": 87,
+    "unresolvedAfter": 66,
+    "method": "Lane J3: per-row original batch patch recovery, exact current production code executed against the batch base/source behaviour (native C++, node, or replay under docs/audit/), static review recorded only where execution was impossible. Rows without adequate evidence stay open.",
+    "openRowNotes": [
+      {
+        "rowIndex": 243,
+        "note": "Unresolved: no bounded execution produced. Hunk mapping done: most hunks are present in live pe-loader-core.js (PE32 ordinal reserved bits, xdata epilog offset, x64 primary overlap/duplicate via emittedPrimaries, 32-bit reloc types, COFF value/section checks, delay/TLS/load-config truncated headers, exception remainder, reloc unsupported-type partial, GuardCF duplicate). Row 244 seededPrimaryBegins was superseded by B6 emittedPrimaries. TLS imageBase-range guard looks unreachable for parsePE-built images (static). Open semantic question, not resolved: live peInstructionAlignment() (B6 hunk) maps ARM64EC 0xa641/ARM64X 0xa64e to 1-byte alignment, while seedValidatedEntrypoint in js/binary/pe.js uses 4 and the TLS/GuardCF comments say they mirror it. Base rejected odd ARM64EC TLS/GuardCF targets, live accepts them; B8 tried to add 0xa64e->4 and 0x01c0->2. Needs a crafted-input replay plus a decision on ARM64EC mixed x64 code before repair."
+      },
+      {
+        "rowIndex": 244,
+        "note": "Unresolved: no bounded execution produced. Hunk mapping done: most hunks are present in live pe-loader-core.js (PE32 ordinal reserved bits, xdata epilog offset, x64 primary overlap/duplicate via emittedPrimaries, 32-bit reloc types, COFF value/section checks, delay/TLS/load-config truncated headers, exception remainder, reloc unsupported-type partial, GuardCF duplicate). Row 244 seededPrimaryBegins was superseded by B6 emittedPrimaries. TLS imageBase-range guard looks unreachable for parsePE-built images (static). Open semantic question, not resolved: live peInstructionAlignment() (B6 hunk) maps ARM64EC 0xa641/ARM64X 0xa64e to 1-byte alignment, while seedValidatedEntrypoint in js/binary/pe.js uses 4 and the TLS/GuardCF comments say they mirror it. Base rejected odd ARM64EC TLS/GuardCF targets, live accepts them; B8 tried to add 0xa64e->4 and 0x01c0->2. Needs a crafted-input replay plus a decision on ARM64EC mixed x64 code before repair."
+      },
+      {
+        "rowIndex": 317,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 318,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 319,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 322,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged. Row 322 additionally carries extensive round83/84 partial work; left for a dedicated proof lane."
+      },
+      {
+        "rowIndex": 329,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 483,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 486,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 487,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 493,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 494,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 511,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 512,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 514,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 545,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 546,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 547,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      },
+      {
+        "rowIndex": 548,
+        "note": "Not processed in the J3 time budget (rows prioritised: reviewed_unresolved first, then fewest edits). No evidence produced; status unchanged."
+      }
+    ],
+    "outOfScopeFindings": [
+      "js/decompiler/passes/stack-return-recovery.js resolveInner / shared instructionsBefore: row-less instructions sort last (row ?? -1), so a row-less matching stack store that follows a rowed matching store in the same block is never seen; the fail-closed row-less guard only triggers when no rowed store is found first. Same ordering as the historical hunk; production reachability of row-less stores not established.",
+      "js/decompiler/passes/stack-phi-recovery.js resolveStackBeforeInner accepts a row-less matching store as the reaching definition without the fail-closed guard used by stack-return recovery (consistent with original B5 hunk; asymmetric).",
+      "js/binary/source-loaders.js calls validateFatContainer(all) without { fat64 } (macho-core.js passes it); slice validation there already enforces tableEnd, so only the container-level minimum is weaker for FAT64 sources.",
+      "tools/validation/no-silent-catch.mjs baseline is stale at the PR head (counts decreased in files outside this lane).",
+      "js/binary/pe-loader-core.js peInstructionAlignment(): ARM64EC/ARM64X get alignment 1, inconsistent with pe.js seedValidatedEntrypoint (4) despite the mirror comments; candidate regression from the B6 refactor (row 243/244, unresolved)"
+    ]
   }
 }
