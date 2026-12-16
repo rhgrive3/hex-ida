@@ -4,6 +4,13 @@ const RULES = [
   ['project-query', /(project|annotation|comment|rename|プロジェクト|注釈|メモ)/i],
   ['trace-value', /(trace|data.?flow|value of|register|\bx\d+\b|\bw\d+\b|レジスタ|値.*どこ|由来|追跡)/i],
   ['explain-selection', /(selection|selected|this instruction|この命令|選択|選んだ|ハイライト)/i],
+  // Regression P1-S10-009 (tests/review-923-shard-08.test.mjs): in Japanese SOV
+  // order the searched-for object sits directly before the search verb, so
+  // 'ダメージ計算の関数を探して' asks for a function (expected 'find-function'),
+  // although its modifier '計算' made the find-behaviour rule below win.
+  // Only an immediate 関数/メソッド (を|は) + 探/特定 object qualifies;
+  // 'HPを増やす処理を特定して' still routes to find-behaviour.
+  ['find-function', /(?:関数|メソッド)[をは]?\s*(?:探|特定)/],
   ['find-behaviour', /(?:(?:where|locate|find|how|探|特定|どこ|どれ).*(?:increase|decrease|write|update|set|add|sub|check|calc|behavio|coin|gold|hp|health|damage|score|exp|gacha|ad|iap|purchase|speed|cooldown|処理|増|減|書き|更新|変更|計算|判定|保存|課金|広告|ガチャ|無敵)|(?:処理|増|減|書き|更新|変更|計算|判定).*(?:探|特定|どこ|どれ))/i],
   ['find-function', /(?:(?:find|locate|search|探|特定).*(?:function|method|関数|メソッド)|(?:関数|メソッド).*(?:探|特定))/i],
   ['explain-current-function', /(this function|current function|この関数|今の関数|what does.*function|関数.*何|関数.*説明)/i],
