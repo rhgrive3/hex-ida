@@ -51,6 +51,25 @@ for (const [id, mnemonic, operands] of [
   ['bad-msr-svcrza-3','msr','svcrza, #3'],
   ['bad-msr-svcrsmza-5','msr','svcrsmza, #5'],
   ['bad-msr-daifset-16','msr','daifset, #16'],
+  // PR9993-B8-457: DAIFSet/DAIFClr and the SVCR SM/ZA selectors exist only as
+  // MSR (immediate) PSTATE encodings; there is no MSR (register) or MRS form.
+  // The pre-fix base lifted `msr daifset, x0` / `mrs x0, svcrsm` as
+  // exact-with-intrinsic; both must fail closed as invalid operand shapes.
+  // Replay: docs/audit/repro-pr-9993-J3-457.mjs.
+  ['bad-msr-daifset-x0','msr','daifset, x0'],
+  ['bad-msr-daifclr-x1','msr','daifclr, x1'],
+  ['bad-msr-svcrsm-x0','msr','svcrsm, x0'],
+  ['bad-msr-svcrza-x0','msr','svcrza, x0'],
+  ['bad-msr-svcrsmza-xzr','msr','svcrsmza, xzr'],
+  ['bad-mrs-x0-daifset','mrs','x0, daifset'],
+  ['bad-mrs-x0-daifclr','mrs','x0, daifclr'],
+  ['bad-mrs-x0-svcrsm','mrs','x0, svcrsm'],
+  ['bad-mrs-x0-svcrza','mrs','x0, svcrza'],
+  ['bad-mrs-x0-svcrsmza','mrs','x0, svcrsmza'],
+  // SVCR CRm<3:1>=000 is unallocated; the historical 'svcrm' [0,1] domain is
+  // not admitted (no decoder produces that selector).
+  ['bad-msr-svcrm-0','msr','svcrm, #0'],
+  ['bad-msr-svcrm-1','msr','svcrm, #1'],
 ]) {
   const effects = lift(id, mnemonic, operands);
   assert.ok(effects, `${id}: system lifter escaped`);
