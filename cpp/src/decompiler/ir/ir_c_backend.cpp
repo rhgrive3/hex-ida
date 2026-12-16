@@ -1766,7 +1766,12 @@ struct LoweringCtx {
     // private frame as the actual transfer before reading it.
     const bool stacked = insts[idx].op == OP_CALL && private_stack_bytes &&
         site.outgoing_frame_bytes == frame_size && frame_size >= 32u && !(frame_size % 16u);
-    if (!site.pass_entry_vectors || (!stacked && !register_gp_bank(idx, site)) ||
+    // #10016 / 4938781448, test_eight_gp_fp_result. STR D0,[X19]
+    // needs the saved Q0 even with eight explicit GP arguments. No GP
+    // restore is necessary for that prefix, but Q0 is always saved.
+    const bool direct = insts[idx].op == OP_CALL && !site.outgoing_frame_bytes &&
+        !site.unprototyped_stack_args_unknown && site.bridge_gp_prefix <= 8u;
+    if (!site.pass_entry_vectors || (!stacked && !direct) ||
         !call_ret_plans || !value_uses || value_uses[idx]) return false;
     const auto& plan = call_ret_plans->get(idx);
     return plan.kind == kRetPlanSingleFp && plan.piece_count == 1u &&

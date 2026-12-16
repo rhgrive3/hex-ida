@@ -8711,6 +8711,91 @@ static void test_stack_fp_result() {
   }
 }
 
+static void run_entry_probe(const char* text, const char* assembly, bool local_write,
+                            const char* first_symbol);
+
+// #10016 / 4938781448. The first BL returns a NaN payload in Q0.
+// The second consumes that lane, clobbers it and writes an X8 result.
+static void run_fp_result_probe(const char* text, bool single, bool forwarded) {
+  std::string probe = R"asm(
+.text
+.globl _start, FIRST
+_start:
+  sub sp, sp, #16
+  str xzr, [sp]
+  mov x0, sp
+  mov x1, #41
+  mov x7, #19
+  bl fp_entry
+  cmp x0, #61
+  b.ne 1f
+  ldr x0, [sp]
+#if BEFORE
+  ldr w1, =0x7fc00051
+#else
+  ldr x1, =0x7ff800007fc00051
+#endif
+  cmp x0, x1
+  cset x0, ne
+  b 2f
+1: mov x0, #1
+2: mov x8, #93
+  svc #0
+FIRST:
+  cmp x0, #41
+  b.ne 1b
+)asm";
+  probe += forwarded ? "cmp x7, #19\n" : "cmp x7, #41\n";
+  probe += R"asm(
+  b.ne 1b
+  ldr x9, =0x7ff800007fc00051
+  fmov d0, x9
+  mov x0, #57
+  ret
+.globl sub_100130, sub_100148
+sub_100130:
+sub_100148:
+  fmov x9, d0
+  ldr x10, =0x7ff800007fc00051
+  cmp x9, x10
+  b.ne 1b
+  movi v0.16b, #0
+  mov x9, #61
+  str x9, [x8, #24]
+  ret
+)asm";
+  run_entry_probe(text, probe.c_str(), single, forwarded ? "sub_10009C" : "sub_1000B4");
+}
+
+// #10016 / 4938781448. With all GP arguments explicit, a direct BL
+// still writes the saved vector bank. Store S0/D0 before the next BL.
+static void test_eight_gp_fp_result() {
+  for (unsigned mode = 0u; mode < 4u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(64u), 0xa9024ff4u, 0xa9037bfdu, enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u), enc_mov_x(0u, 1u), enc_mov_x(1u, 2u), enc_mov_x(2u, 3u),
+        enc_mov_x(3u, 4u), enc_mov_x(4u, 5u), enc_mov_x(5u, 6u), enc_mov_x(6u, 7u),
+        enc_mov_x(7u, 0u), enc_bl(32),
+        mode == 1u ? 0xbd000260u : mode == 2u ? 0xfd000261u : 0xfd000260u,
+        mode == 3u ? 0xf9000660u : 0xd503201fu,
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
+        0xa9437bfdu, 0xa9424ff4u, enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    const auto status = recompile_x8_calls(words, r, nullptr, kBase, "fp_entry");
+    if (mode >= 2u) { // D1 or a live X0.
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    run_fp_result_probe(r.text, mode == 1u, false);
+    const auto* call = std::strstr(r.text, "_x8_gp8(a2, a3, a4, a5, a6, a7, a8, a2,");
+    CHECK(call && !std::strstr(call + 1u, "_x8_gp8("));
+    const auto* bits = std::strstr(call, mode ? "uint32_t from; float to;" : "uint64_t from; double to;");
+    CHECK(bits && std::strstr(bits, ".from = in_q0_q3.v0"));
+    CHECK(std::strstr(bits, "*a1 = "));
+  }
+}
+
 // #10016, corpus 3594. BL writes both X0 and Q0, but only S0 or D0
 // is stored. Extract its raw low bits before the next BL reuses Q0.
 static void test_register_fp_result() {
@@ -8724,8 +8809,18 @@ static void test_register_fp_result() {
         enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(64), enc_ldr_x_sp(0u, 24u),
         0xa9437bfdu, 0xa9424ff4u, enc_add_sp(64u), enc_ret()};
     IrV2Result r{};
-    const auto status = recompile_x8_calls(words, r);
-    if (mode >= 2u) {  // D1, an unbound target, no bank, or simultaneous X0 use.
+    const auto status = recompile_x8_calls(words, r, nullptr, kBase, "fp_entry");
+    // #10016 / 4938781448. With no preceding call X1..X7 are
+    // forwarded directly. The vector bank is still saved after BL.
+    if (mode == 4u) {
+      CHECK(status == HEX_OK && r.validate.ok && r.text);
+      const auto* call = std::strstr(r.text, "_x8_gp8(a2, a2, a3, a4, a5, a6, a7, a8,");
+      CHECK(call && !std::strstr(call + 1u, "_x8_gp8("));
+      CHECK(std::strstr(call, ".from = in_q0_q3.v0"));
+      run_fp_result_probe(r.text, false, true);
+      continue;
+    }
+    if (mode >= 2u) {  // D1, an unbound target, or simultaneous X0 use.
       CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
       continue;
     }
@@ -9800,6 +9895,7 @@ int main() {
   test_register_gp_results();
   test_eight_gp_results();
   test_stack_fp_result();
+  test_eight_gp_fp_result();
   test_register_fp_result();
   test_x8_capture_join();
   test_local_x8_capture_join();
