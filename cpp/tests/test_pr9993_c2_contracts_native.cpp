@@ -8,6 +8,7 @@
 
 #include "../src/engine_runtime.hpp"
 #include "../src/targets/arm64_decode.hpp"
+#include "../include/hex_type_system.hpp"
 
 extern "C" uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi);
@@ -108,7 +109,33 @@ static void arm64_retaasppc_imm16() {
   }
 }
 
+// Row 26 (PR9993-B8-26): bump allocations honour the requested alignment as an absolute
+// address (the batch-8 base aligned only the slot-relative offset, so align > 64 depended on
+// where the linker placed the 64-byte aligned host backing). Desktop-tier switches stay
+// fail-closed on the 8 MiB native backing (main contract; the batch-8 original grew the
+// backing to the desktop size instead).
+static void type_arena_alignment_and_profile() {
+  test(hex_type_arena_init() == HEX_OK, "type arena init");
+  test(hex_set_runtime_profile(HEX_PROFILE_DESKTOP) == HEX_ERR_RESOURCE_LIMIT &&
+           hex_get_runtime_profile() == HEX_PROFILE_MOBILE,
+       "desktop profile rejected on mobile-sized native backing");
+  for (uint32_t slot : {5u, 6u, 7u, 8u}) {
+    hex_type_arena_reset_slot(slot);
+    for (uint32_t align : {1u, 2u, 8u, 64u, 128u, 256u, 4096u, 65536u}) {
+      uint8_t* odd = hex_type_arena_bump_alloc(slot, 3u, 1u);
+      uint8_t* p = hex_type_arena_bump_alloc(slot, 24u, align);
+      test(odd != nullptr && p != nullptr, "bump allocation succeeds");
+      test(p == nullptr || (reinterpret_cast<uintptr_t>(p) & (align - 1u)) == 0u,
+           "bump allocation absolutely aligned");
+      test(p == nullptr || odd == nullptr || p >= odd + 3, "aligned allocation after previous bytes");
+    }
+    test(hex_type_arena_bump_alloc(slot, 8u, 3u) == nullptr, "non power-of-two alignment rejected");
+    hex_type_arena_reset_slot(slot);
+  }
+}
+
 int main() {
+  type_arena_alignment_and_profile();
   arm64_retaasppc_imm16();
   engine_probe_scratch();
   engine_rewrite_aliasing();
