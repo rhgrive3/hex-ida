@@ -245,6 +245,14 @@ uint32_t hex_infer_arm64_abi_v2(
   uint32_t written_fp = 0u;
   uint32_t stack_frame_bytes = 0u;
   uint32_t stack_arg_bytes = 0u;
+  // PR9993-B9-7b: live SP position, in bytes below the entry SP (negative once
+  // the frame is released). stack_frame_bytes stays the reported allocation
+  // total; stack-argument offsets are taken against sp_depth. With
+  // `sub sp,sp,#16; ldr x9,[sp],#16; ldr x10,[sp]` the second load reads
+  // entry-SP+0, so stack_arg_bytes must be 8; measuring it against the frame
+  // total (16) gave 0. Regression: cpp/tests/test_pr9993_c2_contracts_native.cpp
+  // abi_scan_post_index().
+  int64_t sp_depth = 0;
   uint32_t gp_saved_to_stack = 0u;
   uint32_t fp_saved_to_stack = 0u;
   uint8_t has_frame = 0u;
@@ -255,10 +263,10 @@ uint32_t hex_infer_arm64_abi_v2(
   uint8_t variadic_evidence = 0u;
 
   auto record_stack_arg_load = [&](uint8_t base_reg, int32_t disp, uint32_t width) {
-    if (base_reg == 31u && disp >= 0) {
-      const uint32_t udisp = static_cast<uint32_t>(disp);
-      if (udisp >= stack_frame_bytes) {
-        const uint32_t end_off = (udisp - stack_frame_bytes) + width;
+    if (base_reg == 31u) {
+      const int64_t rel = static_cast<int64_t>(disp) - sp_depth;
+      if (rel >= 0 && rel <= 0xFFFFFFFFll - width) {
+        const uint32_t end_off = static_cast<uint32_t>(rel) + width;
         if (end_off > stack_arg_bytes) stack_arg_bytes = end_off;
       }
     } else if (base_reg == 29u && has_frame != 0u && disp >= 16) {
@@ -275,6 +283,11 @@ uint32_t hex_infer_arm64_abi_v2(
     uint32_t sub_bytes = 0u;
     if (hex::arm64::is_sub_sp_imm(w, sub_bytes)) {
       stack_frame_bytes += sub_bytes;
+      sp_depth += sub_bytes;
+    } else if ((w & 0xFF8003FFu) == 0x910003FFu) {
+      // PR9993-B9-7b: `add sp, sp, #imm` releases frame bytes.
+      const uint32_t imm12 = (w >> 10) & 0xFFFu;
+      sp_depth -= ((w >> 22) & 1u) ? static_cast<int64_t>(imm12) << 12 : static_cast<int64_t>(imm12);
     }
 
     // Detect taking address of caller stack area (Darwin va_start / stack-arg pointer).
@@ -303,7 +316,10 @@ uint32_t hex_infer_arm64_abi_v2(
         // immediate as the access offset gave 24. Regression:
         // cpp/tests/test_pr9993_c2_contracts_native.cpp abi_scan_post_index().
         record_stack_arg_load(mem.rn, mem.is_post_index ? 0 : mem.disp, mem.width);
-      } else {
+      }
+      // PR9993-B9-7b: pre/post-index writeback to SP moves the live SP after the access.
+      if (mem.rn == 31u && mem.writeback) sp_depth -= mem.disp;
+      if (mem.is_store) {
         if (mem.rn == 31u || (mem.rn == 29u && has_frame != 0u)) {
           is_stack_spill_store = true;
           if (!mem.is_float && mem.rt < 8u && (written_gp & (1u << mem.rt)) == 0u) {
@@ -322,7 +338,10 @@ uint32_t hex_infer_arm64_abi_v2(
           // PR9993-B9-7: LDP post-index (mode 1) also reads at [Rn].
           // `ldp x9, x10, [sp], #16` (0xa8c12be9) -> 16 bytes, not 32.
           record_stack_arg_load(rn, ldp_mode == 1u ? 0 : disp, pair_bytes);
-        } else {
+        }
+        // PR9993-B9-7b: LDP/STP pre/post-index writeback to SP moves the live SP.
+        if (rn == 31u && (ldp_mode == 1u || ldp_mode == 3u)) sp_depth -= disp;
+        if (!ldp_load) {
           if (rn == 31u && ldp_mode == 3u && disp < 0) {
             stack_frame_bytes += static_cast<uint32_t>(-disp);
           }

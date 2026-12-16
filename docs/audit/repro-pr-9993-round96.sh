@@ -46,7 +46,10 @@ abi_scan() {
   stage "$rev" "$d" cpp/src/analysis/abi_param_scanner.cpp
   g++ "${CXXFLAGS[@]}" -I"$d/cpp/include" -I"$d/cpp/src" "$AUD/repro-pr-9993-row6-7-abi-scan.cpp" \
     "$d/cpp/src/analysis/abi_param_scanner.cpp" -o "$d/bin"
-  "$d/bin" | sed "s/^/$name /" || echo "$name SANITIZER_ABORT"
+  local rc=0
+  "$d/bin" > "$d/out.txt" 2> "$d/err.txt" || rc=$?
+  sed "s/^/$name /" "$d/out.txt"
+  if [ "$rc" -ne 0 ]; then echo "$name SANITIZER_ABORT rc=$rc"; fi
 }
 
 # Rows 8-10: hexsig_engine.cpp (B4, B6, B8).
@@ -57,8 +60,14 @@ hexsig() {
   stage "$rev" "$d" cpp/src/analysis/hexsig_engine.cpp
   g++ "${CXXFLAGS[@]}" -I"$d/cpp/include" -I"$d/cpp/src/analysis" "$AUD/repro-pr-9993-row8-10-hexsig.cpp" \
     "$d/cpp/src/analysis/hexsig_engine.cpp" -o "$d/bin"
-  "$d/bin" 2> "$d/err.txt" | sed "s/^/$name /" || true
-  grep -q "runtime error" "$d/err.txt" && echo "$name SANITIZER_ABORT $(grep -m1 -o 'runtime error: [a-z ]*' "$d/err.txt")" || true
+  # The exit status decides the abort; the stderr excerpt is only a hint.
+  # (T4 runs last, so revisions without the alignment guard abort after T1-T6.)
+  local rc=0
+  "$d/bin" > "$d/out.txt" 2> "$d/err.txt" || rc=$?
+  sed "s/^/$name /" "$d/out.txt"
+  if [ "$rc" -ne 0 ]; then
+    echo "$name SANITIZER_ABORT rc=$rc $(grep -m1 -oE 'runtime error: [a-z ]*|AddressSanitizer: [a-z-]*' "$d/err.txt" || true)"
+  fi
 }
 
 echo "# rows 1-5 abi classifier"

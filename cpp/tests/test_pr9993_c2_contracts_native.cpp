@@ -139,7 +139,7 @@ static void type_arena_alignment_and_profile() {
 // Row 7 (PR9993-B9-7): post-index loads read at [Rn]; the writeback immediate is not
 // the access offset. Encodings from llvm-mc-18 -show-encoding. stack_arg_bytes is the
 // uint32 at byte offset 36 of HexArm64AbiScanV2 (static_assert in abi_param_scanner.cpp).
-static uint32_t abi_scan_stack_arg_bytes(std::initializer_list<uint32_t> words) {
+static uint32_t abi_scan_field(std::initializer_list<uint32_t> words, uint32_t field_off) {
   uint8_t code[64]{};
   uint32_t n = 0u;
   for (uint32_t w : words) {
@@ -148,8 +148,11 @@ static uint32_t abi_scan_stack_arg_bytes(std::initializer_list<uint32_t> words) 
   alignas(8) uint8_t out[128]{};
   if (hex_infer_arm64_abi_v2(code, n, out, sizeof out) != 1u) return 0xffffffffu;
   uint32_t v = 0u;
-  std::memcpy(&v, out + 36, sizeof v);
+  std::memcpy(&v, out + field_off, sizeof v);
   return v;
+}
+static uint32_t abi_scan_stack_arg_bytes(std::initializer_list<uint32_t> words) {
+  return abi_scan_field(words, 36u);
 }
 static void abi_scan_post_index() {
   const uint32_t ret = 0xd65f03c0u;
@@ -160,6 +163,21 @@ static void abi_scan_post_index() {
   test(abi_scan_stack_arg_bytes({0xf9400be9u, ret}) == 24u, "ldr x9, [sp, #16] reads sp+16");
   test(abi_scan_stack_arg_bytes({0xf8410fe9u, ret}) == 24u, "ldr x9, [sp, #16]! reads sp+16");
   test(abi_scan_stack_arg_bytes({0xa9412be9u, ret}) == 32u, "ldp x9, x10, [sp, #16] reads sp+16");
+  // PR9993-B9-7b (review of 14f7a124d): writeback to SP moves the live SP for later loads.
+  const uint32_t sub16 = 0xd10043ffu, add16 = 0x910043ffu, str_x0 = 0xf90003e0u;
+  test(abi_scan_stack_arg_bytes({sub16, str_x0, 0xf84107e9u, 0xf94003eau, ret}) == 8u,
+       "sub sp,#16; str; ldr x9,[sp],#16; ldr x10,[sp] -> entry-sp+0 (8 bytes)");
+  test(abi_scan_field({sub16, str_x0, 0xf84107e9u, 0xf94003eau, ret}, 32u) == 16u,
+       "reported stack_frame_bytes stays the allocation total (16)");
+  test(abi_scan_stack_arg_bytes({sub16, add16, 0xf94003eau, ret}) == 8u,
+       "sub sp,#16; add sp,#16; ldr x10,[sp] -> 8 bytes");
+  test(abi_scan_stack_arg_bytes({sub16, 0xa8c12be9u, 0xf94007ebu, ret}) == 16u,
+       "sub sp,#16; ldp x9,x10,[sp],#16; ldr x11,[sp,#8] -> 16 bytes");
+  test(abi_scan_stack_arg_bytes({0xd14007ffu, 0x914007ffu, 0xf94003eau, ret}) == 8u,
+       "sub/add sp,#1,lsl#12 balance -> 8 bytes");
+  // Negative control: an ordinary frame epilogue reads only the frame, not stack arguments.
+  test(abi_scan_stack_arg_bytes({0xa9bf7bfdu, 0x910003fdu, 0xa8c17bfdu, ret}) == 0u,
+       "stp x29,x30,[sp,#-16]!; mov x29,sp; ldp x29,x30,[sp],#16 -> 0");
 }
 
 int main() {

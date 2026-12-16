@@ -363,7 +363,7 @@
         "scope": "batch 7 original diff 64aa023df..53890d15dd9f -- cpp/src/analysis/abi_param_scanner.cpp",
         "baseBlob": "cae4fb6f90acb79e233c90d6e5af057d21933e12",
         "originalBlob": "6fbc115711f7103ade94fd8fe0f0eb10b739abf2",
-        "testedBlob": "9f8869df3811d8fb74242d5f5e71a34a664338f2",
+        "testedBlob": "f34c0fda10d4139d8bd043cbb13d931a15155011",
         "replay": "docs/audit/repro-pr-9993-row6-7-abi-scan.cpp",
         "runner": "docs/audit/repro-pr-9993-round96.sh",
         "matrix": "B7 matrix for hex_infer_arm64_abi_v2: `stp x29,x30,[sp,#-32]!; ldr x9,[sp,#48]` (P6) gives frame=32, stack_arg_bytes=24 in the B7 source and live; the base gives frame=0, stack_arg_bytes=56"
@@ -376,13 +376,13 @@
       "priorStatus": "review",
       "unresolvedEdits": 11,
       "status": "bounded_execution_repaired_round96",
-      "note": "Repaired in this round: post-index loads read at [Rn] before writeback. `ldr x9,[sp],#16` (P1) now gives 8, `ldp x9,x10,[sp],#16` (P2) 16 and `ldr w9,[sp],#4` (P5) 4. These match the B9 source; live and the base gave 24/32/8. The controls are unchanged: offset (P3) and pre-index (P4) give 24, LDP offset gives 32. Regression: cpp/tests/test_pr9993_c2_contracts_native.cpp abi_scan_post_index(), which fails 3 checks (174/177) without the fix. The B9 v1 pre-index frame accounting was already retained (P6). The JS fallback js/analysis/wasm-abi-scanner.js already used effDisp.",
+      "note": "Repaired in this round: post-index loads read at [Rn] before writeback. `ldr x9,[sp],#16` (P1) now gives 8, `ldp x9,x10,[sp],#16` (P2) 16 and `ldr w9,[sp],#4` (P5) 4. These match the B9 source; live and the base gave 24/32/8. The controls are unchanged: offset (P3) and pre-index (P4) give 24, LDP offset gives 32. Regression: cpp/tests/test_pr9993_c2_contracts_native.cpp abi_scan_post_index(), which fails 3 checks (174/177) without the fix. The B9 v1 pre-index frame accounting was already retained (P6). The JS fallback js/analysis/wasm-abi-scanner.js already used effDisp. Follow-up from the review of 14f7a124d (PR9993-B9-7b): the scanner now tracks the live SP separately from the reported frame size, so SP writeback (pre/post-index LDR/STR/LDP/STP) and add sp,sp,#imm move it for later loads. `sub sp,#16; str x0,[sp]; ldr x9,[sp],#16; ldr x10,[sp]` gives 8, where the previous fix gave 0. Four checks fail before this follow-up; an ordinary stp/ldp frame epilogue stays at 0.",
       "round96Evidence": {
         "parentHead": "a8cb09e6788f361676de6ab048b4d24a1b2b5430",
         "scope": "batch 9 original diff a9730140e..a38f600c5983 -- cpp/src/analysis/abi_param_scanner.cpp",
         "baseBlob": "cae4fb6f90acb79e233c90d6e5af057d21933e12",
         "originalBlob": "445471565ce03cf3e77091da0824399d67ff4fe9",
-        "testedBlob": "9f8869df3811d8fb74242d5f5e71a34a664338f2",
+        "testedBlob": "f34c0fda10d4139d8bd043cbb13d931a15155011",
         "replay": "docs/audit/repro-pr-9993-row6-7-abi-scan.cpp",
         "runner": "docs/audit/repro-pr-9993-round96.sh",
         "matrix": "Repaired in this round: post-index loads read at [Rn] before writeback"
