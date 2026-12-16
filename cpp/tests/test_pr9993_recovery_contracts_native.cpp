@@ -5,6 +5,7 @@
 #include "hex_core/hex_core.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 
 static int checks;
@@ -86,7 +87,6 @@ static void chunks() {
     count = 987;
     auto code = hex_func_chunk_merge_cfg_ranges(owner, 0, measure ? nullptr : ranges, 4, &count);
     test(code == HEX_ERR_RESOURCE_LIMIT, "raw-offset overflow");
-    std::printf("overflow[%u]: count=%u\n", measure, count);
     test(count == 0, "invalid concatenated size invalidates count, unlike output truncation");
   }
 }
@@ -120,6 +120,12 @@ int main(int argc, char **argv) {
     return failed ? 1 : 0;
   }
   if (argc != 2) return 2;
+  // Match the B7 audit row (43) without changing the existing A selectors.
+  if (std::strcmp(argv[1], "43") == 0) {
+    pointer_spans();
+    std::printf("B43: checks=%d failed=%d\n", checks, failed);
+    return failed ? 1 : 0;
+  }
   switch (std::atoi(argv[1])) {
     case 87: abi(); break;
     case 88: case 89: chunks(); break;
