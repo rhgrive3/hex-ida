@@ -336,9 +336,56 @@ void test_ssa_types_int64_min_offset_rows_78_79() {
   }
 }
 
+// #9993 B4/69 + B7/70: switch cases occupy the PHI-argument pool even
+// when all case values map to a single deduplicated successor. A back
+// edge to the entry also has a virtual (caller) PHI input.
+void test_switch_with_entry_phis_rows_69_70() {
+  static uint32_t targets[65536];
+  const uint32_t words[] = {0x94000008u, 0xD61F0260u, kRet};  // call; switch (x19); return
+  for (bool loop : {false, true}) {
+    for (bool optimize : {false, true}) {
+      for (uint32_t n : {1u, 420u, 524u, 525u, 65535u, 65536u}) {
+        for (uint32_t i = 0; i < n; ++i) targets[i] = loop ? 0u : 2u;
+        hex::Arena arena;
+        arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+        SsaSwitchHint hint{};
+        hint.br_word_idx = 1;
+        hint.target_idxs = targets;
+        hint.target_count = n;
+        SsaBuildOptions opts{};
+        opts.switch_hint_count = 1;
+        opts.switch_hints = &hint;
+        opts.run_optimize = optimize;
+        SsaFunction fn{};
+        const auto status = build_and_optimize_arm64_ssa(arena, words, 3, kBase, &opts, &fn);
+        if (n > UINT16_MAX) {
+          CHECK(status == HEX_ERR_RESOURCE_LIMIT);
+          continue;
+        }
+        CHECK(status == HEX_OK);
+        CHECK(fn.num_edges == 1 && fn.terms[0].op == TERM_SWITCH);
+        CHECK(fn.switch_target_counts[0] == n && fn.num_phi_args <= fn.phi_arg_cap);
+        const auto id = inst_at(fn, 1u, OP_SWITCH);
+        CHECK(id < fn.num_insts);
+        const auto& sw = fn.insts[id];
+        CHECK(sw.phi_cnt == n && sw.phi_off + n == fn.num_phi_args);
+        CHECK((sw.phi_off > 0) == loop);
+        const int32_t dest = loop ? 0 : 1;
+        for (uint32_t k : {0u, n / 2, n - 1}) {
+          const auto& label = fn.switch_targets[0][k];
+          CHECK(label.value == k && label.target_block == dest);
+          const auto& arg = fn.phi_args[sw.phi_off + k];
+          CHECK(arg.pred_blk == k && arg.val == static_cast<uint32_t>(dest));
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_switch_with_entry_phis_rows_69_70();
   test_pac_decode_rows_51_52_53();
   test_simd_binop_read_width_row_72();
   test_call_abi_rows_74_75_76_77();

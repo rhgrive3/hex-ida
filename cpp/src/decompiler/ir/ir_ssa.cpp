@@ -2455,10 +2455,8 @@ HexStatus build_arm64_ssa(
   uint64_t phi_cap_raw = ((phi_cap_a > phi_cap_b) ? phi_cap_a : phi_cap_b) + clobber_phi_args;
   if (phi_cap_join > phi_cap_raw) phi_cap_raw = phi_cap_join;
   if (phi_cap_raw > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
-  out->phi_arg_cap = static_cast<uint32_t>(phi_cap_raw);
 
   out->insts = arena.alloc<IrInst>(out->inst_cap);
-  out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
   out->terms = hex::arena_alloc_zeroed<BlockTerm>(arena, nb);
   const SsaSwitchTarget** sw_targets_arr = hex::arena_alloc_zeroed<const SsaSwitchTarget*>(arena, nb);
   uint32_t* sw_counts_arr = hex::arena_alloc_zeroed<uint32_t>(arena, nb);
@@ -2468,6 +2466,7 @@ HexStatus build_arm64_ssa(
   out->switch_targets = sw_targets_arr;
   out->switch_target_counts = sw_counts_arr;
   out->switch_defaults = sw_defaults_arr;
+  uint64_t switch_args = 0u;
   for (uint32_t b = 0u; b < real_nb; ++b) {
     const uint32_t last_idx = out->blk_end[b] - 1u;
     if (out->dec[last_idx].kind != DEC_BR) continue;
@@ -2483,10 +2482,26 @@ HexStatus build_arm64_ssa(
     }
     sw_targets_arr[b] = stgts;
     sw_counts_arr[b] = sh->target_count;
+    if (out->cfg.reachable_mask[b]) switch_args += sh->target_count;
     sw_defaults_arr[b] = (sh->default_idx >= 0 && static_cast<uint32_t>(sh->default_idx) < word_count)
                              ? static_cast<int32_t>(out->insn_to_blk[static_cast<uint32_t>(sh->default_idx)])
                              : -1;
   }
+  // PR #9993 B4/B7: OP_SWITCH shares phi_args, but its case labels are
+  // not deduplicated like CFG successors. An entry backedge also needs
+  // the implicit caller input: add both edges for a single predecessor
+  // (not yet a join), or just that input for an already-counted join.
+  // Use existing headroom first; ordinary non-switch functions are unchanged.
+  // Regression: test_switch_with_entry_phis_rows_69_70.
+  if (switch_args != 0u) {
+    const uint32_t preds = out->pred_off[1] - out->pred_off[0];
+    const uint32_t extra_edges = preds == 0u ? 0u : (preds == 1u ? 2u : 1u);
+    const uint64_t needed = (static_cast<uint64_t>(join_edges) + extra_edges) * nslots + switch_args;
+    if (needed > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
+    if (needed > phi_cap_raw) phi_cap_raw = needed;
+  }
+  out->phi_arg_cap = static_cast<uint32_t>(phi_cap_raw);
+  out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
   if (out->terms) {
     for (uint32_t b = 0u; b < nb; ++b) {
       out->terms[b].val = kNoVal;

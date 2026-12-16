@@ -24,7 +24,7 @@
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
-    "unresolved": 25,
+    "unresolved": 20,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -176,7 +176,10 @@
     "bounded_execution_retained_round99": 1,
     "contract_reconciled_round99": 2,
     "contract_reconciled_round100": 4,
-    "bounded_execution_retained_round100": 1
+    "bounded_execution_retained_round100": 1,
+    "bounded_execution_repaired_round101": 2,
+    "bounded_execution_retained_round101": 1,
+    "contract_reconciled_round101": 2
   },
   "batches": {
     "4": {
@@ -1546,7 +1549,21 @@
       "blob": "2d3283a6b6d595f89476706033495e273afd84c6",
       "priorStatus": "review",
       "unresolvedEdits": 14,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round101",
+      "note": "B4 CLZ/CLS fold on returned SSA constants: 20/40 correct on base, 40/40 on isolated source and current. Rechecked copy-through-RET, dead term sentinels and 512-word NOP capacity 5376/4352 -> 512/512. Fixed OP_SWITCH sharing phi_args without label capacity: 525 duplicate case labels previously failed, now preserve all cases through 65535, reject 65536. Registered lane C1 failed before, passes 403 checks normally and under ASan/UBSan after.",
+      "round101Evidence": {
+        "head": "9528d8aa39965dacf3085bf1cbbf522908dfc995",
+        "baseBlob": "e4bef332325b524758c88398a77e7cda0a74d2b7",
+        "sourceBlob": "efafa9972be2fdfa03d8f481e23d60207333334b",
+        "previousPrBlob": "2d3283a6b6d595f89476706033495e273afd84c6",
+        "testedBlob": "871c4cd33f8eec1d336d020466cd3ce6683aed30",
+        "replay": "docs/audit/repro-pr-9993-cpp-ssa.sh",
+        "replayBlob": "ffe901e18a7c47c4984f48beb5008d565484435f",
+        "driver": "docs/audit/repro-pr-9993-cpp-ssa.cpp",
+        "driverBlob": "c9d77deb8b35e725c24a3dd6bb0d874296ab75f1",
+        "test": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "testBlob": "e792698cee337bac59d1f60b633acde3ab084bdc"
+      }
     },
     {
       "batch": 7,
@@ -1554,7 +1571,21 @@
       "blob": "2d3283a6b6d595f89476706033495e273afd84c6",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round101",
+      "note": "B7 loop entry: 0/4 to 4/4 with virtual caller+actual backedge feeding x0/x19, both optimization settings, tested by tracing SUB operands. For one loop predecessor and 420 switch labels, B7 accepted but prior PR lost capacity (108 + 420 > 524 slots); current reserves 552. Extra capacity only when reachable cases require it; plain NOP capacity unchanged. Verified 1/420/524/525/65535 and over-limit 65536 with/without loop and optimization.",
+      "round101Evidence": {
+        "head": "9528d8aa39965dacf3085bf1cbbf522908dfc995",
+        "baseBlob": "005d3b1d69b94288f27c95cb65b3e1f62a2f77d8",
+        "sourceBlob": "d0a3c07692d7c4b8fafd4d88a99704a3333a8c97",
+        "previousPrBlob": "2d3283a6b6d595f89476706033495e273afd84c6",
+        "testedBlob": "871c4cd33f8eec1d336d020466cd3ce6683aed30",
+        "replay": "docs/audit/repro-pr-9993-cpp-ssa.sh",
+        "replayBlob": "ffe901e18a7c47c4984f48beb5008d565484435f",
+        "driver": "docs/audit/repro-pr-9993-cpp-ssa.cpp",
+        "driverBlob": "c9d77deb8b35e725c24a3dd6bb0d874296ab75f1",
+        "test": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "testBlob": "e792698cee337bac59d1f60b633acde3ab084bdc"
+      }
     },
     {
       "batch": 8,
@@ -1562,7 +1593,22 @@
       "blob": "2d3283a6b6d595f89476706033495e273afd84c6",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round101",
+      "note": "B8 seeded PHIs at entry: 0/4 on base, 4/4 on isolated source and current; explicit caller and SUB backedge values. FCVT mode/signedness across 32/64-bit FP and GP: 8/40 -> 40/40, packed source replaced by canonical mode on live. Also reran graph replay: 18 typed call DCE root cases and 162 ABI-mask combinations per phase including Swift x20..22; switch/entry capacity recovered without losing root behavior.",
+      "round101Evidence": {
+        "head": "9528d8aa39965dacf3085bf1cbbf522908dfc995",
+        "baseBlob": "005d3b1d69b94288f27c95cb65b3e1f62a2f77d8",
+        "sourceBlob": "35f888f577c180cbafde0b879008416ddaed98cf",
+        "previousPrBlob": "2d3283a6b6d595f89476706033495e273afd84c6",
+        "testedBlob": "871c4cd33f8eec1d336d020466cd3ce6683aed30",
+        "replay": "docs/audit/repro-pr-9993-cpp-ssa.sh",
+        "replayBlob": "ffe901e18a7c47c4984f48beb5008d565484435f",
+        "driver": "docs/audit/repro-pr-9993-cpp-ssa.cpp",
+        "driverBlob": "c9d77deb8b35e725c24a3dd6bb0d874296ab75f1",
+        "test": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+        "testBlob": "e792698cee337bac59d1f60b633acde3ab084bdc",
+        "otherReplay": "docs/audit/repro-pr-9993-cpp-graphs.sh"
+      }
     },
     {
       "batch": 9,
@@ -2233,7 +2279,18 @@
       "blob": "46be5dfdd6ce3478541f0dac95fbf7742e811f07",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "contract_reconciled_round101",
+      "note": "B4 base/source/current x86 display host replay, same surrounding sources. Three 32 KiB-adjacent padded functions retain the final assignment only after base. All three 4095-4097 slot counts agree on the boundary after base; source returns RESOURCE_LIMIT and current UNSUPPORTED without a partial body at 4097. In-instruction targets no longer become bogus external calls; an external target stays external. Three distinct real 1-byte NOP entry points, rejected by B4 coalescing, are correctly recovered by current. Native ASan+UBSan with leak detection disabled under ptrace.",
+      "round101Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- cpp/src/targets/x86_64_decomp.cpp",
+        "baseBlob": "77df8cd79057984bcc6dfb5843fad5cf05fd7daf",
+        "originalBlob": "9f51de020002e4a98af0d02de713eb35fb967f12",
+        "testedBlob": "46be5dfdd6ce3478541f0dac95fbf7742e811f07",
+        "replay": "docs/audit/repro-pr-9993-row102-103-display.cpp",
+        "matrix": "B4 base/source/current x86 display host replay, same surrounding sources. Three 32 KiB-adjacent padded functions retain the final assignment only after base. All three 4095-4097 slot counts agree on the boundary after base; source returns RESOURCE_LIMIT and current UNSUPPORTED without a partial body at 4097. In-instruction targets no longer become bogus external calls; an external target stays external. Three distinct real 1-byte NOP entry points, rejected by B4 coalescing, are correctly recovered by current. Native ASan+UBSan with leak detection disabled under ptrace.",
+        "runner": "docs/audit/repro-pr-9993-row102-103-display.sh"
+      }
     },
     {
       "batch": 8,
@@ -2241,7 +2298,18 @@
       "blob": "46be5dfdd6ce3478541f0dac95fbf7742e811f07",
       "priorStatus": "review",
       "unresolvedEdits": 7,
-      "status": "unresolved"
+      "status": "contract_reconciled_round101",
+      "note": "B8 base/source/current x86 display host replay. 14 self-contained generated arithmetic C functions x 121 inputs/revision compiled by cc -std=c11 -O1: MOVZX byte and halfword, old CMOV destination argument, true/false 32-bit and 64-bit CMOV, ADD carry to SETB/SETAE/JB/CMOVB, NOP and jump forwarding, immediate ADD, and overwritten flags. Reproduces base discrepancies; source and current satisfy the unsigned arithmetic oracle with current explicit CF instead of B8 comparison temps. Only emitted arithmetic C executed, not input bytes; native ASan+UBSan with leak detection disabled.",
+      "round101Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- cpp/src/targets/x86_64_decomp.cpp",
+        "baseBlob": "77df8cd79057984bcc6dfb5843fad5cf05fd7daf",
+        "originalBlob": "419e1914ed689329f58251ac7ba358eb81c061ed",
+        "testedBlob": "46be5dfdd6ce3478541f0dac95fbf7742e811f07",
+        "replay": "docs/audit/repro-pr-9993-row102-103-display.cpp",
+        "matrix": "B8 base/source/current x86 display host replay. 14 self-contained generated arithmetic C functions x 121 inputs/revision compiled by cc -std=c11 -O1: MOVZX byte and halfword, old CMOV destination argument, true/false 32-bit and 64-bit CMOV, ADD carry to SETB/SETAE/JB/CMOVB, NOP and jump forwarding, immediate ADD, and overwritten flags. Reproduces base discrepancies; source and current satisfy the unsigned arithmetic oracle with current explicit CF instead of B8 comparison temps. Only emitted arithmetic C executed, not input bytes; native ASan+UBSan with leak detection disabled.",
+        "runner": "docs/audit/repro-pr-9993-row102-103-display.sh"
+      }
     },
     {
       "batch": 4,
@@ -15398,5 +15466,18 @@
     "unresolvedBefore": 30,
     "unresolvedAfter": 25,
     "method": "Evidence-only inspection: host C++ typed ABI roots and actual structurer against the graph-deletion oracle, plus three ordinary DWARF historical parser deltas. Retain current correct platform contracts. Independent integration observed 162 ABI masks, 4,194,304 live dominance queries, 74 DWARF controls per revision and 31 adjacent passing tests. Production source is unchanged."
+  },
+  "round101": {
+    "parentHead": "9528d8aa39965dacf3085bf1cbbf522908dfc995",
+    "closedRowIndexes": [
+      69,
+      70,
+      71,
+      102,
+      103
+    ],
+    "unresolvedBefore": 25,
+    "unresolvedAfter": 20,
+    "method": "Exact role/rounding facts and virtual entry were checked in historical and live SSA. Preserve valid case labels sharing the existing bounded argument pool. Replayed two existing native tests, main SSA reproducer and arithmetic display outputs under matching ordinary architecture controls. All integration replays fixture-scoped."
   }
 }
