@@ -140,3 +140,65 @@ test('REG-ELF-DATA-GLOBALS: dispatching a data hit opens the data target', () =>
   assert.equal(dispatchOmniboxItem({ kind: 'data', title: 'g_counter', addr: 0x220438n }, ctx), true);
   assert.deepEqual(calls[1], ['addr', 0x220438n]);
 });
+
+test('REG-ELF-DATA-GLOBALS: PE sections, non-SHF_ALLOC, and Mach-O underscore omnibox handling', async () => {
+  // PE COMDAT / case-insensitive sections and CONST are global data sections; .rodata.str1.1 is not.
+  for (const s of ['.RDATA', '.rdata$r', '.data$b', 'CONST', '.rodata.struct']) {
+    assert.equal(isGlobalDataSection(s), true, s);
+  }
+  for (const s of ['.rodata.str1.1', '.rodata.str4.4', '__const_extra']) {
+    assert.equal(isGlobalDataSection(s), false, s);
+  }
+
+  // Non-SHF_ALLOC (read/write/exec all false, vmAddr 0) or unmapped regions are excluded from findGlobals.
+  const unmapped = { id: '.data', name: '.data', section: '.data', vmAddr: 0n, size: 0x10n, declaredSize: 0x10n, read: false, write: false, exec: false };
+  const numeric = { id: '.bss', name: '.bss', section: '.bss', vmAddr: 0x220438, size: 0, declaredSize: 4, read: true, write: true, exec: false, zerofill: true };
+  const syms = elfSymbols();
+  assert.deepEqual(findGlobals(syms, null, [unmapped]), []);
+  const numGlobals = findGlobals(syms, null, [numeric]);
+  assert.equal(numGlobals.length, 1);
+  assert.equal(numGlobals[0].name, 'g_counter');
+
+  // Omnibox: Mach-O explicit `_g_counter` must resolve to kind: 'data' (not 'function') when not a function.
+  const machoApp = { store: { get: (k) => (k === 'fileInfo' ? { name: 'prog.macho' } : null) } };
+  const machoRes = await buildOmniboxCandidates(machoApp, '_g_counter', {
+    ...omniboxDeps(() => [{ name: '_g_counter', addr: 0x220438n, kind: 'global', named: true, region: '__bss' }]),
+    resolveUniqueExactSymbol: (_a, _q, opts) => (opts?.requireFunction ? { addr: null, ambiguous: false } : { addr: 0x220438n, ambiguous: false }),
+  });
+  const machoHit = machoRes.items.find((x) => x.title === '_g_counter');
+  assert.ok(machoHit);
+  assert.equal(machoHit.kind, 'data');
+
+  // Omnibox: query matching no global name does not leak unrelated globals (no rawData fallback).
+  const noMatch = await buildOmniboxCandidates(machoApp, '.bss', omniboxDeps(() => [
+    { name: 'g_counter', addr: 0x220438n, kind: 'global', named: true, region: '.bss' },
+  ]));
+  assert.equal(noMatch.items.filter((x) => x.kind === 'data').length, 0);
+});
+
+test('REG-ELF-DATA-GLOBALS: Mach-O __data_const, non-integer/huge limit, negative vmAddr, and external function prefix', async () => {
+  assert.equal(isGlobalDataSection('__data_const'), true);
+  assert.equal(isGlobalDataSection('__DATA_CONST,__data_const'), true);
+
+  const syms = elfSymbols();
+  // Fractional and huge limits must not crash symbolList.
+  assert.ok(Array.isArray(findGlobals(syms, null, ELF_REGIONS, { limit: 5000.05 })));
+  assert.ok(Array.isArray(findGlobals(syms, null, ELF_REGIONS, { limit: 1e16 })));
+
+  // Negative vmAddr region is safely excluded.
+  const neg = { id: '.data', name: '.data', section: '.data', vmAddr: -1, size: 16, declaredSize: 16, read: true, write: true, exec: false };
+  assert.deepEqual(findGlobals(syms, null, [neg]), []);
+
+  // Explicit-prefix external function symbol (e.g. imp__malloc) stays kind: 'function'.
+  const extApp = { store: { get: (k) => (k === 'fileInfo' ? { name: 'prog.macho' } : null) } };
+  const extRes = await buildOmniboxCandidates(extApp, 'imp__malloc', {
+    ...omniboxDeps(null),
+    resolveUniqueExactSymbol: (_a, _q, opts) => (opts?.requireFunction && opts?.excludeExternal ? { addr: null, ambiguous: false } : { addr: 0x100008000n, ambiguous: false }),
+    isExternalSymbolAddr: () => true,
+    isFunctionStart: () => false,
+    functionName: () => 'imp__malloc',
+  });
+  const extHit = extRes.items.find((x) => x.title === 'imp__malloc');
+  assert.ok(extHit);
+  assert.equal(extHit.kind, 'function');
+});

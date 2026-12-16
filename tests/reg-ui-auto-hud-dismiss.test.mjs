@@ -8,7 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { App } from '../js/app.js';
-import { setLang } from '../js/i18n.js';
+import { setLang, lang as getLang } from '../js/i18n.js';
 
 function fakeEl(tag = 'div') {
   const attrs = new Map();
@@ -42,7 +42,8 @@ function staged(status) {
 }
 
 async function withApp(fn) {
-  const prev = globalThis.document;
+  const prevDoc = globalThis.document;
+  const prevLang = getLang();
   globalThis.document = { body: fakeEl('body'), createElement: (tag) => fakeEl(tag), querySelector: () => null };
   const app = Object.create(App.prototype);
   app.dom = {};
@@ -51,13 +52,14 @@ async function withApp(fn) {
   try { return await fn(app); } finally {
     clearTimeout(app._autoHudHideTimer);
     clearTimeout(app._autoHudPrepareTimer);
-    globalThis.document = prev;
+    globalThis.document = prevDoc;
+    setLang(prevLang);
   }
 }
 
 test('REG-UI-AUTO-HUD-DISMISS: tapping a finished card hides it for that result', async () => {
-  setLang('en');
   await withApp((app) => {
+    setLang('en');
     app._renderAutoAnalysisStatus(staged('done'));
     const card = app.dom.stAuto;
     assert.equal(card.hidden, false);
@@ -73,8 +75,8 @@ test('REG-UI-AUTO-HUD-DISMISS: tapping a finished card hides it for that result'
 });
 
 test('REG-UI-AUTO-HUD-DISMISS: a running card ignores taps and Stop still cancels', async () => {
-  setLang('en');
   await withApp((app) => {
+    setLang('en');
     let cancelled = 0;
     app.cancelBackgroundAutoAnalysis = () => { cancelled += 1; return true; };
     app._renderAutoAnalysisStatus(staged('running'));
@@ -100,4 +102,84 @@ test('REG-UI-AUTO-HUD-DISMISS: finished card auto-hides sooner and is compact on
   assert.match(block, /\.auto-hud\[data-state="done"\] \.auto-hud-steps/);
   assert.match(block, /\.auto-hud\[data-state="done"\] \.auto-hud-bar/);
   assert.match(block, /display: none;/);
+});
+
+test('REG-UI-AUTO-HUD-DISMISS: keyboard dismissal, preparing cleanup, and lang restoration', async () => {
+  const prevLang = getLang();
+  setLang('en');
+  try {
+    await withApp((app) => {
+      app._renderAutoAnalysisStatus(staged('done'));
+      const card = app.dom.stAuto;
+      assert.equal(card.getAttribute('tabindex'), '0');
+      const keydown = card.listeners.get('keydown');
+      assert.equal(typeof keydown, 'function');
+      let prevented = false;
+      keydown({ key: 'Escape', target: card, preventDefault() { prevented = true; } });
+      assert.equal(prevented, true);
+      assert.equal(card.hidden, true);
+
+      // New generation resets dismissal; preparing state clears title & tabindex.
+      app._renderAutoAnalysisStatus({ ...staged('done'), generation: 2 });
+      assert.equal(card.hidden, false);
+      assert.equal(card.getAttribute('title'), 'Tap to dismiss');
+      app.store.set({ symbolsReady: false });
+      app._renderAutoAnalysisStatus(null);
+      assert.equal(card.getAttribute('title'), null);
+      assert.equal(card.getAttribute('tabindex'), null);
+    });
+  } finally {
+    setLang(prevLang);
+  }
+});
+
+test('REG-UI-AUTO-HUD-DISMISS: runtime auto-hide timers (2500ms done / 3500ms cancelled), cancelled tap dismiss, and generation race', async () => {
+  await withApp((app) => {
+    setLang('en');
+    const origSet = globalThis.setTimeout;
+    const origClear = globalThis.clearTimeout;
+    const timers = [];
+    let nextId = 1;
+    globalThis.setTimeout = (fn, delay) => {
+      const id = nextId++;
+      timers.push({ id, fn, delay, cleared: false });
+      return { id, unref() {} };
+    };
+    globalThis.clearTimeout = (handle) => {
+      const id = typeof handle === 'object' && handle ? handle.id : handle;
+      const rec = timers.find((t) => t.id === id);
+      if (rec) rec.cleared = true;
+    };
+    try {
+      app._renderAutoAnalysisStatus(staged('done'));
+      assert.equal(timers.length, 1);
+      assert.equal(timers[0].delay, 2500);
+      const cancelledStaged = (gen) => ({
+        ...staged('aborted'),
+        generation: gen,
+        cancelled: true,
+        staged: { ...staged('aborted').staged, status: 'aborted' },
+      });
+      // New generation with cancelled state clears the old done timer and schedules 3500ms.
+      app._renderAutoAnalysisStatus(cancelledStaged(2));
+      assert.equal(timers[0].cleared, true);
+      assert.equal(timers.length, 2);
+      assert.equal(timers[1].delay, 3500);
+      assert.equal(app.dom.stAuto.hidden, false);
+      // Stale timer callback must not hide the newer generation card.
+      timers[0].fn();
+      assert.equal(app.dom.stAuto.hidden, false);
+      // Active timer callback hides the card.
+      timers[1].fn();
+      assert.equal(app.dom.stAuto.hidden, true);
+      // Cancelled card can also be dismissed by tap.
+      app._renderAutoAnalysisStatus(cancelledStaged(3));
+      assert.equal(app.dom.stAuto.hidden, false);
+      app.dom.stAuto.listeners.get('click')({ target: app.dom.stAuto });
+      assert.equal(app.dom.stAuto.hidden, true);
+    } finally {
+      globalThis.setTimeout = origSet;
+      globalThis.clearTimeout = origClear;
+    }
+  });
 });

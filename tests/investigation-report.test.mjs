@@ -61,6 +61,7 @@ test('REG-UI-EMPTY-REPORT: an empty report explains what it records', () => {
   assert.match(en, /^Nothing recorded yet\. Investigation findings, the names, comments and bookmarks you add, and patches are written here\.$/m);
   assert.match(reportHtml(collectReport(app), { ja: false }), /<p>Nothing recorded yet\. Investigation findings/);
   assert.match(reportMarkdown(collectReport(app), { ja: true }), /^記録はまだありません。調査の結論/m);
+  assert.match(reportHtml(collectReport(app), { ja: true }), /<p>記録はまだありません。調査の結論/);
 });
 
 test('exportReportFromProduct guards against fileLoading', () => {

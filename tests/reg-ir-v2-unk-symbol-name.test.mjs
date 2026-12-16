@@ -98,3 +98,68 @@ test('REG-IR-V2-UNK-SYMBOL-NAME: scalars, collisions and non-identifiers keep th
   assert.deepEqual(post.lines, post.text.split('\n'));
   assert.ok(post.text.includes('((uint32_t*)garr)[i]'));
 });
+
+test('REG-IR-V2-UNK-SYMBOL-NAME: ignores strings, comments, and C/libc keywords', () => {
+  const sym = (map) => (a) => map[BigInt(a)] ?? null;
+  const text = [
+    '#define unk_220368 (__hex_unk_seg_220368 + 8)',
+    '/* unk_220368 in comment */',
+    'void f(int i) { const char *m = "unk_220368"; ((uint32_t*)unk_220368)[i] = m[0]; }',
+  ].join('\n');
+  const renamed = nameIrV2UnkGlobals(text, sym({ 0x220368n: 'garr' }));
+  assert.ok(renamed.includes('/* unk_220368 in comment */'), renamed);
+  assert.ok(renamed.includes('"unk_220368"'), renamed);
+  assert.ok(renamed.includes('((uint32_t*)garr)[i]'), renamed);
+  // C/libc reserved identifiers must be refused.
+  for (const kw of ['memcpy', 'uint32_t', 'NULL', 'size_t', 'typeof', 'inline']) {
+    assert.equal(nameIrV2UnkGlobals(text, sym({ 0x220368n: kw })), text, `keyword ${kw} must be rejected`);
+  }
+});
+
+test('REG-IR-V2-UNK-SYMBOL-NAME: skips __attribute__((constructor)) reloc ctors, keeps offset casts, and classifies IR v2 prelude helpers', async () => {
+  await initHexEngineWasmAsync();
+  const sym = (map) => (a) => map[BigInt(a)] ?? null;
+  // 1. Reloc constructor with __attribute__((constructor)) must not turn a scalar into an address use.
+  const relocScalar = [
+    '_Alignas(16) static uint8_t unk_2203a0[16] = { 0 };',
+    'static __attribute__((constructor)) void __hex_reloc_unk_2203a0(void) {',
+    '    uintptr_t p0 = 0;',
+    '    __builtin_memcpy(unk_2203a0 + 0, &p0, sizeof(p0));',
+    '}',
+    'uint64_t f(void) { return *(uint64_t *)unk_2203a0; }',
+  ].join('\n');
+  assert.equal(nameIrV2UnkGlobals(relocScalar, sym({ 0x2203a0n: 'gScalar' })), relocScalar);
+
+  // 2. Parenthesized pointer addition `*(uint32_t *)(unk_220368 + ...)` is an address use, not a scalar.
+  const offsetAddr = [
+    '#define unk_220368 (__hex_unk_seg_220360 + 8)',
+    'uint32_t f(int i) { return *(uint32_t *)(unk_220368 + (uint64_t)i * 4); }',
+  ].join('\n');
+  assert.equal(
+    nameIrV2UnkGlobals(offsetAddr, sym({ 0x220368n: 'garr' })),
+    offsetAddr.replace(/unk_220368/g, 'garr'),
+  );
+
+  // 3. WASM line classifier must not tag prelude helper closing brace `}` as `sig`.
+  const copyQ = wasmDecompileArm64Function({
+    words: Uint32Array.from([0x3dc00000, 0x3d800020, 0xd65f03c0]),
+    baseAddr: 0x210200n,
+    funcName: 'copy_q',
+  });
+  assert.ok(copyQ && Array.isArray(copyQ.lines));
+  const sigLines = copyQ.lines.filter((l) => l.kind === 'sig').map((l) => String(l.text || '').trim());
+  assert.equal(sigLines.length, 1, `expected single sig line, got: ${JSON.stringify(sigLines)}`);
+  assert.match(sigLines[0], /copy_q\s*\(/);
+});
+
+test('REG-IR-V2-UNK-SYMBOL-NAME: scalar arithmetic (*(T *)unk_X + 1, - 5, += 1) keeps unk_ spelling', () => {
+  const sym = (a) => (BigInt(a) === 0x2203a8n ? 'gA' : null);
+  for (const expr of [
+    'return *(uint32_t *)unk_2203a8 + 1;',
+    'return *(uint32_t *)unk_2203a8 - 5;',
+    '*(uint32_t *)unk_2203a8 += 1; return 0;',
+  ]) {
+    const text = `#define unk_2203a8 (__hex_unk_seg_2203a0 + 8)\nuint32_t f(void) { ${expr} }`;
+    assert.equal(nameIrV2UnkGlobals(text, sym), text, expr);
+  }
+});

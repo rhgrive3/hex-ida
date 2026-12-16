@@ -328,8 +328,25 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
         : { addr: null, ambiguous: false };
       const symAddr = exactAny?.addr ?? (!exactAny?.ambiguous && deps.symbolAddress ? deps.symbolAddress(app, raw) : null);
       if (symAddr != null) {
-        const title = deps.functionName ? deps.functionName(app, symAddr) : raw;
-        if (pushAddrItem({ kind: 'function', badge: 'ƒ', title, addr: symAddr, explicitSymbol: true })) {
+        let isFn = true;
+        if (exactAny?.isFunction === false || exactAny?.kind === 'data') {
+          isFn = false;
+        } else if (typeof deps.isExternalSymbolAddr === 'function' && deps.isExternalSymbolAddr(app, symAddr)) {
+          isFn = true;
+        } else if (typeof deps.isFunctionStart === 'function') {
+          isFn = Boolean(deps.isFunctionStart(app, symAddr));
+        } else if (typeof deps.resolveUniqueExactSymbol === 'function') {
+          const fnExact = deps.resolveUniqueExactSymbol(app, raw, { requireFunction: true, excludeExternal: false });
+          if (fnExact && fnExact.addr == null && !fnExact.ambiguous) {
+            isFn = Boolean(app?.symbols?.isFunction?.(symAddr) ?? app?.symbols?.functionAt?.(symAddr));
+          }
+        } else if (typeof app?.symbols?.isFunction === 'function') {
+          isFn = Boolean(app.symbols.isFunction(symAddr));
+        }
+        const item = isFn
+          ? { kind: 'function', badge: 'ƒ', title: deps.functionName ? deps.functionName(app, symAddr) : raw, addr: symAddr, explicitSymbol: true }
+          : { kind: 'data', badge: '◆', title: raw, subtitle: ja ? 'データ' : 'Data', addr: symAddr, explicitSymbol: true };
+        if (pushAddrItem(item)) {
           hasPrimaryAction = true;
         }
       }
@@ -454,7 +471,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
       rawData.push({ name: String(item.name), addr: item.addr, meta: item.meta || '' });
     }
     const rankedData = rankSearchResults(rawData, raw, (it) => it.name);
-    for (const item of (rankedData.length ? rankedData : rawData).slice(0, 10)) {
+    for (const item of rankedData.slice(0, 10)) {
       dataHits.push({
         kind: 'data',
         badge: '◆',
@@ -489,7 +506,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
           subtitle: ja ? '次の行動' : 'Next',
           query: raw,
         });
-      } else if (stringHits.length > 0 && fnHits.length === 0 && extHits.length === 0) {
+      } else if (stringHits.length > 0 && fnHits.length === 0 && extHits.length === 0 && dataHits.length === 0) {
         out.push({
           kind: 'search-strings',
           badge: 'Aa',
@@ -504,7 +521,9 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
           title: ja ? `「${raw}」を全体検索` : `Search all for "${raw}"`,
           subtitle: ja ? '全体検索' : 'Search',
           query: raw,
-          preferScope: stringHits.length > 0 && fnHits.length === 0 ? 'strings' : 'functions',
+          preferScope: dataHits.length > 0 && fnHits.length === 0
+            ? 'data'
+            : (stringHits.length > 0 && fnHits.length === 0 ? 'strings' : 'functions'),
         });
       }
     } else {

@@ -23,8 +23,8 @@
  */
 
 function toAddress(value) {
-  if (typeof value === 'bigint') return value;
-  if (Number.isSafeInteger(value)) return BigInt(value);
+  if (typeof value === 'bigint') return value >= 0n ? value : null;
+  if (Number.isSafeInteger(value) && value >= 0) return BigInt(value);
   return null;
 }
 
@@ -32,7 +32,7 @@ function toAddress(value) {
 export function recordRenderedGlobalValue(ledger, name, address, size) {
   const addr = toAddress(address);
   if (!(ledger?.values instanceof Map) || !name || addr == null) return;
-  const bytes = Number(size ?? 0);
+  const bytes = (typeof size === 'number' && Number.isSafeInteger(size) && size > 0) ? size : 0;
   const prior = ledger.values.get(name);
   if (!prior) ledger.values.set(name, { address: addr, sizes: new Set(bytes > 0 ? [bytes] : []), conflict: false });
   else if (prior.address === addr) { if (bytes > 0) prior.sizes.add(bytes); }
@@ -54,11 +54,12 @@ export function createRenderedGlobalLedger() {
 /*
  * Frozen publication merged with an earlier renderer's publication (`prior`
  * is a previous `result.ctx`). Conflicting addresses for one name publish a
- * null address: the name still is not a local, but no declaration is invented.
+ * null address. `mixedSize` is tracked explicitly so an unobserved size
+ * (`size: null, mixedSize: false`) does not clobber a concrete size observed
+ * by a later renderer.
  */
 export function publishRenderedGlobals(ledger, prior = null) {
   const values = new Map();
-  // `mixedSize`: a prior publication that already saw several widths (size null).
   const addValue = (name, address, sizes, conflict, mixedSize) => {
     const cur = values.get(name);
     if (!cur) { values.set(name, { address, sizes: new Set(sizes), conflict, mixedSize }); return; }
@@ -68,9 +69,12 @@ export function publishRenderedGlobals(ledger, prior = null) {
     cur.mixedSize ||= mixedSize;
   };
   for (const entry of prior?.renderedGlobals || []) {
-    addValue(entry.name, entry.address, entry.size != null ? [entry.size] : [], entry.address == null, entry.size == null);
+    const entryMixed = entry.mixedSize === true;
+    addValue(entry.name, entry.address, entry.size != null ? [entry.size] : [], entry.address == null, entryMixed);
   }
-  for (const [name, entry] of ledger?.values || []) addValue(name, entry.address, entry.sizes, entry.conflict, false);
+  for (const [name, entry] of ledger?.values || []) {
+    addValue(name, entry.address, entry.sizes, entry.conflict, entry.sizes.size > 1);
+  }
   const addresses = new Map();
   const addAddress = (name, address) => {
     if (!addresses.has(name)) addresses.set(name, address);
@@ -79,11 +83,36 @@ export function publishRenderedGlobals(ledger, prior = null) {
   for (const entry of prior?.renderedGlobalAddresses || []) addAddress(entry.name, entry.address);
   for (const [name, address] of ledger?.addresses || []) addAddress(name, address);
   return {
-    renderedGlobals: Object.freeze([...values].map(([name, entry]) => Object.freeze({
-      name,
-      address: entry.conflict ? null : entry.address,
-      size: !entry.conflict && !entry.mixedSize && entry.sizes.size === 1 ? [...entry.sizes][0] : null,
-    }))),
+    renderedGlobals: Object.freeze([...values].map(([name, entry]) => {
+      const mixedSize = !entry.conflict && (entry.mixedSize || entry.sizes.size > 1);
+      return Object.freeze({
+        name,
+        address: entry.conflict ? null : entry.address,
+        size: !entry.conflict && !mixedSize && entry.sizes.size === 1 ? [...entry.sizes][0] : null,
+        mixedSize,
+      });
+    })),
     renderedGlobalAddresses: Object.freeze([...addresses].map(([name, address]) => Object.freeze({ name, address }))),
   };
+}
+
+export function isRenderedGlobalUsedAsAddress(cText, name) {
+  if (typeof cText !== 'string' || !cText || typeof name !== 'string' || !name) return false;
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Pointer/uintptr_t casts (including multi-word types like `const void *`, `unsigned int *`, `struct S *`),
+  // array subscripting, or passing as a pointer argument to memory/string calls.
+  const re = new RegExp(
+    `\\(\\s*(?:u?intptr_t|(?:(?:const|volatile|restrict|unsigned|signed|struct|union|enum)\\s+)*[A-Za-z_][A-Za-z0-9_]*\\s*\\*+)\\s*\\)\\s*\\(?\\s*${esc}\\b` +
+    `|\\b${esc}\\s*\\[` +
+    `|\\b(?:memcpy|memmove|memset|memcmp|strcpy|strncpy|strcat|strncat|strcmp|strncmp|strlen|sprintf|snprintf|free|read|write|send|recv)\\s*\\([^;]*\\b${esc}\\b`,
+  );
+  if (re.test(cText)) return true;
+  // Bare `return name;` is only an address use when the function itself returns a pointer;
+  // otherwise a scalar load folded from `adr` + `ldr` (`return garr;`) would false-positive.
+  const braceIdx = cText.indexOf('{');
+  const sigHead = braceIdx >= 0 ? cText.slice(0, braceIdx) : cText;
+  const sigTail = sigHead.slice(sigHead.lastIndexOf(';') + 1);
+  const hasPointerReturn = /^[A-Za-z_][A-Za-z0-9_ \t]*\*[ \t*]*[A-Za-z_][A-Za-z0-9_]*[ \t]*\(/m.test(sigTail);
+  if (hasPointerReturn && new RegExp(`\\breturn\\s+\\(?\\s*${esc}\\s*\\)?\\s*;`).test(cText)) return true;
+  return false;
 }

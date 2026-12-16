@@ -57,3 +57,44 @@ test('REG-ARM64-ADRP-MEM-NAME: negative controls keep the register form', () => 
     }
   });
 });
+
+test('REG-ARM64-ADRP-MEM-NAME: pair load/store, continuity, pre-indexed, branch target, and xzr nop', () => {
+  withLang('en', () => {
+    const ldp = explain('ldp', 'x0, x1, [x8, #0x438]', AT, ctx);
+    assert.equal(ldp.dataTarget, 0x220438n);
+    assert.match(ldp.summary, /g_counter \(0x220438\)/);
+    const stp = explain('stp', 'x0, x1, [x8, #0x438]', AT, ctx);
+    assert.equal(stp.dataTarget, 0x220438n);
+    assert.match(stp.summary, /g_counter \(0x220438\)/);
+
+    // Pre-indexed addressing writes back the base register and must not pair.
+    const pre = explain('ldr', 'w9, [x8, #1080]!', AT, ctx);
+    assert.equal(pre.dataTarget, undefined);
+    assert.doesNotMatch(pre.summary, /g_counter|0x220/);
+
+    // Non-contiguous previous instruction (gap > 4 bytes) must not pair.
+    const gap = explain('ldr', 'w9, [x8, #1080]', AT, { ...ctx, prev: { mn: 'adrp', ops: 'x8, #0x220000', address: 0x2101a0n } });
+    assert.equal(gap.dataTarget, undefined);
+
+    // Branch target breaks fall-through from adrp and must not pair.
+    const br = explain('ldr', 'w9, [x8, #1080]', AT, { ...ctx, isBranchTarget: true });
+    assert.equal(br.dataTarget, undefined);
+
+    // Zero-register no-op moves are classified cleanly without throwing.
+    const movXzr = explain('mov', 'xzr, xzr', AT, {});
+    assert.equal(movXzr.handlerError, undefined);
+    const orrXzr = explain('orr', 'x0, xzr, xzr', AT, {});
+    assert.equal(orrXzr.handlerError, undefined);
+  });
+});
+
+test('REG-ARM64-ADRP-MEM-NAME: relocationFor suppresses adrp pairing on current or prev instruction', () => {
+  withLang('en', () => {
+    const curReloc = explain('ldr', 'w9, [x8, #1080]', AT, { ...ctx, relocationFor: (a) => a === AT });
+    assert.equal(curReloc.dataTarget, undefined);
+    assert.doesNotMatch(curReloc.summary, /g_counter|0x220/);
+    const prevReloc = explain('ldr', 'w9, [x8, #1080]', AT, { ...ctx, relocationFor: (a) => a === ctx.prev.address });
+    assert.equal(prevReloc.dataTarget, undefined);
+    assert.doesNotMatch(prevReloc.summary, /g_counter|0x220/);
+  });
+});

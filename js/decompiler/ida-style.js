@@ -733,6 +733,13 @@ function recToLine(rec, usesObjects) {
   return { ...base, kind: rec.blank ? 'blank' : (base.kind ?? rec.kind ?? 'stmt'), indent: rec.indent, text };
 }
 
+const GLOBAL_WINDOW_ALIAS_COMPILE_TYPEDEF_RE = /^typedef\b.*\b__hex_alias_u\d+\s*;/;
+const GLOBAL_WINDOW_ALIAS_COMPILE_UNDEF_RE = /^#undef\s+global_[0-9A-Fa-f]+\b.*\/\*\s*hex:\s*global window alias end\s*\*\//;
+function isGlobalWindowAliasCompileLine(item) {
+  const t = lineText(item).trim();
+  return GLOBAL_WINDOW_ALIAS_COMPILE_TYPEDEF_RE.test(t) || GLOBAL_WINDOW_ALIAS_COMPILE_UNDEF_RE.test(t);
+}
+
 function isCompilePrelude(code, cmt) {
   const t = code || cmt;
   if (!t) return true;
@@ -740,6 +747,7 @@ function isCompilePrelude(code, cmt) {
   if (!code && cmt) return /^(?:\/\/|\/\*)\s*hex:/.test(cmt);
   if (/^__hexlit\d+__$/.test(code)) return true; // stand-alone block comment
   if (/^extern\s+\w+\s+__stack_chk_guard;$/.test(code)) return true; // its checks are not shown
+  if (/^typedef\b.*\b__hex_alias_u\d+\s*;/.test(code)) return true;
   if (/^typedef\b/.test(code) && !/\b(?:struct|union|enum)\b|[{(]/.test(code)) return true;
   if (/^static\s+inline\b.*__HEX_UNUSED\b/.test(code) && /\}$/.test(code)) return true;
   if (/^static\b.*\b__hex_[A-Za-z0-9_]+\b.*;$/.test(code)) return true;
@@ -4039,7 +4047,10 @@ function idaStyleCore(lines, options) {
     if (prelude.length) prelude.push({ ...prelude[prelude.length - 1], src: null, blank: true, code: '', cmt: '', kind: 'blank' });
   }
   const sigRec = recs[sigIdx];
-  const tail = recs.slice(close + 1);
+  let tail = recs.slice(close + 1);
+  if (!reexecutable && options.hideCompilePrelude !== false) {
+    tail = tail.filter((r) => !isGlobalWindowAliasCompileLine(r.src ?? unmask(r.code, r.lits)));
+  }
   let body = recs.slice(open + 1, close);
   for (const [pname, ptype] of sig.params) {
     if (/^(?:uint64|uint64_t|unsigned __int64)$/.test(ptype)) {
@@ -7046,7 +7057,7 @@ function idaStyleCore(lines, options) {
 
     for (let bi = 0; bi < body.length; bi++) {
       const r = body[bi];
-      if (r.removed || r.blank || r.kind !== 'decl') continue;
+      if (r.removed || r.blank || (r.kind !== 'decl' && (r.kind !== 'stmt' || r.indent === bodyIndent))) continue;
       const rc = r.code.trim();
       if (!rc.endsWith(';')) continue;
       const hasSv = /\b(?:static|volatile)\b/.test(rc);
@@ -7429,7 +7440,7 @@ function idaStyleCore(lines, options) {
 
     for (let bi = 0; bi < body.length; bi++) {
       const r = body[bi];
-      if (r.removed || r.blank || r.kind !== 'decl') continue;
+      if (r.removed || r.blank || (r.kind !== 'decl' && (r.kind !== 'stmt' || r.indent === bodyIndent))) continue;
       const rc = r.code.trim();
       if (!rc.endsWith(';')) continue;
       const hasSvc = /\b(?:static|volatile|const)\b/.test(rc);
@@ -9876,7 +9887,7 @@ function idaStyleCore(lines, options) {
       const hasInnerShadowDeclPost = (nm) => {
         for (let k = 0; k < body.length; k++) {
           const bk = body[k];
-          if (bk.removed || bk.blank || bk.indent === bodyIndent || bk.kind !== 'decl') continue;
+          if (bk.removed || bk.blank || bk.indent === bodyIndent || (bk.kind !== 'decl' && bk.kind !== 'stmt')) continue;
           const dk = parseDecl(bk.code);
           if (dk && dk.name === nm) return true;
         }
@@ -16567,15 +16578,131 @@ function finishTranslationUnit(lines, options) {
  * statements of their block, exactly as untyped text lines are treated.
  * Regression: tests/reg-ida-nested-decl-kind.test.mjs.
  */
+function countCodeBraces(text, state) {
+  let open = 0;
+  let close = 0;
+  let leadingCloses = 0;
+  let sawNonClose = false;
+  const s = String(text ?? '');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = i + 1 < s.length ? s[i + 1] : '';
+    if (state.inBlockComment) {
+      if (ch === '*' && next === '/') { state.inBlockComment = false; i++; }
+      continue;
+    }
+    if (state.inString) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === state.inString) state.inString = '';
+      continue;
+    }
+    if (ch === '/' && next === '/') break;
+    if (ch === '/' && next === '*') { state.inBlockComment = true; i++; continue; }
+    if (ch === '"' || ch === "'") { state.inString = ch; sawNonClose = true; continue; }
+    if (ch === '}') {
+      close++;
+      if (!sawNonClose) leadingCloses++;
+    } else if (ch === '{') {
+      open++;
+      sawNonClose = true;
+    } else if (ch !== ' ' && ch !== '\t') {
+      sawNonClose = true;
+    }
+  }
+  return { open, close, leadingCloses };
+}
+
+function stripLineCommentsForDeclCheck(text) {
+  let out = '';
+  let inQuote = '';
+  let inBlock = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = i + 1 < text.length ? text[i + 1] : '';
+    if (inBlock) {
+      if (ch === '*' && next === '/') { inBlock = false; i++; }
+      continue;
+    }
+    if (inQuote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) { out += text[++i]; continue; }
+      if (ch === inQuote) inQuote = '';
+      continue;
+    }
+    if (ch === '/' && next === '/') break;
+    if (ch === '/' && next === '*') { inBlock = true; i++; continue; }
+    if (ch === '"' || ch === "'") inQuote = ch;
+    out += ch;
+  }
+  return out.trim();
+}
+
+function looksLikeBodyDeclLine(trimmed) {
+  const code = stripLineCommentsForDeclCheck(trimmed);
+  if (!code || !code.endsWith(';')) return false;
+  if (/^(?:return|if|else|for|while|do|switch|case|default|break|continue|goto)\b/.test(code)) return false;
+  const lhs = code.split('=')[0];
+  if (/^(?:__|memset|memcpy|memmove)\b/.test(code) && /\(/.test(lhs)) return false;
+  if (parseDecl(code) != null) return true;
+  if (lhs.includes(',')) {
+    const first = `${lhs.split(',')[0].trim()};`;
+    if (parseDecl(first) != null) return true;
+  }
+  return /^(?:const\s+|volatile\s+|static\s+|register\s+)?(?:unsigned\s+|signed\s+)?(?:struct\s+|union\s+|enum\s+)?[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*[\s*]+[A-Za-z_][A-Za-z0-9_]*\s*(?:\[|\s*=)/.test(code);
+}
+
 function demoteNestedDeclKinds(part, sigIndent) {
-  if (!Number.isInteger(sigIndent)) return part;
+  if (!Array.isArray(part) || !part.length) return part;
   let out = null;
+  const lexState = { inBlockComment: false, inString: '' };
+  let depth = 0;
+  let inFuncBody = false;
+  let seenFuncSig = false;
+  let inTypeDeclBlock = false;
+  let pendingTypeDecl = false;
   for (let i = 0; i < part.length; i++) {
     const item = part[i];
-    if (!item || typeof item !== 'object' || item.kind !== 'decl') continue;
-    if (!Number.isInteger(item.indent) || item.indent <= sigIndent + 1) continue;
-    if (!out) out = part.slice();
-    out[i] = { ...item, kind: 'stmt' };
+    if (!item || typeof item !== 'object') continue;
+    const rawText = String(item.text ?? '');
+    const trimmed = rawText.trim();
+    if (!lexState.inBlockComment && !lexState.inString && trimmed.startsWith('#')) continue;
+    if (item.kind === 'sig') {
+      seenFuncSig = true;
+      inFuncBody = false;
+      inTypeDeclBlock = false;
+      pendingTypeDecl = false;
+      depth = 0;
+    }
+    const { open, close, leadingCloses } = countCodeBraces(rawText, lexState);
+    if (!seenFuncSig && depth === 0) {
+      const code = stripLineCommentsForDeclCheck(trimmed);
+      if (open > 0 && (pendingTypeDecl || /^(?:typedef\s+)?(?:struct|union|enum)\b/.test(code))) {
+        inTypeDeclBlock = true;
+        pendingTypeDecl = false;
+      } else if (open === 0 && close === 0 && code && !code.endsWith(';') && /^(?:typedef\s+)?(?:struct|union|enum)\b/.test(code)) {
+        pendingTypeDecl = true;
+      } else if (code && code.endsWith(';')) {
+        pendingTypeDecl = false;
+      }
+    }
+    const effectiveDepth = Math.max(0, depth - leadingCloses);
+    const inAnyFunc = !inTypeDeclBlock && (inFuncBody || (seenFuncSig && depth > 0) || (!seenFuncSig && depth > 0));
+    if (item.kind === 'decl' && inAnyFunc) {
+      const balancedInit = open === close && (open === 0 || (leadingCloses === 0 && rawText.includes('=')));
+      const isDirectDecl = effectiveDepth === 1 && balancedInit && looksLikeBodyDeclLine(trimmed);
+      if (!isDirectDecl) {
+        if (!out) out = part.slice();
+        const isCtrl = trimmed === '{' || trimmed === '}' || /^(?:if|else|for|while|do|switch|case|default|break|continue|goto)\b/.test(trimmed) || trimmed.startsWith('} else');
+        out[i] = { ...item, kind: isCtrl ? 'ctrl' : 'stmt' };
+      }
+    }
+    depth = Math.max(0, depth + open - close);
+    if (seenFuncSig && open > 0 && depth > 0) inFuncBody = true;
+    if (depth === 0) {
+      inFuncBody = false;
+      inTypeDeclBlock = false;
+      if (seenFuncSig && close > 0) seenFuncSig = false;
+    }
   }
   return out ?? part;
 }
@@ -16666,7 +16793,23 @@ export function idaStyleLines(lines, options = {}) {
       if (done) applied = true;
       segments.push({ lines: done ?? part, helper: foldHelpers && !!sigs[c] && c !== target, from });
     }
-    segments.push({ lines: lines.slice(tail), helper: false, from: tail });
+    let tailSlice = lines.slice(tail);
+    if (!reexecutable && options.hideCompilePrelude !== false) {
+      for (const seg of segments) {
+        const filtered = seg.lines.filter((item) => !isGlobalWindowAliasCompileLine(item));
+        if (filtered.length !== seg.lines.length) {
+          while (filtered.length && !lineText(filtered[0]).trim()) filtered.shift();
+          seg.lines = filtered;
+          applied = true;
+        }
+      }
+      const filteredTail = tailSlice.filter((item) => !isGlobalWindowAliasCompileLine(item));
+      if (filteredTail.length !== tailSlice.length) {
+        tailSlice = filteredTail;
+        applied = true;
+      }
+    }
+    segments.push({ lines: tailSlice, helper: false, from: tail });
     const rawEngine = options?._engine
       ?? (typeof globalThis !== 'undefined' ? (globalThis.HEX_ENGINE ?? globalThis.__HEX_ENGINE_MODE__) : undefined)
       ?? (typeof process !== 'undefined' && process && process.env ? process.env.HEX_ENGINE : undefined);

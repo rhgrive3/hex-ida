@@ -122,16 +122,34 @@ export function deterministicDecision(plan, request, error = null) {
     const authority = globalCandidateAuthority(plan);
     const label = best.name || address;
     const answer = authority.authoritative
-      ? `最も強い候補は ${label} です。Hex の決定論的 planner が候補を順位付けし、${verified ? '更新経路を検証しました。' : '追加検証が必要です。'}`
-      : `暫定的な最有力候補は ${label} です。Hex の決定論的 planner が候補を順位付けし、${verified ? 'その候補の更新経路を局所的に検証しました' : '候補の順位付けまで完了しました'}が、候補探索または意味解析が未完了のため、最も強い候補の確定は保留しています。`;
+      ? pick(
+        `最も強い候補は ${label} です。Hex の決定論的 planner が候補を順位付けし、${verified ? '更新経路を検証しました。' : '追加検証が必要です。'}`,
+        `The strongest candidate is ${label}. Hex's deterministic planner ranked the candidates and ${verified ? 'verified the update path.' : 'additional verification is needed.'}`,
+      )
+      : pick(
+        `暫定的な最有力候補は ${label} です。Hex の決定論的 planner が候補を順位付けし、${verified ? 'その候補の更新経路を局所的に検証しました' : '候補の順位付けまで完了しました'}が、候補探索または意味解析が未完了のため、最も強い候補の確定は保留しています。`,
+        `The provisional top candidate is ${label}. Hex's deterministic planner ranked the candidates${verified ? ' and locally verified its update path' : ''}, but candidate search or semantic analysis is incomplete, so final confirmation is deferred.`,
+      );
     // A plan that went through EvidenceStore.ingestPlan() carries the exact
     // canonical record set it produced. Citing raw planner source IDs would
     // never resolve against those records, so the deterministic fallback must
     // consume the published binding when one exists (#8864).
     const evidenceIds = Array.isArray(plan.evidenceRecordIds) ? plan.evidenceRecordIds : (plan.evidence || []);
-    return { type: 'final', answer, confidence: deterministicConfidence(plan), evidenceIds, hypothesisIds: [], suggestedActions: address ? [{ kind: 'open-function', target: address, label: '候補関数を開く' }] : [], followups: plan.missingEvidence || [] };
+    return { type: 'final', answer, confidence: deterministicConfidence(plan), evidenceIds, hypothesisIds: [], suggestedActions: address ? [{ kind: 'open-function', target: address, label: pick('候補関数を開く', 'Open candidate function') }] : [], followups: plan.missingEvidence || [] };
   }
-  return { type: 'final', answer: error ? humanError(error) : (request.mode === 'chat' ? '利用できるローカル根拠だけでは回答を確定できませんでした。' : '有力な候補を特定できませんでした。'), confidence: 0, evidenceIds: [], suggestedActions: [], followups: plan?.missingEvidence || [] };
+  return {
+    type: 'final',
+    answer: error
+      ? humanError(error)
+      : (request.mode === 'chat'
+        ? pick('利用できるローカル根拠だけでは回答を確定できませんでした。', 'Could not confirm an answer from the available local evidence alone.')
+        : pick('有力な候補を特定できませんでした。', 'Could not identify a strong candidate.')),
+    confidence: 0,
+    evidenceIds: [],
+    hypothesisIds: [],
+    suggestedActions: [],
+    followups: plan?.missingEvidence || [],
+  };
 }
 /**
  * Publish the canonical evidence binding for one plan.
@@ -289,11 +307,26 @@ export function presentAnswer(answer, style, evidence, plan, claimAddresses = nu
   // confirmed fact (#8864), and must not call an unrelated verified fact
   // confirmation of what the answer asserts (#9009).
   const suffix = verified
-    ? `\n\nHex が確認できた根拠は ${verified} 件です。${unverified ? ` 未検証の補強根拠も ${unverified} 件添付しています。` : ''}`
+    ? pick(
+      `\n\nHex が確認できた根拠は ${verified} 件です。${unverified ? ` 未検証の補強根拠も ${unverified} 件添付しています。` : ''}`,
+      `\n\nHex verified ${verified} ${verified === 1 ? 'piece' : 'pieces'} of evidence.${unverified ? ` ${unverified} unverified supporting ${unverified === 1 ? 'item is' : 'items are'} also attached.` : ''}`,
+    )
     : (unverified
-      ? '\n\nこの回答には、Hex が確認済みにした根拠がまだありません（添付は未検証の補強根拠のみです）。'
-      : '\n\nこの回答には、Hex が確認済みにした根拠がまだありません。');
-  return `${answer}${suffix}${plan?.missingEvidence?.length ? ` 次に確認する点: ${plan.missingEvidence.slice(0, 3).join('、')}。` : ''}`;
+      ? pick(
+        '\n\nこの回答には、Hex が確認済みにした根拠がまだありません（添付は未検証の補強根拠のみです）。',
+        '\n\nThis answer has no Hex-verified evidence yet (only unverified supporting items are attached).',
+      )
+      : pick(
+        '\n\nこの回答には、Hex が確認済みにした根拠がまだありません。',
+        '\n\nThis answer has no Hex-verified evidence yet.',
+      ));
+  const nextCheck = plan?.missingEvidence?.length
+    ? pick(
+      ` 次に確認する点: ${plan.missingEvidence.slice(0, 3).join('、')}。`,
+      ` Next to check: ${plan.missingEvidence.slice(0, 3).join(', ')}.`,
+    )
+    : '';
+  return `${answer}${suffix}${nextCheck}`;
 }
 export function defaultMonotonicNow() {
   try {

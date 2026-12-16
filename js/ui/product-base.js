@@ -1,6 +1,7 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
+import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import {
   ROUTES, PRIMARY_NAV, EXPLORER_SCOPES, FUNCTION_TABS, createActionRegistry,
   primaryNavOwner,
@@ -421,6 +422,35 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
   if (rows.length >= 2 || hasMore) {
     return requireFile(app, () => showXrefs(app, big));
   }
+  const allRegions = app?.store?.get?.('regions') || [];
+  const findRegByVa = (allowUnmapped) => allRegions.find((r) => {
+    if (!r || r.vmAddr == null) return false;
+    if (!allowUnmapped && isUnmappedFileRegion(r)) return false;
+    const lo = safeNonNegativeBigInt(r.vmAddr);
+    const sz = safeNonNegativeBigInt(r.declaredSize ?? r.size ?? 0n);
+    return lo != null && sz != null && sz > 0n && big >= lo && big < lo + sz;
+  }) || null;
+  const resolvedRegion = region || findRegByVa(false) || findRegByVa(true);
+  const resolvedByteSize = resolvedRegion ? safeNonNegativeBigInt(resolvedRegion.size ?? 0n) : null;
+  const isZerofillOrUnmapped = (!resolvedRegion && allRegions.length > 0)
+    || (!!resolvedRegion && (
+      resolvedRegion.zerofill === true
+      || isUnmappedFileRegion(resolvedRegion)
+      || resolvedByteSize === 0n
+    ));
+  if (isZerofillOrUnmapped) {
+    if (typeof document !== 'undefined') {
+      try {
+        toast(text(
+          label
+            ? `「${String(label).slice(0, 32)}」はファイル実体を持たないデータ領域のため、参照元を確認してください。`
+            : 'ファイル実体を持たないデータ領域のため、参照元を確認してください。',
+          'This data region has no file bytes; showing references instead.',
+        ));
+      } catch { recordFallback('product-base:catch_L429'); }
+    }
+    return requireFile(app, () => showXrefs(app, big));
+  }
   if (typeof document !== 'undefined') {
     try {
       toast(text(
@@ -429,10 +459,13 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
       ));
     } catch { recordFallback('product-base:catch_L429'); }
   }
-  if (region && typeof app?.goToStringAddress === 'function') {
-    try { app.goToStringAddress(region, big); } catch { recordFallback('product-base:catch_L432'); }
+  const navigated = router.navigate('/code/' + big.toString());
+  if (resolvedRegion && typeof app?.goToStringAddress === 'function') {
+    try {
+      app.goToStringAddress(resolvedRegion, big, { history: false });
+    } catch { recordFallback('product-base:catch_L432'); }
   }
-  return router.navigate('/code/' + big.toString());
+  return navigated;
 }
 
 export function syncRouteNavigation(app, router, route, routeContext = {}) {
@@ -466,7 +499,41 @@ export function syncRouteNavigation(app, router, route, routeContext = {}) {
     label = id || '';
   }
   router?.setCurrentLabel?.(label);
-  if (!routeContext?.historyNavigation && (id === 'code' || id === 'function') && navAddr != null) {
+  if (routeContext?.historyNavigation && (id === 'code' || id === 'function') && Array.isArray(app?.navigation?.entries)) {
+    const entries = app.navigation.entries;
+    const curIdx = Number.isInteger(app.navigation.index) ? app.navigation.index : entries.length - 1;
+    const matchAddr = navAddr ?? (id === 'code' ? currentAddress(app) : null);
+    const matches = (entry) => (
+      (route.fullPath && entry?.key === route.fullPath)
+      || (matchAddr != null && entry?.addr != null && String(entry.addr) === String(matchAddr))
+    );
+    const prevDepth = typeof router?._lastNavDepth === 'number' ? router._lastNavDepth : null;
+    const curDepth = typeof router?.depth === 'number' ? router.depth : null;
+    const movingForward = prevDepth != null && curDepth != null && curDepth > prevDepth;
+    let idx = -1;
+    if (movingForward) {
+      for (let i = curIdx + 1; i < entries.length; i++) {
+        if (matches(entries[i])) { idx = i; break; }
+      }
+    } else {
+      for (let i = Math.min(curIdx - 1, entries.length - 1); i >= 0; i--) {
+        if (matches(entries[i])) { idx = i; break; }
+      }
+    }
+    if (idx < 0) {
+      let bestDist = Infinity;
+      for (let i = 0; i < entries.length; i++) {
+        if (!matches(entries[i])) continue;
+        const d = Math.abs(i - curIdx);
+        if (d < bestDist) { bestDist = d; idx = i; }
+      }
+    }
+    if (idx < 0 && route.fullPath === '/code' && entries.length > 0) idx = 0;
+    if (idx >= 0 && app.navigation.index !== idx) {
+      app.navigation.index = idx;
+      app.navigation.onChange?.(app.navigation.snapshot?.());
+    }
+  } else if (!routeContext?.historyNavigation && (id === 'code' || id === 'function') && navAddr != null) {
     const entry = app?.navigationEntry?.(navAddr, label) || {
       key: route.fullPath || (`/${id}/${navAddr.toString()}`),
       addr: navAddr,
@@ -474,6 +541,7 @@ export function syncRouteNavigation(app, router, route, routeContext = {}) {
     };
     app?.navigation?.visit?.(entry);
   }
+  if (router && typeof router.depth === 'number') router._lastNavDepth = router.depth;
   if (app?.store?.get?.('fileInfo') && !app._applyingDelta) {
     app.scheduleDeltaSave?.();
   }
@@ -2033,6 +2101,7 @@ function getDataEntities(app) {
           normalizedName: (String(name) + ' ' + (g.region || '')).toLowerCase(),
           kind: 'global',
           named: g.named !== false,
+          region: g.region || '',
           addr: g.addr,
           meta: metaParts.join(' · '),
         });
@@ -2086,7 +2155,8 @@ function getDataEntities(app) {
     if (!name || seen.has('region:' + name)) continue;
     seen.add('region:' + name);
     const metaParts = [text('データ領域', 'Data Region')];
-    if (r.size) metaParts.push(sizeText(r.size));
+    const displaySize = r.declaredSize ?? r.size;
+    if (displaySize) metaParts.push(sizeText(displaySize));
     items.push({
       name: String(name),
       normalizedName: String(name).toLowerCase(),
@@ -2728,12 +2798,20 @@ function renderExplorer(app, router, route, routeContext = {}) {
           : (items?.complete === false
             ? text('走査上限に達したため一部の文字列のみ検索しました。', 'Scan limit reached; only partial strings were searched.')
             : text('文字列が見つかりません（全領域を走査済み）。', 'No strings were found (all regions scanned).'));
-        showRows(items, (item) => listRow({
-          title: item.text,
-          subtitle: addressText(item.addr),
-          action: makeAddrRowAction(item.addr, bookmarkLabel(app, item.addr)),
-          onClick: () => { void openDataOrXrefTarget(app, router, item.addr, { region: item.region, label: item.text }); },
-        }), emptyMsg);
+        showRows(items, (item) => {
+          const unmapped = isUnmappedFileRegion(item.region);
+          const fileOff = unmapped ? unmappedStringFileOffset(item) : null;
+          const sectionName = item.region?.section || item.region?.name || '';
+          const subtitle = unmapped
+            ? [sectionName, fileOff != null ? text(`ファイル内 +0x${fileOff.toString(16).toUpperCase()}`, `file +0x${fileOff.toString(16).toUpperCase()}`) : text('未マップ', 'not mapped')].filter(Boolean).join(' · ')
+            : addressText(item.addr);
+          return listRow({
+            title: item.text,
+            subtitle,
+            action: unmapped ? null : makeAddrRowAction(item.addr, bookmarkLabel(app, item.addr)),
+            onClick: unmapped ? null : () => { void openDataOrXrefTarget(app, router, item.addr, { region: item.region, label: item.text }); },
+          });
+        }, emptyMsg);
       } catch (err) {
         if (err?.name !== 'AbortError' && current()) { virtual?.dispose(); virtual = null; content.replaceChildren(errorState(text('文字列を表示できません', 'Could not show strings'), String(err && err.message || err))); }
       }
@@ -5401,29 +5479,15 @@ function installAddressBar(app, router, addrbar) {
     patchList.textContent = text(`パッチ ${on}${on !== total ? '/' + total : ''}`, `Patches ${on}${on !== total ? '/' + total : ''}`);
     patchList.title = text('パッチの一覧（オン/オフ・保存・書き出し）', 'Patch list (enable/disable, save, export)');
     patchList.setAttribute('aria-label', patchList.title);
+    syncAddrbarOverflow();
   };
-  addrbar.append(pseudo, addrXrefs, patchHere, patchList, search);
-
   // REG-UI-ADDRBAR-OVERFLOW: the address bar scrolls sideways on narrow
   // screens (A1-b), but on a 375px phone it simply cut "Find bytes" to
   // "Find by" with no sign that more controls follow. Mark the bar while
   // content is hidden past its right edge so CSS can fade that edge.
-  const syncAddrbarOverflow = () => {
-    if (addrbar.dataset) addrbar.dataset.overflowEnd = addrbarHidesContentAtEnd(addrbar) ? 'true' : 'false';
-  };
-  addrbar.addEventListener?.('scroll', syncAddrbarOverflow, { passive: true });
-  detachFns.push(() => addrbar.removeEventListener?.('scroll', syncAddrbarOverflow));
-  if (typeof ResizeObserver === 'function') {
-    const ro = new ResizeObserver(() => syncAddrbarOverflow());
-    ro.observe(addrbar);
-    // Children too: a pill that appears, hides or changes label alters the
-    // scroll width without resizing the bar itself.
-    for (const child of Array.from(addrbar.children || [])) ro.observe(child);
-    detachFns.push(() => ro.disconnect());
-  } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('resize', syncAddrbarOverflow);
-    detachFns.push(() => window.removeEventListener?.('resize', syncAddrbarOverflow));
-  }
+  addrbar.append(pseudo, addrXrefs, patchHere, patchList, search);
+  const { sync: syncAddrbarOverflow, detach: detachAddrbarOverflow } = bindAddrbarOverflow(addrbar);
+  detachFns.push(detachAddrbarOverflow);
 
   const refreshLanguage = () => {
     const jumpLabel = text('アドレスへジャンプ', 'Jump to address');
@@ -5446,6 +5510,7 @@ function installAddressBar(app, router, addrbar) {
     search.title = searchTitle;
     patchHere.textContent = text('書き換え', 'Patch');
     syncPatchButtons();
+    syncAddrbarOverflow();
   };
 
   let frame = 0;
@@ -5511,11 +5576,48 @@ function installAddressBar(app, router, addrbar) {
     patchHere.remove();
     patchList.remove();
     search.remove();
+    if (addrbar.dataset) delete addrbar.dataset.overflowEnd;
   };
   return { refreshLanguage, destroy };
 }
 
 /** REG-UI-ADDRBAR-OVERFLOW: whether a horizontally scrolling bar hides content past its right edge. */
+/**
+ * @param {any} addrbar
+ * @param {{ ResizeObserverImpl?: any, win?: any }} [opts]
+ */
+export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, win = undefined } = {}) {
+  const sync = () => {
+    if (!addrbar?.dataset) return;
+    const next = addrbarHidesContentAtEnd(addrbar) ? 'true' : 'false';
+    if (addrbar.dataset.overflowEnd !== next) addrbar.dataset.overflowEnd = next;
+  };
+  const cleanups = [];
+  if (addrbar) {
+    addrbar.addEventListener?.('scroll', sync, { passive: true });
+    cleanups.push(() => addrbar.removeEventListener?.('scroll', sync));
+    const RO = ResizeObserverImpl !== undefined ? ResizeObserverImpl : (typeof ResizeObserver === 'function' ? ResizeObserver : null);
+    const targetWin = win !== undefined ? win : (typeof window !== 'undefined' ? window : null);
+    if (typeof RO === 'function') {
+      const ro = new RO(() => sync());
+      ro.observe(addrbar);
+      // Children too: a pill that appears, hides or changes label alters the
+      // scroll width without resizing the bar itself.
+      for (const child of Array.from(addrbar.children || [])) ro.observe(child);
+      cleanups.push(() => ro.disconnect());
+    } else if (targetWin && typeof targetWin.addEventListener === 'function') {
+      targetWin.addEventListener('resize', sync);
+      cleanups.push(() => targetWin.removeEventListener?.('resize', sync));
+    }
+  }
+  const detach = () => {
+    for (const fn of cleanups) fn();
+    cleanups.length = 0;
+    if (addrbar?.dataset) delete addrbar.dataset.overflowEnd;
+  };
+  return { sync, detach };
+}
+
 export function addrbarHidesContentAtEnd(el) {
   const width = Number(el?.clientWidth) || 0;
   const scrollWidth = Number(el?.scrollWidth) || 0;

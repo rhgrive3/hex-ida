@@ -341,13 +341,14 @@ export function isStandaloneGlobalPreludeComment(text) {
  * with ordinary code and the translation unit packager strips it like the
  * `global_*` lines, keeping its own evidence-backed global declarations.
  */
-const NAMED_GLOBAL_PRELUDE_RE = /^extern\s+(uint8|uint16|uint32|uint64|uint128)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*\/\* hex: named global storage at 0x[0-9A-F]+ \*\/$/;
+const NAMED_GLOBAL_PRELUDE_RE = /^extern\s+(uint8|uint16|uint32|uint64|uint128)\s+([A-Za-z_][A-Za-z0-9_]*)\s*;\s*\/\* hex: named global storage (?:at 0x[0-9A-F]+|\(ambiguous\)) \*\/$/;
 // REG-NAMED-GLOBAL-ADDRESS: a symbol name the emitter rendered as an address
 // value is declared as an incomplete byte array, whose name evaluates to it.
-const NAMED_GLOBAL_ADDRESS_PRELUDE_RE = /^extern\s+uint8\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\]\s*;\s*\/\* hex: named global address 0x[0-9A-F]+ \*\/$/;
+const NAMED_GLOBAL_ADDRESS_PRELUDE_RE = /^extern\s+uint8\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\]\s*;\s*\/\* hex: named global address (?:0x[0-9A-F]+|\(ambiguous\)) \*\/$/;
 
 function namedGlobalAddressPreludeText(name, address) {
-  return `extern uint8 ${name}[]; /* hex: named global address 0x${address.toString(16).toUpperCase()} */`;
+  const tag = address != null ? `0x${address.toString(16).toUpperCase()}` : '(ambiguous)';
+  return `extern uint8 ${name}[]; /* hex: named global address ${tag} */`;
 }
 
 /*
@@ -370,13 +371,22 @@ function namedGlobalAddressPreludeText(name, address) {
  * Regression: tests/reg-named-global-storage.test.mjs (window alias cases).
  */
 const GLOBAL_WINDOW_BYTES = 4096;
-const GLOBAL_WINDOW_ALIAS_RE = /^#define\s+(global_[0-9A-F]+)\s+\(\*\(\s*(uint8|uint16|uint32|uint64)\s*\*\s*\)\s*\(\s*\(\s*uint8_t\s*\*\s*\)\s*&?[A-Za-z_][A-Za-z0-9_]*\s*\+\s*0x[0-9A-F]+\s*\)\s*\)\s*\/\* hex: global window alias of [A-Za-z_][A-Za-z0-9_]* \*\/$/;
+const GLOBAL_WINDOW_ALIAS_RE = /^#define\s+(global_[0-9A-F]+)\s+\(\*\(\s*(uint8|uint16|uint32|uint64|__hex_alias_u(?:16|32|64))\s*\*\s*\)\s*\(\s*\(\s*uint8_t\s*\*\s*\)\s*&?[A-Za-z_][A-Za-z0-9_]*\s*\+\s*0x[0-9A-F]+\s*\)\s*\)\s*\/\* hex: global window alias of [A-Za-z_][A-Za-z0-9_]* \*\/$/;
+const GLOBAL_WINDOW_ALIAS_TYPE_RE = /^typedef\s+(uint16|uint32|uint64)\s+__attribute__\(\(aligned\(1\),\s*may_alias\)\)\s+__hex_alias_u(?:16|32|64)\s*;\s*\/\* hex: global window alias type \*\/$/;
+const GLOBAL_WINDOW_ALIAS_UNDEF_RE = /^#undef\s+(global_[0-9A-F]+)\s*\/\* hex: global window alias end \*\/$/;
+
+const NAMED_GLOBAL_DECLARED_WIDTHS = Object.freeze({ 1: 1, 2: 2, 4: 4, 8: 8, 16: 16 });
+const ALIAS_TYPEDEF_FOR_WIDTH = Object.freeze({
+  2: { base: 'uint16', alias: '__hex_alias_u16' },
+  4: { base: 'uint32', alias: '__hex_alias_u32' },
+  8: { base: 'uint64', alias: '__hex_alias_u64' },
+});
 
 function renderedGlobalAccessWidths(result) {
   const out = new Map();
   for (const entry of result?.ctx?.renderedGlobals || []) {
     if (typeof entry?.name !== 'string' || !/^global_[0-9A-F]+$/.test(entry.name)) continue;
-    if ([1, 2, 4, 8].includes(entry.size) && typeof entry.address === 'bigint') out.set(entry.name, entry.size);
+    if ([1, 2, 4, 8].includes(entry.size) && typeof entry.address === 'bigint' && entry.address >= 0n) out.set(entry.name, entry.size);
   }
   return out;
 }
@@ -390,14 +400,20 @@ function globalWindowAliasText(name, address, width, anchors) {
     if (!best || anchor.address > best.address) best = anchor;
   }
   if (!best) return null;
-  const type = ({ 1: 'uint8', 2: 'uint16', 4: 'uint32', 8: 'uint64' })[width];
+  const aliasInfo = ALIAS_TYPEDEF_FOR_WIDTH[width];
+  const ptrType = aliasInfo ? aliasInfo.alias : 'uint8';
   const offset = (address - best.address).toString(16).toUpperCase();
-  return `#define ${name} (*(${type} *)((uint8_t *)${best.base} + 0x${offset})) /* hex: global window alias of ${best.label} */`;
+  return {
+    text: `#define ${name} (*(${ptrType} *)((uint8_t *)${best.base} + 0x${offset})) /* hex: global window alias of ${best.label} */`,
+    baseType: aliasInfo ? aliasInfo.base : 'uint8',
+    aliasWidth: aliasInfo ? width : null,
+  };
 }
 
 function namedGlobalPreludeText(name, address, size) {
   const type = ({ 1: 'uint8', 2: 'uint16', 4: 'uint32', 8: 'uint64', 16: 'uint128' })[size] ?? 'uint64';
-  return `extern ${type} ${name}; /* hex: named global storage at 0x${address.toString(16).toUpperCase()} */`;
+  const tag = address != null ? `at 0x${address.toString(16).toUpperCase()}` : '(ambiguous)';
+  return `extern ${type} ${name}; /* hex: named global storage ${tag} */`;
 }
 
 /*
@@ -405,16 +421,20 @@ function namedGlobalPreludeText(name, address, size) {
  * a symbol name (see `renderMemoryLocation`).  They name storage outside the
  * function and must never be declared as function-local variables.
  */
+const C_STANDARD_MACRO_NAMES = new Set([
+  'errno', 'EOF', 'stdin', 'stdout', 'stderr', 'NULL', 'NAN', 'INFINITY',
+  'HUGE_VAL', 'HUGE_VALF', 'HUGE_VALL', 'defined', 'linux', 'unix',
+]);
 function renderedNamedGlobals(result, field = 'renderedGlobals') {
   const out = new Map();
   const list = result?.ctx?.[field];
   if (!Array.isArray(list)) return out;
   for (const entry of list) {
     const name = entry?.name;
-    if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || /^global_/.test(name)) continue;
-    if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name)) continue;
+    if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || /^global_[0-9A-F]+$/.test(name)) continue;
+    if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || C_STANDARD_MACRO_NAMES.has(name)) continue;
     out.set(name, {
-      address: typeof entry.address === 'bigint' ? entry.address : null,
+      address: typeof entry.address === 'bigint' && entry.address >= 0n ? entry.address : null,
       size: Number.isInteger(entry.size) ? entry.size : null,
     });
   }
@@ -423,7 +443,13 @@ function renderedNamedGlobals(result, field = 'renderedGlobals') {
 
 export function isStandaloneGlobalPreludeDeclaration(text) {
   const trimmed = String(text ?? '').trim();
-  if (NAMED_GLOBAL_PRELUDE_RE.test(trimmed) || NAMED_GLOBAL_ADDRESS_PRELUDE_RE.test(trimmed) || GLOBAL_WINDOW_ALIAS_RE.test(trimmed)) return true;
+  if (
+    NAMED_GLOBAL_PRELUDE_RE.test(trimmed)
+    || NAMED_GLOBAL_ADDRESS_PRELUDE_RE.test(trimmed)
+    || GLOBAL_WINDOW_ALIAS_RE.test(trimmed)
+    || GLOBAL_WINDOW_ALIAS_TYPE_RE.test(trimmed)
+    || GLOBAL_WINDOW_ALIAS_UNDEF_RE.test(trimmed)
+  ) return true;
   if (/^static\s+uint8_t\s+global_[A-Za-z0-9_]+\s*\[\s*\d+\s*\]\s*=\s*\{\s*0\s*\}\s*;$/.test(trimmed)) return true;
   const bufDef = /^#define\s+(global_[A-Za-z0-9_]+)\s+(?:\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?(__hex_global_[A-Za-z0-9_]+_buf)\s*\[\s*0\s*\]\s*\)|(__hex_global_[A-Za-z0-9_]+_buf))$/.exec(trimmed);
   if (bufDef) return (bufDef[2] || bufDef[3]) === `__hex_${bufDef[1]}_buf`;
@@ -2618,6 +2644,14 @@ function buildSymbolTypeTable(sigText, lines, standaloneGlobals, arrayGlobalName
       intNames.add(entry.name);
     }
   }
+  for (const arrName of arrayGlobalNames || []) {
+    if (!arrName) continue;
+    ptrNames.add(arrName);
+    nonStructPtrNames.add(arrName);
+    intNames.delete(arrName);
+    floatNames.delete(arrName);
+    floatTypes.delete(arrName);
+  }
 
   const selfCallSpec = selfName ? { name: selfName, retType, retIsPtr, retIsInt, retIsFloat, params: selfParams } : null;
   return { ptrNames, nonStructPtrNames, intNames, floatNames, floatTypes, retType, retIsPtr, retIsInt, retIsFloat, selfCallSpec };
@@ -3941,16 +3975,18 @@ export function createGlobalDataResolver(result, options) {
     return null;
   };
 
-  const hasSectionAt = (addr) => {
-    if (addr == null || typeof addr === 'boolean') return false;
-    if (typeof addr === 'string' && !addr.trim()) return false;
+  const sectionAt = (addr) => {
+    if (addr == null || typeof addr === 'boolean') return null;
+    if (typeof addr === 'string' && !addr.trim()) return null;
     try {
       const addrBigInt = typeof addr === 'bigint' ? addr : BigInt(addr);
-      return findSection(addrBigInt) !== null;
+      return findSection(addrBigInt);
     } catch {
-      return false;
+      return null;
     }
   };
+
+  const hasSectionAt = (addr) => sectionAt(addr) !== null;
 
   const readBytesAt = (addr, maxLen) => {
     const entry = findSection(addr);
@@ -4122,7 +4158,7 @@ export function createGlobalDataResolver(result, options) {
     return words.slice(0, lastNonZero + 1);
   };
 
-  return { hasData, hasSectionAt, resolveWord64, resolveUint128, resolveBufferWords };
+  return { hasData, hasSectionAt, sectionAt, resolveWord64, resolveUint128, resolveBufferWords };
 }
 
 function normalizeEvidenceAddress(raw) {
@@ -4409,15 +4445,24 @@ export function closeFunctionOutput(result, options = {}) {
   // uninitialized local (which the IDA view then removed).  Declare it once in
   // the standalone-globals prelude and treat it as declared from here on.
   const namedGlobalPreludeLines = [];
+  const namedAddressGlobalNames = new Set();
   // Storage windows a plain `global_X` may alias (REG-GLOBAL-WINDOW-ALIAS).
   const globalWindowAnchors = [];
   const globalWindowAliasTypes = new Set();
+  const globalWindowAliasTypedefWidths = new Set();
+  const globalWindowAliasUndefs = [];
+  const knownNamedGlobalAddresses = [];
   const namedValueGlobals = renderedNamedGlobals(result);
+  const namedAddressGlobals = renderedNamedGlobals(result, 'renderedGlobalAddresses');
+  for (const info of namedValueGlobals.values()) if (info.address != null) knownNamedGlobalAddresses.push(info.address);
+  for (const info of namedAddressGlobals.values()) if (info.address != null) knownNamedGlobalAddresses.push(info.address);
   for (const [name, info] of namedValueGlobals) {
     if (!isNamedGlobalDeclarationCandidate(uses.get(name), declared, existingTypes)) continue;
     declared.add(name);
-    if (info.address == null) continue;
-    if (info.size != null) globalWindowAnchors.push({ address: info.address, size: info.size, base: `&${name}`, label: name });
+    const declaredWidth = info.size != null ? (NAMED_GLOBAL_DECLARED_WIDTHS[info.size] ?? null) : null;
+    if (info.address != null && declaredWidth != null) {
+      globalWindowAnchors.push({ address: info.address, size: declaredWidth, base: `&${name}`, label: name });
+    }
     namedGlobalPreludeLines.push({
       kind: 'decl', indent: 0, text: namedGlobalPreludeText(name, info.address, info.size),
       row: null, addr: null, note: null, source: entrySource,
@@ -4425,12 +4470,23 @@ export function closeFunctionOutput(result, options = {}) {
   }
   // A name the emitter rendered only as an address value (never as the
   // global's value) denotes that address: an incomplete array evaluates to it.
-  for (const [name, info] of renderedNamedGlobals(result, 'renderedGlobalAddresses')) {
+  for (const [name, info] of namedAddressGlobals) {
     if (namedValueGlobals.has(name)) continue;
     if (!isNamedGlobalDeclarationCandidate(uses.get(name), declared, existingTypes)) continue;
     declared.add(name);
-    if (info.address == null) continue;
-    globalWindowAnchors.push({ address: info.address, size: GLOBAL_WINDOW_BYTES, base: name, label: name });
+    namedAddressGlobalNames.add(name);
+    if (info.address != null) {
+      let maxWindow = GLOBAL_WINDOW_BYTES;
+      for (const otherAddr of knownNamedGlobalAddresses) {
+        if (otherAddr > info.address) {
+          const gap = otherAddr - info.address;
+          if (gap < BigInt(maxWindow)) maxWindow = Number(gap);
+        }
+      }
+      if (maxWindow > 0) {
+        globalWindowAnchors.push({ address: info.address, size: maxWindow, base: name, label: name });
+      }
+    }
     namedGlobalPreludeLines.push({
       kind: 'decl', indent: 0, text: namedGlobalAddressPreludeText(name, info.address),
       row: null, addr: null, note: null, source: entrySource,
@@ -4875,16 +4931,25 @@ export function closeFunctionOutput(result, options = {}) {
         });
         continue;
       }
-      const aliasText = !usedAsUint128 && !isGlobalAddressTaken(entry.name) && !isGlobalDereferenced(entry.name)
-        ? globalWindowAliasText(entry.name, globalAddr, globalAccessWidths.get(entry.name), globalWindowAnchors)
+      const targetSection = globalData.hasData && globalAddr != null ? globalData.sectionAt(globalAddr) : null;
+      const isBinaryBacked = targetSection !== null;
+      const eligibleAnchors = isBinaryBacked
+        ? globalWindowAnchors.filter((anchor) => {
+          const anchorSection = globalData.sectionAt(anchor.address);
+          return anchorSection !== null && anchorSection === targetSection;
+        })
+        : globalWindowAnchors;
+      const aliasInfo = !usedAsUint128 && !isGlobalAddressTaken(entry.name) && !isGlobalDereferenced(entry.name)
+        ? globalWindowAliasText(entry.name, globalAddr, globalAccessWidths.get(entry.name), eligibleAnchors)
         : null;
-      if (aliasText) {
+      if (aliasInfo) {
         globalWindowAliasTypes.add('uint8_t');
-        globalWindowAliasTypes.add(/^#define\s+\S+\s+\(\*\((uint\d+)/.exec(aliasText)[1]);
-        aliasPreludeLines.push({ kind: 'decl', indent: 0, text: aliasText, row: null, addr: null, note: null, source: entrySource });
+        globalWindowAliasTypes.add(aliasInfo.baseType);
+        if (aliasInfo.aliasWidth != null) globalWindowAliasTypedefWidths.add(aliasInfo.aliasWidth);
+        aliasPreludeLines.push({ kind: 'decl', indent: 0, text: aliasInfo.text, row: null, addr: null, note: null, source: entrySource });
+        globalWindowAliasUndefs.push({ kind: 'decl', indent: 0, text: `#undef ${entry.name} /* hex: global window alias end */`, row: null, addr: null, note: null, source: entrySource });
         continue;
       }
-      const isBinaryBacked = globalData.hasData && globalAddr != null && globalData.hasSectionAt(globalAddr);
       const targetPrelude = isBinaryBacked ? binaryPreludeLines : unresolvedPreludeLines;
       if (isBinaryBacked) {
         binaryEvidenceEntries.push({
@@ -4962,8 +5027,12 @@ export function closeFunctionOutput(result, options = {}) {
       globalPrelude.push(...binaryPreludeLines);
     }
     if (unresolvedPreludeLines.length > 0 || aliasPreludeLines.length > 0) {
+      const aliasTypedefLines = [...globalWindowAliasTypedefWidths].sort((a, b) => a - b).map((w) => {
+        const info = ALIAS_TYPEDEF_FOR_WIDTH[w];
+        return { kind: 'decl', indent: 0, text: `typedef ${info.base} __attribute__((aligned(1), may_alias)) ${info.alias}; /* hex: global window alias type */`, row: null, addr: null, note: null, source: entrySource };
+      });
       globalPrelude.push({ kind: 'decl', indent: 0, text: STANDALONE_GLOBALS_COMMENT, row: null, addr: null, note: null, source: entrySource });
-      globalPrelude.push(...unresolvedPreludeLines, ...aliasPreludeLines);
+      globalPrelude.push(...unresolvedPreludeLines, ...aliasTypedefLines, ...aliasPreludeLines);
     }
     if (binaryEvidenceEntries.length > 0) {
       result.globalEvidence = mergeClosureBinaryGlobalEvidence(result.globalEvidence, binaryEvidenceEntries);
@@ -5088,6 +5157,7 @@ export function closeFunctionOutput(result, options = {}) {
     for (const f of parsed.fields) fset.add(f.name);
     existingTypes.add(parsed.name);
   }
+  for (const name of namedAddressGlobalNames) arrayGlobalNames.add(name);
   const symTable = buildSymbolTypeTable(sigText, withDeclarationsRaw, standaloneGlobals, arrayGlobalNames);
   const { lines: withArrowRewrites, changed: arrowChanged, syntheticArrowStructs } = rewriteNonStructArrowAccesses(withDeclarationsRaw, bodyOpen, symTable, existingTypes, existingStructFields);
   for (const structType of [...syntheticArrowStructs.keys()].sort(compareAscii)) {
@@ -5290,6 +5360,7 @@ export function closeFunctionOutput(result, options = {}) {
   }
   const postFixedPrelude = [...idTypedefPrelude, ...structPrelude, ...globalPrelude, ...prototypePrelude, ...atomicPrelude, ...bitfieldHelperPrelude, ...glibcAliasPrelude, ...intrinsicPrelude];
   if (postFixedPrelude.length) withPostFixedPrelude.splice(sigIndex, 0, ...postFixedPrelude);
+  if (globalWindowAliasUndefs.length) withPostFixedPrelude.push(...globalWindowAliasUndefs);
 
   // REG-GLOBAL-WINDOW-ALIAS: preprocessor lines are not scanned for type
   // names, so the types the alias macros spell are declared explicitly.

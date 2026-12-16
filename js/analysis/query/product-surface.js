@@ -114,8 +114,36 @@ function queryEnvelope(snapshot, value, completeness, status = {}, page = null) 
  */
 export function isUnmappedFileRegion(region) {
   if (!region || typeof region !== 'object') return false;
+  if (region.mapped === false || region.unmapped === true) return true;
   if (region.read !== false || region.write !== false || region.exec !== false) return false;
-  try { return BigInt(region.vmAddr ?? 0) === 0n; } catch { return false; }
+  const va = region.vmAddr;
+  if (va == null) return true;
+  if (typeof va === 'bigint') return va === 0n;
+  if (typeof va === 'number') return va === 0;
+  if (typeof va === 'string') {
+    const t = va.trim();
+    return t !== '' && /^(?:0x0+|0+)$/i.test(t);
+  }
+  return false;
+}
+
+/** REG-UI-UNMAPPED-STRINGS: file offset of a string from a non-loaded section. */
+export function unmappedStringFileOffset(item) {
+  try {
+    const region = item?.region;
+    if (region?.fileOffset == null || item?.addr == null) return null;
+    if (typeof item.addr === 'boolean' || typeof region.fileOffset === 'boolean' || typeof region.vmAddr === 'boolean') return null;
+    if (typeof item.addr === 'string' && item.addr.trim() === '') return null;
+    if (typeof region.fileOffset === 'string' && region.fileOffset.trim() === '') return null;
+    if (typeof region.vmAddr === 'string' && region.vmAddr.trim() === '') return null;
+    const addr = BigInt(item.addr);
+    const vmAddr = BigInt(region.vmAddr ?? 0n);
+    const fileOffset = BigInt(region.fileOffset);
+    const delta = addr - vmAddr;
+    if (delta < 0n) return null;
+    const off = fileOffset + delta;
+    return off >= 0n ? off : null;
+  } catch { return null; }
 }
 
 function stringPriority(region) {

@@ -2200,6 +2200,7 @@ body.is-file-loading #overlays {
   .auto-hud[data-state="done"] .auto-hud-kicker,
   .auto-hud[data-state="done"] .auto-hud-steps,
   .auto-hud[data-state="done"] .auto-hud-bar,
+  .auto-hud[data-state="cancelled"] .auto-hud-kicker,
   .auto-hud[data-state="cancelled"] .auto-hud-steps,
   .auto-hud[data-state="cancelled"] .auto-hud-bar { display: none; }
   .auto-hud[data-state="done"],

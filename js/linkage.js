@@ -142,9 +142,18 @@ export function exportList(symbols, limit = 4000) {
 // linked ELF merges string literals into .rodata, so a string used twice would
 // be listed as an off_ global. Named objects there (const tables) still are.
 // Regression: tests/reg-elf-data-globals.test.mjs.
-const ELF_PE_READONLY_DATA_SECTION_RE = /^(?:\.rodata(?:\..+)?|\.rdata)$/;
-const MACHO_GLOBAL_DATA_SECTION_RE = /__data|__bss|__common|__const|__cfstring|__objc_(ivar|const|data)/;
-const ELF_PE_GLOBAL_DATA_SECTION_RE = /^(?:\.data(?:\..+|\.rel\.ro(?:\..+)?)?|\.bss(?:\..+)?|\.sdata(?:\..+)?|\.sbss(?:\..+)?|\.rodata(?!\.str)(?:\..+)?|\.rdata|COMMON)$/;
+const ELF_PE_READONLY_DATA_SECTION_RE = /^(?:\.rodata(?:\..+)?|\.rdata(?:\$.+)?|CONST)$/i;
+const MACHO_GLOBAL_DATA_SECTION_RE = /(?:^|,)(?:__data(?:_const)?|__bss|__common|__const|__cfstring|__objc_(?:ivar|const|data))$/;
+const ELF_PE_GLOBAL_DATA_SECTION_RE = /^(?:\.data(?:\..+|\$.+)?|\.bss(?:\..+|\$.+)?|\.sdata(?:\..+)?|\.sbss(?:\..+)?|\.rodata(?!\.str\d+(?:\.|$))(?:\..+)?|\.rdata(?:\$.+)?|CONST|COMMON)$/i;
+
+function toBigIntOrZero(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return BigInt(Math.trunc(value));
+  if (typeof value === 'string' && value.trim() !== '') {
+    try { return BigInt(value); } catch { return 0n; }
+  }
+  return 0n;
+}
 
 /** Whether a region's section can hold global variables. */
 export function isGlobalDataSection(section) {
@@ -177,8 +186,14 @@ export function findGlobals(symbols, program, regions, opts) {
   const relationReason = relationSupported
     ? (relationComplete ? null : program?.queryIncompleteReason || graph?.reasons?.[0] || 'program-relations-partial')
     : (program ? 'unsupported-program-analysis' : 'program-relations-unavailable');
-  const dataRegions = (regions || []).filter((r) =>
-    !r.exec && (r.declaredSize ?? r.size ?? 0n) > 0n && isGlobalDataSection(r.section));
+  const dataRegions = (regions || []).filter((r) => {
+    if (!r || r.exec) return false;
+    if (r.mapped === false || r.unmapped === true) return false;
+    if (r.read === false && r.write === false && r.exec === false) return false;
+    const vmAddr = toBigIntOrZero(r.vmAddr ?? 0n);
+    const spanSize = toBigIntOrZero(r.declaredSize ?? r.size ?? 0n);
+    return vmAddr >= 0n && spanSize > 0n && isGlobalDataSection(r.section);
+  });
 
   const out = [];
   const seen = new Set();
@@ -190,8 +205,9 @@ export function findGlobals(symbols, program, regions, opts) {
       // size 0 (no file bytes) and declaredSize N; symbolList() bounds the
       // scan by `size`, so g_counter @0x220438 in a 4-byte .bss was never
       // listed by name. Scan the declared VA span instead.
-      const span = { vmAddr: r.vmAddr, size: r.declaredSize ?? r.size ?? 0n };
-      for (const s of symbols.symbolList({ region: span, kind: 0, max: 2000 })) {
+      const span = { vmAddr: toBigIntOrZero(r.vmAddr), size: toBigIntOrZero(r.declaredSize ?? r.size ?? 0n) };
+      const scanMax = Math.min(Number.MAX_SAFE_INTEGER, Math.max(50000, Math.floor(Math.max(0, limit)) * 10));
+      for (const s of symbols.symbolList({ region: span, kind: 0, max: scanMax })) {
         // ELF ARM/AArch64 mapping symbols ($d, $x, $d.4, ...) mark code/data
         // boundaries; they are not variables.
         if (typeof s.name === 'string' && /^\$[adtx](?:\.|$)/.test(s.name)) continue;
@@ -244,7 +260,10 @@ function hotDataAddresses(program, dataRegions, limit, minRefs) {
   // Regions are few; sorting lets us reject most non-data refs without allocating
   // per-reference objects. Unlike the old fixed-phase sampler, every xref counts.
   const ranges = dataRegions
-    .map((r) => ({ r, lo: r.vmAddr, hi: r.vmAddr + (r.declaredSize ?? r.size ?? 0n) }))
+    .map((r) => {
+      const lo = toBigIntOrZero(r.vmAddr);
+      return { r, lo, hi: lo + toBigIntOrZero(r.declaredSize ?? r.size ?? 0n) };
+    })
     .filter((x) => x.hi > x.lo)
     .sort((a, b) => a.lo < b.lo ? -1 : a.lo > b.lo ? 1 : 0);
   const inData = (addr) => {

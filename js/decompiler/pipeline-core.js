@@ -4,7 +4,7 @@
  * re-interpret ARM64 instruction text. The legacy decompiler remains an isolated
  * fallback at the public facade.
  */
-import { createRenderedGlobalLedger, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
+import { createRenderedGlobalLedger, isRenderedGlobalUsedAsAddress, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
 import { children, expr, mergeSource, sourceOf, mapChildren, structuralKey, sameExpr } from './ast/nodes.js';
 import { RewriteEngine, createExpressionOriginHistoryRecorder } from './rewrite/engine.js';
 import { DEFAULT_RULES } from './rewrite/rules.js';
@@ -331,7 +331,8 @@ function safeIdent(s, fallback = 'value') {
 function namedGlobalAddressText(state, address) {
   const name = state.opts?.symbolFor?.(address) || null;
   if (!name) return null;
-  const text = safeIdent(name);
+  const text = safeIdent(name, '');
+  if (!text) return null;
   recordRenderedGlobalAddress(state.renderedGlobalLedger, text, address);
   return text;
 }
@@ -1107,8 +1108,12 @@ function memoryLocation(inst, state) {
     return { kind: 'stack', key: loc.key, name, text: name };
   }
   if (loc.kind === 'global') {
-    const name = state.opts?.symbolFor?.(loc.address);
-    const text = name ? safeIdent(name) : `global_${BigInt(loc.address || 0).toString(16).toUpperCase()}`;
+    const addrBig = BigInt(loc.address || 0);
+    const fallback = `global_${addrBig.toString(16).toUpperCase()}`;
+    const forceUnnamed = state.forceUnnamedValueGlobals?.has?.(addrBig) === true;
+    const name = forceUnnamed ? null : state.opts?.symbolFor?.(loc.address);
+    const safe = name ? safeIdent(name, '') : '';
+    const text = safe || fallback;
     recordRenderedGlobalValue(state.renderedGlobalLedger, text, loc.address, loc.size ?? inst?.size);
     return { kind: 'global', key: loc.key, address: loc.address, name: text, text };
   }
@@ -3575,6 +3580,7 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     expressionMemo: new Map(), expressionActive: new Set(),
     warnings: [],
     renderedGlobalLedger: createRenderedGlobalLedger(),
+    forceUnnamedValueGlobals: rawOpts._forceUnnamedValueGlobals instanceof Set ? rawOpts._forceUnnamedValueGlobals : null,
   };
   // Phase 8 runs as its own stage with its own declared budget, before the
   // representation passes. It observes canonical semantic facts and publishes a
@@ -3681,6 +3687,29 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
   advanced.cAst ||= validatedCAstFromLines(result, advanced);
   advanced.printed ||= printProgram(advanced.cAst, { columnWidth: opts.columnWidth || opts.prettyColumnWidth || 88 });
   const explanation = explainSemanticFacts(advanced.facts, result.summary);
+  if (!(rawOpts._forceUnnamedValueGlobals instanceof Set)) {
+    const printedText = advanced.printed?.text || '';
+    const overlapAddrs = new Set();
+    const priorValueNames = new Set((result?.ctx?.renderedGlobals || []).map((e) => e?.name).filter(Boolean));
+    const addrEntries = new Map(state.renderedGlobalLedger.addresses);
+    for (const e of result?.ctx?.renderedGlobalAddresses || []) {
+      if (e?.name && typeof e.address === 'bigint' && !addrEntries.has(e.name)) addrEntries.set(e.name, e.address);
+    }
+    for (const [name, addr] of addrEntries) {
+      if (addr != null && (state.renderedGlobalLedger.values.has(name) || priorValueNames.has(name)) && isRenderedGlobalUsedAsAddress(printedText, name)) {
+        overlapAddrs.add(addr);
+      }
+    }
+    if (overlapAddrs.size) {
+      return enhanceSemanticDecompilation(result, model, { ...rawOpts, _forceUnnamedValueGlobals: overlapAddrs });
+    }
+  }
+  const priorCtxForGlobals = rawOpts._forceUnnamedValueGlobals instanceof Set && result?.ctx
+    ? {
+        ...result.ctx,
+        renderedGlobals: (result.ctx.renderedGlobals || []).filter((e) => !rawOpts._forceUnnamedValueGlobals.has(e?.address)),
+      }
+    : result.ctx;
   const lines = advanced.cAst.body.map((n) => ({ kind: n.kind, indent: n.indent, text: n.text, row: n.source.rows[0] ?? null, addr: n.source.addresses[0] ?? null, note: null, source: n.source, ...(typeof n.block === 'number' ? { block: n.block } : {}) }));
   const enhanced = {
     ...result,
@@ -3715,7 +3744,7 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     evidence: [...(result.evidence || []), ...(advanced.facts?.evidence || [])],
     warnings: [...new Set([...(result.warnings || []), ...(advanced.warnings || []), ...(advanced.rewriteStats?.budgetExceeded ? ['Decompiler rewrite budget reached; output was conservatively degraded.'] : [])])],
     metrics: metricsOf(result, advanced, advanced.printed),
-    ctx: { ...(result.ctx || {}), ...publishRenderedGlobals(state.renderedGlobalLedger, result.ctx), decompilerPipeline: {
+    ctx: { ...(result.ctx || {}), ...publishRenderedGlobals(state.renderedGlobalLedger, priorCtxForGlobals), decompilerPipeline: {
       phases: advanced.passMetrics,
       degraded: !!advanced.degraded,
       // One completeness answer, weakest-wins across every source that can

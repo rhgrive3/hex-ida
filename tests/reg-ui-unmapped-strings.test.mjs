@@ -7,7 +7,6 @@
 // identified by file offset with no address actions, and a finished scan is a
 // muted hint.
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import test from 'node:test';
 
 import { createProductSurfaceQueries, isUnmappedFileRegion } from '../js/analysis/query/product-surface.js';
@@ -59,14 +58,60 @@ test('REG-UI-UNMAPPED-STRINGS: unmapped-region predicate', () => {
 });
 
 test('REG-UI-UNMAPPED-STRINGS: rows show the file offset and the done note is not a warning', async () => {
-  // product-hardened.js imports the browser UI; check its rendering contract
-  // through the exported offset helper and the source of the done note.
-  const { unmappedStringFileOffset } = await import('../js/ui/product-hardened.js');
+  const {
+    unmappedStringFileOffset,
+    formatUnmappedStringRowModel,
+    buildCanonicalStringsCompleteNote,
+  } = await import('../js/ui/product-hardened.js');
+  const { setLang, lang: getLang } = await import('../js/i18n.js');
   assert.equal(unmappedStringFileOffset({ addr: 0x1n, region: SHSTRTAB }), 0x6c1n);
   assert.equal(unmappedStringFileOffset({ addr: 0x9n, region: SHSTRTAB }), 0x6c9n);
   assert.equal(unmappedStringFileOffset({ addr: 0x1n, region: { ...SHSTRTAB, fileOffset: undefined } }), null);
-  const src = fs.readFileSync(new URL('../js/ui/product-hardened.js', import.meta.url), 'utf8');
-  assert.match(src, /h\('p', 'ui-hint ui-complete-note', doneText\)/);
-  assert.doesNotMatch(src, /ui-partial-note ui-complete-note/);
-  assert.doesNotMatch(src, /canonical string artifact incrementally/);
+
+  const prior = getLang();
+  try {
+    setLang('en');
+    const rowEn = formatUnmappedStringRowModel({ addr: 0x1n, text: '.rodata', region: SHSTRTAB });
+    assert.equal(rowEn.title, '.rodata');
+    assert.equal(rowEn.subtitle, 'File offset 0x6C1 (not loaded into memory)');
+    assert.equal(rowEn.meta, '.shstrtab');
+    assert.equal(rowEn.action, null);
+    assert.equal(rowEn.onClick, null);
+    const noOffEn = formatUnmappedStringRowModel({ addr: 0x1n, text: '.rodata', region: { ...SHSTRTAB, fileOffset: undefined } });
+    assert.equal(noOffEn.subtitle, 'Not loaded into memory');
+    const noteEn = buildCanonicalStringsCompleteNote(3);
+    assert.equal(noteEn.className, 'ui-hint ui-complete-note');
+    assert.equal(noteEn.text, 'Completed scanning all 3/3 regions.');
+    assert.doesNotMatch(noteEn.text, /canonical string artifact incrementally/);
+
+    setLang('ja');
+    const rowJa = formatUnmappedStringRowModel({ addr: 0x9n, text: '.text', region: SHSTRTAB });
+    assert.equal(rowJa.subtitle, 'ファイル内 0x6C9（メモリには読み込まれません）');
+    assert.equal(rowJa.action, null);
+    assert.equal(rowJa.onClick, null);
+    const noOffJa = formatUnmappedStringRowModel({ addr: 0x1n, text: '.text', region: { ...SHSTRTAB, fileOffset: undefined } });
+    assert.equal(noOffJa.subtitle, 'メモリには読み込まれません');
+    const noteJa = buildCanonicalStringsCompleteNote(3);
+    assert.equal(noteJa.className, 'ui-hint ui-complete-note');
+    assert.match(noteJa.text, /すべての領域（3\/3 領域）を調べ終えました/);
+  } finally {
+    setLang(prior);
+  }
+});
+
+test('REG-UI-UNMAPPED-STRINGS: rejects invalid offsets and respects explicit mapped/unmapped flags', async () => {
+  const { unmappedStringFileOffset } = await import('../js/ui/product-hardened.js');
+  assert.equal(isUnmappedFileRegion({ section: '.x', vmAddr: 0x1000n, read: true, mapped: false }), true);
+  assert.equal(isUnmappedFileRegion({ section: '.x', vmAddr: 0x1000n, read: true, unmapped: true }), true);
+  assert.equal(isUnmappedFileRegion({ section: '.x', vmAddr: '', read: false, write: false, exec: false }), false);
+  assert.equal(isUnmappedFileRegion({ section: '.x', vmAddr: false, read: false, write: false, exec: false }), false);
+  for (const bad of [
+    { addr: true, region: SHSTRTAB },
+    { addr: '', region: SHSTRTAB },
+    { addr: -1n, region: SHSTRTAB },
+    { addr: 0x1n, region: { ...SHSTRTAB, fileOffset: -4n } },
+    { addr: 0x1n, region: { ...SHSTRTAB, fileOffset: false } },
+  ]) {
+    assert.equal(unmappedStringFileOffset(bad), null);
+  }
 });

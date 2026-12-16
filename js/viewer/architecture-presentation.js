@@ -12,7 +12,8 @@ export function instructionNote(architecture, { mnemonic, operands, address, sty
   const arch = normalizeArchitecture(architecture);
   if (arch !== 'arm64' && arch !== 'arm64e') return '';
   const base = String(mnemonic || '').toLowerCase();
-  if ((base === 'add' || base === 'ldr') && previous && /^adrp$/i.test(previous.mnemonic || '')) {
+  const cat = categoryOf(base);
+  if ((base === 'add' || cat === 'load' || cat === 'store') && previous && /^adrp$/i.test(previous.mnemonic || '')) {
     const e = explain(mnemonic, operands, address, {
       ...(context || {}),
       prev: { mn: previous.mnemonic, ops: previous.operands || '', address: previous.address ?? null },
@@ -20,9 +21,10 @@ export function instructionNote(architecture, { mnemonic, operands, address, sty
     let text = style === 'pseudo' ? e.pseudo
       : style === 'both' ? e.pseudo + '   — ' + e.title
       : (e.summary || e.title);
-    if (e.target != null) {
-      const name = context?.symbolFor?.(e.target);
-      text += '  → ' + (name || '0x' + e.target.toString(16).toUpperCase());
+    const resolvedTarget = e.target ?? e.dataTarget;
+    if (resolvedTarget != null && (e.target != null || style === 'pseudo' || style === 'both')) {
+      const name = context?.symbolFor?.(resolvedTarget);
+      text += '  → ' + (name || '0x' + resolvedTarget.toString(16).toUpperCase());
     }
     return text.replace(/\s+/g, ' ').trim();
   }

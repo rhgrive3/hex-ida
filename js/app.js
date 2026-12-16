@@ -1,3 +1,4 @@
+import { isUnmappedFileRegion } from './analysis/query/product-surface.js';
 /*
  * Design philosophy: 「証拠の地図帳」。日本語を主軸に、現在地・根拠・次の行動を接続する。
  *
@@ -1753,6 +1754,7 @@ export class App {
      * 走査は速いので、文字列が入りうる区画は全部見る（合計のバイト数だけ見張る）。
      */
     const priority = (r) => {
+      if (isUnmappedFileRegion(r)) return 3;
       const s = r.section || '';
       if (r.cstrings || /^__(cstring|objc_methname|objc_classname|swift5_reflstr|oslogstring)$/.test(s)) return 0;
       if (/string|objc_method|objc_class|ustring/i.test(s)) return 1;
@@ -2096,8 +2098,15 @@ export class App {
     // ("Auto-analysis done · Names 13 / 13") sat over the code listing for 5 s
     // with no way to dismiss it. A finished card now hides on tap.
     wrap.addEventListener?.('click', (event) => {
-      if (event?.target === cancelBtn) return;
+      if (event?.target === cancelBtn || cancelBtn.contains?.(event?.target)) return;
       this._dismissFinishedAutoHud();
+    });
+    wrap.addEventListener?.('keydown', (event) => {
+      if (!this._autoHudFinishedKey) return;
+      if (event?.key === 'Enter' || event?.key === ' ' || event?.key === 'Escape') {
+        event.preventDefault?.();
+        this._dismissFinishedAutoHud();
+      }
     });
     if (body) {
       body.appendChild(wrap);
@@ -2171,6 +2180,7 @@ export class App {
     if (!finishedKey) {
       clearTimeout(this._autoHudHideTimer);
       this._autoHudHideTimer = null;
+      this._autoHudHideTimerKey = null;
       this._autoHudHiddenKey = null;
     }
     // 自動解析が始まる前の「関数を探している」間も、止まって見えないように出しておく。
@@ -2196,6 +2206,8 @@ export class App {
       && !this.store?.get?.('fileLoading');
     if (preparing) {
       wrap.hidden = false;
+      wrap.removeAttribute?.('title');
+      wrap.removeAttribute?.('tabindex');
       if (wrap.dataset) { wrap.dataset.state = 'running'; wrap.dataset.stage = 'prepare'; }
       if (!findingFunctions && typeof setTimeout === 'function') {
         clearTimeout(this._autoHudPrepareTimer);
@@ -2234,8 +2246,13 @@ export class App {
     }
     wrap.hidden = false;
     if (typeof wrap.setAttribute === 'function') {
-      if (finishedKey) wrap.setAttribute('title', pick('タップで閉じる', 'Tap to dismiss'));
-      else wrap.removeAttribute?.('title');
+      if (finishedKey) {
+        wrap.setAttribute('title', pick('タップで閉じる', 'Tap to dismiss'));
+        wrap.setAttribute('tabindex', '0');
+      } else {
+        wrap.removeAttribute?.('title');
+        wrap.removeAttribute?.('tabindex');
+      }
     }
     if (wrap.dataset) {
       wrap.dataset.state = model.running ? 'running' : (model.done ? 'done' : (model.cancelled ? 'cancelled' : 'idle'));
@@ -2257,13 +2274,23 @@ export class App {
     }
     this._renderAutoHudSteps(view.items);
     // 終わったら少し見せてから、自動で引っ込める（同じ結果では二度と出さない）。
-    if (finishedKey && !this._autoHudHideTimer && typeof setTimeout === 'function') {
-      this._autoHudHideTimer = setTimeout(() => {
+    if (finishedKey && typeof setTimeout === 'function') {
+      if (this._autoHudHideTimer && this._autoHudHideTimerKey !== finishedKey) {
+        clearTimeout(this._autoHudHideTimer);
         this._autoHudHideTimer = null;
-        this._autoHudHiddenKey = finishedKey;
-        if (this.dom?.stAuto) this.dom.stAuto.hidden = true;
-      }, model.done ? 2500 : 3500);
-      this._autoHudHideTimer?.unref?.();
+        this._autoHudHideTimerKey = null;
+      }
+      if (!this._autoHudHideTimer) {
+        this._autoHudHideTimerKey = finishedKey;
+        this._autoHudHideTimer = setTimeout(() => {
+          this._autoHudHideTimer = null;
+          this._autoHudHideTimerKey = null;
+          if (this._autoHudFinishedKey !== finishedKey) return;
+          this._autoHudHiddenKey = finishedKey;
+          if (this.dom?.stAuto) this.dom.stAuto.hidden = true;
+        }, model.done ? 2500 : 3500);
+        this._autoHudHideTimer?.unref?.();
+      }
     }
     return model;
   }
@@ -2274,6 +2301,7 @@ export class App {
     if (!key || !this.dom?.stAuto) return false;
     clearTimeout(this._autoHudHideTimer);
     this._autoHudHideTimer = null;
+    this._autoHudHideTimerKey = null;
     this._autoHudHiddenKey = key;
     this.dom.stAuto.hidden = true;
     return true;
@@ -4649,12 +4677,12 @@ export class App {
   }
 
   /** 文字列の場所へ移動する。文字列はコードではないので 16 進で見せる。 */
-  goToStringAddress(region, addr) {
+  goToStringAddress(region, addr, { history = true } = {}) {
     if (region && (!this.store.get('currentRegion') || this.store.get('currentRegion').id !== region.id)) {
       this.selectRegion(region, { silent: true });
     }
     if (!region || !region.exec) this.setMode('hex');
-    this.goToAddress(addr, { announce: true, label: pick('文字列', 'String') });
+    this.goToAddress(addr, { announce: true, label: pick('文字列', 'String'), ...(history === false ? { history: false } : {}) });
   }
 
   flash(addr) {

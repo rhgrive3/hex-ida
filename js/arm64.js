@@ -125,8 +125,13 @@ function sameGeneralRegister(a, b) {
  */
 function adrpPairedMemoryAddress(mem, addr, c) {
   if (!mem || !c || !c.prev || !/^adrp$/i.test(c.prev.mn || '')) return null;
-  if (mem.index || mem.mode === 'post') return null;
-  if (c.isRelocatableObject) return null;
+  if (mem.index || mem.mode === 'post' || mem.mode === 'pre') return null;
+  if (c.isRelocatableObject || c.isBranchTarget) return null;
+  if (addr != null && c.prev.address != null) {
+    try {
+      if (BigInt(c.prev.address) + 4n !== BigInt(addr)) return null;
+    } catch { return null; }
+  }
   if (addr != null && c.relocationFor?.(addr)) return null;
   if (c.prev.address != null && c.relocationFor?.(c.prev.address)) return null;
   if (!sameGeneralRegister(mem.base, parseOperands(c.prev.ops)[0])) return null;
@@ -322,6 +327,7 @@ export function explain(mn, opsStr, address, ctx) {
     detail: [],
     terms: [],
     target: null,
+    dataTarget: /** @type {bigint | undefined} */ (undefined),
     parsed: ops,
   };
 
@@ -434,6 +440,12 @@ HANDLERS.mov = (o, ops) => {
       'x29 をたどると「どの関数がどの関数を呼んだか」が分かるので、クラッシュログの呼び出し履歴はこれで作られます。',
       'The standard second line of a prologue. Chained x29 values are what a crash log’s backtrace walks.'));
     o.terms = ['framepointer', 'prologue', 'stack'];
+  } else if (d && d.cls === 'zr') {
+    o.pseudo = '/* nop (write to zero register discarded) */';
+    o.summary = J(
+      opShort(d) + ' はゼロレジスタなので書き込みは捨てられる（実質何もしない）。',
+      'Write to ' + opShort(d) + ' is discarded (zero register; acts as a no-op).');
+    o.terms = ['register'];
   } else if (d && s && s.cls === 'zr') {
     // `mov x10, xzr` reads the zero register: it sets the destination to 0,
     // it does not "copy" a register that could hold some other value.
@@ -789,6 +801,15 @@ HANDLERS.ands = withFlags(HANDLERS.and);
 
 HANDLERS.orr = (o, ops) => {
   const [d, n, m] = ops;
+  if (d && n && m && n.cls === 'zr' && m.cls === 'zr' && d.cls !== 'zr') {
+    o.title = J('0 を入れる', 'Set to 0');
+    o.pseudo = opShort(d) + ' = 0';
+    o.summary = J(
+      opShort(d) + ' に 0 を入れる（ゼロレジスタどうしの OR は常に 0）。',
+      'Set ' + opShort(d) + ' to 0 (OR of zero registers is always 0).');
+    o.terms = ['register'];
+    return;
+  }
   o.title = J('ビットの OR', 'Bitwise OR');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' | ' + opShort(m);
   o.summary = J(
@@ -1400,11 +1421,22 @@ function pairLoadStore(isLoad, options = {}) {
     o.pseudo = isLoad
       ? opShort(a) + ', ' + opShort(b) + ' = *(pair*)(' + memExpr(mem) + ')'
       : '*(pair*)(' + memExpr(mem) + ') = ' + opShort(a) + ', ' + opShort(b);
+    const pairAddr = !(mem.base && mem.base.cls === 'sp') ? adrpPairedMemoryAddress(mem, addr, c) : null;
+    const where = pairAddr != null
+      ? (isJa() ? tgt(pairAddr, c) + 'のアドレス' : tgt(pairAddr, c))
+      : memText(mem);
+    if (pairAddr != null) {
+      o.dataTarget = pairAddr;
+      o.detail.push(J(
+        '1 行上の adrp と組で、' + tgt(pairAddr, c) + ' を' + (isLoad ? '読んで' : '書き換えて') + 'います（' + memText(mem) + '）。',
+        'Together with the adrp above, this ' + (isLoad ? 'reads ' : 'writes ') + tgt(pairAddr, c) + ' (' + memText(mem) + ').'));
+      o.terms.push('adrp');
+    }
     o.summary = isLoad
-      ? J(memText(mem) + 'から ' + sizeWord(size) + ' ずつ 2 個読み、' + opShort(a) + ' と ' + opShort(b) + ' に入れる。',
-          'Read two values into ' + opShort(a) + ' and ' + opShort(b) + '.')
-      : J(opShort(a) + ' と ' + opShort(b) + ' を、' + memText(mem) + 'から順に 2 個ぶん書き込む。',
-          'Write ' + opShort(a) + ' and ' + opShort(b) + ' side by side.');
+      ? J(where + 'から ' + sizeWord(size) + ' ずつ 2 個読み、' + opShort(a) + ' と ' + opShort(b) + ' に入れる。',
+          'Read two values from ' + where + ' into ' + opShort(a) + ' and ' + opShort(b) + '.')
+      : J(opShort(a) + ' と ' + opShort(b) + ' を、' + where + 'から順に 2 個ぶん書き込む。',
+          'Write ' + opShort(a) + ' and ' + opShort(b) + ' to ' + where + '.');
     o.detail.push(J(
       '2 本を 1 命令で扱えるので、関数の入口と出口でレジスタを退避／復元するときの定番です。',
       'Two registers in one instruction — the standard way to save and restore around a function.'));

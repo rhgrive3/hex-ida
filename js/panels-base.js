@@ -1,3 +1,4 @@
+import { isUnmappedFileRegion } from './analysis/query/product-surface.js';
 /*
  * Design philosophy: 「証拠の地図帳」。結果の根拠・関係・次の行動を
  * 一画面の中で接続し、同じ機能への入口を重複させない。
@@ -1191,13 +1192,43 @@ function renderDetail(app, sheet, root, d, row, region) {
       }
     } else if (e.dataTarget != null) {
       // REG-ARM64-ADRP-MEM-NAME: adrp+ldr/str resolved the accessed global;
-      // offer the same jump row as an adrp+add address.
+      // offer the same jump row as an adrp+add address (or xrefs for zerofill/unmapped targets).
       const b5 = block(pick('読み書きしている場所', 'Memory accessed'));
       const name = sym.nameAt(e.dataTarget);
+      const safeBig = (v) => {
+        if (typeof v === 'bigint') return v;
+        if (typeof v === 'number') return Number.isSafeInteger(v) ? BigInt(v) : null;
+        if (typeof v === 'string') {
+          const t = v.trim();
+          if (!t) return null;
+          try { return BigInt(t); } catch { return null; }
+        }
+        return null;
+      };
+      const regions = app.store?.get?.('regions') || [];
+      const matchRegion = (allowUnmapped) => regions.find((r) => {
+        if (!r || r.vmAddr == null) return false;
+        if (!allowUnmapped && isUnmappedFileRegion(r)) return false;
+        const lo = safeBig(r.vmAddr);
+        const sz = safeBig(r.declaredSize ?? r.size ?? 0n);
+        return lo != null && sz != null && sz > 0n && e.dataTarget >= lo && e.dataTarget < lo + sz;
+      }) || null;
+      const targetReg = typeof app.regionForAddress === 'function'
+        ? app.regionForAddress(e.dataTarget)
+        : (matchRegion(false) || matchRegion(true));
+      const regByteSize = targetReg ? safeBig(targetReg.size ?? 0n) : null;
+      const isZerofillOrUnmapped = !targetReg
+        || targetReg.zerofill === true
+        || isUnmappedFileRegion(targetReg)
+        || regByteSize === 0n;
       const ul = list();
       ul.append(tapRow(name || addrHex(e.dataTarget), {
-        sub: (name ? addrHex(e.dataTarget) + '  ·  ' : '') + t('detail.targetTap'),
-        onTap: () => { sheet.close(); app.goToAddress(e.dataTarget, { announce: true }); },
+        sub: (name ? addrHex(e.dataTarget) + '  ·  ' : '') + (isZerofillOrUnmapped ? pick('参照元を見る', 'Show xrefs') : t('detail.targetTap')),
+        onTap: () => {
+          sheet.close();
+          if (isZerofillOrUnmapped) showXrefs(app, e.dataTarget);
+          else app.goToAddress(e.dataTarget, { announce: true });
+        },
       }));
       b5.append(ul);
       root.append(b5);

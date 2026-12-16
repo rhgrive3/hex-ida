@@ -485,6 +485,8 @@ function stripStandaloneGlobalPreludeLines(text) {
       if (looksLikeSignature(trimmed) || (trimmed.includes('{') && !isSynthesizedStructPreludeDeclaration(trimmed) && !isBitfieldHelperPreludeDeclaration(trimmed))) {
         sawSignature = true;
       }
+    } else if (/^#undef\s+global_[0-9A-F]+\s+\/\* hex: global window alias end \*\/$/.test(trimmed)) {
+      continue;
     }
     out.push(line);
   }
@@ -770,7 +772,9 @@ function extractFaithfulBodyText(original) {
   }
   const closeOffset = findBodyCloseBrace(text, openOffset);
   if (closeOffset < 0) return { ok:false, reason:'body-extent-unaccounted' };
-  if (skipBodyTrivia(text, closeOffset + 1) !== text.length) return { ok:false, reason:'body-extent-unaccounted' };
+  const trailing = text.slice(closeOffset + 1);
+  const trailingCleaned = trailing.replace(/^\s*#undef\s+global_[0-9A-F]+\s+\/\* hex: global window alias end \*\/\s*$/gm, '');
+  if (skipBodyTrivia(trailingCleaned, 0) !== trailingCleaned.length) return { ok:false, reason:'body-extent-unaccounted' };
   return { ok:true, bodyText:text.slice(openOffset, closeOffset + 1) };
 }
 
@@ -1771,10 +1775,28 @@ function globalRecords(fn, symbolFor, preStrippedPseudocode = null, preDeclBeari
 
   const rawPseudocode = fn?.pseudocode ?? '';
   const strippedPseudocode = preStrippedPseudocode ?? stripStandaloneGlobalPreludeLines(rawPseudocode);
+  const presentIdentifiers = new Set(strippedPseudocode.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []);
+  const renderedAddressNames = new Set();
+  const renderedAddressAddrs = new Set();
+  for (const entry of fn?.ctx?.renderedGlobalAddresses || []) {
+    if (typeof entry?.name !== 'string' || !C_IDENTIFIER.test(entry.name) || entry.address == null) continue;
+    if (!presentIdentifiers.has(entry.name)) continue;
+    const explicit = explicitGlobalEvidence(fn, entry.address, entry.name, evidenceIndex);
+    remember(entry.address, entry.name, normalizedType(explicit?.type ?? explicit?.cType ?? ''), explicit?.provenance ?? 'rendered-global-address', explicit?.size ?? null, true);
+    renderedAddressNames.add(entry.name);
+    renderedAddressAddrs.add(BigInt(entry.address));
+  }
   for (const match of strippedPseudocode.matchAll(/\bglobal_([0-9A-Fa-f]+)\b/g)) {
     const address = BigInt(`0x${match[1]}`);
+    if (renderedAddressAddrs.has(address)) continue;
     const explicit = explicitGlobalEvidence(fn, address, match[0], evidenceIndex);
     remember(address, match[0], normalizedType(explicit?.type ?? explicit?.cType ?? ''), explicit?.provenance ?? 'rendered-global-reference', explicit?.size ?? null, true);
+  }
+  for (const entry of fn?.ctx?.renderedGlobals || []) {
+    if (typeof entry?.name !== 'string' || !C_IDENTIFIER.test(entry.name) || /^global_[0-9A-F]+$/.test(entry.name) || entry.address == null) continue;
+    if (!presentIdentifiers.has(entry.name)) continue;
+    const explicit = explicitGlobalEvidence(fn, entry.address, entry.name, evidenceIndex);
+    remember(entry.address, entry.name, normalizedType(explicit?.type ?? explicit?.cType ?? ''), explicit?.provenance ?? 'rendered-global-storage', explicit?.size ?? entry.size ?? null, true);
   }
 
   for (const entry of extractBinaryBackedGlobalEvidenceFromPrelude(rawPseudocode)) {
@@ -1789,7 +1811,7 @@ function globalRecords(fn, symbolFor, preStrippedPseudocode = null, preDeclBeari
   }
   for (const row of records.values()) {
     for (const gName of row.names) {
-      if (preludeArrayGlobals.has(gName) || subscriptedNames.has(gName)) {
+      if (preludeArrayGlobals.has(gName) || subscriptedNames.has(gName) || renderedAddressNames.has(gName)) {
         row.hasArraySubscriptUse = true;
         break;
       }

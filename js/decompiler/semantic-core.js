@@ -25,7 +25,7 @@ import {
   isCanonicalExactMemoryForwarding,
 } from '../semantics/memoryssa/queries.js';
 import { applyDecompilerProfile } from './profiles.js';
-import { createRenderedGlobalLedger, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
+import { createRenderedGlobalLedger, isRenderedGlobalUsedAsAddress, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
 export { resolveDecompilerProfile, applyDecompilerProfile } from './profiles.js';
 
 const MAX_EXPR_DEPTH = 48;
@@ -1202,7 +1202,8 @@ function formatAddressOrGlobal(addr, ctx) {
   const target = BigInt(addr);
   const sym = ctx.opts?.symbolFor?.(target);
   if (!sym) return `&global_${hex(target)}`;
-  const rendered = safeIdent(sym);
+  const rendered = safeIdent(sym, '');
+  if (!rendered) return `&global_${hex(target)}`;
   // REG-NAMED-GLOBAL-ADDRESS: the bare name denotes the address (see rendered-globals.js).
   recordRenderedGlobalAddress(ctx.renderedGlobalLedger, rendered, target);
   return rendered;
@@ -1912,8 +1913,11 @@ export function renderMemoryLocation(loc, inst, ctx) {
   }
   if (loc.kind === MK.GLOBAL) {
     const fallback = `global_${hex(loc.address)}`;
-    const name = ctx.opts.symbolFor?.(loc.address);
-    const rendered = name ? safeIdent(name, fallback) : fallback;
+    const addrKey = BigInt(loc.address || 0);
+    const forceUnnamed = ctx.forceUnnamedValueGlobals?.has?.(addrKey) === true;
+    const name = forceUnnamed ? null : ctx.opts.symbolFor?.(loc.address);
+    const safe = name ? safeIdent(name, '') : '';
+    const rendered = safe || fallback;
     // REG-NAMED-GLOBAL-STORAGE / REG-GLOBAL-WINDOW-ALIAS: see rendered-globals.js.
     recordRenderedGlobalValue(ctx.renderedGlobalLedger, rendered, loc.address, loc.size ?? inst?.size);
     return rendered;
@@ -3132,12 +3136,14 @@ function renderValueText(value, ctx, flags) {
       const addr = value.const ?? d.extra?.value ?? d.extra?.target;
       const literal = flags.suppressRodataString ? null : (stringLiteralForValue(value, ctx) || stringLiteralAt(addr, ctx));
       let addressText = 'address_unknown';
-      if (addr != null) {
+      if (!literal && addr != null) {
         // Callback count and argument form are pinned by
         // tests/phase8/provenance/initial-expression-render-matrix.test.mjs.
-        addressText = ctx.opts.symbolFor?.(addr) ? safeIdent(ctx.opts.symbolFor(addr)) : `&global_${hex(addr)}`;
+        const rawSym = ctx.opts.symbolFor?.(addr);
+        const safe = rawSym ? safeIdent(ctx.opts.symbolFor(addr), '') : '';
+        addressText = safe || `&global_${hex(addr)}`;
         // REG-NAMED-GLOBAL-ADDRESS: the bare name denotes the address (see rendered-globals.js).
-        if (!addressText.startsWith('&global_')) recordRenderedGlobalAddress(ctx.renderedGlobalLedger, addressText, addr);
+        if (safe) recordRenderedGlobalAddress(ctx.renderedGlobalLedger, safe, addr);
       }
       out = initialValueForm(ctx, 'address', literal || addressText);
     } else if (d.op === OP.CALL) {
@@ -5356,6 +5362,7 @@ export function decompileSemantic(model, rawOpts = {}) {
     exprCache: new Map(), exprActive: new Set(), exprNodes: 0,
     callCache: new Map(), depSourceCache: new Map(), validationBatch: null,
     renderedGlobalLedger: createRenderedGlobalLedger(),
+    forceUnnamedValueGlobals: opts._forceUnnamedValueGlobals instanceof Set ? opts._forceUnnamedValueGlobals : null,
     callByRow: (() => {
       const map = new Map();
       for (const c of model.calls || []) {
@@ -5654,6 +5661,18 @@ export function decompileSemantic(model, rawOpts = {}) {
       isCurrent:() => Object.getOwnPropertyDescriptor(ir, 'values')?.value === values
         && [...bindings.values()].every((binding) => values.includes(binding.value) && binding.value.def === binding.definition),
     }));
+  }
+  if (!opts._forceUnnamedValueGlobals && ctx.renderedGlobalLedger.values.size && ctx.renderedGlobalLedger.addresses.size) {
+    const renderedText = (result.lines || []).map((l) => l?.text || '').join('\n');
+    const overlapAddrs = new Set();
+    for (const [name, addr] of ctx.renderedGlobalLedger.addresses) {
+      if (addr != null && ctx.renderedGlobalLedger.values.has(name) && isRenderedGlobalUsedAsAddress(renderedText, name)) {
+        overlapAddrs.add(addr);
+      }
+    }
+    if (overlapAddrs.size) {
+      return decompileSemantic(model, { ...rawOpts, _forceUnnamedValueGlobals: overlapAddrs });
+    }
   }
   return result;
 }
