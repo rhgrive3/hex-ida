@@ -38,23 +38,21 @@ export const FUNCTION_LEVEL_TASKS = Object.freeze(new Set([
   'patch_suggestion',
 ]));
 
-const byId = (items) => new Map(items.map((item) => [item.id, item]));
-const MODE_MAP = byId(MODE_ITEMS);
-const STYLE_MAP = byId(STYLE_ITEMS);
-const SCOPE_MAP = byId(SCOPE_ITEMS);
+/** Label lookup over one vocabulary; an unknown id falls back to its first item. */
+function labelLookup(items) {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  return (id, ja = true) => {
+    const item = byId.get(id) || items[0];
+    return ja ? item.ja : item.en;
+  };
+}
+const modeItemLabel = labelLookup(MODE_ITEMS);
+const styleItemLabel = labelLookup(STYLE_ITEMS);
+const scopeItemLabel = labelLookup(SCOPE_ITEMS);
 
-export function modeLabel(id, ja = true) {
-  const item = MODE_MAP.get(id) || MODE_ITEMS[0];
-  return ja ? item.ja : item.en;
-}
-export function styleLabel(id, ja = true) {
-  const item = STYLE_MAP.get(id) || STYLE_ITEMS[0];
-  return ja ? item.ja : item.en;
-}
-export function scopeLabel(id, ja = true) {
-  const item = SCOPE_MAP.get(id) || SCOPE_ITEMS[0];
-  return ja ? item.ja : item.en;
-}
+export function modeLabel(id, ja = true) { return modeItemLabel(id, ja); }
+export function styleLabel(id, ja = true) { return styleItemLabel(id, ja); }
+export function scopeLabel(id, ja = true) { return scopeItemLabel(id, ja); }
 
 /**
  * What Auto means right now.

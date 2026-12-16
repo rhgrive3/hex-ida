@@ -9,6 +9,13 @@ export const SAFE_PROVIDER_CAPABILITIES = Object.freeze({
   provider: 'unknown',
 });
 
+const DEFAULT_SEMANTIC_CONTEXT_BYTES = 128 * 1024;
+// Safety margin kept free on the wire beyond the measured messages/tools overhead.
+const WIRE_ENVELOPE_RESERVE_BYTES = 2048;
+// Smallest semantic-context budget semanticBudgetFor() offers; anything less is
+// rejected as context_too_large.
+const MIN_SEMANTIC_CONTEXT_BYTES = 4096;
+
 export function providerCapabilities(provider, request) {
   const supplied = typeof provider?.getCapabilities === 'function' ? provider.getCapabilities(request) : provider?.capabilities;
   return { ...SAFE_PROVIDER_CAPABILITIES, ...(supplied || {}) };
@@ -27,10 +34,7 @@ export function measureWirePayload({ messages = [], context = {}, tools = [], me
 
 export function assertWireBudget(payload, capabilities = SAFE_PROVIDER_CAPABILITIES) {
   const usage = measureWirePayload(payload);
-  const maxBytes = positiveLimit(capabilities.maxRequestBytes, SAFE_PROVIDER_CAPABILITIES.maxRequestBytes);
-  const contextTokens = positiveLimit(capabilities.contextTokens, SAFE_PROVIDER_CAPABILITIES.contextTokens);
-  const outputTokens = nonNegativeLimit(capabilities.maxOutputTokens, SAFE_PROVIDER_CAPABILITIES.maxOutputTokens);
-  const inputTokens = contextTokens - outputTokens;
+  const { maxBytes, contextTokens, outputTokens, inputTokens } = wireLimits(capabilities);
   if (inputTokens <= 0) {
     throw new AIError('context_too_large', 'The provider token window leaves no input-token capacity.', { ...usage, maxBytes, contextTokens, outputTokens, maxTokens: 0 });
   }
@@ -41,11 +45,8 @@ export function assertWireBudget(payload, capabilities = SAFE_PROVIDER_CAPABILIT
   return usage;
 }
 
-export function semanticBudgetFor({ messages = [], tools = [], meta = {}, capabilities = SAFE_PROVIDER_CAPABILITIES, configuredBytes = 128 * 1024 } = {}) {
-  const maxBytes = positiveLimit(capabilities.maxRequestBytes, SAFE_PROVIDER_CAPABILITIES.maxRequestBytes);
-  const contextTokens = positiveLimit(capabilities.contextTokens, SAFE_PROVIDER_CAPABILITIES.contextTokens);
-  const outputTokens = nonNegativeLimit(capabilities.maxOutputTokens, SAFE_PROVIDER_CAPABILITIES.maxOutputTokens);
-  const inputTokens = contextTokens - outputTokens;
+export function semanticBudgetFor({ messages = [], tools = [], meta = {}, capabilities = SAFE_PROVIDER_CAPABILITIES, configuredBytes = DEFAULT_SEMANTIC_CONTEXT_BYTES } = {}) {
+  const { maxBytes, contextTokens, outputTokens, inputTokens } = wireLimits(capabilities);
   if (inputTokens <= 0) {
     throw new AIError('context_too_large', 'The provider token window leaves no input-token capacity.', {
       maxBytes, contextTokens, outputTokens, maxTokens: 0,
@@ -59,13 +60,26 @@ export function semanticBudgetFor({ messages = [], tools = [], meta = {}, capabi
   const tokenWireBytes = Math.floor(maxTokens) * 4;
   const wireCeiling = Math.min(maxBytes, tokenWireBytes);
   const overhead = serializedByteLength({ ...meta, messages, context: {}, tools });
-  const available = wireCeiling - overhead - 2048;
-  if (available < 4096) {
+  const available = wireCeiling - overhead - WIRE_ENVELOPE_RESERVE_BYTES;
+  if (available < MIN_SEMANTIC_CONTEXT_BYTES) {
     throw new AIError('context_too_large', 'Messages and tool schemas leave no safe semantic-context budget.', {
       maxBytes, maxTokens, tokenWireBytes, wireCeiling, overhead, available,
     });
   }
-  return Math.min(positiveLimit(configuredBytes, 128 * 1024), available);
+  return Math.min(positiveLimit(configuredBytes, DEFAULT_SEMANTIC_CONTEXT_BYTES), available);
+}
+
+/**
+ * Request-byte and token limits from provider capabilities, each falling back
+ * to the safe default when missing or malformed. `inputTokens` is the token
+ * window left for input once the output reservation is taken; callers must
+ * reject a non-positive value.
+ */
+function wireLimits(capabilities) {
+  const maxBytes = positiveLimit(capabilities.maxRequestBytes, SAFE_PROVIDER_CAPABILITIES.maxRequestBytes);
+  const contextTokens = positiveLimit(capabilities.contextTokens, SAFE_PROVIDER_CAPABILITIES.contextTokens);
+  const outputTokens = nonNegativeLimit(capabilities.maxOutputTokens, SAFE_PROVIDER_CAPABILITIES.maxOutputTokens);
+  return { maxBytes, contextTokens, outputTokens, inputTokens: contextTokens - outputTokens };
 }
 
 /*

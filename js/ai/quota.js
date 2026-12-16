@@ -33,6 +33,10 @@ function setOwn(object, key, value) {
   });
 }
 
+// A zero window or lease length would disable the limit, so it also falls back.
+function quotaWindowMs(config) { return finiteInt(config.windowMs, AI_QUOTA.windowMs) || AI_QUOTA.windowMs; }
+function quotaLeaseMs(config) { return finiteInt(config.leaseMs, AI_QUOTA.leaseMs) || AI_QUOTA.leaseMs; }
+
 function normalizedSession(raw, windowStarted) {
   // Persisted session windows are numeric authorities too: a structured or
   // non-matching windowStarted is corrupt state and starts fresh (#5429).
@@ -43,8 +47,8 @@ function normalizedSession(raw, windowStarted) {
 // clock-ok: rate-limit quota window clock
 export function normalizeQuotaState(raw, now = Date.now(), config = AI_QUOTA) {
   const t = finiteInt(now);
-  const windowMs = finiteInt(config.windowMs, AI_QUOTA.windowMs) || AI_QUOTA.windowMs;
-  const leaseMs = finiteInt(config.leaseMs, AI_QUOTA.leaseMs) || AI_QUOTA.leaseMs;
+  const windowMs = quotaWindowMs(config);
+  const leaseMs = quotaLeaseMs(config);
   let windowStarted = finiteInt(raw?.windowStarted, t);
   let count = finiteInt(raw?.count);
   let sessions = {};
@@ -54,11 +58,7 @@ export function normalizeQuotaState(raw, now = Date.now(), config = AI_QUOTA) {
       // Session windows are numeric authorities as well: structured or
       // non-matching windowStarted values are corrupt state and start fresh
       // instead of laundering into the canonical state (#5429).
-      if (typeof session?.windowStarted !== 'number' || session.windowStarted !== windowStarted) {
-        setOwn(sessions, sessionId, { windowStarted, count: 0 });
-        continue;
-      }
-      setOwn(sessions, sessionId, { windowStarted, count: finiteInt(session.count) });
+      setOwn(sessions, sessionId, normalizedSession(session, windowStarted));
     }
   }
   const hadPriorWindow = raw?.windowStarted != null;
@@ -118,12 +118,12 @@ export function acquireQuotaState(raw, request = {}, config = AI_QUOTA) {
   const state = normalizeQuotaState(raw, now, config);
   const sessionId = normalizeQuotaSessionId(request.sessionId);
   const session = normalizedSession(state.sessions[sessionId], state.windowStarted);
-  const windowMs = finiteInt(config.windowMs, AI_QUOTA.windowMs) || AI_QUOTA.windowMs;
+  const windowMs = quotaWindowMs(config);
   const ipRateLimit = finiteInt(config.ipRateLimit, AI_QUOTA.ipRateLimit);
   const sessionRateLimit = finiteInt(config.sessionRateLimit, AI_QUOTA.sessionRateLimit);
   const ipConcurrencyLimit = finiteInt(config.ipConcurrencyLimit, AI_QUOTA.ipConcurrencyLimit);
   const sessionConcurrencyLimit = finiteInt(config.sessionConcurrencyLimit, AI_QUOTA.sessionConcurrencyLimit);
-  const leaseMs = finiteInt(config.leaseMs, AI_QUOTA.leaseMs) || AI_QUOTA.leaseMs;
+  const leaseMs = quotaLeaseMs(config);
   const active = Object.keys(state.leases).length;
   const sessionActive = activeForSession(state.leases, sessionId);
   // A rollback uses the persisted window as the effective quota clock.

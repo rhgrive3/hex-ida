@@ -1,4 +1,9 @@
-function fnv1a(text, seed = 0x811c9dc5) {
+const FNV_OFFSET_BASIS = 0x811c9dc5;
+// Second, independent seed (the golden-ratio constant) for the paired hash.
+const PAIRED_HASH_SEED = 0x9e3779b9;
+const DEFAULT_CURSOR_MAX_AGE_MS = 30 * 60 * 1000;
+
+function fnv1a(text, seed = FNV_OFFSET_BASIS) {
   let h = seed >>> 0;
   for (let i = 0; i < text.length; i++) {
     h ^= text.charCodeAt(i);
@@ -19,10 +24,20 @@ function randomSecret() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
 }
 
-function macFor(secret, body) {
-  const a = fnv1a(`${secret}\u0000${body}`, 0x811c9dc5);
-  const b = fnv1a(`${body}\u0000${secret}`, 0x9e3779b9);
+/** Two 32-bit hashes as one fixed-width (14-character) base-36 token. */
+function formatHashPair(a, b) {
   return `${a.toString(36).padStart(7, '0')}${b.toString(36).padStart(7, '0')}`;
+}
+
+/*
+ * Tamper-evidence tag, not a cryptographic MAC: it binds a cursor to the
+ * codec's per-instance secret so a forged or edited cursor is rejected.
+ */
+function macFor(secret, body) {
+  return formatHashPair(
+    fnv1a(`${secret}\u0000${body}`, FNV_OFFSET_BASIS),
+    fnv1a(`${body}\u0000${secret}`, PAIRED_HASH_SEED),
+  );
 }
 
 function encodeBody(value) {
@@ -34,9 +49,9 @@ function decodeBody(value) {
 }
 
 export class CursorCodec {
-  constructor({ secret = randomSecret(), maxAgeMs = 30 * 60 * 1000 } = {}) {
+  constructor({ secret = randomSecret(), maxAgeMs = DEFAULT_CURSOR_MAX_AGE_MS } = {}) {
     this.secret = String(secret);
-    this.maxAgeMs = Math.max(1000, Number(maxAgeMs) || 30 * 60 * 1000);
+    this.maxAgeMs = Math.max(1000, Number(maxAgeMs) || DEFAULT_CURSOR_MAX_AGE_MS);
   }
 
   encode(payload) {
@@ -103,7 +118,5 @@ function enterAncestorPath(value, ancestors) {
 
 export function shortHash(value) {
   const text = typeof value === 'string' ? value : stableSerialize(value);
-  const a = fnv1a(text, 0x811c9dc5);
-  const b = fnv1a(text, 0x9e3779b9);
-  return `${a.toString(36).padStart(7, '0')}${b.toString(36).padStart(7, '0')}`;
+  return formatHashPair(fnv1a(text, FNV_OFFSET_BASIS), fnv1a(text, PAIRED_HASH_SEED));
 }

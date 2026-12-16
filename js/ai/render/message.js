@@ -39,32 +39,30 @@ export function actionButtonLabel(action) {
   return fallback ? pick(fallback[0], fallback[1]) : String((action && action.kind) || '');
 }
 
+/*
+ * Follow-up affordances derived from a bridge answer's own actions: when an
+ * answer can open a function but offers no way to run it (or can open an
+ * address but offers no way to patch it), add that action anchored on the
+ * same target. Anchors must carry an address or target.
+ */
+const DERIVED_ACTIONS = Object.freeze([
+  Object.freeze({ kind: 'emulate-function', anchorKinds: Object.freeze(['open-function']) }),
+  Object.freeze({ kind: 'open-patch-editor', anchorKinds: Object.freeze(['open-address', 'open-evidence']) }),
+]);
+
 function enrichBridgeActions(actions) {
   if (!Array.isArray(actions) || !actions.length) return [];
   const out = actions.slice();
-  const hasEmulate = out.some((a) => a && a.kind === 'emulate-function');
-  const hasPatch = out.some((a) => a && a.kind === 'open-patch-editor');
-  if (!hasEmulate) {
-    const fnAction = out.find((a) => a && a.kind === 'open-function' && (a.address != null || a.target != null));
-    if (fnAction) {
-      out.push({
-        kind: 'emulate-function',
-        target: fnAction.target ?? null,
-        address: fnAction.address ?? null,
-        label: pick('この関数を試す', 'Try this function'),
-      });
-    }
-  }
-  if (!hasPatch) {
-    const addrAction = out.find((a) => a && (a.kind === 'open-address' || a.kind === 'open-evidence') && (a.address != null || a.target != null));
-    if (addrAction) {
-      out.push({
-        kind: 'open-patch-editor',
-        target: addrAction.target ?? null,
-        address: addrAction.address ?? null,
-        label: pick('ここを書き換える', 'Patch here'),
-      });
-    }
+  for (const { kind, anchorKinds } of DERIVED_ACTIONS) {
+    if (out.some((a) => a && a.kind === kind)) continue;
+    const anchor = out.find((a) => a && anchorKinds.includes(a.kind) && (a.address != null || a.target != null));
+    if (!anchor) continue;
+    out.push({
+      kind,
+      target: anchor.target ?? null,
+      address: anchor.address ?? null,
+      label: pick(...DEFAULT_ACTION_LABELS[kind]),
+    });
   }
   return out;
 }

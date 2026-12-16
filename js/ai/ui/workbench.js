@@ -28,6 +28,14 @@ function formatPatchAddress(item) {
   return null;
 }
 
+/** The first argument that is a string with non-whitespace content, trimmed; otherwise null. */
+function firstNonBlank(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return null;
+}
+
 /** Concise summary of staged patches read from app.patches (without importing patch.js). */
 export function stagedPatchesOf(app) {
   const patches = app?.patches;
@@ -38,11 +46,7 @@ export function stagedPatchesOf(app) {
     const address = formatPatchAddress(item);
     const bytes = item?.after?.length ?? item?.before?.length ?? item?.length ?? null;
     const byteLength = Number.isFinite(bytes) ? Number(bytes) : null;
-    const label = typeof item?.label === 'string' && item.label.trim()
-      ? item.label.trim()
-      : (typeof item?.text === 'string' && item.text.trim()
-        ? item.text.trim()
-        : (typeof item?.reason === 'string' && item.reason.trim() ? item.reason.trim() : null));
+    const label = firstNonBlank(item?.label, item?.text, item?.reason);
     return { address, byteLength, label };
   }).filter((entry) => entry.address || entry.byteLength != null || entry.label);
 }

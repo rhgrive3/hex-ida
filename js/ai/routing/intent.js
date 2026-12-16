@@ -9,11 +9,14 @@ const RULES = [
   ['explain-current-function', /(this function|current function|この関数|今の関数|what does.*function|関数.*何|関数.*説明)/i],
 ];
 
+// A bare question about whatever is on screen; resolved against the snapshot.
+const CONTEXTUAL_QUESTION = /(what|why|how|意味|何|なぜ|どう)/i;
+
 export function routeIntent(goal, snapshot = {}) {
   const text = String(goal || '').trim();
   for (const [intent, pattern] of RULES) if (pattern.test(text)) return intent;
-  if (snapshot.selection && /(what|why|how|意味|何|なぜ|どう)/i.test(text)) return 'explain-selection';
-  if (snapshot.currentFunction && /(what|why|how|意味|何|なぜ|どう)/i.test(text)) return 'explain-current-function';
+  if (snapshot.selection && CONTEXTUAL_QUESTION.test(text)) return 'explain-selection';
+  if (snapshot.currentFunction && CONTEXTUAL_QUESTION.test(text)) return 'explain-current-function';
   if (/^(what|why|how|is |are |can |does |explain|教えて|とは|なぜ|どう)/i.test(text)) return 'general-question';
   return 'unknown';
 }

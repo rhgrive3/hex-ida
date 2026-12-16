@@ -8,24 +8,28 @@ function ownString(value, key, max) {
   return text ? text.slice(0, max) : null;
 }
 
+/*
+ * Per target kind, the own string fields that may name the planner term, in
+ * preference order, with the maximum length kept from each. The first
+ * non-blank field wins and is reported as the hint's `source`. Null-prototype
+ * so an attacker-chosen `kind` such as `constructor` never matches.
+ */
+const TARGET_HINT_FIELDS = Object.freeze(Object.assign(Object.create(null), {
+  field: Object.freeze([['label', 1024]]),
+  'binary-string': Object.freeze([['text', 2048], ['address', 128]]),
+  function: Object.freeze([['name', 1024], ['address', 128]]),
+  instruction: Object.freeze([['text', 2048], ['address', 128]]),
+}));
+
 export function normalizePlannerTargetHint(value) {
   const kind = ownString(value, 'kind', 64);
-  let term = null;
-  let source = null;
-  if (kind === 'field') {
-    term = ownString(value, 'label', 1024);
-    source = 'label';
-  } else if (kind === 'binary-string') {
-    term = ownString(value, 'text', 2048) || ownString(value, 'address', 128);
-    source = ownString(value, 'text', 2048) ? 'text' : 'address';
-  } else if (kind === 'function') {
-    term = ownString(value, 'name', 1024) || ownString(value, 'address', 128);
-    source = ownString(value, 'name', 1024) ? 'name' : 'address';
-  } else if (kind === 'instruction') {
-    term = ownString(value, 'text', 2048) || ownString(value, 'address', 128);
-    source = ownString(value, 'text', 2048) ? 'text' : 'address';
+  const fields = kind ? TARGET_HINT_FIELDS[kind] : undefined;
+  if (!fields) return null;
+  for (const [source, max] of fields) {
+    const term = ownString(value, source, max);
+    if (term) return Object.freeze({ kind, source, term });
   }
-  return term ? Object.freeze({ kind, source, term }) : null;
+  return null;
 }
 
 export function plannerGoalWithTargetHint(goal, value) {

@@ -19,6 +19,10 @@ export const DEV_RUN_IDENTITY_FIELDS = Object.freeze([
   'chatgptConversationId', 'supervisorSessionKey',
 ]);
 
+// Identity fields that may be bound after creation; runId and
+// supervisorSessionKey are fixed when the run is created.
+const BINDABLE_IDENTITY_FIELDS = Object.freeze(['taskId', 'workerId', 'tabNodeId', 'hexConversationId', 'chatgptConversationId']);
+
 const TERMINAL = new Set([DEV_RUN_STATUS.COMPLETED, DEV_RUN_STATUS.FAILED, DEV_RUN_STATUS.CANCELLED]);
 const TRANSITIONS = Object.freeze({
   CREATED: new Set(['PLANNING', 'CANCELLED']),
@@ -80,12 +84,11 @@ export function transitionDevRun(run, nextStatus, { now = new Date().toISOString
 export function bindDevRunIdentity(run, patch = {}, { now = new Date().toISOString() } = {}) {
   if (!run || run.agentProfile !== AGENT_PROFILE.DEV) throw new TypeError('A DevRun is required.');
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new TypeError('DevRun identity patch must be an object.');
-  const mutableFields = new Set(['taskId', 'workerId', 'tabNodeId', 'hexConversationId', 'chatgptConversationId']);
   for (const key of Object.keys(patch)) {
-    if (!mutableFields.has(key)) throw new TypeError(`Unsupported DevRun identity field: ${key}`);
+    if (!BINDABLE_IDENTITY_FIELDS.includes(key)) throw new TypeError(`Unsupported DevRun identity field: ${key}`);
   }
   const next = { ...run, updatedAt: normalizeTimestamp(now) };
-  for (const key of mutableFields) {
+  for (const key of BINDABLE_IDENTITY_FIELDS) {
     if (Object.prototype.hasOwnProperty.call(patch, key)) next[key] = nullableId(patch[key]);
   }
   return deepFreeze(next);

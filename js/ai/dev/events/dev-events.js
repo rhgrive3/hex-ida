@@ -36,22 +36,10 @@ export class DevRunEventHost {
 
   yieldDecision(run, input) {
     const applied = this.supervisor.applyDecision(run, input);
-    if (applied.decision.type === 'wait') {
-      this.waiting.set(applied.run.runId, Object.freeze({
-        kind: 'event',
-        events: Object.freeze([...applied.decision.events]),
-      }));
-      return Object.freeze({ ...applied, yielded: true });
-    }
-    if (applied.decision.type === 'human') {
-      this.waiting.set(applied.run.runId, Object.freeze({
-        kind: 'human',
-        events: Object.freeze([DEV_EVENT_TYPE.HUMAN_RESPONDED]),
-      }));
-      return Object.freeze({ ...applied, yielded: true });
-    }
-    this.waiting.delete(applied.run.runId);
-    return Object.freeze({ ...applied, yielded: false });
+    const record = waitingRecordFor(applied.decision);
+    if (record) this.waiting.set(applied.run.runId, record);
+    else this.waiting.delete(applied.run.runId);
+    return Object.freeze({ ...applied, yielded: record !== null });
   }
 
   async waitForWorkerDecision(run, input, { signal } = {}) {
@@ -116,6 +104,21 @@ export class DevRunEventHost {
   waitingFor(runId) {
     return this.waiting.get(String(runId || '')) || null;
   }
+}
+
+/**
+ * The resume authority a yielding decision registers: a `wait` resumes only on
+ * the events it named, a `human` decision only on a human response. Any other
+ * decision does not yield and registers nothing (null).
+ */
+function waitingRecordFor(decision) {
+  if (decision.type === 'wait') {
+    return Object.freeze({ kind: 'event', events: Object.freeze([...decision.events]) });
+  }
+  if (decision.type === 'human') {
+    return Object.freeze({ kind: 'human', events: Object.freeze([DEV_EVENT_TYPE.HUMAN_RESPONDED]) });
+  }
+  return null;
 }
 
 function normalizeEvent(event) {

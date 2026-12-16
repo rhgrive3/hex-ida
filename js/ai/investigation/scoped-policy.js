@@ -7,6 +7,11 @@ const COST_KEYS = Object.freeze(['workUnits', 'bytesRead', 'residentBytes', 'too
 const CAPS = Object.freeze({ workUnits: 10000000, bytesRead: 1073741824, residentBytes: 1073741824, toolCalls: 128 });
 const digest = value => stableDigest({ value, typed: lossyTypeWitness(value) });
 const percentile = (values, q) => { const sorted = [...values].sort((a, b) => a - b); return sorted[Math.max(0, Math.ceil(sorted.length * q) - 1)]; };
+/** Host-observed estimate for a capability, else the declared one. Zero-tool-call
+ * samples do not turn a one-tool inspection into free work.
+ */
+const calibratedEstimate = (model, declared) => (model ? { ...model.costEstimate, toolCalls: Math.max(1, model.costEstimate.toolCalls) } : declared);
+const budgetExceededDimensions = (estimate, budget) => (budget ? COST_KEYS.filter(key => estimate[key] > budget[key]) : []);
 function costs(value, prefix) {
   recordFields(value, COST_KEYS, `${prefix}-fields`);
   return Object.fromEntries(COST_KEYS.map(key => [key, exactInteger(value[key], `${prefix}-${key}`, { max: CAPS[key] })]));
@@ -95,8 +100,8 @@ export function prepareInvestigationPlanningRows(rows, { samples, ownerRevision,
   const budget = normalizeInvestigationPlanningBudget(planningBudget), deferred = [];
   const planned = rows.map(row => {
     const model = models.get(row.requiredCapability);
-    const costEstimate = model ? { ...model.costEstimate, toolCalls: Math.max(1, model.costEstimate.toolCalls) } : row.costEstimate;
-    const dimensions = budget ? COST_KEYS.filter(key => costEstimate[key] > budget[key]) : [];
+    const costEstimate = calibratedEstimate(model, row.costEstimate);
+    const dimensions = budgetExceededDimensions(costEstimate, budget);
     const blocked = row.readiness === 'inspectable' && dimensions.length > 0;
     if (blocked) deferred.push({ id: row.id, obligationId: row.id, requiredCapability: row.requiredCapability,
       costEstimate, dimensions, reason: 'estimated-cost-exceeds-planning-budget', executable: false, automaticDispatch: false });
@@ -113,9 +118,8 @@ export function planInvestigationInspection(frontier, { rows, samples = [], owne
   for (const action of frontier.actions) {
     work.charge('workUnits');
     const model = models.get(action.requiredCapability);
-    // Zero-tool-call samples do not turn a one-tool inspection into free work.
-    const estimate = model ? { ...model.costEstimate, toolCalls: Math.max(1, model.costEstimate.toolCalls) } : action.costEstimate;
-    const exhausted = budget ? COST_KEYS.filter(key => estimate[key] > budget[key]) : [];
+    const estimate = calibratedEstimate(model, action.costEstimate);
+    const exhausted = budgetExceededDimensions(estimate, budget);
     const row = { ...action, costEstimate: estimate, costModel: model ? 'host-observed-p75/v1' : 'declared-owner-estimate',
       sampleCount: model?.sampleCount ?? 0, executable: false, automaticDispatch: false };
     if (exhausted.length) deferred.push({ ...row, reason: 'estimated-cost-exceeds-planning-budget', dimensions: exhausted });

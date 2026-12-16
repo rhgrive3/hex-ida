@@ -11,7 +11,20 @@
 import { h } from '../../ui/primitives.js';
 import { pick } from '../../i18n.js';
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
 const MARK = 'M12 3.2 19.4 7.4v9.2L12 20.8 4.6 16.6V7.4z';
+const SPARK = 'M12 8.6v6.8M9.1 10.3l5.8 3.4M14.9 10.3l-5.8 3.4';
+
+/** A stroked, unfilled icon path in the current text colour. */
+function strokePath(d, attributes) {
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', d);
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.6');
+  for (const [name, value] of Object.entries(attributes)) path.setAttribute(name, value);
+  return path;
+}
 
 export function createLauncher({ onToggle }) {
   const root = h('button', 'ai-launcher');
@@ -22,23 +35,14 @@ export function createLauncher({ onToggle }) {
   root.setAttribute('aria-label', pick('AI アシスタントを開く', 'Open AI assistant'));
   root.title = pick('AI アシスタント', 'AI assistant');
 
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('aria-hidden', 'true');
   svg.classList.add('ai-launcher-mark');
-  const hex = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  hex.setAttribute('d', MARK);
-  hex.setAttribute('fill', 'none');
-  hex.setAttribute('stroke', 'currentColor');
-  hex.setAttribute('stroke-width', '1.6');
-  hex.setAttribute('stroke-linejoin', 'round');
-  const spark = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  spark.setAttribute('d', 'M12 8.6v6.8M9.1 10.3l5.8 3.4M14.9 10.3l-5.8 3.4');
-  spark.setAttribute('fill', 'none');
-  spark.setAttribute('stroke', 'currentColor');
-  spark.setAttribute('stroke-width', '1.6');
-  spark.setAttribute('stroke-linecap', 'round');
-  svg.append(hex, spark);
+  svg.append(
+    strokePath(MARK, { 'stroke-linejoin': 'round' }),
+    strokePath(SPARK, { 'stroke-linecap': 'round' }),
+  );
 
   const badge = h('span', 'ai-launcher-badge');
   badge.setAttribute('aria-hidden', 'true');
