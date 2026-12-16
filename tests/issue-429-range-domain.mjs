@@ -151,4 +151,57 @@ for (const bits of [8, 16, 32, 64]) {
   }
 }
 
+// #9993 B7 row 322. A literal is reduced at its own width *before* a
+// comparison. Only fold when both the left-width evaluator and widening to
+// the common width prove the same order. Brute-force the admitted small
+// domains, and deliberately feed an invalid conclusion to the proof gate.
+{
+  const rule = DEFAULT_RULES.find(r => r.name === 'range-proven-compare');
+  const small = variable('x', 16, false, 1, 2);
+  const wrapped = expr.compare('lt', small, constant(257n, 8, false), false);
+  assert.equal(rw(wrapped).value, 0n, '257:u8 is 1, not 257');
+  const fullByte = expr.compare('lt', small, constant(255n, 8, false), false);
+  assert.equal(rw(fullByte).value, 1n, 'an unsigned high bit zero-extends');
+  const uncertain = expr.compare('lt', small, constant(255n, 8, true), true);
+  assert.equal(rw(uncertain).kind, 'compare', 'signed -1 vs zero-extended 255');
+  const forged = {value: 1};
+  assert.ok(!rule.proof(uncertain, rule.rewrite(uncertain, forged), forged));
+  for (const bad of [0, -1, 1.5, 129, '8']) {
+    const root = { ...wrapped, right: { ...wrapped.right, bits: bad } };
+    assert.ok(!rule.match(root), 'unsupported or ambiguous RHS width: ' + bad);
+  }
+  for (const value of [NaN, Infinity, 1.5, '1', 2 ** 53]) {
+    const bad = { ...wrapped, right: { ...wrapped.right, value } };
+    assert.ok(!rule.match(bad) && !rule.proof(bad, rule.rewrite(bad, forged), forged));
+  }
+  const untyped = { ...wrapped, right: { ...wrapped.right, bits: null, value: 65537n } };
+  assert.ok(!rule.match(untyped), 'no wrapping based on a missing literal width');
+  for (let leftBits = 1; leftBits <= 5; leftBits++) for (let rightBits = 1; rightBits <= 5; rightBits++) {
+    if (leftBits === rightBits) continue;
+    const m = 2 ** leftBits, n = 2 ** rightBits;
+    for (const sign of [true, false]) for (const op of ['eq', 'ne', 'lt', 'le', 'gt', 'ge']) {
+      for (const [min, max] of [[0, 0], [0, m - 1], [m / 2, m - 1], [m - 1, m - 1]]) {
+        const left = variable('v', leftBits, false, min, max);
+        for (let raw = -1; raw <= n + 1; raw++) {
+          const root = expr.compare(op, left, constant(raw, rightBits, sign), sign);
+          const match = rule.match(root);
+          if (!match || !rule.precondition(root, match)) continue;
+          const next = rule.rewrite(root, match);
+          const proof = rule.proof(root, next, match);
+          assert.equal(proof.literalBits, rightBits);
+          const bad = {...match, value: 1 - match.value};
+          assert.ok(!rule.proof(root, rule.rewrite(root, bad), bad));
+          const view = sign ? BigInt.asIntN : BigInt.asUintN;
+          const literal = BigInt.asUintN(rightBits, BigInt(raw));
+          assert.equal(view(leftBits, literal), view(rightBits, literal));
+          for (let i = min; i <= max; i++) {
+            const a = view(leftBits, BigInt(i)), b = view(rightBits, literal);
+            assert.equal(next.value, BigInt({eq:a===b, ne:a!==b, lt:a<b, le:a<=b, gt:a>b, ge:a>=b}[op]));
+          }
+        }
+      }
+    }
+  }
+}
+
 console.log('issue #429/#3293 range-domain regressions passed');

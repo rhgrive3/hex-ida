@@ -334,9 +334,24 @@ function proveRangeComparison(n, out, match) {
       (out.value !== 0n && out.value !== 1n) || Number(out.value) !== match.value) return null;
   const bits = Number(n.left.bits ?? n.right.bits ?? 64);
   const domain = normalizeRangeDomain(n.left.range, bits, n.left.range?.signed);
-  if (!domain || (n.right.bits != null && !sameWidthDomain(n.left, n.right))) return null;
+  if (!domain || (n.right.bits != null && !Number.isInteger(n.left.bits))) return null;
   if (!['eq', 'ne'].includes(n.op) && typeof n.compareSigned !== 'boolean') return null;
-  const word = BigInt.asUintN(bits, BigInt(n.right.value));
+  // #9993 B7 row 322: the evaluator reduces the literal first, then uses
+  // the left width. A u8 257 is 1 against x:u16, but i8 -1 can mean
+  // either 255 or -1 across extension policies. In the mixed case check
+  // the two mathematical operands independently: zero extension must not
+  // drop bits, and signed interpretation must agree at both widths.
+  // The order of x is unchanged by widening in its comparison domain.
+  // Regression and forged-proof cases: tests/issue-429-range-domain.mjs.
+  const literalBits = n.right.bits ?? bits;
+  if (!Number.isInteger(literalBits) || literalBits < 1 || literalBits > 128) return null;
+  if (typeof n.right.value !== 'bigint' && !Number.isSafeInteger(n.right.value)) return null;
+  const word = BigInt.asUintN(literalBits, BigInt(n.right.value));
+  if (literalBits !== bits) {
+    if (typeof n.compareSigned !== 'boolean' ||
+        BigInt.asUintN(bits, word) !== word ||
+        (n.compareSigned && BigInt.asIntN(bits, word) !== BigInt.asIntN(literalBits, word))) return null;
+  }
   const mod = 1n << BigInt(bits);
   const cuts = [domain.min, 0n, mod >> 1n, word, word + 1n, word - mod, word - mod + 1n];
   for (const x of cuts) {
@@ -346,7 +361,7 @@ function proveRangeComparison(n, out, match) {
   return {
     kind: 'range-proof', relation: n.op, range: match.range, constant: match.constant, result: match.value,
     ...(match.constantAlias != null ? { constantAlias: match.constantAlias } : {}),
-    verifiedBy: 'integer-interval-partition', bits,
+    verifiedBy: 'integer-interval-partition', bits, literalBits,
   };
 }
 
@@ -392,7 +407,7 @@ const rangeRules = [{
   name:'range-proven-compare', phase:'range',
   match:(n)=>{
     if (!integerComparison(n) || !n.left?.range || !isConst(n.right)) return null;
-    if (n.right.bits != null && !sameWidthDomain(n.left, n.right)) return null;
+    if (n.right.bits != null && (!Number.isInteger(n.left.bits) || n.left.bits < 1)) return null;
     const source=n.left.range;
     const bits=Number(n.left.bits || source.bits || 64);
     const relational=!['eq','ne'].includes(n.op);
@@ -400,8 +415,19 @@ const rangeRules = [{
     if (relational && compareSigned == null) return null;
     const r=normalizeRangeDomain(source,bits,compareSigned);
     if (!r) return null;
-    const rightVal=(typeof n.right.value === 'bigint' || (typeof n.right.value === 'number' && Number.isSafeInteger(n.right.value))) ? BigInt(n.right.value) : null;
+    let rightVal=(typeof n.right.value === 'bigint' || (typeof n.right.value === 'number' && Number.isSafeInteger(n.right.value))) ? BigInt(n.right.value) : null;
     if (rightVal == null) return null;
+    if (n.right.bits != null && n.right.bits !== bits) {
+      // #9993 B7 row 322: 257:u8 denotes 1, not 257. Keep only words
+      // fitting both widths without a sign change; proveRangeComparison
+      // independently checks the emitted fold (tests/issue-429-range-domain.mjs).
+      const width = n.right.bits;
+      if (!Number.isInteger(width) || width < 1 || width > 128 ||
+          typeof n.compareSigned !== 'boolean') return null;
+      rightVal = constOperandValue(n.right);
+      const shared = Math.min(bits, width) - (n.compareSigned ? 1 : 0);
+      if (rightVal >= (1n << BigInt(shared))) return null;
+    }
     const c=normalizeIntegerValue(rightVal,bits,compareSigned);
     // A proven same-width literal denotes its width-limited bit pattern.
     // Keep the old conservative guard when its width is not available.

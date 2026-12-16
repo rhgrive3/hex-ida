@@ -190,9 +190,43 @@ void test_status_codes_and_error_handling() {
   }
 }
 
+// PR #9993, B9/30. A 32-bit shift may wrap *before* address addition.
+// Conversely, reducing a widened byte offset to an index must not shift
+// in 32 bits: ((uint64_t)0x40000000u << 4) / 4 == 0x100000000, not 0.
+void test_shift_and_element_provenance() {
+  auto render = [](const char* ty, const char* expr, bool readable) {
+    const std::string source = std::string(
+        "int64_t get(uint32_t *p, uint32_t x, uint64_t y) {\n    return *(")
+        + ty + " *)((uintptr_t)p + " + expr + ");\n}\n";
+    char out[1024];
+    uint32_t n = 0;
+    const auto status = rewrite_typed_pointers_c_ex(
+        source.c_str(), static_cast<uint32_t>(source.size()), out, sizeof(out), &n, readable);
+    assert(status == PtrArrayRewriteStatus::Unchanged || status == PtrArrayRewriteStatus::Rewritten);
+    return status == PtrArrayRewriteStatus::Unchanged ? source : std::string(out, n);
+  };
+  for (const bool readable : {false, true}) {
+    for (const auto* expr : {"(x << 2)", "(x << 3)", "((uint32_t)y << 2)", "(8u << 2)"}) {
+      const auto s = render("uint32_t", expr, readable);
+      assert(s.find(expr) != std::string::npos && s.find("p[") == std::string::npos);
+    }
+    for (const auto* expr : {"0", "4", "(y << 2)"}) {
+      const auto s = render("int32_t", expr, readable);
+      assert(s.find("(int32_t *)") != std::string::npos && s.find("p[") == std::string::npos);
+    }
+    assert(render("uint32_t", "(y << 2)", readable).find("return p[y];") != std::string::npos);
+    assert(render("uint32_t", "(8ULL << 2)", readable).find("return p[8ULL];") != std::string::npos);
+    assert(render("uint32_t", "((uint64_t)(uint32_t)y << 2)", readable).find(
+        "return p[(uint32_t)y];") != std::string::npos);
+    assert(render("uint32_t", "((uint64_t)x << 4)", readable).find(
+        "return p[((uint64_t)x) << 2];") != std::string::npos);
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_shift_and_element_provenance();
   test_array_subscript_and_deref_rewrites();
   test_c11_and_gcc14_safety_protections();
   test_ida_pseudo_types_safe_skip();

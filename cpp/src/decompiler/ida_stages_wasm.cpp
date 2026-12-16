@@ -718,7 +718,13 @@ __attribute__((noinline)) static int32_t ptr_scan_spans_impl(
       continue;
     }
 
-    if (t_end < t_start || (t_end - t_start) > 0xFFFFu) continue;
+    // PR #9993 B7/43: a 65536-byte "unsigned ... int" span cannot fit
+    // type_len. Do not return a partial success: ptrScanSpansWasm needs
+    // a negative status to retry *all* spans. See pointer_spans() in
+    // test_pr9993_recovery_contracts_native.cpp.
+    if (t_end < t_start || (t_end - t_start) > 0xFFFFu) {
+      return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+    }
     if (count >= out_cap) return -static_cast<int32_t>(HEX_ERR_OOM);
     uint8_t flags = (is_deref ? HEX_PTR_SPAN_DEREF : 0u) |
                     (is_const ? HEX_PTR_SPAN_CONST : 0u) |

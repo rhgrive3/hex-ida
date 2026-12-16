@@ -1420,7 +1420,14 @@ static bool match_offset_expr(
     if (lg != 255u && parse_u64_lit(src, sh_rhs, &k) && k >= static_cast<uint64_t>(lg) && k < 64ULL &&
         is_shift_lhs_64bit(src, sh_lhs, vars, var_count)) {
       uint64_t rem = k - static_cast<uint64_t>(lg);
-      Slice idx_clean = allow_var_index ? unwrap_index_casts(src, sh_lhs) : strip_outer_parens(src, sh_lhs);
+      // PR #9993 B9/30: keep the shift operand's promotion when the
+      // emitted index still shifts. For uint32_t x = 0x40000000, reducing
+      // ((uint64_t)x << 4) / 4 to x << 2 gives zero, not 0x100000000.
+      // See test_shift_and_element_provenance in test_arm64_ptr_array_pass_native.cpp.
+      // Even with no residual shift, peeling the entire chain would
+      // discard (uint32_t)y in (uint64_t)(uint32_t)y. Let the ordinary
+      // cast pass remove redundant promotions only after forming the index.
+      const Slice idx_clean = strip_outer_parens(src, sh_lhs);
       if (rem == 0ULL) {
         *out_kind = EditKind::DEREF_EXPR_IDX;
         *out_num = 0ULL;

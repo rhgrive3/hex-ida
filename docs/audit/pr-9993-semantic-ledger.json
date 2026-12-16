@@ -24,7 +24,7 @@
     "bounded_execution_retained_round91": 13,
     "static_intent_retained": 20,
     "contract_reconciled_round65": 6,
-    "unresolved": 42,
+    "unresolved": 35,
     "bounded_execution_repaired_round58": 1,
     "bounded_execution_repaired_round53": 2,
     "bounded_execution_retained_round52": 2,
@@ -118,7 +118,7 @@
     "bounded_execution_retained_round54": 1,
     "contract_reconciled_round8": 2,
     "bounded_execution_repaired_round45": 1,
-    "reviewed_unresolved_round2": 1,
+    "reviewed_unresolved_round2": 0,
     "bounded_execution_repaired_round47": 1,
     "contract_reconciled_round63": 1,
     "contract_reconciled_round12": 2,
@@ -168,7 +168,10 @@
     "contract_reconciled_round75": 4,
     "bounded_execution_repaired_round97": 1,
     "bounded_execution_retained_round97": 1,
-    "contract_reconciled_round97": 1
+    "contract_reconciled_round97": 1,
+    "bounded_execution_repaired_round98": 3,
+    "bounded_execution_retained_round98": 3,
+    "contract_reconciled_round98": 2
   },
   "batches": {
     "4": {
@@ -825,7 +828,21 @@
       "blob": "5c3fdc7d4e337113c48b8d7e3a5bea98bb2a58e2",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round98",
+      "note": "B9 shift-width and element sign guards: 10 bad rewrites on base, 0 on original and live. Preserve nested narrowing and promotions through residual index shifts. Checked the actual emitted unsigned machine byte offsets for 744 width/mode/shift shapes by exact bit provenance, 273 mismatches or undefined shifts on original, 0 fixed. Registered test failed before, passed normally and ASan/UBSan after. Not a general C alias/bounds proof.",
+      "round98Evidence": {
+        "head": "d07f3eee0d139f0413614f2989215575e54da994",
+        "baseBlob": "a1c4c4c1df93cb97dc2e77a650bb4ad67d1796c2",
+        "sourceBlob": "37c5ce5e30c058beaf509b2727aaea4918be4289",
+        "previousPrBlob": "5c3fdc7d4e337113c48b8d7e3a5bea98bb2a58e2",
+        "testedBlob": "e5f6a0dd198fe16abf2df57a1bca93277a3dea8f",
+        "replay": "docs/audit/repro-pr-9993-cpp-front.sh",
+        "replayBlob": "b57545bba05b32731fb97a16384cf6561a7eee75",
+        "driver": "docs/audit/repro-pr-9993-cpp-front.cpp",
+        "driverBlob": "2925bc4213fec62f020d63ace98d1a10e6f18142",
+        "test": "cpp/tests/test_arm64_ptr_array_pass_native.cpp",
+        "testBlob": "ada808c196414d2523b192d15b57ad9cf09281ea"
+      }
     },
     {
       "batch": 4,
@@ -1101,7 +1118,21 @@
       "blob": "c3928688ee7c388065dcc4faf29830824eb0d278",
       "priorStatus": "review",
       "unresolvedEdits": 2,
-      "status": "unresolved"
+      "status": "bounded_execution_repaired_round98",
+      "note": "B7 RD definition 32 requires two words (31/1 and 32/2 accepted, 32/1 rejected); preserve actual def_count guard. Reject overlong pointer types instead of returning an incomplete span list, allowing full JS fallback. 65534/65535-byte types preserve all three spans; 65536/65537 truncated on base and rejected on original/current. Registered test 3448/3450 before, 3450/3450 normal and ASan/UBSan after.",
+      "round98Evidence": {
+        "head": "d07f3eee0d139f0413614f2989215575e54da994",
+        "baseBlob": "f5f1a359a6e47925a7066ca58a6feb72e3a8fc37",
+        "sourceBlob": "069c78dee01f6e28aaf4d0c81fb2ed8b9c2c167c",
+        "previousPrBlob": "c3928688ee7c388065dcc4faf29830824eb0d278",
+        "testedBlob": "56eb182cb2a868569927378b979814ba89b2f363",
+        "replay": "docs/audit/repro-pr-9993-cpp-front.sh",
+        "replayBlob": "b57545bba05b32731fb97a16384cf6561a7eee75",
+        "driver": "docs/audit/repro-pr-9993-cpp-front.cpp",
+        "driverBlob": "2925bc4213fec62f020d63ace98d1a10e6f18142",
+        "test": "cpp/tests/test_pr9993_recovery_contracts_native.cpp",
+        "testBlob": "acb2e4c429032d01d8e47f76f850d03bc43c52e2"
+      }
     },
     {
       "batch": 9,
@@ -1220,7 +1251,19 @@
       "blob": "f820304bca342daa70721323c5a7a5ca8958d9a3",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round98",
+      "note": "B7 CFG: quoted and escaped parentheses in break, continue, goto, return recognized 0/4 on base, 4/4 on original and live. Real CFG drops stale low-word copy flag (4 to 0) for address-taken source, retains flag 4 for tracked control. Set/map capacity 17 rounds to 32; original/live reject overflowing power-of-two requests and clear storage. Unsafe unbounded historical doubling was not executed.",
+      "round98Evidence": {
+        "head": "d07f3eee0d139f0413614f2989215575e54da994",
+        "baseBlob": "1030638a417d560ddcaa88a946b5eea8fa7d097a",
+        "sourceBlob": "dde3e5cf5d418bc032dba574c4f24b715dfbd179",
+        "previousPrBlob": "f820304bca342daa70721323c5a7a5ca8958d9a3",
+        "testedBlob": "f820304bca342daa70721323c5a7a5ca8958d9a3",
+        "replay": "docs/audit/repro-pr-9993-cpp-front.sh",
+        "replayBlob": "b57545bba05b32731fb97a16384cf6561a7eee75",
+        "driver": "docs/audit/repro-pr-9993-cpp-front.cpp",
+        "driverBlob": "2925bc4213fec62f020d63ace98d1a10e6f18142"
+      }
     },
     {
       "batch": 4,
@@ -2096,7 +2139,20 @@
       "blob": "0fb7f0fc6e185490b21943c0a081c20be76cc7c4",
       "priorStatus": "review",
       "unresolvedEdits": 13,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round98",
+      "note": "B4 base/source/live host decoder replay: 10,752 halfwords across the six affected RV64C families (including 2,400 reserved), 9 named SYSTEM/MISC-MEM samples, all 192 CSR funct3/source-register combinations, 4 unknowns and batch stop. Length/validity and mnemonic, CSR source and target register, and invalid-word cleanup preserved. ASan+UBSan (leak checks unavailable under ptrace); native riscv64_decode companion passed. No instruction execution.",
+      "round98Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- cpp/src/targets/riscv64_decode.cpp",
+        "baseBlob": "5d126279977e5af124d88591cf1ef13750f29c17",
+        "originalBlob": "de809654eeed14a8885c9153c7e2706851444ace",
+        "testedBlob": "0fb7f0fc6e185490b21943c0a081c20be76cc7c4",
+        "replay": "docs/audit/repro-pr-9993-row99-101-decode.cpp",
+        "matrix": "B4 base/source/live host decoder replay: 10,752 halfwords across the six affected RV64C families (including 2,400 reserved), 9 named SYSTEM/MISC-MEM samples, all 192 CSR funct3/source-register combinations, 4 unknowns and batch stop. Length/validity and mnemonic, CSR source and target register, and invalid-word cleanup preserved. ASan+UBSan (leak checks unavailable under ptrace); native riscv64_decode companion passed. No instruction execution.",
+        "runner": "docs/audit/repro-pr-9993-row99-101-decode.sh",
+        "replayBlob": "d5b0c52065c66044ff1247c91fdacba7cf3a7fb3",
+        "runnerBlob": "da8cfecb0c7964632c5da7406a5bdd99ea04d818"
+      }
     },
     {
       "batch": 4,
@@ -2104,7 +2160,20 @@
       "blob": "48b8053f856f3105cffd25fd465e46c507842052",
       "priorStatus": "review",
       "unresolvedEdits": 54,
-      "status": "unresolved"
+      "status": "bounded_execution_retained_round98",
+      "note": "B4 base/source/live host decoder replay: of 608 opcode/ModRM controls, 410 decode without LOCK. Base accepts their LOCK variants; source/live restrict these to 139 memory destinations, reject 271, and never promote lock-prefixed fallback to decompilation. 28 stack size/length combinations, 4 unsigned RET boundaries and NOP/PAUSE checked. ASan+UBSan (leak checks unavailable under ptrace); native x86_64_decode companion passed.",
+      "round98Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 4 original diff fd1781379..72ed8f6a483e -- cpp/src/targets/x86_64_decode.cpp",
+        "baseBlob": "aa67b5126623e36c1fc992ca5d9760b97b0b1b07",
+        "originalBlob": "955a81b238d82cd59a74378853efab34c5d7911c",
+        "testedBlob": "48b8053f856f3105cffd25fd465e46c507842052",
+        "replay": "docs/audit/repro-pr-9993-row99-101-decode.cpp",
+        "matrix": "B4 base/source/live host decoder replay: of 608 opcode/ModRM controls, 410 decode without LOCK. Base accepts their LOCK variants; source/live restrict these to 139 memory destinations, reject 271, and never promote lock-prefixed fallback to decompilation. 28 stack size/length combinations, 4 unsigned RET boundaries and NOP/PAUSE checked. ASan+UBSan (leak checks unavailable under ptrace); native x86_64_decode companion passed.",
+        "runner": "docs/audit/repro-pr-9993-row99-101-decode.sh",
+        "replayBlob": "d5b0c52065c66044ff1247c91fdacba7cf3a7fb3",
+        "runnerBlob": "da8cfecb0c7964632c5da7406a5bdd99ea04d818"
+      }
     },
     {
       "batch": 8,
@@ -2112,7 +2181,21 @@
       "blob": "48b8053f856f3105cffd25fd465e46c507842052",
       "priorStatus": "review",
       "unresolvedEdits": 6,
-      "status": "unresolved"
+      "status": "contract_reconciled_round98",
+      "note": "B8 base/source/live: exercised CALL, JMP, all 16 near Jcc, both displacement signs and both prefix states at PC 0x100018000, 72 complete and 72 shortened records. B8 source interprets 66h as rel16 and masks IP; live correctly keeps the Intel 64 rel32 length and target, unlike base flags prefixed branches as fallback, and rejects truncation. Reconciled to Intel 64 SDM Vol. 2A CALL/Jcc/JMP (rel16 N.S.); not a claim of AMD-specific rel16 behavior. ASan+UBSan (leak checks unavailable under ptrace).",
+      "round98Evidence": {
+        "parentHead": "d07f3eee0d139f0413614f2989215575e54da994",
+        "scope": "batch 8 original diff 7fd4d3082..bdb70d2b81c6 -- cpp/src/targets/x86_64_decode.cpp",
+        "baseBlob": "5cfcac164be1aa4afab79172beb1941430d4b14d",
+        "originalBlob": "bea74918dbaa2b4b69074bab0d45dd99ece8f2de",
+        "testedBlob": "48b8053f856f3105cffd25fd465e46c507842052",
+        "replay": "docs/audit/repro-pr-9993-row99-101-decode.cpp",
+        "matrix": "B8 base/source/live: exercised CALL, JMP, all 16 near Jcc, both displacement signs and both prefix states at PC 0x100018000, 72 complete and 72 shortened records. B8 source interprets 66h as rel16 and masks IP; live correctly keeps the Intel 64 rel32 length and target, unlike base flags prefixed branches as fallback, and rejects truncation. Reconciled to Intel 64 SDM Vol. 2A CALL/Jcc/JMP (rel16 N.S.); not a claim of AMD-specific rel16 behavior. ASan+UBSan (leak checks unavailable under ptrace).",
+        "runner": "docs/audit/repro-pr-9993-row99-101-decode.sh",
+        "replayBlob": "d5b0c52065c66044ff1247c91fdacba7cf3a7fb3",
+        "runnerBlob": "da8cfecb0c7964632c5da7406a5bdd99ea04d818",
+        "scopeReference": "https://cdrdv2-public.intel.com/868140/253666-089-sdm-vol-2a.pdf"
+      }
     },
     {
       "batch": 4,
@@ -7369,9 +7452,9 @@
       "blob": "d49af7579506ac190eecf7f96684e791dd061e13",
       "priorStatus": "review",
       "unresolvedEdits": 1,
-      "status": "reviewed_unresolved_round2",
+      "status": "bounded_execution_repaired_round98",
       "round2Index": 38,
-      "note": "Full current source retrieved; original edit intent not conclusively established by anchor/context inspection. Remains open for targeted semantic test.",
+      "note": "Fold only a literal reduced to its own width when the shared width preserves its sign and value. The real production checker independently proves the emitted constant over interval partitions and rejects ambiguity or side effects.",
       "round2Evidence": {
         "sourceSha": "d49af7579506ac190eecf7f96684e791dd061e13",
         "edits": [
@@ -7422,6 +7505,28 @@
           "mutationControlsKilled": 5
         },
         "disposition": "The related mixed-width range-proven-compare behavior remains intentionally conservative and not historically reconciled. This row stays unresolved."
+      },
+      "round98Evidence": {
+        "batch": 7,
+        "path": "js/decompiler/rewrite/rules.js",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "1460e2f6cc43f6f3d7e9665906ae8392cdb76cae",
+        "originalBlob": "b1804a345ee6f98028bef87f8460d1c45b0c1f30",
+        "testedBlob": "73cea77acc3ee26718db1d7a43ae7e3e6c8a2288",
+        "priorBlob": "4a14fdda8f03a6ed83e2e298fb4924b7e520e522",
+        "replay": "docs/audit/repro-pr-9993-j2-domain.mjs",
+        "replayBlob": "ec8c50e783410515a4f39d30767abab3e57342cf",
+        "registeredTest": "tests/issue-429-range-domain.mjs",
+        "registeredTestBlob": "1028411c6c77d69bd247ae102540285e426c4b31",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "0/4: x:u16 in [1,2] <u 257:u8 folded to true using raw 257.",
+          "sourceGroups": "1/4: B7 used literal-width 1, but accepted ambiguous extension, mismatched sign select and forged inverted answer.",
+          "priorGroups": "2/4: correct swap and select guards, no mixed RHS range folding at all.",
+          "repairedGroups": "4/4: independently require literal-width word to fit left, and both signed interpretations to agree; exact interval cutpoint proof verifies emitted result, not samples. 54,626 admitted mixed folds across left 1..64 and RHS 1/8/16/32/64/128, 163,878 independent points, 54,626 inverted proofs rejected. 255:i8 vs i16 ambiguous, high-bit loss, reads refused. No change to select/compare order.",
+          "registeredTest": "Prior fails 257:u8; repaired 10/10 including #429, #8866, #8877, decompiler-rewrite. Small mixed 1..5 conditional folds checked exhaustively over each interval."
+        }
       }
     },
     {
@@ -7643,7 +7748,29 @@
       "blob": "70295421336425cd3278822ef4e9fcb019d3e9c8",
       "priorStatus": "review",
       "unresolvedEdits": 4,
-      "status": "unresolved"
+      "status": "contract_reconciled_round98",
+      "note": "Keep the live evaluator's left-width order and alias-insensitive DAG equivalence rather than the original wider/identity-sensitive interpretation. Actual historical and live modules distinguish the contracts.",
+      "round98Evidence": {
+        "batch": 7,
+        "path": "js/decompiler/verify/equivalence.js",
+        "baseHead": "64aa023df436f1b17f23596ce0d7fa9d9badede9",
+        "sourceHead": "53890d15dd9f534e5a0a9da39f843b55c0a4c6b7",
+        "baseBlob": "409fe191a3e7ca628a274bd58705b591bd115240",
+        "originalBlob": "6dbb356b1bfe266a274d73428b6d8adde1690bcb",
+        "testedBlob": "70295421336425cd3278822ef4e9fcb019d3e9c8",
+        "priorBlob": "70295421336425cd3278822ef4e9fcb019d3e9c8",
+        "replay": "docs/audit/repro-pr-9993-j2-domain.mjs",
+        "replayBlob": "ec8c50e783410515a4f39d30767abab3e57342cf",
+        "registeredTest": "tests/phase8/issue-8866-rewrite-width-domain.test.mjs",
+        "registeredTestBlob": "629814f9406097031ca58227cc1af884be531432",
+        "method": "Exact base/source/current module substitutions with unchanged dependencies at d07f3eee0d139f0413614f2989215575e54da994 + row 319; Node 24.24.0. Bounded controls, not a whole-program equivalence claim.",
+        "comparisons": {
+          "baseGroups": "1/6. Invalid args/widths, x=1,y=0 Cartesian sample and deep typed sandbox regressions absent.",
+          "sourceGroups": "4/6: B7 pairwise seeds, width rejection and typed comparison restored; widening mixed comparisons and alias-sensitive DAG remain incorrect under present contracts.",
+          "priorGroups": "6/6, unchanged. Own-width child reduction then left-width comparison; repeated equal DAGs do not require equal object identities; unequal typed data and cycles covered.",
+          "registeredTest": "#8866 B7 verifier substitution fails signed 0:i8 < 128:i16 min/select (128 vs 0), 5/6. Current 6/6, with matching predicate retained. Sampling is not full-domain proof."
+        }
+      }
     },
     {
       "batch": 5,
@@ -15091,5 +15218,21 @@
     "unresolvedBefore": 46,
     "unresolvedAfter": 43,
     "method": "Exact base/source/live verification by 6.3 Astra audit workers with independent integration replays; three row-level dispositions only. Registered decompiler test fails on d07f3eee and passes candidate; historic preview deltas reconciled without modifying application behavior. No gate or canonical generated artifact changes."
+  },
+  "round98": {
+    "parentHead": "7b3a5f4c94bfa03e9215ce7ed263674ee7d05be8",
+    "closedRowIndexes": [
+      30,
+      43,
+      50,
+      99,
+      100,
+      101,
+      322,
+      329
+    ],
+    "unresolvedBefore": 43,
+    "unresolvedAfter": 35,
+    "method": "Three source-separated Astra audits verified exact historical changes against current modules. Integration independently reran mixed comparison failures/proofs, live host decoder replay and affected native tests under ASan/UBSan (LSan not run); original snapshot executions documented in replay receipts. Scope excludes wider corpus coverage and any platform-ambiguous AMD decoder behavior."
   }
 }

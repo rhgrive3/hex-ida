@@ -1,5 +1,7 @@
 // Bounded PR #9993 custom ABI and function-chunk contracts.
 #include "hex_manual_recovery.hpp"
+#include "hex_ida_stages.hpp"
+#include <string>
 #include "hex_core/hex_core.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -89,10 +91,31 @@ static void chunks() {
   }
 }
 
+// PR #9993, B7/43: a 16-bit raw type length must never yield a successful
+// but incomplete span list. A negative status tells ptrScanSpansWasm to
+// retry the complete statement with the JS parser, retaining both neighbors.
+static void pointer_spans() {
+  for (uint32_t len : {65534u, 65535u, 65536u, 65537u}) {
+    const std::string type = "unsigned" + std::string(len - 11u, ' ') + "int";
+    const std::string input = "*(int *)a + *(" + type + " *)b + *(char *)c;";
+    HexPtrSpan result[3]{};
+    const int32_t n = hex_ptr_scan_spans(input.data(), static_cast<uint32_t>(input.size()), result, 3);
+    if (len <= 65535u) {
+      test(n == 3 && result[0].type_len == 3u && result[1].type_len == len &&
+           result[2].type_len == 4u, "representable type spans");
+      test(result[1].elem_size == 4u && result[1].op_start == input.find("b +"),
+           "long type offset and size");
+    } else {
+      test(n == -static_cast<int32_t>(HEX_ERR_INVALID_ARG), "overlong type requires full fallback");
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc == 1) {
     abi();
     chunks();
+    pointer_spans();
     std::printf("PR #9993 recovery: checks=%d failed=%d\n", checks, failed);
     return failed ? 1 : 0;
   }
