@@ -8160,7 +8160,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // #10016 / 4932422433, test_private_gp_save_area. Recursive C
     // calls append saved inputs. The public stack entry instead reads
     // physical registers. Reject the incompatible binding before printing.
-    const bool frame_input = frame_gp_mask && (ins.slot == kSlotX0 + 29u || ins.slot == kSlotX0 + 30u);
+    // #10016, test_guard_before_frame_escape (1204). Preserve both
+    // original values in the C frame after copying back the prefix.
+    // The second BL can observe them through a local pointer.
+    const bool guard_prefix = private_call_frame && !stack_arg_candidates &&
+        stack_transfer_count == 1u && entry_transfers_only &&
+        input.call_abi->sites[0].guard_before_escape;
+    const bool frame_input = (frame_gp_mask || guard_prefix) &&
+        (ins.slot == kSlotX0 + 29u || ins.slot == kSlotX0 + 30u);
     const bool saved_gp = ins.slot >= kSlotX0 + 19u && ins.slot <= kSlotX0 + 28u &&
         (!stack_arg_candidates || ((indirect_targets | mirrored_gp) & (1u << (ins.slot - kSlotX0))));
     if (recursive_entry || (!frame_input && !saved_gp))

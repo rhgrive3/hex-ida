@@ -8945,6 +8945,127 @@ static void run_entry_probe(const char* text, const char* assembly, bool local_w
   CHECK(status == 0);
 }
 
+// #10016, corpus 1204. The second BL can read the saved FP and LR
+// via SP+8. The earlier call must see the guard at SP+24, including
+// with incoming vector lanes. A pointer already visible to that BL
+// would make a private copy invalid.
+static void test_guard_before_frame_escape() {
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(20u, 19u, 31u, 32u), enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, mode == 2u ? 32u : 48u), enc_mov_x(19u, 0u),
+        0x90000008u, 0xf9404108u, 0xf9400108u, enc_str_x_sp(8u, 24u),
+        mode == 1u ? enc_add_x_sp(0u, 8u) : 0x52800400u,
+        enc_bl(32), enc_add_x_sp(1u, 8u),
+        mode == 4u ? enc_str_x_sp(0u, 8u) : enc_mov_x(0u, 19u), enc_bl(64),
+        enc_ldr_x_sp(8u, 24u), 0x90000009u, 0xf9404129u, 0xf9400129u, 0xeb08013fu,
+        0x540000c1u, enc_mov_x(0u, 19u), enc_ldp_x_off(29u, 30u, 31u, mode == 3u ? 32u : 48u),
+        enc_ldp_x_off(20u, 19u, 31u, 32u), enc_add_sp(64u), enc_ret(), enc_bl(96)};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.emit_unk_extern_decls = true;
+    in.name = "guard_entry";
+    in.name_len = 11u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      if (mode == 4u) {
+        // #10016, corpus 1300. A later local store triggers the
+        // executable copy-back check. In Display only the first call
+        // relies on the incoming vector bank and the guard.
+        in.output_intent = IrV2OutputIntent::Display;
+        IrV2Result display{};
+        CHECK(decompile_arm64_ir_v2(out, scratch, in, &display) == HEX_OK && display.validate.ok);
+        const auto* gap = std::strstr(display.text, "unresolved stack arguments");
+        CHECK(gap && std::strstr(gap, "sub_100134(") &&
+              !std::strstr(gap + 1, "unresolved stack arguments"));
+      }
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "stack_frame, 48}"));
+    CHECK(std::strstr(r.text, "str x29, [sp, #32]") && std::strstr(r.text, "str x30, [sp, #40]"));
+    const char* probe = R"asm(
+.data
+.balign 8
+.globl unk_100000
+unk_100000:
+  .space 128
+  .quad guard_value
+guard_value:
+  .quad 83
+.text
+.globl _start, sub_1000A8, sub_100134, sub_1001E4
+_start:
+  mov x0, #41
+  mov x19, #51
+  mov x20, #52
+  mov x29, #71
+  mov x22, #BEFORE
+  movi v7.16b, #91
+  bl guard_entry
+returned:
+  cbnz x22, fail
+  cmp x0, #41
+  b.ne fail
+  cmp x29, #71
+  b.ne fail
+pass:
+  mov x0, #0
+  b done
+fail:
+  mov x0, #1
+done:
+  mov x8, #93
+  svc #0
+sub_1000A8:
+  cmp x0, #32
+  b.ne fail
+  umov w9, v7.b[15]
+  cmp w9, #91
+  b.ne fail
+  ldr x9, [sp, #24]
+  cmp x9, #83
+  b.ne fail
+  add x9, x9, x22
+  str x9, [sp, #24]
+  ret
+sub_100134:
+  cmp x0, #41
+  b.ne fail
+  ldp x9, x10, [x1, #24]
+  cmp x9, #52
+  b.ne fail
+  cmp x10, #51
+  b.ne fail
+  ldp x9, x10, [x1, #40]
+  cmp x9, #71
+  b.ne fail
+  adr x11, returned
+  cmp x10, x11
+  b.ne fail
+  ldr x9, [x1, #16]
+  sub x9, x9, x22
+  cmp x9, #83
+  b.ne fail
+  ret
+sub_1001E4:
+  cbnz x22, pass
+  b fail
+)asm";
+    run_entry_probe(r.text, probe, false, "sub_1000A8");
+    run_entry_probe(r.text, probe, true, "sub_1000A8");
+  }
+}
+
 // #10016 / 4936074143. The first BL writes through the caller's X8.
 // A different local buffer receives the second result alongside X0.
 static void test_vector_entry_x8_execution(const char* text, bool local_write = false,
@@ -10100,6 +10221,7 @@ int main() {
   test_frame_gp_alias();
   test_frame_gp_alias_execution();
   test_frame_result_reload();
+  test_guard_before_frame_escape();
   test_frame_tail_transfer();
   test_terminal_frame_bypass();
   test_terminal_frame_after_branch();

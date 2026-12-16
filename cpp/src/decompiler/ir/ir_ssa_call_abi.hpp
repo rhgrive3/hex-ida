@@ -124,6 +124,7 @@ struct SsaCallSite {
   bool unprototyped_stack_args_unknown;
   bool frame_tail;  // Verified direct tail branch after restoring FP, LR and SP.
   uint8_t frame_gp_mask;  // GP pointers into a single call's outgoing frame.
+  bool guard_before_escape;  // Guard-only entry transfer with live FP/LR stores.
   uint32_t outgoing_frame_bytes;  // Constant call SP depth, including the final frame record.
   bool indirect_result_unknown;  // X8 points at a subsequently read local object.
   bool forward_entry_gp_tail;   // All omitted GP lanes are untouched entry values.
@@ -175,7 +176,8 @@ struct SsaCallAbiWorkStats {
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out,
-                                     SsaCallAbiWorkStats* work = nullptr);
+                                     SsaCallAbiWorkStats* work = nullptr,
+                                     bool plan_guard_copy = true);
 
 // Populates `fn.call_args` and each call instruction's `call_arg_off` / `call_arg_cnt`
 // with all materialized argument pieces (sret x8, GP/FP/multi-reg pieces, resolved

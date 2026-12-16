@@ -1924,7 +1924,8 @@ uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::a
 
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
-                                     SsaCallAbiTable* out, SsaCallAbiWorkStats* work) {
+                                     SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
+                                     bool plan_guard_copy) {
   if (!out) return HEX_ERR_INVALID_ARG;
   if (work) *work = SsaCallAbiWorkStats{};
   out->sites = nullptr;
@@ -2157,7 +2158,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // All other lanes must independently reach this BL from entry.
     const bool vectors = s.forwards_entry_vectors ||
         (tail && s.q0_input == SsaCallSite::Q0Input::Load && entry_vectors_from(snap, 1u));
-    if (!frame_bytes && (n == 1u || tail) && ins.op == OP_CALL && s.forward_entry_gp_tail &&
+    // #10016, test_guard_before_frame_escape (1204). A later BL
+    // receives SP+8 and can inspect the saved FP/LR. For the first
+    // BL only, copy the checked guard below that pair. No argument
+    // may already point into the frame, including an unbound lane.
+    // #10016, test_guard_before_frame_escape (1300). Display never
+    // copies this prefix back. Do not turn a subsequent local store
+    // into a stack-argument diagnostic just for the executable helper.
+    bool guard_prefix = plan_guard_copy && mirror_guard && !s.unprototyped_stack_args_unknown &&
+        variant == hex::abi::Arm64AbiVariant::AAPCS64 && &s == sites &&
+        ins.block == 0u && n > 1u && !tail;
+    if (!frame_bytes && (n == 1u || tail || guard_prefix) && ins.op == OP_CALL && s.forward_entry_gp_tail &&
         vectors && s.bridge_gp_prefix <= 8u && scratch.sp_table.has_offset(snap.sp) &&
         // #10016 / 4938219629, test_frame_gp_alias_execution. The saved
         // pair does not by itself prove that X29 points at the record.
@@ -2167,12 +2178,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       for (uint32_t r = 0u; r < 8u; ++r) {
         const auto id = snap.gp[r];
         if (!scratch.sp_table.is_derived(id) && !scratch.sp_table.has_offset(id)) continue;
+        if (guard_prefix) { guard_prefix = false; break; }
         if (id >= fn.num_insts || r >= s.bridge_gp_prefix || fn.insts[id].width != 64u ||
             !scratch.sp_table.has_offset(id) || scratch.sp_table.offset_of(id) < sp ||
             scratch.sp_table.offset_of(id) >= -16) { mask = 0u; break; }
         mask |= 1u << r;
       }
-      if (mask && sp <= -32 && sp >= -4096 && sp % 16 == 0) {
+      if ((mask || guard_prefix) && sp <= -32 && sp >= -4096 && sp % 16 == 0) {
         for (uint32_t j = 0u; j < scratch.num_frame_record_stores; ++j) {
           const auto id = scratch.frame_record_stores[j];
           if (id + 1u >= s.call_inst_id) continue;
@@ -2188,6 +2200,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             frame_bytes = static_cast<uint32_t>(-sp);
             s.frame_gp_mask = mask;
             s.frame_tail = tail;
+            s.guard_before_escape = guard_prefix;
             break;
           }
         }
