@@ -554,6 +554,19 @@ bool is_definitely_call_clobbered(const SsaFunction& fn, uint32_t val, MemSsaScr
   return all_reaching_leaves(fn, val, ms, [](const IrInst& ins) { return ins.op == OP_CALL_CLOBBER; });
 }
 
+// #10016 / 4939636052, test_terminal_frame_after_branch. UMOV
+// W9,V16.B[1] cannot observe an early FP/LR store. Only the defined
+// register operations qualify. LD1R, lane/structure memory operations,
+// opaque intrinsics and gaps in IrNeonSubop stay unclassified.
+bool register_only_neon(uint8_t op) {
+  return op <= IR_NEON_EXT ||
+         (op >= IR_NEON_MOVI && op <= IR_NEON_UMOV_PROVEN_GP) ||
+         (op >= IR_NEON_MVN && op <= IR_NEON_ADDV) ||
+         (op >= IR_NEON_LANE_INS_ELEM && op <= IR_NEON_TBL_STEP) ||
+         (op >= IR_NEON_FSUB && op <= IR_NEON_FP_ELEM) ||
+         (op >= IR_NEON_TAIL_BINOP && op <= IR_NEON_TAIL_SHIFT_ACC);
+}
+
 bool direct_global_address(const SsaFunction& fn, uint32_t addr, uint64_t& address) {
   if (addr >= fn.num_insts) return false;
   const auto& sum = fn.insts[addr];
@@ -2215,7 +2228,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 if ((v.op == OP_MEM_LOAD || v.op == OP_LOAD) &&
                     direct_global_address(fn, v.src0, address)) continue;
                 if (v.op == OP_LOAD || v.op == OP_MEM_LOAD || ir_op_is_atomic(v.op) ||
-                    v.op == OP_NEON_INTRINSIC || v.op == OP_SYS_INTRINSIC) {
+                    (v.op == OP_NEON_INTRINSIC && !register_only_neon(v.subop)) ||
+                    v.op == OP_SYS_INTRINSIC) {
                   s.unprototyped_stack_args_unknown = true;
                   return;
                 }
@@ -2332,7 +2346,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 !v.dead && v.reg_class == REG_CLASS_VEC && v.op == OP_FP_MOV &&
                 v.subop == FP_MOV_IMM && v.width == 32u && v.imm == 0u &&
                 v.block == ins.block && snap->vec[1] < fn.num_insts &&
-                fn.insts[snap->vec[1]].op == OP_CALL_CLOBBER) {
+                // #10016, test_zero_after_call_join (2555). CBZ skips
+                // a BL before FMOV S0,WZR. Every Q1 leaf must be a
+                // full call output. CallBankPeers still checks every
+                // forwarded lane against that path's producer.
+                (fn.insts[snap->vec[1]].op == OP_CALL_CLOBBER ||
+                 (!s.indirect_result_unknown && ins.op == OP_CALL &&
+                  fn.insts[snap->vec[1]].op == OP_PHI && variant == hex::abi::Arm64AbiVariant::AAPCS64 &&
+                  all_reaching_leaves(fn, snap->vec[1], scratch.ms, [](const IrInst& x) {
+                    return x.op == OP_CALL_CLOBBER && x.reg_class == REG_CLASS_VEC &&
+                           x.subop == CLOBBER_FULL && x.imm == 1u;
+                  })))) {
               s.q0_input = SsaCallSite::Q0Input::Zero;
               break;
             }

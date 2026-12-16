@@ -9287,8 +9287,8 @@ static void test_terminal_frame_bypass() {
 // #10016, corpus 1038. A conditional store precedes a common
 // prologue. Only the returning block allocates the outgoing frame.
 static void test_terminal_frame_after_branch() {
-  for (unsigned mode = 0u; mode < 5u; ++mode) {
-    const uint32_t words[] = {
+  for (unsigned mode = 0u; mode < 8u; ++mode) {
+    uint32_t words[] = {
         mode == 1u ? enc_add_x_sp(9u, 0u) : mode >= 3u ? 0x90000009u : 0xd503201fu,
         mode >= 3u ? 0xf9400129u : 0xd503201fu, // LDR X9,[global]
         mode == 4u ? 0xf9400129u : 0xd503201fu, // LDR X9,[X9] may alias FP/LR
@@ -9297,9 +9297,18 @@ static void test_terminal_frame_after_branch() {
         enc_stp_x_off(0u, 1u, 31u, 0u), enc_add_x_sp(0u, 0u), enc_bl(64),
         mode == 2u ? enc_str_x_rn(0u, 3u) : 0xd503201fu,
         enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    // #10016 / 4939636052. FMOV D16,X2 and UMOV/SMOV W9,V16.B[1]
+    // only extract register bits. LD1R before extraction can read the
+    // old frame record through X2 and must block early FP/LR saves.
+    if (mode >= 5u) {
+      words[0] = mode == 7u ? 0x0d40c050u : 0x9e670050u;
+      words[1] = mode == 6u ? 0x0e032e09u : 0x0e033e09u;
+      words[2] = 0xd503201fu;
+      words[3] = 0x34000049u; // CBZ W9,+8
+    }
     IrV2Result r{};
     const auto status = recompile_x8_calls(words, r);
-    if (mode && mode != 3u) {  // SP exposure, a later store or a potential frame read.
+    if (mode == 1u || mode == 2u || mode == 4u || mode == 7u) {
       CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
       continue;
     }
@@ -9492,6 +9501,109 @@ static void test_stack_entry_x8_local_view() {
     CHECK(std::strstr(r.text, "*in_x8 = a2;"));
     CHECK(std::strstr(r.text, "hex_call_stack_gp8(a3,"));
     CHECK(std::strstr(r.text, expected[i]));
+  }
+}
+
+// #10016, corpus 2555. FMOV S0,WZR replaces the whole register
+// after one of two BLs. The remaining lanes must come from the same
+// call on each path, even when the second BL was skipped.
+static void test_zero_after_call_join() {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), enc_bl(48), enc_cbz(0u, 3),
+        enc_movz(0u, 5u), enc_bl(64),
+        mode == 2u ? 0x1e604041u : mode == 3u ? enc_mov_x(2u, 3u) : 0xd503201fu,
+        enc_movz(8u, 11u),
+        mode == 1u ? 0x1e270020u : mode == 4u ? 0x1e2703e1u : 0x1e2703e0u,
+        enc_movz(0u, 11u), enc_bl(80),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(96), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "zero_join";
+    in.name_len = 9u;
+    in.base_addr = kBase;
+    in.abi_variant = mode == 5u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "(in_q0_q3.v0 = (hex_vec128_t){0}, hex_capture_x8_gp1(11,"));
+    const char* probe = R"asm(
+.text
+.globl _start, sub_1000D0, sub_10011C, sub_100170, sub_1001BC
+_start:
+  mov x1, #37
+  bl zero_join
+  cmp x0, #79
+  b.ne fail
+  mov x0, #0
+  b done
+fail:
+  mov x0, #1
+done:
+  mov x8, #93
+  svc #0
+sub_1000D0:
+  cmp x0, #37
+  b.ne fail
+  movi v0.16b, #255
+  movi v1.16b, #41
+  mov x1, #43
+  mov x0, #BEFORE
+  ret
+sub_10011C:
+  cmp x0, #5
+  b.ne fail
+  cmp x1, #43
+  b.ne fail
+  movi v0.16b, #99
+  movi v1.16b, #53
+  mov x1, #59
+  ret
+sub_100170:
+  cmp x0, #11
+  b.ne fail
+  cmp x8, #11
+  b.ne fail
+  umov x9, v0.d[0]
+  cbnz x9, fail
+  umov x9, v0.d[1]
+  cbnz x9, fail
+  umov w9, v1.b[15]
+#if BEFORE
+  cmp w9, #53
+  b.ne fail
+  cmp x1, #59
+#else
+  cmp w9, #41
+  b.ne fail
+  cmp x1, #43
+#endif
+  b.ne fail
+  mov x1, #73
+  ret
+sub_1001BC:
+  cmp x1, #73
+  b.ne fail
+  add x9, x8, #8
+  cmp x9, x0
+  b.ne fail
+  mov x9, #79
+  str x9, [x8, #24]
+  ret
+)asm";
+    run_entry_probe(r.text, probe, false, "sub_1000D0");
+    run_entry_probe(r.text, probe, true, "sub_1000D0");
   }
 }
 
@@ -10317,6 +10429,7 @@ int main() {
   test_vector_entry_x8_local_view();
   test_stack_entry_x8_local_view();
   test_x8_zero_q0_after_call();
+  test_zero_after_call_join();
   test_immediate_s0_after_call();
   test_loaded_q0_after_call();
   test_scalar_q0_after_call();
