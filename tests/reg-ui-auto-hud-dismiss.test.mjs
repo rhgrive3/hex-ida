@@ -183,3 +183,35 @@ test('REG-UI-AUTO-HUD-DISMISS: runtime auto-hide timers (2500ms done / 3500ms ca
     }
   });
 });
+
+test('REG-UI-AUTO-HUD-DISMISS (U13): capture guard excludes visible finished HUD keys and wrap stops propagation without swallowing modifiers', async () => {
+  await withApp((app) => {
+    setLang('en');
+    app._renderAutoAnalysisStatus(staged('done'));
+    const card = app.dom.stAuto;
+    const keydown = card.listeners.get('keydown');
+    // Modifier combos must not dismiss the card.
+    let prevented = false;
+    let stopped = false;
+    keydown({ key: 'Enter', metaKey: true, target: card, preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } });
+    assert.equal(card.hidden, false);
+    assert.equal(prevented, false);
+    assert.equal(stopped, false);
+
+    // Plain Space dismisses, prevents default, stops propagation, and cleans up tabindex/title.
+    keydown({ key: ' ', target: card, preventDefault() { prevented = true; }, stopPropagation() { stopped = true; } });
+    assert.equal(card.hidden, true);
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(card.getAttribute('tabindex'), null);
+    assert.equal(card.getAttribute('title'), null);
+  });
+
+  // Verify the document-level capture shortcut handler skips Escape/Space/Enter
+  // for visible finished/cancelled HUD cards before Escape->goBack or Space->view-switch runs.
+  const pb = fs.readFileSync(new URL('../js/ui/product-base.js', import.meta.url), 'utf8');
+  const guardIdx = pb.indexOf('.auto-hud:not([hidden])[data-state="done"]');
+  const escapeIdx = pb.indexOf("if (event.key === 'Escape' && !hasOverlay");
+  assert.ok(guardIdx > 0, 'capture guard for visible finished HUD must exist');
+  assert.ok(escapeIdx > guardIdx, 'HUD capture guard must run before Escape navigation shortcut');
+});

@@ -25,7 +25,15 @@ import {
   isCanonicalExactMemoryForwarding,
 } from '../semantics/memoryssa/queries.js';
 import { applyDecompilerProfile } from './profiles.js';
-import { C_STANDARD_MACRO_NAMES, createRenderedGlobalLedger, isRenderedGlobalUsedAsAddress, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
+import {
+  createRenderedGlobalLedger,
+  isReservedGlobalSymbolName,
+  mergeRenderedGlobalLedger,
+  mixedWidthStorageBytes,
+  publishRenderedGlobals,
+  recordRenderedGlobalAddress,
+  recordRenderedGlobalValue,
+} from './rendered-globals.js';
 export { resolveDecompilerProfile, applyDecompilerProfile } from './profiles.js';
 
 const MAX_EXPR_DEPTH = 48;
@@ -1198,12 +1206,17 @@ function foldedAddressOfBin(inst) {
   }
 }
 
+function isDisallowedGlobalSymbol(name, ctx) {
+  return !name || isReservedGlobalSymbolName(name) || ctx?.reservedGlobalNames?.has?.(name) === true;
+}
+
 function formatAddressOrGlobal(addr, ctx) {
   const target = BigInt(addr);
+  if (ctx.forceUnnamedGlobals?.has?.(target) === true) return `&global_${hex(target)}`;
   const sym = ctx.opts?.symbolFor?.(target);
   if (!sym) return `&global_${hex(target)}`;
   const rendered = safeIdent(sym, '');
-  if (!rendered) return `&global_${hex(target)}`;
+  if (isDisallowedGlobalSymbol(rendered, ctx)) return `&global_${hex(target)}`;
   // REG-NAMED-GLOBAL-ADDRESS: the bare name denotes the address (see rendered-globals.js).
   recordRenderedGlobalAddress(ctx.renderedGlobalLedger, rendered, target);
   return rendered;
@@ -1914,9 +1927,11 @@ export function renderMemoryLocation(loc, inst, ctx) {
   if (loc.kind === MK.GLOBAL) {
     const fallback = `global_${hex(loc.address)}`;
     const addrKey = BigInt(loc.address || 0);
-    const forceUnnamed = ctx.forceUnnamedValueGlobals?.has?.(addrKey) === true;
+    const forceUnnamed = ctx.forceUnnamedGlobals?.has?.(addrKey) === true
+      || ctx.forceUnnamedValueGlobals?.has?.(addrKey) === true;
     const name = forceUnnamed ? null : ctx.opts.symbolFor?.(loc.address);
-    const safe = name ? safeIdent(name, '') : '';
+    const rawSafe = name ? safeIdent(name, '') : '';
+    const safe = isDisallowedGlobalSymbol(rawSafe, ctx) ? '' : rawSafe;
     const rendered = safe || fallback;
     // REG-NAMED-GLOBAL-STORAGE / REG-GLOBAL-WINDOW-ALIAS: see rendered-globals.js.
     recordRenderedGlobalValue(ctx.renderedGlobalLedger, rendered, loc.address, loc.size ?? inst?.size);
@@ -2643,6 +2658,8 @@ function callRecord(inst, ctx) {
   if (ctx.callCache.has(inst.id)) {
     const trace = initialValueTraces.get(ctx), cursor = initialValueCursor(ctx);
     if (cursor) selectInitialValueTickets(cursor, trace.calls.get(inst.id) || []);
+    const cachedLedger = ctx.callGlobalCache?.get?.(inst.id);
+    if (cachedLedger && ctx.renderedGlobalLedger) mergeRenderedGlobalLedger(ctx.renderedGlobalLedger, cachedLedger);
     return ctx.callCache.get(inst.id);
   }
   const target = inst.extra?.target ?? null;
@@ -2671,211 +2688,258 @@ function callRecord(inst, ctx) {
     }
   }
   const cursor = initialValueCursor(ctx), argumentTickets = [], extraArgTickets = [];
+  // Capture each speculative candidate argument's global references in a scratch
+  // ledger so unemitted GP registers (e.g. unknown-arity calls) never pollute
+  // `ctx.renderedGlobalLedger` (REG-NAMED-GLOBAL-ADDRESS / U04 / U10).
+  const argLedgers = [];
+  const savedLedger = ctx.renderedGlobalLedger;
   const argText = values.map((v) => {
     const input = initialValueCursor(ctx);
-    const text = v ? renderValue(v, ctx) : null;
+    const scratch = savedLedger ? createRenderedGlobalLedger() : null;
+    if (savedLedger) ctx.renderedGlobalLedger = scratch;
+    let text = null;
+    try {
+      text = v ? renderValue(v, ctx) : null;
+    } finally {
+      if (savedLedger) ctx.renderedGlobalLedger = savedLedger;
+    }
+    argLedgers.push(scratch);
     argumentTickets.push(input ? input.list.slice(input.start) : []);
     return text;
   });
-  const origin = runtimeOriginForSymbol(name);
-  const objc = origin === 'objc' || /objc_msgSend/.test(name);
+  const extraCallLedger = savedLedger ? createRenderedGlobalLedger() : null;
+  let origin;
+  let objc;
   let selector = modelCall?.selector || null;
   let receiverType = null;
-  if (objc) {
-    const selValue = values[1];
-    const selAddr = selValue?.const ?? (selValue?.def?.op === OP.ADDR ? selValue.const : null);
-    if (!selector && selAddr != null) selector = ctx.opts.selectorFor?.(selAddr) || ctx.runtime?.selectors?.byAddress?.get(selAddr.toString())?.[0]?.selector || null;
-    receiverType = typeNameOf(ctx.types.values.get(values[0]?.id));
-    if (receiverType === 'unknown' || receiverType === 'id' || receiverType === 'void *') receiverType = ctx.opts.receiverType || null;
-  }
-
   let logicalArgs = [];
   let sourceArgIndices = [];
   let resolvedArgs = null;
   let arityKnown = true;
   let variadicPrefixOnly = false;
-  if (objc) {
-    const selectorArity = selector ? (selector.match(/:/g) || []).length : null;
-    if (selectorArity == null) {
-      arityKnown = false;
-      sourceArgIndices = [0, 1].filter((i) => values[i]);
-    } else {
-      const indexes = Array.from({ length: selectorArity }, (_, i) => i + 2).filter((i) => i < 8);
-      logicalArgs = indexes.map((i) => argText[i]).filter((x) => x != null);
-      sourceArgIndices = [0, 1, ...indexes].filter((i) => values[i]);
+  let rec;
+  if (savedLedger) ctx.renderedGlobalLedger = extraCallLedger;
+  try {
+    origin = runtimeOriginForSymbol(name);
+    objc = origin === 'objc' || /objc_msgSend/.test(name);
+    if (objc) {
+      const selValue = values[1];
+      const selAddr = selValue?.const ?? (selValue?.def?.op === OP.ADDR ? selValue.const : null);
+      if (!selector && selAddr != null) selector = ctx.opts.selectorFor?.(selAddr) || ctx.runtime?.selectors?.byAddress?.get(selAddr.toString())?.[0]?.selector || null;
+      receiverType = typeNameOf(ctx.types.values.get(values[0]?.id));
+      if (receiverType === 'unknown' || receiverType === 'id' || receiverType === 'void *') receiverType = ctx.opts.receiverType || null;
     }
-  } else {
-    let override = null;
-    try { override = ctx.opts.callPrototypeFor?.(target, name, inst) || null; } catch { override = null; }
-    if (!override) override = inst.callPrototype ?? inst.extra?.callPrototype ?? null;
-    const knownSig = knownCallSignature(name);
-    const knownProto = knownCallPrototype(name);
-    const hasFpSigParams = !override && isAArch64
-      && Array.isArray(knownSig?.paramTypes)
-      && knownSig.paramTypes.some((t) => t === 'float' || t === 'double');
-    if (hasFpSigParams) {
-      resolvedArgs = [];
-      let gpIdx = 0;
-      let fpIdx = 0;
-      for (const paramType of knownSig.paramTypes) {
-        if (paramType === 'float' || paramType === 'double') {
-          const idx = fpIdx++;
-          const reg = paramType === 'float' ? `s${idx}` : `d${idx}`;
-          const val = idx < 8
-            ? (explicitArgs.get(canonicalRegister(reg, true)) ?? reachingRegisterValue(ctx.ir, inst, reg, true))
-            : null;
-          const input = initialValueCursor(ctx);
-          const text = val ? renderValue(val, ctx) : null;
-          const tickets = input ? input.list.slice(input.start) : [];
-          resolvedArgs.push({ reg, value: val || null, text: text ?? 'unknown', tickets });
-        } else {
-          const idx = gpIdx++;
-          const reg = `x${idx}`;
-          if (idx < 8) {
-            resolvedArgs.push({
-              reg,
-              value: values[idx] || null,
-              text: argText[idx] ?? 'unknown',
-              tickets: argumentTickets[idx] || [],
-            });
-          } else {
-            const val = explicitArgs.get(canonicalRegister(reg, true)) ?? reachingRegisterValue(ctx.ir, inst, reg, true);
+
+    if (objc) {
+      const selectorArity = selector ? (selector.match(/:/g) || []).length : null;
+      if (selectorArity == null) {
+        arityKnown = false;
+        sourceArgIndices = [0, 1].filter((i) => values[i]);
+      } else {
+        const indexes = Array.from({ length: selectorArity }, (_, i) => i + 2).filter((i) => i < 8);
+        logicalArgs = indexes.map((i) => argText[i]).filter((x) => x != null);
+        sourceArgIndices = [0, 1, ...indexes].filter((i) => values[i]);
+      }
+    } else {
+      let override = null;
+      try { override = ctx.opts.callPrototypeFor?.(target, name, inst) || null; } catch { override = null; }
+      if (!override) override = inst.callPrototype ?? inst.extra?.callPrototype ?? null;
+      const knownSig = knownCallSignature(name);
+      const knownProto = knownCallPrototype(name);
+      const hasFpSigParams = !override && isAArch64
+        && Array.isArray(knownSig?.paramTypes)
+        && knownSig.paramTypes.some((t) => t === 'float' || t === 'double');
+      if (hasFpSigParams) {
+        resolvedArgs = [];
+        let gpIdx = 0;
+        let fpIdx = 0;
+        for (const paramType of knownSig.paramTypes) {
+          if (paramType === 'float' || paramType === 'double') {
+            const idx = fpIdx++;
+            const reg = paramType === 'float' ? `s${idx}` : `d${idx}`;
+            const val = idx < 8
+              ? (explicitArgs.get(canonicalRegister(reg, true)) ?? reachingRegisterValue(ctx.ir, inst, reg, true))
+              : null;
             const input = initialValueCursor(ctx);
             const text = val ? renderValue(val, ctx) : null;
             const tickets = input ? input.list.slice(input.start) : [];
             resolvedArgs.push({ reg, value: val || null, text: text ?? 'unknown', tickets });
+          } else {
+            const idx = gpIdx++;
+            const reg = `x${idx}`;
+            if (idx < 8) {
+              resolvedArgs.push({
+                reg,
+                value: values[idx] || null,
+                text: argText[idx] ?? 'unknown',
+                tickets: argumentTickets[idx] || [],
+              });
+            } else {
+              const val = explicitArgs.get(canonicalRegister(reg, true)) ?? reachingRegisterValue(ctx.ir, inst, reg, true);
+              const input = initialValueCursor(ctx);
+              const text = val ? renderValue(val, ctx) : null;
+              const tickets = input ? input.list.slice(input.start) : [];
+              resolvedArgs.push({ reg, value: val || null, text: text ?? 'unknown', tickets });
+            }
           }
         }
-      }
-      logicalArgs = resolvedArgs.map((a) => a.text);
-      sourceArgIndices = [];
-      arityKnown = true;
-      variadicPrefixOnly = !!knownProto?.variadic;
-    } else {
-      let indexes = callArgumentIndices({ name, modelCall, override, defaultCallArgs: ctx.opts.defaultCallArgs });
-      if (knownProto && !knownProto.variadic && Array.isArray(indexes) && indexes.length > knownProto.arity) {
-        indexes = indexes.slice(0, knownProto.arity);
-      }
-      if (indexes == null) {
-        if (slotEv) {
-          if (slotEv.argumentCount != null) {
-            logicalArgs = Array.from({ length: slotEv.argumentCount }, (_, i) => argText[i] ?? 'unknown');
-            sourceArgIndices = Array.from({ length: slotEv.argumentCount }, (_, i) => i).filter((i) => values[i]);
-            arityKnown = true;
+        logicalArgs = resolvedArgs.map((a) => a.text);
+        sourceArgIndices = [];
+        arityKnown = true;
+        variadicPrefixOnly = !!knownProto?.variadic;
+      } else {
+        let indexes = callArgumentIndices({ name, modelCall, override, defaultCallArgs: ctx.opts.defaultCallArgs });
+        if (knownProto && !knownProto.variadic && Array.isArray(indexes) && indexes.length > knownProto.arity) {
+          indexes = indexes.slice(0, knownProto.arity);
+        }
+        if (indexes == null) {
+          if (slotEv) {
+            if (slotEv.argumentCount != null) {
+              logicalArgs = Array.from({ length: slotEv.argumentCount }, (_, i) => argText[i] ?? 'unknown');
+              sourceArgIndices = Array.from({ length: slotEv.argumentCount }, (_, i) => i).filter((i) => values[i]);
+              arityKnown = true;
+            } else {
+              // The virtual-dispatch proof establishes the receiver, not the full
+              // callee prototype. Preserve receiver readability as a lower bound
+              // but keep arity unknown so additional arguments are never erased.
+              logicalArgs = values[0] ? [argText[0] || 'this'] : [];
+              sourceArgIndices = values[0] ? [0] : [];
+              arityKnown = false;
+            }
+          } else if (!override && target != null && ctx.opts?.addr != null && target === ctx.opts.addr && Array.isArray(ctx.types?.args)) {
+            if (ctx.types.args.length === 0) {
+              logicalArgs = [];
+              sourceArgIndices = [];
+              arityKnown = true;
+            } else {
+              resolvedArgs = [];
+              for (let i = 0; i < ctx.types.args.length; i++) {
+                const a = ctx.types.args[i];
+                const reg = a?.reg ? String(a.reg) : `x${Number.isInteger(a?.index) ? a.index : i}`;
+                const gpMatch = /^[xw]([0-7])$/i.exec(reg);
+                if (gpMatch) {
+                  const idx = Number(gpMatch[1]);
+                  resolvedArgs.push({
+                    reg,
+                    value: values[idx] || null,
+                    text: argText[idx] ?? 'unknown',
+                    tickets: argumentTickets[idx] || [],
+                  });
+                } else {
+                  const fpMatch = /^([sdvq])([0-7])$/i.exec(reg);
+                  const canon = canonicalRegister(reg, isAArch64);
+                  let val = explicitArgs.get(canon) ?? explicitArgs.get(reg) ?? reachingRegisterValue(ctx.ir, inst, reg, isAArch64);
+                  if (!val && fpMatch) {
+                    val = resolveFpCallArg(explicitArgs, ctx.ir, inst, Number(fpMatch[2]), fpMatch[1].toLowerCase() === 's');
+                  }
+                  const input = initialValueCursor(ctx);
+                  const text = val ? renderValue(val, ctx) : null;
+                  const tickets = input ? input.list.slice(input.start) : [];
+                  resolvedArgs.push({ reg, value: val || null, text: text ?? 'unknown', tickets });
+                }
+              }
+              logicalArgs = resolvedArgs.map((a) => a.text);
+              sourceArgIndices = [];
+              arityKnown = true;
+            }
           } else {
-            // The virtual-dispatch proof establishes the receiver, not the full
-            // callee prototype. Preserve receiver readability as a lower bound
-            // but keep arity unknown so additional arguments are never erased.
-            logicalArgs = values[0] ? [argText[0] || 'this'] : [];
-            sourceArgIndices = values[0] ? [0] : [];
             arityKnown = false;
           }
-        } else if (!override && target != null && ctx.opts?.addr != null && target === ctx.opts.addr && Array.isArray(ctx.types?.args)) {
-          if (ctx.types.args.length === 0) {
-            logicalArgs = [];
-            sourceArgIndices = [];
-            arityKnown = true;
-          } else {
-            resolvedArgs = [];
-            for (let i = 0; i < ctx.types.args.length; i++) {
-              const a = ctx.types.args[i];
-              const reg = a?.reg ? String(a.reg) : `x${Number.isInteger(a?.index) ? a.index : i}`;
-              const gpMatch = /^[xw]([0-7])$/i.exec(reg);
-              if (gpMatch) {
-                const idx = Number(gpMatch[1]);
-                resolvedArgs.push({
-                  reg,
-                  value: values[idx] || null,
-                  text: argText[idx] ?? 'unknown',
-                  tickets: argumentTickets[idx] || [],
-                });
-              } else {
-                const fpMatch = /^([sdvq])([0-7])$/i.exec(reg);
-                const canon = canonicalRegister(reg, isAArch64);
-                let val = explicitArgs.get(canon) ?? explicitArgs.get(reg) ?? reachingRegisterValue(ctx.ir, inst, reg, isAArch64);
-                if (!val && fpMatch) {
-                  val = resolveFpCallArg(explicitArgs, ctx.ir, inst, Number(fpMatch[2]), fpMatch[1].toLowerCase() === 's');
-                }
-                const input = initialValueCursor(ctx);
-                const text = val ? renderValue(val, ctx) : null;
-                const tickets = input ? input.list.slice(input.start) : [];
-                resolvedArgs.push({ reg, value: val || null, text: text ?? 'unknown', tickets });
-              }
-            }
-            logicalArgs = resolvedArgs.map((a) => a.text);
-            sourceArgIndices = [];
-            arityKnown = true;
-          }
         } else {
-          arityKnown = false;
-        }
-      } else {
-        logicalArgs = indexes.map((i) => argText[i] ?? 'unknown');
-        sourceArgIndices = indexes.filter((i) => values[i]);
-        variadicPrefixOnly = !!knownProto?.variadic && !override;
-        if (variadicPrefixOnly) {
-          const normName = knownProto?.name || String(name || '').replace(/^_+/, '').replace(/@.*$/, '');
-          const fmtArgIdx = PRINTF_FORMAT_ARG_INDEX.get(normName);
-          if (fmtArgIdx != null && fmtArgIdx < argText.length) {
-            const fmtStr = resolveConstantCString(values[fmtArgIdx], ctx) ?? decodeCStringLiteral(argText[fmtArgIdx]);
-            const specs = fmtStr != null ? parsePrintfFormatSpecifiers(fmtStr) : null;
-            if (specs) {
-              let nextGp = indexes.length;
-              let nextFp = 0;
-              const recoveredArgs = [];
-              const recoveredGpIndices = [];
-              const recoveredFpTickets = [];
-              let allResolved = true;
-              for (const kind of specs) {
-                if (kind === 'fp') {
-                  if (!isAArch64 || nextFp >= 8) { allResolved = false; break; }
-                  const fpVal = explicitArgs.get(`d${nextFp}`)
-                    ?? explicitArgs.get(`v${nextFp}`)
-                    ?? explicitArgs.get(`q${nextFp}`)
-                    ?? explicitArgs.get(`s${nextFp}`)
-                    ?? reachingRegisterValue(ctx.ir, inst, `d${nextFp}`, isAArch64)
-                    ?? reachingRegisterValue(ctx.ir, inst, `v${nextFp}`, isAArch64)
-                    ?? reachingRegisterValue(ctx.ir, inst, `s${nextFp}`, isAArch64);
-                  if (!fpVal) { allResolved = false; break; }
-                  const fpInput = initialValueCursor(ctx);
-                  recoveredArgs.push(renderValue(fpVal, ctx));
-                  if (fpInput) recoveredFpTickets.push(...fpInput.list.slice(fpInput.start));
-                  nextFp++;
-                } else {
-                  if (nextGp >= 8 || !values[nextGp] || argText[nextGp] == null) { allResolved = false; break; }
-                  recoveredArgs.push(argText[nextGp]);
-                  recoveredGpIndices.push(nextGp);
-                  nextGp++;
+          logicalArgs = indexes.map((i) => argText[i] ?? 'unknown');
+          sourceArgIndices = indexes.filter((i) => values[i]);
+          variadicPrefixOnly = !!knownProto?.variadic && !override;
+          if (variadicPrefixOnly) {
+            const normName = knownProto?.name || String(name || '').replace(/^_+/, '').replace(/@.*$/, '');
+            const fmtArgIdx = PRINTF_FORMAT_ARG_INDEX.get(normName);
+            if (fmtArgIdx != null && fmtArgIdx < argText.length) {
+              const fmtStr = resolveConstantCString(values[fmtArgIdx], ctx) ?? decodeCStringLiteral(argText[fmtArgIdx]);
+              const specs = fmtStr != null ? parsePrintfFormatSpecifiers(fmtStr) : null;
+              if (specs) {
+                let nextGp = indexes.length;
+                let nextFp = 0;
+                const recoveredArgs = [];
+                const recoveredGpIndices = [];
+                const recoveredFpTickets = [];
+                // Isolate speculative variadic FP renders so aborted recovery never
+                // leaks unused global accesses into extraCallLedger (B->A-4).
+                const variadicFpLedger = savedLedger ? createRenderedGlobalLedger() : null;
+                let allResolved = true;
+                for (const kind of specs) {
+                  if (kind === 'fp') {
+                    if (!isAArch64 || nextFp >= 8) { allResolved = false; break; }
+                    const fpVal = explicitArgs.get(`d${nextFp}`)
+                      ?? explicitArgs.get(`v${nextFp}`)
+                      ?? explicitArgs.get(`q${nextFp}`)
+                      ?? explicitArgs.get(`s${nextFp}`)
+                      ?? reachingRegisterValue(ctx.ir, inst, `d${nextFp}`, isAArch64)
+                      ?? reachingRegisterValue(ctx.ir, inst, `v${nextFp}`, isAArch64)
+                      ?? reachingRegisterValue(ctx.ir, inst, `s${nextFp}`, isAArch64);
+                    if (!fpVal) { allResolved = false; break; }
+                    const fpInput = initialValueCursor(ctx);
+                    if (variadicFpLedger) ctx.renderedGlobalLedger = variadicFpLedger;
+                    try {
+                      recoveredArgs.push(renderValue(fpVal, ctx));
+                    } finally {
+                      if (savedLedger) ctx.renderedGlobalLedger = extraCallLedger;
+                    }
+                    if (fpInput) recoveredFpTickets.push(...fpInput.list.slice(fpInput.start));
+                    nextFp++;
+                  } else {
+                    if (nextGp >= 8 || !values[nextGp] || argText[nextGp] == null) { allResolved = false; break; }
+                    recoveredArgs.push(argText[nextGp]);
+                    recoveredGpIndices.push(nextGp);
+                    nextGp++;
+                  }
                 }
-              }
-              if (allResolved) {
-                logicalArgs = [...logicalArgs, ...recoveredArgs];
-                sourceArgIndices = [...sourceArgIndices, ...recoveredGpIndices];
-                if (recoveredFpTickets.length) extraArgTickets.push(...recoveredFpTickets);
-                variadicPrefixOnly = false;
+                if (allResolved) {
+                  logicalArgs = [...logicalArgs, ...recoveredArgs];
+                  sourceArgIndices = [...sourceArgIndices, ...recoveredGpIndices];
+                  if (recoveredFpTickets.length) extraArgTickets.push(...recoveredFpTickets);
+                  if (variadicFpLedger) mergeRenderedGlobalLedger(extraCallLedger, variadicFpLedger);
+                  variadicPrefixOnly = false;
+                }
               }
             }
           }
         }
       }
     }
-  }
 
-  if (!objc && !arityKnown) ctx.unknownCallArities++;
-  const objcCMode = ctx.opts?.objcSyntax === 'c';
-  const objcCallee = /objc_msgSendSuper2/.test(name || '') ? 'objc_msgSendSuper2' : 'objc_msgSend';
-  const info = {
-    name, target, runtime: origin, args: logicalArgs, arityKnown, variadicPrefixOnly, sourceArgIndices, resolvedArgs,
-    receiver: argText[0] || 'receiver', receiverType, selector,
-    callee: objcCallee,
-    ...(objcCMode ? { style: 'c' } : {}),
-    stubAddress: target, callingConvention: ctx.opts.swiftCallingConventionFor?.(target, name) || null,
-    kind: ctx.opts.swiftDispatchFor?.(inst)?.kind || (inst.extra?.indirect ? 'indirect' : 'direct'),
-    virtualSlot: slotEv,
-    ...(ctx.opts.swiftDispatchFor?.(inst) || {}),
-  };
-  const resolved = resolveAppleCall(ctx.runtime, info);
-  const rec = { ...info, resolved };
+    if (!objc && !arityKnown) ctx.unknownCallArities++;
+    const objcCMode = ctx.opts?.objcSyntax === 'c';
+    const objcCallee = /objc_msgSendSuper2/.test(name || '') ? 'objc_msgSendSuper2' : 'objc_msgSend';
+    const info = {
+      name, target, runtime: origin, args: logicalArgs, arityKnown, variadicPrefixOnly, sourceArgIndices, resolvedArgs,
+      receiver: argText[0] || 'receiver', receiverType, selector,
+      callee: objcCallee,
+      ...(objcCMode ? { style: 'c' } : {}),
+      stubAddress: target, callingConvention: ctx.opts.swiftCallingConventionFor?.(target, name) || null,
+      kind: ctx.opts.swiftDispatchFor?.(inst)?.kind || (inst.extra?.indirect ? 'indirect' : 'direct'),
+      virtualSlot: slotEv,
+      ...(ctx.opts.swiftDispatchFor?.(inst) || {}),
+    };
+    const resolved = resolveAppleCall(ctx.runtime, info);
+    rec = { ...info, resolved };
+  } finally {
+    if (savedLedger) ctx.renderedGlobalLedger = savedLedger;
+  }
+  if (savedLedger) {
+    const emittedCallLedger = createRenderedGlobalLedger();
+    if (Array.isArray(resolvedArgs)) {
+      for (const a of resolvedArgs) {
+        const gpM = /^[xw]([0-7])$/i.exec(String(a?.reg || ''));
+        if (gpM) mergeRenderedGlobalLedger(emittedCallLedger, argLedgers[Number(gpM[1])]);
+      }
+    } else {
+      const mergedIdx = new Set(sourceArgIndices);
+      if (objc && values[0]) mergedIdx.add(0);
+      for (const idx of mergedIdx) mergeRenderedGlobalLedger(emittedCallLedger, argLedgers[idx]);
+    }
+    mergeRenderedGlobalLedger(emittedCallLedger, extraCallLedger);
+    ctx.callGlobalCache?.set?.(inst.id, emittedCallLedger);
+    mergeRenderedGlobalLedger(savedLedger, emittedCallLedger);
+  }
   ctx.callCache.set(inst.id, rec);
   const trace = initialValueTraces.get(ctx);
   if (trace) {
@@ -3026,6 +3090,8 @@ function renderValueText(value, ctx, flags) {
       if (cached) trace.active.children.push(cached);
       else trace.reasons.add('initial-expression-memo-unavailable');
     }
+    const cachedGlobals = ctx.exprGlobalCache?.get?.(key);
+    if (cachedGlobals && ctx.renderedGlobalLedger) mergeRenderedGlobalLedger(ctx.renderedGlobalLedger, cachedGlobals);
     return initialValueForm(ctx, 'memo-reuse', ctx.exprCache.get(key));
   }
   const topLevel = ctx.exprActive.size === 0;
@@ -3036,6 +3102,9 @@ function renderValueText(value, ctx, flags) {
   const prevFallbackHit = ctx.exprFallbackHit === true;
   ctx.exprFallbackHit = false;
   ctx.exprActive.add(value.id);
+  const prevValueLedger = ctx.renderedGlobalLedger || null;
+  const localValueLedger = prevValueLedger ? createRenderedGlobalLedger() : null;
+  if (prevValueLedger) ctx.renderedGlobalLedger = localValueLedger;
   let out = null;
   let fallbackHit = false;
   try {
@@ -3102,7 +3171,30 @@ function renderValueText(value, ctx, flags) {
           && !flags.noMemoryFold && d.memoryForwarding.value != null) {
         out = initialValueForm(ctx, 'canonical-load-constant', formatConst(d.memoryForwarding.value, value.bits, value.signed ?? null));
       }
-      if (!out) out = initialValueForm(ctx, 'memory-load', renderMemoryLocation(d.loc, d, ctx));
+      if (!out) {
+        let locText = renderMemoryLocation(d.loc, d, ctx);
+        // REG-NAMED-GLOBAL-STORAGE / A-NEW-2: when a named global is widened
+        // for mixed-width accesses (e.g. `extern uint64 g_counter`), a narrower
+        // load (`ldr w10`) must truncate to its access width rather than reading
+        // all 64 bits. Truncating in value space preserves strict aliasing.
+        if (d.loc?.kind === MK.GLOBAL && ctx.mixedWidthNamedGlobals?.has?.(locText)) {
+          const declaredSz = ctx.mixedWidthNamedGlobals.get(locText) || 8;
+          const loadSz = Number(d.loc?.size ?? d.size ?? 0);
+          if (loadSz > 0 && loadSz < declaredSz) {
+            const signed = d.signed === true;
+            const narrowTy = signed
+              ? ({ 1: 'int8', 2: 'int16', 4: 'int32', 8: 'int64' })[loadSz]
+              : ({ 1: 'uint8', 2: 'uint16', 4: 'uint32', 8: 'uint64' })[loadSz];
+            if (narrowTy) {
+              const dstBits = Number(value.bits || 0);
+              locText = dstBits > loadSz * 8
+                ? `(${signed ? 'int64' : 'uint64'})(${narrowTy})${locText}`
+                : `(${narrowTy})${locText}`;
+            }
+          }
+        }
+        out = initialValueForm(ctx, 'memory-load', locText);
+      }
     } else if (d.op === OP.SEL) {
       out = selectAsMinMax(d, ctx);
       if (!out) {
@@ -3137,10 +3229,13 @@ function renderValueText(value, ctx, flags) {
       const literal = flags.suppressRodataString ? null : (stringLiteralForValue(value, ctx) || stringLiteralAt(addr, ctx));
       let addressText = 'address_unknown';
       if (!literal && addr != null) {
+        const addrKey = BigInt(addr);
+        const forceUnnamedAddr = ctx.forceUnnamedGlobals?.has?.(addrKey) === true;
         // Callback count and argument form are pinned by
         // tests/phase8/provenance/initial-expression-render-matrix.test.mjs.
-        const rawSym = ctx.opts.symbolFor?.(addr);
-        const safe = rawSym ? safeIdent(ctx.opts.symbolFor(addr), '') : '';
+        const rawSym = forceUnnamedAddr ? null : ctx.opts.symbolFor?.(addr);
+        const rawSafe = rawSym ? safeIdent(ctx.opts.symbolFor(addr), '') : '';
+        const safe = isDisallowedGlobalSymbol(rawSafe, ctx) ? '' : rawSafe;
         addressText = safe || `&global_${hex(addr)}`;
         // REG-NAMED-GLOBAL-ADDRESS: the bare name denotes the address (see rendered-globals.js).
         if (safe) recordRenderedGlobalAddress(ctx.renderedGlobalLedger, safe, addr);
@@ -3173,6 +3268,10 @@ function renderValueText(value, ctx, flags) {
   }
   if (!out) out = initialValueForm(ctx, 'register-fallback', value.reg ? safeIdent(value.reg) : `v${value.id}`);
   } finally {
+    if (prevValueLedger) {
+      ctx.renderedGlobalLedger = prevValueLedger;
+      mergeRenderedGlobalLedger(prevValueLedger, localValueLedger);
+    }
     fallbackHit = ctx.exprFallbackHit === true;
     ctx.exprFallbackHit = topLevel ? false : Boolean(prevFallbackHit || fallbackHit);
     ctx.exprActive.delete(value.id);
@@ -3180,6 +3279,7 @@ function renderValueText(value, ctx, flags) {
   }
   if (!fallbackHit) {
     ctx.exprCache.set(key, out);
+    if (localValueLedger) ctx.exprGlobalCache?.set?.(key, localValueLedger);
     const trace = initialValueTraces.get(ctx);
     if (trace?.active) trace.memo.set(key, trace.active);
   }
@@ -4081,12 +4181,22 @@ export function readSemanticStoreCompoundAdmission(ir, store) {
 
 function statementForStore(inst, ctx) {
   let lhs = renderMemoryLocation(inst.loc, inst, ctx);
+  let storeNarrowTy = null;
   if (inst.loc?.kind === MK.GLOBAL && ctx.mixedWidthNamedGlobals?.has?.(lhs)) {
+    const declaredSz = ctx.mixedWidthNamedGlobals.get(lhs) || 8;
     const storeSz = Number(inst.loc?.size ?? inst.size ?? 0);
-    const storeTy = ({ 1: 'uint8', 2: 'uint16', 4: 'uint32' })[storeSz];
-    if (storeTy) lhs = `*(${storeTy} *)&${lhs}`;
+    // REG-NAMED-GLOBAL-STORAGE / U26 / U28: narrow stores to a wider declared
+    // global (`uint64`/`uint128`) must use `uint8` (char-alias exempt) or a
+    // `may_alias` typedef (`__hex_alias_u16`/`u32`/`u64`) so GCC/Clang -O2
+    // strict aliasing cannot elide subsequent reads of the widened global.
+    if (storeSz > 0 && storeSz < declaredSz) {
+      storeNarrowTy = ({ 1: 'uint8', 2: '__hex_alias_u16', 4: '__hex_alias_u32', 8: '__hex_alias_u64' })[storeSz] || null;
+      if (storeNarrowTy) lhs = `*(${storeNarrowTy} *)&${lhs}`;
+    }
   }
-  const rmw = ctx.rmwByStore.get(inst.id);
+  // REG-NAMED-GLOBAL-STORAGE / A-NEW-1: never emit `*(T *)&g++` (C precedence
+  // binds `++` tighter than `&` and `*`, causing a compile error).
+  const rmw = storeNarrowTy ? null : ctx.rmwByStore.get(inst.id);
   if (rmw) {
     const hasSelect = (rmw.chain || []).some((x) => x.op === OP.SEL);
     const upd = rmwOperand(rmw, ctx);
@@ -5364,11 +5474,13 @@ export function decompileSemantic(model, rawOpts = {}) {
     rmwByStore: new Map(rmw.map((r) => [r.store.id, r])),
     storedValueAliases: buildStoredValueAliases(ir),
     returnInsts: (ir.instructions || []).filter((i) => i.op === OP.RET),
-    exprCache: new Map(), exprActive: new Set(), exprNodes: 0,
-    callCache: new Map(), depSourceCache: new Map(), validationBatch: null,
+    exprCache: new Map(), exprGlobalCache: new Map(), exprActive: new Set(), exprNodes: 0,
+    callCache: new Map(), callGlobalCache: new Map(), depSourceCache: new Map(), validationBatch: null,
     renderedGlobalLedger: createRenderedGlobalLedger(),
+    reservedGlobalNames: new Set(),
+    forceUnnamedGlobals: opts._forceUnnamedGlobals instanceof Set ? opts._forceUnnamedGlobals : null,
     forceUnnamedValueGlobals: opts._forceUnnamedValueGlobals instanceof Set ? opts._forceUnnamedValueGlobals : null,
-    mixedWidthNamedGlobals: opts._mixedWidthNamedGlobals instanceof Set ? opts._mixedWidthNamedGlobals : null,
+    mixedWidthNamedGlobals: opts._mixedWidthNamedGlobals instanceof Map ? opts._mixedWidthNamedGlobals : null,
     callByRow: (() => {
       const map = new Map();
       for (const c of model.calls || []) {
@@ -5448,11 +5560,29 @@ export function decompileSemantic(model, rawOpts = {}) {
   ctx.phiLowering = buildPhiLowering(ctx);
   ctx.phiVarNames = ctx.phiLowering.varNames;
   ctx.exprCache.clear();
+  ctx.exprGlobalCache.clear();
+  ctx.callGlobalCache.clear();
+  ctx.renderedGlobalLedger = createRenderedGlobalLedger();
   const baseMaterialNames = new Map(ctx.materialNames);
   ctx.phiLowering.skippedPhiIds = computeForLoopHandledPhis(ctx);
 
   const name = safeIdent(opts.notes?.nameOf?.(opts.addr) || opts.name || model.name || `sub_${hex(opts.addr ?? firstAddr)}`, 'sub');
   const signature = semanticSignature(name, types, opts.notes, opts.addr ?? firstAddr, opts, ir);
+  // REG-NAMED-GLOBAL-STORAGE / A-NEW-3: reserve the function's own name,
+  // parameter names, and materialized/phi local names so a colliding binary
+  // global symbol is anonymized to `global_HEX` / `&global_HEX` instead of
+  // redefining the function or silently aliasing a parameter/local.
+  ctx.reservedGlobalNames.add(name);
+  const sigOpen = signature.indexOf('(');
+  const sigClose = signature.lastIndexOf(')');
+  if (sigOpen >= 0 && sigClose > sigOpen) {
+    for (const part of signature.slice(sigOpen + 1, sigClose).split(',')) {
+      const m = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*$/.exec(part.trim());
+      if (m && m[1] !== 'void') ctx.reservedGlobalNames.add(m[1]);
+    }
+  }
+  for (const mName of ctx.materialNames.values()) if (mName) ctx.reservedGlobalNames.add(mName);
+  for (const pName of ctx.phiVarNames.values()) if (pName) ctx.reservedGlobalNames.add(pName);
   const body = [];
   const state = { visited: new Set(), gotos: 0, activeLoop: null, loopHeader: null, loopExit: null,
     gotoTargets: new Set(), blockAnchors: new Map(),
@@ -5580,7 +5710,10 @@ export function decompileSemantic(model, rawOpts = {}) {
     body.length = 0; state.visited.clear(); state.gotos = 0;
     ctx.materialNames = new Map(baseMaterialNames);
     ctx.exprCache.clear();
+    ctx.exprGlobalCache.clear();
     ctx.callCache.clear();
+    ctx.callGlobalCache.clear();
+    ctx.renderedGlobalLedger = createRenderedGlobalLedger();
     ctx.evidence.length = 0;
     Object.assign(ctx, { unknown:0, unknownCallArities:0, unknownOrdinaryCallArity:false });
     ctx.hoistedInductionDecls?.clear?.();
@@ -5668,30 +5801,53 @@ export function decompileSemantic(model, rawOpts = {}) {
         && [...bindings.values()].every((binding) => values.includes(binding.value) && binding.value.def === binding.definition),
     }));
   }
-  if (!opts._forceUnnamedValueGlobals && !opts._mixedWidthNamedGlobals && (ctx.renderedGlobalLedger.values.size || ctx.renderedGlobalLedger.conflictAddresses?.size || ctx.renderedGlobalLedger.addresses.size)) {
-    const renderedText = ctx.renderedGlobalLedger.addresses.size ? (result.lines || []).map((l) => l?.text || '').join('\n') : '';
-    const forceUnnamedAddrs = new Set(ctx.renderedGlobalLedger.conflictAddresses || []);
-    const mixedNamed = new Set();
-    for (const [name, entry] of ctx.renderedGlobalLedger.values) {
+  if (
+    !opts._forceUnnamedGlobals
+    && !opts._forceUnnamedValueGlobals
+    && !opts._mixedWidthNamedGlobals
+    && (ctx.renderedGlobalLedger.values.size || ctx.renderedGlobalLedger.conflictAddresses?.size || ctx.renderedGlobalLedger.addresses.size)
+  ) {
+    // Two distinct anonymization sets (PR #10074 U01/U04/U10/U24/U25/U29):
+    // - `forceUnnamedBoth`: distinct addresses colliding on one symbol name ->
+    //   both value (`global_HEX`) and address (`&global_HEX`) must be unnamed.
+    // - `forceUnnamedValues`: ONE address emitted as both address and value ->
+    //   keep the symbol name for the address (`extern uint8 sym[];`) and switch
+    //   the value access to `global_HEX` (aliased to `sym + 0x0` in closure).
+    const forceUnnamedBoth = new Set(ctx.renderedGlobalLedger.conflictAddresses || []);
+    const forceUnnamedValues = new Set();
+    const mixedNamed = new Map();
+    for (const [gName, entry] of ctx.renderedGlobalLedger.values) {
       if (entry?.conflict && entry.addresses) {
-        for (const a of entry.addresses) forceUnnamedAddrs.add(a);
-      } else if (C_STANDARD_MACRO_NAMES.has(name) && entry?.address != null) {
-        forceUnnamedAddrs.add(entry.address);
-      } else if (!/^global_[0-9A-F]+$/.test(name) && entry?.sizes?.size > 1) {
-        mixedNamed.add(name);
+        for (const a of entry.addresses) forceUnnamedBoth.add(a);
+      } else if (!/^global_[0-9A-F]+$/.test(gName) && entry?.sizes?.size > 1) {
+        const maxSz = Math.max(...entry.sizes);
+        mixedNamed.set(gName, mixedWidthStorageBytes(maxSz));
       }
     }
-    for (const [name, addr] of ctx.renderedGlobalLedger.addresses) {
-      if (addr != null && C_STANDARD_MACRO_NAMES.has(name)) {
-        forceUnnamedAddrs.add(addr);
-      } else if (addr != null && ctx.renderedGlobalLedger.values.has(name) && isRenderedGlobalUsedAsAddress(renderedText, name)) {
-        forceUnnamedAddrs.add(addr);
+    for (const [gName, addr] of ctx.renderedGlobalLedger.addresses) {
+      const valEntry = ctx.renderedGlobalLedger.values.get(gName);
+      if (addr == null) {
+        if (valEntry) {
+          for (const a of valEntry.addresses || []) forceUnnamedBoth.add(a);
+        }
+        continue;
+      }
+      if (!valEntry) continue;
+      if (valEntry.conflict || valEntry.address !== addr) {
+        forceUnnamedBoth.add(addr);
+        for (const a of valEntry.addresses || []) forceUnnamedBoth.add(a);
+        mixedNamed.delete(gName);
+      } else {
+        // Exact emitted address+value overlap at one address (no regex guess).
+        forceUnnamedValues.add(addr);
+        mixedNamed.delete(gName);
       }
     }
-    if (forceUnnamedAddrs.size || mixedNamed.size) {
+    if (forceUnnamedBoth.size || forceUnnamedValues.size || mixedNamed.size) {
       return decompileSemantic(model, {
         ...rawOpts,
-        ...(forceUnnamedAddrs.size ? { _forceUnnamedValueGlobals: forceUnnamedAddrs } : {}),
+        ...(forceUnnamedBoth.size ? { _forceUnnamedGlobals: forceUnnamedBoth } : {}),
+        ...(forceUnnamedValues.size ? { _forceUnnamedValueGlobals: forceUnnamedValues } : {}),
         ...(mixedNamed.size ? { _mixedWidthNamedGlobals: mixedNamed } : {}),
       });
     }

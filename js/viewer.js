@@ -13,6 +13,7 @@ import { EMPTY_INDEX } from './symbols.js';
 import { lang } from './i18n.js';
 import { uiRoot } from './ui-root.js';
 import { instructionCategory, instructionNote, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
+import { isImmediateBranchMnemonic } from './arm64.js';
 import { VariableInstructionIndex } from './viewer/variable-instruction-index.js';
 
 const WINDOW_PX = 6_000_000;
@@ -106,6 +107,11 @@ export class CodeViewer {
     this._onDocKeyDown = null;
     this.blockOverlay = null;
     this.blockRegionId = null;
+    this._cfgBranchTargets = null;
+    this._regionBranchTargets = null;
+    this._regionBranchTargetsRegion = null;
+    this._regionBranchTargetsGen = null;
+    this._program = null;
     this._relocMap = null;
     this._isRelocatableObject = false;
     this._ctx = null;
@@ -288,6 +294,13 @@ export class CodeViewer {
     if (this.blockRegionId && (!region || this.blockRegionId !== region.id)) {
       this.blockOverlay = null;
       this.blockRegionId = null;
+      this._cfgBranchTargets = null;
+    }
+    const backendGen = this.backend?.gen ?? null;
+    if (!region || this._regionBranchTargetsRegion !== region || this._regionBranchTargetsGen !== backendGen) {
+      this._regionBranchTargets = region ? new Set() : null;
+      this._regionBranchTargetsRegion = region || null;
+      this._regionBranchTargetsGen = backendGen;
     }
     this.lastTopRow = -1;
     this.vp.scrollTop = 0;
@@ -427,13 +440,62 @@ export class CodeViewer {
     if (changed) this.measure(); else this.invalidate();
   }
 
-  setBlockOverlay(regionId, map) {
+  setBlockOverlay(regionId, map, model = null) {
     this.blockOverlay = map && map.size ? map : null;
     this.blockRegionId = this.blockOverlay ? regionId : null;
-    for (const el of this.pool) { el._sblk = null; el._sblkName = null; }
+    this._cfgBranchTargets = this.blockOverlay ? this._extractModelBranchTargets(model) : null;
+    for (const el of this.pool) { el._sblk = null; el._sblkName = null; el._note = null; }
     this.invalidate();
   }
-  clearBlockOverlay() { this.setBlockOverlay(null, null); }
+  clearBlockOverlay() { this.setBlockOverlay(null, null, null); }
+  clearBranchTargets() {
+    this._regionBranchTargets = this.region ? new Set() : null;
+    this._regionBranchTargetsRegion = this.region || null;
+    this._regionBranchTargetsGen = this.backend?.gen ?? null;
+    this._cfgBranchTargets = null;
+    for (const el of this.pool) el._note = null;
+  }
+  setProgram(program) {
+    this._program = program || null;
+    if (!program) {
+      this._regionBranchTargets = this.region ? new Set() : null;
+      this._regionBranchTargetsRegion = this.region || null;
+      this._regionBranchTargetsGen = this.backend?.gen ?? null;
+      this._cfgBranchTargets = null;
+    }
+    for (const el of this.pool) el._note = null;
+    if (this.region && this.showNotes) this.invalidate();
+  }
+  _extractModelBranchTargets(model) {
+    if (!model) return null;
+    const targets = new Set();
+    const scanInsns = (insns) => {
+      if (!Array.isArray(insns)) return;
+      for (const insn of insns) {
+        // REG-ARM64-ADRP-MEM-NAME (PR #10074 A->B-2): include direct bl
+        // callTarget as well as branchTarget so unnamed internal helpers in
+        // stripped binaries suppress fall-through ADRP+LDR pairing before a
+        // full program scan completes.
+        const bt = insn?.branchTarget;
+        if (bt != null) {
+          const b = tryAddrBig(bt);
+          if (b != null) targets.add(b.toString());
+        }
+        const ct = insn?.callTarget;
+        if (ct != null) {
+          const c = tryAddrBig(ct);
+          if (c != null) targets.add(c.toString());
+        }
+      }
+    };
+    if (Array.isArray(model.blocks)) {
+      for (const blk of model.blocks) scanInsns(blk?.instructions);
+    }
+    if (Array.isArray(model.semantic)) {
+      for (const blk of model.semantic) scanInsns(blk?.instructions);
+    }
+    return targets.size ? targets : null;
+  }
   blockAt(row) {
     if (this.isVariableAsm()) return null;
     if (!this.blockOverlay || !this.region || this.blockRegionId !== this.region.id) return null;
@@ -457,7 +519,8 @@ export class CodeViewer {
    */
   setPatchProvider(fn) {
     this.patchFor = typeof fn === 'function' ? fn : null;
-    for (const el of this.pool) { el._note = null; el._hex = null; el._mn = null; el._ops = null; }
+    this.clearBranchTargets();
+    for (const el of this.pool) { el._hex = null; el._mn = null; el._ops = null; }
     this.invalidate();
   }
 
@@ -532,31 +595,50 @@ export class CodeViewer {
 
   _asmBranchTargets(asmEntry) {
     if (!asmEntry || !Array.isArray(asmEntry.mn) || !Array.isArray(asmEntry.ops)) return null;
-    if (asmEntry._branchTargets) return asmEntry._branchTargets;
-    const targets = new Set();
-    const branchMnRe = /^(?:b(?:\.[a-z]{2})?|bl|cbn?z|tbn?z)$/i;
-    for (let i = 0; i < asmEntry.mn.length; i++) {
-      if (!branchMnRe.test(String(asmEntry.mn[i] || ''))) continue;
-      const opsStr = String(asmEntry.ops[i] || '');
-      const lastOp = opsStr.split(',').pop()?.trim() || '';
-      const m = /^#?0x([0-9a-fA-F]+)$/.exec(lastOp);
-      if (m) targets.add(BigInt('0x' + m[1]).toString());
+    if (!asmEntry._branchTargets) {
+      const targets = new Set();
+      for (let i = 0; i < asmEntry.mn.length; i++) {
+        if (!isImmediateBranchMnemonic(asmEntry.mn[i])) continue;
+        const opsStr = String(asmEntry.ops[i] || '');
+        const lastOp = opsStr.split(',').pop()?.trim() || '';
+        const m = /^#?0x([0-9a-fA-F]+)$/.exec(lastOp);
+        if (m) targets.add(BigInt('0x' + m[1]).toString());
+      }
+      asmEntry._branchTargets = targets;
     }
-    asmEntry._branchTargets = targets;
-    return targets;
+    // PR #10074 (U22 / B-R2-2): accumulate decoded chunk branch targets once per
+    // chunk per region-target Set so cross-chunk incoming branches survive LRU
+    // eviction without O(N_branches) re-hashing on every cache-hit row render.
+    if (this._regionBranchTargets && asmEntry._regionTargetsMergedFor !== this._regionBranchTargets) {
+      asmEntry._regionTargetsMergedFor = this._regionBranchTargets;
+      if (this._regionBranchTargets.size < 200000) {
+        for (const t of asmEntry._branchTargets) {
+          if (this._regionBranchTargets.size >= 200000) break;
+          this._regionBranchTargets.add(t);
+        }
+      }
+    }
+    return asmEntry._branchTargets;
   }
   _isBranchTarget(addr, asmEntry = null) {
     if (addr == null) return false;
     const b = typeof addr === 'bigint' ? addr : (Number.isSafeInteger(addr) && addr >= 0 ? BigInt(addr) : null);
     if (b == null) return false;
     if (this.symbols?.nameAt?.(b)) return true;
+    if (this.symbols?.isFunction?.(b)) return true;
     const key = b.toString();
     if (this._asmBranchTargets(asmEntry)?.has(key)) return true;
+    if (this._cfgBranchTargets?.has(key)) return true;
+    if (this._regionBranchTargets?.has(key)) return true;
+    if (this._program?.callersOf?.(b, 1)?.length > 0) return true;
+    if (this._program?.refSitesTo?.(b, 1n, 1)?.length > 0) return true;
     if (this.region && this.backend?.peek && typeof this.rowOfAddress === 'function') {
       const row = this.rowOfAddress(b);
       if (row != null) {
         const centerChunk = typeof row === 'bigint' ? Number(row / BigInt(CHUNK_ROWS)) : Math.floor(row / CHUNK_ROWS);
-        const maxChunk = this.totalRows ? Math.floor((Number(this.totalRows) - 1) / CHUNK_ROWS) : centerChunk;
+        const maxChunk = typeof this.totalRowsBig === 'bigint' && this.totalRowsBig > 0n
+          ? Number((this.totalRowsBig - 1n) / BigInt(CHUNK_ROWS))
+          : (this.totalRows ? Math.floor((Number(this.totalRows) - 1) / CHUNK_ROWS) : centerChunk);
         for (let c = Math.max(0, centerChunk - 4); c <= Math.min(maxChunk, centerChunk + 4); c++) {
           const entry = this.backend.peek(this.region.id, c, true);
           if (entry && entry !== asmEntry && this._asmBranchTargets(entry)?.has(key)) return true;
@@ -1429,9 +1511,31 @@ export class CodeViewer {
 
   chunkArrived(regionId,chunk) {
     if(!this.region||regionId!==this.region.id||this.isVariableAsm())return;
+    const asm = this.backend?.peek?.(regionId, chunk, true);
+    let crossChunkAffectsVisible = false;
+    if (asm && this.wantAsm()) {
+      const prevSize = this._regionBranchTargets ? this._regionBranchTargets.size : 0;
+      const targets = this._asmBranchTargets(asm);
+      if (targets && targets.size && this._regionBranchTargets && this._regionBranchTargets.size > prevSize && this.showNotes) {
+        const top = this.topRow();
+        const loAddr = this.rowAddress(top);
+        const hiAddr = this.rowAddress(this._rowPlus(top, this.visibleRows()));
+        if (loAddr != null && hiAddr != null) {
+          for (const key of targets) {
+            const addr = BigInt(key);
+            if (addr >= loAddr && addr <= hiAddr) { crossChunkAffectsVisible = true; break; }
+          }
+        }
+      }
+    }
     const top=this.topRow();
     const first=this._chunkOf(top)-1,last=this._chunkOf(this._rowPlus(top,this.visibleRows()))+1;
-    if(chunk>=first&&chunk<=last)this.invalidate();
+    if(crossChunkAffectsVisible) {
+      for (const el of this.pool) el._note = null;
+      this.invalidate();
+    } else if(chunk>=first&&chunk<=last) {
+      this.invalidate();
+    }
   }
 
   dispose() {

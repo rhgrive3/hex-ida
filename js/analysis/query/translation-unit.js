@@ -29,6 +29,7 @@ import {
   isBitfieldHelperPreludeDeclaration,
   parseBitfieldHelperDefinition,
 } from '../../decompiler/c-output-closure.js';
+import { mixedWidthStorageBytes } from '../../decompiler/rendered-globals.js';
 
 const FIXED_WIDTH_ALIASES = Object.freeze(new Map([
   ['int8', 'int8_t'], ['uint8', 'uint8_t'],
@@ -166,6 +167,12 @@ function headersForText(text, headers) {
   if (/\b(?:NAN|INFINITY)\b/.test(source)) headers.add('<math.h>');
 }
 
+const MAY_ALIAS_TYPEDEFS = Object.freeze(new Map([
+  ['__hex_alias_u16', 'typedef uint16_t __attribute__((aligned(1), may_alias)) __hex_alias_u16;'],
+  ['__hex_alias_u32', 'typedef uint32_t __attribute__((aligned(1), may_alias)) __hex_alias_u32;'],
+  ['__hex_alias_u64', 'typedef uint64_t __attribute__((aligned(1), may_alias)) __hex_alias_u64;'],
+]));
+
 function aliasContractsForText(text, headers, declarations, { ownTypedefsEmitted = true } = {}) {
   const source = declarationBearingText(text);
   for (const [alias, standard] of FIXED_WIDTH_ALIASES) {
@@ -173,6 +180,11 @@ function aliasContractsForText(text, headers, declarations, { ownTypedefsEmitted
     if (ownTypedefsEmitted && new RegExp(`typedef\\s+[^;]*\\b${alias}\\s*;`).test(source)) continue;
     headers.add('<stdint.h>');
     declarations.add(`typedef ${standard} ${alias};`);
+  }
+  for (const [alias, typedefLine] of MAY_ALIAS_TYPEDEFS) {
+    if (!new RegExp(`\\b${alias}\\b`).test(source)) continue;
+    headers.add('<stdint.h>');
+    declarations.add(typedefLine);
   }
   if (ID_TYPE_USAGE.test(source)) {
     if (!(ownTypedefsEmitted && /typedef\s+void\s*\*\s*id\s*;/.test(source))) {
@@ -578,6 +590,61 @@ function extractUnresolvedArrayGlobalsFromPrelude(text) {
     }
   }
   return names;
+}
+
+const TU_WINDOW_ALIAS_RE = /^#define\s+(global_([0-9A-F]+))\s+\(\*\(\s*(uint8|uint16|uint32|uint64|__hex_alias_u(?:16|32|64))\s*\*\s*\)\s*\(\s*\(\s*uint8_t\s*\*\s*\)\s*(&?[A-Za-z_][A-Za-z0-9_]*)\s*\+\s*0x([0-9A-F]+)\s*\)\s*\)\s*\/\* hex: global window alias of ([A-Za-z_][A-Za-z0-9_]*) \*\/$/;
+
+/*
+ * REG-GLOBAL-WINDOW-ALIAS / U06: extract global window alias macros emitted by
+ * `closeFunctionOutput` before `stripStandaloneGlobalPreludeLines` removes them,
+ * so `buildCTranslationUnit` preserves the base-symbol + offset + width alias
+ * instead of fabricating separate storage for the constant-offset reference.
+ */
+function extractWindowAliasesFromPrelude(text) {
+  const aliases = [];
+  let inStandaloneGlobals = false;
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (isStandaloneGlobalPreludeComment(trimmed)) {
+      inStandaloneGlobals = true;
+      continue;
+    }
+    if (inStandaloneGlobals) {
+      if (isStandaloneGlobalPreludeDeclaration(trimmed)) {
+        const m = TU_WINDOW_ALIAS_RE.exec(trimmed);
+        if (m) {
+          aliases.push({
+            aliasName: m[1],
+            address: BigInt(`0x${m[2]}`),
+            ptrType: m[3],
+            offsetHex: m[5],
+            label: m[6],
+          });
+        }
+        continue;
+      }
+      inStandaloneGlobals = false;
+    }
+    if (looksLikeSignature(trimmed) || (trimmed.includes('{') && !isSynthesizedStructPreludeDeclaration(trimmed) && !isBitfieldHelperPreludeDeclaration(trimmed))) {
+      break;
+    }
+  }
+  return aliases;
+}
+
+function normalizedArrayType(raw) {
+  if (typeof raw !== 'string') return null;
+  const m = /^(.+?)\s*\[\s*(\d*)\s*\]\s*$/.exec(raw.trim());
+  if (!m) return null;
+  const elem = normalizedType(m[1]);
+  if (!elem) return null;
+  return { elem, bound: m[2] || '' };
+}
+
+function renderedStorageTypeForSize(size, mixedSize = false, maxSize = null) {
+  const effectiveSize = mixedSize ? mixedWidthStorageBytes(maxSize) : size;
+  return ({ 1: 'uint8_t', 2: 'uint16_t', 4: 'uint32_t', 8: 'uint64_t', 16: 'unsigned __int128' })[effectiveSize] ?? null;
 }
 
 /* Extract synthesized member-base struct typedefs emitted before the signature
@@ -1378,6 +1445,7 @@ function identifierIsCovered(name, context) {
   if (context.selectedNames.has(name)) return true;
   if (context.prototypeNames.has(name)) return true;
   if (context.declaredGlobals.has(name)) return true;
+  if (context.functionWindowAliasNames?.has(name)) return true;
   if (context.declaredLocals.has(name)) return true;
   if (context.knownAliases.has(name)) return true;
   if (context.fallbackNames.has(name)) return true;
@@ -1385,7 +1453,7 @@ function identifierIsCovered(name, context) {
   return false;
 }
 
-function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, selectedNames, synthesizedStructs = new Map(), headers = new Set(), hoistedHelperNames = new Set() }) {
+function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, selectedNames, synthesizedStructs = new Map(), headers = new Set(), hoistedHelperNames = new Set(), windowAliasNames = new Set(), typeDeclarations = new Set() }) {
   const keywordsLike = new Set([...KEYWORDS, ...FIXED_TYPELIKE_OPERATORS, '__asm', 'asm', '__HEX_ANY_ARGS', 'NULL', 'true', 'false', 'NAN', 'INFINITY']);
   const prototypeNames = new Set();
   const variadicPrototypes = new Set();
@@ -1398,6 +1466,9 @@ function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, sel
   for (const row of globals) {
     if (row?.declaration && C_IDENTIFIER.test(String(row.name ?? ''))) declaredGlobals.add(String(row.name));
   }
+  for (const aliasName of windowAliasNames) {
+    if (C_IDENTIFIER.test(String(aliasName ?? ''))) declaredGlobals.add(String(aliasName));
+  }
   const fallbackNames = new Set();
   const fallbackArrayGlobals = new Set();
   for (const declaration of fallbackDeclarations) {
@@ -1407,6 +1478,9 @@ function bodyEligibilityContext({ prototypes, globals, fallbackDeclarations, sel
     if (/\[\]\s*;/.test(String(declaration))) fallbackArrayGlobals.add(match[1]);
   }
   const knownAliases = new Set([...FIXED_WIDTH_ALIASES.keys(), ...FIXED_WIDTH_ALIASES.values(), ...EXTENDED_128_TYPE_ALIASES.keys(), 'id', '__int128', '__fp16', ...synthesizedStructs.keys()]);
+  for (const [alias, typedefLine] of MAY_ALIAS_TYPEDEFS) {
+    if (typeDeclarations.has(typedefLine)) knownAliases.add(alias);
+  }
   if (headers.has('<stdint.h>')) { knownAliases.add('uintptr_t'); knownAliases.add('intptr_t'); }
   if (headers.has('<stddef.h>') || headers.has('<stdlib.h>') || headers.has('<string.h>') || headers.has('<stdio.h>')) { knownAliases.add('size_t'); }
   if (headers.has('<stddef.h>')) { knownAliases.add('ptrdiff_t'); }
@@ -1568,7 +1642,7 @@ function faithfulBodyEligibility(fn, context) {
   // exactly the missing evidence.  Keep such bodies on the placeholder.
   for (const match of codeText.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\b/g)) {
     const name = match[1];
-    if (!context.fallbackArrayGlobals.has(name)) continue;
+    if (!context.fallbackArrayGlobals.has(name) || context.functionWindowAliasNames?.has(name)) continue;
     const after = codeText.slice(match.index + name.length);
     if (/^\s*\[/.test(after)) continue;
     const before = codeText.slice(0, match.index);
@@ -1727,25 +1801,33 @@ function isClosureBinaryProvenance(provenance) {
   return provenance === 'closure-binary-data' || provenance === 'closure-binary-section';
 }
 
-function globalRecords(fn, symbolFor, preStrippedPseudocode = null, preDeclBearingCode = null) {
+function globalRecords(fn, symbolFor, preStrippedPseudocode = null, preDeclBearingCode = null, preWindowAliases = null) {
   const records = new Map();
   const evidenceIndex = buildGlobalEvidenceIndex(fn?.globalEvidence);
-  const remember = (address, name, type, provenance, size = null, rendered = false) => {
+  const rawPseudocode = fn?.pseudocode ?? '';
+  const windowAliases = preWindowAliases ?? extractWindowAliasesFromPrelude(rawPseudocode);
+  const windowAliasNames = new Set(windowAliases.map((a) => a.aliasName));
+  const windowAliasAddrs = new Set(windowAliases.map((a) => addressKey(a.address)));
+  const remember = (address, name, type, provenance, size = null, rendered = false, extra = null) => {
     const key = addressKey(address);
     if (key == null) return;
     const fallback = `global_${BigInt(key).toString(16).toUpperCase()}`;
     const chosen = C_IDENTIFIER.test(String(name ?? '')) ? String(name) : fallback;
     const row = records.get(key) ?? {
       address:BigInt(key), names:new Set(), renderedNames:new Set(),
-      irTypes:new Set(), closureBinaryTypes:new Set(),
+      irTypes:new Set(), irArrayTypes:new Set(), closureBinaryTypes:new Set(),
+      renderedStorageTypes:new Set(), isRenderedAddress:false,
       provenance:new Set(), sizes:new Set(), hasArraySubscriptUse:false,
     };
     row.names.add(chosen);
     if (rendered) row.renderedNames.add(chosen);
     if (type) {
       if (isClosureBinaryProvenance(provenance)) row.closureBinaryTypes.add(type);
+      else if (provenance === 'rendered-global-storage') row.renderedStorageTypes.add(type);
       else row.irTypes.add(type);
     }
+    if (extra?.arrayType) row.irArrayTypes.add(extra.arrayType);
+    if (extra?.isRenderedAddress) row.isRenderedAddress = true;
     if (provenance) row.provenance.add(provenance);
     if (Number.isSafeInteger(Number(size)) && Number(size) > 0) row.sizes.add(Number(size));
     records.set(key, row);
@@ -1755,14 +1837,19 @@ function globalRecords(fn, symbolFor, preStrippedPseudocode = null, preDeclBeari
     const loc = inst?.loc ?? inst?.location ?? inst?.memory?.location ?? null;
     if (String(loc?.kind ?? '').toLowerCase() !== 'global' || loc?.address == null) continue;
     const address = loc.address;
+    // U06: skip global addresses that are window aliases of another base object
+    // (their storage belongs to the base anchor, not a separate TU global).
+    if (windowAliasAddrs.has(addressKey(address))) continue;
     const symbol = symbolFor(address) ?? loc.name ?? null;
     const explicit = explicitGlobalEvidence(fn, address, symbol, evidenceIndex);
     const recovered = locationType(fn, loc.key);
-    const explicitType = normalizedType(explicit?.type ?? explicit?.cType ?? '');
-    const explicitProv = explicit?.provenance ?? (explicitType ? 'explicit-global-evidence' : 'global-memory-location');
+    const rawExplicitType = explicit?.type ?? explicit?.cType ?? '';
+    const explicitType = normalizedType(rawExplicitType);
+    const explicitArray = !explicitType ? normalizedArrayType(rawExplicitType) : null;
+    const explicitProv = explicit?.provenance ?? ((explicitType || explicitArray) ? 'explicit-global-evidence' : 'global-memory-location');
     const size = explicit?.size ?? loc?.size ?? inst?.size ?? null;
-    if (explicitType) {
-      remember(address, symbol, explicitType, explicitProv, size);
+    if (explicitType || explicitArray) {
+      remember(address, symbol, explicitType, explicitProv, size, false, explicitArray ? { arrayType: `${explicitArray.elem}[${explicitArray.bound}]` } : null);
       if (recovered && isClosureBinaryProvenance(explicitProv)) {
         remember(address, symbol, recovered, 'recovered-location-type', loc?.size ?? inst?.size ?? null);
       }
@@ -1773,30 +1860,56 @@ function globalRecords(fn, symbolFor, preStrippedPseudocode = null, preDeclBeari
     }
   }
 
-  const rawPseudocode = fn?.pseudocode ?? '';
   const strippedPseudocode = preStrippedPseudocode ?? stripStandaloneGlobalPreludeLines(rawPseudocode);
-  const presentIdentifiers = new Set(strippedPseudocode.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []);
+  const strippedCode = preDeclBearingCode ?? declarationBearingText(strippedPseudocode);
+  // A-NEW-9: scan declaration-bearing code (comments/strings stripped) so
+  // identifiers inside comments or string literals do not register globals.
+  const presentIdentifiers = new Set(strippedCode.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []);
   const renderedAddressNames = new Set();
-  const renderedAddressAddrs = new Set();
   for (const entry of fn?.ctx?.renderedGlobalAddresses || []) {
     if (typeof entry?.name !== 'string' || !C_IDENTIFIER.test(entry.name) || entry.address == null) continue;
     if (!presentIdentifiers.has(entry.name)) continue;
     const explicit = explicitGlobalEvidence(fn, entry.address, entry.name, evidenceIndex);
-    remember(entry.address, entry.name, normalizedType(explicit?.type ?? explicit?.cType ?? ''), explicit?.provenance ?? 'rendered-global-address', explicit?.size ?? null, true);
+    const rawExplicit = explicit?.type ?? explicit?.cType ?? '';
+    const explicitType = normalizedType(rawExplicit);
+    const explicitArray = !explicitType ? normalizedArrayType(rawExplicit) : null;
+    remember(
+      entry.address,
+      entry.name,
+      explicitType,
+      explicit?.provenance ?? 'rendered-global-address',
+      explicit?.size ?? null,
+      true,
+      { isRenderedAddress: true, ...(explicitArray ? { arrayType: `${explicitArray.elem}[${explicitArray.bound}]` } : {}) },
+    );
     renderedAddressNames.add(entry.name);
-    renderedAddressAddrs.add(BigInt(entry.address));
   }
-  for (const match of strippedPseudocode.matchAll(/\bglobal_([0-9A-Fa-f]+)\b/g)) {
+  for (const match of strippedCode.matchAll(/\bglobal_([0-9A-Fa-f]+)\b/g)) {
+    if (windowAliasNames.has(match[0])) continue;
     const address = BigInt(`0x${match[1]}`);
-    if (renderedAddressAddrs.has(address)) continue;
     const explicit = explicitGlobalEvidence(fn, address, match[0], evidenceIndex);
-    remember(address, match[0], normalizedType(explicit?.type ?? explicit?.cType ?? ''), explicit?.provenance ?? 'rendered-global-reference', explicit?.size ?? null, true);
+    const rawExplicit = explicit?.type ?? explicit?.cType ?? '';
+    const explicitType = normalizedType(rawExplicit);
+    const explicitArray = !explicitType ? normalizedArrayType(rawExplicit) : null;
+    remember(address, match[0], explicitType, explicit?.provenance ?? 'rendered-global-reference', explicit?.size ?? null, true, explicitArray ? { arrayType: `${explicitArray.elem}[${explicitArray.bound}]` } : null);
   }
   for (const entry of fn?.ctx?.renderedGlobals || []) {
     if (typeof entry?.name !== 'string' || !C_IDENTIFIER.test(entry.name) || /^global_[0-9A-F]+$/.test(entry.name) || entry.address == null) continue;
     if (!presentIdentifiers.has(entry.name)) continue;
     const explicit = explicitGlobalEvidence(fn, entry.address, entry.name, evidenceIndex);
-    remember(entry.address, entry.name, normalizedType(explicit?.type ?? explicit?.cType ?? ''), explicit?.provenance ?? 'rendered-global-storage', explicit?.size ?? entry.size ?? null, true);
+    const rawExplicit = explicit?.type ?? explicit?.cType ?? '';
+    const explicitType = normalizedType(rawExplicit);
+    const explicitArray = !explicitType ? normalizedArrayType(rawExplicit) : null;
+    const storageType = explicitType || renderedStorageTypeForSize(entry.size, entry.mixedSize === true, entry.maxSize ?? null);
+    remember(
+      entry.address,
+      entry.name,
+      storageType,
+      explicitType ? (explicit?.provenance ?? 'explicit-global-evidence') : 'rendered-global-storage',
+      explicit?.size ?? entry.size ?? null,
+      true,
+      explicitArray ? { arrayType: `${explicitArray.elem}[${explicitArray.bound}]` } : null,
+    );
   }
 
   for (const entry of extractBinaryBackedGlobalEvidenceFromPrelude(rawPseudocode)) {
@@ -1804,7 +1917,6 @@ function globalRecords(fn, symbolFor, preStrippedPseudocode = null, preDeclBeari
   }
 
   const preludeArrayGlobals = extractUnresolvedArrayGlobalsFromPrelude(rawPseudocode);
-  const strippedCode = preDeclBearingCode ?? declarationBearingText(strippedPseudocode);
   const subscriptedNames = new Set();
   for (const match of strippedCode.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\[/g)) {
     subscriptedNames.add(match[1]);
@@ -1937,6 +2049,7 @@ export function buildCTranslationUnit(functions, options = {}) {
   const unresolvedRows = [];
   const unresolvedGlobalNames = new Set();
   const strippedByIndex = new Array(functions.length);
+  const windowAliasesByIndex = new Array(functions.length);
 
   for (let index = 0; index < functions.length; index++) {
     const originalPseudocode = String(functions[index]?.pseudocode ?? functions[index]?.source ?? '');
@@ -2090,7 +2203,10 @@ export function buildCTranslationUnit(functions, options = {}) {
 
     const fnScanSource = strippedByIndex[fn.index] ?? stripStandaloneGlobalPreludeLines(fn.pseudocode);
     const fnDeclBearing = declarationBearingText(fnScanSource);
-    for (const global of globalRecords(fn, symbolFor, fnScanSource, fnDeclBearing)) {
+    const fnWindowAliases = extractWindowAliasesFromPrelude(fn.pseudocode);
+    windowAliasesByIndex[fn.index] = fnWindowAliases;
+    const fnWindowAliasNameSet = new Set(fnWindowAliases.map((wa) => wa.aliasName));
+    for (const global of globalRecords(fn, symbolFor, fnScanSource, fnDeclBearing, fnWindowAliases)) {
       const key = addressKey(global.address);
       const prior = globalMap.get(key);
       if (!prior) {
@@ -2100,7 +2216,10 @@ export function buildCTranslationUnit(functions, options = {}) {
         for (const name of global.names) prior.names.add(name);
         for (const name of global.renderedNames) prior.renderedNames.add(name);
         for (const type of global.irTypes) prior.irTypes.add(type);
+        for (const type of global.irArrayTypes) prior.irArrayTypes.add(type);
         for (const type of global.closureBinaryTypes) prior.closureBinaryTypes.add(type);
+        for (const type of global.renderedStorageTypes) prior.renderedStorageTypes.add(type);
+        if (global.isRenderedAddress) prior.isRenderedAddress = true;
         for (const provenance of global.provenance) prior.provenance.add(provenance);
         for (const size of global.sizes) prior.sizes.add(size);
         if (global.hasArraySubscriptUse) prior.hasArraySubscriptUse = true;
@@ -2144,6 +2263,7 @@ export function buildCTranslationUnit(functions, options = {}) {
 
     for (const name of globalLikeNames(fnScanSource, fnDeclBearing)) {
       if (selectedNames.has(name)) continue;
+      if (fnWindowAliasNameSet.has(name)) continue;
       const address = globalKeyByName.get(name) ?? null;
       if (address == null) {
         const fallback = fallbackGlobalFor(name);
@@ -2171,23 +2291,51 @@ export function buildCTranslationUnit(functions, options = {}) {
     const names = [...row.names].sort();
     const name = renderedNames[0] ?? names[0] ?? `global_${BigInt(key).toString(16).toUpperCase()}`;
     const irTypes = [...row.irTypes].sort();
+    const irArrayTypes = [...(row.irArrayTypes || [])].sort();
     const closureBinaryTypes = [...row.closureBinaryTypes].sort();
+    const renderedStorageTypes = [...(row.renderedStorageTypes || [])].sort();
     let declaration = null;
     let resolvedType = null;
     let reason = null;
     let fallback = null;
+    const hasNonPointerScalarEvidence = [...irTypes, ...closureBinaryTypes, ...renderedStorageTypes]
+      .some((t) => !String(t).trim().endsWith('*'));
     if (renderedNames.length > 1) {
       reason = 'conflicting-rendered-global-identifiers';
+    } else if (row.isRenderedAddress && hasNonPointerScalarEvidence) {
+      // REG-NAMED-GLOBAL-STORAGE / A-R2-2: one function uses `name` as a bare
+      // address (`extern uint8_t name[];`) while another uses `name` as a scalar
+      // (`name++`). Emitting `extern uint8_t name[];` with `unresolved: []`
+      // breaks C compilation; flag the cross-function conflict explicitly.
+      reason = 'conflicting-global-type-evidence';
     } else if (irTypes.length === 1 && C_IDENTIFIER.test(name)) {
       resolvedType = irTypes[0];
       declaration = `extern ${resolvedType} ${name};`;
     } else if (irTypes.length > 1) {
+      reason = 'conflicting-global-type-evidence';
+    } else if (irArrayTypes.length === 1 && C_IDENTIFIER.test(name)) {
+      const am = /^(.+)\[(\d*)\]$/.exec(irArrayTypes[0]);
+      if (am) {
+        resolvedType = irArrayTypes[0];
+        declaration = `extern ${am[1]} ${name}[${am[2]}];`;
+      } else {
+        reason = 'global-type-evidence-unavailable';
+      }
+    } else if (irArrayTypes.length > 1) {
       reason = 'conflicting-global-type-evidence';
     } else if (closureBinaryTypes.length === 1 && !row.hasArraySubscriptUse && C_IDENTIFIER.test(name)) {
       resolvedType = closureBinaryTypes[0];
       declaration = `static ${resolvedType} ${name};`;
     } else if (closureBinaryTypes.length > 1) {
       reason = 'conflicting-global-type-evidence';
+    } else if (renderedStorageTypes.length === 1 && !row.isRenderedAddress && C_IDENTIFIER.test(name)) {
+      resolvedType = renderedStorageTypes[0];
+      declaration = `extern ${resolvedType} ${name};`;
+    } else if (renderedStorageTypes.length > 1) {
+      reason = 'conflicting-global-type-evidence';
+    } else if (row.isRenderedAddress && C_IDENTIFIER.test(name)) {
+      resolvedType = 'uint8_t[]';
+      declaration = `extern uint8_t ${name}[];`;
     } else {
       reason = 'global-type-evidence-unavailable';
     }
@@ -2207,6 +2355,61 @@ export function buildCTranslationUnit(functions, options = {}) {
       certainty:declaration ? 'evidence-backed-nonexact' : 'unresolved', exact:false,
     });
   }).sort(compareAddressThenName);
+
+  // REG-GLOBAL-WINDOW-ALIAS / U06 / A-R2-2 / B->A-5: resolve window-alias
+  // macros per owning function (emitted as scoped `#define` / `#undef` around
+  // each non-syntaxOnly function that owns them). Scoping per function prevents
+  // one function's 32-bit window alias from clobbering/truncating another
+  // function's 64-bit standalone access or differing-width alias of the same
+  // `global_HEX` identifier in a multi-function TU.
+  const globalDeclByName = new Map();
+  for (const row of globals) {
+    if (row.declaration && C_IDENTIFIER.test(row.name)) globalDeclByName.set(row.name, row.declaration);
+  }
+  for (const fb of fallbackDeclarations) {
+    const m = /\buint8_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\]\s*;/.exec(String(fb));
+    if (m && !globalDeclByName.has(m[1])) globalDeclByName.set(m[1], String(fb));
+  }
+  const resolvedWindowAliasesByIndex = new Map();
+  for (const fn of normalizedFunctions) {
+    const fnAliases = windowAliasesByIndex[fn.index] || [];
+    if (!fnAliases.length) continue;
+    const resolvedForFn = [];
+    const seenForFn = new Set();
+    for (const wa of fnAliases) {
+      if (seenForFn.has(wa.aliasName)) continue;
+      seenForFn.add(wa.aliasName);
+      const baseDecl = globalDeclByName.get(wa.label);
+      if (!baseDecl) {
+        const fb = fallbackGlobalFor(wa.aliasName);
+        if (fb && !fallbackNames.has(wa.aliasName)) {
+          fallbackNames.add(wa.aliasName);
+          fallbackDeclarations.push(fb);
+          headersForText('uint8_t', headers);
+        }
+        if (!unresolvedGlobalNames.has(wa.aliasName)) {
+          unresolvedGlobalNames.add(wa.aliasName);
+          unresolvedRows.push(unresolved('unresolved-global', wa.aliasName, 'global-window-alias-base-unavailable', { address: addressText(wa.address) }));
+        }
+        continue;
+      }
+      const baseIsArray = /\[\s*\d*\s*\]\s*;/.test(baseDecl);
+      const baseExpr = baseIsArray ? wa.label : `&${wa.label}`;
+      const defineLine = `#define ${wa.aliasName} (*(${wa.ptrType} *)((uint8_t *)${baseExpr} + 0x${wa.offsetHex})) /* hex: global window alias of ${wa.label} */`;
+      const undefLine = `#undef ${wa.aliasName} /* hex: global window alias end */`;
+      resolvedForFn.push({ aliasName: wa.aliasName, defineLine, undefLine });
+      headers.add('<stdint.h>');
+      if (MAY_ALIAS_TYPEDEFS.has(wa.ptrType)) {
+        typeDeclarations.add(MAY_ALIAS_TYPEDEFS.get(wa.ptrType));
+      } else if (FIXED_WIDTH_ALIASES.has(wa.ptrType)) {
+        typeDeclarations.add(`typedef ${FIXED_WIDTH_ALIASES.get(wa.ptrType)} ${wa.ptrType};`);
+      }
+    }
+    if (resolvedForFn.length) {
+      resolvedForFn.sort((a, b) => (a.aliasName < b.aliasName ? -1 : a.aliasName > b.aliasName ? 1 : 0));
+      resolvedWindowAliasesByIndex.set(fn.index, resolvedForFn);
+    }
+  }
 
   /*
    * Declaration sections (evidence prototypes, and any future
@@ -2286,6 +2489,7 @@ export function buildCTranslationUnit(functions, options = {}) {
     prototypes, globals,
     fallbackDeclarations, selectedNames,
     synthesizedStructs, headers, hoistedHelperNames,
+    typeDeclarations,
   });
   // A selected definition whose recovered signature carries no parameter
   // spellings is emitted unprototyped; an arity-unknown call to it cannot
@@ -2313,6 +2517,10 @@ export function buildCTranslationUnit(functions, options = {}) {
     if (ptrIdx) eligibilityContext.pointerParamPositions.set(fnName, ptrIdx);
   }
   for (const fn of normalizedFunctions) {
+    const fnAliases = resolvedWindowAliasesByIndex.get(fn.index);
+    eligibilityContext.functionWindowAliasNames = fnAliases?.length
+      ? new Set(fnAliases.map((a) => a.aliasName))
+      : null;
     const verdict = faithfulBodyEligibility(fn, eligibilityContext);
     if (verdict.eligible) {
       fn.sourcePseudocode = `${verdict.signature.slice(0, -1)} ${verdict.bodyText}`;
@@ -2321,6 +2529,7 @@ export function buildCTranslationUnit(functions, options = {}) {
       fn.bodyWithheldReason = verdict.reason;
     }
   }
+  eligibilityContext.functionWindowAliasNames = null;
 
   // Every placeholder is explicit regardless of other unresolved rows: a unit
   // whose only output is placeholders is not a faithful unit and must not
@@ -2374,7 +2583,16 @@ export function buildCTranslationUnit(functions, options = {}) {
   if (selectedDefinitionDeclarations.length) sections.push(selectedDefinitionDeclarations.join('\n'));
   if (emittedFallbacks.length) sections.push(`/* hex-tu-fallback-declarations: syntax-only fallbacks for evidence-missing externals; unresolved entries below stay explicit. */\n${emittedFallbacks.join('\n')}`);
   if (unresolvedList.length) sections.push(unresolvedList.map(unresolvedComment).join('\n'));
-  sections.push(orderedFunctions.map((fn) => String(fn.sourcePseudocode ?? fn.pseudocode).trim()).join('\n\n'));
+  const emittedFunctionChunks = orderedFunctions.map((fn) => {
+    const body = String(fn.sourcePseudocode ?? fn.pseudocode).trim();
+    if (fn.syntaxOnly) return body;
+    const aliases = resolvedWindowAliasesByIndex.get(fn.index);
+    if (!aliases || !aliases.length) return body;
+    const defines = aliases.map((a) => a.defineLine).join('\n');
+    const undefs = aliases.map((a) => a.undefLine).join('\n');
+    return `${defines}\n${body}\n${undefs}`;
+  });
+  sections.push(emittedFunctionChunks.join('\n\n'));
 
   return Object.freeze({
     schema:'c-translation-unit/v1', includes:Object.freeze(includes), typeDeclarations:Object.freeze(typeDecls),

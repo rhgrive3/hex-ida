@@ -1,5 +1,5 @@
 import { recordFallback } from '../core/wasm-telemetry.js';
-import { regionContainingAddress } from '../binary/region-lookup.js';
+import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from '../binary/region-lookup.js';
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import {
@@ -423,25 +423,20 @@ export async function openDataOrXrefTarget(app, router, rawAddr, { region = null
     return requireFile(app, () => showXrefs(app, big));
   }
   const allRegions = app?.store?.get?.('regions') || [];
-  const findRegByVa = (allowUnmapped) => allRegions.find((r) => {
-    if (!r || r.vmAddr == null) return false;
-    if (!allowUnmapped && isUnmappedFileRegion(r)) return false;
-    const lo = safeNonNegativeBigInt(r.vmAddr);
-    const sz = safeNonNegativeBigInt(r.declaredSize ?? r.size ?? 0n);
-    return lo != null && sz != null && sz > 0n && big >= lo && big < lo + sz;
-  }) || null;
-  const resolvedRegion = region || findRegByVa(false) || findRegByVa(true);
-  const resolvedStart = resolvedRegion ? safeNonNegativeBigInt(resolvedRegion.vmAddr) : null;
-  const resolvedByteSize = resolvedRegion ? safeNonNegativeBigInt(resolvedRegion.size ?? 0n) : null;
-  const pastFileBytes = resolvedStart != null && resolvedByteSize != null
-    && (big < resolvedStart || big >= resolvedStart + resolvedByteSize);
-  const isZerofillOrUnmapped = (!resolvedRegion && allRegions.length > 0)
-    || (!!resolvedRegion && (
-      resolvedRegion.zerofill === true
-      || isUnmappedFileRegion(resolvedRegion)
-      || resolvedByteSize === 0n
-      || pastFileBytes
-    ));
+  const explicitRegion = region || null;
+  // REG-UI-UNMAPPED-STRINGS / PR #10074 (U20): use the exact same file-backed
+  // byte-range check as App.goToAddress so addresses in .bss or zero-fill tails
+  // (declaredSize > size) route to xrefs instead of hitting an unmapped alert.
+  const resolvedRegion = explicitRegion
+    ? (isUnmappedFileRegion(explicitRegion)
+      ? null
+      : (regionHasFileBackedBytesAt(explicitRegion, big)
+        ? explicitRegion
+        : fileBackedRegionForAddress(allRegions, big)))
+    : fileBackedRegionForAddress(allRegions, big);
+  const isZerofillOrUnmapped = explicitRegion
+    ? !resolvedRegion
+    : (!resolvedRegion && allRegions.length > 0);
   if (isZerofillOrUnmapped) {
     if (typeof document !== 'undefined') {
       try {
@@ -2058,16 +2053,17 @@ export function classItems(app, query) {
   return list;
 }
 
+const EMPTY_DATA_LIST = Object.freeze([]);
 let cachedDataRef = null;
 let cachedDataEntities = null;
 
 function getDataEntities(app) {
-  const regions = app.store?.get?.('regions') || [];
+  const regions = app.store?.get?.('regions') || EMPTY_DATA_LIST;
   const symbols = app.symbols || null;
   const symbolsGen = symbols?.gen ?? null;
   const program = app.program || null;
-  const structs = app.structs || app.types?.structs || [];
-  const schemas = app.schemas || app.store?.get?.('schemas') || [];
+  const structs = app.structs || app.types?.structs || EMPTY_DATA_LIST;
+  const schemas = app.schemas || app.store?.get?.('schemas') || EMPTY_DATA_LIST;
   const isJapanese = ja();
 
   if (
@@ -2175,42 +2171,88 @@ function getDataEntities(app) {
   return items;
 }
 
+let cachedNamedGlobalsRef = null;
+let cachedNamedGlobalEntities = null;
+
+// REG-ELF-DATA-GLOBALS (PR #10074 U19/U27): cached named-only global list for
+// Explorer & Omnibox search. Uses `namedOnly: true, includeRefs: false` so
+// queries match symbols past the 400-item Explorer cap without scanning
+// `program.refCount` / `hotDataAddresses` on every keystroke.
+function getNamedGlobalEntities(app) {
+  const regions = app?.store?.get?.('regions') || EMPTY_DATA_LIST;
+  const symbols = app?.symbols || null;
+  if (!symbols) return [];
+  const symbolsGen = symbols.gen ?? null;
+  const renameSize = symbols.renames instanceof Map
+    ? symbols.renames.size
+    : (symbols.renames && typeof symbols.renames === 'object' ? Object.keys(symbols.renames).length : 0);
+  // REG-ELF-DATA-GLOBALS (PR #10074 A->B-3): real SymbolIndex bumps `gen` on
+  // every rename; when a mock omits `gen`, fingerprint renames so in-place
+  // edits still invalidate the cache without extra cost on real binaries.
+  const renameSig = symbolsGen == null && renameSize > 0
+    ? (symbols.renames instanceof Map
+      ? [...symbols.renames.entries()].map(([k, v]) => `${k}=${v}`).join('\0')
+      : Object.entries(symbols.renames).map(([k, v]) => `${k}=${v}`).join('\0'))
+    : null;
+  const isJapanese = ja();
+  if (
+    cachedNamedGlobalsRef
+    && cachedNamedGlobalsRef.regions === regions
+    && cachedNamedGlobalsRef.symbols === symbols
+    && cachedNamedGlobalsRef.symbolsGen === symbolsGen
+    && cachedNamedGlobalsRef.renameSize === renameSize
+    && cachedNamedGlobalsRef.renameSig === renameSig
+    && cachedNamedGlobalsRef.isJapanese === isJapanese
+    && cachedNamedGlobalEntities
+  ) {
+    return cachedNamedGlobalEntities;
+  }
+  const items = [];
+  try {
+    const label = text('グローバル変数', 'Global Variable');
+    const globals = findGlobals(symbols, null, regions, {
+      limit: Number.MAX_SAFE_INTEGER,
+      namedOnly: true,
+      includeRefs: false,
+    });
+    for (const g of globals) {
+      if (g.named === false || g.addr == null) continue;
+      const name = String(g.readable || addressText(g.addr));
+      items.push({
+        name,
+        normalizedName: (name + ' ' + (g.region || '')).toLowerCase(),
+        kind: 'global',
+        named: true,
+        region: g.region || '',
+        addr: g.addr,
+        meta: g.region ? `${label} · ${g.region}` : label,
+      });
+    }
+  } catch { recordFallback('product-base:catch_dataItems_extra'); }
+  cachedNamedGlobalsRef = { regions, symbols, symbolsGen, renameSize, renameSig, isJapanese };
+  cachedNamedGlobalEntities = items;
+  return items;
+}
+
 export function dataItems(app, query) {
   const q = String(query || '').trim().toLowerCase();
   const all = getDataEntities(app);
   if (!q) return all;
   const list = [];
-  const seenAddrs = new Set();
+  const seenGlobalAddrs = new Set();
   for (const item of all) {
     if (item.normalizedName.includes(q)) {
       list.push(item);
-      if (item.addr != null) seenAddrs.add('global:' + item.addr);
+      if (item.kind === 'global' && item.addr != null) seenGlobalAddrs.add(String(item.addr));
     }
   }
-  // If the Explorer global cache was capped at 400 items, search beyond it so exact/named data queries still match.
-  if (app?.symbols) {
-    try {
-      const regions = app.store?.get?.('regions') || [];
-      const extraGlobals = findGlobals(app.symbols, app.program || null, regions, { limit: 10000 });
-      for (const g of extraGlobals) {
-        if (g.named === false || g.addr == null) continue;
-        const key = 'global:' + g.addr;
-        if (seenAddrs.has(key)) continue;
-        const name = String(g.readable || addressText(g.addr));
-        const norm = (name + ' ' + (g.region || '')).toLowerCase();
-        if (!norm.includes(q)) continue;
-        seenAddrs.add(key);
-        list.push({
-          name,
-          normalizedName: norm,
-          kind: 'global',
-          named: true,
-          region: g.region || '',
-          addr: g.addr,
-          meta: [text('グローバル変数', 'Global Variable'), g.region || ''].filter(Boolean).join(' · '),
-        });
-      }
-    } catch { recordFallback('product-base:catch_dataItems_extra'); }
+  const namedGlobals = getNamedGlobalEntities(app);
+  for (const item of namedGlobals) {
+    if (!item.normalizedName.includes(q)) continue;
+    const key = String(item.addr);
+    if (seenGlobalAddrs.has(key)) continue;
+    seenGlobalAddrs.add(key);
+    list.push(item);
   }
   return list;
 }
@@ -6919,8 +6961,9 @@ export function installProductUI(app) {
     }
     if (!hasOverlay && ((event.altKey && event.key === 'ArrowLeft') || (event.metaKey && event.key === '['))) { event.preventDefault(); goBack(); return; }
     if (!hasOverlay && ((event.altKey && event.key === 'ArrowRight') || (event.metaKey && event.key === ']'))) { event.preventDefault(); goForward(); return; }
-    const hudDismissibleTarget = !!target?.closest?.('.auto-hud[data-state="done"], .auto-hud[data-state="cancelled"]');
-    if (hudDismissibleTarget && (event.key === 'Escape' || event.key === ' ' || event.key === 'Enter')) return;
+    const hudDismissibleTarget = !!target?.closest?.('.auto-hud:not([hidden])[data-state="done"], .auto-hud:not([hidden])[data-state="cancelled"]');
+    if (hudDismissibleTarget && !hasOverlay && !event.metaKey && !event.ctrlKey && !event.altKey
+        && (event.key === 'Escape' || event.key === ' ' || event.key === 'Enter')) return;
     if (event.key === 'Escape' && !hasOverlay && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const aiOpen = !!(assistant?.isOpen?.() || uiRoot()?.classList.contains('ai-open'));
       const hasRangeMode = !!app.viewer?.rangeMode;

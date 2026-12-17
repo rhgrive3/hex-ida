@@ -48,6 +48,49 @@ const C_TYPE_QUALIFIER_OR_SPECIFIER_WORDS = new Set([
 const SINGLE_C_TYPE_ALLOWED_RE = /^[A-Za-z0-9_*&:<>,\[\]()\s]+$/;
 const HAS_IDENT_RE = /[A-Za-z_][A-Za-z0-9_]*/;
 const rebuiltDecompilerByCached = new WeakMap();
+const symbolBoundsCache = new WeakMap();
+const ELF_MAPPING_SYMBOL_RE = /^\$[adtx](?:\.|$)/;
+
+/**
+ * Compact structured-clone-safe symbol-address bounds view for worker
+ * `decompileOffThread` calls (avoids cloning 100k symbol names / DWARF maps
+ * or throwing DataCloneError on mock `app.symbols` objects with functions).
+ */
+function symbolBoundsForDecompile(symbols) {
+  if (!symbols || typeof symbols !== 'object') return null;
+  const rawAddrs = symbols.addrs;
+  const hasAddrs = (rawAddrs instanceof BigUint64Array || Array.isArray(rawAddrs)) && rawAddrs.length > 0;
+  const rawRenames = Array.isArray(symbols._renameAddrs) && symbols._renameAddrs.length > 0 ? symbols._renameAddrs : null;
+  if (!hasAddrs && !rawRenames) return null;
+  const gen = symbols.gen ?? null;
+  const addrLen = hasAddrs ? rawAddrs.length : 0;
+  const renameLen = rawRenames ? rawRenames.length : 0;
+  const hit = symbolBoundsCache.get(symbols);
+  if (hit && hit.gen === gen && hit.addrLen === addrLen && hit.renameLen === renameLen) return hit.value;
+  let compactAddrs = hasAddrs ? rawAddrs : new BigUint64Array(0);
+  if (hasAddrs && Array.isArray(symbols.names) && symbols.names.length === rawAddrs.length) {
+    let mappingCount = 0;
+    for (let i = 0; i < symbols.names.length; i++) {
+      if (typeof symbols.names[i] === 'string' && ELF_MAPPING_SYMBOL_RE.test(symbols.names[i])) mappingCount++;
+    }
+    if (mappingCount > 0) {
+      const filtered = new BigUint64Array(rawAddrs.length - mappingCount);
+      let outIdx = 0;
+      for (let i = 0; i < rawAddrs.length; i++) {
+        if (typeof symbols.names[i] === 'string' && ELF_MAPPING_SYMBOL_RE.test(symbols.names[i])) continue;
+        filtered[outIdx++] = BigInt(rawAddrs[i]);
+      }
+      compactAddrs = filtered;
+    }
+  }
+  const value = {
+    addrs: compactAddrs,
+    ...(rawRenames ? { _renameAddrs: rawRenames.slice() } : {}),
+    gen,
+  };
+  symbolBoundsCache.set(symbols, { gen, addrLen, renameLen, value });
+  return value;
+}
 
 function hasBalancedDelimiters(text) {
   let paren = 0;
@@ -1542,7 +1585,7 @@ function applyLegacyPresentation(app, value) {
   const model = legacyPresentationModel(value.model);
   app.semantic = { regionId:region.id, model, result:value };
   if (storeValue(app, 'currentRegion') === region) {
-    try { app.viewer?.setBlockOverlay?.(region.id, buildOverlay(model)); } catch { recordFallback('app-adapter:catch_L1544'); /* presentation only */ }
+    try { app.viewer?.setBlockOverlay?.(region.id, buildOverlay(model), model); } catch { recordFallback('app-adapter:catch_L1544'); /* presentation only */ }
   }
 }
 
@@ -2344,6 +2387,7 @@ export function createAppAnalysisQueryAdapter(app) {
         decCache.set(cacheKey, cached);
         return cached;
       }
+      const symbolBounds = symbolBoundsForDecompile(app?.symbols);
       const projection = await decompileOffThread(result.value.model, {
         ...imageOptions,
         ...archOptions,
@@ -2352,6 +2396,7 @@ export function createAppAnalysisQueryAdapter(app) {
         name:address == null ? null : app?.symbols?.nameAt?.(address),
         addr:address,
         symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null,
+        ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
         ...(app?.notes ? { notes: app.notes } : {}),
         ...(functionPrototype ? { functionPrototype } : {}),
@@ -2500,6 +2545,7 @@ export function createAppAnalysisQueryAdapter(app) {
           const dwarfTypes = app?.symbols?.dwarfTypes?.size ? app.symbols.allDwarfTypes() : null;
           const functionDwarfTypes = address == null ? null : (app?.symbols?.functionDwarfTypesAt?.(address) ?? null);
           const dwarfGlobals = app?.symbols?.dwarfGlobals?.size ? app.symbols.allDwarfGlobals() : null;
+          const symbolBounds = symbolBoundsForDecompile(app?.symbols);
           producer = await decompileOffThread(result.value.model, {
             ...imageOptions,
             ...archOptions,
@@ -2508,6 +2554,7 @@ export function createAppAnalysisQueryAdapter(app) {
             name,
             addr:address,
             symbolFor,
+            ...(symbolBounds ? { symbols: symbolBounds } : {}),
             allowGeneralObjcWasm: true,
             ...(functionPrototype ? { functionPrototype } : {}),
             ...(dwarfTypes ? { dwarfTypes } : {}),

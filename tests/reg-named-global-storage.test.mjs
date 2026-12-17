@@ -84,20 +84,26 @@ test('REG-NAMED-GLOBAL-STORAGE: the IDA-style Pseudo-C view keeps the store to t
   assert.ok(!body.some((t) => /^(?:unsigned\s+int|int|_DWORD|u?int\d+)\s+g_counter\s*;/.test(t)), `g_counter declared as local:\n${body.join('\n')}`);
 });
 
-test('REG-NAMED-GLOBAL-STORAGE: mixed access widths fall back to a 64-bit declaration and preserve narrow stores', () => {
+test('REG-NAMED-GLOBAL-STORAGE: mixed access widths fall back to a 64-bit declaration and preserve narrow stores under gcc/clang -O2 strict aliasing', () => {
   const lines = ['adrp x8, 0x220000', 'ldr x9, [x8, #0x438]', 'add w0, w9, #0x1', 'str w0, [x8, #0x438]', 'ret'];
   const result = run(lines, { name: 'bump_mixed', symbolFor });
   const decl = preludeOf(result).filter((t) => /\bg_counter\b/.test(t));
   assert.deepEqual(decl, ['extern uint64 g_counter; /* hex: named global storage at 0x220438 */']);
   assert.ok(!bodyOf(result).some((t) => /^\w+\s+g_counter\s*;/.test(t)));
   const code = textOf(result);
-  assert.match(code, /\*\(uint32 \*\)&g_counter\s*=/, code);
-  const harness = `${code}
+  assert.match(code, /\*\(__hex_alias_u32 \*\)&g_counter\s*=/, code);
+  assert.match(code, /typedef uint32 __attribute__\(\(aligned\(1\),\s*may_alias\)\) __hex_alias_u32;/, code);
+  // Devin U28 / HeyDeer U26 exact non-inlined caller strict-aliasing test:
+  const harness = `${code.replace(/int32 bump_mixed\(/, '__attribute__((noinline)) int32 bump_mixed(')}
 uint64 g_counter = 0x1122334400000000ULL;
-int main(void) { bump_mixed(); return g_counter == 0x1122334400000001ULL ? 0 : 1; }
+__attribute__((noinline)) int check_change(void) {
+  uint64 old = g_counter;
+  bump_mixed();
+  return (g_counter != old && g_counter == 0x1122334400000001ULL) ? 0 : 1;
+}
+int main(void) { return check_change(); }
 `;
-  const ran = runC(harness);
-  assert.equal(ran.status, 0, `${ran.stderr}\n${harness}`);
+  runCAllCompilers(harness, { strictAliasing: true });
 });
 
 // REG-NAMED-GLOBAL-ADDRESS (found by a review run of the app):
@@ -152,27 +158,76 @@ test('REG-NAMED-GLOBAL-STORAGE negative control: only the marked form is a strip
 // so it never saw the store through `garr` / `&global_220180`. With gA = 5 and
 // i = 3 the closure returned 1; the machine code returns 6. Expected: the value
 // global is spelled as bytes of the storage window it lies in.
-function hostCompiler() {
-  for (const bin of [process.env.CLANG, '/usr/bin/clang', 'clang', 'gcc', '/usr/bin/gcc'].filter(Boolean)) {
-    const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
-    if (!probe.error && probe.status === 0) return bin;
+const _compilerCache = new Map();
+function probeCompiler(bin, extraFlags = []) {
+  const key = `${bin}::${extraFlags.join(' ')}`;
+  if (_compilerCache.has(key)) return _compilerCache.get(key);
+  const ver = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+  if (ver.error || ver.status !== 0) { _compilerCache.set(key, false); return false; }
+  if (!extraFlags.length) { _compilerCache.set(key, true); return true; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-cc-probe-'));
+  try {
+    const src = path.join(dir, 'p.c');
+    const exe = path.join(dir, 'p');
+    fs.writeFileSync(src, 'int main(void) { return 0; }\n');
+    const cc = spawnSync(bin, ['-O2', ...extraFlags, '-o', exe, src], { encoding: 'utf8', timeout: 15000 });
+    const ok = !cc.error && cc.status === 0;
+    _compilerCache.set(key, ok);
+    return ok;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
-  return null;
 }
 
-function runC(source, extraFlags = []) {
-  const bin = hostCompiler();
-  assert.ok(bin, 'a host C compiler (clang or gcc) is required for the execution check');
+function availableCompilers() {
+  const found = [];
+  const seen = new Set();
+  for (const bin of [process.env.CLANG, 'clang-18', '/usr/bin/clang', 'clang', 'gcc', '/usr/bin/gcc'].filter(Boolean)) {
+    const ver = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    if (ver.error || ver.status !== 0) continue;
+    const id = String(ver.stdout || '').split('\n')[0].trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    found.push({ bin, id, isGcc: /\bgcc\b/i.test(bin) || /\bgcc\b/i.test(id) });
+  }
+  return found;
+}
+
+function runCWith(bin, source, extraFlags = [], optFlag = '-O2') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-window-alias-'));
   try {
     fs.writeFileSync(path.join(dir, 'case.c'), source);
     const exe = path.join(dir, 'case');
-    const cc = spawnSync(bin, ['-w', '-O1', ...extraFlags, '-o', exe, path.join(dir, 'case.c')], { encoding: 'utf8', timeout: 60000 });
-    assert.equal(cc.status, 0, cc.stderr);
+    const cc = spawnSync(bin, ['-w', optFlag, ...extraFlags, '-o', exe, path.join(dir, 'case.c')], { encoding: 'utf8', timeout: 60000 });
+    assert.equal(cc.status, 0, `${bin} ${optFlag} ${extraFlags.join(' ')} failed:\n${cc.stderr}\n${source}`);
     const ran = spawnSync(exe, [], { encoding: 'utf8', timeout: 10000 });
     return { status: ran.status, stdout: ran.stdout, stderr: ran.stderr };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function runC(source, extraFlags = []) {
+  const compilers = availableCompilers();
+  assert.ok(compilers.length > 0, 'a host C compiler (clang or gcc) is required for the execution check');
+  const chosen = compilers.find((c) => probeCompiler(c.bin, extraFlags)) || compilers[0];
+  const flags = probeCompiler(chosen.bin, extraFlags) ? extraFlags : [];
+  return runCWith(chosen.bin, source, flags, '-O2');
+}
+
+function runCAllCompilers(source, { ubsan = true, strictAliasing = false } = {}) {
+  const compilers = availableCompilers();
+  assert.ok(compilers.length > 0, 'a host C compiler (clang or gcc) is required for the execution check');
+  for (const c of compilers) {
+    const flags = [];
+    if (strictAliasing) flags.push('-fstrict-aliasing');
+    if (strictAliasing && c.isGcc) flags.push('-Wstrict-aliasing=2', '-Werror=strict-aliasing');
+    const ran = runCWith(c.bin, source, flags, '-O2');
+    assert.equal(ran.status, 0, `${c.bin} -O2 exited ${ran.status}:\n${ran.stderr}\n${source}`);
+    if (ubsan && probeCompiler(c.bin, ['-fsanitize=undefined', '-fno-sanitize-recover=all'])) {
+      const ranUb = runCWith(c.bin, source, [...flags, '-fsanitize=undefined', '-fno-sanitize-recover=all'], '-O2');
+      assert.equal(ranUb.status, 0, `${c.bin} -O2 -fsanitize=undefined exited ${ranUb.status}:\n${ranUb.stderr}\n${source}`);
+    }
   }
 }
 
@@ -268,18 +323,30 @@ int main(void) { global_220438 = 3; global_22043C = 4; return read_dup() == 7 ? 
   assert.equal(ran.status, 0, `${ran.stderr}\n${harness}`);
 });
 
-test('REG-NAMED-GLOBAL-ADDRESS: translation unit packager declares renderedGlobalAddresses without uncovered-identifier', () => {
+test('REG-NAMED-GLOBAL-ADDRESS: translation unit packager preserves faithful body (syntaxOnly=false) and window aliases', () => {
   const result = run(MIX, { name: 'mix', symbolFor: mixSymbols });
   const tu = buildCTranslationUnit([{
     address: 0x210000n,
     name: 'mix',
     pseudocode: textOf(result),
     ctx: result.ctx,
+    ir: result.ir,
+    types: result.types,
   }]);
   const tuText = String(tu?.source ?? '');
-  assert.match(tuText, /extern uint8_t garr\[\];/);
+  assert.equal(tu.functions[0].syntaxOnly, false, `MIX must not degrade to __builtin_trap():\n${JSON.stringify(tu.unresolved)}\n${tuText}`);
+  assert.doesNotMatch(tuText, /__builtin_trap\(\)/, tuText);
+  assert.match(tuText, /extern uint8_t garr\[\];/, tuText);
+  assert.match(tuText, /extern uint32_t gA;/, tuText);
+  assert.match(tuText, /#define global_22018C \(\*\(__hex_alias_u32 \*\)\(\(uint8_t \*\)garr \+ 0xC\)\)/, tuText);
   assert.doesNotMatch(tuText, /uncovered-identifier:garr/);
   assert.doesNotMatch(tuText, /body-extent-unaccounted/);
+  const harness = `${tuText}
+uint8_t garr[64] __attribute__((aligned(16)));
+uint32_t gA = 5;
+int main(void) { int r = mix(3); return (r == 6 && ((uint32_t *)garr)[3] == 5 && gA == 6) ? 0 : 1; }
+`;
+  runCAllCompilers(harness, { strictAliasing: true });
 });
 
 test('REG-NAMED-GLOBAL-STORAGE: publishRenderedGlobals preserves concrete width when merged with unobserved size', () => {
@@ -310,12 +377,18 @@ test('REG-NAMED-GLOBAL-STORAGE: memcpy(garr, ...) + scalar load avoids int-to-po
   assert.match(text, /extern uint8 garr\[\];/, text);
   assert.doesNotMatch(text, /extern uint32 garr;/, text);
 
-  // Translation unit packager strips trailing #undef and does not degrade mix to __builtin_trap().
+  // Translation unit packager strips input trailing #undef from body extraction
+  // (no body-extent-unaccounted / no __builtin_trap()) and wraps `mix` in a
+  // balanced per-function `#define` / `#undef` scope (A-R2-2).
   const mixRes = run(MIX, { name: 'mix', symbolFor: (a) => ({ [0x22017cn]: 'gA', [0x220180n]: 'garr' }[BigInt(a)] || null) });
   const mixText = mixRes.lines.map((l) => String(l.text ?? '')).join('\n');
   const tu = buildCTranslationUnit([{ address: BASE, name: 'mix', pseudocode: mixText, ctx: mixRes.ctx }]);
+  assert.equal(tu.functions[0].syntaxOnly, false, tu.source);
   assert.doesNotMatch(tu.source, /body-extent-unaccounted/, tu.source);
-  assert.doesNotMatch(tu.source, /#undef global_22018C/, tu.source);
+  const defIdx = tu.source.indexOf('#define global_22018C');
+  const fnIdx = tu.source.indexOf('mix(uint64 a1) {');
+  const undefIdx = tu.source.indexOf('#undef global_22018C');
+  assert.ok(defIdx >= 0 && fnIdx > defIdx && undefIdx > fnIdx, tu.source);
 
   // recordRenderedGlobalValue rejects boolean/Infinity/non-integer widths.
   const ledger = createRenderedGlobalLedger();
@@ -438,4 +511,451 @@ test('REG-NAMED-GLOBAL-ADDRESS: same symbol name across different addresses keep
   assert.match(code, /global_220180/, code);
   assert.match(code, /global_220200/, code);
   assert.doesNotMatch(code, /extern uint8 dup_arr\[\];/, code);
+
+  // U24: Two distinct indexed arrays both named `buf` must anonymize BOTH address expressions.
+  const twoIndexed = [
+    'adr x10, 0x220180',
+    'str w1, [x10, w0, sxtw #2]',
+    'adr x11, 0x220200',
+    'ldr w0, [x11, w0, sxtw #2]',
+    'ret',
+  ];
+  const dupBuf = (a) => (BigInt(a) === 0x220180n || BigInt(a) === 0x220200n ? 'buf' : null);
+  const resIdx = run(twoIndexed, { name: 'two_indexed', symbolFor: dupBuf });
+  const codeIdx = textOf(resIdx);
+  assert.match(codeIdx, /&global_220180/, codeIdx);
+  assert.match(codeIdx, /&global_220200/, codeIdx);
+  assert.doesNotMatch(codeIdx, /\bbuf\b/, codeIdx);
+  const harness = `${codeIdx}
+int main(void) {
+  ((uint32_t *)__hex_global_220200_buf)[2] = 77;
+  int r = two_indexed(2, 99);
+  return (r == 77 && ((uint32_t *)__hex_global_220180_buf)[2] == 99) ? 0 : 1;
+}
+`;
+  runCAllCompilers(harness, { strictAliasing: true });
 });
+
+test('REG-NAMED-GLOBAL-STORAGE / U04 & U10: arbitrary user call consume(&g_counter) and variadic snprintf("%s", garr) + scalar load pass address, not scalar value', async () => {
+  // U04: g_counter++ followed by consume(&g_counter) with arbitrary callee name
+  const consumeLines = [
+    'adrp x8, 0x220000',
+    'ldr w9, [x8, #0x438]',
+    'add w9, w9, #1',
+    'str w9, [x8, #0x438]',
+    'add x0, x8, #0x438',
+    'bl 0x210360',
+    'ret',
+  ];
+  const symU04 = (a) => ({ [0x220438n]: 'g_counter', [0x210360n]: 'consume' }[BigInt(a)] ?? null);
+  const resU04 = run(consumeLines, {
+    name: 'inc_and_consume',
+    symbolFor: symU04,
+    callPrototypeFor: (t) => (BigInt(t) === 0x210360n ? { name: 'consume', arity: 1, params: [{ type: 'void *' }] } : null),
+  });
+  const codeU04 = textOf(resU04);
+  assert.match(codeU04, /extern uint8 g_counter\[\];/, codeU04);
+  assert.match(codeU04, /#define global_220438 \(\*\(__hex_alias_u32 \*\)\(\(uint8_t \*\)g_counter \+ 0x0\)\)/, codeU04);
+  assert.match(codeU04, /consume\(g_counter\)/, codeU04);
+  const harnessU04 = `${codeU04}
+uint8 g_counter[16] __attribute__((aligned(8)));
+static void *seen_ptr = 0;
+uint64 consume(void *p) { seen_ptr = p; return *(uint32 *)p; }
+int main(void) {
+  *(uint32 *)g_counter = 10;
+  uint64 r = inc_and_consume();
+  return (r == 11 && seen_ptr == (void *)g_counter && *(uint32 *)g_counter == 11) ? 0 : 1;
+}
+`;
+  runCAllCompilers(harnessU04, { strictAliasing: true });
+
+  // U10: snprintf(dst, 32, "%s", garr) + scalar load of first 4 bytes of garr
+  const snprintfLines = [
+    'mov x1, #32',
+    'adr x2, 0x220900',
+    'adr x3, 0x220438',
+    'bl 0x210370',
+    'adrp x8, 0x220000',
+    'ldr w0, [x8, #0x438]',
+    'ret',
+  ];
+  const symU10 = (a) => ({ [0x220438n]: 'garr', [0x210370n]: 'snprintf' }[BigInt(a)] ?? null);
+  const resU10 = run(snprintfLines, {
+    name: 'fmt_and_read',
+    symbolFor: symU10,
+    stringFor: (a) => (BigInt(a) === 0x220900n ? '%s' : null),
+  });
+  const codeU10 = textOf(resU10);
+  assert.match(codeU10, /extern uint8 garr\[\];/, codeU10);
+  assert.match(codeU10, /snprintf\([^;]+,\s*"%s",\s*garr\)/, codeU10);
+  assert.match(codeU10, /return global_220438;/, codeU10);
+  const harnessU10 = `${codeU10}
+#include <string.h>
+uint8 garr[32] __attribute__((aligned(8))) = "ABCD";
+int main(void) {
+  char dst[32] = {0};
+  int32 w = fmt_and_read((uint64)(uintptr_t)dst);
+  return (strcmp(dst, "ABCD") == 0 && w == 0x44434241) ? 0 : 1;
+}
+`;
+  runCAllCompilers(harnessU10, { strictAliasing: true });
+
+  // Format-string parser fallback unit checks in rendered-globals.js:
+  const { isRenderedGlobalUsedAsAddress } = await import('../js/decompiler/rendered-globals.js');
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(char *b) { snprintf(b, 32, "%s", garr); }', 'garr'), true);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(char *b) { snprintf(b, 32, "%% %*d %p", g_w, g_n, g_ptr); }', 'g_w'), false);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(char *b) { snprintf(b, 32, "%% %*d %p", g_w, g_n, g_ptr); }', 'g_n'), false);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(char *b) { snprintf(b, 32, "%% %*d %p", g_w, g_n, g_ptr); }', 'g_ptr'), true);
+  assert.equal(isRenderedGlobalUsedAsAddress('void f(const char *s) { sscanf(s, "%*d %d", g_out); }', 'g_out'), true);
+});
+
+test('REG-GLOBAL-WINDOW-ALIAS / U05: adjacent variable past small named array is NOT hijacked', async () => {
+  // 1) Explicit symbol size (16 bytes) stops aliasing 0x18 bytes past g_small
+  const { closeFunctionOutput } = await import('../js/decompiler/c-output-closure.js');
+  const closedWithSize = closeFunctionOutput({
+    name: 'read_neighbor',
+    lines: [
+      { kind: 'sig', indent: 0, text: 'uint32 read_neighbor(void)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+      { kind: 'stmt', indent: 1, text: '    ((uint32 *)g_small)[0] = 1;' },
+      { kind: 'stmt', indent: 1, text: '    return global_220198;' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ],
+    ctx: {
+      renderedGlobals: [{ name: 'global_220198', address: 0x220198n, size: 4, mixedSize: false }],
+      renderedGlobalAddresses: [{ name: 'g_small', address: 0x220180n }],
+    },
+  }, {
+    symbolSizeFor: (a) => (BigInt(a) === 0x220180n ? 16 : null),
+  });
+  const textWithSize = (closedWithSize.lines || []).map((l) => l.text).join('\n');
+  assert.doesNotMatch(textWithSize, /#define global_220198/, textWithSize);
+
+  // 2) Without symbol size, a separate ADRP+LDR (not derived from g_small's base register) does NOT alias g_small
+  const separateAdrp = [
+    'adr x10, 0x220180',
+    'str w0, [x10, w1, sxtw #2]',
+    'adrp x8, 0x220000',
+    'ldr w0, [x8, #0x198]',
+    'ret',
+  ];
+  const resSep = run(separateAdrp, { name: 'sep_adrp', symbolFor: (a) => (BigInt(a) === 0x220180n ? 'g_small' : null) });
+  assert.doesNotMatch(textOf(resSep), /#define global_220198/, textOf(resSep));
+});
+
+test('REG-NAMED-GLOBAL-STORAGE / A-NEW-1 & A-NEW-2: mixed-width RMW increment and narrow LOAD preserve exact ARM64 semantics', () => {
+  // A-NEW-1: 32-bit RMW increment on a mixed 32+64 global must compile and keep upper 32 bits
+  const rmwMixed = [
+    'adrp x8, 0x220000',
+    'ldr w9, [x8, #0x438]',
+    'add w9, w9, #1',
+    'str w9, [x8, #0x438]',
+    'ldr x0, [x8, #0x438]',
+    'ret',
+  ];
+  const resRmw = run(rmwMixed, { name: 'rmw_mixed', symbolFor });
+  const codeRmw = textOf(resRmw);
+  assert.doesNotMatch(codeRmw, /\*\([^)]+\)&g_counter\+\+/, codeRmw);
+  assert.match(codeRmw, /\*\(__hex_alias_u32 \*\)&g_counter\s*=/, codeRmw);
+  const harnessRmw = `${codeRmw}
+uint64 g_counter = 0x11223344ffffffffULL;
+int main(void) {
+  uint64 r = rmw_mixed();
+  return (r == 0x1122334400000000ULL && g_counter == 0x1122334400000000ULL) ? 0 : 1;
+}
+`;
+  runCAllCompilers(harnessRmw, { strictAliasing: true });
+
+  // A-NEW-2: 32-bit narrow load on a mixed 32+64 global must zero-extend, NOT read upper 32 bits
+  const loadMixed = [
+    'adrp x8, 0x220000',
+    'ldr x9, [x8, #0x438]',
+    'ldr w10, [x8, #0x438]',
+    'eor x0, x9, x10',
+    'ret',
+  ];
+  const resLoad = run(loadMixed, { name: 'load_mixed', symbolFor });
+  const codeLoad = textOf(resLoad);
+  const harnessLoad = `${codeLoad}
+uint64 g_counter = 0x1122334455667788ULL;
+int main(void) {
+  return load_mixed() == 0x1122334400000000ULL ? 0 : 1;
+}
+`;
+  runCAllCompilers(harnessLoad, { strictAliasing: true });
+});
+
+test('REG-NAMED-GLOBAL-STORAGE / U25, U29, U30, A-NEW-3, A-NEW-4: macro/libc/function/param collisions anonymize BOTH value and address while return NAN/INFINITY keeps <math.h>', async () => {
+  // U25 / U29: `stdout` as an address expression must anonymize to `&global_HEX`
+  const retAddr = ['adrp x8, 0x220000', 'add x0, x8, #0x438', 'ret'];
+  const resStdout = run(retAddr, { name: 'get_stdout_addr', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'stdout' : null) });
+  const codeStdout = textOf(resStdout);
+  assert.match(codeStdout, /&global_220438/, codeStdout);
+  assert.doesNotMatch(codeStdout, /\bstdout\b/, codeStdout);
+  runCAllCompilers(`${codeStdout}\nint main(void) { return get_stdout_addr() != 0 ? 0 : 1; }\n`);
+
+  // U25: `errno` as indexed array address (MIX with garr -> errno)
+  const resErrnoMix = run(MIX, { name: 'mix_errno', symbolFor: (a) => ({ [0x220180n]: 'errno', [0x22017cn]: 'gA' }[BigInt(a)] ?? null) });
+  assert.match(textOf(resErrnoMix), /&global_220180/, textOf(resErrnoMix));
+  assert.doesNotMatch(textOf(resErrnoMix), /\berrno\b/, textOf(resErrnoMix));
+
+  // U30: `return NAN;` and `return INFINITY;` MUST include <math.h> and compile cleanly
+  const { closeFunctionOutput } = await import('../js/decompiler/c-output-closure.js');
+  for (const sym of ['NAN', 'INFINITY']) {
+    const closed = closeFunctionOutput({
+      name: `ret_${sym.toLowerCase()}`,
+      lines: [
+        { kind: 'sig', indent: 0, text: `double ret_${sym.toLowerCase()}(void)` },
+        { kind: 'ctrl', indent: 0, text: '{' },
+        { kind: 'stmt', indent: 1, text: `    return ${sym};` },
+        { kind: 'ctrl', indent: 0, text: '}' },
+      ],
+    });
+    const code = (closed.lines || []).map((l) => l.text).join('\n');
+    assert.match(code, /#include <math\.h>/, code);
+    runCAllCompilers(`${code}\nint main(void) { volatile double d = ret_${sym.toLowerCase()}(); return d == d ? ${sym === 'NAN' ? 1 : 0} : ${sym === 'NAN' ? 0 : 1}; }\n`, { ubsan: false });
+  }
+  // Negative control for U30: binary symbol named `NAN` is anonymized without <math.h>
+  const resNanSym = run(['adrp x8, 0x220000', 'ldr w0, [x8, #0x438]', 'ret'], { name: 'read_nan_sym', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'NAN' : null) });
+  assert.match(textOf(resNanSym), /global_220438/, textOf(resNanSym));
+  assert.doesNotMatch(textOf(resNanSym), /#include <math\.h>/, textOf(resNanSym));
+
+  // A-NEW-3 & A-NEW-4: collisions with function name, parameter name, libc function, and stdint macro
+  const incArg = ['adrp x8, 0x220000', 'ldr w9, [x8, #0x438]', 'add w0, w0, w9', 'str w0, [x8, #0x438]', 'ret'];
+  const resSelf = run(incArg, { name: 'g_self', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'g_self' : null) });
+  assert.match(textOf(resSelf), /global_220438/, textOf(resSelf));
+  runCAllCompilers(`${textOf(resSelf)}\nint main(void) { global_220438 = 5; return g_self(3) == 8 ? 0 : 1; }\n`);
+
+  const resParam = run(incArg, { name: 'add_g', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'a1' : null) });
+  assert.match(textOf(resParam), /global_220438/, textOf(resParam));
+  runCAllCompilers(`${textOf(resParam)}\nint main(void) { global_220438 = 5; return add_g(3) == 8 && global_220438 == 8 ? 0 : 1; }\n`);
+
+  const resMacro = run(['adrp x8, 0x220000', 'ldr w0, [x8, #0x438]', 'ret'], { name: 'read_i32max', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'INT32_MAX' : null) });
+  assert.match(textOf(resMacro), /global_220438/, textOf(resMacro));
+  runCAllCompilers(`#include <stdint.h>\n${textOf(resMacro)}\nint main(void) { global_220438 = 42; return read_i32max() == 42 ? 0 : 1; }\n`);
+
+  const resLibc = run(['adrp x8, 0x220000', 'ldr w19, [x8, #0x438]', 'mov x1, x0', 'mov x2, #16', 'bl 0x210360', 'add w0, w0, w19', 'ret'], {
+    name: 'call_and_strlen_sym',
+    symbolFor: (a) => ({ [0x220438n]: 'strlen', [0x210360n]: 'memcpy' }[BigInt(a)] ?? null),
+  });
+  assert.match(textOf(resLibc), /global_220438/, textOf(resLibc));
+  assert.doesNotMatch(textOf(resLibc), /extern\s+\w+\s+strlen;/, textOf(resLibc));
+  runCAllCompilers(`${textOf(resLibc)}\nint main(void) { char b[16] = {0}; global_220438 = 7; int32 r = call_and_strlen_sym((uint64)(uintptr_t)b); return r == (int32)((uint32_t)(uintptr_t)b + 7) ? 0 : 1; }\n`, { ubsan: false });
+});
+
+test('REG-NAMED-GLOBAL-STORAGE / U14 & U15: named scalar pointer-arg cast and repeated closeFunctionOutput idempotency', async () => {
+  const { closeFunctionOutput } = await import('../js/decompiler/c-output-closure.js');
+  // U14: named scalar g_ptr passed to memset retains integer-to-pointer cast
+  const closedPtr = closeFunctionOutput({
+    name: 'zero_via_scalar',
+    lines: [
+      { kind: 'sig', indent: 0, text: 'void zero_via_scalar(void)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+      { kind: 'stmt', indent: 1, text: '    memset(g_ptr, 0, 16);' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ],
+    ctx: {
+      renderedGlobals: [{ name: 'g_ptr', address: 0x220438n, size: 8, mixedSize: false }],
+      renderedGlobalAddresses: [],
+    },
+  });
+  const ptrCode = (closedPtr.lines || []).map((l) => l.text).join('\n');
+  assert.match(ptrCode, /extern uint64 g_ptr;/, ptrCode);
+  assert.match(ptrCode, /memset\(\s*\(void \*\)\s*\(uintptr_t\)\s*\(?g_ptr\)?,\s*0,\s*16\)/, ptrCode);
+
+  // U15: calling closeFunctionOutput twice on MIX is idempotent and compiles cleanly
+  const mixRes = run(MIX, { name: 'mix', symbolFor: mixSymbols });
+  const firstText = textOf(mixRes);
+  const reclosed = closeFunctionOutput({ ...mixRes, lines: mixRes.lines.map((l) => ({ ...l })) });
+  const secondText = textOf(reclosed);
+  assert.equal(secondText, firstText, 'second closeFunctionOutput must be idempotent');
+  runCAllCompilers(`${secondText}
+uint8 garr[64] __attribute__((aligned(16)));
+uint32 gA = 5;
+int main(void) { int r = mix(3); return (r == 6 && ((uint32 *)garr)[3] == 5 && gA == 6) ? 0 : 1; }
+`, { strictAliasing: true });
+});
+
+test('REG-NAMED-GLOBAL-STORAGE / A-R2-1: mixed 1+4 and 2+4 globals widen tightly to uint32 (ASan-clean against 4-byte global)', () => {
+  const MIX_1_4 = [
+    'adrp x8, 0x220000',
+    'ldrb w9, [x8, #0x438]',
+    'ldr w10, [x8, #0x438]',
+    'add w0, w9, w10',
+    'ret',
+  ];
+  const MIX_2_4 = [
+    'adrp x8, 0x220000',
+    'ldrh w9, [x8, #0x438]',
+    'ldr w10, [x8, #0x438]',
+    'add w0, w9, w10',
+    'ret',
+  ];
+  const sym = (a) => (BigInt(a) === 0x220438n ? 'g_u32' : null);
+  for (const [label, asm, expected] of [
+    ['1+4', MIX_1_4, '0x11223388U'],
+    ['2+4', MIX_2_4, '0x11226688U'],
+  ]) {
+    const res = run(asm, { name: 'read_mixed', symbolFor: sym });
+    const code = textOf(res);
+    assert.match(code, /extern uint32 g_u32;/, `${label} must declare uint32, not uint64:\n${code}`);
+    assert.doesNotMatch(code, /extern uint64 g_u32;/, `${label} must not widen to uint64:\n${code}`);
+    runCAllCompilers(`${code}
+uint32 g_u32 = 0x11223344U;
+int main(void) { return read_mixed() == ${expected} ? 0 : 1; }
+`, { strictAliasing: true });
+    // Separate-TU ASan check: real 4-byte global in TU2 catches any 8-byte OOB read.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ida-asan-r2-'));
+    try {
+      const f1 = path.join(dir, 'fn.c');
+      const f2 = path.join(dir, 'main.c');
+      const bin = path.join(dir, 'app');
+      fs.writeFileSync(f1, `${code}\n`, 'utf8');
+      fs.writeFileSync(f2, `#include <stdint.h>\nuint32_t g_u32 = 0x11223344U;\nextern uint32_t read_mixed(void);\nint main(void) { return read_mixed() == ${expected} ? 0 : 1; }\n`, 'utf8');
+      const comp = spawnSync('gcc', ['-O1', '-fsanitize=address', '-fno-omit-frame-pointer', f1, f2, '-o', bin], { encoding: 'utf8' });
+      assert.equal(comp.status, 0, `ASan compile failed (${label}):\n${comp.stderr}`);
+      const exec = spawnSync(bin, [], { encoding: 'utf8' });
+      assert.equal(exec.status, 0, `ASan run failed (${label}):\n${exec.stderr}`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('REG-NAMED-GLOBAL-STORAGE / A-R2-2 & B->A-5: multi-function TU flags address/scalar conflicts and scopes window aliases per function', () => {
+  // Case A: Fn1 uses garr as address + Fn2 uses garr as scalar -> must NOT emit `extern uint8_t garr[];` with `unresolved: []`.
+  const FN_ARR = ['adr x10, 0x220180', 'str w1, [x10, w0, sxtw #2]', 'ret'];
+  const FN_SCALAR = ['adrp x8, 0x220000', 'ldr w0, [x8, #0x180]', 'add w0, w0, #1', 'str w0, [x8, #0x180]', 'ret'];
+  const symGarr = (a) => (BigInt(a) === 0x220180n ? 'garr' : null);
+  const rArr = run(FN_ARR, { name: 'fn_arr', symbolFor: symGarr });
+  const rScal = run(FN_SCALAR, { name: 'fn_scalar', symbolFor: symGarr });
+  const tuConflict = buildCTranslationUnit([
+    { address: 0x210100n, name: 'fn_arr', pseudocode: textOf(rArr), ctx: rArr.ctx, ir: rArr.ir, types: rArr.types },
+    { address: 0x210200n, name: 'fn_scalar', pseudocode: textOf(rScal), ctx: rScal.ctx, ir: rScal.ir, types: rScal.types },
+  ]);
+  assert.ok(
+    tuConflict.unresolved.some((u) => u.subject === 'garr' && u.reason === 'conflicting-global-type-evidence'),
+    `expected conflicting-global-type-evidence:\n${JSON.stringify(tuConflict.unresolved)}\n${tuConflict.source}`,
+  );
+  runCAllCompilers(`${tuConflict.source}\nint main(void) { return 0; }\n`, { strictAliasing: true });
+
+  // Case B: Fn1 has u32 window alias `global_220188` into `garr` + Fn2 reads 64-bit `global_220188` standalone
+  // (with uint64_t globalEvidence) -> per-function `#define`/`#undef` keeps BOTH syntaxOnly=false without truncating Fn2!
+  const MIX_188 = [
+    'adrp x8, 0x220000',
+    'ldr w9, [x8, #0x17c]',
+    'adr x10, 0x220180',
+    'str w9, [x10, w0, sxtw #2]',
+    'ldr w11, [x10, #0x8]',
+    'add w0, w11, #1',
+    'str w0, [x8, #0x17c]',
+    'ret',
+  ];
+  const FN_READ64 = ['adrp x8, 0x220000', 'ldr x0, [x8, #0x188]', 'ret'];
+  const rMix = run(MIX_188, { name: 'fn_mix', symbolFor: mixSymbols });
+  const rRead64 = run(FN_READ64, { name: 'fn_read64', symbolFor: () => null });
+  const tuScoped = buildCTranslationUnit([
+    { address: 0x210100n, name: 'fn_mix', pseudocode: textOf(rMix), ctx: rMix.ctx, ir: rMix.ir, types: rMix.types },
+    {
+      address: 0x210200n,
+      name: 'fn_read64',
+      pseudocode: textOf(rRead64),
+      ctx: rRead64.ctx,
+      ir: rRead64.ir,
+      types: rRead64.types,
+      globalEvidence: [{ address: 0x220188n, name: 'global_220188', type: 'uint64_t', size: 8 }],
+    },
+  ]);
+  assert.equal(tuScoped.functions[0].syntaxOnly, false, tuScoped.source);
+  assert.equal(tuScoped.functions[1].syntaxOnly, false, tuScoped.source);
+  assert.match(tuScoped.source, /#define global_220188[\s\S]*fn_mix[\s\S]*#undef global_220188[\s\S]*fn_read64/, tuScoped.source);
+  runCAllCompilers(`${tuScoped.source}
+uint8_t garr[64] __attribute__((aligned(16)));
+uint32_t gA = 5;
+uint64_t global_220188 = 0x1122334455667788ULL;
+int main(void) {
+  int r = fn_mix(2);
+  uint64_t v = fn_read64();
+  return (r == 6 && ((uint32_t *)garr)[2] == 5 && v == 0x1122334455667788ULL) ? 0 : 1;
+}
+`, { strictAliasing: true });
+});
+
+test('REG-NAMED-GLOBAL-STORAGE / A-R2-3 & A-R2-4: POSIX/glibc reserved names anonymize while real global_config/func_table/sub_total stay named', () => {
+  const LOAD_ONE = ['adrp x8, 0x220000', 'ldr w0, [x8, #0x438]', 'ret'];
+  for (const reserved of ['y0', 'j0', 'gamma', 'link', 'chdir', 'alarm', 'optind', 'kill', 'index', 'ctime', 'random', 'setenv', 'unknown']) {
+    const res = run(LOAD_ONE, { name: `fn_${reserved}`, symbolFor: (a) => (BigInt(a) === 0x220438n ? reserved : null) });
+    const code = textOf(res);
+    assert.match(code, /\bglobal_220438\b/, `reserved POSIX/glibc name ${reserved} must anonymize:\n${code}`);
+    assert.doesNotMatch(code, new RegExp(`extern\\s+\\w+\\s+${reserved}\\s*;`), code);
+  }
+  // Negative control (A-R2-4): legitimate user global names starting with global_/func_/sub_/fn_/loc_ keep their names!
+  for (const userName of ['global_config', 'global_state', 'func_table', 'sub_total', 'fn_ptr', 'loc_count']) {
+    const res = run(LOAD_ONE, { name: `read_${userName}`, symbolFor: (a) => (BigInt(a) === 0x220438n ? userName : null) });
+    const code = textOf(res);
+    assert.match(code, new RegExp(`extern uint32 ${userName};`), `real C global ${userName} must not be over-anonymized:\n${code}`);
+    assert.doesNotMatch(code, /\bglobal_220438\b/, code);
+  }
+});
+
+test('REG-GLOBAL-WINDOW-ALIAS / A-R2-5, B->A-2, A-R2-7: SymbolIndex .addrs clamping, section-end straddle guard, IDA alias cleanup, and POSIX %2$s', async () => {
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { closeFunctionOutput } = await import('../js/decompiler/c-output-closure.js');
+  const { isRenderedGlobalUsedAsAddress } = await import('../js/decompiler/rendered-globals.js');
+
+  // A-R2-5 / B->A-3: real SymbolIndex (BigUint64Array .addrs) forwarded via decompile(..., { symbols }) clamps g_small at g_neighbor.
+  const symIdx = new SymbolIndex({
+    addrs: new BigUint64Array([0x220180n, 0x220190n]),
+    names: ['g_small', 'g_neighbor'],
+    flags: new Uint8Array([1, 1]),
+    funcs: new BigUint64Array([]),
+  });
+  const OVERRUN_SMALL = [
+    'adr x10, 0x220180',
+    'str w1, [x10, w0, sxtw #2]',
+    'adrp x8, 0x220000',
+    'ldr w0, [x8, #0x198]',
+    'ret',
+  ];
+  const resSym = run(OVERRUN_SMALL, {
+    name: 'symidx_clamp',
+    symbolFor: (a) => symIdx.nameAt(a),
+    symbols: symIdx,
+  });
+  const codeSym = textOf(resSym);
+  assert.doesNotMatch(codeSym, /#define global_220198/, `SymbolIndex neighbor 0x220190 must clamp g_small:\n${codeSym}`);
+
+  // B->A-2: section-end straddle guard (`anchorSection.end`) rejects a 4-byte access at end - 2.
+  const straddleClosed = closeFunctionOutput({
+    name: 'straddle_end',
+    lines: [
+      { kind: 'sig', indent: 0, text: 'uint32 straddle_end(uint64 a1)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+      { kind: 'stmt', indent: 1, text: '    ((uint32_t *)(uintptr_t)g_buf)[a1] = 1;' },
+      { kind: 'stmt', indent: 1, text: '    return global_22018E;' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ],
+    ctx: {
+      renderedGlobals: [{ name: 'global_22018E', address: 0x22018en, size: 4, mixedSize: false }],
+      renderedGlobalAddresses: [{ name: 'g_buf', address: 0x220180n }],
+    },
+  }, {
+    sections: [{ name: '.data', vmAddr: 0x220180n, size: 16n, bytes: new Uint8Array(16) }],
+  });
+  const straddleCode = (straddleClosed.lines || []).map((l) => l.text).join('\n');
+  assert.doesNotMatch(straddleCode, /#define global_22018E/, `4-byte access at section end - 2 must not alias:\n${straddleCode}`);
+
+  // A-R2-7 (IDA clean view): hideCompilePrelude strips typedef __hex_alias_u32 AND rewrites body uses.
+  const MIX_STR = ['adrp x8, 0x220000', 'str w0, [x8, #0x438]', 'ldr x0, [x8, #0x438]', 'ret'];
+  const mixStrRes = run(MIX_STR, { name: 'mix_ida_clean', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'g_counter' : null) });
+  for (const opts of [{ hideCompilePrelude: true }, { _engine: 'js', hideCompilePrelude: true }]) {
+    const cleanText = idaStyleLines(mixStrRes.lines, opts).lines.map((l) => (typeof l === 'string' ? l : l.text)).join('\n');
+    assert.doesNotMatch(cleanText, /\b__hex_alias_u\d+\b/, `IDA clean view leaked __hex_alias_u*:\n${cleanText}`);
+  }
+
+  // A-R2-7 (POSIX positional %2$s %1$d)
+  const posCall = 'void f(char *b) { snprintf(b, 32, "%2$s %1$d", g_num, g_str); }';
+  assert.equal(isRenderedGlobalUsedAsAddress(posCall, 'g_str'), true);
+  assert.equal(isRenderedGlobalUsedAsAddress(posCall, 'g_num'), false);
+});
+

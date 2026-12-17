@@ -16,7 +16,7 @@ import {
   getFallbackCount,
   resetAllTelemetry,
 } from './wasm-telemetry.js';
-import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from './standard-c-headers.js';
+import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS, RESERVED_C_POSIX_GLOBAL_NAMES } from './standard-c-headers.js';
 
 export {
   recordWasmCall,
@@ -5522,29 +5522,10 @@ export function irV2SignatureLeaksCalleeSavedInputs(text) {
  * the text, or name two addresses keep the `unk_` spelling too.
  * Regression: tests/reg-ir-v2-unk-symbol-name.test.mjs.
  */
-const IR_V2_UNK_NAME_KEYWORDS = new Set([
-  // C89/C99/C11/C23/GCC keywords
-  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double', 'else', 'enum', 'extern',
-  'float', 'for', 'goto', 'if', 'inline', 'int', 'long', 'register', 'restrict', 'return', 'short', 'signed',
-  'sizeof', 'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while',
-  '_Alignas', '_Alignof', '_Atomic', '_Bool', '_Complex', '_Generic', '_Imaginary', '_Noreturn',
-  '_Static_assert', '_Thread_local', 'alignas', 'alignof', 'bool', 'constexpr', 'false', 'nullptr',
-  'static_assert', 'thread_local', 'true', 'typeof', 'typeof_unqual', 'asm', 'defined',
-  // Standard headers included by IR v2 (<stdint.h>, <stdbool.h>, <math.h>) and common libc/POSIX identifiers
-  'int8_t', 'uint8_t', 'int16_t', 'uint16_t', 'int32_t', 'uint32_t', 'int64_t', 'uint64_t',
-  'intptr_t', 'uintptr_t', 'intmax_t', 'uintmax_t', 'size_t', 'ssize_t', 'ptrdiff_t', 'wchar_t',
-  'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'int8', 'int16', 'int32', 'int64', 'int128',
-  'NULL', 'EOF', 'errno', 'stdin', 'stdout', 'stderr', 'main', 'linux', 'unix',
-  'NAN', 'INFINITY', 'HUGE_VAL', 'HUGE_VALF', 'HUGE_VALL', 'MATH_ERRNO', 'MATH_ERREXCEPT',
-  'INT8_MIN', 'INT8_MAX', 'UINT8_MAX', 'INT16_MIN', 'INT16_MAX', 'UINT16_MAX',
-  'INT32_MIN', 'INT32_MAX', 'UINT32_MAX', 'INT64_MIN', 'INT64_MAX', 'UINT64_MAX', 'SIZE_MAX',
-  'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'atan2', 'sinh', 'cosh', 'tanh',
-  'exp', 'exp2', 'expm1', 'log', 'log10', 'log2', 'log1p', 'pow', 'sqrt', 'cbrt', 'hypot',
-  'ceil', 'floor', 'trunc', 'round', 'fabs', 'fmod', 'remainder', 'fma', 'fmax', 'fmin', 'nan',
-  'erf', 'erfc', 'tgamma', 'lgamma', 'gamma', 'j0', 'j1', 'jn', 'y0', 'y1', 'yn',
-  'memcpy', 'memmove', 'memset', 'memcmp', 'strlen', 'strcpy', 'strncpy', 'strcmp', 'strncmp',
-  'malloc', 'calloc', 'realloc', 'free', 'printf', 'fprintf', 'sprintf', 'snprintf', 'puts', 'abort', 'exit',
-]);
+// REG-IR-V2-UNK-SYMBOL-NAME / A-R2-3: share the canonical C/POSIX/glibc
+// reserved name set from standard-c-headers.js so IR v2 never renames `unk_`
+// to colliding macros or libc/POSIX symbols (INT_MAX, CHAR_BIT, open, time, link, index, ...).
+const IR_V2_UNK_NAME_KEYWORDS = RESERVED_C_POSIX_GLOBAL_NAMES;
 
 // Strips C string/char literals and comments, replacing non-code spans with spaces
 // so indices and line boundaries remain 1-to-1 with the original source.
@@ -5623,7 +5604,7 @@ export function nameIrV2UnkGlobals(text, symbolFor) {
     let name = null;
     try { name = symbolFor(addr); } catch { name = null; }
     if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
-    if (IR_V2_UNK_NAME_KEYWORDS.has(name) || /^(?:unk_|__hex_|sub_|loc_|__|_[A-Z])/.test(name) || present.has(name)) continue;
+    if (IR_V2_UNK_NAME_KEYWORDS.has(name) || /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__|_[A-Z])/.test(name) || present.has(name)) continue;
     byToken.set(token, name);
     if (!addrsByName.has(name)) addrsByName.set(name, new Set());
     addrsByName.get(name).add(addr);
@@ -5633,8 +5614,13 @@ export function nameIrV2UnkGlobals(text, symbolFor) {
   const usesByAddr = new Map();
   const scalarByAddr = new Map();
   const defLineRe = /^\s*(?:#define\s+(unk_[0-9a-fA-F]+)\b|(?:_Alignas\(\d+\)\s+)?(?:static|extern)\b[^;=]*\b(unk_[0-9a-fA-F]+)\s*\[)/;
-  const relocCtorStartRe = /^\s*static\s+(?:__attribute__\s*\(\([^)]*\)\)\s+)?void\s+__hex_reloc_[A-Za-z0-9_]*\s*\(/;
-  const scalarUseRe = /\*\s*\(\s*(?:(?:const|volatile|restrict)\s+)*[A-Za-z_][A-Za-z0-9_ ]*(?:\*\s*(?:(?:const|volatile|restrict)\s+)*)+\)\s*(?:\(\s*(unk_[0-9a-fA-F]+)\b\s*\)|(unk_[0-9a-fA-F]+)\b)(?!\s*\[)/g;
+  // REG-IR-V2-UNK-SYMBOL-NAME / A-NEW-8 / B->A-1 / A-R2-7:
+  // - Linear-time attribute matcher `[^()]*(?:\([^()]*\)[^()]*)*` avoids O(2^N)
+  //   backtracking on non-reloc `static __attribute__((...)) void foo(`.
+  // - scalarUseRe matches direct, double-cast, and parenthesized-cast scalar
+  //   dereferences (`*(T *)unk_X`, `*(T *)(uintptr_t)unk_X`, `*(T *)((uintptr_t)unk_X)`).
+  const relocCtorStartRe = /^\s*static\s+(?:__attribute__\s*\(\([^()]*(?:\([^()]*\)[^()]*)*\)\)\s+)?void\s+(?:__attribute__\s*\(\([^()]*(?:\([^()]*\)[^()]*)*\)\)\s+)?__hex_reloc_[A-Za-z0-9_]*\s*\(/;
+  const scalarUseRe = /\*\s*\(\s*(?:(?:const|volatile|restrict)\s+)*[A-Za-z_][A-Za-z0-9_ ]*(?:\*\s*(?:(?:const|volatile|restrict)\s+)*)+\)\s*(?:\(\s*(?:\(\s*(?:(?:const|volatile|restrict|unsigned|signed)\s+)*[A-Za-z_][A-Za-z0-9_ ]*(?:\*\s*)*\)\s*)*(?:(unk_[0-9a-fA-F]+)\b\s*|\(\s*(unk_[0-9a-fA-F]+)\b\s*\)\s*)\)|(?:\(\s*(?:(?:const|volatile|restrict|unsigned|signed)\s+)*[A-Za-z_][A-Za-z0-9_ ]*(?:\*\s*)*\)\s*)*(unk_[0-9a-fA-F]+)\b)(?!\s*\[)/g;
   const anyUnkRe = /\b(unk_[0-9a-fA-F]+)\b/g;
   let inRelocCtor = false;
   let relocBraceDepth = 0;
@@ -5658,7 +5644,7 @@ export function nameIrV2UnkGlobals(text, symbolFor) {
       usesByAddr.set(addr, (usesByAddr.get(addr) || 0) + 1);
     }
     for (const m of line.matchAll(scalarUseRe)) {
-      const addr = addrByToken.get(m[1] || m[2]);
+      const addr = addrByToken.get(m[1] || m[2] || m[3]);
       if (addr == null) continue;
       scalarByAddr.set(addr, (scalarByAddr.get(addr) || 0) + 1);
     }

@@ -4,7 +4,14 @@
  * re-interpret ARM64 instruction text. The legacy decompiler remains an isolated
  * fallback at the public facade.
  */
-import { C_STANDARD_MACRO_NAMES, createRenderedGlobalLedger, isRenderedGlobalUsedAsAddress, publishRenderedGlobals, recordRenderedGlobalAddress, recordRenderedGlobalValue } from './rendered-globals.js';
+import {
+  createRenderedGlobalLedger,
+  isReservedGlobalSymbolName,
+  mixedWidthStorageBytes,
+  publishRenderedGlobals,
+  recordRenderedGlobalAddress,
+  recordRenderedGlobalValue,
+} from './rendered-globals.js';
 import { children, expr, mergeSource, sourceOf, mapChildren, structuralKey, sameExpr } from './ast/nodes.js';
 import { RewriteEngine, createExpressionOriginHistoryRecorder } from './rewrite/engine.js';
 import { DEFAULT_RULES } from './rewrite/rules.js';
@@ -325,15 +332,21 @@ function safeIdent(s, fallback = 'value') {
   return x || fallback;
 }
 
+function isDisallowedGlobalSymbol(name, state) {
+  return !name || isReservedGlobalSymbolName(name) || state?.reservedGlobalNames?.has?.(name) === true;
+}
+
 // REG-NAMED-GLOBAL-STORAGE / REG-NAMED-GLOBAL-ADDRESS: symbol spellings of a
-// global's value or address are recorded for the public C closure
-// (see rendered-globals.js).
+// global's address are tagged on the AST node (`globalAddressName`) and
+// collected from the final emitted `advanced.cAst` rather than during
+// speculative `buildValueRaw` calls (fixes U01/U04/U10/U24/U25/U29).
 function namedGlobalAddressText(state, address) {
+  const addrBig = BigInt(address || 0);
+  if (state.forceUnnamedGlobals?.has?.(addrBig) === true) return null;
   const name = state.opts?.symbolFor?.(address) || null;
   if (!name) return null;
   const text = safeIdent(name, '');
-  if (!text) return null;
-  recordRenderedGlobalAddress(state.renderedGlobalLedger, text, address);
+  if (isDisallowedGlobalSymbol(text, state)) return null;
   return text;
 }
 function constNode(v, value = v?.const ?? 0n) { return expr.constant(value, v?.bits || 64, v?.signed ?? null, origin(v?.def, v)); }
@@ -1110,12 +1123,14 @@ function memoryLocation(inst, state) {
   if (loc.kind === 'global') {
     const addrBig = BigInt(loc.address || 0);
     const fallback = `global_${addrBig.toString(16).toUpperCase()}`;
-    const forceUnnamed = state.forceUnnamedValueGlobals?.has?.(addrBig) === true;
+    const forceUnnamed = state.forceUnnamedGlobals?.has?.(addrBig) === true
+      || state.forceUnnamedValueGlobals?.has?.(addrBig) === true;
     const name = forceUnnamed ? null : state.opts?.symbolFor?.(loc.address);
-    const safe = name ? safeIdent(name, '') : '';
+    const rawSafe = name ? safeIdent(name, '') : '';
+    const safe = isDisallowedGlobalSymbol(rawSafe, state) ? '' : rawSafe;
     const text = safe || fallback;
-    recordRenderedGlobalValue(state.renderedGlobalLedger, text, loc.address, loc.size ?? inst?.size);
-    return { kind: 'global', key: loc.key, address: loc.address, name: text, text };
+    const size = Number(loc.size ?? inst?.size ?? 0) || 0;
+    return { kind: 'global', key: loc.key, address: loc.address, name: text, text, size };
   }
   if (loc.kind === 'field') {
     const off = BigInt(loc.disp ?? addr.disp ?? 0);
@@ -1439,7 +1454,10 @@ function resolveSelectArmAddress(arm, rawArg, state, peerIsString) {
   }
   if (addrDerived) {
     const name = namedGlobalAddressText(state, arm.value);
-    return expr.variable(name ?? `&global_${BigInt(arm.value).toString(16).toUpperCase()}`, 64, false, arm.source, { address: arm.value });
+    return expr.variable(name ?? `&global_${BigInt(arm.value).toString(16).toUpperCase()}`, 64, false, arm.source, {
+      address: arm.value,
+      ...(name ? { globalAddressName: name } : {}),
+    });
   }
   return arm;
 }
@@ -2184,7 +2202,10 @@ function buildValueRaw(v, state, flags = {}) {
       out = expr.variable(literal, 64, false, origin(d, v), { address: foldedConst, stringLiteral: true });
     } else if (addressDerived && BigInt(foldedConst) !== 0n) {
       const name = namedGlobalAddressText(state, foldedConst);
-      out = expr.variable(name ?? `&global_${BigInt(foldedConst).toString(16).toUpperCase()}`, 64, false, origin(d, v), { address: foldedConst });
+      out = expr.variable(name ?? `&global_${BigInt(foldedConst).toString(16).toUpperCase()}`, 64, false, origin(d, v), {
+        address: foldedConst,
+        ...(name ? { globalAddressName: name } : {}),
+      });
     } else {
       out = constNode(v, foldedConst);
     }
@@ -2227,7 +2248,10 @@ function buildValueRaw(v, state, flags = {}) {
             out = expr.variable(literal, 64, false, origin(d, v), { address: foldedAddr, stringLiteral: true });
           } else if (foldedAddr !== 0n) {
             const name = namedGlobalAddressText(state, foldedAddr);
-            out = expr.variable(name ?? `&global_${foldedAddr.toString(16).toUpperCase()}`, 64, false, origin(d, v), { address: foldedAddr });
+            out = expr.variable(name ?? `&global_${foldedAddr.toString(16).toUpperCase()}`, 64, false, origin(d, v), {
+              address: foldedAddr,
+              ...(name ? { globalAddressName: name } : {}),
+            });
           }
         }
       }
@@ -2313,7 +2337,10 @@ function buildValueRaw(v, state, flags = {}) {
       } else {
         const name = address != null ? namedGlobalAddressText(state, address) : null;
         const fallbackGlobal = `&global_${BigInt(address || 0).toString(16).toUpperCase()}`;
-        out = expr.variable(name ?? fallbackGlobal, 64, false, origin(d, v), { address });
+        out = expr.variable(name ?? fallbackGlobal, 64, false, origin(d, v), {
+          address,
+          ...(name ? { globalAddressName: name } : {}),
+        });
       }
     } else if (d.op === 'load') {
       const loc = memoryLocation(d, state);
@@ -2330,7 +2357,23 @@ function buildValueRaw(v, state, flags = {}) {
         out = buildArg(store.args?.[0], state, flags);
         recordAddressLoadSelection(v, d, store, out, selection, state);
       } else {
-        out = expr.load(loc, v.bits || Number((d.size || 8) * 8), origin(d, v), { signed: d.signed ?? signedFor(state, v), volatile: !!d.volatile });
+        const loadSz = Number(d.loc?.size ?? d.size ?? loc.size ?? 0);
+        const declaredSz = loc.kind === 'global' ? (state.mixedWidthNamedGlobals?.get?.(loc.name) ?? null) : null;
+        // REG-NAMED-GLOBAL-STORAGE / A-NEW-2: narrow load from a widened
+        // mixed-width global (`extern uint64`/`uint128`) must truncate to its
+        // access width rather than reading all 64/128 bits.
+        if (declaredSz != null && loadSz > 0 && loadSz < declaredSz) {
+          const signed = d.signed === true;
+          const narrowBits = loadSz * 8;
+          const wideLoad = expr.load(loc, declaredSz * 8, origin(d, v), { signed: false, volatile: !!d.volatile });
+          const narrowed = expr.unary('trunc', wideLoad, narrowBits, signed, origin(d, v));
+          const dstBits = Number(v.bits || narrowBits);
+          out = dstBits > narrowBits
+            ? expr.unary(signed ? 'sext' : 'zext', narrowed, dstBits, signed, origin(d, v), { fromBits: narrowBits })
+            : narrowed;
+        } else {
+          out = expr.load(loc, v.bits || Number((d.size || 8) * 8), origin(d, v), { signed: d.signed ?? signedFor(state, v), volatile: !!d.volatile });
+        }
       }
     } else if (d.op === 'call') {
       const callResults = (state.callResultByInst ??= buildCallResultMap(state.ir, null, {
@@ -3192,8 +3235,13 @@ function knownStatementForLine(line, state, lineIndex, initialStore = null, init
       };
     }
     const location = memoryLocation(store, state), value = valueOf(store.args?.[0]), e = expressionFor(value, state);
-    const storeNarrowTy = store.loc?.kind === 'global' && state.mixedWidthNamedGlobals?.has?.(location.text)
-      ? ({ 1: 'uint8', 2: 'uint16', 4: 'uint32' })[Number(store.loc?.size ?? store.size ?? 0)]
+    const declaredMixedSz = store.loc?.kind === 'global' ? (state.mixedWidthNamedGlobals?.get?.(location.name) ?? null) : null;
+    const storeSz = Number(store.loc?.size ?? store.size ?? 0);
+    // REG-NAMED-GLOBAL-STORAGE / U26 / U28: narrow stores to a widened global
+    // must use `uint8` or a `may_alias` typedef (`__hex_alias_u16`/`u32`/`u64`)
+    // to remain strict-aliasing safe under GCC/Clang -O2.
+    const storeNarrowTy = declaredMixedSz != null && storeSz > 0 && storeSz < declaredMixedSz
+      ? ({ 1: 'uint8', 2: '__hex_alias_u16', 4: '__hex_alias_u32', 8: '__hex_alias_u64' })[storeSz] ?? null
       : null;
     const storeLhs = storeNarrowTy ? `*(${storeNarrowTy} *)&${location.text}` : location.text;
     let text = `${storeLhs} = ${printExpression(e, 0, exprPrintOpts(state))};`, rendered = null, form = 'assignment';
@@ -3585,10 +3633,33 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     expressionMemo: new Map(), expressionActive: new Set(),
     warnings: [],
     renderedGlobalLedger: createRenderedGlobalLedger(),
+    reservedGlobalNames: (() => {
+      const reserved = new Set();
+      const sigText = String(result?.signature || (result?.lines || []).find((l) => l?.kind === 'sig')?.text || '');
+      const fnM = /([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(sigText);
+      if (fnM) reserved.add(fnM[1]);
+      const openP = sigText.indexOf('(');
+      const closeP = sigText.lastIndexOf(')');
+      if (openP >= 0 && closeP > openP) {
+        for (const part of sigText.slice(openP + 1, closeP).split(',')) {
+          const pm = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*$/.exec(part.trim());
+          if (pm && pm[1] !== 'void') reserved.add(pm[1]);
+        }
+      }
+      for (const decl of localDeclarations?.values?.() || []) {
+        if (decl?.name) reserved.add(decl.name);
+      }
+      return reserved;
+    })(),
+    forceUnnamedGlobals: rawOpts._forceUnnamedGlobals instanceof Set ? rawOpts._forceUnnamedGlobals : null,
     forceUnnamedValueGlobals: rawOpts._forceUnnamedValueGlobals instanceof Set ? rawOpts._forceUnnamedValueGlobals : null,
-    mixedWidthNamedGlobals: rawOpts._mixedWidthNamedGlobals instanceof Set
+    mixedWidthNamedGlobals: rawOpts._mixedWidthNamedGlobals instanceof Map
       ? rawOpts._mixedWidthNamedGlobals
-      : new Set((result?.ctx?.renderedGlobals || []).filter((g) => g?.mixedSize && g?.name && !/^global_[0-9A-F]+$/.test(g.name)).map((g) => g.name)),
+      : new Map(
+        (result?.ctx?.renderedGlobals || [])
+          .filter((g) => g?.mixedSize && g?.name && !/^global_[0-9A-F]+$/.test(g.name))
+          .map((g) => [g.name, mixedWidthStorageBytes(g.maxSize)]),
+      ),
   };
   // Phase 8 runs as its own stage with its own declared budget, before the
   // representation passes. It observes canonical semantic facts and publishes a
@@ -3695,38 +3766,106 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
   advanced.cAst ||= validatedCAstFromLines(result, advanced);
   advanced.printed ||= printProgram(advanced.cAst, { columnWidth: opts.columnWidth || opts.prettyColumnWidth || 88 });
   const explanation = explainSemanticFacts(advanced.facts, result.summary);
-  if (!(rawOpts._forceUnnamedValueGlobals instanceof Set)) {
-    const printedText = advanced.printed?.text || '';
-    const overlapAddrs = new Set(state.renderedGlobalLedger.conflictAddresses || []);
-    for (const [name, entry] of state.renderedGlobalLedger.values) {
-      if (entry?.conflict && entry.addresses) {
-        for (const a of entry.addresses) overlapAddrs.add(a);
-      } else if (C_STANDARD_MACRO_NAMES.has(name) && entry?.address != null) {
-        overlapAddrs.add(entry.address);
-      }
+  // Collect ONLY global values & addresses that actually survive in the final
+  // emitted `advanced.cAst.body` (never speculative `buildValueRaw` nodes).
+  const emittedLedger = createRenderedGlobalLedger();
+  const keptLineText = [];
+  const walkLocation = (loc, seen) => {
+    if (!loc || typeof loc !== 'object' || seen.has(loc)) return;
+    seen.add(loc);
+    if (loc.kind === 'global' && loc.name && loc.address != null) {
+      recordRenderedGlobalValue(emittedLedger, loc.name, loc.address, loc.size || 0);
     }
-    const priorValueNames = new Set((result?.ctx?.renderedGlobals || []).map((e) => e?.name).filter(Boolean));
-    const addrEntries = new Map(state.renderedGlobalLedger.addresses);
-    for (const e of result?.ctx?.renderedGlobalAddresses || []) {
-      if (e?.name && typeof e.address === 'bigint' && !addrEntries.has(e.name)) addrEntries.set(e.name, e.address);
+    if (loc.base) walkExpr(loc.base, seen);
+    if (loc.index) walkExpr(loc.index, seen);
+    if (loc.expression) walkExpr(loc.expression, seen);
+  };
+  const walkExpr = (node, seen) => {
+    if (!node || typeof node !== 'object' || seen.has(node)) return;
+    seen.add(node);
+    if (node.kind === 'var' && node.globalAddressName && node.address != null) {
+      recordRenderedGlobalAddress(emittedLedger, node.globalAddressName, node.address);
+    } else if (node.kind === 'load' && node.location) {
+      walkLocation(node.location, seen);
     }
-    for (const [name, addr] of addrEntries) {
-      if (addr != null && C_STANDARD_MACRO_NAMES.has(name)) {
-        overlapAddrs.add(addr);
-      } else if (addr != null && (state.renderedGlobalLedger.values.has(name) || priorValueNames.has(name)) && isRenderedGlobalUsedAsAddress(printedText, name)) {
-        overlapAddrs.add(addr);
-      }
-    }
-    if (overlapAddrs.size) {
-      return enhanceSemanticDecompilation(result, model, { ...rawOpts, _forceUnnamedValueGlobals: overlapAddrs });
+    for (const child of children(node)) walkExpr(child, seen);
+  };
+  for (const bodyNode of advanced.cAst?.body || []) {
+    const op = bodyNode?.semantic?.op;
+    if (op === 'store' || op === 'return' || op === 'elided-return-spill') {
+      const seen = new WeakSet();
+      if (bodyNode.semantic.location) walkLocation(bodyNode.semantic.location, seen);
+      if (bodyNode.semantic.expression) walkExpr(bodyNode.semantic.expression, seen);
+    } else if (bodyNode?.kind === 'stmt' || bodyNode?.kind === 'ctrl') {
+      const t = String(bodyNode?.text || '');
+      if (t) keptLineText.push(t);
     }
   }
-  const priorCtxForGlobals = rawOpts._forceUnnamedValueGlobals instanceof Set && result?.ctx
-    ? {
-        ...result.ctx,
-        renderedGlobals: (result.ctx.renderedGlobals || []).filter((e) => !rawOpts._forceUnnamedValueGlobals.has(e?.address)),
+  const keptIdents = keptLineText.length
+    ? new Set(keptLineText.join('\n').match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || [])
+    : new Set();
+  for (const e of result?.ctx?.renderedGlobals || []) {
+    if (!e?.name || !keptIdents.has(e.name)) continue;
+    if (e.address == null) continue;
+    if (rawOpts._forceUnnamedGlobals instanceof Set && rawOpts._forceUnnamedGlobals.has(e.address)) continue;
+    if (rawOpts._forceUnnamedValueGlobals instanceof Set && rawOpts._forceUnnamedValueGlobals.has(e.address)) continue;
+    if (e.mixedSize) {
+      const maxSz = mixedWidthStorageBytes(e.maxSize);
+      recordRenderedGlobalValue(emittedLedger, e.name, e.address, maxSz > 1 ? 1 : maxSz);
+      recordRenderedGlobalValue(emittedLedger, e.name, e.address, maxSz);
+    } else {
+      recordRenderedGlobalValue(emittedLedger, e.name, e.address, e.size || 0);
+    }
+  }
+  for (const e of result?.ctx?.renderedGlobalAddresses || []) {
+    if (!e?.name || !keptIdents.has(e.name)) continue;
+    if (e.address == null) continue;
+    if (rawOpts._forceUnnamedGlobals instanceof Set && rawOpts._forceUnnamedGlobals.has(e.address)) continue;
+    recordRenderedGlobalAddress(emittedLedger, e.name, e.address);
+  }
+  if (!(rawOpts._forceUnnamedGlobals instanceof Set) && !(rawOpts._forceUnnamedValueGlobals instanceof Set) && !(rawOpts._mixedWidthNamedGlobals instanceof Map)) {
+    const forceUnnamedBoth = new Set(emittedLedger.conflictAddresses || []);
+    const forceUnnamedValues = new Set();
+    const mixedNamed = new Map();
+    for (const [gName, entry] of emittedLedger.values) {
+      if (entry?.conflict && entry.addresses) {
+        for (const a of entry.addresses) forceUnnamedBoth.add(a);
+      } else if (!/^global_[0-9A-F]+$/.test(gName) && entry?.sizes?.size > 1) {
+        const maxSz = Math.max(...entry.sizes);
+        mixedNamed.set(gName, mixedWidthStorageBytes(maxSz));
       }
-    : result.ctx;
+    }
+    for (const [gName, addr] of emittedLedger.addresses) {
+      const valEntry = emittedLedger.values.get(gName);
+      if (addr == null) {
+        if (valEntry) {
+          for (const a of valEntry.addresses || []) forceUnnamedBoth.add(a);
+        }
+        continue;
+      }
+      if (!valEntry) continue;
+      if (valEntry.conflict || valEntry.address !== addr) {
+        forceUnnamedBoth.add(addr);
+        for (const a of valEntry.addresses || []) forceUnnamedBoth.add(a);
+        mixedNamed.delete(gName);
+      } else {
+        forceUnnamedValues.add(addr);
+        mixedNamed.delete(gName);
+      }
+    }
+    let needsMixedRerender = false;
+    for (const [gName, sz] of mixedNamed) {
+      if (state.mixedWidthNamedGlobals.get(gName) !== sz) { needsMixedRerender = true; break; }
+    }
+    if (forceUnnamedBoth.size || forceUnnamedValues.size || needsMixedRerender) {
+      return enhanceSemanticDecompilation(result, model, {
+        ...rawOpts,
+        ...(forceUnnamedBoth.size ? { _forceUnnamedGlobals: forceUnnamedBoth } : {}),
+        ...(forceUnnamedValues.size ? { _forceUnnamedValueGlobals: forceUnnamedValues } : {}),
+        ...(mixedNamed.size ? { _mixedWidthNamedGlobals: mixedNamed } : {}),
+      });
+    }
+  }
   const lines = advanced.cAst.body.map((n) => ({ kind: n.kind, indent: n.indent, text: n.text, row: n.source.rows[0] ?? null, addr: n.source.addresses[0] ?? null, note: null, source: n.source, ...(typeof n.block === 'number' ? { block: n.block } : {}) }));
   const enhanced = {
     ...result,
@@ -3761,7 +3900,7 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     evidence: [...(result.evidence || []), ...(advanced.facts?.evidence || [])],
     warnings: [...new Set([...(result.warnings || []), ...(advanced.warnings || []), ...(advanced.rewriteStats?.budgetExceeded ? ['Decompiler rewrite budget reached; output was conservatively degraded.'] : [])])],
     metrics: metricsOf(result, advanced, advanced.printed),
-    ctx: { ...(result.ctx || {}), ...publishRenderedGlobals(state.renderedGlobalLedger, priorCtxForGlobals), decompilerPipeline: {
+    ctx: { ...(result.ctx || {}), ...publishRenderedGlobals(emittedLedger), decompilerPipeline: {
       phases: advanced.passMetrics,
       degraded: !!advanced.degraded,
       // One completeness answer, weakest-wins across every source that can

@@ -115,3 +115,211 @@ test('REG-UI-UNMAPPED-STRINGS: rejects invalid offsets and respects explicit map
     assert.equal(unmappedStringFileOffset(bad), null);
   }
 });
+
+test('REG-UI-UNMAPPED-STRINGS (U20): openDataOrXrefTarget routes zerofill tails and unmapped regions to xrefs instead of navigating', async () => {
+  const { openDataOrXrefTarget } = await import('../js/ui/product-base.js');
+  // Mach-O/PE segment where declaredSize (vmsize) exceeds file-backed size (filesize).
+  const segWithTail = { id: '__DATA', name: '__DATA', vmAddr: 0x220000n, size: 0x200n, declaredSize: 0x1000n, zerofill: false, read: true, write: true, exec: false };
+  const regions = [SHSTRTAB, segWithTail];
+
+  const sheetsOpened = [];
+  const makeFakeNode = (tag = 'div') => {
+    const attrs = new Map();
+    const classes = new Set();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      id: '',
+      textContent: '',
+      hidden: false,
+      style: {},
+      dataset: {},
+      children: [],
+      get childNodes() { return node.children; },
+      parentElement: null,
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, f) => { if (f === false) classes.delete(c); else classes.add(c); },
+        contains: (c) => classes.has(c) || String(node.className).split(/\s+/).includes(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      removeAttribute: (k) => attrs.delete(k),
+      append: (...ns) => {
+        for (const n of ns) {
+          if (n && typeof n === 'object') {
+            n.parentElement = node;
+            node.children.push(n);
+            if (String(n.className).includes('sheet')) sheetsOpened.push(n);
+          }
+        }
+      },
+      appendChild: (n) => { node.append(n); return n; },
+      replaceChildren: (...ns) => { node.children = []; node.append(...ns); },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      focus: () => {},
+      remove: () => {},
+    };
+    return node;
+  };
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const overlays = makeFakeNode('div');
+  overlays.id = 'overlays';
+  const toastEl = makeFakeNode('div');
+  toastEl.id = 'toast';
+  globalThis.document = {
+    body: makeFakeNode('body'),
+    activeElement: null,
+    createElement: (tag) => makeFakeNode(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    getElementById: (id) => (id === 'overlays' ? overlays : id === 'toast' ? toastEl : null),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  globalThis.requestAnimationFrame = () => 0;
+
+  const makeMock = () => {
+    const navigated = [];
+    const goToStringCalls = [];
+    const router = { navigate: (p) => { navigated.push(p); return true; } };
+    const app = {
+      store: {
+        get: (k) => (k === 'regions' ? regions : k === 'fileInfo' ? { name: 'tail.bin' } : null),
+      },
+      symbols: { nameAt: () => null },
+      analysisQueries: {
+        snapshot: async () => SNAPSHOT,
+        xrefs: async () => ({ value: [], page: { offset: 0, limit: 2, returned: 0, total: 0, next: null }, completeness: 'complete' }),
+      },
+      ensureProgram: async () => ({ unsupported: true }),
+      goToStringAddress: (reg, addr) => { goToStringCalls.push({ reg, addr }); },
+    };
+    return { app, router, navigated, goToStringCalls };
+  };
+
+  try {
+    // 1. Address inside the file-backed range [0x220000, 0x220200) navigates normally.
+    const inRange = makeMock();
+    await openDataOrXrefTarget(inRange.app, inRange.router, 0x220100n, { label: 'g_init' });
+    assert.deepEqual(inRange.navigated, [`/code/${0x220100n.toString()}`]);
+    assert.equal(inRange.goToStringCalls.length, 1);
+
+    // 2. Address in the zerofill tail [0x220200, 0x221000) opens xrefs sheet and does NOT navigate.
+    const sheetsBefore = sheetsOpened.length;
+    const inTail = makeMock();
+    await openDataOrXrefTarget(inTail.app, inTail.router, 0x220438n, { label: 'g_tail' });
+    assert.deepEqual(inTail.navigated, [], 'zerofill tail must not navigate to /code');
+    assert.equal(inTail.goToStringCalls.length, 0, 'zerofill tail must not call goToStringAddress');
+    assert.ok(sheetsOpened.length > sheetsBefore, 'zerofill tail must open xrefs fallback sheet');
+
+    // 3. Explicit zerofill-tail region passed in also routes to xrefs fallback.
+    const sheetsBeforeExplicit = sheetsOpened.length;
+    const inTailExplicit = makeMock();
+    await openDataOrXrefTarget(inTailExplicit.app, inTailExplicit.router, 0x220438n, { region: segWithTail, label: 'g_tail' });
+    assert.deepEqual(inTailExplicit.navigated, []);
+    assert.equal(inTailExplicit.goToStringCalls.length, 0);
+    assert.ok(sheetsOpened.length > sheetsBeforeExplicit, 'explicit zerofill-tail region must open xrefs fallback sheet');
+
+    // 4. Explicit unmapped region (.shstrtab) must NOT navigate.
+    const sheetsBeforeUnmapped = sheetsOpened.length;
+    const unmappedExplicit = makeMock();
+    await openDataOrXrefTarget(unmappedExplicit.app, unmappedExplicit.router, 0x1n, { region: SHSTRTAB, label: '.rodata' });
+    assert.deepEqual(unmappedExplicit.navigated, []);
+    assert.equal(unmappedExplicit.goToStringCalls.length, 0);
+    assert.ok(sheetsOpened.length > sheetsBeforeUnmapped, 'explicit unmapped region must open xrefs fallback sheet');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test('REG-UI-UNMAPPED-STRINGS (A->B-1): App.goToAddress does not navigate into unmapped vmAddr=0 sections', async () => {
+  const { App } = await import('../js/app.js');
+  const textReg = { id: '.text', name: '.text', vmAddr: 0x401000n, size: 0x200n, exec: true, read: true, write: false, zerofill: false };
+  const commentReg = { id: '.comment', name: '.comment', vmAddr: 0n, size: 0x100n, exec: false, read: false, write: false, zerofill: false, mapped: false };
+  const regions = [commentReg, textReg];
+
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const mkNode = (tag = 'div') => {
+    const classes = new Set();
+    const n = {
+      tagName: String(tag).toUpperCase(),
+      className: '',
+      id: '',
+      textContent: '',
+      hidden: false,
+      style: {},
+      dataset: {},
+      children: [],
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        toggle: (c, f) => { if (f === false) classes.delete(c); else classes.add(c); },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: () => {},
+      getAttribute: () => null,
+      removeAttribute: () => {},
+      append: (...ns) => { n.children.push(...ns); },
+      appendChild: (c) => { n.children.push(c); return c; },
+      replaceChildren: (...ns) => { n.children = [...ns]; },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      focus: () => {},
+      remove: () => {},
+    };
+    return n;
+  };
+  const overlays = mkNode('div');
+  overlays.id = 'overlays';
+  const toastEl = mkNode('div');
+  toastEl.id = 'toast';
+  globalThis.document = {
+    body: mkNode('body'),
+    activeElement: null,
+    createElement: (tag) => mkNode(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    getElementById: (id) => (id === 'overlays' ? overlays : id === 'toast' ? toastEl : null),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  globalThis.requestAnimationFrame = () => 0;
+
+  try {
+    const app = Object.create(App.prototype);
+    let selectedRegion = textReg;
+    const jumped = [];
+    app.store = {
+      get: (k) => (k === 'currentRegion' ? selectedRegion : k === 'regions' ? regions : k === 'fileInfo' ? { name: 'prog.elf', size: 0x3000 } : null),
+    };
+    app.selectRegion = (r) => { selectedRegion = r; };
+    app.viewer = { goToAddress: (a) => { jumped.push({ region: selectedRegion.id, addr: a }); return true; } };
+    app.navigation = { visit: () => {} };
+    app.navigationEntry = (a) => ({ addr: a });
+
+    // Jumping to 0x10n (inside unmapped .comment at vmAddr 0) must return false and NOT switch to .comment.
+    assert.equal(app.goToAddress(0x10n, { history: false }), false);
+    assert.equal(selectedRegion.id, '.text');
+    assert.deepEqual(jumped, []);
+
+    // Jumping to a mapped file-backed address in .text still succeeds.
+    assert.equal(app.goToAddress(0x401020n, { history: false }), true);
+    assert.deepEqual(jumped, [{ region: '.text', addr: 0x401020n }]);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+

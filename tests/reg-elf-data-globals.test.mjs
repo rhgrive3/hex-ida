@@ -202,3 +202,115 @@ test('REG-ELF-DATA-GLOBALS: Mach-O __data_const, non-integer/huge limit, negativ
   assert.ok(extHit);
   assert.equal(extHit.kind, 'function');
 });
+
+test('REG-ELF-DATA-GLOBALS (U19/U27): >400 named globals search finds tail symbols without rescanning hotDataAddresses', async () => {
+  const N = 1200;
+  const base = 0x300000n;
+  const addrs = new BigUint64Array(N);
+  const kinds = new Uint8Array(N);
+  const flags = new Uint8Array(N).fill(1);
+  const names = new Array(N);
+  for (let i = 0; i < N; i++) {
+    addrs[i] = base + BigInt(i * 4);
+    names[i] = `g_var_${String(i).padStart(4, '0')}`;
+  }
+  const syms = new SymbolIndex({ funcs: new BigUint64Array(0), addrs, kinds, flags, names });
+  const regions = [
+    region('.data', base, BigInt(N * 4)),
+    region('.bss', 0x400000n, 0x100n, false, true),
+  ];
+
+  // Instrument a large program with 200k refs to prove dataItems queries never
+  // scan program.refTo (hotDataAddresses) or invoke refSitesTo per query.
+  let refSitesCalls = 0;
+  let refToReads = 0;
+  const fakeProgram = {
+    unsupported: false,
+    refCount: 200000,
+    get refTo() {
+      refToReads += 1;
+      return new BigUint64Array(200000);
+    },
+    refSitesTo() {
+      refSitesCalls += 1;
+      const arr = [];
+      arr.complete = true;
+      return arr;
+    },
+    completeness: { complete: true },
+  };
+  const app = {
+    symbols: syms,
+    program: fakeProgram,
+    store: { get: (k) => (k === 'regions' ? regions : k === 'fileInfo' ? { name: 'big.elf' } : null) },
+  };
+
+  // Warm the initial Explorer 400-item cache once, then reset counters.
+  dataItems(app, '');
+  refSitesCalls = 0;
+  refToReads = 0;
+
+  const t0 = performance.now();
+  for (let q = 0; q < 50; q++) {
+    const tail = dataItems(app, 'g_var_1199');
+    assert.equal(tail.length, 1);
+    assert.equal(tail[0].name, 'g_var_1199');
+    assert.equal(tail[0].addr, base + BigInt(1199 * 4));
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.equal(refSitesCalls, 0, 'search queries must not call program.refSitesTo');
+  assert.equal(refToReads, 0, 'search queries must not trigger hotDataAddresses / program.refTo scan');
+  assert.ok(elapsedMs < 500, `50 cached searches over ${N} globals took too long: ${elapsedMs.toFixed(1)}ms`);
+
+  // Omnibox also finds the 1200th named global (well past the 400-item Explorer cap).
+  const omniRes = await buildOmniboxCandidates(app, 'g_var_1199', omniboxDeps((a, q) => dataItems(a, q)));
+  const hit = omniRes.items.find((x) => x.kind === 'data' && x.title === 'g_var_1199');
+  assert.ok(hit, 'omnibox must surface named globals past the 400-item cap');
+  assert.equal(hit.addr, base + BigInt(1199 * 4));
+
+  // User rename invalidates the cached named-global index.
+  syms.rename(base + BigInt(1199 * 4), 'g_renamed_tail');
+  const renamed = dataItems(app, 'g_renamed_tail');
+  assert.equal(renamed.length, 1);
+  assert.equal(renamed[0].name, 'g_renamed_tail');
+
+  // Region row at .data start address must not suppress a named global at the same address.
+  const dotDataHits = dataItems(app, '.data');
+  assert.ok(dotDataHits.some((x) => x.kind === 'region' && x.name === '.data'));
+  assert.ok(dotDataHits.some((x) => x.kind === 'global' && x.addr === base), 'global at exact region start must not be deduplicated against region row');
+
+  // B-R2-3: User-renamed previously unnamed address in .bss (not in symbols.addrs) is found by findGlobals & dataItems.
+  const unnamedBssAddr = 0x400040n;
+  syms.rename(unnamedBssAddr, 'g_user_renamed_bss');
+  const renamedGlobals = findGlobals(syms, null, regions, { limit: Number.MAX_SAFE_INTEGER, namedOnly: true, includeRefs: false });
+  assert.ok(renamedGlobals.some((g) => g.addr === unnamedBssAddr && g.name === 'g_user_renamed_bss' && g.region === '.bss'));
+  const renamedSearch = dataItems(app, 'g_user_renamed_bss');
+  assert.equal(renamedSearch.length, 1);
+  assert.equal(renamedSearch[0].addr, unnamedBssAddr);
+  assert.equal(renamedSearch[0].name, 'g_user_renamed_bss');
+
+  // A->B-3: Plain-object `symbols.renames` works consistently in findGlobals &
+  // dataItems, and in-place rename edits invalidate cache even when `gen` is omitted.
+  const objRenames = { [unnamedBssAddr.toString()]: 'g_obj_v1' };
+  const mockSyms = {
+    symbolCount: 1,
+    renames: objRenames,
+    symbolList: () => [],
+    nameAt: (a) => objRenames[BigInt(a).toString()] ?? null,
+  };
+  const mockApp = {
+    symbols: mockSyms,
+    program: null,
+    store: { get: (k) => (k === 'regions' ? regions : k === 'fileInfo' ? { name: 'mock.elf' } : null) },
+  };
+  const gV1 = findGlobals(mockSyms, null, regions, { namedOnly: true, includeRefs: false });
+  assert.equal(gV1.length, 1);
+  assert.equal(gV1[0].name, 'g_obj_v1');
+  assert.equal(dataItems(mockApp, 'g_obj_v1').length, 1);
+  // In-place rename without changing `Object.keys(renames).length` or bumping `gen`.
+  objRenames[unnamedBssAddr.toString()] = 'g_obj_v2';
+  const dV2 = dataItems(mockApp, 'g_obj_v2');
+  assert.equal(dV2.length, 1);
+  assert.equal(dV2[0].name, 'g_obj_v2');
+});
+

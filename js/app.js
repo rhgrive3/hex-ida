@@ -5,7 +5,7 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
-import { regionContainingAddress, isUnmappedFileRegion } from './binary/region-lookup.js';
+import { fileBackedRegionForAddress, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { scanBinaryRegionsCrypto } from './analysis/crypto-entropy.js';
 import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
@@ -1233,7 +1233,7 @@ export class App {
     this.viewer.setSymbols(this.symbols);   // 解説を作り直させる
     // Semantic Model は言語に依存しないので、見出しだけ作り直せばよい
     if (this.semantic) {
-      this.viewer.setBlockOverlay(this.semantic.regionId, buildOverlay(this.semantic.model));
+      this.viewer.setBlockOverlay(this.semantic.regionId, buildOverlay(this.semantic.model), this.semantic.model);
     }
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
       document.dispatchEvent(new CustomEvent('hex:language-changed', { detail: { lang: l } }));
@@ -1282,6 +1282,7 @@ export class App {
       this.recognitionKnowledgeRev = 0;
       this.recognitionBusyKnowledgeRev = -1;
       this.program = null;
+      this.viewer?.setProgram?.(null);
       this.programScan = null;
       this.programKey = null;
       this._programBusyControl?.controller?.abort?.('program-reset');
@@ -1498,7 +1499,7 @@ export class App {
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
     if(this.program&&this.programKey===key&&this.program.gen===this.symbols.gen)return this.program;
-    if(this.programScan&&this.programKey===key){this.program=new ProgramIndex(this.programScan,this.symbols,primary);return this.program;}
+    if(this.programScan&&this.programKey===key){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
     const epoch=this.backend.gen;
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (this._programBusyControl && !this._programBusyControl.controller.signal.aborted) {
@@ -1580,11 +1581,12 @@ export class App {
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);this.viewer?.setProgram?.(this.program);
       await this.recoverRangeAppleMetadata({ signal: controller.signal });
       throwIfAborted();
       if (epoch !== this.backend.gen) return null;
       this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
+      this.viewer?.setProgram?.(this.program);
       if(this.symbols?.funcs?.length>0 && !controller.signal.aborted){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
         const arch=String(this.store.get('architecture')||this.currentSlice?.()?.capability?.architecture||'').toLowerCase();
@@ -1604,6 +1606,7 @@ export class App {
               await runLocalHexSigScan(this);
               if (!controller.signal.aborted && epoch === this.backend.gen) {
                 this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+                this.viewer?.setProgram?.(this.program);
               }
             }catch{ recordFallback('app:catch_L1608');/* optional signature pack */}
           }
@@ -1977,7 +1980,7 @@ export class App {
       }
       if(seq===this._analyzeSeq && this._presentationMatchesFunction(range.start)){
         this.semantic={regionId:region.id,model:out.model,result:out};
-        if(this.store.get('currentRegion')===region)this.viewer.setBlockOverlay(region.id,buildOverlay(out.model));
+        if(this.store.get('currentRegion')===region)this.viewer.setBlockOverlay(region.id,buildOverlay(out.model),out.model);
       }
       return out;
     } catch { return null; }
@@ -2102,8 +2105,10 @@ export class App {
     });
     wrap.addEventListener?.('keydown', (event) => {
       if (!this._autoHudFinishedKey) return;
+      if (event?.metaKey || event?.ctrlKey || event?.altKey) return;
       if (event?.key === 'Enter' || event?.key === ' ' || event?.key === 'Escape') {
         event.preventDefault?.();
+        event.stopPropagation?.();
         this._dismissFinishedAutoHud();
       }
     });
@@ -2303,6 +2308,8 @@ export class App {
     this._autoHudHideTimerKey = null;
     this._autoHudHiddenKey = key;
     this.dom.stAuto.hidden = true;
+    this.dom.stAuto.removeAttribute?.('tabindex');
+    this.dom.stAuto.removeAttribute?.('title');
     return true;
   }
 
@@ -3222,6 +3229,7 @@ export class App {
       patches[method] = (...args) => {
         const result = orig(...args);
         if (this.patches === patches) {
+          this.viewer?.clearBranchTargets?.();
           this.viewer?.invalidate?.();
           /** @type {any} */ (this).__hexDecompileCache?.clear?.();
           /** @type {any} */ (this)._pseudocodeCache?.clear?.();
@@ -4603,18 +4611,22 @@ export class App {
 
   goToAddress(addr, { announce, history = true, label } = {}) {
     const region = this.store.get('currentRegion');
-    if (region && addr >= region.vmAddr && addr < region.vmAddr + region.size) {
+    if (region && regionHasFileBackedBytesAt(region, addr)) {
       if (!this.viewer.goToAddress(addr)) return false;
       if (announce) this.flash(addr);
       if (history) this.navigation.visit(this.navigationEntry(addr, label));
       return true;
     }
     const regions = this.store.get('regions') || [];
-    const target = regionContainingAddress(regions, addr, (r) => !r.zerofill);
+    // REG-UI-UNMAPPED-STRINGS (PR #10074 A->B-1): align fallback with
+    // regionHasFileBackedBytesAt so unmapped vmAddr=0 sections (.comment/.strtab)
+    // are never navigated as virtual addresses.
+    const target = fileBackedRegionForAddress(regions, addr);
     if (target) {
-      this.selectRegion(target, { silent: true });
+      const switched = !region || region.id !== target.id;
+      if (switched) this.selectRegion(target, { silent: true });
       if (!this.viewer.goToAddress(addr)) return false;
-      toast(t('toast.jumped', { name: target.name }));
+      if (switched) toast(t('toast.jumped', { name: target.name }));
       if (announce) this.flash(addr);
       if (history) this.navigation.visit(this.navigationEntry(addr, label));
       return true;

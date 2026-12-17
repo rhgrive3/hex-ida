@@ -102,6 +102,12 @@ function isCondBranchBase(base) {
   return c2 >= 97 && c2 <= 122 && c3 >= 97 && c3 <= 122;
 }
 
+/** Single source of truth for ARM64 immediate-target branch mnemonics (shared by viewer branch-target scanning). */
+export function isImmediateBranchMnemonic(mn) {
+  const base = String(mn || '').toLowerCase();
+  return BRANCH_IMM.has(base) || isCondBranchBase(base) || /^bc\.[a-z]{2}$/.test(base);
+}
+
 /**
  * 同じ 64bit 汎用レジスタか。
  *
@@ -130,13 +136,21 @@ function adrpPairedMemoryAddress(mem, addr, c) {
     ? (addr != null ? Boolean(c.isBranchTarget(addr)) : false)
     : Boolean(c.isBranchTarget);
   if (c.isRelocatableObject || branchTarget) return null;
-  if (addr != null && c.prev.address != null) {
-    try {
-      if (BigInt(c.prev.address) + 4n !== BigInt(addr)) return null;
-    } catch { return null; }
+  let prevAddr = null;
+  if (c.prev.address != null) {
+    try { prevAddr = BigInt(c.prev.address); } catch { return null; }
   }
-  if (addr != null && c.relocationFor?.(addr)) return null;
-  if (c.prev.address != null && c.relocationFor?.(c.prev.address)) return null;
+  if (addr != null) {
+    let curAddr;
+    try { curAddr = BigInt(addr); } catch { return null; }
+    if (prevAddr != null) {
+      if (prevAddr + 4n !== curAddr) return null;
+    } else if (curAddr >= 4n) {
+      prevAddr = curAddr - 4n;
+    }
+    if (c.relocationFor?.(curAddr)) return null;
+  }
+  if (prevAddr != null && c.relocationFor?.(prevAddr)) return null;
   if (!sameGeneralRegister(mem.base, parseOperands(c.prev.ops)[0])) return null;
   const page = referenceTarget('adrp', c.prev.ops);
   if (page == null) return null;

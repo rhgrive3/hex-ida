@@ -12,6 +12,10 @@
 // js/decompiler/ida-style.js.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { liftReexecutableLines, idaStyleLines } from '../js/decompiler/ida-style.js';
 
 const line = ([kind, indent, text]) => ({ kind, indent, text, row: null, addr: null, source: { addresses: [], rows: [] }, note: null });
@@ -165,3 +169,173 @@ test('REG-IDA-NESTED-DECL-KIND: looksLikeBodyDeclLine guards both shadow ambigui
   const out = texts(idaStyleLines(sample, { _engine: 'js', hideCompilePrelude: true }).lines).join('\n');
   assert.match(out, /if \( a1 > 2 \)\n\{/, `brace around decl-like stmt must not be elided:\n${out}`);
 });
+
+test('REG-IDA-NESTED-DECL-KIND / A-NEW-6 & A-NEW-7: pointer shadow without space keeps (uintptr_t) cast and multi-line prelude array initializer keeps kind decl', () => {
+  // A-NEW-6: `int *x` (no whitespace between `*` and `x`) shadowing `uint64_t x` must NOT strip `(uintptr_t)x >> 1`
+  const ptrShadow = [
+    { kind: 'sig', indent: 0, text: 'uint64_t f(uint64_t x)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'ctrl', indent: 1, text: '    if (x > 1) {' },
+    { kind: 'decl', indent: 2, text: '        int *x = (int *)0;' },
+    { kind: 'stmt', indent: 2, text: '        consume((uintptr_t)x >> 1);' },
+    { kind: 'ctrl', indent: 1, text: '    }' },
+    { kind: 'stmt', indent: 1, text: '    return x;' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+  const liftedShadow = texts(liftReexecutableLines(ptrShadow, {}).lines).join('\n');
+  assert.match(liftedShadow, /consume\(\(uintptr_t\)x >> 1\);/, `pointer shadow lost (uintptr_t) cast:\n${liftedShadow}`);
+
+  // A-NEW-7: multi-line prelude array initializer keeps kind: 'decl'
+  const multiInit = [
+    { kind: 'decl', indent: 0, text: 'static const uint8_t __hex_unk_seg[4] = {' },
+    { kind: 'decl', indent: 1, text: '    0x01, 0x02, 0x03, 0x04,' },
+    { kind: 'decl', indent: 0, text: '};' },
+    { kind: 'sig', indent: 0, text: 'uint64_t g(uint64_t a1)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'ctrl', indent: 1, text: '    if (a1) {' },
+    { kind: 'decl', indent: 2, text: '        _Alignas(16) uint8_t buf[16];' },
+    { kind: 'ctrl', indent: 1, text: '    }' },
+    { kind: 'stmt', indent: 1, text: '    return a1 + __hex_unk_seg[0];' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+  const liftedInit = liftReexecutableLines(multiInit, {}).lines;
+  const initBodyLine = liftedInit.find((l) => typeof l === 'object' && l.text.includes('0x01, 0x02'));
+  assert.equal(initBodyLine?.kind, 'decl', `prelude array initializer body must keep kind decl: ${JSON.stringify(initBodyLine)}`);
+  const outInitJs = texts(idaStyleLines(multiInit, { _engine: 'js', hideCompilePrelude: false }).lines).join('\n');
+  assert.match(outInitJs, /if \( a1 \)\n\{/, `_Alignas decl in if-body must keep braces (js):\n${outInitJs}`);
+  const outInitDefault = texts(idaStyleLines(multiInit, { hideCompilePrelude: false }).lines).join('\n');
+  assert.match(outInitDefault, /if \( a1 \)\n\{/, `_Alignas decl in if-body must keep braces (default):\n${outInitDefault}`);
+});
+
+test('REG-IDA-NESTED-DECL-KIND / A-NEW-7: C11/GNU declaration forms never lose braces in if/else/while/for (default & JS engines) and compile under clang-18/gcc -O2', () => {
+  const decls = [
+    ['_Alignas', '_Alignas(16) uint8_t aligned_buf[16];'],
+    ['__attribute__', '__attribute__((aligned(16))) uint8_t attr_buf[16];'],
+    ['_Thread_local', 'static _Thread_local int tls_slot;'],
+    ['_Atomic', '_Atomic int atomic_slot;'],
+    ['static', 'static int st_slot;'],
+    ['const', 'const int c_slot = 7;'],
+    ['volatile', 'volatile int v_slot = 3;'],
+    ['register', 'register int r_slot = 1;'],
+    ['typedef', 'typedef unsigned int local_u32;'],
+    ['struct', 'struct LocalS s_slot;'],
+    ['union', 'union LocalU u_slot;'],
+    ['enum', 'enum LocalE e_slot;'],
+    ['_Static_assert', '_Static_assert(sizeof(uint64_t) == 8, "u64");'],
+  ];
+
+  const sample = [
+    { kind: 'decl', indent: 0, text: 'struct LocalS { int f; };' },
+    { kind: 'decl', indent: 0, text: 'union LocalU { int f; };' },
+    { kind: 'decl', indent: 0, text: 'enum LocalE { E0 = 0 };' },
+    { kind: 'sig', indent: 0, text: 'uint64_t h(uint64_t a1)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'decl', indent: 1, text: '    uint64_t acc = a1;' },
+  ];
+  decls.forEach(([, declText], idx) => {
+    const cond = `a1 == ${idx + 1}`;
+    if (idx % 4 === 0) {
+      sample.push({ kind: 'ctrl', indent: 1, text: `    if (${cond}) {` });
+      sample.push({ kind: 'decl', indent: 2, text: `        ${declText}` });
+      sample.push({ kind: 'ctrl', indent: 1, text: '    }' });
+    } else if (idx % 4 === 1) {
+      sample.push({ kind: 'ctrl', indent: 1, text: `    if (${cond}) {` });
+      sample.push({ kind: 'stmt', indent: 2, text: '        acc += 1;' });
+      sample.push({ kind: 'ctrl', indent: 1, text: '    } else {' });
+      sample.push({ kind: 'decl', indent: 2, text: `        ${declText}` });
+      sample.push({ kind: 'ctrl', indent: 1, text: '    }' });
+    } else if (idx % 4 === 2) {
+      sample.push({ kind: 'ctrl', indent: 1, text: `    while (${cond}) {` });
+      sample.push({ kind: 'decl', indent: 2, text: `        ${declText}` });
+      sample.push({ kind: 'ctrl', indent: 1, text: '    }' });
+    } else {
+      sample.push({ kind: 'ctrl', indent: 1, text: `    for (uint64_t i = 0; i < 0; ++i) {` });
+      sample.push({ kind: 'decl', indent: 2, text: `        ${declText}` });
+      sample.push({ kind: 'ctrl', indent: 1, text: '    }' });
+    }
+  });
+  // Negative control: ordinary single statement still has braces elided
+  sample.push({ kind: 'ctrl', indent: 1, text: '    if (a1 == 99) {' });
+  sample.push({ kind: 'stmt', indent: 2, text: '        acc += 9;' });
+  sample.push({ kind: 'ctrl', indent: 1, text: '    }' });
+  sample.push({ kind: 'stmt', indent: 1, text: '    return acc;' });
+  sample.push({ kind: 'ctrl', indent: 0, text: '}' });
+
+  for (const opts of [{ hideCompilePrelude: false }, { _engine: 'js', hideCompilePrelude: false }]) {
+    const outLines = texts(idaStyleLines(sample, opts).lines);
+    const outText = outLines.join('\n');
+    for (const [label, declText] of decls) {
+      const marker = label === '_Static_assert'
+        ? '_Static_assert('
+        : label === 'typedef'
+          ? 'typedef unsigned int local_u32;'
+          : declText.split(/\s+/).find((w) => /_slot|_buf/.test(w)).replace(/[;\[].*$/, '');
+      const lineIdx = outLines.findIndex((l) => l.includes(marker));
+      assert.ok(lineIdx > 0, `missing ${label} declaration in output (${JSON.stringify(opts)}):\n${outText}`);
+      assert.equal(outLines[lineIdx - 1], '{', `${label} declaration lost opening brace (${JSON.stringify(opts)}):\n${outText}`);
+      assert.equal(outLines[lineIdx + 1], '}', `${label} declaration lost closing brace (${JSON.stringify(opts)}):\n${outText}`);
+    }
+    // Negative control: ordinary single-statement `if ( a1 == 99 )` elides braces
+    assert.match(outText, /if \( a1 == 99 \)\nacc \+= 9;/, `negative control failed (${JSON.stringify(opts)}):\n${outText}`);
+  }
+
+  // Compile lifted reexecutable output with both clang-18 -O2 and gcc -O2
+  const liftedCode = `#include <stdint.h>\n${texts(liftReexecutableLines(sample, {}).lines).join('\n')}\n`;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ida-nested-decl-'));
+  try {
+    const cPath = path.join(tmpDir, 'nested_decl.c');
+    const objPath = path.join(tmpDir, 'nested_decl.o');
+    fs.writeFileSync(cPath, liftedCode, 'utf8');
+    for (const cc of ['clang-18', 'gcc']) {
+      execFileSync(cc, ['-std=c11', '-O2', '-c', '-Wall', '-Wextra', '-Wno-unused-variable', '-Wno-unused-local-typedefs', '-Wno-unused-local-typedef', cPath, '-o', objPath], {
+        stdio: 'pipe',
+      });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('REG-IDA-NESTED-DECL-KIND / A-R2-6: single-line inline block shadow and function-pointer shadow preserve (uintptr_t) in both liftReexecutableLines and idaStyleLines', () => {
+  const inlineShadow = [
+    { kind: 'sig', indent: 0, text: 'uint64_t f_inline(uint64_t x)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'stmt', indent: 1, text: '    if (x > 1) { int *x = (int *)0; consume((uintptr_t)x >> 1); }' },
+    { kind: 'stmt', indent: 1, text: '    return x;' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+  const fnPtrShadow = [
+    { kind: 'sig', indent: 0, text: 'uint64_t f_fnptr(uint64_t x)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'ctrl', indent: 1, text: '    if (x > 1) {' },
+    { kind: 'decl', indent: 2, text: '        void (*x)(void) = 0;' },
+    { kind: 'stmt', indent: 2, text: '        consume((uintptr_t)x >> 1);' },
+    { kind: 'ctrl', indent: 1, text: '    }' },
+    { kind: 'stmt', indent: 1, text: '    return x;' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+
+  const compiledBodies = [];
+  for (const [label, sample] of [['inline', inlineShadow], ['fnptr', fnPtrShadow]]) {
+    const lifted = texts(liftReexecutableLines(sample, {}).lines).join('\n');
+    assert.match(lifted, /consume\(\(uintptr_t\)x >> 1\);/, `${label} liftReexecutableLines lost (uintptr_t):\n${lifted}`);
+    compiledBodies.push(lifted);
+    for (const opts of [{ hideCompilePrelude: true }, { _engine: 'js', hideCompilePrelude: true }]) {
+      const styled = texts(idaStyleLines(sample, opts).lines).join('\n');
+      assert.match(styled, /consume\(\((?:uintptr_t|unsigned __int64)\)x >> 1\);/, `${label} idaStyleLines (${JSON.stringify(opts)}) lost pointer-to-int cast:\n${styled}`);
+    }
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ida-shadow-r2-'));
+  try {
+    const cPath = path.join(tmpDir, 'shadow.c');
+    const objPath = path.join(tmpDir, 'shadow.o');
+    fs.writeFileSync(cPath, `#include <stdint.h>\nextern void consume(uint64_t);\n${compiledBodies.join('\n\n')}\n`, 'utf8');
+    for (const cc of ['clang-18', 'gcc']) {
+      execFileSync(cc, ['-std=c11', '-O2', '-c', '-Wall', '-Wextra', cPath, '-o', objPath], { stdio: 'pipe' });
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

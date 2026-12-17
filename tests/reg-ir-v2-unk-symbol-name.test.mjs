@@ -158,8 +158,58 @@ test('REG-IR-V2-UNK-SYMBOL-NAME: scalar arithmetic (*(T *)unk_X + 1, - 5, += 1) 
     'return *(uint32_t *)unk_2203a8 + 1;',
     'return *(uint32_t *)unk_2203a8 - 5;',
     '*(uint32_t *)unk_2203a8 += 1; return 0;',
+    // A-NEW-8: double-cast scalar dereference keeps unk_ spelling
+    'return *(uint32_t *)(uintptr_t)unk_2203a8;',
+    '*(uint64_t *)(void *)(uintptr_t)unk_2203a8 = 1; return 0;',
   ]) {
     const text = `#define unk_2203a8 (__hex_unk_seg_2203a0 + 8)\nuint32_t f(void) { ${expr} }`;
     assert.equal(nameIrV2UnkGlobals(text, sym), text, expr);
   }
 });
+
+test('REG-IR-V2-UNK-SYMBOL-NAME / A-NEW-8: skips priority/post-void reloc ctors and refuses math/stdint macros', () => {
+  const sym = (map) => (a) => map[BigInt(a)] ?? null;
+  for (const ctorHead of [
+    'static __attribute__((constructor(101))) void __hex_reloc_unk_2203a0(void) {',
+    'static void __attribute__((constructor(101))) __hex_reloc_unk_2203a0(void) {',
+  ]) {
+    const src = [
+      '_Alignas(16) static uint8_t unk_2203a0[16] = { 0 };',
+      ctorHead,
+      '    __builtin_memcpy(unk_2203a0 + 0, &p0, sizeof(p0));',
+      '}',
+      'uint64_t f(void) { return *(uint64_t *)unk_2203a0; }',
+    ].join('\n');
+    assert.equal(nameIrV2UnkGlobals(src, sym({ 0x2203a0n: 'gScalar' })), src, ctorHead);
+  }
+  const arrSrc = '#define unk_220368 (__hex_unk_seg_220368 + 8)\nvoid f(int i) { ((uint32_t*)unk_220368)[i] = 1; }';
+  for (const macro of ['isnan', 'isinf', 'isfinite', 'signbit', 'M_PI', 'INT32_C', 'FP_NAN']) {
+    assert.equal(nameIrV2UnkGlobals(arrSrc, sym({ 0x220368n: macro })), arrSrc, `macro ${macro} must be rejected`);
+  }
+});
+
+test('REG-IR-V2-UNK-SYMBOL-NAME / A-R2-3, A-R2-4, A-R2-7, B->A-1: shared POSIX/macro filter, parenthesized scalar cast, and linear-time relocCtorStartRe', () => {
+  const sym = (map) => (a) => map[BigInt(a)] ?? null;
+  const arrSrc = '#define unk_220368 (__hex_unk_seg_220368 + 8)\nvoid f(int i) { ((uint32_t*)unk_220368)[i] = 1; }';
+  for (const reserved of ['INT_MAX', 'CHAR_BIT', 'open', 'time', 'div', 'abs', 'link', 'index', 'unknown']) {
+    assert.equal(nameIrV2UnkGlobals(arrSrc, sym({ 0x220368n: reserved })), arrSrc, `reserved ${reserved} must be rejected`);
+  }
+  // A-R2-4: real user names like `sub_total` / `loc_count` are allowed.
+  assert.match(nameIrV2UnkGlobals(arrSrc, sym({ 0x220368n: 'sub_total' })), /\bsub_total\b/);
+
+  // A-R2-7: parenthesized cast scalar deref `*(uint32_t *)((uintptr_t)unk_2203a8)` keeps unk_ spelling,
+  // while offset `*(uint32_t *)((uintptr_t)unk_2203a8 + 4)` still renames.
+  const parenScalar = '#define unk_2203a8 (__hex_unk_seg_2203a0 + 8)\nuint32_t f(void) { return *(uint32_t *)((uintptr_t)unk_2203a8); }';
+  assert.equal(nameIrV2UnkGlobals(parenScalar, sym({ 0x2203a8n: 'gA' })), parenScalar);
+  const offsetAddr = '#define unk_2203a8 (__hex_unk_seg_2203a0 + 8)\nuint32_t f(void) { return *(uint32_t *)((uintptr_t)unk_2203a8 + 4); }';
+  assert.match(nameIrV2UnkGlobals(offsetAddr, sym({ 0x2203a8n: 'gArr' })), /\bgArr\b/);
+
+  // B->A-1: linear-time relocCtorStartRe (no exponential backtracking on long __attribute__((...)) non-reloc signature)
+  const longAttr = `static __attribute__((${'noinline, '.repeat(400)}unused)) void other_helper(void) {}\n${arrSrc}`;
+  const t0 = performance.now();
+  const out = nameIrV2UnkGlobals(longAttr, sym({ 0x220368n: 'gBuf' }));
+  const elapsedMs = performance.now() - t0;
+  assert.match(out, /\bgBuf\b/);
+  assert.ok(elapsedMs < 200, `relocCtorStartRe took too long (${elapsedMs.toFixed(1)}ms)`);
+});
+

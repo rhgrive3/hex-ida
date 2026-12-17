@@ -180,8 +180,10 @@ export function findGlobals(symbols, program, regions, opts) {
   const o = opts || {};
   const limit = finiteOr(o.limit || 300, 300);
   const minRefs = finiteOr(o.minRefs || 2, 2);
+  const namedOnly = o.namedOnly === true;
+  const includeRefs = o.includeRefs !== false;
   const graph = program?.graphCompleteness || null;
-  const relationSupported = !!program && program.unsupported !== true && graph?.supported !== false;
+  const relationSupported = includeRefs && !!program && program.unsupported !== true && graph?.supported !== false;
   const relationComplete = relationSupported && (graph ? graph.refsComplete === true : program?.completeness?.complete !== false && !program?.refsCapped);
   const relationReason = relationSupported
     ? (relationComplete ? null : program?.queryIncompleteReason || graph?.reasons?.[0] || 'program-relations-partial')
@@ -210,12 +212,13 @@ export function findGlobals(symbols, program, regions, opts) {
       for (const s of symbols.symbolList({ region: span, kind: 0, max: scanMax })) {
         // ELF ARM/AArch64 mapping symbols ($d, $x, $d.4, ...) mark code/data
         // boundaries; they are not variables.
-        if (typeof s.name === 'string' && /^\$[adtx](?:\.|$)/.test(s.name)) continue;
+        const rawName = (typeof symbols.nameAt === 'function' ? symbols.nameAt(s.addr) : null) || s.name;
+        if (typeof rawName === 'string' && /^\$[adtx](?:\.|$)/.test(rawName)) continue;
         if (seen.has(s.addr.toString())) continue;
         seen.add(s.addr.toString());
         const refSites = relationSupported ? program.refSitesTo(s.addr, 8n, 200) : null;
         out.push({
-          addr: s.addr, name: s.name, readable: readableName(s.name),
+          addr: s.addr, name: rawName, readable: readableName(rawName),
           region: r.name,
           refs: refSites ? refSites.length : null,
           refsComplete: refSites ? refSites.complete === true : false,
@@ -226,10 +229,51 @@ export function findGlobals(symbols, program, regions, opts) {
       }
       if (out.length >= limit) break;
     }
+    // REG-ELF-DATA-GLOBALS (PR #10074 B-R2-3 / A->B-3): include user-renamed
+    // addresses in data/BSS/rodata sections that had no original symbol table
+    // entry, accepting either Map or plain-object renames consistently.
+    const renameEntries = symbols.renames instanceof Map
+      ? [...symbols.renames.entries()]
+      : (symbols.renames && typeof symbols.renames === 'object' ? Object.entries(symbols.renames) : null);
+    if (out.length < limit && renameEntries && renameEntries.length > 0 && dataRegions.length > 0) {
+      const regionSpans = dataRegions.map((r) => {
+        const lo = toBigIntOrZero(r.vmAddr);
+        return { r, lo, hi: lo + toBigIntOrZero(r.declaredSize ?? r.size ?? 0n) };
+      });
+      for (const [addrKey, renameVal] of renameEntries) {
+        if (out.length >= limit) break;
+        const rawName = typeof renameVal === 'string' ? renameVal.trim() : '';
+        if (!rawName || /^\$[adtx](?:\.|$)/.test(rawName)) continue;
+        let addr = null;
+        if (typeof addrKey === 'bigint') addr = addrKey >= 0n ? addrKey : null;
+        else if (typeof addrKey === 'number') addr = Number.isSafeInteger(addrKey) && addrKey >= 0 ? BigInt(addrKey) : null;
+        else if (typeof addrKey === 'string') {
+          const trimmed = addrKey.trim();
+          if (/^(?:0|[1-9][0-9]*|0[xX][0-9a-fA-F]+)$/.test(trimmed)) addr = BigInt(trimmed);
+        }
+        if (addr == null) continue;
+        const key = addr.toString();
+        if (seen.has(key)) continue;
+        const owner = regionSpans.find((x) => addr >= x.lo && addr < x.hi);
+        if (!owner) continue;
+        seen.add(key);
+        const refSites = relationSupported ? program.refSitesTo(addr, 8n, 200) : null;
+        out.push({
+          addr, name: rawName, readable: readableName(rawName),
+          region: owner.r.name,
+          refs: refSites ? refSites.length : null,
+          refsComplete: refSites ? refSites.complete === true : false,
+          relationSupported, relationComplete: refSites ? refSites.complete === true : false, relationReason,
+          named: true,
+        });
+      }
+    }
   }
 
   /* 2. よく参照されている名前なしの置き場 */
-  if (relationSupported && out.length < limit) {
+  // REG-ELF-DATA-GLOBALS (PR #10074 U27): namedOnly skips scanning program.refCount
+  // (up to 2M refs) when callers only need named data symbols for search.
+  if (!namedOnly && relationSupported && out.length < limit) {
     const hotRegions = dataRegions.filter((r) => !ELF_PE_READONLY_DATA_SECTION_RE.test(String(r.section || '')));
     const hot = hotDataAddresses(program, hotRegions, limit - out.length, minRefs);
     for (const h of hot) {
@@ -245,7 +289,9 @@ export function findGlobals(symbols, program, regions, opts) {
     }
   }
 
-  out.sort((a, b) => Number(b.refs ?? -1) - Number(a.refs ?? -1));
+  if (includeRefs) {
+    out.sort((a, b) => Number(b.refs ?? -1) - Number(a.refs ?? -1));
+  }
   Object.defineProperties(out, {
     relationSupported:{value:relationSupported,enumerable:false,configurable:true},
     relationComplete:{value:relationComplete,enumerable:false,configurable:true},
