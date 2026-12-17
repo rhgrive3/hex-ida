@@ -3672,6 +3672,23 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
           .map((g) => [g.name, mixedWidthStorageBytes(g.maxSize)]),
       ),
   };
+  // PR #10074 (tests/phase8/provenance/address-load-selection-history.test.mjs
+  // "a symbol callback inside the selected store operand cannot bind changed
+  // input views"): the named-global conflict re-render below starts a fresh
+  // state on the same IR. When the first pass saw an observed input change
+  // under a symbol/type callback (a stale/unavailable observation), that
+  // mutation has already happened, so the re-render's fresh snapshots would
+  // certify the perturbed graph as `producer-bound`. Inherit the first pass's
+  // incompleteness and, for perturbation reasons, bind no new histories.
+  const priorBindingReasons = rawOpts._priorExpressionBindingReasons;
+  if (Array.isArray(priorBindingReasons) && priorBindingReasons.length) {
+    const budget = consumerObservationBudget(state);
+    for (const reason of priorBindingReasons) budget.reasons.add(reason);
+    if (priorBindingReasons.some((reason) => /-(?:unavailable|stale)$/.test(String(reason)))) {
+      budget.consumers = 0;
+      budget.edges = 0;
+    }
+  }
   // Phase 8 runs as its own stage with its own declared budget, before the
   // representation passes. It observes canonical semantic facts and publishes a
   // frozen ledger or publishes nothing; it never mutates `state` beyond
@@ -3876,8 +3893,10 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
       if (state.mixedWidthNamedGlobals.get(gName) !== sz) { needsMixedRerender = true; break; }
     }
     if (forceUnnamedBoth.size || forceUnnamedValues.size || needsMixedRerender) {
+      const priorReasons = [...(advanced.expressionBindingBudget?.reasons ?? [])];
       return enhanceSemanticDecompilation(result, model, {
         ...rawOpts,
+        ...(priorReasons.length ? { _priorExpressionBindingReasons: priorReasons } : {}),
         ...(forceUnnamedBoth.size ? { _forceUnnamedGlobals: forceUnnamedBoth } : {}),
         ...(forceUnnamedValues.size ? { _forceUnnamedValueGlobals: forceUnnamedValues } : {}),
         ...(mixedNamed.size ? { _mixedWidthNamedGlobals: mixedNamed } : {}),

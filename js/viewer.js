@@ -12,8 +12,7 @@ import { addrText, bytesHex, bytesAscii, mnemonicClass } from './format.js';
 import { EMPTY_INDEX } from './symbols.js';
 import { lang } from './i18n.js';
 import { uiRoot } from './ui-root.js';
-import { instructionCategory, instructionNote, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
-import { isImmediateBranchMnemonic } from './arm64.js';
+import { instructionCategory, instructionNote, isImmediateBranchInstruction, supportsBeginnerInstructionNotes } from './viewer/architecture-presentation.js';
 import { VariableInstructionIndex } from './viewer/variable-instruction-index.js';
 
 const WINDOW_PX = 6_000_000;
@@ -597,8 +596,9 @@ export class CodeViewer {
     if (!asmEntry || !Array.isArray(asmEntry.mn) || !Array.isArray(asmEntry.ops)) return null;
     if (!asmEntry._branchTargets) {
       const targets = new Set();
+      const arch = this.architectureId();
       for (let i = 0; i < asmEntry.mn.length; i++) {
-        if (!isImmediateBranchMnemonic(asmEntry.mn[i])) continue;
+        if (!isImmediateBranchInstruction(arch, asmEntry.mn[i])) continue;
         const opsStr = String(asmEntry.ops[i] || '');
         const lastOp = opsStr.split(',').pop()?.trim() || '';
         const m = /^#?0x([0-9a-fA-F]+)$/.exec(lastOp);

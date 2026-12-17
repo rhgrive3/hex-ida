@@ -508,8 +508,12 @@ function collectKnownSymbolBounds(result, options, knownNamedGlobalAddresses) {
     const b = cachedBoundsForCollection(col);
     if (b) cachedCols.push(b);
   }
-  for (const ev of result?.globalEvidence || []) {
-    if (ev && typeof ev === 'object') addLocal(ev.address, ev.size);
+  // PR #10074 (closure-faithful-hygiene tests 3-4): result.globalEvidence may
+  // be an Array, a Map, or a plain keyed Object; iterating it directly threw
+  // "object is not iterable" for the keyed forms, so read it through the same
+  // normalizer mergeClosureBinaryGlobalEvidence uses (non-mutating).
+  for (const ev of globalEvidenceItems(result?.globalEvidence)) {
+    if (ev && typeof ev === 'object') addLocal(ev.address ?? ev.addr, ev.size);
   }
   const localSortedAddrs = [...localSymAddrs].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const sizeAt = (addr) => {
@@ -4488,21 +4492,33 @@ function normalizeKeyedEvidenceEntry(key, value) {
   return copy;
 }
 
-function mergeClosureBinaryGlobalEvidence(existing, additions) {
-  const merged = [];
+/**
+ * Normalized, non-mutating view of result.globalEvidence, which callers may
+ * supply as an Array of entries, a Map, or a plain Object keyed by address or
+ * C identifier.
+ * @param {unknown} existing
+ * @returns {any[]}
+ */
+function globalEvidenceItems(existing) {
+  const items = [];
   if (Array.isArray(existing)) {
-    for (const item of existing) merged.push(item);
+    for (const item of existing) items.push(item);
   } else if (existing instanceof Map) {
     for (const [k, v] of existing.entries()) {
       const normalized = normalizeKeyedEvidenceEntry(k, v);
-      if (normalized) merged.push(normalized);
+      if (normalized) items.push(normalized);
     }
   } else if (existing && typeof existing === 'object') {
     for (const [k, v] of Object.entries(existing)) {
       const normalized = normalizeKeyedEvidenceEntry(k, v);
-      if (normalized) merged.push(normalized);
+      if (normalized) items.push(normalized);
     }
   }
+  return items;
+}
+
+function mergeClosureBinaryGlobalEvidence(existing, additions) {
+  const merged = globalEvidenceItems(existing);
   const seenNames = new Set();
   const seenAddrs = new Set();
   for (const item of merged) {

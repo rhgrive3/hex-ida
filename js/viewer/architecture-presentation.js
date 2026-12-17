@@ -1,4 +1,4 @@
-import { brief, categoryOf, explain } from '../arm64.js';
+import { brief, categoryOf, explain, isImmediateBranchMnemonic } from '../arm64.js';
 
 function normalizeArchitecture(value) { return String(value || '').trim().toLowerCase(); }
 
@@ -34,4 +34,18 @@ export function instructionNote(architecture, { mnemonic, operands, address, sty
 export function supportsBeginnerInstructionNotes(architecture) {
   const arch = normalizeArchitecture(architecture);
   return arch === 'arm64' || arch === 'arm64e';
+}
+
+/**
+ * Whether `mnemonic` is a direct, immediate-target branch for `architecture`.
+ * PR #10074 (tests/phase5/viewer/fixed-width-regression.test.mjs): the viewer
+ * must reach ARM64 mnemonic knowledge only through this owned presentation
+ * boundary, never by importing ../arm64.js directly.
+ * @param {string} architecture
+ * @param {string} mnemonic
+ */
+export function isImmediateBranchInstruction(architecture, mnemonic) {
+  const arch = normalizeArchitecture(architecture);
+  if (arch !== 'arm64' && arch !== 'arm64e') return false;
+  return isImmediateBranchMnemonic(mnemonic);
 }
