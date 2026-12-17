@@ -353,6 +353,97 @@ async function runTestController(args) {
   return runFinalHeadAdmissionController(args);
 }
 
+// #9993, GitHub status 61788122190: this optional review was NOT RUN.
+// Keep the observed publisher, URLs and description; substitute the test SHA.
+const sizeScope = { owner: 'rhgrive3', repo: 'hex-ida', pullNumber: 9993 };
+const refused = {
+  ...status('Devin Review', 'failure', T1), id: 61788122190,
+  creator: { login: 'devin-ai-integration[bot]', id: 158243242, type: 'Bot' },
+  description: 'Review skipped: diff exceeds the size limit',
+  url: `https://api.github.com/repos/rhgrive3/hex-ida/statuses/${HEAD}`,
+  target_url: 'https://app.devin.ai/review/rhgrive3/hex-ida/pull/9993',
+};
+const analyzing = { ...refused, id: 61788114885, created_at: T0, updated_at: T0, state: 'pending', description: 'Analyzing your changes' };
+const withDevin = (...rows) => [...greenStatuses(), ...rows];
+
+test('#9993 records size non-execution separately, never as successful CI or review', () => {
+  const statuses = withDevin(analyzing, refused);
+  const result = evaluate({ ...sizeScope, statuses });
+  assert.equal(result.state, 'success');
+  assert.match(result.description, /Devin review NOT RUN/);
+  assert.equal(result.evidence.devinSizeSkippedStatusId, refused.id);
+  assert.equal(result.evidence.ciStatusCount, greenStatuses().length);
+  assert.equal(result.evidence.exactAutoApprovalCount, 0);
+  assert.equal(refused.state, 'failure');
+  for (const scope of [{}, { ...sizeScope, owner: 'another' }, { ...sizeScope, repo: 'another' },
+    { ...sizeScope, pullNumber: 9992 }, { ...sizeScope, pullNumber: '9993' }, { ...sizeScope, headSha: OTHER }]) {
+    assert.equal(evaluate({ ...scope, statuses }).state, 'failure');
+  }
+});
+
+test('#9993 rejects unproven identity, replay, ambiguous histories and real failures', () => {
+  for (const patch of [
+    { creator: undefined }, { creator: { ...refused.creator, id: '158243242' } },
+    { creator: { ...refused.creator, id: 1 } }, { creator: { ...refused.creator, login: 'another[bot]' } },
+    { creator: { ...refused.creator, type: 'User' } }, { context: 'Devin Review ' },
+    { id: 0 }, { id: String(refused.id) }, { created_at: 'bad', updated_at: 'bad' },
+    { url: refused.url.replace(HEAD, OTHER) }, { target_url: refused.target_url + '0' },
+    { target_url: refused.target_url.replace('app.devin.ai', 'example.com') },
+    { state: 'error' }, { description: 'Review failed' }, { description: refused.description + '.' },
+    { description: 'Review skipped: service error' },
+  ]) {
+    const result = evaluate({ ...sizeScope, statuses: withDevin({ ...refused, ...patch }) });
+    assert.equal(result.state, 'failure', JSON.stringify(patch));
+    assert.equal(result.evidence.devinSizeSkippedStatusId, null);
+  }
+  for (const conflict of [refused, { ...refused, id: 2 }, { ...refused, id: 3, state: 'success' },
+    { ...refused, id: 4, state: 'pending' }, { ...analyzing, state: 'failure' }, { ...analyzing, state: 'error' }]) {
+    for (const rows of [[refused, conflict], [conflict, refused]]) {
+      assert.equal(evaluate({ ...sizeScope, statuses: withDevin(...rows) }).state, 'failure');
+    }
+  }
+  assert.equal(evaluate({ ...sizeScope, statuses: withDevin(refused, { ...analyzing, created_at: T2, updated_at: T2 }) }).state, 'pending');
+});
+
+test('#9993 size refusal never clears a required signal, actual review, or unrelated CI failure', () => {
+  const input = { ...sizeScope, statuses: withDevin(refused) };
+  for (const patch of [
+    { requiredStatusContexts: [...REQUIRED_STATUS_CONTEXTS, 'Devin Review'] },
+    { unresolvedReviewThreads: 1 },
+    { reviews: [{ user: { login: 'reviewer' }, state: 'CHANGES_REQUESTED', submitted_at: T1 }] },
+    { reviews: [{ user: refused.creator, state: 'COMMENTED', commit_id: HEAD }] },
+    { statuses: withDevin(refused, status('Other', 'failure')) },
+    { checkRuns: [...greenChecks(), check('Devin Review', { conclusion: 'failure' })] },
+    { checkRuns: [check('fast', { conclusion: 'skipped' }), check(REQUIRED_CHECK_RUN_NAMES[1])] },
+  ]) assert.equal(evaluate({ ...input, ...patch }).state, 'failure');
+  assert.equal(evaluate({ ...input, statuses: [refused] }).state, 'pending');
+});
+
+test('#9993 controller binds the refusal to one open PR and reconfirms the status ID', async () => {
+  const pr = { ...openPr(), number: 9993 };
+  const context = { ...ctx('pull_request_review', { pull_request: pr }), repo: { owner: sizeScope.owner, repo: sizeScope.repo } };
+  const start = withDevin(analyzing, refused);
+  const changed = withDevin({ ...refused, id: refused.id + 1 });
+  const failed = withDevin({ ...refused, description: 'Review failed' });
+  for (const [seq, shared, expected, reads] of [
+    [[start], false, 'success', 2], [[start, failed], false, 'failure', 2],
+    [[start, changed], false, 'success', 3], [[start, changed, start, changed], false, 'pending', 4],
+    [[start], true, 'failure', 2],
+  ]) {
+    const fake = fakeGithub({ pr, statusesSeq: seq, checksSeq: [greenChecks()] });
+    const paginate = fake.github.paginate;
+    let lookups = 0;
+    fake.github.paginate = async (method, params) => {
+      if (method === fake.github.rest.pulls.list && ++lookups === 2 && shared) return [pr, openPr()];
+      return paginate(method, params);
+    };
+    await runFinalHeadAdmissionController({ github: fake.github, context, core: quietCore });
+    assert.equal(fake.calls.statuses, reads);
+    assert.deepEqual(fake.published.map(row => row.state), [expected]);
+    if (expected === 'success') assert.match(fake.published[0].description, /Devin review NOT RUN/);
+  }
+});
+
 test('octokit paginate normalisation: the retired map-function form yields [] (bug reproduction)', async () => {
   // @octokit/plugin-paginate-rest replaces response.data with the namespaced
   // array before calling the map function, so `.data.check_runs` is undefined.

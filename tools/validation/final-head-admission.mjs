@@ -102,6 +102,39 @@ function isCodeRabbitStatus(status) {
   return string(status?.context).trim().toLowerCase() === CODERABBIT_STATUS_CONTEXT;
 }
 
+// EP-035 / #9993: status 61788122190 is a size refusal, not a review
+// verdict. Only the exact, authenticated non-execution record may be advisory.
+// See the #9993 cases in tests/ci/final-head-admission-controller.test.mjs.
+function devinSizeRefusal({ owner, repo, pullNumber, headSha, statuses, latest, requiredContexts, reviews }) {
+  const context = 'Devin Review';
+  const login = 'devin-ai-integration[bot]';
+  if (owner !== 'rhgrive3' || repo !== 'hex-ida' || pullNumber !== 9993
+    || requiredContexts.some(name => name.toLowerCase() === context.toLowerCase())
+    || reviews.some(review => reviewAuthor(review) === login && (!review.commit_id || review.commit_id === headSha))) {
+    return null;
+  }
+
+  const isDevin = item => string(item?.context).trim().toLowerCase() === context.toLowerCase();
+  const candidates = latest.filter(isDevin);
+  if (candidates.length !== 1 || candidates[0].state !== 'failure') return null;
+  // Never let a refusal mask a real failure on this head, an untrusted
+  // publisher, a record from a different PR, or an ambiguous status history.
+  const seen = new Set();
+  for (const item of statuses.filter(isDevin)) {
+    if (item.context !== context || item.creator?.id !== 158243242
+      || item.creator.login !== login || item.creator.type !== 'Bot'
+      || item.url !== `https://api.github.com/repos/rhgrive3/hex-ida/statuses/${headSha}`
+      || item.target_url !== 'https://app.devin.ai/review/rhgrive3/hex-ida/pull/9993'
+      || !Number.isSafeInteger(item.id) || item.id <= 0 || seen.has(item.id)
+      || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(string(item.created_at))
+      || item.created_at !== item.updated_at || !evidenceTime(item)
+      || !(item.state === 'pending' || (item.state === 'failure'
+        && item.description === 'Review skipped: diff exceeds the size limit'))) return null;
+    seen.add(item.id);
+  }
+  return candidates[0];
+}
+
 function isAdmissionCheck(check) {
   return string(check?.name) === FINAL_HEAD_ADMISSION_CHECK_NAME
     || string(check?.name) === FINAL_HEAD_ADMISSION_SWEEP_CHECK_NAME
@@ -267,7 +300,7 @@ function reasonList(values) {
 }
 
 export function evaluateFinalHeadAdmission({
-  headSha,
+  headSha, owner, repo, pullNumber,
   reviews = [],
   statuses = [],
   checkRuns = [],
@@ -301,8 +334,7 @@ export function evaluateFinalHeadAdmission({
   if (activeFormalChangesRequested(reviews)) blockers.push('active GitHub changes-requested review');
   if (Number(unresolvedReviewThreads) > 0) blockers.push(`${Number(unresolvedReviewThreads)} unresolved review thread(s)`);
 
-  // External review providers remain advisory. Their absence, pending state,
-  // skipped/rate-limited result, or failure does not affect admission.
+  // CodeRabbit remains advisory. Other providers are not exempt by name.
   const advisoryReviewEvidence = [
     ...latest.filter(isCodeRabbitStatus).map((item) => ({ kind: 'status', item })),
     ...checkRuns.filter(isCodeRabbitCheck).map((item) => ({ kind: 'check', item })),
@@ -350,7 +382,8 @@ export function evaluateFinalHeadAdmission({
     }
   }
 
-  const ciStatuses = latest.filter((status) => !isAdmissionStatus(status) && !isCodeRabbitStatus(status));
+  const sizeRefusal = devinSizeRefusal({ owner, repo, pullNumber, headSha, statuses, latest, requiredContexts, reviews });
+  const ciStatuses = latest.filter((status) => !isAdmissionStatus(status) && !isCodeRabbitStatus(status) && status !== sizeRefusal);
   const ciChecks = currentChecks.filter((check) => !isAdmissionCheck(check) && !isCodeRabbitCheck(check));
   if (ciStatuses.length + ciChecks.length === 0) {
     pending.push('missing exact-head CI evidence');
@@ -375,7 +408,7 @@ export function evaluateFinalHeadAdmission({
   const uniquePending = reasonList(pending);
   const state = uniqueBlockers.length > 0 ? 'failure' : uniquePending.length > 0 ? 'pending' : 'success';
   const description = state === 'success'
-    ? 'Required CI and review gates are clear'
+    ? (sizeRefusal ? 'Required gates clear; Devin review NOT RUN (diff size limit)' : 'Required CI and review gates are clear')
     : state === 'failure'
       ? uniqueBlockers[0]
       : uniquePending[0];
@@ -398,6 +431,7 @@ export function evaluateFinalHeadAdmission({
       missingRequiredCheckCount,
       unresolvedReviewThreads: Number(unresolvedReviewThreads) || 0,
       codeRabbitEvidenceCount: advisoryReviewEvidence.length,
+      devinSizeSkippedStatusId: sizeRefusal?.id ?? null,
       ciStatusCount: ciStatuses.length,
       ciCheckCount: ciChecks.length,
     }),
@@ -628,6 +662,7 @@ function writeSummary(core, pr, headSha, result) {
     .addRaw(`Missing required check runs: ${result.evidence.missingRequiredCheckCount}\n`)
     .addRaw(`Unresolved review threads: ${result.evidence.unresolvedReviewThreads}\n`)
     .addRaw(`CodeRabbit evidence: ${result.evidence.codeRabbitEvidenceCount}\n`)
+    .addRaw(`Devin size refusal (NOT RUN), if any: ${result.evidence.devinSizeSkippedStatusId ?? '(none)'}\n`)
     .addRaw(`CI statuses/checks: ${result.evidence.ciStatusCount}/${result.evidence.ciCheckCount}\n`)
     .addRaw(`Blockers: ${result.blockers.join(' | ') || '(none)'}\n`)
     .addRaw(`Pending: ${result.pending.join(' | ') || '(none)'}\n`);
@@ -715,10 +750,22 @@ export async function admitPullRequest({
     }
     const completedLineages = new Map(); // Scoped to this exact admission evaluation.
     let evidence = await readCiEvidence(github, { owner, repo, headSha, completedLineages });
-    const evaluate = (snapshot) => evaluateFinalHeadAdmission({
-      headSha, ...reviewEvidence, ...config, ...snapshot,
-    });
-    let result = evaluate(evidence);
+    const evaluate = async (snapshot) => {
+      const input = { headSha, ...reviewEvidence, ...config, ...snapshot };
+      const scoped = evaluateFinalHeadAdmission({ ...input, owner, repo, pullNumber: pr.number });
+      if (!scoped.evidence.devinSizeSkippedStatusId) return scoped;
+      // #9993: commit statuses are shared by all PRs on the same SHA.
+      // Fail closed on ambiguous ownership in either read, including sweeps.
+      const open = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+      if (!Array.isArray(open) || open.some(p => !/^[0-9a-f]{40}$/.test(string(p?.head?.sha)))) {
+        throw new Error('final-head-admission-open-heads-malformed');
+      }
+      const matching = open.filter(p => p.head.sha === headSha);
+      if (matching.length !== 1 || matching[0].number !== pr.number || currentPr.number !== pr.number
+        || matching[0].base?.ref !== defaultBranch) return evaluateFinalHeadAdmission({ ...input, pullNumber: null });
+      return scoped;
+    };
+    let result = await evaluate(evidence);
     // Success is published only when two consecutive independent reads agree
     // (same verdict, same evidence watermark). A run that started, re-ran or
     // failed while a snapshot was taken therefore cannot be outrun by a
@@ -726,8 +773,9 @@ export async function admitPullRequest({
     for (let attempt = 0; result.state === 'success'; attempt += 1) {
       reviewEvidence = await readReviewEvidence();
       const confirmation = await readCiEvidence(github, { owner, repo, headSha, completedLineages });
-      const confirmed = evaluate(confirmation);
+      const confirmed = await evaluate(confirmation);
       const stable = confirmed.state === 'success'
+        && confirmed.evidence.devinSizeSkippedStatusId === result.evidence.devinSizeSkippedStatusId
         && evidenceWatermark(confirmation) === evidenceWatermark(evidence);
       evidence = confirmation;
       result = confirmed;
