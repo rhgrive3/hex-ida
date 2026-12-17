@@ -357,3 +357,28 @@ export const FUNCTION_ADDRESS_EXTRA_HEADERS = Object.freeze(new Map([
   ['putc_unlocked', '<stdio.h>'], ['putchar_unlocked', '<stdio.h>'], ['getw', '<stdio.h>'],
   ['putw', '<stdio.h>'],
 ]));
+
+/*
+ * PR #10074 review (HeyDeer 4959261459, regression
+ * tests/reg-function-address-name.test.mjs "portable header functions only"):
+ * a header names a function for an ADDRESS use only when the declaration is
+ * portable. Whether `#include <stdio.h>` declares `asprintf` in the default
+ * GNU C mode depends on the glibc version (glibc < 2.38 declares it only under
+ * `_GNU_SOURCE`, so `(void *)asprintf` stops compiling there), and the same
+ * holds for every GNU/BSD extension and interface removed from POSIX.1-2008.
+ * These are exactly the names, among those the header maps above and
+ * FUNCTION_ADDRESS_EXTRA_HEADERS map, that gcc 13 and clang 18 do NOT declare
+ * under strict ISO C + POSIX.1-2008/XSI (`-std=c11 -D_XOPEN_SOURCE=700`,
+ * probe `__typeof__(f) *p = f;` with -Werror=implicit-function-declaration).
+ * Their addresses keep the anonymous `&global_X` spelling (no declaration is
+ * sound for every host); calls to them are unaffected. The test re-derives
+ * this set from the compilers and fails if it drifts.
+ */
+export const FUNCTION_ADDRESS_NONPORTABLE_NAMES = Object.freeze(new Set([
+  'arc4random', 'arc4random_buf', 'arc4random_uniform', 'asprintf', 'bcmp', 'bcopy', 'brk',
+  'bzero', 'chroot', 'clearenv', 'crypt', 'drem', 'dremf', 'dreml', 'ecvt', 'fcvt', 'ffsl',
+  'ffsll', 'finite', 'finitef', 'finitel', 'gamma', 'gammaf', 'gammal', 'gcvt', 'getdtablesize',
+  'getloadavg', 'getpagesize', 'getw', 'getwd', 'index', 'lgamma_r', 'lgammaf_r', 'lgammal_r',
+  'mktemp', 'on_exit', 'putw', 'rindex', 'sbrk', 'scalb', 'scalbf', 'scalbl', 'sethostname',
+  'timegm', 'timelocal', 'ualarm', 'usleep', 'valloc', 'vasprintf', 'vfork', 'wait3', 'wait4'
+]));

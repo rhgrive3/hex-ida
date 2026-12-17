@@ -926,6 +926,65 @@ int main(void) { int r = fn_mix(2); return (r == 6 && fn_read32() == 5) ? 0 : 1;
 `, { strictAliasing: true });
 });
 
+test('REG-NAMED-GLOBAL-STORAGE / contained direct access: a read inside a confirmed array extent shares its storage (HeyDeer 4959261443)', () => {
+  // fn_mix(1) stores gA through `garr + 4`; fn_rd reads 0x220184 directly.
+  // `garr` is evidenced as uint8_t[64], so 0x220184 is garr's bytes 4..7.
+  // The packager used to declare `extern uint32_t global_220184;` -- separate
+  // storage the store never reaches -- and still call the unit complete.
+  const MIX_188 = [
+    'adrp x8, 0x220000', 'ldr w9, [x8, #0x17c]', 'adr x10, 0x220180', 'str w9, [x10, w0, sxtw #2]',
+    'ldr w11, [x10, #0x8]', 'add w0, w11, #1', 'str w0, [x8, #0x17c]', 'ret',
+  ];
+  const rMix = run(MIX_188, { name: 'fn_mix', symbolFor: mixSymbols });
+  const tuFor = (readLines, readAddr, readType, garrSize = 64) => {
+    const rRd = run(readLines, { name: 'fn_rd', symbolFor: () => null });
+    return buildCTranslationUnit([
+      { address: 0x210100n, name: 'fn_mix', pseudocode: textOf(rMix), ctx: rMix.ctx, ir: rMix.ir, types: rMix.types,
+        globalEvidence: [{ address: 0x220180n, name: 'garr', type: `uint8_t[${garrSize}]`, size: garrSize }] },
+      { address: 0x210200n, name: 'fn_rd', pseudocode: textOf(rRd), ctx: rRd.ctx, ir: rRd.ir, types: rRd.types,
+        globalEvidence: [{ address: readAddr, name: `global_${readAddr.toString(16).toUpperCase()}`, type: readType, size: Number(readType.match(/\d+/)[0]) / 8 }] },
+    ]);
+  };
+  const byName = (tu) => Object.fromEntries(tu.functions.map((f) => [f.name, f.syntaxOnly]));
+
+  const inside = tuFor(['adrp x8, 0x220000', 'ldr w0, [x8, #0x184]', 'ret'], 0x220184n, 'uint32_t');
+  assert.deepEqual(byName(inside), { fn_mix: false, fn_rd: false }, inside.source);
+  assert.equal(inside.completeness, 'complete', JSON.stringify(inside.unresolved));
+  assert.doesNotMatch(inside.source, /^(?:extern|static)\b[^\n]*\bglobal_220184\b/m, inside.source);
+  assert.match(inside.source, /#define global_220184 \(\*\(__hex_alias_u32 \*\)\(\(uint8_t \*\)garr \+ 0x4\)\)[\s\S]*fn_rd[\s\S]*#undef global_220184/, inside.source);
+  runCAllCompilers(`${inside.source}
+uint8_t garr[64] __attribute__((aligned(16)));
+uint32_t gA = 5;
+int main(void) { int r = fn_mix(1); return (r == 1 && fn_rd() == 5) ? 0 : 1; }
+`, { strictAliasing: true });
+
+  // The last whole u32 of garr (bytes 60..63) is still inside.
+  const last = tuFor(['adrp x8, 0x220000', 'ldr w0, [x8, #0x1bc]', 'ret'], 0x2201BCn, 'uint32_t');
+  assert.equal(last.completeness, 'complete', JSON.stringify(last.unresolved));
+  assert.match(last.source, /#define global_2201BC \(\*\(__hex_alias_u32 \*\)\(\(uint8_t \*\)garr \+ 0x3C\)\)/, last.source);
+
+  // With garr evidenced as 62 bytes, a u32 read of bytes 60..63 starts inside
+  // garr but runs past its end: no alias, no separate object; fn_rd is
+  // withheld and the unit is partial.
+  const straddle = tuFor(['adrp x8, 0x220000', 'ldr w0, [x8, #0x1bc]', 'ret'], 0x2201BCn, 'uint32_t', 62);
+  assert.deepEqual(byName(straddle), { fn_mix: false, fn_rd: true }, straddle.source);
+  assert.equal(straddle.completeness, 'partial');
+  assert.ok(straddle.unresolved.some((u) => u.subject === 'global_2201BC' && u.reason === 'global-backing-window-bounds-unconfirmed'), JSON.stringify(straddle.unresolved));
+  assert.doesNotMatch(straddle.source, /^(?:extern|static)\b[^\n]*\bglobal_2201BC\b/m, straddle.source);
+  runCAllCompilers(`${straddle.source}
+uint8_t garr[62] __attribute__((aligned(16)));
+uint32_t gA = 5;
+int main(void) { return fn_mix(1) == 1 ? 0 : 1; }
+`, { strictAliasing: true });
+
+  // Negative control: the first byte past garr (0x2201C0) is another object
+  // and keeps its own declaration.
+  const outside = tuFor(['adrp x8, 0x220000', 'ldr w0, [x8, #0x1c0]', 'ret'], 0x2201C0n, 'uint32_t');
+  assert.deepEqual(byName(outside), { fn_mix: false, fn_rd: false }, outside.source);
+  assert.equal(outside.completeness, 'complete', JSON.stringify(outside.unresolved));
+  assert.match(outside.source, /^extern uint32_t global_2201C0;$/m, outside.source);
+});
+
 test('REG-NAMED-GLOBAL-STORAGE / N2 & N3: array- or pointer-typed evidence that contradicts the rendered use is a conflict, not wrong C', () => {
   // N2 (HeyDeer 4957511020-adjacent thread 4957511012): `garr` read and
   // incremented as a u32 scalar while evidence says `uint32_t[16]`. The old

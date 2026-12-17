@@ -32,7 +32,12 @@ import {
   recordRenderedFunctionAddress,
   recordRenderedGlobalValue,
 } from '../js/decompiler/rendered-globals.js';
-import { FUNCTION_ADDRESS_EXTRA_HEADERS } from '../js/core/standard-c-headers.js';
+import {
+  FUNCTION_ADDRESS_EXTRA_HEADERS,
+  FUNCTION_ADDRESS_NONPORTABLE_NAMES,
+  STANDARD_C_LIBRARY_HEADERS,
+  STANDARD_POSIX_LIBRARY_HEADERS,
+} from '../js/core/standard-c-headers.js';
 import { buildCTranslationUnit } from '../js/analysis/query/translation-unit.js';
 
 const BASE = 0x210344n;
@@ -221,16 +226,109 @@ test('REG-FUNCTION-ADDRESS-NAME: the translation unit declares function addresse
   for (const std of [null, 'gnu11', 'gnu2x']) compileAndRun(src, { run: false, std });
 });
 
-test('REG-FUNCTION-ADDRESS-NAME: every FUNCTION_ADDRESS_EXTRA_HEADERS entry is a function its header declares', () => {
+test('REG-FUNCTION-ADDRESS-NAME: TU function-address identity -- one name never denotes two addresses (HeyDeer 4959261450)', () => {
+  const tuOf = (fns) => buildCTranslationUnit(fns.map(([name, lines, symbolFor, address]) => {
+    const r = run(lines, { name, symbolFor, ...withFuncs });
+    return { address, name, pseudocode: textOf(r), ctx: r.ctx, ir: r.ir, types: r.types };
+  }));
+  const cbAt = (addr) => symbolsFor({ [addr]: 'my_cb' });
+  const conflictOf = (tu) => tu.unresolved.find((u) => u.subject === 'my_cb' && u.reason === 'conflicting-function-address-name');
+  const withheld = (tu) => Object.fromEntries(tu.functions.map((f) => [f.name, f.syntaxOnly]));
+
+  // Two different functions both rendered `my_cb`: once shared one
+  // declaration, so get_a() == get_b(). Both takers are withheld now.
+  const twoTargets = tuOf([
+    ['get_a', RET_ADDR('0x400'), cbAt(0x210400n), 0x211000n],
+    ['get_b', RET_ADDR('0x500'), cbAt(0x210500n), 0x211100n],
+  ]);
+  assert.deepEqual(withheld(twoTargets), { get_a: true, get_b: true }, twoTargets.source);
+  assert.ok(conflictOf(twoTargets), JSON.stringify(twoTargets.unresolved));
+  assert.equal(twoTargets.completeness, 'partial');
+  assert.doesNotMatch(twoTargets.source, /^uint64_t my_cb\(/m, twoTargets.source);
+  compileAndRun(twoTargets.source, { run: false });
+
+  // A selected definition named `my_cb` at another address than the taken one.
+  const defMismatch = tuOf([
+    ['get_b', RET_ADDR('0x500'), cbAt(0x210500n), 0x211100n],
+    ['my_cb', ['mov w0, #7', 'ret'], () => null, 0x210400n],
+  ]);
+  assert.deepEqual(withheld(defMismatch), { get_b: true, my_cb: false }, defMismatch.source);
+  assert.ok(conflictOf(defMismatch), JSON.stringify(defMismatch.unresolved));
+  compileAndRun(defMismatch.source, { run: false });
+
+  // The same name also names data storage in another function.
+  const dataName = tuOf([
+    ['get_b', RET_ADDR('0x500'), cbAt(0x210500n), 0x211100n],
+    ['bump', ['adrp x8, 0x220000', 'ldr w9, [x8, #0x438]', 'add w0, w9, #0x1', 'str w0, [x8, #0x438]', 'ret'], symbolsFor({ 0x220438n: 'my_cb' }), 0x211200n],
+  ]);
+  assert.equal(withheld(dataName).get_b, true, dataName.source);
+  assert.ok(conflictOf(dataName), JSON.stringify(dataName.unresolved));
+  compileAndRun(dataName.source, { run: false });
+
+  // Negative controls: the same address taken twice, and a taken address that
+  // IS the selected definition, keep every body and stay complete.
+  const sameTarget = tuOf([
+    ['get_a', RET_ADDR('0x500'), cbAt(0x210500n), 0x211000n],
+    ['get_b', RET_ADDR('0x500'), cbAt(0x210500n), 0x211100n],
+  ]);
+  assert.deepEqual(withheld(sameTarget), { get_a: false, get_b: false }, sameTarget.source);
+  assert.equal(conflictOf(sameTarget), undefined);
+  assert.equal(sameTarget.completeness, 'complete', JSON.stringify(sameTarget.unresolved));
+  compileAndRun(sameTarget.source, { run: false });
+  const defMatch = tuOf([
+    ['get_b', RET_ADDR('0x500'), cbAt(0x210500n), 0x211100n],
+    ['my_cb', ['mov w0, #7', 'ret'], () => null, 0x210500n],
+  ]);
+  assert.deepEqual(withheld(defMatch), { get_b: false, my_cb: false }, `${JSON.stringify(defMatch.unresolved)}\n${defMatch.source}`);
+  assert.equal(conflictOf(defMatch), undefined);
+  compileAndRun(`${defMatch.source}\nint main(void) { return get_b() == (uint64_t)(uintptr_t)(void *)my_cb ? 0 : 1; }\n`);
+});
+
+test('REG-FUNCTION-ADDRESS-NAME: portable header functions only -- every header-declared function address compiles on every C mode (HeyDeer 4959261459)', () => {
+  // Every name functionAddressDeclaration() resolves to a header must be a
+  // function that header declares under strict ISO C + POSIX.1-2008/XSI AND
+  // under the default/gnu11/gnu2x modes, on every host compiler.
+  const allNames = new Set([...STANDARD_C_LIBRARY_HEADERS.keys(), ...STANDARD_POSIX_LIBRARY_HEADERS.keys(), ...FUNCTION_ADDRESS_EXTRA_HEADERS.keys()]);
   const byHeader = new Map();
-  for (const [name, header] of FUNCTION_ADDRESS_EXTRA_HEADERS) {
-    if (!byHeader.has(header)) byHeader.set(header, []);
-    byHeader.get(header).push(name);
+  for (const name of allNames) {
+    const decl = functionAddressDeclaration(name);
+    if (decl?.kind !== 'header') continue;
+    if (!byHeader.has(decl.header)) byHeader.set(decl.header, []);
+    byHeader.get(decl.header).push(name);
   }
+  assert.ok(byHeader.size > 0);
+  // `__typeof__(f) *p = f;` only type-checks for a declared function designator.
+  const probe = (header, names) => `#include ${header}\n${names.map((n, i) => `__typeof__(${n}) *__hex_probe_${i} = ${n};`).join('\n')}\n`;
   for (const [header, names] of byHeader) {
-    // `__typeof__(f) *p = f;` only type-checks for a function designator.
-    const src = `#include ${header}\n${names.map((n, i) => `__typeof__(${n}) *__hex_probe_${i} = ${n};`).join('\n')}\n`;
-    // getwd/mktemp/... are deprecated but declared: only their existence and type matter.
-    compileAndRun(src, { run: false, extraFlags: ['-Wno-deprecated-declarations'] });
+    const src = probe(header, names);
+    // getwd/mktemp/... style deprecations: only existence and type matter.
+    compileAndRun(src, { run: false, std: 'c11', extraFlags: ['-D_XOPEN_SOURCE=700', '-Wno-deprecated-declarations'] });
+    for (const std of [null, 'gnu11', 'gnu2x']) compileAndRun(src, { run: false, std, extraFlags: ['-Wno-deprecated-declarations'] });
   }
+  // The excluded set is re-derived, not trusted: each excluded name is one
+  // the strict mode does NOT declare on some host compiler, and asprintf (the
+  // reported case) is excluded.
+  assert.equal(functionAddressDeclaration('asprintf'), null);
+  assert.equal(functionAddressDeclaration('vasprintf'), null);
+  for (const name of FUNCTION_ADDRESS_NONPORTABLE_NAMES) {
+    assert.ok(allNames.has(name), `${name} is not a mapped header function`);
+    const header = STANDARD_C_LIBRARY_HEADERS.get(name) ?? STANDARD_POSIX_LIBRARY_HEADERS.get(name) ?? FUNCTION_ADDRESS_EXTRA_HEADERS.get(name);
+    const strictlyDeclaredEverywhere = compilers().every((cc) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-fnaddr-np-'));
+      try {
+        const src = path.join(dir, 'np.c');
+        fs.writeFileSync(src, probe(header, [name]));
+        return spawnSync(cc, ['-c', '-std=c11', '-D_XOPEN_SOURCE=700', ...STRICT_FLAGS, '-Wno-deprecated-declarations', '-o', path.join(dir, 'np.o'), src], { encoding: 'utf8', timeout: 60000 }).status === 0;
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+    assert.equal(strictlyDeclaredEverywhere, false, `${name} is portable; drop it from FUNCTION_ADDRESS_NONPORTABLE_NAMES`);
+  }
+  // The address of a non-portable function keeps the anonymous spelling and
+  // the closed output compiles; a portable one (free) is named.
+  const code = textOf(run(RET_ADDR('0x500'), { name: 'get_asprintf', symbolFor: symbolsFor({ 0x210500n: 'asprintf' }), ...withFuncs }));
+  assert.doesNotMatch(code, /\basprintf\b/, code);
+  assert.match(code, /global_210500/, code);
+  compileAndRun(code, { run: false });
 });

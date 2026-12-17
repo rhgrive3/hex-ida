@@ -25,6 +25,7 @@
 import {
   C_STANDARD_MACRO_NAMES,
   FUNCTION_ADDRESS_EXTRA_HEADERS,
+  FUNCTION_ADDRESS_NONPORTABLE_NAMES,
   RESERVED_C_POSIX_GLOBAL_NAMES,
   STANDARD_C_LIBRARY_HEADERS,
   STANDARD_POSIX_LIBRARY_HEADERS,
@@ -189,6 +190,7 @@ export function functionAddressDeclaration(name) {
   if (/^(?:(?:global|sub|func|fn|loc|unk|off|byte|word|dword|qword)_[0-9A-Fa-f]+$|__)/.test(name)) return null;
   if (name === 'main') return { kind: 'main' };
   if (C_STANDARD_MACRO_NAMES.has(name)) return null;
+  if (FUNCTION_ADDRESS_NONPORTABLE_NAMES.has(name)) return null;
   const header = STANDARD_C_LIBRARY_HEADERS.get(name)
     ?? STANDARD_POSIX_LIBRARY_HEADERS.get(name)
     ?? FUNCTION_ADDRESS_EXTRA_HEADERS.get(name)

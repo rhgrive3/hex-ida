@@ -2416,6 +2416,59 @@ export function buildCTranslationUnit(functions, options = {}) {
     }
   }
 
+  /*
+   * PR #10074 review (HeyDeer 4959261450, regression
+   * tests/reg-function-address-name.test.mjs "TU function-address identity"):
+   * function-address declarations are keyed by NAME, so two functions that
+   * take the addresses of two different functions both rendered `my_cb`
+   * (0x210400 and 0x210500) used to share one `my_cb` declaration and return
+   * the same value. A name now denotes one address across the unit: it must
+   * map to a single taken address, agree with a selected definition of that
+   * name, and not also name data storage. Otherwise every function that takes
+   * that address is withheld, and the name's fabricated prototype is dropped.
+   */
+  const fnAddrTargetsByName = new Map();
+  const fnAddrTakersByName = new Map();
+  for (const fn of normalizedFunctions) {
+    for (const entry of fn?.ctx?.renderedFunctionAddresses || []) {
+      const refName = entry?.name;
+      const refKey = addressKey(entry?.address);
+      if (typeof refName !== 'string' || !C_IDENTIFIER.test(refName) || refKey == null) continue;
+      if (!fnAddrTargetsByName.has(refName)) fnAddrTargetsByName.set(refName, new Set());
+      if (!fnAddrTakersByName.has(refName)) fnAddrTakersByName.set(refName, new Set());
+      fnAddrTargetsByName.get(refName).add(refKey);
+      fnAddrTakersByName.get(refName).add(fn.index);
+    }
+  }
+  const definitionKeysByName = new Map();
+  for (const fn of normalizedFunctions) {
+    const defKey = addressKey(fn.address);
+    if (defKey == null) continue;
+    for (const candidate of new Set([fn.name, fn.renderedName])) {
+      if (typeof candidate !== 'string' || !candidate) continue;
+      if (!definitionKeysByName.has(candidate)) definitionKeysByName.set(candidate, new Set());
+      definitionKeysByName.get(candidate).add(defKey);
+    }
+  }
+  const conflictingFnAddrNames = new Map();
+  for (const [refName, targets] of fnAddrTargetsByName) {
+    const defKeys = definitionKeysByName.get(refName);
+    const definitionDisagrees = defKeys != null && (defKeys.size !== 1 || ![...targets].every((k) => defKeys.has(k)));
+    if (targets.size > 1 || definitionDisagrees || globalKeyByName.has(refName)) {
+      conflictingFnAddrNames.set(refName, [...targets].sort());
+    }
+  }
+  for (const [refName, targets] of conflictingFnAddrNames) {
+    unresolvedRows.push(unresolved('unresolved-function-address', refName, 'conflicting-function-address-name', { address: targets.map((k) => addressText(k)).join(',') }));
+    stdlibFunctionAddressNames.delete(refName);
+    if (selectedNames.has(refName)) continue;
+    for (let i = fallbackDeclarations.length - 1; i >= 0; i--) {
+      const m = /^\s*(?:int|uint64_t)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(String(fallbackDeclarations[i]));
+      if (m && m[1] === refName) fallbackDeclarations.splice(i, 1);
+    }
+    fallbackNames.delete(refName);
+  }
+
   // N5: a header-declared function whose address one function takes must not
   // also keep a `uint64_t name(...)` fallback another function's call added:
   // the two declarations conflict (`uint64_t sync()` vs `void sync(void)`).
@@ -2571,6 +2624,65 @@ export function buildCTranslationUnit(functions, options = {}) {
       }
     }
   }
+  /*
+   * PR #10074 review (HeyDeer 4959261443, regression
+   * tests/reg-named-global-storage.test.mjs "contained direct access"): a
+   * global whose address lies STRICTLY inside another declared global's
+   * confirmed byte extent is the same storage, not a second object. With
+   * `garr` evidenced as `uint8_t[64]`, `fn_mix(1)` writing `garr + 4` and a
+   * second function reading 0x220184 used to get its own
+   * `extern uint32_t global_220184;`, so the read never saw the write
+   * (expected: the same 4 bytes). Such a row is never declared on its own:
+   * each function that reads it gets a per-function alias onto the base below
+   * (when its width fits the confirmed extent), or it stays undeclared and
+   * the function is withheld. A row inside two bases, or one that is itself a
+   * base/window label, is ambiguous and fails closed as a storage conflict.
+   */
+  const containedBaseRanges = [];
+  for (const row of globals) {
+    if (!row.declaration || !C_IDENTIFIER.test(row.name)) continue;
+    const ext = confirmedExtentByBaseLabel.get(row.name);
+    const rowKey = addressKey(row.address);
+    if (ext == null || ext <= 0n || rowKey == null) continue;
+    containedBaseRanges.push({ name: row.name, start: BigInt(rowKey), end: BigInt(rowKey) + ext });
+  }
+  const windowBaseLabels = new Set();
+  for (const backing of tuWindowBackingByAddr.values()) windowBaseLabels.add(backing.baseLabel);
+  const ownersByIndex = globals.map((row) => {
+    const rowKey = addressKey(row.address);
+    if (rowKey == null) return [];
+    const addr = BigInt(rowKey);
+    return containedBaseRanges.filter((b) => b.name !== row.name && b.start < addr && addr < b.end);
+  });
+  const ownerNames = new Set(ownersByIndex.flatMap((owners) => owners.map((b) => b.name)));
+  const containedBackingByAddr = new Map();
+  for (let i = 0; i < globals.length; i++) {
+    const row = globals[i];
+    const rowKey = addressKey(row.address);
+    const owners = ownersByIndex[i];
+    if (rowKey == null || !owners.length) continue;
+    const addr = BigInt(rowKey);
+    const isBase = windowBaseLabels.has(row.name) || ownerNames.has(row.name);
+    if (owners.length > 1 || isBase) {
+      containedBackingByAddr.set(rowKey, { conflict: true });
+    } else {
+      const offset = addr - owners[0].start;
+      containedBackingByAddr.set(rowKey, {
+        baseLabel: owners[0].name, baseAddr: owners[0].start, offset,
+        offsetHex: offset.toString(16).toUpperCase(), address: addr,
+      });
+    }
+    if (row.declaration) {
+      globals[i] = Object.freeze({ ...row, declaration: null, type: null, certainty: 'overlaid-storage' });
+      globalDeclByName.delete(row.name);
+      confirmedExtentByBaseLabel.delete(row.name);
+    }
+  }
+  if (containedBackingByAddr.size) {
+    for (let i = nonOverlaidGlobalAddrs.length - 1; i >= 0; i--) {
+      if (containedBackingByAddr.has(addressKey(nonOverlaidGlobalAddrs[i]))) nonOverlaidGlobalAddrs.splice(i, 1);
+    }
+  }
   nonOverlaidGlobalAddrs.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const hasInterveningBaseGlobal = (baseAddr, accessEnd) => {
     for (const a of nonOverlaidGlobalAddrs) {
@@ -2640,13 +2752,14 @@ export function buildCTranslationUnit(functions, options = {}) {
     const fnDirect = fnDirectGlobalsByIndex[fn.index];
     if (fnDirect) {
       for (const [addrKey, directRec] of fnDirect.entries()) {
-        if (!tuWindowBackingByAddr.has(addrKey)) continue;
-        const backing = tuWindowBackingByAddr.get(addrKey);
+        const backing = tuWindowBackingByAddr.get(addrKey) ?? containedBackingByAddr.get(addrKey);
+        if (!backing) continue;
+        const storageConflict = backingConflictAddrs.has(addrKey) || backing.conflict === true;
         const directNames = [...directRec.renderedNames, ...directRec.names].filter((n) => C_IDENTIFIER.test(n));
         const directName = directNames[0] ?? `global_${BigInt(addrKey).toString(16).toUpperCase()}`;
         if (seenForFn.has(directName)) continue;
-        const baseDecl = globalDeclByName.get(backing.baseLabel);
-        const baseExtent = confirmedExtentByBaseLabel.get(backing.baseLabel) ?? null;
+        const baseDecl = storageConflict ? null : globalDeclByName.get(backing.baseLabel);
+        const baseExtent = storageConflict ? null : confirmedExtentByBaseLabel.get(backing.baseLabel) ?? null;
         const directScalarTypes = [...new Set([...directRec.irTypes, ...directRec.closureBinaryTypes, ...directRec.renderedStorageTypes])];
         // The direct access width: its one evidence type, else its one IR
         // access size (unsigned, like the window aliases the closure emits).
@@ -2660,7 +2773,7 @@ export function buildCTranslationUnit(functions, options = {}) {
               : null);
         const boundsConfirmed = Boolean(
           baseDecl
-          && !backingConflictAddrs.has(addrKey)
+          && !storageConflict
           && aliasSpec
           && baseExtent != null
           && backing.offset + BigInt(aliasSpec.width) <= baseExtent
@@ -2670,7 +2783,7 @@ export function buildCTranslationUnit(functions, options = {}) {
           seenForFn.add(directName);
           addAliasForFn(fn.index, directName, backing.baseLabel, baseDecl, backing.offsetHex, aliasSpec.ptrType);
         } else {
-          const failReason = backingConflictAddrs.has(addrKey)
+          const failReason = storageConflict
             ? 'conflicting-global-backing-storage'
             : 'global-backing-window-bounds-unconfirmed';
           if (!unresolvedGlobalNames.has(directName)) {
@@ -2797,6 +2910,11 @@ export function buildCTranslationUnit(functions, options = {}) {
     eligibilityContext.functionWindowAliasNames = fnAliases?.length
       ? new Set(fnAliases.map((a) => a.aliasName))
       : null;
+    const conflictingRef = [...conflictingFnAddrNames.keys()].find((refName) => fnAddrTakersByName.get(refName)?.has(fn.index));
+    if (conflictingRef) {
+      fn.bodyWithheldReason = `conflicting-function-address-name:${conflictingRef}`;
+      continue;
+    }
     const verdict = faithfulBodyEligibility(fn, eligibilityContext);
     if (verdict.eligible) {
       fn.sourcePseudocode = `${verdict.signature.slice(0, -1)} ${verdict.bodyText}`;
