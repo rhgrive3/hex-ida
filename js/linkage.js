@@ -131,6 +131,36 @@ export function exportList(symbols, limit = 4000) {
 
 /* ── グローバル変数 ─────────────────────────────────────── */
 
+// REG-ELF-DATA-GLOBALS: the global-variable scan used to accept only Mach-O
+// section names (__data, __bss, ...). An ARM64 ELF with
+// `int g_counter;` (STT_OBJECT g_counter @0x220438 in .bss) therefore had an
+// empty Explorer > Data list, and the omnibox could not find g_counter. ELF
+// and PE data sections are matched by their own names here. Mergeable string
+// sections (.rodata.str*) and TLS sections (.tdata/.tbss, addressed through the
+// thread pointer, not by VA) stay excluded, like Mach-O __cstring / __thread_*.
+// Unnamed "hot" addresses are not taken from ELF .rodata* / PE .rdata: a
+// linked ELF merges string literals into .rodata, so a string used twice would
+// be listed as an off_ global. Named objects there (const tables) still are.
+// Regression: tests/reg-elf-data-globals.test.mjs.
+const ELF_PE_READONLY_DATA_SECTION_RE = /^(?:\.rodata(?:\..+)?|\.rdata(?:\$.+)?|CONST)$/i;
+const MACHO_GLOBAL_DATA_SECTION_RE = /(?:^|,)(?:__data(?:_const)?|__bss|__common|__const|__cfstring|__objc_(?:ivar|const|data))$/;
+const ELF_PE_GLOBAL_DATA_SECTION_RE = /^(?:\.data(?:\..+|\$.+)?|\.bss(?:\..+|\$.+)?|\.sdata(?:\..+)?|\.sbss(?:\..+)?|\.rodata(?!\.str\d+(?:\.|$))(?:\..+)?|\.rdata(?:\$.+)?|CONST|COMMON)$/i;
+
+function toBigIntOrZero(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return BigInt(Math.trunc(value));
+  if (typeof value === 'string' && value.trim() !== '') {
+    try { return BigInt(value); } catch { return 0n; }
+  }
+  return 0n;
+}
+
+/** Whether a region's section can hold global variables. */
+export function isGlobalDataSection(section) {
+  const name = String(section || '');
+  return MACHO_GLOBAL_DATA_SECTION_RE.test(name) || ELF_PE_GLOBAL_DATA_SECTION_RE.test(name);
+}
+
 /**
  * グローバル変数（どこからでも触れる置き場）を探す。
  *
@@ -141,24 +171,31 @@ export function exportList(symbols, limit = 4000) {
  * 2 のほうは名前がなくても見つかります。「何度も読み書きされている置き場」は
  * たいていアプリの状態そのもの（所持金、ログイン状態、設定）です。
  *
- * @param {object} symbols
- * @param {object} program ProgramIndex
+ * @param {any} symbols SymbolIndex (symbolList / nameAt / renames)
+ * @param {any} program ProgramIndex
  * @param {Array} regions
- * @param {object} opts {limit, minRefs}
+ * @param {{ limit?: number, minRefs?: number, namedOnly?: boolean, includeRefs?: boolean }} [opts]
  */
 export function findGlobals(symbols, program, regions, opts) {
   const o = opts || {};
   const limit = finiteOr(o.limit || 300, 300);
   const minRefs = finiteOr(o.minRefs || 2, 2);
+  const namedOnly = o.namedOnly === true;
+  const includeRefs = o.includeRefs !== false;
   const graph = program?.graphCompleteness || null;
-  const relationSupported = !!program && program.unsupported !== true && graph?.supported !== false;
+  const relationSupported = includeRefs && !!program && program.unsupported !== true && graph?.supported !== false;
   const relationComplete = relationSupported && (graph ? graph.refsComplete === true : program?.completeness?.complete !== false && !program?.refsCapped);
   const relationReason = relationSupported
     ? (relationComplete ? null : program?.queryIncompleteReason || graph?.reasons?.[0] || 'program-relations-partial')
     : (program ? 'unsupported-program-analysis' : 'program-relations-unavailable');
-  const dataRegions = (regions || []).filter((r) =>
-    !r.exec && (r.declaredSize ?? r.size ?? 0n) > 0n &&
-    /__data|__bss|__common|__const|__cfstring|__objc_(ivar|const|data)/.test(r.section || ''));
+  const dataRegions = (regions || []).filter((r) => {
+    if (!r || r.exec) return false;
+    if (r.mapped === false || r.unmapped === true) return false;
+    if (r.read === false && r.write === false && r.exec === false) return false;
+    const vmAddr = toBigIntOrZero(r.vmAddr ?? 0n);
+    const spanSize = toBigIntOrZero(r.declaredSize ?? r.size ?? 0n);
+    return vmAddr >= 0n && spanSize > 0n && isGlobalDataSection(r.section);
+  });
 
   const out = [];
   const seen = new Set();
@@ -166,12 +203,22 @@ export function findGlobals(symbols, program, regions, opts) {
   /* 1. 名前が付いているもの */
   if (symbols) {
     for (const r of dataRegions) {
-      for (const s of symbols.symbolList({ region: r, kind: 0, max: 2000 })) {
+      // REG-ELF-DATA-GLOBALS: zero-fill sections (.bss, __bss) have
+      // size 0 (no file bytes) and declaredSize N; symbolList() bounds the
+      // scan by `size`, so g_counter @0x220438 in a 4-byte .bss was never
+      // listed by name. Scan the declared VA span instead.
+      const span = { vmAddr: toBigIntOrZero(r.vmAddr), size: toBigIntOrZero(r.declaredSize ?? r.size ?? 0n) };
+      const scanMax = Math.min(Number.MAX_SAFE_INTEGER, Math.max(50000, Math.floor(Math.max(0, limit)) * 10));
+      for (const s of symbols.symbolList({ region: span, kind: 0, max: scanMax })) {
+        // ELF ARM/AArch64 mapping symbols ($d, $x, $d.4, ...) mark code/data
+        // boundaries; they are not variables.
+        const rawName = (typeof symbols.nameAt === 'function' ? symbols.nameAt(s.addr) : null) || s.name;
+        if (typeof rawName === 'string' && /^\$[adtx](?:\.|$)/.test(rawName)) continue;
         if (seen.has(s.addr.toString())) continue;
         seen.add(s.addr.toString());
         const refSites = relationSupported ? program.refSitesTo(s.addr, 8n, 200) : null;
         out.push({
-          addr: s.addr, name: s.name, readable: readableName(s.name),
+          addr: s.addr, name: rawName, readable: readableName(rawName),
           region: r.name,
           refs: refSites ? refSites.length : null,
           refsComplete: refSites ? refSites.complete === true : false,
@@ -182,11 +229,53 @@ export function findGlobals(symbols, program, regions, opts) {
       }
       if (out.length >= limit) break;
     }
+    // REG-ELF-DATA-GLOBALS (PR #10074 B-R2-3 / A->B-3): include user-renamed
+    // addresses in data/BSS/rodata sections that had no original symbol table
+    // entry, accepting either Map or plain-object renames consistently.
+    const renameEntries = symbols.renames instanceof Map
+      ? [...symbols.renames.entries()]
+      : (symbols.renames && typeof symbols.renames === 'object' ? Object.entries(symbols.renames) : null);
+    if (out.length < limit && renameEntries && renameEntries.length > 0 && dataRegions.length > 0) {
+      const regionSpans = dataRegions.map((r) => {
+        const lo = toBigIntOrZero(r.vmAddr);
+        return { r, lo, hi: lo + toBigIntOrZero(r.declaredSize ?? r.size ?? 0n) };
+      });
+      for (const [addrKey, renameVal] of renameEntries) {
+        if (out.length >= limit) break;
+        const rawName = typeof renameVal === 'string' ? renameVal.trim() : '';
+        if (!rawName || /^\$[adtx](?:\.|$)/.test(rawName)) continue;
+        let addr = null;
+        if (typeof addrKey === 'bigint') addr = addrKey >= 0n ? addrKey : null;
+        else if (typeof addrKey === 'number') addr = Number.isSafeInteger(addrKey) && addrKey >= 0 ? BigInt(addrKey) : null;
+        else if (typeof addrKey === 'string') {
+          const trimmed = addrKey.trim();
+          if (/^(?:0|[1-9][0-9]*|0[xX][0-9a-fA-F]+)$/.test(trimmed)) addr = BigInt(trimmed);
+        }
+        if (addr == null) continue;
+        const key = addr.toString();
+        if (seen.has(key)) continue;
+        const owner = regionSpans.find((x) => addr >= x.lo && addr < x.hi);
+        if (!owner) continue;
+        seen.add(key);
+        const refSites = relationSupported ? program.refSitesTo(addr, 8n, 200) : null;
+        out.push({
+          addr, name: rawName, readable: readableName(rawName),
+          region: owner.r.name,
+          refs: refSites ? refSites.length : null,
+          refsComplete: refSites ? refSites.complete === true : false,
+          relationSupported, relationComplete: refSites ? refSites.complete === true : false, relationReason,
+          named: true,
+        });
+      }
+    }
   }
 
   /* 2. よく参照されている名前なしの置き場 */
-  if (relationSupported && out.length < limit) {
-    const hot = hotDataAddresses(program, dataRegions, limit - out.length, minRefs);
+  // REG-ELF-DATA-GLOBALS (PR #10074 U27): namedOnly skips scanning program.refCount
+  // (up to 2M refs) when callers only need named data symbols for search.
+  if (!namedOnly && relationSupported && out.length < limit) {
+    const hotRegions = dataRegions.filter((r) => !ELF_PE_READONLY_DATA_SECTION_RE.test(String(r.section || '')));
+    const hot = hotDataAddresses(program, hotRegions, limit - out.length, minRefs);
     for (const h of hot) {
       if (seen.has(h.addr.toString())) continue;
       seen.add(h.addr.toString());
@@ -200,7 +289,9 @@ export function findGlobals(symbols, program, regions, opts) {
     }
   }
 
-  out.sort((a, b) => Number(b.refs ?? -1) - Number(a.refs ?? -1));
+  if (includeRefs) {
+    out.sort((a, b) => Number(b.refs ?? -1) - Number(a.refs ?? -1));
+  }
   Object.defineProperties(out, {
     relationSupported:{value:relationSupported,enumerable:false,configurable:true},
     relationComplete:{value:relationComplete,enumerable:false,configurable:true},
@@ -215,7 +306,10 @@ function hotDataAddresses(program, dataRegions, limit, minRefs) {
   // Regions are few; sorting lets us reject most non-data refs without allocating
   // per-reference objects. Unlike the old fixed-phase sampler, every xref counts.
   const ranges = dataRegions
-    .map((r) => ({ r, lo: r.vmAddr, hi: r.vmAddr + (r.declaredSize ?? r.size ?? 0n) }))
+    .map((r) => {
+      const lo = toBigIntOrZero(r.vmAddr);
+      return { r, lo, hi: lo + toBigIntOrZero(r.declaredSize ?? r.size ?? 0n) };
+    })
     .filter((x) => x.hi > x.lo)
     .sort((a, b) => a.lo < b.lo ? -1 : a.lo > b.lo ? 1 : 0);
   const inData = (addr) => {

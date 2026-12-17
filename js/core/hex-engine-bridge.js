@@ -16,7 +16,7 @@ import {
   getFallbackCount,
   resetAllTelemetry,
 } from './wasm-telemetry.js';
-import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from './standard-c-headers.js';
+import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS, RESERVED_C_POSIX_GLOBAL_NAMES } from './standard-c-headers.js';
 
 export {
   recordWasmCall,
@@ -5505,6 +5505,178 @@ export function irV2SignatureLeaksCalleeSavedInputs(text) {
   return Boolean(sig) && IR_V2_CALLEE_SAVED_INPUT_RE.test(sig[0]);
 }
 
+/*
+ * REG-IR-V2-UNK-SYMBOL-NAME (found by using the app on a clang -O2 ARM64 ELF:
+ * `int garr[16]; int get_arr(int i){ return garr[i & 15] * 3; }`).  The IR v2
+ * printer spells every data address it has no name for as `unk_<hex>`, and
+ * nothing ever put the symbol table's name back: `garr` (symbol at 0x220368)
+ * was shown as `unk_220368` backed by `__hex_unk_seg_220368`, while the JS
+ * path showed `garr`.  An `unk_<hex>` whose address is exactly a symbol's start
+ * is that symbol, so the token is renamed (definition, macro and uses alike;
+ * line structure unchanged).  `unk_<hex>` denotes the address, which is what a
+ * C array name denotes, so only tokens used as an address (indexed, offset or
+ * passed on) are renamed: a token whose every use is a plain `*(T *)unk_X`
+ * load or store denotes a scalar, and naming its address `gA` would contradict
+ * the value meaning `gA` has everywhere else (`extern uint32 gA;`).  Names that
+ * are not C identifiers, are keywords, collide with an identifier already in
+ * the text, or name two addresses keep the `unk_` spelling too.
+ * Regression: tests/reg-ir-v2-unk-symbol-name.test.mjs.
+ */
+// REG-IR-V2-UNK-SYMBOL-NAME / A-R2-3: share the canonical C/POSIX/glibc
+// reserved name set from standard-c-headers.js so IR v2 never renames `unk_`
+// to colliding macros or libc/POSIX symbols (INT_MAX, CHAR_BIT, open, time, link, index, ...).
+const IR_V2_UNK_NAME_KEYWORDS = RESERVED_C_POSIX_GLOBAL_NAMES;
+
+// Strips C string/char literals and comments, replacing non-code spans with spaces
+// so indices and line boundaries remain 1-to-1 with the original source.
+function maskCCodeForUnkScan(text) {
+  const out = new Array(text.length);
+  let inBlockComment = false;
+  let inLineComment = false;
+  let inQuote = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = i + 1 < text.length ? text[i + 1] : '';
+    if (inLineComment) {
+      if (ch === '\n') { inLineComment = false; out[i] = '\n'; }
+      else out[i] = ' ';
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        out[i] = ' ';
+        out[i + 1] = ' ';
+        inBlockComment = false;
+        i++;
+      } else {
+        out[i] = ch === '\n' ? '\n' : ' ';
+      }
+      continue;
+    }
+    if (inQuote) {
+      if (ch === '\\' && i + 1 < text.length) {
+        out[i] = ' ';
+        out[i + 1] = text[i + 1] === '\n' ? '\n' : ' ';
+        i++;
+        continue;
+      }
+      if (ch === inQuote) inQuote = '';
+      out[i] = ch === '\n' ? '\n' : ' ';
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      out[i] = ' ';
+      continue;
+    }
+    out[i] = ch;
+  }
+  return out.join('');
+}
+
+export function nameIrV2UnkGlobals(text, symbolFor) {
+  if (typeof text !== 'string' || typeof symbolFor !== 'function' || !/\bunk_[0-9a-fA-F]+\b/.test(text)) return text;
+  const masked = maskCCodeForUnkScan(text);
+  const present = new Set(masked.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || []);
+  const byToken = new Map();
+  const addrsByName = new Map();
+  const addrByToken = new Map();
+  for (const [token, hex] of masked.matchAll(/\bunk_([0-9a-fA-F]+)\b/g)) {
+    if (addrByToken.has(token)) continue;
+    let addr = null;
+    try { addr = BigInt(`0x${hex}`); } catch { addr = null; }
+    if (addr == null) continue;
+    addrByToken.set(token, addr);
+    let name = null;
+    try { name = symbolFor(addr); } catch { name = null; }
+    if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+    if (IR_V2_UNK_NAME_KEYWORDS.has(name) || /^(?:(?:unk|sub|loc)_[0-9A-Fa-f]+$|__hex_|__|_[A-Z])/.test(name) || present.has(name)) continue;
+    byToken.set(token, name);
+    if (!addrsByName.has(name)) addrsByName.set(name, new Set());
+    addrsByName.get(name).add(addr);
+  }
+  if (!byToken.size) return text;
+  // Single O(N) pass over masked lines to classify all candidate unk_ tokens.
+  const usesByAddr = new Map();
+  const scalarByAddr = new Map();
+  const defLineRe = /^\s*(?:#define\s+(unk_[0-9a-fA-F]+)\b|(?:_Alignas\(\d+\)\s+)?(?:static|extern)\b[^;=]*\b(unk_[0-9a-fA-F]+)\s*\[)/;
+  // REG-IR-V2-UNK-SYMBOL-NAME / A-NEW-8 / B->A-1 / A-R2-7:
+  // - Linear-time attribute matcher `[^()]*(?:\([^()]*\)[^()]*)*` avoids O(2^N)
+  //   backtracking on non-reloc `static __attribute__((...)) void foo(`.
+  // - scalarUseRe matches direct, double-cast, and parenthesized-cast scalar
+  //   dereferences (`*(T *)unk_X`, `*(T *)(uintptr_t)unk_X`, `*(T *)((uintptr_t)unk_X)`).
+  const relocCtorStartRe = /^\s*static\s+(?:__attribute__\s*\(\([^()]*(?:\([^()]*\)[^()]*)*\)\)\s+)?void\s+(?:__attribute__\s*\(\([^()]*(?:\([^()]*\)[^()]*)*\)\)\s+)?__hex_reloc_[A-Za-z0-9_]*\s*\(/;
+  const scalarUseRe = /\*\s*\(\s*(?:(?:const|volatile|restrict)\s+)*[A-Za-z_][A-Za-z0-9_ ]*(?:\*\s*(?:(?:const|volatile|restrict)\s+)*)+\)\s*(?:\(\s*(?:\(\s*(?:(?:const|volatile|restrict|unsigned|signed)\s+)*[A-Za-z_][A-Za-z0-9_ ]*(?:\*\s*)*\)\s*)*(?:(unk_[0-9a-fA-F]+)\b\s*|\(\s*(unk_[0-9a-fA-F]+)\b\s*\)\s*)\)|(?:\(\s*(?:(?:const|volatile|restrict|unsigned|signed)\s+)*[A-Za-z_][A-Za-z0-9_ ]*(?:\*\s*)*\)\s*)*(unk_[0-9a-fA-F]+)\b)(?!\s*\[)/g;
+  const anyUnkRe = /\b(unk_[0-9a-fA-F]+)\b/g;
+  let inRelocCtor = false;
+  let relocBraceDepth = 0;
+  for (const line of masked.split('\n')) {
+    if (!inRelocCtor && relocCtorStartRe.test(line)) {
+      inRelocCtor = true;
+      relocBraceDepth = 0;
+    }
+    if (inRelocCtor) {
+      for (let i = 0; i < line.length; i++) {
+        if (line[i] === '{') relocBraceDepth++;
+        else if (line[i] === '}') relocBraceDepth--;
+      }
+      if (relocBraceDepth <= 0 && line.includes('}')) inRelocCtor = false;
+      continue;
+    }
+    if (defLineRe.test(line)) continue;
+    for (const m of line.matchAll(anyUnkRe)) {
+      const addr = addrByToken.get(m[1]);
+      if (addr == null) continue;
+      usesByAddr.set(addr, (usesByAddr.get(addr) || 0) + 1);
+    }
+    for (const m of line.matchAll(scalarUseRe)) {
+      const addr = addrByToken.get(m[1] || m[2] || m[3]);
+      if (addr == null) continue;
+      scalarByAddr.set(addr, (scalarByAddr.get(addr) || 0) + 1);
+    }
+  }
+  for (const [token, name] of [...byToken]) {
+    const addr = addrByToken.get(token);
+    const uses = usesByAddr.get(addr) || 0;
+    const scalar = scalarByAddr.get(addr) || 0;
+    if (addrsByName.get(name).size > 1 || uses === 0 || scalar >= uses) byToken.delete(token);
+  }
+  if (!byToken.size) return text;
+  // Replace only code-span occurrences (preserving exact string literals and comments).
+  let result = '';
+  let lastIdx = 0;
+  for (const m of masked.matchAll(/\bunk_[0-9a-fA-F]+\b/g)) {
+    const replacement = byToken.get(m[0]);
+    if (!replacement) continue;
+    result += text.slice(lastIdx, m.index) + replacement;
+    lastIdx = m.index + m[0].length;
+  }
+  return result + text.slice(lastIdx);
+}
+
+export function applyIrV2UnkSymbolNames(post, symbolFor) {
+  if (!post || typeof post.text !== 'string') return post;
+  const named = nameIrV2UnkGlobals(post.text, symbolFor);
+  if (named === post.text) return post;
+  post.text = named;
+  post.lines = named.split('\n');
+  return post;
+}
+
 // Applies a materializeIrV2UnkGlobals() result to an IR v2 postprocess
 // result. Every line the materializer adds or removes is above the signature
 // line, so the linemap shifts uniformly by the net `addedLines`, which can be
@@ -7939,6 +8111,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       if (mat.unresolvedRelocations || mat.unresolvedUnkCount > 0) return noteFallback('decompile', mat.unresolvedRelocations ? 'ir_v2_unresolved_global_relocation' : 'ir_v2_unresolved_unk_global');
       applyIrV2UnkMaterialization(post, mat);
     }
+    if (post.bypassedForIrV2) applyIrV2UnkSymbolNames(post, symbolFor);
     const pseudocode = post.text;
     if (!allowGeneralObjcWasm && (rawName.startsWith('-[') || rawName.startsWith('+[')) && !pseudocode.includes('typedef void * id;')) {
       return noteFallback('decompile', 'unsupported_objc_name');
@@ -7992,41 +8165,58 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
     const sourceMap = [];
     let bodyLineNo = 0;
     let seenSig = false;
+    let bodyBraceDepth = 0;
+    let preludeBraceDepth = 0;
+    let inPreludeHelperFn = false;
+    let pendingPreludeHelper = false;
+    const maskedRawLines = maskCCodeForUnkScan(rawLines.join('\n')).split('\n');
     for (let idx = 0; idx < rawLines.length; idx += 1) {
       const text = rawLines[idx];
+      const maskedLine = maskedRawLines[idx] || '';
       const trimmed = text.trimStart();
       const indent = trimmed.length === 0 ? 0 : Math.floor((text.length - trimmed.length) / 4);
+      let lineOpenBraces = 0;
+      let lineCloseBraces = 0;
+      let leadingCloseBraces = 0;
+      let sawNonCloseBrace = false;
+      for (let bi = 0; bi < maskedLine.length; bi += 1) {
+        const ch = maskedLine[bi];
+        if (ch === '}') {
+          lineCloseBraces += 1;
+          if (!sawNonCloseBrace) leadingCloseBraces += 1;
+        } else if (ch === '{') {
+          lineOpenBraces += 1;
+          sawNonCloseBrace = true;
+        } else if (ch !== ' ' && ch !== '\t') {
+          sawNonCloseBrace = true;
+        }
+      }
       const isPrelude = !seenSig && (
-        trimmed.startsWith('/*')
+        inPreludeHelperFn
+        || pendingPreludeHelper
+        || preludeBraceDepth > 0
+        || trimmed.startsWith('/*')
         || trimmed.startsWith('typedef ')
         || trimmed.startsWith('#')
         || trimmed.startsWith('static ')
         || trimmed.startsWith('extern ')
+        || trimmed.startsWith('_Alignas(')
         || trimmed.endsWith(';')
         || (post.outerSigLine > 0 && idx < post.outerSigLine)
       );
-      let kind;
-      if (isPrelude) {
-        kind = 'decl';
-      } else if (!seenSig) {
-        kind = 'sig';
-        seenSig = true;
-      } else if (trimmed.length === 0) {
-        kind = 'blank';
-      } else if (
+      const isCtrlText = (
         trimmed === '{' || trimmed === '}' || trimmed.startsWith('if ')
         || trimmed.startsWith('if(') || trimmed.startsWith('while ')
-        || trimmed.startsWith('while(') || trimmed.startsWith('} else')
+        || trimmed.startsWith('while(') || trimmed.startsWith('for ')
+        || trimmed.startsWith('for(') || trimmed.startsWith('switch ')
+        || trimmed.startsWith('switch(') || trimmed.startsWith('} else')
         || trimmed.startsWith('else') || trimmed === 'continue;'
         || trimmed === 'break;' || trimmed.startsWith('goto ')
         || trimmed.startsWith('do ') || trimmed === 'do {'
-        || (isLegacyOutput && (trimmed === 'return;' || trimmed.startsWith('return ') || trimmed.startsWith('__builtin_trap()')))
-      ) {
-        kind = 'ctrl';
-      } else if (trimmed.startsWith('//') || trimmed.startsWith('/*')) {
-        kind = 'comment';
-      } else if (
-        trimmed.charCodeAt(trimmed.length - 1) === 59
+      );
+      const isBodyDeclCandidate = (
+        trimmed.length > 0
+        && trimmed.charCodeAt(trimmed.length - 1) === 59
         && (
           trimmed.charCodeAt(0) === 99
           || trimmed.charCodeAt(0) === 117
@@ -8037,10 +8227,59 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
           || trimmed.charCodeAt(0) === 108
         )
         && bodyDeclRe.test(trimmed)
-      ) {
-        kind = 'decl';
+      );
+      let kind;
+      if (isPrelude) {
+        if (!inPreludeHelperFn && /^static\s+inline\b/.test(trimmed)) {
+          kind = 'decl';
+          if (lineOpenBraces > 0) {
+            inPreludeHelperFn = true;
+            pendingPreludeHelper = false;
+          } else if (!trimmed.endsWith(';')) {
+            pendingPreludeHelper = true;
+          }
+        } else if (pendingPreludeHelper) {
+          if (lineOpenBraces > 0) {
+            kind = 'ctrl';
+            inPreludeHelperFn = true;
+            pendingPreludeHelper = false;
+          } else {
+            kind = trimmed.length === 0 ? 'blank' : 'decl';
+            if (trimmed.endsWith(';')) pendingPreludeHelper = false;
+          }
+        } else if (inPreludeHelperFn) {
+          const effDepth = Math.max(0, preludeBraceDepth - leadingCloseBraces);
+          if (trimmed.length === 0) kind = 'blank';
+          else if (trimmed.startsWith('//') || trimmed.startsWith('/*')) kind = 'comment';
+          else if (isCtrlText) kind = 'ctrl';
+          else if (effDepth === 1 && lineOpenBraces === 0 && lineCloseBraces === 0 && isBodyDeclCandidate) kind = 'decl';
+          else kind = 'stmt';
+        } else {
+          kind = 'decl';
+        }
+        preludeBraceDepth = Math.max(0, preludeBraceDepth + lineOpenBraces - lineCloseBraces);
+        if (inPreludeHelperFn && preludeBraceDepth === 0) inPreludeHelperFn = false;
+      } else if (!seenSig) {
+        kind = 'sig';
+        seenSig = true;
+        bodyBraceDepth = Math.max(0, lineOpenBraces - lineCloseBraces);
       } else {
-        kind = 'stmt';
+        const effDepth = Math.max(0, bodyBraceDepth - leadingCloseBraces);
+        if (trimmed.length === 0) {
+          kind = 'blank';
+        } else if (
+          isCtrlText
+          || (isLegacyOutput && (trimmed === 'return;' || trimmed.startsWith('return ') || trimmed.startsWith('__builtin_trap()')))
+        ) {
+          kind = 'ctrl';
+        } else if (trimmed.startsWith('//') || trimmed.startsWith('/*')) {
+          kind = 'comment';
+        } else if (effDepth === 1 && lineOpenBraces === 0 && lineCloseBraces === 0 && isBodyDeclCandidate) {
+          kind = 'decl';
+        } else {
+          kind = 'stmt';
+        }
+        bodyBraceDepth = Math.max(0, bodyBraceDepth + lineOpenBraces - lineCloseBraces);
       }
 
       const mappedSet = rawLinemap.get(idx + 1);

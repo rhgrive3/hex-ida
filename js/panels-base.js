@@ -10,7 +10,7 @@
  * どれも store を読んで app を呼び返すだけで、worker や Capstone には触らない。
  */
 import { recordFallback } from './core/wasm-telemetry.js';
-import { regionContainingAddress } from './binary/region-lookup.js';
+import { regionContainingAddress, isUnmappedFileRegion, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, toast, copyText, alertDialog, menu,
   heading, para, codeBlock, noteBox, bullets, termChips, block, bigValue, disclosure, userError,
@@ -277,7 +277,7 @@ export function showFunctionSummary(app, row) {
 export function applySemantic(app, region, res) {
   if (!res || !res.model) return;
   app.semantic = { regionId: region.id, model: res.model, result: res };
-  app.viewer.setBlockOverlay(region.id, buildOverlay(res.model));
+  app.viewer.setBlockOverlay(region.id, buildOverlay(res.model), res.model);
 }
 
 /** いま表示している行に対応する Semantic Block（なければ null）。 */
@@ -995,6 +995,18 @@ function renderDetail(app, sheet, root, d, row, region) {
     prev: prevRow(app, row),
     next: null,
     isRelocatableObject,
+    isBranchTarget: (a) => {
+      if (a == null) return false;
+      const b = typeof a === 'bigint' ? a : (Number.isSafeInteger(a) && a >= 0 ? BigInt(a) : null);
+      if (b == null) return false;
+      return Boolean(
+        sym?.nameAt?.(b)
+        || sym?.isFunctionStart?.(b)
+        || app.viewer?._isBranchTarget?.(b)
+        || (app.program?.callersOf?.(b, 1)?.length > 0)
+        || (app.program?.refSitesTo?.(b, 1n, 1)?.length > 0),
+      );
+    },
     relocationFor: (a) => {
       if (a == null) return null;
       let key;
@@ -1165,12 +1177,29 @@ function renderDetail(app, sheet, root, d, row, region) {
     }
 
     /* 飛び先・指し先 */
+    const resolveNavigableRegion = (targetAddr) => {
+      const regions = app.store?.get?.('regions') || [];
+      const fromRegions = fileBackedRegionForAddress(regions, targetAddr);
+      if (fromRegions) return fromRegions;
+      if (typeof app.regionForAddress === 'function') {
+        const reg = app.regionForAddress(targetAddr);
+        if (regionHasFileBackedBytesAt(reg, targetAddr)) return reg;
+      }
+      return null;
+    };
     if (e.target != null) {
-      const b5 = block(isBranch(mn) || isCall(mn) ? t('detail.target') : pick('指しているアドレス', 'Address built'));
+      const isControlFlow = isBranch(mn) || isCall(mn);
+      const regions = app.store?.get?.('regions') || [];
+      const isZerofillOrUnmapped = !isControlFlow && regions.length > 0 && !resolveNavigableRegion(e.target);
+      const b5 = block(isControlFlow ? t('detail.target') : pick('指しているアドレス', 'Address built'));
       const name = sym.nameAt(e.target);
       const btn = tapRow(name || addrHex(e.target), {
-        sub: (name ? addrHex(e.target) + '  ·  ' : '') + t('detail.targetTap'),
-        onTap: () => { sheet.close(); app.goToAddress(e.target, { announce: true }); },
+        sub: (name ? addrHex(e.target) + '  ·  ' : '') + (isZerofillOrUnmapped ? pick('参照元を見る', 'Show xrefs') : t('detail.targetTap')),
+        onTap: () => {
+          sheet.close();
+          if (isZerofillOrUnmapped) showXrefs(app, e.target);
+          else app.goToAddress(e.target, { announce: true });
+        },
       });
       const ul = list();
       ul.append(btn);
@@ -1178,7 +1207,7 @@ function renderDetail(app, sheet, root, d, row, region) {
       root.append(b5);
 
       // その先に文字列があれば見せる（初心者にいちばん効く）
-      if (!isBranch(mn) && !isCall(mn)) {
+      if (!isControlFlow && !isZerofillOrUnmapped) {
         app.backend.readAt(e.target, 160, true).then((got) => {
           if (!got.found || !got.text) return;
           const b6 = block(t('detail.string'));
@@ -1189,6 +1218,24 @@ function renderDetail(app, sheet, root, d, row, region) {
           root.insertBefore(b6, b5.nextSibling);
         }).catch(() => {});
       }
+    } else if (e.dataTarget != null) {
+      // REG-ARM64-ADRP-MEM-NAME (PR #10074 U18): adrp+ldr/str resolved the accessed
+      // global; navigate only when target lies within a mapped region's file-backed
+      // bytes, otherwise fall back to xrefs (covers .bss and zerofill tails).
+      const b5 = block(pick('読み書きしている場所', 'Memory accessed'));
+      const name = sym.nameAt(e.dataTarget);
+      const isZerofillOrUnmapped = !resolveNavigableRegion(e.dataTarget);
+      const ul = list();
+      ul.append(tapRow(name || addrHex(e.dataTarget), {
+        sub: (name ? addrHex(e.dataTarget) + '  ·  ' : '') + (isZerofillOrUnmapped ? pick('参照元を見る', 'Show xrefs') : t('detail.targetTap')),
+        onTap: () => {
+          sheet.close();
+          if (isZerofillOrUnmapped) showXrefs(app, e.dataTarget);
+          else app.goToAddress(e.dataTarget, { announce: true });
+        },
+      }));
+      b5.append(ul);
+      root.append(b5);
     }
   }
 
@@ -5850,11 +5897,11 @@ const GUIDE_PAGES = [
   {
     title: ['命令・根拠・結論', 'Instructions, evidence, conclusions'],
     body: [
-      'Hex は Mach-O / ARM64 を逆アセンブルし、関数・相互参照・疑似C を復元します。',
+      'Hex は Mach-O・ELF・生バイナリを逆アセンブルし、関数・相互参照と（ARM64 では）疑似C を復元します。',
       '各結論には根拠と判定（確認済み・推定・未確認）が付きます。',
     ],
     bodyEn: [
-      'Hex disassembles Mach-O / ARM64 and recovers functions, cross-references and pseudo-C.',
+      'Hex disassembles Mach-O, ELF and raw binaries and recovers functions, cross-references and, for ARM64, pseudo-C.',
       'Every conclusion carries its evidence and a verdict: confirmed, likely or unverified.',
     ],
   },

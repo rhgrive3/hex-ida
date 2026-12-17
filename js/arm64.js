@@ -102,6 +102,12 @@ function isCondBranchBase(base) {
   return c2 >= 97 && c2 <= 122 && c3 >= 97 && c3 <= 122;
 }
 
+/** Single source of truth for ARM64 immediate-target branch mnemonics (shared by viewer branch-target scanning). */
+export function isImmediateBranchMnemonic(mn) {
+  const base = String(mn || '').toLowerCase();
+  return BRANCH_IMM.has(base) || isCondBranchBase(base) || /^bc\.[a-z]{2}$/.test(base);
+}
+
 /**
  * 同じ 64bit 汎用レジスタか。
  *
@@ -114,6 +120,45 @@ function sameGeneralRegister(a, b) {
   if (a.cls !== 'gp' || b.cls !== 'gp') return false;
   if (a.bits !== 64 || b.bits !== 64) return false;
   return a.num === b.num;
+}
+
+/**
+ * REG-ARM64-ADRP-MEM-NAME: the absolute address of `[Xn, #imm]` when the
+ * previous instruction is `adrp Xn, page`. Returns null unless the base is the
+ * same 64-bit general register adrp wrote, the access has no index register,
+ * it is not post-indexed, and the file is not an unlinked object or carries a
+ * relocation at either instruction (page 0 there is a placeholder).
+ */
+function adrpPairedMemoryAddress(mem, addr, c) {
+  if (!mem || !c || !c.prev || !/^adrp$/i.test(c.prev.mn || '')) return null;
+  if (mem.index || mem.mode === 'post' || mem.mode === 'pre') return null;
+  const branchTarget = typeof c.isBranchTarget === 'function'
+    ? (addr != null ? Boolean(c.isBranchTarget(addr)) : false)
+    : Boolean(c.isBranchTarget);
+  if (c.isRelocatableObject || branchTarget) return null;
+  let prevAddr = null;
+  if (c.prev.address != null) {
+    try { prevAddr = BigInt(c.prev.address); } catch { return null; }
+  }
+  if (addr != null) {
+    let curAddr;
+    try { curAddr = BigInt(addr); } catch { return null; }
+    if (prevAddr != null) {
+      if (prevAddr + 4n !== curAddr) return null;
+    } else if (curAddr >= 4n) {
+      prevAddr = curAddr - 4n;
+    }
+    if (c.relocationFor?.(curAddr)) return null;
+  }
+  if (prevAddr != null && c.relocationFor?.(prevAddr)) return null;
+  if (!sameGeneralRegister(mem.base, parseOperands(c.prev.ops)[0])) return null;
+  const page = referenceTarget('adrp', c.prev.ops);
+  if (page == null) return null;
+  const dispOp = mem.addressDisp ?? mem.disp;
+  const disp = dispOp && dispOp.value != null ? dispOp.value : 0n;
+  const full = page + disp;
+  if (full < 0n || full > 0xffffffffffffffffn) return null;
+  return full;
 }
 
 function referenceTargetFromOps(base, ops) {
@@ -299,6 +344,7 @@ export function explain(mn, opsStr, address, ctx) {
     detail: [],
     terms: [],
     target: null,
+    dataTarget: /** @type {bigint | undefined} */ (undefined),
     parsed: ops,
   };
 
@@ -411,6 +457,20 @@ HANDLERS.mov = (o, ops) => {
       'x29 をたどると「どの関数がどの関数を呼んだか」が分かるので、クラッシュログの呼び出し履歴はこれで作られます。',
       'The standard second line of a prologue. Chained x29 values are what a crash log’s backtrace walks.'));
     o.terms = ['framepointer', 'prologue', 'stack'];
+  } else if (d && d.cls === 'zr') {
+    o.pseudo = '/* nop (write to zero register discarded) */';
+    o.summary = J(
+      opShort(d) + ' はゼロレジスタなので書き込みは捨てられる（実質何もしない）。',
+      'Write to ' + opShort(d) + ' is discarded (zero register; acts as a no-op).');
+    o.terms = ['register'];
+  } else if (d && s && s.cls === 'zr') {
+    // `mov x10, xzr` reads the zero register: it sets the destination to 0,
+    // it does not "copy" a register that could hold some other value.
+    o.pseudo = opShort(d) + ' = 0';
+    o.summary = J(
+      opShort(d) + ' に 0 を入れる（' + opShort(s) + ' は常に 0 を読むゼロレジスタ）。',
+      'Set ' + opShort(d) + ' to 0 (' + opShort(s) + ' is the zero register, which always reads 0).');
+    o.terms = ['register'];
   } else {
     o.summary = J(
       opShort(s) + ' の中身を ' + opShort(d) + ' へコピーする。' + opShort(s) + ' は変わらない。',
@@ -758,6 +818,15 @@ HANDLERS.ands = withFlags(HANDLERS.and);
 
 HANDLERS.orr = (o, ops) => {
   const [d, n, m] = ops;
+  if (d && n && m && n.cls === 'zr' && m.cls === 'zr' && d.cls !== 'zr') {
+    o.title = J('0 を入れる', 'Set to 0');
+    o.pseudo = opShort(d) + ' = 0';
+    o.summary = J(
+      opShort(d) + ' に 0 を入れる（ゼロレジスタどうしの OR は常に 0）。',
+      'Set ' + opShort(d) + ' to 0 (OR of zero registers is always 0).');
+    o.terms = ['register'];
+    return;
+  }
   o.title = J('ビットの OR', 'Bitwise OR');
   o.pseudo = opShort(d) + ' = ' + opShort(n) + ' | ' + opShort(m);
   o.summary = J(
@@ -1206,11 +1275,28 @@ function loadStore(isLoad, options = {}) {
     o.pseudo = isLoad
       ? opShort(dst) + ' = *(' + cType(size, signed) + '*)(' + memExpr(mem) + ')'
       : '*(' + cType(size, signed) + '*)(' + memExpr(mem) + ') = ' + opShort(dst);
+    // REG-ARM64-ADRP-MEM-NAME: `adrp x8, 0x220000; ldr w9, [x8, #1080]` was
+    // explained as "Read 4 bytes from x8 + 1080" even though the pair names
+    // g_counter (0x220438). Like adrp+add (#1289), the pair is joined only when
+    // this access really uses the adrp destination as its base, has no index
+    // register, and is not post-indexed (post-index accesses the base itself).
+    // Unlinked objects keep the placeholder page unresolved.
+    const pairAddr = adrpPairedMemoryAddress(mem, addr, c);
+    const where = pairAddr != null
+      ? (isJa() ? tgt(pairAddr, c) + 'のアドレス' : tgt(pairAddr, c))
+      : memText(mem);
+    if (pairAddr != null) {
+      o.dataTarget = pairAddr;
+      o.detail.push(J(
+        '1 行上の adrp と組で、' + tgt(pairAddr, c) + ' を' + (isLoad ? '読んで' : '書き換えて') + 'います（' + memText(mem) + '）。',
+        'Together with the adrp above, this ' + (isLoad ? 'reads ' : 'writes ') + tgt(pairAddr, c) + ' (' + memText(mem) + ').'));
+      o.terms.push('adrp');
+    }
     o.summary = isLoad
-      ? J(memText(mem) + 'から ' + sizeWord(size) + 'を読み込み、' + opShort(dst) + ' に入れる。',
-          'Read ' + sizeWord(size) + ' from ' + memText(mem) + ' into ' + opShort(dst) + '.')
-      : J(opShort(dst) + ' の値（' + sizeWord(size) + '）を、' + memText(mem) + 'へ書き込む。',
-          'Write ' + sizeWord(size) + ' from ' + opShort(dst) + ' to ' + memText(mem) + '.');
+      ? J(where + 'から ' + sizeWord(size) + 'を読み込み、' + opShort(dst) + ' に入れる。',
+          'Read ' + sizeWord(size) + ' from ' + where + ' into ' + opShort(dst) + '.')
+      : J(opShort(dst) + ' の値（' + sizeWord(size) + '）を、' + where + 'へ書き込む。',
+          'Write ' + sizeWord(size) + ' from ' + opShort(dst) + ' to ' + where + '.');
     if (options.ordering === 'acquire') {
       o.title = J('順序を守って読む', 'Acquire load');
       o.summary += J(
@@ -1352,11 +1438,22 @@ function pairLoadStore(isLoad, options = {}) {
     o.pseudo = isLoad
       ? opShort(a) + ', ' + opShort(b) + ' = *(pair*)(' + memExpr(mem) + ')'
       : '*(pair*)(' + memExpr(mem) + ') = ' + opShort(a) + ', ' + opShort(b);
+    const pairAddr = !(mem.base && mem.base.cls === 'sp') ? adrpPairedMemoryAddress(mem, addr, c) : null;
+    const where = pairAddr != null
+      ? (isJa() ? tgt(pairAddr, c) + 'のアドレス' : tgt(pairAddr, c))
+      : memText(mem);
+    if (pairAddr != null) {
+      o.dataTarget = pairAddr;
+      o.detail.push(J(
+        '1 行上の adrp と組で、' + tgt(pairAddr, c) + ' を' + (isLoad ? '読んで' : '書き換えて') + 'います（' + memText(mem) + '）。',
+        'Together with the adrp above, this ' + (isLoad ? 'reads ' : 'writes ') + tgt(pairAddr, c) + ' (' + memText(mem) + ').'));
+      o.terms.push('adrp');
+    }
     o.summary = isLoad
-      ? J(memText(mem) + 'から ' + sizeWord(size) + ' ずつ 2 個読み、' + opShort(a) + ' と ' + opShort(b) + ' に入れる。',
-          'Read two values into ' + opShort(a) + ' and ' + opShort(b) + '.')
-      : J(opShort(a) + ' と ' + opShort(b) + ' を、' + memText(mem) + 'から順に 2 個ぶん書き込む。',
-          'Write ' + opShort(a) + ' and ' + opShort(b) + ' side by side.');
+      ? J(where + 'から ' + sizeWord(size) + ' ずつ 2 個読み、' + opShort(a) + ' と ' + opShort(b) + ' に入れる。',
+          'Read two values from ' + where + ' into ' + opShort(a) + ' and ' + opShort(b) + '.')
+      : J(opShort(a) + ' と ' + opShort(b) + ' を、' + where + 'から順に 2 個ぶん書き込む。',
+          'Write ' + opShort(a) + ' and ' + opShort(b) + ' to ' + where + '.');
     o.detail.push(J(
       '2 本を 1 命令で扱えるので、関数の入口と出口でレジスタを退避／復元するときの定番です。',
       'Two registers in one instruction — the standard way to save and restore around a function.'));
