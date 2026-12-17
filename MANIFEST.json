@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-14T12:56:20.000Z",
-  "baseCommit": "60e348203fc5",
+  "generatedAt": "2026-12-17T16:15:39.000Z",
+  "baseCommit": "ef704c5d0e3e",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "a4c9e329cbf9d3ce6d1773c48d1c9e60f189fc178880ac38f694735a186b5c2a",
+    "sourceFingerprint": "6cfdf8d3ff3c8db5cf4a48b55928fabbdd34f5cdec079a85481a5311f22d8681",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "3761be81f3c653c975ad30ab5877786005788643",
       "js/core/hex-engine-wasm.js": "11fa850d8ec9ab0fb50bf9293ed20ef4c1d0dde9",
