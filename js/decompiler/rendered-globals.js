@@ -80,6 +80,24 @@ export function recordRenderedGlobalAddress(ledger, name, address) {
   }
 }
 
+/** Records `name` as the spelling of a function/code address `address` (N5). */
+export function recordRenderedFunctionAddress(ledger, name, address) {
+  const addr = toAddress(address);
+  if (!(ledger?.functions instanceof Map) || !name || addr == null) return;
+  if (!ledger.functions.has(name)) {
+    ledger.functions.set(name, addr);
+    return;
+  }
+  const prev = ledger.functions.get(name);
+  if (prev !== addr) {
+    ledger.functions.set(name, null);
+    if (ledger.conflictAddresses instanceof Set) {
+      if (prev != null) ledger.conflictAddresses.add(prev);
+      ledger.conflictAddresses.add(addr);
+    }
+  }
+}
+
 /** Merges all entries from `src` ledger into `dst` ledger (used for scoped/emitted tracking). */
 export function mergeRenderedGlobalLedger(dst, src) {
   if (!dst || !src) return;
@@ -99,12 +117,37 @@ export function mergeRenderedGlobalLedger(dst, src) {
       dst.addresses.set(name, null);
     }
   }
+  for (const [name, addr] of src.functions || []) {
+    if (addr != null) {
+      recordRenderedFunctionAddress(dst, name, addr);
+    } else if (dst.functions instanceof Map) {
+      dst.functions.set(name, null);
+    }
+  }
   if (dst.conflictAddresses instanceof Set && src.conflictAddresses instanceof Set) {
     for (const a of src.conflictAddresses) dst.conflictAddresses.add(a);
   }
 }
 
 export const RESERVED_GLOBAL_SYMBOL_NAMES = RESERVED_C_POSIX_GLOBAL_NAMES;
+
+// C keywords, fixed-width types, and preprocessor macros (excluding `main`)
+// that can never be valid function-address identifiers (N5).
+const C_KEYWORDS_AND_TYPE_NAMES = new Set([
+  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double',
+  'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline', 'int', 'long',
+  'register', 'restrict', 'return', 'short', 'signed', 'sizeof', 'static', 'struct',
+  'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while',
+  '_Alignas', '_Alignof', '_Atomic', '_Bool', '_Complex', '_Generic', '_Imaginary',
+  '_Noreturn', '_Static_assert', '_Thread_local', 'alignas', 'alignof', 'bool',
+  'constexpr', 'false', 'nullptr', 'static_assert', 'thread_local', 'true',
+  'typeof', 'typeof_unqual', '__asm', '__asm__', 'asm', 'id', 'unknown',
+  'uint8', 'int8', 'uint16', 'int16', 'uint32', 'int32', 'uint64', 'int64', 'uint128', 'int128', 'vector128',
+  'uint8_t', 'int8_t', 'uint16_t', 'int16_t', 'uint32_t', 'int32_t', 'uint64_t', 'int64_t',
+  'uintptr_t', 'intptr_t', 'size_t', 'ssize_t', 'ptrdiff_t', 'intmax_t', 'uintmax_t', 'wchar_t',
+  'FILE', 'va_list', 'jmp_buf', 'sigjmp_buf', 'time_t', 'pthread_t', 'pthread_mutex_t', 'pthread_cond_t',
+  'stack_chk_guard', '__stack_chk_guard', '__HEX_ANY_ARGS',
+]);
 
 // REG-NAMED-GLOBAL-STORAGE / A-R2-4: only anonymize synthetic hex-address
 // names (`global_220438`, `sub_1000`, `func_400`, `fn_10`, `loc_20`) and
@@ -117,8 +160,79 @@ export function isReservedGlobalSymbolName(name) {
   return false;
 }
 
+/**
+ * REG-NAMED-GLOBAL-ADDRESS / N5: reserved-name check for verified function/code
+ * symbol addresses (e.g. `main`, `free`, `malloc`, `index` passed to
+ * `__libc_start_main(main, ...)` or callbacks). Rejects only C keywords, type
+ * names, preprocessor macros (excluding `main`), and synthetic hex names.
+ */
+export function isReservedFunctionAddressName(name) {
+  if (typeof name !== 'string' || !name) return true;
+  if (C_KEYWORDS_AND_TYPE_NAMES.has(name)) return true;
+  if (name !== 'main' && C_STANDARD_MACRO_NAMES.has(name)) return true;
+  if (/^(?:(?:global|sub|func|fn|loc)_[0-9A-Fa-f]+$|__)/.test(name)) return true;
+  return false;
+}
+
+/**
+ * True when `addr` is proven to denote a function/code address via
+ * `opts.symbols.isFunction`, compact `opts.symbols.funcs` (`BigUint64Array`),
+ * `opts.isFunctionAddress`, `opts.addr` (self), or an executable region/section.
+ * When no function table / exec region metadata is supplied, `renderedName === 'main'`
+ * is still recognized as C's `main` entry point at address-forming sites (N5).
+ */
+export function isFunctionAddressTarget(addr, opts, renderedName = null) {
+  const target = toAddress(addr);
+  if (target == null) return false;
+  if (opts?.addr != null) {
+    const selfAddr = toAddress(opts.addr);
+    if (selfAddr != null && selfAddr === target) return true;
+  }
+  let hasAuthoritativeFuncMeta = false;
+  if (typeof opts?.isFunctionAddress === 'function') {
+    hasAuthoritativeFuncMeta = true;
+    if (opts.isFunctionAddress(target)) return true;
+  }
+  if (typeof opts?.isFunction === 'function') {
+    hasAuthoritativeFuncMeta = true;
+    if (opts.isFunction(target)) return true;
+  }
+  if (typeof opts?.symbols?.isFunction === 'function') {
+    hasAuthoritativeFuncMeta = true;
+    if (opts.symbols.isFunction(target)) return true;
+  }
+  const fnAddrs = opts?.symbols?.funcs ?? opts?.symbols?.fnAddrs ?? null;
+  if (fnAddrs && typeof fnAddrs.length === 'number' && (fnAddrs instanceof BigUint64Array || Array.isArray(fnAddrs))) {
+    hasAuthoritativeFuncMeta = true;
+    let lo = 0;
+    let hi = fnAddrs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = typeof fnAddrs[mid] === 'bigint' ? fnAddrs[mid] : toAddress(fnAddrs[mid]);
+      if (v == null) break;
+      if (v === target) return true;
+      if (v < target) lo = mid + 1;
+      else hi = mid - 1;
+    }
+  }
+  const regions = opts?.regions || opts?.sections || opts?.binary?.sections || null;
+  if (Array.isArray(regions) && regions.length > 0) {
+    let sawExecRegion = false;
+    for (const r of regions) {
+      if (!r || r.exec !== true) continue;
+      sawExecRegion = true;
+      const lo = toAddress(r.vmAddr ?? r.vaddr ?? r.start);
+      const sz = toAddress(r.size ?? r.declaredSize);
+      if (lo != null && sz != null && sz > 0n && target >= lo && target < lo + sz) return true;
+    }
+    if (sawExecRegion) hasAuthoritativeFuncMeta = true;
+  }
+  if (!hasAuthoritativeFuncMeta && renderedName === 'main') return true;
+  return false;
+}
+
 export function createRenderedGlobalLedger() {
-  return { values: new Map(), addresses: new Map(), conflictAddresses: new Set() };
+  return { values: new Map(), addresses: new Map(), functions: new Map(), conflictAddresses: new Set() };
 }
 
 /*
@@ -162,6 +276,13 @@ export function publishRenderedGlobals(ledger, prior = null) {
   };
   for (const entry of prior?.renderedGlobalAddresses || []) addAddress(entry.name, entry.address);
   for (const [name, address] of ledger?.addresses || []) addAddress(name, address);
+  const functions = new Map();
+  const addFunction = (name, address) => {
+    if (!functions.has(name)) functions.set(name, address);
+    else if (functions.get(name) !== address) functions.set(name, null);
+  };
+  for (const entry of prior?.renderedFunctionAddresses || []) addFunction(entry.name, entry.address);
+  for (const [name, address] of ledger?.functions || []) addFunction(name, address);
   return {
     renderedGlobals: Object.freeze([...values].map(([name, entry]) => {
       const mixedSize = !entry.conflict && (entry.mixedSize || entry.sizes.size > 1);
@@ -176,6 +297,7 @@ export function publishRenderedGlobals(ledger, prior = null) {
       });
     })),
     renderedGlobalAddresses: Object.freeze([...addresses].map(([name, address]) => Object.freeze({ name, address }))),
+    renderedFunctionAddresses: Object.freeze([...functions].map(([name, address]) => Object.freeze({ name, address }))),
   };
 }
 

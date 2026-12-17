@@ -676,7 +676,7 @@ export function isStandalonePrototypePreludeDeclaration(text) {
     || trimmed === '#define __HEX_ANY_ARGS'
     || trimmed === '#endif') return true;
   const match = /^([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((?:\s*|\s*__HEX_ANY_ARGS\s*|\s*uint64\s*,\s*\.\.\.\s*|\s*\.\.\.\s*)\)\s*;$/.exec(trimmed);
-  return !!match && FIXED_WIDTH_TYPES.has(match[1]) && !KEYWORDS.has(match[2]);
+  return !!match && (match[1] === 'int' || FIXED_WIDTH_TYPES.has(match[1])) && !KEYWORDS.has(match[2]);
 }
 
 export function isIdTypedefPreludeDeclaration(text) {
@@ -4665,6 +4665,14 @@ export function closeFunctionOutput(result, options = {}) {
   const knownNamedGlobalAddresses = [];
   const namedValueGlobals = renderedNamedGlobals(result);
   const namedAddressGlobals = renderedNamedGlobals(result, 'renderedGlobalAddresses');
+  const namedFunctionAddresses = renderedNamedGlobals(result, 'renderedFunctionAddresses');
+  const namedFunctionAddressNames = new Set();
+  for (const [name] of namedFunctionAddresses) {
+    if (name === sigFuncNameEarly || declared.has(name)) continue;
+    if (!uses.has(name)) continue;
+    declared.add(name);
+    namedFunctionAddressNames.add(name);
+  }
   for (const info of namedValueGlobals.values()) if (info.address != null) knownNamedGlobalAddresses.push(info.address);
   for (const info of namedAddressGlobals.values()) if (info.address != null) knownNamedGlobalAddresses.push(info.address);
   const symbolBounds = collectKnownSymbolBounds(result, safeOptions, knownNamedGlobalAddresses);
@@ -4686,7 +4694,7 @@ export function closeFunctionOutput(result, options = {}) {
   // A name the emitter rendered only as an address value (never as the
   // global's value) denotes that address: an incomplete array evaluates to it.
   for (const [name, info] of namedAddressGlobals) {
-    if (name === sigFuncNameEarly || namedValueGlobals.has(name)) continue;
+    if (name === sigFuncNameEarly || namedValueGlobals.has(name) || namedFunctionAddressNames.has(name)) continue;
     if (!isNamedGlobalDeclarationCandidate(uses.get(name), declared, existingTypes)) continue;
     declared.add(name);
     namedAddressGlobalNames.add(name);
@@ -5504,15 +5512,24 @@ export function closeFunctionOutput(result, options = {}) {
     const m = /^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(String(l?.text ?? ''));
     if (m) existingMacroNames.add(m[1]);
   }
+  const EXTRA_FN_ADDR_HEADERS = new Map([
+    ['index', '<strings.h>'], ['rindex', '<strings.h>'],
+    ['j0', '<math.h>'], ['j1', '<math.h>'], ['jn', '<math.h>'], ['y0', '<math.h>'], ['y1', '<math.h>'], ['yn', '<math.h>'], ['gamma', '<math.h>'],
+    ['link', '<unistd.h>'], ['chdir', '<unistd.h>'], ['alarm', '<unistd.h>'],
+    ['kill', '<signal.h>'], ['ctime', '<time.h>'], ['random', '<stdlib.h>'], ['setenv', '<stdlib.h>'],
+  ]);
   const emittedChkProtos = new Set();
   for (const entry of [...uses.values()].sort((a, b) => compareAscii(a.name, b.name))) {
-    if (!entry?.callTarget) {
+    const isFnAddrRef = namedFunctionAddressNames.has(entry.name);
+    if (!entry?.callTarget && !isFnAddrRef) {
       const macroHeader = entry?.value && !declared.has(entry.name) ? POSIX_MACRO_HEADERS.get(entry.name) : null;
       if (macroHeader && !existingIncludes.has(macroHeader)) neededStdlibHeaders.add(macroHeader);
       continue;
     }
-    if (declared.has(entry.name) || macroDefinedCalls.has(entry.name) || entry.name === sigFuncName) continue;
-    const header = STANDARD_C_LIBRARY_HEADERS.get(entry.name) ?? STANDARD_POSIX_LIBRARY_HEADERS.get(entry.name);
+    if ((!isFnAddrRef && declared.has(entry.name)) || macroDefinedCalls.has(entry.name) || entry.name === sigFuncName) continue;
+    const header = STANDARD_C_LIBRARY_HEADERS.get(entry.name)
+      ?? STANDARD_POSIX_LIBRARY_HEADERS.get(entry.name)
+      ?? (isFnAddrRef ? EXTRA_FN_ADDR_HEADERS.get(entry.name) : null);
     if (header && !existingIncludes.has(header)) neededStdlibHeaders.add(header);
     const aliasInfo = GLIBC_STRIPPED_ALIAS_MAP.get(entry.name);
     const chkTarget = aliasInfo ? aliasInfo.target : entry.name;
@@ -5595,22 +5612,26 @@ export function closeFunctionOutput(result, options = {}) {
   }
 
   const standalonePrototypes = [...uses.values()]
-    .filter((entry) => entry?.callTarget
-      && !declared.has(entry.name)
-      && !KEYWORDS.has(entry.name)
-      && !FIXED_WIDTH_TYPES.has(entry.name)
-      && !STANDARD_KNOWN_TYPES.has(entry.name)
-      && !STANDARD_C_LIBRARY_HEADERS.has(entry.name)
-      && !STANDARD_POSIX_LIBRARY_HEADERS.has(entry.name)
-      && !GLIBC_STRIPPED_ALIAS_MAP.has(entry.name)
-      && !GLIBC_CHK_PROTOTYPES.has(entry.name)
-      && !isEligibleIntrinsicHelper(entry.name, renderedBody, cleanBody)
-      && !macroDefinedCalls.has(entry.name)
-      && !bitfieldHelperNames.has(entry.name)
-      && !/^__builtin_/.test(entry.name)
-      && !/^__atomic_/.test(entry.name)
-      && entry.name !== '__HEX_ANY_ARGS'
-      && entry.name !== sigFuncName)
+    .filter((entry) => {
+      const isFnAddrRef = namedFunctionAddressNames.has(entry?.name);
+      return (entry?.callTarget || isFnAddrRef)
+        && (isFnAddrRef || !declared.has(entry.name))
+        && !KEYWORDS.has(entry.name)
+        && !FIXED_WIDTH_TYPES.has(entry.name)
+        && !STANDARD_KNOWN_TYPES.has(entry.name)
+        && !STANDARD_C_LIBRARY_HEADERS.has(entry.name)
+        && !STANDARD_POSIX_LIBRARY_HEADERS.has(entry.name)
+        && !(isFnAddrRef && EXTRA_FN_ADDR_HEADERS.has(entry.name))
+        && !GLIBC_STRIPPED_ALIAS_MAP.has(entry.name)
+        && !GLIBC_CHK_PROTOTYPES.has(entry.name)
+        && !isEligibleIntrinsicHelper(entry.name, renderedBody, cleanBody)
+        && !macroDefinedCalls.has(entry.name)
+        && !bitfieldHelperNames.has(entry.name)
+        && !/^__builtin_/.test(entry.name)
+        && !/^__atomic_/.test(entry.name)
+        && entry.name !== '__HEX_ANY_ARGS'
+        && entry.name !== sigFuncName;
+    })
     .sort((a, b) => compareAscii(a.name, b.name));
   const prototypePrelude = [];
   const needsAnyArgsMacro = (standalonePrototypes.length > 0 || /\b__HEX_ANY_ARGS\b/.test(renderedInitial))
@@ -5623,7 +5644,8 @@ export function closeFunctionOutput(result, options = {}) {
       }
     }
     for (const entry of standalonePrototypes) {
-      prototypePrelude.push({ kind: 'decl', indent: 0, text: `uint64 ${entry.name} (__HEX_ANY_ARGS);`, row: null, addr: null, note: null, source: entrySource });
+      const retTy = entry.name === 'main' ? 'int' : 'uint64';
+      prototypePrelude.push({ kind: 'decl', indent: 0, text: `${retTy} ${entry.name} (__HEX_ANY_ARGS);`, row: null, addr: null, note: null, source: entrySource });
     }
   }
   if (uses.has('stack_chk_guard') || uses.has('__stack_chk_guard')) {

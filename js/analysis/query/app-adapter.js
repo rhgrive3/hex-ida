@@ -60,13 +60,15 @@ function symbolBoundsForDecompile(symbols) {
   if (!symbols || typeof symbols !== 'object') return null;
   const rawAddrs = symbols.addrs;
   const hasAddrs = (rawAddrs instanceof BigUint64Array || Array.isArray(rawAddrs)) && rawAddrs.length > 0;
+  const rawFuncs = (symbols.funcs instanceof BigUint64Array || Array.isArray(symbols.funcs)) && symbols.funcs.length > 0 ? symbols.funcs : null;
   const rawRenames = Array.isArray(symbols._renameAddrs) && symbols._renameAddrs.length > 0 ? symbols._renameAddrs : null;
-  if (!hasAddrs && !rawRenames) return null;
+  if (!hasAddrs && !rawRenames && !rawFuncs) return null;
   const gen = symbols.gen ?? null;
   const addrLen = hasAddrs ? rawAddrs.length : 0;
+  const funcLen = rawFuncs ? rawFuncs.length : 0;
   const renameLen = rawRenames ? rawRenames.length : 0;
   const hit = symbolBoundsCache.get(symbols);
-  if (hit && hit.gen === gen && hit.addrLen === addrLen && hit.renameLen === renameLen) return hit.value;
+  if (hit && hit.gen === gen && hit.addrLen === addrLen && hit.funcLen === funcLen && hit.renameLen === renameLen) return hit.value;
   let compactAddrs = hasAddrs ? rawAddrs : new BigUint64Array(0);
   if (hasAddrs && Array.isArray(symbols.names) && symbols.names.length === rawAddrs.length) {
     let mappingCount = 0;
@@ -85,10 +87,11 @@ function symbolBoundsForDecompile(symbols) {
   }
   const value = {
     addrs: compactAddrs,
+    ...(rawFuncs ? { funcs: rawFuncs } : {}),
     ...(rawRenames ? { _renameAddrs: rawRenames.slice() } : {}),
     gen,
   };
-  symbolBoundsCache.set(symbols, { gen, addrLen, renameLen, value });
+  symbolBoundsCache.set(symbols, { gen, addrLen, funcLen, renameLen, value });
   return value;
 }
 

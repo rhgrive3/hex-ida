@@ -6,9 +6,12 @@
  */
 import {
   createRenderedGlobalLedger,
+  isFunctionAddressTarget,
+  isReservedFunctionAddressName,
   isReservedGlobalSymbolName,
   mixedWidthStorageBytes,
   publishRenderedGlobals,
+  recordRenderedFunctionAddress,
   recordRenderedGlobalAddress,
   recordRenderedGlobalValue,
 } from './rendered-globals.js';
@@ -336,18 +339,26 @@ function isDisallowedGlobalSymbol(name, state) {
   return !name || isReservedGlobalSymbolName(name) || state?.reservedGlobalNames?.has?.(name) === true;
 }
 
-// REG-NAMED-GLOBAL-STORAGE / REG-NAMED-GLOBAL-ADDRESS: symbol spellings of a
-// global's address are tagged on the AST node (`globalAddressName`) and
-// collected from the final emitted `advanced.cAst` rather than during
-// speculative `buildValueRaw` calls (fixes U01/U04/U10/U24/U25/U29).
-function namedGlobalAddressText(state, address) {
+function isDisallowedFunctionAddressSymbol(name, state) {
+  return !name || isReservedFunctionAddressName(name) || state?.reservedGlobalNames?.has?.(name) === true;
+}
+
+// REG-NAMED-GLOBAL-STORAGE / REG-NAMED-GLOBAL-ADDRESS / N5: symbol spellings of
+// a global/function address are tagged on the AST node (`globalAddressName`,
+// `isFunctionAddress`) and collected from the final emitted `advanced.cAst`
+// rather than during speculative `buildValueRaw` calls.
+function namedGlobalAddressInfo(state, address) {
   const addrBig = BigInt(address || 0);
   if (state.forceUnnamedGlobals?.has?.(addrBig) === true) return null;
   const name = state.opts?.symbolFor?.(address) || null;
   if (!name) return null;
   const text = safeIdent(name, '');
+  if (isFunctionAddressTarget(addrBig, state.opts, text)) {
+    if (isDisallowedFunctionAddressSymbol(text, state)) return null;
+    return { name: text, isFunction: true };
+  }
   if (isDisallowedGlobalSymbol(text, state)) return null;
-  return text;
+  return { name: text, isFunction: false };
 }
 function constNode(v, value = v?.const ?? 0n) { return expr.constant(value, v?.bits || 64, v?.signed ?? null, origin(v?.def, v)); }
 const PRIMITIVE_POINTER_RE = /^(?:const\s+)?(?:void|char|signed\s+char|unsigned\s+char|short|unsigned\s+short|int|unsigned\s+int|long|unsigned\s+long|long\s+long|unsigned\s+long\s+long|float|double|bool|_Bool|size_t|ssize_t|ptrdiff_t|intptr_t|uintptr_t|u?int(?:8|16|32|64|128)(?:_t)?)\s*\*+$/i;
@@ -1453,10 +1464,10 @@ function resolveSelectArmAddress(arm, rawArg, state, peerIsString) {
     return expr.variable(literal, 64, false, arm.source, { address: arm.value, stringLiteral: true });
   }
   if (addrDerived) {
-    const name = namedGlobalAddressText(state, arm.value);
-    return expr.variable(name ?? `&global_${BigInt(arm.value).toString(16).toUpperCase()}`, 64, false, arm.source, {
+    const info = namedGlobalAddressInfo(state, arm.value);
+    return expr.variable(info?.name ?? `&global_${BigInt(arm.value).toString(16).toUpperCase()}`, 64, false, arm.source, {
       address: arm.value,
-      ...(name ? { globalAddressName: name } : {}),
+      ...(info ? { globalAddressName: info.name, ...(info.isFunction ? { isFunctionAddress: true } : {}) } : {}),
     });
   }
   return arm;
@@ -2201,10 +2212,10 @@ function buildValueRaw(v, state, flags = {}) {
     if (literal) {
       out = expr.variable(literal, 64, false, origin(d, v), { address: foldedConst, stringLiteral: true });
     } else if (addressDerived && BigInt(foldedConst) !== 0n) {
-      const name = namedGlobalAddressText(state, foldedConst);
-      out = expr.variable(name ?? `&global_${BigInt(foldedConst).toString(16).toUpperCase()}`, 64, false, origin(d, v), {
+      const info = namedGlobalAddressInfo(state, foldedConst);
+      out = expr.variable(info?.name ?? `&global_${BigInt(foldedConst).toString(16).toUpperCase()}`, 64, false, origin(d, v), {
         address: foldedConst,
-        ...(name ? { globalAddressName: name } : {}),
+        ...(info ? { globalAddressName: info.name, ...(info.isFunction ? { isFunctionAddress: true } : {}) } : {}),
       });
     } else {
       out = constNode(v, foldedConst);
@@ -2247,10 +2258,10 @@ function buildValueRaw(v, state, flags = {}) {
           if (literal) {
             out = expr.variable(literal, 64, false, origin(d, v), { address: foldedAddr, stringLiteral: true });
           } else if (foldedAddr !== 0n) {
-            const name = namedGlobalAddressText(state, foldedAddr);
-            out = expr.variable(name ?? `&global_${foldedAddr.toString(16).toUpperCase()}`, 64, false, origin(d, v), {
+            const info = namedGlobalAddressInfo(state, foldedAddr);
+            out = expr.variable(info?.name ?? `&global_${foldedAddr.toString(16).toUpperCase()}`, 64, false, origin(d, v), {
               address: foldedAddr,
-              ...(name ? { globalAddressName: name } : {}),
+              ...(info ? { globalAddressName: info.name, ...(info.isFunction ? { isFunctionAddress: true } : {}) } : {}),
             });
           }
         }
@@ -2335,11 +2346,11 @@ function buildValueRaw(v, state, flags = {}) {
       if (literal) {
         out = expr.variable(literal, 64, false, origin(d, v), { address, stringLiteral: true });
       } else {
-        const name = address != null ? namedGlobalAddressText(state, address) : null;
+        const info = address != null ? namedGlobalAddressInfo(state, address) : null;
         const fallbackGlobal = `&global_${BigInt(address || 0).toString(16).toUpperCase()}`;
-        out = expr.variable(name ?? fallbackGlobal, 64, false, origin(d, v), {
+        out = expr.variable(info?.name ?? fallbackGlobal, 64, false, origin(d, v), {
           address,
-          ...(name ? { globalAddressName: name } : {}),
+          ...(info ? { globalAddressName: info.name, ...(info.isFunction ? { isFunctionAddress: true } : {}) } : {}),
         });
       }
     } else if (d.op === 'load') {
@@ -3784,7 +3795,8 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     if (!node || typeof node !== 'object' || seen.has(node)) return;
     seen.add(node);
     if (node.kind === 'var' && node.globalAddressName && node.address != null) {
-      recordRenderedGlobalAddress(emittedLedger, node.globalAddressName, node.address);
+      if (node.isFunctionAddress) recordRenderedFunctionAddress(emittedLedger, node.globalAddressName, node.address);
+      else recordRenderedGlobalAddress(emittedLedger, node.globalAddressName, node.address);
     } else if (node.kind === 'load' && node.location) {
       walkLocation(node.location, seen);
     }
@@ -3822,6 +3834,12 @@ export function enhanceSemanticDecompilation(result, model, rawOpts = {}) {
     if (e.address == null) continue;
     if (rawOpts._forceUnnamedGlobals instanceof Set && rawOpts._forceUnnamedGlobals.has(e.address)) continue;
     recordRenderedGlobalAddress(emittedLedger, e.name, e.address);
+  }
+  for (const e of result?.ctx?.renderedFunctionAddresses || []) {
+    if (!e?.name || !keptIdents.has(e.name)) continue;
+    if (e.address == null) continue;
+    if (rawOpts._forceUnnamedGlobals instanceof Set && rawOpts._forceUnnamedGlobals.has(e.address)) continue;
+    recordRenderedFunctionAddress(emittedLedger, e.name, e.address);
   }
   if (!(rawOpts._forceUnnamedGlobals instanceof Set) && !(rawOpts._forceUnnamedValueGlobals instanceof Set) && !(rawOpts._mixedWidthNamedGlobals instanceof Map)) {
     const forceUnnamedBoth = new Set(emittedLedger.conflictAddresses || []);
