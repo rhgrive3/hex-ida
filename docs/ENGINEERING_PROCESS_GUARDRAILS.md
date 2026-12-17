@@ -25,7 +25,7 @@ If this document conflicts with an ad-hoc prompt, temporary workflow, or branch 
 9. **Moving `main` is normal.** Long-running work absorbs `main` through one defined reconciliation owner rather than creating chains of replacement PRs.
 10. **Done means exact product proof.** Implementation, tests, integration, generated-output sync, exact-head verification, and required cutover are separate facts; work is done only when all required facts are true.
 
-## 2. Permanent process rules (EP-001 – EP-034)
+## 2. Permanent process rules (EP-001 – EP-035)
 
 | ID | Failure class | Permanent rule |
 |---|---|---|
@@ -63,6 +63,7 @@ If this document conflicts with an ad-hoc prompt, temporary workflow, or branch 
 | EP-032 | Admission evidence silently empty | CI-evidence readers MUST prove completeness (page union == `total_count`, IDs present) and treat missing, skipped, neutral, re-running, stale-superseded, spoofed-provider, or unreadable required evidence as not-admitted; success is published only after a second consistent read. Regression: `tests/ci/final-head-admission-controller.test.mjs`. |
 | EP-033 | Health gates that cannot be released | A gate that blocks PRs on another ref's health MUST evaluate the newest *completed* evidence (in-flight and concurrency-superseded runs carry no verdict, path-filtered workflows use their own latest run), MUST fail closed on unknown evidence, and MUST have an automatic release path once the ref is green. Regressions: `tests/validation/wo2-gates.test.mjs` (G-RED-FREEZE history), `tests/validation/red-main-freeze-release.test.mjs`. |
 | EP-034 | Result caches keyed on a hand-maintained input list | Cache keys for measured results MUST cover the static dependency closure of the measured code plus runtime inputs (engine bundles, lockfile, runtime version); exclusions may only drop files outside that closure; shared caches MUST only be saved from trusted refs. Regression: `tests/issue-3123-cross-binary-partitions.mjs`. |
+| EP-035 | Non-execution reported as a failed review | Only for `rhgrive3/hex-ida#9993`, the optional Devin provider's authenticated, unambiguous `Review skipped: diff exceeds the size limit` status MAY be reported separately as **NOT RUN**; it MUST NOT count as a passed review or required CI evidence. The evaluator MUST bind the numeric bot identity, context, PR, exact head and status URLs, retain the status ID in evidence, and confirm the same refusal and sole open PR on a second read. Real failures, competing evidence, formal review blockers, unresolved threads, and all required checks remain blocking under EP-032. Regression: `tests/ci/final-head-admission-controller.test.mjs` (#9993). |
 
 ## 3. Workflow requirements
 
