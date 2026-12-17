@@ -351,7 +351,7 @@ function isDisallowedFunctionAddressSymbol(name, state) {
 function namedGlobalAddressInfo(state, address) {
   const addrBig = BigInt(address || 0);
   if (state.forceUnnamedGlobals?.has?.(addrBig) === true) return null;
-  const name = renderableSymbolName(state.opts?.symbolFor?.(address));
+  const name = renderableSymbolName(state.opts?.symbolFor?.(address), addrBig, state.opts);
   if (!name) return null;
   const text = safeIdent(name, '');
   if (isFunctionAddressTarget(addrBig, state.opts, text)) {
@@ -1137,7 +1137,7 @@ function memoryLocation(inst, state) {
     const fallback = `global_${addrBig.toString(16).toUpperCase()}`;
     const forceUnnamed = state.forceUnnamedGlobals?.has?.(addrBig) === true
       || state.forceUnnamedValueGlobals?.has?.(addrBig) === true;
-    const name = forceUnnamed ? null : renderableSymbolName(state.opts?.symbolFor?.(loc.address));
+    const name = forceUnnamed ? null : renderableSymbolName(state.opts?.symbolFor?.(loc.address), addrBig, state.opts);
     const rawSafe = name ? safeIdent(name, '') : '';
     const safe = isDisallowedGlobalSymbol(rawSafe, state) ? '' : rawSafe;
     const text = safe || fallback;

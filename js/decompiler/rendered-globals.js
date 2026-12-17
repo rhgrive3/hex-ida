@@ -172,9 +172,47 @@ export const RESERVED_GLOBAL_SYMBOL_NAMES = RESERVED_C_POSIX_GLOBAL_NAMES;
  * its `global_X` spelling.  (linkage.js findGlobals skips them the same way.)
  * Regression: tests/reg-named-global-storage.test.mjs ("ARM mapping symbol").
  */
-export function renderableSymbolName(raw) {
+/*
+ * REG-GOT-SLOT-NAME (PR #10074 review, Devin 4964203307 on 2e49e77). A GOT /
+ * lazy-pointer slot is named after the symbol the loader writes into it
+ * (`__stack_chk_guard` for the slot at 0x12FE8 in codefuse-arm64 00289a98…),
+ * so that name denotes the slot's TARGET, not the 8-byte slot.  Rendering the
+ * slot's value under it conflates the two (`return garr;` for
+ * `adrp; ldr x0, [x8, :got_lo12:garr]; ret`, which returns &garr).  An
+ * address inside a GOT section therefore takes no name: it stays `global_X`,
+ * and the C closure models it as a loader-filled pointer slot.
+ * Regression: tests/reg-named-global-storage.test.mjs (REG-GOT-SLOT-NAME).
+ */
+const GOT_SECTION_NAME_RE = /^(?:\.got(?:\.plt)?|__got|__auth_got|__la_symbol_ptr|__nl_symbol_ptr|__DATA(?:_CONST)?,__(?:got|auth_got|la_symbol_ptr|nl_symbol_ptr))$/;
+export function isGotSectionName(name) {
+  return typeof name === 'string' && GOT_SECTION_NAME_RE.test(name.trim());
+}
+function sectionStartAndEnd(sec) {
+  if (!sec || typeof sec !== 'object') return null;
+  const start = toAddress(sec.addr ?? sec.vmAddr ?? sec.address ?? sec.vaddr ?? sec.start ?? null);
+  const size = toAddress(sec.size ?? sec.declaredSize ?? sec.memsz ?? null);
+  if (start == null || size == null || size <= 0n) return null;
+  return { start, end: start + size };
+}
+export function isGotSlotAddress(addr, opts) {
+  const target = toAddress(addr);
+  if (target == null || !opts || typeof opts !== 'object') return false;
+  for (const list of [opts.sections, opts.regions, opts.segments, opts.binary?.sections]) {
+    if (!Array.isArray(list)) continue;
+    for (const sec of list) {
+      const name = sec?.section ?? sec?.name ?? sec?.sectname ?? null;
+      if (!isGotSectionName(name)) continue;
+      const b = sectionStartAndEnd(sec);
+      if (b && target >= b.start && target < b.end) return true;
+    }
+  }
+  return false;
+}
+
+export function renderableSymbolName(raw, addr = null, opts = null) {
   if (typeof raw !== 'string' || !raw) return null;
   if (/^\$[adtx](?:\.|$)/.test(raw)) return null;
+  if (addr != null && isGotSlotAddress(addr, opts)) return null;
   return raw;
 }
 

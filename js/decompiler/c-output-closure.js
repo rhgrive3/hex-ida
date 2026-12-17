@@ -62,7 +62,7 @@
 
 import { sourceOf, mergeSource } from './ast/nodes.js';
 import { FUNCTION_ADDRESS_EXTRA_HEADERS, STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from '../core/standard-c-headers.js';
-import { C_STANDARD_MACRO_NAMES, functionAddressDeclaration, isReservedGlobalSymbolName, mixedWidthStorageBytes } from './rendered-globals.js';
+import { C_STANDARD_MACRO_NAMES, functionAddressDeclaration, isGotSectionName, isReservedGlobalSymbolName, mixedWidthStorageBytes } from './rendered-globals.js';
 export { STANDARD_C_LIBRARY_HEADERS };
 
 const KEYWORDS = new Set([
@@ -5390,7 +5390,11 @@ export function closeFunctionOutput(result, options = {}) {
             row: null, addr: null, note: null, source: entrySource,
           });
         }
-      } else if (isGlobalDereferenced(entry.name)) {
+      } else if (isGlobalDereferenced(entry.name) || isGotSectionName(globalData.sectionAt(globalAddr)?.sec?.section ?? globalData.sectionAt(globalAddr)?.sec?.name ?? null)) {
+        // REG-GOT-SLOT-NAME (Devin 4964203307): a GOT slot holds the address
+        // the loader writes into it (R_AARCH64_GLOB_DAT), never its file
+        // bytes, so even an undereferenced read (`return slot;`) is a non-null
+        // pointer to storage of its own rather than the file's 0.
         const wordInit = globalData.hasData ? globalData.resolveWord64(globalAddr) : null;
         if (wordInit?.isPointer) {
           targetPrelude.push({
