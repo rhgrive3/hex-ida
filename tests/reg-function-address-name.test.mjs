@@ -381,3 +381,50 @@ test('REG-FUNCTION-ADDRESS-NAME: portable header functions only -- every header-
   assert.equal(tu.completeness, 'partial');
   compileAndRun(tu.source, { run: false });
 });
+
+test('REG-FUNCTION-ADDRESS-NAME: feature macro -- a non-portable function address compiles where its header hides it by default (Devin 4959707786)', () => {
+  // glibc 2.35 declares asprintf in <stdio.h> only under _GNU_SOURCE; strict
+  // -std=c11 reproduces that on any glibc for every non-portable name.
+  for (const [fnName, header] of [['usleep', 'unistd'], ['asprintf', 'stdio']]) {
+    const code = textOf(run(RET_ADDR('0x500'), { name: `get_${fnName}`, symbolFor: symbolsFor({ 0x210500n: fnName }), ...withFuncs }));
+    const lines = code.split('\n');
+    const firstInclude = lines.findIndex((l) => /^#include\b/.test(l));
+    const define = lines.findIndex((l) => /^#define _GNU_SOURCE 1\b/.test(l));
+    assert.equal(lines.findIndex((l) => l.trim()), lines.indexOf('#ifndef _GNU_SOURCE'), code);
+    assert.ok(define >= 0 && define < firstInclude, `the feature macro must precede every #include:\n${code}`);
+    assert.match(code, new RegExp(`#include <${header}\\.h>`), code);
+    const prog = `${code}\nint main(void) { return get_${fnName}() == (uint64)(uintptr_t)(void *)${fnName} ? 0 : 1; }\n`;
+    for (const std of ['c11', 'c17', null, 'gnu2x']) compileAndRun(prog, { std, extraFlags: ['-Wno-deprecated-declarations'] });
+  }
+  // Negative control: a portable function adds no feature macro.
+  const freeCode = textOf(run(RET_ADDR('0x500'), { name: 'get_free', symbolFor: symbolsFor({ 0x210500n: 'free' }), ...withFuncs }));
+  assert.doesNotMatch(freeCode, /_GNU_SOURCE/, freeCode);
+});
+
+test('REG-FUNCTION-ADDRESS-NAME: restored definition -- a selected library-named function keeps the unit compiling or refuses complete (Devin 4959707965)', () => {
+  const symbolFor = symbolsFor({ 0x210500n: 'usleep', 0x210700n: 'close' });
+  const tuOf = (fns) => buildCTranslationUnit(fns.map(([name, lines, address]) => {
+    const r = run(lines, { name, symbolFor, ...withFuncs });
+    return { address, name, pseudocode: textOf(r), ctx: r.ctx, ir: r.ir, types: r.types };
+  }));
+  const usleepDef = ['usleep', ['mov w0, #7', 'ret'], 0x210500n];
+  const taker = ['get_func', RET_ADDR('0x500'), 0x211000n];
+  // The header only `get_func`'s standalone output needed for `usleep` is not
+  // imported: the restored `usleep` is the definition that address denotes.
+  const tu = tuOf([usleepDef, taker]);
+  const src = String(tu.source);
+  assert.ok(!tu.includes.includes('<unistd.h>'), src);
+  assert.deepEqual(Object.fromEntries(tu.functions.map((f) => [f.name, f.syntaxOnly])), { usleep: false, get_func: false }, `${JSON.stringify(tu.unresolved)}\n${src}`);
+  assert.equal(tu.completeness, 'complete', JSON.stringify(tu.unresolved));
+  for (const std of [null, 'gnu11', 'gnu2x']) {
+    compileAndRun(`${src}\nint main(void) { return get_func() == (uint64)(uintptr_t)(void *)usleep && usleep() == 7 ? 0 : 1; }\n`, { std });
+  }
+  // Negative control: another function still needs <unistd.h> (it calls
+  // close), so the restored `usleep` would contradict the host declaration;
+  // the unit says so instead of reporting complete.
+  const closer = ['do_close', ['mov w0, #3', 'bl 0x210700', 'ret'], 0x211100n];
+  const tu2 = tuOf([usleepDef, taker, closer]);
+  assert.ok(tu2.includes.includes('<unistd.h>'), tu2.source);
+  assert.ok(tu2.unresolved.some((u) => u.kind === 'unresolved-function-definition' && u.subject === 'usleep' && u.reason === 'definition-name-declared-by-included-header' && u.header === '<unistd.h>'), JSON.stringify(tu2.unresolved));
+  assert.equal(tu2.completeness, 'partial');
+});

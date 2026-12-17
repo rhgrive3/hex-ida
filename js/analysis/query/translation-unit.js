@@ -21,6 +21,8 @@ import {
   isStandalonePrototypePreludeComment,
   isStandalonePrototypePreludeDeclaration,
   isIdTypedefPreludeDeclaration,
+  isFeatureMacroPreludeOpen,
+  isFeatureMacroPreludeLine,
   isStandardHeaderInclude,
   parseStandardHeaderInclude,
   isHelperPreludeLine,
@@ -28,6 +30,7 @@ import {
   isBitfieldHelperPreludeComment,
   isBitfieldHelperPreludeDeclaration,
   parseBitfieldHelperDefinition,
+  standardHeaderForIdentifier,
 } from '../../decompiler/c-output-closure.js';
 import { functionAddressDeclaration, mixedWidthStorageBytes } from '../../decompiler/rendered-globals.js';
 
@@ -780,6 +783,7 @@ function isAccountedBodyPrefix(prefix) {
   let sawStandaloneGlobalsMarker = false;
   let sawStandalonePrototypesMarker = false;
   let sawBitfieldHelpersMarker = false;
+  let sawFeatureMacroOpen = false;
   while (pos < prefix.length) {
     const triviaStart = pos;
     pos = skipBodyTrivia(prefix, pos);
@@ -798,7 +802,12 @@ function isAccountedBodyPrefix(prefix) {
     const end = lineEnd < 0 ? prefix.length : lineEnd;
     const line = prefix.slice(pos, end);
     const trimmedLine = line.trim();
-    let ok = isReemittedPreludeDeclaration(line)
+    // The `#ifndef _GNU_SOURCE` block a non-portable function address adds
+    // ahead of every include (PR #10074, Devin 4959707786); `#endif` only
+    // closes that block.
+    if (isFeatureMacroPreludeOpen(trimmedLine)) sawFeatureMacroOpen = true;
+    let ok = (sawFeatureMacroOpen && isFeatureMacroPreludeLine(trimmedLine))
+      || isReemittedPreludeDeclaration(line)
       || (sawFixedWidthPreludeMarker && isFixedWidth128Typedef(trimmedLine))
       || isSynthesizedStructPreludeDeclaration(line)
       || (sawStandaloneGlobalsMarker && isStandaloneGlobalPreludeDeclaration(line))
@@ -2187,6 +2196,7 @@ export function buildCTranslationUnit(functions, options = {}) {
   const synthesizedStructNames = new Set(synthesizedStructs.keys());
 
   const usedEmittedNames = new Set();
+  const standaloneIncludes = [];
   const normalizedFunctions = functions.map((fn, index) => {
     const originalPseudocode = String(fn?.pseudocode ?? fn?.source ?? '');
     const suppliedSignature = String(fn?.signature ?? '');
@@ -2214,7 +2224,7 @@ export function buildCTranslationUnit(functions, options = {}) {
     const emittedSignature = safeSignature ? safeSignature.slice(0, -1) : `void ${emittedName}(void)`;
     const signature = emittedSignature;
     for (const header of extractStandardHeaderIncludes(originalPseudocode)) {
-      headers.add(header);
+      standaloneIncludes.push({ index, header });
     }
     for (const helperBlock of extractHelperPreludeBlocks(originalPseudocode)) {
       const blockText = helperBlock.lines.join('\n');
@@ -2251,6 +2261,33 @@ export function buildCTranslationUnit(functions, options = {}) {
     for (const candidate of [fn.name, fn.renderedName]) {
       if (candidate) selectedNames.add(String(candidate));
     }
+  }
+  // PR #10074 review (Devin 4959707965): a standalone output includes the
+  // header of every library function it calls or whose address it takes. When
+  // that function is restored in THIS unit (`int32 usleep(void)` selected next
+  // to `get_func` returning `(void *)usleep`), the header would only redeclare
+  // it with the host type (`int usleep(useconds_t)`) and the unit stopped
+  // compiling. An include is dropped only when every identifier of that
+  // function that maps to the header is a selected definition and no header
+  // type (`FILE`, `pid_t`, ...) is in use; anything else keeps it (and the
+  // definition/header check below then refuses `complete`).
+  // Regression: tests/reg-function-address-name.test.mjs ("restored definition").
+  const HEADER_TYPE_NAME_RE = /^(?:FILE|DIR|va_list|jmp_buf|sigjmp_buf|fd_set|[A-Za-z_][A-Za-z0-9_]*_t)$/;
+  const STDINT_STDDEF_TYPE_NAMES = new Set(['int8_t', 'uint8_t', 'int16_t', 'uint16_t', 'int32_t', 'uint32_t', 'int64_t', 'uint64_t', 'intptr_t', 'uintptr_t', 'intmax_t', 'uintmax_t', 'size_t', 'ptrdiff_t', 'wchar_t']);
+  const includeOnlyForSelectedDefinitions = (index, header) => {
+    const text = declarationBearingText(strippedByIndex[index] ?? '');
+    let attributedToSelected = false;
+    for (const id of new Set(text.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) || [])) {
+      if (HEADER_TYPE_NAME_RE.test(id) && !STDINT_STDDEF_TYPE_NAMES.has(id)) return false;
+      if (standardHeaderForIdentifier(id) !== header) continue;
+      if (!selectedNames.has(id)) return false;
+      attributedToSelected = true;
+    }
+    return attributedToSelected;
+  };
+  for (const { index, header } of standaloneIncludes) {
+    if (headers.has(header)) continue;
+    if (!includeOnlyForSelectedDefinitions(index, header)) headers.add(header);
   }
 
   // A definition must be declared before any call to it. Selected definitions
@@ -2989,6 +3026,19 @@ export function buildCTranslationUnit(functions, options = {}) {
   }
   eligibilityContext.functionWindowAliasNames = null;
   eligibilityContext.functionWindowAliasBases = null;
+
+  // PR #10074 review (Devin 4959707965): a restored definition whose name an
+  // included header also declares (a selected `usleep` while another function
+  // still needs <unistd.h>) redeclares a library function with a recovered
+  // signature the host header may contradict; the unit cannot claim it
+  // compiles. Regression: tests/reg-function-address-name.test.mjs
+  // ("restored definition").
+  for (const fn of normalizedFunctions) {
+    const header = standardHeaderForIdentifier(fn.name, { functionsOnly: true });
+    if (header && headers.has(header)) {
+      unresolvedRows.push(unresolved('unresolved-function-definition', fn.name, 'definition-name-declared-by-included-header', { header }));
+    }
+  }
 
   // Every placeholder is explicit regardless of other unresolved rows: a unit
   // whose only output is placeholders is not a faithful unit and must not

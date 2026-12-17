@@ -61,7 +61,7 @@
  */
 
 import { sourceOf, mergeSource } from './ast/nodes.js';
-import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from '../core/standard-c-headers.js';
+import { FUNCTION_ADDRESS_EXTRA_HEADERS, STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from '../core/standard-c-headers.js';
 import { C_STANDARD_MACRO_NAMES, functionAddressDeclaration, isReservedGlobalSymbolName, mixedWidthStorageBytes } from './rendered-globals.js';
 export { STANDARD_C_LIBRARY_HEADERS };
 
@@ -700,6 +700,18 @@ export function isStandalonePrototypePreludeDeclaration(text) {
     || trimmed === '#endif') return true;
   const match = /^([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((?:\s*|\s*__HEX_ANY_ARGS\s*|\s*uint64\s*,\s*\.\.\.\s*|\s*\.\.\.\s*)\)\s*;$/.exec(trimmed);
   return !!match && (match[1] === 'int' || FIXED_WIDTH_TYPES.has(match[1])) && !KEYWORDS.has(match[2]);
+}
+
+/** The leading feature-macro block added for a non-portable function address (Devin 4959707786). */
+export function isFeatureMacroPreludeOpen(text) {
+  return String(text ?? '').trim() === '#ifndef _GNU_SOURCE';
+}
+
+export function isFeatureMacroPreludeLine(text) {
+  const trimmed = String(text ?? '').trim();
+  return trimmed === '#ifndef _GNU_SOURCE'
+    || trimmed === '#endif'
+    || /^#define _GNU_SOURCE 1 \/\* hex: [A-Za-z0-9_, ]+ declared only under GNU\/BSD feature macros on some C libraries \*\/$/.test(trimmed);
 }
 
 export function isIdTypedefPreludeDeclaration(text) {
@@ -2083,6 +2095,20 @@ function macroHeaderEntry(name, header) { return [name, header]; }
   ...['EOF', 'stdin', 'stdout', 'stderr'].map((m) => macroHeaderEntry(m, '<stdio.h>')),
   ['NULL', '<stddef.h>'],
 ]);
+
+/**
+ * The standard header that declares `name` as a library function or POSIX
+ * macro, or null. Used by the translation unit to attribute a standalone
+ * output's `#include` lines to the identifiers that required them.
+ */
+export function standardHeaderForIdentifier(name, { functionsOnly = false } = {}) {
+  if (typeof name !== 'string') return null;
+  return STANDARD_C_LIBRARY_HEADERS.get(name)
+    ?? STANDARD_POSIX_LIBRARY_HEADERS.get(name)
+    ?? FUNCTION_ADDRESS_EXTRA_HEADERS.get(name)
+    ?? (functionsOnly ? null : POSIX_MACRO_HEADERS.get(name))
+    ?? null;
+}
 
 function isDeclarableLocal(entry, declared, declaredMemberBases = null, existingTypes = null) {
   const name = entry?.name;
@@ -5700,6 +5726,23 @@ export function closeFunctionOutput(result, options = {}) {
       kind: 'decl', indent: 0, text: `#include ${header}`,
       row: null, addr: null, note: null, source: entrySource,
     }));
+  // PR #10074 review (Devin 4959707786): a non-portable header function
+  // (`portable: false`, FUNCTION_ADDRESS_NONPORTABLE_NAMES) is declared by its
+  // header only under GNU/BSD feature macros on some C libraries -- glibc 2.35
+  // declares asprintf in <stdio.h> only under _GNU_SOURCE, so
+  // `return (uintptr_t)((void *)asprintf);` failed with "asprintf undeclared".
+  // A feature-test macro only works ahead of the first system header, so it
+  // leads the whole output. All 52 names are declared with it under -std=c11
+  // and gnu11 (gcc 13, clang 18). Regression:
+  // tests/reg-function-address-name.test.mjs ("feature macro").
+  const nonportableFunctionAddressNames = [...namedFunctionAddressNames]
+    .filter(([, decl]) => decl?.portable === false)
+    .map(([name]) => name)
+    .sort(compareAscii);
+  const featureMacroPrelude = nonportableFunctionAddressNames.length && !existingMacroNames.has('_GNU_SOURCE')
+    ? ['#ifndef _GNU_SOURCE', `#define _GNU_SOURCE 1 /* hex: ${nonportableFunctionAddressNames.join(', ')} declared only under GNU/BSD feature macros on some C libraries */`, '#endif']
+      .map((text) => ({ kind: 'decl', indent: 0, text, row: null, addr: null, note: null, source: entrySource }))
+    : [];
 
   const intrinsicPrelude = [];
   for (const entry of [...uses.values()].sort((a, b) => compareAscii(a.name, b.name))) {
@@ -5828,7 +5871,7 @@ export function closeFunctionOutput(result, options = {}) {
     return { lines: out, changed: modified };
   };
 
-  if (!allBodyDeclarations.length && !postFixedPrelude.length && !prelude.length && !stdlibIncludePrelude.length && !bodyChanged) {
+  if (!allBodyDeclarations.length && !postFixedPrelude.length && !prelude.length && !stdlibIncludePrelude.length && !featureMacroPrelude.length && !bodyChanged) {
     const prunedOnly = pruneUnusedHexInlineHelpers(withPostFixedPrelude);
     if (!prunedOnly.changed) return result;
     result.lines = prunedOnly.lines;
@@ -5840,6 +5883,7 @@ export function closeFunctionOutput(result, options = {}) {
   const next = [...withPostFixedPrelude];
   const leadingPrelude = [...stdlibIncludePrelude, ...prelude];
   if (leadingPrelude.length) next.splice(sigIndex, 0, ...leadingPrelude);
+  if (featureMacroPrelude.length) next.splice(0, 0, ...featureMacroPrelude);
   const pruned = pruneUnusedHexInlineHelpers(next);
   result.lines = pruned.lines;
   result.pseudocode = render(pruned.lines);
