@@ -9,6 +9,8 @@ import {
   isFunctionAddressTarget,
   isReservedFunctionAddressName,
   isReservedGlobalSymbolName,
+  isStackGuardSlotValueName,
+  renderableSymbolName,
   mixedWidthStorageBytes,
   publishRenderedGlobals,
   recordRenderedFunctionAddress,
@@ -350,7 +352,7 @@ function isDisallowedFunctionAddressSymbol(name, state) {
 function namedGlobalAddressInfo(state, address) {
   const addrBig = BigInt(address || 0);
   if (state.forceUnnamedGlobals?.has?.(addrBig) === true) return null;
-  const name = state.opts?.symbolFor?.(address) || null;
+  const name = renderableSymbolName(state.opts?.symbolFor?.(address));
   if (!name) return null;
   const text = safeIdent(name, '');
   if (isFunctionAddressTarget(addrBig, state.opts, text)) {
@@ -1136,9 +1138,9 @@ function memoryLocation(inst, state) {
     const fallback = `global_${addrBig.toString(16).toUpperCase()}`;
     const forceUnnamed = state.forceUnnamedGlobals?.has?.(addrBig) === true
       || state.forceUnnamedValueGlobals?.has?.(addrBig) === true;
-    const name = forceUnnamed ? null : state.opts?.symbolFor?.(loc.address);
+    const name = forceUnnamed ? null : renderableSymbolName(state.opts?.symbolFor?.(loc.address));
     const rawSafe = name ? safeIdent(name, '') : '';
-    const safe = isDisallowedGlobalSymbol(rawSafe, state) ? '' : rawSafe;
+    const safe = isStackGuardSlotValueName(name, rawSafe) || !isDisallowedGlobalSymbol(rawSafe, state) ? rawSafe : '';
     const text = safe || fallback;
     const size = Number(loc.size ?? inst?.size ?? 0) || 0;
     return { kind: 'global', key: loc.key, address: loc.address, name: text, text, size };

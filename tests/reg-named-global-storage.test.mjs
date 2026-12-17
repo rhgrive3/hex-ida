@@ -1176,3 +1176,57 @@ test('REG-GLOBAL-WINDOW-ALIAS / A-R2-5, B->A-2, A-R2-7: SymbolIndex .addrs clamp
   assert.equal(isRenderedGlobalUsedAsAddress(posCall, 'g_num'), false);
 });
 
+
+// REG-ARM-MAPPING-SYMBOL-NAME (PR #10074 corpus run, codefuse-arm64: 44
+// functions, e.g. 00289a98…, mapping symbol `$d` @0x13010 in .data). ELF
+// ARM/AArch64 mapping symbols mark code/data boundaries and name nothing;
+// sanitized to `_d` they were declared as `extern uint64 _d;` storage.
+// Expected: the address keeps its `global_X` spelling.
+test('REG-ARM-MAPPING-SYMBOL-NAME: ELF mapping symbols ($d, $x, $d.5) never name a global', () => {
+  const LOAD_ONE = ['adrp x8, 0x220000', 'ldr w0, [x8, #0x438]', 'ret'];
+  const ADDR_OF = ['adrp x0, 0x220000', 'add x0, x0, #0x438', 'ret'];
+  for (const mapping of ['$d', '$x', '$a', '$t', '$d.5']) {
+    const sym = (a) => (BigInt(a) === 0x220438n ? mapping : null);
+    for (const lines of [LOAD_ONE, ADDR_OF]) {
+      const code = textOf(run(lines, { name: 'read_mapped', symbolFor: sym }));
+      assert.match(code, /\bglobal_220438\b/, `${mapping}:\n${code}`);
+      assert.doesNotMatch(code, /\b_[adtx](?:_5)?\b/, `${mapping} must not become an identifier:\n${code}`);
+    }
+  }
+  // Negative control: a real symbol spelled like a sanitized mapping symbol keeps its name.
+  const real = textOf(run(LOAD_ONE, { name: 'read_real', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'd_count' : null) }));
+  assert.match(real, /extern uint32 d_count;/, real);
+});
+
+// REG-STACK-GUARD-SLOT-NAME (PR #10074 corpus run, codefuse-arm64: 126
+// functions, e.g. 00289a98… test_calling_conventions, GOT slot 0x12FE8 named
+// `__stack_chk_guard`). The value of the guard's GOT slot was anonymised as
+// `global_12FE8`; main spelled it `stack_chk_guard`, whose declaration the C
+// closure owns. Expected: `stack_chk_guard`, compiled with the closure's
+// `__stack_chk_guard` backing; the address of the slot stays anonymous.
+test('REG-STACK-GUARD-SLOT-NAME: the value of the __stack_chk_guard GOT slot keeps the stack_chk_guard spelling', () => {
+  const GUARD = ['adrp x8, 0x220000', 'ldr x8, [x8, #0x438]', 'ldr x0, [x8]', 'ret'];
+  const sym = (a) => (BigInt(a) === 0x220438n ? '__stack_chk_guard' : null);
+  const code = textOf(run(GUARD, { name: 'read_guard', symbolFor: sym }));
+  assert.match(code, /\bstack_chk_guard\b/, code);
+  assert.match(code, /static uint64 __stack_chk_guard = \(uintptr_t\)&__hex_stack_chk_guard_backing;/, code);
+  assert.doesNotMatch(code, /\bglobal_220438\b/, code);
+  assert.doesNotMatch(code, /extern\s+\w+\s+(?:__)?stack_chk_guard\s*;/, code);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-guard-'));
+  try {
+    const src = path.join(dir, 'g.c');
+    fs.writeFileSync(src, `${code}\nint main(void) { return read_guard() == 0 ? 0 : 1; }\n`);
+    for (const cc of ['clang-18', 'gcc']) {
+      const exe = path.join(dir, `g-${cc}`);
+      const b = spawnSync(cc, ['-O2', '-Werror=implicit-function-declaration', '-Werror=int-conversion', '-o', exe, src], { encoding: 'utf8' });
+      if (b.error?.code === 'ENOENT') continue;
+      assert.equal(b.status, 0, `${cc}:\n${b.stderr}\n${code}`);
+      assert.equal(spawnSync(exe).status, 0, `${cc} run:\n${code}`);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  // Negative controls: only the exact `__stack_chk_guard` symbol, and only as a value.
+  const other = textOf(run(GUARD, { name: 'read_other', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'stack_chk_guard' : null) }));
+  assert.match(other, /\bglobal_220438\b/, other);
+  const addr = textOf(run(['adrp x0, 0x220000', 'add x0, x0, #0x438', 'ret'], { name: 'guard_addr', symbolFor: sym }));
+  assert.match(addr, /&global_220438/, addr);
+});

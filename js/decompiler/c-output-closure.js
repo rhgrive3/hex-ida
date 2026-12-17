@@ -2110,7 +2110,10 @@ export function standardHeaderForIdentifier(name, { functionsOnly = false } = {}
     ?? null;
 }
 
-function isDeclarableLocal(entry, declared, declaredMemberBases = null, existingTypes = null) {
+const SYNTHETIC_LOCAL_NAME_RE = /^(?:(?:global|sub|func|fn|loc)_[0-9A-Fa-f]+$|unknown_call$|__)/;
+const SYNTHETIC_NAMED_GLOBAL_RE = /^(?:(?:global|sub|loc)_[0-9A-Fa-f]+$|unknown_call$|__)/;
+
+function isDeclarableLocal(entry, declared, declaredMemberBases = null, existingTypes = null, syntheticNameRe = SYNTHETIC_LOCAL_NAME_RE) {
   const name = entry?.name;
   if (!name || !entry.value || declared.has(name)) return false;
   if (name === 'stack_chk_guard' || name === '__stack_chk_guard' || KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name) || POSIX_MACRO_HEADERS.has(name) || C_STANDARD_MACRO_NAMES.has(name) || (name === 'id' && existingTypes?.has('id')) || name === '__HEX_ANY_ARGS') return false;
@@ -2118,7 +2121,7 @@ function isDeclarableLocal(entry, declared, declaredMemberBases = null, existing
   if (entry.callTarget || handledAsMemberBase || entry.castType) return false;
   // External synthetic symbols and pseudo-intrinsics are never fabricated as function-local variables.
   // A-R2-4: only match hex-address synthetic spellings, never real user symbols like `global_config` / `func_table`.
-  if (/^(?:(?:global|sub|func|fn|loc)_[0-9A-Fa-f]+$|unknown_call$|__)/.test(name)) return false;
+  if (syntheticNameRe.test(name)) return false;
   return true;
 }
 
@@ -2130,7 +2133,10 @@ function isDeclarableLocal(entry, declared, declaredMemberBases = null, existing
  * deliberately leave alone keep their existing owners.
  */
 function isNamedGlobalDeclarationCandidate(entry, declared, existingTypes) {
-  return isDeclarableLocal({ ...entry, memberBase: false }, declared, null, existingTypes);
+  // REG-FUNCTION-ADDRESS-SYNTHETIC-PREFIX: the renderer only records a name
+  // that isReservedGlobalSymbolName admits, so a real data global named
+  // `func_a` / `fn_10` is declared too (it was rendered but left undeclared).
+  return isDeclarableLocal({ ...entry, memberBase: false }, declared, null, existingTypes, SYNTHETIC_NAMED_GLOBAL_RE);
 }
 
 function isDeclarableMemberBase(entry, declared) {
@@ -5739,10 +5745,7 @@ export function closeFunctionOutput(result, options = {}) {
     .filter(([, decl]) => decl?.portable === false)
     .map(([name]) => name)
     .sort(compareAscii);
-  const featureMacroPrelude = nonportableFunctionAddressNames.length && !existingMacroNames.has('_GNU_SOURCE')
-    ? ['#ifndef _GNU_SOURCE', `#define _GNU_SOURCE 1 /* hex: ${nonportableFunctionAddressNames.join(', ')} declared only under GNU/BSD feature macros on some C libraries */`, '#endif']
-      .map((text) => ({ kind: 'decl', indent: 0, text, row: null, addr: null, note: null, source: entrySource }))
-    : [];
+  // (featureMacroPrelude is built below, once the inferred prototypes are known.)
 
   const intrinsicPrelude = [];
   for (const entry of [...uses.values()].sort((a, b) => compareAscii(a.name, b.name))) {
@@ -5781,6 +5784,34 @@ export function closeFunctionOutput(result, options = {}) {
         && entry.name !== sigFuncName;
     })
     .sort((a, b) => compareAscii(a.name, b.name));
+  // PR #10074 review (Devin 4963686554): `_GNU_SOURCE` makes the headers
+  // declare EVERY GNU extension, not just the function whose address is taken.
+  // An inferred prototype for a callee our header tables do not know then
+  // collides with the host's real declaration: calling `gettid` and returning
+  // `usleep`'s address produced `#define _GNU_SOURCE` + `#include <unistd.h>`
+  // (which declares `pid_t gettid(void)`) + `uint64 gettid (__HEX_ANY_ARGS);`,
+  // "conflicting types for 'gettid'" under gcc -std=gnu11 and c11.  The macro
+  // is therefore added only when every function the output declares by
+  // inference is a decompiler-synthetic name no C library declares
+  // (`sub_X`, `loc_X`, `__hex_*`).  Otherwise it is left out, which keeps the
+  // default (GNU/BSD-visible) glibc modes compiling as before the macro existed;
+  // strict -std=c11 is then not claimed for that output.
+  // Regression: tests/reg-function-address-name.test.mjs ("feature macro vs
+  // inferred prototypes").
+  const inferredPrototypeNames = new Set(standalonePrototypes
+    .filter((entry) => namedFunctionAddressNames.get(entry.name)?.kind !== 'main')
+    .map((entry) => entry.name));
+  for (let i = 0; i < sigIndex; i += 1) {
+    const t = String(lines[i]?.text ?? '').trim();
+    if (!t || t.startsWith('#') || t.startsWith('/') || /^(?:typedef|static|struct|union|enum)\b/.test(t)) continue;
+    const m = /^(?:extern\s+)?[A-Za-z_][A-Za-z0-9_ \t*]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*;$/.exec(t);
+    if (m && !standardHeaderForIdentifier(m[1], { functionsOnly: true })) inferredPrototypeNames.add(m[1]);
+  }
+  const collisionProneInferred = [...inferredPrototypeNames].filter((name) => !/^(?:(?:sub|loc)_[0-9A-Fa-f]+$|__hex_)/.test(name));
+  const featureMacroPrelude = nonportableFunctionAddressNames.length && !existingMacroNames.has('_GNU_SOURCE') && collisionProneInferred.length === 0
+    ? ['#ifndef _GNU_SOURCE', `#define _GNU_SOURCE 1 /* hex: ${nonportableFunctionAddressNames.join(', ')} declared only under GNU/BSD feature macros on some C libraries */`, '#endif']
+      .map((text) => ({ kind: 'decl', indent: 0, text, row: null, addr: null, note: null, source: entrySource }))
+    : [];
   const prototypePrelude = [];
   const needsAnyArgsMacro = (standalonePrototypes.length > 0 || /\b__HEX_ANY_ARGS\b/.test(renderedInitial))
     && !lines.some((l) => String(l?.text ?? '').includes('#define __HEX_ANY_ARGS'));

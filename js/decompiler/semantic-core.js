@@ -30,6 +30,8 @@ import {
   isFunctionAddressTarget,
   isReservedFunctionAddressName,
   isReservedGlobalSymbolName,
+  isStackGuardSlotValueName,
+  renderableSymbolName,
   mergeRenderedGlobalLedger,
   mixedWidthStorageBytes,
   publishRenderedGlobals,
@@ -1220,7 +1222,7 @@ function isDisallowedFunctionAddressSymbol(name, ctx) {
 function formatAddressOrGlobal(addr, ctx) {
   const target = BigInt(addr);
   if (ctx.forceUnnamedGlobals?.has?.(target) === true) return `&global_${hex(target)}`;
-  const sym = ctx.opts?.symbolFor?.(target);
+  const sym = renderableSymbolName(ctx.opts?.symbolFor?.(target));
   if (!sym) return `&global_${hex(target)}`;
   const rendered = safeIdent(sym, '');
   // N5: function/code addresses (e.g. `main`, `free`, `malloc`, `index` passed
@@ -1944,9 +1946,9 @@ export function renderMemoryLocation(loc, inst, ctx) {
     const addrKey = BigInt(loc.address || 0);
     const forceUnnamed = ctx.forceUnnamedGlobals?.has?.(addrKey) === true
       || ctx.forceUnnamedValueGlobals?.has?.(addrKey) === true;
-    const name = forceUnnamed ? null : ctx.opts.symbolFor?.(loc.address);
+    const name = forceUnnamed ? null : renderableSymbolName(ctx.opts.symbolFor?.(loc.address));
     const rawSafe = name ? safeIdent(name, '') : '';
-    const safe = isDisallowedGlobalSymbol(rawSafe, ctx) ? '' : rawSafe;
+    const safe = isStackGuardSlotValueName(name, rawSafe) || !isDisallowedGlobalSymbol(rawSafe, ctx) ? rawSafe : '';
     const rendered = safe || fallback;
     // REG-NAMED-GLOBAL-STORAGE / REG-GLOBAL-WINDOW-ALIAS: see rendered-globals.js.
     recordRenderedGlobalValue(ctx.renderedGlobalLedger, rendered, loc.address, loc.size ?? inst?.size);
@@ -3249,7 +3251,7 @@ function renderValueText(value, ctx, flags) {
         // Callback count and argument form are pinned by
         // tests/phase8/provenance/initial-expression-render-matrix.test.mjs.
         const rawSym = forceUnnamedAddr ? null : ctx.opts.symbolFor?.(addr);
-        const rawSafe = rawSym ? safeIdent(ctx.opts.symbolFor(addr), '') : '';
+        const rawSafe = renderableSymbolName(rawSym) ? safeIdent(ctx.opts.symbolFor(addr), '') : '';
         const isFnAddr = Boolean(rawSafe) && isFunctionAddressTarget(addrKey, ctx.opts, rawSafe);
         const safe = isFnAddr
           ? (isDisallowedFunctionAddressSymbol(rawSafe, ctx) ? '' : rawSafe)

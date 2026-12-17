@@ -3033,10 +3033,22 @@ export function buildCTranslationUnit(functions, options = {}) {
   // signature the host header may contradict; the unit cannot claim it
   // compiles. Regression: tests/reg-function-address-name.test.mjs
   // ("restored definition").
+  // PR #10074 review (HeyDeer 4963647767): the header that declares the name
+  // need not be included directly -- glibc's <string.h> includes <strings.h>
+  // (and so declares `int strcasecmp(const char *, const char *)`) under the
+  // default __USE_MISC, and which system header pulls in which other one is a
+  // property of the host C library. A library-named definition is therefore
+  // complete only when every included header declares no functions at all
+  // (FUNCTION_FREE_HEADERS); otherwise the conflict cannot be ruled out.
+  const FUNCTION_FREE_HEADERS = new Set(['<stdint.h>', '<stddef.h>', '<stdbool.h>', '<stdarg.h>', '<limits.h>', '<float.h>', '<stdalign.h>', '<stdnoreturn.h>', '<iso646.h>']);
+  const functionDeclaringHeaders = [...headers].filter((h) => !FUNCTION_FREE_HEADERS.has(h)).sort();
   for (const fn of normalizedFunctions) {
     const header = standardHeaderForIdentifier(fn.name, { functionsOnly: true });
-    if (header && headers.has(header)) {
+    if (!header) continue;
+    if (headers.has(header)) {
       unresolvedRows.push(unresolved('unresolved-function-definition', fn.name, 'definition-name-declared-by-included-header', { header }));
+    } else if (functionDeclaringHeaders.length) {
+      unresolvedRows.push(unresolved('unresolved-function-definition', fn.name, 'definition-name-may-be-declared-by-included-header', { header, included: functionDeclaringHeaders.join(',') }));
     }
   }
 

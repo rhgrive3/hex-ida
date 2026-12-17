@@ -428,3 +428,86 @@ test('REG-FUNCTION-ADDRESS-NAME: restored definition -- a selected library-named
   assert.ok(tu2.unresolved.some((u) => u.kind === 'unresolved-function-definition' && u.subject === 'usleep' && u.reason === 'definition-name-declared-by-included-header' && u.header === '<unistd.h>'), JSON.stringify(tu2.unresolved));
   assert.equal(tu2.completeness, 'partial');
 });
+
+// REG-FUNCTION-ADDRESS-SYNTHETIC-PREFIX (PR #10074 corpus run, codefuse-arm64
+// 00289a98…: `int func_a(void)` @0x954, `int func_b(void)` @0x95c,
+// `ret_func_ptr(c) { return c ? func_b : func_a; }`). `func_` / `fn_` were
+// taken for synthetic `<prefix>_<hex>` address spellings, so `func_a` became
+// `&global_954`, the address of a binary-backed COPY of the code bytes.
+// Expected: `(void *)func_a`, declared as a function, equal to the real
+// function's address. Synthetic spellings (`sub_X`, `global_X`, `loc_X`) stay
+// anonymous.
+test('REG-FUNCTION-ADDRESS-SYNTHETIC-PREFIX: real functions named func_a / fn_1f keep their name and address', () => {
+  for (const name of ['func_a', 'func_b', 'fn_1f', 'func_400']) {
+    const code = textOf(run(RET_ADDR('0x400'), { name: 'get_fp', symbolFor: symbolsFor({ 0x210400n: name }), ...withFuncs }));
+    assert.match(code, new RegExp(`return \\(uintptr_t\\)\\(\\(void \\*\\)${name}\\);`), `${name}:\n${code}`);
+    assert.match(code, new RegExp(`^uint64 ${name} \\(__HEX_ANY_ARGS\\);$`, 'm'), `${name}:\n${code}`);
+    assert.doesNotMatch(code, /global_210400/, `${name}:\n${code}`);
+    compileAndRun(`${code}\nuint64 ${name}() { return 7; }\nint main(void) { return get_fp() == (uint64)(uintptr_t)(void *)${name} ? 0 : 1; }\n`);
+    assert.deepEqual(functionAddressDeclaration(name), { kind: 'prototype' });
+  }
+  // The same spellings on DATA (no function table entry) are real globals too:
+  // declared at file scope, never rendered and left undeclared.
+  for (const name of ['func_a', 'fn_10']) {
+    const code = textOf(run(['adrp x8, 0x220000', 'ldr w0, [x8, #0x438]', 'ret'], { name: 'rd', symbolFor: symbolsFor({ 0x220438n: name }), ...withFuncs }));
+    assert.match(code, new RegExp(`^extern uint32 ${name}; /\\* hex: named global storage at 0x220438 \\*/$`, 'm'), `${name}:\n${code}`);
+    compileAndRun(`${code}\nuint32 ${name} = 5;\nint main(void) { return rd() == 5 ? 0 : 1; }\n`);
+  }
+  // Negative controls: the decompiler's own address spellings stay anonymous.
+  for (const name of ['sub_210400', 'global_210400', 'loc_210400']) {
+    const code = textOf(run(RET_ADDR('0x400'), { name: 'get_fp', symbolFor: symbolsFor({ 0x210400n: name }), ...withFuncs }));
+    assert.match(code, /&global_210400/, `${name}:\n${code}`);
+    assert.equal(functionAddressDeclaration(name), null, name);
+  }
+});
+
+// PR #10074 review (Devin 4963686554): `_GNU_SOURCE` exposes every GNU
+// extension, so `bl gettid` + `return usleep's address` produced
+// `#define _GNU_SOURCE` + <unistd.h> (`pid_t gettid(void)`) + the inferred
+// `uint64 gettid (__HEX_ANY_ARGS);`: "conflicting types for 'gettid'".
+// Expected: no feature macro when an inferred prototype could collide, and the
+// output compiles in the default glibc modes; synthetic or header-known callees
+// keep the macro (and strict C11).
+test('REG-FUNCTION-ADDRESS-NAME: feature macro vs inferred prototypes -- _GNU_SOURCE never exposes a declaration that contradicts one (Devin 4963686554)', () => {
+  const CALL_THEN_USLEEP = ['stp x29, x30, [sp, #-16]!', 'bl 0x210580', 'adrp x0, 0x210000', 'add x0, x0, #0x500', 'ldp x29, x30, [sp], #16', 'ret'];
+  const codeWith = (callee) => textOf(run(CALL_THEN_USLEEP, { name: 'get_fp', symbolFor: symbolsFor({ 0x210500n: 'usleep', 0x210580n: callee }), ...withFuncs }));
+  const harness = (code) => `${code}\nint main(void) { return get_fp(0) == (uint64)(uintptr_t)(void *)usleep ? 0 : 1; }\n`;
+  const gettid = codeWith('gettid');
+  assert.match(gettid, /^uint64 gettid \(__HEX_ANY_ARGS\);$/m, gettid);
+  assert.doesNotMatch(gettid, /_GNU_SOURCE/, gettid);
+  assert.match(gettid, /#include <unistd\.h>/, gettid);
+  for (const std of [null, 'gnu11', 'gnu17']) compileAndRun(gettid, { run: false, std, extraFlags: ['-Wno-deprecated-declarations'] });
+  // Negative controls: a synthetic callee (`sub_X`, no C library declares it)
+  // or a callee the header tables declare keeps the macro and strict C11.
+  for (const callee of ['sub_210580', 'getpid']) {
+    const code = codeWith(callee);
+    assert.match(code, /^#define _GNU_SOURCE 1\b/m, `${callee}:\n${code}`);
+    for (const std of ['c11', null, 'gnu11']) compileAndRun(callee === 'sub_210580' ? `${harness(code)}uint64 sub_210580() { return 0; }\n` : harness(code), { std, extraFlags: ['-Wno-deprecated-declarations'] });
+  }
+});
+
+// PR #10074 review (HeyDeer 4963647767): glibc's <string.h> includes
+// <strings.h> under the default __USE_MISC, so a restored `strcasecmp`
+// definition conflicts with the host declaration even though <strings.h> is
+// never included directly; the unit reported `complete`.
+// Expected: a library-named definition next to any function-declaring header
+// makes the unit partial; with only function-free headers it stays complete.
+test('REG-FUNCTION-ADDRESS-NAME: restored definition vs indirectly included headers (HeyDeer 4963647767)', () => {
+  const symbolFor = symbolsFor({ 0x210500n: 'strcasecmp', 0x210580n: 'strlen' });
+  const tuOf = (fns) => buildCTranslationUnit(fns.map(([name, lines, address]) => {
+    const r = run(lines, { name, symbolFor, ...withFuncs });
+    return { address, name, pseudocode: textOf(r), ctx: r.ctx, ir: r.ir, types: r.types };
+  }));
+  const strcasecmpDef = ['strcasecmp', ['mov w0, #7', 'ret'], 0x210500n];
+  const lenTaker = ['get_len', RET_ADDR('0x580'), 0x211000n];
+  const tu = tuOf([strcasecmpDef, lenTaker]);
+  assert.ok(tu.includes.includes('<string.h>'), tu.source);
+  assert.ok(!tu.includes.includes('<strings.h>'), tu.source);
+  assert.ok(tu.unresolved.some((u) => u.kind === 'unresolved-function-definition' && u.subject === 'strcasecmp'
+    && u.reason === 'definition-name-may-be-declared-by-included-header' && u.header === '<strings.h>' && /<string\.h>/.test(u.included)), JSON.stringify(tu.unresolved));
+  assert.equal(tu.completeness, 'partial', JSON.stringify(tu.unresolved));
+  // Negative control: the same definition with no function-declaring header stays complete.
+  const alone = tuOf([strcasecmpDef, ['get_cmp', RET_ADDR('0x500'), 0x211000n]]);
+  assert.equal(alone.completeness, 'complete', `${JSON.stringify(alone.unresolved)}\n${alone.source}`);
+  assert.ok(!alone.unresolved.some((u) => u.kind === 'unresolved-function-definition'), JSON.stringify(alone.unresolved));
+});

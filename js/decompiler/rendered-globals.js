@@ -157,14 +157,57 @@ export function mergeRenderedGlobalLedger(dst, src) {
 
 export const RESERVED_GLOBAL_SYMBOL_NAMES = RESERVED_C_POSIX_GLOBAL_NAMES;
 
+/*
+ * REG-STACK-GUARD-SLOT-NAME (PR #10074 corpus run, codefuse-arm64: 126
+ * functions, e.g. 00289a98… test_calling_conventions, GOT slot 0x12FE8 named
+ * `__stack_chk_guard`).  `stack_chk_guard` is in the reserved set so nothing
+ * else is ever declared under it, but the value loaded from the guard's GOT
+ * slot has always been spelled `stack_chk_guard`, and the C closure owns that
+ * spelling (`static uint64 __stack_chk_guard = (uintptr_t)&backing;` plus
+ * `#define stack_chk_guard __stack_chk_guard`).  Anonymising it as
+ * `global_12FE8` lost the name for no semantic gain, so a global VALUE named
+ * by the `__stack_chk_guard` symbol keeps that spelling.  Addresses are not
+ * covered: the closure declares no object whose address that name could be.
+ * Regression: tests/reg-named-global-storage.test.mjs ("stack guard slot").
+ */
+export function isStackGuardSlotValueName(raw, rendered) {
+  return raw === '__stack_chk_guard' && rendered === 'stack_chk_guard';
+}
+
+/*
+ * REG-ARM-MAPPING-SYMBOL-NAME (PR #10074 corpus run, codefuse-arm64: 44
+ * functions; e.g. 00289a98… where the ELF mapping symbol `$d` sits at 0x13010
+ * in .data).  ARM/AArch64 mapping symbols (`$d`, `$x`, `$a`, `$t`, `$d.5`)
+ * mark where code and data start; they do not name an object.  Sanitized to
+ * `_d` they were emitted as `extern uint64 _d;` ("named global storage at
+ * 0x13010").  A mapping symbol therefore gives no name: the address keeps
+ * its `global_X` spelling.  (linkage.js findGlobals skips them the same way.)
+ * Regression: tests/reg-named-global-storage.test.mjs ("ARM mapping symbol").
+ */
+export function renderableSymbolName(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  if (/^\$[adtx](?:\.|$)/.test(raw)) return null;
+  return raw;
+}
+
 // REG-NAMED-GLOBAL-STORAGE / A-R2-4: only anonymize synthetic hex-address
-// names (`global_220438`, `sub_1000`, `func_400`, `fn_10`, `loc_20`) and
-// compiler-reserved `__*` identifiers — never real user globals such as
-// `global_config`, `global_state`, `func_table`, `sub_total`, `fn_ptr`, `loc_count`.
+// names (`global_220438`, `sub_1000`, `loc_20`) and compiler-reserved `__*`
+// identifiers — never real user globals such as `global_config`,
+// `global_state`, `func_table`, `sub_total`, `fn_ptr`, `loc_count`.
+// REG-FUNCTION-ADDRESS-SYNTHETIC-PREFIX (PR #10074 corpus run, codefuse-arm64
+// 00289a98…: `int func_a(void)` @0x954, `int func_b(void)` @0x95c,
+// `ret_func_ptr(c) { return c ? func_b : func_a; }`): `func_` / `fn_` are not
+// address spellings the ARM64 decompiler ever emits (`fn_` only prefixes a
+// symbol that starts with a digit), so `func_a` / `func_b` are real symbols.
+// Treating them as synthetic rendered `&global_95C`, the address of a
+// binary-backed COPY of the code bytes, instead of the function `func_b`.
+// Regression: tests/reg-function-address-name.test.mjs ("synthetic-looking
+// real function names").
+const SYNTHETIC_ADDRESS_NAME_RE = /^(?:(?:global|sub|loc)_[0-9A-Fa-f]+$|__)/;
 export function isReservedGlobalSymbolName(name) {
   if (typeof name !== 'string' || !name) return true;
   if (RESERVED_GLOBAL_SYMBOL_NAMES.has(name)) return true;
-  if (/^(?:(?:global|sub|func|fn|loc)_[0-9A-Fa-f]+$|__)/.test(name)) return true;
+  if (SYNTHETIC_ADDRESS_NAME_RE.test(name)) return true;
   return false;
 }
 
@@ -187,7 +230,8 @@ export function isReservedGlobalSymbolName(name) {
 const C_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export function functionAddressDeclaration(name) {
   if (typeof name !== 'string' || !C_IDENTIFIER_RE.test(name)) return null;
-  if (/^(?:(?:global|sub|func|fn|loc|unk|off|byte|word|dword|qword)_[0-9A-Fa-f]+$|__)/.test(name)) return null;
+  // REG-FUNCTION-ADDRESS-SYNTHETIC-PREFIX: `func_a` / `fn_1f` are real names (see above).
+  if (/^(?:(?:global|sub|loc|unk|off|byte|word|dword|qword)_[0-9A-Fa-f]+$|__)/.test(name)) return null;
   if (name === 'main') return { kind: 'main' };
   if (C_STANDARD_MACRO_NAMES.has(name)) return null;
   const header = STANDARD_C_LIBRARY_HEADERS.get(name)
