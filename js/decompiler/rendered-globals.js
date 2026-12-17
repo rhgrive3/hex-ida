@@ -24,7 +24,10 @@
 
 import {
   C_STANDARD_MACRO_NAMES,
+  FUNCTION_ADDRESS_EXTRA_HEADERS,
   RESERVED_C_POSIX_GLOBAL_NAMES,
+  STANDARD_C_LIBRARY_HEADERS,
+  STANDARD_POSIX_LIBRARY_HEADERS,
 } from '../core/standard-c-headers.js';
 
 export { C_STANDARD_MACRO_NAMES };
@@ -51,6 +54,25 @@ function toAddress(value) {
   return null;
 }
 
+/*
+ * N5: one identifier cannot be declared both as a function and as data
+ * storage. When a name is spelled as a function address and as a data global
+ * (value or address), every address it named is forced back to `global_X`.
+ */
+function markCrossKindConflict(ledger, name, addr) {
+  if (!(ledger?.conflictAddresses instanceof Set)) return;
+  const fn = ledger.functions instanceof Map && ledger.functions.has(name);
+  const data = (ledger.addresses instanceof Map && ledger.addresses.has(name))
+    || (ledger.values instanceof Map && ledger.values.has(name));
+  if (!fn || !data) return;
+  ledger.conflictAddresses.add(addr);
+  const f = ledger.functions.get(name);
+  if (f != null) ledger.conflictAddresses.add(f);
+  const a = ledger.addresses?.get?.(name);
+  if (a != null) ledger.conflictAddresses.add(a);
+  for (const v of ledger.values?.get?.(name)?.addresses || []) ledger.conflictAddresses.add(v);
+}
+
 /** Records `name` as the spelling of the global value stored at `address`. */
 export function recordRenderedGlobalValue(ledger, name, address, size) {
   const addr = toAddress(address);
@@ -60,6 +82,7 @@ export function recordRenderedGlobalValue(ledger, name, address, size) {
   if (!prior) ledger.values.set(name, { address: addr, addresses: new Set([addr]), sizes: new Set(bytes > 0 ? [bytes] : []), conflict: false });
   else if (prior.address === addr) { if (bytes > 0) prior.sizes.add(bytes); }
   else { prior.conflict = true; prior.addresses.add(addr); }
+  markCrossKindConflict(ledger, name, addr);
 }
 
 /** Records `name` as the spelling of the address `address` (not its value). */
@@ -68,11 +91,31 @@ export function recordRenderedGlobalAddress(ledger, name, address) {
   if (!(ledger?.addresses instanceof Map) || !name || addr == null) return;
   if (!ledger.addresses.has(name)) {
     ledger.addresses.set(name, addr);
+    markCrossKindConflict(ledger, name, addr);
     return;
   }
   const prev = ledger.addresses.get(name);
   if (prev !== addr) {
     ledger.addresses.set(name, null);
+    if (ledger.conflictAddresses instanceof Set) {
+      if (prev != null) ledger.conflictAddresses.add(prev);
+      ledger.conflictAddresses.add(addr);
+    }
+  }
+}
+
+/** Records `name` as the spelling of a function/code address `address` (N5). */
+export function recordRenderedFunctionAddress(ledger, name, address) {
+  const addr = toAddress(address);
+  if (!(ledger?.functions instanceof Map) || !name || addr == null) return;
+  if (!ledger.functions.has(name)) {
+    ledger.functions.set(name, addr);
+    markCrossKindConflict(ledger, name, addr);
+    return;
+  }
+  const prev = ledger.functions.get(name);
+  if (prev !== addr) {
+    ledger.functions.set(name, null);
     if (ledger.conflictAddresses instanceof Set) {
       if (prev != null) ledger.conflictAddresses.add(prev);
       ledger.conflictAddresses.add(addr);
@@ -99,6 +142,13 @@ export function mergeRenderedGlobalLedger(dst, src) {
       dst.addresses.set(name, null);
     }
   }
+  for (const [name, addr] of src.functions || []) {
+    if (addr != null) {
+      recordRenderedFunctionAddress(dst, name, addr);
+    } else if (dst.functions instanceof Map) {
+      dst.functions.set(name, null);
+    }
+  }
   if (dst.conflictAddresses instanceof Set && src.conflictAddresses instanceof Set) {
     for (const a of src.conflictAddresses) dst.conflictAddresses.add(a);
   }
@@ -117,8 +167,90 @@ export function isReservedGlobalSymbolName(name) {
   return false;
 }
 
+/*
+ * REG-NAMED-GLOBAL-ADDRESS / PR #10074 review thread N5 (Devin, comment
+ * 4957545827). The data-name guard above anonymises every standard C/POSIX
+ * name, because `extern <type> free;` collides with the host header. Applied to
+ * the *address of a function* it turned `__libc_start_main(main, ...)` and
+ * `atexit(free)` into `&global_400580` -- a fake buffer whose address is not
+ * the function's. A proven function address is therefore spelled by its own
+ * name, and the C closure declares it as a function (never as data storage):
+ *   { kind: 'main' }               -> `int main (__HEX_ANY_ARGS);`
+ *   { kind: 'header', header }     -> `#include <header>` (free, alarm, index, ...)
+ *   { kind: 'prototype' }          -> `uint64 name (__HEX_ANY_ARGS);` (non-reserved names)
+ * null means no declaration is sound (keywords, types, macros, variables,
+ * GNU-only functions, compiler-reserved `__*`, synthetic `sub_X`): the address
+ * keeps its anonymous `&global_X` spelling.
+ * Regression: tests/reg-function-address-name.test.mjs.
+ */
+const C_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export function functionAddressDeclaration(name) {
+  if (typeof name !== 'string' || !C_IDENTIFIER_RE.test(name)) return null;
+  if (/^(?:(?:global|sub|func|fn|loc|unk|off|byte|word|dword|qword)_[0-9A-Fa-f]+$|__)/.test(name)) return null;
+  if (name === 'main') return { kind: 'main' };
+  if (C_STANDARD_MACRO_NAMES.has(name)) return null;
+  const header = STANDARD_C_LIBRARY_HEADERS.get(name)
+    ?? STANDARD_POSIX_LIBRARY_HEADERS.get(name)
+    ?? FUNCTION_ADDRESS_EXTRA_HEADERS.get(name)
+    ?? null;
+  if (header) return { kind: 'header', header };
+  if (RESERVED_C_POSIX_GLOBAL_NAMES.has(name)) return null;
+  return { kind: 'prototype' };
+}
+
+export function isReservedFunctionAddressName(name) {
+  return functionAddressDeclaration(name) == null;
+}
+
+function regionStart(r) {
+  return toAddress(r?.addr ?? r?.address ?? r?.vmAddr ?? r?.vaddr ?? r?.start ?? null);
+}
+
+/*
+ * True when `addr` is a function/code address (N5). An authoritative function
+ * table (`opts.symbols.isFunctionStart` / `isFunction`, or the sorted
+ * `opts.symbols.funcs` the app passes) decides on its own. Without one, an
+ * address inside an executable section counts. With neither, only `main` is
+ * taken as a function: C reserves that name for the program entry function.
+ */
+export function isFunctionAddressTarget(addr, opts, renderedName = null) {
+  const target = toAddress(addr);
+  if (target == null) return false;
+  const symbols = opts?.symbols ?? null;
+  if (typeof symbols?.isFunctionStart === 'function') return symbols.isFunctionStart(target) === true;
+  if (typeof symbols?.isFunction === 'function') return symbols.isFunction(target) === true;
+  const funcs = symbols?.funcs ?? null;
+  if ((funcs instanceof BigUint64Array || Array.isArray(funcs)) && funcs.length > 0) {
+    let lo = 0;
+    let hi = funcs.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const v = toAddress(funcs[mid]);
+      if (v == null) return false;
+      if (v === target) return true;
+      if (v < target) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return false;
+  }
+  const regions = opts?.sections ?? opts?.regions ?? null;
+  if (Array.isArray(regions)) {
+    let sawExec = false;
+    for (const r of regions) {
+      const exec = r?.exec === true || r?.perms?.execute === true;
+      if (!exec) continue;
+      sawExec = true;
+      const lo = regionStart(r);
+      const size = toAddress(r?.size ?? r?.memsz ?? null);
+      if (lo != null && size != null && size > 0n && target >= lo && target < lo + size) return true;
+    }
+    if (sawExec) return false;
+  }
+  return renderedName === 'main';
+}
+
 export function createRenderedGlobalLedger() {
-  return { values: new Map(), addresses: new Map(), conflictAddresses: new Set() };
+  return { values: new Map(), addresses: new Map(), functions: new Map(), conflictAddresses: new Set() };
 }
 
 /*
@@ -162,6 +294,13 @@ export function publishRenderedGlobals(ledger, prior = null) {
   };
   for (const entry of prior?.renderedGlobalAddresses || []) addAddress(entry.name, entry.address);
   for (const [name, address] of ledger?.addresses || []) addAddress(name, address);
+  const functions = new Map();
+  const addFunction = (name, address) => {
+    if (!functions.has(name)) functions.set(name, address);
+    else if (functions.get(name) !== address) functions.set(name, null);
+  };
+  for (const entry of prior?.renderedFunctionAddresses || []) addFunction(entry.name, entry.address);
+  for (const [name, address] of ledger?.functions || []) addFunction(name, address);
   return {
     renderedGlobals: Object.freeze([...values].map(([name, entry]) => {
       const mixedSize = !entry.conflict && (entry.mixedSize || entry.sizes.size > 1);
@@ -176,6 +315,7 @@ export function publishRenderedGlobals(ledger, prior = null) {
       });
     })),
     renderedGlobalAddresses: Object.freeze([...addresses].map(([name, address]) => Object.freeze({ name, address }))),
+    renderedFunctionAddresses: Object.freeze([...functions].map(([name, address]) => Object.freeze({ name, address }))),
   };
 }
 

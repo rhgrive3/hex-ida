@@ -27,10 +27,13 @@ import {
 import { applyDecompilerProfile } from './profiles.js';
 import {
   createRenderedGlobalLedger,
+  isFunctionAddressTarget,
+  isReservedFunctionAddressName,
   isReservedGlobalSymbolName,
   mergeRenderedGlobalLedger,
   mixedWidthStorageBytes,
   publishRenderedGlobals,
+  recordRenderedFunctionAddress,
   recordRenderedGlobalAddress,
   recordRenderedGlobalValue,
 } from './rendered-globals.js';
@@ -1210,12 +1213,24 @@ function isDisallowedGlobalSymbol(name, ctx) {
   return !name || isReservedGlobalSymbolName(name) || ctx?.reservedGlobalNames?.has?.(name) === true;
 }
 
+function isDisallowedFunctionAddressSymbol(name, ctx) {
+  return !name || isReservedFunctionAddressName(name) || ctx?.reservedGlobalNames?.has?.(name) === true;
+}
+
 function formatAddressOrGlobal(addr, ctx) {
   const target = BigInt(addr);
   if (ctx.forceUnnamedGlobals?.has?.(target) === true) return `&global_${hex(target)}`;
   const sym = ctx.opts?.symbolFor?.(target);
   if (!sym) return `&global_${hex(target)}`;
   const rendered = safeIdent(sym, '');
+  // N5: function/code addresses (e.g. `main`, `free`, `malloc`, `index` passed
+  // as callbacks or to `__libc_start_main(main, ...)`) keep their function name
+  // and are recorded as function references, NOT data-array globals.
+  if (isFunctionAddressTarget(target, ctx.opts, rendered)) {
+    if (isDisallowedFunctionAddressSymbol(rendered, ctx)) return `&global_${hex(target)}`;
+    recordRenderedFunctionAddress(ctx.renderedGlobalLedger, rendered, target);
+    return rendered;
+  }
   if (isDisallowedGlobalSymbol(rendered, ctx)) return `&global_${hex(target)}`;
   // REG-NAMED-GLOBAL-ADDRESS: the bare name denotes the address (see rendered-globals.js).
   recordRenderedGlobalAddress(ctx.renderedGlobalLedger, rendered, target);
@@ -3235,10 +3250,16 @@ function renderValueText(value, ctx, flags) {
         // tests/phase8/provenance/initial-expression-render-matrix.test.mjs.
         const rawSym = forceUnnamedAddr ? null : ctx.opts.symbolFor?.(addr);
         const rawSafe = rawSym ? safeIdent(ctx.opts.symbolFor(addr), '') : '';
-        const safe = isDisallowedGlobalSymbol(rawSafe, ctx) ? '' : rawSafe;
+        const isFnAddr = Boolean(rawSafe) && isFunctionAddressTarget(addrKey, ctx.opts, rawSafe);
+        const safe = isFnAddr
+          ? (isDisallowedFunctionAddressSymbol(rawSafe, ctx) ? '' : rawSafe)
+          : (isDisallowedGlobalSymbol(rawSafe, ctx) ? '' : rawSafe);
         addressText = safe || `&global_${hex(addr)}`;
-        // REG-NAMED-GLOBAL-ADDRESS: the bare name denotes the address (see rendered-globals.js).
-        if (safe) recordRenderedGlobalAddress(ctx.renderedGlobalLedger, safe, addr);
+        // REG-NAMED-GLOBAL-ADDRESS / N5: record function vs data address separately.
+        if (safe) {
+          if (isFnAddr) recordRenderedFunctionAddress(ctx.renderedGlobalLedger, safe, addr);
+          else recordRenderedGlobalAddress(ctx.renderedGlobalLedger, safe, addr);
+        }
       }
       out = initialValueForm(ctx, 'address', literal || addressText);
     } else if (d.op === OP.CALL) {

@@ -62,7 +62,7 @@
 
 import { sourceOf, mergeSource } from './ast/nodes.js';
 import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from '../core/standard-c-headers.js';
-import { C_STANDARD_MACRO_NAMES, isReservedGlobalSymbolName, mixedWidthStorageBytes } from './rendered-globals.js';
+import { C_STANDARD_MACRO_NAMES, functionAddressDeclaration, isReservedGlobalSymbolName, mixedWidthStorageBytes } from './rendered-globals.js';
 export { STANDARD_C_LIBRARY_HEADERS };
 
 const KEYWORDS = new Set([
@@ -642,6 +642,25 @@ function renderedNamedGlobals(result, field = 'renderedGlobals') {
   return out;
 }
 
+/*
+ * N5 (PR #10074, Devin comment 4957545827): names the renderer spelled as a
+ * function's address, with the only declaration that is sound for each
+ * (see functionAddressDeclaration in rendered-globals.js).
+ */
+function renderedFunctionAddressNames(result) {
+  const out = new Map();
+  const list = result?.ctx?.renderedFunctionAddresses;
+  if (!Array.isArray(list)) return out;
+  for (const entry of list) {
+    const name = entry?.name;
+    if (typeof name !== 'string' || typeof entry.address !== 'bigint') continue;
+    if (KEYWORDS.has(name) || FIXED_WIDTH_TYPES.has(name)) continue;
+    const decl = functionAddressDeclaration(name);
+    if (decl) out.set(name, decl);
+  }
+  return out;
+}
+
 export function isStandaloneGlobalPreludeDeclaration(text) {
   const trimmed = String(text ?? '').trim();
   if (
@@ -676,7 +695,7 @@ export function isStandalonePrototypePreludeDeclaration(text) {
     || trimmed === '#define __HEX_ANY_ARGS'
     || trimmed === '#endif') return true;
   const match = /^([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((?:\s*|\s*__HEX_ANY_ARGS\s*|\s*uint64\s*,\s*\.\.\.\s*|\s*\.\.\.\s*)\)\s*;$/.exec(trimmed);
-  return !!match && FIXED_WIDTH_TYPES.has(match[1]) && !KEYWORDS.has(match[2]);
+  return !!match && (match[1] === 'int' || FIXED_WIDTH_TYPES.has(match[1])) && !KEYWORDS.has(match[2]);
 }
 
 export function isIdTypedefPreludeDeclaration(text) {
@@ -3854,6 +3873,69 @@ function rewriteCodeRegionForIntConversion(code, symTable) {
   }).join('');
 }
 
+/*
+ * N5 (PR #10074, Devin comment 4957545827): a function's address spelled by
+ * name is used as `(void *)name`. A bare designator has the function's own
+ * type, and clang-18 rejects passing `uint64 my_cb()` or `int main()` to a
+ * `void (*)(void)` parameter (`atexit(my_cb)`, -Wincompatible-function-pointer-types).
+ * `void *` converts to any function pointer and, through `(uintptr_t)`, to the
+ * integer types the emitter uses, under gcc and clang in C17 and C23.
+ * Calls (`name(...)`), member names and string/char literals are left alone.
+ */
+function rewriteFunctionAddressDesignators(lines, bodyOpen, names) {
+  if (bodyOpen < 0 || !names?.size) return lines;
+  const tokenRe = /[A-Za-z_][A-Za-z0-9_]*/y;
+  const rewriteCode = (code) => {
+    let out = '';
+    let i = 0;
+    while (i < code.length) {
+      const ch = code[i];
+      if (ch === '"' || ch === "'") {
+        let j = i + 1;
+        while (j < code.length && code[j] !== ch) j += code[j] === '\\' ? 2 : 1;
+        out += code.slice(i, j + 1);
+        i = j + 1;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch) && (i === 0 || !/[A-Za-z0-9_]/.test(code[i - 1]))) {
+        tokenRe.lastIndex = i;
+        const tok = tokenRe.exec(code)[0];
+        const end = i + tok.length;
+        if (names.has(tok)) {
+          const before = out.trimEnd();
+          const after = code.slice(end);
+          const isCall = /^\s*\(/.test(after);
+          const isMember = before.endsWith('.') || before.endsWith('->');
+          const isCast = /\(\s*void\s*\*\s*\)$/.test(before);
+          const isAddrOf = before.endsWith('&') && !before.endsWith('&&');
+          if (!isCall && !isMember && !isCast && !isAddrOf) {
+            out += `(void *)${tok}`;
+            i = end;
+            continue;
+          }
+        }
+        out += tok;
+        i = end;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    return out;
+  };
+  let changed = false;
+  const out = lines.map((item, index) => {
+    if (index <= bodyOpen || !item || (item.kind !== 'stmt' && item.kind !== 'ctrl' && item.kind !== 'decl')) return item;
+    const raw = String(item.text ?? '');
+    const { code, comment } = splitTrailingComment(raw);
+    const next = rewriteCode(code);
+    if (next === code) return item;
+    changed = true;
+    return { ...item, text: next + comment };
+  });
+  return changed ? out : lines;
+}
+
 function applyIntConversionCoercions(lines, bodyOpen, symTable) {
   if (bodyOpen < 0) return { lines, changed: false };
   let changed = false;
@@ -4665,6 +4747,16 @@ export function closeFunctionOutput(result, options = {}) {
   const knownNamedGlobalAddresses = [];
   const namedValueGlobals = renderedNamedGlobals(result);
   const namedAddressGlobals = renderedNamedGlobals(result, 'renderedGlobalAddresses');
+  // N5: a function's address spelled by name is declared as that function
+  // (header or prototype below), never as data storage or a body local.
+  const namedFunctionAddresses = renderedFunctionAddressNames(result);
+  const namedFunctionAddressNames = new Map();
+  for (const [name, decl] of namedFunctionAddresses) {
+    if (name === sigFuncNameEarly || declared.has(name) || namedValueGlobals.has(name) || namedAddressGlobals.has(name)) continue;
+    if (!uses.has(name)) continue;
+    declared.add(name);
+    namedFunctionAddressNames.set(name, decl);
+  }
   for (const info of namedValueGlobals.values()) if (info.address != null) knownNamedGlobalAddresses.push(info.address);
   for (const info of namedAddressGlobals.values()) if (info.address != null) knownNamedGlobalAddresses.push(info.address);
   const symbolBounds = collectKnownSymbolBounds(result, safeOptions, knownNamedGlobalAddresses);
@@ -4686,7 +4778,7 @@ export function closeFunctionOutput(result, options = {}) {
   // A name the emitter rendered only as an address value (never as the
   // global's value) denotes that address: an incomplete array evaluates to it.
   for (const [name, info] of namedAddressGlobals) {
-    if (name === sigFuncNameEarly || namedValueGlobals.has(name)) continue;
+    if (name === sigFuncNameEarly || namedValueGlobals.has(name) || namedFunctionAddressNames.has(name)) continue;
     if (!isNamedGlobalDeclarationCandidate(uses.get(name), declared, existingTypes)) continue;
     declared.add(name);
     namedAddressGlobalNames.add(name);
@@ -5431,6 +5523,8 @@ export function closeFunctionOutput(result, options = {}) {
     existingTypes.add(parsed.name);
   }
   for (const name of namedAddressGlobalNames) arrayGlobalNames.add(name);
+  // N5: a function designator decays to a pointer exactly like an array.
+  for (const name of namedFunctionAddressNames.keys()) arrayGlobalNames.add(name);
   const namedScalarGlobalNames = new Set([...namedValueGlobals.keys()].filter((n) => declared.has(n) && !arrayGlobalNames.has(n)));
   const symTable = buildSymbolTypeTable(sigText, withDeclarationsRaw, standaloneGlobals, arrayGlobalNames, namedScalarGlobalNames);
   const { lines: withArrowRewrites, changed: arrowChanged, syntheticArrowStructs } = rewriteNonStructArrowAccesses(withDeclarationsRaw, bodyOpen, symTable, existingTypes, existingStructFields);
@@ -5444,7 +5538,9 @@ export function closeFunctionOutput(result, options = {}) {
     structPrelude.push({ kind: 'decl', indent: 0, text: `typedef struct { ${[...fields].sort(compareAscii).map((f) => `uint64 ${f};`).join(' ')} } ${structType};`, row: null, addr: null, note: null, source: entrySource });
     existingTypes.add(structType);
   }
-  const { lines: afterIntConv, changed: intConvChanged } = applyIntConversionCoercions(withArrowRewrites, bodyOpen, symTable);
+  const withFunctionAddresses = rewriteFunctionAddressDesignators(withArrowRewrites, bodyOpen, namedFunctionAddressNames);
+  const { lines: afterIntConv, changed: intConvChangedRaw } = applyIntConversionCoercions(withFunctionAddresses, bodyOpen, symTable);
+  const intConvChanged = intConvChangedRaw || withFunctionAddresses !== withArrowRewrites;
   const { lines: afterScalarArrow, changed: scalarArrowChanged } = applyScalarArrowRewrites(afterIntConv, bodyOpen, arrowRewriteBases);
 
   const sigPtrParams = signaturePointerParams(sigText, cleanSig);
@@ -5506,6 +5602,13 @@ export function closeFunctionOutput(result, options = {}) {
   }
   const emittedChkProtos = new Set();
   for (const entry of [...uses.values()].sort((a, b) => compareAscii(a.name, b.name))) {
+    const fnAddrDecl = namedFunctionAddressNames.get(entry.name) ?? null;
+    if (fnAddrDecl) {
+      // N5: the prototype for kinds `main`/`prototype` is emitted with the
+      // standalone prototypes below.
+      if (fnAddrDecl.kind === 'header' && !existingIncludes.has(fnAddrDecl.header)) neededStdlibHeaders.add(fnAddrDecl.header);
+      continue;
+    }
     if (!entry?.callTarget) {
       const macroHeader = entry?.value && !declared.has(entry.name) ? POSIX_MACRO_HEADERS.get(entry.name) : null;
       if (macroHeader && !existingIncludes.has(macroHeader)) neededStdlibHeaders.add(macroHeader);
@@ -5595,22 +5698,26 @@ export function closeFunctionOutput(result, options = {}) {
   }
 
   const standalonePrototypes = [...uses.values()]
-    .filter((entry) => entry?.callTarget
-      && !declared.has(entry.name)
-      && !KEYWORDS.has(entry.name)
-      && !FIXED_WIDTH_TYPES.has(entry.name)
-      && !STANDARD_KNOWN_TYPES.has(entry.name)
-      && !STANDARD_C_LIBRARY_HEADERS.has(entry.name)
-      && !STANDARD_POSIX_LIBRARY_HEADERS.has(entry.name)
-      && !GLIBC_STRIPPED_ALIAS_MAP.has(entry.name)
-      && !GLIBC_CHK_PROTOTYPES.has(entry.name)
-      && !isEligibleIntrinsicHelper(entry.name, renderedBody, cleanBody)
-      && !macroDefinedCalls.has(entry.name)
-      && !bitfieldHelperNames.has(entry.name)
-      && !/^__builtin_/.test(entry.name)
-      && !/^__atomic_/.test(entry.name)
-      && entry.name !== '__HEX_ANY_ARGS'
-      && entry.name !== sigFuncName)
+    .filter((entry) => {
+      const fnAddrDecl = namedFunctionAddressNames.get(entry?.name) ?? null;
+      if (fnAddrDecl) return fnAddrDecl.kind !== 'header' && entry.name !== sigFuncName && !macroDefinedCalls.has(entry.name);
+      return entry?.callTarget
+        && !declared.has(entry.name)
+        && !KEYWORDS.has(entry.name)
+        && !FIXED_WIDTH_TYPES.has(entry.name)
+        && !STANDARD_KNOWN_TYPES.has(entry.name)
+        && !STANDARD_C_LIBRARY_HEADERS.has(entry.name)
+        && !STANDARD_POSIX_LIBRARY_HEADERS.has(entry.name)
+        && !GLIBC_STRIPPED_ALIAS_MAP.has(entry.name)
+        && !GLIBC_CHK_PROTOTYPES.has(entry.name)
+        && !isEligibleIntrinsicHelper(entry.name, renderedBody, cleanBody)
+        && !macroDefinedCalls.has(entry.name)
+        && !bitfieldHelperNames.has(entry.name)
+        && !/^__builtin_/.test(entry.name)
+        && !/^__atomic_/.test(entry.name)
+        && entry.name !== '__HEX_ANY_ARGS'
+        && entry.name !== sigFuncName;
+    })
     .sort((a, b) => compareAscii(a.name, b.name));
   const prototypePrelude = [];
   const needsAnyArgsMacro = (standalonePrototypes.length > 0 || /\b__HEX_ANY_ARGS\b/.test(renderedInitial))
@@ -5623,7 +5730,12 @@ export function closeFunctionOutput(result, options = {}) {
       }
     }
     for (const entry of standalonePrototypes) {
-      prototypePrelude.push({ kind: 'decl', indent: 0, text: `uint64 ${entry.name} (__HEX_ANY_ARGS);`, row: null, addr: null, note: null, source: entrySource });
+      // N5: `main` may not be declared variadic (clang -Wmain under C23); `()`
+      // is compatible with every definition before C23 and with `(void)` in C23.
+      const text = namedFunctionAddressNames.get(entry.name)?.kind === 'main'
+        ? `int ${entry.name} ();`
+        : `uint64 ${entry.name} (__HEX_ANY_ARGS);`;
+      prototypePrelude.push({ kind: 'decl', indent: 0, text, row: null, addr: null, note: null, source: entrySource });
     }
   }
   if (uses.has('stack_chk_guard') || uses.has('__stack_chk_guard')) {

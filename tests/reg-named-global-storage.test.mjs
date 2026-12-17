@@ -839,8 +839,12 @@ test('REG-NAMED-GLOBAL-STORAGE / A-R2-2 & B->A-5: multi-function TU flags addres
   );
   runCAllCompilers(`${tuConflict.source}\nint main(void) { return 0; }\n`, { strictAliasing: true });
 
-  // Case B: Fn1 has u32 window alias `global_220188` into `garr` + Fn2 reads 64-bit `global_220188` standalone
-  // (with uint64_t globalEvidence) -> per-function `#define`/`#undef` keeps BOTH syntaxOnly=false without truncating Fn2!
+  // Case B (PR #10074 review threads N1 / N4: HeyDeer 4957511004, Devin 4957545707):
+  // Fn1 stores through `garr` and reads `garr + 8` as the u32 window alias
+  // `global_220188`; Fn2 reads the same address 0x220188 as 64 bits. Both
+  // must use the SAME bytes of `garr` (per-function `#define`/`#undef` keep
+  // each function's own access width). The old packager declared Fn2's read
+  // as a separate `global_220188` object, so Fn1's store never reached it.
   const MIX_188 = [
     'adrp x8, 0x220000',
     'ldr w9, [x8, #0x17c]',
@@ -854,31 +858,113 @@ test('REG-NAMED-GLOBAL-STORAGE / A-R2-2 & B->A-5: multi-function TU flags addres
   const FN_READ64 = ['adrp x8, 0x220000', 'ldr x0, [x8, #0x188]', 'ret'];
   const rMix = run(MIX_188, { name: 'fn_mix', symbolFor: mixSymbols });
   const rRead64 = run(FN_READ64, { name: 'fn_read64', symbolFor: () => null });
-  const tuScoped = buildCTranslationUnit([
-    { address: 0x210100n, name: 'fn_mix', pseudocode: textOf(rMix), ctx: rMix.ctx, ir: rMix.ir, types: rMix.types },
+  const tuInputs = (garrEvidence) => [
     {
-      address: 0x210200n,
-      name: 'fn_read64',
-      pseudocode: textOf(rRead64),
-      ctx: rRead64.ctx,
-      ir: rRead64.ir,
-      types: rRead64.types,
+      address: 0x210100n, name: 'fn_mix', pseudocode: textOf(rMix), ctx: rMix.ctx, ir: rMix.ir, types: rMix.types,
+      ...(garrEvidence ? { globalEvidence: [{ address: 0x220180n, name: 'garr', type: 'uint8_t[64]', size: 64 }] } : {}),
+    },
+    {
+      address: 0x210200n, name: 'fn_read64', pseudocode: textOf(rRead64), ctx: rRead64.ctx, ir: rRead64.ir, types: rRead64.types,
       globalEvidence: [{ address: 0x220188n, name: 'global_220188', type: 'uint64_t', size: 8 }],
     },
-  ]);
+  ];
+  const tuScoped = buildCTranslationUnit(tuInputs(true));
   assert.equal(tuScoped.functions[0].syntaxOnly, false, tuScoped.source);
   assert.equal(tuScoped.functions[1].syntaxOnly, false, tuScoped.source);
-  assert.match(tuScoped.source, /#define global_220188[\s\S]*fn_mix[\s\S]*#undef global_220188[\s\S]*fn_read64/, tuScoped.source);
+  assert.equal(tuScoped.completeness, 'complete', JSON.stringify(tuScoped.unresolved));
+  assert.doesNotMatch(tuScoped.source, /^(?:extern|static)\b[^\n]*\bglobal_220188\b/m, `no separate storage for 0x220188:\n${tuScoped.source}`);
+  assert.match(tuScoped.source, /#define global_220188 \(\*\(__hex_alias_u32 \*\)\(\(uint8_t \*\)garr \+ 0x8\)\)[\s\S]*fn_mix[\s\S]*#undef global_220188/, tuScoped.source);
+  assert.match(tuScoped.source, /#define global_220188 \(\*\(__hex_alias_u64 \*\)\(\(uint8_t \*\)garr \+ 0x8\)\)[\s\S]*fn_read64[\s\S]*#undef global_220188/, tuScoped.source);
+  // Little-endian, as on AArch64: the u32 store of 5 at garr+8 leaves the
+  // upper half of the 64-bit read untouched -> 0x1122334400000005.
   runCAllCompilers(`${tuScoped.source}
+#include <string.h>
 uint8_t garr[64] __attribute__((aligned(16)));
 uint32_t gA = 5;
-uint64_t global_220188 = 0x1122334455667788ULL;
 int main(void) {
+  uint64_t init = 0x1122334455667788ULL;
+  memcpy(garr + 8, &init, sizeof init);
   int r = fn_mix(2);
   uint64_t v = fn_read64();
-  return (r == 6 && ((uint32_t *)garr)[2] == 5 && v == 0x1122334455667788ULL) ? 0 : 1;
+  return (r == 6 && ((uint32_t *)garr)[2] == 5 && v == 0x1122334400000005ULL) ? 0 : 1;
 }
 `, { strictAliasing: true });
+
+  // Case C (N4 fail-closed): without evidence that `garr` spans the 64-bit
+  // read (it is only known as `extern uint8_t garr[];` and Fn1 proves 12
+  // bytes), Fn2's read is neither aliased nor given separate storage: it is an
+  // explicit unresolved global and the unit is `partial`, never `complete`.
+  const tuUnknownExtent = buildCTranslationUnit(tuInputs(false));
+  assert.equal(tuUnknownExtent.functions[0].syntaxOnly, false, tuUnknownExtent.source);
+  assert.equal(tuUnknownExtent.functions[1].syntaxOnly, true, tuUnknownExtent.source);
+  assert.equal(tuUnknownExtent.completeness, 'partial');
+  assert.ok(
+    tuUnknownExtent.unresolved.some((u) => u.subject === 'global_220188' && u.reason === 'global-backing-window-bounds-unconfirmed'),
+    JSON.stringify(tuUnknownExtent.unresolved),
+  );
+  assert.doesNotMatch(tuUnknownExtent.source, /^(?:extern|static)\b[^\n]*\bglobal_220188\b/m, tuUnknownExtent.source);
+  runCAllCompilers(`${tuUnknownExtent.source}
+uint8_t garr[64] __attribute__((aligned(16)));
+uint32_t gA = 5;
+int main(void) { return fn_mix(2) == 6 ? 0 : 1; }
+`, { strictAliasing: true });
+
+  // Negative control: a 32-bit direct read of 0x220188 (within the 12 bytes
+  // Fn1 already proves) shares garr's storage without extra evidence.
+  const FN_READ32 = ['adrp x8, 0x220000', 'ldr w0, [x8, #0x188]', 'ret'];
+  const rRead32 = run(FN_READ32, { name: 'fn_read32', symbolFor: () => null });
+  const tuRead32 = buildCTranslationUnit([
+    tuInputs(false)[0],
+    { address: 0x210200n, name: 'fn_read32', pseudocode: textOf(rRead32), ctx: rRead32.ctx, ir: rRead32.ir, types: rRead32.types },
+  ]);
+  assert.equal(tuRead32.functions[1].syntaxOnly, false, `${JSON.stringify(tuRead32.unresolved)}\n${tuRead32.source}`);
+  assert.equal(tuRead32.completeness, 'complete', JSON.stringify(tuRead32.unresolved));
+  runCAllCompilers(`${tuRead32.source}
+uint8_t garr[64] __attribute__((aligned(16)));
+uint32_t gA = 5;
+int main(void) { int r = fn_mix(2); return (r == 6 && fn_read32() == 5) ? 0 : 1; }
+`, { strictAliasing: true });
+});
+
+test('REG-NAMED-GLOBAL-STORAGE / N2 & N3: array- or pointer-typed evidence that contradicts the rendered use is a conflict, not wrong C', () => {
+  // N2 (HeyDeer 4957511020-adjacent thread 4957511012): `garr` read and
+  // incremented as a u32 scalar while evidence says `uint32_t[16]`. The old
+  // packager emitted `extern uint32_t garr[16];` with `garr++` (does not
+  // compile) and claimed the body (syntaxOnly=false).
+  const FN_SCALAR = ['adrp x8, 0x220000', 'ldr w0, [x8, #0x180]', 'add w0, w0, #1', 'str w0, [x8, #0x180]', 'ret'];
+  const symGarr = (a) => (BigInt(a) === 0x220180n ? 'garr' : null);
+  const rScal = run(FN_SCALAR, { name: 'fn_scalar', symbolFor: symGarr });
+  const tuArr = buildCTranslationUnit([{
+    address: 0x210200n, name: 'fn_scalar', pseudocode: textOf(rScal), ctx: rScal.ctx, ir: rScal.ir, types: rScal.types,
+    globalEvidence: [{ address: 0x220180n, name: 'garr', type: 'uint32_t[16]', size: 64 }],
+  }]);
+  assert.ok(tuArr.unresolved.some((u) => u.subject === 'garr' && u.reason === 'conflicting-global-type-evidence'), JSON.stringify(tuArr.unresolved));
+  assert.equal(tuArr.functions[0].syntaxOnly, true, tuArr.source);
+  assert.doesNotMatch(tuArr.source, /\bgarr\s*\+\+/, tuArr.source);
+  runCAllCompilers(`${tuArr.source}\nint main(void) { return 0; }\n`);
+  // Negative control: the same scalar use with matching scalar evidence stays faithful.
+  const tuScalarOk = buildCTranslationUnit([{
+    address: 0x210200n, name: 'fn_scalar', pseudocode: textOf(rScal), ctx: rScal.ctx, ir: rScal.ir, types: rScal.types,
+    globalEvidence: [{ address: 0x220180n, name: 'garr', type: 'uint32_t', size: 4 }],
+  }]);
+  assert.equal(tuScalarOk.functions[0].syntaxOnly, false, `${JSON.stringify(tuScalarOk.unresolved)}\n${tuScalarOk.source}`);
+  runCAllCompilers(`${tuScalarOk.source}\nuint32_t garr = 41;\nint main(void) { return (fn_scalar() == 42 && garr == 42) ? 0 : 1; }\n`);
+
+  // N3 (HeyDeer 4957511020): `adr x0, g_ptr; ret` returns the ADDRESS of
+  // `g_ptr`. With `uint8_t *` evidence the old packager declared
+  // `extern uint8_t * g_ptr;` and returned the pointer stored in it.
+  const rAddr = run(['adr x0, 0x220180', 'ret'], { name: 'get_ptr_addr', symbolFor: (a) => (BigInt(a) === 0x220180n ? 'g_ptr' : null) });
+  const tuPtr = buildCTranslationUnit([{
+    address: 0x210200n, name: 'get_ptr_addr', pseudocode: textOf(rAddr), ctx: rAddr.ctx, ir: rAddr.ir, types: rAddr.types,
+    globalEvidence: [{ address: 0x220180n, name: 'g_ptr', type: 'uint8_t *', size: 8 }],
+  }]);
+  assert.ok(tuPtr.unresolved.some((u) => u.subject === 'g_ptr' && u.reason === 'conflicting-global-type-evidence'), JSON.stringify(tuPtr.unresolved));
+  assert.equal(tuPtr.functions[0].syntaxOnly, true, tuPtr.source);
+  assert.doesNotMatch(tuPtr.source, /extern uint8_t \* g_ptr;/, tuPtr.source);
+  // Negative control: without contradicting evidence the address use is an incomplete array (the address itself).
+  const tuPtrOk = buildCTranslationUnit([{ address: 0x210200n, name: 'get_ptr_addr', pseudocode: textOf(rAddr), ctx: rAddr.ctx, ir: rAddr.ir, types: rAddr.types }]);
+  assert.equal(tuPtrOk.functions[0].syntaxOnly, false, tuPtrOk.source);
+  runCAllCompilers(`${tuPtrOk.source}\nuint8_t g_ptr[8];\nint main(void) { return get_ptr_addr() == (uint64)(uintptr_t)g_ptr ? 0 : 1; }\n`);
 });
 
 test('REG-NAMED-GLOBAL-STORAGE / A-R2-3 & A-R2-4: POSIX/glibc reserved names anonymize while real global_config/func_table/sub_total stay named', () => {
