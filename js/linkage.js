@@ -171,10 +171,10 @@ export function isGlobalDataSection(section) {
  * 2 のほうは名前がなくても見つかります。「何度も読み書きされている置き場」は
  * たいていアプリの状態そのもの（所持金、ログイン状態、設定）です。
  *
- * @param {object} symbols
- * @param {object} program ProgramIndex
+ * @param {any} symbols SymbolIndex (symbolList / nameAt / renames)
+ * @param {any} program ProgramIndex
  * @param {Array} regions
- * @param {object} opts {limit, minRefs}
+ * @param {{ limit?: number, minRefs?: number, namedOnly?: boolean, includeRefs?: boolean }} [opts]
  */
 export function findGlobals(symbols, program, regions, opts) {
   const o = opts || {};

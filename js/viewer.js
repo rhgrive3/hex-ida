@@ -625,7 +625,7 @@ export class CodeViewer {
     const b = typeof addr === 'bigint' ? addr : (Number.isSafeInteger(addr) && addr >= 0 ? BigInt(addr) : null);
     if (b == null) return false;
     if (this.symbols?.nameAt?.(b)) return true;
-    if (this.symbols?.isFunction?.(b)) return true;
+    if (this.symbols?.isFunctionStart?.(b)) return true;
     const key = b.toString();
     if (this._asmBranchTargets(asmEntry)?.has(key)) return true;
     if (this._cfgBranchTargets?.has(key)) return true;

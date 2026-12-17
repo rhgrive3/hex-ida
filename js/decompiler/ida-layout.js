@@ -664,10 +664,11 @@ export function polishLayout(recs, options = {}) {
   // `_Thread_local`, `_Atomic`, `_Static_assert`, `struct`/`union`/`enum`,
   // custom typedef pointers, etc.) not recognized by WASM's `parseLocalDecl`,
   // fall back to JS layout so enclosing braces are never elided into invalid C.
-  const hasWasmOpaqueDecl = Boolean(options?.elideBraces) && recs.some((r) => (
-    r && !r.blank && !r.removed && r.kind !== 'decl'
-    && looksLikeDeclarationStmt(r.code) && !parseLocalDecl(r)
-  ));
+  const hasWasmOpaqueDecl = Boolean(options?.elideBraces) && recs.some((rec) => {
+    const r = /** @type {{ blank?: boolean, removed?: boolean, kind?: string, code?: string }} */ (rec);
+    return r && !r.blank && !r.removed && r.kind !== 'decl'
+      && looksLikeDeclarationStmt(r.code) && !parseLocalDecl(r);
+  });
   const wasmRes = hasWasmOpaqueDecl ? undefined : polishLayoutWasm(recs, options);
   if (wasmRes !== undefined) return wasmRes;
 

@@ -2061,19 +2061,22 @@ export function localDeclarationTypeFor(name, result, prebuiltEvidence = null) {
   return 'uint64';
 }
 
+/** @returns {[string, string]} */
+function macroHeaderEntry(name, header) { return [name, header]; }
+
 /** @type {Map<string, string>} */ const POSIX_MACRO_HEADERS = new Map([
-  ...['O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND', 'O_NONBLOCK', 'O_CLOEXEC'].map((m) => [m, '<fcntl.h>']),
-  ...['PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED'].map((m) => [m, '<sys/mman.h>']),
-  ...['SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'STDIN_FILENO', 'STDOUT_FILENO', 'STDERR_FILENO'].map((m) => [m, '<unistd.h>']),
-  ...['SIGINT', 'SIGTERM', 'SIGKILL', 'SIGSEGV', 'SIGABRT'].map((m) => [m, '<signal.h>']),
-  ...['EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE', 'errno'].map((m) => [m, '<errno.h>']),
+  ...['O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND', 'O_NONBLOCK', 'O_CLOEXEC'].map((m) => macroHeaderEntry(m, '<fcntl.h>')),
+  ...['PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED'].map((m) => macroHeaderEntry(m, '<sys/mman.h>')),
+  ...['SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'STDIN_FILENO', 'STDOUT_FILENO', 'STDERR_FILENO'].map((m) => macroHeaderEntry(m, '<unistd.h>')),
+  ...['SIGINT', 'SIGTERM', 'SIGKILL', 'SIGSEGV', 'SIGABRT'].map((m) => macroHeaderEntry(m, '<signal.h>')),
+  ...['EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE', 'errno'].map((m) => macroHeaderEntry(m, '<errno.h>')),
   // REG-NAMED-GLOBAL-STORAGE / U30: float special values (`return NAN;` /
   // `return INFINITY;`) and standard C macros emitted directly by the
   // renderer still require their standard headers. Binary symbols colliding
   // with these names are anonymized to `global_HEX` / `&global_HEX` by the
   // renderers before closure, so they never trigger these includes.
-  ...['NAN', 'INFINITY', 'HUGE_VAL', 'HUGE_VALF', 'HUGE_VALL'].map((m) => [m, '<math.h>']),
-  ...['EOF', 'stdin', 'stdout', 'stderr'].map((m) => [m, '<stdio.h>']),
+  ...['NAN', 'INFINITY', 'HUGE_VAL', 'HUGE_VALF', 'HUGE_VALL'].map((m) => macroHeaderEntry(m, '<math.h>')),
+  ...['EOF', 'stdin', 'stdout', 'stderr'].map((m) => macroHeaderEntry(m, '<stdio.h>')),
   ['NULL', '<stddef.h>'],
 ]);
 

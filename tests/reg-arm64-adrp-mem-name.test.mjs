@@ -139,7 +139,7 @@ test('REG-ARM64-ADRP-MEM-NAME (U21/U22): cross-chunk, CFG, ProgramIndex, and str
     v.region = { id: 'text', vmAddr: 0x100000n, size: 0x20000n, exec: true };
     v.totalRows = 0x8000;
     v.totalRowsBig = 0x8000n;
-    v.symbols = { nameAt: () => null, isFunction: () => false };
+    v.symbols = { nameAt: () => null, isFunctionStart: () => false };
     v.rowOfAddress = (addr) => Number((BigInt(addr) - 0x100000n) / 4n);
     v._regionBranchTargets = new Set();
     v._regionBranchTargetsId = 'text';
@@ -196,10 +196,12 @@ test('REG-ARM64-ADRP-MEM-NAME (U21/U22): cross-chunk, CFG, ProgramIndex, and str
   });
   assert.equal(omittedPrevAddr.dataTarget, undefined);
 
-  // 6. Unnamed stripped function start (`symbols.isFunction`).
+  // 6. Unnamed stripped function start. SymbolIndex exposes isFunctionStart();
+  // the viewer used to call a non-existent `isFunction`, so a stripped
+  // function start never suppressed the pairing (typecheck TS2551).
   const v4 = makeViewer();
   v4.backend = { peek: () => null };
-  v4.symbols = { nameAt: () => null, isFunction: (a) => BigInt(a) === 0x10a004n };
+  v4.symbols = { nameAt: () => null, isFunctionStart: (a) => BigInt(a) === 0x10a004n };
   assert.equal(v4._isBranchTarget(0x10a004n, chunk1), true, 'stripped function start must suppress pairing');
   const suppressed = explain('ldr', 'w9, [x8, #0x438]', 0x10a004n, {
     prev: { mn: 'adrp', ops: 'x8, #0x220000', address: 0x10a000n },
@@ -241,7 +243,7 @@ test('REG-ARM64-ADRP-MEM-NAME (B-R2-1/B-R2-2/B-R2-4): binary switch & patch clea
   v.onRangeChange = () => {};
   v.fixedInstructionSize = () => 4;
   v.mode = 'asm';
-  v.symbols = { nameAt: () => null, isFunction: () => false };
+  v.symbols = { nameAt: () => null, isFunctionStart: () => false };
   v.backend = { gen: 1, peek: () => null };
   const regA = { id: '.text', vmAddr: 0x1000n, size: 0x200n, exec: true };
   v.setRegion(regA);
@@ -286,7 +288,7 @@ test('REG-ARM64-ADRP-MEM-NAME (A->B-2): direct bl callTarget in semantic model s
   v.pool = [];
   v.invalidate = () => {};
   v.region = { id: '.text', vmAddr: 0x100000n, size: 0x1000n, exec: true };
-  v.symbols = { nameAt: () => null, isFunction: () => false };
+  v.symbols = { nameAt: () => null, isFunctionStart: () => false };
   v.backend = { gen: 1, peek: () => null };
   v.mode = 'asm';
 

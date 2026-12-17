@@ -2558,9 +2558,8 @@ export function buildCTranslationUnit(functions, options = {}) {
       if (declExt != null) confirmedExtentByBaseLabel.set(row.name, declExt);
       else if (provExt != null) confirmedExtentByBaseLabel.set(row.name, provExt);
     }
-    if (row.address) {
-      try { nonOverlaidGlobalAddrs.push(BigInt(row.address)); } catch { /* ignore */ }
-    }
+    const rowKey = addressKey(row.address);
+    if (rowKey != null) nonOverlaidGlobalAddrs.push(BigInt(rowKey));
   }
   for (const fb of fallbackDeclarations) {
     const m = /\buint8_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\]\s*;/.exec(String(fb));

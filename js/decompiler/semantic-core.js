@@ -5457,6 +5457,9 @@ function runtimeFromOpts(opts) {
 /** Main IR-first entry point. */
 export function decompileSemantic(model, rawOpts = {}) {
   const opts = applyDecompilerProfile(rawOpts);
+  // Internal re-render inputs (REG-NAMED-GLOBAL-STORAGE); not part of the public options shape.
+  /** @type {{ _forceUnnamedGlobals?: unknown, _forceUnnamedValueGlobals?: unknown, _mixedWidthNamedGlobals?: unknown }} */
+  const internalGlobalOpts = /** @type {any} */ (opts);
   const ir = opts.ir != null ? opts.ir : irFor(model, {
     rowOfAddress: opts.rowOfAddress,
     ...(typeof opts.symbolFor === 'function' ? { symbolFor: opts.symbolFor } : {}),
@@ -5499,9 +5502,9 @@ export function decompileSemantic(model, rawOpts = {}) {
     callCache: new Map(), callGlobalCache: new Map(), depSourceCache: new Map(), validationBatch: null,
     renderedGlobalLedger: createRenderedGlobalLedger(),
     reservedGlobalNames: new Set(),
-    forceUnnamedGlobals: opts._forceUnnamedGlobals instanceof Set ? opts._forceUnnamedGlobals : null,
-    forceUnnamedValueGlobals: opts._forceUnnamedValueGlobals instanceof Set ? opts._forceUnnamedValueGlobals : null,
-    mixedWidthNamedGlobals: opts._mixedWidthNamedGlobals instanceof Map ? opts._mixedWidthNamedGlobals : null,
+    forceUnnamedGlobals: internalGlobalOpts._forceUnnamedGlobals instanceof Set ? internalGlobalOpts._forceUnnamedGlobals : null,
+    forceUnnamedValueGlobals: internalGlobalOpts._forceUnnamedValueGlobals instanceof Set ? internalGlobalOpts._forceUnnamedValueGlobals : null,
+    mixedWidthNamedGlobals: internalGlobalOpts._mixedWidthNamedGlobals instanceof Map ? internalGlobalOpts._mixedWidthNamedGlobals : null,
     callByRow: (() => {
       const map = new Map();
       for (const c of model.calls || []) {
@@ -5823,9 +5826,9 @@ export function decompileSemantic(model, rawOpts = {}) {
     }));
   }
   if (
-    !opts._forceUnnamedGlobals
-    && !opts._forceUnnamedValueGlobals
-    && !opts._mixedWidthNamedGlobals
+    !internalGlobalOpts._forceUnnamedGlobals
+    && !internalGlobalOpts._forceUnnamedValueGlobals
+    && !internalGlobalOpts._mixedWidthNamedGlobals
     && (ctx.renderedGlobalLedger.values.size || ctx.renderedGlobalLedger.conflictAddresses?.size || ctx.renderedGlobalLedger.addresses.size)
   ) {
     // Two distinct anonymization sets (PR #10074 U01/U04/U10/U24/U25/U29):

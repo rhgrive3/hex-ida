@@ -1001,7 +1001,7 @@ function renderDetail(app, sheet, root, d, row, region) {
       if (b == null) return false;
       return Boolean(
         sym?.nameAt?.(b)
-        || sym?.isFunction?.(b)
+        || sym?.isFunctionStart?.(b)
         || app.viewer?._isBranchTarget?.(b)
         || (app.program?.callersOf?.(b, 1)?.length > 0)
         || (app.program?.refSitesTo?.(b, 1n, 1)?.length > 0),
