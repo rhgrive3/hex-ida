@@ -1198,35 +1198,36 @@ test('REG-ARM-MAPPING-SYMBOL-NAME: ELF mapping symbols ($d, $x, $d.5) never name
   assert.match(real, /extern uint32 d_count;/, real);
 });
 
-// REG-STACK-GUARD-SLOT-NAME (PR #10074 corpus run, codefuse-arm64: 126
-// functions, e.g. 00289a98… test_calling_conventions, GOT slot 0x12FE8 named
-// `__stack_chk_guard`). The value of the guard's GOT slot was anonymised as
-// `global_12FE8`; main spelled it `stack_chk_guard`, whose declaration the C
-// closure owns. Expected: `stack_chk_guard`, compiled with the closure's
-// `__stack_chk_guard` backing; the address of the slot stays anonymous.
-test('REG-STACK-GUARD-SLOT-NAME: the value of the __stack_chk_guard GOT slot keeps the stack_chk_guard spelling', () => {
-  const GUARD = ['adrp x8, 0x220000', 'ldr x8, [x8, #0x438]', 'ldr x0, [x8]', 'ret'];
+// PR #10074 review (Devin 4964002372) on cfec103: spelling the value of a
+// global named `__stack_chk_guard` as `stack_chk_guard` (the closure-owned
+// alias whose storage is `static uint64 __stack_chk_guard =
+// (uintptr_t)&backing;`) is only right for a GOT slot. A direct read of the
+// guard object itself (`adrp; ldr x0, [x8, #off]; ret` on a zero-initialised
+// `__stack_chk_guard`) then returned the backing's ADDRESS instead of 0.
+// The name alone cannot tell the two apart, so the symbol stays anonymous
+// (`global_X`) in both forms. Expected: both read 0, as the machine code does.
+test('REG-STACK-GUARD-DIRECT-READ: a __stack_chk_guard read is never rewritten to the closure-owned GOT alias (Devin 4964002372)', () => {
   const sym = (a) => (BigInt(a) === 0x220438n ? '__stack_chk_guard' : null);
-  const code = textOf(run(GUARD, { name: 'read_guard', symbolFor: sym }));
-  assert.match(code, /\bstack_chk_guard\b/, code);
-  assert.match(code, /static uint64 __stack_chk_guard = \(uintptr_t\)&__hex_stack_chk_guard_backing;/, code);
-  assert.doesNotMatch(code, /\bglobal_220438\b/, code);
-  assert.doesNotMatch(code, /extern\s+\w+\s+(?:__)?stack_chk_guard\s*;/, code);
+  const DIRECT = ['adrp x8, 0x220000', 'ldr x0, [x8, #0x438]', 'ret'];
+  const VIA_SLOT = ['adrp x8, 0x220000', 'ldr x8, [x8, #0x438]', 'ldr x0, [x8]', 'ret'];
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-guard-'));
   try {
-    const src = path.join(dir, 'g.c');
-    fs.writeFileSync(src, `${code}\nint main(void) { return read_guard() == 0 ? 0 : 1; }\n`);
-    for (const cc of ['clang-18', 'gcc']) {
-      const exe = path.join(dir, `g-${cc}`);
-      const b = spawnSync(cc, ['-O2', '-Werror=implicit-function-declaration', '-Werror=int-conversion', '-o', exe, src], { encoding: 'utf8' });
-      if (b.error?.code === 'ENOENT') continue;
-      assert.equal(b.status, 0, `${cc}:\n${b.stderr}\n${code}`);
-      assert.equal(spawnSync(exe).status, 0, `${cc} run:\n${code}`);
+    for (const [label, lines] of [['direct', DIRECT], ['via-slot', VIA_SLOT]]) {
+      const code = textOf(run(lines, { name: 'read_guard', symbolFor: sym }));
+      assert.doesNotMatch(code, /\bstack_chk_guard\b/, `${label}:\n${code}`);
+      assert.match(code, /\bglobal_220438\b/, `${label}:\n${code}`);
+      const src = path.join(dir, `${label}.c`);
+      fs.writeFileSync(src, `${code}\nint main(void) { return read_guard() == 0 ? 0 : 1; }\n`);
+      let compiled = 0;
+      for (const cc of ['clang-18', 'gcc']) {
+        const exe = path.join(dir, `${label}-${cc}`);
+        const b = spawnSync(cc, ['-O2', '-Werror=implicit-function-declaration', '-Werror=int-conversion', '-o', exe, src], { encoding: 'utf8' });
+        if (b.error?.code === 'ENOENT') continue;
+        compiled += 1;
+        assert.equal(b.status, 0, `${label} ${cc}:\n${b.stderr}\n${code}`);
+        assert.equal(spawnSync(exe).status, 0, `${label} ${cc}: the zero-initialised guard must read 0\n${code}`);
+      }
+      assert.ok(compiled > 0, 'a host C compiler (clang-18 or gcc) is required');
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-  // Negative controls: only the exact `__stack_chk_guard` symbol, and only as a value.
-  const other = textOf(run(GUARD, { name: 'read_other', symbolFor: (a) => (BigInt(a) === 0x220438n ? 'stack_chk_guard' : null) }));
-  assert.match(other, /\bglobal_220438\b/, other);
-  const addr = textOf(run(['adrp x0, 0x220000', 'add x0, x0, #0x438', 'ret'], { name: 'guard_addr', symbolFor: sym }));
-  assert.match(addr, /&global_220438/, addr);
 });

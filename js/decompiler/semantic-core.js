@@ -30,7 +30,6 @@ import {
   isFunctionAddressTarget,
   isReservedFunctionAddressName,
   isReservedGlobalSymbolName,
-  isStackGuardSlotValueName,
   renderableSymbolName,
   mergeRenderedGlobalLedger,
   mixedWidthStorageBytes,
@@ -1948,7 +1947,7 @@ export function renderMemoryLocation(loc, inst, ctx) {
       || ctx.forceUnnamedValueGlobals?.has?.(addrKey) === true;
     const name = forceUnnamed ? null : renderableSymbolName(ctx.opts.symbolFor?.(loc.address));
     const rawSafe = name ? safeIdent(name, '') : '';
-    const safe = isStackGuardSlotValueName(name, rawSafe) || !isDisallowedGlobalSymbol(rawSafe, ctx) ? rawSafe : '';
+    const safe = isDisallowedGlobalSymbol(rawSafe, ctx) ? '' : rawSafe;
     const rendered = safe || fallback;
     // REG-NAMED-GLOBAL-STORAGE / REG-GLOBAL-WINDOW-ALIAS: see rendered-globals.js.
     recordRenderedGlobalValue(ctx.renderedGlobalLedger, rendered, loc.address, loc.size ?? inst?.size);

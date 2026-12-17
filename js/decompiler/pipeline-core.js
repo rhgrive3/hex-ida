@@ -9,7 +9,6 @@ import {
   isFunctionAddressTarget,
   isReservedFunctionAddressName,
   isReservedGlobalSymbolName,
-  isStackGuardSlotValueName,
   renderableSymbolName,
   mixedWidthStorageBytes,
   publishRenderedGlobals,
@@ -1140,7 +1139,7 @@ function memoryLocation(inst, state) {
       || state.forceUnnamedValueGlobals?.has?.(addrBig) === true;
     const name = forceUnnamed ? null : renderableSymbolName(state.opts?.symbolFor?.(loc.address));
     const rawSafe = name ? safeIdent(name, '') : '';
-    const safe = isStackGuardSlotValueName(name, rawSafe) || !isDisallowedGlobalSymbol(rawSafe, state) ? rawSafe : '';
+    const safe = isDisallowedGlobalSymbol(rawSafe, state) ? '' : rawSafe;
     const text = safe || fallback;
     const size = Number(loc.size ?? inst?.size ?? 0) || 0;
     return { kind: 'global', key: loc.key, address: loc.address, name: text, text, size };

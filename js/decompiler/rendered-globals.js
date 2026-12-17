@@ -156,23 +156,11 @@ export function mergeRenderedGlobalLedger(dst, src) {
 }
 
 export const RESERVED_GLOBAL_SYMBOL_NAMES = RESERVED_C_POSIX_GLOBAL_NAMES;
-
-/*
- * REG-STACK-GUARD-SLOT-NAME (PR #10074 corpus run, codefuse-arm64: 126
- * functions, e.g. 00289a98… test_calling_conventions, GOT slot 0x12FE8 named
- * `__stack_chk_guard`).  `stack_chk_guard` is in the reserved set so nothing
- * else is ever declared under it, but the value loaded from the guard's GOT
- * slot has always been spelled `stack_chk_guard`, and the C closure owns that
- * spelling (`static uint64 __stack_chk_guard = (uintptr_t)&backing;` plus
- * `#define stack_chk_guard __stack_chk_guard`).  Anonymising it as
- * `global_12FE8` lost the name for no semantic gain, so a global VALUE named
- * by the `__stack_chk_guard` symbol keeps that spelling.  Addresses are not
- * covered: the closure declares no object whose address that name could be.
- * Regression: tests/reg-named-global-storage.test.mjs ("stack guard slot").
- */
-export function isStackGuardSlotValueName(raw, rendered) {
-  return raw === '__stack_chk_guard' && rendered === 'stack_chk_guard';
-}
+// `stack_chk_guard` / `__stack_chk_guard` stay reserved even for a symbol of
+// that name: the closure's `stack_chk_guard` alias models a GOT slot holding
+// the guard's address, while a direct read of the guard object needs its value;
+// the name cannot tell the two apart (PR #10074 review, Devin 4964002372).
+// Regression: tests/reg-named-global-storage.test.mjs (REG-STACK-GUARD-DIRECT-READ).
 
 /*
  * REG-ARM-MAPPING-SYMBOL-NAME (PR #10074 corpus run, codefuse-arm64: 44
