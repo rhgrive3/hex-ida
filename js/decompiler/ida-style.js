@@ -3955,20 +3955,46 @@ function idaStyleCore(lines, options) {
   // function-pointer shadows `void (*x)(void) = 0;`, or single-stmt `if (c) { T v = ...; }`),
   // causing invalid C (`x >> 1` on `int *` or braceless decl). Route only
   // chunks that actually contain a depth >= 2 declaration through the JS pass.
+  //
+  // PR #10074 nightly regression (tests/wasm-phase15-ida-style-full-parity
+  // "full pipeline ... SUM: expected ida_style_full WASM call"): routing EVERY
+  // depth >= 2 declaration through JS sent ordinary loop bodies such as
+  // `do { uint32_t w10 = ...; x9 += w10; ... }` (byte-identical in both
+  // engines) down the slower micro-pass path. Only the two shapes the WASM core
+  // gets wrong go to JS: a nested declaration that shadows a parameter or
+  // another declaration of the function (A-NEW-6 / A-R2-6, `(uintptr_t)` cast
+  // stripped), and a declaration that is the only statement of its block
+  // (A-NEW-7, braces elided). Single-line inline blocks keep the old rule.
+  // Regressions: tests/reg-ida-nested-decl-kind.test.mjs and
+  // tests/wasm-phase15-ida-style-full-parity.test.mjs.
   const hasNestedBodyDecl = (() => {
     const lex = { inBlockComment: false, inString: '' };
     let depth = 0;
     let seenSig = false;
+    const declNamesOf = (code) => {
+      const body = stripLineCommentsForDeclCheck(code).replace(/;\s*$/, '');
+      const names = [];
+      for (const seg of splitTop(body, ',')) {
+        const fp = /\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/.exec(seg);
+        if (fp) { names.push(fp[1]); continue; }
+        const lhs = seg.split('=')[0].replace(/\[[^\]]*\]/g, ' ');
+        const m = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(lhs.trim());
+        if (m) names.push(m[1]);
+      }
+      return names;
+    };
+    const info = [];
+    const nameCounts = new Map();
+    const bump = (n) => nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
     for (let i = 0; i < rawLinesArr.length; i++) {
       const item = rawLinesArr[i];
       const raw = lineText(item);
       const trimmed = raw.trim();
-      if (!lex.inBlockComment && !lex.inString && trimmed.startsWith('#')) continue;
+      if (!lex.inBlockComment && !lex.inString && trimmed.startsWith('#')) { info.push(null); continue; }
       if (item && typeof item === 'object' && item.kind === 'sig') { seenSig = true; depth = 0; }
       const prevDepth = depth;
       const { open, close, leadingCloses } = countCodeBraces(raw, lex);
       const effDepth = Math.max(0, prevDepth - leadingCloses);
-      if (effDepth >= 2 && looksLikeBodyDeclLine(trimmed)) return true;
       // Single-line inline block: e.g. `if (x > 1) { int *x = (int *)0; consume(...); }`
       if (open > 0 && prevDepth + open >= 2 && trimmed.includes(';')) {
         const firstOpen = trimmed.indexOf('{');
@@ -3979,8 +4005,36 @@ function idaStyleCore(lines, options) {
           if (st && looksLikeBodyDeclLine(`${st};`)) return true;
         }
       }
+      let decl = null;
+      if (effDepth >= 1 && looksLikeBodyDeclLine(trimmed)) {
+        decl = declNamesOf(trimmed);
+        for (const n of decl) bump(n);
+      } else if (effDepth === 0 && !trimmed.endsWith(";") && (open > 0 || /\)\s*$/.test(trimmed))) {
+        // Parameters of a signature line count as outer declarations.
+        const lp = trimmed.indexOf('(');
+        const rp = trimmed.lastIndexOf(')');
+        if (lp > 0 && rp > lp) {
+          for (const n of declNamesOf(trimmed.slice(lp + 1, rp))) bump(n);
+        }
+      }
+      info.push({ trimmed, effDepth, decl });
       depth = Math.max(0, prevDepth + open - close);
       if (seenSig && depth === 0 && close > 0) seenSig = false;
+    }
+    const codeNeighbor = (i, step) => {
+      for (let j = i + step; j >= 0 && j < info.length; j += step) {
+        const x = info[j];
+        if (!x) continue;
+        const t = stripLineCommentsForDeclCheck(x.trimmed).trim();
+        if (t) return t;
+      }
+      return '';
+    };
+    for (let i = 0; i < info.length; i++) {
+      const x = info[i];
+      if (!x || !x.decl || x.effDepth < 2) continue;
+      if (x.decl.some((n) => (nameCounts.get(n) || 0) > 1)) return true;
+      if (codeNeighbor(i, -1).endsWith('{') && codeNeighbor(i, 1).startsWith('}')) return true;
     }
     return false;
   })();
@@ -18381,6 +18435,149 @@ function pruneUnusedGlobalDefines(lines) {
   return lines.filter((_, idx) => !drop.has(idx));
 }
 
+/**
+ * REG-IDA-OWN-PROTOTYPE-VOID-PTR (PR #10074 corpus regression; codefuse-arm64
+ * 19099889d5a3... and 63fda1558250... `param_shmget_shmat`).
+ *
+ * The IR printer declares an unheadered callee by the width it observed
+ * (`extern uint64_t shmat();`), while the pointer passes (ida-pointers
+ * ALLOC_FUNCS / CHAR_PTR_RET_FUNCS, and their C++ twins in the WASM core) type
+ * the receiving local from libc knowledge (`void *sv_56;`). The lifted
+ * function then contained `sv_56 = shmat(sv_44, 0, 0);`, an int-to-pointer
+ * assignment that is a constraint violation (clang: -Wint-conversion error),
+ * so the whole function stopped compiling. Expected:
+ * `sv_56 = (void *)(uintptr_t)shmat(sv_44, 0, 0);`, the explicit conversion of
+ * the returned x0 bits that the integer prototype makes necessary.
+ *
+ * The pointer passes only see the function body, so the reconciliation runs
+ * here, where the output's own prototypes and the body are both visible. It
+ * only touches a full-statement `lhs = callee(...)` (or a pointer
+ * declarator's `= callee(...)` initializer) where every top-level declaration
+ * of `callee` in this output returns an integer type and every declaration of
+ * `lhs` in the enclosing function is an object pointer; anything ambiguous is
+ * left alone. Regression: tests/reg-ida-own-prototype-void-ptr.test.mjs.
+ */
+function castOwnIntegerCallsIntoPointerLocals(lines) {
+  if (!Array.isArray(lines) || lines.length === 0) return lines;
+  const textOf = (l) => (typeof l === 'string' ? l : String(l?.text ?? ''));
+  const isTopLevel = (l) => (typeof l === 'string' ? !/^\s/.test(l) : (l?.indent ?? 0) === 0);
+  const INT_RET_RE = /^(?:(?:unsigned|signed)\s+)?(?:long\s+long(?:\s+int)?|long(?:\s+int)?|short(?:\s+int)?|int|char|u?int(?:8|16|32|64|ptr|max)_t|u?int(?:8|16|32|64)|size_t|ssize_t|ptrdiff_t)$|^(?:unsigned|signed)$/;
+  const NOT_TYPE_START = new Set(['return', 'goto', 'case', 'default', 'else', 'do', 'if', 'while', 'for', 'switch', 'sizeof', 'break', 'continue', 'typedef']);
+  const intRetFns = new Set();
+  const otherRetFns = new Set();
+  for (const l of lines) {
+    if (!isTopLevel(l)) continue;
+    const t = textOf(l).trim();
+    if (!t || t[0] === '#' || /^typedef\b/.test(t) || t.includes('(*') || t.includes('( *')) continue;
+    const m = /^((?:[A-Za-z_][A-Za-z0-9_]*\s+|\*\s*)+?)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(t);
+    if (!m) continue;
+    const ret = m[1].replace(/\b(?:extern|static|inline|__inline__|__inline|const|volatile)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!ret.includes('*') && INT_RET_RE.test(ret)) intRetFns.add(m[2]);
+    else otherRetFns.add(m[2]);
+  }
+  for (const n of otherRetFns) intRetFns.delete(n);
+  if (intRetFns.size === 0) return lines;
+  const hasUintptr = lines.some((l) => /^\s*#\s*include\s*<stdint\.h>/.test(textOf(l)) || /\buintptr_t\b/.test(textOf(l)));
+  const castText = hasUintptr ? '(void *)(uintptr_t)' : '(void *)';
+  // Declarators of one declaration / parameter list: name -> 'ptr' | 'other'.
+  const declaratorsOf = (code) => {
+    const out = [];
+    const body = code.replace(/;\s*(?:\/\/.*|\/\*.*\*\/)?\s*$/, '');
+    if (body === code) return null;
+    const segs = splitTop(body, ',');
+    const first = segs[0];
+    const eq0 = first.indexOf('=');
+    const head = eq0 >= 0 ? first.slice(0, eq0) : first;
+    const nm = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$/.exec(head.trimEnd());
+    if (!nm) return null;
+    const prefix = head.slice(0, nm.index);
+    const typePart = prefix.replace(/\*/g, ' ').trim();
+    if (!typePart || /[^A-Za-z0-9_\s]/.test(typePart)) return null;
+    if (NOT_TYPE_START.has(typePart.split(/\s+/)[0])) return null;
+    const segInfo = (seg, isFirst) => {
+      const eq = seg.indexOf('=');
+      const d = (eq >= 0 ? seg.slice(0, eq) : seg).trim();
+      const init = eq >= 0 ? seg.slice(eq + 1).trim() : null;
+      if (/[(\[]/.test(d)) return { name: null, kind: 'other', init };
+      const dm = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(d);
+      if (!dm) return { name: null, kind: 'other', init };
+      const stars = isFirst ? /\*\s*(?:const\s*)?$/.test(prefix) : /^\s*\*/.test(d);
+      return { name: dm[1], kind: stars ? 'ptr' : 'other', init };
+    };
+    for (let i = 0; i < segs.length; i++) out.push(segInfo(segs[i], i === 0));
+    return out;
+  };
+  const wrapCall = (rhs) => {
+    const cm = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhs);
+    if (!cm || !intRetFns.has(cm[1])) return null;
+    const close = matchParen(rhs, cm[0].length - 1);
+    if (close !== rhs.length - 1) return null;
+    return `${castText}${rhs}`;
+  };
+  let out = null;
+  const n = lines.length;
+  for (let i = 0; i < n; i++) {
+    // A function body: a top-level `{` (Allman) or a top-level line ending in `{`.
+    const t0 = textOf(lines[i]).trim();
+    if (!isTopLevel(lines[i]) || !t0.endsWith('{') || t0.startsWith('#') || /^(?:typedef|struct|union|enum)\b/.test(t0)) continue;
+    const sigText = t0 === '{' ? (i > 0 ? textOf(lines[i - 1]).trim() : '') : t0.slice(0, -1).trim();
+    if (!/\)\s*$/.test(sigText)) continue;
+    let end = -1;
+    for (let j = i + 1; j < n; j++) {
+      if (isTopLevel(lines[j]) && /^\}/.test(textOf(lines[j]).trim())) { end = j; break; }
+    }
+    if (end < 0) break;
+    const kinds = new Map();
+    const note = (name, kind) => {
+      if (!name) return;
+      const prev = kinds.get(name);
+      kinds.set(name, prev && prev !== kind ? 'ambiguous' : kind);
+    };
+    const lp = sigText.indexOf('(');
+    if (lp >= 0) {
+      const params = sigText.slice(lp + 1, sigText.lastIndexOf(')'));
+      for (const p of splitTop(params, ',')) {
+        const d = declaratorsOf(`${p.trim()};`);
+        if (d && d.length === 1) note(d[0].name, d[0].kind);
+      }
+    }
+    const declsByLine = new Map();
+    for (let j = i + 1; j < end; j++) {
+      const d = declaratorsOf(textOf(lines[j]).trim());
+      if (!d) continue;
+      declsByLine.set(j, d);
+      for (const x of d) note(x.name, x.kind);
+    }
+    for (let j = i + 1; j < end; j++) {
+      const l = lines[j];
+      const text = textOf(l);
+      const lead = text.slice(0, text.length - text.trimStart().length);
+      const body = text.trim();
+      let next = null;
+      const am = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?!=)/.exec(body);
+      const semi = /;\s*(?:\/\/.*|\/\*.*\*\/)?\s*$/.exec(body);
+      if (am && semi && kinds.get(am[1]) === 'ptr' && !declsByLine.has(j)) {
+        const rhs = body.slice(am[0].length, semi.index).trim();
+        const wrapped = wrapCall(rhs);
+        if (wrapped) next = `${lead}${body.slice(0, am[0].length)}${wrapped}${body.slice(semi.index)}`;
+      } else if (declsByLine.has(j) && semi) {
+        const d = declsByLine.get(j);
+        if (d.length === 1 && d[0].kind === 'ptr' && kinds.get(d[0].name) === 'ptr' && d[0].init) {
+          const eq = body.indexOf('=');
+          const rhs = body.slice(eq + 1, semi.index).trim();
+          const wrapped = wrapCall(rhs);
+          if (wrapped) next = `${lead}${body.slice(0, eq + 1)} ${wrapped}${body.slice(semi.index)}`;
+        }
+      }
+      if (next === null || next === text) continue;
+      if (!out) out = lines.slice();
+      out[j] = typeof l === 'string' ? next : { ...l, text: typeof l?.text === 'string' && !/^\s/.test(l.text) ? next.trimStart() : next };
+    }
+    i = end;
+  }
+  return out ?? lines;
+}
+
 function ensureStringHeaderForMemset(lines) {
   if (!Array.isArray(lines) || lines.length === 0) return lines;
   const usesObj = lines.some((x) => x !== null && typeof x === 'object');
@@ -18423,7 +18620,7 @@ export function liftReexecutableLines(lines, options = {}) {
       cleanupReexecutableCasts(foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(res.lines)))),
     ),
   );
-  const withStrHdr = ensureStringHeaderForMemset(finalLines);
+  const withStrHdr = ensureStringHeaderForMemset(castOwnIntegerCallsIntoPointerLocals(finalLines));
   const rawText = withStrHdr.map((l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''))).join('\n');
   const ugRes = rewriteUniformGlobalBuffers(rawText, { fileBytes: options.fileBytes ?? null, sections: options.sections ?? null });
   if (ugRes.changed) {

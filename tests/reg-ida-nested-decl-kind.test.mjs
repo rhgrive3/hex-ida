@@ -339,3 +339,53 @@ test('REG-IDA-NESTED-DECL-KIND / A-R2-6: single-line inline block shadow and fun
   }
 });
 
+
+test('REG-IDA-NESTED-DECL-KIND / PR #10074 nightly parity: only shadowing or sole-statement nested declarations leave the WASM core', async () => {
+  const { resetAllTelemetry, getWasmCallCount } = await import('../js/core/wasm-telemetry.js');
+  // An ordinary loop-body declaration (the phase-15 SUM sample) is handled
+  // identically by both engines and must stay on the one-shot WASM core.
+  const sum = [
+    { kind: 'sig', indent: 0, text: 'uint64 sum_u32(uint64 x0, uint64 x1)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'decl', indent: 1, text: 'uint64 x8 = 0;' },
+    { kind: 'decl', indent: 1, text: 'uint64 x9 = 0;' },
+    { kind: 'ctrl', indent: 1, text: 'do {' },
+    { kind: 'decl', indent: 2, text: 'uint32_t w10 = *(uint32_t *)((uintptr_t)(x0) + (x8 << 2));' },
+    { kind: 'stmt', indent: 2, text: 'x9 = x9 + (uint64)w10;' },
+    { kind: 'stmt', indent: 2, text: 'x8 = x8 + 1;' },
+    { kind: 'ctrl', indent: 1, text: '} while (x8 < x1);' },
+    { kind: 'stmt', indent: 1, text: 'return x9;' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+  const jsOut = texts(idaStyleLines(sum, { _engine: 'js' }).lines);
+  resetAllTelemetry();
+  const defOut = texts(idaStyleLines(sum, {}).lines);
+  assert.ok(getWasmCallCount('ida_style_full') >= 1, 'a non-shadowing multi-statement nested declaration must use ida_style_full');
+  assert.deepEqual(defOut, jsOut);
+  // Negative controls: a shadowing declaration and a sole-statement block
+  // declaration still take the JS path.
+  const shadow = [
+    { kind: 'sig', indent: 0, text: 'uint64_t f(uint64_t x)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'ctrl', indent: 1, text: 'if (x > 1) {' },
+    { kind: 'decl', indent: 2, text: 'int *x = (int *)0;' },
+    { kind: 'stmt', indent: 2, text: 'consume((uintptr_t)x >> 1);' },
+    { kind: 'ctrl', indent: 1, text: '}' },
+    { kind: 'stmt', indent: 1, text: 'return x;' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+  const sole = [
+    { kind: 'sig', indent: 0, text: 'uint64_t g(uint64_t a1)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'ctrl', indent: 1, text: 'if (a1) {' },
+    { kind: 'decl', indent: 2, text: 'static int st_slot;' },
+    { kind: 'ctrl', indent: 1, text: '}' },
+    { kind: 'stmt', indent: 1, text: 'return a1;' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+  for (const [label, sample] of [['shadow', shadow], ['sole', sole]]) {
+    resetAllTelemetry();
+    idaStyleLines(sample, {});
+    assert.equal(getWasmCallCount('ida_style_full'), 0, `${label}: must be routed through the JS pass`);
+  }
+});

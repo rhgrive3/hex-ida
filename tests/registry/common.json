@@ -63,6 +63,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/reg-ida-own-prototype-void-ptr.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "tests/reg-ir-v2-unk-symbol-name.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
