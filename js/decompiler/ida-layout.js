@@ -175,6 +175,105 @@ function codeContainsIdent(code, name) {
   return false;
 }
 
+function stripCommentsForDeclCheck(text) {
+  let out = '';
+  let inQuote = '';
+  let inBlock = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inBlock) {
+      if (ch === '*' && next === '/') { inBlock = false; i++; }
+      continue;
+    }
+    if (inQuote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) { out += text[++i]; continue; }
+      if (ch === inQuote) inQuote = '';
+      continue;
+    }
+    if (ch === '/' && next === '/') break;
+    if (ch === '/' && next === '*') { inBlock = true; i++; continue; }
+    if (ch === '"' || ch === "'") inQuote = ch;
+    out += ch;
+  }
+  return out.trim();
+}
+
+function skipBalancedParen(s, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < s.length; i++) {
+    if (s[i] === '(') depth++;
+    else if (s[i] === ')') {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+const DECL_ONLY_LEAD_RE = /^(?:(?:typedef|static|extern|register|auto|_Thread_local|__thread|const|volatile|restrict|__restrict|__restrict__|_Atomic|unsigned|signed|struct|union|enum|__auto_type)\b|(?:_Static_assert|static_assert|typeof|__typeof__|__typeof|typeof_unqual)\s*\()/;
+const CUSTOM_DECL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:\[|=|;|,)/;
+const CUSTOM_DECL_PTR_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*(?:(?:const|volatile|restrict|__restrict|__restrict__)\b\s*)*)+[A-Za-z_][A-Za-z0-9_]*\s*(?:\[|=|;|,)/;
+const CUSTOM_DECL_FNPTR_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)*[\s*]+\(\s*\*+\s*[A-Za-z_][A-Za-z0-9_]*\s*\)\s*\(/;
+const BINARY_MUL_STMT_RE = /^[A-Za-z_][A-Za-z0-9_]*\s+\*\s+[A-Za-z_][A-Za-z0-9_]*\s*;$/;
+
+/**
+ * Recognizes C11/GNU declaration-shaped statements (including `_Alignas(...)`,
+ * `__attribute__((...))`, `_Thread_local`, `_Atomic`, `typedef`, `static`,
+ * `const`, `volatile`, `register`, `struct`/`union`/`enum`, `_Static_assert`,
+ * `typeof(...)`, and custom-typedef declarators) that are invalid directly
+ * under a braceless `if`/`else`/`while`/`for` and must not have their block
+ * scope unwrapped.
+ *
+ * Regression: REG-IDA-NESTED-DECL-KIND / A-NEW-7 — `if (a1) { _Alignas(16) uint8_t buf[16]; }`
+ * previously had its braces elided into invalid C because `demoteNestedDeclKinds`
+ * demoted the depth-2 decl to `kind: 'stmt'` and `parseLocalDecl` did not parse
+ * `_Alignas(...)`.
+ */
+export function looksLikeDeclarationStmt(rawText) {
+  let code = stripCommentsForDeclCheck(String(rawText ?? ''));
+  if (!code || !code.endsWith(';')) return false;
+  let sawDeclOnlyPrefix = false;
+  for (let guard = 0; guard < 16; guard++) {
+    const ext = /^__extension__\b\s*/.exec(code);
+    if (ext) {
+      code = code.slice(ext[0].length);
+      continue;
+    }
+    const align = /^_Alignas\s*\(/.exec(code);
+    if (align) {
+      const end = skipBalancedParen(code, align[0].length - 1);
+      if (end < 0) return true;
+      sawDeclOnlyPrefix = true;
+      code = code.slice(end).trimStart();
+      continue;
+    }
+    const attr = /^__attribute__?\s*\(/.exec(code);
+    if (attr) {
+      const end = skipBalancedParen(code, attr[0].length - 1);
+      if (end < 0) return false;
+      code = code.slice(end).trimStart();
+      continue;
+    }
+    break;
+  }
+  if (sawDeclOnlyPrefix) return true;
+  if (!code || code === ';') return false;
+  if (CONTROL_FLOW_START_RE.test(code) || INLINE_ASM_RE.test(code) && /^(?:__asm__|__asm|asm)\b/.test(code)) return false;
+  if (/^[A-Za-z_][A-Za-z0-9_]*\s*:/.test(code)) return false;
+  if (DECL_ONLY_LEAD_RE.test(code)) return true;
+  const leadWord = /^([A-Za-z_][A-Za-z0-9_]*)\b/.exec(code)?.[1];
+  if (leadWord && KNOWN_TYPES.has(leadWord)) {
+    const rest = code.slice(leadWord.length).trimStart();
+    if (rest && (rest[0] === '*' || rest[0] === '(' || /^[A-Za-z_]/.test(rest))) return true;
+  }
+  if (CUSTOM_DECL_IDENT_RE.test(code)) return true;
+  if (CUSTOM_DECL_PTR_RE.test(code) && !BINARY_MUL_STMT_RE.test(code)) return true;
+  if (CUSTOM_DECL_FNPTR_RE.test(code)) return true;
+  return false;
+}
+
 /**
  * Parses a top-level local variable declaration statement.
  * Returns null if the line is not a recognized local declaration.
@@ -558,7 +657,19 @@ export function polishLayout(recs, options = {}) {
     if (!recs[i] || typeof recs[i] !== 'object') return null;
   }
 
-  const wasmRes = polishLayoutWasm(recs, options);
+  // REG-IDA-NESTED-DECL-KIND / A-NEW-7: pre-built WASM hex_layout_polish only
+  // checks `kind === 'decl' || parseLocalDecl(r)` during brace elision and
+  // redundant-else unwrapping. When a demoted/stmt-kind declaration uses C11
+  // or GNU specifiers (`_Alignas(...)`, `__attribute__((...))`, `typedef`,
+  // `_Thread_local`, `_Atomic`, `_Static_assert`, `struct`/`union`/`enum`,
+  // custom typedef pointers, etc.) not recognized by WASM's `parseLocalDecl`,
+  // fall back to JS layout so enclosing braces are never elided into invalid C.
+  const hasWasmOpaqueDecl = Boolean(options?.elideBraces) && recs.some((rec) => {
+    const r = /** @type {{ blank?: boolean, removed?: boolean, kind?: string, code?: string }} */ (rec);
+    return r && !r.blank && !r.removed && r.kind !== 'decl'
+      && looksLikeDeclarationStmt(r.code) && !parseLocalDecl(r);
+  });
+  const wasmRes = hasWasmOpaqueDecl ? undefined : polishLayoutWasm(recs, options);
   if (wasmRes !== undefined) return wasmRes;
 
   const prevCache = activeDeclCache;
@@ -1928,7 +2039,7 @@ function isSimpleSingleStmt(r) {
   if (!c || c === '{' || c === '}' || c === ';') return false;
   if (c.includes('{') || c.includes('}')) return false;
   if (NESTED_OR_UNSAFE_STMT_RE.test(c)) return false;
-  if (r.kind === 'decl' || parseLocalDecl(r)) return false;
+  if (r.kind === 'decl' || parseLocalDecl(r) || looksLikeDeclarationStmt(c)) return false;
   return c.endsWith(';') && c.indexOf(';') === c.length - 1;
 }
 
@@ -1955,7 +2066,7 @@ function consumeOneStmt(stmts, pos, indent) {
   const c = r.code.trim();
   if (!c || c === '{' || c === '}') return null;
   if (LABEL_RE.test(c) || CASE_OR_DEFAULT_RE.test(c)) return null;
-  if (r.kind === 'decl' || parseLocalDecl(r)) return null;
+  if (r.kind === 'decl' || parseLocalDecl(r) || looksLikeDeclarationStmt(c)) return null;
 
   // Simple statement
   if (isSimpleSingleStmt(r)) {
@@ -2302,7 +2413,7 @@ function dropRedundantElseAfterTerminator(body) {
             let hasLocalDecl = false;
             for (let k = openIdx + 1; k < closeIdx; k++) {
               const rk = cur[k];
-              if (!rk.blank && rk.indent === r.indent + 1 && (rk.kind === 'decl' || parseLocalDecl(rk))) {
+              if (!rk.blank && rk.indent === r.indent + 1 && (rk.kind === 'decl' || parseLocalDecl(rk) || looksLikeDeclarationStmt(rk.code))) {
                 hasLocalDecl = true;
                 break;
               }

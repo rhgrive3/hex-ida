@@ -1,3 +1,4 @@
+import { isUnmappedFileRegion } from '../../binary/region-lookup.js';
 import { classifyFunction, discoverSubsystems } from '../../recognition/classifier.js';
 import { recognitionVendorContext } from '../library-code.js';
 import { assertAnalysisSnapshot } from './snapshot.js';
@@ -103,7 +104,38 @@ function queryEnvelope(snapshot, value, completeness, status = {}, page = null) 
   });
 }
 
+/**
+ * REG-UI-UNMAPPED-STRINGS: an ELF section without SHF_ALLOC (.shstrtab,
+ * .strtab, ...) is listed with vmAddr 0 and no read/write/exec permission. Its
+ * strings have no memory address: prog.elf's Strings tab opened with
+ * ".rodata 0x00000001", ".text 0x00000009", ... (section names from .shstrtab,
+ * shown as if they were addresses) ahead of the program's own strings. Such
+ * regions are scanned last and rendered with their file offset.
+ * Regression: tests/reg-ui-unmapped-strings.test.mjs.
+ */
+export { isUnmappedFileRegion };
+
+/** REG-UI-UNMAPPED-STRINGS: file offset of a string from a non-loaded section. */
+export function unmappedStringFileOffset(item) {
+  try {
+    const region = item?.region;
+    if (region?.fileOffset == null || item?.addr == null) return null;
+    if (typeof item.addr === 'boolean' || typeof region.fileOffset === 'boolean' || typeof region.vmAddr === 'boolean') return null;
+    if (typeof item.addr === 'string' && item.addr.trim() === '') return null;
+    if (typeof region.fileOffset === 'string' && region.fileOffset.trim() === '') return null;
+    if (typeof region.vmAddr === 'string' && region.vmAddr.trim() === '') return null;
+    const addr = BigInt(item.addr);
+    const vmAddr = BigInt(region.vmAddr ?? 0n);
+    const fileOffset = BigInt(region.fileOffset);
+    const delta = addr - vmAddr;
+    if (delta < 0n) return null;
+    const off = fileOffset + delta;
+    return off >= 0n ? off : null;
+  } catch { return null; }
+}
+
 function stringPriority(region) {
+  if (isUnmappedFileRegion(region)) return 3;
   const section = region?.section || '';
   if (region?.cstrings || /^__(cstring|objc_methname|objc_classname|swift5_reflstr|oslogstring)$/.test(section)) return 0;
   if (/string|objc_method|objc_class|ustring/i.test(section)) return 1;

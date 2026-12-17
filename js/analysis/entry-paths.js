@@ -72,7 +72,11 @@ export function findEntryPaths(program, nameOf, target, { maxDepth = 8, maxNodes
   };
   const paths = hits.map((h) => ({ kind: h.entry.kind, ja: h.entry.ja, en: h.entry.en, nodes: chain(h.addr) }));
   if (!paths.length) {
-    for (const r of roots) paths.push({ kind: 'root', ja: '呼び出し元なし', en: 'No direct caller', nodes: chain(r) });
+    // REG-UI-ENTRY-ROOT-LABEL: this label names the chain's first node. The
+    // old "No direct caller" was shown as `No direct caller  _start → div7` on
+    // div7's Calls tab, right above "Callers (1): _start", and read as if div7
+    // had no caller. Regression: tests/entry-paths.test.mjs.
+    for (const r of roots) paths.push({ kind: 'root', ja: '呼び出し元のない関数から', en: 'From a function nothing calls', nodes: chain(r) });
   }
   return { paths, complete };
 }

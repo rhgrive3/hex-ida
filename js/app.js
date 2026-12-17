@@ -5,7 +5,7 @@
  * store・worker・ビューアと、画面の枠（タイトルバー、ツールバー、状態表示）、
  * それに panels.js のシート群をつなぐ。
  */
-import { regionContainingAddress } from './binary/region-lookup.js';
+import { fileBackedRegionForAddress, isUnmappedFileRegion, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import { Store, loadPrefs, savePrefs } from './state.js';
 import { scanBinaryRegionsCrypto } from './analysis/crypto-entropy.js';
 import { initHexEngineWasmAsync, getHexEngineStatus } from './core/hex-engine-bridge.js';
@@ -1251,7 +1251,7 @@ export class App {
     this.viewer.setSymbols(this.symbols);   // 解説を作り直させる
     // Semantic Model は言語に依存しないので、見出しだけ作り直せばよい
     if (this.semantic) {
-      this.viewer.setBlockOverlay(this.semantic.regionId, buildOverlay(this.semantic.model));
+      this.viewer.setBlockOverlay(this.semantic.regionId, buildOverlay(this.semantic.model), this.semantic.model);
     }
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
       document.dispatchEvent(new CustomEvent('hex:language-changed', { detail: { lang: l } }));
@@ -1300,6 +1300,7 @@ export class App {
       this.recognitionKnowledgeRev = 0;
       this.recognitionBusyKnowledgeRev = -1;
       this.program = null;
+      this.viewer?.setProgram?.(null);
       this.programScan = null;
       this.programKey = null;
       this._programBusyControl?.controller?.abort?.('program-reset');
@@ -1528,7 +1529,7 @@ export class App {
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
     if(this.program&&this.programKey===key&&this.program.gen===this.symbols.gen)return this.program;
-    if(this.programScan&&this.programKey===key){this.program=new ProgramIndex(this.programScan,this.symbols,primary);return this.program;}
+    if(this.programScan&&this.programKey===key){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (this._programBusyControl && !this._programBusyControl.controller.signal.aborted) {
         return waitForAppProducer(this._programBusyControl, signal);
@@ -1610,11 +1611,12 @@ export class App {
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+      this.programScan=merged;this.programKey=key;this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);this.viewer?.setProgram?.(this.program);
       await this.recoverRangeAppleMetadata({ signal: controller.signal });
       throwIfAborted();
       if (epoch !== this.backend.gen) return null;
       this.program = new ProgramIndex(merged, this.symbols, this.codeRegion() || primary);
+      this.viewer?.setProgram?.(this.program);
       if(this.symbols?.funcs?.length>0 && !controller.signal.aborted){
         const fmt=String(this.store.get('fileInfo')?.formatId||this.store.get('fileInfo')?.format||'').toLowerCase();
         const arch=String(this.store.get('architecture')||this.currentSlice?.()?.capability?.architecture||'').toLowerCase();
@@ -1636,6 +1638,7 @@ export class App {
               await runLocalHexSigScan(this);
               if (!controller.signal.aborted && epoch === this.backend.gen) {
                 this.program=new ProgramIndex(merged,this.symbols,this.codeRegion()||primary);
+                this.viewer?.setProgram?.(this.program);
               }
             }catch{ recordFallback('app:catch_L1608');/* optional signature pack */}
           }
@@ -1785,6 +1788,7 @@ export class App {
      * 走査は速いので、文字列が入りうる区画は全部見る（合計のバイト数だけ見張る）。
      */
     const priority = (r) => {
+      if (isUnmappedFileRegion(r)) return 3;
       const s = r.section || '';
       if (r.cstrings || /^__(cstring|objc_methname|objc_classname|swift5_reflstr|oslogstring)$/.test(s)) return 0;
       if (/string|objc_method|objc_class|ustring/i.test(s)) return 1;
@@ -2008,7 +2012,7 @@ export class App {
       }
       if(seq===this._analyzeSeq && this._presentationMatchesFunction(range.start)){
         this.semantic={regionId:region.id,model:out.model,result:out};
-        if(this.store.get('currentRegion')===region)this.viewer.setBlockOverlay(region.id,buildOverlay(out.model));
+        if(this.store.get('currentRegion')===region)this.viewer.setBlockOverlay(region.id,buildOverlay(out.model),out.model);
       }
       return out;
     } catch { return null; }
@@ -2124,6 +2128,22 @@ export class App {
     });
 
     wrap.append(icon, main, cancelBtn);
+    // REG-UI-AUTO-HUD-DISMISS: on a 390px phone the finished card
+    // ("Auto-analysis done · Names 13 / 13") sat over the code listing for 5 s
+    // with no way to dismiss it. A finished card now hides on tap.
+    wrap.addEventListener?.('click', (event) => {
+      if (event?.target === cancelBtn || cancelBtn.contains?.(event?.target)) return;
+      this._dismissFinishedAutoHud();
+    });
+    wrap.addEventListener?.('keydown', (event) => {
+      if (!this._autoHudFinishedKey) return;
+      if (event?.metaKey || event?.ctrlKey || event?.altKey) return;
+      if (event?.key === 'Enter' || event?.key === ' ' || event?.key === 'Escape') {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        this._dismissFinishedAutoHud();
+      }
+    });
     if (body) {
       body.appendChild(wrap);
     } else if (this.dom.stRight && this.dom.stRight.parentElement === footer && typeof footer.insertBefore === 'function') {
@@ -2192,9 +2212,11 @@ export class App {
     const finishedKey = (model.done || model.cancelled)
       ? `${state?.binaryKey ?? ''}:${state?.generation ?? ''}:${model.done ? 'done' : 'cancelled'}`
       : null;
+    this._autoHudFinishedKey = finishedKey;
     if (!finishedKey) {
       clearTimeout(this._autoHudHideTimer);
       this._autoHudHideTimer = null;
+      this._autoHudHideTimerKey = null;
       this._autoHudHiddenKey = null;
     }
     // 自動解析が始まる前の「関数を探している」間も、止まって見えないように出しておく。
@@ -2220,6 +2242,8 @@ export class App {
       && !this.store?.get?.('fileLoading');
     if (preparing) {
       wrap.hidden = false;
+      wrap.removeAttribute?.('title');
+      wrap.removeAttribute?.('tabindex');
       if (wrap.dataset) { wrap.dataset.state = 'running'; wrap.dataset.stage = 'prepare'; }
       if (!findingFunctions && typeof setTimeout === 'function') {
         clearTimeout(this._autoHudPrepareTimer);
@@ -2257,6 +2281,15 @@ export class App {
       return model;
     }
     wrap.hidden = false;
+    if (typeof wrap.setAttribute === 'function') {
+      if (finishedKey) {
+        wrap.setAttribute('title', pick('タップで閉じる', 'Tap to dismiss'));
+        wrap.setAttribute('tabindex', '0');
+      } else {
+        wrap.removeAttribute?.('title');
+        wrap.removeAttribute?.('tabindex');
+      }
+    }
     if (wrap.dataset) {
       wrap.dataset.state = model.running ? 'running' : (model.done ? 'done' : (model.cancelled ? 'cancelled' : 'idle'));
       wrap.dataset.stage = model.activeStage || '';
@@ -2277,15 +2310,39 @@ export class App {
     }
     this._renderAutoHudSteps(view.items);
     // 終わったら少し見せてから、自動で引っ込める（同じ結果では二度と出さない）。
-    if (finishedKey && !this._autoHudHideTimer && typeof setTimeout === 'function') {
-      this._autoHudHideTimer = setTimeout(() => {
+    if (finishedKey && typeof setTimeout === 'function') {
+      if (this._autoHudHideTimer && this._autoHudHideTimerKey !== finishedKey) {
+        clearTimeout(this._autoHudHideTimer);
         this._autoHudHideTimer = null;
-        this._autoHudHiddenKey = finishedKey;
-        if (this.dom?.stAuto) this.dom.stAuto.hidden = true;
-      }, model.done ? 5000 : 3500);
-      this._autoHudHideTimer?.unref?.();
+        this._autoHudHideTimerKey = null;
+      }
+      if (!this._autoHudHideTimer) {
+        this._autoHudHideTimerKey = finishedKey;
+        this._autoHudHideTimer = setTimeout(() => {
+          this._autoHudHideTimer = null;
+          this._autoHudHideTimerKey = null;
+          if (this._autoHudFinishedKey !== finishedKey) return;
+          this._autoHudHiddenKey = finishedKey;
+          if (this.dom?.stAuto) this.dom.stAuto.hidden = true;
+        }, model.done ? 2500 : 3500);
+        this._autoHudHideTimer?.unref?.();
+      }
     }
     return model;
+  }
+
+  /** Hide a finished (done / stopped) auto-analysis card for good. */
+  _dismissFinishedAutoHud() {
+    const key = this._autoHudFinishedKey;
+    if (!key || !this.dom?.stAuto) return false;
+    clearTimeout(this._autoHudHideTimer);
+    this._autoHudHideTimer = null;
+    this._autoHudHideTimerKey = null;
+    this._autoHudHiddenKey = key;
+    this.dom.stAuto.hidden = true;
+    this.dom.stAuto.removeAttribute?.('tabindex');
+    this.dom.stAuto.removeAttribute?.('title');
+    return true;
   }
 
   cancelBackgroundAutoAnalysis() {
@@ -3204,6 +3261,7 @@ export class App {
       patches[method] = (...args) => {
         const result = orig(...args);
         if (this.patches === patches) {
+          this.viewer?.clearBranchTargets?.();
           this.viewer?.invalidate?.();
           /** @type {any} */ (this).__hexDecompileCache?.clear?.();
           /** @type {any} */ (this)._pseudocodeCache?.clear?.();
@@ -4585,18 +4643,22 @@ export class App {
 
   goToAddress(addr, { announce, history = true, label } = {}) {
     const region = this.store.get('currentRegion');
-    if (region && addr >= region.vmAddr && addr < region.vmAddr + region.size) {
+    if (region && regionHasFileBackedBytesAt(region, addr)) {
       if (!this.viewer.goToAddress(addr)) return false;
       if (announce) this.flash(addr);
       if (history) this.navigation.visit(this.navigationEntry(addr, label));
       return true;
     }
     const regions = this.store.get('regions') || [];
-    const target = regionContainingAddress(regions, addr, (r) => !r.zerofill);
+    // REG-UI-UNMAPPED-STRINGS (PR #10074 A->B-1): align fallback with
+    // regionHasFileBackedBytesAt so unmapped vmAddr=0 sections (.comment/.strtab)
+    // are never navigated as virtual addresses.
+    const target = fileBackedRegionForAddress(regions, addr);
     if (target) {
-      this.selectRegion(target, { silent: true });
+      const switched = !region || region.id !== target.id;
+      if (switched) this.selectRegion(target, { silent: true });
       if (!this.viewer.goToAddress(addr)) return false;
-      toast(t('toast.jumped', { name: target.name }));
+      if (switched) toast(t('toast.jumped', { name: target.name }));
       if (announce) this.flash(addr);
       if (history) this.navigation.visit(this.navigationEntry(addr, label));
       return true;
@@ -4658,12 +4720,12 @@ export class App {
   }
 
   /** 文字列の場所へ移動する。文字列はコードではないので 16 進で見せる。 */
-  goToStringAddress(region, addr) {
+  goToStringAddress(region, addr, { history = true } = {}) {
     if (region && (!this.store.get('currentRegion') || this.store.get('currentRegion').id !== region.id)) {
       this.selectRegion(region, { silent: true });
     }
     if (!region || !region.exec) this.setMode('hex');
-    this.goToAddress(addr, { announce: true, label: pick('文字列', 'String') });
+    this.goToAddress(addr, { announce: true, label: pick('文字列', 'String'), ...(history === false ? { history: false } : {}) });
   }
 
   flash(addr) {
