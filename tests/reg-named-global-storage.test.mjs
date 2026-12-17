@@ -985,6 +985,78 @@ int main(void) { return fn_mix(1) == 1 ? 0 : 1; }
   assert.match(outside.source, /^extern uint32_t global_2201C0;$/m, outside.source);
 });
 
+test('REG-NAMED-GLOBAL-STORAGE / alias edge cases: offset-0 alias keeps its base, address-only contained use, shadowed alias base (Devin 4959285794, HeyDeer 4959426739, 4959426748, Devin 4959461000)', () => {
+  const fnOf = (name, lines, sym, address, globalEvidence) => {
+    const r = run(lines, { name, symbolFor: sym });
+    return { address, name, pseudocode: textOf(r), ctx: r.ctx, ir: r.ir, types: r.types, ...(globalEvidence ? { globalEvidence } : {}) };
+  };
+  const byName = (tu) => Object.fromEntries(tu.functions.map((f) => [f.name, f.syntaxOnly]));
+  const symGarr = (a) => (BigInt(a) === 0x220180n ? 'garr' : null);
+
+  // Offset-0 window alias: `global_220180` is `garr + 0x0`. The packager used
+  // to drop garr's OWN declaration (same address) and withhold the body.
+  const first = buildCTranslationUnit([fnOf('fn_first', ['adr x10, 0x220180', 'str w1, [x10, w0, sxtw #2]', 'ldr w0, [x10, #0]', 'ret'], symGarr, 0x210100n)]);
+  assert.deepEqual(byName(first), { fn_first: false }, `${JSON.stringify(first.unresolved)}\n${first.source}`);
+  assert.equal(first.completeness, 'complete', JSON.stringify(first.unresolved));
+  assert.match(first.source, /^extern uint8_t garr\[\];$/m, first.source);
+  assert.doesNotMatch(first.source, /#define garr\b/, first.source);
+  runCAllCompilers(`${first.source}
+uint8_t garr[64] __attribute__((aligned(16)));
+int main(void) { return (fn_first(0, 9) == 9 && fn_first(1, 4) == 9) ? 0 : 1; }
+`, { strictAliasing: true });
+
+  // Address-only use of an evidence-less address inside `uint8_t garr[64]`:
+  // the old `extern uint8_t global_220184[];` fallback was a second object at
+  // a different address. It is gone; get_p is withheld, the unit is partial.
+  const MIX_188 = [
+    'adrp x8, 0x220000', 'ldr w9, [x8, #0x17c]', 'adr x10, 0x220180', 'str w9, [x10, w0, sxtw #2]',
+    'ldr w11, [x10, #0x8]', 'add w0, w11, #1', 'str w0, [x8, #0x17c]', 'ret',
+  ];
+  const garr64 = [{ address: 0x220180n, name: 'garr', type: 'uint8_t[64]', size: 64 }];
+  const addrOnly = buildCTranslationUnit([
+    fnOf('fn_mix', MIX_188, mixSymbols, 0x210100n, garr64),
+    fnOf('get_p', ['adr x0, 0x220184', 'ret'], () => null, 0x210200n),
+  ]);
+  assert.deepEqual(byName(addrOnly), { fn_mix: false, get_p: true }, addrOnly.source);
+  assert.equal(addrOnly.completeness, 'partial');
+  assert.doesNotMatch(addrOnly.source, /^(?:extern|static)\b[^\n]*\bglobal_220184\b/m, addrOnly.source);
+  runCAllCompilers(`${addrOnly.source}
+uint8_t garr[64] __attribute__((aligned(16)));
+uint32_t gA = 5;
+int main(void) { return fn_mix(1) == 1 ? 0 : 1; }
+`, { strictAliasing: true });
+
+  // The alias base `a1` (a u64 global at 0x220180, from fn_a) is shadowed by
+  // read_plus's own parameter `a1`: `#define global_220184 (... &a1 + 0x4)`
+  // would read the parameter. read_plus is withheld; fn_a keeps its body.
+  const symA1 = (a) => (BigInt(a) === 0x220180n ? 'a1' : null);
+  const shadowed = buildCTranslationUnit([
+    fnOf('fn_a', ['adrp x8, 0x220000', 'ldr x0, [x8, #0x180]', 'ret'], symA1, 0x210300n, [{ address: 0x220180n, name: 'a1', type: 'uint64_t', size: 8 }]),
+    fnOf('read_plus', ['adrp x8, 0x220000', 'ldr w9, [x8, #0x184]', 'add x0, x0, x9', 'ret'], () => null, 0x210400n, [{ address: 0x220184n, name: 'global_220184', type: 'uint32_t', size: 4 }]),
+  ]);
+  assert.deepEqual(byName(shadowed), { fn_a: false, read_plus: true }, shadowed.source);
+  assert.match(shadowed.source, /syntax-only-function-body read_plus: window-alias-base-shadowed:a1\b/, shadowed.source);
+  assert.doesNotMatch(shadowed.source, /&a1 \+ 0x4/, shadowed.source);
+  assert.equal(shadowed.completeness, 'partial');
+  runCAllCompilers(`${shadowed.source}
+uint64_t a1 = 0x1122334455667788ULL;
+int main(void) { return fn_a() == 0x1122334455667788ULL ? 0 : 1; }
+`, { strictAliasing: true });
+  // Negative control: the same read with a non-colliding parameter name is
+  // aliased onto `a1` (the u64 global) and reads its upper half.
+  const symG = (a) => (BigInt(a) === 0x220180n ? 'g64' : null);
+  const notShadowed = buildCTranslationUnit([
+    fnOf('fn_a', ['adrp x8, 0x220000', 'ldr x0, [x8, #0x180]', 'ret'], symG, 0x210300n, [{ address: 0x220180n, name: 'g64', type: 'uint64_t', size: 8 }]),
+    fnOf('read_plus', ['adrp x8, 0x220000', 'ldr w9, [x8, #0x184]', 'add x0, x0, x9', 'ret'], () => null, 0x210400n, [{ address: 0x220184n, name: 'global_220184', type: 'uint32_t', size: 4 }]),
+  ]);
+  assert.deepEqual(byName(notShadowed), { fn_a: false, read_plus: false }, `${JSON.stringify(notShadowed.unresolved)}\n${notShadowed.source}`);
+  assert.equal(notShadowed.completeness, 'complete', JSON.stringify(notShadowed.unresolved));
+  runCAllCompilers(`${notShadowed.source}
+uint64_t g64 = 0x1122334455667788ULL;
+int main(void) { return read_plus(1) == 0x11223345ULL ? 0 : 1; }
+`, { strictAliasing: true });
+});
+
 test('REG-NAMED-GLOBAL-STORAGE / N2 & N3: array- or pointer-typed evidence that contradicts the rendered use is a conflict, not wrong C', () => {
   // N2 (HeyDeer 4957511020-adjacent thread 4957511012): `garr` read and
   // incremented as a u32 scalar while evidence says `uint32_t[16]`. The old

@@ -1643,6 +1643,13 @@ function faithfulBodyEligibility(fn, context) {
     }
   }
   const { hasVla } = collectDeclaredLocals(codeText, context, declaredLocals, pointerLocals);
+  // PR #10074 review (HeyDeer 4959426748 / Devin 4959461000): a window alias
+  // `#define elem (*(T *)((uint8_t *)a1 + 0x4))` names its base object `a1`
+  // at the point of EXPANSION, so a parameter or local `a1` of this function
+  // would silently replace the global. Withhold the body instead.
+  for (const base of context.functionWindowAliasBases || []) {
+    if (declaredLocals.has(base)) return { eligible:false, reason:`window-alias-base-shadowed:${base}` };
+  }
   if (labelAnalysis.hasGoto && hasVla) return { eligible:false, reason:'goto-syntax-unavailable' };
   // A `/* arguments unknown */` call site has no recovered argument count.
   // declarationBearingText erases that comment, so an arity-unknown site
@@ -2076,6 +2083,17 @@ function fallbackPrototypeFor(name) {
   return `uint64_t ${name}(); /* hex-tu-fallback: unresolved prototype evidence unavailable; syntax-only fallback. */`;
 }
 
+// PR #10074 review (Devin 4959286107): a recorded FUNCTION address is declared
+// as a function even when its real name starts with `global_` (a function
+// named `global_cleanup`); fallbackPrototypeFor's `global_` guard is for
+// data-looking identifiers, and synthetic `global_<hex>` names never reach
+// here (functionAddressDeclaration rejects them).
+function functionAddressPrototypeFor(name) {
+  if (!C_IDENTIFIER.test(String(name ?? ''))) return null;
+  if (TYPE_LIKE_IDENTIFIERS.has(name)) return null;
+  return `uint64_t ${name}(); /* hex-tu-fallback: unresolved prototype evidence unavailable; syntax-only fallback. */`;
+}
+
 function fallbackGlobalFor(name) {
   if (!C_IDENTIFIER.test(String(name ?? ''))) return null;
   return `extern uint8_t ${name}[]; /* hex-tu-fallback: global type evidence unavailable; byte-array fallback. */`;
@@ -2342,12 +2360,14 @@ export function buildCTranslationUnit(functions, options = {}) {
     // is declared as that function -- its standard header or a prototype --
     // never as data storage. Names with no sound declaration were already
     // anonymised by the renderer (functionAddressDeclaration).
+    const fnFunctionAddressNames = new Set();
     for (const entry of fn?.ctx?.renderedFunctionAddresses || []) {
       const fnRefName = entry?.name;
       if (typeof fnRefName !== 'string' || !C_IDENTIFIER.test(fnRefName)) continue;
       if (!fnDeclBearingIdentifiers(fnDeclBearing).has(fnRefName)) continue;
-      if (selectedNames.has(fnRefName) || prototypeNames.has(fnRefName)) continue;
       const decl = functionAddressDeclaration(fnRefName);
+      if (decl) fnFunctionAddressNames.add(fnRefName);
+      if (selectedNames.has(fnRefName) || prototypeNames.has(fnRefName)) continue;
       if (!decl) continue;
       if (decl.kind === 'header') {
         headers.add(decl.header);
@@ -2355,7 +2375,7 @@ export function buildCTranslationUnit(functions, options = {}) {
         continue;
       }
       if (!fallbackNames.has(fnRefName)) {
-        const protoLine = decl.kind === 'main' ? 'int main(); /* hex-tu: address of the program entry function */' : fallbackPrototypeFor(fnRefName);
+        const protoLine = decl.kind === 'main' ? 'int main(); /* hex-tu: address of the program entry function */' : functionAddressPrototypeFor(fnRefName);
         if (protoLine) {
           fallbackNames.add(fnRefName);
           fallbackDeclarations.push(protoLine);
@@ -2400,6 +2420,7 @@ export function buildCTranslationUnit(functions, options = {}) {
     for (const name of globalLikeNames(fnScanSource, fnDeclBearing)) {
       if (selectedNames.has(name)) continue;
       if (fnWindowAliasNameSet.has(name)) continue;
+      if (fnFunctionAddressNames.has(name)) continue;
       const address = globalKeyByName.get(name) ?? null;
       if (address == null) {
         const fallback = fallbackGlobalFor(name);
@@ -2450,16 +2471,36 @@ export function buildCTranslationUnit(functions, options = {}) {
       definitionKeysByName.get(candidate).add(defKey);
     }
   }
+  // PR #10074 review (Devin 4959461183): compare against the data names the
+  // unit actually EMITS (a row's rendered spelling, else its symbol name, and
+  // byte-array fallbacks), not every original symbol name: data whose symbol
+  // is `read` but which is rendered `global_220438` does not collide with the
+  // function `read`.
+  const emittedDataNames = new Set();
+  for (const row of globalMap.values()) {
+    const emitted = [...row.renderedNames].sort()[0] ?? [...row.names].sort()[0] ?? null;
+    if (emitted) emittedDataNames.add(emitted);
+  }
+  for (const fb of fallbackDeclarations) {
+    const m = /^\s*extern\s+uint8_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\]/.exec(String(fb));
+    if (m) emittedDataNames.add(m[1]);
+  }
   const conflictingFnAddrNames = new Map();
   for (const [refName, targets] of fnAddrTargetsByName) {
     const defKeys = definitionKeysByName.get(refName);
     const definitionDisagrees = defKeys != null && (defKeys.size !== 1 || ![...targets].every((k) => defKeys.has(k)));
-    if (targets.size > 1 || definitionDisagrees || globalKeyByName.has(refName)) {
-      conflictingFnAddrNames.set(refName, [...targets].sort());
+    // PR #10074 review (HeyDeer 4959261459 / Devin 4959461440): a function
+    // whose header declares it only on some hosts (asprintf before glibc
+    // 2.38) keeps its real name, but no unit claims its address compiles.
+    const nonportable = !selectedNames.has(refName) && functionAddressDeclaration(refName)?.portable === false;
+    if (targets.size > 1 || definitionDisagrees || emittedDataNames.has(refName)) {
+      conflictingFnAddrNames.set(refName, { targets: [...targets].sort(), reason: 'conflicting-function-address-name' });
+    } else if (nonportable) {
+      conflictingFnAddrNames.set(refName, { targets: [...targets].sort(), reason: 'function-address-declaration-nonportable' });
     }
   }
-  for (const [refName, targets] of conflictingFnAddrNames) {
-    unresolvedRows.push(unresolved('unresolved-function-address', refName, 'conflicting-function-address-name', { address: targets.map((k) => addressText(k)).join(',') }));
+  for (const [refName, { targets, reason }] of conflictingFnAddrNames) {
+    unresolvedRows.push(unresolved('unresolved-function-address', refName, reason, { address: targets.map((k) => addressText(k)).join(',') }));
     stdlibFunctionAddressNames.delete(refName);
     if (selectedNames.has(refName)) continue;
     for (let i = fallbackDeclarations.length - 1; i >= 0; i--) {
@@ -2522,11 +2563,17 @@ export function buildCTranslationUnit(functions, options = {}) {
     }
   }
 
+  const isWindowBaseRow = (row, backing) => backing.offset === 0n
+    && (row.renderedNames.has(backing.baseLabel) || row.names.has(backing.baseLabel));
   const globals = [];
   for (const [key, row] of globalMap.entries()) {
     // N1/N4: addresses owned by a TU backing window are resolved onto that shared
     // backing storage below (never declared as a second disconnected C variable).
-    if (tuWindowBackingByAddr.has(key)) continue;
+    // PR #10074 review (Devin 4959285794): an offset-0 window alias
+    // (`global_220180` == `garr + 0x0`) shares the BASE's own address; the
+    // base row itself must stay declared, or the alias has nothing to name.
+    const ownedBacking = tuWindowBackingByAddr.get(key);
+    if (ownedBacking && !isWindowBaseRow(row, ownedBacking)) continue;
     const renderedNames = [...row.renderedNames].sort();
     const names = [...row.names].sort();
     const name = renderedNames[0] ?? names[0] ?? `global_${BigInt(key).toString(16).toUpperCase()}`;
@@ -2676,6 +2723,18 @@ export function buildCTranslationUnit(functions, options = {}) {
       globals[i] = Object.freeze({ ...row, declaration: null, type: null, certainty: 'overlaid-storage' });
       globalDeclByName.delete(row.name);
       confirmedExtentByBaseLabel.delete(row.name);
+    } else if (fallbackNames.has(row.name)) {
+      // PR #10074 review (HeyDeer 4959426739): an evidence-less row inside a
+      // confirmed base (`&global_220184` inside `uint8_t garr[64]`) must not
+      // keep its `extern uint8_t global_220184[];` byte-array fallback either:
+      // that is a second object at a different address. Its users get an
+      // alias below or stay undeclared and are withheld.
+      for (let f = fallbackDeclarations.length - 1; f >= 0; f--) {
+        const m = /^\s*extern\s+uint8_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\]/.exec(String(fallbackDeclarations[f]));
+        if (m && m[1] === row.name) fallbackDeclarations.splice(f, 1);
+      }
+      fallbackNames.delete(row.name);
+      globalDeclByName.delete(row.name);
     }
   }
   if (containedBackingByAddr.size) {
@@ -2709,7 +2768,7 @@ export function buildCTranslationUnit(functions, options = {}) {
     const baseExpr = baseIsArray ? baseLabel : `&${baseLabel}`;
     const defineLine = `#define ${aliasName} (*(${ptrType} *)((uint8_t *)${baseExpr} + 0x${offsetHex})) /* hex: global window alias of ${baseLabel} */`;
     const undefLine = `#undef ${aliasName} /* hex: global window alias end */`;
-    list.push({ aliasName, defineLine, undefLine });
+    list.push({ aliasName, baseLabel, defineLine, undefLine });
     headers.add('<stdint.h>');
     if (MAY_ALIAS_TYPEDEFS.has(ptrType)) {
       typeDeclarations.add(MAY_ALIAS_TYPEDEFS.get(ptrType));
@@ -2758,6 +2817,8 @@ export function buildCTranslationUnit(functions, options = {}) {
         const directNames = [...directRec.renderedNames, ...directRec.names].filter((n) => C_IDENTIFIER.test(n));
         const directName = directNames[0] ?? `global_${BigInt(addrKey).toString(16).toUpperCase()}`;
         if (seenForFn.has(directName)) continue;
+        // The base object itself (offset 0, same name) is declared, never aliased to itself.
+        if (directName === backing.baseLabel) continue;
         const baseDecl = storageConflict ? null : globalDeclByName.get(backing.baseLabel);
         const baseExtent = storageConflict ? null : confirmedExtentByBaseLabel.get(backing.baseLabel) ?? null;
         const directScalarTypes = [...new Set([...directRec.irTypes, ...directRec.closureBinaryTypes, ...directRec.renderedStorageTypes])];
@@ -2910,9 +2971,12 @@ export function buildCTranslationUnit(functions, options = {}) {
     eligibilityContext.functionWindowAliasNames = fnAliases?.length
       ? new Set(fnAliases.map((a) => a.aliasName))
       : null;
+    eligibilityContext.functionWindowAliasBases = fnAliases?.length
+      ? new Set(fnAliases.map((a) => a.baseLabel))
+      : null;
     const conflictingRef = [...conflictingFnAddrNames.keys()].find((refName) => fnAddrTakersByName.get(refName)?.has(fn.index));
     if (conflictingRef) {
-      fn.bodyWithheldReason = `conflicting-function-address-name:${conflictingRef}`;
+      fn.bodyWithheldReason = `${conflictingFnAddrNames.get(conflictingRef).reason}:${conflictingRef}`;
       continue;
     }
     const verdict = faithfulBodyEligibility(fn, eligibilityContext);
@@ -2924,6 +2988,7 @@ export function buildCTranslationUnit(functions, options = {}) {
     }
   }
   eligibilityContext.functionWindowAliasNames = null;
+  eligibilityContext.functionWindowAliasBases = null;
 
   // Every placeholder is explicit regardless of other unresolved rows: a unit
   // whose only output is placeholders is not a faithful unit and must not

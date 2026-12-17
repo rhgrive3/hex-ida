@@ -190,12 +190,17 @@ export function functionAddressDeclaration(name) {
   if (/^(?:(?:global|sub|func|fn|loc|unk|off|byte|word|dword|qword)_[0-9A-Fa-f]+$|__)/.test(name)) return null;
   if (name === 'main') return { kind: 'main' };
   if (C_STANDARD_MACRO_NAMES.has(name)) return null;
-  if (FUNCTION_ADDRESS_NONPORTABLE_NAMES.has(name)) return null;
   const header = STANDARD_C_LIBRARY_HEADERS.get(name)
     ?? STANDARD_POSIX_LIBRARY_HEADERS.get(name)
     ?? FUNCTION_ADDRESS_EXTRA_HEADERS.get(name)
     ?? null;
-  if (header) return { kind: 'header', header };
+  // PR #10074 review (HeyDeer 4959261459, Devin 4959461440): a non-portable
+  // header function (asprintf, usleep, index, ...) is still a FUNCTION -- its
+  // address keeps the real name and header, exactly like a call to it, rather
+  // than becoming a fake data buffer -- but it is marked `portable: false` so
+  // the translation unit never claims a body taking its address compiles on
+  // every host (see FUNCTION_ADDRESS_NONPORTABLE_NAMES).
+  if (header) return FUNCTION_ADDRESS_NONPORTABLE_NAMES.has(name) ? { kind: 'header', header, portable: false } : { kind: 'header', header };
   if (RESERVED_C_POSIX_GLOBAL_NAMES.has(name)) return null;
   return { kind: 'prototype' };
 }

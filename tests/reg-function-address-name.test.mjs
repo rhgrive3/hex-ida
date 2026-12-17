@@ -284,6 +284,39 @@ test('REG-FUNCTION-ADDRESS-NAME: TU function-address identity -- one name never 
   compileAndRun(`${defMatch.source}\nint main(void) { return get_b() == (uint64_t)(uintptr_t)(void *)my_cb ? 0 : 1; }\n`);
 });
 
+test('REG-FUNCTION-ADDRESS-NAME: TU declares a function named global_* as a function, and compares EMITTED data names (Devin 4959286107, 4959461183)', () => {
+  const tuOf = (fns, options = {}) => buildCTranslationUnit(fns.map(([name, lines, symbolFor, address, globalEvidence]) => {
+    const r = run(lines, { name, symbolFor, ...withFuncs });
+    return { address, name, pseudocode: textOf(r), ctx: r.ctx, ir: r.ir, types: r.types, ...(globalEvidence ? { globalEvidence } : {}) };
+  }), options);
+  const withheld = (tu) => Object.fromEntries(tu.functions.map((f) => [f.name, f.syntaxOnly]));
+
+  // A real function named `global_cleanup` is declared as a function, not as
+  // `extern uint8_t global_cleanup[];` data, and its taker keeps its body.
+  const cleanup = tuOf([['get_cleanup', RET_ADDR('0x500'), symbolsFor({ 0x210500n: 'global_cleanup' }), 0x211000n]]);
+  assert.deepEqual(withheld(cleanup), { get_cleanup: false }, `${JSON.stringify(cleanup.unresolved)}\n${cleanup.source}`);
+  assert.match(cleanup.source, /^uint64_t global_cleanup\(/m, cleanup.source);
+  assert.doesNotMatch(cleanup.source, /uint8_t global_cleanup\[/, cleanup.source);
+  assert.equal(cleanup.completeness, 'complete', JSON.stringify(cleanup.unresolved));
+  compileAndRun(cleanup.source, { run: false });
+  // A synthetic `global_<hex>` name is never a function name.
+  assert.equal(functionAddressDeclaration('global_210500'), null);
+
+  // The data symbol is also named `read`, but the unit emits it as
+  // `global_220438`: no collision with the function `read`, so get_read keeps
+  // its body and the unit compiles.
+  const symbolFor = symbolsFor({ 0x210500n: 'read', 0x220438n: 'read' });
+  const BUMP = ['adrp x8, 0x220000', 'ldr w9, [x8, #0x438]', 'add w0, w9, #0x1', 'str w0, [x8, #0x438]', 'ret'];
+  const anonymised = tuOf([
+    ['get_read', RET_ADDR('0x500'), symbolFor, 0x211100n],
+    ['bump', BUMP, symbolFor, 0x211200n, [{ address: 0x220438n, type: 'uint32_t', size: 4 }]],
+  ], { symbolFor });
+  assert.deepEqual(withheld(anonymised), { get_read: false, bump: false }, `${JSON.stringify(anonymised.unresolved)}\n${anonymised.source}`);
+  assert.equal(anonymised.completeness, 'complete', JSON.stringify(anonymised.unresolved));
+  assert.match(anonymised.source, /^extern uint32_t global_220438;$/m, anonymised.source);
+  compileAndRun(anonymised.source, { run: false });
+});
+
 test('REG-FUNCTION-ADDRESS-NAME: portable header functions only -- every header-declared function address compiles on every C mode (HeyDeer 4959261459)', () => {
   // Every name functionAddressDeclaration() resolves to a header must be a
   // function that header declares under strict ISO C + POSIX.1-2008/XSI AND
@@ -292,7 +325,7 @@ test('REG-FUNCTION-ADDRESS-NAME: portable header functions only -- every header-
   const byHeader = new Map();
   for (const name of allNames) {
     const decl = functionAddressDeclaration(name);
-    if (decl?.kind !== 'header') continue;
+    if (decl?.kind !== 'header' || decl.portable === false) continue;
     if (!byHeader.has(decl.header)) byHeader.set(decl.header, []);
     byHeader.get(decl.header).push(name);
   }
@@ -305,11 +338,13 @@ test('REG-FUNCTION-ADDRESS-NAME: portable header functions only -- every header-
     compileAndRun(src, { run: false, std: 'c11', extraFlags: ['-D_XOPEN_SOURCE=700', '-Wno-deprecated-declarations'] });
     for (const std of [null, 'gnu11', 'gnu2x']) compileAndRun(src, { run: false, std, extraFlags: ['-Wno-deprecated-declarations'] });
   }
-  // The excluded set is re-derived, not trusted: each excluded name is one
-  // the strict mode does NOT declare on some host compiler, and asprintf (the
-  // reported case) is excluded.
-  assert.equal(functionAddressDeclaration('asprintf'), null);
-  assert.equal(functionAddressDeclaration('vasprintf'), null);
+  // The non-portable set is re-derived, not trusted: each such name is one
+  // the strict mode does NOT declare on some host compiler. asprintf (the
+  // reported case) is in it -- still a function with its header (Devin
+  // 4959461440: never a fake data buffer), but marked non-portable.
+  assert.deepEqual(functionAddressDeclaration('asprintf'), { kind: 'header', header: '<stdio.h>', portable: false });
+  assert.deepEqual(functionAddressDeclaration('usleep'), { kind: 'header', header: '<unistd.h>', portable: false });
+  assert.deepEqual(functionAddressDeclaration('free'), { kind: 'header', header: '<stdlib.h>' });
   for (const name of FUNCTION_ADDRESS_NONPORTABLE_NAMES) {
     assert.ok(allNames.has(name), `${name} is not a mapped header function`);
     const header = STANDARD_C_LIBRARY_HEADERS.get(name) ?? STANDARD_POSIX_LIBRARY_HEADERS.get(name) ?? FUNCTION_ADDRESS_EXTRA_HEADERS.get(name);
@@ -325,10 +360,24 @@ test('REG-FUNCTION-ADDRESS-NAME: portable header functions only -- every header-
     });
     assert.equal(strictlyDeclaredEverywhere, false, `${name} is portable; drop it from FUNCTION_ADDRESS_NONPORTABLE_NAMES`);
   }
-  // The address of a non-portable function keeps the anonymous spelling and
-  // the closed output compiles; a portable one (free) is named.
-  const code = textOf(run(RET_ADDR('0x500'), { name: 'get_asprintf', symbolFor: symbolsFor({ 0x210500n: 'asprintf' }), ...withFuncs }));
-  assert.doesNotMatch(code, /\basprintf\b/, code);
-  assert.match(code, /global_210500/, code);
-  compileAndRun(code, { run: false });
+  // The address of a non-portable function is still that function (never
+  // `&global_210500`, a static buffer): the standalone output names it and
+  // includes its header, like a call would, and returns the real address.
+  for (const [fnName, header] of [['usleep', 'unistd'], ['asprintf', 'stdio']]) {
+    const code = textOf(run(RET_ADDR('0x500'), { name: `get_${fnName}`, symbolFor: symbolsFor({ 0x210500n: fnName }), ...withFuncs }));
+    assert.match(code, new RegExp(`\\(void \\*\\)${fnName}\\b`), code);
+    assert.match(code, new RegExp(`#include <${header}\\.h>`), code);
+    assert.doesNotMatch(code, /global_210500/, code);
+    compileAndRun(`${code}\nint main(void) { return get_${fnName}() == (uint64)(uintptr_t)(void *)${fnName} ? 0 : 1; }\n`);
+  }
+  // The translation unit never claims such a body compiles on every host: the
+  // taker is withheld with an explicit reason; a portable one (free) is kept.
+  const tu = buildCTranslationUnit(['usleep', 'free'].map((fnName, i) => {
+    const r = run(RET_ADDR(i ? '0x580' : '0x500'), { name: `get_${fnName}`, symbolFor: symbolsFor({ 0x210500n: 'usleep', 0x210580n: 'free' }), ...withFuncs });
+    return { address: 0x211000n + BigInt(i * 0x100), name: `get_${fnName}`, pseudocode: textOf(r), ctx: r.ctx, ir: r.ir, types: r.types };
+  }));
+  assert.deepEqual(Object.fromEntries(tu.functions.map((f) => [f.name, f.syntaxOnly])), { get_usleep: true, get_free: false }, tu.source);
+  assert.ok(tu.unresolved.some((u) => u.subject === 'usleep' && u.reason === 'function-address-declaration-nonportable'), JSON.stringify(tu.unresolved));
+  assert.equal(tu.completeness, 'partial');
+  compileAndRun(tu.source, { run: false });
 });
