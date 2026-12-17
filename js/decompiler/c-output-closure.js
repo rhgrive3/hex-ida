@@ -61,8 +61,8 @@
  */
 
 import { sourceOf, mergeSource } from './ast/nodes.js';
-import { FUNCTION_ADDRESS_EXTRA_HEADERS, STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from '../core/standard-c-headers.js';
-import { C_STANDARD_MACRO_NAMES, functionAddressDeclaration, isGotSectionName, isReservedGlobalSymbolName, mixedWidthStorageBytes } from './rendered-globals.js';
+import { FUNCTION_ADDRESS_EXTRA_HEADERS, FUNCTION_ADDRESS_GNU_SOURCE_NAMES, STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS } from '../core/standard-c-headers.js';
+import { C_STANDARD_MACRO_NAMES, functionAddressDeclaration, isReservedGlobalSymbolName, mixedWidthStorageBytes } from './rendered-globals.js';
 export { STANDARD_C_LIBRARY_HEADERS };
 
 const KEYWORDS = new Set([
@@ -704,14 +704,14 @@ export function isStandalonePrototypePreludeDeclaration(text) {
 
 /** The leading feature-macro block added for a non-portable function address (Devin 4959707786). */
 export function isFeatureMacroPreludeOpen(text) {
-  return String(text ?? '').trim() === '#ifndef _GNU_SOURCE';
+  return /^#ifndef (?:_GNU_SOURCE|_DEFAULT_SOURCE)$/.test(String(text ?? '').trim());
 }
 
 export function isFeatureMacroPreludeLine(text) {
   const trimmed = String(text ?? '').trim();
-  return trimmed === '#ifndef _GNU_SOURCE'
+  return isFeatureMacroPreludeOpen(trimmed)
     || trimmed === '#endif'
-    || /^#define _GNU_SOURCE 1 \/\* hex: [A-Za-z0-9_, ]+ declared only under GNU\/BSD feature macros on some C libraries \*\/$/.test(trimmed);
+    || /^#define (?:_GNU_SOURCE|_DEFAULT_SOURCE) 1 \/\* hex: [A-Za-z0-9_, ]+ declared only under GNU\/BSD feature macros on some C libraries \*\/$/.test(trimmed);
 }
 
 export function isIdTypedefPreludeDeclaration(text) {
@@ -5390,11 +5390,7 @@ export function closeFunctionOutput(result, options = {}) {
             row: null, addr: null, note: null, source: entrySource,
           });
         }
-      } else if (isGlobalDereferenced(entry.name) || isGotSectionName(globalData.sectionAt(globalAddr)?.sec?.section ?? globalData.sectionAt(globalAddr)?.sec?.name ?? null)) {
-        // REG-GOT-SLOT-NAME (Devin 4964203307): a GOT slot holds the address
-        // the loader writes into it (R_AARCH64_GLOB_DAT), never its file
-        // bytes, so even an undereferenced read (`return slot;`) is a non-null
-        // pointer to storage of its own rather than the file's 0.
+      } else if (isGlobalDereferenced(entry.name)) {
         const wordInit = globalData.hasData ? globalData.resolveWord64(globalAddr) : null;
         if (wordInit?.isPointer) {
           targetPrelude.push({
@@ -5749,7 +5745,6 @@ export function closeFunctionOutput(result, options = {}) {
     .filter(([, decl]) => decl?.portable === false)
     .map(([name]) => name)
     .sort(compareAscii);
-  // (featureMacroPrelude is built below, once the inferred prototypes are known.)
 
   const intrinsicPrelude = [];
   for (const entry of [...uses.values()].sort((a, b) => compareAscii(a.name, b.name))) {
@@ -5788,32 +5783,22 @@ export function closeFunctionOutput(result, options = {}) {
         && entry.name !== sigFuncName;
     })
     .sort((a, b) => compareAscii(a.name, b.name));
-  // PR #10074 review (Devin 4963686554): `_GNU_SOURCE` makes the headers
-  // declare EVERY GNU extension, not just the function whose address is taken.
-  // An inferred prototype for a callee our header tables do not know then
-  // collides with the host's real declaration: calling `gettid` and returning
-  // `usleep`'s address produced `#define _GNU_SOURCE` + `#include <unistd.h>`
-  // (which declares `pid_t gettid(void)`) + `uint64 gettid (__HEX_ANY_ARGS);`,
-  // "conflicting types for 'gettid'" under gcc -std=gnu11 and c11.  The macro
-  // is therefore added only when every function the output declares by
-  // inference is a decompiler-synthetic name no C library declares
-  // (`sub_X`, `loc_X`, `__hex_*`).  Otherwise it is left out, which keeps the
-  // default (GNU/BSD-visible) glibc modes compiling as before the macro existed;
-  // strict -std=c11 is then not claimed for that output.
+  // PR #10074 review (Devin 4963686554, HeyDeer 4964401320): `_GNU_SOURCE`
+  // makes the headers declare EVERY GNU extension, so `bl gettid` + `return
+  // usleep's address` met `pid_t gettid(void)` from <unistd.h> next to the
+  // inferred `uint64 gettid (__HEX_ANY_ARGS);` ("conflicting types").
+  // Suppressing the macro instead left `asprintf` undeclared on glibc < 2.38.
+  // The macro is now chosen per name (FUNCTION_ADDRESS_GNU_SOURCE_NAMES):
+  // `_DEFAULT_SOURCE` makes a strict ISO mode declare exactly what the default
+  // GNU mode already declares, so it adds no collision the default mode does
+  // not already have; only asprintf / vasprintf / ffsl / ffsll still need
+  // `_GNU_SOURCE` (where an inferred prototype for a GNU-only callee can still
+  // collide -- the C library offers no narrower switch).
   // Regression: tests/reg-function-address-name.test.mjs ("feature macro vs
-  // inferred prototypes").
-  const inferredPrototypeNames = new Set(standalonePrototypes
-    .filter((entry) => namedFunctionAddressNames.get(entry.name)?.kind !== 'main')
-    .map((entry) => entry.name));
-  for (let i = 0; i < sigIndex; i += 1) {
-    const t = String(lines[i]?.text ?? '').trim();
-    if (!t || t.startsWith('#') || t.startsWith('/') || /^(?:typedef|static|struct|union|enum)\b/.test(t)) continue;
-    const m = /^(?:extern\s+)?[A-Za-z_][A-Za-z0-9_ \t*]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*;$/.exec(t);
-    if (m && !standardHeaderForIdentifier(m[1], { functionsOnly: true })) inferredPrototypeNames.add(m[1]);
-  }
-  const collisionProneInferred = [...inferredPrototypeNames].filter((name) => !/^(?:(?:sub|loc)_[0-9A-Fa-f]+$|__hex_)/.test(name));
-  const featureMacroPrelude = nonportableFunctionAddressNames.length && !existingMacroNames.has('_GNU_SOURCE') && collisionProneInferred.length === 0
-    ? ['#ifndef _GNU_SOURCE', `#define _GNU_SOURCE 1 /* hex: ${nonportableFunctionAddressNames.join(', ')} declared only under GNU/BSD feature macros on some C libraries */`, '#endif']
+  // inferred prototypes", "feature macro per name").
+  const featureMacroName = nonportableFunctionAddressNames.some((name) => FUNCTION_ADDRESS_GNU_SOURCE_NAMES.has(name)) ? '_GNU_SOURCE' : '_DEFAULT_SOURCE';
+  const featureMacroPrelude = nonportableFunctionAddressNames.length && !existingMacroNames.has('_GNU_SOURCE') && !existingMacroNames.has(featureMacroName)
+    ? [`#ifndef ${featureMacroName}`, `#define ${featureMacroName} 1 /* hex: ${nonportableFunctionAddressNames.join(', ')} declared only under GNU/BSD feature macros on some C libraries */`, '#endif']
       .map((text) => ({ kind: 'decl', indent: 0, text, row: null, addr: null, note: null, source: entrySource }))
     : [];
   const prototypePrelude = [];

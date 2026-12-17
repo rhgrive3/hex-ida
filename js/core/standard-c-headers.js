@@ -382,3 +382,20 @@ export const FUNCTION_ADDRESS_NONPORTABLE_NAMES = Object.freeze(new Set([
   'mktemp', 'on_exit', 'putw', 'rindex', 'sbrk', 'scalb', 'scalbf', 'scalbl', 'sethostname',
   'timegm', 'timelocal', 'ualarm', 'usleep', 'valloc', 'vasprintf', 'vfork', 'wait3', 'wait4'
 ]));
+
+/*
+ * PR #10074 review (Devin 4963686554, HeyDeer 4964401320): which feature-test
+ * macro a non-portable function address needs. `_DEFAULT_SOURCE` makes a strict
+ * ISO mode (-std=c11) declare exactly what the default GNU C mode already
+ * declares, so it can never expose a declaration that collides with an
+ * inferred `uint64 name (__HEX_ANY_ARGS);` prototype that the default mode does
+ * not already expose; `_GNU_SOURCE` exposes every GNU extension (`pid_t
+ * gettid(void)` collided with an inferred `gettid` prototype). Only the names
+ * below need `_GNU_SOURCE` on some supported glibc: asprintf / vasprintf are
+ * GNU-only before glibc 2.38, and ffsl / ffsll were GNU-only (<string.h>)
+ * before <strings.h> declared them under __USE_MISC. Every other name in
+ * FUNCTION_ADDRESS_NONPORTABLE_NAMES is declared under `_DEFAULT_SOURCE`
+ * (gcc 13 + clang 18, glibc 2.39, -std=c11/c17/gnu11/gnu2x; re-derived by
+ * tests/reg-function-address-name.test.mjs "feature macro per name").
+ */
+export const FUNCTION_ADDRESS_GNU_SOURCE_NAMES = Object.freeze(new Set(['asprintf', 'ffsl', 'ffsll', 'vasprintf']));

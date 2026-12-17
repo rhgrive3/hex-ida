@@ -34,6 +34,7 @@ import {
 } from '../js/decompiler/rendered-globals.js';
 import {
   FUNCTION_ADDRESS_EXTRA_HEADERS,
+  FUNCTION_ADDRESS_GNU_SOURCE_NAMES,
   FUNCTION_ADDRESS_NONPORTABLE_NAMES,
   STANDARD_C_LIBRARY_HEADERS,
   STANDARD_POSIX_LIBRARY_HEADERS,
@@ -82,7 +83,8 @@ function compilers() {
 
 const STRICT_FLAGS = ['-Werror=implicit-function-declaration', '-Werror=int-conversion', '-Werror=incompatible-pointer-types'];
 
-function compileAndRun(source, { run: execute = true, std = null, extraFlags = [] } = {}) {
+function compileAndRun(source, { run: execute = true, std = null, extraFlags = [], linkExtra = '' } = {}) {
+  if (linkExtra) source = `${source}${linkExtra}`;
   for (const cc of compilers()) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-fnaddr-'));
     try {
@@ -385,12 +387,14 @@ test('REG-FUNCTION-ADDRESS-NAME: portable header functions only -- every header-
 test('REG-FUNCTION-ADDRESS-NAME: feature macro -- a non-portable function address compiles where its header hides it by default (Devin 4959707786)', () => {
   // glibc 2.35 declares asprintf in <stdio.h> only under _GNU_SOURCE; strict
   // -std=c11 reproduces that on any glibc for every non-portable name.
-  for (const [fnName, header] of [['usleep', 'unistd'], ['asprintf', 'stdio']]) {
+  // The macro is chosen per name (Devin 4963686554 / HeyDeer 4964401320):
+  // `_DEFAULT_SOURCE` for usleep, `_GNU_SOURCE` only for asprintf & co.
+  for (const [fnName, header, macro] of [['usleep', 'unistd', '_DEFAULT_SOURCE'], ['asprintf', 'stdio', '_GNU_SOURCE']]) {
     const code = textOf(run(RET_ADDR('0x500'), { name: `get_${fnName}`, symbolFor: symbolsFor({ 0x210500n: fnName }), ...withFuncs }));
     const lines = code.split('\n');
     const firstInclude = lines.findIndex((l) => /^#include\b/.test(l));
-    const define = lines.findIndex((l) => /^#define _GNU_SOURCE 1\b/.test(l));
-    assert.equal(lines.findIndex((l) => l.trim()), lines.indexOf('#ifndef _GNU_SOURCE'), code);
+    const define = lines.findIndex((l) => new RegExp(`^#define ${macro} 1\\b`).test(l));
+    assert.equal(lines.findIndex((l) => l.trim()), lines.indexOf(`#ifndef ${macro}`), code);
     assert.ok(define >= 0 && define < firstInclude, `the feature macro must precede every #include:\n${code}`);
     assert.match(code, new RegExp(`#include <${header}\\.h>`), code);
     const prog = `${code}\nint main(void) { return get_${fnName}() == (uint64)(uintptr_t)(void *)${fnName} ? 0 : 1; }\n`;
@@ -398,7 +402,7 @@ test('REG-FUNCTION-ADDRESS-NAME: feature macro -- a non-portable function addres
   }
   // Negative control: a portable function adds no feature macro.
   const freeCode = textOf(run(RET_ADDR('0x500'), { name: 'get_free', symbolFor: symbolsFor({ 0x210500n: 'free' }), ...withFuncs }));
-  assert.doesNotMatch(freeCode, /_GNU_SOURCE/, freeCode);
+  assert.doesNotMatch(freeCode, /_GNU_SOURCE|_DEFAULT_SOURCE/, freeCode);
 });
 
 test('REG-FUNCTION-ADDRESS-NAME: restored definition -- a selected library-named function keeps the unit compiling or refuses complete (Devin 4959707965)', () => {
@@ -461,28 +465,42 @@ test('REG-FUNCTION-ADDRESS-SYNTHETIC-PREFIX: real functions named func_a / fn_1f
   }
 });
 
-// PR #10074 review (Devin 4963686554): `_GNU_SOURCE` exposes every GNU
-// extension, so `bl gettid` + `return usleep's address` produced
-// `#define _GNU_SOURCE` + <unistd.h> (`pid_t gettid(void)`) + the inferred
-// `uint64 gettid (__HEX_ANY_ARGS);`: "conflicting types for 'gettid'".
-// Expected: no feature macro when an inferred prototype could collide, and the
-// output compiles in the default glibc modes; synthetic or header-known callees
-// keep the macro (and strict C11).
-test('REG-FUNCTION-ADDRESS-NAME: feature macro vs inferred prototypes -- _GNU_SOURCE never exposes a declaration that contradicts one (Devin 4963686554)', () => {
-  const CALL_THEN_USLEEP = ['stp x29, x30, [sp, #-16]!', 'bl 0x210580', 'adrp x0, 0x210000', 'add x0, x0, #0x500', 'ldp x29, x30, [sp], #16', 'ret'];
-  const codeWith = (callee) => textOf(run(CALL_THEN_USLEEP, { name: 'get_fp', symbolFor: symbolsFor({ 0x210500n: 'usleep', 0x210580n: callee }), ...withFuncs }));
-  const harness = (code) => `${code}\nint main(void) { return get_fp(0) == (uint64)(uintptr_t)(void *)usleep ? 0 : 1; }\n`;
-  const gettid = codeWith('gettid');
+// PR #10074 review (Devin 4963686554, HeyDeer 4964401320): `_GNU_SOURCE`
+// exposes every GNU extension, so `bl gettid` + `return usleep's address`
+// produced <unistd.h>'s `pid_t gettid(void)` next to the inferred
+// `uint64 gettid (__HEX_ANY_ARGS);`: "conflicting types for 'gettid'". Leaving
+// the macro out instead left `asprintf` undeclared when the output also called
+// an unknown helper. Expected: usleep takes `_DEFAULT_SOURCE` (no declaration
+// beyond the default mode, so no new collision) and compiles even under
+// -std=c11; asprintf keeps `_GNU_SOURCE` next to an inferred helper prototype.
+test('REG-FUNCTION-ADDRESS-NAME: feature macro vs inferred prototypes -- usleep + gettid and asprintf + my_helper both compile (Devin 4963686554, HeyDeer 4964401320)', () => {
+  const CALL_THEN_ADDR = ['stp x29, x30, [sp, #-16]!', 'bl 0x210580', 'adrp x0, 0x210000', 'add x0, x0, #0x500', 'ldp x29, x30, [sp], #16', 'ret'];
+  const codeWith = (fn, callee) => textOf(run(CALL_THEN_ADDR, { name: 'get_fp', symbolFor: symbolsFor({ 0x210500n: fn, 0x210580n: callee }), ...withFuncs }));
+  const harness = (code, fn, extra = '') => `${code}\n${extra}int main(void) { return get_fp(0) == (uint64)(uintptr_t)(void *)${fn} ? 0 : 1; }\n`;
+  const gettid = codeWith('usleep', 'gettid');
   assert.match(gettid, /^uint64 gettid \(__HEX_ANY_ARGS\);$/m, gettid);
+  assert.match(gettid, /^#define _DEFAULT_SOURCE 1\b/m, gettid);
   assert.doesNotMatch(gettid, /_GNU_SOURCE/, gettid);
-  assert.match(gettid, /#include <unistd\.h>/, gettid);
-  for (const std of [null, 'gnu11', 'gnu17']) compileAndRun(gettid, { run: false, std, extraFlags: ['-Wno-deprecated-declarations'] });
-  // Negative controls: a synthetic callee (`sub_X`, no C library declares it)
-  // or a callee the header tables declare keeps the macro and strict C11.
-  for (const callee of ['sub_210580', 'getpid']) {
-    const code = codeWith(callee);
-    assert.match(code, /^#define _GNU_SOURCE 1\b/m, `${callee}:\n${code}`);
-    for (const std of ['c11', null, 'gnu11']) compileAndRun(callee === 'sub_210580' ? `${harness(code)}uint64 sub_210580() { return 0; }\n` : harness(code), { std, extraFlags: ['-Wno-deprecated-declarations'] });
+  // gettid is defined by the C library; the program only needs to link.
+  for (const std of ['c11', null, 'gnu11', 'gnu17']) compileAndRun(harness(gettid, 'usleep'), { std, extraFlags: ['-Wno-deprecated-declarations'] });
+  const helper = codeWith('asprintf', 'my_helper');
+  assert.match(helper, /^uint64 my_helper \(__HEX_ANY_ARGS\);$/m, helper);
+  assert.match(helper, /^#define _GNU_SOURCE 1\b/m, helper);
+  for (const std of ['c11', null, 'gnu11']) compileAndRun(harness(helper, 'asprintf', ''), { std, extraFlags: ['-Wno-deprecated-declarations'], linkExtra: 'uint64 my_helper() { return 0; }\n' });
+  // Negative control: a synthetic callee keeps the per-name macro too.
+  const synthetic = codeWith('usleep', 'sub_210580');
+  assert.match(synthetic, /^#define _DEFAULT_SOURCE 1\b/m, synthetic);
+});
+
+// The per-name classification is re-derived from the host compilers: every
+// non-portable name compiles under strict -std=c11 with exactly the macro the
+// closure chooses for it alone.
+test('REG-FUNCTION-ADDRESS-NAME: feature macro per name -- each non-portable function address compiles under -std=c11 with its macro', () => {
+  for (const name of [...FUNCTION_ADDRESS_NONPORTABLE_NAMES].sort()) {
+    const code = textOf(run(RET_ADDR('0x500'), { name: 'get_fp', symbolFor: symbolsFor({ 0x210500n: name }), ...withFuncs }));
+    const macro = FUNCTION_ADDRESS_GNU_SOURCE_NAMES.has(name) ? '_GNU_SOURCE' : '_DEFAULT_SOURCE';
+    assert.match(code, new RegExp(`^#define ${macro} 1\\b`, 'm'), `${name}:\n${code}`);
+    compileAndRun(code, { run: false, std: 'c11', extraFlags: ['-Wno-deprecated-declarations'] });
   }
 });
 

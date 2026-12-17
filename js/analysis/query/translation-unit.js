@@ -802,7 +802,7 @@ function isAccountedBodyPrefix(prefix) {
     const end = lineEnd < 0 ? prefix.length : lineEnd;
     const line = prefix.slice(pos, end);
     const trimmedLine = line.trim();
-    // The `#ifndef _GNU_SOURCE` block a non-portable function address adds
+    // The `#ifndef _GNU_SOURCE` / `_DEFAULT_SOURCE` block a non-portable function address adds
     // ahead of every include (PR #10074, Devin 4959707786); `#endif` only
     // closes that block.
     if (isFeatureMacroPreludeOpen(trimmedLine)) sawFeatureMacroOpen = true;

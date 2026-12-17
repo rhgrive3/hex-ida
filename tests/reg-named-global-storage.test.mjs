@@ -1236,14 +1236,20 @@ test('REG-STACK-GUARD-DIRECT-READ: a __stack_chk_guard read is never rewritten t
 // slot is named after its loader-written target (codefuse-arm64 00289a98…:
 // the slot at 0x12FE8 is `__stack_chk_guard`), so the name denotes the target,
 // not the slot: `adrp; ldr x0, [x8, :got_lo12:garr]; ret` returns &garr but was
-// rendered `return garr;` (garr's value), and an anonymous slot returned
-// undereferenced read the file's 0 instead of a non-null address.
-// Expected: a GOT-section address takes no name and is a non-null pointer slot
-// whether or not it is dereferenced; the same name in .data stays named.
-test('REG-GOT-SLOT-NAME: a GOT slot is a loader-filled pointer, never storage named after its target (Devin 4964203307)', () => {
-  const sectionsFor = (name) => [
+// rendered `return garr;` (garr's value).
+// Expected: a GOT-section address takes no name; the same name in .data stays
+// named. No loader value is invented (HeyDeer 4964401298, Devin 4964433735 on
+// 9be697a: a weak undefined target resolves to NULL, so forcing the slot
+// non-zero was wrong): an undereferenced slot read keeps the file's bytes (0
+// here), and a dereferenced one gets a pointer backing. The section may give
+// its extent only as `bytes` (HeyDeer 4964401308): `{ name: '.got', addr,
+// bytes }` without `size` must still be recognised.
+test('REG-GOT-SLOT-NAME: a GOT slot is never storage named after its target (Devin 4964203307, HeyDeer 4964401298/4964401308, Devin 4964433735)', () => {
+  const sectionsFor = (name, sizeless = false) => [
     { name: '.text', section: '.text', addr: 0x210000n, vmAddr: 0x210000n, size: 0x1000n, exec: true },
-    { name, section: name, addr: 0x220400n, vmAddr: 0x220400n, size: 0x100n, exec: false },
+    sizeless
+      ? { name, addr: 0x220400n, bytes: new Uint8Array(0x100) }
+      : { name, section: name, addr: 0x220400n, vmAddr: 0x220400n, size: 0x100n, exec: false },
   ];
   const RETURN_SLOT = ['adrp x8, 0x220000', 'ldr x0, [x8, #0x438]', 'ret'];
   const THROUGH_SLOT = ['adrp x8, 0x220000', 'ldr x8, [x8, #0x438]', 'ldr x0, [x8]', 'ret'];
@@ -1264,15 +1270,17 @@ test('REG-GOT-SLOT-NAME: a GOT slot is a loader-filled pointer, never storage na
   };
   try {
     for (const target of ['garr', '__stack_chk_guard']) {
-      for (const gotName of ['.got', '__got']) {
-        const opts = { name: 'rd', symbolFor: (a) => (BigInt(a) === 0x220438n ? target : null), sections: sectionsFor(gotName), regions: sectionsFor(gotName) };
+      for (const [gotName, sizeless] of [['.got', false], ['__got', false], ['.got', true]]) {
+        const label = `${target} ${gotName}${sizeless ? ' (bytes only)' : ''}`;
+        const opts = { name: 'rd', symbolFor: (a) => (BigInt(a) === 0x220438n ? target : null), sections: sectionsFor(gotName, sizeless), regions: sectionsFor(gotName) };
         const slot = textOf(run(RETURN_SLOT, opts));
-        assert.match(slot, /\bglobal_220438\b/, `${target} ${gotName}:\n${slot}`);
-        assert.doesNotMatch(slot, /\b(?:garr|stack_chk_guard)\b/, `${target} ${gotName}:\n${slot}`);
-        compileRun(`slot-${target}${gotName}`, slot, 'return rd() != 0 ? 0 : 1;');
+        assert.match(slot, /\bglobal_220438\b/, `${label}:\n${slot}`);
+        assert.doesNotMatch(slot, /\b(?:garr|stack_chk_guard)\b/, `${label}:\n${slot}`);
+        // The file holds 0 at the slot; nothing claims a loader-chosen value.
+        compileRun(`slot-${target}${gotName}${sizeless}`, slot, 'return rd() == 0 ? 0 : 1;');
         const through = textOf(run(THROUGH_SLOT, opts));
-        assert.doesNotMatch(through, /\b(?:garr|stack_chk_guard)\b/, `${target} ${gotName}:\n${through}`);
-        compileRun(`through-${target}${gotName}`, through, 'return rd() == 0 ? 0 : 1;');
+        assert.doesNotMatch(through, /\b(?:garr|stack_chk_guard)\b/, `${label}:\n${through}`);
+        compileRun(`through-${target}${gotName}${sizeless}`, through, 'return rd() == 0 ? 0 : 1;');
       }
     }
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }

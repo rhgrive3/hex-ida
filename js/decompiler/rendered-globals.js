@@ -179,18 +179,32 @@ export const RESERVED_GLOBAL_SYMBOL_NAMES = RESERVED_C_POSIX_GLOBAL_NAMES;
  * so that name denotes the slot's TARGET, not the 8-byte slot.  Rendering the
  * slot's value under it conflates the two (`return garr;` for
  * `adrp; ldr x0, [x8, :got_lo12:garr]; ret`, which returns &garr).  An
- * address inside a GOT section therefore takes no name: it stays `global_X`,
- * and the C closure models it as a loader-filled pointer slot.
+ * address inside a GOT section therefore takes no name: it stays `global_X`.
+ * Its VALUE is not invented: a dereferenced slot is a pointer to storage of
+ * its own (as before), an undereferenced read keeps the file's bytes -- an
+ * unresolved weak symbol's slot really is 0, and a non-null address cannot be
+ * proven without the slot's relocation binding (HeyDeer 4964401298, Devin
+ * 4964433735).
  * Regression: tests/reg-named-global-storage.test.mjs (REG-GOT-SLOT-NAME).
  */
 const GOT_SECTION_NAME_RE = /^(?:\.got(?:\.plt)?|__got|__auth_got|__la_symbol_ptr|__nl_symbol_ptr|__DATA(?:_CONST)?,__(?:got|auth_got|la_symbol_ptr|nl_symbol_ptr))$/;
 export function isGotSectionName(name) {
   return typeof name === 'string' && GOT_SECTION_NAME_RE.test(name.trim());
 }
+// HeyDeer 4964401308: the same bounds rules as the C closure's
+// sectionBoundsForGlobal (start: addr/vaddr/va/start/address/vmAddr; size:
+// size/memsz/length/bytes.length/data.length), plus the declared size of a
+// zero-fill region, so a section described only by its bytes is recognised.
+function lenientAddress(value) {
+  if (typeof value === 'string' && value.trim() !== '') {
+    try { const v = BigInt(value.trim()); return v >= 0n ? v : null; } catch { return null; }
+  }
+  return toAddress(value);
+}
 function sectionStartAndEnd(sec) {
   if (!sec || typeof sec !== 'object') return null;
-  const start = toAddress(sec.addr ?? sec.vmAddr ?? sec.address ?? sec.vaddr ?? sec.start ?? null);
-  const size = toAddress(sec.size ?? sec.declaredSize ?? sec.memsz ?? null);
+  const start = lenientAddress(sec.addr ?? sec.vaddr ?? sec.va ?? sec.start ?? sec.address ?? sec.vmAddr ?? null);
+  const size = lenientAddress(sec.size ?? sec.memsz ?? sec.length ?? sec.bytes?.length ?? sec.data?.length ?? sec.declaredSize ?? null);
   if (start == null || size == null || size <= 0n) return null;
   return { start, end: start + size };
 }
