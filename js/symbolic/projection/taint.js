@@ -2,7 +2,7 @@
 import { stableDigest } from '../../core/identity/index.js';
 import { createEvidenceNode, createEvidenceEdge } from '../../core/evidence/index.js';
 import { createSymbolicEvidence } from '../evidence/symbolic-evidence.js';
-import { isTaintQueryResult } from '../query/taint.js';
+import { isTaintQueryResult } from '../taint/result-token.js';
 export function projectTaint(result,{identity=result?.identity,modelIdentity=result?.modelIdentity}={}) {
   if(!isTaintQueryResult(result,identity,modelIdentity)) return Object.freeze({status:'stale-or-unissued',evidence:null,graph:null});
   const queryHash=stableDigest({identity,modelIdentity,assumptions:result.execution?.assumptions??[],values:result.values,edges:result.edges,sinks:result.sinks,status:result.status,memoryObservations:result.execution?.memoryObservationRequests??[]});
