@@ -15290,24 +15290,12 @@
     {
       "path": "tests/phase8/foundation/issue-6202-effective-index-offset-typed-boundary.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase8/foundation/issue-6204-nzcv-typed-boundary.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase8/foundation/issue-6207-fcsel-fccmp-condition-domain.mjs",
@@ -17185,13 +17173,7 @@
     {
       "path": "tests/review-fix-track-8.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "#   throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/review-fix-track-9.test.mjs",
@@ -19351,13 +19333,7 @@
     {
       "path": "tests/wave1-track-7.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: [W1-T7-\\#1] parseCHPELoadConfig uses offset 124 on 32-bit PE and does not overwrite 32-bit image.arch to arm64ec -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wave1-track-8.test.mjs",
