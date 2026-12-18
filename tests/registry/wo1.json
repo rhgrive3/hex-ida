@@ -1000,13 +1000,7 @@
     {
       "path": "tests/decompiler/closure-memory-init-and-globals.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: memory subscript closure initializes uint8_t * memory = (uint8_t *)0, is idempotent, and reads real buffer bytes under qemu-aarch64 without SIGSEGV -- memory-init-buffer-read failed:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/decompile-engine-field.test.mjs",
@@ -1059,13 +1053,7 @@
     {
       "path": "tests/decompiler/humaneval-closure-got-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Fix 1: stack_chk_fail emits __stack_chk_fail alias without null include, is idempotent, and compiles+links under aarch64-linux-gnu-gcc -- stack-chk-fail-compile-link failed:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/humaneval-legacy-fixes.test.mjs",
@@ -1130,13 +1118,7 @@
     {
       "path": "tests/decompiler/ida-style.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: IDA style keeps line metadata and the decompiler line kind for provenance -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/ida-webs.test.mjs",
@@ -1443,13 +1425,7 @@
     {
       "path": "tests/decompiler/pass9-semantic-core.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Fix 1: binText and unaryText cast pointer operands to (uintptr_t) on integer-only ops and compile with gcc -- '((uintptr_t)(a1)) - ((uintptr_t)(a2))'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass9-wiring-ir-closure.test.mjs",
@@ -1663,13 +1639,7 @@
     {
       "path": "tests/public-benchmark/gate-e-live-truth.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: live Gate E measures all 9 local corpus axes with provenance and never claims BEYOND_IDA without reexec evidence -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/public-benchmark/ida-parser.test.mjs",
