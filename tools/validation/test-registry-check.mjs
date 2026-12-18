@@ -75,6 +75,13 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
       if (!VALID_RUNNERS.has(entry.runner)) {
         invalidEntries.push(`${reg.file}:${p}: invalid runner "${entry.runner}"`);
       }
+      if (entry.args !== undefined) {
+        if (entry.runner !== 'node-script') {
+          invalidEntries.push(`${reg.file}:${p}: args is only supported for runner "node-script"`);
+        } else if (!Array.isArray(entry.args) || entry.args.length === 0 || entry.args.some((a) => typeof a !== 'string' || a.trim().length === 0)) {
+          invalidEntries.push(`${reg.file}:${p}: args must be a non-empty array of non-empty strings`);
+        }
+      }
       if (seen.has(p)) {
         duplicates.push(`${p} (in ${seen.get(p)} and ${reg.file})`);
       } else {
