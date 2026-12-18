@@ -3,7 +3,7 @@ import { BinaryImage, functionSeed } from './model.js';
 import { chainedPointerSites, parseChainedImports, parseChainedBindingSites, parseClassicBindings, parseExportTrie, resolveMachOPointer } from './macho-dyld.js';
 import { MACHO_METADATA_LIMITS, createMachOMetadataBudget, ensureMachOMetadataBudget, markMachOMetadataPartial } from './macho-budget.js';
 import { cpuName, subtypeBase, cpuArchName, sliceArchName, selectDefaultFatSlice, validateFatSlice, validateFatContainer, probePastEndArm64SliceSync, parseInnerMachOHeader } from './macho-fat.js';
-import { dyldCacheAuthority, malformedAppleCodeSignature, parseAppleCodeSignature } from '../apple/knowledge.js';
+import { dyldCacheAuthority, malformedAppleCodeSignature, parseAppleCodeSignature, registerMachOImageAuthorityResolver } from '../apple/knowledge.js';
 import { deepFreeze } from '../core/identity/index.js';
 import { IncrementalSha256 } from '../cache/content-identity.js';
 import { getEngineMode, wasmSha256Hash } from '../core/hex-engine-bridge.js';
@@ -17,6 +17,7 @@ const MAX_CANONICAL_METADATA_READ_BYTES = 1024 * 1024;
 export function machOImageAuthority(image) {
   return image && typeof image === 'object' ? ISSUED_MACHO_IMAGES.get(image) ?? null : null;
 }
+registerMachOImageAuthorityResolver(machOImageAuthority);
 
 export function reissueMachOImageAuthority(clone, producer) {
   const authority = ISSUED_MACHO_IMAGES.get(producer);

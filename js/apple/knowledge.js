@@ -1,6 +1,4 @@
 import { deepFreeze } from '../core/identity/index.js';
-import { chainedPointerSites } from '../binary/macho-dyld.js';
-import { machOImageAuthority } from '../binary/macho-core.js';
 import {
   SWIFT_PROVIDER_ID,
   SWIFT_PROVIDER_VERSION,
@@ -13,6 +11,24 @@ import {
 } from '../metadata/objc.js';
 import { IncrementalSha256 } from '../cache/content-identity.js';
 import { sanitizePointer } from '../objc-legacy.js';
+
+// macho-core registers its private authority lookup after module evaluation to
+// eliminate the apple/knowledge <-> macho-core <-> macho-dyld cycle while keeping
+// ISSUED_MACHO_IMAGES owned by macho-core (regression ID: lane2-macho-cycle-authority-inversion).
+// Fails closed (returns null) if no loader has registered a resolver.
+let canonicalMachOImageAuthority = null;
+export function registerMachOImageAuthorityResolver(resolver) {
+  if (typeof resolver !== 'function') {
+    throw new TypeError('macho-image-authority-resolver-required');
+  }
+  if (canonicalMachOImageAuthority !== null && canonicalMachOImageAuthority !== resolver) {
+    throw new TypeError('macho-image-authority-resolver-already-registered');
+  }
+  canonicalMachOImageAuthority = resolver;
+}
+function lookupMachOImageAuthority(image) {
+  return canonicalMachOImageAuthority ? canonicalMachOImageAuthority(image) : null;
+}
 
 export const APPLE_KNOWLEDGE_SCHEMA = 'hex-apple-knowledge/v1';
 export const APPLE_KNOWLEDGE_PROVIDER_ID = 'apple.knowledge';
@@ -361,7 +377,7 @@ export function dyldCacheAuthority(cache) {
 
 /** Derive and execute an exact built-in provider from parser-issued image evidence. */
 export async function probeAppleLanguageMetadata(image, ecosystem) {
-  const imageAuthority = machOImageAuthority(image);
+  const imageAuthority = lookupMachOImageAuthority(image);
   if (!imageAuthority) throw new TypeError('apple-language-image-unissued');
   if (ecosystem !== 'swift' && ecosystem !== 'objc') throw new TypeError('apple-language-ecosystem-invalid');
   const binaryIdentity = imageAuthority.binaryIdentity;
@@ -767,7 +783,7 @@ function languageCell(result, expectedProviderId, expectedProviderVersion, bindi
 }
 
 export function buildAppleKnowledge({ image = null, binaryIdentity = null, sliceIdentity = null, swift = null, objc = null, dyldCache = null, mutations = [] } = {}) {
-  const imageAuthority = machOImageAuthority(image);
+  const imageAuthority = lookupMachOImageAuthority(image);
   const requestedBinaryIdentity = binaryIdentity == null ? imageAuthority?.binaryIdentity ?? null : nonEmptyIdentity(binaryIdentity);
   const requestedSliceIdentity = sliceIdentity == null ? imageAuthority?.sliceIdentity ?? null : nonEmptyIdentity(sliceIdentity);
   const identityAuthoritative = !!imageAuthority
