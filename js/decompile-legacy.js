@@ -3675,7 +3675,11 @@ function memoryStatement(insn, ctx, mk, base) {
     const rawMatBv = bvTarget && ctx.material && ctx.material.names
       ? ctx.material.names.get(bvTarget)
       : null;
-    const matBv = rawMatBv &&
+    // LEGACY-WB-ARG (tests/decompiler/pass8-legacy-fixes.test.mjs, 1C):
+    // mov x4,x0; ldrb w8,[x4],#1 emits x4 = a1 in the argument-copy
+    // path above. Its synthetic x4_1 has no definition. Use the physical
+    // copy for both access and writeback, preserving computed temporaries.
+    const matBv = bvTarget?.k !== 'arg' && rawMatBv &&
       (!bvCan || bvCan.reg === baseReg) &&
       (rawMatBv === baseReg || rawMatBv.startsWith(baseReg + '_'))
       ? rawMatBv

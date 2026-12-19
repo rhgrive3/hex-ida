@@ -127,12 +127,28 @@ test('Group 1C: nonCanonical copy feeding post-index memory op and raw-register 
     const res = decompileLegacy(model, opts);
     const code = decompiledText(res);
     assert.match(code, /\bx4\s*=\s*a1;/, `expected mov x4, x0 copy to be materialized before post-index op:\n${code}`);
+    assert.match(code, /x4 = a1;\s+x8 = \*\(uint8 \*\)\(x4\);\s+x4 = x4 \+ 1;/);
     const copyIdx = code.indexOf('x4 = a1;');
     const wbIdx = code.indexOf('x4 = x4 + 1;');
     assert.ok(wbIdx > copyIdx, `expected x4 = a1 before x4 = x4 + 1:\n${code}`);
     const closed = { ...res, pseudocode: code };
     closeFunctionOutput(closed);
     checkGccSyntax(closed.pseudocode, 'Group 1C postindex_copy_fn');
+  }
+
+  // LEGACY-WB-ARG: argument copies use the physical destination. Computed
+  // addresses have their own materialized name and must continue to use it.
+  for (const [setup, address, rhs] of [
+    ['mov x4, x0', 'x4', 'a1'],
+    ['add x4, x0, #8', 'x4_1', 'a1 + 8'],
+  ]) {
+    const { model, opts } = makeModel([setup, 'ldrb w8, [x4, #1]!', 'add w0, w8, #1', 'ret']);
+    const lines = decompileLegacy(model, opts).lines.filter(l => l.kind === 'stmt');
+    assert.deepEqual(lines.slice(0, 3).map(l => l.text), [
+      `${address} = ${rhs};`,
+      `${address} = ${address} + 1;`,
+      `x8 = *(uint8 *)(${address});`,
+    ]);
   }
 
   // Raw-register fallback (sbfiz -> __asm) forces read register into lost so x0 is not split to x0_1

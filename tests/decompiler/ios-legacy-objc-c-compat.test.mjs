@@ -150,7 +150,7 @@ test('3. Legacy svc #0x80, __data, __asm, and fallback placeholders compile as v
   assert.doesNotMatch(brokenText, /(?:^|[^a-zA-Z0-9_])\?(?:[^a-zA-Z0-9_]|$)/);
 });
 
-test('4. expr.js renders ror/smulh/umulh as C function calls and never truncates with ellipsis', () => {
+test('4. expr.js renders ror/smulh/umulh as C function calls and preserves expressions within the rendering budget', () => {
   const rorStr = renderExpr({ k: 'bin', op: 'ror', a: { k: 'reg', reg: 'x0' }, b: { k: 'const', v: 7n } });
   const smulhStr = renderExpr({ k: 'bin', op: 'smulh', a: { k: 'reg', reg: 'x0' }, b: { k: 'reg', reg: 'x1' } });
   const umulhStr = renderExpr({ k: 'bin', op: 'umulh', a: { k: 'reg', reg: 'x0' }, b: { k: 'reg', reg: 'x1' } });
@@ -164,7 +164,16 @@ test('4. expr.js renders ror/smulh/umulh as C function calls and never truncates
   for (let i = 1; i <= 15; i++) {
     chain = { k: 'bin', op: 'add', a: chain, b: { k: 'reg', reg: `var_long_identifier_${i}` } };
   }
-  const longRendered = renderExpr(chain, { maxLen: 80 });
+  // #9987 and tests/review-923-shard-05.test.mjs: maxLen explicitly
+  // requests a bounded preview. Check both the full expression and preview.
+  const longRendered = renderExpr(chain);
+  const expected = Array.from({ length: 16 }, (_, i) => `var_long_identifier_${i}`).join(' + ');
+  assert.equal(longRendered, expected);
+  const preview = renderExpr(chain, { maxLen: 80 });
+  assert.equal(preview.length, 80);
+  assert.match(preview, /^var_long_identifier_0 \+ var_long_identifier_1 \+ .*\.\.\.$/);
+  assert.doesNotMatch(preview, /…/);
+  assert.equal(renderExpr(chain, { maxLen: 65536 }), expected);
   assert.ok(longRendered.length > 220, 'long expression should remain complete');
   assert.doesNotMatch(longRendered, /…/);
 
