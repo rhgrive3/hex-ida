@@ -8678,7 +8678,9 @@ static void test_saved_double_results() {
     }
     CHECK(st == HEX_OK && res.validate.ok);
     CHECK(str_contains(res.text, res.text_len, "2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#176]"));
-    CHECK(str_contains(res.text, res.text_len, "fadd %d0,%d1,%d2"));
+    CHECK(str_contains(res.text, res.text_len, "fadd d0,d0,d1"));
+    CHECK(str_contains(res.text, res.text_len, " = hex_ordered_add_"));
+    CHECK(!str_contains(res.text, res.text_len, "\"=w\""));
     CHECK(str_contains(res.text, res.text_len, "__builtin_memcpy(&hex_bank[22], &"));
     CHECK(str_contains(res.text, res.text_len, "hex_bank[25] = 0;"));
     if (count == 4u) {

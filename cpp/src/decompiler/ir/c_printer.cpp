@@ -4146,6 +4146,17 @@ class CPrinter {
       const uint32_t extra = resume_extra_spill_bytes_;
       emit_c("#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
              "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+      // #10016 (2029, 3654), test_saved_double_results. Host Clang
+      // rejects ARM-only inline constraints. Use the same external C
+      // ABI as the resume thunk. The ABI fixes the operand order in
+      // D0/D1, including the priority of distinct NaN payloads.
+      if (opts_.joined_d_count) {
+        ordered_add_name_ = private_name("hex_ordered_add_", name);
+        emit_c("extern double "); emit_sv(ordered_add_name_); emit_c("(double, double);\n");
+        emit_c("__asm__(\".text\\n.p2align 2\\n\" HEX_A64_SYMBOL(");
+        emit_sv(ordered_add_name_);
+        emit_c(") \":\\nfadd d0,d0,d1\\nret\\n\");\n");
+      }
       emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
       emit_sv(name);
       emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
@@ -8264,10 +8275,10 @@ typedef struct {
         } else if (opts_.joined_d_count && s->resume_write == 0x50u &&
             r && r->kind == CEXPR_BINARY && r->op == CBIN_ADD && l &&
             !l->type.ptr_depth && l->type.kind == CTYPE_FLOAT && l->type.width_bits == 64u) {
-          emit_c("__asm__(\"fadd %d0,%d1,%d2\" : \"=w\"(");
-          emit_expr(l, depth + 1u); emit_c(") : \"w\"((double)(");
-          emit_expr(r->lhs, depth + 1u); emit_c(")), \"w\"((double)(");
-          emit_expr(r->rhs, depth + 1u); emit_c(")))");
+          if (ordered_add_name_.empty()) { declaration_conflict_ = true; return; }
+          emit_expr(l, depth + 1u); emit_c(" = "); emit_sv(ordered_add_name_);
+          emit_c("((double)("); emit_expr(r->lhs, depth + 1u);
+          emit_c("), (double)("); emit_expr(r->rhs, depth + 1u); emit_c("))");
         } else {
           emit_child_expr(l, expr_precedence(l) < 14u, depth);
           emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));
@@ -8469,6 +8480,7 @@ typedef struct {
   hex::StringView step_base_name_{};
   hex::StringView epilogue_name_{};
   hex::StringView epilogue_x0_name_{};
+  hex::StringView ordered_add_name_{};
   const CallExternSet* call_decls_ = nullptr;
   const CExpr* suppress_call_site_cast_expr_ = nullptr;
   const CFuncAst* cur_func_ = nullptr;
