@@ -4584,6 +4584,21 @@ class CPrinter {
           ++load_slot;
         }
       }
+      // #10016 (3040), test_joined_double_copy. The only accepted
+      // restoration is the second visible GP pointer, saved across this
+      // call by the normal spill planner. Never reuse the callee's X1.
+      if (opts_.restore_entry_x1_site == id) {
+        bool reloaded = false;
+        for (uint32_t k = 0u; k < scnt; ++k)
+          reloaded |= resume_occs_[occ].spill_vars[k] == 1u;
+        if (!reloaded || cur_func_->param_count < 2u ||
+            !cur_func_->params[0].type.ptr_depth || !cur_func_->params[1].type.ptr_depth ||
+            !opts_.forward_joined_result_keep_x0) {
+          declaration_conflict_ = true;
+          return;
+        }
+        store(1u); emit_c("(uint64_t)"); emit_sv(cur_func_->params[1].name); emit_c(";\n");
+      }
       const uint32_t rcnt = resume_occs_[occ].remat_cnt;
       for (uint32_t k = 0u; k < rcnt; ++k) {
         const uint32_t v = resume_occs_[occ].remat_vars[k];

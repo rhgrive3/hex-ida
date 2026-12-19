@@ -8595,7 +8595,82 @@ static void test_guarded_gp_tags() {
   reject(23u, 0x1e204000u);  // FP destination.
 }
 
+// #10016 (3040): preserve the advanced cursor, the entry pointer and the final D bits.
+static void test_joined_double_copy() {
+  uint32_t words[] = {
+      // Save frame and test whether the destination has room.
+      0xa9bc5ff8u, 0xa90157f6u, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+      0xaa0003f3u, 0xa940a015u, 0xeb0802bfu, 0x540000e2u,
+      // Append one GP and D pair without a call.
+      0xf9400028u, 0xf90002a8u, 0xfd400420u, 0xfd0006a0u, 0x910042b6u,
+      0x14000030u,
+      // Compute the required capacity and check for overflow.
+      0xf9400274u, 0xcb1402a9u, 0x9344fd36u, 0x910006c9u, 0xd37cfd2au,
+      0xb500060au, 0xcb140108u, 0x9343fd0au, 0xeb09015fu, 0x9a898149u,
+      0xb27cebeau, 0xeb0a011fu, 0x92fe0008u, 0x9a883137u,
+      // Save entry X1 in X24 across allocation, or select X0=0.
+      0xb4000117u, 0xd37cfee8u, 0xb50004c8u, 0xaa0103f8u, 0xd37ceee0u,
+      0x94000122u, 0xaa1803e1u, 0x14000002u, 0xd2800000u,
+      // Append in the new storage.
+      0x8b161009u, 0x8b171008u, 0xf940002au, 0xf900012au, 0xfd400420u,
+      0xfd000520u, 0x91004136u, 0xeb15029fu, 0x54000160u,
+      // Advance the old and new cursors over GP and D pairs.
+      0xaa1403e9u, 0xaa0003eau, 0xf940012bu, 0xf900014bu, 0xfd400520u,
+      0xfd000540u, 0x91004129u, 0x9100414au, 0xeb15013fu, 0x54ffff21u,
+      // Commit the storage and optionally release the old one.
+      0xa9005a60u, 0xf9000a68u, 0xb4000074u, 0xaa1403e0u, 0x9400013du,
+      0xf9000676u,
+      // Restore frame and overflow exits.
+      0xa9437bfdu, 0xa9424ff4u, 0xa94157f6u, 0xa8c45ff8u, 0xd65f03c0u,
+      0x94000144u, 0x94000145u,
+  };
+  auto run = [&](bool expect_ok) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "joined_double_copy";
+    in.name_len = sizeof("joined_double_copy") - 1u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!expect_ok) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(status == HEX_OK && res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    const auto restore = c.find("hex_bank[1] = (uint64_t)a2;");
+    CHECK(restore != std::string::npos && restore > c.find("hex_resume_1:"));
+    CHECK(c.find("2: ldr x1,[sp,#8]") != std::string::npos);
+    size_t pos = 0u;
+    for (unsigned i = 0; i < 3u; ++i) {
+      pos = c.find("__builtin_memcpy(&hex_bank[22], &v", pos);
+      CHECK(pos != std::string::npos);
+      pos = c.find("hex_bank[23] = 0;", pos);
+      CHECK(pos != std::string::npos);
+    }
+  };
+  run(true);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    run(false);
+    words[at] = saved;
+  };
+  reject(32u, 0xaa0203f8u);  // X24 saves X2.
+  reject(35u, 0xaa1703e1u);  // X1 restored from a different register.
+  reject(37u, 0xd2800020u);  // Nonzero X0 alternative.
+  reject(12u, 0xd503201fu);  // Missing D store.
+  reject(42u, 0xfd400620u);  // Unproven D load base.
+}
+
 int main() {
+  test_joined_double_copy();
   test_guarded_gp_tags();
   test_joined_checked_x1_pair();
   test_joined_stack_s_pair();

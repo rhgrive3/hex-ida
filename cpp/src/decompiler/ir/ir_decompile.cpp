@@ -22,6 +22,8 @@ struct JoinedReturnWrites {
   uint64_t physical_error_test = 0u;
   uint32_t paired_x1 = kNoVal;
   uint32_t updated_x0 = kNoVal;
+  uint32_t restore_x1_call = kNoVal;
+  bool saw_x0_zero = false;
   static constexpr uint32_t kCapacity = 16u;
   uint32_t ids[kCapacity];
   uint32_t count = 0u;
@@ -169,14 +171,14 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   // in-function SSA provenance with no unwritten OP_CALLEE_SAVED or
   // OP_CALL_CLOBBER root (preserving R15 Neg 6 unwritten-x19 rejection).
   auto has_proven_load_base = [&](uint32_t blk, uint64_t load_pc,
-                                 uint32_t* q_id = nullptr) -> bool {
+                                 uint32_t* q_id = nullptr, uint32_t vec_width = 128u) -> bool {
     uint32_t load_id = kNoVal;
     for (uint32_t k = 0u; k < fn.num_insts; ++k) {
       const auto& ins = fn.insts[k];
       if (!ins.dead && ins.block == blk && ins.pc == load_pc &&
           ins.op == OP_MEM_LOAD &&
           ins.reg_class == (q_id ? REG_CLASS_VEC : REG_CLASS_GP) &&
-          ins.width == (q_id ? 128u : 64u)) {
+          ins.width == (q_id ? vec_width : 64u)) {
         if (load_id != kNoVal) return false;
         load_id = k;
       }
@@ -233,8 +235,13 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           if (!push(ins.src0) || !push(ins.src1)) return false;
           break;
         case OP_PHI: {
-          if (q_id) return false;
-          if (ins.phi_cnt == 0u || !fn.phi_args) return false;
+          // #10016 (3040), test_joined_double_copy. For an advancing
+          // cursor, visit both the initial address and the loop update.
+          if (q_id && (vec_width != 64u || ins.phi_cnt != 2u ||
+                       ins.reg_class != REG_CLASS_GP || ins.width != 64u))
+            return false;
+          if (ins.phi_cnt == 0u || !fn.phi_args || ins.phi_off > fn.num_phi_args ||
+              ins.phi_cnt > fn.num_phi_args - ins.phi_off) return false;
           for (uint32_t pi = 0u; pi < ins.phi_cnt; ++pi) {
             if (!push(fn.phi_args[ins.phi_off + pi].val)) return false;
           }
@@ -459,24 +466,30 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           // Q load consumed by a live same-block store is materialized even
           // when there is no subsequent call. Require a proven address and
           // mirror the loaded bits at the definition, never by reloading.
-          if (joined_writes && d.flags == DEC_FLAG_FP_SIMD && d.width == 128u &&
+          // #10016 (3040), test_joined_double_copy. A D load clears the
+          // high half. Use the existing 64-bit write tag, not a Q copy.
+          const bool d_copy = d.width == 64u && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+              i < fn.blk_end[b] && fn.dec[i].kind == DEC_MEM_STORE &&
+              fn.dec[i].width == 64u && fn.dec[i].flags == DEC_FLAG_FP_SIMD &&
+              fn.dec[i].rd == d.rd && fn.dec[i].addr_mode == ADDR_UNSIGNED_OFFSET;
+          if (joined_writes && d.flags == DEC_FLAG_FP_SIMD && (d.width == 128u || d_copy) &&
               d.rd < 4u && (d.addr_mode == ADDR_UNSIGNED_OFFSET ||
                             d.addr_mode == ADDR_UNSCALED || d.addr_mode == ADDR_REG_OFFSET)) {
             uint32_t id = kNoVal;
             if (joined_writes->count >= JoinedReturnWrites::kCapacity ||
-                !has_proven_load_base(b, d.pc, &id)) return false;
+                !has_proven_load_base(b, d.pc, &id, d.width)) return false;
             bool stored = false;
             for (uint32_t k = id + 1u; k < fn.num_insts; ++k) {
               const auto& use = fn.insts[k];
               if (!use.dead && use.block == b && use.op == OP_MEM_STORE &&
-                  use.width == 128u && use.src1 == id && use.pc > d.pc) {
+                  use.width == d.width && use.src1 == id && use.pc > d.pc) {
                 stored = true;
                 break;
               }
             }
             if (!stored) return false;
             joined_writes->ids[joined_writes->count++] = id;
-            pending_q_reads &= ~(1u << d.rd);
+            if (d.width == 128u) pending_q_reads &= ~(1u << d.rd);
             break;
           }
           if (d.flags & DEC_FLAG_FP_SIMD) {
@@ -575,6 +588,14 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
             return false;
           break;
         case DEC_MOVZ:
+          // #10016 (3040): keep the SSA zero alternative to a call's
+          // X0 only with the checked entry-X1 restoration below.
+          if (joined_writes && out_replaces_x0 && !d.rd && !d.flags &&
+              d.width == 64u && !d.imm_u) {
+            joined_writes->saw_x0_zero = true;
+            *out_replaces_x0 = true;
+            break;
+          }
           // #10016 (3488), test_joined_w0_literal. MOVZ W0 zero-extends
           // its literal into X0. Keep this SSA result across the join and
           // restore X1 and Q0..Q3 from the entry or most recent BL bank.
@@ -588,6 +609,28 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         case DEC_MOVN:
         case DEC_MOVK:
         case DEC_LOGIC_REG:
+          // #10016 (3040), test_joined_double_copy. MOV X1,Xsaved
+          // immediately follows BL. Require the exact entry X1 live in
+          // Xsaved at that call and independently verify its C spill.
+          if (joined_writes && d.kind == DEC_LOGIC_REG && d.rd == 1u &&
+              d.rn == 31u && d.rm >= 19u && d.rm <= 28u && !d.flags &&
+              d.width == 64u && d.subop == 4u && !d.aux && i >= fn.blk_start[b] + 2u &&
+              fn.dec[i - 2u].kind == DEC_BL) {
+            if (joined_writes->restore_x1_call != kNoVal || !fn.call_snaps) return false;
+            for (uint32_t k = 0u; k < fn.num_call_snaps; ++k) {
+              const auto& snap = fn.call_snaps[k];
+              if (snap.call_inst >= fn.num_insts ||
+                  fn.insts[snap.call_inst].pc != fn.dec[i - 2u].pc) continue;
+              if (snap.gp[d.rm] >= fn.num_insts) return false;
+              const auto& saved = fn.insts[snap.gp[d.rm]];
+              if (saved.dead || saved.op != OP_PARAM || saved.imm != 1u ||
+                  saved.reg_class != REG_CLASS_GP || saved.width != 64u) return false;
+              joined_writes->restore_x1_call = snap.call_inst;
+              break;
+            }
+            if (joined_writes->restore_x1_call == kNoVal) return false;
+            break;
+          }
           if ((d.flags & DEC_FLAG_FP_SIMD) ||
               (d.rd != 31u && (d.rd < 8u || d.rd > 28u)))
             return false;
@@ -691,7 +734,10 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   // entry x0..x7, q0..q7 into hex_bank and restores x1 + q0..q3 on 0-call return
   // while keeping C-returned SSA X0). Direct calls require a proven general
   // frame below. Do not combine the immediate and field-load proofs.
-  if (saw_w0_literal) {
+  if (joined_writes && (joined_writes->saw_x0_zero || joined_writes->restore_x1_call != kNoVal)) {
+    if (!hit_entry || !joined_writes->saw_x0_zero || joined_writes->restore_x1_call == kNoVal ||
+        saw_blr || saw_x0_load || saw_w0_literal || !joined_writes->count) return false;
+  } else if (saw_w0_literal) {
     if (!hit_entry || saw_blr || saw_x0_load) return false;
   } else if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr) {
     if (!saw_entry_field_compare || !saw_checked_reload || !all_field_loads_guarded)
@@ -1587,6 +1633,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   bool joined_has_early_ret = false;
   bool joined_has_bare_x0_load = false;
   JoinedReturnWrites joined_writes{};
+  uint16_t restore_entry_x1 = 0u;
   const uint16_t s_pair = opaque_result && !single_fwd && !fn.ret_is_fp ? joined_stack_s_pair(fn) : 0u;
   const auto* gp_literals = opaque_result && !single_fwd ? guarded_gp_tags(fn) : nullptr;
   JoinedGpTags gp_tags{};
@@ -1705,7 +1752,16 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     // #10016 (1566/1668): keep the SSA result only on a fully planned
     // direct-call frame. Its bank snapshots X1 and Q0..Q3 both at entry
     // and after every call. Never use the stack-receiver or tail path.
-    const bool direct_entry = joined_reaches_entry && !joined_has_blr;
+    if (joined_writes.restore_x1_call != kNoVal) {
+      if (!all_direct || !table.resume_x8_general || table.resume_result_x1_offset ||
+          table.count > 65535u || joined_has_early_ret) return reject_opaque();
+      for (uint32_t i = 0u; i < table.count; ++i) {
+        if (table.sites[i].call_inst_id == joined_writes.restore_x1_call)
+          restore_entry_x1 = static_cast<uint16_t>(i + 1u);
+      }
+      if (!restore_entry_x1) return reject_opaque();
+    }
+    const bool direct_entry = joined_reaches_entry && !joined_has_blr && !restore_entry_x1;
     const bool can_keep_x0 = direct_entry
         ? all_direct && table.resume_general && !table.resume_x8_general &&
           !joined_has_bare_x0_load && !joined_has_early_ret
@@ -1760,7 +1816,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         const auto& load = fn.insts[id];
         const uint64_t offset = load.pc - fn.base_addr;
         if (load.dead || offset % 4u || offset / 4u >= fn.word_count) return reject_opaque();
-        const auto tag = static_cast<uint8_t>(0x40u | fn.dec[offset / 4u].rd);
+        const auto tag = static_cast<uint8_t>((load.width == 64u ? 0x50u : 0x40u) |
+                                               fn.dec[offset / 4u].rd);
         if (writes[id] && writes[id] != tag) return reject_opaque();
         writes[id] = tag;
       }
@@ -2533,6 +2590,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;
   backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
   backend_cfg.printer.joined_gp_tags = gp_literals ? &gp_tags : nullptr;
+  backend_cfg.printer.restore_entry_x1_site = restore_entry_x1;
   backend_cfg.printer.joined_s_pair_offset = joined_result ? s_pair : 0u;
   backend_cfg.printer.forward_joined_result_keep_x0 =
       joined_result && joined_replaces_x0 && !table.resume_stack_receiver;
