@@ -199,7 +199,7 @@ test('4. mixed GP+FP fixed-arity calls track gpIdx separately so x0 is kept in r
     // Either x0's computation is preserved as a statement before the call OR inlined into the 2nd argument;
     // it must NOT be dropped as a dead store leaving a bare uninitialized x0.
     const hasSetupStmt = /x0\s*=/.test(code);
-    const hasInlinedExpr = new RegExp(`\\b${fn}\\([^,]+,\\s*[^)]*\\+\\s*1\\)`).test(code);
+    const hasInlinedExpr = new RegExp(`\\b${fn}\\([^,]+,\\s*(?:[^()]+|\\([^()]*\\))*\\+\\s*1\\)`).test(code);
     assert.ok(hasSetupStmt || hasInlinedExpr, `x0 setup before ${fn} was dropped as dead store:\n${code}`);
   }
 });
