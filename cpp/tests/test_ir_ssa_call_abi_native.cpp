@@ -18608,7 +18608,138 @@ static void test_resume_swift_error_carrier() {
   }
 }
 
+// #10016, reduced from 1828. A direct call receives a local record in X0
+// and an unmodified X20. Only a successful X21 test copies its fields back.
+static void test_resume_receiver_record() {
+  uint32_t words[] = {
+      enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+      0xf9400003u, 0xf9400688u, 0x39400289u, 0x390003e9u, 0xf90007e8u,
+      0x3dc00680u, 0x3d8007e0u, enc_add_x_sp(0u, 0u), enc_bl(64),
+      0xb50000b5u, // cbnz x21, epilogue
+      0xf94007e8u, 0xf9000688u, 0x3dc007e0u, 0x3d800680u,
+      enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()
+  };
+  auto run = [&](IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "receiver_record";
+    in.name_len = std::strlen(in.name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+  IrV2Result r{};
+  CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.validate.ok && r.text);
+  CHECK(std::strstr(r.text, "hex_bank[13]"));
+  const char* probe = R"asm(
+.text
+.globl _start, FIRST
+_start:
+  sub sp,sp,#32
+  mov x24,sp
+  mov x20,sp
+  mov x21,#0
+  mov x9,#41
+  mov x10,#7
+  stp x9,x10,[sp]
+  mov x9,#11
+  mov x10,#12
+  stp x9,x10,[sp,#16]
+  mov x1,#BEFORE
+  mov x0,sp
+  bl receiver_record
+  cmp sp,x24
+  b.ne fail
+  cmp x20,x24
+  b.ne fail
+  cmp x21,#BEFORE
+  b.ne fail
+  cmp x0,#25
+  b.ne fail
+  ldr x9,[x20,#8]
+  ldp x10,x11,[x20,#16]
+#if BEFORE
+  cmp x9,#7
+  b.ne fail
+  cmp x10,#11
+  b.ne fail
+  cmp x11,#12
+  b.ne fail
+  cmp x8,#77
+  b.ne fail
+  umov x9,v0.d[0]
+  cmp x9,#55
+#else
+  cmp x9,#8
+  b.ne fail
+  cmp x10,#21
+  b.ne fail
+  cmp x11,#22
+  b.ne fail
+  cmp x8,#8
+  b.ne fail
+  umov x9,v0.d[0]
+  cmp x9,#21
+#endif
+  b.ne fail
+  mov x0,#0
+  b exit_probe
+FIRST:
+  cmp sp,x0
+  b.ne fail
+  cmp x3,#41
+  b.ne fail
+  cmp x8,#7
+  b.ne fail
+  cmp x20,x24
+  b.ne fail
+  cbnz x21,fail
+  umov x9,v0.d[1]
+  cmp x9,#12
+  b.ne fail
+  ldrb w9,[sp]
+  cmp w9,#41
+  b.ne fail
+  mov x21,x1
+  mov x8,#8
+  str x8,[sp,#8]
+  mov x9,#21
+  mov x10,#22
+  stp x9,x10,[sp,#16]
+  mov x8,#77
+  mov x0,#55
+  fmov d0,x0
+  mov x0,#25
+  ret
+fail:
+  mov x0,#1
+exit_probe:
+  mov x8,#93
+  svc #0
+)asm";
+  run_entry_probe(r.text, probe, false, "sub_10012C");
+  run_entry_probe(r.text, probe, true, "sub_10012C");
+  IrV2Result display{};
+  CHECK(run(IrV2OutputIntent::Display, display) == HEX_OK && display.text &&
+        !std::strstr(display.text, "hex_bank["));
+  for (auto bad : {0xb50000b4u, 0xb40000b5u, 0xb5000075u}) {
+    words[12] = bad; // wrong register, wrong polarity or partial copy
+    IrV2Result neg{};
+    CHECK(run(IrV2OutputIntent::Recompile, neg) == HEX_ERR_UNSUPPORTED && !neg.validate.ok);
+  }
+  words[12] = 0xb50000b5u;
+  words[9] = 0x3d800be0u; // Q0 overlaps the frame record.
+  IrV2Result overlap{};
+  CHECK(run(IrV2OutputIntent::Recompile, overlap) == HEX_ERR_UNSUPPORTED && !overlap.validate.ok);
+}
+
 int main() {
+  test_resume_receiver_record();
   test_resume_swift_error_carrier();
   test_resume_conditional_self_bank();
   test_resume_x8_sp_copy_on_one_edge();

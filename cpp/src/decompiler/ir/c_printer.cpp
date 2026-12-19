@@ -2983,6 +2983,17 @@ class CPrinter {
       }
       if (!capture) return false;
     }
+    // #10016, test_resume_receiver_record. The two unsaved registers
+    // are read from the physical bank, never from caller stack slots.
+    if (f.resume_record_q_offset) {
+      constexpr uint32_t context = (1u << 20u) | (1u << 21u);
+      if (f.resume_record_q_offset < 16u || f.resume_record_q_offset > f.resume_bytes - 32u ||
+          f.resume_record_q_offset % 16u || f.resume_count != 1u || f.resume_pair_count ||
+          f.resume_fp_pair_count || f.resume_error_slot || f.resume_error_carrier_slot ||
+          f.resume_receiver_slot || f.resume_no_caller_stack || (f.arm64_stack_saved_gp & context) != context)
+        return false;
+      pro_mask |= context;
+    }
     if ((f.arm64_stack_saved_gp & ~pro_mask) || (f.arm64_stack_saved_fp & ~pro_fp_mask)) return false;
     const uint32_t gp_count = static_cast<uint32_t>(__builtin_popcount(f.arm64_stack_saved_gp));
     const uint32_t fp_count = static_cast<uint32_t>(__builtin_popcount(f.arm64_stack_saved_fp));
@@ -3980,6 +3991,7 @@ class CPrinter {
       emit_u64_dec(bank_bytes);
       emit_c("\\nstp x0,x1,[sp]\\nstp x2,x3,[sp,#16]\\n\"\n"
              "        \"stp x4,x5,[sp,#32]\\nstp x6,x7,[sp,#48]\\nstp x8,xzr,[sp,#64]\\n\"\n");
+      if (f.resume_record_q_offset) emit_c("        \"stp x20,x21,[sp,#96]\\n\"\n");
       emit_c(carrier ? "        \"stp xzr,x21,[sp,#80]\\n\"\n"
                      : "        \"stp xzr,xzr,[sp,#80]\\n\"\n");
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
@@ -4091,7 +4103,7 @@ class CPrinter {
       // outer stub will save these registers again. Keep the scalar GP
       // result in X0 and restore the inner bank before releasing it,
       // otherwise the private C body's arguments leak into later calls.
-      if (f.resume_recursive_gp && !opts_.forward_joined_result) {
+      if ((f.resume_recursive_gp || f.resume_record_q_offset) && !opts_.forward_joined_result) {
         emit_c("        \"ldr x1,[sp,#8]\\nldp x2,x3,[sp,#16]\\nldp x4,x5,[sp,#32]\\n"
                "ldp x6,x7,[sp,#48]\\nldr x8,[sp,#64]\\n\"\n"
                "        \"ldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]\\n"
@@ -4099,6 +4111,15 @@ class CPrinter {
       }
       if (carrier) {
         emit_c("        \"mov x21,x"); emit_u64_dec(carrier); emit_c("\\n\"\n");
+      }
+      if (f.resume_record_q_offset) {
+        // Preserve the BL result on error. On success X8 and Q0 hold the
+        // same local fields that the C body just copied to the receiver.
+        emit_c("        \"cbnz x21,4f\\nldr x8,[sp,#");
+        emit_u64_dec(bank_bytes + f.resume_record_q_offset - 8u);
+        emit_c("]\\nldr q0,[sp,#");
+        emit_u64_dec(bank_bytes + f.resume_record_q_offset);
+        emit_c("]\\n4:\\n\"\n");
       }
       // #10016, test_resume_saved_second_result. The stack here still
       // includes the register bank. Reload only on the final return path.
@@ -4220,8 +4241,14 @@ class CPrinter {
           }
         } else if (j < vis + gp_count) {
           emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
-          emit_c(" = ("); emit_type(param.type); emit_c(")*(uint64_t *)(stack_frame + ");
-          emit_u64_dec(saved_off[reg_order[j - vis]]); emit_c(");\n");
+          const uint32_t reg = reg_order[j - vis];
+          emit_c(" = ("); emit_type(param.type);
+          if (f.resume_record_q_offset && (reg == 20u || reg == 21u)) {
+            emit_ch(')'); emit_sv(frame_out_); emit_ch('['); emit_u64_dec(reg - 8u); emit_c("];\n");
+          } else {
+            emit_c(")*(uint64_t *)(stack_frame + ");
+            emit_u64_dec(saved_off[reg]); emit_c(");\n");
+          }
         } else {
           emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
           emit_c(" = *(double *)(stack_frame + ");

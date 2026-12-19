@@ -2479,6 +2479,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   out->resume_fp_depth = 0u;
   out->resume_saved_gp = 0u;
   out->error_carrier_slot = 0u;
+  out->resume_record_q_offset = 0u;
   out->unverified_error_carrier = false;
   for (uint32_t ri = 0u; ri < 10u; ++ri) out->resume_saved_off[ri] = 0u;
 
@@ -7528,6 +7529,87 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     return static_cast<uint32_t>(fsize);
   };
+  // #10016, test_resume_receiver_record. A single BL passes a local
+  // record in X0 and leaves X20 unchanged. CBNZ X21 skips the success
+  // copy. A normal callee-saved input for X21 would test the entry value
+  // instead of the error returned by BL. Prove the complete record transfer,
+  // including the common epilogue and the actual SSA argument order.
+  auto resume_receiver_record = [&]() -> uint32_t {
+    if (!plan_guard_copy || variant != hex::abi::Arm64AbiVariant::AAPCS64 ||
+        k != 1u || fn.num_blocks != 3u || !fn.terms || !fn.blk_start ||
+        !fn.dec || fn.word_count != 20u || !scratch.call_snap_by_inst ||
+        fn.ret_abi_ambiguous || fn.ret_is_fp || fn.hfa_count || !fn.has_ret_val ||
+        fn.ret_width != 64u || fn.ret_gp_x1 != kNoVal) return 0u;
+    auto& site = sites[0];
+    const uint32_t id = site.call_inst_id;
+    if (id >= fn.num_insts || !site.unprototyped_stack_args_unknown ||
+        site.has_proto || site.ret_only_bound || site.outgoing_frame_bytes ||
+        site.capture_call_outputs || site.frame_step || site.indirect_result_unknown ||
+        site.pass_entry_vectors || site.abi.uses_x8_sret) return 0u;
+    const auto& call = fn.insts[id];
+    const auto* snap = scratch.call_snap_by_inst[id];
+    const auto* d = fn.dec;
+    if (!snap || call.op != OP_CALL || call.block || call.pc != d[11].pc ||
+        call.imm - fn.base_addr < fn.word_count * 4ULL ||
+        (call.call_arg_flags & IR_CALL_ARG_MISSING_WIDE) ||
+        !fn.call_args || call.call_arg_cnt != 5u || call.call_arg_off > fn.num_call_args ||
+        fn.num_call_args - call.call_arg_off < 5u ||
+        fn.blk_start[1] != 13u || fn.blk_start[2] != 17u ||
+        fn.terms[0].op != TERM_COND_ZERO || fn.terms[0].val != snap->gp[21] ||
+        fn.terms[2].op != TERM_RET || fn.terms[2].val != id) return 0u;
+    const auto* args = fn.call_args + call.call_arg_off;
+    for (uint32_t r = 0u; r < 4u; ++r)
+      if (args[r] >= id || args[r] != snap->gp[r] || fn.insts[args[r]].dead) return 0u;
+    if (args[4] >= id || args[4] != snap->vec[0] || fn.insts[args[4]].dead ||
+        snap->gp[8] >= id || fn.insts[snap->gp[8]].dead) return 0u;
+    const auto& sp = scratch.sp_table;
+    if (d[0].kind != DEC_SP_ADD_IMM || d[0].imm_s > -48 || d[0].imm_s < -512 ||
+        d[0].imm_s % 16 || !sp.has_offset(args[0]) || sp.offset_of(args[0]) != d[0].imm_s ||
+        !sp.has_offset(snap->sp) || sp.offset_of(snap->sp) != d[0].imm_s) return 0u;
+    const int64_t frame = -d[0].imm_s;
+    auto frame_pair = [&](const DecInsn& x, DecKind kind) {
+      return x.kind == kind && x.addr_mode == ADDR_SIGNED_OFFSET && !x.flags &&
+          x.width == 64u && !x.subop && x.rn == 31u && x.rd == 29u && x.rm == 30u &&
+          x.imm_s == frame - 16;
+    };
+    if (!frame_pair(d[1], DEC_STP) || d[2].kind != DEC_FP_FROM_SP ||
+        d[2].imm_s != frame - 16 || d[10].kind != DEC_ADD_IMM || d[10].rd != 0u ||
+        d[10].rn != 31u || d[10].width != 64u || d[10].flags != DEC_FLAG_USES_SP ||
+        d[10].imm_s || d[11].kind != DEC_BL || d[12].kind != DEC_CBNZ ||
+        d[12].width != 64u || d[12].rd != 21u || d[12].target_idx != 17u ||
+        !frame_pair(d[17], DEC_LDP) || d[18].kind != DEC_SP_ADD_IMM ||
+        d[18].imm_s != frame || d[19].kind != DEC_RET || d[19].rn != 30u) return 0u;
+    auto access = [](const DecInsn& x, DecKind kind, uint8_t reg, uint8_t base_reg,
+                     int64_t off, uint8_t size) {
+      return x.kind == kind && x.addr_mode == ADDR_UNSIGNED_OFFSET && !x.subop &&
+          x.flags == (size == 16u ? DEC_FLAG_FP_SIMD : 0u) && x.aux == size &&
+          x.rn == base_reg && x.rd == reg && x.imm_s == off;
+    };
+    const int64_t start = d[5].imm_s;
+    const int64_t q = d[9].imm_s;
+    if (q < 16 || q > frame - 32 || start < 0 || start > 65504 ||
+        !access(d[3], DEC_MEM_LOAD, 3u, 0u, d[3].imm_s, 8u) ||
+        !access(d[4], DEC_MEM_LOAD, 8u, 20u, start + 8, 8u) ||
+        d[5].rd < 9u || d[5].rd > 15u ||
+        !access(d[5], DEC_MEM_LOAD, d[5].rd, 20u, start, 1u) ||
+        !access(d[6], DEC_MEM_STORE, d[5].rd, 31u, q - 16, 1u) ||
+        !access(d[7], DEC_MEM_STORE, 8u, 31u, q - 8, 8u) ||
+        !access(d[8], DEC_MEM_LOAD, 0u, 20u, start + 16, 16u) ||
+        !access(d[9], DEC_MEM_STORE, 0u, 31u, q, 16u) ||
+        !access(d[13], DEC_MEM_LOAD, 8u, 31u, q - 8, 8u) ||
+        !access(d[14], DEC_MEM_STORE, 8u, 20u, start + 8, 8u) ||
+        !access(d[15], DEC_MEM_LOAD, 0u, 31u, q, 16u) ||
+        !access(d[16], DEC_MEM_STORE, 0u, 20u, start + 16, 16u)) return 0u;
+    site.bridge_gp_prefix = 4u;
+    site.has_resume_x8 = true;
+    site.resume_x8_val = snap->gp[8];
+    site.resume_vec_mask = 1u;
+    site.resume_vec_vals[0] = args[4];
+    out->resume_record_q_offset = static_cast<uint16_t>(q);
+    out->resume_x8_general = true;
+    return static_cast<uint32_t>(frame);
+  };
+  if (!out->resume_bytes) out->resume_bytes = resume_receiver_record();
   if (!out->resume_bytes) out->resume_bytes = resumable_frame_general(false);
   if (!out->resume_bytes) out->resume_bytes = resumable_stack_frame(false, true);
   if (!out->resume_bytes) out->resume_bytes = resumable_stack_frame(true, true);

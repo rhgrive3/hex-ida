@@ -207,6 +207,7 @@ struct SsaCallAbiTable {
   bool unverified_error_carrier = false;  // Captured X21 without a complete transfer proof.
   uint8_t error_carrier_slot = 0u;  // Saved GP bank slot carrying unsaved Swift X21.
   uint16_t resume_fp_depth = 0u;  // Nonzero for FP/LR below the GP save area.
+  uint16_t resume_record_q_offset = 0u;  // Guarded receiver copy-back of X8 and Q0.
   uint32_t resume_result_x1_offset = 0u;  // Nonzero: second word of final SP-relative GP pair.
   bool resume_no_caller_stack = false;  // True when body never accesses caller stack (sp_off >= 0).
   uint8_t resume_pair_count = 0u;  // Number of callee-saved GP pairs below x29,x30 (0..5).

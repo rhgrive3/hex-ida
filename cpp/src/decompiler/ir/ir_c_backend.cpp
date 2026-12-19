@@ -12374,6 +12374,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
          config.ret_type.kind == CTYPE_INT || config.ret_type.kind == CTYPE_UINT) &&
         config.ret_type.width_bits <= 64u;
     func_ast.resume_preserve_x21 = input.call_abi->resume_preserve_x21;
+    func_ast.resume_record_q_offset = input.call_abi->resume_record_q_offset;
     func_ast.resume_result_x1_offset = input.call_abi->resume_result_x1_offset;
     func_ast.resume_no_caller_stack = input.call_abi->resume_no_caller_stack;
     func_ast.resume_error_slot = input.call_abi->error_slot;
