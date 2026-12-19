@@ -4027,6 +4027,16 @@ class CPrinter {
         emit_u64_dec(bank_bytes + opts_.joined_s_pair_offset + 4u);
         emit_c("]\\n\"\n");
       }
+      // #10016, test_resume_conditional_self_bank. After BL self the
+      // outer stub will save these registers again. Keep the scalar GP
+      // result in X0 and restore the inner bank before releasing it,
+      // otherwise the private C body's arguments leak into later calls.
+      if (f.resume_recursive_gp && !opts_.forward_joined_result) {
+        emit_c("        \"ldr x1,[sp,#8]\\nldp x2,x3,[sp,#16]\\nldp x4,x5,[sp,#32]\\n"
+               "ldp x6,x7,[sp,#48]\\nldr x8,[sp,#64]\\n\"\n"
+               "        \"ldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]\\n"
+               "ldp q4,q5,[sp,#240]\\nldp q6,q7,[sp,#272]\\n\"\n");
+      }
       // #10016, test_resume_saved_second_result. The stack here still
       // includes the register bank. Reload only on the final return path.
       if (f.resume_result_x1_offset) {

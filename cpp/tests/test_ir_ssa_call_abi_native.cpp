@@ -18262,7 +18262,79 @@ static void test_resume_x8_sp_copy_on_one_edge() {
   }
 }
 
+// #10016, reduced from 3268. A bypass around BL self joins at a Q0
+// stack argument. MOV X0,X19 restores the original pointer on both paths.
+// The next BL also sees the X2 left by the inner call, not the private
+// body's continuation argument.
+static void test_resume_conditional_self_bank() {
+  const uint32_t words[] = {
+      enc_sub_sp(48u), enc_stp_x_off(20u, 19u, 31u, 16u),
+      enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+      enc_mov_x(19u, 0u), 0xb9401268u, 0x340000c8u, // ldr w8,[x19,#16], cbz w8,join
+      0x51000508u, 0xb9001268u, enc_mov_x(0u, 19u), enc_bl(-10), 0x37000140u,
+      0xb9401268u, 0x3dc00260u, 0x3d8003e0u,        // join: ldr q0,[x19], str q0,[sp]
+      enc_mov_x(0u, 19u), enc_bl(1024), 0x3dc003e0u, 0x3d800260u,
+      enc_mov_x(0u, 19u), enc_bl(2048), 0x52800000u,
+      enc_ldp_x_off(29u, 30u, 31u, 32u), enc_ldp_x_off(20u, 19u, 31u, 16u),
+      enc_add_sp(48u), enc_ret()
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.name = "conditional_self";
+  in.name_len = std::strlen(in.name);
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result r{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok && r.text);
+  run_entry_probe(r.text, R"asm(
+.text
+.globl _start, sub_101040, sub_102050
+_start:
+  sub sp,sp,#32
+  mov x24,sp
+  stp xzr,xzr,[x24]
+  mov w8,#1
+  str w8,[x24,#16]
+  str xzr,[x24,#24]
+  mov x0,x24
+  mov x2,#68
+  bl conditional_self
+  ldr x10,[x24,#24]
+  cmp x10,#2
+  b.ne fail
+  cmp sp,x24
+  b.ne fail
+  mov x0,#0
+  b exit_probe
+sub_101040:
+  cmp x0,x24
+  b.ne fail
+  mov x9,#68
+  ldr x10,[x24,#24]
+  add x9,x9,x10
+  cmp x2,x9
+  b.ne fail
+  add x10,x10,#1
+  str x10,[x24,#24]
+  ret
+sub_102050:
+  mov x2,#69
+  ret
+fail:
+  mov x0,#1
+exit_probe:
+  mov x8,#93
+  svc #0
+)asm", false, "sub_101040");
+}
+
 int main() {
+  test_resume_conditional_self_bank();
   test_resume_x8_sp_copy_on_one_edge();
   test_resume_pair_scalar_fp_dependency();
   test_resume_direct_cursor_loop();

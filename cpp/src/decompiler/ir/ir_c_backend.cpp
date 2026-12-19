@@ -12360,6 +12360,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     for (uint32_t ri = 0u; ri < 10u; ++ri)
       func_ast.resume_saved_off[ri] = input.call_abi->resume_saved_off[ri];
     func_ast.resume_x8_general = input.call_abi->resume_x8_general;
+    func_ast.resume_recursive_gp = recursive_entry && input.call_abi->resume_x8_general &&
+        (config.ret_type.ptr_depth || config.ret_type.kind == CTYPE_PTR ||
+         config.ret_type.kind == CTYPE_INT || config.ret_type.kind == CTYPE_UINT) &&
+        config.ret_type.width_bits <= 64u;
     func_ast.resume_result_x1_offset = input.call_abi->resume_result_x1_offset;
     func_ast.resume_no_caller_stack = input.call_abi->resume_no_caller_stack;
     func_ast.resume_error_slot = input.call_abi->error_slot;

@@ -6798,8 +6798,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           restore_saved_result = true;
           continue;
         }
-        if (unchanged(gv, REG_CLASS_GP, r)) continue;
-        if (call_dominates &&
+        // #10016, test_resume_conditional_self_bank. BL self can return
+        // on just one incoming edge. An omitted GP entry argument still
+        // needs a reload if the snapshot proves the original OP_PARAM on
+        // every edge. Mixed PARAM/clobber PHIs retain their bank value.
+        const bool recursive_param = has_any_self_call && r < self_gp_count &&
+            !saved.dead && saved.op == OP_PARAM;
+        if (!recursive_param && unchanged(gv, REG_CLASS_GP, r)) continue;
+        if ((call_dominates || recursive_param) &&
             all_reaching_leaves(fn, gv, scratch.ms, [&](const IrInst& leaf) {
               return leaf.reg_class == REG_CLASS_GP && leaf.imm == r && leaf.op == OP_PARAM;
             })) {
