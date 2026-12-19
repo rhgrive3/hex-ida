@@ -649,7 +649,7 @@ test('N4-14: validateCustomAbiSpec rejects GPR_PAIR with FP/LR in regIdHi unless
   const blocked = validateCustomAbiSpec({
     argCount: 1,
     spPurgeBytes: 0,
-    argLocs: [{ locKind: ABI_LOC_KIND.GPR_PAIR, regId: 0, regIdHi: 29, byteWidth: 16, locFlags: 0 }],
+    argLocs: [{ locKind: ABI_LOC_KIND.GPR_PAIR, regId: 0, regIdHi: 29, locFlags: 0 }],
   }, archAdapter);
   assert.equal(blocked.ok, false);
   assert.equal(blocked.reason, 'arg0:fp_lr_requires_allow_flag');
@@ -657,7 +657,7 @@ test('N4-14: validateCustomAbiSpec rejects GPR_PAIR with FP/LR in regIdHi unless
   const allowed = validateCustomAbiSpec({
     argCount: 1,
     spPurgeBytes: 0,
-    argLocs: [{ locKind: ABI_LOC_KIND.GPR_PAIR, regId: 0, regIdHi: 29, byteWidth: 16, locFlags: ABI_LOC_FLAGS.ALLOW_FP_LR }],
+    argLocs: [{ locKind: ABI_LOC_KIND.GPR_PAIR, regId: 0, regIdHi: 29, locFlags: ABI_LOC_FLAGS.ALLOW_FP_LR }],
   }, archAdapter);
   assert.equal(allowed.ok, true);
 });

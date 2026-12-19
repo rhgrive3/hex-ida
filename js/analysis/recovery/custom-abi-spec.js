@@ -323,19 +323,42 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     return { ok: false, reason: 'sp_purge_not_16b_aligned' };
   }
 
+  // #9993 (ba76cef19), #10075 and #10091: reject a 16-byte GPR or a
+  // 4-byte pair before projection. Keep legacy omitted widths consistent
+  // with writeAbiLoc. See v6-track07-dirty-cone-recovery.test.mjs.
+  const isValidWidthForKind = (kind, width) => {
+    if (kind === ABI_LOC_KIND.GPR) return width === 1 || width === 2 || width === 4 || width === 8;
+    if (kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR) return width === 8 || width === 16;
+    if (kind === ABI_LOC_KIND.FPR_SIMD || kind === ABI_LOC_KIND.STACK) {
+      return width === 1 || width === 2 || width === 4 || width === 8 || width === 16;
+    }
+    return false;
+  };
+
+  const resolveLocWidth = (loc, kind) => {
+    if (loc.byteWidth === undefined) {
+      return kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR ? 16 : 8;
+    }
+    return Number(loc.byteWidth);
+  };
+
   const validateLoc = (loc, isArg) => {
     if (!loc) return { ok: false, reason: 'missing_loc' };
     const kind = Number(loc.locKind ?? ABI_LOC_KIND.NONE);
     if (!Number.isInteger(kind) || kind < 0 || kind > ABI_LOC_KIND.STACK) {
       return { ok: false, reason: 'invalid_loc_kind' };
     }
-    if (kind === ABI_LOC_KIND.NONE) return isArg ? { ok: false, reason: 'missing_loc' } : { ok: true };
-    // #10091 / #10075: a 16-byte GPR or a 4-byte pair must not publish
-    // a signature rejected by native validate_abi_loc. Exercise both paths
-    // in tests/v6-track07-dirty-cone-recovery.test.mjs before POD narrowing.
-    const pair = kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR;
-    const widths = pair ? [8, 16] : kind === ABI_LOC_KIND.GPR ? [1, 2, 4, 8] : [1, 2, 4, 8, 16];
-    if (!widths.includes(loc.byteWidth)) return { ok: false, reason: 'invalid_byte_width' };
+    if (kind === ABI_LOC_KIND.NONE) {
+      return isArg ? { ok: false, reason: 'arg_loc_none_forbidden' } : { ok: true };
+    }
+    // #10091: do not coerce a malformed imported width (true becomes 1).
+    if (loc.byteWidth !== undefined && typeof loc.byteWidth !== 'number') {
+      return { ok: false, reason: 'invalid_byte_width' };
+    }
+    const width = resolveLocWidth(loc, kind);
+    if (!Number.isInteger(width) || !isValidWidthForKind(kind, width)) {
+      return { ok: false, reason: 'invalid_byte_width' };
+    }
     if (kind === ABI_LOC_KIND.STACK) {
       const off = Number(loc.spOffset ?? -1);
       if (!Number.isInteger(off) || off < 0 || off > 4096) {
@@ -469,10 +492,15 @@ export function projectCustomAbiToSig16(spec, inoutSig16 = {}, inoutPinMask = 0,
 
 function writeAbiLoc(dv, offset, loc) {
   const l = loc || emptyAbiLoc();
-  dv.setUint8(offset + 0, (l.locKind ?? 0) & 0xff);
+  const kind = (l.locKind ?? 0) & 0xff;
+  const fallbackWidth =
+    kind === ABI_LOC_KIND.NONE
+      ? 0
+      : (kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR ? 16 : 8);
+  dv.setUint8(offset + 0, kind);
   dv.setUint8(offset + 1, (l.regId ?? 0xff) & 0xff);
   dv.setUint8(offset + 2, (l.regIdHi ?? 0xff) & 0xff);
-  dv.setUint8(offset + 3, (l.byteWidth ?? 0) & 0xff);
+  dv.setUint8(offset + 3, (l.byteWidth === undefined ? fallbackWidth : l.byteWidth) & 0xff);
   dv.setInt16(offset + 4, l.spOffset ?? 0, true);
   dv.setUint16(offset + 6, (l.locFlags ?? 0) & 0xffff, true);
 }
