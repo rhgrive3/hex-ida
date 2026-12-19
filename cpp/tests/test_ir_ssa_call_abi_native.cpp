@@ -18986,6 +18986,160 @@ quit:
   reject(24u, 0xb4fffef5u); // branch past X21 restore
 }
 
+// #10016, reduced from 3300 and 3860. D8 and X28 share a save pair.
+// The short path restores the entry X21, the long path reloads it after BL.
+static void test_resume_mixed_receiver() {
+  uint32_t words[] = {
+      enc_sub_sp(176u), 0xfd0033e8u, enc_str_x_sp(28u, 104u),
+      enc_stp_x_off(23u, 22u, 31u, 112u), enc_stp_x_off(25u, 24u, 31u, 128u),
+      enc_stp_x_off(20u, 19u, 31u, 144u), enc_stp_x_off(29u, 30u, 31u, 160u),
+      enc_add_x_sp(29u, 160u), enc_mov_x(25u, 21u), enc_mov_x(23u, 20u),
+      enc_mov_x(19u, 0u),
+      0xad410680u, 0xad0187e0u, 0x39410288u, 0x390143e8u, // copy last 33 bytes
+      0xad400281u, 0xad0083e1u, // copy first 32 bytes
+      enc_add_x_sp(20u, 16u), enc_mov_x(0u, 1u), 0x94000100u,
+      enc_mov_x(24u, 0u), 0xb4000233u, // cbz x19,short
+      enc_str_x_sp(25u, 8u), 0xf90002e0u, // loop: str x0,[x23]
+      enc_mov_x(0u, 19u), 0x94000200u, enc_mov_x(20u, 23u), 0x94000180u,
+      0xf94002f4u, enc_mov_x(0u, 20u), 0x94000240u, enc_mov_x(20u, 0u),
+      0xf1000673u, 0x54fffec1u, // subs x19,x19,#1 / b.ne loop
+      enc_mov_x(0u, 24u), 0x94000300u, enc_ldr_x_sp(21u, 8u), 0x14000004u,
+      enc_mov_x(0u, 24u), 0x940002fcu, enc_mov_x(21u, 25u),
+      enc_ldp_x_off(29u, 30u, 31u, 160u), enc_ldp_x_off(20u, 19u, 31u, 144u),
+      enc_ldp_x_off(25u, 24u, 31u, 128u), enc_ldp_x_off(23u, 22u, 31u, 112u),
+      enc_ldr_x_sp(28u, 104u), 0xfd4033e8u, enc_add_sp(176u), enc_ret()
+  };
+  auto run = [&](IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "mixed_receiver";
+    in.name_len = std::strlen(in.name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+  IrV2Result r{};
+  CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.validate.ok && r.text);
+  CHECK(std::strstr(r.text, "str d8,[x29,#-64]"));
+  CHECK(std::strstr(r.text, "ldr x28,[sp,#8]"));
+  CHECK(std::strstr(r.text, "mov x21,x28"));
+  const char* probe = R"asm(
+.text
+.globl _start, FIRST, sub_100C8C, sub_100864, sub_10066C, sub_100978
+_start:
+  mov x19,sp
+  mov x21,#9
+  mov x28,#23
+  fmov d8,x28
+  adr x20,ctx
+#if BEFORE
+  mov x0,#0
+#else
+  mov x0,#2
+#endif
+  mov x1,#88
+  bl mixed_receiver
+  cmp sp,x19
+  b.ne fail
+  cmp x0,#65
+  b.ne fail
+  cmp x28,#23
+  b.ne fail
+  fmov x9,d8
+  cmp x9,x28
+  b.ne fail
+#if BEFORE
+  cmp x21,#9
+#else
+  cmp x21,#7
+#endif
+  b.ne fail
+  mov x0,#0
+  b quit
+FIRST:
+  add x9,sp,#16
+  cmp x20,x9
+  b.ne fail
+  cmp x0,#88
+  b.ne fail
+  mov x21,#6
+  mov x0,#12
+  ret
+sub_100864:
+  cmp x0,#2
+  b.ne second
+  add x9,sp,#16
+  cmp x20,x9
+  b.ne fail
+  ret
+second:
+  cmp x0,#1
+  b.ne fail
+  cmp x20,#78
+  b.ne fail
+  ret
+sub_10066C:
+  adr x9,ctx
+  cmp x20,x9
+  b.ne fail
+  ret
+sub_100978:
+  cmp x20,x0
+  b.ne fail
+  mov x0,#78
+  ret
+sub_100C8C:
+  cmp x0,#12
+  b.ne fail
+  mov x9,#7
+  str x9,[sp,#8]
+  mov x21,#99
+  mov x0,#65
+  ret
+fail:
+  mov x0,#1
+quit:
+  mov x8,#93
+  svc #0
+.data
+.p2align 4
+ctx:
+  .skip 80
+)asm";
+  run_entry_probe(r.text, probe, false, "sub_10044C");
+  run_entry_probe(r.text, probe, true, "sub_10044C");
+  IrV2Result display{};
+  CHECK(run(IrV2OutputIntent::Display, display) == HEX_OK && display.text &&
+        !std::strstr(display.text, "hex_bank["));
+  auto reject = [&](uint32_t i, uint32_t bad) {
+    const uint32_t saved = words[i];
+    words[i] = bad;
+    IrV2Result neg{};
+    CHECK(run(IrV2OutputIntent::Recompile, neg) == HEX_ERR_UNSUPPORTED && !neg.validate.ok);
+    words[i] = saved;
+  };
+  reject(1u, 0xfd0033e9u); // mismatched D9
+  reject(2u, enc_str_x_sp(28u, 96u)); // overlaps D8
+  reject(8u, enc_mov_x(25u, 20u)); // missing X21 capture
+  reject(17u, enc_add_x_sp(20u, 8u)); // receiver overlaps error
+  reject(21u, 0xb4000253u); // skip short-path argument
+  reject(22u, enc_str_x_sp(24u, 8u)); // wrong error value
+  reject(36u, enc_ldr_x_sp(21u, 16u)); // clobber from receiver
+  reject(37u, 0x14000005u); // skip frame restore
+  reject(40u, enc_mov_x(21u, 24u)); // wrong short-path restore
+  reject(45u, enc_ldr_x_sp(28u, 96u)); // overlaps D8
+  // The alternate form reloads the saved register and joins at MOV X21.
+  words[36] = enc_ldr_x_sp(25u, 8u);
+  reject(37u, 0x14000004u);
+  words[37] = 0x14000003u;
+  CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.validate.ok && r.text);
+}
+
 // #10016, reduced from 1828. A direct call receives a local record in X0
 // and an unmodified X20. Only a successful X21 test copies its fields back.
 static void test_resume_receiver_record() {
@@ -19140,6 +19294,7 @@ int main() {
   test_reuse_call_table_for_leaf();
   test_resume_receiver_record();
   test_resume_two_error_checks();
+  test_resume_mixed_receiver();
   test_resume_swift_error_carrier();
   test_resume_conditional_self_bank();
   test_resume_x8_sp_copy_on_one_edge();

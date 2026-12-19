@@ -5923,6 +5923,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     bool has_split_str_stur = false;
     bool odd_error_frame = false;
     bool dual_error = false;
+    bool mixed_receiver = false;
+    uint64_t mixed_reload_pc = 0u;
+    auto mixed_slot = [](const DecInsn& d, DecKind kind, uint32_t reg, int64_t off, bool fp) {
+      return d.kind == kind && d.width == 64u && d.rd == reg && d.rn == 31u &&
+          d.addr_mode == ADDR_UNSIGNED_OFFSET && d.flags == (fp ? DEC_FLAG_FP_SIMD : 0u) &&
+          d.imm_s == off;
+    };
     uint32_t dual_exit = 0u;
     auto is_gp_move = [](const auto& d, uint32_t dst, uint32_t src) {
       return d.kind == DEC_LOGIC_REG && d.width == 64u && !d.flags &&
@@ -6001,6 +6008,20 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // beside Xn without touching the padding at +24. Accept only after
       // the paired error transfers and lone LDR restore are proven below.
       const auto& first_save = fn.dec[stp_start];
+      // #10016, test_resume_mixed_receiver. Two STRs fill a full save
+      // pair. The register bank uses X28 and X21 for the entry and
+      // current error respectively. The physical save stays D8/X28.
+      if (!prol_start && k >= 3u && fn.word_count > 3u &&
+          first_save.imm_s >= 96 && first_save.imm_s <= fsize - 32 &&
+          mixed_slot(first_save, DEC_MEM_STORE, 8u, first_save.imm_s, true) &&
+          mixed_slot(fn.dec[2], DEC_MEM_STORE, 28u, first_save.imm_s + 8, false)) {
+        mixed_receiver = true;
+        all_pairs[0][0] = 28u;
+        all_pairs[0][1] = 21u;
+        all_pair_offs[0] = static_cast<uint16_t>(first_save.imm_s);
+        total_pairs = 1u;
+        stp_start = 3u;
+      }
       if (!prol_start && k >= 3u && first_save.kind == DEC_STP &&
           !first_save.subop && !first_save.flags && first_save.width == 64u &&
           first_save.addr_mode == ADDR_SIGNED_OFFSET && first_save.rn == 31u &&
@@ -6346,7 +6367,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // Verify all non-prologue SP-derived body stores stay strictly below the saved-register area,
     // and check whether any live instruction accesses or leaks a caller-stack address (sp_off >= 0).
     const uint64_t pro_start_pc = fn.base_addr + static_cast<uint64_t>(prol_start + (is_split_prol ? 0u : 1u)) * 4ULL;
-    const uint64_t pro_end_pc = fn.base_addr + static_cast<uint64_t>(prol_start + (is_split_prol && !context_carrier ? total_pairs : (1u + total_pairs))) * 4ULL;
+    const uint64_t pro_end_pc = fn.base_addr + static_cast<uint64_t>(prol_start + (mixed_receiver ? 1u : 0u) + (is_split_prol && !context_carrier ? total_pairs : (1u + total_pairs))) * 4ULL;
     // #10016 (R13 Agent F): Close latent OP_CALLEE_SAVED(x19..x28) soundness hole.
     // Under AAPCS64, x19..x28 are never incoming arguments outside prologue saves,
     // except x20 when saved/restored in prologue/epilogue and verified by the
@@ -6681,8 +6702,17 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         dual_exit = end_idx - total_pairs - 2u;
         matched = 1u;
       }
-      for (uint32_t j = 0u; j < total_pairs - (dual_error ? 1u : 0u); ++j) {
-        const auto& d = fn.dec[end_idx - 1u - total_pairs + j];
+      if (mixed_receiver) {
+        if (end_idx + 1u != fn.word_count || end_idx <= total_pairs + 2u || !fn.insn_to_blk ||
+            fn.insn_to_blk[end_idx - total_pairs - 2u] != fn.insn_to_blk[end_idx] ||
+            fn.dec[end_idx].rn != 30u ||
+            !mixed_slot(fn.dec[end_idx - 2u], DEC_MEM_LOAD, 8u, all_pair_offs[0], true) ||
+            !mixed_slot(fn.dec[end_idx - 3u], DEC_MEM_LOAD, 28u, all_pair_offs[0] + 8, false))
+          return false;
+        matched = 1u;
+      }
+      for (uint32_t j = 0u; j < total_pairs - ((dual_error || mixed_receiver) ? 1u : 0u); ++j) {
+        const auto& d = fn.dec[end_idx - 1u - total_pairs + j - (mixed_receiver ? 1u : 0u)];
         if (d.kind != DEC_LDP || d.subop || d.width != 64u || d.rn != 31u ||
             d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) return false;
         const bool is_fp = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
@@ -7650,6 +7680,79 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       return calls == k && second_test && !restore;
     };
     if (dual_error && !verify_two_checks()) return 0u;
+    // #10016, test_resume_mixed_receiver. Before any BL capture the
+    // incoming X21 in a preserved GP. Only the zero-count edge may
+    // bypass its stack spill. Require both restores to dominate RET
+    // on their own paths, with no alternate entries into either path.
+    auto verify_mixed_receiver = [&]() -> bool {
+      if (!fn.insn_to_blk || fp_pair_count || !x20_saved || !reads_entry_x20 ||
+          has_any_self_call || has_any_tailcall || error_test || fn.ret_abi_ambiguous ||
+          !fn.has_ret_val || fn.ret_width != 64u || fn.ret_is_fp || fn.hfa_count ||
+          fn.ret_gp_x1 != kNoVal || fn.word_count <= 2u * total_pairs + 14u) return false;
+      const auto* d = fn.dec;
+      const uint32_t fp = total_pairs + 2u, epi = fn.word_count - total_pairs - 3u;
+      auto mov = [](const DecInsn& ins, uint32_t dst, uint32_t src) {
+        return ins.kind == DEC_LOGIC_REG && ins.width == 64u && !ins.flags &&
+            ins.subop == 4u && !ins.aux && ins.rn == 31u && ins.rd == dst && ins.rm == src;
+      };
+      const uint32_t saved = d[fp + 1u].rd;
+      if (saved < 22u || saved >= 28u || !(seen_saved_regs & (1u << saved)) ||
+          d[fp].kind != DEC_FP_FROM_SP || d[fp].imm_s != fsize - 16 ||
+          !mov(d[fp + 1u], saved, 21u) || d[epi - 6u].kind != DEC_BL ||
+          d[epi - 4u].kind != DEC_B ||
+          !((mixed_slot(d[epi - 5u], DEC_MEM_LOAD, 21u, 8, false) && d[epi - 4u].target_idx == epi) ||
+            (mixed_slot(d[epi - 5u], DEC_MEM_LOAD, saved, 8, false) && d[epi - 4u].target_idx == epi - 1u)) ||
+          !mov(d[epi - 3u], 0u, d[epi - 3u].rm) || d[epi - 3u].rm == 21u ||
+          d[epi - 2u].kind != DEC_BL || !mov(d[epi - 1u], 21u, saved) ||
+          d[fn.word_count - 1u].kind != DEC_RET) return false;
+      uint32_t spill = 0u, calls = 0u;
+      for (uint32_t i = fp + 2u; i <= epi - 6u; ++i) {
+        const auto& ins = d[i];
+        if (ins.kind == DEC_BL) {
+          if (!calls++) {
+            uint32_t c = 0u;
+            while (c < k && fn.insts[sites[c].call_inst_id].pc != ins.pc) ++c;
+            if (c == k || !sites[c].capture_call_outputs ||
+                sites[c].outgoing_frame_bytes != static_cast<uint32_t>(fsize)) return false;
+            const auto* snap = scratch.call_snap_by_inst[sites[c].call_inst_id];
+            if (!snap || snap->gp[20] >= fn.num_insts || !sp.has_offset(snap->gp[20]) ||
+                sp.offset_of(snap->gp[20]) != base + 16) return false;
+          }
+          continue;
+        }
+        if (ins.rd == 21u || ins.rn == 21u || ins.rm == 21u) return false;
+        if (!spill && ins.kind == DEC_CBZ) {
+          if (calls != 1u || ins.width != 64u || ins.target_idx != epi - 3u ||
+              i + 1u >= epi - 6u || !mixed_slot(d[i + 1u], DEC_MEM_STORE, saved, 8, false))
+            return false;
+          spill = ++i;
+          continue;
+        }
+        if (!spill && (ins.rd == saved || ins.rm == saved)) return false;
+        switch (ins.kind) {
+          case DEC_B: case DEC_B_COND: case DEC_CBZ: case DEC_CBNZ: case DEC_TBZ: case DEC_TBNZ:
+            if (!spill || ins.target_idx <= spill || ins.target_idx > epi - 6u) return false;
+            break;
+          case DEC_LDP: case DEC_STP: case DEC_MEM_LOAD: case DEC_MEM_STORE:
+            if (ins.addr_mode == ADDR_PRE_INDEX || ins.addr_mode == ADDR_POST_INDEX ||
+                (ins.rn == 31u && ins.imm_s < 16)) return false;
+            break;
+          case DEC_ADD_IMM: case DEC_ADD_REG: case DEC_SUB_REG: case DEC_SUB_IMM:
+          case DEC_LOGIC_REG: case DEC_LOGIC_IMM: case DEC_ADRP: case DEC_MOVZ:
+          case DEC_COND_SEL: case DEC_FP_MOV: case DEC_FP_CMP: break;
+          default: return false;
+        }
+      }
+      if (!spill || calls + 1u != k) return false;
+      mixed_reload_pc = d[epi - 6u].pc;
+      return true;
+    };
+    if (mixed_receiver) {
+      if (!verify_mixed_receiver()) return 0u;
+      // A stack-mode call alone cannot transport the stack receiver
+      // and the post-call error across the two alternative exits.
+      has_unresolved_gap = true;
+    }
     const bool unverified_carrier = !dual_error && !interior && !notify_pc && !verify_error_carrier() && has_error_capture;
     if (notify_pc) {
       if (!no_caller_stack || !reads_entry_x20) return 0u;
@@ -7760,6 +7863,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           // receiver at the exact frame base to the last throwing call.
           if (carrier_slot && !(interior && off == base && plan[c].capture_error &&
                                 !plan[c].checked_error && v.op == OP_CALL)) return 0u;
+          if (mixed_receiver && off != base + 16) return 0u;
           if (is_tail || off < base || off >= -save_bytes) {
             if (x20v < fn.num_insts && fn.insts[x20v].dead) return 0u;
             x20_receiver_mode = false;
@@ -7817,11 +7921,25 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 if (!fn.insts[t].dead) receiver_add = false;
             }
           }
-          if (ok_live_x20 || ok_dead_x20_load || receiver_add || dual_error || receiver_copy) {
+          // #10016, test_resume_mixed_receiver. Permit an otherwise
+          // dead receiver PHI only for a verified stack record joined
+          // with live pointer values. Never revive a memory read.
+          const bool mixed_phi = mixed_receiver && x20v < fn.num_insts &&
+              fn.insts[x20v].dead && fn.insts[x20v].op == OP_PHI &&
+              fn.insts[x20v].width == 64u && !has_call_clobber_dep(x20v) &&
+              all_reaching_leaves(fn, x20v, scratch.ms, [&](const IrInst& t) {
+                const auto n = static_cast<uint32_t>(&t - fn.insts);
+                if (t.width != 64u) return false;
+                if (sp.is_derived(n))
+                  return t.op == OP_ADD && sp.has_offset(n) && sp.offset_of(n) == base + 16;
+                return !t.dead && t.reg_class == REG_CLASS_GP &&
+                    (t.op == OP_CALL || (t.op == OP_MEM_LOAD && t.mem_bytes == 8u));
+              });
+          if (ok_live_x20 || ok_dead_x20_load || receiver_add || dual_error || receiver_copy || mixed_phi) {
             plan[c].has_x20_val = true;
             plan[c].x20_val = x20v;
           } else {
-            if (carrier_slot) return 0u;
+            if (carrier_slot || mixed_receiver) return 0u;
             bool x20_dead_derived = false;
             if (reads_entry_x20 && x20v < fn.num_insts && fn.insts[x20v].dead) {
               if (sp.is_derived(x20v)) {
@@ -8222,7 +8340,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       sites[c].resume_has_x8_offset = plan[c].has_x8_off;
       sites[c].resume_x8_offset = plan[c].x8_off;
       sites[c].resume_capture_error = outgoing_error ? sites[c].call_inst_id == outgoing_error_id
-                                                      : carrier_slot && plan[c].capture_error;
+                                                      : (carrier_slot && plan[c].capture_error) ||
+              (mixed_receiver && fn.insts[sites[c].call_inst_id].pc == mixed_reload_pc);
       sites[c].resume_error_checked = interior && plan[c].checked_error;
       sites[c].resume_publish_error = interior && plan[c].publish_error;
       sites[c].resume_keep_receiver = plan[c].keep_receiver;
@@ -8305,6 +8424,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
     }
     out->resume_x8_general = true;
+    out->mixed_receiver = mixed_receiver;
     out->resume_preserve_x21 = context_carrier != 0u;
     if (restore_saved_result) out->resume_result_x1_offset = result_x1_offset;
     out->resume_no_caller_stack = no_caller_stack;

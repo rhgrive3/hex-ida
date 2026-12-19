@@ -1171,6 +1171,11 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
     if (ci.dead || ci.block >= fn.num_blocks || !fn.cfg.reachable_mask[ci.block]) continue;
     if (site.abi.uses_x8_sret) mark_live(site.sret_value_id);
     else if (recompile && site.capture_call_outputs) mark_live(site.sret_value_id, true);
+    // #10016, test_resume_mixed_receiver. The verified loop PHI is
+    // consumed by the physical receiver even if no C argument uses it.
+    if (recompile && table.mixed_receiver && site.has_resume_x20_val &&
+        site.resume_x20_val < ni && fn.insts[site.resume_x20_val].op == OP_PHI)
+      mark_live(site.resume_x20_val, true);
     if (recompile && site.has_resume_x8) mark_live(site.resume_x8_val, true);
     // #10016, test_receiver_record_tail. Preserve the receiver load at
     // the original LDP, before any payload writes to the call frame.

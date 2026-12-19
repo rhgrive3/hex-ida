@@ -5702,6 +5702,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // local for W8 after merging two loads on mutually exclusive paths.
     if (call_site && call_site->has_resume_x8 && !config.display_abi_gaps)
       seed_phi(call_site->resume_x8_val);
+    // #10016, test_resume_mixed_receiver. Build edge copies for the
+    // implicit loop receiver before materializing its outgoing bank slot.
+    if (call_site && call_site->has_resume_x20_val && input.call_abi->mixed_receiver &&
+        !config.display_abi_gaps) seed_phi(call_site->resume_x20_val);
     if (call_site && call_site->capture_call_outputs && !config.display_abi_gaps &&
         call_site->sret_value_id < inst_count) seed_phi(call_site->sret_value_id);
     if (call_site && call_site->pass_entry_vectors && call_site->bridge_overrides && !config.display_abi_gaps) {
@@ -5882,7 +5886,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     // as a live-in before its producing BL.
     if (call_site && !config.display_abi_gaps && input.call_abi->resume_x8_general &&
         call_site->has_resume_x20_val && call_site->resume_x20_val < inst_count &&
-        input.insts[call_site->resume_x20_val].op == OP_CALL)
+        (input.insts[call_site->resume_x20_val].op == OP_CALL ||
+         (input.call_abi->mixed_receiver && input.insts[call_site->resume_x20_val].op == OP_PHI)))
       bump_use(call_site->resume_x20_val);
     // #10016, test_resume_saved_second_result. A restored X1 may have
     // no ordinary SSA consumer. Count the explicit resume use before
@@ -12435,6 +12440,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.resume_error_carrier_slot = input.call_abi->error_carrier_slot;
     func_ast.resume_allocated_error = input.call_abi->allocated_error;
     func_ast.resume_outgoing_error = input.call_abi->resume_outgoing_error;
+    func_ast.resume_mixed_receiver = input.call_abi->mixed_receiver;
     func_ast.resume_dual_error = input.call_abi->second_error_test_pc != 0u;
     func_ast.resume_odd_error_frame = input.call_abi->error_carrier_slot &&
         !input.call_abi->error_test_pc && !func_ast.resume_outgoing_error && !func_ast.resume_allocated_error;

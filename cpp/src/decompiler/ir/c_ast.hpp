@@ -444,6 +444,7 @@ struct CFuncAst {
   bool resume_bank_receiver = false;
   uint8_t resume_test_count = 0u;
   bool resume_odd_error_frame = false;
+  bool resume_mixed_receiver = false;
   bool resume_dual_error = false;
   bool resume_allocated_error = false;
   uint32_t resume_saved_gp = 0u;
