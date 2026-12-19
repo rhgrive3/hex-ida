@@ -79,7 +79,7 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
         if (entry.runner !== 'node-test' && entry.runner !== 'node-script') {
           invalidEntries.push(`${reg.file}:${p}: nodeFlags is only supported for node runners`);
         } else if (!Array.isArray(entry.nodeFlags) || entry.nodeFlags.length === 0
-            || entry.nodeFlags.some((f) => typeof f !== 'string' || !ALLOWED_NODE_FLAGS.has(f))
+            || entry.nodeFlags.some((f) => typeof f !== 'string' || !ALLOWED_NODE_FLAGS.includes(f))
             || new Set(entry.nodeFlags).size !== entry.nodeFlags.length) {
           invalidEntries.push(`${reg.file}:${p}: nodeFlags must be a non-empty array of unique allowlisted flags`);
         }

@@ -749,9 +749,12 @@ test('CI wiring: pr-fast-gate listens to label/edit events and passes --base to 
   assert.match(fast, /assert-strength\.mjs --base/);
 });
 
-test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring stays intact', () => {
-  assert.ok(ALLOWED_NODE_FLAGS.has('--experimental-vm-modules'));
-  assert.equal(ALLOWED_NODE_FLAGS.has('--eval'), false);
+test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring stays intact', async () => {
+  assert.ok(Array.isArray(ALLOWED_NODE_FLAGS));
+  assert.equal(Object.isFrozen(ALLOWED_NODE_FLAGS), true);
+  assert.ok(ALLOWED_NODE_FLAGS.includes('--experimental-vm-modules'));
+  assert.equal(ALLOWED_NODE_FLAGS.includes('--eval'), false);
+  assert.throws(() => { ALLOWED_NODE_FLAGS.push('--eval'); }, TypeError);
   assert.deepEqual(
     commandForEntry({ path: 'tests/auth/worker-entry-harness.mjs', runner: 'node-script', nodeFlags: ['--experimental-vm-modules'] }).args,
     ['--experimental-vm-modules', 'tests/auth/worker-entry-harness.mjs'],
@@ -760,16 +763,19 @@ test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring s
     commandForEntry({ path: 'tests/example.test.mjs', runner: 'node-test', nodeFlags: ['--experimental-vm-modules'] }).args,
     ['--experimental-vm-modules', '--test', 'tests/example.test.mjs'],
   );
-  assert.throws(
-    () => commandForEntry({ path: 'tests/x.mjs', runner: 'node-script', nodeFlags: ['--eval'] }),
-    /disallowed nodeFlags/,
-  );
+  for (const bad of [['--eval'], [], ['--experimental-vm-modules', '--experimental-vm-modules'], '--experimental-vm-modules']) {
+    assert.throws(
+      () => commandForEntry({ path: 'tests/x.mjs', runner: 'node-script', nodeFlags: bad }),
+      /disallowed nodeFlags/,
+    );
+  }
   assert.throws(
     () => commandForEntry({ path: 'cpp/tests/x_native.cpp', runner: 'cpp-native', nodeFlags: ['--experimental-vm-modules'] }),
     /not supported for runner/,
   );
 
-  // checkTestRegistry rejects unknown/duplicate/non-array/non-node nodeFlags.
+  // checkTestRegistry rejects unknown/duplicate/empty/non-array/non-node nodeFlags,
+  // and runRegistry({ batch: true }) preserves nodeFlags instead of batching them away.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-nodeflags-'));
   try {
     fs.mkdirSync(path.join(tmp, 'tests/registry'), { recursive: true });
@@ -794,6 +800,23 @@ test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring s
     writeReg([{ path: 'tests/sample.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: ['--experimental-vm-modules'] }]);
     assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
 
+    // Verify batching never drops nodeFlags for node-test entries.
+    fs.writeFileSync(
+      path.join(tmp, 'tests/flag.test.mjs'),
+      'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("flag", () => { assert.ok(process.execArgv.includes("--experimental-vm-modules")); });\n',
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'tests/plain.test.mjs'),
+      'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("plain", () => { assert.ok(true); });\n',
+    );
+    writeReg([
+      { path: 'tests/flag.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: ['--experimental-vm-modules'] },
+      { path: 'tests/plain.test.mjs', runner: 'node-test', lane: 'pr-fast' },
+    ]);
+    const runRes = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', batch: true, jobs: 1, timeoutMs: 15_000 });
+    assert.equal(runRes.failed, 0);
+    assert.equal(runRes.passed, 2);
+
     // userscript-build checkNeeds fails closed until both build outputs exist.
     assert.deepEqual(checkNeeds(['userscript-build'], tmp), { ok: false, reason: 'SKIP[needs:userscript-build]' });
     fs.mkdirSync(path.join(tmp, '.runtime-build'), { recursive: true });
@@ -806,8 +829,21 @@ test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring s
   }
 
   const hostWf = fs.readFileSync(new URL('../../.github/workflows/userscript-host.yml', import.meta.url), 'utf8');
-  assert.match(hostWf, /node tests\/userscript-host\.mjs/);
-  assert.match(hostWf, /node tests\/auth\/build-acceptance\.mjs/);
-  assert.match(hostWf, /'tests\/auth\/build-acceptance\.mjs'/);
-  assert.match(hostWf, /'tests\/userscript-host\.mjs'/);
+  const buildIdx = hostWf.indexOf('npm run userscript:build');
+  const hostIdx = hostWf.indexOf('node tests/userscript-host.mjs');
+  const acceptIdx = hostWf.indexOf('node tests/auth/build-acceptance.mjs');
+  assert.ok(buildIdx >= 0 && hostIdx > buildIdx && acceptIdx > buildIdx, 'userscript:build must run before userscript-host.mjs and build-acceptance.mjs');
+
+  const prSection = hostWf.slice(hostWf.indexOf('  pull_request:'), hostWf.indexOf('  push:'));
+  const pushSection = hostWf.slice(hostWf.indexOf('  push:'), hostWf.indexOf('  workflow_dispatch:'));
+  for (const requiredPath of [
+    "'js/auth/**'",
+    "'scripts/auth-build-policy.mjs'",
+    "'scripts/userscript-publication.mjs'",
+    "'tests/auth/build-acceptance.mjs'",
+    "'tests/userscript-host.mjs'",
+  ]) {
+    assert.ok(prSection.includes(requiredPath), `pull_request.paths missing ${requiredPath}`);
+    assert.ok(pushSection.includes(requiredPath), `push.paths missing ${requiredPath}`);
+  }
 });

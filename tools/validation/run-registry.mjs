@@ -56,7 +56,7 @@ export function loadRegistries(repoRoot = DEFAULT_ROOT) {
   });
 }
 
-export const ALLOWED_NODE_FLAGS = Object.freeze(new Set(['--experimental-vm-modules']));
+export const ALLOWED_NODE_FLAGS = Object.freeze(['--experimental-vm-modules']);
 
 let clangAvailable = null;
 export function checkNeeds(needs = [], repoRoot = DEFAULT_ROOT) {
@@ -235,7 +235,9 @@ export function selectEntries({
 export function commandForEntry(entry) {
   let nodeFlags = [];
   if (entry.nodeFlags !== undefined) {
-    if (!Array.isArray(entry.nodeFlags) || entry.nodeFlags.some((f) => typeof f !== 'string' || !ALLOWED_NODE_FLAGS.has(f))) {
+    if (!Array.isArray(entry.nodeFlags) || entry.nodeFlags.length === 0
+        || entry.nodeFlags.some((f) => typeof f !== 'string' || !ALLOWED_NODE_FLAGS.includes(f))
+        || new Set(entry.nodeFlags).size !== entry.nodeFlags.length) {
       throw new Error(`disallowed nodeFlags for ${entry.path}: ${JSON.stringify(entry.nodeFlags)}`);
     }
     nodeFlags = entry.nodeFlags;
