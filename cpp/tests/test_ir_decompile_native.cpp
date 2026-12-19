@@ -7943,6 +7943,48 @@ static void test_joined_call_results_r17_h_alu_div() {
   }
 }
 
+// #10016 (3488). A call-free arm replaces only X0, and the direct BL
+// result must reach the other input of the same return PHI.
+static void test_joined_w0_literal() {
+  uint32_t words[] = {
+      0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu,  // save X20..X19 and FP/LR
+      0xb4000060u, 0x94000080u, 0x14000002u,  // cbz x0, literal; bl; b done
+      0x52800020u,                             // literal: mov w0, #1
+      0xa9417bfdu, 0xa8c24ff4u, enc_ret(),     // done
+  };
+  auto run = [&](uint32_t literal, IrV2Result* res) {
+    words[6] = literal;
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "w0_literal";
+    in.name_len = 10u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, res);
+  };
+  IrV2Result res{};
+  for (const uint32_t w : {0x52800020u, 0x52bfffe0u}) {
+    CHECK(run(w, &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#96]\\nldp q2,q3,[sp,#128]") !=
+          std::string::npos);
+    CHECK(c.find("hex_resume_1:") != std::string::npos);
+    CHECK(c.find(w == 0x52800020u ? " = 1;" : " = 0xFFFF0000;") != std::string::npos);
+    CHECK(c.find("2: ldp x0,x1,[sp]") == std::string::npos);
+  }
+  for (const uint32_t w : {0x52800021u, 0xd2800020u, 0x72800020u}) {
+    // W1, X0, or partial MOVK W0 writes are outside this proof.
+    CHECK(run(w, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+}
+
 // #10016 (R18, 1566/1668). A direct-call reference replacement can return
 // the original field, a reload after retain, or the last release's result.
 static void test_joined_call_results_direct_guarded_field() {
@@ -8460,6 +8502,7 @@ int main() {
   test_guarded_fcvt_result();
   test_resume_x8_phi_copies();
   test_joined_call_results_direct_guarded_field();
+  test_joined_w0_literal();
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();
   test_declared_fp_return_spellings();

@@ -254,6 +254,8 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   bool saw_early_ret = false;
   bool saw_blr = false;
   bool saw_bare_x0_load = false;
+  bool saw_w0_literal = false;
+  bool saw_x0_load = false;
   bool saw_entry_field_compare = false;
   bool saw_checked_reload = false;
   bool all_field_loads_guarded = true;
@@ -483,6 +485,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                 d.rn >= 19u && d.rn <= 28u && i < fn.word_count &&
                 fn.dec[i].kind == DEC_CBZ && fn.dec[i].rd == 0u &&
                 fn.dec[i].width == 64u;
+            saw_x0_load = true;
             saw_entry_field_compare |= entry_compare;
             saw_checked_reload |= checked_reload;
             all_field_loads_guarded &= entry_compare || checked_reload;
@@ -528,8 +531,17 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
               (d.rd == 31u ? !(d.flags & DEC_FLAG_SETS_FLAGS) : (d.rd < 8u || d.rd > 28u)))
             return false;
           break;
-        case DEC_ADD_REG:
         case DEC_MOVZ:
+          // #10016 (3488), test_joined_w0_literal. MOVZ W0 zero-extends
+          // its literal into X0. Keep this SSA result across the join and
+          // restore X1 and Q0..Q3 from the entry or most recent BL bank.
+          if (out_replaces_x0 && d.rd == 0u && !d.flags && d.width == 32u) {
+            saw_w0_literal = true;
+            *out_replaces_x0 = true;
+            break;
+          }
+          [[fallthrough]];
+        case DEC_ADD_REG:
         case DEC_MOVN:
         case DEC_MOVK:
         case DEC_LOGIC_REG:
@@ -634,9 +646,11 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   // #10016 (R17 Role L, 1053/2509/2458/2562/2602, test_joined_call_results_r17_l_param_base_entry):
   // When saw_blr is true, downstream requires resume_x8_general (which snapshots
   // entry x0..x7, q0..q7 into hex_bank and restores x1 + q0..q3 on 0-call return
-  // while keeping C-returned SSA X0). Direct calls require a guarded entry
-  // field and guarded reloads as well as a proven general frame below.
-  if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr) {
+  // while keeping C-returned SSA X0). Direct calls require a proven general
+  // frame below. Do not combine the immediate and field-load proofs.
+  if (saw_w0_literal) {
+    if (!hit_entry || saw_blr || saw_x0_load) return false;
+  } else if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr) {
     if (!saw_entry_field_compare || !saw_checked_reload || !all_field_loads_guarded)
       return false;
     // All loads have a guard, including fallthrough to a shared CBZ.
@@ -1613,8 +1627,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     // #10016 (1566/1668): keep the SSA result only on a fully planned
     // direct-call frame. Its bank snapshots X1 and Q0..Q3 both at entry
     // and after every call. Never use the stack-receiver or tail path.
-    const bool direct_field = joined_reaches_entry && !joined_has_blr;
-    const bool can_keep_x0 = direct_field
+    const bool direct_entry = joined_reaches_entry && !joined_has_blr;
+    const bool can_keep_x0 = direct_entry
         ? all_direct && table.resume_general && !table.resume_x8_general &&
           !joined_has_bare_x0_load && !joined_has_early_ret
         : table.resume_x8_general;
