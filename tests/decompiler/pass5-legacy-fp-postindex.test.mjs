@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
+import { closeFunctionOutput } from '../../js/decompiler/c-output-closure.js';
 import { buildSemanticModel } from '../../js/blocks.js';
 import { decompile as decompileLegacy, decompiledText } from '../../js/decompile-legacy.js';
 
@@ -41,6 +42,10 @@ function makeLegacyModel(lines, opts = {}) {
 function checkGccSyntax(cCode, label, headers = [], extraPreamble = '') {
   const inc = headers.map((h) => `#include <${h}>`).join('\n');
   const wrapped = `${inc}\n#include <stdint.h>\n#define __asm(x) ((void)0)\ntypedef unsigned long long uint64;\ntypedef long long int64;\ntypedef unsigned int uint32;\ntypedef int int32;\ntypedef unsigned short uint16;\ntypedef short int16;\ntypedef unsigned char uint8;\ntypedef signed char int8;\ntypedef unsigned __int128 uint128;\n${extraPreamble}\n${cCode}\n`;
+  compileGcc(wrapped, label);
+}
+
+function compileGcc(wrapped, label) {
   try {
     execFileSync('gcc', ['-fsyntax-only', '-x', 'c', '-'], {
       input: wrapped,
@@ -81,11 +86,13 @@ test('1. fcmpe uses 2-operand indices and lowers b.mi/b.pl/b.gt against right op
   const code = decompiledText(res);
   assert.match(code, /if \(v1 < a3\) goto loc_7B0;/, `expected fcmpe s1, s0; b.mi -> v1 < a3:\n${code}`);
   assert.doesNotMatch(code, /if \(v0 < 0\)/, `must not compare ops[1] against 0:\n${code}`);
-  assert.match(code, /v1 = fabsf\(\(v2\) - \(v1\)\);/, `expected fabd lowered to fabsf:\n${code}`);
+  // The load before x2 increments is a separate materialized definition.
+  assert.match(code, /v1_1 = \*\(float \*\)\(a1 \+ \(uint64_t\)\(x2\) \* 4\);\s+x2 = x2 \+ 1;/);
+  assert.match(code, /v1 = fabsf\(\(v2\) - \(v1_1\)\);/, `expected fabd lowered to fabsf:\n${code}`);
   assert.doesNotMatch(code, /__asm\("fabd/, `fabd must not remain raw __asm:\n${code}`);
   assert.match(code, /float\s+[^;]*\bv1\b/, `expected scalar float local declaration for v1:\n${code}`);
   assert.match(code, /\*\(float \*\)\(/, `expected float* dereference for ldr sN:\n${code}`);
-  checkGccSyntax(code, 'fcmpe_idx_658', ['math.h'], 'uint64 x2, x3, x4;');
+  checkGccSyntax(code, 'fcmpe_idx_658', ['math.h'], 'uint64 x2, x3; uint8_t *x4;');
 
   // Double-precision fcmpe with b.gt and b.pl
   {
@@ -100,9 +107,12 @@ test('1. fcmpe uses 2-operand indices and lowers b.mi/b.pl/b.gt against right op
     ]);
     const r2 = decompileLegacy(m2, o2);
     const c2 = decompiledText(r2);
-    assert.match(c2, /v1 = fabs\(a1\);/, `expected double fabs:\n${c2}`);
-    assert.match(c2, /if \(v1 >= a2\) goto loc_774;/, `expected fcmpe b.pl -> v1 >= a2:\n${c2}`);
-    assert.match(c2, /double\s+[^;]*\bv1\b/, `expected double local declaration for v1:\n${c2}`);
+    // PL is also true for unordered inputs, unlike >=. FABS is inlined
+    // at its sole use, so check the complete comparison and operand types.
+    assert.equal(r2.signature, 'uint32 func0(double a1, double a2)');
+    assert.match(c2, /if \(!\(fabs\(a1\) < a2\)\) goto loc_774;/);
+    assert.doesNotMatch(c2, /\bv1\b|\bfabsf\b/);
+    checkGccSyntax(c2, 'double fabs with b.pl', ['math.h']);
   }
 });
 
@@ -137,12 +147,18 @@ test('2. post-index ldr/str writeback updates base after access without inlining
     const code = decompiledText(res);
     assert.match(code, /v2 = \*\(float \*\)\(x1\);\s*\n\s*x1 = x1 \+ 4;\s*\n\s*v1 = v1 \+ v2;/,
       `expected post-index ldr writeback after load and before fadd using v2:\n${code}`);
-    assert.match(code, /v1 = \*\(float \*\)\(a1\);\s*\n\s*a1 = a1 \+ 4;\s*\n\s*v1 = fabsf\(\(v1\) - \(v2\)\);/,
+    assert.match(code, /v1 = \*\(float \*\)\(a1\);\s*\n\s*a1 = \(void \*\)\(\(uint8_t \*\)a1 \+ 4\);\s*\n\s*v1 = fabsf\(\(v1\) - \(v2\)\);/,
       `expected post-index ldr writeback on a1 followed by fabsf:\n${code}`);
     assert.match(code, /if \(x2 != a1\) goto loc_790;/, `expected loop condition against updated a1:\n${code}`);
     assert.match(code, /v0 = v0 \/ v3;\s*\n\s*return \(float\)v0;/, `expected fdiv before ret preserved:\n${code}`);
     assert.equal(res.types.ret.type, 'float', `expected float return type for idx 674:\n${code}`);
-    checkGccSyntax(code, 'postindex_idx_674', ['math.h'], 'uint64 x1, x2;');
+    // x1 is reused as a pointer after holding a number. Let the public
+    // closure supply declarations and pointer casts for the GCC check.
+    const closed = closeFunctionOutput({ ...res, pseudocode: code });
+    assert.match(closed.pseudocode, /uint64 x1;\s+uint64 x2;/);
+    assert.match(closed.pseudocode, /x1 = \(uintptr_t\)\(a1\);/);
+    assert.match(closed.pseudocode, /v1 = \*\(float \*\)\(a1\);\s+a1 = \(void \*\)\(\(uint8_t \*\)a1 \+ 4\);\s+v1 = fabsf\(\(v1\) - \(v2\)\);/);
+    compileGcc(closed.pseudocode, 'postindex_idx_674');
   }
 
   // idx 742: post-index str s0, [x0], #4 in loop + fcmpe b.mi / b.gt
@@ -183,7 +199,7 @@ test('2. post-index ldr/str writeback updates base after access without inlining
     const code = decompiledText(res);
     assert.match(code, /if \(v0 < v1\) goto loc_7C4;/, `expected fcmpe s0, s1; b.mi -> v0 < v1:\n${code}`);
     assert.match(code, /if \(v0 > v2\) goto loc_7BC;/, `expected fcmpe s0, s2; b.gt -> v0 > v2:\n${code}`);
-    assert.match(code, /\*\(float \*\)\(a1\) = v0;\s*\n\s*a1 = a1 \+ 4;/,
+    assert.match(code, /\*\(float \*\)\(a1\) = v0;\s*\n\s*a1 = \(void \*\)\(\(uint8_t \*\)a1 \+ 4\);/,
       `expected post-index str writeback a1 = a1 + 4 after store:\n${code}`);
     assert.match(code, /if \(x1 != a1\) goto loc_7A0;/, `expected loop exit check against a1:\n${code}`);
   }
@@ -200,11 +216,14 @@ test('3. pre-index ldr/str writeback updates base before access without double-a
     ]);
     const res = decompileLegacy(model, opts);
     const code = decompiledText(res);
-    assert.match(code, /a2 = a2 \+ 8;\s*\n\s*x2 = \*\(uint64 \*\)\(a2\);/,
+    // #9703 uses byte-pointer arithmetic for typed writeback bases.
+    assert.equal((code.match(/\+ 8\b/g) || []).length, 1);
+    assert.equal((code.match(/- 8\b/g) || []).length, 1);
+    assert.match(code, /a2 = \(void \*\)\(\(uint8_t \*\)a2 \+ 8\);\s*\n\s*x2 = \*\(uint64 \*\)\(a2\);/,
       `expected pre-index ldr to update a2 before load without double-adding 8:\n${code}`);
-    assert.match(code, /a4 = a4 - 8;\s*\n\s*\*\(uint64 \*\)\(a4\) = x2;/,
+    assert.match(code, /a4 = \(void \*\)\(\(uint8_t \*\)a4 - 8\);\s*\n\s*\*\(uint64 \*\)\(a4\) = x2;/,
       `expected pre-index str to decrement a4 before store without double-subtracting 8:\n${code}`);
-    assert.doesNotMatch(code, /\+ 8\)\s*;/, `must not double-add pre-index displacement:\n${code}`);
+    assert.doesNotMatch(code, /\*\(uint64 \*\)\([^;]*[+-] 8\)\s*;/, `must not double-add pre-index displacement:\n${code}`);
   }
 
   // Prologue/epilogue sp writeback must NOT emit sp = sp +/- N

@@ -1045,6 +1045,16 @@ function decideMaterial(model, vg) {
     for (const r of insn.reads) {
       const at = vg.at(insn.row, r);
       if (!at || (at.k === 'reg' && at.reg === r)) lost.add(r);
+      // LEGACY-WB-LOAD (tests/decompiler/pass5-legacy-fp-postindex.test.mjs,
+      // idx 674): ldr s1,[x0],#4; fabd s1,s1,s2 reads v1 after writeback
+      // invalidates the load address. Only a same-row evicted load must
+      // retain the register name. Other materialized values can stay split.
+      if (at?.k === 'reg' && at.reg === r && at.clobberedReg && !at.prevDef) {
+        const loaded = vg.defAt(at.row, r);
+        if (loaded?.k === 'mem' && loaded.row === at.row && loaded.baseReg === at.clobberedReg) {
+          rawReadNodes.add(loaded);
+        }
+      }
       if (at && at.k === 'reg' && at.prevDef) markLostInNode(at.prevDef);
     }
     if (insn.isReturn) {
@@ -4253,10 +4263,12 @@ function augmentLegacyFpSignature(model, types, ctx) {
 
   if (checkFpRet) {
     let v0Consumed = false;
+    let rejectedAt = null;
     for (let i = insns.length - 1; i >= 0; i--) {
       const insn = insns[i];
       const base = (insn.mnemonic || '').toLowerCase();
       if (insn.isCall || base === 'bl' || base === 'blr') {
+        rejectedAt = i;
         if (!v0Consumed) {
           const c = ctx.callOf && ctx.callOf.get(insn.row);
           const cname = (c && c.name) || (insn.callTarget != null ? ctx.symbolFor(insn.callTarget) : null);
@@ -4276,7 +4288,7 @@ function augmentLegacyFpSignature(model, types, ctx) {
       const writes = insn.writes || [];
       const reads = insn.reads || [];
       if (writes.includes('v0')) {
-        if (v0Consumed) break;
+        if (v0Consumed) { rejectedAt = i; break; }
         let fpRetType = null;
         for (const op of insn.ops || []) {
           if (op && op.k === 'reg' && (op.cls === 'fp' || op.cls === 'vec') && op.num === 0) {
@@ -4304,6 +4316,19 @@ function augmentLegacyFpSignature(model, types, ctx) {
         const isMove = /^(?:fmov|mov|umov|smov|ins|dup)\b/.test(base);
         const isConvert = /^fcvt/.test(base);
         if (isStore || isCompare || isMove || isConvert) v0Consumed = true;
+      }
+    }
+    // #9906 (legacy-pretty-review-fixes.test.mjs, case 3): inferTypes
+    // counts even a scratch d0 as return evidence. After fadd; str d0,[x0];
+    // ret this printed "return a1" from a double function. Discard only
+    // that sole FP hint in a straight-line body with no GP return evidence.
+    if (rejectedAt != null && !ctx.fpReturnReg && model.facts?.setsReturnValue === false &&
+        insns.at(-1).isReturn && !insns.some((op, i) =>
+          op.writes?.includes('x0') || (i < insns.length - 1 && op.isBranch && !op.isCall))) {
+      const evidence = types.ret?.why;
+      if (evidence?.length === 1 && insns.some((op, i) =>
+          i <= rejectedAt && op.row === evidence[0].row && op.writes?.includes('v0'))) {
+        types.ret = { type: 'void', conf: 0.6, why: [{ row: insns[rejectedAt].row, why: 'v0 consumed or clobbered before return' }] };
       }
     }
   }

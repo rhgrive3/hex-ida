@@ -117,7 +117,22 @@ test('3. augmentLegacyFpSignature does not misclassify void functions using v0 a
       'ret',
     ]);
     const res = decompileLegacy(model, opts);
+    assert.doesNotMatch(decompiledText(res), /\breturn\s+[^;]+;/);
+    assert.match(decompiledText(res), /\*\(double \*\)\(a1\) = v0;\s+return;/);
     assert.match(res.signature, /^void func0\(/, `str-consumed v0 must remain void, got: ${res.signature}`);
+  }
+
+  // A new v0 definition after the store must remain a real FP result.
+  {
+    const { model, opts } = makeLegacyModel([
+      'ldr d0, [x0]',
+      'str d0, [x0]',
+      'fmov d0, #1.0',
+      'ret',
+    ]);
+    const res = decompileLegacy(model, opts);
+    assert.match(res.signature, /^double func0\(/);
+    assert.match(decompiledText(res), /return \(double\)v0;/);
   }
 
   // v0 written then consumed by stp -> void
