@@ -8437,6 +8437,55 @@ static void test_joined_call_results_q_copy() {
   check_copy("__builtin_memcpy(&hex_bank[22]");
 }
 
+// #10016 (4485). A direct call returns X0:X1:X2. Save all three,
+// dispatch via BLR, then forward them with W3=0. One cleanup edge has
+// X20=SP, the other X20=an object. Neither may reset to the entry X20.
+static void test_resume_saved_triple() {
+  uint32_t words[] = {
+      0xd10183ffu, 0xa90167fau, 0xa9025ff8u, 0xa90357f6u, 0xa9044ff4u,
+      0xa9057bfdu, 0x910143fdu, 0xaa1403f3u, 0xf000dadau, 0xd2fc0008u,
+      0xa90023ffu, 0x910003f4u, 0xa9400fe2u, 0x52800900u, 0x52800021u,
+      0x94001292u, 0xaa0003f7u, 0xaa0103f6u, 0xaa0203f5u, 0xf9474748u,
+      0x8b080260u, 0x94001298u, 0xb4000340u, 0xaa0003f8u, 0x91004000u,
+      0x9400129cu, 0xb4000280u, 0xaa0003f4u, 0xf9400f19u, 0x940012a0u,
+      0xf9400728u, 0xaa1903e1u, 0xd63f0100u, 0xaa0003f9u, 0xaa1403e0u,
+      0x940012a6u, 0xaa1703e0u, 0xaa1603e1u, 0xaa1503e2u, 0x52800003u,
+      0xaa1903f4u, 0x940012acu, 0xaa1803e0u, 0x940012aeu, 0xaa1903e0u,
+      0x14000002u, 0xaa1803e0u, 0x940012b2u, 0xaa1703e0u, 0xaa1603e1u,
+      0x940012b5u, 0xaa1503e0u, 0x940012b7u, 0xa9457bfdu, 0xa9444ff4u,
+      0xa94357f6u, 0xa9425ff8u, 0xa94167fau, 0x910183ffu, 0xd65f03c0u,
+  };
+  for (unsigned scenario = 0; scenario < 4u; ++scenario) {
+    words[18] = scenario == 1 ? 0xaa0303f5u : 0xaa0203f5u;  // save X3 instead
+    words[38] = scenario == 2 ? 0x2a1503e2u : 0xaa1503e2u;  // truncate X2
+    words[46] = scenario == 3 ? 0xaa1803f4u : 0xaa1803e0u;  // unmirrored X20
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "saved_triple";
+    in.name_len = 12u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (scenario) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      CHECK(res.failed_stage == IRV2_VALIDATE);
+      continue;
+    }
+    CHECK(status == HEX_OK && res.validate.ok);
+    CHECK(str_contains(res.text, res.text_len, "(hex_ret_gp3_t){ hex_bank[0], hex_bank[1], hex_bank[2] }"));
+    CHECK(str_contains(res.text, res.text_len, "hex_bank[2] = (uint64_t)(v22);"));
+    CHECK(str_contains(res.text, res.text_len, "hex_bank[0] = (uint64_t)(v22);"));
+    CHECK(str_contains(res.text, res.text_len, "hex_bank[18] = (uint64_t)(stack_frame + 0);"));
+    CHECK(str_contains(res.text, res.text_len, "hex_bank[18] = (uint64_t)(v34);"));
+  }
+}
+
 // #10016, reduced 3249/3724. Both arms store an address in X8 before
 // calling the same function. Only the implicit bank transfer uses their
 // merged PHI. A declaration without a copy on each edge feeds the callee
@@ -9581,6 +9630,7 @@ int main() {
   test_guarded_saved_pair();
   test_saved_double_results();
   test_joined_scalar_bank();
+  test_resume_saved_triple();
   test_resume_x8_phi_copies();
   test_joined_call_results_direct_guarded_field();
   test_joined_w0_literal();

@@ -7924,6 +7924,99 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     bool restore_saved_result = false;
     bool has_any_x20_off = false;
+
+    // #10016 (4485), test_resume_saved_triple. Fill an interior X2 hole
+    // for a *single* direct call with a proven X0:X1:X2 result forwarded
+    // across nested calls. Verify the full-width saves and reloads as well
+    // as SSA identity, so merely finding an older clobber is insufficient.
+    uint32_t triple_site = kNoVal, triple_x2 = kNoVal;
+    if (x20_receiver_mode && reads_entry_x20 && no_caller_stack && has_dead_sp_x20 &&
+        !carrier_slot && fn.call_args && fn.cfg.dom_tin && fn.cfg.dom_tout) {
+      for (uint32_t c = 0; c < k; ++c) {
+        const auto id = sites[c].call_inst_id;
+        const auto& call = fn.insts[id];
+        if (call.op != OP_CALL || call.imm == fn.base_addr || call.call_arg_cnt != 4u ||
+            call.call_arg_off > fn.num_call_args || fn.num_call_args - call.call_arg_off < 4u)
+          continue;
+        const auto* args = fn.call_args + call.call_arg_off;
+        if (args[2] != kNoVal) continue;
+        const auto* snap = scratch.call_snap_by_inst[id];
+        if (triple_site != kNoVal || !snap || args[0] >= id || args[1] >= id ||
+            snap->gp[2] >= id || args[3] >= id || fn.insts[args[3]].op != OP_CONST ||
+            fn.insts[args[3]].width != 32u) return 0u;
+        const auto& producer = fn.insts[args[0]];
+        if (producer.op != OP_CALL || producer.imm == fn.base_addr || producer.dead ||
+            call_has_live_clobber(args[0], REG_CLASS_VEC, 0u, 7u) ||
+            call_has_live_clobber(args[0], REG_CLASS_GP, 3u, 7u) ||
+            producer.block >= fn.num_blocks || call.block >= fn.num_blocks ||
+            !fn.dominates(producer.block, call.block) || producer.pc < fn.base_addr ||
+            ((call.pc - fn.base_addr) & 3u) || ((producer.pc - fn.base_addr) & 3u) ||
+            call.pc < producer.pc || call.pc - producer.pc < 9u * 4u ||
+            call.pc - fn.base_addr >= fn.word_count * 4ull) return 0u;
+        const auto start = (producer.pc - fn.base_addr) / 4u;
+        const auto end = (call.pc - fn.base_addr) / 4u;
+        uint32_t saved_mask = 0u;
+        for (uint32_t r = 0; r < 3u; ++r) {
+          const auto val = snap->gp[r];
+          if (val >= id || (r != 2u && val != args[r])) return 0u;
+          const auto& g = fn.insts[val];
+          const auto saved = fn.dec[start + 1u + r].rd;
+          if (saved < 19u || saved > 28u || !(seen_saved_regs & (1u << saved)) ||
+              (saved_mask & (1u << saved)) || !is_gp_move(fn.dec[start + 1u + r], saved, r) ||
+              !is_gp_move(fn.dec[end - 5u + r], r, saved) ||
+              g.width != 64u || g.dead || g.reg_class != REG_CLASS_GP ||
+              (r && (g.op != OP_CALL_CLOBBER || g.src0 != args[0] ||
+                     g.imm != r || g.subop != CLOBBER_FULL))) return 0u;
+          saved_mask |= 1u << saved;
+        }
+        triple_site = c;
+        triple_x2 = snap->gp[2];
+      }
+    }
+    // A receiver PHI can join a stack address and an object pointer.
+    // Keep the bank's physical X20 only when each incoming path has the
+    // very same SSA value at its last call (or at function entry). Stop at
+    // each call, since its receiver is checked independently below.
+    auto receiver_in_bank = [&](uint32_t b, uint32_t id, uint32_t val) {
+      if (!fn.pred_off || !fn.pred_src || !fn.phi_args) return false;
+      uint32_t budget = 128u;
+      auto check = [&](auto&& self, uint32_t block, uint32_t before,
+                       uint32_t expected, uint32_t depth) -> bool {
+        if (!budget || depth >= 16u || block >= fn.num_blocks || expected >= fn.num_insts)
+          return false;
+        --budget;
+        uint32_t last = kNoVal;
+        for (uint32_t i = 0; i < k; ++i) {
+          const auto candidate = sites[i].call_inst_id;
+          if (candidate < before && fn.insts[candidate].block == block &&
+              (last == kNoVal || candidate > last)) last = candidate;
+        }
+        if (last != kNoVal) {
+          const auto* snap = scratch.call_snap_by_inst[last];
+          return snap && snap->gp[20] == expected;
+        }
+        const auto& p = fn.insts[expected];
+        if (!block) return p.op == OP_CALLEE_SAVED && p.slot == kSlotX0 + 20u;
+        const bool join = p.op == OP_PHI && p.block == block;
+        const auto begin = fn.pred_off[block], end = fn.pred_off[block + 1u];
+        if (begin >= end || (join && (p.phi_cnt != end - begin ||
+            p.phi_off > fn.num_phi_args || p.phi_cnt > fn.num_phi_args - p.phi_off))) return false;
+        for (uint32_t i = begin; i < end; ++i) {
+          const auto pred = fn.pred_src[i];
+          uint32_t incoming = expected;
+          if (join) {
+            incoming = kNoVal;
+            for (uint32_t j = 0; j < p.phi_cnt; ++j) {
+              const auto& edge = fn.phi_args[p.phi_off + j];
+              if (edge.pred_blk == pred) incoming = edge.val;
+            }
+          }
+          if (!self(self, pred, kNoVal, incoming, depth + 1u)) return false;
+        }
+        return true;
+      };
+      return check(check, b, id, val, 0u);
+    };
     for (uint32_t c = 0u; c < k; ++c) {
       const auto& site = sites[c];
       const auto id = site.call_inst_id;
@@ -7995,6 +8088,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                 !plan[c].checked_error && v.op == OP_CALL)) return 0u;
           if (mixed_receiver && off != base + 16) return 0u;
           if (is_tail || off < base || off >= -save_bytes) {
+            if (triple_site != kNoVal) return 0u;
             if (x20v < fn.num_insts && fn.insts[x20v].dead) return 0u;
             x20_receiver_mode = false;
             has_any_x20_off = false;
@@ -8007,6 +8101,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             plan[c].x20_off = off;
             has_any_x20_off = true;
           }
+        } else if (triple_site != kNoVal && !is_tail && x20v < fn.num_insts &&
+                   fn.insts[x20v].dead && fn.insts[x20v].op == OP_PHI) {
+          if (!receiver_in_bank(v.block, id, x20v)) return 0u;
+          plan[c].keep_receiver = true;
         } else if (!x20_is_entry) {
           // #10016 (R16 Role D): When x20_receiver_mode is active (e.g. mixed Swift
           // stack-derived and heap/pointer self receivers), forward live clobber-free
@@ -8096,6 +8194,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             if (x20v >= id || fn.insts[x20v].op != OP_MEM_LOAD) return 0u;
           } else {
             if (carrier_slot || mixed_receiver) return 0u;
+            if (triple_site != kNoVal && !is_tail) return 0u;
             bool x20_dead_derived = false;
             if (reads_entry_x20 && x20v < fn.num_insts && fn.insts[x20v].dead) {
               if (sp.is_derived(x20v)) {
@@ -8222,6 +8321,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         for (uint32_t a = start; a < 3u; ++a)
           if (inline_args[a] != kNoVal) args_buf[total_args++] = inline_args[a];
       }
+      if (c == triple_site) args_buf[2] = triple_x2;
       uint32_t gp_cnt = 0u;
       bool seen_fp = false;
       for (uint32_t a = 0u; a < total_args; ++a) {
@@ -8269,6 +8369,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       for (uint32_t r = gp_cnt; r < 8u; ++r) {
         const uint32_t gv = snap->gp[r];
         if (gv >= fn.num_insts) return 0u;
+        // A cleanup BL may take the saved third word in X0.
+        if (triple_site != kNoVal && gv == triple_x2 && r == 0u && v.op == OP_CALL) {
+          plan[c].extra_gp_mask |= 1u;
+          plan[c].extra_gp_vals[0] = gv;
+          continue;
+        }
         // #10016, 1550/3844, test_resume_saved_second_result. A BL result
         // saved from X1 and copied back after another BL can be dead until
         // the call snapshots are consumed. Even X1 -> X1 needs a reload:
@@ -8525,6 +8631,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     out->split_base_save = split_base_save;
     // Commit generalized resumable frame and clear any partial bridge flags.
+    if (triple_site != kNoVal) {
+      const auto& consumer = fn.insts[sites[triple_site].call_inst_id];
+      fn.call_args[consumer.call_arg_off + 2u] = triple_x2;
+    }
     ov_count = 0u;
     for (uint32_t c = 0u; c < k; ++c) {
       sites[c].outgoing_frame_bytes = 0u;
