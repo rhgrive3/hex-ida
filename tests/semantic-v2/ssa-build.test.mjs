@@ -246,6 +246,42 @@ let diamond;
   assert.equal(reaching.sourceEntityId, 'unknown_write');
 }
 
+// #9993 reviews 4949805755 and 4951008878. A typed state-read only
+// observes its output width. An untyped call summary observes both
+// widths of the same logical variable, even when the ref is repeated.
+{
+  const blocks = ['entry'];
+  const values = [entryValue('i32', bit32), entryValue('i64', bit64),
+    definitionValue('o32', 'r32', bit32), definitionValue('o64', 'r64', bit64)];
+  const nodes = [
+    stateWrite('w32', 'entry', 'reg', 'i32'), stateRead('r32', 'entry', 'reg', 'o32'),
+    stateWrite('w64', 'entry', 'reg', 'i64'), stateRead('r64', 'entry', 'reg', 'o64'),
+    {
+      id: 'call', kind: 'call', blockId: 'entry', inputs: [], outputs: [], origin: origin('node:call'),
+      call: {
+        targetEntityIds: ['callee'], stateReads: [variable('reg'), variable('reg')],
+        memoryRead: { scope: 'none' }, memoryWrite: { scope: 'none' },
+        determinism: 'deterministic', noreturn: false, mayThrow: false,
+        summarySource: 'prototype', completeness: 'complete',
+      },
+    },
+  ];
+  const ir = semanticFunction({ blocks, nodes, values });
+  const cfg = semanticCfg({ blocks, edges: [] });
+  const ssa = buildSemanticSsa(ir, cfg);
+  validateSemanticSsa(structuredClone(ssa), ir, cfg);
+  for (const [id, widths] of [['r32', [32]], ['r64', [64]], ['call', [32, 64]]]) {
+    const uses = getSsaUsesForSourceEntity(ssa, id);
+    assert.deepEqual(uses.map(use => getDefinitionForUse(ssa, use).proof.machineType.widthBits).sort((a, b) => a - b), widths);
+    for (const use of uses) {
+      const missing = structuredClone(ssa);
+      missing.uses = missing.uses.filter(other => other.useId !== use.useId);
+      assert.equal(missing.uses.length, ssa.uses.length - 1);
+      assert.throws(() => validateSemanticSsa(missing, ir, cfg), /semantic-ssa-missing-ir-use/);
+    }
+  }
+}
+
 // Exact machine type survives, and same-looking state identities do not merge across type/width domains.
 {
   const blocks = ['entry'];
