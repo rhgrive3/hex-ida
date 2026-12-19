@@ -18883,7 +18883,28 @@ exit_probe:
   CHECK(run(IrV2OutputIntent::Recompile, overlap) == HEX_ERR_UNSUPPORTED && !overlap.validate.ok);
 }
 
+// #10016: a fresh leaf must not inherit a preceding call's return bank or
+// Swift error transfer when a client reuses the materialization output.
+static void test_reuse_call_table_for_leaf() {
+  Built leaf{};
+  const uint32_t words[] = {enc_ret()};
+  build(leaf, words, 1u, true, Arm64AbiVariant::AAPCS64, nullptr);
+  auto& t = leaf.table;
+  t.resume_general = true;
+  t.resume_outgoing_error = true;
+  t.error_carrier_slot = 13u;
+  t.error_test_pc = kBase + 4u;
+  t.resume_result_x1_offset = 24u;
+  t.resume_pair_count = 1u;
+  CHECK(materialize_ssa_call_sites(leaf.fn, Arm64AbiVariant::AAPCS64, nullptr, leaf.site_arena, &t) == HEX_OK);
+  CHECK(!t.count && !t.sites);
+  CHECK(!t.resume_general && !t.resume_pair_count);
+  CHECK(!t.resume_outgoing_error && !t.error_carrier_slot && !t.error_test_pc);
+  CHECK(!t.resume_result_x1_offset);
+}
+
 int main() {
+  test_reuse_call_table_for_leaf();
   test_resume_receiver_record();
   test_resume_swift_error_carrier();
   test_resume_conditional_self_bank();

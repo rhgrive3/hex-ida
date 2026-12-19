@@ -2525,19 +2525,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                      bool plan_guard_copy) {
   if (!out) return HEX_ERR_INVALID_ARG;
   if (work) *work = SsaCallAbiWorkStats{};
-  out->sites = nullptr;
-  out->count = 0u;
-  out->resume_inst_count = 0u;
-  out->resume_writes = nullptr;
-  out->resume_bytes = 0u;
-  out->resume_general = false;
-  out->resume_fp_depth = 0u;
-  out->resume_saved_gp = 0u;
-  out->error_carrier_slot = 0u;
-  out->resume_record_q_offset = 0u;
-  out->allocated_error = false;
-  out->unverified_error_carrier = false;
-  for (uint32_t ri = 0u; ri < 10u; ++ri) out->resume_saved_off[ri] = 0u;
+  // #10016, test_reuse_call_table_for_leaf. Clear all per-function
+  // transfer proofs, including on the call-free fast path.
+  *out = SsaCallAbiTable{};
 
   uint32_t n = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
