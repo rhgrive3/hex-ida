@@ -8,6 +8,7 @@
  * never increases above tools/validation/unregistered-tests-baseline.json.
  */
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isKnownFailingExpired, loadRegistries, validateNodeFlags } from './run-registry.mjs';
@@ -106,117 +107,23 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
       if (p && !entriesByPath.has(p)) entriesByPath.set(p, { entry, file: reg.file });
     }
   }
-  const extractRelativeImportSpecifiers = (src) => {
-    const tokens = [];
-    let i = 0;
-    const n = src.length;
-    const readQuoted = (quote) => {
-      let out = '';
-      i += 1;
-      while (i < n) {
-        const ch = src[i];
-        if (ch === '\\') { i += 2; continue; }
-        if (ch === quote) { i += 1; return out; }
-        out += ch;
-        i += 1;
-      }
-      return out;
-    };
-    const REGEX_PREV_KEYWORDS = new Set(['return', 'throw', 'case', 'typeof', 'void', 'delete', 'in', 'instanceof', 'new', 'of', 'await', 'yield', 'else', 'do']);
-    const REGEX_PREV_PUNCT = new Set(['(', '[', '{', '}', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>']);
-    const canStartRegex = () => {
-      if (tokens.length === 0) return true;
-      const prev = tokens[tokens.length - 1];
-      if (prev.type === 'ident') return REGEX_PREV_KEYWORDS.has(prev.value);
-      return prev.type === 'punct' && REGEX_PREV_PUNCT.has(prev.value);
-    };
-    while (i < n) {
-      const ch = src[i];
-      const next = src[i + 1];
-      if (ch === '/' && next === '/') {
-        i += 2;
-        while (i < n && src[i] !== '\n') i += 1;
-        continue;
-      }
-      if (ch === '/' && next === '*') {
-        i += 2;
-        while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
-        i += 2;
-        continue;
-      }
-      if (ch === '/' && canStartRegex()) {
-        // Skip regex literal (including escaped chars and character classes [...])
-        // so quotes like /"/ or /[/'"]/ do not get tokenized as strings.
-        i += 1;
-        let inClass = false;
-        while (i < n) {
-          const rc = src[i];
-          if (rc === '\\') { i += 2; continue; }
-          if (rc === '[') inClass = true;
-          else if (rc === ']') inClass = false;
-          else if (rc === '/' && !inClass) { i += 1; break; }
-          else if (rc === '\n') { break; }
-          i += 1;
-        }
-        while (i < n && /[a-z]/i.test(src[i])) i += 1;
-        tokens.push({ type: 'other', value: 'regex' });
-        continue;
-      }
-      if (ch === "'" || ch === '"') {
-        tokens.push({ type: 'string', value: readQuoted(ch) });
-        continue;
-      }
-      if (ch === '`') {
-        // Treat template literal contents as opaque so embedded text cannot spoof imports.
-        i += 1;
-        while (i < n) {
-          if (src[i] === '\\') { i += 2; continue; }
-          if (src[i] === '`') { i += 1; break; }
-          i += 1;
-        }
-        tokens.push({ type: 'other', value: '`' });
-        continue;
-      }
-      if (/[A-Za-z_$]/.test(ch)) {
-        let j = i + 1;
-        while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j += 1;
-        tokens.push({ type: 'ident', value: src.slice(i, j) });
-        i = j;
-        continue;
-      }
-      if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
-        tokens.push({ type: 'other', value: ch + next });
-        i += 2;
-        continue;
-      }
-      if (/\s/.test(ch)) { i += 1; continue; }
-      tokens.push({ type: 'punct', value: ch });
-      i += 1;
+  // Parse each suite once, without loading its dependencies or running test code.
+  // Only real ESM edges can justify running a child through the host.
+  const hostImports = new Map();
+  const importsOf = (file) => {
+    if (!hostImports.has(file)) {
+      const { buildSync } = createRequire(import.meta.url)('esbuild');
+      const { metafile } = buildSync({
+        stdin: { contents: fs.readFileSync(file, 'utf8'), sourcefile: file },
+        bundle: true, external: ['*'], format: 'esm', platform: 'node',
+        metafile: true, write: false, logLevel: 'silent',
+      });
+      const imports = Object.values(metafile.inputs)[0].imports;
+      hostImports.set(file, new Set(imports
+        .filter(({ kind }) => kind === 'import-statement' || kind === 'dynamic-import')
+        .map(({ path }) => path)));
     }
-    const specs = new Set();
-    for (let k = 0; k < tokens.length; k += 1) {
-      const tok = tokens[k];
-      const prev = tokens[k - 1];
-      const isMember = prev?.type === 'punct' && prev.value === '.';
-      if (tok.type === 'ident' && !isMember && tok.value === 'import') {
-        const t1 = tokens[k + 1];
-        const t2 = tokens[k + 2];
-        const t3 = tokens[k + 3];
-        // Bare side-effect import: import './sub.test.mjs'
-        if (t1?.type === 'string') specs.add(t1.value);
-        // Dynamic import: import('./sub.test.mjs')
-        else if (t1?.type === 'punct' && t1.value === '(' && t2?.type === 'string' && t3?.type === 'punct' && t3.value === ')') {
-          specs.add(t2.value);
-        }
-      } else if (tok.type === 'ident' && !isMember && tok.value === 'from') {
-        const t1 = tokens[k + 1];
-        // Static import/export ... from './sub.test.mjs' (must not follow string/literal directly)
-        if (t1?.type === 'string' && prev && (prev.type === 'ident' || prev.value === '}' || prev.value === '*')) {
-          specs.add(t1.value);
-        }
-      }
-    }
-    return specs;
+    return hostImports.get(file);
   };
   const sameNeeds = (a, b) => {
     const sa = [...new Set(Array.isArray(a) ? a : [])].sort(cmp);
@@ -251,9 +158,12 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
           invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" needs must match entry needs`);
         } else {
           const expectedSpec = `./${path.posix.basename(p)}`;
-          const specs = extractRelativeImportSpecifiers(fs.readFileSync(hostAbs, 'utf8'));
-          if (!specs.has(expectedSpec)) {
-            invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" does not import ${expectedSpec}`);
+          try {
+            if (!importsOf(hostAbs).has(expectedSpec)) {
+              invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" does not import ${expectedSpec}`);
+            }
+          } catch (error) {
+            invalidEntries.push(`${reg.file}:${p}: cannot parse suiteHost "${host}": ${error.message}`);
           }
         }
       }

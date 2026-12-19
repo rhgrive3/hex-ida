@@ -479,7 +479,8 @@ export async function runRegistry({
         // A7 must attest the same commit as the projected shard. Its own
         // clean-tree check still applies, including during local execution.
         let cwd = repoRoot;
-        if (entry.path === 'tests/stage2/a7-cross-target-real-fixtures.test.mjs' && sourceRoot) {
+        if (sourceRoot && (entry.path === 'tests/stage2/a7-cross-target-real-fixtures.test.mjs' ||
+            entry.path === 'tests/stage2/a7-lldb-real-fixture.test.mjs')) {
           const head = (dir) => execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
             cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
           }).trim();

@@ -192,6 +192,21 @@ test('3. augmentLegacyFpSignature does not misclassify void functions using v0 a
   }
 });
 
+test('legacy retains a live GP result after an FP spill and a final call', () => {
+  for (const [symbol, expected] of [['_rand', 'int'], ['_malloc', 'void *'], ['_custom', 'int64']]) {
+    const { model, opts } = makeLegacyModel([
+      'fmov d0, #1.0',
+      'str d0, [sp]',
+      'bl #0x200010',
+      'ret',
+    ], { symbols: new Map([[0x200010n, symbol]]) });
+    const res = decompileLegacy(model, opts);
+    const code = decompiledText(res);
+    assert.equal(res.signature.split(' func0(')[0], expected, code);
+    assert.match(code, /return x0;/, code);
+  }
+});
+
 test('4. mixed GP+FP fixed-arity calls track gpIdx separately so x0 is kept in reads (ldexp, frexp, modf)', () => {
   // ldexp(double x, int exp): arg 0 is d0 (FP), arg 1 is x0 (GP).
   // x0 is loaded from memory (not folded into an immediate), so if x0 is omitted from reads,

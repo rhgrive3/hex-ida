@@ -903,6 +903,15 @@ test('WO-2 lane1: suiteHost validation fails closed and preserves expired knownF
     ]);
     assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /does not import/);
 
+    // Three separate ASI statements are not an import declaration.
+    const spoof = path.join(tmp, 'tests/group/spoof.mjs');
+    fs.writeFileSync(spoof, "const foo = 1, from = 1; foo\nfrom\n'./sub.test.mjs';");
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /does not import/);
+    fs.writeFileSync(spoof, "export * from './sub.test.mjs';");
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+    fs.writeFileSync(spoof, "import './sub.test.mjs'; const =");
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /cannot parse/);
+
     // Accept real bare side-effect import even after a string containing // or /*
     fs.writeFileSync(path.join(tmp, 'tests/group/bare.mjs'), 'const u = "https://example.com/*x*/";\nimport "./sub.test.mjs";\nconsole.log(u);\n');
     writeReg([
@@ -1015,7 +1024,7 @@ test('registry keeps A7 on clean source at the projected commit and rejects stal
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'registry-a7-'));
   const repoRoot = path.join(root, 'shard');
   const sourceRoot = path.join(root, 'source');
-  const proof = 'tests/stage2/a7-cross-target-real-fixtures.test.mjs';
+  const proofs = ['tests/stage2/a7-cross-target-real-fixtures.test.mjs', 'tests/stage2/a7-lldb-real-fixture.test.mjs'];
   const git = (...args) => {
     const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -1025,23 +1034,23 @@ test('registry keeps A7 on clean source at the projected commit and rejects stal
     git('init', '-q');
     git('config', 'user.name', 'registry test');
     git('config', 'user.email', 'registry@example.invalid');
-    const check = "import fs from 'node:fs'; process.exitCode = Number(fs.existsSync('projection'));";
-    fs.writeFileSync(path.join(repoRoot, proof), check);
-    fs.writeFileSync(path.join(repoRoot, 'ordinary.mjs'), check.replace('Number(fs.', 'Number(!fs.'));
+    const check = (projected) => `import fs from 'node:fs'; process.exitCode = Number(fs.existsSync('projection') !== ${projected});`;
+    for (const proof of proofs) fs.writeFileSync(path.join(repoRoot, proof), check(false));
+    fs.writeFileSync(path.join(repoRoot, 'ordinary.mjs'), check(true));
     git('add', '.');
     git('commit', '-qm', 'source');
     git('worktree', 'add', '--detach', sourceRoot, 'HEAD');
     fs.writeFileSync(path.join(repoRoot, 'projection'), 'ephemeral');
-    const registries = [{ tests: [proof, 'ordinary.mjs'].map((p) => ({ path: p, runner: 'node-script', lane: 'pr-fast' })) }];
+    const registries = [{ tests: [...proofs, 'ordinary.mjs'].map((p) => ({ path: p, runner: 'node-script', lane: 'pr-fast' })) }];
     const run = () => runRegistry({ repoRoot, sourceRoot, registries, lane: 'pr-fast' });
-    assert.equal((await run()).passed, 2);
+    assert.equal((await run()).passed, 3);
     git('add', 'projection');
     git('commit', '-qm', 'different head');
     const stale = await run();
-    assert.equal(stale.failed, 1);
-    assert.match(stale.details.find((d) => d.path === proof).reason, /HEAD differs/);
+    assert.equal(stale.failed, 2);
+    for (const proof of proofs) assert.match(stale.details.find((d) => d.path === proof).reason, /HEAD differs/);
     fs.rmSync(sourceRoot, { recursive: true });
-    assert.equal((await run()).failed, 1);
+    assert.equal((await run()).failed, 2);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
