@@ -5693,8 +5693,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // generalized x20 frame-receiver transfer verifier (or error_test).
     const bool x20_saved = (seen_saved_regs & (1u << 20u)) != 0u;
     bool reads_entry_x20 = false;
+    // #10016 (4373/4377/4889), test_resume_recursive_public_entry.
+    // Re-entry through the public stub creates a fresh frame. Its incoming
+    // registers must be the explicit GP prefix, since the outer continuation
+    // is free to use the saved registers as spill slots between calls.
+    uint32_t self_gp_count = 0u;
     auto check_saved_gp_in = [&](uint32_t id) -> bool {
       if (id >= fn.num_insts || fn.insts[id].op != OP_CALLEE_SAVED) return true;
+      if (has_any_self_call) return false;
       if (fn.insts[id].slot < kSlotX0 + 19u || fn.insts[id].slot > kSlotX0 + 28u) return true;
       const uint32_t reg = fn.insts[id].slot - kSlotX0;
       if ((seen_saved_regs & (1u << reg)) == 0u) return false;
@@ -5709,6 +5715,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           ((v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) ||
            (v.pc >= pro_start_pc && v.pc < pro_end_pc) ||
            (has_split_str_stur && v.pc == split_stur_pc));
+      if (has_any_self_call && v.op == OP_PARAM && v.slot != kSlotSP && v.slot != kSlotMemToken) {
+        if (v.slot > kSlotX0 + 7u) return 0u;
+        const uint32_t count = v.slot - kSlotX0 + 1u;
+        if (count > self_gp_count) self_gp_count = count;
+      }
       if (!is_prol_store) {
         if (!check_saved_gp_in(v.src0) || !check_saved_gp_in(v.src1) || !check_saved_gp_in(v.src2))
           return 0u;
@@ -6449,7 +6460,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       const bool is_tail = (v.op == OP_TAILCALL);
       if (!snap || site.has_proto || site.ret_only_bound ||
           (v.op != OP_CALL && v.op != OP_ICALL && !is_tail) ||
-          (v.op == OP_CALL && v.imm == fn.base_addr) ||
           (v.call_arg_flags & IR_CALL_ARG_MISSING_WIDE)) return 0u;
       if (is_tail) {
         // #10016 (R11 G1-C5, R13 Agent F): Allow direct (subop==0, DEC_B_TAIL) and
@@ -6686,6 +6696,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           return 0u;
         }
       }
+      // No inferred stack arguments, extra lanes, or implicit passthrough
+      // on a self edge. The snapshot equality check above covers every GP.
+      if (v.op == OP_CALL && v.imm == fn.base_addr &&
+          (!has_any_self_call || !no_caller_stack || !self_gp_count ||
+           gp_cnt != self_gp_count || seen_fp || site.indirect_result_unknown))
+        return 0u;
       plan[c].gp_cnt = static_cast<uint8_t>(gp_cnt);
       // #10016 (R13 Wave 3 G2, test_resumable_frame_general_r13_g2_extra_gp):
       // Mirror omitted GP lanes (gp[gp_cnt..7]) for reloaded entry params, pure

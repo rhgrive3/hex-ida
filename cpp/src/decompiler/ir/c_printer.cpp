@@ -3040,7 +3040,10 @@ class CPrinter {
         if (e->text == f.locals[j].name) return static_cast<int32_t>(f.param_count + j);
       return -1;
     };
-    hex::StringView labels[128]{};
+    // #10016 (4889). Keep small CFGs inline and expand in the scratch
+    // arena for large functions. Each label retains its own live set.
+    hex::StringView inline_labels[128]{};
+    auto* labels = inline_labels;
     uint32_t label_count = 0u;
     bool has_goto_or_label = false;
     auto collect_labels = [&](auto& self, const CStmt* s, uint32_t depth, uint32_t& need_slots) -> bool {
@@ -3084,7 +3087,12 @@ class CPrinter {
         }
         case CSTMT_LABEL:
           has_goto_or_label = true;
-          if (label_count >= 128u) return false;
+          if (label_count >= kMaxSites) return false;
+          if (label_count == 128u) {
+            labels = scratch.alloc<hex::StringView>(kMaxSites);
+            if (!labels) return false;
+            for (uint32_t i = 0u; i < label_count; ++i) labels[i] = inline_labels[i];
+          }
           labels[label_count++] = s->text;
           return self(self, s->body, depth + 1u, need_slots);
         case CSTMT_GOTO:

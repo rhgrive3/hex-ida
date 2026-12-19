@@ -3097,7 +3097,10 @@ struct LoweringCtx {
       }
       CExpr* call_e = builder->make_call(hex::StringView(name_table->func_name, name_table->func_name_len),
                                          arg_buf, argc, ret_ty, ins.pc, ins.block);
-      if (call_e && self_calls && self_call_count && *self_call_count < self_call_cap) {
+      // #10016, test_resume_recursive_public_entry. A physical self call
+      // goes to the public stub. Keep the C arity and signature checks, but
+      // do not append the private body's saved-register parameters to BLR.
+      if (call_e && !resume_sites && self_calls && self_call_count && *self_call_count < self_call_cap) {
         uint32_t* srcs = argc > 0u ? builder->alloc_zero<uint32_t>(argc) : nullptr;
         if (srcs) {
           for (uint32_t k = 0u; k < argc; ++k) srcs[k] = arg_src[k];
@@ -9985,7 +9988,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.caller_stack_in_sp = caller_stack_in_sp;
   lctx.stack_receiver = saved_receiver;
   const bool resume_frame = !config.display_abi_gaps && input.call_abi && frame_size &&
-      input.call_abi->resume_bytes == frame_size && !private_stack_bytes && !recursive_entry;
+      input.call_abi->resume_bytes == frame_size && !private_stack_bytes &&
+      (!recursive_entry || (input.call_abi->resume_x8_general && input.call_abi->resume_no_caller_stack));
   if (resume_frame) {
     lctx.resume_sites = builder.alloc_zero<CResumeSite>(input.call_abi->count);
     if (!lctx.resume_sites) { res.arena_oom = true; return res; }
@@ -12509,7 +12513,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   }
   func_ast.params = params;
   func_ast.param_count = pi;
-  if (self_arity != kNoVal && self_arity != pi) ++res.unknown_arg_count;
+  // Match the public signature printed by the entry shim. Only the
+  // registers actually captured by that shim are private parameters.
+  const uint32_t hidden = resume_frame ? __builtin_popcount(func_ast.arm64_stack_saved_gp) +
+                                        __builtin_popcount(func_ast.arm64_stack_saved_fp) : 0u;
+  if (self_arity != kNoVal && (pi < hidden || self_arity != pi - hidden)) ++res.unknown_arg_count;
   // Coerce self-recursive call pointer arguments when a parameter received a
   // refined pointer type (e.g. uint32_t*) that differs from the call-site arg.
   if (self_call_count > 0u && self_calls && params) {

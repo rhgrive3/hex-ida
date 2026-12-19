@@ -9607,6 +9607,105 @@ original:
   }
 }
 
+// PR #10016 (4373/4377/4889). A BL back to the entry of a resumable frame
+// takes the original GP prefix. Saved registers belong to the private body.
+static void test_resume_recursive_public_entry() {
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u), enc_stp_x_off(22u, 21u, 31u, 32u),
+        enc_stp_x_off(20u, 19u, 31u, 48u), enc_stp_x_off(29u, 30u, 31u, 64u),
+        enc_add_x_sp(29u, 64u), enc_mov_x(19u, 0u), enc_mov_x(20u, 1u),
+        enc_mov_x(21u, 2u), enc_str_x_sp(0u, 16u), enc_add_x_sp(8u, 0u),
+        0x528000e1u, enc_bl(64),  // mov w1,#7; BL with local x8
+        0xb40000b3u, 0xd1000660u, // cbz x19, +20; sub x0,x19,#1
+        enc_mov_x(1u, 20u), enc_mov_x(2u, 21u), enc_bl(-16), enc_bl(64),
+        enc_ldr_x_sp(0u, 8u), enc_ldp_x_off(29u, 30u, 31u, 64u),
+        enc_ldp_x_off(20u, 19u, 31u, 48u), enc_ldp_x_off(22u, 21u, 31u, 32u),
+        enc_add_sp(80u), enc_ret()
+    };
+    if (mode == 1u) words[18] = enc_ldr_x_sp(0u, 80u); // caller's stack
+    if (mode == 2u) words[15] = enc_mov_x(3u, 21u);    // omitted x2
+    if (mode == 3u) words[21] = enc_ldp_x_off(22u, 21u, 31u, 16u); // wrong restore
+    if (mode == 4u) words[6] = enc_mov_x(20u, 4u);     // missing live x4
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "self_reenter";
+    in.name_len = 12u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank[9] = (uint64_t)(self_reenter);"));
+    CHECK(std::strstr(r.text, "self_reenter(uint64_t a1, uint64_t a2, uint64_t a3);"));
+    run_entry_probe(r.text, R"asm(
+.text
+.globl _start, sub_10012C, sub_100144
+_start:
+  sub sp, sp, #16
+  mov x24, sp
+  stp xzr, xzr, [x24]
+  mov x23, sp
+  mov x19, #19
+  mov x20, #20
+  mov x0, #3
+  mov x1, #77
+  mov x2, #91
+  bl self_reenter
+  cmp x0, #3
+  b.ne fail
+  cmp x19, #19
+  b.ne fail
+  cmp x20, #20
+  b.ne fail
+  cmp sp, x23
+  b.ne fail
+  ldp x9, x10, [x24]
+  cmp x9, #4
+  b.ne fail
+  cmp x10, #4
+  b.ne fail
+  mov x0, #0
+  b exit_probe
+sub_10012C:
+  cmp x1, #7
+  b.ne fail
+  cmp x2, #91
+  b.ne fail
+  cmp sp, x8
+  b.ne fail
+  str x0, [x8, #8]
+  ldr x9, [x24]
+  add x9, x9, #1
+  str x9, [x24]
+  mov x2, #99
+  ret
+sub_100144:
+  ldr x9, [sp, #8]
+  ldr x10, [x24, #8]
+  cmp x9, x10
+  b.ne fail
+  add x10, x10, #1
+  str x10, [x24, #8]
+  ret
+fail:
+  mov x0, #1
+exit_probe:
+  mov x8, #93
+  svc #0
+)asm", false, "sub_10012C");
+  }
+}
+
 // #10016, generalized multi-pair resumable frame (1656 family):
 // 2 callee-saved GP pairs (x19..x22), X8 = SP+0 (result_offset == 0),
 // 32-bit GP call arg (w1), and 3 live locals spilled across calls,
@@ -18332,6 +18431,7 @@ int main() {
   test_resumable_stack_frame();
   test_stack_bridge_more_than_8_mixed_args();
   test_pure_noreturn_frame_record_stack_window();
+  test_resume_recursive_public_entry();
   test_resumable_frame_general();
   test_resumable_frame_cast_call();
   test_resumable_frame_general_r11_fixes();
