@@ -70,7 +70,7 @@ import * as idaPointersMod from './ida-pointers.js';
 const { rewritePointers } = idaPointersMod;
 import { structureLoops } from './ida-structure.js';
 import { annotateNames } from './ida-names.js';
-import { polishLayout } from './ida-layout.js';
+import { polishLayout, looksLikeDeclarationStmt } from './ida-layout.js';
 import { idaStyleCoreWasm } from './ida-style-wasm-bridge.js';
 import { rewriteTypedPointersOnLines } from './ida-ptr-array-wasm-bridge.js';
 import { eliminateDeadPreCallStores } from './ida-precall-dce.js';
@@ -350,7 +350,10 @@ function isPostfixExpr(e) {
 /** Removes parentheses that only wrap a primary/postfix expression or another group. */
 function dropRedundantParens(code) {
   if (!code.includes('(')) return code;
-  const wasmRes = dropRedundantParensWasm(code);
+  // REG-IDA-NESTED-DECL-KIND / A-NEW-7: GNU `__attribute__((...))` requires
+  // double parentheses; pre-built WASM dropRedundantParens strips the inner
+  // pair into invalid C (`__attribute__(aligned(16))`), so handle in JS.
+  const wasmRes = code.includes('__attribute') ? null : dropRedundantParensWasm(code);
   if (wasmRes !== null) return wasmRes;
   let s = code;
   for (let guard = 0; guard < 32; guard++) {
@@ -365,6 +368,8 @@ function dropRedundantParens(code) {
       const before = s.slice(0, i).replace(/\s+$/, '');
       const prev = before.slice(-1);
       const afterText = s.slice(close + 1).replace(/^\s+/, '');
+      // GNU `__attribute__((...))` / `__attribute((...))` requires double parens.
+      if (prev === '(' && /(?:^|[^A-Za-z0-9_])__attribute__?$/.test(before.slice(0, -1).replace(/\s+$/, ''))) continue;
       // `f(a, (e), b)` / `if ((e))`: a group delimited by `(`/`,` and `,`/`)` never needs parens
       if ((prev === ',' || (prev === '(' && !isTypeName(inner))) && /^[,)]/.test(afterText) && (!inner.includes(',') || splitTop(inner, ',').length === 1) && !/^\{/.test(inner)) {
         const prevPrev = before.slice(0, -1).replace(/\s+$/, '');
@@ -733,6 +738,13 @@ function recToLine(rec, usesObjects) {
   return { ...base, kind: rec.blank ? 'blank' : (base.kind ?? rec.kind ?? 'stmt'), indent: rec.indent, text };
 }
 
+const GLOBAL_WINDOW_ALIAS_COMPILE_TYPEDEF_RE = /^typedef\b.*\b__hex_alias_u\d+\s*;/;
+const GLOBAL_WINDOW_ALIAS_COMPILE_UNDEF_RE = /^#undef\s+global_[0-9A-Fa-f]+\b.*\/\*\s*hex:\s*global window alias end\s*\*\//;
+function isGlobalWindowAliasCompileLine(item) {
+  const t = lineText(item).trim();
+  return GLOBAL_WINDOW_ALIAS_COMPILE_TYPEDEF_RE.test(t) || GLOBAL_WINDOW_ALIAS_COMPILE_UNDEF_RE.test(t);
+}
+
 function isCompilePrelude(code, cmt) {
   const t = code || cmt;
   if (!t) return true;
@@ -740,6 +752,7 @@ function isCompilePrelude(code, cmt) {
   if (!code && cmt) return /^(?:\/\/|\/\*)\s*hex:/.test(cmt);
   if (/^__hexlit\d+__$/.test(code)) return true; // stand-alone block comment
   if (/^extern\s+\w+\s+__stack_chk_guard;$/.test(code)) return true; // its checks are not shown
+  if (/^typedef\b.*\b__hex_alias_u\d+\s*;/.test(code)) return true;
   if (/^typedef\b/.test(code) && !/\b(?:struct|union|enum)\b|[{(]/.test(code)) return true;
   if (/^static\s+inline\b.*__HEX_UNUSED\b/.test(code) && /\}$/.test(code)) return true;
   if (/^static\b.*\b__hex_[A-Za-z0-9_]+\b.*;$/.test(code)) return true;
@@ -3936,12 +3949,101 @@ function idaStyleCore(lines, options) {
   const rawLinesArr = Array.isArray(lines) ? lines : [];
   const hasAllmanStateMachine = rawLinesArr.some((l) => /\b__hex_state\b/.test(lineText(l)))
     && rawLinesArr.some((l) => /^[ \t]+\{\s*$/.test(lineText(l)));
+  // REG-IDA-NESTED-DECL-KIND / U16 / U17 / A-NEW-6 / A-R2-6: pre-built WASM
+  // idaStyleCore does not recognize demoted/stmt-kind block-scoped declarations
+  // at brace depth >= 2 (multi-line OR single-line inline `if (x > 1) { int *x = 0; ... }`,
+  // function-pointer shadows `void (*x)(void) = 0;`, or single-stmt `if (c) { T v = ...; }`),
+  // causing invalid C (`x >> 1` on `int *` or braceless decl). Route only
+  // chunks that actually contain a depth >= 2 declaration through the JS pass.
+  //
+  // PR #10074 nightly regression (tests/wasm-phase15-ida-style-full-parity
+  // "full pipeline ... SUM: expected ida_style_full WASM call"): routing EVERY
+  // depth >= 2 declaration through JS sent ordinary loop bodies such as
+  // `do { uint32_t w10 = ...; x9 += w10; ... }` (byte-identical in both
+  // engines) down the slower micro-pass path. Only the two shapes the WASM core
+  // gets wrong go to JS: a nested declaration that shadows a parameter or
+  // another declaration of the function (A-NEW-6 / A-R2-6, `(uintptr_t)` cast
+  // stripped), and a declaration that is the only statement of its block
+  // (A-NEW-7, braces elided). Single-line inline blocks keep the old rule.
+  // Regressions: tests/reg-ida-nested-decl-kind.test.mjs and
+  // tests/wasm-phase15-ida-style-full-parity.test.mjs.
+  const hasNestedBodyDecl = (() => {
+    const lex = { inBlockComment: false, inString: '' };
+    let depth = 0;
+    let seenSig = false;
+    const declNamesOf = (code) => {
+      const body = stripLineCommentsForDeclCheck(code).replace(/;\s*$/, '');
+      const names = [];
+      for (const seg of splitTop(body, ',')) {
+        const fp = /\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/.exec(seg);
+        if (fp) { names.push(fp[1]); continue; }
+        const lhs = seg.split('=')[0].replace(/\[[^\]]*\]/g, ' ');
+        const m = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(lhs.trim());
+        if (m) names.push(m[1]);
+      }
+      return names;
+    };
+    const info = [];
+    const nameCounts = new Map();
+    const bump = (n) => nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
+    for (let i = 0; i < rawLinesArr.length; i++) {
+      const item = rawLinesArr[i];
+      const raw = lineText(item);
+      const trimmed = raw.trim();
+      if (!lex.inBlockComment && !lex.inString && trimmed.startsWith('#')) { info.push(null); continue; }
+      if (item && typeof item === 'object' && item.kind === 'sig') { seenSig = true; depth = 0; }
+      const prevDepth = depth;
+      const { open, close, leadingCloses } = countCodeBraces(raw, lex);
+      const effDepth = Math.max(0, prevDepth - leadingCloses);
+      // Single-line inline block: e.g. `if (x > 1) { int *x = (int *)0; consume(...); }`
+      if (open > 0 && prevDepth + open >= 2 && trimmed.includes(';')) {
+        const firstOpen = trimmed.indexOf('{');
+        const innerSlice = firstOpen >= 0 ? trimmed.slice(firstOpen + 1) : '';
+        const stripped = innerSlice.replace(/\}\s*$/, '');
+        for (const seg of stripped.split(';')) {
+          const st = seg.trim();
+          if (st && looksLikeBodyDeclLine(`${st};`)) return true;
+        }
+      }
+      let decl = null;
+      if (effDepth >= 1 && looksLikeBodyDeclLine(trimmed)) {
+        decl = declNamesOf(trimmed);
+        for (const n of decl) bump(n);
+      } else if (effDepth === 0 && !trimmed.endsWith(";") && (open > 0 || /\)\s*$/.test(trimmed))) {
+        // Parameters of a signature line count as outer declarations.
+        const lp = trimmed.indexOf('(');
+        const rp = trimmed.lastIndexOf(')');
+        if (lp > 0 && rp > lp) {
+          for (const n of declNamesOf(trimmed.slice(lp + 1, rp))) bump(n);
+        }
+      }
+      info.push({ trimmed, effDepth, decl });
+      depth = Math.max(0, prevDepth + open - close);
+      if (seenSig && depth === 0 && close > 0) seenSig = false;
+    }
+    const codeNeighbor = (i, step) => {
+      for (let j = i + step; j >= 0 && j < info.length; j += step) {
+        const x = info[j];
+        if (!x) continue;
+        const t = stripLineCommentsForDeclCheck(x.trimmed).trim();
+        if (t) return t;
+      }
+      return '';
+    };
+    for (let i = 0; i < info.length; i++) {
+      const x = info[i];
+      if (!x || !x.decl || x.effDepth < 2) continue;
+      if (x.decl.some((n) => (nameCounts.get(n) || 0) > 1)) return true;
+      if (codeNeighbor(i, -1).endsWith('{') && codeNeighbor(i, 1).startsWith('}')) return true;
+    }
+    return false;
+  })();
   const dwarfStackVars = options?.dwarfStackVars ?? options?.functionDwarfTypes?.stackVars ?? null;
   const wasmOpts = dwarfStackVars && !options?.dwarfStackVars
     ? { ...options, dwarfStackVars }
     : options;
   let wasmInputLines = lines;
-  if (!hasAllmanStateMachine && rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))) {
+  if (!hasAllmanStateMachine && !hasNestedBodyDecl && rawLinesArr.some((l) => lineText(l).includes('__hex_stack_frame')) && rawLinesArr.some((l) => /\blocal_sp_[0-9A-Fa-f]+\b/.test(lineText(l)))) {
     const preObj = lines.some((x) => x !== null && typeof x === 'object'), preIndent = preObj ? 4 : detectIndentUnit(lines);
     const preRecs = lines.map((l) => recFromLine(l, preIndent));
     const pSig = findSignature(preRecs);
@@ -3954,7 +4056,7 @@ function idaStyleCore(lines, options) {
       if (demoted !== preBody) wasmInputLines = [...preRecs.slice(0, pOpen + 1), ...demoted, ...preRecs.slice(pClose)].map((r) => recToLine(r, preObj));
     }
   }
-  const wasmRes = hasAllmanStateMachine ? undefined : idaStyleCoreWasm(wasmInputLines, wasmOpts, {
+  const wasmRes = (hasAllmanStateMachine || hasNestedBodyDecl) ? undefined : idaStyleCoreWasm(wasmInputLines, wasmOpts, {
     applyStringAt: (body, opts) => {
       applyStringAtToBody(body, opts);
       return body;
@@ -4039,7 +4141,10 @@ function idaStyleCore(lines, options) {
     if (prelude.length) prelude.push({ ...prelude[prelude.length - 1], src: null, blank: true, code: '', cmt: '', kind: 'blank' });
   }
   const sigRec = recs[sigIdx];
-  const tail = recs.slice(close + 1);
+  let tail = recs.slice(close + 1);
+  if (!reexecutable && options.hideCompilePrelude !== false) {
+    tail = tail.filter((r) => !isGlobalWindowAliasCompileLine(r.src ?? unmask(r.code, r.lits)));
+  }
   let body = recs.slice(open + 1, close);
   for (const [pname, ptype] of sig.params) {
     if (/^(?:uint64|uint64_t|unsigned __int64)$/.test(ptype)) {
@@ -4219,17 +4324,41 @@ function idaStyleCore(lines, options) {
     const d = parseDecl(r.code);
     if (d && !decls.has(d.name)) decls.set(d.name, { ...d, rec: r, removed: false });
   }
+  // REG-IDA-NESTED-DECL-KIND / A-R2-6: collect identifiers redeclared inside
+  // nested blocks (including `int *x`, `int x[4]`, `void (*x)(void)`) so
+  // `ctx.isIntegerAtom` / `postCtx.isIntegerAtom` never treat a shadowed
+  // pointer as the outer `uint64_t` param and strip `(uintptr_t)x >> 1`.
+  const shadowedDeclNames = new Set();
+  for (const r of body) {
+    if (r.removed || r.blank || r.indent <= bodyIndent) continue;
+    if (r.kind !== 'decl' && !looksLikeBodyDeclLine(r.code)) continue;
+    const rc = r.code.trim();
+    if (!rc.endsWith(';')) continue;
+    for (const rawPart of splitTop(rc.slice(0, -1).trim(), ',')) {
+      const part = rawPart.trim();
+      let eqp = -1;
+      for (let k = 0, dp = 0; k < part.length; k++) {
+        if (part[k] === '(' || part[k] === '[') dp++;
+        else if (part[k] === ')' || part[k] === ']') dp--;
+        else if (dp === 0 && part[k] === '=') { eqp = k; break; }
+      }
+      const declLhs = (eqp >= 0 ? part.slice(0, eqp) : part).trim();
+      const fpp = /\(\s*\*+\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*\)/.exec(declLhs);
+      const vm = fpp ?? /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$/.exec(declLhs);
+      if (vm?.[1]) shadowedDeclNames.add(vm[1]);
+    }
+  }
   const types = new Map([...sig.params]);
   for (const [n, d] of decls) types.set(n, d.type);
-  const isFloatName = (n) => FLOAT_TYPES.has(types.get(n) ?? '');
+  const isFloatName = (n) => !shadowedDeclNames.has(n) && FLOAT_TYPES.has(types.get(n) ?? '');
   const isLocal = (n) => decls.has(n) && !decls.get(n).removed;
   const ctx = {
     types,
     ret: sig.ret,
     reexecutable,
     isFloatName,
-    isIntegerAtom: (a) => LITERAL_RE.test(a) || intInfo(types.get(a)) != null,
-    widthOf: (a) => intInfo(types.get(a))?.w ?? null,
+    isIntegerAtom: (a) => LITERAL_RE.test(a) || (!shadowedDeclNames.has(a) && intInfo(types.get(a)) != null),
+    widthOf: (a) => (shadowedDeclNames.has(a) ? null : (intInfo(types.get(a))?.w ?? null)),
   };
   const live = () => body.filter((r) => !r.removed && !r.blank);
   const declRecs = new Set([...decls.values()].map((d) => d.rec));
@@ -5495,11 +5624,14 @@ function idaStyleCore(lines, options) {
   if (options.tidyExpressions !== false && !overBudget()) {
     const now = parseSignature(sigRec.code);
     if (now) {
+      const unshadowedParams = shadowedDeclNames.size
+        ? new Map([...now.params].filter(([k]) => !shadowedDeclNames.has(k)))
+        : now.params;
       tidyExpressions({
         globalTypes: options.globalTypes ?? null,
         recs: live(),
         declRecs: [...decls.values()].filter((d) => !d.removed).map((d) => d.rec),
-        params: now.params,
+        params: unshadowedParams,
         ret: now.ret,
         sigRec,
         reexecutable,
@@ -5784,9 +5916,9 @@ function idaStyleCore(lines, options) {
     const postCtx = {
       types: postTypes,
       ret: postSig?.ret ?? sig.ret,
-      isFloatName: (n) => FLOAT_TYPES.has(postTypes.get(n) ?? ''),
-      isIntegerAtom: (a) => LITERAL_RE.test(a) || intInfo(postTypes.get(a)) != null,
-      widthOf: (a) => intInfo(postTypes.get(a))?.w ?? null,
+      isFloatName: (n) => !shadowedDeclNames.has(n) && FLOAT_TYPES.has(postTypes.get(n) ?? ''),
+      isIntegerAtom: (a) => LITERAL_RE.test(a) || (!shadowedDeclNames.has(a) && intInfo(postTypes.get(a)) != null),
+      widthOf: (a) => (shadowedDeclNames.has(a) ? null : (intInfo(postTypes.get(a))?.w ?? null)),
     };
     const postAddrTakenSet = new Set();
     for (const r of live()) {
@@ -7046,7 +7178,7 @@ function idaStyleCore(lines, options) {
 
     for (let bi = 0; bi < body.length; bi++) {
       const r = body[bi];
-      if (r.removed || r.blank || r.kind !== 'decl') continue;
+      if (r.removed || r.blank || (r.kind !== 'decl' && (r.kind !== 'stmt' || r.indent === bodyIndent))) continue;
       const rc = r.code.trim();
       if (!rc.endsWith(';')) continue;
       const hasSv = /\b(?:static|volatile)\b/.test(rc);
@@ -7062,7 +7194,7 @@ function idaStyleCore(lines, options) {
       }
       const lhs0 = (eq0 >= 0 ? p0.slice(0, eq0) : p0).trim();
       if (lhs0.includes('[') || lhs0.includes('*')) continue;
-      const lm0 = /^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(lhs0);
+      const lm0 = /^(.+?[\s*]+)([A-Za-z_][A-Za-z0-9_]*)$/.exec(lhs0);
       if (!lm0) continue;
       const declTy = lm0[1].trim();
       const isU32Ty = isU32LocalType(declTy);
@@ -7429,7 +7561,7 @@ function idaStyleCore(lines, options) {
 
     for (let bi = 0; bi < body.length; bi++) {
       const r = body[bi];
-      if (r.removed || r.blank || r.kind !== 'decl') continue;
+      if (r.removed || r.blank || (r.kind !== 'decl' && (r.kind !== 'stmt' || r.indent === bodyIndent))) continue;
       const rc = r.code.trim();
       if (!rc.endsWith(';')) continue;
       const hasSvc = /\b(?:static|volatile|const)\b/.test(rc);
@@ -7444,7 +7576,7 @@ function idaStyleCore(lines, options) {
         else if (dp === 0 && p0[k] === '=') { eq0 = k; break; }
       }
       const lhs0 = (eq0 >= 0 ? p0.slice(0, eq0) : p0).trim();
-      const lm0 = /^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(lhs0);
+      const lm0 = /^(.+?[\s*]+)([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])*$/.exec(lhs0);
       if (!lm0) continue;
       const baseTy = lm0[1].trim();
 
@@ -7725,7 +7857,7 @@ function idaStyleCore(lines, options) {
     for (const [pk, pv] of curSigU64.params) uptrVarTypes.set(pk, pv);
     for (let bi = 0; bi < body.length; bi++) {
       const r = body[bi];
-      if (r.removed || r.blank || r.kind !== 'decl') continue;
+      if (r.removed || r.blank || (r.kind !== 'decl' && !looksLikeBodyDeclLine(r.code))) continue;
       const rc = r.code.trim();
       if (!rc.endsWith(';')) continue;
       const parts = splitTop(rc.slice(0, -1).trim(), ',');
@@ -7738,9 +7870,14 @@ function idaStyleCore(lines, options) {
         else if (dp === 0 && p0[k] === '=') { eq0 = k; break; }
       }
       const lhs0 = (eq0 >= 0 ? p0.slice(0, eq0) : p0).trim();
-      const lm0 = /^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(lhs0);
-      if (!lm0) continue;
-      const baseTy = lm0[1].trim();
+      // REG-IDA-NESTED-DECL-KIND / U17 / A-NEW-6 / A-R2-6: match pointer shadows
+      // without whitespace (`int *x = ...`), array shadows (`int x[4];`), AND
+      // function/array-pointer declarators (`void (*x)(void) = 0;`, `int (*x)[4];`)
+      // so `(uintptr_t)x >> 1` is never stripped on a shadowed var.
+      const fp0 = /^.+?\(\s*\*+\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*\)/.exec(lhs0);
+      const lm0 = fp0 ? null : /^(.+?[\s*]+)([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]*\])*$/.exec(lhs0);
+      if (!fp0 && !lm0) continue;
+      const baseTy = lm0 ? lm0[1].trim() : '__ptr_or_arr__';
       for (const rawPart of parts) {
         const part = rawPart.trim();
         let eqp = -1;
@@ -7750,8 +7887,9 @@ function idaStyleCore(lines, options) {
           else if (dp === 0 && part[k] === '=') { eqp = k; break; }
         }
         const declLhs = (eqp >= 0 ? part.slice(0, eqp) : part).trim();
-        const isPtrOrArr = declLhs.includes('[') || declLhs.includes('*') || baseTy.includes('*');
-        const vm = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(declLhs);
+        const fpp = /\(\s*\*+\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])*\s*\)/.exec(declLhs);
+        const isPtrOrArr = Boolean(fpp) || declLhs.includes('[') || declLhs.includes('*') || baseTy.includes('*') || baseTy === '__ptr_or_arr__';
+        const vm = fpp ? fpp : /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$/.exec(declLhs);
         if (!vm) continue;
         const vname = vm[1];
         const recTy = isPtrOrArr ? '__ptr_or_arr__' : baseTy;
@@ -9876,7 +10014,7 @@ function idaStyleCore(lines, options) {
       const hasInnerShadowDeclPost = (nm) => {
         for (let k = 0; k < body.length; k++) {
           const bk = body[k];
-          if (bk.removed || bk.blank || bk.indent === bodyIndent || bk.kind !== 'decl') continue;
+          if (bk.removed || bk.blank || bk.indent === bodyIndent || (bk.kind !== 'decl' && bk.kind !== 'stmt')) continue;
           const dk = parseDecl(bk.code);
           if (dk && dk.name === nm) return true;
         }
@@ -9972,7 +10110,7 @@ function idaStyleCore(lines, options) {
       const paramVars26 = new Set(activeSig ? activeSig.params.keys() : []);
       const staticVolatile26 = new Set();
       for (const r of body) {
-        if (r.removed || r.blank || r.kind !== 'decl') continue;
+        if (r.removed || r.blank || (r.kind !== 'decl' && !looksLikeBodyDeclLine(r.code))) continue;
         if (/\b(?:static|volatile)\b/.test(r.code)) {
           const d = parseDecl(r.code);
           if (d?.name) staticVolatile26.add(d.name);
@@ -16220,7 +16358,7 @@ function idaStyleCore(lines, options) {
       const c = out[i + 2];
       if (!/^(?:\}\s*)?(?:(?:else\s+)?if\s*\(.*\)|else|while\s*\(.*\))\s*\{$/.test(h.code)) continue;
       if (s.indent !== h.indent + 1 || c.indent !== h.indent) continue;
-      if (/[{}]/.test(s.code) || LABEL_RE.test(s.code) || BRACELESS_HEAD_RE.test(s.code) || !/;$/.test(s.code) || s.kind === 'decl') continue;
+      if (/[{}]/.test(s.code) || LABEL_RE.test(s.code) || BRACELESS_HEAD_RE.test(s.code) || !/;$/.test(s.code) || s.kind === 'decl' || looksLikeBodyDeclLine(s.code)) continue;
       if (!/^\}(?:\s*else\b.*\{)?$/.test(c.code)) continue;
       if (h.cmt && c.code === '}' && c.cmt) continue;
       h.code = h.code.replace(/\s*\{$/, '');
@@ -16553,6 +16691,155 @@ function finishTranslationUnit(lines, options) {
 }
 
 /** Splits a translation unit into one chunk per function definition. */
+/*
+ * REG-IDA-NESTED-DECL-KIND (found by using the app on a clang -O2 ARM64
+ * `fact` whose IR-v2 output carries the `__hex_neon_tail_binop` helper).
+ * A line kind of `decl` means a function-scope local declaration, and the
+ * rewrite passes trust it without checking the indent.  The WASM line
+ * classifier also tags block-scoped declarations (`uint64_t ua = ...;` inside an
+ * `if`/`for`) and every helper line before the function as `decl`, so two
+ * block-local `ua` in one helper were folded into one: the `op == 105u` branch
+ * got the loop's `ua = (a >> i * esize) & mask` and lost `ub` (`i`/`ub`
+ * undeclared, the helper no longer compiled).  Inside a function only the body
+ * level can hold function-scope declarations; deeper `decl` lines are plain
+ * statements of their block, exactly as untyped text lines are treated.
+ * Regression: tests/reg-ida-nested-decl-kind.test.mjs.
+ */
+function countCodeBraces(text, state) {
+  let open = 0;
+  let close = 0;
+  let leadingCloses = 0;
+  let sawNonClose = false;
+  const s = String(text ?? '');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = i + 1 < s.length ? s[i + 1] : '';
+    if (state.inBlockComment) {
+      if (ch === '*' && next === '/') { state.inBlockComment = false; i++; }
+      continue;
+    }
+    if (state.inString) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === state.inString) state.inString = '';
+      continue;
+    }
+    if (ch === '/' && next === '/') break;
+    if (ch === '/' && next === '*') { state.inBlockComment = true; i++; continue; }
+    if (ch === '"' || ch === "'") { state.inString = ch; sawNonClose = true; continue; }
+    if (ch === '}') {
+      close++;
+      if (!sawNonClose) leadingCloses++;
+    } else if (ch === '{') {
+      open++;
+      sawNonClose = true;
+    } else if (ch !== ' ' && ch !== '\t') {
+      sawNonClose = true;
+    }
+  }
+  return { open, close, leadingCloses };
+}
+
+function stripLineCommentsForDeclCheck(text) {
+  let out = '';
+  let inQuote = '';
+  let inBlock = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = i + 1 < text.length ? text[i + 1] : '';
+    if (inBlock) {
+      if (ch === '*' && next === '/') { inBlock = false; i++; }
+      continue;
+    }
+    if (inQuote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) { out += text[++i]; continue; }
+      if (ch === inQuote) inQuote = '';
+      continue;
+    }
+    if (ch === '/' && next === '/') break;
+    if (ch === '/' && next === '*') { inBlock = true; i++; continue; }
+    if (ch === '"' || ch === "'") inQuote = ch;
+    out += ch;
+  }
+  return out.trim();
+}
+
+function looksLikeBodyDeclLine(trimmed) {
+  if (looksLikeDeclarationStmt(trimmed)) return true;
+  const code = stripLineCommentsForDeclCheck(trimmed);
+  if (!code || !code.endsWith(';')) return false;
+  if (/^(?:return|if|else|for|while|do|switch|case|default|break|continue|goto)\b/.test(code)) return false;
+  const lhs = code.split('=')[0];
+  if (/^(?:__|memset|memcpy|memmove)\b/.test(code) && /\(/.test(lhs)) return false;
+  if (parseDecl(code) != null) return true;
+  if (lhs.includes(',')) {
+    const first = `${lhs.split(',')[0].trim()};`;
+    if (parseDecl(first) != null) return true;
+  }
+  return false;
+}
+
+function demoteNestedDeclKinds(part, sigIndent) {
+  if (!Array.isArray(part) || !part.length) return part;
+  let out = null;
+  const lexState = { inBlockComment: false, inString: '' };
+  let depth = 0;
+  let inFuncBody = false;
+  let seenFuncSig = false;
+  let inTypeDeclBlock = false;
+  let pendingTypeDecl = false;
+  for (let i = 0; i < part.length; i++) {
+    const item = part[i];
+    if (!item || typeof item !== 'object') continue;
+    const rawText = String(item.text ?? '');
+    const trimmed = rawText.trim();
+    if (!lexState.inBlockComment && !lexState.inString && trimmed.startsWith('#')) continue;
+    if (item.kind === 'sig') {
+      seenFuncSig = true;
+      inFuncBody = false;
+      inTypeDeclBlock = false;
+      pendingTypeDecl = false;
+      depth = 0;
+    }
+    const { open, close, leadingCloses } = countCodeBraces(rawText, lexState);
+    if (!seenFuncSig && depth === 0) {
+      const code = stripLineCommentsForDeclCheck(trimmed);
+      // REG-IDA-NESTED-DECL-KIND / A-NEW-7: also keep file-scope multi-line
+      // array/struct initializer blocks (`static const uint8_t buf[4] = {\n...};`)
+      // as `decl` rather than demoting their lines to `stmt`.
+      const isPreludeDeclBlockHead = /^(?:typedef\s+)?(?:struct|union|enum)\b/.test(code)
+        || (code.includes('=') && !/^\s*(?:if|for|while|switch)\b/.test(code));
+      if (open > 0 && (pendingTypeDecl || isPreludeDeclBlockHead)) {
+        inTypeDeclBlock = true;
+        pendingTypeDecl = false;
+      } else if (open === 0 && close === 0 && code && !code.endsWith(';') && isPreludeDeclBlockHead) {
+        pendingTypeDecl = true;
+      } else if (code && code.endsWith(';')) {
+        pendingTypeDecl = false;
+      }
+    }
+    const effectiveDepth = Math.max(0, depth - leadingCloses);
+    const inAnyFunc = !inTypeDeclBlock && (inFuncBody || (seenFuncSig && depth > 0) || (!seenFuncSig && depth > 0));
+    if (item.kind === 'decl' && inAnyFunc) {
+      const balancedInit = open === close && (open === 0 || (leadingCloses === 0 && rawText.includes('=')));
+      const isDirectDecl = effectiveDepth === 1 && balancedInit && looksLikeBodyDeclLine(trimmed);
+      if (!isDirectDecl) {
+        if (!out) out = part.slice();
+        const isCtrl = trimmed === '{' || trimmed === '}' || /^(?:if|else|for|while|do|switch|case|default|break|continue|goto)\b/.test(trimmed) || trimmed.startsWith('} else');
+        out[i] = { ...item, kind: isCtrl ? 'ctrl' : 'stmt' };
+      }
+    }
+    depth = Math.max(0, depth + open - close);
+    if (seenFuncSig && open > 0 && depth > 0) inFuncBody = true;
+    if (depth === 0) {
+      inFuncBody = false;
+      inTypeDeclBlock = false;
+      if (seenFuncSig && close > 0) seenFuncSig = false;
+    }
+  }
+  return out ?? part;
+}
+
 function functionChunks(recs) {
   const chunks = [];
   let start = 0;
@@ -16631,7 +16918,7 @@ export function idaStyleLines(lines, options = {}) {
     const segments = [];
     for (let c = 0; c < chunks.length; c++) {
       const [from, to] = chunks[c];
-      const part = lines.slice(from, to);
+      const part = demoteNestedDeclKinds(lines.slice(from, to), sigs[c]?.indent);
       const chunkOpts = reexecutable
         ? { ...options, reexecutable: true, hideCompilePrelude: false, hideHelpers: false }
         : (from === 0 ? options : { ...options, hideCompilePrelude: true });
@@ -16639,7 +16926,45 @@ export function idaStyleLines(lines, options = {}) {
       if (done) applied = true;
       segments.push({ lines: done ?? part, helper: foldHelpers && !!sigs[c] && c !== target, from });
     }
-    segments.push({ lines: lines.slice(tail), helper: false, from: tail });
+    let tailSlice = lines.slice(tail);
+    if (!reexecutable && options.hideCompilePrelude !== false) {
+      // REG-NAMED-GLOBAL-STORAGE / A-R2-7: when hideCompilePrelude strips the
+      // `typedef ... __hex_alias_u*` compile typedef, rewrite body occurrences
+      // of `__hex_alias_u(16|32|64)` to standard IDA/C types so the clean view
+      // never references an undefined alias typedef.
+      const rewriteHiddenAliasType = (item) => {
+        const t = lineText(item);
+        if (!t.includes('__hex_alias_u')) return item;
+        const nextText = t
+          .replace(/\*\(\s*__hex_alias_u16\s*\*\s*\)/g, '*(_WORD *)')
+          .replace(/\*\(\s*__hex_alias_u32\s*\*\s*\)/g, '*(_DWORD *)')
+          .replace(/\*\(\s*__hex_alias_u64\s*\*\s*\)/g, '*(_QWORD *)')
+          .replace(/\b__hex_alias_u16\b/g, 'uint16_t')
+          .replace(/\b__hex_alias_u32\b/g, 'uint32_t')
+          .replace(/\b__hex_alias_u64\b/g, 'uint64_t');
+        if (nextText === t) return item;
+        applied = true;
+        return typeof item === 'string' ? nextText : { ...item, text: nextText };
+      };
+      for (const seg of segments) {
+        const filtered = seg.lines
+          .filter((item) => !isGlobalWindowAliasCompileLine(item))
+          .map(rewriteHiddenAliasType);
+        if (filtered.length !== seg.lines.length) {
+          while (filtered.length && !lineText(filtered[0]).trim()) filtered.shift();
+          applied = true;
+        }
+        seg.lines = filtered;
+      }
+      const filteredTail = tailSlice
+        .filter((item) => !isGlobalWindowAliasCompileLine(item))
+        .map(rewriteHiddenAliasType);
+      if (filteredTail.length !== tailSlice.length) {
+        applied = true;
+      }
+      tailSlice = filteredTail;
+    }
+    segments.push({ lines: tailSlice, helper: false, from: tail });
     const rawEngine = options?._engine
       ?? (typeof globalThis !== 'undefined' ? (globalThis.HEX_ENGINE ?? globalThis.__HEX_ENGINE_MODE__) : undefined)
       ?? (typeof process !== 'undefined' && process && process.env ? process.env.HEX_ENGINE : undefined);
@@ -18110,6 +18435,149 @@ function pruneUnusedGlobalDefines(lines) {
   return lines.filter((_, idx) => !drop.has(idx));
 }
 
+/**
+ * REG-IDA-OWN-PROTOTYPE-VOID-PTR (PR #10074 corpus regression; codefuse-arm64
+ * 19099889d5a3... and 63fda1558250... `param_shmget_shmat`).
+ *
+ * The IR printer declares an unheadered callee by the width it observed
+ * (`extern uint64_t shmat();`), while the pointer passes (ida-pointers
+ * ALLOC_FUNCS / CHAR_PTR_RET_FUNCS, and their C++ twins in the WASM core) type
+ * the receiving local from libc knowledge (`void *sv_56;`). The lifted
+ * function then contained `sv_56 = shmat(sv_44, 0, 0);`, an int-to-pointer
+ * assignment that is a constraint violation (clang: -Wint-conversion error),
+ * so the whole function stopped compiling. Expected:
+ * `sv_56 = (void *)(uintptr_t)shmat(sv_44, 0, 0);`, the explicit conversion of
+ * the returned x0 bits that the integer prototype makes necessary.
+ *
+ * The pointer passes only see the function body, so the reconciliation runs
+ * here, where the output's own prototypes and the body are both visible. It
+ * only touches a full-statement `lhs = callee(...)` (or a pointer
+ * declarator's `= callee(...)` initializer) where every top-level declaration
+ * of `callee` in this output returns an integer type and every declaration of
+ * `lhs` in the enclosing function is an object pointer; anything ambiguous is
+ * left alone. Regression: tests/reg-ida-own-prototype-void-ptr.test.mjs.
+ */
+function castOwnIntegerCallsIntoPointerLocals(lines) {
+  if (!Array.isArray(lines) || lines.length === 0) return lines;
+  const textOf = (l) => (typeof l === 'string' ? l : String(l?.text ?? ''));
+  const isTopLevel = (l) => (typeof l === 'string' ? !/^\s/.test(l) : (l?.indent ?? 0) === 0);
+  const INT_RET_RE = /^(?:(?:unsigned|signed)\s+)?(?:long\s+long(?:\s+int)?|long(?:\s+int)?|short(?:\s+int)?|int|char|u?int(?:8|16|32|64|ptr|max)_t|u?int(?:8|16|32|64)|size_t|ssize_t|ptrdiff_t)$|^(?:unsigned|signed)$/;
+  const NOT_TYPE_START = new Set(['return', 'goto', 'case', 'default', 'else', 'do', 'if', 'while', 'for', 'switch', 'sizeof', 'break', 'continue', 'typedef']);
+  const intRetFns = new Set();
+  const otherRetFns = new Set();
+  for (const l of lines) {
+    if (!isTopLevel(l)) continue;
+    const t = textOf(l).trim();
+    if (!t || t[0] === '#' || /^typedef\b/.test(t) || t.includes('(*') || t.includes('( *')) continue;
+    const m = /^((?:[A-Za-z_][A-Za-z0-9_]*\s+|\*\s*)+?)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(t);
+    if (!m) continue;
+    const ret = m[1].replace(/\b(?:extern|static|inline|__inline__|__inline|const|volatile)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!ret.includes('*') && INT_RET_RE.test(ret)) intRetFns.add(m[2]);
+    else otherRetFns.add(m[2]);
+  }
+  for (const n of otherRetFns) intRetFns.delete(n);
+  if (intRetFns.size === 0) return lines;
+  const hasUintptr = lines.some((l) => /^\s*#\s*include\s*<stdint\.h>/.test(textOf(l)) || /\buintptr_t\b/.test(textOf(l)));
+  const castText = hasUintptr ? '(void *)(uintptr_t)' : '(void *)';
+  // Declarators of one declaration / parameter list: name -> 'ptr' | 'other'.
+  const declaratorsOf = (code) => {
+    const out = [];
+    const body = code.replace(/;\s*(?:\/\/.*|\/\*.*\*\/)?\s*$/, '');
+    if (body === code) return null;
+    const segs = splitTop(body, ',');
+    const first = segs[0];
+    const eq0 = first.indexOf('=');
+    const head = eq0 >= 0 ? first.slice(0, eq0) : first;
+    const nm = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$/.exec(head.trimEnd());
+    if (!nm) return null;
+    const prefix = head.slice(0, nm.index);
+    const typePart = prefix.replace(/\*/g, ' ').trim();
+    if (!typePart || /[^A-Za-z0-9_\s]/.test(typePart)) return null;
+    if (NOT_TYPE_START.has(typePart.split(/\s+/)[0])) return null;
+    const segInfo = (seg, isFirst) => {
+      const eq = seg.indexOf('=');
+      const d = (eq >= 0 ? seg.slice(0, eq) : seg).trim();
+      const init = eq >= 0 ? seg.slice(eq + 1).trim() : null;
+      if (/[(\[]/.test(d)) return { name: null, kind: 'other', init };
+      const dm = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(d);
+      if (!dm) return { name: null, kind: 'other', init };
+      const stars = isFirst ? /\*\s*(?:const\s*)?$/.test(prefix) : /^\s*\*/.test(d);
+      return { name: dm[1], kind: stars ? 'ptr' : 'other', init };
+    };
+    for (let i = 0; i < segs.length; i++) out.push(segInfo(segs[i], i === 0));
+    return out;
+  };
+  const wrapCall = (rhs) => {
+    const cm = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(rhs);
+    if (!cm || !intRetFns.has(cm[1])) return null;
+    const close = matchParen(rhs, cm[0].length - 1);
+    if (close !== rhs.length - 1) return null;
+    return `${castText}${rhs}`;
+  };
+  let out = null;
+  const n = lines.length;
+  for (let i = 0; i < n; i++) {
+    // A function body: a top-level `{` (Allman) or a top-level line ending in `{`.
+    const t0 = textOf(lines[i]).trim();
+    if (!isTopLevel(lines[i]) || !t0.endsWith('{') || t0.startsWith('#') || /^(?:typedef|struct|union|enum)\b/.test(t0)) continue;
+    const sigText = t0 === '{' ? (i > 0 ? textOf(lines[i - 1]).trim() : '') : t0.slice(0, -1).trim();
+    if (!/\)\s*$/.test(sigText)) continue;
+    let end = -1;
+    for (let j = i + 1; j < n; j++) {
+      if (isTopLevel(lines[j]) && /^\}/.test(textOf(lines[j]).trim())) { end = j; break; }
+    }
+    if (end < 0) break;
+    const kinds = new Map();
+    const note = (name, kind) => {
+      if (!name) return;
+      const prev = kinds.get(name);
+      kinds.set(name, prev && prev !== kind ? 'ambiguous' : kind);
+    };
+    const lp = sigText.indexOf('(');
+    if (lp >= 0) {
+      const params = sigText.slice(lp + 1, sigText.lastIndexOf(')'));
+      for (const p of splitTop(params, ',')) {
+        const d = declaratorsOf(`${p.trim()};`);
+        if (d && d.length === 1) note(d[0].name, d[0].kind);
+      }
+    }
+    const declsByLine = new Map();
+    for (let j = i + 1; j < end; j++) {
+      const d = declaratorsOf(textOf(lines[j]).trim());
+      if (!d) continue;
+      declsByLine.set(j, d);
+      for (const x of d) note(x.name, x.kind);
+    }
+    for (let j = i + 1; j < end; j++) {
+      const l = lines[j];
+      const text = textOf(l);
+      const lead = text.slice(0, text.length - text.trimStart().length);
+      const body = text.trim();
+      let next = null;
+      const am = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?!=)/.exec(body);
+      const semi = /;\s*(?:\/\/.*|\/\*.*\*\/)?\s*$/.exec(body);
+      if (am && semi && kinds.get(am[1]) === 'ptr' && !declsByLine.has(j)) {
+        const rhs = body.slice(am[0].length, semi.index).trim();
+        const wrapped = wrapCall(rhs);
+        if (wrapped) next = `${lead}${body.slice(0, am[0].length)}${wrapped}${body.slice(semi.index)}`;
+      } else if (declsByLine.has(j) && semi) {
+        const d = declsByLine.get(j);
+        if (d.length === 1 && d[0].kind === 'ptr' && kinds.get(d[0].name) === 'ptr' && d[0].init) {
+          const eq = body.indexOf('=');
+          const rhs = body.slice(eq + 1, semi.index).trim();
+          const wrapped = wrapCall(rhs);
+          if (wrapped) next = `${lead}${body.slice(0, eq + 1)} ${wrapped}${body.slice(semi.index)}`;
+        }
+      }
+      if (next === null || next === text) continue;
+      if (!out) out = lines.slice();
+      out[j] = typeof l === 'string' ? next : { ...l, text: typeof l?.text === 'string' && !/^\s/.test(l.text) ? next.trimStart() : next };
+    }
+    i = end;
+  }
+  return out ?? lines;
+}
+
 function ensureStringHeaderForMemset(lines) {
   if (!Array.isArray(lines) || lines.length === 0) return lines;
   const usesObj = lines.some((x) => x !== null && typeof x === 'object');
@@ -18152,7 +18620,7 @@ export function liftReexecutableLines(lines, options = {}) {
       cleanupReexecutableCasts(foldDwarfPtrParamShadows(foldDeadParamAliasDecls(inlineRoStringGlobalDefines(res.lines)))),
     ),
   );
-  const withStrHdr = ensureStringHeaderForMemset(finalLines);
+  const withStrHdr = ensureStringHeaderForMemset(castOwnIntegerCallsIntoPointerLocals(finalLines));
   const rawText = withStrHdr.map((l) => (typeof l === 'string' ? l : (l && typeof l.text === 'string' ? l.text : ''))).join('\n');
   const ugRes = rewriteUniformGlobalBuffers(rawText, { fileBytes: options.fileBytes ?? null, sections: options.sections ?? null });
   if (ugRes.changed) {

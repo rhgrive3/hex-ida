@@ -189,6 +189,8 @@ function closePublicCOutput(result, opts = {}, internal = {}) {
     ...(opts?.readByte !== undefined ? { readByte: opts.readByte } : {}),
     ...(opts?.byteAt !== undefined ? { byteAt: opts.byteAt } : {}),
     ...(opts?.stringFor !== undefined ? { stringFor: opts.stringFor } : {}),
+    ...(opts?.symbols !== undefined ? { symbols: opts.symbols } : {}),
+    ...(opts?.symbolSizeFor !== undefined ? { symbolSizeFor: opts.symbolSizeFor } : {}),
     ...(opts?.addressRefs !== undefined ? { addressRefs: opts.addressRefs } : {}),
     render: textOf,
     onLinesChanged: noteLinesChanged,

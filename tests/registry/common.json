@@ -42,6 +42,65 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/reg-named-global-storage.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/reg-function-address-name.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/reg-ida-nested-decl-kind.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-ida-own-prototype-void-ptr.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/reg-ir-v2-unk-symbol-name.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-elf-data-globals.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-arm64-adrp-mem-name.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-ui-unmapped-strings.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-ui-auto-hud-dismiss.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/reg-ui-addrbar-overflow.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/analysis-query-api.mjs",
       "runner": "node-script",
       "lane": "pr-fast"

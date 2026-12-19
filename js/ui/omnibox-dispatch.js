@@ -328,8 +328,25 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
         : { addr: null, ambiguous: false };
       const symAddr = exactAny?.addr ?? (!exactAny?.ambiguous && deps.symbolAddress ? deps.symbolAddress(app, raw) : null);
       if (symAddr != null) {
-        const title = deps.functionName ? deps.functionName(app, symAddr) : raw;
-        if (pushAddrItem({ kind: 'function', badge: 'ƒ', title, addr: symAddr, explicitSymbol: true })) {
+        let isFn = true;
+        if (exactAny?.isFunction === false || exactAny?.kind === 'data') {
+          isFn = false;
+        } else if (typeof deps.isExternalSymbolAddr === 'function' && deps.isExternalSymbolAddr(app, symAddr)) {
+          isFn = true;
+        } else if (typeof deps.isFunctionStart === 'function') {
+          isFn = Boolean(deps.isFunctionStart(app, symAddr));
+        } else if (typeof deps.resolveUniqueExactSymbol === 'function') {
+          const fnExact = deps.resolveUniqueExactSymbol(app, raw, { requireFunction: true, excludeExternal: false });
+          if (fnExact && fnExact.addr == null && !fnExact.ambiguous) {
+            isFn = Boolean(app?.symbols?.isFunction?.(symAddr) ?? app?.symbols?.functionAt?.(symAddr));
+          }
+        } else if (typeof app?.symbols?.isFunction === 'function') {
+          isFn = Boolean(app.symbols.isFunction(symAddr));
+        }
+        const item = isFn
+          ? { kind: 'function', badge: 'ƒ', title: deps.functionName ? deps.functionName(app, symAddr) : raw, addr: symAddr, explicitSymbol: true }
+          : { kind: 'data', badge: '◆', title: raw, subtitle: ja ? 'データ' : 'Data', addr: symAddr, explicitSymbol: true };
+        if (pushAddrItem(item)) {
           hasPrimaryAction = true;
         }
       }
@@ -441,6 +458,30 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     }
   }
 
+  // REG-ELF-DATA-GLOBALS: named global variables (e.g. `g_counter` in .bss)
+  // used to have no omnibox route at all: only functions, external symbols,
+  // strings and bookmarks were searched, so typing a variable name offered
+  // "Search all" into the Functions list, which cannot contain it.
+  const dataHits = [];
+  if (hasFile && typeof deps.dataItems === 'function' && raw) {
+    const items = deps.dataItems(app, raw) || [];
+    const rawData = [];
+    for (const item of items) {
+      if (item?.addr == null || !item.name || item.kind !== 'global' || item.named === false) continue;
+      rawData.push({ name: String(item.name), addr: item.addr, meta: item.meta || '' });
+    }
+    const rankedData = rankSearchResults(rawData, raw, (it) => it.name);
+    for (const item of rankedData.slice(0, 10)) {
+      dataHits.push({
+        kind: 'data',
+        badge: '◆',
+        title: item.name,
+        subtitle: ja ? 'データ' : 'Data',
+        addr: item.addr,
+      });
+    }
+  }
+
   const nonAscii = hasNonAsciiText(raw);
   let stringHits = [];
   if (hasFile && typeof deps.queryStrings === 'function' && (nonAscii || !hasPrimaryAction)) {
@@ -455,7 +496,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   }
 
   if (!hasPrimaryAction) {
-    const hasAnyHit = fnHits.length > 0 || extHits.length > 0 || stringHits.length > 0 || bookmarkHits.length > 0;
+    const hasAnyHit = fnHits.length > 0 || extHits.length > 0 || dataHits.length > 0 || stringHits.length > 0 || bookmarkHits.length > 0;
     if (nonAscii) {
       if (!hasAnyHit) {
         out.push({
@@ -465,7 +506,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
           subtitle: ja ? '次の行動' : 'Next',
           query: raw,
         });
-      } else if (stringHits.length > 0 && fnHits.length === 0 && extHits.length === 0) {
+      } else if (stringHits.length > 0 && fnHits.length === 0 && extHits.length === 0 && dataHits.length === 0) {
         out.push({
           kind: 'search-strings',
           badge: 'Aa',
@@ -480,13 +521,17 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
           title: ja ? `「${raw}」を全体検索` : `Search all for "${raw}"`,
           subtitle: ja ? '全体検索' : 'Search',
           query: raw,
-          preferScope: stringHits.length > 0 && fnHits.length === 0 ? 'strings' : 'functions',
+          preferScope: dataHits.length > 0 && fnHits.length === 0
+            ? 'data'
+            : (stringHits.length > 0 && fnHits.length === 0 ? 'strings' : 'functions'),
         });
       }
     } else {
-      const preferScope = (extHits.length > 0 && fnHits.length === 0)
-        ? 'external'
-        : (fnHits.length === 0 && stringHits.length > 0 ? 'strings' : 'functions');
+      const preferScope = (dataHits.length > 0 && fnHits.length === 0)
+        ? 'data'
+        : (extHits.length > 0 && fnHits.length === 0)
+          ? 'external'
+          : (fnHits.length === 0 && stringHits.length > 0 ? 'strings' : 'functions');
       out.push({
         kind: 'search-all',
         badge: '⌕',
@@ -505,6 +550,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   for (const fn of fnHits) {
     if (out.length >= 10) break;
     pushAddrItem(fn);
+  }
+  for (const d of dataHits) {
+    if (out.length >= 10) break;
+    pushAddrItem(d);
   }
   for (const ext of extHits) {
     if (out.length >= 10) break;
@@ -594,6 +643,16 @@ export function dispatchOmniboxItem(item, ctx) {
     case 'saved': {
       const addr = safeBigInt(item.addr);
       if (addr == null) return false;
+      ctx.openAddressTarget?.(app, router, addr);
+      return true;
+    }
+    case 'data': {
+      const addr = safeBigInt(item.addr);
+      if (addr == null) return false;
+      if (typeof ctx.openDataTarget === 'function') {
+        ctx.openDataTarget(app, router, addr, { label: item.title || '' });
+        return true;
+      }
       ctx.openAddressTarget?.(app, router, addr);
       return true;
     }

@@ -181,3 +181,221 @@ export const STANDARD_POSIX_LIBRARY_HEADERS = Object.freeze(new Map([
   // <stdio.h> POSIX additions
   ['getdelim', '<stdio.h>'],
 ]));
+
+/*
+ * Standard C / POSIX macro names that cannot safely be emitted as bare
+ * file-scope binary global symbols because host headers define them as
+ * object-like or function-like macros (REG-NAMED-GLOBAL-STORAGE / PR #10074
+ * U25, U29, U30, A-NEW-4, A-R2-3).
+ */
+export const C_STANDARD_MACRO_NAMES = Object.freeze(new Set([
+  'errno', 'EOF', 'stdin', 'stdout', 'stderr', 'NULL',
+  'NAN', 'INFINITY', 'HUGE_VAL', 'HUGE_VALF', 'HUGE_VALL', 'MATH_ERRNO', 'MATH_ERREXCEPT',
+  'FP_NAN', 'FP_INFINITE', 'FP_ZERO', 'FP_SUBNORMAL', 'FP_NORMAL',
+  'M_E', 'M_LOG2E', 'M_LOG10E', 'M_LN2', 'M_LN10', 'M_PI', 'M_PI_2', 'M_PI_4',
+  'M_1_PI', 'M_2_PI', 'M_2_SQRTPI', 'M_SQRT2', 'M_SQRT1_2',
+  'EXIT_SUCCESS', 'EXIT_FAILURE', 'RAND_MAX',
+  'CHAR_BIT', 'SCHAR_MIN', 'SCHAR_MAX', 'UCHAR_MAX', 'CHAR_MIN', 'CHAR_MAX',
+  'SHRT_MIN', 'SHRT_MAX', 'USHRT_MAX', 'INT_MIN', 'INT_MAX', 'UINT_MAX',
+  'LONG_MIN', 'LONG_MAX', 'ULONG_MAX', 'LLONG_MIN', 'LLONG_MAX', 'ULLONG_MAX',
+  'INT8_MIN', 'INT8_MAX', 'UINT8_MAX', 'INT16_MIN', 'INT16_MAX', 'UINT16_MAX',
+  'INT32_MIN', 'INT32_MAX', 'UINT32_MAX', 'INT64_MIN', 'INT64_MAX', 'UINT64_MAX',
+  'INTPTR_MIN', 'INTPTR_MAX', 'UINTPTR_MAX', 'INTMAX_MIN', 'INTMAX_MAX', 'UINTMAX_MAX',
+  'SIZE_MAX', 'PTRDIFF_MIN', 'PTRDIFF_MAX',
+  'INT8_C', 'UINT8_C', 'INT16_C', 'UINT16_C', 'INT32_C', 'UINT32_C', 'INT64_C', 'UINT64_C', 'INTMAX_C', 'UINTMAX_C',
+  'isnan', 'isinf', 'isfinite', 'isnormal', 'signbit', 'fpclassify',
+  'isgreater', 'isgreaterequal', 'isless', 'islessequal', 'islessgreater', 'isunordered',
+  'O_RDONLY', 'O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_APPEND', 'O_NONBLOCK', 'O_CLOEXEC',
+  'PROT_NONE', 'PROT_READ', 'PROT_WRITE', 'PROT_EXEC', 'MAP_SHARED', 'MAP_PRIVATE', 'MAP_ANONYMOUS', 'MAP_ANON', 'MAP_FIXED', 'MAP_FAILED',
+  'SEEK_SET', 'SEEK_CUR', 'SEEK_END', 'STDIN_FILENO', 'STDOUT_FILENO', 'STDERR_FILENO',
+  'SIGINT', 'SIGTERM', 'SIGKILL', 'SIGSEGV', 'SIGABRT',
+  'EACCES', 'EAGAIN', 'EBADF', 'EEXIST', 'EFAULT', 'EINTR', 'EINVAL', 'EIO', 'ENOENT', 'ENOMEM', 'EPERM', 'ERANGE',
+  'defined', 'linux', 'unix', 'main',
+]));
+
+const C_KEYWORDS_AND_SYNTHETIC_TYPES = [
+  // C89/C99/C11/C23/GNU keywords
+  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double',
+  'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline', 'int', 'long',
+  'register', 'restrict', 'return', 'short', 'signed', 'sizeof', 'static', 'struct',
+  'switch', 'typedef', 'union', 'unsigned', 'void', 'volatile', 'while',
+  '_Alignas', '_Alignof', '_Atomic', '_Bool', '_Complex', '_Generic', '_Imaginary',
+  '_Noreturn', '_Static_assert', '_Thread_local', 'alignas', 'alignof', 'bool',
+  'constexpr', 'false', 'nullptr', 'static_assert', 'thread_local', 'true',
+  'typeof', 'typeof_unqual', '__asm', '__asm__', 'asm', 'id',
+  // Decompiler synthetic placeholder & fixed-width types
+  'unknown', 'stack_chk_guard', '__stack_chk_guard', '__HEX_ANY_ARGS',
+  'uint8', 'int8', 'uint16', 'int16', 'uint32', 'int32', 'uint64', 'int64', 'uint128', 'int128', 'vector128',
+  'uint8_t', 'int8_t', 'uint16_t', 'int16_t', 'uint32_t', 'int32_t', 'uint64_t', 'int64_t',
+  'uintptr_t', 'intptr_t', 'size_t', 'ssize_t', 'ptrdiff_t', 'intmax_t', 'uintmax_t', 'wchar_t',
+  'FILE', 'va_list', 'jmp_buf', 'sigjmp_buf', 'time_t', 'pthread_t', 'pthread_mutex_t', 'pthread_cond_t',
+];
+
+/*
+ * Additional glibc / POSIX.1-2008 / XSI symbols declared in standard host
+ * headers (<math.h>, <unistd.h>, <strings.h>, <signal.h>, <time.h>, <stdlib.h>,
+ * <stdio.h>, <sys/stat.h>, <sys/wait.h>, <sys/select.h>, <poll.h>, <fcntl.h>)
+ * that collide with `extern <type> <name>;` when those headers are included
+ * (REG-NAMED-GLOBAL-STORAGE / A-R2-3).
+ */
+const POSIX_GLIBC_EXTRA_RESERVED_NAMES = [
+  // <math.h> Bessel / gamma / legacy XSI/BSD extensions
+  'j0', 'j1', 'jn', 'y0', 'y1', 'yn', 'gamma', 'gammaf', 'gammal', 'signgam',
+  'drem', 'dremf', 'dreml', 'scalb', 'scalbf', 'scalbl', 'finite', 'finitef', 'finitel',
+  'exp10', 'exp10f', 'exp10l', 'pow10', 'pow10f', 'pow10l',
+  'sincos', 'sincosf', 'sincosl', 'lgamma_r', 'lgammaf_r', 'lgammal_r',
+  // <unistd.h>
+  'link', 'linkat', 'symlink', 'symlinkat', 'readlink', 'readlinkat',
+  'chdir', 'fchdir', 'getcwd', 'getwd', 'chown', 'fchown', 'lchown',
+  'alarm', 'ualarm', 'pause', 'sync', 'fsync', 'fdatasync', 'truncate', 'ftruncate',
+  'brk', 'sbrk', 'optarg', 'optind', 'opterr', 'optopt', 'environ',
+  'rmdir', 'chroot', 'vfork', 'nice', 'crypt', 'swab', 'ttyname', 'ttyname_r',
+  'tcgetpgrp', 'tcsetpgrp', 'getpgrp', 'setpgid', 'setsid', 'getsid',
+  'setuid', 'setgid', 'seteuid', 'setegid', 'getgroups', 'getlogin',
+  'gethostname', 'sethostname', 'getpagesize', 'sysconf', 'pathconf', 'fpathconf',
+  'confstr', 'lockf', 'pread', 'pwrite', 'getdtablesize',
+  // <strings.h>
+  'index', 'rindex', 'ffsl', 'ffsll',
+  // <signal.h>
+  'kill', 'killpg', 'sigaction', 'sigprocmask', 'sigpending', 'sigsuspend', 'sigwait',
+  'sigemptyset', 'sigfillset', 'sigaddset', 'sigdelset', 'sigismember', 'sigaltstack',
+  'psignal', 'strsignal',
+  // <time.h>
+  'ctime', 'ctime_r', 'asctime', 'asctime_r', 'gmtime_r', 'localtime_r',
+  'tzset', 'tzname', 'timezone', 'daylight', 'nanosleep',
+  'clock_gettime', 'clock_settime', 'clock_getres', 'clock_nanosleep',
+  'timegm', 'timelocal', 'timespec_get', 'strptime',
+  // <stdlib.h>
+  'random', 'srandom', 'initstate', 'setstate',
+  'drand48', 'erand48', 'lrand48', 'nrand48', 'mrand48', 'jrand48', 'srand48', 'seed48', 'lcong48',
+  'setenv', 'unsetenv', 'putenv', 'clearenv',
+  'mktemp', 'mkstemp', 'mkdtemp', 'realpath', 'canonicalize_file_name',
+  'grantpt', 'unlockpt', 'ptsname', 'posix_memalign', 'valloc',
+  'a64l', 'l64a', 'ecvt', 'fcvt', 'gcvt', 'on_exit', 'getsubopt', 'getloadavg',
+  // <sys/stat.h>, <sys/wait.h>, <sys/select.h>, <poll.h>, <fcntl.h>
+  'chmod', 'fchmod', 'umask', 'mkdir', 'mkfifo', 'mknod', 'lstat',
+  'wait', 'wait3', 'wait4', 'waitid', 'select', 'pselect', 'poll', 'ppoll', 'fcntl', 'creat', 'flock',
+  // <stdio.h>
+  'tempnam', 'ctermid', 'cuserid', 'fmemopen', 'open_memstream',
+  'flockfile', 'ftrylockfile', 'funlockfile',
+  'getc_unlocked', 'getchar_unlocked', 'putc_unlocked', 'putchar_unlocked',
+  'getw', 'putw', 'sys_errlist', 'sys_nerr',
+];
+
+export const RESERVED_C_POSIX_GLOBAL_NAMES = Object.freeze(new Set([
+  ...C_STANDARD_MACRO_NAMES,
+  ...C_KEYWORDS_AND_SYNTHETIC_TYPES,
+  ...POSIX_GLIBC_EXTRA_RESERVED_NAMES,
+  ...STANDARD_C_LIBRARY_HEADERS.keys(),
+  ...STANDARD_POSIX_LIBRARY_HEADERS.keys(),
+]));
+
+/*
+ * REG-NAMED-GLOBAL-ADDRESS / PR #10074 review thread N5 (Devin, comment 4957545827):
+ * the header that declares a reserved glibc/POSIX *function* whose address the
+ * renderer spells by name (`signal(SIGALRM, alarm)`, `atexit(sync)`).
+ * Only names a host header declares in the compilers' default mode are listed;
+ * every entry was checked with gcc 13.3 and clang-18 (no -std, no _GNU_SOURCE):
+ *   #include <header>
+ *   __typeof__(name) *p = name;  // -Werror=implicit-function-declaration
+ *                                // -Werror=int-conversion -Werror=incompatible-pointer-types
+ * Variables (optind, environ, tzname, ...) and GNU-only functions (exp10,
+ * sincos, strptime, ptsname, ...) are deliberately absent: their address keeps
+ * the anonymous `&global_X` spelling. Regression: tests/reg-function-address-name.test.mjs.
+ */
+export const FUNCTION_ADDRESS_EXTRA_HEADERS = Object.freeze(new Map([
+  ['j0', '<math.h>'], ['j1', '<math.h>'], ['jn', '<math.h>'], ['y0', '<math.h>'], ['y1', '<math.h>'],
+  ['yn', '<math.h>'], ['gamma', '<math.h>'], ['gammaf', '<math.h>'], ['gammal', '<math.h>'],
+  ['drem', '<math.h>'], ['dremf', '<math.h>'], ['dreml', '<math.h>'], ['scalb', '<math.h>'],
+  ['scalbf', '<math.h>'], ['scalbl', '<math.h>'], ['finite', '<math.h>'], ['finitef', '<math.h>'],
+  ['finitel', '<math.h>'], ['lgamma_r', '<math.h>'], ['lgammaf_r', '<math.h>'], ['lgammal_r', '<math.h>'],
+  ['link', '<unistd.h>'], ['linkat', '<unistd.h>'], ['symlink', '<unistd.h>'], ['symlinkat', '<unistd.h>'],
+  ['readlink', '<unistd.h>'], ['readlinkat', '<unistd.h>'], ['chdir', '<unistd.h>'], ['fchdir', '<unistd.h>'],
+  ['getcwd', '<unistd.h>'], ['getwd', '<unistd.h>'], ['chown', '<unistd.h>'], ['fchown', '<unistd.h>'],
+  ['lchown', '<unistd.h>'], ['alarm', '<unistd.h>'], ['ualarm', '<unistd.h>'], ['pause', '<unistd.h>'],
+  ['sync', '<unistd.h>'], ['fsync', '<unistd.h>'], ['fdatasync', '<unistd.h>'], ['truncate', '<unistd.h>'],
+  ['ftruncate', '<unistd.h>'], ['brk', '<unistd.h>'], ['sbrk', '<unistd.h>'], ['rmdir', '<unistd.h>'],
+  ['chroot', '<unistd.h>'], ['vfork', '<unistd.h>'], ['nice', '<unistd.h>'], ['crypt', '<unistd.h>'],
+  ['ttyname', '<unistd.h>'], ['ttyname_r', '<unistd.h>'], ['tcgetpgrp', '<unistd.h>'],
+  ['tcsetpgrp', '<unistd.h>'], ['getpgrp', '<unistd.h>'], ['setpgid', '<unistd.h>'], ['setsid', '<unistd.h>'],
+  ['getsid', '<unistd.h>'], ['setuid', '<unistd.h>'], ['setgid', '<unistd.h>'], ['seteuid', '<unistd.h>'],
+  ['setegid', '<unistd.h>'], ['getgroups', '<unistd.h>'], ['getlogin', '<unistd.h>'],
+  ['gethostname', '<unistd.h>'], ['sethostname', '<unistd.h>'], ['getpagesize', '<unistd.h>'],
+  ['sysconf', '<unistd.h>'], ['pathconf', '<unistd.h>'], ['fpathconf', '<unistd.h>'],
+  ['confstr', '<unistd.h>'], ['lockf', '<unistd.h>'], ['pread', '<unistd.h>'], ['pwrite', '<unistd.h>'],
+  ['getdtablesize', '<unistd.h>'],
+  ['index', '<strings.h>'], ['rindex', '<strings.h>'], ['ffsl', '<strings.h>'], ['ffsll', '<strings.h>'],
+  ['kill', '<signal.h>'], ['killpg', '<signal.h>'], ['sigaction', '<signal.h>'], ['sigprocmask', '<signal.h>'],
+  ['sigpending', '<signal.h>'], ['sigsuspend', '<signal.h>'], ['sigwait', '<signal.h>'],
+  ['sigemptyset', '<signal.h>'], ['sigfillset', '<signal.h>'], ['sigaddset', '<signal.h>'],
+  ['sigdelset', '<signal.h>'], ['sigismember', '<signal.h>'], ['sigaltstack', '<signal.h>'],
+  ['psignal', '<signal.h>'],
+  ['strsignal', '<string.h>'],
+  ['ctime', '<time.h>'], ['ctime_r', '<time.h>'], ['asctime', '<time.h>'], ['asctime_r', '<time.h>'],
+  ['gmtime_r', '<time.h>'], ['localtime_r', '<time.h>'], ['tzset', '<time.h>'], ['nanosleep', '<time.h>'],
+  ['clock_gettime', '<time.h>'], ['clock_settime', '<time.h>'], ['clock_getres', '<time.h>'],
+  ['clock_nanosleep', '<time.h>'], ['timegm', '<time.h>'], ['timelocal', '<time.h>'],
+  ['timespec_get', '<time.h>'],
+  ['random', '<stdlib.h>'], ['srandom', '<stdlib.h>'], ['initstate', '<stdlib.h>'], ['setstate', '<stdlib.h>'],
+  ['drand48', '<stdlib.h>'], ['erand48', '<stdlib.h>'], ['lrand48', '<stdlib.h>'], ['nrand48', '<stdlib.h>'],
+  ['mrand48', '<stdlib.h>'], ['jrand48', '<stdlib.h>'], ['srand48', '<stdlib.h>'], ['seed48', '<stdlib.h>'],
+  ['lcong48', '<stdlib.h>'], ['setenv', '<stdlib.h>'], ['unsetenv', '<stdlib.h>'], ['putenv', '<stdlib.h>'],
+  ['clearenv', '<stdlib.h>'], ['mktemp', '<stdlib.h>'], ['mkstemp', '<stdlib.h>'], ['mkdtemp', '<stdlib.h>'],
+  ['realpath', '<stdlib.h>'], ['posix_memalign', '<stdlib.h>'], ['valloc', '<stdlib.h>'],
+  ['a64l', '<stdlib.h>'], ['l64a', '<stdlib.h>'], ['ecvt', '<stdlib.h>'], ['fcvt', '<stdlib.h>'],
+  ['gcvt', '<stdlib.h>'], ['on_exit', '<stdlib.h>'], ['getsubopt', '<stdlib.h>'], ['getloadavg', '<stdlib.h>'],
+  ['chmod', '<sys/stat.h>'], ['fchmod', '<sys/stat.h>'], ['umask', '<sys/stat.h>'], ['mkdir', '<sys/stat.h>'],
+  ['mkfifo', '<sys/stat.h>'], ['mknod', '<sys/stat.h>'], ['lstat', '<sys/stat.h>'],
+  ['wait', '<sys/wait.h>'], ['wait3', '<sys/wait.h>'], ['wait4', '<sys/wait.h>'], ['waitid', '<sys/wait.h>'],
+  ['select', '<sys/select.h>'], ['pselect', '<sys/select.h>'],
+  ['poll', '<poll.h>'],
+  ['fcntl', '<fcntl.h>'], ['creat', '<fcntl.h>'],
+  ['flock', '<sys/file.h>'],
+  ['tempnam', '<stdio.h>'], ['ctermid', '<stdio.h>'], ['fmemopen', '<stdio.h>'],
+  ['open_memstream', '<stdio.h>'], ['flockfile', '<stdio.h>'], ['ftrylockfile', '<stdio.h>'],
+  ['funlockfile', '<stdio.h>'], ['getc_unlocked', '<stdio.h>'], ['getchar_unlocked', '<stdio.h>'],
+  ['putc_unlocked', '<stdio.h>'], ['putchar_unlocked', '<stdio.h>'], ['getw', '<stdio.h>'],
+  ['putw', '<stdio.h>'],
+]));
+
+/*
+ * PR #10074 review (HeyDeer 4959261459, regression
+ * tests/reg-function-address-name.test.mjs "portable header functions only"):
+ * a header names a function for an ADDRESS use only when the declaration is
+ * portable. Whether `#include <stdio.h>` declares `asprintf` in the default
+ * GNU C mode depends on the glibc version (glibc < 2.38 declares it only under
+ * `_GNU_SOURCE`, so `(void *)asprintf` stops compiling there), and the same
+ * holds for every GNU/BSD extension and interface removed from POSIX.1-2008.
+ * These are exactly the names, among those the header maps above and
+ * FUNCTION_ADDRESS_EXTRA_HEADERS map, that gcc 13 and clang 18 do NOT declare
+ * under strict ISO C + POSIX.1-2008/XSI (`-std=c11 -D_XOPEN_SOURCE=700`,
+ * probe `__typeof__(f) *p = f;` with -Werror=implicit-function-declaration).
+ * Their addresses keep the anonymous `&global_X` spelling (no declaration is
+ * sound for every host); calls to them are unaffected. The test re-derives
+ * this set from the compilers and fails if it drifts.
+ */
+export const FUNCTION_ADDRESS_NONPORTABLE_NAMES = Object.freeze(new Set([
+  'arc4random', 'arc4random_buf', 'arc4random_uniform', 'asprintf', 'bcmp', 'bcopy', 'brk',
+  'bzero', 'chroot', 'clearenv', 'crypt', 'drem', 'dremf', 'dreml', 'ecvt', 'fcvt', 'ffsl',
+  'ffsll', 'finite', 'finitef', 'finitel', 'gamma', 'gammaf', 'gammal', 'gcvt', 'getdtablesize',
+  'getloadavg', 'getpagesize', 'getw', 'getwd', 'index', 'lgamma_r', 'lgammaf_r', 'lgammal_r',
+  'mktemp', 'on_exit', 'putw', 'rindex', 'sbrk', 'scalb', 'scalbf', 'scalbl', 'sethostname',
+  'timegm', 'timelocal', 'ualarm', 'usleep', 'valloc', 'vasprintf', 'vfork', 'wait3', 'wait4'
+]));
+
+/*
+ * PR #10074 review (Devin 4963686554, HeyDeer 4964401320): which feature-test
+ * macro a non-portable function address needs. `_DEFAULT_SOURCE` makes a strict
+ * ISO mode (-std=c11) declare exactly what the default GNU C mode already
+ * declares, so it can never expose a declaration that collides with an
+ * inferred `uint64 name (__HEX_ANY_ARGS);` prototype that the default mode does
+ * not already expose; `_GNU_SOURCE` exposes every GNU extension (`pid_t
+ * gettid(void)` collided with an inferred `gettid` prototype). Only the names
+ * below need `_GNU_SOURCE` on some supported glibc: asprintf / vasprintf are
+ * GNU-only before glibc 2.38, and ffsl / ffsll were GNU-only (<string.h>)
+ * before <strings.h> declared them under __USE_MISC. Every other name in
+ * FUNCTION_ADDRESS_NONPORTABLE_NAMES is declared under `_DEFAULT_SOURCE`
+ * (gcc 13 + clang 18, glibc 2.39, -std=c11/c17/gnu11/gnu2x; re-derived by
+ * tests/reg-function-address-name.test.mjs "feature macro per name").
+ */
+export const FUNCTION_ADDRESS_GNU_SOURCE_NAMES = Object.freeze(new Set(['asprintf', 'ffsl', 'ffsll', 'vasprintf']));

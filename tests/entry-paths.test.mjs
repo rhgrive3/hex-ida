@@ -43,7 +43,18 @@ test('shortest chains from entries are returned, entry first', () => {
 
 test('without entries, chains end at functions that have no direct caller', () => {
   const r = findEntryPaths(program([[0x300n, 0x400n], [0x500n, 0x300n]]), nameOf, 0x400n);
-  assert.deepEqual(r.paths, [{ kind: 'root', ja: '呼び出し元なし', en: 'No direct caller', nodes: [0x500n, 0x300n, 0x400n] }]);
+  assert.deepEqual(r.paths, [{ kind: 'root', ja: '呼び出し元のない関数から', en: 'From a function nothing calls', nodes: [0x500n, 0x300n, 0x400n] }]);
+});
+
+test('REG-UI-ENTRY-ROOT-LABEL: the root label describes the chain start, not the target', () => {
+  // div7 (0x400) is called by _start (0x500); the chain starts at _start,
+  // which has no caller. The label must not claim the target has none.
+  const r = findEntryPaths(program([[0x500n, 0x400n]]), nameOf, 0x400n);
+  assert.equal(r.paths.length, 1);
+  assert.deepEqual(r.paths[0].nodes, [0x500n, 0x400n]);
+  assert.doesNotMatch(r.paths[0].en, /^No direct caller$/);
+  assert.doesNotMatch(r.paths[0].ja, /^呼び出し元なし$/);
+  assert.match(r.paths[0].en, /^From a function/);
 });
 
 test('cycles terminate and budgets mark the search partial', () => {

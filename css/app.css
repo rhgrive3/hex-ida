@@ -258,6 +258,12 @@ button { font: inherit; color: inherit; }
   -webkit-overflow-scrolling: touch; scrollbar-width: none;
 }
 .addrbar::-webkit-scrollbar { display: none; }
+/* REG-UI-ADDRBAR-OVERFLOW: fade the right edge while controls are scrolled out
+   of view, so a cut-off pill reads as "scroll for more", not as a bug. */
+.addrbar[data-overflow-end="true"] {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+}
 .addr-cur { flex: 0 0 auto; font-weight: 600; font-size: 13px; }
 .addr-region { flex: 0 0 auto; max-width: 18ch; color: var(--label-2); overflow: hidden; text-overflow: ellipsis; }
 .addr-range { margin-left: auto; color: var(--label-3); font-size: 11px; }
@@ -2189,7 +2195,19 @@ body.is-file-loading #overlays {
   .auto-hud { --auto-hud-bottom: 76px; max-width: calc(100vw - 84px); gap: 10px; padding-right: 10px; }
   .auto-hud-steps { flex-wrap: nowrap; gap: 8px; font-size: 10.5px; }
   .auto-hud-step { white-space: nowrap; }
+  /* REG-UI-AUTO-HUD-DISMISS: a finished card is one line on phones so it
+     covers less of the code; the steps and bar only matter while running. */
+  .auto-hud[data-state="done"] .auto-hud-kicker,
+  .auto-hud[data-state="done"] .auto-hud-steps,
+  .auto-hud[data-state="done"] .auto-hud-bar,
+  .auto-hud[data-state="cancelled"] .auto-hud-kicker,
+  .auto-hud[data-state="cancelled"] .auto-hud-steps,
+  .auto-hud[data-state="cancelled"] .auto-hud-bar { display: none; }
+  .auto-hud[data-state="done"],
+  .auto-hud[data-state="cancelled"] { min-width: 0; padding-top: 8px; padding-bottom: 8px; }
 }
+.auto-hud[data-state="done"],
+.auto-hud[data-state="cancelled"] { cursor: pointer; }
 /* 横向きのスマホ：タブバーは右側に移るので、下は詰めてよい。 */
 @media (max-width: 899px) and (orientation: landscape) and (max-height: 480px) {
   .auto-hud { --auto-hud-bottom: 10px; max-width: min(340px, calc(100vw - 160px)); }

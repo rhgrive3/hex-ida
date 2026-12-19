@@ -653,4 +653,28 @@ try {
 } finally { setLang(fpCompareLang); }
 console.log('  ok floating compare flags and conditional NZCV fallback (#3668)');
 
+/* ── REG-MOV-ZERO-REGISTER-EXPLAIN: `mov x10, xzr` は「0 を入れる」 ──
+   実使用（clang -O2 の ARM64 ELF）で、Explain 表示が `mov x10, xzr` を
+   「Copy xzr into x10. xzr is unchanged.」と説明していた。xzr/wzr は常に 0 を
+   読むので、事実は「x10 = 0」。通常のレジスタ間コピーの説明は変えない。 */
+{
+  const zeroLang = lang;
+  try {
+    setLang('en');
+    for (const [ops, dest] of [['x10, xzr', 'x10'], ['w8, wzr', 'w8']]) {
+      const result = explain('mov', ops);
+      assert.equal(result.handlerError, undefined);
+      assert.equal(result.pseudo, `${dest} = 0`, `mov ${ops} sets ${dest} to 0`);
+      assert.match(result.summary, new RegExp(`^Set ${dest} to 0\\b`));
+      assert.doesNotMatch(result.summary, /Copy/);
+    }
+    const copy = explain('mov', 'x0, x1');
+    assert.equal(copy.pseudo, 'x0 = x1', 'negative control: ordinary register copy');
+    assert.match(copy.summary, /^Copy x1 into x0\./);
+    setLang('ja');
+    assert.match(explain('mov', 'x10, xzr').summary, /^x10 に 0 を入れる/);
+  } finally { setLang(zeroLang); }
+}
+console.log('  ok mov from the zero register is explained as setting 0 (REG-MOV-ZERO-REGISTER-EXPLAIN)');
+
 console.log('ARM64 explainer semantics: PASS');
