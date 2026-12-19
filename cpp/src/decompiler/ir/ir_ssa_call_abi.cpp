@@ -2476,6 +2476,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   out->resume_writes = nullptr;
   out->resume_bytes = 0u;
   out->resume_general = false;
+  out->resume_fp_depth = 0u;
   out->resume_saved_gp = 0u;
   out->error_carrier_slot = 0u;
   out->unverified_error_carrier = false;
@@ -4824,6 +4825,38 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     const int64_t F = -base;
     bool found_fp_lr = guarded_fcvt;
+    // #10016, test_resume_low_frame_record (1010). Clang may place
+    // X29/X30 first, followed by ascending GP pairs. Require a contiguous
+    // save area ending at the incoming SP, with a matching FP definition.
+    int64_t fp_depth = 16;
+    const auto& record = fn.dec[1];
+    if (!prol_start && !is_preindex && record.kind == DEC_STP && !record.flags &&
+        !record.subop && record.width == 64u && record.rn == 31u && record.rd == 29u &&
+        record.rm == 30u && record.imm_s >= 16 && record.imm_s <= F - 32 &&
+        record.imm_s % 16 == 0 && fn.dec[2].kind == DEC_FP_FROM_SP &&
+        fn.dec[2].imm_s == record.imm_s) {
+      fp_depth = F - record.imm_s;
+      if (k != 2u || joined || fp_depth > 96 || !fn.terms || !fn.phi_args ||
+          !fn.blk_end || !fn.num_blocks || fn.blk_end[0] < 2u + static_cast<uint32_t>(fp_depth / 16) ||
+          !fn.pred_off || !fn.pred_src || !fn.cfg.dom_tin || !fn.cfg.dom_tout)
+        return 0u;
+      found_fp_lr = true;
+      prol_store_count = 1u;
+      for (int64_t off = record.imm_s + 16; off < F; off += 16) {
+        if (2u + prol_store_count >= fn.word_count) return 0u;
+        const auto& gp = fn.dec[2u + prol_store_count];
+        if (gp.kind != DEC_STP || gp.flags || gp.subop || gp.rn != 31u || gp.width != 64u ||
+            gp.imm_s != off || gp.rd < 19u || gp.rd > 28u || gp.rm < 19u || gp.rm > 28u ||
+            gp.rd == gp.rm) return 0u;
+        const uint32_t bits = (1u << gp.rd) | (1u << gp.rm);
+        if (saved_mask & bits) return 0u;
+        saved_mask |= bits;
+        saved_off[gp.rd - 19u] = static_cast<uint16_t>(F - off);
+        saved_off[gp.rm - 19u] = static_cast<uint16_t>(F - off - 8);
+        ++prol_store_count;
+      }
+    }
+    const bool low_record = fp_depth != 16;
     for (uint32_t i = prol_start + 1u; !found_fp_lr && i < fn.word_count && i < prol_start + 12u; ++i) {
       const auto& d = fn.dec[i];
       if (d.kind == DEC_STP && !d.subop && d.width == 64u && d.rn == 31u) {
@@ -4869,7 +4902,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // populate resume_fp_pairs; route ret_abi_ambiguous functions with saved
     // FP callee-save pairs into resumable_frame_general(true).
     if (defer_fp_to_general && fn.ret_abi_ambiguous && saved_fp_mask != 0u) return 0u;
-    int64_t saved_top = -16;
+    int64_t saved_top = -fp_depth;
     uint16_t all_saved_offs[18] = {};
     uint32_t all_saved_cnt = 0u;
     for (uint32_t r = 0u; r < 10u; ++r) {
@@ -4888,7 +4921,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     if (saved_top < base) return 0u;
     auto verify_epilogue_before = [&](uint32_t end_idx) -> bool {
       const uint32_t epil_len = is_preindex ? prol_store_count : (prol_store_count + 1u);
-      if (end_idx < prol_store_start + prol_store_count + epil_len) return false;
+      if (end_idx < prol_store_start + prol_store_count + low_record + epil_len) return false;
       uint32_t restored_mask = 0u;
       uint32_t restored_fp_mask = 0u;
       bool restored_fp_lr = false;
@@ -4911,7 +4944,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       for (uint32_t j = 0u; j < non_wb_count; ++j) {
         const auto& d = fn.dec[end_idx - 2u - j];
         if (d.kind == DEC_LDP && !d.subop && d.width == 64u && d.rn == 31u) {
-          if (!d.flags && d.rd == 29u && d.rm == 30u && d.imm_s == F - 16) {
+          if (!d.flags && d.rd == 29u && d.rm == 30u && d.imm_s == F - fp_depth) {
             if (restored_fp_lr) return false;
             restored_fp_lr = true;
             continue;
@@ -4959,7 +4992,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // matching epilogue and Memory SSA could not tag IR_MEM_PROLOGUE_CALLEE_SAVE.
     const uint64_t pro_start_pc = fn.base_addr + static_cast<uint64_t>(prol_store_start) * 4ULL;
     const uint64_t pro_end_pc =
-        fn.base_addr + static_cast<uint64_t>(prol_store_start + prol_store_count) * 4ULL;
+        fn.base_addr + static_cast<uint64_t>(prol_store_start + prol_store_count + low_record) * 4ULL;
     // #10016 (R11 A/D2): Under AAPCS64, x19..x28 are callee-saved and never
     // incoming arguments. Reject any function whose live body reads an incoming
     // OP_CALLEE_SAVED(x19..x28) outside the verified prologue save stores (e.g.
@@ -4969,10 +5002,72 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
              !(stack_receiver && fn.insts[id].slot == kSlotX0 + 20u) &&
              fn.insts[id].slot >= kSlotX0 + 19u && fn.insts[id].slot <= kSlotX0 + 28u;
     };
+    // #10016, test_resume_low_frame_record. The two-block loop
+    // header/latch pair has an exact trip bound from a zero-based
+    // counter incremented before CMP and B.NE. Reject a non-dividing
+    // stride or any wrap, arbitrary offset, or access into GP/FP saves.
+    auto bounded_array = [&](uint32_t address, uint32_t bytes, uint32_t use_block) {
+      if (!low_record || !bytes || address >= fn.num_insts) return false;
+      const auto& addr = fn.insts[address];
+      const bool indexed = addr.op == OP_ADD && addr.width == 64u && sp.has_offset(addr.src0);
+      const uint32_t pid = indexed ? addr.src1 : address;
+      if (pid >= fn.num_insts) return false;
+      const auto& phi = fn.insts[pid];
+      const uint32_t head = phi.block;
+      if (phi.op != OP_PHI || phi.width != 64u || head >= fn.num_blocks ||
+          phi.phi_cnt != 2u || phi.phi_off > fn.num_phi_args ||
+          phi.phi_cnt > fn.num_phi_args - phi.phi_off) return false;
+      auto recurrence = [&](uint32_t id, uint32_t latch, uint32_t& seed,
+                            uint32_t& next, uint64_t& stride) {
+        if (id >= fn.num_insts) return false;
+        const auto& p = fn.insts[id];
+        if (p.op != OP_PHI || p.width != 64u || p.block != head || p.phi_cnt != 2u ||
+            p.phi_off > fn.num_phi_args || p.phi_cnt > fn.num_phi_args - p.phi_off)
+          return false;
+        const auto& a = fn.phi_args[p.phi_off];
+        const auto& b = fn.phi_args[p.phi_off + 1u];
+        if ((a.pred_blk == latch) == (b.pred_blk == latch)) return false;
+        const auto& in = a.pred_blk == latch ? b : a;
+        if (in.pred_blk >= fn.num_blocks || fn.dominates(head, in.pred_blk)) return false;
+        seed = in.val;
+        next = a.pred_blk == latch ? a.val : b.val;
+        if (seed >= fn.num_insts || next >= fn.num_insts) return false;
+        const auto& add = fn.insts[next];
+        if (add.op != OP_ADD || add.block != latch || add.width != 64u ||
+            add.src0 != id || add.src1 >= fn.num_insts || fn.insts[add.src1].op != OP_CONST)
+          return false;
+        stride = fn.insts[add.src1].imm;
+        return stride && stride <= 512u;
+      };
+      const uint32_t latch = fn.terms[head].succ_false;
+      if (use_block != head && use_block != latch) return false;
+      if (latch >= fn.num_blocks || latch == head || fn.pred_off[latch + 1u] != fn.pred_off[latch] + 1u ||
+          fn.pred_src[fn.pred_off[latch]] != head) return false;
+      const auto& t = fn.terms[latch];
+      if (t.op != TERM_COND_FLAG || t.cond != 1u || t.succ_true != head ||
+          t.succ_false == head || t.val >= fn.num_insts) return false;
+      const auto& cmp = fn.insts[t.val];
+      if (cmp.op != OP_FLAG_SUB || cmp.width != 64u || cmp.src0 >= fn.num_insts ||
+          cmp.src1 >= fn.num_insts || fn.insts[cmp.src1].op != OP_CONST) return false;
+      uint32_t seed, next;
+      uint64_t stride;
+      const uint64_t limit = fn.insts[cmp.src1].imm;
+      if (!limit || limit > 512u ||
+          !recurrence(fn.insts[cmp.src0].src0, latch, seed, next, stride) ||
+          next != cmp.src0 || fn.insts[seed].op != OP_CONST || fn.insts[seed].imm ||
+          limit % stride) return false;
+      const uint64_t trips = limit / stride;
+      if (!recurrence(pid, latch, seed, next, stride)) return false;
+      if (indexed && (fn.insts[seed].op != OP_CONST || fn.insts[seed].imm)) return false;
+      const uint32_t local = indexed ? addr.src0 : seed;
+      return sp.has_offset(local) && sp.offset_of(local) >= base &&
+             sp.offset_of(local) <= saved_top - static_cast<int64_t>((trips - 1u) * stride + bytes);
+    };
     // #10016 (R13 Agent C): Prove no live instruction accesses or leaks a
     // caller-stack address (sp_off >= 0) so plan_resumes_general may allocate
     // extra spill slots above [x29,x30] when resume_saved_gp == 0.
-    bool no_caller_stack = true;
+    // The low-record variant must always preserve the exact entry SP.
+    bool no_caller_stack = !low_record;
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {
       const auto& v = fn.insts[i];
       if (v.dead) continue;
@@ -5004,6 +5099,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (!sp.has_offset(v.src0) || !v.mem_bytes || sp.offset_of(v.src0) >= 0 ||
             sp.offset_of(v.src0) + static_cast<int64_t>(v.mem_bytes) > 0)
           no_caller_stack = false;
+        if (!sp.has_offset(v.src0) && bounded_array(v.src0, v.mem_bytes, v.block)) continue;
         if ((v.mem_flags & (IR_MEM_FRAME_RECORD | IR_MEM_CALLEE_SPILL)) ||
             (v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE)) continue;
         if (!sp.has_offset(v.src0) || !v.mem_bytes || sp.offset_of(v.src0) < base ||
@@ -5138,6 +5234,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
         }
       }
+      if (low_record && (v.op != OP_CALL || v.block >= fn.num_blocks ||
+          fn.terms[v.block].op != TERM_COND_ZERO || fn.terms[v.block].val != id))
+        return 0u;
       if (v.op == OP_CALL) {
         // #10016 (R11 B2): Allow a final-word OP_CALL only when it is in a verified
         // guard_failure_block or TERM_TRAP block (e.g. __stack_chk_fail) with exact
@@ -5152,7 +5251,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             (cpc / 4u + 1u >= fn.word_count && !is_trap_call) ||
             !sp.has_offset(snap->sp) ||
             sp.offset_of(snap->sp) != base || !sp.has_offset(snap->gp[29]) ||
-            sp.offset_of(snap->gp[29]) != -16) return 0u;
+            sp.offset_of(snap->gp[29]) != -fp_depth) return 0u;
       } else if (v.op == OP_TAILCALL) {
         const auto pc = v.pc - fn.base_addr;
         const bool in_func = v.imm >= fn.base_addr &&
@@ -5222,8 +5321,22 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (off < base || off >= saved_top || v.op == OP_TAILCALL ||
             (site.indirect_result_unknown && site.indirect_result_offset != off)) return 0u;
         saved_x8_offsets[c] = off;
-      } else if (sp.is_derived(snap->gp[8]) || site.indirect_result_unknown) return 0u;
-      else if (!unchanged(snap->gp[8], REG_CLASS_GP, 8u)) {
+      } else if (site.indirect_result_unknown) return 0u;
+      else if (sp.is_derived(snap->gp[8])) {
+        // #10016, test_resume_low_frame_record. X8 starts at local SP
+        // and the loop then replaces it with a zero-extended W8 load.
+        const uint32_t x8 = snap->gp[8];
+        if (!low_record || x8 >= fn.num_insts || fn.insts[x8].op != OP_PHI ||
+            fn.insts[x8].block != v.block || fn.insts[x8].width != 64u ||
+            !all_reaching_leaves(fn, x8, scratch.ms, [&](const IrInst& leaf) {
+              const uint32_t a = static_cast<uint32_t>(&leaf - fn.insts);
+              return !leaf.dead && ((sp.has_offset(a) && sp.offset_of(a) == base) ||
+                  (leaf.op == OP_MEM_LOAD && leaf.width == 32u &&
+                   leaf.mem_bytes == 4u && bounded_array(leaf.src0, 4u, leaf.block)));
+            })) return 0u;
+        saved_has_x8[c] = true;
+        saved_x8_vals[c] = x8;
+      } else if (!unchanged(snap->gp[8], REG_CLASS_GP, 8u)) {
         // #10016 (R11 B1): Prefer direct live GP/SP or pure OP_CONST mirroring at the call site;
         // fall back to track_x8 for dead PHIs joining live x8 writes with OP_CALL_CLOBBER(8).
         const uint32_t x8v = snap->gp[8];
@@ -5264,6 +5377,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           if (seen_fp || gp_cnt >= 8u || fn.insts[arg].width > 64u || snap->gp[gp_cnt] != arg)
             return 0u;
           if (sp.is_derived(arg)) {
+            if (low_record && !sp.has_offset(arg) && !bounded_array(arg, 1u, v.block)) return 0u;
+            if (low_record && sp.has_offset(arg) && sp.offset_of(arg) >= 0) return 0u;
             if (!sp.has_offset(arg) || sp.offset_of(arg) >= 0)
               no_caller_stack = false;
             else if (sp.offset_of(arg) < base || sp.offset_of(arg) >= saved_top)
@@ -5306,6 +5421,31 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       for (uint32_t r = fp_cnt; r < 8u; ++r) {
         if (unchanged(snap->vec[r], REG_CLASS_VEC, r)) continue;
+        // #10016, test_resume_low_frame_record. A pre-loop LDR Dn
+        // must reach the first BL. Later iterations see its clobbered
+        // value from the bank. Mirror the load once, never replay it.
+        if (low_record) {
+          if (!all_reaching_leaves(fn, snap->vec[r], scratch.ms, [&](const IrInst& leaf) {
+                if (leaf.reg_class != REG_CLASS_VEC) return false;
+                if (leaf.op == OP_CALL_CLOBBER && leaf.subop == CLOBBER_FULL && leaf.imm == r)
+                  return true;
+                const uint64_t pc = leaf.pc - fn.base_addr;
+                if (leaf.dead || leaf.op != OP_MEM_LOAD || leaf.width != 64u ||
+                    leaf.mem_bytes != 8u || leaf.block != 0u || pc % 4u ||
+                    pc / 4u >= fn.word_count) return false;
+                const auto& ld = fn.dec[pc / 4u];
+                if (ld.kind != DEC_MEM_LOAD || ld.flags != DEC_FLAG_FP_SIMD || ld.rd != r ||
+                    ld.width != 64u) return false;
+                const uint32_t a = static_cast<uint32_t>(&leaf - fn.insts);
+                for (uint32_t j = 0; j < write_count; ++j)
+                  if (saved_write_ids[j] == a) return saved_write_regs[j] == 0x50u + r;
+                if (write_count == kMaxResumeWrites) return false;
+                saved_write_ids[write_count] = a;
+                saved_write_regs[write_count++] = static_cast<uint8_t>(0x50u + r);
+                return true;
+              })) return 0u;
+          continue;
+        }
         if (!joined) return 0u;
         const uint32_t vv = snap->vec[r];
         if (vv >= fn.num_insts) return 0u;
@@ -5340,6 +5480,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       sites[c].has_resume_x8 = saved_has_x8[c];
       sites[c].resume_x8_val = saved_x8_vals[c];
     }
+    out->resume_fp_depth = low_record ? static_cast<uint16_t>(fp_depth) : 0u;
     out->resume_general = true;
     out->resume_stack_receiver = stack_receiver;
     out->resume_saved_gp = saved_mask;

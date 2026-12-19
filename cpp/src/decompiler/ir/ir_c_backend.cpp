@@ -12364,6 +12364,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       if (input.call_abi->resume_writes[i]) ++func_ast.resume_write_count;
     func_ast.resume_bytes = input.call_abi->resume_bytes;
     func_ast.resume_general = input.call_abi->resume_general;
+    func_ast.resume_fp_depth = input.call_abi->resume_fp_depth;
     func_ast.resume_saved_gp = input.call_abi->resume_saved_gp;
     for (uint32_t ri = 0u; ri < 10u; ++ri)
       func_ast.resume_saved_off[ri] = input.call_abi->resume_saved_off[ri];

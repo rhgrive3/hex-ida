@@ -18141,6 +18141,63 @@ static void test_r17_role_d_two_call_icall_rfg() {
   }
 }
 
+// #10016, corpus 1010. FP/LR lie below two saved pairs. Both direct
+// calls repeat over local arrays and expose pointers to the live frame.
+static void test_resume_low_frame_record() {
+  uint32_t words[] = {
+      0xd101c3ffu, 0xa9047bfdu, 0x910103fdu, 0xa90557f6u, 0xa9064ff4u, 0x90000008u,
+      0x90000009u, 0x90000014u, 0xaa1f03f5u, 0xa900ffffu, 0x910003f3u, 0xfd474100u,
+      0x90000008u, 0xd10063b6u, 0x91159294u, 0xb90023ffu, 0xfd0003e0u, 0xfd474520u,
+      0xfc00c3e0u, 0xfd474900u, 0xfd000fe0u, 0x8b1502c0u, 0xaa1f03e1u, 0xaa1403e2u,
+      0xaa1303e3u, 0x97fffbe9u, 0x35000280u, 0x91003273u, 0x910022b5u, 0xf10062bfu,
+      0x54fffee1u, 0x910003e8u, 0xaa1f03f4u, 0x2a1f03f3u, 0x91002115u, 0xd10063b6u,
+      0xf8746ac0u, 0xaa1f03e1u, 0x97fffc08u, 0x35000120u, 0xb840c6a8u, 0x91002294u,
+      0xf100629fu, 0x0b130113u, 0x54ffff01u, 0x14000004u, 0x12800013u, 0x14000002u,
+      0x12800033u, 0x2a1303e0u, 0xa9464ff4u, 0xa94557f6u, 0xa9447bfdu, 0x9101c3ffu,
+      0xd65f03c0u,
+  };
+  auto run = [&](IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x2598ULL;
+    in.name = "local_array_loops";
+    in.name_len = std::strlen(in.name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+  IrV2Result r{};
+  CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.text && r.validate.ok);
+  CHECK(std::strstr(r.text, "stp x29, x30, [sp,#-48]!"));
+  CHECK(std::strstr(r.text, "ldp x29,x30,[sp],#48"));
+  CHECK(std::strstr(r.text, "hex_resume_2:"));
+  CHECK(std::strstr(r.text, "__builtin_memcpy(&hex_bank[12], &"));
+  CHECK(std::strstr(r.text, "hex_bank[13] = 0;"));
+  CHECK(std::strstr(r.text, "__builtin_memcpy((void*)(uintptr_t)("));
+  CHECK(!std::strstr(r.text, "*(double*)((uint64_t)(stack_frame + 112) - 100)"));
+  IrV2Result display{};
+  CHECK(run(IrV2OutputIntent::Display, display) == HEX_OK && display.text &&
+        !std::strstr(display.text, "hex_resume_"));
+  auto reject = [&](uint32_t idx, uint32_t replacement) {
+    const auto saved = words[idx];
+    words[idx] = replacement;
+    IrV2Result bad{};
+    CHECK(run(IrV2OutputIntent::Recompile, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+    words[idx] = saved;
+  };
+  reject(2u, 0x910143fdu);   // FP misses the saved pair
+  reject(3u, 0xa90457f6u);   // overwrites FP/LR
+  reject(13u, 0xd10043b6u);  // third handle overlaps FP
+  reject(19u, 0xfd474901u);  // D1 is written instead of D0
+  reject(42u, 0xf1005e9fu);  // trip count not divisible by stride
+  reject(42u, 0xf100829fu);  // fourth handle would overlap FP
+  reject(52u, 0xa9457bfdu);  // mismatched FP/LR reload
+}
+
 // #10016, corpus 3046. The only BL removes nodes. It must run at
 // the original SP each time and keep the saved next pointer and count.
 static void test_resume_direct_cursor_loop() {
@@ -18533,6 +18590,7 @@ int main() {
   test_resume_conditional_self_bank();
   test_resume_x8_sp_copy_on_one_edge();
   test_resume_pair_scalar_fp_dependency();
+  test_resume_low_frame_record();
   test_resume_direct_cursor_loop();
   test_resume_spilled_entry_sp_x8();
   test_stack_arg_and_x8_cooccurrence_boundaries();

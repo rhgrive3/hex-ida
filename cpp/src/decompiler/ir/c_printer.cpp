@@ -4934,8 +4934,14 @@ class CPrinter {
       if (lhs && s->assign_op == CASSIGN_EQ && lhs_vi >= 0) live.clear(static_cast<uint32_t>(lhs_vi));
       else if (!reads(reads, lhs, live, 0u)) return false;
       if (s->resume_write) {
+        // #10016, test_resume_low_frame_record. LDR Dn writes the
+        // low 64 bits of Qn, clearing the high half.
+        const bool write_d = f.resume_fp_depth && s->resume_write >= 0x50u &&
+                             s->resume_write < 0x58u;
         if (lhs_vi < 0 || s->assign_op != CASSIGN_EQ || resume_id(rhs) ||
-            (!is_data_ptr(lhs->type) && !is_gp_int(lhs->type))) return false;
+            (write_d ? (lhs->type.ptr_depth || lhs->type.kind != CTYPE_FLOAT ||
+                         lhs->type.width_bits != 64u)
+                     : (!is_data_ptr(lhs->type) && !is_gp_int(lhs->type)))) return false;
         if (s->source_addr != 0u) {
           bool dup_write = false;
           for (uint32_t w = 0u; w < seen_write_n; ++w)
@@ -5073,6 +5079,9 @@ class CPrinter {
   }
 
   void emit_resume_entry_general(const CFuncAst& f, hex::StringView name) {
+    // #10016, test_resume_low_frame_record. Reserve the entire save
+    // area at once and keep the CFA relative to the real frame record.
+    const uint32_t depth = f.resume_fp_depth ? f.resume_fp_depth : 16u;
     const uint32_t F = f.resume_bytes;
     const uint32_t S = static_cast<uint32_t>(__builtin_popcount(f.resume_saved_gp));
     const uint32_t extra = resume_extra_spill_bytes_;
@@ -5106,12 +5115,12 @@ class CPrinter {
       emit_c("        \"sub sp, sp, #"); emit_u64_dec(extra);
       emit_c("\\n.cfi_def_cfa_offset "); emit_u64_dec(extra); emit_c("\\n\"\n");
     }
-    emit_c("        \"stp x29, x30, [sp,#-16]!\\n.cfi_def_cfa_offset ");
-    emit_u64_dec(extra + 16u);
-    emit_c("\\n.cfi_offset x29, -"); emit_u64_dec(extra + 16u);
-    emit_c("\\n.cfi_offset x30, -"); emit_u64_dec(extra + 8u);
+    emit_c("        \"stp x29, x30, [sp,#-"); emit_u64_dec(depth); emit_c("]!\\n.cfi_def_cfa_offset ");
+    emit_u64_dec(extra + depth);
+    emit_c("\\n.cfi_offset x29, -"); emit_u64_dec(extra + depth);
+    emit_c("\\n.cfi_offset x30, -"); emit_u64_dec(extra + depth - 8u);
     emit_c("\\n\"\n        \"mov x29, sp\\n.cfi_def_cfa_register x29\\nsub sp, sp, #");
-    emit_u64_dec(F - 16u);
+    emit_u64_dec(F - depth);
     emit_c("\\n\"\n");
     for (uint32_t i = 0u; i < ns; ++i) {
       const uint32_t r = saved_regs[i];
@@ -5198,7 +5207,9 @@ class CPrinter {
       emit_u64_dec(extra);
       emit_c("\\n.cfi_def_cfa_offset 0\\nret\\n.cfi_endproc\\n\");\n");
     } else {
-      emit_c(R"asm(        "mov sp,x29\n.cfi_def_cfa_register sp\nldp x29,x30,[sp],#16\n.cfi_def_cfa_offset 0\n"
+      emit_c(R"asm(        "mov sp,x29\n.cfi_def_cfa_register sp\nldp x29,x30,[sp],#)asm");
+      emit_u64_dec(depth);
+      emit_c(R"asm(\n.cfi_def_cfa_offset 0\n"
         ".cfi_restore x29\n.cfi_restore x30\nret\n.cfi_endproc\n");
 )asm");
     }
@@ -5222,8 +5233,9 @@ class CPrinter {
         emit_c(" = ("); emit_type(p.type); emit_ch(')');
         emit_sv(frame_out_); emit_ch('['); emit_u64_dec(slot); emit_c("];\n");
       } else {
-        const uint32_t off = (slot == 29u) ? 16u
-                           : (slot == 30u) ? 8u
+        const uint32_t depth = f.resume_fp_depth ? f.resume_fp_depth : 16u;
+        const uint32_t off = (slot == 29u) ? depth
+                           : (slot == 30u) ? depth - 8u
                                            : f.resume_saved_off[slot - 19u];
         emit_c("    "); emit_type(p.type); emit_ch(' '); emit_sv(p.name);
         emit_c(" = ("); emit_type(p.type);
@@ -7825,6 +7837,23 @@ typedef struct {
         emit_indent(indent);
         const CExpr* l = unwrap_cast(s->expr, depth + 1u);
         const CExpr* r = unwrap_cast(s->rhs, depth + 1u);
+        // #10016, test_resume_low_frame_record. STUR D0,[SP,#12]
+        // writes eight bytes at four-byte alignment. Copy the bits of the
+        // materialized load without constructing an unaligned double lvalue.
+        if (cur_func_ && cur_func_->resume_fp_depth && s->assign_op == CASSIGN_EQ &&
+            l && l->kind == CEXPR_DEREF && l->lhs && l->lhs->kind == CEXPR_CAST &&
+            l->lhs->lhs && !l->type.ptr_depth && l->type.kind == CTYPE_FLOAT &&
+            l->type.width_bits == 64u && r && r->kind == CEXPR_VAR &&
+            !r->type.ptr_depth && r->type.kind == CTYPE_FLOAT && r->type.width_bits == 64u) {
+          emit_c("__builtin_memcpy((void*)(uintptr_t)(");
+          emit_expr(l->lhs->lhs, depth + 1u);
+          emit_c("), &");
+          emit_expr(r, depth + 1u);
+          emit_c(", 8);");
+          emit_trailing_comment(s);
+          emit_ch('\n');
+          break;
+        }
         emit_child_expr(l, expr_precedence(l) < 14u, depth);
         emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));
         if (l && s->assign_op == CASSIGN_EQ) {
@@ -7841,7 +7870,7 @@ typedef struct {
               ((rw & 0xF0u) == 0x40u || (rw & 0xF0u) == 0x50u || (rw & 0xF0u) == 0x60u));
           if (is_vec_rw) {
             const uint32_t vreg = rw & 0x0Fu;
-            const uint32_t bank_idx = 22u + 2u * vreg;
+            const uint32_t bank_idx = (cur_func_->resume_general ? 12u : 22u) + 2u * vreg;
             const uint8_t mode = rw & 0xF0u;
             const auto& lt = s->expr->type;
             if (mode == 0x40u) {
