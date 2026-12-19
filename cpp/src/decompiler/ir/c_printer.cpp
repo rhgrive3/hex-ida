@@ -4139,6 +4139,14 @@ class CPrinter {
       } else {
         emit_c("        \"brk #0\\n2:\\n\"\n");
       }
+      // #10016, test_receiver_record_tail. The indirect receiver
+      // thunk has no computation after BLR. Also preserve the wider Swift
+      // result lanes across the final private-body invocation.
+      if (opts_.forward_joined_result && f.resume_count == 1u &&
+          f.resume_sites[0].indirect_target_is_x8 && f.resume_sites[0].x20_expr) {
+        emit_c("        \"ldp x2,x3,[sp,#16]\\nldp x4,x5,[sp,#32]\\nldp x6,x7,[sp,#48]\\n"
+               "ldr x8,[sp,#64]\\nldp q4,q5,[sp,#240]\\nldp q6,q7,[sp,#272]\\n\"\n");
+      }
       // #10016, test_joined_stack_s_pair. LDP S has a signed scaled
       // offset too short to span the bank. Use two zero-extending LDRs.
       if (opts_.joined_s_pair_offset) {

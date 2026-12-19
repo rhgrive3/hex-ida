@@ -848,6 +848,10 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
     if (site.abi.uses_x8_sret) mark_live(site.sret_value_id);
     else if (recompile && site.capture_call_outputs) mark_live(site.sret_value_id, true);
     if (recompile && site.has_resume_x8) mark_live(site.resume_x8_val, true);
+    // #10016, test_receiver_record_tail. Preserve the receiver load at
+    // the original LDP, before any payload writes to the call frame.
+    if (recompile && table.count == 1u && site.has_resume_x20_val &&
+        site.resume_icall_target_is_x8) mark_live(site.resume_x20_val, true);
     if (recompile && site.resume_vec_mask) {
       for (uint32_t r = 0u; r < 8u; ++r) {
         if (site.resume_vec_mask & (1u << r)) mark_live(site.resume_vec_vals[r], true);
@@ -1989,6 +1993,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
 
   sweep_dead_ssa_after_callargs(scratch_arena, fn, table, in.base_addr,
                                 in.output_intent == IrV2OutputIntent::Recompile);
+
+  if (joined_result && table.count == 1u && table.sites[0].has_resume_x20_val &&
+      table.sites[0].resume_icall_target_is_x8) {
+    const auto receiver = table.sites[0].resume_x20_val;
+    if (receiver >= fn.num_insts || fn.insts[receiver].dead) return reject_opaque();
+  }
 
   // (4) Resolve callee names and build TypePropConfig::call_sites + merged TilSymbolTable.
   const char** callee_names = nullptr;

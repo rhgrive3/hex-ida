@@ -5688,7 +5688,72 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       return end;
     }();
-    if (non_trap_calls < (cursor_loop ? 1u : 2u) && !nullable_dispatch_start) return 0u;
+    // #10016 (1520), test_receiver_record_tail. A Swift partial-apply
+    // thunk copies a non-vector-sized record before BLR. Recognize a
+    // complete sequence of aligned pairs plus a final overlapping Q copy.
+    // Match sources to destinations even when the pairs are reordered.
+    // The overlap proves the extent of the last partial vector. A bare
+    // aligned pair does not establish this calling pattern.
+    const bool receiver_copy = [&]() {
+      if (!allow_joined_without_gap || k != 1u || non_trap_calls != 1u ||
+          fn.num_blocks != 1u || fn.word_count < 15u || fn.ret_is_fp || fn.hfa_count)
+        return false;
+      const auto* d = fn.dec;
+      const uint32_t call_idx = fn.word_count - 5u;
+      const uint32_t id = sites[0].call_inst_id;
+      const auto* snap = scratch.call_snap_by_inst[id];
+      if (!snap || fn.insts[id].op != OP_ICALL || d[call_idx].kind != DEC_BLR ||
+          d[call_idx].rn != 8u || d[call_idx].pc != fn.insts[id].pc ||
+          d[call_idx - 1u].kind != DEC_ADD_IMM || d[call_idx - 1u].width != 64u ||
+          d[call_idx - 1u].rd || d[call_idx - 1u].rn != 31u || d[call_idx - 1u].imm_u ||
+          d[fn.word_count - 1u].kind != DEC_RET || d[fn.word_count - 1u].rn != 30u ||
+          d[0].kind != DEC_SP_ADD_IMM || d[0].imm_s >= 0 ||
+          d[1].kind != DEC_STP || d[1].rd != 20u || d[1].rm != 19u ||
+          d[2].kind != DEC_STP || d[3].kind != DEC_FP_FROM_SP ||
+          d[4].kind != DEC_LDP || d[4].width != 64u || d[4].flags || d[4].subop ||
+          d[4].rn != 20u || d[4].rd != 8u || d[4].rm != 20u || d[4].imm_s < 0 ||
+          d[4].addr_mode != ADDR_SIGNED_OFFSET)
+        return false;
+      // LDUR has a signed nine-bit offset. The final Q ends within
+      // the last aligned slot below the saved GP pair.
+      const int64_t bytes = -d[0].imm_s - 32;
+      if (bytes < 48 || bytes > 272 || bytes % 32 != 16 || d[1].imm_s != bytes ||
+          (call_idx - 6u) % 2u) return false;
+      const uint32_t pairs = static_cast<uint32_t>(bytes / 32);
+      uint32_t covered = 0u;
+      bool tail = false;
+      for (uint32_t i = 5u; i < call_idx - 1u; i += 2u) {
+        const auto& ld = d[i];
+        const auto& st = d[i + 1u];
+        if (ld.width != 128u || st.width != 128u || ld.flags != DEC_FLAG_FP_SIMD ||
+            st.flags != DEC_FLAG_FP_SIMD || ld.rn != 0u || st.rn != 31u ||
+            ld.rd > 1u || ld.rd != st.rd || ld.imm_s != st.imm_s) return false;
+        if (ld.kind == DEC_LDP && st.kind == DEC_STP && !ld.subop && !st.subop &&
+            ld.addr_mode == ADDR_SIGNED_OFFSET && st.addr_mode == ADDR_SIGNED_OFFSET &&
+            ld.rm == 1u - ld.rd && st.rm == ld.rm && ld.imm_s >= 0 &&
+            ld.imm_s % 32 == 0 && ld.imm_s / 32 < pairs) {
+          const uint32_t bit = 1u << (ld.imm_s / 32);
+          if (covered & bit) return false;
+          covered |= bit;
+        } else if (!tail && ld.kind == DEC_MEM_LOAD && st.kind == DEC_MEM_STORE &&
+                   ld.addr_mode == ADDR_UNSCALED && st.addr_mode == ADDR_UNSCALED &&
+                   ld.imm_s > bytes - 32 && ld.imm_s < bytes - 16) {
+          tail = true;
+        } else return false;
+      }
+      if (!tail || covered != (1u << pairs) - 1u || snap->gp[0] != snap->sp ||
+          snap->gp[8] >= id || snap->gp[20] >= id || fn.insts[id].src0 != snap->gp[8])
+        return false;
+      // Both halves are the same LDP, not a receiver computed from
+      // scratch values at the BLR. DCE must keep the second load too.
+      auto paired_load = [&](uint32_t reg) {
+        const auto& load = fn.insts[snap->gp[reg]];
+        return load.op == OP_MEM_LOAD && load.pc == d[4].pc && load.width == 64u &&
+               load.mem_bytes == 8u && load.reg_class == REG_CLASS_GP;
+      };
+      return snap->gp[8] != snap->gp[20] && paired_load(8u) && paired_load(20u);
+    }();
+    if (non_trap_calls < (cursor_loop ? 1u : 2u) && !nullable_dispatch_start && !receiver_copy) return 0u;
     const auto& sp = scratch.sp_table;
     bool has_unresolved_gap = false;
     for (uint32_t c = 0u; c < k; ++c) {
@@ -7144,7 +7209,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       if (!found) return 0u;
     }
-    bool x20_receiver_mode = !error_test && x20_saved && (has_dead_sp_x20 || carrier_slot || forwarded_receiver);
+    bool x20_receiver_mode = !error_test && x20_saved &&
+        (has_dead_sp_x20 || carrier_slot || forwarded_receiver || receiver_copy);
     if (odd_error_frame && !carrier_slot) return 0u;
     // #10016, test_resume_saved_second_result. Preserve both words of a
     // final LDP X0,X1,[SP,#off] immediately after the last BL. The verified
@@ -7290,7 +7356,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 if (!fn.insts[t].dead) receiver_add = false;
             }
           }
-          if (ok_live_x20 || ok_dead_x20_load || receiver_add) {
+          if (ok_live_x20 || ok_dead_x20_load || receiver_add || receiver_copy) {
             plan[c].has_x20_val = true;
             plan[c].x20_val = x20v;
           } else {
@@ -7644,7 +7710,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         non_trap_calls == 2u && !allow_joined_without_gap &&
         has_unresolved_gap && has_icall_site && !any_indirect_result_unknown;
     if (non_trap_calls < 3u && !has_any_x20_off && !allow_two_call_icall_gap &&
-        !odd_error_frame && !context_carrier && !nullable_dispatch_start && !forwarded_receiver && !cursor_loop) return 0u;
+        !odd_error_frame && !context_carrier && !nullable_dispatch_start && !forwarded_receiver &&
+        !cursor_loop && !receiver_copy) return 0u;
+    if (receiver_copy && (!no_caller_stack || !x20_receiver_mode || !plan[0].has_x20_val ||
+        !plan[0].icall_x8 || plan[0].gp_cnt != 1u || plan[0].vec_mask != 3u)) return 0u;
     if (forwarded_receiver && (!plan[1].has_x20_val ||
         plan[1].x20_val != sites[0].call_inst_id)) return 0u;
     if (odd_error_frame && (non_trap_calls != 2u || has_icall_site || has_unresolved_gap ||

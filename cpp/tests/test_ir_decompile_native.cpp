@@ -8040,6 +8040,59 @@ static void test_joined_call_results_direct_guarded_field() {
   }
 }
 
+// #10016 (1520). An unaligned record tail overlaps the preceding pair.
+// The LDP's second result is the Swift receiver even when ordinary DCE
+// sees only the BLR target. The earlier single-pair negative stays closed.
+static void test_receiver_record_tail() {
+  for (unsigned mode = 0u; mode < 8u; ++mode) {
+    uint32_t words[] = {
+        0xd10143ffu, 0xa9034ff4u, 0xa9047bfdu, 0x910103fdu, // frame + 48-byte record
+        0xa9415288u, // ldp x8,x20,[x20,#16]
+        0xad400400u, 0xad0007e0u, // copy pair at offset zero
+        0x3cc19000u, 0x3c8193e0u, // ldur/stur q0 at offset 25
+        0x910003e0u, 0xd63f0100u, // mov x0,sp; blr x8
+        0xa9447bfdu, 0xa9434ff4u, 0x910143ffu, enc_ret()
+    };
+    if (mode == 1u) {
+      words[4] = 0xa9425288u; // different context field and payload extent
+      words[7] = 0x3cc1f000u;
+      words[8] = 0x3c81f3e0u;
+    }
+    if (mode == 2u) words[7] = 0x3cc1a000u; // mismatched source offset
+    if (mode == 3u) words[8] = 0x3c8193e1u; // mismatched vector lane
+    if (mode == 4u) words[4] = 0xa9415268u; // unrelated base X19
+    if (mode == 5u) words[12] = 0xa9424ff4u; // wrong saved pair
+    if (mode == 6u) words[10] = 0xd63f0120u; // call an unrelated register
+    if (mode == 7u) {
+      words[7] = 0x3cc21000u; // overrun into receiver save slot
+      words[8] = 0x3c8213e0u;
+    }
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "record_tail";
+    in.name_len = 11u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (mode >= 2u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && res.validate.ok && res.text);
+    const std::string text(res.text, res.text_len);
+    CHECK(text.find("hex_bank[12] = (uint64_t)(") != std::string::npos);
+    CHECK(text.find("hex_bank[8] = hex_bank[9]") != std::string::npos);
+    CHECK(text.find("2: ldp x0,x1,[sp]") != std::string::npos);
+    CHECK(text.find("ldp q6,q7,[sp,#272]", text.find("2: ldp x0,x1,[sp]")) != std::string::npos);
+  }
+}
+
 static void test_nullable_receiver_dispatch() {
   auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
                           IrV2Result* out_res,
@@ -8676,6 +8729,7 @@ int main() {
   test_joined_stack_s_pair();
   test_preserved_error_carrier();
   test_forwarded_receiver_result();
+  test_receiver_record_tail();
   test_nullable_receiver_dispatch();
   test_joined_call_results_q_copy();
   test_guarded_fcvt_result();
