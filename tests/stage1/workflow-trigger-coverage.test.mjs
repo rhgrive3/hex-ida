@@ -15,6 +15,11 @@ for (const trigger of [
 
 assert.match(content, /^  push:\n    branches: \[main\]/m, 'Stage 1 truth proof must run after relevant changes land on main');
 assert.match(content, /^  workflow_dispatch:/m, 'Stage 1 truth proof must retain exact manual dispatch');
+// Run 50511482105 hit the A6 proof deadline and A7 #8954 scaling guard.
+// The verifier runs two gates concurrently on a four-core hosted runner.
+const verifyStep = content.split(/^      - /m).find(step => step.includes('run: node tools/validation/stage1/verify.mjs '));
+assert.match(verifyStep ?? '', /^        env:\n(?:          .+\n)*          HEX_PHASE_TEST_CONCURRENCY: '2'$/m,
+  'bound phase workers per Stage 1 gate without changing proof deadlines');
 assert.doesNotMatch(content, /^  pull_request:/m, 'Stage 1 release truth must not consume a runner on every PR synchronization');
 assert.match(content, /ref: \$\{\{ inputs\.expect_sha \|\| github\.sha \}\}/, 'automatic and manual proofs must checkout the exact target SHA');
 assert.doesNotMatch(content, /head-and-candidate-merge-tree/, 'development mode removes duplicate PR head/merge-tree proof');

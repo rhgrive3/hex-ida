@@ -107,6 +107,8 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Verify exact Stage 1 candidate
         env:
+          # Two isolated gates share four cores (run 50511482105, A6 and A7).
+          HEX_PHASE_TEST_CONCURRENCY: '2'
           VERIFY_SHA: ${{ inputs.expect_sha || github.sha }}
         run: node tools/validation/stage1/verify.mjs --expect-sha "$VERIFY_SHA"
       - name: Upload Stage 1 verdict artifact
