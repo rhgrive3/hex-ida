@@ -19216,6 +19216,123 @@ ctx:
   CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.validate.ok && r.text);
 }
 
+// #10016, reduced from 4618. Copy four bytes into the last local
+// slot. The zero path returns the first BL's X0:X1 and fresh Q0:Q1.
+static void test_joined_byte_loop() {
+  uint32_t words[] = {
+      enc_sub_sp(64u), enc_stp_x_off(20u, 19u, 31u, 32u),
+      enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      enc_mov_x(19u, 0u), 0x94000180u, 0xd2800008u, enc_add_x_sp(9u, 28u),
+      0x38686a6au, 0x3828692au, // ldrb w10,[x19,x8] / strb w10,[x9,x8]
+      0x91000508u, 0xf100111fu, 0x54ffff81u, // add/cmp #4/b.ne loop
+      0xbd401fe0u, 0x2f08a400u, 0xbd400661u, 0x2f08a421u, // LDR S and UXTL
+      0x2e201c20u, 0x0e001800u, 0x1e260008u, // EOR, UZP1 and FMOV
+      0x34000108u, 0x94000100u, 0xb50000d3u, enc_mov_x(0u, 19u),
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_ldp_x_off(20u, 19u, 31u, 32u),
+      enc_add_sp(64u), 0x14000200u,
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_ldp_x_off(20u, 19u, 31u, 32u),
+      enc_add_sp(64u), enc_ret()
+  };
+  auto run = [&](IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "joined_bytes";
+    in.name_len = std::strlen(in.name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+  IrV2Result r{};
+  CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.validate.ok && r.text);
+  CHECK(std::strstr(r.text, "__builtin_memcpy(&hex_bank[22]"));
+  CHECK(std::strstr(r.text, "__builtin_memcpy(&hex_bank[24]"));
+  const char* probe = R"asm(
+.text
+.globl _start, FIRST, sub_100454, sub_10086C
+_start:
+  mov x19,sp
+  adr x0,input
+  bl joined_bytes
+  cmp sp,x19
+  b.ne fail
+#if BEFORE
+  cmp x0,#51
+  b.ne fail
+  cmp x1,#52
+  b.ne fail
+  fmov x9,d0
+  cbnz x9,fail
+  fmov x9,d1
+  ldr x10,=0x12003400560078
+  cmp x9,x10
+  b.ne fail
+  umov x9,v1.d[1]
+  cbnz x9,fail
+#else
+  cmp x0,#61
+  b.ne fail
+  cmp x1,#62
+  b.ne fail
+  fmov x9,d0
+  cmp x9,#63
+  b.ne fail
+#endif
+  mov x0,#0
+  b quit
+FIRST:
+  mov x0,#51
+  mov x1,#52
+  movi v0.16b,#23
+  movi v1.16b,#45
+  ret
+sub_100454:
+  mov x0,#61
+  mov x1,#62
+  mov x9,#63
+  fmov d0,x9
+  ret
+sub_10086C:
+fail:
+  mov x0,#1
+quit:
+  mov x8,#93
+  svc #0
+.data
+input:
+#if BEFORE
+  .word 0x12345678,0x12345678
+#else
+  .word 0x12345679,0x12345678
+#endif
+)asm";
+  run_entry_probe(r.text, probe, false, "sub_100614");
+  run_entry_probe(r.text, probe, true, "sub_100614");
+  IrV2Result display{};
+  CHECK(run(IrV2OutputIntent::Display, display) == HEX_OK && display.text &&
+        !std::strstr(display.text, "hex_bank["));
+  auto reject = [&](uint32_t i, uint32_t bad) {
+    const uint32_t saved = words[i];
+    words[i] = bad;
+    IrV2Result neg{};
+    CHECK(run(IrV2OutputIntent::Recompile, neg) == HEX_ERR_UNSUPPORTED && !neg.validate.ok);
+    words[i] = saved;
+  };
+  reject(6u, 0xd2800028u); // nonzero seed
+  reject(7u, enc_add_x_sp(9u, 29u)); // overlaps saved X20
+  reject(9u, 0x7828692au); // STRH is too wide
+  reject(10u, 0x91000908u); // non-unit step
+  reject(11u, 0xf100011fu); // zero limit wraps
+  reject(11u, 0xf100151fu); // limit extends into saves
+  reject(12u, 0x54ffff80u); // B.EQ does not prove this bound
+  reject(13u, 0xbd401fe4u); // LDR S4 leaves S0 without a local definition
+  reject(18u, 0x0e005800u); // UZP2 outside the proved set
+}
+
 // #10016, reduced from 1828. A direct call receives a local record in X0
 // and an unmodified X20. Only a successful X21 test copies its fields back.
 static void test_resume_receiver_record() {
@@ -19372,6 +19489,7 @@ int main() {
   test_resume_two_error_checks();
   test_resume_mixed_receiver();
   test_resume_split_base_save();
+  test_joined_byte_loop();
   test_resume_swift_error_carrier();
   test_resume_conditional_self_bank();
   test_resume_x8_sp_copy_on_one_edge();

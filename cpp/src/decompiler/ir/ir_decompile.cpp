@@ -34,6 +34,10 @@ struct JoinedReturnWrites {
   bool saw_cursor_store = false;
   bool scalar_selection = false;
   bool saw_x0_zero = false;
+  bool byte_loop = false;
+  uint32_t lane_count = 0u;
+  static constexpr uint32_t kLaneCapacity = 128u;
+  uint32_t lanes[kLaneCapacity]{};
   static constexpr uint32_t kCapacity = 16u;
   // #10016 (2180), test_resume_swift_error_carrier. A bare SSA id
   // silently lost its Q0 mirror when the D/Q tags were added.
@@ -487,6 +491,12 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   // #10016 (4415 vs 2266). Indexed selections require the complete
   // recurrence proof, including ADD with a sign-extended scaled index.
   bool indexed_selection = false;
+  // #10016 (4618). The byte-loop proof tracks vector unpacking
+  // independently of the scalar selection and dispatch paths.
+  bool unpacks_bytes = false;
+  for (uint32_t k = 0u; k < fn.word_count; ++k)
+    if (fn.dec[k].kind == DEC_SIMD_BINOP && fn.dec[k].subop == SIMD_UZP1)
+      unpacks_bytes = true;
   for (uint32_t k = 0u; k < fn.word_count; ++k)
     if (fn.dec[k].kind == DEC_ADD_EXT && fn.dec[k].subop == 6u && fn.dec[k].aux == 3u)
       indexed_selection = true;
@@ -557,7 +567,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
       // #10016, test_joined_scalar_bank. Defer these S-register
       // definitions to verified_scalar_bank after ABI planning. Exclude
       // all load writebacks and pair writes to possible return lanes.
-      if (!indexed_selection && joined_writes && !s_pair && d.flags == DEC_FLAG_FP_SIMD &&
+      if (!unpacks_bytes && !indexed_selection && joined_writes && !s_pair && d.flags == DEC_FLAG_FP_SIMD &&
           d.width == 32u && d.rd <= 15u &&
           ((d.kind == DEC_MEM_LOAD && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
             (d.rn != 31u || d.rd < 8u)) ||
@@ -573,7 +583,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
       // assignments in the weighted selection must remain live. The
       // final load feeds a compare against a preserved scalar. Each
       // executed write clears the other 96 bits of its result register.
-      if (indexed_selection && joined_writes && d.width == 32u && d.flags == DEC_FLAG_FP_SIMD && d.rd <= 2u &&
+      if (!unpacks_bytes && indexed_selection && joined_writes && d.width == 32u && d.flags == DEC_FLAG_FP_SIMD && d.rd <= 2u &&
           (d.kind == DEC_MEM_LOAD || d.kind == DEC_FP_MOV || d.kind == DEC_FP_BINOP)) {
         uint32_t id = kNoVal;
         if (d.kind == DEC_MEM_LOAD) {
@@ -608,6 +618,33 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         if (!joined_writes->append(id, static_cast<uint8_t>(0x60u | d.rd))) return false;
         saw_scalar_write = true;
         continue;
+      }
+      // #10016, test_joined_byte_loop. Preserve every reaching
+      // definition in V0..V3, including scratch vectors which may be
+      // observable at an untyped exit. Only the proven byte-loop frame
+      // below can accept this plan. Do not treat vector work as void.
+      if (unpacks_bytes && joined_writes && !s_pair && !pending_q_reads) {
+        if (d.flags == DEC_FLAG_FP_SIMD && d.rd < 4u &&
+            ((d.kind == DEC_MEM_LOAD && d.width == 32u &&
+              (d.addr_mode == ADDR_UNSIGNED_OFFSET || d.addr_mode == ADDR_REG_OFFSET)) ||
+             (d.kind == DEC_FP_MOV && d.subop == FP_MOV_FROM_GP && d.width == 32u) ||
+             (d.kind == DEC_SIMD_UNOP && d.subop == SIMD_UN_UXTL && !d.aux) ||
+             (d.kind == DEC_SIMD_BINOP && d.width == 64u &&
+              (d.subop == SIMD_EOR || d.subop == SIMD_UZP1 || d.subop == SIMD_ZIP1)))) {
+          if (joined_writes->lane_count >= JoinedReturnWrites::kLaneCapacity) return false;
+          joined_writes->lanes[joined_writes->lane_count++] = i - 1u;
+          joined_writes->byte_loop = true;
+          continue;
+        }
+        // Post-index LDRB also writes its base. Both destinations
+        // must be distinct scratch GPs outside the result registers.
+        if (!d.flags && d.rd >= 8u && d.rd <= 28u &&
+            ((d.kind == DEC_MEM_LOAD && d.addr_mode == ADDR_POST_INDEX &&
+              d.aux == 1u && d.rn >= 8u && d.rn <= 28u && d.rn != d.rd) ||
+             d.kind == DEC_ADD_EXT || d.kind == DEC_SMADDL)) {
+          joined_writes->byte_loop = true;
+          continue;
+        }
       }
       switch (d.kind) {
         case DEC_ADD_EXT:
@@ -2358,7 +2395,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         (!joined_has_blr || joined_reaches_entry || joined_has_early_ret || joined_replaces_x0 ||
          joined_writes.count || joined_writes.paired_x1 != kNoVal ||
          !verified_scalar_bank(scratch_arena, fn, table))) return reject_opaque();
-    if (joined_writes.count || joined_writes.paired_x1 != kNoVal ||
+    if (joined_writes.byte_loop &&
+        (!table.resume_byte_loop || !joined_writes.lane_count || joined_writes.count ||
+         joined_writes.paired_x1 != kNoVal || joined_writes.updated_x0 != kNoVal ||
+         joined_replaces_x0 || joined_has_early_ret)) return reject_opaque();
+    if (joined_writes.byte_loop || joined_writes.count || joined_writes.paired_x1 != kNoVal ||
         joined_writes.updated_x0 != kNoVal) {
       // Only the general X8 wrapper snapshots/restores the entire result bank
       // on entry, after calls and on return. Retain all existing write tags.
@@ -2372,6 +2413,29 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         return HEX_ERR_OOM;
       }
       for (uint32_t i = 0u; i < fn.num_insts; ++i) writes[i] = table.resume_writes[i];
+      // #10016, test_joined_byte_loop. Require a single live
+      // vector definition per instruction, of the exact width that
+      // the bank mirrors. S and D writes zero the remaining high bits.
+      for (uint32_t i = 0u; i < joined_writes.lane_count; ++i) {
+        const auto& d = fn.dec[joined_writes.lanes[i]];
+        const uint32_t width = d.kind == DEC_SIMD_UNOP ? 128u :
+            d.kind == DEC_SIMD_BINOP ? 64u : 32u;
+        const auto expected = d.kind == DEC_MEM_LOAD ? OP_MEM_LOAD :
+            d.kind == DEC_FP_MOV ? OP_FP_MOV : OP_NEON_INTRINSIC;
+        const auto tag = static_cast<uint8_t>((width == 128u ? 0x40u :
+            width == 64u ? 0x50u : 0x60u) | d.rd);
+        uint32_t id = kNoVal;
+        for (uint32_t j = 0u; j < fn.num_insts; ++j) {
+          const auto& v = fn.insts[j];
+          // PHIs at the block entry may share the first instruction's PC.
+          if (v.pc != d.pc || v.reg_class != REG_CLASS_VEC || v.op == OP_PHI) continue;
+          if (id != kNoVal || v.op != expected || v.dead || v.width != width ||
+              (writes[j] && writes[j] != tag)) return reject_opaque();
+          id = j;
+        }
+        if (id == kNoVal) return reject_opaque();
+        writes[id] = tag;
+      }
       for (uint32_t i = 0u; i < joined_writes.count; ++i) {
         const uint32_t id = joined_writes.writes[i].id;
         const auto& load = fn.insts[id];

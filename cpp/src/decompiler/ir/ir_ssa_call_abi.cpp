@@ -6558,6 +6558,45 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     bool has_shared_byte_cursor = false;
     bool stores_frame_pointer = false;
     bool uses_loaded_pointer = false;
+    // #10016, test_joined_byte_loop. A single-block counting loop
+    // writes one byte at a time below the save area. Check the actual
+    // SSA inputs to the store and B.NE, including the zero seed from
+    // outside the loop. The increment cannot wrap before the bound.
+    bool byte_loop = false;
+    auto bounded_byte_store = [&](const IrInst& store) {
+      if (!fn.ret_abi_ambiguous || !has_any_tailcall || !fn.terms || !fn.phi_args ||
+          store.mem_bytes != 1u || store.src0 >= fn.num_insts ||
+          store.block >= fn.num_blocks) return false;
+      const auto& addr = fn.insts[store.src0];
+      if (addr.op != OP_ADD || addr.width != 64u || !sp.has_offset(addr.src0) ||
+          addr.src1 >= fn.num_insts) return false;
+      const auto& index = fn.insts[addr.src1];
+      if (index.op != OP_PHI || index.width != 64u || index.block != store.block ||
+          index.phi_cnt != 2u || index.phi_off > fn.num_phi_args ||
+          index.phi_cnt > fn.num_phi_args - index.phi_off) return false;
+      const auto& a = fn.phi_args[index.phi_off];
+      const auto& b = fn.phi_args[index.phi_off + 1u];
+      const auto& seed = a.pred_blk == store.block ? b : a;
+      const auto& step = a.pred_blk == store.block ? a : b;
+      if (seed.pred_blk >= fn.num_blocks || seed.pred_blk == store.block ||
+          seed.val >= fn.num_insts || fn.insts[seed.val].op != OP_CONST ||
+          fn.insts[seed.val].imm || step.pred_blk != store.block ||
+          step.val >= fn.num_insts) return false;
+      const auto& add = fn.insts[step.val];
+      if (add.op != OP_ADD || add.block != store.block || add.width != 64u ||
+          add.src0 != addr.src1 || add.src1 >= fn.num_insts ||
+          fn.insts[add.src1].op != OP_CONST || fn.insts[add.src1].imm != 1u) return false;
+      const auto& t = fn.terms[store.block];
+      if (t.op != TERM_COND_FLAG || t.cond != 1u || t.succ_true != store.block ||
+          t.succ_false == store.block || t.val >= fn.num_insts) return false;
+      const auto& cmp = fn.insts[t.val];
+      if (cmp.op != OP_FLAG_SUB || cmp.width != 64u || cmp.src0 != step.val ||
+          cmp.src1 >= fn.num_insts || fn.insts[cmp.src1].op != OP_CONST) return false;
+      const uint64_t limit = fn.insts[cmp.src1].imm;
+      const int64_t off = sp.offset_of(addr.src0);
+      return limit && limit <= static_cast<uint64_t>(fsize) && off >= base &&
+          off <= -save_bytes - static_cast<int64_t>(limit);
+    };
     bool no_caller_stack = true;
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {
       const auto& v = fn.insts[i];
@@ -6598,6 +6637,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           // This disables every additional stack spill in the printer.
           no_caller_stack = false;
           has_shared_byte_cursor = true;
+          continue;
+        }
+        if (!sp.has_offset(v.src0) && bounded_byte_store(v)) {
+          byte_loop = true;
           continue;
         }
         if (!sp.has_offset(v.src0) && local_or_loaded_store(v.src0, v.mem_bytes)) {
@@ -8735,6 +8778,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
     }
     out->resume_x8_general = true;
+    out->resume_byte_loop = byte_loop;
     out->mixed_receiver = mixed_receiver;
     out->resume_saved_doubles = double_source != kNoVal;
     out->resume_preserve_x21 = context_carrier != 0u;
