@@ -56,6 +56,7 @@ import {
   computeRetCount,
   parseUsercallSignature,
   validateCustomAbiSpec,
+  projectCustomAbiToSig16,
   exportCustomAbiWasm192,
   CustomAbiStore,
 } from '../js/analysis/recovery/custom-abi-spec.js';
@@ -651,6 +652,32 @@ test('custom-abi-spec: __usercall parsing, Fail-Closed validation, ret_count 0/1
 
   const pod192 = exportCustomAbiWasm192(store.get(0x2000n));
   assert.equal(pod192.byteLength, CUSTOM_ABI_SPEC_BYTES);
+});
+
+test('#10091 custom ABI storage and projection honor native width constraints on arguments and returns', () => {
+  const { NONE, GPR, GPR_PAIR, FPR_SIMD, FPR_PAIR, STACK } = ABI_LOC_KIND;
+  assert.equal(validateCustomAbiSpec({ argCount: 1, argLocs: [{ locKind: NONE }] }).ok, false);
+  assert.equal(validateCustomAbiSpec({ argCount: 0, retLoc: { locKind: NONE } }).ok, true);
+  for (const [locKind, widths] of [
+    [GPR, [1, 2, 4, 8]], [GPR_PAIR, [8, 16]], [FPR_PAIR, [8, 16]],
+    [FPR_SIMD, [1, 2, 4, 8, 16]], [STACK, [1, 2, 4, 8, 16]],
+  ]) {
+    for (const byteWidth of [16, 1, 2, 4, 8, 3, 0, 32, 264, undefined, null, '8', true]) {
+      const loc = { locKind, regId: 0, regIdHi: 1, byteWidth, spOffset: 0 };
+      for (const spec of [{ argCount: 1, argLocs: [loc] }, { argCount: 0, retLoc: loc }]) {
+        const store = new CustomAbiStore();
+        const defaultWidth = locKind === GPR_PAIR || locKind === FPR_PAIR ? 16 : 8;
+        const packedWidth = byteWidth === undefined ? defaultWidth : byteWidth;
+        const valid = widths.includes(packedWidth);
+        const context = JSON.stringify(spec);
+        assert.equal(validateCustomAbiSpec(spec).ok, valid, context);
+        assert.equal(store.set(0x2000n, spec).ok, valid, context);
+        assert.equal(projectCustomAbiToSig16(spec).ok, valid, context);
+        if (valid) assert.equal(exportCustomAbiWasm192(store.get(0x2000n))[spec.argCount ? 0x2b : 0x13], packedWidth);
+        else assert.ok(!store.get(0x2000n), context);
+      }
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------

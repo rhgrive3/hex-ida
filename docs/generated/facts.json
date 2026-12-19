@@ -8,14 +8,14 @@
     "imports": 0
   },
   "testRegistry": {
-    "totalRegistered": 5017,
+    "totalRegistered": 5020,
     "unregisteredBaseline": 0,
     "knownFailing": 152,
     "byOwner": {
       "COMMON": 3755,
       "independent-verify": 1,
-      "WO-1": 260,
-      "WO-2": 202,
+      "WO-1": 261,
+      "WO-2": 204,
       "WO-3": 61,
       "WO-4": 203,
       "WO-5": 533,
@@ -28,10 +28,10 @@
     "totalWeakenings": 24
   },
   "silentCatches": {
-    "total": 689,
+    "total": 682,
     "byOwner": {
       "WO1": 125,
-      "WO2": 296,
+      "WO2": 289,
       "WO3": 0,
       "WO4": 90,
       "WO5": 178

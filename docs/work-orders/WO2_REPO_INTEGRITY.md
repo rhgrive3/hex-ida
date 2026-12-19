@@ -68,7 +68,7 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 ### 1.4 その他
 
 - `js/userscript/loader.js:64` 付近の `isAllowedEmbedFrame()` が、親の origin が分からないとき `return true`（#9906 で入った）。
-- `js/worker*.js` が 12 ファイルの連鎖（`worker-legacy.js` → `worker-fixes-base.js` → `worker-*-fix.js`）。
+- `js/worker*.js` が 11 ファイルの連鎖（`worker-legacy.js` → `worker-fixes.js` → `worker-*-fix.js`。未使用だった `worker-fixes-base.js` は削除済み）。
 - `js/{dataflow,objc,report,types}-legacy.js`、`js/legacy-stack-compat-repair.js` が残る。
 - `js/ui/patch-studio-model.js` が命令の名前（mnemonic）を文字列で解析する（WASM の命令の情報を使うべき）。
 - MASTER / `docs/ABI.md` / `PROGRESS.md` の数字（export 数、WASM のサイズ、テスト数）が手書きで、実物とずれる。
@@ -222,7 +222,7 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 
 | 項目 | 中身 | 受け入れ |
 |---|---|---|
-| worker の連鎖 | `js/worker-legacy.js` → `worker-fixes-base.js` → 8 個の `worker-*-fix.js` → `worker.js` を 1 本にまとめる。各 fix の中身を、元の関数に入れる。動作が同じことを、まとめる前と後で全テスト + Cross-binary accuracy の数字で確かめる | ファイル数が減り、テストと数字が同じ |
+| worker の連鎖 | `js/worker-legacy.js` → `worker-fixes.js` → 8 個の `worker-*-fix.js` → `worker.js` を 1 本にまとめる（未使用の `worker-fixes-base.js` は削除済み）。各 fix の中身を、元の関数に入れる。動作が同じことを、まとめる前と後で全テスト + Cross-binary accuracy の数字で確かめる | ファイル数が減り、テストと数字が同じ |
 | legacy の JS | `js/{dataflow,objc,report,types}-legacy.js`、`js/legacy-stack-compat-repair.js` を、誰が import しているかで分ける。使われていないものは消す。使われているものは、使う側に移す | import の図（前と後）を台帳に |
 | patch-studio | `js/ui/patch-studio-model.js` の命令の名前の文字列解析を、WASM の命令の情報（デコーダの export）に置き換える。WASM に必要な export が無ければ、WO-1 に頼む | 文字列解析が 0 |
 | 生成する文書 | MASTER、`docs/ABI.md`、`PROGRESS.md` の数字（export の数、WASM のサイズ、テストの数、ゲートの一覧）を、`tools/docs/gen-facts.mjs` で `docs/generated/facts.json` と Markdown の断片に出し、文書はそれを読む（または CI で「文書の数字 == 生成した数字」を確かめる） | 手書きの数字と実物の差が 0 |

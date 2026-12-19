@@ -12,7 +12,7 @@ import {
   SchedulerCycleError,
   SchedulerDependencyError,
   SchedulerDependencyIdentityError,
-} from './index.js';
+} from './lifecycle-events.js';
 
 export {
   ANALYSIS_PRIORITY,

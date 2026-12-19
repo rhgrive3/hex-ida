@@ -1644,6 +1644,110 @@ struct LoweringCtx {
     return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 3u, elem_ty, pc, blk);
   }
 
+  // PR #10088: A CAS operand with a missing or out-of-range copy source, a
+  // self-reference, or a copy cycle must display __hex_unknown. Inspect the
+  // full chain because follow_copies() stops at malformed and narrowing copies
+  // or its hop limit. Render valid operands from their original IDs.
+  // Regression: test_atomic_cas_fail_closed_and_diag in cpp/tests/test_ir_c_validate_native.cpp.
+  static bool atomic_cas_operand_valid(const IrInst* insts, uint32_t inst_count,
+                                       uint32_t cas_idx, uint32_t cur, bool require_gp_or_sp) {
+    uint32_t slow = cur;
+    uint32_t steps = 0u;
+    for (;;) {
+      if (cur == kNoVal || cur >= inst_count || cur == cas_idx || insts[cur].dead != 0u) return false;
+      const IrInst& inst = insts[cur];
+      if (require_gp_or_sp && inst.reg_class != REG_CLASS_GP && inst.reg_class != REG_CLASS_SP) return false;
+      if (inst.op != OP_COPY) return true;
+      const uint32_t next = inst.src0;
+      if (next == kNoVal || next >= inst_count || next == cur) return false;
+      cur = next;
+      ++steps;
+      if ((steps & 1u) == 0u) {
+        slow = insts[slow].src0;
+        if (cur == slow) return false;
+      }
+    }
+  }
+
+  // Guard LANE3-ATOMIC-CAS-001 (baseline 39f0a3ea):
+  // Admit OP_ATOMIC_CAS to recompile-clean C11/GNU __atomic_compare_exchange_n
+  // only when reg_class, subop, access width, ordering flags, signedness hint,
+  // and all three operands are valid and representable without semantic loss.
+  // Failing inputs (see cpp/tests/test_ir_c_validate_native.cpp):
+  //   - mem_bytes=3 or 16, mem_bytes=0 && width=0, or width < mem_bytes*8
+  //     (baseline widened to uint64_t / unsigned __int128 with validate_ok=1)
+  //   - mem_flags with IR_MEM_VOLATILE / IR_MEM_SIGNED / unknown bits
+  //     (baseline silently dropped unmodeled flags with validate_ok=1)
+  //   - is_signed_hint != 0 (risks sign-extension on widening from 32-bit CAS)
+  //   - subop=ATOMIC_LDXR (0), ATOMIC_LDADD (10), ATOMIC_SWP (18), or any non-CAS
+  //     subop (baseline emitted CAS; ir_ssa.cpp always emits ATOMIC_CAS (19)).
+  //   - src0/src1/src2 == kNoVal, OOB, dead, self-ref, or non-GP/SP
+  //     (baseline fabricated operand 0 with validate_ok=1)
+  //   - reg_class != REG_CLASS_GP (e.g., REG_CLASS_MEM left unmaterialized and
+  //     fell into build_inst_rhs emitting a duplicate __hex_atomic_cas without
+  //     incrementing unhandled_op_count)
+  static bool atomic_cas_sound_for_c(const IrInst* insts, uint32_t inst_count,
+                                     uint32_t idx, uint8_t* out_bytes) {
+    if (out_bytes) *out_bytes = 0u;
+    if (!insts || idx >= inst_count) return false;
+    const IrInst& ins = insts[idx];
+    if (ins.reg_class != REG_CLASS_GP) return false;
+    if (ins.subop != ATOMIC_CAS) return false;
+    if (ins.is_signed_hint != 0u) return false;
+    constexpr uint8_t kSupportedOrderFlags =
+        static_cast<uint8_t>(IR_MEM_ACQUIRE | IR_MEM_RELEASE);
+    if ((ins.mem_flags & static_cast<uint8_t>(~kSupportedOrderFlags)) != 0u) return false;
+    // mem_bytes == 0u with width in {8, 16, 32, 64} matches OP_ATOMIC_RMW and
+    // width-only synthetic callers (e.g., test_e3_explicit_ops_zero_unhandled);
+    // ir_ssa.cpp always sets mem_bytes in {1, 2, 4, 8}.
+    uint8_t bytes = ins.mem_bytes;
+    if (bytes != 0u) {
+      if (bytes != 1u && bytes != 2u && bytes != 4u && bytes != 8u) return false;
+      if (ins.width != 0u) {
+        if ((ins.width != 8u && ins.width != 16u && ins.width != 32u && ins.width != 64u) ||
+            ins.width < static_cast<uint8_t>(bytes * 8u)) {
+          return false;
+        }
+      }
+    } else {
+      if (ins.width != 8u && ins.width != 16u && ins.width != 32u && ins.width != 64u) return false;
+      bytes = static_cast<uint8_t>(ins.width / 8u);
+    }
+    const uint32_t srcs[3] = {ins.src0, ins.src1, ins.src2};
+    for (uint32_t src : srcs) {
+      if (!atomic_cas_operand_valid(insts, inst_count, idx, src, /*require_gp_or_sp=*/true)) return false;
+    }
+    if (out_bytes) *out_bytes = bytes;
+    return true;
+  }
+
+  // Display/diagnostic pseudo-C for OP_ATOMIC_CAS that preserves all known fields
+  // (subop, mem_bytes, width, mem_flags, ptr, expected, desired) and marks unknown
+  // operands explicitly as __hex_unknown while failing closed via unhandled_op_count.
+  CExpr* build_atomic_cas_diag_expr(uint32_t idx, uint32_t depth) const {
+    const IrInst& ins = insts[idx];
+    const uint64_t pc = ins.pc;
+    const uint32_t blk = ins.block;
+    const CType ty = resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, false);
+    if (unhandled_op_count) ++*unhandled_op_count;
+    auto diag_operand = [&](uint32_t raw_id) -> CExpr* {
+      if (depth + 1u >= kMaxExprBuildDepth ||
+          !atomic_cas_operand_valid(insts, inst_count, idx, raw_id, /*require_gp_or_sp=*/false)) {
+        return builder->make_var(hex::StringView("__hex_unknown", 13u), CType::unknown(), pc, blk);
+      }
+      return build_val_expr(raw_id, depth + 1u);
+    };
+    CExpr* args[7] = {
+        builder->make_const_int(ins.subop, CType::u(32u), false, false, pc, blk),
+        builder->make_const_int(ins.mem_bytes, CType::u(32u), false, false, pc, blk),
+        builder->make_const_int(ins.width, CType::u(32u), false, false, pc, blk),
+        builder->make_const_int(ins.mem_flags, CType::u(32u), false, ins.mem_flags != 0u, pc, blk),
+        diag_operand(ins.src0),
+        diag_operand(ins.src1),
+        diag_operand(ins.src2)};
+    return builder->make_call(hex::StringView("__hex_atomic_cas", 16u), args, 7u, ty, pc, blk);
+  }
+
   CExpr* build_atomic_access(uint32_t idx, uint32_t depth) const {
     const IrInst& ins = insts[idx];
     const uint64_t pc = ins.pc;
@@ -4177,6 +4281,9 @@ struct LoweringCtx {
       case OP_ATOMIC_RMW:
         return build_atomic_rmw_expr(idx, depth);
 
+      case OP_ATOMIC_CAS:
+        return build_atomic_cas_diag_expr(idx, depth);
+
       case OP_MEM_LOAD:
       case OP_LOAD: {
         if (vec128_wide && vec128_wide[idx]) return build_q_load(ins, depth);
@@ -4299,7 +4406,6 @@ struct LoweringCtx {
         return builder->make_call(hex::StringView("__hex_pac_op", 12u), args, argc, ty, pc, blk);
       }
 
-      case OP_ATOMIC_CAS:
       case OP_NEON_INTRINSIC:
       case OP_SYS_INTRINSIC: {
         if (ins.op == OP_SYS_INTRINSIC && ins.subop == IR_SYS_SVC) {
@@ -4719,8 +4825,7 @@ struct LoweringCtx {
         if (ins.op == OP_NEON_INTRINSIC && unhandled_op_count) ++*unhandled_op_count;
         // No portable C operator: emit a named intrinsic. The first argument is the
         // decoder sub-op so the exact instruction stays recoverable from the text.
-        const char* fn = (ins.op == OP_ATOMIC_CAS) ? "__hex_atomic_cas"
-                       : (ins.op == OP_NEON_INTRINSIC) ? "__hex_neon_op"
+        const char* fn = (ins.op == OP_NEON_INTRINSIC) ? "__hex_neon_op"
                        : "__hex_sys_op";
         CExpr* args[4];
         uint32_t argc = 0u;
@@ -10428,49 +10533,77 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
       }
     } else if (ins.op == OP_ATOMIC_CAS) {
-      const uint8_t bytes = ins.mem_bytes
-                                ? ins.mem_bytes
-                                : static_cast<uint8_t>((ins.width ? ins.width : 64u) / 8u);
-      const CType elem_ty = ctype_for_mem_bytes(bytes, false, false);
-      const CType ptr_ty = CType::ptr_to(elem_ty);
-
+      uint8_t bytes = 0u;
+      bool cas_sound =
+          LoweringCtx::atomic_cas_sound_for_c(input.insts, inst_count, i, &bytes) &&
+          extra_atomic_decls != nullptr && extra_atomic_count < extra_atomic_cap &&
+          (use_counts[i] == 0u || materialized[i] != 0u);
       char nb[32];
-      const char* prefix = "__cas_exp_";
       uint32_t n = 0u;
-      while (prefix[n] != '\0') { nb[n] = prefix[n]; ++n; }
-      char db[12]; uint32_t nd = 0u; uint32_t v = i;
-      do { db[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u);
-      while (nd > 0u) nb[n++] = db[--nd];
-      const hex::StringView exp_nm = builder.clone_str(hex::StringView(nb, n));
-      if (extra_atomic_decls && extra_atomic_count < extra_atomic_cap) {
-        extra_atomic_decls[extra_atomic_count++] = builder.make_decl(exp_nm, elem_ty, nullptr, {}, ins.pc, b, false);
+      if (cas_sound) {
+        const char* prefix = "__cas_exp_";
+        while (prefix[n] != '\0') { nb[n] = prefix[n]; ++n; }
+        char db[12]; uint32_t nd = 0u; uint32_t v = i;
+        do { db[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u);
+        while (nd > 0u) nb[n++] = db[--nd];
+        nb[n] = '\0';
+        const uint32_t base_n = n;
+        // Checks func_name and params/locals (not TU-level globals/externs).
+        if (name_table_has_name(&name_table, nb, n)) {
+          bool unique_found = false;
+          for (uint32_t sfx = 1u; sfx < 1000u; ++sfx) {
+            uint32_t pos = base_n;
+            nb[pos++] = '_';
+            uint32_t sv = sfx; uint32_t sn = 0u; char sd[12];
+            do { sd[sn++] = static_cast<char>('0' + (sv % 10u)); sv /= 10u; } while (sv != 0u);
+            while (sn > 0u && pos + 1u < sizeof(nb)) nb[pos++] = sd[--sn];
+            nb[pos] = '\0';
+            n = pos;
+            if (!name_table_has_name(&name_table, nb, n)) {
+              unique_found = true;
+              break;
+            }
+          }
+          if (!unique_found) cas_sound = false;
+        }
       }
-
-      CExpr* ptr = lctx.build_atomic_ptr_expr(i, ins.src0, elem_ty, ins.pc, b, 0u);
-      CExpr* cmp_val = builder.make_cast(elem_ty, lctx.build_val_expr(ins.src1, 0u), ins.pc, b);
-      CExpr* new_val = builder.make_cast(elem_ty, lctx.build_val_expr(ins.src2, 0u), ins.pc, b);
-
-      blk_stmts[b][blk_stmt_written[b]++] = builder.make_assign(
-          builder.make_var(exp_nm, elem_ty, ins.pc, b), cmp_val, CASSIGN_EQ, ins.pc, b);
-
-      CExpr* cas_args[6] = {
-          ptr,
-          builder.make_addr_of(builder.make_var(exp_nm, elem_ty, ins.pc, b), ins.pc, b),
-          new_val,
-          builder.make_const_int(0ULL, CType::i(32u), true, false, ins.pc, b),
-          builder.make_var(LoweringCtx::atomic_mem_order_name(ins.mem_flags), CType::u(32u), ins.pc, b),
-          builder.make_var(LoweringCtx::atomic_cas_fail_order_name(ins.mem_flags), CType::u(32u), ins.pc, b)};
-      CExpr* cas_call = builder.make_call(
-          hex::StringView("__atomic_compare_exchange_n", 27u), cas_args, 6u, CType::bool_t(), ins.pc, b);
-
-      if (materialized[i] != 0u && use_counts[i] != 0u) {
-        blk_stmts[b][blk_stmt_written[b]++] = builder.make_expr_stmt(cas_call, ins.pc, b);
-        stmt = builder.make_assign(
-            lctx.make_var_for_inst(i, ins.pc, b),
-            builder.make_var(exp_nm, elem_ty, ins.pc, b), CASSIGN_EQ, ins.pc, b);
+      if (!cas_sound) {
+        CExpr* diag = lctx.build_atomic_cas_diag_expr(i, 0u);
+        if (materialized[i] != 0u && use_counts[i] != 0u) {
+          stmt = builder.make_assign(lctx.make_var_for_inst(i, ins.pc, b), diag, CASSIGN_EQ, ins.pc, b);
+        } else {
+          stmt = builder.make_expr_stmt(diag, ins.pc, b);
+        }
       } else {
-        if (use_counts[i] != 0u) ++res.unhandled_op_count;
-        stmt = builder.make_expr_stmt(cas_call, ins.pc, b);
+        const CType elem_ty = ctype_for_mem_bytes(bytes, false, false);
+        const hex::StringView exp_nm = builder.clone_str(hex::StringView(nb, n));
+        extra_atomic_decls[extra_atomic_count++] = builder.make_decl(exp_nm, elem_ty, nullptr, {}, ins.pc, b, false);
+
+        CExpr* ptr = lctx.build_atomic_ptr_expr(i, ins.src0, elem_ty, ins.pc, b, 0u);
+        CExpr* cmp_val = builder.make_cast(elem_ty, lctx.build_val_expr(ins.src1, 0u), ins.pc, b);
+        CExpr* new_val = builder.make_cast(elem_ty, lctx.build_val_expr(ins.src2, 0u), ins.pc, b);
+
+        blk_stmts[b][blk_stmt_written[b]++] = builder.make_assign(
+            builder.make_var(exp_nm, elem_ty, ins.pc, b), cmp_val, CASSIGN_EQ, ins.pc, b);
+
+        CExpr* cas_args[6] = {
+            ptr,
+            builder.make_addr_of(builder.make_var(exp_nm, elem_ty, ins.pc, b), ins.pc, b),
+            new_val,
+            builder.make_const_int(0ULL, CType::i(32u), true, false, ins.pc, b),
+            builder.make_var(LoweringCtx::atomic_mem_order_name(ins.mem_flags), CType::u(32u), ins.pc, b),
+            builder.make_var(LoweringCtx::atomic_cas_fail_order_name(ins.mem_flags), CType::u(32u), ins.pc, b)};
+        CExpr* cas_call = builder.make_call(
+            hex::StringView("__atomic_compare_exchange_n", 27u), cas_args, 6u, CType::bool_t(), ins.pc, b);
+
+        if (materialized[i] != 0u && use_counts[i] != 0u) {
+          blk_stmts[b][blk_stmt_written[b]++] = builder.make_expr_stmt(cas_call, ins.pc, b);
+          stmt = builder.make_assign(
+              lctx.make_var_for_inst(i, ins.pc, b),
+              builder.make_var(exp_nm, elem_ty, ins.pc, b), CASSIGN_EQ, ins.pc, b);
+        } else {
+          stmt = builder.make_expr_stmt(cas_call, ins.pc, b);
+        }
       }
     } else if (ins.op == OP_MEM_STORE && mem_bytes_of(ins) == 16u) {
       const uint32_t sid = follow_copies(input.insts, inst_count, ins.src1);

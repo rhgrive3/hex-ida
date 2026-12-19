@@ -1081,12 +1081,22 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/validation/issue-10082-polyscan-cycles-regression.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/validation/runtime-size-gate.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
     {
       "path": "tests/validation/wo2-gates.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/validation/worker-fixes-hardening.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

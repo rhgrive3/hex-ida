@@ -3,6 +3,14 @@ import { canonicalIdentityField } from '../arm64/effects/common.js';
 export const ARM64E_EFFECT_DEFAULT_MODE = 'arm64e';
 export const ARM64E_EFFECT_DEFAULT_DATA_ENDIANNESS = 'little';
 
+export const ARM64E_PAUTH_KEYS = Object.freeze({
+  ia: 'APIAKey',
+  ib: 'APIBKey',
+  da: 'APDAKey',
+  db: 'APDBKey',
+  ga: 'APGAKey',
+});
+
 // The ARM64e extension previously rebuilt instruction identity, mode, and
 // endianness with local `String()` coercion, so an Array, a custom-toString
 // object, or a number collapsed into a canonical-looking identity and reached

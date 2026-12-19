@@ -9,3 +9,4 @@ export { showField } from './ui/panels/field-access.js';
 export { showDataTables } from './ui/panels/schema-recovery.js';
 export { showSearch } from './ui/panels/search.js';
 export { showCandidates, showOverview } from './ui/panels/investigation.js';
+export { showSettings } from './ui/panels/settings.js';
