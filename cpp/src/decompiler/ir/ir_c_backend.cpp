@@ -2002,7 +2002,7 @@ struct LoweringCtx {
     // #10016: STR X19,[SP,#8] before an opaque BL may be a padded
     // argument, even at a known SP. Keep the store AND annotate the call.
     // See test_pr_bbsvd_padded_saved_reg_stack_arg_and_control.
-    const bool simd_unknown = (!site || !site->has_proto) &&
+    const bool simd_unknown = (!site || !site->has_arg_proto()) &&
         (insts[idx].call_arg_flags & IR_CALL_ARG_MISSING_WIDE) != 0u;
     const bool result_unknown = site && site->indirect_result_unknown;
     bool narrowed_wide_simd = false;
@@ -2332,7 +2332,7 @@ struct LoweringCtx {
           lc->expected_arg_count > kMaxObjcMsgArgs) {
         return unknown_objc_call();
       }
-      const bool has_objc_proto = site && site->has_proto;
+      const bool has_objc_proto = site && site->has_arg_proto();
       if (site) {
         if (site->variadic_order_unknown ||
             site->variadic_extent_unknown || site->variadic_arg_count != 0u ||
@@ -2441,7 +2441,7 @@ struct LoweringCtx {
     uint32_t arg_src[kMaxCArgBuf];
     for (uint32_t k = 0u; k < kMaxCArgBuf; ++k) arg_src[k] = kNoVal;
     uint32_t argc = 0u;
-    if (site && site->has_proto) {
+    if (site && site->has_arg_proto()) {
       bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
       if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
       using RetKind = hex::decomp::ir::CallReturnKind;
@@ -2593,7 +2593,7 @@ struct LoweringCtx {
       if ((site->proto_inferred || site->callee_inferred) && guessed_call_count) ++(*guessed_call_count);
     } else {
       bool counted_guessed = false;
-      if ((!site || !site->has_proto || site->unprototyped_stack_args_unknown) &&
+      if ((!site || !site->has_arg_proto() || site->unprototyped_stack_args_unknown) &&
           guessed_call_count) {
         ++(*guessed_call_count);
         counted_guessed = true;
@@ -2768,8 +2768,8 @@ struct LoweringCtx {
       return t;
     };
 
-    bool has_variadic_arg = site && site->has_proto && site->variadic_arg_count > 0u;
-    if (site && site->has_proto && !has_variadic_arg) {
+    bool has_variadic_arg = site && site->has_arg_proto() && site->variadic_arg_count > 0u;
+    if (site && site->has_arg_proto() && !has_variadic_arg) {
       for (uint32_t a = 0u; a < site->arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
         if (site->abi.args[a].is_variadic_anonymous) {
           has_variadic_arg = true;
@@ -2777,11 +2777,11 @@ struct LoweringCtx {
         }
       }
     }
-    const bool known_variadic = site && site->has_proto && (site->is_variadic || has_variadic_arg);
+    const bool known_variadic = site && site->has_arg_proto() && (site->is_variadic || has_variadic_arg);
     const bool variadic_fixed_short = known_variadic && site->fixed_param_count > argc;
     // A proven nonvariadic scalar signature is a real declaration, not a
     // guessed function-pointer cast with a fictitious uint64_t return.
-    bool known_scalar_proto = site && site->has_proto && !site->proto_inferred &&
+    bool known_scalar_proto = site && site->has_arg_proto() && !site->proto_inferred &&
         !known_variadic && !site->abi.uses_x8_sret && !site->abi.ret.is_aggregate &&
         argc == site->arg_count && argc <= hex::abi::kMaxClassifierArgs;
     bool requires_scalar_proto = false;
@@ -2966,7 +2966,7 @@ struct LoweringCtx {
               arg->type.custom_name == hex::StringView("hex_vec128_t", 12u)) has_vector128_arg = true;
         }
       }
-      if (!site || !site->has_proto) {
+      if (!site || !site->has_arg_proto()) {
         if ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) {
           // #10016 (corpus 2991, test_aapcs64_x8_mixed_entry_and_captured_bank):
           // When pass_entry_vectors + bridge_vec_mask transfers wide vector args
@@ -3011,13 +3011,13 @@ struct LoweringCtx {
           if (unknown_arg_count) ++*unknown_arg_count;
         }
       } else if ((has_f32_arg || has_scalar128_arg ||
-                  ((!site || !site->has_proto) && has_wide128_arg)) &&
+                  ((!site || !site->has_arg_proto()) && has_wide128_arg)) &&
                  !has_unknown_arg_type) {
         // Preserve a typed call when float or scalar 128-bit args are passed,
         // because CPrinter emits unprototyped extern declarations (`extern ret fn();`)
         // where default argument promotion would promote float -> double.
         need_typed_unproto_cast = true;
-      } else if (site && site->has_proto && (has_f32_arg || has_scalar128_arg) && has_unknown_arg_type) {
+      } else if (site && site->has_arg_proto() && (has_f32_arg || has_scalar128_arg) && has_unknown_arg_type) {
         fail_closed_unproto_decl = true;
         if (unknown_arg_count) ++*unknown_arg_count;
       }
@@ -3054,7 +3054,7 @@ struct LoweringCtx {
       }
       if (self_fp_widths) {
         bool canonical = argc == self_gp + self_fp;
-        if (site && site->has_proto) {
+        if (site && site->has_arg_proto()) {
           using Kind = hex::decomp::ir::CallArgBindingKind;
           canonical = canonical && site->arg_count == argc;
           for (uint32_t k = 0u; canonical && k < argc; ++k) {
@@ -3070,7 +3070,7 @@ struct LoweringCtx {
           // omitted trailing FP/vector params is padded with typed placeholders
           // after parameter finalization (failing closed at self_arity != pi if
           // alignment cannot complete).
-          if (display_abi_gaps && (!site || !site->has_proto)) {
+          if (display_abi_gaps && (!site || !site->has_arg_proto())) {
             ++deferred_display_self_unk;
           } else if (unknown_arg_count) {
             ++*unknown_arg_count;
@@ -5795,7 +5795,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             seed_phi(call_site->bridge_overrides->gp_vals[r]);
       }
     }
-    if (call_site && call_site->has_proto) {
+    if (call_site && call_site->has_arg_proto()) {
       if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) seed_phi(ins.src0);
       uint32_t bound_pieces = 0u;
       if (call_site->abi.uses_x8_sret && call_site->sret_value_id != kNoVal) {
@@ -5996,7 +5996,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         saved_receiver = id;
       }
     }
-    if (call_site && call_site->has_proto) {
+    if (call_site && call_site->has_arg_proto()) {
       if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) bump_use(ins.src0);
       uint32_t bound_pieces = 0u;
       if (call_site->abi.uses_x8_sret && call_site->sret_value_id != kNoVal) {
@@ -8358,7 +8358,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
         if ((u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL)) {
           const SsaCallSite* site = find_call_site(input.call_abi, i);
-          if (site && site->has_proto && !site->variadic_order_unknown && !site->variadic_extent_unknown) {
+          if (site && site->has_arg_proto() && !site->variadic_order_unknown && !site->variadic_extent_unknown) {
             for (uint32_t a = 0u; a < site->arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
               const auto& b = site->abi.args[a];
               const bool safe_arg = (b.reg_count == 1u && b.bits <= 64u && !b.is_aggregate && !b.is_hva);
@@ -8372,7 +8372,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             if (u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u)) clear_id(u.src0);
             continue;
           }
-          if ((!site || !site->has_proto) &&
+          if ((!site || !site->has_arg_proto()) &&
               (u.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) == 0u) {
             auto is_proven_scalar_lo64_def = [&](auto& self, uint32_t raw_id, uint32_t depth) -> bool {
               if (depth > 16u || raw_id == kNoVal || raw_id >= inst_count) return false;
@@ -8893,7 +8893,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     auto proven_guessed_q_arg = [&](uint32_t raw_id) -> bool {
       if (!call_op || self_wide_call || objc_wide_call ||
-          (wide_site && wide_site->has_proto) ||
+          (wide_site && wide_site->has_arg_proto()) ||
           raw_id >= inst_count) return false;
       const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
       if (id >= inst_count || vec128_wide[id] == 0u ||
@@ -8987,7 +8987,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                       (w.op == OP_CALL || (w.op == OP_TAILCALL && w.subop == 0u)) &&
                       w.imm == input.code_begin;
                   const SsaCallSite* csite = find_call_site(input.call_abi, j);
-                  if (!is_self && !(csite && csite->has_proto)) continue;
+                  if (!is_self && !(csite && csite->has_arg_proto())) continue;
                 }
                 return false;
               }
@@ -9189,7 +9189,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               ? find_call_site(input.call_abi, i)
               : nullptr;
       auto is_proven_vec_call_arg = [&](uint32_t raw_arg) -> bool {
-        if (!site || !site->has_proto) return false;
+        if (!site || !site->has_arg_proto()) return false;
         const uint32_t max_args = (site->arg_count < hex::abi::kMaxClassifierArgs)
                                       ? site->arg_count
                                       : hex::abi::kMaxClassifierArgs;

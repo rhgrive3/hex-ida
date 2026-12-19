@@ -3073,6 +3073,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             ((rm.ret.kind == ReturnKind::GPR1 && rm.ret.reg_count == 1u) ||
              (rm.ret.kind == ReturnKind::GPR2 && rm.ret.reg_count == 2u))) {
           s.has_proto = true;
+          s.gp_return_only = true;
           s.ret_declared = true;
           s.abi = rm;
           s.abi.call_inst_id = i;
@@ -8951,7 +8952,7 @@ HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaC
   for (uint32_t i = 0u; i < table.count; ++i) {
     const SsaCallSite& s = table.sites[i];
     if (s.call_inst_id >= fn.num_insts) continue;
-    if (!s.has_proto) {
+    if (!s.has_arg_proto()) {
       if (table.resume_bytes) continue;
       // #10016 test_x8_local_result_binding. With a 1536-byte local
       // frame Clang's zero-init memset overwrites X1/X2 before BL. Keep
@@ -9053,7 +9054,7 @@ uint32_t build_type_call_site_meta(const SsaCallAbiTable& table, const char* con
     m.inst_id = s.call_inst_id;
     m.callee_name = callee_names ? callee_names[i] : nullptr;
     m.callee_name_len = m.callee_name && callee_name_lens && i < callee_name_lens_count ? callee_name_lens[i] : 0u;
-    const uint32_t cnt = s.has_proto ? (s.arg_count < HEX_TIL1_MAX_ARITY ? s.arg_count : HEX_TIL1_MAX_ARITY) : 0u;
+    const uint32_t cnt = s.has_arg_proto() ? (s.arg_count < HEX_TIL1_MAX_ARITY ? s.arg_count : HEX_TIL1_MAX_ARITY) : 0u;
     m.arg_count = cnt;
     for (uint32_t a = 0u; a < HEX_TIL1_MAX_ARITY; ++a) {
       m.arg_ssa_ids[a] = (a < cnt) ? s.arg_value_ids[a] : kNoVal;

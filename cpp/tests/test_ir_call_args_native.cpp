@@ -730,11 +730,13 @@ static void test_variadic_proto_binding_and_call_args() {
 
 static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const char* name,
                                   HexStatus expected = HEX_OK,
-                                  IrV2OutputIntent intent = IrV2OutputIntent::Display) {
+                                  IrV2OutputIntent intent = IrV2OutputIntent::Display,
+                                  const SsaCallProtoLookup* protos = nullptr) {
   hex::Arena out_arena, scratch_arena;
   out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
   scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
   IrV2Inputs in{};
+  in.protos = protos;
   in.words = prog;
   in.word_count = count;
   in.base_addr = kBase;
@@ -1077,6 +1079,39 @@ static void test_unprototyped_args_preserve_q_candidate() {
   CHECK(res.text != nullptr && std::strstr(res.text, "hex_vec128_t") != nullptr);
 }
 
+// #9993 review 4987848667. A declaration for X0 or X0:X1 alone says
+// nothing about whether the callee needs the unresolved vector argument.
+static void check_gp_return_only_simd_gap(const uint32_t* prog, uint32_t count, uint64_t target) {
+  struct Result { uint64_t target; uint32_t bits; };
+  for (uint32_t bits : {64u, 128u}) {
+    Result result{target, bits};
+    SsaCallProtoLookup lookup{[](void* user, uint64_t addr, uint32_t, CallPrototype* out) {
+      const auto& r = *static_cast<const Result*>(user);
+      if (addr != r.target) return false;
+      *out = CallPrototype{};
+      out->has_return = true;
+      out->ret = t_int(r.bits == 64u ? "int64_t" : "__int128", r.bits);
+      out->ret.alignment = r.bits / 8u;
+      out->fixed_param_count = -1;
+      return true;
+    }, &result};
+    const auto d = decompile_words(prog, count, "gp_only", HEX_OK, IrV2OutputIntent::Display, &lookup);
+    CHECK(d.validate.ok && d.validate.unknown_arg_count > 0u);
+    CHECK(d.validate.annotated_arg_count == d.validate.unknown_arg_count);
+    CHECK(str_contains(d.text, d.text_len, "/* unresolved SIMD argument */"));
+    CHECK((d.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    const auto r = decompile_words(prog, count, "gp_only", HEX_ERR_UNSUPPORTED,
+                                   IrV2OutputIntent::Recompile, &lookup);
+    // IRV2_VALIDATE may retain rejected text for diagnostics.
+    CHECK(!r.validate.ok && r.failed_stage == IRV2_VALIDATE && r.loss_flags != 0u);
+    CHECK(r.validate.annotated_arg_count == 0u);
+    if (target == kBase + 0x50u) {
+      CHECK(r.validate.unknown_arg_count > 0u);
+      CHECK((r.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+    }
+  }
+}
+
 // #10016, reduced from corpus idx 1052. Q0 reaches the second BL on
 // only one path. The other contains an opaque call that clobbers it.
 static void test_missing_wide_candidate_at_join() {
@@ -1089,6 +1124,7 @@ static void test_missing_wide_candidate_at_join() {
       enc_movz_x(0u, 0u),
       enc_ret(),
   };
+  check_gp_return_only_simd_gap(prog, 7u, kBase + 0x50u);
   const auto disp = decompile_words(prog, 7u, "maybe_vector");
   CHECK(disp.validate.ok && disp.validate.unknown_arg_count > 0u);
   CHECK(disp.validate.unknown_arg_count == disp.validate.annotated_arg_count);
@@ -1734,6 +1770,8 @@ static void test_display_narrowed_unprototyped_wide_simd_arg() {
       0x14000001u, 0xaa0003f4u, 0xaa1303e0u, 0x97b401a8u, 0xaa1403e0u, 0x94478bf4u
   };
   const uint32_t n = static_cast<uint32_t>(sizeof(prog) / sizeof(prog[0]));
+  // The call at the join targets sub_100158.
+  check_gp_return_only_simd_gap(prog, n, kBase + 0x158u);
   const auto disp = decompile_words(prog, n, "narrowed_wide_simd");
   CHECK(disp.validate.ok && disp.validate.unknown_arg_count > 0u);
   CHECK(disp.validate.unknown_arg_count == disp.validate.annotated_arg_count);

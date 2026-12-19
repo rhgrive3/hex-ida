@@ -106,6 +106,11 @@ struct SsaCallSite {
   // has_proto stays false and the arguments stay inferred (PR #10016 review
   // thread 4838360598).
   bool ret_only_bound;
+  // #9993 review 4987848667: a declared X0/X1 result keeps its binding
+  // but is not proof of input arity or register classes. See
+  // test_missing_wide_candidate_at_join (Q0 on only one predecessor).
+  bool gp_return_only;
+  bool has_arg_proto() const { return has_proto && !gp_return_only; }
   bool partial;                        // no proto, or some arg/ret value could not be bound
   hex::decomp::ir::IrCallSiteMaterialization abi;   // valid when has_proto
   uint32_t arg_count;
