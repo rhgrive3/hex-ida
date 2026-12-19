@@ -440,6 +440,7 @@ struct CFuncAst {
   bool resume_physical_error = false;  // Unsaved X21 in the AAPCS64 helper bank.
   uint16_t resume_fp_depth = 0u;  // Nonzero for FP/LR below the GP save area.
   bool resume_odd_error_frame = false;
+  bool resume_dual_error = false;
   bool resume_allocated_error = false;
   uint32_t resume_saved_gp = 0u;
   uint16_t resume_saved_off[10] = {};

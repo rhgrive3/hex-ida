@@ -2348,7 +2348,8 @@ class CPrinter {
         return !oom_ && !truncated_;
       });
       if ((func.resume_error_slot || func.resume_error_carrier_slot || func.resume_physical_error) &&
-          resume_error_reads_ != ((func.resume_odd_error_frame || func.resume_outgoing_error || func.resume_allocated_error) ? 0u : 1u))
+          resume_error_reads_ != ((func.resume_odd_error_frame || func.resume_outgoing_error || func.resume_allocated_error) ? 0u :
+                                  (func.resume_dual_error ? 2u : 1u)))
         declaration_conflict_ = true;
       if (func.resume_sites && func.resume_general && resume_emit_seq_ != resume_emit_total_) {
         declaration_conflict_ = true;
@@ -2979,6 +2980,18 @@ class CPrinter {
          f.resume_bytes != 32u || f.resume_pair_offs[0] || f.resume_pairs[0][0] != 19u ||
          f.resume_pairs[0][1] != 20u || f.resume_fp_pair_count || !f.resume_no_caller_stack))
       return false;
+    // #10016, test_resume_two_error_checks. X28 is a bank-only
+    // placeholder for the padding next to the lone save. Never spill
+    // into it or expose the padding as an incoming register.
+    if (f.resume_dual_error) {
+      if (carrier < 14u || f.resume_receiver_slot < 14u || f.resume_count < 3u ||
+          !f.resume_pair_count || f.resume_pairs[0][1] != 28u || f.resume_pair_offs[0] != 16u ||
+          (f.arm64_stack_saved_gp & (1u << 28u))) return false;
+      uint32_t captures = 0u;
+      for (uint32_t i = 0u; i < f.resume_count; ++i)
+        if (f.resume_sites[i].capture_error) ++captures;
+      if (captures != 2u) return false;
+    }
     if (f.resume_odd_error_frame &&
         (carrier < 14u || f.resume_receiver_slot < 14u || f.resume_count != 2u ||
          f.resume_pair_count < 2u || f.resume_pair_offs[0] || f.resume_pairs[0][1] != 28u ||
@@ -3720,7 +3733,7 @@ class CPrinter {
       return !t.ptr_depth && (t.kind == CTYPE_UINT || t.kind == CTYPE_INT) && t.width_bits == 128u;
     };
     const uint32_t usable_gp_spills = reg_spills - (resume_x20_reserved_slot_ ? 1u : 0u) -
-        (carrier ? 1u : 0u) - (f.resume_odd_error_frame ? 1u : 0u);
+        (carrier ? 1u : 0u) - ((f.resume_odd_error_frame || f.resume_dual_error) ? 1u : 0u);
     const uint32_t usable_fp_spills = static_cast<uint32_t>(f.resume_fp_pair_count) * 2u;
     const uint32_t usable_reg_spills = usable_gp_spills + usable_fp_spills;
     const uint32_t frame_headroom_slots = f.resume_bytes <= 4080u ? (4080u - f.resume_bytes) / 8u : 128u;
@@ -4011,6 +4024,12 @@ class CPrinter {
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
         const uint32_t a = f.resume_pairs[p][0], b = f.resume_pairs[p][1];
         const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_pair_offs[p];
+        if (f.resume_dual_error && !p) {
+          emit_c("        \"str x"); emit_u64_dec(a); emit_c(",[x29,#-"); emit_u64_dec(fp_neg);
+          emit_c("]\\n.cfi_offset x"); emit_u64_dec(a); emit_c(", -");
+          emit_u64_dec(extra + fp_neg + 16u); emit_c("\\n\"\n");
+          continue;
+        }
         if (f.resume_allocated_error) {
           emit_c("        \"str x19,[x29,#-16]\\n.cfi_offset x19, -32\\n\"\n");
           continue;
@@ -4160,7 +4179,7 @@ class CPrinter {
       // outer stub will save these registers again. Keep the scalar GP
       // result in X0 and restore the inner bank before releasing it,
       // otherwise the private C body's arguments leak into later calls.
-      if ((f.resume_recursive_gp || f.resume_record_q_offset) && !opts_.forward_joined_result) {
+      if ((f.resume_recursive_gp || f.resume_record_q_offset || f.resume_dual_error) && !opts_.forward_joined_result) {
         emit_c("        \"ldr x1,[sp,#8]\\nldp x2,x3,[sp,#16]\\nldp x4,x5,[sp,#32]\\n"
                "ldp x6,x7,[sp,#48]\\nldr x8,[sp,#64]\\n\"\n"
                "        \"ldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]\\n"
@@ -4195,6 +4214,11 @@ class CPrinter {
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
         const uint32_t a = f.resume_pairs[p][0], b = f.resume_pairs[p][1];
         const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_pair_offs[p];
+        if (f.resume_dual_error && !p) {
+          emit_c("        \"ldr x"); emit_u64_dec(a); emit_c(",[x29,#-"); emit_u64_dec(fp_neg);
+          emit_c("]\\n.cfi_restore x"); emit_u64_dec(a); emit_c("\\n\"\n");
+          continue;
+        }
         if (f.resume_allocated_error) {
           emit_c("        \"ldr x19,[x29,#-16]\\n.cfi_restore x19\\n\"\n");
           continue;
@@ -4474,14 +4498,14 @@ class CPrinter {
       }
       const uint32_t reg_spills = static_cast<uint32_t>(cur_func_->resume_pair_count) * 2u;
       const uint32_t usable_gp_spills = reg_spills - (resume_x20_reserved_slot_ ? 1u : 0u) -
-          (cur_func_->resume_error_carrier_slot ? 1u : 0u) - (cur_func_->resume_odd_error_frame ? 1u : 0u);
+          (cur_func_->resume_error_carrier_slot ? 1u : 0u) - ((cur_func_->resume_odd_error_frame || cur_func_->resume_dual_error) ? 1u : 0u);
       const uint32_t usable_fp_spills =
           resume_use_fp_spills_ ? static_cast<uint32_t>(cur_func_->resume_fp_pair_count) * 2u : 0u;
       const uint32_t usable_reg_spills = usable_gp_spills + usable_fp_spills;
       auto spill_bank_slot = [&](uint32_t k) -> uint32_t {
         if (k < usable_gp_spills) {
           uint32_t slot = 12u + k;
-          if (cur_func_->resume_odd_error_frame && slot >= 13u) ++slot;
+          if ((cur_func_->resume_odd_error_frame || cur_func_->resume_dual_error) && slot >= 13u) ++slot;
           const uint32_t carrier = cur_func_->resume_error_carrier_slot;
           if (carrier && carrier < resume_x20_reserved_slot_ && slot >= carrier) ++slot;
           if (resume_x20_reserved_slot_ && slot >= resume_x20_reserved_slot_) ++slot;

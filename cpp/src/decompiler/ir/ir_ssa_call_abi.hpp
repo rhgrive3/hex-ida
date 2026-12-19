@@ -202,6 +202,7 @@ struct SsaCallAbiTable {
   // A zeroed X21 tested after a direct BL is a possible Swift error
   // result, even for an untyped function in a default AAPCS64 corpus.
   uint64_t error_test_pc = 0u;
+  uint64_t second_error_test_pc = 0u;  // Second checked Swift transfer sharing the same carrier.
   uint64_t cleanup_pc = 0u;
   uint16_t receiver_offset = 0u;
   uint16_t cleanup_offset = 0u;

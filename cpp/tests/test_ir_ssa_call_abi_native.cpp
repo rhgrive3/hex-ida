@@ -18790,6 +18790,123 @@ static void test_resume_swift_error_carrier() {
   }
 }
 
+// #10016, reduced from 1523. The first STP both clears an output slot
+// and saves a single GP. Both throwing calls copy X21 to X19, which
+// must survive the common cleanup even when cleanup overwrites X21.
+static void test_resume_two_error_checks() {
+  uint32_t words[] = {
+      enc_sub_sp(64u), enc_stp_x_off(31u, 22u, 31u, 8u),
+      enc_stp_x_off(20u, 19u, 31u, 32u), enc_stp_x_off(29u, 30u, 31u, 48u),
+      enc_add_x_sp(29u, 48u), enc_mov_x(22u, 1u), enc_mov_x(20u, 0u),
+      enc_str_x_sp(31u, 0u), enc_add_x_sp(0u, 0u), enc_bl(256),
+      enc_mov_x(19u, 21u), 0xb4000135u, // cbz x21,second
+      enc_ldr_x_sp(0u, 8u), enc_bl(512), enc_mov_x(21u, 19u),
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_ldp_x_off(20u, 19u, 31u, 32u),
+      enc_ldr_x_sp(22u, 16u), enc_add_sp(64u), enc_ret(),
+      enc_mov_x(21u, 19u), enc_mov_x(0u, 22u), enc_bl(768),
+      enc_mov_x(19u, 21u), 0xb4fffed5u, 0x17fffff3u // cbz x21,done / b cleanup
+  };
+  auto run = [&](IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "two_checks";
+    in.name_len = std::strlen(in.name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+  IrV2Result r{};
+  CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.validate.ok && r.text);
+  CHECK(std::strstr(r.text, "str x22,[x29,#-32]"));
+  CHECK(!std::strstr(r.text, "stp x22, x28,[x29"));
+  const char* probe = R"asm(
+.text
+.globl _start, FIRST, sub_100834, sub_100C58
+_start:
+  mov x19,#19
+  mov x20,#20
+  mov x21,#0
+  mov x22,#22
+  mov x23,sp
+  mov x0,#91
+  mov x1,#92
+  bl two_checks
+  cmp sp,x23
+  b.ne fail
+  cmp x0,#41
+  b.ne fail
+  cmp x19,#19
+  b.ne fail
+  cmp x20,#20
+  b.ne fail
+  cmp x22,#22
+  b.ne fail
+#if BEFORE
+  cmp x21,#17
+#else
+  cmp x21,#27
+#endif
+  b.ne fail
+  mov x0,#0
+  b quit
+FIRST:
+  cmp x20,#91
+  b.ne fail
+  cbnz x21,fail
+  cmp sp,x0
+  b.ne fail
+  ldp x9,x10,[sp]
+  cbnz x9,fail
+  cbnz x10,fail
+  mov x9,#61
+  str x9,[sp,#8]
+  mov x21,#BEFORE
+  ret
+sub_100C58:
+  cbnz x21,fail
+  cmp x0,#92
+  b.ne fail
+  mov x21,#27
+  ret
+sub_100834:
+  cmp x0,#61
+  b.ne fail
+  cmp x20,#91
+  b.ne fail
+  mov x21,#202
+  mov x0,#41
+  ret
+fail:
+  mov x0,#1
+quit:
+  mov x8,#93
+  svc #0
+)asm";
+  run_entry_probe(r.text, probe, false, "sub_100424");
+  run_entry_probe(r.text, probe, true, "sub_100424");
+  IrV2Result display{};
+  CHECK(run(IrV2OutputIntent::Display, display) == HEX_OK && display.text &&
+        !std::strstr(display.text, "hex_bank["));
+  auto reject = [&](uint32_t i, uint32_t bad) {
+    const uint32_t saved = words[i];
+    words[i] = bad;
+    IrV2Result neg{};
+    CHECK(run(IrV2OutputIntent::Recompile, neg) == HEX_ERR_UNSUPPORTED && !neg.validate.ok);
+    words[i] = saved;
+  };
+  reject(5u, enc_mov_x(28u, 1u)); // padding must never stand in for a saved X28
+  reject(10u, enc_mov_x(19u, 20u)); // wrong first capture
+  reject(17u, enc_ldr_x_sp(22u, 24u)); // padding, not the saved GP
+  reject(20u, enc_mov_x(21u, 20u)); // wrong second restore
+  reject(23u, enc_mov_x(22u, 21u)); // wrong second capture
+  reject(24u, 0xb4fffef5u); // branch past X21 restore
+}
+
 // #10016, reduced from 1828. A direct call receives a local record in X0
 // and an unmodified X20. Only a successful X21 test copies its fields back.
 static void test_resume_receiver_record() {
@@ -18943,6 +19060,7 @@ static void test_reuse_call_table_for_leaf() {
 int main() {
   test_reuse_call_table_for_leaf();
   test_resume_receiver_record();
+  test_resume_two_error_checks();
   test_resume_swift_error_carrier();
   test_resume_conditional_self_bank();
   test_resume_x8_sp_copy_on_one_edge();

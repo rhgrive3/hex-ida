@@ -5847,6 +5847,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // which occupies the exact same 16-byte slot as `stp xA, xB, [x29, #-(save_bytes - 16)]`.
     bool has_split_str_stur = false;
     bool odd_error_frame = false;
+    bool dual_error = false;
+    uint32_t dual_exit = 0u;
     auto is_gp_move = [](const auto& d, uint32_t dst, uint32_t src) {
       return d.kind == DEC_LOGIC_REG && d.width == 64u && !d.flags &&
           d.subop == 4u && !d.aux && d.rn == 31u && d.rd == dst && d.rm == src;
@@ -5919,6 +5921,23 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       fsize = -base;
       if (fsize < 32 || fsize > 4080 || (fsize % 16) != 0) return 0u;
       uint32_t stp_start = prol_start + 1u;
+      // #10016, test_resume_two_error_checks. STP XZR,Xn,[SP,#8]
+      // zeros a local output and saves Xn at +16. Reserve a bank lane
+      // beside Xn without touching the padding at +24. Accept only after
+      // the paired error transfers and lone LDR restore are proven below.
+      const auto& first_save = fn.dec[stp_start];
+      if (!prol_start && k >= 3u && first_save.kind == DEC_STP &&
+          !first_save.subop && !first_save.flags && first_save.width == 64u &&
+          first_save.addr_mode == ADDR_SIGNED_OFFSET && first_save.rn == 31u &&
+          first_save.rd == 31u && first_save.rm >= 22u && first_save.rm < 28u &&
+          first_save.imm_s == 8) {
+        dual_error = true;
+        all_pairs[0][0] = first_save.rm;
+        all_pairs[0][1] = 28u;
+        all_pair_offs[0] = 16u;
+        total_pairs = 1u;
+        ++stp_start;
+      }
       if (prol_start + 4u <= fn.word_count && fn.dec[prol_start + 1u].kind == DEC_MEM_STORE &&
           !fn.dec[prol_start + 1u].flags && fn.dec[prol_start + 1u].width == 64u &&
           fn.dec[prol_start + 1u].rn == 31u &&
@@ -6487,7 +6506,18 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         }
         return matched == ((1u << total_pairs) - 1u);
       }
-      for (uint32_t j = 0u; j < total_pairs; ++j) {
+      if (dual_error) {
+        if (dual_exit || end_idx <= total_pairs + 2u || !fn.insn_to_blk ||
+            fn.insn_to_blk[end_idx - total_pairs - 2u] != fn.insn_to_blk[end_idx] ||
+            fn.dec[end_idx].rn != 30u) return false;
+        const auto& lone = fn.dec[end_idx - 2u];
+        if (lone.kind != DEC_MEM_LOAD || lone.width != 64u || lone.flags ||
+            lone.addr_mode != ADDR_UNSIGNED_OFFSET || lone.rn != 31u ||
+            lone.rd != all_pairs[0][0] || lone.imm_s != 16) return false;
+        dual_exit = end_idx - total_pairs - 2u;
+        matched = 1u;
+      }
+      for (uint32_t j = 0u; j < total_pairs - (dual_error ? 1u : 0u); ++j) {
         const auto& d = fn.dec[end_idx - 1u - total_pairs + j];
         if (d.kind != DEC_LDP || d.subop || d.width != 64u || d.rn != 31u ||
             d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) return false;
@@ -7192,7 +7222,100 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       carrier_test = test;
       return true;
     };
-    const bool unverified_carrier = !notify_pc && !verify_error_carrier() && has_error_capture;
+    // #10016, test_resume_two_error_checks. Both BLs publish Swift
+    // errors into X19 with MOV X19,X21 and immediately test X21. An
+    // intervening cleanup BL may destroy X21. The common epilogue must
+    // restore it from X19, and no edge may enter a partial transfer.
+    uint32_t second_test = 0u;
+    auto verify_two_checks = [&]() -> bool {
+      const uint32_t fp = total_pairs + 1u;
+      if (!dual_exit || !fn.insn_to_blk || !x20_saved || fp_pair_count ||
+          fp >= dual_exit || fn.dec[fp].kind != DEC_FP_FROM_SP || fn.dec[fp].imm_s != fsize - 16 ||
+          !no_caller_stack || has_any_self_call || has_any_tailcall || fn.ret_abi_ambiguous ||
+          error_test || !fn.has_ret_val || fn.ret_width != 64u || fn.ret_is_fp || fn.hfa_count ||
+          fn.ret_gp_x1 != kNoVal ||
+          (seen_saved_regs & (1u << 21u)) || !has_unresolved_gap) return false;
+      for (uint32_t j = 2u; j < 2u * gp_pairs; ++j)
+        if (pairs[j / 2u][j % 2u] == 19u) carrier_slot = static_cast<uint8_t>(12u + j);
+      if (!carrier_slot) return false;
+      auto mov = [](const DecInsn& d, uint32_t dst, uint32_t src) {
+        return d.kind == DEC_LOGIC_REG && d.width == 64u && !d.flags &&
+            d.subop == 4u && !d.aux && d.rn == 31u && d.rd == dst && d.rm == src;
+      };
+      auto protected_reg = [](uint32_t r) {
+        return r == 19u || r == 20u || r == 21u || r == 28u || r == 29u || r == 30u;
+      };
+      if (!mov(fn.dec[dual_exit], 21u, 19u)) return false;
+      bool receiver = false;
+      uint32_t restore = 0u, calls = 0u;
+      for (uint32_t i = fp + 1u; i < fn.word_count; ++i) {
+        const auto& d = fn.dec[i];
+        if (i == dual_exit) {
+          if (restore || !carrier_test) return false;
+          i += total_pairs + 2u;  // separately verified through RET
+          continue;
+        }
+        if (mov(d, 20u, 0u)) {
+          if (calls || receiver || fn.insn_to_blk[i]) return false;
+          receiver = true;
+          continue;
+        }
+        if (mov(d, 21u, 19u)) {
+          if (restore || !carrier_test || second_test) return false;
+          restore = i;
+          continue;
+        }
+        if (d.kind == DEC_BL) {
+          uint32_t c = 0u;
+          while (c < k && fn.insts[sites[c].call_inst_id].pc != d.pc) ++c;
+          if (c == k || !receiver || i + 1u >= fn.word_count) return false;
+          const auto id = sites[c].call_inst_id;
+          const auto* snap = scratch.call_snap_by_inst[id];
+          if (!snap || fn.insts[id].op != OP_CALL || snap->gp[20] >= id) return false;
+          const auto& ctx = fn.insts[snap->gp[20]];
+          if (ctx.op != OP_PARAM || ctx.slot != kSlotX0 || ctx.width != 64u) return false;
+          plan[c].receiver_written = !calls;
+          if (!calls || restore) {
+            if ((!calls && fn.insn_to_blk[i]) ||
+                (restore && fn.insn_to_blk[restore] != fn.insn_to_blk[i]) ||
+                i + 2u >= fn.word_count || fn.insn_to_blk[i] != fn.insn_to_blk[i + 2u] ||
+                !mov(fn.dec[i + 1u], 19u, 21u)) return false;
+            const auto& check = fn.dec[i + 2u];
+            if (check.kind != DEC_CBZ || check.width != 64u || check.rd != 21u ||
+                check.target_idx >= fn.word_count || check.target_idx <= (restore ? carrier_test : i + 2u) ||
+                !check.pc) return false;
+            plan[c].capture_error = true;
+            if (!calls) carrier_test = i + 2u;
+            else second_test = i + 2u;
+            restore = 0u;
+            i += 2u;
+          } else if (i + 1u != dual_exit &&
+                     (fn.dec[i + 1u].kind != DEC_B || fn.dec[i + 1u].target_idx != dual_exit)) {
+            return false;
+          }
+          ++calls;
+          continue;
+        }
+        if (restore && !(d.rd < 8u && mov(d, d.rd, d.rm))) return false;
+        if (d.kind == DEC_B || d.kind == DEC_CBZ || d.kind == DEC_CBNZ || d.kind == DEC_B_COND) {
+          if (!carrier_test || d.target_idx <= carrier_test || d.target_idx >= fn.word_count ||
+              protected_reg(d.rd)) return false;
+          continue;
+        }
+        switch (d.kind) {
+          case DEC_MEM_LOAD: case DEC_MEM_STORE: case DEC_STP: case DEC_LDP:
+          case DEC_SUB_IMM: case DEC_ADD_IMM: case DEC_LOGIC_REG: case DEC_MOVZ:
+            break;
+          default: return false;
+        }
+        if (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX ||
+            (d.flags & DEC_FLAG_FP_SIMD) || protected_reg(d.rd) ||
+            protected_reg(d.rn) || protected_reg(d.rm)) return false;
+      }
+      return calls == k && second_test && !restore;
+    };
+    if (dual_error && !verify_two_checks()) return 0u;
+    const bool unverified_carrier = !dual_error && !notify_pc && !verify_error_carrier() && has_error_capture;
     if (notify_pc) {
       if (!no_caller_stack || !reads_entry_x20) return 0u;
       carrier_slot = 12u;
@@ -7356,7 +7479,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 if (!fn.insts[t].dead) receiver_add = false;
             }
           }
-          if (ok_live_x20 || ok_dead_x20_load || receiver_add || receiver_copy) {
+          if (ok_live_x20 || ok_dead_x20_load || receiver_add || dual_error || receiver_copy) {
             plan[c].has_x20_val = true;
             plan[c].x20_val = x20v;
           } else {
@@ -7798,6 +7921,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
         }
       };
+      // X0 may have no explicit users except the physical X20 transfer.
+      if (dual_error && plan[c].has_x20_val) revive_dead_param(plan[c].x20_val);
       if (plan[c].has_x8_val) revive_dead_param(plan[c].x8_val);
       for (uint32_t r = 0u; r < 8u; ++r) {
         if (plan[c].extra_gp_mask & (1u << r)) revive_dead_param(plan[c].extra_gp_vals[r]);
@@ -7812,6 +7937,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       out->allocated_error = notify_pc != 0u;
       out->error_carrier_slot = carrier_slot;
       out->error_test_pc = carrier_test ? fn.dec[carrier_test].pc : 0u;
+      out->second_error_test_pc = second_test ? fn.dec[second_test].pc : 0u;
     }
     if (error_test) {
       out->error_test_pc = fn.dec[error_test].pc;
