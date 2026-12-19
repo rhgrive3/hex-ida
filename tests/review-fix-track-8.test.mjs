@@ -38,9 +38,10 @@ function buildDexWithCode(flags, words, { registersSize = 4, insSize = 1, outsSi
   const view = new DataView(buf.buffer);
   view.setUint32(0x20, buf.length, true);
 
-  // class_data_item at 0x120: static=0, instance=0, direct=1, virtual=0
+  // class_data_item at 0x120: static/private methods go in direct_methods; others in virtual_methods
+  const isDirect = (flags & (0x0002 | ACC_STATIC)) !== 0;
   buf.fill(0, 0x120, 0x140);
-  buf.set([0, 0, 1, 0, 0, ...uleb(flags), ...uleb(codeOff)], 0x120);
+  buf.set([0, 0, isDirect ? 1 : 0, isDirect ? 0 : 1, 0, ...uleb(flags), ...uleb(codeOff)], 0x120);
 
   // code_item at 0x140
   view.setUint16(codeOff, registersSize, true);

@@ -39,7 +39,7 @@ test('[W1-T7-#1] parseCHPELoadConfig uses offset 124 on 32-bit PE and does not o
   dv.setUint32(0x1200, 1, true);
   dv.setUint32(0x1204, 0x1300, true);
   dv.setUint32(0x1208, 1, true);
-  // 1 CHPE code map entry at 0x1300: startOffset=(0x1400 | 1) [arm64ec], length=0x100
+  // 1 CHPE code map entry at 0x1300: startOffset=(0x1400 | 1) [x86 on 32-bit PE], length=0x100
   dv.setUint32(0x1300, 0x1400 | 1, true);
   dv.setUint32(0x1304, 0x100, true);
 
@@ -59,7 +59,7 @@ test('[W1-T7-#1] parseCHPELoadConfig uses offset 124 on 32-bit PE and does not o
   assert.equal(image.arch, 'x86', '32-bit PE arch must not become arm64ec');
   assert.equal(image.metadata._chpeParsed, true);
   assert.equal(image.chpeCodeMap.length, 1);
-  assert.equal(image.metadata.loadConfig.chpeCodeMap[0].arch, 'arm64ec');
+  assert.equal(image.metadata.loadConfig.chpeCodeMap[0].arch, 'x86');
 });
 
 /* ── [W1-T7-#2] elf-prefetch.js: bounded phTableSize, shTableSize, shstrtab, and gnu_hash ── */
