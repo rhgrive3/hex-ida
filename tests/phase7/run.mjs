@@ -60,4 +60,13 @@ export function runPhase7Tests(argv = process.argv.slice(2), { root = DIRECTORY 
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) runPhase7Tests();
+if (isMain) {
+  try {
+    runPhase7Tests();
+  } catch (error) {
+    // #10098: let the pending spec report drain to Stage 2's pipe on failure.
+    // An uncaught exception exits before the last diagnostics reach the reader.
+    process.exitCode = 1;
+    console.error(error);
+  }
+}
