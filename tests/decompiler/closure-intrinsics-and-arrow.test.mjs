@@ -89,8 +89,8 @@ test('Hex IR intrinsics, __arm64_nzcv_*, and glibc aliases emit guarded definiti
   assert.match(result.pseudocode, /#define ctype_toupper_loc __ctype_toupper_loc/);
   assert.match(result.pseudocode, /#define errno_location __errno_location/);
   assert.match(result.pseudocode, /static inline int64_t sext\(uint64_t v\)/);
-  assert.match(result.pseudocode, /static inline uint64_t bit_extract\(uint64_t v, unsigned lsb, unsigned width\)/);
-  assert.match(result.pseudocode, /static inline uint64_t bit_insert\(uint64_t dst, uint64_t src, unsigned lsb, unsigned width\)/);
+  assert.match(result.pseudocode, /static inline uint64 bit_extract\(uint64 val, unsigned int lsb, unsigned int width\)/);
+  assert.match(result.pseudocode, /static inline uint64 bit_insert\(uint64 dst, uint64 src, unsigned int lsb, unsigned int width\)/);
   assert.match(result.pseudocode, /static inline int is_zero\(uint64_t v\)/);
   assert.match(result.pseudocode, /static inline int64_t min\(int64_t a, int64_t b\)/);
   assert.match(result.pseudocode, /static inline int64_t max\(int64_t a, int64_t b\)/);
@@ -157,11 +157,14 @@ test('signature scalar/void* parameters and scalar locals using -> synthesize he
   assert.match(result.pseudocode, /typedef struct hex_struct_a2 \{ uint64 field_0; \} hex_struct_a2;/);
   assert.match(result.pseudocode, /typedef struct hex_struct_a3 \{ uint64 field_0; \} hex_struct_a3;/);
   assert.match(result.pseudocode, /typedef struct hex_struct_local_ptr \{ uint64 field_0; \} hex_struct_local_ptr;/);
-  assert.match(result.pseudocode, /\(\(hex_struct_a1 \*\)\(uintptr_t\)\(a1\)\)->field_0/);
-  assert.match(result.pseudocode, /\(\(hex_struct_a1 \*\)\(uintptr_t\)\(a1\)\)->field_8/);
-  assert.match(result.pseudocode, /\(\(hex_struct_a2 \*\)\(uintptr_t\)\(a2\)\)->field_0/);
-  assert.match(result.pseudocode, /\(\(hex_struct_a3 \*\)\(uintptr_t\)\(a3\)\)->field_0/);
-  assert.match(result.pseudocode, /\(\(hex_struct_local_ptr \*\)\(uintptr_t\)\(local_ptr\)\)->field_0/);
+  assert.match(result.pseudocode, /\*\(uint64 \*\)\(\(uintptr_t\)\(a1\) \+ 0x0\)/);
+  assert.match(result.pseudocode, /\*\(uint64 \*\)\(\(uintptr_t\)\(a1\) \+ 0x8\)/);
+  assert.match(result.pseudocode, /\*\(uint64 \*\)\(\(uintptr_t\)\(a2\) \+ 0x0\)/);
+  assert.match(result.pseudocode, /\*\(uint64 \*\)\(\(uintptr_t\)\(a3\) \+ 0x0\)/);
+  assert.match(result.pseudocode, /\*\(uint64 \*\)\(\(uintptr_t\)\(local_ptr\) \+ 0x0\)/);
+  // The numeric suffix is a byte offset. Adding it after the pointer cast
+  // would load element 8 instead of byte 8. Exercise the generated code below.
+  assert.doesNotMatch(result.pseudocode, /\b(?:a1|a2|a3|local_ptr)->field_\d+\s*[+;]/);
   // Comments and string literals must remain untouched.
   assert.match(result.pseudocode, /\/\* a1->field_0 inside comment stays untouched \*\//);
   assert.match(result.pseudocode, /"a2->field_0"/);

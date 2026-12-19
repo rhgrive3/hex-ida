@@ -69,7 +69,10 @@ test('deeply nested parenthesized bitwise and ternary expressions complete in O(
   const elapsed = performance.now() - t0;
 
   assert.ok(elapsed < 50, `Expected O(N) closure < 50ms, took ${elapsed.toFixed(1)}ms`);
-  assert.match(result.pseudocode, /\(uint64\)\(d\)/);
+  // Preserve the floating bit pattern, including the sign of -0.0.
+  assert.match(result.pseudocode, /__hex_f64_to_u64\(d\) & 1/);
+  assert.match(result.pseudocode, /static inline uint64_t __hex_f64_to_u64\(double v\)/);
+  assert.doesNotMatch(result.pseudocode, /\(uint64\)\(d\)/);
   assert.match(result.pseudocode, /\(uintptr_t\)\(p\)/);
 
   // Also verify fast short-circuit when no floats exist.
@@ -106,12 +109,12 @@ test('scalar arrow rewrite does not misparse -> as minus and recursively rewrite
   // Nested arrow inside pointer arithmetic `(a1 + a2->f)->g` must rewrite both a2->f and the outer arrow.
   assert.match(
     result.pseudocode,
-    /\(\(hex_struct_a1 \*\)\(uintptr_t\)\(a1 \+ \(\(hex_struct_a2 \*\)\(uintptr_t\)\(a2\)\)->f\)\)->g/,
+    /\(\(hex_struct_expr \*\)\(uintptr_t\)\(\(a1 \+ \(\(hex_struct_a2 \*\)\(uintptr_t\)\(a2\)\)->f\)\)\)->g/,
   );
   // `(a1->x)->y` must rewrite inner `a1->x` without treating `a1->x` as `a1 - >x`.
   assert.match(
     result.pseudocode,
-    /\(\(\(hex_struct_a1 \*\)\(uintptr_t\)\(a1\)\)->x\)->y/,
+    /\(\(hex_struct_expr \*\)\(uintptr_t\)\(\(\(\(hex_struct_a1 \*\)\(uintptr_t\)\(a1\)\)->x\)\)\)->y/,
   );
 });
 

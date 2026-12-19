@@ -8,9 +8,10 @@
  * never increases above tools/validation/unregistered-tests-baseline.json.
  */
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isKnownFailingExpired, loadRegistries } from './run-registry.mjs';
+import { isKnownFailingExpired, loadRegistries, validateNodeFlags } from './run-registry.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const BASELINE_REL = 'tools/validation/unregistered-tests-baseline.json';
@@ -75,6 +76,10 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
       if (!VALID_RUNNERS.has(entry.runner)) {
         invalidEntries.push(`${reg.file}:${p}: invalid runner "${entry.runner}"`);
       }
+      const flagCheck = validateNodeFlags(entry);
+      if (!flagCheck.ok) {
+        invalidEntries.push(`${reg.file}:${p}: ${flagCheck.error}`);
+      }
       if (seen.has(p)) {
         duplicates.push(`${p} (in ${seen.get(p)} and ${reg.file})`);
       } else {
@@ -89,6 +94,77 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
         }
         if (isKnownFailingExpired(entry.knownFailing, now)) {
           expiredKnownFailing.push(`${p} (expired ${entry.knownFailing.expires || 'missing'})`);
+        }
+      }
+    }
+  }
+
+  // Validate suiteHost references after all registries are loaded so entry order cannot hide errors.
+  const entriesByPath = new Map();
+  for (const reg of regs) {
+    for (const entry of reg.tests) {
+      const p = String(entry?.path || '');
+      if (p && !entriesByPath.has(p)) entriesByPath.set(p, { entry, file: reg.file });
+    }
+  }
+  // Parse each suite once, without loading its dependencies or running test code.
+  // Only real ESM edges can justify running a child through the host.
+  const hostImports = new Map();
+  const importsOf = (file) => {
+    if (!hostImports.has(file)) {
+      const { buildSync } = createRequire(import.meta.url)('esbuild');
+      const { metafile } = buildSync({
+        stdin: { contents: fs.readFileSync(file, 'utf8'), sourcefile: file },
+        bundle: true, external: ['*'], format: 'esm', platform: 'node',
+        metafile: true, write: false, logLevel: 'silent',
+      });
+      const imports = Object.values(metafile.inputs)[0].imports;
+      hostImports.set(file, new Set(imports
+        .filter(({ kind }) => kind === 'import-statement' || kind === 'dynamic-import')
+        .map(({ path }) => path)));
+    }
+    return hostImports.get(file);
+  };
+  const sameNeeds = (a, b) => {
+    const sa = [...new Set(Array.isArray(a) ? a : [])].sort(cmp);
+    const sb = [...new Set(Array.isArray(b) ? b : [])].sort(cmp);
+    return sa.length === sb.length && sa.every((v, idx) => v === sb[idx]);
+  };
+  for (const reg of regs) {
+    for (const entry of reg.tests) {
+      if (entry.suiteHost === undefined) continue;
+      const p = String(entry?.path || '');
+      const host = entry.suiteHost;
+      if (entry.runner !== 'node-script') {
+        invalidEntries.push(`${reg.file}:${p}: suiteHost is only supported for runner "node-script"`);
+      } else if (typeof host !== 'string' || !host || host === p) {
+        invalidEntries.push(`${reg.file}:${p}: suiteHost must be a different non-empty registered test path`);
+      } else if (path.posix.dirname(host) !== path.posix.dirname(p)) {
+        invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" must live in the same directory`);
+      } else {
+        const hostRec = entriesByPath.get(host);
+        const hostAbs = path.join(repoRoot, host);
+        if (!hostRec || !fs.existsSync(hostAbs)) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" must exist and be registered`);
+        } else if (hostRec.entry.runner !== 'node-script') {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" must use runner "node-script"`);
+        } else if (hostRec.entry.lane !== entry.lane) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" lane "${hostRec.entry.lane}" must match "${entry.lane}"`);
+        } else if (hostRec.entry.suiteHost !== undefined) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" cannot chain to another suiteHost`);
+        } else if (hostRec.entry.knownFailing) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" cannot be marked knownFailing`);
+        } else if (!sameNeeds(hostRec.entry.needs, entry.needs)) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" needs must match entry needs`);
+        } else {
+          const expectedSpec = `./${path.posix.basename(p)}`;
+          try {
+            if (!importsOf(hostAbs).has(expectedSpec)) {
+              invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" does not import ${expectedSpec}`);
+            }
+          } catch (error) {
+            invalidEntries.push(`${reg.file}:${p}: cannot parse suiteHost "${host}": ${error.message}`);
+          }
         }
       }
     }
