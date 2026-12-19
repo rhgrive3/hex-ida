@@ -193,6 +193,7 @@ export function parseTbd(source) {
     .filter(Boolean);
 
   const parsedDocs = rawDocs.map(parseSingleYamlTbd);
+  /** @type {ReturnType<typeof finalizeTbdResult> & {documents?: typeof parsedDocs}} */
   const primary = parsedDocs[0] || finalizeTbdResult({ tbdVersion: 0, installName: '', exportSlices: [] });
   if (parsedDocs.length > 1) {
     primary.documents = parsedDocs;

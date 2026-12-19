@@ -223,9 +223,9 @@ const REPORT_SCRIPT = [
  * @param {object} [model] - Extended (§3.1) or minimal export-interop model.
  * @param {object} [options]
  * @param {number} [options.maxBytes=16777216] - UTF-8 byte budget (default 16 MiB).
- * @throws {RangeError} If a positive budget is smaller than MIN_HTML_REPORT_BYTES.
  * @param {string|Date} [options.generatedAt] - Optional timestamp.
  * @param {string} [options.title] - Optional report title override.
+ * @throws {RangeError} If a positive budget is smaller than MIN_HTML_REPORT_BYTES.
  * @returns {{ html: string, bytes: number, truncated: boolean, stats: object }}
  */
 export function exportHtmlReport(model = {}, options = {}) {

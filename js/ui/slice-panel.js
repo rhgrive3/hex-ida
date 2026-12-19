@@ -105,6 +105,16 @@ export function createSlicePanelController(options = {}) {
   const onJumpToVa = typeof options.onJumpToVa === 'function' ? options.onJumpToVa : null;
   const onDirectionChange = typeof options.onDirectionChange === 'function' ? options.onDirectionChange : null;
 
+  // The first snapshot has literal defaults. Later snapshots preserve the
+  // same shape with the selected direction, step, filters and budget.
+  /** @type {Readonly<{
+   *   open: boolean, direction: 'backward' | 'forward', selectedStepIndex: number,
+   *   rootTarget: Readonly<{va: string, funcVa: string, funcName: string, varName: string, expr: string}> | null,
+   *   steps: ReadonlyArray<ReturnType<typeof normalizeStep>>,
+   *   filter: Readonly<{onlyDeobfuscated: boolean, maxDepth: number | null, search: string}>,
+   *   budgetStatus: Readonly<{visitedNodes: number, maxNodes: number, depth: number, maxDepth: number, truncated: boolean}>,
+   *   deobfSummary: ReturnType<typeof summarizeDeobfBadges>
+   * }>} */
   const initialState = Object.freeze({
     open: false,
     direction: 'backward',

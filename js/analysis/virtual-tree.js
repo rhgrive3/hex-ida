@@ -1255,6 +1255,9 @@ export function buildVirtualFolderTree(opts = {}) {
     ? performance.now()
     : Date.now();
 
+  /** @type {{maxNodes?: number, maxDepth?: number, stringsByFunc?: unknown, apisByFunc?: unknown,
+   *   functions?: unknown, symbols?: unknown,
+   *   callgraph?: {nodes?: ArrayLike<bigint>, edgeSrc?: ArrayLike<number>, edgeDst?: ArrayLike<number>}}} */
   const o = opts && typeof opts === 'object' ? opts : {};
   const maxNodes = normalizePositiveInt(o.maxNodes, DEFAULT_MAX_NODES, 1);
   const maxDepth = normalizePositiveInt(o.maxDepth, DEFAULT_MAX_DEPTH, 1);
@@ -1307,18 +1310,20 @@ export function buildVirtualFolderTree(opts = {}) {
     // #9993: fast BigInt lists intentionally have no addrSet. Preserve
     // membership without materializing a second index for sorted lists.
     // Regression: virtual-tree.test, typed and unordered cocitation inputs.
+    // Only the fast BigInt branch below omits the address set.
+    const indexed = /** @type {bigint[] | BigUint64Array | BigInt64Array} */ (addrSet ? null : o.functions);
     let members = addrSet;
     if (!members) {
-      for (let i = 1; i < o.functions.length; i++) {
-        if (o.functions[i] < o.functions[i - 1]) {
-          members = new Set(o.functions);
+      for (let i = 1; i < indexed.length; i++) {
+        if (indexed[i] < indexed[i - 1]) {
+          members = new Set(indexed);
           break;
         }
       }
     }
     const assignNormalized = (rawVa, folderId) => {
       const va = toBigIntOrNull(rawVa);
-      if (va == null || !(members?.has(va) || (!members && binarySearchBigInt(o.functions, va))
+      if (va == null || !(members?.has(va) || (!members && binarySearchBigInt(indexed, va))
           || metadataClusterMembership?.get(va) === true)) return;
       if (assignFunction(va, folderId)) tier3Count++;
     };
@@ -2008,7 +2013,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
   let preSortedUnclassNode = null;
   if (fastBigIntFunctions) {
-    const fnList = o.functions;
+    const fnList = /** @type {bigint[] | BigUint64Array | BigInt64Array} */ (o.functions);
     const fnListLen = fnList.length;
 
     // --- Tier 3b: Linker VA-locality (sandwich) pass before Tier 4 ---
