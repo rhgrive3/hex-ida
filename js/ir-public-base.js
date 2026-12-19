@@ -3,6 +3,7 @@ export * from './ir-base.js';
 import { OP, COND } from './ir-core.js';
 import { normalizeIntegerValue, normalizeRangeDomain } from './range-domain.js';
 import { valueRange } from './ir-base.js';
+import { comparedRegisterView } from './semantics/compat/legacy-value-ranges.js';
 
 const PROJECTED_CONST_MAX_DEPTH = 128;
 
@@ -108,7 +109,7 @@ function comparisonOfBranch(branch) {
     : (cmp.bits || cmp.args[0].bits || cmp.args[0].value.bits || 64);
   const rhs = shiftedConstant(cmp.args[1], bits);
   if (rhs == null) return null;
-  return { lhs:cmp.args[0].value, rhs, cond:branch.cond || null, cmp, bits };
+  return { lhs:comparedRegisterView(cmp, bits), rhs, cond:branch.cond || null, cmp, bits };
 }
 
 function invertRel(op) {

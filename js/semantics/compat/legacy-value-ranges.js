@@ -2,6 +2,29 @@ import { V1_OP as OP } from './semantic-ir-v2-to-v1-core.js';
 import { mergeRangeDomain, normalizeIntegerValue, normalizeRangeDomain, rangeWithDomain } from '../../range-domain.js';
 import { captureProjectionIrData, PROJECTION_LIMITS } from '../../core/identity/live-data.js';
 
+// #9993 B277, tests/deep-audit-track-05.test.mjs and tests/semantic-core.mjs:
+// CMP W8,#100; B.HI constrains W8 on fallthrough even when X8=0x100000001.
+// The legacy lifter points the operand at X8. Give the explicit W read its
+// own identity, without inheriting X8's SSA id, range, or pointer facts.
+const lowWordViews = new WeakMap();
+
+export function comparedRegisterView(cmp, bits) {
+  const arg = cmp.args[0];
+  const value = arg.value;
+  const src = cmp.extra?.srcs?.[0];
+  if (bits !== 32 || value.bits !== 64 || arg.bits !== 32 || cmp.extra?.bits !== 32 ||
+      src?.t !== 'reg' || src.bits !== 32 || src.reg !== value.reg ||
+      !/^x(?:[0-9]|[12][0-9]|30)$/.test(src.reg) || src.shift != null || src.extend != null) {
+    return value;
+  }
+  let view = lowWordViews.get(value);
+  if (!view) {
+    view = Object.freeze({ kind: 'register-view', bits: 32, source: value });
+    lowWordViews.set(value, view);
+  }
+  return view;
+}
+
 const rangeAnnotations = new WeakMap();
 
 // Only the actual range annotator below publishes this history. There is no

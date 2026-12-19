@@ -86,6 +86,30 @@ test('#9993 B277: a partial-width comparison describes the edge, not the entire 
   assert.equal(branchConstraints(ir), facts);
 });
 
+test('#9993 B277: legacy CMP W8 bounds the low word independently of X8', () => {
+  // X8 = 0x100000001 is on the <= 100 edge even though X8 itself exceeds 100.
+  const wide = Object.freeze({ bits: 64, reg: 'x8', range: { min: 0x100000001n, max: 0x100000001n } });
+  const src = { t: 'reg', reg: 'x8', bits: 32 };
+  const cmp = { op: OP.CMP, sub: 'sub', extra: { bits: 32, srcs: [src] },
+    args: [{ value: wide, bits: 32 }, { value: { const: 100n, bits: 64 } }] };
+  const branch = { op: OP.CBR, cond: 'hi', args: [{ value: { def: cmp } }] };
+  for (const query of [rangeOnBranch, publicRangeOnBranch]) {
+    const edge = query(null, branch, false);
+    assert.notEqual(edge.value, wide);
+    assert.equal(edge.value.bits, 32);
+    assert.equal(edge.value.source, wide);
+    assert.deepEqual(edge.range, { min: 0n, max: 100n });
+    assert.equal(query(null, branch).value, edge.value);
+    const signed = { ...branch, cond: 'lt' };
+    assert.deepEqual(query(null, signed).range, { min: -2147483648n, max: 99n });
+    const noProof = { ...cmp, extra: { bits: 32, srcs: [{ ...src, bits: 64 }] } };
+    const unbound = query(null, { ...branch, args: [{ value: { def: noProof } }] });
+    assert.equal(unbound.value, wide);
+    assert.equal(unbound.range, null);
+    assert.equal(unbound.nullability, 'unknown');
+  }
+});
+
 test('#9993 B277: whole-width comparisons still expose useful zero and interval facts', () => {
   for (const bits of [32, 64]) {
     const x = { bits, signed: false };
