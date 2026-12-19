@@ -199,6 +199,7 @@ jobs:
           npm run userscript:build | tee "$BUILD_LOG"
           RUNTIME_BYTES="$(node -e 'const fs=require("fs");const s=fs.readFileSync(process.argv[1],"utf8");const matches=[...s.matchAll(/built protected runtime \S+ \((\d+) -> \d+ bytes\)/g)];if(matches.length!==1){console.error(`expected exactly 1 plaintext runtime byte count in build output, found ${matches.length}`);process.exit(1);}console.log(matches[0][1]);' "$BUILD_LOG")"
           node tools/validation/runtime-size-gate.mjs --runtime-bytes "$RUNTIME_BYTES"
+          rm -f "$BUILD_LOG"
           git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
           node tools/docs/gen-facts.mjs
       - name: Upload exact-head registry projection

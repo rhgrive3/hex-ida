@@ -107,7 +107,7 @@ export function evaluateNZCVCondition(sub, cond, left, right, bits) {
   } else {
     if (canonicalOperandValue(left) === null || canonicalOperandValue(right) === null) return null;
   }
-  const width = canonicalBits(bits, arguments.length < 5 ? 64 : null);
+  const width = canonicalBits(bits, bits === undefined ? 64 : null);
   if (width === null || !WIDTH_BITS.has(width)) return null;
   if (producer === 'fsub' && width !== 32 && width !== 64) return null;
   const f = flagsFor(producer, left, right, width);
@@ -219,7 +219,7 @@ export function buildNZCVConditionExpression(sub, cond, left, right, bits, sourc
   if (producer === null) return null;
   const condition = canonicalCondition(cond);
   if (condition === null) return null;
-  const width = canonicalBits(bits, arguments.length < 5 ? 64 : null);
+  const width = canonicalBits(bits, bits === undefined ? 64 : null);
   if (width === null || !WIDTH_BITS.has(width)) return null;
   if (producer === 'fsub' && width !== 32 && width !== 64) return null;
   if (!isExpressionNode(left) || !isExpressionNode(right)) return null;
@@ -324,7 +324,7 @@ function atomicOperandText(text) {
 
 export function renderNZCVCondition(sub, cond, leftText, rightText, bits, source = null) {
   if (typeof leftText !== 'string' || typeof rightText !== 'string') return null;
-  const width = canonicalBits(bits, arguments.length < 5 ? 64 : null);
+  const width = canonicalBits(bits, bits === undefined ? 64 : null);
   if (width === null || !WIDTH_BITS.has(width)) return null;
   const left = expr.variable(atomicOperandText(leftText), width, null, source);
   const right = expr.variable(atomicOperandText(rightText), width, null, source);

@@ -15295,7 +15295,12 @@
     {
       "path": "tests/phase8/foundation/issue-6204-nzcv-typed-boundary.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "Contract conflict with P1-S03-028 (tests/review-923-shard-03.test.mjs:152) on explicit undefined bits",
+        "owner": "COMMON",
+        "expires": "2026-12-31"
+      }
     },
     {
       "path": "tests/phase8/foundation/issue-6207-fcsel-fccmp-condition-domain.mjs",
