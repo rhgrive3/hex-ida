@@ -493,6 +493,12 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
             break;
           }
           if (d.flags & DEC_FLAG_FP_SIMD) {
+            // #10016, test_joined_indexed_null (4659). A constant
+            // pool load into a saved D register cannot touch Q0..Q3.
+            if (d.flags == DEC_FLAG_FP_SIMD && d.width == 64u &&
+                d.rd >= 8u && d.rd <= 15u && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+                d.rn >= 8u && d.rn <= 15u && i >= fn.blk_start[b] + 2u &&
+                fn.dec[i - 2u].kind == DEC_ADRP && fn.dec[i - 2u].rd == d.rn) break;
             // #10016 (R17 Role M): Admit non-writeback SP-based 32-bit/64-bit FP
             // callee-saved restores (s8..s15 / d8..d15) alongside d8..d15; they
             // only write v8..v15 and never touch X0:X1 or Q0..Q3.
@@ -509,10 +515,17 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           // preserves SSA X0 via forward_joined_result_keep_x0. Reject x1..x7
           // dests, writeback, non-64-bit, unproven/clobbered bases, or FP/SIMD.
           if (d.rd == 0u) {
+            // #10016, test_joined_indexed_null. Prove the entire
+            // address, including the loop-carried byte offset. Keep the
+            // live X0 value tested by the immediately following CBZ.
+            const bool indexed_null = d.addr_mode == ADDR_REG_OFFSET &&
+                d.rn >= 19u && d.rn <= 28u && d.rm >= 19u && d.rm <= 28u &&
+                d.rn != d.rm && i < fn.blk_end[b] && fn.dec[i].kind == DEC_CBZ &&
+                !fn.dec[i].rd && fn.dec[i].width == 64u;
             const bool ok_base = (d.rn == 31u || d.rn == 29u ||
                                   ((d.rn <= 7u || (d.rn >= 19u && d.rn <= 28u)) &&
                                    has_proven_load_base(b, d.pc)));
-            const bool ok_mode = (d.addr_mode == ADDR_UNSIGNED_OFFSET ||
+            const bool ok_mode = (indexed_null || d.addr_mode == ADDR_UNSIGNED_OFFSET ||
                                   d.addr_mode == ADDR_UNSCALED);
             // #10016 (R14 H3 / R15 Role L / R16 Role R):
             // Require a nullable/SBO guard test on X0 immediately following the load
@@ -682,6 +695,10 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           break;
         }
         case DEC_FP_MOV:
+          // #10016, test_joined_indexed_null. Immediate D8..D15
+          // initialization changes neither return bank.
+          if (d.subop == FP_MOV_IMM && d.flags == DEC_FLAG_FP_SIMD && d.width == 64u &&
+              d.rd >= 8u && d.rd <= 15u) break;
           // #10016 (R14 H2-A, 2313, test_joined_call_results_r14_h2a):
           // Allow only FP->GP FMOV into scratch/callee-saved x8..x28
           // (never FP/SIMD destinations or x0..x7/x29/x30/sp).

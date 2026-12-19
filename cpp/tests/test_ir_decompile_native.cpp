@@ -8512,6 +8512,61 @@ static void test_preserved_error_carrier() {
 
 // #10016 (2635). An append can skip every call with either the original
 // X1 or the high half of a checked LDP in the second result register.
+static void test_joined_indexed_null() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // #10016, 4659. The indirect path returns both banks from BLR.
+  // The other path looks up X0 through a saved index, optionally calls
+  // its helper, then prepares saved D constants before a second call.
+  uint32_t words[] = {
+      0xd10443ffu, 0x6d0833edu, 0x6d092bebu, 0x6d0a23e9u,
+      0xa90b6ffcu, 0xa90c67fau, 0xa90d5ff8u, 0xa90e57f6u,
+      0xa90f4ff4u, 0xa9107bfdu, 0x910403fdu, 0xaa0003f3u,
+      0xaa0303f5u, 0xb5000082u, 0xf9400028u, 0xd63f0100u,
+      0x1400000bu, 0x52801716u, 0xf8766a60u, 0xb4000040u,
+      0x94000123u, 0xf00086e8u, 0xfd408908u, 0x1e6c1009u,
+      0x1e65100au, 0xb4000055u, 0x94000123u, 0xa9507bfdu,
+      0xa94f4ff4u, 0xa94e57f6u, 0xa94d5ff8u, 0xa94c67fau,
+      0xa94b6ffcu, 0x6d4a23e9u, 0x6d492bebu, 0x6d4833edu,
+      0x910443ffu, enc_ret()};
+  constexpr uint32_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result res{};
+  CHECK(run_decompile(words, n, "indexed_null", &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  const std::string text(res.text ? res.text : "", res.text_len);
+  CHECK(text.find("a1[23]") != std::string::npos);
+  CHECK(text.find("2: ldr x1,[sp,#8]") != std::string::npos);
+  CHECK(text.find("hex_resume_3:") != std::string::npos);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    CHECK(run_decompile(words, n, "indexed_null_negative", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+    words[at] = saved;
+  };
+  reject(18u, 0xf8766a61u);  // X1 clobber
+  reject(18u, 0xf87e6a60u);  // LR as index
+  reject(19u, 0xb4000041u);  // CBZ tests a different register
+  reject(21u, 0xd503201fu);  // no ADRP for the constant load
+  reject(22u, 0xfd408900u);  // load replaces D0
+  reject(23u, 0x1e6c1000u);  // immediate replaces D0
+}
+
 static void test_joined_checked_x1_pair() {
   auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
                           IrV2Result* out_res,
@@ -8725,6 +8780,7 @@ static void test_joined_double_copy() {
 int main() {
   test_joined_double_copy();
   test_guarded_gp_tags();
+  test_joined_indexed_null();
   test_joined_checked_x1_pair();
   test_joined_stack_s_pair();
   test_preserved_error_carrier();
