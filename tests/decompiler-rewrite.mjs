@@ -11,6 +11,19 @@ const v = (name, bits = 32, signed = true) => expr.variable(name, bits, signed);
 const c = (n, bits = 32, signed = true) => expr.constant(BigInt(n), bits, signed);
 const rw = (e) => engine.rewrite(e).root;
 
+// Use a signed constant expression at INT64_MIN, not unary minus applied
+// to a decimal magnitude that a C compiler can treat as unsigned.
+const min64 = -(1n << 63n);
+const min64Text = '(-9223372036854775807LL - 1LL)';
+assert.equal(printExpression(c(min64, 64, true)), min64Text);
+assert.equal(printExpression(c(1n << 63n, 64, true)), min64Text);
+assert.equal(printExpression(c(min64 + 1n, 64, true)), '-9223372036854775807');
+assert.equal(printExpression(c(min64, 64, false)), '0x8000000000000000');
+assert.equal(printExpression(c(min64, 64, null)), '0x8000000000000000');
+assert.equal(printExpression(c(-(1n << 31n), 32, true)), '-2147483648');
+assert.equal(printExpression(expr.compare('gt', v('value', 64, true), c(min64, 64, true), true)),
+  'value > ' + min64Text);
+
 assert.equal(printExpression(rw(expr.binary('add', v('x'), c(0), 32, true))), 'x');
 // Repeated anonymous variables are distinct SSA values. Reuse the node when
 // this fixture intentionally models one value observed twice.
@@ -75,3 +88,37 @@ for (const bits of [8, 16, 32, 64]) {
 }
 assert.ok(checks > 5000);
 console.log(`decompiler rewrite property tests: ${checks} signed/unsigned semantic checks PASS`);
+
+// #9993 B4 row 319: a pair of bare decimal literals has C type int. The
+// operation must already wrap before conversion to a wider result or use by
+// a comparison. See docs/audit/repro-pr-9993-j2-print.mjs for compiled checks.
+for (const bits of [32, 64]) {
+  const literal = x => c(x, bits, false);
+  for (const [op, glyph] of [['sub', '-'], ['add', '+'], ['mul', '*']]) {
+    const node = expr.binary(op, literal(0), literal(1), bits, false);
+    assert.equal(printExpression(node), `((uint${bits}_t)0 ${glyph} (uint${bits}_t)1)`);
+  }
+  assert.equal(printExpression(expr.binary('sub', v('x', bits, false), literal(1), bits, false)), 'x - 1');
+}
+
+// #9993: the explicit unsigned operation selects wrapping even for
+// expr.constant's default sign or a negative signed literal.
+for (const bits of [32, 64]) {
+  const k = x => expr.constant(x, bits);
+  const unsigned = x => expr.constant(x, bits, false);
+  const signed = x => expr.constant(x, bits, true);
+  const bare = value => ({ kind: 'const', value, bits });
+  const sub = (a, b, sign = false) => printExpression(expr.binary('sub', a, b, bits, sign));
+  for (const left of [k, unsigned, signed, bare]) for (const right of [k, unsigned, signed, bare]) {
+    assert.equal(sub(left(0), right(1)), `((uint${bits}_t)0 - (uint${bits}_t)1)`);
+  }
+  assert.equal(sub(signed(-1), k(1)), `((uint${bits}_t)-1 - (uint${bits}_t)1)`);
+  assert.equal(sub(k(0), k(1), null), '0 - 1');
+  assert.equal(sub(k(0), k(1), true), `(int${bits}_t)((uint${bits}_t)0 - (uint${bits}_t)1)`);
+  assert.equal(sub(expr.constant(0, 16), k(1)), '0 - 1');
+  assert.equal(sub(k(0), expr.constant(1, 16)), '0 - 1');
+  assert.equal(sub(v('x', bits, true), signed(1)), 'x - 1');
+  assert.equal(sub({ ...k(0), isPointer: true }, signed(1)), '0 - 1');
+  assert.equal(sub(signed(0), { ...k(1), floating: true }), '0 - 1');
+  assert.equal(printExpression(expr.binary('fsub', k(0), k(1), bits, false)), '0 - 1');
+}

@@ -86,6 +86,19 @@ function canonicalAbsoluteTarget64(value) {
   return BigInt.asUintN(64, target);
 }
 
+const ARM64_COND_BRANCH_CODE = Object.freeze({
+  eq: 0, ne: 1, cs: 2, hs: 2, cc: 3, lo: 3, mi: 4, pl: 5, vs: 6, vc: 7,
+  hi: 8, ls: 9, ge: 10, lt: 11, gt: 12, le: 13, al: 14, nv: 15,
+});
+
+function arm64CondBranchWordMatchesMnemonic(word, mnemonic) {
+  if ((word >>> 24) !== 0x54) return false;
+  const isConsistent = mnemonic.startsWith('bc.');
+  if ((((word >>> 4) & 1) === 1) !== isConsistent) return false;
+  const condCode = ARM64_COND_BRANCH_CODE[mnemonic.slice(mnemonic.indexOf('.') + 1)];
+  return condCode != null && (word & 0xf) === condCode;
+}
+
 // Direct branch/call records may carry redundant target evidence: the
 // encoding word (signed imm26/imm19/imm14 from PC), operand target(s), and
 // the structured `branchTarget`/`callTarget` field all describe the SAME
@@ -107,7 +120,7 @@ function directTargetEvidenceCoherence(instruction, target, mnemonic, word) {
       : mnemonic === 'bl'
         ? (op26 === 0b100101 ? 26 : null)
         : /^bc?\./.test(mnemonic)
-          ? (topByte === 0x54 ? 19 : null)
+          ? (arm64CondBranchWordMatchesMnemonic(word, mnemonic) ? 19 : null)
           : mnemonic === 'cbz'
             ? ((topByte === 0x34 || topByte === 0xb4) ? 19 : null)
             : mnemonic === 'cbnz'
@@ -145,6 +158,9 @@ function directBranchEncodingStatus(instruction, target, mnemonic) {
   if (destination == null) return { valid:false, reason:`arm64-${mnemonic}-target-unavailable` };
   if ((destination & 3n) !== 0n) return { valid:false, reason:`arm64-${mnemonic}-target-misaligned-encoding` };
   const word = arm64DecodedEncodingWord(instruction);
+  if (word != null && /^bc?\./.test(mnemonic) && !arm64CondBranchWordMatchesMnemonic(word, mnemonic)) {
+    return { valid:false, reason:'arm64-instruction-word-decode-mismatch' };
+  }
   const coherent = directTargetEvidenceCoherence(instruction, destination, mnemonic, word);
   if (coherent == null) return { valid:false, reason:`arm64-${mnemonic}-target-evidence-mismatch` };
   const bits = directBranchDisplacementBits(mnemonic);

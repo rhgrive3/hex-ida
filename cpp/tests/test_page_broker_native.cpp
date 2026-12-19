@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 #include "../src/core/engine_ctx.hpp"
 #include "../src/core/page_broker.hpp"
@@ -290,6 +291,83 @@ DeterminismSnapshot run_deterministic_sequence(uint8_t* backing, size_t backing_
   return snap;
 }
 
+// #9993: exercise lifecycle transitions through the public allocation API.
+void test_profile_reuse_and_reset_generation() {
+  PageBroker broker;
+  assert(broker.init_native(g_test_backing_a, sizeof(g_test_backing_a),
+                            HEX_PROFILE_MOBILE, 4u * kWasmPageBytes) == HEX_OK);
+  PageSpan fixed{}, first{}, live{}, tail{}, reused{};
+  assert(broker.alloc_pages(RegionKind::FIXED, 1u, 1u, &fixed) == HEX_OK);
+  assert(broker.alloc_pages(RegionKind::PROFILE, 1u, 2u, &first) == HEX_OK);
+  assert(broker.alloc_pages(RegionKind::LEASE, 1u, 3u, &live) == HEX_OK);
+  assert(broker.alloc_pages(RegionKind::PROFILE, 1u, 4u, &tail) == HEX_OK);
+  const uint32_t grows = broker.grow_count();
+  broker.release_profile_regions();
+  assert(broker.next_page() == 3u && broker.free_lease_pages() == 1u);
+  assert(broker.is_span_active(fixed) && broker.is_span_active(live));
+  assert(!broker.is_span_active(first) && !broker.is_span_active(tail));
+  assert(broker.alloc_pages(RegionKind::PROFILE, 1u, 2u, &reused) == HEX_OK);
+  assert(reused.start_page == first.start_page && broker.grow_count() == grows);
+  assert(!broker.is_span_active(first));
+  broker.reset_all();
+  PageSpan next{};
+  assert(broker.alloc_pages(RegionKind::FIXED, 1u, 1u, &next) == HEX_OK);
+  assert(next.start_page == fixed.start_page && next.slot_index == fixed.slot_index);
+  assert(next.generation != fixed.generation);
+  assert(!broker.is_span_active(fixed) && broker.is_span_active(next));
+}
+
+void test_fragmented_page_accounting() {
+  constexpr uint32_t n = hex::core::kMaxFreeLeaseRanges;
+  // Keep a live separator after each one-page hole. Requests for two pages
+  // must extend the tail, so every list transition is deterministic.
+  alignas(64) static uint8_t backing[(2u * n + 7u) * kWasmPageBytes];
+  PageBroker broker;
+  auto fragmented = [&](uint32_t count) {
+    assert(broker.init_native(backing, sizeof(backing)) == HEX_OK);
+    PageSpan holes[n]{}, fixed{};
+    for (uint32_t i = 0; i < count; ++i) {
+      assert(broker.alloc_pages(RegionKind::LEASE, 1u, i, &holes[i]) == HEX_OK);
+      assert(broker.alloc_pages(RegionKind::FIXED, 1u, i, &fixed) == HEX_OK);
+    }
+    for (uint32_t i = 0; i < count; ++i) assert(broker.release_lease(&holes[i]) == HEX_OK);
+    assert(broker.free_lease_pages() == count);
+  };
+
+  // A full table must not drop a profile. Once the tail is released, all
+  // its pages can be reclaimed by retrying the profile release.
+  fragmented(n);
+  PageSpan profile{}, end{};
+  assert(broker.alloc_pages(RegionKind::PROFILE, 2u, 1u, &profile) == HEX_OK);
+  assert(broker.alloc_pages(RegionKind::LEASE, 2u, 2u, &end) == HEX_OK);
+  broker.release_profile_regions();
+  assert(broker.is_span_active(profile) && broker.is_span_active(end));
+  assert(broker.release_lease(&end) == HEX_OK);
+  broker.release_profile_regions();
+  assert(!broker.is_span_active(profile));
+  assert(broker.next_page() == 2u * n && broker.free_lease_pages() == n);
+
+  // When a free tail already occupies the last slot, reclaim that slot and
+  // retry the interior release, for both a lease and a profile.
+  for (const auto kind : {RegionKind::LEASE, RegionKind::PROFILE}) {
+    fragmented(n - 1u);
+    PageSpan middle{}, separator{}, last{}, reused{};
+    assert(broker.alloc_pages(kind, 2u, 1u, &middle) == HEX_OK);
+    const uint32_t start = middle.start_page;
+    assert(broker.alloc_pages(RegionKind::FIXED, 2u, 2u, &separator) == HEX_OK);
+    assert(broker.alloc_pages(RegionKind::LEASE, 2u, 3u, &last) == HEX_OK);
+    assert(broker.release_lease(&last) == HEX_OK);
+    if (kind == RegionKind::LEASE) {
+      assert(broker.release_lease(&middle) == HEX_OK);
+    } else {
+      broker.release_profile_regions();
+    }
+    assert(broker.next_page() == separator.end_page() && broker.is_span_active(separator));
+    assert(broker.alloc_pages(kind, 2u, 4u, &reused) == HEX_OK);
+    assert(reused.start_page == start && broker.free_lease_pages() == n - 1u);
+  }
+}
+
 void test_two_run_determinism() {
   const DeterminismSnapshot run1 =
       run_deterministic_sequence(g_test_backing_a, sizeof(g_test_backing_a));
@@ -371,6 +449,8 @@ int main() {
   test_region_separation_fixed_profile_lease();
   test_lease_release_coalesce_and_reuse();
   test_soft_limit_fail_closed();
+  test_profile_reuse_and_reset_generation();
+  test_fragmented_page_accounting();
   test_two_run_determinism();
   test_engine_ctx_and_result_handle_table();
   std::puts("test_page_broker_native: PASS");

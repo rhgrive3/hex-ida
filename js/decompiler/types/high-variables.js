@@ -5,12 +5,18 @@ import { currentCppReceiver, isCppReceiverAlias } from '../cxx-evidence.js';
 const RESERVED_SPECIAL_REGS = new Set(['sp', 'xzr', 'wzr', 'nzcv']);
 
 function typeName(t) { return t?.name || t?.type || t?.kind || 'unknown'; }
+function isUnknownType(type) { return type?.kind === 'unknown' || typeName(type) === 'unknown'; }
 function compatibleType(a, b) {
   const x = typeName(a), y = typeName(b);
-  if (x === 'unknown' || y === 'unknown') return true;
+  if (isUnknownType(a) || isUnknownType(b)) return true;
+  if (a?.bits != null && b?.bits != null && a.bits !== b.bits) return false;
+  if (a?.pointee && b?.pointee && a.pointee !== b.pointee) return false;
+  if (a?.className && b?.className && a.className !== b.className) return false;
+  if (a?.nominal && b?.nominal && a.nominal !== b.nominal) return false;
+  if (a?.structName && b?.structName && a.structName !== b.structName) return false;
   if (x === y) return true;
   const ax = a?.bits, by = b?.bits;
-  return ax && by && ax === by && a?.kind === 'integer' && b?.kind === 'integer';
+  return Boolean(ax && by && ax === by && a?.kind === 'integer' && b?.kind === 'integer');
 }
 function canonicalArgumentIndex(v, opts = {}) {
   const adapter = opts.abiAdapter;
@@ -125,8 +131,9 @@ function argIndex(v, opts = {}) {
 }
 function isArg(v) { return argIndex(v) != null; }
 function addressTaken(v, stackAddressBaseIds) {
+  if (v?.id == null) return false;
   return (v?.uses || []).some((u) => u?.op === 'store' && u?.addr?.base?.id === v.id)
-    || stackAddressBaseIds.has(v?.id);
+    || stackAddressBaseIds.has(v.id);
 }
 function phiSensitive(v) { return v?.def?.op === 'phi' || (v?.uses || []).some((u) => u?.op === 'phi'); }
 
@@ -188,7 +195,8 @@ function candidateName(group, index, opts = {}) {
     let off = null;
     if (typeof rawOff === 'bigint') {
       off = rawOff;
-    } else if (typeof rawOff === 'number' && Number.isFinite(rawOff) && Number.isInteger(rawOff)) {
+    // #9993: unsafe numbers have already lost offset identity; use a conservative name.
+    } else if (typeof rawOff === 'number' && Number.isSafeInteger(rawOff)) {
       off = BigInt(rawOff);
     } else if (typeof rawOff === 'string' && /^-?(?:0x[0-9a-f]+|\d+)$/i.test(rawOff.trim())) {
       try { off = BigInt(rawOff.trim()); } catch { off = null; }
@@ -210,7 +218,7 @@ export function recoverHighVariables(ir, recoveredTypes, opts = {}) {
   const stackAddressBaseIds = new Set();
   for (const inst of ir?.instructions || []) {
     const address = inst?.addr;
-    if (address?.stack) stackAddressBaseIds.add(address?.base?.id);
+    if (address?.stack && address?.base?.id != null) stackAddressBaseIds.add(address.base.id);
   }
   const types = recoveredTypes?.values || new Map();
   const isAArch64 = legacyAArch64Path(ir, opts);
@@ -243,7 +251,7 @@ export function recoverHighVariables(ir, recoveredTypes, opts = {}) {
       if (v.stackSlot?.offset != null) g.stackOffset = v.stackSlot.offset;
       groups.push(g);
       if (!byKey.has(key)) byKey.set(key, g);
-    } else if (typeName(g.type) === 'unknown' && typeName(t) !== 'unknown') {
+    } else if (isUnknownType(g.type) && !isUnknownType(t)) {
       g.type = t;
     }
     g.values.push(v); valueToGroup.set(v.id, g.id);

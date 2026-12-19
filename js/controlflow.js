@@ -605,9 +605,12 @@ function tryAnalyzeGraphWasm(succ, predecessors, edgeCount, canonicalEntry, term
     const bodyNodesPtr = ex.hex_loop_get_ptr(10);
     const exitOffPtr = ex.hex_loop_get_ptr(11);
     const exitNodesPtr = ex.hex_loop_get_ptr(12);
-    const completeFlag = ex.hex_loop_get_ptr(16) !== 0;
+    const rawCompleteFlag = ex.hex_loop_get_ptr(16) !== 0;
     const stopCode = ex.hex_loop_get_ptr(17);
-    const retainedMemberships = ex.hex_loop_get_ptr(18);
+    const rawRetainedMemberships = ex.hex_loop_get_ptr(18);
+    const membershipExceeded = rawCompleteFlag && rawRetainedMemberships > limits.maxLoopMemberships;
+    const completeFlag = rawCompleteFlag && !membershipExceeded;
+    const retainedMemberships = membershipExceeded ? 0 : rawRetainedMemberships;
     const walkSteps = ex.hex_loop_get_ptr(19);
 
     const backEdges = new Array(numBackEdges);
@@ -647,11 +650,13 @@ function tryAnalyzeGraphWasm(succ, predecessors, edgeCount, canonicalEntry, term
       }
     }
 
-    const loopStopReason = stopCode === 1
-      ? 'loop-walk-budget'
-      : stopCode === 2
-        ? 'loop-membership-budget'
-        : null;
+    const loopStopReason = membershipExceeded
+      ? 'loop-membership-budget'
+      : stopCode === 1
+        ? 'loop-walk-budget'
+        : stopCode === 2
+          ? 'loop-membership-budget'
+          : null;
 
     recordWasmCall('cfg');
     recordWasmCall('loops');
@@ -747,7 +752,7 @@ export function analyzeGraph(successors, entry = 0, terminating = null, options 
     const header = edge.to, latch = edge.from;
     let loop = loopByHeader.get(header);
     if (!loop) {
-      loop = { header, latches: new Set(), nodes: new Set([header]), exits: new Set() };
+      loop = { header, latches: new Set(), nodes: new Set(), exits: new Set() };
       loopByHeader.set(header, loop);
     }
     loop.latches.add(latch);
@@ -759,6 +764,15 @@ export function analyzeGraph(successors, entry = 0, terminating = null, options 
       walkSteps += 1;
       if (walkSteps > limits.maxLoopWalkSteps) { walkExhausted = true; break; }
       for (const p of predecessors[x]) {
+        // PR9993-B4-268: every predecessor visit is walk work. Charging only the
+        // popped node let a complete m-node loop (every node a latch) do ~m^3
+        // predecessor visits under a ~m^2 charge and still report `complete`
+        // (m=700 with maxEdges raised: walkSteps 977902 vs >= 3.4e8 visits). Charged identically in
+        // cpp/src/cfg/loop_engine.cpp so the JS fallback and WASM agree.
+        // Regressions: tests/performance/issue-8887-natural-loop-membership-budget.test.mjs,
+        // cpp/tests/test_loops_native.cpp.
+        walkSteps += 1;
+        if (walkSteps > limits.maxLoopWalkSteps) { walkExhausted = true; break; }
         if (!reachable.has(p) || members.has(p)) continue;
         // Side-entry nodes make the region irreducible; do not absorb them.
         if (!dominators[p].has(header)) continue;
@@ -766,6 +780,7 @@ export function analyzeGraph(successors, entry = 0, terminating = null, options 
         members.add(p);
         if (p !== header) stack.push(p);
       }
+      if (walkExhausted) break;
     }
     if (walkExhausted) { loopStopReason = 'loop-walk-budget'; break; }
     const before = loop.nodes.size;

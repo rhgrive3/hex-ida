@@ -34,13 +34,20 @@ class ArenaAllocator {
     AllocatorNode *Next = nullptr;
   };
 
-  void addNode(size_t Capacity) {
+  bool addNode(size_t Capacity) {
     AllocatorNode *NewHead = new AllocatorNode;
+    if (!NewHead)
+      return false;
     NewHead->Buf = new uint8_t[Capacity];
+    if (!NewHead->Buf) {
+      delete NewHead;
+      return false;
+    }
     NewHead->Next = Head;
     NewHead->Capacity = Capacity;
     Head = NewHead;
     NewHead->Used = 0;
+    return true;
   }
 
 public:
@@ -48,7 +55,6 @@ public:
 
   ~ArenaAllocator() {
     while (Head) {
-      assert(Head->Buf);
       delete[] Head->Buf;
       AllocatorNode *Next = Head->Next;
       delete Head;
@@ -61,54 +67,59 @@ public:
   ArenaAllocator &operator=(const ArenaAllocator &) = delete;
 
   char *allocUnalignedBuffer(size_t Size) {
-    assert(Head && Head->Buf);
-
-    uint8_t *P = Head->Buf + Head->Used;
-
-    Head->Used += Size;
-    if (Head->Used <= Head->Capacity)
+    if (Head && Head->Buf && Size <= Head->Capacity - Head->Used) {
+      uint8_t *P = Head->Buf + Head->Used;
+      Head->Used += Size;
       return reinterpret_cast<char *>(P);
+    }
 
-    addNode(std::max(AllocUnit, Size));
+    if (!addNode(std::max(AllocUnit, Size)))
+      return nullptr;
     Head->Used = Size;
     return reinterpret_cast<char *>(Head->Buf);
   }
 
   template <typename T, typename... Args> T *allocArray(size_t Count) {
+    if (Count > static_cast<size_t>(-1) / sizeof(T))
+      return nullptr;
     size_t Size = Count * sizeof(T);
-    assert(Head && Head->Buf);
+    if (Head && Head->Buf) {
+      size_t P = (size_t)Head->Buf + Head->Used;
+      uintptr_t AlignedP =
+          (((size_t)P + alignof(T) - 1) & ~(size_t)(alignof(T) - 1));
+      uint8_t *PP = (uint8_t *)AlignedP;
+      size_t Adjustment = AlignedP - P;
+      if (Adjustment <= Head->Capacity - Head->Used &&
+          Size <= Head->Capacity - Head->Used - Adjustment) {
+        Head->Used += Size + Adjustment;
+        return new (PP) T[Count]();
+      }
+    }
 
-    size_t P = (size_t)Head->Buf + Head->Used;
-    uintptr_t AlignedP =
-        (((size_t)P + alignof(T) - 1) & ~(size_t)(alignof(T) - 1));
-    uint8_t *PP = (uint8_t *)AlignedP;
-    size_t Adjustment = AlignedP - P;
-
-    Head->Used += Size + Adjustment;
-    if (Head->Used <= Head->Capacity)
-      return new (PP) T[Count]();
-
-    addNode(std::max(AllocUnit, Size));
+    if (!addNode(std::max(AllocUnit, Size)))
+      return nullptr;
     Head->Used = Size;
     return new (Head->Buf) T[Count]();
   }
 
   template <typename T, typename... Args> T *alloc(Args &&... ConstructorArgs) {
     constexpr size_t Size = sizeof(T);
-    assert(Head && Head->Buf);
-
-    size_t P = (size_t)Head->Buf + Head->Used;
-    uintptr_t AlignedP =
-        (((size_t)P + alignof(T) - 1) & ~(size_t)(alignof(T) - 1));
-    uint8_t *PP = (uint8_t *)AlignedP;
-    size_t Adjustment = AlignedP - P;
-
-    Head->Used += Size + Adjustment;
-    if (Head->Used <= Head->Capacity)
-      return new (PP) T(std::forward<Args>(ConstructorArgs)...);
+    if (Head && Head->Buf) {
+      size_t P = (size_t)Head->Buf + Head->Used;
+      uintptr_t AlignedP =
+          (((size_t)P + alignof(T) - 1) & ~(size_t)(alignof(T) - 1));
+      uint8_t *PP = (uint8_t *)AlignedP;
+      size_t Adjustment = AlignedP - P;
+      if (Adjustment <= Head->Capacity - Head->Used &&
+          Size <= Head->Capacity - Head->Used - Adjustment) {
+        Head->Used += Size + Adjustment;
+        return new (PP) T(std::forward<Args>(ConstructorArgs)...);
+      }
+    }
 
     static_assert(Size < AllocUnit);
-    addNode(AllocUnit);
+    if (!addNode(AllocUnit))
+      return nullptr;
     Head->Used = Size;
     return new (Head->Buf) T(std::forward<Args>(ConstructorArgs)...);
   }

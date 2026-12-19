@@ -286,7 +286,10 @@ export function parseELF(input, options = {}) {
       signal: options.signal,
       symbols: !dynsymAuthoritative,
       relocations: !hasRelocations,
+      relrRelocations: true,
       sectionDynamicPresent: hasDynamic,
+      relocationLimits: options.relocationLimits,
+      dynamicSymbolLimits: options.dynamicSymbolLimits,
     }),
   );
   if (!dynsymAuthoritative) reconcileDynamicSymbolFallbackEvidence(image);

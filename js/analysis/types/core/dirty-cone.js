@@ -44,6 +44,15 @@ export class DirtyConeIndex {
     this.pinMasks = new Map();
   }
 
+  clear() {
+    this.calleesOf.clear();
+    this.callersOf.clear();
+    this.structRefs.clear();
+    this.globalRefs.clear();
+    this.polymorphicFuncs.clear();
+    this.pinMasks.clear();
+  }
+
   addCallEdge(callerId, calleeId) {
     if (callerId === undefined || calleeId === undefined) return;
     addToSetMap(this.calleesOf, callerId, calleeId);
@@ -104,10 +113,14 @@ export class DirtyConeIndex {
   invalidateAddressRange(startVa, endVa, funcRanges) {
     const start = BigInt(startVa);
     const end = BigInt(endVa);
+    if (end <= start) return [];
     const affected = [];
     for (const fn of funcRanges || []) {
       const fStart = BigInt(fn.startVa ?? fn.start_va ?? 0);
-      const fEnd = BigInt(fn.endVa ?? fn.end_va ?? fStart);
+      const explicitEnd = fn.endVa ?? fn.end_va;
+      const fEnd = BigInt(explicitEnd ?? fStart);
+      // Empty/reversed spans cannot intersect. Keep the existing point fallback for unknown ends.
+      if (explicitEnd != null && fEnd <= fStart) continue;
       if (fStart < end && fEnd > start) {
         const funcId = fn.funcId ?? fn.id ?? fStart;
         affected.push(funcId);
@@ -134,11 +147,15 @@ export class DirtyConeIndex {
     return affected;
   }
 
-  _resolveSeedFuncs(seed) {
+  _resolveSeedFuncs(seed, seen = new WeakSet()) {
     const out = [];
-    if (!seed) return out;
+    if (seed === null || seed === undefined) return out;
     if (typeof seed === 'string' || typeof seed === 'number' || typeof seed === 'bigint') {
       return [seed];
+    }
+    if (typeof seed === 'object') {
+      if (seen.has(seed)) return out;
+      seen.add(seed);
     }
     if (seed.kind === 'func' && seed.funcId !== undefined) {
       return [seed.funcId];
@@ -151,12 +168,12 @@ export class DirtyConeIndex {
     }
     if (seed.kind === 'multi' && Array.isArray(seed.seeds)) {
       for (const s of seed.seeds) {
-        out.push(...this._resolveSeedFuncs(s));
+        out.push(...this._resolveSeedFuncs(s, seen));
       }
       return out;
     }
     if (Array.isArray(seed)) {
-      for (const s of seed) out.push(...this._resolveSeedFuncs(s));
+      for (const s of seed) out.push(...this._resolveSeedFuncs(s, seen));
       return out;
     }
     return out;
@@ -167,12 +184,25 @@ export class DirtyConeIndex {
    * Respects depth bounds, total node budget, sync/async wave split, and POLYMORPHIC barriers.
    */
   computeDirtyCone(seed, options = {}) {
-    const maxUpstreamDepth =
-      options.maxUpstreamDepth ?? DEFAULT_DIRTY_CONE_OPTIONS.maxUpstreamDepth;
-    const maxDownstreamDepth =
-      options.maxDownstreamDepth ?? DEFAULT_DIRTY_CONE_OPTIONS.maxDownstreamDepth;
-    const maxNodes = options.maxNodes ?? options.budget ?? DEFAULT_DIRTY_CONE_OPTIONS.maxNodes;
-    const syncBudget = options.syncBudget ?? DEFAULT_DIRTY_CONE_OPTIONS.syncBudget;
+    const normLimit = (val, fallback) => {
+      if (val === undefined || val === null) return fallback;
+      const n = Number(val);
+      if (!Number.isFinite(n) || n < 0) return fallback;
+      return Math.floor(n);
+    };
+    const maxUpstreamDepth = normLimit(
+      options.maxUpstreamDepth,
+      DEFAULT_DIRTY_CONE_OPTIONS.maxUpstreamDepth
+    );
+    const maxDownstreamDepth = normLimit(
+      options.maxDownstreamDepth,
+      DEFAULT_DIRTY_CONE_OPTIONS.maxDownstreamDepth
+    );
+    const maxNodes = normLimit(
+      options.maxNodes ?? options.budget,
+      DEFAULT_DIRTY_CONE_OPTIONS.maxNodes
+    );
+    const syncBudget = normLimit(options.syncBudget, DEFAULT_DIRTY_CONE_OPTIONS.syncBudget);
     const stopAtPolymorphic =
       options.stopAtPolymorphic ?? DEFAULT_DIRTY_CONE_OPTIONS.stopAtPolymorphic;
     const direction = options.direction || 'both'; // 'both' | 'upstream' | 'downstream'
@@ -234,11 +264,15 @@ export class DirtyConeIndex {
     };
 
     while ((upHead < upQueue.length || downHead < downQueue.length) && !truncated) {
-      if (upHead < upQueue.length) {
+      // Advance only the shallowest frontier. Keep upstream-first interleaving
+      // on ties so the first visit records both the shortest depth and its direction.
+      const up = upQueue[upHead];
+      const down = downQueue[downHead];
+      if (up && (!down || up.depth <= down.depth)) {
         const cur = upQueue[upHead++];
         expandNeighbors(cur.id, cur.depth, maxUpstreamDepth, this.callersOf, 'upstream', upQueue, upVisited);
       }
-      if (!truncated && downHead < downQueue.length) {
+      if (!truncated && down && (!up || down.depth <= up.depth)) {
         const cur = downQueue[downHead++];
         expandNeighbors(
           cur.id,

@@ -124,7 +124,7 @@ export function parseLoadConfig(r, dir, image, sharedBudget = null) {
       return sec;
     }
 
-    const delta = target - image.imageBase;
+    const delta = image.imageBase == null ? -1n : target - image.imageBase;
     const fileBacked = delta > 0n && delta <= 0xffffffffn
       ? mappedFileRangeForRva(image, Number(delta))
       : null;
@@ -183,7 +183,7 @@ function loadedImageSpanForAddress(image, address, size, { writable = false } = 
   if (!Number.isSafeInteger(size) || size <= 0) return false;
   const start = BigInt(address);
   const finish = start + BigInt(size);
-  if (start < image.imageBase) return false;
+  if (image.imageBase == null || start < image.imageBase) return false;
   const sizeOfImage = image.metadata?.sizeOfImage;
   if (Number.isSafeInteger(sizeOfImage) && sizeOfImage >= 0 && finish > image.imageBase + BigInt(sizeOfImage)) return false;
   const owners = [...(image.sections || []), ...(image.segments || [])].filter(peExactMappingOwner);
@@ -287,7 +287,7 @@ export function parseTlsDirectory(r, dir, image, sharedBudget = null) {
       return sec;
     }
 
-    const delta = target - image.imageBase;
+    const delta = image.imageBase == null ? -1n : target - image.imageBase;
     const fileBacked = delta > 0n && delta <= 0xffffffffn
       ? mappedFileRangeForRva(image, Number(delta))
       : null;
@@ -325,10 +325,11 @@ function mappedCStringAtRva(r, image, rva, budget, label) {
   }
   const nulAt = r.slice(range.start, max).indexOf(0);
   if (nulAt < 0) {
-    budget.take({ inputBytes: max, operations: 1 }, `${label}-string-scan`);
     if (maxByStringBudget < rawMax) {
+      budget.take({ inputBytes: max, stringBytes: max * 2, operations: 1 }, `${label}-string`);
       budget.partial(`${label}:string-budget-exhausted`, `Ignored ${label} string exceeding remaining string budget`);
     } else {
+      budget.take({ inputBytes: max, operations: 1 }, `${label}-string-scan`);
       failed.add(failKey);
       budget.partial(`${label}:unterminated-string`, `Ignored ${label} string without a NUL terminator inside its mapped span`);
     }
@@ -354,10 +355,11 @@ function mappedCStringAtOffset(r, start, end, budget, label) {
   }
   const nulAt = r.slice(start, max).indexOf(0);
   if (nulAt < 0) {
-    budget.take({ inputBytes: max, operations: 1 }, `${label}-string-scan`);
     if (maxByStringBudget < rawMax) {
+      budget.take({ inputBytes: max, stringBytes: max * 2, operations: 1 }, `${label}-string`);
       budget.partial(`${label}:string-budget-exhausted`, `Ignored ${label} string exceeding remaining string budget`);
     } else {
+      budget.take({ inputBytes: max, operations: 1 }, `${label}-string-scan`);
       failed.add(failKey);
       budget.partial(`${label}:unterminated-string`, `Ignored ${label} string without a NUL terminator inside its span`);
     }
@@ -414,7 +416,7 @@ export function parseExports(r, dir, image, sharedBudget = null) {
     // the name, laundering a malformed table into a complete parse.
     if(ordIndex>=numberOfFunctions){budget.partial('exports:name-ordinal-range',`Ignored PE export name with ordinal-table index ${ordIndex} outside the export address table (${numberOfFunctions} entries)`);continue;}
     const name=mappedCStringAtRva(r,image,nrva,budget,'PE export name');
-    if(!name)continue;
+    if(!name){if(!budget.stopped)budget.partial('exports:empty-name','Ignored PE export with empty or unreadable name');continue;}
     const aliases=names.get(ordIndex);
     if(aliases)aliases.add(name);else names.set(ordIndex,new Set([name]));
   }
@@ -434,7 +436,7 @@ export function parseExports(r, dir, image, sharedBudget = null) {
       if(!forwarderRange){budget.partial('PE export forwarder:unmapped-string','Ignored PE export forwarder string outside a file-backed mapping');continue;}
       const forwarderEnd=Math.min(forwarderRange.end,forwarderRange.start+(dirEnd-frva));
       const forwarder=mappedCStringAtOffset(r,forwarderRange.start,forwarderEnd,budget,'PE export forwarder');
-      if(!forwarder)continue;
+      if(!forwarder){if(!budget.stopped)budget.partial('exports:empty-forwarder','Ignored PE export with empty or unreadable forwarder');continue;}
       if(!validPEForwarderTarget(forwarder)){budget.partial('exports:forwarder-target-format','Ignored malformed PE export forwarder target');continue;}
       if(selfDllBase){
         const fsep=forwarder.lastIndexOf('.');

@@ -957,6 +957,15 @@ class CfgStructurer {
     return true;
   }
 
+  // #9993 test_r2_f5_switch_in_loop_multisource_bfs_no_degrade:
+  // 256 cases can share a 128-block empty branch chain. Cache only a
+  // fully traversed path to this switch's break, with its source location.
+  // Keep #10016 test_shared_tail_expansion_budget's work limit unchanged.
+  struct EmptyBreakPath {
+    int32_t start = -1;
+    int32_t last = -1;
+  };
+
   bool structure_switch(const StructurerBlock& blk,
                         int32_t merge_block,
                         int32_t loop_header,
@@ -973,13 +982,66 @@ class CfgStructurer {
     hex::Vec<SwitchGroup> groups(arena_);
     if (!group_switch(blk, groups)) return false;
     const bool has_default = is_valid_block(blk.switch_default) && blk.switch_default != merge_block;
+    // Inside an enclosing loop, a switch case that exits directly to outer loop_exit
+    // (when loop_exit != merge_block) cannot use C `break;` (which only breaks the switch)
+    // and would otherwise duplicate loop_exit inside and outside the loop.
+    // Use a single O(V + E) multi-source BFS seeded with all case targets + default
+    // (strictly equivalent to per-case reachability without O(C*(V+E)) work blowup).
+    if (loop_exit >= 0 && loop_exit != merge_block) {
+      if (!sw_bfs_vis_) sw_bfs_vis_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+      if (!sw_bfs_q_) sw_bfs_q_ = hex::arena_alloc_zeroed<uint32_t>(*arena_, n_);
+      if (!sw_bfs_vis_ || !sw_bfs_q_ || sw_bfs_stamp_ == UINT32_MAX) {
+        abort_reason_ = STRUCT_DEGRADE_ARENA_OOM;
+        return false;
+      }
+      const uint32_t stamp = ++sw_bfs_stamp_;
+      uint32_t qh = 0u;
+      uint32_t qt = 0u;
+      auto seed_target = [&](int32_t start) -> bool {
+        if (!is_valid_block(start) || start == merge_block || start == loop_header) return true;
+        if (start == loop_exit) {
+          abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+          return false;
+        }
+        const uint32_t su = static_cast<uint32_t>(start);
+        if (sw_bfs_vis_[su] != stamp) {
+          sw_bfs_vis_[su] = stamp;
+          sw_bfs_q_[qt++] = su;
+        }
+        return true;
+      };
+      for (const SwitchGroup& group : groups) {
+        if (!seed_target(group.target)) return false;
+      }
+      if (has_default && !seed_target(blk.switch_default)) return false;
+      while (qh < qt) {
+        if (!charge_work()) return false;
+        const uint32_t u = sw_bfs_q_[qh++];
+        for (uint32_t e = succ_off_[u]; e < succ_off_[u + 1u]; ++e) {
+          if (!charge_work()) return false;
+          const uint32_t v = succ_dst_[e];
+          const int32_t vi = static_cast<int32_t>(v);
+          if (vi == loop_exit) {
+            abort_reason_ = STRUCT_DEGRADE_IRREDUCIBLE_CFG;
+            return false;
+          }
+          if (vi == merge_block || vi == loop_header) continue;
+          if (sw_bfs_vis_[v] != stamp) {
+            sw_bfs_vis_[v] = stamp;
+            sw_bfs_q_[qt++] = v;
+          }
+        }
+      }
+    }
+
     hex::Vec<CSwitchCase> cases(arena_);
+    EmptyBreakPath empty_path;
 
     for (const SwitchGroup& group : groups) {
       const int32_t target = group.target;
       hex::Vec<CStmt*> case_stmts(arena_);
       if (is_valid_block(target) && target != merge_block) {
-        if (!structure_region(target, merge_block, loop_header, merge_block, -1, depth + 1u, case_stmts)) {
+        if (!structure_region(target, merge_block, loop_header, merge_block, -1, depth + 1u, case_stmts, &empty_path)) {
           return false;
         }
       }
@@ -1022,7 +1084,6 @@ class CfgStructurer {
       if (!sc.body || !cases.push_back(sc)) return false;
     }
 
-    (void)loop_exit;
     CStmt* sw = builder_.make_switch(blk.cond, cases.data(), static_cast<uint32_t>(cases.size()),
                                      effective_term_addr(blk), blk.id);
     if (!sw || !out.push_back(sw)) return false;
@@ -1062,7 +1123,9 @@ class CfgStructurer {
                         int32_t loop_exit,
                         int32_t skip_loop_header,
                         uint32_t depth,
-                        hex::Vec<CStmt*>& out) {
+                        hex::Vec<CStmt*>& out,
+                        EmptyBreakPath* empty_path = nullptr) {
+    int32_t empty_start = -1;
     if (depth >= opts_.max_recursion_depth) {
       abort_reason_ = STRUCT_DEGRADE_RECURSION_DEPTH;
       return false;
@@ -1115,6 +1178,7 @@ class CfgStructurer {
           abort_reason_ = STRUCT_DEGRADE_REGION_BOUNDARY;
           return false;
         }
+        empty_start = -1;
         emitted_loop_[lid] = 1u;
         const LoopInfo& lp = loop_forest_.loops[lid];
         if (!structure_loop(lp, stop_block, depth + 1u, out)) return false;
@@ -1139,9 +1203,18 @@ class CfgStructurer {
         return true;
       }
 
+      if (blk.term_op != TERM_BR || blk.stmt_count) empty_start = -1;
       if (blk.term_op == TERM_BR) {
         const int32_t nxt = blk.succ_true;
+        if (empty_path && empty_path->start >= 0 && cur == empty_path->start) {
+          const auto& last = cfg_.blocks[empty_path->last];
+          CStmt* brk = builder_.make_break(effective_term_addr(last), last.id);
+          if (!brk || !out.push_back(brk)) return false;
+          ++stats_.num_break;
+          return true;
+        }
         if (loop_exit >= 0 && nxt == loop_exit) {
+          if (empty_path && empty_start >= 0) *empty_path = {empty_start, cur};
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           if (!brk || !out.push_back(brk)) return false;
           ++stats_.num_break;
@@ -1154,6 +1227,7 @@ class CfgStructurer {
           ++stats_.num_continue;
           return true;
         }
+        if (empty_path && empty_start < 0) empty_start = nxt;
         cur = nxt;
         continue;
       }
@@ -1162,9 +1236,9 @@ class CfgStructurer {
         int32_t merge = ipdom_[cur];
         if (merge < 0) merge = stop_block;
         if (!structure_switch(blk, merge, loop_header, loop_exit, depth + 1u, out)) return false;
-        if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
-          // Case breaks leave only the switch. Fallthrough from this switch
-          // reaches the enclosing loop's exit, not its next iteration.
+        if (loop_exit >= 0 && merge == loop_exit) {
+          // A case break leaves only the switch. Exit the enclosing scope as
+          // well, even when the region stops at a loop header, not its exit.
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           if (!brk || !out.push_back(brk)) return false;
           ++stats_.num_break;
@@ -1237,9 +1311,11 @@ class CfgStructurer {
         // General if / if-else with merge = ipdom[cur] (or stop_block).
         int32_t merge = ipdom_[cur];
         if (merge < 0) merge = stop_block;
-        // If merge is outside current stop_block (e.g. loop exit), clamp to stop_block.
+        // If merge is outside current stop_block (e.g. loop exit), clamp to stop_block
+        // only if the stop follows cur, not when it is a dominating loop header.
         if (stop_block >= 0 && merge != stop_block && t != merge && f != merge &&
             is_valid_block(merge) && is_valid_block(stop_block) &&
+            rpo_index_[stop_block] > rpo_index_[cur] &&
             rpo_index_[merge] > rpo_index_[stop_block]) {
           merge = stop_block;
         }
@@ -1341,6 +1417,15 @@ class CfgStructurer {
           CStmt* ifs = builder_.make_if(blk.cond, then_blk, else_blk, effective_term_addr(blk), blk.id);
           if (!ifs || !out.push_back(ifs)) return false;
           ++stats_.num_if;
+        }
+        // In a top-tested loop, both arms may already transfer control
+        // (e.g. a switch ending in break versus a continue). There is no
+        // fallthrough to print a second copy of the loop exit here.
+        if (loop_exit >= 0 && merge == loop_exit && stop_block == loop_header &&
+            !then_stmts.empty() && !else_stmts.empty() &&
+            block_ends_with_terminator_stmt(then_stmts.back()) &&
+            block_ends_with_terminator_stmt(else_stmts.back())) {
+          return true;
         }
         if (loop_exit >= 0 && merge == loop_exit && merge == stop_block) {
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
@@ -1607,6 +1692,9 @@ class CfgStructurer {
     cfg_exit_jumps_ = 0u;
     // Region rollback may have invalidated the temporary index.
     switch_group_by_target_ = nullptr;
+    sw_bfs_vis_ = nullptr;
+    sw_bfs_q_ = nullptr;
+    sw_bfs_stamp_ = 0u;
     StructurerResult failure{};
     failure.degrade_reason = STRUCT_DEGRADE_ARENA_OOM;
 
@@ -1694,6 +1782,9 @@ class CfgStructurer {
 
   detail::LoopForest loop_forest_{};
   uint32_t* switch_group_by_target_ = nullptr;
+  uint32_t* sw_bfs_vis_ = nullptr;
+  uint32_t* sw_bfs_q_ = nullptr;
+  uint32_t sw_bfs_stamp_ = 0u;
   uint8_t* emitted_loop_ = nullptr;
 
   uint32_t work_steps_ = 0u;

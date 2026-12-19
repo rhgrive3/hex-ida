@@ -524,7 +524,7 @@ test('T6-13: dyld runtime navigation does not re-enable button while newer looku
     const workers = [];
     globalThis.Worker = class FakeWorker {
       constructor() { workers.push(this); }
-      postMessage() {}
+      postMessage(message) { this.requestId = message.id; }
       terminate() { this.terminated = true; }
     };
     const promptValues = ['0x0', '0x1000', '0x0', '0x2000'];
@@ -575,8 +575,15 @@ test('T6-13: dyld runtime navigation does not re-enable button while newer looku
       await new Promise((r) => setTimeout(r, 10));
       assert.equal(nav.button.disabled, true, 'old aborted lookup finally must not re-enable button while lookup B is active');
 
-      // Now finish lookup B
-      workers[1].onmessage({ data: { ok: true, result: { mapped: true, runtimeAddress: '0x2000', unslidAddress: '0x2000', fileOffset: '0' }, cache: {} } });
+      // #9993: missing or mismatched IDs cannot finish the current request.
+      const reply = { ok:true, result:{ mapped:true, runtimeAddress:'0x2000', unslidAddress:'0x2000', fileOffset:'0' }, cache:{} };
+      workers[1].onmessage({data:reply});
+      assert.equal(workers[1].terminated,undefined);
+      assert.equal(nav.button.disabled,true);
+      workers[1].onmessage({data:{...reply,id:workers[1].requestId+1}});
+      assert.equal(workers[1].terminated,undefined);
+      assert.equal(nav.button.disabled,true);
+      workers[1].onmessage({data:{...reply,id:workers[1].requestId}});
       await Promise.all([p1, p2]);
       await new Promise((r) => setTimeout(r, 10));
       assert.equal(nav.button.disabled, false, 'button must re-enable after lookup B completes');

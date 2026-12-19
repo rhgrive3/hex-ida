@@ -15,6 +15,9 @@ import {
   classifySectionWasm,
   WASM_GENERAL_LIBC_SPECS,
   STANDARD_C_VOID_RETURN_FUNCS,
+  STANDARD_C_POSIX_DECLARED,
+  wasmCreateArm64ProgramScanSession,
+  getFallbackCount,
   getWasmCallCount,
   resetAllTelemetry,
 } from '../js/core/hex-engine-bridge.js';
@@ -377,4 +380,92 @@ test('Phase 1 cross-review regression guards: multi-line braceless if/else, over
   assert.equal(withEngineMode('wasm', () => classifySectionWasm(progbitsEmpty, true)) & HEX_SEC_CLASS_ZEROFILL, 0);
   const elfWriteFlags = { name: '.data', type: 1, flags: 1, size: 64 };
   assert.equal(withEngineMode('wasm', () => classifySectionWasm(elfWriteFlags, true)) & HEX_SEC_CLASS_ZEROFILL, 0);
+});
+
+test('call ABI: fallback agrees with the compiled table for every declared name and decoration', () => {
+  const names = new Set([
+    ...Object.keys(WASM_GENERAL_LIBC_SPECS), ...STANDARD_C_VOID_RETURN_FUNCS, ...STANDARD_C_POSIX_DECLARED,
+  ]);
+  assert.ok(names.size >= 509, 'exercise the complete baseline catalog, including POSIX-only entries');
+  const inputs = new Set();
+  for (const name of names) {
+    inputs.add(name);
+    inputs.add(`_${name}`);
+    inputs.add(`imp___stubs__${name}`);
+    inputs.add(`${name}@LIB_1.0`);
+  }
+  for (const alias of ['__isoc99_scanf', '__isoc99_sscanf', '__isoc99_fscanf', '__isoc23_scanf',
+    '__isoc23_sscanf', '__isoc23_fscanf', '__isoc23_strtol', '__isoc23_strtoul',
+    '__isoc23_strtoll', '__isoc23_strtoull', 'objc_msgSend$count', '_objc_msgSendSuper2$init']) {
+    inputs.add(alias);
+    inputs.add(`imp___stubs__${alias}`);
+  }
+  resetAllTelemetry();
+  for (const name of inputs) {
+    const native = withEngineMode('wasm', () => lookupCallAbiWasm(name));
+    assert.ok(native, `expected a compiled descriptor for ${name}`);
+    assert.deepEqual(withEngineMode('js', () => lookupCallAbiWasm(name)), native, name);
+  }
+  for (const mode of ['js', 'wasm']) {
+    assert.equal(withEngineMode(mode, () => lookupCallAbiWasm('customCaption')), null);
+  }
+  assert.equal(getWasmCallCount('analysis'), inputs.size + 1, 'no fallback-to-fallback comparisons');
+});
+
+test('program scan: implicit and explicit counts retain independent results across scratch reuse', () => {
+  const source = new Uint32Array(32774).fill(0xd503201f); // NOP
+  source[2] = 0xd65f03c0; // RET
+  const words = source.subarray(2, 32773);
+  const ex = getHexEngineExports();
+  function scan(count) {
+    const session = wasmCreateArm64ProgramScanSession({ rangeStart: 0x1000n, totalWords: words.length });
+    assert.ok(session);
+    const parts = [];
+    try {
+      session.scanChunk(words, count, (kinds) => {
+        assert.notEqual(kinds.buffer, ex.memory.buffer, 'callbacks own their result, not shared scratch');
+        parts.push(kinds);
+      });
+    } finally {
+      session.dispose();
+    }
+    assert.deepEqual(parts.map(part => part.length), [32768, 3]);
+    assert.notEqual(parts[0][0], parts[1][0], 'the first result still starts with RET');
+    return parts;
+  }
+  assert.deepEqual(scan(undefined), scan(words.length));
+});
+
+test('program scan: cancelling a callback does not dispose the session or leave it busy', () => {
+  const session = wasmCreateArm64ProgramScanSession({ rangeStart: 0x1000n, totalWords: 2 });
+  assert.ok(session);
+  try {
+    const cancelled = new Error('stop this page');
+    assert.throws(() => session.scanChunk(Uint32Array.of(0xd503201f), 1, () => { throw cancelled; }),
+      err => err === cancelled);
+    let delivered = 0;
+    session.scanChunk(Uint32Array.of(0xd65f03c0), 1, kinds => { delivered += kinds.length; });
+    assert.equal(delivered, 1);
+  } finally {
+    session.dispose();
+  }
+});
+
+test('analysis: local copy errors use JS telemetry and leave the current engine available', () => {
+  const lines = ['x0 = 1;', 'show();'];
+  const bytes = wordsToBytes([0xd503201f, 0xd65f03c0]);
+  const ex = getHexEngineExports();
+  const readCaller = () => inferCallerDefinedArgRegs(lines, 1, 'show()');
+  const readEntry = () => scanArm64EntryArgRegs(bytes);
+  const expectedCaller = withEngineMode('js', readCaller);
+  const expectedEntry = withEngineMode('js', readEntry);
+  const noCopy = () => { throw new Error('local copy unavailable'); };
+  Object.defineProperty(lines, 'slice', { value: noCopy });
+  Object.defineProperty(bytes, 'subarray', { value: noCopy });
+  resetAllTelemetry();
+  assert.deepEqual(withEngineMode('wasm', readCaller), expectedCaller);
+  assert.deepEqual(withEngineMode('wasm', readEntry), expectedEntry);
+  assert.equal(getFallbackCount('analysis:js_exception'), 2);
+  assert.equal(getFallbackCount('analysis:wasm_exception'), 0);
+  assert.equal(getHexEngineExports(), ex);
 });

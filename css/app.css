@@ -733,6 +733,12 @@ button { font: inherit; color: inherit; }
 .sheet-body.nogrow { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
 .sheet-body.nogrow > .graphwrap { flex: 1 1 auto; min-height: 0; max-height: none; }
 
+.search-results-area { position: relative; }
+.search-results-area .list li[aria-busy="true"] { padding-inline-end: 100px; }
+.search-results-area > .search-page-stop {
+  position: absolute; inset-inline-end: 12px; bottom: 1px;
+  min-height: 44px; min-width: 44px;
+}
 .list { list-style: none; margin: 0; padding: 0; }
 .list li {
   display: flex; align-items: center; gap: 10px;

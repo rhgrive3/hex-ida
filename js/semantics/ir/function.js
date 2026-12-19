@@ -163,6 +163,13 @@ function summaryReferenceCount(summary, seen) {
   for (const scope of [summary.memoryRead, summary.memoryWrite]) {
     if (!scope || typeof scope !== 'object') continue;
     count = addReferenceCount(count, arrayLength(scope.accesses));
+    if (Array.isArray(scope.accesses)) {
+      for (const access of scope.accesses) {
+        if (access && typeof access === 'object') {
+          count = addReferenceCount(count, arrayLength(access.faults));
+        }
+      }
+    }
     count = addReferenceCount(count, arrayLength(scope.addressSpaces));
   }
   if (summary.unknownEffects && typeof summary.unknownEffects === 'object') {
@@ -171,13 +178,16 @@ function summaryReferenceCount(summary, seen) {
   return count;
 }
 
-function countReferences(nodes, values, blocks) {
+function countReferences(nodes, values, blocks, unknowns = []) {
   let count = 0;
   for (const node of nodes) {
     for (const key of ['inputs', 'outputs', 'targets', 'sourceEffectIds']) {
       count = addReferenceCount(count, arrayLength(node[key]));
     }
-    if (node.memory) count = addReferenceCount(count, 1);
+    if (node.memory) {
+      count = addReferenceCount(count, 1);
+      count = addReferenceCount(count, arrayLength(node.memory.faults));
+    }
     if (node.metadata?.returnControlTarget?.valueId != null) count = addReferenceCount(count, 1);
     count = addReferenceCount(count, summaryReferenceCount(node.call));
     count = addReferenceCount(count, summaryReferenceCount(node.intrinsic));
@@ -186,6 +196,7 @@ function countReferences(nodes, values, blocks) {
   for (const value of values) {
     if (value.definitionNodeId != null) count = addReferenceCount(count, 1);
   }
+  void unknowns;
   return count;
 }
 
@@ -193,7 +204,7 @@ function countReferences(nodes, values, blocks) {
 // before nested collections are normalized, sorted, deduplicated, frozen, or
 // serialized. Invalid objects still fail through the normal validators; an
 // overflow sentinel rejects even when arithmetic cannot remain safe.
-function countRawReferences(blocks, values, nodes, seen) {
+function countRawReferences(blocks, values, nodes, unknowns, seen) {
   let count = 0;
   for (const block of blocks) {
     const blockView = cacheReferenceReads(object(block, 'semantic-ir-invalid-block'), seen);
@@ -208,11 +219,17 @@ function countRawReferences(blocks, values, nodes, seen) {
     for (const key of ['inputs', 'outputs', 'targets', 'sourceEffectIds']) {
       count = addReferenceCount(count, arrayLength(nodeView[key]));
     }
-    if (nodeView.memory != null) count = addReferenceCount(count, 1);
+    if (nodeView.memory != null) {
+      count = addReferenceCount(count, 1);
+      if (typeof nodeView.memory === 'object') {
+        count = addReferenceCount(count, arrayLength(nodeView.memory.faults));
+      }
+    }
     if (nodeView.metadata?.returnControlTarget?.valueId != null) count = addReferenceCount(count, 1);
     count = addReferenceCount(count, summaryReferenceCount(nodeView.call, seen));
     count = addReferenceCount(count, summaryReferenceCount(nodeView.intrinsic, seen));
   }
+  void unknowns;
   return count;
 }
 
@@ -393,11 +410,27 @@ export function createSemanticIrFunction(input, options = {}) {
   const rawBlocks = cacheReferenceReads(array(input.blocks, 'semantic-ir-blocks-required'), referenceReads);
   const rawValues = cacheReferenceReads(array(input.values, 'semantic-ir-values-required'), referenceReads);
   const rawNodes = cacheReferenceReads(array(input.nodes, 'semantic-ir-nodes-required'), referenceReads);
+  const rawUnknowns = cacheReferenceReads(array(input.unknowns ?? [], 'semantic-ir-invalid-function-unknowns'), referenceReads);
   assertWithinBudget(rawBlocks.length, options, 'maxBlocks');
   assertWithinBudget(rawValues.length, options, 'maxValues');
   assertWithinBudget(rawNodes.length, options, 'maxNodes');
   // Preflight the complete reference denominator before nested normalization.
-  assertWithinBudget(countRawReferences(rawBlocks, rawValues, rawNodes, referenceReads), options, 'maxReferences');
+  assertWithinBudget(rawUnknowns.length, options, 'maxReferences');
+  for (const item of rawUnknowns) {
+    if (item && typeof item === 'object') {
+      assertWithinBudget(arrayLength(cacheReferenceReads(item, referenceReads).categories), options, 'maxReferences');
+    }
+  }
+  for (const node of rawNodes) {
+    if (node && typeof node === 'object') {
+      const nv = cacheReferenceReads(node, referenceReads);
+      if (nv.unknown && typeof nv.unknown === 'object') {
+        assertWithinBudget(arrayLength(nv.unknown.categories), options, 'maxReferences');
+        assertWithinBudget(arrayLength(nv.unknown.missing), options, 'maxReferences');
+      }
+    }
+  }
+  assertWithinBudget(countRawReferences(rawBlocks, rawValues, rawNodes, rawUnknowns, referenceReads), options, 'maxReferences');
 
   // Fixed UTF-16 code-unit order keeps canonical serialization locale independent (#5765).
   const compareCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -410,12 +443,12 @@ export function createSemanticIrFunction(input, options = {}) {
     values: rawValues.map((value) => createSemanticValue(cacheReferenceReads(value, referenceReads))).sort((a, b) => compareCodeUnit(a.id, b.id)),
     nodes: rawNodes.map((node) => createSemanticNode(cacheReferenceReads(node, referenceReads))).sort((a, b) => compareCodeUnit(a.id, b.id)),
     completeness: enumValue(input.completeness ?? 'complete', SEMANTIC_SETS.completeness, 'semantic-ir-invalid-function-completeness'),
-    unknowns: array(input.unknowns ?? [], 'semantic-ir-invalid-function-unknowns')
-      .map(normalizeFunctionUnknown)
+    unknowns: rawUnknowns
+      .map((item) => normalizeFunctionUnknown(cacheReferenceReads(item, referenceReads)))
       .sort((a, b) => compareCodeUnit(stableStringify(a), stableStringify(b))),
     origin: requiredOrigin(input, 'semantic-ir-function-origin-required'),
   };
-  assertWithinBudget(countReferences(out.nodes, out.values, out.blocks), options, 'maxReferences');
+  assertWithinBudget(countReferences(out.nodes, out.values, out.blocks, out.unknowns), options, 'maxReferences');
   validateNormalizedFunction(out, options);
   const canonical = deepFreeze(out);
   canonicalSemanticIrProducerArtifacts.add(canonical);

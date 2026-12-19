@@ -692,7 +692,17 @@ function elfExecutableFunctionExtent(image, address, bytes, sectionIndex) {
   const start = typeof address === 'bigint' ? address : strictELFInteger(address, 'address');
   const extent = typeof bytes === 'bigint' ? bytes : strictELFInteger(bytes ?? 0n, 'bytes');
   if (extent < 0n) return null;
-  const execSections = ensureExecMappingCache(getELFMappingCache(image)).execSections;
+  const cache = ensureExecMappingCache(getELFMappingCache(image));
+  if (cache.execSegments.length > 0) return null;
+  if (Number.isInteger(sectionIndex)) {
+    const entry = cache.sectionByIndex.get(sectionIndex) ?? null;
+    if (!entry) return null;
+    if (entry.malformedError) throw entry.malformedError;
+    if (start < entry.lo || start >= entry.hi) return null;
+    if (extent !== 0n && start + extent > entry.hi) return null;
+    return entry.section;
+  }
+  const execSections = cache.execSections;
   for (let i = 0; i < execSections.length; i += 1) {
     const entry = execSections[i];
     if (entry.malformedError) throw entry.malformedError;

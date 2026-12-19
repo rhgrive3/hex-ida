@@ -20,7 +20,7 @@ import { pick, lang } from '../i18n.js';
 
 const PAC_MNEMONICS = new Set(['paciasp', 'pacibsp', 'autiasp', 'autibsp', 'paciaz', 'pacibz', 'autiaz', 'autibz', 'retaa', 'retab', 'braa', 'brab', 'blraa', 'blrab', 'braaz', 'brabz', 'blraaz', 'blrabz', 'eretaa', 'eretab', 'pacia', 'pacib', 'autia', 'autib', 'xpaclri']);
 
-function hexAddr(v) { return '0x' + BigInt(v).toString(16); }
+function hexAddr(v) { const b = BigInt(v); return b < 0n ? '-0x' + (-b).toString(16) : '0x' + b.toString(16); }
 function targetOfOperand(op) {
   if (!op) return null;
   if (op.k === 'imm') return op.value;
@@ -126,7 +126,8 @@ export function buildPatchInput(mode, text, addr, opts = {}) {
   if (mode === 'hex') {
     // Accept "1F 20 03 D5", "1F2003D5 C0035FD6", "0x1F,0x20,…": bytes in file order.
     const tokens = raw.trim().split(/[\s,]+/).filter(Boolean);
-    if (!tokens.length || tokens.some((tok) => !/^(?:0x)?[0-9a-f]+$/i.test(tok))) {
+    // #9993: every editor token must represent whole bytes; patch-file import requires two digits per separated token.
+    if (!tokens.length || tokens.some((tok) => !/^(?:0x)?(?:[0-9a-f]{2})+$/i.test(tok))) {
       return { ok: false, error: pick('16 進のバイト列として読めません（例: 1F 20 03 D5）。', 'Not valid hex bytes (e.g. 1F 20 03 D5).') };
     }
     const compact = tokens.map((tok) => tok.replace(/^0x/i, '')).join('');
@@ -168,7 +169,7 @@ export function editorSeedText(insn, activePatch) {
  */
 export function planPatchPreview(opts = {}) {
   const { addr = 0n, bytes = null, lines = [], originals = [], availableBytes = Infinity, functionEnd = null, arch = 'arm64' } = /** @type {any} */ ((opts && typeof opts === 'object') ? opts : {});
-  const safeBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(0);
+  const safeBytes = bytes instanceof Uint8Array ? bytes : (Array.isArray(bytes) || ArrayBuffer.isView(bytes) ? Uint8Array.from(/** @type {any} */ (bytes)) : new Uint8Array(0));
   const safeOriginals = Array.isArray(originals) ? originals : [];
   const rows = [];
   const warnings = [];

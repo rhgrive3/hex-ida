@@ -317,7 +317,10 @@ function forwardingBigInt(value) {
     if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
     const text = String(value).trim();
     if (!/^[+-]?(?:0x[0-9a-f]+|[0-9]+)$/i.test(text)) return null;
-    return BigInt(text);
+    const negative = text.startsWith('-');
+    const body = negative || text.startsWith('+') ? text.slice(1) : text;
+    const magnitude = BigInt(body);
+    return negative ? -magnitude : magnitude;
   } catch {
     return null;
   }

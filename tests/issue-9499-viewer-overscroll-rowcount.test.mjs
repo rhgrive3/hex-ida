@@ -1,3 +1,4 @@
+import '../docs/audit/repro-pr-9993-viewer-rows.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CodeViewer } from '../js/viewer.js';

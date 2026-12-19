@@ -620,6 +620,8 @@ function fpMulAdd(rawA, rawN, rawM, negA, negProd, fmt, fpcr, exc) {
 
   const mulInvalid = (un.isInf && um.isZero) || (un.isZero && um.isInf);
   if (mulInvalid) {
+    // ARM ARM FPMulAdd: after FPProcessNaNs3, a quiet-NaN addend with an
+    // infinity times zero product still yields the default NaN (FPCR.AH=0).
     exc.flags |= HEX_EMU_FPSR.IOC;
     return fmt.defaultNan;
   }
@@ -2261,7 +2263,7 @@ export class MiniArm64Emu {
         const rn = (w >>> 5) & 0x1f;
         const rt = w & 0x1f;
         const numRegs = opcode === 7 ? 1 : opcode === 10 ? 2 : opcode === 6 ? 3 : opcode === 2 ? 4 : 0;
-        if (numRegs === 0 || (size === 3 && Q === 0)) {
+        if (numRegs === 0) {
           this.stopReason = HEX_EMU_STOP_REASON.UNSUPPORTED_INSN;
           break;
         }
@@ -2815,17 +2817,34 @@ export function runMiniArm64EmuWasm(codeBytes, cfg = {}) {
     }
 
     const dv = new DataView(ex.memory.buffer);
+    let seededMask = 0;
+    let hasZeroSeededGpr = false;
     if ((cfg.flags ?? 0) & 0x04) {
-      dv.setBigUint64(statePtr + 0, BigInt(cfg.arg0Val ?? cfg.arg0_val ?? 0n) & MASK64, true);
+      const val = BigInt(cfg.arg0Val ?? cfg.arg0_val ?? 0n) & MASK64;
+      dv.setBigUint64(statePtr + 0, val, true);
+      seededMask |= 1;
+      if (val === 0n) hasZeroSeededGpr = true;
     }
     if (cfg.initialRegs) {
       for (const [k, v] of Object.entries(cfg.initialRegs)) {
         const idx = Number(k);
         if (Number.isInteger(idx) && idx >= 0 && idx < 31) {
-          dv.setBigUint64(statePtr + idx * 8, BigInt(v) & MASK64, true);
+          const val = BigInt(v) & MASK64;
+          dv.setBigUint64(statePtr + idx * 8, val, true);
+          seededMask |= (1 << idx);
+          if (val === 0n) hasZeroSeededGpr = true;
         } else if (idx === 31) {
           dv.setBigUint64(statePtr + 0xf8, BigInt(v) & MASK64, true);
+          seededMask |= (1 << 31);
         }
+      }
+    }
+    if (seededMask !== 0) {
+      if (typeof ex.hex_arm64_emu_set_gpr_init_mask === 'function') {
+        ex.hex_arm64_emu_set_gpr_init_mask(statePtr, seededMask >>> 0);
+      } else if (hasZeroSeededGpr) {
+        recordFallback('EMU_ZERO_SEED_FALLBACK');
+        return null;
       }
     }
 

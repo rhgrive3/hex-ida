@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { parseCil, probeCil } from '../../../js/managed/cil/parser.js';
+import { probeCil as probeCilBase } from '../../../js/managed/cil/parser-base.js';
 import { createCilMetadataAdmission, CIL_METADATA_BUDGET_VERSION } from '../../../js/managed/cil/metadata-budget.js';
 
 console.log('[phase11] running CIL metadata admission budget regression (#8704)...');
@@ -281,3 +282,13 @@ const UNBOUNDED = { maxRows: null, maxObjects: null, maxStringBytes: null, maxOp
 }
 
 console.log('  ok CIL metadata admission budget regression passed');
+
+// Header-only probes validate an explicitly supplied limit, but neither
+// decode nor charge the metadata rows that only full parsing consumes.
+{
+  const bytes = typeRefFixture(16);
+  assert.throws(() => probeCilBase(bytes, { headerOnly: true, metadataBudget: { maxRows: -1 } }),
+    /cil-metadata-budget-limit-invalid/);
+  assert.equal(probeCilBase(bytes, { headerOnly: true, metadataBudget: { maxRows: 0 } }).supported, true);
+  assert.equal(probeCil(bytes, { metadataBudget: { maxRows: 0 } }).status, 'resource-limited');
+}

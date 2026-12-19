@@ -2,7 +2,7 @@ import { deepFreeze } from '../../core/identity/index.js';
 import { createManagedImageId, createManagedModuleId } from '../shared/identity.js';
 import { CLI_HEADER_SIZE, validateCliHeaderSize } from './cli-header.js';
 import { validateMetadataTableValidMask } from './metadata-layout.js';
-import { createCilMetadataAdmission } from './metadata-budget.js';
+import { createCilMetadataAdmission, isCilMetadataResourceLimit, isCilMetadataBudgetConfigError } from './metadata-budget.js';
 
 function fail(code) { throw new TypeError(code); }
 
@@ -504,6 +504,7 @@ function validateLocalVarSignature(blob, typeDefOrRefCounts = null) {
     while (blob[pos] === 0x45) { // PINNED
       constrained = true;
       pos += 1;
+      pos = consumeCustomMods(blob, pos, code, typeDefOrRefCounts);
     }
     if (!constrained && blob[pos] === 0x16) { // TYPEDBYREF
       pos += 1;
@@ -846,17 +847,26 @@ export function probeCil(bytes, options = {}) {
       const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
       const layout = readPeCliLayout(u8, view);
       if (layout?.cliPresent) {
-        const admission = options?.metadataAdmission
-          ?? (options?.metadataBudget ? createCilMetadataAdmission(options.metadataBudget) : null);
+        const headerOnly = options?.headerOnly === true;
+        // An explicit budget is validated even for header probes. No budget
+        // is allocated on the default header-only path or consumed by it.
+        const admission = options?.metadataAdmission ?? (headerOnly && options?.metadataBudget == null
+          ? null : createCilMetadataAdmission(options?.metadataBudget ?? {}));
         parseMetadataRoot(u8, view, layout.metadataOffset, layout.metadataSize, {
-          headerOnly: options?.headerOnly === true,
+          headerOnly,
           admission,
         });
         return { supported: true, confidence: 1.0, formatVersion: 'pe-cli', vmSpecEdition: 'clr-v4' };
       }
       return { supported: false, confidence: 0, reason: layout?.cliPresent === false ? 'cli-directory-missing' : 'invalid-pe-cli' };
     } catch (error) {
-      if (error?.resourceLimited === true || error?.cancelled === true || error?.message === 'cil-invalid-strings-utf8') throw error;
+      if (isCilMetadataResourceLimit(error)) {
+        return { supported: false, confidence: 0, reason: error.code, status: 'resource-limited', resourceLimited: true };
+      }
+      if (isCilMetadataBudgetConfigError(error)) throw error;
+      if (error?.message === 'cil-invalid-strings-utf8') {
+        return { supported: false, confidence: 0, reason: error.message };
+      }
       return { supported: false, confidence: 0, reason: 'malformed-pe-cli' };
     }
   }

@@ -136,24 +136,27 @@ function rangeInteger(value) {
   return parsed <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(parsed) : null;
 }
 
-function instructionEndOffset(bundle) {
-  const offset = bundle?.bytecodeOffset;
+// A prefixed instruction has one legal entry, not an alias at its opcode.
+// Use it for explicit edges, implicit fallthrough, EH boundaries and method entry.
+function instructionStartOffset(bundle) {
+  let offset = bundle?.bytecodeOffset;
   if (!safeInteger(offset)) return null;
+  const meta = bundle?.metadata;
+  if (meta && typeof meta === 'object') {
+    for (const key of ['volatile', 'readonly', 'unaligned', 'constrained', 'tail']) {
+      const prefix = meta[key]?.bytecodeOffset;
+      if (safeInteger(prefix) && prefix < offset) offset = prefix;
+    }
+  }
+  return offset;
+}
+
+function instructionEndOffset(bundle, startOffset) {
   const range = bundle?.origin?.byteRanges?.[0];
   const start = rangeInteger(range?.start);
   const end = rangeInteger(range?.end);
-  if (start != null && end != null && end > start) {
-    let baseOffset = offset;
-    const meta = bundle?.metadata;
-    if (meta && typeof meta === 'object') {
-      for (const k of ['volatile', 'readonly', 'unaligned', 'constrained', 'tail']) {
-        const mo = meta[k]?.bytecodeOffset;
-        if (safeInteger(mo) && mo < baseOffset) baseOffset = mo;
-      }
-    }
-    return baseOffset + (end - start);
-  }
-  return offset + 1;
+  if (start != null && end != null && end > start) return startOffset + (end - start);
+  return bundle.bytecodeOffset + 1;
 }
 
 function branchEdges(bundle) {
@@ -198,25 +201,17 @@ export function validateCilEffectFunction(decoded, context = {}) {
   const warnings = [];
   const verifierFacts = [];
   const offsets = new Map();
+  const starts = bundles.map(instructionStartOffset);
   let endOffset = 0;
 
   for (let i = 0; i < bundles.length; i++) {
-    const offset = bundles[i]?.bytecodeOffset;
+    const offset = starts[i];
     if (!safeInteger(offset) || offsets.has(offset)) {
       errors.push({ code:'cil-invalid-instruction-boundary', operationId:bundles[i]?.operationId ?? null, offset });
       continue;
     }
     offsets.set(offset, i);
-    const meta = bundles[i]?.metadata;
-    if (meta && typeof meta === 'object') {
-      let prefixStart = offset;
-      for (const k of ['volatile', 'readonly', 'unaligned', 'constrained', 'tail']) {
-        const mo = meta[k]?.bytecodeOffset;
-        if (safeInteger(mo) && mo < prefixStart) prefixStart = mo;
-      }
-      if (prefixStart < offset && !offsets.has(prefixStart)) offsets.set(prefixStart, i);
-    }
-    endOffset = Math.max(endOffset, instructionEndOffset(bundles[i]) ?? (offset + 1));
+    endOffset = Math.max(endOffset, instructionEndOffset(bundles[i], offset));
   }
 
   const maxStack = decoded?.entryState?.maxStack;
@@ -291,7 +286,7 @@ export function validateCilEffectFunction(decoded, context = {}) {
     ?? (context?.nativePointerBits ?? (has32BitNative ? 32 : 64));
   const handlerBits = nativePointerBits === 32 || has32BitNative ? 32 : 64;
 
-  if (bundles.length > 0 && safeInteger(bundles[0]?.bytecodeOffset)) enqueue(bundles[0].bytecodeOffset, [], null);
+  if (safeInteger(starts[0])) enqueue(starts[0], [], null);
   for (const region of regions) {
     if (safeInteger(region?.handlerOffset) && offsets.has(region.handlerOffset)) {
       const entryStack = handlerEntryStack(region, handlerBits);
@@ -383,7 +378,10 @@ export function validateCilEffectFunction(decoded, context = {}) {
     for (const requirement of consumed) {
       const actual = stack.pop();
       const expectedBits = safeInteger(requirement?.bits) && requirement.bits > 0 ? requirement.bits : null;
-      if (expectedBits != null && actual?.bits != null && actual.bits !== expectedBits) {
+      const int32ForNativeIndex = requirement?.stackType === 'native-int'
+        && (requirement?.id === 'length' || requirement?.id === 'index')
+        && actual?.bits === 32 && actual?.stackType !== 'float' && actual?.type?.kind !== 'float';
+      if (expectedBits != null && actual?.bits != null && actual.bits !== expectedBits && !int32ForNativeIndex) {
         errors.push({ code:'cil-stack-type-mismatch', operationId:bundle.operationId ?? null, bytecodeOffset:offset,
           expectedBits, actualBits:actual.bits });
       }
@@ -424,7 +422,7 @@ export function validateCilEffectFunction(decoded, context = {}) {
       warnings.push({ code:'cil-call-stack-effect-unresolved', operationId:bundle.operationId ?? null, bytecodeOffset:offset });
       for (const edge of branchEdges(bundle)) unanalyzedAfterCall.add(edge.targetOffset);
       if (!hasUnconditionalTransfer(bundle) && !isTerminal(bundle)) {
-        const next = bundles[index + 1]?.bytecodeOffset;
+        const next = starts[index + 1];
         if (safeInteger(next)) unanalyzedAfterCall.add(next);
       }
       continue;
@@ -449,6 +447,7 @@ export function validateCilEffectFunction(decoded, context = {}) {
       continue;
     }
 
+    const fallthroughNext = starts[index + 1];
     for (const edge of branchEdges(bundle)) {
       const sourceMembership = regionMembership(regions, offset);
       const targetMembership = regionMembership(regions, edge.targetOffset);
@@ -456,6 +455,12 @@ export function validateCilEffectFunction(decoded, context = {}) {
       if (edge.kind === 'leave') {
         legal = !leaveSourceForbidden(regions, offset)
           && membershipSubset(targetMembership, sourceMembership);
+      } else if (!legal && edge.kind === 'conditional-branch' && safeInteger(fallthroughNext) && edge.targetOffset === fallthroughNext) {
+        const targetSet = new Set(targetMembership);
+        const sourceSet = new Set(sourceMembership);
+        const exitsRegion = sourceMembership.some((entry) => !targetSet.has(entry));
+        const entersNonTry = targetMembership.some((entry) => !sourceSet.has(entry) && !entry.endsWith(':try'));
+        legal = !exitsRegion && !entersNonTry;
       }
       if (!legal) {
         errors.push({ code:'cil-branch-crosses-protected-region', operationId:bundle.operationId ?? null,
@@ -465,7 +470,7 @@ export function validateCilEffectFunction(decoded, context = {}) {
     }
 
     if (!hasUnconditionalTransfer(bundle) && !isTerminal(bundle)) {
-      const next = bundles[index + 1]?.bytecodeOffset;
+      const next = starts[index + 1];
       if (!safeInteger(next)) {
         errors.push({ code:'cil-method-fallthrough', operationId:bundle.operationId ?? null, bytecodeOffset:offset });
       } else {

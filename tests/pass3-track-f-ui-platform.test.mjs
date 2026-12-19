@@ -333,6 +333,144 @@ test('P3-S09-004: renaming struct member in showStructDetail pops only rename di
   }
 });
 
+for (const shape of ['members', 'fields', 'both']) {
+  test('#9993: list selection, not a shared name, owns the edit and deletion (' + shape + ')', async () => {
+    const { doc, overlays } = createFakeDom();
+    const { document, window, requestAnimationFrame } = globalThis;
+    globalThis.document = doc;
+    globalThis.window = { addEventListener() {}, removeEventListener() {}, location: { search: '' } };
+    globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+    const { closeAllSheets } = await import('../js/ui.js');
+    try {
+      const { showStructs } = await import('../js/tools-base.js');
+      const row = name => {
+        const entry = { offset: 1, name, size: 2, type: 'int16' };
+        const s = { name: 'Prefs', size: 3 };
+        if (shape !== 'fields') s.members = [{ ...entry }];
+        if (shape !== 'members') s.fields = [{ ...entry }];
+        return s;
+      };
+      const first = row('theme'), second = row('palette');
+      let saves = 0;
+      const notes = { structs: [first, second], save() { saves++; return true; } };
+      const active = () => overlays.querySelectorAll('.sheet').find(s => !s.classList.contains('parked'));
+      const clickRow = n => active().querySelectorAll('li')[n].click();
+      const clickButton = text => active().querySelectorAll('button').find(b => b.textContent === text).click();
+      closeAllSheets();
+      showStructs({ notes });
+      clickRow(1);
+      assert.match(active().querySelector('.doc-code').textContent, /palette/);
+      assert.match(active().querySelector('li').textContent, /palette/);
+      clickRow(0);
+      active().querySelector('input').value = 'favorite';
+      clickButton('決定');
+      assert.deepEqual(first, row('theme'));
+      assert.equal(second.members[0].name, 'favorite');
+      if (shape !== 'members') assert.equal(second.fields[0].name, 'favorite');
+      assert.match(active().querySelector('.doc-code').textContent, /favorite/);
+      active().querySelector('.back').click();
+      clickRow(1);
+      clickButton('削除');
+      assert.deepEqual(notes.structs, [row('theme')]);
+      assert.equal(saves, 2);
+
+      // A refresh between opening the editor and committing must not replace
+      // the refreshed list or apply an old change to another Prefs record.
+      clickRow(0);
+      clickRow(0);
+      const replacement = row('fresh');
+      notes.structs = [replacement];
+      active().querySelector('input').value = 'obsolete';
+      clickButton('決定');
+      assert.deepEqual(notes.structs, [row('fresh')]);
+      assert.deepEqual(first, row('theme'));
+      assert.equal(saves, 2);
+      clickRow(0);
+      assert.match(active().querySelector('.doc-code').textContent, /fresh/);
+      notes.structs.splice(0, 1, row('newer'));
+      clickButton('削除');
+      assert.deepEqual(notes.structs, [row('newer')]);
+      assert.equal(saves, 2);
+    } finally {
+      closeAllSheets();
+      Object.assign(globalThis, { document, window, requestAnimationFrame });
+    }
+  });
+}
+
+for (const shape of ['members', 'fields']) {
+  test('#9993: saved struct rows use the C preview cursor without writing offsets (' + shape + ')', async () => {
+    const { doc, overlays } = createFakeDom();
+    const { document, window, requestAnimationFrame } = globalThis;
+    globalThis.document = doc;
+    globalThis.window = { addEventListener() {}, removeEventListener() {}, location: { search: '' } };
+    globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+    const { closeAllSheets } = await import('../js/ui.js');
+    try {
+      const { showStructs } = await import('../js/tools-base.js');
+      const structs = [
+        { name: 'Prefs', [shape]: [] },
+        { name: 'Prefs', [shape]: [
+          { name: 'start', type: 'int', size: 4, offset: 8 },
+          { name: 'before', type: 'Pair', size: 16, offset: -1 },
+          { name: 'next', type: 'short', size: 2 },
+          { name: 'zero', type: 'char', size: 1, offset: 0 },
+          { name: 'last', type: 'char', size: 1, offset: null },
+          { name: 'extra', type: 'char', size: 1 },
+          { name: 'unknown', type: 'char', size: 1, offset: NaN },
+          { name: 'other', type: 'char', size: 1, offset: Infinity },
+        ] },
+        { name: 'Sized', size: 24, [shape]: [{ name: 'theme', type: 'char', size: 1 }] },
+      ];
+      const original = structuredClone(structs);
+      let saves = 0;
+      const notes = { structs, save() { saves++; return true; } };
+      const active = () => overlays.querySelectorAll('.sheet').find(s => !s.classList.contains('parked'));
+      const rows = () => active().querySelectorAll('li');
+      closeAllSheets();
+      showStructs({ notes });
+      assert.deepEqual(rows().map(r => r.querySelector('.sub').textContent), [
+        '0 項目  ·  0 バイト', '8 項目  ·  18 バイト', '1 項目  ·  24 バイト',
+      ]);
+      rows()[1].click();
+      assert.deepEqual(rows().map(r => r.querySelector('span').textContent), [
+        '+0x8  int start', '-0x1  Pair before', '+0xC  short next', '+0x0  char zero', '+0xE  char last',
+        '+0xF  char extra', '+0x10  char unknown', '+0x11  char other',
+      ]);
+      const code = active().querySelector('.doc-code').textContent;
+      assert.match(code, /negative offset -0x1: Pair before;/);
+      assert.match(code, /short next;\s*\/\/ \+0xC/);
+      assert.match(code, /char last;\s*\/\/ \+0xE/);
+      assert.match(code, /全体で 18 バイト/);
+      const detail = active();
+      assert.ok(detail.querySelectorAll('button').some(b => b.textContent === 'C としてコピー'));
+      for (const index of [2, 4, 5, 6, 7]) {
+        const row = rows()[index];
+        assert.ok(row.classList.contains('disabled'));
+        assert.match(row.querySelector('.sub').textContent, /表示のみ|read-only/);
+        row.click();
+        assert.equal(active(), detail);
+      }
+      assert.equal(saves, 0);
+      for (const index of [0, 1, 3]) {
+        rows()[index].click();
+        assert.equal(active().querySelector('input').value, structs[1][shape][index].name);
+        active().querySelector('.back').click();
+        assert.equal(active(), detail);
+      }
+      active().querySelector('.back').click();
+      rows()[2].click();
+      assert.equal(rows()[0].querySelector('span').textContent, '+0x0  char theme');
+      assert.match(active().querySelector('.doc-code').textContent, /全体で 24 バイト/);
+      assert.deepEqual(structs, original);
+      assert.equal(saves, 0);
+    } finally {
+      closeAllSheets();
+      Object.assign(globalThis, { document, window, requestAnimationFrame });
+    }
+  });
+}
+
 test('P3-S07-001: PlatformPluginRegistry.invoke() releases child ResourceBudget scopes through guardBudget Proxy without leaking', async () => {
   const { PlatformPluginRegistry } = await import('../js/platform/plugin-api.js');
   const { ResourceBudget } = await import('../js/core/budgets/index.js');

@@ -145,7 +145,7 @@ function getRegionIndex(regions) {
     const start = toBig(r.vmAddr ?? r.addr ?? r.vaddr);
     const size = toBig(r.size);
     const off = toBig(r.fileOffset ?? r.offset);
-    if (start == null || size == null || off == null || size <= 0n) continue;
+    if (start == null || size == null || off == null || size <= 0n || off < 0n) continue;
     entries.push({ start, end: start + size, size, off });
   }
 
@@ -221,6 +221,7 @@ export async function loadStringLiterals(file, regions, lines, { signal } = {}) 
     const reg = stringRegionFor(regions, addr);
     if (!reg) continue;
     const from = Number(reg.off + (addr - reg.start));
+    if (!Number.isSafeInteger(from) || from < 0) continue;
     const regionLeft = reg.start + reg.size - addr;
     const len = Number(regionLeft < maxBytesBig ? regionLeft : maxBytesBig);
     let bytes = null;

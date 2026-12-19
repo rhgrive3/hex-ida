@@ -23,6 +23,7 @@ import {
   renderExportInteropModal,
 } from '../js/ui/export-interop.js';
 import { attachTokenHighlight } from '../js/ui/decompiler-provenance.js';
+import { sizeOfType } from '../js/types-legacy.js';
 import { buildBeginnerFunctionCard } from '../js/ui/function-analysis-presentation.js';
 import {
   createPinpointWorkerClient,
@@ -267,6 +268,58 @@ test('T7-02: V6Workbench.onBinaryReady clears active popover, dirtyCone, and typ
   wb.dispose();
 });
 
+for (const event of ['switch', 'detach', 'reset']) {
+  test(`T7-02: #9993 ${event} clears document indexes in place without touching another viewer`, (t) => {
+    const wb = new V6Workbench(null);
+    const other = new V6Workbench(null);
+    t.after(() => { wb.dispose(); other.dispose(); });
+    const key = { sha256: 'fruit', sliceIndex: 0 };
+    const seed = { kind: 'global', va: 16 };
+    for (const view of [wb, other]) {
+      view.onBinaryReady(key);
+      view.dirtyCone.addCallEdge('pear', 'apple');
+      view.dirtyCone.addStructRef('kind', 'pear');
+      view.dirtyCone.addGlobalRef('0x10', 'pear');
+      view.dirtyCone.setPolymorphic('plum');
+      view.dirtyCone.setPinMask('pear', 2);
+      view.globalTypeMap.set(16, { name: 'fruit', byteSize: 4 });
+      assert.equal(view.globalTypeMap.queryAddress(17).entry.name, 'fruit');
+    }
+
+    const graph = wb.dirtyCone;
+    const records = wb.globalTypeMap;
+    wb.onBinaryReady({ ...key });
+    wb.cancelAutoAnalysis({ resetState: false });
+    assert.deepEqual(graph.computeDirtyCone(seed).ordered, ['pear', 'apple']);
+    assert.equal(records.queryAddress(17).entry.name, 'fruit');
+    if (event === 'switch') wb.onBinaryReady({ ...key, sliceIndex: 1 });
+    else if (event === 'detach') { wb.detach(); wb.onBinaryReady(key); }
+    else wb.cancelAutoAnalysis({ resetState: true });
+
+    assert.equal(wb.typeTx.dirtyConeIndex, graph);
+    assert.equal(wb.jevOverlay.globalTypeMap, records);
+    assert.equal(wb.dirtyCone, graph);
+    assert.equal(wb.globalTypeMap, records);
+    wb.typeTx.begin({ dirtySeeds: [seed] });
+    assert.deepEqual(wb.typeTx.commit().invalidated, []);
+    for (const index of [graph.calleesOf, graph.callersOf, graph.structRefs, graph.globalRefs,
+      graph.polymorphicFuncs, graph.pinMasks, records.entries]) assert.equal(index.size, 0);
+    assert.deepEqual(records._sortedVas, []);
+    assert.deepEqual(records._prefixMaxEnd, []);
+    assert.equal(records._sortedDirty, false);
+    assert.equal(records.queryAddress(17), null);
+    assert.deepEqual(other.dirtyCone.computeDirtyCone(seed).ordered, ['pear', 'apple']);
+    assert.equal(other.globalTypeMap.queryAddress(17).entry.name, 'fruit');
+
+    graph.addGlobalRef(16, 'kiwi');
+    records.set(16, { name: 'new', byteSize: 2 });
+    wb.typeTx.begin({ dirtySeeds: [seed] });
+    assert.deepEqual(wb.typeTx.commit().invalidated, ['kiwi']);
+    assert.equal(wb.jevOverlay.globalTypeMap.queryAddress(17).entry.name, 'new');
+    assert.equal(records.queryAddress(18), null);
+  });
+}
+
 /* ── T7-03: Escape, outside click, focus move/restore, and programmatic close cleanup ── */
 test('T7-03: V6 popovers/modals close on Escape and outside click, manage focus, and clean up listeners', () => {
   const doc = createMockDoc();
@@ -504,4 +557,16 @@ test('T7-12 & T7-13: pinpoint worker handles messageerror, rejects run after dis
     (err) => err?.name === 'AbortError',
   );
   assert.equal(rpcCalls, 0);
+});
+
+
+test('#9993 batch 8: signed short aliases preserve the width of short', () => {
+  for (const name of ['short','short int','signed short','signed short int','unsigned short','unsigned short int','const signed short','volatile signed short int']) {
+    assert.equal(sizeOfType(name),2,name);
+  }
+  assert.equal(sizeOfType('signed char'),1);
+  assert.equal(sizeOfType('signed int'),4);
+  assert.equal(sizeOfType('long long'),8);
+  assert.equal(sizeOfType('vector128'),16);
+  assert.equal(sizeOfType('signed short *'),8);
 });

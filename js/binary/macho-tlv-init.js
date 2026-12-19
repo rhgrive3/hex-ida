@@ -83,7 +83,21 @@ export function applyMachOTlvInitializers(thinInput, image) {
           else {
             valid = true;
             for (let delta = 1n; delta < instructionBytes; delta++) {
-              const offset = image.addressToOffset(target + delta);
+              const byteAddr = target + delta;
+              if (typeof image.isDataInCode === 'function' && image.isDataInCode(byteAddr)) {
+                valid = false;
+                reason = 'data-in-code';
+                break;
+              }
+              const byteSection = image.sectionAt(byteAddr);
+              const byteSegment = image.segmentAt(byteAddr);
+              const byteExec = Boolean(byteSection ? byteSection.perms?.execute : byteSegment?.perms?.execute);
+              if (!byteExec) {
+                valid = false;
+                reason = 'non-executable';
+                break;
+              }
+              const offset = image.addressToOffset(byteAddr);
               if (offset == null || offset !== first + delta) {
                 valid = false;
                 reason = 'not-file-backed';

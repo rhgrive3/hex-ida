@@ -765,3 +765,40 @@ test('[T9-P2-7] pick(ja, en) switches output between ja and en consistently', ()
     setLang(prev);
   }
 });
+
+test('#9993 batches 4, 5, 7: VirtualList covers partial rows with bounded overscan', async () => {
+  await withMiniDom(async ({ MiniElement }) => {
+    const { VirtualList } = await import('../js/ui/primitives.js');
+    for (const length of [7, 500, 100_000]) {
+      for (const rowHeight of [44, 60, 65.5]) {
+        for (const requestedOverscan of [-2, 0, 3.9, NaN]) {
+          const vl = new VirtualList({
+            items: { length, itemAt: i => i }, rowHeight, overscan: requestedOverscan,
+            renderRow: () => new MiniElement('div'),
+          });
+          const expectedOverscan = Number.isFinite(requestedOverscan) ? Math.max(0, Math.floor(requestedOverscan)) : 6;
+          assert.equal(vl.overscan, expectedOverscan);
+          const height = 185;
+          vl.root.clientHeight = height;
+          const realHeight = length * rowHeight;
+          const maxScroll = Math.max(0, Math.min(realHeight, 1_000_000) - height);
+          for (const pos of [-10, 0, maxScroll / 3, maxScroll, maxScroll + 100]) {
+            vl.root.scrollTop = pos;
+            vl.render();
+            const clamped = Math.min(maxScroll, Math.max(0, pos));
+            const logicalTop = realHeight <= 1_000_000 ? clamped : (maxScroll ? clamped / maxScroll : 0) * Math.max(0, realHeight - height);
+            const firstVisible = Math.min(length - 1, Math.floor((logicalTop + 1e-8) / rowHeight));
+            const lastVisibleExclusive = Math.min(length, Math.ceil((logicalTop + height - 1e-8) / rowHeight));
+            assert.ok(vl.first <= firstVisible, 'first visible row is rendered');
+            assert.ok(vl.last >= lastVisibleExclusive, 'partially visible final row is rendered');
+            assert.ok(vl.last - vl.first <= Math.ceil(height / rowHeight) + 1 + 2 * expectedOverscan);
+            const translation = Number(vl.window.style.transform.match(/translateY\(([-\d.]+)px\)/)[1]);
+            const expected = clamped - (logicalTop - vl.first * rowHeight);
+            assert.ok(Math.abs(translation - expected) <= 0.500001, 'logical/physical translation agrees');
+          }
+          vl.dispose();
+        }
+      }
+    }
+  });
+});

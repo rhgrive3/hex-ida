@@ -1,9 +1,26 @@
 /* Source-provenance helpers shared by the decompiler UI and regression tests. */
 
 function asBigInt(value) {
-  if (value == null || typeof value === 'boolean') return null;
-  if (typeof value === 'string' && value.trim() === '') return null;
-  try { return BigInt(value); } catch { return null; }
+  // #9993: an unsafe numeric address is already rounded and cannot be exact provenance.
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string' && value.trim()) {
+    try { return BigInt(value.trim()); } catch { return null; }
+  }
+  return null;
+}
+
+function asRowInt(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+  if (typeof value === 'bigint') {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && BigInt(n) === value ? n : null;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const n = Number(value.trim());
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
 }
 
 function uniqueSortedBigInts(values) {
@@ -24,12 +41,7 @@ export function decompilerSourceAddresses(line) {
 export function decompilerSourceRows(line) {
   const source = line?.source?.rows;
   const values = Array.isArray(source) && source.length ? source : (line?.row != null ? [line.row] : []);
-  return [...new Set(
-    values
-      .filter((v) => v != null && typeof v !== 'boolean' && (typeof v !== 'string' || v.trim() !== ''))
-      .map(Number)
-      .filter(Number.isInteger)
-  )].sort((a, b) => a - b);
+  return [...new Set(values.map(asRowInt).filter((n) => n !== null))].sort((a, b) => a - b);
 }
 
 export function primaryDecompilerAddress(line) {

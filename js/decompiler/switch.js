@@ -269,7 +269,7 @@ function terminalSwitchCasePlan(result, cases, defaultAddress, at) {
     let end = start + 1;
     while (end < result.lines.length) {
       const line = result.lines[end];
-      if (line?.kind === 'label') break;
+      if (line?.kind === 'label' || LABEL_LINE_RE.test(String(line?.text || ''))) break;
       if (line?.kind === 'ctrl' && String(line.text || '').trim() === '}' && (line.indent || 0) <= (result.lines[start]?.indent || 0)) break;
       end++;
     }

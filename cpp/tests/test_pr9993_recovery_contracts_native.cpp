@@ -87,6 +87,7 @@ static void chunks() {
     count = 987;
     auto code = hex_func_chunk_merge_cfg_ranges(owner, 0, measure ? nullptr : ranges, 4, &count);
     test(code == HEX_ERR_RESOURCE_LIMIT, "raw-offset overflow");
+    std::printf("overflow[%u]: count=%u\n", measure, count);
     test(count == 0, "invalid concatenated size invalidates count, unlike output truncation");
   }
 }

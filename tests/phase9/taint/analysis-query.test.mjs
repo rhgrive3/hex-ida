@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as symbolic from '../../../js/symbolic/index.js';
 import {OP} from '../../../js/ir-base.js';
-import {identity,scalarFixture,integrationFixture} from './fixtures.mjs';
+import {delayedClock,identity,scalarFixture,integrationFixture} from './fixtures.mjs';
 const models=()=>symbolic.createTaintModels({id:'analysis',version:'1',provenance:'owned:test',sources:[{id:'input',valueId:'input'}],sinks:[{id:'out',valueId:'out'}]});
 function fixture() {
  const ir=scalarFixture(),inst=ir.blocks[0].insts[0];inst.op=OP.BIN;inst.sub='xor';inst.args.push(inst.args[0]);
@@ -10,7 +10,12 @@ function fixture() {
 }
 const run=({ir,target}=fixture(),extra={})=>symbolic.querySymbolicAnalysis(ir,{identity,models:models(),memory:{addressBits:8},targets:[target],...extra});
 test('one public query executes taint, translates actual IR, verifies candidates, and projects evidence',async()=>{
- const {ir,target}=fixture();const r=await run({ir,target});
+ // #9993 + #10096: a cold worker can outlive the real-time budget.
+ // Exercise the public query's 250 ms deadline separately from evidence checks.
+ const live=await run(fixture(),{now:delayedClock(251)});
+ assert.equal(live.status,'partial');assert.equal(live.reason,'deadline');
+ assert.deepEqual(live.targets,[]);
+ const {ir,target}=fixture();const r=await run({ir,target},{deterministic:true,now:delayedClock(251)});
  assert.equal(r.status,'complete',r.reason);assert.equal(r.targets.length,1);
  const c=r.targets[0].candidates.find(c=>c.rule==='xor-self');assert.ok(c);
  assert.equal(c.eligible,true,c.verification.reason);assert.equal(symbolic.isAdoptableCandidate(c.verification),true);

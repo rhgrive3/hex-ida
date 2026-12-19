@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import { HexDbIdbBackend } from '../js/cache/hexdb/hexdb-idb.js';
@@ -250,11 +251,40 @@ test('N8-3: HexDbOpfsBackend handles dot segments and avoids shard/binaryKey col
   await reopen.close();
 });
 
-test('N8-4: js/worker-legacy.js updates currentEpoch synchronously on open and chains non-open requests', () => {
+test('N8-4: js/worker-legacy.js updates currentEpoch synchronously on open and chains non-open requests', async () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, 'js/worker-legacy.js'), 'utf8');
-  assert.match(src, /const isOpen = msg\.t === 'open';\s*\n\s*if \(isOpen\) \{\s*\n\s*currentEpoch = msg\.epoch;/);
   assert.match(src, /const task = isOpen \? openChain\.then\(run, run\) : openChain\.then\(run\);/);
   assert.match(src, /if \(isOpen\) openChain = task\.then\(\(\) => undefined, \(\) => undefined\);/);
+
+  // Observe admission before yielding, not the spelling of the epoch assignment.
+  const entry = new URL('../js/worker.js', import.meta.url);
+  const replies = [];
+  const worker = vm.createContext({
+    URL, TextDecoder, TextEncoder, console, setTimeout, clearTimeout,
+    location: { href: entry.href },
+    postMessage(message) { replies.push(message); },
+    importScripts(...paths) {
+      for (const name of paths) {
+        if (name === '../capstone.js') continue; // Raw text reads do not need the external engine.
+        vm.runInContext(fs.readFileSync(new URL(name, entry), 'utf8'), worker, { filename: name });
+      }
+    },
+  });
+  worker.self = worker;
+  worker.importScripts('./worker.js');
+  const send = data => worker.onmessage({ data });
+  const opening = send({ t: 'open', id: 1, epoch: 8, file: new Blob(['live']) });
+  assert.equal(vm.runInContext('currentEpoch', worker), 8);
+  const stale = send({ t: 'open', id: 2, epoch: 7, file: new Blob(['old']) });
+  assert.equal(vm.runInContext('currentEpoch', worker), 8);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].id, 2);
+  assert.equal(replies[0].t, 'err');
+  assert.match(replies[0].error, /Stale/);
+  const read = send({ t: 'chunk', id: 3, regionId: 'raw', chunk: 0 });
+  await Promise.all([opening, stale, read]);
+  assert.deepEqual(replies.map(m => [m.id, m.epoch, m.t]), [[2, 7, 'err'], [1, 8, 'ok'], [3, 8, 'ok']]);
+  assert.equal(DEC.decode(replies[2].result.bytes), 'live');
 });
 
 test('N8-5: js/platform/worker.js scanStrings detects cap overflow accurately (out.length <= cap / > cap)', () => {
@@ -315,6 +345,52 @@ test('N8-7: HexDbConverger.runSlice respects dispose() and pause() invoked mid-t
   assert.equal(task2Ran, false, 'paused converger must stop processing remaining items in slice');
   assert.equal(c2.state, CONVERGER_STATE.PAUSED_MANUAL);
   assert.equal(checkpoints, 0, 'manually paused converger must not checkpoint');
+});
+
+test('HexDbConverger: start clears a stale manual-pause status even with an empty queue', async () => {
+  const c = new HexDbConverger();
+  try {
+    c.pause();
+    assert.equal(c.state, CONVERGER_STATE.PAUSED_MANUAL);
+    c.start();
+    assert.equal(c.state, CONVERGER_STATE.IDLE);
+    c.stop();
+    c.enqueue({ kind: 'sig-prop', run() {} });
+    await c.runSlice();
+    c.pause();
+    c.start();
+    assert.equal(c.state, CONVERGER_STATE.CONVERGED);
+    assert.equal(c.completedCount, 1);
+  } finally {
+    c.dispose();
+  }
+});
+
+test('HexDbConverger: a manual pause survives overlapping foreground and pressure signals', async () => {
+  const c = new HexDbConverger();
+  let second = 0;
+  try {
+    c.enqueue({ kind: 'sig-prop', run() {
+      c.notifyForegroundStart();
+      c.pauseForPressure();
+      c.pause();
+    } });
+    c.enqueue({ kind: 'sig-prop', run() { second++; } });
+    assert.equal((await c.runSlice(100, 2)).state, CONVERGER_STATE.PAUSED_FOREGROUND);
+    assert.equal((await c.runSlice()).state, CONVERGER_STATE.PAUSED_FOREGROUND);
+    c.notifyForegroundEnd();
+    assert.equal(c.state, CONVERGER_STATE.PAUSED_PRESSURE);
+    c.resumeFromPressure();
+    assert.equal(c.state, CONVERGER_STATE.PAUSED_MANUAL);
+    assert.equal((await c.runSlice()).processed, 0);
+    assert.equal(second, 0);
+    c.resume();
+    assert.equal((await c.runSlice()).processed, 1);
+    assert.equal(second, 1);
+    assert.equal(c.state, CONVERGER_STATE.CONVERGED);
+  } finally {
+    c.dispose();
+  }
 });
 
 test('N8-8: HexDbIdbBackend.open closes previous IDBDatabase before reopening', async () => {
@@ -465,4 +541,35 @@ test('N8-15: Track 8 deterministic sorting uses code-point comparison instead of
   reg.registerPlugin(makeManifest('Z-plugin'), { 'Z-plugin-an': { analyze: () => ({}) } });
   const ids = reg.listPlugins().map((p) => p.id);
   assert.deepEqual(ids, ['Z-plugin', 'a-plugin'], 'code-point order puts uppercase Z before lowercase a');
+});
+
+test('HexDbConverger: pressure preserves a quiescent state until work is queued', async () => {
+  for (const previousWork of [false, true]) {
+    const c = new HexDbConverger();
+    try {
+      let runs = 0;
+      const enqueue = () => c.enqueue({ run: () => { runs++; } });
+      if (previousWork) {
+        enqueue();
+        assert.equal((await c.runSlice()).processed, 1);
+      }
+      const quiescent = previousWork ? CONVERGER_STATE.CONVERGED : CONVERGER_STATE.IDLE;
+      c.pauseForPressure();
+      assert.equal(c.state, quiescent);
+      c.pause();
+      assert.equal(c.state, quiescent);
+      const slice = await c.runSlice();
+      assert.deepEqual([slice.processed, slice.state, slice.reason], [0, quiescent, 'pressure']);
+      c.resume();
+      assert.equal(c.state, quiescent);
+      enqueue();
+      assert.equal(c.state, CONVERGER_STATE.PAUSED_PRESSURE);
+      assert.equal((await c.runSlice()).processed, 0);
+      c.resumeFromPressure();
+      assert.equal((await c.runSlice()).processed, 1);
+      assert.equal(runs, previousWork ? 2 : 1);
+    } finally {
+      c.dispose();
+    }
+  }
 });

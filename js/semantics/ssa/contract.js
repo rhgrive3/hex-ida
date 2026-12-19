@@ -50,6 +50,48 @@ export function semanticSsaVirtualEntryPredecessor(cfg) {
   return candidate;
 }
 
+export function isStateUnknown(node) {
+  if (node.kind === 'unknown-state-write') return true;
+  if (node.unknown?.categories?.includes('state')) return true;
+  if (node.kind === 'call' && node.call?.unknownEffects?.categories?.includes('state')) return true;
+  return false;
+}
+export function functionLevelStateEvidenceMissing(ir) {
+  if (ir.completeness === 'complete') return false;
+  const locatedStateUnknowns = new Set();
+  for (const node of ir.nodes) {
+    if (isStateUnknown(node)) locatedStateUnknowns.add(node.id);
+  }
+  // Reasons describe uncertainty, not its identity or position. Only an
+  // explicit reference to a represented state clobber locates this record;
+  // another record with the same reason may still describe a missing region.
+  return ir.unknowns.some((entry) =>
+    (entry.categories.length === 0 || entry.categories.includes('state'))
+    && !locatedStateUnknowns.has(entry.detail?.nodeId));
+}
+
+// #9993: a real state write named "@function-level-state-unknown:r1"
+// must not become the location of r1's synthetic clobber. Reserve both
+// the entry ID and its per-node family in a single pass, including IDs
+// containing ':'. See tests/semantic-v2/ssa-build.test.mjs.
+export function semanticSsaUnknownStatePrefix(nodes, tick) {
+  const base = '@function-level-state-unknown';
+  const taken = new Set();
+  for (const id of nodes.keys()) {
+    tick();
+    if (!id.startsWith(base)) continue;
+    const split = id.indexOf(':');
+    if (split === -1) taken.add(id);
+    else if (nodes.has(id.slice(split + 1))) taken.add(id.slice(0, split));
+  }
+  let candidate = base;
+  for (let i = 1; taken.has(candidate); i++) {
+    tick();
+    candidate = base + '#' + i;
+  }
+  return candidate;
+}
+
 export function semanticSsaPhiPredecessors(cfg, blockId) {
   const cached = frozenCfgIndex(cfg);
   const block = cached
@@ -213,17 +255,10 @@ function cfgMaps(cfg) {
 function dominanceFor(cfg, cache, options = {}) {
   if (!cfg) return null;
   if (!cache.has(cfg)) {
-    try {
-      const domOptions = {};
-      if (options?.signal) domOptions.signal = options.signal;
-      if (options?.budget) domOptions.budget = options.budget;
-      cache.set(cfg, analyzeSemanticDominance(cfg, domOptions));
-    } catch (error) {
-      if (error?.name === 'AbortError' || options?.signal?.aborted) throw error;
-      // A CFG that cannot answer dominance keeps phi-edge validation at the
-      // predecessor-membership level; everything else still fails closed.
-      cache.set(cfg, null);
-    }
+    const domOptions = {};
+    if (options?.signal) domOptions.signal = options.signal;
+    if (options?.budget) domOptions.budget = options.budget;
+    cache.set(cfg, analyzeSemanticDominance(cfg, domOptions));
   }
   return cache.get(cfg);
 }
@@ -347,7 +382,7 @@ export function createSemanticSsaContract(input, options = {}) {
       assertNotAborted(options);
       const prior = definitionByValue.get(incoming.valueId);
       if (!prior) fail('semantic-ssa-dangling-phi-value-id');
-      if (definition.kind === 'phi' && definition.variableKey != null && prior.variableKey !== definition.variableKey) {
+      if (definition.kind === 'phi' && prior.variableKey !== definition.variableKey) {
         fail('semantic-ssa-phi-variable-key-mismatch');
       }
     }
@@ -395,7 +430,7 @@ export function createSemanticSsaContract(input, options = {}) {
         if (prior?.blockId !== cfg.entryBlockId) fail('semantic-ssa-entry-phi-seed-block-mismatch');
         continue;
       }
-      if (!dominance) continue;
+      if (!dominance) fail('semantic-ssa-dominance-unavailable');
       if (prior?.blockId == null || prior.blockId === incoming.predecessorBlockId) continue;
       if (!dominatesBlock(dominance, prior.blockId, incoming.predecessorBlockId)) {
         fail('semantic-ssa-phi-incoming-edge-mismatch');

@@ -160,8 +160,8 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     return true;
   }
 
-  // Canonical NOP
-  if (w == 0xD503201Fu) {
+  // Canonical NOP and ARMv8.5-A BTI landing pads (BTI / BTI c / BTI j / BTI jc)
+  if (w == 0xD503201Fu || (w & 0xFFFFFF3Fu) == 0xD503241Fu) {
     d->kind = DEC_NOP;
     return true;
   }
@@ -1001,6 +1001,7 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
     uint8_t width = 0u;
     bool is_load = false;
     bool is_signed = false;
+    bool is_prefetch = false;
     VecSubview sub = VEC_SUB_NONE;
 
     if (V == 0u) {
@@ -1013,9 +1014,8 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
         width = (size == 3u) ? 64u : 32u;
       } else if (opc == 2u) {
         if (size == 3u) {
-          // PRFM (prefetch memory hint): semantically a no-op.
-          d->kind = DEC_NOP;
-          return true;
+          // PRFM/PRFUM: validate addressing mode before accepting as DEC_NOP.
+          is_prefetch = true;
         }
         is_load = true;
         is_signed = true;
@@ -1057,6 +1057,7 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
       disp = static_cast<int64_t>(((w >> 10u) & 0xFFFu) * static_cast<uint32_t>(bytes));
     } else if (is_imm9) {
       const uint32_t mode2 = (w >> 10u) & 3u;
+      if (is_prefetch && mode2 != 0u) return false;  // Only unscaled PRFUM (mode2==0) is allocated
       if (mode2 == 2u && V != 0u) return false;  // LDTR/STTR not valid for FP/SIMD
       amode = (mode2 == 0u) ? ADDR_UNSCALED
             : (mode2 == 1u) ? ADDR_POST_INDEX
@@ -1075,6 +1076,10 @@ bool decode_arm64_word(uint32_t w, uint64_t pc, uint64_t base_addr, uint32_t wor
       }
     }
 
+    if (is_prefetch) {
+      d->kind = DEC_NOP;
+      return true;
+    }
     const uint8_t rt = static_cast<uint8_t>(w & 31u);
     const uint8_t rn = static_cast<uint8_t>((w >> 5u) & 31u);
     d->kind = is_load ? DEC_MEM_LOAD : DEC_MEM_STORE;

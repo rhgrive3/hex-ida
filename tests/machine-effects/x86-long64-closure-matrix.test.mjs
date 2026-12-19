@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { forEachX86BrowserSession } from './helpers/x86-browser-effects.mjs';
 import { dispatchX86MachineEffects } from '../../js/targets/architecture/x86_64/effects/index.js';
 import { X86_LONG64_DECODER_WITNESSES } from '../../tools/validation/machine-effects/fixtures/x86-long64-decoder-witnesses.mjs';
@@ -14,16 +16,49 @@ import {
 // terminal acceptance assertions. No forged provenance, Node semantic evidence,
 // closureMatrixTerminal override, witness substitution or skipped partial row.
 const matrices=[];
+const proofPath=process.env.HEX_X86_CLOSURE_PROOF;
+const targetSha=process.env.HEX_X86_CLOSURE_TARGET_SHA;
+function publishProof(validated, failure = null) {
+  if (!proofPath) return;
+  assert.match(targetSha ?? '', /^[0-9a-f]{40}$/);
+  mkdirSync(dirname(proofPath), {recursive:true});
+  const payload = { targetSha, validated, matrices };
+  if (failure !== null) payload.failure = failure;
+  writeFileSync(proofPath, JSON.stringify(payload)+'\n');
+}
 assert.equal(X86_LONG64_DECODER_WITNESSES.length,1487);
 await forEachX86BrowserSession(async ({engine,browserVersion,decodeAndLift})=>{
   const decodedRows=[];
   const observed=new WeakMap();
-  for(const [id,name,hex] of X86_LONG64_DECODER_WITNESSES) {
-    const bytes=bytesFromX86Long64WitnessHex(hex);
-    const [{decoded:instruction,effects}]=await decodeAndLift(bytes,0x100000n+BigInt(id)*0x20n);
-    assert.equal(instruction.instructionCode,id,`${engine}: exact canonical witness ID: ${name}`);
-    observed.set(instruction,effects);
-    decodedRows.push({id,name,hex,instruction});
+  let currentWitnessId=null;
+  let currentWitnessName=null;
+  try {
+    for(const [id,name,hex] of X86_LONG64_DECODER_WITNESSES) {
+      currentWitnessId=id;
+      currentWitnessName=name;
+      const bytes=bytesFromX86Long64WitnessHex(hex);
+      const [{decoded:instruction,effects}]=await decodeAndLift(bytes,0x100000n+BigInt(id)*0x20n);
+      assert.equal(instruction.instructionCode,id,`${engine}: exact canonical witness ID: ${name}`);
+      if (name === 'maskmovdqu') {
+        const store=effects.operations.find((op)=>op.intrinsicId==='x86.simd.maskmovdqu');
+        assert.equal(store?.effectSummary.memoryRead.scope,'none',`${engine}: maskmovdqu has no memory input`);
+        assert.equal(store.effectSummary.memoryWrite.accesses[0].addressExpr.base.registerId,'rdi');
+        assert.equal(store.effectSummary.memoryWrite.accesses[0].widthBits,128);
+        assert.equal(store.metadata.maskBit,'high-bit-of-each-byte');
+      }
+      observed.set(instruction,effects);
+      decodedRows.push({id,name,hex,instruction});
+    }
+  } catch (error) {
+    publishProof(false, {
+      engine,
+      browserVersion,
+      failingWitnessId: currentWitnessId,
+      failingWitnessName: currentWitnessName,
+      decodedCount: decodedRows.length,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
   }
   // Bundle metadata.family is diagnostic, not dispatcher ownership (e.g.
   // flags, bit-manipulation and foundation). Use the existing canonical
@@ -36,7 +71,9 @@ await forEachX86BrowserSession(async ({engine,browserVersion,decodeAndLift})=>{
       instructionId:result.instructionId,origin:result.origin,mode:result.mode});
     return {ownerId,result};
   });
-  matrices.push({engine,matrix});
+  matrices.push({engine,browserVersion,matrix});
+  // Persist even a non-closed matrix, rather than losing its rows on assertion failure.
+  publishProof(false);
   // Bounded diagnostics only; all 1487 rows still participate in the gate.
   console.log(JSON.stringify({engine,browserVersion,matrixId:matrix.matrixId,totalWitnessCount:matrix.totalWitnessCount,
     exactTotal:matrix.exactTotal,partialCount:matrix.partialCount,unownedCount:matrix.unownedCount,
@@ -68,4 +105,5 @@ for(const {engine,matrix} of matrices) {
   assert.equal(matrix.blockingGapCount,0,`${engine}: no semantic closure gap may remain`);
   assert.equal(matrix.closed,true,`${engine}: long-64 witness matrix must be terminal`);
 }
+publishProof(true);
 console.log('x86 long-64 1487 semantic closure matrix: PASS (Chromium and WebKit)');

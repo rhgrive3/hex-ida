@@ -94,7 +94,12 @@ function pairBaseScore(oldFn, newFn) {
     && oldFn.patternHash64 === newFn.patternHash64
   ) {
     const crcOk = oldFn.crc16 === undefined || newFn.crc16 === undefined || oldFn.crc16 === newFn.crc16;
-    total = Math.min(1000, Math.max(total, crcOk ? 860 : 720) + (crcOk ? 120 : 60));
+    if (crcOk) {
+      total = Math.min(1000, Math.max(total, 860) + 120);
+    } else {
+      // Explicit CRC16 mismatch penalizes rather than boosting score
+      total = Math.max(0, total - 150);
+    }
   }
   total = Math.min(1000, total + stringJaccardBonus(oldFn.strings, newFn.strings));
   return total;
@@ -188,7 +193,11 @@ function collectSparseCandidates(oldFn, newFuncs, idx, topK) {
 export function matchFunctionsCrossVersion(oldFuncs = [], newFuncs = [], opts = {}) {
   const anchorScoreMin = opts.anchorScoreMin ?? DELTA_PORT_ANCHOR_SCORE;
   const anchorMarginMin = opts.anchorMarginMin ?? DELTA_PORT_ANCHOR_MARGIN;
-  const cgBonus = opts.cgNeighborBonus ?? DELTA_PORT_CG_NEIGHBOR_BONUS;
+  const rawCgBonus = opts.cgNeighborBonus ?? DELTA_PORT_CG_NEIGHBOR_BONUS;
+  const cgBonus = Number.isFinite(rawCgBonus)
+    ? Math.max(0, Math.min(200, rawCgBonus))
+    : DELTA_PORT_CG_NEIGHBOR_BONUS;
+  const maxCgBoostPerPair = Math.min(210, cgBonus * 3);
   const minAssignScore = opts.minAssignScore ?? DELTA_PORT_MIN_ASSIGN_SCORE;
   const topK = opts.topK ?? DELTA_PORT_TOP_K;
 
@@ -287,6 +296,7 @@ export function matchFunctionsCrossVersion(oldFuncs = [], newFuncs = [], opts = 
       ...newCallees.map((va) => ({ va, dir: 'callee' })),
     ];
 
+    const boostedPairsThisAnchor = new Set();
     for (const on of oldNeighbors) {
       const nOi = oldByKey.get(on.va);
       if (nOi === undefined || matchedOld.has(nOi) || nTo1BlockedOld.has(nOi)) continue;
@@ -294,14 +304,22 @@ export function matchFunctionsCrossVersion(oldFuncs = [], newFuncs = [], opts = 
         if (on.dir !== nn.dir) continue;
         const nNj = newByKey.get(nn.va);
         if (nNj === undefined || matchedNew.has(nNj) || nTo1BlockedNew.has(nNj)) continue;
+        const pairKey = `${nOi}:${nNj}`;
+        if (boostedPairsThisAnchor.has(pairKey)) continue;
+        boostedPairsThisAnchor.add(pairKey);
         let rec = sparseMaps[nOi].get(nNj);
         if (!rec) {
           const base = pairBaseScore(oldFuncs[nOi], newFuncs[nNj]);
-          rec = { newIdx: nNj, score: base, cgBoosted: false };
+          rec = { newIdx: nNj, score: base, cgBoosted: false, cgBonusApplied: 0 };
           sparseMaps[nOi].set(nNj, rec);
         }
-        rec.score = Math.min(1000, rec.score + cgBonus);
-        rec.cgBoosted = true;
+        const applied = rec.cgBonusApplied ?? 0;
+        const delta = Math.min(cgBonus, Math.max(0, maxCgBoostPerPair - applied));
+        if (delta > 0) {
+          rec.score = Math.min(1000, rec.score + delta);
+          rec.cgBonusApplied = applied + delta;
+          rec.cgBoosted = true;
+        }
       }
     }
   }

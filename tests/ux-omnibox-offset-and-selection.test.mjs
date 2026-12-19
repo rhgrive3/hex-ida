@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { classifyOmnibox, intentLabel } from '../js/ai/interaction/omnibox.js';
-import { buildOmniboxCandidatesSync, dispatchOmniboxItem } from '../js/ui/omnibox-dispatch.js';
+import { buildOmniboxCandidates, buildOmniboxCandidatesSync, dispatchOmniboxItem } from '../js/ui/omnibox-dispatch.js';
 
 test('omnibox classifies file offsets (fo:/file:) and invalid hex/offset inputs', () => {
   assert.equal(classifyOmnibox('fo:0x440').kind, 'file-offset');
@@ -79,4 +79,111 @@ test('viewer handles shiftKey in pointerup and click to extend multi-row selecti
   assert.match(viewerSrc, /const activate = \(row, shiftKey = false\) => \{\s*if \(shiftKey \|\| this\.rangeMode\) this\.extendTo\(row\);/);
   assert.match(viewerSrc, /if \(shift\) \{\s*lastShiftPointerUp = Date\.now\(\);\s*activate\(row, true\);/);
   assert.match(viewerSrc, /if \(e\.shiftKey\) \{\s*if \(Date\.now\(\) - lastShiftPointerUp >= 80\)/);
+});
+
+
+test('#9993: navigation refuses invalid saved/recent addresses without jumping', () => {
+  const paths = [], opened = [];
+  const ctx = { router:{navigate:p => paths.push(p)}, openAddressTarget:(_a,_r,addr) => opened.push(addr) };
+  for (const addr of [-1n, -1, '-1', '0b100', '0o10', '+12', '', 2 ** 53, false]) {
+    assert.equal(dispatchOmniboxItem({kind:'recent',addr},ctx),false);
+    assert.equal(dispatchOmniboxItem({kind:'saved',addr},ctx),false);
+  }
+  assert.deepEqual(paths,[]);
+  assert.deepEqual(opened,[]);
+  for (const addr of [0n, '0X10', '9007199254740993', 42]) {
+    assert.equal(dispatchOmniboxItem({kind:'recent',addr},ctx),true);
+    assert.equal(dispatchOmniboxItem({kind:'saved',addr},ctx),true);
+  }
+  assert.deepEqual(paths,['/code/0','/code/16','/code/9007199254740993','/code/42']);
+  assert.deepEqual(opened,[0n,16n,9007199254740993n,42n]);
+});
+
+test('#9993: focused, typed and filtered IDs use the same validated bigint for display and selection', async () => {
+  const labels = [];
+  const deps = {
+    bookmarkLabel: (_, addr) => { labels.push(addr); return 'id-' + addr.toString(16); },
+    bookmarkListOf: () => [
+      { addr: '' }, { addr: false }, { addr: 1.5 }, { addr: '0x0' },
+      { addr: '9007199254740993', tags: ['sheet'] }, { addr: '0X002A', note: 'Sheet' },
+    ],
+    recentNavEntries: () => [42, 0n, 11n],
+  };
+  const focus = buildOmniboxCandidatesSync(null, '', deps).items;
+  assert.deepEqual([...new Set(labels)], [0n, 9007199254740993n, 42n, 11n]);
+  assert.deepEqual(focus.map(row => [row.kind, row.addr, row.title]), [
+    ['saved', 0n, 'id-0'], ['saved', 9007199254740993n, 'id-20000000000001'],
+    ['saved', 42n, 'id-2a'], ['recent', 11n, 'id-b'],
+  ]);
+  const picked = [];
+  const ctx = { openAddressTarget: (_app, _router, addr) => picked.push(addr) };
+  const result = await buildOmniboxCandidates(null, 'sHeEt', deps);
+  for (const item of result.items.filter(row => row.kind === 'saved')) {
+    assert.equal(item.title, 'id-' + item.addr.toString(16));
+    assert.equal(dispatchOmniboxItem(item, ctx), true);
+  }
+  assert.deepEqual(picked, [9007199254740993n, 42n]);
+  for (const value of [42n, 42, ' 0X002A ', '42']) {
+    const { items } = await buildOmniboxCandidates(null, 'label', { ...deps, parseAddressInput: () => value });
+    assert.deepEqual(items.map(row => [row.kind, row.addr, row.title]), [['address', 42n, 'id-2a']]);
+  }
+  assert.ok(labels.every(value => typeof value === 'bigint'));
+});
+
+test('#9993: stale typed suggestions fall back to real matches before formatting', async () => {
+  for (const value of [' ', 'unfinished', true, -1n, 1.5, 2 ** 53, [1]]) {
+    const { items } = await buildOmniboxCandidates(null, 'sheet', {
+      parseAddressInput: () => value,
+      bookmarkListOf: () => [{ addr: '16', name: 'Sheet' }],
+    });
+    assert.deepEqual(items.map(row => row.kind), ['search-all', 'saved']);
+    assert.equal(items[1].addr, 16n);
+  }
+});
+
+test('#9993: omnibox routes need a destination; direct jumps and inline actions can work without a router', () => {
+  const query = 'A/B & 日本語';
+  const q = encodeURIComponent(query);
+  const paths = [];
+  const router = { navigate: path => paths.push(path) };
+  for (const [item, path] of [
+    [{ kind: 'ai-ask', query }, '/investigate?q=' + q],
+    [{ kind: 'search-strings', query }, '/explorer/strings?q=' + q],
+    [{ kind: 'search-all', query, preferScope: 'external' }, '/explorer/external?q=' + q],
+    [{ kind: 'no-results-next', query }, '/investigate?q=' + q],
+    [{ kind: 'external', title: query, addr: null }, '/explorer/external?q=' + q],
+    [{ kind: 'recent', addr: '9007199254740993' }, '/code/9007199254740993'],
+  ]) {
+    for (const missing of [undefined, {}, { navigate: true }]) {
+      assert.equal(dispatchOmniboxItem(item, { router: missing }), false);
+    }
+    assert.equal(dispatchOmniboxItem(item, { router }), true);
+    assert.deepEqual(paths.splice(0), [path]);
+  }
+  const inline = [];
+  assert.equal(dispatchOmniboxItem({ kind: 'ai-ask', query }, { getAssistant: () => ({ ask: v => inline.push(v) }) }), true);
+  assert.equal(dispatchOmniboxItem({ kind: 'no-results-next', query }, { showNoResultsNextActions: v => inline.push(v) }), true);
+  assert.deepEqual(inline, [query, query]);
+  for (const kind of ['address', 'function', 'external']) {
+    const item = { kind, addr: '0X10' };
+    assert.equal(dispatchOmniboxItem(item, { toCode: true, router, app: { goToAddress: () => false } }), false);
+    assert.deepEqual(paths, []);
+    const app = { goToAddress: (addr, opts) => addr === 16n && opts.announce };
+    assert.equal(dispatchOmniboxItem(item, { toCode: true, app }), true);
+    assert.equal(dispatchOmniboxItem(item, { toCode: true, app, router }), true);
+    assert.deepEqual(paths.splice(0), ['/code/16']);
+  }
+});
+
+test('#9993: a missing app or an incomplete router cannot throw on direct navigation', () => {
+  const paths = [];
+  for (const kind of ['address', 'function', 'external']) {
+    const item = { kind, addr: '0X10' };
+    const router = { navigate: path => paths.push(path) };
+    assert.equal(dispatchOmniboxItem(item, { toCode: true, router }), false);
+    assert.equal(dispatchOmniboxItem(item, { toCode: true, app: { goToAddress: true }, router }), false);
+    assert.deepEqual(paths, []);
+    const app = { goToAddress: addr => addr === 16n };
+    assert.equal(dispatchOmniboxItem(item, { toCode: true, app, router: { navigate: true } }), true);
+  }
 });

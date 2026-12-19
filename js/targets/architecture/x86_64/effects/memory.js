@@ -278,7 +278,9 @@ function liftMove(ctx, family) {
     if ((family === 'mov' || family === 'movabs') && destination.widthBits !== source.widthBits) {
       return ctx.partial(`x86-${family}-load-width-mismatch`, ['memory','registers']);
     }
-    if ((family === 'movzx' || family === 'movsx') && destination.widthBits <= source.widthBits) {
+    if ((family === 'movzx' || family === 'movsx')
+      && !((source.widthBits === 8 && [16,32,64].includes(destination.widthBits))
+        || (source.widthBits === 16 && [16,32,64].includes(destination.widthBits)))) {
       return ctx.partial(`x86-${family}-extension-width-invalid`, ['memory','registers']);
     }
     let sourceWidthBits = source.widthBits;
@@ -512,7 +514,11 @@ function liftPush(ctx) {
   if (source.type !== 'immediate' && ![16,64].includes(Number(source.widthBits))) {
     return ctx.partial('x86-push-width-unmodelled', ['registers','memory']);
   }
-  const stackWidth = source.widthBits === 16 ? 16 : 64;
+  const legacy = [...(ctx.instruction?.detail?.prefixes?.legacy || [])];
+  const rex = ctx.instruction?.detail?.prefixes?.rex;
+  const rexW = rex != null && (Number(rex) & 0x08) !== 0;
+  const has16BitOverride = legacy.includes(0x66) && !rexW;
+  const stackWidth = (source.widthBits === 16 || (source.type === 'immediate' && has16BitOverride)) ? 16 : 64;
 
   const oldRsp = ctx.readRegister(x86RegisterOperand('rsp'));
   if (!oldRsp) return ctx.partial('x86-push-rsp-unmodelled', ['registers','memory']);

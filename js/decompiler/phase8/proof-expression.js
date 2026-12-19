@@ -35,12 +35,16 @@ export function compileProofExpression(root, binding, guard) {
     if (node.kind === 'const') children = [];
     else if (node.kind === 'fresh_symbol' && inputs.has(node)) children = [];
     else if (node.kind === 'unary' && ['not','neg'].includes(node.op)
-      || node.kind === 'cast' && ['trunc','zext','sext'].includes(node.op)
-      || node.kind === 'extract') children = [node.arg];
+      || node.kind === 'cast' && ['trunc','zext','sext'].includes(node.op)) children = [node.arg];
+    else if (node.kind === 'extract' && Number.isInteger(node.low) && node.low >= 0
+      && node.arg?.sort?.kind === 'bv' && Number.isInteger(node.arg.sort.width)
+      && node.low + bits <= node.arg.sort.width) children = [node.arg];
     else if (node.kind === 'binary' && BINARY.has(node.op)
       || node.kind === 'compare' && COMPARE.has(node.op) || node.kind === 'concat') children = [node.left,node.right];
     else if (node.kind === 'ite') children = [node.cond,node.thenExpr,node.elseExpr];
-    else if (node.kind === 'connective' && CONNECTIVE.has(node.op) && node.args.length <= 32) children = node.args;
+    else if (node.kind === 'connective' && CONNECTIVE.has(node.op) && Array.isArray(node.args) && node.args.length <= 32
+      && (node.op === 'not' ? node.args.length === 1
+        : (node.op === 'eq' || node.op === 'ne' || node.op === 'implies') ? node.args.length === 2 : true)) children = node.args;
     else return null;
     if (!exit) {
       if (active.has(node)) return null;
@@ -141,6 +145,7 @@ export function renderProofExpression(recipe, inputs, shouldAbort) {
       value = renderBitvectorCast(args[0],node.op,bits);
       if (!value) return null;
     } else if (node.kind === 'extract') {
+      if (!args[0] || !Number.isInteger(node.low) || node.low < 0 || node.low + bits > args[0].bits) return null;
       const width = carrier(args[0].bits);
       value = unsigned(expr.binary('lshr',unsigned(args[0],args[0].bits),expr.constant(BigInt(node.low),width,false),width,false),bits);
     } else if (node.kind === 'concat') {
@@ -152,10 +157,16 @@ export function renderProofExpression(recipe, inputs, shouldAbort) {
       value = expr.compare(op,view(args[0]),view(args[1]),isSigned);
     } else if (node.kind === 'ite') value = expr.select(args[0],args[1],args[2],bits,false);
     else if (node.kind === 'connective') {
-      if (node.op === 'not') value = expr.unary('lnot',args[0],1,false);
-      else if (['eq','ne'].includes(node.op)) value = expr.compare(node.op,args[0],args[1],false);
-      else if (node.op === 'implies') value = expr.binary('or',expr.unary('lnot',args[0],1,false),args[1],1,false);
-      else value = args.reduce((left,right) => expr.binary(node.op,left,right,1,false),expr.constant(node.op === 'and' ? 1n : 0n,1,false));
+      if (node.op === 'not') {
+        if (args.length !== 1) return null;
+        value = expr.unary('lnot',args[0],1,false);
+      } else if (['eq','ne'].includes(node.op)) {
+        if (args.length !== 2) return null;
+        value = expr.compare(node.op,args[0],args[1],false);
+      } else if (node.op === 'implies') {
+        if (args.length !== 2) return null;
+        value = expr.binary('or',expr.unary('lnot',args[0],1,false),args[1],1,false);
+      } else value = args.reduce((left,right) => expr.binary(node.op,left,right,1,false),expr.constant(node.op === 'and' ? 1n : 0n,1,false));
     } else return null;
     built.push(value);
   }

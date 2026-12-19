@@ -1871,39 +1871,41 @@ export function classifySectionWasm(sec, hasElfMeta = false) {
   return cls;
 }
 
+// JS fallback descriptors for entries not fully described by the general libc templates.
+// Keep the tuple fields in sync with cpp/src/analysis/call_abi_table_wasm.cpp.
 const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   '_Exit': [1, 1, 0, 24, -1],
   '__assert_fail': [1, 4, 0, 16, -1],
-  '__vsnprintf_chk': [0, 0, 0, 8, -1],
-  '__vsprintf_chk': [0, 0, 0, 8, -1],
+  '__vsnprintf_chk': [2, 6, 0, 8, -1],
+  '__vsprintf_chk': [2, 5, 0, 8, -1],
   'accept': [2, 3, 0, 8, -1],
   'acoshf': [3, 0, 1, 8, -1],
-  'acoshl': [0, 0, 0, 8, -1],
-  'acosl': [0, 0, 0, 8, -1],
+  'acoshl': [3, 0, 1, 8, -1],
+  'acosl': [3, 0, 1, 8, -1],
   'aligned_alloc': [2, 2, 0, 8, -1],
-  'arc4random': [0, 0, 0, 8, -1],
-  'arc4random_buf': [0, 0, 0, 8, -1],
-  'arc4random_uniform': [0, 0, 0, 8, -1],
+  'arc4random': [2, 0, 0, 8, -1],
+  'arc4random_buf': [1, 2, 0, 8, -1],
+  'arc4random_uniform': [2, 1, 0, 8, -1],
   'asinhf': [3, 0, 1, 8, -1],
-  'asinhl': [0, 0, 0, 8, -1],
-  'asinl': [0, 0, 0, 8, -1],
-  'asprintf': [2, 0, 0, 9, -1],
+  'asinhl': [3, 0, 1, 8, -1],
+  'asinl': [3, 0, 1, 8, -1],
+  'asprintf': [2, 2, 0, 9, -1],
   'assert': [1, 0, 0, 16, -1],
-  'atan2l': [0, 0, 0, 8, -1],
+  'atan2l': [3, 0, 2, 8, -1],
   'atanhf': [3, 0, 1, 8, -1],
-  'atanhl': [0, 0, 0, 8, -1],
-  'atanl': [0, 0, 0, 8, -1],
+  'atanhl': [3, 0, 1, 8, -1],
+  'atanl': [3, 0, 1, 8, -1],
   'atexit': [2, 1, 0, 8, -1],
-  'bcmp': [0, 0, 0, 8, -1],
-  'cabsl': [2, 0, 0, 8, -1],
+  'bcmp': [2, 3, 0, 8, -1],
+  'cabsl': [3, 0, 2, 8, -1],
   'cacos': [0, 0, 0, 8, -1],
   'cacosh': [0, 0, 0, 8, -1],
-  'cargl': [2, 0, 0, 8, -1],
+  'cargl': [3, 0, 2, 8, -1],
   'casin': [0, 0, 0, 8, -1],
   'casinh': [0, 0, 0, 8, -1],
   'catan': [0, 0, 0, 8, -1],
   'catanh': [0, 0, 0, 8, -1],
-  'cbrtl': [0, 0, 0, 8, -1],
+  'cbrtl': [3, 0, 1, 8, -1],
   'ccos': [2, 0, 0, 8, -1],
   'ccosf': [0, 0, 0, 8, -1],
   'ccosh': [0, 0, 0, 8, -1],
@@ -1912,7 +1914,7 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'cexp': [2, 0, 0, 8, -1],
   'cexpf': [0, 0, 0, 8, -1],
   'cexpl': [0, 0, 0, 8, -1],
-  'cimagl': [2, 0, 0, 8, -1],
+  'cimagl': [3, 0, 2, 8, -1],
   'clog': [2, 0, 0, 8, -1],
   'clogf': [0, 0, 0, 8, -1],
   'clogl': [0, 0, 0, 8, -1],
@@ -1921,17 +1923,17 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'conjf': [2, 0, 0, 8, -1],
   'conjl': [2, 0, 0, 8, -1],
   'connect': [2, 3, 0, 8, -1],
-  'copysignl': [0, 0, 0, 8, -1],
+  'copysignl': [3, 0, 2, 8, -1],
   'coshf': [3, 0, 1, 8, -1],
-  'coshl': [0, 0, 0, 8, -1],
-  'cosl': [0, 0, 0, 8, -1],
+  'coshl': [3, 0, 1, 8, -1],
+  'cosl': [3, 0, 1, 8, -1],
   'cpow': [2, 0, 0, 8, -1],
   'cpowf': [0, 0, 0, 8, -1],
   'cpowl': [0, 0, 0, 8, -1],
   'cproj': [2, 0, 0, 8, -1],
   'cprojf': [2, 0, 0, 8, -1],
   'cprojl': [2, 0, 0, 8, -1],
-  'creall': [2, 0, 0, 8, -1],
+  'creall': [3, 0, 2, 8, -1],
   'csin': [2, 0, 0, 8, -1],
   'csinf': [0, 0, 0, 8, -1],
   'csinh': [0, 0, 0, 8, -1],
@@ -1943,35 +1945,35 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'ctanf': [0, 0, 0, 8, -1],
   'ctanh': [0, 0, 0, 8, -1],
   'ctanl': [0, 0, 0, 8, -1],
-  'difftime': [2, 2, 0, 8, -1],
-  'div': [2, 0, 0, 8, -1],
+  'difftime': [3, 2, 0, 8, -1],
+  'div': [2, 2, 0, 8, -1],
   'erfcf': [3, 0, 1, 8, -1],
-  'erfcl': [0, 0, 0, 8, -1],
+  'erfcl': [3, 0, 1, 8, -1],
   'erff': [3, 0, 1, 8, -1],
-  'erfl': [0, 0, 0, 8, -1],
-  'execl': [2, 0, 0, 9, -1],
-  'execlp': [2, 0, 0, 9, -1],
-  'exp2l': [0, 0, 0, 8, -1],
-  'expl': [0, 0, 0, 8, -1],
+  'erfl': [3, 0, 1, 8, -1],
+  'execl': [2, 2, 0, 9, -1],
+  'execlp': [2, 2, 0, 9, -1],
+  'exp2l': [3, 0, 1, 8, -1],
+  'expl': [3, 0, 1, 8, -1],
   'expm1f': [3, 0, 1, 8, -1],
-  'expm1l': [0, 0, 0, 8, -1],
+  'expm1l': [3, 0, 1, 8, -1],
   'fabsl': [3, 0, 1, 8, -1],
   'fdim': [3, 0, 2, 8, -1],
   'fdimf': [3, 0, 2, 8, -1],
-  'fdiml': [0, 0, 0, 8, -1],
-  'ffs': [0, 0, 0, 8, -1],
+  'fdiml': [3, 0, 2, 8, -1],
+  'ffs': [2, 1, 0, 8, -1],
   'fgetpos': [2, 2, 0, 8, -1],
   'floorl': [3, 0, 1, 8, -1],
   'fmaf': [3, 0, 3, 8, -1],
-  'fmal': [0, 0, 0, 8, -1],
-  'fmaxl': [0, 0, 0, 8, -1],
-  'fminl': [0, 0, 0, 8, -1],
-  'fmodl': [0, 0, 0, 8, -1],
-  'fpclassify': [0, 0, 0, 8, -1],
+  'fmal': [3, 0, 3, 8, -1],
+  'fmaxl': [3, 0, 2, 8, -1],
+  'fminl': [3, 0, 2, 8, -1],
+  'fmodl': [3, 0, 2, 8, -1],
+  'fpclassify': [2, 0, 1, 8, -1],
   'freeaddrinfo': [1, 1, 0, 24, -1],
   'frexp': [3, 1, 1, 8, -1],
   'frexpf': [3, 1, 1, 8, -1],
-  'frexpl': [0, 0, 0, 8, -1],
+  'frexpl': [3, 1, 1, 8, -1],
   'fsetpos': [2, 2, 0, 8, -1],
   'gai_strerror': [2, 1, 0, 8, -1],
   'getaddrinfo': [2, 4, 0, 8, -1],
@@ -1984,61 +1986,61 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'getservbyname': [2, 2, 0, 8, -1],
   'getsockopt': [2, 5, 0, 8, -1],
   'gmtime': [2, 1, 0, 8, -1],
-  'hypotl': [0, 0, 0, 8, -1],
+  'hypotl': [3, 0, 2, 8, -1],
   'ilogb': [2, 0, 1, 8, -1],
   'ilogbf': [2, 0, 1, 8, -1],
-  'ilogbl': [0, 0, 0, 8, -1],
+  'ilogbl': [2, 0, 1, 8, -1],
   'inet_addr': [2, 1, 0, 8, -1],
   'inet_ntoa': [2, 1, 0, 8, -1],
   'inet_ntop': [2, 4, 0, 8, -1],
   'inet_pton': [2, 3, 0, 8, -1],
-  'isascii': [0, 0, 0, 8, -1],
+  'isascii': [2, 1, 0, 8, -1],
   'isfinite': [2, 0, 1, 8, -1],
   'isinf': [2, 0, 1, 8, -1],
   'isnan': [2, 0, 1, 8, -1],
   'ldexpf': [3, 1, 1, 8, -1],
-  'ldexpl': [0, 0, 0, 8, -1],
-  'ldiv': [2, 0, 0, 8, -1],
+  'ldexpl': [3, 1, 1, 8, -1],
+  'ldiv': [2, 2, 0, 8, -1],
   'lgammaf': [3, 0, 1, 8, -1],
-  'lgammal': [0, 0, 0, 8, -1],
-  'lldiv': [2, 0, 0, 8, -1],
+  'lgammal': [3, 0, 1, 8, -1],
+  'lldiv': [2, 2, 0, 8, -1],
   'llrint': [2, 0, 1, 8, -1],
   'llrintf': [2, 0, 1, 8, -1],
-  'llrintl': [0, 0, 0, 8, -1],
+  'llrintl': [2, 0, 1, 8, -1],
   'llroundf': [2, 0, 1, 8, -1],
-  'llroundl': [0, 0, 0, 8, -1],
+  'llroundl': [2, 0, 1, 8, -1],
   'localtime': [2, 1, 0, 8, -1],
-  'log10l': [0, 0, 0, 8, -1],
+  'log10l': [3, 0, 1, 8, -1],
   'log1pf': [3, 0, 1, 8, -1],
-  'log1pl': [0, 0, 0, 8, -1],
-  'log2l': [0, 0, 0, 8, -1],
+  'log1pl': [3, 0, 1, 8, -1],
+  'log2l': [3, 0, 1, 8, -1],
   'logb': [3, 0, 1, 8, -1],
   'logbf': [3, 0, 1, 8, -1],
-  'logbl': [0, 0, 0, 8, -1],
-  'logl': [0, 0, 0, 8, -1],
+  'logbl': [3, 0, 1, 8, -1],
+  'logl': [3, 0, 1, 8, -1],
   'longjmp': [1, 2, 0, 24, -1],
   'lrint': [2, 0, 1, 8, -1],
   'lrintf': [2, 0, 1, 8, -1],
-  'lrintl': [0, 0, 0, 8, -1],
+  'lrintl': [2, 0, 1, 8, -1],
   'lroundf': [2, 0, 1, 8, -1],
-  'lroundl': [0, 0, 0, 8, -1],
-  'mblen': [0, 0, 0, 8, -1],
-  'mbstowcs': [0, 0, 0, 8, -1],
-  'mbtowc': [0, 0, 0, 8, -1],
+  'lroundl': [2, 0, 1, 8, -1],
+  'mblen': [2, 2, 0, 8, -1],
+  'mbstowcs': [2, 3, 0, 8, -1],
+  'mbtowc': [2, 3, 0, 8, -1],
   'memrchr': [2, 3, 0, 8, -1],
   'mktime': [2, 1, 0, 8, -1],
   'modf': [3, 1, 1, 8, -1],
   'modff': [3, 1, 1, 8, -1],
-  'modfl': [0, 0, 0, 8, -1],
-  'nan': [0, 0, 0, 8, -1],
-  'nanf': [0, 0, 0, 8, -1],
-  'nanl': [0, 0, 0, 8, -1],
+  'modfl': [3, 1, 1, 8, -1],
+  'nan': [3, 1, 0, 8, -1],
+  'nanf': [3, 1, 0, 8, -1],
+  'nanl': [3, 1, 0, 8, -1],
   'nearbyintf': [3, 0, 1, 8, -1],
-  'nearbyintl': [0, 0, 0, 8, -1],
+  'nearbyintl': [3, 0, 1, 8, -1],
   'nextafter': [3, 0, 2, 8, -1],
   'nextafterf': [3, 0, 2, 8, -1],
-  'nextafterl': [0, 0, 0, 8, -1],
-  'open': [2, 0, 0, 9, -1],
+  'nextafterl': [3, 0, 2, 8, -1],
+  'open': [2, 2, 0, 9, -1],
   'openlog': [1, 0, 0, 16, -1],
   'posix_memalign': [2, 3, 0, 8, -1],
   'powl': [3, 0, 2, 8, -1],
@@ -2048,25 +2050,25 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'recv': [2, 4, 0, 8, -1],
   'recvfrom': [2, 6, 0, 8, -1],
   'remainderf': [3, 0, 2, 8, -1],
-  'remainderl': [0, 0, 0, 8, -1],
+  'remainderl': [3, 0, 2, 8, -1],
   'remquo': [3, 1, 2, 8, -1],
   'remquof': [3, 1, 2, 8, -1],
-  'remquol': [0, 0, 0, 8, -1],
-  'rintl': [0, 0, 0, 8, -1],
+  'remquol': [3, 1, 2, 8, -1],
+  'rintl': [3, 0, 1, 8, -1],
   'roundl': [3, 0, 1, 8, -1],
   'scalbn': [3, 1, 1, 8, -1],
   'scalbnf': [3, 1, 1, 8, -1],
-  'scalbnl': [0, 0, 0, 8, -1],
+  'scalbnl': [3, 1, 1, 8, -1],
   'send': [2, 4, 0, 8, -1],
   'sendto': [2, 6, 0, 8, -1],
   'setenv': [2, 3, 0, 8, -1],
   'setjmp': [2, 1, 0, 8, -1],
   'shutdown': [2, 2, 0, 8, -1],
   'siglongjmp': [1, 2, 0, 24, -1],
-  'signbit': [0, 0, 0, 8, -1],
+  'signbit': [2, 0, 1, 8, -1],
   'sinhf': [3, 0, 1, 8, -1],
-  'sinhl': [0, 0, 0, 8, -1],
-  'sinl': [0, 0, 0, 8, -1],
+  'sinhl': [3, 0, 1, 8, -1],
+  'sinl': [3, 0, 1, 8, -1],
   'sqrtl': [3, 0, 1, 8, -1],
   'srandom': [1, 0, 0, 16, -1],
   'stpncpy': [2, 3, 0, 8, -1],
@@ -2078,25 +2080,25 @@ const WASM_CALL_ABI_EXTRA_SPECS = Object.freeze({
   'syslog': [1, 0, 0, 16, -1],
   'system': [2, 1, 0, 8, -1],
   'tanhf': [3, 0, 1, 8, -1],
-  'tanhl': [0, 0, 0, 8, -1],
-  'tanl': [0, 0, 0, 8, -1],
+  'tanhl': [3, 0, 1, 8, -1],
+  'tanl': [3, 0, 1, 8, -1],
   'tgammaf': [3, 0, 1, 8, -1],
-  'tgammal': [0, 0, 0, 8, -1],
-  'tmpnam': [0, 0, 0, 8, -1],
-  'toascii': [0, 0, 0, 8, -1],
+  'tgammal': [3, 0, 1, 8, -1],
+  'tmpnam': [2, 1, 0, 8, -1],
+  'toascii': [2, 1, 0, 8, -1],
   'truncl': [3, 0, 1, 8, -1],
   'tzset': [1, 0, 0, 16, -1],
   'unsetenv': [2, 1, 0, 8, -1],
-  'vasprintf': [0, 0, 0, 8, -1],
-  'vdprintf': [0, 0, 0, 8, -1],
-  'vfprintf': [2, 0, 0, 8, -1],
-  'vfscanf': [0, 0, 0, 8, -1],
-  'vscanf': [0, 0, 0, 8, -1],
-  'vsnprintf': [2, 0, 0, 8, -1],
-  'vsprintf': [2, 0, 0, 8, -1],
-  'vsscanf': [0, 0, 0, 8, -1],
-  'wcstombs': [0, 0, 0, 8, -1],
-  'wctomb': [0, 0, 0, 8, -1],
+  'vasprintf': [2, 3, 0, 8, -1],
+  'vdprintf': [2, 3, 0, 8, -1],
+  'vfprintf': [2, 3, 0, 8, -1],
+  'vfscanf': [2, 3, 0, 8, -1],
+  'vscanf': [2, 2, 0, 8, -1],
+  'vsnprintf': [2, 4, 0, 8, -1],
+  'vsprintf': [2, 3, 0, 8, -1],
+  'vsscanf': [2, 3, 0, 8, -1],
+  'wcstombs': [2, 3, 0, 8, -1],
+  'wctomb': [2, 2, 0, 8, -1],
 });
 
 export function lookupCallAbiWasm(rawName) {
@@ -2719,7 +2721,8 @@ export function inferCallerDefinedArgRegs(lines, lineIdx, callMarker = null) {
             };
           }
         }
-      } catch { recordFallback('hex-engine-bridge:catch_L2308');
+      } catch (err) {
+        noteFallback('analysis', 'wasm_exception', err);
         // Fall through to JS fallback
       }
     }
@@ -2868,7 +2871,8 @@ export function scanArm64EntryArgRegs(bytes) {
             isTailThunk: ((packed >>> 17) & 1) !== 0,
           };
         }
-      } catch { recordFallback('hex-engine-bridge:catch_L2457');
+      } catch (err) {
+        noteFallback('analysis', 'wasm_exception', err);
         // Fall through to JS fallback
       }
     }
@@ -4066,9 +4070,16 @@ export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
         const newBytes = textEncoder.encode(String(newCall ?? ''));
         const retBytes = textEncoder.encode(String(tailRetStmt ?? ''));
         let matchCount = 0;
-        for (let pos = 0; (pos = text.indexOf(cleanOld, pos)) !== -1; pos += cleanOld.length) matchCount += 1;
+        let extraIndentBytes = 0;
+        for (let pos = 0; (pos = text.indexOf(cleanOld, pos)) !== -1; pos += cleanOld.length) {
+          matchCount += 1;
+          const lineStart = text.lastIndexOf('\n', pos) + 1;
+          let wsEnd = lineStart;
+          while (wsEnd < pos && (text.charCodeAt(wsEnd) === 32 || text.charCodeAt(wsEnd) === 9)) wsEnd += 1;
+          extraIndentBytes += (wsEnd - lineStart) * 2 + 16;
+        }
         const perMatchGrowth = Math.max(0, newBytes.length + retBytes.length + 32 - oldBytes.length);
-        const outCap = srcBytes.length + Math.max(4096, matchCount * perMatchGrowth + 128);
+        const outCap = srcBytes.length + Math.max(4096, matchCount * perMatchGrowth + extraIndentBytes + 128);
         if (srcBytes.length + oldBytes.length + newBytes.length + retBytes.length + outCap + 64 <= 1024 * 1024) {
           resetEngineScratch(ex);
           const srcPtr = allocEngineScratch(ex, Math.max(1, srcBytes.length));
@@ -4098,10 +4109,15 @@ export function replaceVoidTailReturn(text, oldCall, newCall, tailRetStmt) {
               recordWasmCall('analysis');
               return decoded;
             }
+            noteFallback('analysis', `void_tail_status_${rc}`);
+          } else {
+            noteFallback('analysis', 'void_tail_oom');
           }
+        } else {
+          noteFallback('analysis', 'void_tail_budget');
         }
-      } catch { recordFallback('hex-engine-bridge:catch_L3687');
-        // Fall through to JS fallback
+      } catch (err) {
+        noteFallback('analysis', 'wasm_exception', err);
       }
     }
   }

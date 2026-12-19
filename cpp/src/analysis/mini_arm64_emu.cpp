@@ -2693,6 +2693,19 @@ HexStatus hex_arm64_emu_step(
   return emu_step_core(make_view_v1(state), code_ptr, code_len);
 }
 
+HEX_WASM_EXPORT("hex_arm64_emu_set_gpr_init_mask")
+HexStatus hex_arm64_emu_set_gpr_init_mask(const void* state, uint32_t mask) {
+  if (state == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  EmuInitShadow* sh = find_shadow(state);
+  if (sh == nullptr) {
+    return HEX_ERR_INVALID_ARG;
+  }
+  sh->gpr_init_mask |= mask;
+  return HEX_OK;
+}
+
 HEX_WASM_EXPORT("hex_arm64_emu_run")
 HexStatus hex_arm64_emu_run(
     HexArm64EmuState* state, const uint8_t* code_ptr, uint32_t code_len) {

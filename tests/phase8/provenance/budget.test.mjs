@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { applyPhase8Projection } from '../../../js/decompiler/phase8/projection.js';
+import { buildRenderProvenance } from '../../../js/decompiler/phase8/render-provenance.js';
 import { analysis, expr, resultWith, source } from './fixture.js';
 
 function largeChainResult(depth) {
@@ -49,4 +50,29 @@ test('P8-PROV the per-entity origin budget truncates the rewritten entity explic
   assert.equal(rewritten.complete, false, 'a truncated rewritten entity must not claim completeness');
   assert.ok(rewritten.reasons.includes('truncated'));
   assert.equal(provenance.completeness, 'incomplete');
+});
+
+test('#9993 audit B258: structural display roles do not conceal lost origins', () => {
+  for (const [kind, text, structural] of [
+    ['sig', 'int sample()', true],
+    ['decl', 'int item;', true],
+    ['ctrl', '}', true],
+    ['ctrl', 'loc_A:', true],
+    ['ctrl', 'if (ok) goto loc_A;', false],
+    ['stmt', 'return 1;', false],
+  ]) {
+    for (const [origin, cap, truncated] of [[null, 1, false], [source(1), 1, true], [source(1), 8, false]]) {
+      const map = buildRenderProvenance({
+        result: {semantic:true, ir:{values:[], blocks:[]}, lines:[{kind, text, source:origin}]},
+        snapshotId: 'bounded-structural-presentation',
+        budget: {maxOriginsPerEntity:cap},
+      });
+      const item = Object.values(map.entities)[0];
+      assert.equal(item.role, structural && (truncated || !origin) ? 'structural' : 'semantic', text);
+      assert.equal(item.complete, !truncated && (!!origin || structural), text);
+      assert.equal(item.reasons.includes('truncated'), truncated, text);
+      assert.equal(item.reasons.includes('provenance-loss'), !item.complete, text);
+      assert.equal(map.completeness, item.complete ? 'complete' : 'incomplete', text);
+    }
+  }
 });

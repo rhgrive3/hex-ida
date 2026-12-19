@@ -2,6 +2,30 @@
   "owner": "WO-1",
   "tests": [
     {
+      "path": "cpp/tests/test_pr9993_lane_c1_ir_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_pr9993_lane_c1_structurer_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_pr9993_c2_contracts_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_arm64_abi_classifier_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
@@ -1324,6 +1348,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/decompiler/pr9993-stack-join-controller-rowless.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/decompiler/recompilation-watchdog.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1654,6 +1683,14 @@
     },
     {
       "path": "cpp/tests/test_ir_pruned_phi_edge_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "cpp/tests/test_ida_expr_tidy_oom_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
       "needs": [

@@ -121,11 +121,21 @@ const MAX_STACK_ENTRIES = 40;
 export class ProductRouter {
   constructor(routes, { defaultPath = '/investigate', onRoute, onState, onError } = {}) {
     this.routes = routes; this.defaultPath = normalize(defaultPath); this.onRoute = onRoute || (() => null); this.onState = onState || (() => {}); this.onError = onError || (() => {});
-    this.current = null; this.view = null; this.serial = 0; this.started = false; this.renderGeneration = 0; this.depth = 0; this.maxDepth = 0;
+    this.current = null; this.view = null; this.serial = 0; this.started = false; this._stopped = false; this.renderGeneration = 0; this.depth = 0; this.maxDepth = 0;
     this.routeController = null;
     this._stack = new Map();
     this._pendingPath = null;
+    this._pendingRestore = false;
     this._pendingHistoryDelta = 0;
+    this._commitGeneration = 0;
+    this._navDepth = 0;
+    this._uncommittedBaseDepth = null;
+    this._uncommittedBaseMaxDepth = null;
+    this._uncommittedBaseStack = null;
+    this._pendingNavigationCommit = null;
+    this._popRecovery = null;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
     const syncExternalHash = (path) => {
       if (!this.current || this.current.fullPath === path) {
         this._pendingHistoryDelta = 0;
@@ -163,6 +173,20 @@ export class ProductRouter {
       const path = this.locationPath();
       const raw = history.state;
       const state = ownedState(raw) ? raw : null;
+      if (this._popRecovery) {
+        const recovery = this._popRecovery;
+        this._popRecovery = null;
+        if (state?.depth === recovery.depth && sameCanonicalPath(path, recovery.path)) {
+          this._lastPopPath = path;
+          this._lastPopKey = state.key ?? null;
+          return;
+        }
+      }
+      const prevDepth = this.depth;
+      const prevMaxDepth = this.maxDepth;
+      const prevStack = new Map(this._stack);
+      const prevPath = this.current?.fullPath ?? null;
+      const commitBefore = this._commitGeneration;
       if (state) {
         this._pendingHistoryDelta = 0;
         this.depth = state.depth;
@@ -170,17 +194,60 @@ export class ProductRouter {
       } else {
         syncExternalHash(path);
       }
-      this._render(path, { historyNavigation: true });
+      const rendered = this._render(path, { historyNavigation: true });
+      if (!rendered && this._commitGeneration === commitBefore) {
+        this.depth = prevDepth;
+        this.maxDepth = prevMaxDepth;
+        this._stack = prevStack;
+        this._lastPopPath = null;
+        this._lastPopKey = null;
+        if (!prevPath) return;
+        const restoreUrl = () => {
+          try { history.replaceState({ hexUi: true, key: ++this.serial, depth: prevDepth, viewState: null }, '', routeHistoryUrl(prevPath, window.location)); }
+          catch { recordFallback('router:pop_rollback'); }
+        };
+        if (state && state.depth !== prevDepth && typeof history.go === 'function') {
+          // Return to the previous native entry, without overwriting the failed
+          // destination or pushing a duplicate. Ignore its paired hash event.
+          const recovery = { path: prevPath, depth: prevDepth };
+          this._popRecovery = recovery;
+          try {
+            history.go(prevDepth - state.depth);
+            // clock-ok: browser-history recovery watchdog only; no analysis result depends on it.
+            if (typeof setTimeout === 'function') setTimeout(() => {
+              if (this._popRecovery !== recovery) return;
+              this._popRecovery = null;
+              restoreUrl();
+            }, 1000);
+            return;
+          } catch { this._popRecovery = null; }
+        }
+        restoreUrl();
+        return;
+      }
+      this._lastPopPath = path;
+      this._lastPopKey = history.state?.key ?? null;
     };
     this.onHash = () => {
+      if (this._popRecovery) return;
       const path = this.locationPath();
-      if (sameCanonicalPath(this.current?.fullPath, path)) return;
+      const duplicatePop = this._lastPopPath === path && ownedState(history.state)
+        && (this._lastPopKey == null || history.state.key === this._lastPopKey);
+      this._lastPopPath = null;
+      this._lastPopKey = null;
+      if (duplicatePop || sameCanonicalPath(this.current?.fullPath, path)) return;
       const prevDepth = this.depth;
       const prevMaxDepth = this.maxDepth;
       const prevStack = new Map(this._stack);
       const prevPath = this.current?.fullPath ?? null;
       const generationBefore = this.renderGeneration;
-      if (!ownedState(history.state)) syncExternalHash(path);
+      const raw = history.state;
+      if (ownedState(raw)) {
+        this.depth = raw.depth;
+        this.maxDepth = Math.max(this.maxDepth, this.depth);
+      } else {
+        syncExternalHash(path);
+      }
       const rendered = this._render(path, { historyNavigation: true, hashNavigation: true });
       if (!rendered && (this.renderGeneration === generationBefore || this.renderGeneration === generationBefore + 1)) {
         this.depth = prevDepth;
@@ -234,24 +301,31 @@ export class ProductRouter {
   }
 
   historyEntries() {
-    const back = [];
-    for (let d = this.depth - 1; d >= 0; d--) {
-      const entry = this._stack.get(d);
-      if (!entry) continue;
-      back.push({ delta: d - this.depth, path: entry.path, label: entry.label || entry.path });
+    // The retained stack is bounded; browser depth need not be.
+    const backDepths = [];
+    const forwardDepths = [];
+    for (const d of this._stack.keys()) {
+      if (d >= 0 && d < this.depth) backDepths.push(d);
+      else if (d > this.depth && d <= this.maxDepth) forwardDepths.push(d);
     }
-    const forward = [];
-    for (let d = this.depth + 1; d <= this.maxDepth; d++) {
+    backDepths.sort((a, b) => b - a);
+    forwardDepths.sort((a, b) => a - b);
+    const entryAt = d => {
       const entry = this._stack.get(d);
-      if (!entry) continue;
-      forward.push({ delta: d - this.depth, path: entry.path, label: entry.label || entry.path });
-    }
+      return { delta: d - this.depth, path: entry.path, label: entry.label || entry.path };
+    };
+    const back = backDepths.map(entryAt);
+    const forward = forwardDepths.map(entryAt);
     return { back, forward };
   }
 
   start() {
     if (this.started) return;
     this.started = true;
+    this._stopped = false;
+    this._popRecovery = null;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
     window.addEventListener('popstate', this.onPop);
     window.addEventListener('hashchange', this.onHash);
     const path = this.locationPath();
@@ -268,59 +342,101 @@ export class ProductRouter {
     window.removeEventListener('popstate', this.onPop); window.removeEventListener('hashchange', this.onHash);
     this.routeController?.abort('router-stopped');
     this.routeController = null;
-    this.disposeView(); this.started = false; this.renderGeneration++;
+    this._pendingRestore = false;
+    this.disposeView(); this.started = false; this._stopped = true; this.renderGeneration++;
+    this._popRecovery = null;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
   }
 
   capture() {
     if (!this.view || typeof this.view.getState !== 'function') return;
-    const current = history.state && history.state.hexUi ? history.state : { hexUi: true, key: ++this.serial, depth: this.depth };
+    if (this._pendingRestore || this._navDepth > 0 || this._popRecovery) return;
+    const raw = history.state;
+    if (ownedState(raw) && raw.depth !== this.depth) return;
+    const current = raw && raw.hexUi ? raw : { hexUi: true, key: ++this.serial, depth: this.depth };
     let viewState;
     try { viewState = this.view.getState(); } catch (error) { this._handleError(error, { phase: 'capture', current: this.current }); return; }
     try { history.replaceState({ ...current, depth: this.depth, viewState }, '', window.location.href); } catch { recordFallback('router:catch_L228'); }
   }
 
   navigate(rawPath, { replace = false, forcePush = false } = {}) {
+    if (this._stopped || this._popRecovery) return false;
+    this._lastPopPath = null;
+    this._lastPopKey = null;
     const requestedPath = normalize(rawPath);
     const path = matchRoute(this.routes, requestedPath) ? requestedPath : this.defaultPath;
     if (!forcePush && this.current && this.current.fullPath === path) return false;
-    this.capture();
+    const isOuter = this._navDepth === 0;
+    if (isOuter) this.capture();
     const previousDepth = this.depth;
     const previousMaxDepth = this.maxDepth;
-    const nextDepth = replace ? previousDepth : previousDepth + 1;
-    const nextMaxDepth = replace ? Math.max(previousMaxDepth, nextDepth) : nextDepth;
+    const baseDepth = isOuter ? previousDepth : this._uncommittedBaseDepth;
+    const nextDepth = replace ? baseDepth : baseDepth + 1;
+    const baseMaxDepth = isOuter ? previousMaxDepth : this._uncommittedBaseMaxDepth;
+    const nextMaxDepth = replace ? Math.max(baseMaxDepth, nextDepth) : nextDepth;
     const prevStack = new Map(this._stack);
 
     // Build the destination before committing browser history. If the route
     // renderer throws, the current view, URL and history stack must remain one
     // coherent state instead of leaving a dead entry that only looks opened.
-    const generationBefore = this.renderGeneration;
+    const commitGenerationBefore = this._commitGeneration;
+    if (isOuter) {
+      this._uncommittedBaseDepth = previousDepth;
+      this._uncommittedBaseMaxDepth = previousMaxDepth;
+      this._uncommittedBaseStack = prevStack;
+      this._pendingNavigationCommit = null;
+    }
+    this._navDepth += 1;
+    this._stack = new Map(this._uncommittedBaseStack);
     this.depth = nextDepth;
     this.maxDepth = nextMaxDepth;
-    const rendered = this._render(path, { replace, forcePush, restoredState: null });
-    if (!rendered) {
-      if (this.renderGeneration === generationBefore || this.renderGeneration === generationBefore + 1) {
+    try {
+      const rendered = this._render(path, { replace, forcePush, restoredState: null });
+      if (!rendered || this._commitGeneration === commitGenerationBefore) {
+        if (this._commitGeneration === commitGenerationBefore) {
+          this.depth = previousDepth;
+          this.maxDepth = previousMaxDepth;
+          this._stack = prevStack;
+        }
+        return false;
+      }
+      if (!this._stopped && this._commitGeneration === commitGenerationBefore + 1 && this.current?.fullPath === path) {
+        this._pendingNavigationCommit = { replace, path, depth: nextDepth, generation: this._commitGeneration };
+      }
+      return true;
+    } catch (error) {
+      if (this._commitGeneration === commitGenerationBefore) {
         this.depth = previousDepth;
         this.maxDepth = previousMaxDepth;
         this._stack = prevStack;
       }
-      return false;
+      throw error;
+    } finally {
+      this._navDepth -= 1;
+      if (this._navDepth === 0) {
+        const pending = this._pendingNavigationCommit;
+        this._uncommittedBaseDepth = null;
+        this._uncommittedBaseMaxDepth = null;
+        this._uncommittedBaseStack = null;
+        this._pendingNavigationCommit = null;
+        // Only the final successful destination of a synchronous redirect chain
+        // owns a browser-history entry. Intermediate views never create one.
+        if (pending && !this._stopped && pending.generation === this._commitGeneration && this.current?.fullPath === pending.path) {
+          const state = { hexUi: true, key: ++this.serial, depth: pending.depth, viewState: null };
+          try { history[pending.replace ? 'replaceState' : 'pushState'](state, '', routeHistoryUrl(pending.path, window.location)); }
+          catch { window.location.hash = pending.path; }
+        }
+      }
     }
-    if (this.renderGeneration !== generationBefore + 1 || this.current?.fullPath !== path) {
-      return true;
-    }
-
-    const state = { hexUi: true, key: ++this.serial, depth: nextDepth, viewState: null };
-    try { history[replace ? 'replaceState' : 'pushState'](state, '', routeHistoryUrl(path, window.location)); }
-    catch { window.location.hash = path; }
-    return true;
   }
 
-  back() { if (!this.canBack()) return false; this.capture(); this._pendingHistoryDelta = -1; history.back(); return true; }
-  forward() { if (!this.canForward()) return false; this.capture(); this._pendingHistoryDelta = 1; history.forward(); return true; }
+  back() { if (this._popRecovery || !this.canBack()) return false; this.capture(); this._pendingHistoryDelta = -1; history.back(); return true; }
+  forward() { if (this._popRecovery || !this.canForward()) return false; this.capture(); this._pendingHistoryDelta = 1; history.forward(); return true; }
   canBack() { return this.depth > 0; }
   canForward() { return this.depth < this.maxDepth; }
 
-  disposeView(view = this.view) { if (view && typeof view.dispose === 'function') { try { view.dispose(); } catch (error) { this._handleError(error, { phase: 'dispose' }); } } if (view === this.view) this.view = null; }
+  disposeView(view = this.view) { if (view && typeof view.dispose === 'function') { try { view.dispose(); } catch (error) { this._handleError(error, { phase: 'dispose' }); } } if (view === this.view) { this.view = null; this._pendingRestore = false; } }
   _handleError(error, meta = {}) { try { this.onError(error, meta); } catch { recordFallback('router:catch_L273'); } }
 
   _render(rawPath, meta = {}) {
@@ -376,7 +492,9 @@ export class ProductRouter {
     }
     this.routeController = controller;
     this.current = nextCurrent;
+    const commitGeneration = ++this._commitGeneration;
     this.view = nextView;
+    this._pendingRestore = false;
     if (!meta.historyNavigation && !meta.replace) {
       for (const d of [...this._stack.keys()]) {
         if (d > this.depth) this._stack.delete(d);
@@ -387,9 +505,12 @@ export class ProductRouter {
       this._setStackEntry(this.depth, fullPath, null);
     }
     if (previousView && previousView !== nextView) this.disposeView(previousView);
-    if (state && nextView && typeof nextView.restoreState === 'function') {
+    if (commitGeneration === this._commitGeneration && this.view === nextView &&
+        state && nextView && typeof nextView.restoreState === 'function') {
+      this._pendingRestore = true;
       requestAnimationFrame(() => {
-        if (routeGeneration !== this.renderGeneration || this.view !== nextView) return;
+        if (commitGeneration !== this._commitGeneration || this.view !== nextView) return;
+        this._pendingRestore = false;
         try { nextView.restoreState(state); } catch (error) { this._handleError(error, { phase: 'restore', current: nextCurrent }); }
       });
     }

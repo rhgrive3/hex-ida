@@ -574,13 +574,16 @@ typename Fmt::Bits fp_madd_impl(typename Fmt::Bits a, typename Fmt::Bits b,
   const bool qnan_a = fp_is_qnan<Fmt>(a);
   const bool qnan_b = fp_is_qnan<Fmt>(b);
   if (qnan_c || qnan_a || qnan_b) {
-    // Check if (a, b) is (0, Inf) or (Inf, 0) when c is QNaN -> ARM raises IOC.
-    const typename Fmt::Bits af = flush_input<Fmt>(a, fpcr, fpsr);
-    const typename Fmt::Bits bf = flush_input<Fmt>(b, fpcr, fpsr);
-    if (qnan_c && !qnan_a && !qnan_b &&
-        ((fp_is_inf<Fmt>(af) && fp_is_zero<Fmt>(bf)) ||
-         (fp_is_zero<Fmt>(af) && fp_is_inf<Fmt>(bf)))) {
-      raise_flag(fpsr, kFpsrIoc);
+    // ARM ARM FPMulAdd (FPCR.AH=0): when c is QNaN and a*b is 0*Inf or Inf*0,
+    // raise IOC and return DefaultNaN (matching mini-arm64-emu.js).
+    if (qnan_c && !qnan_a && !qnan_b) {
+      const typename Fmt::Bits af = flush_input<Fmt>(a, fpcr, fpsr);
+      const typename Fmt::Bits bf = flush_input<Fmt>(b, fpcr, fpsr);
+      if ((fp_is_inf<Fmt>(af) && fp_is_zero<Fmt>(bf)) ||
+          (fp_is_zero<Fmt>(af) && fp_is_inf<Fmt>(bf))) {
+        raise_flag(fpsr, kFpsrIoc);
+        return Fmt::kDefaultNan;
+      }
     }
     if (is_dn(fpcr)) return Fmt::kDefaultNan;
     if (qnan_c) return c;

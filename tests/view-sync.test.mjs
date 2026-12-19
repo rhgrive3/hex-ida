@@ -118,11 +118,15 @@ test('without a verified map, sourceMap enables line selection and reverse addre
 
     input.value = '0x1004';
     await find.click();
-    assert.equal(view.selectedAddress(), 0x1000n);
+    assert.equal(view.selectedAddress(), 0x1004n, 'preserve the requested origin within a multi-origin line');
     assert.equal(code.children[2].classList.contains('selected'), true);
     assert.equal(code.children[3].classList.contains('selected'), false);
     assert.equal(details.children.length, 2);
-    assert.deepEqual(selected, [0x1008n, 0x1000n]);
+    assert.deepEqual(selected, [0x1008n, 0x1004n]);
+    input.value = '0x1006';
+    await find.click();
+    assert.equal(view.selectedAddress(), 0x1004n, 'an address between origins selects the closest preceding origin');
+    assert.deepEqual(selected, [0x1008n, 0x1004n, 0x1004n]);
 
     // Clean View prioritizes visible rows when an earlier line is elided.
     const cleanLines = [

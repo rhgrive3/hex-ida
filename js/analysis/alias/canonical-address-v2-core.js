@@ -163,7 +163,10 @@ function failRootIdentity(message = 'points-to-invalid-root-identity') {
  * into MustAlias. Accept only ordinary JSON-shaped data whose serialization is
  * lossless for the values we retain, and copy it without executing accessors.
  */
-export function canonicalRootIdentity(value, seen = new WeakSet()) {
+const MAX_ROOT_IDENTITY_DEPTH = 64;
+
+export function canonicalRootIdentity(value, seen = new WeakSet(), depth = 0) {
+  if (depth > MAX_ROOT_IDENTITY_DEPTH) failRootIdentity('points-to-invalid-root-identity');
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))
@@ -201,7 +204,7 @@ export function canonicalRootIdentity(value, seen = new WeakSet()) {
         if (!descriptor?.enumerable || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) {
           failRootIdentity('points-to-invalid-root-identity');
         }
-        out[index] = canonicalRootIdentity(descriptor.value, seen);
+        out[index] = canonicalRootIdentity(descriptor.value, seen, depth + 1);
       }
       for (const key of keys) {
         if (key === 'length') continue;
@@ -220,7 +223,7 @@ export function canonicalRootIdentity(value, seen = new WeakSet()) {
         failRootIdentity('points-to-invalid-root-identity');
       }
       Object.defineProperty(out, key, {
-        value: canonicalRootIdentity(descriptor.value, seen),
+        value: canonicalRootIdentity(descriptor.value, seen, depth + 1),
         enumerable: true,
         configurable: true,
         writable: true,
@@ -882,11 +885,11 @@ function deriveArithmetic(ctx, value, node, expectedAddressSpace, state) {
     }
     if (rightConstant != null && left.kind !== 'unknown' && left.kind !== 'constant') {
       if (rightConstant === 0n && (left.widthBits == null || widthBits == null || left.widthBits === widthBits)) return left;
-      return addToRoot(left, right, widthBits, node.kind === 'address', false);
+      return addToRoot(left, right, widthBits, node.kind === 'address' || left.kind === 'stack-like', false);
     }
     if (leftConstant != null && right.kind !== 'unknown' && right.kind !== 'constant') {
       if (leftConstant === 0n && (right.widthBits == null || widthBits == null || right.widthBits === widthBits)) return right;
-      return addToRoot(right, left, widthBits, node.kind === 'address', false);
+      return addToRoot(right, left, widthBits, node.kind === 'address' || right.kind === 'stack-like', false);
     }
     return unknown('canonical-address-indexed-or-nonconstant-add');
   }
@@ -896,7 +899,7 @@ function deriveArithmetic(ctx, value, node, expectedAddressSpace, state) {
     }
     if (rightConstant != null && left.kind !== 'unknown' && left.kind !== 'constant') {
       if (rightConstant === 0n && (left.widthBits == null || widthBits == null || left.widthBits === widthBits)) return left;
-      return addToRoot(left, right, widthBits, node.kind === 'address', true);
+      return addToRoot(left, right, widthBits, node.kind === 'address' || left.kind === 'stack-like', true);
     }
     return unknown('canonical-address-indexed-or-nonconstant-sub');
   }
@@ -1049,7 +1052,23 @@ export function canonicalAddressProofToRegionEvidence(proof) {
     });
   }
   if (proof.kind === 'stack-like') {
-    return deepFreeze({ kind: 'stack-fixed', offset: proof.offset.toString() });
+    const proofSpaceCanonical = canonicalAddressSpace(proof.addressSpace);
+    const proofSpace = proofSpaceCanonical && proofSpaceCanonical !== FLAT_MEMORY_SPACE
+      ? proofSpaceCanonical : null;
+    if (proof.separationSafe === false || proofSpace != null) {
+      return deepFreeze({
+        kind: 'rooted-offset',
+        rootEntityId: exactAddressRootId(proof),
+        offset: '0',
+        ...(proofSpace ? { addressSpace: proofSpace } : {}),
+        ...(proof.rootIdentity == null ? {} : { rootIdentity: proof.rootIdentity }),
+      });
+    }
+    return deepFreeze({
+      kind: 'stack-fixed',
+      offset: proof.offset.toString(),
+      ...(proof.rootIdentity == null ? {} : { rootIdentity: proof.rootIdentity }),
+    });
   }
   if (proof.kind !== 'rooted') return null;
   // Preserve the proof's proven storage domain into the region layer (#5901).

@@ -135,6 +135,16 @@ static uint8_t binop_precedence(uint8_t flags) {
   }
 }
 
+static uint8_t cmp_precedence(uint8_t sub) {
+  switch (sub) {
+    case CEMIT_CMP_EQ:
+    case CEMIT_CMP_NE:
+      return 8u;
+    default:
+      return 9u;
+  }
+}
+
 static const char* cmp_symbol(uint8_t flags) {
   const uint8_t sub = static_cast<uint8_t>(flags & CEMIT_IR_FLAG_SUBOP_MASK);
   switch (sub) {
@@ -539,7 +549,9 @@ struct EmitterCtx {
       }
       return false;
     }
-    return false;
+    // Still following copies at the lookahead limit. Parenthesize the
+    // operand so a hidden minus cannot turn unary negation into '--'.
+    return true;
   }
 
   // Iterative expression emission (zero recursion).
@@ -639,7 +651,7 @@ struct EmitterCtx {
         if (tok.invert) {
           subop = invert_cmp_subop(subop);
         }
-        const uint8_t my_prec = 8u;
+        const uint8_t my_prec = cmp_precedence(subop);
         const bool need_parens = tok.parent_prec > my_prec;
         const bool is_signed_cmp =
             (subop == CEMIT_CMP_SLT || subop == CEMIT_CMP_SLE ||
@@ -1085,9 +1097,10 @@ struct EmitterCtx {
             out.put_str(cast_str);
             emit_expr(inst.src1, 14u);
           } else {
-            emit_expr(inst.src0, 8u);
+            const uint8_t prec = cmp_precedence(subop);
+            emit_expr(inst.src0, prec);
             out.put_str(cmp_symbol(inst.flags));
-            emit_expr(inst.src1, 9u);
+            emit_expr(inst.src1, static_cast<uint8_t>(prec + 1u));
           }
         } else if (inst.op == CEMIT_IR_SELECT) {
           emit_expr(inst.src0, 3u);

@@ -306,12 +306,12 @@ export class AnalysisScheduler {
   }
 
   #upgradePriority(task, incomingPriority, visited = new Set()) {
-    if (incomingPriority >= task.priority || task.state === 'running' || visited.has(task.artifactId)) return false;
+    if (incomingPriority >= task.priority || task.state === 'running' || task.state === 'cancelled' || task.settled || task.controller?.signal?.aborted || visited.has(task.artifactId)) return false;
     visited.add(task.artifactId);
     task.priority=incomingPriority;
     if (task.state === 'ready') {
       task.orderKey=BigInt(task.enqueuedEpoch)+(BigInt(task.priority)*BigInt(this.starvationInterval));
-      if (!this.queue.refresh(task.artifactId)) throw new Error('scheduler-queue-missing');
+      if (!this.queue.refresh(task.artifactId)) return false;
     }
     const deps = this.dag?.get(task.artifactId);
     if (deps) {

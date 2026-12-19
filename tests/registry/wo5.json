@@ -75,6 +75,14 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/cache/issue-9993-cache-roundtrip.mjs",
+      "runner": "node-script",
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
+    },
+    {
       "path": "tests/cache/wave1-cache-runtime-hardening.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

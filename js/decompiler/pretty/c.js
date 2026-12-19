@@ -106,10 +106,13 @@ export function integerText(v, bits = 64, signed = null) {
   } else {
     return '0';
   }
-  const width = Math.max(1, Number(bits || 64));
+  const rawBits = Number(bits);
+  const width = Number.isFinite(rawBits) && rawBits >= 1 ? Math.trunc(rawBits) : 64;
   const sv = BigInt.asIntN(width, n);
   if (signed === true && sv >= -9n && sv <= 99n) return sv.toString();
   if (width <= 64) {
+    // A bare decimal magnitude of 2^63 does not fit any signed 64-bit C literal.
+    if (signed === true && width === 64 && sv === -0x8000000000000000n) return '(-9223372036854775807LL - 1LL)';
     if (signed === true && sv < 0n) return sv.toString();
     const uv = BigInt.asUintN(width, n);
     if (uv <= 99n) return uv.toString();
@@ -167,6 +170,11 @@ function exactSignedType(bits) {
   return '__int128';
 }
 
+function plainIntegerView(n) {
+  return n.isPointer !== true && n.type?.kind !== 'pointer'
+    && n.floating !== true && n.float !== true && n.type?.kind !== 'float';
+}
+
 function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
   if (!MODULO_OPS.has(n.op)) return null;
   const bits = normalizedIntegerWidth(n.bits || n.left?.bits || n.right?.bits || 64);
@@ -174,7 +182,17 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
   // that only for unsigned types whose rank is not promoted away, so print the
   // wrapping view exactly where C would otherwise be undefined -- and nowhere else.
   const unsignedNaturalWidth = bits === 32 || bits === 64;
-  if (n.signed !== true && n.op !== 'shl' && unsignedNaturalWidth) return null;
+  // #9993 B4 row 319: unsigned sub(const(0,32), const(1,32)) must
+  // widen as UINT32_MAX, not int -1. evalBinary uses the low word even
+  // for signed literals: casting each before the operation also prevents
+  // signed overflow (INT64_MIN - 1). Keep the prior explicit-unsigned pair
+  // and only extend to plain integer views, not pointer/float metadata.
+  // tests/decompiler-rewrite.mjs; Z3=z3 node docs/audit/repro-pr-9993-j2-print.mjs
+  const unsignedLiterals = n.signed === false && n.left?.kind === 'const' && n.right?.kind === 'const'
+    && n.left.bits === bits && n.right.bits === bits
+    && ((n.left.signed === false && n.right.signed === false)
+      || (n.bits === bits && plainIntegerView(n) && plainIntegerView(n.left) && plainIntegerView(n.right)));
+  if (n.signed !== true && n.op !== 'shl' && unsignedNaturalWidth && !unsignedLiterals) return null;
   // Arithmetic type: wide enough that integer promotion cannot reintroduce `int`.
   const arithmetic = bits <= 32 ? 'uint32_t' : bits <= 64 ? 'uint64_t' : 'unsigned __int128';
   const leftIsPtr = exprIsPointerTypedInternal(n.left, ptrSet, ptrMemo);
@@ -193,7 +211,14 @@ function moduloArithmeticExpression(n, opts, parentPrec, ptrSet, ptrMemo) {
       ? integerText(mask, 128, false)
       : (mask <= 9n ? mask.toString() : `0x${mask.toString(16).toUpperCase()}${bits > 32 ? 'ULL' : ''}`);
     const masked = `((${raw}) & ${maskText})`;
-    if (n.signed === true) return wrap(`(${exactSignedType(bits)})${masked}`, PREC.unary, parentPrec);
+    if (n.signed === true) {
+      // The carrier is wider than the requested width. Its cast alone would
+      // leave the value unsigned. Bias the masked result exactly once; both
+      // the sign bit and the subtraction fit the wider signed type.
+      const type = exactSignedType(bits);
+      const sign = `((${type})1 << ${bits - 1})`;
+      return wrap(`(${type})(((${type})${masked} ^ ${sign}) - ${sign})`, PREC.unary, parentPrec);
+    }
     return wrap(masked, PREC.and, parentPrec);
   }
   const needsTruncation = !(exactWidth && arithmetic === exactUnsignedType(bits));
@@ -333,6 +358,15 @@ function integerWidth(...nodes) {
   return 64;
 }
 
+function maxIntegerWidth(...nodes) {
+  let best = 0;
+  for (const n of nodes) {
+    const bits = Number(n?.bits || 0);
+    if (Number.isInteger(bits) && bits > best) best = bits;
+  }
+  return best > 0 ? best : 64;
+}
+
 function hasIntegerView(n, bits, signed) {
   return Number(n?.bits || 0) === Number(bits) && n?.signed === signed;
 }
@@ -416,7 +450,7 @@ function compareOperands(n, p, opts, ptrSet, ptrMemo) {
     leftText = printExpr(n.left, p, opts, ptrSet, ptrMemo);
     rightText = printExpr(n.right, p + 1, opts, ptrSet, ptrMemo);
   } else {
-    const bits = integerWidth(n.left, n.right);
+    const bits = maxIntegerWidth(n.left, n.right);
     leftText = printIntegerView(n.left, bits, n.compareSigned, p, opts, false, ptrSet, ptrMemo);
     rightText = printIntegerView(n.right, bits, n.compareSigned, p + 1, opts, false, ptrSet, ptrMemo);
   }
@@ -606,6 +640,7 @@ function printExprBody(n, parentPrec, opts, ptrSet, ptrMemo) {
         const dstBits = normalizedIntegerWidth(n.bits);
         const isStdW = (w) => w === 8 || w === 16 || w === 32 || w === 64 || w === 128;
         const maskLitFor = (w) => {
+          if (w > 64) return `(((unsigned __int128)1 << ${w}) - 1)`;
           const m = (1n << BigInt(w)) - 1n;
           return `0x${m.toString(16)}${w > 32 ? 'ULL' : 'U'}`;
         };
@@ -639,12 +674,12 @@ function printExprBody(n, parentPrec, opts, ptrSet, ptrMemo) {
             }
           }
         }
-        if (opLower === 'trunc' && !isStdW(dstBits) && dstBits < 64) {
+        if (opLower === 'trunc' && !isStdW(dstBits) && dstBits < 128) {
           const uTy = exactUnsignedType(dstBits);
           if (n.signed === true) {
-            const cBits = dstBits <= 32 ? 32 : 64;
-            const uW = cBits === 32 ? 'uint32_t' : 'uint64_t';
-            const sW = cBits === 32 ? 'int32_t' : 'int64_t';
+            const cBits = dstBits <= 32 ? 32 : (dstBits <= 64 ? 64 : 128);
+            const uW = cBits === 32 ? 'uint32_t' : (cBits === 64 ? 'uint64_t' : 'unsigned __int128');
+            const sW = cBits === 32 ? 'int32_t' : (cBits === 64 ? 'int64_t' : '__int128');
             const sh = cBits - dstBits;
             return wrap(`(${type})((${sW})((${uW})${argText} << ${sh}) >> ${sh})`, PREC.unary, parentPrec);
           }
@@ -739,11 +774,11 @@ function printExprBody(n, parentPrec, opts, ptrSet, ptrMemo) {
   }
 }
 
-function safeSeparatorIndexes(text, separator) {
+function scanCLine(text, separator, blockComment) {
   const indexes = [];
   let quote = null;
   let escaped = false;
-  let blockComment = false;
+  let firstToken = -1;
 
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index];
@@ -765,30 +800,35 @@ function safeSeparatorIndexes(text, separator) {
       }
       continue;
     }
-    if (char === '"' || char === "'") {
-      quote = char;
-      continue;
-    }
     if (char === '/' && next === '*') {
       blockComment = true;
       index += 1;
       continue;
     }
     if (char === '/' && next === '/') break;
-    if (text.startsWith(separator, index)) {
+    if (firstToken < 0 && /\S/.test(char)) firstToken = index;
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (separator && text.startsWith(separator, index)) {
       indexes.push(index);
       index += separator.length - 1;
     }
   }
-  return indexes;
+  return { indexes, blockComment, firstToken };
 }
 
-function splitLong(text, width, indent) {
-  if (text.trimStart().startsWith('#')) return [text];
+function beginsDirective(text, offset = 0) {
+  return text[offset] === '#' || text.startsWith('%:', offset);
+}
+
+function splitLong(text, width, indent, startsInComment) {
+  if (beginsDirective(text.trimStart())) return [text];
   if (text.length + indent.length <= width) return [text];
   const candidates = [' && ', ' || ', ', ', ' + ', ' - '];
   for (const sep of candidates) {
-    const indexes = safeSeparatorIndexes(text, sep);
+    const { indexes } = scanCLine(text, sep, startsInComment);
     if (indexes.length === 0) continue;
     const out = [];
     let start = 0;
@@ -806,13 +846,38 @@ export function printProgram(cAst, opts = {}) {
   const width = Math.max(48, Number(opts.columnWidth || 88));
   const lines = [];
   const mapping = [];
+  let continued = false;
+  let blockComment = false;
+  const splicedParts = [];
   for (const n of cAst?.body || []) {
     const indent = '    '.repeat(Math.max(0, n.indent || 0));
-    const rawLines = String(n.text ?? '').split('\n');
+    const rawLines = String(n.text ?? '').split(/\r\n?|\n/);
     const start = lines.length;
     for (const rawLine of rawLines) {
-      const chunks = splitLong(rawLine, width, indent);
-      for (const chunk of chunks) lines.push(indent + chunk);
+      // A backslash-newline is spliced before C tokenization. Splitting a
+      // continuation can end a directive; reindenting can change a literal.
+      const joinsNext = rawLine.endsWith('\\');
+      if (continued || joinsNext) {
+        lines.push(continued ? rawLine : indent + rawLine);
+        if (joinsNext) {
+          splicedParts.push(rawLine.slice(0, -1));
+        } else {
+          // Track comments after splicing, including markers split across
+          // physical lines and marker-like text inside continued strings.
+          splicedParts.push(rawLine);
+          blockComment = scanCLine(splicedParts.join(''), null, blockComment).blockComment;
+          splicedParts.length = 0;
+        }
+      } else {
+        const startsInComment = blockComment;
+        const lex = blockComment || rawLine.includes('/*') ? scanCLine(rawLine, null, blockComment) : null;
+        blockComment = lex?.blockComment ?? false;
+        // Comments count as whitespace before the first preprocessing token.
+        const directive = lex && lex.firstToken >= 0 && beginsDirective(rawLine, lex.firstToken);
+        const chunks = directive ? [rawLine] : splitLong(rawLine, width, indent, startsInComment);
+        for (const chunk of chunks) lines.push(indent + chunk);
+      }
+      continued = joinsNext;
     }
     mapping.push({ outputStartLine: start + 1, outputEndLine: lines.length, source: n.source, kind: n.kind });
   }

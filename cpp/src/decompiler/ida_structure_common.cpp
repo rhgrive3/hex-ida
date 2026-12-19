@@ -477,17 +477,75 @@ bool is_return_stmt(Str code) {
   return after.starts_with_c("return") && (after.n == 6u || !is_word(after.p[6]));
 }
 
-bool has_side_effect_cond(Str cond) {
+static bool has_call_side_effect(Str cond) {
   if (cond.find_char('(') < 0) return false;
-  // Strip CAST_STRIP_RE on the fly, then check for ID\s*(
   for (uint32_t i = 0u; i < cond.n; ) {
-    if (cond.p[i] == '(') {
+    char c = cond.p[i];
+    if (c == '"' || c == '\'') {
+      ++i;
+      while (i < cond.n && cond.p[i] != c) {
+        if (cond.p[i] == '\\' && i + 1u < cond.n) ++i;
+        ++i;
+      }
+      if (i < cond.n) ++i;
+      continue;
+    }
+    if (c == '(') {
       uint32_t end = match_cast_strip_at(cond, i);
       if (end > i) { i = end; continue; }
       ++i;
       continue;
     }
-    if (is_ident_start(cond.p[i]) && (i == 0u || !is_word(cond.p[i - 1u]))) {
+    if (is_ident_start(c) && (i == 0u || !is_word(cond.p[i - 1u]))) {
+      uint32_t j = i + 1u;
+      while (j < cond.n && is_word(cond.p[j])) ++j;
+      Str w = cond.slice(i, j);
+      uint32_t k = j;
+      while (k < cond.n && is_ws(cond.p[k])) ++k;
+      if (k < cond.n && cond.p[k] == '(' && !w.eq_c("sizeof")) {
+        if (match_cast_strip_at(cond, k) == 0u) return true;
+      }
+      i = j;
+      continue;
+    }
+    ++i;
+  }
+  return false;
+}
+
+bool has_side_effect_cond(Str cond) {
+  // Check for ++, --, assignment (=, +=, ...), and function calls (stripping casts)
+  for (uint32_t i = 0u; i < cond.n; ) {
+    char c = cond.p[i];
+    if (c == '"' || c == '\'') {
+      ++i;
+      while (i < cond.n && cond.p[i] != c) {
+        if (cond.p[i] == '\\' && i + 1u < cond.n) ++i;
+        ++i;
+      }
+      if (i < cond.n) ++i;
+      continue;
+    }
+    if ((c == '+' && i + 1u < cond.n && cond.p[i + 1u] == '+') ||
+        (c == '-' && i + 1u < cond.n && cond.p[i + 1u] == '-')) {
+      return true;
+    }
+    if (c == '=') {
+      char prev = (i > 0u) ? cond.p[i - 1u] : '\0';
+      char prev2 = (i > 1u) ? cond.p[i - 2u] : '\0';
+      char nxt = (i + 1u < cond.n) ? cond.p[i + 1u] : '\0';
+      if (nxt == '=') { i += 2u; continue; }
+      if ((prev == '<' && prev2 == '<') || (prev == '>' && prev2 == '>')) return true;
+      if (prev == '!' || prev == '<' || prev == '>' || prev == '=') { ++i; continue; }
+      return true;
+    }
+    if (c == '(') {
+      uint32_t end = match_cast_strip_at(cond, i);
+      if (end > i) { i = end; continue; }
+      ++i;
+      continue;
+    }
+    if (is_ident_start(c) && (i == 0u || !is_word(cond.p[i - 1u]))) {
       uint32_t j = i + 1u;
       while (j < cond.n && is_word(cond.p[j])) ++j;
       Str w = cond.slice(i, j);
@@ -1142,7 +1200,7 @@ bool parse_simple_step(Str code, SimpleStep* out) {
   if (body.empty() || body.n > 56u) return false;
   if (body.find_char('{') >= 0 || body.find_char('}') >= 0 || body.find_char(';') >= 0 ||
       body.find_c("__hexlit") >= 0) return false;
-  if (has_side_effect_cond(body)) return false;
+  if (has_call_side_effect(body)) return false;
   // Reject leading control keywords
   uint32_t w0 = 0u;
   while (w0 < body.n && is_word(body.p[w0])) ++w0;

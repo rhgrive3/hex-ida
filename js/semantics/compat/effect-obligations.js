@@ -8,13 +8,22 @@
  */
 const UNKNOWN = Symbol('unreadable-effect-metadata');
 function own(record, key) {
-  const descriptor = Object.getOwnPropertyDescriptor(record, key);
-  if (!descriptor) return key in record ? UNKNOWN : undefined;
-  return Object.hasOwn(descriptor, 'value') ? descriptor.value : UNKNOWN;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(record, key);
+    if (!descriptor) return key in record ? UNKNOWN : undefined;
+    return Object.hasOwn(descriptor, 'value') ? descriptor.value : UNKNOWN;
+  } catch {
+    return UNKNOWN;
+  }
 }
 function plain(value) {
-  return value !== null && typeof value === 'object'
-    && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+  if (value === null || typeof value !== 'object') return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
 }
 
 export function scalarEffectObligationReason(instruction) {
@@ -31,7 +40,11 @@ export function scalarEffectObligationReason(instruction) {
     for (const key of ['possibleFaults', 'faults']) {
       const value = own(record, key);
       if (value === undefined) continue;
-      if (!Array.isArray(value) || value.length !== 0) return `unresolved-${key}`;
+      try {
+        if (!Array.isArray(value) || value.length !== 0) return `unresolved-${key}`;
+      } catch {
+        return `unresolved-${key}`;
+      }
     }
     for (const key of ['mayThrow', 'mayUnwind']) {
       const value = own(record, key);

@@ -39,7 +39,11 @@ test('R2-T4-02: functionAnalysisUiRoute normalizes case and routes arm64e / ARM6
 
 test('R2-T4-03: child sheets return to parent via closeChildSheet instead of destroying the sheet chain', () => {
   assert.match(toolsBaseSrc, /function closeChildSheet\(child\)/);
-  assert.match(toolsBaseSrc, /closeChildSheet\(sheet\);\s*onChange\(\);\s*toast\('削除しました'\);/);
+  // Delete returns through the shared helper. Check both halves of the sequence.
+  const detail = toolsBaseSrc.match(/^function showStructDetail\([^\n]*\) \{[\s\S]*?^\}/m)?.[0] ?? '';
+  const deletion = detail.match(/button\('削除', [\s\S]*?^\s*\}\)\);/m)?.[0] ?? '';
+  assert.match(detail, /const backToList = \(\) => \{\s*closeChildSheet\(sheet\);\s*onChange\(\);\s*\};/);
+  assert.match(deletion, /backToList\(\);\s*toast\('削除しました'\);/);
   assert.match(toolsBaseSrc, /onChange\?\.\(\);\s*closeChildSheet\(sheet\);\s*toast\(pick\('パッチを元に戻しました'/);
   assert.match(toolsBaseSrc, /onChange\?\.\(\);\s*closeChildSheet\(sheet\);\s*toast\(pick\('書き換えを登録しました/);
   assert.match(toolsBaseSrc, /closeChildSheet\(s\);\s*render\(\);\s*toast\('入れました'\);/);

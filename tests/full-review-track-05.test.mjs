@@ -433,16 +433,23 @@ test('T5-L2: forwardSlice respects memoryNodeLimit/memoryEdgeLimit and sets trun
   assert.ok(full.instructions.some((inst) => inst.id === 2), 'load should be reached when within budget');
 });
 
-test('T5-H2 (extra): range-proven-compare rejects same-width overflow, unspecified width, and signed/unsigned mismatch', () => {
+test('T5-H2 (extra): range-proven-compare normalizes proved same-width bits but rejects an unspecified width', () => {
   const x32u = expr.variable('x', 32, false);
   x32u.range = { min: 1n, max: 10n, bits: 32, signed: false };
   const x32s = expr.variable('y', 32, true);
   x32s.range = { min: -10n, max: 10n, bits: 32, signed: true };
   const rule = DEFAULT_RULES.find((r) => r.name === 'range-proven-compare');
   assert.ok(rule);
-  assert.equal(rule.match(expr.compare('eq', x32u, { kind: 'const', value: 0x1_0000_0000n, bits: 32, signed: false }, false)), null);
+  // A proved same-width literal supplies a bit pattern, not an unbounded integer.
+  const wrappedZero = rule.match(expr.compare('eq', x32u, expr.constant(0x1_0000_0000n, 32, false), false));
+  assert.equal(wrappedZero?.constant, '0');
+  assert.equal(wrappedZero?.value, 0, '1..10 never equals the wrapped zero');
   assert.equal(rule.match(expr.compare('eq', x32u, { kind: 'const', value: 0x1_0000_0000n }, false)), null);
-  assert.equal(rule.match(expr.compare('lt', x32s, { kind: 'const', value: 0x8000_0000n, bits: 32, signed: false }, true)), null);
+
+  // The ordering is signed even though the operand's storage type is unsigned.
+  const signedMinimum = rule.match(expr.compare('lt', x32s, expr.constant(0x8000_0000n, 32, false), true));
+  assert.equal(signedMinimum?.constant, '-2147483648');
+  assert.equal(signedMinimum?.value, 0, '-10..10 is never below the signed minimum');
 });
 
 test('T5-L2 (extra): forwardSlice breaks outer while loop immediately when maxEdges is exceeded on branching phi graph', () => {

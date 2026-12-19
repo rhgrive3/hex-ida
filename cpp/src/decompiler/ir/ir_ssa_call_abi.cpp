@@ -5,6 +5,7 @@ namespace hex::decompiler::ir {
 namespace {
 
 const SsaCallRegSnapshot* find_snapshot(const SsaFunction& fn, uint32_t call_id) {
+  if (!fn.call_snaps) return nullptr;
   for (uint32_t c = 0u; c < fn.num_call_snaps; ++c) {
     if (fn.call_snaps[c].call_inst == call_id) return &fn.call_snaps[c];
   }
@@ -2327,6 +2328,7 @@ void clear_site(SsaCallSite& s) {
   __builtin_memset(&s, 0, sizeof(s));
   s.call_inst_id = kNoVal;
   s.sret_value_id = kNoVal;
+  s.swift_error_value_id = kNoVal;
   s.frame_step_x8_val = kNoVal;
   for (uint32_t r = 0u; r < 8u; ++r) {
     s.frame_step_gp_vals[r] = kNoVal;
@@ -2389,7 +2391,7 @@ bool is_written_variadic_arg(const SsaFunction& fn, uint32_t root, uint8_t reg_c
 }  // namespace
 
 uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::abi::RegRef reg) {
-  if (call_id == kNoVal || call_id >= fn.num_insts || !reg.valid()) return kNoVal;
+  if (!fn.insts || call_id == kNoVal || call_id >= fn.num_insts || !reg.valid()) return kNoVal;
   if (fn.insts[call_id].dead != 0u) return kNoVal;
   const IrOp op = fn.insts[call_id].op;
   if (op != OP_CALL && op != OP_ICALL) return kNoVal;
@@ -2604,6 +2606,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   // transfer proofs, including on the call-free fast path.
   *out = SsaCallAbiTable{};
 
+  if (!fn.insts) return (fn.num_insts == 0u) ? HEX_OK : HEX_ERR_INVALID_ARG;
   uint32_t n = 0u;
   for (uint32_t i = 0u; i < fn.num_insts; ++i) {
     const IrInst& ins = fn.insts[i];
@@ -3021,6 +3024,27 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     s.call_inst_id = i;
     s.target = (ins.op == OP_CALL || (ins.op == OP_TAILCALL && ins.subop == 0u)) ? ins.imm : 0ULL;
 
+    const auto bind_return_pieces = [&](bool& partial) {
+      // Return pieces (OP_TAILCALL has no post-call return value in the caller).
+      s.ret_value_count = 0u;
+      if (ins.op != OP_TAILCALL &&
+          s.abi.ret.kind != hex::decomp::ir::CallReturnKind::VOID &&
+          s.abi.ret.kind != hex::decomp::ir::CallReturnKind::SRET_X8) {
+        if (s.abi.ret.kind == hex::decomp::ir::CallReturnKind::UNKNOWN) partial = true;
+        for (uint32_t p = 0u; p < s.abi.ret.reg_count && p < hex::abi::kMaxClassifierPieces; ++p) {
+          const uint32_t v = find_call_defined_value(fn, i, s.abi.ret.regs[p]);
+          s.ret_value_ids[p] = v;
+          s.abi.ret.ir_value_ids[p] = v;
+          if (v == kNoVal) partial = true;
+          ++s.ret_value_count;
+        }
+      }
+      if (s.abi.ret.swift_throws && s.abi.ret.swift_error_reg == 21u) {
+        s.swift_error_value_id = find_call_defined_value(fn, i, hex::abi::RegRef{hex::abi::RegBank::GP, 21u});
+        if (s.swift_error_value_id == kNoVal) partial = true;
+      }
+    };
+
     hex::abi::CallPrototype proto{};
     const bool resolved = lookup && lookup->resolve && lookup->resolve(lookup->user, s.target, i, &proto);
     const bool have = resolved && proto.has_args;
@@ -3040,6 +3064,22 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         // prototype. Report the missing binding without claiming a
         // materialized sret argument on this unprototyped site.
         if (rm.uses_x8_sret) s.indirect_result_unknown = true;
+        // #9993 B8 (test_pr9993_lane_c1_ir_native): a declared GP
+        // result binds X0/X1 even without argument types. Keep the site
+        // partial and run #10016's unknown-stack checks below. A tail
+        // branch defines no local result (test_x8_tail_result_only).
+        using ReturnKind = hex::decomp::ir::CallReturnKind;
+        if (ins.op != OP_TAILCALL && !rm.ret.partial && !rm.uses_x8_sret &&
+            ((rm.ret.kind == ReturnKind::GPR1 && rm.ret.reg_count == 1u) ||
+             (rm.ret.kind == ReturnKind::GPR2 && rm.ret.reg_count == 2u))) {
+          s.has_proto = true;
+          s.gp_return_only = true;
+          s.ret_declared = true;
+          s.abi = rm;
+          s.abi.call_inst_id = i;
+          s.abi.partial = true;
+          bind_return_pieces(s.partial);
+        }
         if (ins.op != OP_TAILCALL && !rm.ret.partial &&
             rm.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR &&
             !rm.uses_x8_sret && rm.ret.reg_count == 1u && (rm.ret.bits == 32u || rm.ret.bits == 64u) &&
@@ -3055,7 +3095,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         }
       }
       // G9: do not invent an argument count or return shape.
-      s.has_proto = false;
       s.partial = true;
       // GP and FP/SIMD banks overflow independently. Aggregates can spill
       // before a bank is full: a two-register GP aggregate with only x7
@@ -3481,9 +3520,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     const SsaCallRegSnapshot* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
     if (!snap) partial = true;
 
-    // Arguments.
+    // Return-only declarations already took the partial path above.
     s.arg_count = s.abi.arg_count;
-    for (uint32_t a = 0u; a < s.abi.arg_count; ++a) {
+    for (uint32_t a = 0u; a < s.arg_count; ++a) {
       const hex::decomp::ir::IrCallArgBinding& b = s.abi.args[a];
       using Kind = hex::decomp::ir::CallArgBindingKind;
       const bool reg_kind = (b.kind == Kind::REG || b.kind == Kind::REG_PAIR || b.kind == Kind::REG_MULTI ||
@@ -3570,23 +3609,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (s.sret_value_id == kNoVal) partial = true;
     }
 
-    // Return pieces (OP_TAILCALL has no post-call return value in the caller).
-    s.ret_value_count = 0u;
-    if (ins.op != OP_TAILCALL &&
-        s.abi.ret.kind != hex::decomp::ir::CallReturnKind::VOID &&
-        s.abi.ret.kind != hex::decomp::ir::CallReturnKind::SRET_X8) {
-      if (s.abi.ret.kind == hex::decomp::ir::CallReturnKind::UNKNOWN) partial = true;
-      for (uint32_t p = 0u; p < s.abi.ret.reg_count && p < hex::abi::kMaxClassifierPieces; ++p) {
-        const uint32_t v = find_call_defined_value(fn, i, s.abi.ret.regs[p]);
-        s.ret_value_ids[p] = v;
-        s.abi.ret.ir_value_ids[p] = v;
-        if (v == kNoVal) partial = true;
-        ++s.ret_value_count;
-      }
-    }
-    if (s.abi.ret.swift_throws && s.abi.ret.swift_error_reg == 21u) {
-      partial = true;
-    }
+    bind_return_pieces(partial);
     s.partial = partial;
   }
 
@@ -8929,7 +8952,7 @@ HexStatus attach_call_args_to_ssa(hex::Arena& arena, SsaFunction& fn, const SsaC
   for (uint32_t i = 0u; i < table.count; ++i) {
     const SsaCallSite& s = table.sites[i];
     if (s.call_inst_id >= fn.num_insts) continue;
-    if (!s.has_proto) {
+    if (!s.has_arg_proto()) {
       if (table.resume_bytes) continue;
       // #10016 test_x8_local_result_binding. With a 1536-byte local
       // frame Clang's zero-init memset overwrites X1/X2 before BL. Keep
@@ -9031,7 +9054,7 @@ uint32_t build_type_call_site_meta(const SsaCallAbiTable& table, const char* con
     m.inst_id = s.call_inst_id;
     m.callee_name = callee_names ? callee_names[i] : nullptr;
     m.callee_name_len = m.callee_name && callee_name_lens && i < callee_name_lens_count ? callee_name_lens[i] : 0u;
-    const uint32_t cnt = s.has_proto ? (s.arg_count < HEX_TIL1_MAX_ARITY ? s.arg_count : HEX_TIL1_MAX_ARITY) : 0u;
+    const uint32_t cnt = s.has_arg_proto() ? (s.arg_count < HEX_TIL1_MAX_ARITY ? s.arg_count : HEX_TIL1_MAX_ARITY) : 0u;
     m.arg_count = cnt;
     for (uint32_t a = 0u; a < HEX_TIL1_MAX_ARITY; ++a) {
       m.arg_ssa_ids[a] = (a < cnt) ? s.arg_value_ids[a] : kNoVal;

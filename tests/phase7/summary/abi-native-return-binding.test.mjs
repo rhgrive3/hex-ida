@@ -124,7 +124,10 @@ test('missing, foreign and forged older SSA definitions cannot authorize native 
   const older = stale.definitions.find(def => def.kind === 'definition'
     && def.variableKey === current.variableKey && def.valueId !== current.valueId);
   assert.ok(older); use.valueId = older.valueId;
-  assert.doesNotThrow(() => validateSemanticSsa(stale, p.semanticIr, p.cfg), 'dominance alone permits an obsolete dominating write');
+  // #9993 [437,438]: an overwritten write may dominate this use but cannot
+  // reach it. The summary must still degrade safely on this invalid SSA.
+  assert.throws(() => validateSemanticSsa(stale, p.semanticIr, p.cfg),
+    { name: 'TypeError', message: 'semantic-ssa-stale-reaching-definition' });
   for (const ssa of [null, { ...p.ssa, functionId:'foreign' }, { ...p.ssa, uses:[] }, stale]) {
     const result = buildLocalFunctionSummary(p.semanticIr, p.cfg, ssa, p.memorySsa, { snapshotId });
     assert.ok(result.summary.returnProvenance.some(fact => fact.kind === 'unknown'));

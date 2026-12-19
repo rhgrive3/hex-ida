@@ -1,4 +1,5 @@
 import { AnalysisQueryAPI } from './query/api.js';
+import { waitForAppDependency } from './producer-wait.js';
 import { createAppAnalysisQueryAdapter as createBaseQueryAdapter } from './query/app-adapter.js';
 import { createBinaryIdFromDigest } from '../core/identity/index.js';
 import { canonicalContentDigest, canonicalSha256DigestOrNull } from './binary-identity-digest.js';
@@ -517,12 +518,25 @@ function installCancellableFunctionDiscovery(app) {
     const options = typeof rawOptions === 'function' ? { onProgress:rawOptions, signal:null } : (rawOptions || {});
     if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
     const run = async () => {
-      if (app.symbolsReady) {
-        try { await app.symbolsReady; } catch { recordFallback('demand-driven-runtime:catch_L517'); /* symbol seeds are optional */ }
+      // #9993: ux.js installs this route over App.ensureFunctions. A panel can
+      // leave a shared restore, and a previous file's request must not follow a
+      // switch into the new file (tests/audit-9993-app-state.test.mjs).
+      const epoch = demandAnalysisEpoch(app);
+      let artifact = demandArtifactIdentity(app);
+      const ready = app.symbolsReady;
+      if (ready) {
+        const seeds = Promise.resolve(ready).catch(() => {
+          recordFallback('demand-driven-runtime:catch_L517'); // optional symbol seeds
+        });
+        await waitForAppDependency(seeds, options.signal);
+        abortIfNeeded(options.signal);
+        const current = demandArtifactIdentity(app);
+        if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, current)) {
+          throw Object.assign(new Error('stale function discovery'), { stale:true });
+        }
+        artifact = current;
       }
       abortIfNeeded(options.signal);
-      const epoch = demandAnalysisEpoch(app);
-      const artifact = demandArtifactIdentity(app);
       const symbols = app.symbols;
       if (!symbols) return symbols;
       const targets = executableRegions(app);
@@ -563,10 +577,10 @@ function installCancellableFunctionDiscovery(app) {
           let remaining = Math.max(0, 400_000 - Math.min(400_000, symbols.functionCount || 0));
           let remainingBytes = unique.reduce((sum, item) => sum + BigInt(item.size), 0n);
           const results = [], reasons = [];
-          const emitProgress = (index, item, progress) => {
+          const emitProgress = (index, item, fraction) => {
             const payload = {
               phase:'functions', region:item.id,
-              done:index + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:unique.length,
+              done:index + fraction, all:unique.length,
             };
             for (const observer of entry.observers) {
               try { observer.callback(payload); } catch { recordFallback('demand-driven-runtime:catch_L568'); /* a broken observer never breaks discovery */ }
@@ -585,11 +599,20 @@ function installCancellableFunctionDiscovery(app) {
               remainingBytes -= size;
               continue;
             }
-            const request = app.backend.guessFunctions(item.id, share, (progress) => emitProgress(index, item, progress));
+            let progressOpen = true, fraction = 0;
+            const request = app.backend.guessFunctions(item.id, share, (progress) => {
+              if (!progressOpen || producerController.signal.aborted) return;
+              const { done, all } = progress ?? {};
+              if (Number.isFinite(done) && Number.isFinite(all) && all > 0) fraction = Math.max(fraction, Math.min(1, done / all));
+              emitProgress(index, item, fraction);
+            });
             const onAbort = () => request.cancel?.();
             producerController.signal.addEventListener('abort', onAbort, { once:true });
             try {
               const result = await request;
+              // A cancelled worker can still finish before its cancel message
+              // arrives. Never publish that result to the live SymbolIndex.
+              abortIfNeeded(producerController.signal);
               if (epoch !== demandAnalysisEpoch(app) || !sameDemandArtifactOrSettled(artifact, demandArtifactIdentity(app))) throw Object.assign(new Error('stale function discovery'), { stale:true });
               if (result?.starts?.length) {
                 symbols.addFunctions(result.starts, { source:'heuristic', confidence:0.55, confirmed:false });
@@ -600,6 +623,7 @@ function installCancellableFunctionDiscovery(app) {
               results.push({ regionId:item.id, complete, capped:!!result?.capped, discovered:result?.starts?.length || 0 });
               if (!complete) reasons.push(`${item.id}:${result?.completeness?.reason || result?.truncationReason || 'function-discovery-incomplete'}`);
             } finally {
+              progressOpen = false;
               producerController.signal.removeEventListener('abort', onAbort);
             }
             remainingBytes -= size;

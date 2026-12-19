@@ -145,6 +145,7 @@ struct SsaBuildOptions {
   void* read_mem_user = nullptr;
   // W3a/E13: which pre-call registers are real call arguments and must stay live through DCE.
   // Bits 0..30 = x0..x30 (x0..x8 + Swift x20..x22), bits 32..39 = v0..v7.
+  // Swift roles: x20 = swift_self, x21 = swift_error, x22 = swift_async.
   // Called once per OP_CALL / OP_ICALL with a snapshot; target = 0 for OP_ICALL.
   // null (default) = old behavior (snapshots are not roots).
   static constexpr uint32_t kCallArgRootVecShift = 32u;
@@ -187,6 +188,8 @@ struct SsaBuildOptions {
   // Missing names and dynamic dispatch entries do not establish identity.
   bool (*can_share_direct_return_bank)(void* user, uint64_t target) = nullptr;
   void* direct_return_bank_user = nullptr;
+  // C lowering cannot yet emit copies on the virtual caller edge of block 0.
+  bool require_lowerable_entry = false;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL

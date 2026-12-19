@@ -3294,6 +3294,122 @@ static void test_deep_diamond_cexpr_dag_no_hang() {
   CHECK(pr.text_len > 0u);
 }
 
+static void test_reused_dead_slot_clears_stale_type_map(bool compact) {
+  MiniIrBuilder b;
+  b.cur_block = 0u;
+  const uint64_t addr = 0x20000ULL;
+  const uint32_t p0 = b.param(reg_slot_gp(0u), 32u, addr);
+  const uint32_t dead_slot = b.add(OP_NOP, 64u, kNoVal, kNoVal, kNoVal, 0ULL, addr + 4u);
+  b.insts[dead_slot].dead = 1u;
+  const uint32_t zx = b.add(OP_ZEXT, 64u, p0, kNoVal, kNoVal, 32ULL, addr + 8u);
+  const uint32_t km = b.konst(0xCCCCCCCDULL, 64u, addr + 12u);
+  const uint32_t ml = b.add(OP_MUL, 64u, zx, km, kNoVal, 0ULL, addr + 16u);
+  const uint32_t ks = b.konst(35ULL, 64u, addr + 20u);
+  const uint32_t q = b.add(OP_LSR, 64u, ml, ks, kNoVal, 0ULL, addr + 24u);
+
+  BlockTerm term{};
+  term.op = TERM_RET;
+  term.val = q;
+  term.pc = addr + 28u;
+  term.succ_true = term.succ_false = -1;
+
+  IrType type_arr[16];
+  TypeSource src_arr[16];
+  for (uint32_t i = 0u; i < 16u; ++i) {
+    type_arr[i] = IrType::unknown();
+    src_arr[i] = TypeSource::NONE;
+  }
+  type_arr[p0] = IrType::uint_n(32u);
+  src_arr[p0] = TypeSource::ABI;
+  // Stale unrelated type on the dead slot that magic-div will overwrite with OP_CONST(10).
+  type_arr[dead_slot] = IrType::vec(64u);
+  src_arr[dead_slot] = TypeSource::INFERRED;
+
+  IrTypeMap tmap{};
+  tmap.reset();
+  tmap.value_count = b.count;
+  tmap.types = type_arr;
+  tmap.sources = src_arr;
+  IrType chunks[IrTypeMap::kChunkSize]{};
+  IrType* chunk_ptrs[] = {chunks};
+  uint32_t compact_ids[16]{};
+  if (compact) {
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      chunks[i] = type_arr[i];
+      compact_ids[i] = i;
+    }
+    tmap.types = nullptr;
+    tmap.compact_ids = compact_ids;
+    tmap.type_chunks = chunk_ptrs;
+    tmap.unique_count = 16u;
+    tmap.chunk_cap = 1u;
+  }
+
+  uint32_t count = b.count;
+  static uint8_t buf[512 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  IrCBackendInput in{};
+  in.insts = b.insts;
+  in.io_inst_count = &count;
+  in.inst_cap = 128u;
+  in.block_terms = &term;
+  in.block_count = 1u;
+  in.block_addrs = &addr;
+  in.types = &tmap;
+  IrCBackendConfig cfg{};
+  cfg.ret_type = CType::u(32u);
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.ok);
+  CHECK(res.simplify_stats.magic_div_recoveries == 1u);
+  CHECK(b.insts[dead_slot].dead == 0u);
+  CHECK(b.insts[dead_slot].op == OP_CONST);
+  CHECK(b.insts[dead_slot].imm == 10ULL);
+  CHECK(res.typed_value_count == 1u);
+  CHECK(!res.func_ast.arm64_vec64_typedef);
+  CHECK(res.printed.text != nullptr);
+  CHECK(std::strstr(res.printed.text, "/ 10") != nullptr);
+  CHECK(std::strstr(res.printed.text, "hex_vec64_t") == nullptr);
+}
+
+// The matcher uses historical OP_MUL tags; current SSA emits OP_MULH.
+// Unmatched high products must not silently turn into low products.
+static void test_tagged_mulh_fallback() {
+  auto emit = [](IrOp op, uint8_t tag) {
+    MiniIrBuilder b;
+    auto x = b.param(reg_slot_gp(0u), 64u, 0x1000ULL);
+    auto y = b.param(reg_slot_gp(1u), 64u, 0x1004ULL);
+    auto product = b.add(op, 64u, x, y, kNoVal, 0ULL, 0x1008ULL);
+    b.insts[product].subop = tag;
+    BlockTerm term{};
+    term.op = TERM_RET;
+    term.val = product;
+    term.succ_true = term.succ_false = -1;
+    term.pc = 0x100CULL;
+    IrCBackendInput in{};
+    in.insts = b.insts;
+    in.io_inst_count = &b.count;
+    in.inst_cap = 128u;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    IrCBackendConfig cfg{};
+    cfg.ret_type = CType::u(64u);
+    static uint8_t mem[512u * 1024u];
+    hex::Arena arena;
+    arena.init_fixed(mem, sizeof(mem));
+    const auto r = run_ir_c_backend(arena, in, cfg);
+    CHECK(r.ok && !r.validate_failed() && r.printed.text);
+    return std::string(r.printed.text);
+  };
+  for (uint8_t tag : {kMulSubopUmulh, kMulSubopSmulh}) {
+    const auto legacy = emit(OP_MUL, tag);
+    CHECK(legacy == emit(OP_MULH, tag));
+    CHECK(legacy.find(">> 64") != std::string::npos);
+    CHECK((legacy.find("(__int128)(int64_t)") != std::string::npos) == (tag == kMulSubopSmulh));
+  }
+  CHECK(emit(OP_MUL, kMulSubopNormal).find("return a1 * a2;") != std::string::npos);
+}
 
 static void test_callee_saved_in_x_decl_type_and_typed_icall_coercion() {
   // #10016 + #10061: the AST reference, parameter and indirect-call
@@ -6228,6 +6344,7 @@ static void test_r15_role_s_frame_epilogue_stack_copy_gp2_ret() {
 
 int main() {
   test_user_named_base_w_index_zero_extends();
+  test_tagged_mulh_fallback();
   test_magic_division_provenance();
   test_keep_lo64_full_width_return_rejected();
   test_narrow_vec_phi_carrier_covers_lane_reads();
@@ -6283,6 +6400,8 @@ int main() {
   test_vec128_wide_consumers_positive_and_fail_closed();
   test_call_ret_vec128_and_hva_positive_and_fail_closed();
   test_deep_diamond_cexpr_dag_no_hang();
+  test_reused_dead_slot_clears_stale_type_map(false);
+  test_reused_dead_slot_clears_stale_type_map(true);
   test_negative_const_add_sub_and_shift_sext_readability();
   test_callee_saved_in_x_decl_type_and_typed_icall_coercion();
   test_dynamic_sp_pointer_assignment();

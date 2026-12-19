@@ -108,7 +108,7 @@ export function createAnalysisState(initial = {}, initialVersions = null) {
     },
     /** Present analyses, for a consumer deciding what it may rely on. */
     available() {
-      return Object.freeze(ANALYSIS_KEYS.filter((key) => versions.get(key) > 0));
+      return Object.freeze(ANALYSIS_KEYS.filter((key) => versions.get(key) > 0 && values.get(key) != null));
     },
   };
   Object.freeze(api);
@@ -118,7 +118,7 @@ export function createAnalysisState(initial = {}, initialVersions = null) {
       versions.set(key, versions.get(key) + 1);
     },
     drop(key) {
-      if (versions.get(key) === 0) return false;
+      if (versions.get(key) === 0 || values.get(key) == null) return false;
       values.set(key, null);
       versions.set(key, versions.get(key) + 1);
       return true;
@@ -140,7 +140,7 @@ export function forkAnalysisState(source) {
   }
   const versions = source.snapshot();
   const initial = {};
-  for (const key of ANALYSIS_KEYS) if (versions[key] > 0) initial[key] = source.get(key);
+  for (const key of ANALYSIS_KEYS) if (versions[key] > 0 && source.get(key) != null) initial[key] = source.get(key);
   const working = createAnalysisState(initial, versions);
   if (COMMITTED_PROOF_OVERLAYS.has(source)) {
     COMMITTED_PROOF_OVERLAYS.set(working, COMMITTED_PROOF_OVERLAYS.get(source));
@@ -177,7 +177,7 @@ export function commitAnalysisState(target, working, before) {
     const finalValue = working.get(key);
     for (let step = 0; step < delta; step += 1) {
       const last = step === delta - 1;
-      if (last && finalValue == null && target.version(key) > 0) targetMutators.drop(key);
+      if (last && finalValue == null && target.get(key) != null) targetMutators.drop(key);
       else targetMutators.write(key, last ? finalValue : null);
     }
   }
@@ -276,7 +276,7 @@ function runPassTransactionCore(state, pass, context = {}, budget = {}) {
   // A pass may not run at all if a fact it consumes is absent. Running it anyway
   // and letting it improvise is how a decompiler grows a private heuristic in
   // place of a missing upstream fact.
-  const missing = descriptor.consumes.filter((key) => state.version(key) === 0);
+  const missing = descriptor.consumes.filter((key) => state.version(key) === 0 || state.get(key) == null);
   if (missing.length) {
     return Object.freeze({
       committed: false, result: null, invalidated: Object.freeze([]), staged: Object.freeze([]),

@@ -2,6 +2,29 @@ import { V1_OP as OP } from './semantic-ir-v2-to-v1-core.js';
 import { mergeRangeDomain, normalizeIntegerValue, normalizeRangeDomain, rangeWithDomain } from '../../range-domain.js';
 import { captureProjectionIrData, PROJECTION_LIMITS } from '../../core/identity/live-data.js';
 
+// #9993 B277, tests/deep-audit-track-05.test.mjs and tests/semantic-core.mjs:
+// CMP W8,#100; B.HI constrains W8 on fallthrough even when X8=0x100000001.
+// The legacy lifter points the operand at X8. Give the explicit W read its
+// own identity, without inheriting X8's SSA id, range, or pointer facts.
+const lowWordViews = new WeakMap();
+
+export function comparedRegisterView(cmp, bits) {
+  const arg = cmp.args[0];
+  const value = arg.value;
+  const src = cmp.extra?.srcs?.[0];
+  if (bits !== 32 || value.bits !== 64 || arg.bits !== 32 || cmp.extra?.bits !== 32 ||
+      src?.t !== 'reg' || src.bits !== 32 || src.reg !== value.reg ||
+      !/^x(?:[0-9]|[12][0-9]|30)$/.test(src.reg) || src.shift != null || src.extend != null) {
+    return value;
+  }
+  let view = lowWordViews.get(value);
+  if (!view) {
+    view = Object.freeze({ kind: 'register-view', bits: 32, source: value });
+    lowWordViews.set(value, view);
+  }
+  return view;
+}
+
 const rangeAnnotations = new WeakMap();
 
 // Only the actual range annotator below publishes this history. There is no
@@ -34,11 +57,38 @@ function sealRangeAnnotations(ir, writes, overflow) {
   } catch { /* Annotation output remains unchanged; observation is unavailable. */ }
 }
 
+const EXTEND_WIDTHS = Object.freeze({
+  uxtb: { width: 8, signed: false },
+  uxth: { width: 16, signed: false },
+  uxtw: { width: 32, signed: false },
+  uxtx: { width: 64, signed: false },
+  sxtb: { width: 8, signed: true },
+  sxth: { width: 16, signed: true },
+  sxtw: { width: 32, signed: true },
+  sxtx: { width: 64, signed: true },
+});
+
 export function shiftedConst(arg, fallbackBits = null) {
   if (!arg || !arg.value || arg.value.const == null) return null;
   const bits = Math.max(1, Math.min(64, Number(fallbackBits || arg.value.bits || 64)));
   const width = BigInt(bits);
   let v = BigInt.asUintN(bits, BigInt(arg.value.const));
+  if (arg.extend != null) {
+    const extOp = typeof arg.extend === 'string'
+      ? arg.extend.toLowerCase()
+      : (typeof arg.extend === 'object' && typeof arg.extend.op === 'string' ? arg.extend.op.toLowerCase() : null);
+    const spec = extOp != null && Object.hasOwn(EXTEND_WIDTHS, extOp) ? EXTEND_WIDTHS[extOp] : null;
+    if (!spec) return null;
+    const extWidth = Math.min(spec.width, bits);
+    v = spec.signed
+      ? BigInt.asUintN(bits, BigInt.asIntN(extWidth, v))
+      : BigInt.asUintN(bits, BigInt.asUintN(extWidth, v));
+    if (typeof arg.extend === 'object' && arg.extend.amount != null) {
+      const extShift = BigInt(arg.extend.amount);
+      if (extShift < 0n || extShift >= width) return null;
+      v = BigInt.asUintN(bits, v << extShift);
+    }
+  }
   const s = arg.shift;
   if (!s) return v;
   const n = BigInt(s.amount || 0);
@@ -71,13 +121,6 @@ function rangeEq(a, b) {
   ));
 }
 
-function argumentRange(arg, bits = null, signed = undefined) {
-  if (arg?.shift != null || arg?.extend != null) return null;
-  const range = arg && arg.value ? arg.value.range : null;
-  if (!range || bits == null) return range;
-  return normalizeRangeDomain(range, bits, signed);
-}
-
 export function annotateValueRanges(ir) {
   if (!ir || !ir.values) return ir;
   const previous = rangeAnnotations.get(ir);
@@ -102,6 +145,29 @@ export function annotateValueRanges(ir) {
     }
   }
 
+  // A zero extension supplies stronger bit-pattern evidence than an
+  // arbitrary interval with unknown signedness. Keep this proof local to
+  // this run and to the exact destination/range the extension publishes.
+  const zeroExtended = new WeakMap();
+  function argumentRange(arg, bits, signed) {
+    if (arg?.shift != null || arg?.extend != null) return null;
+    const value = arg?.value;
+    const range = value?.range;
+    if (!range) return null;
+    const normalized = normalizeRangeDomain(range, bits, signed);
+    if (normalized || typeof signed !== 'boolean' ||
+        (arg.bits != null && arg.bits !== bits) || range.bits !== bits ||
+        range.signed !== null || range.min !== 0n || range.max > typeBounds(bits, signed).max) {
+      return normalized;
+    }
+    const known = zeroExtended.get(value);
+    if (known === range) return rangeWithDomain(range.min, range.max, bits, signed);
+    if (known === undefined) {
+      // The producer can occur later in the traversal.
+      zeroExtended.set(value, null);
+    }
+    return null;
+  }
   const maxRounds = 6;
   for (let round = 0; round < maxRounds; round++) {
     let changed = false;
@@ -110,10 +176,21 @@ export function annotateValueRanges(ir) {
       const bits = inst.dst.bits ?? 64;
       if (!Number.isSafeInteger(bits) || bits < 1 || bits > 64) continue;
       let next = null;
+      let unknownZeroExtension = false;
       if (inst.op === OP.MOV && inst.args[0]) next = argumentRange(inst.args[0], bits, inst.dst.signed);
       else if (inst.op === OP.UN && inst.args[0] && /^(uxt8|uxt16|uxt32)$/.test(inst.sub || '')) {
         const b = Math.min(bits, Number((inst.sub.match(/\d+/) || ['64'])[0]));
-        next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, false);
+        if (inst.dst.signed === true) {
+          if (b >= bits) {
+            const bounds = typeBounds(bits, true);
+            next = rangeWithDomain(bounds.min, bounds.max, bits, true);
+          } else {
+            next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, true);
+          }
+        } else {
+          next = rangeWithDomain(0n, (1n << BigInt(b)) - 1n, bits, inst.dst.signed);
+          unknownZeroExtension = next.signed === null;
+        }
       } else if (inst.op === OP.BIN && inst.args.length >= 2) {
         const a = argumentRange(inst.args[0], bits, inst.dst.signed);
         const b = argumentRange(inst.args[1], bits, inst.dst.signed);
@@ -168,6 +245,12 @@ export function annotateValueRanges(ir) {
       }
       if (next && next.bits == null) next = rangeWithDomain(next.min, next.max, bits, inst.dst.signed);
       if (next && !rangeEq(inst.dst.range, next)) { writeRange(inst.dst, { ...next }); changed = true; }
+      if (unknownZeroExtension) {
+        if (zeroExtended.get(inst.dst) === null) changed = true;
+        zeroExtended.set(inst.dst, inst.dst.range);
+      } else {
+        zeroExtended.delete(inst.dst);
+      }
     }
     if (!changed) break;
   }

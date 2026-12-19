@@ -94,6 +94,16 @@ function decoderRegisterSets(instruction) {
   // Older structured-v2 rows do not yet carry cs_regs_access output. Operand
   // access remains authoritative when present and fills the explicit surface.
   for (const operand of detail.operands || []) {
+    // Memory operands consume their address registers even for a store.
+    // Capstone's implicit register list is not sufficient evidence of those
+    // dependencies. NOP's syntactic memory operand is not evaluated.
+    if (operand?.type === 'memory' && instruction.instructionFamily !== 'nop') {
+      for (const component of [operand.memory?.base, operand.memory?.index]) {
+        const name = registerName(component);
+        if (name) reads.add(name);
+      }
+      continue;
+    }
     if (operand?.type !== 'register') continue;
     const name = registerName(operand.register);
     if (!name) continue;
@@ -331,7 +341,10 @@ function possibleFaults(partial, memory, ownerId, family) {
  * as ordinary operands.
  */
 export function closeTrustedX86Partial(instruction, ownerId, partial, context = {}, provenanceSource = null) {
-  if (!partial || partial.completeness !== 'partial' || !trusted(instruction)) return partial;
+  // Decoder acceptance cannot override an architectural encoding rejection.
+  // Keep this invariant here as well as in the dispatcher: callers can use
+  // the summary projection directly, and no such caller may erase it.
+  if (!partial || partial.completeness !== 'partial' || partial.metadata?.encodingValidated === false || !trusted(instruction)) return partial;
   const receiverAuthorized = hasReceiverRevalidatedX86Row(provenanceSource);
 
   const family = String(instruction.instructionFamily || '').toLowerCase();

@@ -72,3 +72,40 @@ test('loop region projection avoids full residual/constraint edge filters', () =
   assert.equal(loopEdgeFilters, 0,
     `loop region projection performed ${loopEdgeFilters} full edge filters`);
 });
+
+test('#9993 B8 shared post-dominators consume each array once per pass and keep arm joins', async () => {
+  const { runStructuringPass } = await import('../../js/decompiler/phase8/structuring.js');
+  const blocks = [
+    {index:0, succ:[1,2]}, {index:1, succ:[]}, {index:2, succ:[]}, {index:3, succ:[1,2]},
+  ];
+  const run = (postDominators, ipdom) => {
+    let facts;
+    const analysis = new Map([['cfg', {blocks}], ['dominators', {postDominators,ipdom}]]);
+    runStructuringPass({analysis}, {}, {stage:(_, value)=>{ facts=value; }});
+    // Check both arms of each conditional, not unrelated accounting edges.
+    return [[0,1], [0,2], [3,1], [3,2]].map(([from, to]) => {
+      const edge = facts.edges.find(e => e.from === from && e.to === to);
+      assert.ok(edge, `missing conditional edge ${from}->${to}`);
+      return edge;
+    });
+  };
+  const visits = [0,0];
+  const observed = (values, i) => {
+    Object.defineProperty(values,Symbol.iterator,{value:function* () {
+      visits[i]++;
+      yield* Array.prototype.values.call(this);
+    }});
+    return values;
+  };
+  const left = observed([1,900,701,37,29],0), right = observed([2,701,900,29,37],1);
+  assert.ok(run([null,left,right]).every(e=>e.reason.endsWith('block 29')));
+  assert.deepEqual(visits, [1,1], 'no repeated materialization or per-candidate RHS walk');
+  // The same objects may represent different upstream facts on another pass.
+  left.push(2);
+  assert.ok(run([null,left,right]).every(e=>e.reason.endsWith('block 2')));
+  assert.deepEqual(visits, [2,2], 'no stale global cache');
+  assert.ok(run([null,new Set([1,2]),new Set([2])]).every(e=>e.reason.endsWith('block 2')));
+  assert.ok(run([null,[1],[2]]).every(e=>e.construct==='if-branch'));
+  assert.ok(run(null, new Map([[1,2],[2,null]])).every(e=>e.reason.endsWith('block 2')));
+  assert.ok(run(null,null).every(e=>e.reason.endsWith('unavailable')));
+});

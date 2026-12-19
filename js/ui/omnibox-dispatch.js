@@ -9,6 +9,7 @@ import {
   scoreSearchMatch,
 } from '../ai/interaction/omnibox.js';
 import { compileGoal } from '../goalc.js';
+import { addrHex } from '../format.js';
 
 export /** @param {any} compiled */
 function isGoalCompilationUseful(compiled) {
@@ -30,12 +31,14 @@ function clipNote(val) {
 }
 
 function safeBigInt(val) {
-  if (typeof val === 'bigint') return val;
-  if (typeof val === 'number') return Number.isSafeInteger(val) ? BigInt(val) : null;
+  // #9993: stale history entries such as -1 or non-address radix strings
+  // must not become navigable addresses (ux-omnibox-offset-and-selection).
+  if (typeof val === 'bigint') return val >= 0n ? val : null;
+  if (typeof val === 'number') return Number.isSafeInteger(val) && val >= 0 ? BigInt(val) : null;
   if (typeof val === 'string') {
     const trimmed = val.trim();
-    if (!trimmed) return null;
-    try { return BigInt(trimmed); } catch { return null; }
+    if (!/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(trimmed)) return null;
+    return BigInt(trimmed);
   }
   return null;
 }
@@ -63,13 +66,15 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
     };
     const saved = deps.bookmarkListOf ? deps.bookmarkListOf(app) : [];
     for (const bm of saved.slice(0, 6)) {
-      if (bm?.addr == null) continue;
+      // #9993: format only valid keys and pass the same bigint we dispatch.
+      const bmBig = safeBigInt(bm?.addr);
+      if (bmBig == null) continue;
       pushUnique({
         kind: 'saved',
         badge: '★',
-        title: bm.name || deps.bookmarkLabel?.(app, bm.addr) || String(bm.addr),
+        title: bm.name || deps.bookmarkLabel?.(app, bmBig) || String(bm.addr),
         note: clipNote(bm.note),
-        addr: bm.addr,
+        addr: bmBig,
       });
     }
     const recents = deps.recentNavEntries ? deps.recentNavEntries() : [];
@@ -302,10 +307,10 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   // 1. Address
   const parsed = deps.parseAddressInput
-    ? deps.parseAddressInput(app, raw, { allowBareSymbol: false })
+    ? safeBigInt(deps.parseAddressInput(app, raw, { allowBareSymbol: false }))
     : null;
   if (parsed != null) {
-    const label = deps.bookmarkLabel ? deps.bookmarkLabel(app, parsed) : `0x${BigInt(parsed).toString(16)}`;
+    const label = deps.bookmarkLabel ? deps.bookmarkLabel(app, parsed) : `0x${parsed.toString(16)}`;
     if (pushAddrItem({ kind: 'address', badge: '→', title: label, addr: parsed })) {
       hasPrimaryAction = true;
     }
@@ -388,20 +393,26 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   // 5. Global search across bookmarks, functions, external symbols, and strings
   const bookmarkHits = [];
+  const paddedBookmarkHits = [];
   const ql = raw.toLowerCase();
+  // The dropdown displays a zero-padded ID. Keep compact matches as well.
+  const paddedQuery = /^(?:0?x)?0[0-9a-f]*$/.test(ql);
   const bookmarks = deps.bookmarkListOf ? deps.bookmarkListOf(app) : [];
   for (const bm of bookmarks) {
-    if (bm?.addr == null) continue;
+    const bmBig = safeBigInt(bm?.addr);
+    if (bmBig == null) continue;
     const tags = Array.isArray(bm?.tags) ? bm.tags.join(' ') : String(bm?.tag || '');
-    const addrStr = '0x' + safeBigInt(bm.addr)?.toString(16);
+    const addrStr = '0x' + bmBig.toString(16);
     const hay = [bm?.name, bm?.note, tags, addrStr].filter(Boolean).join(' ').toLowerCase();
-    if (hay.includes(ql)) {
-      bookmarkHits.push({
+    const direct = hay.includes(ql);
+    if (direct || (paddedQuery && addrHex(bmBig).toLowerCase().includes(ql))) {
+      const hits = direct ? bookmarkHits : paddedBookmarkHits;
+      hits.push({
         kind: 'saved',
         badge: '★',
-        title: bm.name || deps.bookmarkLabel?.(app, bm.addr) || addrStr,
+        title: bm.name || deps.bookmarkLabel?.(app, bmBig) || addrStr,
         note: clipNote(bm.note),
-        addr: bm.addr,
+        addr: bmBig,
       });
     }
   }
@@ -564,6 +575,12 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     }
   }
 
+  // Display-only matches must not displace existing results or win duplicate IDs.
+  for (const bm of paddedBookmarkHits) {
+    if (out.length >= 10) break;
+    pushAddrItem(bm);
+  }
+
   return { items: out.slice(0, 10), autoSelectFirst: true, intent, syncHandled: false };
 }
 
@@ -627,8 +644,8 @@ export function dispatchOmniboxItem(item, ctx) {
         ctx?.toast?.(ja ? '不正なアドレスです。' : 'Invalid address.');
         return false;
       }
-      if (app?.goToAddress?.(addr, { announce: true })) {
-        router?.navigate?.('/code/' + addr.toString());
+      if (typeof app?.goToAddress === 'function' && app.goToAddress(addr, { announce: true })) {
+        if (typeof router?.navigate === 'function') router.navigate('/code/' + addr.toString());
         return true;
       }
       ctx.toast?.(ja ? `範囲外のアドレスです: 0x${addr.toString(16).toUpperCase()}` : `Address out of range: 0x${addr.toString(16).toUpperCase()}`);
@@ -665,8 +682,8 @@ export function dispatchOmniboxItem(item, ctx) {
         return true;
       }
       if (ctx.toCode) {
-        if (app?.goToAddress?.(addr, { announce: true })) {
-          router?.navigate?.('/code/' + addr.toString());
+        if (typeof app?.goToAddress === 'function' && app.goToAddress(addr, { announce: true })) {
+          if (typeof router?.navigate === 'function') router.navigate('/code/' + addr.toString());
           return true;
         }
         return false;

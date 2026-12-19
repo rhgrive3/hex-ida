@@ -120,6 +120,7 @@ function buildChains(ir, maxInstructions) {
   const constants = new Map();
   const vectorTargets = new Set();
   const conditionValues = new Set();
+  const nonBoolConditionValues = new Set();
   const addressUsed = new Set();
   const returnInputs = new Set(), comparisonInputs = new Set(), arithmeticInputs = new Set();
   const definitions = new Map(), duplicateDefinitions = new Set();
@@ -198,7 +199,10 @@ function buildChains(ir, maxInstructions) {
         // other operand is the literal 0 or 1. A byte member compared with 42
         // is not bool-like, so the compared value is recorded only then.
         const literal = ids.filter((id) => { const value = constants.get(id); return value === 0n || value === 1n; });
-        if (literal.length) {
+        const nonBoolLiteral = ids.filter((id) => { const value = constants.get(id); return value != null && value !== 0n && value !== 1n; });
+        if (nonBoolLiteral.length) {
+          for (const id of ids) if (!nonBoolLiteral.includes(id)) nonBoolConditionValues.add(id);
+        } else if (literal.length) {
           for (const id of ids) if (!literal.includes(id)) conditionValues.add(id);
         }
       }
@@ -210,7 +214,7 @@ function buildChains(ir, maxInstructions) {
     const baseId = valueId(inst.loc?.base ?? inst.addr?.base);
     if (baseId != null) addressUsed.add(baseId);
   }
-  return { sources, copies, copyWidths, copyConversions, masks, maskWidths, consumers, constants, vectorTargets, conditionValues, addressUsed, returnInputs, comparisonInputs, arithmeticInputs, definitions, duplicateDefinitions,
+  return { sources, copies, copyWidths, copyConversions, masks, maskWidths, consumers, constants, vectorTargets, conditionValues, nonBoolConditionValues, addressUsed, returnInputs, comparisonInputs, arithmeticInputs, definitions, duplicateDefinitions,
     returnFlowUnknown:instructions.some(inst=>inst.op==='unknown') };
 }
 
@@ -433,6 +437,7 @@ export function recoverMemberTypeEvidence({
 
     let fp = false;
     let boolLike = false;
+    let nonBool = false;
     let pointerUse = false,storedRole=null,argumentBit=null;
     if (inst.op === 'load') {
       fp = (typeof inst.dst?.reg === 'string' && FP_REGISTER.test(inst.dst.reg))
@@ -442,7 +447,10 @@ export function recoverMemberTypeEvidence({
         chains.addressUsed.has(loadValueId) || flowsInto(loadValueId, chains.addressUsed, chains.consumers)
       );
       if (size === 1 && !fp) {
-        boolLike = loadValueId != null && (
+        nonBool = loadValueId != null && (
+          chains.nonBoolConditionValues.has(loadValueId) || flowsInto(loadValueId, chains.nonBoolConditionValues, chains.consumers)
+        );
+        boolLike = !nonBool && loadValueId != null && (
           chains.conditionValues.has(loadValueId) || flowsInto(loadValueId, chains.conditionValues, chains.consumers)
         );
       }
@@ -454,8 +462,10 @@ export function recoverMemberTypeEvidence({
       const exactStoredConstant=storedBitConstant(storedId,chains);
       argumentBit=storedArgumentBit(storedId,argumentRegisters,chains,size);
       if(argumentBit)storedRole='argument-written';
-      if (size === 1 && (exactStoredConstant === 0n || exactStoredConstant === 1n)) boolLike = true;
-      if(size===1&&argumentBit?.endsWith(':0'))boolLike=true;
+      if (size === 1 && exactStoredConstant != null && exactStoredConstant !== 0n && exactStoredConstant !== 1n) nonBool = true;
+      else if (size === 1 && storedConstant != null && storedConstant !== 0n && storedConstant !== 1n) nonBool = true;
+      if (size === 1 && !nonBool && (exactStoredConstant === 0n || exactStoredConstant === 1n)) boolLike = true;
+      if(size===1&&!nonBool&&argumentBit?.endsWith(':0'))boolLike=true;
       const storedSource = storedId != null ? chains.sources.get(storedId) : null;
       if (size <= 8) {
         // A store of a value that came straight out of a vector register is
@@ -470,7 +480,7 @@ export function recoverMemberTypeEvidence({
       entry = { offset, accesses: [], readCount: 0, writeCount: 0, accessRoles:new Set(),writtenArgumentRegisters:new Set(),writtenArgumentBits:new Set() };
       byOffset.set(offset, entry);
     }
-    entry.accesses.push({ size, signed, fp, pointerUse, indexed, scale, boolLike });
+    entry.accesses.push({ size, signed, fp, pointerUse, indexed, scale, boolLike, nonBool });
     if(inst.op==='load'&&!indexed&&loadValueId!=null&&Number.isSafeInteger(size)&&size>0)
       memberLoads.set(loadValueId,entry);
     if(storedRole)entry.accessRoles.add(storedRole);
@@ -499,10 +509,20 @@ export function recoverMemberTypeEvidence({
   for (const entry of [...byOffset.values()].sort((a, b) => (a.offset < b.offset ? -1 : a.offset > b.offset ? 1 : 0))) {
     const widths = [...new Set(entry.accesses.map((access) => access.size).filter((size) => Number.isSafeInteger(size) && size > 0))];
     const mixedWidths = widths.length > 1;
+    const hasNonBool = entry.accesses.some((access) => access.nonBool);
+    const hasBoolLike = !hasNonBool && entry.accesses.some((access) => access.boolLike);
+    const hasSignedTrue = entry.accesses.some((access) => access.signed === true);
+    const hasSignedFalse = entry.accesses.some((access) => access.signed === false);
+    const resolvedSigned = hasSignedTrue && hasSignedFalse
+      ? null
+      : hasSignedTrue
+        ? true
+        : hasSignedFalse
+          ? false
+          : null;
     const representative = entry.accesses.find((access) => access.fp)
       || entry.accesses.find((access) => access.pointerUse)
-      || entry.accesses.find((access) => access.boolLike)
-      || entry.accesses.find((access) => access.signed !== null)
+      || (hasBoolLike ? entry.accesses.find((access) => access.boolLike) : null)
       || entry.accesses[0];
     // An offset is only array-like when *every* access there is indexed with a
     // scale that matches the element width it proves. Two ways this fails:
@@ -525,11 +545,11 @@ export function recoverMemberTypeEvidence({
           ? unclassified('indexed-access-scale-mismatch')
           : classifyMemberAccess({
             size: representative.size,
-            signed: representative.signed,
+            signed: resolvedSigned,
             fp: representative.fp,
             pointerUse: representative.pointerUse,
             indexed: representative.indexed,
-            boolLike: representative.boolLike,
+            boolLike: hasBoolLike,
           });
     const kind = classification.category;
     fields.push(Object.freeze({

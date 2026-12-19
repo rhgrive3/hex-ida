@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { BookmarkStore } from '../js/cache/delta-session.js';
+import { NoteStore } from '../js/names.js';
 import { collectReport, reportHtml, reportMarkdown } from '../js/ui/investigation-report.js';
+// Keep the two caption-formatting audit rows exercised by the registered suite.
+import '../docs/audit/repro-pr-9993-caption-format.mjs';
 
 function fakeApp() {
   const names = new Map([['4096', '<img src=x onerror=alert(1)>coin']]);
@@ -67,4 +71,44 @@ test('REG-UI-EMPTY-REPORT: an empty report explains what it records', () => {
 test('exportReportFromProduct guards against fileLoading', () => {
   const productBase = fs.readFileSync(new URL('../js/ui/product-base.js', import.meta.url), 'utf8');
   assert.match(productBase, /function exportReportFromProduct\(app,\s*format\)\s*\{\s*\n\s*if\s*\(guardFileLoading\(app\)\)\s*return;/);
+});
+
+test('#9993: user reports retain BookmarkStore labels and tags behind live names', () => {
+  const bookmarks = new BookmarkStore();
+  const notes = new NoteStore('fruit', [], { storage: null, enableSync: false });
+  bookmarks.toggle(64n, { name: 'green | apple & pear', note: 'in pantry', tag: '夏 | 秋' });
+  for (const addr of [48n, 32n, 16n]) bookmarks.setNote(addr, { name: 'old label', tag: 'fruit' });
+  notes.setName(16n, 'my pear', { save: false });
+  const app = {
+    notes, bookmarks,
+    symbols: { nameAt: addr => addr <= 32n ? 'current label' : null },
+    v6Workbench: { getSemanticName: addr => addr === 48n ? { labelJa: '青りんご' } : null },
+  };
+  const model = collectReport(app);
+  assert.deepEqual(model.functions.map(row => row.name),
+    ['my pear', 'current label', '青りんご', 'green | apple & pear']);
+  assert.deepEqual(model.functions[3].bookmark, { note: 'in pantry', tags: ['夏 | 秋'] });
+  const html = reportHtml(model);
+  const md = reportMarkdown(model);
+  assert.ok(html.includes('green | apple &amp; pear ★'));
+  assert.ok(html.includes('#夏 | 秋'));
+  assert.ok(md.includes('green \\| apple & pear ★'));
+  assert.ok(md.includes('in pantry / \\#夏 \\| 秋'));
+  assert.ok(!html.includes('old label') && !md.includes('old label'));
+});
+
+test('#9993: array and scalar bookmark tags keep their first occurrence and order', () => {
+  const tags = Object.freeze(['summer', 'fruit', 'summer', ' ', 'fresh']);
+  const model = collectReport({ bookmarks: { list: () => [
+    { addr: 16n, tags, tag: ' fruit ' },
+    { addr: 32n, tags, tag: 'market' },
+    { addr: 48n, tags: [], tag: 'winter' },
+    { addr: 64n, name: '  ', tag: ' ' },
+  ] } });
+  assert.deepEqual(model.functions.map(row => row.bookmark.tags), [
+    ['summer', 'fruit', 'fresh'], ['summer', 'fruit', 'fresh', 'market'], ['winter'], [],
+  ]);
+  assert.equal(model.functions[3].name, 'sub_40');
+  assert.ok(reportHtml(model).includes('#summer #fruit #fresh #market'));
+  assert.ok(reportMarkdown(model).includes('\\#summer \\#fruit \\#fresh \\#market'));
 });

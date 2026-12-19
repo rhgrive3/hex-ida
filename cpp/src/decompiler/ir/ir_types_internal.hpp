@@ -124,7 +124,8 @@ inline void record_env_conflict(
 }
 
 inline bool is_pointer_like(const IrType& t) {
-  return t.kind == TypeKind::PTR || t.kind == TypeKind::STRUCT_OFFSET;
+  return t.kind == TypeKind::PTR ||
+         (t.kind == TypeKind::STRUCT_OFFSET && t.ptr_depth > 0u);
 }
 
 inline bool is_float_like(const IrType& t) {

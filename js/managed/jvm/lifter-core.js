@@ -381,6 +381,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
     const opId = createVMOperationId(methodId, opOffset, opSeq);
 
     let mnemonic = 'unknown';
+    let wideOpcode;
     let completeness = 'exact';
     let locationReads = [];
     let locationWrites = [];
@@ -1020,6 +1021,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
             break;
           }
           const subOp = bytecode[pc++];
+          wideOpcode = subOp;
           const locIdx = view.getUint16(pc, false);
           pc += 2;
           if (subOp >= 0x15 && subOp <= 0x19) {
@@ -1113,6 +1115,7 @@ export function liftJvmMethod(methodIdx, jvmClass, options = {}) {
       bytecodeOffset: opOffset,
       opcode,
       mnemonic,
+      ...(wideOpcode != null ? { metadata: { wideOpcode } } : {}),
       consumedValues,
       producedValues,
       locationReads,

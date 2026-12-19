@@ -28,20 +28,43 @@ export function layoutNodes(nodes, edges, byId) {
   }
 
   const rank = new Map();
-  const queue = nodes.filter((n) => indeg.get(n.id) === 0).map((n) => n.id);
-  if (!queue.length && nodes.length) queue.push(nodes[0].id);
-  for (const id of queue) rank.set(id, 0);
-  let guard = 0;
-  const work = queue.slice();
+  const remIndeg = new Map(indeg);
+  const work = nodes.filter((n) => remIndeg.get(n.id) === 0).map((n) => n.id);
+  for (const id of work) rank.set(id, 0);
   let head = 0;
-  while (head < work.length && guard++ < 20000) {
+  while (head < work.length) {
     const id = work[head++];
+    const nextRank = (rank.get(id) || 0) + 1;
     for (const s of succ.get(id) || []) {
-      const r = (rank.get(id) || 0) + 1;
-      if (!rank.has(s) || rank.get(s) < r) {
-        if (r > nodes.length) continue;
-        rank.set(s, r);
-        work.push(s);
+      if (!rank.has(s) || rank.get(s) < nextRank) {
+        if (nextRank <= nodes.length) rank.set(s, nextRank);
+      }
+      const rem = (remIndeg.get(s) || 0) - 1;
+      remIndeg.set(s, rem);
+      if (rem === 0) work.push(s);
+    }
+  }
+  // Fallback for any nodes left in unmarked cycles (edges not tagged 'back').
+  if (work.length < nodes.length) {
+    const cyc = [];
+    for (const n of nodes) {
+      if (!rank.has(n.id)) {
+        rank.set(n.id, 0);
+        cyc.push(n.id);
+      }
+    }
+    let guard = 0;
+    let cHead = 0;
+    const maxGuard = Math.max(20000, nodes.length * 16);
+    while (cHead < cyc.length && guard++ < maxGuard) {
+      const id = cyc[cHead++];
+      const nextRank = (rank.get(id) || 0) + 1;
+      if (nextRank > nodes.length) continue;
+      for (const s of succ.get(id) || []) {
+        if ((rank.get(s) || 0) < nextRank) {
+          rank.set(s, nextRank);
+          cyc.push(s);
+        }
       }
     }
   }

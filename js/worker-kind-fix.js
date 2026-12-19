@@ -31,7 +31,9 @@ function __crossBinaryExactKind(w) {
 
 scanProgram = async function scanProgramWithCanonicalKinds(args) {
   const result = await __kindBaseScanProgram(args);
-  if (!result || result.cancelled || !result.kinds) return result;
+  // #9993 ratchet: the cancelled scanProgram variant has no `kinds`; the
+  // `in` check narrows to the success variant (absent kinds returned before).
+  if (!result || result.cancelled || !('kinds' in result) || !result.kinds) return result;
   if (typeof __inlineCanonicalKindsResults !== 'undefined' && __inlineCanonicalKindsResults.has(result)) {
     return result;
   }

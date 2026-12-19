@@ -29,6 +29,8 @@ import {
   hexsigExtractArm64StructFeaturesBatch,
   hexsigScoreStructBatch,
 } from '../js/core/hex-engine-bridge.js';
+import { normalizeArm64Prologue } from '../js/targets/architecture/arm64/hexsig-norm.js';
+import { buildHexSigMatchQuery } from '../js/analysis/signature/hexsig-auto-scanner.js';
 import { encodeHsig1Pack, decodeHsig1Pack } from '../js/analysis/signature/hex-sig-pack.js';
 import { HEXSIG_ARCH_ARM64, HEXSIG_ENTRY_FLAGS } from '../js/analysis/signature/hex-sig-extractor.js';
 import { gunzipWithLimit, gunzipBounded } from '../js/analysis/signature/hexsig-hub-loader.js';
@@ -38,6 +40,7 @@ import {
   loadLocalArm64Packs,
   loadGlibcStructDb,
   clearHexSigRunnerCache,
+  computeArm64TailCrc16,
   runLocalHexSigScan,
 } from '../js/analysis/signature/hexsig-wasm-runner.js';
 import { extractArm64CodeFeatures, classifyArm64Insn } from '../tools/hexsig/build-glibc-arm64-struct.mjs';
@@ -51,6 +54,48 @@ function wordsToBytes(words) {
   for (let i = 0; i < words.length; i++) dv.setUint32(i * 4, words[i] >>> 0, true);
   return out;
 }
+
+test('ARM64 address writeback and continuous HEX-SIG tail normalization agree across engines', async () => {
+  assert.equal(await ensureHexSigWasmReady(), true);
+  for (const [name, adrp, middle, first, second, same] of [
+    ["STR pre-index", 0x90000014, 0xf8008e93, 0xf9400681, 0xf9400a81, false],
+    ["STR post-index", 0x90000014, 0xf8008693, 0xf9400681, 0xf9400a81, false],
+    ["LDR pre-index", 0x90000014, 0xf8408e93, 0xf9400681, 0xf9400a81, false],
+    ["LDR post-index", 0x90000014, 0xf8408693, 0xf9400681, 0xf9400a81, false],
+    ["SIMD STR pre-index", 0x90000014, 0x3c810e93, 0xf9400681, 0xf9400a81, false],
+    ["SIMD LDR post-index", 0x90000014, 0x3cc10693, 0xf9400681, 0xf9400a81, false],
+    ["STUR without writeback", 0x90000014, 0xf8008293, 0xf9400681, 0xf9400a81, true],
+    ["STR register offset", 0x90000014, 0xf8226a93, 0xf9400681, 0xf9400a81, true],
+    ["STR writeback to unrelated base", 0x90000014, 0xf8008eb3, 0xf9400681, 0xf9400a81, true],
+    ["BL caller-saved", 0x90000000, 0x94000000, 0xf9400401, 0xf9400801, false],
+    ["BLR caller-saved", 0x90000000, 0xd63f0040, 0xf9400401, 0xf9400801, false],
+    ["LDP overwrites Rt2", 0x90000014, 0xa94053f3, 0xf9400681, 0xf9400a81, false],
+    ["STP preserves Rt2", 0x90000014, 0xa90053f3, 0xf9400681, 0xf9400a81, true],
+    ["SIMD STR preserves GPR", 0x90000014, 0x3d8007f4, 0xf9400681, 0xf9400a81, true],
+    ["SIMD LDR preserves GPR", 0x90000014, 0x3dc007f4, 0xf9400681, 0xf9400a81, true],
+    ["PRFM preserves GPR", 0x90000000, 0xf9800be0, 0xf9400401, 0xf9400801, true],
+  ]) {
+    const a = wordsToBytes([adrp, middle, first]);
+    const b = wordsToBytes([adrp, middle, second]);
+    const mask = same ? 0xffc003ff : 0xffffffff;
+    const legacy = normalizeArm64Prologue(a);
+    assert.equal(new DataView(legacy.mask.buffer, legacy.mask.byteOffset).getUint32(8, true), mask, name + ': JS mask');
+    const qa = buildHexSigMatchQuery(a, HEXSIG_ARCH_ARM64);
+    const qb = buildHexSigMatchQuery(b, HEXSIG_ARCH_ARM64);
+    assert.equal(qa.patternHash64 === qb.patternHash64, same, name + ': scanner hash');
+    assert.equal(qa.crc16 === qb.crc16, same, name + ': scanner CRC');
+    for (const flags of [0, HEX_SIG_FLAG_CROSS_TOOLCHAIN]) {
+      const na = hexsigNormalizeArm64Ex(a, flags);
+      const nb = hexsigNormalizeArm64Ex(b, flags);
+      assert.ok(na && nb, name);
+      assert.equal(new DataView(na.mask.buffer, na.mask.byteOffset).getUint32(8, true), mask, name + ': WASM mask');
+      assert.equal(new DataView(na.norm.buffer, na.norm.byteOffset).getUint32(8, true) ===
+        new DataView(nb.norm.buffer, nb.norm.byteOffset).getUint32(8, true), same, name + ': WASM pattern');
+    }
+    assert.equal(computeArm64TailCrc16(a, 0, a.length) === computeArm64TailCrc16(b, 0, b.length),
+      same, name + ': builder CRC');
+  }
+});
 
 test('Real WASM: landing-pad strip, cross-toolchain ADRP/ADD normalization, and 2-phase multi-pack AMBIGUOUS merge', async () => {
   assert.equal(await ensureHexSigWasmReady(), true);
@@ -425,4 +470,366 @@ test('CG contradiction gate rejects prologue-only HSIG1 false positive when call
   };
   await runLocalHexSigScan(app, { enableStruct: true });
   assert.notEqual(names.get(0x400000n), targetEntry.symbolName, 'contradicting callee must block false-positive prologue match');
+});
+
+
+test('zero-length flagged signature tail has prologue-only semantics in JS and WASM', async () => {
+  const { HexSigIndex } = await import('../js/analysis/signature/hex-sig-index.js');
+  const code = wordsToBytes([0xd2800020,0xd65f03c0]);
+  const query = buildHexSigMatchQuery(code, HEXSIG_ARCH_ARM64);
+  const raw = encodeHsig1Pack({entries:[{...query,symbolName:'empty_tail',prologueLen:query.length,minFuncLen:query.length,tailLen:0,tailOffset:0,tailCrc16:(query.crc16 ^ 1),flags:HEXSIG_ENTRY_FLAGS.HAS_TAIL_CRC,baseConfidence:900}]});
+  const decoded=decodeHsig1Pack(raw);
+  assert.equal(decoded.entries[0].tailLen,0);
+  const index=new HexSigIndex(decoded.entries);
+  assert.equal(index.match(query).symbolName,'empty_tail');
+  assert.equal(index.match(query).exactPatternMatch,true);
+  assert.equal(await ensureHexSigWasmReady(),true);
+  const hit=index.matchWasm(code,HEXSIG_ARCH_ARM64);
+  assert.equal(hit.symbolName,'empty_tail');
+});
+
+
+test('legacy HSIG v1 and current v2 tail checksums retain their own matching semantics', async () => {
+  const { HexSigIndex } = await import('../js/analysis/signature/hex-sig-index.js');
+  const code = wordsToBytes([...Array(16).fill(0xd503201f), 0x90000000, 0xf8408401, 0xf9400802]);
+  const { computeSignatureWindowCRC } = await import('../js/analysis/signature/hex-sig-extractor.js');
+  const { hexsigMountPack } = await import('../js/core/bridge-hexsig.js');
+  const query = buildHexSigMatchQuery(code, HEXSIG_ARCH_ARM64);
+  assert.notEqual(computeSignatureWindowCRC(code, HEXSIG_ARCH_ARM64, 1, 64, 12), computeSignatureWindowCRC(code, HEXSIG_ARCH_ARM64, 2, 64, 12));
+  assert.equal(await ensureHexSigWasmReady(), true);
+  for (const version of [1, 2]) {
+    const variant = version === 1 ? query.legacyV1 : query;
+    const entry = {...variant, normalizerVersion: version, arch: HEXSIG_ARCH_ARM64,
+      symbolName: `tail_v${version}`, prologueLen: 32, minFuncLen: code.length,
+      mask: new Uint8Array(32).fill(255), tailOffset:64, tailLen:12,
+      crc16:computeSignatureWindowCRC(code, HEXSIG_ARCH_ARM64, version, 64, 12),
+      tailCrc16:computeSignatureWindowCRC(code, HEXSIG_ARCH_ARM64, version, 64, 12),
+      flags: HEXSIG_ENTRY_FLAGS.HAS_TAIL_CRC, baseConfidence: 900};
+    const packed = encodeHsig1Pack({entries: [entry]});
+    assert.equal(hexsigMountPack(packed), true);
+    const decoded = decodeHsig1Pack(packed);
+    assert.equal(decoded.entries[0].normalizerVersion, version);
+    const index = new HexSigIndex(decoded.entries);
+    assert.equal(index.match(query).exactPatternMatch, true);
+    assert.equal(index.matchWasm(code, HEXSIG_ARCH_ARM64)?.symbolName, entry.symbolName);
+    const changed = code.slice();
+    changed[72] ^= 0x20;
+    assert.equal(index.match(buildHexSigMatchQuery(changed, HEXSIG_ARCH_ARM64)).exactPatternMatch, false);
+  }
+});
+
+test('signature producer and matcher use the same architecture, mode and version', async () => {
+  const { extractHexSig, computeSignatureWindowCRC, HEXSIG_ARCH_X86_64 } = await import('../js/analysis/signature/hex-sig-extractor.js');
+  const { x8664HexSigNormalizer } = await import('../js/targets/architecture/x86_64/hexsig-norm.js');
+  const { arm64HexSigNormalizer } = await import('../js/targets/architecture/arm64/hexsig-norm.js');
+  const { HexSigIndex } = await import('../js/analysis/signature/hex-sig-index.js');
+  const x64 = Uint8Array.from([...Array(32+30).fill(0x90), 0x48,0xb8,1,2,3,4,5,6,7,8,0xc3]);
+  assert.notEqual(computeSignatureWindowCRC(x64,HEXSIG_ARCH_X86_64,1,32,41),computeSignatureWindowCRC(x64,HEXSIG_ARCH_X86_64,2,32,41));
+  const xs = extractHexSig(x64,x8664HexSigNormalizer,{normalizerVersion:2,tailOffset:32,tailLen:41});
+  assert.equal(xs.crc16,computeSignatureWindowCRC(x64,HEXSIG_ARCH_X86_64,2,32,41));
+  const xentry={...xs,symbolName:'continuous_x64',baseConfidence:900,minFuncLen:x64.length};
+  const xindex=new HexSigIndex(decodeHsig1Pack(encodeHsig1Pack({entries:[xentry]})).entries);
+  assert.equal(xindex.match(buildHexSigMatchQuery(x64,HEXSIG_ARCH_X86_64)).exactPatternMatch,true);
+  assert.equal(await ensureHexSigWasmReady(),true);
+  assert.equal(xindex.matchWasm(x64,HEXSIG_ARCH_X86_64)?.symbolName,'continuous_x64');
+  const arm = wordsToBytes([...Array(8).fill(0xd503201f),0x10000014,0xf9400681]);
+  for (const version of [1,2]) {
+    const legacy=computeSignatureWindowCRC(arm,HEXSIG_ARCH_ARM64,version,32,8,'legacy');
+    const cross=computeSignatureWindowCRC(arm,HEXSIG_ARCH_ARM64,version,32,8,'cross-toolchain');
+    assert.notEqual(legacy,cross);
+    assert.equal(cross,computeArm64TailCrc16(arm,32,8,version));
+    const sig=extractHexSig(arm,arm64HexSigNormalizer,{normalizerVersion:version,normalizationMode:'cross-toolchain',tailOffset:32,tailLen:8});
+    assert.equal(sig.crc16,cross);
+    const entry={...sig,symbolName:'cross_mode',baseConfidence:900,minFuncLen:arm.length};
+    const index=new HexSigIndex(decodeHsig1Pack(encodeHsig1Pack({entries:[entry]})).entries);
+    const query=buildHexSigMatchQuery(arm,HEXSIG_ARCH_ARM64,null,null,'cross-toolchain');
+    assert.equal(index.match(query).exactPatternMatch,true);
+    assert.equal(await ensureHexSigWasmReady(),true);
+    assert.equal(index.matchWasm(arm,HEXSIG_ARCH_ARM64,{normalizationMode:'cross-toolchain'})?.symbolName,'cross_mode');
+  }
+});
+
+test('default public scanner and JS/WASM fallback preserve pack normalizationMode across v1/v2 x legacy/cross-toolchain x ARM64/x64', async () => {
+  const {
+    extractHexSig,
+    scoreHexSigPair,
+    HEXSIG_ARCH_X86_64,
+    HEXSIG_ENTRY_FLAGS,
+  } = await import('../js/analysis/signature/hex-sig-extractor.js');
+  const { x8664HexSigNormalizer } = await import('../js/targets/architecture/x86_64/hexsig-norm.js');
+  const { arm64HexSigNormalizer } = await import('../js/targets/architecture/arm64/hexsig-norm.js');
+  const { HexSigIndex } = await import('../js/analysis/signature/hex-sig-index.js');
+  const { createHexSigAutoScanner } = await import('../js/analysis/signature/hexsig-auto-scanner.js');
+
+  // 1) Empty symbol name rejected by both encode and decode (C++ parity)
+  assert.throws(() => encodeHsig1Pack({
+    entries: [{ symbolName: '', arch: HEXSIG_ARCH_ARM64, prologueLen: 4, pattern: wordsToBytes([0xd65f03c0]), mask: wordsToBytes([0xffffffff]) }],
+  }), /empty/i);
+
+  // 2) scoreHexSigPair does not false-positive when l1Simhash64 === 0n and MinHash is disjoint
+  const disjointScore = scoreHexSigPair(
+    { l1Simhash64: 0n, l1Minhash: new Uint32Array([1, 2, 3, 4]) },
+    { l1Simhash64: 0n, l1Minhash: new Uint32Array([5, 6, 7, 8]) },
+  );
+  assert.equal(disjointScore.simBits, 0);
+  assert.equal(disjointScore.sL1, 0);
+
+  // 3) ARM64 v1/v2 x legacy/cross-toolchain round-trip through default createHexSigAutoScanner (no explicit mode)
+  const armBase = wordsToBytes([
+    0xa9bf7bfd, 0x910003fd, 0xaa0003e1, 0x91000400,
+    0x91000800, 0x91000c00, 0xa8c17bfd, 0xd65f03c0,
+    0x10000014, 0xf9400681, 0xd503201f, 0xd65f03c0,
+  ]);
+  const armMutatedTail = wordsToBytes([
+    0xa9bf7bfd, 0x910003fd, 0xaa0003e1, 0x91000400,
+    0x91000800, 0x91000c00, 0xa8c17bfd, 0xd65f03c0,
+    0x10000014, 0xf9400a81, 0xd503201f, 0xd65f03c0,
+  ]);
+
+  for (const version of [1, 2]) {
+    for (const mode of ['legacy', 'cross-toolchain']) {
+      const sig = extractHexSig(armBase, arm64HexSigNormalizer, {
+        normalizerVersion: version,
+        normalizationMode: mode,
+        tailOffset: 32,
+        tailLen: 16,
+      });
+      const blob = encodeHsig1Pack({
+        entries: [{
+          ...sig,
+          symbolName: `arm_v${version}_${mode}`,
+          baseConfidence: 900,
+          minFuncLen: armBase.length,
+        }],
+        version,
+      });
+      const decoded = decodeHsig1Pack(blob);
+      assert.equal(decoded.normalizationMode, mode);
+      assert.equal(decoded.entries[0].normalizationMode, mode);
+      assert.equal(
+        (decoded.entries[0].flags & HEXSIG_ENTRY_FLAGS.CROSS_TOOLCHAIN) !== 0,
+        mode === 'cross-toolchain',
+      );
+
+      // Run through default public scanner (preferWasm: false -> JS fallback) WITHOUT passing normalizationMode
+      const idx = new HexSigIndex(decoded.entries);
+      const scanner = createHexSigAutoScanner({ hexSigIndex: idx, matchOpts: { preferWasm: false } });
+      const out = await scanner.run({
+        binaryMeta: { arch: 'arm64' },
+        functions: [
+          { vaHex: '0x1000', name: 'sub_1000', size: armBase.length },
+          { vaHex: '0x2000', name: 'sub_2000', size: armMutatedTail.length },
+        ],
+        readFunctionBytes: async (vaHex) => (vaHex === '0x1000' ? armBase : armMutatedTail),
+      });
+      // Exact bytes always match in both modes; mutated LDR imm12 after ADR matches in legacy (masked) and is rejected in cross-toolchain
+      assert.equal(out.results.some((r) => r.vaHex === '0x1000' && r.newName === `arm_v${version}_${mode}`), true);
+      assert.equal(
+        out.results.some((r) => r.vaHex === '0x2000'),
+        mode === 'legacy',
+      );
+    }
+  }
+
+  // 4) x86-64: extractHexSig(v2) matches v1 x86-64 pack; short-fn buildHexSigMatchQuery CRC16 matches extractHexSig; mixed v1+v2 index works
+  const x64Short = Uint8Array.from([0x55, 0x48, 0x89, 0xe5, 0xe8, 0x12, 0x34, 0x56, 0x78, 0x5d, 0xc3, 0x90]);
+  const x64SigV1 = extractHexSig(x64Short, x8664HexSigNormalizer, { normalizerVersion: 1 });
+  const x64SigV2 = extractHexSig(x64Short, x8664HexSigNormalizer, { normalizerVersion: 2 });
+  const x64ScanQ = buildHexSigMatchQuery(x64Short, HEXSIG_ARCH_X86_64);
+  assert.equal(x64ScanQ.crc16, x64SigV2.crc16, 'short x64 buildHexSigMatchQuery CRC16 must match normalized extractHexSig CRC16');
+
+  const x64PackV1 = decodeHsig1Pack(encodeHsig1Pack({
+    entries: [{ ...x64SigV1, symbolName: 'x64_v1_short', baseConfidence: 900, minFuncLen: x64Short.length }],
+    version: 1,
+  }));
+  const x64IdxV1 = new HexSigIndex(x64PackV1.entries);
+  assert.equal(x64IdxV1.match(x64SigV2).matched, true, 'x86-64 v2 extractHexSig query must match v1 x86-64 pack');
+
+  // Mixed v1 + v2 index must not throw in JS or WASM partition path
+  const mixedIdx = new HexSigIndex([
+    ...x64PackV1.entries,
+    {
+      ...extractHexSig(armBase, arm64HexSigNormalizer, { normalizerVersion: 2, normalizationMode: 'cross-toolchain', tailOffset: 32, tailLen: 16 }),
+      symbolName: 'arm_v2_cross',
+      baseConfidence: 900,
+      minFuncLen: armBase.length,
+    },
+  ]);
+  assert.equal(mixedIdx.match(x64ScanQ, { preferWasm: false }).symbolName, 'x64_v1_short');
+  assert.equal(mixedIdx.match(buildHexSigMatchQuery(armBase, HEXSIG_ARCH_ARM64), { preferWasm: false }).symbolName, 'arm_v2_cross');
+});
+
+test('HexSigIndex.matchWasm aggregates cross-partition runnerUpConf and candidateCount to match JS tie-breaking', async () => {
+  const { extractHexSig } = await import('../js/analysis/signature/hex-sig-extractor.js');
+  const { arm64HexSigNormalizer } = await import('../js/targets/architecture/arm64/hexsig-norm.js');
+  const { HexSigIndex, HEXSIG_VERDICT } = await import('../js/analysis/signature/hex-sig-index.js');
+
+  const armShort = wordsToBytes([0x10000014, 0xf9400681, 0xd503201f, 0xd65f03c0]);
+  const armLong = wordsToBytes([
+    0x10000014, 0xf9400681, 0xd503201f, 0xd65f03c0,
+    0x91000400, 0x91000800, 0x91000c00, 0xd65f03c0,
+  ]);
+
+  const makeMockExports = (partitionResults) => {
+    const memory = new WebAssembly.Memory({ initial: 8 });
+    let bump = 1024;
+    let callIdx = 0;
+    const writeResult = (outPtr, r) => {
+      const dv = new DataView(memory.buffer, outPtr, 32);
+      dv.setBigUint64(0x00, 1n, true);
+      dv.setUint32(0x08, r.entryIndex ?? 0, true);
+      dv.setUint32(0x0c, 0, true);
+      dv.setUint16(0x10, 4, true);
+      dv.setUint16(0x12, 0xffff, true);
+      dv.setUint16(0x14, r.confidence, true);
+      dv.setUint16(0x16, r.runnerUpConf ?? 0, true);
+      dv.setUint16(0x18, 128, true);
+      dv.setUint16(0x1a, 0, true);
+      dv.setUint8(0x1c, r.status ?? 2);
+      dv.setUint8(0x1d, 0);
+      dv.setUint16(0x1e, r.candidateCount ?? 1, true);
+    };
+    const matchFn = (_codePtr, _codeLen, _arch, outPtr) => {
+      writeResult(outPtr, partitionResults[callIdx++] || { status: 0, confidence: 0, candidateCount: 0 });
+      return 0;
+    };
+    return {
+      memory,
+      hex_engine_scratch_reset: () => { bump = 1024; },
+      hex_engine_scratch_alloc: (size, align = 8) => {
+        bump = (bump + align - 1) & ~(align - 1);
+        const ptr = bump;
+        bump += size;
+        return ptr;
+      },
+      hex_hexsig_mount: () => 0,
+      hex_hexsig_match_fn: matchFn,
+      hex_hexsig_match_fn_ex: (_c, _cl, _fl, _a, _m, _f, outPtr) => matchFn(_c, _cl, _a, outPtr),
+    };
+  };
+
+  const eV1 = {
+    ...extractHexSig(armShort, arm64HexSigNormalizer, { normalizerVersion: 1 }),
+    symbolName: 'dup_v1',
+    normalizerVersion: 1,
+    baseConfidence: 900,
+    minFuncLen: armShort.length,
+  };
+  const eV2 = {
+    ...extractHexSig(armShort, arm64HexSigNormalizer, { normalizerVersion: 2 }),
+    symbolName: 'dup_v2',
+    normalizerVersion: 2,
+    baseConfidence: 900,
+    minFuncLen: armShort.length,
+  };
+  const mixedIdx = new HexSigIndex([eV1, eV2]);
+
+  // Case 1: Tie across v1 and v2 partitions -> NEED_CG_TIEBREAK (matches JS path)
+  const jsTie = mixedIdx.match(buildHexSigMatchQuery(armShort, HEXSIG_ARCH_ARM64), { preferWasm: false });
+  const wasmTie = mixedIdx.matchWasm(armShort, HEXSIG_ARCH_ARM64, {
+    wasmExports: makeMockExports([
+      { status: 2, confidence: 900, runnerUpConf: 0, candidateCount: 1 },
+      { status: 2, confidence: 900, runnerUpConf: 0, candidateCount: 1 },
+    ]),
+  });
+  assert.equal(jsTie.verdict, HEXSIG_VERDICT.NEED_CG_TIEBREAK);
+  assert.equal(wasmTie.verdict, HEXSIG_VERDICT.NEED_CG_TIEBREAK);
+  assert.equal(wasmTie.matched, false);
+  assert.equal(wasmTie.score1, 900);
+  assert.equal(wasmTie.score2, 900);
+  assert.equal(wasmTie.margin, 0);
+  assert.equal(wasmTie.wasmResult.candidateCount, 2);
+
+  // Case 2: Second partition beats first with narrow margin (<80) -> old best becomes crossRunnerUp -> NEED_CG_TIEBREAK
+  const wasmNarrow = mixedIdx.matchWasm(armShort, HEXSIG_ARCH_ARM64, {
+    wasmExports: makeMockExports([
+      { status: 2, confidence: 870, runnerUpConf: 0, candidateCount: 1 },
+      { status: 2, confidence: 920, runnerUpConf: 0, candidateCount: 2 },
+    ]),
+  });
+  assert.equal(wasmNarrow.verdict, HEXSIG_VERDICT.NEED_CG_TIEBREAK);
+  assert.equal(wasmNarrow.matched, false);
+  assert.equal(wasmNarrow.score1, 920);
+  assert.equal(wasmNarrow.score2, 870);
+  assert.equal(wasmNarrow.margin, 50);
+  assert.equal(wasmNarrow.wasmResult.candidateCount, 3);
+
+  // Case 3: Second partition beats first with wide margin (>=80) -> AUTO_NAME with crossRunnerUp recorded
+  const wasmWide = mixedIdx.matchWasm(armShort, HEXSIG_ARCH_ARM64, {
+    wasmExports: makeMockExports([
+      { status: 2, confidence: 800, runnerUpConf: 0, candidateCount: 1 },
+      { status: 2, confidence: 920, runnerUpConf: 0, candidateCount: 1 },
+    ]),
+  });
+  assert.equal(wasmWide.verdict, HEXSIG_VERDICT.AUTO_NAME);
+  assert.equal(wasmWide.matched, true);
+  assert.equal(wasmWide.score1, 920);
+  assert.equal(wasmWide.score2, 800);
+  assert.equal(wasmWide.margin, 120);
+
+  // Case 4: Longer prologue in second partition resets crossRunnerUp from shorter partition
+  const eV2Long = {
+    ...extractHexSig(armLong, arm64HexSigNormalizer, { normalizerVersion: 2 }),
+    symbolName: 'longer_v2',
+    normalizerVersion: 2,
+    baseConfidence: 900,
+    minFuncLen: armLong.length,
+  };
+  const mixedLenIdx = new HexSigIndex([eV1, eV2Long]);
+  const wasmLonger = mixedLenIdx.matchWasm(armLong, HEXSIG_ARCH_ARM64, {
+    wasmExports: makeMockExports([
+      { status: 2, confidence: 900, runnerUpConf: 0, candidateCount: 1 },
+      { status: 2, confidence: 900, runnerUpConf: 0, candidateCount: 1 },
+    ]),
+  });
+  assert.equal(wasmLonger.verdict, HEXSIG_VERDICT.AUTO_NAME);
+  assert.equal(wasmLonger.symbolName, 'longer_v2');
+  assert.equal(wasmLonger.score2, 0);
+  assert.equal(wasmLonger.margin, 900);
+});
+
+test('assertNormalizationMode fails closed across extractHexSig, buildHexSigMatchQuery, and encodeHsig1Pack', async () => {
+  const {
+    assertNormalizationMode,
+    extractHexSig,
+  } = await import('../js/analysis/signature/hex-sig-extractor.js');
+  const { arm64HexSigNormalizer } = await import('../js/targets/architecture/arm64/hexsig-norm.js');
+
+  assert.equal(assertNormalizationMode(undefined), 'legacy');
+  assert.equal(assertNormalizationMode('legacy'), 'legacy');
+  assert.equal(assertNormalizationMode('cross-toolchain'), 'cross-toolchain');
+  for (const bad of ['bogus', null, '', 123, 'LEGACY']) {
+    assert.throws(() => assertNormalizationMode(bad), RangeError);
+  }
+
+  const arm = wordsToBytes([
+    0xa9bf7bfd, 0x910003fd, 0xaa0003e1, 0x91000400,
+    0x91000800, 0x91000c00, 0xa8c17bfd, 0xd65f03c0,
+    0x10000014, 0xf9400681, 0xd503201f, 0xd65f03c0,
+  ]);
+  const validSig = extractHexSig(arm, arm64HexSigNormalizer, { normalizerVersion: 2, tailOffset: 32, tailLen: 16 });
+  const baseEntry = { ...validSig, symbolName: 'fn_ok', baseConfidence: 900, minFuncLen: arm.length };
+
+  for (const bad of ['bogus', null, '']) {
+    assert.throws(
+      () => extractHexSig(arm, arm64HexSigNormalizer, { normalizerVersion: 2, normalizationMode: bad, tailOffset: 32, tailLen: 16 }),
+      RangeError,
+      `extractHexSig must reject normalizationMode=${String(bad)}`,
+    );
+    assert.throws(
+      () => buildHexSigMatchQuery(arm, HEXSIG_ARCH_ARM64, null, null, bad),
+      RangeError,
+      `buildHexSigMatchQuery must reject normalizationMode=${String(bad)}`,
+    );
+    assert.throws(
+      () => encodeHsig1Pack({ entries: [baseEntry], version: 2, normalizationMode: bad }),
+      RangeError,
+      `encodeHsig1Pack(packMode) must reject normalizationMode=${String(bad)}`,
+    );
+    assert.throws(
+      () => encodeHsig1Pack({ entries: [{ ...baseEntry, normalizationMode: bad }], version: 2 }),
+      RangeError,
+      `encodeHsig1Pack(entry.normalizationMode) must reject normalizationMode=${String(bad)}`,
+    );
+  }
 });

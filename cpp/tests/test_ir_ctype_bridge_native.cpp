@@ -130,6 +130,16 @@ static void test_pointers_and_arena_cloning() {
   const CType cf64p = ctype_from_ir_type(builder, IrType::ptr(1u, "double", 6u));
   CHECK(cf64p.kind == CTYPE_FLOAT && cf64p.width_bits == 64u && cf64p.ptr_depth == 1u);
 
+  // Preserve TIL identity when no spelling is supplied, and normalize
+  // pointer qualifiers before applying the name fallback.
+  const CType tidp = ctype_from_ir_type(builder, IrType::ptr(1u, "", 0u, TIL_TYPE_I32));
+  CHECK(tidp.kind == CTYPE_INT && tidp.width_bits == 32u && tidp.ptr_depth == 1u);
+  const CType qualified = ctype_from_ir_type(builder, IrType::ptr(1u, "uint32_t const *", 16u));
+  CHECK(qualified.kind == CTYPE_UINT && qualified.width_bits == 32u && qualified.ptr_depth == 1u);
+  const CType spelled = ctype_from_ir_type(builder, IrType::ptr(1u, "long long", 9u, TIL_TYPE_I64));
+  CHECK(spelled.kind == CTYPE_CUSTOM && spelled.width_bits == 64u && spelled.ptr_depth == 1u);
+  CHECK(spelled.custom_name == hex::StringView("long long", 9u));
+
   // Non-primitive named pointer -> custom("CustomObj") with ptr_depth == 1, cloned into arena
   IrType objp = IrType::ptr(1u, "CustomObj", 9u);
   const CType cobjp = ctype_from_ir_type(builder, objp);
@@ -145,6 +155,52 @@ static void test_pointers_and_arena_cloning() {
   CHECK(csp3.ptr_depth == 3u);
   CHECK(csp3.is_const == 1u);
   CHECK(csp3.custom_name == hex::StringView("MyStruct", 8u));
+}
+
+// PR #9993: builtin identities are authoritative even when their display
+// spelling is absent or is a project alias. Unregistered names retain their
+// spelling after the trailing pointer qualifiers have been removed.
+static void test_pointer_display_names() {
+  uint8_t buf[4096];
+  hex::Arena arena;
+  arena.init_fixed(buf, sizeof(buf));
+  CAstBuilder builder(&arena);
+
+  struct Builtin { TilTypeId tid; CTypeKind kind; uint16_t bits; };
+  constexpr Builtin builtins[] = {
+      {TIL_TYPE_VOID, CTYPE_VOID, 0u}, {TIL_TYPE_BOOL, CTYPE_BOOL, 8u},
+      {TIL_TYPE_I8, CTYPE_INT, 8u}, {TIL_TYPE_U8, CTYPE_UINT, 8u},
+      {TIL_TYPE_I16, CTYPE_INT, 16u}, {TIL_TYPE_U16, CTYPE_UINT, 16u},
+      {TIL_TYPE_I32, CTYPE_INT, 32u}, {TIL_TYPE_U32, CTYPE_UINT, 32u},
+      {TIL_TYPE_I64, CTYPE_INT, 64u}, {TIL_TYPE_U64, CTYPE_UINT, 64u},
+      {TIL_TYPE_I128, CTYPE_INT, 128u}, {TIL_TYPE_U128, CTYPE_UINT, 128u},
+      {TIL_TYPE_F32, CTYPE_FLOAT, 32u}, {TIL_TYPE_F64, CTYPE_FLOAT, 64u},
+  };
+  const char* spellings[] = {"", "ProjectScalar const **"};
+  for (const auto& b : builtins) {
+    for (const char* name : spellings) {
+      const auto type = IrType::ptr(2u, name, static_cast<uint32_t>(std::strlen(name)), b.tid, 1u);
+      const CType c = ctype_from_ir_type(builder, type);
+      CHECK(c.kind == b.kind && c.width_bits == b.bits);
+      CHECK(c.ptr_depth == 2u && c.is_const == 1u && c.custom_name.empty());
+    }
+  }
+
+  struct Named { const char* spelling; const char* expected; };
+  const Named custom[] = {
+      {"Widget const * volatile *restrict", "Widget"},
+      {"Widget\tvolatile\r*\nconst *", "Widget"},
+      {"Eigenconst **", "Eigenconst"},
+      {"Myvolatile **", "Myvolatile"},
+      {"Norestrict **", "Norestrict"},
+  };
+  for (const auto& entry : custom) {
+    auto type = IrType::ptr(2u, entry.spelling, static_cast<uint32_t>(std::strlen(entry.spelling)));
+    const CType c = ctype_from_ir_type(builder, type);
+    std::memset(type.name, 'X', sizeof(type.name));
+    CHECK(c.kind == CTYPE_CUSTOM && c.ptr_depth == 2u && c.is_const == 0u);
+    CHECK(c.custom_name == hex::StringView(entry.expected));
+  }
 }
 
 static void test_func_struct_offset_and_const() {
@@ -244,6 +300,7 @@ int main() {
   test_unknown_and_unsupported_widths();
   test_integers_and_floats();
   test_pointers_and_arena_cloning();
+  test_pointer_display_names();
   test_func_struct_offset_and_const();
   test_call_abi_metadata_fields();
 

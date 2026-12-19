@@ -52,3 +52,45 @@ test('#3291 withinProgramBudget requires finite primitive-number operands', () =
   assert.equal(budgetApi.withinProgramBudget(0.5, 0.5), true, 'finite fractions retain existing number semantics');
   assert.equal(budgetApi.withinProgramBudget(1, 1), true, 'valid primitive numbers remain accepted');
 });
+
+test('#9993 batch 7: explicit malformed wall-clock limits do not become unbounded', () => {
+  for (const value of [null, true, '50', NaN, -Infinity, -1]) {
+    let tick = 0;
+    const budget = budgetApi.createSupplementalBudget({ maxWallMs: value, now: () => tick });
+    assert.equal(budget.takeRead(1), true);
+    tick = 1;
+    assert.equal(budget.takeRead(1), false, String(value));
+    assert.equal(budget.truncationReason, 'budget:wall-clock');
+    assert.equal(budget.snapshot().read, 1);
+  }
+  for (const limit of [undefined, Infinity]) {
+    let tick = 0;
+    const budget = budgetApi.createSupplementalBudget({ maxWallMs: limit, now: () => tick });
+    tick = 100000;
+    assert.equal(budget.takeRead(1), true);
+    assert.equal(budget.truncated, false);
+  }
+  let tick = 0;
+  const alias = budgetApi.createSupplementalBudget({ limits: { wallClockMs: 5 }, now: () => tick });
+  tick = 5;
+  assert.equal(alias.takeRegion(), true);
+  tick = 6;
+  assert.equal(alias.takeRegion(), false);
+  assert.equal(alias.truncationReason, 'budget:wall-clock');
+});
+
+test('#9993 batch 7: invalid numeric dimension limits are zero, finite limits are bounded', () => {
+  for (const value of [null, false, '2', NaN, Infinity, -1]) {
+    const budget = budgetApi.createSupplementalBudget({ read: value });
+    assert.equal(budget.takeRead(1), false);
+    assert.equal(budget.snapshot().read, 0);
+  }
+  const budget = budgetApi.createSupplementalBudget({ read: 2.9, regions: 1 });
+  assert.equal(budget.takeRead(2), true);
+  assert.equal(budget.takeRead(0.1), false);
+  // Independent dimensions remain usable after another dimension is capped
+  // (existing issues-521-527.mjs contract).
+  assert.equal(budget.takeRegion(), true);
+  assert.equal(budget.takeRegion(), false);
+  assert.equal(budget.truncationReason, 'budget:read');
+});

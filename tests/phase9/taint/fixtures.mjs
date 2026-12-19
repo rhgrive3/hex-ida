@@ -1,5 +1,15 @@
 import { OP, MK } from '../../../js/ir.js';
 export const identity=Object.freeze({queryId:'taint-test',snapshotId:'s1',binaryId:'b1',functionId:'f1',architecture:'generic',addressSpace:'data',semanticsVersion:'2'});
+// #9993: the query starts at zero. Every subsequent observation sees
+// the same scheduling delay, independent of the host's actual load.
+export function delayedClock(elapsedMs) {
+  let started = false;
+  return () => {
+    if (started) return elapsedMs;
+    started = true;
+    return 0;
+  };
+}
 export function scalarFixture() {
   const input={id:'input',kind:'arg',reg:'x0',index:0,bits:8},out={id:'out',bits:8};
   const inst={id:'copy',op:OP.MOV,args:[{value:input}],dst:out,row:0,address:0n};out.def=inst;

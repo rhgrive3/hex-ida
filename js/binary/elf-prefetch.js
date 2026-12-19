@@ -326,6 +326,16 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
     candidateRanges.push({ offset: BigInt(off), size: sz, priority, desc });
   }
 
+  function addClampedRange(offset, size, priority, desc) {
+    const off = toSafeNumber(offset);
+    const sz = toSafeNumber(size);
+    if (off == null || sz == null || off < 0 || sz <= 0) return;
+    const remaining = source.size - BigInt(off);
+    if (remaining <= 0n) return;
+    const clamped = BigInt(sz) > remaining ? remaining : BigInt(sz);
+    addRange(off, clamped, priority, desc);
+  }
+
   // Priority 1: Headers & tables
   addRange(0n, minHeader, 1, 'ELF-header');
   if (phoff !== 0n && phTableSize > 0) addRange(phoff, phTableSize, 1, 'program-headers');
@@ -391,7 +401,7 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
             const nbuckets = pr.u32(0), symOffset = pr.u32(4), bloomSize = pr.u32(8);
             const word = bits === 64 ? 8 : 4;
             const headerAndBuckets = 16 + bloomSize * word + nbuckets * 4;
-            addRange(hashOff, headerAndBuckets + 64 * 1024, 2, 'DT_GNU_HASH');
+            addClampedRange(hashOff, headerAndBuckets + 64 * 1024, 2, 'DT_GNU_HASH');
           } catch {
             // ignore
           }
@@ -557,7 +567,7 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
     } else {
       const versymOff = vaToOffset(segments, versymVa);
       if (versymOff != null) {
-        addRange(versymOff, 64 * 1024, 2, 'DT_VERSYM');
+        addClampedRange(versymOff, 64 * 1024, 2, 'DT_VERSYM');
       }
     }
   }
@@ -571,7 +581,7 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
     } else {
       const verneedOff = vaToOffset(segments, verneedVa);
       if (verneedOff != null) {
-        addRange(verneedOff, 16 * 1024, 2, 'DT_VERNEED');
+        addClampedRange(verneedOff, 16 * 1024, 2, 'DT_VERNEED');
       }
     }
   }
@@ -585,7 +595,7 @@ export async function prefetchELFRanges(source, prefix, options = {}) {
     } else {
       const verdefOff = vaToOffset(segments, verdefVa);
       if (verdefOff != null) {
-        addRange(verdefOff, 16 * 1024, 2, 'DT_VERDEF');
+        addClampedRange(verdefOff, 16 * 1024, 2, 'DT_VERDEF');
       }
     }
   }

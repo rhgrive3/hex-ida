@@ -38,6 +38,7 @@ const VARIABLE_TYPES = new Set([
 const KNOWN_TYPES = new Set([
   ...FIXED_WIDTH.keys(), TYPE_MAP_LIST, ...VARIABLE_TYPES, TYPE_HIDDENAPI_CLASS_DATA_ITEM,
 ]);
+const CALL_SITE_DEX_VERSIONS = new Set(['038', '039', '040']);
 const HIDDENAPI_DEX_VERSIONS = new Set(['039', '040']);
 
 const ALIGN4_TYPES = new Set([
@@ -376,6 +377,9 @@ export function validateDexMap(bytes, { validateVariableItems = true, codeOffset
     const offset = view.getUint32(pos + 8, true);
 
     if (!KNOWN_TYPES.has(type)) fail('dex-unsupported-map-item-type');
+    if ((type === TYPE_CALL_SITE_ID_ITEM || type === TYPE_METHOD_HANDLE_ITEM) && !CALL_SITE_DEX_VERSIONS.has(dexVersion)) {
+      fail('dex-unsupported-map-item-type');
+    }
     if (type === TYPE_HIDDENAPI_CLASS_DATA_ITEM && !HIDDENAPI_DEX_VERSIONS.has(dexVersion)) {
       fail('dex-unsupported-map-item-type');
     }

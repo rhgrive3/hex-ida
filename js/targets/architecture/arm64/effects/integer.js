@@ -230,9 +230,12 @@ function validRegisterOnlyClass(expected, ops) {
 function validConditionalOperand(mnemonic, ops) {
   if (!CONDITIONAL_SELECT_MNEMONICS.has(mnemonic)) return true;
   const condition = ops[ops.length - 1];
-  return condition?.k === 'cond'
-    && condition.shift == null
-    && condition.extend == null;
+  if (condition?.k !== 'cond' || condition.shift != null || condition.extend != null) return false;
+  if (['cset','csetm','cinc','cneg','cinv'].includes(mnemonic)) {
+    const cond = String(condition.text || '').toLowerCase();
+    if (cond === 'al' || cond === 'nv') return false;
+  }
+  return true;
 }
 
 function validAddressEncoding(instruction, ops) {

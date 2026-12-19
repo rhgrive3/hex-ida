@@ -43,7 +43,7 @@ runSearch = async function runSearchHardened(args) {
   const results = [];
   const total = Number(region.size);
   const rawFrom = Number(args.from ?? 0);
-  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? rawFrom : 0));
+  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : 0));
   const query = String(args.query || '');
   if (!query) throw new Error('Enter text to search for.');
 

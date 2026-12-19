@@ -1,8 +1,8 @@
 // Regression for #5683: binary fingerprint budget helper coerced every option
 // through Number(), so Arrays / booleans / numeric strings / fractional values
 // became the canonical maxBytes / fallbackBytes / chunkBytes resource budgets.
-// Contract now: only primitive positive safe-integer numbers are adopted;
-// everything else falls back to the documented defaults.
+// Function budgets and image chunks fall back to the documented defaults.
+// An explicit image-wide maxBytes, however, is a hard limit (#9993).
 import assert from 'node:assert/strict';
 import { fingerprintFunction, fingerprintImage } from '../js/binary/fingerprint.js';
 
@@ -86,6 +86,58 @@ const ranges = [{ fileSize: 8192n, fileOffset: 0n, perms: { execute: true } }];
   const source = spySource(data);
   const sourceBacked = await fingerprintImage({ bytes: null, source, sections: ranges, segments: [] }, {});
   assert.equal(resident.hash, sourceBacked.hash, 'resident and source-backed hashes must stay identical');
+}
+
+// 7. An image-wide budget applies equally to resident and source reads.
+{
+  const source = spySource(data);
+  const disk = { bytes: null, source, sections: ranges };
+  const resident = { bytes: data, sections: ranges };
+  for (const maxBytes of ['8192', 8192.5, 0]) {
+    for (const img of [resident, disk]) {
+      assert.throws(() => fingerprintImage(img, { maxBytes }), /binary-fingerprint-invalid-max-bytes/);
+    }
+  }
+  assert.throws(() => fingerprintImage(resident, { maxBytes: 8191 }), /max-bytes-exceeded/);
+  await assert.rejects(fingerprintImage(disk, { maxBytes: 8191 }), /max-bytes-exceeded/);
+  assert.deepEqual(source.reads, [], 'a rejected first chunk must not read the source');
+  assert.deepEqual(await fingerprintImage(disk, { maxBytes: 8192 }), fingerprintImage(resident));
+  assert.deepEqual(source.reads, [8192]);
+}
+
+// 8. Permissions on mappings with no file offset are part of their identity.
+{
+  const sentinel = async (perms) => {
+    const segments = [{ name: 'metadata', address: 32n, fileOffset: null, fileSize: 16n, perms }];
+    const opts = { executableOnly: false };
+    const source = spySource(data);
+    const fp = fingerprintImage({ bytes: data, segments }, opts);
+    assert.deepEqual(await fingerprintImage({ bytes: null, source, segments }, opts), fp);
+    assert.equal(fp.bytes, 0);
+    assert.deepEqual(source.reads, []);
+    return fp.hash;
+  };
+  const hash = await sentinel({ read: true, execute: false, shared: true });
+  assert.equal(hash, await sentinel({ shared: true, execute: false, read: true }));
+  assert.notEqual(hash, await sentinel({ read: true, execute: true, shared: true }));
+  assert.notEqual(hash, await sentinel({ read: true, execute: false, shared: false }));
+}
+
+// 9. A later metadata refresh must not change an in-flight read or its truncation bit.
+{
+  const bytes = Uint8Array.from({ length: 256 }, (_, i) => i);
+  const read = (address, size) => bytes.subarray(Number(address), Number(address) + size);
+  for (const size of [null, ' +48 ', 48n, 48]) {
+    const target = { address: 8n, size };
+    const opts = { maxBytes: 32 };
+    const expected = fingerprintFunction({ bytes, readVirtual: read }, target, opts);
+    const pending = fingerprintFunction({ readVirtualAsync: read }, target, opts);
+    target.address = 64n;
+    target.size = 128n;
+    assert.equal(expected.bytes, 32);
+    assert.equal(expected.truncated, size !== null);
+    assert.deepEqual(await pending, expected);
+  }
 }
 
 console.log('issue-5683 fingerprint budget strictness: ok');

@@ -198,18 +198,44 @@ function scanChunkJs(
     }
   }
 
+  // #9993/B8: like native vtable_rtti_scanner.cpp, read RTTI before
+  // the run. [offset, RTTI, fn, fn] is a table; [fn, fn] alone isn't.
+  // One internal null needs RTTI and a following function (tests/wasm-vtable-scanner.test.mjs).
   // Pass 2: DYLD_CHAINED_PTR_64_OFFSET
-  if (enableChainedOffset && len >= 24 && out.length < chunkMaxOut) {
-    const lastStart = len - 24;
+  if (enableChainedOffset && len >= 16 && out.length < chunkMaxOut) {
+    const lastStart = len - 16;
     const lastSlot = len - 8;
     let off = 0;
 
+    const isChainedValid = (raw) => {
+      const va = decodeChainedOffset64Js(raw, imageBase);
+      return va !== null && isCode(va) && !isCode(normVa(raw)) ? va : null;
+    };
+
     while (off <= lastStart && out.length < chunkMaxOut) {
       const raw0 = dv.getBigUint64(off, true);
-      const va0 = decodeChainedOffset64Js(raw0, imageBase);
-      if (va0 === null || !isCode(va0) || isCode(normVa(raw0))) {
+      const va0 = isChainedValid(raw0);
+      if (va0 === null) {
         off += 8;
         continue;
+      }
+
+      let offsetToTop = 0;
+      let rttiVa = 0n;
+      let hasRtti = false;
+      if (off >= 16) {
+        const offTop = dv.getBigInt64(off - 16, true);
+        const rttiRaw = dv.getBigUint64(off - 8, true);
+        const candRtti = decodeChainedOffset64Js(rttiRaw, imageBase);
+        const topOk = offTop >= -0x100000n && offTop <= 0n;
+        const rttiOk = candRtti !== null
+          && (candRtti & 7n) === 0n
+          && !(candRtti >= textLo && candRtti < textHi);
+        if (topOk && rttiOk) {
+          hasRtti = true;
+          offsetToTop = Number(offTop);
+          rttiVa = candRtti;
+        }
       }
 
       let entryCount = 1;
@@ -217,32 +243,40 @@ function scanChunkJs(
 
       while (runEnd <= lastSlot) {
         const rawI = dv.getBigUint64(runEnd, true);
-        const vaI = decodeChainedOffset64Js(rawI, imageBase);
-        if (vaI === null || !isCode(vaI) || isCode(normVa(rawI))) break;
-        entryCount += 1;
-        runEnd += 8;
-      }
-
-      if (entryCount >= 3) {
-        let offsetToTop = 0;
-        let rttiVa = 0n;
-        let hasRtti = false;
-
-        if (off >= 16) {
-          const offTop = dv.getBigInt64(off - 16, true);
-          const rttiRaw = dv.getBigUint64(off - 8, true);
-          const candRtti = decodeChainedOffset64Js(rttiRaw, imageBase);
-          const topOk = offTop >= -0x100000n && offTop <= 0n;
-          const rttiOk = candRtti !== null
-            && (candRtti & 7n) === 0n
-            && !(candRtti >= textLo && candRtti < textHi);
-          if (topOk && rttiOk) {
-            hasRtti = true;
-            offsetToTop = Number(offTop);
-            rttiVa = candRtti;
+        if (isChainedValid(rawI) !== null) {
+          entryCount += 1;
+          runEnd += 8;
+          continue;
+        }
+        // #9993/B8: native counts [fn, bind, fn] as three slots, but
+        // not a trailing bind or a gap longer than eight. See the bind-run regression.
+        if ((rawI >> 63n) !== 0n) {
+          let probe = runEnd + 8;
+          let skipped = 1;
+          let bridged = false;
+          while (probe <= lastSlot && skipped <= 8) {
+            const rp = dv.getBigUint64(probe, true);
+            if (isChainedValid(rp) !== null) { bridged = true; break; }
+            if ((rp >> 63n) === 0n) break;
+            probe += 8;
+            skipped += 1;
+          }
+          if (bridged) {
+            entryCount += skipped;
+            runEnd = probe;
+            continue;
+          }
+        } else if (hasRtti && rawI === 0n && runEnd + 8 <= lastSlot) {
+          if (isChainedValid(dv.getBigUint64(runEnd + 8, true)) !== null) {
+            entryCount += 1;
+            runEnd += 8;
+            continue;
           }
         }
+        break;
+      }
 
+      if (entryCount >= 3 || (entryCount === 2 && hasRtti)) {
         const flags = (hasRtti ? 1 : 0) | 4;
         out.push({
           vtableOff: chunkStart + off,
@@ -261,9 +295,11 @@ function scanChunkJs(
     }
   }
 
-  // Pass 3: 32-bit relative vtables
-  if (enableRelative32 && len >= 12 && out.length < chunkMaxOut) {
-    const lastStart = len - 12;
+  // Pass 3: 32-bit relative vtables. #9993/B8: apply the same RTTI
+  // checks to [fn, 0, fn] as in Pass 2 (see the relative32 regression).
+
+  if (enableRelative32 && len >= 8 && out.length < chunkMaxOut) {
+    const lastStart = len - 8;
     const lastSlot = len - 4;
     let off = 0;
 
@@ -275,38 +311,49 @@ function scanChunkJs(
         continue;
       }
 
+      let offsetToTop = 0;
+      let rttiVa = 0n;
+      let hasRtti = false;
+      if (off >= 8) {
+        const offTop = dv.getInt32(off - 8, true);
+        const rttiDisp = dv.getInt32(off - 4, true);
+        const candRtti = resolveRelative32VaJs(chunkDataVa, off - 4, rttiDisp);
+        const topOk = offTop >= -0x100000 && offTop <= 0;
+        const rttiOk = candRtti !== null
+          && candRtti !== 0n
+          && (candRtti & 3n) === 0n
+          && !(candRtti >= textLo && candRtti < textHi);
+        if (topOk && rttiOk) {
+          hasRtti = true;
+          offsetToTop = offTop;
+          rttiVa = candRtti;
+        }
+      }
+
       let entryCount = 1;
       let runEnd = off + 4;
 
       while (runEnd <= lastSlot) {
         const dispI = dv.getInt32(runEnd, true);
         const vaI = resolveRelative32VaJs(chunkDataVa, runEnd, dispI);
-        if (vaI === null || !isCode(vaI)) break;
-        entryCount += 1;
-        runEnd += 4;
-      }
-
-      if (entryCount >= 3) {
-        let offsetToTop = 0;
-        let rttiVa = 0n;
-        let hasRtti = false;
-
-        if (off >= 8) {
-          const offTop = dv.getInt32(off - 8, true);
-          const rttiDisp = dv.getInt32(off - 4, true);
-          const candRtti = resolveRelative32VaJs(chunkDataVa, off - 4, rttiDisp);
-          const topOk = offTop >= -0x100000 && offTop <= 0;
-          const rttiOk = candRtti !== null
-            && candRtti !== 0n
-            && (candRtti & 3n) === 0n
-            && !(candRtti >= textLo && candRtti < textHi);
-          if (topOk && rttiOk) {
-            hasRtti = true;
-            offsetToTop = offTop;
-            rttiVa = candRtti;
+        if (vaI !== null && isCode(vaI)) {
+          entryCount += 1;
+          runEnd += 4;
+          continue;
+        }
+        if (hasRtti && dispI === 0 && runEnd + 4 <= lastSlot) {
+          const dispNext = dv.getInt32(runEnd + 4, true);
+          const vaNext = resolveRelative32VaJs(chunkDataVa, runEnd + 4, dispNext);
+          if (vaNext !== null && isCode(vaNext)) {
+            entryCount += 1;
+            runEnd += 4;
+            continue;
           }
         }
+        break;
+      }
 
+      if (entryCount >= 3 || (entryCount === 2 && hasRtti)) {
         const flags = (hasRtti ? 1 : 0) | 8;
         out.push({
           vtableOff: chunkStart + off,
@@ -505,13 +552,19 @@ function computeChunkParams(requestedChunkSize, ptrSize, minLen) {
   }
   // Align chunkSize down to a multiple of 8 (or ptrSize when smaller) so chunk starts stay aligned.
   const align = chunkSize >= 8 ? 8 : ptrSize;
+  const stepAlign = Math.min(ptrSize, minLen % 8 === 0 ? 8 : 4);
   chunkSize = Math.max(minChunk, Math.floor(chunkSize / align) * align);
 
   let overlap = OVERLAP;
   if (overlap >= chunkSize) {
-    overlap = Math.floor(chunkSize / 2);
-    overlap = Math.floor(overlap / align) * align;
-    if (overlap >= chunkSize) overlap = 0;
+    const minOverlap = Math.max(stepAlign, minLen - stepAlign);
+    const maxOverlap = Math.max(0, chunkSize - stepAlign);
+    overlap = Math.floor(Math.floor(chunkSize / 2) / align) * align;
+    if (overlap < minOverlap) {
+      overlap = Math.min(maxOverlap, Math.ceil(minOverlap / stepAlign) * stepAlign);
+    }
+    overlap = Math.floor(overlap / stepAlign) * stepAlign;
+    if (overlap >= chunkSize) overlap = maxOverlap;
   }
   return { chunkSize, overlap };
 }
@@ -612,19 +665,23 @@ export function scanVtables(bytes, opts = {}) {
     ex = null;
   }
 
-  const minLen = enableRelative32 ? 12 : (ptrSize * 2);
+  const minLen = enableRelative32 ? 8 : (ptrSize * 2);
   const invalid = !u8
     || (ptrSize !== 4 && ptrSize !== 8)
     || u8.length < minLen
     || textLo < 0n || textLo > U64_MAX
     || textHi < 0n || textHi > U64_MAX
     || textHi <= textLo
+    || imageBase < 0n || imageBase > U64_MAX
+    || dataVa < 0n || dataVa > U64_MAX
     || maxOut <= 0;
   if (invalid) {
     return { vtables: [], engine: ex ? 'wasm' : 'js', truncated: false };
   }
 
-  const { chunkSize, overlap } = computeChunkParams(rawChunkSize, ptrSize, minLen);
+  // #9993/B8: a relative headerless run still needs three slots.
+  // Keep 8-byte chunk hints from splitting a 12-byte run (see tiny-chunk regression).
+  const { chunkSize, overlap } = computeChunkParams(rawChunkSize, ptrSize, enableRelative32 ? 12 : minLen);
   const inFlags = ((stripPac && ptrSize === 8) ? 1 : 0)
     | (enableChainedOffset ? 2 : 0)
     | (enableRelative32 ? 4 : 0);

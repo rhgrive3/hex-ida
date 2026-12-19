@@ -462,8 +462,11 @@ export function showStrings(app) {
     queryController = activeQuery;
     const rows = rowsByRegion.get(active.id) || [];
     try {
-      const filtered = await queryStrings(rows, input.value, { signal:activeQuery.signal, limit:600 });
+      const MATCH_CAP = 600;
+      const rawFiltered = await queryStrings(rows, input.value, { signal:activeQuery.signal, limit:MATCH_CAP + 1 });
       if (controller.signal.aborted || activeQuery.signal.aborted || serial !== renderSerial || !sheet.root.isConnected || !isCurrentBinary()) return;
+      const hasMoreMatches = rawFiltered.length > MATCH_CAP;
+      const filtered = hasMoreMatches ? rawFiltered.slice(0, MATCH_CAP) : rawFiltered;
       results.replaceChildren();
       const pageSize = 120;
       let shown = 0;
@@ -482,7 +485,7 @@ export function showStrings(app) {
               ` · showing ${shown.toLocaleString()}/${filtered.length.toLocaleString()}`,
             )
             : '') +
-          (filtered.length >= 600 ? pick(' · 検索結果は先頭600件', ' · first 600 matches') : '');
+          (hasMoreMatches ? pick(' · 検索結果は先頭600件', ' · first 600 matches') : '');
       };
       const page = () => {
         more.remove();

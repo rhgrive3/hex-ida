@@ -503,7 +503,7 @@ HexStatus optimize_ir(
       // Collect redundant PHIs (all non-self incoming values identical).
       for (uint32_t p = 0; p < phi_count; ++p) {
         const IrPhi& phi = fn.phis[p];
-        if (phi.ssa_value_id == kNone || phi.incoming_count == 0u) continue;
+        if (phi.ssa_value_id == kNone || phi.ssa_value_id >= val_count || phi.incoming_count == 0u) continue;
         uint32_t unique_val = kNone;
         bool redundant = true;
         for (uint32_t k = 0; k < phi.incoming_count; ++k) {

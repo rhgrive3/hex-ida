@@ -488,9 +488,15 @@ test('6. [P2] lattice.js validates half-bounded addRange overflow/widthBits and 
   assert.equal(overflowLower.lost, 'width-overflow');
   assert.equal(overflowLower.range, UNBOUNDED_RANGE);
 
-  const inRangeHalfOpen = addRange(createOffsetRange(8n, null), 16n, 64);
+  // The unbounded upper endpoint includes maxSigned64. +16 can wrap
+  // even when the finite lower endpoint fits, so it must lose provenance.
+  // Retain the original non-wrapping assertion with an inward shift.
+  const outwardHalfOpen = addRange(createOffsetRange(8n, null), 16n, 64);
+  assert.equal(outwardHalfOpen.lost, 'width-overflow');
+  assert.equal(outwardHalfOpen.range, UNBOUNDED_RANGE);
+  const inRangeHalfOpen = addRange(createOffsetRange(8n, null), -4n, 64);
   assert.equal(inRangeHalfOpen.lost, null);
-  assert.equal(inRangeHalfOpen.range.min, 24n);
+  assert.equal(inRangeHalfOpen.range.min, 4n);
   assert.equal(inRangeHalfOpen.range.max, null);
 
   // 6(b): widenPointsTo preserves prior evidenceIds, widthBits, ROOT_DESCRIPTOR_PROOF, canonicalRootStorageClass

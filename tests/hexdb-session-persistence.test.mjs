@@ -175,6 +175,7 @@ test('SessionPersistence saves to dedicated session_state shard and auto-restore
     renames: 1,
     types: 2,
     comments: 1,
+    vars: 1,
     bookmarks: 1,
     v2Delta: 3,
   });
@@ -617,3 +618,301 @@ test('captureSnapshot excludes live bookmarks from decimal tombstones.bookmarks'
   assert.equal(snap.tombstones.bookmarks.includes('8192'), true, 'non-live bookmark decimal key 8192 must remain tombstoned');
   sp.dispose();
 });
+
+for (const mode of ['dispose', 'replace', 'flush']) {
+  test(`#9993: pending ${mode} saves belong to the attached document, not replacement stores`, async (t) => {
+    const app = makeMockApp();
+    const bus = createEventBus();
+    const sp = new HexDbSessionPersistence({ app, eventTarget: bus });
+    t.after(() => sp.dispose());
+    const key = 'apple|0|';
+    sp.attachBinary(key);
+    app.notes.setName(16n, 'pear', { save: false });
+    app.notes.setComment(32n, 'ripe', { save: false });
+    app.bookmarks.toggle(64n, { name: 'basket' });
+    app.notes.dispose();
+    const other = makeMockApp();
+    other.notes.setName(16n, 'orange', { save: false });
+    other.bookmarks.toggle(64n, { name: 'crate' });
+    app.notes = mode === 'dispose' ? EMPTY_NOTES : other.notes;
+    app.bookmarks = other.bookmarks;
+    assert.equal(sp.hasPendingSave(), true);
+
+    let payload;
+    if (mode === 'flush') {
+      await sp.flush({ hexdb: { async put(shard, storageKey, bytes) {
+        payload = { shard, key: storageKey, bytes };
+      } } });
+    } else {
+      payload = sp.takePendingSavePayload();
+    }
+    assert.equal(payload.key, sessionStorageKey(key));
+    assert.equal(payload.shard, SESSION_SHARD);
+    const saved = decodeSessionSnapshot(payload.bytes);
+    assert.equal(saved.binaryKey, key);
+    assert.deepEqual(saved.notes.names, { 16: 'pear' });
+    assert.deepEqual(saved.notes.comments, { 32: 'ripe' });
+    assert.deepEqual(saved.bookmarks.map(b => b.name), ['basket']);
+    assert.equal(sp.hasPendingSave(), false);
+
+    sp.detachBinary();
+    sp.attachBinary('orange|0|');
+    app.notes = other.notes;
+    bus.dispatchEvent({ type: 'hex:notes-attached' });
+    app.notes.setComment(32n, 'sweet', { save: false });
+    const replacement = decodeSessionSnapshot(sp.takePendingSavePayload().bytes);
+    assert.equal(replacement.binaryKey, 'orange|0|');
+    assert.deepEqual(replacement.notes.names, { 16: 'orange' });
+    assert.deepEqual(replacement.notes.comments, { 32: 'sweet' });
+    assert.deepEqual(replacement.bookmarks.map(b => b.name), ['crate']);
+  });
+}
+
+test('#9993: pending saves accept plain note stores but do not borrow notes before attachment', (t) => {
+  const app = makeMockApp({ notes: EMPTY_NOTES });
+  const bus = createEventBus();
+  const sp = new HexDbSessionPersistence({ app, eventTarget: bus });
+  t.after(() => sp.dispose());
+  sp.attachBinary('empty|0|');
+  app.bookmarks.toggle(64n, { name: 'basket' });
+  app.notes = { names: new Map([['16', 'pear']]) };
+  assert.deepEqual(decodeSessionSnapshot(sp.takePendingSavePayload().bytes).notes.names, {});
+  bus.dispatchEvent({ type: 'hex:notes-attached' });
+  app.bookmarks.toggle(80n, { name: 'box' });
+  app.notes = EMPTY_NOTES;
+  assert.deepEqual(decodeSessionSnapshot(sp.takePendingSavePayload().bytes).notes.names, { 16: 'pear' });
+});
+
+for (const mode of ['switch', 'dispose', 'reattach', 'newer-edit', 'queued-twice', 'started']) {
+  test(`#9993: ${mode} transfers unstarted saves exactly once before closing the old document`, async (t) => {
+    const app = makeMockApp();
+    const calls = [];
+    let finishPut;
+    const client = {
+      async open() {},
+      async get() { return null; },
+      async put(shard, key, bytes) {
+        const saved = decodeSessionSnapshot(bytes);
+        calls.push([shard, key, saved.binaryKey, saved.notes.names['16']]);
+        if (mode === 'started') await new Promise(resolve => { finishPut = resolve; });
+      },
+      async close() { calls.push('close'); },
+    };
+    const wb = new V6Workbench(app, { hexdb: client, sessionEventTarget: createEventBus() });
+    t.after(() => { finishPut?.(); wb.dispose(); });
+    const fp = { sha256: 'apple', sliceIndex: 0 };
+    wb.onBinaryReady(fp);
+    await waitMs(0);
+    await wb._hexdbLifecycleChain;
+    assert.equal(wb._hexdbOpenedKey, 'apple|0|');
+
+    app.notes.setName(16n, 'pear', { save: false });
+    const pending = [wb.flushSessionPersistence()];
+    if (mode === 'newer-edit' || mode === 'queued-twice') app.notes.setName(16n, 'plum', { save: false });
+    if (mode === 'queued-twice') pending.push(wb.flushSessionPersistence());
+    if (mode === 'started') {
+      await waitMs(0);
+      assert.equal(calls.length, 1);
+    }
+    if (mode === 'switch') wb.onBinaryReady({ sha256: 'orange', sliceIndex: 0 });
+    else if (mode === 'dispose') wb.dispose();
+    else wb.detach();
+    if (mode === 'reattach') wb.onBinaryReady(fp);
+    finishPut?.();
+    const results = await Promise.all(pending);
+    await waitMs(0);
+    await wb._hexdbLifecycleChain;
+    const latest = mode === 'newer-edit' || mode === 'queued-twice' ? 'plum' : 'pear';
+    assert.deepEqual(calls, [[SESSION_SHARD, sessionStorageKey('apple|0|'), 'apple|0|', latest], 'close']);
+    for (const result of results) {
+      if (mode === 'started') assert.equal(result.ok, true);
+      else assert.equal(result.reason, 'stale_binary');
+    }
+  });
+}
+
+test('#9993: newer oversize edits do not erase an already queued encodable save', async (t) => {
+  const app = makeMockApp();
+  const saved = [];
+  const client = {
+    async open() {}, async get() { return null; }, async close() {},
+    async put(_shard, _key, bytes) { saved.push(decodeSessionSnapshot(bytes)); },
+  };
+  const wb = new V6Workbench(app, { hexdb: client, sessionPersistMaxBytes: 1024, sessionEventTarget: createEventBus() });
+  t.after(() => wb.dispose());
+  wb.onBinaryReady({ sha256: 'fruit' });
+  await waitMs(0);
+  await wb._hexdbLifecycleChain;
+  app.notes.setName(16n, 'pear', { save: false });
+  const pending = wb.flushSessionPersistence();
+  app.notes.setComment(32n, 'x'.repeat(2000), { save: false });
+  wb.detach();
+  await pending;
+  await wb._hexdbLifecycleChain;
+  assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0].notes.names, { 16: 'pear' });
+  assert.deepEqual(saved[0].notes.comments, {});
+});
+
+test('#9993: immediate saves open the owning document and same-key returns restore fresh stores', async (t) => {
+  const db = new Map();
+  let owner = null;
+  const writes = [];
+  const bookmark = n => n + '-bookmark';
+  const app = makeMockApp();
+  const client = {
+    async open({ binaryKey }) { owner = binaryKey; },
+    async get(_shard, key) { return db.get(owner + ':' + key); },
+    async put(_shard, key, bytes) {
+      const saved = decodeSessionSnapshot(bytes);
+      writes.push([owner, saved.binaryKey, saved.notes.names['16']]);
+      db.set(owner + ':' + key, bytes);
+    },
+    async close() { owner = null; },
+  };
+  let created = 0;
+  const wb = new V6Workbench(app, { hexdbFactory: () => { created++; return client; }, sessionEventTarget: createEventBus() });
+  t.after(() => wb.dispose());
+  const select = name => {
+    Object.assign(app, makeMockApp());
+    wb.onBinaryReady({ sha256: name, sliceIndex: 0 });
+  };
+  const edit = name => {
+    app.notes.setName(16n, name, { save: false });
+    app.bookmarks.toggle(64n, { name: bookmark(name) });
+  };
+  select('apple');
+  edit('pear');
+  assert.equal(created, 0);
+  assert.equal((await wb.flushSessionPersistence()).ok, true);
+  select('orange');
+  select('apple');
+  await waitMs(0);
+  await wb._hexdbLifecycleChain;
+  assert.equal(app.notes.nameOf(16n), 'pear');
+  assert.equal(app.bookmarks.get(64n).name, bookmark('pear'));
+  select('orange');
+  edit('navel');
+  assert.equal((await wb.flushSessionPersistence()).ok, true);
+  select('berry');
+  edit('strawberry');
+  select('grape');
+  edit('muscat');
+  wb.dispose();
+  await wb._hexdbLifecycleChain;
+  assert.deepEqual(writes, [
+    ['apple|0|', 'apple|0|', 'pear'], ['orange|0|', 'orange|0|', 'navel'],
+    ['berry|0|', 'berry|0|', 'strawberry'], ['grape|0|', 'grape|0|', 'muscat'],
+  ]);
+});
+
+for (const mode of ['switch', 'clear', 'deferred', 'failed-read']) {
+  test(`#9993: ${mode} preserves unrelated edits when a save precedes the first restore`, async (t) => {
+    const key = 'apple|0|';
+    const app = makeMockApp({ notes: mode === 'deferred' ? EMPTY_NOTES : null });
+    const prior = {
+      version: 1, binaryKey: key, updatedAt: 123,
+      notes: { names: { 16: 'pear' }, comments: { 32: 'ripe' }, types: {}, vars: {} },
+      bookmarks: [{ addr: '0x40', name: 'basket' }],
+      tombstones: { names: ['128'], comments: [], types: [], vars: [], bookmarks: [] },
+      bookmarksCleared: false, v2Delta: null, meta: null,
+    };
+    let bytes = encodeSessionSnapshot(prior).bytes;
+    let fail = mode === 'failed-read';
+    const client = {
+      async open() {}, async close() {},
+      async get(_shard, storageKey) {
+        if (fail) { fail = false; throw new Error('temporary read failure'); }
+        return storageKey === sessionStorageKey(key) ? bytes : null;
+      },
+      async put(_shard, storageKey, value) {
+        assert.equal(storageKey, sessionStorageKey(key));
+        bytes = value;
+      },
+    };
+    const wb = new V6Workbench(app, { hexdb: client, sessionEventTarget: createEventBus() });
+    t.after(() => wb.dispose());
+    wb.onBinaryReady({ sha256: 'apple', sliceIndex: 0 });
+    if (mode === 'deferred' || mode === 'failed-read') {
+      await waitMs(0);
+      await wb._hexdbLifecycleChain;
+    }
+    if (mode === 'clear') {
+      app.bookmarks.toggle(42n, { name: 'temporary' });
+      app.bookmarks.clear();
+    }
+    if (mode !== 'deferred') app.notes.setName(17n, 'kiwi', { save: false });
+    app.bookmarks.toggle(65n, { name: 'box' });
+    if (mode === 'deferred' || mode === 'failed-read') assert.equal((await wb.flushSessionPersistence()).ok, true);
+    else wb.onBinaryReady({ sha256: 'orange' });
+    await wb._hexdbLifecycleChain;
+    const saved = decodeSessionSnapshot(bytes);
+    assert.equal(saved.notes.names['16'], 'pear');
+    assert.equal(saved.notes.comments['32'], 'ripe');
+    if (mode !== 'deferred') assert.equal(saved.notes.names['17'], 'kiwi');
+    assert.deepEqual(saved.tombstones.names, ['128']);
+    assert.deepEqual(saved.bookmarks.map(b => b.name).sort(), mode === 'clear' ? ['box'] : ['basket', 'box']);
+  });
+}
+
+for (const mode of ['double-flush', 'oversize', 'other-key']) {
+  test(`#9993: a cold ${mode} save preserves the last valid document and its notes`, async (t) => {
+    const app = makeMockApp();
+    let bytes = encodeSessionSnapshot({
+      version: 1, binaryKey: mode === 'other-key' ? 'orange|0|' : 'apple|0|',
+      notes: { names: { 16: 'pear' }, comments: { 32: 'ripe' }, types: {}, vars: {} },
+      bookmarks: [{ addr: '0x40', name: 'basket' }],
+    }).bytes;
+    const original = bytes;
+    const writes = [];
+    let release;
+    const client = {
+      async open() {}, async close() {}, async get() { return bytes; },
+      async put(_shard, _key, value) {
+        writes.push(decodeSessionSnapshot(value).notes.names);
+        if (mode === 'double-flush' && writes.length === 1) {
+          await new Promise(resolve => { release = resolve; });
+        }
+        bytes = value;
+      },
+    };
+    const wb = new V6Workbench(app, {
+      hexdb: client, sessionPersistMaxBytes: 1024, sessionEventTarget: createEventBus(),
+    });
+    t.after(() => { release?.(); wb.dispose(); });
+    wb.onBinaryReady({ sha256: 'apple', sliceIndex: 0 });
+    app.notes.setName(17n, 'kiwi', { save: false });
+    const first = wb.flushSessionPersistence();
+    if (mode === 'double-flush') {
+      app.notes.setName(18n, 'plum', { save: false });
+      const second = wb.flushSessionPersistence();
+      await waitMs(0);
+      assert.equal(writes.length, 1);
+      wb.detach();
+      release();
+      assert.equal((await second).reason, 'stale_binary');
+    } else if (mode === 'oversize') {
+      app.notes.setComment(33n, 'x'.repeat(2000), { save: false });
+    }
+    const result = await first;
+    if (mode === 'other-key') {
+      assert.equal(result.ok, false);
+      wb.detach();
+      await wb._hexdbLifecycleChain;
+      assert.equal(bytes, original);
+      assert.equal(writes.length, 0);
+      return;
+    }
+    assert.equal(result.ok, true);
+    await wb._hexdbLifecycleChain;
+    assert.deepEqual(writes[0], { 16: 'pear', 17: 'kiwi' });
+    const saved = decodeSessionSnapshot(bytes);
+    assert.deepEqual(saved.notes.comments, { 32: 'ripe' });
+    assert.equal(saved.bookmarks[0].name, 'basket');
+    if (mode === 'double-flush') {
+      assert.deepEqual(saved.notes.names, { 16: 'pear', 17: 'kiwi', 18: 'plum' });
+    } else {
+      assert.equal(wb.sessionPersistence.hasPendingSave(), true);
+    }
+  });
+}

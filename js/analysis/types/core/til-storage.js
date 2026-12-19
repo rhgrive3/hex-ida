@@ -132,6 +132,23 @@ export async function verifySha256(bytes, expectedHex) {
 // ---------------------------------------------------------------------------
 // Tier S3: In-Memory LRU Storage (always available, Opaque Origin & Node safe)
 // ---------------------------------------------------------------------------
+// #9993: every storage tier snapshots the exact byte span (including
+// Uint16Array/DataView offsets) rather than narrowing typed-array elements.
+// Reject known oversized spans before allocating; fallback conversions may
+// be live views and must be copied as well (v6-track06 regression).
+function snapshotStorageBytes(bytes, maxBytes, tier, key) {
+  const isBuffer = bytes instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer === 'function' && bytes instanceof SharedArrayBuffer);
+  const source = bytes instanceof Uint8Array ? bytes
+    : ArrayBuffer.isView(bytes) ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : isBuffer ? new Uint8Array(bytes) : null;
+  const view = source ?? new Uint8Array(bytes);
+  if (view.byteLength > maxBytes) {
+    throw new Error(`${tier}: item '${key}' (${view.byteLength}B) exceeds maxBytes (${maxBytes}B)`);
+  }
+  return new Uint8Array(view);
+}
+
 export class MemoryTilStorage {
   constructor({ maxBytes = DEFAULT_STORAGE_LIMITS.MEMORY_MAX_BYTES, maxEntries = 24 } = {}) {
     this.tier = 'memory';
@@ -148,19 +165,16 @@ export class MemoryTilStorage {
     this.entries.delete(key);
     entry.lastAccess = ++this._accessSeq;
     this.entries.set(key, entry);
-    return { bytes: entry.bytes, meta: entry.meta };
+    return { bytes: new Uint8Array(entry.bytes), meta: { ...entry.meta } };
   }
 
   async put(key, bytes, meta = {}) {
-    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     if (this.maxEntries <= 0) {
       this.entries.clear();
       this.totalBytes = 0;
       return false;
     }
-    if (u8.byteLength > this.maxBytes) {
-      throw new Error(`MemoryTilStorage: item '${key}' (${u8.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
-    }
+    const u8 = snapshotStorageBytes(bytes, this.maxBytes, 'MemoryTilStorage', key);
     if (this.entries.has(key)) {
       this.totalBytes -= this.entries.get(key).size;
       this.entries.delete(key);
@@ -240,6 +254,9 @@ export class IndexedDbTilStorage {
     this._dbPromise = null;
     this._accessSeq = 0;
     this._lastAccessCache = new Map();
+    this._mutationEpoch = 0;
+    this._keyMutationEpoch = new Map();
+    this._activeGetsByKey = new Map();
   }
 
   isAvailable() {
@@ -288,28 +305,52 @@ export class IndexedDbTilStorage {
   }
 
   async get(key) {
-    const db = await this._open();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(this.storeName, 'readonly');
-      const req = tx.objectStore(this.storeName).get(key);
-      req.onsuccess = () => {
-        const rec = req.result;
-        if (!rec) return resolve(null);
-        this._lastAccessCache.set(key, this._nextAccessStamp());
-        resolve({ bytes: new Uint8Array(rec.bytes), meta: rec.meta || {} });
-      };
-      req.onerror = () => reject(req.error);
-    });
+    const startGlobalEpoch = this._mutationEpoch;
+    const startKeyEpoch = this._keyMutationEpoch.get(key) ?? 0;
+    this._activeGetsByKey.set(key, (this._activeGetsByKey.get(key) ?? 0) + 1);
+    try {
+      const db = await this._open();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(this.storeName, 'readonly');
+        const req = tx.objectStore(this.storeName).get(key);
+        req.onsuccess = () => {
+          const rec = req.result;
+          if (
+            !rec ||
+            !rec.bytes ||
+            (!(rec.bytes instanceof Uint8Array) && !(rec.bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(rec.bytes))
+          ) {
+            return resolve(null);
+          }
+          if (
+            this._mutationEpoch === startGlobalEpoch &&
+            (this._keyMutationEpoch.get(key) ?? 0) === startKeyEpoch
+          ) {
+            this._lastAccessCache.set(key, this._nextAccessStamp());
+          }
+          const u8 = rec.bytes instanceof ArrayBuffer
+            ? new Uint8Array(rec.bytes)
+            : new Uint8Array(rec.bytes.buffer, rec.bytes.byteOffset, rec.bytes.byteLength);
+          resolve({ bytes: u8, meta: rec.meta || {} });
+        };
+        req.onerror = () => reject(req.error);
+      });
+    } finally {
+      const remaining = (this._activeGetsByKey.get(key) ?? 1) - 1;
+      if (remaining <= 0) {
+        this._activeGetsByKey.delete(key);
+        this._keyMutationEpoch.delete(key);
+      } else {
+        this._activeGetsByKey.set(key, remaining);
+      }
+    }
   }
 
   async put(key, bytes, meta = {}) {
-    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-    if (u8.byteLength > this.maxBytes) {
-      throw new Error(`IndexedDbTilStorage: item '${key}' (${u8.byteLength}B) exceeds maxBytes (${this.maxBytes}B)`);
-    }
+    const u8 = snapshotStorageBytes(bytes, this.maxBytes, 'IndexedDbTilStorage', key);
     const db = await this._open();
     const stamp = this._nextAccessStamp();
-    this._lastAccessCache.set(key, stamp);
+    const evictedKeys = [];
 
     return new Promise((resolve, reject) => {
       const tx = db.transaction(this.storeName, 'readwrite');
@@ -337,14 +378,14 @@ export class IndexedDbTilStorage {
           for (const victim of others) {
             if (totalBytes + u8.byteLength <= this.maxBytes) break;
             store.delete(victim.key);
-            this._lastAccessCache.delete(victim.key);
+            evictedKeys.push(victim.key);
             totalBytes -= victim.size;
           }
         }
 
         store.put({
           key,
-          bytes: u8,
+          bytes: u8.slice(),
           meta: { ...meta, storedAt: Date.now() },
           size: u8.byteLength,
           lastAccess: stamp,
@@ -352,7 +393,16 @@ export class IndexedDbTilStorage {
       };
 
       getAllReq.onerror = () => reject(getAllReq.error || new Error('IndexedDB getAll failed'));
-      tx.oncomplete = () => resolve(true);
+      tx.oncomplete = () => {
+        for (const vk of evictedKeys) {
+          if ((this._activeGetsByKey.get(vk) ?? 0) > 0) {
+            this._keyMutationEpoch.set(vk, (this._keyMutationEpoch.get(vk) ?? 0) + 1);
+          }
+          this._lastAccessCache.delete(vk);
+        }
+        this._lastAccessCache.set(key, stamp);
+        resolve(true);
+      };
       tx.onerror = () => reject(tx.error || new Error('IndexedDB put transaction failed'));
       tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
     });
@@ -360,11 +410,32 @@ export class IndexedDbTilStorage {
 
   async delete(key) {
     const db = await this._open();
-    this._lastAccessCache.delete(key);
     return new Promise((resolve, reject) => {
       const tx = db.transaction(this.storeName, 'readwrite');
-      tx.objectStore(this.storeName).delete(key);
-      tx.oncomplete = () => resolve(true);
+      const store = tx.objectStore(this.storeName);
+      let existed = true;
+      if (typeof store.get === 'function') {
+        existed = false;
+        const getReq = store.get(key);
+        getReq.onsuccess = () => {
+          existed = getReq.result !== undefined && getReq.result !== null;
+          if (existed) {
+            store.delete(key);
+          }
+        };
+        getReq.onerror = () => reject(getReq.error || new Error('IndexedDB get failed'));
+      } else {
+        store.delete(key);
+      }
+      tx.oncomplete = () => {
+        if (existed) {
+          if ((this._activeGetsByKey.get(key) ?? 0) > 0) {
+            this._keyMutationEpoch.set(key, (this._keyMutationEpoch.get(key) ?? 0) + 1);
+          }
+          this._lastAccessCache.delete(key);
+        }
+        resolve(existed);
+      };
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
     });
@@ -393,11 +464,15 @@ export class IndexedDbTilStorage {
 
   async clear() {
     const db = await this._open();
-    this._lastAccessCache.clear();
     return new Promise((resolve, reject) => {
       const tx = db.transaction(this.storeName, 'readwrite');
       tx.objectStore(this.storeName).clear();
-      tx.oncomplete = () => resolve(true);
+      tx.oncomplete = () => {
+        this._mutationEpoch += 1;
+        this._keyMutationEpoch.clear();
+        this._lastAccessCache.clear();
+        resolve(true);
+      };
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
     });
