@@ -2411,6 +2411,59 @@ uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::a
   return kNoVal;
 }
 
+// #10016, 826, test_guarded_fcvt_result. A guarded unary call returning
+// FCVT S0,D0 or zero also has a possible GP return. Prove that X0:X1
+// and Q1..Q3 on the alternate exit still equal their entry values, and
+// that the call exit preserves those lanes from the BL. Neither the
+// callee's prototype nor the public function's return type is assumed.
+bool guarded_fcvt_result(const SsaFunction& fn) {
+  if (!fn.ret_abi_ambiguous || !fn.has_ret_val || !fn.ret_is_fp ||
+      fn.ret_width != 32u || fn.hfa_count || fn.num_call_snaps != 1u ||
+      !fn.dec || fn.word_count < 9u || fn.word_count > 64u) return false;
+  const uint32_t start = fn.word_count - 8u;
+  const auto* t = fn.dec + start;
+  if (t[0].kind != DEC_STP || t[0].addr_mode != ADDR_PRE_INDEX ||
+      t[0].flags || t[0].width != 64u || t[0].rd != 29u || t[0].rm != 30u ||
+      t[0].rn != 31u || t[0].imm_s != -16 ||
+      t[1].kind != DEC_FP_FROM_SP || t[1].imm_s != 0 || t[2].kind != DEC_BL ||
+      t[3].kind != DEC_FP_CVT || t[3].rd || t[3].rn ||
+      t[3].width != 32u || t[3].aux != 64u ||
+      t[4].kind != DEC_LDP || t[4].addr_mode != ADDR_POST_INDEX ||
+      t[4].flags || t[4].width != 64u || t[4].rd != 29u || t[4].rm != 30u ||
+      t[4].rn != 31u || t[4].imm_s != 16 ||
+      t[5].kind != DEC_RET || t[5].rn != 30u ||
+      t[6].kind != DEC_FP_MOV || t[6].subop != FP_MOV_FROM_GP ||
+      t[6].rd != 0u || t[6].rn != 31u || t[6].width != 32u ||
+      t[7].kind != DEC_RET || t[7].rn != 30u) return false;
+
+  // Acyclic argument selection. Only W8 tests/loads and X0 address
+  // selection, no branch into the frame or the middle of the zero exit.
+  // W8 must be defined before any split. Otherwise a mixed-width PHI
+  // might truncate an incoming 64-bit indirect-result pointer on one arm.
+  if (fn.dec[0].kind != DEC_MEM_LOAD || fn.dec[0].rd != 8u) return false;
+  bool reaches_zero[64]{};
+  reaches_zero[start + 6u] = true;
+  for (uint32_t j = start; j; --j) {
+    const auto& v = fn.dec[j - 1u];
+    if (v.kind == DEC_B || v.kind == DEC_CBZ || v.kind == DEC_CBNZ ||
+        v.kind == DEC_TBZ || v.kind == DEC_TBNZ) {
+      if (v.target_idx < j || (v.target_idx > start && v.target_idx != start + 6u) ||
+          (v.kind != DEC_B && v.rd != 8u && v.rd != 0u)) return false;
+      reaches_zero[j - 1u] = reaches_zero[v.target_idx] ||
+          (v.kind != DEC_B && reaches_zero[j]);
+      continue;
+    }
+    const bool load = v.kind == DEC_MEM_LOAD && v.addr_mode == ADDR_UNSIGNED_OFFSET &&
+        !(v.flags & ~DEC_FLAG_SIGNED) && v.rn == 0u;
+    if (v.rd == 0u && v.width == 64u && !v.flags && v.rn == 0u &&
+        (v.kind == DEC_ADD_IMM || load)) {
+      if (reaches_zero[j]) return false;
+    } else if (!load || v.rd != 8u || v.width != 32u) return false;
+    reaches_zero[j - 1u] = reaches_zero[j];
+  }
+  return reaches_zero[0];
+}
+
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
@@ -4707,6 +4760,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         }
       }
     }
+    const bool guarded_fcvt = joined && guarded_fcvt_result(fn);
+    if (guarded_fcvt) {
+      prol_start = fn.word_count - 8u;
+      has_early_ret = true;
+      early_ret_idx = fn.word_count - 1u;
+    }
     if (prol_start >= fn.word_count) return 0u;
     bool is_preindex = false;
     uint8_t pre_rd = 0u, pre_rm = 0u;
@@ -4718,7 +4777,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     uint16_t saved_fp_off[8] = {};
     uint32_t prol_store_count = 0u;
     uint32_t prol_store_start = prol_start + 1u;
-    if (fn.dec[prol_start].kind == DEC_SP_ADD_IMM &&
+    if (guarded_fcvt) {
+      // The only frame storage is the verified pre/post-index FP/LR pair.
+      is_preindex = true;
+      base = -16;
+      prol_store_start = prol_start;
+      prol_store_count = 1u;
+      pre_rd = 29u;
+      pre_rm = 30u;
+    } else if (fn.dec[prol_start].kind == DEC_SP_ADD_IMM &&
         fn.dec[prol_start].imm_s <= -32 && fn.dec[prol_start].imm_s >= -512 &&
         (fn.dec[prol_start].imm_s % 16) == 0) {
       base = fn.dec[prol_start].imm_s;
@@ -4754,8 +4821,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       return 0u;
     }
     const int64_t F = -base;
-    bool found_fp_lr = false;
-    for (uint32_t i = prol_start + 1u; i < fn.word_count && i < prol_start + 12u; ++i) {
+    bool found_fp_lr = guarded_fcvt;
+    for (uint32_t i = prol_start + 1u; !found_fp_lr && i < fn.word_count && i < prol_start + 12u; ++i) {
       const auto& d = fn.dec[i];
       if (d.kind == DEC_STP && !d.subop && d.width == 64u && d.rn == 31u) {
         if (!d.flags && d.rd == 29u && d.rm == 30u && d.imm_s == F - 16) {
@@ -4834,7 +4901,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             post.rd != pre_rd || post.rm != pre_rm ||
             post.flags != (pre_is_fp ? DEC_FLAG_FP_SIMD : 0u))
           return false;
-        if (pre_is_fp) restored_fp_mask |= (1u << (pre_rd - 8u)) | (1u << (pre_rm - 8u));
+        if (guarded_fcvt) restored_fp_lr = true;
+        else if (pre_is_fp) restored_fp_mask |= (1u << (pre_rd - 8u)) | (1u << (pre_rm - 8u));
         else restored_mask |= (1u << pre_rd) | (1u << pre_rm);
         --non_wb_count;
       }
@@ -5273,7 +5341,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     out->resume_general = true;
     out->resume_stack_receiver = stack_receiver;
     out->resume_saved_gp = saved_mask;
-    out->resume_no_caller_stack = no_caller_stack;
+    out->resume_no_caller_stack = no_caller_stack && !guarded_fcvt;
     for (uint32_t r = 0u; r < 10u; ++r) out->resume_saved_off[r] = saved_off[r];
     return static_cast<uint32_t>(F);
   };

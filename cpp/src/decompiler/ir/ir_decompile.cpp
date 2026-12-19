@@ -1385,12 +1385,13 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   bool joined_has_early_ret = false;
   bool joined_has_bare_x0_load = false;
   JoinedQCopies q_copies{};
-  const bool joined_result = opaque_result && !single_fwd && !fn.ret_is_fp && !fn.hfa_count &&
+  const bool keep_s0 = opaque_result && guarded_fcvt_result(fn);
+  const bool joined_result = opaque_result && !single_fwd && (!fn.ret_is_fp || keep_s0) && !fn.hfa_count &&
       in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 && !in.swift_abi &&
       !(in.user_ctx && in.user_ctx->has_ret_type()) &&
-      joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
-                          &joined_reaches_entry, &joined_has_early_ret,
-                          &joined_has_bare_x0_load, &q_copies);
+      (keep_s0 || joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
+                                      &joined_reaches_entry, &joined_has_early_ret,
+                                      &joined_has_bare_x0_load, &q_copies));
   if (opaque_result && !joined_result && !single_fwd) return reject_opaque();
 
   // Scalar FP rounding is lowered to libm calls, but return inference does not
@@ -1444,6 +1445,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   if (joined_result) {
+    if (keep_s0 && (!table.resume_general || table.resume_bytes != 16u ||
+                    table.count != 1u || !table.sites || table.sites[0].has_proto ||
+                    table.sites[0].ret_only_bound)) return reject_opaque();
     bool has_icall_site = joined_has_blr;
     bool all_direct = !joined_has_blr && table.sites;
     if (!has_icall_site && table.sites) {
@@ -2255,6 +2259,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.forward_stack_receiver = table.resume_stack_receiver;
   backend_cfg.printer.forward_opaque_result = opaque_result && (!joined_result || table.resume_stack_receiver);
   backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;
+  backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
   backend_cfg.printer.forward_joined_result_keep_x0 =
       joined_result && joined_replaces_x0 && !table.resume_stack_receiver;
   if (in.word_count > 512u || fn.num_insts > 1024u) {

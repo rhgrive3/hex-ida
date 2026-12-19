@@ -209,6 +209,9 @@ struct SsaCallAbiTable {
   uint16_t resume_fp_pair_offs[4] = {};  // Exact SP-relative offset of each prologue FP STP pair.
 };
 
+// Both exits define S0 and leave all other result lanes at entry or last BL.
+bool guarded_fcvt_result(const SsaFunction& fn);
+
 // Value defined by call `call_id` in register `reg` (GP x0..x30 or FP v0..v31).
 // Returns kNoVal when the SSA IR does not (yet) model that definition.
 uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::abi::RegRef reg);

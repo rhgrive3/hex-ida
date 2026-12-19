@@ -1193,9 +1193,17 @@ class CPrinter {
       declaration_conflict_ = true;
       return;
     }
+    if (opts_.forward_joined_result_keep_s0 &&
+        (!opts_.forward_joined_result || opts_.forward_joined_result_keep_x0 ||
+         !func.resume_general || func.resume_bytes != 16u || func.resume_count != 1u ||
+         func.ret_type.kind != CTYPE_FLOAT || func.ret_type.ptr_depth ||
+         func.ret_type.width_bits != 32u)) {
+      declaration_conflict_ = true;
+      return;
+    }
     if (opts_.forward_joined_result && ((!func.resume_general && !func.resume_x8_general) ||
         !func.resume_sites || func.resume_count < 1u || opts_.forward_opaque_result ||
-        (!opts_.forward_joined_result_keep_x0 &&
+        (!opts_.forward_joined_result_keep_x0 && !opts_.forward_joined_result_keep_s0 &&
          (func.ret_type.kind != CTYPE_VOID || func.ret_type.ptr_depth)))) {
       declaration_conflict_ = true;
       return;
@@ -4525,8 +4533,9 @@ class CPrinter {
     // param_count <= 64u explicitly checked for resume_param_kind_/slot_[64].
     if (!f.resume_count || f.resume_count > 32u || f.param_count > 64u ||
         f.local_count + f.param_count > 512u ||
-        f.resume_bytes < 32u || f.resume_bytes > 512u || f.resume_bytes % 16u ||
-        f.arm64_stack_saved_fp || !opts_.emit_decls_at_top || f.degraded_to_goto)
+        f.resume_bytes < (opts_.forward_joined_result_keep_s0 ? 16u : 32u) ||
+        f.resume_bytes > 512u || f.resume_bytes % 16u || f.arm64_stack_saved_fp ||
+        !opts_.emit_decls_at_top || f.degraded_to_goto)
       return false;
     resume_extra_spill_bytes_ = 0u;
     resume_stack_alias_mask_ = GeneralLiveSet{};
@@ -5079,7 +5088,12 @@ class CPrinter {
       // #10016, test_opaque_joined_result. On the final C return,
       // the bank holds the last BLR on this path. The helper has
       // no right to overwrite a possible GP pair or HVA result.
-      if (opts_.forward_joined_result) {
+      if (opts_.forward_joined_result_keep_s0) {
+        // #10016, test_guarded_fcvt_result. S0 comes from the C float
+        // expression. Clear its upper lanes and restore the other results.
+        emit_c("        \"brk #0\\n2: ldp x0,x1,[sp]\\nldr q1,[sp,#112]\\n"
+               "ldp q2,q3,[sp,#128]\\nfmov s0,s0\\nadd sp,sp,#");
+      } else if (opts_.forward_joined_result) {
         // #10016 (1566/1668, test_joined_call_results_direct_guarded_field):
         // the helper returns the selected field in X0. Replaying the last
         // call's X0 would discard the null reload or the entry comparison.

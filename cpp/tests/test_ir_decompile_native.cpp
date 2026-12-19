@@ -8206,10 +8206,71 @@ static void test_resume_x8_phi_copies() {
   CHECK(!str_contains(res.text, res.text_len, "hex_bank[29] = (uint64_t)(v3);"));
 }
 
+// #10016, 826. An untyped BL's X0:X1 may be results even when FCVT S0,D0
+// supplies an FP result. The other exit sets S0 to zero and leaves X0 intact.
+static void test_guarded_fcvt_result() {
+  uint32_t words[] = {
+      0x39c09c08u,  // ldrsb w8,[x0,#39]
+      0x37f80088u,  // tbnz w8,#31,5
+      0x34000188u,  // cbz w8,14
+      0x91004000u,  // add x0,x0,#16
+      0x14000004u,  // b 8
+      0xb9401808u,  // ldr w8,[x0,#24]
+      0x34000108u,  // cbz w8,14
+      0xf9400800u,  // ldr x0,[x0,#16]
+      0xa9bf7bfdu,  // stp x29,x30,[sp,#-16]!
+      0x910003fdu,  // mov x29,sp
+      enc_bl(0x400),
+      0x1e624000u,  // fcvt s0,d0
+      0xa8c17bfdu,  // ldp x29,x30,[sp],#16
+      enc_ret(),
+      0x1e2703e0u,  // fmov s0,wzr
+      enc_ret(),
+  };
+  auto run = [&](bool expect_ok) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "guarded_fcvt";
+    in.name_len = 12u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!expect_ok) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(st == HEX_OK && res.validate.ok);
+    CHECK(str_contains(res.text, res.text_len, "v2 = v7;"));
+    CHECK(str_contains(res.text, res.text_len, "v2 = v4;"));
+    CHECK(str_contains(res.text, res.text_len, "return (float)"));
+    CHECK(str_contains(res.text, res.text_len, "return 0.0f"));
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]\\nldr q1,[sp,#112]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q2,q3,[sp,#128]"));
+    CHECK(str_contains(res.text, res.text_len, "fmov s0,s0"));
+  };
+  run(true);
+  const auto mutate = [&](uint32_t i, uint32_t replacement) {
+    const uint32_t save = words[i];
+    words[i] = replacement;
+    run(false);
+    words[i] = save;
+  };
+  mutate(12, 0xa8c27bfdu);  // SP mismatch
+  mutate(4, 0x1400000au);   // changed X0 reaches no-call return
+  mutate(14, 0x1e270100u);  // FMOV S0,W8, not guaranteed zero for other guards
+}
+
 int main() {
   test_forwarded_receiver_result();
   test_nullable_receiver_dispatch();
   test_joined_call_results_q_copy();
+  test_guarded_fcvt_result();
   test_resume_x8_phi_copies();
   test_joined_call_results_direct_guarded_field();
   test_backend_oom_never_misclassified_as_structure();
