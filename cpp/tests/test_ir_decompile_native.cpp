@@ -8097,9 +8097,82 @@ static void test_forwarded_receiver_result() {
   reject(25u, 0xa9415ff7u);  // mismatched restore
 }
 
+// #10016 (1322/2313). Each optional call replaces all result lanes. On a
+// copy path, only the loaded Q lane replaces the entry/last-call bank.
+static void test_joined_call_results_q_copy() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  uint32_t words[] = {
+      0xa9bd57f6u, 0xa9014ff4u, 0xa9027bfdu, 0x910083fdu, // frame
+      0xaa0103f3u, 0xaa0003f5u, 0xd2800408u, 0xd503201fu, // x19 = dst, x21 = src
+      0xaa0103f4u, 0xf8008688u,                           // header, advance x20
+      0x39c07c08u, 0x37f800c8u,                           // tag test
+      0x3cc082a0u, 0xf84182a8u, 0xf9000a88u, 0x3d800280u, // copy Q0 and X8
+      0x14000004u, 0xa9408aa1u, 0xaa1403e0u, 0x9400006du, // or call
+      0x39c0dea8u, 0x37f800c8u,
+      0x3cc202a0u, 0xf84302a8u, 0xf8030268u, 0x3c820260u,
+      0x14000004u, 0xa9420aa1u, 0x91008260u, 0x94000063u,
+      0x39c13ea8u, 0x37f800c8u,
+      0x3cc382a0u, 0xf84482a8u, 0xf8048268u, 0x3c838260u,
+      0x14000004u, 0xa9438aa1u, 0x9100e260u, 0x94000059u,
+      0xa9427bfdu, 0xa9414ff4u, 0xa8c357f6u, enc_ret(),
+  };
+  const uint32_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result res{};
+  auto check_copy = [&](const char* last_write) {
+    CHECK(run_decompile(words, n, "joined_q_copy", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    const auto load = c.rfind(" = __hex_a64_load_q(");
+    const auto mirror = c.rfind(last_write);
+    CHECK(load != std::string::npos && mirror != std::string::npos && load < mirror);
+    CHECK(mirror < c.rfind("__hex_a64_store_q("));
+    CHECK(c.find("2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+  };
+  check_copy("__builtin_memcpy(&hex_bank[22]");
+  words[32] |= 3u;
+  words[35] |= 3u;
+  check_copy("__builtin_memcpy(&hex_bank[28]");
+  words[32] &= ~3u;
+  words[35] &= ~3u;
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    CHECK(run_decompile(words, n, "joined_q_negative", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+    words[at] = saved;
+  };
+  reject(32u, 0x3cc382c0u);  // Unwritten X22 base.
+  reject(32u, 0x3cc38020u);  // Caller-clobbered X1 base.
+  reject(32u, 0x3cc386a0u);  // Post-index writeback.
+  reject(32u, 0xfc4382a0u);  // Partial D load.
+  reject(35u, 0xd503201fu);  // Missing consuming store.
+  reject(34u, 0x4e183c01u);  // UMOV overwrites X1.
+  reject(34u, 0x4e183c28u);  // UMOV reads untouched Q1.
+  words[34] = 0x4e183c08u;  // UMOV writes X8 only.
+  check_copy("__builtin_memcpy(&hex_bank[22]");
+}
+
 int main() {
   test_forwarded_receiver_result();
   test_nullable_receiver_dispatch();
+  test_joined_call_results_q_copy();
   test_joined_call_results_direct_guarded_field();
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();

@@ -16,19 +16,28 @@ static constexpr uint32_t kMaxAstWalkDepth = 128u;
 static constexpr uint64_t kSysRegFpcr = 0xda20u;
 static constexpr uint64_t kSysRegFpsr = 0xda21u;
 
+// #10016, test_joined_call_results_q_copy. Each id must receive the same
+// write-site tag used by the resumable frame planner for a full Q assignment.
+struct JoinedQCopies {
+  static constexpr uint32_t kCapacity = 16u;
+  uint32_t ids[kCapacity];
+  uint32_t count = 0u;
+};
+
 // #10016, test_opaque_joined_result (2340), test_joined_call_results_r14_h3_h1a.
 // After either constructor, optional releases may replace the result. Walk every
 // reachable path backwards from RET to its last BL using an arena-backed worklist
 // and visited array (zero bit-shifts on block indices, UB-free for >64 blocks and
 // >32 calls). A skip edge may preserve that BL's result, but cannot invent one from
-// an incoming register or alter any of X0:X1, Q0..Q3. Only the frame planner can
-// authorize the restores.
+// an incoming register or alter X0:X1, Q0..Q3 without an explicit SSA X0 or
+// Q write-site restoration plan. Only the frame planner can authorize restores.
 static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn,
                                 bool* out_has_blr = nullptr,
                                 bool* out_replaces_x0 = nullptr,
                                 bool* out_reaches_entry = nullptr,
                                 bool* out_has_early_ret = nullptr,
-                                bool* out_has_bare_x0_load = nullptr) {
+                                bool* out_has_bare_x0_load = nullptr,
+                                JoinedQCopies* q_copies = nullptr) {
   if (out_has_blr) *out_has_blr = false;
   if (out_replaces_x0) *out_replaces_x0 = false;
   if (out_reaches_entry) *out_reaches_entry = false;
@@ -100,18 +109,21 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   // 4354 `ldr x0, [x19, #6040]`, 2494 `ldr x0, [x20]`) has a complete
   // in-function SSA provenance with no unwritten OP_CALLEE_SAVED or
   // OP_CALL_CLOBBER root (preserving R15 Neg 6 unwritten-x19 rejection).
-  auto has_proven_load_base = [&](uint32_t blk, uint64_t load_pc) -> bool {
+  auto has_proven_load_base = [&](uint32_t blk, uint64_t load_pc,
+                                 uint32_t* q_id = nullptr) -> bool {
     uint32_t load_id = kNoVal;
     for (uint32_t k = 0u; k < fn.num_insts; ++k) {
       const auto& ins = fn.insts[k];
       if (!ins.dead && ins.block == blk && ins.pc == load_pc &&
-          ins.op == OP_MEM_LOAD && ins.reg_class == REG_CLASS_GP &&
-          ins.width == 64u) {
+          ins.op == OP_MEM_LOAD &&
+          ins.reg_class == (q_id ? REG_CLASS_VEC : REG_CLASS_GP) &&
+          ins.width == (q_id ? 128u : 64u)) {
         if (load_id != kNoVal) return false;
         load_id = k;
       }
     }
     if (load_id == kNoVal) return false;
+    if (q_id) *q_id = load_id;
     const uint32_t addr_id = fn.insts[load_id].src0;
     if (addr_id >= fn.num_insts) return false;
     uint32_t q[64];
@@ -136,6 +148,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         case OP_NOP:
           return false;
         case OP_PARAM:
+          if (q_id && ins.reg_class != REG_CLASS_GP) return false;
           if (ins.reg_class == REG_CLASS_GP && ins.imm > 7u) return false;
           break;
         case OP_CONST:
@@ -151,11 +164,17 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         case OP_ZEXT:
           if (!push(ins.src0)) return false;
           break;
+        case OP_SHL:
+          if (!q_id || ins.src1 >= fn.num_insts ||
+              fn.insts[ins.src1].op != OP_CONST || fn.insts[ins.src1].imm != 4u)
+            return false;  // A Q index scaled by the full 16-byte element size.
+          [[fallthrough]];
         case OP_ADD:
         case OP_SUB:
           if (!push(ins.src0) || !push(ins.src1)) return false;
           break;
         case OP_PHI: {
+          if (q_id) return false;
           if (ins.phi_cnt == 0u || !fn.phi_args) return false;
           for (uint32_t pi = 0u; pi < ins.phi_cnt; ++pi) {
             if (!push(fn.phi_args[ins.phi_off + pi].val)) return false;
@@ -163,6 +182,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           break;
         }
         case OP_SELECT:
+          if (q_id) return false;
           if (!push(ins.src1) || !push(ins.src2)) return false;
           break;
         default:
@@ -182,6 +202,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   while (wh < wt) {
     const uint32_t b = work[wh++];
     bool found = false;
+    uint32_t pending_q_reads = 0u;
     for (uint32_t i = fn.blk_end[b]; i > fn.blk_start[b]; --i) {
       const auto& d = fn.dec[i - 1u];
       // #10016 (R15 Role B, test_joined_call_results_r15_b_m1):
@@ -242,6 +263,30 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
             const bool ok_fp = d.flags == DEC_FLAG_FP_SIMD &&
                                d.rd >= 8u && d.rd <= 15u;
             if (!ok_gp && !ok_fp) return false;
+            break;
+          }
+          // #10016 (1322, 2313), test_joined_call_results_q_copy. A full
+          // Q load consumed by a live same-block store is materialized even
+          // when there is no subsequent call. Require a proven address and
+          // mirror the loaded bits at the definition, never by reloading.
+          if (q_copies && d.flags == DEC_FLAG_FP_SIMD && d.width == 128u &&
+              d.rd < 4u && (d.addr_mode == ADDR_UNSIGNED_OFFSET ||
+                            d.addr_mode == ADDR_UNSCALED || d.addr_mode == ADDR_REG_OFFSET)) {
+            uint32_t id = kNoVal;
+            if (q_copies->count >= JoinedQCopies::kCapacity ||
+                !has_proven_load_base(b, d.pc, &id)) return false;
+            bool stored = false;
+            for (uint32_t k = id + 1u; k < fn.num_insts; ++k) {
+              const auto& use = fn.insts[k];
+              if (!use.dead && use.block == b && use.op == OP_MEM_STORE &&
+                  use.width == 128u && use.src1 == id && use.pc > d.pc) {
+                stored = true;
+                break;
+              }
+            }
+            if (!stored) return false;
+            q_copies->ids[q_copies->count++] = id;
+            pending_q_reads &= ~(1u << d.rd);
             break;
           }
           if (d.flags & DEC_FLAG_FP_SIMD) {
@@ -383,6 +428,16 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           // #10016 (R14 H2-A, 1289, test_joined_call_results_r14_h2a):
           // FCMP/FCMPE updates NZCV flags only and writes no GPR/FPR.
           break;
+        case DEC_SIMD_UMOV: {
+          // #10016 (2313): extracting an entire D lane writes only the
+          // scratch/callee-saved destination, never the source vector.
+          if (!q_copies || d.flags != DEC_FLAG_FP_SIMD || d.width != 64u ||
+              d.aux != 64u || d.rn >= 4u || d.rd < 8u || d.rd > 28u) return false;
+          // Require the same-block copy before this read, with no
+          // intervening calls or unsupported vector assignments.
+          pending_q_reads |= 1u << d.rn;
+          break;
+        }
         case DEC_FP_MOV:
           // #10016 (R14 H2-A, 2313, test_joined_call_results_r14_h2a):
           // Allow only FP->GP FMOV into scratch/callee-saved x8..x28
@@ -407,6 +462,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         default: return false;
       }
     }
+    if (pending_q_reads) return false;
     if (found) continue;
     if (pre_prol_guard[b]) {
       saw_early_ret = true;
@@ -1328,12 +1384,13 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   bool joined_reaches_entry = false;
   bool joined_has_early_ret = false;
   bool joined_has_bare_x0_load = false;
+  JoinedQCopies q_copies{};
   const bool joined_result = opaque_result && !single_fwd && !fn.ret_is_fp && !fn.hfa_count &&
       in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 && !in.swift_abi &&
       !(in.user_ctx && in.user_ctx->has_ret_type()) &&
       joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
                           &joined_reaches_entry, &joined_has_early_ret,
-                          &joined_has_bare_x0_load);
+                          &joined_has_bare_x0_load, &q_copies);
   if (opaque_result && !joined_result && !single_fwd) return reject_opaque();
 
   // Scalar FP rounding is lowered to libm calls, but return inference does not
@@ -1421,6 +1478,30 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                                 table.resume_stack_receiver || fn.ret_width != 64u)) ||
         !table.resume_bytes || table.count < 1u || !table.sites || !fn.has_ret_val)
       return reject_opaque();
+    if (q_copies.count) {
+      // Only the general X8 wrapper snapshots/restores the entire Q bank
+      // on entry, after calls and on return. Retain all existing write tags.
+      if (!table.resume_x8_general || table.resume_stack_receiver ||
+          !table.resume_writes || table.resume_inst_count != fn.num_insts)
+        return reject_opaque();
+      auto* writes = scratch_arena.alloc<uint8_t>(fn.num_insts);
+      if (!writes) {
+        out->status = HEX_ERR_OOM;
+        out->failed_stage = IRV2_OOM;
+        return HEX_ERR_OOM;
+      }
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) writes[i] = table.resume_writes[i];
+      for (uint32_t i = 0u; i < q_copies.count; ++i) {
+        const uint32_t id = q_copies.ids[i];
+        const auto& load = fn.insts[id];
+        const uint64_t offset = load.pc - fn.base_addr;
+        if (load.dead || offset % 4u || offset / 4u >= fn.word_count) return reject_opaque();
+        const auto tag = static_cast<uint8_t>(0x40u | fn.dec[offset / 4u].rd);
+        if (writes[id] && writes[id] != tag) return reject_opaque();
+        writes[id] = tag;
+      }
+      table.resume_writes = writes;
+    }
     if (joined_replaces_x0) {
       bool any_ret = false;
       for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
