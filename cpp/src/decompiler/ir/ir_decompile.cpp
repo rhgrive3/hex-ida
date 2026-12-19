@@ -1749,11 +1749,15 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   JoinedGpTags gp_tags{};
   const bool scaled_s0 = opaque_result && fn.ret_is_fp && fn.ret_width == 32u &&
       scaled_call_return_block(fn) != kNoVal;
+  uint32_t saved_count = 0u;
+  const uint32_t saved_block = opaque_result && fn.fp_returns
+      ? saved_double_result_block(fn, &saved_count) : kNoVal;
+  const auto* saved = saved_block != kNoVal ? &fn.fp_returns[saved_block] : nullptr;
   const bool keep_s0 = scaled_s0 || (opaque_result && guarded_fcvt_result(fn));
   const bool joined_result = opaque_result && !single_fwd && (!fn.ret_is_fp || keep_s0) && !fn.hfa_count &&
       in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 && !in.swift_abi &&
       !(in.user_ctx && in.user_ctx->has_ret_type()) &&
-      (keep_s0 || gp_literals || joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
+      (saved || keep_s0 || gp_literals || joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
                                       &joined_reaches_entry, &joined_has_early_ret,
                                       &joined_has_bare_x0_load, &joined_writes, s_pair));
   if (opaque_result && !joined_result && !single_fwd) return reject_opaque();
@@ -1911,6 +1915,59 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
           fn.insts[table.sites[0].call_inst_id].pc + 8u != joined_writes.physical_error_test ||
           fn.insts[table.sites[1].call_inst_id].op != OP_CALL) return reject_opaque();
       table.error_test_pc = joined_writes.physical_error_test;
+    }
+    // #10016, test_saved_double_results. Tag each actual definition in
+    // the final block for zero-extending writes to the captured Q bank.
+    // Existing X0:X1 and untouched Q lanes belong to the final BL.
+    if (saved) {
+      if (!all_direct || !table.resume_x8_general || table.resume_stack_receiver ||
+          table.resume_result_x1_offset || table.error_slot || !table.resume_fp_pair_count ||
+          !table.resume_writes || table.resume_inst_count != fn.num_insts ||
+          saved->count != saved_count || saved->width != 64u) return reject_opaque();
+      auto* writes = scratch_arena.alloc<uint8_t>(fn.num_insts);
+      if (!writes) {
+        out->status = HEX_ERR_OOM;
+        out->failed_stage = IRV2_OOM;
+        return HEX_ERR_OOM;
+      }
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) writes[i] = table.resume_writes[i];
+      uint32_t end = fn.word_count - 1u;
+      while (end && fn.dec[end - 1u].kind == DEC_LDP) --end;
+      if (end < saved_count) return reject_opaque();
+      for (uint32_t j = 0u; j < saved_count; ++j) {
+        const uint32_t id = saved->ids[j];
+        if (id >= fn.num_insts || writes[id]) return reject_opaque();
+        const auto& v = fn.insts[id];
+        if (v.dead || v.block != saved_block || v.width != 64u || v.reg_class != REG_CLASS_VEC ||
+            v.pc != fn.dec[end - saved_count + j].pc ||
+            v.op != (j ? OP_FP_MOV : OP_FP_ADD)) return reject_opaque();
+        writes[id] = static_cast<uint8_t>(0x50u | j);
+      }
+      table.resume_writes = writes;
+      for (uint32_t i = 0u; i < table.count; ++i) {
+        auto& site = table.sites[i];
+        if (site.has_proto || site.ret_only_bound) return reject_opaque();
+        if (saved_count != 2u || !(site.resume_extra_gp_mask & 1u)) continue;
+        const uint32_t src = site.resume_extra_gp_vals[0];
+        if (src >= fn.num_insts) return reject_opaque();
+        const auto& def = fn.insts[src];
+        if (def.op != OP_CALL) continue;
+        // #10016 (3654). BL; FMOV; FADD; BL passes the first BL's
+        // physical X0 through unchanged. The scalar result in D0 cannot
+        // simultaneously define a GP local. Retain bank[0] directly.
+        const auto& call = fn.insts[site.call_inst_id];
+        if (def.dead || def.block != call.block || call.pc <= def.pc ||
+            call.pc < fn.base_addr || def.pc < fn.base_addr || ((call.pc - fn.base_addr) % 4u) ||
+            ((def.pc - fn.base_addr) % 4u) || (call.pc - fn.base_addr) / 4u >= fn.word_count)
+          return reject_opaque();
+        for (uint64_t pc = def.pc + 4u; pc < call.pc; pc += 4u) {
+          const auto& d = fn.dec[(pc - fn.base_addr) / 4u];
+          if (d.width != 64u || d.rd < 8u || d.rd > 15u ||
+              !((d.kind == DEC_FP_MOV && d.subop == FP_MOV_IMM) ||
+                (d.kind == DEC_FP_BINOP && d.subop == FP_ADD))) return reject_opaque();
+        }
+        site.resume_extra_gp_mask &= 0xfeu;
+      }
     }
     if (joined_writes.count || joined_writes.paired_x1 != kNoVal ||
         joined_writes.updated_x0 != kNoVal) {
@@ -2739,6 +2796,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.joined_tagged_x0 = joined_result && joined_writes.tagged_x0;
   backend_cfg.printer.joined_gp_tags = gp_literals ? &gp_tags : nullptr;
   backend_cfg.printer.restore_entry_x1_site = restore_entry_x1;
+  backend_cfg.printer.joined_d_count = static_cast<uint8_t>(saved_count);
   backend_cfg.printer.joined_s_pair_offset = joined_result ? s_pair : 0u;
   backend_cfg.printer.forward_joined_result_keep_x0 =
       joined_result && joined_replaces_x0 && !table.resume_stack_receiver;

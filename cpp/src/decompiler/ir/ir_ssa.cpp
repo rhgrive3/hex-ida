@@ -2524,6 +2524,68 @@ uint32_t scaled_call_return_block(const SsaFunction& fn, const uint32_t* v0_root
   return b;
 }
 
+// #10016 (2029, 3654), test_saved_double_results. A final untyped BL
+// leaves X0:X1 live alongside a reconstructed pair or quartet of doubles.
+// Restrict the entire suffix to the same block. D0 is adjusted by a
+// literal or by a load after a comparison of two saved doubles. All
+// higher lanes are copied from saved registers or untouched by the suffix.
+uint32_t saved_double_result_block(const SsaFunction& fn, uint32_t* count) {
+  if (!count) return kNoVal;
+  if (!fn.ret_abi_ambiguous || fn.ret_is_fp || !fn.has_ret_val || fn.hfa_count ||
+      fn.num_call_snaps < 2u || !fn.dec || !fn.blk_end || !fn.blk_start ||
+      !fn.terms || !fn.cfg.reachable_mask || fn.word_count < 8u) return kNoVal;
+  uint32_t b = kNoVal;
+  for (uint32_t i = 0; i < fn.num_blocks; ++i) {
+    if (!fn.cfg.reachable_mask[i]) continue;
+    if (fn.terms[i].op == TERM_TAILCALL) return kNoVal;
+    if (fn.terms[i].op != TERM_RET) continue;
+    if (b != kNoVal) return kNoVal;
+    b = i;
+  }
+  if (b == kNoVal || fn.blk_end[b] != fn.word_count) return kNoVal;
+  uint32_t end = fn.word_count - 1u;
+  if (fn.dec[end].kind != DEC_RET || fn.dec[end].rn != 30u) return kNoVal;
+  uint32_t restored = 0u;
+  while (end && fn.dec[end - 1u].kind == DEC_LDP) {
+    const auto& d = fn.dec[--end];
+    if (d.width != 64u || d.rn != 31u) return kNoVal;
+    if (d.flags == DEC_FLAG_FP_SIMD && d.rd >= 8u && d.rd <= 15u &&
+        d.rm >= 8u && d.rm <= 15u) restored |= (1u << d.rd) | (1u << d.rm);
+    else if (d.flags || d.rd < 19u || d.rd > 30u || d.rm < 19u || d.rm > 30u)
+      return kNoVal;
+  }
+  if (end < 7u || fn.blk_start[b] > end - 7u) return kNoVal;
+  const auto* t = fn.dec + (end - 7u);
+  const auto saved = [&](uint32_t r) { return r < 16u && (restored & (1u << r)); };
+  const auto add = [](const DecInsn& d) {
+    return d.kind == DEC_FP_BINOP && d.subop == FP_ADD && d.width == 64u && d.rd == 0u;
+  };
+  const auto move = [&](const DecInsn& d, uint32_t r) {
+    return d.kind == DEC_FP_MOV && d.subop == FP_MOV_REG && d.width == 64u &&
+           d.rd == r && saved(d.rn);
+  };
+  if (t[0].kind != DEC_BL) return kNoVal;
+  if (t[1].kind == DEC_MOVZ && t[1].width == 64u && t[1].rd == 8u &&
+      t[2].kind == DEC_FP_MOV && t[2].subop == FP_MOV_FROM_GP &&
+      t[2].width == 64u && t[2].rn == 8u && t[2].rd == 0u &&
+      add(t[3]) && saved(t[3].rn) && t[3].rm == 0u &&
+      move(t[4], 1u) && move(t[5], 2u) && move(t[6], 3u)) {
+    *count = 4u;
+    return b;
+  }
+  if (t[1].kind == DEC_FP_CMP && t[1].width == 64u && saved(t[1].rn) && saved(t[1].rm) &&
+      t[2].kind == DEC_FP_CSEL && t[2].width == 64u && t[2].rd == 0u &&
+      saved(t[2].rn) && saved(t[2].rm) && t[3].kind == DEC_ADRP && t[3].rd == 8u &&
+      t[4].kind == DEC_MEM_LOAD && t[4].flags == DEC_FLAG_FP_SIMD &&
+      t[4].addr_mode == ADDR_UNSIGNED_OFFSET && t[4].width == 64u &&
+      t[4].rn == 8u && t[4].rd == 1u && add(t[5]) && !t[5].rn && t[5].rm == 1u &&
+      move(t[6], 1u)) {
+    *count = 2u;
+    return b;
+  }
+  return kNoVal;
+}
+
 HexStatus build_arm64_ssa(
     hex::Arena& arena,
     const uint32_t* words,
@@ -9669,6 +9731,23 @@ HexStatus build_arm64_ssa(
         out->ret_is_fp = true;
         out->ret_width = 32u;
         out->terms[b].val = ret_vec[b];
+      }
+    }
+    // #10016, test_saved_double_results. Preserve the final D values
+    // through DCE without inferring a public HFA return type.
+    if (infer_local_hfa && out->fp_returns && out->ret_abi_ambiguous) {
+      uint32_t count = 0u;
+      const auto b = saved_double_result_block(*out, &count);
+      if (b != kNoVal) {
+        FpReturnCandidates pieces{};
+        pieces.width = 64u;
+        for (uint32_t j = 0u; j < count; ++j) {
+          const auto id = j ? ret_vec_hi[b * 3u + j - 1u] : ret_vec[b];
+          if (id >= out->num_insts || out->insts[id].width != 64u ||
+              out->insts[id].op != (j ? OP_FP_MOV : OP_FP_ADD)) break;
+          pieces.ids[pieces.count++] = id;
+        }
+        if (pieces.count == count) out->fp_returns[b] = pieces;
       }
     }
     // Label the selected FP candidate after installing its roots. Taking

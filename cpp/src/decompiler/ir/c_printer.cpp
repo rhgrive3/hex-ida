@@ -1241,6 +1241,14 @@ class CPrinter {
       declaration_conflict_ = true;
       return;
     }
+    if (opts_.joined_d_count &&
+        (!opts_.forward_joined_result || !func.resume_x8_general || !func.resume_fp_pair_count ||
+         (opts_.joined_d_count != 2u && opts_.joined_d_count != 4u) ||
+         opts_.forward_joined_result_keep_s0 || opts_.forward_joined_result_keep_x0 ||
+         opts_.joined_s_pair_offset || opts_.joined_gp_tags)) {
+      declaration_conflict_ = true;
+      return;
+    }
     if (opts_.joined_gp_tags &&
         (!opts_.forward_joined_result || !func.resume_general || func.resume_bytes != 16u ||
          func.resume_saved_gp || func.resume_count > 8u || opts_.forward_joined_result_keep_s0 ||
@@ -3704,6 +3712,19 @@ class CPrinter {
             site.gp_arg_count > 8u || rhs->arg_count < site.gp_arg_count ||
             (site.has_result_offset && site.result_offset >= f.resume_bytes - save_bytes))
           return false;
+        // #10016, test_saved_double_results. These four locals are
+        // defined at the resume label. Never spill them as live inputs.
+        if (site.saved_d) {
+          if (opts_.joined_d_count != 4u || !lhs || site.is_tail || site.indirect) return false;
+          for (uint32_t k = 0; k < 4u; ++k) {
+            if (!site.saved_d[k]) return false;
+            const int32_t v = var_idx(site.saved_d[k]);
+            if (v < 0 || site.saved_d[k]->type.ptr_depth ||
+                site.saved_d[k]->type.kind != CTYPE_FLOAT ||
+                site.saved_d[k]->type.width_bits != 64u) return false;
+            live.clear(static_cast<uint32_t>(v));
+          }
+        }
         const int32_t occ = find_or_add_occ(s, id - 1u);
         if (occ < 0) return false;
         const uint32_t sidx = id - 1u;
@@ -4678,6 +4699,13 @@ class CPrinter {
         const auto& decl = cur_func_->locals[v - cur_func_->param_count];
         emit_indent(indent); emit_sv(decl.name); emit_c(" = ");
         emit_expr(resume_remat_expr_[v], depth + 1u); emit_c(";\n");
+      }
+      if (site.saved_d) {
+        for (uint32_t k = 0; k < 4u; ++k) {
+          emit_indent(indent);
+          emit_c("__builtin_memcpy(&"); emit_expr(site.saved_d[k], depth + 1u);
+          emit_c(", &"); field(22u + k * 2u); emit_c(", 8);\n");
+        }
       }
       if (lhs) {
         emit_indent(indent);
@@ -8072,6 +8100,16 @@ typedef struct {
           emit_c(", (const void*)(uintptr_t)(");
           emit_expr(addr, depth + 1u);
           emit_c("), 8)");
+        // #10016 (3654), test_saved_double_results. At -O2 the compiler
+        // can exchange the two FADD operands, changing which NaN payload
+        // reaches D0. Keep this final addition in architectural order.
+        } else if (opts_.joined_d_count && s->resume_write == 0x50u &&
+            r && r->kind == CEXPR_BINARY && r->op == CBIN_ADD && l &&
+            !l->type.ptr_depth && l->type.kind == CTYPE_FLOAT && l->type.width_bits == 64u) {
+          emit_c("__asm__(\"fadd %d0,%d1,%d2\" : \"=w\"(");
+          emit_expr(l, depth + 1u); emit_c(") : \"w\"((double)(");
+          emit_expr(r->lhs, depth + 1u); emit_c(")), \"w\"((double)(");
+          emit_expr(r->rhs, depth + 1u); emit_c(")))");
         } else {
           emit_child_expr(l, expr_precedence(l) < 14u, depth);
           emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));

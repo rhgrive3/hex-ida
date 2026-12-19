@@ -9363,6 +9363,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     ++extra_call_ret_cap;
   }
+  uint32_t d4_site = kNoVal;
+  uint32_t d4_ids[4]{};
   {
     LoweringCtx probe{};
     probe.insts = input.insts;
@@ -9490,7 +9492,30 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           }
         }
         const bool x0_live = (use_counts[i] > 0u);
-        if (fp_mask != 0u && !x0_live && gp_mask == 0u) {
+        // #10016 (2029), test_saved_double_results. X0 and four low D
+        // pieces are live together. Each D must be consumed exactly once
+        // by a 64-bit save in the same block, immediately after the BL.
+        if (config.printer.joined_d_count == 4u && x0_live && !gp_mask && fp_mask == 15u &&
+            site && !site->has_proto && !site->ret_only_bound &&
+            input.call_abi->resume_x8_general && config.printer.forward_joined_result) {
+          if (d4_site != kNoVal) { ++res.unhandled_op_count; return res; }
+          d4_site = static_cast<uint32_t>(site - input.call_abi->sites);
+          for (uint32_t j = 0; j < 4u; ++j) {
+            const auto id = fp_ids[j];
+            bool saved = false;
+            for (uint32_t v = id + 1u; v < inst_count; ++v) {
+              const auto& save = input.insts[v];
+              if (!save.dead && save.block == ins.block && save.pc == ins.pc + (j + 1u) * 4u &&
+                  save.op == OP_FP_MOV && save.subop == FP_MOV_REG && save.width == 64u &&
+                  save.src0 == id) { saved = true; break; }
+            }
+            if (!saved || use_counts[id] != 1u) { ++res.unhandled_op_count; return res; }
+            d4_ids[j] = id;
+            materialized[id] = 1u;
+            if (!upgraded_var_types_map.set(scratch_arena, id, CType::f(64u), &upgraded_oom))
+              upgraded_oom = true;
+          }
+        } else if (fp_mask != 0u && !x0_live && gp_mask == 0u) {
           uint8_t max_v = 0u;
           for (uint8_t r = 0u; r < 4u; ++r) {
             if (fp_mask & (1u << r)) max_v = r;
@@ -9998,9 +10023,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   const bool resume_frame = !config.display_abi_gaps && input.call_abi && frame_size &&
       input.call_abi->resume_bytes == frame_size && !private_stack_bytes &&
       (!recursive_entry || (input.call_abi->resume_x8_general && input.call_abi->resume_no_caller_stack));
+  if (config.printer.joined_d_count == 4u && (!resume_frame || d4_site == kNoVal)) {
+    ++res.unhandled_op_count;
+    return res;
+  }
   if (resume_frame) {
     lctx.resume_sites = builder.alloc_zero<CResumeSite>(input.call_abi->count);
     if (!lctx.resume_sites) { res.arena_oom = true; return res; }
+    if (d4_site != kNoVal) {
+      auto& step = lctx.resume_sites[d4_site];
+      step.saved_d = builder.alloc_zero<const CExpr*>(4u);
+      if (!step.saved_d) { res.arena_oom = true; return res; }
+      for (uint32_t j = 0u; j < 4u; ++j) {
+        const auto& ins = input.insts[d4_ids[j]];
+        step.saved_d[j] = lctx.make_var_for_inst(d4_ids[j], ins.pc, ins.block);
+      }
+    }
   }
   uint8_t* callee_in_used = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, kSlotV0 + 32u);
   CType* callee_in_types = hex::arena_alloc_zeroed<CType>(scratch_arena, kSlotV0 + 32u);

@@ -8301,6 +8301,76 @@ static void test_resume_x8_phi_copies() {
   CHECK(!str_contains(res.text, res.text_len, "hex_bank[29] = (uint64_t)(v3);"));
 }
 
+// #10016 (2029, 3654). The GP pair stays live alongside a recomputed
+// prefix of double lanes even across intervening untyped cleanup calls.
+static void test_saved_double_results() {
+  uint32_t quartet[] = {
+      0x6dbb2bebu, 0x6d0123e9u, 0xa90257f6u, 0xa9034ff4u, 0xa9047bfdu, 0x910103fdu,
+      0xaa0003f3u, enc_bl(0x200),                            // x19 = x0; call
+      0x1e60400bu, 0x1e604028u, 0x1e604049u, 0x1e60406au,  // D0..3 to D11,8,9,10
+      0xb5000053u, enc_bl(0x240), enc_bl(0x280),             // conditional cleanup
+      0xd2f80888u, 0x9e670100u, 0x1e602960u,                 // d0 = d11 + -40
+      0x1e604101u, 0x1e604122u, 0x1e604143u,                 // restore d1..d3
+      0xa9447bfdu, 0xa9434ff4u, 0xa94257f6u, 0x6d4123e9u, 0x6cc52bebu, enc_ret(),
+  };
+  uint32_t pair[] = {
+      0x6dba2bebu, 0x6d0123e9u, 0xa9025ff8u, 0xa90357f6u, 0xa9044ff4u, 0xa9057bfdu,
+      0x910143fdu, 0xaa0003f3u, 0x92f00208u, 0x9e670108u, 0xd2e80888u, 0x9e670109u,
+      enc_bl(0x400), 0x1e67100au, 0x1e6a280bu, enc_bl(0x440),  // forward X0; d11 = d0 + 24
+      0xaa1303e0u, enc_bl(0x480), 0xaa0003f3u, enc_bl(0x4c0),
+      0x1e6a2808u, 0xaa1303e0u, enc_bl(0x500),                // d8 = d0 + d10; cleanup
+      0x1e682160u, 0x1e6b4d00u, 0xf0006b88u, 0xfd45d501u,    // fcmp; fcsel; load d1
+      0x1e612800u, 0x1e604121u,                              // d0 += d1; d1 = d9
+      0xa9457bfdu, 0xa9444ff4u, 0xa94357f6u, 0xa9425ff8u, 0x6d4123e9u, 0x6cc62bebu, enc_ret(),
+  };
+  auto run = [](const auto& words, uint32_t count) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "saved_d";
+    in.name_len = 7u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!count) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(st == HEX_OK && res.validate.ok);
+    CHECK(str_contains(res.text, res.text_len, "2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#176]"));
+    CHECK(str_contains(res.text, res.text_len, "fadd %d0,%d1,%d2"));
+    CHECK(str_contains(res.text, res.text_len, "__builtin_memcpy(&hex_bank[22], &"));
+    CHECK(str_contains(res.text, res.text_len, "hex_bank[25] = 0;"));
+    if (count == 4u) {
+      CHECK(str_contains(res.text, res.text_len, ", &hex_bank[28], 8);"));
+      CHECK(str_contains(res.text, res.text_len, "hex_bank[29] = 0;"));
+    } else {
+      CHECK(!str_contains(res.text, res.text_len, "hex_bank[29] = 0;"));
+      CHECK(str_contains(res.text, res.text_len, "40.0;"));
+    }
+  };
+  run(quartet, 4u);
+  run(pair, 2u);
+  auto reject = [&](auto& words, uint32_t index, uint32_t replacement) {
+    const uint32_t saved = words[index];
+    words[index] = replacement;
+    run(words, 0u);
+    words[index] = saved;
+  };
+  reject(quartet, 8u, 0x1e60402bu);   // first save reads D1 instead of D0
+  reject(quartet, 16u, 0x9e670101u);  // literal targets D1
+  reject(quartet, 19u, 0x1e604102u);  // overwrite D2 from the wrong saved register
+  reject(quartet, 23u, 0xa94207f6u);  // LDP overwrites X1
+  reject(pair, 24u, 0x1e6b4d01u);     // select into D1
+  reject(pair, 26u, 0xfd45d502u);     // load clobbers D2
+  reject(pair, 34u, 0x6cc52bebu);     // wrong stack restoration
+}
+
 // #10016 (3041). An address PHI supplies the saved S8 load. The
 // final BL's S0 is multiplied while X0:X1 and Q1..Q3 pass through.
 static void test_scaled_call_result() {
@@ -8924,6 +8994,7 @@ int main() {
   test_joined_call_results_q_copy();
   test_guarded_fcvt_result();
   test_scaled_call_result();
+  test_saved_double_results();
   test_resume_x8_phi_copies();
   test_joined_call_results_direct_guarded_field();
   test_joined_w0_literal();

@@ -354,6 +354,7 @@ struct CResumeSite {
   const CExpr* vec_exprs[8]{};         // Expressions for bits set in vec_mask.
   uint8_t extra_gp_mask = 0u;          // Reloaded entry X0..X7 lanes past gp_arg_count.
   const CExpr* temp_x21 = nullptr;  // Ordinary data in X21 before restoring the error.
+  const CExpr** saved_d = nullptr;  // Four D snapshots captured with the GP result.
   const CExpr* extra_gp_exprs[8]{};    // Expressions for bits set in extra_gp_mask.
 };
 
