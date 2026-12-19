@@ -303,6 +303,24 @@ jobs:
         with:
           name: registry-current-source-wasm
           path: .
+      # Runtime secrets and private build metadata must stay on the runner.
+      # Build only where needed, using the same LPT selection as the registry.
+      - name: Build userscript prerequisites for this shard
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          required="$(node --input-type=module -e '
+            import { selectEntries } from "./tools/validation/run-registry.mjs";
+            const entries = selectEntries({ lane: "pr-fast", shard: process.env.SHARD });
+            console.log(entries.some(e => e.needs?.includes("userscript-build")));
+          ')"
+          if [[ "$required" != false ]]; then
+            npm run userscript:build
+            test -s .runtime-build/runtime-secrets.js
+            test -s .runtime-build/standard-runtime.metafile.json
+            git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
+          fi
       - name: Run registry lane pr-fast (shard ${{ matrix.shard }})
         run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json
       - name: Upload registry summary

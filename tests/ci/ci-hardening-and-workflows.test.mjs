@@ -129,6 +129,11 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
   assert.match(prFast, /shard:\s*\[1,\s*2,\s*3\]/);
   assert.equal((prFast.match(/node scripts\/build-wasm\.mjs/g) || []).length, 1);
 
+  const shardJob = prFast.split(/^  registry-pr-fast:$/m)[1]?.split(/^  \S/m)[0];
+  assert.ok(shardJob, 'the pr-fast registry job must exist');
+  assert.match(shardJob, /Restore exact-head ephemeral registry projection[\s\S]*?npm run userscript:build[\s\S]*?test -s \.runtime-build\/runtime-secrets\.js[\s\S]*?test -s \.runtime-build\/standard-runtime\.metafile\.json[\s\S]*?run-registry\.mjs --lane pr-fast --shard/,
+    'build userscript prerequisites locally after restoring WASM and require both before the pr-fast registry runs');
+
   const reg = read('.github/workflows/test-registry.yml');
   assert.match(reg, /run-registry\.mjs --lane pr-full --shard 1\/1/);
   assert.match(reg, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
