@@ -8710,6 +8710,68 @@ static void test_joined_scratch_comparisons() {
   CHECK(joined(0xaa0003e2u, 0xeb08007fu) == 0);
 }
 
+static void test_joined_nullable_global() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // #10016 (4650). With a non-null global, loop calls can leave X8
+  // holding either a clobber or the saved address copied on the skip edge.
+  uint32_t words[] = {
+      0xd10303ffu, 0x6d042bebu, 0x6d0523e9u, 0xa9066ffcu,
+      0xa90767fau, 0xa9085ff8u, 0xa90957f6u, 0xa90a4ff4u,
+      0xa90b7bfdu, 0x9102c3fdu, 0xaa0003f4u, 0xd000b628u,
+      0xf947fd00u, 0xb40004c0u, 0xaa0103f3u, 0xb000a141u,
+      0x910ce021u, 0x9000a162u, 0x912ce042u, 0xd2800003u,
+      0x943d565bu, 0xd2800017u, 0x510006f8u, 0x528e2408u,
+      0x8b08029cu, 0x528e2208u, 0x8b08029bu, 0x528003d5u,
+      0x0b1502f6u, 0xaa1303e0u, 0x52800001u, 0x52800002u,
+      0x52800003u, 0x52801fe4u, 0x9405e422u, 0xaa1b03e8u,
+      0xaa1803f9u, 0x71007edfu, 0x540000a0u, 0xaa1c03e8u,
+      0xaa1703f9u, 0x71007adfu, 0x540000e1u, 0xf9400116u,
+      0xaa1403e0u, 0x9404d43au, 0xaa1303e0u, 0xaa1603e1u,
+      0x94000123u, 0x710006b5u, 0x54fffd41u, 0xa94b7bfdu,
+      0xa94a4ff4u, 0xa94957f6u, 0xa9485ff8u, 0xa94767fau,
+      0xa9466ffcu, 0x6d4523e9u, 0x6d442bebu, 0x910303ffu, enc_ret()};
+  constexpr uint32_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result res{};
+  CHECK(run_decompile(words, n, "nullable_global", &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  const std::string text(res.text ? res.text : "", res.text_len);
+  CHECK(text.find("2: ldr x1,[sp,#8]") != std::string::npos);
+  const auto back = text.find("hex_resume_2: ;");
+  const auto mirror = text.find("hex_bank[8] = (uint64_t)v", back);
+  CHECK(back != std::string::npos && mirror != std::string::npos);
+  const auto check = text.find("!= 30)", back);
+  CHECK(check != std::string::npos && mirror < check);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const auto saved = words[at];
+    words[at] = word;
+    CHECK(run_decompile(words, n, "nullable_global_negative", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+    words[at] = saved;
+  };
+  reject(11u, 0x90000009u);  // ADRP defines X9 instead of X8
+  reject(13u, 0xb40004c1u);  // test does not inspect X0
+  reject(39u, 0xaa1c03e9u);  // no X8 copy at the join
+  reject(40u, 0xaa1703e1u);  // the peer overwrites X1
+  reject(41u, 0x71007ad8u);  // not a pure comparison
+  reject(59u, 0x9102c3ffu);  // missing 16 bytes of SP restoration
+}
+
 static void test_joined_indexed_null() {
   auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
                           IrV2Result* out_res,
@@ -9105,6 +9167,7 @@ int main() {
   test_joined_double_copy();
   test_guarded_gp_tags();
   test_joined_scratch_comparisons();
+  test_joined_nullable_global();
   test_joined_indexed_null();
   test_joined_checked_x1_pair();
   test_joined_stack_s_pair();

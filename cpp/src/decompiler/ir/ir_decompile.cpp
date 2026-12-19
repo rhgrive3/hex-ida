@@ -23,6 +23,7 @@ struct JoinedReturnWrites {
   uint64_t physical_error_test = 0u;
   bool tagged_x0 = false;
   uint64_t saved_error_call = 0u;
+  bool nullable_global = false;
   uint32_t paired_x1 = kNoVal;
   uint32_t updated_x0 = kNoVal;
   uint32_t restore_x1_call = kNoVal;
@@ -630,7 +631,25 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                 d.rn >= 19u && d.rn <= 28u && d.rm >= 19u && d.rm <= 28u &&
                 d.rn != d.rm && i < fn.blk_end[b] && fn.dec[i].kind == DEC_CBZ &&
                 !fn.dec[i].rd && fn.dec[i].width == 64u;
-            const bool ok_base = (d.rn == 31u || d.rn == 29u ||
+            // #10016, test_joined_nullable_global (4650). Entry
+            // either returns the null global or calls through. Require
+            // ADRP and the actual X0 load and test in the same block,
+            // and require that the taken edge reaches only restores.
+            const bool nullable_global = [&] {
+              if (!joined_writes || b || i < 2u || i + 1u != fn.blk_end[b] ||
+                  d.rn != 8u || d.addr_mode != ADDR_UNSIGNED_OFFSET ||
+                  fn.dec[i - 2u].kind != DEC_ADRP || fn.dec[i - 2u].rd != d.rn ||
+                  fn.dec[i].kind != DEC_CBZ || fn.dec[i].rd || fn.dec[i].width != 64u ||
+                  !has_proven_load_base(b, d.pc)) return false;
+              const uint32_t target = fn.dec[i].target_idx;
+              if (target <= i || fn.word_count < 3u || target >= fn.word_count - 2u ||
+                  fn.dec[fn.word_count - 2u].kind != DEC_SP_ADD_IMM ||
+                  fn.dec[fn.word_count - 1u].kind != DEC_RET) return false;
+              for (uint32_t j = target; j < fn.word_count - 2u; ++j)
+                if (fn.dec[j].kind != DEC_LDP || fn.dec[j].rn != 31u) return false;
+              return true;
+            }();
+            const bool ok_base = (nullable_global || d.rn == 31u || d.rn == 29u ||
                                   ((d.rn <= 7u || (d.rn >= 19u && d.rn <= 28u)) &&
                                    has_proven_load_base(b, d.pc, nullptr, 0u, &gp_id)));
             const bool ok_mode = (indexed_null || d.addr_mode == ADDR_UNSIGNED_OFFSET ||
@@ -682,6 +701,10 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                   test.kind == DEC_TBNZ && test.rd == tag.rd && test.aux == 31u;
             }();
             all_x0_tagged &= tagged;
+            if (nullable_global) {
+              if (saw_x0_load) return false;
+              joined_writes->nullable_global = true;
+            } else if (joined_writes && joined_writes->nullable_global) return false;
             saw_x0_load = true;
             // #10016 (3218). On the call-free pre-prologue exit X0
             // must remain untouched. Mirror this nullable load where it
@@ -926,7 +949,8 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
              joined_writes && saw_x0_load && all_x0_tagged) {
     joined_writes->tagged_x0 = true;
   } else if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr) {
-    if (!saw_entry_field_compare || !saw_checked_reload || !all_field_loads_guarded)
+    if (!(joined_writes && joined_writes->nullable_global) &&
+        (!saw_entry_field_compare || !saw_checked_reload || !all_field_loads_guarded))
       return false;
     // All loads have a guard, including fallthrough to a shared CBZ.
     saw_bare_x0_load = false;
@@ -1966,7 +1990,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     // entry-field cases still require the all-direct proof below.
     const bool tagged_x0 = joined_writes.tagged_x0 && has_icall_site &&
         table.resume_x8_general && !joined_has_early_ret && !restore_entry_x1;
-    const bool can_keep_x0 = (direct_entry && !tagged_x0)
+    // #10016, test_joined_nullable_global. A zero-call return
+    // uses the entry bank, all other returns use the most recent BL.
+    if (joined_writes.nullable_global && (!all_direct || !table.resume_x8_general ||
+        !direct_entry || joined_has_early_ret || joined_has_bare_x0_load))
+      return reject_opaque();
+    const bool can_keep_x0 = (direct_entry && !tagged_x0 && !joined_writes.nullable_global)
         ? all_direct && table.resume_general && !table.resume_x8_general &&
           !joined_has_bare_x0_load && !joined_has_early_ret
         : table.resume_x8_general;

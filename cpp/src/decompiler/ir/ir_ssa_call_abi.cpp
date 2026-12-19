@@ -7011,6 +7011,48 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               saw_leaf = true;
               continue;
             }
+            // #10016, test_joined_nullable_global. A skipped call may
+            // leave a saved address in X8. Copy propagation substitutes
+            // the earlier ADD into the PHI, but only the predecessor's
+            // MOV writes X8. Rematerialize that copy at its actual PC.
+            if (fn.ret_abi_ambiguous && t.slot == kSlotX0 + 8u &&
+                t.width == 64u && copy.op == OP_ADD && !copy.dead &&
+                copy.reg_class == REG_CLASS_GP && copy.width == 64u &&
+                copy.src0 < ni && fn.insts[copy.src0].op == OP_PARAM &&
+                fn.insts[copy.src0].reg_class == REG_CLASS_GP &&
+                fn.insts[copy.src0].imm <= 7u &&
+                copy.src1 < ni && fn.insts[copy.src1].op == OP_CONST &&
+                fn.cfg.dom_tin && fn.cfg.dom_tout && fn.blk_start && fn.blk_end && !sp.is_derived(av) &&
+                !has_call_clobber_dep(av)) {
+              const auto pred = fn.phi_args[t.phi_off + k_phi].pred_blk;
+              if (pred >= fn.num_blocks) { ok = false; break; }
+              const auto start = fn.blk_start[pred], end = fn.blk_end[pred];
+              if (start < end && end <= fn.word_count && end - start == 4u &&
+                  copy.block < fn.num_blocks && copy.block != pred && fn.dominates(copy.block, pred)) {
+                const auto& mov = fn.dec[start];
+                const auto& peer = fn.dec[start + 1u];
+                const auto& cmp = fn.dec[start + 2u];
+                if (mov.kind == DEC_LOGIC_REG && !mov.flags && mov.subop == 4u &&
+                    mov.width == 64u && !mov.aux && mov.rd == 8u && mov.rn == 31u &&
+                    mov.rm >= 19u && mov.rm <= 28u && peer.kind == DEC_LOGIC_REG &&
+                    !peer.flags && peer.rd >= 19u && peer.rd <= 28u &&
+                    cmp.kind == DEC_SUB_IMM && cmp.rd == 31u &&
+                    cmp.flags == DEC_FLAG_SETS_FLAGS && fn.dec[start + 3u].kind == DEC_B_COND) {
+                  uint32_t id = kNoVal;
+                  for (uint32_t z = av + 1u; z < fn.num_insts; ++z) {
+                    const auto& v = fn.insts[z];
+                    if (v.dead && v.block == pred && v.pc == mov.pc && v.op == OP_COPY &&
+                        v.width == 64u && v.src0 == av && v.reg_class == REG_CLASS_GP) {
+                      id = z;
+                      break;
+                    }
+                  }
+                  if (id == kNoVal || !record_x8_write(id, 8u)) { ok = false; break; }
+                  saw_leaf = true;
+                  continue;
+                }
+              }
+            }
             if (scratch.ms.stamp[av] != st) {
               scratch.ms.stamp[av] = st;
               scratch.ms.worklist[np++] = av;
