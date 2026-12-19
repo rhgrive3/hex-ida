@@ -18061,7 +18061,53 @@ static void test_resume_pair_scalar_fp_dependency() {
         HEX_ERR_UNSUPPORTED);
 }
 
+// #10016, reduced from 2571. X8 carries the local frame address on one
+// edge and the preceding callee's actual X8 on the other. The copy has no
+// ordinary SSA users. A mirror at entry or at the join overwrites one path.
+static void test_resume_x8_sp_copy_on_one_edge() {
+  uint32_t words[] = {
+      enc_sub_sp(64u), enc_stp_x_off(20u, 19u, 31u, 32u),
+      enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      0xaa0003f3u, enc_str_x_sp(0u, 0u), enc_add_x_sp(0u, 0u), enc_bl(1024),
+      enc_add_x_sp(8u, 0u), 0xb4000040u, // mov x8,sp then cbz x0,join
+      enc_bl(2048), 0xaa1303e0u, enc_bl(3072),
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_ldp_x_off(20u, 19u, 31u, 32u),
+      enc_add_sp(64u), enc_ret(),
+  };
+  auto run = [&](IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "resume_x8_copy";
+    in.name_len = std::strlen(in.name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+  IrV2Result r{};
+  CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.text && r.validate.ok);
+  const char* first = std::strstr(r.text, "hex_resume_1:");
+  const char* write = first ? std::strstr(first, "hex_bank[8] = (uint64_t)v") : nullptr;
+  const char* cond = first ? std::strstr(first, "if (") : nullptr;
+  CHECK(write && cond && write < cond);
+  CHECK(!std::strstr(cond, "hex_bank[8] = (uint64_t)v"));
+  IrV2Result display{};
+  CHECK(run(IrV2OutputIntent::Display, display) == HEX_OK && display.text &&
+        !std::strstr(display.text, "hex_resume_"));
+  for (uint32_t bad : {enc_add_x_sp(8u, 32u), enc_add_x_sp(8u, 64u), 0x110003e8u}) {
+    // Saved X20, caller SP, or truncated WSP cannot back a local X8 buffer.
+    words[8] = bad;
+    IrV2Result neg{};
+    CHECK(run(IrV2OutputIntent::Recompile, neg) == HEX_ERR_UNSUPPORTED && !neg.validate.ok);
+  }
+}
+
 int main() {
+  test_resume_x8_sp_copy_on_one_edge();
   test_resume_pair_scalar_fp_dependency();
   test_resume_spilled_entry_sp_x8();
   test_stack_arg_and_x8_cooccurrence_boundaries();

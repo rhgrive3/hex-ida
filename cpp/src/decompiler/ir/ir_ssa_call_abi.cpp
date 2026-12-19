@@ -6175,6 +6175,26 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           for (uint32_t k_phi = 0u; k_phi < t.phi_cnt; ++k_phi) {
             const uint32_t av = fn.phi_args[t.phi_off + k_phi].val;
             if (av >= ni) { ok = false; break; }
+            // #10016, test_resume_x8_sp_copy_on_one_edge. A dead MOV X8,SP
+            // can reach the join beside a BL clobber. Peeling this OP_COPY
+            // would mirror the prologue's SUB SP instead of the actual MOV,
+            // losing the address across an intervening call. Keep the copy
+            // at its own PC only for a proven local frame and X8 PHI edge.
+            const auto& copy = fn.insts[av];
+            if (cur == val && t.slot == kSlotX0 + 8u && t.width == 64u &&
+                copy.op == OP_COPY && copy.reg_class == REG_CLASS_GP &&
+                copy.width == 64u && copy.src0 < ni && !fn.insts[copy.src0].dead &&
+                fn.insts[copy.src0].reg_class == REG_CLASS_SP &&
+                sp_in_frame(copy.src0) && !has_call_clobber_dep(copy.src0)) {
+              const uint64_t delta = copy.pc - fn.base_addr;
+              if (delta % 4u || delta / 4u >= fn.word_count) { ok = false; break; }
+              const auto& mov = fn.dec[delta / 4u];
+              if (mov.kind != DEC_ADD_IMM || mov.width != 64u || mov.rd != 8u ||
+                  mov.rn != 31u || mov.imm_s != 0 || mov.flags != DEC_FLAG_USES_SP ||
+                  !record_x8_write(av, 8u)) { ok = false; break; }
+              saw_leaf = true;
+              continue;
+            }
             if (scratch.ms.stamp[av] != st) {
               scratch.ms.stamp[av] = st;
               scratch.ms.worklist[np++] = av;

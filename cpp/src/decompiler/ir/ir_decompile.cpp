@@ -521,6 +521,11 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
   if (fn.ret_gp_x1 != kNoVal) mark_live(fn.ret_gp_x1);
   for (uint32_t i = 0u; i < ni; ++i) {
     const IrInst& ins = fn.insts[i];
+    // #10016, test_resume_x8_sp_copy_on_one_edge. Only the selected MOV
+    // supplies the bank write. Its X8 PHI can stay dead.
+    if (recompile && table.resume_writes && i < table.resume_inst_count &&
+        table.resume_writes[i] == 8u && ins.op == OP_COPY)
+      mark_live(i, true);
     if (ins.dead) continue;
     if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED) {
       mark_live(i);
