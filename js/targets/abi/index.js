@@ -1020,6 +1020,8 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
       let returned = null;
       let returnUnavailable = false;
       try {
+        // #10091: the fallback below uses the same optional return hints as the classifier.
+        /** @type {typeof options & {callPrototype: typeof callPrototype, returnType?: unknown, returnClass?: unknown, returnsValue?: boolean}} */
         const returnOptions = { ...options, callPrototype };
         returned = annotateCanonicalResult(plugin?.classifyCallReturn?.(instruction, returnOptions) ?? null);
         if (returned == null && callPrototype != null) {
