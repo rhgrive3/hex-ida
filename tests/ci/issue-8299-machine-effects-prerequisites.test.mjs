@@ -67,6 +67,12 @@ for (const workflow of ['stage2-nonphysical-closure.yml', 'stage2-release-valida
   const closure = workflow === 'stage2-nonphysical-closure.yml';
   const job = closure ? 'exact-nonphysical-closure' : 'final-exact-product';
   const steps = source.split(`\n  ${job}:\n`)[1]?.split(/\n  [\w-]+:\n/)[0] ?? '';
+  // #10098: the nested Stage 1 gates need the same CPU limits, and the
+  // Phase 7 fixtures must use the LLVM tools validated by this job.
+  for (const binding of [
+    "HEX_PHASE_TEST_CONCURRENCY: '2'", "HEX_SEMANTIC_V2_TEST_CONCURRENCY: '2'",
+    'CLANG: /usr/bin/clang-18', 'CLANGXX: /usr/bin/clang++-18', 'LD_LLD: /usr/bin/ld.lld-18',
+  ]) assert.ok(steps.includes(binding), `${job} missing ${binding}`);
   const deps = steps.indexOf('npm ci --no-audit --no-fund');
   const proof = steps.indexOf(closure
     ? 'node tools/validation/stage2/profile-evidence-collector.mjs'

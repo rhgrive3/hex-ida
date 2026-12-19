@@ -249,6 +249,10 @@ jobs:
         env:
           # The Stage 2 verifier invokes the same two-gate Stage 1 runner.
           HEX_PHASE_TEST_CONCURRENCY: '2'
+          HEX_SEMANTIC_V2_TEST_CONCURRENCY: '2'
+          CLANG: /usr/bin/clang-18
+          CLANGXX: /usr/bin/clang++-18
+          LD_LLD: /usr/bin/ld.lld-18
           INPUT_EXPECT_SHA: ${{ inputs.expect_sha }}
           INPUT_FINAL: ${{ inputs.final }}
           INPUT_PHYSICAL_EVIDENCE_PATH: ${{ inputs.physical_evidence_path }}
