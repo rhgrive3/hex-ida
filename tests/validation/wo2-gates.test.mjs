@@ -771,7 +771,7 @@ test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring s
   }
   assert.throws(
     () => commandForEntry({ path: 'cpp/tests/x_native.cpp', runner: 'cpp-native', nodeFlags: ['--experimental-vm-modules'] }),
-    /not supported for runner/,
+    /only supported for node runners/,
   );
 
   // checkTestRegistry rejects unknown/duplicate/empty/non-array/non-node nodeFlags,
@@ -818,19 +818,28 @@ test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring s
       { path: 'tests/plain.test.mjs', runner: 'node-test', lane: 'pr-fast' },
       { path: 'tests/plain2.test.mjs', runner: 'node-test', lane: 'pr-fast' },
     ]);
-    const runRes = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', batch: true, batchChunkFiles: 2, jobs: 1, timeoutMs: 15_000 });
-    assert.equal(runRes.failed, 0);
-    assert.equal(runRes.passed, 3);
-    assert.ok(runRes.batching.chunks >= 1, `expected batching chunk, got ${JSON.stringify(runRes.batching)}`);
-    assert.equal(runRes.batching.batchedPass, 2);
-    assert.equal(runRes.batching.rerun, 0);
+    const prevTestCtx = process.env.NODE_TEST_CONTEXT;
+    delete process.env.NODE_TEST_CONTEXT;
+    let runRes;
+    let badRun;
+    try {
+      runRes = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', batch: true, batchChunkFiles: 2, jobs: 1, timeoutMs: 15_000 });
+      assert.equal(runRes.failed, 0);
+      assert.equal(runRes.passed, 3);
+      assert.ok(runRes.batching.chunks >= 1, `expected batching chunk, got ${JSON.stringify(runRes.batching)}`);
+      assert.equal(runRes.batching.batchedPass, 2);
+      assert.equal(runRes.batching.rerun, 0);
 
-    // Invalid nodeFlags (e.g. []) must be excluded from batching and fail its entry without aborting the lane.
-    writeReg([
-      { path: 'tests/plain.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: [] },
-      { path: 'tests/plain2.test.mjs', runner: 'node-test', lane: 'pr-fast' },
-    ]);
-    const badRun = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', batch: true, batchChunkFiles: 2, jobs: 1, timeoutMs: 15_000 });
+      // Invalid nodeFlags (e.g. []) must be excluded from batching and fail its entry without aborting the lane.
+      writeReg([
+        { path: 'tests/plain.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: [] },
+        { path: 'tests/plain2.test.mjs', runner: 'node-test', lane: 'pr-fast' },
+      ]);
+      badRun = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', batch: true, batchChunkFiles: 2, jobs: 1, timeoutMs: 15_000 });
+    } finally {
+      if (prevTestCtx === undefined) delete process.env.NODE_TEST_CONTEXT;
+      else process.env.NODE_TEST_CONTEXT = prevTestCtx;
+    }
     assert.equal(badRun.failed, 1);
     assert.equal(badRun.passed, 1);
     assert.match(badRun.details.find((d) => d.path === 'tests/plain.test.mjs')?.reason || '', /disallowed nodeFlags/);
