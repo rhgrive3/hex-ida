@@ -153,9 +153,11 @@ async function __independentStructuredCandidates(region, slice, ev, requestId, e
 __functionEvidence = async function functionEvidenceWithProvenance(region, slice, requestId, ...rest) {
   const epoch = rest[1] !== undefined
     ? rest[1]
-    : ((typeof __activeGuessEpochByReq !== 'undefined' && requestId != null ? __activeGuessEpochByReq.get(requestId) : undefined) ?? (typeof currentEpoch !== 'undefined' ? currentEpoch : undefined));
+    : (typeof __resolveActiveGuessEpoch === 'function'
+      ? __resolveActiveGuessEpoch(requestId)
+      : ((typeof __activeGuessEpochByReq !== 'undefined' && requestId != null ? __activeGuessEpochByReq.get(requestId) : undefined) ?? (typeof currentEpoch !== 'undefined' ? currentEpoch : undefined)));
   const ev = await __functionEvidenceBeforeImageRelativeHardening(region, slice, requestId, ...rest);
-  if (!ev?.structured || cancelled(requestId, epoch)) return ev;
+  if (!ev?.structured || epoch === null || cancelled(requestId, epoch)) return ev;
 
   const [imageRelative, independentStructured] = await Promise.all([
     __imageRelativeProvenance(region, slice, requestId, epoch),
