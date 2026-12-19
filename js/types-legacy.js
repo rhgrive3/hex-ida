@@ -289,31 +289,14 @@ export function inferTypes(model) {
   }
 
   /* 戻り値: 最後に x0 / w0 / s0 / d0 / v0 に何を入れて帰るか */
-  // Guard ID: lane2-wo1-kf-001 — match decompile-legacy.js augmentLegacyFpSignature:
-  // a v0/d0/s0 write consumed by str/stp/fcmp/fmov/fcvt (or clobbered by a call)
-  // before ret is scratch, not a floating return value.
-  // Failing input: ldr d0,[x0]; fadd d0,d0,d0; str d0,[x0]; ret -> expected void.
-  let v0Consumed = false;
-  let v0Clobbered = false;
   for (let i = insns.length - 1; i >= 0; i--) {
     const insn = insns[i];
     const ops = Array.isArray(insn.ops) ? insn.ops : [];
     const writes = Array.isArray(insn.writes) ? insn.writes : [];
-    const reads = Array.isArray(insn.reads) ? insn.reads : [];
-    const base = (insn.mnemonic || '').toLowerCase();
     const writesGpRet = writes.includes('x0');
-    const writesFpRet = !v0Consumed && !v0Clobbered && (writes.includes('v0') || writes.includes('d0') || writes.includes('s0'));
-    if (insn.isCall || base === 'bl' || base === 'blr') v0Clobbered = true;
-    if (!writesGpRet && !writesFpRet) {
-      if (reads.includes('v0') || reads.includes('d0') || reads.includes('s0')) {
-        const isStore = insn.memory?.kind === 'store' || /^(?:str|stp|stur|stlr|stnp|st1|st2|st3|st4)\b/.test(base);
-        const isCompare = /^(?:fcmp|fcmpe|fccmp|fccmpe)\b/.test(base);
-        const isMove = /^(?:fmov|mov|umov|smov|ins|dup)\b/.test(base);
-        const isConvert = /^fcvt/.test(base);
-        if (isStore || isCompare || isMove || isConvert) v0Consumed = true;
-      }
-      continue;
-    }
+    const writesFpRet = writes.includes('v0') || writes.includes('d0') || writes.includes('s0');
+    if (!writesGpRet && !writesFpRet) continue;
+    const base = (insn.mnemonic || '').toLowerCase();
     if (/^f/.test(base) && !/^fcvt(?:[mpznas][su]|zs|zu)/.test(base)) {
       retEvi.float++;
       const w = ops[0] && ops[0].text ? widthOfRegisterName(ops[0].text) : null;
@@ -331,7 +314,7 @@ export function inferTypes(model) {
       }
     } else noteSize(retEvi, 8);
     if (insn.isCall) retEvi.pointer++;
-    retEvi.notes.push({ row: insn.row, why: writesGpRet ? '帰る直前に x0 を作っている行' : '帰る直前に v0 を作っている行' });
+    retEvi.notes.push({ row: insn.row, why: '帰る直前に x0 を作っている行' });
     break;
   }
 
