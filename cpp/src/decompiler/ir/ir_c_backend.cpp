@@ -2436,32 +2436,34 @@ struct LoweringCtx {
           lc->expected_arg_count > kMaxObjcMsgArgs) {
         return unknown_objc_call();
       }
-      const bool has_objc_proto = site && site->has_arg_proto();
-      if (site) {
-        if (site->variadic_order_unknown ||
-            site->variadic_extent_unknown || site->variadic_arg_count != 0u ||
-            (has_objc_proto &&
-             (site->partial || site->abi.uses_x8_sret ||
-              site->abi.stack_arg_bytes != 0u || site->abi.fp_arg_mask != 0u ||
-              site->abi.ret.is_aggregate))) {
+      // #9993 review 4988629040: _objc_msgSend$foo can declare a
+      // struct result without declaring its inputs. Both renderers return
+      // before the ordinary call checks. See test_gp_return_only_unplanned_aggregate.
+      if (site && site->has_proto) {
+        using Ret = hex::decomp::ir::CallReturnKind;
+        const auto ret_kind = site->abi.ret.kind;
+        if (site->abi.uses_x8_sret || site->abi.ret.is_aggregate ||
+            (ret_kind != Ret::VOID && ret_kind != Ret::GPR1 && ret_kind != Ret::FP_SCALAR)) {
           return unknown_objc_call();
         }
       }
-      if (!has_objc_proto &&
+      const bool has_objc_args = site && site->has_arg_proto();
+      if (site && (site->variadic_order_unknown || site->variadic_extent_unknown ||
+                   site->variadic_arg_count != 0u ||
+                   (has_objc_args && (site->partial || site->abi.stack_arg_bytes != 0u ||
+                                      site->abi.fp_arg_mask != 0u)))) {
+        return unknown_objc_call();
+      }
+      if (!has_objc_args &&
           ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u ||
            ins.call_arg_cnt > 2u + lc->expected_arg_count)) {
         // Extra or wide speculative register pieces are not a proven
         // non-variadic Objective-C signature.
         return unknown_objc_call();
       }
-      if (has_objc_proto) {
+      if (has_objc_args) {
         using Kind = hex::decomp::ir::CallArgBindingKind;
-        using Ret = hex::decomp::ir::CallReturnKind;
-        const auto ret_kind = site->abi.ret.kind;
-        if (site->arg_count != 2u + lc->expected_arg_count ||
-            (ret_kind != Ret::VOID && ret_kind != Ret::GPR1 && ret_kind != Ret::FP_SCALAR)) {
-          return unknown_objc_call();
-        }
+        if (site->arg_count != 2u + lc->expected_arg_count) return unknown_objc_call();
         for (uint32_t a = 0u; a < site->arg_count; ++a) {
           const auto& b = site->abi.args[a];
           if (b.kind != Kind::REG || b.reg_count != 1u || b.regs[0].bank != hex::abi::RegBank::GP ||
@@ -2481,10 +2483,10 @@ struct LoweringCtx {
           return unknown_objc_call();
         }
         const uint32_t r = a == 0u ? 0u : a + 1u;  // Skip the selector register.
-        if (has_objc_proto && follow_copies(insts, inst_count, site->arg_value_ids[r]) != val) {
+        if (has_objc_args && follow_copies(insts, inst_count, site->arg_value_ids[r]) != val) {
           return unknown_objc_call();
         }
-        if (!has_objc_proto && call_args && ins.call_arg_cnt != 0u) {
+        if (!has_objc_args && call_args && ins.call_arg_cnt != 0u) {
           if (r >= ins.call_arg_cnt || ins.call_arg_off > call_arg_count ||
               ins.call_arg_cnt > call_arg_count - ins.call_arg_off ||
               follow_copies(insts, inst_count, call_args[ins.call_arg_off + r]) != val) {
@@ -2501,10 +2503,10 @@ struct LoweringCtx {
       // Caller-inferred ABI metadata can retain candidate inputs but cannot
       // establish a selector's signature (same rule as sibling-return ABI).
       constexpr uint8_t kCallerInferred = 2u;
-      const auto* context_proto = has_objc_proto && user_ctx
+      const auto* context_proto = has_objc_args && user_ctx
           ? user_ctx->lookup_call_proto(site->target) : nullptr;
       const bool inferred_objc_proto = context_proto && (context_proto->proto_flags & kCallerInferred) != 0u;
-      if ((!has_objc_proto || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
+      if ((!has_objc_args || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
         ++*guessed_call_count;
       }
       if (!objc_c_syntax) {

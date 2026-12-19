@@ -12,6 +12,8 @@
 #include "../src/decompiler/ir/ir_core.hpp"
 #include "../src/decompiler/ir/ir_ssa.hpp"
 #include "../src/decompiler/ir/ir_decompile.hpp"
+#include "../src/decompiler/ir/ir_naming.hpp"
+#include "../src/decompiler/user_context.hpp"
 #include "../src/decompiler/ir/ir_ssa_call_abi.hpp"
 #include "../src/semantics/resident_ir.hpp"
 #include "../src/decompiler/ir_optimizer.hpp"
@@ -731,12 +733,16 @@ static void test_variadic_proto_binding_and_call_args() {
 static IrV2Result decompile_words(const uint32_t* prog, uint32_t count, const char* name,
                                   HexStatus expected = HEX_OK,
                                   IrV2OutputIntent intent = IrV2OutputIntent::Display,
-                                  const SsaCallProtoLookup* protos = nullptr) {
+                                  const SsaCallProtoLookup* protos = nullptr,
+                                  const TilSymbolTable* symbols = nullptr,
+                                  const hex::decompiler::UserDecompileContext* user = nullptr) {
   hex::Arena out_arena, scratch_arena;
   out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
   scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
   IrV2Inputs in{};
   in.protos = protos;
+  in.til_syms = symbols;
+  in.user_ctx = user;
   in.words = prog;
   in.word_count = count;
   in.base_addr = kBase;
@@ -1118,6 +1124,30 @@ static void test_gp_return_only_unplanned_aggregate() {
     const auto strict = decompile_words(prog, 4u, "gp_struct", HEX_ERR_UNSUPPORTED,
                                         IrV2OutputIntent::Recompile, &lookup);
     CHECK(!strict.validate.ok && strict.validate.unhandled_op_count > 0u);
+    // #9993 review 4988629040: a resolved selector proves neither a
+    // scalar return nor a usable aggregate layout for Objective-C sugar.
+    const TilAddrSymbol stub{kBase + 0x44u, "_objc_msgSend$foo", 17u};
+    TilSymbolTable symbols{};
+    symbols.addr_syms = &stub;
+    symbols.addr_sym_count = 1u;
+    static hex::decompiler::UserDecompileContext c_syntax{};
+    c_syntax.objc_c_syntax = true;
+    for (bool use_c : {false, true}) {
+      const auto* user = use_c ? &c_syntax : nullptr;
+      const auto objc = decompile_words(prog, 4u, "objc_struct", HEX_ERR_UNSUPPORTED,
+                                        IrV2OutputIntent::Recompile, &lookup, &symbols, user);
+      CHECK(!objc.validate.ok && objc.failed_stage == IRV2_VALIDATE);
+      CHECK(objc.validate.unknown_arg_count > 0u);
+      if (words == 1u) {
+        CallPrototype integer = proto;
+        integer.ret = t_int("uint64_t", 64u);
+        SsaCallProtoLookup scalar_lookup{resolve_fixed, &integer};
+        const auto scalar = decompile_words(prog, 4u, "objc_scalar", HEX_OK,
+                                            IrV2OutputIntent::Recompile, &scalar_lookup, &symbols, user);
+        CHECK(scalar.validate.ok && scalar.guessed_call_count > 0u);
+        CHECK(str_contains(scalar.text, scalar.text_len, use_c ? "objc_msgSend(" : "foo]"));
+      }
+    }
   }
 }
 
