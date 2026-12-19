@@ -7494,8 +7494,15 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         // every edge. Mixed PARAM/clobber PHIs retain their bank value.
         const bool recursive_param = has_any_self_call && r < self_gp_count &&
             !saved.dead && saved.op == OP_PARAM;
-        if (!recursive_param && unchanged(gv, REG_CLASS_GP, r)) continue;
-        if ((call_dominates || recursive_param) &&
+        // #10016, test_resume_swift_error_carrier. A guarded indirect
+        // call can replace the bank on just one edge to a frame receiver.
+        // Reload omitted entry lanes proven unchanged by SSA on both edges.
+        const bool joined_param = !call_dominates && k == 2u && c == 1u &&
+            v.op == OP_CALL && plan[c].has_x20_off && plan[0].has_x20_val &&
+            fn.insts[sites[0].call_inst_id].op == OP_ICALL &&
+            !saved.dead && saved.op == OP_PARAM && saved.imm == r;
+        if (!recursive_param && !joined_param && unchanged(gv, REG_CLASS_GP, r)) continue;
+        if ((call_dominates || recursive_param || joined_param) &&
             all_reaching_leaves(fn, gv, scratch.ms, [&](const IrInst& leaf) {
               return leaf.reg_class == REG_CLASS_GP && leaf.imm == r && leaf.op == OP_PARAM;
             })) {

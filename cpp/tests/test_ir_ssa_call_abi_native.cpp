@@ -18642,6 +18642,34 @@ static void test_resume_swift_error_carrier() {
     CHECK(!bad.text_len);
     words[index] = saved;
   };
+  // A guarded BLR returns Swift X21 and reloads Q0 before the error branch.
+  {
+    uint32_t words[] = {
+        0xd10143ffu, 0xa9025bf7u, 0xa9034ff4u, 0xa9047bfdu, 0x910103fdu, 0xaa0203f3u,
+        0xaa0103f6u, 0xaa0003f7u, 0x39400288u, 0x3cc08280u, 0x7100051fu, 0x54000161u,
+        0xf9403668u, 0x52800020u, 0x52800021u, 0xaa1703f4u, 0xaa1603e2u, 0xaa1303e3u,
+        0x3d8003e0u, 0xd63f0100u, 0x3dc003e0u, 0xb50000f5u, 0x3d8007e0u, 0x910043f4u,
+        0xaa1703e0u, 0xaa1603e1u, 0xaa1303e2u, 0x97fdd7e3u, 0xa9447bfdu, 0xa9434ff4u,
+        0xa9425bf7u, 0x910143ffu, 0xd65f03c0u,
+    };
+    constexpr size_t n = sizeof(words) / sizeof(words[0]);
+    IrV2Result r{};
+    CHECK(run_words(words, n, "swift_error", IrV2OutputIntent::Recompile, r) == HEX_OK);
+    CHECK(r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "stp xzr,x21,[sp,#80]"));
+    const char* branch = std::strstr(r.text, "if (hex_bank[11]");
+    CHECK(branch && std::strstr(branch, "hex_bank[0] = (uint64_t)(a1)"));
+    CHECK(std::strstr(branch, "hex_bank[1] = (uint64_t)(a2)"));
+    CHECK(std::strstr(branch, "hex_bank[2] = (uint64_t)(a3)"));
+    CHECK(!std::strstr(r.text, "in_x21"));
+    reject(words, 20u, 0x3dc007e0u);  // Reloads a different frame slot.
+    reject(words, 18u, 0x3d8003e1u);  // Wrong vector saved across BLR.
+    reject(words, 21u, 0x350000f5u);  // W21 instead of X21.
+    reject(words, 19u, 0xd63f0200u);  // Unverified X16 target.
+    IrV2Result display{};
+    CHECK(run_words(words, n, "swift_error", IrV2OutputIntent::Display, display) == HEX_OK);
+    CHECK(display.text && !std::strstr(display.text, "hex_resume_"));
+  }
   // Constructed error in X0 with a live SP+8 local on the other path.
   {
     uint32_t words[] = {

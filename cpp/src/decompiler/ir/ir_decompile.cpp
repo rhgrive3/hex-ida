@@ -19,6 +19,7 @@ static constexpr uint64_t kSysRegFpsr = 0xda21u;
 // #10016, test_joined_call_results_q_copy and test_joined_checked_x1_pair.
 // The frame planner must mirror each live definition to its result register.
 struct JoinedReturnWrites {
+  uint64_t physical_error_test = 0u;
   uint32_t paired_x1 = kNoVal;
   uint32_t updated_x0 = kNoVal;
   static constexpr uint32_t kCapacity = 16u;
@@ -249,6 +250,47 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
     }
     return true;
   };
+  // #10016, test_resume_swift_error_carrier. A guarded BLR can
+  // return an error in X21 while Q0 is restored from a private slot.
+  // Mirror the actual live reload, including on the no-more-calls edge.
+  auto prove_error_reload = [&](uint32_t b, uint32_t i) {
+    if (!joined_writes || joined_writes->physical_error_test ||
+        joined_writes->count >= JoinedReturnWrites::kCapacity || fn.num_blocks != 4u ||
+        i < fn.blk_start[b] + 2u || i + 2u != fn.blk_end[b] || i + 2u >= fn.word_count)
+      return false;
+    const auto& save = fn.dec[i - 2u];
+    const auto& call = fn.dec[i - 1u];
+    const auto& load = fn.dec[i];
+    const auto& test = fn.dec[i + 1u];
+    const auto& spill = fn.dec[i + 2u];
+    auto local_q0 = [](const auto& d) {
+      return d.width == 128u && d.flags == DEC_FLAG_FP_SIMD && d.rd == 0u &&
+          d.rn == 31u && d.addr_mode == ADDR_UNSIGNED_OFFSET;
+    };
+    if (save.kind != DEC_MEM_STORE || !local_q0(save) || !local_q0(load) ||
+        save.imm_s != load.imm_s || call.kind != DEC_BLR || call.flags ||
+        call.width != 64u || call.rn < 8u || call.rn > 15u ||
+        test.kind != DEC_CBNZ || test.width != 64u || test.rd != 21u || !test.pc ||
+        test.target_idx <= i + 2u || test.target_idx >= fn.word_count ||
+        spill.kind != DEC_MEM_STORE || !local_q0(spill) || spill.imm_s == save.imm_s)
+      return false;
+    for (uint32_t j = 0u; j < fn.word_count; ++j) {
+      if (j == i + 1u) continue;
+      const auto& d = fn.dec[j];
+      if (d.rd == 21u || d.rn == 21u || d.rm == 21u || d.ra == 21u) return false;
+    }
+    uint32_t id = kNoVal;
+    for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+      const auto& v = fn.insts[k];
+      if (v.dead || v.block != b || v.pc != load.pc || v.op != OP_MEM_LOAD) continue;
+      if (id != kNoVal || v.width != 128u || v.reg_class != REG_CLASS_VEC) return false;
+      id = k;
+    }
+    if (id == kNoVal) return false;
+    joined_writes->ids[joined_writes->count++] = id;
+    joined_writes->physical_error_test = test.pc;
+    return true;
+  };
   uint32_t sources = 0u;
   bool hit_entry = false;
   bool saw_early_ret = false;
@@ -412,6 +454,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
             if (!ok_gp && !ok_fp) return false;
             break;
           }
+          if (prove_error_reload(b, i - 1u)) break;
           // #10016 (1322, 2313), test_joined_call_results_q_copy. A full
           // Q load consumed by a live same-block store is materialized even
           // when there is no subsequent call. Require a proven address and
@@ -1688,6 +1731,15 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         return reject_opaque();
       for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
         if (table.resume_pair_offs[p] < slot_end) return reject_opaque();
+    }
+    if (joined_writes.physical_error_test) {
+      if (!table.resume_x8_general || !table.resume_no_caller_stack || table.count != 2u ||
+          table.error_test_pc || table.error_slot || table.error_carrier_slot ||
+          !table.receiver_slot || !table.sites[0].has_resume_x20_val ||
+          !table.sites[1].resume_has_x20_offset || !joined_has_blr ||
+          fn.insts[table.sites[0].call_inst_id].pc + 8u != joined_writes.physical_error_test ||
+          fn.insts[table.sites[1].call_inst_id].op != OP_CALL) return reject_opaque();
+      table.error_test_pc = joined_writes.physical_error_test;
     }
     if (joined_writes.count || joined_writes.paired_x1 != kNoVal ||
         joined_writes.updated_x0 != kNoVal) {

@@ -2347,7 +2347,7 @@ class CPrinter {
         emit_stmt(stmt, body_indent, 0u, last);
         return !oom_ && !truncated_;
       });
-      if ((func.resume_error_slot || func.resume_error_carrier_slot) &&
+      if ((func.resume_error_slot || func.resume_error_carrier_slot || func.resume_physical_error) &&
           resume_error_reads_ != ((func.resume_odd_error_frame || func.resume_outgoing_error || func.resume_allocated_error) ? 0u : 1u))
         declaration_conflict_ = true;
       if (func.resume_sites && func.resume_general && resume_emit_seq_ != resume_emit_total_) {
@@ -2972,6 +2972,8 @@ class CPrinter {
     // #10016, test_resume_swift_error_carrier. X21 is backed by a
     // verified nonvolatile GP, never a fabricated stack offset.
     const uint32_t carrier = f.resume_error_carrier_slot;
+    if (f.resume_physical_error && (carrier || f.resume_error_slot || f.resume_count != 2u ||
+        !f.resume_receiver_slot || (pro_mask & (1u << 21u)))) return false;
     if (f.resume_allocated_error &&
         (carrier != 12u || f.resume_receiver_slot != 13u || f.resume_pair_count != 1u ||
          f.resume_bytes != 32u || f.resume_pair_offs[0] || f.resume_pairs[0][0] != 19u ||
@@ -4032,7 +4034,7 @@ class CPrinter {
              "        \"stp x4,x5,[sp,#32]\\nstp x6,x7,[sp,#48]\\nstp x8,xzr,[sp,#64]\\n\"\n");
       if (f.resume_record_q_offset) emit_c("        \"stp x20,x21,[sp,#96]\\n\"\n");
       if (f.resume_outgoing_error) emit_c("        \"str x20,[sp,#112]\\n\"\n");
-      emit_c(carrier ? "        \"stp xzr,x21,[sp,#80]\\n\"\n"
+      emit_c((carrier || f.resume_physical_error) ? "        \"stp xzr,x21,[sp,#80]\\n\"\n"
                      : "        \"stp xzr,xzr,[sp,#80]\\n\"\n");
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
         emit_c("        \"stp x"); emit_u64_dec(f.resume_pairs[p][0]);
@@ -7422,13 +7424,15 @@ typedef struct {
 
       case CEXPR_RESUME_ERROR:
         if (!cur_func_ || !cur_func_->resume_x8_general ||
-            (!cur_func_->resume_error_slot && !cur_func_->resume_error_carrier_slot)) {
+            (!cur_func_->resume_error_slot && !cur_func_->resume_error_carrier_slot &&
+             !cur_func_->resume_physical_error)) {
           declaration_conflict_ = true;
           return;
         }
         ++resume_error_reads_;
         emit_sv(frame_out_); emit_ch('[');
-        emit_u64_dec(cur_func_->resume_error_slot ? cur_func_->resume_error_slot
+        emit_u64_dec(cur_func_->resume_physical_error ? 11u :
+                     cur_func_->resume_error_slot ? cur_func_->resume_error_slot
                                                   : cur_func_->resume_error_carrier_slot);
         emit_ch(']');
         break;
