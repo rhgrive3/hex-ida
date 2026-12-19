@@ -2,19 +2,23 @@ import {queryRecord} from '../memory/data-input.js';
 import { symbolicExecute } from '../executor.js';
 import { createTaintFlow } from '../taint/flow.js';
 import { QueryFailure, sameMemoryIdentity, monotonicNow, boundedLimit } from '../memory/query-state.js';
-import { projectTaint } from '../projection/taint.js';
+import { buildTaintProjection } from '../projection/taint-format.js';
 import { isExecutionResult } from '../memory/execution-snapshot.js';
-const issued=new WeakMap();
-export function isTaintQueryResult(result,identity,modelIdentity) {
-  const state=issued.get(result);
-  if(!state)return false;
-  if(identity === undefined) identity = result.identity;if(modelIdentity === undefined) modelIdentity = result.modelIdentity;
-  if(!sameMemoryIdentity(result.identity,identity)||result.modelIdentity!==modelIdentity) return false;
+
+// Kept strictly private to query/taint.js so no external importer can register
+// forged taint results (regression ID: lane2-taint-cycle-private-weakmap).
+const issued = new WeakMap();
+export function isTaintQueryResult(result, identity, modelIdentity) {
+  const state = issued.get(result);
+  if (!state) return false;
+  if (identity === undefined) identity = result.identity;
+  if (modelIdentity === undefined) modelIdentity = result.modelIdentity;
+  if (!sameMemoryIdentity(result.identity, identity) || result.modelIdentity !== modelIdentity) return false;
   try {
-    const valid=!state.signal?.aborted && !state.isCancelled?.()
+    const valid = !state.signal?.aborted && !state.isCancelled?.()
       && (!state.getCurrentModelIdentity || result.modelIdentity === state.getCurrentModelIdentity())
-      && (!state.getCurrentIdentity || sameMemoryIdentity(result.identity,state.getCurrentIdentity()))
-      && isExecutionResult(state.execution,result.identity,state.ir);
+      && (!state.getCurrentIdentity || sameMemoryIdentity(result.identity, state.getCurrentIdentity()))
+      && isExecutionResult(state.execution, result.identity, state.ir);
     return valid && !state.signal?.aborted;
   } catch { return false; }
 }
@@ -52,7 +56,7 @@ export function queryTaint(ir,inputOptions={}) {
       ...data,execution,metrics:Object.freeze({...flow.metrics(),queryMilliseconds:monotonicNow()-start})});
     const lifecycle={ir,execution,getCurrentIdentity:options.getCurrentIdentity,getCurrentModelIdentity:options.getCurrentModelIdentity,signal:options.signal,isCancelled:options.isCancelled};
     issued.set(result,lifecycle);
-    const projection=projectTaint(result);
+    const projection=buildTaintProjection(result,result.identity,result.modelIdentity);
     flow.check(); checkModel();
     const final=Object.freeze({...result,evidence:projection.evidence,graph:projection.graph,
       metrics:Object.freeze({...flow.metrics(),queryMilliseconds:monotonicNow()-start})});

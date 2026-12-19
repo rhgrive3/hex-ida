@@ -1081,6 +1081,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/validation/polyscan-cycles-regression.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/validation/runtime-size-gate.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

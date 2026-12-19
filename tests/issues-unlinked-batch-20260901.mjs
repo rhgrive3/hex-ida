@@ -273,7 +273,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 // #3118 — semantic ABI adapter rejects structured argument metadata.
 {
   const { readFileSync } = await import('node:fs');
-  const source = readFileSync(new URL('../js/analysis/semantic-function-base.js', import.meta.url), 'utf8');
+  const source = readFileSync(new URL('../js/targets/abi/index.js', import.meta.url), 'utf8');
   const arg = source.slice(source.indexOf('argumentLocations({ functionPrototype'), source.indexOf('return Object.freeze(this.argumentLocations'));
   assert.doesNotMatch(arg, /String\(register \|\| ''\)/, 'register identity must not be String-coerced');
   assert.match(arg, /typeof reg === 'string' && reg\.trim\(\) !== ''/, 'registers must be canonical non-empty strings');

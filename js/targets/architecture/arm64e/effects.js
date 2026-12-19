@@ -7,7 +7,8 @@ import {
   createTemporaryValue,
 } from '../../../semantics/effects/index.js';
 import { isArm64eAuthenticatedLoadInstruction, liftArm64eAuthenticatedLoadEffects } from './effects-memory.js';
-import { arm64eEffectInstructionId, arm64eEffectMode, arm64eEffectOrigin } from './identity.js';
+import { ARM64E_PAUTH_KEYS, arm64eEffectInstructionId, arm64eEffectMode, arm64eEffectOrigin } from './identity.js';
+export { ARM64E_PAUTH_KEYS };
 
 export const ARM64E_EFFECTS_SEMANTIC_VERSION = '3';
 
@@ -15,14 +16,6 @@ const POINTER_BITS = 64;
 const KEY_BITS = 128;
 const PAUTH_STATE_BITS = 64;
 const PAUTH_STATE_ID = 'PAuthState';
-
-export const ARM64E_PAUTH_KEYS = Object.freeze({
-  ia: 'APIAKey',
-  ib: 'APIBKey',
-  da: 'APDAKey',
-  db: 'APDBKey',
-  ga: 'APGAKey',
-});
 
 const SIGN = Object.freeze({
   pacia: { key: 'ia', modifier: 'operand' },
