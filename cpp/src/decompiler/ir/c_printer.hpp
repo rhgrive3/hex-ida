@@ -18,6 +18,13 @@ struct JoinedGpTags {
   uint8_t or_mask = 0u;
 };
 
+struct GuardedContinuation {
+  uint64_t targets[12]{};
+  uint64_t transfer = 0u, failure = 0u, fallthrough = 0u;
+  uint32_t calls = 0u, blocks = 0u;
+  bool prepare[13]{}, marker[12]{};
+};
+
 struct CPrinterOptions {
   uint32_t indent_spaces = 2u;
   uint32_t max_text_bytes = 256u * 1024u;
@@ -50,6 +57,7 @@ struct CPrinterOptions {
   uint16_t dispatch_bytes = 0u;
   bool dispatch_fp = false;
   bool dispatch_x9_on_equal = false;
+  const GuardedContinuation* guarded = nullptr;
 };
 
 struct CPrintResult {

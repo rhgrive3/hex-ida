@@ -1172,6 +1172,38 @@ class CPrinter {
     return candidate;
   }
 
+  // #10016, test_guarded_continuation. Between original calls the C
+  // preparation helper runs below SP. Discard its scratch area before
+  // every BL so calls can access the two escaped stack slots in place.
+  void emit_guarded_steps(const GuardedContinuation& g) {
+    auto target = [&](uint64_t pc) {
+      emit_c("\" HEX_A64_SYMBOL(sub_");
+      for (int j = 60; j >= 0; j -= 4) {
+        if ((pc >> j) || !j) emit_ch("0123456789ABCDEF"[(pc >> j) & 15u]);
+      }
+      emit_c(") \"\\n");
+    };
+    emit_c("sub sp,sp,#80\\nstp x22,x21,[sp,#32]\\nstp x20,x19,[sp,#48]\\n"
+           "stp x29,x30,[sp,#64]\\nadd x29,sp,#64\\n\"\n");
+    for (uint32_t j = 0u; j <= g.calls; ++j) {
+      if (g.prepare[j]) {
+        emit_c("        \"stp x16,x30,[sp,#-16]!\\nmov x16,#"); emit_u64_dec(j);
+        emit_c("\\nbl 7f\\nldp x16,x30,[sp],#16\\n\"\n");
+      }
+      if (j < g.calls) {
+        emit_c("        \"bl "); target(g.targets[j]);
+        if (g.marker[j]) emit_c("mov x29,x29\\n");
+        emit_c("\"\n");
+      }
+    }
+    emit_c("        \"cmp x9,x8\\nb.ne 6f\\nmov x0,x19\\nldp x29,x30,[sp,#64]\\n"
+           "ldp x20,x19,[sp,#48]\\nldp x22,x21,[sp,#32]\\nb ");
+    target(g.transfer);
+    emit_c("6:\\nbl "); target(g.failure);
+    emit_c("b "); target(g.fallthrough);
+    emit_c("7:\\nsub sp,sp,#768\\n\"\n");
+  }
+
   // #10016, test_live_frame_dispatch. All 32 Q registers and volatile
   // X0..X18 plus LR occupy 672 bytes below the live application frame.
   // The C helper updates only slots it proves to be defined at the branch.
@@ -1191,21 +1223,35 @@ class CPrinter {
            "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
     emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
     emit_sv(name); emit_c(") \"\\n\"\n        HEX_A64_SYMBOL("); emit_sv(name);
-    emit_c(") \":\\nsub sp,sp,#"); emit_u64_dec(672u + opts_.dispatch_bytes); emit_c("\\n\"\n");
+    emit_c(") \":\\n");
+    if (opts_.guarded) {
+      if (opts_.guarded->calls > 12u) { declaration_conflict_ = true; return; }
+      emit_guarded_steps(*opts_.guarded);
+    } else {
+      emit_c("sub sp,sp,#"); emit_u64_dec(672u + opts_.dispatch_bytes); emit_c("\\n\"\n");
+    }
     auto pairs = [&](bool save, char cls, uint32_t last, uint32_t start, uint32_t stride) {
       for (uint32_t i = 0u; i < last; i += 2u) {
         emit_c(save ? "        \"stp " : "        \"ldp ");
         emit_ch(cls); emit_u64_dec(i); emit_ch(','); emit_ch(cls);
-        emit_u64_dec(cls == 'x' && i == 18u ? 30u : i + 1u);
+        emit_u64_dec(cls == 'x' && last == 20u && i == 18u ? 30u : i + 1u);
         emit_c(",[sp,#"); emit_u64_dec(start + stride * i); emit_c("]\\n\"\n");
       }
     };
-    pairs(true, 'x', 20u, 0u, 8u);
-    pairs(true, 'q', 32u, 160u, 16u);
+    const auto gp = opts_.guarded ? 30u : 20u;
+    const auto qbase = opts_.guarded ? 256u : 160u;
+    pairs(true, 'x', gp, 0u, 8u);
+    if (opts_.guarded) emit_c("        \"mrs x9,nzcv\\nstp x30,x9,[sp,#240]\\n\"\n");
+    pairs(true, 'q', 32u, qbase, 16u);
     emit_c("        \"mov x0,sp\\nbl \" HEX_A64_SYMBOL("); emit_sv(name);
     emit_c("_prepare) \"\\n\"\n");
-    pairs(false, 'q', 32u, 160u, 16u);
-    pairs(false, 'x', 20u, 0u, 8u);
+    pairs(false, 'q', 32u, qbase, 16u);
+    if (opts_.guarded) emit_c("        \"ldp x30,x9,[sp,#240]\\nmsr nzcv,x9\\n\"\n");
+    pairs(false, 'x', gp, 0u, 8u);
+    if (opts_.guarded) {
+      emit_c("        \"add sp,sp,#768\\nret\\n\");\n");
+      return;
+    }
     emit_c("        \"add sp,sp,#672\\n");
     emit_c(opts_.dispatch_fp ? "fcmp d1,#0.0\\n" : "cmp x0,#0\\n");
     emit_c(opts_.dispatch_x9_on_equal ? "csel x8,x9,x8,eq\\n" : "csel x8,x8,x9,eq\\n");
