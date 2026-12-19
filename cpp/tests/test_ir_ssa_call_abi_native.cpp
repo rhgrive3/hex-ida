@@ -18616,6 +18616,82 @@ exit_probe:
 
 // #10016. A saved GP carries the physical Swift error between calls.
 // An ordinary AAPCS64 callee-save assumption would miss a newly thrown error.
+static void test_resume_split_base_save() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = 0x1025a9058ULL;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  auto reject = [&](auto& words, size_t index, uint32_t replacement) {
+    const uint32_t saved = words[index];
+    words[index] = replacement;
+    IrV2Result bad{};
+    CHECK(run_words(words, sizeof(words) / sizeof(words[0]), "samples",
+                    IrV2OutputIntent::Recompile, bad) == HEX_ERR_UNSUPPORTED);
+    // Validation can retain diagnostic text. A rejected shape must
+    // never produce a resumable frame or validated C.
+    CHECK(!bad.validate.ok);
+    CHECK(!bad.text || !std::strstr(bad.text, "hex_resume_"));
+    words[index] = saved;
+  };
+  // Split GP save around a vector pair and a checked stack canary.
+  {
+    uint32_t words[] = {
+        0xd10203ffu, 0x6d0123e9u, 0xf90013fcu, 0xa9036bfbu, 0xa90463f9u, 0xa9055bf7u,
+        0xa9064ff4u, 0xa9077bfdu, 0x9101c3fdu, 0xf90003f5u, 0xb000a728u, 0xf9453508u,
+        0xf9400108u, 0xf90007e8u, 0xb4000b00u, 0xaa0003f6u, 0xcb000029u, 0xf100013fu,
+        0x9a89a528u, 0x91000529u, 0xf1000d3fu, 0x54000a23u, 0xaa0203f4u, 0x9341fd08u,
+        0xd37ff91au, 0x0f0664e8u, 0x0f0264e9u, 0x5280005cu, 0xf000def7u, 0x911962f7u,
+        0x7d4002c0u, 0x0f10a400u, 0x5e21d800u, 0x5286f7a8u, 0x72a6b0c8u, 0x1e270101u,
+        0x1e210800u, 0x529fc008u, 0x72a8dfe8u, 0x1e270101u, 0x1e212000u, 0x1e20cc20u,
+        0x1e282000u, 0x1e209d00u, 0x1e260008u, 0x52aff009u, 0x6a28013fu, 0x540008e0u,
+        0x52802008u, 0x72b8e008u, 0x1e270101u, 0x1e212000u, 0x5400086du, 0x1e292000u,
+        0x54000845u, 0x1e380013u, 0xaa1703e0u, 0x97f17f7eu, 0x52800441u, 0x528000e2u,
+        0x943357d3u, 0xaa0003f8u, 0x943354f2u, 0xd37ff808u, 0xd1010108u, 0xa901231cu,
+        0x79004313u, 0xf9400299u, 0xf9400b33u, 0xb1000a7bu, 0x54000666u, 0xaa1903e0u,
+        0x94335875u, 0x34000080u, 0xf9400f28u, 0xeb48077fu, 0x540000edu, 0xeb1b027fu,
+        0x9a9bc261u, 0x52800022u, 0xaa1903e3u, 0x97ffc68au, 0xaa0003f9u, 0xf9400b08u,
+        0xb4000508u, 0xa9412728u, 0xd341fd29u, 0xcb080129u, 0xf100093fu, 0x5400042bu,
+        0x8b080329u, 0x7940430au, 0x7900412au, 0xb1000908u, 0x540003a6u, 0xf9000b28u,
+        0xaa1803e0u, 0x9433586bu, 0xf9000299u, 0x91000ad6u, 0xf1000b5au, 0x54fff721u,
+        0xf94007e8u, 0xb000a729u, 0xf9453529u, 0xf9400129u, 0xeb08013fu, 0x54000241u,
+        0xf94003f5u, 0xa9477bfdu, 0xa9464ff4u, 0xa9455bf7u, 0xa94463f9u, 0xa9436bfbu,
+        0xf94013fcu, 0x6d4123e9u, 0x910203ffu, 0xd65f03c0u, 0xd4200020u, 0xd4200020u,
+        0xd4200020u, 0xd4200020u, 0xd4200020u, 0xd4200020u, 0xd4200020u, 0x94335123u,
+    };
+    constexpr size_t n = sizeof(words) / sizeof(words[0]);
+    IrV2Result r{};
+    CHECK(run_words(words, n, "samples", IrV2OutputIntent::Recompile, r) == HEX_OK);
+    CHECK(r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "str x21,[sp]\\n.cfi_offset x21, -128"));
+    CHECK(std::strstr(r.text, "ldr x21,[x29,#-112]\\n.cfi_restore x21"));
+    CHECK(std::strstr(r.text, "str x28,[x29,#-80]"));
+    CHECK(std::strstr(r.text, "stp d9, d8, [x29,#-96]"));
+    CHECK(!std::strstr(r.text, "stp x28, x21, [x29"));
+    reject(words, 9u, 0xf90007f5u);    // Save overlaps stack guard.
+    reject(words, 13u, 0xf90003e8u);   // Guard overwrites X21 instead.
+    reject(words, 55u, 0x1e380015u);   // Unexpected X21 definition.
+    reject(words, 98u, 0xf90003f9u);   // Late store into the X21 spill.
+    reject(words, 108u, 0xf94007f5u);  // Restore guard as X21.
+    reject(words, 114u, 0xf94017fcu);  // Read padding rather than X28.
+    reject(words, 115u, 0x6d4127e8u);  // Reverse FP registers.
+    IrV2Result display{};
+    CHECK(run_words(words, n, "samples", IrV2OutputIntent::Display, display) == HEX_OK);
+    CHECK(display.text && !std::strstr(display.text, "hex_resume_"));
+  }
+}
+
 static void test_resume_swift_error_carrier() {
   auto run_words = [](const uint32_t* words, size_t n, const char* name,
                       IrV2OutputIntent intent, IrV2Result& r) {
@@ -19295,6 +19371,7 @@ int main() {
   test_resume_receiver_record();
   test_resume_two_error_checks();
   test_resume_mixed_receiver();
+  test_resume_split_base_save();
   test_resume_swift_error_carrier();
   test_resume_conditional_self_bank();
   test_resume_x8_sp_copy_on_one_edge();

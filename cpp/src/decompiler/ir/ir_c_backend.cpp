@@ -12432,6 +12432,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.resume_result_x1_offset = input.call_abi->resume_result_x1_offset;
     func_ast.resume_no_caller_stack = input.call_abi->resume_no_caller_stack;
     func_ast.resume_error_slot = input.call_abi->error_slot;
+    func_ast.resume_split_base_save = input.call_abi->split_base_save;
     func_ast.resume_bank_receiver = input.call_abi->bank_receiver;
     for (uint32_t c = 0u; c < input.call_abi->count; ++c)
       if (input.call_abi->sites[c].resume_error_checked) ++func_ast.resume_test_count;

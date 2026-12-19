@@ -217,6 +217,7 @@ struct SsaCallAbiTable {
   uint16_t resume_saved_off[10] = {};  // Entry-SP negative offset (F - sp_off) for x19..x28, 0 if unsaved.
   bool resume_x8_general = false;  // Generalized multi-pair resumable frame (x19..x28).
   bool resume_preserve_x21 = false;  // Reserve the second GP spill across both BLs.
+  bool split_base_save = false;  // Second lane of the first GP pair is at SP+0.
   bool bank_receiver = false;  // Read-only incoming X20 in register bank.
   bool unverified_error_carrier = false;  // Captured X21 without a complete transfer proof.
   bool allocated_error = false;  // X0 is published in X19 and X21 before notification.

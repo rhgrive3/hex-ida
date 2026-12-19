@@ -5921,6 +5921,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     //   + add x29, sp, #... [+ sub sp, sp, #...] + stur xB, [x29, #-(save_bytes - 24)]
     // which occupies the exact same 16-byte slot as `stp xA, xB, [x29, #-(save_bytes - 16)]`.
     bool has_split_str_stur = false;
+    bool split_base_save = false;
     bool odd_error_frame = false;
     bool dual_error = false;
     bool mixed_receiver = false;
@@ -6052,6 +6053,21 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // Parse contiguous 64-bit FP (d8..d15) + GP (x19..x28) STP prologue ending with stp x29, x30, [sp, #(fsize-16)].
       for (uint32_t i = stp_start; i < fn.word_count && total_pairs < 10u; ++i) {
         const auto& d = fn.dec[i];
+        // #10016, test_resume_split_base_save. A D-register pair
+        // precedes an odd GP save. Its partner is parked at SP+0 after
+        // the frame record. Pair them in the bank only, keeping both
+        // physical saves and unwind offsets at their original locations.
+        if (!prol_start && total_pairs == 1u && all_pair_is_fp[0] &&
+            all_pair_offs[0] == 16u && d.kind == DEC_MEM_STORE && !d.flags &&
+            d.width == 64u && d.rn == 31u && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+            d.imm_s == 32 && d.rd >= 19u && d.rd <= 28u && d.rd != 21u) {
+          split_base_save = true;
+          all_pairs[1][0] = static_cast<uint8_t>(d.rd);
+          all_pairs[1][1] = 21u;
+          all_pair_offs[1] = 32u;
+          ++total_pairs;
+          continue;
+        }
         if (d.kind == DEC_STP && !d.subop && d.rn == 31u &&
             d.addr_mode != ADDR_PRE_INDEX && d.addr_mode != ADDR_POST_INDEX) {
           const bool is_fp = (d.flags & DEC_FLAG_FP_SIMD) != 0u;
@@ -6070,6 +6086,40 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           all_pairs[total_pairs - 1u][0] != 29u ||
           all_pairs[total_pairs - 1u][1] != 30u ||
           all_pair_offs[total_pairs - 1u] != static_cast<uint16_t>(fsize - 16)) return 0u;
+      if (split_base_save) {
+        const uint32_t fp = total_pairs + 1u;
+        if (fp + 1u >= fn.word_count || fn.dec[fp].kind != DEC_FP_FROM_SP ||
+            fn.dec[fp].imm_s != fsize - 16 || !fn.blk_start || !fn.num_blocks ||
+            fsize != (total_pairs + 1u) * 16 || scratch.guard_store >= fn.num_insts)
+          return 0u;
+        const auto& guard = fn.insts[scratch.guard_store];
+        if (!sp.has_offset(guard.src0) || sp.offset_of(guard.src0) != base + 8 ||
+            guard.mem_bytes != 8u) return 0u;
+        const auto& save = fn.dec[fp + 1u];
+        if (save.kind != DEC_MEM_STORE || save.flags || save.width != 64u ||
+            save.addr_mode != ADDR_UNSIGNED_OFFSET || save.rn != 31u || save.rd != 21u ||
+            save.imm_s) return 0u;
+        for (uint32_t b = 1u; b < fn.num_blocks; ++b)
+          if (fn.blk_start[b] <= fp + 1u) return 0u;
+        // X21 must only be saved and restored here. A physical Swift
+        // error channel requires a separate proof. Reserve SP+0 even
+        // when an intervening write looks like another prologue spill.
+        uint32_t ret = 0u;
+        for (uint32_t i = fp + 2u; i < fn.word_count; ++i) {
+          if (fn.dec[i].kind != DEC_RET) continue;
+          if (ret || i <= fp + total_pairs + 3u || fn.dec[i].rn != 30u) return 0u;
+          ret = i;
+        }
+        if (!ret) return 0u;
+        for (uint32_t i = fp + 2u; i < fn.word_count; ++i) {
+          if (i == ret - total_pairs - 2u) { i = ret; continue; }
+          const auto& x = fn.dec[i];
+          if (x.rd == 21u || x.rn == 21u || x.rm == 21u ||
+              x.kind == DEC_SP_ADD_IMM || x.kind == DEC_FP_FROM_SP ||
+              (x.flags & DEC_FLAG_USES_SP)) return 0u;
+        }
+        split_stur_pc = save.pc;
+      }
       if (has_split_str_stur) {
         const uint32_t fp_idx = prol_start + 1u + total_pairs;
         const uint32_t stur_idx = fp_idx + 1u;
@@ -6512,10 +6562,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {
       const auto& v = fn.insts[i];
       if (v.dead) continue;
+      if (split_base_save && v.op == OP_MEM_STORE && sp.is_derived(v.src0) &&
+          v.pc > split_stur_pc && i != scratch.guard_store) return 0u;
       const bool is_prol_store = v.op == OP_MEM_STORE && sp.is_derived(v.src0) &&
           ((v.call_arg_flags & IR_MEM_PROLOGUE_CALLEE_SAVE) ||
            (v.pc >= pro_start_pc && v.pc < pro_end_pc) ||
-           (has_split_str_stur && v.pc == split_stur_pc));
+           ((has_split_str_stur || split_base_save) && v.pc == split_stur_pc));
       if (has_any_self_call && v.op == OP_PARAM && v.slot != kSlotSP && v.slot != kSlotMemToken) {
         if (v.slot > kSlotX0 + 7u) return 0u;
         const uint32_t count = v.slot - kSlotX0 + 1u;
@@ -6657,6 +6709,29 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
         }
         return matched == ((1u << total_pairs) - 1u);
+      }
+      if (split_base_save) {
+        if (end_idx < total_pairs + 2u) return false;
+        const uint32_t start = end_idx - total_pairs - 2u;
+        for (uint32_t b = 1u; b < fn.num_blocks; ++b)
+          if (fn.blk_start[b] > start && fn.blk_start[b] <= end_idx) return false;
+        auto restore_single = [](const auto& d, uint32_t reg, int64_t off) {
+          return d.kind == DEC_MEM_LOAD && !d.flags && d.width == 64u &&
+              d.rn == 31u && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+              d.rd == reg && d.imm_s == off;
+        };
+        if (!restore_single(fn.dec[start], 21u, 0) ||
+            !restore_single(fn.dec[end_idx - 3u], all_pairs[1][0], 32)) return false;
+        for (uint32_t p = 0u; p < total_pairs; ++p) {
+          if (p == 1u) continue;
+          const auto& ld = fn.dec[end_idx - 2u - p];
+          if (ld.kind != DEC_LDP || ld.subop || ld.rn != 31u || ld.width != 64u ||
+              ld.addr_mode != ADDR_SIGNED_OFFSET || ld.imm_s != all_pair_offs[p] ||
+              ld.flags != (all_pair_is_fp[p] ? DEC_FLAG_FP_SIMD : 0u) ||
+              ld.rd != all_pairs[p][0] || ld.rm != all_pairs[p][1]) return false;
+        }
+        const auto& add = fn.dec[end_idx - 1u];
+        return add.kind == DEC_SP_ADD_IMM && add.imm_s == fsize;
       }
       const uint32_t need = has_split_str_stur ? (total_pairs + 2u) : (total_pairs + 1u);
       if (end_idx < need) return false;
@@ -8323,6 +8398,16 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       out->unverified_error_carrier = true;
       return 0u;
     }
+    if (split_base_save) {
+      if (!no_caller_stack || stores_frame_pointer || fp_pair_count != 1u || error_test ||
+          carrier_slot || !gp_pairs) return 0u;
+      for (uint32_t c = 0u; c < k; ++c) {
+        const auto& site = sites[c];
+        if (fn.insts[site.call_inst_id].op != OP_CALL || site.outgoing_frame_bytes ||
+            plan[c].has_x8_off || plan[c].has_x20_off) return 0u;
+      }
+    }
+    out->split_base_save = split_base_save;
     // Commit generalized resumable frame and clear any partial bridge flags.
     ov_count = 0u;
     for (uint32_t c = 0u; c < k; ++c) {

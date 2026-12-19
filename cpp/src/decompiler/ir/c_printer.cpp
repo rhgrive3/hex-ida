@@ -3066,6 +3066,14 @@ class CPrinter {
       if ((pro_fp_mask & fp_bits) != 0u) return false;
       pro_fp_mask |= fp_bits;
     }
+    if (f.resume_split_base_save) {
+      if (!f.resume_pair_count || f.resume_pair_offs[0] != 32u ||
+          f.resume_pairs[0][1] != 21u || f.resume_fp_pair_count != 1u ||
+          f.resume_fp_pair_offs[0] != 16u || f.resume_bytes > 256u ||
+          f.resume_allocated_error || f.resume_error_carrier_slot) return false;
+      for (uint32_t j = 0u; j < f.resume_count; ++j)
+        if (f.resume_sites[j].is_tail) return false;
+    }
     // #10016, test_resume_swift_error_carrier. X21 is backed by a
     // verified nonvolatile GP, never a fabricated stack offset.
     const uint32_t carrier = f.resume_error_carrier_slot;
@@ -3772,6 +3780,12 @@ class CPrinter {
           }
         }
         const auto id = resume_id(rhs);
+        // #10016, test_resume_split_base_save. A trap terminates the
+        // branch. Propagating loop-exit liveness through it can spill the
+        // final call result before the first iteration has defined it.
+        if (!id && !lhs && rhs && rhs->kind == CEXPR_CALL && !rhs->lhs &&
+            !rhs->arg_count && rhs->text == hex::StringView("__builtin_trap", 14u))
+          live.zero();
         if (!id) return reads(reads, rhs, live, 0u);
         if (lhs && (lhs_vi < 0 || (!is_spillable(lhs->type) && !is_gp2_ret(lhs->type) &&
                                    !is_f32x2_ret(lhs->type))))
@@ -4181,6 +4195,14 @@ class CPrinter {
           emit_u64_dec(extra + fp_neg + 16u); emit_c("\\n\"\n");
           continue;
         }
+        if (f.resume_split_base_save && !p) {
+          emit_c("        \"str x"); emit_u64_dec(a); emit_c(",[x29,#-");
+          emit_u64_dec(fp_neg); emit_c("]\\n.cfi_offset x");
+          emit_u64_dec(a); emit_c(", -"); emit_u64_dec(extra + fp_neg + 16u);
+          emit_c("\\nstr x21,[sp]\\n.cfi_offset x21, -");
+          emit_u64_dec(extra + f.resume_bytes); emit_c("\\n\"\n");
+          continue;
+        }
         if (f.resume_allocated_error) {
           emit_c("        \"str x19,[x29,#-16]\\n.cfi_offset x19, -32\\n\"\n");
           continue;
@@ -4381,6 +4403,13 @@ class CPrinter {
           emit_c("]\\n.cfi_restore x"); emit_u64_dec(a); emit_c("\\n\"\n");
           continue;
         }
+        if (f.resume_split_base_save && !p) {
+          emit_c("        \"ldr x"); emit_u64_dec(a); emit_c(",[x29,#-");
+          emit_u64_dec(fp_neg); emit_c("]\\n.cfi_restore x");
+          emit_u64_dec(a); emit_c("\\nldr x21,[x29,#-"); emit_u64_dec(f.resume_bytes - 16u);
+          emit_c("]\\n.cfi_restore x21\\n\"\n");
+          continue;
+        }
         if (f.resume_allocated_error) {
           emit_c("        \"ldr x19,[x29,#-16]\\n.cfi_restore x19\\n\"\n");
           continue;
@@ -4445,7 +4474,8 @@ class CPrinter {
       saved_off[30] = f.resume_bytes - 8u;
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
         saved_off[f.resume_pairs[p][0]] = f.resume_pair_offs[p];
-        saved_off[f.resume_pairs[p][1]] = f.resume_pair_offs[p] + 8u;
+        saved_off[f.resume_pairs[p][1]] =
+            f.resume_split_base_save && !p ? 0u : f.resume_pair_offs[p] + 8u;
       }
       uint32_t saved_fp_off[8]{};
       if (f.resume_mixed_receiver) {
