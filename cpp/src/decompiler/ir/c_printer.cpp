@@ -3702,6 +3702,13 @@ class CPrinter {
       }
       if (clears != 1u || handlers != 1u || receivers != 2u) return false;
     }
+    // #10016, test_preserved_error_carrier. The second GP slot holds
+    // the live error register between the two callbacks. A second spill
+    // would overwrite X21 before the next call.
+    if (f.resume_preserve_x21 &&
+        (peak_spills > 1u || f.resume_pair_count != 1u || f.resume_pairs[0][1] != 21u ||
+         f.resume_error_slot || f.resume_receiver_slot || f.resume_fp_pair_count ||
+         f.arm64_stack_saved_gp || f.arm64_stack_saved_fp)) return false;
     resume_use_fp_spills_ = (usable_fp_spills > 0u && peak_spills > usable_gp_spills);
     const uint32_t active_reg_spills = resume_use_fp_spills_ ? usable_reg_spills : usable_gp_spills;
     if (peak_spills > active_reg_spills) {

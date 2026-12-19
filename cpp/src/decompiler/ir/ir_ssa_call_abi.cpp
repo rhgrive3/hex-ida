@@ -5500,7 +5500,66 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     uint64_t split_stur_pc = 0ULL;
     int64_t split_stur_fp_off = 0;
     uint8_t split_str_reg = 0u, split_stur_reg = 0u;
-    if (fn.dec[prol_start].kind == DEC_SP_ADD_IMM && fn.dec[prol_start].imm_s < 0) {
+    // #10016, test_preserved_error_carrier (1530). Some two-BL adapters
+    // park incoming X21 in a saved GP and a scalar argument in a saved D.
+    // There is no local/outgoing stack data. Save the carrier and X21
+    // directly as a GP pair instead, using the carrier as the scalar spill.
+    // Never touch D8..D15. X21 must remain live between calls and be
+    // restored from its private slot on return. Prove both halves of the
+    // frame and forbid all body memory accesses and unmodelled transfers.
+    const auto context_carrier = [&]() -> uint8_t {
+      if (!allow_joined_without_gap || fn.num_blocks != 1u || k != 2u ||
+          non_trap_calls != 2u || fn.word_count < 14u || prol_start) return 0u;
+      const auto* d = fn.dec;
+      const uint32_t end = fn.word_count;
+      const uint8_t gp = d[1].rd, fp = d[0].rd;
+      if (gp < 19u || gp > 28u || gp == 20u || gp == 21u || gp == 22u ||
+          fp < 8u || fp > 15u) return 0u;
+      auto slot = [](const DecInsn& x, DecKind kind, unsigned flags, uint8_t reg,
+                     unsigned mode, int off) {
+        return x.kind == kind && x.width == 64u && x.flags == flags && !x.subop &&
+            x.rn == 31u && x.rd == reg && x.addr_mode == mode && x.imm_s == off;
+      };
+      auto move = [](const DecInsn& x, uint8_t dst, uint8_t src) {
+        return x.kind == DEC_LOGIC_REG && x.subop == (1u << 2) && !x.flags &&
+            x.width == 64u && x.rd == dst && x.rn == 31u && x.rm == src && !x.aux;
+      };
+      auto scalar = [](const DecInsn& x, uint8_t dst, uint8_t src) {
+        return x.kind == DEC_FP_MOV && x.flags == DEC_FLAG_FP_SIMD && !x.subop &&
+            x.width == 32u && x.rd == dst && x.rn == src;
+      };
+      if (!slot(d[0], DEC_MEM_STORE, DEC_FLAG_FP_SIMD, fp, ADDR_PRE_INDEX, -32) ||
+          !slot(d[1], DEC_MEM_STORE, 0u, gp, ADDR_UNSIGNED_OFFSET, 8) ||
+          !slot(d[2], DEC_STP, 0u, 29u, ADDR_SIGNED_OFFSET, 16) || d[2].rm != 30u ||
+          d[3].kind != DEC_FP_FROM_SP || d[3].imm_s != 16 ||
+          !move(d[4], gp, 21u) || !scalar(d[5], fp, 0u) ||
+          d[end - 8u].kind != DEC_BL || !scalar(d[end - 7u], 0u, fp) ||
+          d[end - 6u].kind != DEC_BL || !move(d[end - 5u], 21u, gp) ||
+          !slot(d[end - 4u], DEC_LDP, 0u, 29u, ADDR_SIGNED_OFFSET, 16) ||
+          d[end - 4u].rm != 30u ||
+          !slot(d[end - 3u], DEC_MEM_LOAD, 0u, gp, ADDR_UNSIGNED_OFFSET, 8) ||
+          !slot(d[end - 2u], DEC_MEM_LOAD, DEC_FLAG_FP_SIMD, fp, ADDR_POST_INDEX, 32) ||
+          d[end - 1u].kind != DEC_RET || d[end - 1u].rn != 30u) return 0u;
+      bool have_tmp = false;
+      for (uint32_t j = 6u; j < end - 8u; ++j) {
+        const auto& x = d[j];
+        if (x.kind == DEC_MOVZ && x.width == 32u && x.rd == 8u) {
+          have_tmp = true;
+          continue;
+        }
+        if (!have_tmp) return 0u;
+        if (x.kind == DEC_BFM && x.width == 32u && x.rd == 8u && x.rn == 0u) continue;
+        if (!move(x, 0u, 8u)) return 0u;
+      }
+      return gp;
+    }();
+    if (context_carrier) {
+      is_split_prol = true;
+      base = -32; fsize = 32; total_pairs = 2u;
+      all_pairs[0][0] = context_carrier; all_pairs[0][1] = 21u;
+      all_pairs[1][0] = 29u; all_pairs[1][1] = 30u;
+      all_pair_offs[1] = 16u;
+    } else if (fn.dec[prol_start].kind == DEC_SP_ADD_IMM && fn.dec[prol_start].imm_s < 0) {
       base = fn.dec[prol_start].imm_s;
       fsize = -base;
       if (fsize < 32 || fsize > 4080 || (fsize % 16) != 0) return 0u;
@@ -5754,7 +5813,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // Verify all non-prologue SP-derived body stores stay strictly below the saved-register area,
     // and check whether any live instruction accesses or leaks a caller-stack address (sp_off >= 0).
     const uint64_t pro_start_pc = fn.base_addr + static_cast<uint64_t>(prol_start + (is_split_prol ? 0u : 1u)) * 4ULL;
-    const uint64_t pro_end_pc = fn.base_addr + static_cast<uint64_t>(prol_start + (is_split_prol ? total_pairs : (1u + total_pairs))) * 4ULL;
+    const uint64_t pro_end_pc = fn.base_addr + static_cast<uint64_t>(prol_start + (is_split_prol && !context_carrier ? total_pairs : (1u + total_pairs))) * 4ULL;
     // #10016 (R13 Agent F): Close latent OP_CALLEE_SAVED(x19..x28) soundness hole.
     // Under AAPCS64, x19..x28 are never incoming arguments outside prologue saves,
     // except x20 when saved/restored in prologue/epilogue and verified by the
@@ -5847,6 +5906,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     // Verify every RET has a complete matching epilogue (all FP + GP + x29,x30 pairs + SP restore).
     auto verify_general_epilogue = [&](uint32_t end_idx) -> bool {
+      if (context_carrier) return end_idx == fn.word_count - 1u;
       if (is_split_prol) {
         if (end_idx < total_pairs) return false;
         uint32_t before_ldps = end_idx - total_pairs;
@@ -6947,7 +7007,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         non_trap_calls == 2u && !allow_joined_without_gap &&
         has_unresolved_gap && has_icall_site && !any_indirect_result_unknown;
     if (non_trap_calls < 3u && !has_any_x20_off && !allow_two_call_icall_gap &&
-        !nullable_dispatch_start && !forwarded_receiver && !cursor_loop) return 0u;
+        !context_carrier && !nullable_dispatch_start && !forwarded_receiver && !cursor_loop) return 0u;
     if (forwarded_receiver && (!plan[1].has_x20_val ||
         plan[1].x20_val != sites[0].call_inst_id)) return 0u;
     if (allow_joined_without_gap && reads_entry_x20 && !error_test && !x20_receiver_mode)
@@ -7044,6 +7104,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
     }
     out->resume_x8_general = true;
+    out->resume_preserve_x21 = context_carrier != 0u;
     if (restore_saved_result) out->resume_result_x1_offset = result_x1_offset;
     out->resume_no_caller_stack = no_caller_stack;
     out->resume_pair_count = static_cast<uint8_t>(gp_pairs);

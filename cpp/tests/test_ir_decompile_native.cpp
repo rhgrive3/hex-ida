@@ -8319,8 +8319,55 @@ static void test_joined_stack_s_pair() {
   reject(14u, 0x2d430400u);   // Non-SP base.
 }
 
+static void test_preserved_error_carrier() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // PR #10016, 1530. X21 is restored from X19 after both BLs,
+  // with the incoming S0 kept live across the first call.
+  uint32_t words[] = {
+      0xfc1e0fe8u, 0xf90007f3u, 0xa9017bfdu, 0x910043fdu, 0xaa1503f3u, 0x1e204008u,
+      0x528000a8u, 0x331d7008u, 0xaa0803e0u, enc_bl(700), 0x1e204100u, enc_bl(900),
+      0xaa1303f5u, 0xa9417bfdu, 0xf94007f3u, 0xfc4207e8u, enc_ret()};
+  constexpr uint32_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result res{};
+  CHECK(run_decompile(words, n, "preserved_error", &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  const std::string c(res.text ? res.text : "", res.text_len);
+  CHECK(c.find("stp x19, x21, [x29,#-16]") != std::string::npos);
+  CHECK(c.find("ldp x19,x21,[x29,#-16]") != std::string::npos);
+  CHECK(c.find("hex_bank[13] =") == std::string::npos);
+  CHECK(c.find("hex_resume_2:") != std::string::npos);
+  auto reject = [&](uint32_t pos, uint32_t bad) {
+    const uint32_t saved = words[pos];
+    words[pos] = bad;
+    CHECK(run_decompile(words, n, "bad_carrier", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+    words[pos] = saved;
+  };
+  reject(6u, 0xf90003e0u);   // alias saved registers
+  reject(10u, 0x1e204120u);  // read S9 instead of S8
+  reject(12u, 0xaa1403f5u);  // restore X21 from a different register
+  reject(15u, 0xfc4107e8u);  // unbalanced SP
+}
+
 int main() {
   test_joined_stack_s_pair();
+  test_preserved_error_carrier();
   test_forwarded_receiver_result();
   test_nullable_receiver_dispatch();
   test_joined_call_results_q_copy();
