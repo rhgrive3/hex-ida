@@ -8529,6 +8529,64 @@ static void test_joined_scalar_bank() {
   reject(27u, 0x910183ffu);  // incomplete stack restoration
 }
 
+// #10016 (3230). A loop exit can replace D9 via an X8 load. The
+// separate guard leaves the final BL's X0:X1 and Q2:Q3 untouched.
+static void test_guarded_saved_pair() {
+  uint32_t words[] = {
+      0xd10103ffu, 0x6d0123e9u, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+      0xaa0003f3u, 0xa90007e0u, 0x910023e0u,                 // save x0; pass sp+8
+      enc_bl(0x100), 0x1e604009u, 0x1e604028u,              // d9 = d0; d8 = d1
+      0xaa1303e0u, enc_bl(0x140), 0xb40000e0u,              // skip loop and override
+      0xaa1303e0u, enc_bl(0x180), 0xb5ffffc0u,              // while (call(x19))
+      0x90000008u, 0xf9400108u, 0xfd400109u,                // d9 = *x8
+      0xaa1303e0u, enc_bl(0x1c0),                           // cleanup
+      0xf94003e8u, 0xf94007e9u, 0xeb08013fu, 0x54000101u,   // guard
+      0x1e604120u, 0x1e604101u,                             // d0 = d9; d1 = d8
+      0xa9437bfdu, 0xa9424ff4u, 0x6d4123e9u, 0x910103ffu, enc_ret(), enc_bl(0x200),
+  };
+  auto run = [&](bool accept) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "saved_pair";
+    in.name_len = 10u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!accept) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      CHECK(!str_contains(res.text, res.text_len, "hex_resume_"));
+      return;
+    }
+    CHECK(st == HEX_OK && res.validate.ok);
+    CHECK(str_contains(res.text, res.text_len, ".f0, &hex_bank[22], 8);"));
+    CHECK(str_contains(res.text, res.text_len, ".f1, &hex_bank[24], 8);"));
+    CHECK(str_contains(res.text, res.text_len, "__builtin_memcpy(&hex_bank[22], &"));
+    CHECK(str_contains(res.text, res.text_len, "__builtin_memcpy(&hex_bank[24], &"));
+    CHECK(str_contains(res.text, res.text_len, "hex_bank[23] = 0;"));
+    CHECK(str_contains(res.text, res.text_len, "hex_bank[25] = 0;"));
+    CHECK(!str_contains(res.text, res.text_len, "hex_bank[27] = 0;"));
+    CHECK(str_contains(res.text, res.text_len, "2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#176]"));
+  };
+  run(true);
+  auto reject = [&](uint32_t i, uint32_t replacement) {
+    const auto old = words[i];
+    words[i] = replacement;
+    run(false);
+    words[i] = old;
+  };
+  reject(9u, 0x1e204009u);    // mixed S9 / D8 save
+  reject(22u, 0xf94003e1u);   // guard clobbers X1
+  reject(27u, 0x1e604102u);   // writes D2 instead of D1
+  reject(27u, 0x1e604121u);   // same saved lane twice
+  reject(31u, 0x9100c3ffu);   // incomplete SP restoration
+}
+
 // #10016 (2029, 3654). The GP pair stays live alongside a recomputed
 // prefix of double lanes even across intervening untyped cleanup calls.
 static void test_saved_double_results() {
@@ -9520,6 +9578,7 @@ int main() {
   test_joined_call_results_q_copy();
   test_guarded_fcvt_result();
   test_scaled_call_result();
+  test_guarded_saved_pair();
   test_saved_double_results();
   test_joined_scalar_bank();
   test_resume_x8_phi_copies();

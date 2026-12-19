@@ -2526,12 +2526,12 @@ uint32_t scaled_call_return_block(const SsaFunction& fn, const uint32_t* v0_root
 
 // #10016 (2029, 3654), test_saved_double_results. A final untyped BL
 // leaves X0:X1 live alongside a reconstructed pair or quartet of doubles.
-// Restrict the entire suffix to the same block. D0 is adjusted by a
-// literal or by a load after a comparison of two saved doubles. All
-// higher lanes are copied from saved registers or untouched by the suffix.
+// In the same-block form D0 is adjusted by a literal or by a load
+// after a comparison of two saved doubles. Higher lanes are copied
+// from saved registers or untouched by the suffix.
 uint32_t saved_double_result_block(const SsaFunction& fn, uint32_t* count) {
   if (!count) return kNoVal;
-  if (!fn.ret_abi_ambiguous || fn.ret_is_fp || !fn.has_ret_val || fn.hfa_count ||
+  if (fn.ret_is_fp || !fn.has_ret_val || fn.hfa_count ||
       fn.num_call_snaps < 2u || !fn.dec || !fn.blk_end || !fn.blk_start ||
       !fn.terms || !fn.cfg.reachable_mask || fn.word_count < 8u) return kNoVal;
   uint32_t b = kNoVal;
@@ -2542,9 +2542,16 @@ uint32_t saved_double_result_block(const SsaFunction& fn, uint32_t* count) {
     if (b != kNoVal) return kNoVal;
     b = i;
   }
-  if (b == kNoVal || fn.blk_end[b] != fn.word_count) return kNoVal;
-  uint32_t end = fn.word_count - 1u;
+  if (b == kNoVal || !fn.blk_end[b] || fn.blk_end[b] > fn.word_count) return kNoVal;
+  const bool guarded = fn.blk_end[b] != fn.word_count;
+  if (!guarded && !fn.ret_abi_ambiguous) return kNoVal;
+  uint32_t end = fn.blk_end[b] - 1u;
   if (fn.dec[end].kind != DEC_RET || fn.dec[end].rn != 30u) return kNoVal;
+  if (guarded) {
+    if (!end || fn.dec[end - 1u].kind != DEC_SP_ADD_IMM || fn.dec[end - 1u].imm_s <= 0)
+      return kNoVal;
+    --end;
+  }
   uint32_t restored = 0u;
   while (end && fn.dec[end - 1u].kind == DEC_LDP) {
     const auto& d = fn.dec[--end];
@@ -2554,8 +2561,6 @@ uint32_t saved_double_result_block(const SsaFunction& fn, uint32_t* count) {
     else if (d.flags || d.rd < 19u || d.rd > 30u || d.rm < 19u || d.rm > 30u)
       return kNoVal;
   }
-  if (end < 7u || fn.blk_start[b] > end - 7u) return kNoVal;
-  const auto* t = fn.dec + (end - 7u);
   const auto saved = [&](uint32_t r) { return r < 16u && (restored & (1u << r)); };
   const auto add = [](const DecInsn& d) {
     return d.kind == DEC_FP_BINOP && d.subop == FP_ADD && d.width == 64u && d.rd == 0u;
@@ -2564,6 +2569,57 @@ uint32_t saved_double_result_block(const SsaFunction& fn, uint32_t* count) {
     return d.kind == DEC_FP_MOV && d.subop == FP_MOV_REG && d.width == 64u &&
            d.rd == r && saved(d.rn);
   };
+  // #10016 (3230), test_guarded_saved_pair. The sole normal return
+  // copies two saved doubles after a guard check. Prove its unique
+  // predecessor has the cleanup BL giving the GP result, and the only
+  // intervening writes are to scratch GPs and flags. The failure edge
+  // leads directly to the terminal BL, never back to the return block.
+  if (guarded) {
+    if (end < 2u || fn.blk_start[b] != end - 2u ||
+        !move(fn.dec[end - 2u], 0u) || !move(fn.dec[end - 1u], 1u) ||
+        fn.dec[end - 2u].rn == fn.dec[end - 1u].rn ||
+        fn.blk_end[b] != fn.word_count - 1u || fn.dec[fn.blk_end[b]].kind != DEC_BL ||
+        !fn.pred_off || !fn.pred_src || fn.pred_off[b + 1u] != fn.pred_off[b] + 1u ||
+        fn.terms[b].val >= fn.num_insts) return kNoVal;
+    // Require a complete initial pair, even if one lane is later
+    // replaced on a loop exit. Never assume a live-in D register
+    // is a saved return value or combine mismatched scalar widths.
+    if (fn.blk_end[0] > fn.word_count) return kNoVal;
+    uint32_t first = 0u;
+    while (first < fn.blk_end[0] && fn.dec[first].kind != DEC_BL) ++first;
+    if (fn.blk_end[0] - first < 3u) return kNoVal;
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      const auto& save = fn.dec[first + 1u + j];
+      if (save.kind != DEC_FP_MOV || save.subop != FP_MOV_REG || save.width != 64u ||
+          save.rn != j || save.rd != fn.dec[end - 2u + j].rn) return kNoVal;
+    }
+    const auto pred = static_cast<uint32_t>(fn.pred_src[fn.pred_off[b]]);
+    const auto& call = fn.insts[fn.terms[b].val];
+    if (pred >= fn.num_blocks || fn.blk_end[pred] != fn.blk_start[b] ||
+        call.dead || call.op != OP_CALL || call.block != pred ||
+        call.pc < fn.base_addr || (call.pc - fn.base_addr) % 4u) return kNoVal;
+    const auto start = (call.pc - fn.base_addr) / 4u;
+    const auto stop = fn.blk_end[pred];
+    if (stop < 4u || start < fn.blk_start[pred] || start > stop - 4u ||
+        fn.dec[start].kind != DEC_BL) return kNoVal;
+    const auto& branch = fn.dec[stop - 1u];
+    const auto& cmp = fn.dec[stop - 2u];
+    if (branch.kind != DEC_B_COND || branch.target_idx != fn.blk_end[b] ||
+        cmp.kind != DEC_SUB_REG || cmp.rd != 31u || cmp.flags != DEC_FLAG_SETS_FLAGS)
+      return kNoVal;
+    for (auto k = start + 1u; k < stop - 2u; ++k) {
+      const auto& d = fn.dec[k];
+      if (d.rd < 8u || d.rd > 17u) return kNoVal;
+      if (d.kind != DEC_ADRP &&
+          (d.kind != DEC_MEM_LOAD || d.flags || d.width != 64u ||
+           (d.addr_mode != ADDR_UNSIGNED_OFFSET && d.addr_mode != ADDR_UNSCALED)))
+        return kNoVal;
+    }
+    *count = 2u;
+    return b;
+  }
+  if (end < 7u || fn.blk_start[b] > end - 7u) return kNoVal;
+  const auto* t = fn.dec + (end - 7u);
   if (t[0].kind != DEC_BL) return kNoVal;
   if (t[1].kind == DEC_MOVZ && t[1].width == 64u && t[1].rd == 8u &&
       t[2].kind == DEC_FP_MOV && t[2].subop == FP_MOV_FROM_GP &&
@@ -9735,16 +9791,21 @@ HexStatus build_arm64_ssa(
     }
     // #10016, test_saved_double_results. Preserve the final D values
     // through DCE without inferring a public HFA return type.
-    if (infer_local_hfa && out->fp_returns && out->ret_abi_ambiguous) {
+    if (infer_local_hfa && out->fp_returns &&
+        (out->ret_abi_ambiguous || out->dec[word_count - 1u].kind == DEC_BL)) {
       uint32_t count = 0u;
       const auto b = saved_double_result_block(*out, &count);
       if (b != kNoVal) {
+        // A guard between the final BL and RET can hide the FP bank
+        // from same-block inference. Require both roots or fail closed.
+        out->ret_abi_ambiguous = true;
+        const bool guarded = out->blk_end[b] != word_count;
         FpReturnCandidates pieces{};
         pieces.width = 64u;
         for (uint32_t j = 0u; j < count; ++j) {
           const auto id = j ? ret_vec_hi[b * 3u + j - 1u] : ret_vec[b];
           if (id >= out->num_insts || out->insts[id].width != 64u ||
-              out->insts[id].op != (j ? OP_FP_MOV : OP_FP_ADD)) break;
+              out->insts[id].op != (j || guarded ? OP_FP_MOV : OP_FP_ADD)) break;
           pieces.ids[pieces.count++] = id;
         }
         if (pieces.count == count) out->fp_returns[b] = pieces;

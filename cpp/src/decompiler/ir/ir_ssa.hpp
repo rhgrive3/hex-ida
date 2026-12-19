@@ -318,7 +318,7 @@ bool dec_insn_may_write_gp_reg(const DecInsn& d, uint8_t reg);
 // Supply pre-DCE V0 roots during construction, or recheck the installed root.
 uint32_t scaled_call_return_block(const SsaFunction& fn, const uint32_t* v0_roots = nullptr);
 
-// #10016. Find the sole return of an adjusted D0 and saved D1..Dn.
+// #10016. Find the sole return of a saved or adjusted D0 and saved D1..Dn.
 uint32_t saved_double_result_block(const SsaFunction& fn, uint32_t* count);
 
 HexStatus build_arm64_ssa(

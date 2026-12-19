@@ -2314,7 +2314,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         return HEX_ERR_OOM;
       }
       for (uint32_t i = 0u; i < fn.num_insts; ++i) writes[i] = table.resume_writes[i];
-      uint32_t end = fn.word_count - 1u;
+      const bool guarded = fn.blk_end[saved_block] != fn.word_count;
+      // saved_double_result_block verified the separate ADD SP before RET.
+      uint32_t end = fn.blk_end[saved_block] - (guarded ? 2u : 1u);
       while (end && fn.dec[end - 1u].kind == DEC_LDP) --end;
       if (end < saved_count) return reject_opaque();
       for (uint32_t j = 0u; j < saved_count; ++j) {
@@ -2323,7 +2325,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         const auto& v = fn.insts[id];
         if (v.dead || v.block != saved_block || v.width != 64u || v.reg_class != REG_CLASS_VEC ||
             v.pc != fn.dec[end - saved_count + j].pc ||
-            v.op != (j ? OP_FP_MOV : OP_FP_ADD)) return reject_opaque();
+            v.op != (j || guarded ? OP_FP_MOV : OP_FP_ADD)) return reject_opaque();
         writes[id] = static_cast<uint8_t>(0x50u | j);
       }
       table.resume_writes = writes;
