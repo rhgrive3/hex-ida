@@ -1462,6 +1462,9 @@ struct LoweringCtx {
     constexpr uint8_t kSupportedOrderFlags =
         static_cast<uint8_t>(IR_MEM_ACQUIRE | IR_MEM_RELEASE);
     if ((ins.mem_flags & static_cast<uint8_t>(~kSupportedOrderFlags)) != 0u) return false;
+    // mem_bytes == 0u with width in {8, 16, 32, 64} matches OP_ATOMIC_RMW and
+    // width-only synthetic callers (e.g., test_e3_explicit_ops_zero_unhandled);
+    // ir_ssa.cpp always sets mem_bytes in {1, 2, 4, 8}.
     uint8_t bytes = ins.mem_bytes;
     if (bytes != 0u) {
       if (bytes != 1u && bytes != 2u && bytes != 4u && bytes != 8u) return false;
@@ -1477,9 +1480,25 @@ struct LoweringCtx {
     }
     const uint32_t srcs[3] = {ins.src0, ins.src1, ins.src2};
     for (uint32_t k = 0u; k < 3u; ++k) {
-      const uint32_t sid = follow_copies(insts, inst_count, srcs[k]);
-      if (sid == kNoVal || sid >= inst_count || sid == idx || insts[sid].dead != 0u) return false;
-      if (insts[sid].reg_class != REG_CLASS_GP && insts[sid].reg_class != REG_CLASS_SP) return false;
+      // Walk past follow_copies()'s 16-hop cap and HEX-AUD-010 narrowing stops
+      // (without modifying emission) so deep/cyclic/dangling copy chains fail closed
+      // while valid width-32 narrowing OP_COPY operands stay admitted.
+      uint32_t cur = srcs[k];
+      uint32_t slow = cur;
+      uint32_t steps = 0u;
+      for (;;) {
+        if (cur == kNoVal || cur >= inst_count || cur == idx || insts[cur].dead != 0u) return false;
+        if (insts[cur].reg_class != REG_CLASS_GP && insts[cur].reg_class != REG_CLASS_SP) return false;
+        if (insts[cur].op != OP_COPY) break;
+        const uint32_t next = insts[cur].src0;
+        if (next == kNoVal || next >= inst_count || next == cur) return false;
+        cur = next;
+        ++steps;
+        if ((steps & 1u) == 0u) {
+          slow = insts[slow].src0;
+          if (cur == slow) return false;
+        }
+      }
     }
     if (out_bytes) *out_bytes = bytes;
     return true;
@@ -6764,6 +6783,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         while (nd > 0u) nb[n++] = db[--nd];
         nb[n] = '\0';
         const uint32_t base_n = n;
+        // Checks func_name and params/locals (not TU-level globals/externs).
         if (name_table_has_name(&name_table, nb, n)) {
           bool unique_found = false;
           for (uint32_t sfx = 1u; sfx < 1000u; ++sfx) {

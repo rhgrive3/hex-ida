@@ -745,6 +745,8 @@ static void test_atomic_cas_fail_closed_and_diag() {
       {"__hex_atomic_cas(19, 3, 32, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_bytes = 3u; ins[3].width = 32u; }},
       {"__hex_atomic_cas(19, 16, 64, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_bytes = 16u; }},
       {"__hex_atomic_cas(19, 0, 0, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_bytes = 0u; ins[3].width = 0u; }},
+      {"__hex_atomic_cas(19, 0, 24, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_bytes = 0u; ins[3].width = 24u; }},
+      {"__hex_atomic_cas(19, 0, 128, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_bytes = 0u; ins[3].width = 128u; }},
       {"__hex_atomic_cas(19, 8, 32, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_bytes = 8u; ins[3].width = 32u; }},
       {"__hex_atomic_cas(19, 8, 64, 0x14, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_flags = IR_MEM_VOLATILE | IR_MEM_ACQUIRE; }},
       {"__hex_atomic_cas(19, 8, 64, 0x1, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_flags = IR_MEM_SIGNED; }},
@@ -768,7 +770,7 @@ static void test_atomic_cas_fail_closed_and_diag() {
     assert(contains(res.printed, nc.expect_sub));
   }
 
-  // Positive controls: widths 1/2/4/8, orderings, and SP-class operand stay recompile-clean.
+  // Positive controls: widths 1/2/4/8, mem_bytes=0 width fallback (32/64), and orderings.
   struct PosCase {
     uint8_t mem_bytes;
     uint8_t width;
@@ -782,6 +784,8 @@ static void test_atomic_cas_fail_closed_and_diag() {
       {2u, 32u, IR_MEM_ACQUIRE, "(uint16_t*)", "__ATOMIC_ACQUIRE", "__ATOMIC_ACQUIRE"},
       {4u, 32u, IR_MEM_RELEASE, "(uint32_t*)", "__ATOMIC_RELEASE", "__ATOMIC_RELAXED"},
       {8u, 64u, IR_MEM_ACQUIRE | IR_MEM_RELEASE, "(uint64_t*)", "__ATOMIC_ACQ_REL", "__ATOMIC_ACQUIRE"},
+      {0u, 32u, 0u, "(uint32_t*)", "__ATOMIC_RELAXED", "__ATOMIC_RELAXED"},
+      {0u, 64u, IR_MEM_ACQUIRE, "(uint64_t*)", "__ATOMIC_ACQUIRE", "__ATOMIC_ACQUIRE"},
   };
   for (const auto& pc : pos_cases) {
     IrInst insts[8]{};
@@ -796,6 +800,71 @@ static void test_atomic_cas_fail_closed_and_diag() {
     assert(contains(res.printed, pc.ptr_ty));
     assert(contains(res.printed, pc.succ));
     assert(contains(res.printed, pc.fail));
+  }
+
+  // Copy-chain edge cases past follow_copies()'s 16-hop limit & HEX-AUD-010 narrowing copy.
+  auto run_cas_big = [](IrInst* insts, uint32_t cnt, uint32_t cap, uint32_t ret_val) -> IrCBackendResult {
+    static BlockTerm term{};
+    term = {TERM_RET, 64, 0, 0, ret_val, -1, -1, 0x9090};
+    hex::Arena arena;
+    arena.init_fixed(g_val_arena, sizeof(g_val_arena));
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = &cnt;
+    in.inst_cap = cap;
+    in.block_terms = &term;
+    in.block_count = 1u;
+    in.entry_block = 0u;
+    IrCBackendConfig c{};
+    c.ret_type = CType::u(64u);
+    return run_ir_c_backend(arena, in, c);
+  };
+  // 17-hop OP_COPY chain ending in REG_CLASS_VEC must fail closed.
+  {
+    IrInst insts[24]{};
+    make_cas_base(insts);
+    insts[1].reg_class = REG_CLASS_VEC;
+    uint32_t prev = 1u;
+    for (uint32_t k = 0u; k < 17u; ++k) {
+      const uint32_t id = 4u + k;
+      insts[id] = mk_inst(OP_COPY, 64u, 0u, 0x9100u + k * 4u);
+      insts[id].reg_class = REG_CLASS_GP;
+      insts[id].src0 = prev;
+      prev = id;
+    }
+    insts[3].src1 = prev;
+    const auto res = run_cas_big(insts, 21u, 24u, 3u);
+    assert(res.ok && res.unhandled_op_count != 0u && !validate_ir_v2_c_output(res).ok);
+    assert(!contains(res.printed, "__atomic_compare_exchange_n"));
+  }
+  // 2-hop OP_COPY cycle must fail closed (no infinite loop).
+  {
+    IrInst insts[8]{};
+    make_cas_base(insts);
+    insts[4] = mk_inst(OP_COPY, 64u, 0u, 0x9200u);
+    insts[4].reg_class = REG_CLASS_GP;
+    insts[4].src0 = 5u;
+    insts[5] = mk_inst(OP_COPY, 64u, 0u, 0x9204u);
+    insts[5].reg_class = REG_CLASS_GP;
+    insts[5].src0 = 4u;
+    insts[3].src1 = 4u;
+    const auto res = run_cas_big(insts, 6u, 8u, 3u);
+    assert(res.ok && res.unhandled_op_count != 0u && !validate_ir_v2_c_output(res).ok);
+    assert(!contains(res.printed, "__atomic_compare_exchange_n"));
+  }
+  // HEX-AUD-010 valid width-32 narrowing OP_COPY of 64-bit param remains admitted.
+  {
+    IrInst insts[8]{};
+    make_cas_base(insts);
+    insts[4] = mk_inst(OP_COPY, 32u, 0u, 0x9300u);
+    insts[4].reg_class = REG_CLASS_GP;
+    insts[4].src0 = 1u;
+    insts[3].mem_bytes = 4u;
+    insts[3].width = 32u;
+    insts[3].src1 = 4u;
+    const auto res = run_cas_big(insts, 5u, 8u, 3u);
+    assert(res.ok && res.unhandled_op_count == 0u && validate_ir_v2_c_output(res).ok);
+    assert(contains(res.printed, "__atomic_compare_exchange_n("));
   }
 
   // Unused valid CAS still emits once and validates clean.
