@@ -1010,3 +1010,43 @@ test('WO-2 lane1: suiteHost validation fails closed and preserves expired knownF
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('registry keeps A7 on clean source at the projected commit and rejects stale checkouts', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'registry-a7-'));
+  const repoRoot = path.join(root, 'shard');
+  const sourceRoot = path.join(root, 'source');
+  const proof = 'tests/stage2/a7-cross-target-real-fixtures.test.mjs';
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  try {
+    fs.mkdirSync(path.join(repoRoot, 'tests/stage2'), { recursive: true });
+    git('init', '-q');
+    git('config', 'user.name', 'registry test');
+    git('config', 'user.email', 'registry@example.invalid');
+    const check = "import fs from 'node:fs'; process.exitCode = Number(fs.existsSync('projection'));";
+    fs.writeFileSync(path.join(repoRoot, proof), check);
+    fs.writeFileSync(path.join(repoRoot, 'ordinary.mjs'), check.replace('Number(fs.', 'Number(!fs.'));
+    git('add', '.');
+    git('commit', '-qm', 'source');
+    git('worktree', 'add', '--detach', sourceRoot, 'HEAD');
+    fs.writeFileSync(path.join(repoRoot, 'projection'), 'ephemeral');
+    const registries = [{ tests: [proof, 'ordinary.mjs'].map((p) => ({ path: p, runner: 'node-script', lane: 'pr-fast' })) }];
+    const run = () => runRegistry({ repoRoot, sourceRoot, registries, lane: 'pr-fast' });
+    assert.equal((await run()).passed, 2);
+    git('add', 'projection');
+    git('commit', '-qm', 'different head');
+    const stale = await run();
+    assert.equal(stale.failed, 1);
+    assert.match(stale.details.find((d) => d.path === proof).reason, /HEAD differs/);
+    fs.rmSync(sourceRoot, { recursive: true });
+    assert.equal((await run()).failed, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  assert.match(fast, /llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross/);
+  assert.match(fast, /git worktree add --detach "\$source_root" HEAD[\s\S]*HEX_REGISTRY_SOURCE_ROOT=[\s\S]*Restore exact-head ephemeral registry projection/);
+  assert.match(fast, /qemu-aarch64 -L \/usr\/aarch64-linux-gnu/);
+});

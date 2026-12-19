@@ -34,7 +34,7 @@
  *   - a pass is reported as XPASS (remove the knownFailing marker) and does not fail the run;
  *   - once `expires` is in the past (or missing/malformed) the entry fails the run.
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -403,6 +403,7 @@ export function classifyResult(entry, proc, now = new Date()) {
 
 export async function runRegistry({
   repoRoot = DEFAULT_ROOT,
+  sourceRoot = process.env.HEX_REGISTRY_SOURCE_ROOT,
   lane = null,
   owner = null,
   shard = null,
@@ -475,8 +476,24 @@ export async function runRegistry({
       if (!command) {
         detail = { status: 'failed', reason: `unknown runner: ${entry.runner}` };
       } else {
+        // A7 must attest the same commit as the projected shard. Its own
+        // clean-tree check still applies, including during local execution.
+        let cwd = repoRoot;
+        if (entry.path === 'tests/stage2/a7-cross-target-real-fixtures.test.mjs' && sourceRoot) {
+          const head = (dir) => execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+            cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+          }).trim();
+          try {
+            if (head(sourceRoot) !== head(repoRoot)) {
+              return finish(entry, { status: 'failed', reason: 'A7 source HEAD differs from the registry checkout' });
+            }
+            cwd = sourceRoot;
+          } catch (error) {
+            return finish(entry, { status: 'failed', reason: String(error.message) });
+          }
+        }
         const proc = await runProcess(command.cmd, command.args, {
-          cwd: repoRoot,
+          cwd,
           timeoutMs: budgetOf(entry),
           env: childEnv,
         });
