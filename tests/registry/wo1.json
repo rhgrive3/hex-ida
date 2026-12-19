@@ -924,10 +924,10 @@
       "runner": "node-test",
       "lane": "pr-fast",
       "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
+        "reason": "#10090 (baseline 39f0a3eaa): Tail-call return inference loses memcmp's result in an optimized AArch64 ELF. The JS strlen parameter also differs from the expected void pointer.",
         "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 3. type-recovery: FP positional gaps, incoming x0 return, tail-call return, and FP-over-helper-call return -- Expected values to be strictly equal:"
+        "expires": "2026-12-26",
+        "firstError": "func_tail_passthru returns void instead of a value (case 1), tail_strlen emits const char * (case 3)"
       }
     },
     {
@@ -948,13 +948,7 @@
     {
       "path": "tests/decompiler/audit-decompile-entry-ir-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 1. lowerArm64RawAssembly runs inside finalize before closePublicCOutput (declares storage & aligns provenance) -- baseDecompile should declare lowered v0 local:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/audit-entry-tu-fixes.test.mjs",
@@ -966,10 +960,10 @@
       "runner": "node-test",
       "lane": "pr-fast",
       "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
+        "reason": "#10090 (baseline 39f0a3eaa): The TU emits a tagged struct with a forward declaration and the native IR signature loses DWARF const qualification and parameter name.",
         "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: buildCTranslationUnit deduplicates and merges hex_struct_* typedefs across multiple functions and passes GCC -- The input did not match the regular expression /typedef struct \\{ uint64 field_0; uint64 field_8; \\} hex_struct_a1;/. In"
+        "expires": "2026-12-26",
+        "firstError": "Cases 6 and 8: merged struct declaration mismatch and int const_param(uint32_t* a1) instead of int const_param(const int * p)"
       }
     },
     {
@@ -990,13 +984,7 @@
     {
       "path": "tests/decompiler/c-output-closure-review-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: deeply nested parenthesized bitwise and ternary expressions complete in O(N) (< 50ms) -- The input did not match the regular expression /\\(uint64\\)\\(d\\)/. Input:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/call-materialization-and-labels.test.mjs",
@@ -1021,24 +1009,12 @@
     {
       "path": "tests/decompiler/closure-intrinsics-and-arrow.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Hex IR intrinsics, __arm64_nzcv_*, and glibc aliases emit guarded definitions, skip __HEX_ANY_ARGS, compile+link with aarch64-linux-gnu-gcc -O0, and run accurately under qemu-aarch64 -- The input did not match the regular expression"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/closure-memory-init-and-globals.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: memory subscript closure initializes uint8_t * memory = (uint8_t *)0, is idempotent, and reads real buffer bytes under qemu-aarch64 without SIGSEGV -- memory-init-buffer-read failed:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/decompile-engine-field.test.mjs",
@@ -1048,13 +1024,7 @@
     {
       "path": "tests/decompiler/faithful-emitter-hygiene.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: semantic decompiler sanitizes Swift callee $ without touching string arguments like \"$100\" and sets objcSyntax -- The input did not match the regular expression /__s4Test3fooSiyF\\(\"\\$100\"\\)/. Input:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/flag-semantics-precedence.test.mjs",
@@ -1064,13 +1034,7 @@
     {
       "path": "tests/decompiler/general-c-correctness.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: real ARM64 binaries satisfy C-syntax invariants (no dangling/duplicate labels, no .2d/?=/xFFFFFFF8, no scalar subscripts) -- 1/1_clang_O0_g::call_weak_fn failed C syntax:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/humaneval-974-1202-regressions.test.mjs",
@@ -1080,24 +1044,12 @@
     {
       "path": "tests/decompiler/humaneval-arity-and-closure.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 2. type-recovery: -O2 FP vs integer args, call-site propagation, and dead-arg suppression -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/humaneval-closure-got-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Fix 1: stack_chk_fail emits __stack_chk_fail alias without null include, is idempotent, and compiles+links under aarch64-linux-gnu-gcc -- stack-chk-fail-compile-link failed:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/humaneval-legacy-fixes.test.mjs",
@@ -1162,13 +1114,7 @@
     {
       "path": "tests/decompiler/ida-style.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: IDA style keeps line metadata and the decompiler line kind for provenance -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/ida-webs.test.mjs",
@@ -1178,35 +1124,17 @@
     {
       "path": "tests/decompiler/ios-legacy-objc-c-compat.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 4. expr.js renders ror/smulh/umulh as C function calls and never truncates with ellipsis -- 'long expression should remain complete'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/ios-semantic-c-and-batch.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/ios-wint-closure-regressions.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 3. Scanner precision: \\# preproc blanking, escaped newline preservation, subscriptBase uint8_t *, C namespaces, and a * b; -- The input did not match the regular expression /uint8_t \\* memory;/. Input:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/ir-quality-compare.test.mjs",
@@ -1218,33 +1146,21 @@
       "runner": "node-test",
       "lane": "pr-fast",
       "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
+        "reason": "#10090 (baseline 39f0a3eaa): Both snapshot verifications diverge from the committed 45-function manifest. Compare native output and shadow metadata before any baseline decision.",
         "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: golden-snapshot.mjs --verify passes 45/45 without mutating manifest.json -- Command failed: /opt/node22/bin/node /home/user/hex-ida/.claude/worktrees/agent-a6ec7d907069a59b6/tools/decompiler/golden-snapshot.mjs --verify"
+        "expires": "2026-12-26",
+        "firstError": "Cases 2 and 3: p00_simple_01_ret_only expected 52 bytes, got 71. All 45 output hashes differ on 39f0a3eaa."
       }
     },
     {
       "path": "tests/decompiler/legacy-pretty-review-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 3. augmentLegacyFpSignature does not misclassify void functions using v0 as scratch or calling bl/blr -- 'str-consumed v0 must remain void, got: double func0(void * a1)'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/legacy-stdlib-arity-and-fp.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 2. pads under-collected FP and GP arguments on fixed-arity calls (sqrtf, sqrt, fabs, pow, strtod) -- expected sqrtf((float)v0):"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/line-notes.test.mjs",
@@ -1254,13 +1170,7 @@
     {
       "path": "tests/decompiler/measure-g-tu-reconstruct.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: reconstructSource deduplicates typedefs, merges hex_struct_* definitions, and resolves mutual sub_* calls -- The input did not match the regular expression /typedef struct \\{ uint64 field_0; uint64 field_8; \\} hex_struct_a1;/. Input"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/memory-unknown-and-call-alias.test.mjs",
@@ -1270,13 +1180,7 @@
     {
       "path": "tests/decompiler/noise-parens-neon.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: C++ P5-1 parentheses, __atomic_* side-effect protection, and P5-3 const store coalescing -- Command failed: clang++ -std=c++20 -O2 -I/home/user/hex-ida/.claude/worktrees/agent-a6ec7d907069a59b6/cpp/include -I/home/user/hex-ida/.clau"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/out-of-ssa-phi-elimination.test.mjs",
@@ -1296,13 +1200,7 @@
     {
       "path": "tests/decompiler/pass10-fp-flags-casts-projection.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Pass 10: fsub hi/pl/hs/cs render as exact negated floating comparisons -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass10-legacy-fixes.test.mjs",
@@ -1327,24 +1225,12 @@
     {
       "path": "tests/decompiler/pass5-closure-prototypes-types.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: c-output-closure: dereferenced standalone global gets static backing word; non-dereferenced stays = 0 -- The input did not match the regular expression /static uint64 global_1FFD0 = \\(uint64\\)\\(uintptr_t\\)&__hex_global_1FFD0_backing"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass5-legacy-fp-postindex.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 1. fcmpe uses 2-operand indices and lowers b.mi/b.pl/b.gt against right operand (idx 658 pattern) -- expected fabd lowered to fabsf:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass5-phi-cycle-memo.test.mjs",
@@ -1359,35 +1245,17 @@
     {
       "path": "tests/decompiler/pass6-legacy-expr-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Fix 1 (idx=982): gates string-literal substitution on non-FP/non-SIMD destinations -- GP load must keep string-literal substitution"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass6-pipeline-field-rodata.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Fix 1: preserves ->field_N for 8-byte integer accesses, known struct pointers, fieldFor metadata, and phase8Optimize mode -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass6-pretty-closure-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: pretty/c.js: lowers FP conversion unary ops (fcvtzs/fcvtzu/scvtf/ucvtf/fcvt + aliases) for 32/64-bit and compiles with aarch64-linux-gnu-gcc -O0 -c -- pretty/c.js FP unary casts compile failed:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass6-semantic-budget-barrier.test.mjs",
@@ -1422,35 +1290,17 @@
     {
       "path": "tests/decompiler/pass8-legacy-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Group 1C: nonCanonical copy feeding post-index memory op and raw-register fallback lost sync (678/718/806) -- expected x4 = a1 before x4 = x4 + 1:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass8-pipeline-pretty.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Fix 1: printExpression casts pointer-typed operands to (uintptr_t) on integer-only operators and keeps valid pointer arithmetic clean -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass8-rodata-closure.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Fix 2c: ELF R_AARCH64_RELATIVE relocations initialize uint128, address-taken buffer, and dereferenced string pointer globals -- The input did not match the regular expression /static uint64 __hex_global_20048_buf\\[2\\] = \\{ \\(uint64\\"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass8-semantic-core.test.mjs",
@@ -1475,13 +1325,7 @@
     {
       "path": "tests/decompiler/pass9-semantic-core.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Fix 1: binText and unaryText cast pointer operands to (uintptr_t) on integer-only ops and compile with gcc -- '((uintptr_t)(a1)) - ((uintptr_t)(a2))'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass9-wiring-ir-closure.test.mjs",
@@ -1496,13 +1340,7 @@
     {
       "path": "tests/decompiler/practical-faithful-decompiler.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 6. decompile-legacy upgrades stack slots used in pointer dereferences from float/double to uint64 -- The input was expected to not match the regular expression /^\\s*double\\s+.*var_0\\b/m. Input:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/practical-faithful-tu.test.mjs",
@@ -1522,13 +1360,7 @@
     {
       "path": "tests/decompiler/semantic-arm64-review-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 8. arm64-extra-semantics: lastCmp invalidated by calls, operand writes, flag-setting asm; fccmp preserves guard or invalidates -- \"Cannot read properties of undefined (reading 'text')\""
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/stdlib-header-closure.test.mjs",
@@ -1558,13 +1390,7 @@
     {
       "path": "tests/decompiler/type-recovery-flag-review-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 2. RISC-V x10-x17 argument registers are preserved by hasRealValueUse on fixed-arity calls -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/value-dependency.test.mjs",
@@ -1576,10 +1402,10 @@
       "runner": "node-test",
       "lane": "pr-fast",
       "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
+        "reason": "#10090 (baseline 39f0a3eaa): The WASM-first renderer loses C++ receiver and field evidence in the overlay. Preserve the receiver register and field types.",
         "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Round 1 regressions: struct Player *, chained x86_64 cast, cxxEvidence no this=this, opaque method fallback -- Expected this->hp:"
+        "expires": "2026-12-26",
+        "firstError": "Rounds 1, 2, 3, 5: expected this->hp and receiver alias rewrites"
       }
     },
     {
@@ -1700,13 +1526,7 @@
     {
       "path": "tests/public-benchmark/gate-e-live-truth.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: live Gate E measures all 9 local corpus axes with provenance and never claims BEYOND_IDA without reexec evidence -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/public-benchmark/ida-parser.test.mjs",

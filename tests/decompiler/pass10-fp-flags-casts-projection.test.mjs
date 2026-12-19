@@ -21,7 +21,7 @@ test('Pass 10: fsub hi/pl/hs/cs render as exact negated floating comparisons', (
 
   const left = expr.variable('a', 64, true);
   const right = expr.variable('b', 64, true);
-  for (const [cond, innerOp] of [['hi', 'le'], ['pl', 'lt'], ['hs', 'lt'], ['cs', 'lt']]) {
+  for (const [cond, innerOp] of [['hi', 'le'], ['pl', 'lt'], ['hs', 'lt'], ['cs', 'lt'], ['lt', 'ge'], ['le', 'gt']]) {
     const ast = buildNZCVConditionExpression('fsub', cond, left, right, 64);
     assert.equal(ast.kind, 'unary');
     assert.equal(ast.op, 'lnot');
@@ -44,13 +44,21 @@ test('Pass 10: fsub hi/pl/hs/cs render as exact negated floating comparisons', (
     assert.equal(evaluateNZCVCondition('fsub', 'pl', a, b, 64), !(a < b), `pl mismatch for (${a}, ${b})`);
     assert.equal(evaluateNZCVCondition('fsub', 'hs', a, b, 64), !(a < b), `hs mismatch for (${a}, ${b})`);
     assert.equal(evaluateNZCVCondition('fsub', 'cs', a, b, 64), !(a < b), `cs mismatch for (${a}, ${b})`);
+    // FCMP unordered sets V, clears N and Z. LT and LE both include unordered.
+    assert.equal(evaluateNZCVCondition('fsub', 'lt', a, b, 64), !(a >= b));
+    assert.equal(evaluateNZCVCondition('fsub', 'le', a, b, 64), !(a > b));
+    const unordered = Number.isNaN(a) || Number.isNaN(b);
+    assert.equal(evaluateNZCVCondition('fsub', 'vs', a, b, 32), unordered);
+    assert.equal(evaluateNZCVCondition('fsub', 'vc', a, b, 32), !unordered);
   }
 
-  // lt, le, vs, vc remain on exact intrinsics
-  assert.equal(renderNZCVCondition('fsub', 'lt', 'a', 'b', 32), '__arm64_nzcv_fsub_lt_32((uint32_t)a, (uint32_t)b)');
-  assert.equal(renderNZCVCondition('fsub', 'le', 'a', 'b', 64), '__arm64_nzcv_fsub_le_64((uint64_t)a, (uint64_t)b)');
-  assert.equal(renderNZCVCondition('fsub', 'vs', 'a', 'b', 32), '__arm64_nzcv_fsub_vs_32((uint32_t)a, (uint32_t)b)');
-  assert.equal(renderNZCVCondition('fsub', 'vc', 'a', 'b', 32), '__arm64_nzcv_fsub_vc_32((uint32_t)a, (uint32_t)b)');
+  // #9929 emits ordered complements for LT/LE. VS/VC still need
+  // intrinsics and must receive IEEE bits, not numeric integer conversions.
+  assert.equal(renderNZCVCondition('fsub', 'lt', 'a', 'b', 32), '!(a >= b)');
+  assert.equal(renderNZCVCondition('fsub', 'le', 'a', 'b', 64), '!(a > b)');
+  const bitsOf = name => `((union { float f; uint32_t u; }){ .f = (float)(${name}) }.u)`;
+  assert.equal(renderNZCVCondition('fsub', 'vs', 'a', 'b', 32), `__arm64_nzcv_fsub_vs_32(${bitsOf('a')}, ${bitsOf('b')})`);
+  assert.equal(renderNZCVCondition('fsub', 'vc', 'a', 'b', 32), `__arm64_nzcv_fsub_vc_32(${bitsOf('a')}, ${bitsOf('b')})`);
 });
 
 test('Pass 10: renderBitvectorCast suppresses integer casts on floating-typed nodes', () => {

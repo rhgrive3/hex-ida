@@ -107,6 +107,7 @@ export function decompile(model, opts) {
   const ctx = buildContext(model, o);
   const types = inferTypes(model);
   ctx.types = types;
+  ctx.pointerReloads = pointerReloadSlots(ctx, insns);
   augmentLegacyFpSignature(model, types, ctx);
   const rt = (o.notes && o.notes.typeOf(o.addr, 'ret')) || (types.ret ? types.ret.type : 'void');
   ctx.callerReturnType = rt === 'unknown' ? 'int64' : rt;
@@ -1046,6 +1047,16 @@ function decideMaterial(model, vg) {
     for (const r of insn.reads) {
       const at = vg.at(insn.row, r);
       if (!at || (at.k === 'reg' && at.reg === r)) lost.add(r);
+      // LEGACY-WB-LOAD (tests/decompiler/pass5-legacy-fp-postindex.test.mjs,
+      // idx 674): ldr s1,[x0],#4; fabd s1,s1,s2 reads v1 after writeback
+      // invalidates the load address. Only a same-row evicted load must
+      // retain the register name. Other materialized values can stay split.
+      if (at?.k === 'reg' && at.reg === r && at.clobberedReg && !at.prevDef) {
+        const loaded = vg.defAt(at.row, r);
+        if (loaded?.k === 'mem' && loaded.row === at.row && loaded.baseReg === at.clobberedReg) {
+          rawReadNodes.add(loaded);
+        }
+      }
       if (at && at.k === 'reg' && at.prevDef) markLostInNode(at.prevDef);
     }
     if (insn.isReturn) {
@@ -1318,6 +1329,8 @@ function isClobberedMatName(ctx, matName, targetNode, atRow, sourceReg = null, r
 
 function computeFpVecKinds(model, callOf, symbolFor) {
   const scalarFpKinds = new Map();
+  const wordReductions = new Map();
+  const otherScalarUses = new Set();
   for (const insn of (model && Array.isArray(model.instructions) ? model.instructions : [])) {
     if (!insn || typeof insn !== 'object') continue;
     const mn = (typeof insn.mnemonic === 'string' ? insn.mnemonic : '').toLowerCase();
@@ -1328,6 +1341,7 @@ function computeFpVecKinds(model, callOf, symbolFor) {
       if (csig && (csig.retType === 'float' || csig.retType === 'double')) {
         if (!scalarFpKinds.has('v0')) scalarFpKinds.set('v0', new Set());
         scalarFpKinds.get('v0').add(csig.retType);
+        otherScalarUses.add('v0');
       }
     }
     const insnOps = Array.isArray(insn.ops) ? insn.ops : [];
@@ -1338,14 +1352,30 @@ function computeFpVecKinds(model, callOf, symbolFor) {
       if (w) {
         if (!scalarFpKinds.has(reg)) scalarFpKinds.set(reg, new Set());
         scalarFpKinds.get(reg).add(w);
+        // LEGACY-ADDV-STORE (audit-decompile-entry-ir-fixes.test.mjs):
+        // ADDV s0,v1.4s; STR s0,[x0] stores an integer word. Treating s0
+        // as float numerically converts that word and loses low bits.
+        // Only infer integer storage when scalar uses are reductions and
+        // their word stores, never when there is separate FP evidence.
+        if (mn === 'addv' && op === insnOps[0] && w === 'float' && insnOps[1]?.arr === '4s') {
+          wordReductions.set(reg, false);
+        } else if (wordReductions.has(reg) && w === 'float' && /^(?:str|stur)$/.test(mn)) {
+          wordReductions.set(reg, true);
+        } else {
+          otherScalarUses.add(reg);
+        }
       } else if (!(mn === 'movi' && insn.ops[1]?.k === 'imm' && insn.ops[1].value === 0n)) {
         if (!scalarFpKinds.has(reg)) scalarFpKinds.set(reg, new Set());
         scalarFpKinds.get(reg).add('vec');
       }
     }
   }
+  if (wordReductions.size && model.instructions.some(i => i?.isCall || (i?.isBranch && !i.isReturn))) {
+    wordReductions.clear();
+  }
   const vecRegs = new Set();
   for (const [reg, kinds] of scalarFpKinds) {
+    if (wordReductions.get(reg) && !otherScalarUses.has(reg)) kinds.add('vec');
     if (kinds.has('vec')) vecRegs.add(reg);
   }
   return { scalarFpKinds, vecRegs };
@@ -3655,6 +3685,54 @@ function conditionalSelect(insn, ctx, mk, base, dst) {
     { dst, pure: true });
 }
 
+// LEGACY-POINTER-RELOAD (practical-faithful-decompiler.test.mjs, case 6):
+// LDR x8,[sp]; STRB wzr,[x8,#16] can be forwarded to a different register
+// in C. Retain pointer evidence before rendering, even when a subsequent
+// LDP d13,d12,[sp] made inferTypes choose double. Only handle full-width
+// GP accesses and double pair reloads, whose bits we can preserve below.
+function pointerReloadSlots(ctx, insns) {
+  const eligible = new Map();
+  const pointers = new Set();
+  // The display name var_8 can denote sp+8 or sp-8. Custom names can
+  // collide too. Probe exact offsets without populating ctx.stackNames,
+  // and decline ambiguous names (same regression, collision controls).
+  if (ctx.notes) return pointers;
+  for (const local of ctx.types.locals) {
+    if (local.type !== 'double' || !Number.isSafeInteger(local.offset) ||
+        local.slot !== 'sp+' + local.offset) continue;
+    const disp = BigInt(local.offset);
+    if (!isEscapedStackDisp(disp, ctx)) eligible.set(disp, local);
+  }
+  if (!eligible.size) return pointers;
+  for (const [i, insn] of insns.entries()) {
+    const m = insn.memory;
+    if (!m?.stack) continue;
+    const count = /^(?:ldp|stp|ldnp|stnp|ldpsw)$/.test(insn.mnemonic) ? 2 : 1;
+    if (m.base !== 'sp' || m.indexed || typeof m.disp !== 'bigint' ||
+        !Number.isSafeInteger(m.size) || m.size <= 0 || m.size % count) return new Set();
+    const width = m.size / count;
+    for (let j = 0; j < count; j++) {
+      const disp = m.disp + BigInt(j * width);
+      if (!Number.isSafeInteger(Number(disp))) return new Set();
+      if (disp < 0n) eligible.delete(-disp);
+      if (!eligible.has(disp)) continue;
+      const op = insn.ops?.[j];
+      if (width === 8 && count === 1 && op?.cls === 'gp' && op.bits === 64) {
+        if (m.kind === 'load' && insns[i + 1]?.memory?.base === regOf(op)) pointers.add(disp);
+      } else if (width !== 8 || insn.mnemonic !== 'ldp' ||
+                 scalarFpRegWidth(op, ctx) !== 'double') {
+        eligible.delete(disp);
+      }
+    }
+  }
+  for (const disp of pointers) {
+    const local = eligible.get(disp);
+    if (local) local.type = 'uint64';
+    else pointers.delete(disp);
+  }
+  return pointers;
+}
+
 function memoryStatement(insn, ctx, mk, base) {
   const m = insn.memory;
   const ops = Array.isArray(insn.ops) ? insn.ops : [];
@@ -3681,7 +3759,11 @@ function memoryStatement(insn, ctx, mk, base) {
     const rawMatBv = bvTarget && ctx.material && ctx.material.names
       ? ctx.material.names.get(bvTarget)
       : null;
-    const matBv = rawMatBv &&
+    // LEGACY-WB-ARG (tests/decompiler/pass8-legacy-fixes.test.mjs, 1C):
+    // mov x4,x0; ldrb w8,[x4],#1 emits x4 = a1 in the argument-copy
+    // path above. Its synthetic x4_1 has no definition. Use the physical
+    // copy for both access and writeback, preserving computed temporaries.
+    const matBv = bvTarget?.k !== 'arg' && rawMatBv &&
       (!bvCan || bvCan.reg === baseReg) &&
       (rawMatBv === baseReg || rawMatBv.startsWith(baseReg + '_'))
       ? rawMatBv
@@ -3738,11 +3820,17 @@ function memoryStatement(insn, ctx, mk, base) {
       const r1 = insn.ops[1] ? regOf(insn.ops[1]) : null;
       if (!r1) return null;
       const d1 = nameForDef(ctx, insn.row, r1);
-      const pairValue = value => base === 'ldpsw' ? '(uint64_t)(int64_t)(int32_t)(' + value + ')' : value;
+      const pairValue = (value, offset) => {
+        if (base === 'ldp' && m.stack && m.base === 'sp' && typeof m.disp === 'bigint' &&
+            ctx.pointerReloads.has(m.disp + offset)) {
+          return '((union { uint64_t u; double f; }){ .u = ' + value + ' }.f)';
+        }
+        return base === 'ldpsw' ? '(uint64_t)(int64_t)(int32_t)(' + value + ')' : value;
+      };
       // A load into XZR discards its value; `0 = ...` is not valid C.
       const parts = [];
-      if (r0 !== 'zr') parts.push(d0 + ' = ' + pairValue(place) + ';');
-      if (r1 !== 'zr') parts.push(d1 + ' = ' + pairValue(place2 || nextSlot(place, m)) + ';');
+      if (r0 !== 'zr') parts.push(d0 + ' = ' + pairValue(place, 0n) + ';');
+      if (r1 !== 'zr') parts.push(d1 + ' = ' + pairValue(place2 || nextSlot(place, m), BigInt(elemSize)) + ';');
       if (!parts.length) return hasWb ? wbStmt : null;
       return wrapWb(mk(parts.join('   '),
         // writes excludes ZR; the first surviving destination is at index zero.
@@ -4255,10 +4343,12 @@ function augmentLegacyFpSignature(model, types, ctx) {
 
   if (checkFpRet) {
     let v0Consumed = false;
+    let rejectedAt = null;
     for (let i = insns.length - 1; i >= 0; i--) {
       const insn = insns[i];
       const base = (insn.mnemonic || '').toLowerCase();
       if (insn.isCall || base === 'bl' || base === 'blr') {
+        rejectedAt = i;
         if (!v0Consumed) {
           const c = ctx.callOf && ctx.callOf.get(insn.row);
           const cname = (c && c.name) || (insn.callTarget != null ? ctx.symbolFor(insn.callTarget) : null);
@@ -4278,7 +4368,7 @@ function augmentLegacyFpSignature(model, types, ctx) {
       const writes = insn.writes || [];
       const reads = insn.reads || [];
       if (writes.includes('v0')) {
-        if (v0Consumed) break;
+        if (v0Consumed) { rejectedAt = i; break; }
         let fpRetType = null;
         for (const op of insn.ops || []) {
           if (op && op.k === 'reg' && (op.cls === 'fp' || op.cls === 'vec') && op.num === 0) {
@@ -4306,6 +4396,25 @@ function augmentLegacyFpSignature(model, types, ctx) {
         const isMove = /^(?:fmov|mov|umov|smov|ins|dup)\b/.test(base);
         const isConvert = /^fcvt/.test(base);
         if (isStore || isCompare || isMove || isConvert) v0Consumed = true;
+      }
+    }
+    // #9906 (legacy-pretty-review-fixes.test.mjs, case 3): inferTypes
+    // counts even a scratch d0 as return evidence. After fadd; str d0,[x0];
+    // ret this printed "return a1" from a double function. Discard only
+    // that sole FP hint in a straight-line body with no GP return evidence.
+    if (rejectedAt != null && !ctx.fpReturnReg && model.facts?.setsReturnValue === false &&
+        insns.at(-1).isReturn && !insns.some((op, i) =>
+          op.writes?.includes('x0') || (i < insns.length - 1 && op.isBranch && !op.isCall))) {
+      const evidence = types.ret?.why;
+      if (evidence?.length === 1 && insns.some((op, i) =>
+          i <= rejectedAt && op.row === evidence[0].row && op.writes?.includes('v0'))) {
+        // A final call can leave x0 live even when the caller discards it.
+        // The callee signature alone cannot distinguish those two cases.
+        // Retain explicit enclosing-function evidence after clearing the FP hint.
+        const declared = ctx.notes?.typeOf?.(ctx.funcAddr, 'ret');
+        types.ret = declared
+          ? { type: declared, conf: 1, why: [{ row: insns[rejectedAt].row, why: 'declared function return type' }] }
+          : { type: 'void', conf: 0.6, why: [{ row: insns[rejectedAt].row, why: 'v0 consumed or clobbered before return' }] };
       }
     }
   }

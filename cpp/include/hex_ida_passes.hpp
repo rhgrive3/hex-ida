@@ -225,7 +225,7 @@ struct alignas(4) HexIdaVarInfo {
 static const uint32_t HEX_IDA_SIMPLIFY_REEXECUTABLE = 1u << 0;
 static const uint32_t HEX_IDA_SIMPLIFY_HAS_RET      = 1u << 1;
 
-struct alignas(4) HexIdaSimplifyCtx {
+struct HexIdaSimplifyCtx {
   const char*                 names_buf;     // +0x00
   uint32_t                    names_buf_len; // +0x04
   const struct HexIdaVarInfo* vars;          // +0x08

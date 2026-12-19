@@ -117,7 +117,22 @@ test('3. augmentLegacyFpSignature does not misclassify void functions using v0 a
       'ret',
     ]);
     const res = decompileLegacy(model, opts);
+    assert.doesNotMatch(decompiledText(res), /\breturn\s+[^;]+;/);
+    assert.match(decompiledText(res), /\*\(double \*\)\(a1\) = v0;\s+return;/);
     assert.match(res.signature, /^void func0\(/, `str-consumed v0 must remain void, got: ${res.signature}`);
+  }
+
+  // A new v0 definition after the store must remain a real FP result.
+  {
+    const { model, opts } = makeLegacyModel([
+      'ldr d0, [x0]',
+      'str d0, [x0]',
+      'fmov d0, #1.0',
+      'ret',
+    ]);
+    const res = decompileLegacy(model, opts);
+    assert.match(res.signature, /^double func0\(/);
+    assert.match(decompiledText(res), /return \(double\)v0;/);
   }
 
   // v0 written then consumed by stp -> void
@@ -177,6 +192,47 @@ test('3. augmentLegacyFpSignature does not misclassify void functions using v0 a
   }
 });
 
+test('legacy preserves the caller return contract after an FP spill and a final call', () => {
+  for (const [symbol, expected] of [['_rand', 'int'], ['_malloc', 'void *'], ['_custom', 'int64'], ['_puts', 'int']]) {
+    const { model, opts } = makeLegacyModel([
+      'fmov d0, #1.0',
+      'str d0, [sp]',
+      'bl #0x200010',
+      'ret',
+    ], { symbols: new Map([[0x200010n, symbol]]) });
+    const render = (type) => decompileLegacy(model, { ...opts, notes: {
+      typeOf: (addr, slot) => addr === opts.addr && slot === 'ret' ? type : null,
+      nameOf: () => null,
+      varName: () => null,
+    } });
+    const res = render(expected);
+    const code = decompiledText(res);
+    assert.equal(res.types.ret.type, expected);
+    assert.equal(res.signature.split(' func0(')[0], expected, code);
+    assert.match(code, /return x0;/, code);
+    const discarded = render('void');
+    assert.match(discarded.signature, /^void func0\(/);
+    assert.doesNotMatch(decompiledText(discarded), /return [^;]+;/);
+  }
+});
+
+test('legacy does not infer a wrapper return from puts after a visible FP store', () => {
+  const { model, opts } = makeLegacyModel([
+    'stp x29, x30, [sp, #-16]!',
+    'mov x29, sp',
+    'fmov d0, #1.0',
+    'str d0, [x1]',
+    'bl #0x200010',
+    'ldp x29, x30, [sp], #16',
+    'ret',
+  ], { symbols: new Map([[0x200010n, '_puts']]) });
+  const res = decompileLegacy(model, opts);
+  const code = decompiledText(res);
+  assert.match(code, /puts\(/);
+  assert.doesNotMatch(code, /return [^;]+;/);
+  assert.match(res.signature, /^void func0\(/, code);
+});
+
 test('4. mixed GP+FP fixed-arity calls track gpIdx separately so x0 is kept in reads (ldexp, frexp, modf)', () => {
   // ldexp(double x, int exp): arg 0 is d0 (FP), arg 1 is x0 (GP).
   // x0 is loaded from memory (not folded into an immediate), so if x0 is omitted from reads,
@@ -199,7 +255,25 @@ test('4. mixed GP+FP fixed-arity calls track gpIdx separately so x0 is kept in r
     // Either x0's computation is preserved as a statement before the call OR inlined into the 2nd argument;
     // it must NOT be dropped as a dead store leaving a bare uninitialized x0.
     const hasSetupStmt = /x0\s*=/.test(code);
-    const hasInlinedExpr = new RegExp(`\\b${fn}\\([^,]+,\\s*[^)]*\\+\\s*1\\)`).test(code);
+    const callMatch = new RegExp(`\\b${fn}\\(`).exec(code);
+    let secondArg = '';
+    if (callMatch) {
+      let depth = 1;
+      let commaAt = -1;
+      let endAt = -1;
+      for (let i = callMatch.index + callMatch[0].length; i < code.length; i++) {
+        const ch = code[i];
+        if (ch === '(') depth++;
+        else if (ch === ')') {
+          depth--;
+          if (depth === 0) { endAt = i; break; }
+        } else if (ch === ',' && depth === 1 && commaAt < 0) {
+          commaAt = i;
+        }
+      }
+      if (commaAt >= 0 && endAt > commaAt) secondArg = code.slice(commaAt + 1, endAt);
+    }
+    const hasInlinedExpr = /\+\s*1\b/.test(secondArg);
     assert.ok(hasSetupStmt || hasInlinedExpr, `x0 setup before ${fn} was dropped as dead store:\n${code}`);
   }
 });

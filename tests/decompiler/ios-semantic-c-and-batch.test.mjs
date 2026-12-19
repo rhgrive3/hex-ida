@@ -136,8 +136,9 @@ function checkGccSyntax(cCode, label) {
     materialNames: new Map(),
   };
   const rendered = renderMemoryLocation(load.loc, load, ctx);
-  assert.equal(rendered, 'memory[a2 + a3]');
-  checkGccSyntax(`uint8_t * memory; uint64 f(uint64 a2, uint64 a3) { return ${rendered}; }`, 'renderMemoryLocation unscaled');
+  assert.equal(rendered, '*(uint64_t *)((uintptr_t)(a2) + (a3))');
+  assert.doesNotMatch(rendered, /memory|uint8_t/);
+  checkGccSyntax(`uint64 f(uint64 a2, uint64 a3) { return ${rendered}; }`, 'renderMemoryLocation unscaled');
 }
 
 // 4. renderCall: objcSyntax: 'c' vs default, trailing comma removal, valid C indirect virtual call

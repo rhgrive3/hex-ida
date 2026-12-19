@@ -3034,7 +3034,10 @@ function renderCall(inst, ctx) {
     }
     return c.resolved.message.text;
   }
-  if (c.resolved.runtime === 'swift' && c.resolved.text) {
+  // Guard ID: lane2-wo1-kf-002 — C mode (objcSyntax === 'c') must emit a valid
+  // sanitized C identifier (e.g. _s4Test3fooSiyF("$100")), not demangled Swift
+  // display syntax like `Test.foo() -> Int("$100")`.
+  if (c.resolved.runtime === 'swift' && c.resolved.text && ctx.opts?.objcSyntax !== 'c') {
     return sanitizeSwiftDollarTokens(c.resolved.text);
   }
   const name = c.name ? safeIdent(c.name, 'unknown_call') : null;

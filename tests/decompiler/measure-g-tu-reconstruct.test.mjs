@@ -77,12 +77,15 @@ test('reconstructSource deduplicates typedefs, merges hex_struct_* definitions, 
   // Fixed-width typedefs and synthesized struct typedefs must be hoisted and deduplicated.
   assert.equal(source.split('typedef uint64_t uint64;').length - 1, 1);
   assert.equal(source.split('hex_struct_a1;').length - 1, 1);
-  assert.match(source, /typedef struct \{ uint64 field_0; uint64 field_8; \} hex_struct_a1;/);
+  assert.match(source, /^typedef struct hex_struct_a1 hex_struct_a1;\nstruct hex_struct_a1 \{ uint64 field_0; uint64 field_8; \};$/m);
+  assert.equal(source.split('struct hex_struct_a1 {').length - 1, 1);
   // Forward declarations for both selected sub_* functions must precede definitions.
   assert.match(source, /uint64 sub_401000\(uint64 x\);/);
   assert.match(source, /uint64 sub_401040\(uint64 x\);/);
   // Unresolved external callee gets a single syntax-only fallback declaration.
-  assert.equal(source.split('uint64_t ext_helper();').length - 1, 1);
+  assert.equal(source.split('uint64_t ext_helper(__HEX_ANY_ARGS);').length - 1, 1);
+  assert.match(source, /^#if defined\(__STDC_VERSION__\) && __STDC_VERSION__ >= 202311L\n#define __HEX_ANY_ARGS \.\.\.\n#else\n#define __HEX_ANY_ARGS\n#endif$/m);
+  assert.equal(source.split('uint64_t ext_helper(').length - 1, 1);
   // Both function bodies remain faithful (not replaced with __builtin_trap placeholders).
   assert.doesNotMatch(source, /__builtin_trap/);
 

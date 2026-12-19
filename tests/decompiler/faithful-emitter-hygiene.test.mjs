@@ -149,7 +149,7 @@ test('semantic decompiler sanitizes Swift callee $ without touching string argum
   });
   assert.equal(sem.objcSyntax, 'c');
   assert.doesNotMatch(sem.pseudocode, /\$s4Test/);
-  assert.match(sem.pseudocode, /__s4Test3fooSiyF\("\$100"\)/);
+  assert.match(sem.pseudocode, /\b_s4Test3fooSiyF\("\$100"\)/);
 
   const def = decompile(model, {
     ...opts,
