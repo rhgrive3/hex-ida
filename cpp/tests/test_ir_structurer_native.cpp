@@ -533,6 +533,38 @@ static void test_irreducible_cfg_degrades_to_goto() {
   assert(contains(pr.text, "return x;\n"));
 }
 
+static void test_shared_tail_expansion_budget() {
+  static uint8_t buf[1024 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+
+  // Each branch skips one or two blocks, ending at two distinct returns.
+  // No input statements are copied. Expanding every path would still
+  // generate a Fibonacci number of branches, even on a large arena.
+  constexpr uint32_t count = 15u;
+  StructurerBlock blocks[count]{};
+  for (uint32_t i = 0u; i < count; ++i) {
+    auto& block = blocks[i];
+    block.id = i;
+    block.addr = block.term_addr = 0x8000ULL + i * 4u;
+    if (i + 2u < count) {
+      block.term_op = TERM_COND_FLAG;
+      block.cond = b.make_var("flag", CType::i(32u), block.addr, i);
+      block.succ_true = static_cast<int32_t>(i + 1u);
+      block.succ_false = static_cast<int32_t>(i + 2u);
+    } else {
+      block.term_op = TERM_RET;
+      block.ret_expr = b.make_const_int(i);
+    }
+  }
+  const auto result = structure_cfg(b, {blocks, count, 0u});
+  assert(result.ok && result.root_block && !b.oom());
+  assert(result.degraded_to_goto && result.num_goto > 0u);
+  assert(result.degrade_reason == STRUCT_DEGRADE_WORK_BUDGET);
+  assert(result.work_steps_used == 8u * count + 512u);
+}
+
 static void test_budget_and_depth_degrade_to_goto() {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -937,6 +969,7 @@ int main() {
   test_switch_header_merge_preserves_following_computations(false);
   test_switch_header_merge_preserves_following_computations(true);
   test_irreducible_cfg_degrades_to_goto();
+  test_shared_tail_expansion_budget();
   test_budget_and_depth_degrade_to_goto();
   test_two_run_byte_determinism();
   test_while_inf_two_term_br_exits();

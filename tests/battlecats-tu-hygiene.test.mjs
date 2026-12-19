@@ -251,3 +251,45 @@ test('combined TU catches integer-to-pointer argument mismatch against selected 
   );
   assert.equal(goodRow.syntaxOnly, false, JSON.stringify(unit.unresolved));
 });
+
+test('#10016 retains a standalone ARM64 frame body with an explicit entry-state provider', () => {
+  const source = [
+    '#include <stdint.h>',
+    'extern uint64_t __hex_entry_register(uint32_t); // implicit register value at entry',
+    'extern uint32_t sub_100000440();',
+    'uint32_t sample(uint64_t a1)',
+    '{',
+    '  uint64_t in_x29 = __hex_entry_register(29);',
+    '  uint64_t in_x30 = __hex_entry_register(30);',
+    '  return sub_100000440(a1 + in_x29 + in_x30);',
+    '}',
+  ].join('\n');
+  const make = (pseudocode) => fn(pseudocode, { signature:'uint32_t sample(uint64_t a1)' });
+  const unit = buildCTranslationUnit([make(source)]);
+  assert.equal(unit.completeness, 'partial');
+  assert.equal(unit.functions[0].syntaxOnly, false);
+  assert.equal(unit.functions[0].originalPseudocode, source);
+  assert.ok(unit.unresolved.some((row) => row.reason === 'requires-caller-supplied-arm64-register-provider'));
+  assert.match(unit.source, /extern uint64_t __hex_entry_register\(uint32_t\);/);
+  assert.match(unit.source, /extern uint32_t sub_100000440\(__HEX_ANY_ARGS\);/);
+  assert.deepEqual(unit.helpers.find((row) => row.name === 'sub_100000440'), {
+    name:'sub_100000440', kind:'external-callee',
+    declaration:'extern uint32_t sub_100000440(__HEX_ANY_ARGS);',
+    external:true, requires:'argument-types-unverified',
+  });
+  assert.ok(unit.unresolved.some((row) =>
+    row.subject === 'sub_100000440' && row.kind === 'unresolved-prototype'));
+  assert.match(unit.source, /return sub_100000440\(a1 \+ in_x29 \+ in_x30\);/);
+  assert.doesNotMatch(unit.source, /__builtin_trap|in_x29 = 0|uint64_t sub_100000440/);
+
+  for (const control of [
+    source.replace('__hex_entry_register(29)', '__hex_entry_register(30)'),
+    source.replace('uint32_t); // implicit', 'uint64_t); // implicit'),
+    source.replace('extern uint32_t sub_', 'static uint32_t sub_'),
+    source.replace('return sub_', '__hex_entry_register(29); return sub_'),
+  ]) {
+    const rejected = buildCTranslationUnit([make(control)]);
+    assert.equal(rejected.functions[0].syntaxOnly, true);
+    assert.ok(!rejected.unresolved.some((row) => row.kind === 'unresolved-entry-state'));
+  }
+});

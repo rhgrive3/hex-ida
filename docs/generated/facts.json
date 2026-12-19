@@ -8,13 +8,13 @@
     "imports": 0
   },
   "testRegistry": {
-    "totalRegistered": 5061,
+    "totalRegistered": 5062,
     "unregisteredBaseline": 0,
     "knownFailing": 152,
     "byOwner": {
       "COMMON": 3793,
       "independent-verify": 1,
-      "WO-1": 265,
+      "WO-1": 266,
       "WO-2": 202,
       "WO-3": 61,
       "WO-4": 203,

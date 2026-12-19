@@ -31,8 +31,6 @@ enum IrV2Stage : uint8_t {
   IRV2_VALIDATE = 10,  // printed C failed the fail-closed validator (ir_c_backend.hpp)
 };
 
-enum class IrV2OutputIntent : uint8_t { Display, Recompile };
-
 struct IrV2Inputs {
   const uint32_t* words = nullptr;
   uint32_t word_count = 0u;
@@ -56,6 +54,7 @@ struct IrV2Inputs {
   bool (*read_mem)(void* user, uint64_t addr, uint32_t size, uint8_t* out) = nullptr;
   void* read_mem_user = nullptr;
   IrV2OutputIntent output_intent = IrV2OutputIntent::Display;
+  const ErrorTransfer* error_transfer = nullptr;
 };
 
 struct IrV2Result {

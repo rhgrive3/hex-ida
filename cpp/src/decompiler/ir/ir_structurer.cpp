@@ -207,6 +207,19 @@ class CfgStructurer {
     max_emitted_stmts_ = (stmt_cap_raw > 65536u) ? 65536u : static_cast<uint32_t>(stmt_cap_raw);
     emitted_stmts_ = 0u;
 
+    // PR #10016, test_shared_tail_expansion_budget: a 15-block graph
+    // branching to i+1 or i+2 should fall back to explicit transfers.
+    // Corpus 4485/4525 expanded only on wasm32, losing Recompile for 4525.
+    // Shared tails can duplicate whole regions without copying any input
+    // statements. Bound traversal as well as statement count: the same CFG
+    // must not expand much further just because pointers are smaller on wasm32.
+    // Allow eight visits per block plus slack for small graphs, loops and
+    // switch dispatch. Preserve tighter limits supplied by the caller.
+    const uint64_t step_cap = static_cast<uint64_t>(n_) * 8u + 512u;
+    if (step_cap < opts_.max_work_steps) {
+      opts_.max_work_steps = static_cast<uint32_t>(step_cap);
+    }
+
     // Direct arena byte budget covering ALL newly created AST nodes (if/while/for/switch/
     // block/negate_cond) and Vec reallocations during region structuring.
     const uint64_t byte_cap_raw = static_cast<uint64_t>(n_) * 4096ULL;

@@ -21,6 +21,7 @@ static hex::Arena* g_ir_scratch_arena = nullptr;
 static constexpr uint32_t kMaxWords = hex::decompiler::ir::kMaxSsaWords;
 static constexpr uint32_t kMaxNormNameLen = 128u;
 // User call prototype flag: a verified import may resolve a known library symbol.
+static constexpr uint8_t kCallProtoInferred = 1u << 1u;
 static constexpr uint8_t kCallProtoVerifiedImport = 1u << 2u;
 
 static inline bool is_ascii_digit(char c) {
@@ -30,6 +31,65 @@ static inline bool is_ascii_digit(char c) {
 static inline bool is_ident_char(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
          (c >= '0' && c <= '9') || c == '_';
+}
+
+// #10016, test_resume_outgoing_error. A receiver update may return either
+// entry X21 or an allocated error. Identify the physical call chain before
+// SSA merges the two paths. The ABI pass separately verifies the snapshots,
+// the X19 reaching definitions, the frame, and every edge to the return.
+static bool infer_error_transfer(const uint32_t* words, uint32_t n, uint64_t base,
+                                 hex::decompiler::ir::ErrorTransfer* out) {
+  using namespace hex::decompiler::ir;
+  if (n < 16u || words[1] != 0xa9017bfdu || words[2] != 0x910043fdu) return false;
+  uint32_t calls[4]{}, count = 0u, restore = n, save = n;
+  for (uint32_t i = 3u; i < n; ++i) {
+    const uint32_t word = words[i];
+    if ((word >> 26u) == 0x25u) {  // BL
+      if (count == 4u) return false;
+      calls[count++] = i;
+    }
+    if (word == 0xaa1503f3u) {  // mov x19,x21
+      if (save != n) return false;
+      save = i;
+    }
+    if (word == 0xaa1303f5u) {  // mov x21,x19
+      if (restore != n) return false;
+      restore = i - 1u;
+    }
+  }
+  if (count != 4u || restore > n - 5u || save >= calls[3] ||
+      calls[3] + 1u != restore || calls[2] + 1u >= calls[3] ||
+      words[calls[1] + 1u] != 0xaa0003f3u || words[calls[2] - 1u] != 0xaa0003f5u)
+    return false;
+
+  // Reject entry into the middle of the allocation/notification sequence.
+  // In particular a jump over the payload store can leave X0 and X21 equal
+  // at the call but notify the runtime with an uninitialized payload.
+  bool payload = false, updates_receiver = false;
+  for (uint32_t i = 3u; i < n; ++i) {
+    DecInsn d{};
+    if (!decode_arm64_word(words[i], base + 4ull * i, base, n, &d)) return false;
+    if (d.kind == DEC_MEM_STORE && d.rn == 20u) updates_receiver = true;
+    if (i > calls[1] && i < calls[2] && d.kind == DEC_MEM_STORE &&
+        d.rn == 1u && d.addr_mode == ADDR_UNSIGNED_OFFSET) payload = true;
+    if (i == calls[2] + 1u && (d.kind != DEC_B || d.target_idx != restore)) return false;
+    switch (d.kind) {
+      case DEC_BR: case DEC_BLR: case DEC_B_TAIL: return false;
+      case DEC_RET:
+        if (i != restore + 4u) return false;
+        break;
+      case DEC_B: case DEC_B_COND: case DEC_TBZ: case DEC_TBNZ: case DEC_CBZ: case DEC_CBNZ:
+        if (d.target_idx < 3u || d.target_idx >= n ||
+            (d.target_idx > calls[0] && d.target_idx <= calls[2] + 1u) ||
+            (d.target_idx > restore && d.target_idx <= restore + 4u))
+          return false;
+        break;
+      default: break;
+    }
+  }
+  if (!payload || !updates_receiver) return false;
+  *out = {save, calls[1], calls[2], restore};
+  return true;
 }
 
 static inline bool is_swift_abi_symbol_name(const char* name, uint32_t len) {
@@ -274,7 +334,10 @@ static bool fill_proto_from_entry(
   out->args = (clamped_arg_count > 0u) ? st->arg_buf : nullptr;
   out->has_return = true;
   out->ret = make_ret_type_desc(pe->ret_kind);
-  out->caller_inferred = (pe->proto_flags & 2u) != 0u;
+  // Body evidence determines the return bank. A caller-only scan cannot.
+  const bool inferred = (pe->proto_flags & kCallProtoInferred) != 0u;
+  out->callee_inferred = inferred && pe->leaf_evidence;
+  out->caller_inferred = inferred && !out->callee_inferred;
   return true;
 }
 
@@ -285,7 +348,7 @@ static bool resolve_user_ctx_call_proto(
 
   const hex::decompiler::CallProtoEntry* pe = st->uctx->lookup_call_proto(target);
   // Explicit user call prototypes (proto_flags bit 1 clear) take highest priority.
-  if (pe && (pe->proto_flags & 2u) == 0u) {
+  if (pe && (pe->proto_flags & kCallProtoInferred) == 0u) {
     return fill_proto_from_entry(st, pe, out);
   }
 
@@ -387,6 +450,12 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.emit_unk_extern_decls = true;
   v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
       ? decltype(v2_in.output_intent)::Recompile : decltype(v2_in.output_intent)::Display;
+
+  hex::decompiler::ir::ErrorTransfer transfer{};
+  if (v2_in.output_intent == hex::decompiler::ir::IrV2OutputIntent::Recompile &&
+      abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 && !uctx_ptr &&
+      infer_error_transfer(words, word_count, base_addr, &transfer))
+    v2_in.error_transfer = &transfer;
 
   const size_t emit_mark = emit_arena.used();
   hex::decompiler::ir::IrV2Result v2_res{};
@@ -496,6 +565,88 @@ bool resolve_known_library_call_proto(
   out->has_return = true;
   out->ret = make_ret_type_desc(ks->ret);
   return true;
+}
+
+// #10016, test_leaf_call_evidence. A caller may only set X0 before
+// BL while the target reads X0 and the incoming X1. Collect actual entry
+// uses before DCE, including addresses, rather than counting destinations
+// in a caller-side instruction window.
+HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx, uint64_t addr,
+                                 const uint32_t* words, uint32_t word_count) {
+  using namespace hex::decompiler::ir;
+  using namespace hex_known_sigs;
+  uint32_t n = 0;
+  while (n < word_count && words[n] != 0xd65f03c0u) ++n;
+  if (!n || n == word_count) return HEX_ERR_UNSUPPORTED;
+  SsaFunction fn{};
+  SsaBuildOptions opts{};
+  opts.run_optimize = false;
+  const auto st = build_arm64_ssa(scratch, words, n + 1u, addr, &opts, &fn);
+  if (st != HEX_OK) return st;
+  if (fn.num_blocks != 1u || fn.terms[0].op != TERM_RET ||
+      fn.ret_abi_ambiguous || !fn.has_ret_val) return HEX_ERR_UNSUPPORTED;
+
+  // A single scalar bank and width must describe the entire leaf. In
+  // particular a call, stack access or a second result register requires
+  // information this summary cannot convey.
+  bool flags_defined = false;
+  bool writes_result = false;
+  uint8_t fp_width = 0u;
+  for (uint32_t i = 0; i < n; ++i) {
+    const auto& op = fn.dec[i];
+    if (op.kind == DEC_NOP) continue;
+    if (op.flags & DEC_FLAG_USES_SP) return HEX_ERR_UNSUPPORTED;
+    if (op.rd > 0u && op.rd < 8u) return HEX_ERR_UNSUPPORTED;
+    if (op.rd == 0u) writes_result = true;
+    // #10016: CSINV W0,W0,WZR,CC in isolation depends on incoming
+    // NZCV. In a leaf with CMP W8,#30 the condition is internal
+    // (test_leaf_call_evidence). Never synthesize a flag parameter.
+    if (op.kind == DEC_COND_SEL && !flags_defined) return HEX_ERR_UNSUPPORTED;
+    if (op.flags & DEC_FLAG_SETS_FLAGS) flags_defined = true;
+    // #10016: ldr x0,[x1],#8 also defines X1. A scalar result
+    // summary cannot represent a possible second return (test_leaf_call_evidence).
+    if (op.addr_mode == ADDR_PRE_INDEX || op.addr_mode == ADDR_POST_INDEX)
+      return HEX_ERR_UNSUPPORTED;
+    switch (op.kind) {
+      case DEC_FP_BINOP: case DEC_FP_MADD: case DEC_FP_UNOP:
+        if (!fn.ret_is_fp || (op.width != 32u && op.width != 64u) ||
+            (fp_width && fp_width != op.width)) return HEX_ERR_UNSUPPORTED;
+        fp_width = op.width;
+        break;
+      case DEC_ADD_IMM: case DEC_SUB_IMM: case DEC_ADD_REG: case DEC_SUB_REG:
+      case DEC_LOGIC_IMM: case DEC_LOGIC_REG: case DEC_MADD: case DEC_MSUB:
+      case DEC_UDIV: case DEC_SDIV: case DEC_SHIFTV: case DEC_BITOP:
+      case DEC_MOVZ: case DEC_MOVN: case DEC_MOVK: case DEC_MEM_LOAD:
+      case DEC_COND_SEL:
+        if (fn.ret_is_fp || (op.flags & DEC_FLAG_FP_SIMD)) return HEX_ERR_UNSUPPORTED;
+        break;
+      default: return HEX_ERR_UNSUPPORTED;
+    }
+  }
+  if (!writes_result) return HEX_ERR_UNSUPPORTED;
+  uint32_t mask = 0u;
+  for (uint32_t i = 0; i < fn.num_insts; ++i) {
+    const auto& ins = fn.insts[i];
+    const uint32_t inputs[] = {ins.src0, ins.src1, ins.src2};
+    for (const auto id : inputs) {
+      if (id >= fn.num_insts) continue;
+      const auto& input = fn.insts[id];
+      if (input.op == OP_CALLEE_SAVED) return HEX_ERR_UNSUPPORTED;
+      if (input.op != OP_PARAM || input.reg_class == REG_CLASS_MEM) continue;
+      if (input.reg_class != (fp_width ? REG_CLASS_VEC : REG_CLASS_GP) || input.imm >= 8u)
+        return HEX_ERR_UNSUPPORTED;
+      mask |= 1u << input.imm;
+    }
+  }
+  // Do not fill holes with fictitious parameters. These could instead be
+  // aligned argument pieces, implicit registers or an aggregate.
+  if (!mask || (mask & (mask + 1u))) return HEX_ERR_UNSUPPORTED;
+  uint8_t args[HEX_USER_CTX_MAX_CALL_PROTO_ARGS]{};
+  uint32_t count = 0;
+  for (; mask; mask >>= 1u)
+    args[count++] = fp_width == 32u ? PK_FLOAT : fp_width ? PK_DOUBLE : PK_UINT64;
+  const auto ret = fp_width == 32u ? RET_FLOAT : fp_width ? RET_DOUBLE : RET_UINT64;
+  return ctx.add_call_proto(addr, count, ret, kCallProtoInferred, args, count, true);
 }
 
 void set_ir_pipeline_scratch_arena(hex::Arena* scratch) {

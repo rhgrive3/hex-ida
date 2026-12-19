@@ -42,6 +42,9 @@ struct IrCBackendInput {
   uint32_t call_arg_count = 0u;
 
   BlockTerm* block_terms = nullptr;
+  const FpReturnCandidates* fp_returns = nullptr;
+  uint32_t ret_gp_x1 = kNoVal;
+  uint8_t hfa_count = 0u;
   uint32_t block_count = 0u;
   uint32_t entry_block = 0u;
 
@@ -68,6 +71,7 @@ struct IrCBackendInput {
   const IrTypeMap* types = nullptr;              // W2b: value id -> IrType (value ids = inst ids)
   const SsaCallAbiTable* call_abi = nullptr;     // W2a: per-call argument / return bindings
   const SsaCallRegSnapshot* call_snaps = nullptr;  // ObjC physical-register bindings
+  uint32_t recursive_saved_gp_mask = 0u;  // Live, non-spill entry registers at self-calls.
   uint32_t call_snap_count = 0u;
 };
 
@@ -84,6 +88,10 @@ struct IrCBackendConfig {
   // When false (default), lowered ObjC message sends render as `[recv sel:arg]`.
   // When true, they render as C calls `objc_msgSend(recv, "sel:", arg)`.
   bool objc_c_syntax = false;
+
+  // #10016. Only Display can publish explicitly marked ABI gaps in
+  // pseudo-C. Direct backend callers use the strict contract by default.
+  bool display_abi_gaps = false;
 };
 
 struct IrCBackendResult {
@@ -112,12 +120,21 @@ struct IrCBackendResult {
   uint32_t undeclared_ref_count = 0u;
   uint32_t unknown_arg_count = 0u;
   uint32_t unassigned_phi_count = 0u;
+  // A subset of unknown_arg_count. The counters track separate diagnostic
+  // events, not unique argument registers: an explicit slot placeholder and
+  // a call-wide ABI-gap note may both be emitted for one call. Display
+  // annotations must not erase evidence for the strict validator.
+  uint32_t annotated_arg_count = 0u;
+  bool ambiguous_return = false;
   uint32_t void_ret_value_drops = 0u;  // informational: dropped x0 of a void function
   uint32_t phi_copy_count = 0u;
   uint32_t phi_split_edges = 0u;
   uint32_t phi_temp_count = 0u;
   bool validate_failed() const {
-    return unhandled_op_count != 0u || undeclared_ref_count != 0u ||
+    return ambiguous_return || func_ast.arm64_jumpout_helper || func_ast.arm64_post_call_gp_helper ||
+           func_ast.arm64_post_call_s_helper || func_ast.arm64_post_call_d_helper ||
+           func_ast.arm64_post_call_q_helper ||
+           unhandled_op_count != 0u || undeclared_ref_count != 0u ||
            unknown_arg_count != 0u || unassigned_phi_count != 0u;
   }
   size_t arena_bytes_used = 0u;

@@ -41,11 +41,14 @@ static void walk_stmt(const CStmt* s, bool is_void_fn, uint32_t depth, IrCValida
 
 }  // namespace
 
-IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend) {
+IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend,
+                                            IrV2OutputIntent intent) {
   IrCValidateResult res{};
   res.unhandled_op_count = backend.unhandled_op_count;
   res.undeclared_ref_count = backend.undeclared_ref_count;
   res.unknown_arg_count = backend.unknown_arg_count;
+  res.annotated_arg_count = backend.annotated_arg_count;
+  res.ambiguous_return = backend.ambiguous_return;
   res.unassigned_phi_count = backend.unassigned_phi_count;
   res.truncated_count = backend.printed.truncated ? 1u : 0u;
 
@@ -53,9 +56,20 @@ IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend) {
                            backend.func_ast.ret_type.ptr_depth == 0u);
   walk_stmt(backend.func_ast.body, is_void_fn, 0u, &res);
 
-  res.ok = (res.unhandled_op_count == 0u &&
+  // PR #10016: a Display call with an annotated V0 hole before V1
+  // must still fail a second, strict validation of the very same AST.
+  // Unannotated defects remain fatal for either intent. See
+  // test_ir_indirect_call_native and test_outgoing_stack_at_equal_or_distinct_sp_join.
+  const bool display = intent == IrV2OutputIntent::Display;
+  res.unresolved_jump_table = backend.func_ast.arm64_jumpout_helper;
+  res.unresolved_post_call_gp = backend.func_ast.arm64_post_call_gp_helper;
+  res.unresolved_post_call_fp = backend.func_ast.arm64_post_call_s_helper || backend.func_ast.arm64_post_call_d_helper ||
+                                backend.func_ast.arm64_post_call_q_helper;
+  res.ok = ((display || (!res.ambiguous_return && !res.unresolved_jump_table &&
+                          !res.unresolved_post_call_gp && !res.unresolved_post_call_fp)) &&
+            res.unhandled_op_count == 0u &&
             res.undeclared_ref_count == 0u &&
-            res.unknown_arg_count == 0u &&
+            res.unknown_arg_count == (display ? res.annotated_arg_count : 0u) &&
             res.void_return_value_count == 0u &&
             res.unassigned_phi_count == 0u &&
             res.truncated_count == 0u);

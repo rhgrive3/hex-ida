@@ -546,24 +546,23 @@ function buildHexEngineUnified(tmpDir) {
     rawWasm,
     '-Wl,--gc-sections',
   ];
-  const clangArgs = [
-    ...compileFlags,
-    ...linkFlags,
-    ...srcs,
-    ...extraObjs,
-  ];
-  if (TOOL_ENV.HEX_CI_CCACHE === '1' && TOOL_ENV.HEX_CI_SPLIT_WASM === '1') {
-    // Preserve all compiler options and source order, separating only linker
-    // flags explicitly without positional index slicing.
-    const objects=srcs.map((source,index)=>{
-      const object=path.join(tmpDir,'hex-unified-'+index+'.o');
-      runWasmCompiler(CLANGXX,[...compileFlags,'-c',source,'-o',object],{stdio:'inherit',env:TOOL_ENV});
-      return object;
-    });
-    execFileSync(CLANGXX,[...compileFlags,...linkFlags,...objects,...extraObjs],{stdio:'inherit',env:TOOL_ENV});
-  } else {
-    execFileSync(CLANGXX, clangArgs, { stdio: 'inherit', env: TOOL_ENV });
-  }
+  // PR #10016: Clang 18.1.3 produced 4,194,430 bytes at -O3, exceeding
+  // the 4 MiB limit checked by wave3-wasm-engine-bridge.test.mjs. Limit
+  // inlining in the C printer while preserving link order in both modes.
+  const split = TOOL_ENV.HEX_CI_CCACHE === '1' && TOOL_ENV.HEX_CI_SPLIT_WASM === '1';
+  const printer = path.join(ROOT, 'cpp/src/decompiler/ir/c_printer.cpp');
+  const inputs = srcs.map((source, index) => {
+    if (!split && source !== printer) return source;
+    const flags = source === printer
+      ? compileFlags.map(flag => flag === '-O3' ? '-Os' : flag)
+      : compileFlags;
+    const object = path.join(tmpDir, `hex-unified-${index}.o`);
+    runWasmCompiler(CLANGXX, [...flags, '-c', source, '-o', object], { stdio: 'inherit', env: TOOL_ENV });
+    return object;
+  });
+  execFileSync(CLANGXX, [...compileFlags, ...linkFlags, ...inputs, ...extraObjs], {
+    stdio: 'inherit', env: TOOL_ENV,
+  });
 
   fs.mkdirSync(path.dirname(optWasm), { recursive: true });
   execFileSync(
