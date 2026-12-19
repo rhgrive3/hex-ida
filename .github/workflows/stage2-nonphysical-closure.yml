@@ -270,6 +270,8 @@ jobs:
         if: steps.impact.outputs.required == 'true'
         shell: bash
         env:
+          # The Stage 2 verifier invokes the same two-gate Stage 1 runner.
+          HEX_PHASE_TEST_CONCURRENCY: '2'
           SHA: ${{ steps.identity.outputs.sha }}
         run: |
           set -euo pipefail

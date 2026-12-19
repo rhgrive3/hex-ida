@@ -61,16 +61,20 @@ for (const workflow of ['stage2-nonphysical-closure.yml', 'stage2-release-valida
   assert.match(source, /runs-on: ubuntu-24\.04/, `${workflow} must pin the runner that ships Clang 18`);
   assert.match(source, /apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18/, `${workflow} must provision LLVM 18`);
   assert.match(source, /node tools\/validation\/machine-effects\/prerequisites\.mjs/, `${workflow} must validate MachineEffects prerequisites`);
-}
 
-// Run 50511486871 failed at A2. With only npm ci on a clean runner,
-// x86-long64-closure-matrix.test.mjs cannot launch either Playwright engine.
-const closure = fs.readFileSync(path.join(ROOT, '.github/workflows/stage2-nonphysical-closure.yml'), 'utf8');
-const deps = closure.indexOf('npm ci --no-audit --no-fund');
-const collect = closure.indexOf('node tools/validation/stage2/profile-evidence-collector.mjs');
-assert.ok(deps >= 0 && collect > deps, 'install locked dependencies before Stage 2 profile collection');
-assert.match(closure.slice(deps, collect), /^ +npx --no-install playwright install --with-deps chromium webkit *$/m,
-  'provide both browser engines and system libraries before the Stage 2 A2 proof');
+  // Run 50511486871 failed at A2. With only npm ci on a clean runner,
+  // x86-long64-closure-matrix.test.mjs cannot launch either Playwright engine.
+  const closure = workflow === 'stage2-nonphysical-closure.yml';
+  const job = closure ? 'exact-nonphysical-closure' : 'final-exact-product';
+  const steps = source.split(`\n  ${job}:\n`)[1]?.split(/\n  [\w-]+:\n/)[0] ?? '';
+  const deps = steps.indexOf('npm ci --no-audit --no-fund');
+  const proof = steps.indexOf(closure
+    ? 'node tools/validation/stage2/profile-evidence-collector.mjs'
+    : 'node tools/validation/stage2/verify.mjs');
+  assert.ok(deps >= 0 && proof > deps, `${job} must install locked dependencies before A2`);
+  assert.match(steps.slice(deps, proof), /^ +npx --no-install playwright install --with-deps chromium webkit *$/m,
+    `${job} needs both browser engines and system libraries before A2`);
+}
 
 const runner = fs.readFileSync(path.join(ROOT, 'tests/machine-effects/run.mjs'), 'utf8');
 assert.match(runner, /assertMachineEffectsPrerequisites\(\);/);
