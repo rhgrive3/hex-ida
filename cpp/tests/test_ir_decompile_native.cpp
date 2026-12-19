@@ -8356,6 +8356,61 @@ static void test_resume_x8_phi_copies() {
   CHECK(!str_contains(res.text, res.text_len, "hex_bank[29] = (uint64_t)(v3);"));
 }
 
+// #10016 (2266). If neither optional call executes, each of S0..S3
+// must have been mirrored before the branch, including cleared upper bits.
+static void test_joined_scalar_bank() {
+  uint32_t words[] = {
+      0xd101c3ffu, 0x6d013befu, 0x6d0233edu, 0x6d032bebu, 0x6d0423e9u,
+      0xa9054ff4u, 0xa9067bfdu, 0x910183fdu, 0xaa0003f3u,
+      0xf9406c00u, 0xf9400008u, 0xf9400d08u, 0xd63f0100u,  // dispatch via BLR X8
+      0xbd424660u, 0x1e2e1001u, 0x1e2e1002u, 0xbd424663u,  // LDR S0,S3 and FMOV S1,S2
+      0xb4000053u, enc_bl(0x214), 0xb4000053u, enc_bl(0x244),
+      0xa9467bfdu, 0xa9454ff4u, 0x6d4423e9u, 0x6d432bebu, 0x6d4233edu,
+      0x6d413befu, 0x9101c3ffu, enc_ret(),
+  };
+  auto run = [&](bool ok) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "scalar_bank";
+    in.name_len = 11u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!ok) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(st == HEX_OK && res.validate.ok);
+    const std::string c(res.text, res.text_len);
+    const auto first = c.find("hex_resume_1: ;");
+    const auto split = c.find("if (", first);
+    CHECK(first != std::string::npos && split != std::string::npos);
+    for (const char* slot : {"22", "24", "26", "28"}) {
+      const auto write = c.find(std::string("__builtin_memcpy(&hex_bank[") + slot + "], &", first);
+      CHECK(write != std::string::npos && write < split);
+    }
+    CHECK(c.find("hex_bank[29] = 0;", first) < split);
+  };
+  run(true);
+  const auto reject = [&](uint32_t i, uint32_t w) {
+    const uint32_t old = words[i];
+    words[i] = w;
+    run(false);
+    words[i] = old;
+  };
+  reject(16u, 0x1e2e1004u);  // no S3 mirror
+  reject(13u, 0x1e6e1000u);  // D0, outside the scalar write proof
+  reject(14u, 0x1e200901u);  // unsupported last FMUL into S1
+  reject(20u, 0xd503201fu);  // no later dispatch to force write-through
+  reject(27u, 0x910183ffu);  // incomplete stack restoration
+}
+
 // #10016 (2029, 3654). The GP pair stays live alongside a recomputed
 // prefix of double lanes even across intervening untyped cleanup calls.
 static void test_saved_double_results() {
@@ -9180,6 +9235,7 @@ int main() {
   test_guarded_fcvt_result();
   test_scaled_call_result();
   test_saved_double_results();
+  test_joined_scalar_bank();
   test_resume_x8_phi_copies();
   test_joined_call_results_direct_guarded_field();
   test_joined_w0_literal();

@@ -24,6 +24,7 @@ struct JoinedReturnWrites {
   bool tagged_x0 = false;
   uint64_t saved_error_call = 0u;
   bool nullable_global = false;
+  bool scalar_bank = false;
   uint32_t paired_x1 = kNoVal;
   uint32_t updated_x0 = kNoVal;
   uint32_t restore_x1_call = kNoVal;
@@ -89,6 +90,67 @@ static uint16_t joined_stack_s_pair(const SsaFunction& fn) {
         init.imm_s == pair.imm_s) return static_cast<uint16_t>(pair.imm_s);
   }
   return 0u;
+}
+
+// #10016 (2266), test_joined_scalar_bank. A skipped dispatch can
+// expose four earlier scalar writes. A taken dispatch replaces the bank.
+// For each lane, walk backwards to its last write or call on every path.
+// Only a live, zero-extending write already mirrored by the frame planner
+// proves a local result. A dead load or an untracked PHI is insufficient.
+static bool verified_scalar_bank(hex::Arena& scratch, const SsaFunction& fn,
+                                 const SsaCallAbiTable& table) {
+  if (!table.resume_x8_general || table.resume_stack_receiver || !table.resume_fp_pair_count ||
+      !table.resume_writes || table.resume_inst_count != fn.num_insts ||
+      !fn.blk_ir_off || !fn.blk_ir_ids || !fn.blk_ir_cnt) return false;
+  hex::ArenaScope scope(scratch);
+  auto* seen = hex::arena_alloc_zeroed<uint8_t>(scratch, fn.num_blocks);
+  auto* work = scratch.alloc<uint32_t>(fn.num_blocks);
+  if (!seen || !work) return false;
+  for (uint32_t r = 0u; r < 4u; ++r) {
+    uint32_t wt = 0u;
+    auto enqueue = [&](uint32_t b) {
+      if (fn.cfg.reachable_mask[b] && !(seen[b] & (1u << r))) {
+        seen[b] |= static_cast<uint8_t>(1u << r);
+        work[wt++] = b;
+      }
+    };
+    for (uint32_t b = 0u; b < fn.num_blocks; ++b)
+      if (fn.terms[b].op == TERM_RET) enqueue(b);
+    bool mirrored = false;
+    for (uint32_t h = 0u; h < wt; ++h) {
+      const uint32_t b = work[h];
+      bool found = false;
+      for (uint32_t j = fn.blk_end[b]; j > fn.blk_start[b]; --j) {
+        const auto& d = fn.dec[j - 1u];
+        if (d.kind == DEC_BL || d.kind == DEC_BLR) { found = true; break; }
+        if (d.flags != DEC_FLAG_FP_SIMD || d.rd != r || d.kind == DEC_MEM_STORE ||
+            d.kind == DEC_FP_CMP || d.kind == DEC_STP) continue;
+        if (d.width != 32u) return false;
+        for (uint32_t k = 0u; k < fn.blk_ir_cnt[b]; ++k) {
+          const uint32_t id = fn.blk_ir_ids[fn.blk_ir_off[b] + k];
+          if (id >= fn.num_insts || table.resume_writes[id] != (0x60u | r)) continue;
+          const auto& v = fn.insts[id];
+          if (v.dead || v.pc != d.pc || v.reg_class != REG_CLASS_VEC || v.width != 32u) continue;
+          found = (v.op == OP_MEM_LOAD && d.kind == DEC_MEM_LOAD) ||
+                  (v.op == OP_FP_MOV && d.kind == DEC_FP_MOV && d.subop == FP_MOV_IMM) ||
+                  (v.op == OP_FP_SELECT && d.kind == DEC_FP_CSEL);
+          if (found) break;
+        }
+        if (!found) return false;
+        mirrored = true;
+        break;
+      }
+      if (found) continue;
+      if (!b) return false;
+      for (uint32_t p = fn.pred_off[b]; p < fn.pred_off[b + 1u]; ++p) {
+        const auto pred = static_cast<uint32_t>(fn.pred_src[p]);
+        if (pred >= fn.num_blocks) return false;
+        enqueue(pred);
+      }
+    }
+    if (!mirrored) return false;
+  }
+  return true;
 }
 
 // #10016, test_opaque_joined_result (2340), test_joined_call_results_r14_h3_h1a.
@@ -393,6 +455,21 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
             (d.kind == DEC_SIMD_BINOP && (d.subop == SIMD_FADD || d.subop == SIMD_FSUB)) ||
             (d.kind == DEC_SIMD_STRUCT_LDST && d.subop == SIMD_STRUCT_SINGLE &&
              d.addr_mode == ADDR_NONE && (d.aux & 0x80u))) continue;
+      }
+      // #10016, test_joined_scalar_bank. Defer these S-register
+      // definitions to verified_scalar_bank after ABI planning. Exclude
+      // all load writebacks and pair writes to possible return lanes.
+      if (joined_writes && !s_pair && d.flags == DEC_FLAG_FP_SIMD &&
+          d.width == 32u && d.rd <= 15u &&
+          ((d.kind == DEC_MEM_LOAD && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+            (d.rn != 31u || d.rd < 8u)) ||
+           (d.kind == DEC_LDP && !d.subop && d.addr_mode == ADDR_SIGNED_OFFSET &&
+            d.rd >= 8u && d.rm >= 8u && d.rm <= 15u) ||
+           (d.kind == DEC_FP_MOV && d.subop == FP_MOV_IMM) ||
+           (d.kind == DEC_FP_UNOP && d.subop == FP_NEG && d.rd >= 8u) ||
+           (d.kind == DEC_FP_BINOP && d.subop <= FP_SUB) || d.kind == DEC_FP_CSEL)) {
+        joined_writes->scalar_bank = true;
+        continue;
       }
       switch (d.kind) {
         case DEC_RET:
@@ -2097,6 +2174,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         site.resume_extra_gp_mask &= 0xfeu;
       }
     }
+    if (joined_writes.scalar_bank &&
+        (!joined_has_blr || joined_reaches_entry || joined_has_early_ret || joined_replaces_x0 ||
+         joined_writes.count || joined_writes.paired_x1 != kNoVal ||
+         !verified_scalar_bank(scratch_arena, fn, table))) return reject_opaque();
     if (joined_writes.count || joined_writes.paired_x1 != kNoVal ||
         joined_writes.updated_x0 != kNoVal) {
       // Only the general X8 wrapper snapshots/restores the entire result bank
