@@ -42,7 +42,7 @@ Base: branch `ccr-e941caf3-t2yv1z`（main `6ab8cfd` を含む）
 - 直し方: 時間ではなく、決定的な作業量（ステップ数）で止める。時間は、上限を超えたことを報告するための安全柵だけに使う。
 
 ### G. 上書きパッチの積み重ね
-- `js/worker.js:5-6` は `worker-legacy.js`（3,536 行）を読み込み、その後 `worker-fixes.js`（1,194 行）で入口の関数を差し替える。ほかにも `worker-fixes-base.js`、`worker-data-in-code-fix.js`、`worker-function-provenance-fix.js`、`legacy-stack-compat-repair.js` がある。`decompile-legacy.js`（4,556 行）と `pinpoint-legacy.js`（2,224 行）も本番から import される。
+- `js/worker.js:5-6` は `worker-legacy.js`（3,536 行）を読み込み、その後 `worker-fixes.js`（1,194 行）で入口の関数を差し替える。ほかにも `worker-data-in-code-fix.js`、`worker-function-provenance-fix.js`、`legacy-stack-compat-repair.js` がある（未使用だった `worker-fixes-base.js` は削除済み）。`decompile-legacy.js`（4,556 行）と `pinpoint-legacy.js`（2,224 行）も本番から import される。
 - 影響: どの関数が本当に動いているかを、コードを読んでも決めにくい。不変条件 1 の「出どころを調べられる」に反する。
 - 直し方: 差し替えを本体に戻し、legacy を消す計画を作る。範囲が大きいので、別のフェーズにする。
 

@@ -1096,6 +1096,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/validation/worker-fixes-hardening.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/wasm-phase14-ida-layout-full-parity.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
