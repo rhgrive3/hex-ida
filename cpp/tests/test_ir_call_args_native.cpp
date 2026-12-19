@@ -1095,6 +1095,23 @@ static void check_gp_return_only_simd_gap(const uint32_t* prog, uint32_t count, 
       out->fixed_param_count = -1;
       return true;
     }, &result};
+    if (target == kBase + 0x50u) {
+      // #9993 review 4987848667, positive control for the join below.
+      // Replace the clobbering BL with NOP. Both edges now deliver Q0.
+      // Treating a GP result as an argument list used to pass the 128
+      // bits in integer registers and reject this valid vector call.
+      CHECK(count == 7u && prog[2] == enc_bl(20));
+      const uint32_t kept[] = {prog[0], prog[1], 0xd503201fu, prog[3], prog[4], prog[5], prog[6]};
+      const auto good = decompile_words(kept, 7u, "gp_with_q0", HEX_OK,
+                                        IrV2OutputIntent::Recompile, &lookup);
+      CHECK(good.validate.ok && good.validate.unknown_arg_count == 0u);
+      // The arguments are still inferred, even though Q0 is available.
+      CHECK(good.guessed_call_count == 1u && good.validate.annotated_arg_count == 0u);
+      CHECK((good.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+      CHECK(str_contains(good.text, good.text_len, bits == 64u
+          ? "uint64_t (*)(uint64_t, hex_vec128_t))sub_100050)(7,"
+          : "__int128 (*)(uint64_t, hex_vec128_t))sub_100050)(7,"));
+    }
     const auto d = decompile_words(prog, count, "gp_only", HEX_OK, IrV2OutputIntent::Display, &lookup);
     CHECK(d.validate.ok && d.validate.unknown_arg_count > 0u);
     CHECK(d.validate.annotated_arg_count == d.validate.unknown_arg_count);
