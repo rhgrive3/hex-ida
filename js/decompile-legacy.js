@@ -1327,6 +1327,8 @@ function isClobberedMatName(ctx, matName, targetNode, atRow, sourceReg = null, r
 
 function computeFpVecKinds(model, callOf, symbolFor) {
   const scalarFpKinds = new Map();
+  const wordReductions = new Map();
+  const otherScalarUses = new Set();
   for (const insn of (model && Array.isArray(model.instructions) ? model.instructions : [])) {
     if (!insn || typeof insn !== 'object') continue;
     const mn = (typeof insn.mnemonic === 'string' ? insn.mnemonic : '').toLowerCase();
@@ -1337,6 +1339,7 @@ function computeFpVecKinds(model, callOf, symbolFor) {
       if (csig && (csig.retType === 'float' || csig.retType === 'double')) {
         if (!scalarFpKinds.has('v0')) scalarFpKinds.set('v0', new Set());
         scalarFpKinds.get('v0').add(csig.retType);
+        otherScalarUses.add('v0');
       }
     }
     const insnOps = Array.isArray(insn.ops) ? insn.ops : [];
@@ -1347,14 +1350,30 @@ function computeFpVecKinds(model, callOf, symbolFor) {
       if (w) {
         if (!scalarFpKinds.has(reg)) scalarFpKinds.set(reg, new Set());
         scalarFpKinds.get(reg).add(w);
+        // LEGACY-ADDV-STORE (audit-decompile-entry-ir-fixes.test.mjs):
+        // ADDV s0,v1.4s; STR s0,[x0] stores an integer word. Treating s0
+        // as float numerically converts that word and loses low bits.
+        // Only infer integer storage when scalar uses are reductions and
+        // their word stores, never when there is separate FP evidence.
+        if (mn === 'addv' && op === insnOps[0] && w === 'float' && insnOps[1]?.arr === '4s') {
+          wordReductions.set(reg, false);
+        } else if (wordReductions.has(reg) && w === 'float' && /^(?:str|stur)$/.test(mn)) {
+          wordReductions.set(reg, true);
+        } else {
+          otherScalarUses.add(reg);
+        }
       } else if (!(mn === 'movi' && insn.ops[1]?.k === 'imm' && insn.ops[1].value === 0n)) {
         if (!scalarFpKinds.has(reg)) scalarFpKinds.set(reg, new Set());
         scalarFpKinds.get(reg).add('vec');
       }
     }
   }
+  if (wordReductions.size && model.instructions.some(i => i?.isCall || (i?.isBranch && !i.isReturn))) {
+    wordReductions.clear();
+  }
   const vecRegs = new Set();
   for (const [reg, kinds] of scalarFpKinds) {
+    if (wordReductions.get(reg) && !otherScalarUses.has(reg)) kinds.add('vec');
     if (kinds.has('vec')) vecRegs.add(reg);
   }
   return { scalarFpKinds, vecRegs };
