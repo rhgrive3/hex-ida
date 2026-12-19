@@ -7943,7 +7943,63 @@ static void test_joined_call_results_r17_h_alu_div() {
   }
 }
 
+// #10016 (R18, 1566/1668). A direct-call reference replacement can return
+// the original field, a reload after retain, or the last release's result.
+static void test_joined_call_results_direct_guarded_field() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  for (const uint32_t off : {56u, 128u}) {
+    const uint32_t imm = (off / 8u) << 10u;
+    uint32_t words[] = {
+        0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xaa0003f4u,  // frame, x20 = x0
+        0xf9400000u | imm, 0xeb01001fu, 0x54000120u,         // ldr x0,[x0,#off]; cmp x0,x1; b.eq done
+        0xaa0103f3u, 0xb4000081u,                            // x19 = x1; cbz x1, check
+        0xaa1303e0u, 0x94000080u, 0xf9400280u | imm,         // retain(x19); reload x0 from x20
+        0xb4000040u, 0x94000090u, 0xf9000293u | imm,         // check: cbz x0, store; release; store
+        0xa9417bfdu, 0xa8c24ff4u, enc_ret(),                 // done
+    };
+    IrV2Result res{};
+    const uint32_t n = sizeof(words) / sizeof(words[0]);
+    CHECK(run_decompile(words, n, "direct_guarded_field", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#96]\\nldp q2,q3,[sp,#128]") !=
+          std::string::npos);
+    CHECK(c.find("2: ldp x0,x1,[sp]") == std::string::npos);
+    CHECK(c.find("hex_resume_1:") != std::string::npos);
+    CHECK(c.find("hex_resume_2:") != std::string::npos);
+
+    auto reject = [&](uint32_t at, uint32_t w) {
+      const uint32_t saved = words[at];
+      words[at] = w;
+      CHECK(run_decompile(words, n, "direct_guarded_field_negative", &res) == HEX_ERR_UNSUPPORTED);
+      CHECK(!res.validate.ok);
+      words[at] = saved;
+    };
+    reject(5u, 0xeb01029fu);                // cmp x20,x1 does not test the loaded X0
+    reject(11u, 0xf9400020u | imm);         // caller-clobbered X1 as reload base
+    reject(11u, 0xf94002a0u | imm);         // unwritten X21 as reload base
+    reject(12u, 0xb4000041u);               // CBZ tests X1 instead of the X0 reload
+  }
+}
+
 int main() {
+  test_joined_call_results_direct_guarded_field();
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();
   test_declared_fp_return_spellings();

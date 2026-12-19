@@ -1188,7 +1188,8 @@ class CPrinter {
         ((func.ret_type.kind == CTYPE_INT || func.ret_type.kind == CTYPE_UINT) &&
          func.ret_type.width_bits == 64u);
     if (opts_.forward_joined_result_keep_x0 &&
-        (!opts_.forward_joined_result || !func.resume_x8_general || !keep_x0_ret_ok)) {
+        (!opts_.forward_joined_result || (!func.resume_x8_general && !func.resume_general) ||
+         !keep_x0_ret_ok)) {
       declaration_conflict_ = true;
       return;
     }
@@ -5071,8 +5072,12 @@ class CPrinter {
       // the bank holds the last BLR on this path. The helper has
       // no right to overwrite a possible GP pair or HVA result.
       if (opts_.forward_joined_result) {
-        emit_c("        \"brk #0\\n2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#96]\\n"
-               "ldp q2,q3,[sp,#128]\\nadd sp,sp,#");
+        // #10016 (1566/1668, test_joined_call_results_direct_guarded_field):
+        // the helper returns the selected field in X0. Replaying the last
+        // call's X0 would discard the null reload or the entry comparison.
+        emit_c("        \"brk #0\\n2: ");
+        emit_c(opts_.forward_joined_result_keep_x0 ? "ldr x1,[sp,#8]" : "ldp x0,x1,[sp]");
+        emit_c("\\nldp q0,q1,[sp,#96]\\nldp q2,q3,[sp,#128]\\nadd sp,sp,#");
       } else emit_c("        \"brk #0\\n2: add sp,sp,#");
       emit_u64_dec(bank_bytes);
       emit_c("\\n\"\n");

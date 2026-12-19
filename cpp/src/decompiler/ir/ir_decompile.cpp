@@ -176,6 +176,9 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   bool saw_early_ret = false;
   bool saw_blr = false;
   bool saw_bare_x0_load = false;
+  bool saw_entry_field_compare = false;
+  bool saw_checked_reload = false;
+  bool all_field_loads_guarded = true;
   while (wh < wt) {
     const uint32_t b = work[wh++];
     bool found = false;
@@ -276,6 +279,23 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                   (fn.dec[i].rn == 0u || fn.dec[i].rm == 0u)));
             if (!out_replaces_x0 || d.flags || d.width != 64u || !ok_base || !ok_mode)
               return false;
+            // #10016, test_joined_call_results_direct_guarded_field (1566/1668).
+            // The entry load is compared with the new value. A reload after
+            // retain can fall through to CBZ in a separate block because the
+            // no-retain path also targets that test. The load has exactly one
+            // successor, so its next instruction still guards that reload.
+            const bool entry_compare =
+                b == 0u && d.rn == 0u && ok_x0_test &&
+                fn.dec[i].kind == DEC_SUB_REG && fn.dec[i].width == 64u &&
+                fn.dec[i].rn == 0u && fn.dec[i].rm > 0u && fn.dec[i].rm <= 7u &&
+                i + 1u < fn.blk_end[b] && fn.dec[i + 1u].kind == DEC_B_COND;
+            const bool checked_reload =
+                d.rn >= 19u && d.rn <= 28u && i < fn.word_count &&
+                fn.dec[i].kind == DEC_CBZ && fn.dec[i].rd == 0u &&
+                fn.dec[i].width == 64u;
+            saw_entry_field_compare |= entry_compare;
+            saw_checked_reload |= checked_reload;
+            all_field_loads_guarded &= entry_compare || checked_reload;
             if (!ok_x0_test) saw_bare_x0_load = true;
             *out_replaces_x0 = true;
             break;
@@ -413,9 +433,14 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   // #10016 (R17 Role L, 1053/2509/2458/2562/2602, test_joined_call_results_r17_l_param_base_entry):
   // When saw_blr is true, downstream requires resume_x8_general (which snapshots
   // entry x0..x7, q0..q7 into hex_bank and restores x1 + q0..q3 on 0-call return
-  // while keeping C-returned SSA X0). Keep BL-only hit_entry + replaces_x0 rejected
-  // (protects r15_l_neg_nocall_entry and r16_l_neg_nocall_cs).
-  if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr) return false;
+  // while keeping C-returned SSA X0). Direct calls require a guarded entry
+  // field and guarded reloads as well as a proven general frame below.
+  if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr) {
+    if (!saw_entry_field_compare || !saw_checked_reload || !all_field_loads_guarded)
+      return false;
+    // All loads have a guard, including fallthrough to a shared CBZ.
+    saw_bare_x0_load = false;
+  }
   if (out_reaches_entry) *out_reaches_entry = hit_entry;
   if (out_has_bare_x0_load) *out_has_bare_x0_load = saw_bare_x0_load;
   else if (saw_bare_x0_load && !saw_blr) return false;
@@ -1358,15 +1383,26 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
 
   if (joined_result) {
     bool has_icall_site = joined_has_blr;
+    bool all_direct = !joined_has_blr && table.sites;
     if (!has_icall_site && table.sites) {
       for (uint32_t si = 0u; si < table.count; ++si) {
         const uint32_t cid = table.sites[si].call_inst_id;
+        if (cid >= fn.num_insts || fn.insts[cid].dead || fn.insts[cid].op != OP_CALL)
+          all_direct = false;
         if (cid < fn.num_insts && !fn.insts[cid].dead && fn.insts[cid].op == OP_ICALL) {
           has_icall_site = true;
           break;
         }
       }
     }
+    // #10016 (1566/1668): keep the SSA result only on a fully planned
+    // direct-call frame. Its bank snapshots X1 and Q0..Q3 both at entry
+    // and after every call. Never use the stack-receiver or tail path.
+    const bool direct_field = joined_reaches_entry && !joined_has_blr;
+    const bool can_keep_x0 = direct_field
+        ? all_direct && table.resume_general && !table.resume_x8_general &&
+          !joined_has_bare_x0_load && !joined_has_early_ret
+        : table.resume_x8_general;
     if ((!table.resume_general && !table.resume_x8_general) ||
         ((joined_has_blr || joined_has_early_ret) && !table.resume_x8_general) ||
         (joined_reaches_entry && table.resume_stack_receiver) ||
@@ -1376,7 +1412,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         // nullable cleanup x0 loads (3584) while rejecting bare BL-only ldr x0
         // without a null test (r14_h3_wide_cfg_neg_ldrx0).
         (joined_replaces_x0 && ((joined_has_bare_x0_load && !has_icall_site) ||
-                                !table.resume_x8_general ||
+                                !can_keep_x0 ||
                                 table.resume_stack_receiver || fn.ret_width != 64u)) ||
         !table.resume_bytes || table.count < 1u || !table.sites || !fn.has_ret_val)
       return reject_opaque();
