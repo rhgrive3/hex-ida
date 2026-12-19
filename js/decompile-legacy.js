@@ -4338,7 +4338,6 @@ function augmentLegacyFpSignature(model, types, ctx) {
   if (checkFpRet) {
     let v0Consumed = false;
     let rejectedAt = null;
-    let finalCall = null;
     for (let i = insns.length - 1; i >= 0; i--) {
       const insn = insns[i];
       const base = (insn.mnemonic || '').toLowerCase();
@@ -4348,7 +4347,6 @@ function augmentLegacyFpSignature(model, types, ctx) {
           const c = ctx.callOf && ctx.callOf.get(insn.row);
           const cname = (c && c.name) || (insn.callTarget != null ? ctx.symbolFor(insn.callTarget) : null);
           const csig = cname ? knownCallSignature(cname) : null;
-          finalCall = { signature: csig, prototype: c?.prototype };
           if (csig && (csig.retType === 'float' || csig.retType === 'double')) {
             types.ret = {
               type: csig.retType,
@@ -4404,25 +4402,13 @@ function augmentLegacyFpSignature(model, types, ctx) {
       const evidence = types.ret?.why;
       if (evidence?.length === 1 && insns.some((op, i) =>
           i <= rejectedAt && op.row === evidence[0].row && op.writes?.includes('v0'))) {
-        // A call defines x0 through the ABI, outside insn.writes. An FP
-        // argument to a variadic or unknown call alone says nothing about
-        // x0. Distinguish a temporary already stored before the call.
-        if (finalCall && !insns.slice(rejectedAt + 1, -1).some((op) => op.reads?.includes('x0'))) {
-          const { signature, prototype } = finalCall;
-          const spilled = insns.slice(0, rejectedAt).some((op) =>
-            op.row > evidence[0].row && op.memory?.kind === 'store' && op.reads?.includes('v0'));
-          const gpType = { int: 'int', long: 'long', size: 'uint64', ptr: 'void *' }[signature?.retType];
-          const knownVoid = prototype?.returnsValue === false || prototype?.returnType === 'void';
-          if (!knownVoid && gpType && (!signature.variadic || spilled)) {
-            types.ret = { type: gpType, conf: 0.75, why: [{ row: insns[rejectedAt].row, why: 'call result in x0 reaches return' }] };
-            return;
-          }
-          if (!knownVoid && !signature?.retType && spilled) {
-            types.ret = { type: 'unknown', conf: 0.3, why: [{ row: insns[rejectedAt].row, why: 'unknown call after FP spill' }] };
-            return;
-          }
-        }
-        types.ret = { type: 'void', conf: 0.6, why: [{ row: insns[rejectedAt].row, why: 'v0 consumed or clobbered before return' }] };
+        // A final call can leave x0 live even when the caller discards it.
+        // The callee signature alone cannot distinguish those two cases.
+        // Retain explicit enclosing-function evidence after clearing the FP hint.
+        const declared = ctx.notes?.typeOf?.(ctx.funcAddr, 'ret');
+        types.ret = declared
+          ? { type: declared, conf: 1, why: [{ row: insns[rejectedAt].row, why: 'declared function return type' }] }
+          : { type: 'void', conf: 0.6, why: [{ row: insns[rejectedAt].row, why: 'v0 consumed or clobbered before return' }] };
       }
     }
   }

@@ -192,19 +192,45 @@ test('3. augmentLegacyFpSignature does not misclassify void functions using v0 a
   }
 });
 
-test('legacy retains a live GP result after an FP spill and a final call', () => {
-  for (const [symbol, expected] of [['_rand', 'int'], ['_malloc', 'void *'], ['_custom', 'int64']]) {
+test('legacy preserves the caller return contract after an FP spill and a final call', () => {
+  for (const [symbol, expected] of [['_rand', 'int'], ['_malloc', 'void *'], ['_custom', 'int64'], ['_puts', 'int']]) {
     const { model, opts } = makeLegacyModel([
       'fmov d0, #1.0',
       'str d0, [sp]',
       'bl #0x200010',
       'ret',
     ], { symbols: new Map([[0x200010n, symbol]]) });
-    const res = decompileLegacy(model, opts);
+    const render = (type) => decompileLegacy(model, { ...opts, notes: {
+      typeOf: (addr, slot) => addr === opts.addr && slot === 'ret' ? type : null,
+      nameOf: () => null,
+      varName: () => null,
+    } });
+    const res = render(expected);
     const code = decompiledText(res);
+    assert.equal(res.types.ret.type, expected);
     assert.equal(res.signature.split(' func0(')[0], expected, code);
     assert.match(code, /return x0;/, code);
+    const discarded = render('void');
+    assert.match(discarded.signature, /^void func0\(/);
+    assert.doesNotMatch(decompiledText(discarded), /return [^;]+;/);
   }
+});
+
+test('legacy does not infer a wrapper return from puts after a visible FP store', () => {
+  const { model, opts } = makeLegacyModel([
+    'stp x29, x30, [sp, #-16]!',
+    'mov x29, sp',
+    'fmov d0, #1.0',
+    'str d0, [x1]',
+    'bl #0x200010',
+    'ldp x29, x30, [sp], #16',
+    'ret',
+  ], { symbols: new Map([[0x200010n, '_puts']]) });
+  const res = decompileLegacy(model, opts);
+  const code = decompiledText(res);
+  assert.match(code, /puts\(/);
+  assert.doesNotMatch(code, /return [^;]+;/);
+  assert.match(res.signature, /^void func0\(/, code);
 });
 
 test('4. mixed GP+FP fixed-arity calls track gpIdx separately so x0 is kept in reads (ldexp, frexp, modf)', () => {
