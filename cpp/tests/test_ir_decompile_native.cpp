@@ -3723,6 +3723,56 @@ static void test_call_q_phi() {
       if (test.load == 0xad400420u) CHECK(std::strstr(r.text, "(unsigned __int128)v2);"));
     }
   }
+  // #10016, corpus 1243 (Display-only). Chained/loop-carried 128-bit Q PHIs
+  // grounded in verified full-Q leaves recover in Display mode while staying
+  // rejected in Recompile mode; a narrow D0 leaf must still be rejected in both.
+  for (const bool full_leaf : {true, false}) {
+    const uint32_t init_load = full_leaf ? 0x3dc00020u : 0xfd400020u; // ldr q0,[x1] vs ldr d0,[x1]
+    const uint32_t loop_words[] = {
+        0xa9bd4ff4u, // stp x20, x19, [sp, #-48]!
+        0xa90157f6u, // stp x22, x21, [sp, #16]
+        0xa9027bfdu, // stp x29, x30, [sp, #32]
+        0x910083fdu, // add x29, sp, #32
+        0xaa0203f3u, // mov x19, x2 (out ptr)
+        0xaa0003f4u, // mov x20, x0 (loop count)
+        0xaa0303f5u, // mov x21, x3 (cond)
+        init_load,   // ldr q0/d0, [x1]
+        0xb40000e4u, // cbz x4, #exit (+28 -> idx 15) -- wait: use x20: cbz x20, +28 (0xb40000f4)
+        0xb4000055u, // cbz x21, #skip (+8 -> idx 11)
+        enc_bl(40),  // bl callee (returns Q0)
+        0xf1000694u, // subs x20, x20, #1
+        0x54ffffa1u, // b.ne #loop (-12 -> idx 9)
+        0x3d800260u, // str q0, [x19]
+        enc_movz_w(0u, 0u),
+        0xa9427bfdu, // ldp x29, x30, [sp, #32]
+        0xa94157f6u, // ldp x22, x21, [sp, #16]
+        0xa8c34ff4u, // ldp x20, x19, [sp], #48
+        enc_ret(),
+    };
+    uint32_t words[sizeof(loop_words) / sizeof(loop_words[0])];
+    std::memcpy(words, loop_words, sizeof(words));
+    words[8] = 0xb40000b4u; // cbz x20, #store (+20 -> idx 13)
+    for (auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+      hex::Arena out, scratch;
+      out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+      scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.output_intent = intent;
+      IrV2Result r{};
+      const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+      if (full_leaf && intent == IrV2OutputIntent::Display) {
+        CHECK(status == HEX_OK && r.validate.ok && r.text);
+        CHECK(std::strstr(r.text, "hex_vec128_t "));
+        CHECK(std::strstr(r.text, "__hex_a64_load_q(a2)"));
+        CHECK(std::strstr(r.text, "__hex_a64_store_q("));
+      } else {
+        CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      }
+    }
+  }
 }
 
 // PR #10016: retaining V0 alone turned local HFA candidates into an
@@ -4635,6 +4685,3264 @@ static void test_recompile_keeps_roundtrip_hfa_ambiguity() {
   CHECK(!rec.validate.ok && rec.failed_stage == IRV2_VALIDATE);
 }
 
+
+// PR #10016 (corpus 3839/3285/3822): a consumed 128-bit vector copy
+// (`ldp q0, q1; stp q0, q1`) in `T& operator=(const T&)` is memcpy scratch,
+// not a competing scalar/HFA FP return. Unconsumed `ldp q0, q1` or 64-bit
+// scalar `ldp d0, d1; stp d0, d1` must remain rejected.
+static void test_consumed_q_copy_not_computed_v0() {
+  for (unsigned control = 0u; control < 3u; ++control) {
+    uint32_t words[] = {
+        0xA9BE4FF4u,  // 0: stp x20, x19, [sp, #-32]!
+        0xA9017BFDu,  // 1: stp x29, x30, [sp, #16]
+        0x910043FDu,  // 2: add x29, sp, #16
+        0xAA0003F3u,  // 3: mov x19, x0
+        0xB4000062u,  // 4: cbz x2, +12 (-> 7: copy_q)
+        enc_bl(16),   // 5: bl release
+        0x14000003u,  // 6: b +12 (-> 9: done)
+        0xAD400420u,  // 7: ldp q0, q1, [x1]
+        0xAD000660u,  // 8: stp q0, q1, [x19]
+        0xAA1303E0u,  // 9: mov x0, x19
+        0xA9417BFDu,  // 10: ldp x29, x30, [sp, #16]
+        0xA8C24FF4u,  // 11: ldp x20, x19, [sp], #32
+        enc_ret(),    // 12: ret
+    };
+    if (control == 1u) {
+      words[8] = 0x3D800261u;  // str q1, [x19]: q1 live, q0 unconsumed
+    } else if (control == 2u) {
+      words[7] = 0x6D400420u;  // ldp d0, d1, [x1] (64-bit scalar)
+      words[8] = 0x6D000660u;  // stp d0, d1, [x19]
+    }
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (control == 0u) {
+      CHECK(st == HEX_OK && res.validate.ok && !res.validate.ambiguous_return);
+      CHECK(res.text != nullptr && str_contains(res.text, res.text_len, "return a1;"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+      CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    }
+  }
+}
+
+// PR #10016 (corpus 3018/3177/3091): a consumed GP call result that solely
+// selects distinct table entries feeding a shared float load (across sibling
+// branches) or scalar FP compute over that load (`fmul s0, s0, s8`) resolves
+// to `float`, while side effects, identical arms, or unrelated conditions stay
+// rejected.
+static void test_call_selects_fp_table_in_sibling_or_mul() {
+  // Case A: scalar FP mul over selected table load (corpus 3091).
+  for (unsigned control = 0u; control < 4u; ++control) {
+    uint32_t words[] = {
+        0x1E2E1000u,  // 0: fmov s0, #1.0
+        0xB40001A1u,  // 1: cbz x1, +52 (-> 14: ret)
+        0xA9BF7BFDu,  // 2: stp x29, x30, [sp, #-16]!
+        enc_bl(16),   // 3: bl target
+        0xD503201Fu,  // 4: nop
+        0x1E270001u,  // 5: fmov s1, w0
+        0x1E202028u,  // 6: fcmp s1, #0.0
+        0x54000060u,  // 7: b.eq +12 (-> 10)
+        0xAA1303E9u,  // 8: mov x9, x19
+        0x14000002u,  // 9: b +8 (-> 11)
+        0xAA1403E9u,  // 10: mov x9, x20
+        0xBD400120u,  // 11: ldr s0, [x9]
+        0x1E280800u,  // 12: fmul s0, s0, s8
+        0xA8C17BFDu,  // 13: ldp x29, x30, [sp], #16
+        enc_ret(),    // 14: ret
+    };
+    if (control == 1u) words[4] = 0xF90002A0u;  // str x0, [x21]
+    if (control == 2u) words[10] = words[8];    // identical arm source
+    if (control == 3u) words[5] = 0x1E270261u;  // fmov s1, w19 (unrelated)
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (control == 0u) {
+      CHECK(st == HEX_OK && res.validate.ok && !res.validate.ambiguous_return);
+      CHECK(res.text != nullptr && str_contains(res.text, res.text_len, "float "));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+    }
+  }
+  // Case B: two sibling-branch RNG calls merging at a shared `ldr s0, [x9]`
+  // (corpus 3018/3177), where neither call dominates the load.
+  for (unsigned control = 0u; control < 3u; ++control) {
+    uint32_t words[] = {
+        0x1E2E1000u,  // 0: fmov s0, #1.0
+        0xB40002C1u,  // 1: cbz x1, +88 (-> 23: ret)
+        0xA9BF7BFDu,  // 2: stp x29, x30, [sp, #-16]!
+        0xB4000122u,  // 3: cbz x2, +36 (-> 12: arm2)
+        enc_bl(16),   // 4: bl target (arm1)
+        0xD503201Fu,  // 5: nop
+        0x1E270001u,  // 6: fmov s1, w0
+        0x1E202028u,  // 7: fcmp s1, #0.0
+        0x54000060u,  // 8: b.eq +12 (-> 11)
+        0xAA1303E9u,  // 9: mov x9, x19
+        0x1400000Bu,  // 10: b +44 (-> 21: load)
+        0xAA1403E9u,  // 11: mov x9, x20
+        0x14000009u,  // 12: b +36 (-> 21: load) -> wait, arm2 is 13!
+        enc_bl(16),   // 13: bl target (arm2)
+        0xD503201Fu,  // 14: nop
+        0x1E270001u,  // 15: fmov s1, w0
+        0x1E202028u,  // 16: fcmp s1, #0.0
+        0x54000060u,  // 17: b.eq +12 (-> 20)
+        0xAA1503E9u,  // 18: mov x9, x21
+        0x14000002u,  // 19: b +8 (-> 21: load)
+        0xAA1603E9u,  // 20: mov x9, x22
+        0xBD400120u,  // 21: ldr s0, [x9]
+        0xA8C17BFDu,  // 22: ldp x29, x30, [sp], #16
+        enc_ret(),    // 23: ret
+    };
+    // Fix cbz x2 at word 3 -> word 13: delta = (13 - 3) * 4 = 40 -> imm19 = 10 -> 0xB4000142
+    words[3] = 0xB4000142u;
+    if (control == 1u) words[5] = 0xF90002E0u;   // str x0, [x23]
+    if (control == 2u) words[15] = 0x1E270261u;  // fmov s1, w19 (unrelated in arm2)
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (control == 0u) {
+      CHECK(st == HEX_OK && res.validate.ok && !res.validate.ambiguous_return);
+      CHECK(res.text != nullptr && str_contains(res.text, res.text_len, "float "));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+    }
+  }
+}
+
+
+// PR #10016 Round 2 (corpus 1957 / 3041): an unprototyped call whose D0 is
+// explicitly moved via return-only `fmov d8, d0; ...; fmov d0, d8; ret` and
+// merged with independent same-width return-only scalar FP defs (with zero
+// entry V0 passthrough and branch-only GP sibling calls) resolves to `double`.
+// Entry V0 passthrough, GP side-effect stores, Swift ABI, and single-call
+// `bl; fmul s0, s8, s0; ret` (potential HFA) must remain fail-closed.
+static void test_ret_only_fmov_unprototyped_call_fp_return() {
+  for (uint32_t control = 0u; control < 4u; ++control) {
+    // 0: positive (DARWIN_ARM64), 1: Swift ABI negative,
+    // 2: entry d0 passthrough negative (fmov d8, d0 before bl),
+    // 3: GP store side-effect on sibling call negative (str x0, [x2]).
+    const uint32_t words[] = {
+        0x6DBE23E9u,  // 0: stp d9, d8, [sp, #-32]!
+        0xA9017BFDu,  // 1: stp x29, x30, [sp, #16]
+        control == 2u ? 0x1E604008u : 0xD503201Fu,  // 2: fmov d8, d0 (entry V0!) | nop
+        enc_bl(32),   // 3: bl check_a
+        control == 3u ? 0xF9000040u : 0xD503201Fu,  // 4: str x0, [x2] | nop
+        control == 2u ? 0xD503201Fu : 0x9E6703E8u,  // 5: nop | fmov d8, xzr
+        0x7100201Fu,  // 6: cmp w0, #8
+        0x54000101u,  // 7: b.ne +32 (-> 15: merge)
+        0xFD400028u,  // 8: ldr d8, [x1]
+        enc_bl(40),   // 9: bl check_b
+        0x7100041Fu,  // 10: cmp w0, #1
+        0x54000080u,  // 11: b.eq +16 (-> 15: merge)
+        0x1E604100u,  // 12: fmov d0, d8
+        enc_bl(48),   // 13: bl transform_fp
+        0x1E604008u,  // 14: fmov d8, d0
+        0x1E604100u,  // 15: merge: fmov d0, d8
+        0xA9417BFDu,  // 16: ldp x29, x30, [sp, #16]
+        0x6CC223E9u,  // 17: ldp d9, d8, [sp], #32
+        enc_ret(),    // 18: ret
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = (control == 1u) ? Arm64AbiVariant::DARWIN_SWIFT_ARM64
+                                     : Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (control == 0u) {
+      CHECK(st == HEX_OK && res.validate.ok && !res.validate.ambiguous_return);
+      CHECK(res.text != nullptr && str_contains(res.text, res.text_len, "double "));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+    }
+  }
+  // Negative control (corpus 3041): single unprototyped call followed by
+  // `fmul s0, s8, s0; ret` cannot disprove an HFA `(s0, s1)` return.
+  {
+    const uint32_t words[] = {
+        0x6DBE23E9u,  // 0: stp d9, d8, [sp, #-32]!
+        0xA9017BFDu,  // 1: stp x29, x30, [sp, #16]
+        0xBD400028u,  // 2: ldr s8, [x1]
+        enc_bl(16),   // 3: bl unprototyped_target
+        0x1E200900u,  // 4: fmul s0, s8, s0
+        0xA9417BFDu,  // 5: ldp x29, x30, [sp, #16]
+        0x6CC223E9u,  // 6: ldp d9, d8, [sp], #32
+        enc_ret(),    // 7: ret
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+  }
+}
+
+// PR #10016 Round 2 (corpus 3170): multi-stage PHI selection chain where Stage 1
+// selects a return-only FP load `s0` (which either returns directly via a
+// call-free path or feeds Stage 2's `fmul s0, s8, s1` after a second selection
+// call) resolves to `float` when zero non-spill stores/atomics are reachable.
+// Observable stores in Stage 2, storing Stage 1's `s0`, or an opaque Stage 2
+// call must all remain fail-closed.
+static void test_multistage_phi_fp_selection_chain() {
+  for (uint32_t control = 0u; control < 4u; ++control) {
+    // 0: positive, 1: Stage 2 non-spill GP store (str w0, [x5]),
+    // 2: Stage 1 s0 stored to memory (str s0, [x5]),
+    // 3: Stage 2 opaque call with no FP selection (nop instead of fmul).
+    const uint32_t words[] = {
+        0x1E2E1000u,  // 0: fmov s0, #1.0
+        0xB40002E2u,  // 1: cbz x2, +92 (-> 24: ret)
+        0x6DBE23E9u,  // 2: stp d9, d8, [sp, #-32]!
+        0xA9017BFDu,  // 3: stp x29, x30, [sp, #16]
+        enc_bl(32),   // 4: bl rng1
+        0x36000060u,  // 5: tbz w0, #0, +12 (-> 8: s1_alt)
+        0xAA1303E9u,  // 6: mov x9, x19
+        0x14000002u,  // 7: b +8 (-> 9: s1_ld)
+        0x91001269u,  // 8: s1_alt: add x9, x19, #4
+        0xBD400120u,  // 9: s1_ld: ldr s0, [x9]
+        control == 2u ? 0xBD0002C0u : 0xD503201Fu,  // 10: str s0, [x22] | nop
+        0xB4000174u,  // 11: cbz x20, +44 (-> 22: epilogue)
+        0x1E204008u,  // 12: fmov s8, s0
+        enc_bl(40),   // 13: bl rng2
+        control == 1u ? 0xB90002C0u : 0xD503201Fu,  // 14: str w0, [x22] | nop
+        control == 3u ? 0xD503201Fu : 0x36000060u,  // 15: nop | tbz w0, #0, +12 (-> 18)
+        0xAA1503E9u,  // 16: mov x9, x21
+        0x14000002u,  // 17: b +8 (-> 19)
+        0x910012A9u,  // 18: add x9, x21, #4
+        0xBD400121u,  // 19: ldr s1, [x9]
+        control == 3u ? 0xD503201Fu : 0x1E210900u,  // 20: nop | fmul s0, s8, s1
+        0xD503201Fu,  // 21: nop
+        0xA9417BFDu,  // 22: epilogue: ldp x29, x30, [sp, #16]
+        0x6CC223E9u,  // 23: ldp d9, d8, [sp], #32
+        enc_ret(),    // 24: ret
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.callee_name = resolve_tail_target;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (control == 0u) {
+      CHECK(st == HEX_OK && res.validate.ok && !res.validate.ambiguous_return);
+      CHECK(res.text != nullptr && str_contains(res.text, res.text_len, "float "));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && res.failed_stage == IRV2_VALIDATE);
+    }
+  }
+}
+
+
+// #10016: Theorem T2 (sret in x8) must skip already-consumed GP leaves reached
+// through a RET-only PHI (positive), while still failing closed when a branch
+// computes an unused explicit GP return value into that PHI (negative).
+static void test_sret_t2_consumed_gp_phi_vs_unused_gp_ret() {
+  // Positive: stores through x8, loads x0=[x0], branches on x0 (consuming it),
+  // calls unprototyped helper with explicit FP arg on one arm; joined x0 PHI
+  // reaches RET. Theorem T2 resolves this as void (sret) in non-Swift ABI.
+  const uint32_t pos_words[] = {
+      0xa9bf7bfdu,  // stp x29, x30, [sp, #-16]!
+      0xf900011fu,  // str xzr, [x8]
+      0xf9400000u,  // ldr x0, [x0]
+      0xb4000060u,  // cbz x0, done (+3 words -> ldp)
+      0x1e6e1000u,  // fmov d0, #1.0
+      enc_bl(16),   // bl sub_...
+      0xa8c17bfdu,  // done: ldp x29, x30, [sp], #16
+      enc_ret(),
+  };
+  // Negative: stores through x8, branches on w1, computes unused `mov x0, #42`
+  // on one arm and calls helper(1.0) on the other. Unused explicit GP return
+  // leaf must block Theorem T2 and keep Recompile fail-closed.
+  const uint32_t neg_words[] = {
+      0xa9bf7bfdu,  // stp x29, x30, [sp, #-16]!
+      0xf900011fu,  // str xzr, [x8]
+      0x34000081u,  // cbz w1, ret_gp (+4 words -> mov x0, #42)
+      0x1e6e1000u,  // fmov d0, #1.0
+      enc_bl(16),   // bl sub_...
+      0x14000002u,  // b done (+2 words -> ldp)
+      0xd2800540u,  // ret_gp: mov x0, #42
+      0xa8c17bfdu,  // done: ldp x29, x30, [sp], #16
+      enc_ret(),
+  };
+  for (auto abi : {Arm64AbiVariant::AAPCS64, Arm64AbiVariant::DARWIN_ARM64,
+                   Arm64AbiVariant::DARWIN_SWIFT_ARM64}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = pos_words;
+    in.word_count = sizeof(pos_words) / sizeof(pos_words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = abi;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (abi == Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      CHECK(st == HEX_ERR_UNSUPPORTED);
+    } else {
+      CHECK(st == HEX_OK);
+      CHECK(res.validate.ok && !res.validate.ambiguous_return);
+      CHECK(str_contains(res.text, res.text_len, "void sub_"));
+    }
+
+    out.reset();
+    scratch.reset();
+    in.words = neg_words;
+    in.word_count = sizeof(neg_words) / sizeof(neg_words[0]);
+    const HexStatus neg_st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    CHECK(neg_st == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok && res.failed_stage == IRV2_VALIDATE);
+  }
+}
+
+// #10016: Exact ArenaScope BFS in is_explicit_scalar_fp_def must not falsely
+// flag >64-stage call-clobber PHI chains as explicit FP arguments (positive),
+// while still detecting an explicit FP argument >64 PHI hops upstream (negative).
+static void test_fp_arg_phi_exact_walk_over_64_arms() {
+  auto build_chain = [](bool inject_fp_arg, uint32_t* w) -> uint32_t {
+    uint32_t n = 0u;
+    w[n++] = 0xa9bf7bfdu;  // stp x29, x30, [sp, #-16]!
+    w[n++] = 0xf900003fu;  // str xzr, [x1] (non-stack side effect)
+    if (inject_fp_arg) {
+      w[n++] = 0x1e6e1000u;  // fmov d0, #1.0 (explicit FP arg >64 hops upstream)
+    }
+    // 40 diamond stages, each with an optional call creating a distinct V0
+    // clobber + PHI (>80 distinct V0 SSA nodes in the upstream PHI graph).
+    for (int i = 0; i < 40; ++i) {
+      w[n++] = 0x34000042u;  // cbz w2, +2 (skip bl)
+      w[n++] = enc_bl(200 + i);
+    }
+    // Final conditional opaque call reaching RET alongside the previous join.
+    w[n++] = 0x34000042u;    // cbz w2, done
+    w[n++] = enc_bl(300);
+    w[n++] = 0xa8c17bfdu;    // done: ldp x29, x30, [sp], #16
+    w[n++] = enc_ret();
+    return n;
+  };
+  uint32_t pos[128], neg[128];
+  const uint32_t pos_n = build_chain(false, pos);
+  const uint32_t neg_n = build_chain(true, neg);
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = pos;
+    in.word_count = pos_n;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && !res.validate.ambiguous_return);
+  }
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = neg;
+    in.word_count = neg_n;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok && res.failed_stage == IRV2_VALIDATE);
+  }
+}
+
+
+// #10016 (Agent I, corpus 4939): CallExternSet backed by work_arena supports
+// >256 distinct external callees without artificial declaration_conflict.
+static void test_call_extern_set_exceeds_256_distinct_callees() {
+  static uint32_t words[280];
+  uint32_t n = 0u;
+  words[n++] = 0xa9bf7bfdu;  // stp x29, x30, [sp, #-16]!
+  for (uint32_t k = 0u; k < 270u; ++k) {
+    // Each BL targets a distinct external address outside the function.
+    words[n++] = enc_bl(static_cast<int32_t>(400u + k * 2u));
+  }
+  words[n++] = 0xa8c17bfdu;  // ldp x29, x30, [sp], #16
+  words[n++] = enc_ret();
+  std::unique_ptr<uint8_t[]> big_scratch(new uint8_t[8u * 1024u * 1024u]);
+  for (auto intent : {IrV2OutputIntent::Display, IrV2OutputIntent::Recompile}) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(big_scratch.get(), 8u * 1024u * 1024u);
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = "many_externs";
+    in.name_len = 12u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "extern "));
+  }
+}
+
+// #10016 (Agent I, corpus 4582): unresolved 128-bit CLOBBER_KEEP_LO64 read
+// (q15 after blr x8) is annotated with __hex_unknown_post_call_q in Display
+// mode while Recompile stays strictly fail-closed.
+static void test_display_unresolved_keep_lo64_vec128_snapshot() {
+  const uint32_t words[] = {
+      0xa9bf7bfdu,  // stp x29, x30, [sp, #-16]!
+      0xaa0003f3u,  // mov x19, x0
+      0xd63f0100u,  // blr x8
+      0x3d80026fu,  // str q15, [x19]
+      0xaa1303e0u,  // mov x0, x19
+      0xa8c17bfdu,  // ldp x29, x30, [sp], #16
+      enc_ret(),
+  };
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "keep_lo64_q15";
+    in.name_len = 13u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.validate.unresolved_post_call_fp);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(str_contains(res.text, res.text_len, "__hex_unknown_post_call_q("));
+  }
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "keep_lo64_q15";
+    in.name_len = 13u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+  }
+}
+
+// #10016 (Agent I, corpus 2545/2979/2988/3914): in Display mode, when a
+// function has ambiguous_return, a post-call V1 read in an earlier non-RET
+// block (whose V0 does not reach RET) is annotated via __hex_unknown_post_call_s,
+// while Recompile stays strictly fail-closed.
+static void test_display_ambiguous_return_non_ret_block_v1_snapshot() {
+  const uint32_t words[] = {
+      0xa9be4ff4u,  // stp x20, x19, [sp, #-32]!
+      0xa9017bfdu,  // stp x29, x30, [sp, #16]
+      0x910043fdu,  // add x29, sp, #16
+      0xaa0003f3u,  // mov x19, x0
+      0xb40000a1u,  // cbz x1, +20
+      0xd63f0100u,  // blr x8 (non-RET block)
+      0xf9000660u,  // str x0, [x19, #8] (uses GP return -> not HFA)
+      0xbd000261u,  // str s1, [x19] (unresolved post-call v1)
+      0x14000001u,  // b +4 (to non-RET merge block)
+      0xb4000082u,  // cbz x2, +16
+      0x1e6e1000u,  // fmov d0, #1.0 (creates ambiguous GP/FP return)
+      0xaa1303e0u,  // mov x0, x19
+      0x14000003u,  // b +12
+      0x1e601000u,  // fmov d0, #2.0
+      0xd2800020u,  // mov x0, #1
+      0xa9417bfdu,  // ldp x29, x30, [sp, #16]
+      0xa8c24ff4u,  // ldp x20, x19, [sp], #32
+      enc_ret(),
+  };
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "ambig_nonret_v1";
+    in.name_len = 15u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.validate.unresolved_post_call_fp);
+    CHECK(str_contains(res.text, res.text_len, "__hex_unknown_post_call_s("));
+    CHECK(str_contains(res.text, res.text_len, "/* unresolved GP/FP return */"));
+  }
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "ambig_nonret_v1";
+    in.name_len = 15u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+  }
+}
+
+// #10016 (Agent I, corpus 2979/4128): Display-only STR Q of an OP_PHI whose
+// incoming arms are all 32-bit scalar FP defs (architecturally zero-extending
+// Vn) succeeds in Display mode while Recompile remains fail-closed.
+static void test_display_str_q_scalar_fp_zero_ext_phi() {
+  const uint32_t words[] = {
+      0xb4000061u,  // cbz x1, +12
+      0x1e2e1000u,  // fmov s0, #1.0
+      0x14000002u,  // b +8
+      0x1e201000u,  // fmov s0, #2.0
+      0x3d800000u,  // str q0, [x0]
+      0xd2800000u,  // mov x0, #0
+      enc_ret(),
+  };
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "str_q_fp_phi";
+    in.name_len = 12u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    CHECK(str_contains(res.text, res.text_len, "__hex_a64_store_q("));
+  }
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "str_q_fp_phi";
+    in.name_len = 12u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+  }
+}
+
+// #10016 (Agent I, corpus 4607): a relative jump table whose base pointer is
+// joined by an OP_PHI of static adrp+add global addresses emits __hex_jumpout
+// in Display mode while Recompile remains strictly fail-closed.
+static void test_display_jump_table_phi_static_base() {
+  const uint32_t words[] = {
+      0xb4000081u,  // cbz x1, +16
+      0x9000000du,  // adrp x13, #0x1000
+      0x910101adu,  // add x13, x13, #0x40
+      0x14000003u,  // b +12
+      0x9000000du,  // adrp x13, #0x1000
+      0x910101adu,  // add x13, x13, #0x40
+      0x1000008bu,  // adr x11, +16 (target inside function)
+      0x786079acu,  // ldrh w12, [x13, x0, lsl #1]
+      0x8b0c096bu,  // add x11, x11, x12, lsl #2
+      0xd61f0160u,  // br x11
+      0xd2800020u,  // mov x0, #1
+      enc_ret(),
+  };
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "jtbl_phi_base";
+    in.name_len = 13u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.validate.unresolved_jump_table);
+    CHECK((res.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(str_contains(res.text, res.text_len, "__hex_jumpout("));
+  }
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "jtbl_phi_base";
+    in.name_len = 13u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+  }
+}
+
+// #10016 (Agent I, corpus 4964/4965): in Display mode, a scalar V-register
+// OP_PHI whose inferred type is 32-bit float but whose incoming arms are
+// wider (e.g. 64-bit LDR D) widens its carrier storage to uint64_t so high
+// lanes are preserved for lane-1 reads while float uses extract the low 32
+// bits explicitly. Recompile stays strictly fail-closed.
+static void test_display_widen_mixed_width_vec_phi() {
+  const uint32_t words[] = {
+      0xb4000062u,  // cbz x2, +12
+      0xfd400000u,  // ldr d0, [x0]
+      0x14000002u,  // b +8
+      0xfd400020u,  // ldr d0, [x1]
+      0x1e202801u,  // fadd s1, s0, s0 (32-bit float use)
+      0xbd000061u,  // str s1, [x3]
+      0x0e0c3c00u,  // umov w0, v0.s[1] (reads bits 32..63)
+      enc_ret(),
+  };
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "wide_vec_phi_lane1";
+    in.name_len = 18u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Display;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "uint64_t v1;"));
+    CHECK(str_contains(res.text, res.text_len, "((union { uint32_t from; float to; }){ .from = (uint32_t)v1 }).to"));
+    CHECK(str_contains(res.text, res.text_len, "__hex_a64_neon_lane_get(32, 1, (unsigned __int128)v1)"));
+  }
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "wide_vec_phi_lane1";
+    in.name_len = 18u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(res.failed_stage == IRV2_VALIDATE);
+  }
+}
+
+
+// #10016 (R11 H2): Single-source terminal BL in joined_call_results, dead x8
+// revival, dirty v0 passthrough, and strict negative guards (non-BL bypass path
+// and Swift swiftself SP-derived x20).
+static void test_joined_single_bl_source_h2() {
+  auto run = [](const uint32_t* words, uint32_t count, const char* name, IrV2Result* out_res) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // Positive A: multi-block CFG converging on a single terminal BL with dirty v0.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // sub sp, sp, #48
+        0xa9027bfdu,  // stp x29, x30, [sp, #32]
+        0x910083fdu,  // add x29, sp, #32
+        0xb4000080u,  // cbz x0, +16 (to w#7)
+        0xd2800020u,  // mov x0, #1
+        0x3dc00020u,  // ldr q0, [x1]
+        0x14000003u,  // b +12 (to w#9)
+        0xd2800040u,  // mov x0, #2
+        0x3dc00040u,  // ldr q0, [x2]
+        0x3d8003e0u,  // str q0, [sp] (keeps q0 PHI live into BL)
+        0x94000080u,  // bl +0x200
+        0xa9427bfdu,  // ldp x29, x30, [sp, #32]
+        0x9100c3ffu,  // add sp, sp, #48
+        enc_ret(),
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "h2_single_bl_join", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q0,q1,[sp,#96]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q2,q3,[sp,#128]"));
+  }
+
+  // Positive B: single-block multi-call with single terminal BL and dead computed x8.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // sub sp, sp, #48
+        0xa9027bfdu,  // stp x29, x30, [sp, #32]
+        0x910083fdu,  // add x29, sp, #32
+        0x94000080u,  // bl +0x200
+        0x3dc00020u,  // ldr q0, [x1]
+        0x3d8003e0u,  // str q0, [sp]
+        0x90000028u,  // adrp x8, +0x1000
+        0x91004108u,  // add x8, x8, #16 (dead in non-call SSA, revived for resume_x8_val)
+        0x94000090u,  // bl +0x240
+        0xa9427bfdu,  // ldp x29, x30, [sp, #32]
+        0x9100c3ffu,  // add sp, sp, #48
+        enc_ret(),
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "h2_single_blk_dead_x8", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+  }
+
+  // Negative A: path without a direct BL that modifies X0 reaches RET -> must fail closed.
+  // (#10016 R16 Role A: a pure bypass leaving X0:X1/Q0..Q3 untouched is preserved by the
+  // resume wrapper's entry bank; modifying X0 on the bypass path must still be rejected.)
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // sub sp, sp, #48
+        0xa9027bfdu,  // stp x29, x30, [sp, #32]
+        0x910083fdu,  // add x29, sp, #32
+        0xb4000060u,  // cbz x0, +12 (skips BL to mov x0, #1)
+        0x94000080u,  // bl +0x200
+        0x14000002u,  // b +8 (to epilogue)
+        0xd2800020u,  // mov x0, #1 (clobbers entry X0 on call-free path)
+        0xa9427bfdu,  // ldp x29, x30, [sp, #32]
+        0x9100c3ffu,  // add sp, sp, #48
+        enc_ret(),
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "h2_neg_non_bl_bypass", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Negative B: Swift swiftself caller passing SP-derived x20 -> must fail closed.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // sub sp, sp, #48
+        0xa9014ff4u,  // stp x20, x19, [sp, #16]
+        0xa9027bfdu,  // stp x29, x30, [sp, #32]
+        0x910083fdu,  // add x29, sp, #32
+        0x94000080u,  // bl +0x200
+        0x3dc00020u,  // ldr q0, [x1]
+        0x3d8003e0u,  // str q0, [sp]
+        0x910023f4u,  // add x20, sp, #8 (SP-derived swiftself in x20)
+        0x94000090u,  // bl +0x240
+        0xa9427bfdu,  // ldp x29, x30, [sp, #32]
+        0xa9414ff4u,  // ldp x20, x19, [sp, #16]
+        0x9100c3ffu,  // add sp, sp, #48
+        enc_ret(),
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "h2_neg_swiftself_x20", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+}
+
+// #10016 (R11 H3): Result-preserving tail stack-canary check (ADRP/LDR/SUBS/CSET/TBNZ
+// using scratch x8..x15/xzr) in joined_call_results, plus negative guards when
+// compare or cset clobbers return registers x0/x1.
+static void test_joined_tail_stack_canary_h3() {
+  auto run_mode = [](uint32_t subs_word, uint32_t cset_word, const char* name, IrV2Result* out_res) {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // sub sp, sp, #48
+        0xa9027bfdu,  // stp x29, x30, [sp, #32]
+        0x910083fdu,  // add x29, sp, #32
+        0x90000028u,  // adrp x8, +0x1000
+        0xf9400108u,  // ldr x8, [x8]
+        0xf81f83a8u,  // stur x8, [x29, #-8]
+        0x3dc00020u,  // ldr q0, [x1]
+        0x3d8003e0u,  // str q0, [sp] (forces ret_abi_ambiguous + joined_call_results)
+        0x94000080u,  // bl +0x200 (terminal result call)
+        0xf85f83a9u,  // ldur x9, [x29, #-8]
+        0x90000028u,  // adrp x8, +0x1000
+        0xf9400108u,  // ldr x8, [x8]
+        subs_word,    // subs x8/x0, x8, x9
+        cset_word,    // cset w8/w1, eq
+        0x37000068u,  // tbnz w8, #0, +12 (to epilogue w#15)
+        0x14000001u,  // b +4 (to w#14)
+        0x940000c0u,  // bl +0x300 (__stack_chk_fail)
+        0xa9427bfdu,  // ldp x29, x30, [sp, #32]
+        0x9100c3ffu,  // add sp, sp, #48
+        enc_ret(),
+    };
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // Positive: subs x8, x8, x9 (0xeb090108) + cset w8, eq (0x1a9f17e8) preserve X0,X1,Q0..Q3.
+  {
+    IrV2Result res{};
+    CHECK(run_mode(0xeb090108u, 0x1a9f17e8u, "h3_canary_ok", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q0,q1,[sp,#96]"));
+  }
+
+  // Negative A: subs x1, x8, x9 (0xeb090101) clobbers X1 (second GP return reg) -> must fail closed.
+  {
+    IrV2Result res{};
+    CHECK(run_mode(0xeb090101u, 0x1a9f17e8u, "h3_canary_clobber_x1_subs", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Negative B: cset w1, eq (0x1a9f17e1) clobbers X1 -> must fail closed.
+  {
+    IrV2Result res{};
+    CHECK(run_mode(0xeb090108u, 0x1a9f17e1u, "h3_canary_clobber_x1", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+}
+
+
+// #10016 (R13 Wave 4 Agent B): joined_call_results R1a (non-result post-BL stores/ALU),
+// R1b (callee-saved FP pair ldp d8..d15), R1c (pre/post-index stp/ldp GP & FP),
+// plus strict negative guards (post-BL x0/s0/sp write, ldp d0,d1, mismatched imm,
+// call-free skip path) and Display mode invariance.
+static void test_joined_call_results_r13_w4_r1abc() {
+  auto run = [](const uint32_t* words, uint32_t count, const char* name, IrV2Result* out_res,
+                IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // Pos 1 (R1a, 1590 shape): post-BL movz w8 + strb wzr, [x19, x8] + cmp w8, #1.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xaa0003f3u,  // 4  mov x19, x0
+        0xaa0103f4u,  // 5  mov x20, x1
+        0x3dc00020u,  // 6  ldr q0, [x1]
+        0x3d8003e0u,  // 7  str q0, [sp] (opaque join trigger)
+        0x94000080u,  // 7  bl +0x200
+        0x39408288u,  // 8  ldrb w8, [x20, #32]
+        0x7100051fu,  // 9  cmp w8, #1 (DEC_SUB_IMM rd=31 SETS_FLAGS)
+        0x54000081u,  // 10 b.ne +16 (to 14)
+        0x94000090u,  // 11 bl +0x240
+        0x5282ed08u,  // 12 mov w8, #0x1768 (DEC_MOVZ rd=8)
+        0x38286a7fu,  // 13 strb wzr, [x19, x8] (DEC_MEM_STORE non-writeback)
+        0xa9437bfdu,  // 14 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 15 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 16 add sp, sp, #64
+        enc_ret(),    // 17 ret
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "w4_r1a_post_bl_store", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q0,q1,[sp,#96]"));
+
+    IrV2Result rd{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "w4_r1a_disp", &rd, IrV2OutputIntent::Display) == HEX_OK);
+    CHECK(rd.text && !str_contains(rd.text, rd.text_len, "hex_bank"));
+  }
+
+  // Pos 2 (R1b, 3114 shape): callee-saved FP pair stp/ldp d9, d8, [sp, #16].
+  {
+    const uint32_t words[] = {
+        0xd10143ffu,  // 0  sub sp, sp, #80
+        0x6d0123e9u,  // 1  stp d9, d8, [sp, #16]
+        0xa9034ff4u,  // 2  stp x20, x19, [sp, #48]
+        0xa9047bfdu,  // 3  stp x29, x30, [sp, #64]
+        0x910103fdu,  // 4  add x29, sp, #64
+        0xaa0003f3u,  // 5  mov x19, x0
+        0x34000060u,  // 6  cbz w0, +12 (to 9)
+        0x94000080u,  // 7  bl +0x200
+        0x14000002u,  // 8  b +8 (to 10)
+        0x94000090u,  // 9  bl +0x240
+        0xa9447bfdu,  // 10 ldp x29, x30, [sp, #64]
+        0xa9434ff4u,  // 11 ldp x20, x19, [sp, #48]
+        0x6d4123e9u,  // 12 ldp d9, d8, [sp, #16]
+        0x910143ffu,  // 13 add sp, sp, #80
+        enc_ret(),    // 14 ret
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "w4_r1b_fp_pair_ldp", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q0,q1,[sp,#96]"));
+  }
+
+  // Pos 3 (R1c, 1161 shape): GP pre-index stp x20, x19, [sp, #-32]! + post-index ldp [sp], #32.
+  {
+    const uint32_t words[] = {
+        0xa9be4ff4u,  // 0  stp x20, x19, [sp, #-32]!
+        0xa9017bfdu,  // 1  stp x29, x30, [sp, #16]
+        0x910043fdu,  // 2  add x29, sp, #16
+        0xaa0003f3u,  // 3  mov x19, x0
+        0x34000060u,  // 4  cbz w0, +12 (to 7)
+        0x94000080u,  // 5  bl +0x200
+        0x14000002u,  // 6  b +8 (to 8)
+        0x94000090u,  // 7  bl +0x240
+        0xa9417bfdu,  // 8  ldp x29, x30, [sp, #16]
+        0xa8c24ff4u,  // 9  ldp x20, x19, [sp], #32
+        enc_ret(),    // 10 ret
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "w4_r1c_gp_prepost", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q0,q1,[sp,#96]"));
+  }
+
+  // Pos 4 (R1c, 1268 shape): FP pre-index stp d9, d8, [sp, #-64]! + post-index ldp d9, d8, [sp], #64.
+  {
+    const uint32_t words[] = {
+        0x6dbc23e9u,  // 0  stp d9, d8, [sp, #-64]!
+        0xa90157f6u,  // 1  stp x22, x21, [sp, #16]
+        0xa9024ff4u,  // 2  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 3  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 4  add x29, sp, #48
+        0xaa0003f3u,  // 5  mov x19, x0
+        0x34000060u,  // 6  cbz w0, +12 (to 9)
+        0x94000080u,  // 7  bl +0x200
+        0x14000002u,  // 8  b +8 (to 10)
+        0x94000090u,  // 9  bl +0x240
+        0xa9437bfdu,  // 10 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 11 ldp x20, x19, [sp, #32]
+        0xa94157f6u,  // 12 ldp x22, x21, [sp, #16]
+        0x6cc423e9u,  // 13 ldp d9, d8, [sp], #64
+        enc_ret(),    // 14 ret
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "w4_r1c_fp_prepost", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q0,q1,[sp,#96]"));
+  }
+
+  // Neg 1: post-BL write to x0/x1/s0/sp on an opaque joined call path -> must reject.
+  const uint32_t bad_post_bl[] = {
+      0x52800021u,  // mov w1, #1 (clobbers X1)
+      0x91000500u,  // add x0, x8, #1 (clobbers X0)
+      0x1e2e1000u,  // fmov s0, #1.0 (clobbers S0)
+      0xf8008c08u,  // str x8, [x0, #8]! (pre-index writeback clobbers X0)
+      0x9100411fu,  // add sp, x8, #16 (DEC_ADD_IMM rd=31 without SETS_FLAGS -> writes SP)
+  };
+  for (uint32_t bi = 0u; bi < sizeof(bad_post_bl) / sizeof(bad_post_bl[0]); ++bi) {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x34000060u,  // 5  cbz w0, +12 (to 8)
+        0x94000080u,  // 6  bl +0x200
+        0x14000003u,  // 7  b +12 (to 10)
+        0x94000090u,  // 8  bl +0x240
+        bad_post_bl[bi],  // 9  clobbers return reg or sp on arm B
+        0xa9437bfdu,  // 10 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 11 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 12 add sp, sp, #64
+        enc_ret(),    // 13 ret
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "w4_neg_post_bl", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 2: ldp d0, d1, [sp, #16] after BL on one arm (clobbers FP return regs d0, d1) -> must reject.
+  {
+    const uint32_t words[] = {
+        0xd10143ffu,  // 0  sub sp, sp, #80
+        0x6d0107e0u,  // 1  stp d0, d1, [sp, #16]
+        0xa9034ff4u,  // 2  stp x20, x19, [sp, #48]
+        0xa9047bfdu,  // 3  stp x29, x30, [sp, #64]
+        0x910103fdu,  // 4  add x29, sp, #64
+        0xaa0003f3u,  // 5  mov x19, x0
+        0x34000060u,  // 6  cbz w0, +12 (to 9)
+        0x94000080u,  // 7  bl +0x200
+        0x14000003u,  // 8  b +12 (to 11)
+        0x94000090u,  // 9  bl +0x240
+        0x6d4107e0u,  // 10 ldp d0, d1, [sp, #16] (clobbers d0, d1!)
+        0xa9447bfdu,  // 11 ldp x29, x30, [sp, #64]
+        0xa9434ff4u,  // 12 ldp x20, x19, [sp, #48]
+        0x910143ffu,  // 13 add sp, sp, #80
+        enc_ret(),    // 14 ret
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "w4_neg_ldp_d0_d1", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 3: mismatched pre/post-index immediate (stp [sp, #-32]! vs ldp [sp], #16) -> must reject.
+  {
+    const uint32_t words[] = {
+        0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xaa0003f3u,
+        0x34000060u, 0x94000080u, 0x14000002u, 0x94000090u,
+        0xa9417bfdu, 0xa8c14ff4u, enc_ret(),
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "w4_neg_imm_mismatch", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 4: call-free skip path that modifies X1 -> must reject.
+  // (#10016 R16 Role A: pure passthrough 1044/1865 shape is now proven sound via
+  // entry bank restoration; clobbering X1 on the call-free path must still reject.)
+  {
+    const uint32_t words[] = {
+        0xa9be4ff4u,  // 0  stp x20, x19, [sp, #-32]!
+        0xa9017bfdu,  // 1  stp x29, x30, [sp, #16]
+        0x910043fdu,  // 2  add x29, sp, #16
+        0xaa0003f3u,  // 3  mov x19, x0
+        0x34000060u,  // 4  cbz w0, +12 (skip BL to mov x1, #1 at 7)
+        0x94000080u,  // 5  bl +0x200
+        0x14000002u,  // 6  b +8 (to epilogue at 8)
+        0xd2800021u,  // 7  mov x1, #1 (clobbers entry X1 on call-free path)
+        0xa9417bfdu,  // 8  ldp x29, x30, [sp, #16]
+        0xa8c24ff4u,  // 9  ldp x20, x19, [sp], #32
+        enc_ret(),    // 10 ret
+    };
+    IrV2Result res{};
+    CHECK(run(words, sizeof(words) / sizeof(words[0]), "w4_neg_call_free_skip", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+}
+
+// #10016 (R14 Wave 2A Agent H3): UB-free wide CFG (>64 blocks) & >32 calls
+// in joined_call_results (H3-A), plus SP-based 64-bit callee-saved DEC_MEM_LOAD
+// post-index and FP restore rules (H1-A), with positive + negative controls.
+namespace hex::decompiler::ir {
+bool joined_call_results_for_test(hex::Arena& scratch_arena, const SsaFunction& fn);
+}  // namespace hex::decompiler::ir
+
+static void test_joined_call_results_r14_h3_h1a() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  auto run_join_check = [](const uint32_t* words, uint32_t count) -> int {
+    hex::Arena scratch;
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    SsaBuildOptions opts{};
+    SsaFunction fn{};
+    const HexStatus st = build_and_optimize_arm64_ssa(scratch, words, count, kBase, &opts, &fn);
+    if (st != HEX_OK) return -1;
+    return hex::decompiler::ir::joined_call_results_for_test(scratch, fn) ? 1 : 0;
+  };
+
+  // Helper to build a >=70-block, >=35-call AAPCS64 function.
+  // Prologue: sub sp, sp, #64; stp x20, x19, [sp, #32]; stp x29, x30, [sp, #48];
+  //           add x29, sp, #48; mov x19, x0; mov x20, x1
+  // 34 sequential cbz w20 diamonds (each adds 2 blocks + 1 BL, first BL sets x8=sp+0x10
+  // so resumable_frame_general activates with has_unresolved_gap=true), followed by
+  // a final 2-arm BL join (2 more BLs, 3 blocks) and epilogue (1 block) => 72 blocks, 36 calls.
+  auto build_wide_cfg = [](uint32_t* w, uint32_t& n, bool early_call_free_skip,
+                           uint32_t post_bl_extra_insn) {
+    n = 0u;
+    w[n++] = 0xd10143ffu;  // 0  sub sp, sp, #80
+    w[n++] = 0xa90257f6u;  // 1  stp x22, x21, [sp, #32]
+    w[n++] = 0xa9034ff4u;  // 2  stp x20, x19, [sp, #48]
+    w[n++] = 0xa9047bfdu;  // 3  stp x29, x30, [sp, #64]
+    w[n++] = 0x910103fdu;  // 4  add x29, sp, #64
+    w[n++] = 0xaa0003f3u;  // 5  mov x19, x0
+    w[n++] = 0xaa0103f4u;  // 6  mov x20, x1
+    const uint32_t skip_patch_idx = n;
+    if (early_call_free_skip) {
+      w[n++] = 0x34000000u;  // placeholder: cbz w20, epilogue
+    }
+    // Unconditional first BL with X8 = SP+0 (and stack store [sp, #16]) so
+    // resumable_frame_general activates cleanly without any X8 PHI.
+    w[n++] = 0xf9000be0u;        // str x0, [sp, #16]
+    w[n++] = 0x910003e8u;        // add x8, sp, #0 (X8 = SP+0 -> has_unresolved_gap)
+    w[n++] = 0x940000f0u;        // bl (call #1)
+    // 33 diamonds -> 66 blocks, 33 BLs
+    for (uint32_t i = 0u; i < 33u; ++i) {
+      w[n++] = 0x34000060u | 20u;  // cbz w20, +12 (skip mov + bl)
+      w[n++] = 0xaa1303e0u;        // mov x0, x19
+      w[n++] = 0x94000100u + i;    // bl
+    }
+    // Final 2-arm BL join (guarantees every path passes through BL unless early_call_free_skip)
+    w[n++] = 0x34000080u | 20u;  // cbz w20, +16 (to arm B)
+    w[n++] = 0xaa1303e0u;        // arm A: mov x0, x19
+    w[n++] = 0x94000200u;        // arm A: bl
+    const uint32_t arm_a_b_idx = n;
+    w[n++] = 0x14000000u;        // placeholder: b epilogue
+    w[n++] = 0xaa1303e0u;        // arm B: mov x0, x19
+    w[n++] = 0x94000210u;        // arm B: bl
+    if (post_bl_extra_insn) {
+      w[n++] = post_bl_extra_insn;
+    }
+    if (early_call_free_skip) {
+      // (#10016 R16 Role A): clobber X0 on the call-free skip path so wide-CFG
+      // backward walk must still reject it.
+      w[n++] = 0x14000002u;      // b +8 (arm B skips clobber to epilogue)
+      const uint32_t clobber_idx = n;
+      w[n++] = 0xd2800020u;      // mov x0, #1 (clobbers entry X0 on call-free path)
+      const uint32_t diff = clobber_idx - skip_patch_idx;
+      w[skip_patch_idx] = 0x34000000u | ((diff & 0x7ffffu) << 5u) | 20u;
+    }
+    const uint32_t epi_idx = n;
+    w[arm_a_b_idx] = 0x14000000u | ((epi_idx - arm_a_b_idx) & 0x3ffffffu);
+    w[n++] = 0xa9447bfdu;  // ldp x29, x30, [sp, #64]
+    w[n++] = 0xa9434ff4u;  // ldp x20, x19, [sp, #48]
+    w[n++] = 0xa94257f6u;  // ldp x22, x21, [sp, #32]
+    w[n++] = 0x910143ffu;  // add sp, sp, #80
+    w[n++] = enc_ret();    // ret
+  };
+
+  // Pos 1 (H3-A): 72-block / 36-call joined-result CFG (block indices >= 64 under UBSan).
+  {
+    uint32_t words[256];
+    uint32_t n = 0u;
+    build_wide_cfg(words, n, /*early_call_free_skip=*/false, /*post_bl_extra_insn=*/0u);
+    CHECK(run_join_check(words, n) == 1);
+    IrV2Result res{};
+    CHECK(run_decompile(words, n, "r14_h3_wide_cfg_pos", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q0,q1,[sp,#176]"));
+
+    // Display mode must remain untouched (no hex_bank).
+    IrV2Result rd{};
+    CHECK(run_decompile(words, n, "r14_h3_wide_cfg_disp", &rd, IrV2OutputIntent::Display) == HEX_OK);
+    CHECK(rd.text && !str_contains(rd.text, rd.text_len, "hex_bank"));
+  }
+
+  // Neg 1 (H3-A): 70+-block call-free early-return path -> must reject.
+  {
+    uint32_t words[256];
+    uint32_t n = 0u;
+    build_wide_cfg(words, n, /*early_call_free_skip=*/true, /*post_bl_extra_insn=*/0u);
+    CHECK(run_join_check(words, n) == 0);
+    IrV2Result res{};
+    CHECK(run_decompile(words, n, "r14_h3_wide_cfg_neg_callfree", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 2 (H3-A): 70+-block / 36-call post-BL `ldr x0, [sp]` clobber -> must reject.
+  {
+    uint32_t words[256];
+    uint32_t n = 0u;
+    build_wide_cfg(words, n, /*early_call_free_skip=*/false, /*post_bl_extra_insn=*/0xf94003e0u);
+    CHECK(run_join_check(words, n) == 0);
+    IrV2Result res{};
+    CHECK(run_decompile(words, n, "r14_h3_wide_cfg_neg_ldrx0", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Pos 2 (H1-A): single-reg post-index `ldr d8, [sp], #0x20` epilogue restore.
+  {
+    const uint32_t words[] = {
+        0xfc1e0fe8u,  // 0  str d8, [sp, #-0x20]!
+        0xa9017bfdu,  // 1  stp x29, x30, [sp, #16]
+        0x910043fdu,  // 2  add x29, sp, #16
+        0x34000060u,  // 3  cbz w0, +12 (to 6)
+        0x94000080u,  // 4  bl +0x200
+        0x14000002u,  // 5  b +8 (to 7)
+        0x94000090u,  // 6  bl +0x240
+        0xa9417bfdu,  // 7  ldp x29, x30, [sp, #16]
+        0xfc4207e8u,  // 8  ldr d8, [sp], #0x20
+        enc_ret(),    // 9  ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+  }
+
+  // Pos 3 (H1-A): single-reg post-index `ldr x19, [sp], #0x20` epilogue restore.
+  {
+    const uint32_t words[] = {
+        0xf81e0ff3u,  // 0  str x19, [sp, #-0x20]!
+        0xa9017bfdu,  // 1  stp x29, x30, [sp, #16]
+        0x910043fdu,  // 2  add x29, sp, #16
+        0xaa0003f3u,  // 3  mov x19, x0
+        0x34000060u,  // 4  cbz w0, +12 (to 7)
+        0x94000080u,  // 5  bl +0x200
+        0x14000002u,  // 6  b +8 (to 8)
+        0x94000090u,  // 7  bl +0x240
+        0xa9417bfdu,  // 8  ldp x29, x30, [sp, #16]
+        0xf84207f3u,  // 9  ldr x19, [sp], #0x20
+        enc_ret(),    // 10 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+  }
+
+  // Pos 4 (H1-A): non-writeback FP callee-saved `ldr d8, [sp, #0x10]` epilogue restore.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xfd000be8u,  // 1  str d8, [sp, #16]
+        0xa9024ff4u,  // 2  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 3  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 4  add x29, sp, #48
+        0x34000060u,  // 5  cbz w0, +12 (to 8)
+        0x94000080u,  // 6  bl +0x200
+        0x14000002u,  // 7  b +8 (to 9)
+        0x94000090u,  // 8  bl +0x240
+        0xa9437bfdu,  // 9  ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 10 ldp x20, x19, [sp, #32]
+        0xfd400be8u,  // 11 ldr d8, [sp, #16]
+        0x910103ffu,  // 12 add sp, sp, #64
+        enc_ret(),    // 13 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+  }
+
+  // Neg 3..5 (H1-A): disallowed DEC_MEM_LOAD variants on post-BL path -> must reject.
+  //   - ldr x0, [sp], #0x20    (post-index into x0 -> clobbers return reg)
+  //   - ldr x9, [x0, #0x18]!   (ADDR_PRE_INDEX -> clobbers x0 base; protects 3646)
+  //   - ldr x19, [x1], #0x10   (post-index non-SP base x1 -> clobbers x1)
+  const uint32_t bad_loads[] = {
+      0xf84207e0u,  // ldr x0, [sp], #0x20
+      0xf8418c09u,  // ldr x9, [x0, #0x18]!
+      0xf8410433u,  // ldr x19, [x1], #0x10
+  };
+  for (uint32_t bi = 0u; bi < sizeof(bad_loads) / sizeof(bad_loads[0]); ++bi) {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0x34000060u,  // 4  cbz w0, +12 (to 7)
+        0x94000080u,  // 5  bl +0x200
+        0x14000003u,  // 6  b +12 (to 9)
+        0x94000090u,  // 7  bl +0x240
+        bad_loads[bi],  // 8  disallowed load on arm B
+        0xa9437bfdu,  // 9  ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 10 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 11 add sp, sp, #64
+        enc_ret(),    // 12 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 0);
+    if (bi == 2u) {
+      // Non-SP post-index leaves X0 as the opaque BL result (ret_abi_ambiguous=true),
+      // so full Recompile decompilation must also fail closed.
+      IrV2Result res{};
+      CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                          "r14_h1a_neg_load", &res) == HEX_ERR_UNSUPPORTED);
+      CHECK(!res.validate.ok);
+    }
+  }
+}
+
+// #10016 (R14 Wave 2B Agent H3): Fix H2-A — strictly non-result-clobbering
+// post-BL instructions in joined_call_results: DEC_FP_CMP (fcmp), DEC_ATOMIC_LDXR /
+// DEC_ATOMIC_STXR with scratch dest/status in x8..x28, and DEC_FP_MOV FP->GP
+// (FP_MOV_TO_GP) into x8..x28, with strict negative controls.
+static void test_joined_call_results_r14_h2a() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  auto run_join_check = [](const uint32_t* words, uint32_t count) -> int {
+    hex::Arena scratch;
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    SsaBuildOptions opts{};
+    SsaFunction fn{};
+    const HexStatus st = build_and_optimize_arm64_ssa(scratch, words, count, kBase, &opts, &fn);
+    if (st != HEX_OK) return -1;
+    return hex::decompiler::ir::joined_call_results_for_test(scratch, fn) ? 1 : 0;
+  };
+
+  // Pos 1 (H2-A, 1289 shape): post-BL `fcmp s8, #0.0` (NZCV only).
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x34000080u,  // 5  cbz w0, +16 (to 9)
+        0x94000080u,  // 6  bl +0x200
+        0x1e202108u,  // 7  fcmp s8, #0.0
+        0x14000002u,  // 8  b +8 (to 10)
+        0x94000090u,  // 9  bl +0x240
+        0xa9437bfdu,  // 10 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 11 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 12 add sp, sp, #64
+        enc_ret(),    // 13 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]), "r14_h2a_fcmp", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+
+    IrV2Result rd{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]), "r14_h2a_fcmp_disp", &rd,
+                        IrV2OutputIntent::Display) == HEX_OK);
+    CHECK(rd.text && !str_contains(rd.text, rd.text_len, "hex_bank"));
+  }
+
+  // Pos 2 (H2-A, 2758/2227/3990/4833 shape): post-BL LL/SC `ldaxr w9` + `sub w10` + `stlxr w11` + `cbnz w11`.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x3dc00020u,  // 5  ldr q0, [x1]
+        0x3d8003e0u,  // 6  str q0, [sp] (keeps ret_abi_ambiguous=true across LL/SC loop)
+        0x34000100u,  // 7  cbz w0, +32 (to 15)
+        0x94000080u,  // 8  bl +0x200
+        0xaa1303e8u,  // 9  mov x8, x19
+        0x885ffd09u,  // 10 ldaxr w9, [x8]
+        0x5100052au,  // 11 sub w10, w9, #1
+        0x880bfd0au,  // 12 stlxr w11, w10, [x8]
+        0x35ffffabu,  // 13 cbnz w11, -12 (to 10)
+        0x14000002u,  // 14 b +8 (to 16)
+        0x94000090u,  // 15 bl +0x240
+        0xa9437bfdu,  // 16 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 17 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 18 add sp, sp, #64
+        enc_ret(),    // 19 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]), "r14_h2a_atomic", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+  }
+
+  // Pos 3 (H2-A, 2313 shape): post-BL `fmov x8, d0` / `fmov x8, d8` (FP->GP into scratch x8).
+  {
+    const uint32_t words_d0[] = {
+        0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+        0xaa0003f3u, 0x34000080u, 0x94000080u, 0x9e660008u,  // fmov x8, d0
+        0x14000002u, 0x94000090u, 0xa9437bfdu, 0xa9424ff4u,
+        0x910103ffu, enc_ret(),
+    };
+    CHECK(run_join_check(words_d0, sizeof(words_d0) / sizeof(words_d0[0])) == 1);
+
+    const uint32_t words_d8[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x34000080u,  // 5  cbz w0, +16 (to 9)
+        0x94000080u,  // 6  bl +0x200
+        0x9e660108u,  // 7  fmov x8, d8
+        0x14000002u,  // 8  b +8 (to 10)
+        0x94000090u,  // 9  bl +0x240
+        0xa9437bfdu,  // 10 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 11 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 12 add sp, sp, #64
+        enc_ret(),    // 13 ret
+    };
+    CHECK(run_join_check(words_d8, sizeof(words_d8) / sizeof(words_d8[0])) == 1);
+    IrV2Result res{};
+    CHECK(run_decompile(words_d8, sizeof(words_d8) / sizeof(words_d8[0]), "r14_h2a_fmov_gp", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+  }
+
+  // Neg 1..5 (H2-A): clobbering post-BL instructions -> joined_call_results MUST reject.
+  //   - stlxr w0, w9, [x8]  (status reg w0 clobbers X0)
+  //   - ldaxr x0, [x8]      (dest reg x0 clobbers X0)
+  //   - fmov d1, d9         (FP dest d1 clobbers Q1)
+  //   - fmul s0, s8, s0     (FP binop clobbers Q0)
+  //   - fmov x0, d0         (FP->GP into x0 clobbers X0)
+  const uint32_t bad_insns[] = {
+      0x8800fd09u,  // stlxr w0, w9, [x8]
+      0xc85ffd00u,  // ldaxr x0, [x8]
+      0x1e604121u,  // fmov d1, d9
+      0x1e200900u,  // fmul s0, s8, s0
+      0x9e660000u,  // fmov x0, d0
+  };
+  for (uint32_t bi = 0u; bi < sizeof(bad_insns) / sizeof(bad_insns[0]); ++bi) {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x340000a0u,  // 5  cbz w0, +20 (to 10)
+        0x94000080u,  // 6  bl +0x200
+        0xaa1303e8u,  // 7  mov x8, x19
+        bad_insns[bi],  // 8  clobbers return reg
+        0x14000002u,  // 9  b +8 (to 11)
+        0x94000090u,  // 10 bl +0x240
+        0xa9437bfdu,  // 11 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 12 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 13 add sp, sp, #64
+        enc_ret(),    // 14 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 0);
+    if (bi == 2u) {
+      // fmov d1, d9 leaves x0 as opaque BL result (ret_abi_ambiguous=true),
+      // so full Recompile decompilation must also fail closed.
+      IrV2Result res{};
+      CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                          "r14_h2a_neg_fmov_d1", &res) == HEX_ERR_UNSUPPORTED);
+      CHECK(!res.validate.ok);
+    }
+  }
+}
+
+
+// #10016 (R15 Wave 2A Role B + Cluster M-1):
+// Strictly admit scratch-register DEC_BLR (x8..x15, plain 64-bit, flags==0)
+// and non-writeback 64-bit GP DEC_LDP into x8..x28 in joined_call_results,
+// requiring resume_x8_general when any BLR join source is present.
+static void test_joined_call_results_r15_b_m1() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  auto run_join_check = [](const uint32_t* words, uint32_t count) -> int {
+    hex::Arena scratch;
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    SsaBuildOptions opts{};
+    SsaFunction fn{};
+    const HexStatus st = build_and_optimize_arm64_ssa(scratch, words, count, kBase, &opts, &fn);
+    if (st != HEX_OK) return -1;
+    return hex::decompiler::ir::joined_call_results_for_test(scratch, fn) ? 1 : 0;
+  };
+
+  // Pos 1 (Role B — BLR X8, 3008/3185/4406 shape): 3-call fixed frame with
+  // vtable `blr x8` joining with `bl` into RET.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x94000070u,  // 5  bl +0x1c0 (call 1)
+        0x340000e0u,  // 6  cbz w0, +28 (to 13)
+        0xf9400268u,  // 7  ldr x8, [x19]
+        0xf9400908u,  // 8  ldr x8, [x8, #16]
+        0xaa1303e0u,  // 9  mov x0, x19
+        0xd63f0100u,  // 10 blr x8 (call 2 — join source)
+        0x14000003u,  // 11 b +12 (to 14)
+        0xd503201fu,  // 12 nop
+        0x94000090u,  // 13 bl +0x240 (call 3 — join source)
+        0xa9437bfdu,  // 14 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 15 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 16 add sp, sp, #64
+        enc_ret(),    // 17 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]), "r15_b_blr_x8", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+
+    IrV2Result rd{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]), "r15_b_blr_x8_disp", &rd,
+                        IrV2OutputIntent::Display) == HEX_OK);
+    CHECK(rd.text && !str_contains(rd.text, rd.text_len, "hex_bank"));
+  }
+
+  // Pos 2 (Role B — BLR X9 with distinct non-SP X8, 1289 shape):
+  // `ldr x8, [x19, #224]; ldr x9, [x8, #16]; mov x0, x8; blr x9` joins with `bl`.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x94000070u,  // 5  bl +0x1c0 (call 1)
+        0x340000e0u,  // 6  cbz w0, +28 (to 13)
+        0xf9407268u,  // 7  ldr x8, [x19, #224]
+        0xf9400909u,  // 8  ldr x9, [x8, #16]
+        0xaa0803e0u,  // 9  mov x0, x8
+        0xd63f0120u,  // 10 blr x9 (call 2 — join source)
+        0x14000003u,  // 11 b +12 (to 14)
+        0xd503201fu,  // 12 nop
+        0x94000090u,  // 13 bl +0x240 (call 3 — join source)
+        0xa9437bfdu,  // 14 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 15 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 16 add sp, sp, #64
+        enc_ret(),    // 17 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]), "r15_b_blr_x9", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+  }
+
+  // Pos 3 (Cluster M-1 — 2574 shape): non-writeback 64-bit GP `ldp x22, x23, [x0]`
+  // after BL, branching to epilogue on `b.eq`, joining with BLR X8 path.
+  {
+    const uint32_t words[] = {
+        0xd10183ffu,  // 0  sub sp, sp, #96
+        0xa9025ff8u,  // 1  stp x24, x23, [sp, #32]
+        0xa90357f6u,  // 2  stp x22, x21, [sp, #48]
+        0xa9044ff4u,  // 3  stp x20, x19, [sp, #64]
+        0xa9057bfdu,  // 4  stp x29, x30, [sp, #80]
+        0x910143fdu,  // 5  add x29, sp, #80
+        0xaa0003f3u,  // 6  mov x19, x0
+        0x3dc00020u,  // 7  ldr q0, [x1]
+        0x3d8003e0u,  // 8  str q0, [sp] (keeps ret_abi_ambiguous=true across ldp)
+        0x94000070u,  // 9  bl +0x1c0 (call 1 — join source)
+        0xa9405e76u,  // 10 ldp x22, x23, [x19]
+        0xeb1702dfu,  // 11 cmp x22, x23
+        0x54000100u,  // 12 b.eq +32 (to 20)
+        0x94000080u,  // 11 bl +0x200 (call 2)
+        0xf9400268u,  // 12 ldr x8, [x19]
+        0xf9400908u,  // 13 ldr x8, [x8, #16]
+        0xaa1303e0u,  // 14 mov x0, x19
+        0xd63f0100u,  // 15 blr x8 (call 3 — join source)
+        0x14000002u,  // 16 b +8 (to 18)
+        0xd503201fu,  // 17 nop
+        0xa9457bfdu,  // 18 ldp x29, x30, [sp, #80]
+        0xa9444ff4u,  // 19 ldp x20, x19, [sp, #64]
+        0xa94357f6u,  // 20 ldp x22, x21, [sp, #48]
+        0xa9425ff8u,  // 21 ldp x24, x23, [sp, #32]
+        0x910183ffu,  // 22 add sp, sp, #96
+        enc_ret(),    // 23 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]), "r15_m1_ldp_gp", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]"));
+  }
+
+  // Pos 4 (Cluster M-1): non-writeback 64-bit GP `ldp x8, x9, [x19, #16]` post-BL.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+        0xaa0003f3u, 0x34000080u, 0x94000080u, 0xa9405c16u,  // ldp x22, x23, [x0] (2574)
+        0x14000002u, 0x94000090u, 0xa9437bfdu, 0xa9424ff4u,
+        0x910103ffu, enc_ret(),
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+  }
+
+  // Neg 1..4 (Role B): unsafe BLR registers / PAC must be rejected by joined_call_results.
+  //   - blr x0   (arg/return register < 8)
+  //   - blr x19  (callee-saved register > 15)
+  //   - blr x16  (IP0 / shim scratch register > 15)
+  //   - blraa x8, x9 (PAC authenticated indirect call)
+  const uint32_t bad_blrs[] = {
+      0xd63f0000u,  // blr x0
+      0xd63f0260u,  // blr x19
+      0xd63f0200u,  // blr x16
+      0xd73f0909u,  // blraa x8, x9
+  };
+  for (uint32_t bi = 0u; bi < sizeof(bad_blrs) / sizeof(bad_blrs[0]); ++bi) {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x94000070u,  // 5  bl +0x1c0
+        0x34000080u,  // 6  cbz w0, +16 (to 10)
+        bad_blrs[bi], // 7  disallowed BLR / PAC
+        0x14000003u,  // 8  b +12 (to 11)
+        0xd503201fu,  // 9  nop
+        0x94000090u,  // 10 bl +0x240
+        0xa9437bfdu,  // 11 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 12 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 13 add sp, sp, #64
+        enc_ret(),    // 14 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 0);
+    if (bi < 2u) {
+      IrV2Result res{};
+      CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                          bi == 0u ? "r15_b_neg_blr_x0" : "r15_b_neg_blr_x19",
+                          &res) == HEX_ERR_UNSUPPORTED);
+      CHECK(!res.validate.ok);
+    }
+  }
+
+  // Neg 5..9 (Cluster M-1): unsafe DEC_LDP variants must be rejected by joined_call_results.
+  //   - ldp x0, x8, [x19]      (clobbers x0)
+  //   - ldp x8, x29, [x19]     (clobbers x29 on non-SP)
+  //   - ldp x8, x9, [x19], #16 (post-index writeback on non-SP)
+  //   - ldp x8, x9, [x19, #16]! (pre-index writeback on non-SP)
+  //   - ldp d8, d9, [x19]      (SIMD on non-SP)
+  const uint32_t bad_ldps[] = {
+      0xa9402260u,  // ldp x0, x8, [x19]
+      0xa9407668u,  // ldp x8, x29, [x19]
+      0xa8c12668u,  // ldp x8, x9, [x19], #16
+      0xa9c12668u,  // ldp x8, x9, [x19, #16]!
+      0x6d402668u,  // ldp d8, d9, [x19]
+  };
+  for (uint32_t bi = 0u; bi < sizeof(bad_ldps) / sizeof(bad_ldps[0]); ++bi) {
+    const uint32_t words[] = {
+        0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+        0xaa0003f3u, 0x34000080u, 0x94000080u, bad_ldps[bi],
+        0x14000002u, 0x94000090u, 0xa9437bfdu, 0xa9424ff4u,
+        0x910103ffu, enc_ret(),
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 0);
+    if (bi == 0u) {
+      IrV2Result res{};
+      CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                          "r15_m1_neg_ldp_x0", &res) == HEX_ERR_UNSUPPORTED);
+      CHECK(!res.validate.ok);
+    }
+  }
+
+  // Neg 10 (Role B — non-resume_x8_general gate, 1520 shape): single-call BLR X8
+  // with Swift X20 context overwrite and ret_abi_ambiguous=true must fail closed
+  // in Recompile even when joined_call_results recognizes the scratch BLR.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0xa9415288u,  // 4  ldp x8, x20, [x20, #16]
+        0xad400400u,  // 5  ldp q0, q1, [x0]
+        0xad0007e0u,  // 6  stp q0, q1, [sp]
+        0x910003e0u,  // 7  mov x0, sp
+        0xd63f0100u,  // 8  blr x8
+        0xa9437bfdu,  // 9  ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 10 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 11 add sp, sp, #64
+        enc_ret(),    // 12 ret
+    };
+    CHECK(run_join_check(words, sizeof(words) / sizeof(words[0])) == 1);
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r15_b_neg_non_resume_x8", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+}
+
+
+// #10016 (R15 Wave 2B Role L — forward_joined_result_keep_x0):
+// Admit strictly non-writeback 64-bit GP loads into X0 from SP/FP
+// (`ldr x0, [sp, #off]` / `ldur x0, [x29, #off]`) in joined_call_results when
+// the C helper preserves SSA X0 as its return value and the resume_x8_general
+// epilogue restores ONLY x1 + q0..q3 (never clobbering X0 with `ldp x0,x1,[sp]`).
+static void test_joined_call_results_r15_l_keep_x0() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // Pos 1 (Cluster L-A — RefPtr dtor shape: 3083/3084/3186/3023/2989):
+  // `bl` followed by `ldr x0, [sp, #8]`, `cbz x0, epilogue`, refcount dec,
+  // `b.ne epilogue`, vtable `blr x8`.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xf90007e0u,  // 4  str x0, [sp, #8]
+        0x94000070u,  // 5  bl +0x1c0
+        0x910023e0u,  // 6  add x0, sp, #8
+        0x52800028u,  // 7  mov w8, #1 (clobbers entry x8 so bl is not sret)
+        0x1e2703e0u,  // 8  fmov s0, wzr (triggers ret_abi_ambiguous=true)
+        0x94000080u,  // 9  bl +0x200
+        0xf94007e0u,  // 10 ldr x0, [sp, #8]
+        0xb4000100u,  // 11 cbz x0, +0x20 (to 19)
+        0xb9400808u,  // 12 ldr w8, [x0, #8]
+        0x71000508u,  // 13 subs w8, w8, #1
+        0xb9000808u,  // 14 str w8, [x0, #8]
+        0x54000081u,  // 15 b.ne +0x10 (to 19)
+        0xf9400008u,  // 16 ldr x8, [x0]
+        0xf9400508u,  // 17 ldr x8, [x8, #8]
+        0xd63f0100u,  // 18 blr x8
+        0xa9437bfdu,  // 19 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 20 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 21 add sp, sp, #0x40
+        enc_ret(),    // 22 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r15_l_pos_refptr_sp", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+    CHECK(c.find("2: ldp x0,x1,[sp]") == std::string::npos);
+    CHECK(c.find("static void hex_body_") == std::string::npos);
+  }
+
+  // Pos 2 (Cluster L-B — std::function dtor shape with FP-relative `ldur x0, [x29, #-0x18]`):
+  // `bl` followed by `ldur x0, [x29, #-0x18]`, SBO check, `cbz x0`, `blr x8`.
+  {
+    const uint32_t words[] = {
+        0xd10143ffu,  // 0  sub sp, sp, #0x50
+        0xa9034ff4u,  // 1  stp x20, x19, [sp, #0x30]
+        0xa9047bfdu,  // 2  stp x29, x30, [sp, #0x40]
+        0x910103fdu,  // 3  add x29, sp, #0x40
+        0x910023f3u,  // 4  add x19, sp, #8
+        0xf81e83a0u,  // 5  stur x0, [x29, #-0x18]
+        0x94000070u,  // 6  bl +0x1c0
+        0x910023e1u,  // 7  add x1, sp, #8
+        0x52800028u,  // 8  mov w8, #1 (clobbers entry x8 so bl is not sret)
+        0x1e2703e0u,  // 9  fmov s0, wzr (triggers ret_abi_ambiguous=true)
+        0x94000080u,  // 10 bl +0x200
+        0xf85e83a0u,  // 11 ldur x0, [x29, #-0x18]
+        0xeb13001fu,  // 12 cmp x0, x19
+        0x54000080u,  // 13 b.eq +0x10 (to 17)
+        0xb40000e0u,  // 14 cbz x0, +0x1c (to 21)
+        0x52800508u,  // 15 mov w8, #0x28
+        0x14000002u,  // 16 b +8 (to 18)
+        0x52800408u,  // 17 mov w8, #0x20
+        0xf9400009u,  // 18 ldr x9, [x0]
+        0xf8686928u,  // 19 ldr x8, [x9, x8]
+        0xd63f0100u,  // 20 blr x8
+        0xa9447bfdu,  // 21 ldp x29, x30, [sp, #0x40]
+        0xa9434ff4u,  // 22 ldp x20, x19, [sp, #0x30]
+        0x910143ffu,  // 23 add sp, sp, #0x50
+        enc_ret(),    // 24 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r15_l_pos_stdfunc_fp", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+    CHECK(c.find("2: ldp x0,x1,[sp]") == std::string::npos);
+    CHECK(c.find("static void hex_body_") == std::string::npos);
+  }
+
+  // Neg 1: post-call `ldr x1, [sp, #8]` clobbering X1 alongside `ldr x0, [sp, #8]`
+  // must STILL fail closed in Recompile.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xf90007e0u,  // 4  str x0, [sp, #8]
+        0x94000070u,  // 5  bl +0x1c0
+        0x910023e0u,  // 6  add x0, sp, #8
+        0x52800028u,  // 7  mov w8, #1
+        0x1e2703e0u,  // 8  fmov s0, wzr
+        0x94000080u,  // 9  bl +0x200
+        0xf94007e0u,  // 10 ldr x0, [sp, #8]
+        0xf94007e1u,  // 11 ldr x1, [sp, #8] (FORBIDDEN X1 clobber)
+        0xb4000100u,  // 12 cbz x0, +0x20 (to 20)
+        0xb9400808u,  // 13 ldr w8, [x0, #8]
+        0x71000508u,  // 14 subs w8, w8, #1
+        0xb9000808u,  // 15 str w8, [x0, #8]
+        0x54000081u,  // 16 b.ne +0x10 (to 20)
+        0xf9400008u,  // 17 ldr x8, [x0]
+        0xf9400508u,  // 18 ldr x8, [x8, #8]
+        0xd63f0100u,  // 19 blr x8
+        0xa9437bfdu,  // 20 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 21 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 22 add sp, sp, #0x40
+        enc_ret(),    // 23 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r15_l_neg_ldr_x1", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 2..6: other forbidden post-call loads on the same 3-call resumable shape
+  // must STILL fail closed in Recompile:
+  //   0: ldr x0, [sp], #8      (post-index writeback)
+  //   1: ldr x0, [sp, #8]!     (pre-index writeback)
+  //   2: ldr q0, [sp, #16]     (SIMD Q0 clobber)
+  //   3: ldr w0, [sp, #8]      (narrow 32-bit W0 load)
+  //   4: ldr x0, [x19, #8]     (non-SP/FP base)
+  const uint32_t bad_loads[] = {
+      0xf84087e0u,  // ldr x0, [sp], #8
+      0xf8408fe0u,  // ldr x0, [sp, #8]!
+      0x3dc007e0u,  // ldr q0, [sp, #16]
+      0xb9400be0u,  // ldr w0, [sp, #8]
+      0xf9400660u,  // ldr x0, [x19, #8]
+  };
+  for (uint32_t bi = 0u; bi < sizeof(bad_loads) / sizeof(bad_loads[0]); ++bi) {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xf90007e0u,  // 4  str x0, [sp, #8]
+        0x94000070u,  // 5  bl +0x1c0
+        0x910023e0u,  // 6  add x0, sp, #8
+        0x52800028u,  // 7  mov w8, #1
+        0x1e2703e0u,  // 8  fmov s0, wzr
+        0x94000080u,  // 9  bl +0x200
+        bad_loads[bi],  // 10 forbidden load
+        0xb4000100u,  // 11 cbz x0, +0x20 (to 19)
+        0xb9400808u,  // 12 ldr w8, [x0, #8]
+        0x71000508u,  // 13 subs w8, w8, #1
+        0xb9000808u,  // 14 str w8, [x0, #8]
+        0x54000081u,  // 15 b.ne +0x10 (to 19)
+        0xf9400008u,  // 16 ldr x8, [x0]
+        0xf9400508u,  // 17 ldr x8, [x8, #8]
+        0xd63f0100u,  // 18 blr x8
+        0xa9437bfdu,  // 19 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 20 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 21 add sp, sp, #0x40
+        enc_ret(),    // 22 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r15_l_neg_bad_load", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 7: no-call path from entry to RET with `ldr x0, [sp, #8]` must STILL reject.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xf90007e0u,  // 4  str x0, [sp, #8]
+        0xb4000080u,  // 5  cbz x0, +0x10 (to 9 — skips BL!)
+        0x1e2703e0u,  // 6  fmov s0, wzr
+        0x94000080u,  // 7  bl +0x200
+        0x14000002u,  // 8  b +8 (to 10)
+        0xf94007e0u,  // 9  ldr x0, [sp, #8] (no-call path!)
+        0xa9437bfdu,  // 10 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 11 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 12 add sp, sp, #0x40
+        enc_ret(),    // 13 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r15_l_neg_nocall_entry", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+}
+
+
+// #10016 (R16 Role A, 1044/1191/1865/3952/4638/3921):
+// Admit call-free early-return paths from entry (b == 0) in joined_call_results
+// along with DEC_FP_FROM_SP (`add x29, sp, #imm`) and entry-block callee-saved
+// pre-index DEC_STP (`stp xA, xB, [sp, #-imm]!`), ONLY when every instruction on
+// every path from entry (or last BL/BLR) to RET leaves X0:X1 and Q0..Q3 untouched
+// (so the resume wrapper's entry bank restores the exact incoming registers on
+// early return when x12 == 0). Reject any call-free path that writes X0, X1, or
+// Q0..Q3, zero-BL functions, non-entry pre-index STP, or entry-reach + keep_x0.
+static void test_joined_call_results_r16_a_entry_passthrough() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+  auto check_joined = [](const uint32_t* words, uint32_t count) -> bool {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    SsaBuildOptions opts{};
+    opts.is_swift_abi = false;
+    SsaFunction fn{};
+    if (build_arm64_ssa(out, words, count, kBase, &opts, &fn) != HEX_OK) return false;
+    return hex::decompiler::ir::joined_call_results_for_test(scratch, fn);
+  };
+
+  // Pos 1 (1044 shape): pre-index prologue STP + DEC_FP_FROM_SP + early-return
+  // without BL + optional BL + tail-call B.
+  {
+    const uint32_t words[] = {
+        0xa9be4ff4u,  // 0  stp x20, x19, [sp, #-32]!
+        0xa9017bfdu,  // 1  stp x29, x30, [sp, #16]
+        0x910043fdu,  // 2  add x29, sp, #0x10
+        0xaa0003f3u,  // 3  mov x19, x0
+        0x39c0dc08u,  // 4  ldrsb w8, [x0, #55]
+        0x36f80068u,  // 5  tbz w8, #31, +12 (to 8)
+        0xf9401260u,  // 6  ldr x0, [x19, #32]
+        0x94000080u,  // 7  bl +0x200
+        0x39c07e68u,  // 8  ldrsb w8, [x19, #31]
+        0x37f80088u,  // 9  tbnz w8, #31, +16 (to 13)
+        0xa9417bfdu,  // 10 ldp x29, x30, [sp, #16]
+        0xa8c24ff4u,  // 11 ldp x20, x19, [sp], #32
+        enc_ret(),    // 12 ret
+        0xf9400660u,  // 13 ldr x0, [x19, #8]
+        0xa9417bfdu,  // 14 ldp x29, x30, [sp, #16]
+        0xa8c24ff4u,  // 15 ldp x20, x19, [sp], #32
+        0x14000077u,  // 16 b +0x1dc
+    };
+    CHECK(check_joined(words, sizeof(words) / sizeof(words[0])));
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_a_pos_1044_shape", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "2: ldp x0,x1,[sp]"));
+  }
+
+  // Pos 2 (3952 shape): sub sp + non-writeback STP + DEC_FP_FROM_SP + cbz x1 early return.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0 sub sp, sp, #48
+        0xa9014ff4u,  // 1 stp x20, x19, [sp, #16]
+        0xa9027bfdu,  // 2 stp x29, x30, [sp, #32]
+        0x910083fdu,  // 3 add x29, sp, #32
+        0xb4000041u,  // 4 cbz x1, +8 (to 6)
+        0x94000080u,  // 5 bl +0x200
+        0xa9427bfdu,  // 6 ldp x29, x30, [sp, #32]
+        0xa9414ff4u,  // 7 ldp x20, x19, [sp, #16]
+        0x9100c3ffu,  // 8 add sp, sp, #48
+        enc_ret(),    // 9 ret
+    };
+    CHECK(check_joined(words, sizeof(words) / sizeof(words[0])));
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_a_pos_3952_shape", &res) == HEX_OK);
+    CHECK(res.validate.ok && res.text && res.text_len > 0u);
+    CHECK(str_contains(res.text, res.text_len, "2: ldp x0,x1,[sp]"));
+  }
+
+  // Neg 1: early-return path without BL overwrites X0 -> MUST reject.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0 sub sp, sp, #48
+        0xa9027bfdu,  // 1 stp x29, x30, [sp, #32]
+        0x910083fdu,  // 2 add x29, sp, #32
+        0xb4000061u,  // 3 cbz x1, +12 (to 6)
+        0x94000080u,  // 4 bl +0x200
+        0x14000002u,  // 5 b +8 (to 7)
+        0xd2800020u,  // 6 mov x0, #1
+        0xa9427bfdu,  // 7 ldp x29, x30, [sp, #32]
+        0x9100c3ffu,  // 8 add sp, sp, #48
+        enc_ret(),    // 9 ret
+    };
+    CHECK(!check_joined(words, sizeof(words) / sizeof(words[0])));
+  }
+
+  // Neg 2 (2635 shape): early-return path without BL overwrites X1 -> MUST reject.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0 sub sp, sp, #48
+        0xa9027bfdu,  // 1 stp x29, x30, [sp, #32]
+        0x910083fdu,  // 2 add x29, sp, #32
+        0xa9400409u,  // 3 ldp x9, x1, [x0] (clobbers X1!)
+        0xb4000049u,  // 4 cbz x9, +8 (to 6)
+        0x94000080u,  // 5 bl +0x200
+        0xa9427bfdu,  // 6 ldp x29, x30, [sp, #32]
+        0x9100c3ffu,  // 7 add sp, sp, #48
+        enc_ret(),    // 8 ret
+    };
+    CHECK(!check_joined(words, sizeof(words) / sizeof(words[0])));
+  }
+
+  // Neg 3 (4415 shape): early-return path without BL overwrites Q0/S0 -> MUST reject.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0 sub sp, sp, #48
+        0xa9027bfdu,  // 1 stp x29, x30, [sp, #32]
+        0x910083fdu,  // 2 add x29, sp, #32
+        0xbd400000u,  // 3 ldr s0, [x0] (clobbers V0/S0!)
+        0xb4000041u,  // 4 cbz x1, +8 (to 6)
+        0x94000080u,  // 5 bl +0x200
+        0xa9427bfdu,  // 6 ldp x29, x30, [sp, #32]
+        0x9100c3ffu,  // 7 add sp, sp, #48
+        enc_ret(),    // 8 ret
+    };
+    CHECK(!check_joined(words, sizeof(words) / sizeof(words[0])));
+  }
+
+  // Neg 4: zero BL sources across all paths -> MUST reject (sources == 0).
+  {
+    const uint32_t words[] = {
+        0xa9be4ff4u,  // 0 stp x20, x19, [sp, #-32]!
+        0xa9017bfdu,  // 1 stp x29, x30, [sp, #16]
+        0x910043fdu,  // 2 add x29, sp, #16
+        0xa9417bfdu,  // 3 ldp x29, x30, [sp, #16]
+        0xa8c24ff4u,  // 4 ldp x20, x19, [sp], #32
+        enc_ret(),    // 5 ret
+    };
+    CHECK(!check_joined(words, sizeof(words) / sizeof(words[0])));
+  }
+
+  // Neg 5: pre-index STP with non-SP base or non-callee-saved regs -> MUST reject.
+  {
+    const uint32_t words[] = {
+        0xa9be07e0u,  // 0 stp x0, x1, [sp, #-32]! (x0/x1 not callee-saved)
+        0xa9017bfdu,  // 1 stp x29, x30, [sp, #16]
+        0x910043fdu,  // 2 add x29, sp, #16
+        0xb4000041u,  // 3 cbz x1, +8 (to 5)
+        0x94000080u,  // 4 bl +0x200
+        0xa9417bfdu,  // 5 ldp x29, x30, [sp, #16]
+        0x910083ffu,  // 6 add sp, sp, #32
+        enc_ret(),    // 7 ret
+    };
+    CHECK(!check_joined(words, sizeof(words) / sizeof(words[0])));
+  }
+
+  // Neg 6: entry-reach combined with keep_x0 (`ldr x0, [sp, #8]`) -> MUST reject.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0 sub sp, sp, #48
+        0xa9027bfdu,  // 1 stp x29, x30, [sp, #32]
+        0x910083fdu,  // 2 add x29, sp, #32
+        0xb4000041u,  // 3 cbz x1, +8 (to 5)
+        0x94000080u,  // 4 bl +0x200
+        0xf94007e0u,  // 5 ldr x0, [sp, #8] (triggers out_replaces_x0)
+        0xa9427bfdu,  // 6 ldp x29, x30, [sp, #32]
+        0x9100c3ffu,  // 7 add sp, sp, #48
+        enc_ret(),    // 8 ret
+    };
+    CHECK(!check_joined(words, sizeof(words) / sizeof(words[0])));
+  }
+}
+
+
+// #10016 (R16 Role L — proven callee-saved base register for keep_x0 + BL-only tail):
+// Admit non-writeback 64-bit GP loads into X0 from callee-saved x19..x28
+// when SSA provenance proves the base address has no OP_CALLEE_SAVED or
+// OP_CALL_CLOBBER root, and allow forward_joined_result_keep_x0 on
+// resume_x8_general frames with any resumable OP_ICALL site even when the
+// terminal call is BL (not BLR).
+static void test_joined_call_results_r16_l_proven_base() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // Pos 1 (2399 shape): x19 initialized from entry param x1 (`mov x19, x1`),
+  // escaped stack slot + prior BLs, then `ldr x0, [x19, #24]; cbz x0, epilogue; blr x8`.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xaa0103f3u,  // 4  mov x19, x1
+        0xf90007e0u,  // 5  str x0, [sp, #8]
+        0x94000070u,  // 6  bl +0x1c0
+        0x910023e0u,  // 7  add x0, sp, #8
+        0x52800028u,  // 8  mov w8, #1 (clobbers entry x8 so bl is not sret)
+        0x1e2703e0u,  // 9  fmov s0, wzr (triggers ret_abi_ambiguous=true)
+        0x94000080u,  // 10 bl +0x200
+        0xf94007e8u,  // 11 ldr x8, [sp, #8] (reads escaped stack slot -> resume_x8_general)
+        0xf9000668u,  // 12 str x8, [x19, #8]
+        0xf9400e60u,  // 13 ldr x0, [x19, #24]
+        0xb4000080u,  // 14 cbz x0, +0x10 (to 18)
+        0xf9400008u,  // 15 ldr x8, [x0]
+        0xf9401908u,  // 16 ldr x8, [x8, #48]
+        0xd63f0100u,  // 17 blr x8
+        0xa9437bfdu,  // 18 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 19 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 20 add sp, sp, #0x40
+        enc_ret(),    // 21 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_l_pos_cs_param_base", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+    CHECK(c.find("2: ldp x0,x1,[sp]") == std::string::npos);
+  }
+
+  // Pos 2 (4354 shape): BL-only tail (no BLR on any path to RET) on a
+  // resume_x8_general frame with an earlier BLR and proven `x19` (`mov x19, x0`).
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xaa0003f3u,  // 4  mov x19, x0
+        0xf90007e0u,  // 5  str x0, [sp, #8]
+        0xf9400008u,  // 6  ldr x8, [x0]
+        0xf9400508u,  // 7  ldr x8, [x8, #8]
+        0xd63f0100u,  // 8  blr x8 (earlier indirect call -> has_icall_site)
+        0x910023e0u,  // 9  add x0, sp, #8
+        0x52800028u,  // 10 mov w8, #1
+        0x1e2703e0u,  // 11 fmov s0, wzr
+        0x94000080u,  // 12 bl +0x200
+        0xf94007e8u,  // 13 ldr x8, [sp, #8] (reads escaped stack slot -> resume_x8_general)
+        0xf9000668u,  // 14 str x8, [x19, #8]
+        0xf9400e60u,  // 15 ldr x0, [x19, #24]
+        0xb4000080u,  // 16 cbz x0, +0x10 (to 20)
+        0x52800001u,  // 17 mov w1, #0
+        0x94000090u,  // 18 bl +0x240 (BL-only tail!)
+        0xf9000e7fu,  // 19 str xzr, [x19, #24]
+        0xa9437bfdu,  // 20 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 21 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 22 add sp, sp, #0x40
+        enc_ret(),    // 23 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_l_pos_bl_tail_cs_base", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+    CHECK(c.find("2: ldp x0,x1,[sp]") == std::string::npos);
+  }
+
+  // Neg 1: unwritten callee-saved x19 (`OP_CALLEE_SAVED`) on BL-only tail
+  // must STILL fail closed in Recompile.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xf90007e0u,  // 4  str x0, [sp, #8]
+        0xf9400008u,  // 5  ldr x8, [x0]
+        0xf9400508u,  // 6  ldr x8, [x8, #8]
+        0xd63f0100u,  // 7  blr x8
+        0x910023e0u,  // 8  add x0, sp, #8
+        0x52800028u,  // 9  mov w8, #1
+        0x1e2703e0u,  // 10 fmov s0, wzr
+        0x94000080u,  // 11 bl +0x200
+        0xf94007e8u,  // 12 ldr x8, [sp, #8]
+        0xf9000668u,  // 13 str x8, [x19, #8]
+        0xf9400e60u,  // 14 ldr x0, [x19, #24] (unwritten x19 = OP_CALLEE_SAVED)
+        0xb4000060u,  // 15 cbz x0, +0xc (to 18)
+        0x52800001u,  // 16 mov w1, #0
+        0x94000090u,  // 17 bl +0x240
+        0xa9437bfdu,  // 18 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 19 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 20 add sp, sp, #0x40
+        enc_ret(),    // 21 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_l_neg_unwritten_cs", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 2: x19 copied from post-call clobbered x1 (`OP_CALL_CLOBBER`)
+  // must STILL fail closed in Recompile.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xf90007e0u,  // 4  str x0, [sp, #8]
+        0x94000070u,  // 5  bl +0x1c0
+        0x910023e0u,  // 6  add x0, sp, #8
+        0x52800028u,  // 7  mov w8, #1
+        0x1e2703e0u,  // 8  fmov s0, wzr
+        0x94000080u,  // 9  bl +0x200
+        0xaa0103f3u,  // 10 mov x19, x1 (clobbered by bl -> OP_CALL_CLOBBER)
+        0xf94007e8u,  // 11 ldr x8, [sp, #8]
+        0xf9000668u,  // 12 str x8, [x19, #8]
+        0xf9400e60u,  // 13 ldr x0, [x19, #24]
+        0xb4000080u,  // 14 cbz x0, +0x10 (to 18)
+        0xf9400008u,  // 15 ldr x8, [x0]
+        0xf9401908u,  // 16 ldr x8, [x8, #48]
+        0xd63f0100u,  // 17 blr x8
+        0xa9437bfdu,  // 18 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 19 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 20 add sp, sp, #0x40
+        enc_ret(),    // 21 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_l_neg_call_clobber_cs", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 3: no-call path from entry to RET with proven x19 (`ldr x0, [x19, #24]`)
+  // must STILL fail closed in Recompile.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xaa0103f3u,  // 4  mov x19, x1
+        0xf90007e0u,  // 5  str x0, [sp, #8]
+        0xb40000c0u,  // 6  cbz x0, +0x18 (to 12 — skips BL!)
+        0x910023e0u,  // 7  add x0, sp, #8
+        0x52800028u,  // 8  mov w8, #1
+        0x1e2703e0u,  // 9  fmov s0, wzr
+        0x94000080u,  // 10 bl +0x200
+        0x14000002u,  // 11 b +8 (to 13)
+        0xf9400e60u,  // 12 ldr x0, [x19, #24] (no-call path!)
+        0xa9437bfdu,  // 13 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 14 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 15 add sp, sp, #0x40
+        enc_ret(),    // 16 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_l_neg_nocall_cs", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 4: narrow 32-bit `ldr w0, [x19, #24]` from proven x19 must STILL reject.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xaa0103f3u,  // 4  mov x19, x1
+        0xf90007e0u,  // 5  str x0, [sp, #8]
+        0x94000070u,  // 6  bl +0x1c0
+        0x910023e0u,  // 7  add x0, sp, #8
+        0x52800028u,  // 8  mov w8, #1
+        0x1e2703e0u,  // 9  fmov s0, wzr
+        0x94000080u,  // 10 bl +0x200
+        0xf94007e8u,  // 11 ldr x8, [sp, #8]
+        0xf9000668u,  // 12 str x8, [x19, #8]
+        0xb9401a60u,  // 13 ldr w0, [x19, #24] (32-bit W0 load)
+        0xb4000080u,  // 14 cbz x0, +0x10 (to 18)
+        0xf9400008u,  // 15 ldr x8, [x0]
+        0xf9401908u,  // 16 ldr x8, [x8, #48]
+        0xd63f0100u,  // 17 blr x8
+        0xa9437bfdu,  // 18 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 19 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 20 add sp, sp, #0x40
+        enc_ret(),    // 21 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_l_neg_narrow_w0_cs", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+}
+
+
+// #10016 (R16 Role R — shrink-wrapped pre-prologue early-return + BL-only keep_x0):
+// Pos 1: shrink-wrapped `cbz x1, ret` before save-only `stp x20, x19, [sp, #-0x30]!`
+// Pos 2: shrink-wrapped `ldr x8, [x0, #16]; cbz x8, ret` before `sub sp, sp, #0x40`
+// Pos 3: BL-only `joined_replaces_x0` (`ldr x0, [sp, #8]`) under `resume_x8_general`
+// Neg 1..6: guard writing x0, guard writing q0, guard with writeback, guard to
+// non-RET epilogue, post-prologue call-free skip, early-ret + joined_replaces_x0.
+static void test_joined_call_results_r16_r_early_ret() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // Pos 1: shrink-wrapped `cbz x1, ret` before save-only `stp x20, x19, [sp, #-0x20]!`.
+  {
+    const uint32_t words[] = {
+        0xb40001c1u,  // 0  cbz x1, +0x38 (to 14: ret)
+        0xa9be4ff4u,  // 1  stp x20, x19, [sp, #-0x20]!
+        0xa9017bfdu,  // 2  stp x29, x30, [sp, #0x10]
+        0x910043fdu,  // 3  add x29, sp, #0x10
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x94000070u,  // 5  bl +0x1c0
+        0xaa1303e0u,  // 6  mov x0, x19
+        0x52800028u,  // 7  mov w8, #1
+        0x94000080u,  // 8  bl +0x200
+        0xaa1303e0u,  // 9  mov x0, x19
+        0x1e2703e0u,  // 10 fmov s0, wzr (triggers ret_abi_ambiguous=true)
+        0x94000090u,  // 11 bl +0x240
+        0xa9417bfdu,  // 12 ldp x29, x30, [sp, #0x10]
+        0xa8c24ff4u,  // 13 ldp x20, x19, [sp], #0x20
+        enc_ret(),    // 14 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_r_pos_cbz_save_only", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+  }
+
+  // Pos 2: shrink-wrapped `ldr x8, [x0, #16]; cbz x8, ret` before `sub sp, sp, #0x40`.
+  {
+    const uint32_t words[] = {
+        0xf9400808u,  // 0  ldr x8, [x0, #16]
+        0xb40001e8u,  // 1  cbz x8, +0x3c (to 16: ret)
+        0xd10103ffu,  // 2  sub sp, sp, #0x40
+        0xa9024ff4u,  // 3  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 4  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 5  add x29, sp, #0x30
+        0xaa0003f3u,  // 6  mov x19, x0
+        0x94000070u,  // 7  bl +0x1c0
+        0xaa1303e0u,  // 8  mov x0, x19
+        0x52800028u,  // 9  mov w8, #1
+        0x94000080u,  // 10 bl +0x200
+        0xaa1303e0u,  // 11 mov x0, x19
+        0x1e2703e0u,  // 12 fmov s0, wzr (triggers ret_abi_ambiguous=true)
+        0x94000090u,  // 13 bl +0x240
+        0xa9437bfdu,  // 14 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 15 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 16 add sp, sp, #0x40 -- wait, target must be 17!
+        enc_ret(),    // 17 ret
+    };
+    uint32_t w2[sizeof(words) / sizeof(words[0])];
+    std::memcpy(w2, words, sizeof(words));
+    w2[1] = 0xb4000208u;  // cbz x8, +0x40 (to 17: ret)
+    IrV2Result res{};
+    CHECK(run_decompile(w2, sizeof(w2) / sizeof(w2[0]),
+                        "r16_r_pos_ldr_cbz_subsp", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+  }
+
+  // Pos 3: BL-only `joined_replaces_x0` (`ldr x0, [sp, #8]` before epilogue, no BLR).
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xf90007e0u,  // 4  str x0, [sp, #8]
+        0x94000070u,  // 5  bl +0x1c0
+        0x910023e0u,  // 6  add x0, sp, #8
+        0x52800028u,  // 7  mov w8, #1
+        0x1e2703e0u,  // 8  fmov s0, wzr (triggers ret_abi_ambiguous=true)
+        0x94000080u,  // 9  bl +0x200
+        0xf94007e0u,  // 10 ldr x0, [sp, #8]
+        0xb4000040u,  // 11 cbz x0, +8 (to 13)
+        0x94000090u,  // 12 bl +0x240
+        0xa9437bfdu,  // 13 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 14 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 15 add sp, sp, #0x40
+        enc_ret(),    // 16 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_r_pos_bl_only_keep_x0", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+    CHECK(c.find("2: ldp x0,x1,[sp]") == std::string::npos);
+  }
+
+  // Neg 1..3: forbidden pre-prologue guard instructions (clobber x0, clobber q0,
+  // or writeback pre-index load) must fail closed in Recompile.
+  const uint32_t bad_guards[] = {
+      0xf9400800u,  // ldr x0, [x0, #16]  (clobbers return reg x0)
+      0x3dc00400u,  // ldr q0, [x0, #16]  (clobbers return reg q0)
+      0xf8410c08u,  // ldr x8, [x0, #16]! (pre-index writeback)
+  };
+  for (uint32_t bi = 0u; bi < sizeof(bad_guards) / sizeof(bad_guards[0]); ++bi) {
+    const uint32_t words[] = {
+        bad_guards[bi],  // 0  forbidden guard op
+        0xb4000201u,     // 1  cbz x1, +0x40 (to 17: ret)
+        0xd10103ffu,     // 2  sub sp, sp, #0x40
+        0xa9024ff4u,     // 3  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,     // 4  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,     // 5  add x29, sp, #0x30
+        0xaa0003f3u,     // 6  mov x19, x0
+        0x94000070u,     // 7  bl +0x1c0
+        0xaa1303e0u,     // 8  mov x0, x19
+        0x52800028u,     // 9  mov w8, #1
+        0x94000080u,     // 10 bl +0x200
+        0xaa1303e0u,     // 11 mov x0, x19
+        0x1e2703e0u,     // 12 fmov s0, wzr
+        0x94000090u,     // 13 bl +0x240
+        0xa9437bfdu,     // 14 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,     // 15 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,     // 16 add sp, sp, #0x40
+        enc_ret(),       // 17 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_r_neg_bad_guard", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 4: pre-prologue guard branching to non-RET epilogue (`add sp`) must reject.
+  {
+    const uint32_t words[] = {
+        0xf9400808u,  // 0  ldr x8, [x0, #16]
+        0xb40001e8u,  // 1  cbz x8, +0x3c (to 16: add sp, sp, #0x40 -- NOT ret!)
+        0xd10103ffu,  // 2  sub sp, sp, #0x40
+        0xa9024ff4u,  // 3  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 4  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 5  add x29, sp, #0x30
+        0xaa0003f3u,  // 6  mov x19, x0
+        0x94000070u,  // 7  bl +0x1c0
+        0xaa1303e0u,  // 8  mov x0, x19
+        0x52800028u,  // 9  mov w8, #1
+        0x94000080u,  // 10 bl +0x200
+        0xaa1303e0u,  // 11 mov x0, x19
+        0x1e2703e0u,  // 12 fmov s0, wzr
+        0x94000090u,  // 13 bl +0x240
+        0xa9437bfdu,  // 14 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 15 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 16 add sp, sp, #0x40
+        enc_ret(),    // 17 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_r_neg_guard_non_ret", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 5: shrink-wrapped early-ret combined with `joined_replaces_x0` must reject.
+  {
+    const uint32_t words[] = {
+        0xb4000221u,  // 0  cbz x1, +0x44 (to 17: ret)
+        0xd10103ffu,  // 1  sub sp, sp, #0x40
+        0xa9024ff4u,  // 2  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 3  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 4  add x29, sp, #0x30
+        0xf90007e0u,  // 5  str x0, [sp, #8]
+        0x94000070u,  // 6  bl +0x1c0
+        0x910023e0u,  // 7  add x0, sp, #8
+        0x52800028u,  // 8  mov w8, #1
+        0x1e2703e0u,  // 9  fmov s0, wzr
+        0x94000080u,  // 10 bl +0x200
+        0xf94007e0u,  // 11 ldr x0, [sp, #8]
+        0xb4000040u,  // 12 cbz x0, +8 (to 14)
+        0x94000090u,  // 13 bl +0x240
+        0xa9437bfdu,  // 14 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 15 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 16 add sp, sp, #0x40
+        enc_ret(),    // 17 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_r_neg_early_ret_and_keep_x0", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+}
+
+
+// #10016 (R16 Role H — pure scratch/callee-saved SBFM/UBFM/MADD/MSUB and
+// flag-only CCMP_IMM/CCMP_REG in joined_call_results, plus X0/X1/V0/FP/BLR
+// negative controls):
+// Pos 1: DEC_SBFM (`asr x8, x8, #2`) on entry-passthrough + BL path (models 3931).
+// Pos 2: DEC_UBFM (`lsr x9, x8, #3`) on post-BL path.
+// Pos 3: DEC_CCMP_IMM (`ccmp w2, #0, #0, eq`) & DEC_CCMP_REG (`ccmp x10, x8, #0, eq`).
+// Pos 4: DEC_MADD (`mul x9, x9, x10`) & DEC_MSUB (`msub w8, w9, w8, w20`).
+// Neg 1..9: SBFM->x0, SBFM->x1, UBFM->x1, MADD->x1, MSUB->x29, MOVZ->x1 (1512),
+//           FMUL->s0 (3041), UZP1->v0 (4618), BLR x25 (2964) MUST reject.
+static void test_joined_call_results_r16_h_alu_ccmp() {
+  auto run_join = [](const uint32_t* words, uint32_t count) -> int {
+    hex::Arena ssa_arena, scratch;
+    ssa_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    SsaBuildOptions opts{};
+    opts.check_executable_return_abi = true;
+    SsaFunction fn{};
+    if (build_and_optimize_arm64_ssa(ssa_arena, words, count, kBase, &opts, &fn) != HEX_OK)
+      return -1;
+    return hex::decompiler::ir::joined_call_results_for_test(scratch, fn) ? 1 : 0;
+  };
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // Pos 1: DEC_SBFM (`asr x8, x8, #2`) on entry-passthrough + BL path (models 3931).
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xaa0003f3u,  // 4  mov x19, x0
+        0xa9402029u,  // 5  ldp x9, x8, [x1]
+        0xcb090108u,  // 6  sub x8, x8, x9
+        0x9342fd08u,  // 7  asr x8, x8, #2 (DEC_SBFM -> x8)
+        0xf100091fu,  // 8  cmp x8, #2
+        0x54000081u,  // 9  b.ne +0x10 (to 13: epilogue)
+        0xaa1303e0u,  // 10 mov x0, x19
+        0x1e2703e0u,  // 11 fmov s0, wzr (forces ret_abi_ambiguous)
+        0x94000070u,  // 12 bl +0x1c0
+        0xa9437bfdu,  // 13 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 14 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 15 add sp, sp, #0x40
+        enc_ret(),    // 16 ret
+    };
+    CHECK(run_join(words, sizeof(words) / sizeof(words[0])) == 1);
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r16_h_pos_sbfm_entry", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+  }
+
+  // Pos 2: DEC_UBFM (`lsr x9, x8, #3`) on post-BL path.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x1e2703e0u,  // 5  fmov s0, wzr
+        0x94000070u,  // 6  bl +0x1c0
+        0xf9400268u,  // 7  ldr x8, [x19]
+        0xd343fd09u,  // 8  lsr x9, x8, #3 (DEC_UBFM -> x9)
+        0xf9000669u,  // 9  str x9, [x19, #8]
+        0xa9437bfdu,  // 10 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 11 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 12 add sp, sp, #0x40
+        enc_ret(),    // 13 ret
+    };
+    CHECK(run_join(words, sizeof(words) / sizeof(words[0])) == 1);
+  }
+
+  // Pos 3: DEC_CCMP_IMM (`ccmp w2, #0, #0, eq`) & DEC_CCMP_REG (`ccmp x10, x8, #0, eq`).
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xaa0003f3u,  // 4  mov x19, x0
+        0xb9400008u,  // 5  ldr w8, [x0]
+        0x6b01011fu,  // 6  cmp w8, w1
+        0x7a400840u,  // 7  ccmp w2, #0, #0, eq (DEC_CCMP_IMM — flags only)
+        0xfa480140u,  // 8  ccmp x10, x8, #0, eq (DEC_CCMP_REG — flags only)
+        0x54000080u,  // 9  b.eq +0x10 (to 13: epilogue)
+        0xaa1303e0u,  // 10 mov x0, x19
+        0x1e2703e0u,  // 11 fmov s0, wzr
+        0x94000070u,  // 12 bl +0x1c0
+        0xa9437bfdu,  // 13 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 14 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 15 add sp, sp, #0x40
+        enc_ret(),    // 16 ret
+    };
+    CHECK(run_join(words, sizeof(words) / sizeof(words[0])) == 1);
+  }
+
+  // Pos 4: DEC_MADD (`mul x9, x9, x10`) & DEC_MSUB (`msub w8, w9, w8, w20`).
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xaa0003f3u,  // 4  mov x19, x0
+        0xaa0103f4u,  // 5  mov x20, x1
+        0x1e2703e0u,  // 6  fmov s0, wzr
+        0x94000070u,  // 7  bl +0x1c0
+        0xa9402a69u,  // 8  ldp x9, x10, [x19]
+        0x9b0a7d29u,  // 9  mul x9, x9, x10 (DEC_MADD -> x9)
+        0x1b08d128u,  // 10 msub w8, w9, w8, w20 (DEC_MSUB -> w8)
+        0xf9000a68u,  // 11 str x8, [x19, #16]
+        0xa9437bfdu,  // 12 ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 13 ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 14 add sp, sp, #0x40
+        enc_ret(),    // 15 ret
+    };
+    CHECK(run_join(words, sizeof(words) / sizeof(words[0])) == 1);
+  }
+
+  // Neg 1..8: post-BL instructions that clobber X0, X1, V0, or FP (x29) MUST reject.
+  const uint32_t bad_post_bl[] = {
+      0x9342fd00u,  // Neg 1: asr x0, x8, #2 (DEC_SBFM -> x0)
+      0x9342fd01u,  // Neg 2: asr x1, x8, #2 (DEC_SBFM -> x1 clobber)
+      0xd343fd01u,  // Neg 3: lsr x1, x8, #3 (DEC_UBFM -> x1 clobber)
+      0x9b0a7d21u,  // Neg 4: mul x1, x9, x10 (DEC_MADD -> x1 clobber)
+      0x9b08d13du,  // Neg 5: msub x29, x9, x8, x20 (DEC_MSUB -> x29 FP clobber)
+      0xd2f80001u,  // Neg 6: mov x1, #0xc000000000000000 (DEC_MOVZ -> x1, models 1512)
+      0x1e200900u,  // Neg 7: fmul s0, s8, s0 (DEC_FP_BINOP -> s0/v0, models 3041)
+      0x0e001800u,  // Neg 8: uzp1 v0.8b, v0.8b, v0.8b (DEC_SIMD_BINOP -> v0, models 4618)
+  };
+  for (uint32_t bad_word : bad_post_bl) {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x1e2703e0u,  // 5  fmov s0, wzr
+        0x94000070u,  // 6  bl +0x1c0
+        bad_word,     // 7  clobbering op
+        0xa9437bfdu,  // 8  ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 9  ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 10 add sp, sp, #0x40
+        enc_ret(),    // 11 ret
+    };
+    CHECK(run_join(words, sizeof(words) / sizeof(words[0])) == 0);
+  }
+
+  // Neg 9: DEC_BLR via callee-saved x25 (`blr x25`, models 2964) MUST reject.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #0x40
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #0x20]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #0x30]
+        0x9100c3fdu,  // 3  add x29, sp, #0x30
+        0xf9400019u,  // 4  ldr x25, [x0]
+        0xd63f0320u,  // 5  blr x25 (callee-saved register -> rejected)
+        0xa9437bfdu,  // 6  ldp x29, x30, [sp, #0x30]
+        0xa9424ff4u,  // 7  ldp x20, x19, [sp, #0x20]
+        0x910103ffu,  // 8  add sp, sp, #0x40
+        enc_ret(),    // 9  ret
+    };
+    CHECK(run_join(words, sizeof(words) / sizeof(words[0])) == 0);
+  }
+}
+
+
+// #10016 (R17 Role L — proven GP param base x0..x7 for keep_x0 on BLR hit_entry frames):
+// Admit non-writeback 64-bit GP loads into X0 from proven incoming GP parameter
+// registers x0..x7 (`ldr x0, [x1, #24]` / `ldr x0, [x0, #16]` / `ldr x0, [x0, #24]`)
+// on resume_x8_general BLR frames where a call-free entry path exists and the wrapper
+// keeps C-returned SSA X0 while restoring X1 + Q0..Q3 from entry hex_bank.
+static void test_joined_call_results_r17_l_param_base_entry() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // Pos 1 (1053 shape): entry param x1 base (`ldr x0, [x1, #24]; cbz x0, epilogue`),
+  // call-free entry path + escaped stack slot + BLR vtable call.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,
+        0xa9014ff4u,
+        0xa9027bfdu,
+        0x910083fdu,
+        0xaa0003f3u,
+        0x3906201fu,
+        0xa94ea408u,
+        0xeb09011fu,
+        0x54000100u,
+        0x91040260u,
+        0x97ffff44u,
+        0xaa1303e0u,
+        0xa9427bfdu,
+        0xa9414ff4u,
+        0x9100c3ffu,
+        0x1400000du,
+        0xf9400c20u,
+        0xb40000e0u,
+        0xf90003f3u,
+        0xb9000bffu,
+        0xf9400008u,
+        0xf9401908u,
+        0x910003e1u,
+        0xd63f0100u,
+        0xa9427bfdu,
+        0xa9414ff4u,
+        0x9100c3ffu,
+        0xd65f03c0u,
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r17_l_pos_param_x1_cbz", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+    CHECK(c.find("2: ldp x0,x1,[sp]") == std::string::npos);
+  }
+
+  // Pos 2 (2509 shape): entry param x0 base (`ldr x0, [x0, #16]; cmp x0, x1; b.ne epilogue`),
+  // call-free entry path + escaped stack slot + BLR call.
+  {
+    const uint32_t words[] = {
+        0xd10143ffu,
+        0xa9034ff4u,
+        0xa9047bfdu,
+        0x910103fdu,
+        0xaa0003f3u,
+        0xf9400800u,
+        0xeb01001fu,
+        0x54000641u,
+        0x97ef4ef9u,
+        0xaa0003e1u,
+        0x910063e0u,
+        0x97bd4cdcu,
+        0x910003f4u,
+        0x910003e8u,
+        0x910063e0u,
+        0x97ffff35u,
+        0x39c05fe8u,
+        0xf94003e9u,
+        0x7100011fu,
+        0x9a94b120u,
+        0x52800001u,
+        0x52800202u,
+        0x97bf3e41u,
+        0xaa0003e1u,
+        0x910003e0u,
+        0x97bd9262u,
+        0xf9400a60u,
+        0x39c05fe8u,
+        0xf94003e9u,
+        0x7100011fu,
+        0x910003e8u,
+        0x9a88b121u,
+        0x97ef4eceu,
+        0x39405fe8u,
+        0x13001d09u,
+        0xf94007eau,
+        0x7100013fu,
+        0x9a88b148u,
+        0xb5000088u,
+        0xf9401269u,
+        0x5280002au,
+        0x3903512au,
+        0xf100011fu,
+        0x1a9f17e1u,
+        0xf9401a60u,
+        0xf9400008u,
+        0xf9405108u,
+        0x52800022u,
+        0xd63f0100u,
+        0x39c05fe8u,
+        0x36f80068u,
+        0xf94003e0u,
+        0x9455c522u,
+        0x39c0bfe8u,
+        0x36f80068u,
+        0xf9400fe0u,
+        0x9455c51eu,
+        0xa9447bfdu,
+        0xa9434ff4u,
+        0x910143ffu,
+        0xd65f03c0u,
+        0xaa0003f3u,
+        0x14000006u,
+        0xaa0003f3u,
+        0x39c05fe8u,
+        0x36f80068u,
+        0xf94003e0u,
+        0x9455c513u,
+        0x39c0bfe8u,
+        0x36f80068u,
+        0xf9400fe0u,
+        0x9455c50fu,
+        0xaa1303e0u,
+        0x9455c2ebu,
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r17_l_pos_param_x0_cmp", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+  }
+
+  // Pos 3 (2458/2562/2602 shape): bare `ldr x0, [x0, #24]` on call-free entry path
+  // with a sibling BLR path on a resume_x8_general frame.
+  {
+    const uint32_t words[] = {
+        0xd10103ffu,
+        0xa9024ff4u,
+        0xa9037bfdu,
+        0x9100c3fdu,
+        0x90013588u,
+        0xf9452108u,
+        0xf9400108u,
+        0xf9000fe8u,
+        0xeb00003fu,
+        0x54000880u,
+        0xaa0103f3u,
+        0xaa0003f4u,
+        0xf9400c00u,
+        0xf9400c28u,
+        0xeb14001fu,
+        0x540000c0u,
+        0xeb13011fu,
+        0x54000220u,
+        0xf9000e88u,
+        0xf9000e60u,
+        0x14000039u,
+        0xeb13011fu,
+        0x54000320u,
+        0xf9400008u,
+        0xf9400d08u,
+        0xaa1303e1u,
+        0xd63f0100u,
+        0xf9400e80u,
+        0xf9400008u,
+        0xf9401108u,
+        0xd63f0100u,
+        0xf9400e68u,
+        0xf9000e88u,
+        0x1400002bu,
+        0xf9400109u,
+        0xf9400d29u,
+        0xaa0803e0u,
+        0xaa1403e1u,
+        0xd63f0120u,
+        0xf9400e60u,
+        0xf9400008u,
+        0xf9401108u,
+        0xd63f0100u,
+        0xf9400e88u,
+        0xf9000e68u,
+        0xf9000e94u,
+        0x1400001fu,
+        0xf9400008u,
+        0xf9400d08u,
+        0x910003e1u,
+        0xd63f0100u,
+        0xf9400e80u,
+        0xf9400008u,
+        0xf9401108u,
+        0xd63f0100u,
+        0xf9000e9fu,
+        0xf9400e60u,
+        0xf9400008u,
+        0xf9400d08u,
+        0xaa1403e1u,
+        0xd63f0100u,
+        0xf9400e60u,
+        0xf9400008u,
+        0xf9401108u,
+        0xd63f0100u,
+        0xf9000e7fu,
+        0xf9000e94u,
+        0xf94003e8u,
+        0xf9400d08u,
+        0x910003e0u,
+        0xaa1303e1u,
+        0xd63f0100u,
+        0xf94003e8u,
+        0xf9401108u,
+        0x910003e0u,
+        0xd63f0100u,
+        0xf9000e73u,
+        0xf9400fe8u,
+        0x90013589u,
+        0xf9452129u,
+        0xf9400129u,
+        0xeb08013fu,
+        0x540000a1u,
+        0xa9437bfdu,
+        0xa9424ff4u,
+        0x910103ffu,
+        0xd65f03c0u,
+        0x9463bd73u,
+        0x35000041u,
+        0x9463baddu,
+        0x97cb47ceu,
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r17_l_pos_param_x0_bare", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    CHECK(c.find("2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]") !=
+          std::string::npos);
+  }
+
+  // Neg 1: post-call clobbered x1 (`ldr x0, [x1, #24]` after BL) must FAIL CLOSED.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0  sub sp, sp, #0x30
+        0xa9014ff4u,  // 1  stp x20, x19, [sp, #16]
+        0xa9027bfdu,  // 2  stp x29, x30, [sp, #32]
+        0x910083fdu,  // 3  add x29, sp, #0x20
+        0xaa0003f3u,  // 4  mov x19, x0
+        0x1e2703e0u,  // 5  fmov s0, wzr (triggers ret_abi_ambiguous=true)
+        0x94000080u,  // 6  bl +0x200 (clobbers x1!)
+        0xf9400c20u,  // 7  ldr x0, [x1, #24] (unproven clobbered x1)
+        0xb40000e0u,  // 8  cbz x0, +0x1c (to 15)
+        0xf90003f3u,  // 9  str x19, [sp]
+        0x910003e1u,  // 10 mov x1, sp
+        0xf9400008u,  // 11 ldr x8, [x0]
+        0xf9401908u,  // 12 ldr x8, [x8, #48]
+        0xd63f0100u,  // 13 blr x8
+        0xd503201fu,  // 14 nop
+        0xa9427bfdu,  // 15 ldp x29, x30, [sp, #32]
+        0xa9414ff4u,  // 16 ldp x20, x19, [sp, #16]
+        0x9100c3ffu,  // 17 add sp, sp, #0x30
+        enc_ret(),    // 18 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r17_l_neg_clobbered_x1", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 2: narrow 32-bit `ldr w0, [x1, #24]` must FAIL CLOSED.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0  sub sp, sp, #0x30
+        0xa9014ff4u,  // 1  stp x20, x19, [sp, #16]
+        0xa9027bfdu,  // 2  stp x29, x30, [sp, #32]
+        0x910083fdu,  // 3  add x29, sp, #0x20
+        0xaa0003f3u,  // 4  mov x19, x0
+        0xb9401820u,  // 5  ldr w0, [x1, #24] (narrow 32-bit!)
+        0xb40000e0u,  // 6  cbz x0, +0x1c (to 13)
+        0xf90003f3u,  // 7  str x19, [sp]
+        0xb9000bffu,  // 8  str wzr, [sp, #8]
+        0xf9400008u,  // 9  ldr x8, [x0]
+        0xf9401908u,  // 10 ldr x8, [x8, #48]
+        0x910003e1u,  // 11 mov x1, sp
+        0xd63f0100u,  // 12 blr x8
+        0xa9427bfdu,  // 13 ldp x29, x30, [sp, #32]
+        0xa9414ff4u,  // 14 ldp x20, x19, [sp, #16]
+        0x9100c3ffu,  // 15 add sp, sp, #0x30
+        enc_ret(),    // 16 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r17_l_neg_narrow_w0_param", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 3: pre-index writeback `ldr x0, [x1, #24]!` must FAIL CLOSED.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0  sub sp, sp, #0x30
+        0xa9014ff4u,  // 1  stp x20, x19, [sp, #16]
+        0xa9027bfdu,  // 2  stp x29, x30, [sp, #32]
+        0x910083fdu,  // 3  add x29, sp, #0x20
+        0xaa0003f3u,  // 4  mov x19, x0
+        0xf8418c20u,  // 5  ldr x0, [x1, #24]! (pre-index writeback!)
+        0xb40000e0u,  // 6  cbz x0, +0x1c (to 13)
+        0xf90003f3u,  // 7  str x19, [sp]
+        0xb9000bffu,  // 8  str wzr, [sp, #8]
+        0xf9400008u,  // 9  ldr x8, [x0]
+        0xf9401908u,  // 10 ldr x8, [x8, #48]
+        0x910003e1u,  // 11 mov x1, sp
+        0xd63f0100u,  // 12 blr x8
+        0xa9427bfdu,  // 13 ldp x29, x30, [sp, #32]
+        0xa9414ff4u,  // 14 ldp x20, x19, [sp, #16]
+        0x9100c3ffu,  // 15 add sp, sp, #0x30
+        enc_ret(),    // 16 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r17_l_neg_preindex_param", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 4: BL-only (!saw_blr) call-free hit_entry with `ldr x0, [x1, #24]` must FAIL CLOSED.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0  sub sp, sp, #0x30
+        0xa9014ff4u,  // 1  stp x20, x19, [sp, #16]
+        0xa9027bfdu,  // 2  stp x29, x30, [sp, #32]
+        0x910083fdu,  // 3  add x29, sp, #0x20
+        0xf9400c20u,  // 4  ldr x0, [x1, #24]
+        0xb4000060u,  // 5  cbz x0, +0xc (to 8 — call-free hit_entry)
+        0x1e2703e0u,  // 6  fmov s0, wzr
+        0x94000080u,  // 7  bl +0x200 (BL-only, no BLR!)
+        0xa9427bfdu,  // 8  ldp x29, x30, [sp, #32]
+        0xa9414ff4u,  // 9  ldp x20, x19, [sp, #16]
+        0x9100c3ffu,  // 10 add sp, sp, #0x30
+        enc_ret(),    // 11 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r17_l_neg_bl_only_hit_entry", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+
+  // Neg 5: unproven scratch base x8 (`ldr x0, [x8, #24]`) must FAIL CLOSED.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // 0  sub sp, sp, #0x30
+        0xa9014ff4u,  // 1  stp x20, x19, [sp, #16]
+        0xa9027bfdu,  // 2  stp x29, x30, [sp, #32]
+        0x910083fdu,  // 3  add x29, sp, #0x20
+        0xaa0003f3u,  // 4  mov x19, x0
+        0xf9400d00u,  // 5  ldr x0, [x8, #24] (scratch base x8!)
+        0xb40000e0u,  // 6  cbz x0, +0x1c (to 13)
+        0xf90003f3u,  // 7  str x19, [sp]
+        0xb9000bffu,  // 8  str wzr, [sp, #8]
+        0xf9400008u,  // 9  ldr x8, [x0]
+        0xf9401908u,  // 10 ldr x8, [x8, #48]
+        0x910003e1u,  // 11 mov x1, sp
+        0xd63f0100u,  // 12 blr x8
+        0xa9427bfdu,  // 13 ldp x29, x30, [sp, #32]
+        0xa9414ff4u,  // 14 ldp x20, x19, [sp, #16]
+        0x9100c3ffu,  // 15 add sp, sp, #0x30
+        enc_ret(),    // 16 ret
+    };
+    IrV2Result res{};
+    CHECK(run_decompile(words, sizeof(words) / sizeof(words[0]),
+                        "r17_l_neg_scratch_x8_base", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+  }
+}
+
+// #10016 (R17 Role M): Admit non-FP 64-bit pre-index DEC_MEM_LOAD with rd/rn
+// in x8..x28 (3602), non-writeback SP-based 32-bit FP callee-saved restores
+// s8..s15 (2266), and non-FP writeback DEC_MEM_STORE with rn in x8..x28 (4442),
+// while rejecting V0/Q0/S0/D0 overwrites, Q8 upper-half loads, non-SP FP loads,
+// x0..x7/SP/FP/LR writeback bases, and FP writeback stores.
+static void test_joined_call_results_r17_m() {
+  auto run_join = [](const uint32_t* words, uint32_t count) -> int {
+    hex::Arena ssa_arena, scratch;
+    ssa_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    SsaBuildOptions opts{};
+    opts.check_executable_return_abi = true;
+    SsaFunction fn{};
+    if (build_and_optimize_arm64_ssa(ssa_arena, words, count, kBase, &opts, &fn) != HEX_OK)
+      return -1;
+    return hex::decompiler::ir::joined_call_results_for_test(scratch, fn) ? 1 : 0;
+  };
+
+  auto check_post_bl = [&](uint32_t insn, int expected) {
+    const uint32_t words[] = {
+        0xd10103ffu,  // 0  sub sp, sp, #64
+        0xa9024ff4u,  // 1  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 2  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 3  add x29, sp, #48
+        0x34000060u,  // 4  cbz w0, +12 (to 7)
+        0x94000080u,  // 5  bl +0x200
+        0x14000003u,  // 6  b +12 (to 9)
+        0x94000090u,  // 7  bl +0x240
+        insn,         // 8  instruction under test
+        0xa9437bfdu,  // 9  ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 10 ldp x20, x19, [sp, #32]
+        0x910103ffu,  // 11 add sp, sp, #64
+        enc_ret(),    // 12 ret
+    };
+    CHECK(run_join(words, sizeof(words) / sizeof(words[0])) == expected);
+  };
+
+  // Positive cases:
+  check_post_bl(0xf8410e88u, 1);  // ldr x8, [x20, #16]! (3602: pre-index x8..x28)
+  check_post_bl(0xbd4003ebu, 1);  // ldr s11, [sp] (2266: 32-bit SP callee-saved)
+  check_post_bl(0x3800150au, 1);  // strb w10, [x8], #1 (4442: post-index GP store)
+
+  // Negative controls:
+  check_post_bl(0xf8418c09u, 0);  // ldr x9, [x0, #24]! (3646: writes x0)
+  check_post_bl(0xf8410e81u, 0);  // ldr x1, [x20, #16]! (writes x1)
+  check_post_bl(0xf8410fe8u, 0);  // ldr x8, [sp, #16]! (writes sp)
+  check_post_bl(0xfc410e88u, 0);  // ldr d8, [x20, #16]! (FP pre-index)
+  check_post_bl(0xbd4003e0u, 0);  // ldr s0, [sp] (overwrites v0)
+  check_post_bl(0x3dc003e0u, 0);  // ldr q0, [sp] (2180/3218: overwrites q0)
+  check_post_bl(0x3dc003e8u, 0);  // ldr q8, [sp] (128-bit upper half not callee-saved)
+  check_post_bl(0xbd40028bu, 0);  // ldr s11, [x20] (non-SP FP load)
+  check_post_bl(0x3800140au, 0);  // strb w10, [x0], #1 (writes x0)
+  check_post_bl(0xf81f0feau, 0);  // str x10, [sp, #-16]! (writes sp)
+  check_post_bl(0xfc008500u, 0);  // str d0, [x8], #8 (FP writeback store)
+}
+
+// #10016 (R17 Role H): Verify callee-saved GP (x8..x28) admission for pure
+// DEC_ADRP (3488), DEC_SUB_REG (2635), DEC_COND_SEL, DEC_SDIV (4659), and
+// DEC_UDIV in joined_call_results, plus negative controls for x0/x1/x29.
+static void test_joined_call_results_r17_h_alu_div() {
+  auto run_join = [](const uint32_t* words, uint32_t count) -> int {
+    hex::Arena ssa_arena, scratch;
+    ssa_arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    SsaBuildOptions opts{};
+    opts.check_executable_return_abi = true;
+    SsaFunction fn{};
+    if (build_and_optimize_arm64_ssa(ssa_arena, words, count, kBase, &opts, &fn) != HEX_OK)
+      return -1;
+    return hex::decompiler::ir::joined_call_results_for_test(scratch, fn) ? 1 : 0;
+  };
+
+  const uint32_t pos_words[] = {
+      0x90000036u,  // adrp x22, ... (3488 shape: callee-saved x22)
+      0xeb010116u,  // subs x22, x8, x1 (2635 shape: callee-saved x22)
+      0x9a891119u,  // csel x25, x8, x9, ne (callee-saved x25)
+      0x1ac80e89u,  // sdiv w9, w20, w8 (4659 shape: scratch w9)
+      0x9ac8092au,  // udiv x10, x9, x8 (scratch x10)
+  };
+  for (uint32_t w : pos_words) {
+    const uint32_t words[] = {
+        0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+        0xaa0003f3u, 0x1e2703e0u, 0x94000070u,
+        w,
+        0xa9437bfdu, 0xa9424ff4u, 0x910103ffu, enc_ret(),
+    };
+    CHECK(run_join(words, sizeof(words) / sizeof(words[0])) == 1);
+  }
+
+  const uint32_t neg_words[] = {
+      0x1ac80e80u,  // sdiv w0, w20, w8 (clobbers x0)
+      0x1ac80e81u,  // sdiv w1, w20, w8 (clobbers x1)
+      0x9ac80921u,  // udiv x1, x9, x8 (clobbers x1)
+      0xeb080101u,  // subs x1, x8, x8 (clobbers x1)
+      0x90000021u,  // adrp x1, ... (clobbers x1)
+      0x9a891101u,  // csel x1, x8, x9, ne (clobbers x1)
+      0x1ac80e9du,  // sdiv w29, w20, w8 (clobbers x29/FP)
+  };
+  for (uint32_t w : neg_words) {
+    const uint32_t words[] = {
+        0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+        0xaa0003f3u, 0x1e2703e0u, 0x94000070u,
+        w,
+        0xa9437bfdu, 0xa9424ff4u, 0x910103ffu, enc_ret(),
+    };
+    CHECK(run_join(words, sizeof(words) / sizeof(words[0])) == 0);
+  }
+}
+
 int main() {
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();
@@ -4705,6 +8013,32 @@ int main() {
   test_shared_ret_fcvt_views();
   test_recompile_keeps_roundtrip_hfa_ambiguity();
   test_work_budget_stages_and_equivalence();
+  test_consumed_q_copy_not_computed_v0();
+  test_call_selects_fp_table_in_sibling_or_mul();
+  test_ret_only_fmov_unprototyped_call_fp_return();
+  test_multistage_phi_fp_selection_chain();
+  test_sret_t2_consumed_gp_phi_vs_unused_gp_ret();
+  test_fp_arg_phi_exact_walk_over_64_arms();
+  test_call_extern_set_exceeds_256_distinct_callees();
+  test_display_unresolved_keep_lo64_vec128_snapshot();
+  test_display_ambiguous_return_non_ret_block_v1_snapshot();
+  test_display_str_q_scalar_fp_zero_ext_phi();
+  test_display_jump_table_phi_static_base();
+  test_display_widen_mixed_width_vec_phi();
+  test_joined_single_bl_source_h2();
+  test_joined_tail_stack_canary_h3();
+  test_joined_call_results_r13_w4_r1abc();
+  test_joined_call_results_r14_h3_h1a();
+  test_joined_call_results_r14_h2a();
+  test_joined_call_results_r15_b_m1();
+  test_joined_call_results_r15_l_keep_x0();
+  test_joined_call_results_r16_a_entry_passthrough();
+  test_joined_call_results_r16_l_proven_base();
+  test_joined_call_results_r16_r_early_ret();
+  test_joined_call_results_r16_h_alu_ccmp();
+  test_joined_call_results_r17_l_param_base_entry();
+  test_joined_call_results_r17_m();
+  test_joined_call_results_r17_h_alu_div();
   std::printf("test_ir_decompile_native: %u checks passed\n", g_checks);
   return 0;
 }

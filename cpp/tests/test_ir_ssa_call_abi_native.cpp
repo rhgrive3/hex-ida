@@ -7276,6 +7276,183 @@ static void test_checked_frame_guard() {
 
 // #10016 review 4923537849: five FP arguments leave only three
 // registers for a four-double HFA. Its last field can share SP+24.
+// #10016, corpus 3450 / 3433: Checked stack guard whose pass block exits via a
+// frame-restored tailcall (SP == 0) or has an unwritten 8-byte alignment pad
+// between the guard slot and the lowest proven callee-save slot.
+static void test_checked_frame_guard_tailcall_and_padding() {
+  // 1. Positive: pass block restores SP to 0 and exits via TERM_TAILCALL.
+  // 2. Negative: pass block exits via TERM_TAILCALL without restoring SP.
+  for (unsigned control = 0u; control < 2u; ++control) {
+    uint32_t words[] = {
+        0xd100c3ffu, 0xa9027bfdu, 0x910083fdu,                 // sub sp,#48; stp x29,x30,[sp,#32]; add x29,sp,#32
+        0x90000008u, 0xf9404108u, 0xf9400108u, 0xf9000fe8u,    // save **global at sp+24
+        0xd503201fu, enc_bl(32),
+        0xf9400fe8u, 0x90000009u, 0xf9404129u, 0xf9400129u,    // reload slot and global
+        0xeb08013fu, 0x54000081u,                              // cmp x9,x8; b.ne fail
+        0xa9427bfdu,
+        control == 0u ? 0x9100c3ffu : 0xd503201fu,             // add sp,#48 vs nop (unrestored SP!)
+        0x14000080u,                                           // b +0x200 (tailcall)
+        enc_bl(64),                                            // fail: bl __stack_chk_fail
+    };
+    Built b;
+    build_unproto(b, words, 19u, true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 3u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (control != 0u));
+    if (control == 0u) {
+      CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 6u, IR_MEM_CALLEE_SPILL) == 0u);
+      hex::Arena out, scratch;
+      out.init_fixed(g_site_buf, sizeof(g_site_buf));
+      scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = 19u;
+      in.base_addr = kBase;
+      in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+      in.output_intent = IrV2OutputIntent::Recompile;
+      IrV2Result r{};
+      CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+    }
+  }
+
+  // 3. Positive: 8-byte unwritten alignment pad [sp+24..32) between guard at
+  //    sp+16 (-32) and saved FP/LR at sp+32 (-16).
+  // 4. Negative: real store into [sp+24..32) breaks alignment-pad adjacency.
+  for (unsigned control = 0u; control < 2u; ++control) {
+    uint32_t words[] = {
+        0xd100c3ffu, 0xa9027bfdu, 0x910083fdu,                 // sub sp,#48; stp x29,x30,[sp,#32]; add x29,sp,#32
+        0x90000008u, 0xf9404108u, 0xf9400108u, 0xf9000be8u,    // save **global at sp+16 (-32)
+        control == 0u ? 0xd503201fu : enc_str_x_sp(0u, 24u),   // nop vs str x0, [sp,#24]
+        enc_bl(32),
+        0xf9400be8u, 0x90000009u, 0xf9404129u, 0xf9400129u,    // reload sp+16 and global
+        0xeb08013fu, 0x54000081u,                              // cmp x9,x8; b.ne fail
+        0xa9427bfdu, 0x9100c3ffu, enc_ret(), enc_bl(64),
+    };
+    Built b;
+    build_unproto(b, words, 19u, true, Arm64AbiVariant::DARWIN_ARM64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (control != 0u));
+  }
+}
+
+// #10016, corpus 2324: A post-call dynamic SP-derived read prevents elision
+// and post-read ABI bounds, but prologue callee-saves still bound earlier
+// calls via IR_MEM_PRE_ESCAPE_SAVE (and never after the dynamic read).
+
+// #10016, corpus 2763, 4333: Recognize `subs; cset w, eq; tbnz w, #0, pass`
+// stack-guard check with an empty `b fail` trampoline and sole-call fallthrough
+// fail block. Reject inverted polarity, non-EQ/NE condition, or extra side
+// effects in the fail block.
+static void test_checked_frame_guard_cset_tbnz() {
+  // 0: positive; 1: negative (inverted tbz); 2: negative (cset lt);
+  // 3: negative (fail block has extra store before bl).
+  for (unsigned mode = 0u; mode < 4u; ++mode) {
+    if (mode < 3u) {
+      uint32_t words[] = {
+          0xd100c3ffu, 0xa9027bfdu, 0x910083fdu,                 // sub sp,#48; stp x29,x30,[sp,#32]; add x29,sp,#32
+          0x90000008u, 0xf9404108u, 0xf9400108u, 0xf9000fe8u,    // save **global at sp+24
+          enc_bl(64),                                            // call 0
+          0xf9400fe8u, 0x90000009u, 0xf9404129u, 0xf9400129u,    // reload slot and global
+          0xeb080129u,                                           // subs x9, x9, x8
+          mode == 2u ? 0x1a9fa7e8u : 0x1a9f17e8u,                // cset w8, lt vs cset w8, eq
+          mode == 1u ? 0x36000068u : 0x37000068u,                // tbz vs tbnz w8, #0, +12 (-> ldp)
+          0x14000001u,                                           // b +4 (empty trampoline)
+          enc_bl(64),                                            // fail: bl __stack_chk_fail (falls through)
+          0xa9427bfdu, 0x9100c3ffu, enc_ret(),                   // pass: ldp x29,x30; add sp,#48; ret
+      };
+      Built b;
+      build_unproto(b, words, 20u, true, Arm64AbiVariant::DARWIN_ARM64);
+      CHECK(b.table.count == 2u);
+      CHECK(b.table.sites[0].unprototyped_stack_args_unknown == (mode != 0u));
+      if (mode == 0u) {
+        hex::Arena out, scratch;
+        out.init_fixed(g_site_buf, sizeof(g_site_buf));
+        scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+        IrV2Inputs in{};
+        in.words = words;
+        in.word_count = 20u;
+        in.base_addr = kBase;
+        in.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+        in.output_intent = IrV2OutputIntent::Recompile;
+        IrV2Result r{};
+        CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_OK && r.validate.ok);
+      }
+    } else {
+      uint32_t words[] = {
+          0xd100c3ffu, 0xa9027bfdu, 0x910083fdu,
+          0x90000008u, 0xf9404108u, 0xf9400108u, 0xf9000fe8u,
+          enc_bl(64),
+          0xf9400fe8u, 0x90000009u, 0xf9404129u, 0xf9400129u,
+          0xeb080129u, 0x1a9f17e8u, 0x37000088u,                 // tbnz w8, #0, +16 (-> ldp)
+          0x14000001u,                                           // b +4
+          0xf9000020u,                                           // str x0, [x1] (extra side effect!)
+          enc_bl(64),
+          0xa9427bfdu, 0x9100c3ffu, enc_ret(),
+      };
+      Built b;
+      build_unproto(b, words, 21u, true, Arm64AbiVariant::DARWIN_ARM64);
+      CHECK(b.table.count == 2u);
+      CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    }
+  }
+}
+
+static void test_pre_escape_save_before_dynamic_sp_read() {
+  // Positive: dynamic SP-derived read occurs strictly after Call 1.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // sub sp, sp, #48
+        0xa9014ff4u,  // stp x20, x19, [sp, #16]
+        0xa9027bfdu,  // stp x29, x30, [sp, #32]
+        0x910083fdu,  // add x29, sp, #32
+        enc_bl(64),   // Call 1 (before dynamic SP read)
+        0x8b2063e8u,  // add x8, sp, x0
+        0xf9400109u,  // ldr x9, [x8]
+        0xf9000029u,  // str x9, [x1]
+        0xa9427bfdu,  // ldp x29, x30, [sp, #32]
+        0xa9414ff4u,  // ldp x20, x19, [sp, #16]
+        0x9100c3ffu,  // add sp, sp, #48
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, words, 12u, true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u);
+    CHECK(!b.table.sites[0].unprototyped_stack_args_unknown);
+    // Callee-save stores must NOT be elided (IR_MEM_CALLEE_SPILL == 0).
+    CHECK(count_any_mem_flags_at_pc(b.fn, OP_MEM_STORE, 1u, IR_MEM_CALLEE_SPILL) == 0u);
+    uint32_t pre_escape_cnt = 0u;
+    for (uint32_t i = 0u; i < b.fn.num_insts; ++i) {
+      const auto& ins = b.fn.insts[i];
+      if (!ins.dead && ins.op == OP_MEM_STORE && ins.pc == kBase + 4u &&
+          (ins.call_arg_flags & IR_MEM_PRE_ESCAPE_SAVE) != 0u) ++pre_escape_cnt;
+    }
+    CHECK(pre_escape_cnt > 0u);
+  }
+  // Negative: dynamic SP-derived read occurs BEFORE Call 1; Call 1 must not
+  // receive IR_CALL_BEFORE_DYNAMIC_ESCAPE and must fail closed.
+  {
+    const uint32_t words[] = {
+        0xd100c3ffu,  // sub sp, sp, #48
+        0xa9014ff4u,  // stp x20, x19, [sp, #16]
+        0xa9027bfdu,  // stp x29, x30, [sp, #32]
+        0x910083fdu,  // add x29, sp, #32
+        0x8b2063e8u,  // add x8, sp, x0
+        0xf9400109u,  // ldr x9, [x8]
+        0xf9000029u,  // str x9, [x1]
+        enc_bl(64),   // Call 1 (after dynamic SP read)
+        0xa9427bfdu,  // ldp x29, x30, [sp, #32]
+        0xa9414ff4u,  // ldp x20, x19, [sp, #16]
+        0x9100c3ffu,  // add sp, sp, #48
+        enc_ret(),
+    };
+    Built b;
+    build_unproto(b, words, 12u, true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 1u);
+    CHECK(b.table.sites[0].unprototyped_stack_args_unknown);
+    CHECK((b.fn.insts[b.table.sites[0].call_inst_id].call_arg_flags &
+           IR_CALL_BEFORE_DYNAMIC_ESCAPE) == 0u);
+  }
+}
+
 static void test_guard_hfa_window() {
   for (unsigned count : {4u, 5u}) {
     for (unsigned off : {24u, 56u, 72u}) {
@@ -7580,8 +7757,17 @@ static void test_frame_gp_alias() {
     if (mode == 6u) words[4] = enc_add_x_sp(7u, 8u);  // no trailing inputs
     IrV2Result r{};
     const auto status = recompile_x8_calls(words, r);
-    if (mode >= 2u && mode < 6u) {
+    if (mode == 2u || mode == 3u || mode == 5u) {
       CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    if (mode == 4u) {
+      // #10016, test_frame_step_execution. Multi-step entry shim keeps both BLs
+      // at the exact live entry SP, so retaining the sp+8 pointer across BL #0
+      // remains address-equivalent to the original AArch64 frame.
+      CHECK(status == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_frame_out->target = (void (*)(void))sub_"));
+      CHECK(std::strstr(r.text, "hex_step_"));
       continue;
     }
     CHECK(status == HEX_OK && r.validate.ok && r.text);
@@ -8980,7 +9166,16 @@ static void test_guard_before_frame_escape() {
     IrV2Result r{};
     const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
     if (mode) {
-      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      if (mode == 1u || mode == 4u) {
+        // #10016 (R11 B2): guard_before_escape still rejects private-copy escape / later local
+        // store, and resumable_stack_frame() now soundly handles the single live frame with
+        // final-word guard_failure_block __stack_chk_fail.
+        CHECK(status == HEX_OK && r.validate.ok && r.text);
+        CHECK(std::strstr(r.text, "hex_bank") != nullptr);
+        CHECK(std::strstr(r.text, "str x29, [sp, #32]") == nullptr);
+      } else {
+        CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      }
       if (mode == 4u) {
         // #10016, corpus 1300. A later local store triggers the
         // executable copy-back check. In Display only the first call
@@ -9284,6 +9479,1000 @@ static void test_terminal_frame_bypass() {
   CHECK(recompile_x8_calls(words, r) == HEX_ERR_UNSUPPORTED && !r.validate.ok);
 }
 
+// #10016, 1870/1871/2045. With the optional BL, X7 and Q7 must
+// come from that call. On the skip edge both must come from entry.
+// Materialize constants instead of the two global loads for execution.
+static void test_terminal_frame_bank_join() {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const uint32_t nop = 0xd503201fu;
+    uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(20u, 19u, 31u, 16u),
+        enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        0xaa0003f3u, 0xf9400400u, // MOV X19,X0; LDR X0,[X0,#8]
+        nop, enc_cbz(0u, 3), enc_bl(64), 0xf900067fu, // STR XZR,[X19,#8]
+        enc_movz(8u, 73u), nop, enc_stp_x_off(19u, 8u, 31u, 0u),
+        enc_movz(1u, 81u), enc_add_x_sp(0u, 0u), enc_bl(64),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_ldp_x_off(20u, 19u, 31u, 16u),
+        enc_add_sp(48u), enc_ret()};
+    if (mode == 1u) words[6] = enc_add_x_sp(7u, 8u);  // expose SP before join
+    if (mode == 2u) words[9] = 0xb5ffffe0u;            // CBNZ X0,BL1
+    if (mode == 3u) words[11] = 0xb90023e0u;           // STR W0,[SP,#32] overlaps saved FP
+    if (mode == 4u) words[9] = enc_ret();              // skip the terminal transfer
+    if (mode == 5u) words[6] = enc_str_x_sp(1u, 0u);   // BL1 needs its own stack
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "joined_frame";
+    in.name_len = 12u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      if (mode == 5u) {
+        // #10016 (Round 8 Agent D): terminal_frame still rejects BL1 needing its
+        // own stack (!hex_frame_out), while resumable_stack_frame soundly recovers
+        // both BL1 and BL2 at exact original SP.
+        CHECK(st == HEX_OK && r.validate.ok && r.text &&
+              std::strstr(r.text, "hex_body_joined_frame") &&
+              !std::strstr(r.text, "hex_frame_out"));
+      } else {
+        CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      }
+      continue;
+    }
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_frame_out->gp[7] = hex_gp[7]"));
+    std::string probe = R"asm(
+.text
+.globl _start, sub_100120, sub_10013C
+_start:
+  sub sp, sp, #16
+  mov x19, #19
+  mov x20, #20
+  mov x21, #0
+repeat:
+  bl setup
+  bl original
+  bl verify
+  bl setup
+  bl joined_frame
+  bl verify
+  cbnz x21, pass
+  mov x21, #1
+  b repeat
+pass:
+  mov x0, #0
+  b exit
+fail:
+  mov x0, #1
+exit:
+  mov x8, #93
+  svc #0
+setup:
+  mov x0, sp
+  str x21, [sp, #8]
+  mov x7, #7
+  movi v7.16b, #7
+  ret
+verify:
+  cmp x0, #94
+  b.ne fail
+  ldr x9, [sp, #8]
+  cbnz x9, fail
+  cmp x19, #19
+  b.ne fail
+  cmp x20, #20
+  b.ne fail
+  ret
+sub_100120:
+  mov x7, #8
+  movi v7.16b, #8
+  ret
+sub_10013C:
+  cmp sp, x0
+  b.ne fail
+  add x9, sp, #32
+  cmp x29, x9
+  b.ne fail
+  add x9, x21, #7
+  cmp x7, x9
+  b.ne fail
+  umov w10, v7.b[15]
+  cmp x10, x9
+  b.ne fail
+  cmp x8, #73
+  b.ne fail
+  cmp x1, #81
+  b.ne fail
+  ldr x9, [sp, #8]
+  cmp x9, x8
+  b.ne fail
+  mov x9, #94
+  str x9, [x0, #8]
+  ldr x0, [sp, #8]
+  ret
+original:
+)asm";
+    for (unsigned i = 0u; i < in.word_count; ++i) {
+      if (i == 8u) probe += "bl sub_100120\n";
+      else if (i == 15u) probe += "bl sub_10013C\n";
+      else probe += ".inst " + std::to_string(words[i]) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_100120");
+  }
+}
+
+// #10016, generalized multi-pair resumable frame (1656 family):
+// 2 callee-saved GP pairs (x19..x22), X8 = SP+0 (result_offset == 0),
+// 32-bit GP call arg (w1), and 3 live locals spilled across calls,
+// plus negative controls for X8/store/arg overlap, epilogue mismatch, and GP tail mutation.
+static void test_resumable_frame_general() {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_mov_x(21u, 2u),                    // 7
+        enc_str_x_sp(0u, 16u),                 // 8
+        enc_add_x_sp(8u, 0u),                  // 9  X8 = SP+0
+        0x528000E1u,                           // 10 movz w1, #7 (32-bit arg)
+        enc_bl(64),                            // 11 sub_10012C (kBase + 44 + 64 = 0x10006C)
+        enc_mov_x(0u, 19u),                    // 12
+        enc_mov_x(1u, 20u),                    // 13
+        enc_mov_x(2u, 21u),                    // 14
+        enc_add_x_sp(3u, 0u),                  // 15
+        enc_bl(64),                            // 16 sub_100140 (kBase + 64 + 64 = 0x100080)
+        enc_bl(64),                            // 17 sub_100144 (kBase + 68 + 256 = 0x100144)
+        enc_ldr_x_sp(0u, 8u),                  // 18
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 19
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 20
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 21
+        enc_add_sp(80u),                       // 22
+        enc_ret()                              // 23
+    };
+    if (mode == 1u) words[9] = enc_add_x_sp(8u, 32u);                // X8 overlaps saved x22,x21
+    if (mode == 2u) words[8] = enc_str_x_sp(0u, 32u);                // store clobbers saved x22,x21
+    if (mode == 3u) words[15] = enc_add_x_sp(3u, 32u);               // arg points into saved x22,x21
+    if (mode == 4u) words[21] = enc_ldp_x_off(22u, 21u, 31u, 16u);   // wrong epilogue
+    if (mode == 5u) words[14] = enc_mov_x(7u, 1u);                   // changed untouched GP tail
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "resume_frame_gen";
+    in.name_len = 16u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "goto hex_resume_3"));
+    std::string probe = R"asm(
+.text
+.globl _start, sub_10012C, sub_100140, sub_100144
+_start:
+  mov x23, sp
+  mov x19, #19
+  mov x20, #20
+  mov x21, #21
+  mov x22, #22
+  bl setup
+  bl original
+  bl verify
+  bl setup
+  bl resume_frame_gen
+  bl verify
+  mov x0, #0
+  b exit_probe
+setup:
+  mov x0, #11
+  mov x1, #22
+  mov x2, #33
+  mov x7, #7
+  movi v7.16b, #7
+  mov x8, #8
+  ret
+verify:
+  cmp sp, x23
+  b.ne fail
+  cmp x19, #19
+  b.ne fail
+  cmp x20, #20
+  b.ne fail
+  cmp x21, #21
+  b.ne fail
+  cmp x22, #22
+  b.ne fail
+  cmp x0, #99
+  b.ne fail
+  ret
+sub_10012C:
+  sub x9, x23, #80
+  cmp sp, x9
+  b.ne fail
+  cmp sp, x8
+  b.ne fail
+  cmp x1, #7
+  b.ne fail
+  cmp x7, #7
+  b.ne fail
+  umov w10, v7.b[15]
+  cmp x10, #7
+  b.ne fail
+  ldr x9, [sp, #16]
+  cmp x9, #11
+  b.ne fail
+  mov x9, #94
+  str x9, [x8, #8]
+  mov x7, #53
+  movi v7.16b, #41
+  mov x0, #0
+  ret
+sub_100140:
+  sub x9, x23, #80
+  cmp sp, x9
+  b.ne fail
+  cmp x0, #11
+  b.ne fail
+  cmp x1, #22
+  b.ne fail
+  cmp x2, #33
+  b.ne fail
+  cmp sp, x3
+  b.ne fail
+  cmp x7, #53
+  b.ne fail
+  umov w10, v7.b[15]
+  cmp x10, #41
+  b.ne fail
+  ldr x9, [x3, #8]
+  cmp x9, #94
+  b.ne fail
+  mov x9, #99
+  str x9, [sp, #8]
+  mov x0, #0
+  ret
+sub_100144:
+  ldr x9, [sp, #8]
+  cmp x9, #99
+  b.ne fail
+  ret
+fail:
+  mov x0, #1
+exit_probe:
+  mov x8, #93
+  svc #0
+original:
+)asm";
+    for (unsigned i = 0u; i < in.word_count; ++i) {
+      if (i == 11u) probe += "bl sub_10012C\n";
+      else if (i == 16u) probe += "bl sub_100140\n";
+      else if (i == 17u) probe += "bl sub_100144\n";
+      else probe += ".inst " + std::to_string(words[i]) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_10012C");
+  }
+}
+
+// #10016, 2368 family. All three callees see one stack. The first
+// retains X0 and mutates a second slot. The next consumes both and
+// returns through X8. The last checks that result before the reload.
+
+// #10016, generalized resumable frame with CEXPR_CAST wrapping CEXPR_CALL and
+// direct function-pointer-cast callee (2417/2478 family):
+// Call 1 returns a GP2 pair (x0, x1 -> hex_ret_gp2_t direct cast callee),
+// Call 2 calls the same symbol as a pointer return, and Call 3 checks the shared frame.
+static void test_resumable_frame_cast_call() {
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_mov_x(21u, 2u),                    // 7
+        enc_str_x_sp(0u, 16u),                 // 8
+        enc_add_x_sp(8u, 0u),                  // 9  X8 = SP+0
+        0x528000E1u,                           // 10 movz w1, #7
+        enc_bl(64),                            // 11 sub_10012C (GP2 ret: x0, x1)
+        0x8B010015u,                           // 12 add x21, x0, x1
+        enc_mov_x(0u, 19u),                    // 13
+        enc_mov_x(1u, 20u),                    // 14
+        enc_mov_x(2u, 21u),                    // 15
+        enc_add_x_sp(3u, 0u),                  // 16
+        enc_bl(58),                            // 17 sub_10012C (same target, ptr ret)
+        0xF9400016u,                           // 18 ldr x22, [x0]
+        0xF9400400u,                           // 19 ldr x0, [x0, #8]
+        0x8B160000u,                           // 20 add x0, x0, x22
+        enc_str_x_sp(0u, 8u),                  // 21
+        enc_bl(64),                            // 22 sub_100158
+        enc_ldr_x_sp(0u, 8u),                  // 23
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 24
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 25
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 26
+        enc_add_sp(80u),                       // 27
+        enc_ret()                              // 28
+    };
+    if (mode == 1u) words[9] = enc_add_x_sp(8u, 32u);                // X8 overlaps saved x22,x21
+    if (mode == 2u) words[26] = enc_ldp_x_off(22u, 21u, 31u, 16u);   // wrong epilogue
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "resume_cast_call";
+    in.name_len = 16u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "goto hex_resume_3"));
+    CHECK(std::strstr(r.text, "hex_ret_gp2_t"));
+    std::string probe = R"asm(
+.data
+.align 3
+cell:
+  .quad 40
+  .quad 37
+.text
+.globl _start, sub_10012C, sub_100158
+_start:
+  mov x23, sp
+  mov x19, #19
+  mov x20, #20
+  mov x21, #21
+  mov x22, #22
+  bl setup
+  bl original
+  bl verify
+  bl setup
+  bl resume_cast_call
+  bl verify
+  mov x0, #0
+  b exit_probe
+setup:
+  adrp x0, cell
+  add x0, x0, :lo12:cell
+  mov x1, #22
+  mov x2, #33
+  mov x7, #7
+  movi v7.16b, #7
+  mov x8, #8
+  ret
+verify:
+  cmp sp, x23
+  b.ne fail
+  cmp x19, #19
+  b.ne fail
+  cmp x20, #20
+  b.ne fail
+  cmp x21, #21
+  b.ne fail
+  cmp x22, #22
+  b.ne fail
+  cmp x0, #77
+  b.ne fail
+  ret
+sub_10012C:
+  mov x1, #5
+  ret
+sub_100158:
+  cmp x0, #77
+  b.ne fail
+  ldr x9, [sp, #8]
+  cmp x9, #77
+  b.ne fail
+  ret
+fail:
+  mov x0, #1
+exit_probe:
+  mov x8, #93
+  svc #0
+original:
+)asm";
+    for (unsigned i = 0u; i < in.word_count; ++i) {
+      if (i == 11u || i == 17u) probe += "bl sub_10012C\n";
+      else if (i == 22u) probe += "bl sub_100158\n";
+      else probe += ".inst " + std::to_string(words[i]) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_10012C");
+  }
+}
+
+// #10016, corpus 1406. A caller that reads Q0..Q3 and one that
+// reads X0:X1 can use the same untyped wrapper. Resuming private C
+// after BLR would overwrite part of the machine return value.
+static void test_opaque_terminal_result() {
+  for (unsigned mode = 0u; mode < 7u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0xf9400008u, enc_str_x_sp(8u, 0u), 0xfd400400u, 0xfd0007e0u,  // LDR/STR D0
+        enc_str_x_sp(0u, 32u), 0x3900a3e2u, enc_add_x_sp(0u, 0u), enc_bl(64),
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret(), 0u};
+    unsigned count = 14u;
+    if (mode == 1u) words[11] = enc_ldp_x_off(29u, 30u, 31u, 32u);
+    if (mode == 2u) words[12] = enc_add_sp(48u);
+    if (mode == 3u) words[13] = 0xd65f0260u;  // RET X19
+    if (mode == 4u) words[2] = enc_add_x_sp(29u, 32u);
+    if (mode == 5u) words[8] = enc_str_x_sp(2u, 48u);
+    if (mode == 6u) {
+      for (unsigned i = count++; i > 11u; --i) words[i] = words[i - 1u];
+      words[11] = 0x1e602800u;  // FADD D0,D0,D0 changes the FP result
+    }
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = "opaque_wrapper";
+    in.name_len = 14u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok && !r.text);
+      continue;
+    }
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(!std::strstr(r.text, "int64_t opaque_wrapper("));
+    CHECK(!std::strstr(r.text, "goto hex_resume_"));
+    std::string probe = R"asm(
+.data
+.balign 16
+args: .quad 89, 37
+.text
+.globl _start, sub_100128
+_start:
+  mov x21, sp
+  mov x29, #29
+  adr x0, args
+  mov x2, #17
+  bl original
+  bl check
+  adr x0, args
+  mov x2, #17
+  bl opaque_wrapper
+  bl check
+  mov x0, #0
+  b finish
+check:
+  cmp sp, x21
+  b.ne fail
+  cmp x29, #29
+  b.ne fail
+  cmp x0, #43
+  b.ne fail
+  cmp x1, #97
+  b.ne fail
+  movi v4.16b, #21
+  eor v0.16b, v0.16b, v4.16b
+  movi v4.16b, #22
+  eor v1.16b, v1.16b, v4.16b
+  movi v4.16b, #23
+  eor v2.16b, v2.16b, v4.16b
+  movi v4.16b, #24
+  eor v3.16b, v3.16b, v4.16b
+  orr v0.16b, v0.16b, v1.16b
+  orr v2.16b, v2.16b, v3.16b
+  orr v0.16b, v0.16b, v2.16b
+  umaxv b0, v0.16b
+  umov w9, v0.b[0]
+  cbnz w9, fail
+  ret
+sub_100128:
+  sub x9, x21, #64
+  cmp sp, x9
+  b.ne fail
+  cmp x0, x9
+  b.ne fail
+  cmp x8, #89
+  b.ne fail
+  fmov x9, d0
+  cmp x9, #37
+  b.ne fail
+  ldrb w9, [sp,#40]
+  cmp w9, #17
+  b.ne fail
+  mov x0, #43
+  mov x1, #97
+  movi v0.16b, #21
+  movi v1.16b, #22
+  movi v2.16b, #23
+  movi v3.16b, #24
+  ret
+fail:
+  mov x0, #1
+finish:
+  mov x8, #93
+  svc #0
+original:
+)asm";
+    for (unsigned i = 0u; i < count; ++i) {
+      if (i == 10u) probe += "bl sub_100128\n";
+      else probe += ".inst " + std::to_string(words[i]) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_100128");
+  }
+}
+
+// #10016, reduced from 1955. The optional release replaces all six
+// possible result registers. Neither call has a known return type.
+static void test_opaque_joined_result() {
+  for (unsigned mode = 0u; mode < 10u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(20u, 19u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0x3dc00020u, enc_add_x_sp(1u, 0u), enc_add_x_sp(8u, 0u), enc_bl(64),
+        0x39c05fe8u, 0x36f80068u,  // LDRSB W8,[SP,#23] / TBZ W8,#31,restore
+        enc_ldr_x_sp(0u, 0u), enc_bl(64), enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(20u, 19u, 31u, 32u), enc_add_sp(64u), enc_ret(), 0u};
+    unsigned count = 16u;
+    if (mode == 1u) words[6] = enc_add_x_sp(8u, 32u);  // X8 aliases saved pair
+    if (mode == 2u) words[12] = enc_ldp_x_off(29u, 30u, 31u, 32u);
+    if (mode == 3u) words[14] = enc_add_sp(48u);
+    if (mode == 4u) words[15] = 0xd65f0260u;  // RET X19
+    if (mode == 5u) words[7] = 0xb40000a0u;   // direct path to RET without BL
+    if (mode == 6u) words[3] = enc_add_x_sp(29u, 32u);
+    if (mode == 7u) words[7] = 0xd503201fu;   // no BL on the skip path
+    if (mode == 8u || mode == 9u) {
+      for (unsigned i = count++; i > 12u; --i) words[i] = words[i - 1u];
+      words[12] = mode == 8u ? enc_mov_x(1u, 2u) : 0x1e602800u;  // change X1 or D0
+    }
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = "joined_wrapper";
+    in.name_len = 14u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok && !r.text);
+      continue;
+    }
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(!std::strstr(r.text, "int64_t joined_wrapper("));
+    std::string probe = R"asm(
+.data
+.balign 16
+args: .quad 31, 47
+.text
+.globl _start, sub_10011C, sub_10012C
+_start:
+  mov x21, sp
+  mov x29, #29
+  mov x22, #0
+again:
+  mov x0, x22
+  adr x1, args
+  bl original
+  bl check
+  mov x0, x22
+  adr x1, args
+  bl joined_wrapper
+  bl check
+  eor x22, x22, #1
+  cbnz x22, again
+  mov x0, #0
+  b finish
+sub_10011C:
+  cmp sp, x8
+  b.ne fail
+  cmp x1, x8
+  b.ne fail
+  umov x9, v0.d[1]
+  cmp x9, #47
+  b.ne fail
+  neg w9, w0
+  strb w9, [x8,#23]
+  mov x9, #71
+  str x9, [x8]
+  mov x0, #11
+  b result
+sub_10012C:
+  cmp x0, #71
+  b.ne fail
+  mov w9, #-1
+  cmp x8, x9
+  b.ne fail
+  mov x0, #12
+result:
+  add x1, x0, #13
+  dup v0.2d, x0
+  dup v1.2d, x1
+  neg v2.2d, v0.2d
+  neg v3.2d, v1.2d
+  ret
+check:
+  cmp sp, x21
+  b.ne fail
+  cmp x29, #29
+  b.ne fail
+  add x9, x22, #11
+  cmp x0, x9
+  b.ne fail
+  add x9, x9, #13
+  cmp x1, x9
+  b.ne fail
+  dup v4.2d, x0
+  dup v5.2d, x1
+  neg v6.2d, v4.2d
+  neg v7.2d, v5.2d
+  eor v0.16b, v0.16b, v4.16b
+  eor v1.16b, v1.16b, v5.16b
+  eor v2.16b, v2.16b, v6.16b
+  eor v3.16b, v3.16b, v7.16b
+  orr v0.16b, v0.16b, v1.16b
+  orr v2.16b, v2.16b, v3.16b
+  orr v0.16b, v0.16b, v2.16b
+  umaxv b0, v0.16b
+  umov w9, v0.b[0]
+  cbnz w9, fail
+  ret
+fail:
+  mov x0, #1
+finish:
+  mov x8, #93
+  svc #0
+original:
+)asm";
+    for (unsigned i = 0u; i < count; ++i) {
+      if (i == 7u) probe += "bl sub_10011C\n";
+      else if (i == 11u) probe += "bl sub_10012C\n";
+      else probe += ".inst " + std::to_string(words[i]) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_10011C");
+  }
+}
+
+// #10016, 593 and 1726. Exercise both wrappers through the public entry.
+static void check_receiver_wrapper(const uint32_t* words, unsigned count, bool positive,
+                                   const char* probe, const char* first) {
+  hex::Arena out, scratch;
+  out.init_fixed(g_site_buf, sizeof(g_site_buf));
+  scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = count;
+  in.base_addr = kBase;
+  in.name = "receiver_wrapper";
+  in.name_len = 16u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result r{};
+  const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+  if (!positive) {
+    CHECK(status == HEX_ERR_UNSUPPORTED && !r.text && !r.validate.ok);
+    return;
+  }
+  CHECK(status == HEX_OK && r.text && r.validate.ok);
+  CHECK(!std::strstr(r.text, "if (0 == 0)"));
+  run_entry_probe(r.text, probe, false, first);
+}
+
+static void test_stack_receiver_copy() {
+  for (unsigned mode = 0u; mode < 10u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(96u), enc_str_x_sp(20u, 64u), enc_stp_x_off(29u, 30u, 31u, 80u),
+        enc_add_x_sp(29u, 80u), 0xad400680u, 0xad0007e0u,  // copy Q0, Q1
+        0x3dc00a80u, 0x3d800be0u, 0xf9401a88u, enc_str_x_sp(8u, 48u),
+        enc_add_x_sp(20u, 0u), enc_bl(128), enc_ldp_x_off(29u, 30u, 31u, 80u),
+        enc_ldr_x_sp(20u, 64u), enc_add_sp(96u), enc_ret()};
+    if (mode == 1u) words[10] = enc_add_x_sp(20u, 8u);
+    if (mode == 2u) words[11] = 0xd63f0100u;  // BLR X8
+    if (mode == 3u) words[14] = enc_add_sp(80u);
+    if (mode == 4u) words[9] = enc_str_x_sp(8u, 64u);
+    if (mode == 5u) {
+      words[1] = enc_str_x_sp(19u, 64u);
+      words[13] = enc_ldr_x_sp(19u, 64u);
+    }
+    if (mode == 6u) words[15] = 0xd65f0260u;  // RET X19
+    if (mode == 7u) words[7] = 0x3d800fe0u;  // shifted Q store
+    if (mode == 8u) words[5] = 0xad0107e0u;  // shifted pair
+    if (mode == 9u) words[4] = 0xad400660u;  // load from X19
+    check_receiver_wrapper(words, 16u, !mode, R"asm(
+.data
+.balign 16
+obj: .quad 1,2,3,4,5,6,7
+.text
+.globl _start, sub_10022C
+_start:
+  mov x23, sp
+  adr x20, obj
+  bl receiver_wrapper
+  cmp sp, x23
+  b.ne bad
+  adr x9, obj
+  cmp x20, x9
+  b.ne bad
+  cmp x0, #101
+  b.ne bad
+  cmp x3, #103
+  b.ne bad
+  umov x9, v3.d[1]
+  cmp x9, #105
+  b.ne bad
+  mov x0, #0
+  b done
+sub_10022C:
+  cmp sp, x20
+  b.ne bad
+  cmp x8, #7
+  b.ne bad
+  ldr x9, [x20,#24]
+  cmp x9, #4
+  b.ne bad
+  umov x9, v0.d[1]
+  cmp x9, #6
+  b.ne bad
+  mov x0, #101
+  mov x3, #103
+  mov x9, #105
+  dup v3.2d, x9
+  ret
+bad:
+  mov x0, #1
+done:
+  mov x8, #93
+  svc #0
+)asm", "sub_10022C");
+  }
+}
+
+static void test_resumed_error_channel() {
+  for (unsigned mode = 0u; mode < 8u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(368u), enc_stp_x_off(22u, 21u, 31u, 320u),
+        enc_stp_x_off(20u, 19u, 31u, 336u), enc_stp_x_off(29u, 30u, 31u, 352u),
+        enc_add_x_sp(29u, 352u), enc_add_x_sp(19u, 96u), 0xad400680u, 0xad050660u,
+        enc_bl(128), enc_add_x_sp(0u, 16u), 0xd10183b4u, 0xd2800015u,  // X20=FP-96, X21=0
+        enc_bl(128), 0xb4000075u, enc_mov_x(0u, 21u), enc_bl(128),
+        0xad4087e0u, enc_add_x_sp(20u, 96u), enc_bl(128),
+        enc_ldp_x_off(29u, 30u, 31u, 352u), enc_ldp_x_off(20u, 19u, 31u, 336u),
+        enc_ldp_x_off(22u, 21u, 31u, 320u), enc_add_sp(368u), enc_ret()};
+    if (mode == 1u) words[13] = 0xb5000075u;  // CBNZ inverts error edge
+    if (mode == 2u) words[14] = enc_mov_x(1u, 21u);
+    if (mode == 3u) words[10] = 0xd10023b4u;  // X20 points at a save
+    if (mode == 4u) words[17] = enc_add_x_sp(20u, 320u);
+    if (mode == 5u) words[14] = enc_mov_x(0u, 22u);
+    if (mode == 6u) words[10] = 0xd10703b4u;  // outside the frame
+    if (mode == 7u) words[14] = 0xaa1507e0u;  // shifted error value
+    check_receiver_wrapper(words, 24u, !mode, R"asm(
+.data
+.balign 16
+obj: .quad 1,2,3,4
+.text
+.globl _start, sub_100220, sub_100230, sub_10023C, sub_100248
+_start:
+  mov x23, sp
+  mov x24, #0
+again:
+  adr x20, obj
+  mov x21, #17
+  bl receiver_wrapper
+  cmp sp, x23
+  b.ne bad
+  cmp x21, #17
+  b.ne bad
+  adr x9, obj
+  cmp x20, x9
+  b.ne bad
+  add x9, x24, #11
+  cmp x0, x9
+  b.ne bad
+  eor x24, x24, #1
+  cbnz x24, again
+  mov x0, #0
+  b done
+sub_100220:
+  ret
+sub_100230:
+  add x9, sp, #256
+  cmp x20, x9
+  b.ne bad
+  cbnz x21, bad
+  stp xzr, xzr, [x0]
+  stp xzr, xzr, [x0,#16]
+  mov x0, #11
+  cbz x24, success
+  mov x21, #73
+success:
+  ret
+sub_10023C:
+  cbz x24, bad
+  cmp x0, #73
+  b.ne bad
+  mov x0, #12
+  ret
+sub_100248:
+  add x9, sp, #96
+  cmp x20, x9
+  b.ne bad
+  ret
+bad:
+  mov x0, #1
+done:
+  mov x8, #93
+  svc #0
+)asm", "sub_100220");
+  }
+}
+
+static void test_resumable_frame() {
+  for (unsigned mode = 0u; mode < 10u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(96u), enc_stp_x_off(20u, 19u, 31u, 64u),
+        enc_stp_x_off(29u, 30u, 31u, 80u), enc_add_x_sp(29u, 80u),
+        enc_cbz(0u, 13), enc_mov_x(19u, 0u), enc_str_x_sp(0u, 32u),
+        enc_add_x_sp(0u, 8u), enc_bl(64), enc_add_x_sp(8u, 48u),
+        enc_add_x_sp(0u, 32u), enc_add_x_sp(1u, 8u), enc_bl(64),
+        enc_mov_x(0u, 19u), enc_add_x_sp(1u, 48u), enc_bl(64),
+        enc_ldr_x_sp(0u, 56u), enc_ldp_x_off(29u, 30u, 31u, 80u),
+        enc_ldp_x_off(20u, 19u, 31u, 64u), enc_add_sp(96u), enc_ret()};
+    if (mode == 1u) words[5] = enc_mov_x(19u, 1u);     // different retained input
+    if (mode == 2u) words[9] = enc_add_x_sp(8u, 64u);  // result in saved pair
+    if (mode == 3u) words[3] = enc_add_x_sp(29u, 64u);
+    if (mode == 4u) words[17] = enc_ldp_x_off(29u, 30u, 31u, 64u);
+    if (mode == 5u) words[6] = enc_str_x_sp(0u, 64u); // clobbers saved X20
+    if (mode == 6u) words[11] = enc_mov_x(7u, 1u);    // changed bank suffix
+    if (mode == 7u) words[11] = enc_mov_x(1u, 20u);
+    if (mode == 8u) words[13] = enc_mov_x(0u, 20u);
+    if (mode == 9u) words[7] = enc_add_x_sp(0u, 64u);
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "resume_frame";
+    in.name_len = 12u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "goto hex_resume_3"));
+    std::string probe = R"asm(
+.text
+.globl _start, sub_100120, sub_100130, sub_10013C
+_start:
+  mov x21, sp
+  mov x19, #19
+  mov x20, #20
+  mov x22, #0
+again:
+  bl setup
+  bl original
+  bl verify
+  bl setup
+  bl resume_frame
+  bl verify
+  cbnz x22, done
+  mov x22, #1
+  b again
+setup:
+  mov x0, x22
+  mov x7, #7
+  movi v7.16b, #7
+  mov x8, #8
+  ret
+verify:
+  cmp sp, x21
+  b.ne fail
+  cmp x19, #19
+  b.ne fail
+  cmp x20, #20
+  b.ne fail
+  mov x9, #94
+  mul x9, x9, x22
+  cmp x0, x9
+  b.ne fail
+  ret
+sub_100120:
+  sub x9, x21, #96
+  cmp sp, x9
+  b.ne fail
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne fail
+  cmp x8, #8
+  b.ne fail
+  cmp x7, #7
+  b.ne fail
+  ldr x9, [sp,#32]
+  cmp x9, #1
+  b.ne fail
+  str x0, [sp,#32]
+  mov x7, #53
+  movi v7.16b, #41
+  str x7, [x0]
+  sub sp, sp, #224
+  stp xzr, xzr, [sp,#80]
+  add sp, sp, #224
+  ret
+sub_100130:
+  add x9, sp, #48
+  cmp x8, x9
+  b.ne fail
+  ldr x9, [x0]
+  cmp x9, x1
+  b.ne fail
+  ldr x9, [x1]
+  cmp x9, x7
+  b.ne fail
+  umov w10, v7.b[15]
+  add x9, x9, x10
+  str x9, [x8,#8]
+  mov x8, #82
+  ret
+sub_10013C:
+  cmp x8, #82
+  b.ne fail
+  cmp x0, #1
+  b.ne fail
+  ldr x9, [x1,#8]
+  cmp x9, #94
+  b.ne fail
+  mov x0, #0
+  ret
+fail:
+  mov x0, #1
+  b exit_probe
+done:
+  mov x0, #0
+exit_probe:
+  mov x8, #93
+  svc #0
+original:
+)asm";
+    for (unsigned i = 0u; i < in.word_count; ++i) {
+      if (i == 8u) probe += "bl sub_100120\n";
+      else if (i == 12u) probe += "bl sub_100130\n";
+      else if (i == 15u) probe += "bl sub_10013C\n";
+      else probe += ".inst " + std::to_string(words[i]) + "\n";
+    }
+    run_entry_probe(r.text, probe.c_str(), false, "sub_100120");
+  }
+}
+
 // #10016, corpus 1038. A conditional store precedes a common
 // prologue. Only the returning block allocates the outgoing frame.
 static void test_terminal_frame_after_branch() {
@@ -9373,6 +10562,403 @@ original:
   run_entry_probe(r.text, probe.c_str(), false, "sub_10003C");
   for (uint32_t load : {enc_ldr_x_sp(0u, 0u), enc_ldr_x_sp(0u, 16u), 0xf9400000u}) {
     words[11] = load;  // Different slot, saved frame record or returned address.
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(words, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+}
+
+// #10016, corpus 1704, 1555, 1427, 1708. Multi-step single-block entry frame
+// shim: preserves the exact live entry SP and X0..X8/Q0..Q7 across sequential
+// direct BLs when no non-const SSA value crosses a call and X19..X28 are unmodified.
+static void test_frame_step_execution() {
+  // sub sp,#32; stp x29,x30,[sp,#16]; add x29,sp,#16;
+  // str x0,[sp,#8]; add x0,sp,#8; bl +36 (sub_100038);
+  // ldr x1,[sp,#8]; bl +48 (sub_10004C);
+  // ldp x29,x30,[sp,#16]; add sp,sp,#32; ret
+  const uint32_t words[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      enc_str_x_sp(0u, 8u), enc_add_x_sp(0u, 8u), enc_bl(9),
+      enc_ldr_x_sp(1u, 8u), enc_bl(12),
+      enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words, r, nullptr, kBase, "step_entry") == HEX_OK && r.validate.ok && r.text);
+  CHECK(std::strstr(r.text, "hex_step_step_entry_1"));
+  CHECK(std::strstr(r.text, "hex_frame_out->target = (void (*)(void))sub_100038"));
+  CHECK(std::strstr(r.text, "hex_frame_out->target = (void (*)(void))sub_10004C"));
+
+  // Display-mode invariance: Display mode must not emit entry frame shims or hex_step_*.
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs din{};
+    din.words = words;
+    din.word_count = sizeof(words) / sizeof(words[0]);
+    din.base_addr = kBase;
+    din.name = "step_entry";
+    din.name_len = 10u;
+    din.abi_variant = Arm64AbiVariant::DARWIN_ARM64;
+    din.output_intent = IrV2OutputIntent::Display;
+    IrV2Result dr{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, din, &dr) == HEX_OK && dr.text);
+    CHECK(!std::strstr(dr.text, "hex_step_") && !std::strstr(dr.text, "hex_frame_out"));
+  }
+
+  // End-to-end QEMU-AArch64 probe: verify exact SP identity across both BLs,
+  // stack slot mutation by call 1 read by step 1, X0 chaining, and X2/X8 preservation.
+  std::string probe = R"asm(
+.text
+.globl _start, sub_100038, sub_10004C
+_start:
+  mov x0, #41
+  mov x2, #17
+  mov x8, #0
+  bl original
+  cmp x0, #151
+  b.ne 1f
+  mov x0, #41
+  mov x2, #17
+  mov x8, #0
+  bl step_entry
+  cmp x0, #151
+  b.ne 1f
+  mov x0, #0
+  b 2f
+1: mov x0, #1
+2: mov x8, #93
+  svc #0
+sub_100038:
+  // Expect x0 == sp + 8, *(x0) == 41, x2 == 17, x8 == 0
+  cbnz x8, 1b
+  cmp x2, #17
+  b.ne 1b
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne 1b
+  ldr x10, [x0]
+  cmp x10, #41
+  b.ne 1b
+  // Mutate stack slot [sp+8] = 93 and return x0 = 58, x2 = 19, x8 = 3
+  mov x10, #93
+  str x10, [x0]
+  mov x0, #58
+  mov x2, #19
+  mov x8, #3
+  ret
+sub_10004C:
+  // Expect x0 == 58 (chained from call 1), x1 == 93 (reloaded from [sp+8]),
+  // x2 == 19 (preserved from call 1), x8 == 3 (preserved from call 1),
+  // and sp + 8 holds 93.
+  cmp x0, #58
+  b.ne 1b
+  cmp x1, #93
+  b.ne 1b
+  cmp x2, #19
+  b.ne 1b
+  cmp x8, #3
+  b.ne 1b
+  ldr x10, [sp, #8]
+  cmp x10, #93
+  b.ne 1b
+  add x0, x0, x1
+  ret
+original:
+)asm";
+  for (uint32_t word : words) {
+    if (word == enc_bl(9)) probe += "bl sub_100038\n";
+    else if (word == enc_bl(12)) probe += "bl sub_10004C\n";
+    else probe += ".inst " + std::to_string(word) + "\n";
+  }
+  run_entry_probe(r.text, probe.c_str(), false, "sub_100038");
+
+  // Negative control 1: modifying callee-saved X20 before BL #1 (like 759) must fail closed.
+  {
+    const uint32_t bad_x20[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(0u, 8u), enc_add_x_sp(0u, 8u), enc_bl(9),
+        enc_add_x_sp(20u, 0u), enc_bl(12),
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(bad_x20, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+  // Negative control 2: X8 pointed to stack before BL #0 (like 1589) must fail closed.
+  {
+    const uint32_t bad_x8[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(0u, 8u), enc_add_x_sp(8u, 8u), enc_bl(9),
+        enc_ldr_x_sp(1u, 8u), enc_bl(12),
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(bad_x8, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+  // Negative control 3: post-last-call arithmetic (add x0, x0, #1) must fail closed.
+  {
+    const uint32_t bad_post[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(0u, 8u), enc_add_x_sp(0u, 8u), enc_bl(9),
+        enc_ldr_x_sp(1u, 8u), enc_bl(12), 0x91000400u,  // add x0, x0, #1
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(bad_post, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+
+  // Multi-step frame shim ending in a restored direct tailcall (like corpus 1428):
+  // sub sp,#32; stp x29,x30,[sp,#16]; add x29,sp,#16;
+  // str x0,[sp,#8]; add x0,sp,#8; bl +36 (sub_100038);
+  // ldr x1,[sp,#8]; ldp x29,x30,[sp,#16]; add sp,sp,#32; b +40 (sub_10004C)
+  {
+    const uint32_t tail_words[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(0u, 8u), enc_add_x_sp(0u, 8u), enc_bl(9),
+        enc_ldr_x_sp(1u, 8u), enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u),
+        0x1400000au};  // b +40 -> 0x100024 + 40 = 0x10004C
+    IrV2Result tr{};
+    CHECK(recompile_x8_calls(tail_words, tr, nullptr, kBase, "step_tail_entry") == HEX_OK &&
+          tr.validate.ok && tr.text);
+    CHECK(std::strstr(tr.text, "hex_step_step_tail_entry_1"));
+    CHECK(std::strstr(tr.text, "br x16"));
+    std::string tprobe = R"asm(
+.text
+.globl _start, sub_100038, sub_10004C
+_start:
+  mov x0, #41
+  mov x2, #17
+  mov x8, #0
+  bl original_tail
+  cmp x0, #151
+  b.ne 1f
+  mov x0, #41
+  mov x2, #17
+  mov x8, #0
+  bl step_tail_entry
+  cmp x0, #151
+  b.ne 1f
+  mov x0, #0
+  b 2f
+1: mov x0, #1
+2: mov x8, #93
+  svc #0
+sub_100038:
+  cbnz x8, 1b
+  cmp x2, #17
+  b.ne 1b
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne 1b
+  ldr x10, [x0]
+  cmp x10, #41
+  b.ne 1b
+  mov x10, #93
+  str x10, [x0]
+  mov x0, #58
+  mov x2, #19
+  mov x8, #3
+  ret
+sub_10004C:
+  cmp x0, #58
+  b.ne 1b
+  cmp x1, #93
+  b.ne 1b
+  cmp x2, #19
+  b.ne 1b
+  cmp x8, #3
+  b.ne 1b
+  add x0, x0, x1
+  ret
+original_tail:
+)asm";
+    for (uint32_t word : tail_words) {
+      if (word == enc_bl(9)) tprobe += "bl sub_100038\n";
+      else if (word == 0x1400000au) tprobe += "b sub_10004C\n";
+      else tprobe += ".inst " + std::to_string(word) + "\n";
+    }
+    run_entry_probe(tr.text, tprobe.c_str(), false, "sub_100038");
+  }
+}
+
+// #10016, corpus 1725, 1723, 1532: Single-call terminal frame with 1..4
+// prepared 128-bit Q0..Q3 loads (Q{k}..Q7 untouched entry vectors) and
+// optional post-BL `and w0, w0, #1` epilogue. Reject non-bool mask,
+// non-128-bit scalar vector load, or extra post-call memory op.
+
+// #10016, corpus 3465: Single-call frame-pointer function with complete
+// preceding full-word initialization below FP/LR and a pure post-BL epilogue
+// reading only the live stack_frame and/or the call's X0 return value.
+// Negative controls: incomplete pre-BL frame init (test_opaque_stack_window),
+// pre-BL SSA value crossing the call, and post-BL read of the FP/LR record.
+static void test_frame_epilogue_execution() {
+  // sub sp,#32; stp x29,x30,[sp,#16]; add x29,sp,#16;
+  // stp x0,x1,[sp]; mov x0,sp; bl +44 (sub_100040);
+  // ldp x8,x9,[sp]; eor x8,x8,x9; add x0,x0,x8;
+  // ldp x29,x30,[sp,#16]; add sp,sp,#32; ret
+  const uint32_t words[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      enc_stp_x_off(0u, 1u, 31u, 0u), enc_add_x_sp(0u, 0u), enc_bl(11),
+      enc_ldp_x_off(8u, 9u, 31u, 0u), 0xca090108u, 0x8b080000u,
+      enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words, r, nullptr, kBase, "epilogue_entry") == HEX_OK &&
+        r.validate.ok && r.text);
+  CHECK(std::strstr(r.text, "hex_epilogue_epilogue_entry"));
+  CHECK(std::strstr(r.text, "hex_frame_out->target = (void (*)(void))sub_100040"));
+
+  // Display-mode invariance: Display mode must not emit hex_epilogue_ or hex_frame_out.
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs din{};
+    din.words = words;
+    din.word_count = sizeof(words) / sizeof(words[0]);
+    din.base_addr = kBase;
+    din.name = "epilogue_entry";
+    din.name_len = 14u;
+    din.abi_variant = Arm64AbiVariant::AAPCS64;
+    din.output_intent = IrV2OutputIntent::Display;
+    IrV2Result dr{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, din, &dr) == HEX_OK && dr.text);
+    CHECK(!std::strstr(dr.text, "hex_epilogue_") && !std::strstr(dr.text, "hex_frame_out"));
+  }
+
+  // End-to-end QEMU-AArch64 probe: verify exact live SP identity, stack mutation
+  // by sub_100040, X0 chaining + post-BL epilogue arithmetic, and FP preservation.
+  std::string probe = R"asm(
+.text
+.globl _start, sub_100040
+_start:
+  mov x0, #0x15
+  mov x1, #0x2a
+  bl original
+  mov x19, x0
+  mov x0, #0x15
+  mov x1, #0x2a
+  bl epilogue_entry
+  cmp x0, x19
+  b.ne 1f
+  // Expected: callee writes [sp]=0x33, [sp+8]=0x55, returns x0=100;
+  // epilogue computes 100 + (0x33 ^ 0x55) = 100 + 0x66 = 202.
+  cmp x0, #202
+  b.ne 1f
+  mov x0, #0
+  b 2f
+1: mov x0, #1
+2: mov x8, #93
+  svc #0
+sub_100040:
+  mov x9, sp
+  cmp x0, x9
+  b.ne 1b
+  ldp x9, x10, [x0]
+  cmp x9, #0x15
+  b.ne 1b
+  cmp x10, #0x2a
+  b.ne 1b
+  mov x9, #0x33
+  mov x10, #0x55
+  stp x9, x10, [x0]
+  mov x0, #100
+  ret
+original:
+)asm";
+  for (uint32_t word : words) {
+    if (word == enc_bl(11)) probe += "bl sub_100040\n";
+    else probe += ".inst " + std::to_string(word) + "\n";
+  }
+  run_entry_probe(r.text, probe.c_str(), false, "sub_100040");
+
+  // Negative control 1: incomplete pre-BL frame initialization (SP+0 unwritten)
+  // must fail closed (test_opaque_stack_window invariant).
+  {
+    const uint32_t bad_uninit[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(1u, 8u), enc_add_x_sp(0u, 8u), enc_bl(11),
+        enc_ldp_x_off(8u, 9u, 31u, 0u), 0xca090108u, 0x8b080000u,
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(bad_uninit, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+
+  // Negative control 2: pre-BL SSA value (x2) crossing BL into epilogue must fail closed.
+  {
+    const uint32_t bad_cross[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_stp_x_off(0u, 1u, 31u, 0u), enc_add_x_sp(0u, 0u), enc_bl(11),
+        enc_ldp_x_off(8u, 9u, 31u, 0u), 0xca090108u, 0x8b020100u,
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(bad_cross, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+
+  // Negative control 3: post-BL load touching the saved FP/LR frame record must fail closed.
+  {
+    const uint32_t bad_rec[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_stp_x_off(0u, 1u, 31u, 0u), enc_add_x_sp(0u, 0u), enc_bl(11),
+        enc_ldp_x_off(8u, 9u, 31u, 16u), 0xca090108u, 0x8b080000u,
+        enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(bad_rec, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+}
+
+static void test_terminal_frame_prepared_vectors() {
+  // Positive: prepared Q0, Q1 (128-bit LDP) + X0=SP + post-BL `and w0, w0, #1`.
+  {
+    const uint32_t words[] = {
+        0xd101c3ffu,  // sub sp, sp, #112
+        0xa9067bfdu,  // stp x29, x30, [sp, #96]
+        0x910183fdu,  // add x29, sp, #96
+        0xad400400u,  // ldp q0, q1, [x0]
+        0xad0007e0u,  // stp q0, q1, [sp]
+        0x910003e0u,  // mov x0, sp
+        enc_bl(20),   // bl callee
+        0x12000000u,  // and w0, w0, #1
+        0xa9467bfdu,  // ldp x29, x30, [sp, #96]
+        0x9101c3ffu,  // add sp, sp, #112
+        enc_ret(),
+    };
+    IrV2Result r{};
+    CHECK(recompile_x8_calls(words, r, nullptr, kBase, "vec_bool_entry") == HEX_OK && r.validate.ok);
+    CHECK(std::strstr(r.text, "and w0, w0, #1"));
+    CHECK(std::strstr(r.text, "hex_frame_out->lo.v0 ="));
+    CHECK(std::strstr(r.text, "hex_frame_out->lo.v1 ="));
+    CHECK(std::strstr(r.text, "hex_frame_out->lo.v2 = in_q0_q3.v2"));
+    CHECK(std::strstr(r.text, "in_sp") == nullptr);
+  }
+  // Negative 1: wrong post-call mask `and w0, w0, #3` (not bool mask #1).
+  {
+    const uint32_t words[] = {
+        0xd101c3ffu, 0xa9067bfdu, 0x910183fdu,
+        0xad400400u, 0xad0007e0u, 0x910003e0u,
+        enc_bl(20), 0x12000400u,  // and w0, w0, #3
+        0xa9467bfdu, 0x9101c3ffu, enc_ret(),
+    };
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(words, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+  // Negative 2: non-128-bit scalar `ldr d0, [x0]` instead of 128-bit Q load.
+  {
+    const uint32_t words[] = {
+        0xd101c3ffu, 0xa9067bfdu, 0x910183fdu,
+        0xfd400000u,  // ldr d0, [x0] (64-bit, not 128-bit)
+        0xfd0003e0u,  // str d0, [sp]
+        0x910003e0u,
+        enc_bl(20), 0x12000000u,
+        0xa9467bfdu, 0x9101c3ffu, enc_ret(),
+    };
+    IrV2Result bad{};
+    CHECK(recompile_x8_calls(words, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+  }
+  // Negative 3: extra post-call memory load before `and w0, w0, #1`.
+  {
+    const uint32_t words[] = {
+        0xd101c3ffu, 0xa9067bfdu, 0x910183fdu,
+        0xad400400u, 0xad0007e0u, 0x910003e0u,
+        enc_bl(24),
+        0xf9400be0u,  // ldr x0, [sp, #16]
+        0x12000000u,  // and w0, w0, #1
+        0xa9467bfdu, 0x9101c3ffu, enc_ret(),
+    };
     IrV2Result bad{};
     CHECK(recompile_x8_calls(words, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
   }
@@ -9728,6 +11314,125 @@ original:
 // #10016, corpus 3954 and 4344. A direct call between two BLs
 // consumes a freshly loaded Q0. Q1..Q7 must still come from the
 // first call and the final BL must see the second call's Q0.
+
+// #10016, corpus 2449: FMOV S0,#imm replaces all 128 bits of Q0 on
+// AAPCS64 direct calls even when no GP argument aliases the local X8 buffer
+// (2449) or when Q1 merges full call outputs across a conditional branch. Reject Darwin ABI, non-immediate moves, Q1 overwrites, entry Q1
+// bypasses, and mismatched GP lanes.
+static void test_immediate_s0_after_call_and_join() {
+  // Part A: non-shared local X8 call (2449) — X0/X1 do not alias SP.
+  for (unsigned mode = 0u; mode < 4u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        enc_add_x_sp(0u, 16u), enc_bl(48),
+        enc_add_x_sp(8u, 16u), enc_mov_x(0u, 20u), enc_movz(1u, 11u),
+        mode == 3u ? 0x1e27d001u : 0xd503201fu, // overwrite S1 on mode 3
+        mode == 2u ? 0x1e270020u : 0x1e27d000u, // FMOV S0,W1 vs FMOV S0,#30.0
+        enc_bl(64), enc_ldr_x_sp(0u, 16u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "imm_nonshared";
+    in.name_len = 13u;
+    in.abi_variant = mode == 1u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "0x41F00000"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp2("));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+  // Part B: direct AAPCS64 call after a conditional BL join (Q1 is PHI of call clobbers).
+  // mode 0: FMOV S0,#26.0; mode 1..4: Darwin, S1 overwrite, GP peer mismatch, entry Q1 bypass.
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u),
+        mode == 4u ? 0xd503201fu : enc_bl(48), // mode 4: bypass arm has entry Q1 (OP_PARAM)
+        enc_cbz(0u, 3),
+        enc_movz(0u, 5u), enc_bl(64),
+        mode == 3u ? enc_mov_x(2u, 3u) : 0xd503201fu, // mode 3: GP lane peer mismatch
+        enc_movz(8u, 11u),
+        mode == 2u ? 0x1e27d001u : 0x1e275000u, // mode 2: FMOV S1,#30.0; else FMOV S0,#26.0
+        enc_movz(0u, 11u), enc_bl(80),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(96), enc_ldr_x_sp(0u, 24u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "imm_join";
+    in.name_len = 8u;
+    in.abi_variant = mode == 1u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "0x41D00000"));
+      CHECK(std::strstr(r.text, "hex_capture_x8_gp1(11,"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+// #10016, corpus 2255 / 3332 / 4132 / 4169: LDR Q0 or LDR D0 after a conditional BL
+// join replaces all 128 bits of Q0 while Q1 merges full call outputs across
+// the join. CallBankPeers still checks every forwarded lane on each path.
+static void test_loaded_q0_after_call_join() {
+  for (unsigned wide = 0u; wide < 2u; ++wide) {
+    for (unsigned mode = 0u; mode < 5u; ++mode) {
+      const uint32_t load_q0 = wide ? 0x3dc00000u : 0xfd400000u; // LDR Q0,[X0] vs LDR D0,[X0]
+      const uint32_t load_q1 = wide ? 0x3dc00001u : 0xfd400001u; // LDR Q1,[X0] vs LDR D1,[X0]
+      const uint32_t words[] = {
+          enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+          enc_mov_x(0u, 1u),
+          mode == 4u ? 0xd503201fu : enc_bl(48), // mode 4: entry Q1 on bypass arm
+          enc_cbz(0u, 3),
+          enc_movz(0u, 5u), enc_bl(64),
+          mode == 3u ? enc_mov_x(2u, 3u) : 0xd503201fu, // mode 3: GP lane peer mismatch
+          enc_movz(8u, 11u),
+          mode == 2u ? load_q1 : load_q0,
+          enc_movz(0u, 11u), enc_bl(80),
+          enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(96), enc_ldr_x_sp(0u, 24u),
+          0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+      hex::Arena out, scratch;
+      out.init_fixed(g_site_buf, sizeof(g_site_buf));
+      scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      IrV2Inputs in{};
+      in.words = words;
+      in.word_count = sizeof(words) / sizeof(words[0]);
+      in.base_addr = kBase;
+      in.name = wide ? "load_q0_join" : "load_d0_join";
+      in.name_len = 12u;
+      in.abi_variant = mode == 1u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+      in.output_intent = IrV2OutputIntent::Recompile;
+      IrV2Result r{};
+      const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+      if (mode == 0u) {
+        CHECK(st == HEX_OK && r.validate.ok && r.text);
+        CHECK(std::strstr(r.text, "in_q0_q3.v0 = "));
+        CHECK(std::strstr(r.text, "hex_capture_x8_gp1(11,"));
+      } else {
+        CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      }
+    }
+  }
+}
+
 static void test_loaded_q0_after_call() {
   for (unsigned mode = 0u; mode < 5u; ++mode) {
     const uint32_t words[] = {
@@ -10392,7 +12097,5795 @@ static void test_x8_tail_result_only() {
   CHECK(!b.table.sites[0].ret_only_bound);
 }
 
+// PR #10016 (Queue C: 1718, 1841, 1845, 3445, 4699): A cold non-returning BL
+// (such as __stack_chk_fail or __assert_rtn) cannot use returning_frame_record_off
+// to exclude higher stores, but when both halves of the prologue FP/LR frame
+// record at entry SP-16 and entry SP-8 dominate the call and reach its memory
+// token unmodified under AAPCS64 Recompile, the outgoing stack window below that
+// record is bounded by -snap_sp_off for private stack transfer.
+// Negative controls: overwriting LR ([sp,#40]) or FP ([sp,#32]) on the cold path
+// or compiling under DARWIN_ARM64 must keep outgoing_frame_bytes == 0 and reject.
+static void test_noreturn_frame_record_window() {
+  auto run_case = [](uint32_t cold_override, Arm64AbiVariant variant, bool expect_ok) {
+    uint32_t words[] = {
+        enc_sub_sp(48u),                        // 0: sub sp, sp, #48
+        enc_stp_x_off(20u, 19u, 31u, 16u),      // 1: stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),      // 2: stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                 // 3: add x29, sp, #32
+        0x90000008u,                            // 4: adrp x8, #0
+        0xF9404108u,                            // 5: ldr x8, [x8, #128]
+        0xF9400108u,                            // 6: ldr x8, [x8]
+        enc_str_x_sp(8u, 8u),                   // 7: str x8, [sp, #8] (canary at SP+8 < 16)
+        enc_bl(32),                             // 8: bl callee1
+        enc_ldr_x_sp(9u, 8u),                   // 9: ldr x9, [sp, #8]
+        0x9000000Au,                            // 10: adrp x10, #0
+        0xF940414Au,                            // 11: ldr x10, [x10, #128]
+        0xF940014Au,                            // 12: ldr x10, [x10]
+        0xEB09015Fu,                            // 13: cmp x10, x9
+        0x540000A1u,                            // 14: b.ne +20 (-> 19: fail)
+        enc_ldp_x_off(29u, 30u, 31u, 32u),      // 15: ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),      // 16: ldp x20, x19, [sp, #16]
+        enc_add_sp(48u),                        // 17: add sp, sp, #48
+        enc_ret(),                              // 18: ret
+        cold_override,                          // 19: fail: nop (or str x0, [sp, #32/#40])
+        enc_bl(64),                             // 20: bl __stack_chk_fail
+    };
+    const uint32_t count = static_cast<uint32_t>(sizeof(words) / sizeof(words[0]));
+    Built b;
+    build_unproto(b, words, count, true, variant);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].outgoing_frame_bytes == 48u);
+    CHECK(b.table.sites[1].unprototyped_stack_args_unknown);
+    CHECK(b.table.sites[1].outgoing_frame_bytes == (expect_ok ? 48u : 0u));
+
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.abi_variant = variant;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    CHECK(st == (expect_ok ? HEX_OK : HEX_ERR_UNSUPPORTED));
+    if (expect_ok) {
+      CHECK(r.validate.ok && r.text && std::strstr(r.text, "stack_frame"));
+    }
+  };
+  // Positive control: intact FP/LR frame record on cold path under AAPCS64.
+  run_case(0xD503201Fu, Arm64AbiVariant::AAPCS64, true);
+  // Negative control 1: cold path overwrites saved LR at [sp, #40].
+  run_case(enc_str_x_sp(0u, 40u), Arm64AbiVariant::AAPCS64, false);
+  // Negative control 2: cold path overwrites saved FP at [sp, #32].
+  run_case(enc_str_x_sp(0u, 32u), Arm64AbiVariant::AAPCS64, false);
+  // Negative control 3: DARWIN_ARM64 keeps cold noreturn fail-closed.
+  run_case(0xD503201Fu, Arm64AbiVariant::DARWIN_ARM64, false);
+}
+
+static void test_stack_capture_restored_entry_gp() {
+  // Positive control (corpus 3678 / 1350): after BL1 clobbers the GP/vector
+  // bank, MOV X3, X19 restores entry X3 on all paths before stack-transfer BL2.
+  // capture_predecessors must record restore_entry_gp for lane 3 and lower in
+  // Recompile mode with hex_gp[3] = (uint64_t)a4.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),                        // 0: sub sp, sp, #48
+        enc_stp_x_off(20u, 19u, 31u, 16u),      // 1: stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),      // 2: stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                 // 3: add x29, sp, #32
+        enc_mov_x(19u, 3u),                     // 4: mov x19, x3
+        enc_str_x_sp(0u, 0u),                   // 5: str x0, [sp, #0]
+        enc_bl(32),                             // 6: bl callee1
+        enc_movz(0u, 1u),                       // 7: mov x0, #1
+        enc_mov_x(3u, 19u),                     // 8: mov x3, x19 (restores entry x3)
+        enc_bl(64),                             // 9: bl callee2
+        enc_ldp_x_off(29u, 30u, 31u, 32u),      // 10: ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),      // 11: ldp x20, x19, [sp, #16]
+        enc_add_sp(48u),                        // 12: add sp, sp, #48
+        enc_ret(),                              // 13: ret
+    };
+    const uint32_t count = static_cast<uint32_t>(sizeof(words) / sizeof(words[0]));
+    Built b;
+    build_unproto(b, words, count, true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].outgoing_frame_bytes == 48u);
+    CHECK(b.table.sites[0].capture_call_outputs);
+    CHECK(b.table.sites[1].outgoing_frame_bytes == 48u);
+    CHECK(b.table.sites[1].capture_call_outputs);
+    CHECK((b.table.sites[1].bridge_gp_inputs & (1u << 3)) != 0u);
+    CHECK((b.table.sites[1].restore_entry_gp & (1u << 3)) != 0u);
+
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_gp[3] = (uint64_t)a4") != nullptr);
+  }
+
+  // Negative control: X3 is restored from entry X3 on only ONE branch after
+  // BL1 while the other branch keeps BL1's clobbered X3 (mixed PHI with
+  // clobbered V0 on both branches). Must NOT set restore_entry_gp and must
+  // fail closed in Recompile mode.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),                        // 0: sub sp, sp, #48
+        enc_stp_x_off(20u, 19u, 31u, 16u),      // 1: stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),      // 2: stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                 // 3: add x29, sp, #32
+        enc_mov_x(19u, 3u),                     // 4: mov x19, x3
+        enc_str_x_sp(0u, 0u),                   // 5: str x0, [sp, #0]
+        enc_bl(32),                             // 6: bl callee1
+        enc_cbz(0u, 2),                         // 7: cbz x0, -> 9 (skip restore)
+        enc_mov_x(3u, 19u),                     // 8: mov x3, x19 (only on x0 != 0)
+        enc_movz(0u, 1u),                       // 9: mov x0, #1
+        enc_bl(64),                             // 10: bl callee2
+        enc_ldp_x_off(29u, 30u, 31u, 32u),      // 11: ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),      // 12: ldp x20, x19, [sp, #16]
+        enc_add_sp(48u),                        // 13: add sp, sp, #48
+        enc_ret(),                              // 14: ret
+    };
+    const uint32_t count = static_cast<uint32_t>(sizeof(words) / sizeof(words[0]));
+    Built b;
+    build_unproto(b, words, count, true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[1].outgoing_frame_bytes == 0u);
+    CHECK(!b.table.sites[1].capture_call_outputs);
+    CHECK(b.table.sites[1].restore_entry_gp == 0u);
+
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    CHECK(st == HEX_ERR_UNSUPPORTED);
+  }
+}
+
+static void test_stack_capture_icall_predecessor() {
+  // Positive control (corpus 3010 / 4365): a stack-transferring BLR X9
+  // (target in X9 != X8) precedes a stack-transferring BL consumer. Because
+  // BLR X9 itself uses the stack bridge (outgoing_frame_bytes != 0),
+  // capture_predecessors can capture its GP/vector/X8 outputs cleanly.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),                        // 0: sub sp, sp, #48
+        enc_stp_x_off(20u, 19u, 31u, 16u),      // 1: stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),      // 2: stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                 // 3: add x29, sp, #32
+        enc_mov_x(19u, 0u),                     // 4: mov x19, x0
+        enc_str_x_sp(1u, 0u),                   // 5: str x1, [sp, #0]
+        enc_bl(32),                             // 6: bl callee1
+        0xF9400269u,                            // 7: ldr x9, [x19]
+        enc_mov_x(8u, 19u),                     // 8: mov x8, x19
+        enc_mov_x(0u, 19u),                     // 9: mov x0, x19
+        0xD63F0120u,                            // 10: blr x9 (target X9 != X8)
+        enc_mov_x(8u, 19u),                     // 11: mov x8, x19
+        enc_mov_x(0u, 19u),                     // 12: mov x0, x19
+        enc_bl(64),                             // 13: bl callee2
+        enc_ldp_x_off(29u, 30u, 31u, 32u),      // 14: ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),      // 15: ldp x20, x19, [sp, #16]
+        enc_add_sp(48u),                        // 16: add sp, sp, #48
+        enc_ret(),                              // 17: ret
+    };
+    const uint32_t count = static_cast<uint32_t>(sizeof(words) / sizeof(words[0]));
+    Built b;
+    build_unproto(b, words, count, true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 3u);
+    CHECK(b.table.sites[0].outgoing_frame_bytes == 48u && b.table.sites[0].capture_call_outputs);
+    CHECK(b.table.sites[1].outgoing_frame_bytes == 48u && b.table.sites[1].capture_call_outputs);
+    CHECK(b.table.sites[2].outgoing_frame_bytes == 48u && b.table.sites[2].capture_call_outputs);
+
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+  }
+
+  // Negative control: non-stack BLR X9 (outgoing_frame_bytes == 0, X9 != X8)
+  // preceding a local-X8 consumer must still fail closed.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),                        // 0: sub sp, sp, #64
+        enc_stp_x_off(20u, 19u, 31u, 32u),      // 1: stp x20, x19, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),      // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                 // 3: add x29, sp, #48
+        enc_mov_x(19u, 0u),                     // 4: mov x19, x0
+        0xF9400269u,                            // 5: ldr x9, [x19]
+        enc_mov_x(0u, 19u),                     // 6: mov x0, x19
+        0xD63F0120u,                            // 7: blr x9 (non-stack, target X9 != X8)
+        enc_add_x_sp(8u, 8u),                   // 8: add x8, sp, #8 (local X8 consumer)
+        enc_add_x_sp(1u, 16u),                  // 9: add x1, sp, #16 (aliases frame -> needs bridge)
+        enc_mov_x(0u, 19u),                     // 10: mov x0, x19
+        enc_bl(64),                             // 11: bl callee2
+        enc_ldr_x_sp(0u, 8u),                   // 11: ldr x0, [sp, #8]
+        enc_ldp_x_off(29u, 30u, 31u, 48u),      // 12: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(20u, 19u, 31u, 32u),      // 13: ldp x20, x19, [sp, #32]
+        enc_add_sp(64u),                        // 14: add sp, sp, #64
+        enc_ret(),                              // 15: ret
+    };
+    const uint32_t count = static_cast<uint32_t>(sizeof(words) / sizeof(words[0]));
+    Built b;
+    build_unproto(b, words, count, true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 2u);
+    CHECK(b.table.sites[0].outgoing_frame_bytes == 0u);
+    CHECK(!b.table.sites[0].capture_call_outputs);
+    CHECK(b.table.sites[1].indirect_result_unknown);
+    CHECK(!b.table.sites[1].pass_entry_vectors);
+
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const HexStatus st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    CHECK(st == HEX_ERR_UNSUPPORTED);
+  }
+}
+
+// PR #10016 (Queue D — stack-arg + X8 co-occurrence boundaries):
+// Locks down three fail-closed soundness invariants alongside a positive
+// non-overlapping X8 control:
+// 1. Same-site reaching stack store + local X8 indirect result (corpus 1956/2338):
+//    hex_call_stack_gp copies the outgoing frame to a temporary SP window and
+//    copies back, so binding a stack-derived X8 or GP pointer would clobber [X8]
+//    and break X8/SP aliasing. Must fail closed (outgoing_frame_bytes == 0).
+// 2. Checked stack guard (off < 64, mirror_guard) + local X8 / SP-derived GP
+//    (corpus 2507/2224): guard_before_escape must reject SP-derived GP/X8.
+// 3. Upstream uncaptured sp_unk cascading into downstream X8 capture_predecessors
+//    (corpus 1640): downstream X8 call must keep pass_entry_vectors == false.
+// 4. Positive control: clean local X8 without reaching pre-call stack stores
+//    lowers cleanly in Recompile mode.
+static void test_stack_arg_and_x8_cooccurrence_boundaries() {
+  auto run_case = [](const uint32_t* words, uint32_t word_count, const char* name,
+                     SsaCallAbiTable* out_table, IrV2Result* out_res, HexStatus* out_dec_st) {
+    hex::Arena ssa_arena, site_arena;
+    ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaFunction fn{};
+    SsaBuildOptions opts{};
+    opts.run_optimize = true;
+    opts.check_executable_return_abi = true;
+    opts.preserve_unprototyped_call_args = true;
+    CHECK(build_and_optimize_arm64_ssa(ssa_arena, words, word_count, kBase, &opts, &fn) == HEX_OK);
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, nullptr, site_arena, out_table,
+                                     nullptr, true) == HEX_OK);
+    hex::Arena dec_out, dec_scratch;
+    dec_out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    dec_scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = word_count;
+    in.emit_unk_extern_decls = true;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    *out_res = IrV2Result{};
+    *out_dec_st = decompile_arm64_ir_v2(dec_out, dec_scratch, in, out_res);
+  };
+
+  // Case 1 (Negative): Same-site reaching stack store + local X8 + SP-derived GP (1956-style).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(20u, 19u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u),
+        enc_str_x_sp(0u, 8u),
+        enc_add_x_sp(8u, 16u),
+        enc_add_x_sp(1u, 8u),
+        0x52800020u,  // mov w0, #1
+        enc_bl(64),
+        enc_ldr_x_sp(0u, 16u),
+        enc_bl(96),
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(20u, 19u, 31u, 32u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    SsaCallAbiTable tbl{};
+    IrV2Result r{};
+    HexStatus st = HEX_OK;
+    run_case(words, sizeof(words) / sizeof(words[0]), "x8_stack_cooccur", &tbl, &r, &st);
+    CHECK(tbl.count == 2u);
+    CHECK(tbl.sites[0].indirect_result_unknown);
+    CHECK(tbl.sites[0].unprototyped_stack_args_unknown);
+    CHECK(tbl.sites[0].outgoing_frame_bytes == 0u);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Case 2 (Negative): Checked stack guard (off < 64) + local X8 + SP-derived GP (2507-style).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(96u),
+        enc_stp_x_off(20u, 19u, 31u, 64u),
+        enc_stp_x_off(29u, 30u, 31u, 80u),
+        enc_add_x_sp(29u, 80u),
+        enc_mov_x(19u, 0u),
+        0x90000008u,  // adrp x8, ...
+        0xf9404108u,  // ldr x8, [x8, #0x80]
+        0xf9400108u,  // ldr x8, [x8]
+        enc_str_x_sp(8u, 56u),
+        enc_add_x_sp(8u, 8u),
+        enc_add_x_sp(0u, 24u),
+        enc_bl(64),
+        enc_ldr_x_sp(0u, 8u),
+        enc_bl(96),
+        enc_ldr_x_sp(8u, 56u),
+        0x90000009u,
+        0xf9404129u,
+        0xf9400129u,
+        0xeb08013fu,
+        0x540000c1u,
+        enc_mov_x(0u, 19u),
+        enc_ldp_x_off(29u, 30u, 31u, 80u),
+        enc_ldp_x_off(20u, 19u, 31u, 64u),
+        enc_add_sp(96u),
+        enc_ret(),
+        enc_bl(128),
+    };
+    SsaCallAbiTable tbl{};
+    IrV2Result r{};
+    HexStatus st = HEX_OK;
+    run_case(words, sizeof(words) / sizeof(words[0]), "guard_x8_cooccur", &tbl, &r, &st);
+    CHECK(tbl.count == 3u);
+    CHECK(tbl.sites[0].indirect_result_unknown);
+    CHECK(tbl.sites[0].unprototyped_stack_args_unknown);
+    CHECK(!tbl.sites[0].guard_before_escape);
+    CHECK(tbl.sites[0].outgoing_frame_bytes == 0u);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Case 3 (Negative): Upstream uncaptured sp_unk cascades into downstream X8 capture_predecessors (1640-style).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),
+        enc_stp_x_off(20u, 19u, 31u, 16u),
+        enc_stp_x_off(29u, 30u, 31u, 32u),
+        enc_add_x_sp(29u, 32u),
+        enc_mov_x(19u, 0u),
+        enc_str_x_sp(1u, 8u),
+        0x52800400u,  // mov w0, #0x20
+        enc_bl(64),
+        enc_add_x_sp(8u, 8u),
+        enc_str_x_sp(0u, 0u),
+        enc_add_x_sp(1u, 0u),
+        enc_mov_x(0u, 19u),
+        enc_bl(96),
+        enc_ldr_x_sp(0u, 8u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u),
+        enc_ldp_x_off(20u, 19u, 31u, 16u),
+        enc_add_sp(48u),
+        enc_ret(),
+    };
+    SsaCallAbiTable tbl{};
+    IrV2Result r{};
+    HexStatus st = HEX_OK;
+    run_case(words, sizeof(words) / sizeof(words[0]), "sp_unk_x8_cascade", &tbl, &r, &st);
+    CHECK(tbl.count == 2u);
+    CHECK(tbl.sites[0].unprototyped_stack_args_unknown);
+    CHECK(tbl.sites[0].outgoing_frame_bytes == 0u);
+    CHECK(tbl.sites[1].indirect_result_unknown);
+    CHECK(tbl.sites[1].vector_bank_inout);
+    CHECK(!tbl.sites[1].pass_entry_vectors);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Case 4 (Positive control): Clean local X8 without reaching pre-call stack store lowers cleanly.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(20u, 19u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u),
+        enc_add_x_sp(8u, 8u),
+        0x52800020u,  // mov w0, #1
+        enc_bl(64),
+        enc_ldr_x_sp(0u, 8u),
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(20u, 19u, 31u, 32u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    SsaCallAbiTable tbl{};
+    IrV2Result r{};
+    HexStatus st = HEX_OK;
+    run_case(words, sizeof(words) / sizeof(words[0]), "x8_clean_control", &tbl, &r, &st);
+    CHECK(tbl.count == 1u);
+    CHECK(tbl.sites[0].indirect_result_unknown);
+    CHECK(tbl.sites[0].indirect_result_offset == -56);
+    CHECK(!tbl.sites[0].unprototyped_stack_args_unknown);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+  }
+}
+
+
+static void test_q0_zero_movi_and_scalar_q0_after_call() {
+  // #10016, corpus 2462 / 2593 / 2655 / 3656 / 4124:
+  // MOVI V0.16B,#0 / MOVI D0,#0 / FMOV D0,XZR clear all 128 bits of Q0.
+  // Non-zero MOVI, MVNI, or overwriting Q1 must stay rejected.
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const uint32_t q0_inst =
+        mode == 0u ? 0x4f00e400u : // movi v0.16b, #0
+        mode == 1u ? 0x2f00e400u : // movi d0, #0
+        mode == 2u ? 0x9e6703e0u : // fmov d0, xzr
+        mode == 3u ? 0x4f00e420u : // movi v0.16b, #1 (negative: non-zero)
+        mode == 4u ? 0x6f000400u : // mvni v0.4s, #0 (negative: all-ones)
+                     0x4f00e400u;  // movi v0.16b, #0 + movi v1.16b, #0 (negative: Q1 clobbered)
+    const uint32_t q1_inst = mode == 5u ? 0x4f00e401u : 0xd503201fu;
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), enc_bl(32),
+        q0_inst, q1_inst, enc_movz(0u, 7u), enc_bl(36),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 16u), enc_bl(40),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    Built b;
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), true, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.count == 3u);
+    if (mode < 3u) {
+      CHECK(b.table.sites[1].q0_input == SsaCallSite::Q0Input::Zero);
+      CHECK(b.table.sites[1].bridge_gp_prefix == 1u);
+      CHECK(b.table.sites[2].pass_entry_vectors);
+    } else {
+      CHECK(b.table.sites[1].q0_input == SsaCallSite::Q0Input::Forward);
+      CHECK(b.table.sites[1].bridge_gp_prefix == 255u);
+    }
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode < 3u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "(hex_vec128_t){0}"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+  // FMOV D0,#2.0 and LDR S0,[SP,#24] after BL clear upper Q0 bits on AAPCS64;
+  // Darwin ARM64 and 16-bit LDR H0 must stay rejected.
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
+    const uint32_t q0_inst =
+        (mode == 0u || mode == 2u) ? 0x1e601000u : // fmov d0, #2.0
+        (mode == 1u || mode == 3u) ? 0xbd401be0u : // ldr s0, [sp, #24]
+                                     0x7d4033e0u;  // ldr h0, [sp, #24] (negative: 16-bit)
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), enc_bl(32),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 16u), enc_movz(1u, 11u),
+        q0_inst, enc_bl(32), enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = (mode == 2u || mode == 3u) ? Arm64AbiVariant::DARWIN_ARM64
+                                                : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode < 2u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      if (mode == 0u) CHECK(std::strstr(r.text, "0x4000000000000000"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+
+// #10016, Agent C: AAPCS64 local X8 bridge recovery with explicit full-Q
+// vector overwrite (LDR Q0 / FMOV S0) and explicit omitted-lane GP override,
+// plus strict fail-closed negative checks (call-clobber dependency, caller-frame
+// SP override, and Darwin ABI).
+static void test_aapcs64_x8_explicit_lane_overrides() {
+  // Mode 0 (positive): BL + LDR Q0,[SP,#16] + MOVZ X2,#7 + X8=SP BL -> RECOVERED
+  // Mode 1 (negative): BL + FMOV S0,W1 (reads post-call clobber W1) -> UNSUPPORTED
+  // Mode 2 (negative): BL + ADD X2,SP,#64 (caller-frame SP >= 0) -> UNSUPPORTED
+  // Mode 3 (negative): same as mode 0 under DARWIN_ARM64 -> UNSUPPORTED
+  for (unsigned mode = 0u; mode < 4u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), 0xa9027bfdu, enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), enc_bl(48),
+        mode == 1u ? 0x1e270020u : (mode == 3u ? 0x1e601000u : 0x3dc007e0u),  // FMOV S0,W1 / FMOV D0,#2 / LDR Q0,[SP,#16]
+        enc_movz(1u, 11u),
+        mode == 2u ? enc_add_x_sp(2u, 64u) : enc_movz(2u, 7u),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 16u), enc_bl(32),
+        enc_ldr_x_sp(0u, 0u),
+        0xa9427bfdu, enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "x8_lane_ov";
+    in.name_len = 10u;
+    in.base_addr = kBase;
+    in.abi_variant = mode == 3u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode != 0u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(!std::strstr(r.text, "unresolved X8 indirect result"));
+    CHECK(std::strstr(r.text, "in_q0_q3.v0 ="));
+    CHECK(std::strstr(r.text, "11") && std::strstr(r.text, "7"));
+  }
+}
+
+// #10016 (Round 4 Agent H): Pass 2 stack-bridge recheck must only run when
+// plan_guard_copy is enabled (Recompile). In Display mode on AAPCS64, a second
+// unprototyped BL after a prior BL clobbered x1..x7/v0..v7 cannot overflow a
+// register bank into [sp,#0] and must not get a spurious
+// /* unresolved stack arguments */ annotation.
+static void test_display_mode_skips_recompile_stack_bridge_recheck() {
+  const uint32_t words[] = {
+      enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+      enc_str_x_sp(0u, 8u), enc_ldr_x_sp(0u, 8u), enc_str_x_sp(0u, 0u),
+      enc_bl(11), enc_ldr_x_sp(8u, 0u), 0x91006100u, enc_bl(9),
+      enc_ldr_x_sp(0u, 0u), enc_ldp_x_off(29u, 30u, 31u, 16u), enc_add_sp(32u), enc_ret()};
+  auto count_substr = [](const char* text, const char* needle) {
+    unsigned count = 0u;
+    if (!text) return count;
+    const size_t nlen = std::strlen(needle);
+    for (const char* cur = text; (cur = std::strstr(cur, needle)) != nullptr; cur += nlen) {
+      ++count;
+    }
+    return count;
+  };
+  auto run = [&](Arm64AbiVariant abi, IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.abi_variant = abi;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Valid passing case: Display + AAPCS64 keeps the genuine marker on sub_100044
+  // (entry bank overflow possible) and omits the spurious marker on sub_100048
+  // (register banks clobbered by sub_100044, only x0 is live).
+  {
+    IrV2Result r{};
+    CHECK(run(Arm64AbiVariant::AAPCS64, IrV2OutputIntent::Display, r) == HEX_OK && r.validate.ok && r.text);
+    const auto* body = std::strstr(r.text, "{\n");
+    CHECK(body);
+    const auto* first_call = std::strstr(body, "sub_100044(");
+    const auto* second_call = first_call ? std::strstr(first_call, "sub_100048(") : nullptr;
+    CHECK(first_call && second_call);
+    CHECK(count_substr(body, "/* unresolved stack arguments */") == 1u);
+    CHECK(std::strstr(first_call, "/* unresolved stack arguments */") < second_call);
+    CHECK(!std::strstr(second_call, "/* unresolved stack arguments */"));
+  }
+
+  // 1-condition-broken control 1: Display + DARWIN_ARM64 (variadic stack args
+  // do not require register-bank overflow) MUST preserve markers on both calls.
+  {
+    IrV2Result r{};
+    CHECK(run(Arm64AbiVariant::DARWIN_ARM64, IrV2OutputIntent::Display, r) == HEX_OK && r.validate.ok && r.text);
+    CHECK(count_substr(r.text, "/* unresolved stack arguments */") == 2u);
+  }
+
+  // 1-condition-broken control 2: Recompile + AAPCS64 (plan_guard_copy == true)
+  // MUST still run Pass 2 and route sub_100048 through the stack bridge.
+  {
+    IrV2Result r{};
+    CHECK(run(Arm64AbiVariant::AAPCS64, IrV2OutputIntent::Recompile, r) == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "sub_100048, (void*)v8, &in_q0_q3, &in_q4_q7, hex_gp, stack_frame, 16}"));
+  }
+}
+
+// #10016, Agent C: AAPCS64 full-Q scalar FP_MOV overrides (FMOV S0/S1,#imm)
+// on predecessor calls before a local X8 call, with 1-condition-broken
+// negative controls (post-call clobber operand, Darwin ABI, all 8 lanes overridden).
+static void test_aapcs64_x8_fmov_vec_override() {
+  for (unsigned mode = 0u; mode < 4u; ++mode) {
+    // mode 0 (valid): BL + FMOV S0,#1.0 + FMOV S1,#2.0 + BL(X0,S0,S1) + X8=SP BL -> HEX_OK
+    // mode 1 (broken): FMOV S0,W1 reading post-call clobber W1 -> HEX_ERR_UNSUPPORTED
+    // mode 2 (broken): same as mode 0 under DARWIN_ARM64 -> HEX_ERR_UNSUPPORTED
+    // mode 3 (broken): FMOV S0..S7,#1.0 (all 8 vector lanes overridden; no clobber lane left) -> HEX_ERR_UNSUPPORTED
+    const uint32_t s0_inst = mode == 1u ? 0x1e270020u : 0x1e2e1000u;  // FMOV S0,W1 vs FMOV S0,#1.0
+    const uint32_t nop = 0xd503201fu;
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        enc_mov_x(0u, 1u), enc_bl(80),
+        s0_inst, 0x1e201001u,  // FMOV S1, #2.0
+        mode == 3u ? 0x1e2e1002u : nop,
+        mode == 3u ? 0x1e2e1003u : nop,
+        mode == 3u ? 0x1e2e1004u : nop,
+        mode == 3u ? 0x1e2e1005u : nop,
+        mode == 3u ? 0x1e2e1006u : nop,
+        mode == 3u ? 0x1e2e1007u : nop,
+        enc_movz(0u, 5u), enc_bl(88),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 16u), enc_bl(96),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "x8_fmov_vec_ov";
+    in.name_len = 14u;
+    in.base_addr = kBase;
+    in.abi_variant = mode == 2u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(!std::strstr(r.text, "unresolved X8 indirect result"));
+      CHECK(std::strstr(r.text, "in_q0_q3.v0 =") && std::strstr(r.text, "in_q0_q3.v1 ="));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+// #10016, Agent C: AAPCS64 repeated-target local X8 calls where the first site
+// has entry Q1..Q7 + explicit LDR Q0 (bank.entry && bank.updated && bank.untracked)
+// and the second site follows an ordinary BL. Capture must run before zeroing
+// indirect_result_offset; an uncapturable intervening stack-arg BL or Darwin ABI
+// must stay rejected.
+static void test_aapcs64_x8_mixed_entry_and_captured_bank() {
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    // mode 0 (valid): LDR Q0,[SP,#16] + BL(X8=SP, target) + BL(helper) + BL(X8=SP, target)
+    // mode 1 (broken): intervening BL has unknown stack store STR X1,[SP,#8] -> HEX_ERR_UNSUPPORTED
+    // mode 2 (broken): same as mode 0 under DARWIN_ARM64 -> HEX_ERR_UNSUPPORTED
+    const uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0x3dc007e0u,  // LDR Q0, [SP, #16]
+        enc_add_x_sp(8u, 0u), enc_movz(0u, 1u), enc_bl(96),  // target = +96 from idx 6 (kBase+0x78)
+        mode == 1u ? 0xf90007e1u : 0xd503201fu,  // STR X1,[SP,#8] vs NOP
+        enc_movz(0u, 2u), enc_bl(128),           // helper
+        enc_add_x_sp(8u, 0u), enc_movz(0u, 3u), enc_bl(72),  // same target: (6+24)-(12+18)=0 -> +72 from idx 12
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "x8_mixed_entry_cap";
+    in.name_len = 18u;
+    in.base_addr = kBase;
+    in.abi_variant = mode == 2u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(!std::strstr(r.text, "unresolved X8 indirect result"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+// #10016, Agent C: AAPCS64 per-branch X8 PHI merging an in-frame SP address on
+// one branch and a captured predecessor BL's post-call X8 clobber on the other
+// branch before a downstream BL and local X8 consumer. Caller-frame SP >= 0,
+// non-X8 clobber source, and uncapturable producer call must all fail closed.
+static void test_aapcs64_x8_phi_inframe_and_clobber_source() {
+  for (unsigned mode = 0u; mode < 4u; ++mode) {
+    // mode 0 (valid): branch A sets X8=SP+16; branch B calls BL(prod); join calls BL(mid) then X8=SP BL
+    // mode 1 (broken): branch A sets X8=SP+64 (caller-frame offset >= 0) -> HEX_ERR_UNSUPPORTED
+    // mode 2 (broken): branch B sets MOV X8,X1 after BL(prod) (non-X8 clobber) -> HEX_ERR_UNSUPPORTED
+    // mode 3 (broken): branch B has unknown stack store STR X1,[SP,#8] before BL(prod) -> HEX_ERR_UNSUPPORTED
+    const uint32_t nop = 0xd503201fu;
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        0xb40000e0u,  // cbz x0, +7 (to idx 10)
+        mode == 3u ? 0xf90007e1u : nop,  // STR X1,[SP,#8] vs NOP
+        enc_add_x_sp(8u, 8u), enc_movz(0u, 1u), enc_bl(80),  // branch B: X8=SP+8, BL prod
+        mode == 2u ? enc_mov_x(8u, 1u) : nop,                // MOV X8,X1 (non-X8 clobber) vs NOP
+        0x14000002u,  // b +2 (to idx 11)
+        mode == 1u ? enc_add_x_sp(8u, 64u) : enc_add_x_sp(8u, 16u),  // branch A: X8 = SP+16 vs SP+64
+        enc_movz(0u, 2u), enc_bl(96),  // join: BL mid
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 16u), enc_bl(112),  // local X8 consumer
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "x8_phi_inframe_clob";
+    in.name_len = 19u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(!std::strstr(r.text, "unresolved X8 indirect result"));
+      CHECK(std::strstr(r.text, "hex_gp[8]"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+// #10016, Agent C: AAPCS64 indirect call (BLR X9) with local X8 indirect result
+// buffer distinct from the target register X9 (both standalone entry-bank and
+// post-BL captured). 1-condition-broken negative controls: Darwin ABI, 4-byte
+// LDR W9 target, unbound scratch X9, and post-call clobber target.
+static void test_aapcs64_x8_icall_distinct_target_and_sret() {
+  const uint32_t nop = 0xd503201fu;
+  // Part A: standalone entry-bank BLR X9 (valid, Darwin, unbound scratch X9).
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        mode == 2u ? nop : 0xf9400009u,  // NOP (unbound X9) vs LDR X9, [X0]
+        enc_add_x_sp(8u, 0u),
+        enc_movz(0u, 3u),
+        enc_blr(9u),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "x8_icall_sret";
+    in.name_len = 13u;
+    in.base_addr = kBase;
+    in.abi_variant = mode == 1u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(!std::strstr(r.text, "unresolved X8 indirect result"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp") || std::strstr(r.text, "hex_capture_x8_gp"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+  // Part B: post-BL captured BLR X9 exercising capture_predecessors target checks.
+  for (unsigned mode = 0u; mode < 5u; ++mode) {
+    // mode 0 (valid): BL + LDR X9,[X19] + ADD X8,SP,#0 + BLR X9 -> HEX_OK
+    // mode 1 (broken): same under DARWIN_ARM64 -> HEX_ERR_UNSUPPORTED
+    // mode 2 (broken): 4-byte LDR W9,[X19] (not 8-byte OP_MEM_LOAD) -> HEX_ERR_UNSUPPORTED
+    // mode 3 (broken): unbound scratch X9 (NOP) -> HEX_ERR_UNSUPPORTED
+    // mode 4 (broken): LDR X9,[X1] (reads post-call clobber X1) -> HEX_ERR_UNSUPPORTED
+    const uint32_t target_load = mode == 2u ? 0xb9400269u :  // LDR W9, [X19]
+                                 mode == 3u ? nop :
+                                 mode == 4u ? 0xf9400029u :  // LDR X9, [X1]
+                                              0xf9400269u;   // LDR X9, [X19]
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        0xf9000bf3u  /* STR X19, [SP, #16] */, enc_mov_x(19u, 0u),
+        enc_movz(0u, 1u), enc_bl(64),
+        target_load,
+        enc_add_x_sp(8u, 0u),
+        enc_movz(0u, 3u),
+        enc_blr(9u),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldr_x_sp(19u, 16u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "x8_icall_sret_cap";
+    in.name_len = 17u;
+    in.base_addr = kBase;
+    in.abi_variant = mode == 1u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(!std::strstr(r.text, "unresolved X8 indirect result"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp") || std::strstr(r.text, "hex_capture_x8_gp"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+
+// #10016, Agent C (R5 Fix 1): AAPCS64 captured OP_ICALL returning multi-GP
+// tuple (X0+X1 -> hex_ret_gp2_t) before a local X8 call. Negative controls:
+// Darwin ABI and unbound scratch target X9 must fail closed.
+static void test_aapcs64_x8_icall_multi_gp_result() {
+  const uint32_t nop = 0xd503201fu;
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    // mode 0 (valid): LDR X8,[X0,#8] + LDR X9,[X0] + BLR X9 + ADD X0,X0,X1 + X8=SP/X1=SP+16 BL -> HEX_OK
+    // mode 1 (broken): same under DARWIN_ARM64 -> HEX_ERR_UNSUPPORTED
+    // mode 2 (broken): unbound scratch X9 (NOP) -> HEX_ERR_UNSUPPORTED
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        0xf9400408u,                     // LDR X8, [X0, #8]
+        mode == 2u ? nop : 0xf9400009u,  // LDR X9, [X0] vs NOP
+        enc_movz(0u, 1u),
+        enc_blr(9u),
+        0x8b010000u,  // ADD X0, X0, X1 (uses both X0 and X1 -> kRetPlanGpMulti)
+        enc_add_x_sp(8u, 0u),
+        enc_add_x_sp(1u, 16u),  // aliases frame -> requires X8 bridge + capture_predecessors
+        enc_bl(64),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "x8_icall_gp2";
+    in.name_len = 12u;
+    in.base_addr = kBase;
+    in.abi_variant = mode == 1u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(!std::strstr(r.text, "unresolved X8 indirect result"));
+      CHECK(std::strstr(r.text, "hex_ret_gp2_t"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+// #10016, Agent C (R5 Fix 2): AAPCS64 ordinary OP_ICALL predecessor whose target
+// register is distinct from X8 (8-byte loaded target or GP param X0..X7).
+// Negative controls: Darwin ABI, unbound scratch X9, 4-byte LDR W9, and
+// post-call clobber target must all fail closed.
+static void test_aapcs64_x8_icall_pred_distinct_target() {
+  const uint32_t nop = 0xd503201fu;
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    // mode 0 (valid): BLR X1 (GP param X1) with X8=LDR [X0] before X8=SP BL -> HEX_OK
+    // mode 1 (valid): BLR X9 (8-byte LDR X9,[X0]) with X8=LDR [X0,#8] before X8=SP BL -> HEX_OK
+    // mode 2 (broken): same as mode 1 under DARWIN_ARM64 -> HEX_ERR_UNSUPPORTED
+    // mode 3 (broken): BLR X9 with unbound scratch X9 (NOP) -> HEX_ERR_UNSUPPORTED
+    // mode 4 (broken): BLR X9 with 4-byte LDR W9,[X0] -> HEX_ERR_UNSUPPORTED
+    // mode 5 (broken): BL + LDR X9,[X1] + BLR X9 (target reads post-call clobber X1) -> HEX_ERR_UNSUPPORTED
+    const uint32_t pre_bl = mode == 5u ? enc_bl(80) : nop;
+    const uint32_t load_x8 = mode == 0u ? 0xf9400008u : 0xf9400408u;  // LDR X8,[X0] vs LDR X8,[X0,#8]
+    const uint32_t load_tgt = mode == 0u ? nop :
+                              mode == 3u ? nop :
+                              mode == 4u ? 0xb9400009u :  // LDR W9,[X0]
+                              mode == 5u ? 0xf9400029u :  // LDR X9,[X1]
+                                           0xf9400009u;   // LDR X9,[X0]
+    const uint32_t blr = mode == 0u ? enc_blr(1u) : enc_blr(9u);
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        pre_bl,
+        load_x8,
+        load_tgt,
+        enc_movz(0u, 2u),
+        blr,
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 16u), enc_bl(96),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "x8_icall_pred";
+    in.name_len = 13u;
+    in.base_addr = kBase;
+    in.abi_variant = mode == 2u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode <= 1u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(!std::strstr(r.text, "unresolved X8 indirect result"));
+      CHECK(std::strstr(r.text, "hex_call_x8_gp") || std::strstr(r.text, "hex_capture_x8_gp"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+// #10016, Agent C (R5 Fix 3): AAPCS64 full-128-bit zero NEON MOVI overwrite
+// (MOVI V0.16B, #0) on a predecessor ICALL (corpus 4376) before a local X8 call.
+// Negative controls: Darwin ABI, partial-lane INS V0.D[0], X1, and non-zero MOVI
+// must all fail closed.
+static void test_aapcs64_x8_neon_movi_vec_override() {
+  for (unsigned mode = 0u; mode < 4u; ++mode) {
+    // mode 0 (valid): BL + LDR X8,[X19] + MOVI V0.16B,#0 + BLR X8 + X8=SP BL -> HEX_OK
+    // mode 1 (broken): same under DARWIN_ARM64 -> HEX_ERR_UNSUPPORTED
+    // mode 2 (broken): INS V0.D[0],X1 (partial-lane insert) -> HEX_ERR_UNSUPPORTED
+    // mode 3 (broken): MOVI V0.16B,#1 (non-zero MOVI) -> HEX_ERR_UNSUPPORTED
+    const uint32_t v0_inst = mode == 2u ? 0x4e081c20u :  // INS V0.D[0],X1
+                             mode == 3u ? 0x4f00e420u :  // MOVI V0.16B,#1
+                                          0x4f000400u;   // MOVI V0.4S,#0 (IR_NEON_MOVI w=128 imm=0)
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        0xf9000bf3u,  // STR X19, [SP, #16]
+        enc_mov_x(19u, 0u),
+        enc_mov_x(0u, 1u), enc_bl(64),
+        0xf9400268u,  // LDR X8, [X19]
+        v0_inst,
+        enc_movz(0u, 5u), enc_blr(8u),
+        enc_add_x_sp(8u, 0u), enc_add_x_sp(0u, 8u), enc_bl(80),
+        enc_ldr_x_sp(0u, 0u),
+        enc_ldr_x_sp(19u, 16u),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "x8_neon_movi_ov";
+    in.name_len = 15u;
+    in.base_addr = kBase;
+    in.abi_variant = mode == 1u ? Arm64AbiVariant::DARWIN_ARM64 : Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(!std::strstr(r.text, "unresolved X8 indirect result"));
+      CHECK(std::strstr(r.text, "in_q0_q3.v0 ="));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+// #10016 (Round 4 Priority 1, corpus 526 / x8.tsv): Recompile mode must
+// preserve physical X8 at entry via an __asm__ entry stub (hex_entry_x8)
+// even without forward_entry_vectors; otherwise AAPCS64 callers pass the
+// indirect-result pointer in X8 while generated C reads X1/X2. Display mode
+// must keep pseudo-C without an __asm__ entry stub.
+static void test_aapcs64_entry_x8_stub_without_vector_banks() {
+  // Store *in_x8 = a1 (LDR/MOV/STR [x8], x0; RET)
+  const uint32_t words[] = {
+      0xf9000100u,  // STR X0, [X8]
+      enc_ret()};
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    // mode 0 (Recompile): must emit hex_entry_x8 + entry stub, no in_x8 param
+    // mode 1 (Display control): must keep in_x8 param and no __asm__ stub
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "store_entry_x8";
+    in.name_len = 14u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = mode == 0u ? IrV2OutputIntent::Recompile : IrV2OutputIntent::Display;
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    if (mode == 0u) {
+      CHECK(std::strstr(r.text, "hex_entry_x8") != nullptr);
+      CHECK(std::strstr(r.text, "hex_body_store_entry_x8") != nullptr);
+      CHECK(std::strstr(r.text, "store_entry_x8(uint64_t a1);") != nullptr);
+    } else {
+      CHECK(std::strstr(r.text, "hex_entry_x8") == nullptr);
+      CHECK(std::strstr(r.text, "in_x8") != nullptr);
+    }
+  }
+}
+
+// PR #10016 (Round 4 Agent B): Display mode and non-bridged calls must not
+// set has_stack_bridge in bind_stack and pollute subsequent calls with spurious
+// /* unresolved stack arguments */ notes (corpus 3268, 3684, 1340).
+static void test_display_no_spurious_stack_bridge_notes() {
+  // Mode 0 (valid passing case, Display): site[0] overwrites D0 (vectors=false)
+  // after storing to [sp,#8], followed by an unrelated BL site[1]. Display mode
+  // must emit only ONE unresolved stack arguments note (on site[0], not site[1]).
+  // Mode 1 (1-condition-broken rejection case, Recompile): site[0] IS a valid
+  // stack bridge (entry vectors forwarded) and site[1] passes a stack-derived
+  // pointer ADD X0,SP,#8 -> pass-2 must still run and reject site[1].
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    const uint32_t words[] = {
+        enc_sub_sp(48u), enc_stp_x_off(29u, 30u, 31u, 32u), enc_add_x_sp(29u, 32u),
+        enc_movz(8u, 1u), enc_str_x_sp(8u, 8u),
+        mode == 0u ? 0xfd400000u : enc_mov_x(0u, 0u),  // LDR D0,[X0] vs MOV X0,X0
+        enc_bl(16),
+        mode == 1u ? enc_add_x_sp(0u, 8u) : enc_movz(0u, 2u),
+        enc_bl(32),
+        enc_ldp_x_off(29u, 30u, 31u, 32u), enc_add_sp(48u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "display_no_spurious_stack_notes";
+    in.name_len = 31u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = mode == 0u ? IrV2OutputIntent::Display : IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 1u) {
+      // #10016 (Round 8 Agent D): Pass 2 still rejects stack-bridge binding
+      // (!hex_call_stack_gp8) on ADD X0,SP,#8, while resumable_stack_frame
+      // soundly recovers both calls at exact original SP.
+      CHECK(status == HEX_OK && r.validate.ok && r.text &&
+            std::strstr(r.text, "hex_body_display_no_spurious_stack_notes") &&
+            !std::strstr(r.text, "hex_call_stack_gp8"));
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    const auto* gap = std::strstr(r.text, "unresolved stack arguments");
+    CHECK(gap != nullptr);
+    CHECK(std::strstr(gap + 1, "unresolved stack arguments") == nullptr);
+  }
+}
+
+// PR #10016 (Round 4 Agent B): Stack-bridged calls after an earlier BL should
+// accept explicit full-Q vector overrides (corpus 3518, 1186) and non-SP-derived
+// omitted-lane GP overrides (corpus 3388), while still rejecting SP-derived
+// omitted GP lanes that would smuggle a caller stack address into the copied frame.
+static void test_stack_bridge_vector_and_gp_overrides() {
+  // Mode 0 (valid passing case): BL + LDR D0,[SP,#16] + MOVZ X0,#1 + BL -> RECOVERED with in_q0_q3.v0 override.
+  // Mode 1 (1-condition-broken rejection case): BL + FMOV S0,W1 (reads post-call clobber W1) + MOVZ X0,#1 + BL -> UNSUPPORTED.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    const uint32_t prep = mode == 0u ? 0xfd400be0u : 0x1e270020u;  // LDR D0,[SP,#16] vs FMOV S0,W1
+    const uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        enc_str_x_sp(0u, 0u),
+        enc_bl(16),
+        prep, enc_movz(0u, 1u),
+        enc_bl(32),
+        enc_movz(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "stack_bridge_ov";
+    in.name_len = 15u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 1u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_capture_stack_gp8(") != nullptr ||
+          std::strstr(r.text, "hex_call_stack_gp8(") != nullptr);
+    CHECK(std::strstr(r.text, "in_q0_q3.v0 =") != nullptr);
+  }
+}
+
+// PR #10016 (Round 5 Agent B): Stack-bridged call inside a loop with explicit
+// full-Q vector override (corpus 3683, 3684): V1..V7 merge entry OP_PARAM with
+// loop back-edge OP_CALL_CLOBBER while Q0 is explicitly overwritten before BL.
+static void test_stack_bridge_vec_override_cfg_merge_and_loop() {
+  // Mode 0 (valid passing case, Recompile): loop with LDR Q0,[X19] + STR Q0,[SP] + MOV X0,X19 + BL + CBNZ X0,loop.
+  // Mode 1 (adjacent negative control, Recompile): branch before loop writes LDR Q1,[X19] so V1
+  //   merges entry OP_PARAM with non-call LDR Q1 -> must fail closed (HEX_ERR_UNSUPPORTED).
+  // Mode 2 (Display mode preservation): same valid Mode 0 input in Display mode must still
+  //   emit /* unresolved stack arguments */ so Display ABI gap notes are not suppressed.
+  static const uint32_t words_valid[] = {
+      enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      enc_stp_x_off(19u, 20u, 31u, 32u), enc_mov_x(19u, 0u),
+      // loop (idx 5):
+      0x3dc00260u,  // LDR Q0, [X19]
+      0x3d8003e0u,  // STR Q0, [SP, #0]
+      enc_mov_x(0u, 19u),
+      enc_bl(64),
+      0xb5ffff80u,  // CBNZ X0, -4 (back to idx 5)
+      enc_ldp_x_off(19u, 20u, 31u, 32u),
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+  static const uint32_t words_neg[] = {
+      enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      enc_stp_x_off(19u, 20u, 31u, 32u), enc_mov_x(19u, 0u),
+      0xb4000040u,  // CBZ X0, +2 (to idx 7)
+      0x3dc00261u,  // LDR Q1, [X19] (non-call write to Q1 on one entry path)
+      // loop (idx 7):
+      0x3dc00260u,  // LDR Q0, [X19]
+      0x3d8003e0u,  // STR Q0, [SP, #0]
+      enc_mov_x(0u, 19u),
+      enc_bl(64),
+      0xb5ffff80u,  // CBNZ X0, -4 (back to idx 7)
+      enc_ldp_x_off(19u, 20u, 31u, 32u),
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    const uint32_t* words = (mode == 1u) ? words_neg : words_valid;
+    const uint32_t word_count = (mode == 1u)
+        ? static_cast<uint32_t>(sizeof(words_neg) / sizeof(words_neg[0]))
+        : static_cast<uint32_t>(sizeof(words_valid) / sizeof(words_valid[0]));
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = word_count;
+    in.name = "stack_bridge_vec_ov_loop";
+    in.name_len = 24u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = (mode == 2u) ? IrV2OutputIntent::Display : IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 1u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    } else if (mode == 2u) {
+      CHECK(status == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "unresolved stack arguments") != nullptr);
+    } else {
+      CHECK(status == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_capture_stack_gp8(") != nullptr ||
+            std::strstr(r.text, "hex_call_stack_gp8(") != nullptr);
+      CHECK(std::strstr(r.text, "in_q0_q3.v0 =") != nullptr);
+    }
+  }
+}
+
+// PR #10016 (Round 5 Agent B): Full-Q vector overwrite merged across a CFG
+// diamond (OP_PHI of full 128-bit loads, corpus 3268) must be recognized as an
+// explicit vector override in Recompile mode, while a partial-path overwrite
+// (one arm still OP_PARAM) must fail closed.
+static void test_stack_bridge_phi_full_vec_override() {
+  // Mode 0 (valid passing case, Recompile): CBZ X0 -> LDR Q0,[X1] vs LDR Q0,[X2] -> STR Q0,[SP] + BL + MOV X0,#0.
+  // Mode 1 (adjacent negative control, Recompile): else branch skips LDR Q0 (OP_PARAM(V0)) -> UNSUPPORTED.
+  static const uint32_t words_valid[] = {
+      enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      0xb4000060u,  // CBZ X0, +3 (to idx 6)
+      0x3dc00020u,  // LDR Q0, [X1]
+      0x14000002u,  // B +2 (to idx 7)
+      0x3dc00040u,  // idx 6: LDR Q0, [X2]
+      0x3d8003e0u,  // idx 7: STR Q0, [SP, #0]
+      enc_bl(64),
+      0xd2800000u,  // MOV X0, #0
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+  static const uint32_t words_neg[] = {
+      enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      0xb4000040u,  // CBZ X0, +2 (to idx 5, leaving V0 as OP_PARAM)
+      0x3dc00020u,  // LDR Q0, [X1]
+      0x3d8003e0u,  // idx 5: STR Q0, [SP, #0]
+      enc_bl(64),
+      0xd2800000u,  // MOV X0, #0
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    const uint32_t* words = (mode == 0u) ? words_valid : words_neg;
+    const uint32_t word_count = (mode == 0u)
+        ? static_cast<uint32_t>(sizeof(words_valid) / sizeof(words_valid[0]))
+        : static_cast<uint32_t>(sizeof(words_neg) / sizeof(words_neg[0]));
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = word_count;
+    in.name = "stack_bridge_phi_vec_ov";
+    in.name_len = 23u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 1u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    } else {
+      CHECK(status == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_capture_stack_gp8(") != nullptr ||
+            std::strstr(r.text, "hex_call_stack_gp8(") != nullptr);
+      CHECK(std::strstr(r.text, "in_q0_q3.v0 =") != nullptr);
+    }
+  }
+}
+
+
+// PR #10016 (Round 5 Agent D): Combined outgoing stack args + local X8 indirect
+// result with inline fallback trailing vector args and saved GP pair (corpus 1542).
+static void test_aapcs64_combined_stack_and_local_x8_with_inline_vecs() {
+  // Mode 0 (valid passing case, Recompile): [sp,#0] stack arg + X8=sp+16 + Q0/Q1 loads
+  //   (inline fallback src0=v0, src1=v1, src2=kNoVal) -> RECOVERED via hex_call_stack_gp8
+  //   with in_q0_q3.v0/v1 overrides and SP-aligned non-clobbering copy-back clamp.
+  // Mode 1 (valid passing case, Display): same code still emits both ABI gap notes.
+  // Mode 2 (negative control: X8 == SP+0 overlaps outgoing stack arg) -> UNSUPPORTED.
+  // Mode 3 (negative control: SP-derived GP arg X0 = SP+16 on stack bridge) -> UNSUPPORTED.
+  // Mode 4 (valid passing case with saved X20/X19 pair above X8, corpus 1542 shape):
+  //   STP X20,X19,[SP,#32] + [sp,#0] stack arg + X8=sp+16 + Q0/Q1 loads -> RECOVERED.
+  // Mode 5 (negative control: X8=sp+32 overlaps saved X20/X19 pair) -> UNSUPPORTED.
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const bool with_saved_gp = (mode >= 4u);
+    const uint32_t save_gp = with_saved_gp ? enc_stp_x_off(20u, 19u, 31u, 32u) : 0xd503201fu;
+    const uint32_t rest_gp = with_saved_gp ? enc_ldp_x_off(20u, 19u, 31u, 32u) : 0xd503201fu;
+    const uint32_t set_x8 = (mode == 2u) ? enc_add_x_sp(8u, 0u)
+                          : (mode == 5u) ? enc_add_x_sp(8u, 32u)
+                                         : enc_add_x_sp(8u, 16u);
+    const uint32_t prep_gp = (mode == 3u) ? enc_add_x_sp(0u, 16u) : 0xd503201fu; // NOP
+    const uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        save_gp,
+        enc_str_x_sp(0u, 0u),
+        0x3dc00000u,  // LDR Q0, [X0]
+        0x3dc00401u,  // LDR Q1, [X0, #16]
+        prep_gp,
+        set_x8,
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 16u),
+        rest_gp,
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "combo_stack_x8_vecs";
+    in.name_len = 19u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = (mode == 1u) ? IrV2OutputIntent::Display : IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 2u || mode == 3u || mode == 5u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    if (mode == 1u) {
+      CHECK(std::strstr(r.text, "unresolved X8 indirect result") != nullptr);
+      CHECK(std::strstr(r.text, "unresolved stack arguments") != nullptr);
+    } else {
+      CHECK(std::strstr(r.text, "hex_call_stack_gp8(") != nullptr);
+      CHECK(std::strstr(r.text, "in_q0_q3.v0 =") != nullptr);
+      CHECK(std::strstr(r.text, "in_q0_q3.v1 =") != nullptr);
+      CHECK(std::strstr(r.text, "csel x13, x15, x13, lo") != nullptr);
+      CHECK(std::strstr(r.text, "30: mov x15, sp\\n") != nullptr);
+      CHECK(std::strstr(r.text, "32: ldrb w16, [x15], #1\\n") != nullptr);
+    }
+  }
+}
+
+// PR #10016 (Round 5 Agent D): Combined stack arg + unaligned local X8 (sp+8)
+// with prologue callee-save frame record demoted by a later SP escape (corpus 2354).
+static void test_aapcs64_combined_stack_and_x8_unaligned_copyback_and_prologue_save() {
+  // Mode 0 (valid passing case): [sp,#0] stack arg + X8=sp+8 before a later BL
+  //   that takes X1=sp+8 -> RECOVERED with hex_call_stack_gp8 clamping copy-back to 8 bytes.
+  // Mode 1 (negative control: SP escape stored to memory BEFORE the stack+X8 BL) -> UNSUPPORTED.
+  // Mode 2 (negative control: X8 points into FP/LR frame record sp+48) -> UNSUPPORTED.
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    const uint32_t pre1 = (mode == 1u) ? enc_add_x_sp(1u, 8u) : 0xd503201fu; // NOP
+    const uint32_t pre2 = (mode == 1u) ? 0xf9000041u : 0xd503201fu;          // STR X1,[X2] vs NOP
+    const uint32_t set_x8 = (mode == 2u) ? enc_add_x_sp(8u, 48u) : enc_add_x_sp(8u, 8u);
+    const uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        pre1, pre2,
+        enc_str_x_sp(0u, 0u),
+        set_x8,
+        enc_bl(16),
+        enc_ldr_x_sp(0u, 8u),
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "combo_stack_x8_unaligned";
+    in.name_len = 24u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode >= 1u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_call_stack_gp8(") != nullptr);
+    CHECK(std::strstr(r.text, "csel x13, x15, x13, lo") != nullptr);
+  }
+}
+
+
+// PR #10016 (Round 8 Agent B, corpus 1986): Sparse full-Q vector overwrite
+// (e.g. LDR D1,[X0] while D0 remains entry OP_PARAM(v0)) on a stack-bridged call.
+static void test_stack_bridge_sparse_vec_override() {
+  // Mode 0 (valid Recompile): LDR D1,[X0] leaves D0 untouched -> recovers with in_q0_q3.v1 override.
+  // Mode 1 (negative control Recompile): INS V1.D[1], X0 (partial-lane write) -> fail closed.
+  // Mode 2 (Display invariance): Mode 0 input in Display mode -> keeps /* unresolved stack arguments */.
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    const uint32_t prep = (mode == 1u) ? 0x4e181c01u : 0xfd400001u;  // INS V1.D[1], X0 vs LDR D1, [X0]
+    const uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        prep,
+        0x1e612000u,  // FCMP D0, D1 (uses both entry D0 and overwritten D1)
+        0x540000a9u,  // B.LS +5 (to epilogue)
+        enc_str_x_sp(1u, 0u),
+        enc_movz(0u, 1u),
+        enc_bl(16),
+        enc_movz(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "stack_bridge_sparse_vec";
+    in.name_len = 23u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = (mode == 2u) ? IrV2OutputIntent::Display : IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 1u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    } else if (mode == 2u) {
+      CHECK(status == HEX_OK && r.text != nullptr);
+      CHECK(std::strstr(r.text, "/* unresolved stack arguments */") != nullptr);
+    } else {
+      CHECK(status == HEX_OK && r.validate.ok && r.text != nullptr);
+      CHECK(std::strstr(r.text, "hex_capture_stack_gp8(") != nullptr ||
+            std::strstr(r.text, "hex_call_stack_gp8(") != nullptr);
+      CHECK(std::strstr(r.text, "in_q0_q3.v1 =") != nullptr);
+      CHECK(std::strstr(r.text, "in_q0_q3.v0 =") == nullptr);
+    }
+  }
+}
+
+
+// PR #10016 (Round 8 Agent B, corpus 2828): Single-block multi-step frame with
+// callee-saved GP carry (e.g. MOV X19, X0 before BL0, used in step 2).
+static void test_frame_step_callee_saved_carry() {
+  // Valid case: prologue saves X19/X20 at [SP,#16] and X29/X30 at [SP,#32];
+  // MOV X19, X0; STR X0, [SP,#8]; ADD X0, SP, #8; BL +44 (sub_100044);
+  // BL +52 (sub_100050); MOV X0, X19; BL +60 (sub_100060);
+  // restores X29/X30, X19/X20; ADD SP, #48; RET.
+  const uint32_t words_valid[] = {
+      enc_sub_sp(48u),
+      enc_stp_x_off(20u, 19u, 31u, 16u),
+      enc_stp_x_off(29u, 30u, 31u, 32u),
+      enc_add_x_sp(29u, 32u),
+      enc_mov_x(19u, 0u),
+      enc_str_x_sp(0u, 8u),
+      enc_add_x_sp(0u, 8u),
+      enc_bl(11),  // idx 7 -> 0x1001C + 44 = 0x10048
+      enc_bl(13),  // idx 8 -> 0x10020 + 52 = 0x10054
+      enc_mov_x(0u, 19u),
+      enc_bl(15),  // idx 10 -> 0x10028 + 60 = 0x10064
+      enc_ldp_x_off(29u, 30u, 31u, 32u),
+      enc_ldp_x_off(20u, 19u, 31u, 16u),
+      enc_add_sp(48u),
+      enc_ret()};
+  // Negative control: identical except X19 is NOT saved in prologue -> must fail closed.
+  const uint32_t words_neg[] = {
+      enc_sub_sp(48u),
+      enc_stp_x_off(29u, 30u, 31u, 32u),
+      enc_add_x_sp(29u, 32u),
+      enc_mov_x(19u, 0u),
+      enc_str_x_sp(0u, 8u),
+      enc_add_x_sp(0u, 8u),
+      enc_bl(11),
+      enc_bl(13),
+      enc_mov_x(0u, 19u),
+      enc_bl(15),
+      enc_ldp_x_off(29u, 30u, 31u, 32u),
+      enc_add_sp(48u),
+      enc_ret()};
+
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words_valid, r, nullptr, kBase, "step_carry") == HEX_OK && r.validate.ok && r.text);
+  CHECK(std::strstr(r.text, "hex_step_step_carry_1") != nullptr);
+  CHECK(std::strstr(r.text, "hex_step_step_carry_2") != nullptr);
+  CHECK(std::strstr(r.text, "hex_carry") != nullptr);
+
+  // Negative control: unsaved X19 must fail closed.
+  {
+    IrV2Result nr{};
+    CHECK(recompile_x8_calls(words_neg, nr, nullptr, kBase, "step_carry_neg") == HEX_ERR_UNSUPPORTED && !nr.validate.ok);
+  }
+
+  // Display-mode invariance: Display must not emit hex_step_ or hex_carry.
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs din{};
+    din.words = words_valid;
+    din.word_count = sizeof(words_valid) / sizeof(words_valid[0]);
+    din.base_addr = kBase;
+    din.name = "step_carry";
+    din.name_len = 10u;
+    din.abi_variant = Arm64AbiVariant::AAPCS64;
+    din.output_intent = IrV2OutputIntent::Display;
+    IrV2Result dr{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, din, &dr) == HEX_OK && dr.text);
+    CHECK(!std::strstr(dr.text, "hex_step_") && !std::strstr(dr.text, "hex_carry"));
+  }
+
+  // End-to-end QEMU-AArch64 probe: verify exact SP, carried X0, and X19 preservation.
+  std::string probe = R"asm(
+.text
+.globl _start, sub_100048, sub_100054, sub_100064
+_start:
+  mov x19, #0x234
+  mov x0, #41
+  mov x2, #17
+  bl original
+  cmp x0, #200
+  b.ne 1f
+  cmp x19, #0x234
+  b.ne 1f
+  mov x0, #41
+  mov x2, #17
+  bl step_carry
+  cmp x0, #200
+  b.ne 1f
+  cmp x19, #0x234
+  b.ne 1f
+  mov x0, #0
+  b 2f
+1: mov x0, #1
+2: mov x8, #93
+  svc #0
+sub_100048:
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne 1b
+  ldr x10, [x0]
+  cmp x10, #41
+  b.ne 1b
+  mov x0, #77
+  mov x2, #19
+  ret
+sub_100054:
+  cmp x0, #77
+  b.ne 1b
+  cmp x2, #19
+  b.ne 1b
+  mov x1, #159
+  mov x0, #99
+  ret
+sub_100064:
+  // Expect x0 == 41 (carried via x19 from entry!), x1 == 159 (forwarded from sub_100054!)
+  cmp x0, #41
+  b.ne 1b
+  cmp x1, #159
+  b.ne 1b
+  add x0, x0, x1
+  ret
+)asm";
+  probe += "original:\n";
+  for (uint32_t word : words_valid) {
+    if (word == enc_bl(11)) probe += "bl sub_100048\n";
+    else if (word == enc_bl(13)) probe += "bl sub_100054\n";
+    else if (word == enc_bl(15)) probe += "bl sub_100064\n";
+    else probe += ".inst " + std::to_string(word) + "\n";
+  }
+  run_entry_probe(r.text, probe.c_str(), false, "sub_100048");
+}
+
+// #10016 (Round 8 Agent B): 3-block skip-to-epilogue diamond with multi-step frame
+// and callee-saved carry return (e.g. BL0; MOV X19, X0; CBZ X0, join; BL1; BL2; join: BL3; MOV X0, X19; RET).
+static void test_frame_step_three_block_skip_and_carry_return() {
+  const uint32_t words_valid[] = {
+      enc_sub_sp(48u),
+      enc_stp_x_off(20u, 19u, 31u, 16u),
+      enc_stp_x_off(29u, 30u, 31u, 32u),
+      enc_add_x_sp(29u, 32u),
+      enc_str_x_sp(0u, 8u),
+      enc_add_x_sp(0u, 8u),
+      enc_bl(14),               // idx 6  -> 0x10018 + 56 = 0x10050 (sub_100050)
+      enc_mov_x(19u, 0u),       // idx 7  -> carry BL0 result in X19
+      enc_cbz(0u, 4),           // idx 8  -> if X0 == 0, skip blk1 to idx 12 (blk2)
+      enc_bl(15),               // idx 9  -> 0x10024 + 60 = 0x10060 (sub_100060)
+      enc_mov_x(0u, 19u),       // idx 10
+      enc_bl(17),               // idx 11 -> 0x1002C + 68 = 0x10070 (sub_100070)
+      enc_mov_x(0u, 19u),       // idx 12 (join blk2)
+      enc_bl(19),               // idx 13 -> 0x10034 + 76 = 0x10080 (sub_100080)
+      enc_mov_x(0u, 19u),       // idx 14 -> return carried X19
+      enc_ldp_x_off(29u, 30u, 31u, 32u),
+      enc_ldp_x_off(20u, 19u, 31u, 16u),
+      enc_add_sp(48u),
+      enc_ret()};
+
+  // Negative control 1: X19/X20 not saved in prologue -> must fail closed.
+  const uint32_t words_neg_unsaved[] = {
+      enc_sub_sp(48u),
+      enc_stp_x_off(29u, 30u, 31u, 32u),
+      enc_add_x_sp(29u, 32u),
+      enc_str_x_sp(0u, 8u),
+      enc_add_x_sp(0u, 8u),
+      enc_bl(14),
+      enc_mov_x(19u, 0u),
+      enc_cbz(0u, 4),
+      enc_bl(15),
+      enc_mov_x(0u, 19u),
+      enc_bl(17),
+      enc_mov_x(0u, 19u),
+      enc_bl(19),
+      enc_mov_x(0u, 19u),
+      enc_ldp_x_off(29u, 30u, 31u, 32u),
+      enc_add_sp(48u),
+      enc_ret()};
+
+  // Negative control 2: join block returns a non-memory PHI (X0 from either BL0 or BL2) -> must fail closed.
+  const uint32_t words_neg_phi_ret[] = {
+      enc_sub_sp(48u),
+      enc_stp_x_off(20u, 19u, 31u, 16u),
+      enc_stp_x_off(29u, 30u, 31u, 32u),
+      enc_add_x_sp(29u, 32u),
+      enc_str_x_sp(0u, 8u),
+      enc_add_x_sp(0u, 8u),
+      enc_bl(14),
+      enc_mov_x(19u, 0u),
+      enc_cbz(0u, 4),
+      enc_bl(15),
+      enc_mov_x(0u, 19u),
+      enc_bl(17),
+      enc_ldp_x_off(29u, 30u, 31u, 32u),
+      enc_ldp_x_off(20u, 19u, 31u, 16u),
+      enc_add_sp(48u),
+      enc_ret()};
+
+  IrV2Result r{};
+  CHECK(recompile_x8_calls(words_valid, r, nullptr, kBase, "step_skip") == HEX_OK && r.validate.ok && r.text);
+  CHECK(std::strstr(r.text, "hex_step_step_skip_1") != nullptr);
+  CHECK(std::strstr(r.text, "hex_step_step_skip_2") != nullptr);
+  CHECK(std::strstr(r.text, "hex_step_step_skip_3") != nullptr);
+  CHECK(std::strstr(r.text, ".L_hex_join_step_skip") != nullptr);
+  CHECK(std::strstr(r.text, "cbz x0, .L_hex_join_step_skip") != nullptr);
+
+  // Negative controls must fail closed.
+  {
+    IrV2Result nr1{};
+    CHECK(recompile_x8_calls(words_neg_unsaved, nr1, nullptr, kBase, "step_skip_neg1") == HEX_ERR_UNSUPPORTED && !nr1.validate.ok);
+    IrV2Result nr2{};
+    CHECK(recompile_x8_calls(words_neg_phi_ret, nr2, nullptr, kBase, "step_skip_neg2") == HEX_ERR_UNSUPPORTED && !nr2.validate.ok);
+  }
+
+  // Display-mode invariance: Display must not emit hex_step_, hex_carry, or .L_hex_join_.
+  {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs din{};
+    din.words = words_valid;
+    din.word_count = sizeof(words_valid) / sizeof(words_valid[0]);
+    din.base_addr = kBase;
+    din.name = "step_skip";
+    din.name_len = 9u;
+    din.abi_variant = Arm64AbiVariant::AAPCS64;
+    din.output_intent = IrV2OutputIntent::Display;
+    IrV2Result dr{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, din, &dr) == HEX_OK && dr.text);
+    CHECK(!std::strstr(dr.text, "hex_step_") && !std::strstr(dr.text, "hex_carry") &&
+          !std::strstr(dr.text, ".L_hex_join_"));
+  }
+
+  // End-to-end QEMU-AArch64 probe: test BOTH fall-through (x0 != 0) and taken-skip (x0 == 0).
+  std::string probe = R"asm(
+.data
+trace_mask: .quad 0
+.text
+.globl _start, sub_100050, sub_100060, sub_100070, sub_100080
+_start:
+  mov x19, #0x234
+  mov x20, #0x345
+  // 1) Fall-through path on original (x0 = 41 -> expects return 41, trace_mask = 0x1 | 0x2 | 0x4 | 0x8 = 15)
+  adrp x9, trace_mask
+  add x9, x9, :lo12:trace_mask
+  str xzr, [x9]
+  mov x0, #41
+  bl original
+  cmp x0, #41
+  b.ne 1f
+  cmp x19, #0x234
+  b.ne 1f
+  cmp x20, #0x345
+  b.ne 1f
+  adrp x9, trace_mask
+  add x9, x9, :lo12:trace_mask
+  ldr x10, [x9]
+  cmp x10, #15
+  b.ne 1f
+  // 2) Fall-through path on recompiled step_skip
+  str xzr, [x9]
+  mov x0, #41
+  bl step_skip
+  cmp x0, #41
+  b.ne 1f
+  cmp x19, #0x234
+  b.ne 1f
+  cmp x20, #0x345
+  b.ne 1f
+  adrp x9, trace_mask
+  add x9, x9, :lo12:trace_mask
+  ldr x10, [x9]
+  cmp x10, #15
+  b.ne 1f
+  // 3) Taken-skip path on original (x0 = 0 -> skips sub_100060 & sub_100070, trace_mask = 0x1 | 0x8 = 9)
+  str xzr, [x9]
+  mov x0, #0
+  bl original
+  cmp x0, #0
+  b.ne 1f
+  cmp x19, #0x234
+  b.ne 1f
+  cmp x20, #0x345
+  b.ne 1f
+  adrp x9, trace_mask
+  add x9, x9, :lo12:trace_mask
+  ldr x10, [x9]
+  cmp x10, #9
+  b.ne 1f
+  // 4) Taken-skip path on recompiled step_skip
+  str xzr, [x9]
+  mov x0, #0
+  bl step_skip
+  cmp x0, #0
+  b.ne 1f
+  cmp x19, #0x234
+  b.ne 1f
+  cmp x20, #0x345
+  b.ne 1f
+  adrp x9, trace_mask
+  add x9, x9, :lo12:trace_mask
+  ldr x10, [x9]
+  cmp x10, #9
+  b.ne 1f
+  mov x0, #0
+  b 2f
+1: mov x0, #1
+2: mov x8, #93
+  svc #0
+sub_100050:
+  add x9, sp, #8
+  cmp x0, x9
+  b.ne 1b
+  ldr x0, [x0]
+  adrp x9, trace_mask
+  add x9, x9, :lo12:trace_mask
+  ldr x10, [x9]
+  orr x10, x10, #1
+  str x10, [x9]
+  ret
+sub_100060:
+  cmp x0, #41
+  b.ne 1b
+  adrp x9, trace_mask
+  add x9, x9, :lo12:trace_mask
+  ldr x10, [x9]
+  orr x10, x10, #2
+  str x10, [x9]
+  mov x0, #99
+  ret
+sub_100070:
+  cmp x0, #41
+  b.ne 1b
+  adrp x9, trace_mask
+  add x9, x9, :lo12:trace_mask
+  ldr x10, [x9]
+  orr x10, x10, #4
+  str x10, [x9]
+  mov x0, #88
+  ret
+sub_100080:
+  adrp x9, trace_mask
+  add x9, x9, :lo12:trace_mask
+  ldr x10, [x9]
+  orr x10, x10, #8
+  str x10, [x9]
+  mov x0, #77
+  ret
+)asm";
+  probe += "original:\n";
+  for (uint32_t word : words_valid) {
+    if (word == enc_bl(14)) probe += "bl sub_100050\n";
+    else if (word == enc_bl(15)) probe += "bl sub_100060\n";
+    else if (word == enc_bl(17)) probe += "bl sub_100070\n";
+    else if (word == enc_bl(19)) probe += "bl sub_100080\n";
+    else probe += ".inst " + std::to_string(word) + "\n";
+  }
+  run_entry_probe(r.text, probe.c_str(), false, "sub_100050");
+}
+
+// #10016 (Round 8 Agent D): Generalized stack-only AAPCS64 resumable frame
+// for fixed-frame functions with stack-derived pointer escapes and/or pre-escape
+// stack stores. Includes negative controls proving caller-stack reads,
+// unverified epilogues, and SP-derived X8 indirect results remain fail-closed.
+static void test_resumable_stack_frame() {
+  auto run = [](const uint32_t* words, uint32_t count, const char* name) {
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    in.emit_stdint_header = false;
+    in.emit_unk_extern_decls = true;
+    IrV2Result res{};
+    decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    return std::pair<IrV2Result, std::string>(
+        res, res.text ? std::string(res.text, res.text_len) : std::string());
+  };
+
+  // Positive 1: 48-byte fixed frame, saves x19 + x29/x30, passes SP-derived
+  // pointer to two external BLs with x19 live across call #1 and non-SP x8=42.
+  const uint32_t pos_saved_gp[] = {
+      enc_sub_sp(48u),
+      enc_stp_x_off(20u, 19u, 31u, 16u),
+      enc_stp_x_off(29u, 30u, 31u, 32u),
+      enc_add_x_sp(29u, 32u),
+      enc_mov_x(19u, 0u),
+      enc_str_x_sp(1u, 8u),
+      enc_cbz(1u, 5),
+      enc_add_x_sp(0u, 8u),
+      0x52800548u,  // mov w8, #42
+      0xb90003e8u,  // str w8, [sp, #0]
+      enc_bl(0x400),
+      enc_mov_x(0u, 19u),
+      enc_add_x_sp(1u, 8u),
+      0x52800548u,
+      0xb90003e8u,
+      enc_bl(0x480),
+      enc_ldr_x_sp(0u, 8u),
+      0x8b130000u,  // add x0, x0, x19
+      enc_ldp_x_off(29u, 30u, 31u, 32u),
+      enc_ldp_x_off(20u, 19u, 31u, 16u),
+      enc_add_sp(48u),
+      enc_ret(),
+  };
+  {
+    auto [r, txt] = run(pos_saved_gp, sizeof(pos_saved_gp) / sizeof(pos_saved_gp[0]), "rsf_pos_saved_gp");
+    CHECK(r.status == HEX_OK);
+    CHECK(r.validate.unknown_arg_count == 0u);
+    CHECK(txt.find("hex_body_rsf_pos_saved_gp") != std::string::npos);
+    CHECK(txt.find("hex_bank[28]") != std::string::npos);
+    CHECK(txt.find("hex_bank[8] = (uint64_t)(42)") != std::string::npos);
+    CHECK(txt.find("blr x16") != std::string::npos);
+  }
+
+  // Negative 1: Caller-stack read [sp, #48] (= entry_sp + 0) must stay fail-closed.
+  const uint32_t neg_caller_stack[] = {
+      enc_sub_sp(48u),
+      enc_stp_x_off(20u, 19u, 31u, 16u),
+      enc_stp_x_off(29u, 30u, 31u, 32u),
+      enc_add_x_sp(29u, 32u),
+      enc_mov_x(19u, 0u),
+      enc_str_x_sp(1u, 8u),
+      enc_ldr_x_sp(2u, 48u),  // caller stack [entry_sp + 0]!
+      enc_cbz(1u, 3),
+      enc_add_x_sp(0u, 8u),
+      enc_bl(0x400),
+      enc_mov_x(0u, 19u),
+      enc_add_x_sp(1u, 8u),
+      enc_bl(0x480),
+      enc_ldr_x_sp(0u, 8u),
+      0x8b130000u,
+      enc_ldp_x_off(29u, 30u, 31u, 32u),
+      enc_ldp_x_off(20u, 19u, 31u, 16u),
+      enc_add_sp(48u),
+      enc_ret(),
+  };
+  {
+    auto [r, txt] = run(neg_caller_stack, sizeof(neg_caller_stack) / sizeof(neg_caller_stack[0]), "rsf_neg_caller_stack");
+    CHECK(r.status != HEX_OK);
+  }
+
+  // Negative 2: Missing x20/x19 restore in epilogue must stay fail-closed.
+  const uint32_t neg_bad_epilogue[] = {
+      enc_sub_sp(48u),
+      enc_stp_x_off(20u, 19u, 31u, 16u),
+      enc_stp_x_off(29u, 30u, 31u, 32u),
+      enc_add_x_sp(29u, 32u),
+      enc_mov_x(19u, 0u),
+      enc_str_x_sp(1u, 8u),
+      0x52800548u,
+      0xb90003e8u,
+      enc_cbz(1u, 3),
+      enc_add_x_sp(0u, 8u),
+      enc_bl(0x400),
+      enc_mov_x(0u, 19u),
+      enc_add_x_sp(1u, 8u),
+      enc_bl(0x480),
+      enc_ldr_x_sp(0u, 8u),
+      0x8b130000u,
+      enc_ldp_x_off(29u, 30u, 31u, 32u),
+      enc_add_sp(48u),
+      enc_ret(),
+  };
+  {
+    auto [r, txt] = run(neg_bad_epilogue, sizeof(neg_bad_epilogue) / sizeof(neg_bad_epilogue[0]), "rsf_neg_bad_epilogue");
+    CHECK(r.status != HEX_OK);
+  }
+
+  // Negative 3: SP-derived X8 indirect result (add x8, sp, #8) must stay fail-closed.
+  const uint32_t neg_sp_x8[] = {
+      enc_sub_sp(48u),
+      enc_stp_x_off(20u, 19u, 31u, 16u),
+      enc_stp_x_off(29u, 30u, 31u, 32u),
+      enc_add_x_sp(29u, 32u),
+      enc_mov_x(19u, 0u),
+      enc_str_x_sp(1u, 8u),
+      enc_cbz(1u, 4),
+      enc_add_x_sp(8u, 0u),  // SP-derived X8 indirect result!
+      enc_add_x_sp(0u, 8u),
+      enc_bl(0x400),
+      enc_mov_x(0u, 19u),
+      enc_add_x_sp(1u, 8u),
+      enc_bl(0x480),
+      enc_ldr_x_sp(0u, 8u),
+      0x8b130000u,
+      enc_ldp_x_off(29u, 30u, 31u, 32u),
+      enc_ldp_x_off(20u, 19u, 31u, 16u),
+      enc_add_sp(48u),
+      enc_ret(),
+  };
+  {
+    auto [r, txt] = run(neg_sp_x8, sizeof(neg_sp_x8) / sizeof(neg_sp_x8[0]), "rsf_neg_sp_x8");
+    CHECK(r.status != HEX_OK);
+  }
+}
+
+// PR #10016 (Round 5 Agent A): Unprototyped AAPCS64 stack-bridged calls can
+// carry up to 8 GP args plus 8 VEC args (16 total, e.g. corpus 1833 with 8 GP
+// + 2 VEC = 10 > 8). Raise the call_arg_cnt cap to 8 + kCallSnapVecRegs while
+// guarding snap->gp[prefix] with prefix < 8 so prefix == 8 never aliases X8.
+// Negative controls: partial-lane VEC write (INS V1.D[1], X0) and SP-derived
+// X8 (ADD X8, SP, #16) must still fail closed.
+static void test_stack_bridge_more_than_8_mixed_args() {
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    const uint32_t v1_prep = mode == 1u ? 0x4e181c01u : 0xfd400401u;  // INS V1.D[1],X0 vs LDR D1,[X0,#8]
+    const uint32_t x8_prep = mode == 2u ? enc_add_x_sp(8u, 16u) : enc_movz(8u, 9u);
+    const uint32_t words[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        enc_str_x_sp(0u, 0u),
+        0xfd400000u,  // LDR D0, [X0]
+        v1_prep,
+        enc_movz(0u, 1u), enc_movz(1u, 2u), enc_movz(2u, 3u), enc_movz(3u, 4u),
+        enc_movz(4u, 5u), enc_movz(5u, 6u), enc_movz(6u, 7u), enc_movz(7u, 8u),
+        x8_prep,
+        enc_bl(32),
+        enc_movz(0u, 0u),
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "stack_bridge_gt8";
+    in.name_len = 16u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode != 0u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_call_stack_gp8(") != nullptr ||
+          std::strstr(r.text, "hex_capture_stack_gp8(") != nullptr);
+    CHECK(std::strstr(r.text, "in_q0_q3.v0 =") != nullptr);
+    CHECK(std::strstr(r.text, "in_q0_q3.v1 =") != nullptr);
+    CHECK(std::strstr(r.text, "unresolved stack arguments") == nullptr);
+  }
+}
+
+// PR #10016 (Round 5 Agent A): Pure-noreturn functions (no RET block, e.g.
+// corpus 1386, 1387) mark the prologue STP X29, X30, [SP, #N-16] with
+// IR_MEM_FRAME_RECORD without IR_MEM_CALLEE_SPILL. Include IR_MEM_FRAME_RECORD
+// in scratch.frame_record_stores so the noreturn FP/LR window check sees it.
+// Negative control: overwriting saved LR at [SP, #24] before BL must fail closed.
+static void test_pure_noreturn_frame_record_stack_window() {
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    const uint32_t clobber = mode == 1u ? enc_str_x_sp(31u, 24u) : 0xd503201fu;  // STR XZR,[SP,#24] vs NOP
+    const uint32_t words[] = {
+        enc_sub_sp(32u), enc_stp_x_off(29u, 30u, 31u, 16u), enc_add_x_sp(29u, 16u),
+        enc_str_x_sp(0u, 0u),
+        enc_movz(0u, 1u),
+        clobber,
+        enc_bl(32),
+        enc_movz(0u, 2u),
+        enc_bl(64)};
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.name = "pure_noreturn_fr";
+    in.name_len = 16u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 1u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(status == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_call_stack_gp8(") != nullptr ||
+          std::strstr(r.text, "hex_capture_stack_gp8(") != nullptr);
+    CHECK(std::strstr(r.text, "unresolved stack arguments") == nullptr);
+  }
+}
+
+
+// #10016 (Round 11 Agent G2): Positive + 1-condition-broken negative tests for
+// Fixes A (SP-offset X8 independent of zeroed indirect_result_offset),
+// B (general OP_ICALL with distinct target v.src0 and X8),
+// C (non-SP X8 mirroring: LDP d.rm==8 + pure OP_CONST vs dynamic SP-derived X8),
+// D (modified Q0..Q7 mirroring with force_mat vs live-across-call vec / call-clobber dep).
+static void test_resumable_frame_general_r11_fixes() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Fix A: Two distinct SP-offset X8 calls (SP+8 and SP+16) with stack-escape arg;
+  // negative overlaps saved x22,x21 at SP+32.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_str_x_sp(0u, 24u),                 // 7
+        enc_add_x_sp(8u, 8u),                  // 8  X8 = SP+8
+        enc_bl(64),                            // 9
+        enc_add_x_sp(8u, 16u),                 // 10 X8 = SP+16
+        enc_mov_x(0u, 19u),                    // 11
+        enc_add_x_sp(1u, 0u),                  // 12 stack escape arg
+        enc_bl(64),                            // 13
+        enc_mov_x(0u, 20u),                    // 14
+        enc_bl(64),                            // 15
+        enc_ldr_x_sp(0u, 8u),                  // 16
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 17
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 18
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 19
+        enc_add_sp(80u),                       // 20
+        enc_ret()                              // 21
+    };
+    if (mode == 1u) words[8] = enc_add_x_sp(8u, 32u); // overlaps saved x22,x21
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_fix_a", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 8);"));
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 16);"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+
+  // Fix B: OP_ICALL (BLR X9) with distinct target X9 and X8 = SP+8; negative has X8 = SP+32.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_str_x_sp(0u, 24u),                 // 7
+        enc_mov_x(9u, 2u),                     // 8  target = X2 in X9
+        enc_add_x_sp(8u, 8u),                  // 9  X8 = SP+8 (distinct from X9)
+        0xd63f0120u,                           // 10 blr x9
+        enc_mov_x(0u, 19u),                    // 11
+        enc_add_x_sp(1u, 0u),                  // 12 stack escape arg
+        enc_bl(64),                            // 13
+        enc_mov_x(0u, 20u),                    // 14
+        enc_bl(64),                            // 15
+        enc_ldr_x_sp(0u, 8u),                  // 16
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 17
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 18
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 19
+        enc_add_sp(80u),                       // 20
+        enc_ret()                              // 21
+    };
+    if (mode == 1u) words[9] = enc_add_x_sp(8u, 32u); // overlaps saved x22,x21
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_fix_b", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_bank[9] = (uint64_t)("));
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 8);"));
+      CHECK(!std::strstr(r.text, "hex_bank[8] = hex_bank[9];"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+
+  // Fix C: Non-SP X8 mirroring (LDP X21, X8, [X19] with d.rm==8 + pure OP_CONST X8=#19);
+  // negative uses dynamic SP-derived X8 (ADD X8, SP, X1).
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_str_x_sp(0u, 24u),                 // 7
+        enc_add_x_sp(8u, 0u),                  // 8  X8 = SP+0
+        enc_bl(64),                            // 9
+        enc_ldp_x_off(21u, 8u, 19u, 0u),       // 10 LDP X21, X8, [X19] (d.rm == 8)
+        enc_mov_x(0u, 21u),                    // 11
+        enc_mov_x(1u, 8u),                     // 12 keep X8 live
+        enc_add_x_sp(2u, 0u),                  // 13 stack escape arg
+        enc_bl(64),                            // 14
+        enc_movz(8u, 19u),                     // 15 pure OP_CONST X8 = 19
+        enc_mov_x(0u, 20u),                    // 16
+        enc_bl(64),                            // 17
+        enc_ldr_x_sp(0u, 8u),                  // 18
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 19
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 20
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 21
+        enc_add_sp(80u),                       // 22
+        enc_ret()                              // 23
+    };
+    if (mode == 1u) words[15] = 0x8b2163e8u; // add x8, sp, x1 (dynamic SP-derived X8)
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_fix_c", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(19"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+
+  // Fix D: Modified Q0 mirrored into hex_bank[22..23] with force_mat before intervening zero store;
+  // mode 1 negative: Q0 live across call (str q0 after bl); mode 2 negative: fmov s0, w1 (OP_CALL_CLOBBER).
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_str_x_sp(0u, 24u),                 // 7  stack store before call
+        enc_add_x_sp(8u, 0u),                  // 8  X8 = SP+0
+        0x528000E1u,                           // 9  movz w1, #7 (forces resumable_frame_general)
+        enc_bl(64),                            // 9
+        0x3dc003e0u,                           // 10 ldr q0, [sp, #0]
+        0x3d8007e0u,                           // 10 str q0, [sp, #16]
+        0xf90003ffu,                           // 11 str xzr, [sp, #0]
+        enc_mov_x(0u, 19u),                    // 12
+        enc_add_x_sp(1u, 0u),                  // 13 stack escape arg
+        enc_bl(64),                            // 14
+        0xd503201fu,                           // 15 nop (mode 1: str q0, [x19])
+        enc_mov_x(0u, 20u),                    // 16
+        enc_bl(64),                            // 17
+        enc_ldr_x_sp(0u, 16u),                 // 18
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 19
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 20
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 21
+        enc_add_sp(80u),                       // 22
+        enc_ret()                              // 23
+    };
+    if (mode == 1u) words[17] = 0x3d800260u; // str q0, [x19] -> Q0 live across call 1
+    if (mode == 2u) {
+      words[11] = 0x1e270020u;                // fmov s0, w1 (OP_CALL_CLOBBER from call 0)
+      words[12] = 0xbd0013e0u;               // str s0, [sp, #16] (keep s0 live)
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_fix_d", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "__builtin_memcpy(&hex_bank[22], &hex_rtmp, 16);"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+
+static void test_resumable_frame_general_extra_spills() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Positive: 1 callee-saved GP pair (x20,x19 -> reg_spills=2), but 3 live GP values
+  // across call 1 (x19, x20, plus inlined comparison operands a1/a2 across call).
+  // Specifically: compute (a1 == a2) via cmp+cset w20 before call 1, where ir_c_backend
+  // inlines the comparison after call 1, making 3 values (a1, a2, a3) live across call 1
+  // (> reg_spills=2). With no caller-stack access, extra spill slot above x29 is allocated.
+  // Negative (mode 1): load from [sp, #64] (caller stack, sp_off==0) -> resume_no_caller_stack=false
+  // -> must fail closed because 3 > reg_spills=2!
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    // 64B frame, 1 pair (x22,x21 -> reg_spills=2), outgoing stack slot at [sp,#0]
+    // forcing resume_x8_general. cmp x0,x1; csel x0,x0,x1,cc; cset w22,eq across call 1
+    // makes 3 GP vars (a1, a2, a3) live across call 1 (> reg_spills=2).
+    // mode 0: no caller stack access -> extra 16B spill slot allocated above x29.
+    // mode 1: ldr x10, [sp, #64] (sp_off==0, caller stack) -> must fail closed!
+    uint32_t words[] = {
+        enc_sub_sp(64u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2
+        enc_add_x_sp(29u, 48u),                // 3
+        enc_mov_x(21u, 2u),                    // 4  x21 = a3
+        enc_str_x_sp(2u, 0u),                  // 5  outgoing stack slot before call 1
+        0xeb01001fu,                           // 6  cmp x0, x1
+        0x9a813000u,                           // 7  csel x0, x0, x1, cc
+        0x1a9f17f6u,                           // 8  cset w22, eq
+        0xd503201fu,                           // 9  nop (mode 1: ldr x10, [sp, #64])
+        0xd503201fu,                           // 10 nop (mode 1: str x10, [sp, #24])
+        enc_add_x_sp(8u, 8u),                  // 11 X8 = SP+8
+        enc_bl(64),                            // 12 call 1 (a1, a2, a3 live -> 3 > reg_spills=2)
+        0x7100001fu,                           // 13 cmp w0, #0
+        0x1a9613e0u,                           // 14 csel w0, wzr, w22, ne
+        enc_str_x_sp(0u, 0u),                  // 15 str x0, [sp, #0]
+        enc_add_x_sp(8u, 16u),                 // 16 X8 = SP+16
+        enc_mov_x(0u, 21u),                    // 17 mov x0, x21
+        enc_add_x_sp(1u, 0u),                  // 18 add x1, sp, #0
+        enc_bl(64),                            // 19 call 2
+        enc_ldr_x_sp(0u, 8u),                  // 20 ldr x0, [sp, #8]
+        enc_bl(64),                            // 21 call 3
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 22
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 23
+        enc_add_sp(64u),                       // 24
+        enc_ret()                              // 25
+    };
+    if (mode == 1u) {
+      words[9] = enc_ldr_x_sp(10u, 64u);       // ldr x10, [sp, #64] (caller stack sp_off==0)
+      words[10] = enc_str_x_sp(10u, 24u);      // str x10, [sp, #24]
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_extra_spills", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.text &&
+            std::strstr(r.text, "sub sp, sp, #16") != nullptr &&
+            std::strstr(r.text, "add sp, sp, #16") != nullptr &&
+            std::strstr(r.text, "*(uint64_t*)(stack_frame + 64)") != nullptr);
+    } else {
+      CHECK(st != HEX_OK);
+    }
+  }
+
+  // Negative (dominating-call OP_PARAM reload): call 1 clobbers x1, then mov x1, x19
+  // restores entry x1 (OP_PARAM(1)) before call 2 which only takes x0 in call_args.
+  // Must fail closed so stale post-call hex_bank[1] is not silently passed as x1.
+  {
+    uint32_t words[] = {
+        enc_sub_sp(64u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2
+        enc_add_x_sp(29u, 48u),                // 3
+        enc_mov_x(21u, 1u),                    // 4  x21 = entry x1 (OP_PARAM 1)
+        enc_mov_x(22u, 0u),                    // 5  x22 = entry x0
+        enc_str_x_sp(2u, 0u),                  // 6  outgoing stack slot -> forces resume_x8_general
+        enc_add_x_sp(8u, 8u),                  // 7  X8 = SP+8
+        enc_bl(64),                            // 8  call 1 (clobbers x1)
+        enc_mov_x(0u, 22u),                    // 9
+        enc_mov_x(1u, 21u),                    // 10 mov x1, x21 -> snap->gp[1] == OP_PARAM(1) after dominating call!
+        enc_add_x_sp(8u, 16u),                 // 11 X8 = SP+16
+        enc_bl(64),                            // 12 call 2
+        enc_mov_x(0u, 22u),                    // 13
+        enc_add_x_sp(1u, 0u),                  // 14 stack escape
+        enc_bl(64),                            // 15 call 3
+        enc_ldr_x_sp(0u, 8u),                  // 16
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 17
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 18
+        enc_add_sp(64u),                       // 19
+        enc_ret()                              // 20
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_dom_param_reload", r);
+    // In resume_x8_general, either call 2 captures x1 explicitly (hex_bank[1] = (uint64_t)(a2))
+    // or resumable_frame_general fails closed (never silently passes stale post-call hex_bank[1]).
+    if (st == HEX_OK && r.text && std::strstr(r.text, "hex_bank") != nullptr) {
+      CHECK(std::strstr(r.text, "hex_bank[1] = (uint64_t)(a2)") != nullptr);
+    } else {
+      CHECK(st != HEX_OK);
+    }
+  }
+}
+
+
+static void test_resumable_stack_frame_r11_b_fixes() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // B1: Dead OP_PHI in snap->gp[8] joining a live w8 write (cset w8, eq, also stored to [sp,#8])
+  // with OP_CALL_CLOBBER(8) from a sibling call branch.
+  // Positive (mode 0): track_x8 mirrors the live w8 write via hex_bank[8] and succeeds.
+  // Negative (mode 1): dead non-const load into x8 (ldr x8, [x0], never used) -> must fail closed.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(48u),                       // 0
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 1
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 2
+        enc_add_x_sp(29u, 32u),                // 3
+        enc_mov_x(19u, 0u),                    // 4
+        enc_cbz(1u, 4),                        // 5  if (a2 == 0) goto 9
+        // Branch B (call clobbers x8)
+        enc_bl(0x400),                         // 6
+        enc_str_x_sp(0u, 8u),                  // 7
+        0x14000005u,                              // 8  goto 13 (join)
+        // Branch A (live write to w8)
+        0xeb1f001fu,                           // 9  cmp x0, xzr
+        0x1a9f17e8u,                           // 10 cset w8, eq (mode 1: ldr x8, [x0] = 0xf9400008)
+        0xb9000be8u,                           // 11 str w8, [sp, #8] (mode 1: nop)
+        0xd503201fu,                           // 12 nop
+        // Join (snap->gp[8] = dead OP_PHI(w8, OP_CALL_CLOBBER(8)))
+        enc_str_x_sp(19u, 0u),                 // 13 outgoing stack slot
+        enc_add_x_sp(0u, 8u),                  // 14 stack escape
+        enc_bl(0x480),                         // 15 call 2
+        enc_ldr_x_sp(0u, 8u),                  // 16
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 17
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 18
+        enc_add_sp(48u),                       // 19
+        enc_ret()                              // 20
+    };
+    if (mode == 1u) {
+      words[10] = 0xf9400008u;                 // ldr x8, [x0] (dead load in x8)
+      words[11] = 0xd503201fu;                 // nop (makes ldr x8 dead)
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_b1", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.text && std::strstr(r.text, "hex_bank[8] = (uint32_t)") != nullptr);
+    } else {
+      CHECK(st != HEX_OK);
+    }
+  }
+
+  // B2: Final-word OP_CALL in guard_failure_block (__stack_chk_fail) with sp==base, fp==-16.
+  // Positive (mode 0): final-word bl at word_count-1 in guard_failure_block -> succeeds.
+  // Negative (mode 1): shift sp before final-word bl (add sp, sp, #16) -> sp != base -> fails closed.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(64u),                       // 0
+        enc_stp_x_off(20u, 19u, 31u, 32u),     // 1
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2
+        enc_add_x_sp(29u, 48u),                // 3
+        enc_mov_x(19u, 0u),                    // 4
+        0x90000008u, 0xf9404108u, 0xf9400108u, // 5..7 load stack canary into x8
+        enc_str_x_sp(8u, 24u),                 // 8  store canary at [sp,#24]
+        enc_add_x_sp(0u, 8u),                  // 9  stack escape to call 0
+        enc_bl(0x400),                         // 10 call 0
+        enc_add_x_sp(1u, 8u),                  // 11 stack escape to call 1
+        enc_mov_x(0u, 19u),                    // 12
+        enc_bl(0x480),                         // 13 call 1
+        enc_ldr_x_sp(8u, 24u),                 // 14 reload canary
+        0x90000009u, 0xf9404129u, 0xf9400129u, // 15..17 reload reference canary
+        0xeb08013fu,                           // 18 cmp x9, x8
+        0x540000c1u,                           // 19 b.ne +6 -> idx 25
+        enc_mov_x(0u, 19u),                    // 20
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 21
+        enc_ldp_x_off(20u, 19u, 31u, 32u),     // 22
+        enc_add_sp(64u),                       // 23
+        enc_ret(),                             // 24
+        0xd503201fu,                           // 25 nop (mode 1: add sp, sp, #16)
+        enc_bl(0x500)                          // 26 final-word __stack_chk_fail
+    };
+    if (mode == 1u) {
+      words[25] = enc_add_sp(16u);             // breaks sp == base at final-word call
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_b2", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.text && std::strstr(r.text, "hex_bank") != nullptr);
+    } else {
+      CHECK(st != HEX_OK);
+    }
+  }
+
+  // B3: Supersede partial site[0] outgoing_frame_bytes/capture_call_outputs bridge when
+  // a later site has an unresolved stack-arg gap; still reject indirect_result_unknown.
+  // Positive (mode 0): call 0 has stack store [sp,#0], call 1 has stack escape + [sp,#0] -> succeeds.
+  // Negative (mode 1): call 1 also sets X8 = SP+8 (indirect_result_unknown) -> fails closed.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(48u),                       // 0
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 1
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 2
+        enc_add_x_sp(29u, 32u),                // 3
+        enc_mov_x(19u, 0u),                    // 4
+        enc_str_x_sp(1u, 0u),                  // 5  site[0] outgoing stack arg
+        enc_bl(0x400),                         // 6  call 0 (partial outgoing bridge)
+        enc_str_x_sp(0u, 0u),                  // 7  site[1] outgoing stack arg
+        enc_add_x_sp(0u, 8u),                  // 8  site[1] stack escape
+        0xd503201fu,                           // 9  nop (mode 1: add x8, sp, #8 -> indirect_result_unknown)
+        enc_bl(0x480),                         // 10 call 1
+        enc_ldr_x_sp(0u, 8u),                  // 11
+        0x8b130000u,                           // 12 add x0, x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 13
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 14
+        enc_add_sp(48u),                       // 15
+        enc_ret()                              // 16
+    };
+    if (mode == 1u) {
+      words[9] = enc_add_x_sp(8u, 8u);         // X8 = SP+8 (indirect_result_unknown)
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_b3", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.text && std::strstr(r.text, "hex_bank") != nullptr);
+    } else {
+      CHECK(st != HEX_OK);
+    }
+  }
+}
+
+
+static void test_resumable_stack_frame_r11_a_d2_fixes() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // A1: Non-joined SP-offset x8 in [base, saved_top) on a non-tail call.
+  // Positive (mode 0): add x8, sp, #8 (off = -40 in [-48, -32)) -> succeeds and binds stack_frame + 8.
+  // Negative (mode 1): add x8, sp, #16 (off = -32 == saved_top, overlaps saved regs) -> fails closed.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(48u),                       // 0  base = -48
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 1  saved_top = -32
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 2
+        enc_add_x_sp(29u, 32u),                // 3
+        enc_mov_x(19u, 0u),                    // 4
+        enc_add_x_sp(8u, 8u),                  // 5  x8 = sp + 8 (mode 1: sp + 16)
+        enc_str_x_sp(8u, 0u),                  // 6  store scratch x8 to [sp]
+        enc_add_x_sp(0u, 0u),                  // 7  stack escape (sp + 0)
+        enc_bl(0x400),                         // 8  non-joined call
+        0xd503201fu,                           // 9  nop (scratch x8 not reloaded as sret)
+        0x8b130000u,                           // 10 add x0, x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 11
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 12
+        enc_add_sp(48u),                       // 13
+        enc_ret()                              // 14
+    };
+    if (mode == 1u) {
+      words[5] = enc_add_x_sp(8u, 16u);        // off = -32 == saved_top -> rejected
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_a1", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.text &&
+            std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 8)") != nullptr);
+    } else {
+      CHECK(st != HEX_OK);
+    }
+  }
+
+  // A2: Shrink-wrapped single-branch early-return guard (cbz x1, early_ret) at dec[0].
+  // Positive (mode 0): isolated early-return block (mov x0, #0; ret) -> succeeds.
+  // Negative (mode 1): early-return block writes callee-saved x19 (mov x19, #0; ret) -> fails closed.
+  // Negative (mode 2): framed body branches into unframed early-return block -> fails closed.
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    uint32_t words[] = {
+        enc_cbz(1u, 19),                       // 0  if (x1 == 0) goto 19 (early ret)
+        enc_sub_sp(48u),                       // 1  prol_start = 1
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 3
+        enc_add_x_sp(29u, 32u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        0xd503201fu,                           // 6  nop (mode 2: cbz x0, +13 -> idx 19)
+        enc_str_x_sp(1u, 0u),                  // 7
+        enc_add_x_sp(0u, 8u),                  // 8
+        enc_bl(0x400),                         // 9  call 0
+        enc_str_x_sp(0u, 0u),                  // 10
+        enc_add_x_sp(0u, 8u),                  // 11
+        enc_bl(0x480),                         // 12 call 1
+        enc_ldr_x_sp(0u, 8u),                  // 13
+        0x8b130000u,                           // 14 add x0, x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 15
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 16
+        enc_add_sp(48u),                       // 17
+        enc_ret(),                             // 18 framed return
+        0xd2800000u,                           // 19 mov x0, #0 (mode 1: mov x19, #0 = 0xd2800013)
+        enc_ret()                              // 20 early unframed return
+    };
+    if (mode == 1u) {
+      words[19] = 0xd2800013u;                 // mov x19, #0 (clobbers callee-saved reg)
+    } else if (mode == 2u) {
+      words[6] = enc_cbz(0u, 13);              // framed body jumps to unframed early return
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_a2", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.text && std::strstr(r.text, "hex_bank") != nullptr);
+    } else {
+      CHECK(st != HEX_OK);
+    }
+  }
+
+  // D2 + AAPCS64 callee-saved input guard:
+  // Positive (mode 0): verified prologue-store window + verified epilogue -> succeeds.
+  // Negative (mode 1): body store into saved-register slot [sp, #16] after pro_end_pc -> fails closed.
+  // Negative (mode 2): live read of incoming OP_CALLEE_SAVED(x20) (Swift swiftself) -> fails closed.
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(48u),                       // 0
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 1  pro_start_pc
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 2  pro_end_pc = +3*4
+        enc_add_x_sp(29u, 32u),                // 3
+        enc_mov_x(19u, 0u),                    // 4
+        0xd503201fu,                           // 5  nop (mode 1: str x0,[sp,#16]; mode 2: mov x1,x20)
+        enc_str_x_sp(1u, 0u),                  // 6
+        enc_bl(0x400),                         // 7  call 0
+        enc_str_x_sp(0u, 0u),                  // 9
+        enc_add_x_sp(0u, 8u),                  // 10
+        enc_bl(0x480),                         // 11 call 1
+        enc_ldr_x_sp(0u, 8u),                  // 12
+        0x8b130000u,                           // 13 add x0, x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 14
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 15
+        enc_add_sp(48u),                       // 16
+        enc_ret()                              // 17
+    };
+    if (mode == 1u) {
+      words[5] = enc_str_x_sp(0u, 16u);        // body write into saved-reg slot [sp,#16]
+    } else if (mode == 2u) {
+      words[5] = enc_mov_x(1u, 20u);           // reads incoming swiftself x20 as live arg
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_d2", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.text && std::strstr(r.text, "hex_bank") != nullptr);
+    } else {
+      CHECK(st != HEX_OK);
+    }
+  }
+}
+
+static void test_resumable_frame_general_callee_saved_fp_pairs() {
+  auto enc_stp_d_off = [](uint32_t rt1, uint32_t rt2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0x6d000000u | (((off / 8u) & 0x7fu) << 15) | (rt2 << 10) | (rn << 5) | rt1;
+  };
+  auto enc_ldp_d_off = [](uint32_t rt1, uint32_t rt2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0x6d400000u | (((off / 8u) & 0x7fu) << 15) | (rt2 << 10) | (rn << 5) | rt1;
+  };
+  auto enc_fmov_d = [](uint32_t rd, uint32_t rn) -> uint32_t {
+    return 0x1e604000u | (rn << 5) | rd;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // G1-C4: Callee-saved 64-bit FP/SIMD pairs (d9, d8) in resumable_frame_general
+  // with exact CFI save/restore and FP value preserved across calls.
+  // mode 0 (positive): matching prologue/epilogue stp/ldp d9, d8 at SP+32 -> succeeds.
+  // mode 1 (negative): mismatched epilogue ldp d11, d10 at SP+32 -> fails closed.
+  // mode 2 (negative): X8 = SP+32 overlaps saved d9, d8 area -> fails closed.
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(96u),                       // 0
+        enc_stp_d_off(9u, 8u, 31u, 32u),       // 1  stp d9, d8, [sp, #32] -> [x29,#-48]
+        enc_stp_x_off(22u, 21u, 31u, 48u),     // 2
+        enc_stp_x_off(20u, 19u, 31u, 64u),     // 3
+        enc_stp_x_off(29u, 30u, 31u, 80u),     // 4
+        enc_add_x_sp(29u, 80u),                // 5
+        enc_fmov_d(8u, 0u),                    // 6  save d0 in callee-saved d8
+        enc_mov_x(19u, 0u),                    // 7
+        enc_mov_x(20u, 1u),                    // 8
+        enc_str_x_sp(0u, 24u),                 // 9
+        enc_add_x_sp(8u, 8u),                  // 10 X8 = SP+8
+        enc_bl(0x400),                         // 11 call 0
+        enc_fmov_d(0u, 8u),                    // 12 pass preserved d8
+        enc_mov_x(0u, 19u),                    // 13
+        enc_add_x_sp(1u, 0u),                  // 14 stack escape arg
+        enc_bl(0x400),                         // 15 call 1
+        enc_add_x_sp(8u, 16u),                 // 16 X8 = SP+16
+        enc_mov_x(0u, 20u),                    // 17
+        enc_bl(0x400),                         // 18 call 2
+        enc_ldr_x_sp(0u, 8u),                  // 19
+        enc_ldp_x_off(29u, 30u, 31u, 80u),     // 20
+        enc_ldp_x_off(20u, 19u, 31u, 64u),     // 21
+        enc_ldp_x_off(22u, 21u, 31u, 48u),     // 22
+        enc_ldp_d_off(9u, 8u, 31u, 32u),       // 23
+        enc_add_sp(96u),                       // 24
+        enc_ret()                              // 25
+    };
+    if (mode == 1u) {
+      words[23] = enc_ldp_d_off(11u, 10u, 31u, 32u); // mismatched epilogue FP pair
+    } else if (mode == 2u) {
+      words[10] = enc_add_x_sp(8u, 32u);             // X8 overlaps saved d9, d8
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_c4_fp_pairs", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "stp d9, d8, [x29,#-48]"));
+      CHECK(std::strstr(r.text, ".cfi_offset d9, -64"));
+      CHECK(std::strstr(r.text, ".cfi_offset d8, -56"));
+      CHECK(std::strstr(r.text, "ldp d9,d8,[x29,#-48]"));
+      CHECK(std::strstr(r.text, ".cfi_restore d9"));
+      CHECK(std::strstr(r.text, ".cfi_restore d8"));
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 8);"));
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 16);"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+static void test_resumable_frame_general_verified_tailcall() {
+  auto enc_b_tail = [](int32_t off) -> uint32_t {
+    return 0x14000000u | (static_cast<uint32_t>(off / 4) & 0x03ffffffu);
+  };
+  auto enc_cbz_x = [](uint32_t rt, int32_t insn_off) -> uint32_t {
+    return 0xb4000000u | ((static_cast<uint32_t>(insn_off) & 0x7ffffu) << 5) | rt;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // G1-C5: Verified OP_TAILCALL in resumable_frame_general.
+  // mode 0 (positive): matching epilogue + add sp, sp, #80 + b target -> succeeds with br x16.
+  // mode 1 (negative): tailcall missing add sp, sp, #80 (like idx 1902) -> strictly rejected.
+  // mode 2 (negative): tailcall passing stack_frame pointer arg -> strictly rejected.
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_str_x_sp(0u, 24u),                 // 7
+        enc_add_x_sp(8u, 8u),                  // 8  X8 = SP+8
+        enc_bl(0x400),                         // 9  call 0
+        enc_add_x_sp(8u, 16u),                 // 10 X8 = SP+16
+        enc_mov_x(0u, 19u),                    // 11
+        enc_add_x_sp(1u, 0u),                  // 12 stack escape arg
+        enc_bl(0x480),                         // 13 call 1
+        enc_cbz_x(0u, 8),                      // 14 if (!x0) goto ret path (idx 22)
+        enc_ldr_x_sp(0u, 8u),                  // 15 arg0 for tailcall
+        enc_ldr_x_sp(1u, 16u),                 // 16 arg1 for tailcall (mode 2: add x1, sp, #8)
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 17
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 18
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 19
+        enc_add_sp(80u),                       // 20 (mode 1: nop -> missing SP restore)
+        enc_b_tail(0x500),                     // 21 direct tailcall
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 22 normal ret epilogue
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 23
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 24
+        enc_add_sp(80u),                       // 25
+        enc_ret()                              // 26
+    };
+    if (mode == 1u) {
+      words[20] = 0xd503201fu;                 // nop: missing add sp, sp, #80
+    } else if (mode == 2u) {
+      words[16] = enc_add_x_sp(1u, 8u);        // dangling stack_frame pointer arg to tailcall
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_c5_tailcall", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "br x16"));
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 8);"));
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 16);"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+
+static void test_resumable_frame_general_split_large_frame() {
+  auto enc_stp_pre = [](uint32_t rt1, uint32_t rt2, int32_t imm) -> uint32_t {
+    return 0xa9800000u | ((static_cast<uint32_t>(imm / 8) & 0x7fu) << 15) |
+           (rt2 << 10) | (31u << 5) | rt1;
+  };
+  auto enc_ldp_post = [](uint32_t rt1, uint32_t rt2, int32_t imm) -> uint32_t {
+    return 0xa8c00000u | ((static_cast<uint32_t>(imm / 8) & 0x7fu) << 15) |
+           (rt2 << 10) | (31u << 5) | rt1;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // mode 0 (positive): split pre-indexed prologue fsize=672 (save=48, local=624) -> succeeds
+  // mode 1 (positive): split pre-indexed prologue fsize=1200 (save=48, local=1152) -> succeeds
+  // mode 2 (negative): mismatched split epilogue add sp (#608 != #624) -> rejected
+  // mode 3 (negative): mismatched split epilogue post-index ldp (#32 != #48) -> rejected
+  // mode 4 (negative): fsize > 4080 (save=48, local=4048 -> fsize=4096) -> rejected
+  // mode 5 (negative): BL inserted inside split prologue before sub sp -> rejected
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    const uint32_t local_bytes = (mode == 1u) ? 1152u : (mode == 4u ? 4048u : 624u);
+    const uint32_t epi_local = (mode == 2u) ? (local_bytes - 16u) : local_bytes;
+    const int32_t epi_save = (mode == 3u) ? 32 : 48;
+    uint32_t words[] = {
+        enc_stp_pre(22u, 21u, -48),            // 0  stp x22, x21, [sp, #-48]!
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 1  stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 2  stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                // 3  add x29, sp, #32
+        enc_sub_sp(local_bytes),               // 4  sub sp, sp, #local_bytes
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_str_x_sp(0u, 24u),                 // 7
+        enc_add_x_sp(8u, 8u),                  // 8  X8 = SP+8
+        enc_bl(0x400),                         // 9  call 0
+        enc_add_x_sp(8u, 16u),                 // 10 X8 = SP+16
+        enc_mov_x(0u, 19u),                    // 11
+        enc_add_x_sp(1u, 0u),                  // 12 stack escape arg
+        enc_bl(0x480),                         // 13 call 1
+        enc_mov_x(0u, 20u),                    // 14
+        enc_ldr_x_sp(1u, 8u),                  // 15
+        enc_bl(0x500),                         // 16 call 2
+        enc_add_sp(epi_local),                 // 17 add sp, sp, #epi_local
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 18 ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 19 ldp x20, x19, [sp, #16]
+        enc_ldp_post(22u, 21u, epi_save),      // 20 ldp x22, x21, [sp], #epi_save
+        enc_ret()                              // 21 ret
+    };
+    if (mode == 5u) {
+      words[3] = enc_bl(0x380);                // BL inside prologue before sub sp
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_split_large", r);
+    if (mode == 0u || mode == 1u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      const char* exp_sub = (mode == 0u) ? "sub sp, sp, #656" : "sub sp, sp, #1184";
+      CHECK(std::strstr(r.text, exp_sub));
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 8);"));
+      CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 16);"));
+      // Display mode must remain untouched (no resumable asm wrapper).
+      IrV2Result rd{};
+      const auto std_res = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_split_large", rd,
+                                     IrV2OutputIntent::Display);
+      CHECK(std_res == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+    } else if (mode == 5u) {
+      // Split prologue with BL before sub sp must never enter resumable_frame_general.
+      CHECK(!r.text || !std::strstr(r.text, "hex_bank"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+static void test_resumable_frame_general_indirect_tailcall() {
+  auto enc_br = [](uint32_t rn) -> uint32_t { return 0xd61f0000u | (rn << 5); };
+  auto enc_cbz_x = [](uint32_t rt, int32_t insn_off) -> uint32_t {
+    return 0xb4000000u | ((static_cast<uint32_t>(insn_off) & 0x7ffffu) << 5) | rt;
+  };
+  auto enc_ldr_x_reg = [](uint32_t rt, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xf9400000u | (((off / 8u) & 0xfffu) << 10) | (rn << 5) | rt;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // mode 0 (positive): verified epilogue + br x1 (loaded 64-bit target) -> succeeds with br x16
+  // mode 1 (negative): indirect tailcall with SP-derived target (add x1, sp, #8) -> rejected
+  // mode 2 (negative): indirect tailcall with missing SP restore (nop) -> rejected
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_str_x_sp(0u, 24u),                 // 7
+        enc_add_x_sp(8u, 8u),                  // 8  X8 = SP+8
+        enc_bl(0x400),                         // 9  call 0
+        enc_add_x_sp(8u, 16u),                 // 10 X8 = SP+16
+        enc_mov_x(0u, 19u),                    // 11
+        enc_add_x_sp(1u, 0u),                  // 12 stack escape arg
+        enc_bl(0x480),                         // 13 call 1
+        enc_cbz_x(0u, 8),                      // 14 if (!x0) goto ret path (idx 22)
+        enc_ldr_x_sp(0u, 8u),                  // 15 arg0 for indirect tailcall
+        enc_ldr_x_reg(1u, 20u, 0u),            // 16 x1 = *(uint64_t*)x20 (mode 1: add x1, sp, #8)
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 17
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 18
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 19
+        enc_add_sp(80u),                       // 20 (mode 2: nop -> missing SP restore)
+        enc_br(1u),                            // 21 indirect tailcall br x1
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 22 normal ret epilogue
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 23
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 24
+        enc_add_sp(80u),                       // 25
+        enc_ret()                              // 26
+    };
+    if (mode == 1u) {
+      words[16] = enc_add_x_sp(1u, 8u);        // SP-derived target into torn-down frame
+    } else if (mode == 2u) {
+      words[20] = 0xd503201fu;                 // nop: missing add sp, sp, #80
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_indirect_tailcall", r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "br x16"));
+      CHECK(std::strstr(r.text, "hex_bank[9] = (uint64_t)("));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+static void test_resumable_frame_general_r13_g2_vec_tracking() {
+  auto enc_sub_sp = [](uint32_t imm) -> uint32_t { return 0xd10003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_sp = [](uint32_t imm) -> uint32_t { return 0x910003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_x_sp = [](uint32_t rd, uint32_t imm) -> uint32_t {
+    return 0x910003e0u | ((imm & 0xfffu) << 10) | rd;
+  };
+  auto enc_stp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9000000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9400000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldr_x_sp = [](uint32_t rt, uint32_t off) -> uint32_t {
+    return 0xf94003e0u | (((off / 8u) & 0xfffu) << 10) | rt;
+  };
+  auto enc_str_x_sp = [](uint32_t rt, uint32_t off) -> uint32_t {
+    return 0xf90003e0u | (((off / 8u) & 0xfffu) << 10) | rt;
+  };
+  auto enc_mov_x = [](uint32_t rd, uint32_t rm) -> uint32_t {
+    return 0xaa0003e0u | (rm << 16) | rd;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Case 1 (positive): track_vec PHI merging a live ldr s0 write with OP_CALL_CLOBBER(v0)
+  // from a GP-returning conditional call; Display mode must remain untouched (no hex_bank).
+  // Case 2 (negative): partial-lane INS v0.s[1], w1 on that path must fail closed.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_mov_x(20u, 1u),                    // 6
+        enc_str_x_sp(0u, 24u),                 // 7
+        enc_add_x_sp(8u, 0u),                  // 8  X8 = SP+0
+        0x528000e1u,                           // 9  movz w1, #7
+        enc_bl(64),                            // 10 call 0
+        0xbd400280u,                           // 11 ldr s0, [x20] (mode 1: ins v0.s[1], w1)
+        0x1e202008u,                           // 12 fcmp s0, #0.0
+        0x540000a0u,                           // 13 b.eq +5 -> join (18)
+        enc_mov_x(0u, 19u),                    // 14
+        enc_add_x_sp(1u, 0u),                  // 15 stack escape arg
+        enc_bl(64),                            // 16 call 1 (clobbers v0, returns x0)
+        enc_str_x_sp(0u, 16u),                 // 17 uses x0 from call 1
+        enc_mov_x(0u, 20u),                    // 18 join: v0 = PHI(ldr_s0, clobber(v0))
+        enc_add_x_sp(1u, 0u),                  // 19
+        enc_bl(64),                            // 20 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 21
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 22
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 23
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 24
+        enc_add_sp(80u),                       // 25
+        enc_ret()                              // 26
+    };
+    if (mode == 1u) {
+      words[11] = 0x4e0c1c20u;                 // ins v0.s[1], w1 (partial-lane write)
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "rfg_g2_track_vec", IrV2OutputIntent::Recompile, r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_bank[22]") != nullptr);
+      CHECK(std::strstr(r.text, "hex_bank[23] = 0;") != nullptr);
+      IrV2Result dr{};
+      const auto dst = run_words(words, sizeof(words) / sizeof(words[0]),
+                                 "rfg_g2_track_vec_disp", IrV2OutputIntent::Display, dr);
+      CHECK(dst == HEX_OK && dr.text && !std::strstr(dr.text, "hex_bank"));
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+
+  // Case 3 (positive): CLOBBER_KEEP_LO64 on callee-saved d8 with 32-bit scalar consumer.
+  // Case 4 (negative): CLOBBER_KEEP_LO64 on v8 with 128-bit consumer (needs hi64) -> reject.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        0x6d0223e9u,                           // 1  stp d9, d8, [sp, #32]
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_str_x_sp(0u, 24u),                 // 6
+        0xbd4013e8u,                           // 7  ldr s8, [sp, #16] (mode 1: ldr q8, [sp, #16])
+        enc_add_x_sp(8u, 0u),                  // 8  X8 = SP+0
+        0x528000e1u,                           // 9  movz w1, #7
+        enc_bl(64),                            // 10 call 0 (CLOBBER_KEEP_LO64 on v8)
+        0x1e282900u,                           // 11 fadd s0, s8, s8 (mode 1: add v0.4s, v8.4s, v8.4s)
+        enc_mov_x(0u, 19u),                    // 12
+        enc_add_x_sp(1u, 0u),                  // 13
+        enc_bl(64),                            // 14 call 1 (passes s0/q0)
+        enc_mov_x(0u, 19u),                    // 15
+        enc_bl(64),                            // 16 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 17
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 18
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 19
+        0x6d4223e9u,                           // 20 ldp d9, d8, [sp, #32]
+        enc_add_sp(80u),                       // 21
+        enc_ret()                              // 22
+    };
+    if (mode == 1u) {
+      words[7] = 0x3dc007e8u;                  // ldr q8, [sp, #16]
+      words[11] = 0x4ea88500u;                 // add v0.4s, v8.4s, v8.4s (128-bit consumer!)
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "rfg_g2_keep_lo64", IrV2OutputIntent::Recompile, r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_bank[22]") != nullptr);
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+
+  // Case 5 (positive): scalar v0 (s0) FP return from call 0 (x0 unused) -> fadd s0 -> call 1.
+  // Case 6 (negative): call 0 has BOTH x0 and s0 used -> must fail closed.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_str_x_sp(0u, 24u),                 // 6
+        enc_add_x_sp(8u, 0u),                  // 7  X8 = SP+0
+        0x528000e1u,                           // 8  movz w1, #7
+        enc_bl(64),                            // 9  call 0 (returns s0)
+        0xd503201fu,                           // 10 nop (mode 1: str x0, [sp, #24])
+        0x1e202800u,                           // 11 fadd s0, s0, s0
+        enc_mov_x(0u, 19u),                    // 12
+        enc_add_x_sp(1u, 0u),                  // 13
+        enc_bl(64),                            // 14 call 1 (passes s0)
+        enc_mov_x(0u, 19u),                    // 15
+        enc_bl(64),                            // 16 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 17
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 18
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 19
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 20
+        enc_add_sp(80u),                       // 21
+        enc_ret()                              // 22
+    };
+    if (mode == 1u) {
+      words[10] = enc_str_x_sp(0u, 24u);       // use x0 from call 0 as well as s0!
+    }
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "rfg_g2_v0_ret", IrV2OutputIntent::Recompile, r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_bank[22]") != nullptr);
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+}
+
+static void test_resumable_stack_frame_r13_c_fixes() {
+  auto run_words = [](const uint32_t* words, uint32_t count, const char* name,
+                      IrV2Result& out_res,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Recompile) -> HexStatus {
+    hex::Arena out_arena, scratch;
+    out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out_arena, scratch, in, &out_res);
+  };
+
+  // Pos 1: Modified extra GP lanes x3 (const 32-bit), x4 (live GP), x5 (in-frame SP)
+  // across a gap at untouched x2 in resumable_stack_frame (2689 shape), plus Display untouched.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),                       // 0  sub sp, sp, #48 (base=-48)
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 1  stp x20, x19, [sp, #16] (saved_top=-32)
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 2  stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                // 3  add x29, sp, #32
+        enc_mov_x(19u, 0u),                    // 4  mov x19, x0
+        enc_mov_x(20u, 1u),                    // 5  mov x20, x1
+        0x528000e3u,                           // 6  mov w3, #7 (OP_CONST 32-bit, in entry blk)
+        0x91000664u,                           // 7  add x4, x19, #1 (live GP, in entry blk)
+        enc_add_x_sp(5u, 8u),                  // 8  add x5, sp, #8 (in-frame SP, off=-40)
+        enc_str_x_sp(5u, 8u),                  // 9  str x5, [sp, #8]
+        0x340000c0u,                           // 10 cbz w0, +6 -> idx 16
+        enc_add_x_sp(0u, 8u),                  // 11 add x0, sp, #8
+        enc_mov_x(1u, 20u),                    // 12 mov x1, x20 (x2 untouched -> gap!)
+        enc_bl(0x400),                         // 13 bl +0x400
+        enc_ldr_x_sp(1u, 8u),                  // 14 ldr x1, [sp, #8]
+        0x14000005u,                           // 15 b +5 -> idx 20
+        enc_str_x_sp(19u, 8u),                 // 16 str x19, [sp, #8]
+        enc_add_x_sp(0u, 8u),                  // 17 add x0, sp, #8
+        enc_bl(0x480),                         // 18 bl +0x480
+        enc_ldr_x_sp(1u, 8u),                  // 19 ldr x1, [sp, #8]
+        0x8b010000u,                           // 20 add x0, x0, x1
+        0x8b130000u,                           // 21 add x0, x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 22 ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 23 ldp x20, x19, [sp, #16]
+        enc_add_sp(48u),                       // 24 add sp, sp, #48
+        enc_ret()                              // 25 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_r13c_extra_gp", r);
+    CHECK(st == HEX_OK && r.text != nullptr);
+    CHECK(r.text && std::strstr(r.text, "hex_bank[3] = (uint64_t)(") != nullptr);
+    CHECK(r.text && std::strstr(r.text, "hex_bank[4] = (uint64_t)(") != nullptr);
+    CHECK(r.text && std::strstr(r.text, "hex_bank[5] = (uint64_t)(") != nullptr);
+
+    IrV2Result rd{};
+    const auto std_st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_r13c_extra_gp_disp",
+                                  rd, IrV2OutputIntent::Display);
+    CHECK(std_st == HEX_OK && rd.text && std::strstr(rd.text, "hex_bank") == nullptr);
+  }
+
+  // Neg 1: Modified x3 derived from OP_CALL_CLOBBER -> must reject.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),                       // 0
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 1
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 2
+        enc_add_x_sp(29u, 32u),                // 3
+        enc_mov_x(19u, 0u),                    // 4
+        enc_add_x_sp(0u, 8u),                  // 5
+        enc_bl(0x400),                         // 6  clobbers x3
+        0x91000463u,                           // 7  add x3, x3, #1 (depends on OP_CALL_CLOBBER(3))
+        enc_str_x_sp(3u, 8u),                  // 8  keep x3 live
+        enc_add_x_sp(0u, 8u),                  // 9
+        enc_bl(0x480),                         // 10 call with clobber-derived x3
+        enc_ldr_x_sp(1u, 8u),                  // 11
+        0x8b010000u,                           // 12 add x0, x0, x1
+        0x8b130000u,                           // 13 add x0, x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 14
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 15
+        enc_add_sp(48u),                       // 16
+        enc_ret()                              // 17
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_r13c_neg_clobber", r);
+    CHECK(st != HEX_OK);
+  }
+
+  // Neg 2: Modified x3 derived from out-of-frame SP (sp + 16 == saved_top) -> must reject.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),                       // 0  base = -48
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 1  saved_top = -32
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 2
+        enc_add_x_sp(29u, 32u),                // 3
+        enc_mov_x(19u, 0u),                    // 4
+        0x34000100u,                           // 5  cbz w0, +8 -> idx 13
+        enc_add_x_sp(3u, 16u),                 // 6  x3 = sp + 16 (off = -32 == saved_top)
+        enc_str_x_sp(3u, 8u),                  // 7  keep x3 live
+        enc_add_x_sp(0u, 8u),                  // 8
+        enc_bl(0x400),                         // 9
+        enc_ldr_x_sp(1u, 8u),                  // 10
+        0x14000005u,                           // 11 b +5 -> idx 16
+        0xd503201fu,                           // 12 nop
+        enc_str_x_sp(19u, 8u),                 // 13
+        enc_add_x_sp(0u, 8u),                  // 14
+        enc_bl(0x480),                         // 15
+        0x8b130000u,                           // 16 add x0, x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 17
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 18
+        enc_add_sp(48u),                       // 19
+        enc_ret()                              // 20
+    };
+    Built b{};
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), false, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.resume_bytes == 0u);
+  }
+
+  // Neg 3: Modified SP-derived x3 on OP_TAILCALL -> must reject.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),                       // 0  base = -48
+        enc_stp_x_off(20u, 19u, 31u, 16u),     // 1  saved_top = -32
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 2
+        enc_add_x_sp(29u, 32u),                // 3
+        enc_mov_x(19u, 0u),                    // 4
+        enc_add_x_sp(0u, 8u),                  // 5
+        enc_bl(0x400),                         // 6
+        enc_add_x_sp(3u, 8u),                  // 7  in-frame SP ptr in x3
+        enc_str_x_sp(3u, 8u),                  // 8  keep x3 live
+        enc_mov_x(0u, 19u),                    // 9
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 10
+        enc_ldp_x_off(20u, 19u, 31u, 16u),     // 11
+        enc_add_sp(48u),                       // 12
+        0x14000100u                            // 13 b 0x400 (tailcall with SP-derived x3)
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_r13c_neg_tail_sp", r);
+    CHECK(st != HEX_OK);
+  }
+
+  // Pos 2: resume_saved_gp == 0 with 3 live params across BL in joined_call_results (1381 shape).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),                       // 0  sub sp, sp, #0x30
+        enc_stp_x_off(29u, 30u, 31u, 32u),     // 1  stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                // 2  add x29, sp, #0x20
+        0xf81f83a0u,                           // 3  stur x0, [x29, #-8]
+        enc_str_x_sp(1u, 16u),                 // 4  str x1, [sp, #16]
+        enc_str_x_sp(2u, 8u),                  // 5  str x2, [sp, #8]
+        enc_mov_x(0u, 2u),                     // 6  mov x0, x2
+        enc_bl(0x400),                         // 7  bl 0x400
+        0x360000c0u,                           // 8  tbz w0, #0, +6 -> idx 14
+        0xf85f83a0u,                           // 9  ldur x0, [x29, #-8]
+        enc_ldr_x_sp(1u, 16u),                 // 10 ldr x1, [sp, #16]
+        enc_ldr_x_sp(2u, 8u),                  // 11 ldr x2, [sp, #8]
+        enc_bl(0x440),                         // 12 bl 0x440
+        0x14000004u,                           // 13 b +4 -> idx 17
+        0xf85f83a0u,                           // 14 ldur x0, [x29, #-8]
+        enc_ldr_x_sp(1u, 16u),                 // 15 ldr x1, [sp, #16]
+        enc_bl(0x480),                         // 16 bl 0x480
+        enc_ldp_x_off(29u, 30u, 31u, 32u),     // 17 ldp x29, x30, [sp, #32]
+        enc_add_sp(48u),                       // 18 add sp, sp, #0x30
+        enc_ret()                              // 19 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_r13c_1381_shape", r);
+    CHECK(st == HEX_OK && r.text != nullptr);
+    CHECK(r.text && std::strstr(r.text, "sub sp, sp, #32") != nullptr);
+    CHECK(r.text && std::strstr(r.text, "2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#96]\\nldp q2,q3,[sp,#128]") != nullptr);
+
+    IrV2Result rd{};
+    const auto std_st = run_words(words, sizeof(words) / sizeof(words[0]), "rsf_r13c_1381_disp",
+                                  rd, IrV2OutputIntent::Display);
+    CHECK(std_st == HEX_OK && rd.text && std::strstr(rd.text, "hex_bank") == nullptr);
+  }
+}
+
+static void test_resumable_frame_general_r13_w3_x8_and_fp_gap() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Positive 1: track_x8 with SP-derived OP_PHI of two in-frame offsets ([sp,#8] vs [sp,#16]).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),                       // 0  sub sp, sp, #64
+        enc_stp_x_off(20u, 19u, 31u, 32u),     // 1  stp x20, x19, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2  stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                // 3  add x29, sp, #48
+        enc_mov_x(19u, 0u),                    // 4  mov x19, x0
+        enc_str_x_sp(2u, 0u),                  // 5  str x2, [sp, #0]
+        enc_add_x_sp(8u, 8u),                  // 6  add x8, sp, #8
+        enc_bl(256),                           // 7  call 1
+        0xb4000060u,                           // 8  cbz x0, +12 (to insn 11)
+        enc_add_x_sp(8u, 8u),                  // 9  add x8, sp, #8
+        0x14000002u,                           // 10 b +8 (to insn 12)
+        enc_add_x_sp(8u, 16u),                 // 11 add x8, sp, #16
+        0xf9400114u,                           // 12 ldr x20, [x8] (keeps x8 PHI & both arms live)
+        enc_mov_x(0u, 19u),                    // 13 mov x0, x19
+        enc_bl(256),                           // 14 call 2 (snap->gp[8] is SP-derived OP_PHI)
+        enc_ldr_x_sp(0u, 8u),                  // 15 ldr x0, [sp, #8]
+        enc_bl(256),                           // 16 call 3
+        0x8b140000u,                           // 17 add x0, x0, x20
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 18
+        enc_ldp_x_off(20u, 19u, 31u, 32u),     // 19
+        enc_add_sp(64u),                       // 20
+        enc_ret(),                             // 21
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_w3_sp_phi_x8", r);
+    CHECK(st == HEX_OK && r.text != nullptr);
+    CHECK(std::strstr(r.text, "hex_body_rfg_w3_sp_phi_x8") != nullptr);
+
+    // Display mode must remain untouched (no asm resume stub).
+    IrV2Result rd{};
+    const auto dst = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_w3_sp_phi_x8_disp",
+                               rd, IrV2OutputIntent::Display);
+    CHECK(dst == HEX_OK && rd.text != nullptr && std::strstr(rd.text, "__asm__(") == nullptr);
+  }
+
+  // Positive 2: track_x8 with SP-derived OP_SELECT (csel x8, x9, x10, eq) where both arms are in-frame.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),                       // 0  sub sp, sp, #64
+        enc_stp_x_off(20u, 19u, 31u, 32u),     // 1  stp x20, x19, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2  stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                // 3  add x29, sp, #48
+        enc_mov_x(19u, 0u),                    // 4  mov x19, x0
+        enc_str_x_sp(2u, 0u),                  // 5  str x2, [sp, #0]
+        enc_add_x_sp(8u, 8u),                  // 6  add x8, sp, #8
+        enc_bl(256),                           // 7  call 1
+        enc_add_x_sp(9u, 8u),                  // 8  add x9, sp, #8
+        enc_add_x_sp(10u, 16u),                // 9  add x10, sp, #16
+        0xf100001fu,                           // 10 cmp x0, #0
+        0x9a8a0128u,                           // 11 csel x8, x9, x10, eq
+        0xf9400114u,                           // 12 ldr x20, [x8] (keeps csel x8 live)
+        enc_mov_x(0u, 19u),                    // 13 mov x0, x19
+        enc_bl(256),                           // 14 call 2 (snap->gp[8] is SP-derived OP_SELECT)
+        enc_ldr_x_sp(0u, 8u),                  // 15 ldr x0, [sp, #8]
+        enc_bl(256),                           // 16 call 3
+        0x8b140000u,                           // 17 add x0, x0, x20
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 18
+        enc_ldp_x_off(20u, 19u, 31u, 32u),     // 19
+        enc_add_sp(64u),                       // 20
+        enc_ret(),                             // 21
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_w3_sp_csel_x8", r);
+    CHECK(st == HEX_OK && r.text != nullptr);
+    CHECK(std::strstr(r.text, "hex_body_rfg_w3_sp_csel_x8") != nullptr);
+  }
+
+  // Negative 1: SP-derived OP_PHI with one arm pointing into saved-register area ([sp,#32] == -save_bytes)
+  // or caller stack ([sp,#64] == 0) must fail closed.
+  for (uint32_t bad_off : {32u, 64u}) {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(20u, 19u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u),
+        enc_str_x_sp(2u, 0u),
+        enc_add_x_sp(8u, 8u),
+        enc_bl(256),
+        0xb4000060u,
+        enc_add_x_sp(8u, 8u),
+        0x14000002u,
+        enc_add_x_sp(8u, bad_off),
+        0xf9400114u,
+        enc_mov_x(0u, 19u),
+        enc_bl(256),
+        enc_ldr_x_sp(0u, 8u),
+        enc_bl(256),
+        0x8b140000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(20u, 19u, 31u, 32u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_w3_bad_phi_x8", r);
+    CHECK(st != HEX_OK);
+  }
+
+  // Negative 2: SP-derived OP_SELECT with one arm in saved-register area ([sp,#32]) must fail closed.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(20u, 19u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u),
+        enc_str_x_sp(2u, 0u),
+        enc_add_x_sp(8u, 8u),
+        enc_bl(256),
+        enc_add_x_sp(9u, 8u),
+        enc_add_x_sp(10u, 32u),                // saved-register area (-save_bytes)
+        0xf100001fu,
+        0x9a8a0128u,                           // csel x8, x9, x10, eq
+        0xf9400114u,
+        enc_mov_x(0u, 19u),
+        enc_bl(256),
+        enc_ldr_x_sp(0u, 8u),
+        enc_bl(256),
+        0x8b140000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(20u, 19u, 31u, 32u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_w3_bad_csel_x8", r);
+    CHECK(st != HEX_OK);
+  }
+
+  // Negative 3: Dynamic SP-derived X8 (add x8, sp, x0) must fail closed.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(20u, 19u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u),
+        enc_str_x_sp(2u, 0u),
+        enc_add_x_sp(8u, 8u),
+        enc_bl(256),
+        0x8b2063e8u,                           // add x8, sp, x0, uxtx #0 (dynamic SP-derived)
+        0xf9400114u,
+        enc_mov_x(0u, 19u),
+        enc_bl(256),
+        enc_ldr_x_sp(0u, 8u),
+        enc_bl(256),
+        0x8b140000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(20u, 19u, 31u, 32u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_w3_dyn_sp_x8", r);
+    CHECK(st != HEX_OK);
+  }
+
+  // Negative 4: Tailcall with SP-derived OP_SELECT X8 must fail closed.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(20u, 19u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        enc_mov_x(19u, 0u),
+        enc_str_x_sp(2u, 0u),
+        enc_add_x_sp(8u, 8u),
+        enc_bl(256),
+        enc_ldr_x_sp(0u, 8u),
+        enc_bl(256),
+        enc_add_x_sp(9u, 8u),
+        enc_add_x_sp(10u, 16u),
+        0xf100001fu,
+        0x9a8a0128u,                           // csel x8, x9, x10, eq (SP-derived live into tailcall)
+        0xf9400114u,
+        enc_mov_x(0u, 20u),
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(20u, 19u, 31u, 32u),
+        enc_add_sp(64u),
+        0x14000040u,                           // b +256 (tailcall)
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_w3_tail_sp_x8", r);
+    CHECK(st != HEX_OK);
+  }
+
+  // Positive 3: gp_pairs == 0 with no_caller_stack and copy-propagated x8v (fallback path).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),                       // 0  sub sp, sp, #64
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 1  stp x29, x30, [sp, #48] (gp_pairs == 0)
+        enc_add_x_sp(29u, 48u),                // 2  add x29, sp, #48
+        enc_str_x_sp(2u, 0u),                  // 3  str x2, [sp, #0]
+        0xd2800549u,                           // 4  movz x9, #42
+        enc_mov_x(8u, 9u),                     // 5  mov x8, x9 (copy-propagated const -> x8v fallback)
+        enc_bl(256),                           // 6  call 1
+        enc_add_x_sp(8u, 8u),                  // 7  add x8, sp, #8
+        0xd2800020u,                           // 8  movz x0, #1
+        enc_add_x_sp(1u, 0u),                  // 9  add x1, sp, #0
+        enc_bl(256),                           // 10 call 2
+        enc_ldr_x_sp(0u, 8u),                  // 11 ldr x0, [sp, #8]
+        enc_bl(256),                           // 12 call 3
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 13
+        enc_add_sp(64u),                       // 14
+        enc_ret(),                             // 15
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_w3_gppairs0_x8v", r);
+    CHECK(st == HEX_OK && r.text != nullptr);
+    CHECK(std::strstr(r.text, "hex_body_rfg_w3_gppairs0_x8v") != nullptr);
+  }
+
+  // Positive 4: FP-arg X8 gap (indirect_result_offset < 0 with REG_CLASS_VEC call arg).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(64u),                       // 0  sub sp, sp, #64
+        enc_stp_x_off(20u, 19u, 31u, 32u),     // 1  stp x20, x19, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2  stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                // 3  add x29, sp, #48
+        enc_mov_x(19u, 0u),                    // 4  mov x19, x0
+        enc_bl(256),                           // 5  call 1 (clobbers entry vectors)
+        0x9e670000u,                           // 6  fmov d0, x0 (clobber-free VEC call arg on X8 call)
+        enc_add_x_sp(8u, 8u),                  // 7  add x8, sp, #8 (indirect_result_offset < 0)
+        enc_bl(512),                           // 8  call 2 (X8 + VEC arg, !pass_entry_vectors -> unresolved gap)
+        enc_ldr_x_sp(0u, 8u),                  // 9  ldr x0, [sp, #8]
+        enc_add_x_sp(8u, 16u),                 // 10 add x8, sp, #16
+        enc_mov_x(0u, 19u),                    // 11 mov x0, x19
+        enc_bl(768),                           // 12 call 3
+        enc_ldr_x_sp(0u, 16u),                 // 13 ldr x0, [sp, #16]
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 14
+        enc_ldp_x_off(20u, 19u, 31u, 32u),     // 15
+        enc_add_sp(64u),                       // 16
+        enc_ret(),                             // 17
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "rfg_w3_fp_x8_gap", r);
+    CHECK(st == HEX_OK && r.text != nullptr);
+    CHECK(std::strstr(r.text, "hex_body_rfg_w3_fp_x8_gap") != nullptr);
+  }
+}
+
+static void test_resumable_frame_general_x20_receiver() {
+  auto enc_ldrb_reg = [](uint32_t rt, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0x39400000u | ((off & 0xfffu) << 10) | (rn << 5) | rt;
+  };
+  auto enc_add_x_reg = [](uint32_t rd, uint32_t rn, uint32_t rm) -> uint32_t {
+    return 0x8b000000u | (rm << 16) | (rn << 5) | rd;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Positive 1 (corpus 759 shape): 2-call function reading entry x20, then mov x20, sp before call 1.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(0x50u),                  // 0  sub sp, sp, #0x50
+        enc_stp_x_off(20u, 19u, 31u, 48u),  // 1  stp x20, x19, [sp, #48]
+        enc_stp_x_off(29u, 30u, 31u, 64u),  // 2  stp x29, x30, [sp, #64]
+        enc_add_x_sp(29u, 0x40u),           // 3  add x29, sp, #0x40
+        enc_mov_x(0u, 20u),                 // 4  mov x0, x20
+        enc_add_x_sp(1u, 0u),               // 5  mov x1, sp
+        enc_bl(0x400),                      // 6  call 0 (x20 unchanged entry)
+        enc_add_x_sp(20u, 0u),              // 7  mov x20, sp
+        enc_bl(0x480),                      // 8  call 1 (x20 = sp + 0)
+        enc_ldp_x_off(29u, 30u, 31u, 64u),  // 9
+        enc_ldp_x_off(20u, 19u, 31u, 48u),  // 10
+        enc_add_sp(0x50u),                  // 11
+        enc_ret()                           // 12
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / 4u, "rfg_x20_759", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "stack_frame + 48"));
+    CHECK(std::strstr(r.text, "hex_bank[12] = (uint64_t)(stack_frame + 0);"));
+    // Display invariance
+    IrV2Result rd{};
+    const auto st_d = run_words(words, sizeof(words) / 4u, "rfg_x20_759", rd, IrV2OutputIntent::Display);
+    CHECK(st_d == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+  }
+
+  // Positive 2 (corpus 981 shape): 3-call function with ldrb w19, [x20], X8=SP+8 at call 0, X20=SP+8 at calls 1 & 2.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(0x70u),                  // 0  sub sp, sp, #0x70
+        enc_stp_x_off(20u, 19u, 31u, 80u),  // 1  stp x20, x19, [sp, #80]
+        enc_stp_x_off(29u, 30u, 31u, 96u),  // 2  stp x29, x30, [sp, #96]
+        enc_add_x_sp(29u, 0x60u),           // 3  add x29, sp, #0x60
+        enc_ldrb_reg(19u, 20u, 0u),         // 4  ldrb w19, [x20]
+        enc_add_x_sp(8u, 8u),               // 5  add x8, sp, #8
+        enc_bl(0x400),                      // 6  call 0 (x8 = sp+8, x20 unchanged)
+        enc_add_x_sp(20u, 8u),              // 7  add x20, sp, #8
+        enc_mov_x(0u, 19u),                 // 8  mov x0, x19
+        enc_bl(0x480),                      // 9  call 1 (x20 = sp+8)
+        enc_add_x_sp(20u, 8u),              // 10 add x20, sp, #8
+        enc_bl(0x500),                      // 11 call 2 (x20 = sp+8)
+        enc_ldp_x_off(29u, 30u, 31u, 96u),  // 12
+        enc_ldp_x_off(20u, 19u, 31u, 80u),  // 13
+        enc_add_sp(0x70u),                  // 14
+        enc_ret()                           // 15
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / 4u, "rfg_x20_981", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 8);"));
+    CHECK(std::strstr(r.text, "hex_bank[12] = (uint64_t)(stack_frame + 8);"));
+    // Spilled w19 across call 0 must use hex_bank[13] (x19), never hex_bank[12] (x20).
+    CHECK(std::strstr(r.text, "hex_bank[13] = (uint64_t)("));
+    // Display invariance
+    IrV2Result rd{};
+    const auto st_d = run_words(words, sizeof(words) / 4u, "rfg_x20_981", rd, IrV2OutputIntent::Display);
+    CHECK(st_d == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+  }
+
+  // Negative 1: add x20, sp, #0x60 points into saved area [80..112) -> rejected.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(0x70u),
+        enc_stp_x_off(20u, 19u, 31u, 80u),
+        enc_stp_x_off(29u, 30u, 31u, 96u),
+        enc_add_x_sp(29u, 0x60u),
+        enc_ldrb_reg(19u, 20u, 0u),
+        enc_add_x_sp(8u, 8u),
+        enc_bl(0x400),
+        enc_add_x_sp(20u, 0x60u),           // points into saved x29/x30 area!
+        enc_mov_x(0u, 19u),
+        enc_bl(0x480),
+        enc_add_x_sp(20u, 8u),
+        enc_bl(0x500),
+        enc_ldp_x_off(29u, 30u, 31u, 96u),
+        enc_ldp_x_off(20u, 19u, 31u, 80u),
+        enc_add_sp(0x70u),
+        enc_ret()
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / 4u, "rfg_x20_saved_area", r);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Negative 2: dynamic add x20, x20, x0 before call -> rejected.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(0x70u),
+        enc_stp_x_off(20u, 19u, 31u, 80u),
+        enc_stp_x_off(29u, 30u, 31u, 96u),
+        enc_add_x_sp(29u, 0x60u),
+        enc_ldrb_reg(19u, 20u, 0u),
+        enc_add_x_sp(8u, 8u),
+        enc_bl(0x400),
+        enc_add_x_reg(20u, 20u, 0u),        // dynamic x20 = x20 + x0!
+        enc_mov_x(0u, 19u),
+        enc_bl(0x480),
+        enc_add_x_sp(20u, 8u),
+        enc_bl(0x500),
+        enc_ldp_x_off(29u, 30u, 31u, 96u),
+        enc_ldp_x_off(20u, 19u, 31u, 80u),
+        enc_add_sp(0x70u),
+        enc_ret()
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / 4u, "rfg_x20_dynamic", r);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Negative 3: unsaved x20 prologue (x20 not saved/restored) -> never enters resumable_frame_general.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(0x70u),
+        enc_stp_x_off(22u, 21u, 31u, 80u),  // saves x22/x21, NOT x20!
+        enc_stp_x_off(29u, 30u, 31u, 96u),
+        enc_add_x_sp(29u, 0x60u),
+        enc_ldrb_reg(21u, 20u, 0u),         // reads unsaved x20!
+        enc_str_x_sp(0u, 24u),
+        enc_add_x_sp(8u, 8u),
+        enc_bl(0x400),
+        enc_add_x_sp(20u, 8u),
+        enc_add_x_sp(8u, 16u),
+        enc_mov_x(0u, 21u),
+        enc_add_x_sp(1u, 0u),
+        enc_bl(0x480),
+        enc_add_x_sp(20u, 8u),
+        enc_ldr_x_sp(1u, 8u),
+        enc_bl(0x500),
+        enc_ldp_x_off(29u, 30u, 31u, 96u),
+        enc_ldp_x_off(22u, 21u, 31u, 80u),
+        enc_add_sp(0x70u),
+        enc_ret()
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / 4u, "rfg_x20_unsaved", r);
+    CHECK(!r.text || !std::strstr(r.text, "hex_bank"));
+    (void)st;
+  }
+
+  // Negative 4: live unsaved OP_CALLEE_SAVED(x21) outside prologue saves -> rejected (closes soundness hole).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(0x70u),
+        enc_stp_x_off(20u, 19u, 31u, 80u),
+        enc_stp_x_off(29u, 30u, 31u, 96u),
+        enc_add_x_sp(29u, 0x60u),
+        enc_str_x_sp(0u, 24u),
+        enc_add_x_sp(8u, 8u),
+        enc_mov_x(0u, 21u),                 // reads unsaved incoming x21 outside prologue save!
+        enc_bl(0x400),
+        enc_add_x_sp(8u, 16u),
+        enc_add_x_sp(1u, 0u),
+        enc_bl(0x480),
+        enc_add_x_sp(8u, 24u),
+        enc_ldr_x_sp(1u, 8u),
+        enc_bl(0x500),
+        enc_ldp_x_off(29u, 30u, 31u, 96u),
+        enc_ldp_x_off(20u, 19u, 31u, 80u),
+        enc_add_sp(0x70u),
+        enc_ret()
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / 4u, "rfg_x21_hole", r);
+    CHECK(!r.text || !std::strstr(r.text, "hex_bank"));
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+}
+
+static void test_resumable_frame_general_r13_g2_extra_gp() {
+  auto enc_sub_sp = [](uint32_t imm) -> uint32_t { return 0xd10003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_sp = [](uint32_t imm) -> uint32_t { return 0x910003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_x_sp = [](uint32_t rd, uint32_t imm) -> uint32_t {
+    return 0x910003e0u | ((imm & 0xfffu) << 10) | rd;
+  };
+  auto enc_stp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9000000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9400000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldr_x_sp = [](uint32_t rt, uint32_t off) -> uint32_t {
+    return 0xf94003e0u | (((off / 8u) & 0xfffu) << 10) | rt;
+  };
+  auto enc_str_x_sp = [](uint32_t rt, uint32_t off) -> uint32_t {
+    return 0xf90003e0u | (((off / 8u) & 0xfffu) << 10) | rt;
+  };
+  auto enc_mov_x = [](uint32_t rd, uint32_t rm) -> uint32_t {
+    return 0xaa0003e0u | (rm << 16) | rd;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Case 1 (positive, full pipeline): dead OP_PARAM(x3) carried across call 0 via x20 and
+  // reloaded into omitted GP lane x3 at call 1 (x2 clobbered -> gp_cnt==2). Must revive
+  // OP_PARAM(x3) with undeclared_ref_count == 0, emit hex_bank[3], and leave Display untouched.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5  x19 = x0
+        enc_mov_x(20u, 3u),                    // 6  x20 = x3 (otherwise dead param)
+        enc_str_x_sp(0u, 24u),                 // 7
+        enc_add_x_sp(8u, 0u),                  // 8  X8 = SP+0
+        0x528000e1u,                           // 9  movz w1, #7
+        enc_bl(64),                            // 10 call 0 (clobbers x2, x3)
+        enc_mov_x(0u, 19u),                    // 11
+        enc_add_x_sp(1u, 0u),                  // 12
+        enc_mov_x(3u, 20u),                    // 13 reload entry x3 into omitted lane x3
+        enc_bl(64),                            // 14 call 1 (gp_cnt=2, x3 extra_gp)
+        enc_mov_x(0u, 19u),                    // 15
+        enc_bl(64),                            // 16 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 17
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 18
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 19
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 20
+        enc_add_sp(80u),                       // 21
+        enc_ret()                              // 22
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "rfg_g2_dead_param_extra_gp", IrV2OutputIntent::Recompile, r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(r.validate.undeclared_ref_count == 0u);
+    CHECK(r.text && std::strstr(r.text, "hex_bank[3]") != nullptr);
+
+    IrV2Result rd{};
+    const auto std_st = run_words(words, sizeof(words) / sizeof(words[0]),
+                                  "rfg_g2_dead_param_extra_gp_disp", IrV2OutputIntent::Display, rd);
+    CHECK(std_st == HEX_OK && rd.text);
+    CHECK(rd.text && std::strstr(rd.text, "hex_bank") == nullptr);
+  }
+
+  // Case 2 (positive) & Case 3 (negative): directly exercise resumable_frame_general
+  // omitted GP lane loop (r = 3 >= gp_cnt = 2) by clamping call 0 call_args to [x0, x1].
+  //   mode 0 (pos): dead 32-bit OP_CONST in x3 -> accepted + u32_mask bit 3 set
+  //   mode 1 (pos): live GP expression in x3 -> accepted
+  //   mode 2 (pos): live local-frame SP-derived pointer (off=-72 in [-80,-48)) -> accepted
+  //   mode 3 (neg): caller stack SP-derived pointer (off=0) -> fails closed
+  //   mode 4 (neg): saved-register area SP-derived pointer (off=-32 >= -48) -> fails closed
+  //   mode 5 (neg): dynamic SP (add x3, sp, x19) -> fails closed
+  //   mode 6 (neg): OP_CALL_CLOBBER dependency (add x3, x1, #1 after call 0) -> fails closed
+  for (unsigned mode = 0u; mode < 7u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0  base=-80, save_bytes=48 -> local=[-80, -48)
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_str_x_sp(0u, 24u),                 // 6
+        enc_add_x_sp(8u, 0u),                  // 7  X8 = SP+0
+        0x528000e1u,                           // 8  movz w1, #7
+        0x52800543u,                           // 9  mode 0: movz w3, #0x2a
+        0xd503201fu,                           // 10 nop (str x3, [sp, #16] for live modes)
+        enc_bl(64),                            // 11 call 0
+        enc_mov_x(0u, 19u),                    // 12
+        enc_add_x_sp(1u, 0u),                  // 13
+        enc_bl(64),                            // 14 call 1
+        enc_mov_x(0u, 19u),                    // 15
+        enc_bl(64),                            // 16 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 17
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 18
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 19
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 20
+        enc_add_sp(80u),                       // 21
+        enc_ret()                              // 22
+    };
+    if (mode == 1u) {
+      words[9] = 0x91004263u;                  // add x3, x19, #16 (live GP)
+      words[10] = enc_str_x_sp(3u, 16u);
+    } else if (mode == 2u) {
+      words[9] = enc_add_x_sp(3u, 8u);         // add x3, sp, #8 (local frame)
+      words[10] = enc_str_x_sp(3u, 16u);
+    } else if (mode == 3u) {
+      words[9] = enc_add_x_sp(3u, 80u);        // caller stack (off=0)
+      words[10] = enc_str_x_sp(3u, 16u);
+    } else if (mode == 4u) {
+      words[9] = enc_add_x_sp(3u, 48u);        // saved-register area (off=-32)
+      words[10] = enc_str_x_sp(3u, 16u);
+    } else if (mode == 5u) {
+      words[9] = 0x8b3363e3u;                  // add x3, sp, x19 (dynamic SP)
+      words[10] = enc_str_x_sp(3u, 16u);
+    } else if (mode == 6u) {
+      words[9] = 0xd503201fu;
+      words[10] = 0xd503201fu;
+      words[13] = 0x91000423u;                 // add x3, x1, #1 after call 0 (x1=CLOBBER)
+    }
+
+    Built b;
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), true);
+    const uint32_t snap_idx = (mode == 6u) ? 1u : 0u;
+    CHECK(b.fn.num_call_snaps >= 3u);
+    const auto& sn = b.fn.call_snaps[snap_idx];
+    uint32_t clamped[2] = {sn.gp[0], sn.gp[1]};
+    if (mode == 6u) {
+      CHECK(set_ssa_call_args(b.ssa_arena, b.fn, sn.call_inst, clamped, 1u) == HEX_OK);
+    } else {
+      CHECK(set_ssa_call_args(b.ssa_arena, b.fn, sn.call_inst, clamped, 2u) == HEX_OK);
+      if (mode == 0u && sn.gp[3] < b.fn.num_insts) {
+        b.fn.insts[sn.gp[3]].dead = 1u;  // verify dead OP_CONST is accepted
+      }
+    }
+    hex::Arena site_arena;
+    site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaCallAbiTable tbl{};
+    CHECK(materialize_ssa_call_sites(b.fn, Arm64AbiVariant::AAPCS64, nullptr,
+                                     site_arena, &tbl, nullptr, true) == HEX_OK);
+    if (mode < 3u) {
+      CHECK(tbl.resume_x8_general && tbl.resume_bytes == 80u);
+      CHECK((tbl.sites[0].resume_extra_gp_mask & (1u << 3)) != 0u);
+      CHECK(tbl.sites[0].resume_extra_gp_vals[3] == sn.gp[3]);
+      if (mode == 0u) {
+        CHECK((tbl.sites[0].resume_arg_u32_mask & (1u << 3)) != 0u);
+      }
+    } else {
+      CHECK(!tbl.resume_x8_general && tbl.resume_bytes == 0u);
+    }
+  }
+}
+
+
+static void test_resumable_stack_frame_r13_w4_prepost_index() {
+  // Pos 1: GP pre/post-index stp x20, x19, [sp, #-32]! ... ldp x20, x19, [sp], #32.
+  {
+    const uint32_t words[] = {
+        0xa9be4ff4u,  // 0  stp x20, x19, [sp, #-32]!
+        0xa9017bfdu,  // 1  stp x29, x30, [sp, #16]
+        0x910043fdu,  // 2  add x29, sp, #16
+        0xaa0003f3u,  // 3  mov x19, x0
+        0x34000060u,  // 4  cbz w0, +12 (to 7)
+        0x94000080u,  // 5  bl +0x200
+        0x14000002u,  // 6  b +8 (to 8)
+        0x94000090u,  // 7  bl +0x240
+        0xa9417bfdu,  // 8  ldp x29, x30, [sp, #16]
+        0xa8c24ff4u,  // 9  ldp x20, x19, [sp], #32
+        enc_ret(),    // 10 ret
+    };
+    Built b{};
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), false, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.resume_bytes == 32u);
+    CHECK(b.table.resume_general);
+    CHECK(b.table.resume_saved_gp == ((1u << 19u) | (1u << 20u)));
+  }
+
+  // Pos 2: FP pre/post-index stp d9, d8, [sp, #-64]! ... ldp d9, d8, [sp], #64.
+  {
+    const uint32_t words[] = {
+        0x6dbc23e9u,  // 0  stp d9, d8, [sp, #-64]!
+        0xa90157f6u,  // 1  stp x22, x21, [sp, #16]
+        0xa9024ff4u,  // 2  stp x20, x19, [sp, #32]
+        0xa9037bfdu,  // 3  stp x29, x30, [sp, #48]
+        0x9100c3fdu,  // 4  add x29, sp, #48
+        0xaa0003f3u,  // 5  mov x19, x0
+        0x34000060u,  // 6  cbz w0, +12 (to 9)
+        0x94000080u,  // 7  bl +0x200
+        0x14000002u,  // 8  b +8 (to 10)
+        0x94000090u,  // 9  bl +0x240
+        0xa9437bfdu,  // 10 ldp x29, x30, [sp, #48]
+        0xa9424ff4u,  // 11 ldp x20, x19, [sp, #32]
+        0xa94157f6u,  // 12 ldp x22, x21, [sp, #16]
+        0x6cc423e9u,  // 13 ldp d9, d8, [sp], #64
+        enc_ret(),    // 14 ret
+    };
+    Built b{};
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), false, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.resume_bytes == 64u);
+    CHECK(b.table.resume_general);
+  }
+
+  // Neg 1: Mismatched pre/post-index immediate (-32 vs +16).
+  {
+    const uint32_t words[] = {
+        0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xaa0003f3u,
+        0x34000060u, 0x94000080u, 0x14000002u, 0x94000090u,
+        0xa9417bfdu, 0xa8c14ff4u, enc_ret(),
+    };
+    Built b{};
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), false, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.resume_bytes == 0u);
+  }
+
+  // Neg 2: Mismatched post-index register pair (x20,x19 saved vs x22,x21 restored).
+  {
+    const uint32_t words[] = {
+        0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu, 0xaa0003f3u,
+        0x34000060u, 0x94000080u, 0x14000002u, 0x94000090u,
+        0xa9417bfdu, 0xa8c257f6u, enc_ret(),
+    };
+    Built b{};
+    build_unproto(b, words, sizeof(words) / sizeof(words[0]), false, Arm64AbiVariant::AAPCS64);
+    CHECK(b.table.resume_bytes == 0u);
+  }
+}
+
+
+// #10016 (R14 Agent H4): Post-join resumable_frame_general fallback without
+// unresolved X8/stack gap (icall/loop-FP), save-only pre-index prologue
+// (local_bytes == 0), and 4080-byte frame ceiling, plus negative controls.
+static void test_resumable_frame_general_r14_h4_joined_and_frame_cap() {
+  auto enc_stp_pre = [](uint32_t rt1, uint32_t rt2, int32_t imm) -> uint32_t {
+    return 0xa9800000u | ((static_cast<uint32_t>(imm / 8) & 0x7fu) << 15) |
+           (rt2 << 10) | (31u << 5) | rt1;
+  };
+  auto enc_ldp_post = [](uint32_t rt1, uint32_t rt2, int32_t imm) -> uint32_t {
+    return 0xa8c00000u | ((static_cast<uint32_t>(imm / 8) & 0x7fu) << 15) |
+           (rt2 << 10) | (31u << 5) | rt1;
+  };
+  auto enc_ldr_x_reg = [](uint32_t rt, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xf9400000u | (((off / 8u) & 0xfffu) << 10) | (rn << 5) | rt;
+  };
+  auto enc_tbz_w = [](uint32_t rt, uint32_t bit, int32_t insn_off) -> uint32_t {
+    return 0x36000000u | ((bit & 0x1fu) << 19) |
+           ((static_cast<uint32_t>(insn_off) & 0x3fffu) << 5) | (rt & 31u);
+  };
+  auto enc_cbz_x = [](uint32_t rt, int32_t insn_off) -> uint32_t {
+    return 0xb4000000u | ((static_cast<uint32_t>(insn_off) & 0x7ffffu) << 5) | (rt & 31u);
+  };
+  auto enc_b = [](int32_t delta_words) -> uint32_t {
+    return 0x14000000u | (static_cast<uint32_t>(delta_words) & 0x03ffffffu);
+  };
+  auto enc_fmov_s_1 = [](uint32_t sd) -> uint32_t {
+    // fmov s<sd>, #1.0 (imm8=0x70)
+    return 0x1e201000u | (0x70u << 13) | (sd & 31u);
+  };
+  auto enc_fadd_s = [](uint32_t sd, uint32_t sn, uint32_t sm) -> uint32_t {
+    return 0x1e202800u | ((sm & 31u) << 16) | ((sn & 31u) << 5) | (sd & 31u);
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Positive 1 (Fix H4-1, 2241/3520/3114 shape): joined-result with OP_ICALL (blr x8)
+  // and no unresolved X8/stack gap.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(48u),                        // 0  sub sp, sp, #48
+        enc_stp_x_off(20u, 19u, 31u, 16u),      // 1  stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),      // 2  stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                 // 3  add x29, sp, #32
+        enc_mov_x(19u, 0u),                     // 4  mov x19, x0
+        enc_bl(0x400),                          // 5  bl f0
+        enc_ldr_x_reg(8u, 0u, 0u),              // 6  ldr x8, [x0]
+        enc_ldr_x_reg(8u, 8u, 0x40u),           // 7  ldr x8, [x8, #0x40]
+        enc_blr(8u),                            // 8  blr x8
+        enc_mov_x(20u, 0u),                     // 9  mov x20, x0
+        enc_mov_x(0u, 20u),                     // 10 mov x0, x20
+        enc_mov_x(1u, 19u),                     // 11 mov x1, x19
+        enc_fmov_s_1(0u),                       // 12 fmov s0, #1.0 (triggers ret_abi_ambiguous)
+        enc_bl(0x480),                          // 13 bl f1 (terminal opaque result)
+        enc_ldp_x_off(29u, 30u, 31u, 32u),      // 13 ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),      // 14 ldp x20, x19, [sp, #16]
+        enc_add_sp(48u),                        // 15 add sp, sp, #48
+        enc_ret()                               // 16 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "h4_joined_icall", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank"));
+    CHECK(std::strstr(r.text, "ldp x0,x1,[sp]"));
+    CHECK(std::strstr(r.text, "ldp q0,q1,[sp,#176]"));
+    IrV2Result rd{};
+    const auto std_res = run_words(words, sizeof(words) / sizeof(words[0]), "h4_joined_icall", rd,
+                                   IrV2OutputIntent::Display);
+    CHECK(std_res == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+  }
+
+  // Positive 2 (Fix H4-1, 3125/split joined-result shape): split prologue with
+  // no unresolved call gap (has_unresolved_gap == false) and joined FP/GP
+  // terminal calls triggering fn.ret_abi_ambiguous.
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(22u, 21u, -48),             // 0  stp x22, x21, [sp, #-48]!
+        enc_stp_x_off(20u, 19u, 31u, 16u),      // 1  stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),      // 2  stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                 // 3  add x29, sp, #32
+        enc_sub_sp(32u),                        // 4  sub sp, sp, #32
+        enc_mov_x(19u, 0u),                     // 5  mov x19, x0
+        enc_mov_x(20u, 1u),                     // 6  mov x20, x1
+        enc_mov_x(1u, 31u),                     // 7  mov x1, xzr
+        enc_bl(0x400),                          // 8  bl setup
+        enc_tbz_w(20u, 0u, 5),                  // 9  tbz w20, #0, -> 14
+        enc_mov_x(0u, 19u),                     // 10 mov x0, x19
+        enc_fmov_s_1(0u),                       // 11 fmov s0, #1.0
+        enc_bl(0x440),                          // 12 bl path_a
+        enc_b(3),                               // 13 b -> 16 (epilogue)
+        enc_mov_x(0u, 19u),                     // 14 mov x0, x19
+        enc_bl(0x480),                          // 15 bl path_b
+        enc_add_sp(32u),                        // 16 add sp, sp, #32
+        enc_ldp_x_off(29u, 30u, 31u, 32u),      // 17 ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),      // 18 ldp x20, x19, [sp, #16]
+        enc_ldp_post(22u, 21u, 48),             // 19 ldp x22, x21, [sp], #48
+        enc_ret()                               // 20 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "h4_joined_split_fp", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank"));
+    CHECK(std::strstr(r.text, "ldp q0,q1,[sp,#176]"));
+    IrV2Result rd{};
+    const auto std_res = run_words(words, sizeof(words) / sizeof(words[0]), "h4_joined_split_fp", rd,
+                                   IrV2OutputIntent::Display);
+    CHECK(std_res == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+  }
+
+  // Positive 3 (Fix H4-2, 2582 shape): save-only pre-index prologue (local_bytes == 0)
+  // with blr x9 + direct tailcall b + bl return path.
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(20u, 19u, -32),             // 0  stp x20, x19, [sp, #-32]!
+        enc_stp_x_off(29u, 30u, 31u, 16u),      // 1  stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),                 // 2  add x29, sp, #16
+        enc_mov_x(19u, 0u),                     // 3  mov x19, x0
+        enc_tbz_w(1u, 0u, 10),                  // 4  tbz w1, #0, -> 14
+        enc_mov_x(0u, 19u),                     // 5  mov x0, x19
+        enc_bl(0x400),                          // 6  bl f0
+        enc_ldr_x_reg(9u, 19u, 0x10u),          // 7  ldr x9, [x19, #0x10]
+        enc_mov_x(0u, 19u),                     // 8  mov x0, x19
+        enc_blr(9u),                            // 9  blr x9
+        enc_mov_x(0u, 19u),                     // 10 mov x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 16u),      // 11 ldp x29, x30, [sp, #16]
+        enc_ldp_post(20u, 19u, 32),             // 12 ldp x20, x19, [sp], #32
+        enc_b(0x440),                           // 13 b tail_target
+        enc_mov_x(0u, 19u),                     // 14 mov x0, x19
+        enc_fmov_s_1(0u),                       // 15 fmov s0, #1.0 (triggers ret_abi_ambiguous)
+        enc_bl(0x480),                          // 16 bl f_else
+        enc_ldp_x_off(29u, 30u, 31u, 16u),      // 17 ldp x29, x30, [sp, #16]
+        enc_ldp_post(20u, 19u, 32),             // 18 ldp x20, x19, [sp], #32
+        enc_ret()                               // 19 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "h4_save_only_preindex", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank"));
+    CHECK(std::strstr(r.text, "sub sp, sp, #16"));
+    CHECK(std::strstr(r.text, "ldp x0,x1,[sp]"));
+    IrV2Result rd{};
+    const auto std_res = run_words(words, sizeof(words) / sizeof(words[0]), "h4_save_only_preindex", rd,
+                                   IrV2OutputIntent::Display);
+    CHECK(std_res == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+  }
+
+  // Positive 4 (Fix H3-B): split pre-indexed large frame fsize=2720 (save=48, local=2672 <= 4080).
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(22u, 21u, -48),             // 0  stp x22, x21, [sp, #-48]!
+        enc_stp_x_off(20u, 19u, 31u, 16u),      // 1  stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),      // 2  stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                 // 3  add x29, sp, #32
+        enc_sub_sp(2672u),                      // 4  sub sp, sp, #2672 (fsize=2720)
+        enc_mov_x(19u, 0u),                     // 5
+        enc_mov_x(20u, 1u),                     // 6
+        enc_str_x_sp(0u, 24u),                  // 7
+        enc_add_x_sp(8u, 8u),                   // 8  X8 = SP+8
+        enc_bl(0x400),                          // 9  call 0
+        enc_add_x_sp(8u, 16u),                  // 10 X8 = SP+16
+        enc_mov_x(0u, 19u),                     // 11
+        enc_add_x_sp(1u, 0u),                   // 12
+        enc_bl(0x480),                          // 13 call 1
+        enc_mov_x(0u, 20u),                     // 14
+        enc_ldr_x_sp(1u, 8u),                   // 15
+        enc_bl(0x500),                          // 16 call 2
+        enc_add_sp(2672u),                      // 17 add sp, sp, #2672
+        enc_ldp_x_off(29u, 30u, 31u, 32u),      // 18 ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),      // 19 ldp x20, x19, [sp, #16]
+        enc_ldp_post(22u, 21u, 48),             // 20 ldp x22, x21, [sp], #48
+        enc_ret()                               // 21 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "h4_split_2720", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "sub sp, sp, #2704"));
+  }
+
+  // Negative 1 (2108 shape): Swift swiftself in x20 read & overwritten under AAPCS64 -> MUST reject.
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(20u, 19u, -32),             // 0  stp x20, x19, [sp, #-32]!
+        enc_stp_x_off(29u, 30u, 31u, 16u),      // 1  stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),                 // 2  add x29, sp, #16
+        enc_mov_x(19u, 0u),                     // 3  mov x19, x0
+        enc_mov_x(0u, 20u),                     // 4  mov x0, x20 (reads incoming swiftself!)
+        enc_bl(0x400),                          // 5  bl retain
+        enc_mov_x(20u, 0u),                     // 6  mov x20, x0 (passes swiftself!)
+        enc_mov_x(0u, 19u),                     // 7  mov x0, x19
+        enc_bl(0x440),                          // 8  bl f1
+        enc_mov_x(0u, 19u),                     // 9  mov x0, x19
+        enc_fmov_s_1(0u),                       // 10 fmov s0, #1.0
+        enc_bl(0x480),                          // 11 bl f2
+        enc_ldp_x_off(29u, 30u, 31u, 16u),      // 12 ldp x29, x30, [sp, #16]
+        enc_ldp_post(20u, 19u, 32),             // 13 ldp x20, x19, [sp], #32
+        enc_ret()                               // 14 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "h4_neg_swift_x20", r);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Negative 2 (3437 shape): Swift swifterror unsaved x21 read under AAPCS64 -> MUST reject.
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(22u, 19u, -32),             // 0  stp x22, x19, [sp, #-32]! (x21 unsaved!)
+        enc_stp_x_off(29u, 30u, 31u, 16u),      // 1  stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),                 // 2  add x29, sp, #16
+        enc_mov_x(19u, 21u),                    // 3  mov x19, x21 (reads unsaved swifterror!)
+        enc_bl(0x400),                          // 4  bl f0
+        enc_mov_x(21u, 19u),                    // 5  mov x21, x19
+        enc_bl(0x440),                          // 6  bl f1
+        enc_cbz_x(21u, 3),                      // 7  cbz x21, -> 10
+        enc_fmov_s_1(0u),                       // 8  fmov s0, #1.0
+        enc_bl(0x480),                          // 9  bl f2
+        enc_ldp_x_off(29u, 30u, 31u, 16u),      // 10 ldp x29, x30, [sp, #16]
+        enc_ldp_post(22u, 19u, 32),             // 10 ldp x22, x19, [sp], #32
+        enc_ret()                               // 11 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "h4_neg_swift_x21", r);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Negative 3: save-only pre-index with body store to [sp] clobbering saved x20 -> MUST reject.
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(20u, 19u, -32),             // 0  stp x20, x19, [sp, #-32]!
+        enc_stp_x_off(29u, 30u, 31u, 16u),      // 1  stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),                 // 2  add x29, sp, #16
+        enc_mov_x(19u, 0u),                     // 3  mov x19, x0
+        enc_str_x_sp(0u, 0u),                   // 4  str x0, [sp] (clobbers saved x20!)
+        enc_bl(0x400),                          // 5  bl f0
+        enc_mov_x(0u, 19u),                     // 6  mov x0, x19
+        enc_bl(0x440),                          // 7  bl f1
+        enc_mov_x(0u, 19u),                     // 8  mov x0, x19
+        enc_fmov_s_1(0u),                       // 9  fmov s0, #1.0
+        enc_bl(0x480),                          // 10 bl f2
+        enc_ldp_x_off(29u, 30u, 31u, 16u),      // 11 ldp x29, x30, [sp, #16]
+        enc_ldp_post(20u, 19u, 32),             // 11 ldp x20, x19, [sp], #32
+        enc_ret()                               // 12 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "h4_neg_save_only_clobber", r);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Negative 4: fsize = 4096 > 4080 (save=48, local=4048) -> MUST reject.
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(22u, 21u, -48),             // 0  stp x22, x21, [sp, #-48]!
+        enc_stp_x_off(20u, 19u, 31u, 16u),      // 1  stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),      // 2  stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                 // 3  add x29, sp, #32
+        enc_sub_sp(4048u),                      // 4  sub sp, sp, #4048 (fsize=4096 > 4080)
+        enc_mov_x(19u, 0u),                     // 5
+        enc_mov_x(20u, 1u),                     // 6
+        enc_str_x_sp(0u, 24u),                  // 7
+        enc_add_x_sp(8u, 8u),                   // 8
+        enc_bl(0x400),                          // 9
+        enc_add_x_sp(8u, 16u),                  // 10
+        enc_mov_x(0u, 19u),                     // 11
+        enc_add_x_sp(1u, 0u),                   // 12
+        enc_bl(0x480),                          // 13
+        enc_mov_x(0u, 20u),                     // 14
+        enc_ldr_x_sp(1u, 8u),                   // 15
+        enc_bl(0x500),                          // 16
+        enc_add_sp(4048u),                      // 17
+        enc_ldp_x_off(29u, 30u, 31u, 32u),      // 18
+        enc_ldp_x_off(20u, 19u, 31u, 16u),      // 19
+        enc_ldp_post(22u, 21u, 48),             // 20
+        enc_ret()                               // 21
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "h4_neg_4096", r);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+}
+
+
+// #10016 (R14 Wave 2B Agent H1): Fix X-A (live clobber-free non-SP x8 fallback),
+// Fix X-B (revive_dead_param for vec_vals), and Fix D-R3 (capture_predecessors
+// vector-PHI with scalar zero-extension / SP-operand rejection + GP-override PHI).
+static void test_r14_w2b_h1_x8_vec_and_bridge_overrides() {
+  auto enc_sub_sp = [](uint32_t imm) -> uint32_t { return 0xd10003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_sp = [](uint32_t imm) -> uint32_t { return 0x910003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_x_sp = [](uint32_t rd, uint32_t imm) -> uint32_t {
+    return 0x910003e0u | ((imm & 0xfffu) << 10) | rd;
+  };
+  auto enc_stp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9000000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9400000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldr_x_sp = [](uint32_t rt, uint32_t off) -> uint32_t {
+    return 0xf94003e0u | (((off / 8u) & 0xfffu) << 10) | rt;
+  };
+  auto enc_str_x_sp = [](uint32_t rt, uint32_t off) -> uint32_t {
+    return 0xf90003e0u | (((off / 8u) & 0xfffu) << 10) | rt;
+  };
+  auto enc_mov_x = [](uint32_t rd, uint32_t rm) -> uint32_t {
+    return 0xaa0003e0u | (rm << 16) | rd;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // 1. Fix X-A (positive + 2 negative controls):
+  //   mode 0 (pos): non-SP indirect_result_unknown (x8 = a1 + 0x10 after call 0) -> HEX_OK + hex_bank[8]
+  //   mode 1 (neg): SP-derived unknown x8 (add x8, sp, x19) -> HEX_ERR_UNSUPPORTED
+  //   mode 2 (neg): clobber-dependent x8 (add x8, x1, #0x10 after call 0; 2386 shape) -> HEX_ERR_UNSUPPORTED
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    const uint32_t set_x8 = (mode == 0u) ? 0x91004268u   // add x8, x19, #0x10 (live non-SP)
+                          : (mode == 1u) ? 0x8b3363e8u   // add x8, sp, x19    (SP-derived unknown)
+                                         : 0x91004028u;  // add x8, x1, #0x10  (clobber-dependent)
+    const uint32_t keep_x8 = (mode == 0u) ? enc_str_x_sp(8u, 8u) : 0xd503201fu;
+    const uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5  x19 = a1
+        enc_str_x_sp(0u, 24u),                 // 6  stack arg gap
+        enc_add_x_sp(8u, 0u),                  // 7  call 0: local x8 = sp+0
+        enc_bl(64),                            // 8  call 0 (clobbers x1, x8)
+        enc_mov_x(0u, 19u),                    // 9
+        set_x8,                                // 10 call 1: x8 setup (tested)
+        keep_x8,                               // 11 keep x8 live for mode 0
+        enc_bl(64),                            // 12 call 1 (indirect_result_unknown on non-SP/dynamic x8)
+        0xf9400a74u,                           // 13 ldr x20, [x19, #0x10] (reads indirect result)
+        enc_mov_x(0u, 19u),                    // 14
+        enc_add_x_sp(8u, 16u),                 // 15 call 2: local x8 = sp+16
+        enc_bl(64),                            // 16 call 2
+        enc_mov_x(0u, 20u),                    // 17 return x20
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 18
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 19
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 20
+        enc_add_sp(80u),                       // 21
+        enc_ret()                              // 22
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "r14_w2b_x8_fallback", IrV2OutputIntent::Recompile, r);
+    if (mode == 0u) {
+      CHECK(st == HEX_OK && r.validate.ok && r.text);
+      CHECK(r.validate.undeclared_ref_count == 0u);
+      CHECK(r.text && std::strstr(r.text, "hex_bank[8]") != nullptr);
+      IrV2Result rd{};
+      const auto sd = run_words(words, sizeof(words) / sizeof(words[0]),
+                                "r14_w2b_x8_fallback_disp", IrV2OutputIntent::Display, rd);
+      CHECK(sd == HEX_OK && rd.text && std::strstr(rd.text, "hex_bank") == nullptr);
+    } else {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    }
+  }
+
+  // 2. Fix X-B (positive): dead OP_PARAM(v0) mirrored into plan[c].vec_vals[1]
+  //    via mov v1.16b, v0.16b before call 0 must be revived (undeclared_ref_count == 0).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 1
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 2
+        enc_add_x_sp(29u, 64u),                // 3
+        enc_mov_x(19u, 0u),                    // 4
+        0x4ea01c01u,                           // 5  mov v1.16b, v0.16b (copy dead OP_PARAM(v0) into v1)
+        enc_add_x_sp(8u, 0u),                  // 6  X8 = SP+0
+        enc_bl(64),                            // 7  call 0
+        enc_mov_x(0u, 19u),                    // 8
+        enc_bl(64),                            // 9  call 1
+        enc_mov_x(0u, 19u),                    // 10
+        enc_bl(64),                            // 11 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 12
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 13
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 14
+        enc_add_sp(80u),                       // 15
+        enc_ret()                              // 16
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "r14_w2b_vec_param_revive", IrV2OutputIntent::Recompile, r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(r.validate.undeclared_ref_count == 0u);
+    IrV2Result rd{};
+    const auto sd = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "r14_w2b_vec_param_revive_disp", IrV2OutputIntent::Display, rd);
+    CHECK(sd == HEX_OK && rd.text && std::strstr(rd.text, "hex_bank") == nullptr);
+  }
+
+  // 3. Fix D-R3a (Vector-PHI positive + 2 negative controls):
+  //   mode 0 (pos): diamond merging scalar zero-extended FMOV D0, #1.0 vs LDR Q0, [X2] before stack-bridged BL -> HEX_OK
+  //   mode 1 (neg): diamond with uncaptured BLR X9 clobber on one arm -> HEX_ERR_UNSUPPORTED
+  //   mode 2 (neg): diamond with SP-derived arm (ADD X2, SP, #16; FMOV D0, X2) -> HEX_ERR_UNSUPPORTED
+  {
+    const uint32_t words_pos[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0xb4000060u,  // CBZ X0, +3 (to idx 6)
+        0x1e6e1000u,  // FMOV D0, #1.0 (64-bit scalar zero-extended)
+        0x14000002u,  // B +2 (to idx 7)
+        0x3dc00040u,  // idx 6: LDR Q0, [X2] (128-bit full overwrite)
+        0x3d8003e0u,  // idx 7: STR Q0, [SP, #0]
+        enc_bl(64),
+        0xd2800000u,  // MOV X0, #0
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    const uint32_t words_neg_blr[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0xb4000060u,  // CBZ X0, +3 (to idx 6)
+        0xd63f0120u,  // BLR X9 (uncaptured clobber of V0)
+        0x14000002u,  // B +2 (to idx 7)
+        0x3dc00040u,  // idx 6: LDR Q0, [X2]
+        0x3d8003e0u,  // idx 7: STR Q0, [SP, #0]
+        enc_bl(64),
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    const uint32_t words_neg_sp[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0xb4000080u,  // CBZ X0, +4 (to idx 7)
+        0x910043e2u,  // ADD X2, SP, #16 (SP-derived)
+        0x9e670040u,  // FMOV D0, X2 (SP-derived operand into V0)
+        0x14000002u,  // B +2 (to idx 8)
+        0x1e601000u,  // idx 7: FMOV D0, #2.0
+        0x3d8003e0u,  // idx 8: STR Q0, [SP, #0]
+        enc_bl(64),
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+
+    IrV2Result r0{}, r1{}, r2{}, rd{};
+    CHECK(run_words(words_pos, sizeof(words_pos) / sizeof(words_pos[0]),
+                    "r14_w2b_vec_phi_pos", IrV2OutputIntent::Recompile, r0) == HEX_OK &&
+          r0.validate.ok && r0.text && std::strstr(r0.text, "in_q0_q3.v0 =") != nullptr);
+    CHECK(run_words(words_pos, sizeof(words_pos) / sizeof(words_pos[0]),
+                    "r14_w2b_vec_phi_disp", IrV2OutputIntent::Display, rd) == HEX_OK &&
+          rd.text && std::strstr(rd.text, "in_q0_q3") == nullptr);
+    CHECK(run_words(words_neg_blr, sizeof(words_neg_blr) / sizeof(words_neg_blr[0]),
+                    "r14_w2b_vec_phi_neg_blr", IrV2OutputIntent::Recompile, r1) == HEX_ERR_UNSUPPORTED);
+    CHECK(run_words(words_neg_sp, sizeof(words_neg_sp) / sizeof(words_neg_sp[0]),
+                    "r14_w2b_vec_phi_neg_sp", IrV2OutputIntent::Recompile, r2) == HEX_ERR_UNSUPPORTED);
+  }
+
+  // 4. Fix D-R3b (Omitted GP-override PHI positive + caller-frame SP-derived negative):
+  //   mode 0 (pos): BL1 + diamond setting omitted GP lane X1 = 11 vs X1 = 22 + ADD X0,X1,#1 + stack-bridged BL2 -> HEX_OK + hex_capture_stack_gp8
+  //   mode 1 (neg): BL1 + diamond with caller-frame SP-derived arm (ADD X1, SP, #80) + ADD X0,X1,#1 + stack-bridged BL2 -> HEX_ERR_UNSUPPORTED
+  {
+    const uint32_t words_gp_pos[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        enc_str_x_sp(0u, 0u),  // outgoing stack arg at [SP, #0]
+        enc_bl(64),            // BL1 (predecessor captured by BL2)
+        0xb4000060u,           // CBZ X0, +3 (to idx 8)
+        0xd2800161u,           // MOV X1, #11
+        0x14000002u,           // B +2 (to idx 9)
+        0xd28002c1u,           // idx 8: MOV X1, #22
+        0x91000420u,           // idx 9: ADD X0, X1, #1 (keeps X1 PHI live; X1 is omitted GP lane)
+        enc_bl(80),            // idx 10: BL2
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    const uint32_t words_gp_neg_sp[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        enc_str_x_sp(0u, 0u),
+        enc_bl(64),
+        0xb4000060u,           // CBZ X0, +3 (to idx 8)
+        0x910143e1u,           // ADD X1, SP, #80 (caller-frame SP-derived)
+        0x14000002u,           // B +2 (to idx 9)
+        0xd28002c1u,           // idx 8: MOV X1, #22
+        0x91000420u,
+        enc_bl(80),
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r0{}, r1{}, rd{};
+    CHECK(run_words(words_gp_pos, sizeof(words_gp_pos) / sizeof(words_gp_pos[0]),
+                    "r14_w2b_gp_phi_pos", IrV2OutputIntent::Recompile, r0) == HEX_OK &&
+          r0.validate.ok && r0.text &&
+          std::strstr(r0.text, "hex_capture_stack_gp8(") != nullptr &&
+          std::strstr(r0.text, "11") != nullptr &&
+          std::strstr(r0.text, "22") != nullptr);
+    CHECK(run_words(words_gp_pos, sizeof(words_gp_pos) / sizeof(words_gp_pos[0]),
+                    "r14_w2b_gp_phi_disp", IrV2OutputIntent::Display, rd) == HEX_OK &&
+          rd.text && std::strstr(rd.text, "hex_capture_stack_gp8") == nullptr);
+    const auto st_neg_sp = run_words(words_gp_neg_sp, sizeof(words_gp_neg_sp) / sizeof(words_gp_neg_sp[0]),
+                                     "r14_w2b_gp_phi_neg_sp", IrV2OutputIntent::Recompile, r1);
+    CHECK(st_neg_sp == HEX_ERR_UNSUPPORTED ||
+          (r1.text && std::strstr(r1.text, "hex_capture_stack_gp8") == nullptr &&
+           std::strstr(r1.text, "hex_call_stack_gp8") == nullptr));
+    const uint32_t words_gp_neg_blr[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        enc_str_x_sp(0u, 0u),
+        enc_bl(64),
+        0xb4000060u,           // CBZ X0, +3 (to idx 8)
+        0xd63f0120u,           // BLR X9 (uncaptured clobber of X1)
+        0x14000002u,           // B +2 (to idx 9)
+        0xd28002c1u,           // idx 8: MOV X1, #22
+        0x91000420u,
+        enc_bl(80),
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r2{};
+    CHECK(run_words(words_gp_neg_blr, sizeof(words_gp_neg_blr) / sizeof(words_gp_neg_blr[0]),
+                    "r14_w2b_gp_phi_neg_blr", IrV2OutputIntent::Recompile, r2) == HEX_ERR_UNSUPPORTED);
+  }
+}
+
+
+static void test_r15_w2a_role_x_fixes() {
+  auto enc_sub_sp = [](uint32_t imm) -> uint32_t { return 0xd10003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_sp = [](uint32_t imm) -> uint32_t { return 0x910003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_x_sp = [](uint32_t rd, uint32_t imm) -> uint32_t {
+    return 0x910003e0u | ((imm & 0xfffu) << 10) | rd;
+  };
+  auto enc_stp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9000000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9400000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_str_x_sp = [](uint32_t rt, uint32_t off) -> uint32_t {
+    return 0xf90003e0u | (((off / 8u) & 0xfffu) << 10) | rt;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // 1. X-C (corpus 4139): bind_prepared_x8 must reject a PHI reading OP_CALL_CLOBBER
+  // and mark captured_x8 = Unresolved so resumable_frame_general recovers it instead
+  // of emitting an undeclared_ref.
+  {
+    // Positive: BL1 with local X8 clobbers X8; diamond merges clobbered X8 with local X8
+    // before BL2, plus BL3 so resumable_frame_general can handle it cleanly.
+    const uint32_t words_xc_pos[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0x910043e8u,  // ADD X8, SP, #16
+        enc_bl(64),   // BL1 (clobbers X8)
+        0xb4000040u,  // CBZ X0, +2 (to idx 7)
+        0x910043e8u,  // ADD X8, SP, #16
+        enc_bl(80),   // idx 7: BL2 (X8 = PHI(CALL_CLOBBER, SP+16))
+        enc_bl(96),   // idx 8: BL3
+        0xd2800000u,  // MOV X0, #0
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r0{}, rd{};
+    const auto st0 = run_words(words_xc_pos, sizeof(words_xc_pos) / sizeof(words_xc_pos[0]),
+                               "r15_w2a_xc_pos", IrV2OutputIntent::Recompile, r0);
+    CHECK(st0 == HEX_OK && r0.validate.ok);
+    const auto std0 = run_words(words_xc_pos, sizeof(words_xc_pos) / sizeof(words_xc_pos[0]),
+                                "r15_w2a_xc_disp", IrV2OutputIntent::Display, rd);
+    CHECK(std0 == HEX_OK);
+
+    // Negative control: same clobber-tainted X8 PHI, but with an unsupported dynamic SP
+    // adjustment so resumable_frame_general cannot recover -> must fail closed, never undeclared_ref.
+    const uint32_t words_xc_neg[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0x910043e8u,  // ADD X8, SP, #16
+        enc_bl(64),   // BL1 (clobbers X8)
+        0xb4000040u,  // CBZ X0, +2
+        0x910043e8u,  // ADD X8, SP, #16
+        0xd63f0120u,  // BLR X9 (with clobber-tainted X8 PHI)
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result rn{};
+    const auto stn = run_words(words_xc_neg, sizeof(words_xc_neg) / sizeof(words_xc_neg[0]),
+                               "r15_w2a_xc_neg", IrV2OutputIntent::Recompile, rn);
+    CHECK(stn == HEX_ERR_UNSUPPORTED || rn.validate.ok);
+  }
+
+  // 2. P-2758: ret_abi_ambiguous + saved_fp_mask != 0 must bypass resumable_stack_frame
+  // and route into resumable_frame_general(true) so callee-saved FP pairs are preserved.
+  {
+    // stp d9, d8, [sp, #16] = 0x6d0123e9; ldp d9, d8, [sp, #16] = 0x6d4123e9
+    // stp x20, x19, [sp, #32] = 0xa9024ff4; ldp x20, x19, [sp, #32] = 0xa9424ff4
+    const uint32_t words_2758_pos[] = {
+        enc_sub_sp(64u),
+        0x6d0123e9u,  // STP D9, D8, [SP, #16]
+        0xa9024ff4u,  // STP X20, X19, [SP, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        0xaa0003f3u,  // MOV X19, X0
+        0x1e604008u,  // FMOV D8, D0
+        enc_bl(0x400),
+        0xf9400008u,  // LDR X8, [X0]
+        0xf9402108u,  // LDR X8, [X8, #0x40]
+        0xd63f0100u,  // BLR X8
+        0xaa0003f4u,  // MOV X20, X0
+        0xaa1403e0u,  // MOV X0, X20
+        0xaa1303e1u,  // MOV X1, X19
+        0x1e604100u,  // FMOV D0, D8
+        enc_bl(0x480),  // terminal opaque call -> ret_abi_ambiguous + saved_fp_mask != 0
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        0xa9424ff4u,  // LDP X20, X19, [SP, #32]
+        0x6d4123e9u,  // LDP D9, D8, [SP, #16]
+        enc_add_sp(64u), enc_ret()};
+    IrV2Result r0{}, rd{};
+    const auto st0 = run_words(words_2758_pos, sizeof(words_2758_pos) / sizeof(words_2758_pos[0]),
+                               "r15_w2a_2758_pos", IrV2OutputIntent::Recompile, r0);
+    CHECK(st0 == HEX_OK && r0.validate.ok && r0.text &&
+          std::strstr(r0.text, "stp d9, d8") != nullptr);
+    const auto std0 = run_words(words_2758_pos, sizeof(words_2758_pos) / sizeof(words_2758_pos[0]),
+                                "r15_w2a_2758_disp", IrV2OutputIntent::Display, rd);
+    CHECK(std0 == HEX_OK);
+  }
+
+  // 3. Cluster D1 (corpus 1902, 4766): allow prologue_fp_lr on AAPCS64 Recompile without
+  // indirect_result_unknown when -snap_sp_off <= 4096 and zero SP-derived GP args x0..x7.
+  {
+    // Positive: store SP+16 to [X1] (demotes stp x29,x30 to prologue_callee_save);
+    // BL has outgoing stack arg at [SP, #0] and non-SP GP args, frame = 80 <= 4096.
+    // Note: keep X1..X7 clean (non-SP) and use a single call so resumable_frame_general does not mask D1.
+    const uint32_t words_d1_pos[] = {
+        enc_sub_sp(80u), enc_stp_x_off(29u, 30u, 31u, 64u), enc_add_x_sp(29u, 64u),
+        0xf9400ba4u,           // LDR X4, [X29, #16] (caller-stack read blocks resumable_stack_frame)
+        0x910043e2u,           // ADD X2, SP, #16
+        0xf9000022u,           // STR X2, [X1] (escapes SP+16 -> demotes frame record)
+        0xd2800042u,           // MOV X2, #2 (clear SP-derived X2 before BL)
+        enc_str_x_sp(4u, 0u),  // STR X4, [SP, #0]
+        0xd2800020u,           // MOV X0, #1 (non-SP)
+        enc_bl(80),            // BL (D1 eligible -> outgoing_frame_bytes == 80)
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 64u), enc_add_sp(80u), enc_ret()};
+    // Negative 1: BL passes SP-derived GP arg in X0 (must reject like 1281/1308).
+    const uint32_t words_d1_neg_sp_arg[] = {
+        enc_sub_sp(80u), enc_stp_x_off(29u, 30u, 31u, 64u), enc_add_x_sp(29u, 64u),
+        0xf9400ba4u,           // LDR X4, [X29, #16]
+        0x910043e2u,           // ADD X2, SP, #16
+        0xf9000022u,           // STR X2, [X1]
+        0xd2800042u,           // MOV X2, #2
+        enc_str_x_sp(4u, 0u),  // STR X4, [SP, #0]
+        0x910043e0u,           // ADD X0, SP, #16 (SP-derived GP arg -> D1 must reject!)
+        enc_bl(80),            // BL
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 64u), enc_add_sp(80u), enc_ret()};
+    auto build_d1 = [](const uint32_t* words, size_t n, Built& b) {
+      b.ssa_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+      b.site_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+      SsaBuildOptions opts{};
+      opts.run_optimize = true;
+      CHECK(build_and_optimize_arm64_ssa(b.ssa_arena, words, n, kBase, &opts, &b.fn) == HEX_OK);
+      b.table = SsaCallAbiTable{};
+      CHECK(materialize_ssa_call_sites(b.fn, Arm64AbiVariant::AAPCS64, nullptr, b.site_arena,
+                                       &b.table, nullptr, /*plan_guard_copy=*/true) == HEX_OK);
+    };
+    Built b_pos{}, b_neg{};
+    build_d1(words_d1_pos, sizeof(words_d1_pos) / sizeof(words_d1_pos[0]), b_pos);
+    CHECK(b_pos.table.count == 1u);
+    CHECK(b_pos.table.sites[0].outgoing_frame_bytes == 80u);
+    build_d1(words_d1_neg_sp_arg, sizeof(words_d1_neg_sp_arg) / sizeof(words_d1_neg_sp_arg[0]), b_neg);
+    CHECK(b_neg.table.count == 1u);
+    CHECK(b_neg.table.sites[0].outgoing_frame_bytes == 0u);
+    IrV2Result rn1{}, rd{};
+    const auto std0 = run_words(words_d1_pos, sizeof(words_d1_pos) / sizeof(words_d1_pos[0]),
+                                "r15_w2a_d1_disp", IrV2OutputIntent::Display, rd);
+    CHECK(std0 == HEX_OK);
+    const auto stn1 = run_words(words_d1_neg_sp_arg, sizeof(words_d1_neg_sp_arg) / sizeof(words_d1_neg_sp_arg[0]),
+                                "r15_w2a_d1_neg_sp_arg", IrV2OutputIntent::Recompile, rn1);
+    CHECK(stn1 == HEX_ERR_UNSUPPORTED);
+  }
+
+  // 4. Cluster S1 (corpus 1027, 1186): is_full_vec_overwrite under plan_guard_copy allows
+  // OP_MEM_LOAD from constant caller-stack offset (>= 0), while rejecting escaping caller-stack pointers.
+  {
+    // Positive: LDR Q0, [X29, #16] (data load from entry_sp + 0), STR Q0, [SP, #0], BL
+    const uint32_t words_s1_pos[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0x3dc007a0u,  // LDR Q0, [X29, #16] (entry_sp + 0)
+        0x3d8003e0u,  // STR Q0, [SP, #0]
+        enc_bl(64),
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    // Negative: ADD X2, X29, #16; FMOV D0, X2 (escaping caller-stack pointer in V0) -> must reject!
+    const uint32_t words_s1_neg_ptr[] = {
+        enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+        0x910043a2u,  // ADD X2, X29, #16 (caller-stack pointer)
+        0x9e670040u,  // FMOV D0, X2 (escaping pointer!)
+        0x3d8003e0u,  // STR Q0, [SP, #0]
+        enc_bl(64),
+        0xd2800000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+    IrV2Result r0{}, rn{}, rd{};
+    const auto st0 = run_words(words_s1_pos, sizeof(words_s1_pos) / sizeof(words_s1_pos[0]),
+                               "r15_w2a_s1_pos", IrV2OutputIntent::Recompile, r0);
+    CHECK(st0 == HEX_OK && r0.validate.ok && r0.text &&
+          std::strstr(r0.text, "in_q0_q3.v0 =") != nullptr);
+    const auto std0 = run_words(words_s1_pos, sizeof(words_s1_pos) / sizeof(words_s1_pos[0]),
+                                "r15_w2a_s1_disp", IrV2OutputIntent::Display, rd);
+    CHECK(std0 == HEX_OK && rd.text && std::strstr(rd.text, "in_q0_q3") == nullptr);
+    const auto stn = run_words(words_s1_neg_ptr, sizeof(words_s1_neg_ptr) / sizeof(words_s1_neg_ptr[0]),
+                               "r15_w2a_s1_neg_ptr", IrV2OutputIntent::Recompile, rn);
+    CHECK(stn == HEX_ERR_UNSUPPORTED);
+  }
+}
+
+
+static void test_r15_w2c_role_x_fixes() {
+  auto enc_stp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9000000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9400000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // 1. X-E (corpus 2336, 3077): live-PHI x0 check in has_call_clobber_dep allows
+  //    materialized v0 FP return even when a dead-by-use-count OP_PHI references call's x0,
+  //    while rejecting when x0 or x1 is live-used.
+  {
+    // Positive: 2-branch diamond where both branches call unprototyped FP-returning funcs
+    // (producing an unused x0 PHI at the merge block), then fmul s0, s8, s0 feeds a 3rd call's
+    // vec[0] snapshot in resumable_frame_general (using stp x19, x20 + stp d8, d9 + stp x29, x30).
+    const uint32_t words_xe_pos[] = {
+        enc_sub_sp(64u),                       // 0: sub sp, sp, #64
+        0x6d0127e8u,                           // 1: stp d8, d9, [sp, #16]
+        enc_stp_x_off(19u, 20u, 31u, 32u),     // 2: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 3: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                // 4: add x29, sp, #48
+        0xaa0003f3u,                           // 5: mov x19, x0
+        0x1e204008u,                           // 6: fmov s8, s0
+        0xb4000060u,                           // 7: cbz x0, +12 (idx 10)
+        enc_bl(256),                           // 8: bl f1 (returns float in s0)
+        0x14000002u,                           // 9: b +8 (idx 11)
+        enc_bl(272),                           // 10: bl f2 (returns float in s0)
+        // merge (idx 11): unused x0 PHI from bl f1 / bl f2, live s0 PHI
+        0x1e200900u,                           // 11: fmul s0, s8, s0
+        0x910003e1u,                           // 12: add x1, sp, #0 (forces resumable_frame_general)
+        0xaa1303e0u,                           // 13: mov x0, x19
+        enc_bl(288),                           // 14: bl f3 (reads s0 + [sp, #0])
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 15: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32u),     // 16: ldp x19, x20, [sp, #32]
+        0x6d4127e8u,                           // 17: ldp d8, d9, [sp, #16]
+        enc_add_sp(64u),                       // 18: add sp, sp, #64
+        enc_ret(),                             // 19: ret
+    };
+    IrV2Result rp{}, rd{};
+    CHECK(run_words(words_xe_pos, sizeof(words_xe_pos) / sizeof(words_xe_pos[0]),
+                    "r15_w2c_xe_pos", IrV2OutputIntent::Recompile, rp) == HEX_OK &&
+          rp.validate.ok && rp.text);
+    CHECK(run_words(words_xe_pos, sizeof(words_xe_pos) / sizeof(words_xe_pos[0]),
+                    "r15_w2c_xe_disp", IrV2OutputIntent::Display, rd) == HEX_OK);
+
+    // Negative 1: x0 PHI IS live-used (passed into x0 of f3 instead of mov x0, x19) ->
+    // ir_c_backend will NOT materialize v0 as kRetPlanSingleFp, so Recompile must reject!
+    const uint32_t words_xe_neg_x0[] = {
+        enc_sub_sp(64u),
+        0x6d0127e8u,
+        enc_stp_x_off(19u, 20u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        0xaa0003f3u,
+        0x1e204008u,
+        0xb4000060u,
+        enc_bl(256),
+        0x14000002u,
+        enc_bl(272),
+        0x1e200900u,                           // fmul s0, s8, s0
+        0x910003e1u,                           // add x1, sp, #0
+        0x8b130000u,                           // add x0, x0, x19 (live use of x0 PHI!)
+        enc_bl(288),
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(19u, 20u, 31u, 32u),
+        0x6d4127e8u,
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    IrV2Result rn1{};
+    CHECK(run_words(words_xe_neg_x0, sizeof(words_xe_neg_x0) / sizeof(words_xe_neg_x0[0]),
+                    "r15_w2c_xe_neg_x0", IrV2OutputIntent::Recompile, rn1) == HEX_ERR_UNSUPPORTED);
+  }
+
+  // 2. X-D3 (corpus 2386): materialized x1 GP multi-return piece (live-used, v0..v3 unused)
+  //    copied into x8 (mov x8, x1) and mirrored via resume_x8_val at a subsequent call,
+  //    while rejecting unmaterialized x8 clobbers and mixed fp_mask != 0 calls.
+  {
+    // Positive: bl f1 returns {x0, x1}; mov x8, x1; add x19, x0, x8 (live use of x1);
+    // subsequent calls in resumable_frame_general carry x8 = x1 across snap->gp[8].
+    const uint32_t words_xd3_pos[] = {
+        enc_sub_sp(64u),                       // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32u),     // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                // 3: add x29, sp, #48
+        0xaa0003f4u,                           // 4: mov x20, x0
+        0xb4000080u,                           // 5: cbz x0, +16 (idx 9)
+        enc_bl(256),                           // 6: bl f1 (returns {x0, x1})
+        0xaa0103e8u,                           // 7: mov x8, x1
+        0x14000003u,                           // 8: b +12 (idx 11)
+        0xd2800000u,                           // 9: mov x0, #0
+        0xd2800008u,                           // 10: mov x8, #0
+        // merge (idx 11): x8 is PHI(x1_from_f1, 0), live-used in add x19, x0, x8
+        0x8b080013u,                           // 11: add x19, x0, x8
+        0x910003e1u,                           // 12: add x1, sp, #0 (forces resumable_frame_general)
+        0xaa1303e0u,                           // 13: mov x0, x19
+        enc_bl(272),                           // 14: bl f2 (snap->gp[8] = PHI(x1_from_f1, 0))
+        0xaa1403e0u,                           // 15: mov x0, x20
+        enc_bl(288),                           // 16: bl f3 (3rd call for non_trap_calls >= 3)
+        0x8b130000u,                           // 17: add x0, x0, x19
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 18: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32u),     // 19: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                       // 20: add sp, sp, #64
+        enc_ret(),                             // 21: ret
+    };
+    IrV2Result rp{}, rd{};
+    CHECK(run_words(words_xd3_pos, sizeof(words_xd3_pos) / sizeof(words_xd3_pos[0]),
+                    "r15_w2c_xd3_pos", IrV2OutputIntent::Recompile, rp) == HEX_OK &&
+          rp.validate.ok && rp.text);
+    CHECK(run_words(words_xd3_pos, sizeof(words_xd3_pos) / sizeof(words_xd3_pos[0]),
+                    "r15_w2c_xd3_disp", IrV2OutputIntent::Display, rd) == HEX_OK);
+
+    // Negative: x8 comes from an unmaterialized scratch GP clobber (mov x8, x9 after bl f1) ->
+    // must reject!
+    const uint32_t words_xd3_neg_x9[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(19u, 20u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        0xaa0003f4u,
+        0xb4000080u,
+        enc_bl(256),
+        0xaa0903e8u,                           // mov x8, x9 (unmaterialized x9 clobber!)
+        0x14000003u,
+        0xd2800000u,
+        0xd2800008u,
+        0x8b080013u,
+        0x910003e1u,
+        0xaa1303e0u,
+        enc_bl(272),
+        0xaa1403e0u,
+        enc_bl(288),
+        0x8b130000u,
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(19u, 20u, 31u, 32u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    IrV2Result rn{};
+    CHECK(run_words(words_xd3_neg_x9, sizeof(words_xd3_neg_x9) / sizeof(words_xd3_neg_x9[0]),
+                    "r15_w2c_xd3_neg_x9", IrV2OutputIntent::Recompile, rn) == HEX_ERR_UNSUPPORTED);
+  }
+}
+
+
+// #10016 (R16 Role R, 3584): Reviving dead pure GP arithmetic/shift/select args
+// into resume_extra_gp_vals in resumable_frame_general.
+// Pos 1: dead `add x3, x20, #16` + `asr x4, x3, #3` in omitted lanes x3/x4
+//        revives cleanly with undeclared_ref_count == 0 and Display untouched.
+// Neg 1: dead out-of-frame SP-derived `add x3, sp, #96` in omitted lane x3 stays rejected.
+// Neg 2: dead `add x3, x2, #16` where x2 is OP_CALL_CLOBBER stays rejected.
+// Neg 3: dead `add x3, x23, #16` where x23 is unsaved OP_CALLEE_SAVED stays rejected.
+static void test_resumable_frame_general_r16_r_dead_extra_gp() {
+  auto enc_sub_sp = [](uint32_t imm) -> uint32_t { return 0xd10003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_sp = [](uint32_t imm) -> uint32_t { return 0x910003ffu | ((imm & 0xfffu) << 10); };
+  auto enc_add_x_sp = [](uint32_t rd, uint32_t imm) -> uint32_t {
+    return 0x910003e0u | ((imm & 0xfffu) << 10) | rd;
+  };
+  auto enc_stp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9000000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9400000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldr_x_sp = [](uint32_t rt, uint32_t off) -> uint32_t {
+    return 0xf94003e0u | (((off / 8u) & 0xfffu) << 10) | rt;
+  };
+  auto enc_str_x_sp = [](uint32_t rt, uint32_t off) -> uint32_t {
+    return 0xf90003e0u | (((off / 8u) & 0xfffu) << 10) | rt;
+  };
+  auto enc_mov_x = [](uint32_t rd, uint32_t rm) -> uint32_t {
+    return 0xaa0003e0u | (rm << 16) | rd;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Pos 1: dead pure GP arithmetic/shift (`add x3, x20, #16`; `asr x4, x3, #3`)
+  // in omitted lanes x3, x4 at call 0 (x2 untouched -> gp_cnt=2).
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5  x19 = x0
+        enc_mov_x(20u, 1u),                    // 6  x20 = x1
+        enc_str_x_sp(0u, 24u),                 // 7
+        enc_add_x_sp(8u, 0u),                  // 8  X8 = SP+0
+        0x91004283u,                           // 9  add x3, x20, #16 (dead pure GP)
+        0x9343fc64u,                           // 10 asr x4, x3, #3   (dead pure GP)
+        0x528000e1u,                           // 11 movz w1, #7
+        enc_bl(64),                            // 12 call 0 (gp_cnt=2, dead x3/x4 revived)
+        enc_mov_x(0u, 19u),                    // 13
+        enc_add_x_sp(1u, 0u),                  // 14
+        enc_bl(64),                            // 15 call 1
+        enc_mov_x(0u, 19u),                    // 16
+        enc_bl(64),                            // 17 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 18
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 19
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 20
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 21
+        enc_add_sp(80u),                       // 22
+        enc_ret()                              // 23
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "rfg_r16_r_dead_pure_gp", IrV2OutputIntent::Recompile, r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(r.validate.undeclared_ref_count == 0u);
+    CHECK(std::strstr(r.text, "hex_bank[3]") != nullptr);
+    CHECK(std::strstr(r.text, "hex_bank[4]") != nullptr);
+
+    IrV2Result rd{};
+    const auto std_st = run_words(words, sizeof(words) / sizeof(words[0]),
+                                  "rfg_r16_r_dead_pure_gp_disp", IrV2OutputIntent::Display, rd);
+    CHECK(std_st == HEX_OK && rd.text);
+    CHECK(std::strstr(rd.text, "hex_bank") == nullptr);
+  }
+
+  // Neg 1: dead out-of-frame SP-derived `add x3, sp, #96` in omitted lane x3 must stay rejected.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_str_x_sp(0u, 24u),                 // 6
+        enc_add_x_sp(8u, 0u),                  // 7
+        enc_add_x_sp(3u, 96u),                 // 8  add x3, sp, #96 (dead caller-stack addr!)
+        0x528000e1u,                           // 9  movz w1, #7
+        enc_bl(64),                            // 10 call 0
+        enc_mov_x(0u, 19u),                    // 11
+        enc_add_x_sp(1u, 0u),                  // 12
+        enc_bl(64),                            // 13 call 1
+        enc_mov_x(0u, 19u),                    // 14
+        enc_bl(64),                            // 15 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 16
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 17
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 18
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 19
+        enc_add_sp(80u),                       // 20
+        enc_ret()                              // 21
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "rfg_r16_r_neg_dead_load", IrV2OutputIntent::Recompile, r);
+    CHECK(st != HEX_OK);
+  }
+
+  // Neg 2: dead GP depending on OP_CALL_CLOBBER (`add x3, x2, #16`) must stay rejected.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_str_x_sp(0u, 24u),                 // 6
+        enc_add_x_sp(8u, 0u),                  // 7
+        0x528000e1u,                           // 8  movz w1, #7
+        enc_bl(64),                            // 9  call 0 (clobbers x2)
+        enc_mov_x(0u, 19u),                    // 10
+        enc_add_x_sp(1u, 0u),                  // 11
+        0x91004043u,                           // 12 add x3, x2, #16 (call-clobber dep!)
+        enc_bl(64),                            // 13 call 1
+        enc_mov_x(0u, 19u),                    // 14
+        enc_bl(64),                            // 15 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 16
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 17
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 18
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 19
+        enc_add_sp(80u),                       // 20
+        enc_ret()                              // 21
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "rfg_r16_r_neg_dead_clobber", IrV2OutputIntent::Recompile, r);
+    CHECK(st != HEX_OK);
+  }
+
+  // Neg 3: dead GP depending on unsaved OP_CALLEE_SAVED (`add x3, x23, #16`) must reject.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(80u),                       // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),     // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),     // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),     // 3
+        enc_add_x_sp(29u, 64u),                // 4
+        enc_mov_x(19u, 0u),                    // 5
+        enc_str_x_sp(0u, 24u),                 // 6
+        enc_add_x_sp(8u, 0u),                  // 7
+        0x910042e3u,                           // 8  add x3, x23, #16 (unsaved callee-saved!)
+        0x528000e1u,                           // 9  movz w1, #7
+        enc_bl(64),                            // 10 call 0
+        enc_mov_x(0u, 19u),                    // 11
+        enc_add_x_sp(1u, 0u),                  // 12
+        enc_bl(64),                            // 13 call 1
+        enc_mov_x(0u, 19u),                    // 14
+        enc_bl(64),                            // 15 call 2
+        enc_ldr_x_sp(0u, 16u),                 // 16
+        enc_ldp_x_off(29u, 30u, 31u, 64u),     // 17
+        enc_ldp_x_off(20u, 19u, 31u, 48u),     // 18
+        enc_ldp_x_off(22u, 21u, 31u, 32u),     // 19
+        enc_add_sp(80u),                       // 20
+        enc_ret()                              // 21
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]),
+                              "rfg_r16_r_neg_dead_callee_saved", IrV2OutputIntent::Recompile, r);
+    CHECK(st != HEX_OK);
+  }
+}
+
+
+// #10016 (R16 Role D):
+// - D-1 (3837 shape): entry_frame_steps must not shadow resumable_frame_general when
+//   OP_CALLEE_SAVED (e.g. Swift in_x20) is live across calls.
+// - D-2 (3388 / 4766 shape): canonical Apple/LLVM odd-GP + swifterror split-pair
+//   prologue/epilogue (str xA + stur xB, [x29, #-k] / ldur xB + ldr xA).
+// - D-3 (2972 / 4880 shape): 2-instruction large split-prologue frame (fsize > 4080).
+static void test_r16_role_d_fixes() {
+  auto enc_stp_pre = [](uint32_t rt1, uint32_t rt2, int32_t imm) -> uint32_t {
+    return 0xa9800000u | ((static_cast<uint32_t>(imm / 8) & 0x7fu) << 15) |
+           (rt2 << 10) | (31u << 5) | rt1;
+  };
+  auto enc_ldp_post = [](uint32_t rt1, uint32_t rt2, int32_t imm) -> uint32_t {
+    return 0xa8c00000u | ((static_cast<uint32_t>(imm / 8) & 0x7fu) << 15) |
+           (rt2 << 10) | (31u << 5) | rt1;
+  };
+  auto enc_str_x_pre = [](uint32_t rt, int32_t imm9) -> uint32_t {
+    return 0xf8000c00u | ((static_cast<uint32_t>(imm9) & 0x1ffu) << 12) | (31u << 5) | rt;
+  };
+  auto enc_ldr_x_post = [](uint32_t rt, int32_t imm9) -> uint32_t {
+    return 0xf8400400u | ((static_cast<uint32_t>(imm9) & 0x1ffu) << 12) | (31u << 5) | rt;
+  };
+  auto enc_stur_x = [](uint32_t rt, uint32_t rn, int32_t imm9) -> uint32_t {
+    return 0xf8000000u | ((static_cast<uint32_t>(imm9) & 0x1ffu) << 12) | (rn << 5) | rt;
+  };
+  auto enc_ldur_x = [](uint32_t rt, uint32_t rn, int32_t imm9) -> uint32_t {
+    return 0xf8400000u | ((static_cast<uint32_t>(imm9) & 0x1ffu) << 12) | (rn << 5) | rt;
+  };
+  auto enc_sub_sp_sh12 = [](uint32_t pages) -> uint32_t {
+    return 0xd14003ffu | ((pages & 0xfffu) << 10);
+  };
+  auto enc_add_sp_sh12 = [](uint32_t pages) -> uint32_t {
+    return 0x914003ffu | ((pages & 0xfffu) << 10);
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name, IrV2Result& r,
+                      IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Positive 1 (D-1, 3837 shape): single-block split prologue with Swift in_x20 live across 3 calls.
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(20u, 19u, -32),             // 0  stp x20, x19, [sp, #-32]!
+        enc_stp_x_off(29u, 30u, 31u, 16u),      // 1  stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),                 // 2  add x29, sp, #16
+        enc_sub_sp(64u),                        // 3  sub sp, sp, #64 (fsize=96)
+        enc_mov_x(19u, 0u),                     // 4  mov x19, x0
+        enc_str_x_sp(20u, 16u),                 // 5  str x20, [sp, #16] (uses entry x20!)
+        enc_add_x_sp(1u, 32u),                  // 6  add x1, sp, #32 (SP-derived GP arg -> triggers entry_frame_steps)
+        enc_bl(0x400),                          // 7  bl f0
+        enc_mov_x(0u, 19u),                     // 8  mov x0, x19
+        enc_add_x_sp(1u, 40u),                  // 9  add x1, sp, #40
+        enc_bl(0x440),                          // 10 bl f1
+        enc_mov_x(0u, 20u),                     // 11 mov x0, x20 (entry x20 live across calls!)
+        enc_bl(0x480),                          // 12 bl f2
+        enc_mov_x(0u, 20u),                     // 13 mov x0, x20 (returns entry x20!)
+        enc_add_sp(64u),                        // 14 add sp, sp, #64
+        enc_ldp_x_off(29u, 30u, 31u, 16u),      // 15 ldp x29, x30, [sp, #16]
+        enc_ldp_post(20u, 19u, 32),             // 16 ldp x20, x19, [sp], #32
+        enc_ret(),                              // 17 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d1_single_blk_x20", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank"));
+    IrV2Result rd{};
+    const auto std_res = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d1_single_blk_x20", rd,
+                                   IrV2OutputIntent::Display);
+    CHECK(std_res == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+  }
+
+  // Positive 2 (D-2a, 3388 shape): single-step prologue with str x28 + stur x21, [x29, #-24].
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(96u),                        // 0  sub sp, sp, #96
+        enc_str_x_sp(28u, 48u),                 // 1  str x28, [sp, #48]
+        enc_stp_x_off(20u, 19u, 31u, 64u),      // 2  stp x20, x19, [sp, #64]
+        enc_stp_x_off(29u, 30u, 31u, 80u),      // 3  stp x29, x30, [sp, #80]
+        enc_add_x_sp(29u, 80u),                 // 4  add x29, sp, #80
+        enc_stur_x(21u, 29u, -24),              // 5  stur x21, [x29, #-24] ([sp, #56])
+        enc_mov_x(19u, 0u),                     // 6  mov x19, x0
+        enc_mov_x(21u, 1u),                     // 7  mov x21, x1
+        enc_str_x_sp(21u, 8u),                  // 8  str x21, [sp, #8]
+        enc_bl(0x400),                          // 9  bl f0
+        enc_mov_x(0u, 19u),                     // 10 mov x0, x19
+        enc_add_x_sp(1u, 8u),                   // 11 add x1, sp, #8
+        enc_bl(0x440),                          // 12 bl f1
+        enc_mov_x(0u, 21u),                     // 13 mov x0, x21
+        enc_bl(0x480),                          // 14 bl f2
+        enc_ldur_x(21u, 29u, -24),              // 15 ldur x21, [x29, #-24]
+        enc_ldp_x_off(29u, 30u, 31u, 80u),      // 16 ldp x29, x30, [sp, #80]
+        enc_ldp_x_off(20u, 19u, 31u, 64u),      // 17 ldp x20, x19, [sp, #64]
+        enc_ldr_x_sp(28u, 48u),                 // 18 ldr x28, [sp, #48]
+        enc_add_sp(96u),                        // 19 add sp, sp, #96
+        enc_ret(),                              // 20 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d2a_odd_single_step", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank"));
+    CHECK(std::strstr(r.text, "stp x28, x21, [x29,#-32]"));
+    IrV2Result rd{};
+    const auto std_res = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d2a_odd_single_step", rd,
+                                   IrV2OutputIntent::Display);
+    CHECK(std_res == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+  }
+
+  // Positive 3 (D-2b, 4766 shape): split pre-indexed prologue with str x28, [sp, #-48]! + stur x21, [x29, #-24].
+  {
+    const uint32_t words[] = {
+        enc_str_x_pre(28u, -48),                // 0  str x28, [sp, #-48]!
+        enc_stp_x_off(20u, 19u, 31u, 16u),      // 1  stp x20, x19, [sp, #16]
+        enc_stp_x_off(29u, 30u, 31u, 32u),      // 2  stp x29, x30, [sp, #32]
+        enc_add_x_sp(29u, 32u),                 // 3  add x29, sp, #32
+        enc_sub_sp(64u),                        // 4  sub sp, sp, #64 (fsize=112)
+        enc_stur_x(21u, 29u, -24),              // 5  stur x21, [x29, #-24] ([sp, #72])
+        enc_mov_x(19u, 0u),                     // 6  mov x19, x0
+        enc_mov_x(21u, 1u),                     // 7  mov x21, x1
+        enc_str_x_sp(21u, 8u),                  // 8  str x21, [sp, #8]
+        enc_bl(0x400),                          // 9  bl f0
+        enc_mov_x(0u, 19u),                     // 10 mov x0, x19
+        enc_add_x_sp(1u, 8u),                   // 11 add x1, sp, #8
+        enc_bl(0x440),                          // 12 bl f1
+        enc_mov_x(0u, 21u),                     // 13 mov x0, x21
+        enc_bl(0x480),                          // 14 bl f2
+        enc_ldur_x(21u, 29u, -24),              // 15 ldur x21, [x29, #-24]
+        enc_add_sp(64u),                        // 16 add sp, sp, #64
+        enc_ldp_x_off(29u, 30u, 31u, 32u),      // 17 ldp x29, x30, [sp, #32]
+        enc_ldp_x_off(20u, 19u, 31u, 16u),      // 18 ldp x20, x19, [sp, #16]
+        enc_ldr_x_post(28u, 48),                // 19 ldr x28, [sp], #48
+        enc_ret(),                              // 20 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d2b_odd_split", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank"));
+    CHECK(std::strstr(r.text, "stp x28, x21, [x29,#-32]"));
+  }
+
+  // Negative 1 (D-2 negative control): missing ldur x21 in epilogue -> MUST reject.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(96u),                        // 0  sub sp, sp, #96
+        enc_str_x_sp(28u, 48u),                 // 1  str x28, [sp, #48]
+        enc_stp_x_off(20u, 19u, 31u, 64u),      // 2  stp x20, x19, [sp, #64]
+        enc_stp_x_off(29u, 30u, 31u, 80u),      // 3  stp x29, x30, [sp, #80]
+        enc_add_x_sp(29u, 80u),                 // 4  add x29, sp, #80
+        enc_stur_x(21u, 29u, -24),              // 5  stur x21, [x29, #-24]
+        enc_mov_x(19u, 0u),                     // 6
+        enc_mov_x(21u, 1u),                     // 7
+        enc_str_x_sp(21u, 8u),                  // 8
+        enc_bl(0x400),                          // 9
+        enc_mov_x(0u, 19u),                     // 10
+        enc_add_x_sp(1u, 8u),                   // 11
+        enc_bl(0x440),                          // 12
+        enc_mov_x(0u, 21u),                     // 13
+        enc_bl(0x480),                          // 14
+        // Missing ldur x21, [x29, #-24]!
+        enc_ldp_x_off(29u, 30u, 31u, 80u),      // 15
+        enc_ldp_x_off(20u, 19u, 31u, 64u),      // 16
+        enc_ldr_x_sp(28u, 48u),                 // 17
+        enc_add_sp(96u),                        // 18
+        enc_ret(),                              // 19
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d2_neg_missing_ldur", r);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Positive 4 (D-3, 2972/4880 shape): 2-instruction split large frame (fsize = 32 + 4096 + 2496 = 6624).
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(28u, 27u, -32),             // 0  stp x28, x27, [sp, #-32]!
+        enc_stp_x_off(29u, 30u, 31u, 16u),      // 1  stp x29, x30, [sp, #16]
+        enc_add_x_sp(29u, 16u),                 // 2  add x29, sp, #16
+        enc_sub_sp_sh12(1u),                    // 3  sub sp, sp, #0x1, lsl #12 (4096)
+        enc_sub_sp(2496u),                      // 4  sub sp, sp, #0x9c0 (2496; total fsize=6624)
+        enc_mov_x(27u, 0u),                     // 5  mov x27, x0
+        enc_str_x_sp(0u, 16u),                  // 6  str x0, [sp, #16]
+        enc_add_x_sp(1u, 16u),                  // 7  add x1, sp, #16
+        enc_bl(0x400),                          // 8  bl f0
+        enc_mov_x(0u, 27u),                     // 9  mov x0, x27
+        enc_add_x_sp(1u, 24u),                  // 10 add x1, sp, #24
+        enc_bl(0x440),                          // 11 bl f1
+        enc_mov_x(0u, 27u),                     // 12 mov x0, x27
+        enc_bl(0x480),                          // 13 bl f2
+        enc_add_sp_sh12(1u),                    // 14 add sp, sp, #0x1, lsl #12
+        enc_add_sp(2496u),                      // 15 add sp, sp, #0x9c0
+        enc_ldp_x_off(29u, 30u, 31u, 16u),      // 16 ldp x29, x30, [sp, #16]
+        enc_ldp_post(28u, 27u, 32),             // 17 ldp x28, x27, [sp], #32
+        enc_ret(),                              // 18 ret
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d3_large_frame_6624", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank"));
+    CHECK(std::strstr(r.text, "sub sp, sp, #4096"));
+    CHECK(std::strstr(r.text, "sub sp, sp, #2512"));
+    IrV2Result rd{};
+    const auto std_res = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d3_large_frame_6624", rd,
+                                   IrV2OutputIntent::Display);
+    CHECK(std_res == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+  }
+
+  // Negative 2 (D-3 negative control): mismatched 2-instruction epilogue add sp -> MUST reject.
+  {
+    const uint32_t words[] = {
+        enc_stp_pre(28u, 27u, -32),             // 0
+        enc_stp_x_off(29u, 30u, 31u, 16u),      // 1
+        enc_add_x_sp(29u, 16u),                 // 2
+        enc_sub_sp_sh12(1u),                    // 3  4096
+        enc_sub_sp(2496u),                      // 4  2496
+        enc_mov_x(27u, 0u),                     // 5
+        enc_str_x_sp(0u, 16u),                  // 6
+        enc_add_x_sp(1u, 16u),                  // 7
+        enc_bl(0x400),                          // 8
+        enc_mov_x(0u, 27u),                     // 9
+        enc_add_x_sp(1u, 24u),                  // 10
+        enc_bl(0x440),                          // 11
+        enc_mov_x(0u, 27u),                     // 12
+        enc_bl(0x480),                          // 13
+        enc_add_sp_sh12(1u),                    // 14 4096
+        enc_add_sp(2480u),                      // 15 WRONG: 2480 != 2496
+        enc_ldp_x_off(29u, 30u, 31u, 16u),      // 16
+        enc_ldp_post(28u, 27u, 32),             // 17
+        enc_ret(),                              // 18
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d3_neg_mismatch_addsp", r);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+  }
+
+  // Case 5 (R16 Role D QEMU soundness): mixed stack x20 + non-SP ldr x20 receiver forwarding,
+  // AND live multi-ret x1 saved in x21, clobbered by an intervening call, then reloaded into x1.
+  // Both hex_bank[20] bindings (stack_frame + off AND loaded x20) and hex_bank[1] must be emitted.
+  {
+    const uint32_t words[] = {
+        enc_sub_sp(80u),                        // 0
+        enc_stp_x_off(22u, 21u, 31u, 32u),      // 1
+        enc_stp_x_off(20u, 19u, 31u, 48u),      // 2
+        enc_stp_x_off(29u, 30u, 31u, 64u),      // 3
+        enc_add_x_sp(29u, 64u),                 // 4
+        enc_mov_x(19u, 0u),                     // 5  x19 = a0 (ptr to receiver ptr)
+        enc_str_x_sp(0u, 16u),                  // 6  init stack iterator at sp+16
+        enc_add_x_sp(20u, 16u),                 // 7  x20 = sp + 16 (stack receiver)
+        enc_bl(0x400),                          // 8  call 0: returns (x0, x1)
+        enc_mov_x(22u, 0u),                     // 9  x22 = ret.r0
+        enc_mov_x(21u, 1u),                     // 10 x21 = ret.r1 (materialized live multi-ret)
+        0x52800021u,                            // 11 movz w1, #1 (clobber x1 before call 1)
+        enc_mov_x(0u, 22u),                     // 12 x0 = x22
+        enc_mov_x(20u, 19u),                    // 13 x20 = x19 (live non-SP receiver)
+        enc_bl(0x440),                          // 14 call 1: clobbers x0..x1
+        0xf9400274u,                            // 15 ldr x20, [x19] (dead non-SP load receiver)
+        enc_mov_x(0u, 22u),                     // 16 x0 = x22
+        enc_mov_x(1u, 21u),                     // 17 x1 = x21 (reloaded live multi-ret!)
+        enc_bl(0x480),                          // 18 call 2: must pass hex_bank[20] AND hex_bank[1]
+        0x8b150000u,                            // 19 add x0, x0, x21 (keep x21 live)
+        enc_ldp_x_off(29u, 30u, 31u, 64u),      // 20
+        enc_ldp_x_off(20u, 19u, 31u, 48u),      // 21
+        enc_ldp_x_off(22u, 21u, 31u, 32u),      // 22
+        enc_add_sp(80u),                        // 23
+        enc_ret(),                              // 24
+    };
+    IrV2Result r{};
+    const auto st = run_words(words, sizeof(words) / sizeof(words[0]), "r16_d_x20_and_multiret_reload", r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    // Stack x20 receiver must be preserved (not wiped by later non-SP x20)
+    CHECK(std::strstr(r.text, "] = (uint64_t)(stack_frame + 16);") != nullptr);
+    // Non-SP dead load x20 receiver must be forwarded
+    CHECK(std::strstr(r.text, "] = (uint64_t)(*(uint64_t*)") != nullptr);
+    // Reloaded live multi-ret x1 must be mirrored at call 2 (two hex_bank[1] writes: call 1 + call 2)
+    const char* first_b1 = std::strstr(r.text, "hex_bank[1] = ");
+    CHECK(first_b1 != nullptr);
+    CHECK(std::strstr(first_b1 + 14, "hex_bank[1] = ") != nullptr);
+    // Display must not leak hex_bank
+    IrV2Result rd{};
+    const auto std_res = run_words(words, sizeof(words) / sizeof(words[0]),
+                                   "r16_d_x20_and_multiret_reload_disp", rd, IrV2OutputIntent::Display);
+    CHECK(std_res == HEX_OK && rd.text && !std::strstr(rd.text, "hex_bank"));
+  }
+}
+
+
+static void test_r16_role_s_mixed_vec_phi_and_neon_override() {
+  // Mode 0 (valid passing case, Recompile):
+  //   3-way merge (matching corpus 3518):
+  //   - Path A (cbz x1, merge): entry OP_PARAM(Q0..Q7)
+  //   - Path B (cbz x2, merge after bl1): captured predecessor OP_CALL_CLOBBER(Q0..Q7)
+  //   - Path C (fallthrough): ldr d0,[x19]; movi v2.2s,#1; add v1.2s,v0.2s,v0.2s;
+  //     add v0.2s,v0.2s,v2.2s; mov v1.s[1],v0.s[1]; str d1,[x19]
+  //   merge: str x19,[sp,#0]; mov x0,x19; bl2 -> epilogue.
+  static const uint32_t words_valid[] = {
+      enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      enc_stp_x_off(19u, 20u, 31u, 32u), enc_mov_x(19u, 0u),
+      0xb4000181u,  // idx 5: CBZ X1, +12 (to idx 17: merge)
+      0xf90003e0u,  // idx 6: STR X0, [SP, #0]
+      enc_bl(96),   // idx 7: BL +96 (captured predecessor)
+      0xb4000120u,  // idx 8: CBZ X0, +9 (to idx 17: merge)
+      0xfd400260u,  // idx 9: LDR D0, [X19]
+      0x0f000422u,  // idx 10: MOVI V2.2S, #1
+      0x0ea08401u,  // idx 11: ADD V1.2S, V0.2S, V0.2S
+      0x0ea28400u,  // idx 12: ADD V0.2S, V0.2S, V2.2S
+      0x6e0c2401u,  // idx 13: MOV V1.S[1], V0.S[1]
+      0xfd000261u,  // idx 14: STR D1, [X19]
+      0xd503201fu,  // idx 15: NOP
+      0xd503201fu,  // idx 16: NOP
+      // idx 17 (merge):
+      0xf90003f3u,  // STR X19, [SP, #0]
+      enc_mov_x(0u, 19u),
+      enc_mov_x(8u, 19u),
+      enc_bl(64),
+      0xd2800000u,  // MOV X0, #0
+      enc_ldp_x_off(19u, 20u, 31u, 32u),
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+  // Mode 1 (adjacent negative control, Recompile):
+  //   Same shape, EXCEPT omits ADD V1.2S so MOV V1.S[1], V0.S[1] is a partial-lane
+  //   insert into an un-overwritten post-call clobbered V1 -> MUST fail closed.
+  static const uint32_t words_neg[] = {
+      enc_sub_sp(64u), enc_stp_x_off(29u, 30u, 31u, 48u), enc_add_x_sp(29u, 48u),
+      enc_stp_x_off(19u, 20u, 31u, 32u), enc_mov_x(19u, 0u),
+      0xb4000181u,  // idx 5: CBZ X1, +12 (to idx 17: merge)
+      0xf90003e0u,  // idx 6: STR X0, [SP, #0]
+      enc_bl(96),   // idx 7: BL +96
+      0xb4000120u,  // idx 8: CBZ X0, +9 (to idx 17: merge)
+      0xfd400260u,  // idx 9: LDR D0, [X19]
+      0x0f000422u,  // idx 10: MOVI V2.2S, #1
+      0xd503201fu,  // idx 11: NOP (omits ADD V1.2S!)
+      0x0ea28400u,  // idx 12: ADD V0.2S, V0.2S, V2.2S
+      0x6e0c2401u,  // idx 13: MOV V1.S[1], V0.S[1] (partial-lane insert into un-overwritten V1!)
+      0xfd000261u,  // idx 14: STR D1, [X19]
+      0xd503201fu,  // idx 15: NOP
+      0xd503201fu,  // idx 16: NOP
+      // idx 17 (merge):
+      0xf90003f3u,  // STR X19, [SP, #0]
+      enc_mov_x(0u, 19u),
+      enc_mov_x(8u, 19u),
+      enc_bl(64),
+      0xd2800000u,  // MOV X0, #0
+      enc_ldp_x_off(19u, 20u, 31u, 32u),
+      enc_ldp_x_off(29u, 30u, 31u, 48u), enc_add_sp(64u), enc_ret()};
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    const uint32_t* words = (mode == 1u) ? words_neg : words_valid;
+    const uint32_t word_count = (mode == 1u)
+        ? static_cast<uint32_t>(sizeof(words_neg) / sizeof(words_neg[0]))
+        : static_cast<uint32_t>(sizeof(words_valid) / sizeof(words_valid[0]));
+    IrV2Result r{};
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = word_count;
+    in.name = "r16_s_mixed_vec_phi_neon";
+    in.name_len = 24u;
+    in.base_addr = kBase;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = (mode == 2u) ? IrV2OutputIntent::Display : IrV2OutputIntent::Recompile;
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode == 1u) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+    } else if (mode == 2u) {
+      CHECK(status == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "unresolved stack arguments") != nullptr);
+    } else {
+      CHECK(status == HEX_OK && r.validate.ok && r.text);
+      CHECK(std::strstr(r.text, "hex_capture_stack_gp8(") != nullptr ||
+            std::strstr(r.text, "hex_call_stack_gp8(") != nullptr);
+      CHECK(std::strstr(r.text, "in_q0_q3.v0 =") != nullptr);
+      CHECK(std::strstr(r.text, "in_q0_q3.v1 =") != nullptr);
+      CHECK(std::strstr(r.text, "in_q0_q3.v2 =") != nullptr);
+    }
+  }
+}
+
+
+static void test_r16_role_x_fixes() {
+  auto enc_stp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9000000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto enc_ldp_x_off = [](uint32_t r1, uint32_t r2, uint32_t rn, uint32_t off) -> uint32_t {
+    return 0xa9400000u | (((off / 8u) & 0x7fu) << 15) | (r2 << 10) | (rn << 5) | r1;
+  };
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // 1A (corpus 4375, 2360): OP_CALL immediately followed by `mov x8, x0` in the same block,
+  // joined with OP_CALL_CLOBBER(x8) before a subsequent call in resumable_frame_general.
+  {
+    const uint32_t words_1a_pos[] = {
+        enc_sub_sp(64u),                       // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32u),     // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                // 3: add x29, sp, #48
+        0xaa0003f3u,                           // 4: mov x19, x0
+        0xf90003f3u,                           // 5: str x19, [sp, #0]
+        enc_add_x_sp(8u, 16u),                 // 6: add x8, sp, #16
+        enc_bl(0x300),                         // 7: bl f0 (activates resumable_frame_general)
+        enc_add_x_sp(0u, 16u),                 // 8: add x0, sp, #16
+        enc_bl(0x340),                         // 9: bl f1
+        0xaa0003e8u,                           // 10: mov x8, x0
+        0xf90007e8u,                           // 11: str x8, [sp, #8]
+        0xb4000060u,                           // 12: cbz x0, +12 (idx 15)
+        0xaa1303e0u,                           // 13: mov x0, x19
+        enc_bl(0x380),                         // 14: bl f2 (clobbers x8)
+        // merge (idx 15): snap->gp[8] = PHI(OP_CALL(f1), OP_CALL_CLOBBER(f2))
+        0xaa1303e0u,                           // 15: mov x0, x19
+        enc_bl(0x3c0),                         // 16: bl f3
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 17: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32u),     // 18: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                       // 19: add sp, sp, #64
+        enc_ret(),                             // 20: ret
+    };
+    IrV2Result rp{}, rd{};
+    CHECK(run_words(words_1a_pos, sizeof(words_1a_pos) / sizeof(words_1a_pos[0]),
+                    "r16_x_1a_pos", IrV2OutputIntent::Recompile, rp) == HEX_OK &&
+          rp.validate.ok && rp.text &&
+          std::strstr(rp.text, "hex_bank[8] = hex_bank[0];") != nullptr);
+    CHECK(run_words(words_1a_pos, sizeof(words_1a_pos) / sizeof(words_1a_pos[0]),
+                    "r16_x_1a_disp", IrV2OutputIntent::Display, rd) == HEX_OK);
+
+    // Negative: `mov x8, x9` (unmaterialized scratch clobber) instead of `mov x8, x0` -> reject.
+    const uint32_t words_1a_neg[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(19u, 20u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        0xaa0003f3u,
+        0xf90003f3u,
+        enc_add_x_sp(8u, 16u),
+        enc_bl(0x300),
+        enc_add_x_sp(0u, 16u),
+        enc_bl(0x340),
+        0xaa0903e8u,                           // mov x8, x9 (NOT x0!)
+        0xf90007e8u,
+        0xb4000060u,
+        0xaa1303e0u,
+        enc_bl(0x380),
+        0xaa1303e0u,
+        enc_bl(0x3c0),
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(19u, 20u, 31u, 32u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    IrV2Result rn{};
+    CHECK(run_words(words_1a_neg, sizeof(words_1a_neg) / sizeof(words_1a_neg[0]),
+                    "r16_x_1a_neg", IrV2OutputIntent::Recompile, rn) == HEX_ERR_UNSUPPORTED);
+  }
+
+  // 1B (corpus 3608, 4348, 4668): live clobber-free x8 OP_PHI (from iterator loop `mov x8, x9;
+  // ldr x9, [x9]; cbnz x9`) joined with OP_CALL_CLOBBER(x8) before a subsequent call.
+  {
+    const uint32_t words_1b_pos[] = {
+        enc_sub_sp(64u),                       // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32u),     // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                // 3: add x29, sp, #48
+        0xaa0003f3u,                           // 4: mov x19, x0
+        0xaa0103f4u,                           // 5: mov x20, x1
+        0xf90003f3u,                           // 6: str x19, [sp, #0]
+        enc_add_x_sp(8u, 16u),                 // 7: add x8, sp, #16
+        enc_bl(0x300),                         // 8: bl f0 (clobbers x8, activates resumable)
+        0xb4000180u,                           // 9: cbz x0, +48 (idx 21, skip to call3)
+        0xf9400269u,                           // 10: ldr x9, [x19]
+        0xb40000a9u,                           // 11: cbz x9, +20 (idx 16)
+        // loop (idx 12):
+        0xaa0903e8u,                           // 12: mov x8, x9
+        0xf9400129u,                           // 13: ldr x9, [x9]
+        0xb5ffffc9u,                           // 14: cbnz x9, -8 (idx 12)
+        0x14000002u,                           // 15: b +8 (idx 17)
+        // else (idx 16):
+        0xf9400a68u,                           // 16: ldr x8, [x19, #16]
+        // live x8 PHI block (idx 17):
+        0xf90007e8u,                           // 17: str x8, [sp, #8]
+        0xaa1403e0u,                           // 18: mov x0, x20
+        0xb4000040u,                           // 19: cbz x0, +8 (idx 21)
+        enc_bl(0x380),                         // 20: bl f2 (clobbers x8)
+        // merge (idx 21): snap->gp[8] = PHI(OP_CALL_CLOBBER(f0), live x8 PHI@17, OP_CALL_CLOBBER(f2))
+        0xaa1303e0u,                           // 21: mov x0, x19
+        enc_bl(0x3c0),                         // 22: bl f3
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 23: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32u),     // 24: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                       // 25: add sp, sp, #64
+        enc_ret(),                             // 26: ret
+    };
+    IrV2Result rp{}, rd{};
+    CHECK(run_words(words_1b_pos, sizeof(words_1b_pos) / sizeof(words_1b_pos[0]),
+                    "r16_x_1b_pos", IrV2OutputIntent::Recompile, rp) == HEX_OK &&
+          rp.validate.ok && rp.text &&
+          std::strstr(rp.text, "hex_bank[8] =") != nullptr);
+    CHECK(run_words(words_1b_pos, sizeof(words_1b_pos) / sizeof(words_1b_pos[0]),
+                    "r16_x_1b_disp", IrV2OutputIntent::Display, rd) == HEX_OK);
+
+    // Negative: loop uses unmaterialized OP_CALL_CLOBBER(x9) -> must reject.
+    const uint32_t words_1b_neg[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(19u, 20u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        0xaa0003f3u,
+        0xaa0103f4u,
+        0xf90003f3u,
+        enc_add_x_sp(8u, 16u),
+        enc_bl(0x300),
+        0xb4000160u,                           // cbz x0, +44 (idx 20)
+        0xb40000a9u,                           // cbz x9 (clobbered!), +20 (idx 15)
+        0xaa0903e8u,                           // mov x8, x9
+        0xf9400129u,
+        0xb5ffffc9u,
+        0x14000002u,
+        0xf9400a68u,
+        0xf90007e8u,
+        0xaa1403e0u,
+        0xb4000040u,
+        enc_bl(0x380),
+        0xaa1303e0u,
+        enc_bl(0x3c0),
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(19u, 20u, 31u, 32u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    IrV2Result rn{};
+    CHECK(run_words(words_1b_neg, sizeof(words_1b_neg) / sizeof(words_1b_neg[0]),
+                    "r16_x_1b_neg", IrV2OutputIntent::Recompile, rn) == HEX_ERR_UNSUPPORTED);
+  }
+
+  // 2 (corpus 4331, 4879): Large split-SP frames (> 4080 bytes) with 2-insn sub/add sp.
+  {
+    const uint32_t words_2_pos[] = {
+        0xa9be6ffcu,                           // 0: stp x28, x27, [sp, #-32]!
+        0xa9017bfdu,                           // 1: stp x29, x30, [sp, #16]
+        0x910043fdu,                           // 2: add x29, sp, #16
+        0xd1400bffu,                           // 3: sub sp, sp, #0x2, lsl #12
+        0xd11183ffu,                           // 4: sub sp, sp, #0x460
+        0xaa0003fbu,                           // 5: mov x27, x0
+        0xf90003fbu,                           // 6: str x27, [sp, #0]
+        enc_add_x_sp(8u, 16u),                 // 7: add x8, sp, #16
+        enc_bl(0x300),                         // 8: bl f0
+        enc_add_x_sp(8u, 32u),                 // 9: add x8, sp, #32
+        0xaa1b03e0u,                           // 10: mov x0, x27
+        enc_add_x_sp(1u, 16u),                 // 11: add x1, sp, #16
+        enc_bl(0x340),                         // 12: bl f1
+        0xf9400be0u,                           // 13: ldr x0, [sp, #16]
+        0xf94013e1u,                           // 14: ldr x1, [sp, #32]
+        enc_bl(0x380),                         // 15: bl f2
+        0x91400bffu,                           // 16: add sp, sp, #0x2, lsl #12
+        0x911183ffu,                           // 17: add sp, sp, #0x460
+        0xa9417bfdu,                           // 18: ldp x29, x30, [sp, #16]
+        0xa8c26ffcu,                           // 19: ldp x28, x27, [sp], #32
+        enc_ret(),                             // 20: ret
+    };
+    IrV2Result rp{}, rd{};
+    CHECK(run_words(words_2_pos, sizeof(words_2_pos) / sizeof(words_2_pos[0]),
+                    "r16_x_2_pos", IrV2OutputIntent::Recompile, rp) == HEX_OK &&
+          rp.validate.ok && rp.text &&
+          std::strstr(rp.text, "sub sp, sp, #8192") != nullptr &&
+          std::strstr(rp.text, "sub sp, sp, #1136") != nullptr);
+    CHECK(run_words(words_2_pos, sizeof(words_2_pos) / sizeof(words_2_pos[0]),
+                    "r16_x_2_disp", IrV2OutputIntent::Display, rd) == HEX_OK);
+
+    // Negative: mismatched epilogue add sp (#0x450 instead of #0x460) -> reject.
+    const uint32_t words_2_neg[] = {
+        0xa9be6ffcu,
+        0xa9017bfdu,
+        0x910043fdu,
+        0xd1400bffu,
+        0xd11183ffu,
+        0xaa0003fbu,
+        0xf90003fbu,
+        enc_add_x_sp(8u, 16u),
+        enc_bl(0x300),
+        enc_add_x_sp(8u, 32u),
+        0xaa1b03e0u,
+        enc_add_x_sp(1u, 16u),
+        enc_bl(0x340),
+        0xf9400be0u,
+        0xf94013e1u,
+        enc_bl(0x380),
+        0x91400bffu,
+        0x911143ffu,                           // add sp, sp, #0x450 (MISMATCH!)
+        0xa9417bfdu,
+        0xa8c26ffcu,
+        enc_ret(),
+    };
+    IrV2Result rn{};
+    CHECK(run_words(words_2_neg, sizeof(words_2_neg) / sizeof(words_2_neg[0]),
+                    "r16_x_2_neg", IrV2OutputIntent::Recompile, rn) == HEX_ERR_UNSUPPORTED);
+  }
+
+  // 3 (corpus 2692): gp_pairs == 0u with SP-derived 128-bit OP_MEM_LOAD modifying q0
+  // (16-byte struct copy), while preserving fail-closed rejection of movi/mvni.
+  {
+    const uint32_t words_3_pos[] = {
+        enc_sub_sp(64u),                       // 0: sub sp, sp, #64
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 1: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                // 2: add x29, sp, #48
+        0xf90003e0u,                           // 3: str x0, [sp, #0]
+        enc_add_x_sp(8u, 16u),                 // 4: add x8, sp, #16
+        enc_bl(0x300),                         // 5: bl f0
+        0x3dc007e0u,                           // 6: ldr q0, [sp, #16]
+        0x3d800be0u,                           // 7: str q0, [sp, #32]
+        enc_add_x_sp(0u, 32u),                 // 8: add x0, sp, #32
+        enc_bl(0x340),                         // 9: bl f1 (snap->vec[0] = ldr q0)
+        0xf9400be0u,                           // 10: ldr x0, [sp, #16]
+        enc_bl(0x380),                         // 11: bl f2
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 12: ldp x29, x30, [sp, #48]
+        enc_add_sp(64u),                       // 13: add sp, sp, #64
+        enc_ret(),                             // 14: ret
+    };
+    IrV2Result rp{}, rd{};
+    CHECK(run_words(words_3_pos, sizeof(words_3_pos) / sizeof(words_3_pos[0]),
+                    "r16_x_3_pos", IrV2OutputIntent::Recompile, rp) == HEX_OK &&
+          rp.validate.ok && rp.text &&
+          std::strstr(rp.text, "hex_bank") != nullptr);
+    CHECK(run_words(words_3_pos, sizeof(words_3_pos) / sizeof(words_3_pos[0]),
+                    "r16_x_3_disp", IrV2OutputIntent::Display, rd) == HEX_OK);
+
+    // Negative: movi v0.2d, #0 instead of ldr q0, [sp, #16] in gp_pairs == 0u frame -> reject.
+    const uint32_t words_3_neg[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        0xf90003e0u,
+        enc_add_x_sp(8u, 16u),
+        enc_bl(0x300),
+        0x6f00e400u,                           // movi v0.2d, #0
+        0x3d800be0u,                           // str q0, [sp, #32]
+        enc_add_x_sp(0u, 32u),
+        enc_bl(0x340),
+        0xf9400be0u,
+        enc_bl(0x380),
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    IrV2Result rn{};
+    CHECK(run_words(words_3_neg, sizeof(words_3_neg) / sizeof(words_3_neg[0]),
+                    "r16_x_3_neg", IrV2OutputIntent::Recompile, rn) == HEX_ERR_UNSUPPORTED);
+  }
+
+  // 4 (corpus 2659): !no_caller_stack (reads caller stack arg [x29, #24]) with
+  // capture_call_outputs / indirect_result_unknown activates resumable_frame_general.
+  {
+    const uint32_t words_4_pos[] = {
+        enc_sub_sp(64u),                       // 0: sub sp, sp, #64
+        enc_stp_x_off(19u, 20u, 31u, 32u),     // 1: stp x19, x20, [sp, #32]
+        enc_stp_x_off(29u, 30u, 31u, 48u),     // 2: stp x29, x30, [sp, #48]
+        enc_add_x_sp(29u, 48u),                // 3: add x29, sp, #48
+        0xf9400fb3u,                           // 4: ldr x19, [x29, #24] (caller stack [entry_sp+8])
+        0x910003e8u,                           // 5: add x8, sp, #0 (indirect result)
+        0xaa1303e0u,                           // 6: mov x0, x19
+        enc_bl(256),                           // 7: bl f1
+        0x910043e8u,                           // 8: add x8, sp, #16
+        0xaa1303e0u,                           // 9: mov x0, x19
+        enc_bl(272),                           // 10: bl f2
+        0xf94003e0u,                           // 11: ldr x0, [sp, #0]
+        0xf9400be1u,                           // 12: ldr x1, [sp, #16]
+        enc_bl(288),                           // 13: bl f3
+        enc_ldp_x_off(29u, 30u, 31u, 48u),     // 14: ldp x29, x30, [sp, #48]
+        enc_ldp_x_off(19u, 20u, 31u, 32u),     // 15: ldp x19, x20, [sp, #32]
+        enc_add_sp(64u),                       // 16: add sp, sp, #64
+        enc_ret(),                             // 17: ret
+    };
+    IrV2Result rp{}, rd{};
+    CHECK(run_words(words_4_pos, sizeof(words_4_pos) / sizeof(words_4_pos[0]),
+                    "r16_x_4_pos", IrV2OutputIntent::Recompile, rp) == HEX_OK &&
+          rp.validate.ok && rp.text &&
+          std::strstr(rp.text, "hex_bank") != nullptr);
+    CHECK(run_words(words_4_pos, sizeof(words_4_pos) / sizeof(words_4_pos[0]),
+                    "r16_x_4_disp", IrV2OutputIntent::Display, rd) == HEX_OK);
+
+    // Negative: writes into caller stack [x29, #24] -> must reject.
+    const uint32_t words_4_neg[] = {
+        enc_sub_sp(64u),
+        enc_stp_x_off(19u, 20u, 31u, 32u),
+        enc_stp_x_off(29u, 30u, 31u, 48u),
+        enc_add_x_sp(29u, 48u),
+        0xf9000fa0u,                           // str x0, [x29, #24] (caller stack store!)
+        0x910003e8u,
+        enc_bl(256),
+        0x910043e8u,
+        enc_bl(272),
+        0xf94003e0u,
+        0xf9400be1u,
+        enc_bl(288),
+        enc_ldp_x_off(29u, 30u, 31u, 48u),
+        enc_ldp_x_off(19u, 20u, 31u, 32u),
+        enc_add_sp(64u),
+        enc_ret(),
+    };
+    IrV2Result rn{};
+    CHECK(run_words(words_4_neg, sizeof(words_4_neg) / sizeof(words_4_neg[0]),
+                    "r16_x_4_neg", IrV2OutputIntent::Recompile, rn) == HEX_ERR_UNSUPPORTED);
+  }
+}
+
+// #10016 (R17 Role D, corpus 1281/1308): A 2-non-trap-call function passing a
+// stack-allocated object to a direct call and dispatching a virtual method via
+// OP_ICALL (with no indirect_result_unknown) is admitted by
+// resumable_frame_general. Negative control keeps X8/stack cooccurrence rejected.
+static void test_r17_role_d_two_call_icall_rfg() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = 0x101432de4ULL;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  // Positive: corpus 1281 exact instruction pattern (stack object at sp+8, bl,
+  // virtual dtor blr x8, stack canary check, __stack_chk_fail trap).
+  const uint32_t pos_1281[] = {
+      0xd10143ffu, 0xa9034ff4u, 0xa9047bfdu, 0x910103fdu,
+      0xaa0003f3u, 0xb000fd88u, 0xf9452108u, 0xf9400108u,
+      0xf81e83a8u, 0xd0010fe8u, 0x91316108u, 0x910023f4u,
+      0xf90007e8u, 0xf90013f4u, 0x910023e0u, 0xaa1303e1u,
+      0x97af6168u, 0xf94013e0u, 0xeb14001fu, 0x54000080u,
+      0xb40000e0u, 0x52800508u, 0x14000002u, 0x52800408u,
+      0xf9400009u, 0xf8686928u, 0xd63f0100u, 0xf85e83a8u,
+      0xb000fd89u, 0xf9452129u, 0xf9400129u, 0xeb08013fu,
+      0x540000c1u, 0xaa1303e0u, 0xa9447bfdu, 0xa9434ff4u,
+      0x910143ffu, 0xd65f03c0u, 0x9447c024u,
+  };
+  {
+    IrV2Result r{};
+    const auto st = run_words(pos_1281, sizeof(pos_1281) / sizeof(pos_1281[0]),
+                              "r17_d_1281_pos", IrV2OutputIntent::Recompile, r);
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank"));
+    CHECK(std::strstr(r.text, "hex_resume_1"));
+    IrV2Result rd{};
+    const auto std_st = run_words(pos_1281, sizeof(pos_1281) / sizeof(pos_1281[0]),
+                                  "r17_d_1281_disp", IrV2OutputIntent::Display, rd);
+    CHECK(std_st == HEX_OK && rd.text && !std::strstr(rd.text, "hex_resume_"));
+  }
+
+  // Negative control: 2 non-trap calls with local X8 indirect result (add x8, sp, #16)
+  // and SP-derived GP arg -> must stay rejected (HEX_ERR_UNSUPPORTED).
+  const uint32_t neg_x8_icall[] = {
+      enc_sub_sp(64u),
+      enc_stp_x_off(20u, 19u, 31u, 32u),
+      enc_stp_x_off(29u, 30u, 31u, 48u),
+      enc_add_x_sp(29u, 48u),
+      enc_mov_x(19u, 0u),
+      enc_str_x_sp(0u, 8u),
+      enc_add_x_sp(8u, 16u),
+      enc_add_x_sp(1u, 8u),
+      0x52800020u,  // mov w0, #1
+      enc_bl(64),
+      enc_ldr_x_sp(0u, 16u),
+      0xf9400009u,  // ldr x9, [x0]
+      0xd63f0120u,  // blr x9
+      enc_ldp_x_off(29u, 30u, 31u, 48u),
+      enc_ldp_x_off(20u, 19u, 31u, 32u),
+      enc_add_sp(64u),
+      enc_ret(),
+  };
+  {
+    IrV2Result rn{};
+    const auto st = run_words(neg_x8_icall, sizeof(neg_x8_icall) / sizeof(neg_x8_icall[0]),
+                              "r17_d_x8_icall_neg", IrV2OutputIntent::Recompile, rn);
+    CHECK(st == HEX_ERR_UNSUPPORTED && !rn.validate.ok);
+  }
+}
+
 int main() {
+  test_stack_arg_and_x8_cooccurrence_boundaries();
   test_x8_tail_result_only();
   test_x8_spill_paths();
   test_x8_result_memory_paths();
@@ -10430,7 +17923,10 @@ int main() {
   test_stack_entry_x8_local_view();
   test_x8_zero_q0_after_call();
   test_zero_after_call_join();
+  test_aapcs64_x8_explicit_lane_overrides();
   test_immediate_s0_after_call();
+  test_immediate_s0_after_call_and_join();
+  test_loaded_q0_after_call_join();
   test_loaded_q0_after_call();
   test_scalar_q0_after_call();
   test_x8_capture_predecessor_join();
@@ -10452,15 +17948,27 @@ int main() {
   test_frame_gp_alias();
   test_frame_gp_alias_execution();
   test_frame_result_reload();
+  test_frame_step_execution();
+  test_frame_epilogue_execution();
   test_guard_before_frame_escape();
   test_frame_tail_transfer();
   test_terminal_frame_bypass();
+  test_terminal_frame_bank_join();
+  test_opaque_terminal_result();
+  test_opaque_joined_result();
+  test_stack_receiver_copy();
+  test_resumed_error_channel();
+  test_resumable_frame();
   test_terminal_frame_after_branch();
   test_stack_x8_capture_join();
   test_x8_capture_direct_predecessor();
   test_x8_capture_loaded_target();
   test_x8_repeated_target_vectors();
   test_checked_frame_guard();
+  test_checked_frame_guard_tailcall_and_padding();
+  test_checked_frame_guard_cset_tbnz();
+  test_terminal_frame_prepared_vectors();
+  test_pre_escape_save_before_dynamic_sp_read();
   test_guard_hfa_window();
   test_self_recursive_stack_args_proof();
   test_swift_moved_param_x0_is_written();
@@ -10516,6 +18024,56 @@ int main() {
   test_pr10016_c1_recovery_and_soundness_controls();
   test_pr10016_aapcs64_reloaded_prefix_bound_and_controls();
   test_c2_c3_agiw_regressions();
+  test_noreturn_frame_record_window();
+  test_stack_capture_restored_entry_gp();
+  test_stack_capture_icall_predecessor();
+  test_q0_zero_movi_and_scalar_q0_after_call();
+  test_display_mode_skips_recompile_stack_bridge_recheck();
+  test_aapcs64_x8_fmov_vec_override();
+  test_aapcs64_x8_mixed_entry_and_captured_bank();
+  test_aapcs64_x8_phi_inframe_and_clobber_source();
+  test_aapcs64_x8_icall_distinct_target_and_sret();
+  test_aapcs64_x8_icall_multi_gp_result();
+  test_aapcs64_x8_icall_pred_distinct_target();
+  test_aapcs64_x8_neon_movi_vec_override();
+  test_aapcs64_entry_x8_stub_without_vector_banks();
+  test_display_no_spurious_stack_bridge_notes();
+  test_stack_bridge_vector_and_gp_overrides();
+  test_stack_bridge_vec_override_cfg_merge_and_loop();
+  test_stack_bridge_phi_full_vec_override();
+  test_aapcs64_combined_stack_and_local_x8_with_inline_vecs();
+  test_aapcs64_combined_stack_and_x8_unaligned_copyback_and_prologue_save();
+  test_stack_bridge_sparse_vec_override();
+  test_frame_step_callee_saved_carry();
+  test_frame_step_three_block_skip_and_carry_return();
+  test_resumable_stack_frame();
+  test_stack_bridge_more_than_8_mixed_args();
+  test_pure_noreturn_frame_record_stack_window();
+  test_resumable_frame_general();
+  test_resumable_frame_cast_call();
+  test_resumable_frame_general_r11_fixes();
+  test_resumable_frame_general_extra_spills();
+  test_resumable_stack_frame_r11_b_fixes();
+  test_resumable_stack_frame_r11_a_d2_fixes();
+  test_resumable_frame_general_callee_saved_fp_pairs();
+  test_resumable_frame_general_verified_tailcall();
+  test_resumable_frame_general_split_large_frame();
+  test_resumable_frame_general_indirect_tailcall();
+  test_resumable_frame_general_r13_g2_vec_tracking();
+  test_resumable_stack_frame_r13_c_fixes();
+  test_resumable_frame_general_r13_w3_x8_and_fp_gap();
+  test_resumable_frame_general_x20_receiver();
+  test_resumable_frame_general_r13_g2_extra_gp();
+  test_resumable_stack_frame_r13_w4_prepost_index();
+  test_resumable_frame_general_r14_h4_joined_and_frame_cap();
+  test_r14_w2b_h1_x8_vec_and_bridge_overrides();
+  test_r15_w2a_role_x_fixes();
+  test_r15_w2c_role_x_fixes();
+  test_resumable_frame_general_r16_r_dead_extra_gp();
+  test_r16_role_d_fixes();
+  test_r16_role_s_mixed_vec_phi_and_neon_override();
+  test_r16_role_x_fixes();
+  test_r17_role_d_two_call_icall_rfg();
   std::printf("test_ir_ssa_call_abi_native: %u checks passed\n", g_checks);
   return 0;
 }

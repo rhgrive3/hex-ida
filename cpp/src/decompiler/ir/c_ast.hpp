@@ -154,6 +154,7 @@ enum CExprKind : uint8_t {
   CEXPR_ADDR_OF,  // &operand
   CEXPR_TERNARY,  // cond ? then_expr : else_expr
   CEXPR_ASSIGN,   // inline assignment (e.g. for-step)
+  CEXPR_RESUME_ERROR, // Captured X21 at a verified post-call branch.
   CEXPR_BIT_CAST, // same-width scalar object representation
 };
 
@@ -206,6 +207,15 @@ enum CAssignOp : uint8_t {
   CASSIGN_SHR,      // >>=
 };
 
+struct CBridgeOverrideNode {
+  const struct CExpr* call = nullptr;
+  uint8_t vec_mask = 0u;
+  uint8_t gp_mask = 0u;
+  struct CExpr* vec_exprs[8]{};
+  struct CExpr* gp_exprs[8]{};
+  CBridgeOverrideNode* next = nullptr;
+};
+
 struct CExpr {
   CExprKind kind = CEXPR_CONST_INT;
   uint8_t op = 0u;        // CUnaryOp / CBinaryOp / CCmpOp / CAssignOp
@@ -226,6 +236,8 @@ struct CExpr {
   CExpr** args = nullptr;     // CEXPR_CALL arguments
   uint32_t arg_count = 0u;
   uint8_t captured_x8_lane = 0u;  // Only for a call marked kCExprFlagCapturedX8.
+  uint8_t frame_step_gp_mask = 0u;  // Only for a call marked kCExprFlagFrameStep.
+  uint8_t frame_step_vec_mask = 0u;  // V0..V7 overrides for a call marked kCExprFlagFrameStep.
   const CFuncSig* call_sig = nullptr;  // optional canonical prototype for direct CEXPR_CALL
 };
 
@@ -245,6 +257,7 @@ static constexpr uint8_t kCExprFlagUnknownIndirectResult = 1u << 6u;
 static constexpr uint8_t kCExprFlagZeroQ0 = 1u << 1u;  // CALL only
 static constexpr uint8_t kCExprFlagCapturedX8 = 1u << 0u;  // CALL only
 static constexpr uint8_t kCExprFlagEntryX8 = 1u << 7u;
+static constexpr uint8_t kCExprFlagFrameStep = 1u << 2u;  // CALL only: subsequent frame-step call
 
 // -----------------------------------------------------------------------------
 // C Declaration & Statement AST Nodes
@@ -293,7 +306,8 @@ struct CSwitchCase {
 struct CStmt {
   CStmtKind kind = CSTMT_BLOCK;
   uint8_t assign_op = CASSIGN_EQ;
-  uint16_t reserved = 0u;
+  uint8_t reserved = 0u;
+  uint8_t resume_write = 0u;
   uint64_t source_addr = 0ULL;
   uint32_t source_block = kNoVal;
 
@@ -313,6 +327,31 @@ struct CStmt {
 
   hex::StringView text{};        // CSTMT_GOTO (label), CSTMT_LABEL (label), CSTMT_COMMENT (text)
   hex::StringView comment{};     // optional trailing inline comment
+};
+
+// #10016, test_resumable_frame. Call identities, not source names,
+// select the points at which the private C activation must end.
+struct CResumeSite {
+  const CExpr* call = nullptr;
+  uint32_t result_offset = 0u;
+  bool has_result_offset = false;
+  bool indirect = false;
+  bool is_tail = false;       // Verified direct tail branch after restoring the frame.
+  uint8_t gp_arg_count = 0u;  // Explicit GP arguments on the call node (0..8).
+  uint8_t fp_arg_count = 0u;  // Explicit FP/vec arguments on the call node (0..8).
+  const CExpr* x8_expr = nullptr;  // Optional non-SP X8 expression to mirror before call.
+  uint8_t arg_u32_mask = 0u;
+  bool x8_u32 = false;  // A write to W8 clears the upper half of X8.
+  uint16_t receiver_offset = 0u;
+  uint8_t receiver_slot = 0u;
+  const CExpr* x20_expr = nullptr;  // Optional non-SP X20 receiver expression to mirror before call.
+  uint8_t clear_error_slot = 0u;
+  uint8_t error_arg_slot = 0u;
+  bool indirect_target_is_x8 = false;  // OP_ICALL where X8 also holds the call target (BLR X8).
+  uint8_t vec_mask = 0u;               // Modified Q0..Q7 lanes mirrored in resume_x8_general.
+  const CExpr* vec_exprs[8]{};         // Expressions for bits set in vec_mask.
+  uint8_t extra_gp_mask = 0u;          // Reloaded entry X0..X7 lanes past gp_arg_count.
+  const CExpr* extra_gp_exprs[8]{};    // Expressions for bits set in extra_gp_mask.
 };
 
 struct CFuncAst {
@@ -335,10 +374,39 @@ struct CFuncAst {
   hex::StringView arm64_x8_gp_name{};
   uint8_t arm64_x8_gp_inputs = 0u;
   bool arm64_capture_x8 = false;
-  uint32_t arm64_frame_bytes = 0u;  // Single terminal BL at entry SP minus this size.
+  uint32_t arm64_frame_bytes = 0u;  // Entry SP minus this size for frame-shim BL(s).
+  struct CFrameCarry {
+    hex::StringView var_name{};
+    CType type{};
+    uint8_t phys_reg = 0u;       // Callee-saved GP register 19..28 carrying this value across BLs.
+    uint8_t slot_idx = 0u;       // Index into hex_carry[0..arm64_frame_carry_slots-1].
+    uint16_t restore_off = 0u;   // stack_frame offset where original phys_reg was saved in prologue.
+    uint32_t def_step = 0u;      // Step where value is defined (0 for param, call_step+1 for call ret).
+    uint32_t last_use_step = 0u; // Last step needing this carry (inclusive; >= arm64_frame_steps for ret).
+    bool is_param = false;
+    bool is_call_ret = false;
+  };
+  uint32_t arm64_frame_steps = 0u;  // >1 when entry shim runs multiple sequential BLs at entry SP.
+  bool arm64_frame_tail_step = false;  // Final frame step prepares a br x16 tailcall.
+  uint8_t arm64_frame_carry_count = 0u;
+  uint8_t arm64_frame_carry_slots = 0u;
+  uint8_t arm64_frame_carry_slot_regs[10]{};
+  uint16_t arm64_frame_carry_slot_offs[10]{};
+  CFrameCarry arm64_frame_carries[32]{};
+  uint32_t arm64_frame_skip_begin = 0u;  // >0: optional single forward skip of steps [begin, end).
+  uint32_t arm64_frame_skip_end = 0u;
+  uint8_t arm64_frame_skip_cond_reg = 0u;  // 0 = x0, 19..28 = carried callee-saved GP register.
+  bool arm64_frame_skip_nz = false;  // false = cbz, true = cbnz.
+  uint8_t arm64_frame_ret_carry_reg = 0u;  // 0 = return last BL x0, 19..28 = mov x0, x<reg> before restore.
   hex::StringView arm64_frame_tail{};  // Direct branch with the target's register results.
   uint32_t arm64_frame_reload = UINT32_MAX;  // Optional X0 reload, relative to SP at BL.
+  bool arm64_frame_mask_bool = false;  // Optional post-BL `and w0, w0, #1` before ret.
+  bool arm64_frame_epilogue = false;  // Optional post-BL C epilogue over live stack_frame/X0.
+  CExpr** arm64_frame_vecs = nullptr;  // Terminal frame prepared Q0..Q3 inputs.
+  uint8_t arm64_frame_vec_count = 0u;
+  struct CBridgeOverrideNode* arm64_bridge_overrides = nullptr;  // Per-call pre-call bank overrides.
   uint32_t arm64_guard_frame_bytes = 0u;  // Frame exposed by a later call after guard copy-back.
+  bool arm64_caller_stack_in_sp = false;  // Entry SP forwarded as trailing const unsigned char *in_sp.
   uint32_t arm64_stack_padding = 0u;  // Reserved above the copied prefix, below the frame record.
   uint8_t arm64_hfa_prefix = 0u;  // Locally defined lanes. Preserve the remaining Q registers through Q3.
   uint8_t arm64_hfa_saved_fp = 0u;  // D8..D15 read by the private HFA body.
@@ -356,10 +424,28 @@ struct CFuncAst {
   bool mixed_fp_arg_holes = false;
   bool arm64_post_call_s_helper = false;
   bool arm64_post_call_d_helper = false;
+  bool arm64_post_call_q_helper = false;  // Display-only 128-bit vector lane after a call.
   bool arm64_post_call_gp_helper = false; // Display-only unknown register after a call.
   bool arm64_jumpout_helper = false; // Display only, table destinations unavailable.
   bool arm64_entry_register_helper = false; // Display only; snapshot of implicit entry state.
   bool diagnostic_unsupported_calls = false;  // backend validation must reject these diagnostics
+  CResumeSite* resume_sites = nullptr;
+  uint32_t resume_count = 0u;
+  uint32_t resume_write_count = 0u;
+  uint32_t resume_bytes = 0u;
+  bool resume_general = false;
+  uint32_t resume_saved_gp = 0u;
+  uint16_t resume_saved_off[10] = {};
+  uint8_t resume_error_slot = 0u;
+  uint8_t resume_receiver_slot = 0u;
+  bool resume_x8_general = false;
+  bool resume_no_caller_stack = false;
+  uint8_t resume_pair_count = 0u;
+  uint8_t resume_pairs[5][2] = {};
+  uint16_t resume_pair_offs[5] = {};
+  uint8_t resume_fp_pair_count = 0u;
+  uint8_t resume_fp_pairs[4][2] = {};
+  uint16_t resume_fp_pair_offs[4] = {};
 };
 
 static constexpr uint16_t kRetTypedefF32x2 = 1u << 0u;
@@ -443,6 +529,16 @@ class CAstBuilder {
   }
 
   // ---- Expressions ----
+  CExpr* make_resume_error(uint64_t pc, uint32_t block) {
+    CExpr* e = alloc_zero<CExpr>();
+    if (!e) return nullptr;
+    e->kind = CEXPR_RESUME_ERROR;
+    e->type = CType::u(64u);
+    e->source_addr = pc;
+    e->source_block = block;
+    return e;
+  }
+
   CExpr* make_const_int(uint64_t val,
                         CType type = CType::i(32u),
                         bool is_signed = true,

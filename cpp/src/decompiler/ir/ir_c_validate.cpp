@@ -63,7 +63,8 @@ IrCValidateResult validate_ir_v2_c_output(const IrCBackendResult& backend,
   const bool display = intent == IrV2OutputIntent::Display;
   res.unresolved_jump_table = backend.func_ast.arm64_jumpout_helper;
   res.unresolved_post_call_gp = backend.func_ast.arm64_post_call_gp_helper;
-  res.unresolved_post_call_fp = backend.func_ast.arm64_post_call_s_helper || backend.func_ast.arm64_post_call_d_helper;
+  res.unresolved_post_call_fp = backend.func_ast.arm64_post_call_s_helper || backend.func_ast.arm64_post_call_d_helper ||
+                                backend.func_ast.arm64_post_call_q_helper;
   res.ok = ((display || (!res.ambiguous_return && !res.unresolved_jump_table &&
                           !res.unresolved_post_call_gp && !res.unresolved_post_call_fp)) &&
             res.unhandled_op_count == 0u &&

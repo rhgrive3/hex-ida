@@ -276,6 +276,7 @@ struct SsaFunction {
   // Consumers must distinguish best-effort output from proven return semantics.
   bool ret_abi_ambiguous = false;
   FpReturnCandidates* fp_returns = nullptr;
+  uint32_t ret_gp_x1 = kNoVal;       // Proven single-block 2-GP {x0, x1} return high lane (Recompile).
   uint8_t hfa_count = 0u;
   uint32_t live_inst_count = 0u;
 

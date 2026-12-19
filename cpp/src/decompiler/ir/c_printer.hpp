@@ -29,6 +29,10 @@ struct CPrinterOptions {
   // true: fail closed (declaration_conflict) on unproven signed narrow int->ptr assignments.
   bool strict_int_to_ptr = false;
   bool ambiguous_return = false;
+  bool forward_stack_receiver = false;  // Materialize X20 at the original SP.
+  bool forward_joined_result = false;  // Restore the last BL result after C cleanup.
+  bool forward_joined_result_keep_x0 = false;  // Keep C-returned X0; restore only X1/Q0..Q3.
+  bool forward_opaque_result = false;  // Return directly from the machine call.
 };
 
 struct CPrintResult {

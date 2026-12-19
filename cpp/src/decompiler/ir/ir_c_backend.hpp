@@ -43,6 +43,7 @@ struct IrCBackendInput {
 
   BlockTerm* block_terms = nullptr;
   const FpReturnCandidates* fp_returns = nullptr;
+  uint32_t ret_gp_x1 = kNoVal;
   uint8_t hfa_count = 0u;
   uint32_t block_count = 0u;
   uint32_t entry_block = 0u;
@@ -132,6 +133,7 @@ struct IrCBackendResult {
   bool validate_failed() const {
     return ambiguous_return || func_ast.arm64_jumpout_helper || func_ast.arm64_post_call_gp_helper ||
            func_ast.arm64_post_call_s_helper || func_ast.arm64_post_call_d_helper ||
+           func_ast.arm64_post_call_q_helper ||
            unhandled_op_count != 0u || undeclared_ref_count != 0u ||
            unknown_arg_count != 0u || unassigned_phi_count != 0u;
   }

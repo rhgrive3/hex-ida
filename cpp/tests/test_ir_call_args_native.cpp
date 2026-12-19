@@ -846,6 +846,42 @@ static void test_display_post_call_scalar() {
   CHECK(std::strstr(cs.text, "v2 = __hex_unknown_post_call_x(0x100000, 8);"));
   CHECK(std::strstr(cs.text, "if (v2 + (uint64_t)1 < v2)"));
   decompile_words(carry, 7u, "gp_carry", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  // #10016, corpus 2522. Post-call D0 converted with FCVTZS stays Display-only.
+  const uint32_t fcvtzs[] = {enc_bl(16), 0x9e780001u, 0x8b010000u, enc_ret()};
+  const auto cvt = decompile_words(fcvtzs, 4u, "fp_fcvtzs");
+  CHECK(cvt.validate.ok && cvt.validate.unresolved_post_call_fp &&
+        (cvt.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  CHECK(std::strstr(cvt.text, "__hex_unknown_post_call_d(0x100000, 0)"));
+  CHECK(std::strstr(cvt.text, "__hex_a64_fp_to_int("));
+  decompile_words(fcvtzs, 4u, "fp_fcvtzs", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  // #10016, corpus 2570/2792. Multiple same-block reads of post-call D0 share one snapshot.
+  const uint32_t fmul[] = {enc_bl(16), 0x1e600801u, 0xfd000261u, 0x91000400u, enc_ret()};
+  const auto sq = decompile_words(fmul, 5u, "fp_multi_use");
+  CHECK(sq.validate.ok && sq.validate.unresolved_post_call_fp &&
+        (sq.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  const auto* dsnap = std::strstr(sq.text, " = __hex_unknown_post_call_d(0x100000, 0);");
+  CHECK(dsnap && !std::strstr(dsnap + 4, "__hex_unknown_post_call_d("));
+  CHECK(std::strstr(dsnap, " * "));
+  decompile_words(fmul, 5u, "fp_multi_use", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  // #10016. Scalar FP PHI merges a known D0 edge with an unresolved post-call D0 edge.
+  const uint32_t fp_phi[] = {0x1e6e1000u, 0xb4000040u, enc_bl(16), 0xfd000260u,
+                             0x91000400u, enc_ret()};
+  const auto fp_m = decompile_words(fp_phi, 6u, "fp_phi_post_call");
+  CHECK(fp_m.validate.ok && fp_m.validate.unresolved_post_call_fp &&
+        (fp_m.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  const auto* pbody = std::strchr(fp_m.text, '{');
+  const auto* psnap = pbody ? std::strstr(pbody, "__hex_unknown_post_call_d(0x100008, 0)") : nullptr;
+  CHECK(psnap && !std::strstr(psnap + 1, "__hex_unknown_post_call_d("));
+  CHECK(std::strstr(pbody, "*in_x19 = "));
+  decompile_words(fp_phi, 6u, "fp_phi_post_call", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
+  // #10016, corpus 4280/4884. Post-call GP UDIV stays Display-only.
+  const uint32_t udiv[] = {enc_bl(16), 0x9ad30908u, 0xf9000268u, enc_movz_x(0u, 1u), enc_ret()};
+  const auto dv = decompile_words(udiv, 5u, "gp_udiv");
+  CHECK(dv.validate.ok && dv.validate.unresolved_post_call_gp &&
+        (dv.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN));
+  CHECK(std::strstr(dv.text, "__hex_unknown_post_call_x(0x100000, 8)"));
+  CHECK(std::strstr(dv.text, " / "));
+  decompile_words(udiv, 5u, "gp_udiv", HEX_ERR_UNSUPPORTED, IrV2OutputIntent::Recompile);
 }
 
 // #10016: a branch can consume the post-call X8 even though its value is
@@ -1604,6 +1640,113 @@ static void test_trailing_nonreturn_clobber_trim_aapcs64_vs_swift() {
   }
 }
 
+// #10016 (Round 5 Agent H): a 128-bit post-call vector register read (STR Q or
+// NEON consumer on V0..V7 after an unprototyped call) is an unresolved vector
+// lane in Display mode, while Recompile and known-prototype calls fail closed.
+static void test_display_post_call_vec128_q() {
+  // Case 1: STR Q1, [X19] after unprototyped BL; GP return X0 = 1.
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),          // bl sub_100040 (clobbers v4)
+        0x3D800264u,         // str q4, [x19]
+        enc_movz_x(0u, 1u),  // mov x0, #1
+        enc_ret(),
+    };
+    const auto disp = decompile_words(prog, 4u, "post_call_q_store");
+    CHECK(disp.validate.ok && disp.validate.unresolved_post_call_fp);
+    CHECK((disp.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(str_contains(disp.text, disp.text_len,
+                       "extern unsigned __int128 __hex_unknown_post_call_q(uint64_t call_pc, uint32_t reg);"));
+    CHECK(str_contains(disp.text, disp.text_len, "__hex_unknown_post_call_q(0x100000, 4)"));
+
+    // Negative control 1: Recompile mode must fail closed with no helper leak.
+    const auto rec = decompile_words(prog, 4u, "post_call_q_store", HEX_ERR_UNSUPPORTED,
+                                     IrV2OutputIntent::Recompile);
+    CHECK(!rec.validate.ok && rec.validate.unhandled_op_count > 0u);
+    CHECK(!rec.text || !str_contains(rec.text, rec.text_len, "__hex_unknown_post_call_q"));
+
+    // Negative control 2: Known-prototype void call provably clobbers V4;
+    // even Display mode must fail closed rather than treating it as unresolved.
+    CallPrototype proto{};
+    proto.has_args = true;
+    proto.arg_count = 0u;
+    proto.fixed_param_count = -1;
+    proto.ret.type_name = "void";
+    proto.ret.bits = 0u;
+    proto.ret.bytes = 0u;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    hex::Arena out_arena, scratch_arena;
+    out_arena.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch_arena.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = prog;
+    in.word_count = 4u;
+    in.base_addr = kBase;
+    in.name = "post_call_q_known_void";
+    in.name_len = 22u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Display;
+    in.protos = &lookup;
+    IrV2Result known{};
+    const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &known);
+    CHECK(st == HEX_ERR_UNSUPPORTED);
+    CHECK(!known.validate.ok && known.validate.unhandled_op_count > 0u);
+  }
+  // Case 2: 128-bit NEON consumer (ADD V0.16B, V0.16B, V1.16B) after BL.
+  {
+    const uint32_t prog[] = {
+        enc_bl(16),          // bl sub_100040 (clobbers v0, v4)
+        0x4E248400u,         // add v0.16b, v0.16b, v4.16b
+        0x3D800260u,         // str q0, [x19]
+        enc_movz_x(0u, 1u),  // mov x0, #1
+        enc_ret(),
+    };
+    const auto disp = decompile_words(prog, 5u, "post_call_q_neon");
+    CHECK(disp.validate.ok && disp.validate.unresolved_post_call_fp);
+    CHECK((disp.loss_flags & HEX_DECOMP_LOSS_UNSUPPORTED_INSN) != 0u);
+    CHECK(str_contains(disp.text, disp.text_len, "__hex_unknown_post_call_q(0x100000, 4)"));
+    const auto rec = decompile_words(prog, 5u, "post_call_q_neon", HEX_ERR_UNSUPPORTED,
+                                     IrV2OutputIntent::Recompile);
+    CHECK(!rec.validate.ok && rec.validate.unhandled_op_count > 0u);
+  }
+}
+
+// #10016 (Round 5 Agent H): an unprototyped call with IR_CALL_ARG_UNPROTOTYPED_WIDE
+// whose vector argument is narrowed during lowering (e.g. PHI of Q0 and D0)
+// should be explicitly annotated as /* unresolved SIMD argument */ in Display
+// mode while remaining fail-closed in Recompile mode.
+static void test_display_narrowed_unprototyped_wide_simd_arg() {
+  // #10016 (Round 5 Agent H, corpus idx 2576): an unprototyped call with
+  // IR_CALL_ARG_UNPROTOTYPED_WIDE whose vector arg lowers without hex_vec128_t
+  // must be annotated /* unresolved SIMD argument */ in Display mode while
+  // remaining fail-closed in Recompile mode.
+  const uint32_t prog[] = {
+      0x6dbc23e9u, 0xa90157f6u, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu, 0xaa0803f3u, 0x4f00e402u, 0xad008902u,
+      0x3d800102u, 0xbd400402u, 0x1e203848u, 0x1e202108u, 0x1e212801u, 0x540000adu, 0x1e211902u, 0x1e280048u,
+      0x11000515u, 0x14000002u, 0x52800035u, 0xbd400002u, 0x1e203849u, 0x1e202128u, 0x5400018du, 0x1e211920u,
+      0x1e24c000u, 0x1e2e1001u, 0x1e212800u, 0x1e380014u, 0x34000115u, 0x93407ea1u, 0xaa1303e0u, 0x97f1df64u,
+      0x3dc00260u, 0x14000004u, 0x52800034u, 0x35ffff55u, 0x4f00e400u, 0x9e660000u, 0x4e183c08u, 0xcb000102u,
+      0xf100045fu, 0x5400006bu, 0xaa1403e1u, 0x94479206u, 0x1b157e88u, 0x93407d01u, 0x91006260u, 0x94000027u,
+      0xa9402668u, 0xeb09011fu, 0x54000320u, 0xf9400e6au, 0x510006abu, 0x1e220163u, 0x1e231900u, 0x5100068bu,
+      0x1e220162u, 0x1e221921u, 0x1e220822u, 0x1e3c1004u, 0x1e240842u, 0x1e230803u, 0x1e240863u, 0x3940010bu,
+      0x340000ebu, 0x1e204044u, 0x2c810d44u, 0x1e242824u, 0x5100056bu, 0x72001d7fu, 0x54ffff81u, 0x1e232803u,
+      0x91000508u, 0xeb09011fu, 0x54fffea1u, 0xa9437bfdu, 0xa9424ff4u, 0xa94157f6u, 0x6cc423e9u, 0xd65f03c0u,
+      0x14000001u, 0xaa0003f4u, 0xaa1303e0u, 0x97b401a8u, 0xaa1403e0u, 0x94478bf4u
+  };
+  const uint32_t n = static_cast<uint32_t>(sizeof(prog) / sizeof(prog[0]));
+  const auto disp = decompile_words(prog, n, "narrowed_wide_simd");
+  CHECK(disp.validate.ok && disp.validate.unknown_arg_count > 0u);
+  CHECK(disp.validate.unknown_arg_count == disp.validate.annotated_arg_count);
+  CHECK((disp.loss_flags & HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS) != 0u);
+  CHECK(str_contains(disp.text, disp.text_len, "/* unresolved SIMD argument */"));
+
+  // Negative control: Recompile mode must fail closed with zero annotations.
+  const auto rec = decompile_words(prog, n, "narrowed_wide_simd", HEX_ERR_UNSUPPORTED,
+                                   IrV2OutputIntent::Recompile);
+  CHECK(!rec.validate.ok && rec.loss_flags != 0u && rec.text_len == 0u);
+  CHECK(rec.validate.annotated_arg_count == 0u);
+}
+
 int main() {
   test_trailing_nonreturn_clobber_trim_aapcs64_vs_swift();
   test_callee_saved_spills_and_counterexamples();
@@ -1617,6 +1760,8 @@ int main() {
   test_recursive_void_gp_use();
   test_display_post_call_gp();
   test_display_post_call_scalar();
+  test_display_post_call_vec128_q();
+  test_display_narrowed_unprototyped_wide_simd_arg();
   test_missing_wide_candidate_at_join();
   test_unprototyped_call_may_read_saved_stack_argument();
   test_tail_call_after_stack_restore();

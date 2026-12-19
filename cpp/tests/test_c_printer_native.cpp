@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "../src/decompiler/ir/ir_decompile.hpp"
 #include "../src/decompiler/ir/c_ast.hpp"
 #include "../src/decompiler/ir/c_printer.hpp"
 
@@ -3030,11 +3031,2087 @@ static void test_conditional_bit_to_pointer() {
   assert(!bad.ok && bad.declaration_conflict);
 }
 
+
+static void test_indirect_x8_mixed_call_extern_declarations() {
+  static uint8_t buf[256 * 1024];
+  const CType ptr = CType::ptr_to(CType::void_t());
+  const CType u64 = CType::u(64u);
+
+  // 1. Positive: direct swiftcall X8 indirect-result site coexisting with a
+  //    regular unprototyped direct call to the same symbol (both visit orders).
+  for (bool x8_first : {true, false}) {
+    hex::Arena arena;
+    init_arena(buf, sizeof(buf), arena);
+    CAstBuilder b(&arena);
+    CDecl params_decl[2] = {b.make_decl("p", ptr), b.make_decl("x", u64)};
+    CDecl local = b.make_decl("r", u64);
+
+    CType x8_params[2] = {ptr, u64};
+    CExpr* x8_args[2] = {b.make_var("p", ptr), b.make_var("x", u64)};
+    CExpr* c_x8 = b.make_call("sub_x8_mix", x8_args, 2u, CType::void_t());
+    c_x8->call_sig = b.make_func_sig(CType::void_t(), x8_params, 2u, false, true, false, 0u);
+
+    CExpr* reg_args[1] = {b.make_var("x", u64)};
+    CExpr* c_reg = b.make_call("sub_x8_mix", reg_args, 1u, u64);
+
+    CStmt* s_x8 = b.make_expr_stmt(c_x8);
+    CStmt* s_reg = b.make_assign(b.make_var("r", u64), c_reg);
+    CStmt* stmts[3] = {
+        x8_first ? s_x8 : s_reg,
+        x8_first ? s_reg : s_x8,
+        b.make_return(b.make_var("r", u64)),
+    };
+    CFuncAst fn{};
+    fn.name = "mixed_x8_and_direct";
+    fn.ret_type = u64;
+    fn.params = params_decl;
+    fn.param_count = 2u;
+    fn.locals = &local;
+    fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 3u);
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict && !pr.truncated);
+    assert(contains(pr.text, "extern uint64_t sub_x8_mix();"));
+    assert(contains(pr.text, "((__attribute__((swiftcall)) void (*)(void* __attribute__((swift_indirect_result)), uint64_t))(void*)sub_x8_mix)(p, x);"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
+  // 2. Positive: two direct swiftcall X8 calls to the same symbol with
+  //    different arities/parameter types stay conflict-free via function-pointer casts.
+  {
+    hex::Arena arena;
+    init_arena(buf, sizeof(buf), arena);
+    CAstBuilder b(&arena);
+    CDecl params_decl[2] = {b.make_decl("p", ptr), b.make_decl("x", u64)};
+
+    CType p2[2] = {ptr, u64};
+    CExpr* a2[2] = {b.make_var("p", ptr), b.make_var("x", u64)};
+    CExpr* c1 = b.make_call("sub_x8_diff", a2, 2u, CType::void_t());
+    c1->call_sig = b.make_func_sig(CType::void_t(), p2, 2u, false, true, false, 0u);
+
+    CType p3[3] = {ptr, u64, u64};
+    CExpr* a3[3] = {b.make_var("p", ptr), b.make_var("x", u64), b.make_const_int(1ULL, u64)};
+    CExpr* c2 = b.make_call("sub_x8_diff", a3, 3u, CType::void_t());
+    c2->call_sig = b.make_func_sig(CType::void_t(), p3, 3u, false, true, false, 0u);
+
+    CStmt* stmts[2] = {b.make_expr_stmt(c1), b.make_expr_stmt(c2)};
+    CFuncAst fn{};
+    fn.name = "mixed_x8_arities";
+    fn.ret_type = CType::void_t();
+    fn.params = params_decl;
+    fn.param_count = 2u;
+    fn.body = b.make_block(stmts, 2u);
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict && !pr.truncated);
+    assert(contains(pr.text, "extern void sub_x8_diff();"));
+    assert(contains(pr.text, "((__attribute__((swiftcall)) void (*)(void* __attribute__((swift_indirect_result)), uint64_t))(void*)sub_x8_diff)(p, x);"));
+    assert(contains(pr.text, "((__attribute__((swiftcall)) void (*)(void* __attribute__((swift_indirect_result)), uint64_t, uint64_t))(void*)sub_x8_diff)(p, x, 1);"));
+    assert(check_c_syntax_gnu11(pr.text));
+  }
+
+  // 3. Negative (fail-closed): non-X8 conflicting prototyped signatures must
+  //    still be rejected with declaration_conflict.
+  {
+    hex::Arena arena;
+    init_arena(buf, sizeof(buf), arena);
+    CAstBuilder b(&arena);
+    CDecl params_decl[1] = {b.make_decl("x", u64)};
+    CType p1[1] = {u64};
+    CExpr* a1[1] = {b.make_var("x", u64)};
+    CExpr* c1 = b.make_call("sub_conflict", a1, 1u, u64);
+    c1->call_sig = b.make_func_sig(u64, p1, 1u, true, false, false, 0u);
+
+    CType p2[2] = {u64, u64};
+    CExpr* a2[2] = {b.make_var("x", u64), b.make_const_int(1ULL, u64)};
+    CExpr* c2 = b.make_call("sub_conflict", a2, 2u, u64);
+    c2->call_sig = b.make_func_sig(u64, p2, 2u, true, false, false, 0u);
+
+    CStmt* stmts[2] = {b.make_expr_stmt(c1), b.make_expr_stmt(c2)};
+    CFuncAst fn{};
+    fn.name = "conflicting_varargs_fail_closed";
+    fn.ret_type = CType::void_t();
+    fn.params = params_decl;
+    fn.param_count = 1u;
+    fn.body = b.make_block(stmts, 2u);
+    CPrinterOptions opts{};
+    opts.emit_stdint_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+}
+
+
+static size_t count_occurrences(const char* haystack, const char* needle) {
+  if (!haystack || !needle || !*needle) return 0u;
+  size_t count = 0u;
+  const size_t nlen = std::strlen(needle);
+  for (const char* pos = std::strstr(haystack, needle); pos != nullptr;
+       pos = std::strstr(pos + nlen, needle)) {
+    ++count;
+  }
+  return count;
+}
+
+static void test_resume_general_per_occurrence_continuation_ids() {
+  std::vector<uint8_t> buf(256u * 1024u);
+  hex::Arena arena;
+  init_arena(buf.data(), buf.size(), arena);
+  CAstBuilder b(&arena);
+  const CType u64 = CType::u(64u);
+
+  CDecl params[4]{};
+  params[0].name = "cond"; params[0].type = u64;
+  params[1].name = "a";    params[1].type = u64;
+  params[2].name = "b";    params[2].type = u64;
+  params[3].name = "c";    params[3].type = u64;
+
+  CDecl locals[1]{};
+  locals[0].name = "r"; locals[0].type = u64;
+
+  // Shared non-tail call expression (simulates structurer tail-duplication of the same CResumeSite).
+  CExpr* arg_a[1] = {b.make_var("a", u64)};
+  CExpr* call_work = b.make_call("sub_work", arg_a, 1u, u64);
+  CExpr* arg_r[1] = {b.make_var("r", u64)};
+  CExpr* call_tail = b.make_call("sub_tail", arg_r, 1u, u64);
+
+  CResumeSite sites[2]{};
+  sites[0].call = call_work;
+  sites[0].is_tail = false;
+  sites[0].gp_arg_count = 1u;
+  sites[1].call = call_tail;
+  sites[1].is_tail = true;
+  sites[1].gp_arg_count = 1u;
+
+  // Branch 1 (then): only `a` is live across call_work, then either returns r + a or tail-calls.
+  CStmt* then_call = b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ);
+  CStmt* then_tail_if = b.make_if(
+      b.make_var("r", u64),
+      b.make_return(b.make_binary(CBIN_ADD, b.make_var("r", u64), b.make_var("a", u64))),
+      b.make_return(call_tail));
+  CStmt* then_stmts[2] = {then_call, then_tail_if};
+
+  // Branch 2 (else): both `b` and `c` are live across the second occurrence of call_work, then
+  // returns r + b + c or tail-calls the second occurrence of call_tail.
+  CStmt* else_call = b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ);
+  CStmt* else_sum = b.make_return(b.make_binary(
+      CBIN_ADD,
+      b.make_binary(CBIN_ADD, b.make_var("r", u64), b.make_var("b", u64)),
+      b.make_var("c", u64)));
+  CStmt* else_tail_if = b.make_if(b.make_var("r", u64), else_sum, b.make_return(call_tail));
+  CStmt* else_stmts[2] = {else_call, else_tail_if};
+
+  CStmt* root_if = b.make_if(
+      b.make_var("cond", u64),
+      b.make_block(then_stmts, 2u),
+      b.make_block(else_stmts, 2u));
+  CStmt* body_stmts[1] = {root_if};
+
+  CFuncAst fn{};
+  fn.name = "resume_general_dup_sites";
+  fn.ret_type = u64;
+  fn.params = params;
+  fn.param_count = 4u;
+  fn.locals = locals;
+  fn.local_count = 1u;
+  fn.body = b.make_block(body_stmts, 1u);
+  fn.resume_sites = sites;
+  fn.resume_count = 2u;
+  fn.resume_bytes = 64u;
+  fn.resume_saved_gp = (1u << 19) | (1u << 20);  // 2 spill slots (x19, x20)
+  fn.resume_saved_off[0] = 32u;
+  fn.resume_saved_off[1] = 24u;
+  fn.resume_general = true;
+
+  CPrinterOptions opts{};
+  opts.emit_decls_at_top = true;
+  opts.emit_function_header = true;
+  opts.emit_stdint_header = true;
+  const auto pr = print_c_function(arena, fn, opts);
+  assert(pr.ok && !pr.declaration_conflict);
+  const char* txt = pr.text;
+
+  // Four emitted call occurrences: #1 (then work, non-tail), #2 (then tail),
+  // #3 (else work, non-tail), #4 (else tail).
+  assert(contains(txt, "cmp x12,#1"));
+  assert(contains(txt, "cmp x12,#2"));
+  assert(contains(txt, "cmp x12,#3"));
+  assert(contains(txt, "cmp x12,#4"));
+  assert(!contains(txt, "cmp x12,#5"));
+  assert(contains(txt, "case 1: goto hex_resume_1;"));
+  assert(contains(txt, "case 3: goto hex_resume_3;"));
+  assert(!contains(txt, "case 2:"));
+  assert(!contains(txt, "case 4:"));
+  assert(count_occurrences(txt, "hex_resume_1: ;") == 1u);
+  assert(count_occurrences(txt, "hex_resume_3: ;") == 1u);
+  assert(!contains(txt, "hex_resume_2: ;"));
+  assert(!contains(txt, "hex_resume_4: ;"));
+
+  // Distinct per-occurrence spill sets: occurrence #1 spills only `a` (slot 28),
+  // while occurrence #3 spills both `b` and `c` (slots 28 and 29).
+  assert(contains(txt, "hex_bank[28] = (uint64_t)(a);"));
+  assert(contains(txt, "hex_bank[28] = (uint64_t)(b);"));
+  assert(contains(txt, "hex_bank[29] = (uint64_t)(c);"));
+}
+
+static void test_resume_general_per_occurrence_negative_guards() {
+  const CType u64 = CType::u(64u);
+
+  // Neg 1: Second occurrence of duplicated non-tail site has 2 live vars (b, c),
+  // exceeding max_live_slots == 1 (only x19 saved) -> must fail closed.
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[4]{};
+    params[0].name = "cond"; params[0].type = u64;
+    params[1].name = "a";    params[1].type = u64;
+    params[2].name = "b";    params[2].type = u64;
+    params[3].name = "c";    params[3].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+
+    CExpr* arg_a[1] = {b.make_var("a", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].is_tail = false;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* then_stmts[2] = {
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD, b.make_var("r", u64), b.make_var("a", u64))),
+    };
+    CStmt* else_stmts[2] = {
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_binary(
+            CBIN_ADD,
+            b.make_binary(CBIN_ADD, b.make_var("r", u64), b.make_var("b", u64)),
+            b.make_var("c", u64))),
+    };
+    CStmt* body_stmts[1] = {
+        b.make_if(b.make_var("cond", u64), b.make_block(then_stmts, 2u), b.make_block(else_stmts, 2u)),
+    };
+    CFuncAst fn{};
+    fn.name = "resume_general_dup_spill_overflow";
+    fn.ret_type = u64;
+    fn.params = params;
+    fn.param_count = 4u;
+    fn.locals = locals;
+    fn.local_count = 1u;
+    fn.body = b.make_block(body_stmts, 1u);
+    fn.resume_sites = sites;
+    fn.resume_count = 1u;
+    fn.resume_bytes = 64u;
+    fn.resume_saved_gp = (1u << 19);  // Only 1 spill slot -> else occurrence needs 2!
+    fn.resume_saved_off[0] = 32u;
+    fn.resume_general = true;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // Neg 2: forward_opaque_result with a duplicated site (resume_emit_total_ == 2 != 1)
+  // -> must fail closed.
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[2]{};
+    params[0].name = "cond"; params[0].type = u64;
+    params[1].name = "a";    params[1].type = u64;
+
+    CExpr* arg_a[1] = {b.make_var("a", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].is_tail = false;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* then_stmts[1] = {b.make_expr_stmt(call_work)};
+    CStmt* else_stmts[1] = {b.make_expr_stmt(call_work)};
+    CStmt* body_stmts[1] = {
+        b.make_if(b.make_var("cond", u64), b.make_block(then_stmts, 1u), b.make_block(else_stmts, 1u)),
+    };
+    CFuncAst fn{};
+    fn.name = "resume_general_dup_opaque_reject";
+    fn.ret_type = CType::void_t();
+    fn.params = params;
+    fn.param_count = 2u;
+    fn.body = b.make_block(body_stmts, 1u);
+    fn.resume_sites = sites;
+    fn.resume_count = 1u;
+    fn.resume_bytes = 64u;
+    fn.resume_saved_gp = (1u << 19);
+    fn.resume_saved_off[0] = 32u;
+    fn.resume_general = true;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    opts.forward_opaque_result = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // Neg 3: resume_id call inside CSTMT_FOR init (else_body) cannot be emitted by emit_for_init
+  // -> must fail closed.
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "i"; locals[0].type = u64;
+
+    CExpr* arg_a[1] = {b.make_var("a", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].is_tail = false;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* for_init = b.make_assign(b.make_var("i", u64), call_work, CASSIGN_EQ);
+    CStmt* for_stmt = b.make_for(
+        for_init,
+        b.make_var("i", u64),
+        b.make_assign_expr(CASSIGN_EQ, b.make_var("i", u64), b.make_const_int(0ULL)),
+        b.make_block(nullptr, 0u));
+    CStmt* body_stmts[2] = {for_stmt, b.make_return(b.make_var("i", u64))};
+
+    CFuncAst fn{};
+    fn.name = "resume_general_for_init_call_reject";
+    fn.ret_type = u64;
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.locals = locals;
+    fn.local_count = 1u;
+    fn.body = b.make_block(body_stmts, 2u);
+    fn.resume_sites = sites;
+    fn.resume_count = 1u;
+    fn.resume_bytes = 64u;
+    fn.resume_saved_gp = (1u << 19);
+    fn.resume_saved_off[0] = 32u;
+    fn.resume_general = true;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+}
+
+
+// #10016 (R13 Wave 2 Agent E): plan_resumes_x8_general & emit_resume_call coverage:
+// CSTMT_FOR body resume pass vs init/step resume reject, depth > 96 pass,
+// vars > 512 pass, pure CEXPR_BIT_CAST local init pass vs live-across-call 128-bit
+// local reject, and hex_ret_f32x2_t return capture pass vs live-across-call reject.
+static void test_resume_x8_general_r13_wave2() {
+  const CType u64 = CType::u(64u);
+  const CType u128 = CType::u(128u);
+  const CType f32 = CType::f(32u);
+  const CType vec128 = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+  const CType ret_f32x2 = CType::custom(hex::StringView("hex_ret_f32x2_t", 15u), 64u);
+
+  auto init_x8_fn = [](CFuncAst& fn) {
+    fn.resume_x8_general = true;
+    fn.resume_bytes = 96u;
+    fn.resume_pair_count = 2u;
+    fn.resume_pairs[0][0] = 19u; fn.resume_pairs[0][1] = 20u; fn.resume_pair_offs[0] = 64u;
+    fn.resume_pairs[1][0] = 21u; fn.resume_pairs[1][1] = 22u; fn.resume_pair_offs[1] = 48u;
+  };
+
+  // Pos 1: CSTMT_FOR with resume call in body succeeds and spills loop vars (i, n, acc).
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "n"; params[0].type = u64;
+    CDecl locals[3]{};
+    locals[0].name = "i"; locals[0].type = u64;
+    locals[1].name = "acc"; locals[1].type = u64;
+    locals[2].name = "r"; locals[2].type = u64;
+
+    CExpr* arg_i[1] = {b.make_var("i", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_i, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* loop_stmts[2] = {
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_assign(b.make_var("acc", u64),
+                      b.make_binary(CBIN_ADD, b.make_var("acc", u64), b.make_var("r", u64)),
+                      CASSIGN_EQ),
+    };
+    CStmt* for_stmt = b.make_for(
+        b.make_assign(b.make_var("i", u64), b.make_const_int(0ULL), CASSIGN_EQ),
+        b.make_compare(CCMP_LT, b.make_var("i", u64), b.make_var("n", u64)),
+        b.make_assign_expr(CASSIGN_EQ, b.make_var("i", u64),
+                           b.make_binary(CBIN_ADD, b.make_var("i", u64), b.make_const_int(1ULL))),
+        b.make_block(loop_stmts, 2u));
+    CStmt* body_stmts[3] = {
+        b.make_assign(b.make_var("acc", u64), b.make_const_int(0ULL), CASSIGN_EQ),
+        for_stmt,
+        b.make_return(b.make_var("acc", u64)),
+    };
+
+    CFuncAst fn{};
+    fn.name = "resume_x8_for_body_pass";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 3u;
+    fn.body = b.make_block(body_stmts, 3u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    const std::string out(pr.text, pr.text_len);
+    assert(out.find("for (i = 0") != std::string::npos);
+    assert(out.find("hex_resume_1:") != std::string::npos);
+    assert(out.find("= (uint64_t)(n);") != std::string::npos);
+    assert(out.find("= (uint64_t)(i);") != std::string::npos);
+    assert(out.find("= (uint64_t)(acc);") != std::string::npos);
+  }
+
+  // Neg 1: CSTMT_FOR with resume call in init must fail closed.
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "n"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "i"; locals[0].type = u64;
+
+    CExpr* arg_n[1] = {b.make_var("n", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_n, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* for_stmt = b.make_for(
+        b.make_assign(b.make_var("i", u64), call_work, CASSIGN_EQ),
+        b.make_compare(CCMP_LT, b.make_var("i", u64), b.make_var("n", u64)),
+        b.make_assign_expr(CASSIGN_EQ, b.make_var("i", u64),
+                           b.make_binary(CBIN_ADD, b.make_var("i", u64), b.make_const_int(1ULL))),
+        b.make_block(nullptr, 0u));
+    CStmt* body_stmts[2] = {for_stmt, b.make_return(b.make_var("i", u64))};
+
+    CFuncAst fn{};
+    fn.name = "resume_x8_for_init_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(body_stmts, 2u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // Neg 2: CSTMT_FOR with resume call in step must fail closed.
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "n"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "i"; locals[0].type = u64;
+
+    CExpr* arg_i[1] = {b.make_var("i", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_i, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* for_stmt = b.make_for(
+        b.make_assign(b.make_var("i", u64), b.make_const_int(0ULL), CASSIGN_EQ),
+        b.make_compare(CCMP_LT, b.make_var("i", u64), b.make_var("n", u64)),
+        b.make_assign_expr(CASSIGN_EQ, b.make_var("i", u64), call_work),
+        b.make_block(nullptr, 0u));
+    CStmt* body_stmts[2] = {for_stmt, b.make_return(b.make_var("i", u64))};
+
+    CFuncAst fn{};
+    fn.name = "resume_x8_for_step_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(body_stmts, 2u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // Pos 2: AST depth > 96 (105-deep else-if chain) succeeds in plan_resumes_x8_general.
+  {
+    std::vector<uint8_t> buf(512u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "x"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+
+    CExpr* arg_x[1] = {b.make_var("x", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_x, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* leaf_stmts[2] = {
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_var("r", u64)),
+    };
+    CStmt* cur = b.make_block(leaf_stmts, 2u);
+    for (uint32_t d = 0u; d < 105u; ++d) {
+      CStmt* then_stmts[1] = {b.make_return(b.make_const_int(d))};
+      cur = b.make_if(b.make_compare(CCMP_EQ, b.make_var("x", u64), b.make_const_int(d)),
+                      b.make_block(then_stmts, 1u), cur);
+    }
+
+    CFuncAst fn{};
+    fn.name = "resume_x8_depth_over_96_pass";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = cur;
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    const std::string out(pr.text, pr.text_len);
+    assert(out.find("hex_resume_1:") != std::string::npos);
+  }
+
+  // Pos 3: vars > 512 (550 locals + 1 param = 551) succeeds and spills high-index local.
+  {
+    std::vector<uint8_t> buf(1024u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a"; params[0].type = u64;
+    std::vector<std::string> names(550u);
+    std::vector<CDecl> locals(550u);
+    for (uint32_t i = 0u; i < 550u; ++i) {
+      names[i] = "v" + std::to_string(i);
+      locals[i].name = hex::StringView(names[i].c_str(), names[i].size());
+      locals[i].type = u64;
+    }
+
+    CExpr* arg_a[1] = {b.make_var("a", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* body_stmts[3] = {
+        b.make_assign(b.make_var(locals[549].name, u64), b.make_var("a", u64), CASSIGN_EQ),
+        b.make_assign(b.make_var(locals[0].name, u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD, b.make_var(locals[0].name, u64),
+                                    b.make_var(locals[549].name, u64))),
+    };
+
+    CFuncAst fn{};
+    fn.name = "resume_x8_vars_over_512_pass";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals.data(); fn.local_count = 550u;
+    fn.body = b.make_block(body_stmts, 3u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    const std::string out(pr.text, pr.text_len);
+    assert(out.find("hex_resume_1:") != std::string::npos);
+    assert(out.find("= (uint64_t)(v549);") != std::string::npos);
+  }
+
+  // Pos 4: pure CEXPR_BIT_CAST local init from visible hex_vec128_t param (dead across call)
+  // succeeds and defers initialization until after switch(hex_resume_pc).
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[2]{};
+    params[0].name = "a0"; params[0].type = u64;
+    params[1].name = "a1_q"; params[1].type = vec128;
+    CDecl locals[2]{};
+    locals[0].name = "a1";
+    locals[0].type = u128;
+    locals[0].init = b.make_bit_cast(u128, b.make_var("a1_q", vec128), 0ULL, kNoVal);
+    locals[1].name = "lo";
+    locals[1].type = u64;
+
+    CExpr* arg_lo[1] = {b.make_var("lo", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_lo, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* body_stmts[3] = {
+        b.make_assign(b.make_var("lo", u64), b.make_cast(u64, b.make_var("a1", u128)), CASSIGN_EQ),
+        b.make_assign(b.make_var("lo", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_var("lo", u64)),
+    };
+
+    CFuncAst fn{};
+    fn.name = "resume_x8_bitcast_init_pass";
+    fn.ret_type = u64;
+    fn.arm64_vec128_typedef = true;
+    fn.params = params; fn.param_count = 2u;
+    fn.locals = locals; fn.local_count = 2u;
+    fn.body = b.make_block(body_stmts, 3u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    const std::string out(pr.text, pr.text_len);
+    const size_t sw_pos = out.find("switch (hex_resume_pc)");
+    const size_t init_pos = out.find("a1 = ");
+    assert(sw_pos != std::string::npos && init_pos != std::string::npos && init_pos > sw_pos);
+  }
+
+  // Neg 3: non-spillable hex_vec128_t local with CEXPR_BIT_CAST init live across resume call must fail closed.
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[2]{};
+    params[0].name = "a0"; params[0].type = u64;
+    params[1].name = "a1_q"; params[1].type = vec128;
+    CDecl locals[2]{};
+    locals[0].name = "a1";
+    locals[0].type = vec128;
+    locals[0].init = b.make_bit_cast(vec128, b.make_var("a1_q", vec128), 0ULL, kNoVal);
+    locals[1].name = "r";
+    locals[1].type = u64;
+
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* body_stmts[2] = {
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD, b.make_var("r", u64),
+                                    b.make_cast(u64, b.make_bit_cast(u128, b.make_var("a1", vec128), 0ULL, kNoVal)))),
+    };
+
+    CFuncAst fn{};
+    fn.name = "resume_x8_bitcast_vec128_live_reject";
+    fn.ret_type = u64;
+    fn.arm64_vec128_typedef = true;
+    fn.params = params; fn.param_count = 2u;
+    fn.locals = locals; fn.local_count = 2u;
+    fn.body = b.make_block(body_stmts, 2u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // Pos 5: hex_ret_f32x2_t return capture copies 4B from hex_bank[22] and 4B from hex_bank[24].
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "pair"; locals[0].type = ret_f32x2;
+
+    CExpr* arg_a[1] = {b.make_var("a", u64)};
+    CExpr* call_pair = b.make_call("sub_pair", arg_a, 1u, ret_f32x2);
+    CResumeSite sites[1]{};
+    sites[0].call = call_pair;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* body_stmts[2] = {
+        b.make_assign(b.make_var("pair", ret_f32x2), call_pair, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD,
+                                    b.make_field(b.make_var("pair", ret_f32x2), "f0", false, f32),
+                                    b.make_field(b.make_var("pair", ret_f32x2), "f1", false, f32))),
+    };
+
+    CFuncAst fn{};
+    fn.name = "resume_x8_f32x2_ret_pass";
+    fn.ret_type = f32;
+    fn.arm64_ret_typedef_mask = kRetTypedefF32x2;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(body_stmts, 2u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    const std::string out(pr.text, pr.text_len);
+    assert(out.find("__builtin_memcpy(&pair.f0, &hex_bank[22], 4);") != std::string::npos);
+    assert(out.find("__builtin_memcpy(&pair.f1, &hex_bank[24], 4);") != std::string::npos);
+  }
+
+  // Neg 4: hex_ret_f32x2_t local live across a second resume call must fail closed.
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "pair"; locals[0].type = ret_f32x2;
+
+    CExpr* arg_a1[1] = {b.make_var("a", u64)};
+    CExpr* call_pair = b.make_call("sub_pair", arg_a1, 1u, ret_f32x2);
+    CExpr* arg_a2[1] = {b.make_var("a", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a2, 1u, u64);
+    CResumeSite sites[2]{};
+    sites[0].call = call_pair; sites[0].gp_arg_count = 1u;
+    sites[1].call = call_work; sites[1].gp_arg_count = 1u;
+
+    CStmt* body_stmts[3] = {
+        b.make_assign(b.make_var("pair", ret_f32x2), call_pair, CASSIGN_EQ),
+        b.make_expr_stmt(call_work),
+        b.make_return(b.make_field(b.make_var("pair", ret_f32x2), "f0", false, f32)),
+    };
+
+    CFuncAst fn{};
+    fn.name = "resume_x8_f32x2_live_reject";
+    fn.ret_type = f32;
+    fn.arm64_ret_typedef_mask = kRetTypedefF32x2;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(body_stmts, 3u);
+    fn.resume_sites = sites; fn.resume_count = 2u;
+    init_x8_fn(fn);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+}
+
+static void test_resume_general_r13_c_512vars_extra_spills_and_extra_gp() {
+  const CType u64 = CType::u(64u);
+  const CType u32 = CType::u(32u);
+
+  // Pos 1: > 64 locals (1 param + 70 locals = 71 total) with v68 live across BL.
+  {
+    std::vector<uint8_t> buf(512u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a"; params[0].type = u64;
+    static char local_names[70][8];
+    CDecl locals[70]{};
+    for (uint32_t i = 0u; i < 70u; ++i) {
+      std::snprintf(local_names[i], sizeof(local_names[i]), "v%u", i);
+      locals[i].name = hex::StringView(local_names[i], std::strlen(local_names[i]));
+      locals[i].type = u64;
+    }
+    CExpr* arg_a[1] = {b.make_var("a", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].is_tail = false;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* body_stmts[3] = {
+        b.make_assign(b.make_var("v68", u64), b.make_var("a", u64), CASSIGN_EQ),
+        b.make_assign(b.make_var("v69", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD, b.make_var("v69", u64), b.make_var("v68", u64))),
+    };
+    CFuncAst fn{};
+    fn.name = "resume_general_71_vars";
+    fn.ret_type = u64;
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.locals = locals;
+    fn.local_count = 70u;
+    fn.body = b.make_block(body_stmts, 3u);
+    fn.resume_sites = sites;
+    fn.resume_count = 1u;
+    fn.resume_bytes = 64u;
+    fn.resume_saved_gp = (1u << 19);
+    fn.resume_saved_off[0] = 32u;
+    fn.resume_general = true;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    assert(contains(pr.text, "hex_bank[28] = (uint64_t)(v68);"));
+    assert(contains(pr.text, "v68 = (uint64_t)hex_bank[28];"));
+  }
+
+  // Neg 1: > 512 total vars (1 param + 512 locals = 513) -> must fail closed.
+  {
+    std::vector<uint8_t> buf(1024u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a"; params[0].type = u64;
+    static char big_names[512][8];
+    std::vector<CDecl> locals(512u);
+    for (uint32_t i = 0u; i < 512u; ++i) {
+      std::snprintf(big_names[i], sizeof(big_names[i]), "v%u", i);
+      locals[i].name = hex::StringView(big_names[i], std::strlen(big_names[i]));
+      locals[i].type = u64;
+    }
+    CExpr* arg_a[1] = {b.make_var("a", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].is_tail = false;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* body_stmts[2] = {
+        b.make_assign(b.make_var("v0", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_var("v0", u64)),
+    };
+    CFuncAst fn{};
+    fn.name = "resume_general_513_vars_reject";
+    fn.ret_type = u64;
+    fn.params = params;
+    fn.param_count = 1u;
+    fn.locals = locals.data();
+    fn.local_count = 512u;
+    fn.body = b.make_block(body_stmts, 2u);
+    fn.resume_sites = sites;
+    fn.resume_count = 1u;
+    fn.resume_bytes = 64u;
+    fn.resume_saved_gp = (1u << 19);
+    fn.resume_saved_off[0] = 32u;
+    fn.resume_general = true;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // Pos 2: resume_saved_gp == 0 with 3 live locals + resume_no_caller_stack +
+  // forward_joined_result (1381 shape).
+  // Neg 2: same with resume_no_caller_stack == false -> must fail closed.
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[3]{};
+    params[0].name = "a"; params[0].type = u64;
+    params[1].name = "b"; params[1].type = u64;
+    params[2].name = "c"; params[2].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+
+    CExpr* arg_c[1] = {b.make_var("c", u64)};
+    CExpr* call_chk = b.make_call("sub_chk", arg_c, 1u, u64);
+    CExpr* args3[3] = {b.make_var("a", u64), b.make_var("b", u64), b.make_var("c", u64)};
+    CExpr* call_hi = b.make_call("sub_hi", args3, 3u, u64);
+    CResumeSite sites[2]{};
+    sites[0].call = call_chk;
+    sites[0].is_tail = false;
+    sites[0].gp_arg_count = 1u;
+    sites[1].call = call_hi;
+    sites[1].is_tail = false;
+    sites[1].gp_arg_count = 3u;
+
+    CStmt* body_stmts[3] = {
+        b.make_assign(b.make_var("r", u64), call_chk, CASSIGN_EQ),
+        b.make_expr_stmt(call_hi),
+        b.make_return(nullptr),
+    };
+    CFuncAst fn{};
+    fn.name = mode == 0u ? "resume_general_no_saved_gp_extra_spill" : "resume_general_no_saved_gp_reject";
+    fn.ret_type = CType::void_t();
+    fn.params = params;
+    fn.param_count = 3u;
+    fn.locals = locals;
+    fn.local_count = 1u;
+    fn.body = b.make_block(body_stmts, 3u);
+    fn.resume_sites = sites;
+    fn.resume_count = 2u;
+    fn.resume_bytes = 48u;
+    fn.resume_saved_gp = 0u;
+    fn.resume_no_caller_stack = (mode == 0u);
+    fn.resume_general = true;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    opts.forward_joined_result = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    if (mode == 0u) {
+      assert(pr.ok && !pr.declaration_conflict);
+      assert(contains(pr.text, "sub sp, sp, #32"));
+      assert(contains(pr.text, "*(uint64_t*)(stack_frame + 48) = (uint64_t)(a);"));
+      assert(contains(pr.text, "*(uint64_t*)(stack_frame + 56) = (uint64_t)(b);"));
+      assert(contains(pr.text, "*(uint64_t*)(stack_frame + 64) = (uint64_t)(c);"));
+      assert(contains(pr.text, "2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#96]\\nldp q2,q3,[sp,#128]"));
+      assert(contains(pr.text, "add sp, sp, #32"));
+    } else {
+      assert(!pr.ok && pr.declaration_conflict);
+    }
+  }
+
+  // Pos 3: extra_gp_mask / extra_gp_exprs in plan_resumes_general.
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[2]{};
+    params[0].name = "a"; params[0].type = u64;
+    params[1].name = "b"; params[1].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+
+    CExpr* arg_a[1] = {b.make_var("a", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].is_tail = false;
+    sites[0].gp_arg_count = 1u;
+    sites[0].arg_u32_mask = (1u << 3);
+    sites[0].extra_gp_mask = static_cast<uint8_t>((1u << 3) | (1u << 4) | (1u << 5));
+    sites[0].extra_gp_exprs[3] = b.make_const_int(1u, u32);
+    sites[0].extra_gp_exprs[4] = b.make_const_int(0u, u64);
+    sites[0].extra_gp_exprs[5] = b.make_var("b", u64);
+
+    CStmt* body_stmts[2] = {
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_var("r", u64)),
+    };
+    CFuncAst fn{};
+    fn.name = "resume_general_extra_gp_lanes";
+    fn.ret_type = u64;
+    fn.params = params;
+    fn.param_count = 2u;
+    fn.locals = locals;
+    fn.local_count = 1u;
+    fn.body = b.make_block(body_stmts, 2u);
+    fn.resume_sites = sites;
+    fn.resume_count = 1u;
+    fn.resume_bytes = 64u;
+    fn.resume_saved_gp = (1u << 19);
+    fn.resume_saved_off[0] = 32u;
+    fn.resume_general = true;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    assert(contains(pr.text, "hex_bank[3] = (uint64_t)(uint32_t)("));
+    assert(contains(pr.text, "hex_bank[4] = (uint64_t)("));
+    assert(contains(pr.text, "hex_bank[5] = (uint64_t)(b);"));
+  }
+}
+
+static void test_resume_r14_agent_p_fixes() {
+  const CType u64 = CType::u(64u);
+  const CType u128 = CType::u(128u);
+  const CType s128 = CType::i(128u);
+  const CType f32 = CType::f(32u);
+  const CType f64 = CType::f(64u);
+  const CType vec128 = CType::custom(hex::StringView("hex_vec128_t", 12u), 128u);
+  const CType ret_f64x4 = CType::custom(hex::StringView("hex_ret_f64x4_t", 15u), 256u);
+  const CType ret_f32x3 = CType::custom(hex::StringView("hex_ret_f32x3_t", 15u), 96u);
+  const CType ret_v128x2 = CType::custom(hex::StringView("hex_ret_v128x2_t", 16u), 256u);
+
+  auto init_x8_fn = [](CFuncAst& fn, bool ncs) {
+    fn.resume_x8_general = true;
+    fn.resume_no_caller_stack = ncs;
+    fn.resume_bytes = 96u;
+    fn.resume_pair_count = 1u;
+    fn.resume_pairs[0][0] = 20u; fn.resume_pairs[0][1] = 19u; fn.resume_pair_offs[0] = 64u;
+  };
+
+  // --- Fix P-D Pos 1: unsigned __int128 live across resume call (straddling bank/stack boundary) ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[3]{};
+    locals[0].name = "k"; locals[0].type = u64;
+    locals[1].name = "w"; locals[1].type = u128;
+    locals[2].name = "r"; locals[2].type = u64;
+
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* stmts[4] = {
+        b.make_assign(b.make_var("k", u64), b.make_var("a0", u64), CASSIGN_EQ),
+        b.make_assign(b.make_var("w", u128), b.make_cast(u128, b.make_var("a0", u64)), CASSIGN_EQ),
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD,
+            b.make_binary(CBIN_ADD, b.make_var("r", u64), b.make_var("k", u64)),
+            b.make_cast(u64, b.make_var("w", u128)))),
+    };
+    CFuncAst fn{};
+    fn.name = "r14_p_u128_spill_straddle";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 3u;
+    fn.body = b.make_block(stmts, 4u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, true);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    // k takes slot 0 (bank[12]); w takes slot 1 (bank[13]) + slot 2 (stack_frame + 96).
+    assert(contains(pr.text, "hex_bank[13] = (uint64_t)(unsigned __int128)(w);"));
+    assert(contains(pr.text, "*(uint64_t*)(stack_frame + 96) = (uint64_t)((unsigned __int128)(w) >> 64);"));
+    assert(contains(pr.text, "w = (unsigned __int128)(((unsigned __int128)((*(uint64_t*)(stack_frame + 96))) << 64) | (unsigned __int128)(hex_bank[13]));"));
+  }
+
+  // --- Fix P-D Pos 2: signed __int128 live across resume call ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[2]{};
+    locals[0].name = "sw"; locals[0].type = s128;
+    locals[1].name = "r"; locals[1].type = u64;
+
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* stmts[3] = {
+        b.make_assign(b.make_var("sw", s128), b.make_cast(s128, b.make_var("a0", u64)), CASSIGN_EQ),
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD, b.make_var("r", u64), b.make_cast(u64, b.make_var("sw", s128)))),
+    };
+    CFuncAst fn{};
+    fn.name = "r14_p_s128_spill";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 2u;
+    fn.body = b.make_block(stmts, 3u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, true);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    assert(contains(pr.text, "hex_bank[12] = (uint64_t)(unsigned __int128)(sw);"));
+    assert(contains(pr.text, "hex_bank[13] = (uint64_t)((unsigned __int128)(sw) >> 64);"));
+    assert(contains(pr.text, "sw = (__int128)(((unsigned __int128)(hex_bank[13]) << 64) | (unsigned __int128)(hex_bank[12]));"));
+  }
+
+  // --- Fix P-D Neg 1: ncs=0 with 128-bit spill exceeding usable_reg_spills (4004 guard) ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[3]{};
+    locals[0].name = "k"; locals[0].type = u64;
+    locals[1].name = "w"; locals[1].type = u128;
+    locals[2].name = "r"; locals[2].type = u64;
+
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* stmts[4] = {
+        b.make_assign(b.make_var("k", u64), b.make_var("a0", u64), CASSIGN_EQ),
+        b.make_assign(b.make_var("w", u128), b.make_cast(u128, b.make_var("a0", u64)), CASSIGN_EQ),
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD,
+            b.make_binary(CBIN_ADD, b.make_var("r", u64), b.make_var("k", u64)),
+            b.make_cast(u64, b.make_var("w", u128)))),
+    };
+    CFuncAst fn{};
+    fn.name = "r14_p_u128_ncs0_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 3u;
+    fn.body = b.make_block(stmts, 4u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, false);  // usable_reg_spills = 2, needs 3 slots -> must fail closed!
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // --- Fix P-E Pos 1: > 32 live spill slots (40 vars) with ncs=1 succeeds ---
+  {
+    std::vector<uint8_t> buf(512u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    static char names40[41][8];
+    CDecl locals[41]{};
+    for (uint32_t i = 0u; i < 40u; ++i) {
+      std::snprintf(names40[i], sizeof(names40[i]), "v%u", i);
+      locals[i].name = hex::StringView(names40[i], std::strlen(names40[i]));
+      locals[i].type = u64;
+    }
+    locals[40].name = "r"; locals[40].type = u64;
+
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    std::vector<CStmt*> stmts;
+    for (uint32_t i = 0u; i < 40u; ++i) {
+      stmts.push_back(b.make_assign(
+          b.make_var(locals[i].name, u64),
+          b.make_binary(CBIN_ADD, b.make_var("a0", u64), b.make_const_int(i + 1u, u64)),
+          CASSIGN_EQ));
+    }
+    stmts.push_back(b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ));
+    CExpr* sum = b.make_var("r", u64);
+    for (uint32_t i = 0u; i < 40u; ++i) {
+      sum = b.make_binary(CBIN_ADD, sum, b.make_var(locals[i].name, u64));
+    }
+    stmts.push_back(b.make_return(sum));
+
+    CFuncAst fn{};
+    fn.name = "r14_p_40_spills_pass";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 41u;
+    fn.body = b.make_block(stmts.data(), static_cast<uint32_t>(stmts.size()));
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, true);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    assert(contains(pr.text, "*(uint64_t*)(stack_frame + 392) = (uint64_t)(v39);"));
+  }
+
+  // --- Fix P-E Neg 1: resume_bytes + extra_spill_bytes > 4080 must fail closed ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[4]{};
+    locals[0].name = "v0"; locals[0].type = u64;
+    locals[1].name = "v1"; locals[1].type = u64;
+    locals[2].name = "v2"; locals[2].type = u64;
+    locals[3].name = "r"; locals[3].type = u64;
+
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* stmts[5] = {
+        b.make_assign(b.make_var("v0", u64), b.make_var("a0", u64), CASSIGN_EQ),
+        b.make_assign(b.make_var("v1", u64), b.make_var("a0", u64), CASSIGN_EQ),
+        b.make_assign(b.make_var("v2", u64), b.make_var("a0", u64), CASSIGN_EQ),
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD, b.make_var("r", u64),
+            b.make_binary(CBIN_ADD, b.make_var("v0", u64),
+                b.make_binary(CBIN_ADD, b.make_var("v1", u64), b.make_var("v2", u64))))),
+    };
+    CFuncAst fn{};
+    fn.name = "r14_p_frame_4080_overflow_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 4u;
+    fn.body = b.make_block(stmts, 5u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, true);
+    fn.resume_bytes = 4080u;  // 0 bytes headroom; 3 spills > 2 reg spills needs +16B -> 4096 > 4080!
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // --- Fix P-C Pos 1 & 2: HFA/HVA return unpacking in plan_resumes_general ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[5]{};
+    locals[0].name = "rf4"; locals[0].type = ret_f64x4;
+    locals[1].name = "rf3"; locals[1].type = ret_f32x3;
+    locals[2].name = "rv2"; locals[2].type = ret_v128x2;
+    locals[3].name = "dsum"; locals[3].type = f64;
+    locals[4].name = "fsum"; locals[4].type = f32;
+
+    CExpr* arg0[1] = {b.make_var("a0", u64)};
+    CExpr* c0 = b.make_call("sub_f64x4", arg0, 1u, ret_f64x4);
+    CExpr* arg1[1] = {b.make_var("a0", u64)};
+    CExpr* c1 = b.make_call("sub_f32x3", arg1, 1u, ret_f32x3);
+    CExpr* arg2[1] = {b.make_var("a0", u64)};
+    CExpr* c2 = b.make_call("sub_v128x2", arg2, 1u, ret_v128x2);
+    CResumeSite sites[3]{};
+    sites[0].call = c0; sites[0].gp_arg_count = 1u;
+    sites[1].call = c1; sites[1].gp_arg_count = 1u;
+    sites[2].call = c2; sites[2].gp_arg_count = 1u;
+
+    CStmt* stmts[6] = {
+        b.make_assign(b.make_var("rf4", ret_f64x4), c0, CASSIGN_EQ),
+        b.make_assign(b.make_var("dsum", f64),
+            b.make_binary(CBIN_ADD,
+                b.make_field(b.make_var("rf4", ret_f64x4), "f0", false, f64),
+                b.make_field(b.make_var("rf4", ret_f64x4), "f3", false, f64)),
+            CASSIGN_EQ),
+        b.make_assign(b.make_var("rf3", ret_f32x3), c1, CASSIGN_EQ),
+        b.make_assign(b.make_var("fsum", f32),
+            b.make_field(b.make_var("rf3", ret_f32x3), "f2", false, f32), CASSIGN_EQ),
+        b.make_assign(b.make_var("rv2", ret_v128x2), c2, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD, b.make_var("dsum", f64),
+                                    b.make_cast(f64, b.make_var("fsum", f32)))),
+    };
+    CFuncAst fn{};
+    fn.name = "r14_p_general_hfa_hva_pass";
+    fn.ret_type = f64;
+    fn.arm64_vec128_typedef = true;
+    fn.arm64_ret_typedef_mask = kRetTypedefF64x4 | kRetTypedefF32x3 | kRetTypedefV128x2;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 5u;
+    fn.body = b.make_block(stmts, 6u);
+    fn.resume_sites = sites; fn.resume_count = 3u;
+    fn.resume_bytes = 64u;
+    fn.resume_saved_gp = (1u << 19) | (1u << 20) | (1u << 21);
+    fn.resume_saved_off[0] = 32u;
+    fn.resume_saved_off[1] = 24u;
+    fn.resume_saved_off[2] = 16u;
+    fn.resume_general = true;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.ok && !pr.declaration_conflict);
+    assert(contains(pr.text, "__builtin_memcpy(&rf4.f0, &hex_bank[12], 8);"));
+    assert(contains(pr.text, "__builtin_memcpy(&rf4.f3, &hex_bank[18], 8);"));
+    assert(contains(pr.text, "__builtin_memcpy(&rf3.f2, &hex_bank[16], 4);"));
+    assert(contains(pr.text, "__builtin_memcpy(&rv2.v1, &hex_bank[14], 16);"));
+  }
+
+  // --- Fix P-C Neg 1: HFA local live across a subsequent resume call in plan_resumes_general -> reject ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "rf4"; locals[0].type = ret_f64x4;
+
+    CExpr* arg0[1] = {b.make_var("a0", u64)};
+    CExpr* c0 = b.make_call("sub_f64x4", arg0, 1u, ret_f64x4);
+    CExpr* arg1[1] = {b.make_var("a0", u64)};
+    CExpr* c1 = b.make_call("sub_work", arg1, 1u, u64);
+    CResumeSite sites[2]{};
+    sites[0].call = c0; sites[0].gp_arg_count = 1u;
+    sites[1].call = c1; sites[1].gp_arg_count = 1u;
+
+    CStmt* stmts[3] = {
+        b.make_assign(b.make_var("rf4", ret_f64x4), c0, CASSIGN_EQ),
+        b.make_expr_stmt(c1),
+        b.make_return(b.make_field(b.make_var("rf4", ret_f64x4), "f0", false, f64)),
+    };
+    CFuncAst fn{};
+    fn.name = "r14_p_general_hfa_live_reject";
+    fn.ret_type = f64;
+    fn.arm64_ret_typedef_mask = kRetTypedefF64x4;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 3u);
+    fn.resume_sites = sites; fn.resume_count = 2u;
+    fn.resume_bytes = 64u;
+    fn.resume_saved_gp = (1u << 19);
+    fn.resume_saved_off[0] = 32u;
+    fn.resume_general = true;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // --- Fix P-B Pos 1: unsaved read-only x21 in x8_general (1821/3803 shape) ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[6]{};
+    params[0].name = "a0"; params[0].type = u64;
+    params[1].name = "in_x19"; params[1].type = u64;
+    params[2].name = "in_x20"; params[2].type = u64;
+    params[3].name = "in_x21"; params[3].type = u64;
+    params[4].name = "in_x29"; params[4].type = u64;
+    params[5].name = "in_x30"; params[5].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+
+    CExpr* arg0[1] = {b.make_var("a0", u64)};
+    CExpr* c0 = b.make_call("sub_throw", arg0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = c0; sites[0].gp_arg_count = 1u;
+
+    CStmt* stmts[2] = {
+        b.make_assign(b.make_var("r", u64), c0, CASSIGN_EQ),
+        b.make_return(b.make_binary(CBIN_ADD, b.make_var("r", u64), b.make_var("in_x21", u64))),
+    };
+    CFuncAst fn{};
+    // Unsaved x21 (Swift swifterror) MUST fail closed (cannot be treated as immutable entry snapshot).
+    fn.name = "r14_p_unsaved_x21_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 6u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 2u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    fn.arm64_stack_saved_gp = (1u << 19) | (1u << 20) | (1u << 21) | (3u << 29);
+    init_x8_fn(fn, true);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(pr.declaration_conflict);
+  }
+
+  // --- Fix P-B Neg 1: mutated unsaved in_x21 (def_cnt > 0) -> reject ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[6]{};
+    params[0].name = "a0"; params[0].type = u64;
+    params[1].name = "in_x19"; params[1].type = u64;
+    params[2].name = "in_x20"; params[2].type = u64;
+    params[3].name = "in_x21"; params[3].type = u64;
+    params[4].name = "in_x29"; params[4].type = u64;
+    params[5].name = "in_x30"; params[5].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+
+    CExpr* arg0[1] = {b.make_var("a0", u64)};
+    CExpr* c0 = b.make_call("sub_throw", arg0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = c0; sites[0].gp_arg_count = 1u;
+
+    CStmt* stmts[3] = {
+        b.make_assign(b.make_var("in_x21", u64), b.make_const_int(0ULL, u64), CASSIGN_EQ),
+        b.make_assign(b.make_var("r", u64), c0, CASSIGN_EQ),
+        b.make_return(b.make_var("r", u64)),
+    };
+    CFuncAst fn{};
+    fn.name = "r14_p_unsaved_x21_mutated_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 6u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 3u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    fn.arm64_stack_saved_gp = (1u << 19) | (1u << 20) | (1u << 21) | (3u << 29);
+    init_x8_fn(fn, true);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // --- Fix P-B Neg 2: unsaved reg outside x19..x28 (x18) or unsaved FP (d8) -> reject ---
+  for (unsigned kind = 0u; kind < 2u; ++kind) {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[6]{};
+    params[0].name = "a0"; params[0].type = u64;
+    params[1].name = "in_x19"; params[1].type = u64;
+    params[2].name = "in_x20"; params[2].type = u64;
+    params[3].name = "in_x29"; params[3].type = u64;
+    params[4].name = "in_x30"; params[4].type = u64;
+    params[5].name = kind == 0u ? "in_x18" : "in_v8";
+    params[5].type = kind == 0u ? u64 : f64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+
+    CExpr* arg0[1] = {b.make_var("a0", u64)};
+    CExpr* c0 = b.make_call("sub_work", arg0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = c0; sites[0].gp_arg_count = 1u;
+
+    CStmt* stmts[2] = {
+        b.make_assign(b.make_var("r", u64), c0, CASSIGN_EQ),
+        b.make_return(b.make_var("r", u64)),
+    };
+    CFuncAst fn{};
+    fn.name = kind == 0u ? "r14_p_unsaved_x18_reject" : "r14_p_unsaved_d8_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 6u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 2u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    fn.arm64_stack_saved_gp = (1u << 19) | (1u << 20) | (3u << 29) | (kind == 0u ? (1u << 18) : 0u);
+    fn.arm64_stack_saved_fp = kind == 1u ? 1u : 0u;
+    init_x8_fn(fn, true);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // --- Fix P-F Pos 1 (640 emits > 512) & Neg 1 (2049 emits > 2048) ---
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    const uint32_t target_emits = mode == 0u ? 640u : 2049u;
+    std::vector<uint8_t> buf(2u * 1024u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+
+    CExpr* arg0[1] = {b.make_var("a0", u64)};
+    CExpr* c0 = b.make_call("sub_work", arg0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = c0; sites[0].gp_arg_count = 1u;
+
+    CStmt* call_stmt = b.make_assign(b.make_var("r", u64), c0, CASSIGN_EQ);
+    std::vector<CStmt*> stmts(target_emits + 1u, call_stmt);
+    stmts[target_emits] = b.make_return(b.make_var("r", u64));
+
+    CFuncAst fn{};
+    fn.name = mode == 0u ? "r14_p_emits_640_pass" : "r14_p_emits_2049_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(stmts.data(), static_cast<uint32_t>(stmts.size()));
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, true);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    if (mode == 0u) {
+      assert(pr.ok && !pr.declaration_conflict);
+      assert(contains(pr.text, "hex_resume_640: ;"));
+    } else {
+      assert(!pr.ok && pr.declaration_conflict);
+    }
+  }
+}
+
+static void test_r15_agent_p_fixes() {
+  const CType u64 = CType::u(64u);
+  const CType i32 = CType::i(32u);
+
+  auto init_x8_fn = [](CFuncAst& fn, bool no_caller_stack) {
+    fn.resume_x8_general = true;
+    fn.resume_no_caller_stack = no_caller_stack;
+    fn.resume_bytes = 64u;
+    fn.resume_pair_count = 1u;
+    fn.resume_pairs[0][0] = 20u;
+    fn.resume_pairs[0][1] = 19u;
+    fn.resume_pair_offs[0] = 32u;
+  };
+
+  // --- P-1920 Negative Control: c_printer.cpp:5534 must stay fail-closed on narrow GP param ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[7]{};
+    for (uint32_t i = 0u; i < 7u; ++i) {
+      char nb[4] = {'a', static_cast<char>('1' + i), '\0', '\0'};
+      params[i].name = b.clone_str(hex::StringView(nb, 2u));
+      params[i].type = (i == 6u) ? i32 : u64;
+    }
+    CExpr* args[1] = {b.make_var("a1", u64)};
+    CExpr* call = b.make_call("sub_work", args, 1u, u64);
+    call->restore_entry_gp = static_cast<uint8_t>(1u << 6);
+    CStmt* stmts[1] = {b.make_return(call)};
+    CFuncAst fn{};
+    fn.name = "r15_p_1920_narrow_gp_reject";
+    fn.ret_type = u64;
+    fn.params = params;
+    fn.param_count = 7u;
+    fn.body = b.make_block(stmts, 1u);
+    fn.arm64_x8_gp_inputs = static_cast<uint8_t>(1u << 6);
+    fn.arm64_x8_gp_name = "hex_gp";
+    fn.arm64_capture_x8 = true;
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // --- P-4833: kMaxVars 2048 -> 8192 (3000 pass, 8193 reject) ---
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    const uint32_t nlocals = mode == 0u ? 3000u : 8193u;
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    std::vector<CDecl> locals(nlocals);
+    for (uint32_t i = 0u; i < nlocals; ++i) {
+      char nb[16];
+      const int n = std::snprintf(nb, sizeof(nb), "v%u", i);
+      locals[i].name = b.clone_str(hex::StringView(nb, static_cast<size_t>(n)));
+      locals[i].type = u64;
+    }
+    CExpr* arg0[1] = {b.make_var("a0", u64)};
+    CExpr* c0 = b.make_call("sub_work", arg0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = c0; sites[0].gp_arg_count = 1u;
+    CStmt* stmts[2] = {
+        b.make_assign(b.make_var("v0", u64), c0, CASSIGN_EQ),
+        b.make_return(b.make_var("v0", u64)),
+    };
+    CFuncAst fn{};
+    fn.name = mode == 0u ? "r15_p_4833_vars_3000_pass" : "r15_p_4833_vars_8193_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals.data(); fn.local_count = nlocals;
+    fn.body = b.make_block(stmts, 2u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, true);
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    if (mode == 0u) {
+      assert(pr.ok && !pr.declaration_conflict);
+    } else {
+      assert(!pr.ok && pr.declaration_conflict);
+    }
+  }
+
+  // --- X-A (4877): kMaxSites/kMaxOccs 512 -> 1024 (600 pass, 1025 reject) ---
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    const uint32_t nsites = mode == 0u ? 600u : 1025u;
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+    std::vector<CResumeSite> sites(nsites);
+    std::vector<CStmt*> stmts(nsites + 1u);
+    for (uint32_t i = 0u; i < nsites; ++i) {
+      CExpr* arg0[1] = {b.make_var("a0", u64)};
+      CExpr* ci = b.make_call("sub_work", arg0, 1u, u64);
+      sites[i].call = ci;
+      sites[i].gp_arg_count = 1u;
+      stmts[i] = b.make_assign(b.make_var("r", u64), ci, CASSIGN_EQ);
+    }
+    stmts[nsites] = b.make_return(b.make_var("r", u64));
+    CFuncAst fn{};
+    fn.name = mode == 0u ? "r15_x_a_sites_600_pass" : "r15_x_a_sites_1025_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(stmts.data(), static_cast<uint32_t>(stmts.size()));
+    fn.resume_sites = sites.data(); fn.resume_count = nsites;
+    init_x8_fn(fn, true);
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    if (mode == 0u) {
+      assert(pr.ok && !pr.declaration_conflict);
+      assert(contains(pr.text, "hex_resume_600: ;"));
+    } else {
+      assert(!pr.ok && pr.declaration_conflict);
+    }
+  }
+
+  // --- X-B (4356): seen_write_pcs 128 -> 512 (200 pass, 513 reject) ---
+  for (unsigned mode = 0u; mode < 2u; ++mode) {
+    const uint32_t nwrites = mode == 0u ? 200u : 513u;
+    std::vector<uint8_t> buf(4u * 1024u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[2]{};
+    locals[0].name = "r"; locals[0].type = u64;
+    locals[1].name = "w"; locals[1].type = u64;
+    CExpr* arg0[1] = {b.make_var("a0", u64)};
+    CExpr* c0 = b.make_call("sub_work", arg0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = c0; sites[0].gp_arg_count = 1u;
+    std::vector<CStmt*> stmts;
+    stmts.reserve(nwrites + 2u);
+    stmts.push_back(b.make_assign(b.make_var("r", u64), c0, CASSIGN_EQ));
+    for (uint32_t i = 0u; i < nwrites; ++i) {
+      CStmt* ws = b.make_assign(b.make_var("w", u64), b.make_const_int(i, u64), CASSIGN_EQ, 0x1000ULL + i * 4ULL);
+      ws->resume_write = 1u;
+      stmts.push_back(ws);
+    }
+    stmts.push_back(b.make_return(b.make_var("r", u64)));
+    CFuncAst fn{};
+    fn.name = mode == 0u ? "r15_x_b_writes_200_pass" : "r15_x_b_writes_513_reject";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 2u;
+    fn.body = b.make_block(stmts.data(), static_cast<uint32_t>(stmts.size()));
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    fn.resume_write_count = nwrites;
+    init_x8_fn(fn, true);
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    if (mode == 0u) {
+      assert(pr.ok && !pr.declaration_conflict);
+    } else {
+      assert(!pr.ok && pr.declaration_conflict);
+    }
+  }
+
+  // --- End-to-end IR-v2 Recompile tests for P-1920, S2-1732, and S2-2962 negative control ---
+  auto run_ir_v2_recompile = [](const uint32_t* words, uint32_t count, uint64_t base, const char* name) -> std::pair<HexStatus, std::string> {
+    std::vector<uint8_t> out_buf(2u * 1024u * 1024u);
+    std::vector<uint8_t> scratch_buf(4u * 1024u * 1024u);
+    hex::Arena out_arena;
+    hex::Arena scratch_arena;
+    init_arena(out_buf.data(), out_buf.size(), out_arena);
+    init_arena(scratch_buf.data(), scratch_buf.size(), scratch_arena);
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = base;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    in.emit_stdint_header = true;
+    in.emit_unk_extern_decls = true;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const HexStatus st = decompile_arm64_ir_v2(out_arena, scratch_arena, in, &res);
+    return {st, (res.text && res.text_len) ? std::string(res.text, res.text_len) : std::string()};
+  };
+
+  // P-1920 positive: narrow GP param a7 widened to uint64_t a7_gp + local int32_t a7 = (int32_t)a7_gp
+  {
+    static const uint32_t kWords1920[] = {
+      0xd101c3ffu, 0xa9016ffcu, 0xa90267fau, 0xa9035ff8u, 0xa90457f6u, 0xa9054ff4u, 0xa9067bfdu, 0x910183fdu,
+      0xb94013bbu, 0x7100077fu, 0x540003abu, 0xaa0703f5u, 0xaa0503f4u, 0xaa0403f9u, 0xaa0303f6u, 0xaa0203f7u,
+      0xaa0003f8u, 0x5280001au, 0xf9400fa9u, 0xf90007e9u, 0x93407c3cu, 0x93407cd3u, 0xaa1803e0u, 0xaa1703e1u,
+      0xaa1603e2u, 0xaa1403e3u, 0xaa1503e4u, 0xf94007e8u, 0xd63f0100u, 0x8b1c0318u, 0x13000348u, 0x0a190108u,
+      0x93407d08u, 0x8b0802d6u, 0x8b0802f7u, 0x8b130294u, 0x1100075au, 0x6b1a037fu, 0x54fffe01u, 0xa9467bfdu,
+      0xa9454ff4u, 0xa94457f6u, 0xa9435ff8u, 0xa94267fau, 0xa9416ffcu, 0x9101c3ffu, 0xd65f03c0u,
+    };
+    const auto [st, txt] = run_ir_v2_recompile(kWords1920, static_cast<uint32_t>(sizeof(kWords1920) / 4u), 0x1018f3fb4ULL, "sub_1018f3fb4");
+    assert(st == HEX_OK);
+    assert(contains(txt.c_str(), "uint64_t a7_gp"));
+    assert(contains(txt.c_str(), "int32_t a7 = (int32_t)a7_gp;"));
+    assert(contains(txt.c_str(), "[6] = (uint64_t)a7_gp"));
+  }
+
+  // Cluster S2 positive (1732): purely register-read x20 alongside mirrored_gp with preserved x21
+  {
+    static const uint32_t kWords1732[] = {
+      0xd10103ffu, 0xa9015ff8u, 0xa9024ff6u, 0xa9037bfdu, 0x9100c3fdu, 0xaa1503f3u, 0xb000a8e8u, 0xf9453508u,
+      0xf9400108u, 0xf90007e8u, 0xf9400815u, 0xb40003b5u, 0xf9400296u, 0x531d7028u, 0x528000a9u, 0xaa090117u,
+      0x91008018u, 0x94343868u, 0xd2800008u, 0x14000008u, 0xaa1703ebu, 0x91000508u, 0x390002cbu, 0xb80012c9u,
+      0x910016d6u, 0xeb15011fu, 0x54000180u, 0xb8687b09u, 0xf10202ffu, 0x54fffee3u, 0xaa1703eau, 0x3219014bu,
+      0x380016cbu, 0xd347fd4bu, 0xd34efd4cu, 0xaa0b03eau, 0xb5ffff6cu, 0x17fffff0u, 0x9434384du, 0xf9000296u,
+      0xf94007e8u, 0xb000a8e9u, 0xf9453529u, 0xf9400129u, 0xeb08013fu, 0x540000e1u, 0xaa1303f5u, 0xa9437bfdu,
+      0xa9424ff6u, 0xa9415ff8u, 0x910103ffu, 0xd65f03c0u, 0x943431b8u,
+    };
+    const auto [st, txt] = run_ir_v2_recompile(kWords1732, static_cast<uint32_t>(sizeof(kWords1732) / 4u), 0x100db6008ULL, "sub_100db6008");
+    assert(st == HEX_OK);
+    assert(contains(txt.c_str(), "in_x20"));
+  }
+
+  // Cluster S2 negative control (2962): Swift swifterror x21 mutated across call MUST stay rejected
+  {
+    static const uint32_t kWords2962[] = {
+      0xa9be4ff6u, 0xa9017bfdu, 0x910043fdu, 0xa942a289u, 0xeb08013fu, 0x54000300u, 0xaa1503f3u, 0xaa0903eau,
+      0x3840154cu, 0xf900168au, 0x7100c18bu, 0x540001c1u, 0xeb08015fu, 0x54000c60u, 0x3940014au, 0x7101d55fu,
+      0x54000c40u, 0x7101e15fu, 0x54000c81u, 0x91000929u, 0xf9001689u, 0xeb08013fu, 0x54000c80u, 0xd2800016u,
+      0x1400001cu, 0x5100e98cu, 0x12001d8cu, 0x7103dd9fu, 0x540005a2u, 0x97fe7f85u, 0xaa0003e1u, 0xb0008ec0u,
+      0x9104c000u, 0xd2800002u, 0x52800003u, 0x94040606u, 0xaa0003f3u, 0x52800028u, 0x39000028u, 0xaa0003f5u,
+      0x94040712u, 0x14000053u, 0x52801a0bu, 0xd37cfeccu, 0xb5fffe2cu, 0x0b0b014au, 0x91000529u, 0xf9001689u,
+      0xd37ceecbu, 0x8b2a0176u, 0xeb08013fu, 0x54000900u, 0x3940012au, 0x5100e94bu, 0x12001d6bu, 0x7103d57fu,
+      0x54fffe48u, 0x51019d4bu, 0x12001d6bu, 0x7103e57fu, 0x54000128u, 0x51011d4bu, 0x12001d6bu, 0x7103e57fu,
+      0x54000b29u, 0x5280192bu, 0xd37cfeccu, 0xb4fffd4cu, 0x17ffffd9u, 0x5280152bu, 0xd37cfeccu, 0xb4fffcccu,
+      0x17ffffd5u, 0x92401d76u, 0xeb08015fu, 0x54000600u, 0x3940014au, 0x7101d55fu, 0x540004a0u, 0x5100e94bu,
+      0x12001d6bu, 0x7103d97fu, 0x54000523u, 0x5100c14au, 0x92401d4cu, 0x8b160acau, 0xd37ff94bu, 0x9100092du,
+      0xb201e7eau, 0xf2e3332au, 0xab0c0176u, 0x54000842u, 0xaa0d03e9u, 0xeb0801bfu, 0x540002c0u, 0x3940012cu,
+      0x7101d59fu, 0x54000680u, 0x5100e98bu, 0x12001d6bu, 0x7103d97fu, 0x54000643u, 0xeb0a02dfu, 0x54000588u,
+      0x8b160acbu, 0xd37ff96bu, 0x5100c18cu, 0x92401d8cu, 0x9100052du, 0xab0b019fu, 0x54fffd83u, 0x14000024u,
+      0xd2800016u, 0x1400000bu, 0xd2800016u, 0x91000928u, 0xf9001688u, 0x14000006u, 0x5100e14bu, 0x12001d6bu,
+      0x7103e17fu, 0x54000102u, 0xd2800016u, 0x94000825u, 0xaa1603e0u, 0xaa1303f5u, 0xa9417bfdu, 0xa8c24ff6u,
+      0xd65f03c0u, 0xd2800016u, 0x91000929u, 0x5100c14au, 0xd37df2cbu, 0x8b2a0176u, 0xeb08013fu, 0x54fffda0u,
+      0x3940012au, 0x7101d55fu, 0x54000160u, 0x5100e14bu, 0x12001d6bu, 0x7103e17fu, 0x54000123u, 0x91000529u,
+      0xd37dfecbu, 0xb4fffe4bu, 0xd1000529u, 0xf9001689u, 0x17ffff89u, 0xd1000529u, 0x17ffffddu, 0xf9001689u,
+      0x17ffffe3u, 0x7101d55fu, 0x54fffc21u, 0x91000528u, 0x17ffffd8u, 0xd4200020u,
+    };
+    const auto [st, txt] = run_ir_v2_recompile(kWords2962, static_cast<uint32_t>(sizeof(kWords2962) / 4u), 0x102522e80ULL, "sub_102522e80");
+    assert(st != HEX_OK);
+  }
+
+}
+
+
+static void test_r16_agent_p_fixes() {
+  const CType u32 = CType::u(32u);
+  const CType u64 = CType::u(64u);
+  const CType u128 = CType::u(128u);
+
+  auto init_x8_fn = [](CFuncAst& fn, bool ncs) {
+    fn.resume_x8_general = true;
+    fn.resume_no_caller_stack = ncs;
+    fn.resume_bytes = 96u;
+    fn.resume_pair_count = 1u;
+    fn.resume_pairs[0][0] = 20u; fn.resume_pairs[0][1] = 19u; fn.resume_pair_offs[0] = 64u;
+  };
+
+  // --- R16 Role P Fix 1 Pos: while(1) kills post-loop local in x8_general liveness ---
+  // With ncs=0 and usable_reg_spills=2, k0 and k1 are live across call_work.
+  // z is defined inside while(1) and read after the loop; because while(1) always enters,
+  // z must NOT leak backward as live across call_work.
+  for (unsigned is_const_true = 0u; is_const_true < 2u; ++is_const_true) {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[4]{};
+    locals[0].name = "k0"; locals[0].type = u64;
+    locals[1].name = "k1"; locals[1].type = u64;
+    locals[2].name = "z";  locals[2].type = u64;
+    locals[3].name = "r";  locals[3].type = u64;
+
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CStmt* loop_stmts[2] = {
+        b.make_assign(b.make_var("z", u64), b.make_var("r", u64), CASSIGN_EQ),
+        b.make_break(),
+    };
+    CExpr* cond = is_const_true ? b.make_const_int(1ULL, u32) : b.make_var("r", u64);
+    CStmt* stmts[5] = {
+        b.make_assign(b.make_var("k0", u64), b.make_var("a0", u64), CASSIGN_EQ),
+        b.make_assign(b.make_var("k1", u64), b.make_binary(CBIN_ADD, b.make_var("a0", u64), b.make_const_int(1ULL, u64)), CASSIGN_EQ),
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_while(cond, b.make_block(loop_stmts, 2u)),
+        b.make_return(b.make_binary(CBIN_ADD,
+            b.make_binary(CBIN_ADD, b.make_var("k0", u64), b.make_var("k1", u64)),
+            b.make_var("z", u64))),
+    };
+    CFuncAst fn{};
+    fn.name = is_const_true ? "r16_p_while1_liveness_pos" : "r16_p_while_var_liveness_neg";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 4u;
+    fn.body = b.make_block(stmts, 5u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, false);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    if (is_const_true) {
+      assert(pr.ok && !pr.declaration_conflict);
+    } else {
+      // Nearby negative control: non-constant while(r) may execute 0 times -> z leaks -> 3 > 2 -> reject.
+      assert(!pr.ok && pr.declaration_conflict);
+    }
+  }
+
+  // --- R16 Role P Fix 2 Pos/Neg: FP callee-saved spill slots (d8..d9) with ncs=0 ---
+  // Pos (4 live locals): 2 GP + 2 FP hardware callee-saved regs = 4 slots -> succeeds with zero caller-stack writes.
+  // Neg (5 live locals): 5 > 4 hardware callee-saved regs with ncs=0 -> must fail closed.
+  for (unsigned live_cnt = 4u; live_cnt <= 5u; ++live_cnt) {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[6]{};
+    locals[0].name = "k0"; locals[0].type = u64;
+    locals[1].name = "k1"; locals[1].type = u64;
+    locals[2].name = "k2"; locals[2].type = u64;
+    locals[3].name = "k3"; locals[3].type = u64;
+    locals[4].name = "k4"; locals[4].type = u64;
+    locals[5].name = "r";  locals[5].type = u64;
+
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CExpr* sum = b.make_var("r", u64);
+    for (unsigned i = 0u; i < live_cnt; ++i) {
+      sum = b.make_binary(CBIN_ADD, sum, b.make_var(locals[i].name, u64));
+    }
+    CStmt* stmts[7]{};
+    uint32_t sc = 0u;
+    for (unsigned i = 0u; i < live_cnt; ++i) {
+      stmts[sc++] = b.make_assign(b.make_var(locals[i].name, u64),
+                                  b.make_binary(CBIN_ADD, b.make_var("a0", u64), b.make_const_int(i + 1ULL, u64)),
+                                  CASSIGN_EQ);
+    }
+    stmts[sc++] = b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ);
+    stmts[sc++] = b.make_return(sum);
+
+    CFuncAst fn{};
+    fn.name = live_cnt == 4u ? "r16_p_fp_spills_ncs0_pos" : "r16_p_fp_spills_ncs0_overflow_neg";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 6u;
+    fn.body = b.make_block(stmts, sc);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, false);
+    fn.resume_fp_pair_count = 1u;
+    fn.resume_fp_pairs[0][0] = 9u; fn.resume_fp_pairs[0][1] = 8u; fn.resume_fp_pair_offs[0] = 48u;
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    if (live_cnt == 4u) {
+      assert(pr.ok && !pr.declaration_conflict);
+      assert(contains(pr.text, "sub sp, sp, #320"));
+      assert(contains(pr.text, "stp d9,d8,[sp,#304]"));
+      assert(contains(pr.text, "ldp d9,d8,[sp,#304]"));
+      assert(contains(pr.text, "hex_bank[38]"));
+      assert(contains(pr.text, "hex_bank[39]"));
+    } else {
+      assert(!pr.ok && pr.declaration_conflict);
+    }
+  }
+
+  // --- R16 Role P Fix 2 Neg 2: duplicate FP reg across resume_fp_pairs -> reject ---
+  {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[1]{};
+    locals[0].name = "r"; locals[0].type = u64;
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+    CStmt* stmts[2] = {
+        b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ),
+        b.make_return(b.make_var("r", u64)),
+    };
+    CFuncAst fn{};
+    fn.name = "r16_p_dup_fp_pair_neg";
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 1u;
+    fn.body = b.make_block(stmts, 2u);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, false);
+    fn.resume_bytes = 112u;
+    fn.resume_pair_offs[0] = 80u;
+    fn.resume_fp_pair_count = 2u;
+    fn.resume_fp_pairs[0][0] = 9u;  fn.resume_fp_pairs[0][1] = 8u; fn.resume_fp_pair_offs[0] = 64u;
+    fn.resume_fp_pairs[1][0] = 10u; fn.resume_fp_pairs[1][1] = 8u; fn.resume_fp_pair_offs[1] = 48u;
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    assert(!pr.ok && pr.declaration_conflict);
+  }
+
+  // --- R16 Role P Fix 3 Pos/Neg: zero-upper-64 u128 local (<=32-bit unsigned cast + copy) ---
+  // mode 0: w = (u128)(u32)a0; w2 = w; -> provably zero upper 64 bits -> 1 slot (+ k = 2 <= 2) -> succeeds.
+  // mode 1: w = (u128)a0 (u64); w2 = w; -> NOT <=32-bit -> 2 slots (+ k = 3 > 2) -> fails closed (4004 guard).
+  // mode 2: &w taken -> NOT narrowed -> 2 slots (+ k = 3 > 2) -> fails closed.
+  for (unsigned mode = 0u; mode < 3u; ++mode) {
+    std::vector<uint8_t> buf(256u * 1024u);
+    hex::Arena arena;
+    init_arena(buf.data(), buf.size(), arena);
+    CAstBuilder b(&arena);
+    CDecl params[1]{};
+    params[0].name = "a0"; params[0].type = u64;
+    CDecl locals[4]{};
+    locals[0].name = "k";  locals[0].type = u64;
+    locals[1].name = "w";  locals[1].type = u128;
+    locals[2].name = "w2"; locals[2].type = u128;
+    locals[3].name = "r";  locals[3].type = u64;
+
+    CExpr* arg_a0[1] = {b.make_var("a0", u64)};
+    CExpr* call_work = b.make_call("sub_work", arg_a0, 1u, u64);
+    CResumeSite sites[1]{};
+    sites[0].call = call_work;
+    sites[0].gp_arg_count = 1u;
+
+    CExpr* w_src = (mode == 1u)
+                       ? b.make_cast(u128, b.make_var("a0", u64))
+                       : b.make_cast(u128, b.make_cast(u32, b.make_var("a0", u64)));
+    CStmt* stmts[6]{};
+    uint32_t sc = 0u;
+    stmts[sc++] = b.make_assign(b.make_var("k", u64), b.make_var("a0", u64), CASSIGN_EQ);
+    stmts[sc++] = b.make_assign(b.make_var("w", u128), w_src, CASSIGN_EQ);
+    if (mode == 2u) {
+      stmts[sc++] = b.make_assign(b.make_var("k", u64),
+                                  b.make_cast(u64, b.make_addr_of(b.make_var("w", u128))),
+                                  CASSIGN_EQ);
+    }
+    stmts[sc++] = b.make_assign(b.make_var("w2", u128), b.make_var("w", u128), CASSIGN_EQ);
+    stmts[sc++] = b.make_assign(b.make_var("r", u64), call_work, CASSIGN_EQ);
+    stmts[sc++] = b.make_return(b.make_binary(CBIN_ADD,
+        b.make_binary(CBIN_ADD, b.make_var("r", u64), b.make_var("k", u64)),
+        b.make_cast(u64, b.make_var("w2", u128))));
+
+    CFuncAst fn{};
+    fn.name = mode == 0u ? "r16_p_u128_narrow32_pos"
+                         : (mode == 1u ? "r16_p_u128_widen64_neg" : "r16_p_u128_addr_taken_neg");
+    fn.ret_type = u64;
+    fn.params = params; fn.param_count = 1u;
+    fn.locals = locals; fn.local_count = 4u;
+    fn.body = b.make_block(stmts, sc);
+    fn.resume_sites = sites; fn.resume_count = 1u;
+    init_x8_fn(fn, false);
+
+    CPrinterOptions opts{};
+    opts.emit_decls_at_top = true;
+    opts.emit_function_header = true;
+    const auto pr = print_c_function(arena, fn, opts);
+    if (mode == 0u) {
+      assert(pr.ok && !pr.declaration_conflict);
+      assert(contains(pr.text, "w2 = (unsigned __int128)(hex_bank[13]);"));
+    } else {
+      assert(!pr.ok && pr.declaration_conflict);
+    }
+  }
+}
+
 int main() {
   if (std::system("command -v clang >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1") != 0) {
     std::fprintf(stderr, "test_c_printer_native: required clang and gcc not both available\n");
     return EXIT_FAILURE;
   }
+  test_indirect_x8_mixed_call_extern_declarations();
   test_conditional_bit_to_pointer();
   test_call_declaration_visit_budget();
   test_return_preserves_integer_narrowing();
@@ -3066,6 +5143,13 @@ int main() {
   test_z3_proved_cast_collapse_and_bitcast_identity();
   test_heydeer_bitcast_from_budget_and_var_index();
   test_var_index_uses_work_arena_when_output_lacks_headroom();
+  test_resume_general_per_occurrence_continuation_ids();
+  test_resume_general_per_occurrence_negative_guards();
+  test_resume_x8_general_r13_wave2();
+  test_resume_general_r13_c_512vars_extra_spills_and_extra_gp();
+  test_resume_r14_agent_p_fixes();
+  test_r15_agent_p_fixes();
+  test_r16_agent_p_fixes();
   std::printf("test_c_printer_native: ALL PASS\n");
   return 0;
 }
