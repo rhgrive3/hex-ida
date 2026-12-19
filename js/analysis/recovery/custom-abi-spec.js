@@ -329,7 +329,13 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     if (!Number.isInteger(kind) || kind < 0 || kind > ABI_LOC_KIND.STACK) {
       return { ok: false, reason: 'invalid_loc_kind' };
     }
-    if (kind === ABI_LOC_KIND.NONE) return { ok: true };
+    if (kind === ABI_LOC_KIND.NONE) return isArg ? { ok: false, reason: 'missing_loc' } : { ok: true };
+    // #10091 / #10075: a 16-byte GPR or a 4-byte pair must not publish
+    // a signature rejected by native validate_abi_loc. Exercise both paths
+    // in tests/v6-track07-dirty-cone-recovery.test.mjs before POD narrowing.
+    const pair = kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR;
+    const widths = pair ? [8, 16] : kind === ABI_LOC_KIND.GPR ? [1, 2, 4, 8] : [1, 2, 4, 8, 16];
+    if (!widths.includes(loc.byteWidth)) return { ok: false, reason: 'invalid_byte_width' };
     if (kind === ABI_LOC_KIND.STACK) {
       const off = Number(loc.spOffset ?? -1);
       if (!Number.isInteger(off) || off < 0 || off > 4096) {

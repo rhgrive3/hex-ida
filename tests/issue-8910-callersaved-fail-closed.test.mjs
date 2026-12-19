@@ -107,3 +107,19 @@ test('#10091 an extracted argumentRegisters method retains the adapter locations
   assert.deepEqual(argumentRegisters(options), ['x0']);
   assert.deepEqual(argumentRegisters(options), adapter.argumentLocations(options).map(location => location.reg));
 });
+
+test('#10091 explicit void options preserve proven SysV argument locations', () => {
+  const call = { callPrototype: { parameters: [] } };
+  for (const options of [{ returnsValue: false }, { returnType: 'void' }, { returnClass: 'void' }]) {
+    const adapter = semanticAbiAdapter(abiPlugin('sysv-amd64'), { architecture: 'x86_64', platform: 'linux', ...options });
+    const result = adapter.classifyCall({ call });
+    assert.equal(result.partial, false, JSON.stringify(options));
+    assert.equal(result.stackArgsUnknown, false);
+    assert.deepEqual(result.stackArguments, []);
+    assert.deepEqual(result.returnLocations, []);
+  }
+  const missing = brokenPlugin('audit-10091-override', AAPCS64_ABI.callerSaved, () => null);
+  const adapter = semanticAbiAdapter(missing, { architecture: 'arm64', platform: 'linux', returnType: 'int' });
+  const overridden = adapter.classifyCall({ call: { callPrototype: { parameters: [], returnType: 'void' } } });
+  assert.equal(overridden.partial, true, 'an explicit value type overrides the prototype default');
+});

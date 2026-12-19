@@ -1020,14 +1020,18 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
       let returned = null;
       let returnUnavailable = false;
       try {
-        returned = annotateCanonicalResult(plugin?.classifyCallReturn?.(instruction, { ...options, callPrototype }) ?? null);
+        const returnOptions = { ...options, callPrototype };
+        returned = annotateCanonicalResult(plugin?.classifyCallReturn?.(instruction, returnOptions) ?? null);
         if (returned == null && callPrototype != null) {
           // Read only data properties. A missing proof must not invoke a
           // prototype getter that the classifier deliberately rejected.
           const field = key => Object.getOwnPropertyDescriptor(callPrototype, key)?.value;
-          const type = field('returnType') ?? field('ret') ?? field('result');
-          const cls = field('returnClass') ?? field('abiClass') ?? field('resultClass');
-          returnUnavailable = field('returnsValue') !== false && field('void') !== true
+          // #10091: SysV returns null for {parameters:[]} with an explicit
+          // void option. Match classifier precedence to retain exact arguments.
+          const type = returnOptions.returnType || field('returnType') || field('ret') || field('result');
+          const cls = returnOptions.returnClass || field('returnClass') || field('abiClass') || field('resultClass');
+          returnUnavailable = returnOptions.returnsValue !== false
+            && field('returnsValue') !== false && field('void') !== true
             && field('noreturn') !== true && field('returns') !== false
             && normalizedType(type) !== 'void' && normalizedType(cls) !== 'void';
         }
