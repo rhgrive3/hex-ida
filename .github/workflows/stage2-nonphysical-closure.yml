@@ -151,9 +151,11 @@ jobs:
         if: steps.impact.outputs.required == 'true'
         run: node tools/validation/machine-effects/prerequisites.mjs
 
-      - name: Install dependencies
+      - name: Install dependencies and MachineEffects browsers
         if: steps.impact.outputs.required == 'true'
-        run: npm ci --no-audit --no-fund
+        run: |
+          npm ci --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium webkit
 
       - name: Assert exact candidate identity
         if: steps.impact.outputs.required == 'true'

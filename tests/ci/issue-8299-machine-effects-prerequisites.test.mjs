@@ -63,6 +63,15 @@ for (const workflow of ['stage2-nonphysical-closure.yml', 'stage2-release-valida
   assert.match(source, /node tools\/validation\/machine-effects\/prerequisites\.mjs/, `${workflow} must validate MachineEffects prerequisites`);
 }
 
+// Run 50511486871 failed at A2. With only npm ci on a clean runner,
+// x86-long64-closure-matrix.test.mjs cannot launch either Playwright engine.
+const closure = fs.readFileSync(path.join(ROOT, '.github/workflows/stage2-nonphysical-closure.yml'), 'utf8');
+const deps = closure.indexOf('npm ci --no-audit --no-fund');
+const collect = closure.indexOf('node tools/validation/stage2/profile-evidence-collector.mjs');
+assert.ok(deps >= 0 && collect > deps, 'install locked dependencies before Stage 2 profile collection');
+assert.match(closure.slice(deps, collect), /^ +npx --no-install playwright install --with-deps chromium webkit *$/m,
+  'provide both browser engines and system libraries before the Stage 2 A2 proof');
+
 const runner = fs.readFileSync(path.join(ROOT, 'tests/machine-effects/run.mjs'), 'utf8');
 assert.match(runner, /assertMachineEffectsPrerequisites\(\);/);
 const a2 = fs.readFileSync(path.join(ROOT, 'tools/validation/machine-effects/a2-denominator.mjs'), 'utf8');
