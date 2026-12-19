@@ -442,6 +442,10 @@ static void test_e3_explicit_ops_zero_unhandled() {
       insts[3].subop = malformed_rev ? BITOP_CLZ : BITOP_REV;
       insts[3].src1 = insts[3].src2 = kNoVal;
     }
+    if (op == OP_ATOMIC_CAS) {
+      insts[3].reg_class = REG_CLASS_GP;
+      insts[3].subop = ATOMIC_CAS;
+    }
     if (op == OP_NEON_INTRINSIC) {
       insts[0].reg_class = insts[1].reg_class = insts[3].reg_class = REG_CLASS_VEC;
       insts[0].width = insts[1].width = insts[3].width = 128u;
@@ -745,6 +749,7 @@ static void test_atomic_cas_fail_closed_and_diag() {
       {"__hex_atomic_cas(19, 8, 64, 0x14, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_flags = IR_MEM_VOLATILE | IR_MEM_ACQUIRE; }},
       {"__hex_atomic_cas(19, 8, 64, 0x1, a1, a2, a3)", [](IrInst* ins) { ins[3].mem_flags = IR_MEM_SIGNED; }},
       {"__hex_atomic_cas(19, 8, 64, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].is_signed_hint = 1u; }},
+      {"__hex_atomic_cas(0, 8, 64, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].subop = ATOMIC_LDXR; }},
       {"__hex_atomic_cas(10, 8, 64, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].subop = ATOMIC_LDADD; }},
       {"__hex_atomic_cas(18, 8, 64, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].subop = ATOMIC_SWP; }},
       {"__hex_atomic_cas(99, 8, 64, 0, a1, a2, a3)", [](IrInst* ins) { ins[3].subop = 99u; }},

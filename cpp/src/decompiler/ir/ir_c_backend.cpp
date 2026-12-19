@@ -1444,9 +1444,8 @@ struct LoweringCtx {
   //   - mem_flags with IR_MEM_VOLATILE / IR_MEM_SIGNED / unknown bits
   //     (baseline silently dropped unmodeled flags with validate_ok=1)
   //   - is_signed_hint != 0 (risks sign-extension on widening from 32-bit CAS)
-  //   - subop=ATOMIC_LDADD or other non-CAS/non-zero subop (baseline emitted CAS)
-  //     Note: subop == 0u is retained only for zero-initialized synthetic callers
-  //     such as test_e3_explicit_ops_zero_unhandled; ir_ssa.cpp always emits ATOMIC_CAS (19).
+  //   - subop=ATOMIC_LDXR (0), ATOMIC_LDADD (10), ATOMIC_SWP (18), or any non-CAS
+  //     subop (baseline emitted CAS; ir_ssa.cpp always emits ATOMIC_CAS (19)).
   //   - src0/src1/src2 == kNoVal, OOB, dead, self-ref, or non-GP/SP
   //     (baseline fabricated operand 0 with validate_ok=1)
   //   - reg_class != REG_CLASS_GP (e.g., REG_CLASS_MEM left unmaterialized and
@@ -1458,7 +1457,7 @@ struct LoweringCtx {
     if (!insts || idx >= inst_count) return false;
     const IrInst& ins = insts[idx];
     if (ins.reg_class != REG_CLASS_GP) return false;
-    if (ins.subop != ATOMIC_CAS && ins.subop != 0u) return false;
+    if (ins.subop != ATOMIC_CAS) return false;
     if (ins.is_signed_hint != 0u) return false;
     constexpr uint8_t kSupportedOrderFlags =
         static_cast<uint8_t>(IR_MEM_ACQUIRE | IR_MEM_RELEASE);
@@ -6751,10 +6750,38 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       }
     } else if (ins.op == OP_ATOMIC_CAS) {
       uint8_t bytes = 0u;
-      const bool cas_sound =
+      bool cas_sound =
           LoweringCtx::atomic_cas_sound_for_c(input.insts, inst_count, i, &bytes) &&
           extra_atomic_decls != nullptr && extra_atomic_count < extra_atomic_cap &&
           (use_counts[i] == 0u || materialized[i] != 0u);
+      char nb[32];
+      uint32_t n = 0u;
+      if (cas_sound) {
+        const char* prefix = "__cas_exp_";
+        while (prefix[n] != '\0') { nb[n] = prefix[n]; ++n; }
+        char db[12]; uint32_t nd = 0u; uint32_t v = i;
+        do { db[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u);
+        while (nd > 0u) nb[n++] = db[--nd];
+        nb[n] = '\0';
+        const uint32_t base_n = n;
+        if (name_table_has_name(&name_table, nb, n)) {
+          bool unique_found = false;
+          for (uint32_t sfx = 1u; sfx < 1000u; ++sfx) {
+            uint32_t pos = base_n;
+            nb[pos++] = '_';
+            uint32_t sv = sfx; uint32_t sn = 0u; char sd[12];
+            do { sd[sn++] = static_cast<char>('0' + (sv % 10u)); sv /= 10u; } while (sv != 0u);
+            while (sn > 0u && pos + 1u < sizeof(nb)) nb[pos++] = sd[--sn];
+            nb[pos] = '\0';
+            n = pos;
+            if (!name_table_has_name(&name_table, nb, n)) {
+              unique_found = true;
+              break;
+            }
+          }
+          if (!unique_found) cas_sound = false;
+        }
+      }
       if (!cas_sound) {
         CExpr* diag = lctx.build_atomic_cas_diag_expr(i, 0u);
         if (materialized[i] != 0u && use_counts[i] != 0u) {
@@ -6764,28 +6791,6 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
       } else {
         const CType elem_ty = ctype_for_mem_bytes(bytes, false, false);
-
-        char nb[32];
-        const char* prefix = "__cas_exp_";
-        uint32_t n = 0u;
-        while (prefix[n] != '\0') { nb[n] = prefix[n]; ++n; }
-        char db[12]; uint32_t nd = 0u; uint32_t v = i;
-        do { db[nd++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v != 0u);
-        while (nd > 0u) nb[n++] = db[--nd];
-        nb[n] = '\0';
-        const uint32_t base_n = n;
-        if (name_table_has_name(&name_table, nb, n)) {
-          for (uint32_t sfx = 1u; sfx < 1000u; ++sfx) {
-            uint32_t pos = base_n;
-            nb[pos++] = '_';
-            uint32_t sv = sfx; uint32_t sn = 0u; char sd[12];
-            do { sd[sn++] = static_cast<char>('0' + (sv % 10u)); sv /= 10u; } while (sv != 0u);
-            while (sn > 0u && pos + 1u < sizeof(nb)) nb[pos++] = sd[--sn];
-            nb[pos] = '\0';
-            n = pos;
-            if (!name_table_has_name(&name_table, nb, n)) break;
-          }
-        }
         const hex::StringView exp_nm = builder.clone_str(hex::StringView(nb, n));
         extra_atomic_decls[extra_atomic_count++] = builder.make_decl(exp_nm, elem_ty, nullptr, {}, ins.pc, b, false);
 
