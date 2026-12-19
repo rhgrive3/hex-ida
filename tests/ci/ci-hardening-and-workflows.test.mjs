@@ -132,6 +132,10 @@ test('consolidated CI workflows preserve required checks, shadow separation, and
   const reg = read('.github/workflows/test-registry.yml');
   assert.match(reg, /run-registry\.mjs --lane pr-full --shard 1\/1/);
   assert.match(reg, /cancel-in-progress:\s*\$\{\{\s*github\.event_name == 'pull_request'\s*\}\}/);
+  const browserJob = reg.split(/^  browser:$/m)[1]?.split(/^  \S/m)[0];
+  assert.ok(browserJob, 'the browser registry job must exist');
+  assert.match(browserJob, /^        run: npm run userscript:build\n[\s\S]*?^        run: node tools\/validation\/run-registry\.mjs --lane browser\b/m,
+    'the sandbox browser test needs the userscript runtime built before the registry runs');
 
   const cpp = read('.github/workflows/cpp-native-tests.yml');
   assert.match(cpp, /name:\s*Run C\+\+20 native unit tests\b/);
