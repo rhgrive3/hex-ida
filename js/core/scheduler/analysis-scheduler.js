@@ -12,7 +12,7 @@ import {
   SchedulerCycleError,
   SchedulerDependencyError,
   SchedulerDependencyIdentityError,
-} from './index.js';
+} from './contracts.js';
 
 export {
   ANALYSIS_PRIORITY,
