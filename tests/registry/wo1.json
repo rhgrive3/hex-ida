@@ -1308,13 +1308,7 @@
     {
       "path": "tests/decompiler/practical-faithful-decompiler.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "#10090 (baseline 39f0a3eaa): Legacy inference retains floating storage for a stack slot used as a pointer. Verify bit-preserving stack accesses.",
-        "owner": "WO-1",
-        "expires": "2026-12-26",
-        "firstError": "Case 6: double stack slot survives a pointer dereference"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/practical-faithful-tu.test.mjs",
