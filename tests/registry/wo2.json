@@ -37,7 +37,10 @@
         "expires": "2026-12-17",
         "firstError": "Error: ENOENT: no such file or directory, open .runtime-build/standard-runtime.metafile.json (needs npm run userscript:build first; passes only when another test built it earlier)"
       },
-      "serial": true
+      "serial": true,
+      "needs": [
+        "userscript-build"
+      ]
     },
     {
       "path": "tests/auth/build-policy.test.mjs",
@@ -98,12 +101,9 @@
       "path": "tests/auth/worker-entry-harness.mjs",
       "runner": "node-script",
       "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-2",
-        "expires": "2026-12-17",
-        "firstError": "TypeError: vm.SourceTextModule is not a constructor"
-      }
+      "nodeFlags": [
+        "--experimental-vm-modules"
+      ]
     },
     {
       "path": "tests/auth/worker-entry-routing.test.mjs",
@@ -990,7 +990,10 @@
         "expires": "2026-12-17",
         "firstError": "Error [ERR_MODULE_NOT_FOUND]: Cannot find module .runtime-build/runtime-secrets.js (needs npm run userscript:build first; passes only when another test built it earlier)"
       },
-      "serial": true
+      "serial": true,
+      "needs": [
+        "userscript-build"
+      ]
     },
     {
       "path": "tests/userscript-importscripts-literals.mjs",

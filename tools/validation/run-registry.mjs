@@ -56,6 +56,8 @@ export function loadRegistries(repoRoot = DEFAULT_ROOT) {
   });
 }
 
+export const ALLOWED_NODE_FLAGS = Object.freeze(new Set(['--experimental-vm-modules']));
+
 let clangAvailable = null;
 export function checkNeeds(needs = [], repoRoot = DEFAULT_ROOT) {
   for (const need of needs) {
@@ -95,6 +97,13 @@ export function checkNeeds(needs = [], repoRoot = DEFAULT_ROOT) {
     } else if (need === 'wasm-build') {
       if (!fs.existsSync(path.join(repoRoot, 'wasm/hex_engine.wasm'))) {
         return { ok: false, reason: 'SKIP[needs:wasm-build]' };
+      }
+    } else if (need === 'userscript-build') {
+      // WO-2 lane1: build-acceptance.mjs & userscript-host.mjs depend on
+      // .runtime-build/ emitted by npm run userscript:build (run in userscript-host.yml).
+      if (!fs.existsSync(path.join(repoRoot, '.runtime-build/runtime-secrets.js'))
+          || !fs.existsSync(path.join(repoRoot, '.runtime-build/standard-runtime.metafile.json'))) {
+        return { ok: false, reason: 'SKIP[needs:userscript-build]' };
       }
     }
   }
@@ -224,8 +233,18 @@ export function selectEntries({
 }
 
 export function commandForEntry(entry) {
-  if (entry.runner === 'node-test') return { cmd: process.execPath, args: ['--test', entry.path] };
-  if (entry.runner === 'node-script') return { cmd: process.execPath, args: [entry.path] };
+  let nodeFlags = [];
+  if (entry.nodeFlags !== undefined) {
+    if (!Array.isArray(entry.nodeFlags) || entry.nodeFlags.some((f) => typeof f !== 'string' || !ALLOWED_NODE_FLAGS.has(f))) {
+      throw new Error(`disallowed nodeFlags for ${entry.path}: ${JSON.stringify(entry.nodeFlags)}`);
+    }
+    nodeFlags = entry.nodeFlags;
+  }
+  if (entry.runner === 'node-test') return { cmd: process.execPath, args: [...nodeFlags, '--test', entry.path] };
+  if (entry.runner === 'node-script') return { cmd: process.execPath, args: [...nodeFlags, entry.path] };
+  if (nodeFlags.length > 0) {
+    throw new Error(`nodeFlags is not supported for runner "${entry.runner}" (${entry.path})`);
+  }
   if (entry.runner === 'cpp-native') {
     return { cmd: process.execPath, args: ['scripts/run-cpp-native-tests.mjs', '--filter', path.basename(entry.path)] };
   }
@@ -523,6 +542,7 @@ export async function runRegistry({
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
   const eligible = (e) => {
     if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial
+        || (Array.isArray(e.nodeFlags) && e.nodeFlags.length > 0)
         || pathCounts.get(e.path) !== 1
         || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;
     // Let runOne report preflight errors without aborting the whole registry.

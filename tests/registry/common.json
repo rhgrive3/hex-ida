@@ -6766,13 +6766,16 @@
     {
       "path": "tests/machine-effects/issue-6079-vblendmx-blend-category.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/issue-6117-arm64e-pauth-lr-second-modifier.test.mjs",
@@ -6792,24 +6795,30 @@
     {
       "path": "tests/machine-effects/issue-6133-x87-terminal-family-authority.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/issue-6133-x87-trusted-terminal-domain.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/issue-8332-arm64e-pacm-state.test.mjs",
@@ -6984,13 +6993,16 @@
     {
       "path": "tests/machine-effects/x86-address-ir.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-bit-scan-undefined-result.test.mjs",
@@ -7020,13 +7032,16 @@
     {
       "path": "tests/machine-effects/x86-evex-provenance-category-regression.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-int-imm8-exact-intrinsic.test.mjs",
@@ -7046,13 +7061,16 @@
     {
       "path": "tests/machine-effects/x86-long64-closure-matrix.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-long64-control-denominator.test.mjs",
@@ -7067,13 +7085,16 @@
     {
       "path": "tests/machine-effects/x86-long64-extended-state.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-long64-feature-contract.test.mjs",
@@ -7083,13 +7104,16 @@
     {
       "path": "tests/machine-effects/x86-long64-fp-denominator.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-long64-integer-denominator.test.mjs",
@@ -7109,13 +7133,16 @@
     {
       "path": "tests/machine-effects/x86-long64-simd-denominator.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-long64-string-denominator.test.mjs",
@@ -7130,13 +7157,16 @@
     {
       "path": "tests/machine-effects/x86-random.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-shared-register-state.test.mjs",
@@ -12788,13 +12818,16 @@
     {
       "path": "tests/phase6/effects/issue-6133-x87-trusted-terminal-domain.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
+      "lane": "browser",
       "knownFailing": {
         "reason": "found-by-registry-wiring 2026-12-03",
         "owner": "COMMON",
         "expires": "2026-12-17",
         "firstError": "name: 'Error'"
-      }
+      },
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/phase6/effects/issue-8825-x86-evex-owner-provenance.test.mjs",
@@ -16012,13 +16045,7 @@
     {
       "path": "tests/phase8/provenance/switch-render.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: C4-03 public switch rendering carries the existing compatibility-name normalization -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase8/provenance/typed-call-result-history.test.mjs",

@@ -30,7 +30,7 @@ import {
   resolveMainCheckHistory,
 } from '../../tools/validation/red-main-freeze.mjs';
 import { checkOwnerBaselines, ownerForJsPath } from '../../tools/validation/silent-catch-owners.mjs';
-import { classifyResult, isKnownFailingExpired, runRegistry, selectEntries } from '../../tools/validation/run-registry.mjs';
+import { ALLOWED_NODE_FLAGS, checkNeeds, classifyResult, commandForEntry, isKnownFailingExpired, runRegistry, selectEntries } from '../../tools/validation/run-registry.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -747,4 +747,67 @@ test('CI wiring: pr-fast-gate listens to label/edit events and passes --base to 
   const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
   assert.match(fast, /types:\s*\[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
   assert.match(fast, /assert-strength\.mjs --base/);
+});
+
+test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring stays intact', () => {
+  assert.ok(ALLOWED_NODE_FLAGS.has('--experimental-vm-modules'));
+  assert.equal(ALLOWED_NODE_FLAGS.has('--eval'), false);
+  assert.deepEqual(
+    commandForEntry({ path: 'tests/auth/worker-entry-harness.mjs', runner: 'node-script', nodeFlags: ['--experimental-vm-modules'] }).args,
+    ['--experimental-vm-modules', 'tests/auth/worker-entry-harness.mjs'],
+  );
+  assert.deepEqual(
+    commandForEntry({ path: 'tests/example.test.mjs', runner: 'node-test', nodeFlags: ['--experimental-vm-modules'] }).args,
+    ['--experimental-vm-modules', '--test', 'tests/example.test.mjs'],
+  );
+  assert.throws(
+    () => commandForEntry({ path: 'tests/x.mjs', runner: 'node-script', nodeFlags: ['--eval'] }),
+    /disallowed nodeFlags/,
+  );
+  assert.throws(
+    () => commandForEntry({ path: 'cpp/tests/x_native.cpp', runner: 'cpp-native', nodeFlags: ['--experimental-vm-modules'] }),
+    /not supported for runner/,
+  );
+
+  // checkTestRegistry rejects unknown/duplicate/non-array/non-node nodeFlags.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-nodeflags-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'tests/registry'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'tests/sample.test.mjs'), 'import assert from "node:assert"; assert.ok(true);\n');
+    const writeReg = (tests) => fs.writeFileSync(
+      path.join(tmp, 'tests/registry/test.json'),
+      JSON.stringify({ owner: 'TEST', tests }),
+    );
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: ['--eval'] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, false);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /allowlisted/);
+
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: ['--experimental-vm-modules', '--experimental-vm-modules'] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, false);
+
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: [] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, false);
+
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'cpp-native', lane: 'cpp-native', nodeFlags: ['--experimental-vm-modules'] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, false);
+
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: ['--experimental-vm-modules'] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+
+    // userscript-build checkNeeds fails closed until both build outputs exist.
+    assert.deepEqual(checkNeeds(['userscript-build'], tmp), { ok: false, reason: 'SKIP[needs:userscript-build]' });
+    fs.mkdirSync(path.join(tmp, '.runtime-build'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.runtime-build/runtime-secrets.js'), '');
+    assert.deepEqual(checkNeeds(['userscript-build'], tmp), { ok: false, reason: 'SKIP[needs:userscript-build]' });
+    fs.writeFileSync(path.join(tmp, '.runtime-build/standard-runtime.metafile.json'), '{}');
+    assert.deepEqual(checkNeeds(['userscript-build'], tmp), { ok: true, reason: null });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const hostWf = fs.readFileSync(new URL('../../.github/workflows/userscript-host.yml', import.meta.url), 'utf8');
+  assert.match(hostWf, /node tests\/userscript-host\.mjs/);
+  assert.match(hostWf, /node tests\/auth\/build-acceptance\.mjs/);
+  assert.match(hostWf, /'tests\/auth\/build-acceptance\.mjs'/);
+  assert.match(hostWf, /'tests\/userscript-host\.mjs'/);
 });

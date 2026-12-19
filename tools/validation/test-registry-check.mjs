@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isKnownFailingExpired, loadRegistries } from './run-registry.mjs';
+import { ALLOWED_NODE_FLAGS, isKnownFailingExpired, loadRegistries } from './run-registry.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const BASELINE_REL = 'tools/validation/unregistered-tests-baseline.json';
@@ -74,6 +74,15 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
       }
       if (!VALID_RUNNERS.has(entry.runner)) {
         invalidEntries.push(`${reg.file}:${p}: invalid runner "${entry.runner}"`);
+      }
+      if (entry.nodeFlags !== undefined) {
+        if (entry.runner !== 'node-test' && entry.runner !== 'node-script') {
+          invalidEntries.push(`${reg.file}:${p}: nodeFlags is only supported for node runners`);
+        } else if (!Array.isArray(entry.nodeFlags) || entry.nodeFlags.length === 0
+            || entry.nodeFlags.some((f) => typeof f !== 'string' || !ALLOWED_NODE_FLAGS.has(f))
+            || new Set(entry.nodeFlags).size !== entry.nodeFlags.length) {
+          invalidEntries.push(`${reg.file}:${p}: nodeFlags must be a non-empty array of unique allowlisted flags`);
+        }
       }
       if (seen.has(p)) {
         duplicates.push(`${p} (in ${seen.get(p)} and ${reg.file})`);

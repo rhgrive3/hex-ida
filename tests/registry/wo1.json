@@ -1032,13 +1032,7 @@
     {
       "path": "tests/decompiler/general-c-correctness.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: real ARM64 binaries satisfy C-syntax invariants (no dangling/duplicate labels, no .2d/?=/xFFFFFFF8, no scalar subscripts) -- 1/1_clang_O0_g::call_weak_fn failed C syntax:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/humaneval-974-1202-regressions.test.mjs",
