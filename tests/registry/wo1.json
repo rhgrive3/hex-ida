@@ -1129,13 +1129,7 @@
     {
       "path": "tests/decompiler/legacy-pretty-review-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 3. augmentLegacyFpSignature does not misclassify void functions using v0 as scratch or calling bl/blr -- 'str-consumed v0 must remain void, got: double func0(void * a1)'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/legacy-stdlib-arity-and-fp.test.mjs",
@@ -1210,13 +1204,7 @@
     {
       "path": "tests/decompiler/pass5-legacy-fp-postindex.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 1. fcmpe uses 2-operand indices and lowers b.mi/b.pl/b.gt against right operand (idx 658 pattern) -- expected fabd lowered to fabsf:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/pass5-phi-cycle-memo.test.mjs",
