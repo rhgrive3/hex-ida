@@ -4,7 +4,7 @@ export {
   SchedulerCycleError,
   SchedulerDependencyError,
   SchedulerDependencyIdentityError,
-} from './contracts.js';
+} from './lifecycle-events.js';
 
 // P4-7 canonical cutover: there is exactly one production scheduler implementation.
 // Keep the frozen public contract above and re-export the hardened P4-2 implementation.

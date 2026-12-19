@@ -86,7 +86,7 @@ test('lane2-cycles-002: extracted leaf modules preserve exact identities and pri
 
   const schedIndex = await import('../../js/core/scheduler/index.js');
   const schedImpl = await import('../../js/core/scheduler/analysis-scheduler.js');
-  const schedContracts = await import('../../js/core/scheduler/contracts.js');
+  const schedContracts = await import('../../js/core/scheduler/lifecycle-events.js');
   assert.equal(schedIndex.ANALYSIS_PRIORITY, schedContracts.ANALYSIS_PRIORITY);
   assert.equal(schedImpl.ANALYSIS_PRIORITY, schedContracts.ANALYSIS_PRIORITY);
   assert.equal(schedIndex.SchedulerCycleError, schedContracts.SchedulerCycleError);
