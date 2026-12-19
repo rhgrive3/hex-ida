@@ -314,6 +314,10 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len = 0u);
 // reaching-definition scans over decoded words use this predicate.
 bool dec_insn_may_write_gp_reg(const DecInsn& d, uint8_t reg);
 
+// #10016. The unique block returning a saved scalar times a BL result.
+// Supply pre-DCE V0 roots during construction, or recheck the installed root.
+uint32_t scaled_call_return_block(const SsaFunction& fn, const uint32_t* v0_roots = nullptr);
+
 HexStatus build_arm64_ssa(
     hex::Arena& arena,
     const uint32_t* words,

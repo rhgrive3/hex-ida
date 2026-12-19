@@ -1547,7 +1547,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   const uint16_t s_pair = opaque_result && !single_fwd && !fn.ret_is_fp ? joined_stack_s_pair(fn) : 0u;
   const auto* gp_literals = opaque_result && !single_fwd ? guarded_gp_tags(fn) : nullptr;
   JoinedGpTags gp_tags{};
-  const bool keep_s0 = opaque_result && guarded_fcvt_result(fn);
+  const bool scaled_s0 = opaque_result && fn.ret_is_fp && fn.ret_width == 32u &&
+      scaled_call_return_block(fn) != kNoVal;
+  const bool keep_s0 = scaled_s0 || (opaque_result && guarded_fcvt_result(fn));
   const bool joined_result = opaque_result && !single_fwd && (!fn.ret_is_fp || keep_s0) && !fn.hfa_count &&
       in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 && !in.swift_abi &&
       !(in.user_ctx && in.user_ctx->has_ret_type()) &&
@@ -1629,9 +1631,21 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         if (tag.subop == 1u) gp_tags.or_mask |= static_cast<uint8_t>(1u << i);
       }
     }
-    if (keep_s0 && (!table.resume_general || table.resume_bytes != 16u ||
-                    table.count != 1u || !table.sites || table.sites[0].has_proto ||
-                    table.sites[0].ret_only_bound)) return reject_opaque();
+    // #10016, test_scaled_call_result. Only the general X8 planner
+    // preserves scalar spills and all banked call registers in this frame.
+    if (scaled_s0) {
+      if (!table.resume_x8_general || table.resume_stack_receiver ||
+          !table.resume_fp_pair_count || table.resume_result_x1_offset ||
+          !table.sites || table.count < 2u)
+        return reject_opaque();
+      for (uint32_t i = 0u; i < table.count; ++i) {
+        const auto& site = table.sites[i];
+        if (site.has_proto || site.ret_only_bound || site.call_inst_id >= fn.num_insts ||
+            fn.insts[site.call_inst_id].op != OP_CALL) return reject_opaque();
+      }
+    } else if (keep_s0 && (!table.resume_general || table.resume_bytes != 16u ||
+                           table.count != 1u || !table.sites || table.sites[0].has_proto ||
+                           table.sites[0].ret_only_bound)) return reject_opaque();
     bool has_icall_site = joined_has_blr;
     bool all_direct = !joined_has_blr && table.sites;
     if (!has_icall_site && table.sites) {

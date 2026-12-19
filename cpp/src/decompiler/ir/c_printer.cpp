@@ -1209,7 +1209,9 @@ class CPrinter {
     }
     if (opts_.forward_joined_result_keep_s0 &&
         (!opts_.forward_joined_result || opts_.forward_joined_result_keep_x0 ||
-         !func.resume_general || func.resume_bytes != 16u || func.resume_count != 1u ||
+         (func.resume_x8_general
+              ? (!func.resume_fp_pair_count || func.resume_count < 2u || opts_.joined_s_pair_offset)
+              : (!func.resume_general || func.resume_bytes != 16u || func.resume_count != 1u)) ||
          func.ret_type.kind != CTYPE_FLOAT || func.ret_type.ptr_depth ||
          func.ret_type.width_bits != 32u)) {
       declaration_conflict_ = true;
@@ -4120,7 +4122,12 @@ class CPrinter {
         }
       }
       if (opts_.forward_joined_result) {
-        if (opts_.forward_joined_result_keep_x0) {
+        // #10016, test_scaled_call_result. Keep only the helper's
+        // computed S0. Restore all other results from the final BL.
+        if (opts_.forward_joined_result_keep_s0) {
+          emit_c("        \"brk #0\\n2: ldp x0,x1,[sp]\\nldr q1,[sp,#192]\\n"
+                 "ldp q2,q3,[sp,#208]\\nfmov s0,s0\\n\"\n");
+        } else if (opts_.forward_joined_result_keep_x0) {
           emit_c("        \"brk #0\\n2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\n"
                  "ldp q2,q3,[sp,#208]\\n\"\n");
         } else {

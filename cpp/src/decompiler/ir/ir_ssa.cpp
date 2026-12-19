@@ -2472,6 +2472,58 @@ bool is_known_noreturn_symbol(const char* sym, uint32_t len) {
 }
 
 
+// #10016, test_scaled_call_result. In the sole RET block the last BL
+// supplies X0:X1 and Q1..Q3 unchanged. FMUL defines the whole Q0 lane
+// (S0 and zero upper bits). Require both factors in the actual SSA graph.
+uint32_t scaled_call_return_block(const SsaFunction& fn, const uint32_t* v0_roots) {
+  if (!fn.ret_abi_ambiguous || !fn.has_ret_val || fn.hfa_count ||
+      fn.num_call_snaps < 2u || !fn.dec || !fn.blk_end || !fn.blk_start ||
+      !fn.terms || !fn.cfg.reachable_mask || fn.word_count < 6u) return kNoVal;
+  uint32_t b = kNoVal;
+  for (uint32_t i = 0u; i < fn.num_blocks; ++i) {
+    if (!fn.cfg.reachable_mask[i]) continue;
+    if (fn.terms[i].op == TERM_TAILCALL) return kNoVal;
+    if (fn.terms[i].op != TERM_RET) continue;
+    if (b != kNoVal) return kNoVal;
+    b = i;
+  }
+  if (b == kNoVal || fn.blk_end[b] != fn.word_count) return kNoVal;
+  uint32_t end = fn.word_count - 1u;
+  if (fn.dec[end].kind != DEC_RET || fn.dec[end].rn != 30u) return kNoVal;
+  uint32_t restored_fp = 0u;
+  while (end && fn.dec[end - 1u].kind == DEC_LDP) {
+    const auto& d = fn.dec[--end];
+    const bool gp = !d.flags && d.rd >= 19u && d.rm >= 19u && d.rd <= 30u && d.rm <= 30u;
+    const bool fp = d.flags == DEC_FLAG_FP_SIMD && d.rd >= 8u && d.rd <= 15u &&
+                    d.rm >= 8u && d.rm <= 15u;
+    if (d.rn != 31u || d.width != 64u || (!gp && !fp)) return kNoVal;
+    if (fp) restored_fp |= (1u << d.rd) | (1u << d.rm);
+  }
+  if (end < 4u || fn.blk_start[b] > end - 4u || end == fn.word_count - 1u) return kNoVal;
+  const auto* t = fn.dec + (end - 4u);
+  if (t[0].kind != DEC_MEM_LOAD || t[0].flags != DEC_FLAG_FP_SIMD ||
+      t[0].addr_mode != ADDR_UNSIGNED_OFFSET || t[0].width != 32u ||
+      t[0].rd < 8u || t[0].rd > 15u || !(restored_fp & (1u << t[0].rd)) || t[0].rn > 28u ||
+      t[1].kind != DEC_ADD_IMM || t[1].flags || t[1].width != 64u ||
+      t[1].rd != 0u || t[1].rn < 19u || t[1].rn > 28u || t[2].kind != DEC_BL ||
+      t[3].kind != DEC_FP_BINOP || t[3].subop != FP_MUL || t[3].width != 32u ||
+      t[3].rd != 0u || t[3].rn != t[0].rd || t[3].rm != 0u) return kNoVal;
+  const auto id = v0_roots ? v0_roots[b] : fn.terms[b].val;
+  if (id >= fn.num_insts) return kNoVal;
+  const auto& mul = fn.insts[id];
+  if (mul.dead || mul.op != OP_FP_MUL || mul.pc != t[3].pc || mul.width != 32u ||
+      mul.src0 >= fn.num_insts || mul.src1 >= fn.num_insts) return kNoVal;
+  const auto& load = fn.insts[mul.src0];
+  const auto& lane = fn.insts[mul.src1];
+  if (load.dead || load.op != OP_MEM_LOAD || load.pc != t[0].pc || load.width != 32u ||
+      lane.dead || lane.op != OP_CALL_CLOBBER || lane.reg_class != REG_CLASS_VEC ||
+      lane.imm || lane.subop != CLOBBER_FULL || lane.src0 >= fn.num_insts) return kNoVal;
+  const auto& call = fn.insts[lane.src0];
+  if (call.dead || call.op != OP_CALL || call.pc != t[2].pc ||
+      (v0_roots && fn.terms[b].val != lane.src0)) return kNoVal;
+  return b;
+}
+
 HexStatus build_arm64_ssa(
     hex::Arena& arena,
     const uint32_t* words,
@@ -9604,6 +9656,19 @@ HexStatus build_arm64_ssa(
         } else {
           out->ret_gp_x1 = follow_copy_id(single_ret_gp_hi[0]);
         }
+      }
+    }
+    // #10016 (3041), test_scaled_call_result. Keep the multiplication
+    // alive through DCE. The unresolved X0:X1 candidate remains in the
+    // final call bank. No return type has been proved at this stage.
+    if (eff_opts.check_executable_return_abi && !eff_opts.is_swift_abi &&
+        eff_opts.explicit_ret_bank == SsaBuildOptions::ExplicitRetBank::NONE &&
+        out->ret_abi_ambiguous && !out->ret_is_fp) {
+      const uint32_t b = scaled_call_return_block(*out, ret_vec);
+      if (b != kNoVal) {
+        out->ret_is_fp = true;
+        out->ret_width = 32u;
+        out->terms[b].val = ret_vec[b];
       }
     }
     // Label the selected FP candidate after installing its roots. Taking

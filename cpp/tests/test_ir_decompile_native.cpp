@@ -8248,6 +8248,56 @@ static void test_resume_x8_phi_copies() {
   CHECK(!str_contains(res.text, res.text_len, "hex_bank[29] = (uint64_t)(v3);"));
 }
 
+// #10016 (3041). An address PHI supplies the saved S8 load. The
+// final BL's S0 is multiplied while X0:X1 and Q1..Q3 pass through.
+static void test_scaled_call_result() {
+  uint32_t words[] = {
+      0x6dbc23e9u, 0xa90157f6u, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+      0xaa0103f3u, 0xaa0003f4u,  // x19 = x1, x20 = x0
+      enc_bl(0x204), enc_bl(0x208),
+      0xb4000053u, 0xaa1303f4u, 0xaa1403e9u,  // x9 = x19 ? x19 : x20
+      0xbd400128u, 0x91093260u,              // ldr s8,[x9]; add x0,x19,#588
+      enc_bl(0x24c), 0x1e200900u,             // fmul s0,s8,s0
+      0xa9437bfdu, 0xa9424ff4u, 0xa94157f6u, 0x6cc423e9u, enc_ret(),
+  };
+  auto run = [&](bool expect_ok) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "scaled_call";
+    in.name_len = 11u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!expect_ok) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(st == HEX_OK && res.validate.ok);
+    CHECK(str_contains(res.text, res.text_len, "ldp x0,x1,[sp]\\nldr q1,[sp,#192]"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q2,q3,[sp,#208]\\nfmov s0,s0"));
+    CHECK(str_contains(res.text, res.text_len, "hex_resume_3:"));
+    CHECK(str_contains(res.text, res.text_len, "return v12 * v15;"));
+  };
+  run(true);
+  const auto reject = [&](uint32_t i, uint32_t replacement) {
+    const uint32_t saved = words[i];
+    words[i] = replacement;
+    run(false);
+    words[i] = saved;
+  };
+  reject(12, 0xbd400129u);  // load into S9 instead of S8
+  reject(15, 0x1e210900u);  // multiply by the call's S1
+  reject(15, 0x1e200901u);  // overwrite S1
+  reject(16, 0xa94307fdu);  // overwrite X1
+  reject(19, 0x6cc523e9u);  // wrong SP restoration
+}
+
 // #10016, 826. An untyped BL's X0:X1 may be results even when FCVT S0,D0
 // supplies an FP result. The other exit sets S0 to zero and leaves X0 intact.
 static void test_guarded_fcvt_result() {
@@ -8554,6 +8604,7 @@ int main() {
   test_nullable_receiver_dispatch();
   test_joined_call_results_q_copy();
   test_guarded_fcvt_result();
+  test_scaled_call_result();
   test_resume_x8_phi_copies();
   test_joined_call_results_direct_guarded_field();
   test_joined_w0_literal();
