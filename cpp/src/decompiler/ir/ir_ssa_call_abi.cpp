@@ -6333,6 +6333,83 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       const int64_t off = sp.offset_of(local);
       return off == sp.offset_of(load.src0) && off >= base && off <= -save_bytes - 8;
     };
+    // #10016 (2536), test_shared_byte_cursor. A byte is read, passed
+    // to BL, and replaced at exactly the address just read. The pointer
+    // and the limit are selected together from an inline or indirect
+    // descriptor. Prove the zero-trip check, byte step and both PHI
+    // edges. Do not infer a string capacity from the sign of its tag.
+    auto shared_byte_cursor = [&](const IrInst& store) {
+      if (!allow_joined_without_gap || !fn.ret_abi_ambiguous || !fn.terms ||
+          !fn.blk_start || !fn.blk_end || !fn.phi_args || fp_pair_count || is_split_prol ||
+          has_any_tailcall || has_any_self_call || store.block >= fn.num_blocks ||
+          store.mem_bytes != 1u || store.src0 >= fn.num_insts || store.src1 >= fn.num_insts ||
+          fn.word_count < 5u || !fn.dec || fsize - save_bytes < 24) return false;
+      const auto& ptr = fn.insts[store.src0];
+      const auto& call = fn.insts[store.src1];
+      const uint32_t b = store.block, first = fn.blk_start[b];
+      const auto* snap = scratch.call_snap_by_inst
+          ? scratch.call_snap_by_inst[store.src1] : find_snapshot(fn, store.src1);
+      if (ptr.op != OP_PHI || ptr.width != 64u || ptr.block != b || ptr.phi_cnt != 2u ||
+          ptr.phi_off > fn.num_phi_args || ptr.phi_cnt > fn.num_phi_args - ptr.phi_off ||
+          call.op != OP_CALL || call.block != b || !snap || snap->gp[0] >= fn.num_insts ||
+          first > fn.word_count - 5u || fn.blk_end[b] != first + 5u ||
+          call.pc != fn.dec[first + 1u].pc || store.pc != fn.dec[first + 2u].pc)
+        return false;
+      const auto& load = fn.insts[snap->gp[0]];
+      const auto& st = fn.dec[first + 2u];
+      if (load.op != OP_MEM_LOAD || load.block != b || load.pc != fn.dec[first].pc ||
+          load.mem_bytes != 1u || load.src0 != store.src0 ||
+          st.kind != DEC_MEM_STORE || st.addr_mode != ADDR_POST_INDEX ||
+          st.width != 8u || st.rd != 0u || st.imm_s != 1 || st.rn < 19u || st.rn > 28u ||
+          !(seen_saved_regs & (1u << st.rn)) || snap->gp[st.rn] != store.src0) return false;
+      const auto& a = fn.phi_args[ptr.phi_off];
+      const auto& z = fn.phi_args[ptr.phi_off + 1u];
+      const auto& init = a.pred_blk == b ? z : a;
+      const auto& back = a.pred_blk == b ? a : z;
+      if (init.pred_blk >= fn.num_blocks || init.pred_blk == b || back.pred_blk != b ||
+          init.val >= fn.num_insts || back.val >= fn.num_insts) return false;
+      const auto& next = fn.insts[back.val];
+      if (next.op != OP_ADD || next.width != 64u || next.pc != store.pc ||
+          next.src0 != store.src0 || next.src1 >= fn.num_insts ||
+          fn.insts[next.src1].op != OP_CONST || fn.insts[next.src1].imm != 1u) return false;
+      const auto& pre = fn.terms[init.pred_blk];
+      const auto& loop = fn.terms[b];
+      if (pre.op != TERM_COND_FLAG || pre.cond != 0u || pre.succ_false != static_cast<int32_t>(b) ||
+          loop.op != TERM_COND_FLAG || loop.cond != 1u || loop.succ_true != static_cast<int32_t>(b) ||
+          pre.succ_true == static_cast<int32_t>(b) || loop.succ_false == static_cast<int32_t>(b) ||
+          pre.val >= fn.num_insts || loop.val >= fn.num_insts)
+        return false;
+      const auto& entry = fn.insts[pre.val];
+      const auto& again = fn.insts[loop.val];
+      if (entry.op != OP_FLAG_SUB || entry.width != 64u || entry.src0 != init.val ||
+          again.op != OP_FLAG_SUB || again.width != 64u || again.src0 != back.val ||
+          entry.src1 != again.src1 || entry.src1 >= fn.num_insts) return false;
+      const auto& begin = fn.insts[init.val];
+      const auto& end = fn.insts[entry.src1];
+      if (begin.op != OP_SELECT || end.op != OP_SELECT || begin.subop != 11u ||
+          end.subop != begin.subop || end.src0 != begin.src0 ||
+          begin.src0 >= fn.num_insts || begin.src1 >= fn.num_insts ||
+          begin.src2 >= fn.num_insts || !sp.has_offset(begin.src2) || sp.offset_of(begin.src2) != base ||
+          end.src1 >= fn.num_insts || end.src2 >= fn.num_insts) return false;
+      const auto& tag = fn.insts[begin.src0];
+      const auto& indirect_end = fn.insts[end.src1];
+      const auto& local_end = fn.insts[end.src2];
+      if (tag.op != OP_FLAG_SUB || tag.width != 32u || tag.src0 >= fn.num_insts ||
+          tag.src1 >= fn.num_insts || fn.insts[tag.src1].op != OP_CONST || fn.insts[tag.src1].imm ||
+          indirect_end.op != OP_ADD || indirect_end.width != 64u || indirect_end.src0 != begin.src1 ||
+          local_end.op != OP_ADD || local_end.width != 64u || local_end.src0 != begin.src2)
+        return false;
+      const auto& sign = fn.insts[tag.src0];
+      auto field = [&](uint32_t id, int64_t off, uint32_t bytes) {
+        if (id >= fn.num_insts) return false;
+        const auto& v = fn.insts[id];
+        return v.op == OP_MEM_LOAD && v.mem_bytes == bytes && !v.mem_flags &&
+               v.src0 < fn.num_insts && sp.has_offset(v.src0) && sp.offset_of(v.src0) == base + off;
+      };
+      return sign.op == OP_SEXT && sign.imm == 8u && sign.src0 == local_end.src1 &&
+             field(sign.src0, 23, 1u) && field(begin.src1, 0, 8u) && field(indirect_end.src1, 8, 8u);
+    };
+    bool has_shared_byte_cursor = false;
     bool stores_frame_pointer = false;
     bool uses_loaded_pointer = false;
     bool no_caller_stack = true;
@@ -6367,6 +6444,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (sp.is_derived(v.src1) && (!sp.has_offset(v.src1) || sp.offset_of(v.src1) >= 0))
           no_caller_stack = false;
         if (!sp.is_derived(v.src0) || is_prol_store) continue;
+        if (!sp.has_offset(v.src0) && !has_shared_byte_cursor && shared_byte_cursor(v)) {
+          // Keep the original SP and the actual save area. Even a large
+          // tag must address the same byte as the input machine code.
+          // This disables every additional stack spill in the printer.
+          no_caller_stack = false;
+          has_shared_byte_cursor = true;
+          continue;
+        }
         if (!sp.has_offset(v.src0) && local_or_loaded_store(v.src0, v.mem_bytes)) {
           uses_loaded_pointer = true;
           continue;
@@ -6405,7 +6490,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     // Reject frame addresses smuggled into the pointer arm by a spill,
     // including stores outside the immediate predecessor blocks.
-    if (uses_loaded_pointer && stores_frame_pointer) return 0u;
+    if ((uses_loaded_pointer || has_shared_byte_cursor) && stores_frame_pointer) return 0u;
     if (no_caller_stack && fn.terms) {
       for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
         if (fn.terms[b].op == TERM_RET && fn.terms[b].val != kNoVal &&

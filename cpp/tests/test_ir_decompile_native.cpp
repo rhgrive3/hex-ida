@@ -8040,6 +8040,61 @@ static void test_joined_call_results_direct_guarded_field() {
   }
 }
 
+// PR #10016 (2536). The same tagged range feeds the initial zero-trip
+// check, the cursor PHI and the backedge after a byte transformation.
+static void test_shared_byte_cursor() {
+  uint32_t words[] = {
+      0xd10183ffu, 0xa90357f6u, 0xa9044ff4u, 0xa9057bfdu, 0x910143fdu, 0xaa0003f3u,
+      0xf9400800u, 0xeb01001fu, 0x54000841u, 0x97ea19adu, 0xaa0003e1u, 0x910063e0u,
+      0x97b81790u, 0x910003f5u, 0x910003e8u, 0x910063e0u, 0x97ffff34u, 0x39405feau,
+      0x13001d49u, 0xa9402fe8u, 0x8b0b010bu, 0x8b0a02aau, 0x7100013fu, 0x9a8ab174u,
+      0x9a95b115u, 0xeb1402bfu, 0x54000100u, 0x39c002a0u, 0x94509064u, 0x380016a0u,
+      0xeb1402bfu, 0x54ffff81u, 0x39405fe9u, 0xf94003e8u, 0x13001d29u, 0x7100013fu,
+      0x910003f4u, 0x9a94b100u, 0x52800001u, 0x52800102u, 0x97ba08e4u, 0xaa0003e1u,
+      0x910003e0u, 0x97b85d05u, 0xf9400a60u, 0x39c05fe8u, 0xf94003e9u, 0x7100011fu,
+      0x9a94b121u, 0x97ea1972u, 0x39405fe8u, 0x13001d09u, 0xf94007eau, 0x7100013fu,
+      0x9a88b148u, 0xb5000088u, 0xf9401269u, 0x5280002au, 0x3903512au, 0xf100011fu,
+      0x1a9f17e1u, 0xf9401a60u, 0xf9400008u, 0xf9405108u, 0x52800022u, 0xd63f0100u,
+      0x39c05fe8u, 0x36f80068u, 0xf94003e0u, 0x94508fc6u, 0x39c0bfe8u, 0x36f80068u,
+      0xf9400fe0u, 0x94508fc2u, 0xa9457bfdu, 0xa9444ff4u, 0xa94357f6u, 0x910183ffu,
+      0xd65f03c0u, 0xaa0003f3u, 0x14000007u, 0x14000001u, 0xaa0003f3u, 0x39c05fe8u,
+      0x36f80068u, 0xf94003e0u, 0x94508fb5u, 0x39c0bfe8u, 0x36f80068u, 0xf9400fe0u,
+      0x94508fb1u, 0xaa1303e0u, 0x94508d8du,
+  };
+  auto run = [&](IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x1011fed18ULL;
+    in.name = "shared_byte_cursor";
+    in.name_len = 18u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+  IrV2Result res{};
+  CHECK(run(res) == HEX_OK && res.validate.ok && res.text);
+  const std::string text(res.text, res.text_len);
+  CHECK(text.find("sub sp, sp, #80") != std::string::npos);
+  CHECK(text.find("hex_resume_4:") != std::string::npos);
+  CHECK(text.find("*(uint8_t*)") != std::string::npos);
+  auto reject = [&](unsigned index, uint32_t replacement) {
+    const auto saved = words[index];
+    words[index] = replacement;
+    IrV2Result bad{};
+    CHECK(run(bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+    words[index] = saved;
+  };
+  reject(29u, 0x380026a0u); // step by two
+  reject(29u, 0x780016a0u); // store a halfword
+  reject(23u, 0x9a8aa174u); // end uses GE, start uses LT
+  reject(26u, 0x54000101u); // reversed zero-trip guard
+  reject(30u, 0xeb1302bfu); // compare the cursor against a different register
+}
+
 // #10016 (1520). An unaligned record tail overlaps the preceding pair.
 // The LDP's second result is the Swift receiver even when ordinary DCE
 // sees only the BLR target. The earlier single-pair negative stays closed.
@@ -8989,6 +9044,7 @@ int main() {
   test_joined_stack_s_pair();
   test_preserved_error_carrier();
   test_forwarded_receiver_result();
+  test_shared_byte_cursor();
   test_receiver_record_tail();
   test_nullable_receiver_dispatch();
   test_joined_call_results_q_copy();
