@@ -862,12 +862,45 @@ test('WO-2 lane1: suiteHost validation fails closed and preserves expired knownF
       JSON.stringify({ owner: 'TEST', tests }),
     );
 
-    // Reject commented-out fake import
+    // Reject commented-out fake import and string-literal spoofed import
     writeReg([
       { path: 'tests/group/other.mjs', runner: 'node-script', lane: 'pr-fast' },
       { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/other.mjs' },
     ]);
     assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /does not import/);
+
+    fs.writeFileSync(path.join(tmp, 'tests/group/spoof.mjs'), 'const s = "from \'./sub.test.mjs\'";\nconst t = `import("./sub.test.mjs")`;\nconsole.log(s, t);\n');
+    writeReg([
+      { path: 'tests/group/spoof.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/spoof.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /does not import/);
+
+    // Accept real bare side-effect import even after a string containing // or /*
+    fs.writeFileSync(path.join(tmp, 'tests/group/bare.mjs'), 'const u = "https://example.com/*x*/";\nimport "./sub.test.mjs";\nconsole.log(u);\n');
+    writeReg([
+      { path: 'tests/group/bare.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/bare.mjs' },
+    ]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+
+    // Reject knownFailing host and mismatched needs
+    writeReg([
+      {
+        path: 'tests/group/host.mjs',
+        runner: 'node-script',
+        lane: 'pr-fast',
+        knownFailing: { reason: 'broken host', owner: 'TEST', expires: '2099-01-01' },
+      },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /cannot be marked knownFailing/);
+
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast', needs: ['clang'] },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /needs must match/);
 
     // Reject cross-directory host
     writeReg([

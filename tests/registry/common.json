@@ -18020,7 +18020,8 @@
     {
       "path": "tests/semantic-v2/current-corpus-group.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "serial": true
     },
     {
       "path": "tests/semantic-v2/differential-harness.test.mjs",
@@ -18035,7 +18036,8 @@
     {
       "path": "tests/semantic-v2/integration-current-corpus.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "serial": true
     },
     {
       "path": "tests/semantic-v2/integration-decoder-identity.test.mjs",

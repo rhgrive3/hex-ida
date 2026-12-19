@@ -111,8 +111,92 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
       if (p && !entriesByPath.has(p)) entriesByPath.set(p, { entry, file: reg.file });
     }
   }
-  const stripJsComments = (src) => src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
-  const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const extractRelativeImportSpecifiers = (src) => {
+    const tokens = [];
+    let i = 0;
+    const n = src.length;
+    const readQuoted = (quote) => {
+      let out = '';
+      i += 1;
+      while (i < n) {
+        const ch = src[i];
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === quote) { i += 1; return out; }
+        out += ch;
+        i += 1;
+      }
+      return out;
+    };
+    while (i < n) {
+      const ch = src[i];
+      const next = src[i + 1];
+      if (ch === '/' && next === '/') {
+        i += 2;
+        while (i < n && src[i] !== '\n') i += 1;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        tokens.push({ type: 'string', value: readQuoted(ch) });
+        continue;
+      }
+      if (ch === '`') {
+        // Treat template literal contents as opaque so embedded text cannot spoof imports.
+        i += 1;
+        while (i < n) {
+          if (src[i] === '\\') { i += 2; continue; }
+          if (src[i] === '`') { i += 1; break; }
+          i += 1;
+        }
+        tokens.push({ type: 'other', value: '`' });
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j += 1;
+        tokens.push({ type: 'ident', value: src.slice(i, j) });
+        i = j;
+        continue;
+      }
+      if (/\s/.test(ch)) { i += 1; continue; }
+      tokens.push({ type: 'punct', value: ch });
+      i += 1;
+    }
+    const specs = new Set();
+    for (let k = 0; k < tokens.length; k += 1) {
+      const tok = tokens[k];
+      const prev = tokens[k - 1];
+      const isMember = prev?.type === 'punct' && prev.value === '.';
+      if (tok.type === 'ident' && !isMember && tok.value === 'import') {
+        const t1 = tokens[k + 1];
+        const t2 = tokens[k + 2];
+        const t3 = tokens[k + 3];
+        // Bare side-effect import: import './sub.test.mjs'
+        if (t1?.type === 'string') specs.add(t1.value);
+        // Dynamic import: import('./sub.test.mjs')
+        else if (t1?.type === 'punct' && t1.value === '(' && t2?.type === 'string' && t3?.type === 'punct' && t3.value === ')') {
+          specs.add(t2.value);
+        }
+      } else if (tok.type === 'ident' && !isMember && tok.value === 'from') {
+        const t1 = tokens[k + 1];
+        // Static import/export ... from './sub.test.mjs' (must not follow string/literal directly)
+        if (t1?.type === 'string' && prev && (prev.type === 'ident' || prev.value === '}' || prev.value === '*')) {
+          specs.add(t1.value);
+        }
+      }
+    }
+    return specs;
+  };
+  const sameNeeds = (a, b) => {
+    const sa = [...new Set(Array.isArray(a) ? a : [])].sort(cmp);
+    const sb = [...new Set(Array.isArray(b) ? b : [])].sort(cmp);
+    return sa.length === sb.length && sa.every((v, idx) => v === sb[idx]);
+  };
   for (const reg of regs) {
     for (const entry of reg.tests) {
       if (entry.suiteHost === undefined) continue;
@@ -135,12 +219,15 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
           invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" lane "${hostRec.entry.lane}" must match "${entry.lane}"`);
         } else if (hostRec.entry.suiteHost !== undefined) {
           invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" cannot chain to another suiteHost`);
+        } else if (hostRec.entry.knownFailing) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" cannot be marked knownFailing`);
+        } else if (!sameNeeds(hostRec.entry.needs, entry.needs)) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" needs must match entry needs`);
         } else {
-          const base = escapeRegExp(path.posix.basename(p));
-          const hostSrc = stripJsComments(fs.readFileSync(hostAbs, 'utf8'));
-          const importRe = new RegExp(`(?:\\bimport\\s*\\(\\s*['"]\\./${base}['"]\\s*\\)|\\bfrom\\s+['"]\\./${base}['"])`);
-          if (!importRe.test(hostSrc)) {
-            invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" does not import ./${path.posix.basename(p)}`);
+          const expectedSpec = `./${path.posix.basename(p)}`;
+          const specs = extractRelativeImportSpecifiers(fs.readFileSync(hostAbs, 'utf8'));
+          if (!specs.has(expectedSpec)) {
+            invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" does not import ${expectedSpec}`);
           }
         }
       }
