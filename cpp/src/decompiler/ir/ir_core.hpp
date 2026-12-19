@@ -328,6 +328,17 @@ enum IrMemFlags : uint8_t {
 enum IrCallArgFlags : uint16_t {
   IR_CALL_ARG_UNPROTOTYPED_WIDE = 1u << 0u,
   IR_CALL_CLOBBER_RET_VAL = 1u << 1u,
+  IR_CALL_BEFORE_DYNAMIC_ESCAPE = 1u << 4u,
+  IR_CALL_ARG_MISSING_WIDE = 1u << 6u,
+  IR_CALL_SAVED_RECEIVER = 1u << 7u,  // Matched X20 writeback pair, pass the loaded receiver separately.
+};
+
+// Store-specific extended flags share IrInst::call_arg_flags storage.
+// Keep bit values distinct from IrCallArgFlags; mem_flags is already full.
+enum IrExtendedMemFlags : uint16_t {
+  IR_MEM_PROLOGUE_CALLEE_SAVE = 1u << 2u,         // Proven ABI prologue callee-save (Call-ABI only; not C-elidable)
+  IR_MEM_PRE_ESCAPE_SAVE = 1u << 5u,  // ABI-only bound at IR_CALL_BEFORE_DYNAMIC_ESCAPE calls
+  // Bit 3 reserved: a forward-only escape bound is not a C-elision proof.
 };
 
 struct IrInst {
@@ -366,6 +377,29 @@ struct IrInst {
 struct PhiArg {
   uint32_t pred_blk;
   uint32_t val;
+};
+
+// Per-block FP roots. Only a nonzero hfa_count authorizes a typed
+// homogeneous return. Other candidates are for annotated display.
+struct FpReturnCandidates {
+  uint32_t ids[4];
+  uint8_t count;
+  uint8_t width;
+
+  template <typename Resolve>
+  bool canonicalize(Resolve resolve) {
+    bool changed = false;
+    for (uint32_t i = 0u; i < count && i < 4u; ++i) {
+      const uint32_t r = resolve(ids[i]);
+      if (ids[i] != r) { ids[i] = r; changed = true; }
+    }
+    return changed;
+  }
+
+  template <typename Visit>
+  void for_each(Visit visit) const {
+    for (uint32_t i = 0u; i < count && i < 4u; ++i) visit(ids[i]);
+  }
 };
 
 struct BlockTerm {

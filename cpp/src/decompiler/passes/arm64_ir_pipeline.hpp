@@ -8,6 +8,9 @@
 
 namespace hex::decompiler::passes {
 
+HexStatus infer_arm64_leaf_proto(hex::Arena& scratch, UserDecompileContext& ctx, uint64_t addr,
+                                 const uint32_t* words, uint32_t word_count);
+
 void set_ir_pipeline_scratch_arena(hex::Arena* scratch);
 
 // Resolve an exact known C/POSIX library call prototype by symbol name

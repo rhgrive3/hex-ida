@@ -632,6 +632,8 @@ void assign_ir_names(
             ? static_cast<uint16_t>(copy_str(cent.name, kIrCallSymbolCap, user_sym, ulen))
             : sanitize_sym(user_sym, ulen, cent.name, kIrCallSymbolCap);
         cent.from_user_ctx = 1u;
+        cent.exact_identifier = is_valid_c_ident(user_sym, ulen) &&
+            str_eq(user_sym, ulen, cent.name, cent.name_len);
       } else {
         uint32_t til_slen = 0u;
         const char* til_sym = (addr != 0ULL) ? lookup_til_addr_sym(til_syms, addr, &til_slen) : nullptr;
@@ -640,6 +642,8 @@ void assign_ir_names(
               ? static_cast<uint16_t>(copy_str(cent.name, kIrCallSymbolCap, til_sym, til_slen))
               : sanitize_sym(til_sym, til_slen, cent.name, kIrCallSymbolCap);
           cent.from_til = 1u;
+          cent.exact_identifier = is_valid_c_ident(til_sym, til_slen) &&
+              str_eq(til_sym, til_slen, cent.name, cent.name_len);
           out_table->til_name_count++;
         } else if (ins.op != OP_ADDR_GLOBAL && cfg.func_addr != 0ULL && addr == cfg.func_addr &&
                    out_table->func_name_len > 0u && func_name_is_c_ident &&

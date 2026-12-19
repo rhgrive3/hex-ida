@@ -83,6 +83,8 @@ struct IrType {
 // Parse a C type string (e.g. from user_context or DWARF) into an IrType.
 // Returns IrType::unknown() when empty or unrecognized (G9).
 IrType parse_c_type(const char* type_str, uint32_t len);
+// Target ABI-aware scalar long double recognition; 0 keeps generic behavior.
+IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bits);
 IrType parse_c_type(const char* type_cstr);
 
 // Convert a canonical 32-bit HexTypeId (with optional TilView lookup) into IrType.
