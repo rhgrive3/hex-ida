@@ -21,9 +21,9 @@ import {
   parseAppleCodeSignature,
 } from './code-signature.js';
 import {
+  DYLD_CACHE_ARCHITECTURES,
   DYLD_CACHE_MAPPING_SIZE,
   DYLD_SHARED_CACHE_SCHEMA,
-  SUPPORTED_CACHE_ARCHITECTURES,
   authoritativeDyldSharedCacheBase,
   dyldCacheAuthority,
   nonEmptyIdentity,
@@ -54,7 +54,7 @@ const ISSUED_LANGUAGE_RESULTS = new WeakMap();
 
 export const APPLE_KNOWLEDGE_FORMAT_MATRIX = deepFreeze({
   version: APPLE_KNOWLEDGE_MATRIX_VERSION,
-  dyldCache: { headers: ['dyld_v1'], architectures: [...SUPPORTED_CACHE_ARCHITECTURES].sort(), mappingRecordBytes: DYLD_CACHE_MAPPING_SIZE },
+  dyldCache: { headers: ['dyld_v1'], architectures: [...DYLD_CACHE_ARCHITECTURES], mappingRecordBytes: DYLD_CACHE_MAPPING_SIZE },
   chainedFixups: {
     versions: [0],
     importFormats: [1, 2, 3],

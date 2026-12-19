@@ -19,8 +19,7 @@ export class SchedulerDependencyError extends Error {
    * @param {any} cause
    */
   constructor(artifactId, cause) {
-    const message = cause && typeof cause === 'object' && 'message' in cause ? cause.message : cause;
-    super(`Dependency failed for ${artifactId}: ${String(message)}`);
+    super(`Dependency failed for ${artifactId}: ${String(cause?.message || cause)}`);
     this.name = 'SchedulerDependencyError';
     this.code = 'artifact-dependency-failed';
     this.artifactId = artifactId;

@@ -11,7 +11,10 @@ const MAX_DYLD_CACHE_MAPPINGS = 4096;
 const DYLD_CACHE_IMAGE_INFO_SIZE = 32;
 const MAX_DYLD_CACHE_IMAGES = 65536;
 const MAX_APPLE_IDENTITY_BYTES = 64 * 1024 * 1024;
-export const SUPPORTED_CACHE_ARCHITECTURES = new Set(['arm64', 'arm64e', 'arm64_32', 'x86_64', 'x86_64h']);
+// Kept private so external callers cannot mutate parseDyldSharedCache's
+// supported-architecture allowlist (regression ID: lane2-dyld-arch-immutable).
+const SUPPORTED_CACHE_ARCHITECTURES = new Set(['arm64', 'arm64e', 'arm64_32', 'x86_64', 'x86_64h']);
+export const DYLD_CACHE_ARCHITECTURES = Object.freeze([...SUPPORTED_CACHE_ARCHITECTURES].sort());
 const ISSUED_DYLD_CACHES = new WeakMap();
 
 /**
