@@ -887,6 +887,21 @@ static void test_atomic_cas_fail_closed_and_diag() {
     assert(contains(res.printed, "__atomic_compare_exchange_n("));
   }
 
+  // __cas_exp_3 name collision must pick suffix __cas_exp_3_1 with unhandled_op_count == 0.
+  {
+    IrInst insts[8]{};
+    make_cas_base(insts);
+    IrCBackendConfig c{};
+    c.naming.default_func_name = "__cas_exp_3";
+    c.naming.default_func_name_len = 11u;
+    const auto res = run_cas(insts, 4u, 3u, c);
+    assert(res.ok && res.unhandled_op_count == 0u && validate_ir_v2_c_output(res).ok);
+    assert(!res.func_ast.diagnostic_unsupported_calls);
+    assert(!contains(res.printed, "uint64_t __cas_exp_3;"));
+    assert(contains(res.printed, "__cas_exp_3_1"));
+    assert(contains(res.printed, "__atomic_compare_exchange_n("));
+  }
+
   // Unused malformed CAS (REG_CLASS_MEM, result not read) still fails closed.
   {
     IrInst insts[8]{};
