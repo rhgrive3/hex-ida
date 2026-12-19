@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Shared token registry for taint query results.
  *
@@ -14,13 +15,22 @@ import { isExecutionResult } from '../memory/execution-snapshot.js';
 
 const issued = new WeakMap();
 
-/** Internal producer hook used by query/taint.js to bind result lifecycle state. */
+/**
+ * Internal producer hook used by query/taint.js to bind result lifecycle state.
+ * @param {any} result
+ * @param {any} lifecycle
+ */
 export function issueTaintQueryResult(result, lifecycle) {
   issued.set(result, lifecycle);
   return result;
 }
 
-/** Verify that a taint query result was issued by queryTaint and remains fresh. */
+/**
+ * Verify that a taint query result was issued by queryTaint and remains fresh.
+ * @param {any} result
+ * @param {any} [identity]
+ * @param {any} [modelIdentity]
+ */
 export function isTaintQueryResult(result, identity, modelIdentity) {
   const state = issued.get(result);
   if (!state) return false;
