@@ -78,9 +78,14 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
     totalBytes += b.length;
   }
 
-  // Reserve reasonable output buffers while leaving scratch headroom for internal analysis arrays
+  // Reserve output buffers bounded by the fixed 8 MiB shared scratch arena,
+  // leaving headroom for input buffers and internal C++ analysis arrays.
+  const SCRATCH_ARENA_BYTES = 8 * 1024 * 1024;
   const outLineCap = Math.max(len * 2 + 16, 64);
-  const outTextCap = Math.min(384 * 1024, Math.max(totalBytes * 3 + 4096, 32768));
+  const fixedScratchBytes = Math.max(totalBytes, 1) + len * 12 + outLineCap * 16 + 256;
+  const internalHeadroom = Math.max(512 * 1024, totalBytes + len * 64);
+  const maxOutTextCap = Math.max(32768, SCRATCH_ARENA_BYTES - fixedScratchBytes - internalHeadroom);
+  const outTextCap = Math.min(maxOutTextCap, Math.max(totalBytes * 3 + 4096, 32768));
 
   try {
   ex.hex_engine_scratch_reset();
@@ -196,10 +201,24 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
         outLines[i] = text;
       } else {
         let outObj = orig.text === text ? orig : { ...orig, text };
-        const mulM = / \/\* ×(\d+) \*\/$/.exec(text);
+        // A display suffix is not proof of a merge. The duplicate formatter
+        // appends it to an unchanged placeholder only when folding is enabled.
+        const mulM = (flags & HEX_CV_FLAG_COLLAPSE_DUP_ASM) ? / \/\* ×(\d+) \*\/$/.exec(text) : null;
         if (mulM && orig.text !== text) {
+          const baseText = text.slice(0, mulM.index);
+          const baseTrimmed = baseText.trim();
           const count = Number(mulM[1]);
-          if (count > 1 && origIdx + count <= len) {
+          if (count > 1 && orig.text === baseText && /^__asm\("semantic-v2[^"]*"\);$/.test(baseTrimmed)) {
+            // Generated captions do not delimit a group. A second output
+            // carrying the very same source index does.
+            let nextOrigIdx = len;
+            for (let ni = i + 1; ni < outCount; ni++) {
+              const nBase = outLinesPtr + ni * 16;
+              const nFlags = outDv.getUint8(nBase + 15);
+              if (nFlags & HEX_CV_OUT_SYNTHETIC) continue;
+              const nOrig = outDv.getInt32(nBase + 0, true);
+              if (nOrig >= origIdx && nOrig < len) { nextOrigIdx = nOrig; break; }
+            }
             const addrList = [];
             const addrSeen = new Set();
             const rowList = [];
@@ -214,17 +233,40 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
               const k = String(r);
               if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
             };
-            for (let k = origIdx; k < origIdx + count; k++) {
+            const matchedIdxs = [];
+            for (let k = origIdx; k < nextOrigIdx && matchedIdxs.length < count; k++) {
               const it = lines[k];
               if (!it || typeof it !== 'object') continue;
+              if (getLineText(it).trim() !== baseTrimmed) continue;
+              matchedIdxs.push(k);
               if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
               addAddr(it.addr);
               if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
               addRow(it.row);
             }
-            if (addrList.length > 0 || rowList.length > 0) {
-              const prevSrc = (outObj.source && typeof outObj.source === 'object') ? outObj.source : {};
-              outObj = { ...outObj, source: { ...prevSrc, addresses: addrList, rows: rowList } };
+            if (matchedIdxs.length > 1) {
+              // #9993: prior display passes may already have grouped the
+              // origins. Local positions are only a fallback for labelled
+              // lines without explicit positions, not a replacement for them.
+              const positions = new Set();
+              const addPosition = (p) => {
+                if (Number.isInteger(p) && p >= 0) positions.add(p);
+              };
+              for (const k of matchedIdxs) {
+                const line = lines[k];
+                if (Array.isArray(line._origIdxs)) line._origIdxs.forEach(addPosition);
+                addPosition(line._origIdx);
+              }
+              if (addrList.length || rowList.length) {
+                const prevSrc = (outObj.source && typeof outObj.source === 'object') ? outObj.source : {};
+                outObj = {
+                  ...outObj,
+                  _origIdxs: positions.size ? [...positions] : matchedIdxs,
+                  source: { ...prevSrc, addresses: addrList, rows: rowList },
+                };
+              } else if (positions.size) {
+                outObj = { ...outObj, _origIdxs: [...positions] };
+              }
             }
           }
         }

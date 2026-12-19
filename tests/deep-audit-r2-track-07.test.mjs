@@ -121,3 +121,27 @@ test('R2-T7-2: adaptManagedImage(jvm) prefixes functions, symbols, and exports w
   assert.equal(synthetic.functions[0].name, 'LegacyFixture.run');
   assert.equal(synthetic.exports[0].name, 'LegacyFixture.run');
 });
+
+test('#9993 [349]: managed metadata reports the width of declared and imported memory', () => {
+  const memory = addressType => ({ addressType });
+  const importMemory = addressType => ({ desc: { kind: 2, limits: { addressType } } });
+  for (const [metadata, width] of [
+    [{}, 32],
+    [{ memories: [memory('i32')], imports: [importMemory('i32')] }, 32],
+    [{ memories: [memory('i32'), memory('i64')] }, 64],
+    [{ imports: [importMemory('i64')] }, 64],
+    [{ imports: [{ desc: { kind: 2, addressType: 'i64' } }] }, 64],
+    [{ imports: [{ desc: { kind: 1, limits: { addressType: 'i64' } } }] }, 32],
+  ]) {
+    const image = adaptManagedImage(metadata, { frontendId: 'wasm', fileSize: 0 });
+    assert.deepEqual([image.arch, image.bits, image.platform], ['wasm' + width, width, 'wasm']);
+  }
+});
+
+test('#9993 [349]: missing or non-record managed metadata is rejected', () => {
+  for (const input of [null, undefined, [], 42]) {
+    // The historical and current implementations give this TypeError
+    // different diagnostic text; the adapter API promises rejection.
+    assert.throws(() => adaptManagedImage(input, { frontendId: 'wasm', fileSize: 0 }), TypeError);
+  }
+});

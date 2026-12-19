@@ -398,11 +398,14 @@ export function parseCilLocalVarSignature(blob, typeDefOrRefRowCounts = null) {
   const locals = [];
   for (let index = 0; index < count.value; index++) {
     pos = consumeCustomMods(blob, pos, code, typeDefOrRefRowCounts);
+    let constrained = false;
     while (blob[pos] === 0x45) { // PINNED
+      constrained = true;
       pos += 1;
       pos = consumeCustomMods(blob, pos, code, typeDefOrRefRowCounts);
     }
     if (blob[pos] === 0x16) { // TYPEDBYREF
+      if (constrained) fail(code);
       locals.push(stackType('typed-reference'));
       pos += 1;
       continue;

@@ -27,8 +27,10 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
   if (!app?.analysisQueries) return [];
   const q = String(query || '').trim().toLowerCase();
   if (signal?.aborted) throw abortError();
-  const addressMatch = /^sub_?([0-9a-f]+)$/i.exec(q);
-  const filter = addressMatch ? { address:BigInt('0x' + addressMatch[1]) } : (q ? { text:q } : {});
+  const addressMatch = /^(?:0x([0-9a-f]+)|sub_(?=[0-9a-f]*[0-9])([0-9a-f]+))$/i.exec(q);
+  const matchedHex = addressMatch ? (addressMatch[1] || addressMatch[2]) : null;
+  const filter = matchedHex ? { address:BigInt('0x' + matchedHex) } : (q ? { text:q } : {});
+  const ambiguousLabel = !matchedHex && /^sub_[a-f]+$/i.test(q) ? BigInt('0x' + q.slice(4)) : null;
   let result;
   // Lazy function discovery can advance the canonical identity during the
   // first query. Re-snapshot once; never display or accept the stale result.
@@ -37,7 +39,22 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
     const snapshot = await app.analysisQueries.snapshot({ signal });
     if (signal?.aborted) throw abortError();
     try {
-      result = await app.analysisQueries.functions(snapshot, filter, { offset, limit }, { signal });
+      let resolvedFilter = filter;
+      if (ambiguousLabel !== null) {
+        const exact = { text:q, exactName:true };
+        const first = await app.analysisQueries.functions(snapshot, exact, { offset:0, limit:1 }, { signal });
+        if (signal?.aborted) throw abortError();
+        if (Array.isArray(first?.value) && first.value.some(row => String(row?.name || '').toLowerCase() === q)) {
+          resolvedFilter = exact;
+        } else {
+          const byAddress = await app.analysisQueries.functions(snapshot, { address:ambiguousLabel }, { offset:0, limit:1 }, { signal });
+          if (signal?.aborted) throw abortError();
+          if (byAddress?.value?.length) resolvedFilter = { address:ambiguousLabel };
+        }
+      }
+      // Resolve the query before applying the requested page; the canonical
+      // adapter produces matching page metadata, including off-end pages.
+      result = await app.analysisQueries.functions(snapshot, resolvedFilter, { offset, limit }, { signal });
       if (signal?.aborted) throw abortError();
       break;
     } catch (error) {
@@ -46,10 +63,25 @@ export async function queryFunctions(app, query, { signal, offset = 0, limit = 2
       if (attempt || !isStale) throw error;
     }
   }
-  const rows = (result?.value || []).map((row) => {
-    const addr = BigInt(row.address ?? row.startAddress ?? row.start ?? row.id);
-    return { addr, name:row.name || `sub_${addr.toString(16).toUpperCase()}`, size:row.size ?? null };
-  });
+  const rows = [];
+  const rawRows = Array.isArray(result?.value) ? result.value : [];
+  let invalidRows = result?.value != null && !Array.isArray(result.value);
+  for (const row of rawRows) {
+    const addr = toBigAddr(row?.address ?? row?.startAddress ?? row?.start ?? row?.id);
+    if (addr == null) { invalidRows = true; continue; }
+    rows.push({ addr, name:row.name || `sub_${addr.toString(16).toUpperCase()}`, size:row.size ?? null });
+  }
+  // #9993: malformed rows must not crash the list or falsely attest a complete page.
+  if (invalidRows) {
+    const completeness = result?.completeness ?? result?.status?.completeness;
+    result = {
+      ...result,
+      completeness: completeness === 'complete' || !completeness ? 'partial' : completeness,
+      status: { ...result?.status, completeness: completeness === 'complete' || !completeness ? 'partial' : completeness,
+        reason: result?.status?.reason || 'invalid-function-row' },
+      page: result?.page ? { ...result.page, returned: rows.length, total: null } : null,
+    };
+  }
   let alreadySorted = true;
   for (let i = 1; i < rows.length; i++) {
     if (rows[i - 1].addr > rows[i].addr) { alreadySorted = false; break; }
@@ -69,42 +101,107 @@ function sizeNumOf(size) {
   return Number.isFinite(n) && n >= 0 ? n : -1;
 }
 
+function toBigAddr(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!/^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$/.test(trimmed)) return null;
+    const neg = trimmed.startsWith('-');
+    const body = neg || trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+    const mag = BigInt(body);
+    return neg ? -mag : mag;
+  }
+  return null;
+}
+
+function isAddrList(value) {
+  // #9993 batch 5: DataView has no indexed elements or length. Fall back to
+  // the canonical query instead of returning a false empty, complete list.
+  return Array.isArray(value) || (ArrayBuffer.isView(value) && typeof value.length === 'number');
+}
+
+// #9993: rows [3,5,9,12] may have labels [3,5,12,9]. Check the unswept
+// suffix only on the first gap. A fully matched list needs no extra pass.
+async function hasOutOfOrderLabel(addrs, from, signal) {
+  let previous = toBigAddr(addrs[from]);
+  for (let i = from + 1; i < addrs.length; i++) {
+    if ((i & (YIELD_EVERY - 1)) === 0) await yieldControl(signal);
+    const current = toBigAddr(addrs[i]);
+    if (current == null) continue;
+    if (previous != null && current < previous) return true;
+    previous = current;
+  }
+  return false;
+}
+
 async function getFunctionSearchIndex(symbols, signal) {
   const gen = symbols.gen ?? 0;
   const cached = functionSearchCache.get(symbols);
   if (cached && cached.gen === gen) return cached.entries;
 
-  const funcs = symbols.funcs;
+  const funcs = isAddrList(symbols.funcs) ? symbols.funcs : [];
   const n = funcs.length;
-  const addrs = symbols.addrs || [];
-  const symNames = symbols.names || [];
+  const addrs = isAddrList(symbols.addrs) ? symbols.addrs : [];
+  const symNames = Array.isArray(symbols.names) ? symbols.names : [];
   const m = addrs.length;
   const renames = symbols.renames instanceof Map ? symbols.renames : null;
   const hasRenames = Boolean(renames && renames.size > 0);
   const renameByBig = hasRenames ? normalizeAddrMap(renames) : null;
   const hasFnEnd = typeof symbols._functionEnd === 'function';
-  const funcEnds = symbols.funcEnds || null;
+  const funcEnds = isAddrList(symbols.funcEnds) ? symbols.funcEnds : null;
 
-  const entries = new Array(n);
+  const entries = [];
   let symIdx = 0;
+  let previousAddr = null;
+  let namesByAddr = null;
+  let checkedLabelOrder = false;
   for (let i = 0; i < n; i++) {
     if ((i & (YIELD_EVERY - 1)) === 0 && i > 0) {
       await yieldControl(signal);
       if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
     }
-    const addr = typeof funcs[i] === 'bigint' ? funcs[i] : BigInt(funcs[i]);
+    const addr = toBigAddr(funcs[i]);
+    if (addr == null) continue;
     const hexLower = addr.toString(16);
     let name = renameByBig ? (renameByBig.get(addr) || null) : null;
-    while (symIdx < m && addrs[symIdx] < addr) symIdx++;
-    if (!name && symIdx < m && addrs[symIdx] === addr) {
-      name = symNames[symIdx] || null;
+    // #9993: either list can invalidate a forward-only cursor. See the
+    // independent order and repeated-name fixtures in the explorer UI tests.
+    let needLookup = !namesByAddr && previousAddr != null && addr < previousAddr;
+    previousAddr = addr;
+    if (!name && !namesByAddr && !needLookup) {
+      while (symIdx < m) {
+        const symAddr = toBigAddr(addrs[symIdx]);
+        if (symAddr == null || symAddr < addr) { symIdx++; continue; }
+        if (symAddr === addr) name = symNames[symIdx] || null;
+        else if (!checkedLabelOrder && symIdx + 1 < m) {
+          checkedLabelOrder = true;
+          needLookup = await hasOutOfOrderLabel(addrs, symIdx, signal);
+          if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
+        }
+        break;
+      }
     }
-    if (!name) name = `sub_${hexLower.toUpperCase()}`;
+    if (needLookup) {
+      namesByAddr = new Map();
+      for (let j = 0; j < m; j++) {
+        if ((j & (YIELD_EVERY - 1)) === 0 && j > 0) {
+          await yieldControl(signal);
+          if ((symbols.gen ?? 0) !== gen) return getFunctionSearchIndex(symbols, signal);
+        }
+        const symAddr = toBigAddr(addrs[j]);
+        if (symAddr != null && !namesByAddr.has(symAddr)) namesByAddr.set(symAddr, symNames[j] || null);
+      }
+    }
+    if (!name && namesByAddr) name = namesByAddr.get(addr) || null;
+    const syntheticName = !name;
+    if (syntheticName) name = `sub_${hexLower.toUpperCase()}`;
     let end = null;
     if (hasFnEnd) {
-      end = symbols._functionEnd(i);
-    } else if (funcEnds && i < funcEnds.length && funcEnds[i] != null && funcEnds[i] > addr) {
-      end = funcEnds[i];
+      end = toBigAddr(symbols._functionEnd(i));
+    } else if (funcEnds && i < funcEnds.length) {
+      const candidateEnd = toBigAddr(funcEnds[i]);
+      if (candidateEnd != null && candidateEnd > addr) end = candidateEnd;
     }
     const size = end != null && end > addr ? end - addr : null;
     let demangledLower = '';
@@ -114,16 +211,18 @@ async function getFunctionSearchIndex(symbols, signal) {
         if (dm && dm !== name) demangledLower = String(dm).toLowerCase();
       } catch {}
     }
-    entries[i] = {
+    entries.push({
       addr,
       name,
       nameLower: name.toLowerCase(),
+      syntheticName,
       demangledLower,
       hexLower,
       size,
       sizeNum: sizeNumOf(size),
-    };
+    });
   }
+  if (namesByAddr) entries.sort(compareAddrBig);
   functionSearchCache.set(symbols, { gen, entries });
   return entries;
 }
@@ -207,6 +306,18 @@ function sortMatchedEntries(matched, { sort, hasQuery, prioritySet, savedSet, ed
   }
 }
 
+// #9993: for e.g. sub_ABCD the two UI paths must agree BEFORE paging.
+// Prefer a recorded exact name, then its numeric ID, then a text match.
+// Generated labels are not recorded names and must not shadow a real one.
+function resolveAmbiguousLabel(entries, query, hexQuery) {
+  if (!/^sub_[a-f]+$/.test(query)) return entries;
+  const exact = entries.filter(e => !e.syntheticName && e.nameLower === query);
+  if (exact.length) return exact;
+  const byId = entries.find(e => e.hexLower === hexQuery);
+  // If neither is exact, search the visible label, including generated prefixes.
+  return byId ? [byId] : entries.filter(e => e.nameLower.includes(query));
+}
+
 export async function queryFunctionsFast(
   app,
   query,
@@ -214,7 +325,10 @@ export async function queryFunctionsFast(
 ) {
   if (signal?.aborted) throw abortError();
   const q = String(query || '').trim().toLowerCase();
-  const hexQuery = q.startsWith('0x') ? (q.slice(2) || null) : (q.startsWith('sub_') ? (q.slice(4) || null) : null);
+  const rawHexQuery = q.startsWith('0x') ? q.slice(2) : (q.startsWith('sub_') ? q.slice(4) : null);
+  const hexQuery = rawHexQuery && /^[0-9a-f]+$/i.test(rawHexQuery)
+    ? (rawHexQuery.replace(/^0+/, '') || '0')
+    : (rawHexQuery || null);
   const start = Math.max(0, Number.isSafeInteger(offset) ? offset : 0);
   const count = Math.max(0, Number.isSafeInteger(limit) ? limit : 120);
   const normFilter = normalizeAddrSet(filterSet);
@@ -224,7 +338,7 @@ export async function queryFunctionsFast(
   const normEdited = normalizeAddrSet(editedSet);
 
   const symbols = app?.symbols;
-  if (!symbols || !symbols.funcs) {
+  if (!symbols || !isAddrList(symbols.funcs)) {
     const needsPostProcess = Boolean(normFilter || normExclude || sort !== 'address' || q);
     const fetchOffset = needsPostProcess ? 0 : start;
     const fetchLimit = needsPostProcess ? Math.max(start + count, 2000) : count;
@@ -264,8 +378,9 @@ export async function queryFunctionsFast(
     };
   }
 
-  const entries = await getFunctionSearchIndex(symbols, signal);
+  const indexed = await getFunctionSearchIndex(symbols, signal);
   if (signal?.aborted) throw abortError();
+  const entries = resolveAmbiguousLabel(indexed, q, hexQuery);
   let matched;
   let excludedCount = 0;
   if (!q && !normFilter && !normExclude) {
@@ -302,7 +417,17 @@ function stringIndexState(rows) {
   return state;
 }
 async function normalizedStringRecord(rows, state, index, signal) {
-  if (index < state.normalized) return state.records[index];
+  if (index < state.normalized) {
+    const cached = state.records[index];
+    const row = rows[index];
+    const rawTextRef = row?.text;
+    if (cached && cached.row === row && cached.rawTextRef === rawTextRef) return cached;
+    const lower = String(rawTextRef || '').toLowerCase();
+    const priorBytes = cached ? (cached.lower.length * 2) + 64 : 0;
+    state.records[index] = { row, rawTextRef, lower };
+    state.heapBytes += (lower.length * 2) + 64 - priorBytes;
+    return state.records[index];
+  }
   for (let i = state.normalized; i <= index; i++) {
     if (i < state.normalized) { i = state.normalized - 1; continue; }
     if (signal?.aborted) throw abortError();
@@ -311,9 +436,10 @@ async function normalizedStringRecord(rows, state, index, signal) {
       if (i < state.normalized) { i = state.normalized - 1; continue; }
     }
     if (signal?.aborted) throw abortError();
-    const text = String(rows[i]?.text || '');
+    const rawTextRef = rows[i]?.text;
+    const text = String(rawTextRef || '');
     const lower = text.toLowerCase();
-    state.records[i] = { row:rows[i], lower };
+    state.records[i] = { row:rows[i], rawTextRef, lower };
     state.heapBytes += (lower.length * 2) + 64;
     state.normalized = i + 1;
   }
@@ -340,7 +466,7 @@ export async function queryStrings(rows, query, options = {}) {
     Object.defineProperty(out, 'queryPage', { value:{ offset:safeOffset, limit:safeLimit, returned:out.length,
       total:sourceRows.complete === false ? null : sourceRows.length,
       next:hasMore ? safeOffset + out.length : null }, configurable:true });
-    for (const key of ['complete','truncated','truncationReason','scannedBytes','unscannedRegions']) {
+    for (const key of ['complete','truncated','truncationReason','scannedBytes','scannedRegions','totalRegions','unscannedRegions']) {
       if (key in sourceRows) Object.defineProperty(out, key, { value:sourceRows[key], enumerable:false, configurable:true });
     }
     return out;

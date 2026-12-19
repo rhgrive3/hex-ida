@@ -8,6 +8,7 @@ import { reasonText } from '../js/ui/primitives.js';
 import { appendCompleteness, showCandidates, showOverview } from '../js/ui/panels/investigation.js';
 import { investigationServiceFor } from '../js/analysis/investigation-service.js';
 import { setLang } from '../js/i18n.js';
+import { makePinpointAnalyzer } from '../js/ui/pinpoint-runtime.js';
 
 function createMockElement(tagName = 'div') {
   const attrs = new Map();
@@ -493,4 +494,95 @@ test('RTTI-only incompleteness must not offer a string continuation', async () =
     assert.ok(appendCompleteness(body,partial));
     assert.equal(body.querySelectorAll('button').some(b => b.textContent === 'Continue scanning'),false);
   });
+});
+
+
+test('#9993: timeout annotation preserves original rejection even if reason accessor throws', async () => {
+  const throwingSetter = new Error('setter');
+  Object.defineProperty(throwingSetter,'reason',{get:()=>undefined,set:()=>{throw new Error('setter failed');}});
+  const throwingGetter = new Error('getter');
+  Object.defineProperty(throwingGetter,'reason',{get:()=>{throw new Error('getter failed');}});
+  const frozen = Object.freeze(new Error('frozen'));
+  const normal = new Error('normal');
+  for (const original of [throwingSetter,throwingGetter,frozen,normal]) {
+    const app = {store:{get:k => k === 'canDisassemble' ? true : null},analysisQueries:{
+      snapshot:async()=>({}),
+      function:(_snap,_addr,{signal})=>new Promise((_resolve,reject)=>{
+        if(signal.aborted) reject(original);
+        else signal.addEventListener('abort',()=>reject(original),{once:true});
+      })
+    }};
+    const run = makePinpointAnalyzer(app,{},null,undefined,{useWorker:false});
+    try { await assert.rejects(run(0n,4n,{perFunctionBudgetMs:1}),err=>err===original); }
+    finally { run.dispose(); }
+  }
+  assert.equal(normal.reason,'per-function-budget-exceeded');
+});
+
+
+test('#9993: string continuation does not reopen an investigation after the binary changes', async () => {
+  setLang('en');
+  for (const mode of ['overview', 'candidates']) {
+    await withMockDom(async ({ body }) => {
+      const app = makeFakeApp();
+      app.backend = {gen:1};
+      app._syncAutoReportWasmAnalysis = () => {};
+      const svc = investigationServiceFor(app);
+      let calls = 0, finish;
+      const result = {completeness:{complete:false,reasons:['strings-partial']},context:{strings:{complete:false},region:null},report:{stats:{}},ranked:{candidates:[]},pin:{verdict:'none'}};
+      svc.overview = svc.investigate = async () => { calls++; return result; };
+      svc.continueStrings = () => new Promise(resolve => { finish = resolve; });
+      const sheet = mode === 'overview' ? showOverview(app) : showCandidates(app,{id:'hp',en:'HP',ja:'HP'});
+      try {
+        await new Promise(resolve => setTimeout(resolve,20));
+        const btn = body.querySelectorAll('button').find(b => b.textContent === 'Continue scanning');
+        assert.ok(btn);
+        btn.click();
+        assert.equal(typeof finish,'function');
+        app.store.set({fileInfo:{name:'other.bin',formatId:'macho'}});
+        app.backend.gen++;
+        finish();
+        await new Promise(resolve => setTimeout(resolve,20));
+        assert.equal(calls,1,'stale continuation must not start another analysis');
+      } finally { sheet.destroy(); }
+    });
+  }
+});
+
+
+test('#9993: failed string continuation retains investigation results and reports failure', async () => {
+  setLang('en');
+  for (const mode of ['overview', 'candidates']) {
+    await withMockDom(async ({ body }) => {
+      const app = makeFakeApp();
+      app.backend = {gen:1};
+      app._syncAutoReportWasmAnalysis = () => {};
+      const svc = investigationServiceFor(app);
+      let calls = 0;
+      const result = {completeness:{complete:false,reasons:['strings-partial']},context:{strings:{complete:false},region:null},report:{stats:{}},ranked:{candidates:[]},pin:{verdict:'none'}};
+      svc.overview = svc.investigate = async () => { calls++; return result; };
+      svc.continueStrings = async () => { throw new Error('fixture scan failed'); };
+      const sheet = mode === 'overview' ? showOverview(app) : showCandidates(app,{id:'hp',en:'HP',ja:'HP'});
+      try {
+        await new Promise(resolve => setTimeout(resolve,20));
+        const btn = body.querySelectorAll('button').find(b => b.textContent === 'Continue scanning');
+        assert.ok(btn);
+        const notice = body.querySelectorAll('.ui-status-notice').find(n=>n.contains(btn));
+        assert.ok(notice);
+        const noticeChildren = [...notice.children];
+        btn.click();
+        await new Promise(resolve => setTimeout(resolve,20));
+        assert.equal(calls,1);
+        assert.equal(sheet.root.isConnected,true);
+        assert.ok(body.querySelectorAll('.ui-status-notice').includes(notice));
+        assert.ok(notice.contains(btn));
+        assert.equal(notice.children.length,noticeChildren.length);
+        assert.ok(noticeChildren.every((node,i)=>notice.children[i]===node));
+        assert.ok(body.querySelectorAll('.toast').some(n=>n.textContent==='Continuing the string scan failed.'));
+      } finally {
+        sheet.destroy();
+        for (const n of body.querySelectorAll('.toast')) n.remove();
+      }
+    });
+  }
 });

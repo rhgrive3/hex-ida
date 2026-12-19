@@ -177,10 +177,12 @@ export class TilLiteResolver {
   }
 
   mountCore(tilBufferOrView) {
+    const old = this.coreView;
     this.coreView = tilBufferOrView instanceof Til1View
       ? tilBufferOrView
       : new Til1View(tilBufferOrView, { tidBase: TIL_NS.CORE_MIN, packId: 'core-til-lite' });
-    this._pinViewTypes(this.coreView);
+    if (old && old !== this.coreView) this._refreshViewPins(old);
+    this._refreshViewPins(this.coreView);
   }
 
   mountPack(slot, tilBufferOrView, meta = {}) {
@@ -189,8 +191,6 @@ export class TilLiteResolver {
     const view = tilBufferOrView instanceof Til1View
       ? tilBufferOrView
       : new Til1View(tilBufferOrView, { tidBase, tidCap: meta.tidCap ?? 2560, packId });
-    this._pinViewTypes(view);
-
     const entry = { packId, view, meta };
     let replacedView = null;
     if (slot === SLOT_ID.PACK_A || slot === 'A') {
@@ -203,12 +203,17 @@ export class TilLiteResolver {
       replacedView = this.userHeader?.view || null;
       this.userHeader = { ...entry, deferredTable: meta.deferredTable || null };
     } else {
+      // #9993: the seventh distinct overflow pack used to leave pack 1's
+      // TIDs visible as "pinned". Treat eviction just like replacement.
+      // Regression: v6-track06-til-hub.test.mjs, 167 replacement / LRU.
       const existing = this.jsLruPacks.find((p) => p.packId === packId);
-      replacedView = existing?.view || null;
-      this.jsLruPacks = [entry, ...this.jsLruPacks.filter((p) => p.packId !== packId)].slice(0, 6);
+      const next = [entry, ...this.jsLruPacks.filter((p) => p.packId !== packId)];
+      const evicted = next.length > 6 ? next.pop() : null;
+      replacedView = existing?.view ?? evicted?.view ?? null;
+      this.jsLruPacks = next;
     }
-    if (replacedView && replacedView !== view) this._unpinViewTypes(replacedView);
-    this._pinViewTypes(view);
+    if (replacedView && replacedView !== view) this._refreshViewPins(replacedView);
+    this._refreshViewPins(view);
     return entry;
   }
 
@@ -216,25 +221,25 @@ export class TilLiteResolver {
     if (slotOrPackId === SLOT_ID.PACK_A || slotOrPackId === 'A') {
       const old = this.packA?.view || null;
       this.packA = null;
-      if (old) this._unpinViewTypes(old);
+      if (old) this._refreshViewPins(old);
       return true;
     }
     if (slotOrPackId === SLOT_ID.PACK_B || slotOrPackId === 'B') {
       const old = this.packB?.view || null;
       this.packB = null;
-      if (old) this._unpinViewTypes(old);
+      if (old) this._refreshViewPins(old);
       return true;
     }
     if (slotOrPackId === SLOT_ID.USER_HEADER || slotOrPackId === 'USER') {
       const old = this.userHeader?.view || null;
       this.userHeader = null;
-      if (old) this._unpinViewTypes(old);
+      if (old) this._refreshViewPins(old);
       return true;
     }
     const removed = this.jsLruPacks.filter((p) => p.packId === slotOrPackId);
     const before = this.jsLruPacks.length;
     this.jsLruPacks = this.jsLruPacks.filter((p) => p.packId !== slotOrPackId);
-    for (const p of removed) if (p.view) this._unpinViewTypes(p.view);
+    for (const p of removed) if (p.view) this._refreshViewPins(p.view);
     return this.jsLruPacks.length !== before;
   }
 
@@ -243,7 +248,7 @@ export class TilLiteResolver {
     this.packA = null;
     this.packB = null;
     this.jsLruPacks = [];
-    for (const v of oldViews) this._unpinViewTypes(v);
+    for (const v of oldViews) this._refreshViewPins(v);
   }
 
   setUserHeader(tilBufferOrView, deferredTable = null, meta = {}) {
@@ -259,21 +264,26 @@ export class TilLiteResolver {
       deferredTable,
       meta,
     };
-    if (oldView && oldView !== view) this._unpinViewTypes(oldView);
-    if (view) this._pinViewTypes(view);
+    if (oldView && oldView !== view) this._refreshViewPins(oldView);
+    if (view) this._refreshViewPins(view);
   }
 
-  _pinViewTypes(view) {
-    if (!view || !view.typesByTid) return;
-    for (const [tid, desc] of view.typesByTid.entries()) {
-      this.pinnedTypes.set(tid, desc);
-    }
+  // #9993: explicit TID pool reuse must not resurrect a released type,
+  // or invalidate an overlapping live user-header type (v6-track06, 168).
+  releaseTidRange(tidBase, tidCap) {
+    if (!Number.isInteger(tidBase) || tidBase < 0 || tidBase >= 0xffff ||
+        !Number.isInteger(tidCap) || tidCap <= 0) return;
+    const end = tidBase + tidCap;
+    this._refreshPins(Array.from(this.pinnedTypes.keys()).filter((tid) => tid >= tidBase && tid < end));
   }
 
-  _unpinViewTypes(view) {
-    if (!view || !view.typesByTid) return;
+  _refreshViewPins(view) {
+    if (view?.typesByTid) this._refreshPins(view.typesByTid.keys());
+  }
+
+  _refreshPins(tids) {
     const liveSources = this._orderedSources(SLOT_MASK.ALL);
-    for (const tid of view.typesByTid.keys()) {
+    for (const tid of tids) {
       let replacement = null;
       for (const src of liveSources) {
         if (src.view && src.view.typesByTid && src.view.typesByTid.has(tid)) {
@@ -372,7 +382,9 @@ export class TilLiteResolver {
     } else if (typeof clsOrKey === 'string') {
       keys.push(clsOrKey);
       const colonIdx = clsOrKey.indexOf(':');
-      if (colonIdx > 0 && !clsOrKey.startsWith('*:')) {
+      // #9993 batch 4: only signed class keys have a class prefix. A bare
+      // multipart selector must not accidentally resolve its suffix.
+      if (/^[+-]/.test(clsOrKey) && colonIdx > 0 && colonIdx < clsOrKey.length - 1) {
         keys.push(`*:${clsOrKey.slice(colonIdx + 1)}`);
       }
     }

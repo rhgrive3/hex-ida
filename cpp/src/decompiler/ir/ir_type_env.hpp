@@ -69,7 +69,8 @@ struct IrType {
       uint32_t struct_name_len,
       int32_t offset,
       uint16_t field_bits = 0u,
-      TilTypeId tid = TIL_TYPE_UNKNOWN);
+      TilTypeId tid = TIL_TYPE_UNKNOWN,
+      uint8_t ptr_depth = 1u);
   static IrType float32(uint16_t bits = 32u);
   static IrType float64();
   static IrType vec(uint16_t bits = 128u);

@@ -106,4 +106,43 @@ async function validate(bytes, { withImageContext = false } = {}) {
   assert.equal(report.completeness.specValidation, 'partial');
 }
 
+// #9993: wide ret also uses the ret opcode (JVMS 4.9.1). Its index
+// bytes are data; a wide load with 0xa9 in its index is not a ret.
+for (const [major, subop, wantForbidden] of [[50, 0xa9, false], [51, 0xa9, true], [61, 0x15, false]]) {
+  const report = await validate(mutateCode((bytes, code) => {
+    new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).setUint16(6, major, false);
+    bytes.set([0xc4, subop, 0, 0xa9, 0xb1, 0xb1], code);
+  }));
+  assert.equal(report.errors.some(e => e.code === 'jvm-jsr-ret-forbidden'), wantForbidden);
+}
+
+// #9993: dispatch supplies exactly one reference. The entry return makes
+// offset 1 reachable only as a handler, never by ordinary fallthrough.
+{
+  const frontend = new JvmFrontend();
+  async function checkHandler(maxStack, first, second = 0xb1) {
+    const bytes = mutateCode((data, code) => data.set([0xb1, first, second, 0xb1, 0xb1, 0xb1], code));
+    const image = await frontend.open(bytes);
+    const decoded = await frontend.decodeMethod({ methodIdx: 0 }, { image });
+    return frontend.validateMethod({
+      ...decoded,
+      entryState: { ...decoded.entryState, maxStack },
+      exceptionRegions: [{ id: 'handler', startOffset: 0, endOffset: 1, handlerOffset: 1 }],
+    }, { image });
+  }
+  const overflow = await checkHandler(0, 0x57);
+  assert.ok(overflow.errors.some(e => e.code === 'jvm-max-stack-exceeded' && e.offset === 1));
+
+  const single = await checkHandler(1, 0x57);
+  assert.deepEqual(single.errors, [], 'pop must consume the handler reference without underflow');
+  assert.ok(single.verifierFacts.some(f => f.kind === 'jvm-stack-local-dataflow' && f.checked));
+
+  const twice = await checkHandler(1, 0x57, 0x57);
+  assert.deepEqual(twice.errors.map(e => [e.code, e.offset]), [['jvm-stack-underflow', 2]]);
+  // pop accepts any category-1 value; istore_0 distinguishes a reference from an int.
+  const store = await checkHandler(1, 0x3b);
+  assert.ok(store.errors.some(e => e.code === 'jvm-stack-type-mismatch' && e.offset === 1
+    && e.expected === 'int' && e.actual === 'ref'));
+}
+
 console.log('  ok JVM verifier authority #3899 tests passed');

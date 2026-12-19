@@ -24,12 +24,15 @@ function loadStandaloneWasmExports() {
   assert.strictEqual(typeof raw.hex_scan_x86_64_rmw_fields, 'function');
   assert.strictEqual(typeof raw.hex_classify_x86_64_behavior, 'function');
 
-  const heapBaseVal = typeof raw.__heap_base === 'object' && raw.__heap_base !== null
-    ? raw.__heap_base.value
-    : raw.__heap_base;
+  const heapBaseVal = typeof raw.get_heap_base === 'function'
+    ? (raw.get_heap_base() >>> 0)
+    : (typeof raw.__heap_base === 'object' && raw.__heap_base !== null ? raw.__heap_base.value : raw.__heap_base);
   const heapBase = (Number(heapBaseVal) + 7) & ~7;
   assert.ok(heapBase > 0, `expected positive __heap_base, got ${heapBase}`);
 
+  if (typeof raw.hex_engine_scratch_alloc === 'function' && typeof raw.hex_engine_scratch_reset === 'function') {
+    return raw;
+  }
   let cursor = heapBase;
   const hex_engine_scratch_reset = () => {
     cursor = heapBase;

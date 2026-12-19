@@ -1990,6 +1990,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.is_swift_abi =
       in.swift_abi || (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   ssa_opts.run_optimize = true;
+  ssa_opts.require_lowerable_entry = true;
   ssa_opts.preserve_display_returns = in.output_intent == IrV2OutputIntent::Display &&
       !(in.user_ctx && in.user_ctx->has_ret_type());
   ssa_opts.check_executable_return_abi = in.output_intent == IrV2OutputIntent::Recompile;
@@ -2765,7 +2766,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       const SsaCallSite& s = table.sites[i];
       if (!s.has_proto) continue;
       IrCallSiteMeta& m = metas[i];
-      m.has_abi_args = 1u;
+      m.has_abi_args = s.has_arg_proto() ? 1u : 0u;
       m.has_abi_ret = 1u;
       m.ret_kind = static_cast<uint8_t>(s.abi.ret.kind);
       const uint8_t rcnt = s.ret_value_count < kIrCallMaxPieces

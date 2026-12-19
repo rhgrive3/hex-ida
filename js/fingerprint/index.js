@@ -528,11 +528,22 @@ export function fingerprintFunction(fn = {}, options = {}) {
   };
   const strong = Object.values(components).filter(Boolean);
   const hash = strong.length ? nonEmptyHash({ architecture, size, components }) : null;
-  const relocationNormalization = Object.freeze({
-    confidence: relocation.unknown.length ? 0.65 : 1,
-    masked: relocation.masked.length,
-    unknown: relocation.unknown.length,
-  });
+  const preservedReloc = !bytes?.length && fn?.relocationNormalization && typeof fn.relocationNormalization === 'object'
+    ? fn.relocationNormalization
+    : null;
+  const relocationNormalization = preservedReloc
+    ? Object.freeze({
+        confidence: typeof preservedReloc.confidence === 'number' && Number.isFinite(preservedReloc.confidence)
+          ? Math.max(0, Math.min(1, preservedReloc.confidence))
+          : 1,
+        masked: Math.max(0, Number(preservedReloc.masked) || 0),
+        unknown: Math.max(0, Number(preservedReloc.unknown) || 0),
+      })
+    : Object.freeze({
+        confidence: relocation.unknown.length ? 0.65 : 1,
+        masked: relocation.masked.length,
+        unknown: relocation.unknown.length,
+      });
   return Object.freeze({
     schema: 'hex.function-fingerprint', version: FUNCTION_FINGERPRINT_VERSION,
     address: canonicalFingerprintAddress(fn.address), name: fn.name || null, architecture, size,
@@ -582,7 +593,15 @@ export function fingerprintFunctionFast(fn = {}) {
     address:canonicalFingerprintAddress(fn.address), name:fn.name||null, architecture, size, exactBytesHash, byteHash:exactBytesHash, normalizedBytesHash, normalizedByteHash:normalizedBytesHash,
     instructionSequenceHash, instructionBagHash, normalizedOperandsHash, normalizedOperandBagHash, cfgHash, cfg,
     strings:uniq(fn.strings).slice(0,4), imports:uniq(fn.imports).slice(0,4), semanticHash:null,
-    relocationNormalization:Object.freeze({ confidence:relocation.unknown.length ? 0.65 : 1, masked:relocation.masked.length, unknown:relocation.unknown.length }),
+    relocationNormalization:(!bytes?.length && fn?.relocationNormalization && typeof fn.relocationNormalization === 'object'
+      ? Object.freeze({
+          confidence: typeof fn.relocationNormalization.confidence === 'number' && Number.isFinite(fn.relocationNormalization.confidence)
+            ? Math.max(0, Math.min(1, fn.relocationNormalization.confidence))
+            : 1,
+          masked: Math.max(0, Number(fn.relocationNormalization.masked) || 0),
+          unknown: Math.max(0, Number(fn.relocationNormalization.unknown) || 0),
+        })
+      : Object.freeze({ confidence:relocation.unknown.length ? 0.65 : 1, masked:relocation.masked.length, unknown:relocation.unknown.length })),
     objc:{selector:fn.objcSelector||fn.objc?.selector||null}, swift:{typeDescriptor:fn.swiftTypeDescriptor||fn.swift?.typeDescriptor||null} });
 }
 

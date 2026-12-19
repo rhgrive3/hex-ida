@@ -288,6 +288,9 @@ static inline CType resolve_inst_ctype(CAstBuilder& builder,
       if (ct.is_known()) {
         return ct;
       }
+      if (it.kind == TypeKind::STRUCT_OFFSET && it.ptr_depth > 0u) {
+        return CType::ptr_to(CType::void_t());
+      }
     }
   }
   if (call_abi != nullptr &&
@@ -2103,7 +2106,7 @@ struct LoweringCtx {
     // #10016: STR X19,[SP,#8] before an opaque BL may be a padded
     // argument, even at a known SP. Keep the store AND annotate the call.
     // See test_pr_bbsvd_padded_saved_reg_stack_arg_and_control.
-    const bool simd_unknown = (!site || !site->has_proto) &&
+    const bool simd_unknown = (!site || !site->has_arg_proto()) &&
         (insts[idx].call_arg_flags & IR_CALL_ARG_MISSING_WIDE) != 0u;
     const bool result_unknown = site && site->indirect_result_unknown;
     bool narrowed_wide_simd = false;
@@ -2433,32 +2436,34 @@ struct LoweringCtx {
           lc->expected_arg_count > kMaxObjcMsgArgs) {
         return unknown_objc_call();
       }
-      const bool has_objc_proto = site && site->has_proto;
-      if (site) {
-        if (site->variadic_order_unknown ||
-            site->variadic_extent_unknown || site->variadic_arg_count != 0u ||
-            (has_objc_proto &&
-             (site->partial || site->abi.uses_x8_sret ||
-              site->abi.stack_arg_bytes != 0u || site->abi.fp_arg_mask != 0u ||
-              site->abi.ret.is_aggregate))) {
+      // #9993 review 4988629040: _objc_msgSend$foo can declare a
+      // struct result without declaring its inputs. Both renderers return
+      // before the ordinary call checks. See test_gp_return_only_unplanned_aggregate.
+      if (site && site->has_proto) {
+        using Ret = hex::decomp::ir::CallReturnKind;
+        const auto ret_kind = site->abi.ret.kind;
+        if (site->abi.uses_x8_sret || site->abi.ret.is_aggregate ||
+            (ret_kind != Ret::VOID && ret_kind != Ret::GPR1 && ret_kind != Ret::FP_SCALAR)) {
           return unknown_objc_call();
         }
       }
-      if (!has_objc_proto &&
+      const bool has_objc_args = site && site->has_arg_proto();
+      if (site && (site->variadic_order_unknown || site->variadic_extent_unknown ||
+                   site->variadic_arg_count != 0u ||
+                   (has_objc_args && (site->partial || site->abi.stack_arg_bytes != 0u ||
+                                      site->abi.fp_arg_mask != 0u)))) {
+        return unknown_objc_call();
+      }
+      if (!has_objc_args &&
           ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u ||
            ins.call_arg_cnt > 2u + lc->expected_arg_count)) {
         // Extra or wide speculative register pieces are not a proven
         // non-variadic Objective-C signature.
         return unknown_objc_call();
       }
-      if (has_objc_proto) {
+      if (has_objc_args) {
         using Kind = hex::decomp::ir::CallArgBindingKind;
-        using Ret = hex::decomp::ir::CallReturnKind;
-        const auto ret_kind = site->abi.ret.kind;
-        if (site->arg_count != 2u + lc->expected_arg_count ||
-            (ret_kind != Ret::VOID && ret_kind != Ret::GPR1 && ret_kind != Ret::FP_SCALAR)) {
-          return unknown_objc_call();
-        }
+        if (site->arg_count != 2u + lc->expected_arg_count) return unknown_objc_call();
         for (uint32_t a = 0u; a < site->arg_count; ++a) {
           const auto& b = site->abi.args[a];
           if (b.kind != Kind::REG || b.reg_count != 1u || b.regs[0].bank != hex::abi::RegBank::GP ||
@@ -2478,10 +2483,10 @@ struct LoweringCtx {
           return unknown_objc_call();
         }
         const uint32_t r = a == 0u ? 0u : a + 1u;  // Skip the selector register.
-        if (has_objc_proto && follow_copies(insts, inst_count, site->arg_value_ids[r]) != val) {
+        if (has_objc_args && follow_copies(insts, inst_count, site->arg_value_ids[r]) != val) {
           return unknown_objc_call();
         }
-        if (!has_objc_proto && call_args && ins.call_arg_cnt != 0u) {
+        if (!has_objc_args && call_args && ins.call_arg_cnt != 0u) {
           if (r >= ins.call_arg_cnt || ins.call_arg_off > call_arg_count ||
               ins.call_arg_cnt > call_arg_count - ins.call_arg_off ||
               follow_copies(insts, inst_count, call_args[ins.call_arg_off + r]) != val) {
@@ -2498,10 +2503,10 @@ struct LoweringCtx {
       // Caller-inferred ABI metadata can retain candidate inputs but cannot
       // establish a selector's signature (same rule as sibling-return ABI).
       constexpr uint8_t kCallerInferred = 2u;
-      const auto* context_proto = has_objc_proto && user_ctx
+      const auto* context_proto = has_objc_args && user_ctx
           ? user_ctx->lookup_call_proto(site->target) : nullptr;
       const bool inferred_objc_proto = context_proto && (context_proto->proto_flags & kCallerInferred) != 0u;
-      if ((!has_objc_proto || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
+      if ((!has_objc_args || inferred_objc_proto || lc->is_super || objc_c_syntax) && guessed_call_count) {
         ++*guessed_call_count;
       }
       if (!objc_c_syntax) {
@@ -2542,9 +2547,10 @@ struct LoweringCtx {
     uint32_t arg_src[kMaxCArgBuf];
     for (uint32_t k = 0u; k < kMaxCArgBuf; ++k) arg_src[k] = kNoVal;
     uint32_t argc = 0u;
+    // #9993 review 4988092434: struct returns in X0 or X0:X1 need
+    // a plan even without an argument list. Otherwise a use of X0 can
+    // look scalar. See test_gp_return_only_unplanned_aggregate.
     if (site && site->has_proto) {
-      bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
-      if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
       using RetKind = hex::decomp::ir::CallReturnKind;
       // The current synthetic aggregate types and pack calls are diagnostic,
       // not declarations of the callee's real source-language aggregate.
@@ -2559,6 +2565,10 @@ struct LoweringCtx {
            (site->abi.ret.kind == RetKind::HFA_HVA || site->abi.ret.is_aggregate))) {
         if (unhandled_op_count) ++*unhandled_op_count;
       }
+    }
+    if (site && site->has_arg_proto()) {
+      bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
+      if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
       uint32_t bound_pieces = 0u;
       if (site->abi.uses_x8_sret && site->sret_value_id != kNoVal && site->sret_value_id < inst_count) {
         ++bound_pieces;
@@ -2694,7 +2704,7 @@ struct LoweringCtx {
       if ((site->proto_inferred || site->callee_inferred) && guessed_call_count) ++(*guessed_call_count);
     } else {
       bool counted_guessed = false;
-      if ((!site || !site->has_proto || site->unprototyped_stack_args_unknown) &&
+      if ((!site || !site->has_arg_proto() || site->unprototyped_stack_args_unknown) &&
           guessed_call_count) {
         ++(*guessed_call_count);
         counted_guessed = true;
@@ -2869,8 +2879,8 @@ struct LoweringCtx {
       return t;
     };
 
-    bool has_variadic_arg = site && site->has_proto && site->variadic_arg_count > 0u;
-    if (site && site->has_proto && !has_variadic_arg) {
+    bool has_variadic_arg = site && site->has_arg_proto() && site->variadic_arg_count > 0u;
+    if (site && site->has_arg_proto() && !has_variadic_arg) {
       for (uint32_t a = 0u; a < site->arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
         if (site->abi.args[a].is_variadic_anonymous) {
           has_variadic_arg = true;
@@ -2878,11 +2888,11 @@ struct LoweringCtx {
         }
       }
     }
-    const bool known_variadic = site && site->has_proto && (site->is_variadic || has_variadic_arg);
+    const bool known_variadic = site && site->has_arg_proto() && (site->is_variadic || has_variadic_arg);
     const bool variadic_fixed_short = known_variadic && site->fixed_param_count > argc;
     // A proven nonvariadic scalar signature is a real declaration, not a
     // guessed function-pointer cast with a fictitious uint64_t return.
-    bool known_scalar_proto = site && site->has_proto && !site->proto_inferred &&
+    bool known_scalar_proto = site && site->has_arg_proto() && !site->proto_inferred &&
         !known_variadic && !site->abi.uses_x8_sret && !site->abi.ret.is_aggregate &&
         argc == site->arg_count && argc <= hex::abi::kMaxClassifierArgs;
     bool requires_scalar_proto = false;
@@ -3067,7 +3077,7 @@ struct LoweringCtx {
               arg->type.custom_name == hex::StringView("hex_vec128_t", 12u)) has_vector128_arg = true;
         }
       }
-      if (!site || !site->has_proto) {
+      if (!site || !site->has_arg_proto()) {
         if ((ins.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) != 0u) {
           // #10016 (corpus 2991, test_aapcs64_x8_mixed_entry_and_captured_bank):
           // When pass_entry_vectors + bridge_vec_mask transfers wide vector args
@@ -3112,13 +3122,13 @@ struct LoweringCtx {
           if (unknown_arg_count) ++*unknown_arg_count;
         }
       } else if ((has_f32_arg || has_scalar128_arg ||
-                  ((!site || !site->has_proto) && has_wide128_arg)) &&
+                  ((!site || !site->has_arg_proto()) && has_wide128_arg)) &&
                  !has_unknown_arg_type) {
         // Preserve a typed call when float or scalar 128-bit args are passed,
         // because CPrinter emits unprototyped extern declarations (`extern ret fn();`)
         // where default argument promotion would promote float -> double.
         need_typed_unproto_cast = true;
-      } else if (site && site->has_proto && (has_f32_arg || has_scalar128_arg) && has_unknown_arg_type) {
+      } else if (site && site->has_arg_proto() && (has_f32_arg || has_scalar128_arg) && has_unknown_arg_type) {
         fail_closed_unproto_decl = true;
         if (unknown_arg_count) ++*unknown_arg_count;
       }
@@ -3155,7 +3165,7 @@ struct LoweringCtx {
       }
       if (self_fp_widths) {
         bool canonical = argc == self_gp + self_fp;
-        if (site && site->has_proto) {
+        if (site && site->has_arg_proto()) {
           using Kind = hex::decomp::ir::CallArgBindingKind;
           canonical = canonical && site->arg_count == argc;
           for (uint32_t k = 0u; canonical && k < argc; ++k) {
@@ -3171,7 +3181,7 @@ struct LoweringCtx {
           // omitted trailing FP/vector params is padded with typed placeholders
           // after parameter finalization (failing closed at self_arity != pi if
           // alignment cannot complete).
-          if (display_abi_gaps && (!site || !site->has_proto)) {
+          if (display_abi_gaps && (!site || !site->has_arg_proto())) {
             ++deferred_display_self_unk;
           } else if (unknown_arg_count) {
             ++*unknown_arg_count;
@@ -3769,7 +3779,12 @@ struct LoweringCtx {
       }
     }
 
-    switch (ins.op) {
+    // ir_expr_simplify.hpp also defines tagged OP_MUL high products. On a
+    // matcher miss use the same wide lowering as OP_MULH, not the low half.
+    // Regression: test_tagged_mulh_fallback in test_ir_c_backend_native.cpp.
+    const bool tagged_mulh = ins.op == OP_MUL &&
+        (ins.subop == kMulSubopUmulh || ins.subop == kMulSubopSmulh);
+    switch (tagged_mulh ? OP_MULH : ins.op) {
       case OP_PARAM:
         if (!display_abi_gaps && has_pass_entry_vectors &&
             ins.reg_class == REG_CLASS_VEC && ins.imm < 8u &&
@@ -5695,6 +5710,73 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   simp_out.ptr_accesses_sparse = &ptr_accesses_map;
   simp_out.magic_divs_sparse = &magic_divs_map;
 
+  // Stage 1 may overwrite dead IR slots in place (MBA materialization / magic-div
+  // divisor constants) or append new instructions. Sanitize any caller-supplied
+  // slot-keyed type map so originally-dead slots (or trailing slots beyond
+  // inst_count) cannot leak unrelated types onto newly written instructions.
+  IrTypeMap sanitized_types{};
+  const IrTypeMap* effective_types = input.types;
+  if (input.types != nullptr) {
+    const uint32_t tlim =
+        (inst_count < input.types->value_count) ? inst_count : input.types->value_count;
+    bool stale_dead_type = false;
+    for (uint32_t i = 0u; i < tlim; ++i) {
+      if (input.insts[i].dead != 0u &&
+          (!input.types->type_of(i).is_unknown() ||
+           input.types->source_of(i) != TypeSource::NONE)) {
+        stale_dead_type = true;
+        break;
+      }
+    }
+    if (stale_dead_type && input.types->compact_ids != nullptr) {
+      // Preserve shared type chunks: only the per-slot IDs and sources need
+      // copying. An out-of-range ID is the compact map's UNKNOWN sentinel.
+      uint32_t* ids = scratch_arena.alloc<uint32_t>(tlim);
+      TypeSource* sources = input.types->sources ? scratch_arena.alloc<TypeSource>(tlim) : nullptr;
+      if (!ids || (input.types->sources && !sources)) {
+        res.arena_oom = true;
+        res.arena_bytes_used = out_arena.used() - arena_start;
+        return res;
+      }
+      for (uint32_t i = 0u; i < tlim; ++i) {
+        const bool dead = input.insts[i].dead != 0u;
+        ids[i] = dead ? input.types->unique_count : input.types->compact_ids[i];
+        if (sources) sources[i] = dead ? TypeSource::NONE : input.types->sources[i];
+      }
+      sanitized_types = *input.types;
+      sanitized_types.value_count = tlim;
+      sanitized_types.compact_ids = ids;
+      sanitized_types.sources = sources;
+      effective_types = &sanitized_types;
+    } else if (stale_dead_type) {
+      IrType* flat_types = scratch_arena.alloc<IrType>(tlim);
+      TypeSource* flat_sources = scratch_arena.alloc<TypeSource>(tlim);
+      if (!flat_types || !flat_sources) {
+        res.arena_oom = true;
+        res.arena_bytes_used = out_arena.used() - arena_start;
+        return res;
+      }
+      for (uint32_t i = 0u; i < tlim; ++i) {
+        if (input.insts[i].dead != 0u) {
+          flat_types[i] = IrType::unknown();
+          flat_sources[i] = TypeSource::NONE;
+        } else {
+          flat_types[i] = input.types->type_of(i);
+          flat_sources[i] = input.types->source_of(i);
+        }
+      }
+      sanitized_types.reset();
+      sanitized_types.value_count = tlim;
+      sanitized_types.types = flat_types;
+      sanitized_types.sources = flat_sources;
+      effective_types = &sanitized_types;
+    } else if (input.types->value_count > inst_count) {
+      sanitized_types = *input.types;
+      sanitized_types.value_count = inst_count;
+      effective_types = &sanitized_types;
+    }
+  }
+
   simplify_ir_expressions(input.insts, &inst_count, input.inst_cap,
                           input.block_terms, input.block_count,
                           &config.simplify, &simp_out, &res.simplify_stats);
@@ -5825,7 +5907,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             seed_phi(call_site->bridge_overrides->gp_vals[r]);
       }
     }
-    if (call_site && call_site->has_proto) {
+    if (call_site && call_site->has_arg_proto()) {
       if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) seed_phi(ins.src0);
       uint32_t bound_pieces = 0u;
       if (call_site->abi.uses_x8_sret && call_site->sret_value_id != kNoVal) {
@@ -6026,7 +6108,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         saved_receiver = id;
       }
     }
-    if (call_site && call_site->has_proto) {
+    if (call_site && call_site->has_arg_proto()) {
       if (ins.op == OP_ICALL || (ins.op == OP_TAILCALL && ins.subop == 1u)) bump_use(ins.src0);
       uint32_t bound_pieces = 0u;
       if (call_site->abi.uses_x8_sret && call_site->sret_value_id != kNoVal) {
@@ -8388,7 +8470,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
         if ((u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL)) {
           const SsaCallSite* site = find_call_site(input.call_abi, i);
-          if (site && site->has_proto && !site->variadic_order_unknown && !site->variadic_extent_unknown) {
+          if (site && site->has_arg_proto() && !site->variadic_order_unknown && !site->variadic_extent_unknown) {
             for (uint32_t a = 0u; a < site->arg_count && a < hex::abi::kMaxClassifierArgs; ++a) {
               const auto& b = site->abi.args[a];
               const bool safe_arg = (b.reg_count == 1u && b.bits <= 64u && !b.is_aggregate && !b.is_hva);
@@ -8402,7 +8484,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             if (u.op == OP_ICALL || (u.op == OP_TAILCALL && u.subop == 1u)) clear_id(u.src0);
             continue;
           }
-          if ((!site || !site->has_proto) &&
+          if ((!site || !site->has_arg_proto()) &&
               (u.call_arg_flags & IR_CALL_ARG_UNPROTOTYPED_WIDE) == 0u) {
             auto is_proven_scalar_lo64_def = [&](auto& self, uint32_t raw_id, uint32_t depth) -> bool {
               if (depth > 16u || raw_id == kNoVal || raw_id >= inst_count) return false;
@@ -8432,8 +8514,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                 }
                 return true;
               }
-              if (d.op == OP_PARAM && input.types) {
-                const IrType it = input.types->type_of(raw_id);
+              if (d.op == OP_PARAM && effective_types) {
+                const IrType it = effective_types->type_of(raw_id);
                 return it.kind == TypeKind::FLOAT || it.kind == TypeKind::DOUBLE;
               }
               return false;
@@ -8643,14 +8725,14 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   auto is_q_param = [&](uint32_t i) -> bool {
     const IrInst& ins = input.insts[i];
     if (ins.dead != 0u || ins.op != OP_PARAM || ins.reg_class != REG_CLASS_VEC ||
-        ins.width != 128u || !input.types) {
+        ins.width != 128u || !effective_types) {
       return false;
     }
-    const IrType t = input.types->type_of(i);
+    const IrType t = effective_types->type_of(i);
     return (t.kind == TypeKind::VEC && t.bit_width == 128u) ||
            (q_param_consumer[i] != 0u &&
-            (input.types->source_of(i) == TypeSource::NONE ||
-             input.types->source_of(i) == TypeSource::INFERRED));
+            (effective_types->source_of(i) == TypeSource::NONE ||
+             effective_types->source_of(i) == TypeSource::INFERRED));
   };
   for (uint32_t i = 0u; i < inst_count; ++i) {
     const IrInst& ins = input.insts[i];
@@ -8923,7 +9005,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     }
     auto proven_guessed_q_arg = [&](uint32_t raw_id) -> bool {
       if (!call_op || self_wide_call || objc_wide_call ||
-          (wide_site && wide_site->has_proto) ||
+          (wide_site && wide_site->has_arg_proto()) ||
           raw_id >= inst_count) return false;
       const uint32_t id = follow_copies(input.insts, inst_count, raw_id);
       if (id >= inst_count || vec128_wide[id] == 0u ||
@@ -9017,7 +9099,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                       (w.op == OP_CALL || (w.op == OP_TAILCALL && w.subop == 0u)) &&
                       w.imm == input.code_begin;
                   const SsaCallSite* csite = find_call_site(input.call_abi, j);
-                  if (!is_self && !(csite && csite->has_proto)) continue;
+                  if (!is_self && !(csite && csite->has_arg_proto())) continue;
                 }
                 return false;
               }
@@ -9219,7 +9301,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
               ? find_call_site(input.call_abi, i)
               : nullptr;
       auto is_proven_vec_call_arg = [&](uint32_t raw_arg) -> bool {
-        if (!site || !site->has_proto) return false;
+        if (!site || !site->has_arg_proto()) return false;
         const uint32_t max_args = (site->arg_count < hex::abi::kMaxClassifierArgs)
                                       ? site->arg_count
                                       : hex::abi::kMaxClassifierArgs;
@@ -9425,7 +9507,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     const IrVarNameEntry& ve = name_table.vars[i];
     if (ve.inst_idx < inst_count && vec128_wide[ve.inst_idx] == 0u) {
       const CType base_ty = resolve_inst_ctype(builder, input.insts, inst_count, ve.inst_idx,
-                                               input.types, input.call_abi, false);
+                                               effective_types, input.call_abi, false);
       const CType upg_ty = upgrade_array_base_type(ve.inst_idx, base_ty);
       if (upg_ty.kind != CTYPE_UNKNOWN) {
         if (!upgraded_var_types_map.set(scratch_arena, ve.inst_idx, upg_ty, &upgraded_oom)) upgraded_oom = true;
@@ -9647,7 +9729,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
           for (uint8_t r = 0u; r <= max_v; ++r) {
             if (fp_ids[r] == kNoVal) continue;
             bool q16 = false;
-            const uint8_t eb = infer_vec_ret_elem_bits(input.insts, inst_count, input.types, fp_ids[r], &q16);
+            const uint8_t eb = infer_vec_ret_elem_bits(input.insts, inst_count, effective_types, fp_ids[r], &q16);
             if (q16) any_q16 = true;
             else all_q16 = false;
             if (eb != 32u) all_f32 = false;
@@ -10084,7 +10166,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   lctx.lowered_calls = lowered_calls;
   lctx.lowered_call_count = lowered_count;
   lctx.materialized = materialized;
-  lctx.types = input.types;
+  lctx.types = effective_types;
   lctx.call_abi = input.call_abi;
   lctx.partial_call_count = &res.partial_call_count;
   lctx.guessed_call_count = &res.guessed_call_count;
@@ -10791,7 +10873,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       } else if (call_site && call_site->has_proto && call_site->abi.uses_x8_sret &&
           call_site->sret_value_id != kNoVal && call_site->sret_value_id < inst_count) {
         const CType sret_val_ty = resolve_inst_ctype(
-            builder, input.insts, inst_count, i, input.types, input.call_abi, true);
+            builder, input.insts, inst_count, i, effective_types, input.call_abi, true);
         const CType pointee_ty =
             (sret_val_ty.kind == CTYPE_VOID && sret_val_ty.ptr_depth == 0u)
                 ? CType::u(64u)
@@ -11052,6 +11134,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   //     another PHI variable of the same batch, all values go through temps.
   // ---------------------------------------------------------------------------
   uint32_t total_blocks = input.block_count;
+  uint32_t effective_entry_block = input.entry_block;
   struct PhiTemp {
     char name[24];
     uint16_t name_len;
@@ -11147,10 +11230,20 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         continue;
       }
       bool has_definition = false;
+      bool seen_virtual_entry = false;
       uint32_t valid_pred_count = 0u;
       for (uint32_t k = 0u; k < ph.phi_cnt; ++k) {
         const PhiArg& arg = input.phi_args[ph.phi_off + k];
         const uint32_t v = follow_copies(input.insts, inst_count, arg.val);
+        if (ph.block == input.entry_block && arg.pred_blk == kNoVal) {
+          if (seen_virtual_entry || v == kNoVal || v >= inst_count || input.insts[v].dead != 0u) {
+            ++res.unassigned_phi_count;
+          } else {
+            seen_virtual_entry = true;
+            if (v != i) has_definition = true;
+          }
+          continue;
+        }
         if (arg.pred_blk >= bc || v == kNoVal || v >= inst_count || input.insts[v].dead != 0u) {
           ++res.unassigned_phi_count;
           continue;
@@ -11212,6 +11305,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
 
     // Pass A: count split blocks.
     uint32_t split_needed = 0u;
+    const bool entry_has_virtual_copies =
+        (phi_total > 0u && input.entry_block < bc && blk_has_phi[input.entry_block] &&
+         edge_copy_count(kNoVal, input.entry_block) > 0u);
+    if (entry_has_virtual_copies) ++split_needed;
     if (phi_total > 0u) {
       for (uint32_t p = 0u; p < bc; ++p) {
         const StructurerBlock& sb = sblocks[p];
@@ -11473,7 +11570,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                            : ((dst_id < inst_count && vec128_wide[dst_id] != 0u &&
                                upgraded_var_types_map.idx[dst_id] == 0u)
                                   ? CType::u(128u)
-                                  : resolve_inst_ctype(builder, input.insts, inst_count, dst_id, input.types, input.call_abi, false));
+                                  : resolve_inst_ctype(builder, input.insts, inst_count, dst_id, effective_types, input.call_abi, false));
               phi_temp_for_inst[dst_id] = ti;
             }
             batch_tmp[k] = ti;
@@ -11510,7 +11607,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         StructurerBlock& eb = sblocks[e];
         eb = StructurerBlock{};
         eb.id = e;
-        const uint64_t pc = sblocks[p].term_addr != 0ULL ? sblocks[p].term_addr : sblocks[p].addr;
+        const uint64_t pc = (p < bc)
+                                ? (sblocks[p].term_addr != 0ULL ? sblocks[p].term_addr : sblocks[p].addr)
+                                : sblocks[s].addr;
         eb.addr = pc;
         eb.term_addr = pc;
         eb.term_op = TERM_BR;
@@ -11525,6 +11624,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       };
 
       bool oom = false;
+      if (entry_has_virtual_copies) {
+        const int32_t pre = split_edge(kNoVal, input.entry_block);
+        if (pre == -2) {
+          oom = true;
+        } else if (pre >= 0) {
+          effective_entry_block = static_cast<uint32_t>(pre);
+        } else {
+          ++res.unassigned_phi_count;
+        }
+      }
       for (uint32_t p = 0u; p < bc && !oom; ++p) {
         StructurerBlock& sb = sblocks[p];
         if (sb.term_op == TERM_BR) {
@@ -11737,7 +11846,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   StructurerCfg scfg{};
   scfg.blocks = sblocks;
   scfg.block_count = total_blocks;
-  scfg.entry_block = input.entry_block;
+  scfg.entry_block = effective_entry_block;
 
   res.structurer = structure_cfg(builder, scfg, config.structurer);
   if (builder.oom() || !res.structurer.ok) {
@@ -11879,7 +11988,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                          : ((idx < inst_count && vec128_wide[idx] != 0u &&
                              upgraded_var_types_map.idx[idx] == 0u)
                                 ? CType::u(128u)
-                                : resolve_inst_ctype(builder, input.insts, inst_count, idx, input.types, input.call_abi, false));
+                                : resolve_inst_ctype(builder, input.insts, inst_count, idx, effective_types, input.call_abi, false));
     const uint64_t pc = (idx < inst_count) ? input.insts[idx].pc : 0ULL;
     const uint32_t blk = (idx < inst_count) ? input.insts[idx].block : kNoVal;
     const hex::StringView nm(ve.final_name, ve.final_name_len);
@@ -12009,7 +12118,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                             ? i_upg
                             : ((vec128_wide[i] != 0u && upgraded_var_types_map.idx[i] == 0u)
                                    ? CType::u(128u)
-                                   : resolve_inst_ctype(builder, input.insts, inst_count, i, input.types, input.call_abi, false));
+                                   : resolve_inst_ctype(builder, input.insts, inst_count, i, effective_types, input.call_abi, false));
       locals[li++] = builder.make_decl(builder.clone_str(hex::StringView(ubuf, un)), uty, nullptr, {}, input.insts[i].pc, input.insts[i].block, false);
     }
   }
@@ -12622,10 +12731,10 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   func_ast.arm64_neon_fp_helpers = neon_fp_helpers;
   func_ast.arm64_neon_struct_helpers = neon_struct_helpers;
   func_ast.arm64_neon_tail_helpers = neon_tail_helpers;
-  if (input.types != nullptr) {
+  if (effective_types != nullptr) {
     for (uint32_t i = 0u; i < inst_count; ++i) {
       if (input.insts[i].dead) continue;
-      const IrType t = input.types->type_of(i);
+      const IrType t = effective_types->type_of(i);
       if (t.kind == TypeKind::VEC && t.bit_width == 64u)
         func_ast.arm64_vec64_typedef = true;
       if (t.kind == TypeKind::VEC && t.bit_width == 128u &&
@@ -12791,9 +12900,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     return res;
   }
 
-  if (input.types != nullptr) {
+  if (effective_types != nullptr) {
     for (uint32_t i = 0u; i < inst_count; ++i) {
-      if (input.insts[i].dead == 0u && !input.types->type_of(i).is_unknown()) {
+      if (input.insts[i].dead == 0u && !effective_types->type_of(i).is_unknown()) {
         ++res.typed_value_count;
       }
     }

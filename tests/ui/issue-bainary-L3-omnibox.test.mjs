@@ -95,7 +95,8 @@ class MockElement {
   dispatchEvent(ev) {
     const event = typeof ev === 'string' ? { type: ev, target: this, preventDefault() {} } : ev;
     if (!event.target) event.target = this;
-    for (const fn of [...(this.listeners.get(event.type) || [])]) fn(event);
+    // Let the test await the real async submit listener, not a guessed delay.
+    return Promise.all([...(this.listeners.get(event.type) || [])].map(fn => fn(event)));
   }
   setAttribute(k, v) { this.attributes.set(k, String(v)); }
   getAttribute(k) { return this.attributes.get(k) ?? null; }
@@ -175,7 +176,14 @@ function setupMockDom() {
   };
 }
 
-const flush = (ms = 110) => new Promise((r) => setTimeout(r, ms));
+// #9993: the 80ms debounce can queue another turn for external-sym.
+// Wait for the scheduled render, keeping a deadline for a missing dropdown.
+async function waitForDropdown(results) {
+  const deadline = performance.now() + 2000;
+  while (results.hidden && performance.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
 
 // Synthetic binary fixture for omnibox decision table
 const INTERNAL_ADDR = 0x2000n;
@@ -367,7 +375,7 @@ test('installCommandCenter: Dropdown Top Item, Enter, and Go button agree across
       cc.input.focus();
       cc.input.value = tc.query;
       cc.input.dispatchEvent('input');
-      await flush(120);
+      await waitForDropdown(results);
       assert.equal(results.hidden, false, `${tc.name}: dropdown should open`);
       assert.ok(results.children.length > 0, `${tc.name}: dropdown should have items`);
       results.children[0].click();
@@ -378,8 +386,7 @@ test('installCommandCenter: Dropdown Top Item, Enter, and Go button agree across
       actionsLog.length = 0;
       cc.input.focus();
       cc.input.value = tc.query;
-      form.dispatchEvent({ type: 'submit', target: form, preventDefault() {} });
-      await flush(30);
+      await form.dispatchEvent({ type: 'submit', target: form, preventDefault() {} });
       const enterSheets = dom.body.querySelectorAll('.sheet').length;
       const enterOutcome = [...actionsLog, `sheets:${enterSheets - dropdownSheets}`];
 
@@ -387,8 +394,7 @@ test('installCommandCenter: Dropdown Top Item, Enter, and Go button agree across
       actionsLog.length = 0;
       cc.input.focus();
       cc.input.value = tc.query;
-      form.dispatchEvent({ type: 'submit', target: goBtn, preventDefault() {} });
-      await flush(30);
+      await form.dispatchEvent({ type: 'submit', target: goBtn, preventDefault() {} });
       const goSheets = dom.body.querySelectorAll('.sheet').length;
       const goOutcome = [...actionsLog, `sheets:${goSheets - enterSheets}`];
 
@@ -401,4 +407,42 @@ test('installCommandCenter: Dropdown Top Item, Enter, and Go button agree across
   } finally {
     dom.restore();
   }
+});
+
+test('omnibox saved labels: match displayed ID prefixes as well as compact forms', async () => {
+  const { bookmarkLabel } = await import('../../js/ui/product-base.js');
+  const rows = [{ addr: '0042' }, { addr: 43n, name: 'Citrus' }, { addr: 42 }, { addr: 0x20000000000001n }];
+  const saved = async (query) => {
+    const { items } = await buildOmniboxCandidates({}, query, { bookmarkListOf: () => rows, bookmarkLabel });
+    return items.filter(item => item.kind === 'saved').map(item => [item.addr, item.title]);
+  };
+  const shown = await saved('');
+  assert.deepEqual(shown.map(([id]) => id), [42n, 43n, 0x20000000000001n]);
+  assert.match(shown[0][1], /0x0000002A$/);
+  assert.equal(shown[1][1], 'Citrus');
+  for (const q of ['0x0000002', '0X0000002', '0000002']) {
+    assert.deepEqual(await saved(q), shown.slice(0, 2), q);
+  }
+  assert.deepEqual(await saved('0x2'), shown);
+  assert.deepEqual(await saved('0x0000009'), []);
+});
+
+test('omnibox saved labels: padded IDs fill spare slots without displacing direct matches', async () => {
+  const query = '0x0000002';
+  const padded = Array.from({ length: 10 }, (_, i) => ({ addr: 32 + i, name: 'row-' + i }));
+  const direct = Array.from({ length: 10 }, (_, i) => ({
+    addr: 90 + i, ...[{ name: query }, { note: query }, { tags: [query] }][i % 3],
+  }));
+  const candidates = async rows => (await buildOmniboxCandidates({}, query, {
+    bookmarkListOf: () => rows, parseAddressInput: () => 2n,
+  })).items;
+  for (const count of [0, 1, 8, 9, 10]) {
+    const matches = direct.slice(0, count);
+    const items = await candidates([...padded, ...matches]);
+    const expected = [2n, ...matches.map(r => BigInt(r.addr)), ...padded.map(r => BigInt(r.addr))];
+    assert.deepEqual(items.map(item => item.addr), expected.slice(0, 10), 'direct hits: ' + count);
+  }
+  const items = await candidates([...padded, { addr: '32', name: query }]);
+  assert.equal(items[1].title, query);
+  assert.equal(items.filter(item => item.addr === 32n).length, 1);
 });

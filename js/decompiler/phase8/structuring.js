@@ -210,11 +210,15 @@ export function classifyEdge(edge, context) {
       return { construct: 'loop-guard-exit', reason: `the loop guard at block ${from} leaves the loop at header ${exitedLoop.header}` };
     }
     // The guard's own exit is the loop's normal way out; `break` is what every
-    // other exit means, and it only says where to go if they all agree.
+    // other exit means, and it only says where to go if all exits agree on the
+    // loop's single exit target (including the guard exit when present).
+    const guardExitTargets = new Set(exitedLoop.exitEdges
+      .filter((exit) => exit.from === exitedLoop.guardBlock)
+      .map((exit) => exit.to));
     const breakTargets = new Set(exitedLoop.exitEdges
       .filter((exit) => exit.from !== exitedLoop.guardBlock)
       .map((exit) => exit.to));
-    if (breakTargets.size === 1) {
+    if (breakTargets.size === 1 && (guardExitTargets.size === 0 || (guardExitTargets.size === 1 && guardExitTargets.has(to)))) {
       return { construct: 'loop-break', reason: `block ${from} breaks out of the loop at header ${exitedLoop.header} to its single break target` };
     }
     return {
@@ -447,14 +451,29 @@ export function runStructuringPass(context = {}, budget = {}, area = null) {
     }
     return set;
   };
+  // PR #9993 B8 row 318: two edges with array facts previously re-read
+  // the right array for every element of the left (see the observation
+  // counter in tests/performance/structuring-edge-indexing.test.mjs).
+  // Index only supplied iterables, for this pass. Do not retain an expanded
+  // copy of every implicit parent chain. A join may be one arm itself.
+  const postDominatorIndex = new Map();
+  const members = (index) => {
+    const raw = postDominatorSets?.[index];
+    if (raw == null) return ipdomChainSet(index);
+    if (typeof raw.has === 'function') return raw;
+    if (!postDominatorIndex.has(index)) postDominatorIndex.set(index, new Set(raw));
+    return postDominatorIndex.get(index);
+  };
   const sharedPostDominator = (left, right) => {
-    const leftSet = postDominatorSets?.[left] ?? ipdomChainSet(left);
-    const rightSet = postDominatorSets?.[right] ?? ipdomChainSet(right);
-    if (leftSet == null || rightSet == null) return undefined; // Not known.
-    const candidates = [...leftSet].filter((block) => block !== left && block !== right
-      && (typeof rightSet.has === 'function' ? rightSet.has(block) : [...rightSet].includes(block)));
-    if (candidates.length === 0) return null;
-    return candidates.sort((a, b) => a - b)[0];
+    const a = members(left), b = members(right);
+    if (a == null || b == null) return undefined; // Not known.
+    const swap = b.size < a.size && typeof b[Symbol.iterator] === 'function';
+    const scan = swap ? b : a, lookup = swap ? a : b;
+    let best = null;
+    for (const block of scan) {
+      if (lookup.has(block) && (best == null || block < best)) best = block;
+    }
+    return best;
   };
 
   const accountingContext = { byIndex, blockOrder, loopsByHeader, innermostLoopOf, dispatcherLoopOf, loopExitedBy, postDominates, ipdom, sharedPostDominator };

@@ -228,12 +228,13 @@ enum {
 };
 
 enum {
-  HEX_SIG_ENTRY_NONE          = 0u,
-  HEX_SIG_ENTRY_HAS_WILDCARDS = 1u << 0,
-  HEX_SIG_ENTRY_HAS_TAIL_CRC  = 1u << 1,
-  HEX_SIG_ENTRY_VENDOR_LIB    = 1u << 2,
-  HEX_SIG_ENTRY_CRYPTO_LIB    = 1u << 3,
-  HEX_SIG_ENTRY_VERSION_MASKED = 1u << 4,
+  HEX_SIG_ENTRY_NONE            = 0u,
+  HEX_SIG_ENTRY_HAS_WILDCARDS   = 1u << 0,
+  HEX_SIG_ENTRY_HAS_TAIL_CRC    = 1u << 1,
+  HEX_SIG_ENTRY_VENDOR_LIB      = 1u << 2,
+  HEX_SIG_ENTRY_CRYPTO_LIB      = 1u << 3,
+  HEX_SIG_ENTRY_VERSION_MASKED  = 1u << 4,
+  HEX_SIG_ENTRY_CROSS_TOOLCHAIN = 1u << 5,
 };
 
 enum {
@@ -273,7 +274,7 @@ typedef enum HexSigMatchStatus {
 // 32 bytes (alignas(4)) — HSIG1 Binary Pack Header
 typedef struct alignas(4) HexSigHeader {
   uint8_t  magic[4];         // +0x00: {'H', 'S', 'I', 'G'}
-  uint16_t version;          // +0x04: 1
+  uint16_t version;          // +0x04: 1 = original masks/chunks; 2 = writeback-aware continuous tail
   uint16_t arch_mask;        // +0x06: HEX_SIG_ARCH_*
   uint32_t entry_count;      // +0x08: number of HexSigEntry records
   uint32_t entries_off;      // +0x0C: byte offset to HexSigEntry[0] (>= 32, 8B aligned)

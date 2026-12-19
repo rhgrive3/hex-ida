@@ -175,6 +175,12 @@ export function addRange(range, delta, widthBits) {
   if (!bounds) {
     return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
   }
+  // PR #9993 audit reconciliation: [0,+inf) + 1 at width 8 may wrap
+  // from 127 to -128. A one-sided bound must not survive that possibility.
+  // Regression: tests/phase7/pointsto/lattice-laws.test.mjs.
+  if ((range.max == null && d > 0n) || (range.min == null && d < 0n)) {
+    return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
+  }
   const min = range.min == null ? null : range.min + d;
   const max = range.max == null ? null : range.max + d;
   if ((min != null && (min < bounds.min || min > bounds.max))
@@ -186,15 +192,17 @@ export function addRange(range, delta, widthBits) {
 
 /** Adds two ranges (pointer + ranged index). */
 export function addRanges(a, b, widthBits) {
-  if (rangeIsUnbounded(a) || rangeIsUnbounded(b)) {
-    return { range: UNBOUNDED_RANGE, lost: null };
-  }
-  const min = a.min + b.min;
-  const max = a.max + b.max;
   const bounds = signedBounds(widthBits);
-  if (!bounds || min < bounds.min || max > bounds.max) {
+  if (!bounds) return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
+  // #9993: [0,+inf) + [1,1] at width 8 can wrap. Interpret an
+  // unknown end as the corresponding machine-width extreme for overflow
+  // detection; retain the existing conservative unbounded result.
+  const min = (a.min ?? bounds.min) + (b.min ?? bounds.min);
+  const max = (a.max ?? bounds.max) + (b.max ?? bounds.max);
+  if (min < bounds.min || max > bounds.max) {
     return { range: UNBOUNDED_RANGE, lost: 'width-overflow' };
   }
+  if (rangeIsUnbounded(a) || rangeIsUnbounded(b)) return { range: UNBOUNDED_RANGE, lost: null };
   return { range: createOffsetRange(min, max), lost: null };
 }
 
@@ -210,7 +218,8 @@ export function rangeRelation(a, sizeA, b, sizeB) {
   const wb = big(sizeB);
   if (wa == null || wb == null || wa <= 0n || wb <= 0n) return 'unknown';
   if (rangeIsUnbounded(a) || rangeIsUnbounded(b)) return 'may';
-  if (a.exact && b.exact) {
+  if (a.min > a.max || b.min > b.max) return 'may';
+  if (a.exact === true && b.exact === true && a.min === a.max && b.min === b.max) {
     if (a.min === b.min && wa === wb) return 'must';
     if (a.min + wa <= b.min || b.min + wb <= a.min) return 'no';
     return 'may';

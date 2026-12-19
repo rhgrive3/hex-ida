@@ -46,23 +46,9 @@ test('FMOV D element from X is an exact merge-lane insert', () => {
   assert.equal(write.metadata.destinationSemantics, 'merge-selected-lane');
 });
 
-test('FMOV S element from W is an exact merge-lane insert', () => {
-  const effect = lift('fmov', 'v0.s[1], w1');
-  assert.equal(effect.completeness, 'exact-with-intrinsic');
-  const intrinsic = intrinsicOf(effect);
-  assert.equal(intrinsic.metadata.laneWidthBits, 32);
-  // A `w` operand names the low 32 bits of the physical x register: the exact
-  // machine effect reads x1 once and publishes the 32-bit architectural view as
-  // an explicit low-bits truncation, never as a separate invented register.
-  const read = reads(effect, 'x1')[0];
-  assert.ok(read, 'the physical general-purpose source x1 must be read');
-  assert.equal(read.metadata.architecturalViewRead, 'w1');
-  const truncation = effect.operations.find((operation) => operation.kind === 'value'
-    && operation.opcode === 'truncate' && operation.metadata?.readPolicy === 'low-bits');
-  assert.ok(truncation, 'the 32-bit W view must be an explicit low-bits truncation of the 64-bit read');
-  assert.equal(truncation.metadata.fromBits, 64);
-  assert.equal(truncation.metadata.toBits, 32);
-  assert.ok(writes(effect, 'v0').length === 1);
+test('FMOV S element and D[0] element forms are unencodable and stay explicitly partial', () => {
+  assertPartial(lift('fmov', 'v0.s[1], w1'), /fmov-element-width-unavailable/);
+  assertPartial(lift('fmov', 'v0.d[0], x1'), /fmov-element-width-unavailable/);
 });
 
 test('FMOV element forms that do not exist stay explicitly partial', () => {
@@ -77,7 +63,18 @@ test('FMOV vector-arrangement forms are not lane moves and stay unsupported', ()
   assertPartial(lift('fmov', 'x0, v0.2d'), /arm64-simd-instruction-unsupported:fmov/);
 });
 
-test('scalar FMOV stays owned by the FP lifter', () => {
+test('scalar FMOV stays owned by the FP lifter including 32-bit GP-to-FP transfers', () => {
+  const sFromW = lift('fmov', 's0, w1');
+  assert.equal(sFromW.completeness, 'exact');
+  assert.doesNotThrow(() => validateMachineEffectBundle(sFromW));
+  assert.ok(reads(sFromW, 'x1').length === 1, '32-bit GP source must be read via canonical x1');
+  const sWrite = writes(sFromW, 'v0')[0];
+  assert.ok(sWrite, 'scalar s0 transfer writes destination vector register v0');
+  assert.equal(sWrite.register.widthBits, 128);
+  assert.equal(sWrite.register.registerId, 'v0');
+  const wFromS = lift('fmov', 'w1, s0');
+  assert.equal(wFromS.completeness, 'exact');
+  assert.doesNotThrow(() => validateMachineEffectBundle(wFromS));
   assert.equal(lift('fmov', 's0, s1').completeness, 'exact');
   assert.equal(lift('fmov', 'd0, x5').completeness, 'exact');
   assert.equal(lift('fmov', 'x5, d0').completeness, 'exact');

@@ -152,6 +152,18 @@ let diamond;
   assert.ok(phi);
   assert.deepEqual(phi.incoming.map((item) => item.predecessorBlockId), ['body', 'entry']);
   assert.equal(getDefinitionForUse(ssa, renamedUse(ssa, 'header_read')).valueId, phi.valueId);
+
+  // #9993: the entry definition dominates the body but stops reaching the
+  // loop backedge after body_write. Editing only that input keeps the phi's
+  // type and origin valid; predecessor dominance alone cannot spot it.
+  const stale = structuredClone(ssa);
+  const inputs = stale.definitions.find((def) => def.valueId === phi.valueId).incoming;
+  const backedge = inputs.find((input) => input.predecessorBlockId === 'body');
+  const entry = inputs.find((input) => input.predecessorBlockId === 'entry');
+  assert.notEqual(backedge.valueId, entry.valueId);
+  backedge.valueId = entry.valueId;
+  assert.throws(() => validateSemanticSsa(stale, ir, cfg),
+    { name: 'TypeError', message: 'semantic-ssa-phi-stale-reaching-definition' });
 }
 
 // Nested loops remain bounded and dominance-correct.
@@ -232,6 +244,42 @@ let diamond;
   const reaching = getDefinitionForUse(ssa, renamedUse(ssa, 'read_after_unknown'));
   assert.equal(reaching.kind, 'unknown');
   assert.equal(reaching.sourceEntityId, 'unknown_write');
+}
+
+// #9993 reviews 4949805755 and 4951008878. A typed state-read only
+// observes its output width. An untyped call summary observes both
+// widths of the same logical variable, even when the ref is repeated.
+{
+  const blocks = ['entry'];
+  const values = [entryValue('i32', bit32), entryValue('i64', bit64),
+    definitionValue('o32', 'r32', bit32), definitionValue('o64', 'r64', bit64)];
+  const nodes = [
+    stateWrite('w32', 'entry', 'reg', 'i32'), stateRead('r32', 'entry', 'reg', 'o32'),
+    stateWrite('w64', 'entry', 'reg', 'i64'), stateRead('r64', 'entry', 'reg', 'o64'),
+    {
+      id: 'call', kind: 'call', blockId: 'entry', inputs: [], outputs: [], origin: origin('node:call'),
+      call: {
+        targetEntityIds: ['callee'], stateReads: [variable('reg'), variable('reg')],
+        memoryRead: { scope: 'none' }, memoryWrite: { scope: 'none' },
+        determinism: 'deterministic', noreturn: false, mayThrow: false,
+        summarySource: 'prototype', completeness: 'complete',
+      },
+    },
+  ];
+  const ir = semanticFunction({ blocks, nodes, values });
+  const cfg = semanticCfg({ blocks, edges: [] });
+  const ssa = buildSemanticSsa(ir, cfg);
+  validateSemanticSsa(structuredClone(ssa), ir, cfg);
+  for (const [id, widths] of [['r32', [32]], ['r64', [64]], ['call', [32, 64]]]) {
+    const uses = getSsaUsesForSourceEntity(ssa, id);
+    assert.deepEqual(uses.map(use => getDefinitionForUse(ssa, use).proof.machineType.widthBits).sort((a, b) => a - b), widths);
+    for (const use of uses) {
+      const missing = structuredClone(ssa);
+      missing.uses = missing.uses.filter(other => other.useId !== use.useId);
+      assert.equal(missing.uses.length, ssa.uses.length - 1);
+      assert.throws(() => validateSemanticSsa(missing, ir, cfg), /semantic-ssa-missing-ir-use/);
+    }
+  }
 }
 
 // Exact machine type survives, and same-looking state identities do not merge across type/width domains.
@@ -352,6 +400,113 @@ let diamond;
   }
   assert.ok(diamond.ssa.definitions.some((definition) => definition.variableKey === 'state.a'));
   assert.equal(targetPattern.test(stableStringify(diamond.ssa)), false);
+}
+
+// #9993 [436]: node ids and value ids occupy different namespaces. An
+// unknown seed named like a clobber is available before that clobber, too.
+{
+  const blocks = ['entry'];
+  const values = [entryValue('overwrite', bit32, 'state.a', 'unknown'),
+    definitionValue('v1', 'r1', bit32), definitionValue('v2', 'r2', bit32)];
+  const nodes = [stateRead('r1', 'entry', 'state.a', 'v1'), unknownStateWrite('overwrite', 'entry'),
+    stateRead('r2', 'entry', 'state.a', 'v2')];
+  const unknowns = [{ reason: 'state effect unavailable', categories: ['state'], detail: { nodeId: 'overwrite' } }];
+  const ir = semanticFunction({ blocks, nodes, values, completeness: 'partial', unknowns });
+  const cfg = semanticCfg({ blocks, edges: [] });
+  const ssa = buildSemanticSsa(ir, cfg);
+  validateSemanticSsa(ssa, ir, cfg);
+  assert.equal(getDefinitionForUse(ssa, renamedUse(ssa, 'r1')).proof.kind, 'entry-seed');
+  assert.equal(getDefinitionForUse(ssa, renamedUse(ssa, 'r2')).proof.kind, 'unknown-state-definition');
+  assert.notEqual(renamedUse(ssa, 'r1').valueId, renamedUse(ssa, 'r2').valueId);
+}
+
+// #9993 [437,438]: dominance alone does not imply a current state value.
+for (const where of ['entry', 'middle', 'last']) {
+  const blocks = ['entry', 'middle', 'last'];
+  const values = [entryValue('arg', bit32), definitionValue('va', 'r', bit32), definitionValue('vb', 'r', bit32)];
+  const nodes = [
+    stateWrite('a1', 'entry', 'state.a', 'arg'), stateWrite('b1', 'entry', 'state.b', 'arg'),
+    stateWrite('a2', where, 'state.a', 'arg'), { ...stateRead('r', 'last', 'state.a', 'va'), outputs: ['va', 'vb'] },
+  ];
+  const ir = semanticFunction({ blocks, nodes, values });
+  const cfg = semanticCfg({ blocks, edges: [['entry', 'middle'], ['middle', 'last']] });
+  const ssa = buildSemanticSsa(ir, cfg);
+  validateSemanticSsa(ssa, ir, cfg);
+  for (const [source, expected] of [['a1', /stale-reaching-definition/], ['b1', /use-variable-mismatch/]]) {
+    const stale = structuredClone(ssa);
+    stale.uses.find(use => use.sourceEntityId === 'r').valueId =
+      stale.definitions.find(def => def.sourceEntityId === source).valueId;
+    assert.throws(() => validateSemanticSsa(stale, ir, cfg), expected);
+  }
+  const missing = structuredClone(ssa);
+  missing.uses = missing.uses.filter(use => use.proof.sourceSemanticValueId !== 'vb');
+  assert.throws(() => validateSemanticSsa(missing, ir, cfg), /missing-ir-use/);
+}
+
+// #9993: state observations carry a variable identity; consuming their
+// scalar result uses the separate null-identity semantic-value channel.
+{
+  const blocks = ['entry'];
+  const values = [entryValue('arg', bit32), definitionValue('v1', 'r1', bit32), definitionValue('v2', 'r2', bit32)];
+  const nodes = [stateWrite('w', 'entry', 'state.a', 'arg'), stateRead('r1', 'entry', 'state.a', 'v1'),
+    stateRead('r2', 'entry', 'state.a', 'v2'), ret('use', 'entry', ['v1', 'v2'])];
+  const ir = semanticFunction({ blocks, nodes, values, completeness: 'partial',
+    unknowns: [{ reason: 'unlocated state effect', categories: ['state'] }] });
+  const cfg = semanticCfg({ blocks, edges: [] });
+  const ssa = buildSemanticSsa(ir, cfg);
+  validateSemanticSsa(structuredClone(ssa), ir, cfg);
+  for (const use of ssa.uses) {
+    const def = getDefinitionForUse(ssa, use);
+    const read = use.proof.kind === 'renamed-use';
+    assert.deepEqual(use.proof.variableIdentity, read ? variable('state.a') : null);
+    assert.deepEqual(def.proof.variableIdentity, use.proof.variableIdentity);
+    if (read) assert.equal(def.sourceEntityId, '@function-level-state-unknown:' + use.sourceEntityId);
+  }
+  for (const source of ['w', '@function-level-state-unknown', '@function-level-state-unknown:r1']) {
+    const stale = structuredClone(ssa);
+    renamedUse(stale, 'r2').valueId = stale.definitions.find(def => def.sourceEntityId === source).valueId;
+    assert.throws(() => validateSemanticSsa(stale, ir, cfg), /stale-reaching-definition/);
+  }
+  // #9993: deleting the clobber must not make a stale binding current.
+  for (const all of [false, true]) {
+    const stale = structuredClone(ssa);
+    const source = all ? 'w' : '@function-level-state-unknown:r1';
+    const prior = stale.definitions.find(def => def.sourceEntityId === source);
+    stale.definitions = stale.definitions.filter(def => all ? !def.proof.broadUnknown
+      : def.sourceEntityId !== '@function-level-state-unknown:r2');
+    for (const use of stale.uses) {
+      if (use.sourceEntityId === 'r2' || (all && use.sourceEntityId === 'r1')) use.valueId = prior.valueId;
+    }
+    assert.throws(() => validateSemanticSsa(stale, ir, cfg), /missing-read-clobber/);
+  }
+  for (const kind of ['state-read', 'state-write']) {
+    const malformed = structuredClone(ir);
+    delete malformed.nodes.find(node => node.kind === kind).variable;
+    assert.throws(() => validateSemanticSsa(ssa, malformed, cfg), /semantic-ir-state-node-requires-variable/);
+  }
+}
+
+// #9993: real IR node IDs are opaque. A write named like an unlocated
+// read clobber must not move that clobber to the end of the block.
+{
+  const blocks = ['entry'];
+  const cfg = semanticCfg({ blocks, edges: [] });
+  const base = '@function-level-state-unknown';
+  for (const ids of [[base], [base + ':r:1'], [base, base + '#1:r:1', base + '#2']]) {
+    const values = [entryValue('arg', bit32), definitionValue('v', 'r:1', bit32)];
+    const nodes = [stateWrite('w', 'entry', 'a', 'arg'), stateRead('r:1', 'entry', 'a', 'v'),
+      ...ids.map(id => stateWrite(id, 'entry', 'b', 'v'))];
+    const ir = semanticFunction({ blocks, nodes, values, completeness: 'partial',
+      unknowns: [{ reason: 'unlocated state effect', categories: ['state'] }] });
+    const ssa = buildSemanticSsa(ir, cfg);
+    validateSemanticSsa(structuredClone(ssa), ir, cfg);
+    const read = getDefinitionForUse(ssa, renamedUse(ssa, 'r:1'));
+    assert.equal(read.proof.broadUnknown, true);
+    for (const def of ssa.definitions) if (def.proof.broadUnknown) assert.ok(!ids.includes(def.sourceEntityId));
+    const stale = structuredClone(ssa);
+    renamedUse(stale, 'r:1').valueId = stale.definitions.find(def => def.sourceEntityId === 'w').valueId;
+    assert.throws(() => validateSemanticSsa(stale, ir, cfg), /stale-reaching-definition/);
+  }
 }
 
 console.log('semantic-v2 generic scalar SSA: PASS');

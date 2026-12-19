@@ -2,6 +2,32 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseLocalTypesHeader, compileParsedHeaderToIr } from '../js/analysis/types/core/c11-header-parser.js';
 
+test('PR #9993: keep the element pointer in a pointer-to-array, but not a callback return pointer', () => {
+  for (const ptrSize of [4, 8]) {
+    const parsed = parseLocalTypesHeader([
+      'typedef int *Element;',
+      'typedef int *(*Direct)[3];',
+      'typedef Element (*Named)[3];',
+      'struct Box { int *(*d[2])[3]; Element (*n[2])[3]; Direct a; Named b; char end; };',
+      'void see(int *(*d)[3], Element (*n)[3], Direct a, Named b, int (*plain)[3]);',
+      'void visit(int *(*a)(void), Element (*b)(void), int *(**c)(void));',
+      'void read_rows(const int *(**a)[3][4], volatile int *(*b)[4]);',
+    ].join('\n'), { abi: { ptrSize, ptrAlign: ptrSize } });
+    assert.deepEqual(parsed.diagnostics, []);
+    const ir = compileParsedHeaderToIr(parsed);
+    const params = name => ir.functions.find(f => f.name === name)?.paramHexTypes;
+    assert.deepEqual(params('see'), [0x20007, 0x20007, 0x20007, 0x20007, 0x10007]);
+    assert.deepEqual(params('visit'), [0x610001, 0x610001, 0x620001]);
+    assert.deepEqual(params('read_rows'), [0xb0007, 0x20007]);
+    const fields = ir.structLayouts.find(s => s.name === 'Box').members;
+    assert.deepEqual(fields.slice(0, 4).map(f => [f.name, f.hexType, f.offset, f.size]), [
+      ['d', 0x20007, 0, 2 * ptrSize], ['n', 0x20007, 2 * ptrSize, 2 * ptrSize],
+      ['a', 0x20007, 4 * ptrSize, ptrSize], ['b', 0x20007, 5 * ptrSize, ptrSize],
+    ]);
+    assert.equal(fields[4].offset, 6 * ptrSize);
+  }
+});
+
 const cases = [
   ['C11 object', 'struct S { char c; }; _Alignas(64) struct S obj;', 1],
   ['C11 inline object', '_Alignas(64) struct S { char c; } obj;', 1],
@@ -769,4 +795,166 @@ test('#10046: unknown array extents cannot publish a fabricated size',()=>{
  const p=parseLocalTypesHeader('struct S { char bytes[sizeof(int)]; char next; }; struct P { char (*items[sizeof(int)])(void); }; void f(char x[sizeof(int)]);');
  assert.equal(p.structs.get('S').layoutState,'partial');assert.equal(p.structs.get('P').layoutState,'partial');
  assert.ok(compileParsedHeaderToIr(p).functions.some(f=>f.name==='f'));
+});
+
+test('PR #9993: trailing alignment belongs to its declarator, not the next member', () => {
+  for (const [source, size, align, expected] of [
+    ['struct S { char a; int b __attribute__((aligned(16))), c; char d; };',
+      32, 16, [['a',0,1],['b',16,4],['c',20,4],['d',24,1]]],
+    ['struct S { char a; _Alignas(8) int b __attribute__((aligned(16))), c; char d; };',
+      32, 16, [['a',0,1],['b',16,4],['c',24,4],['d',28,1]]],
+    ['struct S { char a; int b[2] __attribute__((aligned(8))), c[2]; };',
+      24, 8, [['a',0,1],['b',8,8],['c',16,8]]],
+    ['union S { int a __attribute__((aligned(16))); char b; };',
+      16, 16, [['a',0,4],['b',0,1]]],
+    ['struct S { char a; int b __attribute__((unused)), c; };',
+      12, 4, [['a',0,1],['b',4,4],['c',8,4]]],
+    ['typedef int Item; struct S { char a; Item b __attribute__((aligned(16))), c; char d; };',
+      32, 16, [['a',0,1],['b',16,4],['c',20,4],['d',24,1]]],
+    ['#pragma pack(push,1)\nstruct S { char a; int b __attribute__((aligned(16))); char c; };\n#pragma pack(pop)',
+      6, 1, [['a',0,1],['b',1,4],['c',5,1]]],
+    ['#pragma pack(push,2)\nstruct S { char a; int b __attribute__((aligned(16))), c; char d; };\n#pragma pack(pop)',
+      12, 2, [['a',0,1],['b',2,4],['c',6,4],['d',10,1]]],
+    ['struct __attribute__((packed)) S { char a; int b __attribute__((aligned(16))); char c; };',
+      32, 16, [['a',0,1],['b',16,4],['c',20,1]]],
+    ['#pragma pack(push,2)\nstruct S { char a; _Alignas(8) int b __attribute__((aligned(16))), c; char d; };\n#pragma pack(pop)',
+      12, 2, [['a',0,1],['b',2,4],['c',6,4],['d',10,1]]],
+    ['typedef int Item; struct S { char a; Item b __attribute__((packed)), c; char d; };',
+      16, 4, [['a',0,1],['b',1,4],['c',8,4],['d',12,1]]],
+    ['struct S { char a; int b __attribute__((packed, aligned(2))), c; char d; };',
+      16, 4, [['a',0,1],['b',2,4],['c',8,4],['d',12,1]]],
+  ]) {
+    const parsed = parseLocalTypesHeader(source);
+    const def = parsed.structs.get('S') ?? parsed.unions.get('S');
+    const layout = compileParsedHeaderToIr(parsed).structLayouts.find(item => item.name === 'S');
+    assert.deepEqual([def.size, def.align, layout.totalSize], [size, align, size], source);
+    for (const fields of [def.members, layout.members]) {
+      assert.deepEqual(fields.map(m => [m.name, m.offset, m.size]), expected, source);
+    }
+  }
+});
+
+test('PR #9993: an unknown suffix keeps member names but cannot certify the layout', () => {
+  const parsed = parseLocalTypesHeader(
+    'struct S { char a; int b __attribute__((aligned(MISSING))), c; }; struct Plain { int n; };',
+  );
+  const def = parsed.structs.get('S');
+  assert.equal(def.layoutState, 'partial');
+  assert.deepEqual(def.fields.map(f => [f.name, f.alignUnknown]), [['a',false],['b',true],['c',false]]);
+  assert.deepEqual(compileParsedHeaderToIr(parsed).structLayouts.map(s => s.name), ['Plain']);
+});
+
+test('PR #9993: explicit MSVC member alignment can exceed pragma pack, unlike Windows GNU', () => {
+  for (const [options, ms] of [
+    [{ target: 'x86_64-pc-windows-msvc' }, true],
+    [{ abiAdapter: { targetTriple: 'aarch64-pc-windows-msvc19.40' } }, true],
+    [{ triple: 'i686-pc-windows-msvc' }, true],
+    [{ target: 'x86_64-w64-windows-gnu' }, false],
+    [{ platform: 'mingw32' }, false],
+    [{ target: 'x86_64-unknown-linux-gnu' }, false],
+    [{ targetTriple: 'aarch64-apple-darwin' }, false],
+    [{}, false],
+  ]) {
+    for (const [declaration, expected] of [
+      ['__declspec(align(8)) int y;', ms ? [16, 8, 0, 8, 12] : [6, 1, 0, 1, 5]],
+      ['_Alignas(8) int y;', ms ? [16, 8, 0, 8, 12] : [6, 1, 0, 1, 5]],
+      ['int y __attribute__((aligned(8))), next;', ms ? [24, 8, 0, 8, 12, 16] : [10, 1, 0, 1, 5, 9]],
+      ['int y;', [6, 1, 0, 1, 5]],
+    ]) {
+      const parsed = parseLocalTypesHeader([
+        '#pragma pack(push,1)', 'struct X { char x; ' + declaration + ' char z; };',
+        '#pragma pack(pop)', 'struct Y { char x; int y; };',
+      ].join('\n'), options);
+      const x = parsed.structs.get('X');
+      const ir = compileParsedHeaderToIr(parsed).structLayouts.find(row => row.name === 'X');
+      assert.deepEqual([x.size, x.align, ...x.members.map(m => m.offset)], expected);
+      assert.deepEqual([ir.totalSize, ...ir.members.map(m => m.offset)], [expected[0], ...expected.slice(2)]);
+      assert.equal(parsed.structs.get('Y').members[1].offset, 4);
+    }
+  }
+});
+
+test('PR #9993 A132: forward tags observe the same labelled pack stack as complete records', () => {
+  for (const outer of [1, 2, 4]) for (const inner of [1, 2, 4]) {
+    for (const [pop, expected, next] of [
+      ['absent', inner, outer], ['inner', outer, 0], ['outer', 0, 0],
+      ['absent, 4', 4, outer], ['inner, 2', 2, 0],
+    ]) {
+      const parsed = parseLocalTypesHeader([
+        '#pragma pack(push, outer, ' + outer + ')',
+        '#pragma pack(push, inner, ' + inner + ')',
+        '#pragma pack(pop, ' + pop + ')',
+        '#pragma pack(show)',
+        'struct F; union U; struct S { char x; double y; };',
+        '#pragma pack(pop)',
+        'struct G; struct T { char x; double y; };',
+      ].join('\n'));
+      const s = parsed.structs.get('S'), t = parsed.structs.get('T');
+      assert.deepEqual([parsed.structs.get('F').pack, parsed.unions.get('U').pack, s.pack, s.members[1].offset],
+        [expected, expected, expected, expected || 8], [outer, inner, pop].join(':'));
+      assert.deepEqual([parsed.structs.get('G').pack, t.pack, t.members[1].offset], [next, next, next || 8]);
+    }
+  }
+});
+
+test('PR #9993 A132: forward tags use merged conditional packing, not the synthetic-token stack', () => {
+  for (const other of [2, 4]) {
+    const parsed = parseLocalTypesHeader([
+      '#pragma pack(push, outer, 1)',
+      '#if feature(1)',
+      '#pragma pack(push, branch, 2)',
+      '#else',
+      '#pragma pack(push, branch, ' + other + ')',
+      '#endif',
+      'struct F; union U; struct S { char x; double y; };',
+      '#pragma pack(pop, branch)',
+      'struct G; struct T { char x; double y; };',
+      '#pragma pack(pop, outer)',
+    ].join('\n'));
+    const s = parsed.structs.get('S');
+    assert.deepEqual([parsed.structs.get('F').pack, parsed.unions.get('U').pack, s.pack, s.layoutState],
+      other === 2 ? [2, 2, 2, 'defined'] : [0, 0, 0, 'partial']);
+    assert.equal(parsed.structs.get('G').pack, 1);
+    assert.equal(parsed.structs.get('T').members[1].offset, 1);
+  }
+});
+
+test('PR #9993 A134: proven integer conditions retain exactly one local type and its users', () => {
+  const cases = [
+    ['1', 4], ['0', 8], ['1-1', 8], ['1 / 1', 4], ['0 / 1', 8], ['1 % 1', 8],
+    ['0x0', 8], ['0x1', 4], ['1 << 1', 4], ['0 << 1', 8],
+    ['-7 / 3 == -2', 4], ['-7 % 3 == -1', 4], ['7 % -3 == 1', 4],
+    ['1 || 1/0', 4], ['0 && 1%0', 8], ['0 ? 1/0 : 1', 4],
+    ['1L + 2LL == 3', 4], ['!0x0u', 4], ['(00llU)', 8],
+  ];
+  for (const suffix of ['U', 'L', 'ULL', 'u', 'ul', 'lu', 'LL', 'll', 'uLL', 'LLU']) {
+    cases.push(['1' + suffix, 4], ['0' + suffix, 8]);
+  }
+  for (const [expr, size] of cases) {
+    const parsed = parseLocalTypesHeader([
+      '#define OPTION (' + expr + ')',
+      '#if 0', 'typedef char Widget;', '#elif OPTION',
+      'typedef int Widget;', '#else', 'typedef long long Widget;', '#endif',
+      'struct View { Widget item; };', 'Widget item(void);',
+    ].join('\n'));
+    const ir = compileParsedHeaderToIr(parsed);
+    assert.deepEqual(parsed.diagnostics, [], expr);
+    assert.equal(ir.types.find(t => t.name === 'Widget')?.bits, size * 8, expr);
+    assert.equal(ir.structLayouts.find(s => s.name === 'View')?.totalSize, size, expr);
+    assert.deepEqual(ir.functions.map(f => f.name), ['item'], expr);
+  }
+});
+
+test('PR #9993 A134: unsafe promotions and unevaluable active quotients stay unresolved', () => {
+  for (const expr of [
+    '-1 < 1U', '~0U > 0', '(1 ? -1 : 0U) < 0', '1U / 2', '1UU', '1lL', '08U',
+    '1 / 0', '1 % 0', '(-9223372036854775807 - 1) / -1', '(-9223372036854775807 - 1) % -1',
+    '0xffffffffffffffff / 2', '9223372036854775808L', '1LL << 63',
+  ]) {
+    const parsed = parseLocalTypesHeader([
+      '#if ' + expr, 'int left(void);', '#else', 'int right(void);', '#endif',
+    ].join('\n'));
+    assert.deepEqual(parsed.functions.map(f => f.name), ['left', 'right'], expr);
+    assert.ok(parsed.diagnostics.some(d => /Unresolved preprocessor condition/.test(d.message)), expr);
+  }
 });

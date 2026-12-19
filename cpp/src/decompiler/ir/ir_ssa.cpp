@@ -3151,10 +3151,8 @@ HexStatus build_arm64_ssa(
   uint64_t phi_cap_raw = ((phi_cap_a > phi_cap_b) ? phi_cap_a : phi_cap_b) + clobber_phi_args;
   if (phi_cap_join > phi_cap_raw) phi_cap_raw = phi_cap_join;
   if (phi_cap_raw > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
-  out->phi_arg_cap = static_cast<uint32_t>(phi_cap_raw);
 
   out->insts = arena.alloc<IrInst>(out->inst_cap);
-  out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
   out->terms = hex::arena_alloc_zeroed<BlockTerm>(arena, nb);
   const SsaSwitchTarget** sw_targets_arr = hex::arena_alloc_zeroed<const SsaSwitchTarget*>(arena, nb);
   uint32_t* sw_counts_arr = hex::arena_alloc_zeroed<uint32_t>(arena, nb);
@@ -3164,6 +3162,7 @@ HexStatus build_arm64_ssa(
   out->switch_targets = sw_targets_arr;
   out->switch_target_counts = sw_counts_arr;
   out->switch_defaults = sw_defaults_arr;
+  uint64_t switch_args = 0u;
   for (uint32_t b = 0u; b < real_nb; ++b) {
     const uint32_t last_idx = out->blk_end[b] - 1u;
     if (out->dec[last_idx].kind != DEC_BR) continue;
@@ -3179,10 +3178,26 @@ HexStatus build_arm64_ssa(
     }
     sw_targets_arr[b] = stgts;
     sw_counts_arr[b] = sh->target_count;
+    if (out->cfg.reachable_mask[b]) switch_args += sh->target_count;
     sw_defaults_arr[b] = (sh->default_idx >= 0 && static_cast<uint32_t>(sh->default_idx) < word_count)
                              ? static_cast<int32_t>(out->insn_to_blk[static_cast<uint32_t>(sh->default_idx)])
                              : -1;
   }
+  // PR #9993 B4/B7: OP_SWITCH shares phi_args, but its case labels are
+  // not deduplicated like CFG successors. An entry backedge also needs
+  // the implicit caller input: add both edges for a single predecessor
+  // (not yet a join), or just that input for an already-counted join.
+  // Use existing headroom first; ordinary non-switch functions are unchanged.
+  // Regression: test_switch_with_entry_phis_rows_69_70.
+  if (switch_args != 0u) {
+    const uint32_t preds = out->pred_off[1] - out->pred_off[0];
+    const uint32_t extra_edges = preds == 0u ? 0u : (preds == 1u ? 2u : 1u);
+    const uint64_t needed = (static_cast<uint64_t>(join_edges) + extra_edges) * nslots + switch_args;
+    if (needed > 0x0FFFFFFFULL) return HEX_ERR_RESOURCE_LIMIT;
+    if (needed > phi_cap_raw) phi_cap_raw = needed;
+  }
+  out->phi_arg_cap = static_cast<uint32_t>(phi_cap_raw);
+  out->phi_args = arena.alloc<PhiArg>(out->phi_arg_cap);
   if (out->terms) {
     for (uint32_t b = 0u; b < nb; ++b) {
       out->terms[b].val = kNoVal;
@@ -3276,8 +3291,10 @@ HexStatus build_arm64_ssa(
           ++reach_preds;
         }
       }
-      if (reach_preds < 2u) continue;
-      const int32_t ib = out->cfg.idom[b];
+      // Block 0 has an implicit virtual entry predecessor (function entry).
+      const uint32_t eff_preds = reach_preds + (b == 0u ? 1u : 0u);
+      if (eff_preds < 2u) continue;
+      const int32_t ib = (b == 0u) ? -1 : out->cfg.idom[b];
       for (uint32_t e = pb; e < pe; ++e) {
         int32_t runner = out->pred_src[e];
         while (runner >= 0 && runner != ib) {
@@ -3313,8 +3330,10 @@ HexStatus build_arm64_ssa(
           ++reach_preds;
         }
       }
-      if (reach_preds < 2u) continue;
-      const int32_t ib = out->cfg.idom[b];
+      // Block 0 has an implicit virtual entry predecessor (function entry).
+      const uint32_t eff_preds = reach_preds + (b == 0u ? 1u : 0u);
+      if (eff_preds < 2u) continue;
+      const int32_t ib = (b == 0u) ? -1 : out->cfg.idom[b];
       for (uint32_t e = pb; e < pe; ++e) {
         int32_t runner = out->pred_src[e];
         while (runner >= 0 && runner != ib) {
@@ -3378,7 +3397,9 @@ HexStatus build_arm64_ssa(
             }
           }
           if (pcnt == 0u) continue;
-          if (out->num_phi_args + pcnt > out->phi_arg_cap) return HEX_ERR_OOM;
+          const bool has_virtual_entry = (y == 0u);
+          const uint32_t total_pcnt = pcnt + (has_virtual_entry ? 1u : 0u);
+          if (out->num_phi_args + total_pcnt > out->phi_arg_cap) return HEX_ERR_OOM;
 
           IrInst phi = make_base_inst(OP_PHI, 64u, y, out->blk_addr[y]);
           phi.slot = s;
@@ -3400,7 +3421,10 @@ HexStatus build_arm64_ssa(
             phi.reg_class = REG_CLASS_GP;
           }
           phi.phi_off = out->num_phi_args;
-          phi.phi_cnt = static_cast<uint16_t>(pcnt);
+          phi.phi_cnt = static_cast<uint16_t>(total_pcnt);
+          if (has_virtual_entry) {
+            out->phi_args[out->num_phi_args++] = PhiArg{kNoVal, kNoVal};
+          }
           for (uint32_t k = pb; k < pe; ++k) {
             const int32_t pr = out->pred_src[k];
             if (pr >= 0 && static_cast<uint32_t>(pr) < nb &&
@@ -3744,10 +3768,19 @@ HexStatus build_arm64_ssa(
         fr.entered = true;
         fr.undo_mark = undo_top;
 
-        // Activate PHIs at top of block b
+        // Activate PHIs at top of block b (for block 0, seed virtual entry edge from OP_PARAM/OP_CALLEE_SAVED).
         for (uint32_t k = blk_phi_off[b]; k < blk_phi_off[b + 1u]; ++k) {
           const uint32_t pid = blk_phi_ids[k];
-          if (!set_slot(out->insts[pid].slot, pid)) return HEX_ERR_OOM;
+          const IrInst& phi = out->insts[pid];
+          if (b == 0u) {
+            for (uint32_t a = 0u; a < phi.phi_cnt; ++a) {
+              PhiArg& pa = out->phi_args[phi.phi_off + a];
+              if (pa.pred_blk == kNoVal) {
+                pa.val = cur_val[phi.slot];
+              }
+            }
+          }
+          if (!set_slot(phi.slot, pid)) return HEX_ERR_OOM;
         }
 
         uint32_t last_term_inst = kNoVal;
@@ -6090,9 +6123,9 @@ HexStatus build_arm64_ssa(
 
     // Guard (stable ID PR10016-ENTRY-LOOP, found while reproducing PR #10016
     // review thread 4835574432; regression test_ir_decompile_native
-    // test_branch_to_entry_is_refused): entry definitions live in block 0
-    // and no PHI joins them with a back edge into block 0, so every read of
-    // an entry value inside such a loop sees the entry value on every
+    // test_branch_to_entry_is_refused): #9993 joins the caller and the
+    // back edge in SSA, but C lowering cannot initialize such a PHI on
+    // the virtual predecessor. Losing the update repeats the first
     // iteration. `1: add x1,x1,#1; cmp x1,#4; b.ne 1b; mov x0,x1; ret`
     // returns 4 but became `do { v1 = a2 + 1; } while (v1 != 4);`, which
     // never ends for a2 != 3. Refuse when a slot redefined around such an
@@ -6138,7 +6171,14 @@ HexStatus build_arm64_ssa(
         }
         if (ins.op == OP_PHI && out->phi_args && ins.phi_off <= out->num_phi_args &&
             ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
-          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) note(out->phi_args[ins.phi_off + k].val);
+          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+            const PhiArg& arg = out->phi_args[ins.phi_off + k];
+            // #9993 rows 69/70: the virtual seed is not a machine read.
+            // A dead entry PHI for a register overwritten before use must
+            // not reject an LL/SC retry (test_arm64_llsc_native).
+            if (ins.block == 0u && arg.pred_blk == kNoVal) continue;
+            note(arg.val);
+          }
         }
       }
       for (uint32_t a2 = 0u; out->call_args && a2 < out->num_call_args; ++a2) note(out->call_args[a2]);
@@ -6153,6 +6193,13 @@ HexStatus build_arm64_ssa(
         if ((entry_read[id] & 1u) != 0u &&
             ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_KEEP_LO64) {
           note(ins.src1);
+        }
+      }
+      if (opts.require_lowerable_entry) {
+        for (uint32_t k = blk_phi_off[0]; k < blk_phi_off[1]; ++k) {
+          const uint32_t id = blk_phi_ids[k];
+          if (entry_redef[out->insts[id].slot] && (entry_read[id] & 1u) != 0u)
+            return HEX_ERR_UNSUPPORTED;
         }
       }
       for (uint32_t sl = 0u; sl < nslots; ++sl) {

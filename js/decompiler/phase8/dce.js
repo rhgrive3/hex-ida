@@ -106,7 +106,7 @@ export function observableEffectReason(instruction) {
   // A division that can trap on a zero divisor is not pure. The IR records
   // faults on the operation when it knows about them; an unrecorded fault set on
   // a trapping operator is treated as a fault.
-  if (op === 'bin' && ['udiv', 'sdiv', 'urem', 'srem'].includes(instruction.sub)) {
+  if (op === 'bin' && ['udiv', 'sdiv', 'div', 'urem', 'srem', 'rem', 'umod', 'smod', 'mod'].includes(instruction.sub)) {
     const faults = instruction.extra?.faults;
     if (!Array.isArray(faults) || faults.length > 0) return `${instruction.sub} can trap on a zero divisor`;
   }

@@ -171,6 +171,24 @@ inline bool decode_sleb128(const uint8_t* buf, uint32_t len, uint32_t& pos, int6
   return false;
 }
 
+inline bool is_signed_dwarf_fmt(uint8_t enc) {
+  const uint8_t fmt = enc & 0x0Fu;
+  return fmt == HEX_DW_EH_PE_sleb128 || fmt == HEX_DW_EH_PE_sdata2 ||
+         fmt == HEX_DW_EH_PE_sdata4 || fmt == HEX_DW_EH_PE_sdata8;
+}
+
+inline bool add_dwarf_offset(uint64_t base, uint64_t raw, bool is_signed, uint64_t& out) {
+  if (is_signed && static_cast<int64_t>(raw) < 0) {
+    const uint64_t mag = 0ULL - raw;
+    if (mag > base) return false;
+    out = base - mag;
+    return true;
+  }
+  if (raw > ~0ULL - base) return false;
+  out = base + raw;
+  return true;
+}
+
 inline bool read_dwarf_encoded(
     const uint8_t* buf,
     uint32_t len,
@@ -257,8 +275,7 @@ inline bool read_dwarf_encoded(
   }
 
   if (apply_base && raw != 0ULL && app == HEX_DW_EH_PE_funcrel) {
-    if (raw > ~0ULL - base_va) return false;
-    out_val = base_va + raw;
+    if (!add_dwarf_offset(base_va, raw, is_signed_dwarf_fmt(enc), out_val)) return false;
   } else {
     out_val = raw;
   }
@@ -657,11 +674,17 @@ HexStatus hex_sparse_switch_detect(
       has_last_cmp = false;
       continue;
     }
+    uint32_t written_mask = hex::arm64::decode_reg_usage(w).gp_write;
     const uint8_t written_rd = extract_gp_written_reg(w);
-    if (written_rd < 31u) {
-      reg_has_const[written_rd] = false;
-      if (has_last_cmp && written_rd == last_cmp_reg) {
-        has_last_cmp = false;
+    if (written_rd < 31u) written_mask |= (1u << written_rd);
+    while (written_mask != 0u) {
+      const uint8_t wr = static_cast<uint8_t>(__builtin_ctz(written_mask));
+      written_mask &= (written_mask - 1u);
+      if (wr < 31u) {
+        reg_has_const[wr] = false;
+        if (has_last_cmp && wr == last_cmp_reg) {
+          has_last_cmp = false;
+        }
       }
     }
     // Exact ARM64 NZCV-modifying instructions (ADDS/SUBS/ANDS/BICS/ADCS/SBCS/CCMP/CCMN/FCMP/FCCMP)
@@ -760,6 +783,9 @@ HexStatus hex_lsda_parse(
   const uint32_t cs_tbl_end = pos + cs_tbl_len;
   out_header->call_site_tbl_len = cs_tbl_len;
   out_header->action_table_off = cs_tbl_end;
+  if (ttype_enc != HEX_DW_EH_PE_omit && ttype_base_off < cs_tbl_end) {
+    return HEX_ERR_INVALID_ARG;
+  }
 
   const uint32_t act_start = cs_tbl_end;
   const uint32_t act_end = (ttype_base_off > act_start && ttype_base_off <= lsda_len)
@@ -893,14 +919,17 @@ HexStatus hex_lsda_parse(
       return HEX_ERR_INVALID_ARG;
     }
 
-    if (cs_start > ~0ULL - func_va) return HEX_ERR_INVALID_ARG;
-    const uint64_t try_start = func_va + cs_start;
+    const bool cs_signed = is_signed_dwarf_fmt(cs_enc);
+    if (cs_signed && static_cast<int64_t>(cs_len) < 0) return HEX_ERR_INVALID_ARG;
+    uint64_t try_start = 0ULL;
+    if (!add_dwarf_offset(func_va, cs_start, cs_signed, try_start)) return HEX_ERR_INVALID_ARG;
     if (cs_len > ~0ULL - try_start) return HEX_ERR_INVALID_ARG;
     const uint64_t try_end = try_start + cs_len;
     uint64_t lp_va = 0ULL;
     if (cs_lp != 0ULL) {
-      if (cs_lp > ~0ULL - out_header->lp_start_va) return HEX_ERR_INVALID_ARG;
-      lp_va = out_header->lp_start_va + cs_lp;
+      if (!add_dwarf_offset(out_header->lp_start_va, cs_lp, cs_signed, lp_va)) {
+        return HEX_ERR_INVALID_ARG;
+      }
     }
 
     HexLsdaCallSite* site_ptr = nullptr;

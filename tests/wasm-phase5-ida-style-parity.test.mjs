@@ -12,6 +12,7 @@ import {
   parseAssignWasm,
   bareCallWasm,
   maskWasm,
+  matchMagicDivisionWasm,
   unmaskWasm,
   foldConstTernariesWasm,
   simplifyStatementWasm,
@@ -160,4 +161,40 @@ test('Phase 5 parity: end-to-end idaStyleText, idaStyleLines & liftReexecutableT
   assert.deepEqual(r3.wasmRes, r3.jsRes);
   assert.ok(r3.calls >= 1);
   assert.equal(r3.fallbacks, 0);
+});
+
+test('Phase 5 parity: mask trims every ASCII whitespace on plain and literal paths', () => {
+  for (const ws of [' ', '\t', '\r', '\n', '\v', '\f']) {
+    assert.deepEqual(maskWasm(ws + 'a = b;' + ws), { code: 'a = b;', lits: [], cmt: '' });
+    const masked = maskWasm(ws + 'puts(" a b "); // note' + ws);
+    assert.deepEqual(masked, { code: 'puts(__hexlit0__);', lits: ['" a b "'], cmt: '// note' });
+    assert.equal(unmaskWasm(masked.code, masked.lits), 'puts(" a b ");');
+  }
+  resetAllTelemetry();
+  const unicodeSpaces = [
+    0x00a0, 0x1680, ...Array.from({ length: 11 }, (_, i) => 0x2000 + i),
+    0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+  ];
+  for (const cp of unicodeSpaces) {
+    const ws = String.fromCodePoint(cp);
+    assert.equal(maskWasm(ws + 'a = b;'), null);
+    assert.equal(maskWasm(ws + 'puts(" a b ");'), null);
+  }
+  assert.equal(getFallbackCount('ida_passes:non_ascii_ws'), 2 * unicodeSpaces.length);
+});
+
+test('Phase 5: UTF-8 transport limits apply to byte lengths, not JS code units', () => {
+  resetAllTelemetry();
+  const local = '証'.repeat(21845); // 65535 UTF-8 bytes
+  const simplify = key => simplifyStatementWasm('a = a + 1;', {
+    types: new Map([[key, 'int'], ['a', 'int']]),
+  });
+  assert.equal(simplify(local), '++a;');
+  assert.equal(simplify(local + 'x'), null);
+  assert.equal(getFallbackCount('ida_passes:name_len_overflow'), 1);
+  const label = '証'.repeat(341) + 'x'; // 1024 UTF-8 bytes
+  assert.equal(matchMagicDivisionWasm(label), null);
+  assert.equal(matchMagicDivisionWasm(label + 'x'), undefined);
+  assert.equal(getFallbackCount('ida_passes:len_limit'), 1);
+  assert.equal(getWasmCallCount('ida_passes'), 2);
 });

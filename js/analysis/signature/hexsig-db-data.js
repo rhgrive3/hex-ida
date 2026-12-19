@@ -80,7 +80,22 @@ function hexToPatternAndMask(hexStr) {
 }
 
 function makeEntry(spec) {
-  const { pattern, mask, length, hasWildcard } = hexToPatternAndMask(spec.hexPattern);
+  const parsed = hexToPatternAndMask(spec.hexPattern);
+  const { pattern, mask, length } = parsed;
+  let hasWildcard = parsed.hasWildcard;
+  if (spec.archId === HEXSIG_ARCH_ARM64) {
+    const aligned = length & ~3;
+    for (let off = 0; off < aligned; off += 4) {
+      const m3 = mask[off + 3];
+      const p3 = pattern[off + 3];
+      // ADR / ADRP: opcode bits [28:24] == 0b10000; mask immlo[30:29] (0x9f) to match C++/WASM normalization.
+      if ((m3 & 0x1f) === 0x1f && (p3 & 0x1f) === 0x10) {
+        mask[off + 3] = m3 & 0x9f;
+        pattern[off + 3] = p3 & 0x9f;
+        hasWildcard = true;
+      }
+    }
+  }
   const maskedSlice = pattern.subarray(0, length);
   const patternHash64 = fnv1a64(maskedSlice);
   const tailStart = length > 16 ? 16 : 0;

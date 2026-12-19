@@ -37,6 +37,10 @@ export function parseTypeWasm(text, opts = null) {
   const ex = getWasmExports(opts, 'hex_expr_parse_type');
   if (!ex) return null;
   const s = String(text ?? '');
+  if (/[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]/.test(s)) {
+    recordFallback('ida_expr:unicode_ws');
+    return null;
+  }
   try {
     const bytes = textEncoder.encode(s);
     const outCap = Math.max(bytes.length, 1);
@@ -95,6 +99,10 @@ export function literalTypeWasm(text, opts = null) {
   const ex = getWasmExports(opts, 'hex_expr_literal_type');
   if (!ex) return null;
   const s = String(text ?? '');
+  if (/[\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]/.test(s)) {
+    recordFallback('ida_expr:unicode_ws');
+    return null;
+  }
   try {
     const bytes = textEncoder.encode(s);
     ex.hex_engine_scratch_reset();
@@ -243,8 +251,12 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
       let litStart = 0;
       let litCount = 0;
       if (Array.isArray(r.lits) && r.lits.length > 0) {
+        if (r.lits.length > 0xFFFF) {
+          recordFallback('ida_expr_full:lits_len');
+          return null;
+        }
         litStart = litSpans.length;
-        const cnt = Math.min(r.lits.length, 0xFFFF);
+        const cnt = r.lits.length;
         for (let li = 0; li < cnt; li++) {
           const lb = textEncoder.encode(String(r.lits[li] ?? ''));
           litSpans.push([litTotalBytes, lb.length]);

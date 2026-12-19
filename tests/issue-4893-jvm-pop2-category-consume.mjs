@@ -163,3 +163,26 @@ test('#4893 exact category-1 and category-2 pops remain exact alongside the fix'
   assert.equal(bundleOf(ok2, 0x58).completeness, 'exact');
   assert.equal(ok2.aggregateCompleteness, 'exact');
 });
+
+
+test('#9993 unresolved pop2 height propagates through either incoming edge order', () => {
+  const exact = bundleOf(lift([0x03, 0x04, 0x58, 0xb1]), 0x58);
+  for (const uncertainOffset of [6, 10]) {
+    const vmFn = lift([0x03, 0x04, 0x03, 0x99, 0x00, 0x07, 0x58,
+      0xa7, 0x00, 0x04, 0x58, 0xb1]);
+    const bundles = vmFn.bundles.map(b => b.opcode !== 0x58 ? b : {
+      ...b,
+      consumedValues: b.bytecodeOffset === uncertainOffset
+        ? exact.consumedValues.slice(0, 1) : exact.consumedValues,
+      completeness: b.bytecodeOffset === uncertainOffset ? 'partial' : 'exact',
+      unknownEffects: b.bytecodeOffset === uncertainOffset
+        ? [{ category: 'stack', reason: 'jvm-pop2-category-unresolved' }] : [],
+    });
+    const lower = lowerVMEffectsToSemanticIr({ ...vmFn, bundles, aggregateCompleteness: 'partial' });
+    assert.equal(lower.semanticIr.completeness, 'partial');
+    assert.ok(lower.semanticIr.unknowns.some(u => u.reason === 'managed-bridge-stack-height-unresolved'));
+    const mismatch = bundles.map(b => b.opcode === 0x58
+      ? { ...b, completeness: 'exact', unknownEffects: [] } : b);
+    assert.throws(() => lowerVMEffectsToSemanticIr({ ...vmFn, bundles: mismatch }), /managed-bridge-stack-height-mismatch/);
+  }
+});

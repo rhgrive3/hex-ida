@@ -117,6 +117,7 @@ export function installProtectedWorkers() {
     installedWorker = HexWorker;
 
     let cleaned = false;
+    const onPageHide = () => runtime.cleanup();
     runtime = {
       nativeWorker: NativeWorker,
       workers: urls,
@@ -127,10 +128,17 @@ export function installProtectedWorkers() {
         restoreHexEngineBytes();
         revokeBlobURLs(revoke);
         if (globalThis.__HEX_WORKER_RUNTIME__ === runtime) delete globalThis.__HEX_WORKER_RUNTIME__;
+        // A userscript host can refuse listener removal. The remaining
+        // once-listener is inert because cleanup is already committed.
+        try {
+          if (typeof removeEventListener === 'function') removeEventListener('pagehide', onPageHide);
+        } catch {
+          globalThis.console?.warn?.('Could not detach worker pagehide listener.');
+        }
       },
     };
     globalThis.__HEX_WORKER_RUNTIME__ = runtime;
-    addEventListener('pagehide', () => runtime.cleanup(), { once: true });
+    addEventListener('pagehide', onPageHide, { once: true });
     ownedByRuntime = true;
     return runtime;
   } finally {

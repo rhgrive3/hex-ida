@@ -158,7 +158,7 @@ export function parseCHPELoadConfig(
     });
   }
 
-  if (is64 && image.metadata?.machine !== 0xa64e) {
+  if (is64 && image.metadata?.machine !== 0xa64e && image.arch !== 'arm64x') {
     image.arch = 'arm64ec';
     targetImage.arch = 'arm64ec';
   }

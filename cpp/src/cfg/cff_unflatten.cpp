@@ -143,8 +143,6 @@ HexStatus hex_cff_unflatten(
     edge_src[valid_edge_count] = s;
     edge_dst[valid_edge_count] = d;
     ++valid_edge_count;
-    ++out_deg[s];
-    ++in_deg[d];
   }
 
   // Compute reachability from entry_idx via BFS.
@@ -162,6 +160,14 @@ HexStatus hex_cff_unflatten(
         reachable[edge_dst[e]] = 1u;
         queue[qt++] = edge_dst[e];
       }
+    }
+  }
+
+  // Compute in_deg/out_deg strictly over reachable, deduplicated edges.
+  for (uint32_t e = 0u; e < valid_edge_count; ++e) {
+    if (reachable[edge_src[e]] != 0u && reachable[edge_dst[e]] != 0u) {
+      ++out_deg[edge_src[e]];
+      ++in_deg[edge_dst[e]];
     }
   }
 
@@ -217,13 +223,13 @@ HexStatus hex_cff_unflatten(
 
     uint32_t back_edges = 0u;
     for (uint32_t e = 0u; e < valid_edge_count; ++e) {
-      if (edge_dst[e] == b && dom[edge_src[e]].test(b)) {
+      if (edge_dst[e] == b && reachable[edge_src[e]] != 0u && dom[edge_src[e]].test(b)) {
         ++back_edges;
       }
     }
     uint32_t merge_in_deg = 0u;
     for (uint32_t e = 0u; e < valid_edge_count; ++e) {
-      if (edge_dst[e] == b) {
+      if (edge_dst[e] == b && reachable[edge_src[e]] != 0u) {
         const uint32_t pred = edge_src[e];
         if (dom[pred].test(b) && in_deg[pred] >= 3u) {
           if (in_deg[pred] > merge_in_deg) merge_in_deg = in_deg[pred];
@@ -302,16 +308,17 @@ HexStatus hex_cff_unflatten(
       if ((blocks[i].flags & HEX_CFF_BLK_HAS_EXIT) != 0u) {
         ++exit_count;
       }
-    } else if (i != entry_idx && dom[i].test(disp_idx) &&
-               (blocks[i].flags & HEX_CFF_BLK_HAS_EXIT) == 0u &&
-               (blocks[i].flags & HEX_CFF_BLK_UPDATES_STATE) == 0u) {
+    } else if (i != entry_idx && dom[i].test(disp_idx)) {
       if ((blocks[i].flags & HEX_CFF_BLK_SIDE_EFFECT) != 0u) {
         out_result->status = HEX_CFF_STATUS_ABORT_GUARD;
         out_result->guard_fail_reason = HEX_CFF_GUARD_SPINE_SIDE_EFFECT;
         return HEX_OK;
       }
-      is_spine[i] = 1u;
-      ++spine_count;
+      if ((blocks[i].flags & HEX_CFF_BLK_HAS_EXIT) == 0u &&
+          (blocks[i].flags & HEX_CFF_BLK_UPDATES_STATE) == 0u) {
+        is_spine[i] = 1u;
+        ++spine_count;
+      }
     }
   }
 

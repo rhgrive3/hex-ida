@@ -29,6 +29,23 @@ function parseMajorVersion(verStr) {
   return m ? parseInt(m[1], 10) : null;
 }
 
+function dylibMatchesPattern(dylibLower, patLower) {
+  if (!patLower) return false;
+  if (dylibLower === patLower) return true;
+  const segs = dylibLower.split(/[\\/]/);
+  const base = segs[segs.length - 1] || dylibLower;
+  if (base === patLower) return true;
+  if (dylibLower.includes(`/${patLower}.framework`) || dylibLower.includes(`\\${patLower}.framework`)) {
+    return true;
+  }
+  if (base.startsWith(patLower)) {
+    const next = base[patLower.length];
+    if (next === '.' || next === '-' || next === '_') return true;
+  }
+  if (patLower.includes('/') && dylibLower.includes(patLower)) return true;
+  return false;
+}
+
 function parseMinorVersion(verStr) {
   const m = /^\d+\.(\d+)/.exec(String(verStr || '').trim());
   return m ? parseInt(m[1], 10) : 0;
@@ -52,13 +69,18 @@ export function scorePackAgainstFingerprint(pack, fp) {
 
   // 1. Platform score [0..250] (HEX-758: enforce explicit platform mismatch for ALL categories)
   let sPlatform = 0;
-  const platforms = Array.isArray(rules.platforms) ? rules.platforms : [];
+  const platforms = Array.isArray(rules.platforms)
+    ? rules.platforms
+    : (Array.isArray(pack.platforms) ? pack.platforms : []);
   if (platforms.length === 0 || platforms.includes('any')) {
     sPlatform = isOssOrEngine ? 200 : 120;
   } else if (platforms.includes(fp.platform)) {
     sPlatform = 250;
   } else if (
     (fp.platform === 'ios-simulator' && platforms.includes('ios')) ||
+    (fp.platform === 'tvos-simulator' && platforms.includes('tvos')) ||
+    (fp.platform === 'watchos-simulator' && platforms.includes('watchos')) ||
+    (fp.platform === 'visionos-simulator' && platforms.includes('visionos')) ||
     (fp.platform === 'mac-catalyst' && platforms.includes('macos'))
   ) {
     sPlatform = 220;
@@ -73,11 +95,14 @@ export function scorePackAgainstFingerprint(pack, fp) {
   }
 
   // Optional arch check (HEX-758)
-  const rawArchs = Array.isArray(rules.archs)
-    ? rules.archs
-    : Array.isArray(pack.archs)
-      ? pack.archs
-      : (rules.arch ? [rules.arch] : pack.arch ? [pack.arch] : []);
+  // #9993: matchRules.archs=[] must not hide a top-level x64 limit on
+  // arm64. Match the loader's two-list union, retaining singular aliases.
+  // Regression: sdk-fingerprint-crt-regression.test.mjs, 153 / 154.
+  const rawArchs = [
+    ...(Array.isArray(rules.archs) ? rules.archs : []),
+    ...(Array.isArray(pack.archs) ? pack.archs : []),
+  ];
+  if (!rawArchs.length && (rules.arch || pack.arch)) rawArchs.push(rules.arch || pack.arch);
   if (rawArchs.length > 0 && fp.arch) {
     const normPackArchs = rawArchs.map(normArch).filter(Boolean);
     if (normPackArchs.length > 0 && !normPackArchs.includes('any') && !normPackArchs.includes(normArch(fp.arch))) {
@@ -91,7 +116,11 @@ export function scorePackAgainstFingerprint(pack, fp) {
   }
 
   // Optional libc check for runtime packs
-  if (rules.libc && fp.libc && rules.libc.toLowerCase() !== fp.libc.toLowerCase()) {
+  if (
+    typeof rules.libc === 'string' && rules.libc &&
+    typeof fp.libc === 'string' && fp.libc &&
+    rules.libc.toLowerCase() !== fp.libc.toLowerCase()
+  ) {
     return {
       score: 0,
       breakdown: { platform: 0, version: 0, dylib: 0, hint: 0 },
@@ -132,12 +161,12 @@ export function scorePackAgainstFingerprint(pack, fp) {
   // 3. Dylib / DT_NEEDED match score [0..300]
   let sDylib = 0;
   const requiredDylibs = Array.isArray(rules.dylibs) ? rules.dylibs : [];
-  if (requiredDylibs.length > 0 && fp.dylibs && fp.dylibs.length > 0) {
-    const lowerDylibs = fp.dylibs.map((d) => d.toLowerCase());
+  if (requiredDylibs.length > 0 && Array.isArray(fp.dylibs) && fp.dylibs.length > 0) {
+    const lowerDylibs = fp.dylibs.filter((d) => typeof d === 'string').map((d) => d.toLowerCase());
     let hits = 0;
     for (const pat of requiredDylibs) {
-      const lp = String(pat).toLowerCase();
-      if (lowerDylibs.some((d) => d.includes(lp))) hits++;
+      const lp = String(pat).toLowerCase().trim();
+      if (lowerDylibs.some((d) => dylibMatchesPattern(d, lp))) hits++;
     }
     sDylib = Math.round((hits / requiredDylibs.length) * 300);
   } else if (requiredDylibs.length === 0) {
@@ -147,8 +176,8 @@ export function scorePackAgainstFingerprint(pack, fp) {
   // 4. Hint match score [0..100]
   let sHint = 0;
   const requiredHints = Array.isArray(rules.hints) ? rules.hints : [];
-  if (requiredHints.length > 0 && fp.hints && fp.hints.length > 0) {
-    const fpHintSet = new Set(fp.hints.map((h) => h.toLowerCase()));
+  if (requiredHints.length > 0 && Array.isArray(fp.hints) && fp.hints.length > 0) {
+    const fpHintSet = new Set(fp.hints.filter((h) => typeof h === 'string').map((h) => h.toLowerCase()));
     let hits = 0;
     for (const h of requiredHints) {
       if (fpHintSet.has(String(h).toLowerCase())) hits++;
@@ -176,15 +205,23 @@ function compareCandidates(a, b, fpSdkVersion) {
   const srcA = Object.hasOwn(SOURCE_PRIORITY, srcKeyA) ? SOURCE_PRIORITY[srcKeyA] : 0;
   const srcB = Object.hasOwn(SOURCE_PRIORITY, srcKeyB) ? SOURCE_PRIORITY[srcKeyB] : 0;
   if (srcA !== srcB) return srcB - srcA;
-  // Prefer highest sdkVersion <= binary sdkVersion; if both are future, prefer lowest (closest)
-  if (fpSdkVersion && a.pack.sdkVersion && b.pack.sdkVersion) {
-    const aLe = compareVersionStr(a.pack.sdkVersion, fpSdkVersion) <= 0;
-    const bLe = compareVersionStr(b.pack.sdkVersion, fpSdkVersion) <= 0;
-    if (aLe !== bLe) return aLe ? -1 : 1;
-    const vCmp = aLe
-      ? compareVersionStr(b.pack.sdkVersion, a.pack.sdkVersion)
-      : compareVersionStr(a.pack.sdkVersion, b.pack.sdkVersion);
-    if (vCmp !== 0) return vCmp;
+  // Strictly transitive SDK version ordering:
+  // Bucket 0: sdkVersion <= fpSdkVersion (prefer highest / closest below)
+  // Bucket 1: sdkVersion >  fpSdkVersion (prefer lowest  / closest future)
+  // Bucket 2: no sdkVersion
+  if (fpSdkVersion) {
+    const verA = a.pack.sdkVersion || a.pack.matchRules?.sdkVersion || '';
+    const verB = b.pack.sdkVersion || b.pack.matchRules?.sdkVersion || '';
+    const bA = !verA ? 2 : (compareVersionStr(verA, fpSdkVersion) <= 0 ? 0 : 1);
+    const bB = !verB ? 2 : (compareVersionStr(verB, fpSdkVersion) <= 0 ? 0 : 1);
+    if (bA !== bB) return bA - bB;
+    if (bA === 0) {
+      const vCmp = compareVersionStr(verB, verA);
+      if (vCmp !== 0) return vCmp;
+    } else if (bA === 1) {
+      const vCmp = compareVersionStr(verA, verB);
+      if (vCmp !== 0) return vCmp;
+    }
   }
   const semCmp = compareVersionStr(b.pack.version || '0', a.pack.version || '0');
   if (semCmp !== 0) return semCmp;
@@ -197,14 +234,14 @@ function compareCandidates(a, b, fpSdkVersion) {
  * and a slot assignment plan (`packA`, `packB`, `jsLru`).
  */
 export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } = {}) {
+  // #9993: validate before iterating, not after the first for-of (null
+  // catalog). Use the loader's first definition for both scoring and DAG
+  // references. Regression: sdk-fingerprint-crt-regression.test.mjs, 152.
   const packById = new Map();
-  for (const p of catalogPacks) {
-    if (p && p.id) packById.set(p.id, p);
+  for (const p of Array.isArray(catalogPacks) ? catalogPacks : []) {
+    if (p && typeof p.id === 'string' && p.id && !packById.has(p.id)) packById.set(p.id, p);
   }
-
-  // Score all valid packs
-  const validPacks = (Array.isArray(catalogPacks) ? catalogPacks : []).filter((p) => p && typeof p === 'object');
-  const scored = validPacks.map((pack) => {
+  const scored = Array.from(packById.values(), (pack) => {
     const res = scorePackAgainstFingerprint(pack, fingerprint);
     return { pack, ...res };
   });
@@ -223,7 +260,8 @@ export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } =
   function hasConflictWith(entryA, entryB) {
     const idA = entryA.pack.id;
     const idB = entryB.pack.id;
-    return (entryA.pack.conflicts || []).includes(idB) || (entryB.pack.conflicts || []).includes(idA);
+    return (Array.isArray(entryA.pack.conflicts) && entryA.pack.conflicts.includes(idB)) ||
+      (Array.isArray(entryB.pack.conflicts) && entryB.pack.conflicts.includes(idA));
   }
 
   function addWithDependencies(entry) {
@@ -249,12 +287,10 @@ export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } =
           return false;
         }
       }
-      for (const pending of toAdd) {
-        if (hasConflictWith(cur, pending)) {
-          return false;
-        }
-      }
-
+      // #9993: even an unresolved dependency chain occupies at least one
+      // slot per distinct ancestor. A malformed list is not an empty list.
+      if (selected.length + visiting.size + toAdd.length + 1 > maxPacks) return false;
+      if (cur.pack.requires != null && !Array.isArray(cur.pack.requires)) return false;
       visiting.add(cid);
       for (const reqId of (cur.pack.requires || [])) {
         if (selectedIds.has(reqId) || toAddIds.has(reqId)) continue;
@@ -275,6 +311,11 @@ export function matchSdkPacks(fingerprint, catalogPacks = [], { maxPacks = 8 } =
       }
       visiting.delete(cid);
 
+      // #9993: a root may conflict with a grandchild added by collect().
+      // Compare on unwind, when every descendant and earlier sibling is
+      // visible; reject the whole plan, not the reusable child.
+      // Regression: sdk-fingerprint-crt-regression.test.mjs, 154.
+      if (toAdd.some((other) => hasConflictWith(cur, other))) return false;
       if (!selectedIds.has(cid) && !toAddIds.has(cid)) {
         toAddIds.add(cid);
         toAdd.push(cur);

@@ -17,6 +17,8 @@ const assets = {
 let objectUrls = 0;
 const revoked = [];
 let failRevoke = false;
+let failRemoval = false;
+let lastRemoval;
 class FakeURL {
   constructor(path, base) { this.href = base ? new URL(String(path), String(base)).href : String(path); }
   toString() { return this.href; }
@@ -35,6 +37,8 @@ const context = vm.createContext({
   addEventListener(type, handler, options) { if (type === 'pagehide') pagehide.push({ handler, options }); },
   removeEventListener(type, handler) {
     if (type === 'pagehide') {
+      lastRemoval = handler;
+      if (failRemoval) throw new Error('listener removal failed');
       const at = pagehide.findIndex((entry) => entry.handler === handler);
       if (at >= 0) pagehide.splice(at, 1);
     }
@@ -57,6 +61,7 @@ const stalePagehide = pagehide[0];
 failRevoke = true;
 assert.doesNotThrow(() => runtimeA.cleanup(), 'URL release errors must not interrupt cleanup');
 failRevoke = false;
+assert.equal(pagehide.length, 0, 'cleanup detaches the exact listener');
 assert.equal(revoked.length, 2, 'cleanup attempts every owned URL even when revocation throws');
 assert.equal(currentRuntime(), undefined, 'own cleanup removes its registration');
 assert.equal(workerOverridden(), false, 'own cleanup restores the native Worker');
@@ -98,5 +103,29 @@ const replacement = ev('globalThis.__HEX_WORKER_RUNTIME__ = { replacement: true 
 runtimeD.cleanup();
 assert.equal(currentRuntime(), replacement, 'first cleanup must preserve a registration it no longer owns');
 assert.equal(workerOverridden(), false, 'cleanup still restores its own Worker override');
+
+// A host that refuses listener removal must not keep the runtime installed.
+ev('delete globalThis.__HEX_WORKER_RUNTIME__');
+const previousBytes = new ArrayBuffer(4);
+context.__HEX_ENGINE_WASM_BYTES__ = previousBytes;
+assets.hexEngineWasm = 'AQI=';
+const runtimeE = install();
+const handlerE = pagehide.at(-1).handler;
+const beforeE = revoked.length;
+assert.notEqual(context.__HEX_ENGINE_WASM_BYTES__, previousBytes);
+failRemoval = true;
+assert.doesNotThrow(() => runtimeE.cleanup());
+failRemoval = false;
+assert.equal(lastRemoval, handlerE);
+assert.equal(workerOverridden(), false);
+assert.equal(context.__HEX_ENGINE_WASM_BYTES__, previousBytes);
+assert.equal(currentRuntime(), undefined);
+assert.equal(revoked.length, beforeE + 2);
+const runtimeF = install();
+handlerE();
+assert.equal(currentRuntime(), runtimeF);
+assert.equal(workerOverridden(), true);
+assert.equal(revoked.length, beforeE + 2);
+runtimeF.cleanup();
 
 console.log('issue 5017 protected worker cleanup ownership regression: ok');

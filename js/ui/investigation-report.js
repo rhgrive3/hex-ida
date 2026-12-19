@@ -24,16 +24,16 @@ const hex = (value) => {
 };
 const bytesHex = (bytes) => Array.from(bytes || [], (b) => Number(b).toString(16).padStart(2, '0').toUpperCase()).join(' ');
 
-function nameAt(app, addr) {
+function nameAt(app, addr, savedName = '') {
   try {
     const sym = app?.symbols?.nameAt?.(addr);
     if (sym) return sym;
     const sem = app?.v6Workbench?.getSemanticName?.(addr);
     const semName = sem?.nameEn || sem?.labelJa || sem?.naming?.nameEn || sem?.naming?.labelJa || '';
     if (semName) return semName;
-    return `sub_${addr.toString(16).toUpperCase()}`;
+    return savedName || `sub_${addr.toString(16).toUpperCase()}`;
   } catch {
-    return hex(addr);
+    return savedName || hex(addr);
   }
 }
 
@@ -68,7 +68,8 @@ function collectFindings(app) {
   const out = [];
   const seen = new Set();
   const push = (goal, pin) => {
-    if (!goal || !pin?.top || !VERDICT_TEXT[pin.verdict]) return;
+    // #9993: only recorded verdict categories belong in findings.
+    if (!goal || !pin?.top || !Object.hasOwn(VERDICT_TEXT, pin.verdict)) return;
     const target = targetOf(app, pin);
     if (!target) return;
     const key = `${goal.id ?? goalLabel(goal)}|${target.label}`;
@@ -102,23 +103,33 @@ function collectFunctions(app) {
   try {
     for (const bm of app?.bookmarks?.list?.() || []) {
       const r = row(bm?.addr);
-      if (r) r.bookmark = { note: bm.note ? String(bm.note) : '', tags: Array.isArray(bm.tags) ? bm.tags.map(String) : [] };
+      if (!r) continue;
+      // BookmarkStore uses a single tag; imported bookmarks can also carry a list.
+      const tags = Array.isArray(bm.tags) ? bm.tags.slice() : [];
+      if (bm.tag != null) tags.push(bm.tag);
+      r.name = typeof bm.name === 'string' ? bm.name.trim() : '';
+      r.bookmark = {
+        note: bm.note ? String(bm.note) : '',
+        tags: [...new Set(tags.map(value => String(value ?? '').trim()).filter(Boolean))],
+      };
     }
   } catch { recordFallback('investigation-report:catch_L106'); }
-  try { for (const p of app?.patches?.list?.() || []) { const r = row(p.addr); if (r) r.patched = true; } } catch { recordFallback('investigation-report:catch_L107'); }
+  try { for (const p of app?.patches?.list?.() || []) { if (!p || typeof p !== 'object') continue; const r = row(p.addr); if (r) r.patched = true; } } catch { recordFallback('investigation-report:catch_L107'); }
   return [...rows.values()]
     .map((r) => {
       const lib = libraryInfoAt(app, r.addr);
-      return { ...r, name: r.userName || nameAt(app, r.addr), library: isFoldable(lib) ? lib.vendor : null };
+      return { ...r, name: r.userName || nameAt(app, r.addr, r.name), library: isFoldable(lib) ? lib.vendor : null };
     })
     .sort((a, b) => (a.addr < b.addr ? -1 : a.addr > b.addr ? 1 : 0));
 }
 
 function collectPatches(app) {
   try {
-    return (app?.patches?.list?.() || []).map((p) => ({
-      offset: toBig(p.offset), addr: toBig(p.addr), before: bytesHex(p.before), after: bytesHex(p.after), label: p.label ? String(p.label) : (p.text ? String(p.text) : ''),
-    }));
+    return (app?.patches?.list?.() || [])
+      .filter((p) => p && typeof p === 'object')
+      .map((p) => ({
+        offset: toBig(p.offset), addr: toBig(p.addr), before: bytesHex(p.before), after: bytesHex(p.after), label: p.label ? String(p.label) : (p.text ? String(p.text) : ''),
+      }));
   } catch { return []; }
 }
 
@@ -164,14 +175,14 @@ export function reportMarkdown(model, opts = {}) {
   const functions = Array.isArray(model.functions) ? model.functions : [];
   const patches = Array.isArray(model.patches) ? model.patches : [];
   model = { ...model, file, findings, functions, patches, generatedAt: model.generatedAt ?? '' };
-  const md = (s) => String(s ?? '').replace(/[\\`*_[\]<>|#]/g, (c) => '\\' + c).replace(/\r?\n/g, ' ');
-  const mdCode = (s) => String(s ?? '').replace(/`/g, "'").replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  const md = (s) => String(s ?? '').replace(/[\\`*_[\]<>|#()!]/g, (c) => '\\' + c).replace(/\r\n|\r|\n/g, ' ');
+  const mdCode = (s) => String(s ?? '').replace(/`/g, "'").replace(/\|/g, '\\|').replace(/\r\n|\r|\n/g, ' ');
   const out = [];
   out.push(`# ${md(model.file.name || 'Hex')} — ${L('調査レポート', 'Investigation report', ja)}`);
   out.push('');
   out.push(`- ${L('形式', 'Format', ja)}: ${md([model.file.format, model.file.architecture].filter(Boolean).join(' · '))}`);
   if (model.file.size != null) out.push(`- ${L('サイズ', 'Size', ja)}: ${model.file.size.toLocaleString()} bytes`);
-  out.push(`- ${L('作成', 'Created', ja)}: ${model.generatedAt}`);
+  out.push(`- ${L('作成', 'Created', ja)}: ${md(model.generatedAt)}`);
   if (model.findings.length) {
     out.push('', `## ${L('調べた結果', 'Findings', ja)}`, '');
     out.push(`| ${L('目的', 'Goal', ja)} | ${L('答え', 'Answer', ja)} | ${L('判定', 'Verdict', ja)} | ${L('根拠', 'Evidence', ja)} |`, '|---|---|---|---|');

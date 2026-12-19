@@ -35,6 +35,34 @@ function showCodeRoute() {
 }
 function isAbort(error) { return error?.name === 'AbortError' || error?.code === 'ABORT_ERR'; }
 
+function toBigIntStrict(value) {
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number') return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!s || !/^[+-]?(?:0x[0-9a-f]+|\d+)$/i.test(s)) return null;
+    try {
+      const neg = s[0] === '-';
+      const body = neg || s[0] === '+' ? s.slice(1) : s;
+      return BigInt(body) * (neg ? -1n : 1n);
+    } catch { return null; }
+  }
+  return null;
+}
+
+function formatAddrSub(addr) {
+  const big = toBigIntStrict(addr);
+  return big != null ? addrText(big) : String(addr);
+}
+
+function formatOffsetSub(offset) {
+  // #9993: 3.7 and '1e3' are not exact integer offset representations.
+  // Use the same strict conversion as addresses; never round or coerce.
+  const big = toBigIntStrict(offset);
+  if (big == null) return null;
+  return big < 0n ? `-0x${(-big).toString(16)}` : `+0x${big.toString(16)}`;
+}
+
 function collectFunctions(app, seenClasses) {
   const out = [];
   const seen = new Set();
@@ -49,7 +77,7 @@ function collectFunctions(app, seenClasses) {
       badge: SEARCH_CATEGORIES.function,
       name,
       addr: addr ?? null,
-      sub: addr != null ? addrText(addr) : '',
+      sub: addr != null ? formatAddrSub(addr) : '',
     });
     // Also surface C++ class/namespace prefixes (e.g. Player::getHP -> Player)
     const sep = name.indexOf('::');
@@ -113,7 +141,7 @@ function collectStrings(app) {
         badge: SEARCH_CATEGORIES.string,
         name: text,
         addr,
-        sub: addr != null ? addrText(addr) : '',
+        sub: addr != null ? formatAddrSub(addr) : '',
       });
     }
   }
@@ -149,7 +177,7 @@ function collectClassesAndFields(app, inferredClasses) {
       name,
       addr,
       className: name,
-      sub: sub || (addr != null ? addrText(addr) : ''),
+      sub: sub || (addr != null ? formatAddrSub(addr) : ''),
     });
   };
 
@@ -160,8 +188,9 @@ function collectClassesAndFields(app, inferredClasses) {
     if (seenFieldKeys.has(key)) return;
     seenFieldKeys.add(key);
     const subParts = [];
-    if (offset != null && Number.isFinite(Number(offset))) subParts.push(`+0x${Number(offset).toString(16)}`);
-    if (addr != null) subParts.push(addrText(addr));
+    const offSub = formatOffsetSub(offset);
+    if (offSub) subParts.push(offSub);
+    if (addr != null) subParts.push(formatAddrSub(addr));
     fields.push({
       kind: 'field',
       category: 'field',
@@ -302,11 +331,14 @@ export function createSearchPager(queries, snapshot, query) {
   let offset = 0;
   let done = false;
   let completeness = 'complete';
+  let resultCapped = false;
   let inflight = null;
   const runNext = async (options = {}) => {
     if (done) return { value:[], completeness, done:true };
     const currentOffset = offset;
     const response = await queries.search(snapshot, query, { offset:currentOffset, limit:SEARCH_PAGE_LIMIT }, options);
+    // A provider may resolve after Stop. Do not consume an undisplayed page.
+    if (options.signal?.aborted) throw Object.assign(new Error('Search stopped'), { name:'AbortError' });
     const value = Array.isArray(response?.value) ? response.value : [];
     if (response?.completeness === 'unsupported') {
       completeness = 'unsupported';
@@ -319,6 +351,9 @@ export function createSearchPager(queries, snapshot, query) {
       completeness = 'partial'; done = true;
     } else if (page.next === null) {
       done = true;
+      // Partial responses also cover cancellation and missing page metadata.
+      // Only a confirmed terminal result cap justifies "the first N".
+      resultCapped = (response?.status?.reason ?? response?.reason) === 'search-result-cap';
     } else {
       const expectedNext = currentOffset + value.length;
       if (!Number.isSafeInteger(page.next) || page.next <= currentOffset || page.next !== expectedNext) {
@@ -330,6 +365,7 @@ export function createSearchPager(queries, snapshot, query) {
   return {
     get hasMore() { return !done; },
     get completeness() { return completeness; },
+    get resultCapped() { return resultCapped; },
     next(options = {}) {
       const prev = inflight;
       const task = prev ? prev.then(() => runNext(options), () => runNext(options)) : runNext(options);
@@ -346,30 +382,61 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
   let currentPager = null;
   let completeness = 'complete';
   let done = listRegions.length === 0;
+  let unsupportedRegions = 0;
+  let hasPartialRegions = false;
+  let hasCappedRegions = false;
+  // #9993: after 1000 rows in A, B's first hit is 1001, not 1.
+  // Track completed regions, not page lengths: a region can span pages.
+  // See audit-9993-search-continuation.test.mjs (region progress).
+  let accepted = 0, regionBase = 0;
+  // A display page can span lists. Preserve any already-consumed prefix if
+  // a later list is interrupted, and carry overflow into the next page.
+  let pendingRows = [];
   return {
     get hasMore() { return !done; },
     get completeness() { return completeness; },
+    get hasUnsupportedRegions() { return unsupportedRegions > 0; },
+    get hasPartialRegions() { return hasPartialRegions; },
+    get hasCappedRegions() { return hasCappedRegions; },
     async next(options = {}) {
       if (done) return { value: [], completeness, done: true };
-      const value = [];
+      if (options.signal?.aborted) throw Object.assign(new Error('Search stopped'), { name:'AbortError' });
+      const value = pendingRows.splice(0, SEARCH_PAGE_LIMIT);
       while (idx < listRegions.length && value.length < SEARCH_PAGE_LIMIT) {
         const reg = listRegions[idx];
         if (!currentPager) {
+          regionBase = accepted;
           currentPager = createSearchPager(queries, snapshot, { ...baseQuery, regionId: reg.id });
         }
         const regLabel = reg.section || reg.name || '';
+        const startIndex = idx, startCount = accepted;
         const res = await currentPager.next({
           ...options,
           onProgress: options.onProgress
             ? (p) => {
+                if (idx !== startIndex || accepted !== startCount) return;
                 const frac = p?.all ? Math.min(1, (p.done || 0) / p.all) : 0;
-                options.onProgress({ done: idx + frac, all: listRegions.length, hits: (p?.hits || 0) + value.length });
+                const hits = Number.isSafeInteger(p?.hits) ? p.hits : 0;
+                options.onProgress({ done: idx + frac, all: listRegions.length, hits: Math.max(accepted, regionBase + hits) });
               }
             : undefined,
+        }).catch(error => {
+          pendingRows = value.concat(pendingRows);
+          throw error;
         });
-        if (currentPager.completeness !== 'complete') completeness = 'partial';
+        accepted += res.value.length;
+        if (currentPager.completeness === 'unsupported') {
+          // An unsupported list is terminal; count it only once, even on resume.
+          unsupportedRegions++;
+          completeness = unsupportedRegions === listRegions.length ? 'unsupported' : 'partial';
+        } else if (currentPager.completeness !== 'complete') {
+          completeness = 'partial';
+          hasPartialRegions = true;
+          if (currentPager.resultCapped) hasCappedRegions = true;
+        }
         for (const item of res.value || []) {
-          value.push(item && typeof item === 'object' ? { ...item, regionName: item.regionName || regLabel, region: item.region || reg } : item);
+          const row = item && typeof item === 'object' ? { ...item, regionName: item.regionName || regLabel, region: item.region || reg } : item;
+          (value.length < SEARCH_PAGE_LIMIT ? value : pendingRows).push(row);
         }
         if (!currentPager.hasMore) {
           idx += 1;
@@ -378,7 +445,7 @@ export function createMultiRegionSearchPager(queries, snapshot, regions, baseQue
           break;
         }
       }
-      if (idx >= listRegions.length && !currentPager) done = true;
+      if (idx >= listRegions.length && !currentPager && pendingRows.length === 0) done = true;
       return { value, completeness, done };
     },
   };
@@ -432,6 +499,8 @@ export function showSearch(app) {
   const initialFile = app?.store?.get?.('fileInfo');
   const isCurrentBinary = () => (initialGen == null || app?.backend?.gen === initialGen) && (app?.store?.get?.('fileInfo') === initialFile || (initialGen == null && initialFile != null && app?.store?.get?.('fileInfo')?.name === initialFile?.name));
   const runs = createSearchRunLifecycle();
+  // #9993: stopping a later page must report the results already retained.
+  let currentMatchCount = 0;
   let focusTimer = null;
   const sheet = new Sheet(t('search.title'), {
     onClose:() => {
@@ -440,7 +509,10 @@ export function showSearch(app) {
     },
   });
   let kind = app.store?.get?.('searchKind') || 'unified';
-  let searchScope = app.store?.get?.('searchScope') || 'current';
+  // #9993: with no current region, the existing search falls back to all
+  // regions. Show that selection instead of an empty region caption.
+  const validScope = value => !region || value === 'all' ? 'all' : 'current';
+  let searchScope = validScope(app.store?.get?.('searchScope'));
   const chips = el('div', 'chips');
   const defs = [
     ['unified', pick('すべて', 'All')],
@@ -470,23 +542,34 @@ export function showSearch(app) {
   const scopeRow = el('div', 'chips');
   scopeRow.dataset.role = 'search-scope';
   const scopeChips = new Map();
-  const scopeDefs = [
-    ['current', pick('現在セクション', 'Current section')],
-    ['all', pick('全コード・全データ領域', 'All code & data')],
-  ];
+  const currentLabel = pick('現在セクション', 'Current section');
+  const allLabel = pick('全コード・全データ領域', 'All code & data');
+  const scopeDefs = [['current', currentLabel], ['all', allLabel]];
+  const regionLabel = r => r?.name || r?.section || currentLabel;
+  // Rows, continuations and late callbacks belong to one scope and kind.
+  function retireResults(reason) {
+    runs.cancel(reason);
+    currentMatchCount = 0;
+    results.replaceChildren();
+    fill.style.width = '0%';
+    goBtn.textContent = t('btn.find');
+  }
   const setScope = (nextScope) => {
-    const safe = scopeChips.has(nextScope) ? nextScope : 'current';
+    const safe = validScope(nextScope);
+    if (searchScope === safe) return;
+    retireResults('search-scope-changed');
     searchScope = safe;
     app.store?.set?.({ searchScope: safe });
     for (const [k, chip] of scopeChips) chip.setAttribute('aria-pressed', String(k === safe));
     if (kind !== 'unified' && kind !== 'addr') {
-      const scopeLabel = safe === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
+      const scopeLabel = safe === 'all' ? allLabel : regionLabel(region);
       status.textContent = t('search.help.' + kind, { region: scopeLabel });
     }
   };
   for (const [key, label] of scopeDefs) {
     const chip = button(label, 'chip', () => setScope(key));
     chip.dataset.scope = key;
+    if (key === 'current' && !region) chip.disabled = true;
     chip.setAttribute('aria-pressed', String(key === searchScope));
     scopeChips.set(key, chip);
     scopeRow.append(chip);
@@ -494,12 +577,18 @@ export function showSearch(app) {
   const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=app.store?.get?.('searchQuery') || '';
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
-  sheet.body.append(chips, scopeRow, field, bar, status, results); setKind(kind);
+  const resultArea = el('div', 'search-results-area');
+  resultArea.append(results);
+  sheet.body.append(chips, scopeRow, field, bar, status, resultArea); setKind(kind, {initial:true});
   focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50); // clock-ok: defers input focus after the search sheet opens (UI only)
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
-  function setKind(next) {
+  function setKind(next, {initial = false} = {}) {
     const safeKind = chipEls.has(next) ? next : 'unified';
+    if (!initial) {
+      if (safeKind === kind) return;
+      retireResults('search-kind-changed');
+    }
     kind = safeKind; app.store?.set?.({ searchKind: safeKind });
     for (const [key, chip] of chipEls) chip.setAttribute('aria-pressed', String(key === safeKind));
     scopeRow.hidden = safeKind === 'unified' || safeKind === 'addr';
@@ -507,7 +596,7 @@ export function showSearch(app) {
       input.placeholder = pick('例: HP, 攻撃, Player, _hp', 'e.g. HP, attack, Player, _hp');
       status.textContent = pick('関数・文字列・クラス・フィールドを関連度順で検索します。', 'Search functions, strings, classes, and fields ranked by relevance.');
     } else {
-      const scopeLabel = searchScope === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
+      const scopeLabel = searchScope === 'all' ? allLabel : regionLabel(region);
       input.placeholder = t('search.ph.' + safeKind); status.textContent = t('search.help.' + safeKind, { region: scopeLabel });
     }
   }
@@ -589,16 +678,36 @@ export function showSearch(app) {
     if (!progress?.all || !isCurrentBinary()) return;
     runs.runIfActive(controller, () => {
       fill.style.width=Math.min(100,Math.round(progress.done/progress.all*100))+'%';
-      status.textContent=t('search.searchingN',{n:progress.hits??0});
+      const hits = Number.isSafeInteger(progress.hits) ? progress.hits : 0;
+      status.textContent=t('search.searchingN',{n:Math.max(currentMatchCount, hits)});
     });
   };
-  const updateStatus = (items, pager) => {
+  const updateStatus = (items, pager, scopeLabel) => {
+    const n = items.length;
     if (pager.completeness === 'unsupported') {
-      status.textContent = pick('この領域または形式では検索に対応していません', 'Search is not supported for this region or format');
+      status.textContent = n
+        ? t('search.count', {n}) + pick('（続きの検索は非対応）', '. Further search is not supported.')
+        : pick('この領域または形式では検索に対応していません', 'Search is not supported for this region or format');
       return;
     }
-    const scopeLabel = searchScope === 'all' ? pick('全コード・全データ領域', 'All code & data') : (region?.name || '');
-    status.textContent=!items.length?t('search.none',{region:scopeLabel}):t('search.count',{n:items.length})+(pager.completeness!=='complete'?t('search.capped',{n:items.length}):'');
+    const mixed = pager.hasUnsupportedRegions;
+    const partial = mixed ? pager.hasPartialRegions : pager.completeness === 'partial';
+    if (!n && partial) {
+      status.textContent = pick('検索は未完了です。確認できた範囲では一致なし。', 'Search incomplete. No matches in the results checked.')
+        + (mixed ? pick('一部の領域は検索非対応です。', ' Some regions do not support search.') : '');
+      return;
+    }
+    let message = n ? t('search.count', {n}) : mixed
+      ? pick('検索できた範囲では一致なし', 'No matches in the regions searched')
+      : t('search.none', {region:scopeLabel});
+    if (partial) {
+      if (pager.hasMore) message += pick('（検索は未完了・続行できます）', ' (search incomplete; you can continue)');
+      else if (pager.resultCapped) message += t('search.capped', {n});
+      else if (pager.hasCappedRegions) message += pick('（一部の領域で件数上限に到達）', ' (result limit reached in some regions)');
+      else message += pick('（検索は未完了）', ' (search incomplete)');
+    }
+    if (mixed) message += pick('（一部の領域は検索非対応）', '. Some regions do not support search.');
+    status.textContent = message;
   };
   function renderUnified(searchResult) {
     results.replaceChildren();
@@ -606,7 +715,7 @@ export function showSearch(app) {
     const { goalAction, items } = searchResult;
     if (goalAction) results.append(createGoalBridgeRow(goalAction));
     if (!items.length && !goalAction) {
-      status.textContent = t('search.none', { region: region?.name || pick('バイナリ全体', 'binary') });
+      status.textContent = pick('見つかりませんでした。', 'No matches found.');
       return;
     }
     status.textContent = items.length
@@ -648,6 +757,7 @@ export function showSearch(app) {
     const allRegions = (app.store?.get?.('regions') || []).filter((r) => r && r.size > 0n && !r.zerofill && (kind !== 'asm' || r.exec));
     const targetRegions = searchScope === 'all' && allRegions.length ? allRegions : (region ? [region] : allRegions);
     if (!targetRegions.length) return;
+    const scopeLabel = targetRegions === allRegions ? allLabel : regionLabel(targetRegions[0]);
     const query={regionId:targetRegions[0].id,kind,from:0};
     if(kind==='hex'||kind==='num') {
       const patternText=kind==='num'?numberPattern(text):text; const pattern=patternText?parseHexPattern(patternText):null;
@@ -655,9 +765,11 @@ export function showSearch(app) {
       query.kind='hex'; query.hex=pattern;
     } else query.query=text;
     const controller=runs.replace();
+    currentMatchCount = 0;
     results.replaceChildren(); fill.style.width='0%'; status.textContent=t('search.searching'); goBtn.textContent=t('btn.stop');
     try {
       const snapshot=await app.analysisQueries.snapshot({signal:controller.signal});
+      if (controller.signal.aborted) return;
       const pager=targetRegions.length > 1
         ? createMultiRegionSearchPager(app.analysisQueries,snapshot,targetRegions,query)
         : createSearchPager(app.analysisQueries,snapshot,query);
@@ -668,24 +780,25 @@ export function showSearch(app) {
         const items=(kind==='text'||kind==='asm')
           ? [...rawItems].map((it) => ({ ...it, score: scoreSearchMatch(String(it?.text ?? ''), text) })).sort(compareSearchResults)
           : rawItems;
+        currentMatchCount = items.length;
         fill.style.width='100%';
-        updateStatus(items,pager);
-        render(items,pager,text);
+        updateStatus(items,pager,scopeLabel);
+        render(items,pager,text,scopeLabel);
       });
     } catch(error) {
       if (!isCurrentBinary() || !sheet.root.isConnected) return;
       runs.runIfActive(controller, () => {
         if(!isAbort(error)){status.textContent='';alertDialog(t('search.failed'),userError(error));}
-        else status.textContent=t('search.stopped',{n:0});
+        else status.textContent=t('search.stopped',{n:currentMatchCount});
       });
     } finally { runs.finish(controller,()=>{goBtn.textContent=t('btn.find');}); }
   }
   function stop(){
     if(!runs.cancel('search-stopped'))return;
-    goBtn.textContent=t('btn.find');status.textContent=t('search.stopped',{n:0});
+    goBtn.textContent=t('btn.find');status.textContent=t('search.stopped',{n:currentMatchCount});
   }
   const PAGE=150;
-  function render(initialItems,pager,queryText=''){
+  function render(initialItems,pager,queryText,scopeLabel){
     const items=[...initialItems];
     results.replaceChildren(); let shown=0; let loading=false;
     const goalMatch = (kind === 'text' || kind === 'asm') ? matchGoalForQuery(queryText) : null;
@@ -700,7 +813,23 @@ export function showSearch(app) {
         goalLabel: goalMatch.label,
       }));
     }
-    const more=tapRow(t('search.more'),{onTap:()=>{void page();}});
+    const more=tapRow(t('search.more'),{onTap:()=>{if(more.isConnected)void page();}});
+    // Keep Stop beside a pending page without nesting it inside the disabled
+    // "more" control or scrolling a long list back to the search field.
+    const mountPageStop = controller => {
+      const local = button(t('btn.stop'), 'chip search-page-stop', () => {
+        if (runs.active === controller && local.isConnected) stop();
+      });
+      resultArea.append(local);
+      const remove = () => {
+        controller.signal.removeEventListener('abort', remove);
+        const restore = document.activeElement === local && more.isConnected;
+        local.remove();
+        if (restore) more.focus({preventScroll:true});
+      };
+      controller.signal.addEventListener('abort', remove, {once:true});
+      return remove;
+    };
     const setMoreLoading=(isLoading)=>{
       more.classList.toggle('disabled',isLoading);
       more.setAttribute('aria-disabled',isLoading?'true':'false');
@@ -716,20 +845,24 @@ export function showSearch(app) {
       more.setAttribute('aria-busy','false');
       if(shown>=items.length&&!pager.hasMore){more.remove();return;}
       const remaining=items.length-shown;
-      more.replaceChildren();more.append(el('div',null,t('search.showMore',{n:Math.min(PAGE,remaining||PAGE)})));results.append(more);
+      const label = remaining > 0 ? t('search.showMore', {n: Math.min(PAGE, remaining)}) : t('search.more');
+      more.replaceChildren(el('div', null, label));
+      if (!more.isConnected) results.append(more);
     };
     const page=async()=>{
       if(loading)return;
+      let followPage = false;
       if(shown>=items.length&&pager.hasMore){
         const controller=runs.start();
         if(!controller){addMore();return;}
         loading=true; goBtn.textContent=t('btn.stop');
         setMoreLoading(true);
+        const removePageStop = mountPageStop(controller);
         try {
           const response=await pager.next({ signal:controller.signal, onProgress:progressFor(controller) });
           if(!isCurrentBinary() || !sheet.root.isConnected) return;
           if(!runs.runIfActive(controller, () => {
-            items.push(...response.value); fill.style.width='100%'; updateStatus(items,pager);
+            items.push(...response.value); currentMatchCount = items.length; fill.style.width='100%'; updateStatus(items,pager,scopeLabel);
           })){
             if(controller.signal.aborted&&controller.signal.reason==='search-stopped'&&sheet.root.isConnected&&more.isConnected)addMore();
             return;
@@ -738,6 +871,7 @@ export function showSearch(app) {
           if(!isCurrentBinary() || !sheet.root.isConnected) return;
           const wasActive=runs.runIfActive(controller, () => {
             if(!isAbort(error))alertDialog(t('search.failed'),userError(error));
+            else status.textContent=t('search.stopped',{n:currentMatchCount});
             addMore();
           });
           if(!wasActive&&controller.signal.aborted&&controller.signal.reason==='search-stopped'&&sheet.root.isConnected&&more.isConnected){
@@ -745,14 +879,18 @@ export function showSearch(app) {
           }
           return;
         } finally {
+          removePageStop();
+          followPage = document.activeElement === more;
           loading=false;
           runs.finish(controller,()=>{goBtn.textContent=t('btn.find');});
         }
       }
       more.remove();
+      const firstNew = results.children.length;
       const frag=document.createDocumentFragment();const end=Math.min(items.length,shown+PAGE);
       for(;shown<end;shown++){const item=items[shown];const subText=item?.regionName?(item.regionName+(item?.text?' · '+item.text:'')):(item?.text??'');frag.append(tapRow(item?.addr!=null?addrText(item.addr):'—',{sub:subText,onTap:()=>navigateToAddress(item)}));}
       results.append(frag);addMore();
+      if (followPage) (results.children[firstNew] || results.lastElementChild || sheet.root).focus({preventScroll:true});
     };
     if(items.length)void page();
     else addMore();

@@ -14,10 +14,23 @@ function __dicRanges(region) {
   if (!Array.isArray(raw) || raw.length === 0) return [];
   const cached = __dicRangeCache.get(raw);
   if (cached && cached.length === raw.length) return cached.ranges;
-  const sorted = raw
-    .filter((entry) => entry?.address != null && Number(entry.length) > 0)
-    .map((entry) => ({ start:BigInt(entry.address), end:BigInt(entry.address) + BigInt(entry.length) }))
-    .sort((a,b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
+  const toSafeBig = (v) => {
+    if (typeof v === 'bigint') return v;
+    if (typeof v === 'number') return Number.isSafeInteger(v) ? BigInt(v) : null;
+    if (typeof v === 'string' && /^-?(?:0|[1-9][0-9]*|0x[0-9a-f]+)$/i.test(v.trim())) {
+      try { return BigInt(v.trim()); } catch { return null; }
+    }
+    return null;
+  };
+  const sorted = [];
+  for (const entry of raw) {
+    if (!entry) continue;
+    const start = toSafeBig(entry.address);
+    const len = toSafeBig(entry.length);
+    if (start == null || len == null || len <= 0n) continue;
+    sorted.push({ start, end: start + len });
+  }
+  sorted.sort((a,b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
   const merged = [];
   for (const r of sorted) {
     const last = merged[merged.length - 1];
@@ -259,7 +272,12 @@ findXrefs = async function findXrefsDataInCode(args) {
   const region = regions.get(args.regionId);
   const spans = region ? __dicCodeSpans(region) : [];
   if (!region || !__dicRanges(region).length) return __dicFindXrefs(args);
-  const original = region, results = [], cap = Math.min(Number(args.limit) || 2000, 2000);
+  if (typeof canonicalAddress === 'function') canonicalAddress(args.target);
+  else BigInt(args.target);
+  const rawLimit = args.limit === undefined || args.limit === null ? 2000 : Number(args.limit);
+  const cap = Number.isFinite(rawLimit) ? Math.max(0, Math.min(Math.floor(rawLimit), 2000)) : 2000;
+  if (cap === 0) return { results: [], cancelled: false, capped: false };
+  const original = region, results = [];
   for (const span of spans) {
     const delta = span.start - BigInt(original.vmAddr);
     if (delta < 0n || delta % 4n !== 0n) continue;
@@ -296,15 +314,20 @@ guessFunctions = async function guessFunctionsDataInCode(args) {
   if (!region || !__dicRanges(region).length || !(Array.isArray(result?.starts) || isTyped)) return result;
   const authoritative = new Set(functionStartsForRegion(region).map((value)=>BigInt(value)));
   const dataTargets = new Set();
+  const regLo = BigInt(region.vmAddr);
+  const regHi = regLo + BigInt(region.size);
   for (const range of __dicRanges(region)) {
-    const startOff = Number(range.start - BigInt(region.vmAddr));
-    const endOff = Number(range.end - BigInt(region.vmAddr));
-    if (!Number.isSafeInteger(startOff) || !Number.isSafeInteger(endOff) || endOff <= startOff) continue;
+    const clampedStart = range.start < regLo ? regLo : range.start;
+    const clampedEnd = range.end > regHi ? regHi : range.end;
+    if (clampedEnd <= clampedStart) continue;
+    const startOff = Number(clampedStart - regLo);
+    const endOff = Number(clampedEnd - regLo);
+    if (!Number.isSafeInteger(startOff) || !Number.isSafeInteger(endOff) || startOff < 0 || endOff <= startOff) continue;
     try {
-      const bytes = await readRange(BigInt(region.fileOffset) + BigInt(startOff), endOff-startOff);
+      const bytes = await readRange(BigInt(region.fileOffset) + BigInt(startOff), endOff - startOff);
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       for (let off=0; off+4<=bytes.length; off+=4) {
-        const pc=range.start+BigInt(off), word=view.getUint32(off,true);
+        const pc=clampedStart+BigInt(off), word=view.getUint32(off,true);
         if (Words.isCallImm(word) || Words.isBranchImm(word)) {
           const target=Words.branchImm26(word,pc); if (target!=null) dataTargets.add(target);
         }

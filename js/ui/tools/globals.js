@@ -59,6 +59,13 @@ function namedReferenceCount(stats, address) {
   return Math.min(200, refs);
 }
 
+function exactGlobalAddress(value) {
+  if (typeof value !== 'bigint' && typeof value !== 'string' && typeof value !== 'number') return null;
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  try { const address = BigInt(value); return address >= 0n ? address : null; } catch { return null; }
+}
+
 export function mergeGlobals(named, stats, limit = 400) {
   const cap = Math.max(0, Math.floor(Number(limit) || 0));
   const namedRows = [];
@@ -69,7 +76,8 @@ export function mergeGlobals(named, stats, limit = 400) {
   // selected with a bounded heap.
   for (const row of (named || [])) {
     if (namedRows.length >= cap) break;
-    const addr = BigInt(row.addr);
+    const addr = exactGlobalAddress(row?.addr);
+    if (addr == null) continue;
     const key = addr.toString();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -79,12 +87,15 @@ export function mergeGlobals(named, stats, limit = 400) {
   const hot = boundedTopGlobals(Math.max(0, cap - namedRows.length));
   if (stats?.counts && namedRows.length < cap) {
     for (const hit of stats.counts.values()) {
-      const key = hit.addr.toString();
-      if (seen.has(key) || hit.refs < 2) continue;
+      const addr = exactGlobalAddress(hit?.addr);
+      if (addr == null || !Number.isSafeInteger(hit.refs) || hit.refs < 2) continue;
+      const key = addr.toString();
+      if (seen.has(key)) continue;
+      seen.add(key);
       hot.offer({
-        addr:hit.addr,
+        addr,
         name:null,
-        readable:'off_' + hit.addr.toString(16).toUpperCase(),
+        readable:'off_' + addr.toString(16).toUpperCase(),
         region:hit.region,
         refs:hit.refs,
         named:false,

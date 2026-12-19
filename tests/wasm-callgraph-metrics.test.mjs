@@ -82,7 +82,7 @@ test('standalone WASM module has zero imports and validates ABI scratch/overflow
   assert.equal(STANDALONE_EXPORTS.hex_callgraph_scratch_bytes(10, 0x40000000) >>> 0, 0);
 
   // Insufficient scratch_bytes returns 0
-  const base = Number(STANDALONE_EXPORTS.__heap_base.value ?? STANDALONE_EXPORTS.__heap_base);
+  const base = typeof STANDALONE_EXPORTS.get_heap_base === 'function' ? (STANDALONE_EXPORTS.get_heap_base() >>> 0) : Number(STANDALONE_EXPORTS.__heap_base.value ?? STANDALONE_EXPORTS.__heap_base);
   const needZeroEdges = STANDALONE_EXPORTS.hex_callgraph_scratch_bytes(4, 0) >>> 0;
   assert.equal(
     STANDALONE_EXPORTS.hex_analyze_callgraph(4, 0, 0, 0, base, needZeroEdges - 1, base + 4096, base + 4128, base + 4160) >>> 0,

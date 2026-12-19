@@ -56,6 +56,12 @@ function assertClosedDataflow(bundle, label) {
       defined.add(id);
       continue;
     }
+    if (operation.kind === 'flag-read') {
+      const id = temporaryId(operation.value);
+      assert.ok(id, `${label}:flag-read-without-temporary`);
+      defined.add(id);
+      continue;
+    }
     if (operation.kind === 'value') {
       for (const input of operation.inputs || []) assertDefined(input, defined, `${label}:${operation.opcode}`);
       for (const output of operation.outputs || []) {
@@ -75,6 +81,7 @@ function assertClosedDataflow(bundle, label) {
       continue;
     }
     if (operation.kind === 'register-write') assertDefined(operation.value, defined, `${label}:register-write`);
+    if (operation.kind === 'flag-write') assertDefined(operation.value, defined, `${label}:flag-write:${operation.flag?.flagId}`);
   }
 }
 function assertEnvironmentBoundary(effect, mnemonic, id) {

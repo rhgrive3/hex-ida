@@ -1,12 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as symbolic from '../../../js/symbolic/index.js';
-import { identity } from './fixtures.mjs';
+import { delayedClock, identity } from './fixtures.mjs';
 const E=symbolic.expr;
 const query=(expression,extra={})=>symbolic.queryDeobfuscationCandidates({expression,valueId:'value',identity,memoryObservables:[],effectObservables:[],...extra});
 test('bounded candidate generation invokes the real verifier before offering a pure rewrite',async()=>{
   const x=E.createFreshSymbol(E.bvSort(4),'candidate-x');
-  const result=await query(E.createBinary('xor',x,x));
+  // #9993 + #10096: a cold verifier can exceed the 120 ms budget.
+  // A live query must still expire without publishing a candidate.
+  const before=E.createBinary('xor',x,x);
+  const live=await query(before,{now:delayedClock(121)});
+  assert.equal(live.status,'partial');assert.equal(live.reason,'deadline');
+  assert.deepEqual(live.candidates,[]);
+  const result=await query(before,{deterministic:true,now:delayedClock(121)});
   assert.equal(result.status,'complete',result.reason);assert.ok(result.candidates.length);
   const rewrite=result.candidates.find(c=>c.rule==='xor-self');assert.ok(rewrite);
   assert.equal(rewrite.eligible,true);assert.equal(rewrite.after.value,0n);

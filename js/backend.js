@@ -276,9 +276,11 @@ export class Backend {
   constructor(options = {}) {
     this._legacyWorker = null;
     this._platformWorker = null;
+    this._createdWorkers = new WeakSet();
     this.seq = 1;
     this.analysisEpoch = 0;
     this.transportEpoch = 0;
+    this._opening = null;
     this._scanEpoch = 0;
     this.pending = new Map();
     this.cache = new LRU(CHUNK_CACHE);
@@ -331,29 +333,7 @@ export class Backend {
   }
 
   set legacyWorker(worker) {
-    const prev = this._legacyWorker;
-    if (prev && prev !== worker) {
-      prev.onmessage = null;
-      prev.onerror = null;
-      prev.onmessageerror = null;
-    }
-    this._legacyWorker = worker;
-    if (worker) {
-      worker.onmessage = (event) => this._onMessage(event.data, 'legacy', worker);
-      const failed = (event) => {
-        if (this._legacyWorker !== worker) return;
-        worker.onmessage = null;
-        worker.onerror = null;
-        worker.onmessageerror = null;
-        if (typeof worker.terminate === 'function') worker.terminate();
-        this._legacyWorker = null;
-        const error = workerFailureError('legacy', event, 'The analysis worker failed.');
-        this._rejectWorkerPending('legacy', error);
-        if (this.onFatal) this.onFatal(error.message);
-      };
-      worker.onerror = failed;
-      worker.onmessageerror = failed;
-    }
+    this._setWorker('legacy', worker);
   }
 
   get platformWorker() {
@@ -361,29 +341,32 @@ export class Backend {
   }
 
   set platformWorker(worker) {
-    const prev = this._platformWorker;
-    if (prev && prev !== worker) {
-      prev.onmessage = null;
-      prev.onerror = null;
-      prev.onmessageerror = null;
-    }
-    this._platformWorker = worker;
+    this._setWorker('platform', worker);
+  }
+
+  _setWorker(name, worker) {
+    const previous = name === 'legacy' ? this._legacyWorker : this._platformWorker;
+    if (worker === previous) return;
+    // A caller-supplied port can be reused after replacement. Retire our own
+    // workers, but detach borrowed ones without terminating them.
+    if (previous) this._disposeWorker(name, this._createdWorkers.has(previous));
+    if (name === 'legacy') this._legacyWorker = worker;
+    else this._platformWorker = worker;
     if (worker) {
-      worker.onmessage = (event) => this._onMessage(event.data, 'platform', worker);
+      worker.onmessage = (event) => this._onMessage(event.data, name, worker);
       const failed = (event) => {
-        if (this._platformWorker !== worker) return;
-        worker.onmessage = null;
-        worker.onerror = null;
-        worker.onmessageerror = null;
-        try { worker.terminate(); } catch { recordFallback('backend:catch_L377'); }
-        this._platformWorker = null;
-        const error = workerFailureError('platform', event, 'The analysis worker failed.');
-        this._rejectWorkerPending('platform', error);
+        if ((name === 'legacy' ? this._legacyWorker : this._platformWorker) !== worker) return;
+        this._disposeWorker(name);
+        const error = workerFailureError(name, event);
+        this._rejectWorkerPending(name, error);
         if (this.onFatal) this.onFatal(error.message);
       };
       worker.onerror = failed;
       worker.onmessageerror = failed;
     }
+    // Install the new owner before running cancellation callbacks, which may
+    // synchronously submit new requests. Only the old pending set is retired.
+    if (previous) this._rejectWorkerPending(name, workerFailureError(name, null, 'Analysis worker replaced.'));
   }
 
   get worker() {
@@ -422,13 +405,15 @@ export class Backend {
     return this._artifactOrchestrator;
   }
 
-  _disposeWorker(workerName) {
+  _disposeWorker(workerName, terminate = true) {
     const worker = workerName === 'legacy' ? this._legacyWorker : workerName === 'platform' ? this._platformWorker : null;
     if (!worker) return;
     worker.onmessage = null;
     worker.onerror = null;
     worker.onmessageerror = null;
-    try { worker.terminate(); } catch { recordFallback('backend:catch_L430'); }
+    if (terminate) {
+      try { worker.terminate(); } catch { recordFallback('backend:catch_L430'); }
+    }
     if (workerName === 'legacy') this._legacyWorker = null;
     else if (workerName === 'platform') this._platformWorker = null;
   }
@@ -452,7 +437,7 @@ export class Backend {
     if (sourceWorker != null && sourceWorker !== currentWorker) return;
     if (message.t === 'searchProgress' || message.t === 'scanProgress' || message.t === 'analysisProgress') {
       const pending = this.pending.get(message.requestId);
-      if (!pending || pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== pending.transportEpoch) return;
+      if (!pending || pending.workerName !== workerName || pending.uiEpoch !== this.gen || pending.transportEpoch !== this.transportEpoch || message.epoch !== pending.transportEpoch) return;
       try {
         if (pending.onProgress) pending.onProgress(message);
         else if (message.t === 'searchProgress' && this.onSearchProgress) this.onSearchProgress(message);
@@ -488,6 +473,7 @@ export class Backend {
     if (name === 'platform') {
       if (!this._platformWorker) {
         const worker = new Worker(new URL('./platform/worker.js', import.meta.url), { type: 'module' });
+        this._createdWorkers.add(worker);
         this.platformWorker = worker;
       }
       return this._platformWorker;
@@ -495,6 +481,7 @@ export class Backend {
     if (name === 'legacy') {
       if (!this._legacyWorker) {
         const worker = new Worker(new URL('./worker.js', import.meta.url));
+        this._createdWorkers.add(worker);
         this.legacyWorker = worker;
       }
       return this._legacyWorker;
@@ -533,7 +520,13 @@ export class Backend {
   call(t, payload, transfer, onProgress, options) { return this._callTo(this._engineWorker(t), t, payload, transfer, onProgress, options); }
 
   _releaseDisassembly(error) {
-    if (this._disasmWorker) { this._disasmWorker.terminate(); this._disasmWorker = null; }
+    const worker = this._disasmWorker;
+    if (worker) {
+      this._disasmWorker = null;
+      worker.onmessage = worker.onerror = worker.onmessageerror = null;
+      try { worker.terminate(); }
+      catch (err) { console.warn('[backend] decoder termination failed:', err?.message || String(err)); }
+    }
     const failure = error || new Error('disassembly worker released');
     for (const pending of this._disasmPending.values()) {
       pending.cleanup?.();
@@ -542,16 +535,20 @@ export class Backend {
     this._disasmPending.clear();
   }
 
-  advanceEpoch() {
+  _cancelTransport(epoch, openOutcome = null) {
+    for (const worker of [this._legacyWorker, this._platformWorker]) {
+      if (!worker) continue;
+      try { worker.postMessage({ t: 'cancel', epoch, ...(openOutcome ? { openOutcome } : {}) }); }
+      catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
+    }
+  }
+
+  advanceEpoch(commitOpen = false) {
     if (this.disposed) return this.analysisEpoch;
     this.analysisEpoch++;
     this.resetCache();
     this._releaseDisassembly(new StaleRequestError());
-    for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) {
-        try { worker.postMessage({ t: 'cancel', epoch: this.transportEpoch }); } catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
-      }
-    }
+    this._cancelTransport(this.transportEpoch, commitOpen ? 'commit' : null);
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
     this._scanPool?.cancelEpoch(previousScanEpoch);
@@ -574,6 +571,11 @@ export class Backend {
       throw error;
     }
     const previousTransportEpoch = this.transportEpoch;
+    // A queued or half-open file is never a rollback target. A unique attempt
+    // also distinguishes delayed header reads after an epoch number is reused.
+    const superseded = this._opening;
+    const opening = { rollbackEpoch: superseded?.rollbackEpoch ?? previousTransportEpoch };
+    this._opening = opening;
     const openTransportEpoch = ++this.transportEpoch;
     const previousScanEpoch = this._scanEpoch;
     this._scanEpoch++;
@@ -584,14 +586,10 @@ export class Backend {
         pending.reject(new StaleRequestError());
       }
     }
-    for (const worker of [this._legacyWorker, this._platformWorker]) {
-      if (worker) {
-        try { worker.postMessage({ t: 'cancel', epoch: previousTransportEpoch }); } catch (err) { console.warn('[backend] cancel postMessage failed:', err?.message || String(err)); }
-      }
-    }
+    this._cancelTransport(previousTransportEpoch, superseded ? 'rollback' : null);
     this._scanPool?.cancelEpoch(previousScanEpoch);
     const assertCurrent = () => {
-      if (this.transportEpoch !== openTransportEpoch) throw new StaleRequestError();
+      if (this._opening !== opening || this.transportEpoch !== openTransportEpoch) throw new StaleRequestError();
     };
     const step = async (promise) => {
       try {
@@ -620,7 +618,7 @@ export class Backend {
             sniffedFormatId = 'elf';
           } else if (MACHO_SPECULATIVE_MAGICS.has(magic)) {
             sniffedFormatId = 'macho';
-            speculativeLegacyReq = this._callTo('legacy', 'open', { file });
+            speculativeLegacyReq = this._callTo('legacy', 'open', { file, transactional: true });
             speculativeLegacyOutcome = speculativeLegacyReq.then(
               (value) => ({ ok: true, value }),
               (error) => ({ ok: false, error }),
@@ -635,6 +633,7 @@ export class Backend {
         sniffedFormatId = 'elf';
       }
     }
+    assertCurrent();
     const awaitLegacyOpen = async () => {
       if (speculativeLegacyOutcome) {
         const pending = speculativeLegacyOutcome;
@@ -645,7 +644,7 @@ export class Backend {
         if (outcome.ok) return outcome.value;
         throw outcome.error;
       }
-      return step(this._callTo('legacy', 'open', { file }));
+      return step(this._callTo('legacy', 'open', { file, transactional: true }));
     };
     const cancelSpeculativeLegacy = () => {
       if (speculativeLegacyReq) {
@@ -662,12 +661,12 @@ export class Backend {
     // A platform open already performs source-backed format detection. Reuse that
     // parsed result instead of sending the same File through detect() and open().
     try {
-      initialPlatformInfo = await step(this._callTo('platform', 'open', { file }, null, (p) => this.onAnalysisProgress?.(p)));
+      initialPlatformInfo = await step(this._callTo('platform', 'open', { file, transactional: true }, null, (p) => this.onAnalysisProgress?.(p)));
       detection = initialPlatformInfo?.detection ?? initialPlatformInfo?.detected ?? {
         formatId: initialPlatformInfo?.formatId || initialPlatformInfo?.capability?.format || 'unknown',
       };
     } catch (error) {
-      if (error?.stale) { cancelSpeculativeLegacy(); throw error; }
+      if (error?.stale || error?.name === 'AbortError') { cancelSpeculativeLegacy(); throw error; }
       platformError = error;
     }
     assertCurrent();
@@ -726,7 +725,7 @@ export class Backend {
             const allRegions=[...(platformInfo.slices||[]).flatMap((slice)=>slice.regions||[]),platformInfo.raw].filter(Boolean);
             await step(this._callTo('legacy','setRegions',{regions:allRegions}));
           } catch (error) {
-            if (error?.stale) throw error;
+            if (error?.stale || error?.name === 'AbortError') throw error;
             nextBridge=false;
           }
         } else {
@@ -774,7 +773,8 @@ export class Backend {
       }
     }
     assertCurrent();
-    this.advanceEpoch();
+    this.advanceEpoch(true);
+    this._opening = null;
     this.file=file;
     this.formatId=nextFormat;
     this._activeMachArchitecture=null;
@@ -787,6 +787,13 @@ export class Backend {
     this._binaryIdFlight=null;
     this._binaryIdPromise=null;
     return result;
+    } catch (openError) {
+      if (this._opening === opening && this.transportEpoch === openTransportEpoch && !this.disposed) {
+        this._cancelTransport(openTransportEpoch, 'rollback');
+        this.transportEpoch = opening.rollbackEpoch;
+        this._opening = null;
+      }
+      throw openError;
     } finally {
       cancelSpeculativeLegacy();
     }
@@ -1883,6 +1890,7 @@ export class Backend {
           this._readAtAhead = { gen, entries: new Map(), inflight: new Map() };
         }
         const cache = this._readAtAhead;
+        const transportEpoch = this.transportEpoch;
         const pageKey = at.toString();
         const cached = cache.entries.get(pageKey);
         if (cached) {
@@ -1898,25 +1906,34 @@ export class Backend {
         let shared = cache.inflight.get(blockKey);
         if (!shared) {
           const req = this.call('readAt', { addr: blockBase, len: blockSize, text: false, priority });
-          shared = { req, refCount: 0 };
+          shared = { req, refCount: 0, settled: false };
           cache.inflight.set(blockKey, shared);
           const clearInflight = () => {
+            shared.settled = true;
             if (cache.inflight.get(blockKey) === shared) cache.inflight.delete(blockKey);
           };
           req.then(clearInflight, clearInflight);
         }
         shared.refCount++;
         const offset = Number(at - blockBase);
-        let callerCancelled = false;
+        let done = false;
         let rejectCaller = null;
+        let fallback = null;
+        const release = () => {
+          if (done) return false;
+          done = true;
+          shared.refCount--;
+          return true;
+        };
         const callerPromise = new Promise((resolve, reject) => {
           rejectCaller = reject;
           shared.req.then((res) => {
-            if (callerCancelled) return;
+            if (done) return;
+            if (gen !== this.gen || transportEpoch !== this.transportEpoch) throw new StaleRequestError();
             if (!res || !res.found || !res.bytes || offset >= res.bytes.length) {
-              if (offset === 0) { resolve(res || { found: false }); return; }
-              this.call('readAt', { addr: at, len, text: false, priority }).then(resolve, reject);
-              return;
+              if (offset === 0) return res || { found: false };
+              fallback = this.call('readAt', { addr: at, len, text: false, priority });
+              return fallback;
             }
             const fileOffset = res.fileOffset;
             const offsetAt = (delta) => typeof fileOffset === 'bigint'
@@ -1939,17 +1956,27 @@ export class Backend {
               });
             }
             while (cache.entries.size > 64) cache.entries.delete(cache.entries.keys().next().value);
-            resolve(out);
-          }).catch((err) => {
-            if (!callerCancelled) reject(err);
-          });
+            return out;
+          }).then(
+            value => {
+              if (!release()) return;
+              if (gen !== this.gen || transportEpoch !== this.transportEpoch) reject(new StaleRequestError());
+              else resolve(value);
+            },
+            error => { if (release()) reject(error); },
+          );
         });
         callerPromise.cancel = () => {
-          if (callerCancelled) return;
-          callerCancelled = true;
-          shared.refCount = Math.max(0, shared.refCount - 1);
-          if (shared.refCount === 0) shared.req.cancel?.();
+          if (!release()) return;
           rejectCaller?.(cancelledRequestError('Read request cancelled.'));
+          // A retry in the same turn must never join an abandoned producer.
+          let producer = fallback;
+          if (!shared.settled && shared.refCount === 0) {
+            if (cache.inflight.get(blockKey) === shared) cache.inflight.delete(blockKey);
+            producer = shared.req;
+          }
+          try { producer?.cancel?.(); }
+          catch (error) { console.warn('[backend] read cancel failed:', error?.message || String(error)); }
         };
         return callerPromise;
       }
@@ -2075,7 +2102,7 @@ export class Backend {
       pending.reject(cancelledRequestError('disassembly cancelled'));
     };
     const signal = decodeContext.signal;
-    if (signal) {
+    if (signal && this._disasmPending.has(id)) {
       const onAbort = () => promise.cancel();
       cleanupSignal = () => {
         try { signal.removeEventListener?.('abort', onAbort); } catch { recordFallback('backend:catch_L2076'); }

@@ -84,7 +84,9 @@ function decodeRecord(mapping, pageOffset, raw, info, slide, mappings, targetRan
     record.keyIsData = ((raw >> 51n) & 1n) !== 0n;
   } else {
     record.high8 = high8;
-    record.materializedRuntimeValue = (runtimeTargetAddress & 0x00ffffffffffffffn) | (BigInt(high8) << 56n);
+    record.materializedRuntimeValue = high8 === 0
+      ? runtimeTargetAddress
+      : ((runtimeTargetAddress & 0x00ffffffffffffffn) | (BigInt(high8) << 56n));
   }
   return { next, record };
 }

@@ -3,35 +3,66 @@ import { evalBinary, evalUnary, u } from '../truth/integer.js';
 const MAX_EVAL_DEPTH = 128;
 const MAX_BIT_EXTRACT_SHIFT = 4096n;
 
+function validBits(bits, fallback = null) {
+  if (bits == null) return fallback;
+  const b = Number(bits);
+  return Number.isInteger(b) && b > 0 && b <= 256 ? b : null;
+}
+
+function safeBigInt(val) {
+  if (typeof val === 'bigint') return val;
+  if (typeof val === 'number') return Number.isFinite(val) && Number.isInteger(val) ? BigInt(val) : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    try { return BigInt(trimmed); } catch { return null; }
+  }
+  return null;
+}
+
 export function evaluateExpression(n, env = {}, memory = {}, depth = 0, memo = new Map()) {
   if (!n || typeof n !== 'object' || depth > MAX_EVAL_DEPTH) return null;
   if (memo.has(n)) return memo.get(n);
   memo.set(n, null);
   let result = null;
   switch (n.kind) {
-    case 'const': result = u(n.value, n.bits); break;
+    case 'const': {
+      const bits = validBits(n.bits, 64);
+      const val = safeBigInt(n.value);
+      result = (bits == null || val == null) ? null : u(val, bits);
+      break;
+    }
     case 'var': {
-      const val = env && Object.hasOwn(env, n.name)
+      const bits = validBits(n.bits, 64);
+      const rawVal = env && Object.hasOwn(env, n.name)
         ? env[n.name]
         : (typeof n.address === 'bigint' || typeof n.address === 'number' ? n.address : null);
-      result = val == null ? null : u(val, n.bits);
+      const val = safeBigInt(rawVal);
+      result = (bits == null || val == null) ? null : u(val, bits);
       break;
     }
     case 'unary': {
+      const bits = validBits(n.bits, 64);
+      const argBits = validBits(n.arg?.bits ?? n.bits, 64);
+      if (bits == null || argBits == null) { result = null; break; }
       const a = evaluateExpression(n.arg, env, memory, depth + 1, memo);
-      result = a == null ? null : evalUnary(n.op, a, n.bits, n.arg?.bits || n.bits);
+      result = a == null ? null : evalUnary(n.op, a, bits, argBits);
       break;
     }
     case 'binary': {
+      const bits = validBits(n.bits, 64);
+      if (bits == null) { result = null; break; }
       const a = evaluateExpression(n.left, env, memory, depth + 1, memo);
       const b = evaluateExpression(n.right, env, memory, depth + 1, memo);
-      result = (a == null || b == null) ? null : evalBinary(n.op, a, b, n.bits, n.signed);
+      result = (a == null || b == null) ? null : evalBinary(n.op, a, b, bits, n.signed);
       break;
     }
     case 'compare': {
+      const cmpBits = validBits(n.left?.bits ?? n.right?.bits, 64);
+      if (cmpBits == null) { result = null; break; }
       const a = evaluateExpression(n.left, env, memory, depth + 1, memo);
       const b = evaluateExpression(n.right, env, memory, depth + 1, memo);
-      result = (a == null || b == null) ? null : evalBinary(n.op, a, b, n.left?.bits || n.right?.bits || 64, n.compareSigned);
+      result = (a == null || b == null) ? null : evalBinary(n.op, a, b, cmpBits, n.compareSigned);
       break;
     }
     case 'select': {
@@ -40,9 +71,11 @@ export function evaluateExpression(n, env = {}, memory = {}, depth = 0, memo = n
       break;
     }
     case 'intrinsic': {
+      if (n.args != null && !Array.isArray(n.args)) { result = null; break; }
       const args = (n.args || []).map((a) => evaluateExpression(a, env, memory, depth + 1, memo));
       if (args.some((a) => a == null)) { result = null; break; }
-      const bits = Number(n.bits) || 64;
+      const bits = validBits(n.bits, 64);
+      if (bits == null) { result = null; break; }
       if (n.name === 'min' && args.length >= 2) {
         const a = u(args[0], bits), b = u(args[1], bits);
         result = n.signed === false ? (a < b ? a : b) : (BigInt.asIntN(bits, a) < BigInt.asIntN(bits, b) ? a : b);
@@ -66,7 +99,15 @@ export function evaluateExpression(n, env = {}, memory = {}, depth = 0, memo = n
     }
     case 'load': {
       const key = n.location?.key || n.location?.name;
-      result = (memory && key != null && Object.hasOwn(memory, key)) ? (memory[key] ?? null) : null;
+      const raw = (memory && key != null && Object.hasOwn(memory, key)) ? (memory[key] ?? null) : null;
+      const val = safeBigInt(raw);
+      if (val == null) { result = null; break; }
+      if (n.bits != null) {
+        const bits = validBits(n.bits);
+        result = bits == null ? null : u(val, bits);
+      } else {
+        result = val;
+      }
       break;
     }
     default: result = null; break;
@@ -76,6 +117,13 @@ export function evaluateExpression(n, env = {}, memory = {}, depth = 0, memo = n
 }
 
 export function verifyRewrite(original, rewritten, opts = {}) {
+  const origBits = original?.bits != null ? validBits(original.bits) : null;
+  const rewBits = rewritten?.bits != null ? validBits(rewritten.bits) : null;
+  if (original?.bits != null && origBits == null) return { equivalent: null, checked: 0, skipped: 1, reason: 'invalid-bits' };
+  if (rewritten?.bits != null && rewBits == null) return { equivalent: null, checked: 0, skipped: 1, reason: 'invalid-bits' };
+  if (origBits != null && rewBits != null && origBits !== rewBits) {
+    return { equivalent: false, checked: 0, reason: 'result-width-mismatch', counterexample: { originalBits: origBits, rewrittenBits: rewBits } };
+  }
   const widths = opts.widths || [8, 16, 32, 64];
   const seeds = opts.samples || [0n, 1n, -1n, 2n, 7n, 0x7fn, 0x80n, 0xffn, 0x7fffffffn, 0x80000000n, 0xffffffffn, 0x7fffffffffffffffn, 0xffffffffffffffffn];
   const variables = [...collectVariables(original), ...collectVariables(rewritten)];
@@ -86,9 +134,10 @@ export function verifyRewrite(original, rewritten, opts = {}) {
     const a = evaluateExpression(original, env), b = evaluateExpression(rewritten, env);
     if (a == null || b == null) { skipped++; return null; }
     checked++;
-    if (u(a, original.bits || bits) !== u(b, rewritten.bits || bits)) return { equivalent: false, checked, counterexample: { bits, env, original: a, rewritten: b } };
+    if (u(a, origBits || bits) !== u(b, rewBits || bits)) return { equivalent: false, checked, counterexample: { bits, env, original: a, rewritten: b } };
     return null;
   };
+  const coreSeeds = seeds.slice(0, Math.min(4, seeds.length));
   for (const bits of widths) {
     for (let i = 0; i < seeds.length; i++) {
       const env = Object.create(null);
@@ -97,12 +146,16 @@ export function verifyRewrite(original, rewritten, opts = {}) {
       if (fail) return fail;
     }
     if (names.length >= 2) {
-      for (let i = 0; i < Math.min(4, seeds.length); i++) {
-        const sameEnv = Object.create(null);
-        const v = u(seeds[i], bits);
-        for (const name of names) sameEnv[name] = v;
-        const fail = checkEnv(bits, sameEnv);
-        if (fail) return fail;
+      // Pairwise Cartesian coverage of core boundary seeds to avoid stride blindspots (e.g. x=1, y=0)
+      for (let a = 0; a < coreSeeds.length; a++) {
+        for (let b = 0; b < coreSeeds.length; b++) {
+          const pairEnv = Object.create(null);
+          const va = u(coreSeeds[a], bits);
+          const vb = u(coreSeeds[b], bits);
+          for (let j = 0; j < names.length; j++) pairEnv[names[j]] = (j % 2 === 0) ? va : vb;
+          const fail = checkEnv(bits, pairEnv);
+          if (fail) return fail;
+        }
       }
     }
   }
@@ -121,10 +174,52 @@ export function collectVariables(n, out = new Set(), seen = new WeakSet(), depth
   if (n.condition) collectVariables(n.condition, out, seen, depth + 1);
   if (n.whenTrue) collectVariables(n.whenTrue, out, seen, depth + 1);
   if (n.whenFalse) collectVariables(n.whenFalse, out, seen, depth + 1);
-  for (const a of n.args || []) collectVariables(a, out, seen, depth + 1);
+  if (Array.isArray(n.args)) for (const a of n.args) collectVariables(a, out, seen, depth + 1);
   if (n.base) collectVariables(n.base, out, seen, depth + 1);
   if (n.index) collectVariables(n.index, out, seen, depth + 1);
   return out;
+}
+
+function deepStrictValueEqual(a, b, seen = new WeakMap()) {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false;
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  const prev = seen.get(a);
+  if (prev !== undefined) return prev === b;
+  seen.set(a, b); try {
+    if (Array.isArray(a)) {
+      if (!Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!deepStrictValueEqual(a[i], b[i], seen)) return false;
+      return true;
+    }
+    if (ArrayBuffer.isView(a)) {
+      if (!ArrayBuffer.isView(b) || a.byteLength !== b.byteLength) return false;
+      const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+      const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+      return true;
+    }
+    if (a instanceof Map) {
+      if (!(b instanceof Map) || a.size !== b.size) return false;
+      for (const [k, v] of a) {
+        if (!b.has(k) || !deepStrictValueEqual(v, b.get(k), seen)) return false;
+      }
+      return true;
+    }
+    if (a instanceof Set) {
+      if (!(b instanceof Set) || a.size !== b.size) return false;
+      for (const v of a) if (!b.has(v)) return false;
+      return true;
+    }
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i];
+      if (!Object.hasOwn(b, k) || !deepStrictValueEqual(a[k], b[k], seen)) return false;
+    }
+    return true;
+  } finally { seen.delete(a); }
 }
 
 export async function verifyWithFunctionSandbox(adapter, original, rewritten, cases = []) {
@@ -133,8 +228,7 @@ export async function verifyWithFunctionSandbox(adapter, original, rewritten, ca
   for (const c of cases) {
     const a = await adapter.execute(original, c);
     const b = await adapter.execute(rewritten, c);
-    const serialize = (v) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? `${x}n` : x));
-    if (serialize(a) !== serialize(b)) mismatches.push({ input: c, original: a, rewritten: b });
+    if (!deepStrictValueEqual(a, b)) mismatches.push({ input: c, original: a, rewritten: b });
   }
   if (cases.length === 0) return { available: true, equivalent: null, checked: 0, mismatches, reason: 'no-cases' };
   return { available: true, equivalent: mismatches.length === 0, checked: cases.length, mismatches: mismatches.slice(0, 8) };

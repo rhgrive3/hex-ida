@@ -10,7 +10,7 @@
  * INV-005 compliant: ZERO imports from `js/targets/architecture/`.
  */
 
-import { refineAppleSwiftDecompile } from './apple-arc-swift-pass.js';
+import { refineAppleSwiftDecompile, isSimpleCTypeCastInner } from './apple-arc-swift-pass.js';
 import {
   HEX_CV_FLAG_HIDE_TYPEDEF_PRELUDE,
   HEX_CV_FLAG_ELIDE_DEAD_SPILLS,
@@ -90,8 +90,26 @@ const RETURN_STMT_RE = /^\s*return(?:\s+[^;]+)?;\s*$/;
 const SSA_CALLEE_SAVE_RE = /^\s*(local_[mp][0-9A-Fa-f]+)\s*=(?!=)\s*(local_(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5])))\s*;\s*$/;
 const SSA_CALLEE_RESTORE_RE = /^\s*(local_(?:x(?:19|2[0-9]|30)|fp|lr|d(?:[89]|1[0-5])))\s*=(?!=)\s*(local_[mp][0-9A-Fa-f]+)\s*;\s*$/;
 const SIMPLE_LOCAL_DECL_NAME_RE = /^\s*(?!return\b|goto\b|break\b|continue\b|case\b|else\b|typedef\b|delete\b|struct\b|union\b|enum\b)(?:(?:const|register|static|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*+\s*|\s+)([A-Za-z_][A-Za-z0-9_]*)\s*;\s*$/;
-const LABEL_LINE_RE = /^[A-Za-z_][A-Za-z0-9_]*:$/;
-const BLOCK_COMMENT_ONLY_RE = /^\/\*[\s\S]*\*\/$/;
+function isCommentOnlyLine(nt) {
+  let i = 0;
+  const n = nt.length;
+  while (i < n) {
+    const ch = nt.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 13) { i++; continue; }
+    if (ch === 47 /* / */ && i + 1 < n) {
+      const next = nt.charCodeAt(i + 1);
+      if (next === 47 /* / */) return true;
+      if (next === 42 /* * */) {
+        const end = nt.indexOf('*/', i + 2);
+        if (end < 0) return false;
+        i = end + 2;
+        continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
 const ADDR_PREFIX_RE = /(?<!&)&(?!&)\s*(?:\(\s*)*$/;
 const LEADING_WS_RE = /^(\s*)/;
 const X_W_REG_RE = /^[xw](19|2[0-8])$/;
@@ -237,14 +255,12 @@ function sanitizeLinesForAnalysis(lines) {
   return sanitized;
 }
 
-const SIMPLE_CAST_TYPE_RE = /^\s*(?:(?:const|volatile|struct|union|enum|unsigned|signed|long|short)\s+)*[A-Za-z_][A-Za-z0-9_]*(?:\s*\*(?:\s*(?:const|volatile))?)*\s*$/;
-
 function hasIndirectCallInRhs(rhs) {
   if (/\]\s*\(/.test(rhs)) return true;
   for (let i = 0; i < rhs.length; i++) {
     if (rhs[i] !== ')') continue;
     let k = i + 1;
-    while (k < rhs.length && (rhs[k] === ' ' || rhs[k] === '\t')) k++;
+    while (k < rhs.length && /\s/.test(rhs[k])) k++;
     if (k >= rhs.length || rhs[k] !== '(') continue;
     let depth = 1;
     let j = i - 1;
@@ -255,7 +271,7 @@ function hasIndirectCallInRhs(rhs) {
     }
     if (depth !== 0) return true;
     const inner = rhs.slice(j + 2, i);
-    if (!SIMPLE_CAST_TYPE_RE.test(inner)) return true;
+    if (!isSimpleCTypeCastInner(inner)) return true;
   }
   return false;
 }
@@ -424,11 +440,11 @@ function preserveLabelBeforeClosingBrace(lines, usesLineObjects) {
     const raw = getLineText(item);
     if (!raw.includes(':')) continue;
     const cur = raw.trim();
-    if (cur.charCodeAt(cur.length - 1) !== 58 /* ':' */ || !LABEL_LINE_RE.test(cur)) continue;
+    if (cur.charCodeAt(cur.length - 1) !== 58 /* ':' */ || !APPLE_LABEL_LINE_RE.test(cur)) continue;
     let nextIdx = i + 1;
     while (nextIdx < len) {
       const nt = getLineText(lines[nextIdx]).trim();
-      if (nt === '' || nt.startsWith('//') || BLOCK_COMMENT_ONLY_RE.test(nt)) { nextIdx++; continue; }
+      if (nt === '' || isCommentOnlyLine(nt)) { nextIdx++; continue; }
       break;
     }
     if (nextIdx < len && getLineText(lines[nextIdx]).trim() === '}') {
@@ -496,11 +512,21 @@ export function elideDeadStackSpills(lines, options = null) {
 
   const sanitizedLines = sanitizeLinesForAnalysis(lines);
   let prevLineBracelessCtrl = false;
+  let inPreprocCont = false;
 
   for (let i = 0; i < len; i++) {
+    const raw = getLineText(lines[i]);
+    const lineContinues = raw.trimEnd().endsWith('\\');
     const clean = sanitizedLines[i];
     const trimmed = clean.trim();
+    const isPreproc = inPreprocCont || trimmed.startsWith('#');
+    inPreprocCont = isPreproc && lineContinues;
     if (!trimmed) continue;
+
+    if (isPreproc) {
+      if (clean.includes('var_')) markReads(clean);
+      continue;
+    }
 
     const isAfterBraceless = prevLineBracelessCtrl;
     if (!APPLE_LABEL_LINE_RE.test(trimmed)) {
@@ -686,6 +712,7 @@ export function foldCalleeSavedStackSpills(lines, options = null) {
           if (depth > 0) depth--;
           if (depth === 0) {
             inTypeBlock = false;
+            currentFuncOpenBraceIdx = -1;
           }
         }
       }
@@ -908,7 +935,8 @@ export function foldCalleeSavedStackSpills(lines, options = null) {
                 for (let j = funcOpenBrace + 1; j < rIdx; j++) {
                   if (lineFuncOpenBrace[j] !== funcOpenBrace) continue;
                   const lt = sanitizedLines[j].trim();
-                  if (LABEL_LINE_RE.test(lt)) priorLabels.add(lt.slice(0, -1));
+                  const lm = /^([A-Za-z_][A-Za-z0-9_]*)\s*:(?!:)/.exec(lt);
+                  if (lm && lm[1] !== 'default') priorLabels.add(lm[1]);
                 }
               }
               for (let k = rIdx + 1; k <= funcEndIdx; k++) {
@@ -917,12 +945,16 @@ export function foldCalleeSavedStackSpills(lines, options = null) {
                   allRestoresSound = false;
                   break;
                 }
-                if (priorLabels && priorLabels.size > 0) {
-                  const gm = /\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/.exec(sanitizedLines[k]);
-                  if (gm && priorLabels.has(gm[1])) {
-                    allRestoresSound = false;
-                    break;
+                if (priorLabels && priorLabels.size > 0 && sanitizedLines[k].includes('goto')) {
+                  const gotoRe = /\bgoto\s+([A-Za-z_][A-Za-z0-9_]*)\s*;/g;
+                  let gm;
+                  while ((gm = gotoRe.exec(sanitizedLines[k])) !== null) {
+                    if (priorLabels.has(gm[1])) {
+                      allRestoresSound = false;
+                      break;
+                    }
                   }
+                  if (!allRestoresSound) break;
                 }
               }
               if (!allRestoresSound) break;
@@ -1368,16 +1400,26 @@ export function formatCleanViewLines(lines, options = {}) {
         const k = String(r);
         if (!rowSeen.has(k)) { rowSeen.add(k); rowList.push(r); }
       };
+      const origIdxs = [];
+      const origSeen = new Set();
+      const addOrig = (oi) => {
+        if (Number.isInteger(oi) && oi >= 0 && !origSeen.has(oi)) { origSeen.add(oi); origIdxs.push(oi); }
+      };
       for (const it of items) {
         if (!it || typeof it !== 'object') continue;
+        if (Array.isArray(it._origIdxs)) { for (const oi of it._origIdxs) addOrig(oi); }
+        addOrig(it._origIdx);
         if (Array.isArray(it.source?.addresses)) { for (const a of it.source.addresses) addAddr(a); }
         addAddr(it.addr);
         if (Array.isArray(it.source?.rows)) { for (const r of it.source.rows) addRow(r); }
         addRow(it.row);
       }
-      if (addrList.length === 0 && rowList.length === 0) return mergedObj;
+      if (addrList.length === 0 && rowList.length === 0 && origIdxs.length === 0) return mergedObj;
       const prevSrc = (mergedObj.source && typeof mergedObj.source === 'object') ? mergedObj.source : {};
-      return { ...mergedObj, source: { ...prevSrc, addresses: addrList, rows: rowList } };
+      const out = { ...mergedObj };
+      if (origIdxs.length > 0) out._origIdxs = origIdxs;
+      if (addrList.length > 0 || rowList.length > 0) out.source = { ...prevSrc, addresses: addrList, rows: rowList };
+      return out;
     };
     const curLen = current.length;
     let deduped = null;

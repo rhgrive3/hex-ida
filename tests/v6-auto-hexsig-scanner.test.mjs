@@ -45,12 +45,16 @@ function makePatternBytes(seed, len = 64) {
 }
 
 function makeExactEntry({ symbolName, codeBytes, arch = HEXSIG_ARCH_X86_64, libId = 1 }) {
-  const pattern = codeBytes.subarray(0, 32).slice();
-  const mask = new Uint8Array(32).fill(0xff);
-  const tailLen = Math.min(32, Math.max(0, codeBytes.length - 32));
-  const crc16 = tailLen > 0
-    ? crc16Ccitt(codeBytes, 32, 32 + tailLen)
-    : crc16Ccitt(pattern, 16, pattern.length);
+  const q = buildHexSigMatchQuery(codeBytes, arch);
+  const pattern = q ? q.pattern.slice() : codeBytes.subarray(0, 32).slice();
+  const mask = new Uint8Array(pattern.length).fill(0xff);
+  const tailLen = q ? q.tailLen : Math.min(32, Math.max(0, codeBytes.length - 32));
+  const tailOffset = q ? q.tailOffset : (tailLen > 0 ? pattern.length : 0);
+  const crc16 = q
+    ? q.crc16
+    : (tailLen > 0
+      ? crc16Ccitt(codeBytes, 32, 32 + tailLen)
+      : crc16Ccitt(pattern, 16, pattern.length));
   return {
     arch,
     archId: arch,
@@ -60,7 +64,10 @@ function makeExactEntry({ symbolName, codeBytes, arch = HEXSIG_ARCH_X86_64, libI
     mask,
     prologueLen: pattern.length,
     length: pattern.length,
-    patternHash64: fnv1a64(pattern),
+    patternHash64: q ? q.patternHash64 : fnv1a64(pattern),
+    normalizerVersion: q ? q.normalizerVersion : 2,
+    normalizationMode: q ? q.normalizationMode : 'legacy',
+    tailOffset,
     tailLen,
     crc16,
   };

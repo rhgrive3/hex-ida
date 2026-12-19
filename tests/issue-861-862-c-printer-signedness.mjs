@@ -36,6 +36,31 @@ for (const bits of [8, 16, 32, 64]) {
   }
 }
 
+// A comparison has the same integer view after swapping operands.
+// Preserve a user-visible narrowing only when the expression requests it.
+for (const signed of [false, true]) {
+  const small = expr.variable('small', 8, signed);
+  const large = expr.variable('large', 32, signed);
+  const wide = '(' + view(32, signed) + ')small';
+  assert.equal(printExpression(expr.compare('lt', small, large, signed)), wide + ' < large');
+  assert.equal(printExpression(expr.compare('gt', large, small, signed)), 'large > ' + wide);
+  assert.equal(printExpression(expr.compare('lt', small, expr.constant(256n, 32, signed), signed)),
+    wide + ' < 0x100');
+  const narrowed = expr.unary('trunc', large, 8, signed);
+  assert.equal(printExpression(expr.compare('lt', small, narrowed, signed)),
+    'small < (' + view(8, signed) + ')large');
+  assert.equal(printExpression(expr.compare('lt', small, large, null)), 'small < large');
+}
+
+// A non-standard width above 64 still needs an explicit narrowing.
+{
+  const whole = expr.variable('whole', 128, false);
+  assert.equal(printExpression(expr.unary('trunc', whole, 97, false)),
+    '((unsigned __int128)whole & (((unsigned __int128)1 << 97) - 1))');
+  assert.equal(printExpression(expr.unary('trunc', whole, 97, true)),
+    '(__int128)((__int128)((unsigned __int128)whole << 31) >> 31)');
+}
+
 // #862: exact site signedness for shifts/division/remainder.
 for (const bits of [8, 16, 32, 64]) {
   const x = expr.variable('x', bits, null);

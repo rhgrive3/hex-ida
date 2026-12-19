@@ -58,10 +58,27 @@ test('memory shift with an effective count of zero preserves destination and fla
 });
 
 test('memory rotate count rules mask/modulo correctly and define only CF/OF for count one', () => {
-  const zero = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(32n, 8, 8)] }).bundle;
-  assert.equal(zero.metadata.effectiveCount, 0);
-  assert.equal(writes(zero).length, 0);
-  assert.equal(flagWrites(zero).length, 0);
+  // ROL r/m8, 8: maskedCount = 8 & 0x1f = 8 != 0, effectiveCount = 8 % 8 = 0.
+  // Per Intel SDM Vol. 2B / AMD64 APM Vol. 3, CF is still updated to LSB(dest) and OF is undefined.
+  const fullWidth = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(8n, 8, 8)] }).bundle;
+  assert.equal(fullWidth.completeness, 'exact-with-intrinsic');
+  assert.equal(fullWidth.metadata.effectiveCount, 0);
+  assert.equal(reads(fullWidth).length, 1);
+  assert.equal(writes(fullWidth).length, 1);
+  assert.deepEqual(flagWrites(fullWidth).map((operation) => operation.flag.flagId).sort(), ['RFLAGS.CF', 'RFLAGS.OF']);
+  assert.equal(flagWrites(fullWidth, 'CF')[0].metadata.definedness, 'defined');
+  assert.equal(flagWrites(fullWidth, 'CF')[0].metadata.effectiveCount, 8);
+  assert.equal(flagWrites(fullWidth, 'OF')[0].metadata.definedness, 'undefined');
+
+  // ROL r/m8, 32: maskedCount = 32 & 0x1f = 0 -> true architectural no-op (no store, no flag updates).
+  const maskedZero = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(32n, 8, 8)] }).bundle;
+  assert.equal(maskedZero.completeness, 'exact');
+  assert.equal(maskedZero.metadata.effectiveCount, 0);
+  assert.equal(maskedZero.metadata.destinationPreserved, true);
+  assert.equal(maskedZero.metadata.flagsPreserved, true);
+  assert.equal(reads(maskedZero).length, 1);
+  assert.equal(writes(maskedZero).length, 0);
+  assert.equal(flagWrites(maskedZero).length, 0);
 
   const modZeroNonZeroMask = lift({ family:'rol', operands:[mem({ base:'rax', widthBits:8, access:'read-write' }), imm(8n, 8, 8)] }).bundle;
   assert.equal(modZeroNonZeroMask.metadata.effectiveCount, 0);
@@ -71,6 +88,8 @@ test('memory rotate count rules mask/modulo correctly and define only CF/OF for 
   assert.equal(one.completeness, 'exact-with-intrinsic');
   assert.equal(one.metadata.effectiveCount, 1);
   assert.deepEqual(flagWrites(one).map((operation) => operation.flag.flagId).sort(), ['RFLAGS.CF', 'RFLAGS.OF']);
+  assert.equal(flagWrites(one, 'CF')[0].metadata.definedness, 'defined');
+  assert.equal(flagWrites(one, 'OF')[0].metadata.definedness, 'defined');
   assert.equal(reads(one).length, 1);
   assert.equal(writes(one).length, 1);
 });

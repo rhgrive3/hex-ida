@@ -8,6 +8,12 @@ const emptyOrigin = Object.freeze({
   ssaDefs:Object.freeze([]), ssaUses:Object.freeze([]),
 });
 
+// An empty origin list is valid for these synthetic captions; missing
+// origin metadata instead makes the report incomplete (#9993 B257).
+const entityOrigins = Object.freeze({
+  addresses:emptyOrigin.addresses, rows:emptyOrigin.rows, ir:emptyOrigin.ir, ssaRefs:Object.freeze([]),
+});
+
 function frozenObservedRefs(values, counter) {
   const target = [...values];
   const proxy = new Proxy(target, {
@@ -42,12 +48,12 @@ function groupedFixture(groups = 80, paddingEntities = 240) {
       origin:emptyOrigin, consumerWitnesses:Object.freeze(witnesses), producedRefs:Object.freeze(refs),
     }));
     for (const ref of refs) entities[ref] = Object.freeze({
-      entityKey:ref, recordRefs:frozenObservedRefs([index], counter), complete:true, reasons:Object.freeze([]),
+      entityKey:ref, origins:entityOrigins, recordRefs:frozenObservedRefs([index], counter), complete:true, reasons:Object.freeze([]),
     });
   }
   for (let index = 0; index < paddingEntities; index++) {
     const ref = `padding_${index}`;
-    entities[ref] = Object.freeze({ entityKey:ref, recordRefs:frozenObservedRefs([], counter), complete:true, reasons:Object.freeze([]) });
+    entities[ref] = Object.freeze({ entityKey:ref, origins:entityOrigins, recordRefs:frozenObservedRefs([], counter), complete:true, reasons:Object.freeze([]) });
   }
   Object.freeze(entities); Object.freeze(ledger);
   return {

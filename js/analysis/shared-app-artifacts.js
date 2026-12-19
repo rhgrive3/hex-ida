@@ -557,11 +557,15 @@ function createProgramEntry(app, key, regions, initialOptions = {}) {
       if (!isCurrent()) throw Object.assign(new Error('stale shared program'), { stale:true });
       if (symbolsGeneration !== symbolsGenerationOf(app)) throw Object.assign(new Error('stale shared program symbols'), { stale:true });
       const region = regions[index], size = BigInt(region.size);
-      let scanProgressOpen = true;
-      const request = app.backend.scanProgram(region.id, (progress) => { if (scanProgressOpen) publishProgress(entry, {
-        phase:'program', region:region.id,
-        done:index + (progress?.all ? Math.min(1, progress.done / progress.all) : 0), all:regions.length,
-      }); }, {
+      // #9993: the installed program route must preserve App's bounded,
+      // monotonic region progress (tests/audit-9993-app-state.test.mjs).
+      let scanProgressOpen = true, fraction = 0;
+      const request = app.backend.scanProgram(region.id, (progress) => {
+        if (!scanProgressOpen || controller.signal.aborted) return;
+        const { done, all } = progress ?? {};
+        if (Number.isFinite(done) && Number.isFinite(all) && all > 0) fraction = Math.max(fraction, Math.min(1, done / all));
+        publishProgress(entry, { phase:'program', region:region.id, done:index + fraction, all:regions.length });
+      }, {
         architecture:storeValue(app, 'architecture') || app.currentSlice?.()?.capability?.architecture || 'unknown',
         callLimit:splitLimit(calls, size, remainingBytes),
         refLimit:splitLimit(refs, size, remainingBytes),

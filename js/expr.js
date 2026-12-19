@@ -2039,7 +2039,11 @@ export function render(n, opts) {
   const hardLimit = maxLen || DEFAULT_MAX_RENDER_CHARS;
   const budget = { remaining: Math.max(hardLimit, 256), chars: 0, maxChars: hardLimit, truncated: false };
   const out = emit(n, 0, { ...o, _budget: budget }, 0);
-  if (out.length > hardLimit) return out.slice(0, Math.max(0, hardLimit - 3)) + '...';
+  // PR #9993 B4 / 337: maxLen=1 or 2 must not produce a three-character
+  // ellipsis. Keep the existing marker and prefix at ordinary widths.
+  if (out.length > hardLimit) {
+    return hardLimit < 3 ? '.'.repeat(hardLimit) : out.slice(0, hardLimit - 3) + '...';
+  }
   return out;
 }
 

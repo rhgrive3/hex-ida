@@ -127,6 +127,8 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
   const localTotalCount = localParamCount + localDecls.length;
   const localTypeAt = (index) => (index < localParamCount ? localParams[index] : localDecls[index - localParamCount]);
   const drafts = [];
+  const syntheticDrafts = [];
+  let syntheticOffsetSeq = 0;
   const switchResolutions = [];
   let pos = 0;
   let opSeq = 0;
@@ -165,6 +167,28 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
       return;
     }
     frame.pendingBranches.push({ effect, field, fallthroughOffset, controlEffects: controlEffectsList });
+  }
+
+  function emitUnwindBundles(targetDrafts, bundleOffset, opOffset, endPos, labelTypes, unwindExcess) {
+    const byteRanges = [{ start: instructionBase + opOffset, end: instructionBase + endPos }];
+    const pushSynth = (mnemonic, opcode, consumed, produced, locReads, locWrites, ctrl = []) => {
+      const synthOpId = createVMOperationId(methodId, opOffset, ++opSeq);
+      budget.chargeOperation();
+      budget.chargeValues(consumed.length + produced.length);
+      const origin = createOriginSet({ operationIds: [synthOpId], byteRanges });
+      targetDrafts.push({ frontendId:'wasm', frontendSemanticVersion:'1.0.0', profileId:wasmModule.vmSpecEdition, methodId, operationId:synthOpId, bytecodeOffset:bundleOffset, opcode, mnemonic, consumedValues:consumed, producedValues:produced, locationReads:locReads, locationWrites:locWrites, memoryEffects:[], callEffects:[], controlEffects:ctrl, possibleExceptions:[], origin, completeness:'exact', unknownEffects:[], compare:null });
+    };
+    for (let i = labelTypes.length - 1; i >= 0; i--) {
+      const t = labelTypes[i], bits = typeBits(t);
+      pushSynth('branch_save', 0x01, [{ id: `br_val_${i}`, bits, type: t }], [], [], [{ kind: 'local', index: localTotalCount + i, bits, type: t }]);
+    }
+    const drops = [];
+    for (let i = 0; i < unwindExcess; i++) drops.push({ id: `unwind_${i}` });
+    pushSynth('drop', 0x1a, drops, [], [], []);
+    for (let i = 0; i < labelTypes.length; i++) {
+      const t = labelTypes[i], bits = typeBits(t);
+      pushSynth('branch_restore', 0x01, [], [{ bits, type: t, fromLocationRead: 0 }], [{ kind: 'local', index: localTotalCount + i, bits, type: t }], []);
+    }
   }
 
   while (pos < bytecode.length) {
@@ -281,12 +305,31 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
           break;
         }
         if (opcode === 0x0d) { consumedValues.push({ id: 'cond', bits: 32 }); consume(1); }
+        const preBranchHeight = currentStackHeight;
+        const unwindExcess = !currentFrame().polymorphic ? Math.max(0, preBranchHeight - (targetFrame.stackHeight + labelTypes.length)) : 0;
         if (labelTypes.length) {
           consume(labelTypes.length, 'wasm-stack-underflow-branch');
           if (opcode === 0x0d) produce(labelTypes.length);
         }
+        if (opcode === 0x0c && unwindExcess > 0) {
+          emitUnwindBundles(drafts, opOffset, opOffset, pos, labelTypes, unwindExcess);
+          opId = createVMOperationId(methodId, opOffset, ++opSeq);
+          consume(unwindExcess, 'wasm-stack-underflow-branch');
+        }
         const ce = { kind: opcode === 0x0c ? 'branch' : 'conditional-branch', targetOffset: null, labelIdx: lr.value };
-        labelTarget(targetFrame, ce, 'targetOffset', pos, controlEffects);
+        if (opcode === 0x0d && unwindExcess > 0) {
+          const trampOffset = bytecode.length + (++syntheticOffsetSeq);
+          emitUnwindBundles(syntheticDrafts, trampOffset, opOffset, pos, labelTypes, unwindExcess);
+          const trampOpId = createVMOperationId(methodId, opOffset, ++opSeq);
+          budget.chargeOperation();
+          const trampCe = { kind: 'branch', targetOffset: null, labelIdx: lr.value };
+          labelTarget(targetFrame, trampCe, 'targetOffset', pos, null);
+          const trampOrigin = createOriginSet({ operationIds: [trampOpId], byteRanges: [{ start: instructionBase + opOffset, end: instructionBase + pos }] });
+          syntheticDrafts.push({ frontendId:'wasm', frontendSemanticVersion:'1.0.0', profileId:wasmModule.vmSpecEdition, methodId, operationId:trampOpId, bytecodeOffset:trampOffset, opcode, mnemonic:'br', consumedValues:[], producedValues:[], locationReads:[], locationWrites:[], memoryEffects:[], callEffects:[], controlEffects:[trampCe], possibleExceptions:[], origin:trampOrigin, completeness:'exact', unknownEffects:[], compare:null });
+          ce.targetOffset = trampOffset;
+        } else {
+          labelTarget(targetFrame, ce, 'targetOffset', pos, controlEffects);
+        }
         controlEffects.push(ce);
         if (opcode === 0x0c) markUnreachable();
         break;
@@ -307,23 +350,38 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
         consumedValues.push({ id: 'index', bits: 32 }); consume(1);
         const defaultTargetFrame = controlStack[controlStack.length - 1 - labelDepths.at(-1)];
         const tableLabelTypes = defaultTargetFrame.kind === 'loop' ? defaultTargetFrame.params : defaultTargetFrame.results;
+        const preTableHeight = currentStackHeight;
         if (tableLabelTypes.length) {
           consume(tableLabelTypes.length, 'wasm-stack-underflow-branch');
         }
+        const tableFrames = labelDepths.map((d) => controlStack[controlStack.length - 1 - d]);
         const ce = { kind: 'switch', targetOffsets: new Array(labelDepths.length - 1).fill(null), defaultTargetOffset: null, labelDepths: labelDepths.slice(0, -1), defaultLabelDepth: labelDepths.at(-1) };
         const caseFrames = [];
         const caseHolders = [];
+        const makeTableTrampoline = (target, excess) => {
+          const trampOffset = bytecode.length + (++syntheticOffsetSeq);
+          emitUnwindBundles(syntheticDrafts, trampOffset, opOffset, pos, tableLabelTypes, excess);
+          const trampOpId = createVMOperationId(methodId, opOffset, ++opSeq);
+          budget.chargeOperation();
+          const trampCe = { kind: 'branch', targetOffset: target.kind === 'loop' ? target.bodyOffset : null };
+          if (target.kind !== 'loop') target.pendingBranches.push({ effect: trampCe, field: 'targetOffset' });
+          const trampOrigin = createOriginSet({ operationIds: [trampOpId], byteRanges: [{ start: instructionBase + opOffset, end: instructionBase + pos }] });
+          syntheticDrafts.push({ frontendId:'wasm', frontendSemanticVersion:'1.0.0', profileId:wasmModule.vmSpecEdition, methodId, operationId:trampOpId, bytecodeOffset:trampOffset, opcode, mnemonic:'br', consumedValues:[], producedValues:[], locationReads:[], locationWrites:[], memoryEffects:[], callEffects:[], controlEffects:[trampCe], possibleExceptions:[], origin:trampOrigin, completeness:'exact', unknownEffects:[], compare:null });
+          return trampOffset;
+        };
         for (let i = 0; i < labelDepths.length - 1; i++) {
-          const target = controlStack[controlStack.length - 1 - labelDepths[i]];
+          const target = tableFrames[i];
           caseFrames.push(target);
-          // #8945: pending case targets use indexed holder records instead of
-          // per-case dynamic `__case_<i>` properties on the shared effect.
-          if (target.kind === 'loop') ce.targetOffsets[i] = target.bodyOffset;
+          const excess = (!currentFrame().polymorphic && target.kind !== 'function') ? Math.max(0, preTableHeight - (target.stackHeight + tableLabelTypes.length)) : 0;
+          if (excess > 0) { ce.targetOffsets[i] = makeTableTrampoline(target, excess); }
+          else if (target.kind === 'loop') ce.targetOffsets[i] = target.bodyOffset;
           else if (target.kind !== 'function') { const holder = { targetOffset: null }; target.pendingBranches.push({ effect: holder, field: 'targetOffset' }); caseHolders.push({ holder, index: i }); }
         }
-        const defFrame = controlStack[controlStack.length - 1 - labelDepths.at(-1)];
+        const defFrame = tableFrames[labelDepths.length - 1];
         const defHolder = { targetOffset: null };
-        if (defFrame.kind === 'loop') defHolder.targetOffset = defFrame.bodyOffset;
+        const defExcess = (!currentFrame().polymorphic && defFrame.kind !== 'function') ? Math.max(0, preTableHeight - (defFrame.stackHeight + tableLabelTypes.length)) : 0;
+        if (defExcess > 0) defHolder.targetOffset = makeTableTrampoline(defFrame, defExcess);
+        else if (defFrame.kind === 'loop') defHolder.targetOffset = defFrame.bodyOffset;
         else if (defFrame.kind !== 'function') defFrame.pendingBranches.push({ effect: defHolder, field: 'targetOffset' });
         ce.caseKinds = caseFrames.map((frame) => (frame.kind === 'function' ? 'function-exit' : 'offset'));
         ce.defaultKind = defFrame.kind === 'function' ? 'function-exit' : 'offset';
@@ -502,6 +560,7 @@ export function liftWasmFunction(funcIndex, wasmModule, options = {}) {
     for (const { holder, index } of cases) c.targetOffsets[index] = holder.targetOffset;
     c.defaultTargetOffset = defaultHolder.targetOffset;
   }
+  if (!stoppedOnUnsupported && syntheticDrafts.length) drafts.push(...syntheticDrafts);
   const bundles = drafts.map((d) => createVMEffectBundle(d, options));
   const aggregateCompleteness = bundles.some((b) => b.completeness === 'unknown') ? 'unknown' : bundles.some((b) => b.completeness === 'partial') ? 'partial' : bundles.some((b) => b.completeness === 'exact-with-intrinsic') ? 'exact-with-intrinsic' : 'exact';
   return createVMEffectFunction({ methodId, profileId: wasmModule.vmSpecEdition, frontendId:'wasm', bundles, entryState:{ params:funcType.params, locals:codeBody.locals }, exceptionRegions:[], aggregateCompleteness }, options);

@@ -73,9 +73,8 @@ function parseIntegerSize(raw) {
   throw new RangeError('binary-fingerprint-size-must-be-integer');
 }
 
-function functionFingerprintResult(bytes, fn, parsedSize = null) {
+function functionFingerprintResult(bytes, fnSize) {
   if (!bytes || !bytes.length) return null;
-  const fnSize = parsedSize !== undefined && parsedSize !== null ? parsedSize : parseIntegerSize(fn.size);
   return {
     algorithm: 'fnv1a64',
     hash: fingerprintBytes(bytes),
@@ -97,7 +96,7 @@ function byteCountOption(value, fallback, minimum = 1) {
 export function fingerprintFunction(image, fn, opts = {}) {
   const signal = opts.signal ?? null;
   const maxBytes = byteCountOption(opts.maxBytes, 1 << 20, 16);
-  const parsedSize = fn.size == null ? null : parseIntegerSize(fn.size);
+  const parsedSize = parseIntegerSize(fn.size);
   let size = parsedSize == null ? BigInt(byteCountOption(opts.fallbackBytes, 64)) : parsedSize;
   if (size <= 0n) return null;
   if (size > BigInt(maxBytes)) size = BigInt(maxBytes);
@@ -105,22 +104,25 @@ export function fingerprintFunction(image, fn, opts = {}) {
 
   if (image.bytes && typeof image.readVirtual === 'function') {
     throwIfFingerprintAborted(signal);
-    return functionFingerprintResult(image.readVirtual(fn.address, length), fn, parsedSize);
+    return functionFingerprintResult(image.readVirtual(fn.address, length), parsedSize);
   }
   if (typeof image.readVirtualAsync === 'function') {
+    // #9993: metadata can be refreshed before the deferred read. Use the
+    // address and size from the same request, including a size-less fallback.
+    const address = fn.address;
     return Promise.resolve()
       .then(() => {
         throwIfFingerprintAborted(signal);
-        return image.readVirtualAsync(fn.address, length, { signal });
+        return image.readVirtualAsync(address, length, { signal });
       })
       .then((bytes) => {
         throwIfFingerprintAborted(signal);
-        return functionFingerprintResult(bytes, fn, parsedSize);
+        return functionFingerprintResult(bytes, parsedSize);
       });
   }
   if (typeof image.readVirtual === 'function') {
     throwIfFingerprintAborted(signal);
-    return functionFingerprintResult(image.readVirtual(fn.address, length), fn, parsedSize);
+    return functionFingerprintResult(image.readVirtual(fn.address, length), parsedSize);
   }
   return null;
 }
@@ -262,7 +264,13 @@ function fingerprintImageResult(state, total, executableOnly) {
 export function fingerprintImage(image, opts = {}) {
   const executableOnly = opts.executableOnly !== false;
   const signal = opts.signal ?? null;
-  const maxBytes = opts.maxBytes == null ? null : byteCountOption(opts.maxBytes, Number.MAX_SAFE_INTEGER, 1);
+  let maxBytes = null;
+  if (opts.maxBytes != null) {
+    if (typeof opts.maxBytes !== 'number' || !Number.isSafeInteger(opts.maxBytes) || opts.maxBytes <= 0) {
+      throw new RangeError('binary-fingerprint-invalid-max-bytes');
+    }
+    maxBytes = opts.maxBytes;
+  }
   const chunkBytes = Math.min(1 << 20, byteCountOption(opts.chunkBytes, 256 * 1024, 4096));
   const ranges = fingerprintRanges(image, executableOnly);
 

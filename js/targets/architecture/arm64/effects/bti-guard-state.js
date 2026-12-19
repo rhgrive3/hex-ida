@@ -12,6 +12,7 @@ export const ARM64_BTI_PAGE_GUARD_STATE_ID = 'arm64.exec-page.guarded';
 
 const ARM64_BTYPE_REGISTER_ID = 'pstate.btype';
 const ARM64_BTYPE_PRODUCERS = new Set(['br','braa','brab','braaz','brabz','blr','blraa','blrab','blraaz','blrabz']);
+const ARM64_BTYPE_EXCEPTION_RETURNS = new Set(['eret','eretaa','eretab']);
 
 // PACIASP/PACIBSP carry an implicit BTI landing pad (FEAT_BTI): incoming
 // BTYPE 0b01/0b10 are always compatible, 0b11 compatibility depends on the
@@ -550,7 +551,7 @@ function hasBtypeWrite(bundle) {
 
 function withArchitecturalBtypeReset(instruction, bundle) {
   const mnemonic = mnemonicOf(instruction);
-  if (!bundle || !mnemonic || ARM64_BTYPE_PRODUCERS.has(mnemonic) || hasBtypeWrite(bundle)) return bundle;
+  if (!bundle || !mnemonic || ARM64_BTYPE_PRODUCERS.has(mnemonic) || ARM64_BTYPE_EXCEPTION_RETURNS.has(mnemonic) || hasBtypeWrite(bundle)) return bundle;
   const failClosedPartial = bundle.completeness === 'partial'
     && bundle.operations.every((operation) => operation.kind === 'unknown');
   if (bundle.metadata?.failClosed === true || failClosedPartial) return bundle;
@@ -589,9 +590,49 @@ export function decorateArm64BtiGuardedPageEffects(instruction, bundle, context 
   const guardState = normalizeArm64BtiGuardedPageState(
     context.btiGuardedPage ?? context.guardedPageState ?? context.pageGuardState ?? null,
   );
+  const featBti = context.featBti ?? context.hasBti ?? null;
+  if (featBti === false) {
+    if (bundle.completeness === 'partial' || bundle.metadata?.failClosed === true) {
+      return withArchitecturalBtypeReset(instruction, rebuiltBundle(bundle, {
+        operations:bundle.operations,
+        possibleFaults:bundle.possibleFaults,
+        completeness:bundle.completeness,
+        unknownEffects:bundle.unknownEffects,
+        metadata:{
+          btiGuardedPage:guardState,
+          btiCheck:'partial',
+          featBti:false,
+        },
+      }));
+    }
+    return withArchitecturalBtypeReset(instruction, rebuiltBundle(bundle, {
+      operations:[],
+      possibleFaults:[],
+      completeness:'exact',
+      statePreservation:{ proven:true, reason:'BTI is architecturally a NOP when FEAT_BTI is absent' },
+      metadata:{
+        btiGuardedPage:guardState,
+        btiCheck:'disabled-by-feat-bti',
+        featBti:false,
+      },
+    }));
+  }
   const landing = landingKindOf(instruction);
 
   if (guardState.state === 'unguarded') {
+    if (bundle.metadata?.failClosed === true
+      || (bundle.completeness === 'partial' && bundle.unknownEffects?.reason !== 'bti-target-invalid')) {
+      return withArchitecturalBtypeReset(instruction, rebuiltBundle(bundle, {
+        operations:bundle.operations,
+        possibleFaults:bundle.possibleFaults,
+        completeness:bundle.completeness,
+        unknownEffects:bundle.unknownEffects,
+        metadata:{
+          btiGuardedPage:guardState,
+          btiCheck:'partial',
+        },
+      }));
+    }
     return withArchitecturalBtypeReset(instruction, rebuiltBundle(bundle, {
       operations:[],
       possibleFaults:[],

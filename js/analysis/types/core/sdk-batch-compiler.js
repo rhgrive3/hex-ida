@@ -10,6 +10,8 @@
 
 import {
   TIL_PRIM,
+  TIL_PRIM_BITS,
+  TIL_TYPE_INVALID,
   TIL_NS,
   HEX_KIND,
   HEX_SCALAR_AUX,
@@ -194,10 +196,24 @@ function parseTypeStringToHex(typeStr, typeNameToTid, typeNameToMeta = null) {
     const meta = typeNameToMeta ? typeNameToMeta.get(s) : null;
     const kindTag = meta ? meta.kind : (explicitEnum ? HEX_KIND.SCALAR : HEX_KIND.STRUCT);
     const auxMeta = meta?.auxMeta ?? 0;
-    return makeHexTypeId({ baseTilId: typeNameToTid.get(s), ptrDepth, isConst, kindTag, auxMeta });
+    return makeHexTypeId({ baseTilId: typeNameToTid.get(s), ptrDepth, isConst: isConst || meta?.isConst, kindTag, auxMeta });
   }
   return makeHexTypeId({ baseTilId: TIL_PRIM.VOID, ptrDepth, isConst });
 }
+
+// #9993: JSON exporters encode out-of-range enum integers as text.
+// Crossing Number first loses the low bits before the TIL1 BigInt writer.
+// Regression: deep-audit-r2-track-04.test.mjs, GDT integer round trip.
+function gdtInteger(value) {
+  if (typeof value !== 'string') return value ?? 0;
+  const text = value.trim();
+  if (!/^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$/.test(text)) return value;
+  const exact = BigInt(text.replace(/^[+-]/, '')) * (text.startsWith('-') ? -1n : 1n);
+  return Number.isSafeInteger(Number(exact)) ? Number(exact) : exact;
+}
+
+const arrayOrEmpty = value => Array.isArray(value) ? value : [];
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid = TIL_NS.PACK_MIN } = {}) {
   const doc = typeof jsonInput === 'string' ? JSON.parse(jsonInput) : jsonInput;
@@ -205,15 +221,21 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
     throw new TypeError('sdk-batch-compiler: GDT JSON input must be a non-null object');
   }
   let nextTid = baseTid;
+  const allocateTid = () => {
+    if (!Number.isInteger(nextTid) || nextTid < 1 || nextTid >= TIL_TYPE_INVALID) {
+      throw new RangeError('GDT pre-chunk type IDs must fit below the invalid TID sentinel');
+    }
+    return nextTid++;
+  };
   const typeNameToTid = new Map();
   const typeNameToMeta = new Map();
   const types = [];
   const structLayouts = [];
   const enums = [];
 
-  for (const s of (doc.structs || [])) {
-    if (!s || !s.name) continue;
-    const tid = nextTid++;
+  for (const s of arrayOrEmpty(doc.structs)) {
+    if (!isRecord(s) || !s.name) continue;
+    const tid = allocateTid();
     typeNameToTid.set(s.name, tid);
     typeNameToMeta.set(s.name, { kind: HEX_KIND.STRUCT, auxMeta: 0 });
     types.push({
@@ -227,9 +249,9 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
     });
   }
 
-  for (const e of (doc.enums || [])) {
-    if (!e || !e.name) continue;
-    const tid = nextTid++;
+  for (const e of arrayOrEmpty(doc.enums)) {
+    if (!isRecord(e) || !e.name) continue;
+    const tid = allocateTid();
     typeNameToTid.set(e.name, tid);
     const auxMeta = e.isBitmask ? HEX_SCALAR_AUX.BITMASK : HEX_SCALAR_AUX.ENUM;
     typeNameToMeta.set(e.name, { kind: HEX_KIND.SCALAR, auxMeta });
@@ -237,7 +259,7 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
       tid,
       name: e.name,
       kind: HEX_KIND.SCALAR,
-      bits: 32,
+      bits: Number.isSafeInteger(e.size) && e.size > 0 ? e.size * 8 : 32,
       qualifiers: TYPE_QUAL.SIGNED | (e.isBitmask ? TYPE_QUAL.BITMASK : TYPE_QUAL.ENUM),
       pointeeTid: TIL_PRIM.I32,
     });
@@ -245,57 +267,71 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
       tid,
       name: e.name,
       isBitmask: Boolean(e.isBitmask),
-      items: (e.items || e.values || []).map((it) => ({
+      items: (Array.isArray(e.items) ? e.items : arrayOrEmpty(e.values)).filter(it => isRecord(it) && it.name).map((it) => ({
         name: it.name,
-        value: typeof it.value === 'bigint' ? it.value : Number(it.value ?? 0),
+        value: gdtInteger(it.value),
       })),
     });
   }
 
   const pendingTypedefs = [];
-  for (const td of (doc.typedefs || [])) {
-    if (!td || !td.name || typeNameToTid.has(td.name)) continue;
-    const tid = nextTid++;
+  for (const td of arrayOrEmpty(doc.typedefs)) {
+    if (!isRecord(td) || !td.name || typeNameToTid.has(td.name)) continue;
+    const tid = allocateTid();
     typeNameToTid.set(td.name, tid);
     typeNameToMeta.set(td.name, { kind: HEX_KIND.SCALAR, auxMeta: 0 });
     pendingTypedefs.push({ td, tid });
   }
-  const maxPasses = pendingTypedefs.length + 1;
-  for (let pass = 0; pass < maxPasses; pass++) {
-    let changed = false;
-    for (const { td } of pendingTypedefs) {
-      const targetHex = parseTypeStringToHex(td.target || td.type || 'void', typeNameToTid, typeNameToMeta);
-      const tdKind = (targetHex >>> 21) & 0x07;
-      const tdAux = (targetHex >>> 24) & 0xFF;
-      const prev = typeNameToMeta.get(td.name);
-      if (!prev || prev.kind !== tdKind || prev.auxMeta !== tdAux) {
-        typeNameToMeta.set(td.name, { kind: tdKind, auxMeta: tdAux });
-        changed = true;
-      }
+  // #9993: resolve each typedef chain in dependency order, but emit the
+  // original order/identity (including forward links). The old fixpoint
+  // discarded inherited width and const and scanned a reverse chain N times.
+  // Regression: deep-audit-r2-track-04.test.mjs, GDT forward aliases.
+  const bitsByTid = new Map(types.map(t => [t.tid, t.bits]));
+  const pendingByTid = new Map(pendingTypedefs.map(item => [item.tid, item]));
+  const targetOf = td => parseTypeStringToHex(td.target ?? td.type ?? 'void', typeNameToTid, typeNameToMeta);
+  for (const root of pendingTypedefs) {
+    const stack = [];
+    let item = root;
+    while (item && pendingByTid.delete(item.tid)) {
+      stack.push(item);
+      item = pendingByTid.get(targetOf(item.td) & 0xFFFF);
     }
-    if (!changed) break;
+    while (stack.length) {
+      const { td, tid } = stack.pop();
+      const target = targetOf(td);
+      const base = target & 0xFFFF;
+      const pointer = ((target >>> 16) & 7) !== 0;
+      const bits = Number.isSafeInteger(td.size) && td.size > 0 ? td.size * 8
+        : pointer ? 64 : bitsByTid.get(base) ?? TIL_PRIM_BITS[base] ?? 64;
+      bitsByTid.set(tid, bits);
+      typeNameToMeta.set(td.name, {
+        kind: (target >>> 21) & 7,
+        auxMeta: target >>> 24,
+        isConst: Boolean(target & (1 << 19)),
+        pointeeTid: base,
+      });
+    }
   }
   for (const { td, tid } of pendingTypedefs) {
-    const targetHex = parseTypeStringToHex(td.target || td.type || 'void', typeNameToTid, typeNameToMeta);
-    const tdKind = (targetHex >>> 21) & 0x07;
+    const meta = typeNameToMeta.get(td.name);
     types.push({
       tid,
       name: td.name,
-      kind: tdKind,
-      bits: 64,
-      qualifiers: 0,
-      pointeeTid: targetHex & 0xFFFF,
+      kind: meta.kind,
+      bits: bitsByTid.get(tid),
+      qualifiers: meta.isConst ? TYPE_QUAL.CONST : 0,
+      pointeeTid: meta.pointeeTid,
     });
   }
 
-  for (const s of (doc.structs || [])) {
-    if (!s || !s.name || !Array.isArray(s.members)) continue;
+  for (const s of arrayOrEmpty(doc.structs)) {
+    if (!isRecord(s) || !s.name || !Array.isArray(s.members)) continue;
     const tid = typeNameToTid.get(s.name);
     structLayouts.push({
       tid,
       name: s.name,
       totalSize: s.size || 0,
-      members: s.members.map((m) => ({
+      members: s.members.filter(isRecord).map((m) => ({
         offset: m.offset || 0,
         name: m.name || '',
         hexType: parseTypeStringToHex(m.type || 'uint8_t', typeNameToTid, typeNameToMeta),
@@ -306,10 +342,10 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
     });
   }
 
-  const functions = (doc.functions || []).filter((f) => f && f.name).map((f) => ({
+  const functions = arrayOrEmpty(doc.functions).filter((f) => isRecord(f) && f.name).map((f) => ({
     name: f.name,
     retHexType: parseTypeStringToHex(f.retHexType ?? f.returnType ?? 'void', typeNameToTid, typeNameToMeta),
-    paramHexTypes: (f.paramHexTypes || f.params || []).map((p) =>
+    paramHexTypes: (Array.isArray(f.paramHexTypes) ? f.paramHexTypes : arrayOrEmpty(f.params)).map((p) =>
       parseTypeStringToHex(p && typeof p === 'object' ? p.type : p, typeNameToTid, typeNameToMeta)
     ),
     flags: (f.isVariadic ? SIG_FLAG.VARIADIC : 0) | (f.flags || 0),
@@ -320,10 +356,10 @@ export function gdtJsonToSdkIrUnit(jsonInput, { moduleName = 'oss-gdt', baseTid 
   return {
     kind: 'gdt-json',
     moduleName: doc.moduleName || doc.name || moduleName,
-    imports: doc.requires || [],
+    imports: arrayOrEmpty(doc.requires),
     types,
     functions,
-    selectors: doc.selectors || [],
+    selectors: arrayOrEmpty(doc.selectors).filter(s => isRecord(s) && s.name),
     enums,
     structLayouts,
   };
@@ -469,7 +505,7 @@ export async function extractSdkZipFiles(zipBytes, {
 // Multi-chunk splitting with transitive dependency closure & 0x1000 TID rebasing
 // ---------------------------------------------------------------------------
 function isPackLocalTid(tid) {
-  return typeof tid === 'number' && Number.isFinite(tid) && tid >= TIL_NS.PACK_MIN;
+  return Number.isInteger(tid) && tid >= TIL_NS.PACK_MIN && tid < TIL_TYPE_INVALID;
 }
 
 function buildRebasedChunk({
@@ -557,7 +593,7 @@ function buildRebasedChunk({
   });
 
   const rebasedFunctions = functions.map((f) => {
-    const { _retRefTid, _paramRefTids, ...rest } = f;
+    const { _retRefTid, _paramRefTids, _fromStub, ...rest } = f;
     return {
       ...rest,
       retHexType: remapHex(f.retHexType, _retRefTid),
@@ -783,6 +819,10 @@ export async function compileSdkBatch(inputs, {
     const voidRetHex = makeHexTypeId({ baseTilId: TIL_PRIM.VOID });
     for (const f of (irUnit.functions || [])) {
       const existing = mergedFunctions.get(f.name);
+      // A typed void(void) still carries flags and calling convention
+      // which an untyped export-only stub cannot supply (#9993, GDT).
+      const fromStub = irUnit.kind === 'tbd';
+      if (fromStub && existing && !existing._fromStub) continue;
       const retMapped = remapHexWithRef(f.retHexType);
       const paramMapped = (f.paramHexTypes || []).map(remapHexWithRef);
       const remappedRet = retMapped.hex;
@@ -796,6 +836,7 @@ export async function compileSdkBatch(inputs, {
       }
       mergedFunctions.set(f.name, {
         ...f,
+        _fromStub: fromStub,
         retHexType: remappedRet,
         _retRefTid: retMapped.refTid,
         paramHexTypes: remappedParams,

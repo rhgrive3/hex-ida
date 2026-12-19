@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mergeGlobals } from '../js/ui/tools/globals.js';
 import { globalReferenceStats, clearGlobalReferenceStats } from '../js/analysis/global-ref-stats.js';
 
 const regions = [
@@ -50,4 +51,16 @@ test('consumer abort does not manufacture a result', async () => {
   const program = { refCount:1, refTo:[0x5100n], graphCompleteness:{ complete:true } };
   await assert.rejects(globalReferenceStats(program, regions, { signal:controller.signal }), (error) => error?.name === 'AbortError');
   clearGlobalReferenceStats(program);
+});
+
+test('mergeGlobals normalizes exact addresses and skips invalid or duplicate rows', () => {
+  const named = [{addr:'0x10', name:'named'}, {addr: true}, {addr:Number.MAX_SAFE_INTEGER + 1}];
+  const stats = {counts:new Map([
+    ['16',{addr:16n,refs:3}], ['dup',{addr:'0x10',refs:3}],
+    ['32',{addr:'0x20',refs:5}], ['duplicate',{addr:32,refs:5}],
+    ['bad',null], ['bad2',{addr:undefined,refs:4}], ['bad3',{addr:NaN,refs:4}],
+  ])};
+  const rows = mergeGlobals(named, stats);
+  assert.deepEqual(rows.map(r => [r.addr,r.refs]), [[32n,5],[16n,3]]);
+  assert.equal(rows[0].readable,'off_20');
 });

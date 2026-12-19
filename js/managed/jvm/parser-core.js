@@ -208,6 +208,7 @@ export function parseJvm(bytes,options={}){
     if(isInterfaceClass||thisClassName!=='java/lang/Object')fail('jvm-invalid-zero-super-class');
     superClassName=null;
   }else{
+    if(thisClassName==='java/lang/Object')fail('jvm-object-cannot-have-super-class');
     superClassName=requireDefiningClassName(superClassIdx,'jvm-invalid-super-class-index');
     if(isInterfaceClass&&superClassName!=='java/lang/Object')fail('jvm-super-class-must-be-object');
   }

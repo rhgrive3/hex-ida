@@ -356,6 +356,48 @@ static void test_reference_switch_transfers() {
   assert(!structure_cfg_reference_for_test(b, {guarded, 7u, 4u}, {}).ok);
 }
 
+static void test_switch_exit_in_top_tested_loop(bool nested) {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  CExpr* run = b.make_var("run", CType::i(32u));
+  CExpr* tag = b.make_var("tag", CType::i(32u));
+  CExpr* arm = b.make_var("arm", CType::i(32u));
+  CStmt* finish[] = {b.make_expr_stmt(b.make_call("finish", nullptr, 0u, CType::void_t()))};
+  StructurerSwitchTarget targets[] = {{1, 2}, {2, 3}};
+  // The region stops at B0. Case 1 repeats; case 2 and default join the
+  // false header edge at B3. Never print B3 both inside and after the loop.
+  StructurerBlock blocks[] = {
+      {0u, 1u, 1u, nullptr, 0u, TERM_COND_FLAG, run, nullptr, 1, 3},
+      {1u, 2u, 2u, nullptr, 0u, TERM_SWITCH, tag, nullptr, -1, -1, targets, 2u, 3},
+      {2u, 3u, 3u, nullptr, 0u, TERM_BR, nullptr, nullptr, 0, -1},
+      {3u, 4u, 4u, finish, 1u, TERM_RET},
+      {4u, 5u, 5u, nullptr, 0u, TERM_COND_FLAG, arm, nullptr, 1, 5},
+      {5u, 6u, 6u, nullptr, 0u, TERM_BR, nullptr, nullptr, 0, -1},
+  };
+  if (nested) blocks[0].succ_true = 4;
+  const StructurerResult sr = structure_cfg(b, {blocks, nested ? 6u : 4u, 0u});
+  assert(sr.ok && !sr.degraded_to_goto);
+  assert(sr.root_block && sr.root_block->stmt_count == 3u);
+  assert(sr.root_block->stmts[1] == finish[0] && sr.root_block->stmts[2]->kind == CSTMT_RETURN);
+  const CStmt* loop = sr.root_block->stmts[0];
+  assert(loop->kind == CSTMT_WHILE && loop->body);
+  const CStmt* body = loop->body;
+  if (nested) {
+    assert(body->stmt_count == 1u && body->stmts[0]->kind == CSTMT_IF);
+    const CStmt* other = body->stmts[0]->else_body;
+    assert(other && other->stmt_count == 1u && other->stmts[0]->kind == CSTMT_CONTINUE);
+    body = body->stmts[0]->body;
+  }
+  assert(body && body->stmt_count == 2u);
+  const CStmt* sw = body->stmts[0];
+  assert(sw->kind == CSTMT_SWITCH && sw->case_count == 2u);
+  assert(sw->cases[0].body->stmt_count == 1u && sw->cases[0].body->stmts[0]->kind == CSTMT_CONTINUE);
+  assert(sw->cases[1].body->stmt_count == 1u && sw->cases[1].body->stmts[0]->kind == CSTMT_BREAK);
+  assert(body->stmts[1]->kind == CSTMT_BREAK);
+}
+
 static void test_switch_merge_inside_while_inf(bool merge_exits_loop) {
   static uint8_t buf[256 * 1024];
   hex::Arena arena;
@@ -489,6 +531,43 @@ static void test_irreducible_cfg_degrades_to_goto() {
   assert(contains(pr.text, "goto L_"));
   assert(contains(pr.text, "L_1:\n") || contains(pr.text, "L_2:\n"));
   assert(contains(pr.text, "return x;\n"));
+}
+
+// #9993 + #10016: a shared path with a side effect is not an empty
+// break path. The effect must survive independently in both case bodies.
+static void test_switch_shared_tail_keeps_effect() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  StructurerSwitchTarget targets[] = {{0, 1}, {1, 2}};
+  StructurerBlock blocks[7]{};
+  for (uint32_t i = 0; i < 7; ++i) {
+    blocks[i].id = i;
+    blocks[i].addr = blocks[i].term_addr = 0x9000ULL + 4u * i;
+  }
+  blocks[0].term_op = TERM_SWITCH;
+  blocks[0].cond = b.make_var("sel");
+  blocks[0].switch_targets = targets;
+  blocks[0].switch_target_count = 2;
+  blocks[0].switch_default = 6;
+  for (uint32_t i = 1; i < 6; ++i) {
+    blocks[i].term_op = TERM_BR;
+    blocks[i].succ_true = i <= 2 ? 3 : static_cast<int32_t>(i + 1);
+  }
+  CStmt* side[] = {b.make_expr_stmt(b.make_call("effect", nullptr, 0u, CType::void_t()))};
+  blocks[4].stmts = side;
+  blocks[4].stmt_count = 1;
+  blocks[6].term_op = TERM_RET;
+  const auto sr = structure_cfg(b, {blocks, 7, 0});
+  assert(sr.ok && !sr.degraded_to_goto && sr.root_block && sr.root_block->stmt_count);
+  const CStmt* sw = sr.root_block->stmts[0];
+  assert(sw->kind == CSTMT_SWITCH && sw->case_count == 2u);
+  for (uint32_t i = 0; i < 2; ++i) {
+    const CStmt* body = sw->cases[i].body;
+    assert(body && body->stmt_count == 2 && body->stmts[0] == side[0]);
+    assert(body->stmts[1]->kind == CSTMT_BREAK);
+  }
 }
 
 static void test_shared_tail_expansion_budget() {
@@ -820,7 +899,96 @@ static void test_empty_if_blocks_eliminated_and_side_effects_preserved() {
   }
 }
 
+static void test_fallback_same_target_effectful_condition() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  CExpr* tick = b.make_call("tick", nullptr, 0u, CType::i(32u), 0xc000ULL, 0u);
+  CExpr* ret = b.make_const_int(0ULL, CType::i(32u));
+  StructurerBlock blocks[] = {
+      {0u, 0xc000ULL, 0xc004ULL, nullptr, 0u, TERM_COND_FLAG, tick, nullptr, 1, 1},
+      {1u, 0xc004ULL, 0xc008ULL, nullptr, 0u, TERM_BR, nullptr, nullptr, 2, -1},
+      {2u, 0xc008ULL, 0xc00cULL, nullptr, 0u, TERM_RET, nullptr, ret, -1, -1},
+  };
+  StructurerOptions opts{};
+  opts.max_work_steps = 1u;
+  const StructurerResult sr = structure_cfg(b, {blocks, 3u, 0u}, opts);
+  assert(sr.ok && sr.degraded_to_goto);
+  const CPrintResult pr = print_c_stmt(arena, sr.root_block);
+  assert(pr.ok && contains(pr.text, "tick()"));
+  const char* first = std::strstr(pr.text, "tick()");
+  assert(std::strstr(first + 6, "tick()") == nullptr);
+}
+
+
+static void test_r2_f5_switch_in_loop_multisource_bfs_no_degrade() {
+  // 256-case reducible switch inside a while loop with a 128-block shared post-case
+  // tail before merge_block. Previously O(C*(V+E)) per-case BFS exhausted max_work_steps
+  // (65536) and degraded to 514 gotos; single multi-source BFS keeps work ~33k and goto=0.
+  constexpr uint32_t kCases = 256u;
+  constexpr uint32_t kChain = 128u;
+  constexpr uint32_t kChainStart = 2u + kCases;
+  constexpr uint32_t kMerge = kChainStart + kChain;
+  constexpr uint32_t kExit = kMerge + 1u;
+  constexpr uint32_t kTotal = kExit + 1u;
+
+  static uint8_t buf[2u * 1024u * 1024u];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  CExpr* cond = b.make_var("cond");
+  CExpr* sel = b.make_var("op");
+
+  StructurerSwitchTarget targets[kCases];
+  for (uint32_t c = 0u; c < kCases; ++c) {
+    targets[c] = {static_cast<int64_t>(c), static_cast<int32_t>(2u + c)};
+  }
+  StructurerBlock blocks[kTotal]{};
+  for (uint32_t i = 0u; i < kTotal; ++i) {
+    blocks[i].id = i;
+    blocks[i].addr = 0x10000ULL + i * 4ULL;
+    blocks[i].term_addr = 0x10000ULL + i * 4ULL;
+  }
+  blocks[0].term_op = TERM_COND_ZERO;
+  blocks[0].cond = cond;
+  blocks[0].succ_true = 1;
+  blocks[0].succ_false = static_cast<int32_t>(kExit);
+
+  blocks[1].term_op = TERM_SWITCH;
+  blocks[1].cond = sel;
+  blocks[1].switch_targets = targets;
+  blocks[1].switch_target_count = kCases;
+  blocks[1].switch_default = static_cast<int32_t>(kMerge);
+
+  for (uint32_t c = 0u; c < kCases; ++c) {
+    blocks[2u + c].term_op = TERM_BR;
+    blocks[2u + c].succ_true = static_cast<int32_t>(kChainStart);
+  }
+  for (uint32_t k = 0u; k < kChain; ++k) {
+    blocks[kChainStart + k].term_op = TERM_BR;
+    blocks[kChainStart + k].succ_true =
+        static_cast<int32_t>((k + 1u < kChain) ? (kChainStart + k + 1u) : kMerge);
+  }
+  blocks[kMerge].term_op = TERM_BR;
+  blocks[kMerge].succ_true = 0;
+  blocks[kExit].term_op = TERM_RET;
+
+  StructurerOptions opts{};
+  opts.max_work_steps = 65536u;
+  const StructurerResult sr = structure_cfg(b, {blocks, kTotal, 0u}, opts);
+  assert(sr.ok);
+  assert(!sr.degraded_to_goto);
+  assert(sr.degrade_reason == STRUCT_DEGRADE_NONE);
+  assert(sr.num_switch == 1u);
+  assert(sr.num_goto == 0u);
+  assert(sr.work_steps_used < 40000u);
+
+
+}
+
 int main() {
+  test_fallback_same_target_effectful_condition();
   test_if_else_and_single_branch();
   test_while_with_break_and_continue();
   test_do_while_loop();
@@ -831,17 +999,21 @@ int main() {
   test_for_recovery_preserves_deep_continue(false, true);
   test_switch_case_default();
   test_reference_switch_transfers();
+  test_switch_exit_in_top_tested_loop(false);
+  test_switch_exit_in_top_tested_loop(true);
   test_switch_merge_inside_while_inf(true);
   test_switch_merge_inside_while_inf(false);
   test_switch_header_merge_preserves_following_computations(false);
   test_switch_header_merge_preserves_following_computations(true);
   test_irreducible_cfg_degrades_to_goto();
+  test_switch_shared_tail_keeps_effect();
   test_shared_tail_expansion_budget();
   test_budget_and_depth_degrade_to_goto();
   test_two_run_byte_determinism();
   test_while_inf_two_term_br_exits();
   test_nested_while_inf_inner_term_br_exit();
   test_empty_if_blocks_eliminated_and_side_effects_preserved();
+  test_r2_f5_switch_in_loop_multisource_bfs_no_degrade();
   std::printf("test_ir_structurer_native: ALL PASS\n");
   return 0;
 }

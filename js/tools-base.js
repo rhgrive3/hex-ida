@@ -999,20 +999,33 @@ export async function showStructRecover(app, addr) {
   sheet.body.append(actions);
 }
 
+// Match structToC for display only. A missing offset follows the high-water
+// mark; negative offsets are comments and never advance that cursor.
+function visitSavedMembers(members, visit) {
+  let cursor = 0;
+  for (const m of members) {
+    const offset = Number.isFinite(m.offset) ? m.offset : cursor;
+    if (offset >= 0) cursor = Math.max(cursor, offset + (m.size || 8));
+    visit?.(m, offset);
+  }
+  return cursor;
+}
+
 export function showStructs(app) {
   const sheet = new Sheet('構造体');
-  const store = new TypeStore(app.notes);
   sheet.body.append(el('div', 'hint',
     '自分で作った型の一覧です。関数の画面から「構造体を組み立てる」で作れます。'));
 
   const render = () => {
+    const store = new TypeStore(app.notes);
     body.replaceChildren();
     const l = list();
     if (!store.list().length) l.append(tapRow('まだ 1 つもありません', { disabled: true }));
     for (const s of store.list()) {
+      const members = store.membersOf(s);
       l.append(tapRow(s.name, {
-        sub: s.members.length + ' 項目  ·  ' + s.size + ' バイト',
-        onTap: () => showStructDetail(app, store, s, render),
+        sub: members.length + ' 項目  ·  ' + (s.size ?? visitSavedMembers(members)) + ' バイト',
+        onTap: () => showStructDetail(app, s, render),
       }));
     }
     body.append(l);
@@ -1022,28 +1035,40 @@ export function showStructs(app) {
   render();
 }
 
-function showStructDetail(app, store, s, onChange) {
+function showStructDetail(app, s, onChange) {
   const sheet = new Sheet(s.name);
+  const currentStore = () => new TypeStore(app.notes);
+  const backToList = () => { closeChildSheet(sheet); onChange(); };
   const render = () => {
+    const store = currentStore();
+    // #9993: keep the clicked row, including when two imports share its name.
+    // See the list selection cases in tests/pass3-track-f-ui-platform.test.mjs.
+    if (!store.hasRecord(s)) { backToList(); return; }
     sheet.body.replaceChildren();
-    const cur = store.list().find((x) => x.name === s.name) || s;
-    sheet.body.append(codeBlock(store.toC(cur.name)));
+    sheet.body.append(codeBlock(structToC(s)));
     const l = list();
-    for (const m of cur.members) {
-      l.append(tapRow('+0x' + m.offset.toString(16).toUpperCase() + '  ' + m.type + ' ' + m.name, {
-        sub: (m.size || 8) + ' バイト',
+    visitSavedMembers(store.membersOf(s), (m, offset) => {
+      const label = (offset < 0 ? '-0x' : '+0x') + Math.abs(offset).toString(16).toUpperCase();
+      // A preview position is not an identity for edits or mirrored fields.
+      const inferred = !Number.isFinite(m.offset);
+      l.append(tapRow(label + '  ' + m.type + ' ' + m.name, {
+        sub: (m.size || 8) + ' バイト' + (inferred ? '  ·  ' + pick('推定位置（表示のみ）', 'Inferred offset (read-only)') : ''),
+        disabled: inferred,
         onTap: () => {
           const nameIn = input('項目の名前', m.name);
           const d = el('div');
           d.append(para('この項目に名前を付けます。'), field(nameIn, '決定', () => {
             try {
-              store.setMember(cur.name, m.offset, { name: nameIn.value.trim() || m.name });
+              if (!currentStore().renameMember(s, m, nameIn.value.trim() || m.name)) {
+                closeChildSheet(sh);
+                backToList();
+                return;
+              }
             } catch (error) {
               if (error?.name !== 'PersistenceError') throw error;
               onChange(); notePersistenceFailure(app, '構造体'); return;
             }
-            sh.back();
-            sheet.destroyForward();
+            closeChildSheet(sh);
             render();
             onChange();
             toast('名前を付けました');
@@ -1052,18 +1077,21 @@ function showStructDetail(app, store, s, onChange) {
           sh.body.append(d);
         },
       }));
-    }
+    });
     sheet.body.append(l);
     const chips = el('div', 'chips');
-    chips.append(button('C としてコピー', 'chip', () => copyText(store.toC(cur.name), '構造体')));
+    chips.append(button('C としてコピー', 'chip', () => {
+      if (!currentStore().hasRecord(s)) { backToList(); return; }
+      copyText(structToC(s), '構造体');
+    }));
     chips.append(button('削除', 'chip danger', () => {
-      try { store.remove(cur.name); }
-      catch (error) {
+      try {
+        if (!currentStore().removeRecord(s)) { backToList(); return; }
+      } catch (error) {
         if (error?.name !== 'PersistenceError') throw error;
         onChange(); notePersistenceFailure(app, '構造体の削除'); return;
       }
-      closeChildSheet(sheet);
-      onChange();
+      backToList();
       toast('削除しました');
     }));
     sheet.body.append(chips);

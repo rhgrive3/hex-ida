@@ -20,7 +20,8 @@ import test from 'node:test';
 import { expr, structuralKey } from '../../js/decompiler/ast/nodes.js';
 import { RewriteEngine } from '../../js/decompiler/rewrite/engine.js';
 import { DEFAULT_RULES } from '../../js/decompiler/rewrite/rules.js';
-import { invertBooleanCondition } from '../../js/decompiler/flag-semantics.js';
+import { buildNZCVConditionExpression, invertBooleanCondition } from '../../js/decompiler/flag-semantics.js';
+import { evaluateExpression } from '../../js/decompiler/verify/equivalence.js';
 
 const engine = new RewriteEngine(DEFAULT_RULES, {
   maxIterations: 16, nodeBudget: 4096, maxApplications: 2048, timeBudgetMs: 1000,
@@ -122,4 +123,31 @@ test('#8898 floating eq/ne inversion remains an exact complement with domain pre
   assert.equal(inverted.kind, 'compare');
   assert.equal(inverted.op, 'ne', 'eq/ne are exact complements even over NaN (IEEE)');
   assert.equal(inverted.comparisonDomain, 'floating');
+});
+
+test('#9993 [285]: a scalar comparison narrows only operands wider than its value width', () => {
+  for (const c of [
+    { width: 32, leftBits: 64, rightBits: 32, predicate: 'lt', signed: true,  a: 0x180000000n, b: 0n },
+    { width: 32, leftBits: 32, rightBits: 64, predicate: 'hi', signed: false, a: 3n, b: 0x100000002n },
+    { width: 16, leftBits: 32, rightBits: 32, predicate: 'eq', signed: false, a: 0x10007n, b: 0x20007n },
+    { width:  8, leftBits:  8, rightBits:  8, predicate: 'hs', signed: false, a: 255n, b: 1n },
+  ]) {
+    const left = expr.variable('a', c.leftBits, false);
+    const right = expr.variable('b', c.rightBits, false);
+    const root = buildNZCVConditionExpression('sub', c.predicate, left, right, c.width);
+    assert.equal(root.kind, 'compare');
+    assert.equal(root.comparisonDomain, 'integer');
+    assert.equal(root.compareSigned, c.signed);
+    for (const [node, original] of [[root.left, left], [root.right, right]]) {
+      if (original.bits === c.width) {
+        assert.strictEqual(node, original);
+      } else {
+        assert.equal(node.op, 'trunc');
+        assert.equal(node.bits, c.width);
+        assert.equal(node.fromBits, original.bits);
+        assert.strictEqual(node.arg, original);
+      }
+    }
+    assert.equal(evaluateExpression(root, { a: c.a, b: c.b }), 1n);
+  }
 });

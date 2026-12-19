@@ -2,16 +2,6 @@
   "owner": "COMMON",
   "tests": [
     {
-      "path": "tests/ci/ci-authenticated-result.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ci/ci-cache-contract.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
       "path": "tests/a3-type-var-edit-undo.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -37,7 +27,7 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/issue-9993-c11-header-attribute-enum.test.mjs",
+      "path": "tests/c11-header-9993-attribute-enum.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -259,6 +249,96 @@
       "path": "tests/audit-discovery-evidence-fixes.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
+    },
+    {
+      "path": "tests/audit-9993-app-state.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-batch-report.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-display-numbers.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-input-identity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-objc-records.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-prefetch-lifecycle.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-backend.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-legacy-worker.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-loader.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-matching.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-j1-scanners.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-retsppc-imm16.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-program.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-queue.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-saved-settings.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-search-continuation.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-swiftinterface.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/audit-9993-type-contracts.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
     },
     {
       "path": "tests/audit-fix-lane02.test.mjs",
@@ -608,42 +688,6 @@
       "path": "tests/ci-development-mode.mjs",
       "runner": "node-script",
       "lane": "pr-full"
-    },
-    {
-      "path": "tests/ci/ci-exact-memo.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast",
-      "needs": [
-        "clang"
-      ]
-    },
-    {
-      "path": "tests/ci/ci-input-manifest.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ci/ci-local-quality-cache.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast",
-      "needs": [
-        "clang"
-      ]
-    },
-    {
-      "path": "tests/ci/ci-protected-run.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ci/ci-shadow-integrity.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/ci/ci-signed-receipt.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
     },
     {
       "path": "tests/class-field-aggregator.test.mjs",
@@ -1579,16 +1623,6 @@
     {
       "path": "tests/invariant-pr-baseline.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/investigation-metadata-readiness.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/investigation-numeric-leads.test.mjs",
-      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -5387,6 +5421,26 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/issue-9993-review-semantic-regressions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9993-symbol-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/issue-9993-typecheck-runtime-regressions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/r2-safety-concurrency-regressions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/issue-9634-arm64-postindex-signed-hex.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -6995,10 +7049,8 @@
     {
       "path": "tests/machine-effects/x86-long64-closure-matrix.test.mjs",
       "runner": "node-script",
-      "lane": "browser",
-      "needs": [
-        "playwright"
-      ]
+      "lane": "pr-fast",
+      "timeoutMs": 600000
     },
     {
       "path": "tests/machine-effects/x86-long64-control-denominator.test.mjs",
@@ -9290,6 +9342,11 @@
     {
       "path": "tests/phase11/jvm/issue-8955-jvm-field-float-double-machine-type.test.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase11/jvm/issue-9993-jvm-audit-replay.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -15671,6 +15728,41 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/phase8/provenance/issue-9993-braceless-caption-gaps.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-collapsed-display-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-comparison-display-order.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-display-branch-captions.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-display-origin-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-folded-caption-visibility.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase8/provenance/issue-9993-staged-display-labels.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/phase8/provenance/forward.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -16847,11 +16939,6 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/pinpoint-purpose-scope.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
       "path": "tests/plugin-manifest-v2.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -16917,11 +17004,6 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/purpose-button-routing.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
       "path": "tests/query-causal-program-unavailable-3678.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -16948,16 +17030,6 @@
     },
     {
       "path": "tests/rank-hygiene-comprehensive.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/rank-increase-shapes.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/rank-purpose-precision.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -17595,6 +17667,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/sdk-fingerprint-crt-regression.test.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/search-class-tree-entry.test.mjs",
       "runner": "node-test",
       "lane": "pr-full"
@@ -17612,6 +17689,16 @@
     {
       "path": "tests/semantic-v2/architecture-neutrality-gate.test.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/arm64-encoding-word-coherence.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/arm64-fp-nzcv-ssa.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -17738,6 +17825,11 @@
     {
       "path": "tests/semantic-v2/differential-harness.test.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/flag-alias-value-preservation.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -18225,6 +18317,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/semantic-v2/pr9993-j2-value-slice-budget.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/semantic-v2/regions-classification.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -18316,6 +18413,16 @@
     },
     {
       "path": "tests/semantic-v2/x86-abi-type-clobber.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-evex-43-independent-audit.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/semantic-v2/x86-flags-ssa-continuity.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },
@@ -18637,16 +18744,6 @@
     {
       "path": "tests/test-viewer-priority-cancellation.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/threshold-coefficient.test.mjs",
-      "runner": "node-test",
-      "lane": "pr-fast"
-    },
-    {
-      "path": "tests/threshold-source.test.mjs",
-      "runner": "node-test",
       "lane": "pr-fast"
     },
     {
@@ -19456,6 +19553,97 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/abi/issue-9993-complex-type-names.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-authenticated-result.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-cache-contract.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-exact-memo.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/ci/ci-input-manifest.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-local-quality-cache.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
+      "path": "tests/ci/ci-protected-run.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-shadow-integrity.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ci/ci-signed-receipt.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/investigation-metadata-readiness.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/investigation-numeric-leads.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/pinpoint-purpose-scope.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/purpose-button-routing.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/rank-increase-shapes.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/rank-purpose-precision.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/threshold-coefficient.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/threshold-source.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ci/ci-sharding-optimization.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -19471,7 +19659,7 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/abi/issue-9993-complex-type-names.test.mjs",
+      "path": "tests/issue-9993-c11-header-attribute-enum.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     }

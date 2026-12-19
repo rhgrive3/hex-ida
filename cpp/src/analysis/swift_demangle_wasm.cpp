@@ -397,6 +397,7 @@ class optional {
   const T& value() const noexcept { return *ptr(); }
 };
 
+inline namespace hex_swift_abi {
 class string {
   char*  data_ = nullptr;
   size_t size_ = 0u;
@@ -580,6 +581,7 @@ inline string to_string(int64_t v) {
 }
 inline string to_string(unsigned v) { return to_string(static_cast<uint64_t>(v)); }
 inline string to_string(int v) { return to_string(static_cast<int64_t>(v)); }
+}  // inline namespace hex_swift_abi
 
 template <class E>
 class initializer_list {
@@ -1033,11 +1035,41 @@ ManglingErrorOr<std::string> mangleNode(NodePointer, Mangle::ManglingFlavor) {
   return ManglingError(ManglingError::UnsupportedNodeKind, nullptr, 0);
 }
 
+static bool is_swift_node_tree_safe(NodePointer root) {
+  if (!root) return false;
+  constexpr uint32_t kMaxSwiftTreeDepth = 96u;
+  constexpr uint32_t kMaxSwiftTreeNodes = 4096u;
+  struct DfsFrame {
+    NodePointer node;
+    size_t next_child;
+  };
+  DfsFrame stack[kMaxSwiftTreeDepth + 1u];
+  uint32_t sp = 0u;
+  uint32_t visited = 0u;
+  stack[sp++] = DfsFrame{root, 0u};
+  while (sp > 0u) {
+    DfsFrame& top = stack[sp - 1u];
+    if (top.next_child == 0u) {
+      if (++visited > kMaxSwiftTreeNodes) return false;
+    }
+    const size_t num_children = top.node->getNumChildren();
+    if (top.next_child < num_children) {
+      NodePointer child = top.node->getChild(top.next_child++);
+      if (!child) continue;
+      if (sp >= kMaxSwiftTreeDepth) return false;
+      stack[sp++] = DfsFrame{child, 0u};
+    } else {
+      --sp;
+    }
+  }
+  return true;
+}
+
 std::string demangleSymbolAsString(const char* mangledName, size_t mangledNameLength, const DemangleOptions& options) {
   if (!mangledName || mangledNameLength == 0u) return std::string();
   Demangler dem;
   NodePointer root = dem.demangleSymbol(llvm::StringRef(mangledName, mangledNameLength));
-  if (!root) return std::string(mangledName, mangledNameLength);
+  if (!root || !is_swift_node_tree_safe(root)) return std::string(mangledName, mangledNameLength);
   return nodeToString(root, options);
 }
 
@@ -1046,6 +1078,56 @@ SWIFT_END_INLINE_NAMESPACE
 }  // namespace swift
 
 
+
+namespace {
+bool is_swift_nesting_safe(const char* s, uint32_t len) {
+  constexpr uint32_t kMaxSwiftDepth = 64u;
+  uint32_t generic_depth = 0u;
+  uint32_t sugar_count = 0u;
+  uint32_t i = 0u;
+  if (len >= 3u && s[0] == '_' && s[1] == '$' && (s[2] == 's' || s[2] == 'S')) i = 3u;
+  else if (len >= 2u && s[0] == '$' && (s[1] == 's' || s[1] == 'S')) i = 2u;
+
+  while (i < len) {
+    const char c = s[i];
+    if (c >= '1' && c <= '9') {
+      uint32_t num = 0u;
+      bool overflow = false;
+      uint32_t j = i;
+      while (j < len && s[j] >= '0' && s[j] <= '9') {
+        if (!overflow) {
+          const uint32_t d = static_cast<uint32_t>(s[j] - '0');
+          if (d > len || num > (len - d) / 10u) overflow = true;
+          else num = num * 10u + d;
+        }
+        ++j;
+      }
+      if (!overflow && num <= len - j) {
+        i = j + num;
+        continue;
+      }
+    }
+    if (c == 'S' && i + 1u < len) {
+      const char n = s[i + 1u];
+      if (n == 'g' || n == 'a' || n == 'D' || n == 'q' || n == 'p' || n == 'P' || n == 'v' || n == 'V') {
+        sugar_count += 1u;
+        if (sugar_count > kMaxSwiftDepth) return false;
+        i += 2u;
+        continue;
+      }
+    }
+    if (c == 'y') {
+      generic_depth += 1u;
+      if (generic_depth > kMaxSwiftDepth) return false;
+    } else if (c == 'G' || c == 't') {
+      if (generic_depth > 0u) generic_depth -= 1u;
+    }
+    ++i;
+  }
+  return true;
+}
+
+}  // namespace
 
 // ============================================================================
 // 5. Internal C Bridge Called by llvm_demangle_wasm.cpp
@@ -1078,6 +1160,9 @@ extern "C" int32_t hex_demangle_swift_impl(
   for (uint32_t i = 0u; i < in_len; ++i) {
     if (in_ptr[i] == 0u) return HEX_ERR_INVALID_ARG;
   }
+  if (!is_swift_nesting_safe(reinterpret_cast<const char*>(in_ptr), in_len)) {
+    return HEX_ERR_RESOURCE_LIMIT;
+  }
 
   hex_swift_demangle_detail::reset_arena();
 
@@ -1089,6 +1174,9 @@ extern "C" int32_t hex_demangle_swift_impl(
   }
   if (!root) {
     return HEX_ERR_INVALID_ARG;
+  }
+  if (!swift::Demangle::is_swift_node_tree_safe(root)) {
+    return HEX_ERR_RESOURCE_LIMIT;
   }
 
   swift::Demangle::DemangleOptions opts;

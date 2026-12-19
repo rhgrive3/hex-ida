@@ -7,6 +7,8 @@
  */
 
 export const DEFAULT_MAX_HTML_BYTES = 16 * 1024 * 1024; // 16 MiB
+const MINIMAL_REPORT = '<!DOCTYPE html><html lang="en"><head><title>Truncated</title></head><body>Truncated</body></html>';
+export const MIN_HTML_REPORT_BYTES = MINIMAL_REPORT.length;
 export const HTML_REPORT_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';";
 
 const HTML_ESCAPE_MAP = Object.freeze({
@@ -223,6 +225,7 @@ const REPORT_SCRIPT = [
  * @param {number} [options.maxBytes=16777216] - UTF-8 byte budget (default 16 MiB).
  * @param {string|Date} [options.generatedAt] - Optional timestamp.
  * @param {string} [options.title] - Optional report title override.
+ * @throws {RangeError} If a positive budget is smaller than MIN_HTML_REPORT_BYTES.
  * @returns {{ html: string, bytes: number, truncated: boolean, stats: object }}
  */
 export function exportHtmlReport(model = {}, options = {}) {
@@ -231,6 +234,9 @@ export function exportHtmlReport(model = {}, options = {}) {
   const maxBytes = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0
     ? options.maxBytes
     : DEFAULT_MAX_HTML_BYTES;
+  // #9993: a 1-byte budget cannot contain a complete HTML document.
+  // Reject it rather than returning a broken prefix (html-report-exporter.test.mjs).
+  if (maxBytes < MIN_HTML_REPORT_BYTES) throw new RangeError('HTML report byte budget is too small');
 
   const providedTime = options.generatedAt;
   const explicitTime = providedTime instanceof Date
@@ -274,7 +280,7 @@ export function exportHtmlReport(model = {}, options = {}) {
     generatedAt,
   ].filter(Boolean);
 
-  const prefix = [
+  const header = [
     '<!doctype html>',
     '<html lang="en">',
     '<head>',
@@ -290,11 +296,15 @@ export function exportHtmlReport(model = {}, options = {}) {
     `<h1>${escapeHtml(titleText)}</h1>`,
     `<p class="meta">${escapeHtml(metaParts.join(' · '))}</p>`,
     '</header>',
+  ].join('\n');
+  const controls = [
     '<div class="bar">',
     '<input id="hex-search" type="search" placeholder="Search functions, classes, fields, notes, pseudocode..." aria-label="Search report">',
     '<label><input id="hex-hide-sdk" type="checkbox">Hide SDK</label>',
     '<span id="hex-search-status" aria-live="polite"></span>',
     '</div>',
+  ].join('\n');
+  const overview = [
     '<main>',
     '<dl class="kpi">',
     `<div><dt>Functions</dt><dd>${escapeHtml(summary.functionCount)}</dd></div>`,
@@ -306,7 +316,9 @@ export function exportHtmlReport(model = {}, options = {}) {
     '</dl>',
   ].join('\n');
 
-  const suffix = `\n</main>\n<script>${REPORT_SCRIPT}</script>\n</body>\n</html>\n`;
+  const prefix = [header, controls, overview].join('\n');
+  const footer = '</body>\n</html>\n';
+  const suffix = `\n</main>\n<script>${REPORT_SCRIPT}</script>\n${footer}`;
   const truncBanner = `\n<div class="trunc-banner" data-role="truncation-notice">Report truncated to fit the ${escapeHtml(maxBytes.toLocaleString())} byte UTF-8 budget. Remaining entries were omitted to keep the HTML well-formed.</div>`;
 
   const baseBytes = utf8ByteLength(prefix) + utf8ByteLength(suffix);
@@ -331,9 +343,9 @@ export function exportHtmlReport(model = {}, options = {}) {
 
   let usedContentBytes = 0;
   let truncated = false;
-  const bodyChunks = [];
+  const sections = [];
 
-  function appendSection(openHtml, closeHtml, items, renderItem, onIncluded) {
+  function appendSection(openHtml, closeHtml, items, renderItem, statKey) {
     if (items.length === 0) return;
     if (truncated) return;
     const wrapperBytes = utf8ByteLength(openHtml) + utf8ByteLength(closeHtml);
@@ -342,6 +354,7 @@ export function exportHtmlReport(model = {}, options = {}) {
       return;
     }
     const rows = [];
+    const rowSizes = [];
     let sectionBytes = wrapperBytes;
     for (let i = 0; i < items.length; i += 1) {
       const rowHtml = renderItem(items[i]);
@@ -351,11 +364,12 @@ export function exportHtmlReport(model = {}, options = {}) {
         break;
       }
       rows.push(rowHtml);
+      rowSizes.push(rowBytes);
       sectionBytes += rowBytes;
-      onIncluded();
     }
     if (rows.length > 0) {
-      bodyChunks.push(openHtml, rows.join(''), closeHtml);
+      sections.push({ openHtml, closeHtml, rows, rowSizes, wrapperBytes, statKey });
+      stats[statKey] += rows.length;
       usedContentBytes += sectionBytes;
     }
   }
@@ -377,7 +391,7 @@ export function exportHtmlReport(model = {}, options = {}) {
       const sdkAttr = fn.isSdk ? ' data-sdk="1"' : '';
       return `<tr data-searchable="1"${sdkAttr}><td><code>${escapeHtml(fn.address)}</code></td><td>${escapeHtml(fn.name)}${badges}</td><td>${fn.size != null ? escapeHtml(fn.size) : ''}</td><td>${escapeHtml(callStr)}</td><td>${escapeHtml(noteParts)}</td></tr>\n`;
     },
-    () => { stats.includedFunctions += 1; },
+    'includedFunctions',
   );
 
   // 2. Classes
@@ -390,7 +404,7 @@ export function exportHtmlReport(model = {}, options = {}) {
       const sdkAttr = cls.isSdk ? ' data-sdk="1"' : '';
       return `<tr data-searchable="1"${sdkAttr}><td>${escapeHtml(cls.name)}${sdkBadge}</td><td>${escapeHtml(cls.kind)}</td><td>${escapeHtml(cls.vendor)}</td><td>${cls.methodCount != null ? escapeHtml(cls.methodCount) : ''}</td><td><code>${escapeHtml(cls.address)}</code></td></tr>\n`;
     },
-    () => { stats.includedClasses += 1; },
+    'includedClasses',
   );
 
   // 3. Fields
@@ -399,7 +413,7 @@ export function exportHtmlReport(model = {}, options = {}) {
     '</tbody></table></div></section>',
     fields,
     (f) => `<tr data-searchable="1"><td>${escapeHtml(f.className)}</td><td>${escapeHtml(f.name)}</td><td><code>${escapeHtml(f.offset)}</code></td><td><code>${escapeHtml(f.type)}</code></td></tr>\n`,
-    () => { stats.includedFields += 1; },
+    'includedFields',
   );
 
   // 4. Notes (Renames, Comments, Types)
@@ -413,7 +427,7 @@ export function exportHtmlReport(model = {}, options = {}) {
     '</tbody></table></div></section>',
     noteRows,
     (n) => `<tr data-searchable="1"><td><span class="tag">${escapeHtml(n.kind)}</span></td><td><code>${escapeHtml(n.key)}</code></td><td>${escapeHtml(n.value)}</td></tr>\n`,
-    () => { stats.includedNotes += 1; },
+    'includedNotes',
   );
 
   // 5. Cached Pseudocode
@@ -422,21 +436,45 @@ export function exportHtmlReport(model = {}, options = {}) {
     '</section>',
     pseudocode,
     (p) => `<details class="pseudo" data-searchable="1"><summary><code>${escapeHtml(p.address)}</code></summary><pre><code>${escapeHtml(p.code)}</code></pre></details>\n`,
-    () => { stats.includedPseudocode += 1; },
+    'includedPseudocode',
   );
 
   if (baseBytes > maxBytes) truncated = true;
-  if (truncated && usedContentBytes > truncBudget) {
-    while (bodyChunks.length >= 3 && usedContentBytes > truncBudget) {
-      const closeH = bodyChunks.pop();
-      const rowsH = bodyChunks.pop();
-      const openH = bodyChunks.pop();
-      usedContentBytes -= utf8ByteLength(openH) + utf8ByteLength(rowsH) + utf8ByteLength(closeH);
+  // #9993: freeing room for the banner must not discard an entire table or
+  // leave stale included counts (html-report-exporter.test.mjs, tight budget).
+  if (truncated && truncBudget >= 0) {
+    while (sections.length && usedContentBytes > truncBudget) {
+      const section = sections[sections.length - 1];
+      section.rows.pop();
+      usedContentBytes -= section.rowSizes.pop();
+      stats[section.statKey] -= 1;
+      if (!section.rows.length) {
+        usedContentBytes -= section.wrapperBytes;
+        sections.pop();
+      }
     }
   }
   const includeBanner = truncated && (baseBytes + usedContentBytes + bannerBytes <= maxBytes);
-  const html = prefix + bodyChunks.join('') + (includeBanner ? truncBanner : '') + suffix;
-  const bytes = utf8ByteLength(html);
+  const body = sections.map(section => section.openHtml + section.rows.join('') + section.closeHtml).join('');
+  // When only the shell fits, show the omission instead of offering to
+  // search zero rows. Keep the heading and counts, not a blank report.
+  const summaryOnly = truncated && !includeBanner && !sections.length && baseBytes <= maxBytes;
+  let html = summaryOnly
+    ? `${header}\n${overview}${truncBanner}\n</main>\n${footer}`
+    : prefix + body + (includeBanner ? truncBanner : '') + suffix;
+  let bytes = utf8ByteLength(html);
+  if (bytes > maxBytes) {
+    truncated = true;
+    for (const section of sections) stats[section.statKey] = 0;
+    const minimalTitle = String(options.title || fileInfo.name || 'Hex Report');
+    const minimal = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${escapeHtml(minimalTitle)}</title></head><body><h1>${escapeHtml(minimalTitle)}</h1><p>Report truncated (${maxBytes}B budget).</p></body></html>`;
+    if (utf8ByteLength(minimal) <= maxBytes) {
+      html = minimal;
+    } else {
+      html = MINIMAL_REPORT;
+    }
+    bytes = utf8ByteLength(html);
+  }
 
   return { html, bytes, truncated, stats };
 }

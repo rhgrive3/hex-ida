@@ -57,6 +57,10 @@ bool validate_abi_loc(
     uint32_t* used_gp_mask,
     uint32_t* used_fp_mask) {
   if (loc.loc_kind > static_cast<uint8_t>(HEX_ABILOC_STACK)) return false;
+  if ((loc.loc_flags & ~(HEX_ABILOC_FLAG_HIDDEN_THIS | HEX_ABILOC_FLAG_SRET |
+                         HEX_ABILOC_FLAG_SIGN_EXT | HEX_ABILOC_FLAG_ALLOW_FP_LR)) != 0u) {
+    return false;
+  }
   if (loc.loc_kind == static_cast<uint8_t>(HEX_ABILOC_NONE)) return allow_none;
   if (!is_valid_abi_width_for_kind(loc.loc_kind, loc.byte_width)) return false;
 
@@ -105,7 +109,10 @@ bool validate_abi_loc(
       return true;
     }
     case HEX_ABILOC_STACK: {
-      if (loc.sp_offset < 0 || loc.sp_offset > 4096) return false;
+      if (loc.sp_offset < 0 || loc.sp_offset > 4096 ||
+          static_cast<int32_t>(loc.sp_offset) + static_cast<int32_t>(loc.byte_width) > 4096) {
+        return false;
+      }
       return true;
     }
     default:
@@ -133,7 +140,16 @@ bool validate_custom_abi_spec(const HexCustomAbiSpec* spec) {
   if (spec == nullptr) return false;
   if (spec->func_va == 0u) return false;
   if (spec->arg_count > HEX_CUSTOM_ABI_MAX_ARGS) return false;
+  if ((spec->abi_flags & ~(HEX_ABI_FLAG_USERPURGE | HEX_ABI_FLAG_VARIADIC |
+                           HEX_ABI_FLAG_CUSTOM_CLOBBER | HEX_ABI_FLAG_PRESERVE_ALL)) != 0u) {
+    return false;
+  }
+  if ((spec->abi_flags & (HEX_ABI_FLAG_CUSTOM_CLOBBER | HEX_ABI_FLAG_PRESERVE_ALL)) ==
+      (HEX_ABI_FLAG_CUSTOM_CLOBBER | HEX_ABI_FLAG_PRESERVE_ALL)) {
+    return false;
+  }
   if ((spec->sp_purge_bytes & 15u) != 0u) return false;
+  if (spec->sp_purge_bytes > 0u && (spec->abi_flags & HEX_ABI_FLAG_USERPURGE) == 0u) return false;
 
   // Validate return location and enforce ret_count consistency (NONE->0, single->1, PAIR->2).
   if (!validate_abi_loc(spec->ret_loc, /*allow_none=*/true, nullptr, nullptr)) {

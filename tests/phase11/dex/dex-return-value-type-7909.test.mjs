@@ -94,3 +94,26 @@ test('#7909: unresolved return descriptor fails closed instead of fabricating a 
   assert.ok(fx.bundles[0].unknownEffects.some((effect) => effect.reason === 'dex-return-type-unresolved'));
   assert.notEqual(lowerVMEffectsToSemanticIr(fx).semanticIr.completeness, 'complete');
 });
+
+test('#9993: return-void checks its declared method descriptor and reserved high byte', () => {
+  for (const [word, returnType, reason] of [
+    [0x000e, 'V', null],
+    [0x000e, 'I', 'dex-return-category-mismatch'],
+    [0x000e, 'Q', 'dex-return-type-unresolved'],
+    [0x000e, undefined, 'dex-return-type-unresolved'],
+    [0x010e, 'V', 'dex-reserved-high-byte-nonzero'],
+  ]) {
+    const image = dexMethod([word], {
+      methods: [{ name: 'm', classType: 'LTest;', proto: { params: [], returnType } }],
+    });
+    const fx = liftDexMethod(0, image);
+    const bundle = fx.bundles[0];
+    if (reason) {
+      assert.notEqual(bundle.completeness, 'exact', String(returnType));
+      assert.ok(bundle.unknownEffects.some((u) => u.reason === reason));
+    } else {
+      assert.equal(bundle.completeness, 'exact');
+      assert.equal(bundle.controlEffects[0].kind, 'return');
+    }
+  }
+});

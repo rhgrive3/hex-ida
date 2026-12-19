@@ -314,7 +314,7 @@ test('R2-T7-05: typeEdit undo preserves manualSegments and restores pinnedMasks;
   assert.equal(wb.pinnedMasks['0x1000'], 1);
 
   wb.manualRecoveryController.addOrUpdateManualSegment({ startVa: '0x2000', byteLen: 8, kind: 1 });
-  const depthBeforeManualUndo = wb.typeTx.undoStack.length;
+  const depthBeforeTypeUndo = wb.typeTx.undoStack.length;
   assert.equal(wb.exportV2DeltaFields().manualSegments.length, 1);
 
   // Undo typeEdit: must NOT undo manualSegments, MUST restore pinnedMasks['0x1000']
@@ -323,10 +323,179 @@ test('R2-T7-05: typeEdit undo preserves manualSegments and restores pinnedMasks;
   assert.equal(wb.pinnedMasks['0x1000'], undefined, 'pinnedMask must be restored on typeEdit undo');
   assert.equal(notes.types.get('0x1000'), 'int f1(void)');
 
+  // #9993: the type undo must actually move the edit, not only repaint it.
+  assert.equal(wb.typeTx.undoStack.length, depthBeforeTypeUndo - 1);
+  assert.equal(wb.typeTx.redoStack.length, 1);
+  assert.equal(wb.typeEditController.redo().ok, true);
+  assert.equal(wb.exportV2DeltaFields().manualSegments.length, 1);
+  assert.equal(wb.typeTx.undoStack.length, depthBeforeTypeUndo);
+  assert.equal(wb.typeTx.redoStack.length, 0);
+
   // Undo manualRecovery: must sync recovery stores without pushing a new typeTx transaction
+  const depthBeforeManualUndo = wb.typeTx.undoStack.length;
   wb.manualRecoveryController.undo();
   assert.equal(wb.exportV2DeltaFields().manualSegments.length, 0);
   assert.equal(wb.typeTx.undoStack.length, depthBeforeManualUndo);
+});
+
+test('#9993 bridge: type-only history moves one entry past an unrelated edit in both directions', () => {
+  const notes = { types: new Map([['0x1000', 'int count(void)']]) };
+  const cache = new Map();
+  const events = [];
+  const wb = new V6Workbench({ notes, _pseudocodeCache: cache }, {
+    dispatchEvent: (name, detail) => { if (name === 'hex:type-changed') events.push(detail.action); },
+  });
+  try {
+    const ctrl = wb.typeEditController;
+    wb.openTypeEditPopover({ va: 4096n, name: 'count' });
+    ctrl.setDraft('long count(void)');
+    ctrl.togglePinned(true);
+    ctrl.commit();
+    const addIndependent = () => {
+      wb.typeTx.begin({ label: 'display' });
+      wb.displayHints.other = 'decimal';
+      wb.typeTx.recordDelta('displayHintsDelta', { key: 'other', after: 'decimal' });
+      wb.typeTx.commit();
+    };
+    addIndependent();
+    const bytes = wb.typeTx.totalBytes;
+    const first = wb.typeTx.undoStack[0];
+    const revision = wb.typeTx.revision;
+    const restore = wb.typeTx.restoreSnapshot;
+    wb.typeTx.restoreSnapshot = () => { throw new Error('restore failed'); };
+    assert.throws(() => ctrl.undo(), /restore failed/);
+    wb.typeTx.restoreSnapshot = restore;
+    assert.equal(wb.typeTx.undoStack[0], first);
+    assert.equal(wb.typeTx.redoStack.length, 0);
+    assert.equal(wb.typeTx.totalBytes, bytes);
+    assert.equal(wb.typeTx.revision, revision);
+    assert.equal(wb._syncingTypeTx, false);
+    cache.set('0x1000', 'stale');
+    assert.equal(ctrl.undo().ok, true);
+    assert.equal(ctrl.getState().draftText, 'int count(void)');
+    assert.equal(notes.types.get('0x1000'), 'int count(void)');
+    assert.equal(wb.displayHints.other, 'decimal');
+    assert.equal(wb.pinnedMasks['0x1000'], undefined);
+    assert.equal(cache.has('0x1000'), false);
+    assert.equal(wb.typeTx.totalBytes, bytes - first.approxBytes);
+    assert.equal(wb.typeTx.revision, revision + 1);
+    assert.equal(ctrl.getState().canUndo, false);
+    assert.equal(ctrl.undo().ok, false);
+    assert.equal(ctrl.getState().canRedo, true);
+    assert.equal(ctrl.redo().ok, true);
+    assert.equal(ctrl.getState().draftText, 'long count(void)');
+    assert.equal(wb.displayHints.other, 'decimal');
+    assert.equal(wb.pinnedMasks['0x1000'], 1);
+    assert.equal(wb.typeTx.totalBytes, bytes);
+    assert.equal(wb.typeTx.revision, revision + 2);
+    assert.equal(ctrl.redo().ok, false);
+    assert.deepEqual(events, ['commit', 'undo', 'redo']);
+
+    // Move a display edit on top of the type entry in the redo stack.
+    assert.equal(ctrl.undo().ok, true);
+    assert.equal(wb.undoTypeEdit().ok, true);
+    assert.equal(wb.pinnedMasks['0x1000'], undefined, 'undoing the display edit must not resurrect an undone pin');
+    assert.equal(wb.displayHints.other, undefined);
+    cache.set('0x1000', 'stale');
+    assert.equal(ctrl.redo().ok, true);
+    assert.equal(cache.has('0x1000'), false);
+    assert.equal(wb.displayHints.other, undefined);
+    assert.equal(ctrl.getState().canRedo, false);
+    assert.deepEqual(wb.typeTx.redoStack.map(tx => tx.label), ['display']);
+    assert.deepEqual(wb.typeTx.undoStack.map(tx => tx.label), ['type-edit']);
+    assert.equal(notes.types.get('0x1000'), 'long count(void)');
+    assert.equal(ctrl.getState().draftText, 'long count(void)');
+    assert.equal(wb.pinnedMasks['0x1000'], 1);
+    assert.equal(wb.redoTypeEdit().ok, true);
+    assert.equal(wb.displayHints.other, 'decimal');
+    assert.equal(ctrl.undo().ok, true);
+    assert.equal(wb.redoTypeEdit().ok, true);
+    assert.equal(wb.displayHints.other, 'decimal', 'global redo of a selectively undone edit must keep the later display choice');
+  } finally {
+    wb.dispose();
+  }
+});
+
+test('#9993 bridge: no type undo or redo is offered for unrelated history or during a transaction', () => {
+  const wb = new V6Workbench({ notes: { types: new Map() } });
+  try {
+    const ctrl = wb.typeEditController;
+    wb.typeTx.begin({ label: 'display' });
+    wb.typeTx.commit();
+    assert.equal(ctrl.getState().canUndo, false);
+    assert.equal(wb.undoTypeEdit().ok, true);
+    assert.equal(ctrl.getState().canRedo, false);
+    wb.openTypeEditPopover({ va: 4096, name: 'count' });
+    ctrl.setDraft('short count(void)');
+    ctrl.commit();
+    wb.typeTx.begin({ label: 'display' });
+    assert.equal(ctrl.getState().canUndo, false);
+    assert.equal(ctrl.undo().ok, false);
+    assert.equal(ctrl.getState().draftText, 'short count(void)');
+    wb.typeTx.rollback();
+    assert.equal(ctrl.getState().canUndo, true);
+  } finally {
+    wb.dispose();
+  }
+});
+
+test('#9993 bridge: close during teardown restores the opener once, not twice', () => {
+  for (const acceptFocus of [true, false]) {
+    const wb = new V6Workbench();
+    const doc = createMockDoc();
+    const opener = doc.createElement('button');
+    doc.body.appendChild(opener);
+    opener.focus();
+    let restores = 0;
+    opener.focus = () => { restores++; if (acceptFocus) doc.activeElement = opener; };
+    let closes = 0;
+    wb._mountPopover('type-edit', (_ctrl, opts) => {
+      const element = doc.createElement('div');
+      const field = doc.createElement('input');
+      element.appendChild(field);
+      opts.container.appendChild(element);
+      field.focus();
+      return { element, destroy() { element.remove(); doc.activeElement = doc.body; opts.onClose(); } };
+    }, {}, { document: doc, onClose: () => { closes++; } });
+    wb.closeActivePopover();
+    assert.equal(restores, 1);
+    assert.equal(closes, 1);
+    assert.equal(doc.activeElement, acceptFocus ? opener : doc.body);
+    wb.dispose();
+  }
+});
+
+test('#9993 bridge: switching documents or detaching clears drawer data and filters; same document retains them', () => {
+  const wb = new V6Workbench();
+  const ctrl = wb.slicePanelController;
+  const initial = ctrl.getState();
+  const open = () => {
+    wb.openSlicePanel({ va: 4096n, direction: 'forward', steps: [
+      { expr: 'old item', va: 4096n, depth: 2 },
+      { expr: 'other item', va: 4097n, depth: 1 },
+      { expr: 'old deeper', va: 4098n, depth: 3 },
+    ] });
+    ctrl.setFilter({ search: 'old', maxDepth: 2 });
+  };
+  try {
+    wb.onBinaryReady({ name: 'A' });
+    open();
+    wb.onBinaryReady({ name: 'A' });
+    const same = ctrl.getState();
+    assert.deepEqual(same.filter, { onlyDeobfuscated: false, search: 'old', maxDepth: 2 });
+    assert.equal(same.steps.length, 3);
+    assert.deepEqual(same.visibleSteps.map(step => step.expr), ['old item']);
+    wb.onBinaryReady({ name: 'B' });
+    assert.deepEqual(ctrl.getState(), initial);
+    open();
+    wb.detach();
+    assert.deepEqual(ctrl.getState(), initial);
+    wb.onBinaryReady({ name: 'C' });
+    wb.openSlicePanel({ va: 8192n, steps: [{ expr: 'new item', va: 8192n }] });
+    assert.equal(ctrl.getState().visibleSteps[0].expr, 'new item');
+  } finally {
+    wb.dispose();
+  }
 });
 
 /* ── R2-T7-06: jev-advisory updates status text on user cancel ── */

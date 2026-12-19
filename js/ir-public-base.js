@@ -3,6 +3,7 @@ export * from './ir-base.js';
 import { OP, COND } from './ir-core.js';
 import { normalizeIntegerValue, normalizeRangeDomain } from './range-domain.js';
 import { valueRange } from './ir-base.js';
+import { comparedRegisterView } from './semantics/compat/legacy-value-ranges.js';
 
 const PROJECTED_CONST_MAX_DEPTH = 128;
 
@@ -108,7 +109,7 @@ function comparisonOfBranch(branch) {
     : (cmp.bits || cmp.args[0].bits || cmp.args[0].value.bits || 64);
   const rhs = shiftedConstant(cmp.args[1], bits);
   if (rhs == null) return null;
-  return { lhs:cmp.args[0].value, rhs, cond:branch.cond || null, cmp, bits };
+  return { lhs:comparedRegisterView(cmp, bits), rhs, cond:branch.cond || null, cmp, bits };
 }
 
 function invertRel(op) {
@@ -173,9 +174,13 @@ export function rangeOnBranch(ir, branch, taken = true) {
       : comparison.lhs.signed === true ? 'signed'
         : comparison.lhs.signed === false ? 'unsigned' : 'unknown';
   const compareBits = comparison.bits || comparison.lhs.bits || 64;
+  // A zero low word does not establish that the entire value is zero.
+  // Keep the comparison itself, but only report whole-value facts at its width.
+  const valueBits = comparison.lhs.bits || compareBits;
+  const narrowerCompare = compareBits < valueBits;
   const rhs = normalizeIntegerValue(comparison.rhs, compareBits, signedForBounds);
-  const range = constrainedRange(comparison.lhs, relation, rhs, signedForBounds, compareBits);
-  const zero = zeroFactOnEdge(relation, rhs);
+  const range = narrowerCompare ? null : constrainedRange(comparison.lhs, relation, rhs, signedForBounds, compareBits);
+  const zero = narrowerCompare ? 'unknown' : zeroFactOnEdge(relation, rhs);
   return {
     value:comparison.lhs,
     condition:relation,

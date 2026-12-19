@@ -20,7 +20,7 @@ const COMPLETENESS_EN = Object.freeze({
 });
 function completenessLabel(value) {
   const table = isJa() ? COMPLETENESS_JA : COMPLETENESS_EN;
-  return table[value] ?? value;
+  return Object.hasOwn(table, value) ? table[value] : value;
 }
 
 function functionName(value, address) {
@@ -62,10 +62,18 @@ export async function analysisBundle(app, functionId, options = {}) {
   return withFreshSnapshot(app, async (api, snapshot) => {
     const fn = await api.function(snapshot, functionId, options);
     const resolved = fn?.value?.startAddress ?? fn?.value?.functionId ?? functionId;
-    let target;
-    try {
-      target = typeof resolved === 'bigint' ? resolved : BigInt(resolved);
-    } catch {
+    let target = null;
+    if (typeof resolved === 'bigint') {
+      target = resolved;
+    } else if (typeof resolved === 'number') {
+      if (Number.isInteger(resolved)) target = BigInt(resolved);
+    } else if (typeof resolved === 'string') {
+      const s = resolved.trim();
+      if (s) {
+        try { target = BigInt(s); } catch { target = null; }
+      }
+    }
+    if (target == null) {
       throw new Error('Invalid function address');
     }
     const value = fn?.value ?? null;

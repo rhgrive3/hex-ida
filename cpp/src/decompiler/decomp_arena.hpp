@@ -38,8 +38,8 @@ static inline void bytes_zero(void* dst, uint32_t n) {
 }
 
 struct Str {
-  const char* p;
-  uint32_t n;
+  const char* p = nullptr;
+  uint32_t n = 0u;
 
   bool empty() const { return n == 0u; }
   bool eq(Str o) const { return n == o.n && (n == 0u || bytes_eq(p, o.p, n)); }
@@ -296,6 +296,11 @@ struct BitSet {
   uint32_t nwords = 0u;
 
   bool init(VolatileArena& a, uint32_t bits) {
+    if (bits > 0xFFFFFFFFu - 63u) {
+      words = nullptr;
+      nwords = 0u;
+      return false;
+    }
     nwords = (bits + 63u) >> 6;
     if (nwords == 0u) nwords = 1u;
     words = a.alloc_zero<uint64_t>(nwords);

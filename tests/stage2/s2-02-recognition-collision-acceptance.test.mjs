@@ -7,11 +7,11 @@ import {
   FingerprintVersionError,
   assertFingerprintCompatible,
   compareFingerprints,
-  fingerprintFunction,
+  fingerprintFunction, fingerprintFunctionFast,
 } from '../../js/fingerprint/index.js';
-import { DEFAULT_MATCH_BUDGET, createMatchBudget } from '../../js/recognition/match-budget.js';
+import { DEFAULT_MATCH_BUDGET, createMatchBudget, isCurrentPrecomputedFingerprint } from '../../js/recognition/match-budget.js';
 import {
-  calibrationReport,
+  calibrationReport, FunctionMatchIndex,
   matchFunctions,
   maximumWeightCandidateMatching,
   recognitionMetrics,
@@ -329,4 +329,32 @@ test('S2-02 fingerprint and knowledge-pack data versions fail closed on unknown 
   assert.equal(importKnowledgePack('{not json').ok, false);
   assert.match(importKnowledgePack('{not json').error, /malformed knowledge pack JSON/);
   assert.equal(importKnowledgePack(JSON.stringify(pack)).ok, true);
+});
+
+test('#9993 recognition reuses current compatible precomputed fingerprints in both modes', () => {
+  const raw = { name: 'sum', address: 40n, architecture: 'arm64', instructions: [
+    { mnemonic: 'add', operands: 'x0, x0, x1' }, { mnemonic: 'ret' },
+  ] };
+  const full = fingerprintFunction(raw);
+  const fast = fingerprintFunctionFast(full);
+  assert.equal(isCurrentPrecomputedFingerprint(full, 'full'), true);
+  assert.equal(isCurrentPrecomputedFingerprint(full, 'fast'), true);
+  assert.equal(isCurrentPrecomputedFingerprint(fast, 'full'), false);
+  assert.equal(isCurrentPrecomputedFingerprint(fast, 'fast'), true);
+  assert.equal(isCurrentPrecomputedFingerprint({ ...fast, version: fast.version - 1 }, 'fast'), false);
+  assert.equal(isCurrentPrecomputedFingerprint({ ...full, instructions: raw.instructions }, 'full'), false);
+  const index = new FunctionMatchIndex([raw], { mode: 'fast', matchBudget: { maxWallMs: 5000 } });
+  assert.ok(index.candidates(fast).length > 0);
+  assert.deepEqual(index.candidates(full), index.candidates(fast));
+});
+
+test('#9993 recognition metrics normalize numeric address representations without rounding', () => {
+  const large = 9007199254740993n;
+  const result = { matches: [{ before: { address: large }, after: { address: 42n }, confidence: 1 }] };
+  for (const key of [large, large.toString(), '0x20000000000001', '+0X20000000000001']) {
+    assert.equal(recognitionMetrics([[key, '0x2a']], result).truePositive, 1);
+  }
+  assert.equal(recognitionMetrics([[Number(large), '0x2a']], result).truePositive, 0);
+  assert.equal(recognitionMetrics([['0x20000000000001', '0x2b']], result).truePositive, 0);
+  assert.equal(recognitionMetrics([[0, 0]], { matches: [{ before: { address: '0x0' }, after: { address: '0' } }] }).truePositive, 1);
 });

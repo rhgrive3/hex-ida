@@ -509,6 +509,29 @@ test('coalesces truncating u64->u32 single-def copy only when all uses are <=32-
   assert.ok(!liveCodes(safe.recs).includes('local_sp_c = (uint32_t)x0;'), liveCodes(safe.recs).join('\n'));
 });
 
+test('JS display keeps narrow parameter assignments under wider use casts', () => {
+  const show = (type, rhs, expr) => {
+    const recs = makeRecs([
+      '    ' + type + ' v1;', '    v1 = ' + rhs + ';', '    return ' + expr + ';',
+    ], 1);
+    splitWebs(recs, {
+      candidates: new Set(), bodyIndent: 1, nameTaken: () => false,
+      isDecl: (r) => r.kind === 'decl', _engine: 'js',
+    });
+    return liveCodes(recs).slice(1);
+  };
+  for (const rhs of ['a1', '(uint32_t)a1']) {
+    // a1 = 256 must become zero before the use's 16-bit conversion.
+    assert.deepEqual(show('uint8_t', rhs, '(uint16_t)v1'), ['v1 = ' + rhs + ';', 'return (uint16_t)v1;']);
+    assert.deepEqual(show('int8_t', rhs, '(int16_t)(v1)'), ['v1 = ' + rhs + ';', 'return (int16_t)(v1);']);
+    assert.deepEqual(show('uint16_t', rhs, '(uint32_t)v1 + a2'), ['v1 = ' + rhs + ';', 'return (uint32_t)v1 + a2;']);
+    // Where the use itself already narrows sufficiently, keep folding.
+    assert.deepEqual(show('uint16_t', rhs, '(uint8_t)v1'), ['return (uint8_t)a1;']);
+    assert.deepEqual(show('int16_t', rhs, '(uint16_t)v1'), ['return (uint16_t)a1;']);
+  }
+  assert.deepEqual(show('uint32_t', 'a1', '(uint64_t)v1'), ['v1 = a1;', 'return (uint64_t)v1;']);
+});
+
 test('folds read-only parameter copy with explicit cast uses when no calls or stores exist', () => {
   const safe = runSplit([
     '    uint32 v1;',

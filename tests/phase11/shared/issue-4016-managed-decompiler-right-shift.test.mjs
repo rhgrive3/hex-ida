@@ -9,6 +9,8 @@ import {
 } from '../../../js/managed/index.js';
 import { evalBinary } from '../../../js/decompiler/truth/integer.js';
 
+const SIGNED_MIN_SHIFT_64 = '(-9223372036854775807LL - 1LL) >> 1';
+
 function decompileShift({ frontendId, mnemonic, bits, lhs }) {
   const methodId = createManagedMethodId(`issue-4016-${frontendId}-${mnemonic}-${bits}`, 'shift');
   const bundle = (offset, input) => createVMEffectBundle({
@@ -64,7 +66,7 @@ function assertLogical(frontendId, mnemonic, bits) {
     assert.doesNotMatch(out.pseudocode, new RegExp(`\\(int${bits}_t\\).*>>`), `${frontendId} ${mnemonic} must not render arithmetic shift semantics`);
   } else {
     const expected = bits === 64 ? '0x8000000000000000 >> 1' : '0x80000000 >> 1';
-    const signed = bits === 64 ? '-9223372036854775808 >> 1' : '-2147483648 >> 1';
+    const signed = bits === 64 ? SIGNED_MIN_SHIFT_64 : '-2147483648 >> 1';
     assert.ok(out.pseudocode.includes(expected), `${frontendId} ${mnemonic} must render an unsigned logical shift`);
     assert.ok(!out.pseudocode.includes(signed), `${frontendId} ${mnemonic} must not render arithmetic shift semantics`);
   }
@@ -77,7 +79,7 @@ function assertArithmetic(frontendId, mnemonic, bits) {
     assert.match(out.pseudocode, new RegExp(`\\(int${bits}_t\\).*>>`), `${frontendId} ${mnemonic} must render a signed arithmetic shift`);
     assert.doesNotMatch(out.pseudocode, new RegExp(`\\(uint${bits}_t\\).*>>`), `${frontendId} ${mnemonic} must not render logical shift semantics`);
   } else {
-    const expected = bits === 64 ? '-9223372036854775808 >> 1' : '-2147483648 >> 1';
+    const expected = bits === 64 ? SIGNED_MIN_SHIFT_64 : '-2147483648 >> 1';
     const logical = bits === 64 ? '0x8000000000000000 >> 1' : '0x80000000 >> 1';
     assert.ok(out.pseudocode.includes(expected), `${frontendId} ${mnemonic} must render a signed arithmetic shift`);
     assert.ok(!out.pseudocode.includes(logical), `${frontendId} ${mnemonic} must not render logical shift semantics`);

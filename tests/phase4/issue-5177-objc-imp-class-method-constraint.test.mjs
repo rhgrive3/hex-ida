@@ -154,3 +154,26 @@ test('5177: contradictory direct IMP evidence does not fall back to selector dis
   assert.equal(result.resolved, null, 'the unrelated +foo IMP at another address is not a valid fallback');
   assert.deepEqual(result.candidates, []);
 });
+
+test('#9993 display: class-method metadata alone does not turn a message into a resolved implementation', () => {
+  const objc = objcIndex({ classMethods: [{ sel: 'title', addr: 0x1000n }] });
+  const index = buildAppleRuntimeIndex({ objc });
+  const message = resolveAppleCall(index, {
+    runtime: 'objc', kind: 'message', selector: 'title', receiver: 'item',
+    classMethod: true, impTarget: 0x1800n,
+  });
+  assert.equal(message.kind, 'message');
+  assert.equal(message.message?.selector, 'title');
+  const direct = resolveAppleCall(index, {
+    runtime: 'objc', kind: 'function-pointer', selector: 'title', receiverType: 'C',
+    classMethod: true, impTarget: 0x1000n,
+  });
+  assert.equal(direct.kind, 'imp');
+  assert.equal(direct.text, '+[C title]');
+  const unresolved = resolveAppleCall(index, {
+    runtime: 'objc', kind: 'function-pointer', selector: 'title', receiverType: 'C',
+    classMethod: true, impTarget: 0x1800n,
+  });
+  assert.equal(unresolved.kind, 'imp');
+  assert.equal(unresolved.resolved, null);
+});

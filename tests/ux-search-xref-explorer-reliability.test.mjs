@@ -1,7 +1,8 @@
+import '../docs/audit/repro-pr-9993-explorer-labels.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { scanUtf16Buffer } from '../js/binary/strings.js';
-import { queryFunctionsFast, queryStrings } from '../js/ui/explorer-index.js';
+import { queryFunctions, queryFunctionsFast, queryStrings } from '../js/ui/explorer-index.js';
 import { createMultiRegionSearchPager } from '../js/ui/panels/search.js';
 import { CodeViewer } from '../js/viewer.js';
 
@@ -135,4 +136,135 @@ test('Goal 5: createMultiRegionSearchPager iterates across multiple code and dat
   assert.equal(res.value.length, 2);
   assert.equal(res.value[0].regionName, '__text');
   assert.equal(res.value[1].regionName, '__cstring');
+});
+
+
+test('#9993: malformed canonical function rows do not crash or claim completeness', async () => {
+  const app = {analysisQueries:{
+    snapshot:async()=>({}),
+    functions:async()=>({value:[null,{address:'bad'},{address:false},{address:2**53},{address:'0x20',name:'good'},{address:9007199254740993n,name:'exact'}],completeness:'complete',status:{completeness:'complete'},page:{returned:6,total:6,next:null}})
+  }};
+  const rows = await queryFunctions(app,'');
+  assert.deepEqual(rows.map(r=>[r.addr,r.name]),[[32n,'good'],[9007199254740993n,'exact']]);
+  assert.equal(rows.completeness,'partial');
+  assert.equal(rows.queryStatus.completeness,'partial');
+  assert.equal(rows.queryPage.returned,2);
+  assert.equal(rows.queryPage.total,null);
+});
+
+test('#9993: nonmonotonic function lists keep names, sizes and address order', async () => {
+  const symbols = {gen:1, funcs:[30n,10n,20n], addrs:[10n,20n,30n], names:['ten','twenty','thirty'], funcEnds:[34n,13n,22n]};
+  const result = await queryFunctionsFast({symbols},'',{sort:'address'});
+  assert.deepEqual(result.items.map(r=>[r.addr,r.name,r.size]),[[10n,'ten',3n],[20n,'twenty',2n],[30n,'thirty',4n]]);
+  assert.deepEqual(symbols.funcs,[30n,10n,20n]);
+  const again = await queryFunctionsFast({symbols},'',{sort:'name'});
+  assert.equal(again.total,3);
+});
+
+test('#9993: string search sees edited text, replacement rows and blank-page metadata', async () => {
+  const row = {text:'alpha'};
+  const rows = [row];
+  rows.scannedRegions=1; rows.totalRegions=2; rows.complete=false;
+  assert.equal((await queryStrings(rows,'alpha')).length,1);
+  row.text='beta';
+  assert.equal((await queryStrings(rows,'alpha')).length,0);
+  assert.equal((await queryStrings(rows,'beta'))[0],row);
+  const replacement={text:'beta'};
+  rows[0]=replacement;
+  assert.equal((await queryStrings(rows,'beta'))[0],replacement);
+  const page=await queryStrings(rows,'',{offset:1,limit:1});
+  assert.equal(page.length,0);
+  assert.deepEqual(page.queryPage,{offset:1,limit:1,returned:0,total:null,next:null});
+  assert.equal(page.scannedRegions,1);
+  assert.equal(page.totalRegions,2);
+  assert.equal(page.complete,false);
+});
+
+
+test('#9993 batch 5: DataView symbol storage uses canonical query and typed arrays stay indexed', async () => {
+  let calls=0;
+  const app={symbols:{funcs:new DataView(new ArrayBuffer(8))},analysisQueries:{
+    snapshot:async()=>({id:'fixture'}),
+    functions:async()=>{calls++;return {value:[{address:'0x20000000000001',name:'exact'}],completeness:'complete',page:{offset:0,limit:120,returned:1,total:1,next:null}};}
+  }};
+  const fallback=await queryFunctionsFast(app,'');
+  assert.equal(calls,1);
+  assert.deepEqual(fallback.items,[{addr:0x20000000000001n,name:'exact',size:null}]);
+  assert.equal(fallback.complete,true);
+  app.symbols={gen:1,funcs:new BigUint64Array([0x20000000000001n]),addrs:new BigUint64Array([0x20000000000001n]),names:['exact'],funcEnds:new BigUint64Array([0x20000000000005n])};
+  const indexed=await queryFunctionsFast(app,'');
+  assert.equal(calls,1);
+  assert.deepEqual(indexed.items,[{addr:0x20000000000001n,name:'exact',size:4n}]);
+});
+
+test('#9993 batch 9: independent label order cannot drop July, renames or first duplicate', async () => {
+  for (const funcs of [[3,5,9,12], [9,3,12,5], [3,12,5,9]]) {
+    const symbols = {funcs, addrs:[3,5,12,null,9,9], names:['May','June','March','skip','July','second'],
+      renames:new Map([['5','Summer']]), funcEnds:funcs.map(id=>id+2)};
+    const all = await queryFunctionsFast({symbols},'');
+    assert.deepEqual(all.items.map(r=>[r.name,r.size]),[['May',2n],['Summer',2n],['July',2n],['March',2n]]);
+    const july = await queryFunctionsFast({symbols},'july');
+    assert.deepEqual(july.items.map(r=>r.addr),[9n]);
+  }
+});
+
+test('#9993 batch 9: exact label wins over a matching ID and partial names before pages and filters', async () => {
+  for (const numericName of ['Tea', null]) {
+    const symbols = {funcs:[1n,0xabcdn,0xabcen,0xabcfn],addrs:[1n,0xabcdn,0xabcen,0xabcfn],
+      names:['sub_abcde',numericName,'sub_abcd','sub_ABCD']};
+    const query = options=>queryFunctionsFast({symbols},'sub_ABCD',options);
+    const first = await query({limit:1});
+    assert.equal(first.total,2);
+    assert.deepEqual(first.items.map(r=>r.addr),[0xabcen]);
+    assert.deepEqual((await query({limit:1,offset:1})).items.map(r=>r.addr),[0xabcfn]);
+    assert.equal((await query({limit:1,offset:2})).items.length,0);
+    const hidden = await query({excludeSet:new Set([0xabcen,0xabcfn])});
+    assert.equal(hidden.total,0);
+    assert.equal(hidden.excludedCount,2);
+    symbols.names=['sub_abcde',numericName,'Monday','Tuesday'];
+    symbols.gen=1;
+    assert.deepEqual((await query({})).items.map(r=>r.addr),[0xabcdn]);
+    symbols.funcs=[1n,0xabcen,0xabcfn];
+    symbols.gen=2;
+    assert.deepEqual((await query({})).items.map(r=>r.addr),[1n]);
+  }
+});
+
+test('#9993 batch 9: interrupted label-order check must not publish stale captions', async () => {
+  const addrs=Array.from({length:4200},(_,i)=>i+2);
+  addrs.push(1);
+  const symbols={gen:1,funcs:[1],addrs,names:addrs.map(n=>'Day '+n)};
+  const old=queryFunctionsFast({symbols},'');
+  Object.assign(symbols,{gen:2,funcs:[2],addrs:[2],names:['Today']});
+  assert.deepEqual((await old).items.map(r=>r.name),['Today']);
+  Object.assign(symbols,{gen:3,funcs:[1],addrs,names:addrs.map(n=>'Day '+n)});
+  const controller=new AbortController();
+  const cancelled=queryFunctionsFast({symbols},'',{signal:controller.signal});
+  controller.abort();
+  await assert.rejects(cancelled,{name:'AbortError'});
+  assert.deepEqual((await queryFunctionsFast({symbols},'')).items.map(r=>r.name),['Day 1']);
+});
+
+test('#9993 batch 9: a generated label remains a prefix match only after exact matches miss', async () => {
+  // The middle of sub_1AB is not a label prefix, and a named row is not sub_AB34.
+  const ids = [1n, 0x1abn, 0xab12n, 0xab34n, 0xabffn];
+  const symbols = { funcs: ids, addrs: ids, names: ['old_sub_ab', null, null, 'Citrus', null] };
+  const page = options => queryFunctionsFast({ symbols }, '  Sub_aB  ', options);
+  const first = await page({ limit: 1 });
+  assert.equal(first.total, 3);
+  assert.deepEqual(first.items.map(row => row.name), ['sub_AB12']);
+  const later = await page({ offset: 1, limit: 2 });
+  assert.deepEqual(later.items.map(row => row.name), ['sub_ABFF', 'old_sub_ab']);
+  const filtered = await page({ filterSet: new Set(ids.slice(1)), excludeSet: new Set([0xab12n]) });
+  assert.deepEqual([filtered.total, filtered.excludedCount], [1, 1]);
+  assert.deepEqual(filtered.items.map(row => row.name), ['sub_ABFF']);
+
+  symbols.renames = new Map([[1n, 'sub_AB']]);
+  symbols.gen = 1;
+  assert.deepEqual((await page({})).items.map(row => row.addr), [1n]);
+  assert.equal((await page({ excludeSet: new Set([1n]) })).total, 0);
+  symbols.renames.clear();
+  symbols.funcs = [1n, 0xabn, ...ids.slice(1)];
+  symbols.gen = 2;
+  assert.deepEqual((await page({})).items.map(row => row.addr), [0xabn]);
 });

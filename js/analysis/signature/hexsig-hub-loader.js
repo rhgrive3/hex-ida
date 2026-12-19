@@ -48,6 +48,11 @@ export function gunzipWithLimit(
   if (gzBytes.length === 1 && gzBytes[0] === 0x1f) {
     throw new Error('hexsig-hub: truncated gzip header');
   }
+  // PR9993-B8-135: a 1-byte payload is neither a gzip stream nor a pack;
+  // [0x41] used to fall through and decode to Uint8Array(0).
+  if (gzBytes.length < 2) {
+    throw new Error('hexsig-hub: truncated or invalid gzip input');
+  }
   if (gzBytes.length >= 2 && !(gzBytes[0] === 0x1f && gzBytes[1] === 0x8b)) {
     if (gzBytes.length > limit) {
       throw new RangeError(`hexsig-hub: decompressed pack exceeds limit (${gzBytes.length} > ${limit})`);
@@ -66,19 +71,37 @@ export function gunzipWithLimit(
   let finished = false;
 
   const gunzip = new Gunzip((chunk, final) => {
-    total += chunk.length;
-    if (total > limit) {
-      throw new RangeError(`hexsig-hub: decompressed pack exceeds limit (${total} > ${limit})`);
+    if (chunk && chunk.length > 0) {
+      total += chunk.length;
+      if (total > limit) {
+        throw new RangeError(`hexsig-hub: decompressed pack exceeds limit (${total} > ${limit})`);
+      }
+      chunks.push(chunk.slice());
     }
-    chunks.push(chunk.slice());
     if (final) finished = true;
   });
 
-  const SLICE = 16384;
+  // Member boundaries (input offset, output offset) for trailer verification.
+  const memberStarts = [0];
+  const memberOutStarts = [0];
+  gunzip.onmember = (offset) => {
+    memberStarts.push(offset);
+    memberOutStarts.push(total);
+  };
+
+  // PR9993-B8-135: stream bounded slices with final=false and flush once with
+  // final=true. Marking the last slice final stopped after the first member of
+  // a multi-member stream: gzip(100 B) || gzip(25,000 B) returned 100 bytes
+  // instead of 25,100. The streaming flush does not itself detect a cut
+  // stream (a half-length member returned a partial 2,741 of 30,000 bytes),
+  // so every member's CRC32/ISIZE trailer is verified below.
+  // Regression: tests/audit-9993-j1-scanners.test.mjs.
+  const SLICE = 4096;
   for (let off = 0; off < gzBytes.length; off += SLICE) {
     const end = Math.min(gzBytes.length, off + SLICE);
-    gunzip.push(gzBytes.subarray(off, end), end === gzBytes.length);
+    gunzip.push(gzBytes.subarray(off, end), false);
   }
+  gunzip.push(new Uint8Array(0), true);
   if (gzBytes.length > 0 && !finished) {
     throw new Error('hexsig-hub: truncated gzip stream');
   }
@@ -89,7 +112,41 @@ export function gunzipWithLimit(
     out.set(c, pos);
     pos += c.length;
   }
+  verifyGzipMemberTrailers(gzBytes, out, memberStarts, memberOutStarts);
   return out;
+}
+
+let crc32Table = null;
+function crc32(bytes) {
+  if (!crc32Table) {
+    crc32Table = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crc32Table[n] = c >>> 0;
+    }
+  }
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) c = crc32Table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// RFC 1952: each member ends with CRC32 and ISIZE (uncompressed length mod
+// 2^32) of that member's data. A stream cut inside a member, or one that lost
+// its trailer, fails closed instead of publishing a partial pack.
+function verifyGzipMemberTrailers(gzBytes, out, memberStarts, memberOutStarts) {
+  const view = new DataView(gzBytes.buffer, gzBytes.byteOffset, gzBytes.byteLength);
+  for (let i = 0; i < memberStarts.length; i++) {
+    const end = i + 1 < memberStarts.length ? memberStarts[i + 1] : gzBytes.length;
+    const outEnd = i + 1 < memberOutStarts.length ? memberOutStarts[i + 1] : out.length;
+    if (!(end - 8 >= memberStarts[i] + 10) || outEnd < memberOutStarts[i]) {
+      throw new Error('hexsig-hub: truncated gzip stream');
+    }
+    const data = out.subarray(memberOutStarts[i], outEnd);
+    if (view.getUint32(end - 4, true) !== (data.length >>> 0) || view.getUint32(end - 8, true) !== crc32(data)) {
+      throw new Error('hexsig-hub: gzip member trailer mismatch (truncated or corrupt stream)');
+    }
+  }
 }
 
 export function gunzipBounded(
@@ -323,7 +380,11 @@ export function mountHexSigPackToWasm(rawBytes, decoded = null, opts = {}) {
           return { matched: false, symbolName: null, confidence: 0, status: 0, entryIndex: -1 };
         }
         new Uint8Array(ex.memory.buffer).set(codeBytes, codePtr);
-        const st = ex.hex_hexsig_match_fn(codePtr, codeBytes.length, archId >>> 0, outPtr);
+        const useCross = (opts.normalizationMode === 'cross-toolchain' || parsed.normalizationMode === 'cross-toolchain')
+          && typeof ex.hex_hexsig_match_fn_ex === 'function';
+        const st = useCross
+          ? ex.hex_hexsig_match_fn_ex(codePtr, codeBytes.length, codeBytes.length, archId >>> 0, 1, 0, outPtr)
+          : ex.hex_hexsig_match_fn(codePtr, codeBytes.length, archId >>> 0, outPtr);
         if (st !== 0) {
           recordFallback(`hexsig:wasm_status_${st}`);
           return { matched: false, symbolName: null, confidence: 0, status: 0, entryIndex: -1 };
@@ -462,13 +523,21 @@ export function selectHexSigPacksForBinary(manifest, {
   platform = '',
 } = {}) {
   const packs = Array.isArray(manifest?.packs) ? manifest.packs : [];
-  const normArch = String(arch || '').toLowerCase().replace(/^aarch64$/, 'arm64').replace(/^arm64e$/, 'arm64').replace(/^x86_64$/, 'x64');
+  const normalizePackArch = (raw) => {
+    const a = String(raw || '').trim().toLowerCase();
+    if (a === 'x86_64' || a === 'x86-64' || a === 'amd64' || a === 'x64') return 'x64';
+    if (a === 'aarch64' || a === 'arm64' || a === 'arm64e' || a === 'arm64_32') return 'arm64';
+    if (a === 'i386' || a === 'i686' || a === 'x86') return 'x86';
+    if (a === 'armv7' || a === 'armv7a' || a === 'armv7s' || a === 'armv8' || a === 'arm' || a === 'arm32') return 'arm32';
+    return a;
+  };
+  const normArch = normalizePackArch(arch);
   const normFmt = String(format || '').toLowerCase();
   const normPlat = String(platform || '').toLowerCase();
 
   const scored = [];
   for (const p of packs) {
-    const pArch = String(p.arch || '').toLowerCase().replace(/^aarch64$/, 'arm64').replace(/^arm64e$/, 'arm64').replace(/^x86_64$/, 'x64');
+    const pArch = normalizePackArch(p.arch);
     if (normArch && pArch && pArch !== normArch) continue;
     let score = 100;
     const pFmt = String(p.format || 'elf').toLowerCase();

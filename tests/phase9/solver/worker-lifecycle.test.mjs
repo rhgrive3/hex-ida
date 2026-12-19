@@ -4,6 +4,7 @@ import test from 'node:test';
 import { createBool } from '../../../js/symbolic/expr/factory.js';
 import { CLAIM_KIND, VERIFICATION_QUERY_KIND, createVerificationQuery } from '../../../js/symbolic/verify/query.js';
 import { WorkerSolverBackend } from '../../../js/symbolic/solver/worker-backend.js';
+import { TieredWorkerSolverBackend } from '../../../js/symbolic/solver/tiered-worker-backend.js';
 import { SOLVER_STATUS, createSolverResult } from '../../../js/symbolic/solver/result.js';
 
 class MockWorker {
@@ -214,3 +215,44 @@ test('canonical worker responses cannot omit the pending request token', async (
   assert.equal(result.lifecycle.publishable, false);
   await session.dispose();
 });
+
+for (const Backend of [WorkerSolverBackend, TieredWorkerSolverBackend]) {
+  for (const listeners of [true, false]) {
+    test(`${Backend.name} messageerror settles each waiting tab once and detaches (${listeners ? 'events' : 'callbacks'})`, async () => {
+      for (const action of ['messageerror', 'dispose']) {
+        const worker = new MockWorker();
+        if (!listeners) worker.addEventListener = undefined;
+        const emit = (name, data) => listeners ? worker.dispatch(name, data) : worker[`on${name}`]?.({ data });
+        const session = new Backend({ workerFactory: () => worker }).createSession();
+        const notifications = [];
+        // Observe every resolve attempt, not just the first one a Promise would expose.
+        for (const label of ['tab-A', 'tab-B']) {
+          session.pending.set(label, {
+            queryHash: label,
+            resolve: result => notifications.push([label, result.queryHash, result.status, result.reason, result.lifecycle.publishable]),
+          });
+        }
+        emit('message', { type: 'progress' });
+        assert.equal(session.pending.size, 2);
+        assert.equal(worker.terminateCount, 0);
+        assert.deepEqual(notifications, []);
+        if (action === 'dispose') await session.dispose();
+        else emit('messageerror');
+        assert.equal(session.pending.size, 0);
+        assert.equal(session.worker, null);
+        for (const name of ['message', 'error', 'messageerror']) {
+          if (listeners) assert.equal(worker.listeners.get(name)?.size, 0, name);
+          else assert.equal(worker[`on${name}`], null, name);
+        }
+        emit('messageerror');
+        emit('error');
+        await session.dispose();
+        assert.equal(worker.terminateCount, 1);
+        assert.equal(worker.messages.length, 0);
+        const status = action === 'dispose' ? SOLVER_STATUS.CANCELLED : SOLVER_STATUS.PROVIDER_FAILURE;
+        const reason = action === 'dispose' ? 'solver-worker-terminated' : 'solver-worker-messageerror';
+        assert.deepEqual(notifications, ['tab-A', 'tab-B'].map(label => [label, label, status, reason, false]));
+      }
+    });
+  }
+}

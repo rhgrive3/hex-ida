@@ -379,3 +379,66 @@ test('10. arm64e architecture is accepted for ARM64 const-table xref scanning', 
   assert.ok(fn);
   assert.ok(fn.tags.includes('const_f32_ref'));
 });
+
+// PR #9993, row 203. A page-based constant table load reads the post-index
+// address BEFORE writeback. Use distinct table entries for base vs updated
+// base so finding either entry is not a false positive.
+test('203. indexed constant-table reads agree on address in both numeric paths', () => {
+  for (const textVa of [0x10000n, 0x20000000010000n]) {
+    const page = textVa + 0x10000n;
+    for (const [name,word,expected] of [
+      ['post +8',0xf8408500,0n], ['post -8',0xf85f8500,0n],
+      ['pre +8',0xf8408d00,8n], ['pre -8',0xf85f8d00,-8n],
+      ['unsigned +8',0xf9400500,8n], ['unscaled -8',0xf85f8100,-8n],
+      ['post store',0xf8008500,null], ['pre store',0xf8008d00,null],
+    ]) {
+      const res = linkWasmStructuralHints({
+        codeBytes: packInsns([encAdrp(8,textVa,page),word]), textVa,
+        functions: [{start:textVa, end:textVa + 8n, name:'lookup'}],
+        constTables: [-8n,0n,8n].map(off => ({va:page+off, byteLen:8, kind:2,
+          elementCount:1, elemSize:8, stride:8})),
+      });
+      assert.equal(res.stats.constTableLinks,expected == null ? 0 : 1,name);
+      if (expected != null) {
+        const [fn] = Object.values(res.byFunction);
+        assert.deepEqual(fn.constTableRefs.map(ref => ref.tableVa),[page+expected],name);
+      }
+    }
+  }
+});
+
+test('203. an overlapping outer function end must survive without numeric rounding', () => {
+  const end = 2n**53n + 1n;
+  for (const outerEnd of [0x2000n, end-2n, end]) {
+    const functions = normalizeFunctions([
+      {start:0x1010n,end:0x1020n,name:'inner'}, {start:0x1000n,end:outerEnd,name:'outer'},
+    ]);
+    const outer = functions.findIndex(fn => fn.name === 'outer');
+    assert.notEqual(outer, -1, 'normalization must preserve the outer function');
+    assert.equal(functions[outer].end,outerEnd);
+    const meta = functions[Symbol.for('hex.normalizedFunctions')];
+    assert.equal(meta.safe53,outerEnd < 2n**53n);
+    if (meta.safe53) assert.equal(BigInt(meta.endsNum[outer]),outerEnd);
+    else assert.equal(meta.endsNum,null);
+  }
+});
+
+test('203/204. writeback expires the page hint; FP lanes never alias GP lanes', () => {
+  for (const textVa of [0x10000n,0x20000000010000n]) {
+    const page = textVa+0x10000n;
+    for (const [name,word,expected] of [
+      ['post load',0xf8408500,0],['pre store',0xf8008d00,0],
+      ['float pair post',0x6cc10500,0],['GP pair pre',0xa9810500,0],
+      ['offset store',0xf9000500,1],['same-number FP destination',0xfd400028,1],
+      ['GP destination',0xf9400028,0],['unconditional branch',0xd61f0000,0],
+      ['conditional branch',0x54000040,1],
+    ]) {
+      const res = linkWasmStructuralHints({
+        codeBytes:packInsns([encAdrp(8,textVa,page),word,encAddImm64(3,8,0x120)]),textVa,
+        functions:[{start:textVa,end:textVa+12n,name:'lookup'}],
+        constTables:[{va:page+0x120n,byteLen:8,kind:2,elementCount:1,elemSize:8,stride:8}],
+      });
+      assert.equal(res.stats.constTableLinks,expected,name);
+    }
+  }
+});

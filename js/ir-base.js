@@ -19,7 +19,7 @@ import {
   canonicalGlobalAddress,
 } from './ir-core.js';
 import { normalizeIntegerValue, normalizeRangeDomain, rangeWithDomain } from './range-domain.js';
-import { annotateValueRanges, shiftedConst, typeBounds } from './semantics/compat/legacy-value-ranges.js';
+import { annotateValueRanges, comparedRegisterView, shiftedConst, typeBounds } from './semantics/compat/legacy-value-ranges.js';
 
 function inferredRowResolver(model) {
   const byAddress = new Map();
@@ -481,7 +481,7 @@ function comparisonOfBranch(branch) {
     : (cmp.bits || cmp.args[0].bits || cmp.args[0].value.bits || 64);
   const rhs = shiftedConst(cmp.args[1], bits);
   if (rhs == null) return null;
-  return { lhs: cmp.args[0].value, rhs, cond: branch.cond || null, cmp, bits };
+  return { lhs: comparedRegisterView(cmp, bits), rhs, cond: branch.cond || null, cmp, bits };
 }
 
 function invertRel(op) {

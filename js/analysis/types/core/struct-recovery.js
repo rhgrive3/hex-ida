@@ -59,6 +59,14 @@ function observationWeight(obs) {
   return 1;
 }
 
+function naturalAlignment(width, archPtrBytes = 8) {
+  if (width === 16) return 16;
+  if (width === 1 || width === 2 || width === 4 || width === 8) {
+    return Math.min(width, archPtrBytes);
+  }
+  return 1;
+}
+
 function alignUp(value, align) {
   if (align <= 1) return value;
   const rem = value % align;
@@ -120,15 +128,6 @@ function normalizeObservation(raw, offsetToTop = 0) {
   };
 }
 
-function naturalAlignment(width, archPtrBytes = 8) {
-  if (!Number.isFinite(width) || width <= 0) return 1;
-  if (width === 16) return 16;
-  if (Number.isInteger(width) && (width & (width - 1)) === 0) {
-    return Math.min(width, archPtrBytes);
-  }
-  return 1;
-}
-
 function resolveBitfields(obsList, containerWidth) {
   const bfObs = obsList.filter(
     (o) => ((o.obsFlags & OBS_FLAGS.HAS_BITFIELD) !== 0 || o.bfWidth > 0) && o.bfWidth > 0
@@ -153,8 +152,10 @@ function resolveBitfields(obsList, containerWidth) {
       name: null,
     };
     existing.evidenceCount += 1;
-    if (o.obsFlags & OBS_FLAGS.SIGNED_EV || o.typeHint === OBS_TYPE_HINT.INT) existing.signedVotes += 1;
-    if (o.obsFlags & OBS_FLAGS.UNSIGNED_EV || o.typeHint === OBS_TYPE_HINT.UINT) existing.unsignedVotes += 1;
+    if ((o.obsFlags & OBS_FLAGS.IS_NEUTRAL_COPY) === 0) {
+      if (o.obsFlags & OBS_FLAGS.SIGNED_EV || o.typeHint === OBS_TYPE_HINT.INT) existing.signedVotes += 1;
+      if (o.obsFlags & OBS_FLAGS.UNSIGNED_EV || o.typeHint === OBS_TYPE_HINT.UINT) existing.unsignedVotes += 1;
+    }
     if (!existing.name && o.nameHint) existing.name = o.nameHint;
     byRange.set(key, existing);
   }
@@ -515,7 +516,7 @@ export function buildStructMemberXrefIndex(observations, options = {}) {
   for (const raw of observations || []) {
     const structSeedId = Number(raw.structSeedId ?? raw.struct_seed_id ?? 0);
     const offset = Number(raw.offset ?? 0);
-    if (offset < 0) continue;
+    if (!Number.isFinite(offset) || offset < 0) continue;
     const funcIdx = Number(raw.funcIdx ?? raw.func_idx ?? 0) >>> 0;
     const insnRel = Number(raw.insnRel ?? raw.insn_rel ?? 0) >>> 0;
     const accessKind = Number(raw.obsFlags ?? raw.obs_flags ?? 0) & OBS_FLAGS.ACCESS_MASK;

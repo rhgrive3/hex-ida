@@ -221,3 +221,21 @@ test('#1142 lifter preserves handler ranges and emits switch/exception control e
     'switch table count must be bounded by the remaining bytecode',
   );
 });
+
+test('#9993: branches enter at the first CIL prefix, never the interior or the opcode', () => {
+  // br.s; volatile.; ldsfld; pop; ret. The branch delta is relative to byte 2.
+  for (const delta of [0, 1, 2]) {
+    const fx = liftBytes([0x2b, delta, 0xfe, 0x13, 0x7e, 1, 0, 0, 4, 0x26, 0x2a]);
+    assert.equal(fx.bundles[1].metadata.volatile.bytecodeOffset, 2);
+    assert.equal(fx.bundles[1].bytecodeOffset, 4);
+    const report = validateCilEffectFunction(fx, { returnStackSlots: 0 });
+    const targets = report.errors.filter(e => e.code === 'cil-invalid-branch-target').map(e => e.targetOffset);
+    assert.deepEqual(targets, delta === 0 ? [] : [2 + delta]);
+  }
+  // A start-of-method prefix or ordinary fallthrough must use the same entry.
+  for (const before of [[], [0x00]]) {
+    const fx = liftBytes([...before, 0xfe, 0x13, 0x7e, 1, 0, 0, 4, 0x26, 0x2a]);
+    const report = validateCilEffectFunction(fx, { returnStackSlots: 0 });
+    assert.deepEqual(report.errors, []);
+  }
+});

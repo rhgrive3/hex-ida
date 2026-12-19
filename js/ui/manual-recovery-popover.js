@@ -13,6 +13,7 @@
  */
 
 import { pick } from '../i18n.js';
+import { canonicalPhysicalReg } from './type-edit-popover.js';
 
 export const MANUAL_SEG_KINDS = Object.freeze({
   UNDEF: 0,
@@ -70,7 +71,8 @@ function parseVa(value) {
   if (typeof value === 'number') {
     return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0) ? BigInt(value) : null;
   }
-  const s = String(value ?? '').trim();
+  if (typeof value !== 'string') return null;
+  const s = value.trim();
   if (!/^(?:0x[0-9a-f]+|\d+)$/i.test(s)) return null;
   try {
     const big = BigInt(s);
@@ -86,18 +88,34 @@ function toHexVa(big) {
 
 /* ── Validators (Fail-Closed per §15) ────────────────────────── */
 
+// #9993: form fields and restored entries must use the same integer grammar.
+// Number() alone accepts booleans, blanks and lists as valid integer inputs.
+function strictSafeInt(value) {
+  let n;
+  if (typeof value === 'string') {
+    const s = value.trim();
+    if (!/^-?(?:0x[0-9a-f]+|[0-9]+)$/i.test(s)) return NaN;
+    n = s.startsWith('-') ? -Number(s.slice(1)) : Number(s);
+  } else if (typeof value === 'bigint' || typeof value === 'number') {
+    n = Number(value);
+  } else {
+    return NaN;
+  }
+  return Number.isSafeInteger(n) ? n : NaN;
+}
+
 export function validateManualSegment(entry, options = {}) {
   const arch = String(options.arch ?? 'arm64').toLowerCase();
   const errors = [];
-  if (!entry || typeof entry !== 'object') {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     return { valid: false, errors: ['Manual segment must be an object'], normalized: null };
   }
   const startNum = parseVa(entry.startVa);
   if (startNum == null) errors.push('startVa must be a non-negative integer or hex VA');
   // Match ManualSegmentMap's legacy size alias, but store only canonical byteLen.
-  const byteLen = Number(entry.byteLen ?? entry.size);
+  const byteLen = strictSafeInt(entry.byteLen === undefined ? entry.size : entry.byteLen);
   if (!Number.isSafeInteger(byteLen) || byteLen < 1) errors.push('byteLen must be an integer >= 1');
-  const kind = Number(entry.kind);
+  const kind = strictSafeInt(entry.kind);
   if (!Number.isSafeInteger(kind) || kind < 0 || kind > 7) errors.push('kind must be between 0 (UNDEF) and 7 (ALIGN)');
 
   // §15.1 Fail-Closed ARM64 4-byte alignment requirement for CODE segments
@@ -127,7 +145,7 @@ export function validateManualSegment(entry, options = {}) {
 export function validateFuncChunk(entry, options = {}) {
   const arch = String(options.arch ?? 'arm64').toLowerCase();
   const errors = [];
-  if (!entry || typeof entry !== 'object') {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     return { valid: false, errors: ['Function chunk must be an object'], normalized: null };
   }
   const funcVaNum = parseVa(entry.funcVa ?? entry.parentVa);
@@ -157,7 +175,7 @@ export function validateFuncChunk(entry, options = {}) {
 }
 
 function classifyAbiLocation(locStr) {
-  const s = String(locStr ?? '').trim();
+  const s = typeof locStr === 'string' ? locStr.trim() : '';
   if (!s) return { ok: false, error: 'Empty ABI location' };
   if (FORBIDDEN_REG_RE.test(s)) return { ok: false, error: `Forbidden ABI register: ${s}` };
   if (VALID_STACK_ARG_RE.test(s)) {
@@ -170,7 +188,7 @@ function classifyAbiLocation(locStr) {
     const parts = s.split(':').map((p) => p.trim());
     if (parts.length !== 2) return { ok: false, error: `Invalid register pair: ${s}` };
     const [hi, lo] = parts;
-    if (!hi || !lo || hi.toLowerCase() === lo.toLowerCase()) {
+    if (!hi || !lo || canonicalPhysicalReg(hi) === canonicalPhysicalReg(lo)) {
       return { ok: false, error: `Invalid register pair: ${s}` };
     }
     const isGpPair = (VALID_ARM64_GP_RE.test(hi) && VALID_ARM64_GP_RE.test(lo))
@@ -236,7 +254,7 @@ export function parseUsercallSignature(decl) {
 
 export function validateCustomAbi(spec) {
   const errors = [];
-  if (!spec || typeof spec !== 'object') {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
     return { valid: false, errors: ['Custom ABI spec must be an object'], normalized: null };
   }
 
@@ -259,7 +277,7 @@ export function validateCustomAbi(spec) {
   const funcVaNum = parseVa(working.funcVa);
   if (funcVaNum == null) errors.push('funcVa must be a valid VA');
 
-  const spPurgeBytes = Number(working.spPurgeBytes ?? 0);
+  const spPurgeBytes = working.spPurgeBytes === undefined ? 0 : strictSafeInt(working.spPurgeBytes);
   if (!Number.isSafeInteger(spPurgeBytes) || spPurgeBytes < 0 || spPurgeBytes % 16 !== 0) {
     errors.push('spPurgeBytes must be a non-negative 16-byte aligned integer');
   }
@@ -271,6 +289,9 @@ export function validateCustomAbi(spec) {
     else retLocInfo = rc;
   }
 
+  if (working.args !== undefined && !Array.isArray(working.args)) {
+    errors.push('Custom ABI args must be an array');
+  }
   const args = Array.isArray(working.args) ? working.args : [];
   if (args.length > MAX_CUSTOM_ABI_ARGS) {
     errors.push(`Custom ABI supports at most ${MAX_CUSTOM_ABI_ARGS} arguments (got ${args.length})`);
@@ -288,8 +309,9 @@ export function validateCustomAbi(spec) {
     }
     if (Array.isArray(lc.regs)) {
       for (const r of lc.regs) {
-        if (seenRegs.has(r)) errors.push(`Duplicate physical register across arguments: ${r}`);
-        seenRegs.add(r);
+        const key = canonicalPhysicalReg(r);
+        if (seenRegs.has(key)) errors.push(`Duplicate physical register across arguments: ${r}`);
+        seenRegs.add(key);
       }
     }
     normalizedArgs.push({
@@ -317,16 +339,16 @@ export function validateCustomAbi(spec) {
 
 export function validateStackSlotOverride(entry) {
   const errors = [];
-  if (!entry || typeof entry !== 'object') {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     return { valid: false, errors: ['Stack slot override must be an object'], normalized: null };
   }
   const funcVaNum = parseVa(entry.funcVa ?? '0x0');
   if (funcVaNum == null) errors.push('funcVa must be a valid VA');
-  const spOffset = Number(entry.spOffset);
+  const spOffset = strictSafeInt(entry.spOffset);
   if (!Number.isSafeInteger(spOffset)) errors.push('spOffset must be a safe integer');
-  const byteSize = Number(entry.byteSize);
+  const byteSize = strictSafeInt(entry.byteSize);
   if (!Number.isSafeInteger(byteSize) || byteSize < 1) errors.push('byteSize must be an integer >= 1');
-  const arrayLen = Number(entry.arrayLen ?? 0);
+  const arrayLen = entry.arrayLen === undefined ? 0 : strictSafeInt(entry.arrayLen);
   if (!Number.isSafeInteger(arrayLen) || arrayLen < 0) errors.push('arrayLen must be >= 0');
   if (entry.forceSplit && entry.forceMerge) {
     errors.push('forceSplit and forceMerge cannot both be enabled');
@@ -363,7 +385,7 @@ export function formatShiftedPtrPreviews(entry) {
 
 export function validateShiftedPtr(entry) {
   const errors = [];
-  if (!entry || typeof entry !== 'object') {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     return { valid: false, errors: ['Shifted pointer spec must be an object'], normalized: null };
   }
   const funcVaNum = parseVa(entry.funcVa ?? '0x0');
@@ -372,15 +394,16 @@ export function validateShiftedPtr(entry) {
   if (!varKey || /[<>]/.test(varKey)) errors.push('varKey must be a non-empty variable key (e.g. arg:0, loc:sp+0x20)');
   const parentType = String(entry.parentType ?? '').trim();
   if (!C_IDENT_RE.test(parentType)) errors.push('parentType must be a valid C struct/type identifier');
-  const shiftOffset = Number(entry.shiftOffset);
+  const shiftOffset = strictSafeInt(entry.shiftOffset);
   if (!Number.isSafeInteger(shiftOffset)) errors.push('shiftOffset must be a safe integer');
-  if (shiftOffset === 0 && !entry.allowZeroShift) errors.push('shiftOffset must be non-zero');
+  if (shiftOffset === 0 && entry.allowZeroShift !== true) errors.push('shiftOffset must be non-zero');
 
   const normalized = errors.length === 0 ? {
     funcVa: toHexVa(funcVaNum),
     varKey,
     parentType,
     shiftOffset,
+    ...(entry.allowZeroShift === true ? { allowZeroShift: true } : {}),
     memberOff: Number.isSafeInteger(entry.memberOff) ? entry.memberOff : 0,
     memberName: entry.memberName ? String(entry.memberName).trim() : null,
     preferContainerOf: entry.preferContainerOf !== false,
@@ -455,7 +478,10 @@ export function createManualRecoveryPopoverController(options = {}) {
       activeTab: state.activeTab,
       manualSegments: Object.freeze(state.manualSegments.map((x) => Object.freeze({ ...x }))),
       funcChunks: Object.freeze(state.funcChunks.map((x) => Object.freeze({ ...x }))),
-      customAbis: Object.freeze(state.customAbis.map((x) => Object.freeze({ ...x }))),
+      customAbis: Object.freeze(state.customAbis.map((x) => Object.freeze({
+        ...x,
+        args: Object.freeze(x.args.map((a) => Object.freeze({ ...a }))),
+      }))),
       stackSlotOverrides: Object.freeze(state.stackSlotOverrides.map((x) => Object.freeze({ ...x }))),
       shiftedPtrs: Object.freeze(state.shiftedPtrs.map((x) => Object.freeze({ ...x }))),
       lastError: state.lastError,
@@ -522,10 +548,11 @@ export function createManualRecoveryPopoverController(options = {}) {
     const parsed = parseVa(startVa);
     if (parsed == null) return fail(['startVa must be a valid VA']);
     const normVa = toHexVa(parsed);
+    if (!state.manualSegments.some((s) => s.startVa === normVa)) return { ok: true, changed: false };
     applyMutation((c) => {
       c.manualSegments = c.manualSegments.filter((s) => s.startVa !== normVa);
     });
-    return { ok: true };
+    return { ok: true, changed: true };
   }
 
   function addOrUpdateFuncChunk(entry) {
@@ -545,11 +572,12 @@ export function createManualRecoveryPopoverController(options = {}) {
     if (parsedFunc == null || parsedStart == null) return fail(['funcVa and startVa must be valid VAs']);
     const fVa = toHexVa(parsedFunc);
     const sVa = toHexVa(parsedStart);
+    const idx = state.funcChunks.findIndex((x) => x.funcVa === fVa && x.startVa === sVa);
+    if (idx < 0 || state.funcChunks[idx].detached) return { ok: true, changed: false };
     applyMutation((c) => {
-      const idx = c.funcChunks.findIndex((x) => x.funcVa === fVa && x.startVa === sVa);
-      if (idx >= 0) c.funcChunks[idx] = { ...c.funcChunks[idx], detached: true };
+      c.funcChunks[idx].detached = true;
     });
-    return { ok: true };
+    return { ok: true, changed: true };
   }
 
   function setCustomAbi(spec) {
@@ -567,10 +595,11 @@ export function createManualRecoveryPopoverController(options = {}) {
     const parsed = parseVa(funcVa);
     if (parsed == null) return fail(['funcVa must be a valid VA']);
     const fVa = toHexVa(parsed);
+    if (!state.customAbis.some((a) => a.funcVa === fVa)) return { ok: true, changed: false };
     applyMutation((c) => {
       c.customAbis = c.customAbis.filter((a) => a.funcVa !== fVa);
     });
-    return { ok: true };
+    return { ok: true, changed: true };
   }
 
   function setStackSlotOverride(entry) {
@@ -781,7 +810,7 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   const startVaInput = el('input', 'hex-recovery-input');
   startVaInput.type = 'text';
   startVaInput.placeholder = '0x100000000';
-  startVaInput.value = options.targetVa ? String(options.targetVa) : '';
+  startVaInput.value = String(options.targetVa ?? '');
   startVaInput.setAttribute('aria-label', pick('開始アドレス (VA)', 'Start VA'));
   const byteLenInput = el('input', 'hex-recovery-input');
   byteLenInput.type = 'number';
@@ -804,10 +833,10 @@ export function renderManualRecoveryPopover(controller, options = {}) {
   segmentForm.appendChild(addSegBtn);
   segmentForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    controller.addManualSegment({
+    controller.addOrUpdateManualSegment({
       startVa: startVaInput.value.trim(),
-      byteLen: Number(byteLenInput.value),
-      kind: Number(kindSelect.value),
+      byteLen: byteLenInput.value,
+      kind: kindSelect.value,
     });
   }, { signal });
 

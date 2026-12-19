@@ -126,6 +126,14 @@ RefResult run_reference_oracle(
       }
       ref.walk_steps += 1;
       for (int32_t p : pred[static_cast<uint32_t>(x)]) {
+        // PR9993-B4-268: each predecessor visit is charged (mirrors loop_engine.cpp
+        // and js/controlflow.js).
+        if (ref.walk_steps >= max_walk_steps) {
+          if (ref.walk_steps < UINT32_MAX) ref.walk_steps += 1;
+          walk_exhausted = true;
+          break;
+        }
+        ref.walk_steps += 1;
         if (!cfg.reachable_mask[p] || member_set.count(p)) continue;
         if (!dom(header, p)) continue;
         if (cfg.component_of[p] != cfg.component_of[header]) continue;
@@ -133,6 +141,7 @@ RefResult run_reference_oracle(
         members.push_back(p);
         if (p != header) stack.push_back(p);
       }
+      if (walk_exhausted) break;
     }
     if (walk_exhausted) {
       ref.stop_reason = HEX_LOOP_STOP_WALK_BUDGET;
@@ -410,6 +419,64 @@ void test_budgets_oom_deep_and_malformed_csr() {
   std::printf("  [PASS] budgets, OOM, deep chain (N=4096), malformed CSR, and C ABI\n");
 }
 
+// PR9993-B4-268 (ledger row 268, js/controlflow.js + loop_engine.cpp): the
+// natural-loop walk charged one step per popped node, but not the predecessor
+// scan of that node. A complete m-node loop (every node a latch of one header)
+// therefore did ~m^3 predecessor visits under a ~m^2 charge and still reported
+// complete. Expected: every visit is charged, so the same graph under a 4*m^2
+// budget stops with HEX_LOOP_STOP_WALK_BUDGET (complete == 0, no loops published,
+// walk_steps == budget + 1). Same inputs/values asserted for the JS fallback in
+// tests/performance/issue-8887-natural-loop-membership-budget.test.mjs.
+std::vector<std::vector<int32_t>> complete_loop_graph(int32_t m) {
+  std::vector<std::vector<int32_t>> adj(static_cast<size_t>(m) + 2);
+  adj[0].push_back(1);
+  for (int32_t i = 1; i <= m; ++i) {
+    for (int32_t j = 1; j <= m; ++j) if (i != j) adj[static_cast<size_t>(i)].push_back(j);
+  }
+  adj[static_cast<size_t>(m)].push_back(m + 1);
+  return adj;
+}
+
+HexLoopResult analyze_with_budget(std::vector<uint8_t>& buf, const std::vector<std::vector<int32_t>>& adj,
+                                  uint32_t max_walk_steps) {
+  hex::Arena arena;
+  arena.init_external(buf.data(), buf.size());
+  CsrGraph csr = build_csr(adj);
+  HexLoopBudget budget{1048576u, max_walk_steps};
+  HexLoopResult res{};
+  const HexStatus st = hex_loop_analyze_arena(
+      arena, csr.n, csr.off.data(), csr.dst.empty() ? nullptr : csr.dst.data(), 0, nullptr, &budget, &res);
+  assert(st == HEX_OK);
+  return res;
+}
+
+void test_predecessor_scan_budget() {
+  std::vector<uint8_t> buf(16 * 1024 * 1024);
+  // Exact accounting on 0->1->2->{1,3}: pop 2 (1) + visit pred 1 (1) + exit scan
+  // succ(1)={2} (1) + succ(2)={1,3} (2) = 5. Per-pop-only accounting gave 4.
+  {
+    HexLoopResult res = analyze_with_budget(buf, {{1}, {2}, {1, 3}, {}}, 4194304u);
+    assert(res.complete == 1);
+    assert(res.walk_steps == 5u);
+  }
+  {
+    const int32_t m = 40;
+    const uint32_t budget = 4u * static_cast<uint32_t>(m) * static_cast<uint32_t>(m);
+    HexLoopResult limited = analyze_with_budget(buf, complete_loop_graph(m), budget);
+    assert(limited.complete == 0);
+    assert(limited.stop_reason == HEX_LOOP_STOP_WALK_BUDGET);
+    assert(limited.num_loops == 0);
+    assert(limited.walk_steps == budget + 1u);
+    HexLoopResult full = analyze_with_budget(buf, complete_loop_graph(m), 4194304u);
+    assert(full.complete == 1);
+    assert(full.num_loops == 1);
+    assert(full.walk_steps == 62401u);
+    assert_matches_oracle(complete_loop_graph(m), 0, 1048576u, budget);
+    assert_matches_oracle(complete_loop_graph(m), 0);
+  }
+  std::printf("  [PASS] predecessor scans are charged to the loop walk budget (PR9993-B4-268)\n");
+}
+
 void test_random_500_cfgs() {
   uint64_t rng = 0x9e3779b97f4a7c15ULL;
   auto next_u64 = [&]() -> uint64_t {
@@ -460,6 +527,7 @@ int main() {
   std::printf("Running test_loops_native...\n");
   test_handcrafted_loop_structures();
   test_budgets_oom_deep_and_malformed_csr();
+  test_predecessor_scan_budget();
   test_random_500_cfgs();
   std::printf("test_loops_native (ASan+UBSan): ALL PASS\n");
   return 0;

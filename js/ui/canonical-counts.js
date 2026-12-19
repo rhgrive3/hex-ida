@@ -13,7 +13,8 @@ function toNonNegInt(value) {
 }
 
 function toNullableNonNegInt(value) {
-  if (value == null) return null;
+  if (value == null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
 }
@@ -61,13 +62,14 @@ export function getCanonicalCounts(app) {
     cgStage && (cgStage.status === 'running' || cgStage.status === 'in_progress' || cgStage.status === 'pending'),
   );
 
+  const hasIndexedLength = (col) => Array.isArray(col) || (ArrayBuffer.isView(col) && typeof (/** @type {any} */ (col)).length === 'number');
   const discovered = symbols?.functionCount != null
     ? toNonNegInt(symbols.functionCount)
-    : (Array.isArray(symbols?.funcs) ? symbols.funcs.length : 0);
+    : (hasIndexedLength(symbols?.funcs) ? symbols.funcs.length : 0);
 
   const symbolTable = symbols?.symbolCount != null
     ? toNonNegInt(symbols.symbolCount)
-    : (Array.isArray(symbols?.addrs) ? symbols.addrs.length : 0);
+    : (hasIndexedLength(symbols?.addrs) ? symbols.addrs.length : 0);
 
   const callGraph = toNullableNonNegInt(cgStage?.functionCount);
 

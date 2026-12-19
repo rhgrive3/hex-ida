@@ -25,7 +25,7 @@ const TARGET_MN_RE = /^(?:b|bl|b\.[a-z0-9]+|cbz|cbnz|tbz|tbnz|adrp|adr|callq?|jm
 const HEX_TARGET_RE = /^#?0x[0-9a-f]+$/i;
 const MAX_SAFE_ROW = BigInt(Number.MAX_SAFE_INTEGER);
 
-const BIGINT_STR_RE = /^[+-]?(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|\d+)$/;
+const BIGINT_STR_RE = /^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|[+-]?\d+)$/;
 function rowIdentity(rowBig) { return rowBig <= MAX_SAFE_ROW ? Number(rowBig) : rowBig; }
 function tryRowBig(row) {
   if (typeof row === 'bigint') return row;
@@ -179,6 +179,7 @@ export class CodeViewer {
     return this.fixedInstructionSize() == null && decode !== 'unsupported' && this.architectureId() !== 'unknown';
   }
 
+  _fixedWidth() { return this.mode === 'hex' ? HEX_ROW_BYTES : (this.fixedInstructionSize() || HEX_ROW_BYTES); }
   _bigRows() { return this.totalRowsBig > MAX_SAFE_ROW; }
 
   _setTotalRows(totalBig) {
@@ -228,7 +229,8 @@ export class CodeViewer {
     if (!this.totalRows) return 0;
     const rawSt = Number(this.vp.scrollTop);
     const st = Number.isFinite(rawSt) ? Math.max(0, rawSt) : 0;
-    const local = Math.max(0, this.baseRow + Math.floor(st / this.rowH));
+    const rowH = Number.isFinite(this.rowH) && this.rowH > 0 ? this.rowH : 24;
+    const local = Math.max(0, this.baseRow + Math.floor(st / rowH));
     if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, this.pageRow + BigInt(local))));
     return Math.max(0, Math.min(this.totalRows - 1, local));
   }
@@ -259,13 +261,19 @@ export class CodeViewer {
 
   rowAddress(row) {
     if (!this.region) return null;
-    if (typeof row === 'number' && !Number.isFinite(row)) return null;
-    const norm = typeof row === 'bigint' ? row : (Number.isFinite(Number(row)) ? Math.trunc(Number(row)) : null);
+    // Use the same exact row identity as goToRow; numeric strings may exceed 2^53.
+    let norm = tryRowBig(row);
+    // Preserve historical text-only, fractional display labels without routing
+    // integer strings through Number or treating empty text as the first row.
+    if (norm == null && typeof row === 'string' && row.trim()) {
+      const n = Math.trunc(Number(row));
+      if (Number.isSafeInteger(n)) norm = BigInt(n);
+    }
     if (norm == null) return null;
     if (this.isVariableAsm()) return this.variableRows[Number(norm)]?.address ?? (Number(norm) === 0 ? this.variableError?.address ?? null : null);
     const width = this.mode === 'hex' ? HEX_ROW_BYTES : this.fixedInstructionSize();
     if (!width) return null;
-    return this.region.vmAddr + BigInt(norm) * BigInt(width);
+    return this.region.vmAddr + norm * BigInt(width);
   }
 
   setRegion(region) {
@@ -313,6 +321,7 @@ export class CodeViewer {
 
   setMode(mode) {
     if (this.mode === mode) return;
+    this._pendingAddressTarget = null;
     const previousMode = this.mode;
     const top = this.topRow();
     const visible = this.visibleRows();
@@ -396,10 +405,12 @@ export class CodeViewer {
           this.selAnchor = remapped;
           this.selFocus = remapped;
           if (this.rangeMode) this.onRangeChange?.();
+          this.onSelect?.(remapped);
         } else {
           this.selAnchor = -1;
           this.selFocus = -1;
           if (this.rangeMode) { this.rangeMode = false; this.onRangeChange?.(); }
+          this.onSelect?.(-1);
           if (this.isVariableAsm()) {
             const sameMark = markedAddr != null && BigInt(markedAddr) === BigInt(selectedAddr);
             this.selectAddressWhenReady(selectedAddr, { select: true, mark: sameMark });
@@ -686,8 +697,7 @@ export class CodeViewer {
     const parsed = tryRowBig(row);
     if (parsed == null) return 0;
     if (this._bigRows()) return rowIdentity(bigMax(0n, bigMin(this.totalRowsBig - 1n, parsed)));
-    const num = Number(parsed);
-    return Math.max(0, Math.min(this.totalRows - 1, Number.isFinite(num) ? num : 0));
+    return Number(bigMax(0n, bigMin(BigInt(this.totalRows - 1), parsed)));
   }
 
   goToRow(row, where = 'third') {
@@ -930,7 +940,13 @@ export class CodeViewer {
     this.goToRow(this._rowPlus(this.topRow(), n), 'top');
   }
   scrollByPages(n) { this.scrollByRows(n * Math.max(1, this.visibleRows() - 2)); }
-  _rowPlus(row, n) { return typeof row === 'bigint' ? row + BigInt(n) : row + n; }
+  _rowPlus(row, n) {
+    if (typeof row === 'bigint' || this._bigRows()) {
+      const delta = Number(n);
+      return toRowBig(row) + BigInt(Number.isFinite(delta) ? Math.trunc(delta) : 0);
+    }
+    return row + n;
+  }
   _chunkOf(row) { return typeof row === 'bigint' ? Number(row / BigInt(CHUNK_ROWS)) : Math.floor(row / CHUNK_ROWS); }
   revealRow(row) {
     if (!this.totalRows) return;
@@ -1002,7 +1018,8 @@ export class CodeViewer {
     const { chunk, idx } = this._rowChunk(row);
     const entry=this.backend.peek(this.region.id,chunk,false);
     const out={ row, address:this.rowAddress(row), bytes:null, mnemonic:null, operands:null };
-    if (entry?.bytes) { const off=idx*4, n=Math.min(4,entry.bytes.length-off); if(n>0) out.bytes=bytesHex(entry.bytes,off,n,true); }
+    const width = this._fixedWidth();
+    if (entry?.bytes) { const off=idx*width, n=Math.min(width,entry.bytes.length-off); if(n>0) out.bytes=bytesHex(entry.bytes,off,n,true); }
     const asm=this.backend.peek(this.region.id,chunk,true);
     if (asm?.mn) { out.mnemonic=asm.mn[idx]||''; out.operands=asm.ops[idx]||''; }
     const patch = out.address != null && this.patchFor ? this.patchFor(out.address) : null;
@@ -1018,17 +1035,20 @@ export class CodeViewer {
   invalidate() { if (!this.frame) this.frame=requestAnimationFrame(this._render); }
   _onScroll() { this.invalidate(); clearTimeout(this.idleTimer); this.idleTimer=setTimeout(() => this._rebase(), IDLE_MS); }
   _rebase() {
-    if (!this.maxBase || !this.totalRows || this.isVariableAsm()) return;
+    const big = this._bigRows();
+    if ((!big && !this.maxBase) || !this.totalRows || this.isVariableAsm()) return;
+    // Wait for settled layout rather than rebasing an existing page to zero.
+    if (!(Number.isFinite(this.rowH) && this.rowH > 0 && Number.isFinite(this.vp.clientHeight)
+      && Number.isFinite(this.vp.scrollTop))) return;
     const windowPx = this.windowRows * this.rowH;
-    const vpH = this.vp.clientHeight;
-    const st = this.vp.scrollTop;
+    const vpH = Math.max(0, this.vp.clientHeight);
+    const st = Math.max(0, this.vp.scrollTop);
     const maxScroll = Math.max(1, windowPx - vpH);
     const prevSt = Number.isFinite(this._settledScrollTop) ? this._settledScrollTop : st;
     const visible = this.visibleRows();
-    const big = this._bigRows();
     const atStart = big ? (this.pageRow === 0n && this.baseRow === 0) : (this.baseRow === 0);
     const maxPage = big ? (this.totalRowsBig > BigInt(this.windowRows) ? this.totalRowsBig - BigInt(this.windowRows) : 0n) : 0n;
-    const atEnd = big ? (this.pageRow >= maxPage && this.baseRow >= this.maxBase) : (this.baseRow >= this.maxBase);
+    const atEnd = big ? this.pageRow >= maxPage : this.baseRow >= this.maxBase;
     const jumpThreshold = Math.max(vpH * 2, this.rowH * 40);
     const isScrollbarJump = Math.abs(st - prevSt) > jumpThreshold
       || (st <= 1 && !atStart)
@@ -1043,7 +1063,7 @@ export class CodeViewer {
         const desiredTop = (totalSpan * scaled) / 1_000_000n;
         let page = desiredTop - BigInt(localRow);
         if (page < 0n) page = 0n;
-        if (maxPage > 0n && page > maxPage) page = maxPage;
+        if (page > maxPage) page = maxPage;
         this.pageRow = page;
         this.baseRow = 0;
         this.vp.scrollTop = desiredScroll;
@@ -1067,7 +1087,7 @@ export class CodeViewer {
     if (big) {
       let page = this.pageRow + BigInt(delta);
       if (page < 0n) page = 0n;
-      if (maxPage > 0n && page > maxPage) page = maxPage;
+      if (page > maxPage) page = maxPage;
       const shift = Number(page - this.pageRow);
       if (!shift) { this._settledScrollTop = st; return; }
       this.pageRow = page;
@@ -1191,7 +1211,8 @@ export class CodeViewer {
   }
 
   _paintFixedRow(el,row,entry,asmEntry,top) {
-    const { idx } = this._rowChunk(row),off=idx*4,avail=entry?.bytes?Math.min(4,entry.bytes.length-off):0;
+    const width = this._fixedWidth();
+    const { idx } = this._rowChunk(row),off=idx*width,avail=entry?.bytes?Math.min(width,entry.bytes.length-off):0;
     const bytes=avail>0?entry.bytes.subarray(off,off+avail):null;
     let mn='',ops='';if(this.mode==='asm'){if(asmEntry?.mn){mn=asmEntry.mn[idx]||'';ops=asmEntry.ops[idx]||'';}else if(entry?.error)mn='???';else mn='…';}
     this._paintBase(el,row,top,this.rowAddress(row),bytes,mn,ops,{idx,asmEntry});
@@ -1272,7 +1293,7 @@ export class CodeViewer {
     this._scrubberController = typeof AbortController === 'function' ? new AbortController() : null;
     const sigOpts = this._scrubberController ? { signal: this._scrubberController.signal } : undefined;
     this.track=track;this.thumb=thumb;let dragging=false;let activePointerId=null;
-    const navigate=(clientY)=>{const rect=track.getBoundingClientRect(),thumbH=this._thumbHeight(rect.height),usable=Math.max(1,rect.height-thumbH),y=Math.max(0,Math.min(usable,clientY-rect.top-thumbH/2)),frac=y/usable;
+    const navigate=(clientY)=>{if(!Number.isFinite(clientY))return;const rect=track.getBoundingClientRect(),thumbH=this._thumbHeight(rect.height),usable=Math.max(1,rect.height-thumbH),y=Math.max(0,Math.min(usable,clientY-rect.top-thumbH/2)),frac=y/usable;if(!Number.isFinite(frac))return;
       if(this.isVariableAsm()&&this.region){const span=this.region.size>0n?this.region.size-1n:0n;const scaled=BigInt(Math.floor(frac*1_000_000));const target=this.region.vmAddr+(span*scaled)/1_000_000n;this.goToAddress(target);}
       else if(this._bigRows()){const visibleBig=BigInt(this.visibleRows());const span=this.totalRowsBig>visibleBig?this.totalRowsBig-visibleBig:0n;const scaled=BigInt(Math.floor(frac*1_000_000));this.goToRow((span*scaled)/1_000_000n,'top');}
       else {const span=Math.max(0,this.totalRows-this.visibleRows());this.goToRow(Math.round(frac*span),'top');}}
@@ -1290,7 +1311,7 @@ export class CodeViewer {
     const thumbH=this._thumbHeight(trackH,visible);let frac=0;
     if(this.isVariableAsm()){const address=this.rowAddress(top)??this.region.vmAddr;frac=this.region.size>0n?Number(((address-this.region.vmAddr)*1_000_000n)/this.region.size)/1_000_000:0;}
     else if(this.totalRows){if(this._bigRows()){const address=this.rowAddress(top);frac=address!=null&&this.region.size>0n?Number(((address-this.region.vmAddr)*1_000_000n)/this.region.size)/1_000_000:0;}else{const span=Math.max(1,this.totalRows-visible);frac=Math.max(0,Math.min(1,top/span));}}
-    const y=Math.round(Math.max(0,Math.min(1,frac))*(trackH-thumbH)),style=this.thumb.style,h=thumbH+'px',t=y+'px';if(style.height!==h)style.height=h;if(style.top!==t)style.top=t;
+    const y=Math.round(Math.max(0,Math.min(1,frac))*Math.max(0,trackH-thumbH)),style=this.thumb.style,h=thumbH+'px',t=y+'px';if(style.height!==h)style.height=h;if(style.top!==t)style.top=t;
   }
 
   _bindPointer() {
@@ -1490,6 +1511,21 @@ export class CodeViewer {
       suppressTargetJumpUntil = Date.now() + 450;
       reset();
     }, plainOpts);
+    this.vp.addEventListener('pointerleave', (e) => {
+      if (!gesture || (e?.pointerId != null && e.pointerId !== gesture.pointerId)) return;
+      clearTimer();
+    }, passiveOpts);
+    const outsideTarget = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+      ? window
+      : (typeof document !== 'undefined' && typeof document.addEventListener === 'function' ? document : null);
+    if (outsideTarget) {
+      const onOutsideEnd = (e) => {
+        if (!gesture || (e?.pointerId != null && e.pointerId !== gesture.pointerId)) return;
+        reset({ suppressClick: gesture.moved || gesture.longFired });
+      };
+      outsideTarget.addEventListener('pointerup', onOutsideEnd, passiveOpts);
+      outsideTarget.addEventListener('pointercancel', onOutsideEnd, passiveOpts);
+    }
     // ダブルクリックで、その行をその場で書き換える（行内エディタ）
     this.vp.addEventListener('dblclick', (e) => {
       if (typeof this.onEditRow !== 'function' || this.mode !== 'asm') return;
