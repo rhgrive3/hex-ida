@@ -5950,6 +5950,48 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       return false;
     };
+    // #10016 (4616, test_resume_pair_scalar_fp_dependency): BL followed by
+    // FCVTZS W2,S0 and FCVTZS W3,S1 consumes both low words. In an untyped
+    // resume frame the backend materializes this pair from hex_bank[22,24]
+    // as hex_ret_f32x2_t. Require both scalar pieces from the same call and
+    // reject wide, mixed-bank or otherwise unaccounted-for consumers.
+    auto captured_scalar_pair = [&](uint32_t call_id, uint32_t v1) {
+      if (fn.insts[call_id].op != OP_CALL || fn.insts[v1].dead) return false;
+      uint32_t v0 = kNoVal;
+      for (uint32_t i = call_id + 1u; i < fn.num_insts; ++i) {
+        const auto& cl = fn.insts[i];
+        if (cl.dead || cl.op != OP_CALL_CLOBBER || cl.src0 != call_id ||
+            cl.subop != CLOBBER_FULL || cl.reg_class != REG_CLASS_VEC || !live_used[i])
+          continue;
+        if (cl.imm == 0u && v0 == kNoVal) v0 = i;
+        else if (i != v1) return false;
+      }
+      if (v0 == kNoVal) return false;
+      auto piece = [&](uint32_t id) { return id == v0 || id == v1; };
+      uint32_t converted = 0u;
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) {
+        const auto& u = fn.insts[i];
+        if (u.dead || u.op == OP_NOP || (u.op == OP_PHI && !phi_live[i])) continue;
+        if (piece(u.src1) || piece(u.src2)) return false;
+        if ((u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL) && u.call_arg_cnt) {
+          if (!fn.call_args || u.call_arg_off > fn.num_call_args ||
+              u.call_arg_cnt > fn.num_call_args - u.call_arg_off) return false;
+          for (uint32_t j = 0u; j < u.call_arg_cnt; ++j)
+            if (piece(fn.call_args[u.call_arg_off + j])) return false;
+        }
+        if (u.op == OP_PHI) {
+          if (!fn.phi_args || u.phi_off > fn.num_phi_args ||
+              u.phi_cnt > fn.num_phi_args - u.phi_off) return false;
+          for (uint32_t j = 0u; j < u.phi_cnt; ++j)
+            if (piece(fn.phi_args[u.phi_off + j].val)) return false;
+        }
+        if (!piece(u.src0)) continue;
+        if (u.op == OP_FP_MOV && u.subop == FP_MOV_REG && u.width == 32u) continue;
+        if ((u.op != OP_FP_FCVTZS && u.op != OP_FP_FCVTZU) || u.imm != 32u) return false;
+        converted |= u.src0 == v0 ? 1u : 2u;
+      }
+      return converted == 3u;
+    };
     // #10016 (R13 G2 / R15 W2C, test_resumable_frame_general_r13_g2_vec_tracking):
     // Track need_hi64 so callee-saved CLOBBER_KEEP_LO64 (v8..v15) is traversed only
     // for <=64-bit consumers (failing closed on 128-bit consumers), allow materialized
@@ -6001,9 +6043,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                 (call_ins.op == OP_CALL || call_ins.op == OP_ICALL) &&
                 !(call_ins.op == OP_CALL && call_ins.imm == fn.base_addr) &&
                 call_ins.block == ci.block;
-            if (valid_call && ci.reg_class == REG_CLASS_VEC && ci.imm == 0u &&
+            if (valid_call && ci.reg_class == REG_CLASS_VEC && ci.imm <= 1u &&
                 live_used[cur_n.id] && !live_used[ci.src0] &&
-                !call_has_live_clobber(ci.src0, REG_CLASS_GP, 1u, 3u)) {
+                !call_has_live_clobber(ci.src0, REG_CLASS_GP, 1u, 3u) &&
+                (ci.imm == 0u || captured_scalar_pair(ci.src0, cur_n.id))) {
               continue;
             }
             if (valid_call && ci.reg_class == REG_CLASS_GP && ci.imm >= 1u && ci.imm <= 3u &&

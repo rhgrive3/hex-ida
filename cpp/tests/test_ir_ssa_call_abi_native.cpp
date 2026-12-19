@@ -17997,7 +17997,72 @@ static void test_resume_spilled_entry_sp_x8() {
   }
 }
 
+// #10016 (R18, 4616): a BL returns two scalars in S0 and S1. FCVTZS
+// consumes both before a second call and D9/D8 keep the values for later
+// arithmetic. Recompilation must preserve both pieces across the calls.
+static void test_resume_pair_scalar_fp_dependency() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  uint32_t words[] = {
+      0xd10183ffu, 0x6d0323e9u, 0xa9044ff4u, 0xa9057bfdu, // 96-byte frame, saved D9/D8 + X20/X19 + FP/LR
+      0x910143fdu, 0xaa0003f3u, enc_bl(256),               // x19 = x0, bl pair
+      0x1e204009u, 0x1e204028u,                             // fmov s9,s0 ; fmov s8,s1
+      0x1e380002u, 0x1e380023u,                             // fcvtzs w2,s0 ; fcvtzs w3,s1
+      0x910043e8u, 0x52800020u, 0x52800041u, enc_bl(304), // x8 = sp+16, w0 = 1, w1 = 2, bl collect
+      0x910043e0u, enc_bl(320),                           // x0 = sp+16, bl consume
+      0x1e282920u, 0x1e282901u,                             // fadd s0,s9,s8 ; fadd s1,s8,s8
+      0xbd000260u, 0xbd000661u, 0xaa1303e0u, enc_bl(340), // store both, x0 = x19, bl use
+      0xa9457bfdu, 0xa9444ff4u, 0x6d4323e9u, 0x910183ffu, enc_ret(),
+  };
+  constexpr size_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result r{};
+  CHECK(run_words(words, n, "resume_pair_s", IrV2OutputIntent::Recompile, r) == HEX_OK);
+  CHECK(r.validate.ok && r.text && std::strstr(r.text, "hex_ret_f32x2_t"));
+  CHECK(std::strstr(r.text, ".f0, &hex_bank[22], 4)") != nullptr);
+  CHECK(std::strstr(r.text, ".f1, &hex_bank[24], 4)") != nullptr);
+  CHECK(std::strstr(r.text, "hex_resume_4:") != nullptr);
+
+  IrV2Result display{};
+  CHECK(run_words(words, n, "resume_pair_display", IrV2OutputIntent::Display, display) == HEX_OK);
+  CHECK(display.text && !std::strstr(display.text, "hex_bank["));
+
+  // A sparse V1 with V0 unused is not a verified pair.
+  words[7] = 0x1e204029u;  // fmov s9,s1
+  words[9] = 0x1e380022u;  // fcvtzs w2,s1
+  IrV2Result sparse{};
+  CHECK(run_words(words, n, "resume_pair_sparse", IrV2OutputIntent::Recompile, sparse) ==
+        HEX_ERR_UNSUPPORTED);
+  words[7] = 0x1e204009u;
+  words[9] = 0x1e380002u;
+  // Reading D1 instead of S1 cannot be justified by the scalar pair.
+  words[10] = 0x1e780023u;  // fcvtzs w3,d1
+  IrV2Result mixed{};
+  CHECK(run_words(words, n, "resume_pair_mixed", IrV2OutputIntent::Recompile, mixed) ==
+        HEX_ERR_UNSUPPORTED);
+  // Simultaneous dependency on the GP result conflicts with FP-only capture.
+  words[10] = 0x1e380023u;
+  words[12] = 0x91000400u;  // add x0,x0,#1
+  IrV2Result gp{};
+  CHECK(run_words(words, n, "resume_pair_gp", IrV2OutputIntent::Recompile, gp) ==
+        HEX_ERR_UNSUPPORTED);
+}
+
 int main() {
+  test_resume_pair_scalar_fp_dependency();
   test_resume_spilled_entry_sp_x8();
   test_stack_arg_and_x8_cooccurrence_boundaries();
   test_x8_tail_result_only();
