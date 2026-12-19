@@ -168,13 +168,15 @@ export function parseAppleCodeSignature(input, options = {}) {
     if (error?.code === 'BINARY_SOURCE_RANGE_MISSING'
       && input?.__binaryByteBacking === true
       && dataSize > MAX_SOURCE_BACKED_SIGNATURE_BYTES) {
-    return signatureResult('partial', {
-      complete: false,
-      reasons: ['signature-bytes-deferred'],
-      provenance,
-    });
-  }
-  if (error?.code === 'BINARY_SOURCE_RANGE_MISSING') throw error;
+      return signatureResult('partial', {
+        complete: false,
+        reasons: ['signature-bytes-deferred'],
+        provenance,
+      });
+    }
+    if (error?.code === 'BINARY_SOURCE_RANGE_MISSING') {
+      throw error;
+    }
     return malformedSignature('signature-range-invalid', { provenance });
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

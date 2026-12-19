@@ -3,11 +3,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ABIPlugin, registerABIPlugin } from '../js/targets/abi/registry.js';
+import { ABIPlugin, registerABIPlugin, abiPlugin } from '../js/targets/abi/registry.js';
 import { AAPCS64_ABI } from '../js/targets/abi/aapcs64-core.js';
 import { semanticAbiAdapter } from '../js/analysis/semantic-function-base.js';
 
-function brokenPlugin(id, callerSaved) {
+function brokenPlugin(id, callerSaved, classifyCallReturn = AAPCS64_ABI.classifyCallReturn) {
   return registerABIPlugin(new ABIPlugin({
     id,
     semanticVersion: '1',
@@ -16,7 +16,7 @@ function brokenPlugin(id, callerSaved) {
     platformPredicate: () => true,
     callingConventions: () => [id],
     classifyArguments: AAPCS64_ABI.classifyArguments,
-    classifyCallReturn: AAPCS64_ABI.classifyCallReturn,
+    classifyCallReturn,
     classifyFunctionReturn: AAPCS64_ABI.classifyFunctionReturn,
     classifyEntryRegister: AAPCS64_ABI.classifyEntryRegister,
     callerSaved,
@@ -78,4 +78,32 @@ test('#8910 canonical callerSaved still publishes proven clobbers', () => {
   const result = classify(adapter);
   assert.ok(result.clobbers.length > 0);
   assert.equal(result.clobberEvidence, 'abi-aapcs64');
+});
+
+test('#10091 a failed or missing return classification cannot certify a value-returning call', () => {
+  const call = { target: '0x1000', callPrototype: { returnType: 'int', returnsValue: true, parameters: [] } };
+  for (const [id, hook] of [
+    ['missing', () => null],
+    ['exception', () => { throw new Error('unavailable'); }],
+  ]) {
+    const plugin = brokenPlugin('audit-10091-' + id, AAPCS64_ABI.callerSaved, hook);
+    const adapter = semanticAbiAdapter(plugin, { architecture: 'arm64', platform: 'linux' });
+    const result = adapter.classifyCall({ call });
+    assert.equal(result.partial, true, id);
+    assert.equal(result.completeness, 'partial');
+    assert.equal(result.returnReg, null);
+    assert.deepEqual(result.returnLocations, []);
+    assert.equal(result.stackArgsUnknown, true);
+    if (id === 'missing') assert.equal(classify(adapter).partial, false, 'void requires no return location');
+  }
+  const exact = semanticAbiAdapter(abiPlugin('aapcs64'), { architecture: 'arm64', platform: 'linux' });
+  assert.equal(exact.classifyCall({ call }).partial, false);
+});
+
+test('#10091 an extracted argumentRegisters method retains the adapter locations', () => {
+  const adapter = semanticAbiAdapter(abiPlugin('aapcs64'), { architecture: 'arm64', platform: 'linux' });
+  const { argumentRegisters } = adapter;
+  const options = { functionPrototype: { parameters: [{ type: 'int', bits: 32 }] } };
+  assert.deepEqual(argumentRegisters(options), ['x0']);
+  assert.deepEqual(argumentRegisters(options), adapter.argumentLocations(options).map(location => location.reg));
 });

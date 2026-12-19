@@ -41,6 +41,8 @@ export function buildTaintProjection(result, identity, modelIdentity) {
     deterministic: true,
     payload: { identity, modelIdentity, valueId: value.valueId, observationId: value.observationId, taint: value.taint },
   }));
+  // Flow points from input to output. A derived-from edge names the
+  // output first and its input second, as in the model edges below.
   const edges = result.edges.map((/** @type {any} */ edge) => createEvidenceEdge({
     from: prefix + edge.to,
     to: prefix + edge.from,

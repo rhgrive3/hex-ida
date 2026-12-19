@@ -56,6 +56,9 @@ export function queryTaint(ir,inputOptions={}) {
       ...data,execution,metrics:Object.freeze({...flow.metrics(),queryMilliseconds:monotonicNow()-start})});
     const lifecycle={ir,execution,getCurrentIdentity:options.getCurrentIdentity,getCurrentModelIdentity:options.getCurrentModelIdentity,signal:options.signal,isCancelled:options.isCancelled};
     issued.set(result,lifecycle);
+    // #10091: validate the owner's intermediate snapshot before formatting,
+    // just as projectTaint does for callers (execution-snapshot.test.mjs).
+    if (!isTaintQueryResult(result)) throw new QueryFailure('stale-or-cancelled-publication');
     const projection=buildTaintProjection(result,result.identity,result.modelIdentity);
     flow.check(); checkModel();
     const final=Object.freeze({...result,evidence:projection.evidence,graph:projection.graph,

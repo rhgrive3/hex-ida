@@ -761,30 +761,9 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
       ? classified.regs
       : typeof classified.reg === 'string' && classified.reg.length ? [classified.reg] : [];
     const aggregate = classified.aggregate === true || rawRegisters.length > 1;
-    if (aggregate) {
-      // A register list is not an aggregate layout.  The producer must carry
-      // the per-piece widths, physical byte spans, classes, and positions; do
-      // not derive missing lanes from register count or total width.
-      const aggregatePieces = Array.isArray(classified.pieces) && classified.pieces.length
-        ? classified.pieces
-        : Array.isArray(classified.parts) && classified.parts.length ? classified.parts : null;
-      if (!aggregatePieces) return [];
-      const normalizedPieces = normalizeAbiPieces(classified, aggregatePieces, {
-        defaultAbiClass:'aggregate-piece',
-      });
-      if (!normalizedPieces) return [];
-      return normalizedPieces.map((piece) => ({
-        kind:'register',
-        reg:String(piece.reg),
-        abiClass:piece.abiClass,
-        pieceIndex:piece.pieceIndex,
-        bits:piece.bits,
-        bytes:piece.bytes,
-        byteOffset:piece.byteOffset,
-        order:piece.order,
-        aggregate:true,
-      }));
-    }
+    // #10091: the pieces path above supports both registers and stack
+    // slots. A bare register list cannot establish an aggregate layout.
+    if (aggregate) return [];
     // Exact return placement requires primitive width identity. Number()
     // would launder structured values like ['32'] into a canonical width and
     // publish a malformed schema value as exact ABI evidence (#5814).
@@ -816,7 +795,7 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
     return hidden ? [{ kind:'indirect', reg:String(hidden), role:'result-address', aggregate:true }] : [];
   }
 
-  return Object.freeze({
+  const adapter = Object.freeze({
     id:pluginId,
     semanticVersion,
     semanticIdentity,
@@ -1009,7 +988,7 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
       return Object.freeze(locations);
     },
     argumentRegisters(options = {}) {
-      return Object.freeze(this.argumentLocations(options).map((location) => location.reg));
+      return Object.freeze(adapter.argumentLocations(options).map((location) => location.reg));
     },
     /**
      * Registers whose spill/restore is pure call-frame bookkeeping rather than
@@ -1035,12 +1014,27 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
         callTarget:call?.target ?? null,
         callPrototype,
       };
+      // #10091: a provider returning null for an int result or throwing
+      // used to certify a complete call. Void and noreturn prototypes need
+      // no return location. See issue-8910-callersaved-fail-closed.test.mjs.
       let returned = null;
-      try { returned = annotateCanonicalResult(plugin?.classifyCallReturn?.(instruction, { ...options, callPrototype:instruction.callPrototype }) ?? null); }
-      catch { returned = null; }
+      let returnUnavailable = false;
+      try {
+        returned = annotateCanonicalResult(plugin?.classifyCallReturn?.(instruction, { ...options, callPrototype }) ?? null);
+        if (returned == null && callPrototype != null) {
+          // Read only data properties. A missing proof must not invoke a
+          // prototype getter that the classifier deliberately rejected.
+          const field = key => Object.getOwnPropertyDescriptor(callPrototype, key)?.value;
+          const type = field('returnType') ?? field('ret') ?? field('result');
+          const cls = field('returnClass') ?? field('abiClass') ?? field('resultClass');
+          returnUnavailable = field('returnsValue') !== false && field('void') !== true
+            && field('noreturn') !== true && field('returns') !== false
+            && normalizedType(type) !== 'void' && normalizedType(cls) !== 'void';
+        }
+      } catch { returnUnavailable = true; }
       const evidenceState = abiEvidenceState(options, call, plugin);
       const classifierState = abiResultInvalidState(classified);
-      const returnState = abiResultInvalidState(returned);
+      const returnState = returnUnavailable ? 'partial' : abiResultInvalidState(returned);
       // A classifier's partial result may still carry a conservative set of
       // possible input candidates.  Keep those candidates explicitly
       // uncertain, while treating every other terminal state as hard invalid
@@ -1133,4 +1127,5 @@ export function semanticAbiAdapter(abiPlugin, options = {}, internalOptions = {}
       };
     },
   });
+  return adapter;
 }
