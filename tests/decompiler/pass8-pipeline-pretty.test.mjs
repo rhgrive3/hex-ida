@@ -152,10 +152,14 @@ test('Fix 1: printExpression casts pointer-typed operands to (uintptr_t) on inte
   const ptrPlusPtrText = printExpression(expr.binary('add', a1, a2, 64, false), 0, opts);
   assert.equal(ptrPlusPtrText, '(uintptr_t)(a1) + (uintptr_t)(a2)');
 
-  // Normal ptr + int, ptr - int, ptr - ptr, !ptr stay clean (no unnecessary casts)
+  // Normal ptr + int, ptr - int, !ptr stay clean (no unnecessary casts)
   assert.equal(printExpression(expr.binary('add', a1, one, 64, false), 0, opts), 'a1 + 1');
   assert.equal(printExpression(expr.binary('sub', a1, one, 64, false), 0, opts), 'a1 - 1');
-  assert.equal(printExpression(expr.binary('sub', a1, a2, 64, false), 0, opts), 'a1 - a2');
+  // Raw addresses can belong to different objects. Subtract byte addresses,
+  // since C pointer subtraction requires elements of the same array.
+  const ptrDiff = printExpression(expr.binary('sub', a1, a2, 64, false), 0, opts);
+  assert.equal(ptrDiff, '(uintptr_t)(a1) - (uintptr_t)(a2)');
+  assertGccSyntaxValid(`#include <stdint.h>\nuintptr_t diff(int *a1, double *a2) { return ${ptrDiff}; }`);
   assert.equal(printExpression(expr.unary('lnot', a1, 1, false), 0, opts), '!a1');
 
   // Verify every emitted expression compiles cleanly under gcc -fsyntax-only

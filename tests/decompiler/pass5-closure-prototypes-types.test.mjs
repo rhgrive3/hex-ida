@@ -133,6 +133,12 @@ test('c-output-closure: dereferenced standalone global gets static backing word;
     false,
   );
 
+  // #9869 also emitted the same address without the outer uint64 cast.
+  assert.equal(isStandaloneGlobalPreludeDeclaration('static uint64 global_1FFD0 = (uintptr_t)&__hex_global_1FFD0_backing;'), true);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('static uint64 global_1FFD0 = (uintptr_t)&__hex_global_OTHER_backing;'), false);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('static uint64 global_1FFD0 = (uintptr_t)&other;'), false);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('static uint32 global_1FFD0 = (uintptr_t)&__hex_global_1FFD0_backing;'), false);
+
   // Dereferenced GOT-style stack canary global_1FFD0 + non-dereferenced global_20000 (including binary multiply).
   const result = makeResult([
     { kind: 'sig', indent: 0, text: 'uint64 check_canary(uint64 a)', row: 0, addr: 0x2000n },

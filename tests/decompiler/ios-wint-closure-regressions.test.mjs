@@ -136,7 +136,8 @@ test('3. Scanner precision: # preproc blanking, escaped newline preservation, su
     { kind: 'ctrl', indent: 0, text: '}' },
   ]);
   closeFunctionOutput(memRes);
-  assert.match(memRes.pseudocode, /uint8_t \* memory;/);
+  assert.match(memRes.pseudocode, /uint8_t \* memory = \(uint8_t \*\)0;/);
+  assert.match(memRes.pseudocode, /load_1 = memory\[idx \+ 8\];/);
   assert.match(memRes.pseudocode, /uint8_t \* buf;/);
   assertStrictCSyntax(memRes.pseudocode, 'subscriptBase uint8_t *');
   assertIdempotent(memRes, 'subscriptBase');
