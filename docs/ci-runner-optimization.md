@@ -52,3 +52,35 @@ The native, sanitizer, G-RECOMPILE and shared/cross-binary WASM compilation path
 The publisher runs the expensive equivalence proof only on toolchain/build-contract changes or explicit dispatch: reference/cold/warm native and sanitizer suites, complete WASM output inventories, and all 5,000 per-function quality evidence records. Cache hits must be observed before publication. The JS registry jobs remain on their existing host runners because their broader dependencies have not been certified inside this compiler image. The initial image cannot be published by a PR: it is published only after a successful main build. If the publication artifact expires or registry access fails, the full host path remains available. No production image adoption or end-to-end speedup has been demonstrated. The configured conditional consumer and WASM cache path must therefore be treated as unadopted for performance accounting; only the production shard/job-count changes and measured command timings are observed, not a measured overall speedup. The [e82f9420 G-RECOMPILE run](https://github.com/rhgrive3/hex-ida/actions/jobs/147191617635) used the host LLVM 18 fallback because no compatible verified main publication was available.
 
 The [f06f42db Shadow run](https://github.com/rhgrive3/hex-ida/actions/jobs/147178761523) skipped publication. Within one image, its WASM reference, cold, and warm build command wall times were 77.731 s, 80.021 s, and 26.002 s, with matching output inventories and 104/104 warm compiler-cache hits. Those one-run command timings demonstrate warm caching in Shadow; they do not include queue time or measure production adoption, a host-vs-image comparison, or PR wall-clock gains.
+
+## 6. Observed production measurements (Issue #10034, sampled 2026-12-18)
+
+### 6.1 Published toolchain image & exact-parity proof
+- **Trusted `main` publication**: [`toolchain-image.yml` run `49159114250`](https://github.com/rhgrive3/hex-ida/actions/runs/49159114250) (attempt 1, `main` commit `132583a72f0d4b65a90b9fd284be58c0c195b73f`, `2026-12-13T20:22:04Z`..`20:46:53Z`, `conclusion=success`).
+- **Immutable digest**: `ghcr.io/rhgrive3/hex-ida-toolchain@sha256:ccd17cf56bae875af61bd8c5f509c4f3b55cb9be06b2bda5b659c23a6afc3171` (artifact `16696566096`, `hex-toolchain-lock-published`, `sha256:4faf0b378dc4a54dac3ffcb10322ad9806e59347a0ec62bd21bb250f37b1d8de`, `expired=false`).
+- **Exact-parity proof extracted from artifact `16696566096`**:
+  - `node tools/ci/wasm-inventory.mjs wasm-reference.json wasm-cold.json wasm-warm.json` -> `WASM build inventories and output digests match`.
+  - `wasm-warm-cache-stats.tsv`: `files_in_cache=104`, `preprocessed_cache_hit=104`, `cache_miss=0`, `local_storage_read_hit=104`, `local_storage_write=0`, `cache_size_kibibyte=2348`.
+  - `production-proof.json`: `nativeCount=99`, `sanitizeCount=99`, `nativeDigest === sanitizeDigest === 13411bea75d3bb14cdce956f6faab312ab0c26709f42e465a2a75d6c38f33f08`, `qualityCount=5000`, `qualityDigest=7f1884fed59b67fe9bee2c436238a67db1a39a25bfc1783f9e16cbbb7e2a077f`.
+
+### 6.2 Consumer digest adoption vs. expected `host-llvm18` fallback
+- **`cpp-native-tests.yml` (native + ASan/UBSan)**: **Adopted** immutable digest `sha256:ccd17cf56bae875af61bd8c5f509c4f3b55cb9be06b2bda5b659c23a6afc3171` from main run `49159114250` attempt `1` on PR #10080 ([run `50356778752`, job `155348090849`](https://github.com/rhgrive3/hex-ida/actions/runs/50356778752/job/155348090849), `a14df7543c`, 2026-12-18). Step timings: queue `24s`, `Select verified production toolchain` `23.0s`, `Install clang++...` `0.0s` (skipped), `Restore read-only native ccache` `2.0s`, `Restore read-only sanitize ccache` `1.0s`, `Run C++ native test suite` `60.0s`, `Run C++ native test suite with ASan+UBSan` `117.0s`, total job `217s`.
+- **Expected `host-llvm18` fallback on `source-identity.sh` edits**: PR #10075 (`820847d4b0`) and PR #9993 (`46a09340fc`, `6a5a73922e`) modified paths covered by `tools/ci/toolchains/source-identity.sh` (e.g., `scripts/run-cpp-native-tests.mjs`), so `registry-wasm` (`153679075971`, `154464149847`, `154556143604`), `G-RECOMPILE` (`153679073939`), and `cpp-native` (`153679074000`, `154556143855`) logged `Toolchain image unavailable (no successful compatible main publication); full host LLVM 18 path, WASM split disabled.`
+- **`registry current-source WASM` (WASM consumer)**: **NOT YET OBSERVED** on `sha256:ccd17cf...`. Across all inspected rebuild runs from `2026-12-13` to `2026-12-18` (`49827290709`, `49854564583`, `49859151293`, `49861716366`, `49863140161`, `49870487620`, `50098685791`, `50124789297`), every rebuild fell back to `host-llvm18` (`Select verified production toolchain` `9–13s`, `Install WASM build toolchain` `11–39s`, `Restore read-only WASM ccache` `1–2s`, `Rebuild exact-head generated projection` `80–142s`, `Upload` `2–3s`).
+
+### 6.3 Repeated latency, queue, runner-seconds & cancellation stats (including unfavorable data)
+- **`pr-fast-gate.yml` last 100 runs** (`2026-12-16T01:22:50Z..2026-12-18T18:37:54Z`): `success=32`, `failure=16`, **`cancelled=52` (52.0% cancellation rate)**. Recent 60-run window showed **`39/60` (65.0%) cancelled** (burst pushes on Dependabot PRs `#10080`/`#10081` and `#10079`).
+- **Per-job stats from 15 recent non-cancelled `pr-fast-gate.yml` runs** (exact `started_at`/`completed_at`, not rerun-skewed `updated_at`):
+  - `fast` queue (`n=15`): min `0.0s`, P50 `330.0s`, P95 `960.0s`, max `1642.0s`.
+  - `fast` duration (`n=15`): min `78.0s`, P50 `112.0s`, P95 `133.0s`, max `135.0s`.
+  - `registry current-source WASM` queue (`n=9`): min `0.0s`, P50 `426.0s`, P95 `545.0s`, max `545.0s`.
+  - `registry current-source WASM` duration (`n=9`): min `12.0s`, P50 `18.0s`, P95 `174.0s`, max `174.0s` (bimodal: skip vs rebuild).
+  - `registry pr-fast (1/3..3/3)` duration (`n=27`): min `344.0s`, P50 `420.0s`, P95 `665.0s`, max `693.0s`.
+  - Total runner-seconds per completed run (`n=15`): min `85.0s`, P50 `1410.0s`, P95 `1610.0s`, max `1637.0s`.
+- **Shard setup/transfer sample (`run 50353885055`)**: `checkout` `9–12s`, `setup-node` `2–5s`, `npm ci` `4–5s`, `Install frozen LLVM 18` `0–6s`, `Restore projection` `0s` (not rebuilt on this run), test execution `324s`/`397s`/`539s`, `Upload summary` `1–2s`.
+- **Unfavorable queue variance on `cross-binary-accuracy.yml` `prepare-*`**: run `49870946103` queued `3–4s`, whereas run `50106629913` queued `1205–1647s` (20–27 min) and run `50023152734` queued `1927–2061s` (32–34 min). Queue contention dominates E2E wall clock far more than compiler setup.
+
+### 6.4 Remaining unverified gaps (Issue #10034 remains OPEN)
+- No live production `registry current-source WASM` job has yet adopted `sha256:ccd17cf...` with warm split-WASM cache hit logs (all inspected rebuild PRs hit expected `host-llvm18` fallback).
+- No controlled same-head host-vs-image / cold-vs-warm production benchmark series has been dispatched under comparable queue load; overall end-to-end PR speedup is **not claimed**.
+- `G-RECOMPILE` adoption on a `source-identity.sh`-compatible PR has not yet been re-sampled in this window.
