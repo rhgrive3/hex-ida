@@ -887,7 +887,7 @@ test('WO-2 lane1: suiteHost validation fails closed and preserves expired knownF
     // Accept real imports after regex literals containing quotes/char classes or division operators
     fs.writeFileSync(
       path.join(tmp, 'tests/group/regexhost.mjs'),
-      'const q = /"/.test("x");\nconst cc = /[\\/\x27"]/.test("y");\nconst ratio = 10 / 2;\nawait import("./sub.test.mjs");\nconsole.log(q, cc, ratio);\n',
+      'const q = /"/.test("x");\nconst cc = /[\\/\x27"]/.test("y");\nlet count = 6;\nconst obj = { n: 4 };\nconst ratio = count++ / 2; // Don\'t round.\nconst propRatio = obj.n / 2; // Don\'t drop.\nconst numRatio = 10 / 2;\nawait import("./sub.test.mjs");\nconsole.log(q, cc, ratio, propRatio, numRatio);\n',
     );
     writeReg([
       { path: 'tests/group/regexhost.mjs', runner: 'node-script', lane: 'pr-fast' },

@@ -189,6 +189,11 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
         i = j;
         continue;
       }
+      if ((ch === '+' && next === '+') || (ch === '-' && next === '-')) {
+        tokens.push({ type: 'other', value: ch + next });
+        i += 2;
+        continue;
+      }
       if (/\s/.test(ch)) { i += 1; continue; }
       tokens.push({ type: 'punct', value: ch });
       i += 1;
