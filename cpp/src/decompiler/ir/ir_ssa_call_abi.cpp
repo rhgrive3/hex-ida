@@ -5285,7 +5285,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   // and at least one call site has an unresolved stack/X8 ABI gap.
   auto resumable_frame_general = [&](bool allow_joined_without_gap) -> uint32_t {
     if (!plan_guard_copy || variant != hex::abi::Arm64AbiVariant::AAPCS64 ||
-        k < 2u || k > 1024u || !scratch.call_snap_by_inst || !fn.dec ||
+        k < 1u || k > 1024u || !scratch.call_snap_by_inst || !fn.dec ||
         fn.word_count < 6u) return 0u;
     // #10016, test_stack_arg_and_x8_cooccurrence_boundaries (Case 2, guard_x8_cooccur):
     // Noreturn trap blocks (e.g. __stack_chk_fail) must not inflate a 2-call function
@@ -5300,7 +5300,43 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           (blk_id < fn.num_blocks && fn.terms && fn.terms[blk_id].op == TERM_TRAP);
       if (!is_trap) ++non_trap_calls;
     }
-    if (non_trap_calls < 2u) return 0u;
+    // #10016, test_nullable_receiver_dispatch (72). A null member
+    // returns X0=0 before frame allocation. Otherwise the sole BLR supplies
+    // both result banks. The SSA result selects X0, while the entry/call
+    // snapshots retain X1 and Q0..Q3. Require a single conditional split,
+    // an indirect call immediately before teardown, and a common RET.
+    const auto nullable_dispatch_start = [&]() -> uint32_t {
+      if (!allow_joined_without_gap || k != 1u || non_trap_calls != 1u ||
+          fn.num_blocks != 3u || !fn.blk_end || fn.blk_end[0] < 2u ||
+          fn.blk_end[0] + 7u >= fn.word_count) return 0u;
+      const uint32_t end = fn.blk_end[0];
+      const auto& test = fn.dec[end - 1u];
+      const auto& field = fn.dec[end - 2u];
+      const auto& call = fn.dec[fn.word_count - 4u];
+      if (test.kind != DEC_CBZ || test.rd || test.width != 64u ||
+          test.target_idx != fn.word_count - 1u ||
+          fn.dec[test.target_idx].kind != DEC_RET || fn.dec[test.target_idx].rn != 30u ||
+          field.kind != DEC_MEM_LOAD || field.rn || field.rd || field.flags ||
+          field.width != 64u || field.addr_mode != ADDR_UNSIGNED_OFFSET ||
+          fn.dec[end].kind != DEC_SP_ADD_IMM || fn.dec[end].imm_s >= 0 ||
+          call.kind != DEC_BLR || call.rn != 8u ||
+          fn.insts[sites[0].call_inst_id].op != OP_ICALL ||
+          fn.insts[sites[0].call_inst_id].pc != call.pc) return 0u;
+      // The prefix may clear an object flag but may not alter argument
+      // registers, access the stack or change control flow before the test.
+      uint32_t defined = 1u;
+      for (uint32_t i = 0; i + 2u < end; ++i) {
+        const auto& d = fn.dec[i];
+        if (d.flags || d.addr_mode != ADDR_UNSIGNED_OFFSET || d.rn >= 16u ||
+            !(defined & (1u << d.rn))) return 0u;
+        if (d.kind == DEC_MEM_LOAD && d.width == 64u && d.rd >= 8u && d.rd <= 15u)
+          defined |= 1u << d.rd;
+        else if (d.kind != DEC_MEM_STORE || d.rd != 31u || d.aux != 1u)
+          return 0u;
+      }
+      return end;
+    }();
+    if (non_trap_calls < 2u && !nullable_dispatch_start) return 0u;
     const auto& sp = scratch.sp_table;
     bool has_unresolved_gap = false;
     for (uint32_t c = 0u; c < k; ++c) {
@@ -5355,7 +5391,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // conditional branches targeting a bare DEC_RET directly (no SP/memory/reg
     // side effects).
     uint32_t prol_start = 0u;
-    if (allow_joined_without_gap &&
+    if (nullable_dispatch_start) {
+      prol_start = nullable_dispatch_start;
+    } else if (allow_joined_without_gap &&
         !(fn.dec[0].kind == DEC_SP_ADD_IMM && fn.dec[0].imm_s < 0) &&
         !(fn.dec[0].kind == DEC_STP && fn.dec[0].subop == 1u && fn.dec[0].rn == 31u)) {
       bool saw_early_br = false;
@@ -6717,7 +6755,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     const bool allow_two_call_icall_gap =
         non_trap_calls == 2u && !allow_joined_without_gap &&
         has_unresolved_gap && has_icall_site && !any_indirect_result_unknown;
-    if (non_trap_calls < 3u && !has_any_x20_off && !allow_two_call_icall_gap) return 0u;
+    if (non_trap_calls < 3u && !has_any_x20_off && !allow_two_call_icall_gap &&
+        !nullable_dispatch_start) return 0u;
     if (allow_joined_without_gap && reads_entry_x20 && !error_test && !x20_receiver_mode)
       return 0u;
     if (!has_unresolved_gap && !no_caller_stack) {

@@ -7998,7 +7998,58 @@ static void test_joined_call_results_direct_guarded_field() {
   }
 }
 
+static void test_nullable_receiver_dispatch() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // PR #10016, corpus 72. Clear the owner's flag before the nullable
+  // receiver test. Preserve the selected X0 on both exits.
+  uint32_t words[] = {
+      0xf9400408u, 0xf940d509u, 0x3903513fu, 0xf9401400u, 0xb4000160u,
+      0xd10083ffu, 0xa9017bfdu, 0x910043fdu, 0xf90007e8u, 0xf9400008u,
+      0xf9401908u, 0x910023e1u, 0xd63f0100u, 0xa9417bfdu, 0x910083ffu, enc_ret()};
+  constexpr uint32_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result res{};
+  for (uint32_t off : {40u, 88u}) {
+    words[3] = 0xf9400000u | ((off / 8u) << 10u);
+    CHECK(run_decompile(words, n, "nullable_receiver", &res) == HEX_OK);
+    CHECK(res.validate.ok);
+    const std::string text(res.text ? res.text : "", res.text_len);
+    CHECK(text.find("2: ldr x1,[sp,#8]") != std::string::npos);
+    CHECK(text.find("hex_bank[8] = hex_bank[9]") != std::string::npos);
+    CHECK(text.find("[212] = 0;") < text.find(" == 0)"));
+    CHECK(text.find(" == 0)") != std::string::npos);
+    CHECK(text.find("hex_resume_1:") != std::string::npos);
+  }
+  auto reject = [&](uint32_t pos, uint32_t bad) {
+    const uint32_t saved = words[pos];
+    words[pos] = bad;
+    CHECK(run_decompile(words, n, "nullable_receiver_negative", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+    words[pos] = saved;
+  };
+  reject(1u, 0xf940d529u);   // read undefined X9
+  reject(2u, 0x390353ffu);   // STRB to caller SP
+  reject(4u, 0xb4000161u);   // branch on X1
+  reject(14u, 0x910043ffu);  // unbalanced frame
+}
+
 int main() {
+  test_nullable_receiver_dispatch();
   test_joined_call_results_direct_guarded_field();
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();
