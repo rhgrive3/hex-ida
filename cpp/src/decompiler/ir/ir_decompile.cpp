@@ -16,9 +16,10 @@ static constexpr uint32_t kMaxAstWalkDepth = 128u;
 static constexpr uint64_t kSysRegFpcr = 0xda20u;
 static constexpr uint64_t kSysRegFpsr = 0xda21u;
 
-// #10016, test_joined_call_results_q_copy. Each id must receive the same
-// write-site tag used by the resumable frame planner for a full Q assignment.
-struct JoinedQCopies {
+// #10016, test_joined_call_results_q_copy and test_joined_checked_x1_pair.
+// The frame planner must mirror each live definition to its result register.
+struct JoinedReturnWrites {
+  uint32_t paired_x1 = kNoVal;
   static constexpr uint32_t kCapacity = 16u;
   uint32_t ids[kCapacity];
   uint32_t count = 0u;
@@ -92,7 +93,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                                 bool* out_reaches_entry = nullptr,
                                 bool* out_has_early_ret = nullptr,
                                 bool* out_has_bare_x0_load = nullptr,
-                                JoinedQCopies* q_copies = nullptr,
+                                JoinedReturnWrites* joined_writes = nullptr,
                                 uint16_t s_pair = 0u) {
   if (out_has_blr) *out_has_blr = false;
   if (out_replaces_x0) *out_replaces_x0 = false;
@@ -298,6 +299,44 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           break;
         case DEC_LDP: {
           if (d.width != 64u) return false;
+          // #10016 (2635), test_joined_checked_x1_pair. Preserve a high
+          // X1 load on a call-free branch. The two addresses must be an
+          // incoming pointer and that pointer + 8. Match the actual live
+          // SSA operands of the immediately following bounds check.
+          if (joined_writes && !d.flags && !d.subop && d.addr_mode == ADDR_SIGNED_OFFSET &&
+              !d.imm_s && d.rn >= 19u && d.rn <= 28u && d.rd >= 8u && d.rd <= 28u &&
+              d.rm == 1u && i + 1u < fn.blk_end[b]) {
+            const auto& test = fn.dec[i];
+            if (joined_writes->paired_x1 != kNoVal || test.kind != DEC_SUB_REG ||
+                test.flags != DEC_FLAG_SETS_FLAGS || test.width != 64u ||
+                test.rn != 1u || test.rm != d.rd || fn.dec[i + 1u].kind != DEC_B_COND)
+              return false;
+            for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+              const auto& sub = fn.insts[k];
+              if (sub.dead || sub.block != b || sub.pc != test.pc || sub.op != OP_SUB ||
+                  sub.width != 64u || sub.src0 >= fn.num_insts || sub.src1 >= fn.num_insts)
+                continue;
+              const auto& hi = fn.insts[sub.src0];
+              const auto& lo = fn.insts[sub.src1];
+              auto is_load = [&](const IrInst& ins) {
+                return !ins.dead && ins.block == b && ins.pc == d.pc &&
+                    ins.op == OP_MEM_LOAD && ins.reg_class == REG_CLASS_GP &&
+                    ins.width == 64u && ins.src0 < fn.num_insts;
+              };
+              if (!is_load(lo) || !is_load(hi)) return false;
+              const auto& base = fn.insts[lo.src0];
+              const auto& addr = fn.insts[hi.src0];
+              if (base.dead || base.op != OP_PARAM || base.reg_class != REG_CLASS_GP ||
+                  base.width != 64u || base.imm > 7u || addr.dead || addr.op != OP_ADD ||
+                  addr.width != 64u || addr.src0 != lo.src0 || addr.src1 >= fn.num_insts ||
+                  fn.insts[addr.src1].op != OP_CONST || fn.insts[addr.src1].imm != 8u)
+                return false;
+              joined_writes->paired_x1 = sub.src0;
+              break;
+            }
+            if (joined_writes->paired_x1 == kNoVal) return false;
+            break;
+          }
           // #10016 (R15 Cluster M-1, 2574, test_joined_call_results_r15_b_m1):
           // Admit non-writeback 64-bit GP pair loads strictly targeting x8..x28
           // (never x0..x7, x29/x30/sp/xzr, writeback, or FP/SIMD).
@@ -339,11 +378,11 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           // Q load consumed by a live same-block store is materialized even
           // when there is no subsequent call. Require a proven address and
           // mirror the loaded bits at the definition, never by reloading.
-          if (q_copies && d.flags == DEC_FLAG_FP_SIMD && d.width == 128u &&
+          if (joined_writes && d.flags == DEC_FLAG_FP_SIMD && d.width == 128u &&
               d.rd < 4u && (d.addr_mode == ADDR_UNSIGNED_OFFSET ||
                             d.addr_mode == ADDR_UNSCALED || d.addr_mode == ADDR_REG_OFFSET)) {
             uint32_t id = kNoVal;
-            if (q_copies->count >= JoinedQCopies::kCapacity ||
+            if (joined_writes->count >= JoinedReturnWrites::kCapacity ||
                 !has_proven_load_base(b, d.pc, &id)) return false;
             bool stored = false;
             for (uint32_t k = id + 1u; k < fn.num_insts; ++k) {
@@ -355,7 +394,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
               }
             }
             if (!stored) return false;
-            q_copies->ids[q_copies->count++] = id;
+            joined_writes->ids[joined_writes->count++] = id;
             pending_q_reads &= ~(1u << d.rd);
             break;
           }
@@ -501,7 +540,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         case DEC_SIMD_UMOV: {
           // #10016 (2313): extracting an entire D lane writes only the
           // scratch/callee-saved destination, never the source vector.
-          if (!q_copies || d.flags != DEC_FLAG_FP_SIMD || d.width != 64u ||
+          if (!joined_writes || d.flags != DEC_FLAG_FP_SIMD || d.width != 64u ||
               d.aux != 64u || d.rn >= 4u || d.rd < 8u || d.rd > 28u) return false;
           // Require the same-block copy before this read, with no
           // intervening calls or unsupported vector assignments.
@@ -1454,7 +1493,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   bool joined_reaches_entry = false;
   bool joined_has_early_ret = false;
   bool joined_has_bare_x0_load = false;
-  JoinedQCopies q_copies{};
+  JoinedReturnWrites joined_writes{};
   const uint16_t s_pair = opaque_result && !single_fwd && !fn.ret_is_fp ? joined_stack_s_pair(fn) : 0u;
   const bool keep_s0 = opaque_result && guarded_fcvt_result(fn);
   const bool joined_result = opaque_result && !single_fwd && (!fn.ret_is_fp || keep_s0) && !fn.hfa_count &&
@@ -1462,7 +1501,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       !(in.user_ctx && in.user_ctx->has_ret_type()) &&
       (keep_s0 || joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
                                       &joined_reaches_entry, &joined_has_early_ret,
-                                      &joined_has_bare_x0_load, &q_copies, s_pair));
+                                      &joined_has_bare_x0_load, &joined_writes, s_pair));
   if (opaque_result && !joined_result && !single_fwd) return reject_opaque();
 
   // Scalar FP rounding is lowered to libm calls, but return inference does not
@@ -1565,8 +1604,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
         if (table.resume_pair_offs[p] < slot_end) return reject_opaque();
     }
-    if (q_copies.count) {
-      // Only the general X8 wrapper snapshots/restores the entire Q bank
+    if (joined_writes.count || joined_writes.paired_x1 != kNoVal) {
+      // Only the general X8 wrapper snapshots/restores the entire result bank
       // on entry, after calls and on return. Retain all existing write tags.
       if (!table.resume_x8_general || table.resume_stack_receiver ||
           !table.resume_writes || table.resume_inst_count != fn.num_insts)
@@ -1578,14 +1617,20 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         return HEX_ERR_OOM;
       }
       for (uint32_t i = 0u; i < fn.num_insts; ++i) writes[i] = table.resume_writes[i];
-      for (uint32_t i = 0u; i < q_copies.count; ++i) {
-        const uint32_t id = q_copies.ids[i];
+      for (uint32_t i = 0u; i < joined_writes.count; ++i) {
+        const uint32_t id = joined_writes.ids[i];
         const auto& load = fn.insts[id];
         const uint64_t offset = load.pc - fn.base_addr;
         if (load.dead || offset % 4u || offset / 4u >= fn.word_count) return reject_opaque();
         const auto tag = static_cast<uint8_t>(0x40u | fn.dec[offset / 4u].rd);
         if (writes[id] && writes[id] != tag) return reject_opaque();
         writes[id] = tag;
+      }
+      if (joined_writes.paired_x1 != kNoVal) {
+        const uint32_t id = joined_writes.paired_x1;
+        if (!joined_reaches_entry || table.resume_result_x1_offset || writes[id] ||
+            fn.insts[id].dead) return reject_opaque();
+        writes[id] = 1u;
       }
       table.resume_writes = writes;
     }

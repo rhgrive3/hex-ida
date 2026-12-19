@@ -8365,7 +8365,75 @@ static void test_preserved_error_carrier() {
   reject(15u, 0xfc4107e8u);  // unbalanced SP
 }
 
+// #10016 (2635). An append can skip every call with either the original
+// X1 or the high half of a checked LDP in the second result register.
+static void test_joined_checked_x1_pair() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  uint32_t words[] = {
+      // frame and entry pointers
+      0xd101c3ffu, 0xa9035ff8u, 0xa90457f6u, 0xa9054ff4u, 0xa9067bfdu,
+      0x910183fdu, 0xaa0103f4u, 0xaa0003f3u,
+      // capacity and range tests
+      0xa9412408u, 0xeb09011fu, 0x54000541u, 0xa9400669u, 0xeb09002au,
+      0x54000229u,
+      // move existing elements if necessary
+      0x9343fd49u, 0x91000529u, 0x9280002au, 0x9aca0d37u, 0x8b170c35u,
+      0xeb010116u, 0x540000a0u, 0xaa1503e0u, 0xaa1603e2u, 0x94000070u,
+      // update the bounds
+      0xf9400668u, 0x8b170d08u, 0x8b1602a9u, 0xa900a668u, 0xaa0903e8u,
+      0x14000017u,
+      // allocate and copy to the new storage
+      0xeb090108u, 0x9342fd08u, 0x9a9f1515u, 0xf9401260u, 0xf90013e0u,
+      0xaa1503e1u, 0x94000080u, 0xd342fea8u, 0x8b080c08u, 0xa90023e0u,
+      0x8b010c09u, 0xa90127e8u, 0xa9408a61u, 0x910003e0u, 0x94000090u,
+      // swap and release
+      0xad4007e0u, 0xad400e62u, 0xad000660u, 0xad000fe2u, 0x910003e0u,
+      0x940000a0u,
+      // append and restore
+      0xf9400a68u, 0xf9400289u, 0xf9000109u, 0xf9400a68u, 0x91002108u,
+      0xf9000a68u, 0xa9467bfdu, 0xa9454ff4u, 0xa94457f6u, 0xa9435ff8u,
+      0x9101c3ffu, 0xd65f03c0u,
+  };
+  const uint32_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result res{};
+  CHECK(run_decompile(words, n, "joined_x1_pair", &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  const std::string c(res.text ? res.text : "", res.text_len);
+  const auto mirror = c.find("hex_bank[1] = (uint64_t)v");
+  const auto range_test = c.find(" <= (uint64_t)");
+  CHECK(mirror != std::string::npos && range_test != std::string::npos && mirror < range_test);
+  CHECK(c.find("2: ldp x0,x1,[sp]") != std::string::npos);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    CHECK(run_decompile(words, n, "joined_x1_negative", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+    words[at] = saved;
+  };
+  reject(11u, 0xa94006a9u);  // Unproven X21 base.
+  reject(11u, 0xa9408669u);  // LDP X9,X1 uses an unsupported offset.
+  reject(11u, 0xa9400660u);  // LDP X0,X1 replaces both results.
+  reject(12u, 0xeb09028au);  // Bounds check tests X20 instead of X1.
+}
+
 int main() {
+  test_joined_checked_x1_pair();
   test_joined_stack_s_pair();
   test_preserved_error_carrier();
   test_forwarded_receiver_result();
