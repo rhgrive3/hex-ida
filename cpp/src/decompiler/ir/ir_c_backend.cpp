@@ -1434,6 +1434,31 @@ struct LoweringCtx {
     return builder->make_call(hex::StringView(fn, cstr_len_bounded(fn, 32u)), args, 3u, elem_ty, pc, blk);
   }
 
+  // PR #10088: A CAS operand with a missing or out-of-range copy source, a
+  // self-reference, or a copy cycle must display __hex_unknown. Inspect the
+  // full chain because follow_copies() stops at malformed and narrowing copies
+  // or its hop limit. Render valid operands from their original IDs.
+  // Regression: test_atomic_cas_fail_closed_and_diag in cpp/tests/test_ir_c_validate_native.cpp.
+  static bool atomic_cas_operand_valid(const IrInst* insts, uint32_t inst_count,
+                                       uint32_t cas_idx, uint32_t cur, bool require_gp_or_sp) {
+    uint32_t slow = cur;
+    uint32_t steps = 0u;
+    for (;;) {
+      if (cur == kNoVal || cur >= inst_count || cur == cas_idx || insts[cur].dead != 0u) return false;
+      const IrInst& inst = insts[cur];
+      if (require_gp_or_sp && inst.reg_class != REG_CLASS_GP && inst.reg_class != REG_CLASS_SP) return false;
+      if (inst.op != OP_COPY) return true;
+      const uint32_t next = inst.src0;
+      if (next == kNoVal || next >= inst_count || next == cur) return false;
+      cur = next;
+      ++steps;
+      if ((steps & 1u) == 0u) {
+        slow = insts[slow].src0;
+        if (cur == slow) return false;
+      }
+    }
+  }
+
   // Guard LANE3-ATOMIC-CAS-001 (baseline 39f0a3ea):
   // Admit OP_ATOMIC_CAS to recompile-clean C11/GNU __atomic_compare_exchange_n
   // only when reg_class, subop, access width, ordering flags, signedness hint,
@@ -1479,26 +1504,8 @@ struct LoweringCtx {
       bytes = static_cast<uint8_t>(ins.width / 8u);
     }
     const uint32_t srcs[3] = {ins.src0, ins.src1, ins.src2};
-    for (uint32_t k = 0u; k < 3u; ++k) {
-      // Walk past follow_copies()'s 16-hop cap and HEX-AUD-010 narrowing stops
-      // (without modifying emission) so deep/cyclic/dangling copy chains fail closed
-      // while valid width-32 narrowing OP_COPY operands stay admitted.
-      uint32_t cur = srcs[k];
-      uint32_t slow = cur;
-      uint32_t steps = 0u;
-      for (;;) {
-        if (cur == kNoVal || cur >= inst_count || cur == idx || insts[cur].dead != 0u) return false;
-        if (insts[cur].reg_class != REG_CLASS_GP && insts[cur].reg_class != REG_CLASS_SP) return false;
-        if (insts[cur].op != OP_COPY) break;
-        const uint32_t next = insts[cur].src0;
-        if (next == kNoVal || next >= inst_count || next == cur) return false;
-        cur = next;
-        ++steps;
-        if ((steps & 1u) == 0u) {
-          slow = insts[slow].src0;
-          if (cur == slow) return false;
-        }
-      }
+    for (uint32_t src : srcs) {
+      if (!atomic_cas_operand_valid(insts, inst_count, idx, src, /*require_gp_or_sp=*/true)) return false;
     }
     if (out_bytes) *out_bytes = bytes;
     return true;
@@ -1514,9 +1521,8 @@ struct LoweringCtx {
     const CType ty = resolve_inst_ctype(*builder, insts, inst_count, idx, types, call_abi, false);
     if (unhandled_op_count) ++*unhandled_op_count;
     auto diag_operand = [&](uint32_t raw_id) -> CExpr* {
-      const uint32_t id = follow_copies(insts, inst_count, raw_id);
-      if (id == kNoVal || id >= inst_count || insts[id].dead != 0u || id == idx ||
-          depth + 1u >= kMaxExprBuildDepth) {
+      if (depth + 1u >= kMaxExprBuildDepth ||
+          !atomic_cas_operand_valid(insts, inst_count, idx, raw_id, /*require_gp_or_sp=*/false)) {
         return builder->make_var(hex::StringView("__hex_unknown", 13u), CType::unknown(), pc, blk);
       }
       return build_val_expr(raw_id, depth + 1u);

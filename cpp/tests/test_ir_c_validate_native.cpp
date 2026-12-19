@@ -837,21 +837,41 @@ static void test_atomic_cas_fail_closed_and_diag() {
     assert(res.ok && res.unhandled_op_count != 0u && !validate_ir_v2_c_output(res).ok);
     assert(!contains(res.printed, "__atomic_compare_exchange_n"));
   }
-  // 2-hop OP_COPY cycle must fail closed (no infinite loop).
-  {
+  // PR #10088: Broken copy chains fail closed and leave the compare operand unknown.
+  // The 32-bit copy checks a dangling source hidden behind a narrowing conversion.
+  struct BrokenCopyCase {
+    uint8_t width;
+    uint32_t src;
+    uint32_t next_src;
+  };
+  const BrokenCopyCase broken_copies[] = {
+      {64u, kNoVal, 1u},  // Missing source.
+      {64u, 6u, 1u},      // Past the last instruction, inside inst_cap.
+      {64u, 4u, 1u},      // Self-reference.
+      {64u, 5u, 4u},      // Two-copy cycle.
+      {32u, 5u, kNoVal},  // Dangling source after a narrowing copy.
+  };
+  bool copy_diagnostics_ok = true;
+  for (const auto& broken : broken_copies) {
     IrInst insts[8]{};
     make_cas_base(insts);
-    insts[4] = mk_inst(OP_COPY, 64u, 0u, 0x9200u);
+    insts[4] = mk_inst(OP_COPY, broken.width, 0u, 0x9200u);
     insts[4].reg_class = REG_CLASS_GP;
-    insts[4].src0 = 5u;
+    insts[4].src0 = broken.src;
     insts[5] = mk_inst(OP_COPY, 64u, 0u, 0x9204u);
     insts[5].reg_class = REG_CLASS_GP;
-    insts[5].src0 = 4u;
+    insts[5].src0 = broken.next_src;
     insts[3].src1 = 4u;
     const auto res = run_cas_big(insts, 6u, 8u, 3u);
     assert(res.ok && res.unhandled_op_count != 0u && !validate_ir_v2_c_output(res).ok);
     assert(!contains(res.printed, "__atomic_compare_exchange_n"));
+    if (!contains(res.printed, "__hex_atomic_cas(19, 8, 64, 0, a1, __hex_unknown, a3)")) {
+      std::fprintf(stderr, "CAS diagnostic for copy sources %u and %u:\n%s\n",
+                   broken.src, broken.next_src, res.printed.text);
+      copy_diagnostics_ok = false;
+    }
   }
+  assert(copy_diagnostics_ok);
   // HEX-AUD-010 valid width-32 narrowing OP_COPY of 64-bit param remains admitted.
   {
     IrInst insts[8]{};
