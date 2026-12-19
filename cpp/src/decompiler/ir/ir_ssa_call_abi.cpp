@@ -7026,6 +7026,61 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       return converted == 3u;
     };
+    // #10016 (4470), test_resume_saved_triples. Use the FP bank only
+    // when both doubles are copied immediately out of the same BLR into
+    // saved D registers. No GP result, wide or mixed precision consumer.
+    auto saved_doubles = [&](uint32_t producer) {
+      const auto& call = fn.insts[producer];
+      if (call.op != OP_ICALL || live_used[producer] || call.pc < fn.base_addr ||
+          call_has_live_clobber(producer, REG_CLASS_GP, 1u, 3u) || fn.word_count < 3u ||
+          (call.pc - fn.base_addr) / 4u > fn.word_count - 3u) return false;
+      const auto* seq = fn.dec + (call.pc - fn.base_addr) / 4u;
+      if (seq[0].kind != DEC_BLR || seq[1].rd == seq[2].rd) return false;
+      uint32_t mask = 0u;
+      for (uint32_t i = producer + 1u; i < fn.num_insts; ++i) {
+        const auto& cl = fn.insts[i];
+        if (cl.op != OP_CALL_CLOBBER || cl.src0 != producer || cl.dead ||
+            cl.subop != CLOBBER_FULL || cl.reg_class != REG_CLASS_VEC || !live_used[i]) continue;
+        if (cl.imm > 1u) return false;
+        const auto& d = seq[1u + cl.imm];
+        if (d.kind != DEC_FP_MOV || d.flags != DEC_FLAG_FP_SIMD || d.subop ||
+            d.rn != cl.imm || d.width != 64u || d.rd > 15u ||
+            !(seen_saved_fp_regs & (1u << d.rd))) return false;
+        for (uint32_t j = i + 1u; j < fn.num_insts; ++j) {
+          const auto& u = fn.insts[j];
+          if (u.dead || u.op == OP_NOP || (u.op == OP_PHI && !phi_live[j])) continue;
+          if (u.src1 == i || u.src2 == i) return false;
+          if (u.op == OP_PHI) {
+            if (!fn.phi_args || u.phi_off > fn.num_phi_args ||
+                u.phi_cnt > fn.num_phi_args - u.phi_off) return false;
+            for (uint32_t t = 0u; t < u.phi_cnt; ++t)
+              if (fn.phi_args[u.phi_off + t].val == i) return false;
+          }
+          if ((u.op == OP_CALL || u.op == OP_ICALL || u.op == OP_TAILCALL) && u.call_arg_cnt) {
+            if (!fn.call_args || u.call_arg_off > fn.num_call_args ||
+                u.call_arg_cnt > fn.num_call_args - u.call_arg_off) return false;
+            for (uint32_t t = 0u; t < u.call_arg_cnt; ++t)
+              if (fn.call_args[u.call_arg_off + t] == i) return false;
+          }
+          if (u.src0 != i) continue;
+          if (u.op != OP_FP_MOV || u.subop != FP_MOV_REG || u.width != 64u ||
+              u.pc != d.pc || u.block != call.block) return false;
+          mask |= 1u << cl.imm;
+        }
+      }
+      return mask == 3u;
+    };
+    uint32_t double_source = kNoVal;
+    uint32_t saved_triple_mask = 0u;
+    if (has_any_tailcall && !allow_joined_without_gap && fp_pair_count && reads_entry_x20) {
+      for (uint32_t c = 0u; c < k; ++c) {
+        const auto id = sites[c].call_inst_id;
+        if (saved_doubles(id)) {
+          if (double_source != kNoVal) return 0u;
+          double_source = id;
+        }
+      }
+    }
     // #10016 (R13 G2 / R15 W2C, test_resumable_frame_general_r13_g2_vec_tracking):
     // Track need_hi64 so callee-saved CLOBBER_KEEP_LO64 (v8..v15) is traversed only
     // for <=64-bit consumers (failing closed on 128-bit consumers), allow materialized
@@ -7080,7 +7135,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             if (valid_call && ci.reg_class == REG_CLASS_VEC && ci.imm <= 1u &&
                 live_used[cur_n.id] && !live_used[ci.src0] &&
                 !call_has_live_clobber(ci.src0, REG_CLASS_GP, 1u, 3u) &&
-                (ci.imm == 0u || captured_scalar_pair(ci.src0, cur_n.id))) {
+                (ci.imm == 0u || ci.src0 == double_source || captured_scalar_pair(ci.src0, cur_n.id))) {
               continue;
             }
             if (valid_call && ci.reg_class == REG_CLASS_GP && ci.imm >= 1u && ci.imm <= 3u &&
@@ -8013,6 +8068,32 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           if (ok_live_x20 || ok_dead_x20_load || receiver_add || dual_error || receiver_copy || mixed_phi) {
             plan[c].has_x20_val = true;
             plan[c].x20_val = x20v;
+          } else if (double_source != kNoVal && !is_tail && x20v < id) {
+            // #10016, test_resume_saved_triples. Reuse physical X20 only
+            // when the last call of every incoming edge already bound it.
+            auto bound = [&](uint32_t b, uint32_t val) {
+              for (uint32_t j = c; j > 0u; --j) {
+                const auto prev = sites[j - 1u].call_inst_id;
+                if (fn.insts[prev].block != b) continue;
+                return scratch.call_snap_by_inst[prev]->gp[20] == val &&
+                    (plan[j - 1u].has_x20_val || plan[j - 1u].keep_receiver);
+              }
+              return false;
+            };
+            if (!bound(v.block, x20v)) {
+              const auto& phi = fn.insts[x20v];
+              if (phi.op != OP_PHI || phi.slot != kSlotX0 + 20u ||
+                  !fn.phi_args || phi.phi_cnt != 2u || phi.phi_off > fn.num_phi_args ||
+                  phi.phi_cnt > fn.num_phi_args - phi.phi_off) return 0u;
+              for (uint32_t j = 0u; j < phi.phi_cnt; ++j) {
+                const auto& arm = fn.phi_args[phi.phi_off + j];
+                if (!bound(arm.pred_blk, arm.val)) return 0u;
+              }
+            }
+            plan[c].keep_receiver = true;
+          } else if (double_source != kNoVal && is_tail) {
+            // The verified epilogue restores entry X20 before this branch.
+            if (x20v >= id || fn.insts[x20v].op != OP_MEM_LOAD) return 0u;
           } else {
             if (carrier_slot || mixed_receiver) return 0u;
             bool x20_dead_derived = false;
@@ -8194,6 +8275,39 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         // the intervening call replaced the register bank. Only capture a
         // full GP pair from an earlier direct producer in straight-line code.
         const auto& saved = fn.insts[gv];
+        // #10016, test_resume_saved_triples. A prior BL returned X0..X2.
+        // Consecutive copies into distinct preserved registers and the
+        // snapshot at this call prove the value even after another BL.
+        // X1 -> X1 needs the same reload as X2 -> X0.
+        if (double_source != kNoVal && r <= 2u && saved.op == OP_CALL_CLOBBER &&
+            saved.subop == CLOBBER_FULL && saved.reg_class == REG_CLASS_GP &&
+            saved.imm >= 1u && saved.imm <= 2u && saved.width == 64u &&
+            saved.src0 < gv && c && gv < sites[c - 1u].call_inst_id &&
+            fn.insts[sites[c - 1u].call_inst_id].block == v.block) {
+          const auto& prod = fn.insts[saved.src0];
+          const auto& mid = fn.insts[sites[c - 1u].call_inst_id];
+          if (prod.op != OP_CALL || prod.dead || prod.imm == fn.base_addr ||
+              mid.op != OP_CALL || mid.pc >= v.pc ||
+              (prod.block != v.block && (!fn.cfg.dom_tin || !fn.cfg.dom_tout ||
+                                         !fn.dominates(prod.block, v.block))) ||
+              prod.pc < fn.base_addr || fn.word_count < 4u ||
+              (prod.pc - fn.base_addr) / 4u > fn.word_count - 4u ||
+              call_has_live_clobber(saved.src0, REG_CLASS_VEC, 0u, 3u)) return 0u;
+          const auto* copy = fn.dec + (prod.pc - fn.base_addr) / 4u + 1u;
+          if (copy[0].kind == DEC_CBZ && copy[0].rd == 2u &&
+              (prod.pc - fn.base_addr) / 4u + 4u < fn.word_count) ++copy;
+          uint32_t used = 0u;
+          for (uint32_t j = 0u; j < 3u; ++j) {
+            const auto reg = copy[j].rd;
+            if (reg > 28u || !(seen_saved_regs & (1u << reg)) ||
+                !is_gp_move(copy[j], reg, j) || (used & (1u << reg))) return 0u;
+            used |= 1u << reg;
+          }
+          saved_triple_mask |= 1u << saved.imm;
+          plan[c].extra_gp_mask |= static_cast<uint8_t>(1u << r);
+          plan[c].extra_gp_vals[r] = gv;
+          continue;
+        }
         if (result_x1_offset && saved.dead && saved.op == OP_CALL_CLOBBER && saved.subop == CLOBBER_FULL &&
             saved.reg_class == REG_CLASS_GP && saved.imm == 1u && saved.width == 64u &&
             r <= 1u && fn.num_blocks == 1u && c >= 2u && v.op == OP_CALL &&
@@ -8363,6 +8477,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     const bool allow_two_call_icall_gap =
         non_trap_calls == 2u && !allow_joined_without_gap &&
         has_unresolved_gap && has_icall_site && !any_indirect_result_unknown;
+    if (double_source != kNoVal && (saved_triple_mask != 6u || !x20_receiver_mode ||
+        !has_any_x20_off || carrier_slot)) return 0u;
     if (receiver_copy && (!no_caller_stack || !x20_receiver_mode || !plan[0].has_x20_val ||
         !plan[0].icall_x8 || plan[0].gp_cnt != 1u || plan[0].vec_mask != 3u)) return 0u;
     // #10016, test_joined_cursor_store (3009). Two direct sites
@@ -8510,6 +8626,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     out->resume_x8_general = true;
     out->mixed_receiver = mixed_receiver;
+    out->resume_saved_doubles = double_source != kNoVal;
     out->resume_preserve_x21 = context_carrier != 0u;
     if (restore_saved_result) out->resume_result_x1_offset = result_x1_offset;
     out->resume_no_caller_stack = no_caller_stack;

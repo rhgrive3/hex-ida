@@ -215,6 +215,7 @@ struct SsaCallAbiTable {
   bool resume_general = false;  // Generalized stack-only AAPCS64 resumable frame.
   uint32_t resume_saved_gp = 0u;  // Bitmask of saved x19..x28 in prologue/epilogue.
   uint16_t resume_saved_off[10] = {};  // Entry-SP negative offset (F - sp_off) for x19..x28, 0 if unsaved.
+  bool resume_saved_doubles = false;  // #10016, test_resume_saved_triples.
   bool resume_x8_general = false;  // Generalized multi-pair resumable frame (x19..x28).
   bool resume_preserve_x21 = false;  // Reserve the second GP spill across both BLs.
   bool split_base_save = false;  // Second lane of the first GP pair is at SP+0.

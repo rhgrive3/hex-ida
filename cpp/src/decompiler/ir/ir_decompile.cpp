@@ -1319,8 +1319,9 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
     if (recompile && site.has_resume_x8) mark_live(site.resume_x8_val, true);
     // #10016, test_receiver_record_tail. Preserve the receiver load at
     // the original LDP, before any payload writes to the call frame.
-    if (recompile && table.count == 1u && site.has_resume_x20_val &&
-        site.resume_icall_target_is_x8) mark_live(site.resume_x20_val, true);
+    // #10016, test_resume_saved_triples: preserve each receiver at its load.
+    if (recompile && site.has_resume_x20_val &&
+        (table.resume_saved_doubles || (table.count == 1u && site.resume_icall_target_is_x8))) mark_live(site.resume_x20_val, true);
     if (recompile && site.resume_vec_mask) {
       for (uint32_t r = 0u; r < 8u; ++r) {
         if (site.resume_vec_mask & (1u << r)) mark_live(site.resume_vec_vals[r], true);

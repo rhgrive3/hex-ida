@@ -3188,9 +3188,10 @@ class CPrinter {
               t.custom_name == hex::StringView("hex_ret_gp3_t", 13u) ||
               t.custom_name == hex::StringView("hex_ret_gp4_t", 13u));
     };
-    auto is_f32x2_ret = [&](const CType& t) {
+    auto is_fp_pair_ret = [&](const CType& t) {
       return !t.ptr_depth && t.kind == CTYPE_CUSTOM &&
-             t.custom_name == hex::StringView("hex_ret_f32x2_t", 15u);
+             (t.custom_name == hex::StringView("hex_ret_f32x2_t", 15u) ||
+              t.custom_name == hex::StringView("hex_ret_f64x2_t", 15u));
     };
     if ((f.ret_type.kind != CTYPE_VOID || f.ret_type.ptr_depth != 0u) && !is_spillable(f.ret_type)) return false;
     uint32_t vis_gp_cnt = 0u, vis_fp_cnt = 0u;
@@ -3788,7 +3789,7 @@ class CPrinter {
           live.zero();
         if (!id) return reads(reads, rhs, live, 0u);
         if (lhs && (lhs_vi < 0 || (!is_spillable(lhs->type) && !is_gp2_ret(lhs->type) &&
-                                   !is_f32x2_ret(lhs->type))))
+                                   !is_fp_pair_ret(lhs->type))))
           return false;
         const auto& site = f.resume_sites[id - 1u];
         if (site.is_tail) {
@@ -4867,13 +4868,16 @@ class CPrinter {
           emit_c(" = (hex_ret_gp4_t){ "); field(0u); emit_c(", "); field(1u); emit_c(", ");
           field(2u); emit_c(", "); field(3u); emit_c(" };\n");
         } else if (raw_e == e && !lhs->type.ptr_depth && lhs->type.kind == CTYPE_CUSTOM &&
-                   lhs->type.custom_name == hex::StringView("hex_ret_f32x2_t", 15u)) {
-          // #10016: AAPCS64 HFA {float, float} returns in s0 (hex_bank[22]) and s1 (hex_bank[24]).
+                   (lhs->type.custom_name == hex::StringView("hex_ret_f32x2_t", 15u) ||
+                    lhs->type.custom_name == hex::StringView("hex_ret_f64x2_t", 15u))) {
+          // #10016, test_resume_saved_triples. Both HFAs use the low
+          // part of Q0 and Q1. Preserve the scalar bit pattern.
+          const auto bytes = lhs->type.custom_name == hex::StringView("hex_ret_f32x2_t", 15u) ? 4u : 8u;
           emit_c("__builtin_memcpy(&"); emit_expr(lhs, depth + 1u); emit_c(".f0, &");
-          field(22u); emit_c(", 4);\n");
+          field(22u); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
           emit_indent(indent);
           emit_c("__builtin_memcpy(&"); emit_expr(lhs, depth + 1u); emit_c(".f1, &");
-          field(24u); emit_c(", 4);\n");
+          field(24u); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
         } else if (raw_e == e && !lhs->type.ptr_depth && lhs->type.kind == CTYPE_FLOAT) {
           const uint32_t bytes = lhs->type.width_bits == 32u ? 4u : 8u;
           emit_c("__builtin_memcpy(&"); emit_expr(lhs, depth + 1u); emit_c(", &");
