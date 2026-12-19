@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "owner": "WO2",
-  "total": 296,
-  "fileCount": 139,
+  "total": 289,
+  "fileCount": 138,
   "files": {
     "js/agent/runtime.js": 2,
     "js/agent/tools-core.js": 2,
@@ -139,7 +139,6 @@
     "js/userscript/sandbox-storage.js": 2,
     "js/userscript/worker-assets.js": 1,
     "js/worker-data-in-code-fix.js": 1,
-    "js/worker-fixes-base.js": 7,
     "js/worker-fixes.js": 8,
     "js/worker-function-provenance-fix.js": 3,
     "js/worker-legacy.js": 11
