@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "wasm": {
-    "rawBytes": 4094192,
-    "gzip9Bytes": 1481258,
+    "rawBytes": 4097688,
+    "gzip9Bytes": 1482281,
     "gzipVarianceNote": "±0.5% across zlib versions",
     "exports": 310,
     "imports": 0
