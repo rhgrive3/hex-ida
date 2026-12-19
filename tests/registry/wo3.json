@@ -5,21 +5,17 @@
       "path": "tests/accuracy-merge.mjs",
       "runner": "node-script",
       "lane": "pr-full",
-      "knownFailing": {
-        "reason": "exit=2",
-        "owner": "WO-3",
-        "expires": "2026-12-31"
-      }
+      "args": [
+        "--self-test"
+      ]
     },
     {
       "path": "tests/accuracy-pseudoc-shard-merge.mjs",
       "runner": "node-script",
       "lane": "pr-full",
-      "knownFailing": {
-        "reason": "exit=2",
-        "owner": "WO-3",
-        "expires": "2026-12-31"
-      }
+      "args": [
+        "--self-test"
+      ]
     },
     {
       "path": "tests/accuracy-pinpoint-parallel.test.mjs",

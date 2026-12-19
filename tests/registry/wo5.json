@@ -117,13 +117,7 @@
     {
       "path": "tests/issue-2382-swift-completeness.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-5",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-2390-chained-bind-ordinal.mjs",
@@ -993,13 +987,7 @@
     {
       "path": "tests/metadata-rust.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-5",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/objc-issue-2392-indirect-selector.mjs",

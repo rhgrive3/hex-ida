@@ -225,7 +225,10 @@ export function selectEntries({
 
 export function commandForEntry(entry) {
   if (entry.runner === 'node-test') return { cmd: process.execPath, args: ['--test', entry.path] };
-  if (entry.runner === 'node-script') return { cmd: process.execPath, args: [entry.path] };
+  if (entry.runner === 'node-script') {
+    const extra = Array.isArray(entry.args) ? entry.args : [];
+    return { cmd: process.execPath, args: [entry.path, ...extra] };
+  }
   if (entry.runner === 'cpp-native') {
     return { cmd: process.execPath, args: ['scripts/run-cpp-native-tests.mjs', '--filter', path.basename(entry.path)] };
   }
