@@ -24,6 +24,8 @@ struct JoinedReturnWrites {
   uint32_t paired_x1 = kNoVal;
   uint32_t updated_x0 = kNoVal;
   uint32_t restore_x1_call = kNoVal;
+  uint32_t stack_q = kNoVal;
+  uint32_t nullable_x0 = kNoVal;
   bool saw_x0_zero = false;
   static constexpr uint32_t kCapacity = 16u;
   uint32_t ids[kCapacity];
@@ -172,7 +174,8 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   // in-function SSA provenance with no unwritten OP_CALLEE_SAVED or
   // OP_CALL_CLOBBER root (preserving R15 Neg 6 unwritten-x19 rejection).
   auto has_proven_load_base = [&](uint32_t blk, uint64_t load_pc,
-                                 uint32_t* q_id = nullptr, uint32_t vec_width = 128u) -> bool {
+                                 uint32_t* q_id = nullptr, uint32_t vec_width = 128u,
+                                 uint32_t* gp_id = nullptr) -> bool {
     uint32_t load_id = kNoVal;
     for (uint32_t k = 0u; k < fn.num_insts; ++k) {
       const auto& ins = fn.insts[k];
@@ -186,8 +189,24 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
     }
     if (load_id == kNoVal) return false;
     if (q_id) *q_id = load_id;
+    if (gp_id) *gp_id = load_id;
     const uint32_t addr_id = fn.insts[load_id].src0;
     if (addr_id >= fn.num_insts) return false;
+    // #10016 (3218), test_joined_nullable_stack_copy. Only the frame
+    // base itself can supply this Q load. Verify the same offset against
+    // the ABI planner's X8 result location after call materialization.
+    if (q_id && vec_width == 128u && joined_writes) {
+      const auto& addr = fn.insts[addr_id];
+      if (!addr.dead && addr.reg_class == REG_CLASS_SP && addr.op == OP_ADD &&
+          addr.src0 < fn.num_insts && addr.src1 < fn.num_insts) {
+        const auto& base = fn.insts[addr.src0];
+        const auto& off = fn.insts[addr.src1];
+        if (base.op != OP_PARAM || base.reg_class != REG_CLASS_SP ||
+            off.op != OP_CONST || joined_writes->stack_q != kNoVal) return false;
+        joined_writes->stack_q = load_id;
+        return true;
+      }
+    }
     uint32_t q[64];
     uint32_t vis[64];
     uint32_t qh = 0u, qt = 0u, vc = 0u;
@@ -516,6 +535,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           // preserves SSA X0 via forward_joined_result_keep_x0. Reject x1..x7
           // dests, writeback, non-64-bit, unproven/clobbered bases, or FP/SIMD.
           if (d.rd == 0u) {
+            uint32_t gp_id = kNoVal;
             // #10016, test_joined_indexed_null. Prove the entire
             // address, including the loop-carried byte offset. Keep the
             // live X0 value tested by the immediately following CBZ.
@@ -525,7 +545,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                 !fn.dec[i].rd && fn.dec[i].width == 64u;
             const bool ok_base = (d.rn == 31u || d.rn == 29u ||
                                   ((d.rn <= 7u || (d.rn >= 19u && d.rn <= 28u)) &&
-                                   has_proven_load_base(b, d.pc)));
+                                   has_proven_load_base(b, d.pc, nullptr, 0u, &gp_id)));
             const bool ok_mode = (indexed_null || d.addr_mode == ADDR_UNSIGNED_OFFSET ||
                                   d.addr_mode == ADDR_UNSCALED);
             // #10016 (R14 H3 / R15 Role L / R16 Role R):
@@ -556,6 +576,19 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                 fn.dec[i].kind == DEC_CBZ && fn.dec[i].rd == 0u &&
                 fn.dec[i].width == 64u;
             saw_x0_load = true;
+            // #10016 (3218). On the call-free pre-prologue exit X0
+            // must remain untouched. Mirror this nullable load where it
+            // executes, so a later call still supersedes it on its arm.
+            if (joined_writes && pre_prol_guard[0] && checked_reload && ok_x0_test &&
+                i >= fn.blk_start[b] + 2u && fn.dec[i - 2u].kind == DEC_BL &&
+                fn.dec[i].target_idx < fn.word_count &&
+                fn.dec[fn.dec[i].target_idx].kind == DEC_MEM_LOAD &&
+                fn.dec[fn.dec[i].target_idx].rn == 31u &&
+                fn.dec[fn.dec[i].target_idx].width == 128u) {
+              if (joined_writes->nullable_x0 != kNoVal || gp_id == kNoVal) return false;
+              joined_writes->nullable_x0 = gp_id;
+              break;
+            }
             saw_entry_field_compare |= entry_compare;
             saw_checked_reload |= checked_reload;
             all_field_loads_guarded &= entry_compare || checked_reload;
@@ -766,6 +799,11 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   if (out_reaches_entry) *out_reaches_entry = hit_entry;
   if (out_has_bare_x0_load) *out_has_bare_x0_load = saw_bare_x0_load;
   else if (saw_bare_x0_load && !saw_blr) return false;
+  if (joined_writes && (joined_writes->stack_q != kNoVal || joined_writes->nullable_x0 != kNoVal)) {
+    if (!saw_early_ret || joined_writes->stack_q == kNoVal ||
+        joined_writes->nullable_x0 == kNoVal || joined_writes->updated_x0 != kNoVal ||
+        (out_replaces_x0 && *out_replaces_x0)) return false;
+  }
   if (saw_early_ret) {
     if (!out_has_early_ret || (out_replaces_x0 && *out_replaces_x0)) return false;
     *out_has_early_ret = true;
@@ -1842,6 +1880,32 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                                                fn.dec[offset / 4u].rd);
         if (writes[id] && writes[id] != tag) return reject_opaque();
         writes[id] = tag;
+      }
+      if (joined_writes.nullable_x0 != kNoVal) {
+        const auto id = joined_writes.nullable_x0;
+        const auto& load = fn.insts[id];
+        const auto& vec = fn.insts[joined_writes.stack_q];
+        const auto& addr = fn.insts[vec.src0];
+        const uint64_t frame_off = fn.insts[addr.src1].imm;
+        const uint64_t index = (load.pc - fn.base_addr) / 4u;
+        if (load.dead || writes[id] || index == 0u || index + 1u >= fn.word_count ||
+            !fn.cfg.dom_tin || !fn.cfg.dom_tout || !fn.dominates(load.block, vec.block) ||
+            fn.dec[index + 1u].target_idx != (vec.pc - fn.base_addr) / 4u ||
+            frame_off != 0u - static_cast<uint64_t>(table.resume_bytes)) return reject_opaque();
+        for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
+          if (table.resume_pair_offs[p] < 16u) return reject_opaque();
+        for (uint32_t p = 0u; p < table.resume_fp_pair_count; ++p)
+          if (table.resume_fp_pair_offs[p] < 16u) return reject_opaque();
+        bool result_slot = false;
+        for (uint32_t j = 0u; j < table.count; ++j) {
+          const auto& site = table.sites[j];
+          if (site.call_inst_id < fn.num_insts &&
+              fn.insts[site.call_inst_id].pc == fn.dec[index - 1u].pc &&
+              site.resume_has_x8_offset && static_cast<uint64_t>(site.resume_x8_offset) == frame_off)
+            result_slot = true;
+        }
+        if (!result_slot) return reject_opaque();
+        writes[id] = 0x70u;
       }
       if (joined_writes.paired_x1 != kNoVal) {
         const uint32_t id = joined_writes.paired_x1;

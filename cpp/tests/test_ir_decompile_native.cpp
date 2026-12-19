@@ -8777,7 +8777,67 @@ static void test_joined_double_copy() {
   reject(42u, 0xfd400620u);  // Unproven D load base.
 }
 
+// #10016 (3218): preserve incoming X0 on the direct exit and the stack copy on cleanup.
+static void test_joined_nullable_stack_copy() {
+  uint32_t words[] = {
+      // Early return and frame.
+      0xb4000401u, 0xd102c3ffu, 0xa90667fau, 0xa9075ff8u, 0xa90857f6u,
+      0xa9094ff4u, 0xa90a7bfdu, 0x910283fdu,
+      // Keep destination in X23, alternate call returns directly.
+      0xaa0103f3u, 0xaa0003f7u, 0x1e2703e0u, 0xb4000062u, 0x94000060u,
+      0x1400000du,
+      // Produce the stack value via X8.
+      0x910003e8u, 0x52800041u, 0xaa0003e2u, 0x940000a0u,
+      // Guard old X0 and release if non-null.
+      0xf9401ee0u, 0xb4000060u, 0xf90022e0u, 0x94000090u,
+      // Load Q0 and copy to the destination.
+      0x3dc003e0u, 0x3c8382e0u, 0xf9400be8u, 0xf90026e8u,
+      // Restore all saves.
+      0xa94a7bfdu, 0xa9494ff4u, 0xa94857f6u, 0xa9475ff8u, 0xa94667fau,
+      0x9102c3ffu, 0xd65f03c0u,
+  };
+  auto run = [&](bool expect_ok) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "joined_nullable_stack_copy";
+    in.name_len = sizeof("joined_nullable_stack_copy") - 1u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!expect_ok) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(status == HEX_OK && res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    const auto load = c.find("hex_bank[0] = (uint64_t)v");
+    const auto copy = c.find("__builtin_memcpy(&hex_bank[22], &v");
+    CHECK(load != std::string::npos && copy != std::string::npos && load < copy);
+    CHECK(c.find("2: ldp x0,x1,[sp]") != std::string::npos);
+    CHECK(c.find("hex_bank[8] = (uint64_t)(stack_frame + 0)") != std::string::npos);
+  };
+  run(true);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    run(false);
+    words[at] = saved;
+  };
+  reject(14u, 0x910043e8u);  // X8 points to a different stack slot.
+  reject(18u, 0xf9401f60u);  // Unknown X27 as the old field base.
+  reject(19u, 0xb4000061u);  // CBZ tests X1.
+  reject(22u, 0x3dc007e0u);  // Reload a different stack slot.
+  reject(23u, 0xd503201fu);  // Missing Q store.
+}
+
 int main() {
+  test_joined_nullable_stack_copy();
   test_joined_double_copy();
   test_guarded_gp_tags();
   test_joined_indexed_null();
