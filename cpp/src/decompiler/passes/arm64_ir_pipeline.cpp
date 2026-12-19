@@ -33,6 +33,65 @@ static inline bool is_ident_char(char c) {
          (c >= '0' && c <= '9') || c == '_';
 }
 
+// #10016, test_resume_outgoing_error. A receiver update may return either
+// entry X21 or an allocated error. Identify the physical call chain before
+// SSA merges the two paths. The ABI pass separately verifies the snapshots,
+// the X19 reaching definitions, the frame, and every edge to the return.
+static bool infer_error_transfer(const uint32_t* words, uint32_t n, uint64_t base,
+                                 hex::decompiler::ir::ErrorTransfer* out) {
+  using namespace hex::decompiler::ir;
+  if (n < 16u || words[1] != 0xa9017bfdu || words[2] != 0x910043fdu) return false;
+  uint32_t calls[4]{}, count = 0u, restore = n, save = n;
+  for (uint32_t i = 3u; i < n; ++i) {
+    const uint32_t word = words[i];
+    if ((word >> 26u) == 0x25u) {  // BL
+      if (count == 4u) return false;
+      calls[count++] = i;
+    }
+    if (word == 0xaa1503f3u) {  // mov x19,x21
+      if (save != n) return false;
+      save = i;
+    }
+    if (word == 0xaa1303f5u) {  // mov x21,x19
+      if (restore != n) return false;
+      restore = i - 1u;
+    }
+  }
+  if (count != 4u || restore > n - 5u || save >= calls[3] ||
+      calls[3] + 1u != restore || calls[2] + 1u >= calls[3] ||
+      words[calls[1] + 1u] != 0xaa0003f3u || words[calls[2] - 1u] != 0xaa0003f5u)
+    return false;
+
+  // Reject entry into the middle of the allocation/notification sequence.
+  // In particular a jump over the payload store can leave X0 and X21 equal
+  // at the call but notify the runtime with an uninitialized payload.
+  bool payload = false, updates_receiver = false;
+  for (uint32_t i = 3u; i < n; ++i) {
+    DecInsn d{};
+    if (!decode_arm64_word(words[i], base + 4ull * i, base, n, &d)) return false;
+    if (d.kind == DEC_MEM_STORE && d.rn == 20u) updates_receiver = true;
+    if (i > calls[1] && i < calls[2] && d.kind == DEC_MEM_STORE &&
+        d.rn == 1u && d.addr_mode == ADDR_UNSIGNED_OFFSET) payload = true;
+    if (i == calls[2] + 1u && (d.kind != DEC_B || d.target_idx != restore)) return false;
+    switch (d.kind) {
+      case DEC_BR: case DEC_BLR: case DEC_B_TAIL: return false;
+      case DEC_RET:
+        if (i != restore + 4u) return false;
+        break;
+      case DEC_B: case DEC_B_COND: case DEC_TBZ: case DEC_TBNZ: case DEC_CBZ: case DEC_CBNZ:
+        if (d.target_idx < 3u || d.target_idx >= n ||
+            (d.target_idx > calls[0] && d.target_idx <= calls[2] + 1u) ||
+            (d.target_idx > restore && d.target_idx <= restore + 4u))
+          return false;
+        break;
+      default: break;
+    }
+  }
+  if (!payload || !updates_receiver) return false;
+  *out = {save, calls[1], calls[2], restore};
+  return true;
+}
+
 static inline bool is_swift_abi_symbol_name(const char* name, uint32_t len) {
   if (!name || len < 2u) return false;
   if (name[0] == '$' && (name[1] == 's' || name[1] == 'S' || name[1] == 'e')) return true;
@@ -391,6 +450,12 @@ static HexStatus try_emit_arm64_ir_pipeline_impl(
   v2_in.emit_unk_extern_decls = true;
   v2_in.output_intent = (emit_flags & HEX_EMIT_FLAG_RECOMPILE_C) != 0u
       ? decltype(v2_in.output_intent)::Recompile : decltype(v2_in.output_intent)::Display;
+
+  hex::decompiler::ir::ErrorTransfer transfer{};
+  if (v2_in.output_intent == hex::decompiler::ir::IrV2OutputIntent::Recompile &&
+      abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 && !uctx_ptr &&
+      infer_error_transfer(words, word_count, base_addr, &transfer))
+    v2_in.error_transfer = &transfer;
 
   const size_t emit_mark = emit_arena.used();
   hex::decompiler::ir::IrV2Result v2_res{};

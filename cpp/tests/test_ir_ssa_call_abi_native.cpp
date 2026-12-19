@@ -4,6 +4,7 @@
 // emitted for the defining ARM64 word (located by its pc), not "any non-kNoVal".
 
 #include <cassert>
+#include "engine_runtime.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -9607,6 +9608,127 @@ original:
   }
 }
 
+// #10016 (2962). X20 is an unchanged receiver. The success edge preserves
+// the incoming X21 in X19 and the error edge publishes the allocator's X0
+// in both registers. Either callee can overwrite X21 before returning.
+static void test_resume_outgoing_error() {
+  for (unsigned mode = 0u; mode < 7u; ++mode) {
+    uint32_t words[] = {
+        0xa9be4ff6u, 0xa9017bfdu, 0x910043fdu, // save X22/X19 and FP/LR
+        0xf9400288u, 0xb40000a8u,               // ldr x8,[x20]; cbz x8,error
+        0xaa1503f3u, 0xaa0803f6u, 0xf9000688u, // save X21, copy receiver field
+        0x1400000du, enc_bl(64), enc_mov_x(1u, 0u),
+        enc_movz(0u, 11u), enc_movz(2u, 0u), 0x52800003u,
+        enc_bl(64), enc_mov_x(19u, 0u), 0x52800028u,
+        0x39000028u, enc_mov_x(21u, 0u), enc_bl(64), // strb w8,[x1]; publish
+        0x14000002u, enc_bl(64), enc_mov_x(0u, 22u),
+        enc_mov_x(21u, 19u), 0xa9417bfdu, 0xa8c24ff6u, enc_ret()
+    };
+    if (mode == 1u) words[5] = enc_mov_x(19u, 20u);  // wrong carrier input
+    if (mode == 2u) words[15] = enc_mov_x(19u, 1u); // not the allocator's X0
+    if (mode == 3u) words[18] = enc_mov_x(21u, 1u); // publishes a different value
+    if (mode == 4u) words[23] = enc_mov_x(21u, 22u); // wrong restore
+    if (mode == 5u) words[7] = enc_mov_x(20u, 8u); // changes the receiver
+    if (mode == 6u) words[8] = 0x1400000eu; // skips success call
+    // The low-level untyped ABI path still lacks the physical transfer
+    // analysis. Even the intact fixture must be rejected without it.
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "throw_once";
+    in.name_len = 10u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    CHECK(decompile_arm64_ir_v2(out, scratch, in, &r) == HEX_ERR_UNSUPPORTED);
+    CHECK(hex_engine_init() == HEX_OK);
+    CHECK(hex_engine_decompile_set_abi_profile(0u) == HEX_OK);
+    const HexStatus st = hex_engine_decompile_arm64(
+        words, in.word_count, kBase, in.name, in.name_len, HEX_EMIT_FLAG_RECOMPILE_C);
+    if (mode) {
+      CHECK(st == HEX_ERR_UNSUPPORTED);
+      CHECK(hex_engine_decompile_get_text_len() == 0u);
+      continue;
+    }
+    CHECK(st == HEX_OK);
+    const char* text = hex_engine_decompile_get_text_ptr();
+    CHECK(text && std::strstr(text, "mov x21,x0"));
+    run_entry_probe(text, R"asm(
+.text
+.globl _start, sub_100124, sub_100138, sub_10014C, sub_100154
+_start:
+  sub sp,sp,#32
+  mov x20,sp
+  mov x19,#19
+  mov x21,#71
+  mov x22,#63
+  mov x9,#97
+  stp x9,xzr,[sp]
+  str xzr,[sp,#16]
+  bl throw_once
+  cmp x0,#97
+  b.ne fail
+  cmp x21,#71
+  b.ne fail
+  ldr x9,[sp,#8]
+  cmp x9,#97
+  b.ne fail
+  str xzr,[sp]
+  bl throw_once
+  cmp x0,#63
+  b.ne fail
+  cmp x21,#173
+  b.ne fail
+  cmp sp,x20
+  b.ne fail
+  cmp x19,#19
+  b.ne fail
+  cmp x22,#63
+  b.ne fail
+  ldr x9,[sp,#16]
+  cmp x9,#1
+  b.ne fail
+  mov x0,#0
+  b exit_probe
+sub_100124:
+  mov x0,#41
+  ret
+sub_100138:
+  cmp x1,#41
+  b.ne fail
+  mov x0,#173
+  add x1,x20,#16
+  ret
+sub_10014C:
+  cmp x0,#173
+  b.ne fail
+  cmp x21,x0
+  b.ne fail
+  cmp x19,x0
+  b.ne fail
+  ldrb w9,[x1]
+  cmp w9,#1
+  b.ne fail
+  mov x21,#17
+  ret
+sub_100154:
+  cmp x21,#71
+  b.ne fail
+  mov x21,#21
+  ret
+fail:
+  mov x0,#1
+exit_probe:
+  mov x8,#93
+  svc #0
+)asm", false, "sub_100124");
+  }
+}
+
 // #10016 (4426). A merged destination is either the address of the local
 // object or a pointer loaded from the same slot. The local arm additionally
 // reduces Q0 to one zero-extended byte. The next BL observes both writes.
@@ -18964,6 +19086,7 @@ int main() {
   test_resumable_stack_frame();
   test_stack_bridge_more_than_8_mixed_args();
   test_pure_noreturn_frame_record_stack_window();
+  test_resume_outgoing_error();
   test_resume_local_or_loaded_pointer();
   test_resume_recursive_public_entry();
   test_resumable_frame_general();

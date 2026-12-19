@@ -54,6 +54,7 @@ struct IrV2Inputs {
   bool (*read_mem)(void* user, uint64_t addr, uint32_t size, uint8_t* out) = nullptr;
   void* read_mem_user = nullptr;
   IrV2OutputIntent output_intent = IrV2OutputIntent::Display;
+  const ErrorTransfer* error_transfer = nullptr;
 };
 
 struct IrV2Result {

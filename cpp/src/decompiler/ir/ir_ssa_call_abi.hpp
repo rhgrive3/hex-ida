@@ -184,6 +184,15 @@ struct SsaCallBridgeOverrides {
   uint32_t gp_vals[8];   // SSA value ids for bits set in bridge_gp_override_mask.
 };
 
+// Word indices of a physical X21 transfer inferred by the ARM64 pipeline.
+// Absence means the untyped IR cannot presume a Swift error convention.
+struct ErrorTransfer {
+  uint32_t save;
+  uint32_t allocation;
+  uint32_t notification;
+  uint32_t restore;
+};
+
 struct SsaCallAbiTable {
   SsaCallSite* sites;
   uint32_t count;
@@ -209,6 +218,7 @@ struct SsaCallAbiTable {
   uint8_t error_carrier_slot = 0u;  // Saved GP bank slot carrying unsaved Swift X21.
   uint16_t resume_fp_depth = 0u;  // Nonzero for FP/LR below the GP save area.
   uint16_t resume_record_q_offset = 0u;  // Guarded receiver copy-back of X8 and Q0.
+  bool resume_outgoing_error = false;  // Publish the allocator result in X19/X21.
   uint32_t resume_result_x1_offset = 0u;  // Nonzero: second word of final SP-relative GP pair.
   bool resume_no_caller_stack = false;  // True when body never accesses caller stack (sp_off >= 0).
   uint8_t resume_pair_count = 0u;  // Number of callee-saved GP pairs below x29,x30 (0..5).
@@ -246,7 +256,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out,
                                      SsaCallAbiWorkStats* work = nullptr,
-                                     bool plan_guard_copy = true);
+                                     bool plan_guard_copy = true,
+                                     const ErrorTransfer* transfer = nullptr);
 
 // Populates `fn.call_args` and each call instruction's `call_arg_off` / `call_arg_cnt`
 // with all materialized argument pieces (sret x8, GP/FP/multi-reg pieces, resolved
