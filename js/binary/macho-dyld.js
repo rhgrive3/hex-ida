@@ -2,7 +2,7 @@ import { ensureMachOMetadataBudget } from './macho-budget.js';
 import { machoInstructionUnit } from './macho-instruction-unit.js';
 import { functionSeed } from './model.js';
 import { chainedPointerReservedBitsReason } from './macho-chained-pointer.js';
-import { authoritativeDyldSharedCacheBase } from '../apple/knowledge.js';
+import { authoritativeDyldSharedCacheBase } from '../apple/dyld-cache.js';
 
 const CHAINED_POINTER_SITES = new WeakMap();
 const CHAINED_POINTER_COVERAGE = new WeakMap();

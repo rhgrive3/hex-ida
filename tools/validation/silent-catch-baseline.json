@@ -1,8 +1,8 @@
 {
   "version": 1,
   "targetDir": "js",
-  "totalSilentCatches": 476,
-  "totalFilesWithSilentCatches": 211,
+  "totalSilentCatches": 469,
+  "totalFilesWithSilentCatches": 210,
   "files": {
     "js/agent/runtime.js": 2,
     "js/agent/tools-core.js": 2,
@@ -46,7 +46,6 @@
     "js/analysis/producer-wait.js": 1,
     "js/analysis/query/product-adapter.js": 3,
     "js/analysis/scoped-flow-projection.js": 1,
-    "js/analysis/semantic-function-base.js": 1,
     "js/analysis/semantic-function.js": 2,
     "js/analysis/shared-app-artifacts.js": 3,
     "js/analysis/signature/hexsig-auto-scanner.js": 2,
@@ -170,6 +169,7 @@
     "js/symbolic/verify/edge-feasibility.js": 2,
     "js/symbolic/verify/equivalence.js": 2,
     "js/symbols.js": 2,
+    "js/targets/abi/index.js": 1,
     "js/targets/abi/riscv-lp64.js": 1,
     "js/targets/architecture/arm64e/effects.js": 1,
     "js/targets/architecture/riscv64/decoded-instruction.js": 1,
@@ -211,7 +211,6 @@
     "js/userscript/sandbox-storage.js": 2,
     "js/userscript/worker-assets.js": 1,
     "js/worker-data-in-code-fix.js": 1,
-    "js/worker-fixes-base.js": 7,
     "js/worker-fixes.js": 8,
     "js/worker-function-provenance-fix.js": 3,
     "js/worker-legacy.js": 11

@@ -356,6 +356,8 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
       ? Boolean(archAdapter.isFrameOrLinkReg(reg))
       : reg === 29 || reg === 30;
 
+  // #9993, #10075 and #10091: reject invalid register widths before
+  // projection. The defaults match writeAbiLoc. See v6-track07-dirty-cone-recovery.test.mjs.
   const isValidWidthForKind = (kind, width) => {
     if (kind === ABI_LOC_KIND.GPR) return width === 1 || width === 2 || width === 4 || width === 8;
     if (kind === ABI_LOC_KIND.GPR_PAIR || kind === ABI_LOC_KIND.FPR_PAIR) return width === 8 || width === 16;
@@ -386,6 +388,10 @@ export function validateCustomAbiSpec(spec, archAdapter = null) {
     }
     if (kind === ABI_LOC_KIND.NONE) {
       return isArg ? { ok: false, reason: 'arg_loc_none_forbidden' } : { ok: true };
+    }
+    // #10091: do not coerce a malformed imported width (true becomes 1).
+    if (loc.byteWidth !== undefined && typeof loc.byteWidth !== 'number') {
+      return { ok: false, reason: 'invalid_byte_width' };
     }
     const width = resolveLocWidth(loc, kind);
     if (!Number.isInteger(width) || !isValidWidthForKind(kind, width)) {

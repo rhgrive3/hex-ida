@@ -84,7 +84,6 @@ import { productDescriptor } from './platform/product-descriptor.js';
 import { showFileInfo, showSections, showStructure } from './ui/panels/file.js';
 export { showFileInfo, showSections, showStructure };
 export { showJump, showSearch } from './ui/panels/navigation.js';
-export { showSettings } from './ui/panels/settings.js';
 
 /* ── 関数の一覧 ──────────────────────────────────────────── */
 

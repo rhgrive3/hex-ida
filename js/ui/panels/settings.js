@@ -1,6 +1,6 @@
 import { Sheet, el, button, list, groupRow, tapRow } from "../../ui.js";
 import { t, lang } from "../../i18n.js";
-import { showWelcome } from "../../panels.js";
+import { showWelcome } from "../../panels-base.js";
 
 export function showSettings(app) {
   const sheet = new Sheet(t("settings.title"));

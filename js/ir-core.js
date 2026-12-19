@@ -32,8 +32,10 @@ import {
   isCanonicalExactMemoryForwarding,
 } from './semantics/memoryssa/queries.js';
 import { ARM64_ARCHITECTURE } from './targets/architecture/index.js';
-import { resolveABIPlugin } from './targets/abi/index.js';
-import { semanticAbiAdapter } from './analysis/semantic-function-base.js';
+// Import semanticAbiAdapter from the shared ABI registry rather than
+// js/analysis/semantic-function-base.js to eliminate the ir-core -> analysis
+// cycle (regression ID: lane2-ir-core-abi-adapter-cycle).
+import { resolveABIPlugin, semanticAbiAdapter } from './targets/abi/index.js';
 import { observeProjectedOperationData, projectedStateTransitionCandidates, projectedConstantTransitionCandidate,
   projectedMemoryOperandTransitionCandidate } from './semantics/compat/semantic-ir-v2-to-v1.js';
 import { createProjectionIrObserver, PROJECTION_LIMITS } from './core/identity/live-data.js';

@@ -15,8 +15,7 @@ import {
   buildArm64EffectiveAddress,
   createArm64RegisterWrite,
 } from '../arm64/effects/addressing.js';
-import { ARM64E_PAUTH_KEYS } from './effects.js';
-import { arm64eEffectDataEndianness, arm64eEffectInstructionId, arm64eEffectMode, arm64eEffectOrigin } from './identity.js';
+import { ARM64E_PAUTH_KEYS, arm64eEffectDataEndianness, arm64eEffectInstructionId, arm64eEffectMode, arm64eEffectOrigin } from './identity.js';
 
 export const ARM64E_EFFECTS_MEMORY_SEMANTIC_VERSION = '2';
 

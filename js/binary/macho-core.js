@@ -4,7 +4,8 @@ import { chainedPointerSites, parseChainedImports, parseChainedBindingSites, par
 import { MACHO_METADATA_LIMITS, createMachOMetadataBudget, ensureMachOMetadataBudget, markMachOMetadataPartial } from './macho-budget.js';
 import { machoInstructionUnit } from './macho-instruction-unit.js';
 import { cpuName, subtypeBase, cpuArchName, sliceArchName, selectDefaultFatSlice, validateFatSlice, validateFatContainer, probePastEndArm64SliceSync, parseInnerMachOHeader } from './macho-fat.js';
-import { dyldCacheAuthority, malformedAppleCodeSignature, parseAppleCodeSignature } from '../apple/knowledge.js';
+import { dyldCacheAuthority } from '../apple/dyld-cache.js';
+import { malformedAppleCodeSignature, parseAppleCodeSignature } from '../apple/code-signature.js';
 import { deepFreeze } from '../core/identity/index.js';
 import { IncrementalSha256 } from '../cache/content-identity.js';
 import { getEngineMode, wasmSha256Hash } from '../core/hex-engine-bridge.js';
