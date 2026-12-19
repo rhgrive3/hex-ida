@@ -256,12 +256,14 @@ jobs:
           # Otherwise install only the exact packages, without recommends (no gate
           # uses llvm-18-dev or the clang runtime). Every binary is then run and
           # its version is checked before the job continues.
-          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18)
+          frozen_tools=(/usr/bin/clang-18 /usr/bin/clang++-18 /usr/bin/ld.lld-18 /usr/bin/llvm-objdump-18 /usr/bin/llvm-mc-18 /usr/bin/llvm-objcopy-18 /usr/bin/lldb-18)
+          cross_tools=(/usr/bin/aarch64-linux-gnu-gcc /usr/bin/qemu-aarch64 /usr/bin/qemu-riscv64)
           frozen_present() {
             local tool out
-            for tool in "${frozen_tools[@]}"; do
+            for tool in "${frozen_tools[@]}" "${cross_tools[@]}"; do
               [[ -x "$tool" ]] || return 1
             done
+            [[ -f /usr/aarch64-linux-gnu/include/stdio.h ]] || return 1
             out="$(/usr/bin/clang-18 --version 2>&1)" || return 1
             grep -Eq 'clang version 18[.]' <<<"$out"
           }
@@ -269,25 +271,56 @@ jobs:
             echo "Frozen LLVM 18 toolchain already present; skipping apt."
           else
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18
+            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           fi
           for tool in "${frozen_tools[@]}"; do
             out="$("$tool" --version 2>&1)" || { echo "::error::$tool does not run"; exit 1; }
             grep -Eq '(version|LLD) 18[.]' <<<"$out" || { echo "::error::$tool is not LLVM 18"; exit 1; }
             echo "$tool: $(grep -m1 -E 'version|LLD' <<<"$out")"
           done
+          for tool in "${cross_tools[@]}"; do
+            "$tool" --version
+          done
+          echo 'int main(void) { return 0; }' | aarch64-linux-gnu-gcc -x c - -o "$RUNNER_TEMP/registry-smoke"
+          qemu-aarch64 -L /usr/aarch64-linux-gnu "$RUNNER_TEMP/registry-smoke"
           {
             echo "CLANG=/usr/bin/clang-18"
             echo "CLANGXX=/usr/bin/clang++-18"
             echo "LD_LLD=/usr/bin/ld.lld-18"
             echo "LLVM_OBJDUMP=/usr/bin/llvm-objdump-18"
           } >> "$GITHUB_ENV"
+      # A7 attests the Git tree itself. The ordinary registry checkout receives
+      # generated artifacts and cannot provide that clean-source identity.
+      - name: Prepare clean source for the A7 proof
+        run: |
+          set -euo pipefail
+          source_root="$RUNNER_TEMP/registry-source"
+          git worktree add --detach "$source_root" HEAD
+          echo "HEX_REGISTRY_SOURCE_ROOT=$source_root" >> "$GITHUB_ENV"
       - name: Restore exact-head ephemeral registry projection
         if: needs.registry-wasm.outputs.rebuilt == 'true'
         uses: actions/download-artifact@v8
         with:
           name: registry-current-source-wasm
           path: .
+      # Runtime secrets and private build metadata must stay on the runner.
+      # Build only where needed, using the same LPT selection as the registry.
+      - name: Build userscript prerequisites for this shard
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          required="$(node --input-type=module -e '
+            import { selectEntries } from "./tools/validation/run-registry.mjs";
+            const entries = selectEntries({ lane: "pr-fast", shard: process.env.SHARD });
+            console.log(entries.some(e => e.needs?.includes("userscript-build")));
+          ')"
+          if [[ "$required" != false ]]; then
+            npm run userscript:build
+            test -s .runtime-build/runtime-secrets.js
+            test -s .runtime-build/standard-runtime.metafile.json
+            git restore --source=HEAD --worktree -- js/userscript/deployment-identity.generated.js
+          fi
       - name: Run registry lane pr-fast (shard ${{ matrix.shard }})
         run: node tools/validation/run-registry.mjs --lane pr-fast --shard ${{ matrix.shard }}/${{ strategy.job-total }} --json-out .cache/registry/pr-fast-${{ matrix.shard }}.json
       - name: Upload registry summary

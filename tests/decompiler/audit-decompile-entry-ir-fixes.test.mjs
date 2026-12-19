@@ -62,6 +62,8 @@ test('1. lowerArm64RawAssembly runs inside finalize before closePublicCOutput (d
     assert.match(text, /typedef\b.*\b(?:uint128|vector128)\b/, `${label} should emit 128-bit typedef:\n${text}`);
     assert.match(text, /\b(?:uint128|vector128)\s+v0\s*;/, `${label} should declare lowered v0 local:\n${text}`);
     assert.match(text, /\b(?:uint128|vector128)\s+v1\s*;/, `${label} should declare lowered v1 local:\n${text}`);
+    assert.match(text, /\*\(uint32 \*\)\(a1\) = v0;/, 'ADDV must store the low integer word');
+    assert.doesNotMatch(text, /\bfloat\b/, 'ADDV is an integer reduction even with an s destination');
     if (res.renderProvenance?.entries) {
       for (const entry of res.renderProvenance.entries) {
         if (entry?.lineIndex != null) {
@@ -73,6 +75,13 @@ test('1. lowerArm64RawAssembly runs inside finalize before closePublicCOutput (d
       }
     }
   }
+});
+
+test('ADDV integer storage must not turn ordinary scalar stores into integer writes', () => {
+  const { model, opts } = makeModel(['fadd s0, s0, s1', 'str s0, [x0]', 'ret']);
+  const text = renderLines(baseDecompile(model, { ...opts, forceLegacyDecompiler: true }));
+  assert.match(text, /\*\(float \*\)\(a1\) = a2;/);
+  assert.doesNotMatch(text, /\*\(uint32 \*\)/);
 });
 
 test('2. forceLegacyDecompiler and semanticIR: false run finalize() and closePublicCOutput()', () => {
@@ -124,10 +133,28 @@ test('3. ir-base buildIR does not shadow ir-public-base branchConstraints with s
   assert.equal(publicFacts.length, 1, 'ir-public-base must not be shadowed by ir-base _branchConstraints');
   assert.equal(publicFacts[0].taken.constant, 42n);
 
-  const pubIr = irFor(model, opts);
+  // 0x10010 is the fallthrough of the branch at 0x1000c. This edge
+  // collapses in the public CFG. Check it separately, then exercise both
+  // outcomes and the same rotated constant with a distinct taken target.
+  const collapsed = irFor(model, opts);
+  assert.ok(collapsed);
+  assert.equal(collapsed.instructions.some(i => i.op === OP.CBR), false);
+  assert.deepEqual(branchConstraints(collapsed), []);
+  const distinct = makeModel([
+    'mov w1, #0x80000001',
+    'ror w1, w1, #1',
+    'cmp w0, w1',
+    'b.eq #0x10014',
+    'nop',
+    'ret',
+  ]);
+  const pubIr = irFor(distinct.model, distinct.opts);
   const facts = branchConstraints(pubIr);
   assert.equal(facts.length, 1);
   assert.equal(facts[0].taken.constant, 0xc0000000n);
+  assert.equal(facts[0].taken.condition, '==');
+  assert.equal(facts[0].fallthrough.condition, '!=');
+  assert.equal(facts[0].fallthrough.constant, 0xc0000000n);
 });
 
 test('4. buildV2CompatFromLegacyModel skips data-only basic blocks without crashing to legacy fallback', () => {
@@ -218,7 +245,9 @@ test('6c. decompile-legacy emitLoop keeps headCond header body inside loop and o
   const res = legacyDecompile(model, { ...opts, name: 'head_cond_with_store' });
   const text = renderLines(res);
   assert.match(text, /while \(1\)/, `headCond with executable header body must use while (1):\n${text}`);
-  assert.match(text, /while \(1\)[\s\S]*\*\(uint64 \*\)\(a1\) = a2;[\s\S]*if \([^\n]*>=[^\n]*\) break;/, `header store & exit check must be inside loop:\n${text}`);
+  // x0 is loop-carried. Seeding once then updating x0 must also change
+  // the address of the next iteration's header store.
+  assert.match(text, /x0 = a1;\s+while \(1\)\s*\{\s*\*\(uint64 \*\)\(x0\) = a2;[\s\S]*if \(\(int64\)\(x0\) >= \(int64\)\(a3\)\) break;\s+x0 = x0 \+ 8;\s+\}/, `header store & exit check must be inside loop:\n${text}`);
   assert.doesNotMatch(text, /^\s*continue;\s*$/m, `must not emit redundant trailing continue:\n${text}`);
 
   // Pure compare header keeps idiomatic while (...) without trailing continue.
@@ -231,7 +260,8 @@ test('6c. decompile-legacy emitLoop keeps headCond header body inside loop and o
   ]);
   const pureRes = legacyDecompile(pureHead.model, { ...pureHead.opts, name: 'head_cond_pure' });
   const pureText = renderLines(pureRes);
-  assert.match(pureText, /while \(a1 < a2\)/, `pure compare header should stay while (a1 < a2):\n${pureText}`);
+  assert.match(pureText, /x0 = a1;/);
+  assert.match(pureText, /while \(\(int64\)\(x0\) < \(int64\)\(a2\)\)\s*\{\s+x0 = x0 \+ 1;\s+\}/, `pure compare header should compare the loop-carried value:\n${pureText}`);
   assert.doesNotMatch(pureText, /^\s*continue;\s*$/m, `pure headCond must not emit redundant trailing continue:\n${pureText}`);
 });
 

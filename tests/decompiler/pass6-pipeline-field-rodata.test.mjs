@@ -146,7 +146,7 @@ test('Fix 1: 4-byte untyped field store emits *(uint32_t *) instead of a1->field
   assert.doesNotMatch(enhanced.pseudocode, /\*\(uint32_t \*\)\(uintptr_t\)\(a1\)\+\+/, enhanced.pseudocode);
 });
 
-test('Fix 1: preserves ->field_N for 8-byte integer accesses, known struct pointers, fieldFor metadata, and phase8Optimize mode', () => {
+test('Fix 1: preserves ->field_N for 8-byte integer accesses, known struct pointers and fieldFor metadata, retaining load width in phase8Optimize mode', () => {
   const ptr = arg(1, 'x0', 64);
 
   // 8-byte integer load stays a1->field_0
@@ -173,12 +173,14 @@ test('Fix 1: preserves ->field_N for 8-byte integer accesses, known struct point
   );
   assert.equal(printExpression(buildExpressionForTesting(w4, fieldForState)), 'a1->hp');
 
-  // 4-byte load in phase8Optimize mode stays a1->field_20
+  // Without field evidence, a synthesized uint64 member would widen this load.
   const p8State = makeState(
     { values: [ptr, w4], instructions: [loadW4], args: new Map([['x0', ptr]]), blocks: [] },
     { opts: { phase8Optimize: true } },
   );
-  assert.equal(printExpression(buildExpressionForTesting(w4, p8State)), 'a1->field_20');
+  assert.equal(printExpression(buildExpressionForTesting(w4, p8State)), '*(uint32_t *)((uintptr_t)(a1) + 32)');
+  const p8StructState = makeState(structState.ir, { types: structState.types, opts: { phase8Optimize: true } });
+  assert.equal(printExpression(buildExpressionForTesting(w4, p8StructState)), 'a1->field_20');
 });
 
 test('Fix 2: folded adrp+add constants resolve short and long .rodata strings via stringFor, addressRefs, and read-only section bytes', () => {
@@ -293,7 +295,7 @@ test('Fix 2: direct addr ops resolve .rodata strings, non-address integers stay 
     assert.equal(printExpression(buildExpressionForTesting(folded, state)), '&global_11030');
   }
 
-  // Direct d.op === 'addr' to non-string global emits &global_HEX (normal) and global_HEX (phase8Optimize)
+  // Direct d.op === 'addr' takes the address in both modes. Bare global_HEX would read the contents.
   {
     const g = val(1, 'x0', 64, 'def', { const: 0x11030n });
     const addrI = { id: 54, op: 'addr', row: 0, block: 0, address: 0x5010n, dst: g, args: [], extra: { value: 0x11030n } };
@@ -303,6 +305,12 @@ test('Fix 2: direct addr ops resolve .rodata strings, non-address integers stay 
     assert.equal(printExpression(buildExpressionForTesting(g, normalState)), '&global_11030');
 
     const p8State = makeState({ values: [g], instructions: [addrI], args: new Map(), blocks: [] }, { opts: { phase8Optimize: true } });
-    assert.equal(printExpression(buildExpressionForTesting(g, p8State)), 'global_11030');
+    assert.equal(printExpression(buildExpressionForTesting(g, p8State)), '&global_11030');
+    const loaded = val(2, 'x1', 64);
+    const load = { id: 55, op: 'load', row: 1, block: 0, size: 8, dst: loaded,
+      loc: { kind: 'global', key: 'global:11030', address: 0x11030n, size: 8 }, args: [] };
+    loaded.def = load;
+    const loadState = makeState({ values: [loaded], instructions: [load], args: new Map(), blocks: [] }, { opts: { phase8Optimize: true } });
+    assert.equal(printExpression(buildExpressionForTesting(loaded, loadState)), 'global_11030');
   }
 });

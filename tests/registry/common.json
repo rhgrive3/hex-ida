@@ -2045,13 +2045,7 @@
     {
       "path": "tests/issue-3964-cil-prefix-opcode-decode.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#3964 constrained. token bytes never lift as a fake ret/nop stream -- callvirt must start right after the consumed token"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-3969-rebuild-v2-identity-primitive.mjs",
@@ -2781,13 +2775,7 @@
     {
       "path": "tests/issue-4944-wasm-memory64-limits.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Missing expected exception: memory limits flags 0x7 must stay fail-closed"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-4944-wasm-memory64-limits.test.mjs",
@@ -2975,13 +2963,7 @@
     {
       "path": "tests/issue-5051-dex-empty-section-offset.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-5055-single-tab-claim-identity.mjs",
@@ -3026,13 +3008,7 @@
     {
       "path": "tests/issue-5070-dex-map-off-rejection.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-5073-cancel-supervisor-phase.mjs",
@@ -3062,13 +3038,7 @@
     {
       "path": "tests/issue-5096-cil-fe-prefix-operand-table.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#5096 constrained. consumes its 4-byte type token as one prefix bundle -- false bundles from the token bytes: [{\"off\":0,\"opcode\":111,\"mnemonic\":\"callvirt\",\"completeness\":\"partial\"},{\"off\":11,\"opcode\":42,\"mnemonic\":\"ret\",\"completene"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-5098-turn-capability-authority.mjs",
@@ -3583,13 +3553,7 @@
     {
       "path": "tests/issue-5632-cancelled-turn-rejects.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: a cancelled slice must reach the checkpointed path, not failed"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/issue-5638-resident-slice-index.mjs",
@@ -6766,13 +6730,10 @@
     {
       "path": "tests/machine-effects/issue-6079-vblendmx-blend-category.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/issue-6117-arm64e-pauth-lr-second-modifier.test.mjs",
@@ -6792,24 +6753,18 @@
     {
       "path": "tests/machine-effects/issue-6133-x87-terminal-family-authority.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/issue-6133-x87-trusted-terminal-domain.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/issue-8332-arm64e-pacm-state.test.mjs",
@@ -6984,13 +6939,10 @@
     {
       "path": "tests/machine-effects/x86-address-ir.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-bit-scan-undefined-result.test.mjs",
@@ -7020,13 +6972,10 @@
     {
       "path": "tests/machine-effects/x86-evex-provenance-category-regression.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-int-imm8-exact-intrinsic.test.mjs",
@@ -7046,13 +6995,10 @@
     {
       "path": "tests/machine-effects/x86-long64-closure-matrix.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-long64-control-denominator.test.mjs",
@@ -7067,13 +7013,10 @@
     {
       "path": "tests/machine-effects/x86-long64-extended-state.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-long64-feature-contract.test.mjs",
@@ -7083,13 +7026,10 @@
     {
       "path": "tests/machine-effects/x86-long64-fp-denominator.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-long64-integer-denominator.test.mjs",
@@ -7109,13 +7049,10 @@
     {
       "path": "tests/machine-effects/x86-long64-simd-denominator.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-long64-string-denominator.test.mjs",
@@ -7130,13 +7067,10 @@
     {
       "path": "tests/machine-effects/x86-random.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/machine-effects/x86-shared-register-state.test.mjs",
@@ -7456,13 +7390,7 @@
     {
       "path": "tests/performance/wave11-arm64-100pct.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Wave 11 100% ARM64 gate: 13 real binaries x 40/40 ARM64 & arm64_32 functions decompile via WASM-first with valid C output -- Wave 11 100% gate failed: expected totalWasmDecompiles === totalArm64Functions (40), got 37 (not in WASM: a"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/performance/wave12-x86-semantic-100pct.test.mjs",
@@ -8952,24 +8880,12 @@
     {
       "path": "tests/phase11/conformance/managed-frontends.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/dex-adversarial.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/dex-class-data-field-index-3729.test.mjs",
@@ -9014,46 +8930,22 @@
     {
       "path": "tests/phase11/dex/dex-parser.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/dex-pipeline.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/dex-validation-1143.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/dex-version-magic-3818.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/dex-vmeffects.test.mjs",
@@ -9088,13 +8980,7 @@
     {
       "path": "tests/phase11/dex/issue-4682-definition-code-contract.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#4682: parser rejects body/access-flag contradictions in either direction -- The input did not match the regular expression /code.*(?:required|forbidden)/. Input:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/issue-4792-field-definitions.test.mjs",
@@ -9199,13 +9085,7 @@
     {
       "path": "tests/phase11/dex/issue-7975-div-int-exception-authority.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "TypeError: Cannot read properties of undefined (reading 'possibleExceptions')"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/issue-7981-receiver-null-npe.test.mjs",
@@ -9220,13 +9100,7 @@
     {
       "path": "tests/phase11/dex/issue-8053-dex-static-class-init.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/dex/issue-8053-dex-static-superclass-init.test.mjs",
@@ -9431,13 +9305,7 @@
     {
       "path": "tests/phase11/jvm/jvm-class-version-3903.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: expected 61.65535 unsupported"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/jvm/jvm-code-attribute-boundary-3732.test.mjs",
@@ -9457,13 +9325,7 @@
     {
       "path": "tests/phase11/jvm/jvm-constant-pool-context-review-6902.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Got unwanted exception."
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/jvm/jvm-constant-pool-fail-closed-6902.test.mjs",
@@ -9533,24 +9395,12 @@
     {
       "path": "tests/phase11/jvm/jvm-method-flag-grammar-7264.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "function fail(code){throw new TypeError(code);}"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/jvm/jvm-methodref-init-return-7405.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Got unwanted exception."
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/jvm/jvm-modified-utf8-3745.test.mjs",
@@ -9610,13 +9460,7 @@
     {
       "path": "tests/phase11/shared/adversarial-corpus.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/shared/bridge.test.mjs",
@@ -9631,13 +9475,7 @@
     {
       "path": "tests/phase11/shared/issue-4010-managed-validation-fail-closed.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/shared/issue-4019-managed-wasm-div-rem-signedness.test.mjs",
@@ -9847,13 +9685,7 @@
     {
       "path": "tests/phase11/shared/issues-1112-1134-regressions.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase11/shared/issues-4361-4362-runtime-boundaries.test.mjs",
@@ -10578,13 +10410,7 @@
     {
       "path": "tests/phase12/collaboration/issues-5397-5399-5467-5497.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#5467 restoreCheckpoint surfaces rejected incremental operations -- 'the triggering parent remains applied'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase12/collaboration/remote-authority-identity-3619.test.mjs",
@@ -12262,13 +12088,7 @@
     {
       "path": "tests/phase5/integration/x86-cross-lane.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: memory rotate count rules mask/modulo correctly and define only CF/OF for count one -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase5/ownership/governance.test.mjs",
@@ -12788,13 +12608,10 @@
     {
       "path": "tests/phase6/effects/issue-6133-x87-trusted-terminal-domain.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      }
+      "lane": "browser",
+      "needs": [
+        "playwright"
+      ]
     },
     {
       "path": "tests/phase6/effects/issue-8825-x86-evex-owner-provenance.test.mjs",
@@ -13229,13 +13046,7 @@
     {
       "path": "tests/phase7/analysis/issue-5796-5719-regressions.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#5719 App.ensureStrings normalizes a positional callback like ensureProgram -- 'the backend call must use the normalized function'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/analysis/issue-6111-waitforshared-observer-order.test.mjs",
@@ -14060,13 +13871,7 @@
     {
       "path": "tests/phase7/integration/issue-4506-product-surface-region-accounting.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: partial coverage is not mislabeled as fully unscanned"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/integration/issue-5800-search-unsupported-region-completeness.test.mjs",
@@ -14331,13 +14136,7 @@
     {
       "path": "tests/phase7/issue-4486-shared-app-artifacts-epoch-eviction.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: The input did not match the regular expression /stale shared strings/. Input:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/issue-4487-shared-app-artifacts-symbol-generation.test.mjs",
@@ -14382,13 +14181,7 @@
     {
       "path": "tests/phase7/issue-4972-product-string-cancelled-inflight.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: last-waiter abort retires the cancelled entry before a fresh consumer arrives (\\#4972) -- the last departing waiter must cancel its producer exactly once"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/issue-5196-query-address-non-negative.test.mjs",
@@ -14523,13 +14316,7 @@
     {
       "path": "tests/phase7/issue-5793-string-query-zero-waiter-race.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: an abort during producer start cancels the zero-waiter backend request (\\#5793) -- 'the just-started backend request must be cancelled (#5793)'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/issue-5796-auto-report-source-identity-authority.mjs",
@@ -14644,24 +14431,12 @@
     {
       "path": "tests/phase7/issues-5295-5470-5475-5480-phase8-truncation.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#5480 maxPhisPerLoop truncation withholds counted-loop simplification authority -- the retained induction remains exact, so candidate suppression is a loop-completeness gate"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/issues-5312-5337-5349-shared-artifacts.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#5337 transient backend partial is retried and upgrades -- the retry must rescan"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/issues-5340-5342-5348-5351-5449-arm64-operands.test.mjs",
@@ -14926,13 +14701,7 @@
     {
       "path": "tests/phase7/shared-app-artifacts-string-result-contract-3676.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#3676 result container authority is snapshotted once -- 'rawRows is not iterable'"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase7/summary/abi-native-return-binding.test.mjs",
@@ -15458,13 +15227,7 @@
     {
       "path": "tests/phase8/foundation/issue-4159-nested-clamp.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: \\#4159 the redundant shared-argument spelling keeps its historical result -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase8/foundation/issue-4689-division-zero-guard.test.mjs",
@@ -15494,24 +15257,12 @@
     {
       "path": "tests/phase8/foundation/issue-6202-effective-index-offset-typed-boundary.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase8/foundation/issue-6204-nzcv-typed-boundary.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase8/foundation/issue-6207-fcsel-fccmp-condition-domain.mjs",
@@ -16012,13 +15763,7 @@
     {
       "path": "tests/phase8/provenance/switch-render.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: C4-03 public switch rendering carries the existing compatibility-name normalization -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/phase8/provenance/typed-call-result-history.test.mjs",
@@ -17389,13 +17134,7 @@
     {
       "path": "tests/review-fix-track-8.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "#   throw new TypeError(code);"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/review-fix-track-9.test.mjs",
@@ -17991,6 +17730,12 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/semantic-v2/current-corpus-group.mjs",
+      "runner": "node-script",
+      "lane": "pr-fast",
+      "serial": true
+    },
+    {
       "path": "tests/semantic-v2/differential-harness.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast"
@@ -18003,7 +17748,8 @@
     {
       "path": "tests/semantic-v2/integration-current-corpus.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "serial": true
     },
     {
       "path": "tests/semantic-v2/integration-decoder-identity.test.mjs",
@@ -18019,12 +17765,7 @@
       "path": "tests/semantic-v2/integration-final-evidence.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: explicit v2 current-corpus evidence must run before final evidence"
-      }
+      "suiteHost": "tests/semantic-v2/current-corpus-group.mjs"
     },
     {
       "path": "tests/semantic-v2/integration-ir-cache-context.test.mjs",
@@ -18045,12 +17786,7 @@
       "path": "tests/semantic-v2/integration-release-report.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: current semantic/decompiler compatibility corpus must run before release reporting"
-      }
+      "suiteHost": "tests/semantic-v2/current-corpus-group.mjs"
     },
     {
       "path": "tests/semantic-v2/integration-required-regression-gates.test.mjs",
@@ -18066,12 +17802,7 @@
       "path": "tests/semantic-v2/integration-zz-current-corpus-gate.test.mjs",
       "runner": "node-script",
       "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: current semantic/decompiler v2 corpus report must exist"
-      }
+      "suiteHost": "tests/semantic-v2/current-corpus-group.mjs"
     },
     {
       "path": "tests/semantic-v2/ir-def-use-ownership.test.mjs",
@@ -18621,24 +18352,12 @@
     {
       "path": "tests/stage2/a7-cross-target-real-fixtures.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "if (requireClean && git(['status','--porcelain','--untracked-files=all'])) throw new Error('a7-cross-proof-worktree-dirty');"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/stage2/a7-lldb-real-fixture.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "if (git(['status','--porcelain','--untracked-files=all'])) throw new Error('a7-lldb-proof-worktree-dirty');"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/stage2/analysis-scheduling-2523-2531.test.mjs",
@@ -18728,13 +18447,7 @@
     {
       "path": "tests/stage2/profile-denominator-inventory.test.mjs",
       "runner": "node-script",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "AssertionError [ERR_ASSERTION]: [\"S1-A2-NATIVE:denominator-inventory-stale\",\"S2-A7-NATIVE:denominator-inventory-stale\",\"S2-M6-WASM:denominator-inventory-stale\",\"S2-M6-DEX:denominator-inventory-stale\",\"S2-M6-CIL:denominator-inventory-stale\","
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/stage2/profile-evidence-collector.test.mjs",
@@ -19555,13 +19268,7 @@
     {
       "path": "tests/wave1-track-7.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: [W1-T7-\\#1] parseCHPELoadConfig uses offset 124 on 32-bit PE and does not overwrite 32-bit image.arch to arm64ec -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wave1-track-8.test.mjs",
@@ -19586,13 +19293,7 @@
     {
       "path": "tests/wave2-area-b.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Wave2-B \\#12 [P1]: CIL managed-family lift preserves preceding prefix modifiers and completeness -- Expected values to be strictly equal:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/wave2-area-c.test.mjs",

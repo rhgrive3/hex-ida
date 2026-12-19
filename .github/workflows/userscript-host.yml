@@ -7,7 +7,10 @@ on:
       - 'js/ai/dev/**'
       - 'js/ai/provider/**'
       - 'js/ai/ui/bridge.js'
+      - 'js/auth/**'
+      - 'scripts/auth-build-policy.mjs'
       - 'scripts/build-userscript.mjs'
+      - 'scripts/userscript-publication.mjs'
       - 'userscript/**'
       - 'worker-entry.js'
       - 'wrangler.jsonc'
@@ -16,6 +19,8 @@ on:
       - 'index.html'
       - 'css/**'
       - 'tests/dev-agent/**'
+      - 'tests/auth/build-acceptance.mjs'
+      - 'tests/userscript-host.mjs'
       - 'tests/userscript-*.mjs'
       - 'tests/chatgpt-*.mjs'
       - '.github/workflows/userscript-host.yml'
@@ -26,7 +31,10 @@ on:
       - 'js/ai/dev/**'
       - 'js/ai/provider/**'
       - 'js/ai/ui/bridge.js'
+      - 'js/auth/**'
+      - 'scripts/auth-build-policy.mjs'
       - 'scripts/build-userscript.mjs'
+      - 'scripts/userscript-publication.mjs'
       - 'userscript/**'
       - 'worker-entry.js'
       - 'wrangler.jsonc'
@@ -35,6 +43,8 @@ on:
       - 'index.html'
       - 'css/**'
       - 'tests/dev-agent/**'
+      - 'tests/auth/build-acceptance.mjs'
+      - 'tests/userscript-host.mjs'
       - 'tests/userscript-*.mjs'
       - 'tests/chatgpt-*.mjs'
       - '.github/workflows/userscript-host.yml'
@@ -120,6 +130,7 @@ jobs:
         run: |
           set -euo pipefail
           node tests/userscript-host.mjs
+          node tests/auth/build-acceptance.mjs
           node tests/userscript-decompress.mjs
           node tests/issue-5013-gzip-unhandled-rejection.mjs
           node tests/userscript-worker-arraybuffer.mjs

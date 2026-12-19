@@ -448,6 +448,18 @@ test('7. arm64-extra-semantics: fcmp NaN/unordered truth table matches ARM64 FCM
 });
 
 test('8. arm64-extra-semantics: lastCmp invalidated by calls, operand writes, flag-setting asm; fccmp preserves guard or invalidates', () => {
+  // #9780 P1-S03-001 (tests/review-fix-track-5.test.mjs): a synthetic
+  // 0 /* cond:eq */ would silently choose a branch. Preserve the instruction
+  // and its predicate verbatim after the comparison context is invalidated.
+  const assertRawPredicate = (result, instruction) => {
+    const statements = result.lines.filter(line => line.kind === 'stmt');
+    const raw = `__asm("${instruction}");`;
+    assert.equal(statements.at(-1).text, raw);
+    assert.equal(statements.filter(line => line.text === raw).length, 1);
+    assert.notEqual(statements.at(-1).note, 'Exact ARM64 instruction semantics lowered from the raw fallback.');
+    assert.doesNotMatch(statements.map(line => line.text).join('\n'), /cond:|^\s*(?:x0|d0)\s*=/m);
+  };
+
   // 8a. Call invalidates lastCmp
   const afterCall = lowerArm64RawAssembly({
     lines: [
@@ -459,8 +471,7 @@ test('8. arm64-extra-semantics: lastCmp invalidated by calls, operand writes, fl
       { kind: 'ctrl', indent: 0, text: '}' },
     ],
   }, { standardC: true });
-  const csetAfterCall = afterCall.lines.find((l) => l.note === 'Exact ARM64 instruction semantics lowered from the raw fallback.');
-  assert.match(csetAfterCall.text, /cond:eq/, `call must invalidate lastCmp: ${csetAfterCall.text}`);
+  assertRawPredicate(afterCall, 'cset x0, eq');
 
   // 8b. bl / blr in __asm invalidates lastCmp
   const afterBl = lowerArm64RawAssembly({
@@ -473,8 +484,7 @@ test('8. arm64-extra-semantics: lastCmp invalidated by calls, operand writes, fl
       { kind: 'ctrl', indent: 0, text: '}' },
     ],
   }, { standardC: true });
-  const csetAfterBl = afterBl.lines.find((l) => l.note === 'Exact ARM64 instruction semantics lowered from the raw fallback.');
-  assert.match(csetAfterBl.text, /cond:ne/, `bl must invalidate lastCmp: ${csetAfterBl.text}`);
+  assertRawPredicate(afterBl, 'cset x0, ne');
 
   // 8c. Write to register in lastCmp.lhs invalidates lastCmp
   const afterWrite = lowerArm64RawAssembly({
@@ -487,8 +497,7 @@ test('8. arm64-extra-semantics: lastCmp invalidated by calls, operand writes, fl
       { kind: 'ctrl', indent: 0, text: '}' },
     ],
   }, { standardC: true });
-  const csetAfterWrite = afterWrite.lines.find((l) => l.note === 'Exact ARM64 instruction semantics lowered from the raw fallback.');
-  assert.match(csetAfterWrite.text, /cond:lt/, `write to x1 must invalidate lastCmp: ${csetAfterWrite.text}`);
+  assertRawPredicate(afterWrite, 'cset x0, lt');
 
   // 8d. Flag-setting __asm (adds) invalidates lastCmp
   const afterAdds = lowerArm64RawAssembly({
@@ -501,8 +510,7 @@ test('8. arm64-extra-semantics: lastCmp invalidated by calls, operand writes, fl
       { kind: 'ctrl', indent: 0, text: '}' },
     ],
   }, { standardC: true });
-  const csetAfterAdds = afterAdds.lines.find((l) => l.note === 'Exact ARM64 instruction semantics lowered from the raw fallback.');
-  assert.match(csetAfterAdds.text, /cond:gt/, `adds must invalidate lastCmp: ${csetAfterAdds.text}`);
+  assertRawPredicate(afterAdds, 'cset x0, gt');
 
   // 8e. fccmp preserves prior guard condition & fallback NZCV
   const withFccmp = lowerArm64RawAssembly({
@@ -517,6 +525,7 @@ test('8. arm64-extra-semantics: lastCmp invalidated by calls, operand writes, fl
   }, { standardC: true });
   const fcselLine = withFccmp.lines.find((l) => l.text.startsWith('d0 = '));
   assert.ok(fcselLine, 'expected lowered fcsel');
+  assert.match(fcselLine.text, / : 1\) \? d1 : d2;$/, 'NZCV #4 sets Z on the false edge');
   assert.match(fcselLine.text, /\(uint64_t\)\(x1\)\s*==\s*\(uint64_t\)\(x2\)/, `fccmp must preserve cmp guard: ${fcselLine.text}`);
   assert.match(fcselLine.text, /\(d0 == d1\)/, `fccmp must include d0 == d1: ${fcselLine.text}`);
 
@@ -530,8 +539,7 @@ test('8. arm64-extra-semantics: lastCmp invalidated by calls, operand writes, fl
       { kind: 'ctrl', indent: 0, text: '}' },
     ],
   }, { standardC: true });
-  const unguardedFcsel = unguardedFccmp.lines.find((l) => l.text.startsWith('d0 = '));
-  assert.match(unguardedFcsel.text, /cond:gt/, `unguarded fccmp must not become unconditional fcmp: ${unguardedFcsel.text}`);
+  assertRawPredicate(unguardedFccmp, 'fcsel d0, d1, d2, gt');
 });
 
 test('9. arm64-extra-semantics: canonicalGpNames unifies wN -> xN when enabled or IR-backed, preserving wN otherwise', () => {

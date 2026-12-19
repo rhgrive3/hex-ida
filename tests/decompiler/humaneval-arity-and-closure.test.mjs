@@ -169,7 +169,8 @@ test('2. type-recovery: -O2 FP vs integer args, call-site propagation, and dead-
   };
   const rec2 = inferSemanticTypes(ir2, {});
   assert.equal(rec2.args.length, 1, 'live-through x1 beyond strlen arity 1 must not become an argument');
-  assert.equal(rec2.args[0].type, 'void *');
+  assert.equal(rec2.args[0].reg, 'x0');
+  assert.equal(rec2.args[0].type, 'const char *');
   assert.equal(rec2.ret.type, 'uint64');
 });
 
@@ -245,11 +246,28 @@ test('5. c-output-closure: floating-point casts and vars in bitwise ops (&, |, ^
   ]);
 
   closeFunctionOutput(res);
-  assert.match(res.pseudocode, /v3 = \(uint64\)\(\(double\)v0 \+ v1\) & ~v1 \| v2;/);
-  assert.match(res.pseudocode, /x1 = \(uint64\)\(d0\) \^ 0x8000000000000000ULL;/);
-  assert.match(res.pseudocode, /x2 = ~\(uint64\)\(d0\);/);
+  // #9906 uses a bit-preserving helper. Its definition must be present
+  // on the first pass, before all uses, even when the input had no calls.
+  assert.equal(res.pseudocode.split('static inline uint64_t __hex_f64_to_u64(double v)').length - 1, 1);
+  assert.ok(res.pseudocode.indexOf('static inline uint64_t __hex_f64_to_u64') < res.pseudocode.indexOf('uint64 fp_bitwise'));
+  assert.match(res.pseudocode, /v3 = __hex_f64_to_u64\(\(double\)v0 \+ v1\) & ~v1 \| v2;/);
+  assert.match(res.pseudocode, /x1 = __hex_f64_to_u64\(d0\) \^ 0x8000000000000000ULL;/);
+  assert.match(res.pseudocode, /x2 = ~__hex_f64_to_u64\(d0\);/);
   assertStrictCSyntax(res.pseudocode, 'floating-point bitwise protection');
   assertIdempotent(res, 'floating-point bitwise protection');
+
+  // The name in a comment must not trigger a helper definition, even
+  // when pointer conversion changes the body and forces a second scan.
+  const ptr = makeResult([
+    { kind: 'sig', indent: 0, text: 'uint64 ptr_mask(void * p)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'ctrl', indent: 1, text: 'return ~p; /* __hex_f64_to_u64(d0) */' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ]);
+  closeFunctionOutput(ptr);
+  assert.match(ptr.pseudocode, /return ~\(uintptr_t\)\(p\);/);
+  assert.doesNotMatch(ptr.pseudocode, /static inline uint64_t __hex_f64_to_u64/);
+  assertStrictCSyntax(ptr.pseudocode, 'pointer bitwise protection');
 });
 
 test('6. c-output-closure: x20 undeclared regressions (decl initializer RHS, nested block decl, register cast guard)', () => {
