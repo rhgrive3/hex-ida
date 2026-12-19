@@ -232,21 +232,25 @@ export function selectEntries({
   return entries;
 }
 
-export function commandForEntry(entry) {
-  let nodeFlags = [];
-  if (entry.nodeFlags !== undefined) {
-    if (!Array.isArray(entry.nodeFlags) || entry.nodeFlags.length === 0
-        || entry.nodeFlags.some((f) => typeof f !== 'string' || !ALLOWED_NODE_FLAGS.includes(f))
-        || new Set(entry.nodeFlags).size !== entry.nodeFlags.length) {
-      throw new Error(`disallowed nodeFlags for ${entry.path}: ${JSON.stringify(entry.nodeFlags)}`);
-    }
-    nodeFlags = entry.nodeFlags;
+export function validateNodeFlags(entry) {
+  if (entry?.nodeFlags === undefined) return { ok: true, flags: [], error: null };
+  if (entry.runner !== 'node-test' && entry.runner !== 'node-script') {
+    return { ok: false, flags: [], error: `nodeFlags is only supported for node runners (${entry.path})` };
   }
+  if (!Array.isArray(entry.nodeFlags) || entry.nodeFlags.length === 0
+      || entry.nodeFlags.some((f) => typeof f !== 'string' || !ALLOWED_NODE_FLAGS.includes(f))
+      || new Set(entry.nodeFlags).size !== entry.nodeFlags.length) {
+    return { ok: false, flags: [], error: `disallowed nodeFlags for ${entry.path}: ${JSON.stringify(entry.nodeFlags)}` };
+  }
+  return { ok: true, flags: entry.nodeFlags, error: null };
+}
+
+export function commandForEntry(entry) {
+  const checked = validateNodeFlags(entry);
+  if (!checked.ok) throw new Error(checked.error);
+  const nodeFlags = checked.flags;
   if (entry.runner === 'node-test') return { cmd: process.execPath, args: [...nodeFlags, '--test', entry.path] };
   if (entry.runner === 'node-script') return { cmd: process.execPath, args: [...nodeFlags, entry.path] };
-  if (nodeFlags.length > 0) {
-    throw new Error(`nodeFlags is not supported for runner "${entry.runner}" (${entry.path})`);
-  }
   if (entry.runner === 'cpp-native') {
     return { cmd: process.execPath, args: ['scripts/run-cpp-native-tests.mjs', '--filter', path.basename(entry.path)] };
   }
@@ -462,7 +466,12 @@ export async function runRegistry({
     } else if (dryRun) {
       detail = { status: 'dry-run' };
     } else {
-      const command = commandForEntry(entry);
+      let command;
+      try {
+        command = commandForEntry(entry);
+      } catch (error) {
+        return finish(entry, { status: 'failed', reason: String(error?.message || error) });
+      }
       if (!command) {
         detail = { status: 'failed', reason: `unknown runner: ${entry.runner}` };
       } else {
@@ -550,7 +559,7 @@ export async function runRegistry({
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
   const eligible = (e) => {
     if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
-        || (Array.isArray(e.nodeFlags) && e.nodeFlags.length > 0)
+        || e.nodeFlags !== undefined
         || pathCounts.get(e.path) !== 1
         || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;
     // Let runOne report preflight errors without aborting the whole registry.
