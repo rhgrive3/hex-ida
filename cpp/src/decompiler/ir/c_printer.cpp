@@ -2348,7 +2348,7 @@ class CPrinter {
         return !oom_ && !truncated_;
       });
       if ((func.resume_error_slot || func.resume_error_carrier_slot) &&
-          resume_error_reads_ != ((func.resume_odd_error_frame || func.resume_outgoing_error || func.resume_allocated_error) ? 0u : 1u))
+          resume_error_reads_ != ((func.resume_odd_error_frame || func.resume_allocated_error) ? 0u : 1u))
         declaration_conflict_ = true;
       if (func.resume_sites && func.resume_general && resume_emit_seq_ != resume_emit_total_) {
         declaration_conflict_ = true;
@@ -3009,24 +3009,6 @@ class CPrinter {
           f.resume_receiver_slot || f.resume_no_caller_stack || (f.arm64_stack_saved_gp & context) != context)
         return false;
       pro_mask |= context;
-    }
-    // #10016, test_resume_outgoing_error. The single saved pair
-    // occupies bank[12..13]. X20 is read from a separate snapshot.
-    if (f.resume_outgoing_error) {
-      if (carrier != 13u || f.resume_pair_count != 1u || f.resume_pairs[0][1] != 19u ||
-          f.resume_pairs[0][0] < 22u || f.resume_count != 4u || f.resume_receiver_slot ||
-          f.resume_bytes != 32u || f.resume_fp_pair_count || !f.resume_no_caller_stack) return false;
-      uint32_t publishers = 0u;
-      for (uint32_t i = 0u; i < f.resume_count; ++i) {
-        const auto& site = f.resume_sites[i];
-        if (site.indirect || site.temp_x21) return false;
-        if (site.capture_error) {
-          if (!site.gp_arg_count) return false;
-          ++publishers;
-        }
-      }
-      if (publishers != 1u) return false;
-      pro_mask |= 1u << 20u;
     }
     if ((f.arm64_stack_saved_gp & ~pro_mask) || (f.arm64_stack_saved_fp & ~pro_fp_mask)) return false;
     const uint32_t gp_count = static_cast<uint32_t>(__builtin_popcount(f.arm64_stack_saved_gp));
@@ -4031,7 +4013,6 @@ class CPrinter {
       emit_c("\\nstp x0,x1,[sp]\\nstp x2,x3,[sp,#16]\\n\"\n"
              "        \"stp x4,x5,[sp,#32]\\nstp x6,x7,[sp,#48]\\nstp x8,xzr,[sp,#64]\\n\"\n");
       if (f.resume_record_q_offset) emit_c("        \"stp x20,x21,[sp,#96]\\n\"\n");
-      if (f.resume_outgoing_error) emit_c("        \"str x20,[sp,#112]\\n\"\n");
       emit_c(carrier ? "        \"stp xzr,x21,[sp,#80]\\n\"\n"
                      : "        \"stp xzr,xzr,[sp,#80]\\n\"\n");
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
@@ -4109,7 +4090,7 @@ class CPrinter {
           }
         } else {
           emit_c("\\nb.ne 3f\\n");
-          if ((f.resume_outgoing_error || f.resume_allocated_error) && resume_emit_capture_[j - 1u]) {
+          if (f.resume_allocated_error && resume_emit_capture_[j - 1u]) {
             emit_c("mov x19,x0\\nmov x21,x0\\nblr x16\\n");
           } else if (carrier && resume_emit_capture_[j - 1u]) {
             emit_c("mov x21,x"); emit_u64_dec(carrier);
@@ -4290,9 +4271,6 @@ class CPrinter {
             emit_c(" = ("); emit_type(param.type); emit_ch(')');
             emit_sv(frame_out_); emit_ch('['); emit_u64_dec(vis_gp_idx++); emit_c("];\n");
           }
-        } else if (f.resume_outgoing_error && j < vis + gp_count && reg_order[j - vis] == 20u) {
-          emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
-          emit_c(" = ("); emit_type(param.type); emit_ch(')'); emit_sv(frame_out_); emit_c("[14];\n");
         } else if (j < vis + gp_count) {
           emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
           const uint32_t reg = reg_order[j - vis];

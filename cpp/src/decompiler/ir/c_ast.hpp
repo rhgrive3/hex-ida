@@ -449,7 +449,6 @@ struct CFuncAst {
   bool resume_preserve_x21 = false;  // Reserve the second GP spill across both BLs.
   uint8_t resume_error_carrier_slot = 0u;
   uint16_t resume_record_q_offset = 0u;  // Guarded receiver copy-back of X8 and Q0.
-  bool resume_outgoing_error = false;  // Publish the allocator result in X19/X21.
   uint32_t resume_result_x1_offset = 0u;  // Nonzero: second word of final SP-relative GP pair.
   bool resume_no_caller_stack = false;
   uint8_t resume_pair_count = 0u;

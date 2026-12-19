@@ -10013,8 +10013,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   // #10016 (R15 Role P, Cluster S2): Verify that every unsaved callee-saved GP
   // register (x19..x28 not in mirrored_gp) is preserved across every call site
   // (either untouched in gp[r] or held verbatim in another callee-saved gp[19..28]).
-  // This ordinary AAPCS64 path rejects Swift x21 mutation. Publishing a
-  // new error (2962) requires the separate resume_outgoing_error proof.
+  // Fails closed on Swift swifterror x21 mutation (e.g. corpus 2962 where x19 and
+  // x21 are both overwritten with the thrown error before swift_willThrow).
   bool unsaved_callee_gp_preserved = false;
   if (stack_arg_candidates && mirrored_gp != 0u && input.call_snaps && input.call_snap_count > 0u) {
     unsaved_callee_gp_preserved = true;
@@ -12380,9 +12380,8 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.resume_error_slot = input.call_abi->error_slot;
     func_ast.resume_error_carrier_slot = input.call_abi->error_carrier_slot;
     func_ast.resume_allocated_error = input.call_abi->allocated_error;
-    func_ast.resume_outgoing_error = input.call_abi->resume_outgoing_error;
     func_ast.resume_odd_error_frame = input.call_abi->error_carrier_slot &&
-        !input.call_abi->error_test_pc && !func_ast.resume_outgoing_error && !func_ast.resume_allocated_error;
+        !input.call_abi->error_test_pc && !func_ast.resume_allocated_error;
     func_ast.resume_receiver_slot = input.call_abi->receiver_slot;
     func_ast.resume_pair_count = input.call_abi->resume_pair_count;
     for (uint32_t p = 0u; p < input.call_abi->resume_pair_count && p < 5u; ++p) {

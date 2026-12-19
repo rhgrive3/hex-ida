@@ -5559,96 +5559,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           (blk_id < fn.num_blocks && fn.terms && fn.terms[blk_id].op == TERM_TRAP);
       if (!is_trap) ++non_trap_calls;
     }
-    // #10016 (2962), test_resume_outgoing_error. A Swift function may
-    // publish an error instead of testing one. Prove the two incoming
-    // paths to the common return. The success path preserves entry X21 in
-    // X19, while the notify BL receives the preceding BL's X0 in both
-    // X19 and X21. X20 is the unchanged receiver on every edge.
-    const uint32_t outgoing_error_id = [&]() -> uint32_t {
-      if (k != 4u || non_trap_calls != k || has_any_self_call || has_any_tailcall ||
-          fn.hfa_count || fn.ret_abi_ambiguous || fn.ret_is_fp || !fn.has_ret_val ||
-          fn.ret_width != 64u || !fn.insn_to_blk || !fn.blk_start || !fn.cfg.dom_tin ||
-          !fn.cfg.dom_tout || fn.word_count < 16u) return kNoVal;
-      const auto* d = fn.dec;
-      if (d[0].kind != DEC_STP || d[0].addr_mode != ADDR_PRE_INDEX ||
-          d[0].imm_s != -32 || d[0].rd < 22u || d[0].rd > 28u || d[0].rm != 19u ||
-          d[1].kind != DEC_STP || d[2].kind != DEC_FP_FROM_SP) return kNoVal;
-      auto mov = [&](uint32_t i, uint32_t dst, uint32_t src) {
-        return d[i].kind == DEC_LOGIC_REG && d[i].width == 64u && !d[i].flags &&
-               d[i].subop == 4u && !d[i].aux && d[i].rn == 31u &&
-               d[i].rd == dst && d[i].rm == src;
-      };
-      uint32_t save = kNoVal, notify = kNoVal, alloc = kNoVal;
-      for (uint32_t c = 0u; c < k; ++c) {
-        const uint32_t id = sites[c].call_inst_id;
-        const auto& call = fn.insts[id];
-        const auto* snap = scratch.call_snap_by_inst[id];
-        if (call.op != OP_CALL || !snap || snap->gp[20] >= fn.num_insts ||
-            fn.insts[snap->gp[20]].op != OP_CALLEE_SAVED ||
-            fn.insts[snap->gp[20]].slot != kSlotX0 + 20u) return kNoVal;
-        if (snap->gp[0] == snap->gp[21] && snap->gp[19] == snap->gp[21]) {
-          alloc = snap->gp[0];
-          if (notify != kNoVal || alloc >= fn.num_insts || fn.insts[alloc].op != OP_CALL ||
-              fn.insts[alloc].block != call.block || fn.insts[alloc].pc >= call.pc)
-            return kNoVal;
-          notify = id;
-        } else if (snap->gp[21] >= fn.num_insts ||
-                   fn.insts[snap->gp[21]].op != OP_CALLEE_SAVED ||
-                   fn.insts[snap->gp[21]].slot != kSlotX0 + 21u) return kNoVal;
-      }
-      if (notify == kNoVal) return kNoVal;
-      const uint32_t signal = static_cast<uint32_t>((fn.insts[notify].pc - fn.base_addr) / 4u);
-      const uint32_t producer = static_cast<uint32_t>((fn.insts[alloc].pc - fn.base_addr) / 4u);
-      if (signal >= fn.word_count - 1u || producer >= signal || !mov(producer + 1u, 19u, 0u) ||
-          !mov(signal - 1u, 21u, 0u) || d[signal + 1u].kind != DEC_B) return kNoVal;
-      const uint32_t restore = d[signal + 1u].target_idx;
-      if (!restore || restore > fn.word_count - 5u || d[restore - 1u].kind != DEC_BL ||
-          !mov(restore, 0u, d[0].rd) || !mov(restore + 1u, 21u, 19u) ||
-          d[restore + 4u].kind != DEC_RET || d[restore + 4u].rn != 30u) return kNoVal;
-      uint32_t setup_calls = 0u;
-      for (uint32_t i = 3u; i < fn.word_count; ++i) {
-        const auto& op = d[i];
-        if (i != signal + 1u && op.target_idx >= restore && op.target_idx <= restore + 4u) {
-          // A direct success edge may omit the final BL. It must cross
-          // the X19 save and enter at the start of the common restore.
-          if (op.kind != DEC_B || op.target_idx != restore || save >= i ||
-              fn.insn_to_blk[save] >= fn.num_blocks || fn.insn_to_blk[i] >= fn.num_blocks ||
-              !fn.dominates(fn.insn_to_blk[save], fn.insn_to_blk[i])) return kNoVal;
-        }
-        if (i >= restore && i <= restore + 4u) continue;
-        if (i == producer + 1u || i == signal - 1u) continue;
-        if (mov(i, 19u, 21u)) {
-          if (save != kNoVal) return kNoVal;
-          save = i;
-          continue;
-        }
-        if (op.kind == DEC_BL) {
-          if (i != restore - 1u) {
-            if (i > signal) return kNoVal;
-            if (fn.insn_to_blk[i] != fn.insts[notify].block) return kNoVal;
-            ++setup_calls;
-          }
-          continue;
-        }
-        switch (op.kind) {
-          case DEC_B: case DEC_B_COND: case DEC_CBZ: case DEC_CBNZ: case DEC_TRAP:
-          case DEC_ADD_IMM: case DEC_ADD_REG: case DEC_ADD_EXT: case DEC_SUB_IMM:
-          case DEC_SUB_REG: case DEC_LOGIC_IMM: case DEC_LOGIC_REG: case DEC_UBFM:
-          case DEC_MOVZ: case DEC_MOVK: case DEC_ADRP: case DEC_LDP:
-          case DEC_MEM_STORE: case DEC_MEM_LOAD: break;
-          default: return kNoVal;
-        }
-        const bool writeback = op.addr_mode == ADDR_PRE_INDEX || op.addr_mode == ADDR_POST_INDEX;
-        if ((op.rd >= 19u && op.rd <= 21u) || op.rm == 19u || op.rm == 21u ||
-            (op.kind == DEC_LDP && op.rm == 20u) || op.rn == 19u || op.rn == 21u ||
-            (op.rn == 20u && writeback)) return kNoVal;
-      }
-      if (setup_calls != 3u || save == kNoVal || save >= restore - 1u ||
-          fn.insn_to_blk[save] >= fn.num_blocks || fn.insn_to_blk[restore - 1u] >= fn.num_blocks ||
-          !fn.dominates(fn.insn_to_blk[save], fn.insn_to_blk[restore - 1u])) return kNoVal;
-      return notify;
-    }();
-    const bool outgoing_error = outgoing_error_id != kNoVal;
     // #10016, test_nullable_receiver_dispatch (72). A null member
     // returns X0=0 before frame allocation. Otherwise the sole BLR supplies
     // both result banks. The SSA result selects X0, while the entry/call
@@ -5978,7 +5888,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
         }
         if (local_bytes <= 0 || (local_bytes % 16) != 0) return 0u;
-      } else if (allow_joined_without_gap || outgoing_error) {
+      } else if (allow_joined_without_gap) {
         local_bytes = 0;
       } else {
         return 0u;
@@ -6090,7 +6000,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       return 0u;
     }
     const int64_t save_bytes = static_cast<int64_t>(total_pairs) * 16;
-    if (fsize < save_bytes || (!allow_joined_without_gap && !outgoing_error && fsize == save_bytes)) return 0u;
+    if (fsize < save_bytes || (!allow_joined_without_gap && fsize == save_bytes)) return 0u;
     uint8_t pairs[5][2]{};
     uint16_t pair_offs[5]{};
     uint32_t gp_pairs = 0u;
@@ -6201,7 +6111,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (has_any_self_call) return false;
       if (fn.insts[id].slot < kSlotX0 + 19u || fn.insts[id].slot > kSlotX0 + 28u) return true;
       const uint32_t reg = fn.insts[id].slot - kSlotX0;
-      if (outgoing_error && reg == 20u) return true;
       if ((seen_saved_regs & (1u << reg)) == 0u) return false;
       if (reg == 20u) reads_entry_x20 = true;
       return true;
@@ -7456,7 +7365,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           (!has_any_self_call || !no_caller_stack || !self_gp_count ||
            gp_cnt != self_gp_count || seen_fp || site.indirect_result_unknown))
         return 0u;
-      if (outgoing_error && id == outgoing_error_id && !gp_cnt) return 0u;
       plan[c].gp_cnt = static_cast<uint8_t>(gp_cnt);
       // #10016 (R13 Wave 3 G2, test_resumable_frame_general_r13_g2_extra_gp):
       // Mirror omitted GP lanes (gp[gp_cnt..7]) for reloaded entry params, pure
@@ -7652,9 +7560,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       if (any_needs_frame && !any_outgoing) has_unresolved_gap = true;
     }
-    if (outgoing_error && (!is_split_prol || gp_pairs != 1u || fp_pair_count || local_bytes ||
-                           !no_caller_stack || carrier_slot || error_test)) return 0u;
-    if (!has_unresolved_gap && !allow_joined_without_gap && !outgoing_error) return 0u;
+    if (!has_unresolved_gap && !allow_joined_without_gap) return 0u;
     if (unverified_carrier) {
       out->unverified_error_carrier = true;
       return 0u;
@@ -7675,8 +7581,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       sites[c].resume_arg_u32_mask = plan[c].u32_mask;
       sites[c].resume_has_x8_offset = plan[c].has_x8_off;
       sites[c].resume_x8_offset = plan[c].x8_off;
-      sites[c].resume_capture_error = outgoing_error ? sites[c].call_inst_id == outgoing_error_id
-                                                      : carrier_slot && plan[c].capture_error;
+      sites[c].resume_capture_error = carrier_slot && plan[c].capture_error;
       sites[c].resume_keep_receiver = plan[c].keep_receiver;
       sites[c].resume_has_temp_x21 = carrier_slot && plan[c].has_temp_x21;
       sites[c].resume_temp_x21 = plan[c].temp_x21;
@@ -7724,10 +7629,6 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (plan[c].extra_gp_mask & (1u << r)) revive_dead_param(plan[c].extra_gp_vals[r]);
         if (plan[c].vec_mask & (1u << r)) revive_dead_param(plan[c].vec_vals[r]);
       }
-    }
-    if (outgoing_error) {
-      out->resume_outgoing_error = true;
-      out->error_carrier_slot = 13u;
     }
     if (carrier_slot) {
       out->allocated_error = notify_pc != 0u;
