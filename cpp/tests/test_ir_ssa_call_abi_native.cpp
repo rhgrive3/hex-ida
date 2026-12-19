@@ -18670,6 +18670,82 @@ static void test_resume_swift_error_carrier() {
     CHECK(run_words(words, n, "swift_error", IrV2OutputIntent::Display, display) == HEX_OK);
     CHECK(display.text && !std::strstr(display.text, "hex_resume_"));
   }
+  // The error is captured at a first BL, two indirect calls and a terminal BL.
+  {
+    uint32_t words[] = {
+        0xd10243ffu, 0xa90563f9u, 0xa9065bf7u, 0xa9074ff4u, 0xa9087bfdu, 0x910203fdu,
+        0xaa0203f3u, 0xaa0103f6u, 0xaa0003f7u, 0xad400680u, 0xad0087e0u, 0x3dc00a80u,
+        0x3d800fe0u, 0x3cc2d280u, 0x3c83d3e0u, 0x910043e0u, 0xaa1703e1u, 0xaa1603e2u,
+        0xaa1303e3u, 0x94000032u, 0xaa1503f8u, 0xb4000115u, 0xaa1803f5u, 0xa9487bfdu,
+        0xa9474ff4u, 0xa9465bf7u, 0xa94563f9u, 0x910243ffu, 0xd65f03c0u, 0xf9400bf4u,
+        0xf9400a88u, 0xb40001e8u, 0xf9408e79u, 0x9400651fu, 0xaa0003e3u, 0x90008d22u,
+        0x913fc042u, 0xaa1403e0u, 0x52807ce1u, 0xaa1703f4u, 0xaa1803f5u, 0xaa1603e4u,
+        0xaa1303e5u, 0xd63f0320u, 0xaa1503f8u, 0xb5fffd35u, 0xf94017e8u, 0xf90003e8u,
+        0xf940da68u, 0x910003e0u, 0x52807d01u, 0x52a40002u, 0xaa1703f4u, 0xaa1803f5u,
+        0xaa1603e3u, 0xaa1303e4u, 0xd63f0100u, 0xaa1503f8u, 0xb5fffb95u, 0x3cc183e0u,
+        0x3d8003e0u, 0x910003f4u, 0xaa1703e0u, 0xaa1603e1u, 0xaa1303e2u, 0xaa1803f5u,
+        0x97ff30fdu, 0xaa1503f8u, 0x17ffffd2u,
+    };
+    constexpr size_t n = sizeof(words) / sizeof(words[0]);
+    IrV2Result r{};
+    CHECK(run_words(words, n, "swift_error", IrV2OutputIntent::Recompile, r) == HEX_OK);
+    CHECK(r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "mov x21,x24\\nblr x16\\nmov x24,x21"));
+    CHECK(std::strstr(r.text, "if (hex_bank[13]"));
+    CHECK(!std::strstr(r.text, "in_x21"));
+    reject(words, 20u, 0xaa1503f9u);  // Wrong register for first capture.
+    reject(words, 40u, 0xaa1703f5u);  // Error channel replaced by an argument.
+    reject(words, 43u, 0xd63f0200u);  // Scratch X16 cannot carry the proven target.
+    reject(words, 44u, 0xaa1503f9u);  // Missing indirect capture.
+    reject(words, 68u, 0x17ffffd3u);  // Branch skips the common restore.
+    IrV2Result display{};
+    CHECK(run_words(words, n, "swift_error", IrV2OutputIntent::Display, display) == HEX_OK);
+    CHECK(display.text && !std::strstr(display.text, "hex_resume_"));
+  }
+  // A loop with three error tests and an alternate allocated error.
+  {
+    uint32_t words[] = {
+        0xa9bb6ffcu, 0xa90167fau, 0xa9025ff8u, 0xa9034ff6u, 0xa9047bfdu, 0x910103fdu,
+        0xaa1503f3u, 0xaa0003f6u, 0x97e6f206u, 0xa940a297u, 0xf940029au, 0xb40000bau,
+        0xcb1a02e9u, 0xeb09011fu, 0x54000061u, 0x1400000du, 0xb4000188u, 0x38686b48u,
+        0x7101b91fu, 0x54000121u, 0xb000b1e0u, 0x91196000u, 0x97daf665u, 0xb000b3e1u,
+        0x91390021u, 0x941ccf59u, 0x97e6f9f5u, 0x370000c0u, 0x52800b60u, 0xaa1303f5u,
+        0x940040d3u, 0xaa1503f3u, 0xb4000115u, 0xaa1303f5u, 0xa9447bfdu, 0xa9434ff6u,
+        0xa9425ff8u, 0xa94167fau, 0xa8c56ffcu, 0xd65f03c0u, 0x97e6f1e6u, 0xf9400a88u,
+        0xb40000bau, 0xcb1a02e9u, 0xeb09011fu, 0x54000061u, 0x1400000cu, 0xb4000168u,
+        0x38686b49u, 0x7101753fu, 0x54000101u, 0xcb1a02e9u, 0xf100035fu, 0x9a8903e9u,
+        0xb7f80068u, 0xeb09011fu, 0x5400092bu, 0xd4200020u, 0xcb1a02fbu, 0x1400000au,
+        0xb4000088u, 0x38686b49u, 0x7101753fu, 0x540007a0u, 0x52800580u, 0xaa1303f5u,
+        0x940040afu, 0xaa1503f3u, 0xb5fffbb5u, 0xaa1303f5u, 0x9400370fu, 0xaa1503f3u,
+        0xb5fffb35u, 0xaa0003f7u, 0xeb37c01fu, 0x54000461u, 0xf94002d8u, 0xaa1803e0u,
+        0x941ccf33u, 0x360001e0u, 0xa941231cu, 0x91000799u, 0xeb48079fu, 0x54000262u,
+        0xf9000b19u, 0x8b1c0b08u, 0xb9002117u, 0xf90002d8u, 0x97e6f1b6u, 0xf9400a88u,
+        0xb4fffc5au, 0xeb1b011fu, 0x54fffc21u, 0x17ffffe3u, 0xf9400b08u, 0x91000501u,
+        0x52800000u, 0x52800022u, 0xaa1803e3u, 0x97ea09afu, 0xaa0003f8u, 0x17ffffebu,
+        0xf100051fu, 0x1a9f97e0u, 0xaa1903e1u, 0x52800022u, 0xaa1803e3u, 0x97ea09a7u,
+        0xaa0003f8u, 0x17ffffe7u, 0x97ff5d13u, 0xaa0003e1u, 0xf0009bc0u, 0x911b2000u,
+        0xd2800002u, 0x52800003u, 0x941cce5cu, 0xaa0003f3u, 0x90004b88u, 0x3dc09500u,
+        0x3d800020u, 0xaa0003f5u, 0x941ccf7cu, 0x17ffffa6u, 0xf100035fu, 0x9a9b03e9u,
+        0xb7f800c8u, 0xeb09011fu, 0x5400008au, 0x91000508u, 0xf9000a88u, 0x17ffff9eu,
+        0xd4200020u,
+    };
+    constexpr size_t n = sizeof(words) / sizeof(words[0]);
+    IrV2Result r{};
+    CHECK(run_words(words, n, "swift_error", IrV2OutputIntent::Recompile, r) == HEX_OK);
+    CHECK(r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "mov x21,x19\\nblr x16\\nmov x19,x21"));
+    CHECK(std::strstr(r.text, "mov x19,x0\\nmov x21,x0\\nblr x16"));
+    CHECK(std::strstr(r.text, "stp xzr,x20,[sp,#80]"));
+    CHECK(!std::strstr(r.text, "in_x21"));
+    reject(words, 6u, 0xaa1403f3u);   // Missing entry carrier.
+    reject(words, 31u, 0xaa1403f3u);  // Captures receiver instead of error.
+    reject(words, 71u, 0xaa1403f3u);  // Loop capture is wrong.
+    reject(words, 117u, 0xaa0103f3u); // Payload address as error.
+    reject(words, 121u, 0xaa0103f5u); // Wrong notification register.
+    IrV2Result display{};
+    CHECK(run_words(words, n, "swift_error", IrV2OutputIntent::Display, display) == HEX_OK);
+    CHECK(display.text && !std::strstr(display.text, "hex_resume_"));
+  }
   // Constructed error in X0 with a live SP+8 local on the other path.
   {
     uint32_t words[] = {

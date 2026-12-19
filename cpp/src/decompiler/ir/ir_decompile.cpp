@@ -22,6 +22,7 @@ static constexpr uint64_t kSysRegFpsr = 0xda21u;
 struct JoinedReturnWrites {
   uint64_t physical_error_test = 0u;
   bool tagged_x0 = false;
+  uint64_t saved_error_call = 0u;
   uint32_t paired_x1 = kNoVal;
   uint32_t updated_x0 = kNoVal;
   uint32_t restore_x1_call = kNoVal;
@@ -341,8 +342,30 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
       // reject x0..x7, x16..x18, callee-saved x19..x28, x29/x30/xzr, and PAC.
       const bool ok_blr = d.kind == DEC_BLR && !d.flags && d.width == 64u &&
                           d.rn >= 8u && d.rn <= 15u;
-      if (d.kind == DEC_BL || ok_blr) {
-        if (ok_blr) {
+      // #10016, test_resume_swift_error_carrier. A nonvolatile target
+      // must be a proven pointer load followed by a captured error.
+      // Confirm the full transfer and saved-register plan after SSA binding.
+      bool saved_blr = false;
+      if (joined_writes && !joined_writes->saved_error_call && d.kind == DEC_BLR &&
+          !d.flags && d.width == 64u && d.rn >= 19u && d.rn <= 28u && d.rn != 20u && d.rn != 21u && d.pc &&
+          i + 1u < fn.word_count && fn.dec[i].kind == DEC_LOGIC_REG &&
+          fn.dec[i].rm == 21u && fn.dec[i + 1u].kind == DEC_CBNZ && fn.dec[i + 1u].rd == 21u) {
+        for (uint32_t j = 0u; j < fn.num_insts; ++j) {
+          const auto& invoke = fn.insts[j];
+          if (invoke.dead || invoke.op != OP_ICALL || invoke.pc != d.pc || invoke.src0 >= j)
+            continue;
+          const auto& target = fn.insts[invoke.src0];
+          const uint64_t offset = target.pc - fn.base_addr;
+          if (target.block == b && target.op == OP_MEM_LOAD && target.width == 64u &&
+              target.mem_bytes == 8u && !(offset % 4u) && offset / 4u < i - 1u &&
+              fn.dec[offset / 4u].rd == d.rn && has_proven_load_base(b, target.pc)) {
+            saved_blr = true;
+            joined_writes->saved_error_call = d.pc;
+          }
+        }
+      }
+      if (d.kind == DEC_BL || ok_blr || saved_blr) {
+        if (ok_blr || saved_blr) {
           saw_blr = true;
           if (out_has_blr) *out_has_blr = true;
         }
@@ -1906,6 +1929,20 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         return reject_opaque();
       for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
         if (table.resume_pair_offs[p] < slot_end) return reject_opaque();
+    }
+    if (joined_writes.saved_error_call) {
+      bool bound = false;
+      for (uint32_t c = 0u; c < table.count; ++c) {
+        const auto& site = table.sites[c];
+        if (site.resume_error_checked && site.resume_capture_error &&
+            fn.insts[site.call_inst_id].pc == joined_writes.saved_error_call) bound = true;
+      }
+      const uint32_t reg = fn.dec[(joined_writes.saved_error_call - fn.base_addr) / 4u].rn;
+      bool saved = false;
+      for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
+        if (table.resume_pairs[p][0] == reg || table.resume_pairs[p][1] == reg) saved = true;
+      if (!bound || !saved || !table.resume_x8_general || !table.error_carrier_slot)
+        return reject_opaque();
     }
     if (joined_writes.physical_error_test) {
       if (!table.resume_x8_general || !table.resume_no_caller_stack || table.count != 2u ||

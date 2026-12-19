@@ -1877,6 +1877,7 @@ struct LoweringCtx {
         step.is_tail = insts[idx].op == OP_TAILCALL;
         step.indirect_target_is_x8 = site->resume_icall_target_is_x8;
         step.capture_error = site->resume_capture_error;
+        step.publish_error = site->resume_publish_error;
         step.keep_receiver = site->resume_keep_receiver;
         if (site->resume_has_temp_x21) {
           step.temp_x21 = build_val_expr(site->resume_temp_x21, depth + 1u);
@@ -5161,9 +5162,19 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
     return lctx.build_nzcv_condition(term.val, term.cond, pc, blk_id, 0u);
   }
   if (term.op == TERM_COND_ZERO) {
-    const bool error_test = lctx.call_abi && lctx.call_abi->error_test_pc &&
+    bool error_test = lctx.call_abi && lctx.call_abi->error_test_pc &&
         (pc == lctx.call_abi->error_test_pc ||
          (lctx.call_abi->second_error_test_pc && pc == lctx.call_abi->second_error_test_pc));
+    if (!error_test && lctx.call_abi && lctx.call_abi->error_carrier_slot) {
+      for (uint32_t c = 0u; c < lctx.call_abi->count; ++c) {
+        const auto& site = lctx.call_abi->sites[c];
+        if (site.resume_error_checked && site.call_inst_id < lctx.inst_count &&
+            lctx.insts[site.call_inst_id].pc + 8u == pc) {
+          error_test = true;
+          break;
+        }
+      }
+    }
     CExpr* v = error_test ? lctx.builder->make_resume_error(pc, blk_id)
                          : lctx.build_val_expr(term.val, 0u);
     const uint8_t w = term.width ? term.width : 64u;
@@ -12416,6 +12427,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.resume_result_x1_offset = input.call_abi->resume_result_x1_offset;
     func_ast.resume_no_caller_stack = input.call_abi->resume_no_caller_stack;
     func_ast.resume_error_slot = input.call_abi->error_slot;
+    func_ast.resume_bank_receiver = input.call_abi->bank_receiver;
+    for (uint32_t c = 0u; c < input.call_abi->count; ++c)
+      if (input.call_abi->sites[c].resume_error_checked) ++func_ast.resume_test_count;
     func_ast.resume_physical_error = input.call_abi->error_test_pc &&
         !input.call_abi->error_slot && !input.call_abi->error_carrier_slot;
     func_ast.resume_error_carrier_slot = input.call_abi->error_carrier_slot;

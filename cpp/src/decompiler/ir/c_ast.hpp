@@ -337,6 +337,7 @@ struct CResumeSite {
   bool has_result_offset = false;
   bool indirect = false;
   bool capture_error = false;
+  bool publish_error = false;
   bool keep_receiver = false;
   bool is_tail = false;       // Verified direct tail branch after restoring the frame.
   uint8_t gp_arg_count = 0u;  // Explicit GP arguments on the call node (0..8).
@@ -440,6 +441,8 @@ struct CFuncAst {
   bool resume_general = false;
   bool resume_physical_error = false;  // Unsaved X21 in the AAPCS64 helper bank.
   uint16_t resume_fp_depth = 0u;  // Nonzero for FP/LR below the GP save area.
+  bool resume_bank_receiver = false;
+  uint8_t resume_test_count = 0u;
   bool resume_odd_error_frame = false;
   bool resume_dual_error = false;
   bool resume_allocated_error = false;

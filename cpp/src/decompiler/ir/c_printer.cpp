@@ -2397,8 +2397,9 @@ class CPrinter {
         return !oom_ && !truncated_;
       });
       if ((func.resume_error_slot || func.resume_error_carrier_slot || func.resume_physical_error) &&
-          resume_error_reads_ != ((func.resume_odd_error_frame || func.resume_outgoing_error || func.resume_allocated_error) ? 0u :
-                                  (func.resume_dual_error ? 2u : 1u)))
+          resume_error_reads_ != (func.resume_test_count ? func.resume_test_count :
+              ((func.resume_odd_error_frame || func.resume_outgoing_error || func.resume_allocated_error) ? 0u :
+               (func.resume_dual_error ? 2u : 1u))))
         declaration_conflict_ = true;
       if (func.resume_sites && func.resume_general && resume_emit_seq_ != resume_emit_total_) {
         declaration_conflict_ = true;
@@ -3022,6 +3023,11 @@ class CPrinter {
     // #10016, test_resume_swift_error_carrier. X21 is backed by a
     // verified nonvolatile GP, never a fabricated stack offset.
     const uint32_t carrier = f.resume_error_carrier_slot;
+    if (f.resume_bank_receiver) {
+      if (!carrier || f.resume_test_count < 2u || f.resume_receiver_slot ||
+          (pro_mask & (1u << 20u))) return false;
+      pro_mask |= 1u << 20u;
+    }
     if (f.resume_physical_error && (carrier || f.resume_error_slot || f.resume_count != 2u ||
         !f.resume_receiver_slot || (pro_mask & (1u << 21u)))) return false;
     if (f.resume_allocated_error &&
@@ -3059,6 +3065,9 @@ class CPrinter {
             (site.temp_x21 && (site.capture_error || f.resume_receiver_slot))) return false;
         if (f.resume_allocated_error && (!site.keep_receiver || site.indirect ||
             (site.capture_error && capture))) return false;
+        if (site.publish_error && (reg != 19u || site.indirect || site.capture_error))
+          return false;
+        if (f.resume_bank_receiver && site.temp_x21) return false;
         capture |= site.capture_error;
       }
       if (!capture) return false;
@@ -3481,12 +3490,18 @@ class CPrinter {
     uint64_t seen_write_pcs[512]{};
     uint8_t seen_write_tags[512]{};
     uint32_t seen_write_cnt = 0u;
-    auto find_or_add_occ = [&](const CStmt* st, uint32_t /*site_idx*/) -> int32_t {
+    auto find_or_add_occ = [&](const CStmt* st, uint32_t site_idx) -> int32_t {
       for (uint32_t i = 0u; i < resume_occ_count_; ++i)
         if (resume_occs_[i].stmt == st) return static_cast<int32_t>(i);
       if (resume_occ_count_ >= kMaxOccs) return -1;
       const uint32_t idx = resume_occ_count_++;
       resume_occs_[idx].stmt = st;
+      const auto& site = f.resume_sites[site_idx];
+      if (f.resume_test_count && site.x20_expr && site.receiver_slot == f.resume_receiver_slot &&
+          site.receiver_slot && site.x20_expr->kind == CEXPR_VAR) {
+        const int32_t v = var_idx(site.x20_expr);
+        if (v >= 0) resume_occs_[idx].receiver_var_plus_one = static_cast<uint16_t>(v + 1);
+      }
       return static_cast<int32_t>(idx);
     };
     bool changed = true;
@@ -3831,7 +3846,8 @@ class CPrinter {
         const uint32_t sw = (is_128 && !(resume_u128_narrow_ && resume_u128_narrow_[v])) ? 2u : 1u;
         if (slots + sw > max_spill_slots || cnt >= 128u) return false;
         tmp_spills[cnt++] = static_cast<uint16_t>(v);
-        slots += sw;
+        // X20 already carries this exact GP value across the call.
+        if (resume_occs_[occ].receiver_var_plus_one != v + 1u) slots += sw;
       }
       if (cnt) {
         resume_occs_[occ].spill_vars = hex::arena_alloc_zeroed<uint16_t>(scratch, cnt);
@@ -3884,7 +3900,7 @@ class CPrinter {
     resume_emit_is_tail_ = hex::arena_alloc_zeroed<bool>(scratch, kMaxResumeEmits);
     if (!resume_emit_is_tail_) return false;
     if (carrier) {
-      resume_emit_capture_ = hex::arena_alloc_zeroed<bool>(scratch, kMaxResumeEmits);
+      resume_emit_capture_ = hex::arena_alloc_zeroed<uint8_t>(scratch, kMaxResumeEmits);
       if (!resume_emit_capture_) return false;
     }
     resume_emit_total_ = 0u;
@@ -3915,7 +3931,11 @@ class CPrinter {
             if (s->kind == CSTMT_RETURN && (!id || !f.resume_sites[id - 1u].is_tail)) return true;
             if (resume_emit_total_ >= kMaxResumeEmits) return false;
             resume_emit_is_tail_[resume_emit_total_] = id && f.resume_sites[id - 1u].is_tail;
-            if (carrier) resume_emit_capture_[resume_emit_total_] = id && f.resume_sites[id - 1u].capture_error;
+            if (carrier && id) {
+              const auto& site = f.resume_sites[id - 1u];
+              resume_emit_capture_[resume_emit_total_] = site.publish_error ? 2u :
+                  (site.capture_error ? 1u : 0u);
+            }
             ++resume_emit_total_;
           }
           return true;
@@ -4115,7 +4135,8 @@ class CPrinter {
              "        \"stp x4,x5,[sp,#32]\\nstp x6,x7,[sp,#48]\\nstp x8,xzr,[sp,#64]\\n\"\n");
       if (f.resume_record_q_offset) emit_c("        \"stp x20,x21,[sp,#96]\\n\"\n");
       if (f.resume_outgoing_error) emit_c("        \"str x20,[sp,#112]\\n\"\n");
-      emit_c((carrier || f.resume_physical_error) ? "        \"stp xzr,x21,[sp,#80]\\n\"\n"
+      if (f.resume_bank_receiver) emit_c("        \"stp xzr,x20,[sp,#80]\\n\"\n");
+      else emit_c((carrier || f.resume_physical_error) ? "        \"stp xzr,x21,[sp,#80]\\n\"\n"
                      : "        \"stp xzr,xzr,[sp,#80]\\n\"\n");
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
         emit_c("        \"stp x"); emit_u64_dec(f.resume_pairs[p][0]);
@@ -4144,7 +4165,7 @@ class CPrinter {
         "ldr x12,[sp,#80]\ncbz x12,2f\nldp x0,x1,[sp]\nldp x2,x3,[sp,#16]\n"
         "ldp x4,x5,[sp,#32]\nldp x6,x7,[sp,#48]\nldp x8,x16,[sp,#64]\n"
 )asm");
-      if (carrier) emit_c("        \"ldr x21,[sp,#88]\\n\"\n");
+      if (carrier && !f.resume_bank_receiver) emit_c("        \"ldr x21,[sp,#88]\\n\"\n");
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
         emit_c("        \"ldp x"); emit_u64_dec(f.resume_pairs[p][0]);
         emit_c(",x"); emit_u64_dec(f.resume_pairs[p][1]);
@@ -4192,7 +4213,8 @@ class CPrinter {
           }
         } else {
           emit_c("\\nb.ne 3f\\n");
-          if ((f.resume_outgoing_error || f.resume_allocated_error) && resume_emit_capture_[j - 1u]) {
+          if ((f.resume_outgoing_error && resume_emit_capture_[j - 1u]) || (carrier && (resume_emit_capture_[j - 1u] == 2u ||
+              (f.resume_allocated_error && resume_emit_capture_[j - 1u])))) {
             emit_c("mov x19,x0\\nmov x21,x0\\nblr x16\\n");
           } else if (carrier && resume_emit_capture_[j - 1u]) {
             emit_c("mov x21,x"); emit_u64_dec(carrier);
@@ -4395,6 +4417,8 @@ class CPrinter {
           emit_c(" = ("); emit_type(param.type);
           if (f.resume_record_q_offset && (reg == 20u || reg == 21u)) {
             emit_ch(')'); emit_sv(frame_out_); emit_ch('['); emit_u64_dec(reg - 8u); emit_c("];\n");
+          } else if (f.resume_bank_receiver && reg == 20u) {
+            emit_ch(')'); emit_sv(frame_out_); emit_c("[11];\n");
           } else if (f.resume_allocated_error && reg == 20u) {
             emit_ch(')'); emit_sv(frame_out_); emit_c("[13];\n");
           } else {
@@ -4596,6 +4620,7 @@ class CPrinter {
       uint32_t save_slot = 0u;
       for (uint32_t k = 0u; k < scnt; ++k) {
         const uint32_t v = resume_occs_[occ].spill_vars[k];
+        if (resume_occs_[occ].receiver_var_plus_one == v + 1u) continue;
         const auto& decl = (v < cur_func_->param_count)
                                ? cur_func_->params[v]
                                : cur_func_->locals[v - cur_func_->param_count];
@@ -4674,8 +4699,11 @@ class CPrinter {
         } else {
           emit_indent(indent); emit_sv(decl.name); emit_c(" = (");
           emit_type(decl.type); emit_ch(')');
-          emit_slot_rval(load_slot); emit_c(";\n");
-          ++load_slot;
+          if (resume_occs_[occ].receiver_var_plus_one == v + 1u)
+            field(resume_x20_reserved_slot_);
+          else
+            emit_slot_rval(load_slot++);
+          emit_c(";\n");
         }
       }
       // #10016 (3040), test_joined_double_copy. The only accepted
@@ -7545,7 +7573,18 @@ typedef struct {
           declaration_conflict_ = true;
           return;
         }
-        ++resume_error_reads_;
+        if (cur_func_->resume_test_count) {
+          // Structured code can duplicate a join. Count distinct
+          // original tests so a duplicate cannot hide a missing branch.
+          uint32_t i = 0u;
+          while (i < resume_error_reads_ && resume_error_pcs_[i] != e->source_addr) ++i;
+          if (i == resume_error_reads_) {
+            if (i >= 16u) { declaration_conflict_ = true; return; }
+            resume_error_pcs_[resume_error_reads_++] = e->source_addr;
+          }
+        } else {
+          ++resume_error_reads_;
+        }
         emit_sv(frame_out_); emit_ch('[');
         emit_u64_dec(cur_func_->resume_physical_error ? 11u :
                      cur_func_->resume_error_slot ? cur_func_->resume_error_slot
@@ -8288,6 +8327,7 @@ typedef struct {
   struct ResumeOcc {
     const CStmt* stmt = nullptr;
     uint16_t* spill_vars = nullptr;
+    uint16_t receiver_var_plus_one = 0u;
     uint16_t remat_vars[16]{};
     uint8_t spill_cnt = 0u;
     uint8_t remat_cnt = 0u;
@@ -8301,8 +8341,9 @@ typedef struct {
   uint32_t resume_x20_saved_off_ = 0u;
   uint32_t resume_emit_total_ = 0u;
   bool* resume_emit_is_tail_ = nullptr;
-  bool* resume_emit_capture_ = nullptr;
+  uint8_t* resume_emit_capture_ = nullptr;
   uint32_t resume_error_reads_ = 0u;
+  uint64_t resume_error_pcs_[16]{};
   uint32_t resume_emit_seq_ = 0u;
   const CExpr** resume_remat_expr_ = nullptr;
   hex::StringView body_name_{};
