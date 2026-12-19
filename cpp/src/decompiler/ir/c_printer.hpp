@@ -44,6 +44,7 @@ struct CPrinterOptions {
   bool forward_joined_result_keep_s0 = false;  // Preserve X0:X1 and Q1..Q3 alongside S0.
   uint16_t joined_s_pair_offset = 0u;  // Proven final LDP S0,S1 from the shared frame.
   uint16_t restore_entry_x1_site = 0u;  // 1-based site with a proven MOV X1,Xsaved.
+  bool joined_tagged_x0 = false;  // Bounded byte-string comparisons use unaligned loads.
   const JoinedGpTags* joined_gp_tags = nullptr;
   uint16_t dispatch_bytes = 0u;
   bool dispatch_fp = false;

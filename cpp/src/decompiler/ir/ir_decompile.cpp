@@ -21,6 +21,7 @@ static constexpr uint64_t kSysRegFpsr = 0xda21u;
 // The frame planner must mirror each live definition to its result register.
 struct JoinedReturnWrites {
   uint64_t physical_error_test = 0u;
+  bool tagged_x0 = false;
   uint32_t paired_x1 = kNoVal;
   uint32_t updated_x0 = kNoVal;
   uint32_t restore_x1_call = kNoVal;
@@ -325,6 +326,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   bool saw_bare_x0_load = false;
   bool saw_w0_literal = false;
   bool saw_x0_load = false;
+  bool all_x0_tagged = true;
   bool saw_entry_field_compare = false;
   bool saw_checked_reload = false;
   bool all_field_loads_guarded = true;
@@ -370,6 +372,12 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         case DEC_CBZ: case DEC_CBNZ: case DEC_NOP: case DEC_SP_ADD_IMM:
           break;
         case DEC_LDP: {
+          // #10016, test_joined_scratch_comparisons (4800). Plain LDP W
+          // zero-extends both destinations. No writeback, no return lane,
+          // and no overlapping pair destinations.
+          if (d.width == 32u && !d.flags && !d.subop && d.addr_mode == ADDR_SIGNED_OFFSET &&
+              d.rn >= 8u && d.rn <= 28u && d.rd >= 8u && d.rd <= 28u &&
+              d.rm >= 8u && d.rm <= 28u && d.rd != d.rm) break;
           if (d.width != 64u) return false;
           // #10016 (2635), test_joined_checked_x1_pair. Preserve a high
           // X1 load on a call-free branch. The two addresses must be an
@@ -575,6 +583,26 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                 d.rn >= 19u && d.rn <= 28u && i < fn.word_count &&
                 fn.dec[i].kind == DEC_CBZ && fn.dec[i].rd == 0u &&
                 fn.dec[i].width == 64u;
+            // #10016, test_joined_scratch_comparisons (4800).
+            // Guarded string access: the sign of the byte loaded through
+            // X0 selects the representation. Keep this value from SSA,
+            // whether it came directly from a parameter or from a reload.
+            const bool tagged = [&] {
+              if (i + 3u != fn.blk_end[b] || d.addr_mode != ADDR_UNSIGNED_OFFSET ||
+                  !((!b && d.rn >= 1u && d.rn <= 7u) ||
+                    (b && d.rn >= 19u && d.rn <= 28u))) return false;
+              const auto& tag = fn.dec[i];
+              const auto& mask = fn.dec[i + 1u];
+              const auto& test = fn.dec[i + 2u];
+              return tag.kind == DEC_MEM_LOAD && tag.flags == DEC_FLAG_SIGNED &&
+                  tag.addr_mode == ADDR_UNSIGNED_OFFSET && !tag.rn && tag.aux == 1u &&
+                  tag.rd >= 8u && tag.rd <= 15u && tag.width == 32u &&
+                  mask.kind == DEC_LOGIC_IMM && !mask.flags && !mask.subop &&
+                  mask.rd >= 8u && mask.rd <= 15u && mask.rd != tag.rd &&
+                  mask.rn == tag.rd && mask.width == 32u && mask.imm_u == 255u &&
+                  test.kind == DEC_TBNZ && test.rd == tag.rd && test.aux == 31u;
+            }();
+            all_x0_tagged &= tagged;
             saw_x0_load = true;
             // #10016 (3218). On the call-free pre-prologue exit X0
             // must remain untouched. Mirror this nullable load where it
@@ -677,6 +705,25 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
             }
             if (joined_writes->restore_x1_call == kNoVal) return false;
             break;
+          }
+          // #10016, test_joined_scratch_comparisons. X2 is a
+          // comparison temporary, copied directly from a BL result.
+          // Neither MOV nor the tag test alters X0:X1 or Q0..Q3.
+          if (d.kind == DEC_LOGIC_REG && !d.flags && d.width == 64u &&
+              d.subop == 4u && !d.aux && d.rd == 2u && d.rn == 31u && !d.rm &&
+              i >= fn.blk_start[b] + 2u && fn.dec[i - 2u].kind == DEC_BL &&
+              i + 2u == fn.blk_end[b] && i + 3u < fn.word_count) {
+            const auto& tag = fn.dec[i];
+            const auto& sign = fn.dec[i + 1u];
+            const auto& cmp = fn.dec[i + 2u];
+            if (tag.kind == DEC_MEM_LOAD && tag.flags == DEC_FLAG_SIGNED && tag.width == 64u &&
+                tag.addr_mode == ADDR_UNSIGNED_OFFSET && tag.rd == 8u &&
+                tag.rn >= 19u && tag.rn <= 28u && tag.aux == 1u &&
+                sign.kind == DEC_TBNZ && sign.rd == tag.rd && sign.aux == 63u &&
+                cmp.kind == DEC_SUB_REG && cmp.width == 64u && cmp.rd == 31u &&
+                cmp.flags == DEC_FLAG_SETS_FLAGS && cmp.rn == d.rd &&
+                cmp.rm == tag.rd && fn.dec[i + 3u].kind == DEC_B_COND)
+              break;
           }
           if ((d.flags & DEC_FLAG_FP_SIMD) ||
               (d.rd != 31u && (d.rd < 8u || d.rd > 28u)))
@@ -790,6 +837,9 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         saw_blr || saw_x0_load || saw_w0_literal || !joined_writes->count) return false;
   } else if (saw_w0_literal) {
     if (!hit_entry || saw_blr || saw_x0_load) return false;
+  } else if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr &&
+             joined_writes && saw_x0_load && all_x0_tagged) {
+    joined_writes->tagged_x0 = true;
   } else if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr) {
     if (!saw_entry_field_compare || !saw_checked_reload || !all_field_loads_guarded)
       return false;
@@ -1822,7 +1872,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       if (!restore_entry_x1) return reject_opaque();
     }
     const bool direct_entry = joined_reaches_entry && !joined_has_blr && !restore_entry_x1;
-    const bool can_keep_x0 = direct_entry
+    // #10016, test_joined_scratch_comparisons. This secondary path
+    // requires an actual indirect call and a complete X8 frame. Other
+    // entry-field cases still require the all-direct proof below.
+    const bool tagged_x0 = joined_writes.tagged_x0 && has_icall_site &&
+        table.resume_x8_general && !joined_has_early_ret && !restore_entry_x1;
+    const bool can_keep_x0 = (direct_entry && !tagged_x0)
         ? all_direct && table.resume_general && !table.resume_x8_general &&
           !joined_has_bare_x0_load && !joined_has_early_ret
         : table.resume_x8_general;
@@ -2681,6 +2736,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.forward_opaque_result = opaque_result && (!joined_result || table.resume_stack_receiver);
   backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;
   backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
+  backend_cfg.printer.joined_tagged_x0 = joined_result && joined_writes.tagged_x0;
   backend_cfg.printer.joined_gp_tags = gp_literals ? &gp_tags : nullptr;
   backend_cfg.printer.restore_entry_x1_site = restore_entry_x1;
   backend_cfg.printer.joined_s_pair_offset = joined_result ? s_pair : 0u;

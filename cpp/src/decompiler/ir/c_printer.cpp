@@ -8057,12 +8057,29 @@ typedef struct {
           emit_ch('\n');
           break;
         }
-        emit_child_expr(l, expr_precedence(l) < 14u, depth);
-        emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));
-        if (l && s->assign_op == CASSIGN_EQ) {
-          emit_assigned_value(printed_type(l), r, depth);
+        // #10016, test_joined_scratch_comparisons. LDUR Xn can read
+        // the last eight bytes of an inline string at an odd offset.
+        // Copy into the unsigned destination without an unaligned lvalue.
+        const CExpr* addr = opts_.joined_tagged_x0 && r && r->kind == CEXPR_DEREF &&
+            r->lhs && r->lhs->kind == CEXPR_CAST ? r->lhs->lhs : nullptr;
+        if (addr && addr->kind == CEXPR_BINARY && addr->op == CBIN_ADD &&
+            addr->rhs && addr->rhs->kind == CEXPR_CONST_INT && (addr->rhs->int_val & 7u) &&
+            s->assign_op == CASSIGN_EQ && l && l->kind == CEXPR_VAR &&
+            !l->type.ptr_depth && l->type.kind == CTYPE_UINT && l->type.width_bits == 64u &&
+            !r->type.ptr_depth && r->type.kind == CTYPE_UINT && r->type.width_bits == 64u) {
+          emit_c("__builtin_memcpy(&");
+          emit_expr(l, depth + 1u);
+          emit_c(", (const void*)(uintptr_t)(");
+          emit_expr(addr, depth + 1u);
+          emit_c("), 8)");
         } else {
-          emit_child_expr(r, expr_precedence(r) < 2u, depth);
+          emit_child_expr(l, expr_precedence(l) < 14u, depth);
+          emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));
+          if (l && s->assign_op == CASSIGN_EQ) {
+            emit_assigned_value(printed_type(l), r, depth);
+          } else {
+            emit_child_expr(r, expr_precedence(r) < 2u, depth);
+          }
         }
         emit_ch(';');
         emit_trailing_comment(s);

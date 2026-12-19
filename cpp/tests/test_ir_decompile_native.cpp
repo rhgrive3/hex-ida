@@ -8512,6 +8512,79 @@ static void test_preserved_error_carrier() {
 
 // #10016 (2635). An append can skip every call with either the original
 // X1 or the high half of a checked LDP in the second result register.
+static void test_joined_scratch_comparisons() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // #10016 (4800). A short byte string can return the entry
+  // pointer or call a helper. The other representation uses BLR + BL.
+  uint32_t words[] = {
+      0xd101c3ffu, 0xa9035ff8u, 0xa90457f6u, 0xa9054ff4u,
+      0xa9067bfdu, 0x910183fdu, 0xaa0103f3u, 0xaa0003f4u,
+      0xf9400015u, 0xf9400420u, 0x39c05c09u, 0x12001d28u,
+      0x37f800c9u, 0x29465a88u, 0xf840e00au, 0xb400004au,
+      0x94000123u, 0x14000005u, 0xf9400288u, 0x1e2703e0u,
+      0xd63f0100u, 0x94000123u, 0xa9467bfdu, 0xa9454ff4u,
+      0xa94457f6u, 0xa9435ff8u, 0x9101c3ffu, enc_ret()};
+  constexpr uint32_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result res{};
+  CHECK(run_decompile(words, n, "tagged_ptr", &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  const std::string text(res.text ? res.text : "", res.text_len);
+  CHECK(text.find("2: ldr x1,[sp,#8]") != std::string::npos);
+  CHECK(text.find("__builtin_memcpy(&v") != std::string::npos);
+  CHECK(text.find(" + 14), 8);") != std::string::npos);
+  CHECK(text.find("hex_resume_3:") != std::string::npos);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    CHECK(run_decompile(words, n, "tagged_ptr_negative", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+    words[at] = saved;
+  };
+  reject(9u, 0xf9400421u);   // overwrite X1
+  reject(10u, 0x39c05c29u); // tag not from X0
+  reject(11u, 0x12001928u); // mask discards the sign bit
+  reject(12u, 0x37f800c8u); // TBNZ tests the wrong register
+  reject(13u, 0x29465a81u); // first LDP destination is W1
+  reject(13u, 0x29461688u); // second LDP destination is W5
+  reject(13u, 0x29c65a88u); // LDP with writeback
+  reject(20u, 0x94000123u); // no indirect call
+
+  // Test the post-call X2 alias independently of return inference.
+  auto joined = [](uint32_t move, uint32_t cmp) -> int {
+    const uint32_t code[] = {
+        0x94000123u, move, 0x39805e88u, 0xb7f80088u, cmp, 0x54000040u,
+        0x94000123u, enc_ret()};
+    hex::Arena arena, scratch;
+    arena.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    SsaBuildOptions opts{};
+    opts.check_executable_return_abi = true;
+    SsaFunction fn{};
+    if (build_and_optimize_arm64_ssa(arena, code, 8u, kBase, &opts, &fn) != HEX_OK)
+      return -1;
+    return hex::decompiler::ir::joined_call_results_for_test(scratch, fn) ? 1 : 0;
+  };
+  CHECK(joined(0xaa0003e2u, 0xeb08005fu) == 1);
+  CHECK(joined(0xaa0003e1u, 0xeb08005fu) == 0);
+  CHECK(joined(0xaa0003e2u, 0xeb08007fu) == 0);
+}
+
 static void test_joined_indexed_null() {
   auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
                           IrV2Result* out_res,
@@ -8840,6 +8913,7 @@ int main() {
   test_joined_nullable_stack_copy();
   test_joined_double_copy();
   test_guarded_gp_tags();
+  test_joined_scratch_comparisons();
   test_joined_indexed_null();
   test_joined_checked_x1_pair();
   test_joined_stack_s_pair();
