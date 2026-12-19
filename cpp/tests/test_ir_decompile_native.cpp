@@ -9216,7 +9216,82 @@ static void test_joined_copy_loops() {
   reject(36u, 0x3840154au);  // Overlapping address and data registers.
 }
 
+// #10016 (3009): post-index X0 feeds either the inline copy or the loop call.
+static void test_joined_cursor_store() {
+  uint32_t words[] = {
+      // Save frame, guard zero count.
+      0xd10203ffu, 0xa9045ff8u, 0xa90557f6u, 0xa9064ff4u, 0xa9077bfdu,
+      0x9101c3fdu, 0xf90003e0u, 0x390023ffu, 0xb40005c3u,
+      // Reject overflow, allocate count * 32.
+      0xaa0303f7u, 0xd37bfc68u, 0xb5000628u, 0xaa0203f4u, 0xaa0103f6u,
+      0xaa0003f3u, 0xd37beae0u, 0x940000a0u,
+      // Initialize bounds and spill the cursor.
+      0xaa0003f5u, 0xa9000260u, 0x8b171408u, 0xf9000a68u, 0xa90303e0u,
+      0x9100c3e8u, 0xa90123f3u, 0x9100e3e8u, 0xf90013e8u, 0x3900a3ffu,
+      0xeb1402dfu, 0x54000300u, 0x910022d6u, 0xaa1503e8u, 0x1400000bu,
+      // Copy 16+8 bytes inline.
+      0x3dc002c0u, 0xf9400ac9u, 0xf9000809u, 0x3d800000u,
+      // Advance the cursors and save X8.
+      0x91008108u, 0xf9001fe8u, 0x910082d6u, 0x910082e9u, 0xeb14013fu,
+      0x54000180u,
+      // Copy the header via STR X9,[X0],#8. Inspect the tag.
+      0xaa1603f7u, 0xf85f8ee9u, 0xaa0803e0u, 0xf8008409u, 0x39c07ee9u,
+      0x36fffe29u,
+      // Out-of-line copy and X8 reload.
+      0xa9400ac1u, 0x940000a0u, 0xf9401fe8u, 0x17fffff1u,
+      // Commit the end pointer, restore and return. Overflow traps.
+      0xaa1503e8u, 0xf9000668u, 0xa9477bfdu, 0xa9464ff4u, 0xa94557f6u,
+      0xa9445ff8u, 0x910203ffu, 0xd65f03c0u, 0x940000a0u, 0xd4200020u,
+  };
+  auto run = [&](bool expect_ok) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "joined_cursor_store";
+    in.name_len = sizeof("joined_cursor_store") - 1u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!expect_ok) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(status == HEX_OK && res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    const auto header = c.find("hex_bank[0] = (uint64_t)v");
+    const auto vec = c.find("__builtin_memcpy(&hex_bank[22], &v", header);
+    CHECK(header != std::string::npos && vec != std::string::npos && header < vec);
+    const auto id = header + sizeof("hex_bank[0] = (uint64_t)") - 1u;
+    const auto stop = c.find(';', id);
+    CHECK(stop != std::string::npos && stop > id);
+    const auto dest = c.substr(id, stop - id);
+    CHECK(c.find("__hex_a64_store_q(" + dest + ",", vec) != std::string::npos);
+    CHECK(c.find("hex_bank[0] = (uint64_t)(" + dest + ");", vec) != std::string::npos);
+  };
+  run(true);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    run(false);
+    words[at] = saved;
+  };
+  reject(45u, 0xf8010409u);  // STR advances by 16.
+  reject(44u, 0xaa0903e0u);  // X0 and X8 do not agree.
+  reject(35u, 0x3d800020u);  // Store through X1.
+  reject(36u, 0x91006108u);  // Unexpected cursor stride.
+  reject(50u, 0xf9401be8u);  // Reload from wrong slot.
+  reject(37u, 0xf9001be8u);  // Save to wrong slot.
+  reject(45u, 0xf8008429u);  // Writeback to X1.
+  reject(35u, 0x3d800001u);  // Wrong Q store.
+}
+
 int main() {
+  test_joined_cursor_store();
   test_joined_copy_loops();
   test_joined_nullable_stack_copy();
   test_joined_double_copy();

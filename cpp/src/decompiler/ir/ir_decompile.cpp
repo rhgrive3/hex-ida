@@ -30,6 +30,8 @@ struct JoinedReturnWrites {
   uint32_t restore_x1_call = kNoVal;
   uint32_t stack_q = kNoVal;
   uint32_t nullable_x0 = kNoVal;
+  uint32_t copy_cursor = kNoVal;
+  bool saw_cursor_store = false;
   bool saw_x0_zero = false;
   static constexpr uint32_t kCapacity = 16u;
   // #10016 (2180), test_resume_swift_error_carrier. A bare SSA id
@@ -400,6 +402,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   bool hit_entry = false;
   bool saw_early_ret = false;
   bool saw_blr = false;
+  const auto cursor_id = joined_writes ? joined_copy_cursor(fn) : kNoVal;
   bool saw_bare_x0_load = false;
   bool saw_w0_literal = false;
   bool saw_x0_load = false;
@@ -661,17 +664,27 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
               i < fn.blk_end[b] && fn.dec[i].kind == DEC_MEM_STORE &&
               fn.dec[i].width == 64u && fn.dec[i].flags == DEC_FLAG_FP_SIMD &&
               fn.dec[i].rd == d.rd && fn.dec[i].addr_mode == ADDR_UNSIGNED_OFFSET;
+          // #10016, test_joined_cursor_store. Restrict the Q PHI
+          // exception to the store at the checked X0 writeback address.
+          const bool copy_q = d.width == 128u && d.flags == DEC_FLAG_FP_SIMD &&
+              d.rd == 0u && d.addr_mode == ADDR_UNSIGNED_OFFSET && !d.imm_s &&
+              d.rn >= 19u && d.rn <= 28u && cursor_id != kNoVal;
           if (joined_writes && d.flags == DEC_FLAG_FP_SIMD && (d.width == 128u || d_copy || post_d) &&
               d.rd < 4u && (post_d || d.addr_mode == ADDR_UNSIGNED_OFFSET ||
                             d.addr_mode == ADDR_UNSCALED || d.addr_mode == ADDR_REG_OFFSET)) {
             uint32_t id = kNoVal;
             if (joined_writes->count >= JoinedReturnWrites::kCapacity ||
-                !has_proven_load_base(b, d.pc, &id, d.width, nullptr, post_d)) return false;
+                !has_proven_load_base(b, d.pc, &id, d.width, nullptr, post_d || copy_q)) return false;
             bool stored = false;
             for (uint32_t k = id + 1u; k < fn.num_insts; ++k) {
               const auto& use = fn.insts[k];
               if (!use.dead && use.block == b && use.op == OP_MEM_STORE &&
                   use.width == d.width && use.src1 == id && use.pc > d.pc) {
+                if (copy_q) {
+                  if (joined_writes->copy_cursor != kNoVal || use.src0 != cursor_id)
+                    return false;
+                  joined_writes->copy_cursor = use.src0;
+                }
                 stored = true;
                 break;
               }
@@ -818,6 +831,15 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
               fn.dec[i - 2u].addr_mode == ADDR_POST_INDEX &&
               fn.dec[i - 2u].rn >= 8u && fn.dec[i - 2u].rn <= 28u)
             break;  // The immediate predecessor validates both halves.
+          if (joined_writes && !d.rn && d.addr_mode == ADDR_POST_INDEX &&
+              i > fn.blk_start[b] + 1u) {
+            const auto id = cursor_id;
+            if (id == kNoVal || fn.insts[id].pc != d.pc || joined_writes->saw_cursor_store)
+              return false;
+            joined_writes->saw_cursor_store = true;
+            --i;  // The same proof consumed MOV X0,X8 in this block.
+            break;
+          }
           // #10016 (R17 Role M): Admit non-FP writeback stores only when the
           // updated base register rn is in x8..x28 (never x0..x7, x29/x30/sp/xzr).
           if ((d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) &&
@@ -1040,6 +1062,11 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   if (out_reaches_entry) *out_reaches_entry = hit_entry;
   if (out_has_bare_x0_load) *out_has_bare_x0_load = saw_bare_x0_load;
   else if (saw_bare_x0_load && !saw_blr) return false;
+  if (joined_writes && (joined_writes->saw_cursor_store || joined_writes->copy_cursor != kNoVal)) {
+    if (!joined_writes->saw_cursor_store || joined_writes->copy_cursor == kNoVal ||
+        !hit_entry || saw_blr || saw_early_ret || (out_replaces_x0 && *out_replaces_x0))
+      return false;
+  }
   if (joined_writes && (joined_writes->stack_q != kNoVal || joined_writes->nullable_x0 != kNoVal)) {
     if (!saw_early_ret || joined_writes->stack_q == kNoVal ||
         joined_writes->nullable_x0 == kNoVal || joined_writes->updated_x0 != kNoVal ||
@@ -2205,6 +2232,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         const auto tag = joined_writes.writes[i].tag;
         if (writes[id] && writes[id] != tag) return reject_opaque();
         writes[id] = tag;
+      }
+      if (joined_writes.copy_cursor != kNoVal) {
+        const auto id = joined_writes.copy_cursor;
+        if (!all_direct || writes[id] || fn.insts[id].dead || table.resume_result_x1_offset)
+          return reject_opaque();
+        writes[id] = 0x70u;
       }
       if (joined_writes.nullable_x0 != kNoVal) {
         const auto id = joined_writes.nullable_x0;

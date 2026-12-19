@@ -278,4 +278,8 @@ uint32_t build_type_call_site_meta(const SsaCallAbiTable& table, const char* con
                                    const uint32_t* callee_name_lens = nullptr,
                                    uint32_t callee_name_lens_count = 0u);
 
+// #10016, test_joined_cursor_store. Return the SSA writeback that
+// supplies both the inlined copy destination and a loop call's X0.
+uint32_t joined_copy_cursor(const SsaFunction& fn);
+
 }  // namespace hex::decompiler::ir

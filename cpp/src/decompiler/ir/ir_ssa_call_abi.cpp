@@ -2519,6 +2519,81 @@ bool guarded_fcvt_result(const SsaFunction& fn) {
   return reaches_zero[0];
 }
 
+// #10016, test_joined_cursor_store. A direct allocation feeds the
+// destination PHI. Each iteration advances X0 by the header size, then
+// either copies Q0 to that address or passes it to the next BL.
+uint32_t joined_copy_cursor(const SsaFunction& fn) {
+  if (!fn.ret_abi_ambiguous || !fn.call_snaps || !fn.dec || !fn.phi_args ||
+      !fn.cfg.dom_tin || !fn.cfg.dom_tout || !fn.blk_start || !fn.terms ||
+      fn.num_call_snaps < 2u || fn.num_call_snaps > 3u) return kNoVal;
+  for (uint32_t c = 0; c < fn.num_call_snaps; ++c) {
+    const auto& snap = fn.call_snaps[c];
+    if (snap.call_inst >= fn.num_insts || snap.gp[0] >= fn.num_insts ||
+        snap.gp[8] >= fn.num_insts) continue;
+    const auto& call = fn.insts[snap.call_inst];
+    const auto& arg = fn.insts[snap.gp[0]];
+    const auto& cursor = fn.insts[snap.gp[8]];
+    if (call.dead || call.op != OP_CALL || call.block >= fn.num_blocks ||
+        fn.terms[call.block].op == TERM_TRAP || arg.dead || arg.op != OP_ADD ||
+        arg.width != 64u || arg.src0 != snap.gp[8] || arg.src1 >= fn.num_insts ||
+        fn.insts[arg.src1].op != OP_CONST || fn.insts[arg.src1].imm != 8u ||
+        cursor.dead || cursor.op != OP_PHI || cursor.width != 64u ||
+        cursor.block != arg.block || cursor.block >= fn.num_blocks ||
+        cursor.phi_cnt != 2u || cursor.phi_off > fn.num_phi_args ||
+        fn.num_phi_args - cursor.phi_off < 2u || !fn.dominates(cursor.block, call.block))
+      continue;
+    const uint64_t idx = (arg.pc - fn.base_addr) / 4u;
+    if (idx >= fn.word_count || idx <= fn.blk_start[arg.block]) continue;
+    const auto& mov = fn.dec[idx - 1u];
+    const auto& st = fn.dec[idx];
+    if (mov.kind != DEC_LOGIC_REG || mov.rd || mov.rn != 31u || mov.rm != 8u ||
+        mov.flags || mov.width != 64u || mov.subop != 4u || mov.aux ||
+        st.kind != DEC_MEM_STORE || st.flags || st.width != 64u || st.rn ||
+        st.rd < 8u || st.rd > 28u || st.addr_mode != ADDR_POST_INDEX || st.imm_s != 8)
+      continue;
+    bool init = false, advance = false;
+    for (uint32_t j = 0; j < 2u; ++j) {
+      const auto& edge = fn.phi_args[cursor.phi_off + j];
+      if (edge.val >= fn.num_insts || edge.pred_blk >= fn.num_blocks) return kNoVal;
+      const auto& v = fn.insts[edge.val];
+      if (v.dead || v.width != 64u || v.block >= fn.num_blocks) return kNoVal;
+      if (v.op == OP_CALL && v.block != cursor.block && fn.dominates(v.block, cursor.block))
+        init = true;
+      if (v.op == OP_ADD && v.block == edge.pred_blk && fn.dominates(cursor.block, v.block) &&
+          v.src1 < fn.num_insts && fn.insts[v.src1].op == OP_CONST &&
+          fn.insts[v.src1].imm == 32u && v.src0 < fn.num_insts) {
+        // The next record follows either this same cursor or its SP
+        // reload after BL. The update is stored back to that same slot.
+        const auto& base = fn.insts[v.src0];
+        const uint64_t step = (v.pc - fn.base_addr) / 4u;
+        if (base.dead || base.op != OP_PHI || base.block != v.block || base.phi_cnt != 2u ||
+            base.phi_off > fn.num_phi_args || fn.num_phi_args - base.phi_off < 2u ||
+            step + 1u >= fn.word_count) return kNoVal;
+        const auto& save = fn.dec[step + 1u];
+        if (save.kind != DEC_MEM_STORE || save.flags || save.rn != 31u || save.rd != 8u ||
+            save.width != 64u || save.addr_mode != ADDR_UNSIGNED_OFFSET ||
+            fn.dec[step].kind != DEC_ADD_IMM || fn.dec[step].rd != 8u) return kNoVal;
+        bool same = false, reloaded = false;
+        for (uint32_t l = 0u; l < 2u; ++l) {
+          const auto& prev = fn.phi_args[base.phi_off + l];
+          if (prev.val >= fn.num_insts) return kNoVal;
+          if (prev.val == snap.gp[8]) same = true;
+          const auto& ld = fn.insts[prev.val];
+          if (ld.dead || ld.op != OP_MEM_LOAD || ld.block != call.block ||
+              ld.pc != call.pc + 4u || ld.pc - fn.base_addr >= fn.word_count * 4ULL) continue;
+          const auto& reload = fn.dec[(ld.pc - fn.base_addr) / 4u];
+          if (reload.kind == DEC_MEM_LOAD && !reload.flags && reload.rn == 31u &&
+              reload.rd == 8u && reload.width == 64u && reload.addr_mode == ADDR_UNSIGNED_OFFSET &&
+              reload.imm_s == save.imm_s) reloaded = true;
+        }
+        advance = same && reloaded;
+      }
+    }
+    if (init && advance) return snap.gp[0];
+  }
+  return kNoVal;
+}
+
 HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVariant variant,
                                      const SsaCallProtoLookup* lookup, hex::Arena& out_arena,
                                      SsaCallAbiTable* out, SsaCallAbiWorkStats* work,
@@ -8095,11 +8170,16 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     const bool allow_two_call_icall_gap =
         non_trap_calls == 2u && !allow_joined_without_gap &&
         has_unresolved_gap && has_icall_site && !any_indirect_result_unknown;
-    if (non_trap_calls < 3u && !has_any_x20_off && !allow_two_call_icall_gap &&
-        !odd_error_frame && !context_carrier && !nullable_dispatch_start && !forwarded_receiver &&
-        !cursor_loop && !receiver_copy) return 0u;
     if (receiver_copy && (!no_caller_stack || !x20_receiver_mode || !plan[0].has_x20_val ||
         !plan[0].icall_x8 || plan[0].gp_cnt != 1u || plan[0].vec_mask != 3u)) return 0u;
+    // #10016, test_joined_cursor_store (3009). Two direct sites
+    // suffice when the second repeats with a proven cursor. Never count
+    // the optional trap BL or combine this with an unknown X8 result.
+    const bool direct_copy_loop = allow_joined_without_gap && non_trap_calls == 2u &&
+        !has_icall_site && !any_indirect_result_unknown && no_caller_stack &&
+        has_unresolved_gap && joined_copy_cursor(fn) != kNoVal;
+    if (!direct_copy_loop && non_trap_calls < 3u && !has_any_x20_off && !allow_two_call_icall_gap &&
+        !odd_error_frame && !context_carrier && !nullable_dispatch_start && !forwarded_receiver && !cursor_loop && !receiver_copy) return 0u;
     if (forwarded_receiver && (!plan[1].has_x20_val ||
         plan[1].x20_val != sites[0].call_inst_id)) return 0u;
     if (odd_error_frame && (non_trap_calls != 2u || has_icall_site || has_unresolved_gap ||
