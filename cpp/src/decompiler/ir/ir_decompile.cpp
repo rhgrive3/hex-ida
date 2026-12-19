@@ -1716,7 +1716,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         const uint32_t id = joined_writes.paired_x1;
         if (!joined_reaches_entry || table.resume_result_x1_offset || writes[id] ||
             fn.insts[id].dead) return reject_opaque();
-        writes[id] = 1u;
+        writes[id] = 0x71u;  // X1; tag 1 is reserved for the legacy X8 write.
       }
       if (joined_writes.updated_x0 != kNoVal) {
         const uint32_t id = joined_writes.updated_x0;

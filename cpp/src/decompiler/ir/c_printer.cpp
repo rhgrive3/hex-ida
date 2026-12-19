@@ -3601,7 +3601,7 @@ class CPrinter {
           const bool is_vec_rw = (rw >= 0x40u && rw <= 0x67u && (rw & 0x0Fu) < 8u &&
               ((rw & 0xF0u) == 0x40u || (rw & 0xF0u) == 0x50u || (rw & 0xF0u) == 0x60u));
           bool type_ok = false;
-          if (rw == 1u || rw == 0x70u) {
+          if (rw == 0x71u || rw == 0x70u) {
             // #10016, test_joined_checked_x1_pair. No truncating stores.
             type_ok = opts_.forward_joined_result && lhs &&
                 (lhs->type.ptr_depth || (lhs->type.width_bits == 64u &&
@@ -8016,7 +8016,7 @@ typedef struct {
           } else {
             emit_indent(indent);
             emit_sv(frame_out_);
-            emit_c(rw == 0x70u ? "[0] = " : rw == 1u ? "[1] = " : rw == 20u ? "[11] = " : "[8] = ");
+            emit_c(rw == 0x70u ? "[0] = " : rw == 0x71u ? "[1] = " : rw == 20u ? "[11] = " : "[8] = ");
             emit_c(rw == 32u ? "(uint32_t)" : "(uint64_t)");
             emit_expr(s->expr, depth + 1u);
             emit_c(";\n");
