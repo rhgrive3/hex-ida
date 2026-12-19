@@ -32,8 +32,15 @@ struct JoinedReturnWrites {
   uint32_t nullable_x0 = kNoVal;
   bool saw_x0_zero = false;
   static constexpr uint32_t kCapacity = 16u;
-  uint32_t ids[kCapacity];
-  uint8_t tags[kCapacity];
+  // #10016 (2180), test_resume_swift_error_carrier. A bare SSA id
+  // silently lost its Q0 mirror when the D/Q tags were added.
+  struct Write { uint32_t id; uint8_t tag; };
+  Write writes[kCapacity];
+  bool append(uint32_t id, uint8_t tag) {
+    if (count >= kCapacity || !tag) return false;
+    writes[count++] = {id, tag};
+    return true;
+  }
   uint32_t count = 0u;
 };
 
@@ -385,7 +392,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
       id = k;
     }
     if (id == kNoVal) return false;
-    joined_writes->ids[joined_writes->count++] = id;
+    if (!joined_writes->append(id, 0x40u)) return false;
     joined_writes->physical_error_test = test.pc;
     return true;
   };
@@ -510,9 +517,8 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                 high.src1 >= fn.num_insts || fn.insts[high.src1].op != OP_CONST ||
                 fn.insts[high.src1].imm != 16u) return false;
             for (uint32_t j = 0u; j < 2u; ++j) {
-              const auto slot = joined_writes->count++;
-              joined_writes->ids[slot] = loads[j];
-              joined_writes->tags[slot] = static_cast<uint8_t>(0x40u | (j ? d.rm : d.rd));
+              if (!joined_writes->append(loads[j], static_cast<uint8_t>(0x40u | (j ? d.rm : d.rd))))
+                return false;
             }
             break;
           }
@@ -671,9 +677,8 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
               }
             }
             if (!stored) return false;
-            const auto slot = joined_writes->count++;
-            joined_writes->ids[slot] = id;
-            joined_writes->tags[slot] = static_cast<uint8_t>((d.width == 64u ? 0x50u : 0x40u) | d.rd);
+            const auto tag = static_cast<uint8_t>((d.width == 64u ? 0x50u : 0x40u) | d.rd);
+            if (!joined_writes->append(id, tag)) return false;
             if (d.width == 128u) pending_q_reads &= ~(1u << d.rd);
             break;
           }
@@ -2193,11 +2198,11 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       }
       for (uint32_t i = 0u; i < fn.num_insts; ++i) writes[i] = table.resume_writes[i];
       for (uint32_t i = 0u; i < joined_writes.count; ++i) {
-        const uint32_t id = joined_writes.ids[i];
+        const uint32_t id = joined_writes.writes[i].id;
         const auto& load = fn.insts[id];
         const uint64_t offset = load.pc - fn.base_addr;
         if (load.dead || offset % 4u || offset / 4u >= fn.word_count) return reject_opaque();
-        const auto tag = joined_writes.tags[i];
+        const auto tag = joined_writes.writes[i].tag;
         if (writes[id] && writes[id] != tag) return reject_opaque();
         writes[id] = tag;
       }

@@ -18658,6 +18658,9 @@ static void test_resume_swift_error_carrier() {
     CHECK(r.validate.ok && r.text);
     CHECK(std::strstr(r.text, "stp xzr,x21,[sp,#80]"));
     const char* branch = std::strstr(r.text, "if (hex_bank[11]");
+    const char* reload = std::strstr(r.text, "__hex_a64_load_q(v");
+    const char* mirror = reload ? std::strstr(reload, "__builtin_memcpy(&hex_bank[22], &") : nullptr;
+    CHECK(branch && mirror && mirror < branch);
     CHECK(branch && std::strstr(branch, "hex_bank[0] = (uint64_t)(a1)"));
     CHECK(std::strstr(branch, "hex_bank[1] = (uint64_t)(a2)"));
     CHECK(std::strstr(branch, "hex_bank[2] = (uint64_t)(a3)"));
