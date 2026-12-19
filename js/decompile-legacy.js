@@ -106,6 +106,7 @@ export function decompile(model, opts) {
   const ctx = buildContext(model, o);
   const types = inferTypes(model);
   ctx.types = types;
+  ctx.pointerReloads = pointerReloadSlots(ctx, insns);
   augmentLegacyFpSignature(model, types, ctx);
   const rt = (o.notes && o.notes.typeOf(o.addr, 'ret')) || (types.ret ? types.ret.type : 'void');
   ctx.callerReturnType = rt === 'unknown' ? 'int64' : rt;
@@ -3678,6 +3679,47 @@ function conditionalSelect(insn, ctx, mk, base, dst) {
     { dst, pure: true });
 }
 
+// LEGACY-POINTER-RELOAD (practical-faithful-decompiler.test.mjs, case 6):
+// LDR x8,[sp]; STRB wzr,[x8,#16] can be forwarded to a different register
+// in C. Retain pointer evidence before rendering, even when a subsequent
+// LDP d13,d12,[sp] made inferTypes choose double. Only handle full-width
+// GP accesses and double pair reloads, whose bits we can preserve below.
+function pointerReloadSlots(ctx, insns) {
+  const eligible = new Map();
+  const pointers = new Set();
+  for (const local of ctx.types.locals) {
+    if (local.type !== 'double' || !local.slot.startsWith('sp+') ||
+        ctx.notes?.typeOf?.(ctx.funcAddr, local.slot)) continue;
+    const disp = BigInt(local.offset);
+    if (!isEscapedStackDisp(disp, ctx)) eligible.set(slotName('sp', disp, ctx), local);
+  }
+  if (!eligible.size) return pointers;
+  for (const [i, insn] of insns.entries()) {
+    const m = insn.memory;
+    if (!m?.stack) continue;
+    const count = /^(?:ldp|stp|ldnp|stnp|ldpsw)$/.test(insn.mnemonic) ? 2 : 1;
+    const width = Number(m.size) / count;
+    if (typeof m.disp !== 'bigint' || !Number.isSafeInteger(width) || width <= 0 || m.indexed) return new Set();
+    for (let j = 0; j < count; j++) {
+      const name = slotName(m.base, m.disp + BigInt(j * width), ctx);
+      if (!eligible.has(name)) continue;
+      const op = insn.ops?.[j];
+      if (m.base === 'sp' && width === 8 && count === 1 && op?.cls === 'gp' && op.bits === 64) {
+        if (m.kind === 'load' && insns[i + 1]?.memory?.base === regOf(op)) pointers.add(name);
+      } else if (m.base !== 'sp' || width !== 8 || insn.mnemonic !== 'ldp' ||
+                 scalarFpRegWidth(op, ctx) !== 'double') {
+        eligible.delete(name);
+      }
+    }
+  }
+  for (const name of pointers) {
+    const local = eligible.get(name);
+    if (local) local.type = 'uint64';
+    else pointers.delete(name);
+  }
+  return pointers;
+}
+
 function memoryStatement(insn, ctx, mk, base) {
   const m = insn.memory;
   const ops = Array.isArray(insn.ops) ? insn.ops : [];
@@ -3765,7 +3807,10 @@ function memoryStatement(insn, ctx, mk, base) {
       const r1 = insn.ops[1] ? regOf(insn.ops[1]) : null;
       if (!r1) return null;
       const d1 = nameForDef(ctx, insn.row, r1);
-      const pairValue = value => base === 'ldpsw' ? '(uint64_t)(int64_t)(int32_t)(' + value + ')' : value;
+      const pairValue = (value) => {
+        if (ctx.pointerReloads.has(value)) return '((union { uint64_t u; double f; }){ .u = ' + value + ' }.f)';
+        return base === 'ldpsw' ? '(uint64_t)(int64_t)(int32_t)(' + value + ')' : value;
+      };
       // A load into XZR discards its value; `0 = ...` is not valid C.
       const parts = [];
       if (r0 !== 'zr') parts.push(d0 + ' = ' + pairValue(place) + ';');

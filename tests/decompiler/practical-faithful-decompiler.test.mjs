@@ -403,6 +403,20 @@ test('6. decompile-legacy upgrades stack slots used in pointer dereferences from
   const text = out.lines.map((l) => l.text).join('\n');
   assert.doesNotMatch(text, /^\s*double\s+.*var_0\b/m);
   assert.match(text, /\buint64\b.*var_0\b/);
+  assert.equal(out.types.locals.find(l => l.slot === 'sp+0')?.type, 'uint64');
+  assert.match(text, /var_0 = x0;\s+x8 = var_0;/);
+  assert.match(text, /v13 = \(\(union \{ uint64_t u; double f; \}\)\{ \.u = var_0 \}\.f\);/);
+  assert.doesNotMatch(text, /v13 = var_0;/, 'FP reload must reinterpret, never numerically convert');
+  assert.match(text, /\bdouble var_20\b/, 'unrelated FP spill stays double');
+
+  const fpOnly = modelOf([
+    { mn: 'str', ops: 'd3, [sp, #0x0]' },
+    { mn: 'ldp', ops: 'd13, d12, [sp], #0x20' },
+    { mn: 'ret', ops: '' },
+  ]);
+  const fpText = legacyDecompile(fpOnly.model, fpOnly.opts).lines.map(l => l.text).join('\n');
+  assert.match(fpText, /\bdouble [^;]*\bvar_0\b/);
+  assert.doesNotMatch(fpText, /union/);
 });
 
 // A64 words independently assembled with Clang; preserve the GP-source path.
