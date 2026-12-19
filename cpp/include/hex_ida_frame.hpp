@@ -62,7 +62,7 @@ struct alignas(4) HexFrameInRec {
   uint8_t  reserved;   // +0x0B
 };
 
-struct alignas(4) HexFrameDropArgs {
+struct HexFrameDropArgs {
   const char*                 text_buf;        // +0x00
   uint32_t                    text_buf_len;    // +0x04
   const struct HexFrameInRec* recs;            // +0x08
@@ -89,7 +89,7 @@ struct alignas(4) HexFrameNewDecl {
   uint8_t  reserved[3]; // +0x15
 };
 
-struct alignas(4) HexFramePromoteArgs {
+struct HexFramePromoteArgs {
   const char*                    text_buf;        // +0x00
   uint32_t                       text_buf_len;    // +0x04
   const struct HexFrameInRec*    recs;            // +0x08
