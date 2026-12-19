@@ -1545,11 +1545,13 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   bool joined_has_bare_x0_load = false;
   JoinedReturnWrites joined_writes{};
   const uint16_t s_pair = opaque_result && !single_fwd && !fn.ret_is_fp ? joined_stack_s_pair(fn) : 0u;
+  const auto* gp_literals = opaque_result && !single_fwd ? guarded_gp_tags(fn) : nullptr;
+  JoinedGpTags gp_tags{};
   const bool keep_s0 = opaque_result && guarded_fcvt_result(fn);
   const bool joined_result = opaque_result && !single_fwd && (!fn.ret_is_fp || keep_s0) && !fn.hfa_count &&
       in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 && !in.swift_abi &&
       !(in.user_ctx && in.user_ctx->has_ret_type()) &&
-      (keep_s0 || joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
+      (keep_s0 || gp_literals || joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
                                       &joined_reaches_entry, &joined_has_early_ret,
                                       &joined_has_bare_x0_load, &joined_writes, s_pair));
   if (opaque_result && !joined_result && !single_fwd) return reject_opaque();
@@ -1608,6 +1610,25 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // cannot fall through to an ordinary AAPCS64 call and lose a thrown error.
   if (table.unverified_error_carrier) return reject_opaque();
   if (joined_result) {
+    if (gp_literals) {
+      if (!table.resume_general || table.resume_bytes != 16u || table.resume_saved_gp ||
+          table.resume_stack_receiver || !table.sites || table.count != fn.num_call_snaps)
+        return reject_opaque();
+      for (uint32_t r = 0u; r < 2u; ++r)
+        gp_tags.literals[r] = gp_literals[r].imm_u << (16u * gp_literals[r].aux);
+      for (uint32_t i = 0u; i < table.count; ++i) {
+        const auto& site = table.sites[i];
+        if (site.has_proto || site.ret_only_bound || site.call_inst_id >= fn.num_insts)
+          return reject_opaque();
+        const auto& call = fn.insts[site.call_inst_id];
+        const uint64_t off = call.pc - fn.base_addr;
+        if (call.dead || call.op != OP_CALL || off % 4u || off / 4u + 1u >= fn.word_count ||
+            fn.dec[off / 4u].kind != DEC_BL) return reject_opaque();
+        const auto& tag = fn.dec[off / 4u + 1u];
+        gp_tags.masks[i] = tag.imm_u;
+        if (tag.subop == 1u) gp_tags.or_mask |= static_cast<uint8_t>(1u << i);
+      }
+    }
     if (keep_s0 && (!table.resume_general || table.resume_bytes != 16u ||
                     table.count != 1u || !table.sites || table.sites[0].has_proto ||
                     table.sites[0].ret_only_bound)) return reject_opaque();
@@ -2445,6 +2466,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.forward_opaque_result = opaque_result && (!joined_result || table.resume_stack_receiver);
   backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;
   backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
+  backend_cfg.printer.joined_gp_tags = gp_literals ? &gp_tags : nullptr;
   backend_cfg.printer.joined_s_pair_offset = joined_result ? s_pair : 0u;
   backend_cfg.printer.forward_joined_result_keep_x0 =
       joined_result && joined_replaces_x0 && !table.resume_stack_receiver;

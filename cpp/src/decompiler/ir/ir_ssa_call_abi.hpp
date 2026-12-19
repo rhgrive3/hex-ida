@@ -221,6 +221,8 @@ struct SsaCallAbiTable {
 
 // Both exits define S0 and leave all other result lanes at entry or last BL.
 bool guarded_fcvt_result(const SsaFunction& fn);
+// #10016: returns the non-call exit's MOVZ pair, or nullptr on ambiguity.
+const DecInsn* guarded_gp_tags(const SsaFunction& fn);
 
 // Value defined by call `call_id` in register `reg` (GP x0..x30 or FP v0..v31).
 // Returns kNoVal when the SSA IR does not (yet) model that definition.

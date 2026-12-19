@@ -8492,7 +8492,61 @@ static void test_joined_checked_x1_pair() {
   reject(10u, 0xeb09015fu);  // CMP tests X10, not the second bound.
 }
 
+// #10016 (1512). The branch order differs from call site order, each
+// with a different tag. CBZ X0 may skip only the MOVZ of zero into X0.
+static void test_guarded_gp_tags() {
+  uint32_t words[] = {
+      0xa9bf7bfdu, 0x910003fdu,                         // 16-byte frame
+      0xb4000080u, 0xeb000028u, 0x540000a1u,            // cbz x0,tag; subs x8,x1,x0; b.ne size
+      0xd2800000u, 0xd2f80001u, 0xa8c17bfdu, enc_ret(), // {0, 3 << 62}
+      0xf100391fu, 0x5400010du, 0x12b00009u, 0xeb09011fu, 0x54000122u,
+      enc_bl(0x400), 0xb2420021u, 0xa8c17bfdu, enc_ret(), // ORR tag 1
+      enc_bl(0x500), 0x9240dc21u, 0xa8c17bfdu, enc_ret(), // AND mask
+      enc_bl(0x600), 0xb2410021u, 0xa8c17bfdu, enc_ret(), // ORR tag 2
+  };
+  auto run = [&](bool expect_ok) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "guarded_gp_tags";
+    in.name_len = 15u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!expect_ok) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(status == HEX_OK && res.validate.ok);
+    CHECK(str_contains(res.text, res.text_len, "and x1,x1,#0xFFFFFFFFFFFFFF\\nmov x9,#1"));
+    CHECK(str_contains(res.text, res.text_len, "orr x1,x1,#0x8000000000000000\\nmov x9,#2"));
+    CHECK(str_contains(res.text, res.text_len, "orr x1,x1,#0x4000000000000000\\nmov x9,#3"));
+    CHECK(str_contains(res.text, res.text_len, "str x9,[sp,#88]"));
+    CHECK(str_contains(res.text, res.text_len, "cbnz x10,4f\\nmov x0,#0x0\\nmov x1,#0xC000000000000000"));
+    CHECK(str_contains(res.text, res.text_len, "ldp q0,q1,[sp,#96]\\nldp q2,q3,[sp,#128]"));
+  };
+  run(true);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    run(false);
+    words[at] = saved;
+  };
+  reject(2u, 0xb4000081u);   // CBZ X1 cannot prove X0 is zero.
+  reject(2u, 0x34000080u);   // Nor can CBZ W0 prove the upper half.
+  reject(5u, 0xd2800020u);   // Nonzero skipped literal.
+  reject(15u, 0xb2420020u);  // X0 destination.
+  reject(19u, 0x9240dc01u);  // Wrong mask source.
+  reject(23u, 0x1e204000u);  // FP destination.
+}
+
 int main() {
+  test_guarded_gp_tags();
   test_joined_checked_x1_pair();
   test_joined_stack_s_pair();
   test_preserved_error_carrier();

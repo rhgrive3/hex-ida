@@ -1200,6 +1200,13 @@ class CPrinter {
       declaration_conflict_ = true;
       return;
     }
+    if (opts_.joined_gp_tags &&
+        (!opts_.forward_joined_result || !func.resume_general || func.resume_bytes != 16u ||
+         func.resume_saved_gp || func.resume_count > 8u || opts_.forward_joined_result_keep_s0 ||
+         opts_.forward_joined_result_keep_x0)) {
+      declaration_conflict_ = true;
+      return;
+    }
     if (opts_.forward_joined_result_keep_s0 &&
         (!opts_.forward_joined_result || opts_.forward_joined_result_keep_x0 ||
          !func.resume_general || func.resume_bytes != 16u || func.resume_count != 1u ||
@@ -4681,7 +4688,7 @@ class CPrinter {
     // param_count <= 64u explicitly checked for resume_param_kind_/slot_[64].
     if (!f.resume_count || f.resume_count > 32u || f.param_count > 64u ||
         f.local_count + f.param_count > 512u ||
-        f.resume_bytes < (opts_.forward_joined_result_keep_s0 ? 16u : 32u) ||
+        f.resume_bytes < (opts_.forward_joined_result_keep_s0 || opts_.joined_gp_tags ? 16u : 32u) ||
         f.resume_bytes > 512u || f.resume_bytes % 16u || f.arm64_stack_saved_fp ||
         !opts_.emit_decls_at_top || f.degraded_to_goto)
       return false;
@@ -5203,6 +5210,9 @@ class CPrinter {
       emit_c("        \"str x"); emit_u64_dec(saved_regs[i]);
       emit_c(",[sp,#"); emit_u64_dec(224u + i * 8u); emit_c("]\\n\"\n");
     }
+    // Keep the continuation number across the private C body. Slot 11
+    // is unused in this GP-only frame with no saved registers.
+    if (opts_.joined_gp_tags) emit_c("        \"str x9,[sp,#88]\\n\"\n");
     emit_c("        \"mov x0,sp\\nadd x1,sp,#");
     emit_u64_dec(bank_bytes);
     emit_c("\\nmov x2,x9\\nbl \" HEX_A64_SYMBOL(");
@@ -5238,7 +5248,13 @@ class CPrinter {
             emit_c("        \"mov sp,x29\\nldp x29,x30,[sp],#16\\nbr x16\\n3:\\n\"\n");
           }
         } else {
-          emit_c("        \"blr x16\\nmov x9,#"); emit_u64_dec(j);
+          emit_c("        \"blr x16\\n");
+          if (const auto* tags = opts_.joined_gp_tags) {
+            emit_c(tags->or_mask & (1u << site_idx) ? "orr x1,x1,#" : "and x1,x1,#");
+            emit_u64_hex(tags->masks[site_idx]);
+            emit_c("\\n");
+          }
+          emit_c("mov x9,#"); emit_u64_dec(j);
           emit_c("\\nb 1b\\n3:\\n\"\n");
         }
       }
@@ -5256,6 +5272,14 @@ class CPrinter {
         // call's X0 would discard the null reload or the entry comparison.
         emit_c("        \"brk #0\\n2: ");
         emit_c(opts_.forward_joined_result_keep_x0 ? "ldr x1,[sp,#8]" : "ldp x0,x1,[sp]");
+        if (const auto* tags = opts_.joined_gp_tags) {
+          // #10016, test_guarded_gp_tags. Only the non-call exit writes
+          // the literal pair. The call exits have already transformed X1.
+          emit_c("\\nldr x10,[sp,#88]\\ncbnz x10,4f\\nmov x0,#");
+          emit_u64_hex(tags->literals[0]);
+          emit_c("\\nmov x1,#"); emit_u64_hex(tags->literals[1]);
+          emit_c("\\n4:");
+        }
         emit_c("\\nldp q0,q1,[sp,#96]\\nldp q2,q3,[sp,#128]\\nadd sp,sp,#");
       } else emit_c("        \"brk #0\\n2: add sp,sp,#");
       emit_u64_dec(bank_bytes);

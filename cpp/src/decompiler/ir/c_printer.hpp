@@ -10,6 +10,14 @@
 
 namespace hex::decompiler::ir {
 
+// #10016 (1512), test_guarded_gp_tags. Indexed by the ABI table's site
+// number rather than the printer's branch emission order.
+struct JoinedGpTags {
+  uint64_t literals[2]{};
+  uint64_t masks[8]{};
+  uint8_t or_mask = 0u;
+};
+
 struct CPrinterOptions {
   uint32_t indent_spaces = 2u;
   uint32_t max_text_bytes = 256u * 1024u;
@@ -35,6 +43,7 @@ struct CPrinterOptions {
   bool forward_opaque_result = false;  // Return directly from the machine call.
   bool forward_joined_result_keep_s0 = false;  // Preserve X0:X1 and Q1..Q3 alongside S0.
   uint16_t joined_s_pair_offset = 0u;  // Proven final LDP S0,S1 from the shared frame.
+  const JoinedGpTags* joined_gp_tags = nullptr;
 };
 
 struct CPrintResult {

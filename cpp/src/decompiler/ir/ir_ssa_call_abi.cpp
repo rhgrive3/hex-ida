@@ -2411,6 +2411,61 @@ uint32_t find_call_defined_value(const SsaFunction& fn, uint32_t call_id, hex::a
   return kNoVal;
 }
 
+// #10016 (1512), test_guarded_gp_tags. All exits share one 16-byte
+// frame. A call exit transforms only X1, using its own logical immediate.
+// The one call-free exit writes a constant GP pair. Neither touches Q0..Q3.
+const DecInsn* guarded_gp_tags(const SsaFunction& fn) {
+  if (!fn.ret_abi_ambiguous || !fn.has_ret_val || fn.ret_is_fp || fn.ret_width != 64u ||
+      fn.hfa_count || !fn.num_call_snaps || fn.num_call_snaps > 8u || !fn.dec ||
+      fn.word_count < 10u || fn.word_count > 128u || !fn.cfg.reachable_mask) return nullptr;
+  const auto* d = fn.dec;
+  if (d[0].kind != DEC_STP || d[0].addr_mode != ADDR_PRE_INDEX || d[0].flags ||
+      d[0].width != 64u || d[0].rn != 31u || d[0].rd != 29u || d[0].rm != 30u ||
+      d[0].imm_s != -16 || d[1].kind != DEC_FP_FROM_SP || d[1].imm_s) return nullptr;
+  const DecInsn* literals = nullptr;
+  uint32_t calls = 0u;
+  // Only a 64-bit CBZ X0 may skip MOVZ X0,#0. All other branches
+  // must land before a complete exit or inside the dispatcher.
+  bool targeted[128]{}, nonzero_possible[128]{};
+  for (uint32_t i = 2u; i < fn.word_count; ++i) {
+    const auto& v = d[i];
+    if (v.kind == DEC_BL || (v.kind == DEC_MOVZ && !v.rd)) {
+      if (i + 3u >= fn.word_count || targeted[i + 2u] || targeted[i + 3u] ||
+          (targeted[i + 1u] &&
+           (nonzero_possible[i + 1u] || v.kind != DEC_MOVZ || v.imm_u))) return nullptr;
+      const auto* t = d + i;
+      if (t[2].kind != DEC_LDP || t[2].addr_mode != ADDR_POST_INDEX || t[2].flags ||
+          t[2].width != 64u || t[2].rd != 29u || t[2].rm != 30u ||
+          t[2].rn != 31u || t[2].imm_s != 16 || t[3].kind != DEC_RET ||
+          t[3].rn != 30u) return nullptr;
+      if (t[0].kind == DEC_BL && t[1].kind == DEC_LOGIC_IMM && !t[1].flags &&
+          t[1].width == 64u && t[1].rn == 1u && t[1].rd == 1u && t[1].subop <= 1u) {
+        ++calls;
+      } else if (!literals && t[0].kind == DEC_MOVZ && t[1].kind == DEC_MOVZ &&
+                 t[0].rd == 0u && t[1].rd == 1u && t[0].width == 64u && t[1].width == 64u &&
+                 t[0].aux < 4u && t[1].aux < 4u) {
+        literals = t;
+      } else return nullptr;
+      i += 3u;
+      continue;
+    }
+    if (v.kind == DEC_B_COND ||
+        ((v.kind == DEC_CBZ || v.kind == DEC_CBNZ) && v.rd <= 1u)) {
+      if (v.target_idx <= i || v.target_idx >= fn.word_count) return nullptr;
+      targeted[v.target_idx] = true;
+      if (v.kind != DEC_CBZ || v.rd || v.width != 64u) nonzero_possible[v.target_idx] = true;
+      continue;
+    }
+    if (v.kind == DEC_MOVN && v.rd == 9u) continue;
+    if ((v.kind == DEC_SUB_REG || v.kind == DEC_SUB_IMM) &&
+        v.flags == DEC_FLAG_SETS_FLAGS && v.width == 64u &&
+        (v.rd == 8u || v.rd == 31u)) continue;
+    return nullptr;
+  }
+  if (d[fn.word_count - 1u].kind != DEC_RET) return nullptr;
+  return calls == fn.num_call_snaps ? literals : nullptr;
+}
+
 // #10016, 826, test_guarded_fcvt_result. A guarded unary call returning
 // FCVT S0,D0 or zero also has a possible GP return. Prove that X0:X1
 // and Q1..Q3 on the alternate exit still equal their entry values, and
@@ -4765,6 +4820,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
     }
     const bool guarded_fcvt = joined && guarded_fcvt_result(fn);
+    const bool record_only = guarded_fcvt || (joined && guarded_gp_tags(fn));
     if (guarded_fcvt) {
       prol_start = fn.word_count - 8u;
       has_early_ret = true;
@@ -4781,7 +4837,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     uint16_t saved_fp_off[8] = {};
     uint32_t prol_store_count = 0u;
     uint32_t prol_store_start = prol_start + 1u;
-    if (guarded_fcvt) {
+    if (record_only) {
       // The only frame storage is the verified pre/post-index FP/LR pair.
       is_preindex = true;
       base = -16;
@@ -4825,7 +4881,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       return 0u;
     }
     const int64_t F = -base;
-    bool found_fp_lr = guarded_fcvt;
+    bool found_fp_lr = record_only;
     // #10016, test_resume_low_frame_record (1010). Clang may place
     // X29/X30 first, followed by ascending GP pairs. Require a contiguous
     // save area ending at the incoming SP, with a matching FP definition.
@@ -4937,7 +4993,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             post.rd != pre_rd || post.rm != pre_rm ||
             post.flags != (pre_is_fp ? DEC_FLAG_FP_SIMD : 0u))
           return false;
-        if (guarded_fcvt) restored_fp_lr = true;
+        if (record_only) restored_fp_lr = true;
         else if (pre_is_fp) restored_fp_mask |= (1u << (pre_rd - 8u)) | (1u << (pre_rm - 8u));
         else restored_mask |= (1u << pre_rd) | (1u << pre_rm);
         --non_wb_count;
@@ -5485,7 +5541,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     out->resume_general = true;
     out->resume_stack_receiver = stack_receiver;
     out->resume_saved_gp = saved_mask;
-    out->resume_no_caller_stack = no_caller_stack && !guarded_fcvt;
+    out->resume_no_caller_stack = no_caller_stack && !record_only;
     for (uint32_t r = 0u; r < 10u; ++r) out->resume_saved_off[r] = saved_off[r];
     return static_cast<uint32_t>(F);
   };
