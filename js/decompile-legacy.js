@@ -3687,35 +3687,42 @@ function conditionalSelect(insn, ctx, mk, base, dst) {
 function pointerReloadSlots(ctx, insns) {
   const eligible = new Map();
   const pointers = new Set();
+  // The display name var_8 can denote sp+8 or sp-8. Custom names can
+  // collide too. Probe exact offsets without populating ctx.stackNames,
+  // and decline ambiguous names (same regression, collision controls).
+  if (ctx.notes) return pointers;
   for (const local of ctx.types.locals) {
-    if (local.type !== 'double' || !local.slot.startsWith('sp+') ||
-        ctx.notes?.typeOf?.(ctx.funcAddr, local.slot)) continue;
+    if (local.type !== 'double' || !Number.isSafeInteger(local.offset) ||
+        local.slot !== 'sp+' + local.offset) continue;
     const disp = BigInt(local.offset);
-    if (!isEscapedStackDisp(disp, ctx)) eligible.set(slotName('sp', disp, ctx), local);
+    if (!isEscapedStackDisp(disp, ctx)) eligible.set(disp, local);
   }
   if (!eligible.size) return pointers;
   for (const [i, insn] of insns.entries()) {
     const m = insn.memory;
     if (!m?.stack) continue;
     const count = /^(?:ldp|stp|ldnp|stnp|ldpsw)$/.test(insn.mnemonic) ? 2 : 1;
-    const width = Number(m.size) / count;
-    if (typeof m.disp !== 'bigint' || !Number.isSafeInteger(width) || width <= 0 || m.indexed) return new Set();
+    if (m.base !== 'sp' || m.indexed || typeof m.disp !== 'bigint' ||
+        !Number.isSafeInteger(m.size) || m.size <= 0 || m.size % count) return new Set();
+    const width = m.size / count;
     for (let j = 0; j < count; j++) {
-      const name = slotName(m.base, m.disp + BigInt(j * width), ctx);
-      if (!eligible.has(name)) continue;
+      const disp = m.disp + BigInt(j * width);
+      if (!Number.isSafeInteger(Number(disp))) return new Set();
+      if (disp < 0n) eligible.delete(-disp);
+      if (!eligible.has(disp)) continue;
       const op = insn.ops?.[j];
-      if (m.base === 'sp' && width === 8 && count === 1 && op?.cls === 'gp' && op.bits === 64) {
-        if (m.kind === 'load' && insns[i + 1]?.memory?.base === regOf(op)) pointers.add(name);
-      } else if (m.base !== 'sp' || width !== 8 || insn.mnemonic !== 'ldp' ||
+      if (width === 8 && count === 1 && op?.cls === 'gp' && op.bits === 64) {
+        if (m.kind === 'load' && insns[i + 1]?.memory?.base === regOf(op)) pointers.add(disp);
+      } else if (width !== 8 || insn.mnemonic !== 'ldp' ||
                  scalarFpRegWidth(op, ctx) !== 'double') {
-        eligible.delete(name);
+        eligible.delete(disp);
       }
     }
   }
-  for (const name of pointers) {
-    const local = eligible.get(name);
+  for (const disp of pointers) {
+    const local = eligible.get(disp);
     if (local) local.type = 'uint64';
-    else pointers.delete(name);
+    else pointers.delete(disp);
   }
   return pointers;
 }
@@ -3807,14 +3814,17 @@ function memoryStatement(insn, ctx, mk, base) {
       const r1 = insn.ops[1] ? regOf(insn.ops[1]) : null;
       if (!r1) return null;
       const d1 = nameForDef(ctx, insn.row, r1);
-      const pairValue = (value) => {
-        if (ctx.pointerReloads.has(value)) return '((union { uint64_t u; double f; }){ .u = ' + value + ' }.f)';
+      const pairValue = (value, offset) => {
+        if (base === 'ldp' && m.stack && m.base === 'sp' && typeof m.disp === 'bigint' &&
+            ctx.pointerReloads.has(m.disp + offset)) {
+          return '((union { uint64_t u; double f; }){ .u = ' + value + ' }.f)';
+        }
         return base === 'ldpsw' ? '(uint64_t)(int64_t)(int32_t)(' + value + ')' : value;
       };
       // A load into XZR discards its value; `0 = ...` is not valid C.
       const parts = [];
-      if (r0 !== 'zr') parts.push(d0 + ' = ' + pairValue(place) + ';');
-      if (r1 !== 'zr') parts.push(d1 + ' = ' + pairValue(place2 || nextSlot(place, m)) + ';');
+      if (r0 !== 'zr') parts.push(d0 + ' = ' + pairValue(place, 0n) + ';');
+      if (r1 !== 'zr') parts.push(d1 + ' = ' + pairValue(place2 || nextSlot(place, m), BigInt(elemSize)) + ';');
       if (!parts.length) return hasWb ? wbStmt : null;
       return wrapWb(mk(parts.join('   '),
         // writes excludes ZR; the first surviving destination is at index zero.

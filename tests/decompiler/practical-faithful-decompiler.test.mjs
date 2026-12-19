@@ -417,6 +417,39 @@ test('6. decompile-legacy upgrades stack slots used in pointer dereferences from
   const fpText = legacyDecompile(fpOnly.model, fpOnly.opts).lines.map(l => l.text).join('\n');
   assert.match(fpText, /\bdouble [^;]*\bvar_0\b/);
   assert.doesNotMatch(fpText, /union/);
+
+  // LEGACY-POINTER-RELOAD: distinct offsets can render the same name.
+  const ambiguous = modelOf([
+    { mn: 'str', ops: 'x0, [sp, #8]' },
+    { mn: 'ldr', ops: 'x8, [sp, #8]' },
+    { mn: 'strb', ops: 'wzr, [x8]' },
+    { mn: 'ldp', ops: 'd13, d12, [sp, #8]' },
+    { mn: 'ldur', ops: 'x1, [sp, #-8]' },
+    { mn: 'ret', ops: '' },
+  ]);
+  const collision = legacyDecompile(ambiguous.model, ambiguous.opts);
+  assert.equal(collision.types.locals.find(l => l.slot === 'sp+8')?.type, 'double');
+  assert.doesNotMatch(collision.lines.map(l => l.text).join('\n'), /union/);
+
+  // The local table stores offsets as Number. A non-representable
+  // displacement must not be treated as the adjacent representable slot.
+  const unsafe = modelOf([
+    { mn: 'str', ops: 'x0, [sp, #0x20000000000001]' },
+    { mn: 'ldr', ops: 'x8, [sp, #0x20000000000001]' },
+    { mn: 'strb', ops: 'wzr, [x8]' },
+    { mn: 'ldp', ops: 'd13, d12, [sp, #0x20000000000001]' },
+    { mn: 'ret', ops: '' },
+  ]);
+  const wide = legacyDecompile(unsafe.model, unsafe.opts);
+  assert.equal(wide.types.locals.find(l => l.slot === 'sp+9007199254740993')?.type, 'double');
+  assert.doesNotMatch(wide.lines.map(l => l.text).join('\n'), /union/);
+
+  const custom = legacyDecompile(model, {
+    ...opts,
+    notes: { typeOf: () => null, nameOf: () => null, varName: (_, key) => key.startsWith('sp') ? 'aliased' : null },
+  });
+  assert.equal(custom.types.locals.find(l => l.slot === 'sp+0')?.type, 'double');
+  assert.doesNotMatch(custom.lines.map(l => l.text).join('\n'), /union/);
 });
 
 // A64 words independently assembled with Clang; preserve the GP-source path.
