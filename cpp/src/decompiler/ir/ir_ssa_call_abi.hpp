@@ -165,6 +165,10 @@ struct SsaCallSite {
   bool resume_has_x8_offset;    // Generalized resumable frame: X8 is an in-frame SP offset (may be 0).
   int64_t resume_x8_offset;     // Negative entry-SP offset when resume_has_x8_offset is true.
   bool resume_has_x20_offset;   // Generalized resumable frame: X20 is an in-frame SP offset (may be 0).
+  bool resume_capture_error;  // Mirror post-call X21 in the verified saved GP.
+  bool resume_keep_receiver;  // Keep path-dependent X20 across a join.
+  bool resume_has_temp_x21;
+  uint32_t resume_temp_x21;
   int64_t resume_x20_offset;    // Negative entry-SP offset when resume_has_x20_offset is true.
   bool has_resume_x20_val;      // Generalized resumable frame: live non-SP GP value in X20.
   uint32_t resume_x20_val;      // SSA inst ID for X20 when has_resume_x20_val is true.
@@ -200,6 +204,8 @@ struct SsaCallAbiTable {
   uint16_t resume_saved_off[10] = {};  // Entry-SP negative offset (F - sp_off) for x19..x28, 0 if unsaved.
   bool resume_x8_general = false;  // Generalized multi-pair resumable frame (x19..x28).
   bool resume_preserve_x21 = false;  // Reserve the second GP spill across both BLs.
+  bool unverified_error_carrier = false;  // Captured X21 without a complete transfer proof.
+  uint8_t error_carrier_slot = 0u;  // Saved GP bank slot carrying unsaved Swift X21.
   uint32_t resume_result_x1_offset = 0u;  // Nonzero: second word of final SP-relative GP pair.
   bool resume_no_caller_stack = false;  // True when body never accesses caller stack (sp_off >= 0).
   uint8_t resume_pair_count = 0u;  // Number of callee-saved GP pairs below x29,x30 (0..5).

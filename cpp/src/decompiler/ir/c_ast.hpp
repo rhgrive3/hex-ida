@@ -336,6 +336,8 @@ struct CResumeSite {
   uint32_t result_offset = 0u;
   bool has_result_offset = false;
   bool indirect = false;
+  bool capture_error = false;
+  bool keep_receiver = false;
   bool is_tail = false;       // Verified direct tail branch after restoring the frame.
   uint8_t gp_arg_count = 0u;  // Explicit GP arguments on the call node (0..8).
   uint8_t fp_arg_count = 0u;  // Explicit FP/vec arguments on the call node (0..8).
@@ -351,6 +353,7 @@ struct CResumeSite {
   uint8_t vec_mask = 0u;               // Modified Q0..Q7 lanes mirrored in resume_x8_general.
   const CExpr* vec_exprs[8]{};         // Expressions for bits set in vec_mask.
   uint8_t extra_gp_mask = 0u;          // Reloaded entry X0..X7 lanes past gp_arg_count.
+  const CExpr* temp_x21 = nullptr;  // Ordinary data in X21 before restoring the error.
   const CExpr* extra_gp_exprs[8]{};    // Expressions for bits set in extra_gp_mask.
 };
 
@@ -441,6 +444,7 @@ struct CFuncAst {
   bool resume_x8_general = false;
   bool resume_recursive_gp = false;  // Recursive GP return restores the remaining argument bank.
   bool resume_preserve_x21 = false;  // Reserve the second GP spill across both BLs.
+  uint8_t resume_error_carrier_slot = 0u;
   uint32_t resume_result_x1_offset = 0u;  // Nonzero: second word of final SP-relative GP pair.
   bool resume_no_caller_stack = false;
   uint8_t resume_pair_count = 0u;

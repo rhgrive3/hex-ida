@@ -1876,7 +1876,13 @@ struct LoweringCtx {
         step.indirect = insts[idx].op == OP_ICALL || (insts[idx].op == OP_TAILCALL && insts[idx].subop == 1u);
         step.is_tail = insts[idx].op == OP_TAILCALL;
         step.indirect_target_is_x8 = site->resume_icall_target_is_x8;
-        if (call_abi->error_test_pc) {
+        step.capture_error = site->resume_capture_error;
+        step.keep_receiver = site->resume_keep_receiver;
+        if (site->resume_has_temp_x21) {
+          step.temp_x21 = build_val_expr(site->resume_temp_x21, depth + 1u);
+          if (!step.temp_x21) return nullptr;
+        }
+        if (call_abi->error_test_pc && call_abi->error_slot) {
           const uint64_t call_pc = insts[idx].pc;
           if (call_pc + 4u == call_abi->error_test_pc) {
             step.receiver_slot = call_abi->receiver_slot;
@@ -5155,7 +5161,8 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
     return lctx.build_nzcv_condition(term.val, term.cond, pc, blk_id, 0u);
   }
   if (term.op == TERM_COND_ZERO) {
-    const bool error_test = lctx.call_abi && lctx.call_abi->error_slot &&
+    const bool error_test = lctx.call_abi &&
+        (lctx.call_abi->error_slot || lctx.call_abi->error_carrier_slot) &&
         pc == lctx.call_abi->error_test_pc;
     CExpr* v = error_test ? lctx.builder->make_resume_error(pc, blk_id)
                          : lctx.build_val_expr(term.val, 0u);
@@ -7755,6 +7762,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
       for (uint32_t c = 0u; c < input.call_abi->count; ++c) {
         const auto& s = input.call_abi->sites[c];
         if (s.has_resume_x8) force_mat(s.resume_x8_val);
+        if (s.resume_has_temp_x21) force_mat(s.resume_temp_x21);
         if (s.has_resume_x20_val && s.resume_x20_val < inst_count && !input.insts[s.resume_x20_val].dead) force_mat(s.resume_x20_val);
         for (uint32_t r = 0u; r < 8u; ++r) {
           if (s.resume_vec_mask & (1u << r)) force_mat(s.resume_vec_vals[r]);
@@ -12368,6 +12376,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.resume_result_x1_offset = input.call_abi->resume_result_x1_offset;
     func_ast.resume_no_caller_stack = input.call_abi->resume_no_caller_stack;
     func_ast.resume_error_slot = input.call_abi->error_slot;
+    func_ast.resume_error_carrier_slot = input.call_abi->error_carrier_slot;
     func_ast.resume_receiver_slot = input.call_abi->receiver_slot;
     func_ast.resume_pair_count = input.call_abi->resume_pair_count;
     for (uint32_t p = 0u; p < input.call_abi->resume_pair_count && p < 5u; ++p) {

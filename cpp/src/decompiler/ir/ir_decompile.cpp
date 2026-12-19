@@ -1515,6 +1515,9 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return abi_st;
   }
 
+  // #10016, test_resume_swift_error_carrier. A failed X21 capture proof
+  // cannot fall through to an ordinary AAPCS64 call and lose a thrown error.
+  if (table.unverified_error_carrier) return reject_opaque();
   if (joined_result) {
     if (keep_s0 && (!table.resume_general || table.resume_bytes != 16u ||
                     table.count != 1u || !table.sites || table.sites[0].has_proto ||

@@ -2477,6 +2477,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   out->resume_bytes = 0u;
   out->resume_general = false;
   out->resume_saved_gp = 0u;
+  out->error_carrier_slot = 0u;
+  out->unverified_error_carrier = false;
   for (uint32_t ri = 0u; ri < 10u; ++ri) out->resume_saved_off[ri] = 0u;
 
   uint32_t n = 0u;
@@ -6121,6 +6123,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // #10016 (R11 G2): Per-site plan allocated in scratch ArenaScope so up to 512
     // call sites are supported without stack bloat, with direct X8/VEC mirroring.
     struct GeneralSitePlan {
+      bool capture_error = false;
+      bool receiver_written = false;
+      bool keep_receiver = false;
+      bool has_temp_x21 = false;
+      uint32_t temp_x21 = 0u;
       uint8_t gp_cnt = 0u;
       uint8_t u32_mask = 0u;
       bool has_x8_off = false;
@@ -6595,8 +6602,137 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           b->gp[20] == first && b->gp[0] != first &&
           fn.dec[fn.word_count - total_pairs - 2u].pc == fn.insts[last].pc;
     }();
-    bool x20_receiver_mode = !error_test && x20_saved &&
-                             (has_dead_sp_x20 || forwarded_receiver);
+    // #10016, test_resume_swift_error_carrier. Swift may save X21 in
+    // another nonvolatile GP instead of the frame. Only a matched
+    // restore/call/capture can update that GP. A plain AAPCS64 call can
+    // occur before the error check, so test the captured value, not X21.
+    uint8_t carrier_slot = 0u;
+    uint32_t carrier_test = 0u;
+    bool has_error_capture = false;
+    auto verify_error_carrier = [&]() -> bool {
+      const uint32_t fp = total_pairs + (is_split_prol ? 0u : 1u);
+      if (prol_start || error_test || has_split_str_stur || !fn.blk_start ||
+          (seen_saved_regs & (1u << 21u)) || (is_split_prol && local_bytes) ||
+          fn.word_count <= fp + total_pairs + 5u || fn.dec[fp].kind != DEC_FP_FROM_SP ||
+          fn.dec[fn.word_count - 1u].kind != DEC_RET) return false;
+      const auto& save = fn.dec[fp + 1u];
+      const auto carrier = save.rd;
+      auto mov = [](const auto& d, uint32_t dst, uint32_t src) {
+        return d.kind == DEC_LOGIC_REG && d.width == 64u && !d.flags &&
+            d.subop == 4u && !d.aux && d.rn == 31u && d.rd == dst && d.rm == src;
+      };
+      const uint32_t restore = fn.word_count - total_pairs - (is_split_prol ? 2u : 3u);
+      if (!mov(save, carrier, 21u) || carrier == 20u ||
+          !mov(fn.dec[restore], 21u, carrier)) return false;
+      uint8_t slot = 0u;
+      for (uint32_t j = 0u; j < 2u * gp_pairs; ++j)
+        if (pairs[j / 2u][j % 2u] == carrier) slot = static_cast<uint8_t>(12u + j);
+      if (!slot || !fn.num_blocks || fn.blk_start[0] != 0u) return false;
+      // A malformed transfer can hide every remaining reference to the
+      // incoming X21 in SSA, e.g. MOV X21,X20 before a throwing BL.
+      // Do not fall back to ordinary saved-register spills in that case.
+      for (uint32_t i = fp + 2u; i < restore; ++i) {
+        const auto prev = fn.dec[i - 1u].kind;
+        if ((prev == DEC_BL || prev == DEC_BLR) && mov(fn.dec[i], carrier, 21u)) {
+          has_error_capture = true;
+          break;
+        }
+      }
+      if (!has_error_capture) return false;
+      for (uint32_t b = 1u; b < fn.num_blocks; ++b)
+        if (fn.blk_start[b] <= fn.blk_start[b - 1u]) return false;
+      uint32_t next_block = 1u;
+      auto protected_reg = [&](uint32_t r) { return r == carrier || r == 21u; };
+      bool restoring = false, capturing = false, captured = false, pending_receiver = false;
+      bool temporary = false;
+      uint32_t call_count = 0u, test = 0u, temp_pc_idx = 0u;
+      for (uint32_t i = fp + 2u; i < restore; ++i) {
+        const auto& d = fn.dec[i];
+        while (next_block < fn.num_blocks && fn.blk_start[next_block] < i) ++next_block;
+        if ((restoring || capturing || pending_receiver || captured) &&
+            next_block < fn.num_blocks && fn.blk_start[next_block] == i) return false;
+        if (capturing) {
+          if (!mov(d, carrier, 21u)) return false;
+          capturing = false;
+          captured = true;
+          continue;
+        }
+        if (d.kind == DEC_BL || d.kind == DEC_BLR) {
+          if ((d.kind == DEC_BLR && protected_reg(d.rn)) || call_count >= k) return false;
+          uint32_t c = 0u;
+          while (c < k && fn.insts[sites[c].call_inst_id].pc != d.pc) ++c;
+          if (c == k) return false;
+          if (temporary) {
+            const auto* snap = scratch.call_snap_by_inst[sites[c].call_inst_id];
+            if (call_count || !snap || snap->gp[21] >= fn.num_insts) return false;
+            const auto& val = fn.insts[snap->gp[21]];
+            if (val.dead || val.op != OP_MEM_LOAD || val.width != 64u ||
+                val.pc != fn.dec[temp_pc_idx].pc || val.mem_bytes != 8u) return false;
+            plan[c].temp_x21 = snap->gp[21];
+            plan[c].has_temp_x21 = true;
+          }
+          plan[c].capture_error = restoring;
+          plan[c].receiver_written = pending_receiver;
+          ++call_count;
+          capturing = restoring;
+          restoring = pending_receiver = false;
+          continue;
+        }
+        if (mov(d, 21u, carrier)) {
+          if (restoring || (temporary && !call_count)) return false;
+          temporary = false;
+          restoring = true;
+          continue;
+        }
+        if (restoring && !(d.rd < 8u && mov(d, d.rd, d.rm))) return false;
+        if (d.kind == DEC_CBZ || d.kind == DEC_CBNZ || d.kind == DEC_B_COND) {
+          if (pending_receiver || d.target_idx <= fp + 1u || d.target_idx > restore) return false;
+          if (protected_reg(d.rd)) {
+            if (temporary) {
+              if (d.kind != DEC_CBZ || d.rd != 21u || d.width != 64u ||
+                  d.target_idx != restore || i != temp_pc_idx + 1u) return false;
+            } else {
+              if (!captured || test || d.kind != DEC_CBNZ || d.width != 64u || !d.pc ||
+                  (d.rd == 21u && !mov(fn.dec[i - 1u], carrier, 21u))) return false;
+              test = i;
+            }
+          } else if (temporary) return false;
+          captured = false;
+          continue;
+        }
+        // A count may occupy X21 before the first throwing call. Mirror
+        // that same live load at the intervening ordinary call.
+        if (!x20_saved && i == fp + 2u && d.kind == DEC_MEM_LOAD && d.rd == 21u &&
+            d.addr_mode == ADDR_UNSIGNED_OFFSET && d.width == 64u && !d.flags && d.rn < 8u) {
+          temporary = true;
+          temp_pc_idx = i;
+          continue;
+        }
+        if (temporary && d.kind == DEC_SUB_IMM && d.rn == 21u && d.width == 64u &&
+            !protected_reg(d.rd) && d.rd != 20u && d.rd != 31u && !d.flags) continue;
+        switch (d.kind) {
+          case DEC_ADD_IMM: case DEC_ADD_REG: case DEC_SUB_REG: case DEC_LOGIC_REG:
+          case DEC_LOGIC_IMM: case DEC_MOVZ: case DEC_ADRP: case DEC_STP:
+          case DEC_MEM_LOAD: case DEC_MEM_STORE:
+            break;
+          default: return false;
+        }
+        if (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX ||
+            protected_reg(d.rd) || protected_reg(d.rn) || protected_reg(d.rm)) return false;
+        if (d.rd == 20u && d.kind != DEC_MEM_STORE && d.kind != DEC_STP) {
+          if (!x20_saved || pending_receiver || d.width != 64u ||
+              !(mov(d, 20u, d.rm) || d.kind == DEC_ADD_REG)) return false;
+          pending_receiver = true;
+        }
+      }
+      if (!test || call_count != k || temporary || pending_receiver || restoring || capturing)
+        return false;
+      carrier_slot = slot;
+      carrier_test = test;
+      return true;
+    };
+    const bool unverified_carrier = !verify_error_carrier() && has_error_capture;
+    bool x20_receiver_mode = !error_test && x20_saved && (has_dead_sp_x20 || carrier_slot || forwarded_receiver);
     // #10016, test_resume_saved_second_result. Preserve both words of a
     // final LDP X0,X1,[SP,#off] immediately after the last BL. The verified
     // epilogue below that load only restores saved registers and SP. The
@@ -6677,7 +6813,12 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             all_reaching_leaves(fn, x20v, scratch.ms, [&](const IrInst& leaf) {
               return leaf.op == OP_CALLEE_SAVED && leaf.slot == kSlotX0 + 20u;
             });
-        if (sp.has_offset(x20v)) {
+        if (carrier_slot && !plan[c].receiver_written) {
+          // Every X20 assignment reaches its next call without a branch.
+          // At a later join keep the physical receiver on each incoming path.
+          plan[c].keep_receiver = true;
+        } else if (sp.has_offset(x20v)) {
+          if (carrier_slot) return 0u;
           const int64_t off = sp.offset_of(x20v);
           if (is_tail || off < base || off >= -save_bytes) {
             if (x20v < fn.num_insts && fn.insts[x20v].dead) return 0u;
@@ -6718,10 +6859,29 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
               }
             }
           }
-          if (ok_live_x20 || ok_dead_x20_load) {
+          // A dead ADD of the entry receiver and the same load already
+          // mirrored into X8 is safe to reconstruct at the call. No second
+          // memory read is allowed between the load and its use.
+          bool receiver_add = false;
+          if (carrier_slot && x20v < id && x20v < fn.num_insts) {
+            const auto& add = fn.insts[x20v];
+            if (add.dead && add.op == OP_ADD && add.width == 64u && add.block == v.block &&
+                add.src0 < x20v && fn.insts[add.src0].op == OP_CALLEE_SAVED &&
+                fn.insts[add.src0].slot == kSlotX0 + 20u && !fn.insts[add.src0].dead &&
+                add.src1 < x20v &&
+                add.src1 == snap->gp[8] && fn.insts[add.src1].op == OP_MEM_LOAD &&
+                fn.insts[add.src1].width == 64u && fn.insts[add.src1].block == v.block &&
+                !has_call_clobber_dep(add.src1)) {
+              receiver_add = true;
+              for (uint32_t t = add.src1 + 1u; t < id; ++t)
+                if (!fn.insts[t].dead) receiver_add = false;
+            }
+          }
+          if (ok_live_x20 || ok_dead_x20_load || receiver_add) {
             plan[c].has_x20_val = true;
             plan[c].x20_val = x20v;
           } else {
+            if (carrier_slot) return 0u;
             bool x20_dead_derived = false;
             if (reads_entry_x20 && x20v < fn.num_insts && fn.insts[x20v].dead) {
               if (sp.is_derived(x20v)) {
@@ -7078,6 +7238,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (any_needs_frame && !any_outgoing) has_unresolved_gap = true;
     }
     if (!has_unresolved_gap && !allow_joined_without_gap) return 0u;
+    if (unverified_carrier) {
+      out->unverified_error_carrier = true;
+      return 0u;
+    }
     // Commit generalized resumable frame and clear any partial bridge flags.
     ov_count = 0u;
     for (uint32_t c = 0u; c < k; ++c) {
@@ -7094,6 +7258,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       sites[c].resume_arg_u32_mask = plan[c].u32_mask;
       sites[c].resume_has_x8_offset = plan[c].has_x8_off;
       sites[c].resume_x8_offset = plan[c].x8_off;
+      sites[c].resume_capture_error = carrier_slot && plan[c].capture_error;
+      sites[c].resume_keep_receiver = plan[c].keep_receiver;
+      sites[c].resume_has_temp_x21 = carrier_slot && plan[c].has_temp_x21;
+      sites[c].resume_temp_x21 = plan[c].temp_x21;
       sites[c].resume_has_x20_offset = plan[c].has_x20_off;
       sites[c].resume_x20_offset = plan[c].x20_off;
       sites[c].has_resume_x20_val = plan[c].has_x20_val;
@@ -7138,6 +7306,10 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         if (plan[c].extra_gp_mask & (1u << r)) revive_dead_param(plan[c].extra_gp_vals[r]);
         if (plan[c].vec_mask & (1u << r)) revive_dead_param(plan[c].vec_vals[r]);
       }
+    }
+    if (carrier_slot) {
+      out->error_carrier_slot = carrier_slot;
+      out->error_test_pc = fn.dec[carrier_test].pc;
     }
     if (error_test) {
       out->error_test_pc = fn.dec[error_test].pc;

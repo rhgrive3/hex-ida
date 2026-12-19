@@ -18435,7 +18435,101 @@ exit_probe:
 )asm", false, "sub_101040");
 }
 
+// #10016. A saved GP carries the physical Swift error between calls.
+// An ordinary AAPCS64 callee-save assumption would miss a newly thrown error.
+static void test_resume_swift_error_carrier() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = 0x1025a9058ULL;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  auto reject = [&](auto& words, size_t index, uint32_t replacement) {
+    const uint32_t saved = words[index];
+    words[index] = replacement;
+    IrV2Result bad{};
+    CHECK(run_words(words, sizeof(words) / sizeof(words[0]), "throwing",
+                    IrV2OutputIntent::Recompile, bad) == HEX_ERR_UNSUPPORTED);
+    CHECK(!bad.text_len);
+    words[index] = saved;
+  };
+  auto check = [&](auto& words, const char* transfer, const char* test, size_t capture, size_t restore) {
+    constexpr size_t n = sizeof(words) / sizeof(words[0]);
+    IrV2Result r{};
+    CHECK(run_words(words, n, "throwing", IrV2OutputIntent::Recompile, r) == HEX_OK);
+    CHECK(r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, transfer));
+    CHECK(std::strstr(r.text, test));
+    CHECK(!std::strstr(r.text, "in_x21"));
+    reject(words, capture, 0xd503201fu);  // Missing post-call capture.
+    reject(words, restore, 0xd503201fu);  // Missing final channel restore.
+    IrV2Result display{};
+    CHECK(run_words(words, n, "throwing", IrV2OutputIntent::Display, display) == HEX_OK);
+    CHECK(display.text && !std::strstr(display.text, "hex_resume_"));
+  };
+  {
+    uint32_t words[] = {
+        0xd10143ffu, 0xa90163f9u, 0xa9025bf7u, 0xa9034ff4u, 0xa9047bfdu, 0x910103fdu,
+        0xaa1503f3u, 0xaa1403f8u, 0xaa0203f6u, 0xaa0103f7u, 0xaa0003f9u, 0xf9400288u,
+        0xb4000228u, 0x39402309u, 0xf90003e8u, 0x390023e9u, 0x97fefe0au, 0xaa0003e3u,
+        0x9000a022u, 0x91232042u, 0x910003e0u, 0x52800021u, 0xaa1903f4u, 0xaa1303f5u,
+        0xaa1703e4u, 0xaa1603e5u, 0x94032999u, 0xaa1503f3u, 0xb5000175u, 0xd2800000u,
+        0x94000412u, 0xb9801408u, 0x8b080314u, 0xaa1903e0u, 0xaa1703e1u, 0xaa1603e2u,
+        0xaa1303f5u, 0x94031b9au, 0xaa1503f3u, 0xaa1303f5u, 0xa9447bfdu, 0xa9434ff4u,
+        0xa9425bf7u, 0xa94163f9u, 0x910143ffu, 0xd65f03c0u,
+    };
+    check(words, "mov x21,x19\\nblr x16\\nmov x19,x21", "if (hex_bank[17] != 0)", 27u, 39u);
+    reject(words, 12u, 0xb40001c8u);  // Branch into call after receiver setup.
+    reject(words, 23u, 0xaa1403f5u);  // X20 is not the error carrier.
+  }
+  {
+    uint32_t words[] = {
+        0xa9bb6ffcu, 0xa90167fau, 0xa9025ff8u, 0xa9034ff6u, 0xa9047bfdu, 0x910103fdu,
+        0xaa1503f3u, 0xf9400815u, 0xb4000315u, 0xaa0303f7u, 0xaa0203f8u, 0xaa0103f9u,
+        0xaa0003f6u, 0xf940347au, 0x9409f139u, 0xd280001cu, 0xd10006bbu, 0x8b1c02c8u,
+        0x39408100u, 0xaa1903e1u, 0xaa1303f5u, 0xaa1803e2u, 0xaa1703e3u, 0xd63f0340u,
+        0xaa1503f3u, 0xb50000b5u, 0x91000788u, 0xeb1c037fu, 0xaa0803fcu, 0x54fffe81u,
+        0xaa1603e0u, 0x9409f122u, 0xaa1303f5u, 0xa9447bfdu, 0xa9434ff6u, 0xa9425ff8u,
+        0xa94167fau, 0xa8c56ffcu, 0xd65f03c0u,
+    };
+    check(words, "mov x21,x19\\nblr x16\\nmov x19,x21", "if (hex_bank[19] != 0)", 24u, 32u);
+    reject(words, 29u, 0x54ffff41u);  // Backedge skips X21 restore.
+    reject(words, 20u, 0xaa1603f5u);  // Wrong transfer before BLR.
+  }
+  {
+    uint32_t words[] = {
+        0xd101c3ffu, 0xa90363f9u, 0xa9045bf7u, 0xa9054ff4u, 0xa9067bfdu, 0x910183fdu,
+        0xaa1503f9u, 0xaa1403f7u, 0xaa0103f6u, 0xaa0003f8u, 0xaa0803f3u, 0xa90207e0u,
+        0x910023e0u, 0x97e07ea8u, 0xf85f8308u, 0xf9400908u, 0xaa1403e1u, 0xaa1803e2u,
+        0xd63f0100u, 0x910023e0u, 0xaa1303e8u, 0xaa1803e1u, 0xaa1603e2u, 0xaa1903f5u,
+        0x940000f1u, 0xaa1503f9u, 0x910023e0u, 0x97dd4ae3u, 0xb5000559u, 0xf9402ac8u,
+        0xaa1703f4u, 0xaa1803e0u, 0xaa1603e1u, 0xd63f0100u, 0xaa1303f4u, 0x940f58e6u,
+        0xf9402ec8u, 0xaa1703f4u, 0xaa1803e0u, 0xaa1603e1u, 0xd63f0100u, 0xaa1303f4u,
+        0x940f58c7u, 0xf9401ec8u, 0xaa1703f4u, 0xaa1803e0u, 0xaa1603e1u, 0xd63f0100u,
+        0xaa0003f4u, 0xaa1303e1u, 0xaa0003e2u, 0xaa1903f5u, 0x94000366u, 0xaa1503f9u,
+        0xaa1403e0u, 0x940f6e50u, 0x52800040u, 0x528001c1u, 0x528000a2u, 0x52800003u,
+        0x940f4ccdu, 0x34000120u, 0xf94042c8u, 0xaa1703f4u, 0xaa1803e0u, 0xaa1603e1u,
+        0xd63f0100u, 0x12000000u, 0xaa1303f4u, 0x940f58b2u, 0xaa1903f5u, 0xa9467bfdu,
+        0xa9454ff4u, 0xa9445bf7u, 0xa94363f9u, 0x9101c3ffu, 0xd65f03c0u,
+    };
+    check(words, "mov x21,x25\\nblr x16\\nmov x25,x21", "if (hex_bank[12] != 0)", 25u, 70u);
+    reject(words, 28u, 0xb5000555u);  // Cleanup can overwrite the physical X21.
+    reject(words, 51u, 0xaa1803f5u);  // Wrong transfer on the second throwing call.
+  }
+}
+
 int main() {
+  test_resume_swift_error_carrier();
   test_resume_conditional_self_bank();
   test_resume_x8_sp_copy_on_one_edge();
   test_resume_pair_scalar_fp_dependency();
