@@ -5283,7 +5283,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   // Activates only when R7's strict 2-reg shared_result path did not apply (and not
   // on R7's 2-reg shared_result shape where R7's strict negative controls govern)
   // and at least one call site has an unresolved stack/X8 ABI gap.
-  auto resumable_frame_general = [&](bool allow_joined_without_gap) -> uint32_t {
+  auto resumable_frame_general = [&](bool allow_joined_without_gap, bool cursor_loop = false) -> uint32_t {
     if (!plan_guard_copy || variant != hex::abi::Arm64AbiVariant::AAPCS64 ||
         k < 1u || k > 1024u || !scratch.call_snap_by_inst || !fn.dec ||
         fn.word_count < 6u) return 0u;
@@ -5336,7 +5336,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
       return end;
     }();
-    if (non_trap_calls < 2u && !nullable_dispatch_start) return 0u;
+    if (non_trap_calls < (cursor_loop ? 1u : 2u) && !nullable_dispatch_start) return 0u;
     const auto& sp = scratch.sp_table;
     bool has_unresolved_gap = false;
     for (uint32_t c = 0u; c < k; ++c) {
@@ -5626,6 +5626,46 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         ++gp_pairs;
       }
     }
+    // #10016, test_resume_direct_cursor_loop (3046). A direct BL in a
+    // one-block list walk executes repeatedly despite a single static site.
+    // The stack-only planner rejects mixed local/node addresses and gotos.
+    // Use the full bank and CFG liveness only for a proven X0 recurrence:
+    // load the successor into a preserved register before BL, then feed that
+    // exact value to the next iteration. Never replay a clobbered X0.
+    if (cursor_loop) {
+      if (k != 1u || allow_joined_without_gap || !has_unresolved_gap ||
+          !sites[0].unprototyped_stack_args_unknown || sites[0].indirect_result_unknown ||
+          sites[0].outgoing_frame_bytes || sites[0].frame_step || fn.ret_abi_ambiguous ||
+          fn.ret_is_fp || fn.hfa_count || fp_pair_count || !fn.blk_start || !fn.phi_args)
+        return 0u;
+      const auto id = sites[0].call_inst_id;
+      if (id >= fn.num_insts) return 0u;
+      const auto& call = fn.insts[id];
+      const auto* snap = scratch.call_snap_by_inst[id];
+      if (!snap || call.op != OP_CALL || call.block >= fn.num_blocks ||
+          snap->gp[0] >= fn.num_insts || call.imm - fn.base_addr < fn.word_count * 4ULL) return 0u;
+      const auto& arg = fn.insts[snap->gp[0]];
+      const uint32_t first = fn.blk_start[call.block];
+      if (first >= fn.word_count - 1u || call.pc != fn.base_addr + (first + 1ULL) * 4ULL ||
+          arg.op != OP_PHI || arg.block != call.block || arg.width != 64u ||
+          arg.phi_cnt != 2u || arg.phi_off > fn.num_phi_args ||
+          arg.phi_cnt > fn.num_phi_args - arg.phi_off) return 0u;
+      const auto& ld = fn.dec[first];
+      if (ld.kind != DEC_MEM_LOAD || ld.addr_mode != ADDR_UNSIGNED_OFFSET ||
+          ld.flags || ld.rn != 0u || ld.rd < 19u || ld.rd > 28u ||
+          ld.width != 64u || !(seen_saved_regs & (1u << ld.rd))) return 0u;
+      bool follows_next = false;
+      for (uint32_t i = 0; i < arg.phi_cnt; ++i) {
+        const auto& edge = fn.phi_args[arg.phi_off + i];
+        if (edge.pred_blk != call.block) continue;
+        if (follows_next || edge.val >= fn.num_insts || edge.val != snap->gp[ld.rd]) return 0u;
+        const auto& next = fn.insts[edge.val];
+        if (next.dead || next.op != OP_MEM_LOAD || next.pc != ld.pc ||
+            next.block != call.block || next.mem_bytes != 8u) return 0u;
+        follows_next = true;
+      }
+      if (!follows_next) return 0u;
+    }
     // Preserve R7's strict negative controls on R7's exact 2-reg (x20,x19) shared_result shape.
     if (fp_pair_count == 0u && gp_pairs == 1u && pairs[0][0] == 20u && pairs[0][1] == 19u &&
         sites[0].unprototyped_stack_args_unknown && !sites[0].outgoing_frame_bytes &&
@@ -5691,6 +5731,24 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             sp.offset_of(v.src0) > -save_bytes - static_cast<int64_t>(v.mem_bytes)) return 0u;
       } else if (v.op == OP_MEM_LOAD) {
         if (sp.is_derived(v.src0)) {
+          // #10016, test_resume_direct_cursor_loop. A list field
+          // can come from a local sentinel or a loaded node. Prove the
+          // local alternative stays below every save, including the field
+          // displacement. Keep the original SP for this mixed address.
+          if (cursor_loop && !sp.has_offset(v.src0)) {
+            const auto& addr = fn.insts[v.src0];
+            if (addr.op != OP_ADD || addr.width != 64u || addr.src1 >= fn.num_insts ||
+                fn.insts[addr.src1].op != OP_CONST || !v.mem_bytes ||
+                fn.insts[addr.src1].imm > static_cast<uint64_t>(fsize)) return 0u;
+            const int64_t disp = static_cast<int64_t>(fn.insts[addr.src1].imm);
+            if (!all_reaching_leaves(fn, addr.src0, scratch.ms, [&](const IrInst& leaf) {
+                  const uint32_t value = static_cast<uint32_t>(&leaf - fn.insts);
+                  if (leaf.dead || leaf.width != 64u) return false;
+                  if (!sp.is_derived(value)) return leaf.op == OP_MEM_LOAD;
+                  return sp.has_offset(value) && sp.offset_of(value) >= base &&
+                      sp.offset_of(value) <= -save_bytes - disp - static_cast<int64_t>(v.mem_bytes);
+                })) return 0u;
+          }
           if (!sp.has_offset(v.src0) || !v.mem_bytes ||
               sp.offset_of(v.src0) >= 0 ||
               sp.offset_of(v.src0) + static_cast<int64_t>(v.mem_bytes) > 0)
@@ -6799,7 +6857,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         non_trap_calls == 2u && !allow_joined_without_gap &&
         has_unresolved_gap && has_icall_site && !any_indirect_result_unknown;
     if (non_trap_calls < 3u && !has_any_x20_off && !allow_two_call_icall_gap &&
-        !nullable_dispatch_start && !forwarded_receiver) return 0u;
+        !nullable_dispatch_start && !forwarded_receiver && !cursor_loop) return 0u;
     if (forwarded_receiver && (!plan[1].has_x20_val ||
         plan[1].x20_val != sites[0].call_inst_id)) return 0u;
     if (allow_joined_without_gap && reads_entry_x20 && !error_test && !x20_receiver_mode)
@@ -6915,6 +6973,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   if (!out->resume_bytes) out->resume_bytes = resumable_frame_general(false);
   if (!out->resume_bytes) out->resume_bytes = resumable_stack_frame(false, true);
   if (!out->resume_bytes) out->resume_bytes = resumable_stack_frame(true, true);
+  if (!out->resume_bytes && k == 1u && sites[0].unprototyped_stack_args_unknown &&
+      !fn.ret_abi_ambiguous && fn.num_blocks > 1u)
+    out->resume_bytes = resumable_frame_general(false, true);
   // #10016 (R14 Agent H4, test_resumable_frame_general_r14_h4_joined_and_frame_cap):
   // Post-join fallback for ambiguous-return functions that have no unresolved X8/stack
   // gap (e.g. OP_ICALL, loop FP PHIs, or save-only pre-index frames), only after all

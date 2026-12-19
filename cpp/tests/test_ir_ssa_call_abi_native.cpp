@@ -17940,6 +17940,63 @@ static void test_r17_role_d_two_call_icall_rfg() {
   }
 }
 
+// #10016, corpus 3046. The only BL removes nodes. It must run at
+// the original SP each time and keep the saved next pointer and count.
+static void test_resume_direct_cursor_loop() {
+  uint32_t words[] = {
+      0xd10143ffu, 0xa90257f6u, 0xa9034ff4u, 0xa9047bfdu, 0x910103fdu, 0x910023e9u,
+      0xa900a7e9u, 0xf940040du, 0xeb0001bfu, 0x54000960u, 0xaa0003e8u, 0xd2800000u,
+      0xb940002au, 0x910023ebu, 0x14000004u, 0xaa0c03edu, 0xeb08019fu, 0x54000600u,
+      0xb94011aeu, 0xf94005acu, 0x6b0a01dfu, 0x54ffff41u, 0xeb08019fu, 0x54000180u,
+      0xb940118eu, 0x6b0a01dfu, 0x1a9f17eeu, 0x54000081u, 0xf940058cu, 0xeb08019fu,
+      0x54ffff41u, 0xeb0c01bfu, 0x540000c1u, 0x3707fdceu, 0x1400001du, 0x5280002eu,
+      0xeb0c01bfu, 0x54ffff80u, 0xf940018bu, 0xeb08013fu, 0x540001a0u, 0x5280002fu,
+      0xeb0d017fu, 0x540000c0u, 0xaa0d03f0u, 0xf9400610u, 0x910005efu, 0xeb0b021fu,
+      0x54ffffa1u, 0xf9400910u, 0xcb0f0210u, 0xf9000910u, 0x8b0f0000u, 0xf940056fu,
+      0xf94001b0u, 0xf900060fu, 0xf90001f0u, 0xf94007efu, 0xf90005edu, 0xf90001afu,
+      0xf90007ebu, 0xf9000569u, 0x3707fa2eu, 0xf940058cu, 0x17ffffcfu, 0xb4000280u,
+      0xf9400be9u, 0xf9400568u, 0xf940012au, 0xf9000548u, 0xf900010au, 0xf9000fffu,
+      0x910023f3u, 0xeb13013fu, 0x54000160u, 0xaa0003f4u, 0xaa0903e0u, 0xf9400415u,
+      0x946022dau, 0xaa1503e0u, 0xeb1302bfu, 0x54ffff81u, 0xaa1403e0u, 0x14000002u,
+      0xd2800000u, 0xa9447bfdu, 0xa9434ff4u, 0xa94257f6u, 0x910143ffu, 0xd65f03c0u,
+  };
+  auto run = [&](IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x1002b9980ULL;
+    in.name = "direct_cursor_loop";
+    in.name_len = std::strlen(in.name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+  IrV2Result r{};
+  CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.text && r.validate.ok);
+  CHECK(std::strstr(r.text, "hex_resume_1:") && std::strstr(r.text, "hex_bank[8] = "));
+  CHECK(std::strstr(r.text, "hex_bank[0] = ") && std::strstr(r.text, "sub_101AC2620"));
+  CHECK(std::strstr(r.text, "hex_bank[12] = ") && std::strstr(r.text, "hex_bank[13] = "));
+  IrV2Result display{};
+  CHECK(run(IrV2OutputIntent::Display, display) == HEX_OK && display.text &&
+        !std::strstr(display.text, "hex_resume_"));
+  auto reject = [&](uint32_t idx, uint32_t replacement) {
+    const auto saved = words[idx];
+    words[idx] = replacement;
+    IrV2Result bad{};
+    CHECK(run(IrV2OutputIntent::Recompile, bad) == HEX_ERR_UNSUPPORTED && !bad.validate.ok);
+    words[idx] = saved;
+  };
+  reject(67u, 0xf9401168u);  // X11 + 32 can overlap saved registers
+  reject(77u, 0xf9400435u);  // successor read from X1 instead of the cursor in X0
+  reject(79u, 0xaa1303e0u);  // X0 overwritten with sentinel, not the saved successor
+  reject(81u, 0x54ffffa1u);  // backedge skips successor load
+  reject(87u, 0xa94257f5u);  // mismatched callee-save reload
+  reject(88u, 0x910103ffu);  // short SP restoration
+}
+
 // #10016, R18: reduced from corpus 2079. AAPCS64 caller-stack cursor
 // shared by the first call's X8 and a later X3, via a local [sp,#8] spill.
 static void test_resume_spilled_entry_sp_x8() {
@@ -18109,6 +18166,7 @@ static void test_resume_x8_sp_copy_on_one_edge() {
 int main() {
   test_resume_x8_sp_copy_on_one_edge();
   test_resume_pair_scalar_fp_dependency();
+  test_resume_direct_cursor_loop();
   test_resume_spilled_entry_sp_x8();
   test_stack_arg_and_x8_cooccurrence_boundaries();
   test_x8_tail_result_only();
