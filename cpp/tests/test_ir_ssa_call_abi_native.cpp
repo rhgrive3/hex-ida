@@ -18520,6 +18520,29 @@ static void test_resume_swift_error_carrier() {
     CHECK(!bad.text_len);
     words[index] = saved;
   };
+  // Odd GP save, scalar argument and optional last throwing call.
+  {
+    uint32_t words[] = {
+        0xf81c0ff8u, 0xa9015bf7u, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu,
+        0xaa1503f3u, 0xaa0303f6u, 0xaa0203f7u, 0xaa0103f4u, 0xaa0003f8u,
+        0xd2800000u, 0x97ffdc6cu, 0xb9801808u, 0x8b080308u, 0x39401109u,
+        0x37000109u, 0xbd400100u, 0x52800040u, 0xaa1303f5u, 0xaa1703e1u,
+        0xaa1603e2u, 0x9403dd70u, 0xaa1503f3u, 0xaa1303f5u, 0xa9437bfdu,
+        0xa9424ff4u, 0xa9415bf7u, 0xf84407f8u, 0xd65f03c0u,
+    };
+    constexpr size_t n = sizeof(words) / sizeof(words[0]);
+    IrV2Result r{};
+    CHECK(run_words(words, n, "optional_throw", IrV2OutputIntent::Recompile, r) == HEX_OK);
+    CHECK(r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "mov x21,x19\\nblr x16\\nmov x19,x21"));
+    CHECK(std::strstr(r.text, "hex_bank[16] = (uint64_t)(a2)"));
+    reject(words, 27u, 0xf84407f9u);  // Wrong post-index restored register.
+    reject(words, 15u, 0x37000129u);  // Early exit bypasses X21 restore.
+    reject(words, 22u, 0xaa1403f3u);  // Captures X20 instead of X21.
+    reject(words, 19u, 0x910023e1u);  // Exposes SP+8 to the callee.
+    reject(words, 19u, 0xf90007e1u);  // Writes to frame padding.
+    reject(words, 19u, 0xaa1c03e1u);  // Reads the additional saved GP.
+  }
   auto check = [&](auto& words, const char* transfer, const char* test, size_t capture, size_t restore) {
     constexpr size_t n = sizeof(words) / sizeof(words[0]);
     IrV2Result r{};

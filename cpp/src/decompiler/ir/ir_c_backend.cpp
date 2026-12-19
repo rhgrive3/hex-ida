@@ -5161,7 +5161,7 @@ static inline CExpr* build_term_cond(const LoweringCtx& lctx,
     return lctx.build_nzcv_condition(term.val, term.cond, pc, blk_id, 0u);
   }
   if (term.op == TERM_COND_ZERO) {
-    const bool error_test = lctx.call_abi &&
+    const bool error_test = lctx.call_abi && lctx.call_abi->error_test_pc &&
         (lctx.call_abi->error_slot || lctx.call_abi->error_carrier_slot) &&
         pc == lctx.call_abi->error_test_pc;
     CExpr* v = error_test ? lctx.builder->make_resume_error(pc, blk_id)
@@ -12378,6 +12378,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     func_ast.resume_no_caller_stack = input.call_abi->resume_no_caller_stack;
     func_ast.resume_error_slot = input.call_abi->error_slot;
     func_ast.resume_error_carrier_slot = input.call_abi->error_carrier_slot;
+    func_ast.resume_odd_error_frame = input.call_abi->error_carrier_slot && !input.call_abi->error_test_pc;
     func_ast.resume_receiver_slot = input.call_abi->receiver_slot;
     func_ast.resume_pair_count = input.call_abi->resume_pair_count;
     for (uint32_t p = 0u; p < input.call_abi->resume_pair_count && p < 5u; ++p) {

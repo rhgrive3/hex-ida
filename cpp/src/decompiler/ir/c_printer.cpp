@@ -2338,7 +2338,8 @@ class CPrinter {
         emit_stmt(stmt, body_indent, 0u, last);
         return !oom_ && !truncated_;
       });
-      if ((func.resume_error_slot || func.resume_error_carrier_slot) && resume_error_reads_ != 1u)
+      if ((func.resume_error_slot || func.resume_error_carrier_slot) &&
+          resume_error_reads_ != (func.resume_odd_error_frame ? 0u : 1u))
         declaration_conflict_ = true;
       if (func.resume_sites && func.resume_general && resume_emit_seq_ != resume_emit_total_) {
         declaration_conflict_ = true;
@@ -2962,6 +2963,10 @@ class CPrinter {
     // #10016, test_resume_swift_error_carrier. X21 is backed by a
     // verified nonvolatile GP, never a fabricated stack offset.
     const uint32_t carrier = f.resume_error_carrier_slot;
+    if (f.resume_odd_error_frame &&
+        (carrier < 14u || f.resume_receiver_slot < 14u || f.resume_count != 2u ||
+         f.resume_pair_count < 2u || f.resume_pair_offs[0] || f.resume_pairs[0][1] != 28u ||
+         !f.resume_no_caller_stack)) return false;
     if (carrier) {
       if (f.resume_error_slot || carrier == f.resume_receiver_slot ||
           carrier < 12u || carrier >= 12u + 2u * f.resume_pair_count ||
@@ -3668,7 +3673,7 @@ class CPrinter {
       return !t.ptr_depth && (t.kind == CTYPE_UINT || t.kind == CTYPE_INT) && t.width_bits == 128u;
     };
     const uint32_t usable_gp_spills = reg_spills - (resume_x20_reserved_slot_ ? 1u : 0u) -
-        (carrier ? 1u : 0u);
+        (carrier ? 1u : 0u) - (f.resume_odd_error_frame ? 1u : 0u);
     const uint32_t usable_fp_spills = static_cast<uint32_t>(f.resume_fp_pair_count) * 2u;
     const uint32_t usable_reg_spills = usable_gp_spills + usable_fp_spills;
     const uint32_t frame_headroom_slots = f.resume_bytes <= 4080u ? (4080u - f.resume_bytes) / 8u : 128u;
@@ -4376,13 +4381,14 @@ class CPrinter {
       }
       const uint32_t reg_spills = static_cast<uint32_t>(cur_func_->resume_pair_count) * 2u;
       const uint32_t usable_gp_spills = reg_spills - (resume_x20_reserved_slot_ ? 1u : 0u) -
-          (cur_func_->resume_error_carrier_slot ? 1u : 0u);
+          (cur_func_->resume_error_carrier_slot ? 1u : 0u) - (cur_func_->resume_odd_error_frame ? 1u : 0u);
       const uint32_t usable_fp_spills =
           resume_use_fp_spills_ ? static_cast<uint32_t>(cur_func_->resume_fp_pair_count) * 2u : 0u;
       const uint32_t usable_reg_spills = usable_gp_spills + usable_fp_spills;
       auto spill_bank_slot = [&](uint32_t k) -> uint32_t {
         if (k < usable_gp_spills) {
           uint32_t slot = 12u + k;
+          if (cur_func_->resume_odd_error_frame && slot >= 13u) ++slot;
           const uint32_t carrier = cur_func_->resume_error_carrier_slot;
           if (carrier && carrier < resume_x20_reserved_slot_ && slot >= carrier) ++slot;
           if (resume_x20_reserved_slot_ && slot >= resume_x20_reserved_slot_) ++slot;

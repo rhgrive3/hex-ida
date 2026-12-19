@@ -5640,6 +5640,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     //   + add x29, sp, #... [+ sub sp, sp, #...] + stur xB, [x29, #-(save_bytes - 24)]
     // which occupies the exact same 16-byte slot as `stp xA, xB, [x29, #-(save_bytes - 16)]`.
     bool has_split_str_stur = false;
+    bool odd_error_frame = false;
     uint64_t split_stur_pc = 0ULL;
     int64_t split_stur_fp_off = 0;
     uint8_t split_str_reg = 0u, split_stur_reg = 0u;
@@ -5838,6 +5839,18 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         local_bytes = 0;
       } else {
         return 0u;
+      }
+      // #10016, test_resume_swift_error_carrier. A save-only frame
+      // starting with STR can have an unused half-slot at SP+8. Pair it
+      // with X28 only when the later carrier proof excludes every use
+      // of SP, FP and X28 in the body. The printer reserves this lane.
+      if (has_split_str_stur && allow_joined_without_gap && k == 2u &&
+          !local_bytes && saw_fp_from_sp && next_idx < fn.word_count &&
+          fn.dec[next_idx].kind == DEC_LOGIC_REG && fn.dec[next_idx].rm == 21u &&
+          split_str_reg != 20u && split_str_reg != 21u && split_str_reg != 28u) {
+        odd_error_frame = true;
+        has_split_str_stur = false;
+        all_pairs[0][1] = 28u;
       }
       if (has_split_str_stur) {
         const int64_t exp_stur_off = -(split_save - 24);
@@ -6114,7 +6127,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
         }
         const auto& post = fn.dec[end_idx - 1u];
-        if (has_split_str_stur) {
+        if (odd_error_frame) {
+          if (post.kind != DEC_MEM_LOAD || post.flags || post.width != 64u ||
+              post.rn != 31u || post.addr_mode != ADDR_POST_INDEX ||
+              post.rd != split_str_reg || post.imm_s != save_bytes) return false;
+        } else if (has_split_str_stur) {
           if (before_ldps < 1u) return false;
           const auto& ldur = fn.dec[before_ldps - 1u];
           if (ldur.kind != DEC_MEM_LOAD || ldur.flags != 0u || ldur.width != 64u ||
@@ -6769,6 +6786,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       for (uint32_t j = 0u; j < 2u * gp_pairs; ++j)
         if (pairs[j / 2u][j % 2u] == carrier) slot = static_cast<uint8_t>(12u + j);
       if (!slot || !fn.num_blocks || fn.blk_start[0] != 0u) return false;
+      if (odd_error_frame && (!x20_saved || !no_caller_stack || slot < 14u ||
+                              fp_pair_count || fn.num_blocks != 3u)) return false;
+      bool bypass = false;
       // A malformed transfer can hide every remaining reference to the
       // incoming X21 in SSA, e.g. MOV X21,X20 before a throwing BL.
       // Do not fall back to ordinary saved-register spills in that case.
@@ -6792,6 +6812,19 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         while (next_block < fn.num_blocks && fn.blk_start[next_block] < i) ++next_block;
         if ((restoring || capturing || pending_receiver || captured) &&
             next_block < fn.num_blocks && fn.blk_start[next_block] == i) return false;
+        if (odd_error_frame) {
+          if ((d.flags & DEC_FLAG_USES_SP) || d.rd == 28u || d.rn == 28u || d.rm == 28u ||
+              d.rd == 29u || d.rn == 29u || d.rm == 29u ||
+              (d.kind == DEC_MEM_LOAD && d.rn == 31u) || d.kind == DEC_STP ||
+              d.kind == DEC_MEM_STORE || d.kind == DEC_BLR || d.kind == DEC_CBZ ||
+              d.kind == DEC_CBNZ || d.kind == DEC_B_COND) return false;
+          if (d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
+            if (bypass || restoring || capturing || pending_receiver || captured || call_count != 1u ||
+                d.target_idx != restore || protected_reg(d.rd)) return false;
+            bypass = true;
+            continue;
+          }
+        }
         if (capturing) {
           if (!mov(d, carrier, 21u)) return false;
           capturing = false;
@@ -6800,6 +6833,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         }
         if (d.kind == DEC_BL || d.kind == DEC_BLR) {
           if ((d.kind == DEC_BLR && protected_reg(d.rn)) || call_count >= k) return false;
+          if (odd_error_frame && (call_count == 0u ? (restoring || !pending_receiver)
+                                                    : (!bypass || !restoring || i + 2u != restore)))
+            return false;
           uint32_t c = 0u;
           while (c < k && fn.insts[sites[c].call_inst_id].pc != d.pc) ++c;
           if (c == k) return false;
@@ -6866,7 +6902,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           pending_receiver = true;
         }
       }
-      if (!test || call_count != k || temporary || pending_receiver || restoring || capturing)
+      if (!(test || (odd_error_frame && bypass)) || call_count != k ||
+          temporary || pending_receiver || restoring || capturing)
         return false;
       carrier_slot = slot;
       carrier_test = test;
@@ -6874,6 +6911,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     };
     const bool unverified_carrier = !verify_error_carrier() && has_error_capture;
     bool x20_receiver_mode = !error_test && x20_saved && (has_dead_sp_x20 || carrier_slot || forwarded_receiver);
+    if (odd_error_frame && !carrier_slot) return 0u;
     // #10016, test_resume_saved_second_result. Preserve both words of a
     // final LDP X0,X1,[SP,#off] immediately after the last BL. The verified
     // epilogue below that load only restores saved registers and SP. The
@@ -7362,9 +7400,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         non_trap_calls == 2u && !allow_joined_without_gap &&
         has_unresolved_gap && has_icall_site && !any_indirect_result_unknown;
     if (non_trap_calls < 3u && !has_any_x20_off && !allow_two_call_icall_gap &&
-        !context_carrier && !nullable_dispatch_start && !forwarded_receiver && !cursor_loop) return 0u;
+        !odd_error_frame && !context_carrier && !nullable_dispatch_start && !forwarded_receiver && !cursor_loop) return 0u;
     if (forwarded_receiver && (!plan[1].has_x20_val ||
         plan[1].x20_val != sites[0].call_inst_id)) return 0u;
+    if (odd_error_frame && (non_trap_calls != 2u || has_icall_site || has_unresolved_gap ||
+                            any_indirect_result_unknown)) return 0u;
     if (allow_joined_without_gap && reads_entry_x20 && !error_test && !x20_receiver_mode)
       return 0u;
     if (!has_unresolved_gap && !no_caller_stack) {
@@ -7450,7 +7490,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     }
     if (carrier_slot) {
       out->error_carrier_slot = carrier_slot;
-      out->error_test_pc = fn.dec[carrier_test].pc;
+      out->error_test_pc = carrier_test ? fn.dec[carrier_test].pc : 0u;
     }
     if (error_test) {
       out->error_test_pc = fn.dec[error_test].pc;

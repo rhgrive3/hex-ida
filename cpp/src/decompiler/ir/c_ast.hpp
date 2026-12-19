@@ -438,6 +438,7 @@ struct CFuncAst {
   uint32_t resume_bytes = 0u;
   bool resume_general = false;
   uint16_t resume_fp_depth = 0u;  // Nonzero for FP/LR below the GP save area.
+  bool resume_odd_error_frame = false;
   uint32_t resume_saved_gp = 0u;
   uint16_t resume_saved_off[10] = {};
   uint8_t resume_error_slot = 0u;
