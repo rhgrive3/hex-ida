@@ -20,6 +20,7 @@ static constexpr uint64_t kSysRegFpsr = 0xda21u;
 // The frame planner must mirror each live definition to its result register.
 struct JoinedReturnWrites {
   uint32_t paired_x1 = kNoVal;
+  uint32_t updated_x0 = kNoVal;
   static constexpr uint32_t kCapacity = 16u;
   uint32_t ids[kCapacity];
   uint32_t count = 0u;
@@ -354,13 +355,48 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         }
         case DEC_MEM_LOAD: {
           // #10016 (R14 H1-A, test_joined_call_results_r14_h3_h1a):
-          // Keep pre-index writeback rejected (protects 3646: ldr x9, [x0, #0x18]!).
+          // Reject untracked pre-index writeback.
           // Admit SP-based 64-bit callee-saved post-index restores (x19..x28 or d8..d15)
           // and non-writeback SP-based 64-bit FP callee-saved restores (d8..d15).
           // #10016 (R17 Role M): Admit non-FP 64-bit pre-index loads only when
           // both destination rd and updated base rn are in x8..x28 (never x0..x7,
-          // x29/x30/sp/xzr — still protects 3646: ldr x9, [x0, #0x18]!).
+          // x29/x30/sp/xzr) unless the guarded entry update below is proven.
           if (d.addr_mode == ADDR_PRE_INDEX) {
+            // #10016 (3646), test_joined_checked_x1_pair. A pre-index
+            // access can advance the entry pointer before checking two
+            // adjacent bounds. Mirror the address, not the loaded value.
+            if (joined_writes && !b && !d.flags && d.width == 64u && !d.rn &&
+                d.rd >= 8u && d.rd <= 28u && d.imm_s > 0 && !(d.imm_s % 8) &&
+                i + 2u < fn.blk_end[b]) {
+              const auto& other = fn.dec[i];
+              const auto& cmp = fn.dec[i + 1u];
+              if (joined_writes->updated_x0 != kNoVal ||
+                  other.kind != DEC_MEM_LOAD || other.flags || other.rn ||
+                  other.rd < 8u || other.rd > 28u || other.rd == d.rd ||
+                  other.width != 64u || other.addr_mode != ADDR_UNSCALED || other.imm_s != -8 ||
+                  cmp.kind != DEC_SUB_REG || cmp.flags != DEC_FLAG_SETS_FLAGS ||
+                  cmp.width != 64u || cmp.rd != 31u || cmp.rn != other.rd || cmp.rm != d.rd ||
+                  fn.dec[i + 2u].kind != DEC_B_COND) return false;
+              for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+                const auto& load = fn.insts[k];
+                if (load.dead || load.block != b || load.pc != d.pc ||
+                    load.op != OP_MEM_LOAD || load.reg_class != REG_CLASS_GP ||
+                    load.width != 64u || load.src0 >= fn.num_insts) continue;
+                const auto& addr = fn.insts[load.src0];
+                if (addr.dead || addr.block != b || addr.pc != d.pc ||
+                    addr.op != OP_ADD || addr.width != 64u || addr.src0 >= fn.num_insts ||
+                    addr.src1 >= fn.num_insts) return false;
+                const auto& base = fn.insts[addr.src0];
+                const auto& off = fn.insts[addr.src1];
+                if (base.dead || base.op != OP_PARAM || base.reg_class != REG_CLASS_GP ||
+                    base.width != 64u || base.imm || off.op != OP_CONST ||
+                    off.imm != static_cast<uint64_t>(d.imm_s)) return false;
+                joined_writes->updated_x0 = load.src0;
+                break;
+              }
+              if (joined_writes->updated_x0 == kNoVal) return false;
+              break;
+            }
             if (d.flags || d.width != 64u ||
                 d.rd < 8u || d.rd > 28u || d.rn < 8u || d.rn > 28u)
               return false;
@@ -1604,7 +1640,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
         if (table.resume_pair_offs[p] < slot_end) return reject_opaque();
     }
-    if (joined_writes.count || joined_writes.paired_x1 != kNoVal) {
+    if (joined_writes.count || joined_writes.paired_x1 != kNoVal ||
+        joined_writes.updated_x0 != kNoVal) {
       // Only the general X8 wrapper snapshots/restores the entire result bank
       // on entry, after calls and on return. Retain all existing write tags.
       if (!table.resume_x8_general || table.resume_stack_receiver ||
@@ -1631,6 +1668,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         if (!joined_reaches_entry || table.resume_result_x1_offset || writes[id] ||
             fn.insts[id].dead) return reject_opaque();
         writes[id] = 1u;
+      }
+      if (joined_writes.updated_x0 != kNoVal) {
+        const uint32_t id = joined_writes.updated_x0;
+        if (joined_writes.paired_x1 == kNoVal || joined_replaces_x0 || writes[id] ||
+            fn.insts[id].dead) return reject_opaque();
+        writes[id] = 0x70u;  // X0; zero means no write.
       }
       table.resume_writes = writes;
     }

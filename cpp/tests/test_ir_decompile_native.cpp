@@ -8430,6 +8430,24 @@ static void test_joined_checked_x1_pair() {
   reject(11u, 0xa9408669u);  // LDP X9,X1 uses an unsupported offset.
   reject(11u, 0xa9400660u);  // LDP X0,X1 replaces both results.
   reject(12u, 0xeb09028au);  // Bounds check tests X20 instead of X1.
+
+  // #10016 (3646): use a pre-index load instead of the initial LDP,
+  // and pass that advanced pointer directly on the allocation path.
+  for (uint32_t i = 33u; i > 8u; --i) words[i] = words[i - 1u];
+  words[8] = 0xf8418c09u;   // ldr x9,[x0,#24]!
+  words[9] = 0xf85f8008u;   // ldur x8,[x0,#-8]
+  words[11] = 0x54000521u;  // b.ne append
+  words[30] = 0x14000016u;  // b append
+  CHECK(run_decompile(words, n, "joined_updated_x0", &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  const std::string updated(res.text ? res.text : "", res.text_len);
+  const auto advance = updated.find("hex_bank[0] = (uint64_t)v");
+  const auto pair = updated.find("hex_bank[1] = (uint64_t)v");
+  CHECK(advance != std::string::npos && pair != std::string::npos && advance < pair);
+  reject(8u, 0xf8418409u);   // Post-index load changes which field is read.
+  reject(8u, 0xf8418c29u);   // Writeback touches X1.
+  reject(9u, 0xf85f8028u);   // Second load uses a different base.
+  reject(10u, 0xeb09015fu);  // CMP tests X10, not the second bound.
 }
 
 int main() {
