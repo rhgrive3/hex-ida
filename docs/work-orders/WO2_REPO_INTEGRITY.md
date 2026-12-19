@@ -68,7 +68,7 @@ cpp-native-tests,cross-binary-accuracy,userscript-host,generated-sync}.yml、pac
 ### 1.4 その他
 
 - `js/userscript/loader.js:64` 付近の `isAllowedEmbedFrame()` が、親の origin が分からないとき `return true`（#9906 で入った）。
-- `js/worker*.js` が 12 ファイルの連鎖（`worker-legacy.js` → `worker-fixes.js` → `worker-*-fix.js`。未使用だった `worker-fixes-base.js` は削除済み）。
+- `js/worker*.js` が 11 ファイルの連鎖（`worker-legacy.js` → `worker-fixes.js` → `worker-*-fix.js`。未使用だった `worker-fixes-base.js` は削除済み）。
 - `js/{dataflow,objc,report,types}-legacy.js`、`js/legacy-stack-compat-repair.js` が残る。
 - `js/ui/patch-studio-model.js` が命令の名前（mnemonic）を文字列で解析する（WASM の命令の情報を使うべき）。
 - MASTER / `docs/ABI.md` / `PROGRESS.md` の数字（export 数、WASM のサイズ、テスト数）が手書きで、実物とずれる。

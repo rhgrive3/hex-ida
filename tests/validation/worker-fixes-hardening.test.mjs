@@ -85,18 +85,21 @@ test('lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare requestId na
   const ctx = loadWorkerContext({ withProvenanceFix: true });
   installSyntheticBinary(ctx);
   const result = await vm.runInContext(`(async () => {
-    let releaseFirst;
-    let firstEntered;
+    let releaseFirst, releaseSameA, releaseSameB;
+    let firstEntered, sameAEntered, sameBEntered;
     const firstGate = new Promise((r) => { releaseFirst = r; });
     const enteredPromise = new Promise((r) => { firstEntered = r; });
+    const sameAGate = new Promise((r) => { releaseSameA = r; });
+    const sameBGate = new Promise((r) => { releaseSameB = r; });
+    const sameAEnteredPromise = new Promise((r) => { sameAEntered = r; });
+    const sameBEnteredPromise = new Promise((r) => { sameBEntered = r; });
     const origLegacy = __budgetedLegacyGuessFunctions;
     let calls = 0;
-    __budgetedLegacyGuessFunctions = async (args) => {
+    __budgetedLegacyGuessFunctions = async () => {
       calls++;
-      if (calls === 1) {
-        firstEntered();
-        await firstGate;
-      }
+      if (calls === 1) { firstEntered(); await firstGate; }
+      else if (calls === 3) { sameAEntered(); await sameAGate; }
+      else if (calls === 4) { sameBEntered(); await sameBGate; }
       return { starts: new BigUint64Array(0), cancelled: false };
     };
     const p1 = guessFunctions({ regionId: 'code', requestId: '0:req', epoch: 1 });
@@ -110,6 +113,20 @@ test('lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare requestId na
     const ambiguousEv = await __functionEvidence(regions.get('code'), slices[0], '0:req');
     releaseFirst();
     await Promise.all([p1, p2]);
+
+    // Overlapping same-(epoch, requestId) calls with 1 vs '1' normalize together
+    // and keep __metaReadCacheByReq + __activeGuessEpochByReq alive until BOTH finish.
+    const sameA = guessFunctions({ regionId: 'code', requestId: 'same', epoch: 1 });
+    await sameAEnteredPromise;
+    const sameB = guessFunctions({ regionId: 'code', requestId: 'same', epoch: '1' });
+    await sameBEnteredPromise;
+    const resolvedNormalized = __resolveActiveGuessEpoch('same');
+    releaseSameA();
+    await sameA;
+    const cacheAliveAfterFirst = __metaReadCacheByReq.has('1:same');
+    const epochAliveAfterFirst = __activeGuessEpochByReq.has('1:same');
+    releaseSameB();
+    await sameB;
     __budgetedLegacyGuessFunctions = origLegacy;
     return {
       hasBareKey,
@@ -117,8 +134,12 @@ test('lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare requestId na
       resolvedSingle,
       resolvedAmbiguous,
       ambiguousEv,
+      resolvedNormalized,
+      cacheAliveAfterFirst,
+      epochAliveAfterFirst,
       remainingEpochMapSize: __activeGuessEpochByReq.size,
       remainingReqIdMapSize: __activeGuessEpochsByReqId.size,
+      remainingCacheSize: __metaReadCacheByReq.size,
     };
   })()`, ctx);
 
@@ -128,8 +149,12 @@ test('lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare requestId na
   assert.equal(result.resolvedAmbiguous, null, 'concurrent epochs sharing requestId must fail closed to null');
   assert.equal(result.ambiguousEv.cancelled, true);
   assert.equal(result.ambiguousEv.truncationReason, 'ambiguous-request-epoch');
+  assert.equal(result.resolvedNormalized, 1, 'epoch 1 and "1" normalize identically to requestKey');
+  assert.equal(result.cacheAliveAfterFirst, true, 'first overlapping sibling must not evict shared cache entry');
+  assert.equal(result.epochAliveAfterFirst, true, 'first overlapping sibling must not evict active epoch key');
   assert.equal(result.remainingEpochMapSize, 0);
   assert.equal(result.remainingReqIdMapSize, 0);
+  assert.equal(result.remainingCacheSize, 0);
 });
 
 test('lane2-worker-fixes-003: __functionEvidence does not borrow currentEpoch cache when epoch is null', async () => {
@@ -166,5 +191,5 @@ test('lane2-worker-fixes-003: __functionEvidence does not borrow currentEpoch ca
 
   assert.equal(result.cacheReadCount, 0, 'null epoch must not borrow currentEpoch cache via readMetadataRange');
   assert.equal(result.cancelled, true, 'null epoch must fail closed');
-  assert.equal(result.reason, 'ambiguous-request-epoch');
+  assert.equal(result.reason, 'missing-request-epoch');
 });

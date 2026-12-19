@@ -17,8 +17,8 @@ const __activeGuessEpochByReq = new Map();
 const __activeGuessEpochsByReqId = new Map();
 function __resolveActiveGuessEpoch(requestId) {
   if (requestId != null) {
-    const active = __activeGuessEpochsByReqId.get(requestId);
-    if (active && active.size === 1) return active.keys().next().value;
+    const active = __activeGuessEpochsByReqId.get(String(requestId));
+    if (active && active.size === 1) return active.values().next().value.epoch;
     if (active && active.size > 1) return null;
   }
   return typeof currentEpoch !== 'undefined' ? currentEpoch : undefined;
@@ -313,14 +313,21 @@ function __addressBitmap(region) {
 }
 
 async function __functionEvidence(region, slice, requestId, unwindLimit = 200_000) {
-  const epoch = arguments.length > 4 && arguments[4] !== undefined
+  const explicitEpoch = arguments.length > 4 && arguments[4] !== undefined;
+  const epoch = explicitEpoch
     ? arguments[4]
     : __resolveActiveGuessEpoch(requestId);
   // Guard ID: lane2-worker-fixes-002 / lane2-worker-fixes-003 — fail closed if
   // concurrent epochs share the same bare requestId (epoch === null), and never
   // fall back to currentEpoch when epoch is null/undefined because doing so
   // would borrow another epoch's __metaReadCacheByReq entry.
-  if (epoch === null) return { cancelled: true, incomplete: true, truncationReason: 'ambiguous-request-epoch' };
+  if (epoch === null) {
+    return {
+      cancelled: true,
+      incomplete: true,
+      truncationReason: explicitEpoch ? 'missing-request-epoch' : 'ambiguous-request-epoch',
+    };
+  }
   const readMeta = typeof readMetadataRange === 'function' && epoch != null
     ? (off, len) => readMetadataRange(off, len, requestId, epoch)
     : readRange;
@@ -1012,26 +1019,34 @@ guessFunctions = async function guessFunctionsHardened(args) {
   const reqEpoch = args.epoch ?? (typeof currentEpoch !== 'undefined' ? currentEpoch : undefined);
   let cacheKey = null;
   let guessKey = null;
+  let reqIdKey = null;
+  let epochKey = null;
   if (args.requestId != null) {
     guessKey = requestKey(reqEpoch, args.requestId);
+    reqIdKey = String(args.requestId);
+    epochKey = String(reqEpoch);
     __activeGuessEpochByReq.set(guessKey, reqEpoch);
-    let activeEpochs = __activeGuessEpochsByReqId.get(args.requestId);
+    let activeEpochs = __activeGuessEpochsByReqId.get(reqIdKey);
     if (!activeEpochs) {
       activeEpochs = new Map();
-      __activeGuessEpochsByReqId.set(args.requestId, activeEpochs);
+      __activeGuessEpochsByReqId.set(reqIdKey, activeEpochs);
     }
-    activeEpochs.set(reqEpoch, (activeEpochs.get(reqEpoch) ?? 0) + 1);
+    const prev = activeEpochs.get(epochKey);
+    activeEpochs.set(epochKey, { epoch: prev ? prev.epoch : reqEpoch, count: (prev?.count ?? 0) + 1 });
     if (typeof __metaReadCacheByReq !== 'undefined') {
       cacheKey = guessKey;
-      const metaEntry = {
-        file,
-        epoch: currentEpoch,
-        buffers: new Map(),
-        bytes: 0,
-        unwind: new Map(),
-        dataPointers: null,
-      };
-      __metaReadCacheByReq.set(cacheKey, metaEntry);
+      const existing = __metaReadCacheByReq.get(cacheKey);
+      if (!existing || existing.file !== file || existing.epoch !== currentEpoch) {
+        const metaEntry = {
+          file,
+          epoch: currentEpoch,
+          buffers: new Map(),
+          bytes: 0,
+          unwind: new Map(),
+          dataPointers: null,
+        };
+        __metaReadCacheByReq.set(cacheKey, metaEntry);
+      }
     }
   }
   try {
@@ -1212,18 +1227,19 @@ guessFunctions = async function guessFunctionsHardened(args) {
     __transfer: [starts.buffer],
   };
   } finally {
-    if (cacheKey != null && typeof __metaReadCacheByReq !== 'undefined') __metaReadCacheByReq.delete(cacheKey);
     if (args.requestId != null) {
-      const activeEpochs = __activeGuessEpochsByReqId.get(args.requestId);
+      const activeEpochs = __activeGuessEpochsByReqId.get(reqIdKey);
       let remainingForEpoch = 0;
       if (activeEpochs) {
-        remainingForEpoch = (activeEpochs.get(reqEpoch) ?? 1) - 1;
-        if (remainingForEpoch <= 0) activeEpochs.delete(reqEpoch);
-        else activeEpochs.set(reqEpoch, remainingForEpoch);
-        if (activeEpochs.size === 0) __activeGuessEpochsByReqId.delete(args.requestId);
+        const entry = activeEpochs.get(epochKey);
+        remainingForEpoch = (entry?.count ?? 1) - 1;
+        if (remainingForEpoch <= 0) activeEpochs.delete(epochKey);
+        else activeEpochs.set(epochKey, { epoch: entry.epoch, count: remainingForEpoch });
+        if (activeEpochs.size === 0) __activeGuessEpochsByReqId.delete(reqIdKey);
       }
-      if (guessKey != null && remainingForEpoch <= 0) {
-        __activeGuessEpochByReq.delete(guessKey);
+      if (remainingForEpoch <= 0) {
+        if (cacheKey != null && typeof __metaReadCacheByReq !== 'undefined') __metaReadCacheByReq.delete(cacheKey);
+        if (guessKey != null) __activeGuessEpochByReq.delete(guessKey);
       }
     }
   }
