@@ -1,25 +1,25 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T15:43:24.000Z",
-  "baseCommit": "41ad2303b198",
+  "generatedAt": "2026-12-19T17:39:40.000Z",
+  "baseCommit": "ef83e2fbadbd",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "81dc51a1fb133cd3af681d43508e6180e9967ef6be1e80b4fd9be4de0e3efddb",
+    "sourceFingerprint": "ba5fcac5c585362bdf7ab90dac5cb6ab8e78e67e235d58024c7faaba8a7a6a8a",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "86eca3fe2eaaea0e429f07f371a60a96b1d3408d",
-      "js/core/hex-engine-wasm.js": "b5c4c12a49ba95d0998ba722c3a93d1b8e44675b",
-      "userscript/hex.user.template.js": "9c51dd758f4727877669d2eb7bad8636da3d22a7",
-      "userscript/release-version.json": "b224ddaa5bad63cee3b45d3c3dbaddd4d745ee97"
+      "wasm/hex_engine.wasm": "097ed2375353fd416969e62ea6c0033edfb5d654",
+      "js/core/hex-engine-wasm.js": "806fdbee9ebb77acf5734c97501ccb6f8a6591c1",
+      "userscript/hex.user.template.js": "68b09b3422f5a2b6a8678cc7e7df8f4c51b457a0",
+      "userscript/release-version.json": "d77a157b2903afaf6ea62ab7be568eeebef02095"
     }
   },
   "summary": {
     "totalFiles": 1214,
-    "totalLines": 585945,
-    "totalFunctions": 15623,
+    "totalLines": 594771,
+    "totalFunctions": 15760,
     "totalClasses": 319,
-    "totalConstants": 7421,
-    "totalExports": 7231,
-    "totalGlobals": 219,
+    "totalConstants": 7470,
+    "totalExports": 7249,
+    "totalGlobals": 227,
     "parseErrors": 0,
     "byGroup": {
       "abi": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 119,
-        "lines": 97606,
-        "functions": 2230,
+        "lines": 98403,
+        "functions": 2236,
         "classes": 25
       },
       "agent": {
@@ -54,13 +54,13 @@
       },
       "analysis": {
         "files": 218,
-        "lines": 105895,
-        "functions": 2424,
+        "lines": 107642,
+        "functions": 2456,
         "classes": 60
       },
       "apple": {
         "files": 7,
-        "lines": 2694,
+        "lines": 2750,
         "functions": 101,
         "classes": 1
       },
@@ -78,7 +78,7 @@
       },
       "binary": {
         "files": 50,
-        "lines": 21292,
+        "lines": 21570,
         "functions": 626,
         "classes": 14
       },
@@ -90,7 +90,7 @@
       },
       "cache": {
         "files": 13,
-        "lines": 8697,
+        "lines": 8957,
         "functions": 135,
         "classes": 15
       },
@@ -102,8 +102,8 @@
       },
       "core": {
         "files": 57,
-        "lines": 23432,
-        "functions": 547,
+        "lines": 23536,
+        "functions": 550,
         "classes": 26
       },
       "debug": {
@@ -114,14 +114,14 @@
       },
       "decompiler": {
         "files": 100,
-        "lines": 105837,
-        "functions": 2275,
+        "lines": 107393,
+        "functions": 2305,
         "classes": 10
       },
       "diff": {
         "files": 6,
-        "lines": 902,
-        "functions": 40,
+        "lines": 950,
+        "functions": 42,
         "classes": 0
       },
       "dynamic": {
@@ -132,20 +132,20 @@
       },
       "fingerprint": {
         "files": 1,
-        "lines": 778,
+        "lines": 797,
         "functions": 55,
         "classes": 1
       },
       "knowledge": {
         "files": 5,
-        "lines": 1449,
-        "functions": 56,
+        "lines": 1460,
+        "functions": 57,
         "classes": 1
       },
       "managed": {
         "files": 86,
-        "lines": 21367,
-        "functions": 683,
+        "lines": 21558,
+        "functions": 686,
         "classes": 8
       },
       "metadata": {
@@ -174,8 +174,8 @@
       },
       "platform": {
         "files": 26,
-        "lines": 7662,
-        "functions": 259,
+        "lines": 7711,
+        "functions": 261,
         "classes": 7
       },
       "project": {
@@ -198,8 +198,8 @@
       },
       "recognition": {
         "files": 7,
-        "lines": 1380,
-        "functions": 39,
+        "lines": 1425,
+        "functions": 43,
         "classes": 1
       },
       "runtime-evidence": {
@@ -210,14 +210,14 @@
       },
       "runtime": {
         "files": 25,
-        "lines": 8166,
+        "lines": 8174,
         "functions": 278,
         "classes": 22
       },
       "semantics": {
         "files": 36,
-        "lines": 21250,
-        "functions": 762,
+        "lines": 22123,
+        "functions": 772,
         "classes": 6
       },
       "signature": {
@@ -228,14 +228,14 @@
       },
       "symbolic": {
         "files": 73,
-        "lines": 15893,
+        "lines": 15895,
         "functions": 421,
         "classes": 24
       },
       "targets": {
         "files": 103,
-        "lines": 39103,
-        "functions": 1470,
+        "lines": 40624,
+        "functions": 1499,
         "classes": 5
       },
       "trace": {
@@ -246,14 +246,14 @@
       },
       "ui": {
         "files": 55,
-        "lines": 36072,
-        "functions": 689,
+        "lines": 37131,
+        "functions": 703,
         "classes": 5
       },
       "userscript": {
         "files": 40,
-        "lines": 10975,
-        "functions": 515,
+        "lines": 11172,
+        "functions": 516,
         "classes": 15
       },
       "vendor": {
@@ -264,7 +264,7 @@
       },
       "viewer": {
         "files": 2,
-        "lines": 526,
+        "lines": 531,
         "functions": 15,
         "classes": 1
       }
@@ -5027,7 +5027,7 @@
       "path": "js/analysis/alias/a1-region-alias.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 255,
+      "lines": 261,
       "dependencies": [
         "js/analysis/alias/address-space.js",
         "js/analysis/alias/legacy-safety-floor.js",
@@ -5038,6 +5038,7 @@
       ],
       "functions": [
         "toBigInt",
+        "exactWidthBits",
         "widthBytes",
         "provenAddressSpace",
         "provenDistinctAddressSpace",
@@ -5127,7 +5128,7 @@
       "path": "js/analysis/alias/canonical-address-v2-core.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1115,
+      "lines": 1134,
       "dependencies": [
         "js/analysis/alias/address-space.js",
         "js/core/identity/index.js"
@@ -5198,6 +5199,7 @@
         "PROVEN_SEPARATION_DESCRIPTOR_KINDS",
         "ADDRESS_INTEGER_MACHINE_KINDS",
         "INTEGER_CONSTANT_KINDS",
+        "MAX_ROOT_IDENTITY_DEPTH",
         "graphStructureMemo"
       ],
       "exports": [
@@ -5296,13 +5298,14 @@
       "path": "js/analysis/alias/legacy-safety-floor.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 220,
+      "lines": 236,
       "dependencies": [
         "js/analysis/alias/address-space.js",
         "js/analysis/alias/regions-v2.js",
         "js/core/identity/index.js"
       ],
       "functions": [
+        "exactWidthBits",
         "widthBytes",
         "toBigInt",
         "intervalRelation",
@@ -5322,6 +5325,8 @@
       "classes": [],
       "constants": [
         "U64_LIMIT",
+        "I64_MIN",
+        "I64_LIMIT",
         "ALIAS_RELATIONS"
       ],
       "exports": [
@@ -6744,7 +6749,7 @@
       "path": "js/analysis/cxx/member-types.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 599,
+      "lines": 619,
       "dependencies": [
         "js/core/identity/index.js"
       ],
@@ -7582,10 +7587,11 @@
       "path": "js/analysis/demand-driven-runtime.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 860,
+      "lines": 884,
       "dependencies": [
         "js/analysis/binary-identity-digest.js",
         "js/analysis/discovery/executable-coverage.js",
+        "js/analysis/producer-wait.js",
         "js/analysis/query/api.js",
         "js/analysis/query/app-adapter.js",
         "js/core/identity/index.js",
@@ -8528,7 +8534,7 @@
       "path": "js/analysis/function-end-proof.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 624,
+      "lines": 625,
       "dependencies": [],
       "functions": [
         "toBigIntOrNull",
@@ -9164,7 +9170,7 @@
       "path": "js/analysis/pointsto/alias.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 293,
+      "lines": 295,
       "dependencies": [
         "js/analysis/alias/result.js",
         "js/analysis/pointsto/lattice.js"
@@ -9198,7 +9204,7 @@
       "path": "js/analysis/pointsto/lattice.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 722,
+      "lines": 731,
       "dependencies": [
         "js/analysis/alias/canonical-address-v2.js",
         "js/core/identity/index.js"
@@ -9441,7 +9447,7 @@
       "path": "js/analysis/producer-wait.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 134,
+      "lines": 142,
       "dependencies": [],
       "functions": [
         "safeAbortReason",
@@ -9449,6 +9455,7 @@
         "appProducerAbortReason",
         "analysisAbortSignalMethods",
         "abortProducerWithoutConsumers",
+        "waitForAppDependency",
         "waitForAppProducer"
       ],
       "classes": [],
@@ -9456,6 +9463,7 @@
       "exports": [
         "appProducerAbortError",
         "analysisAbortSignalMethods",
+        "waitForAppDependency",
         "waitForAppProducer"
       ],
       "globals": [],
@@ -9512,7 +9520,7 @@
       "path": "js/analysis/query/app-adapter.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2659,
+      "lines": 2662,
       "dependencies": [
         "js/analysis/cxx/project.js",
         "js/analysis/cxx/query-recovery.js",
@@ -10169,7 +10177,7 @@
       "path": "js/analysis/query/semantic/balanced-flow.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 77,
+      "lines": 81,
       "dependencies": [
         "js/core/identity/index.js",
         "js/core/identity/structured.js"
@@ -10925,7 +10933,7 @@
       "path": "js/analysis/recovery/custom-abi-spec.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 572,
+      "lines": 618,
       "dependencies": [],
       "functions": [
         "toBigIntVa",
@@ -11727,7 +11735,7 @@
       "path": "js/analysis/shared-app-artifacts.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 829,
+      "lines": 833,
       "dependencies": [
         "js/analysis/discovery/noreturn-refinement.js",
         "js/analysis/discovery/topology-refinement-transaction.js",
@@ -11828,7 +11836,7 @@
       "path": "js/analysis/signature/delta-porting.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 477,
+      "lines": 495,
       "dependencies": [
         "js/analysis/signature/hex-sig-extractor.js"
       ],
@@ -11876,7 +11884,7 @@
       "path": "js/analysis/signature/hex-sig-extractor.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 411,
+      "lines": 707,
       "dependencies": [],
       "functions": [
         "fnv1a64",
@@ -11894,7 +11902,14 @@
         "encodeFingerprint64",
         "decodeFingerprint64",
         "computeNormalizedTailCrc16",
-        "extractHexSig"
+        "assertNormalizationMode",
+        "extractHexSig",
+        "normalizePrologueBytesForArch",
+        "x64TwoByteHasModrm",
+        "x64MaskRange",
+        "x64ConsumeModrm",
+        "normalizePrologueBytesForHash",
+        "computeSignatureWindowCRC"
       ],
       "classes": [],
       "constants": [
@@ -11909,7 +11924,8 @@
         "MASK64",
         "FNV32_OFFSET",
         "FNV32_PRIME",
-        "MINHASH_SEEDS"
+        "MINHASH_SEEDS",
+        "X64_MODRM_OP_LUT"
       ],
       "exports": [
         "HEXSIG_PATTERN_LEN",
@@ -11931,7 +11947,11 @@
         "encodeFingerprint64",
         "decodeFingerprint64",
         "computeNormalizedTailCrc16",
-        "extractHexSig"
+        "assertNormalizationMode",
+        "extractHexSig",
+        "normalizePrologueBytesForArch",
+        "normalizePrologueBytesForHash",
+        "computeSignatureWindowCRC"
       ],
       "globals": [],
       "migrationStatus": "pending",
@@ -11942,7 +11962,7 @@
       "path": "js/analysis/signature/hex-sig-index.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 517,
+      "lines": 713,
       "dependencies": [
         "js/analysis/signature/hex-sig-extractor.js",
         "js/analysis/signature/hex-sig-pack.js",
@@ -11976,7 +11996,7 @@
       "path": "js/analysis/signature/hex-sig-pack.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 373,
+      "lines": 412,
       "dependencies": [
         "js/analysis/signature/hex-sig-extractor.js"
       ],
@@ -11992,6 +12012,7 @@
       "constants": [
         "HSIG1_MAGIC",
         "HSIG1_VERSION",
+        "HSIG_NORMALIZER_VERSION",
         "HSIG1_HEADER_SIZE",
         "HSIG1_ENTRY_SIZE",
         "HSIG1_MATCH_RESULT_SIZE",
@@ -12003,6 +12024,7 @@
       "exports": [
         "HSIG1_MAGIC",
         "HSIG1_VERSION",
+        "HSIG_NORMALIZER_VERSION",
         "HSIG1_HEADER_SIZE",
         "HSIG1_ENTRY_SIZE",
         "HSIG1_MATCH_RESULT_SIZE",
@@ -12022,7 +12044,7 @@
       "path": "js/analysis/signature/hexsig-auto-scanner.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1524,
+      "lines": 1411,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/analysis/signature/hex-sig-extractor.js",
@@ -12039,11 +12061,12 @@
         "hasArm64PrologueHint",
         "normalizeAnchorStrings",
         "normalizeAnchorConstants",
+        "entryNormalizationMode",
+        "hasVerifiedTail",
         "countMaskedPrefixMatches",
         "hasCorroboratingAnchor",
         "matchByAnchors",
         "normalizeHexSigManifestForSelection",
-        "normalizePrologueBytesForHash",
         "buildHexSigMatchQuery",
         "toUint8ArrayOrNull",
         "createHexSigAutoScanner"
@@ -12056,7 +12079,9 @@
         "DEFAULT_READ_BYTES",
         "MAX_READ_BYTES",
         "MIN_ANCHOR_STRING_LEN",
-        "MASK64"
+        "MASK64",
+        "lazyLegacyV1Cache",
+        "HEXSIG_QUERY_PROTO"
       ],
       "exports": [
         "isStrippedFunctionName",
@@ -12077,7 +12102,7 @@
       "path": "js/analysis/signature/hexsig-db-data.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 868,
+      "lines": 883,
       "dependencies": [
         "js/analysis/signature/hex-sig-extractor.js"
       ],
@@ -12110,7 +12135,7 @@
       "path": "js/analysis/signature/hexsig-hub-loader.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 486,
+      "lines": 555,
       "dependencies": [
         "js/analysis/signature/hex-sig-index.js",
         "js/analysis/signature/hex-sig-pack.js",
@@ -12120,6 +12145,8 @@
       ],
       "functions": [
         "gunzipWithLimit",
+        "crc32",
+        "verifyGzipMemberTrailers",
         "gunzipBounded",
         "sha256PureJs",
         "computeSha256Hex",
@@ -12151,7 +12178,9 @@
         "createHexSigHubLoader",
         "selectHexSigPacksForBinary"
       ],
-      "globals": [],
+      "globals": [
+        "crc32Table"
+      ],
       "migrationStatus": "pending",
       "testStatus": "untested"
     },
@@ -12160,7 +12189,7 @@
       "path": "js/analysis/signature/hexsig-wasm-runner.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1405,
+      "lines": 1399,
       "dependencies": [
         "js/analysis/signature/hex-sig-extractor.js",
         "js/analysis/signature/hex-sig-pack.js",
@@ -12940,7 +12969,7 @@
       "path": "js/analysis/types/constraints.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 917,
+      "lines": 1008,
       "dependencies": [
         "js/core/identity/index.js"
       ],
@@ -13017,7 +13046,7 @@
       "path": "js/analysis/types/core/c11-header-parser.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 4312,
+      "lines": 4335,
       "dependencies": [
         "js/analysis/types/core/til-lite-data.js"
       ],
@@ -13071,7 +13100,7 @@
       "path": "js/analysis/types/core/dirty-cone.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 279,
+      "lines": 313,
       "dependencies": [],
       "functions": [
         "addToSetMap",
@@ -13098,13 +13127,15 @@
       "path": "js/analysis/types/core/global-type-map.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 277,
+      "lines": 320,
       "dependencies": [
         "js/analysis/types/core/safe-type-promote.js"
       ],
       "functions": [
         "toBigIntVa",
-        "vaKeyHex"
+        "vaKeyHex",
+        "normalizedShift",
+        "storedShift"
       ],
       "classes": [
         "GlobalTypeMap"
@@ -13122,14 +13153,17 @@
       "path": "js/analysis/types/core/post-emit-overlay.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 414,
+      "lines": 458,
       "dependencies": [],
       "functions": [
         "toMap",
         "escapeRegExp",
+        "displayNumber",
         "formatDisplayHint",
-        "isInsideStringOrComment",
-        "replaceOutsideStringsAndComments",
+        "mapCode",
+        "hexDigits",
+        "expandAliases",
+        "applyCodeOverlay",
         "applyOverlayToSingleLine",
         "requiresStructuralReDecompile",
         "projectTypedOverlay"
@@ -13155,7 +13189,7 @@
       "path": "js/analysis/types/core/safe-type-promote.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 465,
+      "lines": 493,
       "dependencies": [],
       "functions": [
         "isForbiddenKey",
@@ -13194,7 +13228,7 @@
       "path": "js/analysis/types/core/sdk-batch-compiler.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 993,
+      "lines": 1034,
       "dependencies": [
         "js/analysis/types/core/c11-header-parser.js",
         "js/analysis/types/core/swiftinterface-parser.js",
@@ -13208,6 +13242,9 @@
         "validateSdkFilePath",
         "assertNoZipSymlinks",
         "parseTypeStringToHex",
+        "gdtInteger",
+        "arrayOrEmpty",
+        "isRecord",
         "gdtJsonToSdkIrUnit",
         "topologicalOrderWithScc",
         "extractSdkZipFiles",
@@ -13240,7 +13277,7 @@
       "path": "js/analysis/types/core/sdk-fingerprint.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 404,
+      "lines": 439,
       "dependencies": [
         "js/analysis/types/core/til-binary-compiler.js"
       ],
@@ -13271,13 +13308,14 @@
       "path": "js/analysis/types/core/sdk-matcher.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 315,
+      "lines": 356,
       "dependencies": [
         "js/analysis/types/core/sdk-fingerprint.js"
       ],
       "functions": [
         "clamp",
         "parseMajorVersion",
+        "dylibMatchesPattern",
         "parseMinorVersion",
         "scorePackAgainstFingerprint",
         "compareCandidates",
@@ -13302,17 +13340,17 @@
       "path": "js/analysis/types/core/struct-recovery.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 607,
+      "lines": 608,
       "dependencies": [],
       "functions": [
         "isFloatHint",
         "isIntOrPtrHint",
         "hintClass",
         "observationWeight",
+        "naturalAlignment",
         "alignUp",
         "formatScalarType",
         "normalizeObservation",
-        "naturalAlignment",
         "resolveBitfields",
         "summarizeBucket",
         "recoverStructLayout",
@@ -13345,16 +13383,20 @@
       "path": "js/analysis/types/core/swiftinterface-parser.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 554,
+      "lines": 791,
       "dependencies": [
         "js/analysis/types/core/til-lite-data.js"
       ],
       "functions": [
+        "swiftCExportCallConv",
+        "swiftNominalPath",
+        "declaredSwiftType",
         "mapSwiftTypeToHex",
         "splitTopLevelParams",
         "parseSwiftParams",
         "stripSwiftComments",
         "findMatchingBrace",
+        "parameterListStart",
         "deriveObjcSelector",
         "parseSwiftInterface",
         "swiftInterfaceToSdkIrUnit"
@@ -13362,9 +13404,10 @@
       "classes": [],
       "constants": [
         "SWIFT_TYPE_MAP",
-        "MAX_SWIFT_SCAN_DEPTH"
+        "SWIFT_PARSER_MAX_DEPTH"
       ],
       "exports": [
+        "SWIFT_PARSER_MAX_DEPTH",
         "parseSwiftInterface",
         "swiftInterfaceToSdkIrUnit"
       ],
@@ -13377,7 +13420,7 @@
       "path": "js/analysis/types/core/symbol-demangler.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 994,
+      "lines": 1002,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
@@ -13434,14 +13477,15 @@
       "path": "js/analysis/types/core/tbd-parser.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 474,
+      "lines": 501,
       "dependencies": [
         "js/analysis/types/core/til-lite-data.js"
       ],
       "functions": [
         "unquote",
+        "findUnquotedClosingBracket",
         "hasUnquotedCloseBracket",
-        "stripYamlLineComment",
+        "scanYamlLine",
         "parseInlineArray",
         "parseTbdV5Json",
         "parseTbd",
@@ -13464,7 +13508,7 @@
       "path": "js/analysis/types/core/til-auto-loader.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 931,
+      "lines": 937,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/analysis/types/core/sdk-fingerprint.js",
@@ -13760,7 +13804,7 @@
       "path": "js/analysis/types/core/til-lite-resolver.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 502,
+      "lines": 514,
       "dependencies": [
         "js/analysis/types/core/til-binary-compiler.js",
         "js/analysis/types/core/til-lite-data.js"
@@ -13802,7 +13846,7 @@
       "path": "js/analysis/types/core/til-pack-manager.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 619,
+      "lines": 763,
       "dependencies": [
         "js/analysis/types/core/sdk-batch-compiler.js",
         "js/analysis/types/core/til-binary-compiler.js",
@@ -13815,6 +13859,9 @@
         "isGzipBytes",
         "isZipBytes",
         "createAbortError",
+        "isPrivateIpv4Octets",
+        "parseIpv6Groups",
+        "isPrivateIpv6",
         "validateCommunityMirrorUrl",
         "validateManifestPayload",
         "streamingGunzip",
@@ -13845,13 +13892,14 @@
       "path": "js/analysis/types/core/til-storage.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 419,
+      "lines": 494,
       "dependencies": [],
       "functions": [
         "rotr",
         "sha256HexSync",
         "sha256Hex",
         "verifySha256",
+        "snapshotStorageBytes",
         "createTilStorage"
       ],
       "classes": [
@@ -13910,7 +13958,7 @@
       "path": "js/analysis/types/graph.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1331,
+      "lines": 1349,
       "dependencies": [
         "js/analysis/status.js",
         "js/analysis/types/constraints.js",
@@ -14081,7 +14129,7 @@
       "path": "js/analysis/types/scoped-physical.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 172,
+      "lines": 177,
       "dependencies": [
         "js/analysis/types/graph.js",
         "js/core/identity/index.js",
@@ -14147,7 +14195,7 @@
       "path": "js/analysis/virtual-tree.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2533,
+      "lines": 2593,
       "dependencies": [],
       "functions": [
         "binarySearchBigInt",
@@ -14157,6 +14205,7 @@
         "normalizePositiveInt",
         "normalizeNonNegativeInt",
         "normalizeFunctionMap",
+        "canonicalFunctionMap",
         "extractTextList",
         "skipOperatorAngles",
         "splitCppSegments",
@@ -14225,7 +14274,7 @@
       "path": "js/analysis/wasm-abi-scanner.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 634,
+      "lines": 652,
       "dependencies": [
         "js/analysis/arm64-insn-bits.js",
         "js/core/hex-engine-bridge.js",
@@ -14471,7 +14520,7 @@
       "path": "js/analysis/wasm-input-builder.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 535,
+      "lines": 538,
       "dependencies": [
         "js/bytesource/range-reader.js",
         "js/core/wasm-telemetry.js",
@@ -14496,7 +14545,8 @@
         "MAX_TOTAL_IMAGE_BYTES",
         "WHOLE_SLICE_LIMIT",
         "MAX_API_EDGE_SCAN",
-        "MAX_APIS_PER_FUNC"
+        "MAX_APIS_PER_FUNC",
+        "U64_MAX"
       ],
       "exports": [
         "MAX_CODE_BYTES",
@@ -14513,7 +14563,7 @@
       "path": "js/analysis/wasm-jumptable-scanner.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 634,
+      "lines": 653,
       "dependencies": [
         "js/analysis/arm64-insn-bits.js",
         "js/core/hex-engine-bridge.js",
@@ -14665,7 +14715,7 @@
       "path": "js/analysis/wasm-suite.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1982,
+      "lines": 1985,
       "dependencies": [
         "js/analysis/apple/objc-method-resolver.js",
         "js/analysis/apple/unified-metadata-normalizer.js",
@@ -14800,7 +14850,7 @@
       "path": "js/analysis/wasm-vtable-scanner.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 701,
+      "lines": 758,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
@@ -14915,7 +14965,7 @@
       "path": "js/analysis/wasm-xref-linker.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 1610,
+      "lines": 1608,
       "dependencies": [
         "js/analysis/arm64-insn-bits.js"
       ],
@@ -14994,7 +15044,7 @@
       "path": "js/analyze.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1181,
+      "lines": 1183,
       "dependencies": [
         "js/analysis/producer-wait.js",
         "js/arm64.js",
@@ -15118,7 +15168,7 @@
       "path": "js/app.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 4782,
+      "lines": 4814,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/analysis/crypto-entropy.js",
@@ -15205,7 +15255,10 @@
         "showOverview",
         "showFunctionReport",
         "showAccuracyNotes",
-        "FUNCTION_DISCOVERY_GLOBAL_CAP"
+        "FUNCTION_DISCOVERY_GLOBAL_CAP",
+        "APP_THEMES",
+        "APP_TEXT_SIZES",
+        "APP_NOTE_STYLES"
       ],
       "exports": [
         "buildRecognitionState",
@@ -15223,7 +15276,7 @@
       "path": "js/apple/code-signature.js",
       "group": "apple",
       "sourceType": "module",
-      "lines": 388,
+      "lines": 409,
       "dependencies": [
         "js/core/identity/index.js"
       ],
@@ -15386,7 +15439,7 @@
       "path": "js/apple/objc-metadata.js",
       "group": "apple",
       "sourceType": "module",
-      "lines": 679,
+      "lines": 698,
       "dependencies": [
         "js/objc-legacy.js"
       ],
@@ -15458,7 +15511,7 @@
       "path": "js/apple/objc-runtime.js",
       "group": "apple",
       "sourceType": "module",
-      "lines": 614,
+      "lines": 618,
       "dependencies": [],
       "functions": [
         "cleanClassName",
@@ -15512,7 +15565,7 @@
       "path": "js/apple/runtime.js",
       "group": "apple",
       "sourceType": "module",
-      "lines": 191,
+      "lines": 193,
       "dependencies": [
         "js/apple/objc-runtime.js",
         "js/apple/selector-stubs.js",
@@ -15548,7 +15601,7 @@
       "path": "js/apple/selector-stubs.js",
       "group": "apple",
       "sourceType": "module",
-      "lines": 87,
+      "lines": 97,
       "dependencies": [],
       "functions": [
         "selectorFromSymbol",
@@ -15558,7 +15611,9 @@
         "resolveSelectorStub"
       ],
       "classes": [],
-      "constants": [],
+      "constants": [
+        "MACHO_STUB_PREFIX_RE"
+      ],
       "exports": [
         "buildSelectorIndex",
         "resolveSelectorStub",
@@ -15814,7 +15869,7 @@
       "path": "js/arm64.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 3223,
+      "lines": 3221,
       "dependencies": [
         "js/abi/aapcs64/presentation.js",
         "js/i18n.js",
@@ -15907,6 +15962,7 @@
         "BRANCH_EXACT",
         "CALL_MNEMONICS",
         "RETURN_MNEMONICS",
+        "COND_BRANCH_BASE_RE",
         "CATEGORY",
         "ATOMIC_CATEGORY_RE",
         "STORE_ONLY_ATOMIC_CATEGORY_RE",
@@ -16567,7 +16623,7 @@
       "path": "js/backend.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 2339,
+      "lines": 2366,
       "dependencies": [
         "js/binary/riscv-isa.js",
         "js/cache/analysis-cache.js",
@@ -16683,7 +16739,7 @@
       "path": "js/binary/detect.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 121,
+      "lines": 120,
       "dependencies": [
         "js/binary/reader.js"
       ],
@@ -16799,7 +16855,7 @@
       "path": "js/binary/dyld-shared-cache-slide-v5.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 145,
+      "lines": 147,
       "dependencies": [
         "js/binary/reader.js"
       ],
@@ -16958,7 +17014,7 @@
       "path": "js/binary/elf-core-original.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 1442,
+      "lines": 1445,
       "dependencies": [
         "js/binary/elf-budget.js",
         "js/binary/elf-dynamic.js",
@@ -17089,7 +17145,7 @@
       "path": "js/binary/elf-dynamic-original.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 1144,
+      "lines": 1172,
       "dependencies": [
         "js/binary/dynamic-symbol-budget.js",
         "js/binary/elf-extended.js",
@@ -17230,7 +17286,7 @@
       "path": "js/binary/elf-extended.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 222,
+      "lines": 224,
       "dependencies": [
         "js/binary/dynamic-symbol-budget.js",
         "js/binary/elf-mapping.js",
@@ -17287,7 +17343,7 @@
       "path": "js/binary/elf-gnu-property.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 425,
+      "lines": 441,
       "dependencies": [
         "js/binary/elf-budget.js",
         "js/binary/reader.js"
@@ -17370,7 +17426,7 @@
       "path": "js/binary/elf-loader.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 15,
+      "lines": 18,
       "dependencies": [
         "js/binary/elf-gnu-property.js",
         "js/binary/elf.js"
@@ -17394,7 +17450,7 @@
       "path": "js/binary/elf-mapping.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 741,
+      "lines": 751,
       "dependencies": [
         "js/binary/model.js"
       ],
@@ -17463,7 +17519,7 @@
       "path": "js/binary/elf-prefetch.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 780,
+      "lines": 790,
       "dependencies": [
         "js/binary/reader.js"
       ],
@@ -17520,7 +17576,7 @@
       "path": "js/binary/elf-relocation-target.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 216,
+      "lines": 218,
       "dependencies": [],
       "functions": [
         "relocationFieldWidth",
@@ -17553,7 +17609,7 @@
       "path": "js/binary/elf-unwind.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 768,
+      "lines": 772,
       "dependencies": [
         "js/binary/elf-mapping.js",
         "js/binary/model.js"
@@ -17637,7 +17693,7 @@
       "path": "js/binary/fingerprint.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 323,
+      "lines": 331,
       "dependencies": [
         "js/binary/audit.js",
         "js/core/identity/fnv64.js"
@@ -17810,13 +17866,14 @@
       "path": "js/binary/macho-core.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 2642,
+      "lines": 2688,
       "dependencies": [
         "js/apple/code-signature.js",
         "js/apple/dyld-cache.js",
         "js/binary/macho-budget.js",
         "js/binary/macho-dyld.js",
         "js/binary/macho-fat.js",
+        "js/binary/macho-instruction-unit.js",
         "js/binary/model.js",
         "js/binary/reader.js",
         "js/cache/content-identity.js",
@@ -17972,11 +18029,12 @@
       "path": "js/binary/macho-dyld.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 1972,
+      "lines": 2064,
       "dependencies": [
         "js/apple/dyld-cache.js",
         "js/binary/macho-budget.js",
         "js/binary/macho-chained-pointer.js",
+        "js/binary/macho-instruction-unit.js",
         "js/binary/model.js"
       ],
       "functions": [
@@ -18183,7 +18241,7 @@
       "path": "js/binary/macho-source-cache.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 347,
+      "lines": 355,
       "dependencies": [
         "js/binary/fingerprint.js",
         "js/binary/macho-budget.js",
@@ -18230,7 +18288,7 @@
       "path": "js/binary/macho-tlv-init.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 135,
+      "lines": 149,
       "dependencies": [
         "js/binary/macho-budget.js",
         "js/binary/macho-dyld.js",
@@ -18302,7 +18360,7 @@
       "path": "js/binary/model.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 2090,
+      "lines": 2091,
       "dependencies": [
         "js/binary/reader.js"
       ],
@@ -18432,7 +18490,7 @@
       "path": "js/binary/pe-loader-core.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 1181,
+      "lines": 1192,
       "dependencies": [
         "js/binary/model.js",
         "js/binary/pe-chpe.js"
@@ -18538,7 +18596,7 @@
       "path": "js/binary/pe-loader-string-budget.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 279,
+      "lines": 281,
       "dependencies": [
         "js/binary/pe-loader-core.js"
       ],
@@ -18569,7 +18627,7 @@
       "path": "js/binary/pe-loader.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 462,
+      "lines": 464,
       "dependencies": [
         "js/binary/model.js",
         "js/binary/pe-armnt-exception.js",
@@ -18696,7 +18754,7 @@
       "path": "js/binary/reader.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 559,
+      "lines": 571,
       "dependencies": [],
       "functions": [
         "decodeUtf8Lossy",
@@ -18788,7 +18846,7 @@
       "path": "js/binary/riscv-isa.js",
       "group": "binary",
       "sourceType": "module",
-      "lines": 311,
+      "lines": 314,
       "dependencies": [],
       "functions": [
         "bytesOf",
@@ -19275,7 +19333,7 @@
       "path": "js/cache/analysis-cache.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 479,
+      "lines": 488,
       "dependencies": [],
       "functions": [
         "stableValue",
@@ -19363,7 +19421,7 @@
       "path": "js/cache/artifact-orchestration.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 1447,
+      "lines": 1454,
       "dependencies": [
         "js/core/artifacts/index.js",
         "js/core/budgets/index.js",
@@ -19498,7 +19556,7 @@
       "path": "js/cache/delta-session.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 1353,
+      "lines": 1359,
       "dependencies": [
         "js/core/wasm-telemetry.js"
       ],
@@ -19589,7 +19647,7 @@
       "path": "js/cache/hexdb/hexdb-client.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 314,
+      "lines": 319,
       "dependencies": [
         "js/cache/hexdb/hexdb-worker.js"
       ],
@@ -19618,7 +19676,7 @@
       "path": "js/cache/hexdb/hexdb-converger.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 484,
+      "lines": 540,
       "dependencies": [],
       "functions": [
         "defaultNow"
@@ -19646,7 +19704,7 @@
       "path": "js/cache/hexdb/hexdb-idb.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 783,
+      "lines": 804,
       "dependencies": [
         "js/cache/hexdb/hexdb-memory.js",
         "js/cache/hexdb/hexdb-wal.js"
@@ -19687,7 +19745,7 @@
       "path": "js/cache/hexdb/hexdb-memory.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 381,
+      "lines": 397,
       "dependencies": [
         "js/cache/hexdb/hexdb-wal.js"
       ],
@@ -19729,7 +19787,7 @@
       "path": "js/cache/hexdb/hexdb-opfs.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 920,
+      "lines": 919,
       "dependencies": [
         "js/cache/hexdb/hexdb-memory.js",
         "js/cache/hexdb/hexdb-wal.js"
@@ -19760,8 +19818,7 @@
         "TEXT_DECODER",
         "SAFE_OPFS_SEGMENT_RE",
         "ENCODED_SEGMENT_PREFIX",
-        "SHA256_K",
-        "CANONICAL_BINARY_KEY_RE"
+        "SHA256_K"
       ],
       "exports": [
         "OPFS_PAGE_SIZE",
@@ -19783,7 +19840,7 @@
       "path": "js/cache/hexdb/hexdb-wal.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 534,
+      "lines": 536,
       "dependencies": [],
       "functions": [
         "crc32",
@@ -19836,7 +19893,7 @@
       "path": "js/cache/hexdb/hexdb-worker.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 454,
+      "lines": 508,
       "dependencies": [
         "js/cache/hexdb/hexdb-converger.js",
         "js/cache/hexdb/hexdb-idb.js",
@@ -19874,7 +19931,7 @@
       "path": "js/cache/hexdb/session-persistence.js",
       "group": "cache",
       "sourceType": "module",
-      "lines": 916,
+      "lines": 1001,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/names.js"
@@ -19974,7 +20031,7 @@
       "path": "js/cfg.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 388,
+      "lines": 407,
       "dependencies": [
         "js/blocks.js",
         "js/controlflow.js"
@@ -20428,7 +20485,7 @@
       "path": "js/controlflow.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 829,
+      "lines": 844,
       "dependencies": [
         "js/core/hex-engine-wasm.js",
         "js/core/wasm-telemetry.js"
@@ -20842,7 +20899,7 @@
       "path": "js/core/bridge-hexsig.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 623,
+      "lines": 688,
       "dependencies": [
         "js/core/hex-engine-wasm.js",
         "js/core/wasm-telemetry.js"
@@ -20853,6 +20910,7 @@
         "ensureHexSigWasmReady",
         "hexsigStripArm64LandingPads",
         "hexsigNormalizeArm64Ex",
+        "validateHexSigPackHeader",
         "hexsigMountPack",
         "hexsigMatchBatch",
         "hexsigExtractArm64StructFeaturesBatch",
@@ -22167,7 +22225,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 10220,
+      "lines": 10236,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -22465,7 +22523,7 @@
       "path": "js/core/hex-engine-wasm.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 291,
+      "lines": 290,
       "dependencies": [
         "js/core/wasm-telemetry.js"
       ],
@@ -22477,7 +22535,9 @@
         "isJsEngineForced",
         "formatInitError",
         "finalizeExports",
-        "resolveWasmBytes",
+        "resolveWasmInput",
+        "publishEngine",
+        "failEngineInit",
         "isWasmBulkMemorySupported",
         "getHexEngineWasmModule",
         "getHexEngineLastError",
@@ -22493,6 +22553,7 @@
       "constants": [
         "HEX_ENGINE_WASM_BASE64",
         "BULK_MEMORY_PROBE_BYTES",
+        "EXPECTED_HEX_ENGINE_ABI_VERSION",
         "recoverHexEngineAfterTrap"
       ],
       "exports": [
@@ -23064,7 +23125,7 @@
       "path": "js/core/wasm-page-broker.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 317,
+      "lines": 341,
       "dependencies": [],
       "functions": [
         "makeBrokerError",
@@ -23581,7 +23642,7 @@
       "path": "js/decompile-legacy.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 4953,
+      "lines": 4959,
       "dependencies": [
         "js/comprehend.js",
         "js/controlflow.js",
@@ -23724,7 +23785,7 @@
       "path": "js/decompile.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 831,
+      "lines": 907,
       "dependencies": [
         "js/analysis/arm64-simd-conversion-publication.js",
         "js/analysis/arm64-wide-return-publication.js",
@@ -23734,6 +23795,7 @@
         "js/decompiler/call-prototypes.js",
         "js/decompiler/ida-pointers.js",
         "js/decompiler/ida-style.js",
+        "js/decompiler/phase8/render-provenance.js",
         "js/decompiler/pipeline.js",
         "js/decompiler/wasm-user-overlay.js",
         "js/targets/architecture/arm64/effects/control.js"
@@ -23812,13 +23874,15 @@
       "path": "js/decompiler/apple-arc-swift-pass.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 682,
+      "lines": 778,
       "dependencies": [
         "js/analysis/types/core/symbol-demangler.js",
         "js/decompiler/clean-view-wasm-bridge.js",
         "js/decompiler/wasm-user-overlay.js"
       ],
       "functions": [
+        "isSimpleCTypeCastInner",
+        "hasIndirectCallInArcArg",
         "hasArcArgSideEffects",
         "splitTopLevelArgs",
         "formatObjcBracketCall",
@@ -23829,6 +23893,7 @@
         "foldArcPassthroughInLine",
         "stripItaniumReturnTypePrefix",
         "formatItaniumCallableName",
+        "swiftCallableName",
         "nextNonWhitespaceChar",
         "demangleSymbolsInLine",
         "annotateSwiftAbiSignatureLine",
@@ -23850,10 +23915,12 @@
         "STRIPPED_ITANIUM_GENERIC_RE",
         "TRAILING_ITANIUM_QUAL_RE",
         "SPECIAL_ITANIUM_PREFIX_RE",
+        "ARC_SIMPLE_C_CAST_WORDS",
         "MAX_OBJC_REWRITE_DEPTH",
         "SWIFT_SIG_LINE_RE"
       ],
       "exports": [
+        "isSimpleCTypeCastInner",
         "refineAppleSwiftDecompile"
       ],
       "globals": [],
@@ -24246,7 +24313,7 @@
       "path": "js/decompiler/call-prototypes.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 777,
+      "lines": 779,
       "dependencies": [],
       "functions": [
         "normalizeExternalSymbol",
@@ -24281,7 +24348,7 @@
       "path": "js/decompiler/clean-view-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 265,
+      "lines": 307,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js"
@@ -24340,12 +24407,13 @@
       "path": "js/decompiler/clean-view.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1440,
+      "lines": 1482,
       "dependencies": [
         "js/decompiler/apple-arc-swift-pass.js",
         "js/decompiler/clean-view-wasm-bridge.js"
       ],
       "functions": [
+        "isCommentOnlyLine",
         "setBoundedCache",
         "getLineText",
         "setLineText",
@@ -24403,8 +24471,6 @@
         "SSA_CALLEE_SAVE_RE",
         "SSA_CALLEE_RESTORE_RE",
         "SIMPLE_LOCAL_DECL_NAME_RE",
-        "LABEL_LINE_RE",
-        "BLOCK_COMMENT_ONLY_RE",
         "ADDR_PREFIX_RE",
         "LEADING_WS_RE",
         "X_W_REG_RE",
@@ -24416,7 +24482,6 @@
         "REG_WRITE_RE_CACHE",
         "REG_READ_MATCHER_CACHE",
         "SSA_VAR_RE_CACHE",
-        "SIMPLE_CAST_TYPE_RE",
         "SEMANTIC_V2_ASM_RE"
       ],
       "exports": [
@@ -24545,7 +24610,7 @@
       "path": "js/decompiler/goto-closure.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1173,
+      "lines": 1255,
       "dependencies": [
         "js/decompiler/ast/nodes.js",
         "js/decompiler/semantic-core.js",
@@ -24554,7 +24619,9 @@
       "functions": [
         "matchCondGoto",
         "declaredIdentifierOnLine",
+        "controlCode",
         "lineHasControlKeyword",
+        "opensBracedLoop",
         "indentSpaces",
         "textOf",
         "labelNameOf",
@@ -24596,6 +24663,7 @@
         "COMMENT_RE",
         "LOOP_OPENER_RE",
         "KEYWORD_STATEMENT_RE",
+        "CONTROL_EVENT_RE",
         "EDGE_WARNING_RE",
         "LEADING_WS_LEN_RE",
         "SIDE_EFFECT_OPS",
@@ -24623,7 +24691,7 @@
       "path": "js/decompiler/ida-expr-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 444,
+      "lines": 456,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js"
@@ -24679,7 +24747,7 @@
       "path": "js/decompiler/ida-expr.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 4049,
+      "lines": 4107,
       "dependencies": [
         "js/decompiler/call-prototypes.js",
         "js/decompiler/ida-expr-wasm-bridge.js"
@@ -24775,7 +24843,7 @@
       "path": "js/decompiler/ida-frame-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 488,
+      "lines": 499,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js"
@@ -24969,7 +25037,7 @@
       "path": "js/decompiler/ida-layout-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 344,
+      "lines": 357,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
@@ -25165,7 +25233,7 @@
       "path": "js/decompiler/ida-names.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1785,
+      "lines": 1834,
       "dependencies": [
         "js/decompiler/call-prototypes.js",
         "js/decompiler/ida-expr.js",
@@ -25208,6 +25276,7 @@
         "parseMixedArgSignature",
         "collectIdentMatches",
         "annotateHelperPageComment",
+        "extractSignatureParamNames",
         "buildIdentifierRenamePlans",
         "collectAllIdents",
         "buildRegisterLocalRenameMap",
@@ -25289,7 +25358,7 @@
       "path": "js/decompiler/ida-passes-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 711,
+      "lines": 720,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js"
@@ -25309,7 +25378,6 @@
         "sameTypeWasm",
         "parseAssignWasm",
         "bareCallWasm",
-        "trimAsciiWhitespace",
         "maskWasm",
         "unmaskWasm",
         "foldConstTernariesWasm",
@@ -25331,6 +25399,7 @@
         "HEX_IDA_SUBST_SKIP_MEMBER",
         "textEncoder",
         "textDecoder",
+        "NON_ASCII_WS_RE",
         "nameBytes",
         "JS_INT_TYPE_PACKED"
       ],
@@ -25561,9 +25630,11 @@
       "path": "js/decompiler/ida-precall-dce.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 378,
+      "lines": 395,
       "dependencies": [],
       "functions": [
+        "isCommentOnlyText",
+        "makeBracelessHeadCheck",
         "isWordChar",
         "isIdentStart",
         "countIdent",
@@ -25583,7 +25654,6 @@
         "BRACELESS_HEAD_RE",
         "LABEL_RE",
         "CONTROL_KW_RE",
-        "RETURN_KW_RE",
         "CALL_SKIP_KWS",
         "IDENT_SCAN_RE",
         "SIMPLE_ASSIGN_RE",
@@ -25625,7 +25695,7 @@
       "path": "js/decompiler/ida-stages-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 442,
+      "lines": 466,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
@@ -25674,7 +25744,7 @@
       "path": "js/decompiler/ida-structure-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 583,
+      "lines": 588,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js"
@@ -25757,7 +25827,7 @@
       "path": "js/decompiler/ida-structure.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 6905,
+      "lines": 6956,
       "dependencies": [
         "js/decompiler/ida-structure-wasm-bridge.js"
       ],
@@ -25881,6 +25951,7 @@
         "hasTrailingElseAfter",
         "passStructureBackedgeDoWhile",
         "passMoveSingleRefReturnBlock",
+        "switchBodyText",
         "passIfChainToSwitch",
         "passFoldSwitchIntoDoLoop",
         "passSimplifySwitchGotos",
@@ -25960,7 +26031,7 @@
       "path": "js/decompiler/ida-style-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1014,
+      "lines": 1041,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/core/hex-engine-wasm.js"
@@ -26049,7 +26120,7 @@
       "path": "js/decompiler/ida-style.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 18640,
+      "lines": 18906,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/decompiler/call-prototypes.js",
@@ -26072,6 +26143,8 @@
         "runStageHook",
         "lineText",
         "mask",
+        "carryLiteralNote",
+        "importLiteralText",
         "unmask",
         "matchParen",
         "splitTop",
@@ -26115,6 +26188,7 @@
         "parseDecl",
         "rewriteNeon",
         "invertCompare",
+        "innerHasFloatLiteralOrType",
         "simplifyNegations",
         "foldConstantTernaries",
         "simplifyExpr",
@@ -26211,6 +26285,7 @@
         "RENAMEABLE_RE",
         "CALLEE_SAVED_RE",
         "NEON_OPS",
+        "ROW_LITERAL_RE",
         "WRITES_RE_CACHE",
         "TYPE_NAME_CACHE",
         "IDA_INT_INFO",
@@ -26293,7 +26368,7 @@
       "path": "js/decompiler/ida-webs-wasm-bridge.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 289,
+      "lines": 296,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js"
@@ -26333,7 +26408,7 @@
       "path": "js/decompiler/ida-webs.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1963,
+      "lines": 1973,
       "dependencies": [
         "js/decompiler/ida-stages-wasm-bridge.js",
         "js/decompiler/ida-webs-wasm-bridge.js"
@@ -26477,7 +26552,7 @@
       "path": "js/decompiler/line-notes.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 498,
+      "lines": 536,
       "dependencies": [],
       "functions": [
         "note",
@@ -26487,12 +26562,14 @@
         "short",
         "sizeOfType",
         "memAccess",
+        "stripStringLiterals",
         "calleeOf",
         "bytes",
         "conditionWords",
         "splitOnce",
         "whenPrefix",
         "returnNote",
+        "hasTopLevelBinaryOp",
         "selfOpNote",
         "assignNote",
         "explainDecompiledLine",
@@ -26574,7 +26651,7 @@
       "path": "js/decompiler/loop-repair.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 243,
+      "lines": 266,
       "dependencies": [
         "js/decompiler/flag-semantics.js",
         "js/ir.js"
@@ -26855,7 +26932,7 @@
       "path": "js/decompiler/phase8/aggregates.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 692,
+      "lines": 694,
       "dependencies": [
         "js/decompiler/phase8/contract.js"
       ],
@@ -27975,7 +28052,7 @@
       "path": "js/decompiler/phase8/projection.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1320,
+      "lines": 1358,
       "dependencies": [
         "js/core/identity/live-data.js",
         "js/decompiler/ast/nodes.js",
@@ -28061,7 +28138,7 @@
       "path": "js/decompiler/phase8/proof-expression.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 164,
+      "lines": 175,
       "dependencies": [
         "js/decompiler/ast/nodes.js"
       ],
@@ -28391,7 +28468,7 @@
       "path": "js/decompiler/phase8/render-provenance.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1368,
+      "lines": 1408,
       "dependencies": [
         "js/core/identity/live-data.js",
         "js/decompiler/ast/nodes.js",
@@ -28417,6 +28494,7 @@
         "validateBudget",
         "canonicalScalar",
         "canonicalList",
+        "addressAsBigInt",
         "sortLedgerAddresses",
         "canonicalLedgerAddresses",
         "canonicalOrigins",
@@ -28567,7 +28645,7 @@
       "path": "js/decompiler/phase8/sccp.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1473,
+      "lines": 1489,
       "dependencies": [
         "js/core/identity/index.js",
         "js/decompiler/phase8/analysis-identity.js",
@@ -28653,7 +28731,7 @@
       "path": "js/decompiler/phase8/structured-control-projection.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1073,
+      "lines": 1113,
       "dependencies": [
         "js/decompiler/ast/nodes.js",
         "js/decompiler/phase8/analysis-identity.js",
@@ -28709,7 +28787,7 @@
       "path": "js/decompiler/phase8/structuring.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 687,
+      "lines": 706,
       "dependencies": [
         "js/decompiler/phase8/contract.js"
       ],
@@ -29199,7 +29277,7 @@
       "path": "js/decompiler/pretty/c.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 826,
+      "lines": 891,
       "dependencies": [
         "js/decompiler/ast/nodes.js"
       ],
@@ -29214,11 +29292,13 @@
         "normalizedIntegerWidth",
         "exactUnsignedType",
         "exactSignedType",
+        "plainIntegerView",
         "moduloArithmeticExpression",
         "signedMinLiteral",
         "exprHasSideEffect",
         "guardedDivision",
         "integerWidth",
+        "maxIntegerWidth",
         "hasIntegerView",
         "printIntegerView",
         "hasTopLevelBitwiseOp",
@@ -29231,7 +29311,8 @@
         "printExpression",
         "printExpr",
         "printExprBody",
-        "safeSeparatorIndexes",
+        "scanCLine",
+        "beginsDirective",
         "splitLong",
         "printProgram",
         "expressionReadability"
@@ -29298,10 +29379,11 @@
       "path": "js/decompiler/provenance.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 88,
+      "lines": 100,
       "dependencies": [],
       "functions": [
         "asBigInt",
+        "asRowInt",
         "uniqueSortedBigInts",
         "decompilerSourceAddresses",
         "decompilerSourceRows",
@@ -29439,7 +29521,7 @@
       "path": "js/decompiler/rewrite/rules.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 506,
+      "lines": 621,
       "dependencies": [
         "js/decompiler/ast/nodes.js",
         "js/decompiler/truth/integer.js",
@@ -29463,7 +29545,9 @@
         "constOperandValue",
         "nestedConst",
         "orderSignature",
-        "sameOrderDomain"
+        "sameOrderDomain",
+        "proveRangeComparison",
+        "proveSelectOrder"
       ],
       "classes": [],
       "constants": [
@@ -29793,7 +29877,7 @@
       "path": "js/decompiler/semantic-views.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 561,
+      "lines": 571,
       "dependencies": [
         "js/core/identity/live-data.js",
         "js/decompiler/semantic-core.js",
@@ -29823,6 +29907,7 @@
         "canonicalLocationBase",
         "sameLocationBase",
         "sameCommittedFieldLocation",
+        "isMemoryBarrier",
         "hasBarrierAfterStore",
         "committedStoreForIncoming",
         "projectCommittedPhiSnapshots",
@@ -29894,7 +29979,7 @@
       "path": "js/decompiler/string-literals.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 273,
+      "lines": 274,
       "dependencies": [],
       "functions": [
         "decodeCString",
@@ -30047,7 +30132,7 @@
       "path": "js/decompiler/type-recovery.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1407,
+      "lines": 1420,
       "dependencies": [
         "js/decompiler/call-prototypes.js",
         "js/decompiler/cxx-evidence.js",
@@ -30105,12 +30190,13 @@
       "path": "js/decompiler/types/high-variables.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 268,
+      "lines": 276,
       "dependencies": [
         "js/decompiler/cxx-evidence.js"
       ],
       "functions": [
         "typeName",
+        "isUnknownType",
         "compatibleType",
         "canonicalArgumentIndex",
         "legacyAArch64Path",
@@ -30164,7 +30250,7 @@
       "path": "js/decompiler/types/prototype.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1157,
+      "lines": 1169,
       "dependencies": [
         "js/targets/abi/evidence.js",
         "js/targets/abi/index.js",
@@ -30197,6 +30283,7 @@
         "canonicalFunctionArgumentEntries",
         "explicitArgumentForRegister",
         "canonicalStackEvidence",
+        "validIndexOrNull",
         "registerArguments",
         "stackLayout",
         "entryValueForBase",
@@ -30247,14 +30334,17 @@
       "path": "js/decompiler/verify/equivalence.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 142,
+      "lines": 236,
       "dependencies": [
         "js/decompiler/truth/integer.js"
       ],
       "functions": [
+        "validBits",
+        "safeBigInt",
         "evaluateExpression",
         "verifyRewrite",
         "collectVariables",
+        "deepStrictValueEqual",
         "verifyWithFunctionSandbox"
       ],
       "classes": [],
@@ -30277,7 +30367,7 @@
       "path": "js/decompiler/verify/sandbox-adapter.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 43,
+      "lines": 58,
       "dependencies": [
         "js/decompiler/verify/equivalence.js",
         "js/symbolic/function-sandbox.js"
@@ -30300,7 +30390,7 @@
       "path": "js/decompiler/wasm-user-overlay.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1618,
+      "lines": 1779,
       "dependencies": [],
       "functions": [
         "matchSignatureLine",
@@ -30338,6 +30428,8 @@
         "collectOriginalNonBytePtrVars",
         "rewriteStructDerefsInLine",
         "findMatchingBracket",
+        "makeCastAliasTracker",
+        "isCastTypeInner",
         "isSubscriptPrefix",
         "splitObjcReceiverAndMessage",
         "stripLeadingObjcComments",
@@ -30345,6 +30437,7 @@
         "rewriteObjcToCInLine",
         "appendInlineCommentSafe",
         "detectBeginnerCategory",
+        "createSourceCursor",
         "extractLineAddresses",
         "resolveFunctionAddress",
         "applyWasmUserOverlay"
@@ -30364,7 +30457,9 @@
         "INNER_CAST_RE_SRC",
         "DEREF_OFFSET_RE",
         "DEREF_ZERO_RE",
-        "BYTE_STRIDE_PTR_TYPE_RE"
+        "BYTE_STRIDE_PTR_TYPE_RE",
+        "CAST_TYPE_INNER_RE",
+        "KNOWN_CAST_TYPE_NAMES"
       ],
       "exports": [
         "hasOverlayWork",
@@ -30380,12 +30475,14 @@
       "path": "js/diff/compact-function-set.js",
       "group": "diff",
       "sourceType": "module",
-      "lines": 142,
+      "lines": 165,
       "dependencies": [],
       "functions": [
         "boundedFunctionCount",
         "canonicalAddressKey",
         "symbolColumns",
+        "isDetachedArrayBuffer",
+        "assertColumnNotDetached",
         "snapshotColumn",
         "createCompactFunctionSet",
         "materializeCompactFunctionSet",
@@ -30504,7 +30601,7 @@
       "path": "js/diff/symmetric-workspace-runtime.js",
       "group": "diff",
       "sourceType": "module",
-      "lines": 367,
+      "lines": 392,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/diff/runtime.js",
@@ -30850,7 +30947,7 @@
       "path": "js/expr.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 2360,
+      "lines": 2364,
       "dependencies": [
         "js/decompiler/call-prototypes.js"
       ],
@@ -31051,7 +31148,7 @@
       "path": "js/fingerprint/index.js",
       "group": "fingerprint",
       "sourceType": "module",
-      "lines": 778,
+      "lines": 797,
       "dependencies": [
         "js/arm64.js",
         "js/core/identity/fnv64.js"
@@ -31462,7 +31559,7 @@
       "path": "js/graph-routing.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 532,
+      "lines": 555,
       "dependencies": [],
       "functions": [
         "layoutNodes",
@@ -31524,7 +31621,7 @@
       "path": "js/graphview-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 612,
+      "lines": 613,
       "dependencies": [
         "js/graph-routing.js",
         "js/i18n.js"
@@ -31648,7 +31745,7 @@
       "path": "js/il2cpp-worker.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 39,
+      "lines": 60,
       "dependencies": [
         "js/il2cpp.js"
       ],
@@ -32056,11 +32153,12 @@
       "path": "js/ir-public-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 208,
+      "lines": 213,
       "dependencies": [
         "js/ir-base.js",
         "js/ir-core.js",
-        "js/range-domain.js"
+        "js/range-domain.js",
+        "js/semantics/compat/legacy-value-ranges.js"
       ],
       "functions": [
         "projectedConstant",
@@ -32165,7 +32263,7 @@
       "path": "js/knowledge/phase12-recognition.js",
       "group": "knowledge",
       "sourceType": "module",
-      "lines": 443,
+      "lines": 454,
       "dependencies": [
         "js/core/identity/index.js",
         "js/phase12/package-envelope.js"
@@ -32177,6 +32275,7 @@
         "authorityScore",
         "createMatchResult",
         "recognitionCanClaimUnique",
+        "normalizeRecognitionEntityId",
         "recognizeWithKnowledgeDB",
         "createRecognitionApprovalAuthority",
         "isHostCapability",
@@ -32469,7 +32568,7 @@
       "path": "js/macho-analysis-merge.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 89,
+      "lines": 109,
       "dependencies": [],
       "functions": [
         "namesOf",
@@ -32479,6 +32578,7 @@
         "stripTransfer",
         "truthFallback",
         "markMachOSymbolTruthIncomplete",
+        "isAddressSequence",
         "mergeMachOAnalysisResults"
       ],
       "classes": [],
@@ -32498,7 +32598,7 @@
       "path": "js/macho.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1781,
+      "lines": 1811,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -32597,7 +32697,7 @@
       "path": "js/managed/cil/call-signature-types.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 513,
+      "lines": 516,
       "dependencies": [],
       "functions": [
         "fail",
@@ -32862,7 +32962,7 @@
       "path": "js/managed/cil/lifter-core.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 1236,
+      "lines": 1243,
       "dependencies": [
         "js/core/identity/origin.js",
         "js/managed/cil/call-signatures.js",
@@ -33160,7 +33260,7 @@
       "path": "js/managed/cil/metadata-layout.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 92,
+      "lines": 102,
       "dependencies": [],
       "functions": [
         "fail",
@@ -33271,7 +33371,7 @@
       "path": "js/managed/cil/parser-base.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 1042,
+      "lines": 1052,
       "dependencies": [
         "js/core/identity/index.js",
         "js/managed/cil/cli-header.js",
@@ -33377,7 +33477,7 @@
       "path": "js/managed/cil/parser.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 37,
+      "lines": 39,
       "dependencies": [
         "js/managed/cil/metadata-budget.js",
         "js/managed/cil/metadata-context.js",
@@ -33425,7 +33525,7 @@
       "path": "js/managed/cil/validation.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 516,
+      "lines": 521,
       "dependencies": [
         "js/managed/cil/stack-width.js",
         "js/managed/shared/validation.js"
@@ -33441,6 +33541,7 @@
         "membershipSubset",
         "leaveSourceForbidden",
         "rangeInteger",
+        "instructionStartOffset",
         "instructionEndOffset",
         "branchEdges",
         "isTerminal",
@@ -33555,7 +33656,7 @@
       "path": "js/managed/dex/exception-table.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 75,
+      "lines": 76,
       "dependencies": [
         "js/core/identity/origin.js",
         "js/managed/dex/descriptor.js",
@@ -33754,7 +33855,7 @@
       "path": "js/managed/dex/lifter.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 63,
+      "lines": 73,
       "dependencies": [
         "js/managed/dex/array-type-effects.js",
         "js/managed/dex/control-flow.js",
@@ -33789,7 +33890,7 @@
       "path": "js/managed/dex/map-validation.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 447,
+      "lines": 451,
       "dependencies": [
         "js/managed/dex/leb128.js",
         "js/managed/dex/validation-utils.js"
@@ -33842,6 +33943,7 @@
         "FIXED_WIDTH",
         "VARIABLE_TYPES",
         "KNOWN_TYPES",
+        "CALL_SITE_DEX_VERSIONS",
         "HIDDENAPI_DEX_VERSIONS",
         "ALIGN4_TYPES",
         "RANGE_ERROR"
@@ -33884,7 +33986,7 @@
       "path": "js/managed/dex/parser.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 598,
+      "lines": 602,
       "dependencies": [
         "js/core/identity/index.js",
         "js/managed/dex/descriptor.js",
@@ -33907,6 +34009,7 @@
         "isDexSimpleNameChar",
         "isDexSimpleName",
         "requireDexMemberName",
+        "normalizeDexBytes",
         "probeDex",
         "decodeMutf8",
         "parseDex"
@@ -33964,7 +34067,7 @@
       "path": "js/managed/dex/validation-base.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 299,
+      "lines": 300,
       "dependencies": [
         "js/managed/dex/leb128.js",
         "js/managed/dex/method-definitions.js"
@@ -34311,7 +34414,7 @@
       "path": "js/managed/jvm/instruction-boundary.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 105,
+      "lines": 111,
       "dependencies": [],
       "functions": [
         "malformedBoundary",
@@ -34336,7 +34439,7 @@
       "path": "js/managed/jvm/lifter-core.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 1142,
+      "lines": 1145,
       "dependencies": [
         "js/core/identity/origin.js",
         "js/managed/jvm/descriptors.js",
@@ -34513,7 +34616,7 @@
       "path": "js/managed/jvm/parser-core.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 218,
+      "lines": 219,
       "dependencies": [
         "js/core/identity/index.js",
         "js/managed/jvm/class-flags.js",
@@ -34554,7 +34657,7 @@
       "path": "js/managed/jvm/parser.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 157,
+      "lines": 156,
       "dependencies": [
         "js/managed/jvm/descriptors.js",
         "js/managed/jvm/parser-core.js"
@@ -34608,7 +34711,7 @@
       "path": "js/managed/jvm/verifier.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 697,
+      "lines": 719,
       "dependencies": [
         "js/managed/jvm/method-flags.js"
       ],
@@ -34703,7 +34806,7 @@
       "path": "js/managed/shared/bridge-dex-overlay-v2.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 317,
+      "lines": 321,
       "dependencies": [
         "js/core/identity/index.js",
         "js/semantics/ir/function.js",
@@ -34737,7 +34840,7 @@
       "path": "js/managed/shared/bridge-jvm-control-overlay-v2.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 264,
+      "lines": 265,
       "dependencies": [
         "js/core/identity/index.js",
         "js/semantics/ir/function.js",
@@ -34828,7 +34931,7 @@
       "path": "js/managed/shared/bridge-lowering-v2.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 2,
+      "lines": 7,
       "dependencies": [
         "js/analysis/status.js",
         "js/analysis/summary/contract.js",
@@ -34887,7 +34990,7 @@
       "path": "js/managed/shared/bridge-shift-count-overlay-v2.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 186,
+      "lines": 199,
       "dependencies": [
         "js/core/identity/index.js",
         "js/semantics/ir/function.js",
@@ -34984,7 +35087,7 @@
       "path": "js/managed/shared/bridge-wasm-narrow-load-overlay-v2.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 181,
+      "lines": 182,
       "dependencies": [
         "js/core/identity/index.js",
         "js/semantics/ir/common.js",
@@ -35012,7 +35115,7 @@
       "path": "js/managed/shared/bridge-wasm-select-overlay-v2.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 62,
+      "lines": 63,
       "dependencies": [
         "js/core/identity/index.js",
         "js/semantics/ir/function.js",
@@ -35040,7 +35143,7 @@
       "path": "js/managed/shared/bridge.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 1606,
+      "lines": 1607,
       "dependencies": [
         "js/analysis/status.js",
         "js/analysis/summary/contract.js",
@@ -35431,7 +35534,7 @@
       "path": "js/managed/wasm/lifter-core.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 509,
+      "lines": 568,
       "dependencies": [
         "js/core/identity/origin.js",
         "js/managed/shared/identity.js",
@@ -35551,13 +35654,14 @@
       "path": "js/managed/wasm/parser-core.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 193,
+      "lines": 201,
       "dependencies": [
         "js/core/identity/index.js",
         "js/managed/shared/identity.js"
       ],
       "functions": [
         "fail",
+        "normalizeWasmBytes",
         "probeWasm",
         "validateLebWidth",
         "decodeUleb128",
@@ -35654,7 +35758,7 @@
       "path": "js/managed/wasm/validator.js",
       "group": "managed",
       "sourceType": "module",
-      "lines": 452,
+      "lines": 462,
       "dependencies": [
         "js/managed/shared/vm-effects.js",
         "js/managed/wasm/memory-validation.js",
@@ -36466,7 +36570,7 @@
       "path": "js/panels-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 6177,
+      "lines": 6191,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/analysis/cxx/query-recovery.js",
@@ -36731,7 +36835,7 @@
       "path": "js/patch-arm64-asm.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 782,
+      "lines": 806,
       "dependencies": [],
       "functions": [
         "fail",
@@ -36754,6 +36858,7 @@
         "encodeBitmaskImmediate",
         "chunks",
         "encodeMovImmediate",
+        "rejectShift",
         "addSub",
         "logical",
         "bitfield",
@@ -36806,7 +36911,7 @@
       "path": "js/patch-files.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 127,
+      "lines": 135,
       "dependencies": [],
       "functions": [
         "hexBytes",
@@ -36842,7 +36947,7 @@
       "path": "js/patch.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 833,
+      "lines": 836,
       "dependencies": [
         "js/arm64.js",
         "js/patch-arm64-asm.js"
@@ -38733,7 +38838,7 @@
       "path": "js/platform/worker-validation.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 91,
+      "lines": 90,
       "dependencies": [],
       "functions": [
         "rejectMalformedIntegerScalar",
@@ -38769,7 +38874,7 @@
       "path": "js/platform/worker.js",
       "group": "platform",
       "sourceType": "module",
-      "lines": 864,
+      "lines": 914,
       "dependencies": [
         "js/analysis/semantic-function.js",
         "js/binary/index.js",
@@ -38790,6 +38895,7 @@
         "hasActiveForeground",
         "notifyForegroundWaiters",
         "isNonAllocableRegion",
+        "buildVmRegionIndex",
         "rebuildVmRegionIndex",
         "selectedFatSliceIndex",
         "waitForForegroundDrain",
@@ -38801,6 +38907,7 @@
         "sha256BytesToHex",
         "sha256File",
         "detectFile",
+        "restoreOpen",
         "openFile",
         "pointerImageForSlice",
         "scopedApplePointer",
@@ -38852,6 +38959,9 @@
         "vmRegionIndexDisjoint",
         "pointerImages",
         "currentEpoch",
+        "committedEpoch",
+        "latestOpen",
+        "stagedOpen",
         "openChain"
       ],
       "migrationStatus": "partial-wasm",
@@ -38927,7 +39037,7 @@
       "path": "js/program.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1548,
+      "lines": 1559,
       "dependencies": [
         "js/words.js"
       ],
@@ -39859,12 +39969,14 @@
       "path": "js/recognition/bounded-matching.js",
       "group": "recognition",
       "sourceType": "module",
-      "lines": 150,
+      "lines": 169,
       "dependencies": [
         "js/recognition/match-budget.js"
       ],
       "functions": [
         "isValidConfidence",
+        "compareIds",
+        "compareEdges",
         "candidateComponents",
         "componentShape",
         "maximumWeightComponent",
@@ -39965,9 +40077,12 @@
       "path": "js/recognition/match-budget.js",
       "group": "recognition",
       "sourceType": "module",
-      "lines": 266,
-      "dependencies": [],
+      "lines": 276,
+      "dependencies": [
+        "js/fingerprint/index.js"
+      ],
       "functions": [
+        "isCurrentPrecomputedFingerprint",
         "isPositiveSafeInteger",
         "limit",
         "arrayLength",
@@ -39979,6 +40094,7 @@
         "DEFAULT_MATCH_BUDGET"
       ],
       "exports": [
+        "isCurrentPrecomputedFingerprint",
         "DEFAULT_MATCH_BUDGET",
         "createMatchBudget"
       ],
@@ -39991,13 +40107,14 @@
       "path": "js/recognition/matcher.js",
       "group": "recognition",
       "sourceType": "module",
-      "lines": 468,
+      "lines": 484,
       "dependencies": [
         "js/fingerprint/index.js",
         "js/recognition/bounded-matching.js",
         "js/recognition/match-budget.js"
       ],
       "functions": [
+        "canonicalAddressKey",
         "getNeighborSet",
         "neighborBonusFromSets",
         "maximumWeightCandidateMatching",
@@ -40370,7 +40487,7 @@
       "path": "js/runtime/app-runtime.js",
       "group": "runtime",
       "sourceType": "module",
-      "lines": 445,
+      "lines": 453,
       "dependencies": [
         "js/binary/region-lookup.js",
         "js/runtime/index.js",
@@ -41703,7 +41820,7 @@
       "path": "js/scan-pool.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 512,
+      "lines": 525,
       "dependencies": [
         "js/scan-planner.js"
       ],
@@ -41733,9 +41850,11 @@
       "path": "js/scan-worker.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 164,
+      "lines": 229,
       "dependencies": [],
       "functions": [
+        "notifyWasmCancellation",
+        "isWasmEngineRequested",
         "requestKey",
         "addCancelledRequest",
         "pruneCancelledRequestsBefore",
@@ -41746,8 +41865,9 @@
       "constants": [
         "MAX_CANCELLED_REQUESTS",
         "cancelledRequests",
-        "activeJobIds",
-        "cancelledJobIds"
+        "cancelledWildcardEpochs",
+        "activeJobsById",
+        "pendingWasmInit"
       ],
       "exports": [],
       "globals": [
@@ -41975,7 +42095,7 @@
       "path": "js/semantics/cfg/index.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 552,
+      "lines": 584,
       "dependencies": [
         "js/core/identity/index.js"
       ],
@@ -42046,7 +42166,7 @@
       "path": "js/semantics/compat/effect-obligations.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 50,
+      "lines": 63,
       "dependencies": [],
       "functions": [
         "own",
@@ -42069,7 +42189,7 @@
       "path": "js/semantics/compat/index.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 1239,
+      "lines": 1242,
       "dependencies": [
         "js/analysis/alias/regions-v2.js",
         "js/analysis/alias/solver.js",
@@ -42168,27 +42288,30 @@
       "path": "js/semantics/compat/legacy-value-ranges.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 177,
+      "lines": 260,
       "dependencies": [
         "js/core/identity/live-data.js",
         "js/range-domain.js",
         "js/semantics/compat/semantic-ir-v2-to-v1-core.js"
       ],
       "functions": [
+        "comparedRegisterView",
         "observedRangeAnnotationsMatch",
         "sealRangeAnnotations",
         "shiftedConst",
         "typeBounds",
         "mergeRange",
         "rangeEq",
-        "argumentRange",
         "annotateValueRanges"
       ],
       "classes": [],
       "constants": [
-        "rangeAnnotations"
+        "lowWordViews",
+        "rangeAnnotations",
+        "EXTEND_WIDTHS"
       ],
       "exports": [
+        "comparedRegisterView",
         "observedRangeAnnotationsMatch",
         "shiftedConst",
         "typeBounds",
@@ -42203,7 +42326,7 @@
       "path": "js/semantics/compat/machine-effects-to-v1.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 704,
+      "lines": 756,
       "dependencies": [
         "js/architecture/compat/ir-core-arm64-aapcs64-v1.js",
         "js/semantics/effects/index.js"
@@ -42229,6 +42352,8 @@
         "opcodeHead",
         "outputIsUsed",
         "outputsAreDeadTemporaries",
+        "isIntegerWord",
+        "subtractionRhs",
         "addWithCarryOperands",
         "lowerValue",
         "addressPart",
@@ -42242,6 +42367,7 @@
         "lowerControl",
         "addTemporaryUse",
         "loweringContext",
+        "recordWrites",
         "lowerMachineEffectsToLegacyV1"
       ],
       "classes": [],
@@ -42273,7 +42399,7 @@
       "path": "js/semantics/compat/semantic-ir-v2-to-v1-address.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 217,
+      "lines": 218,
       "dependencies": [
         "js/core/identity/origin.js",
         "js/semantics/compat/semantic-ir-v2-to-v1-core.js"
@@ -42386,7 +42512,7 @@
       "path": "js/semantics/compat/semantic-ir-v2-to-v1-finalize.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 672,
+      "lines": 694,
       "dependencies": [
         "js/semantics/compat/semantic-ir-v2-to-v1-core.js",
         "js/semantics/memoryssa/queries.js"
@@ -42498,7 +42624,7 @@
       "path": "js/semantics/compat/semantic-ir-v2-to-v1-nodes.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 1640,
+      "lines": 1697,
       "dependencies": [
         "js/core/identity/origin.js",
         "js/semantics/compat/semantic-ir-v2-to-v1-address.js",
@@ -42693,7 +42819,7 @@
       "path": "js/semantics/effects/index.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 846,
+      "lines": 859,
       "dependencies": [
         "js/core/identity/index.js",
         "js/core/identity/origin.js"
@@ -42916,7 +43042,7 @@
       "path": "js/semantics/ir/from-machine-effects.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 1435,
+      "lines": 1443,
       "dependencies": [
         "js/core/identity/index.js",
         "js/core/identity/origin.js",
@@ -42957,7 +43083,7 @@
       "path": "js/semantics/ir/function.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 432,
+      "lines": 465,
       "dependencies": [
         "js/core/identity/index.js",
         "js/core/identity/origin.js",
@@ -43055,7 +43181,7 @@
       "path": "js/semantics/ir/nodes.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 234,
+      "lines": 235,
       "dependencies": [
         "js/core/identity/index.js",
         "js/semantics/ir/common.js",
@@ -43098,7 +43224,7 @@
       "path": "js/semantics/ir/normalize-effects.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 253,
+      "lines": 273,
       "dependencies": [
         "js/core/identity/index.js",
         "js/core/identity/origin.js",
@@ -43115,6 +43241,7 @@
         "machineValueMachineType",
         "machineValueReferenceKey",
         "createPhysicalStateVariable",
+        "createPhysicalStateVariableFromId",
         "createLoweringOrigin",
         "syntheticEffectId",
         "normalizeMachineEffectBundleForSemanticIr",
@@ -43136,7 +43263,9 @@
         "EXTRACT_OPS",
         "INSERT_OPS",
         "CONCAT_OPS",
-        "ADDRESS_OPS"
+        "ADDRESS_OPS",
+        "KNOWN_FLAG_NAMESPACES",
+        "TWO_SEGMENT_FLAG_ID_PATTERN"
       ],
       "exports": [
         "MACHINE_EFFECTS_TO_SEMANTIC_IR_PASS_ID",
@@ -43145,6 +43274,7 @@
         "machineValueMachineType",
         "machineValueReferenceKey",
         "createPhysicalStateVariable",
+        "createPhysicalStateVariableFromId",
         "createLoweringOrigin",
         "normalizeMachineEffectBundleForSemanticIr",
         "semanticCompletenessFromMachineEffects"
@@ -43216,7 +43346,7 @@
       "path": "js/semantics/memoryssa/build.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 2310,
+      "lines": 2410,
       "dependencies": [
         "js/core/identity/index.js",
         "js/core/identity/origin.js",
@@ -43253,6 +43383,8 @@
         "normalizeAliasResult",
         "combineAliasResults",
         "disjointIntervalReason",
+        "observedByteRange",
+        "overlapsObservedRange",
         "rangeDisjointAlias",
         "scopeNeedsBroadAccess",
         "memoryUnknown",
@@ -43265,6 +43397,7 @@
         "expressionContainsStackRegister",
         "stackDerivedValueIds",
         "argumentRegisterSlot",
+        "isPartialArgumentRegisterWrite",
         "stateWriteMayExposeStack",
         "buildStackEscapeCfgIndex",
         "callMayExposeStackAddress",
@@ -43303,6 +43436,7 @@
         "NUMBERED_FRAME_POINTER_IDS",
         "NAMED_STACK_FRAME_MARKERS",
         "X86_64_ARGUMENT_REGISTER_SLOTS",
+        "X86_64_PARTIAL_ARGUMENT_REGISTERS",
         "RISCV_INT_ARGUMENT_REGISTER_SLOTS",
         "RISCV_FP_ARGUMENT_REGISTER_SLOTS",
         "FP_SIMD_ARGUMENT_REGISTER_PATTERN",
@@ -43378,6 +43512,7 @@
         "MEMORY_SSA_DEFINITION_KINDS",
         "MEMORY_SSA_DEFAULT_BUDGET",
         "MemorySsaBudgetError",
+        "validationWorkGuard",
         "canonicalSnapshotId",
         "snapshotIdIdentity",
         "createMemoryRegionRef",
@@ -43589,7 +43724,7 @@
       "path": "js/semantics/memoryssa/queries.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 2684,
+      "lines": 2687,
       "dependencies": [
         "js/core/identity/index.js",
         "js/core/identity/origin.js",
@@ -43754,7 +43889,7 @@
       "path": "js/semantics/memoryssa/validate.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 209,
+      "lines": 242,
       "dependencies": [
         "js/core/identity/index.js",
         "js/semantics/cfg/index.js",
@@ -43784,7 +43919,7 @@
       "path": "js/semantics/ssa/build-core.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 1202,
+      "lines": 1329,
       "dependencies": [
         "js/core/identity/index.js",
         "js/core/identity/origin.js",
@@ -43817,8 +43952,6 @@
         "blockById",
         "cfgBlockById",
         "variableProof",
-        "isStateUnknown",
-        "functionLevelStateEvidenceMissing",
         "scalarReferences",
         "collectModel",
         "createLexicalMinPriorityQueue",
@@ -43840,7 +43973,6 @@
         "SEMANTIC_SSA_BUILD_DEFAULT_BUDGET",
         "PASS_ID",
         "SYNTHETIC_UNKNOWN_STATE_KEY",
-        "FUNCTION_LEVEL_STATE_UNKNOWN_NODE_ID",
         "PHI_ORIGIN_BITSET_MAX_WORDS",
         "buildScalarSsa"
       ],
@@ -43903,7 +44035,7 @@
       "path": "js/semantics/ssa/contract.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 431,
+      "lines": 466,
       "dependencies": [
         "js/core/identity/index.js",
         "js/core/identity/origin.js",
@@ -43912,6 +44044,9 @@
       "functions": [
         "frozenCfgIndex",
         "semanticSsaVirtualEntryPredecessor",
+        "isStateUnknown",
+        "functionLevelStateEvidenceMissing",
+        "semanticSsaUnknownStatePrefix",
         "semanticSsaPhiPredecessors",
         "analyzeSemanticSsaDominance",
         "fail",
@@ -43946,6 +44081,9 @@
         "SEMANTIC_SSA_DEFINITION_KINDS",
         "SEMANTIC_SSA_DEFAULT_BUDGET",
         "semanticSsaVirtualEntryPredecessor",
+        "isStateUnknown",
+        "functionLevelStateEvidenceMissing",
+        "semanticSsaUnknownStatePrefix",
         "semanticSsaPhiPredecessors",
         "analyzeSemanticSsaDominance",
         "createSemanticSsaContract"
@@ -44059,7 +44197,7 @@
       "path": "js/semantics/ssa/validate.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 500,
+      "lines": 663,
       "dependencies": [
         "js/core/identity/index.js",
         "js/semantics/cfg/index.js",
@@ -44088,6 +44226,8 @@
         "validateControlProjection",
         "createLexicalMinPriorityQueue",
         "computeExpectedPhiBlocks",
+        "isInitialDefinition",
+        "validateStateFlow",
         "validateSemanticSsa"
       ],
       "classes": [],
@@ -44114,7 +44254,7 @@
       "path": "js/semantics/ssa/value-slice.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 219,
+      "lines": 293,
       "dependencies": [],
       "functions": [
         "buildDefUseMaps",
@@ -44321,7 +44461,7 @@
       "path": "js/state.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 110,
+      "lines": 134,
       "dependencies": [],
       "functions": [
         "defaultState",
@@ -44334,6 +44474,7 @@
       ],
       "constants": [
         "DEFAULTS",
+        "MAX_NOTIFICATION_PATCHES",
         "FORBIDDEN_STATE_KEYS",
         "PREF_KEY"
       ],
@@ -46385,7 +46526,7 @@
       "path": "js/symbolic/solver/tiered-worker-backend.js",
       "group": "symbolic",
       "sourceType": "module",
-      "lines": 345,
+      "lines": 346,
       "dependencies": [
         "js/symbolic/solver/backend.js",
         "js/symbolic/solver/limits.js",
@@ -46441,7 +46582,7 @@
       "path": "js/symbolic/solver/worker-backend.js",
       "group": "symbolic",
       "sourceType": "module",
-      "lines": 350,
+      "lines": 351,
       "dependencies": [
         "js/symbolic/solver/backend.js",
         "js/symbolic/solver/exhaustive-backend.js",
@@ -47184,7 +47325,7 @@
       "path": "js/symbols.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1160,
+      "lines": 1185,
       "dependencies": [],
       "functions": [
         "finiteListMax",
@@ -48145,7 +48286,7 @@
       "path": "js/targets/architecture/arm64/effects/barrier-options.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 93,
+      "lines": 95,
       "dependencies": [],
       "functions": [
         "frozenScopes",
@@ -48177,7 +48318,7 @@
       "path": "js/targets/architecture/arm64/effects/bti-guard-state.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 675,
+      "lines": 716,
       "dependencies": [
         "js/core/identity/index.js",
         "js/semantics/effects/index.js"
@@ -48211,6 +48352,7 @@
         "ARM64_BTI_PAGE_GUARD_STATE_ID",
         "ARM64_BTYPE_REGISTER_ID",
         "ARM64_BTYPE_PRODUCERS",
+        "ARM64_BTYPE_EXCEPTION_RETURNS",
         "ARM64_IMPLICIT_BTI_LANDING_MNEMONICS",
         "IMPLICIT_LANDING_PAD_KIND",
         "MAX_EVIDENCE_DEPTH"
@@ -48231,7 +48373,7 @@
       "path": "js/targets/architecture/arm64/effects/btype.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 246,
+      "lines": 247,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/arm64/effects/bti-guard-state.js"
@@ -48350,7 +48492,7 @@
       "path": "js/targets/architecture/arm64/effects/control.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 588,
+      "lines": 604,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/arm64/effects/btype.js",
@@ -48368,6 +48510,7 @@
         "directBranchDisplacementBits",
         "strictTargetInteger",
         "canonicalAbsoluteTarget64",
+        "arm64CondBranchWordMatchesMnemonic",
         "directTargetEvidenceCoherence",
         "directBranchEncodingStatus",
         "conditionalControlEffect",
@@ -48392,6 +48535,7 @@
         "TEST_BRANCH",
         "MIN_SIGNED_ADDRESS_64",
         "MAX_UNSIGNED_ADDRESS_64",
+        "ARM64_COND_BRANCH_CODE",
         "LEGACY_DIRECT_CALL_SYMBOL"
       ],
       "exports": [
@@ -48408,7 +48552,7 @@
       "path": "js/targets/architecture/arm64/effects/dispatcher.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 553,
+      "lines": 1032,
       "dependencies": [
         "js/targets/architecture/arm64/effects/bti-guard-state.js",
         "js/targets/architecture/arm64/effects/common.js",
@@ -48418,7 +48562,8 @@
         "js/targets/architecture/arm64/effects/integer.js",
         "js/targets/architecture/arm64/effects/memory.js",
         "js/targets/architecture/arm64/effects/simd.js",
-        "js/targets/architecture/arm64/effects/system.js"
+        "js/targets/architecture/arm64/effects/system.js",
+        "js/targets/architecture/arm64/encoding-word.js"
       ],
       "functions": [
         "validImm12WithOptionalLsl12",
@@ -48454,6 +48599,15 @@
         "structuredEncodingFailure",
         "normalizedInstruction",
         "normalizedContext",
+        "hasFpOrSimdOperand",
+        "matchesDataProcessingImmediateWord",
+        "matchesBranchExceptionSystemWord",
+        "matchesLoadStoreWord",
+        "matchesDataProcessingRegisterWord",
+        "matchesFpSimdWord",
+        "instructionWordMatchesDecode",
+        "instructionWordCoherenceFailure",
+        "finalizeLiftedEffects",
         "liftArm64MachineEffects",
         "arm64MachineEffectFamilies"
       ],
@@ -48489,6 +48643,15 @@
         "A64_PAGE_BYTES",
         "VALIDATORS_BY_MNEMONIC",
         "UNIQUE_FAMILY_BY_MNEMONIC",
+        "ARM64_COND_BRANCH_ALIASES",
+        "ARM64_HINT_MNEMONICS",
+        "ARM64_SYS_OP1_MNEMONICS",
+        "ARM64_PSTATE_MNEMONICS",
+        "ARM64_LOAD_SINGLE_UNSIGNED",
+        "ARM64_LOAD_SINGLE_SIGNED",
+        "ARM64_STORE_SINGLE",
+        "ARM64_SIMD_STRUCT_LOAD",
+        "ARM64_SIMD_STRUCT_STORE",
         "liftExact"
       ],
       "exports": [
@@ -48623,7 +48786,7 @@
       "path": "js/targets/architecture/arm64/effects/fp-core.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 637,
+      "lines": 764,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/arm64/effects/common.js"
@@ -48646,6 +48809,10 @@
         "appendRegisterRead",
         "appendNamedRegisterRead",
         "appendNamedRegisterWrite",
+        "nzcvFlagId",
+        "appendNzcvFlagReads",
+        "appendNzcvFlagWrites",
+        "appendConditionEvaluation",
         "appendDestinationWrite",
         "immediateValue",
         "decodeArm64FpImmediate",
@@ -48667,6 +48834,8 @@
         "FPCR",
         "FPSR",
         "NZCV",
+        "NZCV_FLAGS",
+        "ARM64_FP_COMPARE_RULES",
         "FP_ENV_INTRINSICS",
         "FP_COMPARE",
         "FP_BITWISE",
@@ -48775,7 +48944,7 @@
       "path": "js/targets/architecture/arm64/effects/index.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 212,
+      "lines": 229,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/arm64/effects/addressing.js",
@@ -48791,6 +48960,7 @@
         "rewriteIntrinsicRegisters",
         "decorateArm64SystemStateIdentity",
         "registerReadValue",
+        "oldNzcvValue",
         "isArm64FpAdvSimdBundle",
         "decorateArm64FpAdvSimdAccessTrapEffects",
         "decorateArm64FpExceptionTrapEffects",
@@ -48817,7 +48987,7 @@
       "path": "js/targets/architecture/arm64/effects/integer-core.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 419,
+      "lines": 428,
       "dependencies": [
         "js/targets/architecture/arm64/effects/common.js",
         "js/targets/architecture/arm64/effects/flags.js"
@@ -48860,7 +49030,7 @@
       "path": "js/targets/architecture/arm64/effects/integer.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 338,
+      "lines": 341,
       "dependencies": [
         "js/targets/architecture/arm64/effects/common.js",
         "js/targets/architecture/arm64/effects/integer-core.js"
@@ -48919,7 +49089,7 @@
       "path": "js/targets/architecture/arm64/effects/memory.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 827,
+      "lines": 840,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/arm64/effects/addressing.js",
@@ -49199,7 +49369,7 @@
       "path": "js/targets/architecture/arm64/effects/system.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 702,
+      "lines": 707,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/arm64/effects/barrier-options.js",
@@ -49270,6 +49440,7 @@
         "COMMON_READABLE_SYSREGS",
         "COMMON_WRITABLE_SYSREGS",
         "PSTATE_IMMEDIATE_CRM_DOMAINS",
+        "PSTATE_IMMEDIATE_ONLY_FIELDS",
         "ENVIRONMENT_REGISTERS",
         "ENVIRONMENT_SPACES",
         "ENVIRONMENT_STATE",
@@ -49291,12 +49462,13 @@
       "path": "js/targets/architecture/arm64/encoding-word.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 75,
+      "lines": 87,
       "dependencies": [],
       "functions": [
         "isByte",
         "fromBytes",
         "directWord",
+        "hasArm64EncodingWordEvidence",
         "arm64EncodingWord",
         "arm64DecodedEncodingWord"
       ],
@@ -49308,6 +49480,7 @@
       "exports": [
         "ARM64_ENCODING_WORD_CONTRACT_VERSION",
         "ARM64_INSTRUCTION_SIZE_BYTES",
+        "hasArm64EncodingWordEvidence",
         "arm64EncodingWord",
         "arm64DecodedEncodingWord"
       ],
@@ -49320,7 +49493,7 @@
       "path": "js/targets/architecture/arm64/hexsig-norm.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 217,
+      "lines": 227,
       "dependencies": [],
       "functions": [
         "readU32",
@@ -49356,7 +49529,7 @@
       "path": "js/targets/architecture/arm64/intra-slice-arm64.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 208,
+      "lines": 210,
       "dependencies": [],
       "functions": [
         "readU32",
@@ -49404,7 +49577,7 @@
       "path": "js/targets/architecture/arm64/mini-arm64-emu.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 2889,
+      "lines": 2908,
       "dependencies": [
         "js/core/hex-engine-wasm.js",
         "js/core/wasm-telemetry.js"
@@ -49506,7 +49679,7 @@
       "path": "js/targets/architecture/arm64/recovery-adapter.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 315,
+      "lines": 316,
       "dependencies": [],
       "functions": [
         "parseArm64Register",
@@ -49552,7 +49725,7 @@
       "path": "js/targets/architecture/arm64/thunk-patterns.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 192,
+      "lines": 190,
       "dependencies": [],
       "functions": [
         "readU32",
@@ -49586,7 +49759,7 @@
       "path": "js/targets/architecture/arm64e/effects-memory.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 399,
+      "lines": 401,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/arm64/effects/addressing.js",
@@ -49638,7 +49811,7 @@
       "path": "js/targets/architecture/arm64e/effects-pacm.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 280,
+      "lines": 290,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/arm64/encoding-word.js",
@@ -50600,22 +50773,38 @@
       "path": "js/targets/architecture/x86_64/effects/bit-manipulation.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 228,
+      "lines": 588,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/x86_64/effects/addressing.js",
         "js/targets/architecture/x86_64/effects/bit-scan.js",
-        "js/targets/architecture/x86_64/effects/common.js"
+        "js/targets/architecture/x86_64/effects/common.js",
+        "js/targets/architecture/x86_64/effects/flags.js"
       ],
       "functions": [
         "hasLock",
+        "isTrustedDecoded",
+        "stripPrefixes",
+        "readSourceOperand",
+        "liftPopcnt",
+        "liftZeroCount",
+        "liftRegisterBitTest",
+        "liftDoubleShift",
         "liftX86BitManipulationEffects"
       ],
       "classes": [],
       "constants": [
+        "DECODER_SEMANTIC",
+        "CAPSTONE_ABI",
+        "VALID_WIDTHS",
+        "LEGACY_PREFIXES",
         "BIT_MANIP_NAMES",
         "MEMORY_BIT_STRING_NAMES",
-        "PROVEN_GENERIC_BIT_MANIPULATION_FAMILIES"
+        "DOUBLE_SHIFT_NAMES",
+        "ZERO_COUNT_NAMES",
+        "PROVEN_GENERIC_BIT_MANIPULATION_FAMILIES",
+        "BIT_TEST_REG_OPCODES",
+        "BIT_TEST_IMM_REG_FIELDS"
       ],
       "exports": [
         "liftX86BitManipulationEffects"
@@ -50773,7 +50962,7 @@
       "path": "js/targets/architecture/x86_64/effects/extended-state-evex.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 311,
+      "lines": 344,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/x86_64/effects/common.js",
@@ -50792,6 +50981,7 @@
       ],
       "classes": [],
       "constants": [
+        "FOUR_REG_GROUP_EVEX_FAMILIES",
         "PROVEN_GENERIC_EVEX_FAMILIES"
       ],
       "exports": [
@@ -50884,7 +51074,7 @@
       "path": "js/targets/architecture/x86_64/effects/extended-state-x87.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 246,
+      "lines": 292,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/x86_64/effects/common.js",
@@ -50933,10 +51123,9 @@
       "path": "js/targets/architecture/x86_64/effects/extended-state.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 54,
+      "lines": 106,
       "dependencies": [
         "js/semantics/effects/index.js",
-        "js/targets/architecture/x86_64/effects/common.js",
         "js/targets/architecture/x86_64/effects/extended-state-evex.js",
         "js/targets/architecture/x86_64/effects/extended-state-helpers.js",
         "js/targets/architecture/x86_64/effects/extended-state-x87.js"
@@ -50944,6 +51133,7 @@
       "functions": [
         "dispatchX86ExtendedStateEffects",
         "liftX86ExtendedStateEffects",
+        "bundleWritesRegister",
         "integrateX86ExtendedStateAliases"
       ],
       "classes": [],
@@ -51082,7 +51272,7 @@
       "path": "js/targets/architecture/x86_64/effects/implicit-sign-extension.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 56,
+      "lines": 69,
       "dependencies": [
         "js/targets/architecture/x86_64/effects/common.js"
       ],
@@ -51165,7 +51355,7 @@
       "path": "js/targets/architecture/x86_64/effects/integer.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 426,
+      "lines": 438,
       "dependencies": [
         "js/targets/architecture/x86_64/effects/addressing.js",
         "js/targets/architecture/x86_64/effects/common.js",
@@ -51182,6 +51372,7 @@
         "physicalValueForViewWrite",
         "writeConditionalRegister",
         "liftX86IntegerEffects",
+        "hasLockPrefix",
         "liftX86LeaEffects"
       ],
       "classes": [],
@@ -51212,7 +51403,7 @@
       "path": "js/targets/architecture/x86_64/effects/memory.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 665,
+      "lines": 671,
       "dependencies": [
         "js/targets/architecture/x86_64/effects/addressing.js",
         "js/targets/architecture/x86_64/effects/common.js",
@@ -51349,7 +51540,7 @@
       "path": "js/targets/architecture/x86_64/effects/simd.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 191,
+      "lines": 193,
       "dependencies": [
         "js/targets/architecture/x86_64/effects/addressing.js",
         "js/targets/architecture/x86_64/effects/common.js",
@@ -51576,10 +51767,11 @@
       "path": "js/targets/architecture/x86_64/effects/terminal-residual.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 340,
+      "lines": 477,
       "dependencies": [
         "js/targets/architecture/x86_64/effects/addressing.js",
         "js/targets/architecture/x86_64/effects/common.js",
+        "js/targets/architecture/x86_64/effects/extended-state-helpers.js",
         "js/targets/architecture/x86_64/effects/simd.js"
       ],
       "functions": [
@@ -51593,6 +51785,8 @@
         "fpFault",
         "nullPrefixFixed",
         "liftNullPrefixFixed",
+        "liftPopfq",
+        "liftPtest",
         "liftHintNop",
         "memoryAddress",
         "addressRegisters",
@@ -51619,6 +51813,7 @@
         "SSP_STATE",
         "SHADOW_STACK_STATE",
         "NULL_LONG64_SEGMENT_PREFIXES",
+        "POPFQ_STATUS_FLAGS",
         "SIMPLE_FLAG",
         "STRING_IO_WIDTH",
         "WRSS_SPECS"
@@ -51635,7 +51830,7 @@
       "path": "js/targets/architecture/x86_64/effects/trusted-decoder-terminal.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 426,
+      "lines": 439,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/x86_64/effects/extended-state-helpers.js",
@@ -51687,7 +51882,7 @@
       "path": "js/targets/architecture/x86_64/effects/vector-general.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 201,
+      "lines": 281,
       "dependencies": [
         "js/semantics/effects/index.js",
         "js/targets/architecture/x86_64/effects/addressing.js",
@@ -51696,12 +51891,15 @@
       ],
       "functions": [
         "classifyVectorCategory",
+        "maskmovdquEncoding",
+        "liftMaskmovdqu",
         "liftX86VectorGeneralEffects"
       ],
       "classes": [],
       "constants": [
         "KNOWN_VECTOR_FAMILIES",
-        "PROVEN_GENERIC_VECTOR_FAMILIES"
+        "PROVEN_GENERIC_VECTOR_FAMILIES",
+        "SEGMENT_OVERRIDES"
       ],
       "exports": [
         "liftX86VectorGeneralEffects"
@@ -52158,7 +52356,7 @@
       "path": "js/tools-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 3073,
+      "lines": 3101,
       "dependencies": [
         "js/arm64.js",
         "js/core/wasm-telemetry.js",
@@ -52215,6 +52413,7 @@
         "confidenceMark",
         "pickType",
         "showStructRecover",
+        "visitSavedMembers",
         "showStructs",
         "showStructDetail",
         "showCxxClasses",
@@ -52430,7 +52629,7 @@
       "path": "js/types-legacy.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 568,
+      "lines": 617,
       "dependencies": [
         "js/decompiler/call-prototypes.js"
       ],
@@ -52525,7 +52724,7 @@
       "path": "js/ui.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 814,
+      "lines": 837,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/i18n.js",
@@ -52776,7 +52975,7 @@
       "path": "js/ui/beginner/patch-risk-advisor.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 616,
+      "lines": 619,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/i18n.js"
@@ -52827,7 +53026,7 @@
       "path": "js/ui/binexport2-writer.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 961,
+      "lines": 1010,
       "dependencies": [],
       "functions": [
         "parseUint64",
@@ -52902,7 +53101,7 @@
       "path": "js/ui/canonical-counts.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 115,
+      "lines": 117,
       "dependencies": [],
       "functions": [
         "toNonNegInt",
@@ -52948,7 +53147,7 @@
       "path": "js/ui/decompiler-provenance.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1393,
+      "lines": 1495,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/decompile.js",
@@ -53001,7 +53200,7 @@
       "path": "js/ui/dyld-runtime-navigation.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 216,
+      "lines": 226,
       "dependencies": [
         "js/binary/dyld-runtime.js",
         "js/core/wasm-telemetry.js",
@@ -53080,7 +53279,7 @@
       "path": "js/ui/explain/arm64-operands.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 414,
+      "lines": 425,
       "dependencies": [
         "js/i18n.js"
       ],
@@ -53136,7 +53335,7 @@
       "path": "js/ui/explorer-index.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 370,
+      "lines": 496,
       "dependencies": [
         "js/analysis/types/core/symbol-demangler.js",
         "js/core/wasm-telemetry.js"
@@ -53147,6 +53346,9 @@
         "attachQueryStatus",
         "queryFunctions",
         "sizeNumOf",
+        "toBigAddr",
+        "isAddrList",
+        "hasOutOfOrderLabel",
         "getFunctionSearchIndex",
         "normalizeAddrMap",
         "normalizeAddrSet",
@@ -53154,6 +53356,7 @@
         "matchRank",
         "compareAddrBig",
         "sortMatchedEntries",
+        "resolveAmbiguousLabel",
         "queryFunctionsFast",
         "stringIndexState",
         "normalizedStringRecord",
@@ -53182,7 +53385,7 @@
       "path": "js/ui/export-interop.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1617,
+      "lines": 1691,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/i18n.js",
@@ -53212,6 +53415,7 @@
         "validateDwarfSummaryJson",
         "extractDeltaBody",
         "normalizeCollectionEntries",
+        "cloneResumeSettings",
         "exportHexDbDeltaBundle",
         "validateHexDbDeltaBundle",
         "importHexDbDeltaBundle",
@@ -53361,7 +53565,7 @@
       "path": "js/ui/html-report-exporter.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 443,
+      "lines": 481,
       "dependencies": [],
       "functions": [
         "escapeHtml",
@@ -53379,6 +53583,8 @@
       "classes": [],
       "constants": [
         "DEFAULT_MAX_HTML_BYTES",
+        "MINIMAL_REPORT",
+        "MIN_HTML_REPORT_BYTES",
         "HTML_REPORT_CSP",
         "HTML_ESCAPE_MAP",
         "HTML_ESCAPE_RE",
@@ -53387,6 +53593,7 @@
       ],
       "exports": [
         "DEFAULT_MAX_HTML_BYTES",
+        "MIN_HTML_REPORT_BYTES",
         "HTML_REPORT_CSP",
         "escapeHtml",
         "utf8ByteLength",
@@ -53449,7 +53656,7 @@
       "path": "js/ui/inline-patch.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 264,
+      "lines": 273,
       "dependencies": [
         "js/i18n.js",
         "js/patch-arm64-asm.js",
@@ -53473,7 +53680,8 @@
         "openInlinePatch"
       ],
       "globals": [
-        "active"
+        "active",
+        "openSeq"
       ],
       "migrationStatus": "needs-review-host-layer",
       "testStatus": "untested"
@@ -53483,7 +53691,7 @@
       "path": "js/ui/investigation-report.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 260,
+      "lines": 271,
       "dependencies": [
         "js/analysis/library-code.js",
         "js/core/wasm-telemetry.js",
@@ -53584,13 +53792,15 @@
       "path": "js/ui/manual-recovery-popover.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 904,
+      "lines": 933,
       "dependencies": [
-        "js/i18n.js"
+        "js/i18n.js",
+        "js/ui/type-edit-popover.js"
       ],
       "functions": [
         "parseVa",
         "toHexVa",
+        "strictSafeInt",
         "validateManualSegment",
         "validateFuncChunk",
         "classifyAbiLocation",
@@ -53706,7 +53916,7 @@
       "path": "js/ui/numeric-pattern.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 24,
+      "lines": 29,
       "dependencies": [],
       "functions": [
         "numberPattern"
@@ -53725,9 +53935,10 @@
       "path": "js/ui/omnibox-dispatch.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 681,
+      "lines": 698,
       "dependencies": [
         "js/ai/interaction/omnibox.js",
+        "js/format.js",
         "js/goalc.js"
       ],
       "functions": [
@@ -53879,7 +54090,7 @@
       "path": "js/ui/panels/function-analysis.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 632,
+      "lines": 640,
       "dependencies": [
         "js/decompile.js",
         "js/format.js",
@@ -53957,7 +54168,7 @@
       "path": "js/ui/panels/investigation.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 722,
+      "lines": 747,
       "dependencies": [
         "js/analysis/investigation-service.js",
         "js/analysis/pinpoint-evidence-store.js",
@@ -54022,7 +54233,7 @@
       "path": "js/ui/panels/navigation.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 956,
+      "lines": 959,
       "dependencies": [
         "js/core/wasm-telemetry.js",
         "js/format.js",
@@ -54089,7 +54300,7 @@
       "path": "js/ui/panels/search.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 761,
+      "lines": 899,
       "dependencies": [
         "js/ai/interaction/omnibox.js",
         "js/core/wasm-telemetry.js",
@@ -54104,6 +54315,9 @@
       "functions": [
         "showCodeRoute",
         "isAbort",
+        "toBigIntStrict",
+        "formatAddrSub",
+        "formatOffsetSub",
         "collectFunctions",
         "collectStrings",
         "syncAutoReportWasm",
@@ -54164,7 +54378,7 @@
       "path": "js/ui/patch-studio-model.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 246,
+      "lines": 247,
       "dependencies": [
         "js/arm64.js",
         "js/i18n.js",
@@ -54204,7 +54418,7 @@
       "path": "js/ui/pinpoint-runtime.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 703,
+      "lines": 722,
       "dependencies": [
         "js/analyze.js",
         "js/backend.js",
@@ -54328,7 +54542,7 @@
       "path": "js/ui/product-base.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 7282,
+      "lines": 7334,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/ai/interaction/omnibox.js",
@@ -54396,6 +54610,7 @@
         "safeNonNegativeBigInt",
         "addressText",
         "functionName",
+        "toBigIntStrict",
         "isFunctionStart",
         "bookmarkLabel",
         "openAddressTarget",
@@ -54446,6 +54661,8 @@
         "matchingFunctionItems",
         "sectionItems",
         "stringItems",
+        "snapshotCollection",
+        "matchesCollectionSnapshot",
         "invalidateClassEntitiesCache",
         "getClassEntities",
         "classItems",
@@ -54687,7 +54904,7 @@
       "path": "js/ui/product-results.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 319,
+      "lines": 327,
       "dependencies": [
         "js/analysis/query/product-surface.js",
         "js/format.js",
@@ -54782,7 +54999,7 @@
       "path": "js/ui/router.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 407,
+      "lines": 528,
       "dependencies": [
         "js/core/wasm-telemetry.js"
       ],
@@ -54858,7 +55075,7 @@
       "path": "js/ui/slice-panel.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 485,
+      "lines": 508,
       "dependencies": [
         "js/i18n.js"
       ],
@@ -54892,7 +55109,7 @@
       "path": "js/ui/tools/globals.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 171,
+      "lines": 182,
       "dependencies": [
         "js/analysis/global-ref-stats.js",
         "js/format.js",
@@ -54905,6 +55122,7 @@
         "worseGlobal",
         "boundedTopGlobals",
         "namedReferenceCount",
+        "exactGlobalAddress",
         "mergeGlobals",
         "renderRows",
         "showGlobals"
@@ -54924,11 +55142,13 @@
       "path": "js/ui/type-edit-popover.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 1088,
+      "lines": 1133,
       "dependencies": [
+        "js/analysis/common/v6-auto-contracts.js",
         "js/i18n.js"
       ],
       "functions": [
+        "canonicalizeVa",
         "normalizeSpaces",
         "checkBalancedDelimiters",
         "canonicalPhysicalReg",
@@ -54961,6 +55181,7 @@
         "MAX_SLOT_VALUE_LEN",
         "DEFAULT_DEBOUNCE_MS",
         "TARGET_KINDS",
+        "canonicalPhysicalReg",
         "validateCTypeSyntax",
         "buildNotesTypeSlots",
         "createTypeEditPopoverController",
@@ -54975,7 +55196,7 @@
       "path": "js/ui/v6-workbench-bridge.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 4200,
+      "lines": 4301,
       "dependencies": [
         "js/analysis/common/v6-auto-contracts.js",
         "js/analysis/cxx/stl-pattern-recognizer.js",
@@ -55070,7 +55291,7 @@
       "path": "js/ui/view-sync.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 72,
+      "lines": 73,
       "dependencies": [],
       "functions": [
         "toBig",
@@ -55098,7 +55319,7 @@
       "path": "js/ui/viewer-gesture-guard.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 62,
+      "lines": 79,
       "dependencies": [],
       "functions": [
         "installViewerDragReturnGuard"
@@ -56589,7 +56810,7 @@
       "path": "js/userscript/protected-workers.js",
       "group": "userscript",
       "sourceType": "module",
-      "lines": 239,
+      "lines": 247,
       "dependencies": [
         ".runtime-build/embedded-assets.js",
         "js/userscript/runtime-host-location.js"
@@ -56786,7 +57007,7 @@
       "path": "js/userscript/worker-assets.js",
       "group": "userscript",
       "sourceType": "module",
-      "lines": 170,
+      "lines": 359,
       "dependencies": [
         "js/userscript/network.js"
       ],
@@ -56794,6 +57015,7 @@
         "prepareUserscriptWorkers",
         "revokeBlobURLs",
         "installWorkerOverride",
+        "findImportScriptsCalls",
         "inlineImportScripts",
         "resolveLogical",
         "logicalPath",
@@ -57048,7 +57270,7 @@
       "path": "js/vendors.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 706,
+      "lines": 708,
       "dependencies": [],
       "functions": [
         "swiftModuleOf",
@@ -57146,7 +57368,7 @@
       "path": "js/viewer.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1545,
+      "lines": 1581,
       "dependencies": [
         "js/backend.js",
         "js/core/wasm-telemetry.js",
@@ -57223,7 +57445,7 @@
       "path": "js/viewer/variable-instruction-index.js",
       "group": "viewer",
       "sourceType": "module",
-      "lines": 474,
+      "lines": 479,
       "dependencies": [],
       "functions": [
         "abortError",
@@ -57270,7 +57492,7 @@
       "path": "js/words.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1058,
+      "lines": 1142,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -57285,7 +57507,7 @@
       "path": "js/worker-budget.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 92,
+      "lines": 107,
       "dependencies": [],
       "functions": [],
       "classes": [],
@@ -57300,7 +57522,7 @@
       "path": "js/worker-data-in-code-fix.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 342,
+      "lines": 365,
       "dependencies": [],
       "functions": [
         "__dicRanges",
@@ -57395,7 +57617,7 @@
       "path": "js/worker-kind-fix.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 77,
+      "lines": 79,
       "dependencies": [],
       "functions": [
         "__crossBinaryExactKind"
@@ -57414,7 +57636,7 @@
       "path": "js/worker-legacy.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 3693,
+      "lines": 3753,
       "dependencies": [],
       "functions": [
         "requestKey",
@@ -57436,6 +57658,7 @@
         "num",
         "readRange",
         "getBlock",
+        "restoreOpen",
         "openFile",
         "readObjectRelocationsForSlice",
         "readSlice",
@@ -57557,6 +57780,9 @@
         "cs",
         "csError",
         "currentEpoch",
+        "committedEpoch",
+        "stagedOpen",
+        "latestOpen",
         "openChain",
         "csPromise",
         "_swiftModulesPromise"
@@ -57606,7 +57832,7 @@
       "path": "js/worker-xref-memory-fix.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 246,
+      "lines": 248,
       "dependencies": [],
       "functions": [
         "__programStringRanges",
@@ -57660,7 +57886,7 @@
       "path": "js/workspace.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1024,
+      "lines": 1031,
       "dependencies": [
         "js/ai/session-core/index.js",
         "js/backend.js",
