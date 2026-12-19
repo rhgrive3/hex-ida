@@ -103,6 +103,50 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
     }
   }
 
+  // Validate suiteHost references after all registries are loaded so entry order cannot hide errors.
+  const entriesByPath = new Map();
+  for (const reg of regs) {
+    for (const entry of reg.tests) {
+      const p = String(entry?.path || '');
+      if (p && !entriesByPath.has(p)) entriesByPath.set(p, { entry, file: reg.file });
+    }
+  }
+  const stripJsComments = (src) => src.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
+  const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  for (const reg of regs) {
+    for (const entry of reg.tests) {
+      if (entry.suiteHost === undefined) continue;
+      const p = String(entry?.path || '');
+      const host = entry.suiteHost;
+      if (entry.runner !== 'node-script') {
+        invalidEntries.push(`${reg.file}:${p}: suiteHost is only supported for runner "node-script"`);
+      } else if (typeof host !== 'string' || !host || host === p) {
+        invalidEntries.push(`${reg.file}:${p}: suiteHost must be a different non-empty registered test path`);
+      } else if (path.posix.dirname(host) !== path.posix.dirname(p)) {
+        invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" must live in the same directory`);
+      } else {
+        const hostRec = entriesByPath.get(host);
+        const hostAbs = path.join(repoRoot, host);
+        if (!hostRec || !fs.existsSync(hostAbs)) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" must exist and be registered`);
+        } else if (hostRec.entry.runner !== 'node-script') {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" must use runner "node-script"`);
+        } else if (hostRec.entry.lane !== entry.lane) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" lane "${hostRec.entry.lane}" must match "${entry.lane}"`);
+        } else if (hostRec.entry.suiteHost !== undefined) {
+          invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" cannot chain to another suiteHost`);
+        } else {
+          const base = escapeRegExp(path.posix.basename(p));
+          const hostSrc = stripJsComments(fs.readFileSync(hostAbs, 'utf8'));
+          const importRe = new RegExp(`(?:\\bimport\\s*\\(\\s*['"]\\./${base}['"]\\s*\\)|\\bfrom\\s+['"]\\./${base}['"])`);
+          if (!importRe.test(hostSrc)) {
+            invalidEntries.push(`${reg.file}:${p}: suiteHost "${host}" does not import ./${path.posix.basename(p)}`);
+          }
+        }
+      }
+    }
+  }
+
   const unregistered = discovered.filter((f) => !seen.has(f));
   const resolvedBaselinePath = baselinePath || path.join(repoRoot, BASELINE_REL);
   let baselineCount = 0;

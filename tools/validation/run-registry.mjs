@@ -448,6 +448,12 @@ export async function runRegistry({
     let detail;
     if (entry.knownFailing && isKnownFailingExpired(entry.knownFailing, now) && dryRun) {
       detail = { status: 'expired-known-failing', expires: entry.knownFailing.expires || '(missing)' };
+    } else if (entry.suiteHost) {
+      // WO-2 lane1: non-standalone sub-modules validated by test-registry-check.mjs
+      // execute inside their registered same-lane suiteHost entry.
+      detail = entry.knownFailing && isKnownFailingExpired(entry.knownFailing, now)
+        ? { status: 'expired-known-failing', expires: entry.knownFailing.expires || '(missing)' }
+        : { status: 'skipped', reason: `SKIP[suiteHost:${entry.suiteHost}]` };
     } else if (!needCheck.ok) {
       // Expired known-failing deadlines still fail even when prerequisites are absent.
       detail = entry.knownFailing && isKnownFailingExpired(entry.knownFailing, now)
@@ -543,7 +549,7 @@ export async function runRegistry({
   const pathCounts = new Map();
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
   const eligible = (e) => {
-    if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial
+    if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
         || (Array.isArray(e.nodeFlags) && e.nodeFlags.length > 0)
         || pathCounts.get(e.path) !== 1
         || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;

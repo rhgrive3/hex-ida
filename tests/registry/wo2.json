@@ -31,12 +31,6 @@
       "path": "tests/auth/build-acceptance.mjs",
       "runner": "node-script",
       "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-2",
-        "expires": "2026-12-17",
-        "firstError": "Error: ENOENT: no such file or directory, open .runtime-build/standard-runtime.metafile.json (needs npm run userscript:build first; passes only when another test built it earlier)"
-      },
       "serial": true,
       "needs": [
         "userscript-build"
@@ -984,12 +978,6 @@
       "path": "tests/userscript-host.mjs",
       "runner": "node-script",
       "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-2",
-        "expires": "2026-12-17",
-        "firstError": "Error [ERR_MODULE_NOT_FOUND]: Cannot find module .runtime-build/runtime-secrets.js (needs npm run userscript:build first; passes only when another test built it earlier)"
-      },
       "serial": true,
       "needs": [
         "userscript-build"

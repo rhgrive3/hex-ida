@@ -847,3 +847,95 @@ test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring s
     assert.ok(pushSection.includes(requiredPath), `push.paths missing ${requiredPath}`);
   }
 });
+
+test('WO-2 lane1: suiteHost validation fails closed and preserves expired knownFailing checks', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-suitehost-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'tests/registry'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'tests/group'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'tests/group/host.mjs'), '// host\nawait import(\'./sub.test.mjs\');\n');
+    fs.writeFileSync(path.join(tmp, 'tests/group/sub.test.mjs'), 'import assert from "node:assert"; assert.ok(true);\n');
+    fs.writeFileSync(path.join(tmp, 'tests/group/other.mjs'), '// import("./sub.test.mjs");\n');
+    fs.writeFileSync(path.join(tmp, 'tests/other.mjs'), 'await import("./group/sub.test.mjs");\n');
+    const writeReg = (tests) => fs.writeFileSync(
+      path.join(tmp, 'tests/registry/test.json'),
+      JSON.stringify({ owner: 'TEST', tests }),
+    );
+
+    // Reject commented-out fake import
+    writeReg([
+      { path: 'tests/group/other.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/other.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /does not import/);
+
+    // Reject cross-directory host
+    writeReg([
+      { path: 'tests/other.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/other.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /same directory/);
+
+    // Reject lane mismatch
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-full' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /must match/);
+
+    // Reject unregistered host
+    writeReg([
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /must exist and be registered/);
+
+    // Reject self-reference and non-node-script runner
+    writeReg([
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/sub.test.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /different/);
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-test', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /only supported for runner/);
+
+    // Reject chained suiteHost
+    fs.writeFileSync(path.join(tmp, 'tests/group/leaf.mjs'), 'await import("./host.mjs");\n');
+    writeReg([
+      { path: 'tests/group/leaf.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/leaf.mjs' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /cannot chain/);
+
+    // Valid suiteHost passes checkTestRegistry and skips sub-module while running host.
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+    const runRes = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', jobs: 1, timeoutMs: 15_000 });
+    assert.equal(runRes.failed, 0);
+    assert.equal(runRes.passed, 1);
+    assert.equal(runRes.skipped, 1);
+    assert.equal(runRes.details.find((d) => d.path === 'tests/group/sub.test.mjs')?.reason, 'SKIP[suiteHost:tests/group/host.mjs]');
+
+    // Expired knownFailing must still fail even when suiteHost is set.
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast' },
+      {
+        path: 'tests/group/sub.test.mjs',
+        runner: 'node-script',
+        lane: 'pr-fast',
+        suiteHost: 'tests/group/host.mjs',
+        knownFailing: { reason: 'old', owner: 'TEST', expires: '2020-01-01' },
+      },
+    ]);
+    const expRes = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', jobs: 1, timeoutMs: 15_000 });
+    assert.equal(expRes.expiredKnownFailing, 1);
+    assert.equal(expRes.failed, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
