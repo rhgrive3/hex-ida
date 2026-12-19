@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const CYCLES_TEST = path.join(REPO_ROOT, 'tools/validation/migration-acceptance/cycles.test.mjs');
 
-test('lane2-cycles-001: retired cycle groups stay acyclic and only decompiler SCC remains', () => {
+test('lane2-cycles-001: retired groups stay acyclic as remaining cycles are removed', () => {
   const childEnv = { ...process.env };
   delete childEnv.NODE_TEST_CONTEXT;
   const res = spawnSync(
@@ -18,17 +18,41 @@ test('lane2-cycles-001: retired cycle groups stay acyclic and only decompiler SC
   );
   assert.equal(res.error ?? null, null, `unexpected spawn error: ${res.error}`);
   assert.equal(res.signal ?? null, null, `unexpected signal: ${res.signal}`);
-  const out = `${res.stdout || ''}${res.stderr || ''}`;
+  assertCycleReport(res.stdout, res.status);
+});
+
+// #10091: an all-green graph used to fail this wrapper. Keep the eight
+// checks mandatory and permit only the existing decompiler SCC failure.
+function assertCycleReport(out, status) {
+  assert.match(out, /^ok \d+ - module graph detects a cycle through a re-export and side-effect import$/m);
   for (const name of ['panels', 'macho', 'scheduler', 'arm64e', 'taint']) {
     assert.match(out, new RegExp(`^ok \\d+ - cycle retirement ${name}$`, 'm'), `expected ${name} cycle to be retired:\n${out}`);
   }
-  assert.match(out, /^ok \d+ - migration adds no new or expanded cyclic group$/m, `unexpected new/expanded cycle:\n${out}`);
+  assert.match(out, /^ok \d+ - migration adds no new or expanded cyclic group$/m);
   const failures = out.match(/^not ok \d+ - .+$/gm) || [];
-  assert.equal(failures.length, 1, `expected only decompiler SCC to remain failing, got:\n${failures.join('\n')}`);
-  assert.match(failures[0], /^not ok \d+ - cycle retirement decompiler$/);
-  assert.match(out, /^# pass 7$/m, `expected exactly 7 passing subtests:\n${out}`);
-  assert.match(out, /^# fail 1$/m, `expected exactly 1 failing subtest:\n${out}`);
-  assert.equal(res.status, 1, `expected exit status 1 solely from remaining decompiler SCC, got ${res.status}`);
+  assert.ok(failures.length <= 1, failures.join('\n'));
+  if (failures.length) assert.match(failures[0], /^not ok \d+ - cycle retirement decompiler$/);
+  else assert.match(out, /^ok \d+ - cycle retirement decompiler$/m);
+  assert.match(out, /^# tests 8$/m);
+  assert.match(out, new RegExp(`^# pass ${8 - failures.length}$`, 'm'));
+  assert.match(out, new RegExp(`^# fail ${failures.length}$`, 'm'));
+  assert.equal(status, failures.length);
+}
+
+test('#10091 accepts complete retirement and rejects missing or regressed cycle checks', () => {
+  const green = [
+    'ok 1 - module graph detects a cycle through a re-export and side-effect import',
+    ...['decompiler', 'panels', 'macho', 'scheduler', 'arm64e', 'taint']
+      .map((name, i) => `ok ${i + 2} - cycle retirement ${name}`),
+    'ok 8 - migration adds no new or expanded cyclic group',
+    '# tests 8', '# pass 8', '# fail 0',
+  ].join('\n');
+  assert.doesNotThrow(() => assertCycleReport(green, 0));
+  assert.throws(() => assertCycleReport(green, 1));
+  assert.throws(() => assertCycleReport(green.replace('ok 2 - cycle retirement decompiler', ''), 0));
+  const red = green.replace('# pass 8', '# pass 7').replace('# fail 0', '# fail 1');
+  assert.doesNotThrow(() => assertCycleReport(red.replace('ok 2', 'not ok 2'), 1));
+  assert.throws(() => assertCycleReport(red.replace('ok 3', 'not ok 3'), 1));
 });
 
 test('lane2-macho-no-global-hook: apple/knowledge.js and dyld-cache.js expose no mutable authority hook or Set', () => {
