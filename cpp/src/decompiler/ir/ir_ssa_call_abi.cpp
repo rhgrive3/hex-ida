@@ -6407,9 +6407,35 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         // Tailcalls tear down the frame before branching, so X8 cannot point into stack_frame.
         if (is_tail) return 0u;
         const int64_t off = sp.offset_of(snap->gp[8]);
-        if (off < base || off >= -save_bytes) return 0u;
-        plan[c].has_x8_off = true;
-        plan[c].x8_off = off;
+        // #10016 (2079, test_resume_spilled_entry_sp_x8): a live
+        // add x8, x29, #16 saved to a local slot before the first BL
+        // passes entry SP itself. Mirror its SSA value, never classify
+        // caller memory as a local result buffer. The verified spill sets
+        // no_caller_stack=false, so plan_resumes_x8_general forbids extra
+        // spill space and stack_frame + fsize remains exactly entry SP.
+        const uint32_t x8 = snap->gp[8];
+        if (off == 0 && !no_caller_stack && c == 0u && v.block == 0u &&
+            v.op == OP_CALL && x8 < id && fn.insts[x8].block == v.block &&
+            !fn.insts[x8].dead && fn.insts[x8].op == OP_ADD &&
+            fn.insts[x8].width == 64u && !has_call_clobber_dep(x8)) {
+          bool local_spill = false;
+          for (uint32_t j = x8 + 1u; j < id; ++j) {
+            const auto& store = fn.insts[j];
+            if (store.block == v.block && !store.dead && store.op == OP_MEM_STORE &&
+                store.src1 == x8 && store.mem_bytes == 8u && sp.has_offset(store.src0) &&
+                sp.offset_of(store.src0) >= base && sp.offset_of(store.src0) <= -save_bytes - 8) {
+              local_spill = true;
+              break;
+            }
+          }
+          if (!local_spill) return 0u;
+          plan[c].has_x8_val = true;
+          plan[c].x8_val = x8;
+        } else {
+          if (off < base || off >= -save_bytes) return 0u;
+          plan[c].has_x8_off = true;
+          plan[c].x8_off = off;
+        }
       } else if (site.indirect_result_unknown &&
                  (is_tail || sp.is_derived(snap->gp[8]) || has_call_clobber_dep(snap->gp[8]))) {
         // Fail closed on tailcall, SP-derived, or clobber-dependent unknown indirect result.

@@ -17940,7 +17940,65 @@ static void test_r17_role_d_two_call_icall_rfg() {
   }
 }
 
+// #10016, R18: reduced from corpus 2079. AAPCS64 caller-stack cursor
+// shared by the first call's X8 and a later X3, via a local [sp,#8] spill.
+static void test_resume_spilled_entry_sp_x8() {
+  uint32_t words[] = {
+      enc_sub_sp(64u),
+      enc_stp_x_off(22u, 21u, 31u, 16u),
+      enc_stp_x_off(20u, 19u, 31u, 32u),
+      enc_stp_x_off(29u, 30u, 31u, 48u),
+      enc_add_x_sp(29u, 48u),
+      0xaa0203e0u,                 // mov x0, x2
+      0x910043a8u,                 // add x8, x29, #16 == entry_sp
+      enc_str_x_sp(8u, 8u),        // str x8, [sp, #8]
+      0xd00073b5u, 0xf94256b3u,    // adrp x21, ...; ldr x19, [x21, #1192]
+      enc_bl(256), 0xaa0003f4u, 0xaa1303e0u, enc_bl(512),
+      enc_ldr_x_sp(3u, 8u),        // reload the cursor after two calls
+      0xaa1403e2u, enc_bl(768),
+      enc_ldp_x_off(29u, 30u, 31u, 48u),
+      enc_ldp_x_off(20u, 19u, 31u, 32u),
+      enc_ldp_x_off(22u, 21u, 31u, 16u),
+      enc_add_sp(64u), enc_ret(),
+  };
+  auto run = [&](IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = 0x100000000ULL;
+    in.name = "cursor_bridge";
+    in.name_len = std::strlen(in.name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+  IrV2Result r{};
+  CHECK(run(IrV2OutputIntent::Recompile, r) == HEX_OK && r.text && r.validate.ok);
+  CHECK(std::strstr(r.text, "hex_bank[8] = (uint64_t)(stack_frame + 64);"));
+  CHECK(std::strstr(r.text, " - 56) = (uint64_t)(stack_frame + 64);"));
+  CHECK(std::strstr(r.text, "hex_bank[3] = "));
+  CHECK(!std::strstr(r.text, "sub sp, sp, #16\\n")); // no spill extension above the frame
+  IrV2Result display{};
+  CHECK(run(IrV2OutputIntent::Display, display) == HEX_OK && display.text &&
+        !std::strstr(display.text, "hex_resume_"));
+  for (uint32_t add : {0x910023a8u, 0x910063a8u}) { // saved LR, entry_sp + 8
+    words[6] = add;
+    IrV2Result neg{};
+    CHECK(run(IrV2OutputIntent::Recompile, neg) == HEX_ERR_UNSUPPORTED && !neg.validate.ok);
+  }
+  words[6] = 0x910043a8u;
+  for (uint32_t store : {enc_str_x_sp(0u, 8u), 0xb9000be8u}) { // wrong source, truncated W8
+    words[7] = store;
+    IrV2Result neg{};
+    CHECK(run(IrV2OutputIntent::Recompile, neg) == HEX_ERR_UNSUPPORTED && !neg.validate.ok);
+  }
+}
+
 int main() {
+  test_resume_spilled_entry_sp_x8();
   test_stack_arg_and_x8_cooccurrence_boundaries();
   test_x8_tail_result_only();
   test_x8_spill_paths();
