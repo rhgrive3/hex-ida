@@ -6731,12 +6731,6 @@
       "path": "tests/machine-effects/issue-6079-vblendmx-blend-category.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -6760,12 +6754,6 @@
       "path": "tests/machine-effects/issue-6133-x87-terminal-family-authority.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -6774,12 +6762,6 @@
       "path": "tests/machine-effects/issue-6133-x87-trusted-terminal-domain.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -6958,12 +6940,6 @@
       "path": "tests/machine-effects/x86-address-ir.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -6997,12 +6973,6 @@
       "path": "tests/machine-effects/x86-evex-provenance-category-regression.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -7026,12 +6996,6 @@
       "path": "tests/machine-effects/x86-long64-closure-matrix.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -7050,12 +7014,6 @@
       "path": "tests/machine-effects/x86-long64-extended-state.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -7069,12 +7027,6 @@
       "path": "tests/machine-effects/x86-long64-fp-denominator.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -7098,12 +7050,6 @@
       "path": "tests/machine-effects/x86-long64-simd-denominator.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -7122,12 +7068,6 @@
       "path": "tests/machine-effects/x86-random.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
@@ -12669,12 +12609,6 @@
       "path": "tests/phase6/effects/issue-6133-x87-trusted-terminal-domain.test.mjs",
       "runner": "node-script",
       "lane": "browser",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "COMMON",
-        "expires": "2026-12-17",
-        "firstError": "name: 'Error'"
-      },
       "needs": [
         "playwright"
       ]
