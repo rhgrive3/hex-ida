@@ -1,23 +1,23 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-19T09:29:19.000Z",
-  "baseCommit": "90a936a52844",
+  "generatedAt": "2026-12-19T12:29:35.000Z",
+  "baseCommit": "3759dfe70d36",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "8c7e2e9f926ed88cbc1d3752fabc2e5763fb29895e61ad4d8f43fd826787340e",
+    "sourceFingerprint": "61897d78b9104b3e2b87b12dec8d153b978233c2346728aca7c13afb318d405a",
     "artifactBlobs": {
-      "wasm/hex_engine.wasm": "3761be81f3c653c975ad30ab5877786005788643",
-      "js/core/hex-engine-wasm.js": "11fa850d8ec9ab0fb50bf9293ed20ef4c1d0dde9",
-      "userscript/hex.user.template.js": "9eea35067f3ceb61d99533fbfe1558a267e2c30f",
-      "userscript/release-version.json": "066eeff0deaff4f21f530334ebd3b1dd1e8c4153"
+      "wasm/hex_engine.wasm": "a411cab9ccf2feb01fcee0b1f5aa1f09bc9470d9",
+      "js/core/hex-engine-wasm.js": "1d1a0c532d624813b7a0f101627f533fc3ce84a6",
+      "userscript/hex.user.template.js": "e874b106ac0a992b1333db8fdeda8500f329c63a",
+      "userscript/release-version.json": "2191deb0879d2f59b5e6dec7aef1458ece9526fa"
     }
   },
   "summary": {
     "totalFiles": 1212,
-    "totalLines": 586478,
-    "totalFunctions": 15629,
+    "totalLines": 586598,
+    "totalFunctions": 15631,
     "totalClasses": 319,
-    "totalConstants": 7427,
+    "totalConstants": 7428,
     "totalExports": 7202,
     "totalGlobals": 219,
     "parseErrors": 0,
@@ -54,8 +54,8 @@
       },
       "analysis": {
         "files": 218,
-        "lines": 106719,
-        "functions": 2433,
+        "lines": 106800,
+        "functions": 2434,
         "classes": 60
       },
       "apple": {
@@ -102,8 +102,8 @@
       },
       "core": {
         "files": 57,
-        "lines": 23359,
-        "functions": 546,
+        "lines": 23398,
+        "functions": 547,
         "classes": 26
       },
       "debug": {
@@ -10793,7 +10793,7 @@
       "path": "js/analysis/query/translation-unit.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 3134,
+      "lines": 3215,
       "dependencies": [
         "js/decompiler/c-output-closure.js",
         "js/decompiler/rendered-globals.js"
@@ -10855,6 +10855,7 @@
         "hasRawObjcMessageSyntax",
         "identifierIsCovered",
         "bodyEligibilityContext",
+        "arm64EntryContext",
         "faithfulBodyEligibility",
         "emittedFunctionAlias",
         "syntaxOnlyFunctionSource",
@@ -10907,7 +10908,8 @@
         "DECL_EXCLUDED_BASE_TYPES",
         "UNION_BITCAST_PREFIX",
         "FIXED_TYPELIKE_OPERATORS",
-        "ARGUMENTS_UNKNOWN"
+        "ARGUMENTS_UNKNOWN",
+        "ARM64_ENTRY_DECL"
       ],
       "exports": [
         "buildCTranslationUnit",
@@ -22118,7 +22120,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 10181,
+      "lines": 10220,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -22210,6 +22212,7 @@
         "parseAddressBigIntForUserCtx",
         "writeUtf8ToScratch",
         "syncUserContextToWasm",
+        "directArm64Targets",
         "wasmDecompileArm64Function",
         "allocEngineScratch",
         "resetEngineScratch",
