@@ -1079,6 +1079,48 @@ static void test_unprototyped_args_preserve_q_candidate() {
   CHECK(res.text != nullptr && std::strstr(res.text, "hex_vec128_t") != nullptr);
 }
 
+// #9993 review 4988092434: a known GP aggregate result still needs a
+// return plan when the arguments are inferred. Only X0 is used, so the
+// two-word case cannot reconstruct the aggregate from both X0 and X1.
+static void test_gp_return_only_unplanned_aggregate() {
+  const uint32_t prog[] = {enc_movz_x(0u, 7u), enc_bl(16), 0x91000400u, enc_ret()}; // add x0,x0,#1
+  const MemberDesc members[] = {
+      {"uint64_t", 64u, 8u, 0u, 8u, nullptr, 0u, 0u, 0u},
+      {"uint64_t", 64u, 8u, 8u, 8u, nullptr, 0u, 0u, 0u},
+  };
+  for (uint32_t words : {1u, 2u}) {
+    CallPrototype proto{};
+    proto.has_return = true;
+    proto.fixed_param_count = -1;
+    proto.ret.type_name = words == 1u ? "struct One" : "struct Pair";
+    proto.ret.bits = 64u * words;
+    proto.ret.bytes = 8u * words;
+    proto.ret.alignment = 8u;
+    proto.ret.has_explicit_bytes = true;
+    proto.ret.is_aggregate = TriBool::TRUE_VAL;
+    proto.ret.has_layout = true;
+    proto.ret.members = members;
+    proto.ret.member_count = words;
+    SsaCallProtoLookup lookup{resolve_fixed, &proto};
+    hex::Arena ssa, sites;
+    ssa.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    sites.init_fixed(g_site_buf, sizeof(g_site_buf));
+    SsaBuildOptions opts{};
+    opts.preserve_unprototyped_call_args = true;
+    SsaFunction fn{};
+    CHECK(build_and_optimize_arm64_ssa(ssa, prog, 4u, kBase, &opts, &fn) == HEX_OK);
+    SsaCallAbiTable table{};
+    CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::AAPCS64, &lookup, sites, &table) == HEX_OK);
+    CHECK(table.count == 1u);
+    const auto& site = table.sites[0];
+    CHECK(site.has_proto && !site.has_arg_proto() && site.gp_return_only);
+    CHECK(site.abi.ret.is_aggregate && site.abi.ret.reg_count == words);
+    const auto strict = decompile_words(prog, 4u, "gp_struct", HEX_ERR_UNSUPPORTED,
+                                        IrV2OutputIntent::Recompile, &lookup);
+    CHECK(!strict.validate.ok && strict.validate.unhandled_op_count > 0u);
+  }
+}
+
 // #9993 review 4987848667. A declaration for X0 or X0:X1 alone says
 // nothing about whether the callee needs the unresolved vector argument.
 static void check_gp_return_only_simd_gap(const uint32_t* prog, uint32_t count, uint64_t target) {
@@ -1817,6 +1859,7 @@ int main() {
   test_display_post_call_scalar();
   test_display_post_call_vec128_q();
   test_display_narrowed_unprototyped_wide_simd_arg();
+  test_gp_return_only_unplanned_aggregate();
   test_missing_wide_candidate_at_join();
   test_unprototyped_call_may_read_saved_stack_argument();
   test_tail_call_after_stack_restore();

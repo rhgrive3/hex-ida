@@ -2441,9 +2441,10 @@ struct LoweringCtx {
     uint32_t arg_src[kMaxCArgBuf];
     for (uint32_t k = 0u; k < kMaxCArgBuf; ++k) arg_src[k] = kNoVal;
     uint32_t argc = 0u;
-    if (site && site->has_arg_proto()) {
-      bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
-      if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
+    // #9993 review 4988092434: struct returns in X0 or X0:X1 need
+    // a plan even without an argument list. Otherwise a use of X0 can
+    // look scalar. See test_gp_return_only_unplanned_aggregate.
+    if (site && site->has_proto) {
       using RetKind = hex::decomp::ir::CallReturnKind;
       // The current synthetic aggregate types and pack calls are diagnostic,
       // not declarations of the callee's real source-language aggregate.
@@ -2458,6 +2459,10 @@ struct LoweringCtx {
            (site->abi.ret.kind == RetKind::HFA_HVA || site->abi.ret.is_aggregate))) {
         if (unhandled_op_count) ++*unhandled_op_count;
       }
+    }
+    if (site && site->has_arg_proto()) {
+      bool saw_partial = site->variadic_order_unknown || site->variadic_extent_unknown;
+      if (saw_partial && unknown_arg_count) ++*unknown_arg_count;
       uint32_t bound_pieces = 0u;
       if (site->abi.uses_x8_sret && site->sret_value_id != kNoVal && site->sret_value_id < inst_count) {
         ++bound_pieces;
