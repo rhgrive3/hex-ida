@@ -5851,6 +5851,13 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
         }
       }
     }
+    // #10016, test_forwarded_receiver_result. A call result used
+    // only as a receiver must be bound at the resume point, not spilled
+    // as a live-in before its producing BL.
+    if (call_site && !config.display_abi_gaps && input.call_abi->resume_x8_general &&
+        call_site->has_resume_x20_val && call_site->resume_x20_val < inst_count &&
+        input.insts[call_site->resume_x20_val].op == OP_CALL)
+      bump_use(call_site->resume_x20_val);
     // #10016, test_resume_saved_second_result. A restored X1 may have
     // no ordinary SSA consumer. Count the explicit resume use before
     // choosing the producer's return plan, or its second piece is unbound.

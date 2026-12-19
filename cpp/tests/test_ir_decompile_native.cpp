@@ -8048,7 +8048,57 @@ static void test_nullable_receiver_dispatch() {
   reject(14u, 0x910043ffu);  // unbalanced frame
 }
 
+static void test_forwarded_receiver_result() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  // #10016, corpus 2108. BL retain(X20), then pass its X0 as X20
+  // alongside the restored argument bank. The producer has no C users.
+  uint32_t words[] = {
+      0x6dbb23e9u, 0xa9015ff8u, 0xa90257f6u, 0xa9034ff4u, 0xa9047bfdu, 0x910103fdu,
+      0xaa0403f3u, 0x1e604008u, 0xaa0303f5u, 0xaa0203f6u, 0xaa0103f7u, 0xaa0003f8u,
+      0xaa1403e0u, enc_bl(400), 0xaa0003f4u, 0xaa1803e0u, 0xaa1703e1u, 0xaa1603e2u,
+      0xaa1503e3u, 0x1e604100u, 0xaa1303e4u, enc_bl(500), 0xa9447bfdu, 0xa9434ff4u,
+      0xa94257f6u, 0xa9415ff8u, 0x6cc523e9u, enc_ret()};
+  constexpr uint32_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result res{};
+  CHECK(run_decompile(words, n, "forwarded_receiver", &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  const std::string c(res.text ? res.text : "", res.text_len);
+  const auto resume = c.find("hex_resume_1:");
+  const auto capture = c.find(" = (uint64_t)hex_bank[0];", resume);
+  const auto transfer = c.find("hex_bank[16] = (uint64_t)(", capture);
+  CHECK(resume < capture && capture < transfer && transfer < c.find("hex_bank[10] = 2;"));
+  CHECK(c.find("hex_bank[10] = 2;") != std::string::npos);
+  CHECK(c.find("hex_bank[39] = ") == std::string::npos);
+  auto reject = [&](uint32_t pos, uint32_t bad) {
+    const uint32_t saved = words[pos];
+    words[pos] = bad;
+    CHECK(run_decompile(words, n, "bad_receiver", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+    words[pos] = saved;
+  };
+  reject(14u, 0xaa0103f4u);  // forward clobbered X1
+  reject(12u, 0xaa1303e0u);  // first argument no longer comes from X20
+  reject(25u, 0xa9415ff7u);  // mismatched restore
+}
+
 int main() {
+  test_forwarded_receiver_result();
   test_nullable_receiver_dispatch();
   test_joined_call_results_direct_guarded_field();
   test_backend_oom_never_misclassified_as_structure();

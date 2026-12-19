@@ -6302,7 +6302,30 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         break;
       }
     }
-    bool x20_receiver_mode = !error_test && x20_saved && has_dead_sp_x20;
+    // #10016, test_forwarded_receiver_result (2108). In a two-call
+    // receiver thunk, the first BL receives the incoming X20 in X0.
+    // Its X0 result becomes X20 at the terminal BL. Prove both snapshots
+    // and a straight-line return, with the saved X20 slot reserved for
+    // this transfer. An extra call could consume another receiver.
+    const bool forwarded_receiver = [&] {
+      if (!allow_joined_without_gap || !x20_saved || !reads_entry_x20 ||
+          error_test || k != 2u || non_trap_calls != 2u || fn.num_blocks != 1u ||
+          !is_split_prol || local_bytes || !fp_pair_count || !fn.terms ||
+          fn.terms[0].op != TERM_RET || fn.word_count < total_pairs + 2u)
+        return false;
+      const uint32_t first = sites[0].call_inst_id, last = sites[1].call_inst_id;
+      const auto* a = scratch.call_snap_by_inst[first];
+      const auto* b = scratch.call_snap_by_inst[last];
+      const uint32_t x20 = a->gp[20];
+      return x20 < first && first < last && fn.insts[first].op == OP_CALL &&
+          fn.insts[last].op == OP_CALL && !fn.insts[first].dead &&
+          fn.insts[first].width == 64u && fn.insts[x20].op == OP_CALLEE_SAVED &&
+          fn.insts[x20].slot == kSlotX0 + 20u && a->gp[0] == x20 &&
+          b->gp[20] == first && b->gp[0] != first &&
+          fn.dec[fn.word_count - total_pairs - 2u].pc == fn.insts[last].pc;
+    }();
+    bool x20_receiver_mode = !error_test && x20_saved &&
+                             (has_dead_sp_x20 || forwarded_receiver);
     // #10016, test_resume_saved_second_result. Preserve both words of a
     // final LDP X0,X1,[SP,#off] immediately after the last BL. The verified
     // epilogue below that load only restores saved registers and SP. The
@@ -6756,7 +6779,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         non_trap_calls == 2u && !allow_joined_without_gap &&
         has_unresolved_gap && has_icall_site && !any_indirect_result_unknown;
     if (non_trap_calls < 3u && !has_any_x20_off && !allow_two_call_icall_gap &&
-        !nullable_dispatch_start) return 0u;
+        !nullable_dispatch_start && !forwarded_receiver) return 0u;
+    if (forwarded_receiver && (!plan[1].has_x20_val ||
+        plan[1].x20_val != sites[0].call_inst_id)) return 0u;
     if (allow_joined_without_gap && reads_entry_x20 && !error_test && !x20_receiver_mode)
       return 0u;
     if (!has_unresolved_gap && !no_caller_stack) {
