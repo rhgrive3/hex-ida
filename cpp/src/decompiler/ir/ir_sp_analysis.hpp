@@ -211,7 +211,8 @@ inline bool compute_sp_offsets(hex::Arena& out_arena,
                                uint32_t inst_count,
                                const PhiArg* phi_args,
                                uint32_t phi_arg_count,
-                               SpOffsetTable* out) {
+                               SpOffsetTable* out,
+                               bool keep_const_table = true) {
   if (!out) return false;
   *out = SpOffsetTable{};
   out->inst_count = inst_count;
@@ -221,13 +222,40 @@ inline bool compute_sp_offsets(hex::Arena& out_arena,
   out->state = hex::arena_alloc_zeroed<uint8_t>(out_arena, alloc_n);
   out->offset = hex::arena_alloc_zeroed<int64_t>(out_arena, alloc_n);
   out->sp_derived = hex::arena_alloc_zeroed<uint8_t>(out_arena, alloc_n);
-  out->is_const = hex::arena_alloc_zeroed<uint8_t>(out_arena, alloc_n);
-  out->const_val = hex::arena_alloc_zeroed<uint64_t>(out_arena, alloc_n);
-  if (!out->state || !out->offset || !out->sp_derived || !out->is_const || !out->const_val) {
+  if (!out->state || !out->offset || !out->sp_derived) {
     return false;
   }
+  if (keep_const_table) {
+    out->is_const = hex::arena_alloc_zeroed<uint8_t>(out_arena, alloc_n);
+    out->const_val = hex::arena_alloc_zeroed<uint64_t>(out_arena, alloc_n);
+    if (!out->is_const || !out->const_val) {
+      return false;
+    }
+  }
 
+  // PR #10016 (corpus 4970 OOM regression, test_c_backend_reclaims_stage3_and_sp_scratch):
+  // Callers that never query SpOffsetTable::has_const() after compute_sp_offsets()
+  // (such as run_ir_c_backend on 6,077-word / 90k-inst functions) pass
+  // keep_const_table=false so the 9B/inst constant table is scoped to
+  // scratch_arena and released before Stage 4 AST construction.
   hex::ArenaScope sc(scratch_arena);
+  struct ClearScopedConsts {
+    SpOffsetTable* tbl;
+    bool active;
+    ~ClearScopedConsts() {
+      if (active) {
+        tbl->is_const = nullptr;
+        tbl->const_val = nullptr;
+      }
+    }
+  } clear_consts{out, !keep_const_table};
+  if (!keep_const_table) {
+    out->is_const = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, alloc_n);
+    out->const_val = hex::arena_alloc_zeroed<uint64_t>(scratch_arena, alloc_n);
+    if (!out->is_const || !out->const_val) {
+      return false;
+    }
+  }
 
   // Find architectural entry SP parameter.
   uint32_t entry_sp = kNoVal;

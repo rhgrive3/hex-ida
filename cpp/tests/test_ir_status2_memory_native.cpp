@@ -268,6 +268,103 @@ void test_sparse_ctype_map_sticky_oom() {
   assert(sticky_oom);
 }
 
+
+// PR #10016 (corpus 4970 OOM regression):
+// On large functions (~90k SSA insts), dead-lifetime Stage 3/3b scratch tables
+// (LL/SC token_phi_uses/effect_count, SpOffsetTable is_const/const_val,
+// MemSsaScratch, and 4B-per-inst vec128_store_uses) must be released before
+// Stage 4 AST construction so 90k-inst lowering fits well under the 36 MiB
+// scratch cap, while an undersized scratch arena must still fail closed with
+// arena_oom == true.
+void test_c_backend_reclaims_stage3_and_sp_scratch() {
+  constexpr uint32_t kN = 90000u;
+  static uint8_t out_buf[4u * 1024u * 1024u];
+  static uint8_t scr_buf[36u * 1024u * 1024u];
+
+  auto build_input = [](hex::Arena& scr_arena, uint32_t* io_cnt, BlockTerm* term, uint64_t* baddr) {
+    IrInst* insts = scr_arena.alloc<IrInst>(kN);
+    assert(insts != nullptr);
+    for (uint32_t i = 0u; i < kN; ++i) {
+      insts[i] = IrInst{};
+      insts[i].block = 0u;
+      insts[i].op = OP_CONST;
+      insts[i].width = 64u;
+      insts[i].imm = i;
+      insts[i].pc = 0x10000ULL + i * 4ULL;
+    }
+    // Entry SP parameter (x31 / kSlotSP) + entry x0 param so Stage 3b SP analysis
+    // and callee-spill classification execute on the full 90k-inst table.
+    insts[0].op = OP_PARAM;
+    insts[0].reg_class = REG_CLASS_GP;
+    insts[0].slot = kSlotSP;
+    insts[0].imm = 31u;
+
+    insts[1].op = OP_PARAM;
+    insts[1].reg_class = REG_CLASS_GP;
+    insts[1].slot = reg_slot_gp(0u);
+    insts[1].imm = 0u;
+
+    *term = BlockTerm{};
+    term->op = TERM_RET;
+    term->val = 1u;
+    term->succ_true = term->succ_false = -1;
+    term->pc = 0x10000ULL + kN * 4ULL;
+    *baddr = 0x10000ULL;
+
+    *io_cnt = kN;
+    IrCBackendInput in{};
+    in.insts = insts;
+    in.io_inst_count = io_cnt;
+    in.inst_cap = kN;
+    in.block_terms = term;
+    in.block_count = 1u;
+    in.block_addrs = baddr;
+    return in;
+  };
+
+  // Valid passing case: 90k insts + Stage 3b SP analysis must leave < 19 MiB
+  // of persistent backend scratch beyond the input IrInst array (was ~19.5 MiB
+  // before reclaiming Stage 3/3b dead-lifetime tables).
+  {
+    hex::Arena out_arena, scr_arena;
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    scr_arena.init_fixed(scr_buf, sizeof(scr_buf));
+    uint32_t cnt = 0u;
+    BlockTerm term{};
+    uint64_t baddr = 0u;
+    const IrCBackendInput in = build_input(scr_arena, &cnt, &term, &baddr);
+    const size_t after_insts = scr_arena.used();
+    IrCBackendConfig cfg{};
+    cfg.ret_type = CType::u(64u);
+
+    const IrCBackendResult res = run_ir_c_backend(out_arena, scr_arena, in, cfg);
+    assert(!res.arena_oom);
+    assert(res.ok);
+    const size_t backend_retained = scr_arena.used() - after_insts;
+    assert(backend_retained < 19u * 1024u * 1024u);
+  }
+
+  // 1-condition-broken negative control: if scratch capacity is cut below the
+  // required Stage 3b peak (input IrInst array + 1 MiB), backend must fail
+  // closed with arena_oom == true and ok == false.
+  {
+    hex::Arena out_arena, scr_arena;
+    out_arena.init_fixed(out_buf, sizeof(out_buf));
+    const size_t tight_cap = static_cast<size_t>(kN) * sizeof(IrInst) + 1024u * 1024u;
+    scr_arena.init_fixed(scr_buf, tight_cap);
+    uint32_t cnt = 0u;
+    BlockTerm term{};
+    uint64_t baddr = 0u;
+    const IrCBackendInput in = build_input(scr_arena, &cnt, &term, &baddr);
+    IrCBackendConfig cfg{};
+    cfg.ret_type = CType::u(64u);
+
+    const IrCBackendResult res = run_ir_c_backend(out_arena, scr_arena, in, cfg);
+    assert(res.arena_oom);
+    assert(!res.ok);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -277,6 +374,7 @@ int main() {
   test_sparse_inst_map_sticky_oom();
   test_c_backend_90k_inst_within_36mib_scratch();
   test_sparse_ctype_map_sticky_oom();
+  test_c_backend_reclaims_stage3_and_sp_scratch();
   std::printf("test_ir_status2_memory_native: ALL PASSED\n");
   return 0;
 }

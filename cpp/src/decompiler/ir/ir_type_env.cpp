@@ -292,7 +292,7 @@ bool IrType::compatible_with(const IrType& other) const {
 // Converters: C Type String / HexTypeId / HexArgClass -> IrType
 // ============================================================================
 
-IrType parse_c_type(const char* type_str, uint32_t len) {
+IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bits) {
   if (type_str == nullptr || len == 0u) return IrType::unknown();
   const char* p = type_str;
   uint32_t n = len;
@@ -307,14 +307,14 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   // Strip leading `const ` / `volatile ` qualifiers while tracking constness.
   uint8_t is_const_flag = 0u;
   for (;;) {
-    if (starts_with_lit(p, n, "const ")) {
+    if (n > 5u && starts_with_lit(p, n, "const") && ascii_is_space(p[5])) {
       is_const_flag = 1u;
-      p += 6u;
-      n -= 6u;
+      p += 5u;
+      n -= 5u;
       trim_span(p, n);
-    } else if (starts_with_lit(p, n, "volatile ")) {
-      p += 9u;
-      n -= 9u;
+    } else if (n > 8u && starts_with_lit(p, n, "volatile") && ascii_is_space(p[8])) {
+      p += 8u;
+      n -= 8u;
       trim_span(p, n);
     } else {
       break;
@@ -364,7 +364,45 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     return IrType::ptr(ptr_depth, p, n, TIL_TYPE_UNKNOWN, is_const_flag);
   }
 
-  // Floating-point types.
+  // Nonpointer types also allow trailing const/volatile qualifiers.
+  p = base_p;
+  n = base_n;
+
+  // Floating-point types. `long` and `double` may be separated by any
+  // whitespace, as in the ABI classifier's has_long_double_spelling (PR
+  // #10016 review thread 4838360687: `long\tdouble` stayed UNKNOWN and so
+  // escaped the return-bank check; regression test_ir_decompile_native
+  // test_declared_fp_return_spellings).
+  // Exactly one long and one double token, in either order. Interior
+  // const/volatile qualifiers do not change the scalar return ABI.
+  bool long_double = false;
+  {
+    bool saw_long = false, saw_double = false, valid = true;
+    uint32_t k = 0u;
+    while (k < n) {
+      while (k < n && ascii_is_space(p[k])) ++k;
+      if (k == n) break;
+      const uint32_t begin = k;
+      while (k < n && !ascii_is_space(p[k])) ++k;
+      const uint32_t len = k - begin;
+      if (str_eq_lit(p + begin, len, "long") && !saw_long) saw_long = true;
+      else if (str_eq_lit(p + begin, len, "double") && !saw_double) saw_double = true;
+      else if (!str_eq_lit(p + begin, len, "const") &&
+               !str_eq_lit(p + begin, len, "volatile")) {
+        valid = false;
+        break;
+      }
+    }
+    long_double = valid && saw_long && saw_double;
+  }
+  if (long_double) {
+    if (long_double_bits == 64u) return IrType::float64();
+    if (long_double_bits == 128u) {
+      IrType t = IrType::float64();
+      t.bit_width = 128u;
+      return t;
+    }
+  }
   if (str_eq_lit(p, n, "float") || str_eq_lit(p, n, "float32_t")) {
     return IrType::float32(32u);
   }
@@ -396,7 +434,8 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     return IrType::uint_n(8u);
   }
   if (str_eq_lit(p, n, "uint16_t") || str_eq_lit(p, n, "uint16") ||
-      str_eq_lit(p, n, "unsigned short") || str_eq_lit(p, n, "unsigned __int16")) {
+      str_eq_lit(p, n, "unsigned short") || str_eq_lit(p, n, "unsigned short int") ||
+      str_eq_lit(p, n, "short unsigned int") || str_eq_lit(p, n, "unsigned __int16")) {
     return IrType::uint_n(16u);
   }
   if (str_eq_lit(p, n, "uint32_t") || str_eq_lit(p, n, "uint32") ||
@@ -406,7 +445,10 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   }
   if (str_eq_lit(p, n, "uint64_t") || str_eq_lit(p, n, "uint64") ||
       str_eq_lit(p, n, "size_t") || str_eq_lit(p, n, "uintptr_t") ||
-      str_eq_lit(p, n, "unsigned long") || str_eq_lit(p, n, "unsigned long long") ||
+      str_eq_lit(p, n, "unsigned long") || str_eq_lit(p, n, "unsigned long int") ||
+      str_eq_lit(p, n, "long unsigned int") || str_eq_lit(p, n, "long unsigned") ||
+      str_eq_lit(p, n, "unsigned long long") || str_eq_lit(p, n, "unsigned long long int") ||
+      str_eq_lit(p, n, "long long unsigned int") || str_eq_lit(p, n, "long long unsigned") ||
       str_eq_lit(p, n, "unsigned __int64")) {
     return IrType::uint_n(64u);
   }
@@ -422,7 +464,8 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     return IrType::int_n(8u);
   }
   if (str_eq_lit(p, n, "int16_t") || str_eq_lit(p, n, "int16") ||
-      str_eq_lit(p, n, "short") || str_eq_lit(p, n, "signed short") ||
+      str_eq_lit(p, n, "short") || str_eq_lit(p, n, "short int") ||
+      str_eq_lit(p, n, "signed short") || str_eq_lit(p, n, "signed short int") ||
       str_eq_lit(p, n, "__int16")) {
     return IrType::int_n(16u);
   }
@@ -434,7 +477,10 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
   if (str_eq_lit(p, n, "int64_t") || str_eq_lit(p, n, "int64") ||
       str_eq_lit(p, n, "ssize_t") || str_eq_lit(p, n, "intptr_t") ||
       str_eq_lit(p, n, "ptrdiff_t") || str_eq_lit(p, n, "long") ||
-      str_eq_lit(p, n, "long long") || str_eq_lit(p, n, "__int64")) {
+      str_eq_lit(p, n, "long int") || str_eq_lit(p, n, "signed long") ||
+      str_eq_lit(p, n, "signed long int") || str_eq_lit(p, n, "long long") ||
+      str_eq_lit(p, n, "long long int") || str_eq_lit(p, n, "signed long long") ||
+      str_eq_lit(p, n, "signed long long int") || str_eq_lit(p, n, "__int64")) {
     return IrType::int_n(64u);
   }
   if (str_eq_lit(p, n, "__int128_t") || str_eq_lit(p, n, "int128_t") ||
@@ -452,8 +498,44 @@ IrType parse_c_type(const char* type_str, uint32_t len) {
     }
   }
 
+  // Any other valid ISO C spelling of a standard integer type, in any keyword
+  // order ("long int", "long unsigned int", "short int"). An unresolved
+  // spelling must not hide a GP/FP return-bank mismatch. Both ARM64 ABIs are
+  // LP64, so long and long long are 64 bits.
+  {
+    uint32_t n_signed = 0u, n_unsigned = 0u, n_int = 0u, n_long = 0u, n_short = 0u, n_char = 0u;
+    bool all_keywords = true;
+    uint32_t i = 0u;
+    while (i < n && all_keywords) {
+      while (i < n && ascii_is_space(p[i])) ++i;
+      const uint32_t s = i;
+      while (i < n && !ascii_is_space(p[i])) ++i;
+      const char* w = p + s;
+      const uint32_t wl = i - s;
+      if (wl == 0u) break;
+      if (str_eq_lit(w, wl, "signed")) ++n_signed;
+      else if (str_eq_lit(w, wl, "unsigned")) ++n_unsigned;
+      else if (str_eq_lit(w, wl, "int")) ++n_int;
+      else if (str_eq_lit(w, wl, "long")) ++n_long;
+      else if (str_eq_lit(w, wl, "short")) ++n_short;
+      else if (str_eq_lit(w, wl, "char")) ++n_char;
+      else all_keywords = false;
+    }
+    const bool valid = all_keywords && n_signed + n_unsigned <= 1u && n_int <= 1u && n_long <= 2u &&
+                       n_short <= 1u && n_char <= 1u && !(n_short && n_long) &&
+                       !(n_char && (n_int || n_short || n_long));
+    if (valid && n_signed + n_unsigned + n_int + n_long + n_short + n_char > 0u) {
+      const uint8_t bits = n_char ? 8u : n_short ? 16u : n_long ? 64u : 32u;
+      return n_unsigned ? IrType::uint_n(bits) : IrType::int_n(bits);
+    }
+  }
+
   // G9: Unrecognized string without evidence stays UNKNOWN.
   return IrType::unknown();
+}
+
+IrType parse_c_type(const char* type_str, uint32_t len) {
+  return parse_c_type(type_str, len, 0u);
 }
 
 IrType parse_c_type(const char* type_cstr) {
