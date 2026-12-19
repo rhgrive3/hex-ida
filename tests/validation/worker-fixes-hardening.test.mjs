@@ -61,11 +61,11 @@ function installSyntheticBinary(context) {
   `, context);
 }
 
-test('lane2-worker-fixes-000: dead js/worker-fixes-base.js is removed', () => {
+test('#10085 lane2-worker-fixes-000: dead js/worker-fixes-base.js is removed', () => {
   assert.equal(fs.existsSync(path.join(REPO_ROOT, 'js/worker-fixes-base.js')), false);
 });
 
-test('lane2-worker-fixes-001: canonicalAddress rejects -0 and "-0" directly in worker-fixes.js', () => {
+test('#10085 lane2-worker-fixes-001: canonicalAddress rejects -0 and "-0" directly in worker-fixes.js', () => {
   const ctx = loadWorkerContext({ withIdentityFix: false });
   assert.equal(vm.runInContext('canonicalAddress(0)', ctx), 0n);
   assert.equal(vm.runInContext('canonicalAddress("0")', ctx), 0n);
@@ -81,7 +81,7 @@ test('lane2-worker-fixes-001: canonicalAddress rejects -0 and "-0" directly in w
   assert.equal(vm.runInContext('canonicalAddress(0x1000n)', ctxWithFix), 0x1000n);
 });
 
-test('lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare requestId namespace and concurrent epochs', async () => {
+test('#10085 lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare requestId namespace and concurrent epochs', async () => {
   const ctx = loadWorkerContext({ withProvenanceFix: true });
   installSyntheticBinary(ctx);
   const result = await vm.runInContext(`(async () => {
@@ -157,7 +157,7 @@ test('lane2-worker-fixes-002: __activeGuessEpochByReq isolates bare requestId na
   assert.equal(result.remainingCacheSize, 0);
 });
 
-test('lane2-worker-fixes-003: __functionEvidence does not borrow currentEpoch cache when epoch is null', async () => {
+test('#10085 lane2-worker-fixes-003: __functionEvidence does not borrow currentEpoch cache when epoch is null', async () => {
   const ctx = loadWorkerContext({ withProvenanceFix: false });
   installSyntheticBinary(ctx);
   const result = await vm.runInContext(`(async () => {
