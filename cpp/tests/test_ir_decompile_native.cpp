@@ -8266,7 +8266,61 @@ static void test_guarded_fcvt_result() {
   mutate(14, 0x1e270100u);  // FMOV S0,W8, not guaranteed zero for other guards
 }
 
+// #10016 (2421, 2615): the no-call and call paths join at the sole
+// stack-pair return. Both S loads must happen after the last call.
+static void test_joined_stack_s_pair() {
+  auto run_decompile = [](const uint32_t* words, uint32_t count, const char* name,
+                          IrV2Result* out_res,
+                          IrV2OutputIntent intent = IrV2OutputIntent::Recompile) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = count;
+    in.base_addr = kBase;
+    in.name = name;
+    in.name_len = static_cast<uint32_t>(std::strlen(name));
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, out_res);
+  };
+
+  uint32_t words[] = {
+      0xd10103ffu, 0xa9024ff4u, 0xa9037bfdu, 0x9100c3fdu, // frame
+      0xf9000fffu, 0xb4000120u,                           // zero [sp,#24], cbz x0, done
+      0x910063e3u, 0x94000100u, 0x94000100u, 0x94000100u, // pass &slot and call
+      0xbd400000u, 0x1e2c1001u, 0x1e210800u, 0xfd000fe0u, // scale s0, store d0
+      0x2d4307e0u,                                         // done: ldp s0,s1,[sp,#24]
+      0xa9437bfdu, 0xa9424ff4u, 0x910103ffu, enc_ret(),
+  };
+  const uint32_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result res{};
+  CHECK(run_decompile(words, n, "joined_s_pair", &res) == HEX_OK);
+  CHECK(res.validate.ok);
+  const std::string c(res.text ? res.text : "", res.text_len);
+  const auto restore = c.find("2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]");
+  const auto result = c.find("ldr s0,[sp,#328]\\nldr s1,[sp,#332]");
+  CHECK(restore != std::string::npos && result != std::string::npos && restore < result);
+  CHECK(result < c.find("ldp x20,x19,[x29,#-16]"));
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    CHECK(run_decompile(words, n, "joined_s_pair_negative", &res) == HEX_ERR_UNSUPPORTED);
+    CHECK(!res.validate.ok);
+    words[at] = saved;
+  };
+  reject(4u, 0xd503201fu);    // Uninitialized on the direct path.
+  reject(4u, 0xf9000bffu);    // Initialization at a different offset.
+  reject(5u, 0xb4000140u);    // Direct branch bypasses LDP.
+  reject(11u, 0x1e2c1002u);   // FMOV writes S2, outside the overwritten pair.
+  reject(14u, 0x2d430be0u);   // LDP S0,S2.
+  reject(14u, 0x2d4207e0u);   // Different reload offset.
+  reject(14u, 0x2d430400u);   // Non-SP base.
+}
+
 int main() {
+  test_joined_stack_s_pair();
   test_forwarded_receiver_result();
   test_nullable_receiver_dispatch();
   test_joined_call_results_q_copy();

@@ -1187,6 +1187,13 @@ class CPrinter {
         func.ret_type.ptr_depth > 0u ||
         ((func.ret_type.kind == CTYPE_INT || func.ret_type.kind == CTYPE_UINT) &&
          func.ret_type.width_bits == 64u);
+    if (opts_.joined_s_pair_offset &&
+        (!opts_.forward_joined_result || !func.resume_x8_general ||
+         opts_.joined_s_pair_offset % 8u || opts_.joined_s_pair_offset > 252u ||
+         opts_.joined_s_pair_offset + 24u > func.resume_bytes)) {
+      declaration_conflict_ = true;
+      return;
+    }
     if (opts_.forward_joined_result_keep_x0 &&
         (!opts_.forward_joined_result || (!func.resume_x8_general && !func.resume_general) ||
          !keep_x0_ret_ok)) {
@@ -4010,6 +4017,15 @@ class CPrinter {
         }
       } else {
         emit_c("        \"brk #0\\n2:\\n\"\n");
+      }
+      // #10016, test_joined_stack_s_pair. LDP S has a signed scaled
+      // offset too short to span the bank. Use two zero-extending LDRs.
+      if (opts_.joined_s_pair_offset) {
+        emit_c("        \"ldr s0,[sp,#");
+        emit_u64_dec(bank_bytes + opts_.joined_s_pair_offset);
+        emit_c("]\\nldr s1,[sp,#");
+        emit_u64_dec(bank_bytes + opts_.joined_s_pair_offset + 4u);
+        emit_c("]\\n\"\n");
       }
       // #10016, test_resume_saved_second_result. The stack here still
       // includes the register bank. Reload only on the final return path.

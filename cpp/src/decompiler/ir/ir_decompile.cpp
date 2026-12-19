@@ -24,6 +24,61 @@ struct JoinedQCopies {
   uint32_t count = 0u;
 };
 
+// #10016 (2421, 2615), test_joined_stack_s_pair. The only RET block
+// begins with LDP S0,S1,[sp,#off], followed only by frame restores. A
+// dominating full-width store must initialize the slot before that block.
+// The frame planner independently checks SP balance and saved registers.
+static uint16_t joined_stack_s_pair(const SsaFunction& fn) {
+  if (!fn.cfg.dom_tin || !fn.cfg.dom_tout || !fn.cfg.reachable_mask ||
+      !fn.word_count || !fn.dec || fn.dec[0].kind != DEC_SP_ADD_IMM || fn.dec[0].imm_s >= 0)
+    return 0u;
+  uint32_t ret = fn.num_blocks;
+  for (uint32_t b = 0; b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+    if (ret != fn.num_blocks) return 0u;
+    ret = b;
+  }
+  if (ret == fn.num_blocks) return 0u;
+  const uint32_t start = fn.blk_start[ret], end = fn.blk_end[ret];
+  if (end < start + 4u || end > fn.word_count) return 0u;
+  const auto& pair = fn.dec[start];
+  if (pair.kind != DEC_LDP || pair.width != 32u || pair.flags != DEC_FLAG_FP_SIMD ||
+      pair.rd != 0u || pair.rm != 1u || pair.rn != 31u || pair.subop ||
+      pair.addr_mode != ADDR_SIGNED_OFFSET || pair.imm_s <= 0 || pair.imm_s % 8)
+    return 0u;
+  for (uint32_t i = start + 1u; i < end - 2u; ++i) {
+    const auto& restore = fn.dec[i];
+    if (restore.kind != DEC_LDP || restore.flags || restore.subop ||
+        restore.rn != 31u || restore.width != 64u || restore.addr_mode != ADDR_SIGNED_OFFSET ||
+        restore.rd < 19u || restore.rm < 19u || restore.imm_s < pair.imm_s + 8)
+      return 0u;
+  }
+  if (fn.dec[end - 1u].kind != DEC_RET || fn.dec[end - 2u].kind != DEC_SP_ADD_IMM ||
+      fn.dec[end - 2u].imm_s != -fn.dec[0].imm_s) return 0u;
+  // The initializer and the reload must use the same physical SP.
+  for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || b == ret) continue;
+    for (uint32_t i = fn.blk_start[b]; i < fn.blk_end[b]; ++i) {
+      const auto& d = fn.dec[i];
+      if ((i && d.kind == DEC_SP_ADD_IMM) || d.kind == DEC_SP_FROM_FP ||
+          (d.rn == 31u && (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX)))
+        return 0u;
+    }
+  }
+  for (uint32_t k = 0; k < fn.num_insts; ++k) {
+    const auto& st = fn.insts[k];
+    if (st.dead || st.op != OP_MEM_STORE || st.width != 64u ||
+        st.block == ret || !fn.dominates(st.block, ret)) continue;
+    const uint64_t offset = st.pc - fn.base_addr;
+    if (offset % 4u || offset / 4u >= fn.word_count) continue;
+    const auto& init = fn.dec[offset / 4u];
+    if (init.kind == DEC_MEM_STORE && init.rn == 31u && !init.flags &&
+        init.rd == 31u && init.width == 64u && init.addr_mode == ADDR_UNSIGNED_OFFSET &&
+        init.imm_s == pair.imm_s) return static_cast<uint16_t>(pair.imm_s);
+  }
+  return 0u;
+}
+
 // #10016, test_opaque_joined_result (2340), test_joined_call_results_r14_h3_h1a.
 // After either constructor, optional releases may replace the result. Walk every
 // reachable path backwards from RET to its last BL using an arena-backed worklist
@@ -37,7 +92,8 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
                                 bool* out_reaches_entry = nullptr,
                                 bool* out_has_early_ret = nullptr,
                                 bool* out_has_bare_x0_load = nullptr,
-                                JoinedQCopies* q_copies = nullptr) {
+                                JoinedQCopies* q_copies = nullptr,
+                                uint16_t s_pair = 0u) {
   if (out_has_blr) *out_has_blr = false;
   if (out_replaces_x0) *out_replaces_x0 = false;
   if (out_reaches_entry) *out_reaches_entry = false;
@@ -218,6 +274,20 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         ++sources;
         found = true;
         break;
+      }
+      // #10016: the final S pair clears the entire V0,V1 registers.
+      // Only allow earlier operations confined to these two destinations,
+      // with no GP writeback or changes to the other return registers.
+      if (s_pair && d.flags == DEC_FLAG_FP_SIMD && d.rd < 2u) {
+        if (d.kind == DEC_LDP && fn.terms[b].op == TERM_RET &&
+            i - 1u == fn.blk_start[b]) continue;
+        if (d.kind == DEC_MEM_LOAD && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+            (d.width == 32u || d.width == 64u)) continue;
+        if ((d.kind == DEC_FP_MOV && d.subop == FP_MOV_IMM) ||
+            (d.kind == DEC_FP_BINOP && d.subop == FP_MUL) ||
+            (d.kind == DEC_SIMD_BINOP && (d.subop == SIMD_FADD || d.subop == SIMD_FSUB)) ||
+            (d.kind == DEC_SIMD_STRUCT_LDST && d.subop == SIMD_STRUCT_SINGLE &&
+             d.addr_mode == ADDR_NONE && (d.aux & 0x80u))) continue;
       }
       switch (d.kind) {
         case DEC_RET:
@@ -1385,13 +1455,14 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   bool joined_has_early_ret = false;
   bool joined_has_bare_x0_load = false;
   JoinedQCopies q_copies{};
+  const uint16_t s_pair = opaque_result && !single_fwd && !fn.ret_is_fp ? joined_stack_s_pair(fn) : 0u;
   const bool keep_s0 = opaque_result && guarded_fcvt_result(fn);
   const bool joined_result = opaque_result && !single_fwd && (!fn.ret_is_fp || keep_s0) && !fn.hfa_count &&
       in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 && !in.swift_abi &&
       !(in.user_ctx && in.user_ctx->has_ret_type()) &&
       (keep_s0 || joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
                                       &joined_reaches_entry, &joined_has_early_ret,
-                                      &joined_has_bare_x0_load, &q_copies));
+                                      &joined_has_bare_x0_load, &q_copies, s_pair));
   if (opaque_result && !joined_result && !single_fwd) return reject_opaque();
 
   // Scalar FP rounding is lowered to libm calls, but return inference does not
@@ -1482,6 +1553,15 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
                                 table.resume_stack_receiver || fn.ret_width != 64u)) ||
         !table.resume_bytes || table.count < 1u || !table.sites || !fn.has_ret_val)
       return reject_opaque();
+    if (s_pair) {
+      const uint32_t slot_end = s_pair + 8u;
+      if (!table.resume_x8_general || table.resume_stack_receiver ||
+          table.resume_fp_pair_count || table.resume_bytes < slot_end + 16u ||
+          table.resume_bytes != static_cast<uint32_t>(-fn.dec[0].imm_s))
+        return reject_opaque();
+      for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
+        if (table.resume_pair_offs[p] < slot_end) return reject_opaque();
+    }
     if (q_copies.count) {
       // Only the general X8 wrapper snapshots/restores the entire Q bank
       // on entry, after calls and on return. Retain all existing write tags.
@@ -2260,6 +2340,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.forward_opaque_result = opaque_result && (!joined_result || table.resume_stack_receiver);
   backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;
   backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
+  backend_cfg.printer.joined_s_pair_offset = joined_result ? s_pair : 0u;
   backend_cfg.printer.forward_joined_result_keep_x0 =
       joined_result && joined_replaces_x0 && !table.resume_stack_receiver;
   if (in.word_count > 512u || fn.num_insts > 1024u) {

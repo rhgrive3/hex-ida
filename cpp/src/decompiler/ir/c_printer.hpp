@@ -34,6 +34,7 @@ struct CPrinterOptions {
   bool forward_joined_result_keep_x0 = false;  // Keep C-returned X0; restore only X1/Q0..Q3.
   bool forward_opaque_result = false;  // Return directly from the machine call.
   bool forward_joined_result_keep_s0 = false;  // Preserve X0:X1 and Q1..Q3 alongside S0.
+  uint16_t joined_s_pair_offset = 0u;  // Proven final LDP S0,S1 from the shared frame.
 };
 
 struct CPrintResult {
