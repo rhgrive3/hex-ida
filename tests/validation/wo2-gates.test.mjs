@@ -884,6 +884,17 @@ test('WO-2 lane1: suiteHost validation fails closed and preserves expired knownF
     ]);
     assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
 
+    // Accept real imports after regex literals containing quotes/char classes or division operators
+    fs.writeFileSync(
+      path.join(tmp, 'tests/group/regexhost.mjs'),
+      'const q = /"/.test("x");\nconst cc = /[\\/\x27"]/.test("y");\nconst ratio = 10 / 2;\nawait import("./sub.test.mjs");\nconsole.log(q, cc, ratio);\n',
+    );
+    writeReg([
+      { path: 'tests/group/regexhost.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/regexhost.mjs' },
+    ]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+
     // Reject knownFailing host and mismatched needs
     writeReg([
       {

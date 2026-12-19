@@ -127,6 +127,14 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
       }
       return out;
     };
+    const REGEX_PREV_KEYWORDS = new Set(['return', 'throw', 'case', 'typeof', 'void', 'delete', 'in', 'instanceof', 'new', 'of', 'await', 'yield', 'else', 'do']);
+    const REGEX_PREV_PUNCT = new Set(['(', '[', '{', '}', ',', ';', ':', '?', '=', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>']);
+    const canStartRegex = () => {
+      if (tokens.length === 0) return true;
+      const prev = tokens[tokens.length - 1];
+      if (prev.type === 'ident') return REGEX_PREV_KEYWORDS.has(prev.value);
+      return prev.type === 'punct' && REGEX_PREV_PUNCT.has(prev.value);
+    };
     while (i < n) {
       const ch = src[i];
       const next = src[i + 1];
@@ -139,6 +147,24 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
         i += 2;
         while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
         i += 2;
+        continue;
+      }
+      if (ch === '/' && canStartRegex()) {
+        // Skip regex literal (including escaped chars and character classes [...])
+        // so quotes like /"/ or /[/'"]/ do not get tokenized as strings.
+        i += 1;
+        let inClass = false;
+        while (i < n) {
+          const rc = src[i];
+          if (rc === '\\') { i += 2; continue; }
+          if (rc === '[') inClass = true;
+          else if (rc === ']') inClass = false;
+          else if (rc === '/' && !inClass) { i += 1; break; }
+          else if (rc === '\n') { break; }
+          i += 1;
+        }
+        while (i < n && /[a-z]/i.test(src[i])) i += 1;
+        tokens.push({ type: 'other', value: 'regex' });
         continue;
       }
       if (ch === "'" || ch === '"') {
