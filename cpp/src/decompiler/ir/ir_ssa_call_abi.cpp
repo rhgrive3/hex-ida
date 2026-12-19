@@ -5834,6 +5834,44 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       if (reg == 20u) reads_entry_x20 = true;
       return true;
     };
+    // #10016 (4426), test_resume_local_or_loaded_pointer. A short object
+    // can use inline storage or a pointer loaded from the same field. The
+    // PHI has no single SP offset. Prove the extent of its local arm and
+    // require an ordinary non-SP pointer load for the other arm. Preserve
+    // the original PHI for lowering, including a bounded constant suffix.
+    auto local_or_loaded_store = [&](uint32_t id, uint32_t bytes) -> bool {
+      if (!bytes || id >= fn.num_insts || bytes > 8u) return false;
+      const auto& addr = fn.insts[id];
+      uint64_t suffix = 0u;
+      if (addr.op == OP_ADD) {
+        if (addr.width != 64u || addr.src0 >= fn.num_insts || addr.src1 >= fn.num_insts ||
+            fn.insts[addr.src1].op != OP_CONST) return false;
+        suffix = fn.insts[addr.src1].imm;
+        if (suffix > 8u - bytes) return false;
+        id = addr.src0;
+      }
+      const auto& phi = fn.insts[id];
+      if (phi.op != OP_PHI || phi.width != 64u || phi.phi_cnt != 2u || !fn.phi_args ||
+          phi.phi_off > fn.num_phi_args || phi.phi_cnt > fn.num_phi_args - phi.phi_off)
+        return false;
+      uint32_t local = fn.phi_args[phi.phi_off].val;
+      uint32_t other = fn.phi_args[phi.phi_off + 1u].val;
+      if (local >= fn.num_insts || other >= fn.num_insts) return false;
+      if (!sp.has_offset(local)) {
+        const uint32_t tmp = local;
+        local = other;
+        other = tmp;
+      }
+      const auto& load = fn.insts[other];
+      if (!sp.has_offset(local) || fn.insts[local].width != 64u ||
+          load.op != OP_MEM_LOAD || load.width != 64u || load.mem_bytes != 8u ||
+          load.reg_class != REG_CLASS_GP || sp.is_derived(other) || !sp.has_offset(load.src0))
+        return false;
+      const int64_t off = sp.offset_of(local);
+      return off == sp.offset_of(load.src0) && off >= base && off <= -save_bytes - 8;
+    };
+    bool stores_frame_pointer = false;
+    bool uses_loaded_pointer = false;
     bool no_caller_stack = true;
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {
       const auto& v = fn.insts[i];
@@ -5862,9 +5900,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         }
       }
       if (v.op == OP_MEM_STORE) {
+        stores_frame_pointer |= sp.is_derived(v.src1);
         if (sp.is_derived(v.src1) && (!sp.has_offset(v.src1) || sp.offset_of(v.src1) >= 0))
           no_caller_stack = false;
         if (!sp.is_derived(v.src0) || is_prol_store) continue;
+        if (!sp.has_offset(v.src0) && local_or_loaded_store(v.src0, v.mem_bytes)) {
+          uses_loaded_pointer = true;
+          continue;
+        }
         if (!sp.has_offset(v.src0) || !v.mem_bytes || sp.offset_of(v.src0) < base ||
             sp.offset_of(v.src0) > -save_bytes - static_cast<int64_t>(v.mem_bytes)) return 0u;
       } else if (v.op == OP_MEM_LOAD) {
@@ -5894,6 +5937,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         }
       }
     }
+    // Reject frame addresses smuggled into the pointer arm by a spill,
+    // including stores outside the immediate predecessor blocks.
+    if (uses_loaded_pointer && stores_frame_pointer) return 0u;
     if (no_caller_stack && fn.terms) {
       for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
         if (fn.terms[b].op == TERM_RET && fn.terms[b].val != kNoVal &&
@@ -6486,6 +6532,14 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           case DEC_SIMD_UNOP:
           case DEC_SIMD_LANE:
           case DEC_SIMD_TBL:
+            break;
+          // #10016 (4426). Across-lane min/max writes a zero-extended
+          // scalar to D and clears the high half of Q. The 64-bit resume
+          // tag below mirrors both halves. Other tail forms may read Vd.
+          case DEC_SIMD_TAIL:
+            if (d.subop < TAIL_SMAXV || d.subop > TAIL_UMINV || t.width != 64u ||
+                t.op != OP_NEON_INTRINSIC || t.subop != IR_NEON_TAIL_UNOP ||
+                (t.imm & 0xffu) != d.subop) return false;
             break;
           default:
             return false;

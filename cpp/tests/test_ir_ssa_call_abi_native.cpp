@@ -9607,6 +9607,108 @@ original:
   }
 }
 
+// #10016 (4426). A merged destination is either the address of the local
+// object or a pointer loaded from the same slot. The local arm additionally
+// reduces Q0 to one zero-extended byte. The next BL observes both writes.
+static void test_resume_local_or_loaded_pointer() {
+  for (unsigned mode = 0u; mode < 6u; ++mode) {
+    uint32_t words[] = {
+        enc_sub_sp(80u), enc_stp_x_off(22u, 21u, 31u, 32u),
+        enc_stp_x_off(20u, 19u, 31u, 48u), enc_stp_x_off(29u, 30u, 31u, 64u),
+        enc_add_x_sp(29u, 64u), enc_mov_x(19u, 0u), enc_mov_x(20u, 1u),
+        enc_mov_x(21u, 2u), enc_str_x_sp(0u, 16u), enc_add_x_sp(8u, 0u),
+        0x528000e1u, enc_bl(64), // mov w1,#7
+        0xb40000f4u, enc_add_x_sp(10u, 16u), // cbz x20, +28
+        0x3dc003e0u, 0x6e30a800u, // ldr q0,[sp]; umaxv b0,v0.16b
+        0x1e260009u, 0xb90007e9u, // fmov w9,s0; str w9,[sp,#4]
+        0x14000002u, enc_ldr_x_sp(10u, 16u), // b +8
+        0xb9000155u, 0x3900115fu, // str w21,[x10]; strb wzr,[x10,#4]
+        enc_bl(64), enc_bl(64), enc_ldr_x_sp(0u, 8u),
+        enc_ldp_x_off(29u, 30u, 31u, 64u), enc_ldp_x_off(20u, 19u, 31u, 48u),
+        enc_ldp_x_off(22u, 21u, 31u, 32u), enc_add_sp(80u), enc_ret()
+    };
+    if (mode == 1u) words[13] = enc_add_x_sp(10u, 32u); // overlaps save area
+    if (mode == 2u) words[21] = 0x3900415fu;            // x10 + 16 overlaps it
+    if (mode == 3u) words[19] = enc_ldr_x_sp(10u, 24u); // distinct slot
+    if (mode == 4u) words[21] = 0x3833695fu;            // unknown index x19
+    if (mode == 5u) {
+      words[5] = enc_add_x_sp(19u, 32u); // spill a saved-area pointer
+      words[8] = enc_str_x_sp(19u, 16u);
+    }
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "local_or_heap";
+    in.name_len = 13u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result r{};
+    const auto st = decompile_arm64_ir_v2(out, scratch, in, &r);
+    if (mode) {
+      CHECK(st == HEX_ERR_UNSUPPORTED && !r.validate.ok);
+      continue;
+    }
+    CHECK(st == HEX_OK && r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "hex_bank[23] = 0;"));
+    run_entry_probe(r.text, R"asm(
+.text
+.globl _start, sub_10012C, sub_100158, sub_10015C
+_start:
+  sub sp, sp, #16
+  mov x23, sp
+  str xzr, [sp]
+  mov x0, sp
+  mov x1, #1
+  mov x2, #67
+  bl local_or_heap
+  ldr x9,[sp]
+  cbnz x9,fail
+  mov x0, sp
+  mov x1, #0
+  mov x2, #67
+  bl local_or_heap
+  ldr x9,[sp]
+  cmp x9,#67
+  b.ne fail
+  mov x0,#0
+  b exit_probe
+sub_10012C:
+  mov x9,#219
+  stp x9,xzr,[sp]
+  movi v0.16b,#11
+  ret
+sub_100158:
+  ldr x9,[x23]
+  cbnz x9,external
+  ldr w9,[sp,#16]
+  cmp w9,#67
+  b.ne fail
+  umov x9,v0.d[0]
+  cmp x9,#219
+  b.ne fail
+  umov x9,v0.d[1]
+  cbnz x9,fail
+  ret
+external:
+  umov x9,v0.d[1]
+  ldr x10,=0x0b0b0b0b0b0b0b0b
+  cmp x9,x10
+  b.ne fail
+sub_10015C:
+  ret
+fail:
+  mov x0,#1
+exit_probe:
+  mov x8,#93
+  svc #0
+)asm", false, "sub_10012C");
+  }
+}
+
 // PR #10016 (4373/4377/4889). A BL back to the entry of a resumable frame
 // takes the original GP prefix. Saved registers belong to the private body.
 static void test_resume_recursive_public_entry() {
@@ -18503,6 +18605,7 @@ int main() {
   test_resumable_stack_frame();
   test_stack_bridge_more_than_8_mixed_args();
   test_pure_noreturn_frame_record_stack_window();
+  test_resume_local_or_loaded_pointer();
   test_resume_recursive_public_entry();
   test_resumable_frame_general();
   test_resumable_frame_cast_call();
