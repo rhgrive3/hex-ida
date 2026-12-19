@@ -31,6 +31,7 @@ struct JoinedReturnWrites {
   bool saw_x0_zero = false;
   static constexpr uint32_t kCapacity = 16u;
   uint32_t ids[kCapacity];
+  uint8_t tags[kCapacity];
   uint32_t count = 0u;
 };
 
@@ -177,10 +178,11 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   // OP_CALL_CLOBBER root (preserving R15 Neg 6 unwritten-x19 rejection).
   auto has_proven_load_base = [&](uint32_t blk, uint64_t load_pc,
                                  uint32_t* q_id = nullptr, uint32_t vec_width = 128u,
-                                 uint32_t* gp_id = nullptr) -> bool {
+                                 uint32_t* gp_id = nullptr, bool cursor = false) -> bool {
     uint32_t load_id = kNoVal;
     for (uint32_t k = 0u; k < fn.num_insts; ++k) {
       const auto& ins = fn.insts[k];
+      if (cursor && q_id && *q_id != kNoVal && k != *q_id) continue;
       if (!ins.dead && ins.block == blk && ins.pc == load_pc &&
           ins.op == OP_MEM_LOAD &&
           ins.reg_class == (q_id ? REG_CLASS_VEC : REG_CLASS_GP) &&
@@ -197,7 +199,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
     // #10016 (3218), test_joined_nullable_stack_copy. Only the frame
     // base itself can supply this Q load. Verify the same offset against
     // the ABI planner's X8 result location after call materialization.
-    if (q_id && vec_width == 128u && joined_writes) {
+    if (q_id && vec_width == 128u && joined_writes && !cursor) {
       const auto& addr = fn.insts[addr_id];
       if (!addr.dead && addr.reg_class == REG_CLASS_SP && addr.op == OP_ADD &&
           addr.src0 < fn.num_insts && addr.src1 < fn.num_insts) {
@@ -247,10 +249,14 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         case OP_ZEXT:
           if (!push(ins.src0)) return false;
           break;
+        case OP_AND:
+          if (!cursor || ins.src1 >= fn.num_insts || fn.insts[ins.src1].op != OP_CONST ||
+              !push(ins.src0)) return false;
+          break;
         case OP_SHL:
           if (!q_id || ins.src1 >= fn.num_insts ||
-              fn.insts[ins.src1].op != OP_CONST || fn.insts[ins.src1].imm != 4u)
-            return false;  // A Q index scaled by the full 16-byte element size.
+              fn.insts[ins.src1].op != OP_CONST || fn.insts[ins.src1].imm != (cursor ? 3u : 4u))
+            return false;  // Pointer-table index or full Q element index.
           [[fallthrough]];
         case OP_ADD:
         case OP_SUB:
@@ -259,7 +265,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         case OP_PHI: {
           // #10016 (3040), test_joined_double_copy. For an advancing
           // cursor, visit both the initial address and the loop update.
-          if (q_id && (vec_width != 64u || ins.phi_cnt != 2u ||
+          if (q_id && ((!cursor && vec_width != 64u) || ins.phi_cnt != 2u ||
                        ins.reg_class != REG_CLASS_GP || ins.width != 64u))
             return false;
           if (ins.phi_cnt == 0u || !fn.phi_args || ins.phi_off > fn.num_phi_args ||
@@ -401,6 +407,37 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           if (d.width == 32u && !d.flags && !d.subop && d.addr_mode == ADDR_SIGNED_OFFSET &&
               d.rn >= 8u && d.rn <= 28u && d.rd >= 8u && d.rd <= 28u &&
               d.rm >= 8u && d.rm <= 28u && d.rd != d.rm) break;
+          // #10016 (4442), test_joined_copy_loops. LDP Q followed
+          // immediately by STP Q. The high address must be low + 16.
+          if (joined_writes && d.width == 128u && d.flags == DEC_FLAG_FP_SIMD &&
+              !d.subop && d.addr_mode == ADDR_SIGNED_OFFSET && d.rn >= 8u && d.rn <= 28u &&
+              d.rd < 4u && d.rm < 4u && d.rd != d.rm && i < fn.blk_end[b]) {
+            const auto& store = fn.dec[i];
+            if (store.kind != DEC_STP || store.subop || store.width != 128u ||
+                store.flags != DEC_FLAG_FP_SIMD || store.addr_mode != ADDR_SIGNED_OFFSET ||
+                store.rn < 8u || store.rn > 28u || store.rd != d.rd || store.rm != d.rm ||
+                joined_writes->count + 2u > JoinedReturnWrites::kCapacity) return false;
+            uint32_t loads[2]{};
+            uint32_t n = 0u;
+            for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+              const auto& t = fn.insts[k];
+              if (t.dead || t.block != b || t.pc != store.pc || t.op != OP_MEM_STORE) continue;
+              if (n == 2u || t.width != 128u || t.src1 >= fn.num_insts) return false;
+              loads[n++] = t.src1;
+            }
+            if (n != 2u || !has_proven_load_base(b, d.pc, &loads[0], 128u, nullptr, true) ||
+                !has_proven_load_base(b, d.pc, &loads[1], 128u, nullptr, true)) return false;
+            const auto& high = fn.insts[fn.insts[loads[1]].src0];
+            if (high.op != OP_ADD || high.src0 != fn.insts[loads[0]].src0 ||
+                high.src1 >= fn.num_insts || fn.insts[high.src1].op != OP_CONST ||
+                fn.insts[high.src1].imm != 16u) return false;
+            for (uint32_t j = 0u; j < 2u; ++j) {
+              const auto slot = joined_writes->count++;
+              joined_writes->ids[slot] = loads[j];
+              joined_writes->tags[slot] = static_cast<uint8_t>(0x40u | (j ? d.rm : d.rd));
+            }
+            break;
+          }
           if (d.width != 64u) return false;
           // #10016 (2635), test_joined_checked_x1_pair. Preserve a high
           // X1 load on a call-free branch. The two addresses must be an
@@ -504,7 +541,24 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
               return false;
             break;
           }
-          if (d.addr_mode == ADDR_POST_INDEX) {
+          // #10016 (4442). Paired post-index load/store copies may
+          // advance only scratch cursors. LDRB also writes a scratch GP.
+          bool post_d = false;
+          if (joined_writes && d.addr_mode == ADDR_POST_INDEX && i < fn.blk_end[b] &&
+              d.rn >= 8u && d.rn <= 28u) {
+            const auto& store = fn.dec[i];
+            if (store.kind != DEC_MEM_STORE || store.flags != d.flags ||
+                store.addr_mode != ADDR_POST_INDEX || store.rd != d.rd ||
+                store.rn < 8u || store.rn > 28u || store.rn == d.rn ||
+                store.imm_s != d.imm_s) return false;
+            if (!d.flags && d.aux == 1u && d.width == 32u && store.width == 8u &&
+                d.imm_s == 1 && d.rd >= 8u && d.rd <= 28u &&
+                d.rd != d.rn && d.rd != store.rn) break;
+            post_d = d.flags == DEC_FLAG_FP_SIMD && d.width == 64u &&
+                     store.width == 64u && d.rd < 4u && d.imm_s == 8;
+            if (!post_d) return false;
+          }
+          if (!post_d && d.addr_mode == ADDR_POST_INDEX) {
             if (d.rn != 31u || d.width != 64u || d.imm_s <= 0) return false;
             const bool ok_gp = !d.flags && d.rd >= 19u && d.rd <= 28u;
             const bool ok_fp = d.flags == DEC_FLAG_FP_SIMD &&
@@ -523,12 +577,12 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
               i < fn.blk_end[b] && fn.dec[i].kind == DEC_MEM_STORE &&
               fn.dec[i].width == 64u && fn.dec[i].flags == DEC_FLAG_FP_SIMD &&
               fn.dec[i].rd == d.rd && fn.dec[i].addr_mode == ADDR_UNSIGNED_OFFSET;
-          if (joined_writes && d.flags == DEC_FLAG_FP_SIMD && (d.width == 128u || d_copy) &&
-              d.rd < 4u && (d.addr_mode == ADDR_UNSIGNED_OFFSET ||
+          if (joined_writes && d.flags == DEC_FLAG_FP_SIMD && (d.width == 128u || d_copy || post_d) &&
+              d.rd < 4u && (post_d || d.addr_mode == ADDR_UNSIGNED_OFFSET ||
                             d.addr_mode == ADDR_UNSCALED || d.addr_mode == ADDR_REG_OFFSET)) {
             uint32_t id = kNoVal;
             if (joined_writes->count >= JoinedReturnWrites::kCapacity ||
-                !has_proven_load_base(b, d.pc, &id, d.width)) return false;
+                !has_proven_load_base(b, d.pc, &id, d.width, nullptr, post_d)) return false;
             bool stored = false;
             for (uint32_t k = id + 1u; k < fn.num_insts; ++k) {
               const auto& use = fn.insts[k];
@@ -539,7 +593,9 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
               }
             }
             if (!stored) return false;
-            joined_writes->ids[joined_writes->count++] = id;
+            const auto slot = joined_writes->count++;
+            joined_writes->ids[slot] = id;
+            joined_writes->tags[slot] = static_cast<uint8_t>((d.width == 64u ? 0x50u : 0x40u) | d.rd);
             if (d.width == 128u) pending_q_reads &= ~(1u << d.rd);
             break;
           }
@@ -651,6 +707,12 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           break;
         }
         case DEC_MEM_STORE:
+          if (joined_writes && d.flags == DEC_FLAG_FP_SIMD && d.width == 64u &&
+              d.addr_mode == ADDR_POST_INDEX && d.rn >= 8u && d.rn <= 28u &&
+              i > fn.blk_start[b] + 1u && fn.dec[i - 2u].kind == DEC_MEM_LOAD &&
+              fn.dec[i - 2u].addr_mode == ADDR_POST_INDEX &&
+              fn.dec[i - 2u].rn >= 8u && fn.dec[i - 2u].rn <= 28u)
+            break;  // The immediate predecessor validates both halves.
           // #10016 (R17 Role M): Admit non-FP writeback stores only when the
           // updated base register rn is in x8..x28 (never x0..x7, x29/x30/sp/xzr).
           if ((d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) &&
@@ -2025,8 +2087,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         const auto& load = fn.insts[id];
         const uint64_t offset = load.pc - fn.base_addr;
         if (load.dead || offset % 4u || offset / 4u >= fn.word_count) return reject_opaque();
-        const auto tag = static_cast<uint8_t>((load.width == 64u ? 0x50u : 0x40u) |
-                                               fn.dec[offset / 4u].rd);
+        const auto tag = joined_writes.tags[i];
         if (writes[id] && writes[id] != tag) return reject_opaque();
         writes[id] = tag;
       }

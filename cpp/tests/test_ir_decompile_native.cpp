@@ -9034,7 +9034,73 @@ static void test_joined_nullable_stack_copy() {
   reject(23u, 0xd503201fu);  // Missing Q store.
 }
 
+// #10016 (4442): paired Q, post-index D and byte copies at the same join.
+static void test_joined_copy_loops() {
+  uint32_t words[] = {
+      // Optional early RET and an independent call arm.
+      0xb4000581u, 0xd102c3ffu, 0xa90667fau, 0xa9075ff8u, 0xa90857f6u,
+      0xa9094ff4u, 0xa90a7bfdu, 0x910283fdu, 0xaa0103f3u, 0xaa0003f7u,
+      0x1e2703e0u, 0xb4000062u, 0x94000060u, 0x14000019u,
+      // Call returning through X8, nullable reload and copy.
+      0x910003e8u, 0x52800041u, 0xaa0003e2u, 0x940000a0u, 0xf9401ee0u,
+      0xb4000060u, 0xf90022e0u, 0x94000090u, 0x3dc003e0u, 0x3c8382e0u,
+      0xf9400be8u, 0xf90026e8u,
+      // LDP Q0,Q1 and matching STP.
+      0x910042eau, 0x9101c2ecu, 0xad7f8540u, 0xad3f8580u,
+      // LDR D0, STR D0, LDRB W11 and STRB W11 with writeback.
+      0xaa1703eeu, 0x910202e9u, 0xfc4085c0u, 0xfc008520u, 0xaa1703eau,
+      0x910222e8u, 0x3840154bu, 0x3800150bu,
+      // Common epilogue.
+      0xa94a7bfdu, 0xa9494ff4u, 0xa94857f6u, 0xa9475ff8u, 0xa94667fau,
+      0x9102c3ffu, 0xd65f03c0u,
+  };
+  auto run = [&](bool expect_ok) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "joined_copy_loops";
+    in.name_len = sizeof("joined_copy_loops") - 1u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!expect_ok) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(status == HEX_OK && res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    const auto high = c.find("__builtin_memcpy(&hex_bank[24], &v");
+    CHECK(high != std::string::npos);
+    const auto low = c.rfind("__builtin_memcpy(&hex_bank[22], &v", high);
+    CHECK(low != std::string::npos && c.find(", 16);", low) < high);
+    const auto d = c.find("__builtin_memcpy(&hex_bank[22], &v", high);
+    CHECK(d != std::string::npos && c.find(", 8);", d) < c.find("hex_bank[23] = 0;", d));
+    CHECK(c.find("hex_bank[23] = 0;", d) != std::string::npos);
+  };
+  run(true);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    run(false);
+    words[at] = saved;
+  };
+  reject(29u, 0xad3f8d80u);  // Wrong high Q store.
+  reject(29u, 0xd503201fu);  // Missing STP.
+  reject(32u, 0xfc408400u);  // Load writes back X0.
+  reject(33u, 0xfc008400u);  // Store writes back X0.
+  reject(33u, 0xfc008521u);  // Wrong D store.
+  reject(36u, 0x38401541u);  // LDRB writes W1.
+  reject(37u, 0x3800150cu);  // Wrong byte store.
+  reject(36u, 0x3840154au);  // Overlapping address and data registers.
+}
+
 int main() {
+  test_joined_copy_loops();
   test_joined_nullable_stack_copy();
   test_joined_double_copy();
   test_guarded_gp_tags();
