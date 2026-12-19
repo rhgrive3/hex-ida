@@ -892,10 +892,10 @@
       "runner": "node-test",
       "lane": "pr-fast",
       "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
+        "reason": "#10090 (baseline 39f0a3eaa): Tail-call return inference loses memcmp's result in an optimized AArch64 ELF. The JS strlen parameter also differs from the expected void pointer.",
         "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 3. type-recovery: FP positional gaps, incoming x0 return, tail-call return, and FP-over-helper-call return -- Expected values to be strictly equal:"
+        "expires": "2026-12-26",
+        "firstError": "func_tail_passthru returns void instead of a value (case 1), tail_strlen emits const char * (case 3)"
       }
     },
     {
@@ -916,13 +916,7 @@
     {
       "path": "tests/decompiler/audit-decompile-entry-ir-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast",
-      "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
-        "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 1. lowerArm64RawAssembly runs inside finalize before closePublicCOutput (declares storage & aligns provenance) -- baseDecompile should declare lowered v0 local:"
-      }
+      "lane": "pr-fast"
     },
     {
       "path": "tests/decompiler/audit-entry-tu-fixes.test.mjs",
@@ -934,10 +928,10 @@
       "runner": "node-test",
       "lane": "pr-fast",
       "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
+        "reason": "#10090 (baseline 39f0a3eaa): The TU emits a tagged struct with a forward declaration and the native IR signature loses DWARF const qualification and parameter name.",
         "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: buildCTranslationUnit deduplicates and merges hex_struct_* typedefs across multiple functions and passes GCC -- The input did not match the regular expression /typedef struct \\{ uint64 field_0; uint64 field_8; \\} hex_struct_a1;/. In"
+        "expires": "2026-12-26",
+        "firstError": "Cases 6 and 8: merged struct declaration mismatch and int const_param(uint32_t* a1) instead of int const_param(const int * p)"
       }
     },
     {
@@ -1120,10 +1114,10 @@
       "runner": "node-test",
       "lane": "pr-fast",
       "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
+        "reason": "#10090 (baseline 39f0a3eaa): Both snapshot verifications diverge from the committed 45-function manifest. Compare native output and shadow metadata before any baseline decision.",
         "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: golden-snapshot.mjs --verify passes 45/45 without mutating manifest.json -- Command failed: /opt/node22/bin/node /home/user/hex-ida/.claude/worktrees/agent-a6ec7d907069a59b6/tools/decompiler/golden-snapshot.mjs --verify"
+        "expires": "2026-12-26",
+        "firstError": "Cases 2 and 3: p00_simple_01_ret_only expected 52 bytes, got 71. All 45 output hashes differ on 39f0a3eaa."
       }
     },
     {
@@ -1316,10 +1310,10 @@
       "runner": "node-test",
       "lane": "pr-fast",
       "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
+        "reason": "#10090 (baseline 39f0a3eaa): Legacy inference retains floating storage for a stack slot used as a pointer. Verify bit-preserving stack accesses.",
         "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: 6. decompile-legacy upgrades stack slots used in pointer dereferences from float/double to uint64 -- The input was expected to not match the regular expression /^\\s*double\\s+.*var_0\\b/m. Input:"
+        "expires": "2026-12-26",
+        "firstError": "Case 6: double stack slot survives a pointer dereference"
       }
     },
     {
@@ -1377,10 +1371,10 @@
       "runner": "node-test",
       "lane": "pr-fast",
       "knownFailing": {
-        "reason": "found-by-registry-wiring 2026-12-03",
+        "reason": "#10090 (baseline 39f0a3eaa): The WASM-first renderer loses C++ receiver and field evidence in the overlay. Preserve the receiver register and field types.",
         "owner": "WO-1",
-        "expires": "2026-12-17",
-        "firstError": "not ok: Round 1 regressions: struct Player *, chained x86_64 cast, cxxEvidence no this=this, opaque method fallback -- Expected this->hp:"
+        "expires": "2026-12-26",
+        "firstError": "Rounds 1, 2, 3, 5: expected this->hp and receiver alias rewrites"
       }
     },
     {
