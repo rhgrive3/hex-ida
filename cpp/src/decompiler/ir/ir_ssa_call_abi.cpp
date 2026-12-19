@@ -3519,13 +3519,8 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     const SsaCallRegSnapshot* snap = scratch.call_snap_by_inst ? scratch.call_snap_by_inst[i] : find_snapshot(fn, i);
     if (!snap) partial = true;
 
-    // Arguments (only bind when prototype actually specifies arguments).
-    if (!proto.has_args) {
-      s.arg_count = 0u;
-      partial = true;
-    } else {
-      s.arg_count = s.abi.arg_count;
-    }
+    // Return-only declarations already took the partial path above.
+    s.arg_count = s.abi.arg_count;
     for (uint32_t a = 0u; a < s.arg_count; ++a) {
       const hex::decomp::ir::IrCallArgBinding& b = s.abi.args[a];
       using Kind = hex::decomp::ir::CallArgBindingKind;

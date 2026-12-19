@@ -533,6 +533,43 @@ static void test_irreducible_cfg_degrades_to_goto() {
   assert(contains(pr.text, "return x;\n"));
 }
 
+// #9993 + #10016: a shared path with a side effect is not an empty
+// break path. The effect must survive independently in both case bodies.
+static void test_switch_shared_tail_keeps_effect() {
+  static uint8_t buf[256 * 1024];
+  hex::Arena arena;
+  init_arena(buf, sizeof(buf), arena);
+  CAstBuilder b(&arena);
+  StructurerSwitchTarget targets[] = {{0, 1}, {1, 2}};
+  StructurerBlock blocks[7]{};
+  for (uint32_t i = 0; i < 7; ++i) {
+    blocks[i].id = i;
+    blocks[i].addr = blocks[i].term_addr = 0x9000ULL + 4u * i;
+  }
+  blocks[0].term_op = TERM_SWITCH;
+  blocks[0].cond = b.make_var("sel");
+  blocks[0].switch_targets = targets;
+  blocks[0].switch_target_count = 2;
+  blocks[0].switch_default = 6;
+  for (uint32_t i = 1; i < 6; ++i) {
+    blocks[i].term_op = TERM_BR;
+    blocks[i].succ_true = i <= 2 ? 3 : static_cast<int32_t>(i + 1);
+  }
+  CStmt* side[] = {b.make_expr_stmt(b.make_call("effect", nullptr, 0u, CType::void_t()))};
+  blocks[4].stmts = side;
+  blocks[4].stmt_count = 1;
+  blocks[6].term_op = TERM_RET;
+  const auto sr = structure_cfg(b, {blocks, 7, 0});
+  assert(sr.ok && !sr.degraded_to_goto && sr.root_block && sr.root_block->stmt_count);
+  const CStmt* sw = sr.root_block->stmts[0];
+  assert(sw->kind == CSTMT_SWITCH && sw->case_count == 2u);
+  for (uint32_t i = 0; i < 2; ++i) {
+    const CStmt* body = sw->cases[i].body;
+    assert(body && body->stmt_count == 2 && body->stmts[0] == side[0]);
+    assert(body->stmts[1]->kind == CSTMT_BREAK);
+  }
+}
+
 static void test_shared_tail_expansion_budget() {
   static uint8_t buf[1024 * 1024];
   hex::Arena arena;
@@ -969,6 +1006,7 @@ int main() {
   test_switch_header_merge_preserves_following_computations(false);
   test_switch_header_merge_preserves_following_computations(true);
   test_irreducible_cfg_degrades_to_goto();
+  test_switch_shared_tail_keeps_effect();
   test_shared_tail_expansion_budget();
   test_budget_and_depth_degrade_to_goto();
   test_two_run_byte_determinism();

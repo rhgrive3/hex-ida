@@ -247,6 +247,18 @@ void test_call_abi_rows_74_75_76_77() {
   CHECK(t.sites[0].ret_value_count == 1u && t.sites[0].ret_value_ids[0] == call);
   CHECK(t.sites[0].swift_error_value_id == kNoVal);  // clear_site (row 76/77)
 
+  // #9993 B8 + #10016: an explicit two-piece return does not establish
+  // the argument list. Bind both values without treating it as an FP result.
+  box.proto.ret.type_name = "__int128";
+  box.proto.ret.bits = 128u;
+  box.proto.ret.bytes = box.proto.ret.alignment = 16u;
+  site.init_fixed(g_site_buf, sizeof(g_site_buf));
+  CHECK(materialize_ssa_call_sites(fn, Arm64AbiVariant::DARWIN_ARM64, &lookup, site, &t) == HEX_OK);
+  CHECK(t.count == 1u && t.sites[0].has_proto && t.sites[0].partial);
+  CHECK(t.sites[0].arg_count == 0u && !t.sites[0].ret_only_bound);
+  CHECK(t.sites[0].ret_value_count == 2u && t.sites[0].ret_value_ids[0] == call);
+  CHECK(t.sites[0].ret_value_ids[1] == x1_def);
+
   // Swift throwing void call (B5/B8): the error register is bound or the site
   // is partial; it is never silently treated as preserved.
   box.proto = CallPrototype{};

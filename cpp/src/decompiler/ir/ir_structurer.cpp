@@ -957,6 +957,15 @@ class CfgStructurer {
     return true;
   }
 
+  // #9993 test_r2_f5_switch_in_loop_multisource_bfs_no_degrade:
+  // 256 cases can share a 128-block empty branch chain. Cache only a
+  // fully traversed path to this switch's break, with its source location.
+  // Keep #10016 test_shared_tail_expansion_budget's work limit unchanged.
+  struct EmptyBreakPath {
+    int32_t start = -1;
+    int32_t last = -1;
+  };
+
   bool structure_switch(const StructurerBlock& blk,
                         int32_t merge_block,
                         int32_t loop_header,
@@ -1026,12 +1035,13 @@ class CfgStructurer {
     }
 
     hex::Vec<CSwitchCase> cases(arena_);
+    EmptyBreakPath empty_path;
 
     for (const SwitchGroup& group : groups) {
       const int32_t target = group.target;
       hex::Vec<CStmt*> case_stmts(arena_);
       if (is_valid_block(target) && target != merge_block) {
-        if (!structure_region(target, merge_block, loop_header, merge_block, -1, depth + 1u, case_stmts)) {
+        if (!structure_region(target, merge_block, loop_header, merge_block, -1, depth + 1u, case_stmts, &empty_path)) {
           return false;
         }
       }
@@ -1113,7 +1123,9 @@ class CfgStructurer {
                         int32_t loop_exit,
                         int32_t skip_loop_header,
                         uint32_t depth,
-                        hex::Vec<CStmt*>& out) {
+                        hex::Vec<CStmt*>& out,
+                        EmptyBreakPath* empty_path = nullptr) {
+    int32_t empty_start = -1;
     if (depth >= opts_.max_recursion_depth) {
       abort_reason_ = STRUCT_DEGRADE_RECURSION_DEPTH;
       return false;
@@ -1166,6 +1178,7 @@ class CfgStructurer {
           abort_reason_ = STRUCT_DEGRADE_REGION_BOUNDARY;
           return false;
         }
+        empty_start = -1;
         emitted_loop_[lid] = 1u;
         const LoopInfo& lp = loop_forest_.loops[lid];
         if (!structure_loop(lp, stop_block, depth + 1u, out)) return false;
@@ -1190,9 +1203,18 @@ class CfgStructurer {
         return true;
       }
 
+      if (blk.term_op != TERM_BR || blk.stmt_count) empty_start = -1;
       if (blk.term_op == TERM_BR) {
         const int32_t nxt = blk.succ_true;
+        if (empty_path && empty_path->start >= 0 && cur == empty_path->start) {
+          const auto& last = cfg_.blocks[empty_path->last];
+          CStmt* brk = builder_.make_break(effective_term_addr(last), last.id);
+          if (!brk || !out.push_back(brk)) return false;
+          ++stats_.num_break;
+          return true;
+        }
         if (loop_exit >= 0 && nxt == loop_exit) {
+          if (empty_path && empty_start >= 0) *empty_path = {empty_start, cur};
           CStmt* brk = builder_.make_break(effective_term_addr(blk), blk.id);
           if (!brk || !out.push_back(brk)) return false;
           ++stats_.num_break;
@@ -1205,6 +1227,7 @@ class CfgStructurer {
           ++stats_.num_continue;
           return true;
         }
+        if (empty_path && empty_start < 0) empty_start = nxt;
         cur = nxt;
         continue;
       }

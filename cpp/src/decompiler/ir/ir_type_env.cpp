@@ -716,7 +716,9 @@ IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bit
                        !(n_char && (n_int || n_short || n_long));
     if (valid && n_signed + n_unsigned + n_int + n_long + n_short + n_char > 0u) {
       const uint8_t bits = n_char ? 8u : n_short ? 16u : n_long ? 64u : 32u;
-      return n_unsigned ? IrType::uint_n(bits) : IrType::int_n(bits);
+      // #9993 + #10016: "const int unsigned short" takes this path
+      // rather than the common aliases (test_type_lattice_and_c_parsing).
+      return with_const(n_unsigned ? IrType::uint_n(bits) : IrType::int_n(bits));
     }
   }
 

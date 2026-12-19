@@ -6123,9 +6123,9 @@ HexStatus build_arm64_ssa(
 
     // Guard (stable ID PR10016-ENTRY-LOOP, found while reproducing PR #10016
     // review thread 4835574432; regression test_ir_decompile_native
-    // test_branch_to_entry_is_refused): entry definitions live in block 0
-    // and no PHI joins them with a back edge into block 0, so every read of
-    // an entry value inside such a loop sees the entry value on every
+    // test_branch_to_entry_is_refused): #9993 joins the caller and the
+    // back edge in SSA, but C lowering cannot initialize such a PHI on
+    // the virtual predecessor. Losing the update repeats the first
     // iteration. `1: add x1,x1,#1; cmp x1,#4; b.ne 1b; mov x0,x1; ret`
     // returns 4 but became `do { v1 = a2 + 1; } while (v1 != 4);`, which
     // never ends for a2 != 3. Refuse when a slot redefined around such an
@@ -6171,7 +6171,14 @@ HexStatus build_arm64_ssa(
         }
         if (ins.op == OP_PHI && out->phi_args && ins.phi_off <= out->num_phi_args &&
             ins.phi_cnt <= out->num_phi_args - ins.phi_off) {
-          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) note(out->phi_args[ins.phi_off + k].val);
+          for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+            const PhiArg& arg = out->phi_args[ins.phi_off + k];
+            // #9993 rows 69/70: the virtual seed is not a machine read.
+            // A dead entry PHI for a register overwritten before use must
+            // not reject an LL/SC retry (test_arm64_llsc_native).
+            if (ins.block == 0u && arg.pred_blk == kNoVal) continue;
+            note(arg.val);
+          }
         }
       }
       for (uint32_t a2 = 0u; out->call_args && a2 < out->num_call_args; ++a2) note(out->call_args[a2]);
@@ -6186,6 +6193,13 @@ HexStatus build_arm64_ssa(
         if ((entry_read[id] & 1u) != 0u &&
             ins.op == OP_CALL_CLOBBER && ins.subop == CLOBBER_KEEP_LO64) {
           note(ins.src1);
+        }
+      }
+      if (opts.require_lowerable_entry) {
+        for (uint32_t k = blk_phi_off[0]; k < blk_phi_off[1]; ++k) {
+          const uint32_t id = blk_phi_ids[k];
+          if (entry_redef[out->insts[id].slot] && (entry_read[id] & 1u) != 0u)
+            return HEX_ERR_UNSUPPORTED;
         }
       }
       for (uint32_t sl = 0u; sl < nslots; ++sl) {

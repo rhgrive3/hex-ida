@@ -1990,6 +1990,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   ssa_opts.is_swift_abi =
       in.swift_abi || (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   ssa_opts.run_optimize = true;
+  ssa_opts.require_lowerable_entry = true;
   ssa_opts.preserve_display_returns = in.output_intent == IrV2OutputIntent::Display &&
       !(in.user_ctx && in.user_ctx->has_ret_type());
   ssa_opts.check_executable_return_abi = in.output_intent == IrV2OutputIntent::Recompile;

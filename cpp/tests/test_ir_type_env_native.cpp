@@ -433,6 +433,9 @@ void test_type_lattice_and_c_parsing(void) {
   assert(ld_mid.kind == TypeKind::DOUBLE && ld_mid.bit_width == 128u && ld_mid.is_const);
   assert(parse_c_type("unsigned short int const").is_const);
   assert(parse_c_type("const signed long long int").is_const);
+  const IrType reordered = parse_c_type("const int unsigned short");
+  assert(reordered.is_const && reordered.kind == TypeKind::UINT_N && reordered.bit_width == 16u);
+  assert(parse_c_type("const int unsigned signed").is_unknown());
   const IrType i64_const = parse_c_type("int64_t const");
   assert(i64_const.kind == TypeKind::INT_N && i64_const.bit_width == 64u);
   const IrType d_const_ptr = parse_c_type("double const*");

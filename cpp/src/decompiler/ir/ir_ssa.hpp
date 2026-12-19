@@ -188,6 +188,8 @@ struct SsaBuildOptions {
   // Missing names and dynamic dispatch entries do not establish identity.
   bool (*can_share_direct_return_bank)(void* user, uint64_t target) = nullptr;
   void* direct_return_bank_user = nullptr;
+  // C lowering cannot yet emit copies on the virtual caller edge of block 0.
+  bool require_lowerable_entry = false;
 };
 
 // Register state reaching a call, captured immediately before each OP_CALL / OP_ICALL
