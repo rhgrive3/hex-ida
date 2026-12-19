@@ -1000,7 +1000,13 @@
     {
       "path": "tests/decompiler/closure-memory-init-and-globals.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "requires aarch64-linux-gnu-gcc and qemu-aarch64 (no registry lane/need exists)",
+        "owner": "WO-1",
+        "expires": "2026-12-31",
+        "firstError": "not ok: memory subscript closure initializes uint8_t * memory = (uint8_t *)0, is idempotent, and reads real buffer bytes under qemu-aarch64 without SIGSEGV -- memory-init-buffer-read failed:"
+      }
     },
     {
       "path": "tests/decompiler/decompile-engine-field.test.mjs",
@@ -1053,7 +1059,13 @@
     {
       "path": "tests/decompiler/humaneval-closure-got-fixes.test.mjs",
       "runner": "node-test",
-      "lane": "pr-fast"
+      "lane": "pr-fast",
+      "knownFailing": {
+        "reason": "requires aarch64-linux-gnu-gcc and qemu-aarch64 (no registry lane/need exists)",
+        "owner": "WO-1",
+        "expires": "2026-12-31",
+        "firstError": "not ok: Fix 1: stack_chk_fail emits __stack_chk_fail alias without null include, is idempotent, and compiles+links under aarch64-linux-gnu-gcc -- stack-chk-fail-compile-link failed:"
+      }
     },
     {
       "path": "tests/decompiler/humaneval-legacy-fixes.test.mjs",
