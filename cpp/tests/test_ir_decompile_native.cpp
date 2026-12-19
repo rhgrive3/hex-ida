@@ -9290,7 +9290,99 @@ static void test_joined_cursor_store() {
   reject(35u, 0x3d800001u);  // Wrong Q store.
 }
 
+// #10016 (4415): carry the selected S0 and the S1/S2 running total through a join.
+static void test_joined_scalar_selection() {
+  uint32_t words[] = {
+      // Spill D8 and the preserved GPs, then test the skip guard.
+      0xd10243ffu, 0x6d0223e9u, 0xa9036ffcu, 0xa90467fau, 0xa9055ff8u,
+      0xa90657f6u, 0xa9074ff4u, 0xa9087bfdu, 0x910203fdu, 0xb9577408u,
+      0x51000508u, 0xb9177408u, 0xb9576008u, 0x51000508u, 0x7100051fu,
+      0x54000668u,
+      // Prepare the table, count and S8 target, then obtain the sample by BL.
+      0xaa0003f3u, 0xaa0203f4u, 0x2a0303f5u, 0xbd400268u, 0x940000a0u,
+      0x94000090u, 0x710006a8u, 0x540001cdu,
+      // Extract mantissa bits and scale by 100. Compare the first weight.
+      0xd3497c09u, 0x32091929u, 0x1e270120u, 0x1e3e1001u, 0x1e212800u,
+      0x52a85909u, 0x1e270121u, 0x1e210800u, 0xbd400681u, 0x1e212000u,
+      0x540000a5u,
+      // Select a single entry or initialize the running sum.
+      0xaa1403e9u, 0x14000013u, 0x8b28ce89u, 0x14000011u, 0xd280000au,
+      0x1e2703e2u, 0x1e222821u, 0xd100050bu, 0xaa1403e9u, 0xeb0a017fu,
+      0x54000120u,
+      // Accumulate S1 += S2. Advance a pair of 32-bit values.
+      0xbd400d22u, 0x1e222821u, 0x91002129u, 0x9100054au, 0x1e212000u,
+      0x54ffff25u, 0xeb08015fu, 0x54000043u, 0x8b080e89u,
+      // Load the selected S0. Return on a match with a populated field.
+      0xbd400120u, 0x1e202100u, 0x54000061u, 0xf94bd668u, 0xb50000e8u,
+      // Otherwise dispatch through a second member.
+      0xf94bd268u, 0xf9402100u, 0xbd577a60u, 0xf9400008u, 0xf9404108u,
+      0xd63f0100u,
+      // Restore D8, the preserved GPs and SP.
+      0xa9487bfdu, 0xa9474ff4u, 0xa94657f6u, 0xa9455ff8u, 0xa94467fau,
+      0xa9436ffcu, 0x6d4223e9u, 0x910243ffu, 0xd65f03c0u,
+  };
+  auto run = [&](bool expect_ok) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+    scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = sizeof(words) / sizeof(words[0]);
+    in.base_addr = kBase;
+    in.name = "joined_scalar_selection";
+    in.name_len = sizeof("joined_scalar_selection") - 1u;
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = IrV2OutputIntent::Recompile;
+    IrV2Result res{};
+    const auto status = decompile_arm64_ir_v2(out, scratch, in, &res);
+    if (!expect_ok) {
+      CHECK(status == HEX_ERR_UNSUPPORTED && !res.validate.ok);
+      return;
+    }
+    CHECK(status == HEX_OK && res.validate.ok);
+    const std::string c(res.text ? res.text : "", res.text_len);
+    const auto sample = c.find("hex_resume_2:");
+    CHECK(sample != std::string::npos);
+    auto mirrors = [&](const char* clear, const char* copy, unsigned n) {
+      size_t pos = sample;
+      for (unsigned i = 0u; i < n; ++i) {
+        pos = c.find(clear, pos);
+        CHECK(pos != std::string::npos);
+        pos = c.find(copy, pos);
+        CHECK(pos != std::string::npos);
+        pos = c.find(", 4);", pos);
+        CHECK(pos != std::string::npos);
+      }
+    };
+    mirrors("hex_bank[23] = 0;", "__builtin_memcpy(&hex_bank[22], &v", 4u);
+    mirrors("hex_bank[25] = 0;", "__builtin_memcpy(&hex_bank[24], &v", 5u);
+    mirrors("hex_bank[27] = 0;", "__builtin_memcpy(&hex_bank[26], &v", 2u);
+  };
+  run(true);
+  auto reject = [&](uint32_t at, uint32_t word) {
+    const uint32_t saved = words[at];
+    words[at] = word;
+    run(false);
+    words[at] = saved;
+  };
+  reject(19u, 0xd503201fu);  // Missing S8 initializer.
+  reject(56u, 0x1e202108u);  // Compare with zero.
+  reject(26u, 0x1e2702e0u);  // Uninitialized W23 as S0.
+  reject(24u, 0xd3497c29u);  // X1 clobbered by BL.
+  reject(28u, 0x1e222800u);  // S2 input before initialization.
+  reject(31u, 0x1e210801u);  // Multiply changes S1.
+  reject(32u, 0xbd400721u);  // Uninitialized X25 base.
+  reject(37u, 0x8b28ce80u);  // Scaled address overwrites X0.
+  reject(40u, 0x1e2703e3u);  // Zero S3 instead of S2.
+  reject(46u, 0xbd400d23u);  // Load S3 instead of S2.
+  reject(47u, 0x1e222800u);  // Update S0 instead of the accumulator.
+  reject(55u, 0xbd400320u);  // Uninitialized X25 selected value.
+  reject(55u, 0xfd400120u);  // D0 overwrite.
+  reject(26u, 0x1e270100u);  // Move W8 rather than call-derived bits.
+}
+
 int main() {
+  test_joined_scalar_selection();
   test_joined_cursor_store();
   test_joined_copy_loops();
   test_joined_nullable_stack_copy();

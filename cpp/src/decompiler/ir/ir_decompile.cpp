@@ -32,6 +32,7 @@ struct JoinedReturnWrites {
   uint32_t nullable_x0 = kNoVal;
   uint32_t copy_cursor = kNoVal;
   bool saw_cursor_store = false;
+  bool scalar_selection = false;
   bool saw_x0_zero = false;
   static constexpr uint32_t kCapacity = 16u;
   // #10016 (2180), test_resume_swift_error_carrier. A bare SSA id
@@ -45,6 +46,78 @@ struct JoinedReturnWrites {
   }
   uint32_t count = 0u;
 };
+
+// Every incoming definition of the comparison target must be a
+// computed scalar, never the unwritten preserved register itself.
+static bool scalar_selection_compare(const SsaFunction& fn, uint32_t load,
+                                     uint64_t pc, uint32_t reg) {
+  auto defined = [&](uint32_t id) {
+    if (id >= fn.num_insts) return false;
+    const auto& v = fn.insts[id];
+    const auto off = v.pc - fn.base_addr;
+    return !v.dead && v.width == 32u && v.reg_class == REG_CLASS_VEC &&
+        (v.op == OP_MEM_LOAD || v.op == OP_FP_MADD) &&
+        !(off % 4u) && off / 4u < fn.word_count && fn.dec[off / 4u].rd == reg;
+  };
+  for (uint32_t i = load + 1u; i < fn.num_insts; ++i) {
+    const auto& cmp = fn.insts[i];
+    if (cmp.dead || cmp.op != OP_FP_CMP || cmp.pc != pc || cmp.src1 != load ||
+        cmp.src0 >= fn.num_insts) continue;
+    if (defined(cmp.src0)) return true;
+    const auto& p = fn.insts[cmp.src0];
+    if (p.dead || p.op != OP_PHI || !p.phi_cnt || !fn.phi_args ||
+        p.phi_off > fn.num_phi_args || p.phi_cnt > fn.num_phi_args - p.phi_off)
+      return false;
+    for (uint32_t j = 0u; j < p.phi_cnt; ++j)
+      if (!defined(fn.phi_args[p.phi_off + j].val)) return false;
+    return true;
+  }
+  return false;
+}
+
+// #10016, test_joined_scalar_selection. The recurrence consumes an
+// initialized S value or its own prior result through a two-input PHI.
+// No implicit entry, callee-saved or call-clobbered scalar may feed it.
+static bool joined_scalar_inputs(const SsaFunction& fn, const JoinedReturnWrites& w) {
+  auto mirrored = [&](uint32_t id, uint8_t tag) {
+    for (uint32_t k = 0u; k < w.count; ++k)
+      if (w.writes[k].id == id && w.writes[k].tag == tag) return true;
+    return false;
+  };
+  for (uint32_t i = 0u; i < w.count; ++i) {
+    const auto tag = w.writes[i].tag;
+    if (tag < 0x60u || tag > 0x62u) return false;
+    const auto& ins = fn.insts[w.writes[i].id];
+    if (ins.op == OP_MEM_LOAD) continue;  // Address already checked.
+    if (ins.op == OP_FP_MOV) {
+      if (ins.subop == FP_MOV_IMM) continue;
+      // GP bit construction must be a direct call result shifted and
+      // masked with constants before the exponent is inserted.
+      uint32_t id = ins.src0;
+      const IrOp ops[] = {OP_OR, OP_AND, OP_LSR};
+      for (auto op : ops) {
+        if (id >= fn.num_insts) return false;
+        const auto& v = fn.insts[id];
+        if (v.dead || v.op != op || v.src1 >= fn.num_insts ||
+            fn.insts[v.src1].op != OP_CONST) return false;
+        id = v.src0;
+      }
+      if (id >= fn.num_insts || fn.insts[id].dead || fn.insts[id].op != OP_CALL) return false;
+      continue;
+    }
+    if (!mirrored(ins.src1, static_cast<uint8_t>(tag + 1u))) return false;
+    if (mirrored(ins.src0, tag)) continue;
+    if (ins.src0 >= fn.num_insts || !fn.phi_args) return false;
+    const auto& p = fn.insts[ins.src0];
+    if (p.dead || p.op != OP_PHI || p.reg_class != REG_CLASS_VEC || p.phi_cnt != 2u ||
+        p.phi_off > fn.num_phi_args || fn.num_phi_args - p.phi_off < 2u) return false;
+    const auto first = fn.phi_args[p.phi_off].val;
+    const auto second = fn.phi_args[p.phi_off + 1u].val;
+    if (first == second || (first != w.writes[i].id && second != w.writes[i].id) ||
+        !mirrored(first, tag) || !mirrored(second, tag)) return false;
+  }
+  return true;
+}
 
 // #10016 (2421, 2615), test_joined_stack_s_pair. The only RET block
 // begins with LDP S0,S1,[sp,#off], followed only by frame restores. A
@@ -295,6 +368,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
       q[qt++] = v;
       return true;
     };
+    const bool scalar_index = cursor && q_id && vec_width == 32u;
     if (!push(addr_id)) return false;
     while (qh < qt) {
       const uint32_t v = q[qh++];
@@ -327,7 +401,8 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           break;
         case OP_SHL:
           if (!q_id || ins.src1 >= fn.num_insts ||
-              fn.insts[ins.src1].op != OP_CONST || fn.insts[ins.src1].imm != (cursor ? 3u : 4u))
+              fn.insts[ins.src1].op != OP_CONST || (fn.insts[ins.src1].imm != (cursor ? 3u : 4u) &&
+              !(scalar_index && fn.insts[ins.src1].imm == 2u)))
             return false;  // Pointer-table index or full Q element index.
           [[fallthrough]];
         case OP_ADD:
@@ -337,7 +412,8 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         case OP_PHI: {
           // #10016 (3040), test_joined_double_copy. For an advancing
           // cursor, visit both the initial address and the loop update.
-          if (q_id && ((!cursor && vec_width != 64u) || ins.phi_cnt != 2u ||
+          if (q_id && ((!cursor && vec_width != 64u) ||
+                       (ins.phi_cnt != 2u && !(scalar_index && ins.phi_cnt <= 4u)) ||
                        ins.reg_class != REG_CLASS_GP || ins.width != 64u))
             return false;
           if (ins.phi_cnt == 0u || !fn.phi_args || ins.phi_off > fn.num_phi_args ||
@@ -348,7 +424,12 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
           break;
         }
         case OP_SELECT:
-          if (q_id) return false;
+          if (q_id) {
+            if (!scalar_index || ins.src0 >= fn.num_insts) return false;
+            const auto& flag = fn.insts[ins.src0];
+            if (flag.dead || flag.op != OP_FLAG_SUB || !push(flag.src0) ||
+                !push(flag.src1)) return false;
+          }
           if (!push(ins.src1) || !push(ins.src2)) return false;
           break;
         default:
@@ -403,6 +484,13 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   bool saw_early_ret = false;
   bool saw_blr = false;
   const auto cursor_id = joined_writes ? joined_copy_cursor(fn) : kNoVal;
+  // #10016 (4415 vs 2266). Indexed selections require the complete
+  // recurrence proof, including ADD with a sign-extended scaled index.
+  bool indexed_selection = false;
+  for (uint32_t k = 0u; k < fn.word_count; ++k)
+    if (fn.dec[k].kind == DEC_ADD_EXT && fn.dec[k].subop == 6u && fn.dec[k].aux == 3u)
+      indexed_selection = true;
+  bool saw_scalar_write = false, saw_selection = false, saw_scale = false;
   bool saw_bare_x0_load = false;
   bool saw_w0_literal = false;
   bool saw_x0_load = false;
@@ -469,7 +557,7 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
       // #10016, test_joined_scalar_bank. Defer these S-register
       // definitions to verified_scalar_bank after ABI planning. Exclude
       // all load writebacks and pair writes to possible return lanes.
-      if (joined_writes && !s_pair && d.flags == DEC_FLAG_FP_SIMD &&
+      if (!indexed_selection && joined_writes && !s_pair && d.flags == DEC_FLAG_FP_SIMD &&
           d.width == 32u && d.rd <= 15u &&
           ((d.kind == DEC_MEM_LOAD && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
             (d.rn != 31u || d.rd < 8u)) ||
@@ -481,7 +569,53 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
         joined_writes->scalar_bank = true;
         continue;
       }
+      // #10016 (4415), test_joined_scalar_selection. All scalar
+      // assignments in the weighted selection must remain live. The
+      // final load feeds a compare against a preserved scalar. Each
+      // executed write clears the other 96 bits of its result register.
+      if (indexed_selection && joined_writes && d.width == 32u && d.flags == DEC_FLAG_FP_SIMD && d.rd <= 2u &&
+          (d.kind == DEC_MEM_LOAD || d.kind == DEC_FP_MOV || d.kind == DEC_FP_BINOP)) {
+        uint32_t id = kNoVal;
+        if (d.kind == DEC_MEM_LOAD) {
+          if (d.addr_mode != ADDR_UNSIGNED_OFFSET || d.rn < 8u || d.rn > 28u ||
+              !has_proven_load_base(b, d.pc, &id, 32u, nullptr, true)) return false;
+          if (!d.rd) {
+            if (saw_selection || i + 1u >= fn.blk_end[b]) return false;
+            const auto& cmp = fn.dec[i];
+            if (cmp.kind != DEC_FP_CMP || cmp.subop || cmp.rn < 8u || cmp.rn > 15u || cmp.rm ||
+                cmp.width != 32u || fn.dec[i + 1u].kind != DEC_B_COND ||
+                !scalar_selection_compare(fn, id, cmp.pc, cmp.rn)) return false;
+            saw_selection = true;
+          }
+        } else {
+          const bool mul = d.kind == DEC_FP_BINOP && !d.rd && d.subop == FP_MUL;
+          if (d.kind == DEC_FP_MOV) {
+            if (d.subop != FP_MOV_IMM && !(d.subop == FP_MOV_FROM_GP &&
+                (d.rn == 31u || (d.rn >= 8u && d.rn <= 28u)))) return false;
+          } else if ((!mul && d.subop != FP_ADD) || d.rn != d.rd || d.rm != d.rd + 1u ||
+                     d.rd >= 2u) return false;
+          for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+            const auto& t = fn.insts[k];
+            if (t.dead || t.block != b || t.pc != d.pc || t.reg_class != REG_CLASS_VEC ||
+                t.width != 32u || t.op != (d.kind == DEC_FP_MOV ? OP_FP_MOV :
+                    (mul ? OP_FP_MUL : OP_FP_ADD))) continue;
+            if (id != kNoVal) return false;
+            id = k;
+          }
+          if (id == kNoVal) return false;
+          if (mul) saw_scale = true;
+        }
+        if (!joined_writes->append(id, static_cast<uint8_t>(0x60u | d.rd))) return false;
+        saw_scalar_write = true;
+        continue;
+      }
       switch (d.kind) {
+        case DEC_ADD_EXT:
+          if (!joined_writes || d.flags || d.width != 64u || d.rd < 8u || d.rd > 28u ||
+              d.rn < 19u || d.rn > 28u || d.rm < 8u || d.rm > 28u ||
+              d.subop != 6u || d.aux != 3u) return false;
+          saw_scalar_write = true;
+          break;
         case DEC_RET:
           if (d.rn != 30u) return false;
           break;
@@ -1062,6 +1196,12 @@ static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn
   if (out_reaches_entry) *out_reaches_entry = hit_entry;
   if (out_has_bare_x0_load) *out_has_bare_x0_load = saw_bare_x0_load;
   else if (saw_bare_x0_load && !saw_blr) return false;
+  if (saw_scalar_write) {
+    if (!joined_writes || !saw_selection || !saw_scale || !hit_entry || !saw_blr ||
+        saw_early_ret || (out_replaces_x0 && *out_replaces_x0)) return false;
+    if (!joined_scalar_inputs(fn, *joined_writes)) return false;
+    joined_writes->scalar_selection = true;
+  }
   if (joined_writes && (joined_writes->saw_cursor_store || joined_writes->copy_cursor != kNoVal)) {
     if (!joined_writes->saw_cursor_store || joined_writes->copy_cursor == kNoVal ||
         !hit_entry || saw_blr || saw_early_ret || (out_replaces_x0 && *out_replaces_x0))
@@ -2238,6 +2378,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
         if (writes[id] && writes[id] != tag) return reject_opaque();
         writes[id] = tag;
       }
+      if (joined_writes.scalar_selection && (!table.resume_fp_pair_count ||
+          table.resume_result_x1_offset || !has_icall_site)) return reject_opaque();
       if (joined_writes.copy_cursor != kNoVal) {
         const auto id = joined_writes.copy_cursor;
         if (!all_direct || writes[id] || fn.insts[id].dead || table.resume_result_x1_offset)
