@@ -117,7 +117,7 @@ struct alignas(4) HexStyleOutMeta {
   uint32_t out_flags;            // +0x2C HEX_STYLE_OUT_*
 };
 
-struct alignas(4) HexStyleArgs {
+struct HexStyleArgs {
   // Input buffers
   const char*                  text_buf;          // +0x00
   uint32_t                     text_buf_len;      // +0x04
