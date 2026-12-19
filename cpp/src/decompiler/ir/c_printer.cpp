@@ -2346,7 +2346,7 @@ class CPrinter {
         return !oom_ && !truncated_;
       });
       if ((func.resume_error_slot || func.resume_error_carrier_slot) &&
-          resume_error_reads_ != ((func.resume_odd_error_frame || func.resume_outgoing_error) ? 0u : 1u))
+          resume_error_reads_ != ((func.resume_odd_error_frame || func.resume_outgoing_error || func.resume_allocated_error) ? 0u : 1u))
         declaration_conflict_ = true;
       if (func.resume_sites && func.resume_general && resume_emit_seq_ != resume_emit_total_) {
         declaration_conflict_ = true;
@@ -2970,6 +2970,11 @@ class CPrinter {
     // #10016, test_resume_swift_error_carrier. X21 is backed by a
     // verified nonvolatile GP, never a fabricated stack offset.
     const uint32_t carrier = f.resume_error_carrier_slot;
+    if (f.resume_allocated_error &&
+        (carrier != 12u || f.resume_receiver_slot != 13u || f.resume_pair_count != 1u ||
+         f.resume_bytes != 32u || f.resume_pair_offs[0] || f.resume_pairs[0][0] != 19u ||
+         f.resume_pairs[0][1] != 20u || f.resume_fp_pair_count || !f.resume_no_caller_stack))
+      return false;
     if (f.resume_odd_error_frame &&
         (carrier < 14u || f.resume_receiver_slot < 14u || f.resume_count != 2u ||
          f.resume_pair_count < 2u || f.resume_pair_offs[0] || f.resume_pairs[0][1] != 28u ||
@@ -2986,6 +2991,8 @@ class CPrinter {
         if (site.is_tail || site.clear_error_slot || site.error_arg_slot ||
             (site.keep_receiver && (!f.resume_receiver_slot || site.receiver_slot)) ||
             (site.temp_x21 && (site.capture_error || f.resume_receiver_slot))) return false;
+        if (f.resume_allocated_error && (!site.keep_receiver || site.indirect ||
+            (site.capture_error && capture))) return false;
         capture |= site.capture_error;
       }
       if (!capture) return false;
@@ -3756,6 +3763,7 @@ class CPrinter {
       resume_occs_[occ].spill_cnt = static_cast<uint8_t>(cnt);
       resume_occs_[occ].remat_cnt = static_cast<uint8_t>(rcnt);
     }
+    if (f.resume_allocated_error && peak_spills) return false;
     resume_extra_spill_bytes_ = 0u;
     // These registers belong to the machine call, not to C temporaries.
     if (f.resume_error_slot) {
@@ -3999,6 +4007,10 @@ class CPrinter {
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
         const uint32_t a = f.resume_pairs[p][0], b = f.resume_pairs[p][1];
         const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_pair_offs[p];
+        if (f.resume_allocated_error) {
+          emit_c("        \"str x19,[x29,#-16]\\n.cfi_offset x19, -32\\n\"\n");
+          continue;
+        }
         emit_c("        \"stp x"); emit_u64_dec(a); emit_c(", x"); emit_u64_dec(b);
         emit_c(", [x29,#-"); emit_u64_dec(fp_neg); emit_c("]\\n.cfi_offset x");
         emit_u64_dec(a); emit_c(", -"); emit_u64_dec(extra + fp_neg + 16u);
@@ -4095,7 +4107,7 @@ class CPrinter {
           }
         } else {
           emit_c("\\nb.ne 3f\\n");
-          if (f.resume_outgoing_error && resume_emit_capture_[j - 1u]) {
+          if ((f.resume_outgoing_error || f.resume_allocated_error) && resume_emit_capture_[j - 1u]) {
             emit_c("mov x19,x0\\nmov x21,x0\\nblr x16\\n");
           } else if (carrier && resume_emit_capture_[j - 1u]) {
             emit_c("mov x21,x"); emit_u64_dec(carrier);
@@ -4166,6 +4178,10 @@ class CPrinter {
       for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
         const uint32_t a = f.resume_pairs[p][0], b = f.resume_pairs[p][1];
         const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_pair_offs[p];
+        if (f.resume_allocated_error) {
+          emit_c("        \"ldr x19,[x29,#-16]\\n.cfi_restore x19\\n\"\n");
+          continue;
+        }
         emit_c("        \"ldp x"); emit_u64_dec(a); emit_c(",x"); emit_u64_dec(b);
         emit_c(",[x29,#-"); emit_u64_dec(fp_neg); emit_c("]\\n.cfi_restore x");
         emit_u64_dec(a); emit_c("\\n.cfi_restore x"); emit_u64_dec(b); emit_c("\\n\"\n");
@@ -4276,6 +4292,8 @@ class CPrinter {
           emit_c(" = ("); emit_type(param.type);
           if (f.resume_record_q_offset && (reg == 20u || reg == 21u)) {
             emit_ch(')'); emit_sv(frame_out_); emit_ch('['); emit_u64_dec(reg - 8u); emit_c("];\n");
+          } else if (f.resume_allocated_error && reg == 20u) {
+            emit_ch(')'); emit_sv(frame_out_); emit_c("[13];\n");
           } else {
             emit_c(")*(uint64_t *)(stack_frame + ");
             emit_u64_dec(saved_off[reg]); emit_c(");\n");

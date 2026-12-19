@@ -165,7 +165,7 @@ struct SsaCallSite {
   bool resume_has_x8_offset;    // Generalized resumable frame: X8 is an in-frame SP offset (may be 0).
   int64_t resume_x8_offset;     // Negative entry-SP offset when resume_has_x8_offset is true.
   bool resume_has_x20_offset;   // Generalized resumable frame: X20 is an in-frame SP offset (may be 0).
-  bool resume_capture_error;  // Mirror post-call X21 in the verified saved GP.
+  bool resume_capture_error;  // Transfer Swift error at this call, as described by allocated_error.
   bool resume_keep_receiver;  // Keep path-dependent X20 across a join.
   bool resume_has_temp_x21;
   uint32_t resume_temp_x21;
@@ -205,6 +205,7 @@ struct SsaCallAbiTable {
   bool resume_x8_general = false;  // Generalized multi-pair resumable frame (x19..x28).
   bool resume_preserve_x21 = false;  // Reserve the second GP spill across both BLs.
   bool unverified_error_carrier = false;  // Captured X21 without a complete transfer proof.
+  bool allocated_error = false;  // X0 is published in X19 and X21 before notification.
   uint8_t error_carrier_slot = 0u;  // Saved GP bank slot carrying unsaved Swift X21.
   uint16_t resume_fp_depth = 0u;  // Nonzero for FP/LR below the GP save area.
   uint16_t resume_record_q_offset = 0u;  // Guarded receiver copy-back of X8 and Q0.

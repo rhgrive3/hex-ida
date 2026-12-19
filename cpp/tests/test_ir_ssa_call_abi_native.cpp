@@ -18633,6 +18633,38 @@ static void test_resume_swift_error_carrier() {
     CHECK(!bad.text_len);
     words[index] = saved;
   };
+  // Constructed error in X0 with a live SP+8 local on the other path.
+  {
+    uint32_t words[] = {
+        0xf81e0ff3u, 0xa9017bfdu, 0x910043fdu, 0xaa1503f3u, 0x940009dcu, 0xf9400a88u,
+        0xf9400289u, 0xb4000269u, 0xf940068au, 0xcb09014au, 0xeb0a011fu, 0x54000201u,
+        0x97ff1d39u, 0xaa0003e1u, 0xf0003f00u, 0x911d4000u, 0xd2800002u, 0x52800003u,
+        0x940aa998u, 0xaa0003f3u, 0xf0002a28u, 0x3dc3fd00u, 0x3d800020u, 0xaa0003f5u,
+        0x940aaab8u, 0x1400001au, 0xb4fffe48u, 0x38e86928u, 0x12001d09u, 0x53067d2au,
+        0x3318152au, 0x5290382bu, 0x0b0b014au, 0x7201011fu, 0x1a891548u, 0x5ac01109u,
+        0x53037d29u, 0x5280008au, 0xcb090141u, 0x531d7029u, 0x927d0929u, 0x9280000au,
+        0x9ac92149u, 0xb207dbeau, 0xf29fdfeau, 0xf2e01fcau, 0x8b284148u, 0x8a290108u,
+        0xf90007e8u, 0x910023e0u, 0x940a982fu, 0xaa1303f5u, 0xa9417bfdu, 0xf84207f3u,
+        0xd65f03c0u,
+    };
+    constexpr size_t n = sizeof(words) / sizeof(words[0]);
+    IrV2Result r{};
+    CHECK(run_words(words, n, "allocated_error", IrV2OutputIntent::Recompile, r) == HEX_OK);
+    CHECK(r.validate.ok && r.text);
+    CHECK(std::strstr(r.text, "mov x19,x0\\nmov x21,x0\\nblr x16"));
+    CHECK(std::strstr(r.text, "in_x20 = (uint64_t*)hex_bank[13]"));
+    CHECK(std::strstr(r.text, "ldr x19,[x29,#-16]"));
+    CHECK(std::strstr(r.text, "(hex_ret_gp2_t){ hex_bank[0], hex_bank[1] }"));
+    reject(words, 5u, 0xf9400a94u);   // Receiver overwritten.
+    reject(words, 7u, 0xb40001c9u);   // Enters payload setup after X19 assignment.
+    reject(words, 19u, 0xaa0103f3u);  // X19 from the payload pointer.
+    reject(words, 22u, 0x3d800000u);  // Payload overwrites the error object.
+    reject(words, 23u, 0xaa0103f5u);  // X21 from the payload pointer.
+    reject(words, 25u, 0x1400001bu);  // Skips final restore.
+    reject(words, 48u, 0xf90003e8u);  // Store aliases saved X19.
+    reject(words, 49u, 0x910003e0u);  // Exposes saved X19.
+    reject(words, 53u, 0xf84207f4u);  // Wrong stack restore.
+  }
   // Odd GP save, scalar argument and optional last throwing call.
   {
     uint32_t words[] = {

@@ -2535,6 +2535,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
   out->resume_saved_gp = 0u;
   out->error_carrier_slot = 0u;
   out->resume_record_q_offset = 0u;
+  out->allocated_error = false;
   out->unverified_error_carrier = false;
   for (uint32_t ri = 0u; ri < 10u; ++ri) out->resume_saved_off[ri] = 0u;
 
@@ -5788,6 +5789,11 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
     // which occupies the exact same 16-byte slot as `stp xA, xB, [x29, #-(save_bytes - 16)]`.
     bool has_split_str_stur = false;
     bool odd_error_frame = false;
+    auto is_gp_move = [](const auto& d, uint32_t dst, uint32_t src) {
+      return d.kind == DEC_LOGIC_REG && d.width == 64u && !d.flags &&
+          d.subop == 4u && !d.aux && d.rn == 31u && d.rd == dst && d.rm == src;
+    };
+    uint64_t notify_pc = 0u;
     uint64_t split_stur_pc = 0ULL;
     int64_t split_stur_fp_off = 0;
     uint8_t split_str_reg = 0u, split_stur_reg = 0u;
@@ -5986,6 +5992,78 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
         local_bytes = 0;
       } else {
         return 0u;
+      }
+      // #10016, test_resume_swift_error_carrier. An unpaired X19
+      // protects the incoming error, and SP+8 is a real local. One arm
+      // allocates an error in X0, stores a Q payload through X1, then
+      // passes the error in X19 and X21 to a final notification call.
+      // X20 must stay a read-only incoming receiver on every path.
+      auto verify_allocated_error = [&]() -> uint64_t {
+        if (!has_split_str_stur || !allow_joined_without_gap || prol_start || local_bytes ||
+            !saw_fp_from_sp || total_pairs != 2u || split_str_reg != 19u ||
+            fn.word_count <= next_idx + 7u || fn.dec[fn.word_count - 1u].kind != DEC_RET) return 0u;
+        const uint32_t restore = fn.word_count - 4u;
+        const auto& store = fn.dec[restore - 3u];
+        const auto& arg = fn.dec[restore - 2u];
+        if (!is_gp_move(fn.dec[next_idx], 19u, 21u) || !is_gp_move(fn.dec[restore], 21u, 19u) ||
+            store.kind != DEC_MEM_STORE || store.flags || store.width != 64u ||
+            store.addr_mode != ADDR_UNSIGNED_OFFSET || store.rn != 31u || store.imm_s != 8 ||
+            store.rd >= 16u || arg.kind != DEC_ADD_IMM || arg.rn != 31u ||
+            arg.rd != 0u || arg.width != 64u || arg.imm_u != 8u ||
+            fn.dec[restore - 1u].kind != DEC_BL) return 0u;
+        uint32_t notify = 0u;
+        bool receiver = false;
+        for (uint32_t i = next_idx + 1u; i < restore - 3u; ++i) {
+          const auto& d = fn.dec[i];
+          if (is_gp_move(d, 19u, 0u)) {
+            if (notify || i + 6u >= restore - 3u || fn.dec[i - 1u].kind != DEC_BL) return 0u;
+            const auto& page = fn.dec[i + 1u];
+            const auto& load = fn.dec[i + 2u];
+            const auto& copy = fn.dec[i + 3u];
+            if (page.kind != DEC_ADRP || page.rd < 8u || page.rd >= 16u ||
+                load.kind != DEC_MEM_LOAD || load.flags != DEC_FLAG_FP_SIMD ||
+                load.width != 128u || load.addr_mode != ADDR_UNSIGNED_OFFSET ||
+                load.rd != 0u || load.rn != page.rd ||
+                copy.kind != DEC_MEM_STORE || copy.flags != DEC_FLAG_FP_SIMD ||
+                copy.width != 128u || copy.addr_mode != ADDR_UNSIGNED_OFFSET ||
+                copy.rn != 1u || copy.rd != 0u || copy.imm_s ||
+                !is_gp_move(fn.dec[i + 4u], 21u, 0u) || fn.dec[i + 5u].kind != DEC_BL ||
+                fn.dec[i + 6u].kind != DEC_B || fn.dec[i + 6u].target_idx != restore) return 0u;
+            notify = i + 5u;
+            i += 6u;
+            continue;
+          }
+          if ((d.flags & DEC_FLAG_USES_SP) || d.addr_mode == ADDR_PRE_INDEX ||
+              d.addr_mode == ADDR_POST_INDEX || d.rd == 29u || d.rn == 29u || d.rm == 29u ||
+              (d.rd >= 19u && d.rd <= 28u) || (d.rm >= 19u && d.rm <= 28u)) return 0u;
+          if (d.rn == 20u && d.kind == DEC_MEM_LOAD) receiver = true;
+          else if (d.rn >= 19u && d.rn <= 28u) return 0u;
+          switch (d.kind) {
+            case DEC_CBZ: case DEC_CBNZ: case DEC_B_COND:
+              if (d.target_idx <= next_idx || d.target_idx > restore - 3u) return 0u;
+              break;
+            case DEC_MEM_LOAD:
+              if (d.rn == 31u) return 0u;
+              break;
+            case DEC_BL: case DEC_ADRP: case DEC_ADD_IMM: case DEC_ADD_REG:
+            case DEC_ADD_EXT: case DEC_SUB_REG: case DEC_MOVZ: case DEC_MOVN:
+            case DEC_MOVK: case DEC_LOGIC_REG: case DEC_LOGIC_IMM: case DEC_UBFM:
+            case DEC_BFM: case DEC_BITOP: case DEC_COND_SEL: case DEC_SHIFTV:
+              break;
+            default: return 0u;
+          }
+        }
+        if (!notify || !receiver || !fn.blk_start) return 0u;
+        for (uint32_t b = 0; b < fn.num_blocks; ++b)
+          if (fn.blk_start[b] >= notify - 5u && fn.blk_start[b] <= notify + 1u) return 0u;
+        return fn.dec[notify].pc;
+      };
+      notify_pc = verify_allocated_error();
+      if (notify_pc) {
+        has_split_str_stur = false;
+        // This is a bank pair only. The entry/exit assembly transfers
+        // X19 alone to the frame and the C body reads X20 from the bank.
+        all_pairs[0][1] = 20u;
       }
       // #10016, test_resume_swift_error_carrier. A save-only frame
       // starting with STR can have an unused half-slot at SP+8. Pair it
@@ -6212,6 +6290,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           uses_loaded_pointer = true;
           continue;
         }
+        if (notify_pc && v.pc == fn.dec[fn.word_count - 7u].pc &&
+            sp.has_offset(v.src0) && sp.offset_of(v.src0) == base + 8 && v.mem_bytes == 8u)
+          continue;
         if (!sp.has_offset(v.src0) || !v.mem_bytes || sp.offset_of(v.src0) < base ||
             sp.offset_of(v.src0) > -save_bytes - static_cast<int64_t>(v.mem_bytes)) return 0u;
       } else if (v.op == OP_MEM_LOAD) {
@@ -6275,7 +6356,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
         }
         const auto& post = fn.dec[end_idx - 1u];
-        if (odd_error_frame) {
+        if (odd_error_frame || notify_pc) {
           if (post.kind != DEC_MEM_LOAD || post.flags || post.width != 64u ||
               post.rn != 31u || post.addr_mode != ADDR_POST_INDEX ||
               post.rd != split_str_reg || post.imm_s != save_bytes) return false;
@@ -6923,13 +7004,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           fn.dec[fn.word_count - 1u].kind != DEC_RET) return false;
       const auto& save = fn.dec[fp + 1u];
       const auto carrier = save.rd;
-      auto mov = [](const auto& d, uint32_t dst, uint32_t src) {
-        return d.kind == DEC_LOGIC_REG && d.width == 64u && !d.flags &&
-            d.subop == 4u && !d.aux && d.rn == 31u && d.rd == dst && d.rm == src;
-      };
       const uint32_t restore = fn.word_count - total_pairs - (is_split_prol ? 2u : 3u);
-      if (!mov(save, carrier, 21u) || carrier == 20u ||
-          !mov(fn.dec[restore], 21u, carrier)) return false;
+      if (!is_gp_move(save, carrier, 21u) || carrier == 20u ||
+          !is_gp_move(fn.dec[restore], 21u, carrier)) return false;
       uint8_t slot = 0u;
       for (uint32_t j = 0u; j < 2u * gp_pairs; ++j)
         if (pairs[j / 2u][j % 2u] == carrier) slot = static_cast<uint8_t>(12u + j);
@@ -6942,7 +7019,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // Do not fall back to ordinary saved-register spills in that case.
       for (uint32_t i = fp + 2u; i < restore; ++i) {
         const auto prev = fn.dec[i - 1u].kind;
-        if ((prev == DEC_BL || prev == DEC_BLR) && mov(fn.dec[i], carrier, 21u)) {
+        if ((prev == DEC_BL || prev == DEC_BLR) && is_gp_move(fn.dec[i], carrier, 21u)) {
           has_error_capture = true;
           break;
         }
@@ -6974,7 +7051,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           }
         }
         if (capturing) {
-          if (!mov(d, carrier, 21u)) return false;
+          if (!is_gp_move(d, carrier, 21u)) return false;
           capturing = false;
           captured = true;
           continue;
@@ -7003,13 +7080,13 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           restoring = pending_receiver = false;
           continue;
         }
-        if (mov(d, 21u, carrier)) {
+        if (is_gp_move(d, 21u, carrier)) {
           if (restoring || (temporary && !call_count)) return false;
           temporary = false;
           restoring = true;
           continue;
         }
-        if (restoring && !(d.rd < 8u && mov(d, d.rd, d.rm))) return false;
+        if (restoring && !(d.rd < 8u && is_gp_move(d, d.rd, d.rm))) return false;
         if (d.kind == DEC_CBZ || d.kind == DEC_CBNZ || d.kind == DEC_B_COND) {
           if (pending_receiver || d.target_idx <= fp + 1u || d.target_idx > restore) return false;
           if (protected_reg(d.rd)) {
@@ -7018,7 +7095,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
                   d.target_idx != restore || i != temp_pc_idx + 1u) return false;
             } else {
               if (!captured || test || d.kind != DEC_CBNZ || d.width != 64u || !d.pc ||
-                  (d.rd == 21u && !mov(fn.dec[i - 1u], carrier, 21u))) return false;
+                  (d.rd == 21u && !is_gp_move(fn.dec[i - 1u], carrier, 21u))) return false;
               test = i;
             }
           } else if (temporary) return false;
@@ -7046,7 +7123,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
             protected_reg(d.rd) || protected_reg(d.rn) || protected_reg(d.rm)) return false;
         if (d.rd == 20u && d.kind != DEC_MEM_STORE && d.kind != DEC_STP) {
           if (!x20_saved || pending_receiver || d.width != 64u ||
-              !(mov(d, 20u, d.rm) || d.kind == DEC_ADD_REG)) return false;
+              !(is_gp_move(d, 20u, d.rm) || d.kind == DEC_ADD_REG)) return false;
           pending_receiver = true;
         }
       }
@@ -7057,7 +7134,23 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       carrier_test = test;
       return true;
     };
-    const bool unverified_carrier = !verify_error_carrier() && has_error_capture;
+    const bool unverified_carrier = !notify_pc && !verify_error_carrier() && has_error_capture;
+    if (notify_pc) {
+      if (!no_caller_stack || !reads_entry_x20) return 0u;
+      carrier_slot = 12u;
+      bool found = false;
+      for (uint32_t c = 0u; c < k; ++c) {
+        const auto id = sites[c].call_inst_id;
+        if (fn.insts[id].pc != notify_pc) continue;
+        const auto* snap = scratch.call_snap_by_inst[id];
+        if (found || !snap || snap->gp[0] >= id || fn.insts[snap->gp[0]].op != OP_CALL ||
+            fn.insts[snap->gp[0]].pc + 24u != notify_pc ||
+            snap->gp[19] != snap->gp[0] || snap->gp[21] != snap->gp[0]) return 0u;
+        plan[c].capture_error = true;
+        found = true;
+      }
+      if (!found) return 0u;
+    }
     bool x20_receiver_mode = !error_test && x20_saved && (has_dead_sp_x20 || carrier_slot || forwarded_receiver);
     if (odd_error_frame && !carrier_slot) return 0u;
     // #10016, test_resume_saved_second_result. Preserve both words of a
@@ -7348,7 +7441,9 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
           if (sp.has_offset(arg)) {
             if (is_tail) return 0u;
             const int64_t off = sp.offset_of(arg);
-            if (off < base || off >= -save_bytes) return 0u;
+            const bool local_word = notify_pc && v.pc == fn.dec[fn.word_count - 5u].pc &&
+                gp_cnt == 0u && off == base + 8;
+            if (!local_word && (off < base || off >= -save_bytes)) return 0u;
           }
           if (fn.insts[arg].width == 32u) plan[c].u32_mask |= static_cast<uint8_t>(1u << gp_cnt);
           ++gp_cnt;
@@ -7645,6 +7740,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       out->error_carrier_slot = 13u;
     }
     if (carrier_slot) {
+      out->allocated_error = notify_pc != 0u;
       out->error_carrier_slot = carrier_slot;
       out->error_test_pc = carrier_test ? fn.dec[carrier_test].pc : 0u;
     }
