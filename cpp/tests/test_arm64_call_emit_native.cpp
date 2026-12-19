@@ -29,7 +29,42 @@ std::string decompile_ir(const uint32_t* words, uint32_t count, uint64_t base,
 
 }  // namespace
 
+// #10016: indirect transfer with live SP must preserve both possible targets
+// and the frame at BR. A post-index overwrite or a hole in the frame is unsafe.
+static void test_live_frame_dispatch() {
+  for (uint32_t mode = 0u; mode < 6u; ++mode) {
+    uint32_t w[] = {
+        0xf9401000u, 0x52800268u, 0xf81f0fe8u, 0xf94003e8u,
+        0x11000509u, 0x1b087d28u, 0x92400108u, 0xb000ca29u,
+        0xf9455d29u, 0x8b090108u, 0x52800029u, 0xf90007e9u,
+        0xf94007e9u, 0xb000ca2au, 0xf945614au, 0x9b0a7d29u,
+        0xf100001fu, 0x9a880128u, 0xd61f0100u, 0xf9400803u,
+        0x910043ffu, 0xd61f0060u, 0x910043ffu, 0xd65f03c0u
+    };
+    if (mode == 1u) w[1] = 0x52802268u;
+    if (mode == 2u) w[3] = 0xf94007e8u;  // read before write
+    if (mode == 3u) w[11] = 0xf9000be9u; // caller slot
+    if (mode == 4u) w[14] = 0xf945614bu; // target pair broken
+    if (mode == 5u) w[9] = 0x52800268u;  // dead global load
+    assert(hex_engine_init() == HEX_OK);
+    assert(hex_engine_decompile_set_abi_profile(0) == HEX_OK);
+    const auto st = hex_engine_decompile_arm64(w, sizeof(w) / sizeof(w[0]), 0x100000ull,
+                                               "dispatch", 8u, HEX_EMIT_FLAG_RECOMPILE_C);
+    if (mode < 2u) {
+      assert(st == HEX_OK);
+      const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+      assert(c.find("dispatch_prepare") != std::string::npos);
+      assert(c.find("br x8") != std::string::npos);
+      assert(c.find("unresolved") == std::string::npos);
+    } else {
+      assert(st == HEX_ERR_UNSUPPORTED);
+      assert(hex_engine_decompile_get_text_len() == 0u);
+    }
+  }
+}
+
 int main() {
+  test_live_frame_dispatch();
   // 1. Direct BL call with args and post-add
   {
     const uint32_t direct_call[8] = {

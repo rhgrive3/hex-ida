@@ -1172,6 +1172,46 @@ class CPrinter {
     return candidate;
   }
 
+  // #10016, test_live_frame_dispatch. All 32 Q registers and volatile
+  // X0..X18 plus LR occupy 672 bytes below the live application frame.
+  // The C helper updates only slots it proves to be defined at the branch.
+  void emit_dispatch(const CFuncAst& f) {
+    const auto name = f.name;
+    if (name.empty() || !f.body || opts_.dispatch_bytes > 128u || opts_.dispatch_bytes % 16u ||
+        f.resume_sites || f.param_count || f.local_count) {
+      declaration_conflict_ = true;
+      return;
+    }
+    emit_c("#include <stdint.h>\n");
+    emit_unk_extern_decls(f);
+    emit_c("__attribute__((used,noinline)) static void ");
+    emit_sv(name); emit_c("_prepare(uint64_t *bank)\n");
+    emit_stmt(f.body, 0u, 0u);
+    emit_c("\n#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+           "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+    emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+    emit_sv(name); emit_c(") \"\\n\"\n        HEX_A64_SYMBOL("); emit_sv(name);
+    emit_c(") \":\\nsub sp,sp,#"); emit_u64_dec(672u + opts_.dispatch_bytes); emit_c("\\n\"\n");
+    auto pairs = [&](bool save, char cls, uint32_t last, uint32_t start, uint32_t stride) {
+      for (uint32_t i = 0u; i < last; i += 2u) {
+        emit_c(save ? "        \"stp " : "        \"ldp ");
+        emit_ch(cls); emit_u64_dec(i); emit_ch(','); emit_ch(cls);
+        emit_u64_dec(cls == 'x' && i == 18u ? 30u : i + 1u);
+        emit_c(",[sp,#"); emit_u64_dec(start + stride * i); emit_c("]\\n\"\n");
+      }
+    };
+    pairs(true, 'x', 20u, 0u, 8u);
+    pairs(true, 'q', 32u, 160u, 16u);
+    emit_c("        \"mov x0,sp\\nbl \" HEX_A64_SYMBOL("); emit_sv(name);
+    emit_c("_prepare) \"\\n\"\n");
+    pairs(false, 'q', 32u, 160u, 16u);
+    pairs(false, 'x', 20u, 0u, 8u);
+    emit_c("        \"add sp,sp,#672\\n");
+    emit_c(opts_.dispatch_fp ? "fcmp d1,#0.0\\n" : "cmp x0,#0\\n");
+    emit_c(opts_.dispatch_x9_on_equal ? "csel x8,x9,x8,eq\\n" : "csel x8,x8,x9,eq\\n");
+    emit_c("br x8\\n\");\n");
+  }
+
   void print_function(const CFuncAst& func) {
     // Kept on the stack, not in the output arena, so declaring callees never
     // consumes the arena budget of a large function's text.
@@ -1182,6 +1222,7 @@ class CPrinter {
     decl_index_ready_ = var_index.ready && var_index.slots != nullptr;
     call_decls_ = nullptr;
     cur_func_ = &func;
+    if (opts_.dispatch_bytes) { emit_dispatch(func); return; }
     resume_error_reads_ = 0u;
     const bool keep_x0_ret_ok =
         func.ret_type.ptr_depth > 0u ||

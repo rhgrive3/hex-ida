@@ -1,4 +1,5 @@
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/arm64_dispatch.hpp"
 
 #include "decompiler/ir/ir_call_abi.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
@@ -2627,7 +2628,10 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     backend_cfg.printer.max_linemap_entries = 32768u;
   }
 
-  const IrCBackendResult res = run_ir_c_backend(out_arena, scratch_arena, backend_in, backend_cfg);
+  IrCBackendResult res{};
+  const bool dispatch = lower_live_frame_dispatch(in, fn, table, backend_cfg, out_arena, scratch_arena, res);
+  if (!dispatch)
+    res = run_ir_c_backend(out_arena, scratch_arena, backend_in, backend_cfg);
   if (res.arena_oom) {
     out->status = HEX_ERR_OOM;
     out->failed_stage = IRV2_OOM;
@@ -2666,7 +2670,8 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   if (res.partial_call_count || res.guessed_call_count || val.annotated_arg_count) {
     loss |= HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS;
   }
-  if (unproven_tail_return) loss |= HEX_DECOMP_LOSS_DROPPED_TAIL_CALL;
+  // A computed transfer emits the original BR and never synthesizes a C return.
+  if (unproven_tail_return && !dispatch) loss |= HEX_DECOMP_LOSS_DROPPED_TAIL_CALL;
   if (res.printed.truncated) {
     loss |= HEX_DECOMP_LOSS_TRUNCATED;
   }
