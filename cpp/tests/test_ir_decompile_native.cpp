@@ -8169,10 +8169,48 @@ static void test_joined_call_results_q_copy() {
   check_copy("__builtin_memcpy(&hex_bank[22]");
 }
 
+// #10016, reduced 3249/3724. Both arms store an address in X8 before
+// calling the same function. Only the implicit bank transfer uses their
+// merged PHI. A declaration without a copy on each edge feeds the callee
+// an indeterminate X8 (and may spill this indeterminate value earlier).
+static void test_resume_x8_phi_copies() {
+  const uint32_t words[] = {
+      0xd10203ffu, 0xa90557f6u, 0xa9064ff4u, 0xa9077bfdu, 0x9101c3fdu,
+      0xaa0003f3u, 0x94000400u, 0xf100001fu, 0x54000220u, 0x9000b848u,
+      0xf944c108u, 0xf90017e8u, 0xd0008ac8u, 0xfd415100u, 0x90000008u,
+      0x91320108u, 0xfd001be0u, 0x9000d7a9u, 0x912cc129u, 0xa903a7e8u,
+      0xf90027f3u, 0x9000b840u, 0xf9455800u, 0x9100a3e1u, 0x14000013u,
+      0xaa1303e0u, 0x943c9e95u, 0x3940e268u, 0x340002a8u, 0x9000b848u,
+      0xf944c108u, 0xf9404a60u, 0xf90003e8u, 0xd0008ac8u, 0xfd415100u,
+      0x90000008u, 0x91322108u, 0xfd0007e0u, 0x9000d7a9u, 0x912cc129u,
+      0xa90127e8u, 0xf90013f3u, 0x910003e1u, 0x943bdc03u, 0xa9477bfdu,
+      0xa9464ff4u, 0xa94557f6u, 0x910203ffu, 0xd65f03c0u, 0xaa1303e0u,
+      0xa9477bfdu, 0xa9464ff4u, 0xa94557f6u, 0x910203ffu, 0x143e0a81u,
+  };
+  hex::Arena out, scratch;
+  out.init_fixed(g_out_buf1, sizeof(g_out_buf1));
+  scratch.init_fixed(g_scratch_buf1, sizeof(g_scratch_buf1));
+  IrV2Inputs in{};
+  in.words = words;
+  in.word_count = sizeof(words) / sizeof(words[0]);
+  in.base_addr = kBase;
+  in.name = "join_x8";
+  in.name_len = 7u;
+  in.abi_variant = Arm64AbiVariant::AAPCS64;
+  in.output_intent = IrV2OutputIntent::Recompile;
+  IrV2Result res{};
+  CHECK(decompile_arm64_ir_v2(out, scratch, in, &res) == HEX_OK && res.validate.ok);
+  CHECK(str_contains(res.text, res.text_len, "v3 = v45;"));
+  CHECK(str_contains(res.text, res.text_len, "v3 = v22;"));
+  CHECK(str_contains(res.text, res.text_len, "hex_bank[8] = (uint64_t)(v3);"));
+  CHECK(!str_contains(res.text, res.text_len, "hex_bank[29] = (uint64_t)(v3);"));
+}
+
 int main() {
   test_forwarded_receiver_result();
   test_nullable_receiver_dispatch();
   test_joined_call_results_q_copy();
+  test_resume_x8_phi_copies();
   test_joined_call_results_direct_guarded_field();
   test_backend_oom_never_misclassified_as_structure();
   test_local_movz_branch_prunes_opaque_return_arm();

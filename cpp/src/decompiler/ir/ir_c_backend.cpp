@@ -5676,6 +5676,11 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
          (ins.op == OP_CALL || ins.op == OP_ICALL || ins.op == OP_TAILCALL))
             ? find_call_site(input.call_abi, i)
             : nullptr;
+    // #10016, 826, test_guarded_fcvt_result. X8 is an implicit use by
+    // the resume entry. Without PHI copies the call reads an unassigned
+    // local for W8 after merging two loads on mutually exclusive paths.
+    if (call_site && call_site->has_resume_x8 && !config.display_abi_gaps)
+      seed_phi(call_site->resume_x8_val);
     if (call_site && call_site->capture_call_outputs && !config.display_abi_gaps &&
         call_site->sret_value_id < inst_count) seed_phi(call_site->sret_value_id);
     if (call_site && call_site->pass_entry_vectors && call_site->bridge_overrides && !config.display_abi_gaps) {
