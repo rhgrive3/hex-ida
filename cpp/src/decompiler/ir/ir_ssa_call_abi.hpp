@@ -199,6 +199,7 @@ struct SsaCallAbiTable {
   uint32_t resume_saved_gp = 0u;  // Bitmask of saved x19..x28 in prologue/epilogue.
   uint16_t resume_saved_off[10] = {};  // Entry-SP negative offset (F - sp_off) for x19..x28, 0 if unsaved.
   bool resume_x8_general = false;  // Generalized multi-pair resumable frame (x19..x28).
+  uint32_t resume_result_x1_offset = 0u;  // Nonzero: second word of final SP-relative GP pair.
   bool resume_no_caller_stack = false;  // True when body never accesses caller stack (sp_off >= 0).
   uint8_t resume_pair_count = 0u;  // Number of callee-saved GP pairs below x29,x30 (0..5).
   uint8_t resume_pairs[5][2] = {};  // Exact (rd, rm) register numbers for each prologue STP pair.

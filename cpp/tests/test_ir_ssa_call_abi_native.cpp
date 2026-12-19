@@ -17807,6 +17807,62 @@ static void test_r16_role_x_fixes() {
   }
 }
 
+// #10016, 1550. A direct BL leaves a pair in X0:X1. X1 goes to X23,
+// then back to X1 across a BL, and to X0 after three more calls.
+// Finally LDP X0,X1,[SP] returns a fresh pair from the local object.
+static void test_resume_saved_second_result() {
+  auto run_words = [](const uint32_t* words, size_t n, const char* name,
+                      IrV2OutputIntent intent, IrV2Result& r) {
+    hex::Arena out, scratch;
+    out.init_fixed(g_site_buf, sizeof(g_site_buf));
+    scratch.init_fixed(g_ssa_buf, sizeof(g_ssa_buf));
+    IrV2Inputs in{};
+    in.words = words;
+    in.word_count = n;
+    in.base_addr = 0x1025a9058ULL;
+    in.name = name;
+    in.name_len = std::strlen(name);
+    in.abi_variant = Arm64AbiVariant::AAPCS64;
+    in.output_intent = intent;
+    return decompile_arm64_ir_v2(out, scratch, in, &r);
+  };
+
+  uint32_t words[] = {
+      0xd10283ffu, 0xa9065ff8u, 0xa90757f6u, 0xa9084ff4u, 0xa9097bfdu,
+      0x910243fdu, 0xad410680u, 0xad0187e0u, 0xf843d288u, 0xf804d3e8u,
+      0xad400281u, 0xad0083e1u, 0xb0008aa8u, 0x91346108u, 0xf90003e8u,
+      0xb000a240u, 0x91098000u, 0x97c6fb03u, 0xaa0003e1u, 0x910003e0u,
+      0x9401ddafu, 0xaa0103f3u, 0xa90007e0u, 0xaa0103e0u, 0x9401edbcu,
+      0x910003f4u, 0x52814740u, 0xd2fc4001u, 0x9401ddd7u, 0xa94057f8u,
+      0x910043f4u, 0x52800020u, 0x97ffe561u, 0xaa0003f6u, 0xaa0103f7u,
+      0xa90057f8u, 0xaa1503e0u, 0x9401edafu, 0x910003f4u, 0xaa1603e0u,
+      0xaa1703e1u, 0x9401ddcau, 0xaa1303e0u, 0x9401eda3u, 0xaa1503e0u,
+      0x9401eda1u, 0xaa1703e0u, 0x9401ed9fu, 0xa94007e0u, 0xa9497bfdu,
+      0xa9484ff4u, 0xa94757f6u, 0xa9465ff8u, 0x910283ffu, 0xd65f03c0u,
+  };
+  const size_t n = sizeof(words) / sizeof(words[0]);
+  IrV2Result r{};
+  const auto status = run_words(words, n, "saved_second", IrV2OutputIntent::Recompile, r);
+  CHECK(status == HEX_OK && r.text && r.validate.ok);
+  if (status == HEX_OK && r.text) {
+    const char* at5 = std::strstr(r.text, "hex_resume_5: ;");
+    const char* at6 = at5 ? std::strstr(at5, "hex_resume_6: ;") : nullptr;
+    const char* capture = at5 ? std::strstr(at5, "(hex_ret_gp2_t){ hex_bank[0], hex_bank[1] }") : nullptr;
+    CHECK(capture && at6 && capture < at6);
+    const char* reload = at6 ? std::strstr(at6, "hex_bank[1] = (uint64_t)(") : nullptr;
+    const char* at7 = at6 ? std::strstr(at6, "hex_resume_7: ;") : nullptr;
+    CHECK(reload && at7 && reload < at7);
+    CHECK(std::strstr(r.text, "ldr x1,[sp,#312]"));
+  }
+  IrV2Result d{};
+  CHECK(run_words(words, n, "saved_second", IrV2OutputIntent::Display, d) == HEX_OK);
+  CHECK(d.text && !std::strstr(d.text, "hex_resume_"));
+  // No proof of the second result when the pair load targets X0:X2.
+  words[48] = 0xa9400be0u;
+  IrV2Result neg{};
+  CHECK(run_words(words, n, "other_pair", IrV2OutputIntent::Recompile, neg) == HEX_ERR_UNSUPPORTED);
+}
+
 // #10016 (R17 Role D, corpus 1281/1308): A 2-non-trap-call function passing a
 // stack-allocated object to a direct call and dispatching a virtual method via
 // OP_ICALL (with no indirect_result_unknown) is admitted by
@@ -18073,6 +18129,7 @@ int main() {
   test_r16_role_d_fixes();
   test_r16_role_s_mixed_vec_phi_and_neon_override();
   test_r16_role_x_fixes();
+  test_resume_saved_second_result();
   test_r17_role_d_two_call_icall_rfg();
   std::printf("test_ir_ssa_call_abi_native: %u checks passed\n", g_checks);
   return 0;

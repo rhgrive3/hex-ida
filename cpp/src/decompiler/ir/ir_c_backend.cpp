@@ -1912,10 +1912,13 @@ struct LoweringCtx {
           step.vec_exprs[r] = build_val_expr(site->resume_vec_vals[r], depth + 1u);
           if (!step.vec_exprs[r]) return nullptr;
         }
-                step.extra_gp_mask = site->resume_extra_gp_mask;
+        step.extra_gp_mask = site->resume_extra_gp_mask;
         for (uint32_t r = 0u; r < 8u; ++r) {
           if (!(site->resume_extra_gp_mask & (1u << r))) continue;
-          step.extra_gp_exprs[r] = build_val_expr(site->resume_extra_gp_vals[r], depth + 1u);
+          const uint32_t id = site->resume_extra_gp_vals[r];
+          if (id >= inst_count || (insts[id].op == OP_CALL_CLOBBER && !is_resolved_clobber(id)))
+            return nullptr;
+          step.extra_gp_exprs[r] = build_val_expr(id, depth + 1u);
           if (!step.extra_gp_exprs[r]) return nullptr;
         }
         return call;
@@ -5846,6 +5849,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
             if (ir_op_has_side_effect(input.insts[gid].op)) materialized[gid] = 1u;
           }
         }
+      }
+    }
+    // #10016, test_resume_saved_second_result. A restored X1 may have
+    // no ordinary SSA consumer. Count the explicit resume use before
+    // choosing the producer's return plan, or its second piece is unbound.
+    if (call_site && !config.display_abi_gaps && input.call_abi->resume_x8_general) {
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        if (!(call_site->resume_extra_gp_mask & (1u << r))) continue;
+        const uint32_t id = call_site->resume_extra_gp_vals[r];
+        if (id < inst_count && input.insts[id].op == OP_CALL_CLOBBER) bump_use(id);
       }
     }
     if (call_site && call_site->frame_step && !config.display_abi_gaps) {
@@ -12331,6 +12344,7 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     for (uint32_t ri = 0u; ri < 10u; ++ri)
       func_ast.resume_saved_off[ri] = input.call_abi->resume_saved_off[ri];
     func_ast.resume_x8_general = input.call_abi->resume_x8_general;
+    func_ast.resume_result_x1_offset = input.call_abi->resume_result_x1_offset;
     func_ast.resume_no_caller_stack = input.call_abi->resume_no_caller_stack;
     func_ast.resume_error_slot = input.call_abi->error_slot;
     func_ast.resume_receiver_slot = input.call_abi->receiver_slot;

@@ -6222,6 +6222,26 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
     }
     bool x20_receiver_mode = !error_test && x20_saved && has_dead_sp_x20;
+    // #10016, test_resume_saved_second_result. Preserve both words of a
+    // final LDP X0,X1,[SP,#off] immediately after the last BL. The verified
+    // epilogue below that load only restores saved registers and SP. The
+    // resumption body returns X0 in C; its ABI would otherwise lose X1.
+    uint32_t result_x1_offset = 0u;
+    if (fn.num_blocks == 1u && !is_split_prol && !has_split_str_stur &&
+        !fn.ret_abi_ambiguous && !fn.ret_is_fp && !fn.hfa_count &&
+        fn.has_ret_val && fn.ret_width == 64u && fn.word_count >= total_pairs + 4u &&
+        fn.dec[fn.word_count - 1u].kind == DEC_RET) {
+      const uint32_t last = fn.word_count - total_pairs - 4u;
+      const auto& load = fn.dec[last + 1u];
+      if (fn.dec[last].kind == DEC_BL &&
+          fn.insts[sites[k - 1u].call_inst_id].pc == fn.base_addr + last * 4ull &&
+          load.kind == DEC_LDP && !load.flags && !load.subop && load.width == 64u &&
+          load.rn == 31u && load.rd == 0u && load.rm == 1u &&
+          load.addr_mode != ADDR_PRE_INDEX && load.addr_mode != ADDR_POST_INDEX &&
+          load.imm_s >= 0 && load.imm_s + 16 <= fsize - save_bytes)
+        result_x1_offset = static_cast<uint32_t>(load.imm_s) + 8u;
+    }
+    bool restore_saved_result = false;
     bool has_any_x20_off = false;
     for (uint32_t c = 0u; c < k; ++c) {
       const auto& site = sites[c];
@@ -6464,9 +6484,29 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       // constants (even if dead), or live clobber-free GP/SP values (strictly
       // bounded inside the local frame below saved regs when SP-derived).
       for (uint32_t r = gp_cnt; r < 8u; ++r) {
-        if (unchanged(snap->gp[r], REG_CLASS_GP, r)) continue;
         const uint32_t gv = snap->gp[r];
         if (gv >= fn.num_insts) return 0u;
+        // #10016, 1550/3844, test_resume_saved_second_result. A BL result
+        // saved from X1 and copied back after another BL can be dead until
+        // the call snapshots are consumed. Even X1 -> X1 needs a reload:
+        // the intervening call replaced the register bank. Only capture a
+        // full GP pair from an earlier direct producer in straight-line code.
+        const auto& saved = fn.insts[gv];
+        if (result_x1_offset && saved.dead && saved.op == OP_CALL_CLOBBER && saved.subop == CLOBBER_FULL &&
+            saved.reg_class == REG_CLASS_GP && saved.imm == 1u && saved.width == 64u &&
+            r <= 1u && fn.num_blocks == 1u && c >= 2u && v.op == OP_CALL &&
+            saved.src0 < gv && gv < sites[c - 1u].call_inst_id &&
+            sites[c - 1u].call_inst_id < id) {
+          const auto& producer = fn.insts[saved.src0];
+          if (producer.op != OP_CALL || producer.dead || producer.imm == fn.base_addr ||
+              !live_used[saved.src0] || call_has_live_clobber(saved.src0, REG_CLASS_VEC, 0u, 3u))
+            return 0u;
+          plan[c].extra_gp_mask |= static_cast<uint8_t>(1u << r);
+          plan[c].extra_gp_vals[r] = gv;
+          restore_saved_result = true;
+          continue;
+        }
+        if (unchanged(gv, REG_CLASS_GP, r)) continue;
         if (call_dominates &&
             all_reaching_leaves(fn, gv, scratch.ms, [&](const IrInst& leaf) {
               return leaf.reg_class == REG_CLASS_GP && leaf.imm == r && leaf.op == OP_PARAM;
@@ -6703,6 +6743,7 @@ HexStatus materialize_ssa_call_sites(const SsaFunction& fn, hex::abi::Arm64AbiVa
       }
     }
     out->resume_x8_general = true;
+    if (restore_saved_result) out->resume_result_x1_offset = result_x1_offset;
     out->resume_no_caller_stack = no_caller_stack;
     out->resume_pair_count = static_cast<uint8_t>(gp_pairs);
     for (uint32_t p = 0u; p < gp_pairs; ++p) {

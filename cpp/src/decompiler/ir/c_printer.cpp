@@ -3994,6 +3994,13 @@ class CPrinter {
       } else {
         emit_c("        \"brk #0\\n2:\\n\"\n");
       }
+      // #10016, test_resume_saved_second_result. The stack here still
+      // includes the register bank. Reload only on the final return path.
+      if (f.resume_result_x1_offset) {
+        emit_c("        \"ldr x1,[sp,#");
+        emit_u64_dec(bank_bytes + f.resume_result_x1_offset);
+        emit_c("]\\n\"\n");
+      }
       for (uint32_t p = 0u; p < f.resume_fp_pair_count; ++p) {
         const uint32_t a = f.resume_fp_pairs[p][0], b = f.resume_fp_pairs[p][1];
         const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_fp_pair_offs[p];

@@ -439,6 +439,7 @@ struct CFuncAst {
   uint8_t resume_error_slot = 0u;
   uint8_t resume_receiver_slot = 0u;
   bool resume_x8_general = false;
+  uint32_t resume_result_x1_offset = 0u;  // Nonzero: second word of final SP-relative GP pair.
   bool resume_no_caller_stack = false;
   uint8_t resume_pair_count = 0u;
   uint8_t resume_pairs[5][2] = {};
