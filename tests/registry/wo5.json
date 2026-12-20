@@ -953,6 +953,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/macho-object-decompile.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/macho-truncated-and-reloc.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

@@ -17,8 +17,10 @@ import { Worker as Thread } from 'node:worker_threads';
 import { File as NodeBufferFile } from 'node:buffer';
 
 import { openBinary } from '../js/binary/index.js';
-import { runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
+import { isElfMappingSymbol } from '../js/binary/elf-aarch64-mapping.js';
+import { extractCallGraphFromProgram, runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
 import { idaStyleText } from '../js/decompiler/ida-style.js';
+import { projectElfStringDisplay } from '../js/decompiler/elf-string-display.js';
 import { vendorOf, learnVendors } from '../js/vendors.js';
 import { Backend } from '../js/backend.js';
 import { ArtifactStore } from '../js/core/artifacts/store.js';
@@ -145,9 +147,6 @@ export class McpNodeWorker {
     this.closed = false;
     this.termination = null;
     this.ownerBucket = workerOwnerStorage.getStore() || null;
-    if (this.ownerBucket) this.ownerBucket.add(this);
-    allLiveWorkers.add(this);
-
     this.thread = new Thread(INLINE_WORKER_BOOTSTRAP, {
       eval: true,
       workerData: { url: String(url), type: options.type ?? 'classic' },
@@ -155,6 +154,10 @@ export class McpNodeWorker {
       stderr: true,
       resourceLimits: { maxOldGenerationSizeMb: 512 },
     });
+    // A synchronous Worker constructor failure must not register a phantom
+    // transport with no thread to terminate (REG-MCP-AARCH64-ELF-UNAVAILABLE).
+    if (this.ownerBucket) this.ownerBucket.add(this);
+    allLiveWorkers.add(this);
 
     if (this.thread.stdout) {
       this.thread.stdout.on('data', (chunk) => {
@@ -265,7 +268,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Path to the local binary file.' },
+        path: { type: 'string', description: 'Local file path. Relative to --root, or to the server working directory if --root is not set.' },
         arch: { type: 'string', description: 'Optional preferred architecture slice for Universal/Fat Mach-O binaries.' },
       },
       required: ['path'],
@@ -277,7 +280,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Substring or regex pattern to match.' },
+        query: { type: 'string', description: 'Substring to match (use an empty string to list all results of the selected kind), or a non-empty regex pattern.' },
         path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
         kind: { type: 'string', enum: ['all', 'function', 'symbol', 'string', 'class'], description: 'Filter by entity kind (default: all).' },
         regex: { type: 'boolean', description: 'Interpret query as a case-insensitive regular expression (default: false).' },
@@ -308,7 +311,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        address: { type: 'string', description: 'Function start address (hex like "0x100004000" or decimal).' },
+        address: { type: 'string', description: 'Exact function start address. Prefix hexadecimal with 0x (e.g. "0x100004000"); digits without a prefix are decimal.' },
         name: { type: 'string', description: 'Function symbol name (used when address is omitted).' },
         path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
         style: { type: 'string', enum: ['ida', 'raw'], description: 'Output style: "ida" (Wave 5 IDA-style, default) or "raw".' },
@@ -435,53 +438,61 @@ export function unwrapDecompileValue(decValue) {
 
 /* ── Lightweight ARM64 direct callgraph builder ─────────────── */
 
-function buildArm64DirectCallgraph(codeBytes, textVa, functions) {
-  if (!(codeBytes instanceof Uint8Array) || codeBytes.length < 4 || textVa == null || !functions.length) {
-    return null;
-  }
-  const nodeIndexByAddr = new Map();
+function buildArm64DirectCallgraph(codeBytes, textVa, functions, { base = null, declaredOnly = false, branchesOnly = false, skipSite = null } = {}) {
+  if (!functions.length) return null;
+  if (!(codeBytes instanceof Uint8Array) || codeBytes.length < 4 || textVa == null) return base;
+  const nodeByAddr = new Map();
   const nodes = [];
-  for (let i = 0; i < functions.length; i++) {
-    const start = functions[i].start;
-    if (!nodeIndexByAddr.has(start)) {
-      nodeIndexByAddr.set(start, nodes.length);
-      nodes.push(start);
+  for (const fn of functions) {
+    if (!nodeByAddr.has(fn.start)) {
+      nodeByAddr.set(fn.start, { index: nodes.length, provisional: fn.provisional });
+      nodes.push(fn.start);
     }
   }
-  if (nodes.length === 0) return null;
-
   const dv = new DataView(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength);
   const codeEnd = textVa + BigInt(codeBytes.length);
   const edgeSrcList = [];
   const edgeDstList = [];
   const seenEdges = new Set();
+  const addEdge = (src, dst) => {
+    const srcIdx = nodeByAddr.get(src)?.index, dstIdx = nodeByAddr.get(dst)?.index;
+    if (srcIdx === undefined || dstIdx === undefined) return;
+    const key = `${srcIdx}:${dstIdx}`;
+    if (seenEdges.has(key)) return;
+    seenEdges.add(key);
+    edgeSrcList.push(srcIdx);
+    edgeDstList.push(dstIdx);
+  };
+  if (base?.nodes) {
+    for (let i = 0; i < base.edgeSrc.length; i++) {
+      addEdge(base.nodes[base.edgeSrc[i]], base.nodes[base.edgeDst[i]]);
+    }
+  }
 
   for (let fi = 0; fi < functions.length; fi++) {
     const fn = functions[fi];
-    const srcIdx = nodeIndexByAddr.get(fn.start);
-    if (srcIdx === undefined) continue;
-    if (fn.start < textVa || fn.start >= codeEnd) continue;
+    // REG-MCP-AARCH64-ELF-SYMBOLS: the current program index has direct BL
+    // rows but does not include B edges to independently known functions.
+    // A conditional return can place two such branches within one declared
+    // function. Scan only non-overlapping declared extents and disregard
+    // targets inside the source, provisional targets and mapped data.
+    if ((declaredOnly && (!fn.declaredEnd || fn.provisional)) || fn.start < textVa || fn.start >= codeEnd) continue;
     const fnEnd = fn.end > fn.start ? (fn.end < codeEnd ? fn.end : codeEnd) : codeEnd;
+    if (declaredOnly && (fnEnd !== fn.end || (fn.start & 3n) !== 0n || (functions[fi + 1]?.start ?? fnEnd) < fnEnd)) continue;
     const startOff = Number(fn.start - textVa);
     const endOff = Number(fnEnd - textVa);
-    if (!Number.isSafeInteger(startOff) || !Number.isSafeInteger(endOff) || endOff <= startOff) continue;
+    if (!Number.isSafeInteger(startOff) || !Number.isSafeInteger(endOff) || startOff < 0 || endOff <= startOff) continue;
 
     for (let off = startOff; off + 4 <= endOff; off += 4) {
       const word = dv.getUint32(off, true);
       const op = (word >>> 26) & 0x3f;
-      if (op !== 0x25 && op !== 0x05) continue; // 0x25 = BL, 0x05 = B
-      const signedImm26 = (word << 6) >> 6;
+      if (op !== 0x05 && (branchesOnly || op !== 0x25)) continue; // B or, on legacy inputs, BL
       const pc = textVa + BigInt(off);
-      const target = pc + BigInt(signedImm26) * 4n;
-      const dstIdx = nodeIndexByAddr.get(target);
-      if (dstIdx === undefined) continue;
+      if (skipSite?.(pc)) continue;
+      const target = pc + BigInt((word << 6) >> 6) * 4n;
       if (op === 0x05 && target >= fn.start && target < fnEnd) continue; // intra-function B
-      const edgeKey = `${srcIdx}:${dstIdx}`;
-      if (!seenEdges.has(edgeKey)) {
-        seenEdges.add(edgeKey);
-        edgeSrcList.push(srcIdx);
-        edgeDstList.push(dstIdx);
-      }
+      if (declaredOnly && nodeByAddr.get(target)?.provisional) continue;
+      addEdge(fn.start, target);
     }
   }
 
@@ -744,6 +755,10 @@ export function createMcpServer(options = {}) {
   /** @type {Set<Set<McpNodeWorker>>} Worker buckets owned by this server instance */
   const serverWorkerBuckets = new Set();
   let activeSessionKey = null;
+  // open can now initialize the product worker. Serialize opens even for
+  // direct callers of the factory, not just the already serialized CLI.
+  let openQueue = Promise.resolve();
+  let closing = false;
 
   async function resolveAndCheckPath(rawPath) {
     if (typeof rawPath !== 'string' || !rawPath.trim()) {
@@ -820,7 +835,9 @@ export function createMcpServer(options = {}) {
     if (addressArg != null && String(addressArg).trim() !== '') {
       const parsed = toBigIntOrNull(addressArg);
       if (parsed == null) {
-        throw new Error(`Invalid address: ${addressArg}`);
+        const trimmed = typeof addressArg === 'string' ? addressArg.trim() : '';
+        const example = /^[0-9a-f]+$/i.test(trimmed) ? ` (e.g. 0x${trimmed})` : '';
+        throw new Error(`Invalid address: ${addressArg}. Use a 0x-prefixed hexadecimal address${example} or a non-negative decimal address.`);
       }
       return parsed;
     }
@@ -832,7 +849,7 @@ export function createMcpServer(options = {}) {
         if (fn.name === needle || fn.demangled === needle) return fn.start;
       }
       for (const sym of session.symbols) {
-        if (sym.name === needle || sym.demangled === needle) return sym.address;
+        if (sym.address != null && (sym.name === needle || sym.demangled === needle)) return sym.address;
       }
       // Case-insensitive exact match
       for (const fn of session.functions) {
@@ -841,7 +858,7 @@ export function createMcpServer(options = {}) {
         }
       }
       for (const sym of session.symbols) {
-        if ((sym.name && sym.name.toLowerCase() === needleLower) || (sym.demangled && sym.demangled.toLowerCase() === needleLower)) {
+        if (sym.address != null && ((sym.name && sym.name.toLowerCase() === needleLower) || (sym.demangled && sym.demangled.toLowerCase() === needleLower))) {
           return sym.address;
         }
       }
@@ -980,6 +997,8 @@ export function createMcpServer(options = {}) {
     }
     const image = openBinary(bytes, parseOpts);
 
+    const arm64Elf = image.format === 'elf' && image.arch === 'arm64';
+    const linkedArm64Elf = arm64Elf && (image.metadata?.type === 2 || image.metadata?.type === 3); // ET_EXEC / ET_DYN
     const bits = Number(image.bits) || 64;
     const ptrSize = bits === 32 ? 4 : 8;
     const sections = Array.isArray(image.sections) ? image.sections : [];
@@ -1033,15 +1052,16 @@ export function createMcpServer(options = {}) {
     const symbolMap = new Map();
     const addSymbolRecord = (raw, defaultKind) => {
       const addr = toBigIntOrNull(raw?.address ?? raw?.addr ?? raw?.start);
-      if (addr == null) return;
+      if (addr == null && defaultKind !== 'import') return;
       const name = typeof raw?.name === 'string' && raw.name.trim() ? raw.name.trim() : null;
       const demangled = typeof raw?.demangled === 'string' && raw.demangled.trim() ? raw.demangled.trim() : null;
       const kind = String(raw?.kind || raw?.type || defaultKind || 'symbol');
-      const size = raw?.size != null && Number.isFinite(Number(raw.size)) ? Number(raw.size) : null;
-      if (name && !nameByAddr.has(addr)) {
+      if (addr == null && name == null) return;
+      const size = addr != null && raw?.size != null && Number.isFinite(Number(raw.size)) ? Number(raw.size) : null;
+      if (addr != null && name && !nameByAddr.has(addr)) {
         nameByAddr.set(addr, demangled || name);
       }
-      const key = `${addr.toString(16)}:${name || ''}`;
+      const key = `${addr?.toString(16) ?? 'import'}:${name || ''}`;
       if (!symbolMap.has(key)) {
         symbolMap.set(key, {
           address: addr,
@@ -1054,7 +1074,18 @@ export function createMcpServer(options = {}) {
       }
     };
 
-    for (const sym of (image.symbols || [])) addSymbolRecord(sym, 'symbol');
+    // ELF mapping markers describe instruction/data spans, not user-callable
+    // identities. Keep them on BinaryImage for the analysis engine, not this
+    // address-name projection (REG-MCP-AARCH64-ELF-SYMBOLS: $x and _start at the same VA).
+    const pltThunkName = (sym) => arm64Elf && sym?.source === 'elf-plt-structure'
+      && sym.stub === true && sym.name ? `${sym.name}@plt` : null;
+    for (const sym of (image.symbols || [])) {
+      // An undefined STT_FUNC / nlist is a link reference, not a VA-0
+      // function; do not swallow genuinely defined VA-0 functions.
+      if (sym.defined === false || (arm64Elf && isElfMappingSymbol(sym))) continue;
+      const name = pltThunkName(sym);
+      addSymbolRecord(name ? { ...sym, name } : sym, 'symbol');
+    }
     for (const exp of (image.exports || [])) addSymbolRecord(exp, 'export');
     for (const imp of (image.imports || [])) addSymbolRecord(imp, 'import');
 
@@ -1070,33 +1101,101 @@ export function createMcpServer(options = {}) {
       if (rawName && !nameByAddr.has(start)) nameByAddr.set(start, rawName);
       const prev = funcByStart.get(start);
       if (!prev) {
-        funcByStart.set(start, { start, end: size > 0n ? start + size : 0n, name, size: Number(size) });
+        funcByStart.set(start, {
+          start, end: size > 0n ? start + size : 0n, name, size: Number(size), declaredEnd: size > 0n,
+          ...(raw.provisional === true ? { provisional: true } : {}),
+        });
       } else {
         if (prev.name.startsWith('sub_') && !name.startsWith('sub_')) prev.name = name;
         if (prev.end === 0n && size > 0n) {
           prev.end = start + size;
           prev.size = Number(size);
+          prev.declaredEnd = true;
         }
       }
     };
 
     for (const fn of (image.functions || [])) addFunctionSeed(fn);
     for (const sym of (image.symbols || [])) {
+      if (sym.defined === false) continue;
+      if (arm64Elf) {
+        // The ELF parser already validates STT_FUNC ownership, and recognizes
+        // trusted PLT instruction stubs separately through DT_JMPREL/GOT.
+        // Bare labels inside the address range are not function starts.
+        const name = pltThunkName(sym);
+        if (name != null) addFunctionSeed({ ...sym, name });
+        continue;
+      }
       const symAddr = toBigIntOrNull(sym?.address);
       const isFuncSym = sym?.isFunction === true
         || /func/i.test(String(sym?.kind || sym?.type || ''))
         || (textLo != null && textHi != null && symAddr != null && symAddr >= textLo && symAddr < textHi);
       if (isFuncSym) addFunctionSeed(sym);
     }
-    if (image.entrypoint != null && !funcByStart.has(image.entrypoint)) {
+    // ELF image.functions already validates mapped entrypoints. In particular
+    // ET_DYN e_entry=0 is a sentinel, unlike a proven ET_EXEC reset at VA 0.
+    if (!arm64Elf && image.entrypoint != null && !funcByStart.has(image.entrypoint)) {
       addFunctionSeed({ address: image.entrypoint, name: nameByAddr.get(image.entrypoint) || '_start' });
+    }
+
+    const workers = new Set();
+    serverWorkerBuckets.add(workers);
+    const session = {
+      realPath,
+      fileSize: st.size,
+      mtimeMs: st.mtimeMs,
+      requestedArch,
+      bytes,
+      sha256,
+      image,
+      workers,
+      runtime: null,
+      runtimePromise: null,
+      async close() {
+        const rt = session.runtime;
+        session.runtime = null;
+        session.runtimePromise = null;
+        const toTerminate = new Set(workers);
+        if (rt?.backend) {
+          for (const w of [rt.backend._legacyWorker, rt.backend._platformWorker, rt.backend._disasmWorker]) {
+            if (w) toTerminate.add(w);
+          }
+          try { rt.backend.dispose(); } catch { /* ignore */ }
+        }
+        if (rt?.orchestrator) {
+          try { await rt.orchestrator.close(); } catch { /* ignore */ }
+        }
+        await Promise.allSettled([...toTerminate].map((w) => w.terminate?.()));
+        workers.clear();
+        serverWorkerBuckets.delete(workers);
+      },
+    };
+
+    // REG-MCP-AARCH64-ELF-DISCOVERY: an entrypoint-only stripped image can
+    // contain calls to starts already found by App.ensureFunctions. Project
+    // that discovery before summary/search/xrefs, not only upon decompilation.
+    // Do not reimplement a second branch scanner for the linked ELF case.
+    const product = linkedArm64Elf
+      ? await ensureDecompilerRuntime(session).then((rt) => rt.app, () => null)
+      : null;
+    const discovery = linkedArm64Elf
+      ? product?.symbols.functionDiscovery
+        ?? { complete: false, capped: false, reasons: ['arm64-elf-discovery-unavailable'] }
+      : null;
+    for (const start of product?.symbols.funcs ?? []) {
+      if (funcByStart.has(start)) continue;
+      const end = product.symbols.declaredFunctionEnd(start);
+      const evidence = product.symbols.functionEvidence(start);
+      addFunctionSeed({ start, size: end == null ? null : end - start, provisional: evidence?.confirmed !== true });
     }
 
     const functions = [...funcByStart.values()].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
     for (let i = 0; i < functions.length; i++) {
       const fn = functions[i];
       if (fn.end <= fn.start) {
-        const nextStart = i + 1 < functions.length ? functions[i + 1].start : textHi;
+        const nextStart = product
+          ? product.symbols.functionWindowBound(fn.start)
+          : i + 1 < functions.length ? functions[i + 1].start : textHi;
         if (nextStart != null && nextStart > fn.start) {
           fn.end = nextStart;
           fn.size = Number(fn.end - fn.start);
@@ -1105,6 +1204,10 @@ export function createMcpServer(options = {}) {
           fn.size = 4;
         }
       }
+      // Keep an associated demangled name but do not let an earlier local
+      // alias at the same VA override the canonical function record.
+      const record = symbolMap.get(`${fn.start.toString(16)}:${fn.name}`);
+      nameByAddr.set(fn.start, record?.demangled || fn.name);
     }
 
     const symbols = [...symbolMap.values()];
@@ -1128,10 +1231,26 @@ export function createMcpServer(options = {}) {
       });
     }
 
-    // Build lightweight ARM64 direct callgraph for immediate structural/path queries
+    // The worker program index respects executable-region and data-in-code
+    // boundaries. Include validated PLT starts in the projection so a known
+    // call to a thunk remains visible without conflating it with its body.
+    const machoObject = image.format === 'macho' && image.metadata?.filetype === 1;
+    const machoBranchRelocs = machoObject ? new Set(image.relocations.filter((rel) =>
+      rel.type === 2 && rel.section === primaryCodeSec?.name).map((rel) => rel.address)) : null;
+    const program = linkedArm64Elf && !product?.program?.unsupported ? product?.program : null;
+    const productGraph = program
+      ? extractCallGraphFromProgram(program, { funcs: functions.map((fn) => fn.start) }) : null;
     const callgraph = ARM64_ARCH_RE.test(String(image.arch || ''))
-      ? buildArm64DirectCallgraph(codeBytes, textVa, functions)
-      : null;
+      ? buildArm64DirectCallgraph(primaryCodeSec?.source === 'unmapped-section' ? null : codeBytes, textVa, functions, {
+        base: productGraph,
+        declaredOnly: linkedArm64Elf,
+        // If worker startup/scan failed, keep known, file-backed BL facts
+        // within declared functions (REG-MCP-AARCH64-ELF-UNAVAILABLE).
+        branchesOnly: productGraph != null && program.graphCompleteness?.callsComplete === true,
+        // MH_OBJECT ARM64_RELOC_BRANCH26 immediates are not final targets
+        // (e.g. BL to _printf encoded with a zero/unresolved displacement).
+        skipSite: linkedArm64Elf ? (pc) => image.isDataInCode(pc) : (pc) => machoBranchRelocs?.has(pc) === true,
+      }) : null;
 
     const symbolsAdapter = {
       funcs: functions.map((f) => ({ addr: f.start, start: f.start, end: f.end, name: f.name, size: f.size })),
@@ -1145,21 +1264,27 @@ export function createMcpServer(options = {}) {
       },
     };
 
-    const analysis = runWasmStructuralAnalysis({
-      arch: image.arch || 'arm64',
-      codeBytes,
-      textVa,
-      textLo,
-      textHi,
-      dataSections,
-      imageBase: image.imageBase,
-      ptrSize,
-      image,
-      functions,
-      symbols: symbolsAdapter,
-      callgraph,
-      engine: 'js',
-    });
+    let analysis;
+    try {
+      analysis = runWasmStructuralAnalysis({
+        arch: image.arch || 'arm64',
+        codeBytes,
+        textVa,
+        textLo,
+        textHi,
+        dataSections,
+        imageBase: image.imageBase,
+        ptrSize,
+        image,
+        functions,
+        symbols: symbolsAdapter,
+        callgraph,
+        engine: 'js',
+      });
+    } catch (error) {
+      await session.close();
+      throw error;
+    }
 
     // Build adjacency maps from callgraph
     const callersByAddr = new Map();
@@ -1180,11 +1305,10 @@ export function createMcpServer(options = {}) {
       }
     }
 
-    const workers = new Set();
-    serverWorkerBuckets.add(workers);
+    // Plain C files may have an unclassified folder without any recovered classes.
     const classCount = analysis?.unifiedMetadata?.classes?.length
       ?? analysis?.cxxRtti?.classes?.length
-      ?? Math.max(0, (analysis?.virtualTree?.nodes?.size ?? 1) - 1);
+      ?? 0;
 
     const summary = {
       path: realPath,
@@ -1202,6 +1326,7 @@ export function createMcpServer(options = {}) {
       stringCount: strings.length,
       classCount,
       callgraphEdges: cgSource?.edgeSrc?.length ?? 0,
+      ...(discovery ? { functionDiscovery: discovery } : {}),
       sections: sections.slice(0, 64).map((s) => ({
         name: s.name || '',
         segment: s.segment || null,
@@ -1212,45 +1337,7 @@ export function createMcpServer(options = {}) {
       cached: false,
     };
 
-    const session = {
-      realPath,
-      fileSize: st.size,
-      mtimeMs: st.mtimeMs,
-      requestedArch,
-      bytes,
-      sha256,
-      image,
-      functions,
-      symbols,
-      strings,
-      nameByAddr,
-      analysis,
-      callersByAddr,
-      calleesByAddr,
-      workers,
-      runtime: null,
-      runtimePromise: null,
-      summary,
-      async close() {
-        const rt = session.runtime;
-        session.runtime = null;
-        session.runtimePromise = null;
-        const toTerminate = new Set(workers);
-        if (rt?.backend) {
-          for (const w of [rt.backend._legacyWorker, rt.backend._platformWorker, rt.backend._disasmWorker]) {
-            if (w) toTerminate.add(w);
-          }
-          try { rt.backend.dispose(); } catch { /* ignore */ }
-        }
-        if (rt?.orchestrator) {
-          try { await rt.orchestrator.close(); } catch { /* ignore */ }
-        }
-        await Promise.allSettled([...toTerminate].map((w) => w.terminate?.()));
-        workers.clear();
-        serverWorkerBuckets.delete(workers);
-      },
-    };
-
+    Object.assign(session, { functions, symbols, strings, nameByAddr, analysis, callersByAddr, calleesByAddr, summary });
     sessions.set(realPath, session);
     activeSessionKey = realPath;
     return summary;
@@ -1260,8 +1347,8 @@ export function createMcpServer(options = {}) {
 
   async function handleSearchSymbols(args = {}) {
     const session = await resolveSession(args.path);
-    const query = typeof args.query === 'string' ? args.query.trim() : '';
-    if (!query) throw new Error('query must be a non-empty string');
+    if (typeof args.query !== 'string') throw new Error('query must be a string');
+    const query = args.query.trim();
 
     const kind = typeof args.kind === 'string' ? args.kind : 'all';
     const useRegex = Boolean(args.regex);
@@ -1270,6 +1357,7 @@ export function createMcpServer(options = {}) {
 
     let matcher;
     if (useRegex) {
+      if (!query) throw new Error('Regex pattern must not be empty');
       let re;
       try {
         re = new RegExp(query, 'i');
@@ -1298,6 +1386,7 @@ export function createMcpServer(options = {}) {
             address: formatHex(fn.start),
             name: fn.name,
             size: fn.size,
+            ...(fn.provisional ? { provisional: true } : {}),
           }, `fn:${fn.start.toString(16)}`);
         }
       }
@@ -1336,8 +1425,8 @@ export function createMcpServer(options = {}) {
         || session.analysis?.cxxRtti?.classes
         || [];
       for (const cls of classes) {
-        const clsName = cls?.name || cls?.demangled || '';
-        if (matcher(clsName)) {
+        const clsName = cls?.name || cls?.demangled || cls?.className || '';
+        if (clsName && matcher(clsName)) {
           pushMatch({
             kind: 'class',
             address: formatHex(cls.vtableAddr ?? cls.address ?? null),
@@ -1489,12 +1578,36 @@ export function createMcpServer(options = {}) {
     const maxLines = clampInt(args.maxLines, 400, 1, 4000);
 
     const rt = await ensureDecompilerRuntime(session);
+    const executable = rt.app.executableRegionFor(addr);
+    const symbols = rt.app.symbols;
+    const proven = executable ? symbols.functionAt(addr) : null;
+    const retryAt = (start) => {
+      const name = session.functions.find((fn) => fn.start === start)?.name ?? nameForAddr(session, start);
+      return `${name} (${formatHex(start)})`;
+    };
+    // MCP-EXACT-ENTRY: an ELF symbol with a proven extent can make the shared
+    // query accept an interior VA and return the enclosing body. MCP promises
+    // a start address; do not return that body mislabelled with the interior VA.
+    if (proven && proven.start !== addr) {
+      throw new Error(`Address ${formatHex(addr)} is inside ${retryAt(proven.start)}. Use the function start address.`);
+    }
     const query = rt.query;
     const snapshot = await query.snapshot();
     const dec = await withWorkerOwner(session.workers, () => query.decompile(snapshot, addr));
 
     if (!dec || dec.status?.completeness === 'unsupported' || dec.value == null) {
-      throw new Error(`Decompilation failed at ${formatHex(addr)}: ${dec?.status?.reason || 'decompiler-unavailable'}`);
+      const reason = dec?.status?.reason || 'decompiler-unavailable';
+      if (reason === 'function-symbol-missing') {
+        if (!executable) throw new Error(`Address ${formatHex(addr)} is outside executable regions (${reason}).`);
+        // Start-to-start bounds can include padding. This is only a hint after
+        // a failed query, not proof of containment or a fallback analysis range.
+        const suggestedStart = symbols.functionStartAt(addr);
+        const hint = suggestedStart != null && suggestedStart !== addr
+          ? ` Address ${formatHex(addr)} may be inside ${retryAt(suggestedStart)}; try the function start address.`
+          : '';
+        throw new Error(`No function starts at ${formatHex(addr)} (${reason}).${hint}`);
+      }
+      throw new Error(`Decompilation failed at ${formatHex(addr)}: ${reason}`);
     }
 
     const rawCode = unwrapDecompileValue(dec.value);
@@ -1505,7 +1618,7 @@ export function createMcpServer(options = {}) {
     let finalCode = rawCode;
     let idaStyleApplied = false;
     if (style === 'ida') {
-      const styled = idaStyleText(rawCode);
+      const styled = idaStyleText(projectElfStringDisplay(rawCode, session));
       finalCode = styled.code;
       idaStyleApplied = Boolean(styled.applied);
     }
@@ -1701,7 +1814,12 @@ export function createMcpServer(options = {}) {
   /* ── JSON-RPC Request Router ──────────────────────────────── */
 
   const toolHandlers = Object.assign(Object.create(null), {
-    open_binary: handleOpenBinary,
+    open_binary(args) {
+      if (closing) throw new Error('MCP server is closing');
+      const next = openQueue.then(() => handleOpenBinary(args));
+      openQueue = next.then(() => {}, () => {});
+      return next;
+    },
     search_symbols: handleSearchSymbols,
     get_class_tree: handleGetClassTree,
     decompile_function: handleDecompileFunction,
@@ -1815,6 +1933,8 @@ export function createMcpServer(options = {}) {
   }
 
   async function close() {
+    closing = true;
+    await openQueue;
     const openSessions = [...sessions.values()];
     sessions.clear();
     activeSessionKey = null;
@@ -1881,7 +2001,9 @@ async function runCli() {
   if (showHelp) {
     process.stderr.write(
       `Usage: node scripts/hex-ida-mcp.mjs [--root <dir>] [--max-bytes <bytes>]\n`
-      + `Local JSON-RPC 2.0 over stdio MCP server for Hex-IDA.\n`,
+      + `Local JSON-RPC 2.0 over stdio MCP server for Hex-IDA.\n`
+      + `Relative binary paths use --root, or the server working directory if omitted.\n`
+      + `Guide: docs/LOCAL_MCP.md (decompile_function: ARM64 only).\n`,
     );
     process.exit(0);
   }

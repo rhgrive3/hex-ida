@@ -356,6 +356,40 @@ static bool match_mul_const(
   return false;
 }
 
+// HEX-SDIV32-PRODUCT-SIGN: Clang signed n % 3 lowers q*3 to
+// ADD32(q, LSL32(q, 1)). Only same-width operands and the same SSA q
+// prove q + (q << 1) == 3*q modulo 2^32. See the native
+// regression and matcher proof in tools/validation/magic-division-proof.py.
+static bool match_remainder_product(
+    const IrInst* insts, uint32_t inst_count, uint32_t product,
+    uint8_t width, uint32_t* quotient, uint64_t* factor) {
+  uint8_t mul_width = 0u;
+  if (match_mul_const(insts, inst_count, product, kMulSubopNormal,
+                      quotient, factor, &mul_width)) {
+    return mul_width == width;
+  }
+  if (width != 32u || product >= inst_count ||
+      insts[product].op != OP_ADD || insts[product].width != width) {
+    return false;
+  }
+  const IrInst& add = insts[product];
+  auto match_order = [&](uint32_t q, uint32_t shift) {
+    q = resolve_copy(insts, inst_count, q);
+    shift = resolve_copy(insts, inst_count, shift);
+    if (q >= shift || shift >= product || insts[q].width != 32u) return false;
+    const IrInst& sh = insts[shift];
+    uint64_t k = 0ULL;
+    if (sh.op != OP_SHL || sh.width != width || resolve_copy(insts, inst_count, sh.src0) != q ||
+        !get_const(insts, inst_count, sh.src1, &k) || k != 1ULL) {
+      return false;
+    }
+    *quotient = q;
+    *factor = 3ULL;
+    return true;
+  };
+  return match_order(add.src0, add.src1) || match_order(add.src1, add.src0);
+}
+
 // Match sign extraction: OP_LSR(v, 31/63) or OP_ASR(v, 31/63).
 static bool match_sign_shift(
     const IrInst* insts, uint32_t inst_count, uint32_t id,
@@ -373,6 +407,58 @@ static bool match_sign_shift(
   *out_is_asr = (ins.op == OP_ASR);
   if (out_width) *out_width = ins.width;
   return (*out_var != kNoVal);
+}
+
+// HEX-SDIV32-PRODUCT-SIGN: Clang signed n / 10 uses ADD32(ASR64(p,34),
+// LSR64(p,63)), where p is a signed widened product. If p=sext32(n)*M
+// with 0<M<=INT_MAX, signbit64(p) equals signbit32(n) and the existing
+// exact endpoint verifier applies. The shift by exactly 32 may be
+// logical: only its low 32 bits survive ADD32. For larger shifts the
+// high bits of that word must retain the sign. Require the correction
+// to read the very same product and reject truncated/wider add results.
+// See tools/validation/magic-division-proof.py and the native regression.
+static bool match_sdiv32_product_sign(
+    const IrInst* insts, uint32_t inst_count, uint32_t shifted,
+    uint32_t correction, MagicDivMatch* out) {
+  uint32_t product = kNoVal;
+  bool sign_asr = false;
+  uint8_t sign_width = 0u;
+  if (!match_sign_shift(insts, inst_count, correction, &product, &sign_asr, &sign_width) ||
+      sign_asr || sign_width != 64u) {
+    return false;
+  }
+  shifted = resolve_copy(insts, inst_count, shifted);
+  if (shifted >= inst_count) return false;
+  const IrInst& sh = insts[shifted];
+  uint64_t shift = 0ULL;
+  if (sh.width != 64u || (sh.op != OP_ASR && sh.op != OP_LSR) ||
+      !get_const(insts, inst_count, sh.src1, &shift) || shift < 32ULL || shift > 63ULL ||
+      (shift != 32ULL && sh.op != OP_ASR) ||
+      resolve_copy(insts, inst_count, sh.src0) != product) {
+    return false;
+  }
+  uint32_t ext = kNoVal;
+  uint64_t magic = 0ULL;
+  uint8_t mul_width = 0u;
+  if (!match_mul_const(insts, inst_count, product, kMulSubopNormal, &ext, &magic, &mul_width) ||
+      mul_width != 64u || magic == 0ULL || magic > 0x7FFFFFFFULL || ext >= inst_count) {
+    return false;
+  }
+  const IrInst& e = insts[ext];
+  if (e.op != OP_SEXT || e.width != 64u || e.imm != 32ULL) return false;
+  const uint32_t x = resolve_copy(insts, inst_count, e.src0);
+  if (x >= inst_count || (insts[x].width != 32u && insts[x].width != 64u)) return false;
+  const uint64_t divisor = ceil_pow2_div(static_cast<uint32_t>(shift), magic);
+  if (!verify_sdiv32(static_cast<int64_t>(magic), static_cast<uint32_t>(shift - 32ULL),
+                    false, divisor)) {
+    return false;
+  }
+  out->matched = 1u;
+  out->is_signed = 1u;
+  out->width = 32u;
+  out->dividend = x;
+  out->divisor = divisor;
+  return true;
 }
 
 // Match shifted high-half of 32x32->64 multiply:
@@ -1179,12 +1265,11 @@ bool match_magic_div_mod(
     const uint32_t prod_id = resolve_copy(insts, inst_count, ins.src1);
     uint32_t q_id = kNoVal;
     uint64_t C = 0ULL;
-    uint8_t prod_width = 0u;
     // A W quotient is zero-extended before an X multiply. That is not a
     // same-width remainder, even when the dividend SSA ID is shared.
     if (x != kNoVal &&
-        match_mul_const(insts, inst_count, prod_id, kMulSubopNormal, &q_id, &C, &prod_width) &&
-        prod_width == ins.width && C >= 2ULL) {
+        match_remainder_product(insts, inst_count, prod_id, ins.width, &q_id, &C) &&
+        C >= 2ULL) {
       q_id = resolve_copy(insts, inst_count, q_id);
       if (q_id != kNoVal && q_id < inst_count) {
         const IrInst& q_ins = insts[q_id];
@@ -1239,6 +1324,11 @@ bool match_magic_div_mod(
   //   OP_SUB(shifted_mul, OP_ASR(x, 31/63))
   //   (also commutative OP_ADD)
   // ---------------------------------------------------------------------------
+  if (ins.op == OP_ADD && ins.width == 32u &&
+      (match_sdiv32_product_sign(insts, inst_count, ins.src0, ins.src1, out) ||
+       match_sdiv32_product_sign(insts, inst_count, ins.src1, ins.src0, out))) {
+    return true;
+  }
   if (ins.op == OP_ADD || ins.op == OP_SUB) {
     uint32_t main_term = kNoVal;
     uint32_t sign_var = kNoVal;

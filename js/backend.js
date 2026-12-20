@@ -1399,7 +1399,10 @@ export class Backend {
       const region = meta?.region;
       const regionSize = region ? Number(region.size) : 0;
       const thresholdBytes = Math.max(0, Number(this._parallelScanThresholdBytes ?? DEFAULT_PARALLEL_SCAN_THRESHOLD_BYTES));
-      if (!region || meta.hasDataInCode || !Number.isFinite(regionSize) || regionSize < thresholdBytes) {
+      // REG-MACHO-OBJECT-BRANCH26: parallel scan tasks receive raw words
+      // but no Mach-O relocation metadata. Use the relocation-aware streaming
+      // worker for a section with a relocated branch, before scheduling tasks.
+      if (!region || meta.hasDataInCode || meta.hasObjectBranchRelocations || !Number.isFinite(regionSize) || regionSize < thresholdBytes) {
         return await runLegacyFallback();
       }
 

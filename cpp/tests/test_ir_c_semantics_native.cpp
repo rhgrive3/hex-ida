@@ -364,6 +364,41 @@ int main() {
   decompile(dmb, "dmb_ordered_effect", false);
   decompile(dsb, "dsb_ordered_effect", false);
   decompile(isb, "isb_ordered_effect", false);
+  // HEX-SDIV32-PRODUCT-SIGN: Clang 19 -O2 for signed x/10 and x%3.
+  const uint32_t sdiv10[] = {0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
+      0xd37ffd09u, 0x9362fd08u, 0x0b090100u, 0xd65f03c0u};
+  const uint32_t smod3[] = {0x528aaac8u, 0x72aaaaa8u, 0x9b287c08u,
+      0xd37ffd09u, 0xd360fd08u, 0x0b090108u, 0x0b080508u, 0x4b080000u, 0xd65f03c0u};
+  const auto sdiv10_c = decompile(sdiv10, "product_sign_sdiv10");
+  const auto smod3_c = decompile(smod3, "product_sign_smod3");
+  if (sdiv10_c.find(" / 10") == std::string::npos ||
+      smod3_c.find(" % 3") == std::string::npos) {
+    std::fprintf(stderr, "HEX-SDIV32-PRODUCT-SIGN: quotient/remainder not recovered:\n%s\n%s\n",
+                 sdiv10_c.c_str(), smod3_c.c_str());
+    std::abort();
+  }
+  // LSR64 by 34 does not preserve the sign bits that are still visible
+  // in the low word (unlike LSR64 by exactly 32 in the %3 sequence).
+  const uint32_t sdiv10_lsr[] = {0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
+      0xd37ffd09u, 0xd362fd08u, 0x0b090100u, 0xd65f03c0u};
+  const auto sdiv10_lsr_c = decompile(sdiv10_lsr, "product_sign_lsr");
+  assert(sdiv10_lsr_c.find(" / 10") == std::string::npos);
+  // The sign of an unrelated X register is not the sign of the product.
+  const uint32_t sdiv10_unrelated_sign[] = {0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
+      0xd37ffc29u, 0x9362fd08u, 0x0b090100u, 0xd65f03c0u};
+  const auto sdiv10_unrelated_c = decompile(sdiv10_unrelated_sign, "product_sign_unrelated");
+  assert(sdiv10_unrelated_c.find(" / 10") == std::string::npos);
+  // q + (q << 2) is not q*3. Preserve the altered remainder sequence.
+  const uint32_t smod3_shift2[] = {0x528aaac8u, 0x72aaaaa8u, 0x9b287c08u,
+      0xd37ffd09u, 0xd360fd08u, 0x0b090108u, 0x0b080908u, 0x4b080000u, 0xd65f03c0u};
+  const auto smod3_shift2_c = decompile(smod3_shift2, "product_sign_shift2");
+  assert(smod3_shift2_c.find(" % 3") == std::string::npos);
+  // ADDS w8,w8,w9; CSET w9,CS; ADD w0,w8,w9. Quotient rewrite must
+  // preserve the separate carry live-use of both original ADD operands.
+  const uint32_t sdiv10_flags[] = {0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
+      0xd37ffd09u, 0x9362fd08u, 0x2b090108u, 0x1a9f37e9u, 0x0b090100u, 0xd65f03c0u};
+  const auto sdiv10_flags_c = decompile(sdiv10_flags, "product_sign_flags");
+  assert(sdiv10_flags_c.find(" / 10") != std::string::npos);
   const uint32_t adc[] = {0xeb01001fu, 0x9a030040u, 0xd65f03c0u};  // cmp x0,x1; adc x0,x2,x3
   const uint32_t sbc[] = {0xeb01001fu, 0xda030040u, 0xd65f03c0u};  // cmp x0,x1; sbc x0,x2,x3
   const uint32_t adc_w[] = {0x6b01001fu, 0x1a030040u, 0xd65f03c0u};  // cmp w0,w1; adc w0,w2,w3
@@ -492,6 +527,12 @@ uint64_t __hex_bfm64(uint64_t d, uint64_t n, unsigned r, unsigned s) {
     return UINT64_C(0x5566778899aabbcc);
 }
 )c";
+  text += sdiv10_c;
+  text += smod3_c;
+  text += sdiv10_lsr_c;
+  text += sdiv10_unrelated_c;
+  text += smod3_shift2_c;
+  text += sdiv10_flags_c;
   text += decompile(adc, "adc");
   text += decompile(sbc, "sbc");
   text += decompile(adc_w, "adc_w");
@@ -732,6 +773,23 @@ static int known_fp_join_ok(void) {
 }
 int main(void) {
     if (!known_fp_join_ok()) return 1;
+    const int32_t signed_values[] = {
+        INT32_MIN, INT32_MIN + 1, -21, -20, -19, -10, -9, -4, -3, -2, -1, 0,
+        1, 2, 3, 4, 9, 10, 11, 19, 20, 21, INT32_MAX - 1, INT32_MAX
+    };
+    for (unsigned i = 0; i < sizeof(signed_values) / sizeof(signed_values[0]); ++i) {
+        const int32_t x = signed_values[i];
+        const uint64_t p = (uint64_t)((int64_t)x * INT64_C(0x66666667));
+        const uint64_t unrelated = x < 0 ? UINT64_C(0) : UINT64_C(0x8000000000000000);
+        const uint32_t floor_q = (uint32_t)((int64_t)p >> 34);
+        const uint32_t carry = (uint32_t)(((uint64_t)floor_q + (p >> 63)) >> 32);
+        if ((uint32_t)product_sign_sdiv10(x) != (uint32_t)(x / 10) ||
+            (uint32_t)product_sign_smod3(x) != (uint32_t)(x % 3) ||
+            (uint32_t)product_sign_lsr(x) != (uint32_t)((p >> 34) + (p >> 63)) ||
+            (uint32_t)product_sign_unrelated(x, unrelated) != floor_q + (uint32_t)(unrelated >> 63) ||
+            (uint32_t)product_sign_shift2(x) != (uint32_t)x - (uint32_t)(x / 3) * UINT32_C(5) ||
+            (uint32_t)product_sign_flags(x) != (uint32_t)(x / 10) + carry) return 1;
+    }
     if ((uint32_t)umov_w(UINT64_C(0x89abcdef12345678)) != UINT32_C(0x89abcdef) ||
         (uint32_t)ins_extract(UINT32_C(0xabcd9876)) != UINT32_C(0x9876) ||
         (uint32_t)ins_element_extract(UINT64_C(0x98765432abcdef01)) != UINT32_C(0xabcdef01) ||

@@ -277,7 +277,13 @@ struct StyleCtx {
     for (uint16_t k = 0u; k < src.lit_count; ++k) {
       Str lit = lits_pool[src.lit_start + k];
       if (strip_comments && (lit.starts_with_c("/*") || lit.starts_with_c("//"))) {
-        lit = Str{"", 0u};
+        // REG-IDA-CALL-ARGUMENT-LOSS: these are emitter loss records, not
+        // ordinary comments. Folding t=f(/* arguments unknown */); return t;
+        // must not display a definite zero-argument f().
+        if (!lit.eq_c("/* arguments unknown */") && !lit.eq_c("/* , additional arguments unknown */") &&
+            !lit.eq_c("/* varargs unknown */") && !lit.eq_c("/* , varargs unknown */")) {
+          lit = Str{"", 0u};
+        }
       }
       if (!lits_pool.push(a, lit)) { oom = true; return false; }
     }

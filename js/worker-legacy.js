@@ -1544,6 +1544,29 @@ const looksLikePrologue = Words.looksLikePrologue;
  * 命令の並びだけから当てていたころは適合率 73.6% / 再現率 64.8% だった。
  * 表を先に読むだけで、どちらも大きく上がる。
  */
+const arm64ObjectBranchRelocationCache = new WeakMap();
+function arm64ObjectBranchRelocationSites(info, region) {
+  if (info?.filetype !== 1 || info.isArm64 !== true || !info.relocations?.length) return null;
+  let bySection = arm64ObjectBranchRelocationCache.get(info);
+  if (!bySection) {
+    // REG-MACHO-OBJECT-BRANCH26: Clang leaves the B/BL field at zero for
+    // link-time ARM64_RELOC_BRANCH26 (e.g. BL _strlen). Its bits point back
+    // to the call site; that is not a function-entry or local branch edge.
+    // tests/macho-object-decompile.test.mjs also covers a real unrelocated
+    // BL-to-self. Check the table, not the immediate or the site address.
+    bySection = new Map();
+    for (const r of info.relocations) {
+      if (r.type !== 2 || r.pcrel !== true || r.length !== 2) continue;
+      const key = JSON.stringify([r.segment, r.section]);
+      let sites = bySection.get(key);
+      if (!sites) bySection.set(key, sites = new Set());
+      sites.add(r.address);
+    }
+    arm64ObjectBranchRelocationCache.set(info, bySection);
+  }
+  return bySection.get(JSON.stringify([region.segment || '', region.section || ''])) ?? null;
+}
+
 async function guessFunctions({ regionId, limit, requestId, epoch }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
@@ -1565,6 +1588,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }) {
   };
 
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
+  const relocatedBranchSites = arm64ObjectBranchRelocationSites(slice?.info, region);
   const imageBase = slice && slice.info ? slice.info.textVM : null;
   const unwind = slice ? (slice.regions || []).find((r) => r.section === '__unwind_info' && r.size > 0n) : null;
   let unwindMetadataTruncated = false;
@@ -1745,14 +1769,14 @@ async function guessFunctions({ regionId, limit, requestId, epoch }) {
         if (t != null && t >= lo && t < hi) addAux(conditionalTargets, t);
       }
 
-      if (Words.isBranchImm(w)) {
+      if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
         const t = Words.branchImm26(w, pc);
         if (t != null && t >= lo && t < hi) addAux(directBranchTargets, t);
       }
 
       // bl の飛び先
       let callTarget = null;
-      if (Words.isCallImm(w)) {
+      if (Words.isCallImm(w) && !relocatedBranchSites?.has(pc)) {
         callTarget = Words.branchImm26(w, pc);
         if (callTarget != null && callTarget >= lo && callTarget < hi && found.size < cap) found.add(callTarget);
       }
@@ -1774,7 +1798,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }) {
   const rnOf = (w) => w == null ? -1 : ((w >>> 5) & 0x1f);
   const rmOf = (w) => w == null ? -1 : ((w >>> 16) & 0x1f);
   const branchToKnown = (w, pc) => {
-    if (w == null || !Words.isBranchImm(w)) return false;
+    if (w == null || !Words.isBranchImm(w) || relocatedBranchSites?.has(pc)) return false;
     const t = Words.branchImm26(w, pc);
     return t != null && (found.has(t) || dataCandidates.has(t));
   };
@@ -2100,6 +2124,8 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   let memoryCapped = false;
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
   const fnStarts = functionStartsForRegion(region);
+  const slice = slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
+  const relocatedBranchSites = arm64ObjectBranchRelocationSites(slice?.info, region);
   const inlineStringRefFilter = typeof __programStringRanges === 'function';
   const stringRanges = inlineStringRefFilter ? buildSortedStringRanges(__programStringRanges()) : null;
   const inlineCanonicalKinds = typeof __crossBinaryExactKind === 'function';
@@ -2191,7 +2217,14 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
               }
               index += subKinds.length;
 
-              if (subCalls > 0 && !callsCapped) {
+              // REG-MACHO-OBJECT-BRANCH26: the WASM byte scanner has no
+              // relocation table. Ignore placeholder edges *by source site*
+              // before charging them against the published call-edge budget.
+              if (relocatedBranchSites) {
+                for (let i = 0; i < subCalls && !callsCapped; i++) {
+                  if (!relocatedBranchSites.has(subCallFrom[i])) addCall(subCallFrom[i], subCallTo[i]);
+                }
+              } else if (subCalls > 0 && !callsCapped) {
                 const needCalls = nCalls + subCalls;
                 while (callFrom.length < needCalls && growCalls()) { /* grow */ }
                 const room = callFrom.length - nCalls;
@@ -2306,12 +2339,8 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
         if (index < kinds.length) kinds[index] = inlineCanonicalKinds ? canonicalProgramKind(w, kind) : kind;
 
         if (kind === Words.KIND.CALL || kind === Words.KIND.INDCALL) {
-          if (kind === Words.KIND.CALL) {
-            const t = Words.branchImm26(w, pc);
-            if (t != null && !callsCapped) {
-              if (nCalls === callFrom.length && !growCalls()) callsCapped = memoryCapped = true;
-              if (nCalls < callFrom.length) { callFrom[nCalls] = pc; callTo[nCalls] = t; nCalls++; }
-            }
+          if (kind === Words.KIND.CALL && !relocatedBranchSites?.has(pc)) {
+            addCall(pc, Words.branchImm26(w, pc));
           }
           provenance.control(w, pc, kind);
           continue;
@@ -2408,6 +2437,12 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   if (inlineStringRefFilter) __inlineStringRefFilteredResults.add(result);
   if (inlineCanonicalKinds) __inlineCanonicalKindsResults.add(result);
   return result;
+
+  function addCall(pc, target) {
+    if (target == null || callsCapped) return;
+    if (nCalls === callFrom.length && !growCalls()) callsCapped = memoryCapped = true;
+    if (nCalls < callFrom.length) { callFrom[nCalls] = pc; callTo[nCalls] = target; nCalls++; }
+  }
 
   function addRef(pc, target, k) {
     if (target == null || refsCapped) return;
@@ -3376,6 +3411,10 @@ function getScanMeta({ regionId }) {
     functionStarts,
     stringRanges,
     hasDataInCode: Boolean(region?.dataInCode?.length),
+    hasObjectBranchRelocations: !!arm64ObjectBranchRelocationSites(
+      slices.find((s) => (s.regions || []).some((r) => r.id === regionId))?.info,
+      region,
+    ),
     __transfer: [functionStarts.buffer],
   };
 }

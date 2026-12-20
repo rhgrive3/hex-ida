@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
+
+import { createMcpServer } from '../scripts/hex-ida-mcp.mjs';
+
+// REG-MACHO-OBJECT-BRANCH26: tiny self-authored Clang/LLD 19.1.7 fixtures.
+// Keep the compiler-emitted bytes so the test needs neither an SDK nor an
+// optional toolchain. Regenerate with:
+// clang -target arm64-apple-macos11 -O2 -fno-builtin -c t1.c -o t1.o
+// clang -target arm64-apple-macos11 -c controls.s -o controls.o
+// clang -target arm64-apple-macos11 -O2 -fno-builtin -c local.c -o local.o
+// ld64.lld -arch arm64 -platform_version macos 11.0 11.0 -e _main -o linked t1.o local.o
+/* t1.c
+extern unsigned long strlen(const char*);
+extern int puts(const char*);
+extern int printf(const char*, ...);
+int add3(int x) { return x + 3; }
+int greet(const char *name) {
+  if (!name) return puts("no name");
+  return printf("%lu", strlen(name));
+}
+int examples(const char *name) {
+  int x = greet(name);
+  return x + add3(x);
+}
+*/
+/* controls.s
+.text
+.globl _self_probe
+.p2align 2
+_self_probe:
+  .long 0x94000000
+  ret
+.globl _plain
+_plain:
+  add w0, w0, #7
+  ret
+.data
+.globl _pointer
+_pointer:
+  .quad _some_external_data
+*/
+/* local.c
+__attribute__((noinline)) unsigned long strlen(const char *p) {
+  unsigned long n = 0;
+  while (p[n]) n++;
+  return n;
+}
+__attribute__((noinline)) int puts(const char *p) { return p[0]; }
+__attribute__((noinline)) int printf(const char *p, ...) { return p[0]; }
+int main(void) { return 0; }
+*/
+const fixtures = {
+  't1.o': 'H4sIAAAAAAACA5VTQUsCQRR+u2uulVmBBzvlwaiLlkUgZFBUEOEhyEOHYBTdTFi3JUcSughdOyR06C907wd07BZdOnvs0r0Cqz'
+    + 'fOWx0tDw28efu9975vZmfePH2+fQUBNAA5jaA9io8odMYMWkqDoeOd/KvWj00ygzBj3KrzHo+x7M5h9rfelaKno2/hFBIBHzTU'
+    + 'OsYKVX5WdkpD9DydIHmu968zAIXeacXNFzirOedlp8hYZlvN35LPkW/o8t/2je4/9kkuo0XoTAHGu/EE2hTaiSG9TnV1Q1Yt+F'
+    + 'CTGPvEGSET6wSUM/3XCML0g8FeGhrcf1/Cc/tCu2tvQRMzNy0DPtBfo3Vw+2LzDmuaol6Jh1VeC+D+Ly5uP6ziQH32ACZgWtV0'
+    + 'TqNOvmLBnF3rbi/w97V4cUhL5xvMe5e0OyQvWm4UIO5K8Ywt/XpRasdz8o4yR9KvixYaw/gG8dLESxFvgXgx4kWJF1F4iP0U99'
+    + 'O78pt6NGbqqbSpH+VM3Xb3MB5S3tWmwLjADeEIYa+P1wbwqsBGry8X0SYVvRBh73w0wt55znd7s3fOKp4dwMBKZ5bFgbk1XgVm'
+    + '1fMV17aqYLMEvkNgONmWg2l8k/wYWL5YXAGbV9zlzpykwkSyA5fgB5woRdl4BAAA',
+  'controls.o': 'H4sIAAAAAAACAzv/6+0/HgYGRgYGCMECxBlgHgRIAvELBtxAAkp3MKLy2aGYCcqPjy9JrShB6IuPD3GNCME0TwDJPCZkCRaGBm'
+    + 'RufHxKYkkiMt/FMcQR0xwOKD0D6r4FjFDPogEjqNshctxwcSao+AqgBBvIPKCAA1RFAJIaEGYGYlYG7OYTAaYcYI6/xiDDIAim'
+    + 'kQDQTD5zIM2HZLAhiM+E8CcXEPMzIvwLUsqPJC8IlYcBWXR3xhfkZ+aVpBYBGTmJmXkM8cWpOWnxBUX5SalAdn5uajww/lKL8h'
+    + 'JzICGfU5JbYAgmDUDaAR/5UJZIAgAA',
+  'linked': 'H4sIAAAAAAACA+2cTWgTQRTH3+4mZqWxfrUQ8aPrt4LSqggVckiw0aix1VqlKDhNm20TmmxiPjRawYAWPw8GvXnyA0TQi0awoJ'
+    + 'KLXyhIBBU8SA9FEKsi9FDFNs7sTps0Vlr1+n7wdua/M/Oy772Z4+Tlj8/DVgABKCK1aawjAXSDwnowh5qbGiE7nJtde12NDfAb'
+    + 'AkwM81MrMD9NruamcdY7ShZwbeYm8deExNVkvDCt1J9DMvzdL9JisV8TpIolIW2xeDSgdfzB30/uz1qkixFLPpuQhHYooPlIQG'
+    + 'sPj+NPNhn+7DMKWpwgb0b+PVvqt7nqtjQV8sP8pMSx+RrRQkldFtGhmknUiflJ8rhs1E5RLbPvdALsoG0ZGG0xMrd/oZyawvNb'
+    + 'nYhFq4OB1mrf4aCPj8/l3+Hx1FXu3r2m7vL+k93O5V2ptXydEWOZboJeXgCLMBtW0HjZuoGSei2jxlKfdBjtSq5P8fzN57qFxq'
+    + 'tMZmNbYWZWIm9SAmTyxyE31CXcGNoIaernYq8E3xUzzKhSpNcLqR7qct6gc9JsvmIy3tP6VhSv6wXIlPO1dO/qc2ZRTeOqoLXV'
+    + 'Nc3VRTlZtYse1pnFPmVIvZrq99fKZkg/y+fX04OTY+8BshvGtqlG1mphRfOGVFgaTOi5m8frvoSHtqSwv1ljYmfJDoaNnAM7P5'
+    + 'tW+rQV9oNwDhAEQRAEQRAEQRAEQRAEQRAEQRAEQRAEQRAEQRAEQRAEQRAEQRAEQRAEQRAE+WsEAmawkJCfqEm1LRFXiV/1+tQo'
+    + 'bFST3lAkqMZgs9fnWweekDegwc6OqKrGYU8sHg2qGuyLQAu7GyzBCQt9ZKfQxwDrPWW9FxYAMRGPgRYNaPF2iEnQxwb7LXSmbH'
+    + 'fb5NFr48zJdMG4r83uIstcj9znL+fazXUl1ye4ruK6n+vlXPdxvZrrF1yv17VxCZ9pBYgeH9FjJUaUZDQFJGJEQCIsHMKjJ+Ok'
+    + 'rYQf761Z+gsKFK7j2/h7GrIgg6j/AQAL30+tmc8xAzhbFHH0bwcmwDFazWBA61R9hZHjDZcGr367s6EpXN977dGXpVszA2e+f0'
+    + 'hapNZ7d1Ppr5tuHbt5uzn8+GN71vQ2l+sUG5rN+aOZo0e63z046z696vr/jp83b0v7T396sn3w8MMFBz8uflyx6ELPgddXgoma'
+    + '58M9n+p/Afy8rlmAQgAA',
+};
+
+async function runFixture(t, name) {
+  const rootDir = await mkdtemp(join(tmpdir(), 'hex-macho-object-'));
+  const file = join(rootDir, name);
+  const server = createMcpServer({ rootDir });
+  t.after(async () => {
+    await server.close();
+    await rm(rootDir, { recursive: true, force: true });
+  });
+  await writeFile(file, gunzipSync(Buffer.from(fixtures[name], 'base64')));
+  let id = 0;
+  const invoke = async (toolName, args = {}) => {
+    const response = await server.handleJsonRpc({
+      jsonrpc: '2.0', id: ++id, method: 'tools/call',
+      params: { name: toolName, arguments: { path: file, ...args } },
+    });
+    assert.ok(!response.error, JSON.stringify(response.error));
+    const { content, isError } = response.result;
+    return isError ? { error: content[0].text } : JSON.parse(content[0].text);
+  };
+  assert.equal((await invoke('open_binary')).arch, 'arm64');
+  const session = server.getSession(file);
+  assert.ok(session);
+  return {
+    session,
+    invoke,
+    decompile: (symbol) => invoke('decompile_function', { name: symbol, style: 'raw' }),
+  };
+}
+
+test('relocated ARM64 branch immediates do not invent worker function starts', async (t) => {
+  const { session, decompile } = await runFixture(t, 't1.o');
+  const branchRelocs = session.image.relocations.filter((r) => r.type === 2);
+  assert.equal(branchRelocs.length, 6);
+  const text = session.image.sections.find((s) => s.name === '__text');
+  for (const r of branchRelocs) {
+    const offset = Number(text.fileOffset + r.address - text.address);
+    const word = new DataView(session.bytes.buffer, session.bytes.byteOffset + offset, 4).getUint32(0, true);
+    assert.equal(word & 0x03ffffff, 0, 'link-time placeholder bits remain untouched');
+  }
+  await decompile('_greet'); // Start the real legacy worker and its wrapped discovery pass.
+  assert.deepEqual(Array.from(session.runtime.app.symbols.funcs), [0n, 0x8n, 0x44n]);
+});
+
+test('Mach-O decompilation and TU do not publish unrelocated ARM64 control flow', async (t) => {
+  const { session, decompile } = await runFixture(t, 't1.o');
+  const result = await decompile('_greet');
+  assert.equal(result.error, 'Decompilation failed at 0x8: macho-object-relocations-unapplied');
+  const { query } = session.runtime;
+  const snapshot = await query.snapshot();
+  const direct = await query.decompile(snapshot, 0x8n);
+  assert.equal(direct.value, null);
+  assert.equal(direct.status.completeness, 'unsupported');
+  assert.equal(direct.status.reason, 'macho-object-relocations-unapplied');
+  const unit = await query.translationUnit(snapshot, [0x8n]);
+  assert.equal(unit.value, null);
+  assert.equal(unit.status.completeness, 'unsupported');
+  assert.equal(unit.status.reason, 'macho-object-relocations-unapplied');
+  const add = await decompile('_add3');
+  assert.equal(add.completeness, 'complete');
+  assert.match(add.code, /\breturn (?:\(uint32_t\))?a1 \+ 3;/);
+});
+
+test('known first object function wins display identity but ltmp0 remains a raw alias', async (t) => {
+  const { session } = await runFixture(t, 't1.o');
+  const zero = session.image.functions.find((f) => f.address === 0n);
+  assert.equal(zero?.name, '_add3');
+  assert.ok(session.image.symbols.some((s) => s.address === 0n && s.name === 'ltmp0'));
+});
+
+test('unrelated data relocation and real unrelocated BL-to-self preserve decompilation', async (t) => {
+  const { session, decompile } = await runFixture(t, 'controls.o');
+  assert.deepEqual(session.image.relocations.map((r) => [r.section, r.symbol]), [['__data', '_some_external_data']]);
+  const plain = await decompile('_plain');
+  assert.equal(plain.completeness, 'complete');
+  assert.match(plain.code, /\breturn (?:\(uint32_t\))?a1 \+ 7;/);
+  const recursive = await decompile('_self_probe');
+  assert.ok(!recursive.error, recursive.error);
+  assert.equal(recursive.name, '_self_probe');
+  assert.match(recursive.code, /\bself_probe\(\);/);
+  const program = session.runtime.app.programScan;
+  assert.deepEqual(Array.from(program.callFrom), [0n]);
+  assert.deepEqual(Array.from(program.callTo), [0n]);
+});
+
+test('linked sibling of the same ARM64 object still decompiles both arms', async (t) => {
+  const { session, invoke, decompile } = await runFixture(t, 'linked');
+  assert.equal(session.image.relocations.length, 0);
+  const expected = ['_printf', '_puts', '_strlen'];
+  const xrefs = () => invoke('get_xrefs', { name:'_greet', direction:'from' });
+  assert.deepEqual((await xrefs()).from.map((f) => f.name).sort(), expected);
+  const greet = await decompile('_greet');
+  assert.deepEqual((await xrefs()).from.map((f) => f.name).sort(), expected);
+  assert.equal(greet.completeness, 'complete');
+  assert.match(greet.code, /if \(!?\(?a1 == 0\)\)?\s*\{/);
+  assert.match(greet.code, /\bstrlen\(a1\)/);
+  assert.match(greet.code, /\bprintf\("%lu"/);
+  assert.match(greet.code, /\bputs\("no name"\)/);
+});
+
+test('cold and warmed MCP call graphs reject relocated call placeholders and keep aliases searchable', async (t) => {
+  const { session, invoke, decompile } = await runFixture(t, 't1.o');
+  const callees = () => invoke('get_xrefs', { name:'_greet', direction:'from' });
+  assert.deepEqual((await callees()).from, []);
+  const add3 = await decompile('_add3'); // Unaffected _add3 still warms the worker's ProgramIndex.
+  assert.equal(add3.name, '_add3');
+  assert.deepEqual((await callees()).from, []);
+  assert.equal(session.runtime.app.programScan.callCount, 0);
+  assert.equal((await invoke('get_xrefs', { address:'0x18', direction:'to' })).toCount, 0);
+  const aliases = await invoke('search_symbols', { query:'ltmp0', kind:'symbol' });
+  assert.ok(aliases.matches.some((r) => r.address === '0x0' && r.name === 'ltmp0'));
+  const { app, backend } = session.runtime;
+  const { id } = app.codeRegion();
+  const meta = await backend.call('getScanMeta', { regionId:id });
+  assert.equal(meta.hasObjectBranchRelocations, true);
+  const zeroBudget = await backend.scanProgram(id, null, { architecture:'arm64', callLimit:0 });
+  assert.equal(zeroBudget.callCount, 0);
+  assert.equal(zeroBudget.callsCapped, false, 'ignored placeholder edges do not consume call budget');
+});

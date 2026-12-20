@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Solver proof of the signed and unsigned magic-division endpoint criteria.
 
-The solver proves the affine residual lemma over mathematical integers.
-The native harness compiles the actual repository helper (not a duplicate).
-It does not prove IR matcher provenance or other passes.
+The solver proves the affine residual lemma and the word-size product-sign
+and shifted-add normalization under the native matcher guards. The native
+harness compiles the actual repository endpoint helpers (not duplicates).
+The proof does not apply to shape matching in the textual parser or other passes.
 """
 import os
 from pathlib import Path
@@ -77,10 +78,64 @@ prove("signed negative rectangle", """
 (check-sat)
 """)
 
+# HEX-SDIV32-PRODUCT-SIGN: exact shape admitted by the native matcher.
+# SMULL(sext32(x),M) retains the entire product for 1 <= M <= INT_MAX,
+# hence its sign is exactly the sign of the 32-bit dividend.
+prove("s32 positive widened product range and sign", """
+(set-logic QF_NIA)
+(declare-const x Int)
+(declare-const m Int)
+(declare-const p Int)
+(assert (and (<= (- 2147483648) x) (<= x 2147483647)))
+(assert (and (<= 1 m) (<= m 2147483647)))
+(assert (= p (* x m)))
+(assert (or (< p (- 9223372036854775808)) (> p 9223372036854775807)
+            (distinct (< p 0) (< x 0))))
+(check-sat)
+""")
+
+# For every admitted post-shift add into a W register: take the W result
+# of ASR64(p,32+s), then correct with LSR64(p,63). This is exactly the
+# high signed word shifted by s plus its sign bit, the endpoint helper's
+# model. When the total shift is exactly 32 the LSR64 spelling is also
+# bit-identical in that W use; the matcher rejects LSR64 for larger shifts.
+prove("s32 ASR64 plus product-sign projection", """
+(set-logic QF_BV)
+(declare-const p (_ BitVec 64))
+(declare-const s (_ BitVec 32))
+(define-fun hi () (_ BitVec 32) ((_ extract 63 32) p))
+(define-fun sign () (_ BitVec 32) ((_ extract 31 0) (bvlshr p (_ bv63 64))))
+(assert (bvult s (_ bv32 32)))
+(assert (distinct (bvadd ((_ extract 31 0) (bvashr p
+                           (bvadd (_ bv32 64) ((_ zero_extend 32) s)))) sign)
+                  (bvadd (bvashr hi s) (bvlshr hi (_ bv31 32)))))
+(check-sat)
+""")
+prove("s32 LSR64 at shift exactly 32", """
+(set-logic QF_BV)
+(declare-const p (_ BitVec 64))
+(assert (distinct ((_ extract 31 0) (bvlshr p (_ bv32 64)))
+                  ((_ extract 31 0) (bvashr p (_ bv32 64)))))
+(check-sat)
+""")
+# Clang's %3 variant requires the quotient width and both multiplication
+# addends to refer to the same exact W value. The established quotient
+# proof implies q=trunc(x/3); x-q*3 is C x%3 and the positive divisor
+# makes it defined even for INT_MIN. Modular subtraction preserves bits.
+prove("s32 remainder shifted-add factor", """
+(set-logic QF_BV)
+(declare-const q (_ BitVec 32))
+(declare-const x (_ BitVec 32))
+(assert (distinct (bvsub x (bvadd q (bvshl q (_ bv1 32))))
+                  (bvsub x (bvmul q (_ bv3 32)))))
+(check-sat)
+""")
+
 # For negative y>0, floor(-y*M/P)+1 = -floor(y/D)
 # iff q*P < y*M <= (q+1)*P.
 for name, n, m, shift, d in [
     ("s32 /3", 32, 0x55555556, 32, 3),
+    ("s32 /10", 32, 0x66666667, 34, 10),
     ("s32 add /7", 32, 0x92492493, 34, 7),
     ("s64 /3", 64, 0x5555555555555556, 64, 3),
 ]:
@@ -185,6 +240,7 @@ int main() {
   assert(!verify_udiv32_direct(1ULL << 33, 33, 2));
   assert(!verify_udiv32_add_fixup(1ULL << 33, 0, 2));
   assert(verify_sdiv32(0x55555556LL, 0, false, 3));
+  assert(verify_sdiv32(0x66666667LL, 2, false, 10));
   assert(verify_sdiv32(static_cast<int32_t>(0x92492493u), 2, true, 7));
   assert(verify_sdiv64_smulh(0x5555555555555556LL, 0, false, 3));
   assert(verify_sdiv64_smulh(0x6666666666666667LL, 1, false, 5));

@@ -719,13 +719,24 @@ function parseThin(bytes, opts) {
       if (isSymbolFunctionCandidate(image, sym.address, false) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) image.functions.push(functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 }));
     }
   } else {
+    // REG-MACHO-OBJECT-BRANCH26: Clang MH_OBJECT places an ltmp0 section
+    // anchor at the same address as the first externally or locally named
+    // function. The canonical merge keeps the first equal-ranked name.
+    // Preserve both raw symbols and both seeds' authority while putting
+    // the actual name ahead of the temporary alias (see the worker's rule).
+    const temporarySeeds = filetype === 1 ? [] : null;
     for (const sym of image.symbols) {
       if (!sym.defined || sym.address == null) continue;
       // A symbol is only a high-confidence function seed when its section is
       // explicitly S_ATTR_PURE_INSTRUCTIONS. S_ATTR_SOME_INSTRUCTIONS alone
       // only proves a mixed section contains some code, not this symbol (#5559).
-      if (isSymbolFunctionCandidate(image, sym.address, true) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) image.functions.push(functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 }));
+      if (isSymbolFunctionCandidate(image, sym.address, true) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) {
+        const seed = functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 });
+        if (temporarySeeds && sym.binding === 'local' && /^(?:ltmp|Ltmp|L_)\d*$/.test(sym.name)) temporarySeeds.push(seed);
+        else image.functions.push(seed);
+      }
     }
+    if (temporarySeeds) for (const seed of temporarySeeds) image.functions.push(seed);
   }
 
   image.metadata.machoMetadata = metadataBudget.snapshot();

@@ -1310,6 +1310,21 @@ function formatOf(app) {
   const value = app?.backend?.formatId ?? currentInfo(app)?.formatId ?? '';
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
+// REG-MACHO-OBJECT-BRANCH26: The current ARM64 decompiler lowers raw
+// instruction operands (BL self / ADRP with an unlinked page), not Mach-O
+// relocation identities. Do not emit invented self-edges, calls or addresses.
+// Keep linked images and object functions without code relocations available.
+export function machOObjectDecompileRequiresLink(app, id) {
+  const info = currentSlice(app)?.info;
+  if (info?.filetype !== 1 || !supportsArm64SemanticAnalysis(architectureOf(app))
+      || !Array.isArray(info.relocations) || info.relocations.length === 0) return false;
+  const range = rangeFor(app, id);
+  if (!range.ok) return false;
+  return info.relocations.some((r) => r.address >= range.start && r.address < range.end
+    && (range.region.section == null || r.section === range.region.section)
+    && (range.region.segment == null || r.segment === range.region.segment));
+}
+
 function executableRegion(app, address) {
   if (typeof app?.executableRegionFor === 'function') {
     try { return app.executableRegionFor(BigInt(address)); } catch { return null; }
@@ -2276,6 +2291,7 @@ export function createAppAnalysisQueryAdapter(app) {
     },
 
     async decompile(_snapshot, id, options = {}) {
+      if (machOObjectDecompileRequiresLink(app, id)) return unsupported(id, 'macho-object-relocations-unapplied');
       // Every producer result crosses the same explicit DTO boundary, so the
       // canonical semantic path, an app-owned getDecompile() and the legacy
       // ARM64 decompiler cannot drift apart.
@@ -2451,6 +2467,7 @@ export function createAppAnalysisQueryAdapter(app) {
       let functionReason = null;
       for (const id of ids) {
         throwIfAborted(options.signal);
+        if (machOObjectDecompileRequiresLink(app, id)) return unsupported(id, 'macho-object-relocations-unapplied');
         const result = await loadFunction(id, options);
         if (result?.status?.completeness === 'unsupported' || result?.value == null) {
           return unsupported(id, result?.status?.reason || 'translation-unit-function-unavailable');

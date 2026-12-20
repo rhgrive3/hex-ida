@@ -1198,3 +1198,79 @@ test('eliminateDeadAndNops keeps braces balanced when removing unreachable block
   assert.equal(lblBraces.open, lblBraces.close, `braces must stay balanced when dead block has label:\n${lblOut}`);
   assert.match(lblOut, /L_target:/);
 });
+
+
+test('display only: binary search does not gain repeated break lines when lifting an else', () => {
+  // Clang -O2 AArch64 binary search, projected through the native raw printer.
+  const raw = `#include <stdint.h>
+uint32_t search(uint32_t* a1, int32_t a2, uint32_t a3)
+{
+    uint32_t v1, t1, t2, t4;
+    int32_t t5, t6, t7, a3_i32 = a3, t3 = a2 - 1u;
+    
+    if ( a2 < 1 )
+        v1 = 0xFFFFFFFF; // UINT32_MAX
+    else {
+        t1 = t3;
+        t2 = 0;
+        while ( 1 ) {
+            t4 = (t1 + t2) >> 1;
+            t5 = a1[t4];
+            if ( t5 == a3 ) {
+                v1 = t4;
+                break;
+            } else {
+                t6 = t5 > a3_i32 ? t2 : t4 + 1;
+                t7 = t5 > a3_i32 ? t4 - 1 : t1;
+                if ( t6 <= t7 ) {
+                    t1 = t7;
+                    t2 = t6;
+                    continue;
+                } else {
+                    v1 = 0xFFFFFFFF; // UINT32_MAX
+                    break;
+                }
+                break;
+            }
+            break;
+        }
+    }
+    return v1;
+}
+`;
+  const display = idaStyleText(raw).code;
+  assert.doesNotMatch(display, /(?:^ +break;\n){2,}/m);
+  assert.equal((display.match(/^ +break;/gm) || []).length, 2);
+  assert.match(display, /continue;/);
+  assert.match(display, /return v1;/);
+  const annotated = raw.replace(/^( {12}break;)$/m, '$1 // loop terminator with note');
+  assert.match(idaStyleText(annotated).code, /break; \/\/ loop terminator with note/);
+  const strict = idaStyleText(raw, { reexecutable: true }).code;
+  assert.match(strict, /break;/);
+});
+
+// REG-IDA-CALL-ARGUMENT-LOSS: native temporary folding must not turn
+// a fail-closed call into a visually definite zero-argument call.
+test('IDA style keeps call-argument loss markers when folding a temporary', () => {
+  const call = (fn, args) => `uint64 fn(void)
+{
+    uint64 call_1;
+    call_1 = ${fn}(${args});
+    return call_1;
+}`;
+  for (const _engine of ['wasm', 'js']) {
+    const render = (text) => idaStyleText(text, { _engine }).code;
+    assert.match(render(call('opaque_call', '/* arguments unknown */')),
+      /opaque_call\(\/\* arguments unknown \*\/\)/);
+    assert.match(render(call('opaque_call', '7 /* , additional arguments unknown */')),
+      /opaque_call\(7 \/\* , additional arguments unknown \*\/\)/);
+    assert.match(render(call('opaque_call', '7 /* , varargs unknown */')),
+      /opaque_call\(7 \/\* , varargs unknown \*\/\)/);
+    const zero = render(call('zero', ''));
+    assert.match(zero, /return zero\(\);/);
+    assert.doesNotMatch(zero, /unknown/);
+    // The same characters inside a real string do not mark an unknown ABI.
+    assert.match(render(call('takes_text', '"/* arguments unknown */"')),
+      /return takes_text\("\/\* arguments unknown \*\/"\);/);
+  }
+});
