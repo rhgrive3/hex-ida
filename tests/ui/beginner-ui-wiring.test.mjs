@@ -53,3 +53,10 @@ test('a miss in a partial string index sends "search all" to the Strings list', 
   const done = await buildOmniboxCandidates(app, 'onlylater', { ja: () => true, queryStrings: async () => [] });
   assert.equal(done.items.find((it) => it.kind === 'search-all')?.preferScope, 'functions');
 });
+
+test('xref labels do not read inherited object keys', async () => {
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL('../../js/ui/panels/navigation.js', import.meta.url), 'utf8');
+  assert.match(src, /Object\.hasOwn\(XREF_KIND_TEXT, String\(kind\)\)/);
+  assert.match(src, /Object\.hasOwn\(XREF_STATE_TEXT, String\(state\)\)/);
+});

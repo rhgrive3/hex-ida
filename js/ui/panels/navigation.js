@@ -605,11 +605,11 @@ const XREF_KIND_TEXT = Object.freeze({
   'indirect-resolved': ['間接呼び出し（解決済み）', 'indirect call (resolved)'],
 });
 function xrefStateLabel(state) {
-  const entry = XREF_STATE_TEXT[String(state)];
+  const entry = Object.hasOwn(XREF_STATE_TEXT, String(state)) ? XREF_STATE_TEXT[String(state)] : null;
   return entry ? pick(entry[0], entry[1]) : String(state);
 }
 function xrefKindLabel(kind) {
-  const entry = XREF_KIND_TEXT[String(kind)];
+  const entry = Object.hasOwn(XREF_KIND_TEXT, String(kind)) ? XREF_KIND_TEXT[String(kind)] : null;
   return entry ? pick(entry[0], entry[1]) : String(kind);
 }
 

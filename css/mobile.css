@@ -337,9 +337,20 @@
 /* Phones: the search field was squeezed to a few letters because the intent
    hint ("検索") and the always-shown undo/redo buttons took its room. The
    hint is repeated in the result list, and undo/redo only matter once there
-   is something to undo, so hide them until then. */
+   is something to undo, so hide them until then. The hint is only hidden
+   visually, so screen readers still hear it (it is an aria-live region). */
 @media (max-width: 599px) {
-  .product-ui-ready .ui-command-hint { display: none; }
+  .product-ui-ready .ui-command-hint:not(:empty) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
   .product-ui-ready .ui-chrome-undo:disabled,
   .product-ui-ready .ui-chrome-redo:disabled { display: none; }
 }
