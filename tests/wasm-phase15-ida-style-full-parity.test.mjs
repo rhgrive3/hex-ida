@@ -607,14 +607,14 @@ test('Phase 15 parity: Round 1 C++ regression cases', () => {
 });
 
 test('Phase 15 preserves signed assignment before division of a u32 sum', () => {
-  const display = (rhs, type = 'int', prefix = []) => {
+  const display = (rhs, type = 'int', prefix = [], divisor = 2) => {
     const src = [
       `${type} midpoint(int lo, int hi)`,
       '{',
       ...prefix,
       `    ${type} t2;`,
       `    t2 = ${rhs};`,
-      '    return t2 / 2;',
+      `    return t2 / ${divisor};`,
       '}',
     ].join('\n');
     resetAllTelemetry();
@@ -626,21 +626,33 @@ test('Phase 15 preserves signed assignment before division of a u32 sum', () => 
 
   // At lo = -5 and hi = -2, inlining the u32 sum would produce 2147483644,
   // not -3. Other expressions must still be eligible for inlining.
-  for (const [rhs, prefix] of [
+  for (const [rhs, prefix, divisor = 2] of [
     ['(uint32_t)lo + hi'],
     ['lo + (uint32_t)hi'],
     ['((uint32_t)lo + hi)'],
     ['(uint32_t)v1 + t1', ['    int v1, t1;', '    v1 = lo;', '    t1 = hi;']],
+    ['(uint32_t)lo + (uint32_t)hi'],
+    ['(uint32_t)lo + 1'],
+    ['1u + (uint32_t)lo'],
+    ['lo + 1u'],
+    ['lo + 1UL', [], 3],
+    ['1uL + lo', [], 3],
+    ['lo + 1ULL', [], 3],
+    ['1LU + lo', [], 3],
+    ['lo + 1llU', [], 3],
+    ['1LLU + (uint32_t)lo', [], 3],
   ]) {
-    const code = display(rhs, 'int', prefix);
+    const code = display(rhs, 'int', prefix, divisor);
     const boundaries = [...code.matchAll(/\bint\s+(\w+)\s*(?:;\s*\1\s*)?=/g)];
     assert.ok(
-      boundaries.some(([, name]) => new RegExp(`\\b${name}\\s*/\\s*2\\b`).test(code)),
+      boundaries.some(([, name]) => new RegExp(`\\b${name}\\s*/\\s*${divisor}\\b`).test(code)),
       `missing signed assignment before division for ${rhs}:\n${code}`,
     );
   }
   assert.doesNotMatch(display('(uint32_t)lo + hi', 'uint32_t'), /\bt2\b/);
   assert.doesNotMatch(display('(uint32_t)lo < (uint32_t)hi'), /\bt2\b/);
+  assert.doesNotMatch(display('lo + 1'), /\bt2\b/);
+  assert.doesNotMatch(display('lo + 1L', 'int', [], 3), /\bt2\b/);
 });
 
 // ============================================================================

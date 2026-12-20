@@ -1357,9 +1357,9 @@ static bool rhs_truncated32(Str rhs, Str& out_rest, bool& out_is_u32) {
 }
 
 // Inlining drops the implicit conversion at a signed-32 assignment. A
-// two-operand sum with an explicit u32 operand can then make a later signed
-// operation (for example, division) unsigned. Leave the assignment intact.
-static bool is_u32_sum_for_signed_assignment(Str rhs, const StrMap& types) {
+// two-operand sum with an explicit unsigned cast or literal can then make
+// a later signed operation (for example, division) unsigned.
+static bool is_unsigned_sum_for_signed_assignment(Str rhs, const StrMap& types) {
   Str expr = rhs.trim();
   if (expr.n > 90u) return false;
   for (uint32_t i = 0u; i < 3u && expr.n >= 2u &&
@@ -1371,18 +1371,42 @@ static bool is_u32_sum_for_signed_assignment(Str rhs, const StrMap& types) {
   uint32_t split = static_cast<uint32_t>(plus);
   Str left = expr.slice(0u, split).trim();
   Str right = expr.slice(split + 1u, expr.n).trim();
-  Str cast_operand{};
-  bool u32 = false;
-  Str plain{};
-  if (is_ident_only(right) && rhs_truncated32(left, cast_operand, u32) &&
-      u32 && is_ident_only(cast_operand)) {
-    plain = right;
-  } else if (is_ident_only(left) && rhs_truncated32(right, cast_operand, u32) &&
-             u32 && is_ident_only(cast_operand)) {
-    plain = left;
-  } else {
-    return false;
+  const auto u32_casted_ident = [](Str operand) {
+    Str inner{};
+    bool is_u32 = false;
+    return rhs_truncated32(operand, inner, is_u32) && is_u32 && is_ident_only(inner);
+  };
+  const auto unsigned_literal = [](Str operand) {
+    if (operand.n < 2u) return false;
+    uint32_t end = operand.n;
+    const bool u_last = to_lower_ch(operand.p[end - 1u]) == 'u';
+    if (u_last) --end;
+    // C permits U before or after L/LL, but a doubled L has one case.
+    const char last = operand.p[end - 1u];
+    if (last == 'l' || last == 'L') {
+      --end;
+      if (end > 0u && operand.p[end - 1u] == last) --end;
+    }
+    if (!u_last) {
+      if (end == 0u || to_lower_ch(operand.p[end - 1u]) != 'u') return false;
+      --end;
+    }
+    // A remaining suffix (for example, a repeated U) is not a digit.
+    return end > 0u && is_hex(operand.p[end - 1u]) &&
+           is_literal_re(operand.slice(0u, end));
+  };
+  const bool left_cast = u32_casted_ident(left);
+  const bool right_cast = u32_casted_ident(right);
+  const bool left_unsigned_literal = unsigned_literal(left);
+  const bool right_unsigned_literal = unsigned_literal(right);
+  if ((left_cast && (right_cast || right_unsigned_literal || is_literal_re(right))) ||
+      (right_cast && (left_unsigned_literal || is_literal_re(left)))) {
+    return true;
   }
+  Str plain{};
+  if (left_cast || left_unsigned_literal) plain = right;
+  else if (right_cast || right_unsigned_literal) plain = left;
+  if (!is_ident_only(plain)) return false;
   // The decl map can omit an identifier in a grouped declaration. Do not
   // assume its type or substitute away the known signed assignment in that case.
   Str type = types.get(plain);
@@ -2335,7 +2359,7 @@ struct OptState {
       if (!ctx.reexecutable()) {
         uint32_t type = c_int_info(types.get(v));
         if (c_int_width(type) == 32u && c_int_signed(type) &&
-            is_u32_sum_for_signed_assignment(a.rhs, types)) {
+            is_unsigned_sum_for_signed_assignment(a.rhs, types)) {
           continue;
         }
       }
