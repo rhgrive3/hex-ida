@@ -6158,20 +6158,29 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     matchingFunctionItems,
     externalItems,
     dataItems,
-    queryStrings: (a, q, opts) => {
-      // The string scan is cached on app.stringIndex (see App#ensureStrings).
-      // Reading only store('strings') / app.strings meant the omnibox never
-      // saw any string, so a word that only appears in a string led to an
-      // empty function list.
-      const rows = a?.stringIndex || a?.store?.get?.('strings') || a?.strings || [];
-      if (!(Array.isArray(rows) && rows.length)) {
-        // Start the scan in the background so the next keystroke can match.
-        if (typeof a?.ensureStrings === 'function' && !a.stringsBusy) {
-          Promise.resolve().then(() => a.ensureStrings()).catch(() => { recordFallback('product-base:omnibox-strings-prefetch'); });
+    // The string scan is cached on app.stringIndex (see App#ensureStrings).
+    // Reading only store('strings') / app.strings meant the omnibox never saw
+    // any string. Wait for the first, size-bounded scan (shared with a scan
+    // already running) so the first query can match too. A partial index is
+    // not scanned further here, because that could hold back the function
+    // hits of a large file; it is flagged instead, and "Search all" then
+    // opens the Strings list, which keeps scanning.
+    queryStrings: async (a, q, opts) => {
+      let rows = a?.stringIndex || a?.store?.get?.('strings') || a?.strings || null;
+      if (!(Array.isArray(rows) && rows.length) && typeof a?.ensureStrings === 'function') {
+        rows = await a.ensureStrings();
+        if (opts?.signal?.aborted) {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          throw err;
         }
-        return [];
       }
-      return explorerIndex.queryStrings(rows, q, opts);
+      if (!(Array.isArray(rows) && rows.length)) return [];
+      const hits = await explorerIndex.queryStrings(rows, q, opts);
+      if (rows.complete === false) {
+        Object.defineProperty(hits, 'incomplete', { value:true, enumerable:false, configurable:true });
+      }
+      return hits;
     },
     recentNavEntries,
     hasVirtualTree,

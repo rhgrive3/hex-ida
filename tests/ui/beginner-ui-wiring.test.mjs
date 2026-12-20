@@ -42,3 +42,14 @@ test('entry path is found through a call site inside main', () => {
   const r = findEntryPaths(program, nameOf, 0x474n);
   assert.deepEqual(r.paths.map((p) => [p.kind, p.nodes]), [['launch', [0x50cn, 0x474n]]]);
 });
+
+test('a miss in a partial string index sends "search all" to the Strings list', async () => {
+  const app = { store: { get: (k) => (k === 'fileInfo' ? { name: 'a.elf' } : null) } };
+  const partial = [];
+  Object.defineProperty(partial, 'incomplete', { value: true });
+  const res = await buildOmniboxCandidates(app, 'onlylater', { ja: () => true, queryStrings: async () => partial });
+  const all = res.items.find((it) => it.kind === 'search-all');
+  assert.equal(all?.preferScope, 'strings');
+  const done = await buildOmniboxCandidates(app, 'onlylater', { ja: () => true, queryStrings: async () => [] });
+  assert.equal(done.items.find((it) => it.kind === 'search-all')?.preferScope, 'functions');
+});

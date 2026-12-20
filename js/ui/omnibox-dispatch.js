@@ -495,12 +495,17 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   const nonAscii = hasNonAsciiText(raw);
   let stringHits = [];
+  // True when the string index has not covered the whole file yet: a miss
+  // here is then not a real miss, so "Search all" opens the Strings list,
+  // which keeps scanning.
+  let stringsIncomplete = false;
   if (hasFile && typeof deps.queryStrings === 'function' && (nonAscii || !hasPrimaryAction)) {
     try {
       const strRes = await deps.queryStrings(app, raw, { limit: 10, signal });
       if (signal?.aborted) return { items: [], autoSelectFirst: false, intent, syncHandled: false };
       const list = Array.isArray(strRes) ? strRes : (Array.isArray(strRes?.items) ? strRes.items : []);
       stringHits = list.slice(0, 10);
+      stringsIncomplete = strRes?.incomplete === true;
     } catch (error) {
       if (error?.name === 'AbortError') throw error;
     }
@@ -542,7 +547,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
         ? 'data'
         : (extHits.length > 0 && fnHits.length === 0)
           ? 'external'
-          : (fnHits.length === 0 && stringHits.length > 0 ? 'strings' : 'functions');
+          : (fnHits.length === 0 && (stringHits.length > 0 || stringsIncomplete) ? 'strings' : 'functions');
       out.push({
         kind: 'search-all',
         badge: '⌕',
