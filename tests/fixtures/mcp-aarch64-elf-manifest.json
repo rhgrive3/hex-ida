@@ -28,6 +28,14 @@
     "mappedAdrpStorage": {
       "size": 1408,
       "sha256": "bcd8315b6ce48200a123ce62bfab4b5f3c1d38785fdc9f8c18ad30bad8052900"
+    },
+    "authoredForwardedDwarf": {
+      "size": 4872,
+      "sha256": "fad79dcaf266a906000a6c57f5db5a7b3b34aef09007e8d8b9d54d4e5d302b26"
+    },
+    "authoredForwardedPlain": {
+      "size": 1840,
+      "sha256": "6fa4427ce3af07e5bbe9071d7ae3a2821d7ca7a9747733a9e6a865f8f30e402f"
     }
   }
 }

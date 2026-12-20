@@ -606,6 +606,43 @@ test('Phase 15 parity: Round 1 C++ regression cases', () => {
   assert.deepStrictEqual(wasmNonStr, jsNonStr, 'reg-non-str-obj-line parity');
 });
 
+test('Phase 15 preserves signed assignment before division of a u32 sum', () => {
+  const display = (rhs, type = 'int', prefix = []) => {
+    const src = [
+      `${type} midpoint(int lo, int hi)`,
+      '{',
+      ...prefix,
+      `    ${type} t2;`,
+      `    t2 = ${rhs};`,
+      '    return t2 / 2;',
+      '}',
+    ].join('\n');
+    resetAllTelemetry();
+    const out = idaStyleText(src, { _engine: 'wasm' });
+    assert.ok(getWasmCallCount('ida_style_full') >= 1, 'must exercise native style core');
+    assert.ok(!Object.keys(getFallbackCounts()).some((k) => k.startsWith('ida_style_full')));
+    return out.code;
+  };
+
+  // At lo = -5 and hi = -2, inlining the u32 sum would produce 2147483644,
+  // not -3. Other expressions must still be eligible for inlining.
+  for (const [rhs, prefix] of [
+    ['(uint32_t)lo + hi'],
+    ['lo + (uint32_t)hi'],
+    ['((uint32_t)lo + hi)'],
+    ['(uint32_t)v1 + t1', ['    int v1, t1;', '    v1 = lo;', '    t1 = hi;']],
+  ]) {
+    const code = display(rhs, 'int', prefix);
+    const boundaries = [...code.matchAll(/\bint\s+(\w+)\s*(?:;\s*\1\s*)?=/g)];
+    assert.ok(
+      boundaries.some(([, name]) => new RegExp(`\\b${name}\\s*/\\s*2\\b`).test(code)),
+      `missing signed assignment before division for ${rhs}:\n${code}`,
+    );
+  }
+  assert.doesNotMatch(display('(uint32_t)lo + hi', 'uint32_t'), /\bt2\b/);
+  assert.doesNotMatch(display('(uint32_t)lo < (uint32_t)hi'), /\bt2\b/);
+});
+
 // ============================================================================
 // 8. Real Binary 50-Function Parity Gate (/tmp/bainary-test/bainary-test)
 // ============================================================================

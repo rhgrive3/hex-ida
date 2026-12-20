@@ -2,6 +2,7 @@
 import { cStringLiteral, decodeCString, MAX_STRING_BYTES } from './string-literals.js';
 import { scanLineCodeState } from './wasm-user-overlay.js';
 import { relocationFieldWidth } from '../binary/elf-relocation-target.js';
+import { RESERVED_C_POSIX_GLOBAL_NAMES } from '../core/standard-c-headers.js';
 
 const RO_DATA = /^\.rodata(?:\.|$)/;
 const UNK = 'unk_[0-9a-fA-F]{1,16}';
@@ -19,6 +20,9 @@ const LIBC_TEXT_FIRST = new Set(['printf', 'puts']); // exact imported names, no
 const LOOKUP_BY_IMAGE = new WeakMap();
 const MAX_ADDRESS_CHECKS = 64;
 const ELF64_ADDRESS_END = 1n << 64n;
+const COPY_IMPORT = /^extern uint64_t memcpy\(\);$/;
+const COPY_CALL = /^(\s*(?:(?:return\s+|[A-Za-z_]\w*\s*=\s*))?memcpy\(\s*[A-Za-z_]\w*\s*,\s*)([A-Za-z_]\w*|\(void\s*\*\)\s*\(\(uint64_t\)unk_[0-9a-fA-F]{1,16}\s*\+\s*(?:0x[0-9a-fA-F]{1,16}|(?:0|[1-9][0-9]{0,19}))\))(\s*,\s*(0|[1-9][0-9]?)\s*\);\s*)$/;
+const COPY_STATIC_SOURCE = /^\(void\s*\*\)\s*\(\(uint64_t\)(unk_([0-9a-fA-F]{1,16}))\s*\+\s*(0x[0-9a-fA-F]{1,16}|(?:0|[1-9][0-9]{0,19}))\)$/;
 
 function spanOverlaps(r, lo, hi) {
   return r.size > 0n && r.address < hi && r.address + r.size > lo;
@@ -111,7 +115,7 @@ function lookupFor(image, bytes, strings) {
   }
   const overlapsConflict = overlapLookup(conflicts);
   const lookup = {
-    bytes, strings, imports, overlapsRelocation:overlapLookup(relocations),
+    bytes, strings, imports, byAddress, overlapsRelocation:overlapLookup(relocations),
     stringAt: (address) => {
       if (!byAddress.has(address)) return null;
       if (!verified.has(address)) verified.set(address, verifiedString(image, bytes, byAddress.get(address), address, overlapsConflict));
@@ -214,6 +218,114 @@ function maskLine(line, state) {
   const next = scanLineCodeState(line, state.inBlockComment);
   state.inBlockComment = next.nextInBlockComment;
   return Array.from({ length: line.length }, (_, i) => next.mask[i] ? line[i] : ' ').join('');
+}
+
+
+// Display only: a named object passed directly to the exact imported memcpy
+// may include a text prefix and unrelated (nontext) fields. Never replace it
+// with a string literal or infer a source type.
+function findReadonlyCopy(lines, declarationRows, image) {
+  if (image.endian !== 'little' || !image.imports.some(x => x.name === 'memcpy') ||
+      image.symbols.some(s => s.name === 'memcpy' && s.defined === true && s.stub !== true)) return null;
+  const state = { inBlockComment:false };
+  let externRow = -1;
+  let call = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const mask = maskLine(line, state).trim();
+    // Accept only the prelude forms that the producer emits and that we
+    // recognized above. No macros, continuations, or token pasting can
+    // create a call or hide another binding.
+    if (/(?:\\|\?\?\/)\s*$/.test(line) || /%:|\?\?[=\/]/.test(mask)) return null;
+    if (mask.startsWith('#') && !/^#include <stdint\.h>$/.test(mask)) {
+      const alias = declarationRows.has(i) && ALIAS.exec(mask);
+      if (!alias || !/^(?:0|[1-9]\d*)$/.test(alias[3])) return null;
+    }
+    if (!/\bmemcpy\b/.test(mask)) continue;
+    if (externRow < 0 && !call && COPY_IMPORT.test(mask)) {
+      externRow = i;
+      continue;
+    }
+    const exact = COPY_CALL.exec(line);
+    if (externRow < 0 || call || !exact || !COPY_CALL.test(mask)) return null;
+    const [, head, expr, tail, length] = exact;
+    const staticSource = COPY_STATIC_SOURCE.exec(expr);
+    if (staticSource) {
+      const [, base, va, offset] = staticSource;
+      const delta = BigInt(offset);
+      if (delta > 65536n) return null;
+      call = { base, address:BigInt('0x' + va) + delta, offset:delta, head, tail, size:BigInt(length), row:i };
+    } else {
+      if (expr === 'memcpy' || /^(?:unk_|__hex_)/.test(expr)) return null;
+      call = { base:expr, name:expr, size:BigInt(length), row:i };
+    }
+  }
+  return call;
+}
+
+function boundedReadonlyCopy(read, root, group, aliasOffset, image, bytes, lookup, lines) {
+  const { size } = read;
+  if (size < 2n || size > 64n) return null;
+  const named = image.symbols.filter(s => s.defined === true && (read.name != null
+    ? s.name === read.name : s.kind === 'object' && s.address === read.address));
+  if (named.length !== 1) return null;
+  const [object] = named;
+  const { address, name } = object;
+  if (object.kind !== 'object' || typeof address !== 'bigint' || object.size !== size ||
+      typeof name !== 'string' || !/^[A-Za-z_]\w*$/.test(name) ||
+      /^(?:unk_|__hex_)/.test(name) || RESERVED_C_POSIX_GLOBAL_NAMES.has(name) ||
+      image.symbols.some(s => s !== object && s.defined === true && s.name === name)) return null;
+  const end = address + size;
+  if (image.symbols.some(s => s !== object && s.kind === 'object' && s.defined === true &&
+      typeof s.address === 'bigint' && typeof s.size === 'bigint' && spanOverlaps(s, address, end))) return null;
+  const sections = image.sections.filter(s => s.perms.read && spanOverlaps(s, address, end));
+  if (sections.length !== 1) return null;
+  const [sec] = sections;
+  if (!RO_DATA.test(sec.name) || sec.type !== 1 || sec.source !== 'section-header' ||
+      sec.index !== object.sectionIndex || sec.perms.execute || sec.perms.write ||
+      address < sec.address || end > sec.address + sec.size || end > sec.address + sec.fileSize) return null;
+  const file = sec.fileOffset + address - sec.address;
+  if (file < 0n || file + size > BigInt(bytes.length) || lookup.overlapsRelocation(address, end)) return null;
+  const loads = image.segments.filter(seg => seg.source === 'PT_LOAD' && spanOverlaps(seg, address, end));
+  if (loads.length !== 1) return null;
+  const [load] = loads;
+  if (!load.perms.read || load.perms.write || address < load.address ||
+      end > load.address + load.fileSize || load.fileOffset + address - load.address !== file) return null;
+  const data = bytes.subarray(Number(file), Number(file + size));
+  const text = decodeCString(data);
+  const hit = lookup.byAddress.get(address);
+  if (!text || !hit || hit.section !== sec.name ||
+      (hit.text !== text && hit.text !== text.replace(/[\r\n\t]+$/, ''))) return null;
+
+  if (read.offset != null) {
+    // The producer's cast may start at a page backing, not the linked object.
+    // For this exact expression the displayed root has no alignment prefix.
+    if (root !== read.base || aliasOffset != null || ((address - read.offset) & 15n) !== 0n) return null;
+  } else if (root === name) {
+    if ((address & 15n) !== 0n || aliasOffset != null) return null;
+  } else {
+    const base = /^__hex_unk_ro_([0-9a-fA-F]{1,16})$/.exec(root);
+    if (!base || aliasOffset == null) return null;
+    const start = BigInt('0x' + base[1]);
+    if (start > address || aliasOffset !== address - start + (start & 15n)) return null;
+  }
+  const rows = [...group.rows];
+  const [first] = rows;
+  const head = BACKING.exec(lines[first]);
+  const literalBytes = rows
+    .filter(r => !ALIAS.test(lines[r]))
+    .flatMap(r => (r === first ? lines[r].slice(head[0].length) : lines[r]).match(/0x[0-9a-fA-F]{2}/g) ?? []);
+  const start = Number(aliasOffset ?? read.offset ?? 0n);
+  const extent = /\[(0|[1-9]\d*)\] = \{$/.exec(head[0]);
+  if (!extent || Number(extent[1]) !== literalBytes.length || literalBytes.length < start + data.length || data.some((byte, i) =>
+    byte !== Number(literalBytes[start + i]))) return null;
+  const values = Array.from(data, value => '0x' + value.toString(16).padStart(2, '0'));
+  return {
+    name,
+    declaration:'_Alignas(16) static const uint8_t ' + name + '[' + values.length + '] = { ' +
+      values.join(', ') + ' }; // source @ 0x' + address.toString(16) +
+      '; NUL-terminated byte prefix: ' + cStringLiteral(text),
+  };
 }
 
 // REG-MCP-ELF-STRING-DISPLAY: an ADR or ADRP+ADD passed to `puts` or
@@ -354,7 +466,8 @@ export function projectElfStringDisplay(code, { image, bytes, strings }) {
     }
     if (notes.length) lines[i] += ` // ${notes.join('; ')}`;
   }
-  if (!touched.size && !tableReads.length) return code;
+  const copyRead = code.includes('extern uint64_t memcpy();') ? findReadonlyCopy(lines, declarationRows, image) : null;
+  if (!touched.size && !tableReads.length && !copyRead) return code;
 
   // Check uses after all rewrites, including constructor references and
   // any other aliases of the same array. One surviving use keeps the group.
@@ -385,6 +498,20 @@ export function projectElfStringDisplay(code, { image, bytes, strings }) {
     for (const row of g.rows) if (row !== first) hide.add(row);
     lines[first] = table.declaration;
     lines[read.row] = table.line;
+  }
+  if (copyRead && rootFor.has(copyRead.base)) {
+    const root = rootFor.get(copyRead.base);
+    const group = groups.get(root);
+    const [first] = group.rows;
+    if (BACKING.test(lines[first]) && !hide.has(first) && [...group.names].every(name =>
+      (referenced.get(name) ?? 0) === (name === copyRead.base ? 1 : 0))) {
+      const copy = boundedReadonlyCopy(copyRead, root, group, aliasOffsets.get(copyRead.base), image, bytes, lookup, lines);
+      if (copy && (copy.name === copyRead.base || (!referenced.has(copy.name) && !rootFor.has(copy.name)))) {
+        for (const row of group.rows) if (row !== first) hide.add(row);
+        lines[first] = copy.declaration;
+        if (copyRead.offset != null) lines[copyRead.row] = copyRead.head + '(void *)' + copy.name + copyRead.tail;
+      }
+    }
   }
   return lines.filter((_, i) => !hide.has(i)).join('\n');
 }

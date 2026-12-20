@@ -7987,7 +7987,43 @@ function* directArm64Targets(words, base) {
   }
 }
 
-export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, dwarfGlobals = null } = {}) {
+function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence) {
+  if (!evidence || words.length > 4096 || !(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
+  const segs = parseElf64LoadSegments(fileBytes, true);
+  if (!segs?.length) return null;
+  const header = new DataView(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength);
+  if (header.getUint16(16, true) !== 2 || header.getUint16(18, true) !== 183) return null; // ET_EXEC, EM_AARCH64
+  const elf = parseElf64SectionsAndSyms(fileBytes);
+  if (!elf) return null;
+
+  // Registering an ABI signature is keyed by callee VA, not by call site.
+  // Never apply this BL-only preview to a sibling tail B for the same target.
+  const tails = new Set();
+  for (const { i, target } of directArm64Targets(words, baseAddr)) {
+    if ((words[i] >>> 26) === 0b000101 && Object.hasOwn(evidence, target.toString())) tails.add(target);
+  }
+  const byTarget = new Map();
+  for (const { i, target } of directArm64Targets(words, baseAddr)) {
+    if ((words[i] >>> 26) !== 0b100101 || tails.has(target) || byTarget.has(target) ||
+        !Object.hasOwn(evidence, target.toString())) continue;
+    const p = evidence[target.toString()];
+    if (!p || !Number.isInteger(p.argCount) || p.argCount < 1 || p.argCount > 8 ||
+        !Number.isInteger(p.size) || p.size < 4 || p.size > 16384 || (p.size & 3) !== 0 ||
+        typeof p.name !== 'string' || elf.globalFuncSyms.get(target) !== p.name ||
+        elf.syms.get(target) !== p.size || (target & 3n) !== 0n) continue;
+    const end = target + BigInt(p.size);
+    const containing = segs.filter(s => s.vaddr < end && target < s.vaddr + s.memsz);
+    if (containing.length !== 1) continue;
+    const s = containing[0];
+    if ((s.flags & 7) !== 5 || target < s.vaddr || end > s.vaddr + s.filesz ||
+        s.filesz > s.memsz || s.offset + s.filesz > BigInt(fileBytes.length)) continue;
+    byTarget.set(target, p);
+    if (byTarget.size === 32) break;
+  }
+  return byTarget.size ? byTarget : null;
+}
+
+export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = '', insns = null, arch = null, pointerSizeBytes = null, ilp32 = false, symbolFor = null, readBytes = null, fileBytes = null, sections = null, allowHelperInlining = true, functionPrototype = null, abiAdapter = null, userOverlayOpts = null, allowGeneralObjcWasm = false, allowLinkedStorageDisplay = false, dwarfGlobals = null, dwarfLinkedGpCalls = null } = {}) {
   if (getEngineMode() === 'js') return noteFallback('decompile', 'wasm_disabled');
   const ex = getHexEngineExportsSafe();
   const hasTextPtr = Boolean(
@@ -8046,6 +8082,9 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       || rawProtoCc === 'swiftasynccc'
       || rawProtoCc === 'swift-arm64'
       || rawProtoCc === 'darwin-swift-arm64';
+    const provenDwarfCalls = allowLinkedStorageDisplay === true && dwarfLinkedGpCalls &&
+      !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall
+      ? verifiedLinkedDwarfGpCalls(words, BigInt(baseAddr), fileBytes, dwarfLinkedGpCalls) : null;
     // Section classification and readBytes may reset engine scratch. Copy
     // bounded callee prefixes before allocating any caller data (#10016).
     const leafBodies = new Map();
@@ -8244,6 +8283,21 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             let fpCount = 0;
             while (fpCount < 8 && (fpMask & (1 << fpCount))) fpCount += 1;
             const totalArgs = intCount + fpCount;
+            // The missing forwarded operands have no local register writes.
+            // Preserve existing native inference/explicit argument output;
+            // only replace its zero-argument fallback with verified metadata.
+            const typed = totalArgs === 0 && !userNamed ? provenDwarfCalls?.get(target) : null;
+            if (typed?.name === baseSym) {
+              const typedKinds = allocEngineScratch(ex, typed.argCount);
+              if (typedKinds) {
+                new Uint8Array(ex.memory.buffer, typedKinds, typed.argCount).fill(8); // PK_UINT64
+                if (ex.hex_engine_user_ctx_add_call_proto(target, typed.argCount,
+                    HEX_KNOWN_SIG_RET_UINT64, 0, typedKinds, typed.argCount) === HEX_OK) {
+                  userCtxState.dirty = true;
+                  continue;
+                }
+              }
+            }
             if (totalArgs <= 8) {
               let kindsPtr = 0;
               if (totalArgs > 0) {

@@ -1356,6 +1356,39 @@ static bool rhs_truncated32(Str rhs, Str& out_rest, bool& out_is_u32) {
   return true;
 }
 
+// Inlining drops the implicit conversion at a signed-32 assignment. A
+// two-operand sum with an explicit u32 operand can then make a later signed
+// operation (for example, division) unsigned. Leave the assignment intact.
+static bool is_u32_sum_for_signed_assignment(Str rhs, const StrMap& types) {
+  Str expr = rhs.trim();
+  if (expr.n > 90u) return false;
+  for (uint32_t i = 0u; i < 3u && expr.n >= 2u &&
+       match_paren(expr, 0u) == static_cast<int32_t>(expr.n - 1u); ++i) {
+    expr = expr.slice(1u, expr.n - 1u).trim();
+  }
+  int32_t plus = expr.find_char('+');
+  if (plus < 0) return false;
+  uint32_t split = static_cast<uint32_t>(plus);
+  Str left = expr.slice(0u, split).trim();
+  Str right = expr.slice(split + 1u, expr.n).trim();
+  Str cast_operand{};
+  bool u32 = false;
+  Str plain{};
+  if (is_ident_only(right) && rhs_truncated32(left, cast_operand, u32) &&
+      u32 && is_ident_only(cast_operand)) {
+    plain = right;
+  } else if (is_ident_only(left) && rhs_truncated32(right, cast_operand, u32) &&
+             u32 && is_ident_only(cast_operand)) {
+    plain = left;
+  } else {
+    return false;
+  }
+  // The decl map can omit an identifier in a grouped declaration. Do not
+  // assume its type or substitute away the known signed assignment in that case.
+  Str type = types.get(plain);
+  return type.empty() || c_int_width(c_int_info(type)) == 32u;
+}
+
 // Count occurrences of `(<cast_list>)\s*<name>\b`
 static uint32_t count_casted_ident(Str code, Str name, bool allow_signed, bool allow_unsigned, bool allow_int) {
   uint32_t cnt = 0u;
@@ -2299,6 +2332,13 @@ struct OptState {
       AssignPair a = c_parse_assign(r.code);
       if (!a.valid || !(is_local(a.lhs) || sig.params.has(a.lhs)) || addr_taken(a.lhs)) continue;
       Str v = a.lhs;
+      if (!ctx.reexecutable()) {
+        uint32_t type = c_int_info(types.get(v));
+        if (c_int_width(type) == 32u && c_int_signed(type) &&
+            is_u32_sum_for_signed_assignment(a.rhs, types)) {
+          continue;
+        }
+      }
       bool pure = c_is_pure_expr(a.rhs);
       bool atom = c_is_atom(a.rhs);
       Str rhs_call = pure ? Str{nullptr, 0u} : c_bare_call(a.rhs);

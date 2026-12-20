@@ -165,7 +165,7 @@ test('REG-MACHO-OBJECT-BRANCH26: pin all compiler-emitted Mach-O fixtures', () =
   for (const name of Object.keys(fixtures)) decodePinnedFixture(name);
 });
 
-async function runFixture(t, name) {
+async function runFixture(t, name, adjustFixture = null) {
   const rootDir = await mkdtemp(join(tmpdir(), 'hex-macho-object-'));
   const file = join(rootDir, name);
   const server = createMcpServer({ rootDir });
@@ -173,7 +173,9 @@ async function runFixture(t, name) {
     await server.close();
     await rm(rootDir, { recursive: true, force: true });
   });
-  await writeFile(file, decodePinnedFixture(name));
+  const fixture = decodePinnedFixture(name);
+  if (adjustFixture) adjustFixture(fixture);
+  await writeFile(file, fixture);
   let id = 0;
   const invoke = async (toolName, args = {}) => {
     const response = await server.handleJsonRpc({
@@ -361,8 +363,10 @@ test('REG-MACHO-OBJECT-BRANCH26: explicit relocation assembly preserves unresolv
   for (const relocation of view.relocations) {
     assert.equal(relocation.targetAddress, null);
     assert.equal(Object.hasOwn(relocation, 'prototype'), false);
-    if (relocation.records.some((r) => r.type === 3 || r.type === 4)) {
-      assert.ok(view.code.includes(`${relocation.address}: ${relocation.mnemonic} <relocation pending>`));
+    const type = relocation.records[0].type;
+    if (type === 3 || type === 4) {
+      const registers = type === 3 ? 'x0, ' : 'x0, x0, ';
+      assert.ok(view.code.includes(`${relocation.address}: ${relocation.mnemonic} ${registers}<relocation pending>`));
     }
   }
   const symbolic = view.relocations.filter((r) => r.kind.startsWith('direct-'));
@@ -401,7 +405,8 @@ test('REG-MACHO-OBJECT-BRANCH26: symbolic calls need undefined nlist slots, not 
   const buffer = await inspect(ext, '_make_buf');
   assert.ok(!buffer.error, buffer.error);
   assert.deepEqual(buffer.relocations.filter((r) => r.kind === 'direct-call').map((r) => r.records[0].symbol), ['_malloc', '_memcpy']);
-  assert.match(buffer.code, /adrp <relocation pending>/);
+  assert.match(buffer.code, /^0x4c: adrp x1, <relocation pending>/m);
+  assert.match(buffer.code, /^0x50: add x1, x1, <relocation pending>/m);
   assert.match((await ext.decompile('_make_buf')).error, /macho-object-relocations-unapplied/);
   const staticObject = await runFixture(t, 'local-pos.o');
   const staticView = await inspect(staticObject, '_greet');
@@ -411,4 +416,46 @@ test('REG-MACHO-OBJECT-BRANCH26: symbolic calls need undefined nlist slots, not 
   const linked = await runFixture(t, 'local-pos-linked');
   assert.match((await inspect(linked, '_greet')).error, /requires-unlinked-little-endian-arm64-macho/);
   assert.ok(!(await linked.decompile('_greet')).error);
+});
+
+test('REG-MACHO-OBJECT-BRANCH26: mismatched page forms stay opaque and expose no placeholder address', async (t) => {
+  const { invoke } = await runFixture(t, 'external.o', (bytes) => {
+    const word = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    // Pinned compiler fixture: replace ADRP with plain ADR and set the
+    // LSL #12 bit in the following ADD, retaining their nlist relocations.
+    const textOffset = 488;
+    assert.equal(word.getUint32(textOffset + 0x4c, true), 0x90000001);
+    assert.equal(word.getUint32(textOffset + 0x50, true), 0x91000021);
+    word.setUint32(textOffset + 0x4c, 0x10000001, true);
+    word.setUint32(textOffset + 0x50, 0x91400021, true);
+  });
+  const view = await invoke('decompile_function', { name:'_make_buf', style:'relocations' });
+  assert.ok(!view.error, view.error);
+  assert.equal(view.completeness, 'partial');
+  assert.match(view.code, /^0x4c: adr <relocation pending>/m);
+  assert.match(view.code, /^0x50: add <relocation pending>/m);
+  for (const row of view.relocations) assert.equal(row.targetAddress, null);
+});
+
+test('REG-MACHO-OBJECT-BRANCH26: page registers follow encoding and a provisional MOV is still ADD', async (t) => {
+  const textOffset = 488;
+  for (const probe of [
+    { adrp:0x90000017, add:0x910002f1, text:['adrp x23, ', 'add x17, x23, '] },
+    { adrp:0x9000001f, add:0x910003ff, text:['adrp xzr, ', 'add sp, sp, '] },
+  ]) {
+    const { invoke } = await runFixture(t, 'external.o', (bytes) => {
+      const word = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      assert.equal(word.getUint32(textOffset + 0x4c, true), 0x90000001);
+      assert.equal(word.getUint32(textOffset + 0x50, true), 0x91000021);
+      word.setUint32(textOffset + 0x4c, probe.adrp, true);
+      word.setUint32(textOffset + 0x50, probe.add, true);
+    });
+    const view = await invoke('decompile_function', { name:'_make_buf', style:'relocations' });
+    assert.ok(!view.error, view.error);
+    assert.ok(view.code.includes(`0x4c: ${probe.text[0]}<relocation pending>`));
+    assert.ok(view.code.includes(`0x50: ${probe.text[1]}<relocation pending>`));
+    const pageOff = view.relocations.find((r) => r.address === '0x50');
+    assert.equal(pageOff?.targetAddress, null);
+    assert.equal(pageOff?.mnemonic, 'add');
+  }
 });

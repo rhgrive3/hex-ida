@@ -17,6 +17,7 @@ import {
   encodeFrame,
   unwrapDecompileValue,
   projectMcpEntryName,
+  projectMcpDirectCallNames,
   INLINE_WORKER_BOOTSTRAP,
   McpNodeWorker,
   TOOL_DEFINITIONS,
@@ -998,6 +999,70 @@ it('REG-MCP-CANONICAL-ENTRY-NAME: stripped ELF uses the same synthetic identity 
   });
 });
 
+it('REG-MCP-DIRECT-CALL-DISPLAY-NAMES: fold only the spelled operand of a known direct target', () => {
+  const entry = 0x401000n, target = 0x40101cn, site = entry + 4n;
+  const name = 'sub_40101c', rendered = 'sub_40101C';
+  const data = [
+    { kind: 'decl', indent: 0, text: 'uint64 sub_40101C (__HEX_ANY_ARGS);' },
+    { kind: 'sig', indent: 0, text: 'void sub_401000(void)' },
+    { kind: 'ctrl', indent: 0, text: '{' },
+    { kind: 'stmt', indent: 1, addr: site, text: 'v1 = sub_40101C(x0);' },
+    { kind: 'ctrl', indent: 0, text: '}' },
+  ];
+  const session = {
+    image: { format: 'elf', arch: 'arm64', metadata: { type: 2 } },
+    nameByAddr: new Map([[entry, 'sub_401000'], [target, name]]),
+    calleesByAddr: new Map([[entry, new Set([target])]]),
+    symbols: [],
+  };
+  const codeFor = (lines) => lines.map((l) => '    '.repeat(l.indent) + l.text).join('\n');
+  const proof = (va) => va === target ? [{ caller: entry, site }] : [];
+  const code = codeFor(data);
+  const check = (value, lines = data, cfg = session, evidence = proof) =>
+    projectMcpDirectCallNames(value, lines, entry, cfg, evidence);
+  assert.equal(check(code), code.replaceAll(rendered, name));
+  const prefix = data.with(3, { ...data[3], text: 'foo_sub_40101C = sub_40101C(x0);' });
+  assert.match(check(codeFor(prefix), prefix), /\bfoo_sub_40101C = sub_40101c\(x0\);/);
+  assert.equal(check(code, data, session, () => []), code);
+  assert.equal(check(code, data, session, () => [{ caller: entry + 8n, site }]), code);
+  assert.equal(check(code, data, session, () => [{ caller: entry, site: site + 4n }]), code);
+  assert.equal(check(code, data, { ...session, symbols: [{ name: '_sub_40101C', address: entry + 8n }] }), code);
+  assert.equal(check(code, data, { ...session, nameByAddr: new Map([...session.nameByAddr, [entry + 8n, name]]) }), code);
+  const alternatives = [
+    'v1 = sub_40101C(x0); // leave sub_40101C',
+    'v1 = sub_40101C("sub_40101C");',
+    'v1 = sub_40101C(sub_40101c);',
+    'v1 = p.sub_40101C(x0);',
+    'void (*sub_40101C)(void) = f;',
+  ];
+  for (const text of alternatives) {
+    const variant = data.with(3, { ...data[3], text });
+    const source = codeFor(variant);
+    assert.equal(check(source, variant), source);
+  }
+  const comment = [...data.slice(0, 3), { kind:'note', indent:1, text:'/* generated comment' },
+    data[3], { kind:'note', indent:1, text:'*/' }, data[4]];
+  const commented = codeFor(comment);
+  assert.equal(check(commented, comment), commented);
+});
+
+it('REG-MCP-DIRECT-CALL-DISPLAY-NAMES: catalogue case matches nested caller display, raw remains exact', async () => {
+  const { bytes, targets } = makeStrippedAarch64Calls(2);
+  await exerciseAarch64Mcp(bytes, async (opened, call) => {
+    const address = opened.entrypoint;
+    const name = 'sub_' + targets[1].toString(16);
+    const search = await call('search_symbols', { kind: 'function', query: name });
+    assert.equal(search.matches[0].name, name);
+    const before = await call('decompile_function', { address, style: 'raw' });
+    const ida = await call('decompile_function', { address, style: 'ida' });
+    const after = await call('decompile_function', { address, style: 'raw' });
+    assert.deepEqual(after, before);
+    assert.match(before.code, /\bsub_40101C\s*\(/);
+    assert.match(ida.code, /\bsub_40101c\s*\(/);
+    assert.doesNotMatch(ida.code, /\bsub_40101C\b/);
+  });
+});
+
 it('REG-MCP-AARCH64-ELF-DISCOVERY: projects stripped direct-call starts, xrefs and paths before decompilation', async () => {
   const { bytes, va, targets } = makeStrippedAarch64Calls();
   const hex = (n) => '0x' + n.toString(16);
@@ -1472,5 +1537,198 @@ it('REG-MCP-MAPPED-ADRP-STORAGE: restores the IDA operands without changing the 
       assert.equal((await get('raw')).code, raw.code, 'preview cache must not replace raw output');
       assert.equal((await get('ida')).code, ida.code, 'raw cache must not replace the IDA preview');
     });
+  }
+});
+
+
+// Source-authored display input: struct Cfg { char label[8]; unsigned mode; };
+// static const Cfg initial = { "setting", 49 }; memcpy(out, &initial, 12);
+// Exercise the same public projection used by IDA display without assuming
+// metadata rows or strings from an unrelated binary.
+it('REG-MCP-ELF-READONLY-COPY-DISPLAY narrows a named read-only byte copy, without guessing a type', async () => {
+  const { projectElfStringDisplay } = await import('../js/decompiler/elf-string-display.js');
+  const data = [0x73, 0x65, 0x74, 0x74, 0x69, 0x6e, 0x67, 0x00, 0x31, 0x00, 0x00, 0x00];
+  const hex = value => '0x' + value.toString(16).padStart(2, '0');
+
+  const section = {
+    name:'.rodata', type:1, source:'section-header', index:2, fileOffset:0n, fileSize:128n,
+    address:0x100n, size:128n, perms:{ read:true, write:false, execute:false },
+  };
+  const cfg = { name:'initial', kind:'object', defined:true, address:0x110n, size:12n, sectionIndex:2 };
+  const baseImage = {
+    format:'elf', arch:'arm64', bits:64, endian:'little', metadata:{ type:3 },
+    sections:[section], segments:[{ ...section, source:'PT_LOAD' }],
+    symbols:[cfg], imports:[{ name:'memcpy' }], relocations:[],
+  };
+  const bytes = new Uint8Array(128);
+  bytes.set(data, 16);
+  const records = [{ address:0x110n, section:'.rodata', encoding:'utf8', text:'setting' }];
+  const rawFor = ({ name='initial', alias='', prefix=[], count=12, extra='', prelude='', trailer=[0xee, 0xff] } = {}) => {
+    const source = [...prefix, ...data, ...trailer].map(hex);
+    const head = '_Alignas(16) static const uint8_t ' + name + '[' + source.length + '] = {';
+    const decl = source.length <= 16 ? [head + ' ' + source.join(', ') + ' };']
+      : [head, '    ' + source.slice(0, 16).join(', ') + ',', '    ' + source.slice(16).join(', '), '};'];
+    return [
+    '#include <stdint.h>',
+    ...decl,
+    ...(alias ? [alias] : []),
+    'extern uint64_t memcpy();',
+    prelude,
+    'void set_cfg(void *a1)',
+    '{',
+    '    memcpy(a1, initial, ' + count + ');',
+    extra,
+    '}',
+    ].join('\n');
+  };
+  const run = (code=rawFor(), image=baseImage, strings=records) => projectElfStringDisplay(code, { image, bytes, strings });
+  const before = rawFor();
+  const expected = '_Alignas(16) static const uint8_t initial[12] = { ' + data.map(hex).join(', ') +
+    ' }; // source @ 0x110; NUL-terminated byte prefix: "setting"';
+  const result = run();
+  assert.ok(result.includes(expected));
+  assert.ok(result.includes('    memcpy(a1, initial, 12);'));
+  assert.ok(!result.includes('0xee'));
+  assert.equal(run(rawFor({ extra:'    /* memcpy(initial, unknown, n); */' })).includes(expected), true);
+  const staticCopy = rawFor({ name:'unk_100', prefix:Array(16).fill(0) })
+    .replace(', initial, 12', ', (void*)((uint64_t)unk_100 + 16), 12');
+  assert.ok(run(staticCopy).includes(expected));
+  assert.ok(run(staticCopy.replace('+ 16)', '+ 0x10)')).includes(expected));
+  assert.ok(run(staticCopy).includes('    memcpy(a1, (void *)initial, 12);'));
+  const assignedCopy = staticCopy.replace('    memcpy', '    uint64_t t0;\n    t0 = memcpy');
+  assert.ok(run(assignedCopy).includes('    t0 = memcpy(a1, (void *)initial, 12);'));
+  const alias = rawFor({
+    name:'__hex_unk_ro_10d', alias:'#define initial (__hex_unk_ro_10d + 16)', prefix:Array(16).fill(0),
+  });
+  assert.ok(run(alias).includes(expected));
+  assert.ok(!run(alias).includes('__hex_unk_ro_10d'));
+
+  for (const raw of [
+    rawFor({ count:11 }), rawFor({ count:'n' }), rawFor({ count:'012' }),
+    rawFor({ extra:'    emit(initial);' }),
+    rawFor({ extra:'    void (*memcpy)(void *, const void *, int) = fallback;' }),
+    rawFor({ prelude:'#define memcpy(a,b,c) replacement(a,b,c)' }),
+    rawFor({ prelude:'#define JOIN(a,b) a ## b' }),
+    rawFor({ prelude:'// continued comment ??/' }),
+    before.replace('extern uint64_t memcpy();', ''),
+    before.replace('void *a1)', 'void *a1, copier memcpy)'),
+    before.replace('0x31', '0x32'),
+    alias.replace('+ 16)', '+ 15)'),
+    staticCopy.replace('+ 16)', '+ 17)'),
+    staticCopy.replace('+ 16)', '+ 016)'),
+    alias.replace('+ 16)', '+ 016)'),
+    staticCopy.replace('unk_100[30]', 'unk_100[030]'),
+    staticCopy.replace('+ 16)', '+ n)'),
+    staticCopy.replace('void set_cfg(void *a1)', 'void set_cfg(void *a1, int initial)'),
+    staticCopy.replace('    memcpy(a1', '    emit(unk_100);\n    memcpy(a1'),
+    before.replace('initial[14]', 'initial[12]'),
+  ]) assert.equal(run(raw), raw);
+  for (const image of [
+    { ...baseImage, imports:[] },
+    { ...baseImage, symbols:[cfg, { name:'memcpy', defined:true }] },
+    { ...baseImage, symbols:[cfg, { ...cfg }] },
+    { ...baseImage, symbols:[cfg, { ...cfg, name:'alias', address:0x116n }] },
+    { ...baseImage, sections:[{ ...section, perms:{read:true, write:true, execute:false} }] },
+    { ...baseImage, segments:[{ ...baseImage.segments[0], fileOffset:1n }] },
+    { ...baseImage, relocations:[{ address:0x11an, type:257 }] },
+  ]) assert.equal(run(before, image), before);
+  assert.equal(run(staticCopy, { ...baseImage, symbols:[{ ...cfg, name:'while' }] }), staticCopy);
+  assert.equal(run(staticCopy, { ...baseImage, symbols:[{ ...cfg, name:'UINT64_MAX' }] }), staticCopy);
+  assert.equal(run(before, baseImage, []), before);
+});
+
+// Self-authored static AArch64 ELF, linked with Debian clang-19 / ld.lld-19
+// 19.1.7. Compile flags: --target=aarch64-linux-gnu -std=c17 -O2
+// -ffreestanding -fno-stack-protector -fno-unwind-tables
+// -fno-asynchronous-unwind-tables; one gets -gdwarf-4 -fdebug-compilation-dir=.
+// Link: -m aarch64elf -static -e _start -z max-page-size=4096 --build-id=none.
+// Tested callers and callees are byte-identical at the same addresses.
+// The signed, zero-arg and variadic functions are intentionally not admitted.
+// typedef unsigned long u64;
+// #define KEEP __attribute__((used, noinline))
+// #define SPILL __attribute__((used, noinline, optnone))
+// SPILL u64 three_spill(u64 a, u64 b, u64 c) { return a + b * 3UL + c * 5UL; }
+// KEEP u64 forward_three(u64 a, u64 b, u64 c) { return 1UL + three_spill(a, b, c); }
+// SPILL u64 no_input(void) { return 17UL; }
+// KEEP u64 forward_const(u64 x) { return no_input() + x; }
+// SPILL u64 variadic_prefix(u64 a, ...) { return 3UL * a; }
+// KEEP u64 forward_variadic(u64 a, u64 b, u64 c) { return 1UL + variadic_prefix(a, b, c); }
+// SPILL long signed_spill(long a, long b, long c) { return a + b + c; }
+// KEEP long forward_signed(long a, long b, long c) { return 1L + signed_spill(a, b, c); }
+// volatile u64 sample;
+// KEEP void _start(void) {
+//   sample = forward_three(11UL, 22UL, 33UL);
+//   sample += forward_const(41UL);
+//   sample += forward_variadic(4UL, 8UL, 12UL);
+//   sample += (u64)forward_signed(0L, 1L, 2L);
+// }
+it('REG-MCP-DWARF-FORWARDED-OPERANDS: only IDA reuses explicit C call operands', async () => {
+  const packed = {
+    authoredForwardedDwarf: [
+      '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',
+    ].join(''),
+    authoredForwardedPlain: [
+      'H4sIAAAAAAACA6WUz2vTcBTAX5p1rU6Y21AnKsu04ERXHYq/MBp1zoMVsQoKIlnaZmu0TUuS/ZAKfpk356UnBa87bMODN0/+mH+B7',
+      'qAeu9/uOHaKUOo3zUuXxE4RH01f3uf9yPt+8/J9ciXWF2AYcCQAb8GySCtXtQXk+WAthLLTEKT/IfrfSO0GV5wAnEe3Y2lHhzGOwb',
+      'wN4Tz6LsY7GrZv5AXd/hbOoyeQT9TJs3oFFvkBzqvB25+Td3PJSDXCv0vlKXwpNYM51wTmfAjMH82CudokmA+AzHZ1bn21GhLMaXr',
+      'P0XsaW/zIil/LhQ9TZRaKa5XKC7o5xXJhZtLiXIDM2v73U+u0nhWzzsL0TxrX30fvad1y4VM1tsKyX1Y6CL+8h/BLuwi/2Eb4hWbC',
+      'zzcRfi5E+BJL+JV7YC7fAXPpFpiLN8BcuEZ7vEp7vQxmSaS9ioIJwfA4reXpa9XX12ZrDDNbxq31AdX+ta37alhr6mdIfCZA4vsbS',
+      'NxZ3zsa1wbwpn+MMbkg9VM7PXbRZGjsGL3CDIwTIPE09X9HXye1L4HtK7Ed05ZvHn0Ws2z3XlVfVExRH8raWa5XTiiSysVivVzPmW',
+      'hP9BQgSWYkdZAbljVdyano47qOH070HPrD+7fne63i523odebVkZ349fnncTe4h3ZD9tKr1VXnBPIu5M+RtyM/iXwCuTPnF5C/Rh5',
+      'Bfh35Z+S3kd9HHmn11leRn0N+BHkBedoX/wy5c848Rl6kV4trH2rfY9SQRw2IJnQdoslcNiur1NIfZQ0pQXVaNzT7ztagyiPdUkLp',
+      'HlBGjSFNjiYhMgqRlPUz0posi3peyWRgIKeNSFpKrDJQc6Ki5oeMGk7mVN2AYUlTpJSSFPOaTOvVvA4HXRlU5ZSvpA1B1A1JM0CXs',
+      'vmMDP8tjPssc59//nMPpcGXH8I9rU2UM2+s7/yD+vY2fP4xf2OYf75Ov269w57y30TA/DQGNuI57zzfmZt9db8GgElc6NFNnu/IwU',
+      '3yv2H+y7/k/wJl2rcmMAcAAA==',
+    ].join(''),
+  };
+  for (const [fixture, bytes] of Object.entries(packed)) {
+    for (const first of ['raw', 'ida']) {
+      await exerciseAarch64Mcp(decodeAarch64ElfFixture(fixture, bytes), async (_opened, call) => {
+        const get = (style, name = 'forward_three') => call('decompile_function', { name, style });
+        const initial = await get(first);
+        const ida = first === 'ida' ? initial : await get('ida');
+        const raw = first === 'raw' ? initial : await get('raw');
+        const hasDwarf = fixture === 'authoredForwardedDwarf';
+        if (hasDwarf) {
+          assert.match(ida.code, /\bthree_spill\(a1, a2, a3\)/);
+        } else {
+          assert.match(ida.code, /\bthree_spill\(\s*(?:\/\* arguments unknown \*\/\s*)?\)/);
+        }
+        assert.match(raw.code, /\bthree_spill\(\s*(?:\/\* arguments unknown \*\/\s*)?\)/);
+        for (const [caller, callee] of [
+          ['forward_const', 'no_input'],
+          ['forward_variadic', 'variadic_prefix'],
+          ['forward_signed', 'signed_spill'],
+        ]) {
+          const shadow = await get('ida', caller);
+          assert.match(shadow.code, new RegExp('\\b' + callee + '\\(\\s*(?:/\\* arguments unknown \\*/\\s*)?\\)'));
+        }
+        assert.deepEqual(await get('raw'), raw);
+        assert.deepEqual(await get('ida'), ida);
+      });
+    }
   }
 });

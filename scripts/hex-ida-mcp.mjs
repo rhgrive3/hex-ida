@@ -441,6 +441,80 @@ export function projectMcpEntryName(code, lines, addr, name) {
   return source.join('\n');
 }
 
+// REG-MCP-DIRECT-CALL-DISPLAY-NAMES: at 0x401004 the stripped ELF calls
+// 0x40101c, but the printed sub_40101C doesn't match its catalogue name.
+// Only case-fold address-proven IDA calls and their generated declarations.
+export function projectMcpDirectCallNames(code, lines, entry, session, callSitesTo) {
+  const image = session.image;
+  if (!Array.isArray(lines) || typeof callSitesTo !== 'function' || image?.format !== 'elf' || image.arch !== 'arm64'
+      || (image.metadata?.type !== 2 && image.metadata?.type !== 3)) return code;
+  const nameToken = /\bsub_[0-9A-Fa-f]{1,16}\b/g;
+  const byName = new Map();
+  for (const [rendered] of code.matchAll(nameToken)) {
+    const lower = rendered.toLowerCase();
+    if (byName.has(lower) || rendered === lower) continue;
+    const target = BigInt('0x' + lower.slice(4));
+    if (target !== entry && session.nameByAddr.get(target) === lower
+        && session.calleesByAddr.get(entry)?.has(target)) {
+      byName.set(lower, { rendered, target, rows: [], calls: 0, prototypes: 0 });
+    }
+  }
+  if (!byName.size) return code;
+  const reject = (name) => {
+    if (typeof name === 'string') byName.delete(name.replace(/^_+/, '').toLowerCase());
+  };
+  for (const symbol of session.symbols) {
+    reject(symbol.name);
+    reject(symbol.demangled);
+  }
+  for (const [address, name] of session.nameByAddr) {
+    // Entries other than this target might supply the same authored spelling.
+    if (typeof name === 'string' && byName.get(name.toLowerCase())?.target === address) continue;
+    reject(name);
+  }
+  if (!byName.size) return code;
+
+  // Do not interpret pseudo-C rows containing multi-line lexical regions;
+  // all remaining occurrences, even literal/alias lookalikes, must account
+  // for themselves as the known call operand or its generated prototype.
+  if (/\\\r?\n/.test(code) || [...code.matchAll(/\/\*[\s\S]*?(?:\*\/|$)/g)]
+      .some(([comment]) => comment.includes('\n') || !comment.endsWith('*/'))) return code;
+  const source = code.split('\n');
+  if (source.length !== lines.length || source.some((line, i) => line.trim() !== lines[i]?.text?.trim())) return code;
+  for (const [i, line] of lines.entries()) {
+    const t = line.text.trim();
+    const syntax = line.kind === 'stmt'
+      ? /^(?:(?:return\s+|[A-Za-z_]\w*\s*=\s*))?(sub_[0-9A-Fa-f]{1,16})\s*\(/.exec(t)
+      : line.kind === 'decl' && line.indent === 0
+        ? /^\w+\s+(sub_[0-9A-Fa-f]{1,16})\s*\(__HEX_ANY_ARGS\);$/.exec(t)
+        : null;
+    for (const [name] of t.matchAll(nameToken)) {
+      const lower = name.toLowerCase(), item = byName.get(lower);
+      if (!item) continue;
+      if (name !== item.rendered || syntax?.[1] !== name
+          || item.rows.at(-1) === i) { byName.delete(lower); continue; }
+      if (line.kind === 'stmt') {
+        const site = toBigIntOrNull(line.addr);
+        if (site == null) { byName.delete(lower); continue; }
+        item.provenSites ??= new Set(callSitesTo(item.target)
+          .filter((edge) => edge.caller === entry).map((edge) => edge.site));
+        if (!item.provenSites.has(site)) { byName.delete(lower); continue; }
+        item.calls++;
+      } else if (++item.prototypes > 1) {
+        byName.delete(lower);
+        continue;
+      }
+      item.rows.push(i);
+    }
+  }
+  for (const [lower, item] of byName) {
+    if (item.calls === 0) continue;
+    const token = new RegExp('\\b' + item.rendered + '\\b');
+    for (const i of item.rows) source[i] = source[i].replace(token, lower);
+  }
+  return source.join('\n');
+}
+
 export function unwrapDecompileValue(decValue) {
   if (decValue == null) return null;
   if (typeof decValue === 'string') return decValue;
@@ -1629,6 +1703,32 @@ export function createMcpServer(options = {}) {
     };
   }
 
+  // ARM64 page relocations change the immediate field, not Rd or Rn.
+  // Match the word AND the relocation shape before showing fixed operands;
+  // leave paired, non-ordinary, or contradictory encodings opaque.
+  function fixedMachOPageDisplay(word, mnemonic, relocations) {
+    if (relocations.length !== 1) return null;
+    const [relocation] = relocations;
+    if (relocation.extern !== true || relocation.length !== 2) return null;
+    const rd = word & 31;
+    if (relocation.type === 3 && relocation.pcrel === true && mnemonic === 'adrp'
+        && ((word & 0x9f000000) >>> 0) === 0x90000000) {
+      return { mnemonic, registers:rd === 31 ? 'xzr, ' : `x${rd}, ` };
+    }
+    // Unsuffixed ADD Xd, Xn, #imm12; shifted and load/store forms have
+    // different operand layouts and still use the opaque listing.
+    const rn = (word >>> 5) & 31;
+    // The provisional zero immediate can spell ADD involving SP as MOV.
+    // Pending relocation may change that immediate, so print canonical ADD.
+    const movAlias = mnemonic === 'mov' && ((word >>> 10) & 0xfff) === 0 && (rd === 31 || rn === 31);
+    if (relocation.type === 4 && relocation.pcrel === false && (mnemonic === 'add' || movAlias)
+        && (word >>> 22) === (0x91000000 >>> 22)) {
+      const gprOrSp = (n) => n === 31 ? 'sp' : `x${n}`;
+      return { mnemonic:'add', registers:`${gprOrSp(rd)}, ${gprOrSp(rn)}, ` };
+    }
+    return null;
+  }
+
   // Assembly only: no effective address, import ABI, or CFG edge can be
   // inferred from a linker placeholder. In particular, zero imm26 is not a
   // call to VA 0, and an unlinked PAGE/PAGEOFF pair is not a live address.
@@ -1748,12 +1848,14 @@ export function createMcpServer(options = {}) {
           symbolDefinition: entry.symbolDefinition ?? null,
           ...(entry.isAddend ? { addend: entry.addend } : {}),
         }));
-        relocations.push({ address:formatHex(rowAddr), mnemonic,
+        const pageDisplay = fixedMachOPageDisplay(word, mnemonic, at);
+        const displayedMnemonic = pageDisplay?.mnemonic ?? mnemonic;
+        relocations.push({ address:formatHex(rowAddr), mnemonic:displayedMnemonic,
           kind:supported ? (opcode === 'bl' ? 'direct-call' : 'direct-branch') : 'unapplied-relocation',
           targetAddress:null, records });
         listing.push(supported
           ? prefix + mnemonic + ' ' + JSON.stringify(named) + ' ; link target, address unresolved'
-          : prefix + mnemonic + ' <relocation pending> ; ' + records.map((e) =>
+          : prefix + displayedMnemonic + ' ' + (pageDisplay?.registers ?? '') + '<relocation pending> ; ' + records.map((e) =>
               `type=${e.type}${e.symbol == null ? '' : ' ' + JSON.stringify(e.symbol)}`).join(', '));
       } else {
         const operands = chunk.ops?.[rowIndex];
@@ -1870,7 +1972,11 @@ export function createMcpServer(options = {}) {
     let finalCode = rawCode;
     let idaStyleApplied = false;
     if (style === 'ida') {
-      const entryDisplay = projectMcpEntryName(rawCode, dec.value?.lines, addr, name);
+      const lines = dec.value?.lines;
+      const program = rt.app.program;
+      const callDisplay = projectMcpDirectCallNames(rawCode, lines, addr, session,
+        program?.callSitesTo?.bind(program));
+      const entryDisplay = projectMcpEntryName(callDisplay, lines, addr, name);
       const styled = idaStyleText(projectElfStringDisplay(entryDisplay, session));
       finalCode = styled.code;
       idaStyleApplied = Boolean(styled.applied || entryDisplay !== rawCode);

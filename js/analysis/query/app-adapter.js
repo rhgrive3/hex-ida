@@ -1,7 +1,7 @@
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
-import { decompile } from '../../decompile.js';
+import { decompile, extractArm64Words } from '../../decompile.js';
 import { decompileOffThread } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
 import { createCxxEvidenceProvider } from '../cxx/project.js';
@@ -387,6 +387,28 @@ function prototypeSignatureKey(proto) {
     params,
     ...(proto.dwarfRetX0 ? { dwarfRetX0: proto.dwarfRetX0 } : {}),
   });
+}
+
+// Only pass DWARF facts for actual direct-call targets in this preview, not
+// the full debug-symbol table (or prototypes supplied as query arguments).
+function linkedDwarfCallEvidence(app, address, insns) {
+  if (address == null || app?.patches?.size > 0 || formatOf(app) !== 'elf' ||
+      !Array.isArray(insns) || insns.length > 4096 || addressOf(insns[0]?.address) !== address) return null;
+  const words = extractArm64Words(insns);
+  if (!words) return null;
+  const entries = Object.create(null);
+  let count = 0;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    if ((w >>> 26) !== 0b100101) continue; // BL immediate, not B or BLR.
+    const target = address + BigInt(i + ((w << 6) >> 6)) * 4n;
+    if (target <= 0n || target > 0xffffffffffffffffn || Object.hasOwn(entries, target.toString())) continue;
+    const witness = app?.symbols?.functionPrototypeAt?.(target)?.dwarfLinkedGpCall;
+    if (!witness || hasUserFunctionPrototype(app?.notes?.types, target)) continue;
+    entries[target.toString()] = witness;
+    if (++count === 32) break;
+  }
+  return count ? entries : null;
 }
 
 function hasUserFuncNotesOverlay(notes, address) {
@@ -2495,11 +2517,14 @@ export function createAppAnalysisQueryAdapter(app) {
         return cached;
       }
       const symbolBounds = symbolBoundsForDecompile(app?.symbols);
+      const dwarfLinkedGpCalls = storageDisplay && startPatchSize === 0
+        ? linkedDwarfCallEvidence(app, address, result.value.model.instructions) : null;
       const projection = await decompileOffThread(result.value.model, {
         ...imageOptions,
         ...archOptions,
         ...decompilerOptionsFromQuery(options),
         ...(storageDisplay ? { allowLinkedStorageDisplay:true } : {}),
+        ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
         name:address == null ? null : app?.symbols?.nameAt?.(address),
         addr:address,

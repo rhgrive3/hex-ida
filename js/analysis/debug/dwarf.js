@@ -2436,6 +2436,65 @@ function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
   return { address: lowPc.toString(), type: typeName, paramName };
 }
 
+// REG-MCP-DWARF-FORWARDED-OPERANDS: forward_three passes live-in x0..x2 to
+// three_spill without writing them in the caller. A rendered type name or
+// formal count alone is not proof: the variadic example also has a count.
+// Admit only explicit complete C LP64 GP scalars, independently checked
+// against the actual static executable and BL instruction by the consumer.
+function dwarfLinkedGpCallEvidence(die, dies, lowPc, paramDies) {
+  if (die.complete !== true || ![4, 5].includes(die.unit?.version) ||
+      die.unit?.addressSize !== 8 || lowPc <= 0n || (lowPc & 3n) !== 0n ||
+      !attributeFlag(die, DW_AT.prototyped) || attributeFlag(die, DW_AT.declaration) ||
+      die.attributes.has(DW_AT.abstract_origin) || die.attributes.has(DW_AT.specification) ||
+      die.attributes.has(DW_AT.ranges) || !paramDies?.length || paramDies.length > 8 ||
+      die.children.length !== paramDies.length) return null;
+  const cu = dies.get(die.parent);
+  const language = cu?.complete === true && cu.tag === DW_TAG.compile_unit && cu.unit === die.unit
+    ? Number(attributeValue(cu, DW_AT.language)) : 0;
+  const cc = attributeValue(die, DW_AT.calling_convention);
+  if (![0x01, 0x02, 0x0c, 0x1d, 0x2c].includes(language) || (cc != null && Number(cc) !== 1)) return null;
+
+  const name = attributeValue(die, DW_AT.name);
+  const hi = die.attributes.get(DW_AT.high_pc);
+  const highValue = bigNumeric(hi?.value);
+  if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ||
+      !ADDRESS_CLASS_FORM_SET.has(die.attributes.get(DW_AT.low_pc)?.form) ||
+      highValue == null || highValue <= 0n) return null;
+  const absoluteHi = ADDRESS_CLASS_FORM_SET.has(hi.form);
+  if (!absoluteHi && ![DW_FORM.data1, DW_FORM.data2, DW_FORM.data4, DW_FORM.data8,
+    DW_FORM.udata, DW_FORM.sdata, DW_FORM.implicit_const].includes(hi.form)) return null;
+  const size = absoluteHi ? highValue - lowPc : highValue;
+  if (size < 4n || size > 16384n || (size & 3n) !== 0n) return null;
+
+  const isUnsignedGp64 = (owner) => {
+    for (let depth = 0; depth < 8; depth++) {
+      const ref = owner.attributes.get(DW_AT.type);
+      if (![DW_FORM.ref1, DW_FORM.ref2, DW_FORM.ref4, DW_FORM.ref8, DW_FORM.ref_udata].includes(ref?.form)) return false;
+      const type = currentDebugInfoReferenceTarget(ref, owner, dies);
+      if (!type || type.complete !== true || type.unit !== die.unit) return false;
+      if (type.tag === DW_TAG.base_type) {
+        return Number(attributeValue(type, DW_AT.byte_size)) === 8 && Number(attributeValue(type, DW_AT.encoding)) === 0x07
+          && /^(?:unsigned long(?: long)?(?: int)?|long(?: long)? unsigned int)$/.test(attributeValue(type, DW_AT.name));
+      }
+      if (type.tag !== DW_TAG.typedef || type.attributes.has(DW_AT.abstract_origin) ||
+          type.attributes.has(DW_AT.specification)) return false;
+      owner = type;
+    }
+    return false;
+  };
+  if (!isUnsignedGp64(die)) return null;
+  for (let i = 0; i < paramDies.length; i++) {
+    const p = paramDies[i];
+    // All children must be these explicit formals in order. In particular a
+    // DW_TAG_unspecified_parameters child prevents variadic admission.
+    if (p.complete !== true || p.unit !== die.unit || p.parent !== die.offset ||
+        die.children[i] !== p.offset || p.attributes.has(DW_AT.abstract_origin) ||
+        p.attributes.has(DW_AT.specification) || p.attributes.has(0x34) /* DW_AT_artificial */ ||
+        !isUnsignedGp64(p)) return null;
+  }
+  return { name, argCount:paramDies.length, size:Number(size) };
+}
+
 /**
  * Extracts function prototypes keyed by decimal address string from a parsed
  * DWARF DIE forest (`parseDebugInfo` output).
@@ -2512,12 +2571,14 @@ export function extractFunctionPrototypes(parsed) {
     const dwarfRetX0 = !hadEntry && paramDies?.length === 1
       ? dwarfRetX0Evidence(die, dies, lowPcBig, paramDies[0])
       : null;
+    const dwarfLinkedGpCall = !hadEntry ? dwarfLinkedGpCallEvidence(die, dies, lowPcBig, paramDies) : null;
     out[addrKey] = {
       name: fnName,
       returnType,
       params,
       signature,
       ...(dwarfRetX0 ? { dwarfRetX0 } : {}),
+      ...(dwarfLinkedGpCall ? { dwarfLinkedGpCall } : {}),
     };
   }
   return out;
