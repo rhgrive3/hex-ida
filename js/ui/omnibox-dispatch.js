@@ -514,7 +514,17 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
   if (!hasPrimaryAction) {
     const hasAnyHit = fnHits.length > 0 || extHits.length > 0 || dataHits.length > 0 || stringHits.length > 0 || bookmarkHits.length > 0;
     if (nonAscii) {
-      if (!hasAnyHit) {
+      if (!hasAnyHit && stringsIncomplete) {
+        // The string index has not reached the end of the file yet, so a miss
+        // is not final: open the Strings list, which keeps scanning.
+        out.push({
+          kind: 'search-strings',
+          badge: 'Aa',
+          title: ja ? `「${raw}」を文字列から検索（未読み込みの部分も探す）` : `Search strings for "${raw}" (keeps scanning)`,
+          subtitle: ja ? '文字列' : 'Strings',
+          query: raw,
+        });
+      } else if (!hasAnyHit) {
         out.push({
           kind: 'no-results-next',
           badge: '?',

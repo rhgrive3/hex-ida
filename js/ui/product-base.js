@@ -6175,8 +6175,10 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
           throw err;
         }
       }
-      if (!(Array.isArray(rows) && rows.length)) return [];
-      const hits = await explorerIndex.queryStrings(rows, q, opts);
+      if (!Array.isArray(rows)) return [];
+      // An empty first scan can still be partial (e.g. the scanned part was
+      // zero-filled); keep that flag so a miss is not treated as final.
+      const hits = rows.length ? await explorerIndex.queryStrings(rows, q, opts) : [];
       if (rows.complete === false) {
         Object.defineProperty(hits, 'incomplete', { value:true, enumerable:false, configurable:true });
       }

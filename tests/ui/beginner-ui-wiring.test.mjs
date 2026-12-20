@@ -60,3 +60,14 @@ test('xref labels do not read inherited object keys', async () => {
   assert.match(src, /Object\.hasOwn\(XREF_KIND_TEXT, String\(kind\)\)/);
   assert.match(src, /Object\.hasOwn\(XREF_STATE_TEXT, String\(state\)\)/);
 });
+
+test('a non-ASCII miss in a partial string index opens the Strings list, a final miss does not', async () => {
+  const app = { store: { get: (k) => (k === 'fileInfo' ? { name: 'a.elf' } : null) } };
+  const partial = [];
+  Object.defineProperty(partial, 'incomplete', { value: true });
+  const res = await buildOmniboxCandidates(app, 'ステージ選択', { ja: () => true, queryStrings: async () => partial });
+  assert.equal(res.items[0]?.kind, 'search-strings');
+  assert.equal(res.items[0]?.query, 'ステージ選択');
+  const done = await buildOmniboxCandidates(app, 'ステージ選択', { ja: () => true, queryStrings: async () => [] });
+  assert.equal(done.items[0]?.kind, 'no-results-next');
+});
