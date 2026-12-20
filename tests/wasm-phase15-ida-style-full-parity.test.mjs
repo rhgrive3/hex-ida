@@ -641,6 +641,10 @@ test('Phase 15 preserves signed assignment before division of a u32 sum', () => 
     ['1LU + lo', [], 3],
     ['lo + 1llU', [], 3],
     ['1LLU + (uint32_t)lo', [], 3],
+    ['lo + 1L', [], 3],
+    ['1LL + lo', [], 3],
+    ['lo + 1l', [], 3],
+    ['1ll + lo', [], 3],
   ]) {
     const code = display(rhs, 'int', prefix, divisor);
     const boundaries = [...code.matchAll(/\bint\s+(\w+)\s*(?:;\s*\1\s*)?=/g)];
@@ -652,7 +656,6 @@ test('Phase 15 preserves signed assignment before division of a u32 sum', () => 
   assert.doesNotMatch(display('(uint32_t)lo + hi', 'uint32_t'), /\bt2\b/);
   assert.doesNotMatch(display('(uint32_t)lo < (uint32_t)hi'), /\bt2\b/);
   assert.doesNotMatch(display('lo + 1'), /\bt2\b/);
-  assert.doesNotMatch(display('lo + 1L', 'int', [], 3), /\bt2\b/);
 });
 
 // ============================================================================

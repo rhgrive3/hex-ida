@@ -1395,6 +1395,18 @@ static bool is_unsigned_sum_for_signed_assignment(Str rhs, const StrMap& types) 
     return end > 0u && is_hex(operand.p[end - 1u]) &&
            is_literal_re(operand.slice(0u, end));
   };
+  // A signed long literal can also widen the expression before assignment.
+  // Keep the existing signed-32 assignment before later evaluation.
+  const auto signed_long_literal = [](Str operand) {
+    if (operand.n < 2u) return false;
+    uint32_t end = operand.n;
+    const char suffix = operand.p[end - 1u];
+    if (suffix != 'L' && suffix != 'l') return false;
+    --end;
+    if (end > 0u && operand.p[end - 1u] == suffix) --end;
+    return end > 0u && is_hex(operand.p[end - 1u]) &&
+           is_literal_re(operand.slice(0u, end));
+  };
   const bool left_cast = u32_casted_ident(left);
   const bool right_cast = u32_casted_ident(right);
   const bool left_unsigned_literal = unsigned_literal(left);
@@ -1404,8 +1416,8 @@ static bool is_unsigned_sum_for_signed_assignment(Str rhs, const StrMap& types) 
     return true;
   }
   Str plain{};
-  if (left_cast || left_unsigned_literal) plain = right;
-  else if (right_cast || right_unsigned_literal) plain = left;
+  if (left_cast || left_unsigned_literal || signed_long_literal(left)) plain = right;
+  else if (right_cast || right_unsigned_literal || signed_long_literal(right)) plain = left;
   if (!is_ident_only(plain)) return false;
   // The decl map can omit an identifier in a grouped declaration. Do not
   // assume its type or substitute away the known signed assignment in that case.
