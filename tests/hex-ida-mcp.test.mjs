@@ -1740,3 +1740,88 @@ it('REG-MCP-DWARF-FORWARDED-OPERANDS: only IDA reuses explicit C call operands',
     }
   }
 });
+
+// REG-ELF-REL32-STRINGS (#10101). Independent AArch64 ET_EXEC assembled
+// with clang 19 and ld.lld --no-relax -static -e _start. choose uses
+// CMP #3 / B.HI / ADR / LDRSW [X8,W0,UXTW #2] / ADD X0,X8,X9.
+// record copies one Q register. scan tests each LDRB with CBNZ.
+// _start calls a bare RET then reads W0 with ADD W1,W1,W0,SXTB.
+it('REG-ELF-REL32-STRINGS: linked display uses validated string, input and caller evidence', async () => {
+  const bytes = gunzipSync(Buffer.from(
+    'H4sIAAAAAAAAA6WUPWgUQRTH3+xtPg5FY0gwBOHmIEUUXBJRjKKwRRSEaww2Vsne7iR7xt1JdickgYBbBmy0SmNhbS1oYXGldjaKhYWFglhY2CSCOM64by67S6KID97+3/vte7tvZ+bu3rXWdYsQMGbBM9BZlzR/5y7ymVqvRLEZsNV1APqgX+V2oc4FWtIPyI0OohLs2zda0gUcaaE3Guld+0r3myXdwmqjpu/mJxH0w7+b1/YDtrgUdu4s341iDpEXb8I6TwLgMQOxzkGECWOwyNcSXf9FSvlV+Tfle8obR2H1JcCtBq29mZS7Q/Xbj58Dqd/v1ubfZlI+gK79UMfbKiaDcBpudK9Cll3R7HMNngBkc/VRVy/4iVdSXtAcfuxOfZfypI7dRjb3U8qdZkaPuKr2o4rVu3fUKCOtTrzMkst0lrU7XkxbrVk6fcmZdi7+4Xvz1bJ662nMxruU0BIfUD5cqJ9Efgz5NvIR5KPIHyEfQz6O/Clyc06ayF8gN2fmLHJzTk+ZgZyEB57wwBFsQ4Dj8yhisQrSzUh4baVhKpI8yhUmNmAiAD/kPGWQMF9vbup7sYpXeCJgxUtTtcl8bSmE+VR4Cv2/EXQLc0ooap67lfqhSl7HfnOm938Heb5Vqbcr+XHsn6rw99g/fsC8RR0rzF60PSx4h7meT/91mP00+02RV+01PvTcIe83duaQfgvh+b/0/wKM+IMH+AQAAA==', 'base64'), { maxOutputLength: 1272 });
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), '85728b8cc32cefdf22ce30cc22d4cfff026e425ef0d3698b4771c9e82f3a79c9');
+  await exerciseAarch64Mcp(bytes, async (_opened, call) => {
+    const view = async (name, style = 'ida') => (await call('decompile_function', { name, style })).code;
+    const choose = await view('choose');
+    assert.match(choose, /"one", "two", "three", "four"/);
+    assert.match(choose, /return "many";/);
+    assert.match(choose, /return strings_[0-9a-f]+\[a1\];/);
+    assert.doesNotMatch(choose, /0x7f, 0x45|unk_/);
+    assert.match(await view('record'), /__builtin_memcpy\(.*"abcdefghijklmno", 16\)/);
+    assert.match(await view('report'), /scan\("word"\)/);
+    assert.match(await view('_start'), /scan\(choose\(2\)\)/);
+    assert.match(await view('passthrough'), /return a1;/);
+    assert.doesNotMatch(await view('passthrough', 'raw'), /return a1;/);
+    assert.doesNotMatch(await view('choose', 'raw'), /strings_[0-9a-f]+\[/);
+  });
+  const broken = Buffer.from(bytes);
+  broken.writeInt32LE(0x7fffffff, 0x150);
+  assert.equal(broken.readUInt32LE(0x1c8), 0x0b208021);
+  broken.writeUInt32LE(0xd503201f, 0x1c8); // NOP instead of signed low-byte consumption
+  await exerciseAarch64Mcp(broken, async (_opened, call) => {
+    const view = await call('decompile_function', { name:'choose', style:'ida' });
+    assert.doesNotMatch(view.code, /return strings_[0-9a-f]+\[/);
+    const ret = await call('decompile_function', { name:'passthrough', style:'ida' });
+    assert.doesNotMatch(ret.code, /return a1;/);
+  });
+});
+
+it('REG-ELF-O0-SLOTS: reject overlap, escaped addresses and conflicting object aliases', async () => {
+  const { displayStackSlots, displayGlobalSlots, displayFrameSave } =
+    await import('../js/decompiler/linked-arm64-display.js');
+  const slot = '((uint32_t *)(stack_frame + 32))[-3]';
+  const body = 'void probe(void)\n{\n    uint8_t stack_frame[32];\n    ' + slot + ' = 1;\n';
+  assert.match(displayStackSlots(body + '}'), /uint32_t frame_m12;\n    frame_m12 = 1;/);
+  for (const extra of ['call(stack_frame);', '((uint64_t *)(stack_frame + 32))[-2] = 0;', 'call(&' + slot + ');']) {
+    const source = body + '    ' + extra + '\n}';
+    assert.equal(displayStackSlots(source), source);
+  }
+  const raw = [
+    '/* globals */', 'static uint32_t __hex_global_220000_buf[1024] = {0};',
+    '#define global_220000 __hex_global_220000_buf',
+    'extern uint32 total; /* hex: named global storage at 0x220760 */',
+    '    global_220000[472] = global_220000[471]; // global_220000[472]',
+  ].join('\n');
+  const obj = { name:'total', address:0x220760n, size:4n, defined:true, kind:'object' };
+  assert.match(displayGlobalSlots(raw, { symbols:[obj] }), /total = global_220000\[471\]; \/\/ global_220000\[472\]/);
+  assert.equal(displayGlobalSlots(raw, { symbols:[obj, { ...obj, name:'alias' }] }), raw);
+  const save = ['    uint32_t t8, t9, t7 = 0;', '    uint64 stack_buf[6] = {0}; // [sp+0x30]',
+    '    stack_buf[4] = t8;', '    stack_buf[5] = t9;'];
+  const lines = save.map(text => ({ kind:'stmt', addr:4n, text:text.trim() }));
+  const src = '\n' + save.join('\n');
+  assert.match(displayFrameSave(src, lines, () => 0xa9057bfd), /stack_buf\[4\] = X29;/);
+  assert.equal(displayFrameSave(src, lines, () => 0xa9057bfc), src);
+});
+
+// REG-DARWIN-PRINTF-PAIR. clang -target arm64-apple-macos11 -c, with
+// MOV X20,X0 / BL _strlen / STP X20,X0,[SP] / ADRP+ADD X0 / BL _printf.
+// The negative control changes only the conversion, retaining the same ABI.
+it('REG-DARWIN-PRINTF-PAIR: recover the saved pointer and length only for the matching format', async () => {
+  const bytes = gunzipSync(Buffer.from(
+    'H4sIAAAAAAAAAzv/6+0/HgYGRgYGCMECxBlgHgRIAvELBtzAD0p3MKLy2aGYCcqPjy9JrShB6IuPD3GNCME0zwbNvBuMEDcBiQZkdfHxycUlRZl56TjMg5kjBKWPIPmJAcldMGAExBIM0IBg4EZRBxL/AZRgA9IRQAEDqIoAqBpmKIaFH7rZxID/hxkufvFnXPm3mmnl32aGiV+YGVYBhacA6ZVAegIQTwTxGRgagv5WO6384u+4Eqhn4gHm+GuqxQqlxanFCqopCkmVJanFXECFKhC36CpA3OUjA6FtRYA0K1BcE0jzIYUJiMnHhAg3ZTS+OBDzI6nnh4cVBLCj8Rly4tNySxjigZGUk5rHEF8AjKuSNCgdX5xZlcqQU5JbYAgmgQEKAMdwQ3qIAgAA', 'base64'), { maxOutputLength: 648 });
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), 'fbaf7dadfb2dd01518c04facb48d9600719fa0854572061fa0b51b031cb35086');
+  const view = (call) => call('decompile_function', { name:'_print_size', style:'ida' });
+  await exerciseAarch64Mcp(bytes, async (_opened, call) => {
+    const result = await view(call);
+    assert.equal(result.representation, 'symbolic-pseudocode');
+    assert.ok(result.code.includes('printf("%s uses %d bytes\\n", a1, (int)strlen(a1));'), result.code);
+  });
+  const changed = Buffer.from(bytes);
+  const pos = changed.indexOf('%d bytes');
+  assert.ok(pos > 0);
+  changed[pos+1] = 0x66; // %f
+  await exerciseAarch64Mcp(changed, async (_opened, call) => {
+    const result = await view(call);
+    assert.match(result.code, /varargs unknown/);
+  });
+});

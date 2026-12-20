@@ -19,6 +19,7 @@ import { File as NodeBufferFile } from 'node:buffer';
 import { openBinary } from '../js/binary/index.js';
 import { isElfMappingSymbol } from '../js/binary/elf-aarch64-mapping.js';
 import { extractCallGraphFromProgram, runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
+import { displayFrameSave, displayStackSlots, displayRetX0, displayGlobalSlots } from '../js/decompiler/linked-arm64-display.js';
 import { idaStyleText } from '../js/decompiler/ida-style.js';
 import { projectElfStringDisplay } from '../js/decompiler/elf-string-display.js';
 import { vendorOf, learnVendors } from '../js/vendors.js';
@@ -441,6 +442,132 @@ export function projectMcpEntryName(code, lines, addr, name) {
   return source.join('\n');
 }
 
+// The index can omit a tail B, notably from a stripped, provisional
+// function. Only use a complete instruction in the mapped text of the
+// caller. A sub_ token alone is never target evidence (#10101).
+function elfWord(session, pc) {
+  const { image, bytes } = session;
+  if (image?.format !== 'elf' || image.arch !== 'arm64' || image.endian !== 'little' ||
+      !bytes || typeof pc !== 'bigint' || (pc & 3n)) return null;
+  const sections = image.sections.filter(s => s.perms.execute && pc >= s.address &&
+    pc + 4n <= s.address + s.fileSize && pc + 4n <= s.address + s.size);
+  if (sections.length !== 1 || image.isDataInCode?.(pc)) return null;
+  const [s] = sections;
+  const off = s.fileOffset + pc - s.address;
+  if (off < 0n || off + 4n > BigInt(bytes.length)) return null;
+  return new DataView(bytes.buffer, bytes.byteOffset + Number(off), 4).getUint32(0, true);
+}
+
+function directTarget(session, site) {
+  const w = elfWord(session, site);
+  return w != null && (w & 0x7c000000) === 0x14000000
+    ? site + BigInt((w << 6) >> 6) * 4n : null;
+}
+
+// REG-DARWIN-PRINTF-PAIR (#10101). Darwin passes printf varargs at SP,
+// rather than X1/X2. Only join two exact, already symbolized imports
+// if the original object saves X0 in a nonvolatile register and places
+// that register and the strlen result in the first two 8-byte slots.
+function darwinPrintPair(code, lines, app, session, addr) {
+  const pair = /^( +)strlen\(a1\);\n\1printf\(("[^"%\n]*%s[^"%\n]*%([du])[^"%\n]*") \/\* , varargs unknown \*\/\);$/gm;
+  const matches = [...code.matchAll(pair)];
+  if (matches.length !== 1 || !Array.isArray(lines)) return code;
+  const [original, indent, format, conv] = matches[0];
+  const len = lines.filter(l => l.kind === 'stmt' && /\bstrlen\(/.test(l.text));
+  const print = lines.filter(l => l.kind === 'stmt' && l.text.includes('printf(' + format));
+  if (len.length !== 1 || print.length !== 1) return code;
+  const pc = toBigIntOrNull(len[0].addr);
+  const range = app.validatedFunctionRange(addr);
+  if (pc == null || toBigIntOrNull(print[0].addr) !== pc + 16n || !range.ok ||
+      range.start !== addr || pc-4n < addr || pc+20n > range.end) return code;
+  const relocs = app.currentSlice()?.info?.relocations;
+  if (!relocs?.some(r => r.undefinedImport && r.address === pc && r.symbol === '_strlen') ||
+      !relocs.some(r => r.undefinedImport && r.address === pc+16n && r.symbol === '_printf') ||
+      !relocs.some(r => r.type === 3 && r.address === pc+8n && r.stringTarget != null)) return code;
+  const { region } = range;
+  const start = region.fileOffset + pc - 4n - region.vmAddr;
+  const bytes = session.bytes;
+  if (start < 0n || start+24n > BigInt(bytes.length)) return code;
+  const view = new DataView(bytes.buffer, bytes.byteOffset + Number(start), 24);
+  const mov = view.getUint32(0, true);
+  const saved = mov & 31;
+  if (saved < 19 || saved > 28 || mov !== 0xaa0003e0 + saved ||
+      view.getUint32(8, true) !== 0xa90003e0 + saved ||
+      view.getUint32(12, true) !== 0x90000000 || view.getUint32(16, true) !== 0x91000000) return code;
+  const type = conv === 'd' ? 'int' : 'unsigned int';
+  return code.replace(original, () => indent + 'printf(' + format + ', a1, (' + type + ')strlen(a1));');
+}
+
+// REG-ELF-BL-PAIR (#10101). The first call's X0 reaches the next
+// instruction, not the stale immediate that was passed to the first BL.
+async function displayCallPairs(code, lines, session, query, snapshot) {
+  if (!code.includes('/* arguments unknown */') || !Array.isArray(lines)) return code;
+  const source = code.split('\n');
+  if (source.length !== lines.length) return code;
+  let checked = 0;
+  for (let i = 1; i < lines.length && checked < 4; ++i) {
+    const next = /^( +)(\w+)\(\/\* arguments unknown \*\/\);$/.exec(source[i]);
+    if (!next || lines[i].kind !== 'stmt' || lines[i-1].kind !== 'stmt') continue;
+    const first = /^( +)(\w+)\((\w+)\);$/.exec(source[i-1]);
+    const site = toBigIntOrNull(lines[i].addr);
+    if (!first || first[1] !== next[1] || site == null || toBigIntOrNull(lines[i-1].addr) !== site-4n) continue;
+    const targets = [site-4n,site].map(pc => elfWord(session, pc) >>> 26 === 0x25 ? directTarget(session, pc) : null);
+    if (targets.some((t, k) => !t || session.nameByAddr.get(t) !== (k ? next[2] : first[2]) ||
+        !session.functions.some(f => f.start === t && f.size <= 1024))) continue;
+    ++checked;
+    const [out, input] = await Promise.all(targets.map(async t => (await query.function(snapshot,t))?.value?.model));
+    if (!out || !input || out.truncated || input.truncated || out.startAddress !== targets[0] ||
+        input.startAddress !== targets[1] || input.argRegs?.length !== 1 || input.argRegs[0] !== 0 ||
+        out.facts?.setsReturnValue !== true || out.instructions.some(x => x.isCall || x.unknownMnemonic) ||
+        input.instructions.some(x => x.unknownMnemonic || x.reads?.some(r => /^v[0-7]$/.test(r)))) continue;
+    // A write on just one path is insufficient. Require a final X0
+    // definition on every RET, allowing only ADD SP,SP,#imm in between.
+    const exits = out.instructions.filter(x => x.isReturn);
+    if (!exits.length || exits.some(ret => {
+      let j = out.instructions.indexOf(ret) - 1;
+      if (((out.instructions[j]?.word & 0xffc003ff) >>> 0) === 0x910003ff) --j;
+      return !out.instructions[j]?.writes?.includes('x0');
+    })) continue;
+    source[i-1] = '';
+    source[i] = next[1] + next[2] + '(' + first[2] + '(' + first[3] + '));';
+  }
+  return source.join('\n');
+}
+
+// A single byte read is not a C-string consumer (REG-MCP-ELF-STRING-DISPLAY).
+// Require a direct target with one GP input and a byte-tested loop. Preserve
+// the exact source address alongside the literal in this display view.
+async function stringConsumers(session, query, snapshot, lines) {
+  const names = new Set();
+  if (session.image.format !== 'elf' || session.image.metadata.type !== 2) return names;
+  let checked = 0;
+  for (const row of lines ?? []) {
+    if (row.kind !== 'stmt' || !row.text.includes('unk_')) continue;
+    const call = /^\s*(?:return\s+|\w+\s*=\s*)?(\w+)\(unk_[\da-fA-F]+\);$/.exec(row.text);
+    if (!call) continue;
+    const site = toBigIntOrNull(row.addr);
+    if (site == null) continue;
+    let target = directTarget(session, site);
+    // O0 may attach the folded call to STUR W0,[X29,#disp] after BL.
+    if (!target && ((elfWord(session, site) & 0xffe00fff) >>> 0) === 0xb80003a0 &&
+        elfWord(session, site - 4n) >>> 26 === 0x25) target = directTarget(session, site - 4n);
+    const name = session.nameByAddr.get(target);
+    if (!name || (name !== call[1] && !(name === call[1].toLowerCase() && name === 'sub_'+target.toString(16)))) continue;
+    const fn = session.functions.find(f => f.start === target);
+    if (!fn || fn.size > 1024) continue;
+    if (++checked > 8) break;
+    const m = (await query.function(snapshot, target))?.value?.model;
+    if (m?.startAddress !== target || m.truncated || m.argRegs?.length !== 1 || m.argRegs[0] !== 0) continue;
+    if (m.backEdges?.some(({from,to}) => {
+      const loop = m.instructions.filter(i => i.row >= to && i.row <= from);
+      return loop.some((ins, j) => ins.mnemonic === 'ldrb' && loop.slice(j+1,j+3).some(test =>
+        /^(?:cbz|cbnz)$/.test(test.mnemonic) && ins.ops[0]?.text === test.ops[0]?.text));
+    })) names.add(name);
+    if (names.size >= 8) break;
+  }
+  return names;
+}
+
 // REG-MCP-DIRECT-CALL-DISPLAY-NAMES: at 0x401004 the stripped ELF calls
 // 0x40101c, but the printed sub_40101C doesn't match its catalogue name.
 // Only case-fold address-proven IDA calls and their generated declarations.
@@ -455,7 +582,7 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
     if (byName.has(lower) || rendered === lower) continue;
     const target = BigInt('0x' + lower.slice(4));
     if (target !== entry && session.nameByAddr.get(target) === lower
-        && session.calleesByAddr.get(entry)?.has(target)) {
+        && (session.calleesByAddr.get(entry)?.has(target) || session.bytes instanceof Uint8Array)) {
       byName.set(lower, { rendered, target, rows: [], calls: 0, prototypes: 0 });
     }
   }
@@ -486,7 +613,7 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
     const syntax = line.kind === 'stmt'
       ? /^(?:(?:return\s+|[A-Za-z_]\w*\s*=\s*))?(sub_[0-9A-Fa-f]{1,16})\s*\(/.exec(t)
       : line.kind === 'decl' && line.indent === 0
-        ? /^\w+\s+(sub_[0-9A-Fa-f]{1,16})\s*\(__HEX_ANY_ARGS\);$/.exec(t)
+        ? /^(?:extern )?\w+\s+(sub_[0-9A-Fa-f]{1,16})\s*\((?:__HEX_ANY_ARGS)?\);$/.exec(t)
         : null;
     for (const [name] of t.matchAll(nameToken)) {
       const lower = name.toLowerCase(), item = byName.get(lower);
@@ -498,7 +625,13 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
         if (site == null) { byName.delete(lower); continue; }
         item.provenSites ??= new Set(callSitesTo(item.target)
           .filter((edge) => edge.caller === entry).map((edge) => edge.site));
-        if (!item.provenSites.has(site)) { byName.delete(lower); continue; }
+        if (!item.provenSites.has(site)) {
+          const caller = session.functions?.find(fn => fn.start === entry);
+          if (!caller || site < entry || site >= caller.end || directTarget(session, site) !== item.target) {
+            byName.delete(lower);
+            continue;
+          }
+        }
         item.calls++;
       } else if (++item.prototypes > 1) {
         byName.delete(lower);
@@ -1975,14 +2108,31 @@ export function createMcpServer(options = {}) {
     const name = nameForAddr(session, addr);
     let finalCode = rawCode;
     let idaStyleApplied = false;
+    let callerEvidence = false;
     if (style === 'ida') {
       const lines = dec.value?.lines;
       const program = rt.app.program;
       const callDisplay = projectMcpDirectCallNames(rawCode, lines, addr, session,
         program?.callSitesTo?.bind(program));
       const entryDisplay = projectMcpEntryName(callDisplay, lines, addr, name);
-      const styled = idaStyleText(projectElfStringDisplay(entryDisplay, session));
-      finalCode = styled.code;
+      const textConsumers = await stringConsumers(session, query, snapshot, lines);
+      let projected = entryDisplay;
+      if (session.image.format === 'elf' && session.image.arch === 'arm64' &&
+          session.image.endian === 'little' && session.image.metadata.type === 2) {
+        projected = await displayCallPairs(projected, lines, session, query, snapshot);
+        callerEvidence = projected !== entryDisplay;
+        projected = displayFrameSave(projected, lines, site => elfWord(session, toBigIntOrNull(site)));
+        projected = displayGlobalSlots(displayStackSlots(projected), session.image);
+        if (projected.includes('void ' + name + '(uint64_t a1)')) {
+          const identity = displayRetX0(projected, addr, name, session.functions, program?.callSitesTo?.(addr),
+            site => elfWord(session, site), site => directTarget(session, site));
+          callerEvidence ||= identity !== projected;
+          projected = identity;
+        }
+      }
+      const styled = idaStyleText(projectElfStringDisplay(projected, { ...session, textConsumers }));
+      finalCode = dec.status?.reason === 'macho-object-symbolic-imports'
+        ? darwinPrintPair(styled.code, lines, rt.app, session, addr) : styled.code;
       idaStyleApplied = mcpIdaDisplayApplied(rawCode, entryDisplay, styled);
     }
 
@@ -1996,7 +2146,10 @@ export function createMcpServer(options = {}) {
       name,
       style,
       idaStyleApplied,
-      completeness: dec.status?.completeness ?? 'complete',
+      completeness: callerEvidence ? 'partial' : dec.status?.completeness ?? 'complete',
+      ...(callerEvidence ? { reason:'arm64-caller-evidence' } : {}),
+      ...(dec.status?.reason === 'macho-object-symbolic-imports'
+        ? { representation:'symbolic-pseudocode', reason:dec.status.reason } : {}),
       totalLines: allLines.length,
       returnedLines: truncated ? maxLines : allLines.length,
       truncated,

@@ -580,6 +580,8 @@ test('RET X30 DWARF witness restores raw native C in the product query only when
       const result = await call('decompile_function', { path: 'typed', name, style: 'raw' });
       assert.match(result.code, /\breturn x;/, result.code);
     }
+    const narrow = await call('decompile_function', { path: 'typed', name: 'mismatch', style: 'ida' });
+    assert.match(narrow.code, /short mismatch[(]int x[)][^}]*return x;/, narrow.code);
     for (const name of ['mismatch', 'multiple', 'fp', 'changed', 'blank']) {
       const result = await call('decompile_function', { path: 'typed', name, style: 'raw' });
       assert.doesNotMatch(result.code, /\breturn x;/, result.code);

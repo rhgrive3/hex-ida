@@ -80,15 +80,16 @@ function witnessedArm64RetX0Overlay(words, baseAddr, arch, isArm64Ilp32, prototy
       words.length !== 1 || words[0] !== 0xd65f03c0 ||
       witness.address !== String(baseAddr) ||
       prototype.params?.length !== 1 ||
-      prototype.returnType !== witness.type || prototype.params[0].type !== witness.type ||
+      prototype.returnType !== witness.type || prototype.params[0].type !== (witness.inputType ?? witness.type) ||
       prototype.params[0].name !== witness.paramName ||
       hasOverlayWork({ ...opts, functionPrototype: null })) return null;
   const abi = opts?.abiAdapter?.id;
+  if (witness.inputType && (!opts.allowLinkedStorageDisplay || (abi && abi !== 'aapcs64'))) return null;
   if (abi && abi !== 'aapcs64' && abi !== 'darwin-arm64') return null;
   if (prototype.callingConvention || prototype.convention || prototype.cc) return null;
   const prefix = `${baseAddr}:`;
   return { notes: {
-    types: new Map([[prefix + 'a1', witness.type], [prefix + 'ret', witness.type]]),
+    types: new Map([[prefix + 'a1', witness.inputType ?? witness.type], [prefix + 'ret', witness.type]]),
     vars: new Map([[prefix + 'a1', witness.paramName]]),
   } };
 }

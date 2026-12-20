@@ -2423,7 +2423,13 @@ function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
   if (!isLocalTypeRef(returnRef) || !isLocalTypeRef(paramRef)) return null;
   const type = currentDebugInfoReferenceTarget(returnRef, die, dies);
   const paramType = currentDebugInfoReferenceTarget(paramRef, paramDie, dies);
-  if (!type || type !== paramType || type.tag !== DW_TAG.base_type ||
+  // REG-RET-NARROW (#10101): int -> short/signed char on AAPCS64
+  // may be a bare RET. Require both real scalar DIEs, not just their names.
+  const narrow = paramType?.complete === true && paramType.unit === die.unit &&
+    paramType.tag === DW_TAG.base_type && attributeValue(paramType, DW_AT.name) === 'int' &&
+    Number(attributeValue(paramType, DW_AT.byte_size)) === 4 &&
+    Number(attributeValue(paramType, DW_AT.encoding)) === 5;
+  if (!type || (type !== paramType && !narrow) || type.tag !== DW_TAG.base_type ||
       type.complete !== true || type.unit !== die.unit) return null;
   const typeName = attributeValue(type, DW_AT.name);
   const scalar = DWARF_IDENTITY_SCALARS.get(typeName);
@@ -2433,7 +2439,9 @@ function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
   const paramName = attributeValue(paramDie, DW_AT.name);
   if (typeof name !== 'string' || typeof paramName !== 'string' ||
       !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(paramName)) return null;
-  return { address: lowPc.toString(), type: typeName, paramName };
+  if (type !== paramType && !['short', 'short int', 'signed char'].includes(typeName)) return null;
+  return { address: lowPc.toString(), type: typeName, paramName,
+    ...(type !== paramType ? { inputType:'int' } : {}) };
 }
 
 // REG-MCP-DWARF-FORWARDED-OPERANDS: forward_three passes live-in x0..x2 to

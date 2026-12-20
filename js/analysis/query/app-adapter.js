@@ -1359,11 +1359,10 @@ export function machOObjectDecompileRequiresLink(app, id) {
   return objectFunctionRelocations(app, id) != null;
 }
 
-// REG-MACHO-OBJECT-LOCAL-BL: only the object-space call to a proven, local
-// same-section symbol is interpreted. Do not change input bytes, the viewer,
-// project patches, or the call graph. Ambiguous or mixed relocations still
-// refuse the whole function; this is not a linker and never chooses an address
-// for a global or unresolved symbol.
+// REG-MACHO-OBJECT-LOCAL-BL: raw mode admits proven same-section calls.
+// The optional symbolic view also handles a checked subset of imports
+// and local cstrings. Reject the entire projection on any unsupported
+// relocation. Keep viewer bytes, project patches and call graph unchanged.
 async function localBranchProjection(app, scope, options) {
   const { info, range, relocations } = scope;
   const backend = app?.backend, gen = backend?.gen, symbolIndex = app?.symbols;
@@ -1380,19 +1379,47 @@ async function localBranchProjection(app, scope, options) {
     && currentSlice(app)?.info === info && app.symbols === symbolIndex && symbolIndex?.gen === symGen
     && app?.patches === userPatches && userPatches?.version === patchVersion && !(userPatches?.size > 0);
   const patches = new PatchSet();
+  // REG-OBJECT-DISPLAY: external BL #0 is a symbolic import, never a
+  // self-call. Reserve disjoint tokens outside the object only in the
+  // private display model. No linkage addresses enter the program index.
+  const imports = new Map();
+  const pages = new Map();
+  const pageRegisters = new Map();
+  const display = options.allowLinkedStorageDisplay === true;
+  const symbolic = display && relocations.some(r => r.undefinedImport);
+  if (symbolic && (info.segments?.some(s => s.vmaddr + s.vmsize >= 0x4000000n) ||
+      end >= 0x4000000n || !info.segments?.length || info.dataInCode?.length)) return null;
   for (const r of relocations) {
-    const from = r.address, to = r.localTarget;
+    if (!symbolic || r.type !== 3 || typeof r.stringTarget !== 'bigint') continue;
+    const pair = relocations.find(other => other.address === r.address + 4n &&
+      other.type === 4 && other.stringTarget === r.stringTarget && other.symbolIndex === r.symbolIndex);
+    if (!pair || !r.pcrel || pair.pcrel || r.stringTarget >= 0x4000000n) return null;
+    pages.set(r.address, r);
+    pages.set(pair.address, r);
+  }
+
+  for (const r of [...relocations].sort((a,b) => a.address < b.address ? -1 : 1)) {
+    const from = r.address;
+    let to = r.localTarget;
+    const page = pages.get(from);
+    const external = symbolic && r.undefinedImport && /^_[A-Za-z_]\w{0,126}$/.test(r.symbol);
+    if (external) {
+      to = 0x4000000n + BigInt(r.symbolIndex) * 4n;
+      if (to >= 0x8000000n) return null;
+      imports.set(to, r.symbol);
+    }
     const vmEnd = region.vmAddr + region.size;
-    if (r.type !== 2 || r.pcrel !== true || r.length !== 2 || r.extern !== true
-        || typeof from !== 'bigint' || typeof to !== 'bigint'
+    if (typeof from !== 'bigint' || from < start || (from & 3n) !== 0n || from + 4n > end ||
+        seen.has(from) || r.length !== 2 || r.extern !== true) return null;
+    if (!page && (r.type !== 2 || r.pcrel !== true || typeof to !== 'bigint'
         // The current native call-name/prototype bridge does not accept VA 0.
         // Do not publish its sub_0/guessed-argument rendering for that case.
         || to === 0n
-        || (from & 3n) !== 0n || (to & 3n) !== 0n || from + 4n > end
-        || to < region.vmAddr || to + 4n > vmEnd || (to >= start && to < end)
-        || seen.has(from) || symbolIndex?.nameAt?.(to) !== r.symbol
-        || symbolIndex?.functionAt?.(to)?.start !== to) return null;
-    const delta = to - from;
+        || (to & 3n) !== 0n
+        || (!external && (to < region.vmAddr || to + 4n > vmEnd || (to >= start && to < end)
+        || symbolIndex?.nameAt?.(to) !== r.symbol
+        || symbolIndex?.functionAt?.(to)?.start !== to)))) return null;
+    const delta = page ? 0n : to - from;
     if (delta < -(1n << 27n) || delta >= (1n << 27n)) return null;
     seen.add(from);
     const fileOffset = region.fileOffset + from - region.vmAddr;
@@ -1402,14 +1429,31 @@ async function localBranchProjection(app, scope, options) {
     if (!stillCurrent() || !read?.found || read.fileOffset !== fileOffset || read.region !== region.name
         || !(read.bytes instanceof Uint8Array) || read.bytes.length !== 4) return null;
     const word = new DataView(read.bytes.buffer, read.bytes.byteOffset, 4).getUint32(0, true);
-    if (word !== 0x94000000) return null; // Zero-addend BL only, never B or a patched instruction.
+    let replacement, lines;
+    if (page) {
+      // Only an adjacent, zero-addend ADRP Xd / ADD Xd,Xd,#0.
+      const rd = word & 31;
+      if (rd === 31) return null;
+      if (r.type === 3) {
+        if (word !== 0x90000000 + rd) return null;
+        pageRegisters.set(page, rd);
+        lines = [`adrp x${rd}, #0x${(r.stringTarget & ~4095n).toString(16)}`];
+        const pagesDelta = Number(BigInt.asUintN(21, (r.stringTarget >> 12n) - (from >> 12n)));
+        replacement = word | ((pagesDelta & 3) << 29) | ((pagesDelta >>> 2) << 5);
+      } else {
+        if (pageRegisters.get(page) !== rd || word !== 0x91000000 + 33 * rd) return null;
+        lines = [`add x${rd}, x${rd}, #${r.stringTarget & 4095n}`];
+        replacement = word | (Number(r.stringTarget & 4095n) << 10);
+      }
+    } else {
+      if (word !== 0x94000000) return null;
+      replacement = word | Number(BigInt.asUintN(26, delta >> 2n));
+    }
     const projected = new Uint8Array(4);
-    new DataView(projected.buffer).setUint32(
-      0, (word | Number(BigInt.asUintN(26, delta >> 2n))) >>> 0, true,
-    );
-    patches.add(fileOffset, read.bytes, projected, { addr:from });
+    new DataView(projected.buffer).setUint32(0, replacement, true);
+    patches.add(fileOffset, read.bytes, projected, { addr:from, lines });
   }
-  return { range, backend:patchedBackendFor(backend, patches, [region]), stillCurrent };
+  return { range, backend:patchedBackendFor(backend, patches, [region]), stillCurrent, imports };
 }
 
 function executableRegion(app, address) {
@@ -1930,6 +1974,60 @@ export function createAppAnalysisQueryAdapter(app) {
     }
     return produceFunction(id, options);
   };
+
+  // REG-ELF-DIRECT-INPUTS (#10101): a non-returning caller can fall
+  // back to semantic JS. Its live x1/x2 may still contain earlier arguments.
+  // Intersect the callee's observed GP inputs with this site's preparation.
+  // This is display evidence, never a declaration or a recompile prototype.
+  async function linkedCallInputs(model, signal) {
+    const insns = model?.instructions;
+    if (formatOf(app) !== 'elf' || architectureOf(app) !== 'arm64' ||
+        !insns?.length || insns.length > 4096 || !insns.some(i => i.isCall)) return null;
+    const entries = Object.create(null);
+    const seen = new Set();
+    for (const ins of insns) {
+      if (seen.size >= 16) break;
+      const target = ins.callTarget;
+      if (ins.word >>> 26 !== 0x25 || typeof target !== 'bigint' || target <= 0n ||
+          target !== ins.address + BigInt((ins.word << 6) >> 6) * 4n || seen.has(target) ||
+          hasUserFunctionPrototype(app?.notes?.types, target)) continue;
+      const range = rangeFor(app, target);
+      if (!range.ok || range.start !== target || range.end - target > 1024n) continue;
+      seen.add(target);
+      const result = await loadFunction(target, { signal });
+      const m = result?.value?.model;
+      const args = m?.argRegs;
+      if (m && !m.truncated && m.instructions?.[0]?.address === target &&
+          m.instructions.length <= 256 && Array.isArray(args) && args.length <= 8 &&
+          args.every((reg, i) => reg === i) &&
+          !m.instructions.some(i => i.unknownMnemonic || i.data || i.parseError)) {
+        const onlyRet = m.instructions.length === 1 && m.instructions[0].word === 0xd65f03c0;
+        const proto = app.symbols.functionPrototypeAt?.(target);
+        // An empty GP mask can also describe a floating-point function.
+        // Admit single-block scalar leaves only, with contiguous S registers
+        // read before their first write. Do not mix banks or include stack args.
+        const leaf = m.instructions.at(-1)?.isReturn && !m.instructions.slice(0, -1).some(i => i.isBranch || i.isCall);
+        const written = new Set(), floats = new Set();
+        let mixed = false;
+        for (const i of m.instructions) {
+          for (const reg of i.reads ?? []) {
+            if (written.has(reg) || !/^v[0-7]$/.test(reg)) continue;
+            if (i.ops?.some(o => o.text === 's' + reg[1])) floats.add(Number(reg[1]));
+            else mixed = true;
+          }
+          for (const reg of i.writes ?? []) written.add(reg);
+        }
+        if (mixed || (floats.size && (args.length || !leaf ||
+            ![...floats].sort().every((n, i) => n === i)))) continue;
+        const arity = onlyRet ? 1 : args.length + floats.size;
+        if ((arity || (leaf && written.has('x0') && !m.instructions.some(i => i.reads?.includes('sp')))) &&
+            (!proto || proto.params?.length === arity)) {
+          entries[target.toString()] = { arity, fp:floats.size !== 0 };
+        }
+      }
+    }
+    return entries;
+  }
 
   const isCxxMangledSymbol = (sym) =>
     typeof sym === 'string' && (/^_?_Z/.test(sym) || sym.startsWith('?'));
@@ -2519,7 +2617,10 @@ export function createAppAnalysisQueryAdapter(app) {
       const symbolBounds = symbolBoundsForDecompile(app?.symbols);
       const dwarfLinkedGpCalls = storageDisplay && startPatchSize === 0
         ? linkedDwarfCallEvidence(app, address, result.value.model.instructions) : null;
+      const callInputs = storageDisplay && startPatchSize === 0
+        ? await linkedCallInputs(result.value.model, options.signal) : null;
       const projection = await decompileOffThread(result.value.model, {
+        ...(callInputs ? { linkedCallInputs:callInputs } : {}),
         ...imageOptions,
         ...archOptions,
         ...decompilerOptionsFromQuery(options),
@@ -2528,7 +2629,7 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
         name:address == null ? null : app?.symbols?.nameAt?.(address),
         addr:address,
-        symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null,
+        symbolFor:(a)=>localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a)??null,
         ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
         ...(app?.notes ? { notes: app.notes } : {}),
@@ -2548,7 +2649,15 @@ export function createAppAnalysisQueryAdapter(app) {
         rebuiltDecompilerByCached.set(cachedDecompiler, { ...rebuildCacheMeta, projection });
       }
       if (localProjection && !localProjection.stillCurrent()) return unsupported(id, 'macho-object-relocations-unapplied');
-      const publishedResult = publish(projection, result.status?.completeness, functionStatus);
+      if (localProjection?.imports.size) {
+        if (!projection?.pseudocode || [...localProjection.imports].some(([token, symbol]) =>
+          !new RegExp('\\b_*' + symbol.slice(1) + '\\s*\\(').test(projection.pseudocode) ||
+          projection.pseudocode.toLowerCase().includes(token.toString(16)))) {
+          return unsupported(id, 'macho-object-relocations-unapplied');
+        }
+        functionStatus.reason = 'macho-object-symbolic-imports';
+      }
+      const publishedResult = publish(projection, localProjection?.imports.size ? 'partial' : result.status?.completeness, functionStatus);
       if (!patchChangedDuringAwait && cacheKey && decCache) {
         if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
         decCache.set(cacheKey, publishedResult);

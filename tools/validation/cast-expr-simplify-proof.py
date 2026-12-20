@@ -306,6 +306,38 @@ static void probe_neg_offset() {
   }
 }
 
+// REG-ADDS-W-GE: run the real expression builder and C printer.
+static void probe_adds() {
+  static uint8_t out[262144], scratch[262144];
+  for (unsigned cc = 10; cc <= 11; ++cc) {
+    hex::Arena oa, sa;
+    oa.init_fixed(out, sizeof(out)); sa.init_fixed(scratch, sizeof(scratch));
+    IrInst ins[8]{};
+    for (unsigned i=0; i<5; ++i) {
+      ins[i].src0 = ins[i].src1 = ins[i].src2 = ins[i].mem_token = kNoVal;
+      ins[i].op = OP_PARAM; ins[i].reg_class = REG_CLASS_GP;
+      ins[i].slot = i; ins[i].width = 64; ins[i].pc = 0x1000 + i*4;
+    }
+    ins[4].op = OP_FLAG_ADD; ins[4].reg_class = REG_CLASS_FLAGS;
+    ins[4].width = 32; ins[4].src0 = 0; ins[4].src1 = 1;
+    ins[5] = ins[3]; ins[5].op = OP_SELECT; ins[5].src0 = 4;
+    ins[5].src1 = 2; ins[5].src2 = 3; ins[5].subop = cc;
+    uint32_t count = 6;
+    BlockTerm t{}; t.op = TERM_RET; t.val = 5; t.pc = 0x1040;
+    const uint64_t addr = 0x1000;
+    IrCBackendInput it{};
+    it.insts = ins; it.io_inst_count = &count; it.inst_cap = 8;
+    it.block_terms = &t; it.block_count = 1; it.block_addrs = &addr;
+    IrCBackendConfig cfg{}; cfg.display_abi_gaps = true; cfg.ret_type = CType::u(64);
+    cfg.printer.emit_function_header = true; cfg.printer.elide_redundant_casts = true;
+    const auto r = run_ir_c_backend(oa, sa, it, cfg);
+    const char* ret = r.ok && r.printed.ok ? strstr(r.printed.text, "return ") : nullptr;
+    const char* end = ret ? strchr(ret, ';') : nullptr;
+    if (!end) { fprintf(stderr, "ADDS output missing"); return; }
+    printf("ADDS %u | %.*s\n", cc, (int)(end-ret-7), ret+7);
+  }
+}
+
 static void probe_ccmp_cset() {
   static uint8_t out_mem[256 * 1024], scr_mem[256 * 1024];
   // Full condition pair, immediate, select polarity, and independent width
@@ -371,6 +403,7 @@ static void probe_ccmp_cset() {
 }
 
 int main() {
+  probe_adds();
   probe_ccmp_cset();
   probe_cast_collapse();
   probe_shift_sext();
@@ -471,6 +504,7 @@ def run_production_probe() -> tuple[
     sext_obs: list[tuple[int, int, int, bool, int]] = []
     negoff_obs: list[tuple[int, str, int, str]] = []
 
+    prove_adds_projection([line for line in run.stdout.splitlines() if line.startswith("ADDS ")])
     ccmp_obs = []
     for line in run.stdout.splitlines():
         if line.startswith("CCMP "):
@@ -489,6 +523,29 @@ def run_production_probe() -> tuple[
             negoff_obs.append((int(parts[1]), parts[2], int(parts[3]), expr.strip()))
 
     return cast_obs, sext_obs, negoff_obs, ccmp_obs
+
+
+def prove_adds_projection(lines):
+    checks = []
+    for cc, op, pred, line in zip((10, 11), (">=", "<"), ("bvsge", "bvslt"), lines, strict=True):
+        expected = f"ADDS {cc} | (int64_t)(int32_t)a1 + (int64_t)(int32_t)a2 {op} 0 ? a3 : a4"
+        if line != expected:
+            raise AssertionError(f"Unexpected ADDS predicate: {line}")
+        checks.append((f"ADDS_{cc}", f"""
+(declare-const x (_ BitVec 64))
+(declare-const y (_ BitVec 64))
+(define-fun a () (_ BitVec 32) ((_ extract 31 0) x))
+(define-fun b () (_ BitVec 32) ((_ extract 31 0) y))
+(define-fun sign ((v (_ BitVec 32))) Bool (bvslt v (_ bv0 32)))
+(define-fun n () Bool (sign (bvadd a b)))
+(define-fun v () Bool (and (= (sign a) (sign b)) (distinct n (sign a))))
+(define-fun sum () (_ BitVec 64) (bvadd ((_ sign_extend 32) a) ((_ sign_extend 32) b)))
+(assert (or (bvslt sum (_ bv18446744069414584320 64)) (bvsgt sum (_ bv4294967294 64))
+            (distinct ({"=" if cc == 10 else "distinct"} n v) ({pred} sum (_ bv0 64)))))
+"""))
+    if run_z3_batch(checks) != ["unsat", "unsat"]:
+        raise AssertionError("ADDS predicate or widened bound not proved")
+    print("ADDS GE/LT: both emitted signed predicates proved")
 
 
 def prove_ccmp_projection(observations):

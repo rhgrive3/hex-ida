@@ -676,6 +676,19 @@ async function readObjectRelocationsForSlice(info, offset, size) {
           const secEnd = sec.addr + sec.size;
           if (target >= sec.addr && target + 4n <= secEnd) r.localTarget = target;
         }
+        // REG-OBJECT-DISPLAY (#10101): nlist identity matters. A common
+        // symbol or a coalescible definition is not an undefined import.
+        if (info.is64 && info.isArm64 && r.extern && r.length === 2 && r.symbol && trustedLocalSymbols) {
+          const { types, sects, values } = trustedLocalSymbols;
+          if (r.type === 2 && types[i] === 1 && sects[i] === 0 && values[i] === 0n)
+            r.undefinedImport = true;
+          const owner = allSections[sects[i] - 1];
+          if ((r.type === 3 || r.type === 4) && types[i] === 0x0e && owner?.validMapping &&
+              owner.segment === '__TEXT' && owner.name === '__cstring' && owner.cstrings &&
+              !owner.zerofill && !owner.exec && !owner.nreloc &&
+              values[i] >= owner.addr && values[i] < owner.addr + owner.size)
+            r.stringTarget = values[i];
+        }
         relocations.push(r);
       }
     } catch { info.objectRelocationsComplete = false; }

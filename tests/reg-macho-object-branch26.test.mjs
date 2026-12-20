@@ -432,6 +432,8 @@ test('REG-MACHO-OBJECT-BRANCH26: mismatched page forms stay opaque and expose no
   const view = await invoke('decompile_function', { name:'_make_buf', style:'relocations' });
   assert.ok(!view.error, view.error);
   assert.equal(view.completeness, 'partial');
+  const symbolic = await invoke('decompile_function', { name:'_make_buf', style:'ida' });
+  assert.match(symbolic.error, /macho-object-relocations-unapplied/);
   assert.match(view.code, /^0x4c: adr <relocation pending>/m);
   assert.match(view.code, /^0x50: add <relocation pending>/m);
   for (const row of view.relocations) assert.equal(row.targetAddress, null);
@@ -458,4 +460,24 @@ test('REG-MACHO-OBJECT-BRANCH26: page registers follow encoding and a provisiona
     assert.equal(pageOff?.targetAddress, null);
     assert.equal(pageOff?.mnemonic, 'add');
   }
+});
+
+test('REG-OBJECT-DISPLAY: import names are symbolic and never change raw bytes or raw eligibility', async t => {
+  const ext = await runFixture(t, 'external.o');
+  const before = Buffer.from(ext.session.bytes);
+  const view = await ext.invoke('decompile_function', { name:'_known_call_probe', style:'ida' });
+  assert.ok(!view.error, view.error);
+  assert.equal(view.representation, 'symbolic-pseudocode');
+  assert.equal(view.completeness, 'partial');
+  assert.match(view.code, /strlen\(/);
+  assert.doesNotMatch(view.code, /sub_[\da-f]+|0x40000/i);
+  assert.match((await ext.decompile('_known_call_probe')).error, /macho-object-relocations-unapplied/);
+  assert.deepEqual(Buffer.from(ext.session.bytes), before);
+  const copy = await ext.invoke('decompile_function', { name:'_make_buf', style:'ida' });
+  assert.ok(!copy.error, copy.error);
+  assert.equal(copy.representation, 'symbolic-pseudocode');
+  assert.match(copy.code, /malloc\(/);
+  assert.match(copy.code, /memcpy\(/);
+  const branch = await ext.invoke('decompile_function', { name:'_branch_only_probe', style:'ida' });
+  assert.match(branch.error, /macho-object-relocations-unapplied/);
 });

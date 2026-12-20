@@ -1,3 +1,4 @@
+// @ts-check
 /** Exact ELF string references for display; never transform re-executable C. */
 import { cStringLiteral, decodeCString, MAX_STRING_BYTES } from './string-literals.js';
 import { scanLineCodeState } from './wasm-user-overlay.js';
@@ -50,11 +51,11 @@ function overlapLookup(spans) {
 }
 
 function verifiedString(image, bytes, hit, address, conflicts) {
-  if (!hit) return null;
+  if (hit === null) return null;
   const matching = image.sections.filter(s => s.perms.read && spanOverlaps(s, address, address + 1n));
   if (matching.length !== 1) return null;
   const [s] = matching;
-  if (!RO_DATA.test(s.name) || s.name !== hit.section || s.type !== 1 ||
+  if (!RO_DATA.test(s.name) || (hit && s.name !== hit.section) || s.type !== 1 ||
       s.source !== 'section-header' || s.perms.write || s.perms.execute) return null;
   const within = address - s.address;
   const fileStart = s.fileOffset + within;
@@ -65,7 +66,7 @@ function verifiedString(image, bytes, hit, address, conflicts) {
   const decoded = decodeCString(data);
   if (!decoded) return null;
   // String searches index printable runs; a C format string can end in a newline.
-  if (decoded !== hit.text && decoded.replace(/[\r\n\t]+$/, '') !== hit.text) return null;
+  if (hit && decoded !== hit.text && decoded.replace(/[\r\n\t]+$/, '') !== hit.text) return null;
   const end = address + BigInt(data.indexOf(0) + 1);
   if (end > s.address + s.size || image.sections.some(other =>
     other !== s && other.perms.read && spanOverlaps(other, address, end))) return null;
@@ -116,6 +117,9 @@ function lookupFor(image, bytes, strings) {
   const overlapsConflict = overlapLookup(conflicts);
   const lookup = {
     bytes, strings, imports, byAddress, overlapsRelocation:overlapLookup(relocations),
+    // Short strings ("one", "two") may be below the search index cutoff.
+    // Only a checked relative table supplies independent address evidence.
+    tableStringAt: address => verifiedString(image, bytes, byAddress.get(address), address, overlapsConflict),
     stringAt: (address) => {
       if (!byAddress.has(address)) return null;
       if (!verified.has(address)) verified.set(address, verifiedString(image, bytes, byAddress.get(address), address, overlapsConflict));
@@ -135,7 +139,7 @@ function boundedStringTable(read, root, aliasOffset, image, bytes, lookup) {
   const m = TABLE_BASE.exec(root);
   const baseVA = m ? BigInt('0x' + m[1]) : null;
   const masked = read.variable != null;
-  const off = masked ? read.offset : read.index * 8n;
+  const off = masked ? BigInt(read.offset) : BigInt(read.index) * 8n;
   const aliasesMatch = read.base !== root;
   // The generated backing identifier itself points before the ELF object
   // when its reconstructed array has a nonzero alignment prefix.
@@ -153,8 +157,8 @@ function boundedStringTable(read, root, aliasOffset, image, bytes, lookup) {
   if (aliasesMatch && (baseVA == null ||
       aliasOffset !== address - baseVA + (baseVA & 15n))) return null;
   if (baseAddress == null && masked && off !== 0n) return null;
-  if (baseAddress != null && (baseAddress - address) % 8n !== 0n) return null;
-  const index = baseAddress != null ? (baseAddress - address) / 8n : read.index;
+  if (baseAddress != null && (baseAddress - BigInt(address)) % 8n !== 0n) return null;
+  const index = baseAddress != null ? (baseAddress - BigInt(address)) / 8n : read.index;
   if (index < 0n || index >= size / 8n || (masked && read.index >= size / 8n)) return null;
 
   const end = address + size;
@@ -193,6 +197,50 @@ function boundedStringTable(read, root, aliasOffset, image, bytes, lookup) {
       name + ' @ 0x' + address.toString(16) + ' ' + notes.join('; '),
     declaration:'static const uint64_t ' + name + '[' + values.length + '] = { ' + values.join(', ') + ' };',
   };
+}
+
+// REG-ELF-REL32-STRINGS (#10101). Clang can lower a guarded string
+// lookup to base + sign_extend_32(table[i]). The linker may remove even
+// the table symbol. Require the complete unsigned bound and check every
+// slot in the same immutable file mapping before projecting the array.
+function relativeStrings(lines, i, roots, image, bytes, lookup) {
+  const read = /^(\s*)return \(uint64_t\)(unk_([0-9a-fA-F]{1,16})) \+ \*\(int32_t \*\)\(\(uint64_t\)\2 \+ 4ULL \* (a\d+)\);$/.exec(lines[i]);
+  if (!read || !roots.has(read[2]) || image.metadata.type !== 2 || image.endian !== 'little') return null;
+  const [, indent, base, hex, arg] = read;
+  const guard = /^\s*if \( (a\d+) > ([0-9]|1[0-5]) \)$/.exec(lines[i-2]);
+  const fallback = /^\s*return \(uint64_t\)(unk_([0-9a-fA-F]{1,16})) \+ ([1-9]\d{0,4});$/.exec(lines[i-1]);
+  if (!guard || guard[1] !== arg || !fallback || !roots.has(fallback[1]) ||
+      lines[i-3] !== '{' || !lines[i-4]?.endsWith('(uint32_t ' + arg + ')') || lines[i+1] !== '}') return null;
+  const count = Number(guard[2]) + 1;
+  const start = BigInt('0x'+hex), end = start + BigInt(4*count);
+  const other = BigInt('0x'+fallback[2]) + BigInt(fallback[3]);
+  const defaultText = lookup.stringAt(other);
+  if (defaultText == null || (start & 3n) || lookup.overlapsRelocation(start, end)) return null;
+  const sections = image.sections.filter(s => s.perms.read && spanOverlaps(s, start, end));
+  const loads = image.segments.filter(s => s.source === 'PT_LOAD' && spanOverlaps(s, start, end));
+  const [s] = sections, [load] = loads;
+  if (sections.length !== 1 || loads.length !== 1 || s.source !== 'section-header' ||
+      !RO_DATA.test(s.name) || s.type !== 1 || s.perms.write || s.perms.execute ||
+      start < s.address || end > s.address+s.size || end > s.address+s.fileSize ||
+      !load.perms.read || load.perms.write || start < load.address || end > load.address+load.fileSize ||
+      end > load.address+load.size || s.fileOffset-s.address !== load.fileOffset-load.address ||
+      end-s.address+s.fileOffset > BigInt(bytes.length)) return null;
+  const offset = Number(start-s.address+s.fileOffset);
+  const view = new DataView(bytes.buffer, bytes.byteOffset+offset, count*4);
+  const texts = [];
+  for (let k=0; k<count; ++k) {
+    const target = start + BigInt(view.getInt32(4*k, true));
+    if (target >= start && target < end) return null;
+    const text = lookup.tableStringAt(target);
+    if (text == null) return null;
+    texts.push(cStringLiteral(text));
+  }
+  const name = 'strings_' + hex;
+  if (lines.some(l => l.includes(name))) return null;
+  return { signature:lines[i-4], roots:[roots.get(base), roots.get(fallback[1])],
+    declaration:'static const char *const ' + name + '[] = { ' + texts.join(', ') + ' }; // relative table @ 0x' + hex,
+    fallback:indent + '    return ' + cStringLiteral(defaultText) + '; // string @ 0x' + other.toString(16),
+    result:indent + 'return ' + name + '[' + arg + '];' };
 }
 
 // Split only top-level call arguments, not casts, subscripts or literals.
@@ -334,7 +382,7 @@ function boundedReadonlyCopy(read, root, group, aliasOffset, image, bytes, looku
 // Only recognize complete operands from the IR v2 printer; "unk_N + runtime
 // offset", memory operations, and unmatched/ambiguous VAs keep their backing.
 // Regression: tests/hex-ida-mcp.test.mjs.
-export function projectElfStringDisplay(code, { image, bytes, strings }) {
+export function projectElfStringDisplay(code, { image, bytes, strings, textConsumers }) {
   if (image?.format !== 'elf' || image.arch !== 'arm64' || image.bits !== 64 ||
       (image.metadata.type !== 2 && image.metadata.type !== 3) ||
       image.metadata.programDynamicPartial === true || image.metadata.elfMetadata?.complete === false ||
@@ -380,6 +428,8 @@ export function projectElfStringDisplay(code, { image, bytes, strings }) {
   const lookup = lookupFor(image, bytes, strings);
   const { imports, stringAt } = lookup;
   const tableReads = [];
+  const codeLines = code.includes('4ULL *') ? lines.slice() : null;
+  let relative = null;
   const touched = new Set();
   const checked = new Set();
   const state = { inBlockComment:false };
@@ -397,6 +447,27 @@ export function projectElfStringDisplay(code, { image, bytes, strings }) {
       continue;
     }
     if (!inBody) continue;
+    if (codeLines && !relative && mask.includes('4ULL *') && line === mask) {
+      relative = relativeStrings(codeLines, i, rootFor, image, bytes, lookup);
+      if (relative) {
+        for (const root of relative.roots) touched.add(root);
+        lines[i-1] = relative.fallback;
+        lines[i] = relative.result;
+        continue;
+      }
+    }
+    // REG-ELF-Q-COPY: a single Q load/store preserves exactly 16 bytes,
+    // including NUL. Never manufacture padding from a shorter string.
+    const q = line === mask && /^(\s*)__hex_a64_store_q\((\(void \*\)\(\(uint64_t\)\w+ \+ \d+\)), __hex_a64_load_q\(\(void \*\)\(\(uint64_t\)(unk_([a-fA-F0-9]{1,16})) \+ (\d{1,5})\)\)\);$/.exec(mask);
+    if (q && rootFor.has(q[3])) {
+      const va = BigInt('0x'+q[4]) + BigInt(q[5]);
+      const text = stringAt(va);
+      if (text && /^[ -~]{15}$/.test(text)) {
+        lines[i] = q[1] + '__builtin_memcpy(' + q[2] + ', ' + cStringLiteral(text) + ', 16); // source @ 0x' + va.toString(16);
+        touched.add(rootFor.get(q[3]));
+        continue;
+      }
+    }
     const indexed = TABLE_CONST.exec(mask);
     const masked = indexed ? null : TABLE_MASK.exec(mask);
     const tableBase = indexed?.[1] ?? masked?.[1];
@@ -446,13 +517,13 @@ export function projectElfStringDisplay(code, { image, bytes, strings }) {
       }
       return rewriteExact(lo, hi, literal);
     };
-    const call = /^\s*(?:return\s+)?([A-Za-z_]\w*)\s*\(/.exec(mask);
+    const call = /^\s*(?:return\s+|[A-Za-z_]\w*\s*=\s*)?([A-Za-z_]\w*)\s*\(/.exec(mask);
     if (call && !NONCALLS.has(call[1]) && /;\s*$/.test(mask)) {
       const argv = callOperands(mask, call[0].length);
       const at = call[1] === 'memcpy' && argv.length === 3 ? 1 : 0;
       if (argv[at]) {
         const [lo, hi] = argv[at];
-        const importedText = at === 0 && imports.has(call[1]);
+        const importedText = at === 0 && (imports.has(call[1]) || textConsumers?.has(call[1]));
         lines[i] = line.slice(0, lo) + rewriteOperand(lo, hi, importedText) + line.slice(hi);
       }
     } else {
@@ -513,5 +584,11 @@ export function projectElfStringDisplay(code, { image, bytes, strings }) {
       }
     }
   }
-  return lines.filter((_, i) => !hide.has(i)).join('\n');
+  const output = lines.filter((_, i) => !hide.has(i));
+  if (relative) {
+    const sig = output.indexOf(relative.signature);
+    if (sig >= 0) output[sig] = output[sig].replace(/^int64_t /, 'const char *');
+    output.unshift(relative.declaration);
+  }
+  return output.join('\n');
 }

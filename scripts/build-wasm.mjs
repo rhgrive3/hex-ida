@@ -550,10 +550,17 @@ function buildHexEngineUnified(tmpDir) {
   // the 4 MiB limit checked by wave3-wasm-engine-bridge.test.mjs. Limit
   // inlining in the C printer while preserving link order in both modes.
   const split = TOOL_ENV.HEX_CI_CCACHE === '1' && TOOL_ENV.HEX_CI_SPLIT_WASM === '1';
-  const printer = path.join(ROOT, 'cpp/src/decompiler/ir/c_printer.cpp');
+  // REG-ADDS-W-GE (#10101): Clang 19.1.7 + Binaryen 108 already
+  // produced 4,220,632 bytes before the new display predicates. Keep
+  // the same hard budget and limit inlining across the C output passes.
+  const sizeOptimized = new Set([
+    'cpp/src/decompiler/ir/c_printer.cpp',
+    'cpp/src/decompiler/ir/ir_c_backend.cpp',
+    'cpp/src/decompiler/ida_style_opt.cpp',
+  ].map(file => path.join(ROOT, file)));
   const inputs = srcs.map((source, index) => {
-    if (!split && source !== printer) return source;
-    const flags = source === printer
+    if (!split && !sizeOptimized.has(source)) return source;
+    const flags = sizeOptimized.has(source)
       ? compileFlags.map(flag => flag === '-O3' ? '-Os' : flag)
       : compileFlags;
     const object = path.join(tmpDir, `hex-unified-${index}.o`);

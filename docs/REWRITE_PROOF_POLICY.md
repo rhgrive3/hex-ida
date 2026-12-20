@@ -10,6 +10,15 @@ is sound. A solver timeout or unknown is a failure, not a pass.
 
 ## Initial proof coverage
 
+- #10101, `REG-ADDS-W-GE`. With a single local flags use and GP
+  parameter or phi operands, the display backend projects 32-bit ADDS
+  GE/LT as the sign of the sum of two sign-extended words. The sum fits
+  in a signed 64-bit value. At INT32_MAX + 1, N and V are both one,
+  so a signed test of the wrapped word would choose the wrong arm.
+  `cast-expr-simplify-proof.py` checks both actual printer expressions,
+  proves their bounds and compares them to architectural N and V for
+  all input words. The selected W value still wraps before ASR.
+
 - #10026: unsigned IR direct 32-bit multiply/shift, 32-bit add-fixup,
   64-bit UMULH, signed 32-bit and 64-bit high product with sign correction. The full-domain endpoint criterion replaces sample-only
   checks; the solver checks the affine residual lemma and representative

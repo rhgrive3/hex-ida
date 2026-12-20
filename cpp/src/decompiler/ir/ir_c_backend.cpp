@@ -3516,6 +3516,32 @@ struct LoweringCtx {
       if (unhandled_op_count) ++*unhandled_op_count;
       return constant(0u);
     }
+    // REG-ADDS-W-GE (#10101): search uses ADDS W; CINC LT; ASR.
+    // INT_MAX+1 sets both N and V. Comparing the wrapped sum with zero
+    // would increment the wrong arm. Widen both signed words before adding,
+    // leaving the selected W result and its wrap/shift alone. See the
+    // production probe and whole-domain proof in cast-expr-simplify-proof.py.
+    const auto& flags_def = insts[id];
+    if (display_abi_gaps && (cond == 10u || cond == 11u) &&
+        flags_def.op == OP_FLAG_ADD && flags_def.width == 32u &&
+        flags_def.reg_class == REG_CLASS_FLAGS && flags_def.block == blk &&
+        !flags_def.dead && value_uses && value_uses[id] == 1u) {
+      auto signed_word = [&](uint32_t src) -> CExpr* {
+        if (src >= id || insts[src].dead || insts[src].reg_class != REG_CLASS_GP ||
+            (insts[src].op != OP_PARAM && insts[src].op != OP_PHI)) return nullptr;
+        CExpr* e = build_val_expr(src, depth + 1u);
+        if (!e || e->type.ptr_depth || (e->type.kind != CTYPE_INT && e->type.kind != CTYPE_UINT))
+          return nullptr;
+        return required_cast(CType::i(64u), required_cast(CType::i(32u), e, pc, blk), pc, blk);
+      };
+      CExpr* lhs = signed_word(flags_def.src0);
+      CExpr* rhs = signed_word(flags_def.src1);
+      if (lhs && rhs) {
+        CExpr* sum = builder->make_binary(CBIN_ADD, lhs, rhs, CType::i(64u), pc, blk);
+        return builder->make_compare(cond == 10u ? CCMP_GE : CCMP_LT, sum,
+            builder->make_const_int(0u, CType::i(64u), true, false, pc, blk), pc, blk);
+      }
+    }
     if (insts[id].op == OP_SELECT) {
       const IrInst& sel = insts[id];
       CExpr* outer_cond = build_nzcv_condition(sel.src0, sel.subop, pc, blk, depth + 1u);

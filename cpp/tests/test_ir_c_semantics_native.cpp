@@ -573,6 +573,19 @@ uint64_t __hex_bfm64(uint64_t d, uint64_t n, unsigned r, unsigned s) {
     return UINT64_C(0x5566778899aabbcc);
 }
 )c";
+  // REG-ADDS-W-GE: signed binary search with two loop-carried operands.
+  // Preserve W wrap on the result, widen only the NZCV condition.
+  const uint32_t search_words[] = {
+    0x71000429, 0x540001cb, 0x2a1f03ea, 0x2b0a0128, 0x1a88a508, 0x13017d08,
+    0xb868d80b, 0x6b02017f, 0x54000100, 0x5100050c, 0x6b02017f, 0x1a88a54a,
+    0x1a8cb129, 0x6b09015f, 0x54fffead, 0x12800008, 0x2a0803e0, 0xd65f03c0,
+  };
+  const auto midpoint = decompile(search_words, "signed_search");
+  assert(midpoint.find("43605") == std::string::npos);
+  assert(midpoint.find(">= 0") != std::string::npos);
+  const auto strict_midpoint = decompile(search_words, "strict_search", true, nullptr, nullptr,
+                                         IrV2OutputIntent::Recompile);
+  assert(strict_midpoint.find("43605") != std::string::npos);
   text += check_ccmp_display_conjunction();
   text += sdiv10_c;
   text += smod3_c;
