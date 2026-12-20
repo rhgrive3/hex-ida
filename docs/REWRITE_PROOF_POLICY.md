@@ -28,6 +28,17 @@ is sound. A solver timeout or unknown is a failure, not a pass.
   Removing either SSA identity condition makes its symbolic implication fail
   and admits an invalid native witness. This is not a proof of the entire
   IR extractor, textual parser, or other matcher shapes.
+- `HEX-CCMP-DISPLAY-CSET`: only Display mode, one 0/1 select reader of width 32 and
+  two same-block integer SUB flag producers over pure GP operands. The stage
+  uses the same matcher when removing the numeric temporary and when lowering
+  the comparison. The cast/expression proof probes actual native output for
+  all 12,800 direct input witnesses (both 32/64-bit compare widths, 10×10
+  relational conditions, all 16 immediate flag words, both 0/1 polarities).
+  It checks emitted operand identities/casts, compares the false-arm choice
+  to architectural NZCV, and uses Z3 to prove all 20 distinct typed
+  comparisons and both boolean compositions. Arithmetic, numeric flag uses,
+  nonrelational conditions, FP, chained CCMP and strict recompilation do not
+  use this display projection.
 - Not yet covered generally: textual parser/matcher provenance, other modulo
   shapes, and other matcher widths/extension provenance.
   Do not claim universal decompiler equivalence from this proof.

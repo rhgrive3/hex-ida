@@ -32,6 +32,11 @@ Covers:
        `(orig_op, c)` mod 2^w in Z3, and the full range k in [1, 0x100000] is
        universally proved in Z3.
 
+  4. Display-only conditional-compare/CSET projection: check every emitted
+     comparison over the finite width/condition/immediate/polarity matrix
+     against architectural NZCV semantics and prove its typed comparison
+     over the entire operand domain. No assumed source C argument types.
+
 Usage:
   python3 tools/validation/cast-expr-simplify-proof.py
 """
@@ -301,7 +306,72 @@ static void probe_neg_offset() {
   }
 }
 
+static void probe_ccmp_cset() {
+  static uint8_t out_mem[256 * 1024], scr_mem[256 * 1024];
+  // Full condition pair, immediate, select polarity, and independent width
+  // combinations for exactly the pure-input display matcher.
+  const uint8_t conditions[] = {0, 1, 2, 3, 8, 9, 10, 11, 12, 13};
+  const uint8_t widths[] = {32, 64};
+  for (uint8_t gwidth : widths) for (uint8_t hwidth : widths)
+  for (uint8_t gate : conditions) for (uint8_t hit : conditions)
+  for (uint8_t imm = 0; imm < 16; ++imm) for (uint8_t polarity = 0; polarity < 2; ++polarity) {
+    hex::Arena oa, sa;
+    oa.init_fixed(out_mem, sizeof(out_mem));
+    sa.init_fixed(scr_mem, sizeof(scr_mem));
+    IrInst ins[12]{};
+    for (uint32_t i = 0; i < 11u; ++i) {
+      ins[i].src0 = ins[i].src1 = ins[i].src2 = ins[i].mem_token = kNoVal;
+      ins[i].block = 0;
+      ins[i].reg_class = REG_CLASS_GP;
+      ins[i].width = 32;
+      ins[i].pc = 0x1000u + i*4u;
+    }
+    for (uint8_t i = 0; i < 4; ++i) {
+      ins[i].op = OP_PARAM;
+      ins[i].slot = i;
+      ins[i].width = 64;
+    }
+    ins[4].op = ins[5].op = OP_FLAG_SUB;
+    ins[4].reg_class = ins[5].reg_class = REG_CLASS_FLAGS;
+    ins[4].width = gwidth; ins[5].width = hwidth;
+    ins[4].src0 = 0; ins[4].src1 = 1; ins[5].src0 = 2; ins[5].src1 = 3;
+    ins[6].op = OP_CONST; ins[6].imm = imm;
+    ins[7].op = OP_FLAG_CCMP; ins[7].reg_class = REG_CLASS_FLAGS;
+    ins[7].src0 = 4; ins[7].src1 = 5; ins[7].src2 = 6; ins[7].subop = gate;
+    ins[8].op = OP_CONST; ins[8].imm = polarity;
+    ins[9].op = OP_CONST; ins[9].imm = 1 - polarity;
+    ins[10].op = OP_SELECT; ins[10].src0 = 7; ins[10].src1 = 8; ins[10].src2 = 9;
+    ins[10].subop = hit;
+    uint32_t count = 11;
+    BlockTerm t{};
+    t.op = TERM_RET; t.val = 10; t.pc = 0x1040;
+    const uint64_t addr = 0x1000;
+    IrCBackendInput it{};
+    it.insts = ins; it.io_inst_count = &count; it.inst_cap = 12;
+    it.block_terms = &t; it.block_count = 1; it.entry_block = 0; it.block_addrs = &addr;
+    IrCBackendConfig cfg{};
+    cfg.display_abi_gaps = true;
+    cfg.ret_type = CType::u(32);
+    cfg.printer.emit_function_header = true;
+    cfg.printer.elide_redundant_casts = true;
+    const auto r = run_ir_c_backend(oa, sa, it, cfg);
+    const char* text = r.ok && r.printed.ok ? r.printed.text : nullptr;
+    const char* params = text ? strstr(text,
+        "uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)") : nullptr;
+    const char* ret = params ? strstr(params, "return ") : nullptr;
+    const char* end = ret ? strchr(ret, ';') : nullptr;
+    if (!ret || !end) {
+      fprintf(stderr, "CCMP production projection disappeared (%u %u %u %u %u %u)\n",
+              gwidth, hwidth, gate, hit, imm, polarity);
+      return;
+    }
+    printf("CCMP %u %u %u %u %u %u | %.*s\n", gwidth, hwidth, gate, hit, imm, polarity,
+           (int)(end - ret - 7), ret + 7);
+  }
+}
+
 int main() {
+  probe_ccmp_cset();
   probe_cast_collapse();
   probe_shift_sext();
   probe_neg_offset();
@@ -357,6 +427,7 @@ def run_production_probe() -> tuple[
     dict[tuple[int, int, int, int, int, int], bool],
     list[tuple[int, int, int, bool, int]],
     list[tuple[int, str, int, str]],
+    list[tuple[tuple[int, ...], str]],
 ]:
     cxx = resolve_cxx()
     prod_sources = [
@@ -400,8 +471,12 @@ def run_production_probe() -> tuple[
     sext_obs: list[tuple[int, int, int, bool, int]] = []
     negoff_obs: list[tuple[int, str, int, str]] = []
 
+    ccmp_obs = []
     for line in run.stdout.splitlines():
-        if line.startswith("CAST "):
+        if line.startswith("CCMP "):
+            left, expr = line.split(" | ", 1)
+            ccmp_obs.append((tuple(int(x) for x in left.split()[1:]), expr))
+        elif line.startswith("CAST "):
             parts = line.split()
             key = tuple(int(x) for x in parts[1:7])
             cast_obs[key] = (int(parts[7]) == 1)
@@ -413,7 +488,91 @@ def run_production_probe() -> tuple[
             parts = left.split()
             negoff_obs.append((int(parts[1]), parts[2], int(parts[3]), expr.strip()))
 
-    return cast_obs, sext_obs, negoff_obs
+    return cast_obs, sext_obs, negoff_obs, ccmp_obs
+
+
+def prove_ccmp_projection(observations):
+    # Independent A64 ConditionHolds; NZCV = N:8 Z:4 C:2 V:1. Check
+    # every actual display predicate, including fallback=1/0 and inversion
+    # of the select arms. Each distinct typed comparison emitted by the
+    # matcher is then proved against architectural SUB flags by Z3.
+    conds = (0, 1, 2, 3, 8, 9, 10, 11, 12, 13)
+    expected = {(ww, yw, gc, hc, imm, hi) for ww in (32, 64) for yw in (32, 64)
+                for gc in conds for hc in conds for imm in range(16) for hi in range(2)}
+    if len(observations) != len(expected):
+        raise AssertionError(f"CCMP probe cardinality {len(observations)}/{len(expected)}")
+    def holds(cc, nzcv):
+        n, z, c, v = (bool(nzcv & bit) for bit in (8, 4, 2, 1))
+        return {
+            0: z, 1: not z, 2: c, 3: not c,
+            8: c and not z, 9: not c or z, 10: n == v,
+            11: n != v, 12: not z and n == v, 13: z or n != v,
+        }[cc]
+
+    leaf = r"(?:\((u?int(?:32|64)_t)\))?a([1-4])\s*(==|!=|<=|>=|<|>)\s*(?:\((u?int(?:32|64)_t)\))?a([1-4])"
+    expr_re = re.compile(rf"\s*{leaf}\s*(&&|\|\|)\s*{leaf}\s*")
+    oracle = {
+        0: "z", 1: "(not z)", 2: "c", 3: "(not c)",
+        8: "(and c (not z))", 9: "(or (not c) z)", 10: "(= n v)",
+        11: "(distinct n v)", 12: "(and (not z) (= n v))",
+        13: "(or z (distinct n v))",
+    }
+    proof_set = set()
+    for key, text in observations:
+        if key not in expected:
+            raise AssertionError(f"Unexpected or repeated CCMP witness {key}")
+        expected.remove(key)
+        ww, yw, gc, hc, imm, hi = key
+        parsed = expr_re.fullmatch(text)
+        if not parsed:
+            raise AssertionError(f"CCMP packed or non-reference expression {key}: {text}")
+        lt, lx, op1, rt, rx, join, lt2, lx2, op2, rt2, rx2 = parsed.groups()
+        cc = hc ^ (hi == 0)
+        fallback = holds(cc, imm)
+        if (join == "||") != fallback:
+            raise AssertionError(f"CCMP wrong fallback {key}: {text}")
+        for width, c, op, lty, left, rty, right, expected_args in (
+                (ww, gc ^ fallback, op1, lt, lx, rt, rx, ("1", "2")),
+                (yw, cc, op2, lt2, lx2, rt2, rx2, ("3", "4"))):
+            # Uncast probe parameter declarations are uint64_t. Otherwise
+            # require both explicit comparison operands to admit the same
+            # width/signedness (avoid proving a guessed C promotion).
+            lty = lty or "uint64_t"
+            rty = rty or "uint64_t"
+            if (left, right) != expected_args or lty != rty or str(width) not in lty:
+                raise AssertionError(f"CCMP wrong SSA operand/type {key}: {text}")
+            proof_set.add((width, c, op, lty.startswith("int")))
+    assert not expected, f"Missing CCMP projection observations: {len(expected)}"
+
+    checks = [
+        (f"ccmp_composition_{fallback}", f"""
+(declare-const g Bool)
+(declare-const h Bool)
+(assert (distinct (ite g h {fallback}) {projection}))
+""")
+        for fallback, projection in (("false", "(and g h)"), ("true", "(or (not g) h)"))
+    ]
+    for w, cc, op, signed in sorted(proof_set):
+        smt_op = {"==": "=", "!=": "distinct"}.get(op)
+        if smt_op is None:
+            smt_op = "bv" + ("s" if signed else "u") + {
+                "<": "lt", "<=": "le", ">": "gt", ">=": "ge",
+            }[op]
+        body = f"""
+(declare-const a (_ BitVec {w}))
+(declare-const b (_ BitVec {w}))
+(define-fun d () (_ BitVec {w}) (bvsub a b))
+(define-fun n () Bool (= ((_ extract {w-1} {w-1}) d) #b1))
+(define-fun z () Bool (= d (_ bv0 {w})))
+(define-fun c () Bool (bvuge a b))
+(define-fun v () Bool (= ((_ extract {w-1} {w-1}) (bvand (bvxor a b) (bvxor a d))) #b1))
+(assert (distinct {oracle[cc]} ({smt_op} a b)))
+"""
+        checks.append((f"ccmp_w{w}_{cc}_{smt_op}", body))
+    for (label, _), result in zip(checks, run_z3_batch(checks), strict=True):
+        if result != "unsat":
+            raise AssertionError(f"CCMP emitted predicate disproved: {label}: {result}")
+    print(f"CCMP display proof: {len(observations)} production witnesses, {len(checks)} whole-domain UNSAT")
 
 
 def main() -> int:
@@ -422,7 +581,8 @@ def main() -> int:
     # ------------------------------------------------------------------
     # Step 1: Run actual production C++ matchers over finite domains
     # ------------------------------------------------------------------
-    cast_obs, sext_obs, negoff_obs = run_production_probe()
+    cast_obs, sext_obs, negoff_obs, ccmp_obs = run_production_probe()
+    prove_ccmp_projection(ccmp_obs)
     if len(cast_obs) != 1000:
         raise AssertionError(f"Expected 1000 cast observations from production CPrinter, got {len(cast_obs)}")
 

@@ -353,6 +353,52 @@ bool launch(const char* file, char* const argv[]) {
   int status = 0;
   return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+static std::string check_ccmp_display_conjunction() {
+  // Original simple signed and unsigned scalar forms, built by the same
+  // ARM64 decode/SSA/native emitter as the product. No source types supplied.
+  const uint32_t and32[] = {0x6b01001fu, 0x7a43b044u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t or32[] = {0x6b01001fu, 0x7a43a040u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t and64[] = {0xeb01001fu, 0xfa43b044u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t both_nz[] = {0x7100001fu, 0x7a401824u, 0x1a9f07e0u, 0xd65f03c0u};
+  // CCMN, N-only and chained CCMP are deliberately not admitted.
+  const uint32_t ccmn[] = {0x6b01001fu, 0x3a43b044u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t raw_sign[] = {0x6b01001fu, 0x7a43b044u, 0x1a9f57e0u, 0xd65f03c0u};
+  const uint32_t chained[] = {0x6b01001fu, 0x7a43b044u, 0x7a43c044u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t wide_cset[] = {0x6b01001fu, 0x7a43b044u, 0x9a9fd7e0u, 0xd65f03c0u};
+  // One CCMP also feeds a second CSET, or a conditional branch that
+  // selects between that CSET value and a separate returned constant.
+  const uint32_t shared[] = {0x6b01001fu, 0x7a43b044u, 0x1a9fd7e0u, 0x1a9f17e1u,
+                            0x4a010000u, 0xd65f03c0u};
+  const uint32_t shared_branch[] = {0x6b01001fu, 0x7a43b044u, 0x1a9fd7e0u, 0x54000040u,
+                                   0xd65f03c0u, 0x52800040u, 0xd65f03c0u};
+  const auto projected_and = decompile(and32, "ccmp_and32");
+  const auto projected_or = decompile(or32, "ccmp_or32");
+  const auto projected_wide = decompile(and64, "ccmp_and64");
+  const auto projected_nz = decompile(both_nz, "ccmp_both_nz");
+  auto has_only_boolean = [](const std::string& text, const char* op) {
+    assert(text.find(op) != std::string::npos);
+    assert(text.find(" >> ") == std::string::npos);
+    assert(text.find(" ? ") == std::string::npos);
+  };
+  has_only_boolean(projected_and, " && ");
+  has_only_boolean(projected_or, " || ");
+  has_only_boolean(projected_wide, " && ");
+  has_only_boolean(projected_nz, " && ");
+  for (const auto& other : {decompile(ccmn, "ccmp_add_flags"),
+                            decompile(raw_sign, "ccmp_raw_signed"),
+                            decompile(chained, "ccmp_chained"),
+                            decompile(wide_cset, "wide_cset"),
+                            decompile(shared, "ccmp_shared"),
+                            decompile(shared_branch, "ccmp_shared_branch"),
+                            decompile(and32, "ccmp_and32_strict", true, nullptr, nullptr,
+                                      IrV2OutputIntent::Recompile)}) {
+    assert(other.find(" >> ") != std::string::npos);
+    assert(other.find(" && ") == std::string::npos);
+    assert(other.find(" || ") == std::string::npos);
+  }
+  return projected_and + projected_or + projected_wide + projected_nz;
+}
+
 }  // namespace
 
 int main() {
@@ -527,6 +573,7 @@ uint64_t __hex_bfm64(uint64_t d, uint64_t n, unsigned r, unsigned s) {
     return UINT64_C(0x5566778899aabbcc);
 }
 )c";
+  text += check_ccmp_display_conjunction();
   text += sdiv10_c;
   text += smod3_c;
   text += sdiv10_lsr_c;
@@ -773,6 +820,19 @@ static int known_fp_join_ok(void) {
 }
 int main(void) {
     if (!known_fp_join_ok()) return 1;
+    // Exercise signed overflow boundaries, high bits ignored by W-register
+    // comparisons, and both truth values of each conditional producer.
+    const uint64_t nx[] = {0, 1, 0x7fffffffu, 0x80000000u, 0xffffffffu,
+                           UINT64_C(0x100000000), UINT64_C(0x7fffffffffffffff),
+                           UINT64_C(0x8000000000000000), UINT64_MAX};
+    for (unsigned i = 0; i < 9; ++i) for (unsigned j = 0; j < 9; ++j)
+    for (unsigned k = 0; k < 9; ++k) for (unsigned l = 0; l < 9; ++l) {
+        uint64_t a = nx[i], b = nx[j], c = nx[k], d = nx[l];
+        if (ccmp_and32(a,b,c,d) != ((int32_t)a < (int32_t)b && (int32_t)c > (int32_t)d) ||
+            ccmp_or32(a,b,c,d) != ((int32_t)a < (int32_t)b || (int32_t)c > (int32_t)d) ||
+            ccmp_and64(a,b,c,d) != ((int64_t)a < (int64_t)b && (int64_t)c > (int64_t)d) ||
+            ccmp_both_nz(a,b) != ((uint32_t)a != 0 && (uint32_t)b != 0)) return 1;
+    }
     const int32_t signed_values[] = {
         INT32_MIN, INT32_MIN + 1, -21, -20, -19, -10, -9, -4, -3, -2, -1, 0,
         1, 2, 3, 4, 9, 10, 11, 19, 20, 21, INT32_MAX - 1, INT32_MAX

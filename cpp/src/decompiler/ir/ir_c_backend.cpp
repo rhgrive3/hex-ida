@@ -151,6 +151,71 @@ static inline uint32_t follow_copies(const IrInst* insts, uint32_t inst_count, u
   return id;
 }
 
+// Bit i describes ConditionHolds(cc) for architectural NZCV word i.
+static constexpr uint16_t kConditionMasks[] = {
+    0xf0f0u, 0x0f0fu, 0xccccu, 0x3333u, 0xff00u, 0x00ffu, 0xaaaau,
+    0x5555u, 0x0c0cu, 0xf3f3u, 0xaa55u, 0x55aau, 0x0a05u, 0xf5fau
+};
+
+struct DisplayCcmpCset {
+  uint32_t flag = kNoVal;
+  FoldedCmp gate, hit;
+  bool fallback = false;
+};
+
+// HEX-CCMP-DISPLAY-CSET: CMP Wa,Wb; CCMP Wc,Wd,#4,LT; CSET Wd,GT
+// should display two comparisons, not a lookup of packed NZCV. Only one
+// boolean consumer can elide that flag's numeric temporary. Same-block direct
+// integer SUB flags, pure GP inputs/constants, and a literal 0/1 select give
+// the complete witness. Strict recompilation, numeric flags, variants with
+// FP/CCMN or chained CCMP retain the former path.
+// Executable semantic regression: test_ir_c_semantics_native.cpp.
+static DisplayCcmpCset match_display_ccmp_cset(const IrInst* insts, uint32_t count,
+                                              const uint32_t* uses, uint32_t at) {
+  if (!uses || at >= count) return {};
+  const auto& sel = insts[at];
+  if (sel.dead || sel.op != OP_SELECT || sel.reg_class != REG_CLASS_GP ||
+      sel.width != 32u || sel.subop >= 14u) return {};
+  const uint32_t id = sel.src0;
+  if (id >= at || uses[id] != 1u) return {};
+  const auto& ccmp = insts[id];
+  if (ccmp.dead || ccmp.op != OP_FLAG_CCMP || ccmp.reg_class != REG_CLASS_FLAGS ||
+      ccmp.width != 32u || ccmp.block != sel.block) return {};
+  auto constant = [&](uint32_t raw, uint8_t width, uint32_t before) -> const IrInst* {
+    const uint32_t i = follow_copies(insts, count, raw);
+    if (i >= before) return nullptr;
+    const auto& d = insts[i];
+    return !d.dead && d.op == OP_CONST && d.width == width ? &d : nullptr;
+  };
+  const IrInst* t = constant(sel.src1, sel.width, at);
+  const IrInst* f = constant(sel.src2, sel.width, at);
+  const IrInst* imm = constant(ccmp.src2, 32u, id);
+  if (!t || !f || t->imm > 1u || f->imm > 1u || t->imm == f->imm ||
+      !imm || imm->imm > 15u) return {};
+  auto match_sub = [&](uint32_t i, uint8_t c, FoldedCmp* cmp) {
+    if (i >= id || c >= 14u || (c >= 4u && c <= 7u)) return false;
+    const auto& d = insts[i];
+    if (d.dead || d.op != OP_FLAG_SUB || d.reg_class != REG_CLASS_FLAGS ||
+        d.block != ccmp.block || (d.width != 32u && d.width != 64u) ||
+        !fold_nzcv_comparison(insts, count, i, c, cmp)) return false;
+    auto pure_gp = [&](uint32_t v) {
+      if (v >= i || insts[v].dead) return false;
+      const auto& x = insts[v];
+      return x.reg_class == REG_CLASS_GP && (x.op == OP_PARAM || x.op == OP_CONST);
+    };
+    return pure_gp(cmp->lhs) && pure_gp(cmp->rhs);
+  };
+  // CSET is CSINC ZR,ZR with the inverse condition: a 0/1 select requests
+  // the inverse predicate, a 1/0 select requests the original one.
+  const uint8_t cc = static_cast<uint8_t>(sel.subop ^ (t->imm == 0u ? 1u : 0u));
+  DisplayCcmpCset p{};
+  if (!match_sub(ccmp.src0, ccmp.subop, &p.gate) ||
+      !match_sub(ccmp.src1, cc, &p.hit)) return {};
+  p.flag = id;
+  p.fallback = ((kConditionMasks[cc] >> imm->imm) & 1u) != 0u;
+  return p;
+}
+
 static inline CType ctype_from_ir_inst(const IrInst& ins) {
   const bool is_q128 = (ins.width == 128u || ins.vec_subview == VEC_SUB_Q || ins.mem_bytes == 16u);
   const uint8_t bits = is_q128
@@ -3451,19 +3516,13 @@ struct LoweringCtx {
       if (unhandled_op_count) ++*unhandled_op_count;
       return constant(0u);
     }
-    // Bit i describes ConditionHolds(cc) for NZCV word i, for all 16
-    // possible flags (including integer overflow and FP unordered).
-    static constexpr uint32_t masks[] = {
-      0xf0f0u, 0x0f0fu, 0xccccu, 0x3333u, 0xff00u, 0x00ffu, 0xaaaau,
-      0x5555u, 0x0c0cu, 0xf3f3u, 0xaa55u, 0x55aau, 0x0a05u, 0xf5fau
-    };
     if (insts[id].op == OP_SELECT) {
       const IrInst& sel = insts[id];
       CExpr* outer_cond = build_nzcv_condition(sel.src0, sel.subop, pc, blk, depth + 1u);
       CExpr* inner_cond = build_nzcv_condition(sel.src1, cond, pc, blk, depth + 1u);
       const uint32_t imm_id = follow_copies(insts, inst_count, sel.src2);
       if (imm_id < inst_count && insts[imm_id].op == OP_CONST) {
-        const bool fb = ((masks[cc] >> (insts[imm_id].imm & 15u)) & 1u) != 0u;
+        const bool fb = ((kConditionMasks[cc] >> (insts[imm_id].imm & 15u)) & 1u) != 0u;
         if (!fb) {
           return builder->make_binary(CBIN_LOG_AND, outer_cond, inner_cond, CType::bool_t(), pc, blk);
         }
@@ -3473,7 +3532,7 @@ struct LoweringCtx {
       return builder->make_ternary(outer_cond, inner_cond, fb_cond, CType::bool_t(), pc, blk);
     }
     CExpr* flags = build_val_expr(id, depth + 1u);
-    CExpr* bit = builder->make_binary(CBIN_SHR, constant(masks[cc]), flags, u32, pc, blk);
+    CExpr* bit = builder->make_binary(CBIN_SHR, constant(kConditionMasks[cc]), flags, u32, pc, blk);
     CExpr* low = builder->make_binary(CBIN_BIT_AND, bit, constant(1u), u32, pc, blk);
     return builder->make_compare(CCMP_NE, low, constant(0u), pc, blk);
   }
@@ -4216,6 +4275,19 @@ struct LoweringCtx {
 
       case OP_SELECT:
       case OP_FP_SELECT: {
+        if (display_abi_gaps && ins.op == OP_SELECT) {
+          const auto p = match_display_ccmp_cset(insts, inst_count, value_uses, idx);
+          if (p.flag != kNoVal) {
+            CExpr* gate = build_folded_cmp_expr(p.gate, pc, blk, depth + 1u);
+            CExpr* hit = build_folded_cmp_expr(p.hit, pc, blk, depth + 1u);
+            if (gate && hit) {
+              // (G ? H : 0) is G && H; (G ? H : 1) is !G || H.
+              if (p.fallback) gate = builder->negate_cond(gate, pc, blk);
+              return builder->make_binary(p.fallback ? CBIN_LOG_OR : CBIN_LOG_AND,
+                                          gate, hit, CType::bool_t(), pc, blk);
+            }
+          }
+        }
         CExpr* cond = nullptr;
         if (select_cmps && select_cmps->get(idx).op != CMP_NONE) {
           cond = build_folded_cmp_expr(select_cmps->get(idx), pc, blk, depth + 1u);
@@ -10149,6 +10221,16 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
                             !is_display_vec128_var && !full_q_join && !is_post_call_q &&
                             scalar_load_zero_ext_bits(v) == 0u)) ++res.unhandled_op_count;
     q_helpers = true;
+  }
+  // The only consumer has an exact 0/1 comparison plan. Do not emit its
+  // otherwise materialized packed NZCV value; the ordinary RHS can still
+  // inline it if lowering has to fall back.
+  if (config.display_abi_gaps) {
+    for (uint32_t i = 0u; i < inst_count; ++i) {
+      if (input.insts[i].op != OP_SELECT) continue;
+      const auto p = match_display_ccmp_cset(input.insts, inst_count, use_counts, i);
+      if (p.flag != kNoVal) materialized[p.flag] = 0u;
+    }
   }
   LoweringCtx lctx{};
   lctx.builder = &builder;
