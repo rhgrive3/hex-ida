@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "fixtures": {
+    "t1.o": {
+      "size": 1144,
+      "sha256": "b3cf74df8a0900c1b73a41e705a1db351832391ac3445a451f1ef174d77e1ece"
+    },
+    "controls.o": {
+      "size": 584,
+      "sha256": "3445a72b62b47989721ab39f51e9586fc23b2a136140db53c5a0dc3b1e46cce7"
+    },
+    "linked": {
+      "size": 17024,
+      "sha256": "54ba563cb6bfff18a8a4b7855cee3712d6b7174630fffa01dc04c7e6d1a53ea5"
+    }
+  }
+}

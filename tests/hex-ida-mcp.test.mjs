@@ -5,12 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { gunzipSync } from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { File as NodeBufferFile } from 'node:buffer';
 
 import {
   createMcpServer,
+  buildArm64DirectCallgraph,
   StdioFrameDecoder,
   encodeFrame,
   unwrapDecompileValue,
@@ -26,6 +28,23 @@ import { makeElf64Fixture } from './universal-binary.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MCP_SCRIPT = path.join(REPO_ROOT, 'scripts', 'hex-ida-mcp.mjs');
+const AARCH64_ELF_FIXTURE_MANIFEST = JSON.parse(fs.readFileSync(
+  new URL('./fixtures/mcp-aarch64-elf-manifest.json', import.meta.url), 'utf8',
+));
+
+function decodeAarch64ElfFixture(name, packed) {
+  assert.equal(AARCH64_ELF_FIXTURE_MANIFEST.schema, 1);
+  const pin = AARCH64_ELF_FIXTURE_MANIFEST.fixtures[name];
+  assert.ok(pin, `Missing pin for embedded AArch64 ELF fixture ${name}`);
+  const bytes = gunzipSync(Buffer.from(packed, 'base64'), { maxOutputLength: pin.size });
+  assert.equal(bytes.length, pin.size, `AArch64 ELF fixture ${name} size mismatch`);
+  assert.equal(
+    createHash('sha256').update(bytes).digest('hex'),
+    pin.sha256,
+    `AArch64 ELF fixture ${name} SHA-256 mismatch`,
+  );
+  return bytes;
+}
 
 /**
  * Build a minimal valid 64-bit little-endian x86_64 ELF binary for non-ARM64 short-circuit tests.
@@ -472,7 +491,7 @@ describe('Hex-IDA Local Stdio MCP Server (Track D)', () => {
   for (const [variant, packed] of Object.entries(LINKED_AARCH64_ELFS)) {
     it(`shows exact ELF string addresses in IDA without replay arrays (${variant})`, async () => {
       const pathToELF = path.join(rootDir, `strings-${variant}.elf`);
-      fs.writeFileSync(pathToELF, gunzipSync(Buffer.from(packed, 'base64')));
+      fs.writeFileSync(pathToELF, decodeAarch64ElfFixture(variant, packed));
       const server = createMcpServer({ rootDir });
       try {
         let id = 0;
@@ -530,7 +549,7 @@ describe('Hex-IDA Local Stdio MCP Server (Track D)', () => {
   it('leaves invalid ELF string and live backing array references intact', async () => {
     const { projectElfStringDisplay } = await import('../js/decompiler/elf-string-display.js');
     const { openBinary } = await import('../js/binary/index.js');
-    const bytes = new Uint8Array(gunzipSync(Buffer.from(LINKED_AARCH64_ELFS.static, 'base64')));
+    const bytes = new Uint8Array(decodeAarch64ElfFixture('static', LINKED_AARCH64_ELFS.static));
     const image = openBinary(bytes, { strings:true, _engine:'js' });
     const nine = image.strings.find(s => s.text === 'nine' && s.section === '.rodata');
     const ident = 'unk_' + nine.address.toString(16);
@@ -836,8 +855,11 @@ describe('Hex-IDA Local Stdio MCP Server (Track D)', () => {
   });
 });
 
-function makeStrippedAarch64Calls() {
-  const bytes = new Uint8Array(0x300);
+function makeStrippedAarch64Calls(count = 11) {
+  const text = 0x100, firstCallee = (count + 3) * 4;
+  const textLength = firstCallee + count * 8;
+  const data = Math.max(0x280, text + textLength);
+  const bytes = new Uint8Array(Math.max(0x300, data + 8));
   bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
   const dv = new DataView(bytes.buffer);
   const u16 = (off, x) => dv.setUint16(off, x, true);
@@ -853,8 +875,7 @@ function makeStrippedAarch64Calls() {
     u64(offset + 32, length); u64(offset + 40, length); u64(offset + 48, 4);
   };
   // Sectionless and symbol-less, one RX mapping plus BL-shaped read-only data.
-  const text = 0x100, data = 0x280, count = 11, firstCallee = (count + 3) * 4;
-  segment(64, text, va, firstCallee + count * 8, 5);
+  segment(64, text, va, textLength, 5);
   segment(120, data, va + 0x2000, 8, 4);
   const branch = (from, to) => 0x94000000 | ((to - from) / 4 & 0x03ffffff);
   for (let i = 0; i < count; i++) {
@@ -939,8 +960,64 @@ it('REG-MCP-AARCH64-ELF-DISCOVERY: projects stripped direct-call starts, xrefs a
   });
 });
 
+it('REG-MCP-AARCH64-ELF-FANOUT: graph and paths retain calls beyond both presentation caps', async () => {
+  const { bytes, va, targets } = makeStrippedAarch64Calls(257);
+  const hex = (n) => '0x' + n.toString(16);
+  await exerciseAarch64Mcp(bytes, async (opened, call) => {
+    assert.equal(opened.functionCount, 258);
+    assert.equal(opened.callgraphEdges, 257, 'repeated BL deduped, read-only BL bytes ignored');
+    const xrefs = await call('get_xrefs', { address: hex(va), direction: 'from', limit: 500 });
+    assert.equal(xrefs.fromCount, 257);
+    assert.deepEqual(xrefs.from.map((e) => e.address), targets.map(hex));
+    const limited = await call('get_xrefs', { address: hex(va), direction: 'from', limit: 4 });
+    assert.equal(limited.fromCount, 257);
+    assert.equal(limited.from.length, 4);
+    const last = hex(targets.at(-1));
+    const reach = await call('find_paths', { from: hex(va), to: last, maxExpandedNodes: 1, maxPaths: 1 });
+    assert.equal(reach.expandedNodes, 1);
+    assert.equal(reach.budgetExhausted, false);
+    assert.deepEqual(reach.paths.map((r) => r.map((n) => n.address)), [[hex(va), last]]);
+    const missing = await call('find_paths', { from: hex(va), to: hex(va + 0x2004), maxExpandedNodes: 1 });
+    assert.equal(missing.found, false);
+    assert.equal(missing.expandedNodes, 1);
+    assert.equal(missing.budgetExhausted, true);
+  });
+});
+
+it('REG-MCP-AARCH64-ELF-NODE-CAP: a capped projection keeps exact BL fallback despite a complete scan', () => {
+  const va = 0x1000n;
+  const bytes = new Uint8Array(28);
+  const dv = new DataView(bytes.buffer);
+  dv.setUint32(0, 0x94000004, true); // 0x1000 -> 0x1010
+  dv.setUint32(4, 0x94000004, true); // 0x1004 -> 0x1014 but site is mapped data
+  dv.setUint32(8, 0x94000004, true); // 0x1008 -> 0x1018 but target is provisional
+  const functions = [
+    { start: va, end: 0x100cn, declaredEnd: true },
+    { start: 0x1010n, end: 0x1014n, declaredEnd: true },
+    { start: 0x1014n, end: 0x1018n, declaredEnd: true },
+    { start: 0x1018n, end: 0x101cn, provisional: true },
+  ];
+  const graph = (starts) => ({
+    numNodes: starts.length,
+    nodes: starts,
+    edgeSrc: new Uint32Array(),
+    edgeDst: new Uint32Array(),
+  });
+  const opts = { declaredOnly: true, callsComplete: true, skipSite: (pc) => pc === 0x1004n };
+  // Simulate the extractor's node-cap result without building 262,144 starts.
+  const capped = buildArm64DirectCallgraph(bytes, va, functions, { ...opts, base: graph([va]) });
+  assert.deepEqual(Array.from(capped.edgeSrc), [0]);
+  assert.deepEqual(Array.from(capped.edgeDst, (i) => capped.nodes[i]), [0x1010n]);
+  // Suppressing raw BL is intentional with a complete graph, preserving the
+  // indexed scanner's authority if it declined a raw instruction-looking word.
+  const full = buildArm64DirectCallgraph(bytes, va, functions, {
+    ...opts, base: graph(functions.map((fn) => fn.start)),
+  });
+  assert.equal(full.edgeDst.length, 0);
+});
+
 it('REG-MCP-AARCH64-ELF-SYMBOLS: distinguishes undefined imports, mapped data, bodies and validated PLT thunks', async () => {
-  await exerciseAarch64Mcp(gunzipSync(Buffer.from(AARCH64_ELF_PLT_FIXTURE, 'base64')), async (opened, call) => {
+  await exerciseAarch64Mcp(decodeAarch64ElfFixture('plt', AARCH64_ELF_PLT_FIXTURE), async (opened, call) => {
     assert.equal(opened.entrypoint, '0x10348');
     const fib = await call('search_symbols', { kind: 'function', query: 'fib' });
     assert.deepEqual(fib.matches.map(({ address, name }) => [address, name]), [
@@ -964,7 +1041,7 @@ it('REG-MCP-AARCH64-ELF-SYMBOLS: distinguishes undefined imports, mapped data, b
 });
 
 it('REG-MCP-AARCH64-ELF-TAIL: retains an exact linked tail branch, never an ET_DYN zero sentinel', async () => {
-  const bytes = gunzipSync(Buffer.from(AARCH64_ELF_PLT_FIXTURE, 'base64'));
+  const bytes = decodeAarch64ElfFixture('plt', AARCH64_ELF_PLT_FIXTURE);
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   dv.setBigUint64(24, 0n, true); // ET_DYN image without program entrypoint
   assert.equal(dv.getUint32(0x364, true), 0xd65f03c0, 'my_puts terminal RET');
@@ -988,7 +1065,7 @@ it('REG-MCP-AARCH64-ELF-TAIL: retains an exact linked tail branch, never an ET_D
 });
 
 it('REG-MCP-AARCH64-ELF-TWO-TAILS: preserves both out-of-extent branches of a conditional return', async () => {
-  const bytes = gunzipSync(Buffer.from(AARCH64_ELF_PLT_FIXTURE, 'base64'));
+  const bytes = decodeAarch64ElfFixture('plt', AARCH64_ELF_PLT_FIXTURE);
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   dv.setUint32(0x348, 0x37000040, true); // tbnz w0, #0, 0x10350
   dv.setUint32(0x34c, 0x14000003, true); // b fib at 0x10358
@@ -1006,7 +1083,7 @@ it('REG-MCP-AARCH64-ELF-UNAVAILABLE: keeps only proven call edges when worker st
     if (msg.t === 'open') throw new Error('intentional test worker open failure');
     return send.call(this, msg, transfer);
   });
-  const bytes = gunzipSync(Buffer.from(AARCH64_ELF_PLT_FIXTURE, 'base64'));
+  const bytes = decodeAarch64ElfFixture('plt', AARCH64_ELF_PLT_FIXTURE);
   await exerciseAarch64Mcp(bytes, async (opened, call) => {
     assert.equal(opened.functionDiscovery.complete, false);
     assert.deepEqual(opened.functionDiscovery.reasons, ['arm64-elf-discovery-unavailable']);
@@ -1063,7 +1140,7 @@ it('REG-MCP-AARCH64-ELF-UNAVAILABLE: failed native worker construction owns no p
   };
   syncBuiltinESMExports();
   try {
-    const bytes = gunzipSync(Buffer.from(AARCH64_ELF_PLT_FIXTURE, 'base64'));
+    const bytes = decodeAarch64ElfFixture('plt', AARCH64_ELF_PLT_FIXTURE);
     await exerciseAarch64Mcp(bytes, async (opened, call) => {
       assert.equal(opened.functionDiscovery.complete, false);
       assert.equal(opened.callgraphEdges, 3);

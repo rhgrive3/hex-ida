@@ -438,9 +438,14 @@ export function unwrapDecompileValue(decValue) {
 
 /* ── Lightweight ARM64 direct callgraph builder ─────────────── */
 
-function buildArm64DirectCallgraph(codeBytes, textVa, functions, { base = null, declaredOnly = false, branchesOnly = false, skipSite = null } = {}) {
+export function buildArm64DirectCallgraph(codeBytes, textVa, functions, { base = null, declaredOnly = false, callsComplete = false, skipSite = null } = {}) {
   if (!functions.length) return null;
   if (!(codeBytes instanceof Uint8Array) || codeBytes.length < 4 || textVa == null) return base;
+  // REG-MCP-AARCH64-ELF-NODE-CAP: a complete scan can still have a truncated
+  // graph projection. Only suppress raw BL fallback when every catalogued
+  // function fits the projection as well (without lifting either budget).
+  const branchesOnly = callsComplete === true && base?.numNodes === functions.length
+    && base?.nodes?.length === functions.length;
   const nodeByAddr = new Map();
   const nodes = [];
   for (const fn of functions) {
@@ -1239,14 +1244,14 @@ export function createMcpServer(options = {}) {
       rel.type === 2 && rel.section === primaryCodeSec?.name).map((rel) => rel.address)) : null;
     const program = linkedArm64Elf && !product?.program?.unsupported ? product?.program : null;
     const productGraph = program
-      ? extractCallGraphFromProgram(program, { funcs: functions.map((fn) => fn.start) }) : null;
+      ? extractCallGraphFromProgram(program, { funcs: functions.map((fn) => fn.start) }, { allIndexedCallees: true }) : null;
     const callgraph = ARM64_ARCH_RE.test(String(image.arch || ''))
       ? buildArm64DirectCallgraph(primaryCodeSec?.source === 'unmapped-section' ? null : codeBytes, textVa, functions, {
         base: productGraph,
         declaredOnly: linkedArm64Elf,
-        // If worker startup/scan failed, keep known, file-backed BL facts
-        // within declared functions (REG-MCP-AARCH64-ELF-UNAVAILABLE).
-        branchesOnly: productGraph != null && program.graphCompleteness?.callsComplete === true,
+        // If startup/scan failed or the projection was capped, keep known,
+        // file-backed BL facts within declared functions.
+        callsComplete: program?.graphCompleteness?.callsComplete === true,
         // MH_OBJECT ARM64_RELOC_BRANCH26 immediates are not final targets
         // (e.g. BL to _printf encoded with a zero/unresolved displacement).
         skipSite: linkedArm64Elf ? (pc) => image.isDataInCode(pc) : (pc) => machoBranchRelocs?.has(pc) === true,
@@ -1790,12 +1795,15 @@ export function createMcpServer(options = {}) {
         const next = neighbors[i];
         // Simple-path check: reject any cycle
         if (currentPath.includes(next)) continue;
-        const nextPath = [...currentPath, next];
         if (next === toAddr) {
-          foundPaths.push(formatPath(nextPath));
+          foundPaths.push(formatPath([...currentPath, next]));
           if (foundPaths.length >= maxPaths) break;
         } else if (depth + 1 < maxDepth) {
-          queue.push(nextPath);
+          // BFS never processes more than maxExpandedNodes paths. Reserving
+          // queue slots prevents a wide indexed fanout from allocating a
+          // frontier larger than the path budget (target hits are still tried).
+          if (queue.length < maxExpandedNodes) queue.push([...currentPath, next]);
+          else budgetExhausted = true;
         }
       }
     }
@@ -1806,7 +1814,7 @@ export function createMcpServer(options = {}) {
       to: { address: formatHex(toAddr), name: nameForAddr(session, toAddr) },
       found: foundPaths.length > 0,
       expandedNodes,
-      budgetExhausted,
+      budgetExhausted: budgetExhausted && foundPaths.length < maxPaths,
       paths: foundPaths,
     };
   }

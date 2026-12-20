@@ -953,7 +953,7 @@
       "lane": "pr-fast"
     },
     {
-      "path": "tests/macho-object-decompile.test.mjs",
+      "path": "tests/reg-macho-object-branch26.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
     },

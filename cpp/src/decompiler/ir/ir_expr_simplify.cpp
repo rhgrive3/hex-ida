@@ -356,6 +356,40 @@ static bool match_mul_const(
   return false;
 }
 
+// These two certificate predicates are shared by the actual acceptance
+// path and the symbolic width/identity proof. Integral-valued fields encode
+// observed IR widths, op predicates and resolved SSA ids; only the proof tool
+// instantiates them with symbolic values.
+template<class V>
+struct ShiftAddRemainderCertificate {
+  V result_width, sum_width, quotient_width, quotient, shift_inst, sum_inst,
+      is_shl, shift_width, shift_source, shift_count;
+};
+template<class V>
+static auto accepts_shift_add_remainder(const ShiftAddRemainderCertificate<V>& f) {
+  return f.result_width == 32u && f.sum_width == 32u && f.quotient_width == 32u &&
+         f.quotient < f.shift_inst && f.shift_inst < f.sum_inst &&
+         f.is_shl == 1u && f.shift_width == 32u &&
+         f.shift_source == f.quotient && f.shift_count == 1u;
+}
+
+template<class V>
+struct SignedProductCertificate {
+  V result_width, is_lsr_sign, sign_width, sign_count, product, shifted_product,
+      shift_width, is_asr, is_lsr, shift_count, product_width, magic,
+      is_sext, sext_width, sext_source_width, dividend_width;
+};
+template<class V>
+static auto accepts_signed_product(const SignedProductCertificate<V>& f) {
+  return f.result_width == 32u && f.is_lsr_sign == 1u && f.sign_width == 64u &&
+         f.sign_count == 63u && f.product == f.shifted_product &&
+         f.shift_width == 64u && f.shift_count >= 32u && f.shift_count <= 63u &&
+         (f.is_asr == 1u || (f.is_lsr == 1u && f.shift_count == 32u)) &&
+         f.product_width == 64u && f.magic >= 1u && f.magic <= 0x7FFFFFFFu &&
+         f.is_sext == 1u && f.sext_width == 64u && f.sext_source_width == 32u &&
+         (f.dividend_width == 32u || f.dividend_width == 64u);
+}
+
 // HEX-SDIV32-PRODUCT-SIGN: Clang signed n % 3 lowers q*3 to
 // ADD32(q, LSL32(q, 1)). Only same-width operands and the same SSA q
 // prove q + (q << 1) == 3*q modulo 2^32. See the native
@@ -368,10 +402,8 @@ static bool match_remainder_product(
                       quotient, factor, &mul_width)) {
     return mul_width == width;
   }
-  if (width != 32u || product >= inst_count ||
-      insts[product].op != OP_ADD || insts[product].width != width) {
-    return false;
-  }
+  if (width != 32u || product >= inst_count || insts[product].op != OP_ADD ||
+      insts[product].width != 32u) return false;
   const IrInst& add = insts[product];
   auto match_order = [&](uint32_t q, uint32_t shift) {
     q = resolve_copy(insts, inst_count, q);
@@ -379,10 +411,12 @@ static bool match_remainder_product(
     if (q >= shift || shift >= product || insts[q].width != 32u) return false;
     const IrInst& sh = insts[shift];
     uint64_t k = 0ULL;
-    if (sh.op != OP_SHL || sh.width != width || resolve_copy(insts, inst_count, sh.src0) != q ||
-        !get_const(insts, inst_count, sh.src1, &k) || k != 1ULL) {
-      return false;
-    }
+    if (!get_const(insts, inst_count, sh.src1, &k)) return false;
+    const ShiftAddRemainderCertificate<uint64_t> cert{
+        width, add.width, insts[q].width, q, shift, product, sh.op == OP_SHL,
+        sh.width, resolve_copy(insts, inst_count, sh.src0), k,
+    };
+    if (!accepts_shift_add_remainder(cert)) return false;
     *quotient = q;
     *factor = 3ULL;
     return true;
@@ -418,36 +452,40 @@ static bool match_sign_shift(
 // to read the very same product and reject truncated/wider add results.
 // See tools/validation/magic-division-proof.py and the native regression.
 static bool match_sdiv32_product_sign(
-    const IrInst* insts, uint32_t inst_count, uint32_t shifted,
-    uint32_t correction, MagicDivMatch* out) {
-  uint32_t product = kNoVal;
-  bool sign_asr = false;
-  uint8_t sign_width = 0u;
-  if (!match_sign_shift(insts, inst_count, correction, &product, &sign_asr, &sign_width) ||
-      sign_asr || sign_width != 64u) {
-    return false;
-  }
+    const IrInst* insts, uint32_t inst_count, uint8_t result_width,
+    uint32_t shifted, uint32_t correction, MagicDivMatch* out) {
+  correction = resolve_copy(insts, inst_count, correction);
   shifted = resolve_copy(insts, inst_count, shifted);
-  if (shifted >= inst_count) return false;
+  if (correction >= inst_count || shifted >= inst_count) return false;
+  const IrInst& sg = insts[correction];
   const IrInst& sh = insts[shifted];
+  // Reject ordinary ADD operands before walking the product graph.
+  if (sg.op != OP_LSR || sg.width != 64u || sh.width != 64u ||
+      (sh.op != OP_ASR && sh.op != OP_LSR)) return false;
+  uint64_t sign_count = 0ULL;
   uint64_t shift = 0ULL;
-  if (sh.width != 64u || (sh.op != OP_ASR && sh.op != OP_LSR) ||
-      !get_const(insts, inst_count, sh.src1, &shift) || shift < 32ULL || shift > 63ULL ||
-      (shift != 32ULL && sh.op != OP_ASR) ||
-      resolve_copy(insts, inst_count, sh.src0) != product) {
+  if (!get_const(insts, inst_count, sg.src1, &sign_count) ||
+      !get_const(insts, inst_count, sh.src1, &shift) || sign_count != 63u ||
+      shift < 32u || shift > 63u) {
     return false;
   }
+  const uint32_t product = resolve_copy(insts, inst_count, sg.src0);
   uint32_t ext = kNoVal;
   uint64_t magic = 0ULL;
   uint8_t mul_width = 0u;
   if (!match_mul_const(insts, inst_count, product, kMulSubopNormal, &ext, &magic, &mul_width) ||
-      mul_width != 64u || magic == 0ULL || magic > 0x7FFFFFFFULL || ext >= inst_count) {
+      ext >= inst_count) {
     return false;
   }
   const IrInst& e = insts[ext];
-  if (e.op != OP_SEXT || e.width != 64u || e.imm != 32ULL) return false;
   const uint32_t x = resolve_copy(insts, inst_count, e.src0);
-  if (x >= inst_count || (insts[x].width != 32u && insts[x].width != 64u)) return false;
+  if (x >= inst_count) return false;
+  const SignedProductCertificate<uint64_t> cert{
+      result_width, sg.op == OP_LSR, sg.width, sign_count, product,
+      resolve_copy(insts, inst_count, sh.src0), sh.width, sh.op == OP_ASR, sh.op == OP_LSR,
+      shift, mul_width, magic, e.op == OP_SEXT, e.width, e.imm, insts[x].width,
+  };
+  if (!accepts_signed_product(cert)) return false;
   const uint64_t divisor = ceil_pow2_div(static_cast<uint32_t>(shift), magic);
   if (!verify_sdiv32(static_cast<int64_t>(magic), static_cast<uint32_t>(shift - 32ULL),
                     false, divisor)) {
@@ -1325,8 +1363,8 @@ bool match_magic_div_mod(
   //   (also commutative OP_ADD)
   // ---------------------------------------------------------------------------
   if (ins.op == OP_ADD && ins.width == 32u &&
-      (match_sdiv32_product_sign(insts, inst_count, ins.src0, ins.src1, out) ||
-       match_sdiv32_product_sign(insts, inst_count, ins.src1, ins.src0, out))) {
+      (match_sdiv32_product_sign(insts, inst_count, ins.width, ins.src0, ins.src1, out) ||
+       match_sdiv32_product_sign(insts, inst_count, ins.width, ins.src1, ins.src0, out))) {
     return true;
   }
   if (ins.op == OP_ADD || ins.op == OP_SUB) {

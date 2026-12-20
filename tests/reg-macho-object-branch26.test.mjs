@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -54,6 +55,10 @@ __attribute__((noinline)) int puts(const char *p) { return p[0]; }
 __attribute__((noinline)) int printf(const char *p, ...) { return p[0]; }
 int main(void) { return 0; }
 */
+const fixtureManifest = JSON.parse(await readFile(
+  new URL('./fixtures/macho-object-branch26-manifest.json', import.meta.url), 'utf8',
+));
+
 const fixtures = {
   't1.o': 'H4sIAAAAAAACA5VTQUsCQRR+u2uulVmBBzvlwaiLlkUgZFBUEOEhyEOHYBTdTFi3JUcSughdOyR06C907wd07BZdOnvs0r0Cqz'
     + 'fOWx0tDw28efu9975vZmfePH2+fQUBNAA5jaA9io8odMYMWkqDoeOd/KvWj00ygzBj3KrzHo+x7M5h9rfelaKno2/hFBIBHzTU'
@@ -81,6 +86,22 @@ const fixtures = {
     + '58M9n+p/Afy8rlmAQgAA',
 };
 
+function decodePinnedFixture(name) {
+  assert.ok(Object.hasOwn(fixtures, name), `unknown Mach-O fixture: ${name}`);
+  assert.ok(Object.hasOwn(fixtureManifest.fixtures, name), `unpinned Mach-O fixture: ${name}`);
+  const { size, sha256 } = fixtureManifest.fixtures[name];
+  const bytes = gunzipSync(Buffer.from(fixtures[name], 'base64'), { maxOutputLength: size });
+  assert.equal(bytes.length, size, `Mach-O fixture size: ${name}`);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), sha256, `Mach-O fixture hash: ${name}`);
+  return bytes;
+}
+
+test('REG-MACHO-OBJECT-BRANCH26: pin all compiler-emitted Mach-O fixtures', () => {
+  assert.equal(fixtureManifest.schema, 1);
+  assert.deepEqual(Object.keys(fixtureManifest.fixtures).sort(), Object.keys(fixtures).sort());
+  for (const name of Object.keys(fixtures)) decodePinnedFixture(name);
+});
+
 async function runFixture(t, name) {
   const rootDir = await mkdtemp(join(tmpdir(), 'hex-macho-object-'));
   const file = join(rootDir, name);
@@ -89,7 +110,7 @@ async function runFixture(t, name) {
     await server.close();
     await rm(rootDir, { recursive: true, force: true });
   });
-  await writeFile(file, gunzipSync(Buffer.from(fixtures[name], 'base64')));
+  await writeFile(file, decodePinnedFixture(name));
   let id = 0;
   const invoke = async (toolName, args = {}) => {
     const response = await server.handleJsonRpc({
@@ -110,7 +131,7 @@ async function runFixture(t, name) {
   };
 }
 
-test('relocated ARM64 branch immediates do not invent worker function starts', async (t) => {
+test('REG-MACHO-OBJECT-BRANCH26: relocated ARM64 branch immediates do not invent worker function starts', async (t) => {
   const { session, decompile } = await runFixture(t, 't1.o');
   const branchRelocs = session.image.relocations.filter((r) => r.type === 2);
   assert.equal(branchRelocs.length, 6);
@@ -124,7 +145,7 @@ test('relocated ARM64 branch immediates do not invent worker function starts', a
   assert.deepEqual(Array.from(session.runtime.app.symbols.funcs), [0n, 0x8n, 0x44n]);
 });
 
-test('Mach-O decompilation and TU do not publish unrelocated ARM64 control flow', async (t) => {
+test('REG-MACHO-OBJECT-BRANCH26: Mach-O decompilation and TU do not publish unrelocated ARM64 control flow', async (t) => {
   const { session, decompile } = await runFixture(t, 't1.o');
   const result = await decompile('_greet');
   assert.equal(result.error, 'Decompilation failed at 0x8: macho-object-relocations-unapplied');
@@ -143,14 +164,14 @@ test('Mach-O decompilation and TU do not publish unrelocated ARM64 control flow'
   assert.match(add.code, /\breturn (?:\(uint32_t\))?a1 \+ 3;/);
 });
 
-test('known first object function wins display identity but ltmp0 remains a raw alias', async (t) => {
+test('REG-MACHO-OBJECT-BRANCH26: known first object function wins display identity but ltmp0 remains a raw alias', async (t) => {
   const { session } = await runFixture(t, 't1.o');
   const zero = session.image.functions.find((f) => f.address === 0n);
   assert.equal(zero?.name, '_add3');
   assert.ok(session.image.symbols.some((s) => s.address === 0n && s.name === 'ltmp0'));
 });
 
-test('unrelated data relocation and real unrelocated BL-to-self preserve decompilation', async (t) => {
+test('REG-MACHO-OBJECT-BRANCH26: unrelated data relocation and real unrelocated BL-to-self preserve decompilation', async (t) => {
   const { session, decompile } = await runFixture(t, 'controls.o');
   assert.deepEqual(session.image.relocations.map((r) => [r.section, r.symbol]), [['__data', '_some_external_data']]);
   const plain = await decompile('_plain');
@@ -165,7 +186,7 @@ test('unrelated data relocation and real unrelocated BL-to-self preserve decompi
   assert.deepEqual(Array.from(program.callTo), [0n]);
 });
 
-test('linked sibling of the same ARM64 object still decompiles both arms', async (t) => {
+test('REG-MACHO-OBJECT-BRANCH26: linked sibling of the same ARM64 object still decompiles both arms', async (t) => {
   const { session, invoke, decompile } = await runFixture(t, 'linked');
   assert.equal(session.image.relocations.length, 0);
   const expected = ['_printf', '_puts', '_strlen'];
@@ -180,7 +201,7 @@ test('linked sibling of the same ARM64 object still decompiles both arms', async
   assert.match(greet.code, /\bputs\("no name"\)/);
 });
 
-test('cold and warmed MCP call graphs reject relocated call placeholders and keep aliases searchable', async (t) => {
+test('REG-MACHO-OBJECT-BRANCH26: cold and warmed MCP call graphs reject relocated call placeholders and keep aliases searchable', async (t) => {
   const { session, invoke, decompile } = await runFixture(t, 't1.o');
   const callees = () => invoke('get_xrefs', { name:'_greet', direction:'from' });
   assert.deepEqual((await callees()).from, []);

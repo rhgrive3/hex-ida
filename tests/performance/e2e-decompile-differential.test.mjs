@@ -326,6 +326,7 @@ test('E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocod
     let totalFunctions = 0;
     let arm64Functions = 0;
     let x86Functions = 0;
+    const objcFallbackKeys = [];
 
     resetAllTelemetry();
 
@@ -367,6 +368,7 @@ test('E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocod
           const cfgAuto = withEngineEnv('auto', () => analyzeGraph(succs, entry, null, { _engine: 'auto' }));
           assert.deepEqual(cfgAuto.idom, cfgJs.idom, `${spec.id}:${fn.name}: CFG idom mismatch`);
 
+          const objcFallbackBefore = getFallbackCount('decompile:unsupported_objc_name');
           const resAuto = withEngineEnv('auto', () => decompile(model, {
             addr: fn.address,
             name: fn.name,
@@ -374,6 +376,11 @@ test('E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocod
             beginner: false,
             _engine: 'auto',
           }));
+          const objcFallbackDelta = getFallbackCount('decompile:unsupported_objc_name') - objcFallbackBefore;
+          if (objcFallbackDelta !== 0) {
+            assert.equal(objcFallbackDelta, 1, `${spec.id}:${fn.name}: duplicate ObjC fallback telemetry`);
+            objcFallbackKeys.push(`${spec.id}::${fn.name}`);
+          }
 
           assert.ok(resAuto && typeof resAuto === 'object', `${spec.id}:${fn.name}: decompile must return result object`);
           assertValidCPseudocode(resAuto.pseudocode, `${spec.id}:${fn.name}`);
@@ -430,11 +437,23 @@ test('E2E WASM-first: 13 real multi-arch binaries decompile to valid C pseudocod
     const fallbacks = getFallbackCounts();
     // PR #9987 IR v2 fail-closed contracts:
     // - 2 load/store-exclusive functions return HEX_ERR_UNSUPPORTED (decompile:wasm_status_4)
-    // - 3 ObjC method names without allowGeneralObjcWasm fall back via decompile:unsupported_objc_name
+    // - Four named ObjC methods need explicit allowGeneralObjcWasm. At VA 0,
+    //   the canonical -[Foo value] name now wins over the local ltmp0 alias.
+    const expectedObjcFallbackKeys = [
+      'arm64_32-objc::-[Foo value]',
+      'arm64_32-objc::-[Foo count]',
+      'arm64_32-objc::-[Foo setCount:]',
+      'arm64_32-objc::-[Foo(Cat) p]',
+    ];
+    assert.deepEqual(objcFallbackKeys.sort(), expectedObjcFallbackKeys.sort(), 'exact default-mode ObjC fallbacks');
     const expectedFailClosed = (fallbacks['decompile:wasm_status_4'] || 0)
       + (fallbacks['decompile:unsupported_objc_name'] || 0);
     assert.equal(fallbacks['decompile:wasm_status_4'] || 0, 2, `expected 2 fail-closed exclusive fallbacks, got ${JSON.stringify(fallbacks)}`);
-    assert.equal(fallbacks['decompile:unsupported_objc_name'] || 0, 3, `expected 3 default-mode ObjC fallbacks, got ${JSON.stringify(fallbacks)}`);
+    assert.equal(
+      fallbacks['decompile:unsupported_objc_name'] || 0,
+      expectedObjcFallbackKeys.length,
+      `unexpected default-mode ObjC fallback count: ${JSON.stringify(fallbacks)}`,
+    );
     assert.equal(
       getWasmCallCount('decompile') + expectedFailClosed,
       arm64Functions,

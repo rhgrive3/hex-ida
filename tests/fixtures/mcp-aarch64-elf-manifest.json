@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "fixtures": {
+    "shared": {
+      "size": 3136,
+      "sha256": "454dcee1ee88529ef65315ac751ecbb69a406e57ce58d426168c3abb55608af7"
+    },
+    "pie": {
+      "size": 2448,
+      "sha256": "d34f038866fdff9e70b41003cf6dd7c3702b77e0beed9878a9dbcc1b752ce644"
+    },
+    "static": {
+      "size": 1592,
+      "sha256": "6e3eee9eeb94718c328574c5250e575112b3a41d78ac6cc137c704a752700163"
+    },
+    "plt": {
+      "size": 2592,
+      "sha256": "74a5cb30d7234f70d6e675fd857b1af469851c96e95c11b7008680857f73796c"
+    }
+  }
+}

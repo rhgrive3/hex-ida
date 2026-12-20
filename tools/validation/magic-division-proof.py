@@ -2,10 +2,11 @@
 """Solver proof of the signed and unsigned magic-division endpoint criteria.
 
 The solver proves the affine residual lemma and the word-size product-sign
-and shifted-add normalization under the native matcher guards. The native
-harness compiles the actual repository endpoint helpers (not duplicates).
+and shifted-add normalization under the native matcher guards. Native
+harnesses compile the actual endpoint helpers and production matchers.
 The proof does not apply to shape matching in the textual parser or other passes.
 """
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -14,12 +15,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "cpp/src/decompiler/ir/ir_expr_simplify.cpp"
 
-def prove(name, smt):
+def prove(name, smt, expected="unsat"):
     p = subprocess.run(["z3", "-in"], input=smt, text=True,
                        capture_output=True, timeout=30, check=True)
-    if p.stdout.strip() != "unsat":
-        raise RuntimeError(f"{name}: expected unsat, got {p.stdout} {p.stderr}")
-    print(f"{name}: UNSAT")
+    if p.stdout.strip() != expected:
+        raise RuntimeError(f"{name}: expected {expected}, got {p.stdout} {p.stderr}")
+    print(f"{name}: {expected.upper()}")
 
 # For any full quotient block, qE lies between the two end values
 # A,B (in either order), and rM is between zero and R=(D-1)*M.
@@ -133,12 +134,7 @@ prove("s32 remainder shifted-add factor", """
 
 # For negative y>0, floor(-y*M/P)+1 = -floor(y/D)
 # iff q*P < y*M <= (q+1)*P.
-for name, n, m, shift, d in [
-    ("s32 /3", 32, 0x55555556, 32, 3),
-    ("s32 /10", 32, 0x66666667, 34, 10),
-    ("s32 add /7", 32, 0x92492493, 34, 7),
-    ("s64 /3", 64, 0x5555555555555556, 64, 3),
-]:
+def prove_signed_endpoint_formula(name, n, m, shift, d):
     p = 1 << shift
     for negative in (False, True):
         lo, hi = (1, 1 << (n-1)) if negative else (0, (1 << (n-1))-1)
@@ -154,6 +150,14 @@ for name, n, m, shift, d in [
 (assert (or ({op1} (* x {m}) (* q {p})) ({op2} (* x {m}) (* (+ q 1) {p}))))
 (check-sat)
 """)
+
+for name, n, m, shift, d in [
+    ("s32 /3", 32, 0x55555556, 32, 3),
+    ("s32 /10", 32, 0x66666667, 34, 10),
+    ("s32 add /7", 32, 0x92492493, 34, 7),
+    ("s64 /3", 64, 0x5555555555555556, 64, 3),
+]:
+    prove_signed_endpoint_formula(name, n, m, shift, d)
 
 # Textual JS and C++ recognizers use a sufficient (not necessary)
 # bound e*N < P for unsigned, e*N <= P for signed negatives.
@@ -289,6 +293,398 @@ with tempfile.TemporaryDirectory() as tmp:
         raise RuntimeError(f"logical-postshift mutation not killed by /5 assertion: {mutant.returncode} {mutant.stderr}")
     print("Logical-postshift mutation: correctly FAIL")
 print("Actual signed and unsigned helpers: PASS")
+
+# Exercise the actual production acceptance functions, not just arithmetic
+# helpers extracted above. The C++ driver sends the IR nodes it matched and
+# the returned certificate to Python. The Python checker reconstructs the
+# proof preconditions from those nodes (including resolved SSA identities);
+# it never uses a constructor's intended divisor/shape as a proof assumption.
+matcher_driver = r"""
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+#include HEX_PROOF_MATCHER_SOURCE
+
+using namespace hex::decompiler::ir;
+
+// Instantiate the same certificate predicates as production with
+// SMT-valued operands rather than with uint64_t fields.
+struct Smt {
+  std::string term;
+  Smt(const char* symbol) : term(symbol) {}
+  Smt(uint64_t value) : term(std::to_string(value)) {}
+  Smt(std::string expr) : term(expr) {}
+};
+
+static Smt apply(const char* name, const Smt& a, const Smt& b) {
+  return Smt("(" + std::string(name) + " " + a.term + " " + b.term + ")");
+}
+static Smt operator==(const Smt& a, const Smt& b) { return apply("=", a, b); }
+static Smt operator>=(const Smt& a, const Smt& b) { return apply(">=", a, b); }
+static Smt operator<=(const Smt& a, const Smt& b) { return apply("<=", a, b); }
+static Smt operator<(const Smt& a, const Smt& b) { return apply("<", a, b); }
+static Smt operator&&(const Smt& a, const Smt& b) { return apply("and", a, b); }
+static Smt operator||(const Smt& a, const Smt& b) { return apply("or", a, b); }
+
+void emit_predicates() {
+  const SignedProductCertificate<Smt> div{
+      "result_w", "sign_lsr", "sign_w", "sign_n", "product", "shift_product",
+      "shift_w", "shift_asr", "shift_lsr", "shift_n", "mul_w", "magic",
+      "has_sext", "sext_w", "sext_from_w", "input_w",
+  };
+  const ShiftAddRemainderCertificate<Smt> mod{
+      "result_w", "sum_w", "quotient_w", "quotient", "shift", "sum",
+      "factor_shl", "factor_w", "shift_q", "factor_n",
+  };
+  std::printf("{\"division\":\"%s\",\"remainder\":\"%s\"}\n",
+              accepts_signed_product(div).term.c_str(),
+              accepts_shift_add_remainder(mod).term.c_str());
+}
+
+struct Graph {
+  IrInst nodes[32]{};
+  uint32_t size = 0;
+
+  uint32_t add(IrOp op, uint8_t width, uint32_t a = kNoVal,
+               uint32_t b = kNoVal, uint64_t imm = 0) {
+    IrInst& n = nodes[size];
+    n.op = op;
+    n.width = width;
+    n.reg_class = REG_CLASS_GP;
+    n.src0 = a;
+    n.src1 = b;
+    n.src2 = kNoVal;
+    n.imm = imm;
+    return size++;
+  }
+  uint32_t lit(uint64_t x, uint8_t width = 64) {
+    return add(OP_CONST, width, kNoVal, kNoVal, x);
+  }
+};
+
+const char* op_name(IrOp op) {
+  switch (op) {
+    case OP_PARAM: return "param";
+    case OP_CONST: return "const";
+    case OP_COPY: return "copy";
+    case OP_SEXT: return "sext";
+    case OP_ZEXT: return "zext";
+    case OP_MUL: return "mul";
+    case OP_ADD: return "add";
+    case OP_SUB: return "sub";
+    case OP_ASR: return "asr";
+    case OP_LSR: return "lsr";
+    case OP_SHL: return "shl";
+    case OP_SDIV: return "sdiv";
+    default: return "unknown";
+  }
+}
+
+void emit(const char* name, const Graph& g, uint32_t root) {
+  MagicDivMatch m{};
+  bool accepted = match_magic_div_mod(g.nodes, g.size, root, &m);
+  std::printf("{\"name\":\"%s\",\"root\":%u,\"accepted\":%d,"
+              "\"match\":[%u,%u,%u,%u,%u,%llu],\"quotient\":%u,\"nodes\":[",
+              name, root, accepted ? 1 : 0, unsigned(m.matched), unsigned(m.is_signed),
+              unsigned(m.is_modulo), unsigned(m.width), m.dividend,
+              static_cast<unsigned long long>(m.divisor), m.quotient_inst);
+  for (uint32_t i = 0; i < g.size; ++i) {
+    const auto& n = g.nodes[i];
+    std::printf("%s[\"%s\",%u,%u,%u,%llu,%u]", i ? "," : "", op_name(n.op),
+                unsigned(n.width), n.src0, n.src1,
+                static_cast<unsigned long long>(n.imm), unsigned(n.subop));
+  }
+  std::puts("]}");
+}
+
+enum class NearMiss {
+  None, OtherProduct, OtherQ, OtherDividend, LogicalHigh, SignWidth, ASRSign,
+  SignCount, ProductWidth, WrongExtend, WrongExtendSize, RootWidth, InvalidMagic,
+  ShiftCount, ShiftWidth, AddWidth, Factor,
+};
+
+void division(const char* name, unsigned which, NearMiss miss = NearMiss::None,
+              bool swap = false, bool copy = false, uint8_t input_width = 32,
+              bool remainder = false) {
+  Graph g;
+  const auto x = g.add(OP_PARAM, input_width);
+  const auto y = g.add(OP_PARAM, 32);
+  const auto ext = g.add(miss == NearMiss::WrongExtend ? OP_ZEXT : OP_SEXT,
+                        64, x, kNoVal, miss == NearMiss::WrongExtendSize ? 16 : 32);
+  const auto m = g.lit(miss == NearMiss::InvalidMagic ? 0x80000000u :
+                       which == 3 ? 0x55555556u : 0x66666667u);
+  const auto p = g.add(OP_MUL, miss == NearMiss::ProductWidth ? 32 : 64,
+                       swap ? m : ext, swap ? ext : m);
+  auto sign_input = p;
+  if (miss == NearMiss::OtherProduct) {
+    // A same-shaped but different product can have a different sign.
+    const auto other_ext = g.add(OP_SEXT, 64, y, kNoVal, 32);
+    sign_input = g.add(OP_MUL, 64, other_ext, m);
+  }
+  if (copy) sign_input = g.add(OP_COPY, 64, sign_input);
+  const uint8_t sign_width = miss == NearMiss::SignWidth ? 32 : 64;
+  const auto sign_k = g.lit(miss == NearMiss::SignCount ? 62 : sign_width - 1);
+  const auto sign = g.add(miss == NearMiss::ASRSign ? OP_ASR : OP_LSR,
+                          sign_width, sign_input, sign_k);
+  const auto shift_k = g.lit(miss == NearMiss::ShiftCount ? 31 :
+                            which == 3 ? 32 : which == 5 ? 33 : 34);
+  const auto shifted = g.add(which == 3 || miss == NearMiss::LogicalHigh ? OP_LSR : OP_ASR,
+                             64, p, shift_k);
+  const auto q = g.add(OP_ADD, miss == NearMiss::RootWidth ? 64 : 32,
+                       swap ? sign : shifted, swap ? shifted : sign);
+  if (!remainder) {
+    emit(name, g, q);
+    return;
+  }
+  const auto shl_input = miss == NearMiss::OtherQ ? y : copy ? g.add(OP_COPY, 64, q) : q;
+  const auto factor_k = g.lit(miss == NearMiss::Factor ? 2 : 1, 32);
+  const auto q2 = g.add(OP_SHL, miss == NearMiss::ShiftWidth ? 64 : 32, shl_input, factor_k);
+  const auto q3 = g.add(OP_ADD, miss == NearMiss::AddWidth ? 64 : 32,
+                        swap ? q2 : q, swap ? q : q2);
+  emit(name, g, g.add(OP_SUB, 32, miss == NearMiss::OtherDividend ? y : x, q3));
+}
+
+int main(int argc, const char**) {
+  if (argc > 1) {
+    emit_predicates();
+    return 0;
+  }
+  division("div10", 10);
+  division("div5_swapped_64param_alias", 5, NearMiss::None, true, true, 64);
+  division("div3_logical32", 3);
+  division("rem3", 3, NearMiss::None, false, false, 32, true);
+  division("rem3_swapped_alias", 3, NearMiss::None, true, true, 32, true);
+  division("wrong_product", 10, NearMiss::OtherProduct);
+  division("logical_high_shift", 10, NearMiss::LogicalHigh);
+  division("sign_width", 10, NearMiss::SignWidth);
+  division("arithmetic_sign", 10, NearMiss::ASRSign);
+  division("sign_count", 10, NearMiss::SignCount);
+  division("product_width", 10, NearMiss::ProductWidth);
+  division("wrong_extension", 10, NearMiss::WrongExtend);
+  division("wrong_extension_size", 10, NearMiss::WrongExtendSize);
+  division("result_width", 10, NearMiss::RootWidth);
+  division("invalid_magic", 10, NearMiss::InvalidMagic);
+  division("shift_count", 10, NearMiss::ShiftCount);
+  division("wrong_quotient", 3, NearMiss::OtherQ, false, false, 32, true);
+  division("wrong_dividend", 3, NearMiss::OtherDividend, false, false, 32, true);
+  division("wide_shift_factor", 3, NearMiss::ShiftWidth, false, false, 32, true);
+  division("wide_add_factor", 3, NearMiss::AddWidth, false, false, 32, true);
+  division("wrong_factor", 3, NearMiss::Factor, false, false, 32, true);
+  Graph g;
+  auto x = g.add(OP_PARAM, 32);
+  auto q = g.add(OP_SDIV, 32, x, g.lit(3, 32));
+  auto q2 = g.add(OP_SHL, 32, q, g.lit(1, 32));
+  auto q3 = g.add(OP_ADD, 32, q2, q);
+  emit("rem3_direct_sdiv", g, g.add(OP_SUB, 32, x, q3));
+}
+"""
+
+contract = {
+    "div10": (False, 10), "div5_swapped_64param_alias": (False, 5),
+    "div3_logical32": (False, 3), "rem3": (True, 3),
+    "rem3_swapped_alias": (True, 3), "rem3_direct_sdiv": (True, 3),
+    **dict.fromkeys(("wrong_product", "logical_high_shift", "sign_width",
+                     "arithmetic_sign", "sign_count", "product_width",
+                     "wrong_extension", "wrong_extension_size", "result_width",
+                     "invalid_magic", "shift_count", "wrong_quotient", "wrong_dividend",
+                     "wide_shift_factor", "wide_add_factor", "wrong_factor")),
+}
+
+
+class InvalidMatcherCertificate(ValueError):
+    pass
+
+
+def check_matcher_certificate(case):
+    name = case["name"]
+    match, signed, modulo, width, x, divisor = case["match"]
+    nodes = case["nodes"]
+
+    def require(condition, reason):
+        if not condition:
+            raise InvalidMatcherCertificate(f"{name}: {reason}")
+
+    def node(i):
+        require(0 <= i < len(nodes), "invalid SSA reference")
+        return nodes[i]
+
+    def resolve(i):
+        # Accept value-preserving widening/identity copies. A narrowing
+        # copy cannot certify the original SSA value for this rule.
+        while node(i)[0] == "copy":
+            op, w, a, b, imm, subop = node(i)
+            require(a < i and node(a)[1] <= w, "lossy/cyclic copy")
+            i = a
+        return i
+
+    def literal(i, value=None):
+        op, w, a, b, imm, subop = node(resolve(i))
+        require(op == "const" and w in (32, 64) and imm < (1 << w), "invalid literal")
+        require(value is None or imm == value, "wrong literal")
+        return imm
+
+    def division(root):
+        op, w, a, b, imm, subop = node(resolve(root))
+        require(w == 32, "quotient does not write W")
+        if op == "sdiv":
+            require(modulo and resolve(a) == x and literal(b) == divisor, "different SDIV dividend/divisor")
+            return None
+        require(op == "add", "quotient root is not ADD")
+        a, b = resolve(a), resolve(b)
+        # Identify the sign arm by the actual shift operand being 63.
+        if node(a)[0] == "lsr" and literal(node(a)[3]) == 63:
+            a, b = b, a
+        sh_op, sh_width, sh_prod, sh_count, _, _ = node(a)
+        sg_op, sg_width, sg_prod, sg_count, _, _ = node(b)
+        require(sg_op == "lsr" and sg_width == 64 and literal(sg_count) == 63,
+                "invalid product-sign extraction")
+        shift = literal(sh_count)
+        require(sh_width == 64 and (sh_op == "asr" or (sh_op == "lsr" and shift == 32))
+                and 32 <= shift <= 63, "invalid quotient shift")
+        prod = resolve(sh_prod)
+        require(prod == resolve(sg_prod), "different product SSA")
+        p_op, p_width, p_a, p_b, _, p_sub = node(prod)
+        require(p_op == "mul" and p_width == 64 and p_sub == 0, "invalid widened multiply")
+        p_a, p_b = resolve(p_a), resolve(p_b)
+        if node(p_a)[0] == "const":
+            p_a, p_b = p_b, p_a
+        ext, ext_width, val, _, from_width, _ = node(p_a)
+        magic = literal(p_b)
+        require(ext == "sext" and ext_width == 64 and from_width == 32 and resolve(val) == x
+                and 0 < magic <= 0x7fffffff, "invalid signed multiplicand/multiplier")
+        return magic, shift, divisor
+
+    require((match, signed, width) == (1, 1, 32) and 2 <= divisor <= 0x7fffffff,
+            "not a defined signed W division")
+    require(node(x)[1] in (32, 64), "invalid dividend width")
+    root = case["root"]
+    if modulo:
+        op, w, a, b, imm, subop = node(resolve(root))
+        require(op == "sub" and w == 32 and resolve(a) == x and divisor == 3,
+                "remainder is not W dividend minus q*3")
+        add_op, add_w, qa, qb, _, _ = node(resolve(b))
+        require(add_op == "add" and add_w == 32, "remainder factor is not W ADD")
+        qa, qb = resolve(qa), resolve(qb)
+        if node(qa)[0] == "shl":
+            qa, qb = qb, qa
+        require(case["quotient"] == qa, "different recovered quotient SSA")
+        sh_op, sh_w, source_q, k, _, _ = node(qb)
+        require(sh_op == "shl" and sh_w == 32 and literal(k) == 1,
+                "remainder factor is not W LSL by 1")
+        require(resolve(source_q) == qa, "different shifted quotient SSA")
+        root = qa
+    return division(root)
+
+
+def run_actual_matchers(work, exe, driver, matcher_code):
+    # Compile and link the entire production TU. The linker garbage-collects
+    # unused passes so the witness needs no unrelated backend or WASM build.
+    matcher = work / "matcher.cpp"
+    matcher.write_text(matcher_code)
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O1",
+                    "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                    f"-I{ROOT / 'cpp/src'}", f"-I{ROOT / 'cpp/include'}",
+                    f'-DHEX_PROOF_MATCHER_SOURCE="{matcher}"',
+                    str(driver), "-o", str(exe)], check=True, timeout=60)
+    completed = subprocess.run([str(exe)], check=True, text=True, capture_output=True, timeout=10)
+    cases = [json.loads(line) for line in completed.stdout.splitlines()]
+    if len(cases) != len(contract) or set(case["name"] for case in cases) != contract.keys():
+        raise RuntimeError("Missing/duplicate matcher witness")
+    symbolic = subprocess.run([str(exe), "--symbolic"], check=True, text=True,
+                              capture_output=True, timeout=10)
+    predicates = json.loads(symbolic.stdout)
+    if set(predicates) != {"division", "remainder"}:
+        raise RuntimeError("Missing/unknown production certificate predicate")
+    return cases, predicates
+
+
+# Preconditions of the earlier mathematical lemmas. Express these as
+# obligations, not solver assumptions: across all symbolic fields, the actual
+# shared C++ predicate must imply them. Non-Boolean values and competing
+# operation flags are impossible at C++ extraction sites; proving over the
+# larger unconstrained integer domain is conservative.
+obligations = {
+    "division": (
+        "result_w sign_lsr sign_w sign_n product shift_product shift_w shift_asr "
+        "shift_lsr shift_n mul_w magic has_sext sext_w sext_from_w input_w",
+        """(and (= result_w 32)
+                (= sign_lsr 1) (= sign_w 64) (= sign_n 63) (= product shift_product)
+                (= shift_w 64) (<= 32 shift_n 63)
+                (or (= shift_asr 1) (and (= shift_lsr 1) (= shift_n 32)))
+                (= mul_w 64) (< 0 magic 2147483648)
+                (= has_sext 1) (= sext_w 64) (= sext_from_w 32)
+                (or (= input_w 32) (= input_w 64)))""",
+    ),
+    "remainder": (
+        "result_w sum_w quotient_w quotient shift sum factor_shl factor_w shift_q factor_n",
+        """(and (= result_w 32) (= sum_w 32) (= quotient_w 32)
+                (< quotient shift sum) (= factor_w 32) (= factor_shl 1)
+                (= shift_q quotient) (= factor_n 1))""",
+    ),
+}
+
+
+def check_shared_predicate(kind, predicate, expected="unsat"):
+    fields, obligation = obligations[kind]
+    declarations = "\n".join(f"(declare-const {field} Int)" for field in fields.split())
+    prove(f"shared production {kind} certificate violation", f"""
+(set-logic QF_LIA)
+{declarations}
+(assert {predicate})
+(assert (not {obligation}))
+(check-sat)
+""", expected)
+
+
+def verify_matcher_witnesses(cases):
+    formulas = set()
+    for case in cases:
+        name = case["name"]
+        expected = contract[name]
+        if case["accepted"]:
+            formula = check_matcher_certificate(case)
+            if formula:
+                formulas.add(formula)
+        actual = (bool(case["match"][2]), case["match"][5]) if case["accepted"] else None
+        if actual != expected:
+            raise InvalidMatcherCertificate(f"{name}: expected {expected}, saw {actual}")
+    return formulas
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    work = Path(tmp)
+    driver = work / "driver.cpp"
+    driver.write_text(matcher_driver)
+    exe = work / "matcher"
+    cases, predicates = run_actual_matchers(work, exe, driver, source)
+    for kind, predicate in predicates.items():
+        check_shared_predicate(kind, predicate)
+    formulas = verify_matcher_witnesses(cases)
+    if not formulas:
+        raise RuntimeError("No positive matcher certificates")
+    for magic, shift, divisor in sorted(formulas):
+        prove_signed_endpoint_formula(
+            f"production matcher s32 /{divisor} ({magic:#x}, shift {shift})", 32, magic, shift, divisor
+        )
+    print(f"Production matcher certificates: PASS ({len(cases)} cases, {len(formulas)} SMT tuples)")
+    for kind, needle, error in [
+        ("division", "f.product == f.shifted_product &&", "wrong_product: different product SSA"),
+        ("remainder", "f.shift_source == f.quotient &&", "wrong_quotient: different shifted quotient SSA"),
+    ]:
+        if source.count(needle) != 1:
+            raise RuntimeError(f"Production guard not found exactly once: {needle}")
+        mutant, mutant_predicates = run_actual_matchers(work, exe, driver, source.replace(needle, ""))
+        check_shared_predicate(kind, mutant_predicates[kind], "sat")
+        try:
+            verify_matcher_witnesses(mutant)
+        except InvalidMatcherCertificate as rejected:
+            if str(rejected) != error:
+                raise RuntimeError(f"Mutation failed for the wrong reason: {rejected}") from rejected
+        else:
+            raise RuntimeError(f"Production matcher mutation survived: {needle}")
+        print(f"Production matcher mutation: correctly FAIL ({error})")
+
 
 # Check the actual textual native implementation as well as the IR helpers.
 textual = (ROOT / "cpp/src/decompiler/ida_passes_wasm.cpp").read_text()

@@ -1552,7 +1552,7 @@ function arm64ObjectBranchRelocationSites(info, region) {
     // REG-MACHO-OBJECT-BRANCH26: Clang leaves the B/BL field at zero for
     // link-time ARM64_RELOC_BRANCH26 (e.g. BL _strlen). Its bits point back
     // to the call site; that is not a function-entry or local branch edge.
-    // tests/macho-object-decompile.test.mjs also covers a real unrelocated
+    // tests/reg-macho-object-branch26.test.mjs also covers a real unrelocated
     // BL-to-self. Check the table, not the immediate or the site address.
     bySection = new Map();
     for (const r of info.relocations) {

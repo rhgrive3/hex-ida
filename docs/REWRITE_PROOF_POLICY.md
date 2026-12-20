@@ -16,7 +16,20 @@ is sound. A solver timeout or unknown is a failure, not a pass.
   constant families. The harness compiles the actual implementation and
   cross-checks the generic criterion exhaustively at reduced widths.
 - Textual JS/WASM sufficient error-bound arithmetic is also proved; the actual native guard is exercised on valid and invalid constants.
-- Not yet covered: textual parser/matcher provenance, modulo provenance, and matcher widths/extension provenance.
+- #10101, `HEX-SDIV32-PRODUCT-SIGN`: signed widened multiply with
+  product-sign correction and the same-word shifted-add remainder factor.
+  Each of these two new native admission paths must check a certificate
+  predicate over the observed widths, operations and resolved SSA identities.
+  The proof runner instantiates those same production predicates with
+  symbolic operands and checks their implication of the arithmetic lemma
+  preconditions with Z3. It also replays representative native IR graphs,
+  independently checks returned rewrite certificates against the graph, and
+  proves the admitted numeric witness tuples over the whole operand domain.
+  Removing either SSA identity condition makes its symbolic implication fail
+  and admits an invalid native witness. This is not a proof of the entire
+  IR extractor, textual parser, or other matcher shapes.
+- Not yet covered generally: textual parser/matcher provenance, other modulo
+  shapes, and other matcher widths/extension provenance.
   Do not claim universal decompiler equivalence from this proof.
 
 - #10060: nested GP integer cast collapse across all 1,000 `(src, mid, out)`
