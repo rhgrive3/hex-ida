@@ -74,11 +74,33 @@ __attribute__((noinline)) int greet(int x) { return score(x) + 1; }
 __attribute__((noinline, visibility("hidden"))) int score(int x) { return x + 3; }
 __attribute__((noinline)) int greet(int x) { return score(x) + 1; }
 */
+// clang -target arm64-apple-macos11 -O2 -fno-builtin -c external.c -o external.o
+/* external.c
+extern int compute_extra(int x);
+extern unsigned long strlen(const char *s);
+__attribute__((noinline)) int unknown_call_probe(int x) { return compute_extra(x) + 1; }
+__attribute__((noinline)) unsigned long known_call_probe(const char *s) { return strlen(s) + 1; }
+__attribute__((noinline)) int branch_only_probe(int x) { return compute_extra(x); }
+extern void *malloc(unsigned long n);
+extern void *memcpy(void *dst, const void *src, unsigned long n);
+__attribute__((noinline)) char *make_buf(void) {
+  char *p = malloc(4);
+  if (p) memcpy(p, "ink", 4);
+  return p;
+}
+*/
 const fixtureManifest = JSON.parse(await readFile(
   new URL('./fixtures/macho-object-branch26-manifest.json', import.meta.url), 'utf8',
 ));
 
 const fixtures = {
+  'external.o': 'H4sIAAAAAAACA5VUvUvsQBCfJH6cH6iPZ6HdaX+iomDhA+VpIRwoYiEojLkY9bhkE2IOTw7ksLL0wD/Cs7Z+z/cqOztrSxsrLU'
+    + 'SIOJvd3CU5rnBgdvY3szObmdnJw8fL5yCAAiCWbuJ7vslCSOPECwp0pHcpn5Uk7pWsSYzomxW/5Ye4tbq91R7PjcVTST6pIg50'
+    + 'QS1+DtE49r0iO+wQL4rTJeW2mrwnBXk8x3Z1w8cyOymyfcT8StxekTL6iD1V5DamNe9IhJzlNllTgIGmfop4hNeU/DLSiZ9bIj'
+    + 'woP/hCemzEcog4E8vpOxRU/zYCDeq0vaIAP4Lqv+s7DR9T+nqkJzz6tv6nEVSVRvAb6jWobfIzTwC3lNPlBED9VYOb80iv/bwJ'
+    + 'qsuNt/X/oX+RlRL3jyXbkdZ3tE8n+5huG8xJuShq3ea/S9wPkNsQ9nxeyF+8uX2knxY1zWVFzXMZiffEuZ4lKbNSyjnp6VXzYX'
+    + 'vOiIdi89HHsdp6f5UU9jjWWu9pknhYaeW5JnG8LhxHec5LHJHRfGOCdlJYSeGRFAa0TdtwT8HCKRooQFosk5FaL5lYKB8AFjyd'
+    + 'GUfoMOsUXc8pmEAzUmLOCUNDt6xI166xae8YEE5W2TeRfgCeDpZvu7PhOhOuIvMvirp36YgEAAA=',
   'local-pos.o': 'H4sIAAAAAAACAzv/6+0/HgYGRgYGCMECxBkghgIDGEgC8QsG3CABSncwovLZoZgJyo+PL0mtKEHoi48PcY0IwTRPAck8kN4XjF'
     + 'DHsTA0IKuLj0/Ozy1ITC6JL80rz8xLiY/3ccFmjgOUXgE0hBlIf2CEu4kJWb0REEtAw4CBgRsuzgQVBzFAYePABDEbpCIAqoYZ'
     + 'imHhRw74W71/5V9mholA5hSgIYJ/qw+uOMAcf42Bh0EQTEOBBITCsAYqzsCBxW8wcaD7dBUgNBs0vtlEgTQfI6o6PkYFuHn8ID'
@@ -317,4 +339,76 @@ test('REG-MACHO-OBJECT-LOCAL-BL: defined external and VA-zero native bridge case
     assert.equal(relocation.symbol, '_score');
     assert.equal(relocation.localTarget, localTarget, fixture);
   }
+});
+
+test('REG-MACHO-OBJECT-BRANCH26: explicit relocation assembly preserves unresolved branch and page sites', async (t) => {
+  const { session, invoke, decompile } = await runFixture(t, 't1.o');
+  const call = (args = {}) => invoke('decompile_function', { name:'_greet', style:'relocations', ...args });
+  const xrefs = () => invoke('get_xrefs', { name:'_greet', direction:'from' });
+  const before = new Uint8Array(session.bytes);
+  assert.deepEqual((await xrefs()).from, []);
+  const view = await call();
+  assert.ok(!view.error, view.error);
+  assert.equal(view.kind, 'relocation-listing');
+  assert.equal(view.representation, 'aarch64-disassembly');
+  assert.equal(view.completeness, 'partial');
+  assert.equal(view.reason, 'macho-object-relocations-unapplied');
+  assert.deepEqual(view.extent, { kind:'analysis-window', endAddress:'0x44' });
+  assert.equal(view.idaStyleApplied, false);
+  assert.equal(view.truncated, false);
+  assert.match(view.code, /0x18: bl "_strlen" ; link target, address unresolved/);
+  assert.match(view.code, /0x40: b "_puts" ; link target, address unresolved/);
+  for (const relocation of view.relocations) {
+    assert.equal(relocation.targetAddress, null);
+    assert.equal(Object.hasOwn(relocation, 'prototype'), false);
+    if (relocation.records.some((r) => r.type === 3 || r.type === 4)) {
+      assert.ok(view.code.includes(`${relocation.address}: ${relocation.mnemonic} <relocation pending>`));
+    }
+  }
+  const symbolic = view.relocations.filter((r) => r.kind.startsWith('direct-'));
+  assert.deepEqual(symbolic.map((r) => [r.kind, r.records[0].symbol, r.records[0].symbolDefinition]), [
+    ['direct-call', '_strlen', 'undefined-external'],
+    ['direct-call', '_printf', 'undefined-external'],
+    ['direct-branch', '_puts', 'undefined-external'],
+  ]);
+  const short = await call({ maxLines:1 });
+  assert.equal(short.returnedLines, 1);
+  assert.equal(short.totalLines, view.totalLines);
+  assert.equal(short.truncated, true);
+  assert.equal(short.code.split('\n').length, 1);
+  assert.deepEqual(short.relocations, []);
+  assert.match((await decompile('_greet')).error, /macho-object-relocations-unapplied/);
+  assert.deepEqual((await xrefs()).from, []);
+  assert.deepEqual(session.bytes, before);
+  assert.match((await call({ address:'0xc' })).error, /exact-function-start-and-analysis-window-unavailable/);
+  assert.match((await call({ name:'_add3' })).error, /no-code-relocations/);
+});
+
+test('REG-MACHO-OBJECT-BRANCH26: symbolic calls need undefined nlist slots, not an address or standard prototype', async (t) => {
+  const ext = await runFixture(t, 'external.o');
+  const inspect = (file, name) => file.invoke('decompile_function', { name, style:'relocations' });
+  for (const [name, symbol, kind] of [
+    ['_unknown_call_probe', '_compute_extra', 'direct-call'],
+    ['_known_call_probe', '_strlen', 'direct-call'],
+    ['_branch_only_probe', '_compute_extra', 'direct-branch'],
+  ]) {
+    const view = await inspect(ext, name);
+    assert.ok(!view.error, view.error);
+    assert.deepEqual(view.relocations.map((r) => [r.kind, r.targetAddress, r.records[0]]),
+      [[kind, null, { type:2, symbol, symbolDefinition:'undefined-external' }]]);
+    assert.match((await ext.decompile(name)).error, /macho-object-relocations-unapplied/);
+  }
+  const buffer = await inspect(ext, '_make_buf');
+  assert.ok(!buffer.error, buffer.error);
+  assert.deepEqual(buffer.relocations.filter((r) => r.kind === 'direct-call').map((r) => r.records[0].symbol), ['_malloc', '_memcpy']);
+  assert.match(buffer.code, /adrp <relocation pending>/);
+  assert.match((await ext.decompile('_make_buf')).error, /macho-object-relocations-unapplied/);
+  const staticObject = await runFixture(t, 'local-pos.o');
+  const staticView = await inspect(staticObject, '_greet');
+  assert.ok(!staticView.error, staticView.error);
+  assert.deepEqual(staticView.relocations.map((r) => [r.targetAddress, r.records[0].symbol, r.records[0].symbolDefinition]),
+    [[null, '_score', 'defined-in-object']]);
+  const linked = await runFixture(t, 'local-pos-linked');
+  assert.match((await inspect(linked, '_greet')).error, /requires-unlinked-little-endian-arm64-macho/);
+  assert.ok(!(await linked.decompile('_greet')).error);
 });

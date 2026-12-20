@@ -23,4 +23,6 @@ C++ の変更を含む PR をチェックアウトしただけでは、MCP が�
 3. ARM64 の疑似Cを表示するには、返った **関数の開始アドレス**を `decompile_function` の `address` に渡します。例えば `{"address":"0x2102ec"}`。接頭辞 `0x` がない数字は十進数です。`name` でも指定できます。関数の途中を指定した場合は、表示された開始アドレスを指定し直してください。候補が示されない場合は `search_symbols` の一覧を確認してください。
    ELF の `fib@plt` のような検証済みのリンク用スタブも、名前または正確な開始アドレスで開けます。返るのは疑似Cや `fib` の本体ではなく、スタブ自身の逆アセンブル（`kind: "linkage-thunk"`、`representation: "aarch64-disassembly"`）です。`linkage` にリンク時のシンボル名と GOT スロットのアドレスが付き、実行時の呼び出し先を確定するものではありません。
 
+   未リンクの ARM64 Mach-O `.o` で `macho-object-relocations-unapplied` が出た場合は、同じ関数に `"style":"relocations"` を指定できます。これは疑似Cではなく、アドレスが未確定の B/BL と、アドレス生成命令などの未適用の再配置を示す逆アセンブルです。たとえば `{"name":"_greet","style":"relocations"}`。再配置先のアドレスや関数の引数は推定しません。
+
 ほかに `get_class_tree`（クラスとフォルダ）、`get_xrefs`（参照元・参照先）、`find_paths`（呼び出し経路）があります。各ツールの引数は MCP の `tools/list` で確認できます。`open_binary` 以外のツールで `path` を省略すると、現在アクティブなバイナリが対象です。

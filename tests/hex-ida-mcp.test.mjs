@@ -1373,6 +1373,13 @@ for (const [variant, packed] of Object.entries(LINKED_AARCH64_TABLES)) {
       const raw = await dec('name_of', 'raw');
       assert.match(raw, /\(a1 & 1\)/);
       assert.doesNotMatch(raw, /names @/);
+      if (variant === 'tablePageOffset') {
+        const backing = /static const uint8_t unk_200000\[(\d+)\] = \{([^}]*)\}/.exec(raw);
+        assert.ok(backing, 'raw decompilation keeps the byte backing');
+        assert.ok(Number(backing[1]) >= 392, 'the two uint64 words at 376 and 384 must be present');
+        const data = Buffer.from(backing[2].match(/0x[0-9a-f]{2}/g).map(hex => Number(hex)));
+        assert.deepEqual(data.subarray(376,392), Buffer.from(bytes.subarray(376,392)));
+      }
       const branch = await dec('if_name');
       assert.ok(branch.includes(many + ': "many"') && branch.includes(nine + ': "nine"'), branch);
       assert.doesNotMatch(branch, /unk_/);
@@ -1426,4 +1433,44 @@ it('REG-MCP-ELF-STRING-TABLE: does not guess an ambiguous object or a wider inde
   assert.equal(projectElfStringDisplay(padded, { image, bytes, strings:image.strings }), padded);
   const relocated = { ...image, relocations:[{ type:1031, address:tableVA, source:'PT_DYNAMIC-RELA' }] };
   assert.equal(projectElfStringDisplay(code(1), { image:relocated, bytes, strings:image.strings }), code(1));
+});
+
+// Freestanding Clang/LLD 19.1.7 (-target aarch64-linux-gnu -O2, static ELF).
+// uint64_t combine_three(uint64_t a, uint64_t b, uint64_t c) { return (a + 3*b) ^ (c*5); }
+// volatile uint64_t g_counter = 17;
+// uint64_t use_three(uint64_t a, uint64_t b, uint64_t c) {
+//   g_counter = combine_three(a,b,c); return g_counter + 9;
+// }
+// Both functions are noinline. ADRP targets 0x220000, while .data's PT_LOAD starts at g_counter.
+it('REG-MCP-MAPPED-ADRP-STORAGE: restores the IDA operands without changing the raw producer', async () => {
+  const packed = [
+    'H4sIAAAAAAACA6VUz2sTQRR+s5ukW0SpNmhPug0RIsrSIPjroC1URQi27qm3dZOM7dJmIpuJRnJwvQm5tCf/AC9NTj0IetLWo3d7',
+    'thHBo2IvQcI6Sd6k2U2qSB/JfPu+ed+bx755+/x25o5CCEhT4C10vHdkuuvPIr+t9kMEdw2iYh0Ta0z4kYG4WdADOIWpJWoYR1B3',
+    'YHoAlzB+qV8a6a/RwP50ALcweguGdZ1aNQXrUBJBhGB9UvfgG8/H4P8tFSG1e5pS0wjUgIx/2lat3Xb1Q72twkbL91+9BFiHKGlp',
+    '0bkWnIeNdnVnU8Z8V6HxRSWNPVVpNFW10dEAubUrXthA3Pv6Q+KZO4pnJiKeub9AurmbIveLqGc2Y575S+Q5p6uf3/z2J/YE3+zm',
+    'jYu8k439hbn663HPbFc/bn71/TMnZeEZh61S94Y+T7OOzfRMZl5PXzfSxlVAJrdms2X9CXVLTpHhnp66fDGbvvCX99Hr908/zB/D',
+    'Xdk/aSfwNsr+SOvVqQ7lj4v/qYE8ceQTyK8hn0T+UjeXMtT/Kxi/jvEp5O8iL+diUR5scFrhYORtboORKxYKlAm39KzA7azAlRJ3',
+    'e089hEdOhZddauQgWYFkvvMTqqzDqMVXXEqhXJJPy1auWGaculBmq6z4lFkOyzsuzXGwStx2ORzdyMBsBOcpPEc9i4T8MdTLjhzM',
+    'VXieRvvHUT8T4idQf3NEvYN4untLhm0RyR/ox/C7Ic+fQjw78jaJ7xeSM4ec35/zQ/SPkbz/D/0fDOKlZYAFAAA=',
+  ].join('');
+  const bytes = decodeAarch64ElfFixture('mappedAdrpStorage', packed);
+
+  // Exercise separate cold sessions in both orders as well as both warm paths.
+  for (const first of ['ida', 'raw']) {
+    await exerciseAarch64Mcp(bytes, async (_opened, call) => {
+      const get = (style) => call('decompile_function', { name:'use_three', style });
+      const firstResult = await get(first);
+      const ida = first === 'ida' ? firstResult : await get('ida');
+      const raw = first === 'raw' ? firstResult : await get('raw');
+      assert.equal(ida.completeness, 'partial');
+      assert.match(ida.code, /g_counter = combine_three\(a1, a2, a3\);/);
+      assert.match(ida.code, /64-bit access at 0x220208; source type unknown/);
+      assert.match(ida.code, /return g_counter \+ 9;/);
+      assert.equal(raw.completeness, 'partial');
+      assert.match(raw.code, /combine_three\(\/\* arguments unknown \*\/\)/);
+      assert.doesNotMatch(raw.code, /source type unknown|extern volatile[ ]+[A-Za-z_0-9]+[ ]+g_counter/);
+      assert.equal((await get('raw')).code, raw.code, 'preview cache must not replace raw output');
+      assert.equal((await get('ida')).code, ida.code, 'raw cache must not replace the IDA preview');
+    });
+  }
 });

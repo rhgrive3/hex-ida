@@ -28,6 +28,10 @@
     "global-hidden.o": {
       "size": 608,
       "sha256": "ed8d1a758482f54743e227d466fbd66cb561a05f799f22f4982324d8a914f461"
+    },
+    "external.o": {
+      "size": 1160,
+      "sha256": "19c276c27fc1918f5633a51ef5d9b282c6b51c8f8dc2bcd9a7d6371b58b90918"
     }
   }
 }

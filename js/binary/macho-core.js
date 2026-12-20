@@ -972,6 +972,23 @@ function readRawMachOSymbolNames(r, symtabs, bits, budget = null, maxSymbols = 2
   return names;
 }
 
+// The relocation's symbol index identifies an exact table slot. A same-named
+// definition elsewhere in the image must not turn an undefined link symbol
+// into a concrete address; common symbols carry a size, not a definition.
+function objectBranchSymbolDefinition(r, symtabs, sections, index, symbol) {
+  const st = symtabs.length === 1 ? symtabs[0] : null;
+  if (!st || index >= st.nsyms || st.symoff + st.nsyms * 16 > r.length
+      || st.stroff + st.strsize > r.length || !/^[!-~]{1,256}$/.test(symbol || '')) return null;
+  const pos = st.symoff + index * 16;
+  const strx = r.u32(pos);
+  if (strx === 0 || strx + symbol.length >= st.strsize || r.u8(st.stroff + strx + symbol.length) !== 0) return null;
+  const type = r.u8(pos + 4), ordinal = r.u8(pos + 5), value = r.u64(pos + 8);
+  if (type === 0x01 && ordinal === 0) return value === 0n ? 'undefined-external' : 'common';
+  if ((type & ~0x11) !== 0x0e) return null;
+  const owner = sections[ordinal - 1];
+  return owner && value >= owner.address && value < owner.address + owner.size ? 'defined-in-object' : null;
+}
+
 function parseObjectRelocations(r, symtabs, image, bits, sharedBudget = null) {
   const budget = ensureMachOMetadataBudget(image, sharedBudget);
   const sectionsWithRelocs = image.sections.filter((sec) => sec && sec.nreloc > 0);
@@ -1034,7 +1051,10 @@ function parseObjectRelocations(r, symtabs, image, bits, sharedBudget = null) {
           symbol = target.segment && target.name ? `${target.segment},${target.name}` : (target.name || null);
         }
       }
+      const symbolDefinition = isArm64 && is64 && extern && type === 2 && symbol
+        ? objectBranchSymbolDefinition(r, symtabs, image.sections, symbolIndex, symbol) : null;
       image.relocations.push({
+        ...(symbolDefinition ? { symbolDefinition } : {}),
         address: baseAddr + BigInt(rAddress),
         section: sec.name || '',
         segment: sec.segment || '',

@@ -24,6 +24,10 @@
     "tablePageOffset": {
       "size": 2904,
       "sha256": "6aa021614d28fd10bdd935de378c4733731e780c7bf45be576b9b523ec3f4858"
+    },
+    "mappedAdrpStorage": {
+      "size": 1408,
+      "sha256": "bcd8315b6ce48200a123ce62bfab4b5f3c1d38785fdc9f8c18ad30bad8052900"
     }
   }
 }

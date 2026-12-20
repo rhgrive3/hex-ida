@@ -549,6 +549,8 @@ function tryWasmDecompile(model, opts) {
     sections: opts?.sections ?? model?.sections ?? null,
     functionPrototype: opts?.functionPrototype ?? model?.functionPrototype ?? null,
     abiAdapter: opts?.abiAdapter ?? null,
+    allowLinkedStorageDisplay: opts?.allowLinkedStorageDisplay === true,
+    dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
     userOverlayOpts: overlayActive ? opts : null,
     allowGeneralObjcWasm: opts?.allowGeneralObjcWasm === true || opts?.objcSyntax === 'c',
   };

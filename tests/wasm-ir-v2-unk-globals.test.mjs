@@ -356,3 +356,191 @@ test('IR v2 signature that exposes a callee-saved register as an input is detect
     '#include <stdint.h>\nuint32_t func0(uint64_t a1)\n{\n    uint64_t in_x29 = 0;\n    return 0;\n}\n'), false);
   assert.equal(irV2SignatureLeaksCalleeSavedInputs(null), false);
 });
+
+// REG-IRV2-SCALAR-ADRP-PREFIX: in lld's AArch64 ELF, ADRP's base can
+// precede the mapped PT_LOAD; only the exact typed address is accessed.
+test('a single exact linked scalar beyond the ADRP page prefix keeps its global identity', () => {
+  const offset = 64 + 56;
+  const addr = 0x220000 + offset; // PT_LOAD VA and file offset have the same page delta
+  const payload = new Uint8Array(96);
+  payload[0] = 17;
+  payload.set(new TextEncoder().encode('\0g_counter\0'), 8);
+  const view = new DataView(payload.buffer);
+  view.setUint32(48, 1, true); // index 1, st_name
+  view.setUint8(52, 0x11); // STB_GLOBAL | STT_OBJECT
+  view.setUint16(54, 2, true); // .data
+  view.setBigUint64(56, BigInt(addr), true);
+  view.setBigUint64(64, 8n, true);
+  const { buf } = buildMinimalElf64({
+    payload,
+    phdrs: [{ flags: 6, offset, vaddr: addr, filesz: 8, memsz: 8 }],
+    shstrtab: '\0.shstrtab\0.data\0.strtab\0.symtab\0',
+    shdrs: [
+      {},
+      { name: '.shstrtab', type: 3, isShstr: true },
+      { name: '.data', type: 1, flags: 3, addr, offset, size: 8 },
+      { name: '.strtab', type: 3, offset: offset + 8, size: 16 },
+      { name: '.symtab', type: 2, offset: offset + 24, size: 48, entsize: 24, link: 3 },
+    ],
+  });
+  new DataView(buf.buffer).setUint16(16, 2, true); // ET_EXEC
+  const access = '*(uint64_t*)((uint8_t*)unk_220000 + 0x78)';
+  const code = `#include <stdint.h>
+extern unsigned char unk_220000[];
+extern uint64_t combine_three();
+int64_t use_three(uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    uint64_t call_result;
+    uint64_t stored;
+    call_result = combine_three(a1, a2, a3);
+    ${access} = call_result;
+    stored = ${access};
+    return stored + 9;
+}
+`;
+  const out = materializeIrV2UnkGlobals(code, { fileBytes: buf, allowLinkedStorageDisplay: true });
+  assert.equal(out.unresolvedUnkCount, 0);
+  assert.equal(out.linkedStorageTypeUnproven, true);
+  assert.match(out.text, /64-bit access at 0x220078; source type unknown/);
+  assert.equal(materializeIrV2UnkGlobals(code, { fileBytes: buf }).text, code, 'raw/TU are opt-out by default');
+  const dwarfGlobals = new Map([['220078', { name: 'g_counter', cType: 'double', byteSize: 8 }]]);
+  assert.equal(materializeIrV2UnkGlobals(code, { fileBytes: buf, allowLinkedStorageDisplay: true, dwarfGlobals }).text, code,
+    'do not overwrite a genuine source type with machine storage width');
+  assert.equal(out.unresolvedRelocations, false);
+  assert.equal(out.addedLines, 0, 'source mapping line numbering is unchanged');
+  assert.match(out.text, /extern volatile uint64_t g_counter;/);
+  assert.match(out.text, /call_result = combine_three\(a1, a2, a3\);\s*g_counter = call_result;\s*stored = g_counter;/);
+  assert.doesNotMatch(out.text, /unk_220000|static.*g_counter/);
+
+  for (const unavailable of [
+    code.replace('0x78', '0x80'), // outside the only named scalar
+    code.replace('0x78', 'a1'),
+    code.replace('return ', 'uint64_t g_counter = 0; return '), // name collision
+    code.replace('return ', 'opaque(unk_220000); return '), // escapes the original page
+    code.replace('(uint64_t*)', '(uint32_t*)'), // two distinct widths
+    code.replace(`stored = ${access};`, `stored = ${access}[1];`),
+    code.replace(`stored = ${access};`, `stored = &${access};`),
+    code.replace(`stored = ${access};`, 'stored = 0;'), // no proved read
+  ]) {
+    const r = materializeIrV2UnkGlobals(unavailable, { fileBytes: buf, allowLinkedStorageDisplay: true });
+    assert.ok(r.unresolvedUnkCount > 0);
+    assert.equal(r.text, unavailable);
+  }
+  const duplicate = (dv, width) => {
+    const shoff = Number(dv.getBigUint64(40, true));
+    dv.setBigUint64(shoff + 4 * 64 + 32, 72n, true); // extend .symtab into reserved payload
+    dv.setUint32(offset + 72, 1, true);
+    dv.setUint8(offset + 76, 0x11);
+    dv.setUint16(offset + 78, 2, true);
+    dv.setBigUint64(offset + 80, BigInt(addr), true);
+    dv.setBigUint64(offset + 88, BigInt(width), true);
+  };
+  for (const corrupt of [
+    (dv) => duplicate(dv, 8), // duplicate is ambiguous (even same width)
+    (dv) => duplicate(dv, 4), // conflicting object width
+    (dv) => dv.setUint16(16, 1, true), // ET_REL
+    (dv) => dv.setUint8(offset + 52, 1), // local object, cannot use extern
+    (dv) => dv.setBigUint64(offset + 64, 4n, true), // partial object width
+    (dv) => dv.setBigUint64(64 + 32, 4n, true), // access past file-backed bytes
+    (dv) => dv.setUint32(Number(dv.getBigUint64(40, true)) + 4 * 64 + 4, 4, true), // SHT_RELA
+  ]) {
+    const mutated = new Uint8Array(buf);
+    corrupt(new DataView(mutated.buffer));
+    const r = materializeIrV2UnkGlobals(code, { fileBytes: mutated, allowLinkedStorageDisplay: true });
+    assert.ok(r.unresolvedUnkCount > 0);
+    assert.equal(r.text, code);
+  }
+});
+
+test('REG-IR-V2-ELF-MASKED-RODATA-SIZE: exact static object backs both masked qword reads', () => {
+  const fileStart = 64 + 2 * 56;
+  const objectFileOffset = 0x108;
+  const objectAddr = 0x1108n;
+  const strtab = new TextEncoder().encode('\0names\0');
+  const strtabFileOffset = 0x180, symtabFileOffset = 0x1a0;
+  const expected = Uint8Array.of(0x40, 0x01, 0x20, 0, 0, 0, 0, 0, 0x48, 0x01, 0x20, 0, 0, 0, 0, 0);
+  const fixture = ({ symbol = true, programType = 0, elfType = 2, machine = 183,
+    roFlags = 2, shortFile = false, overlappingSymbol = false, relocType = 0 } = {}) => {
+    const payload = new Uint8Array(0x200);
+    payload.set(expected, objectFileOffset - fileStart);
+    payload.set(strtab, strtabFileOffset - fileStart);
+    const dv = new DataView(payload.buffer);
+    const writeObject = (p, addr) => {
+      dv.setUint32(p, 1, true);
+      payload[p + 4] = 0x11; // STB_GLOBAL | STT_OBJECT
+      dv.setUint16(p + 6, 2, true); // .rodata
+      dv.setBigUint64(p + 8, addr, true);
+      dv.setBigUint64(p + 16, 16n, true);
+    };
+    const sym = symtabFileOffset - fileStart + 24;
+    writeObject(sym, objectAddr);
+    if (overlappingSymbol) writeObject(sym + 24, objectAddr + 8n);
+    const { buf } = buildMinimalElf64({
+      phdrs: [
+        { flags:4, offset:0, vaddr:0x1000, filesz:shortFile ? 0x110 : 0x200, memsz:0x200 },
+        { type:programType },
+      ],
+      shstrtab:'\0.shstrtab\0.rodata\0.strtab\0.symtab\0.relr.dyn\0',
+      shdrs:[
+        { type:0 },
+        { name:'.shstrtab', type:3, isShstr:true },
+        { name:'.rodata', type:1, flags:roFlags, addr:objectAddr, offset:objectFileOffset, size:24 },
+        { name:'.strtab', type:3, offset:strtabFileOffset, size:strtab.length },
+        ...(symbol ? [{ name:'.symtab', type:2, offset:symtabFileOffset, size:overlappingSymbol ? 72 : 48, link:3, entsize:24 }] : []),
+        ...(relocType ? [{ name:'.relr.dyn', type:relocType, offset:0x1f0, size:8, entsize:8 }] : []),
+      ],
+      payload,
+    });
+    const header = new DataView(buf.buffer);
+    header.setUint16(16, elfType, true);
+    header.setUint16(18, machine, true);
+    return buf;
+  };
+  const expr = 'return *(uint64_t *)((uint64_t)unk_1000 + 264 + 8ULL * (a1 & 1));';
+  const code = '#include <stdint.h>\nextern unsigned char unk_1000[];\nint64_t name_of(uint32_t a1)\n{\n    ' + expr + '\n}\n';
+  const backing = (text) => /static (?:const )?uint8_t unk_1000\[(\d+)\] = \{([^}]*)\}/.exec(text);
+  const out = materializeIrV2UnkGlobals(code, { fileBytes:fixture() });
+  assert.equal(out.unresolvedUnkCount, 0);
+  const [_, extent, data] = backing(out.text);
+  assert.equal(Number(extent), 288);
+  assert.ok(out.text.includes(expr), 'the original raw address/index expression is retained');
+  const bytes = Uint8Array.from(data.match(/0x[0-9a-f]{2}/g), hex => Number(hex));
+  assert.deepEqual(bytes.subarray(264, 280), expected, 'both static qwords retain their exact bytes');
+
+  const printer = code.replace(expr, [
+    'uint32_t v4;', 'uint64_t v11;', 'uint32_t sv_4;', 'sv_4 = a1;', 'v4 = sv_4;',
+    'v11 = *(uint64_t*)((uint64_t)unk_1000 + 264 + ((uint64_t)(v4 & 1) << 3));', 'return v11;',
+  ].join('\n    '));
+  const printOut = materializeIrV2UnkGlobals(printer, { fileBytes:fixture() });
+  assert.equal(backing(printOut.text)?.[1], '288');
+  for (const altered of [
+    printer.replace('v4 = sv_4;', 'v4 = a1;'),
+    printer.replace('v4 = sv_4;', 'v4 = sv_4 + 1;'),
+    printer.replace('uint32_t v4;', 'uint64_t v4;'),
+    printer.replace('return v11;', 'return v4;'),
+    printer.replace('v4 & 1', 'v4 & 3'),
+  ]) {
+    assert.equal(backing(materializeIrV2UnkGlobals(altered, { fileBytes:fixture() }).text)?.[1], '272');
+  }
+
+  // Every negative is inspected only as generated text; no emitted C is run.
+  for (const opts of [
+    { symbol:false }, { programType:2 }, { programType:3 }, { programType:7 },
+    { relocType:19 }, { elfType:3 }, { machine:62 }, { roFlags:0x802 }, { shortFile:true },
+    { overlappingSymbol:true },
+  ]) {
+    const rejected = materializeIrV2UnkGlobals(code, { fileBytes:fixture(opts) });
+    assert.equal(backing(rejected.text)?.[1], '272', JSON.stringify(opts));
+  }
+  for (const altered of [
+    code.replace('a1 & 1', 'a1 & 3'),
+    code.replace(' + 264 + ', ' + 0264 + '), // decimal-looking octal is not an exact offset
+    code.replace('    return', '    if (a1) ' + expr + '\n    return'),
+    code.replace('    return', '    if (a1) return (uint64_t)unk_1000;\n    return'),
+  ]) {
+    const rejected = materializeIrV2UnkGlobals(altered, { fileBytes:fixture() });
+    assert.equal(backing(rejected.text)?.[1], altered.includes('return (uint64_t)unk_1000;') ? undefined : '272');
+  }
+  const shadow = code.replace('uint32_t a1', 'uint32_t unk_1000').replace('a1 & 1', 'unk_1000 & 1');
+  assert.equal(backing(materializeIrV2UnkGlobals(shadow, { fileBytes:fixture() }).text), null);
+});

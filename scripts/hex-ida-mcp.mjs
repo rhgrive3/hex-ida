@@ -22,7 +22,7 @@ import { extractCallGraphFromProgram, runWasmStructuralAnalysis } from '../js/an
 import { idaStyleText } from '../js/decompiler/ida-style.js';
 import { projectElfStringDisplay } from '../js/decompiler/elf-string-display.js';
 import { vendorOf, learnVendors } from '../js/vendors.js';
-import { Backend } from '../js/backend.js';
+import { Backend, CHUNK_ROWS } from '../js/backend.js';
 import { ArtifactStore } from '../js/core/artifacts/store.js';
 import { MemoryArtifactBackend } from '../js/core/artifacts/backends.js';
 import { ArtifactAnalysisOrchestrator } from '../js/cache/artifact-orchestration.js';
@@ -307,14 +307,14 @@ export const TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: 'decompile_function',
-    description: 'Decompile an ARM64 function to IDA-style or raw pseudo-C, or disassemble a verified AArch64 ELF PLT linkage thunk.',
+    description: 'Decompile an ARM64 function to pseudo-C, inspect unlinked Mach-O ARM64 relocations as assembly, or disassemble a verified AArch64 ELF PLT thunk.',
     inputSchema: {
       type: 'object',
       properties: {
         address: { type: 'string', description: 'Exact function start address. Prefix hexadecimal with 0x (e.g. "0x100004000"); digits without a prefix are decimal.' },
         name: { type: 'string', description: 'Function symbol name (used when address is omitted).' },
         path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
-        style: { type: 'string', enum: ['ida', 'raw'], description: 'Output style: "ida" (Wave 5 IDA-style, default) or "raw".' },
+        style: { type: 'string', enum: ['ida', 'raw', 'relocations'], description: 'Output: "ida" (default), "raw" pseudo-C, or "relocations" (unlinked Mach-O ARM64 assembly only).' },
         maxLines: { type: 'integer', minimum: 1, maximum: 4000, description: 'Maximum output lines (default: 400).' },
       },
     },
@@ -1629,6 +1629,148 @@ export function createMcpServer(options = {}) {
     };
   }
 
+  // Assembly only: no effective address, import ABI, or CFG edge can be
+  // inferred from a linker placeholder. In particular, zero imm26 is not a
+  // call to VA 0, and an unlinked PAGE/PAGEOFF pair is not a live address.
+  async function renderMachOObjectRelocations(session, rt, addr, maxLines) {
+    const { app, backend } = rt;
+    const slice = app.currentSlice();
+    const info = slice?.info;
+    const range = app.validatedFunctionRange(addr);
+    const fail = (reason) => { throw new Error(`Mach-O relocation listing failed at ${formatHex(addr)}: ${reason}`); };
+    if (session.image.format !== 'macho' || session.image.arch !== 'arm64' || session.image.endian !== 'little'
+        || session.image.metadata?.filetype !== 1 || info?.filetype !== 1 || info.is64 !== true) {
+      fail('requires-unlinked-little-endian-arm64-macho');
+    }
+    if (info.objectRelocationsComplete !== true || info.truncated || !Array.isArray(info.relocations)) fail('relocation-table-unavailable');
+    if (session.image.metadata.machoMetadata?.reasons?.some((reason) => reason.startsWith('data-in-code:'))) {
+      fail('data-in-code-table-unavailable');
+    }
+    if (!range.ok || range.start !== addr || (range.complete !== true && range.reason !== 'function-end-unproven')) {
+      fail('exact-function-start-and-analysis-window-unavailable');
+    }
+    const { end, region } = range;
+    const delta = addr - region.vmAddr, span = end - addr;
+    const owner = session.image.sections.filter((s) => s.name === region.section && s.segment === region.segment);
+    if (region.kind !== 'section' || !region.exec || owner.length !== 1 || owner[0].address !== region.vmAddr
+        || owner[0].size !== region.size || owner[0].fileOffset !== region.fileOffset || region.truncated
+        || delta < 0n || (delta & 3n) !== 0n || span <= 0n || (span & 3n) !== 0n
+        || delta / 4n + BigInt(maxLines) > BigInt(Number.MAX_SAFE_INTEGER)) fail('instruction-mapping-unavailable');
+
+    const sites = new Map();
+    // Match the complete table for this owning section, not just a single
+    // record or a same-named symbol at an unrelated address.
+    const inSection = (r) => r.section === region.section && r.segment === region.segment;
+    const sectionRelocs = session.image.relocations.filter(inSection);
+    const workerRelocs = info.relocations.filter(inSection);
+    if (sectionRelocs.length !== owner[0].nreloc || sectionRelocs.length !== workerRelocs.length) fail('relocation-table-unavailable');
+    const recordKey = (r) => JSON.stringify([String(r.address), r.type, r.symbolIndex, r.symbol, r.pcrel, r.extern, r.length, r.addend]);
+    const workerCounts = new Map();
+    for (const r of workerRelocs) {
+      const key = recordKey(r);
+      workerCounts.set(key, (workerCounts.get(key) ?? 0) + 1);
+    }
+    for (const r of sectionRelocs) {
+      const key = recordKey(r), count = workerCounts.get(key);
+      if (!count) fail('relocation-table-unavailable');
+      if (count === 1) workerCounts.delete(key);
+      else workerCounts.set(key, count - 1);
+    }
+    for (const r of sectionRelocs) {
+      // Only whole instruction-word sites are printable in this listing.
+      // Reject overlap/unaligned widths instead of leaking the second word.
+      if (typeof r.address !== 'bigint' || r.address < region.vmAddr || r.address >= region.vmAddr + region.size) {
+        fail('relocation-site-unavailable');
+      }
+      const width = 1n << BigInt(r.length);
+      if (r.address >= end || r.address + width <= addr) continue;
+      if (r.address < addr || r.address + width > end || (r.address & 3n) !== 0n || width !== 4n) {
+        fail('relocation-site-not-one-instruction');
+      }
+      const rows = sites.get(r.address);
+      if (rows?.length >= 2) fail('relocation-site-ambiguous');
+      if (rows) rows.push(r);
+      else sites.set(r.address, [r]);
+    }
+    if (!sites.size) fail('no-code-relocations');
+    const totalRows = span / 4n;
+    if (totalRows > BigInt(Number.MAX_SAFE_INTEGER)) fail('function-range-too-large');
+    const totalLines = Number(totalRows);
+    const returnedLines = Math.min(totalLines, maxLines);
+    const fileOffset = region.fileOffset + delta;
+    const gen = backend.gen;
+    const read = await backend.readAt(addr, returnedLines * 4, false);
+    if (backend.gen !== gen || app.currentSlice() !== slice || !read?.found || read.region !== region.name
+        || read.fileOffset !== fileOffset || !(read.bytes instanceof Uint8Array)
+        || read.bytes.length !== returnedLines * 4) fail('instruction-mapping-unavailable');
+    const byteIndex = Number(fileOffset);
+    if (!Number.isSafeInteger(byteIndex) || byteIndex < 0 || byteIndex + read.bytes.length > session.bytes.byteLength
+        || !read.bytes.every((byte, i) => byte === session.bytes[byteIndex + i])) fail('instruction-mapping-unavailable');
+    const words = new DataView(read.bytes.buffer, read.bytes.byteOffset, read.bytes.byteLength);
+    const listing = [], relocations = [];
+    const startRow = Number(delta / 4n);
+    let chunk = null, chunkIndex = -1;
+    for (let i = 0; i < returnedLines; i++) {
+      const row = startRow + i, rowAddr = addr + BigInt(i * 4);
+      const nextChunk = Math.floor(row / CHUNK_ROWS);
+      if (nextChunk !== chunkIndex) {
+        chunk = await backend.fetchChunk(region.id, nextChunk, true);
+        if (backend.gen !== gen || app.currentSlice() !== slice || chunk?.error || !(chunk?.bytes instanceof Uint8Array)) {
+          fail('instruction-mapping-unavailable');
+        }
+        chunkIndex = nextChunk;
+      }
+      const rowIndex = row % CHUNK_ROWS;
+      const word = words.getUint32(i * 4, true);
+      const chunkOffset = rowIndex * 4;
+      if (chunkOffset + 4 > chunk.bytes.length || [0, 1, 2, 3].some((j) => chunk.bytes[chunkOffset + j] !== read.bytes[i * 4 + j])) {
+        fail('instruction-mapping-unavailable');
+      }
+      const mnemonic = chunk.mn?.[rowIndex];
+      const at = sites.get(rowAddr);
+      const prefix = formatHex(rowAddr) + ': ';
+      const knownData = [0n, 1n, 2n, 3n].some((j) => session.image.isDataInCode(rowAddr + j));
+      if (knownData && at) fail('relocation-site-is-data-in-code');
+      if (knownData || !mnemonic || mnemonic.startsWith('.')) {
+        if (at) fail('relocation-site-not-an-instruction');
+        listing.push(prefix + '.long ' + formatHex(BigInt(word)) + ' ; data or undecoded');
+      } else if (at) {
+        const r = at[0];
+        const opcode = word === 0x94000000 ? 'bl' : word === 0x14000000 ? 'b' : null;
+        const supported = at.length === 1 && r.type === 2 && r.pcrel === true && r.extern === true
+          && opcode === mnemonic && opcode != null
+          && (r.symbolDefinition === 'undefined-external' || r.symbolDefinition === 'defined-in-object')
+          && typeof r.symbol === 'string' && r.symbol.length <= 256;
+        const named = typeof r.symbol === 'string' && r.symbol.length <= 256 ? r.symbol : null;
+        const records = at.map((entry) => ({
+          type: entry.type,
+          symbol: typeof entry.symbol === 'string' && entry.symbol.length <= 256 ? entry.symbol : null,
+          symbolDefinition: entry.symbolDefinition ?? null,
+          ...(entry.isAddend ? { addend: entry.addend } : {}),
+        }));
+        relocations.push({ address:formatHex(rowAddr), mnemonic,
+          kind:supported ? (opcode === 'bl' ? 'direct-call' : 'direct-branch') : 'unapplied-relocation',
+          targetAddress:null, records });
+        listing.push(supported
+          ? prefix + mnemonic + ' ' + JSON.stringify(named) + ' ; link target, address unresolved'
+          : prefix + mnemonic + ' <relocation pending> ; ' + records.map((e) =>
+              `type=${e.type}${e.symbol == null ? '' : ' ' + JSON.stringify(e.symbol)}`).join(', '));
+      } else {
+        const operands = chunk.ops?.[rowIndex];
+        listing.push(prefix + mnemonic + (operands ? ' ' + operands : ''));
+      }
+    }
+    return {
+      path:session.realPath, address:formatHex(addr), name:nameForAddr(session, addr),
+      style:'relocations', idaStyleApplied:false, kind:'relocation-listing',
+      representation:'aarch64-disassembly', completeness:'partial',
+      reason:'macho-object-relocations-unapplied',
+      extent:{ endAddress:formatHex(end), kind:range.complete === true ? 'proven-function' : 'analysis-window' },
+      totalLines, returnedLines,
+      truncated:returnedLines < totalLines, relocations, code:listing.join('\n'),
+    };
+  }
+
   /* ── Tool 4: decompile_function ───────────────────────────── */
 
   async function handleDecompileFunction(args = {}) {
@@ -1645,6 +1787,9 @@ export function createMcpServer(options = {}) {
     const maxLines = clampInt(args.maxLines, 400, 1, 4000);
 
     const rt = await ensureDecompilerRuntime(session);
+    if (args.style === 'relocations') {
+      return withWorkerOwner(session.workers, () => renderMachOObjectRelocations(session, rt, addr, maxLines));
+    }
     // REG-MCP-AARCH64-ELF-PLT-NAVIGATION: a named, structurally verified
     // PLT thunk is an addressable four-instruction entry but not an
     // ordinary function seed. Decode its own bytes; never substitute the
@@ -1696,7 +1841,10 @@ export function createMcpServer(options = {}) {
     }
     const query = rt.query;
     const snapshot = await query.snapshot();
-    const dec = await withWorkerOwner(session.workers, () => query.decompile(snapshot, addr));
+    // IDA is a display projection. Raw C and translation-unit output keep the
+    // original C-compatible pipeline when only a machine access width is known.
+    const dec = await withWorkerOwner(session.workers, () =>
+      query.decompile(snapshot, addr, style === 'ida' ? { allowLinkedStorageDisplay: true } : {}));
 
     if (!dec || dec.status?.completeness === 'unsupported' || dec.value == null) {
       const reason = dec?.status?.reason || 'decompiler-unavailable';
