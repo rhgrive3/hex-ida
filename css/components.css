@@ -1866,3 +1866,12 @@
 .toast .toast-action {
   border: 0; background: transparent; color: #64d2ff; font-weight: 700; font-size: 13px; padding: 0; cursor: pointer;
 }
+
+/* Call graph depth (深さ 1/2/3): one small group of toggle buttons. */
+.product-ui-ready .ui-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.product-ui-ready .ui-segmented > .ui-seg { min-width: 64px; }

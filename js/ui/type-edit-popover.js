@@ -1001,7 +1001,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     flushDebouncedDraft();
     controller.togglePinned(checked);
   }, { signal });
-  const pinLabelText = el('span', 'hex-pin-label', pick('USER_PINNED（自動伝播で上書きしない）', 'USER_PINNED (lock against auto-propagation)'));
+  const pinLabelText = el('span', 'hex-pin-label', pick('この型で固定する（自動推定で上書きしない）', 'Pin this type (lock against auto-propagation)'));
   pinRow.appendChild(pinCheckbox);
   pinRow.appendChild(pinLabelText);
 

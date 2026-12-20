@@ -4617,6 +4617,14 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       const graph = callGraph(app.program, app.symbols, addr, {
         depth: callDepth, limit: 8, label: (a) => functionName(app, a),
+        // A caller whose function start is unknown is drawn at its call site.
+        // Name it like the Callers list does, never as a made-up sub_ function.
+        siteLabel: (a) => {
+          const near = app.symbols?.label?.(a);
+          return typeof near === 'string' && /\+0x[0-9a-f]+$/i.test(near)
+            ? near
+            : text(`呼び出し位置 ${addressText(a)}`, `Call site ${addressText(a)}`);
+        },
         onNode: (a) => openAddressTarget(app, router, a),
       });
       const shell = h('div', 'ui-graph-shell');
@@ -4626,7 +4634,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       depthGroup.setAttribute('aria-label', text('呼び出しグラフの深さ', 'Call graph depth'));
       for (const d of [1, 2, 3]) {
         const dBtn = uiButton(text(`深さ ${d}`, `${d} hop${d > 1 ? 's' : ''}`), {
-          cls: 'ui-seg' + (callDepth === d ? ' is-active' : ''),
+          // ui-secondary-action gives the buttons the same look as the rest of
+          // the toolbar and shows the chosen depth through aria-pressed; plain
+          // 'ui-seg' had no style, so the buttons looked like raw browser
+          // buttons and the current depth could not be seen.
+          cls: 'ui-secondary-action ui-seg' + (callDepth === d ? ' is-active' : ''),
           pressed: callDepth === d,
           onClick: () => {
             if (callDepth === d) return;
@@ -4645,6 +4657,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       const nameOf = (a) => {
         const sym = app.symbols?.nameAt?.(a);
         if (sym) return sym;
+        // A call site inside a function whose start is unknown still has a
+        // nearest symbol ("_main+0x2C"); its base name tells whether it is an
+        // entry point.
+        // Only for addresses outside every known function: a function start
+        // without a symbol would otherwise borrow the previous function's name.
+        if (!app.symbols?.functionAt?.(a)) {
+          const near = app.symbols?.label?.(a);
+          const base = typeof near === 'string' ? near.replace(/\+0x[0-9a-f]+$/i, '') : '';
+          if (base && base !== near) return base;
+        }
         try {
           const enr = app.v6Workbench?.getFunctionEnrichment?.(a);
           if (enr?.displayName) return enr.displayName;
@@ -6137,8 +6159,19 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     externalItems,
     dataItems,
     queryStrings: (a, q, opts) => {
-      const rows = a?.store?.get?.('strings') || a?.strings || [];
-      return Array.isArray(rows) && rows.length ? explorerIndex.queryStrings(rows, q, opts) : [];
+      // The string scan is cached on app.stringIndex (see App#ensureStrings).
+      // Reading only store('strings') / app.strings meant the omnibox never
+      // saw any string, so a word that only appears in a string led to an
+      // empty function list.
+      const rows = a?.stringIndex || a?.store?.get?.('strings') || a?.strings || [];
+      if (!(Array.isArray(rows) && rows.length)) {
+        // Start the scan in the background so the next keystroke can match.
+        if (typeof a?.ensureStrings === 'function' && !a.stringsBusy) {
+          Promise.resolve().then(() => a.ensureStrings()).catch(() => { recordFallback('product-base:omnibox-strings-prefetch'); });
+        }
+        return [];
+      }
+      return explorerIndex.queryStrings(rows, q, opts);
     },
     recentNavEntries,
     hasVirtualTree,

@@ -566,6 +566,25 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     if (out.length >= 10) break;
     pushAddrItem(d);
   }
+  // Show the matching strings themselves, not only a "search all" row, so a
+  // word that is only in a string (an error message, a key name) can be
+  // picked straight from the list. Strings in sections that are not loaded
+  // into memory (.shstrtab and similar) have no address to open, so skip them.
+  let stringRows = 0;
+  for (const row of stringHits) {
+    if (out.length >= 10 || stringRows >= 3) break;
+    const value = typeof row?.text === 'string' ? row.text : null;
+    if (!value || row?.region?.read === false) continue;
+    const big = safeBigInt(row.addr);
+    out.push({
+      kind: 'search-strings',
+      badge: 'Aa',
+      title: `"${value.length > 60 ? value.slice(0, 60) + '…' : value}"`,
+      subtitle: (ja ? '文字列' : 'String') + (big != null ? ` · 0x${big.toString(16).toUpperCase()}` : ''),
+      query: value,
+    });
+    stringRows++;
+  }
   for (const ext of extHits) {
     if (out.length >= 10) break;
     if (ext.addr != null) {

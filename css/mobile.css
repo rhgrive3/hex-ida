@@ -333,3 +333,13 @@
     font-size: 16px;
   }
 }
+
+/* Phones: the search field was squeezed to a few letters because the intent
+   hint ("検索") and the always-shown undo/redo buttons took its room. The
+   hint is repeated in the result list, and undo/redo only matter once there
+   is something to undo, so hide them until then. */
+@media (max-width: 599px) {
+  .product-ui-ready .ui-command-hint { display: none; }
+  .product-ui-ready .ui-chrome-undo:disabled,
+  .product-ui-ready .ui-chrome-redo:disabled { display: none; }
+}

@@ -553,12 +553,13 @@ export function callGraph(program, symbols, addr, opts) {
     edges.push({ from, to, kind });
   };
 
-  const add = (a, kind) => {
+  const siteLabel = o.siteLabel || label;
+  const add = (a, kind, isSite = false) => {
     const id = idOf(a);
     if (seen.has(id)) return id;
     seen.set(id, true);
     nodes.push({
-      id, title: null, lines: [label(a)], kind,
+      id, title: null, lines: [isSite ? siteLabel(a) : label(a)], kind,
       addr: a,
       onTap: o.onNode ? () => o.onNode(a) : null,
     });
@@ -574,11 +575,17 @@ export function callGraph(program, symbols, addr, opts) {
     for (const a of frontier) {
       const callers = program ? program.callersOf(a, limit) : [];
       for (const c of callers) {
-        const start = c.addr;
+        // When the caller's function start is unknown (for example the last
+        // function in a file without size information), keep the call site as
+        // the node instead of dropping the caller: the Callers list below the
+        // graph shows it, so the graph must not claim there is none. A call
+        // site is not a function, so it is not expanded further.
+        const known = c.addr != null;
+        const start = known ? c.addr : c.site;
         if (start == null) continue;
-        const startId = add(start, 'caller');
+        const startId = add(start, 'caller', !known);
         addEdge(startId, idOf(a), c.candidate || c.confidence === 'candidate' ? 'candidate-call' : 'call');
-        if (!expandedCallers.has(startId)) {
+        if (known && !expandedCallers.has(startId)) {
           expandedCallers.add(startId);
           next.push(start);
         }
