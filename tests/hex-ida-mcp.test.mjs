@@ -16,6 +16,7 @@ import {
   StdioFrameDecoder,
   encodeFrame,
   unwrapDecompileValue,
+  mcpIdaDisplayApplied,
   projectMcpEntryName,
   projectMcpDirectCallNames,
   INLINE_WORKER_BOOTSTRAP,
@@ -1546,6 +1547,13 @@ it('REG-MCP-MAPPED-ADRP-STORAGE: restores the IDA operands without changing the 
 // Exercise the same public projection used by IDA display without assuming
 // metadata rows or strings from an unrelated binary.
 it('REG-MCP-ELF-READONLY-COPY-DISPLAY narrows a named read-only byte copy, without guessing a type', async () => {
+  // Reporting-only controls: the returned code remains untouched.
+  const rawDisplay = 'int sample(void) { return 1; }';
+  const changedDisplay = rawDisplay + ' /* display annotation */';
+  assert.equal(mcpIdaDisplayApplied(rawDisplay, rawDisplay, { code: changedDisplay, applied: false }), true);
+  assert.equal(mcpIdaDisplayApplied(rawDisplay, rawDisplay, { code: rawDisplay, applied: false }), false);
+  assert.equal(mcpIdaDisplayApplied(rawDisplay, changedDisplay, { code: changedDisplay, applied: false }), true);
+  assert.equal(mcpIdaDisplayApplied(rawDisplay, rawDisplay, { code: rawDisplay, applied: true }), true);
   const { projectElfStringDisplay } = await import('../js/decompiler/elf-string-display.js');
   const data = [0x73, 0x65, 0x74, 0x74, 0x69, 0x6e, 0x67, 0x00, 0x31, 0x00, 0x00, 0x00];
   const hex = value => '0x' + value.toString(16).padStart(2, '0');

@@ -1356,10 +1356,11 @@ static bool rhs_truncated32(Str rhs, Str& out_rest, bool& out_is_u32) {
   return true;
 }
 
-// Inlining drops the implicit conversion at a signed-32 assignment. A
-// two-operand sum with an explicit unsigned cast or literal can then make
-// a later signed operation (for example, division) unsigned.
-static bool is_unsigned_sum_for_signed_assignment(Str rhs, const StrMap& types) {
+// #10101: keep the original signed-32 assignment for source-text sums
+// whose usual arithmetic conversions can make the sum unsigned or wider.
+// E.g. int16_t lo = -5; int t2 = lo + 1u; t2 / 2 gives -2, not
+// 2147483646. See the signed-assignment test in wasm-phase15-ida-style-full-parity.
+static bool sum_needs_signed32_assignment(Str rhs, const StrMap& types) {
   Str expr = rhs.trim();
   if (expr.n > 90u) return false;
   for (uint32_t i = 0u; i < 3u && expr.n >= 2u &&
@@ -1371,10 +1372,11 @@ static bool is_unsigned_sum_for_signed_assignment(Str rhs, const StrMap& types) 
   uint32_t split = static_cast<uint32_t>(plus);
   Str left = expr.slice(0u, split).trim();
   Str right = expr.slice(split + 1u, expr.n).trim();
-  const auto u32_casted_ident = [](Str operand) {
+  const auto u32_casted_atom = [](Str operand) {
     Str inner{};
     bool is_u32 = false;
-    return rhs_truncated32(operand, inner, is_u32) && is_u32 && is_ident_only(inner);
+    return rhs_truncated32(operand, inner, is_u32) && is_u32 &&
+           (is_ident_only(inner) || is_literal_re(inner));
   };
   const auto unsigned_literal = [](Str operand) {
     if (operand.n < 2u) return false;
@@ -1407,22 +1409,57 @@ static bool is_unsigned_sum_for_signed_assignment(Str rhs, const StrMap& types) 
     return end > 0u && is_hex(operand.p[end - 1u]) &&
            is_literal_re(operand.slice(0u, end));
   };
-  const bool left_cast = u32_casted_ident(left);
-  const bool right_cast = u32_casted_ident(right);
-  const bool left_unsigned_literal = unsigned_literal(left);
-  const bool right_unsigned_literal = unsigned_literal(right);
-  if ((left_cast && (right_cast || right_unsigned_literal || is_literal_re(right))) ||
-      (right_cast && (left_unsigned_literal || is_literal_re(left)))) {
+  // The unsuffixed decimal, hexadecimal and octal literal candidate
+  // lists diverge above INT32_MAX, but none has signed int as its type.
+  // We only need that boundary, not the precise wider type. Stop
+  // accumulating once above it, but validate every remaining digit.
+  const auto large_unsuffixed_literal = [](Str operand) {
+    if (operand.n == 0u || !is_digit(operand.p[0])) return false;
+    uint32_t radix = operand.p[0] == '0' ? 8u : 10u;
+    uint32_t i = 0u;
+    if (operand.starts_with_c("0x") || operand.starts_with_c("0X")) {
+      radix = 16u;
+      i = 2u;
+    }
+    if (i >= operand.n) return false;
+    constexpr uint32_t limit = 0x7fffffffu;
+    uint32_t value = 0u;
+    bool above = false;
+    for (; i < operand.n; ++i) {
+      char c = to_lower_ch(operand.p[i]);
+      uint32_t digit = is_digit(c) ? static_cast<uint32_t>(c - '0')
+                       : c >= 'a' && c <= 'f' ? static_cast<uint32_t>(c - 'a') + 10u
+                       : 16u;
+      if (digit >= radix) return false;
+      if (!above) {
+        above = value > (limit - digit) / radix;
+        if (!above) value = value * radix + digit;
+      }
+    }
+    return above;
+  };
+  const bool left_cast = u32_casted_atom(left);
+  const bool right_cast = u32_casted_atom(right);
+  const auto sensitive_literal = [&](Str operand) {
+    return unsigned_literal(operand) || signed_long_literal(operand) ||
+           large_unsuffixed_literal(operand);
+  };
+  const bool left_literal = sensitive_literal(left);
+  const bool right_literal = sensitive_literal(right);
+  if ((left_cast && (right_cast || right_literal || is_literal_re(right))) ||
+      (right_cast && (left_literal || is_literal_re(left)))) {
     return true;
   }
   Str plain{};
-  if (left_cast || left_unsigned_literal || signed_long_literal(left)) plain = right;
-  else if (right_cast || right_unsigned_literal || signed_long_literal(right)) plain = left;
+  if (left_cast || left_literal) plain = right;
+  else if (right_cast || right_literal) plain = left;
   if (!is_ident_only(plain)) return false;
   // The decl map can omit an identifier in a grouped declaration. Do not
   // assume its type or substitute away the known signed assignment in that case.
   Str type = types.get(plain);
-  return type.empty() || c_int_width(c_int_info(type)) == 32u;
+  // Sub-int integer types promote, and a wider integer still needs the
+  // signed-32 assignment's narrowing. Do not admit known non-integers.
+  return type.empty() || c_int_width(c_int_info(type)) != 0u;
 }
 
 // Count occurrences of `(<cast_list>)\s*<name>\b`
@@ -2371,7 +2408,7 @@ struct OptState {
       if (!ctx.reexecutable()) {
         uint32_t type = c_int_info(types.get(v));
         if (c_int_width(type) == 32u && c_int_signed(type) &&
-            is_unsigned_sum_for_signed_assignment(a.rhs, types)) {
+            sum_needs_signed32_assignment(a.rhs, types)) {
           continue;
         }
       }

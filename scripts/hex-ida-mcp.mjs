@@ -515,6 +515,10 @@ export function projectMcpDirectCallNames(code, lines, entry, session, callSites
   return source.join('\n');
 }
 
+export function mcpIdaDisplayApplied(rawCode, entryDisplay, styled) {
+  return Boolean(styled.applied || entryDisplay !== rawCode || styled.code !== rawCode);
+}
+
 export function unwrapDecompileValue(decValue) {
   if (decValue == null) return null;
   if (typeof decValue === 'string') return decValue;
@@ -1979,7 +1983,7 @@ export function createMcpServer(options = {}) {
       const entryDisplay = projectMcpEntryName(callDisplay, lines, addr, name);
       const styled = idaStyleText(projectElfStringDisplay(entryDisplay, session));
       finalCode = styled.code;
-      idaStyleApplied = Boolean(styled.applied || entryDisplay !== rawCode);
+      idaStyleApplied = mcpIdaDisplayApplied(rawCode, entryDisplay, styled);
     }
 
     const allLines = finalCode.split('\n');
