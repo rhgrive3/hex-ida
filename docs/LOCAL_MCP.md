@@ -14,10 +14,13 @@ Node.js 22 LTS（22.12.0 以上）と、このリポジトリのチェックア�
 
 リポジトリのルートから `node scripts/hex-ida-mcp.mjs --help` でオプションを確認できます。起動後は標準入出力で JSON-RPC 2.0 をやり取りし、対話型シェルや HTTP ポートは開きません。
 
+C++ の変更を含む PR をチェックアウトしただけでは、MCP が読み込む WASM は再生成されません。新旧を比較するときは、各版のコミットからビルドされた `wasm/hex_engine.wasm` と `js/core/hex-engine-wasm.js` の組を使い、別コミットの生成物を混ぜないでください。
+
 ## 解析の流れ
 
 1. `open_binary` に `{"path":"sample.elf"}` を渡し、形式・アーキテクチャ・検出件数を確認します。
 2. `search_symbols` に `{"kind":"function","query":"","limit":20}` を渡すと、関数名を知らなくても先頭20件を取得できます。`offset` で次のページに進みます。名前や文字列で絞るには `query` を、正規表現で探すには空でないパターンと `"regex":true` を指定します。
 3. ARM64 の疑似Cを表示するには、返った **関数の開始アドレス**を `decompile_function` の `address` に渡します。例えば `{"address":"0x2102ec"}`。接頭辞 `0x` がない数字は十進数です。`name` でも指定できます。関数の途中を指定した場合は、表示された開始アドレスを指定し直してください。候補が示されない場合は `search_symbols` の一覧を確認してください。
+   ELF の `fib@plt` のような検証済みのリンク用スタブも、名前または正確な開始アドレスで開けます。返るのは疑似Cや `fib` の本体ではなく、スタブ自身の逆アセンブル（`kind: "linkage-thunk"`、`representation: "aarch64-disassembly"`）です。`linkage` にリンク時のシンボル名と GOT スロットのアドレスが付き、実行時の呼び出し先を確定するものではありません。
 
 ほかに `get_class_tree`（クラスとフォルダ）、`get_xrefs`（参照元・参照先）、`find_paths`（呼び出し経路）があります。各ツールの引数は MCP の `tools/list` で確認できます。`open_binary` 以外のツールで `path` を省略すると、現在アクティブなバイナリが対象です。

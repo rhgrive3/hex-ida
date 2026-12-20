@@ -77,6 +77,7 @@ const DW_AT = Object.freeze({
   abstract_origin: 0x31,
   producer: 0x25,
   prototyped: 0x27,
+  calling_convention: 0x36,
   count: 0x37,
   data_member_location: 0x38,
   declaration: 0x3c,
@@ -2370,6 +2371,71 @@ export function decodeDwarfLocation(exprBytes, frameBaseInfo = null, endian = 'l
 
 export { DEBUG_DEFAULT_BUDGET };
 
+// REG-DWARF-ARM64-RET-X0: only real, direct, complete DWARF evidence can
+// prove the live-in parameter of a bare RET. The consumer independently
+// verifies the target architecture, instruction bytes and decoded boundary.
+const DWARF_IDENTITY_SCALARS = new Map([
+  ['signed char', [1, 0x06]], ['unsigned char', [1, 0x08]],
+  ['short', [2, 0x05]], ['short int', [2, 0x05]],
+  ['unsigned short', [2, 0x07]], ['short unsigned int', [2, 0x07]],
+  ['int', [4, 0x05]], ['unsigned int', [4, 0x07]],
+]);
+
+function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
+  if (die.complete !== true || paramDie?.complete !== true ||
+      (die.unit?.version !== 4 && die.unit?.version !== 5) ||
+      die.unit?.addressSize !== 8 ||
+      !attributeFlag(die, DW_AT.prototyped) || attributeFlag(die, DW_AT.declaration) ||
+      die.attributes.has(DW_AT.abstract_origin) || die.attributes.has(DW_AT.specification) ||
+      die.attributes.has(DW_AT.ranges) ||
+      paramDie.parent !== die.offset || die.children.length !== 1 ||
+      die.children[0] !== paramDie.offset ||
+      paramDie.attributes.has(DW_AT.abstract_origin) || paramDie.attributes.has(DW_AT.specification)) return null;
+  const cu = dies.get(die.parent);
+  const language = cu?.complete && cu.tag === DW_TAG.compile_unit
+    ? Number(attributeValue(cu, DW_AT.language)) : null;
+  // Known C languages only; nonstandard/unknown calling conventions have
+  // no evidence that the callee returns through the platform's GP bank.
+  const callConvention = attributeValue(die, DW_AT.calling_convention);
+  if ((callConvention != null && Number(callConvention) !== 1) ||
+      (language !== 0x01 && language !== 0x02 && language !== 0x0c &&
+       language !== 0x1d && language !== 0x2c)) return null;
+  // Never promote a range-dependent location list, register expression
+  // with a piece/offset, or a location inherited from an abstract DIE.
+  const location = paramDie.attributes.get(DW_AT.location);
+  if (location?.form !== DW_FORM.exprloc || !(location.value instanceof Uint8Array) ||
+      location.value.length !== 1 || location.value[0] !== DW_OP.reg0) return null;
+  const hi = die.attributes.get(DW_AT.high_pc);
+  const hiValue = bigNumeric(hi?.value);
+  if (!ADDRESS_CLASS_FORM_SET.has(die.attributes.get(DW_AT.low_pc)?.form) ||
+      hiValue == null || hiValue < 0n) return null;
+  const addressForm = ADDRESS_CLASS_FORM_SET.has(hi.form);
+  if (!addressForm && hi.form !== DW_FORM.data1 && hi.form !== DW_FORM.data2 &&
+      hi.form !== DW_FORM.data4 && hi.form !== DW_FORM.data8 &&
+      hi.form !== DW_FORM.udata && hi.form !== DW_FORM.sdata &&
+      hi.form !== DW_FORM.implicit_const) return null;
+  if ((addressForm ? hiValue - lowPc : hiValue) !== 4n) return null;
+
+  const returnRef = die.attributes.get(DW_AT.type);
+  const paramRef = paramDie.attributes.get(DW_AT.type);
+  const isLocalTypeRef = (ref) => ref?.form === DW_FORM.ref1 || ref?.form === DW_FORM.ref2 ||
+    ref?.form === DW_FORM.ref4 || ref?.form === DW_FORM.ref8 || ref?.form === DW_FORM.ref_udata;
+  if (!isLocalTypeRef(returnRef) || !isLocalTypeRef(paramRef)) return null;
+  const type = currentDebugInfoReferenceTarget(returnRef, die, dies);
+  const paramType = currentDebugInfoReferenceTarget(paramRef, paramDie, dies);
+  if (!type || type !== paramType || type.tag !== DW_TAG.base_type ||
+      type.complete !== true || type.unit !== die.unit) return null;
+  const typeName = attributeValue(type, DW_AT.name);
+  const scalar = DWARF_IDENTITY_SCALARS.get(typeName);
+  if (!scalar || Number(attributeValue(type, DW_AT.byte_size)) !== scalar[0] ||
+      Number(attributeValue(type, DW_AT.encoding)) !== scalar[1]) return null;
+  const name = attributeValue(die, DW_AT.name);
+  const paramName = attributeValue(paramDie, DW_AT.name);
+  if (typeof name !== 'string' || typeof paramName !== 'string' ||
+      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(paramName)) return null;
+  return { address: lowPc.toString(), type: typeName, paramName };
+}
+
 /**
  * Extracts function prototypes keyed by decimal address string from a parsed
  * DWARF DIE forest (`parseDebugInfo` output).
@@ -2441,12 +2507,17 @@ export function extractFunctionPrototypes(parsed) {
 
     const addrKey = lowPcBig.toString();
     const isDecl = attributeFlag(die, DW_AT.declaration);
-    if (isDecl && Object.prototype.hasOwnProperty.call(out, addrKey)) continue;
+    const hadEntry = Object.prototype.hasOwnProperty.call(out, addrKey);
+    if (isDecl && hadEntry) continue;
+    const dwarfRetX0 = !hadEntry && paramDies?.length === 1
+      ? dwarfRetX0Evidence(die, dies, lowPcBig, paramDies[0])
+      : null;
     out[addrKey] = {
       name: fnName,
       returnType,
       params,
       signature,
+      ...(dwarfRetX0 ? { dwarfRetX0 } : {}),
     };
   }
   return out;

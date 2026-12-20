@@ -16,6 +16,7 @@ import {
   StdioFrameDecoder,
   encodeFrame,
   unwrapDecompileValue,
+  projectMcpEntryName,
   INLINE_WORKER_BOOTSTRAP,
   McpNodeWorker,
   TOOL_DEFINITIONS,
@@ -936,6 +937,67 @@ async function exerciseAarch64Mcp(bytes, run) {
   }
 }
 
+it('REG-MCP-CANONICAL-ENTRY-NAME: IDA display preserves the authoritative ELF _start spelling', async () => {
+  const bytes = makeElf64Fixture();
+  const view = new DataView(bytes.buffer);
+  view.setUint16(18, 183, true); // EM_AARCH64
+  bytes.set(new TextEncoder().encode('_start'), 0x126); // replace myfunc in dynstr
+  view.setUint32(0x100, 0x91000400, true); // add x0, x0, #1
+  view.setUint32(0x104, 0xd503201f, true); // nop
+  view.setUint32(0x108, 0xd503201f, true); // nop
+  view.setUint32(0x10c, 0xd65f03c0, true); // ret
+  await exerciseAarch64Mcp(bytes, async (opened, call) => {
+    const exact = await call('search_symbols', { kind: 'function', query: '_start' });
+    assert.equal(exact.matches[0].name, '_start');
+    const ida = await call('decompile_function', { address: opened.entrypoint });
+    const raw = await call('decompile_function', { address: opened.entrypoint, style: 'raw' });
+    assert.equal(ida.name, '_start');
+    assert.equal(raw.name, '_start');
+    assert.match(ida.code, /\b_start\s*\(/);
+    assert.match(raw.code, /\bstart\s*\(/);
+    assert.doesNotMatch(raw.code, /\b_start\s*\(/);
+    const refs = await call('get_xrefs', { address: opened.entrypoint });
+    assert.equal(refs.name, '_start');
+  });
+});
+
+it('REG-MCP-CANONICAL-ENTRY-NAME: render only a unique address-proven synthetic signature', () => {
+  const source = 'int sub_21012C(int x)\n{\n    return x + 1;\n}';
+  const address = 0x21012cn;
+  const sig = { kind: 'sig', addr: address, text: source.split('\n')[0] };
+  assert.equal(projectMcpEntryName(source, [sig], address, 'sub_21012c'), source.replace('sub_21012C', 'sub_21012c'));
+  assert.equal(projectMcpEntryName(source, [sig], address + 4n, 'sub_210130'), source);
+  assert.equal(projectMcpEntryName(source, [sig], address, 'Sub_99'), source);
+  assert.equal(projectMcpEntryName(source, [{ ...sig, kind: 'stmt' }], address, 'sub_21012c'), source);
+  assert.equal(projectMcpEntryName(source, [sig, sig], address, 'sub_21012c'), source);
+  const recursive = source.replace('x + 1', 'sub_21012C(x)');
+  assert.equal(projectMcpEntryName(recursive, [sig], address, 'sub_21012c'), recursive);
+  const collision = source + '\nint sub_21012c(void);';
+  const quoted = source + '\nconst char *s = "sub_21012C";';
+  assert.equal(projectMcpEntryName(collision, [sig], address, 'sub_21012c'), collision);
+  assert.equal(projectMcpEntryName(quoted, [sig], address, 'sub_21012c'), quoted);
+});
+
+it('REG-MCP-CANONICAL-ENTRY-NAME: stripped ELF uses the same synthetic identity in search and IDA', async () => {
+  const { bytes, targets } = makeStrippedAarch64Calls(2);
+  const suffix = targets[1].toString(16); // includes a lowercase hex letter
+  const name = 'sub_' + suffix;
+  await exerciseAarch64Mcp(bytes, async (_opened, call) => {
+    const search = await call('search_symbols', { kind: 'function', query: name });
+    assert.equal(search.matches[0].name, name);
+    const addr = search.matches[0].address;
+    const ida = await call('decompile_function', { address: addr });
+    const raw = await call('decompile_function', { address: addr, style: 'raw' });
+    assert.equal(ida.name, name);
+    assert.equal(raw.name, name);
+    assert.match(ida.code, new RegExp('\\b' + name + '\\s*\\('));
+    assert.match(raw.code, new RegExp('\\b' + name + '\\s*\\(', 'i'));
+    if (process.env.HEX_ENGINE === 'js') {
+      assert.match(raw.code, new RegExp('\\bsub_' + suffix.toUpperCase() + '\\s*\\('));
+    }
+  });
+});
+
 it('REG-MCP-AARCH64-ELF-DISCOVERY: projects stripped direct-call starts, xrefs and paths before decompilation', async () => {
   const { bytes, va, targets } = makeStrippedAarch64Calls();
   const hex = (n) => '0x' + n.toString(16);
@@ -1038,6 +1100,96 @@ it('REG-MCP-AARCH64-ELF-SYMBOLS: distinguishes undefined imports, mapped data, b
     assert.equal((await call('search_symbols', { kind: 'symbol', query: 'blob_in_text' })).total, 1);
     assert.equal((await call('search_symbols', { kind: 'function', query: '^\\$', regex: true })).total, 0);
   });
+});
+
+it('REG-MCP-AARCH64-ELF-PLT-NAVIGATION: opening a listed thunk decodes its four instructions, never the C body', async () => {
+  await exerciseAarch64Mcp(decodeAarch64ElfFixture('plt', AARCH64_ELF_PLT_FIXTURE), async (_opened, call) => {
+    const hits = (await call('search_symbols', { kind: 'function', query: 'fib' })).matches;
+    assert.equal(hits[0].name, 'fib');
+    assert.equal(hits[0].entryKind, undefined);
+    const stub = hits[1];
+    assert.equal(stub.name, 'fib@plt');
+    const byName = await call('decompile_function', { name: stub.name, style: 'ida' });
+    const byAddress = await call('decompile_function', { address: stub.address, style: 'raw' });
+    assert.equal(stub.entryKind, 'linkage-thunk');
+    assert.equal(byName.kind, 'linkage-thunk');
+    assert.equal(byName.address, '0x103a0');
+    assert.equal(byName.name, 'fib@plt');
+    assert.equal(byName.representation, 'aarch64-disassembly');
+    assert.deepEqual(byName.linkage, { linkSymbol: 'fib', gotSlot: '0x304a0', byteLength: 16 });
+    assert.equal(byName.idaStyleApplied, false);
+    const uniqueShorthand = await call('decompile_function', { name: 'strlen' });
+    assert.equal(uniqueShorthand.name, 'strlen@plt');
+    assert.equal(uniqueShorthand.representation, 'aarch64-disassembly');
+    assert.deepEqual(byAddress, { ...byName, style: 'raw' });
+    assert.deepEqual(byName.code.split('\n'), [
+      '0x103a0: adrp x16, #0x30000',
+      '0x103a4: ldr x17, [x16, #0x4a0]',
+      '0x103a8: add x16, x16, #0x4a0',
+      '0x103ac: br x17',
+    ]);
+    const partial = await call('decompile_function', { address: stub.address, maxLines: 1 });
+    assert.equal(partial.totalLines, 4);
+    assert.equal(partial.returnedLines, 1);
+    assert.equal(partial.truncated, true);
+    const body = await call('decompile_function', { name: 'fib', style: 'raw' });
+    assert.equal(body.address, '0x10358');
+    assert.equal(body.representation, undefined);
+    assert.match(body.code, /return a1 \+ 1;/);
+  });
+});
+
+it('REG-MCP-AARCH64-ELF-PLT-NAVIGATION: unverified thunks and interior addresses get no stub recipe', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ida-aarch64-plt-'));
+  const file = path.join(dir, 'plt.elf');
+  const server = createMcpServer({ rootDir: dir });
+  const call = async (name, args) => parseToolResult(await server.handleJsonRpc({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+  }));
+  try {
+    const bytes = decodeAarch64ElfFixture('plt', AARCH64_ELF_PLT_FIXTURE);
+    fs.writeFileSync(file, bytes);
+    assert.equal((await call('open_binary', { path: file })).isError, false);
+    const interior = await call('decompile_function', { address: '0x103a4' });
+    assert.equal(interior.isError, true, 'an internal instruction is not the thunk entry');
+    const padding = await call('decompile_function', { address: '0x1038c' });
+    assert.equal(padding.isError, true, 'PLT0 padding is not a named thunk entry');
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    assert.equal(dv.getUint32(0x3ac, true), 0xd61f0220);
+    dv.setUint32(0x3ac, 0xd503201f, true); // nop in place of required br x17
+    const damaged = path.join(dir, 'damaged.elf');
+    fs.writeFileSync(damaged, bytes);
+    assert.equal((await call('open_binary', { path: damaged })).isError, false);
+    const exactName = await call('decompile_function', { name: 'fib@plt' });
+    assert.equal(exactName.isError, true);
+    const exactAddress = await call('decompile_function', { address: '0x103a0' });
+    assert.notEqual(exactAddress.json?.representation, 'aarch64-disassembly');
+
+    const collisionBytes = decodeAarch64ElfFixture('plt', AARCH64_ELF_PLT_FIXTURE);
+    const symbols = new DataView(collisionBytes.buffer, collisionBytes.byteOffset, collisionBytes.byteLength);
+    // Give the two dynamic symbols the same linkage spelling, while their
+    // relocations still reference different symbol indices and GOT slots.
+    const dynsym = 0x200;
+    symbols.setUint32(dynsym + 3 * 24, symbols.getUint32(dynsym + 2 * 24, true), true);
+    const collisions = path.join(dir, 'collision.elf');
+    fs.writeFileSync(collisions, collisionBytes);
+    assert.equal((await call('open_binary', { path: collisions })).isError, false);
+    for (const name of ['fib@plt', 'FIB@PLT', 'ib@plt', 'fib@pl']) {
+      const ambiguous = await call('decompile_function', { name });
+      assert.equal(ambiguous.isError, true);
+      assert.match(ambiguous.text, /Ambiguous linkage thunk.*0x103a0, 0x103b0/);
+    }
+    for (const [address, gotSlot] of [['0x103a0', '0x304a0'], ['0x103b0', '0x304a8']]) {
+      const selected = await call('decompile_function', { address });
+      assert.equal(selected.isError, false, selected.text);
+      assert.equal(selected.json.name, 'fib@plt');
+      assert.equal(selected.json.linkage.gotSlot, gotSlot);
+    }
+  } finally {
+    await server.close();
+    assert.equal(server.getLiveWorkerCount(), 0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 it('REG-MCP-AARCH64-ELF-TAIL: retains an exact linked tail branch, never an ET_DYN zero sentinel', async () => {
@@ -1151,4 +1303,127 @@ it('REG-MCP-AARCH64-ELF-UNAVAILABLE: failed native worker construction owns no p
     builtin.Worker = realWorker;
     syncBuiltinESMExports();
   }
+});
+
+// Clang/LLD 19 aarch64-linux-gnu, -ffreestanding -fno-pic -O0, linked
+// static with and without --no-relax (entry name_of), separate local C stubs.
+// const char *const names[2] = {"many", "nine"};
+// const char *name_of(unsigned x) { return names[x & 1]; }
+// const char *fixed_name(void) { return names[1]; }
+// if_name stores either C string in a scalar before returning; say_exact
+// returns my_puts("many") + 1; copy_text calls memcpy(out, "setting", 8).
+// Negatives: ordinary uint32 blob copies, writable table/string and a const
+// table with a second value that is not a mapped string address.
+const LINKED_AARCH64_TABLES = {
+  tableRelaxed: [
+    'H4sIAAAAAAACA6VWT2zbVBj/HDet22pK125KERJxWUGtQFEDCNqhIFcUGKgITQytCJDnJk5nrXYi22WJhoQnLkW7LIIDJ0QPSO0B',
+    'iQMS2QEJqQd24NIJ0A4c0m5dU0ACLnRGVOGz/bmxnXUt4rWfv/f93u/74/fynt/7L0y/GGMY8FsMvgbHqjFDri0QPtO9R0FsHOL4',
+    '5KAT/wA6AjwB+JAepNC+5ojHkF+r8SFdI35trzRm7xkPjQ+FNM9CSAf9nFpvUtKbHQ+HNB+pwvc7vWnmO+G/N1XSKqApmgyGbJqK',
+    'NgembJgn+UfyPd58Ml6md0h3oSRQkigplCMooyjPohwP8J/q9+I3n4e1egKuNRLCtW4G+lM8++P53Z0+eFO5i2PVb1nxJwe7/g9i',
+    'ccF27KDPdeCexjc8tthsXuUW4tUGCzbO6zHHZ+TvnT7HdsbrrGD78ZofwNruJWZlF+3PVlO15VWxdr84jZ1wHAngY1z0o7uXJlcw',
+    'VltMx+fUX+jTBXa9S7DfOIDv1ODmXfHyOjmWsKZXD/CrU/zL6DvEd1ZjMeuGk+tQ/HMe/+XD8hfj1Rhj3cgegu+8/2QP1+fwM1F+',
+    'ZL0XAa5ySwPV4Hq3cZy5Weps52C+BuYDRpho4eza+mtgb7wO9q2zYN9+C+xNEew7ObC35pz6rOx6r5XdSFjZWwNW9nbSym4+aGXv',
+    'pKzs1gkrG47JejFXMVcS7PUBjJvA8aRgN3pRD6BGfpN+Gw1ct+2EYHNM968bDJxxMYy1zbrYFQ5jbvcK9i9ojzI9V0YYmPD9uDi4',
+    'a/97s5msIwdzurkv6oopzc7L/n6M7jeYVrQLsn6Sn5JnFUnjp6en+MxEOpN+BgjJzUvaHP+urBtKUaMxfuTJx2Yzo/fZ99659mcz',
+    'ivfQ6eqfU3474vowsEh19RH+AOGfRPCUi7N755Z/LJ8gvEG4z89QnOVInOeoWn9e/DZJeDmCT7nPVl6/veQ+O9rm4ZV95uE0zcMf',
+    'bHgezuwT57LDjrX4g4R/SjjXMRTwB/iC8LcJf4/wsyj9gfkfJlxEORp4X39+ZOL/THwfLxH+W+T7WCb88Vi4ng8JtwgfI/wjwr8k',
+    'fJzwzwlvRPhfET7IhvFvCD8Vwb8jvBzBfyB8mQ3Pwxbh30dwSOvFvGRKkDblsglpr58rqqqsoWlUVNxmqM8bpu71PA3u7jPSORgu',
+    'Q14uSAvzppgrzOHnUM4boC6YjjgcUZNU2YBZvXhB1sgYzrf+DdyoXhg0nGGxWACPVlDKct51AaXgaUOqeB21IpYWTMMF5LKUM91e',
+    'oairkgklXdHMgvNpdmtSZTVXqkCuWKqIunTR67jv6/aoUNBlKe8bYgCi0kPnzf9tDMkTkfNrhu495yJ8LmJ3B+484XtS9H4E99x5',
+    'CfL3aa37UvSedO/8x8l/LILf7QiePxC5bbX0Q+4p0d7G455u0GCX+7tt5ffPh0cDtYdumUQc3ye/38b28Z8hf/sA/38BAAyGk1gL',
+    'AAA=',
+  ].join(''),
+  tablePageOffset: [
+    'H4sIAAAAAAACA6VWT2zbVBj/HCet22oKa5hShERdVtAqUNQAgnYoyBPlr4rQxNCKAHlu4hRrtRPZLks0JDxxKdqFCg6cED0gtQck',
+    'DkhkBySkHuDApdM07cAh7dY1BSTgNh+q8Pn5c2K7Le3ESz5/7/u93/fHz37P7+OXpl9OcBwELQE/gGc1uBFmS4TP9HUoiE1ACq8C',
+    '9OAPIBniSSBG9BCFDrRAPI78uk2M6AbxG53SuM41FRkfiWiRh4gO+3m13qKkt5KPRrQYqyLwO7tll3rg/puuGHUwNEMFS7VtzZgD',
+    'W7Xs0+JjpX5/Pjk/0/uke1HSKFmUYZRjKGMoz6OcCPGfGfTjt1+E9WYarrXS0rU+DgYX2+3PhI3UEryj3cOxpZ94+WYHS0muZ4d9',
+    'fgHhWbzDBxlnIbXU4sFNBbbi2954k5fcIF77E1jfvcyt7qL99dpwY2VNbtxPHAXgC3zox3cvn1nFWHtidnx6wW32Su7bh/C9GpjP',
+    'qp/Hy7GMNb1xiF+T4l9B3xGxZymRcK57uY7Ev+DzXzsqfzG1lOCc64Wj8AEwfobx83F+/HkjV1jORJ73vu/Ecs9eDuZrYT7gpMku',
+    'zq9vvAnu5lvg3j4P7p13wd2Swb1bBHd7zqvPKWwMOIXNtFO4nXEKd7JOYethp3B32Clsn3QK0Zi8H3MNc2XB3chg3DSOZyW3NYA6',
+    'gxr5bXo3WvjcdtKSK3B9f2xycI5hGGuHZ9hVAWPuDEju72iPcf1XT3EwGfgJKWDP/q92O9tEDuZkuS+Zmq3MzqvBeoyvN5jWjIuq',
+    'eVqcUmc1xRCnp6fE/GQun3sOCCnOK8ac+KFqWlrFoDHx1NNPzObH/mPd+/vaP+043k+7a7BPBe0Y8+Fgkep6gPCHCP8yhg8znO/s',
+    'W8G2fJLwFuEBP09xVmJxXqBqg3kJ2hnCazF8il27eYP2Crsm98zD6wfMw1mah7/56DycOyDOFY+d6PKHCP+KcCE5EvIH+Jbw9wj/',
+    'iPDzKIOh+R8lXEY5HrrfYH5U4v9G/ACvEv5n7PtYI/zJRLSeTwl3CB8n/HPCvyN8gvBvCG/F+N8TPsRH8R8JfzWG/0x4LYbfIHyF',
+    'j87DNuG/xnDImZWSYiuQs9WaDTm/X6zoumqgadV1XGaoP7Bs0+/5Gtjqs3JFGK1BSS0rC/O2XCzP4edQLVmgL9ieeBzZUHTVglmz',
+    'clE1yBgtdf8WLlQ/DBresFwpg08razW1xFxAK/vaUup+R6/L1QXbYoBaU4o265Urpq7YUDU1wy57n2ZWk67qxWodipVqXTaVS36H',
+    '3S/rUaFgqkopMOQQRKVH9pv/2ziSp2L71wydey7E+ELM7gudeaLnpPj5CPZdeWnyD2jd81L8nLR//hPkPx7D7yXD+w/ETltd/Qjb',
+    'Jfa2iZSvWzTYy97bbv5gf3g8VHvklEnEiQPyB238AP8Z8ncP8f8X8BQ/yFgLAAA=',
+  ].join(''),
+};
+
+for (const [variant, packed] of Object.entries(LINKED_AARCH64_TABLES)) {
+  it('REG-MCP-ELF-STRING-TABLE: preserves real linked O0 string references (' + variant + ')', async () => {
+    const bytes = decodeAarch64ElfFixture(variant, packed);
+    await exerciseAarch64Mcp(bytes, async (_opened, call) => {
+      const textAt = async (query) => (await call('search_symbols', { query, kind:'string' })).matches
+        .find(row => row.text === query && row.section === '.rodata')?.address;
+      const many = await textAt('many');
+      const nine = await textAt('nine');
+      const setting = await textAt('setting');
+      assert.ok(many && nine && setting);
+      const dec = async (name, style = 'ida') => (await call('decompile_function', { name, style })).code;
+      for (const name of ['name_of', 'fixed_name']) {
+        const code = await dec(name);
+        assert.match(code, /static const uint64_t names\[2\]/);
+        assert.ok(code.includes('[0] = ' + many + ': "many"'), code);
+        assert.ok(code.includes('[1] = ' + nine + ': "nine"'), code);
+        assert.doesNotMatch(code, /unk_|0x7f, 0x45, 0x4c, 0x46/);
+      }
+      const raw = await dec('name_of', 'raw');
+      assert.match(raw, /\(a1 & 1\)/);
+      assert.doesNotMatch(raw, /names @/);
+      const branch = await dec('if_name');
+      assert.ok(branch.includes(many + ': "many"') && branch.includes(nine + ': "nine"'), branch);
+      assert.doesNotMatch(branch, /unk_/);
+      const callPlusOne = await dec('say_exact');
+      assert.match(callPlusOne, /return my_puts\([^\n]+\) \+ 1;/);
+      assert.ok(callPlusOne.includes(many + ': "many"'), callPlusOne);
+      assert.doesNotMatch(callPlusOne, /my_puts\("/);
+      const copy = await dec('copy_text');
+      assert.ok(copy.includes('memcpy(a1, (void *)' + setting + ', 8);'), copy);
+      assert.ok(copy.includes(setting + ': "setting"'), copy);
+      assert.doesNotMatch(copy, /unk_/);
+
+      for (const name of ['copy_raw', 'copy_mutable', 'read_mutable_table', 'read_broken_table']) {
+        assert.doesNotMatch(await dec(name), /names @|: "setting"|: "writable"|: "many"|: "nine"/);
+      }
+    });
+  });
+}
+
+it('REG-MCP-ELF-STRING-TABLE: does not guess an ambiguous object or a wider index', async () => {
+  const { projectElfStringDisplay } = await import('../js/decompiler/elf-string-display.js');
+  const { openBinary } = await import('../js/binary/index.js');
+  const bytes = new Uint8Array(decodeAarch64ElfFixture('tablePageOffset', LINKED_AARCH64_TABLES.tablePageOffset));
+  const image = openBinary(bytes, { strings:true, _engine:'js' });
+  const sym = image.symbols.find(s => s.name === 'names' && s.kind === 'object');
+  assert.ok(sym && sym.size === 16n);
+  const tableVA = sym.address;
+  const ident = 'unk_' + tableVA.toString(16);
+  const initial = Array.from(bytes.subarray(Number(image.addressToOffset(tableVA)),
+    Number(image.addressToOffset(tableVA)) + 16), x => '0x' + x.toString(16).padStart(2, '0')).join(', ');
+  const code = (mask) => [
+    '_Alignas(16) static const uint8_t ' + ident + '[16] = { ' + initial + ' };',
+    'int64_t lookup(uint32_t a1)',
+    '{',
+    '    return *(uint64_t *)((uint64_t)' + ident + ' + 8ULL * (a1 & ' + mask + '));',
+    '}',
+  ].join('\n');
+  assert.match(projectElfStringDisplay(code(1), { image, bytes, strings:image.strings }), /names @/);
+  const ambiguous = { ...image, symbols:[...image.symbols, { ...sym, name:'alternate_names' }] };
+  assert.equal(projectElfStringDisplay(code(1), { image:ambiguous, bytes, strings:image.strings }), code(1));
+  const overlaps = { ...image, symbols:[...image.symbols, { ...sym, name:'tail_alias', address:tableVA + 8n, size:8n }] };
+  assert.equal(projectElfStringDisplay(code(1), { image:overlaps, bytes, strings:image.strings }), code(1));
+  assert.equal(projectElfStringDisplay(code(3), { image, bytes, strings:image.strings }), code(3));
+  const fixed = code(1).replace('*(uint64_t *)((uint64_t)' + ident + ' + 8ULL * (a1 & 1))',
+    '((uint64_t *)' + ident + ')[0]');
+  assert.match(projectElfStringDisplay(fixed, { image, bytes, strings:image.strings }), /names @/);
+  const unaligned = fixed.replaceAll(ident, 'unk_' + (tableVA + 1n).toString(16));
+  assert.equal(projectElfStringDisplay(unaligned, { image, bytes, strings:image.strings }), unaligned);
+  const padded = fixed.replaceAll(ident, '__hex_unk_ro_' + tableVA.toString(16));
+  assert.notEqual(tableVA & 15n, 0n, 'fixture must need an alignment prefix');
+  assert.equal(projectElfStringDisplay(padded, { image, bytes, strings:image.strings }), padded);
+  const relocated = { ...image, relocations:[{ type:1031, address:tableVA, source:'PT_DYNAMIC-RELA' }] };
+  assert.equal(projectElfStringDisplay(code(1), { image:relocated, bytes, strings:image.strings }), code(1));
 });

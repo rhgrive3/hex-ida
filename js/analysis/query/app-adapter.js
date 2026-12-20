@@ -16,7 +16,7 @@ import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
 import { ANALYSIS_COMPLETENESS, weakestCompleteness } from '../status.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from '../function-end-proof.js';
-import { overlayFilePatches, overlayVirtualPatches, patchedBackendFor } from '../../patch.js';
+import { PatchSet, overlayFilePatches, overlayVirtualPatches, patchedBackendFor } from '../../patch.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 
 const QUERY_ROUTED_FETCH = Symbol('analysis-query-routed-fetch');
@@ -385,6 +385,7 @@ function prototypeSignatureKey(proto) {
     returnType: proto.returnType ?? null,
     signature: proto.signature ?? null,
     params,
+    ...(proto.dwarfRetX0 ? { dwarfRetX0: proto.dwarfRetX0 } : {}),
   });
 }
 
@@ -1314,15 +1315,79 @@ function formatOf(app) {
 // instruction operands (BL self / ADRP with an unlinked page), not Mach-O
 // relocation identities. Do not emit invented self-edges, calls or addresses.
 // Keep linked images and object functions without code relocations available.
-export function machOObjectDecompileRequiresLink(app, id) {
+function objectFunctionRelocations(app, id) {
   const info = currentSlice(app)?.info;
   if (info?.filetype !== 1 || !supportsArm64SemanticAnalysis(architectureOf(app))
-      || !Array.isArray(info.relocations) || info.relocations.length === 0) return false;
+      || !Array.isArray(info.relocations) || info.relocations.length === 0) return null;
   const range = rangeFor(app, id);
-  if (!range.ok) return false;
-  return info.relocations.some((r) => r.address >= range.start && r.address < range.end
-    && (range.region.section == null || r.section === range.region.section)
-    && (range.region.segment == null || r.segment === range.region.segment));
+  if (!range.ok) return null;
+  const relocations = [];
+  for (const r of info.relocations) {
+    if (r.address >= range.start && r.address < range.end
+        && (range.region.section == null || r.section === range.region.section)
+        && (range.region.segment == null || r.segment === range.region.segment)) {
+      relocations.push(r);
+      if (relocations.length > 16) break;
+    }
+  }
+  return relocations.length ? { info, range, relocations } : null;
+}
+
+export function machOObjectDecompileRequiresLink(app, id) {
+  return objectFunctionRelocations(app, id) != null;
+}
+
+// REG-MACHO-OBJECT-LOCAL-BL: only the object-space call to a proven, local
+// same-section symbol is interpreted. Do not change input bytes, the viewer,
+// project patches, or the call graph. Ambiguous or mixed relocations still
+// refuse the whole function; this is not a linker and never chooses an address
+// for a global or unresolved symbol.
+async function localBranchProjection(app, scope, options) {
+  const { info, range, relocations } = scope;
+  const backend = app?.backend, gen = backend?.gen, symbolIndex = app?.symbols;
+  const symGen = symbolIndex?.gen, userPatches = app?.patches, patchVersion = userPatches?.version;
+  const signal = options.signal;
+  const { region, start, end } = range;
+  const seen = new Set();
+  if (info.objectRelocationsComplete !== true || info.truncated || info.is64 !== true
+      || architectureOf(app) !== 'arm64' || app?.patches?.size > 0 || !backend?.readAt
+      || !region.section || !region.segment || typeof region.fileOffset !== 'bigint'
+      || relocations.length > 16
+      || ['fileBytes', 'bytes', 'sections', 'readBytes', 'readByte', 'relocations', 'ir'].some((key) => options[key] != null)) return null;
+  const stillCurrent = () => app.backend === backend && backend.gen === gen
+    && currentSlice(app)?.info === info && app.symbols === symbolIndex && symbolIndex?.gen === symGen
+    && app?.patches === userPatches && userPatches?.version === patchVersion && !(userPatches?.size > 0);
+  const patches = new PatchSet();
+  for (const r of relocations) {
+    const from = r.address, to = r.localTarget;
+    const vmEnd = region.vmAddr + region.size;
+    if (r.type !== 2 || r.pcrel !== true || r.length !== 2 || r.extern !== true
+        || typeof from !== 'bigint' || typeof to !== 'bigint'
+        // The current native call-name/prototype bridge does not accept VA 0.
+        // Do not publish its sub_0/guessed-argument rendering for that case.
+        || to === 0n
+        || (from & 3n) !== 0n || (to & 3n) !== 0n || from + 4n > end
+        || to < region.vmAddr || to + 4n > vmEnd || (to >= start && to < end)
+        || seen.has(from) || symbolIndex?.nameAt?.(to) !== r.symbol
+        || symbolIndex?.functionAt?.(to)?.start !== to) return null;
+    const delta = to - from;
+    if (delta < -(1n << 27n) || delta >= (1n << 27n)) return null;
+    seen.add(from);
+    const fileOffset = region.fileOffset + from - region.vmAddr;
+    throwIfAborted(signal);
+    const read = await backend.readAt(from, 4, false, { signal });
+    throwIfAborted(signal);
+    if (!stillCurrent() || !read?.found || read.fileOffset !== fileOffset || read.region !== region.name
+        || !(read.bytes instanceof Uint8Array) || read.bytes.length !== 4) return null;
+    const word = new DataView(read.bytes.buffer, read.bytes.byteOffset, 4).getUint32(0, true);
+    if (word !== 0x94000000) return null; // Zero-addend BL only, never B or a patched instruction.
+    const projected = new Uint8Array(4);
+    new DataView(projected.buffer).setUint32(
+      0, (word | Number(BigInt.asUintN(26, delta >> 2n))) >>> 0, true,
+    );
+    patches.add(fileOffset, read.bytes, projected, { addr:from });
+  }
+  return { range, backend:patchedBackendFor(backend, patches, [region]), stillCurrent };
 }
 
 function executableRegion(app, address) {
@@ -1716,9 +1781,13 @@ export function createAppAnalysisQueryAdapter(app) {
     return { supported:false, reason:`semantic-function-unsupported-architecture:${architecture || 'unknown'}` };
   };
 
-  const produceFunction = async (id, options = {}) => {
+  const produceFunction = async (id, options = {}, localProjection = null) => {
     const range = rangeFor(app, id);
     if (!range.ok) return unsupported(id, range.reason || 'function-range-unavailable');
+    if (localProjection && (!localProjection.stillCurrent() || range.start !== localProjection.range.start
+        || range.end !== localProjection.range.end || range.region.id !== localProjection.range.region.id)) {
+      return unsupported(id, 'macho-object-relocations-unapplied');
+    }
     const architecture = architectureOf(app);
     const symbols = app?.symbols;
     const name = symbols?.nameAt?.(range.start) ?? symbols?.label?.(range.start) ?? null;
@@ -1749,8 +1818,10 @@ export function createAppAnalysisQueryAdapter(app) {
       const maxRow = Number(maxRowExact);
       const endRow = Math.min(Number(endRowExact), maxRow);
       if (startRow < 0 || endRow < startRow) return unsupported(id, 'function-range-empty');
-      const effectiveBackend = patchedBackendFor(app.backend, app.patches, storeValue(app, 'regions') ?? [range.region]);
+      const effectiveBackend = localProjection?.backend
+        ?? patchedBackendFor(app.backend, app.patches, storeValue(app, 'regions') ?? [range.region]);
       const value = await analyzeFunctionCached(effectiveBackend, range.region, startRow, endRow, symbols, options.onProgress, { ...options, architecture });
+      if (localProjection && !localProjection.stillCurrent()) return unsupported(id, 'macho-object-relocations-unapplied');
       let effectiveModel = value?.model ?? null;
       let effectiveEndAddress = range.end;
       let effectiveComplete = range.complete !== false;
@@ -2291,7 +2362,16 @@ export function createAppAnalysisQueryAdapter(app) {
     },
 
     async decompile(_snapshot, id, options = {}) {
-      if (machOObjectDecompileRequiresLink(app, id)) return unsupported(id, 'macho-object-relocations-unapplied');
+      const objectScope = objectFunctionRelocations(app, id);
+      let localProjection = null;
+      if (objectScope) {
+        try { localProjection = await localBranchProjection(app, objectScope, options); }
+        catch (error) {
+          if (options.signal?.aborted || error?.name === 'AbortError') throw error;
+          recordFallback('app-adapter:macho-local-branch-projection-failed');
+        }
+        if (!localProjection) return unsupported(id, 'macho-object-relocations-unapplied');
+      }
       // Every producer result crosses the same explicit DTO boundary, so the
       // canonical semantic path, an app-owned getDecompile() and the legacy
       // ARM64 decompiler cannot drift apart.
@@ -2321,13 +2401,13 @@ export function createAppAnalysisQueryAdapter(app) {
           projection:{ schema:DECOMPILE_DTO_SCHEMA, withheld, unexpected },
         });
       };
-      if (typeof app?.getDecompile === 'function') {
+      if (!localProjection && typeof app?.getDecompile === 'function') {
         const value = await app.getDecompile(id, options);
         if (value != null) return publish(value);
       }
       const startPatchVersion = app?.patches?.version ?? 0;
       const startPatchSize = app?.patches?.size ?? 0;
-      const result = await loadFunction(id, options);
+      const result = localProjection ? await produceFunction(id, options, localProjection) : await loadFunction(id, options);
       const functionCompleteness = result?.value?.completeness;
       const functionStatus = {
         reason:result?.status?.reason ?? functionCompleteness?.reason ?? null,
@@ -2436,6 +2516,7 @@ export function createAppAnalysisQueryAdapter(app) {
       if (!patchChangedDuringAwait && cachedDecompiler && rebuildCacheMeta) {
         rebuiltDecompilerByCached.set(cachedDecompiler, { ...rebuildCacheMeta, projection });
       }
+      if (localProjection && !localProjection.stillCurrent()) return unsupported(id, 'macho-object-relocations-unapplied');
       const publishedResult = publish(projection, result.status?.completeness, functionStatus);
       if (!patchChangedDuringAwait && cacheKey && decCache) {
         if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);

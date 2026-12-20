@@ -12,6 +12,22 @@
     "linked": {
       "size": 17024,
       "sha256": "54ba563cb6bfff18a8a4b7855cee3712d6b7174630fffa01dc04c7e6d1a53ea5"
+    },
+    "local-pos.o": {
+      "size": 608,
+      "sha256": "3273bd299b9dc7eff16238acddf2b35ef4ae54903d3513686dfb42fd883adb2c"
+    },
+    "local-pos-linked": {
+      "size": 16832,
+      "sha256": "3e07b4629e830caa6096d2153516393dbfd64699c1c6478e15fe56d0c49c012a"
+    },
+    "local-zero.o": {
+      "size": 608,
+      "sha256": "282188fdbacd90241d79d3c42198e36d4e69aed4f796ffe564079172beed696b"
+    },
+    "global-hidden.o": {
+      "size": 608,
+      "sha256": "ed8d1a758482f54743e227d466fbd66cb561a05f799f22f4982324d8a914f461"
     }
   }
 }

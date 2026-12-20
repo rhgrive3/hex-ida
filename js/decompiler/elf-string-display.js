@@ -6,9 +6,14 @@ import { relocationFieldWidth } from '../binary/elf-relocation-target.js';
 const RO_DATA = /^\.rodata(?:\.|$)/;
 const UNK = 'unk_[0-9a-fA-F]{1,16}';
 const EXACT_ADDRESS = new RegExp(`^\\s*(?:\\(void\\s*\\*\\)\\s*)?(?:(${UNK})|\\(\\(uint64_t\\)(${UNK})\\s*\\+\\s*(0x[0-9a-fA-F]{1,16}|[0-9]{1,20})\\))\\s*$`);
-const BACKING = /^_Alignas\(16\) static const uint8_t (unk_[0-9a-fA-F]+|__hex_unk_ro_[0-9a-fA-F]+)\[\d+\] = \{/;
+const INTEGER_ADDRESS = /^\s*\(uint64_t\)\s*(unk_[0-9a-fA-F]{1,16})(?:\s*\+\s*(0x[0-9a-fA-F]{1,16}|[0-9]{1,20}))?\s*$/;
+const BYTE_ADDRESS = /^\s*(unk_[0-9a-fA-F]{1,16})\s*\+\s*(0x[0-9a-fA-F]{1,16}|[0-9]{1,20})\s*$/;
+const BACKING = /^_Alignas\(16\) static const uint8_t ([A-Za-z_]\w*)\[\d+\] = \{/;
+const TABLE_BASE = /^(?:unk_|__hex_unk_ro_)([0-9a-fA-F]{1,16})$/;
+const TABLE_CONST = /^\s*return\s+\(\(uint64_t\s*\*\)([A-Za-z_]\w*)\)\[(0x[0-9a-fA-F]{1,16}|[0-9]{1,20})\];\s*$/;
+const TABLE_MASK = /^\s*return\s+\*\(uint64_t\s*\*\)\(\(uint64_t\)([A-Za-z_]\w*)\s*\+\s*(?:(0x[0-9a-fA-F]{1,16}|[0-9]{1,20})\s*\+\s*)?8(?:ULL)?\s*\*\s*\(([A-Za-z_]\w*)\s*&\s*(0x[0-9a-fA-F]{1,16}|[0-9]{1,20})\)\);\s*$/;
 const HEX_BYTES = /^(?:\s*0x[0-9a-fA-F]{2},)*\s*0x[0-9a-fA-F]{2},?\s*$/;
-const ALIAS = new RegExp(`^#define (${UNK}) \\(\\b(__hex_unk_ro_[0-9a-fA-F]+) \\+ \\d+\\)$`);
+const ALIAS = /^#define ([A-Za-z_]\w*) \((__hex_unk_ro_[0-9a-fA-F]+) \+ (\d+)\)$/;
 const NONCALLS = new Set(['if', 'for', 'while', 'switch', 'sizeof', 'return']);
 const LIBC_TEXT_FIRST = new Set(['printf', 'puts']); // exact imported names, not user functions
 const LOOKUP_BY_IMAGE = new WeakMap();
@@ -83,7 +88,7 @@ function lookupFor(image, bytes, strings) {
   const imports = new Set(image.imports.map(x => x.name).filter(name => LIBC_TEXT_FIRST.has(name)));
   const rodata = overlapLookup(image.sections.filter(s => RO_DATA.test(s.name))
     .map(s => [s.address, s.address + s.size]));
-  const conflicts = [];
+  const relocations = [];
   for (const rel of image.relocations) {
     if (typeof rel.address !== 'bigint') continue;
     // REG-MCP-ELF-STRING-DISPLAY: TLSDESC covers two words; text at
@@ -93,8 +98,9 @@ function lookupFor(image, bytes, strings) {
       ? 8n : relocationFieldWidth(183, rel.type, image.bits);
     if (width === 0n) continue;
     const end = width == null ? ELF64_ADDRESS_END : rel.address + width;
-    if (rodata(rel.address, end)) conflicts.push([rel.address, end]);
+    if (rodata(rel.address, end)) relocations.push([rel.address, end]);
   }
+  const conflicts = relocations.map(span => span.slice());
   for (const sym of image.symbols) {
     if (sym.defined === true && sym.stub !== true) imports.delete(sym.name);
     // Keep named objects as data, including a printable suffix of an array.
@@ -105,7 +111,7 @@ function lookupFor(image, bytes, strings) {
   }
   const overlapsConflict = overlapLookup(conflicts);
   const lookup = {
-    bytes, strings, imports,
+    bytes, strings, imports, overlapsRelocation:overlapLookup(relocations),
     stringAt: (address) => {
       if (!byAddress.has(address)) return null;
       if (!verified.has(address)) verified.set(address, verifiedString(image, bytes, byAddress.get(address), address, overlapsConflict));
@@ -116,16 +122,92 @@ function lookupFor(image, bytes, strings) {
   return lookup;
 }
 
-function firstOperandEnd(code, from) {
-  let depth = 0;
-  for (let i = from; i < code.length; ++i) {
-    if (code[i] === '(' || code[i] === '[') ++depth;
-    if (code[i] === ')' || code[i] === ']') {
-      if (depth === 0) return i;
-      --depth;
-    } else if (code[i] === ',' && depth === 0) return i;
+// REG-MCP-ELF-STRING-TABLE: a linked name_of loaded 8-byte pointers
+// from names[2], but both single-slot and masked reads displayed surrounding
+// ELF bytes. Reconstruct only a named, immutable, exactly bounded object when
+// every entry is a validated string VA; never infer a runtime array index.
+function boundedStringTable(read, root, aliasOffset, image, bytes, lookup) {
+  if (image.metadata.type !== 2 || image.endian !== 'little') return null;
+  const m = TABLE_BASE.exec(root);
+  const baseVA = m ? BigInt('0x' + m[1]) : null;
+  const masked = read.variable != null;
+  const off = masked ? read.offset : read.index * 8n;
+  const aliasesMatch = read.base !== root;
+  // The generated backing identifier itself points before the ELF object
+  // when its reconstructed array has a nonzero alignment prefix.
+  if (!aliasesMatch && root.startsWith('__hex_unk_ro_') && baseVA != null && (baseVA & 15n) !== 0n) return null;
+  const baseAddress = !m || aliasesMatch ? null : baseVA + off;
+  const candidates = image.symbols.filter(sym =>
+    sym.kind === 'object' && sym.defined === true && typeof sym.address === 'bigint' &&
+    /^[A-Za-z_]\w*$/.test(sym.name) && typeof sym.size === 'bigint' &&
+    (baseAddress != null ? (masked ? sym.address === baseAddress :
+      sym.address <= baseAddress && baseAddress + 8n <= sym.address + sym.size) : sym.name === read.base));
+  if (candidates.length !== 1) return null;
+  const [object] = candidates;
+  const { address, size, name } = object;
+  if (address % 8n !== 0n || size < 16n || size > 64n || size % 8n !== 0n) return null;
+  if (aliasesMatch && (baseVA == null ||
+      aliasOffset !== address - baseVA + (baseVA & 15n))) return null;
+  if (baseAddress == null && masked && off !== 0n) return null;
+  if (baseAddress != null && (baseAddress - address) % 8n !== 0n) return null;
+  const index = baseAddress != null ? (baseAddress - address) / 8n : read.index;
+  if (index < 0n || index >= size / 8n || (masked && read.index >= size / 8n)) return null;
+
+  const end = address + size;
+  if (image.symbols.some(other => other !== object && other.kind === 'object' &&
+      other.defined === true && typeof other.address === 'bigint' && typeof other.size === 'bigint' &&
+      spanOverlaps(other, address, end))) return null;
+  const sections = image.sections.filter(sec => sec.perms.read && spanOverlaps(sec, address, end));
+  if (sections.length !== 1) return null;
+  const [sec] = sections;
+  if (!RO_DATA.test(sec.name) || sec.type !== 1 || sec.source !== 'section-header' ||
+      sec.index !== object.sectionIndex || sec.perms.execute || sec.perms.write ||
+      address < sec.address || end > sec.address + sec.size || end > sec.address + sec.fileSize) return null;
+  const offset = sec.fileOffset + (address - sec.address);
+  if (offset + size > BigInt(bytes.length) || lookup.overlapsRelocation(address, end)) return null;
+  const loads = image.segments.filter(seg => seg.source === 'PT_LOAD' && spanOverlaps(seg, address, end));
+  if (loads.length !== 1) return null;
+  const [seg] = loads;
+  if (!seg.perms.read || seg.perms.write || address < seg.address || end > seg.address + seg.fileSize ||
+      seg.fileOffset + address - seg.address !== offset) return null;
+  const data = bytes.subarray(Number(offset), Number(offset + size));
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const notes = [];
+  const values = [];
+  for (let i = 0; i < data.length / 8; i++) {
+    const va = view.getBigUint64(i * 8, true);
+    const text = lookup.stringAt(va);
+    if (text == null) return null;
+    const addr = '0x' + va.toString(16);
+    values.push(addr + 'ULL');
+    notes.push('[' + i + '] = ' + addr + ': ' + cStringLiteral(text));
   }
-  return -1;
+  const indexExpr = masked ? '(' + read.variable + ' & ' + read.index.toString() + ')' : index.toString();
+  return {
+    name,
+    line:'    return ' + name + '[' + indexExpr + ']; // ' +
+      name + ' @ 0x' + address.toString(16) + ' ' + notes.join('; '),
+    declaration:'static const uint64_t ' + name + '[' + values.length + '] = { ' + values.join(', ') + ' };',
+  };
+}
+
+// Split only top-level call arguments, not casts, subscripts or literals.
+function callOperands(code, from) {
+  const operands = [];
+  let depth = 0;
+  let lo = from;
+  for (let i = from; i < code.length; ++i) {
+    const ch = code[i];
+    if (ch === '(' || ch === '[' || ch === '{') ++depth;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) return ch === ')' ? [...operands, [lo, i]] : [];
+      --depth;
+    } else if (ch === ',' && depth === 0) {
+      operands.push([lo, i]);
+      lo = i + 1;
+    }
+  }
+  return [];
 }
 
 function maskLine(line, state) {
@@ -144,10 +226,11 @@ export function projectElfStringDisplay(code, { image, bytes, strings }) {
   if (image?.format !== 'elf' || image.arch !== 'arm64' || image.bits !== 64 ||
       (image.metadata.type !== 2 && image.metadata.type !== 3) ||
       image.metadata.programDynamicPartial === true || image.metadata.elfMetadata?.complete === false ||
-      !code.includes('unk_')) return code;
+      (!code.includes('unk_') && !code.includes('_Alignas(16) static const uint8_t '))) return code;
   const lines = code.split('\n');
   const groups = new Map();
   const rootFor = new Map();
+  const aliasOffsets = new Map();
   const declarationRows = new Set();
   // Materializer emits these _Alignas arrays and contiguous #define aliases
   // in the prelude. Do not hide arbitrary user or writable declarations.
@@ -178,85 +261,130 @@ export function projectElfStringDisplay(code, { image, bytes, strings }) {
       groups.get(alias[2]).names.add(alias[1]);
       declarationRows.add(i);
       rootFor.set(alias[1], alias[2]);
+      aliasOffsets.set(alias[1], BigInt(alias[3]));
     }
   }
   if (!groups.size) return code;
-  const { imports, stringAt } = lookupFor(image, bytes, strings);
+  const lookup = lookupFor(image, bytes, strings);
+  const { imports, stringAt } = lookup;
+  const tableReads = [];
   const touched = new Set();
   const checked = new Set();
   const state = { inBlockComment:false };
   let ptrReturn = false;
   let inBody = false;
+  const integerLocals = new Set();
   for (let i = 0; i < lines.length; i++) {
     if (declarationRows.has(i)) continue;
     const line = lines[i];
     const mask = maskLine(line, state);
     if (mask === '{' && i > 0) {
       inBody = true;
+      integerLocals.clear();
       ptrReturn = /^[\w ]+\*\s*[A-Za-z_]\w*\([^;]*\)$/.test(lines[i - 1]);
       continue;
     }
-    if (!inBody || !mask.includes('unk_')) continue;
+    if (!inBody) continue;
+    const indexed = TABLE_CONST.exec(mask);
+    const masked = indexed ? null : TABLE_MASK.exec(mask);
+    const tableBase = indexed?.[1] ?? masked?.[1];
+    if (tableBase && rootFor.has(tableBase) && tableReads.length < 8) {
+      tableReads.push({
+        row:i, base:tableBase,
+        index:BigInt(indexed?.[2] ?? masked[4]),
+        ...(masked ? { variable:masked[3], offset:BigInt(masked[2] ?? 0) } : {}),
+      });
+    }
+    const decl = /^\s*uint64_t\s+([A-Za-z_]\w*)\s*;\s*$/.exec(mask);
+    if (decl) integerLocals.add(decl[1]);
+    if (!mask.includes('unk_')) continue;
     // Comments/literals in the operand itself must not be discarded.
     const notes = [];
-    const rewrite = (lo, hi, literal) => {
+    const rewriteExact = (lo, hi, literal) => {
       const expr = line.slice(lo, hi);
-      const m = EXACT_ADDRESS.exec(expr);
-      if (!m) return expr;
-      const ident = m[1] ?? m[2];
+      const i = INTEGER_ADDRESS.exec(expr);
+      const p = i ? null : EXACT_ADDRESS.exec(expr);
+      const b = i || p ? null : BYTE_ADDRESS.exec(expr);
+      const ident = i?.[1] ?? p?.[1] ?? p?.[2] ?? b?.[1];
+      if (!ident) return expr;
       const root = rootFor.get(ident);
       if (!root) return expr;
-      const address = BigInt('0x' + ident.slice(4)) + (m[3] ? BigInt(m[3]) : 0n);
+      const offset = i?.[2] ?? p?.[3] ?? b?.[2];
+      const address = BigInt('0x' + ident.slice(4)) + (offset ? BigInt(offset) : 0n);
       if (!checked.has(address) && checked.size >= MAX_ADDRESS_CHECKS) return expr;
       checked.add(address);
       const decoded = stringAt(address);
       if (decoded == null) return expr;
       touched.add(root);
-      // A known-name library call displays text but keeps its original
-      // address visible too; imported symbols can still be interposed.
-      notes.push(literal ? `string @ 0x${address.toString(16)}` :
-        `0x${address.toString(16)}: ${cStringLiteral(decoded)}`);
-      return /^\s*/.exec(expr)[0] +
-        (literal ? cStringLiteral(decoded) : `(void *)0x${address.toString(16)}`) +
-        /\s*$/.exec(expr)[0];
+      const va = '0x' + address.toString(16);
+      // An O0 spill or opaque argument that was uint64_t is still a value,
+      // not a guessed char pointer. Literal displays also keep their VA.
+      notes.push(literal ? 'string @ ' + va : va + ': ' + cStringLiteral(decoded));
+      const rendered = literal ? cStringLiteral(decoded) : (i ? '(uint64_t)' : '(void *)') + va;
+      return /^\s*/.exec(expr)[0] + rendered + /\s*$/.exec(expr)[0];
+    };
+    const rewriteOperand = (lo, hi, literal) => {
+      const operand = mask.slice(lo, hi);
+      const q = operand.indexOf('?');
+      const colon = operand.indexOf(':');
+      if (q >= 0 && colon > q && !/[?:]/.test(operand.slice(colon + 1)) &&
+          !/[?:]/.test(operand.slice(q + 1, colon))) {
+        return line.slice(lo, lo + q + 1) + rewriteExact(lo + q + 1, lo + colon, false) +
+          ':' + rewriteExact(lo + colon + 1, hi, false);
+      }
+      return rewriteExact(lo, hi, literal);
     };
     const call = /^\s*(?:return\s+)?([A-Za-z_]\w*)\s*\(/.exec(mask);
-    if (call && !NONCALLS.has(call[1]) && /\);\s*$/.test(mask)) {
-      const end = firstOperandEnd(mask, call[0].length);
-      if (end >= 0) {
-        const importedText = imports.has(call[1]) && LIBC_TEXT_FIRST.has(call[1]);
-        lines[i] = line.slice(0, call[0].length) + rewrite(call[0].length, end, importedText) + line.slice(end);
+    if (call && !NONCALLS.has(call[1]) && /;\s*$/.test(mask)) {
+      const argv = callOperands(mask, call[0].length);
+      const at = call[1] === 'memcpy' && argv.length === 3 ? 1 : 0;
+      if (argv[at]) {
+        const [lo, hi] = argv[at];
+        const importedText = at === 0 && imports.has(call[1]);
+        lines[i] = line.slice(0, lo) + rewriteOperand(lo, hi, importedText) + line.slice(hi);
       }
-    } else if (ptrReturn) {
+    } else {
+      const assignment = /^\s*([A-Za-z_]\w*)\s*=\s*/.exec(mask);
       const ret = /^\s*return\s+/.exec(mask);
+      const head = assignment && integerLocals.has(assignment[1]) ? assignment : ptrReturn ? ret : null;
       const end = mask.lastIndexOf(';');
-      if (!ret || end < ret[0].length || mask.slice(end + 1).trim()) continue;
-      const q = mask.indexOf('?', ret[0].length);
-      const colon = mask.indexOf(':', q + 1);
-      if (q >= 0 && colon > q && !/[?:]/.test(mask.slice(colon + 1, end))) {
-        lines[i] = line.slice(0, q + 1) + rewrite(q + 1, colon, false) + ':' +
-          rewrite(colon + 1, end, false) + line.slice(end);
-      } else if (q < 0) {
-        lines[i] = line.slice(0, ret[0].length) + rewrite(ret[0].length, end, false) + line.slice(end);
+      if (head && end >= head[0].length && !mask.slice(end + 1).trim()) {
+        lines[i] = line.slice(0, head[0].length) + rewriteOperand(head[0].length, end, false) + line.slice(end);
       }
     }
     if (notes.length) lines[i] += ` // ${notes.join('; ')}`;
   }
-  if (!touched.size) return code;
+  if (!touched.size && !tableReads.length) return code;
 
   // Check uses after all rewrites, including constructor references and
   // any other aliases of the same array. One surviving use keeps the group.
-  const referenced = new Set();
+  const referenced = new Map();
   state.inBlockComment = false;
   for (let i = 0; i < lines.length; i++) {
     if (declarationRows.has(i)) continue;
-    for (const [ident] of maskLine(lines[i], state).matchAll(/\b[A-Za-z_]\w*\b/g)) referenced.add(ident);
+    for (const [ident] of maskLine(lines[i], state).matchAll(/\b[A-Za-z_]\w*\b/g)) {
+      referenced.set(ident, (referenced.get(ident) ?? 0) + 1);
+    }
   }
   const hide = new Set();
   for (const root of touched) {
     const g = groups.get(root);
     if ([...g.names].some(ident => referenced.has(ident))) continue;
     for (const row of g.rows) hide.add(row);
+  }
+  for (const read of tableReads) {
+    const root = rootFor.get(read.base);
+    const g = groups.get(root);
+    // Do not hide/rebase an object when any address escapes or another
+    // member of the backing group remains live.
+    if ([...g.names].some(name => (referenced.get(name) ?? 0) !== (name === read.base ? 1 : 0))) continue;
+    const table = boundedStringTable(read, root, aliasOffsets.get(read.base), image, bytes, lookup);
+    if (!table || (table.name !== read.base && (referenced.has(table.name) || rootFor.has(table.name)))) continue;
+    const [first] = g.rows;
+    if (hide.has(first)) continue;
+    for (const row of g.rows) if (row !== first) hide.add(row);
+    lines[first] = table.declaration;
+    lines[read.row] = table.line;
   }
   return lines.filter((_, i) => !hide.has(i)).join('\n');
 }

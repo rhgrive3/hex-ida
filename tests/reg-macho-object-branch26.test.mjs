@@ -55,11 +55,52 @@ __attribute__((noinline)) int puts(const char *p) { return p[0]; }
 __attribute__((noinline)) int printf(const char *p, ...) { return p[0]; }
 int main(void) { return 0; }
 */
+
+// REG-MACHO-OBJECT-LOCAL-BL: Clang 19.1.7 local direct call and controls.
+// clang -target arm64-apple-macos11 -O2 -c local-pos.c -o local-pos.o
+// clang -target arm64-apple-macos11 -O2 -c local-zero.c -o local-zero.o
+// clang -target arm64-apple-macos11 -O2 -c global-hidden.c -o global-hidden.o
+// ld64.lld -arch arm64 -platform_version macos 11.0 11.0 -e _greet -o local-pos-linked local-pos.o
+/* local-pos.c
+__attribute__((noinline, used)) static int score(int x);
+__attribute__((noinline)) int greet(int x) { return score(x) + 1; }
+__attribute__((noinline, used)) static int score(int x) { return x + 3; }
+*/
+/* local-zero.c
+__attribute__((noinline, used)) static int score(int x) { return x + 3; }
+__attribute__((noinline)) int greet(int x) { return score(x) + 1; }
+*/
+/* global-hidden.c
+__attribute__((noinline, visibility("hidden"))) int score(int x) { return x + 3; }
+__attribute__((noinline)) int greet(int x) { return score(x) + 1; }
+*/
 const fixtureManifest = JSON.parse(await readFile(
   new URL('./fixtures/macho-object-branch26-manifest.json', import.meta.url), 'utf8',
 ));
 
 const fixtures = {
+  'local-pos.o': 'H4sIAAAAAAACAzv/6+0/HgYGRgYGCMECxBkghgIDGEgC8QsG3CABSncwovLZoZgJyo+PL0mtKEHoi48PcY0IwTRPAck8kN4XjF'
+    + 'DHsTA0IKuLj0/Ozy1ITC6JL80rz8xLiY/3ccFmjgOUXgE0hBlIf2CEu4kJWb0REEtAw4CBgRsuzgQVBzFAYePABDEbpCIAqoYZ'
+    + 'imHhRw74W71/5V9mholA5hSgIYJ/qw+uOMAcf42Bh0EQTEOBBITCsAYqzsCBxW8wcaD7dBUgNBs0vtlEgTQfI6o6PkYFuHn8ID'
+    + '4TIjxBSvkZkSMivSg1tYQhvjg5vyiVIackt8AQTBpApAGyBOkQYAIAAA==',
+  'local-pos-linked': 'H4sIAAAAAAACA+3bT0iTYRwH8N/7bivLZbM8TNQaJmWQbHXaYYdFWykTtVQcUT3M7bUN1xZzo5VSCnmIIhQ6StChP0JBRCdJXB'
+    + 'cvHsJLkYcOdciIYnUUVj3P3qfeuQRHXb8f+PHsefc8v+d5fnt3fF6tfflhJVKIU3ns4PGUf5gkh3hE9TzaeTDWc/SE/7T/VDf9'
+    + 'RaHNiTyrxTx9/mDfBvO9ZRNk3yJDlY8ZS2vZtDGsPF9e1fM5SvpqaV4zjZd2GcskLsUSERZLDCU3yGcz6fk8NqOvbnJOvV6dHV'
+    + '0Bv6+jzziPyJNT1p/vd18pq2Mz0birgrqKPC5ZHzsPN+/zLVKUt628rebRQ+vXEGNN9G9qZG35O0POzEjKGY8NOiOX4xH5fYPc'
+    + 'R2en70V//2HfvaXF7ZGVD41H5Dz9jNXFUIo/B9FWZbfY67hd/l6l9oua83Dx81Tx9qDsu2X9mmR/StShghexMLowWzDRNF/3Dl'
+    + '+8tjD68lHOxF7zA9WKVqRolDVqkXNajPdPbFcVe/SQHjZZSI+sqZWPrJPz7JX9NQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+    + 'AAAAAHQKIwup51OalqZmdiHKtKwWzqQ1FtVCES1FB0yUtxhX3vMWe7EVD2oUoip5P34bj52Kcf/eVuzrl+b1+/hsJJxMacT0pd'
+    + 'gGSwlr76w5PsNFxt1pu3wuMttJNYvFxfJZHkE5xkLknXKoxWvpFfD+OX08GQ7F2y4mR9riscSwFikfOf952rGv7tzeMxO9tVPf'
+    + '7t9yd60OLDTtOjZzfPXt9bu22SfXHj8LJhc/DeXMb5aXh9XuoOXn2POxK5Mr8zfbbxx6+L/fb/E4Aq3maO/E2YDr/fc9LV/nBu'
+    + 'vnWj+eNM8shW5ffdDwC66Vz+LAQQAA',
+  'local-zero.o': 'H4sIAAAAAAACAzv/6+0/HgYGRgYGCMECxBkghgIDGEgC8QsG3CABSncwovLZoZgJyo+PL0mtKEHoi48PcY0IwTRPAck8kN4XjF'
+    + 'DHsTA0IKuLj0/Ozy1ITC6JL80rz8xLiY/3ccFmjgOUXgE0hBlIf2CEu4kJWb0REEtAw4CBgRsuzgQVBzFAYePABDEbpCIAqoYZ'
+    + 'imHhRxbgYRA8wBx/7W/1/pV/mRkmAkWmAA0T/Ft9cAVIHKaMA4vbkcQhbsXiDAGI+3QVIDQbNL7ZRIE0HyOqOXyMCnA+P4jPhA'
+    + 'hPkFJ+RoR9DPHpRampJQzxxcn5RakMOSW5BYZg0gAiDQD1z69sYAIAAA==',
+  'global-hidden.o': 'H4sIAAAAAAACAzv/6+0/HgYGRgYGCMECxBkghgIDGEgC8QsG3CABSncwovLZoZgJyo+PL0mtKEHoi48PcY0IwTRPAck8kN4XjF'
+    + 'DHsTA0IKuLj0/Ozy1ITC6JL80rz8xLiY/3ccFmjgOUXgE0hBlIf2CEu4kJWb0REEtAw4CBgRsuzgQVBzFAYePABDEbpCIASQ0M'
+    + 'szCQCXgYBA8wx1/7W71/5V9mholAkSlAwwT/Vh9cARKHKePA4nYkcYhbsThDgAHsf10FiB/ZoPHNJgqk+RgR6vhBfCZE+IGk+B'
+    + 'kR5oNoeUbkiEgvSk0tYYgvTs4vSmXIKcktMASTBhBpAFOtvtRgAgAA',
   't1.o': 'H4sIAAAAAAACA5VTQUsCQRR+u2uulVmBBzvlwaiLlkUgZFBUEOEhyEOHYBTdTFi3JUcSughdOyR06C907wd07BZdOnvs0r0Cqz'
     + 'fOWx0tDw28efu9975vZmfePH2+fQUBNAA5jaA9io8odMYMWkqDoeOd/KvWj00ygzBj3KrzHo+x7M5h9rfelaKno2/hFBIBHzTU'
     + 'OsYKVX5WdkpD9DydIHmu968zAIXeacXNFzirOedlp8hYZlvN35LPkW/o8t/2je4/9kkuo0XoTAHGu/EE2hTaiSG9TnV1Q1Yt+F'
@@ -219,4 +260,61 @@ test('REG-MACHO-OBJECT-BRANCH26: cold and warmed MCP call graphs reject relocate
   const zeroBudget = await backend.scanProgram(id, null, { architecture:'arm64', callLimit:0 });
   assert.equal(zeroBudget.callCount, 0);
   assert.equal(zeroBudget.callsCapped, false, 'ignored placeholder edges do not consume call budget');
+});
+
+test('REG-MACHO-OBJECT-LOCAL-BL: local nonzero call projection matches independent linked output', async (t) => {
+  const object = await runFixture(t, 'local-pos.o');
+  const linked = await runFixture(t, 'local-pos-linked');
+  const before = new Uint8Array(object.session.bytes);
+  const callees = (fixture) => fixture.invoke('get_xrefs', { name:'_greet', direction:'from' });
+  assert.deepEqual((await callees(object)).from, [], 'object graph still treats relocation as pending');
+  const cold = await object.decompile('_greet');
+  const control = await linked.decompile('_greet');
+  assert.ok(!cold.error, cold.error);
+  assert.ok(!control.error, control.error);
+  // The legacy JS mode numbers SSA call temporaries per function/run. The
+  // normalized object must preserve the same call, result and argument evidence.
+  const stable = (code) => code
+    .replace(/\bcall_[0-9]+\b/g, 'call_result')
+    .replace(/\b(local_x(?:29|30))_[0-9]+\b/g, '$1');
+  assert.equal(stable(cold.code), stable(control.code));
+  assert.match(cold.code, /\b_?score\((?:a1|\/\* arguments unknown \*\/)\)/);
+  assert.match(cold.code, / \+ 1;/);
+  assert.equal(cold.completeness, control.completeness);
+  const again = await object.decompile('_greet');
+  assert.equal(stable(again.code), stable(cold.code));
+  assert.deepEqual((await callees(object)).from, [], 'object projection does not fabricate published xrefs');
+  assert.deepEqual((await callees(linked)).from.map((row) => row.name), ['_score']);
+  assert.deepEqual(object.session.bytes, before, 'raw input bytes remain immutable');
+  const { app, backend, info } = object.session.runtime;
+  const relocation = info.slices[0].info.relocations.find((r) => r.type === 2);
+  assert.equal(relocation.address, 0x8n);
+  assert.equal(relocation.localTarget, 0x18n);
+  const raw = await backend.readAt(relocation.address, 4, false);
+  assert.deepEqual(Array.from(raw.bytes), [0, 0, 0, 0x94], 'global backend still reads original BL encoding');
+  assert.equal(app.patches?.size ?? 0, 0, 'query projection does not mutate user patches');
+  const readAt = backend.readAt.bind(backend);
+  try {
+    // Identical four bytes at an unproven file mapping must not authorize the
+    // projection (or expose the already warm projected decompile cache).
+    backend.readAt = async (...args) => {
+      const read = await readAt(...args);
+      return { ...read, fileOffset:read.fileOffset + 4n };
+    };
+    const wrongMapping = await object.decompile('_greet');
+    assert.equal(wrongMapping.error, 'Decompilation failed at 0x0: macho-object-relocations-unapplied');
+  } finally {
+    delete backend.readAt;
+  }
+});
+
+test('REG-MACHO-OBJECT-LOCAL-BL: defined external and VA-zero native bridge cases stay unavailable', async (t) => {
+  for (const [fixture, localTarget] of [['global-hidden.o', undefined], ['local-zero.o', 0n]]) {
+    const { session, decompile } = await runFixture(t, fixture);
+    const result = await decompile('_greet');
+    assert.equal(result.error, 'Decompilation failed at 0x8: macho-object-relocations-unapplied', fixture);
+    const relocation = session.runtime.info.slices[0].info.relocations.find((r) => r.type === 2);
+    assert.equal(relocation.symbol, '_score');
+    assert.equal(relocation.localTarget, localTarget, fixture);
+  }
 });

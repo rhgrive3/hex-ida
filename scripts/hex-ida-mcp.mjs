@@ -307,7 +307,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: 'decompile_function',
-    description: 'Decompile an ARM64 function to Wave 5 IDA-style or raw pseudo-C using Hex-IDA\'s headless decompiler.',
+    description: 'Decompile an ARM64 function to IDA-style or raw pseudo-C, or disassemble a verified AArch64 ELF PLT linkage thunk.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -410,6 +410,36 @@ function createBinaryFileObject(bytes, fileName) {
 }
 
 /* ── Unwrap decompiler result into plain pseudo-C text ──────── */
+
+// REG-MCP-CANONICAL-ENTRY-NAME: the legacy emitter may print sub_21012C
+// for the address whose MCP name is sub_21012c. Both C renderers can also
+// spell _start as start. Only alter the address-proven IDA entry signature,
+// never the raw text or any unbound reference.
+export function projectMcpEntryName(code, lines, addr, name) {
+  if (typeof name !== 'string' || !Array.isArray(lines)) return code;
+  const synthetic = 'sub_' + addr.toString(16);
+  const isSynthetic = name.toLowerCase() === synthetic;
+  if (!isSynthetic && name !== '_start') return code;
+
+  const signatureLines = lines.filter((line) => line?.kind === 'sig' && toBigIntOrNull(line.addr) === addr);
+  if (signatureLines.length !== 1 || typeof signatureLines[0].text !== 'string') return code;
+  const signature = signatureLines[0].text.trim();
+  const sig = /^(?:[A-Za-z_]\w*[ \t]+|\*[ \t]*)+([A-Za-z_]\w*)[ \t]*\(/.exec(signature);
+  if (!sig) return code;
+  const rendered = sig[1];
+  if (rendered === name || (isSynthetic ? rendered.toLowerCase() !== synthetic : rendered !== 'start')) return code;
+
+  // The display projection cannot safely rename a recursive call, another
+  // symbol, or a conflicting macro. A lookalike in a comment or literal can
+  // also block the change; neither is ever edited.
+  const tokens = code.match(/\b[A-Za-z_]\w*\b/g) ?? [];
+  if (tokens.includes(name) || tokens.filter((token) => token === rendered).length !== 1) return code;
+  const source = code.split('\n');
+  const at = source.findIndex((line) => line.trim() === signature);
+  if (at < 0) return code;
+  source[at] = source[at].replace(new RegExp('\\b' + rendered + '(?=[ \\t]*\\()'), name);
+  return source.join('\n');
+}
 
 export function unwrapDecompileValue(decValue) {
   if (decValue == null) return null;
@@ -849,6 +879,20 @@ export function createMcpServer(options = {}) {
     if (typeof nameArg === 'string' && nameArg.trim() !== '') {
       const needle = nameArg.trim();
       const needleLower = needle.toLowerCase();
+      const ambiguousThunk = (starts, count) => {
+        const choices = starts.map(formatHex).join(', ');
+        return new Error(`Ambiguous linkage thunk ${needle}; use its exact address (${choices}${count > starts.length ? ', …' : ''}).`);
+      };
+      // Different relocation slots can legitimately expose the same link
+      // name (e.g. multiple symbol versions). Do not pick a thunk by order.
+      if (needleLower.endsWith('@plt') && session.pltThunksByAddress.size) {
+        const same = session.functions.filter((fn) => fn.name.toLowerCase() === needleLower);
+        const exact = same.filter((fn) => fn.name === needle);
+        const candidates = exact.length ? exact : same;
+        if (candidates.length > 1 && candidates.some((fn) => session.pltThunksByAddress.has(fn.start))) {
+          throw ambiguousThunk(candidates.slice(0, 4).map((fn) => fn.start), candidates.length);
+        }
+      }
       // Exact match first (raw or demangled)
       for (const fn of session.functions) {
         if (fn.name === needle || fn.demangled === needle) return fn.start;
@@ -867,12 +911,21 @@ export function createMcpServer(options = {}) {
           return sym.address;
         }
       }
-      // Substring match fallback
+      // Preserve the ordinary substring order, but an abbreviated name must
+      // not bypass the exact-name ambiguity guard for linkage entries.
+      const choices = [];
+      let matchCount = 0;
+      let matchesThunk = false;
       for (const fn of session.functions) {
         if ((fn.name && fn.name.toLowerCase().includes(needleLower)) || (fn.demangled && fn.demangled.toLowerCase().includes(needleLower))) {
-          return fn.start;
+          if (!session.pltThunksByAddress.size) return fn.start;
+          if (choices.length < 4) choices.push(fn.start);
+          matchCount++;
+          matchesThunk ||= session.pltThunksByAddress.has(fn.start);
         }
       }
+      if (matchesThunk && matchCount > 1) throw ambiguousThunk(choices, matchCount);
+      if (choices.length) return choices[0];
       throw new Error(`Symbol or function not found: ${needle}`);
     }
     throw new Error('Either address or name must be provided');
@@ -1095,6 +1148,7 @@ export function createMcpServer(options = {}) {
     for (const imp of (image.imports || [])) addSymbolRecord(imp, 'import');
 
     const funcByStart = new Map();
+    const pltThunksByAddress = new Map();
     const addFunctionSeed = (raw) => {
       const start = toBigIntOrNull(raw?.address ?? raw?.start ?? raw?.addr);
       if (start == null) return;
@@ -1128,7 +1182,13 @@ export function createMcpServer(options = {}) {
         // trusted PLT instruction stubs separately through DT_JMPREL/GOT.
         // Bare labels inside the address range are not function starts.
         const name = pltThunkName(sym);
-        if (name != null) addFunctionSeed({ ...sym, name });
+        if (name != null) {
+          addFunctionSeed({ ...sym, name });
+          if (sym.defined === true && sym.size === 16n && typeof sym.address === 'bigint'
+              && typeof sym.gotAddress === 'bigint') {
+            pltThunksByAddress.set(sym.address, { name, linkSymbol: sym.name, gotSlot: sym.gotAddress });
+          }
+        }
         continue;
       }
       const symAddr = toBigIntOrNull(sym?.address);
@@ -1342,7 +1402,8 @@ export function createMcpServer(options = {}) {
       cached: false,
     };
 
-    Object.assign(session, { functions, symbols, strings, nameByAddr, analysis, callersByAddr, calleesByAddr, summary });
+    Object.assign(session, { functions, symbols, strings, nameByAddr, pltThunksByAddress,
+      analysis, callersByAddr, calleesByAddr, summary });
     sessions.set(realPath, session);
     activeSessionKey = realPath;
     return summary;
@@ -1391,6 +1452,7 @@ export function createMcpServer(options = {}) {
             address: formatHex(fn.start),
             name: fn.name,
             size: fn.size,
+            ...(session.pltThunksByAddress.has(fn.start) ? { entryKind: 'linkage-thunk' } : {}),
             ...(fn.provisional ? { provisional: true } : {}),
           }, `fn:${fn.start.toString(16)}`);
         }
@@ -1583,6 +1645,42 @@ export function createMcpServer(options = {}) {
     const maxLines = clampInt(args.maxLines, 400, 1, 4000);
 
     const rt = await ensureDecompilerRuntime(session);
+    // REG-MCP-AARCH64-ELF-PLT-NAVIGATION: a named, structurally verified
+    // PLT thunk is an addressable four-instruction entry but not an
+    // ordinary function seed. Decode its own bytes; never substitute the
+    // symbol's local body or claim a statically known binding.
+    const thunk = session.pltThunksByAddress.get(addr);
+    if (thunk) {
+      const length = 16;
+      const decoded = await withWorkerOwner(session.workers, () =>
+        rt.backend.disassembleAt(addr, { architecture: 'arm64', length }));
+      const listing = decoded?.instructions;
+      const expected = ['adrp', 'ldr', 'add', 'br'];
+      const fileOffset = session.image.addressToOffset(addr);
+      if (!decoded?.supported || !decoded.ok || !decoded.found || !decoded.readComplete
+          || fileOffset == null || toBigIntOrNull(decoded.fileOffset) !== toBigIntOrNull(fileOffset)
+          || decoded.bytesConsumed !== length || !Array.isArray(listing) || listing.length !== expected.length
+          || !listing.every((i, n) => i?.size === 4 && i.mnemonic === expected[n]
+            && toBigIntOrNull(i.address) === addr + BigInt(4 * n))) {
+        throw new Error(`Verified linkage thunk ${thunk.name} at ${formatHex(addr)} could not be decoded.`);
+      }
+      return {
+        path: session.realPath,
+        address: formatHex(addr),
+        name: thunk.name,
+        kind: 'linkage-thunk',
+        representation: 'aarch64-disassembly',
+        linkage: { linkSymbol: thunk.linkSymbol, gotSlot: formatHex(thunk.gotSlot), byteLength: length },
+        style,
+        idaStyleApplied: false,
+        completeness: 'complete',
+        totalLines: listing.length,
+        returnedLines: Math.min(maxLines, listing.length),
+        truncated: listing.length > maxLines,
+        code: listing.slice(0, maxLines).map((i) =>
+          `${formatHex(i.address)}: ${i.mnemonic}${i.opStr ? ` ${i.opStr}` : ''}`).join('\n'),
+      };
+    }
     const executable = rt.app.executableRegionFor(addr);
     const symbols = rt.app.symbols;
     const proven = executable ? symbols.functionAt(addr) : null;
@@ -1620,12 +1718,14 @@ export function createMcpServer(options = {}) {
       throw new Error(`Decompiler returned empty output at ${formatHex(addr)}`);
     }
 
+    const name = nameForAddr(session, addr);
     let finalCode = rawCode;
     let idaStyleApplied = false;
     if (style === 'ida') {
-      const styled = idaStyleText(projectElfStringDisplay(rawCode, session));
+      const entryDisplay = projectMcpEntryName(rawCode, dec.value?.lines, addr, name);
+      const styled = idaStyleText(projectElfStringDisplay(entryDisplay, session));
       finalCode = styled.code;
-      idaStyleApplied = Boolean(styled.applied);
+      idaStyleApplied = Boolean(styled.applied || entryDisplay !== rawCode);
     }
 
     const allLines = finalCode.split('\n');
@@ -1635,7 +1735,7 @@ export function createMcpServer(options = {}) {
     return {
       path: session.realPath,
       address: formatHex(addr),
-      name: nameForAddr(session, addr),
+      name,
       style,
       idaStyleApplied,
       completeness: dec.status?.completeness ?? 'complete',

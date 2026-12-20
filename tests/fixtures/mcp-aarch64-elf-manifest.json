@@ -16,6 +16,14 @@
     "plt": {
       "size": 2592,
       "sha256": "74a5cb30d7234f70d6e675fd857b1af469851c96e95c11b7008680857f73796c"
+    },
+    "tableRelaxed": {
+      "size": 2904,
+      "sha256": "7839f1824afc107b7cfaddf7a85e3af45804cec8c00305a10aa2e2a270019ef3"
+    },
+    "tablePageOffset": {
+      "size": 2904,
+      "sha256": "6aa021614d28fd10bdd935de378c4733731e780c7bf45be576b9b523ec3f4858"
     }
   }
 }

@@ -610,9 +610,11 @@ async function readObjectRelocationsForSlice(info, offset, size) {
     for (const sec of seg.sections || []) allSections.push(sec);
   }
   const hasAnyReloc = allSections.some((sec) => sec && sec.nreloc > 0);
+  info.objectRelocationsComplete = true;
   if (!hasAnyReloc) return relocations;
 
   let rawSymbolNames = [];
+  let trustedLocalSymbols = null;
   if (info.symtab && info.symtab.nsyms > 0 && info.symtab.valid !== false) {
     const entrySize = info.is64 ? 16 : 12;
     const nsyms = Math.min(info.symtab.nsyms, SYMBOL_MAX);
@@ -628,17 +630,23 @@ async function readObjectRelocationsForSlice(info, offset, size) {
         ]);
         if (symBuf.length >= entrySize && strBuf.length > 0) {
           const parsed = MachO.parseSymbols(symBuf, strBuf, info.is64);
-          if (parsed && Array.isArray(parsed.names)) rawSymbolNames = parsed.names;
+          if (parsed && Array.isArray(parsed.names)) {
+            rawSymbolNames = parsed.names;
+            if (!parsed.capped && nsyms === info.symtab.nsyms && strLen === info.symtab.strsize
+                && symBuf.length === nsyms * entrySize && strBuf.length === strLen) trustedLocalSymbols = parsed;
+          }
         }
       } catch { /* best-effort symbol resolution for relocations */ }
     }
   }
 
   const MAX_RELOCS = 200_000;
-  for (const sec of allSections) {
+  for (let sectionIndex = 0; sectionIndex < allSections.length; sectionIndex++) {
+    const sec = allSections[sectionIndex];
     if (!sec || !sec.nreloc || sec.nreloc <= 0) continue;
     const relOff = BigInt(sec.reloff || 0);
     if (relOff >= size) {
+      info.objectRelocationsComplete = false;
       info.truncated = true;
       info.diagnostics.push((sec.name || 'section') + ': relocation table outside slice');
       continue;
@@ -650,12 +658,27 @@ async function readObjectRelocationsForSlice(info, offset, size) {
       info.diagnostics.push((sec.name || 'section') + ': relocation table is truncated');
     }
     const count = Math.min(declared, availableEntries, MAX_RELOCS);
+    if (count !== declared) info.objectRelocationsComplete = false;
     if (count <= 0) continue;
     try {
       const relocBuf = await readRange(offset + relOff, count * 8);
-      const parsed = MachO.parseSectionRelocations(relocBuf, sec, rawSymbolNames, allSections, info.is64);
-      for (const r of parsed) relocations.push(r);
-    } catch { /* skip unreadable relocation range */ }
+      const parsed = MachO.parseSectionRelocations(relocBuf, sec, rawSymbolNames, allSections, info.is64, info);
+      if (relocBuf.length !== count * 8 || parsed.truncated || parsed.length !== count) info.objectRelocationsComplete = false;
+      for (const r of parsed) {
+        const i = r.symbolIndex;
+        // REG-MACHO-OBJECT-LOCAL-BL: Clang references a static function via
+        // an external-form relocation (nlist index), not an external symbol.
+        // Only a plain N_SECT local in this exact section is address evidence.
+        // Refuse global/private externals, aliases and undefined entries.
+        if (info.is64 && info.isArm64 && r.type === 2 && r.pcrel && r.length === 2 && r.extern && r.symbol
+            && trustedLocalSymbols?.types[i] === 0x0e && trustedLocalSymbols.sects[i] === sectionIndex + 1) {
+          const target = trustedLocalSymbols.values[i];
+          const secEnd = sec.addr + sec.size;
+          if (target >= sec.addr && target + 4n <= secEnd) r.localTarget = target;
+        }
+        relocations.push(r);
+      }
+    } catch { info.objectRelocationsComplete = false; }
   }
   return relocations;
 }
