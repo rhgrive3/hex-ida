@@ -2125,7 +2125,7 @@ export function createMcpServer(options = {}) {
         projected = displayGlobalSlots(displayStackSlots(projected), session.image);
         if (projected.includes('void ' + name + '(uint64_t a1)')) {
           const identity = displayRetX0(projected, addr, name, session.functions, program?.callSitesTo?.(addr),
-            site => elfWord(session, site), site => directTarget(session, site));
+            site => elfWord(session, site), site => directTarget(session, site), session.callersByAddr.get(addr));
           callerEvidence ||= identity !== projected;
           projected = identity;
         }

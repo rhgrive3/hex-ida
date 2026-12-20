@@ -59,15 +59,21 @@ export function displayStackSlots(code) {
 // REG-ELF-RET-LOW (#10101). RET preserves X0. A signed low-byte or
 // low-half use at *every indexed direct call* explains the observed ABI,
 // but cannot establish a source prototype. Keep the full register value.
-export function displayRetX0(code, addr, name, functions, sites, word, target) {
+export function displayRetX0(code, addr, name, functions, sites, word, target, callers) {
   const empty = 'void ' + name + '(uint64_t a1)\n{\n}';
   if (!/^[A-Za-z_]\w*$/.test(name) || !code.endsWith('\n'+empty+'\n') ||
       word(addr) !== 0xd65f03c0 || functions.find(f => f.start === addr)?.size !== 4 ||
       !sites?.length || sites.length > 64) return code;
   let bits;
   for (const {site, caller} of sites) {
-    const fn = functions.find(f => f.start === caller);
-    if (!fn || site < caller || word(site) >>> 26 !== 0x25 || target(site) !== addr) return code;
+    // Stripped ARM64 (#10101): an indexed BL can have a null owner
+    // even when the graph records its caller. Require an unambiguous
+    // containing range and the graph edge before reading the next word.
+    const owners = functions.filter(f => f.start <= site && site < f.end);
+    const [fn] = owners;
+    if (owners.length !== 1 || (caller == null
+      ? !callers?.has(fn.start) : fn.start !== caller)) return code;
+    if (word(site) >>> 26 !== 0x25 || target(site) !== addr) return code;
     let pc = site + 4n;
     // Scalar FMOV immediates cannot clobber X0.
     for (let n = 0; n < 2 && (word(pc) & 0xffe01fe0) === 0x1e201000; ++n) pc += 4n;

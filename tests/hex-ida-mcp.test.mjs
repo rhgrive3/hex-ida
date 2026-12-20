@@ -1825,3 +1825,16 @@ it('REG-DARWIN-PRINTF-PAIR: recover the saved pointer and length only for the ma
     assert.match(result.code, /varargs unknown/);
   });
 });
+
+it('REG-ELF-RET-LOW: a missing caller needs an exact BL, its graph edge and a unique range', async () => {
+  const { displayRetX0 } = await import('../js/decompiler/linked-arm64-display.js');
+  const src = '#include <stdint.h>\nvoid sub_100(uint64_t a1)\n{\n}\n';
+  const functions = [{ start:256n, end:260n, size:4 }, { start:260n, end:272n }];
+  const words = new Map([[256n, 0xd65f03c0], [264n, 0x97fffffe], [268n, 0x0b20a273]]);
+  const apply = callers => displayRetX0(src, 256n, 'sub_100', functions,
+    [{ site:264n, caller:null }], site => words.get(site), () => 256n, new Set(callers));
+  assert.equal(apply([]), src);
+  assert.match(apply([260n]), /return a1; .*signed low 16 bits/);
+  functions.push({ start:264n, end:272n, provisional:true });
+  assert.equal(apply([260n]), src);
+});
