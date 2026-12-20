@@ -52,9 +52,9 @@ const STRINGS = {
     /* ── 空の画面 ── */
     'empty.title': 'バイナリを開く',
     'empty.text':
-      'ARM64 Mach-O に対応。ELF・生バイナリはプレビュー。\n' +
+      'Mach-O・ELF・生バイナリを逆アセンブルします。疑似C は ARM64 のみです。\n' +
       '解析は端末内で行い、ファイルは外部に送信しません。\n' +
-      '再開用に端末内へ一時保存します（?ephemeral=1 で無効）。',
+      '続きから再開できるよう、開いたファイルは端末内に一時保存します。',
     'empty.firstTime': '',
 
     /* ── 列見出し ── */
@@ -475,9 +475,9 @@ const STRINGS = {
 
     'empty.title': 'Open a binary',
     'empty.text':
-      'ARM64 Mach-O. ELF and raw binaries in preview.\n' +
+      'Disassembles Mach-O, ELF and raw binaries. Pseudo-C is ARM64 only.\n' +
       'Analysis runs on this device; files are never uploaded.\n' +
-      'Cached locally for resume (?ephemeral=1 to disable).',
+      'Opened files are cached on this device so you can resume.',
     'empty.firstTime': '',
 
     'col.address': 'ADDRESS',

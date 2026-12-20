@@ -2,7 +2,7 @@ import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner } from './registry.js';
-import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
+import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu } from '../ui.js';
 import { showRename, showComment, showPatches } from '../tools.js';
@@ -739,9 +739,10 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
           wrap.append(xrefBtn, star);
           rowAction = wrap;
         }
+        const shown = visibleStringText(item.text);
         return listRow({
-          title:item.text,
-          subtitle:addressText(item.addr),
+          title:shown.text,
+          subtitle:shown.suspicious ? `${addressText(item.addr)} · ${text('文字化けの可能性', 'May not be text')}` : addressText(item.addr),
           meta:item.region?.section || item.region?.name || '',
           action:rowAction,
           onClick:bigAddr != null ? () => { void openDataOrXrefTarget(app, router, bigAddr, { region: item.region, label: item.text }); } : null,

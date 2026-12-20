@@ -717,3 +717,20 @@ export class VirtualList {
     this.resizeObserver = null;
   }
 }
+
+/* Strings list: some scanned "strings" are really binary data that happen to
+   decode (for example a table of 16-bit numbers read as UTF-16 gives U+FFFF
+   noncharacters between private-use code points). They used
+   to show as blank boxes. Show invisible and non-text code points as \u{…}
+   escapes so the row is readable, and flag rows that are mostly such code
+   points. Display only: the scanned data, search and navigation are unchanged. */
+const NON_TEXT_CODE_POINT = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\uE000-\uF8FF\uFDD0-\uFDEF\uFFFE\uFFFF\uFFFD]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu;
+export function visibleStringText(value) {
+  const raw = typeof value === 'string' ? value : String(value ?? '');
+  let bad = 0;
+  const out = raw
+    .replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t')
+    .replace(NON_TEXT_CODE_POINT, (ch) => { bad++; return `\\u{${ch.codePointAt(0).toString(16).toUpperCase()}}`; });
+  const total = [...raw].length || 1;
+  return { text: out, suspicious: bad > 0 && bad * 2 >= total };
+}

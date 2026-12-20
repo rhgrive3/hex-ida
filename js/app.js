@@ -1096,10 +1096,16 @@ export class App {
 
     this.dom.name.textContent = info.name;
     const arch = this.store.get('architecture');
-    this.dom.sub.textContent = [info.format, arch, sizeText(info.size)].filter(Boolean).join(' · ');
+    // "Raw binary · unknown" and "Whole file (raw)" are the model's English
+    // names for a file that is not an executable; show them in plain words.
+    const formatText = info.format === 'Raw binary' ? pick('生バイナリ（形式不明）', 'Raw binary') : info.format;
+    const archText = arch === 'unknown' && info.format === 'Raw binary' ? '' : arch;
+    this.dom.sub.textContent = [formatText, archText, sizeText(info.size)].filter(Boolean).join(' · ');
 
     if (region) {
-      this.dom.addrRegion.textContent = region.name;
+      this.dom.addrRegion.textContent = region.id === 'raw' && region.name === 'Whole file (raw)'
+        ? pick('ファイル全体', 'Whole file (raw)')
+        : region.name;
       this.dom.addrRange.textContent =
         addrText(region.vmAddr) + '–' + addrText(region.vmAddr + region.size);
       const totalDisplay = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n

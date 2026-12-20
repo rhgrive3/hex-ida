@@ -8,7 +8,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
+  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
@@ -2930,9 +2930,10 @@ function renderExplorer(app, router, route, routeContext = {}) {
           const subtitle = unmapped
             ? [sectionName, fileOff != null ? text(`ファイル内 +0x${fileOff.toString(16).toUpperCase()}`, `file +0x${fileOff.toString(16).toUpperCase()}`) : text('未マップ', 'not mapped')].filter(Boolean).join(' · ')
             : addressText(item.addr);
+          const shown = visibleStringText(item.text);
           return listRow({
-            title: item.text,
-            subtitle,
+            title: shown.text,
+            subtitle: shown.suspicious ? [subtitle, text('文字化けの可能性', 'May not be text')].filter(Boolean).join(' · ') : subtitle,
             action: unmapped ? null : makeAddrRowAction(item.addr, bookmarkLabel(app, item.addr)),
             onClick: unmapped ? null : () => { void openDataOrXrefTarget(app, router, item.addr, { region: item.region, label: item.text }); },
           });
@@ -3172,6 +3173,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return { root: s.root };
   }
   if (addr == null) addr = currentFunctionAddr(app);
+  // Pseudo-C is ARM64 only. The message alone left a beginner with nothing to
+  // press on an x86 file; offer the assembly of the same function.
+  const unsupportedPseudocodeState = () => emptyState(
+    text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'),
+    text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.'),
+    uiButton(text('アセンブリで読む', 'Read the assembly'), {
+      cls: 'ui-secondary-action',
+      onClick: () => { if (addr != null) router.navigate('/code/' + addr.toString()); },
+    }),
+  );
   if (!app.store?.get?.('fileInfo')) {
     const s = screen(text('関数', 'Function'), { id: 'function', subtitle: addr != null ? addressText(addr) : '' });
     s.body.append(renderBinaryUnboundCard(app));
@@ -3737,7 +3748,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   const renderPseudocode = (res) => {
     const map = rowMapper();
     if (!map.supported) {
-      content.replaceChildren(emptyState(text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'), text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.')));
+      content.replaceChildren(unsupportedPseudocodeState());
       return;
     }
     const imageOptions = pendingFallbackImageOptions && typeof pendingFallbackImageOptions === 'object'
@@ -4071,7 +4082,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     if (!app.analysisQueries) {
       const map = rowMapper();
       if (!map.supported) {
-        content.replaceChildren(emptyState(text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'), text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.')));
+        content.replaceChildren(unsupportedPseudocodeState());
         return;
       }
     }
@@ -4173,10 +4184,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     try {
       const currentArch = String(app.store?.get?.('architecture') || app.store?.get?.('capability')?.architecture || '').toLowerCase();
       if (currentArch && currentArch !== 'arm64' && currentArch !== 'aarch64') {
-        content.replaceChildren(emptyState(
-          text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'),
-          text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.'),
-        ));
+        content.replaceChildren(unsupportedPseudocodeState());
         return;
       }
       if (app.store?.get?.('symbolsReady') === false && app.analysisBaseSymbolsReady) {
@@ -4217,7 +4225,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         if (res.completeness === 'unsupported' || !res.value) {
           const reason = res?.status?.reason || '';
           if (reason.startsWith('function-analysis-unsupported-architecture:') || (!reason && !rowMapper().supported)) {
-            content.replaceChildren(emptyState(text('このアーキテクチャの疑似Cは未対応です', 'Pseudocode is unavailable for this architecture'), text('疑似Cへの変換は、いまは ARM64 だけに対応しています。ほかの CPU の命令を ARM64 として読み違えないよう、表示を止めています。', 'The Semantic Decompiler currently targets ARM64; Hex will not reinterpret another CPU as ARM64.')));
+            content.replaceChildren(unsupportedPseudocodeState());
             return;
           }
           renderUnavailablePseudocode(reason);
@@ -5939,7 +5947,18 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   input.autocomplete = 'off'; input.autocapitalize = 'off'; input.spellcheck = false;
   const hint = h('span', 'ui-command-hint');
   hint.setAttribute('aria-live', 'polite');
-  const go = uiButton(text('実行', 'Go'), { cls: 'ui-command-go' });
+  // The button used to read 実行 (Run) for every input, which a beginner
+  // could take for "run the binary", the same word as the function view's
+  // 実行 tab. Name what Enter will actually do instead.
+  const goLabel = (kind) => {
+    switch (kind) {
+      case 'address': case 'file-offset': case 'symbol': case 'invalid-address': return text('移動', 'Go');
+      case 'command': return text('実行', 'Run');
+      case 'ai': return text('質問', 'Ask');
+      default: return text('検索', 'Search');
+    }
+  };
+  const go = uiButton(goLabel('empty'), { cls: 'ui-command-go' });
   go.type = 'submit';
   const results = h('ul', 'ui-command-results');
   results.id = 'ui-command-results';
@@ -6084,11 +6103,20 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     showNoResultsNextActions,
   };
 
+  // After a jump or search has gone somewhere, empty the field. The old word
+  // used to stay in the box on every later screen, which read as if that
+  // screen were filtered by it. Errors keep the text so it can be corrected.
+  const KEEP_TEXT_KINDS = new Set(['address-error', 'unknown-command']);
+  const clearAfterDispatch = (item, ok) => {
+    if (!ok || !item || KEEP_TEXT_KINDS.has(item.kind)) return;
+    input.value = '';
+    refreshHint();
+  };
   const openDropdownItem = (item, { toCode = false } = {}) => {
     if (!item) return;
     hideResults();
     input.blur();
-    dispatchOmniboxItem(item, { ...dispatchCtx, toCode });
+    clearAfterDispatch(item, dispatchOmniboxItem(item, { ...dispatchCtx, toCode }));
   };
 
   const renderDropdown = (items, { autoSelectFirst = false, query = '' } = {}) => {
@@ -6221,6 +6249,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   const refreshHint = () => {
     const intent = classifyOmnibox(input.value);
     hint.textContent = intent.kind === 'empty' ? '' : intentLabel(intent.kind, ja());
+    go.textContent = goLabel(intent.kind);
     form.dataset.intent = intent.kind;
   };
   input.addEventListener('input', () => {
@@ -6283,11 +6312,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     hideResults();
     input.blur();
     if (activeItem) {
-      dispatchOmniboxItem(activeItem, { ...dispatchCtx, toCode: activeItem.kind === 'address' });
-      if (activeItem.kind === 'ai-ask' || activeItem.kind === 'investigate') {
-        input.value = '';
-        refreshHint();
-      }
+      clearAfterDispatch(activeItem, dispatchOmniboxItem(activeItem, { ...dispatchCtx, toCode: activeItem.kind === 'address' }));
       return;
     }
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -6297,11 +6322,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     submitController = null;
     const top = res?.items?.[0];
     if (!top) return;
-    dispatchOmniboxItem(top, { ...dispatchCtx, toCode: top.kind === 'address' });
-    if (top.kind === 'ai-ask' || top.kind === 'investigate') {
-      input.value = '';
-      refreshHint();
-    }
+    clearAfterDispatch(top, dispatchOmniboxItem(top, { ...dispatchCtx, toCode: top.kind === 'address' }));
   });
   host.append(form);
   actions.register('command.focus', () => { input.focus(); input.select(); });
@@ -6309,8 +6330,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     setPlaceholder();
     input.setAttribute('aria-label', text('検索と移動', 'Search and navigate'));
     results.setAttribute('aria-label', text('クイックジャンプ候補', 'Instant jump results'));
-    go.textContent = text('実行', 'Go');
-    refreshHint();
+    refreshHint(); // also sets the button label for the current input
   };
   const destroy = () => {
     cancelPendingSubmit();

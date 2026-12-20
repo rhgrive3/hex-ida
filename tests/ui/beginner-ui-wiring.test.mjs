@@ -71,3 +71,13 @@ test('a non-ASCII miss in a partial string index opens the Strings list, a final
   const done = await buildOmniboxCandidates(app, 'ステージ選択', { ja: () => true, queryStrings: async () => [] });
   assert.equal(done.items[0]?.kind, 'no-results-next');
 });
+
+test('strings list shows non-text code points as escapes and flags mostly-binary rows', async () => {
+  const { visibleStringText } = await import('../../js/ui/primitives.js');
+  const garbage = String.fromCodePoint(0xeeff, 0xffff, 0xe5ff, 0xffff, 0x100);
+  const shown = visibleStringText(garbage);
+  assert.equal(shown.text, '\\u{EEFF}\\u{FFFF}\\u{E5FF}\\u{FFFF}Ā');
+  assert.equal(shown.suspicious, true);
+  assert.deepEqual(visibleStringText('hello %s\n'), { text: 'hello %s\\n', suspicious: false });
+  assert.deepEqual(visibleStringText('ステージ選択'), { text: 'ステージ選択', suspicious: false });
+});

@@ -759,7 +759,12 @@ export function showClassTree(app, opts = {}) {
       flexShrink: '0',
     });
 
-    const labelSpan = el('span', 'class-tree-folder-label', String(folder.label ?? folderId));
+    // The catch-all folder is named "Unclassified" internally; showing that
+    // id next to a "未分類" badge read as two different things. Show one plain
+    // name instead and drop the badge for it.
+    const isCatchAll = folder.source === 'unclassified' && depth === 0;
+    const labelSpan = el('span', 'class-tree-folder-label',
+      isCatchAll ? pick('分類できなかったもの', 'Unclassified') : String(folder.label ?? folderId));
     setStyles(labelSpan, {
       flex: '1',
       minWidth: '0',
@@ -830,7 +835,7 @@ export function showClassTree(app, opts = {}) {
 
     rowBtn.append(chevron, labelSpan);
 
-    const srcText = sourceLabel(folder.source);
+    const srcText = isCatchAll ? '' : sourceLabel(folder.source);
     if (srcText) rowBtn.append(createBadge(srcText, `class-tree-src-${folder.source}`));
 
     const fieldInfo = resolveClassFields(app, folder.label, folder.fullPath || null);
