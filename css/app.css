@@ -1006,13 +1006,24 @@ input:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
 }
 .trybtn:active { opacity: .8; }
 
-.guide { padding: 22px clamp(20px, 4vw, 42px) 12px; }
-.guide-step { color: var(--accent); font: 600 11px/1 "IBM Plex Mono", monospace; letter-spacing: .12em; }
-/* 挿絵は横長（320×120）。正方形の箱に入れていたころは左上に小さく潰れていたので、
-   横いっぱいの帯にして、絵の比率のまま中央に置く。 */
-.guide-visual { display: grid; place-items: center; width: 100%; margin: 16px 0 18px; padding: clamp(16px, 3vw, 24px) clamp(16px, 4vw, 36px); border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent); border-radius: 12px; background: var(--accent-soft); color: var(--accent); }
-.guide-visual svg { display: block; width: 100%; max-width: 420px; height: auto; aspect-ratio: 320 / 120; }
-.guide-title { margin: 6px 0 14px; font: 700 22px/1.4 "Inter", "IBM Plex Sans JP", sans-serif; letter-spacing: -.02em; }
+.sample-guide .doc { padding-bottom: 0; }
+.sample-guide .list .mono { font-weight: 600; color: var(--accent); }
+.sample-guide .list .sub { font-size: 14px; line-height: 1.55; margin-top: 4px; }
+.sample-guide .list .v { margin-left: auto; }
+.welcome-sheet { height: min(470px, 90dvh); max-width: min(560px, 94vw); }
+.welcome-sheet .guide { padding: 20px clamp(20px, 4vw, 32px) 0; }
+.guide-step { color: var(--accent); font: 600 12px/1.4 "IBM Plex Mono", monospace; letter-spacing: .1em; }
+.guide-title { margin: 8px 0 14px; font: 700 22px/1.4 "Inter", "IBM Plex Sans JP", sans-serif; letter-spacing: -.02em; }
+.guide-example {
+  display: block; margin: 0 0 16px; padding: 16px 12px;
+  background: var(--accent-soft); color: var(--accent); border-radius: 12px;
+  text-align: center; overflow-wrap: anywhere; white-space: pre-wrap;
+  font: 600 16px/1.5 "IBM Plex Mono", monospace;
+}
+.welcome-sheet .guide-nav { flex: none; padding: 10px 12px; }
+.welcome-sheet .guide-nav .chip { min-height: 44px; min-width: 44px; padding-inline: 10px; }
+.welcome-sheet .guide-nav .chip:disabled { visibility: hidden; }
+.welcome-sheet .guide-nav .strong { margin-left: auto; }
 .guide-nav {
   display: flex; align-items: center; gap: 8px;
   padding: 10px 14px calc(12px + env(safe-area-inset-bottom));

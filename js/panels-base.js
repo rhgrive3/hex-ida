@@ -5930,36 +5930,39 @@ const FAQ = [
 
 const GUIDE_PAGES = [
   {
-    title: ['命令・根拠・結論', 'Instructions, evidence, conclusions'],
+    title: ['足し算の処理を読んでみよう', 'Read a simple addition'],
+    example: '_add(3, 4)',
     body: [
-      'Hex は Mach-O・ELF・生バイナリを逆アセンブルし、関数・相互参照と（ARM64 では）疑似C を復元します。',
-      '各結論には根拠と判定（確認済み・推定・未確認）が付きます。',
+      'Hex で、プログラムがどう動くかを調べてみましょう。練習用のサンプルがあるので、ファイルは不要です。',
+      'サンプルを開いたら、画面上の「練習ガイド」から「_add」を選んでください。',
     ],
     bodyEn: [
-      'Hex disassembles Mach-O, ELF and raw binaries and recovers functions, cross-references and, for ARM64, pseudo-C.',
-      'Every conclusion carries its evidence and a verdict: confirmed, likely or unverified.',
+      'Explore how a program works with the built-in sample. No file needed.',
+      'Open the sample, choose Practice at the top, then select _add.',
     ],
   },
   {
-    title: ['調べる', 'Investigate'],
+    title: ['関数を開く', 'Open a function'],
+    example: ['_main  →  練習ガイド  →  _add', '_main  →  Practice  →  _add'],
     body: [
-      '「調べる」に処理や値の説明（HP・課金・通信など）を入れると、候補関数を順位付けします。',
-      '結果では、確認済みの事実・推定・未確定を分けて表示します。',
+      '関数は、ひとまとまりの処理です。最初に開く _main は、足し算をする関数 _add に 3 と 4 を渡します。',
+      '自分のファイルでは「索引」の「関数」で名前を検索できます。',
     ],
     bodyEn: [
-      'Describe a behavior or value (HP, payments, networking) under Investigate to rank candidate routines.',
-      'Results separate confirmed facts, inferences and open questions.',
+      'A function is a block of code that performs a task. The sample opens at _main, which passes 3 and 4 to the addition function _add.',
+      'For your own files, search by name under Explorer → Functions.',
     ],
   },
   {
-    title: ['関数ワークスペース', 'Function workspace'],
+    title: ['答えを返す行を探す', 'Find the result'],
+    example: 'return a1 + a2;',
     body: [
-      '関数ごとに概要・疑似C・制御フロー・呼び出し関係・根拠を切り替えて確認できます。',
-      '「解説」をオンにすると、各命令の下に注釈を表示します。ARM64 入門はメニューの「学ぶ」から開けます。',
+      '「疑似C」は、元の命令を読みやすい形に復元したものです。return の後ろに、関数が返す値が書かれています。',
+      '「_add」では a1 と a2 を足します。3 と 4 を渡すと答えは 7 です。「戻る」で _main に戻れます。',
     ],
     bodyEn: [
-      'Each function has overview, pseudo-C, control flow, call graph and evidence views.',
-      'Turn on Explain to annotate each instruction. The ARM64 primer is under Learn in the menu.',
+      'Pseudo-C reconstructs instructions in a more readable form. The expression after return gives the result.',
+      'In _add, a1 and a2 are added together. With 3 and 4 the result is 7. Choose Back to return to _main.',
     ],
   },
 ];
@@ -5970,62 +5973,39 @@ export function showWelcome(app, force) {
   const sheet = new Sheet(t('guide.title'), {
     onClose: () => { app.prefs.guideSeen = true; app.saveSettings(); },
   });
+  sheet.root.classList.add('welcome-sheet');
+  sheet.body.tabIndex = 0;
   const holder = el('div', 'guide');
+  holder.setAttribute('aria-live', 'polite');
+  holder.setAttribute('aria-atomic', 'true');
+  sheet.body.append(holder);
+
+  // REG-SAMPLE-FIRST-READ (tests/ui/browser.mjs): keep controls outside the
+  // scrolling copy so Next stays reachable even on a 375×667 screen.
   const nav = el('div', 'guide-nav');
-  sheet.body.append(holder, nav);
+  const prev = button(t('btn.prev'), 'chip', () => render(page - 1));
+  const next = button(t('btn.next'), 'chip', () => render(page + 1));
+  const start = button(t('help.sample'), 'chip strong', () => { sheet.close(); app.openSample(); });
+  nav.append(prev, next, start);
+  sheet.root.append(nav);
 
-  const render = () => {
+  const render = (index) => {
+    page = index;
     const p = GUIDE_PAGES[page];
-    holder.replaceChildren();
-    holder.append(el('div', 'guide-step', (page + 1) + ' / ' + GUIDE_PAGES.length));
-    if (page === 0) {
-      /* 挿絵は外の置き場を見に行っていて、そのぶん 404 が出ていた。
-         ここは端末の中だけで動くので、絵も画面の中で描く。 */
-      const visual = el('div', 'guide-visual');
-      const SVG_NS = 'http://www.w3.org/2000/svg';
-      const svgEl = (tag, attrs) => {
-        const node = document.createElementNS(SVG_NS, tag);
-        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-        return node;
-      };
-      const svg = svgEl('svg', {
-        viewBox: '0 0 320 120',
-        role: 'img',
-        'aria-label': pick('命令から根拠、答えへ進む図', 'From instructions through evidence to an answer'),
-      });
-      const gStroke = svgEl('g', { fill: 'none', stroke: 'currentColor', 'stroke-width': '2' });
-      gStroke.append(
-        svgEl('rect', { x: '8', y: '20', width: '78', height: '80', rx: '6', opacity: '.45' }),
-        svgEl('rect', { x: '121', y: '34', width: '78', height: '52', rx: '6', opacity: '.7' }),
-        svgEl('rect', { x: '234', y: '44', width: '78', height: '32', rx: '6' }),
-        svgEl('path', { d: 'M90 60h27M203 60h27', 'stroke-linecap': 'round' }),
-      );
-      const gFill = svgEl('g', { fill: 'currentColor', opacity: '.55' });
-      for (const [x, y, w] of [
-        ['18', '32', '52'], ['18', '44', '44'], ['18', '56', '58'],
-        ['18', '68', '38'], ['18', '80', '50'],
-        ['133', '48', '54'], ['133', '62', '40'],
-        ['246', '58', '54'],
-      ]) {
-        gFill.append(svgEl('rect', { x, y, width: w, height: '4', rx: '2' }));
-      }
-      svg.append(gStroke, gFill);
-      visual.append(svg);
-      holder.append(visual);
-    }
-    holder.append(el('h3', 'guide-title', pick(p.title[0], p.title[1])));
-    for (const line of (isJa() ? p.body : p.bodyEn)) holder.append(para(line));
-
-    nav.replaceChildren();
-    if (page > 0) nav.append(button(t('btn.prev'), 'chip', () => { page--; render(); }));
-    nav.append(el('div', 'tb-spacer'));
-    if (page < GUIDE_PAGES.length - 1) {
-      nav.append(button(t('btn.next'), 'chip strong', () => { page++; render(); }));
-    } else {
-      nav.append(button(t('help.sample'), 'chip strong', () => { sheet.close(); app.openSample(); }));
-    }
+    const example = Array.isArray(p.example) ? pick(p.example[0], p.example[1]) : p.example;
+    holder.replaceChildren(
+      el('div', 'guide-step', (page + 1) + ' / ' + GUIDE_PAGES.length),
+      el('h3', 'guide-title', pick(p.title[0], p.title[1])),
+      el('code', 'guide-example', example),
+      ...(isJa() ? p.body : p.bodyEn).map(line => para(line)),
+    );
+    sheet.body.scrollTop = 0;
+    if (page === 0 && document.activeElement === prev) next.focus();
+    if (page === GUIDE_PAGES.length - 1 && document.activeElement === next) start.focus();
+    prev.disabled = page === 0;
+    next.disabled = page === GUIDE_PAGES.length - 1;
   };
-  render();
+  render(0);
 }
 
 /* ── 学習コース ──────────────────────────────────────────── */
@@ -6185,12 +6165,12 @@ export function showTerm(app, id) {
 /* ── サンプルの案内 ──────────────────────────────────────── */
 
 export function showSampleGuide(app) {
-  const sheet = new Sheet(pick('サンプルの中身', 'About the sample'));
+  const sheet = new Sheet(pick('練習ガイド', 'Practice'));
+  sheet.body.classList.add('sample-guide');
   const doc = el('div', 'doc');
   doc.append(para(pick(
-    '練習用に、小さな ARM64 の Mach-O をこの場で組み立てて開きました。本物と同じ形をしています。' +
-    '下の関数から読んでみてください。',
-    'A small ARM64 Mach-O was built and opened for practice. It has the same shape as a real binary.')));
+    '関数を選ぶと疑似Cが開きます。まずは _add で、答えを返す return の行を探してみましょう。',
+    'Choose a function to read its pseudo-C. Start with _add and look for the line that returns the result.')));
   sheet.body.append(doc);
 
   /* 「読む」は疑似Cで開く。命令一覧（アセンブリ）に落とすと、読み始める前に 1 手増える。 */
@@ -6201,16 +6181,11 @@ export function showSampleGuide(app) {
     if (addr == null || !openFunctionSurface(app, addr, 'pseudocode')) app.goToSymbol(name);
   };
   const ul = list();
-  ul.append(groupRow(pick('入っている関数', 'Functions inside')));
-  for (const [name, note] of SAMPLE_GUIDE.functions) {
+  for (const [name, note, noteEn] of SAMPLE_GUIDE.functions) {
     ul.append(tapRow(name, {
-      sub: note,
+      mono: true, sub: pick(note, noteEn), right: '›',
       onTap: () => readFunction(name),
     }));
   }
   sheet.body.append(ul);
-
-  const nav = el('div', 'guide-nav');
-  nav.append(button(pick('_main から読む', 'Start at _main'), 'chip strong', () => readFunction('_main')));
-  sheet.body.append(nav);
 }

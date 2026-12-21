@@ -3391,6 +3391,19 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return { root: s.root, dispose: () => { tabbar.disposeScrollStrip?.(); } };
   }
   const actions = h('div', 'ui-screen-actions');
+  // REG-SAMPLE-FIRST-READ (tests/ui/browser.mjs): on phones the 8s toast
+  // covered Explorer, then left no way back to the annotated function list.
+  if (app.sampleOpen) {
+    actions.append(uiButton(text('練習ガイド', 'Practice'), {
+      cls: 'ui-secondary-action ui-sample-guide',
+      onClick: () => {
+        import('../panels.js').then((m) => app.sampleOpen && actions.isConnected && m.showSampleGuide(app)).catch(() => {
+          recordFallback('product-base:sample-guide-import');
+          toast(text('練習ガイドを開けませんでした', 'Could not open the practice guide'));
+        });
+      },
+    }));
+  }
   const starBtn = makeStarButton(app, addr, functionName(app, addr));
   const unsubBookmarks = app.bookmarks?.subscribe?.(() => starBtn._syncStar?.()) || null;
   actions.append(starBtn, uiButton('•••', { cls: 'ui-icon-action', ariaLabel: text('関数の操作', 'Function actions'), onClick: (e) => {
@@ -7914,7 +7927,6 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (pending.sample) {
       if (userNavigatedSinceFileOpen || router.current?.route?.id !== 'code') return;
       router.navigate('/function/' + target.toString() + '/pseudocode', { replace: true });
-      showSampleGuideToast();
       return;
     }
     if (userNavigatedSinceFileOpen || router.current?.fullPath !== '/code') return;
@@ -7930,20 +7942,6 @@ export function installProductUI(app, { beforeStart } = {}) {
     if (row != null) { app.viewer.select(row, false); app.store.set({ selectedRow: row, currentAddress: target }); }
     const entry = app.navigationEntry?.(target, functionName(app, target));
     if (entry) app.navigation?.reset?.(entry);
-  };
-  const showSampleGuideToast = () => {
-    toast(text('練習用サンプルの _main を疑似Cで開きました', 'Opened the practice sample at _main (pseudo-C)'), {
-      duration: 8000, // clock-ok: how long the sample hint stays on screen (UI only)
-      action: {
-        label: text('関数の一覧', 'Functions'),
-        onClick: () => {
-          import('../panels.js').then((m) => m.showSampleGuide(app)).catch(() => {
-            recordFallback('product-base:sample-guide-import');
-            toast(text('関数の一覧を開けませんでした', 'Could not open the function list'));
-          });
-        },
-      },
-    });
   };
   const unsubLandingStore = app.store?.subscribe?.((_state, patch) => {
     if (pendingLanding && patch && ('symbolsReady' in patch || 'symbolsGen' in patch)) tryLandOnFirstFunction();

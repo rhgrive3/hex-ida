@@ -3908,7 +3908,7 @@ export class App {
       document.dispatchEvent(new CustomEvent('hex:file-opened',{detail:{name:info.name,sample:this.sampleOpen}}));
     }
     // サンプルは「サンプルの中身」シートを重ねずに、_main の疑似Cへ直接開く
-    // （product-base の hex:file-opened。一覧はトーストの「関数の一覧」から）。
+    // （product-base の hex:file-opened。一覧は関数画面の「練習ガイド」から）。
     clearTimeout(this._sampleGuideTimer);
     this._sampleGuideTimer = null;
   }
