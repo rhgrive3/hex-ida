@@ -379,6 +379,10 @@ test('T4-04: instructionMenu guards missing address and does not throw TypeError
     startSelection() {},
   };
   assert.doesNotThrow(() => panels.instructionMenu(app, 0, 10, 10));
+  // The copy actions live one level down, under 「コピー…」 (short row menu).
+  const copyMenuBtn = overlays.querySelectorAll('button').find((b) => /^(コピー…|Copy…)$/.test(b.textContent));
+  assert.ok(copyMenuBtn, 'copy submenu entry present');
+  assert.doesNotThrow(() => copyMenuBtn.click());
   const menuButtons = overlays.querySelectorAll('button');
   const copyAddrBtn = menuButtons.find((b) => /アドレスをコピー|Copy address/i.test(b.textContent));
   assert.ok(copyAddrBtn, 'copy address button present');

@@ -1,0 +1,393 @@
+// iPad / touch comfort pass:
+// - renaming a local that only the display passes create (`a1_i32`) really
+//   renames it, instead of toasting success with the old name still shown;
+// - the asm row menu is short (everyday actions + 「その他…」) and drops
+//   keyboard hints such as "(Space)" on screens without hover;
+// - the pseudo-C display toggles join the function "•••" menu (「表示」), and
+//   「Clean View」 reads 「整形表示」;
+// - data slice and manual recovery are reachable without a keyboard;
+// - identifier / address inputs turn off iOS autocapitalize / autocorrect;
+// - 解説 on an architecture without notes keeps one-line rows;
+// - touch-only CSS for 44px targets, docked AI button, and the asm/hex switch
+//   in the address bar on wide screens.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+
+class FakeNode {
+  constructor(nodeType = 1) { this.nodeType = nodeType; this.parentNode = null; this.childNodes = []; }
+  get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === globalThis.document?.body || cur === globalThis.document?.documentElement) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  contains(target) { let cur = target; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; }
+  append(...nodes) {
+    for (const item of nodes) {
+      if (item == null) continue;
+      if (typeof item === 'string') { const tn = new FakeTextNode(item); tn.parentNode = this; this.childNodes.push(tn); continue; }
+      if (item.nodeType === 11) { for (const child of [...item.childNodes]) { child.parentNode = this; this.childNodes.push(child); } item.childNodes.length = 0; continue; }
+      if (item.parentNode) item.remove();
+      item.parentNode = this;
+      this.childNodes.push(item);
+    }
+  }
+  prepend(...nodes) { for (const item of [...nodes].reverse()) { if (item == null) continue; if (item.parentNode) item.remove(); item.parentNode = this; this.childNodes.unshift(item); } }
+  before(...nodes) {
+    const parent = this.parentNode; if (!parent) return;
+    for (const item of nodes) { if (item.parentNode) item.remove(); item.parentNode = parent; parent.childNodes.splice(parent.childNodes.indexOf(this), 0, item); }
+  }
+  after(...nodes) {
+    const parent = this.parentNode; if (!parent) return;
+    let idx = parent.childNodes.indexOf(this);
+    for (const item of nodes) { if (item.parentNode) item.remove(); item.parentNode = parent; parent.childNodes.splice(++idx, 0, item); }
+  }
+  appendChild(node) { this.append(node); return node; }
+  replaceChildren(...nodes) { for (const child of this.childNodes) child.parentNode = null; this.childNodes.length = 0; this.append(...nodes); }
+  remove() { if (!this.parentNode) return; const idx = this.parentNode.childNodes.indexOf(this); if (idx >= 0) this.parentNode.childNodes.splice(idx, 1); this.parentNode = null; }
+}
+class FakeTextNode extends FakeNode {
+  constructor(text) { super(3); this._text = String(text); }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v); }
+}
+class FakeFragment extends FakeNode { constructor() { super(11); } }
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  _sync(str) { this.set = new Set(String(str || '').split(/\s+/).filter(Boolean)); }
+  add(...names) { for (const n of names) if (n) this.set.add(n); }
+  remove(...names) { for (const n of names) this.set.delete(n); }
+  contains(name) { return this.set.has(name); }
+  toggle(name, force) {
+    const on = force === undefined ? !this.set.has(name) : !!force;
+    if (on) this.set.add(name); else this.set.delete(name);
+    return on;
+  }
+}
+class FakeElement extends FakeNode {
+  constructor(tag) {
+    super(1);
+    this.tagName = String(tag).toUpperCase();
+    this.classList = new FakeClassList();
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.style = { setProperty() {} };
+    this.dataset = {};
+    this.value = '';
+    this.disabled = false;
+    this.hidden = false;
+    this.tabIndex = -1;
+    this.title = '';
+    this.id = '';
+    this.type = '';
+  }
+  get className() { return [...this.classList.set].join(' '); }
+  set className(v) { this.classList._sync(v); }
+  setAttribute(k, v) { const val = String(v); this.attributes.set(k, val); if (k === 'id') this.id = val; if (k === 'hidden') this.hidden = true; }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  removeAttribute(k) { this.attributes.delete(k); if (k === 'hidden') this.hidden = false; }
+  get textContent() { return this.childNodes.map((n) => n.textContent).join(''); }
+  set textContent(v) { for (const c of this.childNodes) c.parentNode = null; this.childNodes = []; if (v !== '' && v != null) this.append(String(v)); }
+  addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
+  removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+  dispatchEvent(ev) {
+    const event = { target: this, currentTarget: this, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...ev };
+    for (const fn of [...(this.listeners.get(event.type) || [])]) fn(event);
+    return !event.defaultPrevented;
+  }
+  click() { this.dispatchEvent({ type: 'click' }); }
+  focus() {}
+  getBoundingClientRect() { return { left: 0, top: 0, right: 200, bottom: 40, width: 200, height: 40, x: 0, y: 0 }; }
+  querySelectorAll(selector) {
+    const out = [];
+    const cls = selector.startsWith('.') ? selector.slice(1) : null;
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (cls ? ch.classList.contains(cls) : ch.tagName.toLowerCase() === selector.toLowerCase()) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+
+function installFakeDom({ hoverNone = false } = {}) {
+  const prev = { document: globalThis.document, window: globalThis.window, raf: globalThis.requestAnimationFrame };
+  const overlays = new FakeElement('div');
+  overlays.id = 'overlays';
+  const doc = {
+    body: new FakeElement('body'),
+    documentElement: new FakeElement('html'),
+    activeElement: null,
+    createElement: (tag) => new FakeElement(tag),
+    createTextNode: (text) => new FakeTextNode(text),
+    createDocumentFragment: () => new FakeFragment(),
+    getElementById: (id) => (id === 'overlays' ? overlays : null),
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  doc.body.append(overlays);
+  globalThis.document = doc;
+  globalThis.window = {
+    innerWidth: 1024,
+    innerHeight: 1366,
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: (q) => ({ matches: hoverNone && /hover:\s*none/.test(q), addEventListener() {}, removeEventListener() {} }),
+  };
+  globalThis.requestAnimationFrame = () => 0;
+  return {
+    overlays,
+    restore() {
+      globalThis.document = prev.document;
+      globalThis.window = prev.window;
+      globalThis.requestAnimationFrame = prev.raf;
+    },
+  };
+}
+
+const { applyUserVarNames, createDecompilerProvenanceView } = await import('../../js/ui/decompiler-provenance.js');
+const { stripKeyHint, closeMenu } = await import('../../js/ui.js');
+const { plainTextInput } = await import('../../js/ui/primitives.js');
+const { COMMANDS } = await import('../../js/ai/interaction/omnibox.js');
+const { CodeViewer } = await import('../../js/viewer.js');
+const { instructionMenu } = await import('../../js/panels-base.js');
+const { functionVarNames } = await import('../../js/ui/product-base.js');
+
+test('user names reach identifiers the decompiler left behind, never strings, comments or clashes', () => {
+  const lines = [
+    { kind: 'decl', text: 'int a1_i32 = a1; // a1_i32 copy' },
+    { kind: 'stmt', text: 'if ( a1_i32 <= 3 ) puts("a1_i32");' },
+    { kind: 'stmt', text: "c = 'a'; /* a1_i32 */ a1_i32x = 0x1fa1_i32;" },
+  ];
+  const out = applyUserVarNames(lines, new Map([['a1_i32', 'idx']]));
+  assert.deepEqual(out.map((l) => l.text), [
+    'int idx = a1; // a1_i32 copy',
+    'if ( idx <= 3 ) puts("a1_i32");',
+    "c = 'a'; /* a1_i32 */ a1_i32x = 0x1fa1_i32;",
+  ]);
+  // A name that already exists in the function is not applied (no silent clash).
+  assert.equal(applyUserVarNames(lines, new Map([['a1_i32', 'a1']])), lines);
+  // Names the decompiler already applied (key gone from the text) do nothing.
+  assert.equal(applyUserVarNames(lines, new Map([['a2', 'rhs']])), lines);
+  // Multi-line strings keep their line structure.
+  assert.equal(applyUserVarNames('int a1_i32;\n// a1_i32\nreturn a1_i32;', new Map([['a1_i32', 'idx']])), 'int idx;\n// a1_i32\nreturn idx;');
+});
+
+test('functionVarNames reads only the given function from notes', () => {
+  const app = { notes: { vars: new Map([['2163164:a1_i32', 'idx'], ['2163164:a2', 'rhs'], ['99:a1_i32', 'other']]) } };
+  assert.deepEqual([...functionVarNames(app, 2163164n)], [['a1_i32', 'idx'], ['a2', 'rhs']]);
+});
+
+test('pseudo-C view shows the user name for a display-only local, in the code and in Copy', () => {
+  const dom = installFakeDom();
+  try {
+    const lines = [
+      { kind: 'sig', indent: 0, text: 'unsigned int jump(unsigned int a1, int a2)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+      { kind: 'decl', indent: 1, text: 'int a1_i32 = a1;' },
+      { kind: 'stmt', indent: 1, text: 'return a1_i32 + a2;' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ];
+    const query = { value: { pseudocode: lines.map((l) => '    '.repeat(l.indent) + l.text).join('\n'), lines } };
+    const ac = new AbortController();
+    const view = createDecompilerProvenanceView(query, {
+      text: (ja) => ja,
+      signal: ac.signal,
+      userVarNames: () => new Map([['a1_i32', 'idx']]),
+    });
+    assert.match(view.code.textContent, /int idx = a1;/);
+    assert.doesNotMatch(view.code.textContent, /a1_i32/);
+    assert.match(view.getCompilableText(), /return idx \+ a2;/);
+    ac.abort();
+    view.destroy();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('display toggles move into the host menu as 「整形表示」 etc., without a second More menu', () => {
+  const dom = installFakeDom();
+  try {
+    const lines = [
+      { kind: 'decl', indent: 0, text: '#define FOO 1' },
+      { kind: 'sig', indent: 0, text: 'int f(int a1)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+      { kind: 'stmt', indent: 1, text: 'return a1;' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ];
+    const query = { value: { pseudocode: 'x', lines } };
+    const ac = new AbortController();
+    const view = createDecompilerProvenanceView(query, { text: (ja) => ja, signal: ac.signal, hostViewMenu: true });
+    const viewMenu = view.root.querySelector('.ui-view-menu');
+    assert.equal(viewMenu.hidden, true, 'the 「その他 ▾」 menu is not shown when the host has one');
+    // The prelude toggle is a toolbar button with a short label, not a row of its own.
+    assert.equal(view.foldBar.parentNode, viewMenu.parentNode);
+    assert.equal(view.foldBar.classList.contains('in-toolbar'), true);
+    assert.equal(view.root.children.includes(view.foldBar), false);
+    assert.equal(view.foldBar.textContent, '▸ 関数前の定義 1行');
+    assert.match(view.foldBar.getAttribute('aria-label'), /関数前の定義（1 行）を表示/);
+    const items = view.viewMenuItems();
+    const labels = items.map((it) => it.label.trim());
+    assert.ok(labels.some((l) => /整形表示/.test(l)), labels.join(','));
+    assert.ok(labels.every((l) => !/Clean View/.test(l)));
+    assert.ok(labels.every((l) => !/関数前の定義/.test(l)), 'the prelude toggle stays on the fold bar only');
+    const clean = items.find((it) => /整形表示/.test(it.label));
+    assert.match(clean.label, /^✓/);
+    clean.action();
+    assert.doesNotMatch(view.viewMenuItems().find((it) => /整形表示/.test(it.label)).label, /^✓/);
+    ac.abort();
+    view.destroy();
+  } finally {
+    dom.restore();
+  }
+});
+
+function menuLabels(overlays) {
+  const m = overlays.children.find((c) => c.classList.contains('menu'));
+  return m ? m.children.filter((c) => c.getAttribute('role') === 'menuitem') : [];
+}
+
+function fakeAsmApp() {
+  const calls = [];
+  const app = {
+    viewer: {
+      rangeMode: false,
+      rowData: () => ({ address: 0x1000n, mnemonic: 'bl', operands: '0x2000', bytes: '00 00 00 94' }),
+      rowAddress: () => 0x1000n,
+    },
+    symbols: { nameAt: () => null, functionCount: 0 },
+    bookmarks: { has: () => false },
+    store: { get: () => null },
+    notes: {},
+    v6: {
+      openSlicePanel: (t) => calls.push(['slice', t]),
+      openManualRecoveryPopover: (t) => calls.push(['recover', t]),
+    },
+  };
+  return { app, calls };
+}
+
+test('asm row menu: everyday actions first, the rest one tap away under 「その他…」', () => {
+  const dom = installFakeDom();
+  try {
+    const { app, calls } = fakeAsmApp();
+    instructionMenu(app, 3, 10, 10);
+    const top = menuLabels(dom.overlays);
+    const topText = top.map((b) => b.textContent);
+    assert.ok(top.length <= 9, `first level has ${top.length} items: ${topText.join(' / ')}`);
+    assert.ok(topText.some((t) => /疑似C/.test(t)));
+    assert.ok(topText.some((t) => /相互参照/.test(t)));
+    assert.ok(topText.some((t) => /名前を付ける/.test(t)));
+    assert.ok(topText.some((t) => /コピー…/.test(t)));
+    assert.equal(topText.at(-1), 'その他…');
+    assert.ok(!topText.some((t) => /制御フロー図/.test(t)));
+    top.at(-1).click();
+    const more = menuLabels(dom.overlays).map((b) => b.textContent);
+    for (const want of [/制御フロー図/, /呼び出し図/, /メモを書く/, /ここから実行/, /範囲選択/, /データの流れをたどる/, /手動で復元する/]) {
+      assert.ok(more.some((t) => want.test(t)), `${want} is reachable: ${more.join(' / ')}`);
+    }
+    menuLabels(dom.overlays).find((b) => /データの流れをたどる/.test(b.textContent)).click();
+    assert.deepEqual(calls[0], ['slice', { va: 0x1000n }]);
+    instructionMenu(app, 3, 10, 10);
+    menuLabels(dom.overlays).find((b) => /コピー…/.test(b.textContent)).click();
+    const copy = menuLabels(dom.overlays).map((b) => b.textContent);
+    assert.equal(copy.length, 3, copy.join(' / '));
+    closeMenu();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('menus drop keyboard hints on screens without hover', () => {
+  assert.equal(stripKeyHint('疑似Cを開く (Space)'), '疑似Cを開く');
+  assert.equal(stripKeyHint('分岐: 決して飛ばない (Shift+N)'), '分岐: 決して飛ばない');
+  assert.equal(stripKeyHint('メモを書く (;)'), 'メモを書く');
+  assert.equal(stripKeyHint('差分を書き出し (.json)'), '差分を書き出し (.json)');
+  const touch = installFakeDom({ hoverNone: true });
+  try {
+    const { app } = fakeAsmApp();
+    instructionMenu(app, 3, 10, 10);
+    const labels = menuLabels(touch.overlays).map((b) => b.textContent);
+    assert.ok(labels.every((t) => !/\((?:Space|X|N|B)\)/.test(t)), labels.join(' / '));
+    closeMenu();
+  } finally {
+    touch.restore();
+  }
+  const desk = installFakeDom({ hoverNone: false });
+  try {
+    const { app } = fakeAsmApp();
+    instructionMenu(app, 3, 10, 10);
+    const labels = menuLabels(desk.overlays).map((b) => b.textContent);
+    assert.ok(labels.some((t) => /\(Space\)/.test(t)), 'mouse users keep the shortcut hints');
+    closeMenu();
+  } finally {
+    desk.restore();
+  }
+});
+
+test('data slice and manual recovery are > commands', () => {
+  const ids = (q) => COMMANDS.filter((c) => c.match.test(q)).map((c) => c.id);
+  assert.deepEqual(ids('slice'), ['slice']);
+  assert.deepEqual(ids('データの流れ'), ['slice']);
+  assert.deepEqual(ids('recover'), ['recover']);
+  assert.deepEqual(ids('手動復元'), ['recover']);
+  const src = fs.readFileSync(new URL('../../js/ui/product-base.js', import.meta.url), 'utf8');
+  assert.match(src, /case 'slice':[^\n]*openSlicePanel/);
+  assert.match(src, /case 'recover':[^\n]*openManualRecoveryPopover/);
+});
+
+test('identifier and address inputs turn off iOS capitalisation and autocorrect', () => {
+  const attrs = new Map();
+  const input = { setAttribute: (k, v) => attrs.set(k, v) };
+  plainTextInput(input, { enterKeyHint: 'go' });
+  assert.equal(attrs.get('autocapitalize'), 'off');
+  assert.equal(attrs.get('autocorrect'), 'off');
+  assert.equal(attrs.get('spellcheck'), 'false');
+  assert.equal(attrs.get('enterkeyhint'), 'go');
+  const src = fs.readFileSync(new URL('../../js/ui/product-base.js', import.meta.url), 'utf8');
+  for (const site of [/plainTextInput\(nameIn\)/, /plainTextInput\(search,/, /plainTextInput\(findInput,/, /plainTextInput\(input, \{ enterKeyHint: 'go' \}\)/]) {
+    assert.match(src, site);
+  }
+  const prov = fs.readFileSync(new URL('../../js/ui/decompiler-provenance.js', import.meta.url), 'utf8');
+  assert.match(prov, /classList\.add\('ui-addr-lookup'\);\n\s*plainTextInput\(input/);
+});
+
+test('解説 keeps one-line rows where the architecture has no notes', () => {
+  const layout = (arch, size) => CodeViewer.prototype._notesLayoutFor.call({
+    showNotes: true, fixedInstructionSize: () => size, architectureId: () => arch,
+  });
+  assert.equal(layout('arm64', 4), true);
+  assert.equal(layout('x86_64', null), false);
+  // A viewer built before the file opened still assumes 4-byte rows; the
+  // architecture alone must keep x86-64 compact.
+  assert.equal(layout('x86_64', 4), false);
+  const src = fs.readFileSync(new URL('../../js/viewer.js', import.meta.url), 'utf8');
+  assert.match(src, /setRegion\(region\)[\s\S]*?if \(!!this\._notesLayout !== this\._notesLayoutFor\(\)\)[\s\S]*?this\._applyRowHeight\(\);[\s\S]*?this\._recomputeWindow\(false\);/);
+});
+
+test('function "•••" menu carries the display toggles; touch CSS gives 44px targets and docks the AI button', () => {
+  const src = fs.readFileSync(new URL('../../js/ui/product-base.js', import.meta.url), 'utf8');
+  assert.match(src, /hostViewMenu: true/);
+  assert.match(src, /viewMenuItems\?\.\(\)/);
+  assert.match(src, /header: text\('表示', 'View'\)/);
+  assert.match(src, /dockLauncherOnTouch\(nav\)/);
+  assert.match(src, /getElementById\('mode-switch'\)[\s\S]*?addr-modes/);
+  const css = fs.readFileSync(new URL('../../css/mobile.css', import.meta.url), 'utf8');
+  const coarse = css.slice(css.indexOf('iPad / phone comfort'));
+  for (const sel of ['.ui-toolbar-addr-chip', '.ui-prelude-fold-bar', '.ui-row-xrefs', '.addrbar .addr-cur', '.addrbar .addr-region', '.ui-decompile-notice-raw > summary']) {
+    assert.ok(coarse.includes(sel), `${sel} gets a touch size`);
+  }
+  assert.match(coarse, /@media \(pointer: coarse\) and \(min-height: 521px\) \{[\s\S]*?\.ui-workspace-head \.ui-tab[\s\S]*?min-height: var\(--ui-touch\)/);
+  assert.match(coarse, /\.ui-addr-lookup-go \{ white-space: nowrap;/);
+  assert.match(coarse, /\.ai-launcher\.is-docked \{[\s\S]*?position: static;/);
+  assert.match(coarse, /\.toolbar\.ui-modes-moved \{ display: none !important; \}/);
+});

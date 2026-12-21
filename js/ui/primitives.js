@@ -3,6 +3,21 @@
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
 
+/**
+ * Identifier / address / search fields: iOS must not capitalize the first
+ * letter ("Idx", "0X1F"), autocorrect names or underline them as typos, and
+ * the keyboard's return key should say what Enter does here.
+ */
+export function plainTextInput(input, { enterKeyHint = 'done' } = {}) {
+  if (!input || typeof input.setAttribute !== 'function') return input;
+  input.setAttribute('autocapitalize', 'off');
+  input.setAttribute('autocorrect', 'off');
+  input.setAttribute('autocomplete', 'off');
+  input.setAttribute('spellcheck', 'false');
+  if (enterKeyHint) input.setAttribute('enterkeyhint', enterKeyHint);
+  return input;
+}
+
 const isJa = () => {
   const rootLang = uiRoot()?.lang;
   if (rootLang) return String(rootLang).toLowerCase().startsWith('ja');

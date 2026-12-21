@@ -354,3 +354,69 @@
   .product-ui-ready .ui-chrome-undo:disabled,
   .product-ui-ready .ui-chrome-redo:disabled { display: none; }
 }
+
+/* ── iPad / phone comfort (touch only; desktop density unchanged) ───────── */
+
+/* 44px touch targets. Short landscape phones keep their compact head row. */
+@media (pointer: coarse) and (min-height: 521px) {
+  .product-ui-ready .ui-workspace-head .ui-tab,
+  .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-height: var(--ui-touch); }
+  .product-ui-ready .ui-workspace-head .ui-screen-actions .ui-icon-action { min-width: var(--ui-touch); }
+}
+@media (pointer: coarse) {
+  .product-ui-ready .ui-toolbar-addr-chip,
+  .product-ui-ready .ui-prelude-fold-bar { min-height: var(--ui-touch); }
+  .product-ui-ready .ui-row-xrefs,
+  .product-ui-ready .ui-row-note-btn { min-height: var(--ui-touch); min-width: var(--ui-touch); }
+  .product-ui-ready .addrbar .addr-cur,
+  .product-ui-ready .addrbar .addr-region {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--ui-touch);
+    padding-inline: 6px;
+  }
+  .product-ui-ready .addrbar .addr-region { min-width: var(--ui-touch); justify-content: center; }
+  .product-ui-ready .ui-decompile-notice-raw > summary,
+  .product-ui-ready .ui-code-toolbar > .ui-decompile-notice .ui-decompile-notice-raw > summary { min-width: var(--ui-touch); justify-content: center; }
+  .product-ui-ready .ui-code-toolbar .ui-secondary-action { min-width: var(--ui-touch); }
+  /* Primary reading text at 12px or more. */
+  :root, :root.size-m { --note-size: 12.5px; }
+  :root.size-s { --note-size: 12px; }
+  .colhead > span { font-size: 11.5px; }
+  .statusbar { font-size: 12px; }
+}
+.product-ui-ready .ui-addr-lookup-go { white-space: nowrap; flex: none; }
+
+/* The AI button docked in the navigation (see dockLauncherOnTouch). */
+.ai-launcher.is-docked {
+  position: static;
+  align-self: center;
+  justify-self: center;
+  flex: none;
+  box-shadow: none;
+}
+@media (max-width: 899px) {
+  .product-ui-ready .ui-bottom-nav:has(> .ai-launcher.is-docked) { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; }
+  /* The floating button is gone, so only the bar itself needs clearing. */
+  .product-ui-ready:has(.ui-bottom-nav > .ai-launcher.is-docked) .ui-route-host {
+    padding-bottom: calc(84px + var(--ui-safe-bottom) + var(--ui-keyboard-inset));
+  }
+}
+@media (max-width: 899px) and (orientation: landscape) and (max-height: 480px) {
+  .product-ui-ready .ui-bottom-nav:has(> .ai-launcher.is-docked) {
+    grid-template-columns: 1fr;
+    grid-template-rows: repeat(4, minmax(0, 1fr)) auto;
+  }
+}
+
+/* Wide screens: the asm/hex switch and 解説 sit at the end of the address
+   bar (see installAddressBar), so their old row is not needed. */
+.product-ui-ready .ui-code-route > .toolbar.ui-modes-moved { display: none !important; }
+.product-ui-ready .addrbar .addr-modes { display: inline-flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
+.product-ui-ready .addrbar .addr-modes .segmented { margin: 0; }
+
+/* Reading a function on iPad: the file row goes, as it already does on
+   narrower screens (see components.css), so the code starts 49px higher. */
+@media (pointer: coarse) {
+  .product-ui-ready:has(.ui-screen[data-screen="function"]) .titlebar { display: none; }
+}

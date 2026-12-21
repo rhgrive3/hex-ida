@@ -7,7 +7,7 @@ import {
   primaryNavOwner,
 } from './registry.js';
 import {
-  h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge,
+  h, uiButton, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
   tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { renderSecondaryRoute } from './secondary.js';
@@ -601,6 +601,20 @@ function resolveVarKeyFromNotes(app, funcAddr, displayName) {
   return displayName;
 }
 
+// The user's variable names for one function, keyed by the identifier the
+// rename was made on.
+export function functionVarNames(app, funcAddr) {
+  const out = new Map();
+  const varsMap = app?.notes?.vars;
+  if (!(varsMap instanceof Map) || funcAddr == null) return out;
+  let prefix = '';
+  try { prefix = `${BigInt(funcAddr).toString()}:`; } catch { return out; }
+  for (const [k, v] of varsMap.entries()) {
+    if (typeof k === 'string' && k.startsWith(prefix) && v) out.set(k.slice(prefix.length), String(v));
+  }
+  return out;
+}
+
 export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
   if (typeof document === 'undefined') return null;
   const tokEl = explicitEl?.closest?.('[data-tok]')
@@ -647,6 +661,14 @@ export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
   return null;
 }
 
+function pseudocodeHasIdentifier(name) {
+  if (typeof document === 'undefined' || !name) return false;
+  for (const tok of document.querySelectorAll('.ui-pseudocode [data-tok]')) {
+    if (tok.getAttribute('data-tok') === name) return true;
+  }
+  return false;
+}
+
 export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = null, sliceIndex = null } = {}) {
   if (!app || funcAddr == null || !varKey) return null;
   let funcBig;
@@ -660,6 +682,7 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
   const fieldWrap = el('div', 'field');
   const nameIn = el('input');
   nameIn.type = 'text';
+  plainTextInput(nameIn);
   // Start from the name the reader sees (selected), so a small edit is one
   // keystroke away and typing still replaces it.
   const shownName = initialCustom || String(displayName || '').trim() || varKey;
@@ -675,6 +698,11 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
     // The prefilled default left as is is not a custom name.
     if (!initialCustom && nextName === shownName) {
       sheet.close();
+      return;
+    }
+    if (nextName && nextName !== shownName && nextName !== (displayName || varKey) && pseudocodeHasIdentifier(nextName)) {
+      toast(text(`「${nextName}」はこの関数で既に使われています。別の名前にしてください。`,
+        `"${nextName}" is already used in this function. Choose another name.`));
       return;
     }
     const ok = app.notes?.setVarName?.(funcBig, varKey, nextName);
@@ -1328,7 +1356,7 @@ export function renderInvestigate(app, router, route = null, routeContext = {}) 
   const input = h('input', 'ui-command-input');
   input.type = 'search';
   input.placeholder = text('例: 経験値が増える場所、または「名前」', 'e.g. where experience increases, or “name in quotes”');
-  input.autocomplete = 'off'; input.autocapitalize = 'off'; input.spellcheck = false;
+  plainTextInput(input, { enterKeyHint: 'search' });
   const submit = uiButton(text('調べる', 'Investigate'), { cls: 'ui-primary-action' });
   submit.type = 'submit';
   form.append(input, submit);
@@ -2427,6 +2455,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
   const search = h('input', 'ui-search-field');
   search.type = 'search'; search.placeholder = text('名前・文字列・アドレスで検索', 'Search names, strings or addresses');
   search.setAttribute('aria-label', text('索引を検索', 'Search explorer'));
+  plainTextInput(search, { enterKeyHint: 'search' });
   const restored = routeContext.restoredState;
   search.value = restored?.query ?? route.query.get('q') ?? '';
   const pageSize = 200;
@@ -3278,14 +3307,23 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   actions.append(starBtn, uiButton('•••', { cls: 'ui-icon-action', ariaLabel: text('関数の操作', 'Function actions'), onClick: (e) => {
     const r = e.currentTarget.getBoundingClientRect();
     const assistant = window.__hexAi;
+    // On the pseudo-C tab the toolbar already has 参照元 and アセンブリ, and
+    // the display toggles join this menu under 「表示」 (one menu, not two).
+    const pseudoView = activeProvenanceView?.root?.isConnected ? activeProvenanceView : null;
+    let viewItems = [];
+    try { viewItems = pseudoView?.viewMenuItems?.() || []; } catch { viewItems = []; }
     menu([
       ...(assistant ? [askAiMenuItem(assistant, functionAiItems(assistant, { address: addr, name: functionName(app, addr) }), { x: r.left + r.width / 2, y: r.bottom + 4 })] : []),
-      { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, addr, functionName(app, addr)) },
       { label: text('名前を付ける', 'Rename'), action: () => showRename(app, addr) },
       { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
+      { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, addr, functionName(app, addr)) },
+      ...(pseudoView ? [] : [
+        { label: text('参照元を見る (Xrefs)', 'Show cross-references (Xrefs)'), action: () => requireFile(app, () => showXrefs(app, addr)) },
+        { label: text('アセンブリで見る', 'Open in assembly'), action: () => router.navigate('/code/' + addr.toString()) },
+      ]),
       { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
-      { label: text('参照元を見る (Xrefs)', 'Show cross-references (Xrefs)'), action: () => requireFile(app, () => showXrefs(app, addr)) },
-      { label: text('逆アセンブル', 'Disassembly'), action: () => router.navigate('/code/' + addr.toString()) },
+      ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
+      ...(viewItems.length ? [{ header: text('表示', 'View') }, ...viewItems] : []),
     ], r.left + r.width / 2, r.bottom + 4);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
@@ -3452,6 +3490,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       menu([
         { label: text('変数の名前を変更 (N)', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
         { label: text('変数の型を編集 (Y)', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
+        ...(app.v6?.openSlicePanel ? [{ label: text('データの流れをたどる (Shift+S)', 'Data slice (Shift+S)'), action: () => app.v6.openSlicePanel({ va: selectedPseudocodeAddress() ?? addr, funcVa: addr, varName: tokTarget.displayName }) }] : []),
         ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
     } else if (tokTarget.kind === 'global') {
@@ -3489,6 +3528,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     bar.hidden = true;
     const findInput = h('input', 'ui-pseudocode-find-input');
     findInput.type = 'search';
+    plainTextInput(findInput, { enterKeyHint: 'search' });
     findInput.placeholder = lookupAddress
       ? text('文字で検索 / 0x… で命令の行へ', 'Find text, or 0x… to go to an instruction')
       : text('関数内を検索…', 'Find in function…');
@@ -4380,6 +4420,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         const provenanceView = createDecompilerProvenanceView(res, {
           text, signal:routeSignal, stringAt,
           symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
+          userVarNames:() => functionVarNames(app, addr),
           isCurrent:() => viewCurrent() && !routeSignal.aborted,
           currentSnapshot:() => app.analysisQueries.snapshot({ signal:routeSignal }),
           onNavigate:address => router.navigate('/code/' + address.toString()),
@@ -4399,6 +4440,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           },
           extraToolbarActions,
           viewToggles: [wrapBtn],
+          hostViewMenu: true,
           functionComment,
           initialAddr,
           onSelectAddress:(selected) => setSyncAddress(app, addr, selected),
@@ -5651,6 +5693,38 @@ function addressIsMapped(app, addr) {
   } catch { return false; }
 }
 
+/*
+ * On touch screens the floating AI button covered the last code rows (iPad)
+ * and the address chips (iPhone). There it joins the navigation instead: the
+ * chrome row on a wide screen, the bottom bar on a phone. Mouse users keep
+ * the floating button.
+ */
+function dockLauncherOnTouch(nav) {
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !nav) return () => {};
+  const launcherEl = document.getElementById('ai-launcher');
+  const mq = window.matchMedia?.('(pointer: coarse)');
+  if (!launcherEl || !mq) return () => {};
+  const home = launcherEl.parentNode;
+  const sync = () => {
+    if (mq.matches) {
+      if (launcherEl.parentNode !== nav) nav.append(launcherEl);
+      launcherEl.classList.add('is-docked');
+    } else if (launcherEl.classList.contains('is-docked')) {
+      launcherEl.classList.remove('is-docked');
+      home?.append?.(launcherEl);
+    }
+  };
+  sync();
+  mq.addEventListener?.('change', sync);
+  return () => {
+    mq.removeEventListener?.('change', sync);
+    if (launcherEl.classList.contains('is-docked')) {
+      launcherEl.classList.remove('is-docked');
+      home?.append?.(launcherEl);
+    }
+  };
+}
+
 function setAttrIfChanged(node, name, value) {
   if (node.getAttribute?.(name) !== value) node.setAttribute(name, value);
 }
@@ -5884,6 +5958,40 @@ function installAddressBar(app, router, addrbar) {
     scheduleUpdate();
   });
   syncPatchButtons();
+  /* On a wide screen the アセンブリ/16進 switch and 解説 used to fill a whole
+     row of their own above this bar; they now sit at its end, which gives
+     the code that row back. Narrow screens keep the old row. */
+  const modeSwitch = typeof document !== 'undefined' ? document.getElementById('mode-switch') : null;
+  const explainBtn = typeof document !== 'undefined' ? document.getElementById('btn-explain') : null;
+  const modeToolbar = modeSwitch?.parentNode || null;
+  const modeHome = explainBtn?.nextSibling || null;
+  const modes = h('span', 'addr-modes');
+  const wideMq = typeof window !== 'undefined' ? window.matchMedia?.('(min-width: 900px)') : null;
+  const placeModes = () => {
+    if (!modeSwitch || !explainBtn || !modeToolbar || !wideMq) return;
+    const inBar = !!wideMq.matches;
+    if (inBar && modeSwitch.parentNode !== modes) {
+      modes.append(modeSwitch, explainBtn);
+      addrbar.append(modes);
+    } else if (!inBar && modeSwitch.parentNode === modes) {
+      modeToolbar.insertBefore(modeSwitch, modeHome);
+      modeToolbar.insertBefore(explainBtn, modeHome);
+      modes.remove();
+    }
+    modeToolbar.classList?.toggle?.('ui-modes-moved', inBar);
+    syncAddrbarOverflow();
+  };
+  placeModes();
+  wideMq?.addEventListener?.('change', placeModes);
+  detachFns.push(() => {
+    wideMq?.removeEventListener?.('change', placeModes);
+    if (modeSwitch && modeToolbar && modeSwitch.parentNode === modes) {
+      modeToolbar.insertBefore(modeSwitch, modeHome);
+      modeToolbar.insertBefore(explainBtn, modeHome);
+    }
+    modeToolbar?.classList?.remove?.('ui-modes-moved');
+    modes.remove();
+  });
   let unsubAddrNotes = null;
   const bindAddrNotes = () => {
     if (typeof unsubAddrNotes === 'function') { unsubAddrNotes(); unsubAddrNotes = null; }
@@ -6223,7 +6331,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   setPlaceholder();
   narrow?.addEventListener?.('change', setPlaceholder);
   input.setAttribute('aria-label', text('検索と移動', 'Search and navigate'));
-  input.autocomplete = 'off'; input.autocapitalize = 'off'; input.spellcheck = false;
+  plainTextInput(input, { enterKeyHint: 'go' });
   const hint = h('span', 'ui-command-hint');
   hint.setAttribute('aria-live', 'polite');
   // The button used to read 実行 (Run) for every input, which a beginner
@@ -6342,6 +6450,8 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'import': requireFile(app, () => importProjectFromProduct(app)); return true;
       case 'interop': requireFile(app, () => app.v6?.openExportInteropModal?.()); return true;
       case 'type': requireFile(app, () => app.v6?.openTypeEditPopover?.({ va: currentFunctionAddr(app) ?? currentAddress(app) })); return true;
+      case 'slice': requireFile(app, () => app.v6?.openSlicePanel?.({ va: currentAddress(app) ?? currentFunctionAddr(app) })); return true;
+      case 'recover': requireFile(app, () => app.v6?.openManualRecoveryPopover?.({ va: currentFunctionAddr(app) ?? currentAddress(app) })); return true;
       case 'diff': router.navigate('/diff'); return true;
       case 'pseudocode': requireFile(app, () => {
         const target = currentFunctionAddr(app);
@@ -7746,9 +7856,13 @@ export function installProductUI(app) {
   // show yet. 'ai.open' / 'ai.ask' wait for it when used early.
   // app.aiRuntimeReady lets the project restore wait for app.aiRuntime.
   let destroyed = false;
+  let undockLauncher = () => {};
   const assistantReady = import('../ai/ui/assistant.js').then((module) => {
     if (destroyed) return null;
     assistant = module.installAssistant(app, { router, actions });
+    // The launcher exists once the assistant is installed; on touch screens
+    // it joins the navigation instead of floating over the code.
+    undockLauncher = dockLauncherOnTouch(nav);
     return assistant;
   }, (error) => {
     recordFallback('product-base:assistant-import');
@@ -7763,6 +7877,7 @@ export function installProductUI(app) {
     overlayObserver?.disconnect?.();
     overlayObserver = null;
     historyMenuAc?.abort?.(); router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();
+    undockLauncher();
     document.removeEventListener('keydown', captureShortcut, true);
     app?.v6?.closeActivePopover?.();
     livePropagation.dispose();
