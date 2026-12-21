@@ -3404,6 +3404,22 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return addr;
   };
   s.root._selectedCodeAddress = selectedPseudocodeAddress;
+  // On touch, names in pseudo-C are not text-selectable (a long press opens
+  // their menu instead of iOS word selection), so that menu also offers the
+  // whole line for copying.
+  const touchLineCopyItems = (event) => {
+    if (!event?.touchLongPress) return [];
+    const lineEl = event.target?.closest?.('.ui-pseudocode-line');
+    if (!lineEl) return [];
+    let lineText = '';
+    for (const node of lineEl.childNodes) {
+      if (node.nodeType === 1 && node.classList?.contains('ui-line-note')) continue;
+      lineText += node.textContent || '';
+    }
+    lineText = lineText.replace(/\n$/, '');
+    if (!lineText.trim()) return [];
+    return [{ label: text('この行をコピー', 'Copy this line'), action: () => copyText(lineText, text('疑似Cの行', 'Pseudocode line')) }];
+  };
   const onPseudocodeContextMenu = (event) => {
     const pseudoEl = event.target?.closest?.('.ui-pseudocode');
     if (!pseudoEl || !content.contains(pseudoEl)) return;
@@ -3417,6 +3433,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       menu([
         { label: text('この文字列を開く', 'Open this string'), action: () => { openGlobalData(app, router, strVa, strLink.textContent || ''); } },
         { label: text('この文字列の参照元を見る (X)', 'Show where this string is used (X)'), action: () => requireFile(app, () => showXrefs(app, strVa)) },
+        ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
       return;
     }
@@ -3427,17 +3444,20 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       menu([
         { label: text('変数の名前を変更 (N)', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
         { label: text('変数の型を編集 (Y)', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
+        ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
     } else if (tokTarget.kind === 'global') {
       menu([
         { label: text('参照元を見る (X)', 'Show cross-references (X)'), action: () => requireFile(app, () => showXrefs(app, tokTarget.va)) },
         { label: text('中身を開く', 'Open its data'), action: () => { openGlobalData(app, router, tokTarget.va, tokTarget.name); } },
         { label: text('名前を変更 (N)', 'Rename (N)'), action: () => showRename(app, tokTarget.va) },
+        ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
     } else if (tokTarget.kind === 'function') {
       menu([
         { label: text('関数の名前を変更 (N)', 'Rename function (N)'), action: () => showRename(app, tokTarget.va) },
         { label: text('関数の型を編集 (Y)', 'Edit function type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: 'function', name: tokTarget.name }) },
+        ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
     }
   };
@@ -3920,9 +3940,22 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         fallbackToolbarToggle.title = hint;
       }
     };
+    // Folded preamble lines are plain text until unfolded (a data blob there
+    // costs one span per byte otherwise); the text is the same.
+    let plainFallbackPrelude = [];
+    const upgradeFallbackPrelude = () => {
+      if (!plainFallbackPrelude.length) return;
+      for (const { row, lineText, hasTail } of plainFallbackPrelude.splice(0)) {
+        row.replaceChildren();
+        appendHighlighted(row, lineText, { ...calleeOpts, isSig: false });
+        if (hasTail) row.append(h('span', null, '\n'));
+      }
+      tokHl?.refresh?.();
+    };
     const toggleFallbackPrelude = () => {
       if (activePreludeCount <= 0) return;
       fallbackPreludeShown = !fallbackPreludeShown;
+      if (fallbackPreludeShown) upgradeFallbackPrelude();
       syncFallbackPreludeUi(activePreludeCount);
     };
     foldBar.addEventListener('click', toggleFallbackPrelude);
@@ -3939,6 +3972,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       hlBadge.hidden = true;
       hlCount.textContent = '';
       code.replaceChildren();
+      plainFallbackPrelude = [];
 
       const { lines: activeLines, text: activeText } = buildActiveLines(activeStringAt);
       const lineStrings = activeLines.map((l) => (
@@ -3995,12 +4029,19 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           applyGoalLineHighlight(row, index);
           if (!firstGoalHighlight) firstGoalHighlight = row;
         }
-        appendHighlighted(row, lineText, { ...calleeOpts, isSig });
-        if (notesOn && index >= prelude) {
-          const lineNote = noteFor(typeof lineObj === 'object' ? lineObj : { kind: 'stmt', text: lineText });
-          if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
+        const hasTail = index + 1 < activeLines.length;
+        if (index < prelude && !fallbackPreludeShown && !isSig) {
+          const plain = hasTail ? lineText + '\n' : lineText;
+          if (plain) row.append(plain);
+          plainFallbackPrelude.push({ row, lineText, hasTail });
+        } else {
+          appendHighlighted(row, lineText, { ...calleeOpts, isSig });
+          if (notesOn && index >= prelude) {
+            const lineNote = noteFor(typeof lineObj === 'object' ? lineObj : { kind: 'stmt', text: lineText });
+            if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
+          }
+          if (hasTail) row.append(h('span', null, '\n'));
         }
-        if (index + 1 < activeLines.length) row.append(h('span', null, '\n'));
         code.append(row);
       }
 
@@ -7082,6 +7123,11 @@ export function installProductUI(app) {
         }
         syncRouteNavigation(app, router, route, routeContext);
         syncLandingCard();
+        // The previous screen is disposed by the router and rebuilt (from the
+        // decompile cache) when the reader comes back, so its hidden DOM is
+        // dead weight here; a pseudo-C view alone can be tens of thousands
+        // of nodes. Its scroll and selection were captured before leaving.
+        if (routeHost.firstChild) routeHost.replaceChildren();
         return codeViewState(app);
       }
       landingHost.hidden = true;
