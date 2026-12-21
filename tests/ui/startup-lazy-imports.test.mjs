@@ -46,3 +46,13 @@ test('the AI assistant is not in the startup import graph (product-base installs
   const file = 'js/ai/ui/assistant.js';
   assert.equal(startup.has(file), false, `${file} is imported statically: ${chain(startup, file)}`);
 });
+
+test('the file worker does not statically import non-ELF format parsers', () => {
+  // js/platform/worker.js parses every opened file; source-loaders.js imports
+  // the PE / Mach-O / dyld shared cache / managed parsers after detectBinary().
+  const worker = staticGraph(['js/platform/worker.js']);
+  assert.equal(worker.has('js/binary/source-loaders.js'), true, 'the worker still opens files through source-loaders.js');
+  for (const file of ['js/managed/index.js', 'js/binary/pe.js', 'js/binary/macho.js', 'js/binary/dyld-shared-cache.js']) {
+    assert.equal(worker.has(file), false, `${file} is imported statically: ${chain(worker, file)}`);
+  }
+});
