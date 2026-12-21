@@ -36,6 +36,10 @@
     "authoredForwardedPlain": {
       "size": 1840,
       "sha256": "6fa4427ce3af07e5bbe9071d7ae3a2821d7ca7a9747733a9e6a865f8f30e402f"
+    },
+    "authoredDwarfTail": {
+      "size": 3752,
+      "sha256": "d7c4aa0ea85e384aa6ea59e51bde34cea072a0ae750ba2d6aca95ca5f1bb0175"
     }
   }
 }

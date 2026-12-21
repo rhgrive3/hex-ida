@@ -8001,7 +8001,7 @@ function* directArm64Targets(words, base) {
   }
 }
 
-function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence) {
+function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence, caller) {
   if (!evidence || words.length > 4096 || !(fileBytes instanceof Uint8Array) || fileBytes.length < 64) return null;
   const segs = parseElf64LoadSegments(fileBytes, true);
   if (!segs?.length) return null;
@@ -8010,6 +8010,22 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence) {
   const elf = parseElf64SectionsAndSyms(fileBytes);
   if (!elf) return null;
 
+  // REG-DWARF-CALL-ABI: require an exact named caller extent and unmodified
+  // words for a mixed local / sibling return (tests/hex-ida-mcp.test.mjs).
+  const size = words.length * 4;
+  const endAddr = baseAddr + BigInt(size);
+  const matched = segs.filter(s => s.vaddr < endAddr && baseAddr < s.vaddr + s.memsz);
+  const [seg] = matched;
+  if (matched.length !== 1 || (seg.flags & 7) !== 5 || baseAddr < seg.vaddr ||
+      endAddr > seg.vaddr + seg.filesz || seg.filesz > seg.memsz ||
+      seg.offset + seg.filesz > BigInt(fileBytes.length)) return null;
+  const fileStart = Number(seg.offset + baseAddr - seg.vaddr);
+  for (let k = 0; k < words.length; k++) {
+    if (header.getUint32(fileStart + k * 4, true) !== (words[k] >>> 0)) return null;
+  }
+  const decl = caller?.dwarfIntResult;
+  const signedCaller = caller?.returnType === 'int' && decl?.size === size &&
+    elf.globalFuncSyms.get(baseAddr) === decl.name && elf.syms.get(baseAddr) === size;
   // Registering an ABI signature is keyed by callee VA, not by call site.
   // Never apply this BL-only preview to a sibling tail B for the same target.
   const tails = new Set();
@@ -8018,9 +8034,11 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence) {
   }
   const byTarget = new Map();
   for (const { i, target } of directArm64Targets(words, baseAddr)) {
-    if ((words[i] >>> 26) !== 0b100101 || tails.has(target) || byTarget.has(target) ||
-        !Object.hasOwn(evidence, target.toString())) continue;
+    if (byTarget.has(target) || !Object.hasOwn(evidence, target.toString())) continue;
     const p = evidence[target.toString()];
+    if (p?.abi === 'int-const-char-pointer') {
+      if (p.argCount !== 1 || (tails.has(target) && !signedCaller)) continue;
+    } else if (p?.abi != null || (words[i] >>> 26) !== 0b100101 || tails.has(target)) continue;
     if (!p || !Number.isInteger(p.argCount) || p.argCount < 1 || p.argCount > 8 ||
         !Number.isInteger(p.size) || p.size < 4 || p.size > 16384 || (p.size & 3) !== 0 ||
         typeof p.name !== 'string' || elf.globalFuncSyms.get(target) !== p.name ||
@@ -8031,7 +8049,7 @@ function verifiedLinkedDwarfGpCalls(words, baseAddr, fileBytes, evidence) {
     const s = containing[0];
     if ((s.flags & 7) !== 5 || target < s.vaddr || end > s.vaddr + s.filesz ||
         s.filesz > s.memsz || s.offset + s.filesz > BigInt(fileBytes.length)) continue;
-    byTarget.set(target, p);
+    byTarget.set(target, { ...p, signedTail:tails.has(target) });
     if (byTarget.size === 32) break;
   }
   return byTarget.size ? byTarget : null;
@@ -8098,7 +8116,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
       || rawProtoCc === 'darwin-swift-arm64';
     const provenDwarfCalls = allowLinkedStorageDisplay === true && dwarfLinkedGpCalls &&
       !ilp32 && pointerSizeBytes !== 4 && !isSwiftAbiCall
-      ? verifiedLinkedDwarfGpCalls(words, BigInt(baseAddr), fileBytes, dwarfLinkedGpCalls) : null;
+      ? verifiedLinkedDwarfGpCalls(words, BigInt(baseAddr), fileBytes, dwarfLinkedGpCalls, functionPrototype) : null;
     // Section classification and readBytes may reset engine scratch. Copy
     // bounded callee prefixes before allocating any caller data (#10016).
     const leafBodies = new Map();
@@ -8242,6 +8260,23 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             });
             if (!infer) continue;
           }
+          // REG-DWARF-CALL-ABI: a register mask for measure("tail")
+          // cannot prove W0. Supply PK_PTR and RET_INT from the verified
+          // static definition before trying either inference path.
+          const declared = !userNamed && provenDwarfCalls?.get(target);
+          if (declared?.abi === 'int-const-char-pointer' && declared.name === baseSym &&
+              (!declared.signedTail || (!userCtxState.active && functionPrototype?.name === rawName))) {
+            const kind = allocEngineScratch(ex, 1);
+            if (kind) {
+              new Uint8Array(ex.memory.buffer, kind, 1)[0] = 4; // PK_PTR
+              const rt = declared.signedTail ? writeUtf8ToScratch(ex, 'int') : null;
+              if ((!declared.signedTail || (rt && ex.hex_engine_user_ctx_set_func(0, 0, rt.ptr, rt.len) === HEX_OK)) &&
+                  ex.hex_engine_user_ctx_add_call_proto(target, 1, 2, 0, kind, 1) === HEX_OK) {
+                userCtxState.dirty = true;
+                continue;
+              }
+            }
+          }
           if (body && !/^_?\$[sSe]|^__?T0|^__swift/.test(baseSym)) {
             bodyPtr ||= allocEngineScratch(ex, 256);
             if (bodyPtr) {
@@ -8301,7 +8336,7 @@ export function wasmDecompileArm64Function({ words, baseAddr = 0n, funcName = ''
             // Preserve existing native inference/explicit argument output;
             // only replace its zero-argument fallback with verified metadata.
             const typed = totalArgs === 0 && !userNamed ? provenDwarfCalls?.get(target) : null;
-            if (typed?.name === baseSym) {
+            if (typed?.name === baseSym && typed.abi == null) {
               const typedKinds = allocEngineScratch(ex, typed.argCount);
               if (typedKinds) {
                 new Uint8Array(ex.memory.buffer, typedKinds, typed.argCount).fill(8); // PK_UINT64

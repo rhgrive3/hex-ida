@@ -19,7 +19,7 @@ import { File as NodeBufferFile } from 'node:buffer';
 import { openBinary } from '../js/binary/index.js';
 import { isElfMappingSymbol } from '../js/binary/elf-aarch64-mapping.js';
 import { extractCallGraphFromProgram, runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
-import { displayFrameSave, displayStackSlots, displayRetX0, displayGlobalSlots } from '../js/decompiler/linked-arm64-display.js';
+import { displayFrameSave, displayStackSlots, displayRetX0, displayGlobalSlots, displayReadonlyWords } from '../js/decompiler/linked-arm64-display.js';
 import { idaStyleText } from '../js/decompiler/ida-style.js';
 import { projectElfStringDisplay } from '../js/decompiler/elf-string-display.js';
 import { vendorOf, learnVendors } from '../js/vendors.js';
@@ -2077,6 +2077,53 @@ export function createMcpServer(options = {}) {
 
   /* ── Tool 4: decompile_function ───────────────────────────── */
 
+  // REG-MCP-PARTIAL-CALLS: fib's BL, apply's BLR and an unlinked BL #0
+  // all looked like a guessed prototype. Report the actual operands and
+  // unresolved import names, never the symbolic engine address or an arity.
+  // tests/hex-ida-mcp.test.mjs and tests/reg-macho-object-branch26.test.mjs
+  async function partialCallSites(session, app, query, snapshot, addr, reasons) {
+    const symbolic = reasons.includes('macho-object-symbolic-imports');
+    if (!symbolic && !reasons.includes('unknown-call-arguments')) return null;
+    const range = app.validatedFunctionRange(addr);
+    if (!range.ok || range.start !== addr || range.end - addr > 16384n) return null;
+    const sites = [];
+    if (symbolic) {
+      for (const r of app.currentSlice()?.info?.relocations ?? []) {
+        if (r.type === 2 && r.undefinedImport && r.address >= addr && r.address < range.end &&
+            /^_[A-Za-z_]\w{0,126}$/.test(r.symbol)) {
+          sites.push({ address:formatHex(r.address), symbol:r.symbol });
+        }
+        if (sites.length > 64) return null;
+      }
+    } else {
+      const model = (await query.function(snapshot, addr))?.value?.model;
+      if (!model || model.truncated || model.startAddress !== addr || !model.instructions?.length ||
+          model.instructions.length > 4096) return null;
+      // A relocatable object can still contain local BLs. A relocation
+      // placeholder must not be decoded as a recursive call.
+      const relocs = app.currentSlice()?.info?.relocations ?? [];
+      if (relocs.length > 65536) return null;
+      const relocated = new Set(relocs.map(r => r.address));
+      for (const ins of model.instructions) {
+        const pc = ins.address;
+        if (typeof pc !== 'bigint' || pc < addr || pc + 4n > range.end || relocated.has(pc) ||
+            ins.data || ins.unknownMnemonic || ins.parseError || !Number.isInteger(ins.word)) continue;
+        const w = ins.word >>> 0;
+        if (ins.isCall && ((w & 0xfffffc1f) >>> 0) === 0xd63f0000 && ((w >>> 5) & 31) < 31) {
+          sites.push({ address:formatHex(pc), mnemonic:'blr', register:'x' + ((w >>> 5) & 31) });
+        } else if ((w >>> 26) === 0x25 || (w >>> 26) === 0x05) {
+          const target = pc + BigInt((w << 6) >> 6) * 4n;
+          const tail = (w >>> 26) === 0x05;
+          if (target !== ins.callTarget || (!tail && !ins.isCall) ||
+              (tail && (target >= addr && target < range.end))) continue;
+          sites.push({ address:formatHex(pc), mnemonic:tail ? 'b' : 'bl', target:formatHex(target) });
+        }
+        if (sites.length > 64) return null;
+      }
+    }
+    return sites.length ? sites.sort((a, b) => Number(BigInt(a.address) - BigInt(b.address))) : null;
+  }
+
   async function handleDecompileFunction(args = {}) {
     const session = await resolveSession(args.path);
     const addr = resolveAddressInSession(session, args.address, args.name);
@@ -2204,7 +2251,18 @@ export function createMcpServer(options = {}) {
       }
       const styled = idaStyleText(projectElfStringDisplay(projected, { ...session, textConsumers }));
       finalCode = dec.status?.reason === 'macho-object-symbolic-imports'
-        ? darwinPrintPair(styled.code, lines, rt.app, session, addr) : styled.code;
+        ? darwinPrintPair(styled.code, lines, rt.app, session, addr)
+        : displayReadonlyWords(styled.code, projected, session);
+      // REG-ELF-ENTRY-DATA: an unused ABI live-in is not a formal
+      // parameter of an exact, prototyped C void(void) entry definition.
+      const entry = session.image.entrypoint === addr && session.image.format === 'elf' &&
+        session.image.metadata.type === 2 && symbols.functionPrototypeAt?.(addr)?.dwarfVoidEntry;
+      if (entry && entry.name === name && session.functions.some(fn => fn.start === addr && fn.size === entry.size)) {
+        const sig = /^(?:void|unsigned __int64) (\w+)\((?:void|(?:unsigned __int64|double) a1(?:, unsigned __int64 a2)?)\)\n\{/m.exec(finalCode);
+        if (sig && sig[1] === name && !/\ba[12]\b|\breturn\s+[^;\s]/.test(finalCode.slice(sig.index + sig[0].length))) {
+          finalCode = finalCode.replace(sig[0], 'void ' + name + '(void)\n{');
+        }
+      }
       idaStyleApplied = mcpIdaDisplayApplied(rawCode, entryDisplay, styled);
     }
 
@@ -2215,6 +2273,9 @@ export function createMcpServer(options = {}) {
       ...(dec.status?.completeness === 'partial' && dec.status.reason ? [dec.status.reason] : []),
       ...(Array.isArray(dec.status?.lossReasons) ? dec.status.lossReasons : []),
     ])];
+    const callSites = style === 'ida' && lossReasons.length
+      ? await withWorkerOwner(session.workers, () =>
+        partialCallSites(session, rt.app, query, snapshot, addr, lossReasons)) : null;
     const allLines = finalCode.split('\n');
     const truncated = allLines.length > maxLines;
     const outputCode = truncated ? allLines.slice(0, maxLines).join('\n') : finalCode;
@@ -2227,6 +2288,7 @@ export function createMcpServer(options = {}) {
       idaStyleApplied,
       completeness: callerEvidence ? 'partial' : dec.status?.completeness ?? 'complete',
       ...(lossReasons.length ? { reason:lossReasons[0], lossReasons } : {}),
+      ...(callSites ? { callSites } : {}),
       ...(dec.status?.reason === 'macho-object-symbolic-imports'
         ? { representation:'symbolic-pseudocode', reason:dec.status.reason } : {}),
       totalLines: allLines.length,
