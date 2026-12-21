@@ -160,7 +160,7 @@ async function testEngine(browserType, engine, baseUrl) {
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
   try {
-    await page.goto(baseUrl, { waitUntil: 'networkidle' });
+    await page.goto(baseUrl, { waitUntil: 'load', timeout: 60000 });
     await page.waitForFunction(() => !!window.__hexUi, null, { timeout: 10000 });
     await openSample(page);
     const fn = await firstFunction(page);
@@ -175,8 +175,11 @@ async function testEngine(browserType, engine, baseUrl) {
     }, { fn });
     await page.waitForTimeout(120);
 
+    // A delayed resize event can dismiss the menu we are about to open.
+    // Wait for the actual viewport change and its first paint on both engines.
     await page.setViewportSize({ width: 844, height: 390 });
-    await page.waitForTimeout(80);
+    await page.waitForFunction(() => innerWidth > innerHeight);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     let state = await page.evaluate(() => ({
       route: window.__hexUi.router.current?.route?.id,
       address: window.__hexUi.router.current?.params?.address,
@@ -194,7 +197,8 @@ async function testEngine(browserType, engine, baseUrl) {
     });
     check(`${engine}: context menu opened before orientation change`, await page.locator('#overlays .menu').count() === 1);
     await page.setViewportSize({ width: 393, height: 852 });
-    await page.waitForTimeout(80);
+    await page.waitForFunction(() => innerHeight > innerWidth);
+    await page.locator('#overlays .menu').waitFor({ state: 'detached', timeout: 5000 });
     check(`${engine}: orientation change closes context menu`, await page.locator('#overlays .menu').count() === 0);
 
     state = await page.evaluate(() => ({

@@ -196,7 +196,7 @@ async function main() {
     for (const [label, viewport] of [['phone', { width: 393, height: 852 }], ['desktop', { width: 1440, height: 900 }]]) {
       const context = await browser.newContext({ viewport, locale: 'ja-JP', hasTouch: label === 'phone', isMobile: label === 'phone' });
       const page = await context.newPage();
-      await page.goto(baseUrl, { waitUntil: 'networkidle' });
+      await page.goto(baseUrl, { waitUntil: 'load', timeout: 60000 });
       await page.waitForFunction(() => !!window.__hexUi, null, { timeout: 10000 });
       await audit(page, `${label}/investigate`);
       await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
