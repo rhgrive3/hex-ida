@@ -1,0 +1,313 @@
+/*
+ * P7 "fewer, clearer screens": the assembly is a function tab, references of a
+ * function have one home (the 呼び出し tab, callers first), every label for one
+ * place is the same word, the 解析 sheet lists only tools that live nowhere
+ * else, and route overrides are in place before the first route renders.
+ */
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs';
+import { FUNCTION_TABS, functionTabPath } from '../../js/ui/registry.js';
+import { FUNCTION_VIEWS } from '../../js/ui/next-views.js';
+
+const read = (p) => fs.readFileSync(new URL('../../' + p, import.meta.url), 'utf8');
+
+
+class MockClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...tokens) { for (const t of tokens) if (t) this.set.add(t); }
+  remove(...tokens) { for (const t of tokens) this.set.delete(t); }
+  contains(t) { return this.set.has(t); }
+  toggle(t, force) {
+    if (force === undefined) {
+      if (this.set.has(t)) { this.set.delete(t); return false; }
+      this.set.add(t); return true;
+    }
+    if (force) this.set.add(t); else this.set.delete(t);
+    return Boolean(force);
+  }
+}
+
+class MockElement {
+  constructor(tag = 'div') {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.parentNode = null;
+    this.listeners = new Map();
+    this.classList = new MockClassList(this);
+    this.attributes = new Map();
+    this.style = { setProperty() {}, getPropertyValue() { return ''; } };
+    this.dataset = {};
+    this.id = '';
+    this.hidden = false;
+    this.disabled = false;
+    this._textContent = '';
+    this.isConnected = true;
+  }
+  get childNodes() { return this.children; }
+  set className(v) {
+    this.classList.set = new Set(String(v || '').split(/\s+/).filter(Boolean));
+  }
+  get className() { return [...this.classList.set].join(' '); }
+  set textContent(v) {
+    this._textContent = String(v ?? '');
+    this.children = [];
+  }
+  get textContent() {
+    if (this.children.length) return this.children.map((c) => c.textContent).join('');
+    return this._textContent;
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n == null) continue;
+      if (typeof n === 'string') {
+        const span = new MockElement('span');
+        span.textContent = n;
+        span.parentNode = this;
+        this.children.push(span);
+      } else if (n.tagName === '#FRAGMENT') {
+        const moved = n.children.splice(0);
+        for (const c of moved) { c.parentNode = this; this.children.push(c); }
+      } else {
+        n.parentNode = this;
+        this.children.push(n);
+      }
+    }
+  }
+  prepend(...nodes) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i];
+      if (!n || typeof n === 'string') continue;
+      n.parentNode = this;
+      this.children.unshift(n);
+    }
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this._textContent = '';
+    this.append(...nodes);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const arr = this.listeners.get(type);
+    if (!arr) return;
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  }
+  dispatchEvent(ev) {
+    const event = typeof ev === 'string' ? { type: ev, target: this, preventDefault() {} } : ev;
+    if (!event.target) event.target = this;
+    for (const fn of [...(this.listeners.get(event.type) || [])]) fn(event);
+  }
+  click() { this.dispatchEvent({ type: 'click', target: this, preventDefault() {} }); }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.get(k) ?? null; }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const cls = sel.startsWith('.') ? sel.slice(1) : null;
+    const walk = (node) => {
+      for (const child of node.children) {
+        if ((cls && child.classList.contains(cls)) || (!cls && child.tagName === sel.toUpperCase())) {
+          out.push(child);
+        }
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  focus() {}
+  blur() {}
+}
+
+function setupMockDom() {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const body = new MockElement('body');
+  const overlays = new MockElement('div');
+  overlays.id = 'overlays';
+  body.append(overlays);
+  const documentElement = new MockElement('html');
+  const mockDoc = {
+    body,
+    documentElement,
+    activeElement: null,
+    createElement: (tag) => new MockElement(tag),
+    createDocumentFragment: () => new MockElement('#fragment'),
+    getElementById: (id) => {
+      const find = (node) => {
+        if (node.id === id) return node;
+        for (const c of node.children) { const r = find(c); if (r) return r; }
+        return null;
+      };
+      return find(body);
+    },
+    querySelector: (sel) => body.querySelector(sel),
+    querySelectorAll: (sel) => body.querySelectorAll(sel),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const mockWin = {
+    innerWidth: 1024,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = mockDoc;
+  globalThis.window = mockWin;
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+  return {
+    body,
+    restore() {
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+      globalThis.requestAnimationFrame = prevRaf;
+    },
+  };
+}
+
+
+const flush = () => new Promise((r) => setTimeout(r, 15));
+
+test('assembly is a function tab between 疑似C and フロー, and opens the code view', () => {
+  const ids = FUNCTION_TABS.map((t) => t.id);
+  assert.deepEqual(ids.slice(0, 4), ['overview', 'pseudocode', 'assembly', 'flow']);
+  assert.equal(FUNCTION_TABS.find((t) => t.id === 'assembly').label, 'アセンブリ');
+  assert.equal(functionTabPath(4096n, 'assembly'), '/code/4096');
+  assert.equal(functionTabPath(4096n, 'assembly', { lineAddress: 4100n }), '/code/4100', 'the selected pseudo-C line is kept');
+  assert.equal(functionTabPath(4096n, 'flow'), '/function/4096/flow');
+  assert.equal(functionTabPath('4096', 'nope'), '/function/4096/overview');
+});
+
+test('every function tab bar uses functionTabPath, so the assembly tab never routes to a blank /function/:a/assembly', () => {
+  for (const file of ['js/ui/product-base.js', 'js/ui/product-hardened.js', 'js/ui/product-evidence-hardened.js']) {
+    const src = read(file);
+    const bars = src.match(/tabs\(FUNCTION_TABS,[^\n]*/g) || [];
+    assert.ok(bars.length > 0, file);
+    for (const bar of bars) assert.doesNotMatch(bar, /'\/function\/' \+ addr|`\/function\/\$\{address/, `${file}: ${bar}`);
+  }
+  const base = read('js/ui/product-base.js');
+  // A typed /function/:a/assembly lands on the code view.
+  assert.match(base, /route\.params\.tab === 'assembly'[\s\S]{0,600}functionTabPath\(addr, unknownTab \? 'overview' : 'assembly'\)/);
+});
+
+test('duplicate assembly and Xrefs entry points are gone from the function screen', () => {
+  const base = read('js/ui/product-base.js');
+  const hardened = read('js/ui/product-hardened.js');
+  for (const [name, src] of [['product-base', base], ['product-hardened', hardened]]) {
+    assert.doesNotMatch(src, /label: text\('逆アセンブル', 'Disassembly'\)/, `${name}: ••• 逆アセンブル item`);
+    assert.doesNotMatch(src, /label: text\('参照元を見る \(Xrefs\)'/, `${name}: ••• Xrefs item`);
+  }
+  assert.doesNotMatch(hardened, /text\('関連ビュー', 'Related views'\)/, 'overview no longer repeats the tabs as a card');
+  assert.doesNotMatch(base, /uiButton\(text\('アセンブリへ'|const asmBtn = uiButton/, 'pseudo-C toolbar has no assembly button');
+  assert.match(base, /const extraToolbarActions = \[copyBtn, findBtn, xrefsBtn\];/);
+  // The pseudo-C 参照元 button goes to the calls tab, like the X key.
+  assert.match(base, /const functionXrefsButton = \(\) => \{[\s\S]{0,200}router\.navigate\(functionTabPath\(addr, 'calls'\)\)/);
+});
+
+test('the 呼び出し tab shows the callers and callees lists before the graph', () => {
+  const base = read('js/ui/product-base.js');
+  const body = base.slice(base.indexOf('const renderCalls = async () => {'), base.indexOf('const renderEvidence = (res) => {'));
+  const appendAt = body.indexOf('shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(');
+  assert.ok(appendAt > 0, 'lists first, then entry paths, depth controls and graph');
+  assert.equal((body.match(/shell\.append\(/g) || []).length, 1, 'one append, in reading order');
+  assert.doesNotMatch(body, /すべての参照元 \(Xrefs\)|どこから来る？/);
+});
+
+test('参照元 rows name the caller as function+offset even when the function end is not proven', async () => {
+  const dom = setupMockDom();
+  try {
+    const { showXrefs } = await import('../../js/ui/panels/navigation.js');
+    const app = {
+      backend: { gen: 1 },
+      store: (() => { const fi = { name: 'synth.bin' }; return { get: (k) => (k === 'fileInfo' ? fi : null) }; })(),
+      symbols: {
+        // functionAt answers only for a proven range; functionStartAt knows the owner.
+        functionAt: () => null,
+        functionStartAt: (a) => (a >= 0x1000n && a < 0x1100n ? 0x1000n : null),
+        nameAt: (a) => (a === 0x1000n ? 'main' : (a === 0x3000n ? 'target_fn' : null)),
+      },
+      goToAddress() {},
+      analysisQueries: {
+        async snapshot() { return { snapshotId: 's1', analysisEpoch: 1 }; },
+        async xrefs() {
+          return {
+            snapshotId: 's1', analysisEpoch: 1, completeness: 'complete',
+            value: [{ site: 0x1010n, kind: 'call' }],
+            page: { offset: 0, limit: 400, returned: 1, total: 1, next: null },
+          };
+        },
+      },
+    };
+    showXrefs(app, 0x3000n);
+    await flush();
+    const listEl = dom.body.querySelector('.list');
+    assert.ok(listEl, 'results list rendered');
+    assert.equal(listEl.children.length, 1);
+    assert.match(listEl.children[0].textContent, /main\+0x10/, listEl.children[0].textContent);
+    assert.match(dom.body.textContent, /参照元: target_fn|Xrefs: target_fn/, 'the sheet says whose references these are');
+  } finally {
+    dom.restore();
+  }
+});
+
+test('one word per place: next-views buttons say what the tabs say', () => {
+  const tabLabel = Object.fromEntries(FUNCTION_TABS.map((t) => [t.id, t]));
+  const views = Object.fromEntries(FUNCTION_VIEWS.map((v) => [v.id, v]));
+  for (const [viewId, tabId] of [['report', 'overview'], ['pseudocode', 'pseudocode'], ['flow', 'flow'], ['calls', 'calls'], ['evidence', 'evidence'], ['assembly', 'assembly']]) {
+    assert.equal(views[viewId].ja, tabLabel[tabId].label, viewId);
+    assert.equal(views[viewId].en, tabLabel[tabId].labelEn, viewId);
+  }
+  const base = read('js/ui/product-base.js');
+  assert.doesNotMatch(base, /text\('疑似C', 'Pseudocode'\)/, 'copy feedback uses Pseudo-C like the tab');
+  assert.doesNotMatch(base, /text\('参照元を見る \(X\)'|この文字列の参照元を見る|すべての参照元 \(Xrefs\)/, 'Xrefs actions use one label');
+  assert.match(base, /screen\(text\('調べる', 'Investigate'\)/, 'the 調べる screen is called 調べる');
+});
+
+test('help lists the Y, Shift+S and Shift+E shortcuts', () => {
+  const src = read('js/ui/secondary.js');
+  const list = src.slice(src.indexOf('const shortcutItems = ['), src.indexOf('for (const [keys, ja, en] of shortcutItems)'));
+  for (const key of ["'Y'", "'Shift+S'", "'Shift+E'", "'Space'", "'X'"]) assert.ok(list.includes(`[${key},`), key);
+});
+
+test('the 解析 sheet lists only tools with no other home, without badges', async () => {
+  const dom = setupMockDom();
+  try {
+    const { setLang } = await import('../../js/i18n.js');
+    setLang('ja');
+    const { showTools } = await import('../../js/tools.js');
+    showTools({ store: { get: () => null }, symbols: null, viewer: null });
+    const sheetText = dom.body.textContent;
+    for (const dup of ['自動解析', '目的から探す', '逆コンパイル', '制御フロー図', '呼び出し図', '名前を付ける / メモを書く']) {
+      assert.ok(!sheetText.includes(dup), `duplicate of a tab or menu: ${dup}`);
+    }
+    for (const jargon of ['canonical', 'projection', 'edge', 'Query層']) assert.ok(!sheetText.includes(jargon), jargon);
+    for (const badge of ['事実', '推定', '参考']) assert.ok(!sheetText.includes(badge), badge);
+    for (const keep of ['構造体を組み立てる', 'パッチの一覧', 'スクリプト', 'プラグイン', 'IL2CPP', 'RTTI', 'グローバル変数', 'インポート']) {
+      assert.ok(sheetText.includes(keep), keep);
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
+test('route overrides are installed before the router renders its first route', () => {
+  const base = read('js/ui/product-base.js');
+  assert.match(base, /if \(typeof beforeStart === 'function'\) beforeStart\(\{ router, actions \}\);\s*router\.start\(\);/);
+  const product = read('js/ui/product.js');
+  assert.doesNotMatch(product, /ProductRouter\.prototype\.start\s*=/, 'no prototype patch that draws results a first time');
+  const hardened = read('js/ui/product-hardened.js');
+  assert.match(hardened, /export function installHardenedProductUI\(app, \{ beforeStart \} = \{\}\) \{\s*return installBaseProductUI\(app, \{\s*beforeStart: \(installed\) => \{\s*wrapHardenedRoutes\(app, installed\);/);
+  const ux = read('js/ux.js');
+  assert.match(ux, /installProductUI\(window\.__app, \{\s*beforeStart: \(installed\) => installCanonicalProductEvidence\(window\.__app, installed\),/);
+});

@@ -3,7 +3,7 @@ import { regionContainingAddress, fileBackedRegionForAddress, regionHasFileBacke
 import { ProductRouter, createChildTaskScope } from './router.js';
 import { isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import {
-  ROUTES, PRIMARY_NAV, EXPLORER_SCOPES, FUNCTION_TABS, createActionRegistry,
+  ROUTES, PRIMARY_NAV, EXPLORER_SCOPES, FUNCTION_TABS, functionTabPath, createActionRegistry,
   primaryNavOwner,
 } from './registry.js';
 import {
@@ -365,7 +365,7 @@ export function openAddressTarget(app, router, rawAddr, { preferTab } = {}) {
     if (!verified || verified.ok) {
       const tab = preferTab || app?.uiResume?.lastFunctionTab || 'pseudocode';
       const safeTab = FUNCTION_TABS.some((t) => t.id === tab) ? tab : 'pseudocode';
-      return router.navigate('/function/' + big.toString() + '/' + safeTab);
+      return router.navigate(functionTabPath(big, safeTab));
     }
   }
   return router.navigate('/code/' + big.toString());
@@ -1346,7 +1346,7 @@ function runInvestigation(app, query) {
 }
 
 export function renderInvestigate(app, router, route = null, routeContext = {}) {
-  const s = screen(text('調査', 'Investigate'), {
+  const s = screen(text('調べる', 'Investigate'), {
     id: 'investigate',
     subtitle: text('処理や値の説明から、候補関数を順位付けします。',
       'Rank candidate routines from a description of the behavior or value.'),
@@ -2922,7 +2922,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           requireFile(app, () => showXrefs(app, big));
         },
       });
-      xrefBtn.title = text('参照元を見る (X)', 'Show cross-references (X)');
+      xrefBtn.title = text('参照元を見る', 'Show cross-references');
       const star = makeStarButton(app, big, label || bookmarkLabel(app, big), {
         cls: 'ui-icon-action ui-star-btn ui-row-star',
         stopPropagation: true,
@@ -3234,6 +3234,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     s.body.append(emptyState(text('関数が選択されていません', 'No function selected'), text('コードまたは索引から関数を開いてください。', 'Open a function from Code or Explorer.')));
     return { root: s.root };
   }
+  const unknownTab = route.params.tab != null && !FUNCTION_TABS.some((x) => x.id === route.params.tab);
+  if (route.params.tab === 'assembly' || unknownTab) {
+    /* The assembly tab is the code view; a typed or restored
+       /function/:a/assembly link lands there instead of a blank tab. An
+       unknown tab goes to the overview route, whose renderer owns it, rather
+       than drawing a second, older overview here. */
+    const target = functionTabPath(addr, unknownTab ? 'overview' : 'assembly');
+    queueMicrotask(() => router.navigate(target, { replace: true }));
+    const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr) });
+    s.body.append(loadingState(unknownTab ? text('概要を開いています…', 'Opening overview…') : text('アセンブリを開いています…', 'Opening assembly…')));
+    return { root: s.root };
+  }
   const verifiedRange=app.validatedFunctionRange?.(addr);
   const tab = FUNCTION_TABS.some((x) => x.id === route.params.tab) ? route.params.tab : 'overview';
   app.setUiResume?.({ lastFunctionTab: tab });
@@ -3241,7 +3253,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     /* Keep the tab bar: this used to replace the whole workspace, so the user
        was stuck on one tab with only a reason code and no way forward. */
     const s=screen(functionName(app,addr),{id:'function',subtitle:addressText(addr)});
-    const tabbar = tabs(FUNCTION_TABS, tab, (next) => router.navigate('/function/' + addr.toString() + '/' + next, { replace: true }), { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
+    const tabbar = tabs(FUNCTION_TABS, tab, (next) => router.navigate(functionTabPath(addr, next), { replace: next !== 'assembly' }), { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
     placeWorkspaceTabs(s, tabbar);
     const content=tabPanel(tabbar,'ui-workspace-content');
     const buildUnverifiedState = (reasonCode) => {
@@ -3307,8 +3319,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
   actions.append(starBtn, uiButton('•••', { cls: 'ui-icon-action', ariaLabel: text('関数の操作', 'Function actions'), onClick: (e) => {
     const r = e.currentTarget.getBoundingClientRect();
     const assistant = window.__hexAi;
-    // On the pseudo-C tab the toolbar already has 参照元 and アセンブリ, and
-    // the display toggles join this menu under 「表示」 (one menu, not two).
+    // 参照元 and アセンブリ live in the 呼び出し / アセンブリ tabs; the pseudo-C
+    // display toggles join this menu under 「表示」 (one menu, not two).
     const pseudoView = activeProvenanceView?.root?.isConnected ? activeProvenanceView : null;
     let viewItems = [];
     try { viewItems = pseudoView?.viewMenuItems?.() || []; } catch { viewItems = []; }
@@ -3317,10 +3329,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       { label: text('名前を付ける', 'Rename'), action: () => showRename(app, addr) },
       { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
       { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, addr, functionName(app, addr)) },
-      ...(pseudoView ? [] : [
-        { label: text('参照元を見る (Xrefs)', 'Show cross-references (Xrefs)'), action: () => requireFile(app, () => showXrefs(app, addr)) },
-        { label: text('アセンブリで見る', 'Open in assembly'), action: () => router.navigate('/code/' + addr.toString()) },
-      ]),
       { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
       ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
       ...(viewItems.length ? [{ header: text('表示', 'View') }, ...viewItems] : []),
@@ -3335,7 +3343,17 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
-  const tabbar = tabs(FUNCTION_TABS, tab, (next) => router.navigate('/function/' + addr.toString() + '/' + next, { replace: true }), { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
+  const tabbar = tabs(FUNCTION_TABS, tab, (next) => {
+    if (next === 'assembly') {
+      /* From pseudo-C, open the line the reader is on, and remember it so
+         the way back lands on the same line. */
+      const line = tab === 'pseudocode' ? selectedPseudocodeAddress() : null;
+      if (line != null) setSyncAddress(app, addr, line);
+      router.navigate(functionTabPath(addr, next, { lineAddress: line }));
+      return;
+    }
+    router.navigate(functionTabPath(addr, next), { replace: true });
+  }, { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('関数を解析しています…', 'Analysing function…')));
@@ -3466,6 +3484,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     if (!lineText.trim()) return [];
     return [{ label: text('この行をコピー', 'Copy this line'), action: () => copyText(lineText, text('疑似Cの行', 'Pseudocode line')) }];
   };
+  /* 参照元 of this function has one home: the 呼び出し tab, whose callers
+     list comes first (the X key goes there too). */
+  const functionXrefsButton = () => {
+    const btn = uiButton(text('参照元', 'Xrefs'), { cls: 'ui-secondary-action', onClick: () => router.navigate(functionTabPath(addr, 'calls')) });
+    btn.title = text('この関数の参照元（呼び出し元）を見る (X)', 'Show what calls this function (X)');
+    return btn;
+  };
   const onPseudocodeContextMenu = (event) => {
     const pseudoEl = event.target?.closest?.('.ui-pseudocode');
     if (!pseudoEl || !content.contains(pseudoEl)) return;
@@ -3478,7 +3503,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       event.preventDefault();
       menu([
         { label: text('この文字列を開く', 'Open this string'), action: () => { openGlobalData(app, router, strVa, strLink.textContent || ''); } },
-        { label: text('この文字列の参照元を見る (X)', 'Show where this string is used (X)'), action: () => requireFile(app, () => showXrefs(app, strVa)) },
+        { label: text('参照元', 'Xrefs'), action: () => requireFile(app, () => showXrefs(app, strVa)) },
         ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
       return;
@@ -3495,7 +3520,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       ], event.clientX, event.clientY);
     } else if (tokTarget.kind === 'global') {
       menu([
-        { label: text('参照元を見る (X)', 'Show cross-references (X)'), action: () => requireFile(app, () => showXrefs(app, tokTarget.va)) },
+        { label: text('参照元', 'Xrefs'), action: () => requireFile(app, () => showXrefs(app, tokTarget.va)) },
         { label: text('中身を開く', 'Open its data'), action: () => { openGlobalData(app, router, tokTarget.va, tokTarget.name); } },
         { label: text('名前を変更 (N)', 'Rename (N)'), action: () => showRename(app, tokTarget.va) },
         ...touchLineCopyItems(event),
@@ -4132,15 +4157,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     activeFindBar = findBar;
     const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBar.open() });
     findBtn.title = text('関数内を検索 (Ctrl+F)', 'Find in function (Ctrl+F)');
-    const asmBtn = uiButton(text('アセンブリへ', 'Assembly'), {
-      cls: 'ui-secondary-action',
-      onClick: () => {
-        const sel = selectedPseudocodeAddress();
-        setSyncAddress(app, addr, sel);
-        router.navigate('/code/' + sel.toString());
-      },
-    });
-    asmBtn.title = text('アセンブリへ切り替え (Space)', 'Switch to assembly (Space)');
     const cleanToggle = uiButton(text('Clean View', 'Clean View'), {
       cls: 'ui-secondary-action',
       pressed: cleanViewOn,
@@ -4165,13 +4181,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       },
     });
     toolbar.append(
-      uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(fallbackRawText, text('疑似C', 'Pseudocode')) }),
+      uiButton(text('コピー', 'Copy'), { cls: 'ui-secondary-action', onClick: () => copyText(fallbackRawText, text('疑似C', 'Pseudo-C')) }),
       uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; code.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } }),
       cleanToggle,
       notesToggle,
       findBtn,
-      uiButton(text('参照元', 'Xrefs'), { cls: 'ui-secondary-action', onClick: () => requireFile(app, () => showXrefs(app, addr)) }),
-      asmBtn,
+      functionXrefsButton(),
       hlBadge,
     );
     fallbackToolbarToggle = uiButton('', {
@@ -4384,18 +4399,16 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           const copyValue = typeof provenanceViewRef?.getCompilableText === 'function'
             ? provenanceViewRef.getCompilableText()
             : codeRef?.textContent;
-          if (copyValue != null) copyText(copyValue, text('疑似C', 'Pseudocode'));
+          if (copyValue != null) copyText(copyValue, text('疑似C', 'Pseudo-C'));
         } });
         const wrapBtn = uiButton(text('折り返し', 'Wrap'), { cls: 'ui-secondary-action', pressed: false, onClick: (e) => { wrap = !wrap; codeRef?.classList.toggle('wrap', wrap); e.currentTarget.setAttribute('aria-pressed', String(wrap)); } });
         const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBarRef?.open?.() });
         findBtn.title = text('関数内の文字を検索 (Ctrl+F)', 'Find text in this function (Ctrl+F)');
-        const asmBtn = uiButton(text('アセンブリ', 'Assembly'), { cls: 'ui-secondary-action', onClick: () => router.navigate('/code/' + selectedPseudocodeAddress().toString()) });
-        asmBtn.title = text('選んだ行のアセンブリへ (Space)', 'Open the selected line in assembly (Space)');
         // One row of actions; display toggles (Wrap / Clean View / type
-        // definitions) are grouped in the provenance view's "View" menu.
-        const xrefsBtn = uiButton(text('参照元', 'Xrefs'), { cls: 'ui-secondary-action', onClick: () => requireFile(app, () => showXrefs(app, addr)) });
-        xrefsBtn.title = text('この関数の参照元を見る (X)', 'Show cross-references to this function (X)');
-        const extraToolbarActions = [copyBtn, findBtn, xrefsBtn, asmBtn];
+        // definitions) are grouped in the provenance view's "View" menu. The
+        // assembly is the アセンブリ tab, so it has no button here.
+        const xrefsBtn = functionXrefsButton();
+        const extraToolbarActions = [copyBtn, findBtn, xrefsBtn];
 
         // Real strings for addresses like `(const char *)0x3B8` (only bytes from read-only data).
         let stringAt = null;
@@ -4808,11 +4821,15 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         dBtn.dataset.depth = String(d);
         depthGroup.append(dBtn);
       }
-      callsActions.append(depthGroup, uiButton(text('すべての参照元 (Xrefs)', 'All cross-references (Xrefs)'), {
+      /* Calls are one kind of reference; data reads, pointers and tables are
+         the rest. The full 参照元 list keeps those, with names. */
+      const allRefsBtn = uiButton(text('参照元（データ参照も含む）', 'Xrefs (including data references)'), {
         cls: 'ui-secondary-action',
         onClick: () => requireFile(app, () => showXrefs(app, addr)),
-      }));
-      const origin = card(text('どこから来る？', 'Where it comes from'));
+      });
+      allRefsBtn.title = text('呼び出し以外の参照（データの読み書き・ポインタ）も一覧にします', 'List every reference, including data reads, writes and pointers');
+      callsActions.append(depthGroup);
+      const origin = card(text('入口からの呼び出し経路', 'Call paths from an entry point'));
       const nameOf = (a) => {
         const sym = app.symbols?.nameAt?.(a);
         if (sym) return sym;
@@ -4855,7 +4872,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       if (!complete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
       disposeGraphWraps();
-      shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
 
       const listsGrid = h('div', 'ui-card-grid');
       const rawCallers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, callersLimit + 1) || []) : [];
@@ -4919,8 +4935,11 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }));
         }
       }
+      callersCard.body.append(allRefsBtn);
       listsGrid.append(callersCard.root, calleesCard.root);
-      shell.append(listsGrid);
+      /* The lists answer "who calls this" at once; the graph and the entry
+         paths are below them instead of pushing them off screen. */
+      shell.append(listsGrid, origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
       content.replaceChildren(shell);
     } catch (err) {
       if (tabSignal.aborted || routeSignal.aborted || err?.stale || err?.name === 'StaleRequestError') return;
@@ -6793,7 +6812,15 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
   return { input, refreshLanguage, destroy };
 }
 
-export function installProductUI(app) {
+/**
+ * @param {any} app
+ * @param {{ beforeStart?: (installed: { router: any, actions: any }) => void }} [options]
+ *   beforeStart lets route overrides (product-hardened.js,
+ *   product-evidence-hardened.js) wrap router.onRoute before the first route
+ *   renders, so a deep link or a restored tab is drawn once instead of being
+ *   drawn by the base renderer and then thrown away and drawn again.
+ */
+export function installProductUI(app, { beforeStart } = {}) {
   if (!app || uiRoot()?.classList.contains('product-ui-ready')) return null;
   const appRoot = document.getElementById('app');
   if (!appRoot) return null;
@@ -7749,6 +7776,7 @@ export function installProductUI(app) {
   document.addEventListener('keydown', captureShortcut, true);
 
   uiRoot()?.classList.add('product-ui-ready');
+  if (typeof beforeStart === 'function') beforeStart({ router, actions });
   router.start();
 
   /*

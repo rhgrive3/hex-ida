@@ -188,7 +188,7 @@ const STRINGS = {
     'detail.copyExplain': '解説をコピー',
     'detail.selectRows': 'ここから範囲選択',
     'detail.showFunction': 'この関数の要約を見る',
-    'detail.findRefs': 'ここを参照している場所を探す',
+    'detail.findRefs': '参照元',
     'detail.notLoaded': '（読み込み中）',
 
     /* ── 関数 ── */
@@ -394,7 +394,7 @@ const STRINGS = {
     'toast.jumped': '{name} へ移動しました',
 
     /* ── 相互参照 ── */
-    'xref.title': 'ここを使っている場所',
+    'xref.title': '参照元',
     'xref.scanning': '探しています…',
     'xref.none': 'このセクションの中には見つかりませんでした。',
     'xref.count': '{n} か所から参照されています',
@@ -602,7 +602,7 @@ const STRINGS = {
     'detail.copyExplain': 'Copy Explanation',
     'detail.selectRows': 'Select Rows…',
     'detail.showFunction': 'Summarise this function',
-    'detail.findRefs': 'Find references to here',
+    'detail.findRefs': 'Xrefs',
     'detail.notLoaded': '(loading)',
 
     'functions.title': 'Functions',
@@ -792,7 +792,7 @@ const STRINGS = {
     'toast.copyExplain': 'Explanation',
     'toast.jumped': 'Moved to {name}',
 
-    'xref.title': 'References to here',
+    'xref.title': 'Xrefs',
     'xref.scanning': 'Looking…',
     'xref.none': 'Nothing in this section refers to it.',
     'xref.count': 'Referenced from {n} places',

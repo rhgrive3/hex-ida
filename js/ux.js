@@ -71,7 +71,11 @@ function boot() {
   installSharedWorkerBinaryIdentity(window.__app);
   installSymmetricWorkspaceDiff(window.__app);
   installViewerDragReturnGuard(window.__app.viewer);
-  const ui = installCanonicalProductEvidence(window.__app, installProductUI(window.__app));
+  // Every route override is in place before the router draws the first
+  // route, so a deep link renders once.
+  const ui = installProductUI(window.__app, {
+    beforeStart: (installed) => installCanonicalProductEvidence(window.__app, installed),
+  });
   if (ui) {
     migrateRootControls(ui);
     installDyldRuntimeNavigation(window.__app);

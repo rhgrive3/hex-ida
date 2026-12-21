@@ -13,6 +13,9 @@
  * only the fallback for a shell with no router.
  *
  * Pure data and dispatch — no DOM. Tested by tests/ui/next-views.mjs.
+ *
+ * Labels are the function tab labels (js/ui/registry.js FUNCTION_TABS), so a
+ * button on a result says the same word as the tab it opens.
  */
 /*
  * Order is the reading order, not a menu: overview answers "what is this",
@@ -22,7 +25,7 @@
 export const FUNCTION_VIEWS = Object.freeze([
   {
     id: 'report', route: '/function/:address/overview', legacy: 'report',
-    ja: '関数の概要', en: 'Function overview',
+    ja: '概要', en: 'Overview',
     hintJa: '関数の要約', hintEn: 'Routine summary',
   },
   {
@@ -32,12 +35,12 @@ export const FUNCTION_VIEWS = Object.freeze([
   },
   {
     id: 'flow', route: '/function/:address/flow', legacy: 'cfg', needsDisassembly: true,
-    ja: 'フロー図', en: 'Flow graph',
+    ja: 'フロー', en: 'Flow',
     hintJa: '分岐とループ', hintEn: 'Branches and loops',
   },
   {
     id: 'calls', route: '/function/:address/calls', legacy: 'callGraph',
-    ja: '呼び出し関係', en: 'Call graph',
+    ja: '呼び出し', en: 'Calls',
     hintJa: '呼び出し元と呼び出し先', hintEn: 'Callers and callees',
   },
   {
@@ -47,7 +50,7 @@ export const FUNCTION_VIEWS = Object.freeze([
   },
   {
     id: 'assembly', route: '/code/:address', legacy: 'code',
-    ja: '逆アセンブル', en: 'Disassembly',
+    ja: 'アセンブリ', en: 'Assembly',
     hintJa: '命令列', hintEn: 'Instruction listing',
   },
 ].map((item) => Object.freeze(item)));

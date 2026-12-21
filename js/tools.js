@@ -16,15 +16,6 @@ function loadToolsBase() {
   return _toolsBasePromise;
 }
 
-const FACT = 'fact';
-const INFER = 'infer';
-const HINT = 'hint';
-const levelWord = (level) => (
-  level === FACT ? pick('事実', 'Fact')
-    : level === INFER ? pick('推定', 'Inferred')
-      : pick('参考', 'Hint')
-);
-const LEVEL_CLASS = Object.freeze({ fact:'tag-fact', infer:'tag-infer', hint:'tag-hint' });
 
 function install(app) {
   installFunctionAnalysisPresentation(app);
@@ -163,6 +154,15 @@ const base = {
   currentFunctionAddr,
 };
 
+/*
+ * 「解析」: only the tools that have no other home.
+ *
+ * Automatic analysis is the 結果 screen, goal search is 調べる, and pseudo-C,
+ * flow and calls are function tabs; naming is the function ••• menu and N.
+ * Listing them here again made a second, differently worded map of the same
+ * places, so this sheet keeps the rest, in plain words and without the
+ * 事実/推定 badges (those describe results, not menu items).
+ */
 export function showTools(app) {
   install(app);
   const sheet = new Sheet(pick('解析', 'Analysis Tools'));
@@ -174,8 +174,8 @@ export function showTools(app) {
     sheet.body.append(head);
   }
 
-  const rowIn = (container) => (level, label, sub, action) => container.append(tapRow(label, {
-    sub, tag:levelWord(level), tagClass:LEVEL_CLASS[level], right:'›',
+  const rowIn = (container) => (label, sub, action) => container.append(tapRow(label, {
+    sub, right:'›',
     onTap:() => { sheet.close(); action(); },
   }));
   const withFn = (action) => () => {
@@ -183,43 +183,32 @@ export function showTools(app) {
     if (target != null) action(target);
   };
 
-  const first = list();
-  first.append(groupRow(pick('まず、ここから', 'Start here')));
-  const firstRow = rowIn(first);
-  firstRow(INFER, pick('自動解析（ぜんぶ自動で調べる）', 'Automatic analysis'), pick('分かったことと未確定なことをまとめます。', 'Summarises what was proved and what remained unknown.'), () => app.openOverview());
-  firstRow(INFER, pick('目的から探す（HP・所持金・攻撃力…）', 'Investigate by goal (HP, currency, attack…)'), pick('名前・参照・命令の複数方向から絞ります。', 'Narrows candidates by names, xrefs, and instructions.'), () => app.openInvestigate());
-  firstRow(HINT, pick('使っている言葉から見る（機能一覧）', 'Browse by feature words'), pick('文字列を機能ごとに整理した手がかりです。', 'Strings grouped by feature as starting clues.'), () => app.openFeatures());
-  sheet.body.append(first);
-
   const perFunction = list();
-  perFunction.append(groupRow(pick('いま見ている関数を調べる', 'Inspect current function')));
+  perFunction.append(groupRow(pick('いま見ている関数', 'Current function')));
   const functionRow = rowIn(perFunction);
-  functionRow(INFER, pick('逆コンパイル（C 風に読む）', 'Decompile (pseudo-C)'), pick('canonical解析結果を読みやすい形で表示します。', 'Shows canonical analysis results in readable pseudo-C.'), withFn((a) => showDecompiler(app, a)));
-  functionRow(FACT, pick('制御フロー図（分かれ道を絵にする）', 'Control-flow graph (CFG)'), pick('CFGの確定したedgeをそのまま図にします。', 'Visualises confirmed CFG edges directly.'), withFn((a) => showCfg(app, a)));
-  functionRow(FACT, pick('呼び出し図（誰が誰を呼ぶか）', 'Call graph'), pick('callers/calleesを同じQuery層から辿ります。', 'Traces callers and callees from the unified query layer.'), withFn((a) => showCallGraphPanel(app, a)));
-  functionRow(INFER, pick('引数・戻り値・変数の型', 'Types & variables'), pick('型projectionがある場合だけ表示します。', 'Shown when a verified type projection is available.'), withFn((a) => showTypes(app, a)));
-  functionRow(INFER, pick('構造体を組み立てる', 'Recover struct layout'), pick('対応する解析projectionがある場合だけ復元します。', 'Reconstructed when a matching analysis projection is available.'), withFn((a) => showStructRecover(app, a)));
-  functionRow(FACT, pick('実行してみる（1 命令ずつ・デバッガ）', 'Emulate / Debugger (step by step)'), pick('ブラウザ内のエミュレータで確認します。', 'Step through instructions in the browser emulator.'), withFn((a) => base.showDebugger(app, a)));
-  functionRow(FACT, pick('名前を付ける / メモを書く', 'Rename / Add note'), pick('分かったことを保存します。', 'Save labels and notes as you analyse.'), withFn((a) => base.showRename(app, a)));
+  functionRow(pick('引数・戻り値・変数の型', 'Types & variables'), pick('使われ方から分かる型を一覧にします。', 'Types worked out from how values are used.'), withFn((a) => showTypes(app, a)));
+  functionRow(pick('構造体を組み立てる', 'Recover struct layout'), pick('[x0, #0x20] のような読み書きから、中身の並びを起こします。', 'Rebuild fields from accesses such as [x0, #0x20].'), withFn((a) => showStructRecover(app, a)));
+  functionRow(pick('1 命令ずつ実行する（デバッガ）', 'Step through (debugger)'), pick('ブラウザの中で動かして、レジスタとメモリの変化を見ます。', 'Run it in the browser and watch registers and memory.'), withFn((a) => base.showDebugger(app, a)));
   sheet.body.append(perFunction);
 
   const whole = list();
-  whole.append(groupRow(pick('ファイル全体を調べる', 'Inspect whole binary')));
+  whole.append(groupRow(pick('ファイル全体', 'Whole binary')));
   const wholeRow = rowIn(whole);
-  wholeRow(FACT, pick('外とのつながり（インポート / ライブラリ）', 'External linkage (imports / libraries)'), pick('リンカ情報を確認します。', 'Inspect linker import tables and libraries.'), () => base.showLinkage(app));
-  wholeRow(FACT, pick('グローバル変数', 'Global variables'), pick('参照の多い共有データを確認します。', 'Inspect frequently referenced shared storage.'), () => base.showGlobals(app));
-  wholeRow(FACT, pick('C++ のクラス（RTTI / vtable）', 'C++ classes (RTTI / vtable)'), pick('残っている型情報を確認します。', 'Inspect recovered RTTI classes and vtables.'), () => base.showCxxClasses(app));
-  wholeRow(FACT, pick('Unity（IL2CPP）の名前を戻す', 'Restore Unity (IL2CPP) names'), pick('global-metadata.datから名前を復元します。', 'Recover C# names from global-metadata.dat.'), () => base.showIl2cpp(app));
+  wholeRow(pick('文字列を機能ごとに見る', 'Strings by feature'), pick('通信・保存などの機能ごとに文字列を分けます。手がかりで、答えではありません。', 'Strings grouped by feature, as starting clues.'), () => app.openFeatures());
+  wholeRow(pick('インポートとライブラリ', 'Imports & libraries'), pick('外から借りている関数とライブラリです。', 'Functions and libraries the binary imports.'), () => base.showLinkage(app));
+  wholeRow(pick('グローバル変数', 'Global variables'), pick('多くの関数が使う共有データです。', 'Shared data used by many functions.'), () => base.showGlobals(app));
+  wholeRow(pick('C++ のクラス（RTTI / vtable）', 'C++ classes (RTTI / vtable)'), pick('残っている型情報からクラスを一覧にします。', 'Classes recovered from leftover type information.'), () => base.showCxxClasses(app));
+  wholeRow(pick('Unity（IL2CPP）の名前を戻す', 'Restore Unity (IL2CPP) names'), pick('global-metadata.dat から C# の名前を戻します。', 'Recover C# names from global-metadata.dat.'), () => base.showIl2cpp(app));
   sheet.body.append(whole);
 
   const work = list();
-  work.append(groupRow(pick('書き換える・自動化する', 'Patch & automate')));
+  work.append(groupRow(pick('書き換え・保存・自動化', 'Patch, saved work & automation')));
   const workRow = rowIn(work);
-  workRow(FACT, pick('パッチ（命令の書き換え）', 'Patches (edit instructions)'), pick('結果は新しいファイルとして保存します。', 'Export changes as a new patched binary.'), () => base.showPatches(app));
-  workRow(FACT, pick('自分で付けた名前とメモ', 'Saved names & notes'), pick('保存した解析メモを確認します。', 'View, export, and import your annotations.'), () => base.showNotes(app));
-  workRow(FACT, pick('構造体（自分で作ったもの）', 'Custom structs'), pick('保存済みの型を確認します。', 'List custom structs and export C headers.'), () => base.showStructs(app));
-  workRow(FACT, pick('スクリプト（自動化）', 'Scripting (automation)'), pick('同じ作業を繰り返すときに使います。', 'Automate repetitive tasks with JavaScript.'), () => base.showScript(app));
-  workRow(FACT, pick('プラグイン', 'Plugins'), pick('追加機能を管理します。', 'Load and run custom extensions.'), () => base.showPlugins(app));
+  workRow(pick('パッチの一覧', 'Patches'), pick('書き換えた命令をまとめ、新しいファイルとして保存します。', 'Review edits and save them as a new file.'), () => base.showPatches(app));
+  workRow(pick('付けた名前とメモ', 'Saved names & notes'), pick('保存した名前とメモを見る・書き出す・読み込みます。', 'View, export and import your names and notes.'), () => base.showNotes(app));
+  workRow(pick('自分で作った構造体', 'Custom structs'), pick('作った型の一覧と C ヘッダの書き出しです。', 'Your structs, and export as a C header.'), () => base.showStructs(app));
+  workRow(pick('スクリプト（自動化）', 'Scripting (automation)'), pick('同じ作業を JavaScript でくり返します。', 'Repeat a task with JavaScript.'), () => base.showScript(app));
+  workRow(pick('プラグイン', 'Plugins'), pick('追加機能を読み込んで動かします。', 'Load and run extensions.'), () => base.showPlugins(app));
   sheet.body.append(work);
 }
 
