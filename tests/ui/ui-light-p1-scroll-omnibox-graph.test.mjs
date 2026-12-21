@@ -24,6 +24,7 @@ import { fileURLToPath } from 'node:url';
 
 import { bindAddrbarOverflow } from '../../js/ui/product-base.js';
 import { CodeViewer } from '../../js/viewer.js';
+import { renderGraph, GRAPH_READABLE_SCALE } from '../../js/graphview-base.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const readText = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -478,4 +479,153 @@ test('P1-3: auto-selecting the first row of a rebuilt, unscrolled list does not 
     cc.input.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {} });
     assert.equal(reveals(), 1);
   });
+});
+
+/* ── 4. graphs ─────────────────────────────────────────────────── */
+
+class GEl {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.attributes = new Map();
+    this.style = {};
+    this.listeners = new Map();
+    this.cls = new Set();
+    this.clientWidth = 320;
+    this.clientHeight = 320;
+    this.scrollLeft = 0;
+    this.scrollTop = 0;
+    this.isConnected = true;
+    this.textContent = '';
+    const self = this;
+    this.classList = {
+      add: (...n) => n.forEach((x) => self.cls.add(x)),
+      remove: (...n) => n.forEach((x) => self.cls.delete(x)),
+      contains: (n) => self.cls.has(n),
+      toggle: (n, f) => { const on = f === undefined ? !self.cls.has(n) : !!f; if (on) self.cls.add(n); else self.cls.delete(n); return on; },
+    };
+  }
+  set className(v) { this.cls = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  get className() { return [...this.cls].join(' '); }
+  append(...c) { this.children.push(...c); }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
+  removeEventListener() {}
+  dispatch(type, init = {}) {
+    let defaultPrevented = false;
+    const ev = { type, target: this, ...init, preventDefault() { defaultPrevented = true; }, stopPropagation() {} };
+    for (const fn of this.listeners.get(type) || []) fn(ev);
+    return { defaultPrevented };
+  }
+  getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight }; }
+  closest() { return null; }
+  querySelector() { return null; }
+}
+
+function withGraphDom(fn) {
+  const prev = { document: globalThis.document, raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame };
+  const queue = [];
+  globalThis.document = { createElement: (t) => new GEl(t), createElementNS: (_n, t) => new GEl(t) };
+  globalThis.requestAnimationFrame = (cb) => { queue.push(cb); return queue.length; };
+  globalThis.cancelAnimationFrame = () => {};
+  try { return fn(() => { while (queue.length) queue.shift()(); }); } finally {
+    globalThis.document = prev.document;
+    globalThis.requestAnimationFrame = prev.raf;
+    globalThis.cancelAnimationFrame = prev.caf;
+  }
+}
+
+const bigNodes = Array.from({ length: 14 }, (_, id) => ({
+  id, title: `0x${(0x1000 + id * 64).toString(16)}`, kind: id === 0 ? 'entry' : '',
+  lines: [`ldr x${id % 8}, [x19, #${id * 8}]`, 'bl some_rather_long_function_name', 'cbz x0, 0x1040'],
+}));
+const bigEdges = bigNodes.slice(1).map((n, i) => ({ from: i, to: n.id, kind: i % 2 ? 'true' : 'jump' })).concat([{ from: 0, to: 7, kind: 'false' }, { from: 3, to: 11, kind: 'false' }]);
+
+test('P1-6: a large graph opens at a readable zoom on its entry block, not at an unreadable fit', () => {
+  withGraphDom((flush) => {
+    const wrap = renderGraph(bigNodes, bigEdges, {});
+    wrap.clientWidth = 390; wrap.clientHeight = 420; // phone
+    flush();
+    const svg = wrap.children.find((c) => c.tagName === 'SVG');
+    const [, , vw, vh] = svg.getAttribute('viewBox').split(' ').map(Number);
+    const box = svg.children.find((c) => c.getAttribute?.('data-node-id') === '0').children[0];
+    const layout = { width: vw, height: vh, pos: new Map([[0, { x: +box.getAttribute('x'), y: +box.getAttribute('y'), w: +box.getAttribute('width') }]]) };
+    const fitScale = Math.min((390 - 24) / layout.width, (420 - 24) / layout.height);
+    assert.ok(fitScale < GRAPH_READABLE_SCALE, `test graph must not fit readably (fit ${fitScale})`);
+    assert.equal(Number(svg.getAttribute('width')), Math.round(layout.width * GRAPH_READABLE_SCALE));
+    const entry = layout.pos.get(0);
+    const s = GRAPH_READABLE_SCALE;
+    const expLeft = Math.max(0, Math.min((entry.x + entry.w / 2) * s - 390 / 2, layout.width * s - 390));
+    assert.equal(Math.round(wrap.scrollLeft), Math.round(expLeft), 'entry block centred horizontally');
+    assert.equal(Math.round(wrap.scrollTop), Math.round(Math.max(0, entry.y * s - 12)), 'entry block at the top');
+    assert.equal(wrap.classList.contains('graph-fits-y'), false, 'a tall graph keeps vertical pan');
+    // 全体 still fits everything.
+    const bar = wrap.children.find((c) => c.cls.has('graph-tools'));
+    bar.children[3].dispatch('click');
+    assert.ok(Number(svg.getAttribute('width')) < Math.round(layout.width * s));
+    wrap.dispose();
+  });
+});
+
+test('P1-6: a graph that fits vertically lets vertical swipes and wheel reach the page', () => {
+  withGraphDom((flush) => {
+    const nodes = [{ id: 0, title: '0x1000', kind: 'entry', lines: ['ret'] }];
+    const wrap = renderGraph(nodes, [], {});
+    wrap.clientWidth = 900; wrap.clientHeight = 500;
+    flush();
+    assert.equal(wrap.classList.contains('graph-fits-y'), true);
+    assert.equal(wrap.dispatch('wheel', { deltaX: 0, deltaY: 120, clientX: 10, clientY: 10 }).defaultPrevented, false, 'vertical wheel scrolls the page');
+    assert.equal(wrap.dispatch('wheel', { deltaX: 60, deltaY: 0, clientX: 10, clientY: 10 }).defaultPrevented, true, 'horizontal wheel still pans');
+    assert.equal(wrap.dispatch('wheel', { ctrlKey: true, deltaX: 0, deltaY: 120, clientX: 10, clientY: 10 }).defaultPrevented, true, 'ctrl+wheel still zooms');
+    const css = readText('css/app.css');
+    // pan-y alone is not enough: overscroll-behavior: contain on the wrapper
+    // stops the swipe from chaining to the page even with nothing to scroll.
+    assert.match(css, /\.graphwrap\.graph-fits-y\s*\{\s*touch-action:\s*pan-y;\s*overscroll-behavior-y:\s*auto;\s*\}/);
+    wrap.dispose();
+  });
+});
+
+test('P1-7: showing the same graph again restores its zoom and scroll', () => {
+  withGraphDom((flush) => {
+    const first = renderGraph(bigNodes, bigEdges, { viewKey: 'flow:test:4096' });
+    first.clientWidth = 1000; first.clientHeight = 700;
+    flush();
+    const bar = first.children.find((c) => c.cls.has('graph-tools'));
+    bar.children[2].dispatch('click'); // ＋
+    bar.children[2].dispatch('click');
+    first.scrollLeft = 140; first.scrollTop = 260; first.dispatch('scroll');
+    const zoomedW = first.children.find((c) => c.tagName === 'SVG').getAttribute('width');
+    first.dispose();
+
+    const again = renderGraph(bigNodes, bigEdges, { viewKey: 'flow:test:4096' });
+    again.clientWidth = 1000; again.clientHeight = 700;
+    flush();
+    assert.equal(again.children.find((c) => c.tagName === 'SVG').getAttribute('width'), zoomedW);
+    assert.equal(again.scrollLeft, 140);
+    assert.equal(again.scrollTop, 260);
+    again.dispose();
+
+    const other = renderGraph(bigNodes, bigEdges, { viewKey: 'flow:test:8192' });
+    other.clientWidth = 1000; other.clientHeight = 700;
+    flush();
+    assert.notEqual(other.children.find((c) => c.tagName === 'SVG').getAttribute('width'), zoomedW, 'another function opens fresh');
+    other.dispose();
+  });
+});
+
+test('P1-5: the graph zoom bar sticks to the visible corner instead of scrolling with the graph', () => {
+  const css = readText('css/app.css');
+  const tools = css.match(/\.graph-tools\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(tools, /position:\s*sticky/);
+  assert.match(tools, /right:\s*10px/);
+  assert.match(tools, /bottom:\s*10px/);
+  const wrapRule = css.match(/(?:^|\n)\.graphwrap\s*\{[^}]*\}/)?.[0] || '';
+  assert.match(wrapRule, /display:\s*grid/);
+  assert.doesNotMatch(wrapRule, /grid-template/, 'auto tracks stretch to the view and grow to the graph');
+  assert.match(css, /\.graph \{[^}]*grid-area:\s*1 \/ 1/);
+  assert.match(tools, /grid-area:\s*1 \/ 1/);
+  // The product flow / calls tabs key their graphs so ← 戻る restores the view.
+  const pb = readText('js/ui/product-base.js');
+  assert.equal((pb.match(/renderGraph\([^)]*\{ viewKey: graphViewKey\('(?:flow|calls)'\) \}\)/g) || []).length, 3);
 });

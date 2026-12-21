@@ -339,6 +339,16 @@
   border-radius: var(--ui-radius-md);
   background: var(--ui-surface);
 }
+/* The flow/calls graph uses the height the screen has (it used to stop at a
+   fixed 290–320px box with blank space below on phones and portrait iPads);
+   the svg grows the box up to that, and the zoom-to-fit/readable-zoom logic
+   sizes the graph against it (graphview-base readView). */
+.product-ui-ready .ui-graph-host { display: flex; flex-direction: column; }
+.product-ui-ready .ui-graph-host > .graphwrap,
+.product-ui-ready .ui-graph-shell > .graphwrap {
+  flex: 1 1 auto;
+  max-height: max(320px, calc(var(--ui-visual-height, 100dvh) - 240px));
+}
 .product-ui-ready .ui-graph-text { border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); background: var(--ui-surface); }
 .product-ui-ready .ui-graph-text > summary { min-height: var(--ui-touch); display: flex; align-items: center; padding: 8px 12px; cursor: pointer; }
 .product-ui-ready .ui-graph-text .ui-list { border: 0; border-radius: 0; }

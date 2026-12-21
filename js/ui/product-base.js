@@ -3315,6 +3315,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     for (const wrap of activeGraphWraps) wrap?.dispose?.();
     activeGraphWraps = [];
   };
+  // Restores a graph's zoom/scroll when this function's graph is shown again.
+  const graphViewKey = (kind) => `${kind}:${app.backend?.gen ?? ''}:${String(addr)}`;
   const trackGraphWrap = (wrap) => {
     if (wrap && typeof wrap.dispose === 'function') activeGraphWraps.push(wrap);
     return wrap;
@@ -4459,7 +4461,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     disposeGraphWraps();
     const mode = h('div', 'ui-graph-shell');
     const graphHost = h('div', 'ui-graph-host');
-    graphHost.append(trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})));
+    graphHost.append(trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('flow') })));
     highlightGraphNode(graphHost, graph.nodes, syncAddressFor(app, addr));
     const list = h('details', 'ui-graph-text');
     list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -4624,7 +4626,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           disposeGraphWraps();
           const mode = h('div', 'ui-graph-shell');
           const graphHost = h('div', 'ui-graph-host');
-          graphHost.append(trackGraphWrap(renderGraph(nodes, edges, {})));
+          graphHost.append(trackGraphWrap(renderGraph(nodes, edges, { viewKey: graphViewKey('flow') })));
           highlightGraphNode(graphHost, nodes, syncAddressFor(app, addr));
           const list = h('details', 'ui-graph-text');
           list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -4752,7 +4754,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       if (!complete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
       disposeGraphWraps();
-      shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})), graphLegend('call'));
+      shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
 
       const listsGrid = h('div', 'ui-card-grid');
       const rawCallers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, callersLimit + 1) || []) : [];
