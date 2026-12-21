@@ -77,6 +77,8 @@ const DW_AT = Object.freeze({
   abstract_origin: 0x31,
   producer: 0x25,
   prototyped: 0x27,
+  address_class: 0x33,
+  artificial: 0x34,
   calling_convention: 0x36,
   count: 0x37,
   data_member_location: 0x38,
@@ -2514,13 +2516,13 @@ function dwarfLinkedGpCallEvidence(die, dies, definition, paramDies) {
     const p = paramDies[0];
     if (p.offset !== die.children[0] || !p.complete || p.parent !== die.offset || p.unit !== die.unit ||
         p.attributes.has(DW_AT.abstract_origin) || p.attributes.has(DW_AT.specification) ||
-        p.attributes.has(0x34) || die.children.slice(1).some(off => {
+        p.attributes.has(DW_AT.artificial) || die.children.slice(1).some(off => {
           const child = dies.get(off);
           return !child?.complete || child.parent !== die.offset || child.tag !== DW_TAG.variable;
         })) return null;
     const ptr = localDwarfType(p, dies, DW_TAG.pointer_type);
     const elt = localDwarfType(localDwarfType(ptr, dies, DW_TAG.const_type), dies, DW_TAG.base_type);
-    if (!elt || ptr.attributes.has(0x33) /* DW_AT_address_class */ ||
+    if (!elt || ptr.attributes.has(DW_AT.address_class) ||
         Number(attributeValue(ptr, DW_AT.byte_size) ?? 8) !== 8 ||
         attributeValue(elt, DW_AT.name) !== 'char' || Number(attributeValue(elt, DW_AT.byte_size)) !== 1 ||
         ![6, 8].includes(Number(attributeValue(elt, DW_AT.encoding)))) return null;
@@ -2550,7 +2552,7 @@ function dwarfLinkedGpCallEvidence(die, dies, definition, paramDies) {
     // DW_TAG_unspecified_parameters child prevents variadic admission.
     if (p.complete !== true || p.unit !== die.unit || p.parent !== die.offset ||
         die.children[i] !== p.offset || p.attributes.has(DW_AT.abstract_origin) ||
-        p.attributes.has(DW_AT.specification) || p.attributes.has(0x34) /* DW_AT_artificial */ ||
+        p.attributes.has(DW_AT.specification) || p.attributes.has(DW_AT.artificial) ||
         !isUnsignedGp64(p)) return null;
   }
   return { name, argCount:paramDies.length, size:Number(size) };

@@ -470,7 +470,7 @@ function directTarget(session, site) {
 // function's BL. Require a proven end, including a later CFG proof. Merge
 // unlinked BL #0 names with ordinary BL/BLR sites, never synthetic targets.
 // See tests/hex-ida-mcp.test.mjs and tests/reg-macho-object-branch26.test.mjs.
-export function collectPartialCallSites(value, addr, upperBound, relocs, symbolic) {
+export function collectPartialCallSites(value, addr, upperBound, relocs, symbolic, symbols = null) {
   const model = value?.model;
   const end = value?.endAddress;
   if (value?.completeness?.complete !== true || value.startAddress !== addr ||
@@ -481,11 +481,19 @@ export function collectPartialCallSites(value, addr, upperBound, relocs, symboli
   const relocated = new Set();
   for (const r of relocs) {
     if (typeof r.address !== 'bigint' || r.address < addr || r.address + 4n > end) continue;
+    if (relocated.has(r.address)) return null;
     relocated.add(r.address);
     if (symbolic && r.type === 2 && r.undefinedImport && /^_[A-Za-z_]\w{0,126}$/.test(r.symbol)) {
       sites.push({ address:formatHex(r.address), symbol:r.symbol });
-      if (sites.length > 64) return null;
+    } else if (r.type === 2 && !r.undefinedImport && r.extern === true && r.pcrel === true && r.length === 2 &&
+        typeof r.localTarget === 'bigint' && r.localTarget > 0n && !(r.localTarget & 3n) &&
+        (r.localTarget < addr || r.localTarget >= end) && typeof r.symbol === 'string' &&
+        symbols?.nameAt?.(r.localTarget) === r.symbol && symbols?.functionAt?.(r.localTarget)?.start === r.localTarget) {
+      // #10104: BL #0 to a known local symbol can coexist with _malloc.
+      // Retain its checked section address and count both against the cap.
+      sites.push({ address:formatHex(r.address), symbol:r.symbol, mnemonic:'bl', target:formatHex(r.localTarget) });
     }
+    if (sites.length > 64) return null;
   }
   for (const ins of model.instructions) {
     const pc = ins.address;
@@ -2124,7 +2132,9 @@ export function createMcpServer(options = {}) {
     const range = app.validatedFunctionRange(addr);
     if (!range.ok || range.start !== addr || range.end - addr > 16384n) return null;
     const { value } = await query.function(snapshot, addr);
-    return collectPartialCallSites(value, addr, range.end, app.currentSlice()?.info?.relocations ?? [], symbolic);
+    const info = app.currentSlice()?.info;
+    const object = info?.filetype === 1 && info.objectRelocationsComplete === true;
+    return collectPartialCallSites(value, addr, range.end, info?.relocations ?? [], symbolic, object ? app.symbols : null);
   }
 
   async function handleDecompileFunction(args = {}) {

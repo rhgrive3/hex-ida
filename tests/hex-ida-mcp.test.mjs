@@ -2073,6 +2073,15 @@ it('REG-MCP-PARTIAL-CALLS: require proven extents and merge imported and indirec
   const pair = [{ address:'0x1000', symbol:'_malloc' }, { address:'0x1004', mnemonic:'blr', register:'x8' }];
   assert.deepEqual(run(true, 0x1008n), pair);
   assert.deepEqual(run(true, 0x100cn), [...pair, { address:'0x1008', mnemonic:'bl', target:'0x1010' }]);
+  const local = { address:0x1008n, type:2, pcrel:true, extern:true, length:2, localTarget:0x1080n, symbol:'_score' };
+  const mixed = (symbol) => collectPartialCallSites({
+    startAddress, endAddress:0x100cn, completeness:{ complete:true },
+    model:{ startAddress, instructions:[instructions[0], instructions[1],
+      { address:0x1008n, word:0x94000000, isCall:true, callTarget:0x1008n }] },
+  }, startAddress, 0x2000n, [{ address:startAddress, type:2, undefinedImport:true, symbol:'_malloc' }, local], true,
+  { nameAt:() => symbol, functionAt:() => ({ start:0x1080n }) });
+  assert.deepEqual(mixed('_score'), [...pair, { address:'0x1008', symbol:'_score', mnemonic:'bl', target:'0x1080' }]);
+  assert.deepEqual(mixed('_other'), pair);
   for (let i = 3; i < 65; ++i) instructions.push({ ...instructions[1], address:startAddress + BigInt(4*i) });
   assert.equal(run(true, 0x2000n), null);
 });
