@@ -1158,6 +1158,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/pseudocode-offthread-decompile.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/platform/decompile-offthread-fallback.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/startup-lazy-imports.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

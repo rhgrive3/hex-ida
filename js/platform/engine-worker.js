@@ -157,6 +157,21 @@ registerHandler('decompile', async (args, { budget, signal, reasons }) => {
   });
 });
 
+// The JS decompiler half of `decompile()` for a call whose fast path already
+// declined on the main thread (js/platform/decompile-rpc.js documents the
+// equality contract). The result is reduced to its publishable fields.
+registerHandler('decompile.fallback', async (args, { budget }) => {
+  budget.spend(1);
+  const { runDecompileFallbackInWorker } = await import('./decompile-rpc.js');
+  return withEngineWorkerFlag(async () => {
+    const result = runDecompileFallbackInWorker(args, {
+      getStoredBinary: (id) => binaryStore.get(String(id)) || null,
+    });
+    budget.throwIfAborted();
+    return result;
+  });
+});
+
 registerHandler('wasm.runStructuralAnalysis', async (args, { budget, signal, reasons }) => {
   budget.spend(1);
   const { runWasmStructuralAnalysis } = await import('../analysis/wasm-suite.js');

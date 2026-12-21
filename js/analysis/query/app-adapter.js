@@ -18,6 +18,7 @@ import { ANALYSIS_COMPLETENESS, weakestCompleteness } from '../status.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from '../function-end-proof.js';
 import { overlayFilePatches, overlayVirtualPatches, patchedBackendFor } from '../../patch.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
+import { DECOMPILE_PUBLIC_FIELDS, DECOMPILE_INTERNAL_FIELDS } from './decompile-dto-fields.js';
 
 const QUERY_ROUTED_FETCH = Symbol('analysis-query-routed-fetch');
 const QUERY_ROUTED_ANALYZE = Symbol('analysis-query-routed-analyze');
@@ -1426,31 +1427,9 @@ export const DECOMPILE_DTO_SCHEMA = 'analysis-query-decompile-presentation-v1';
 // `.delete()`, so a consumer could silently reclassify an internal field as
 // publishable. Lookup below uses module-private Sets derived from these arrays
 // at module evaluation time, so no consumer can change what `publish()` does.
-export const DECOMPILE_PUBLIC_FIELDS = Object.freeze([
-  'semantic', 'signature', 'summary', 'pseudocode', 'text', 'code',
-  'lines', 'evidence', 'warnings', 'labels', 'coverage',
-  'renderProvenance', 'unknownInstructions',
-  'completeness', 'partial', 'lossFlags', 'lossReasons', 'wasmAccelerated',
-]);
-
-// Producer-owned analysis state that is never published. A field is listed here
-// because the field itself is internal by contract; its contents are not
-// inspected, which is why producer-owned observers such as `ctx.rowOfAddress`
-// do not fail the query. A field in neither list is unknown to the schema: it is never
-// published, it fails closed when it carries an unclonable value, and it is
-// reported as an explicit projection loss otherwise (never a silent drop).
-export const DECOMPILE_INTERNAL_FIELDS = Object.freeze([
-  'ir', 'ctx', 'types', 'highVariables', 'cAst', 'semanticAst', 'semanticFacts',
-  'sourceMap', 'prototype', 'aggregateLayouts', 'rewriteProof', 'rewriteStats',
-  'passMetrics', 'phase8', 'phase8Projection', 'metrics', 'importantInputs',
-  'importantOutputs', 'sideEffects', 'conditions', 'expressionHistoryBinding',
-  'semanticSuppressionHistory', 'semanticControlRenderHistory',
-  'semanticStatementRenderHistory',
-  'semanticStoreRenderHistory', 'switchRenderHistory', 'legacyFallback',
-  'objcSyntax', 'globalEvidence', 'engine', 'fallbackReason', 'nativeWasmUserContext',
-  // Engine-RPC limitation metadata; the public DTO carries lossFlags/lossReasons.
-  'loss_flags', 'reasons',
-]);
+// The two field lists live in a leaf module so the decompile worker can
+// project its result with exactly the same schema (js/platform/decompile-rpc.js).
+export { DECOMPILE_PUBLIC_FIELDS, DECOMPILE_INTERNAL_FIELDS };
 
 const DECOMPILE_PUBLIC_FIELD_SET = new Set(DECOMPILE_PUBLIC_FIELDS);
 const DECOMPILE_INTERNAL_FIELD_SET = new Set(DECOMPILE_INTERNAL_FIELDS);
@@ -2412,6 +2391,11 @@ export function createAppAnalysisQueryAdapter(app) {
         ...(returnsValue ? { returnsValue } : {}),
         ...(cxxEvidence && projectionIr ? { ir:projectionIr } : {}),
         ...(cxxEvidence ? { cxxEvidence } : {}),
+      }, {
+        signal:options.signal ?? null,
+        // A slow JS-fallback decompile runs in a worker so the page stays
+        // responsive; `symbols` is the table behind `symbolFor` above.
+        offThreadFallback:{ symbols:app?.symbols ?? null },
       });
       const patchChangedDuringAwait = (app?.patches?.version ?? 0) !== startPatchVersion || (app?.patches?.size ?? 0) !== startPatchSize;
       if (patchChangedDuringAwait && !options._patchRetry && !options.fileBytes && !options.ir && !options.cxxEvidence) {
