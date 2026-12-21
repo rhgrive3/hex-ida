@@ -19,9 +19,20 @@ import { workbenchContext } from './workbench.js';
 import { detectTask } from '../prompts/task.js';
 import { createActionRunner } from '../interaction/actions.js';
 import { renderProposal } from '../render/proposal.js';
-import { showTerm } from '../../panels.js';
 import { uiRoot } from '../../ui-root.js';
 import { createAssistantExtensionHost, installAccountControl } from '../../auth/assistant-host.js';
+
+// The panels facade (panels-base + ui/panels/*) is loaded on first use, like
+// every other panel entry point (app.js panelsModule, product-base
+// lazyProductPanel), so the assistant does not pull it into startup.
+let _panelsPromise = null;
+function showTerm(...args) {
+  const panels = _panelsPromise ||= import('../../panels.js').catch((err) => {
+    _panelsPromise = null;
+    throw err;
+  });
+  return panels.then((module) => module.showTerm(...args));
+}
 
 const DOCK_MIN_WIDTH = 900;
 const SHEET_MIN_WIDTH = 600;
