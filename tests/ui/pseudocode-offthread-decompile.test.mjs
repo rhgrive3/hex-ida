@@ -19,8 +19,15 @@ test('the query adapter lets the JS fallback run off the main thread, with the v
   const start = adapter.indexOf('async decompile(_snapshot, id, options = {}) {');
   const end = adapter.indexOf('async translationUnit(', start);
   const body = adapter.slice(start, end);
-  assert.match(body, /symbolFor:\(a\)=>app\?\.symbols\?\.nameAt\?\.\(a\)\?\?null/,
+  assert.match(body, /symbolFor:\(a\)=>(?:localProjection\?\.imports\.get\(a\) \?\? )?app\?\.symbols\?\.nameAt\?\.\(a\)\?\?null/,
     'symbolFor stays the symbol table lookup the worker rebuilds');
+  // The worker rebuilds symbolFor from the symbol table alone: when a local
+  // projection adds import names in front of it, the call stays on the main
+  // thread so both paths name callees the same way.
+  if (/localProjection\?\.imports\.get\(a\)/.test(body)) {
+    assert.match(body, /offThreadFallback:\s*localProjection\?\.imports\?\.size \? null :/,
+      'local import names keep the decompile on the main thread');
+  }
   assert.match(body, /decompileOffThread\([\s\S]*?\}, \{\s*signal:options\.signal \?\? null,[\s\S]*?offThreadFallback:\{ symbols:app\?\.symbols \?\? null \},\s*\}\)/,
     'decompileOffThread gets the signal and the symbol table behind symbolFor');
 });

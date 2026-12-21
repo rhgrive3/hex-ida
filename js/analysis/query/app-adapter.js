@@ -2690,8 +2690,11 @@ export function createAppAnalysisQueryAdapter(app) {
       }, {
         signal:options.signal ?? null,
         // A slow JS-fallback decompile runs in a worker so the page stays
-        // responsive; `symbols` is the table behind `symbolFor` above.
-        offThreadFallback:{ symbols:app?.symbols ?? null },
+        // responsive; `symbols` is the table behind `symbolFor` above. The
+        // worker rebuilds symbolFor from that table alone, so a local
+        // projection's import names (looked up first above) keep the call on
+        // the main thread (REG-DECOMPILE-OFFTHREAD-LOCAL-IMPORTS).
+        offThreadFallback: localProjection?.imports?.size ? null : { symbols:app?.symbols ?? null },
       });
       const patchChangedDuringAwait = (app?.patches?.version ?? 0) !== startPatchVersion || (app?.patches?.size ?? 0) !== startPatchSize;
       if (patchChangedDuringAwait && !options._patchRetry && !options.fileBytes && !options.ir && !options.cxxEvidence) {
