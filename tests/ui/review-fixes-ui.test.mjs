@@ -168,7 +168,7 @@ function installFakeDom({ hoverNone = false } = {}) {
 }
 
 const { createDecompilerProvenanceView } = await import('../../js/ui/decompiler-provenance.js');
-const { menu, closeMenu } = await import('../../js/ui.js');
+const { menu, closeMenu, closeAllSheets } = await import('../../js/ui.js');
 const { tabs } = await import('../../js/ui/primitives.js');
 const { functionActionMenuItems, pseudocodeHasIdentifier } = await import('../../js/ui/product-base.js');
 
@@ -394,4 +394,153 @@ test('10. 整形表示 in the fallback toolbar; the preamble toggle is named by 
 
 test('11. the base overview has no leftover 「関連ビュー」 card', () => {
   assert.doesNotMatch(productBase, /text\('関連ビュー', 'Related views'\)/);
+});
+
+// Second review round:
+// 12. `> rename` / `> xrefs` / `> slice` / `> recover` on a function screen act
+//     on the function shown, not on the listing's last selection;
+// 13. a local renamed to a data symbol's name is still offered as a variable;
+// 14. two addresses that read as the same string literal leave it unlinked;
+// 15. a variable name the pseudo-C cannot show is refused before it is saved.
+const pbMod = await import('../../js/ui/product-base.js');
+const provMod = await import('../../js/ui/decompiler-provenance.js');
+
+test('12. commands on a function screen target the function shown, the listing its selected row', () => {
+  assert.equal(typeof pbMod.commandFunctionTarget, 'function', 'one shared target resolver');
+  assert.equal(typeof pbMod.commandLineTarget, 'function');
+  const MAIN = 0x1000n;
+  const FOO = 0x2000n;
+  const ROW = 0x1010n;
+  // The listing still has a row of main selected (a callee link in pseudo-C
+  // opened foo without moving it).
+  const app = {
+    viewer: { selectedRow: 3, rowAddress: () => ROW },
+    store: { get: (k) => (k === 'currentRegion' ? { vmAddr: MAIN, exec: true } : null) },
+    symbols: { functionCount: 2, functionAt: (a) => (a >= MAIN && a < FOO ? { start: MAIN } : { start: FOO }) },
+  };
+  const fnRoute = { route: { id: 'function' }, params: { address: FOO.toString(), tab: 'pseudocode' } };
+  const codeRoute = { route: { id: 'code' }, params: {} };
+  assert.equal(pbMod.commandFunctionTarget(app, fnRoute), FOO);
+  assert.equal(pbMod.commandLineTarget(app, fnRoute), FOO);
+  assert.equal(pbMod.commandFunctionTarget(app, codeRoute), MAIN, 'the listing: the function of the selected row');
+  assert.equal(pbMod.commandLineTarget(app, codeRoute), ROW, 'the listing: the selected row itself');
+  assert.equal(pbMod.commandFunctionTarget(app, null), MAIN);
+  // The omnibox commands and the shortcuts use the same resolver.
+  const run = productBase.slice(productBase.indexOf('const runCommand = (intent) => {'), productBase.indexOf('const showNoResultsNextActions'));
+  for (const cmd of ['type', 'slice', 'recover', 'pseudocode', 'rename', 'xrefs']) {
+    const at = run.indexOf(`case '${cmd}':`);
+    assert.ok(at >= 0, cmd);
+    const body = run.slice(at, run.indexOf('return true;', at));
+    assert.match(body, /command(Function|Line)Target\(app, router\.current\)/, `${cmd} resolves through the shared target`);
+    assert.doesNotMatch(body, /currentFunctionAddr\(app\)/, `${cmd} does not read the listing selection directly`);
+  }
+  assert.match(productBase, /const activeFnAddr = \(\) => commandFunctionTarget\(app, curRoute\) \?\? currentAddress\(app\);/);
+  assert.match(productBase, /const activeLineAddr = \(\) => commandLineTarget\(app, curRoute\);/);
+});
+
+test('13. a local renamed to a data symbol\'s name is offered as a variable, not as the global', () => {
+  const dom = installFakeDom();
+  try {
+    const FN = 0x1000n;
+    const DATA = 0x5000n;
+    const app = {
+      symbols: { names: ['main', 'counter'], addrs: [FN, DATA], nameAt: (a) => (a === FN ? 'main' : a === DATA ? 'counter' : null) },
+      store: { get: (k) => (k === 'regions' ? [{ vmAddr: DATA, vmSize: 0x100n, size: 0x100, exec: false, name: '__data' }] : null) },
+      notes: { vars: new Map() },
+    };
+    assert.equal(pbMod.resolveGlobalTokenAddress(app, 'counter'), DATA, 'precondition: `counter` names a data symbol');
+    const tokenEl = (name) => {
+      const tok = {
+        classList: { contains: (c) => c === 'tok-id' },
+        getAttribute: (k) => (k === 'data-tok' ? name : null),
+        textContent: name,
+        closest: (sel) => (sel === '[data-tok]' ? tok : null),
+      };
+      return tok;
+    };
+    // Not renamed: the global use of `counter` is the global.
+    assert.equal(pbMod.resolvePseudocodeTokenTarget(app, FN, tokenEl('counter'))?.kind, 'global');
+    // The user renamed this function's v3 to `counter`.
+    app.notes.vars.set(`${FN.toString()}:v3`, 'counter');
+    const hit = pbMod.resolvePseudocodeTokenTarget(app, FN, tokenEl('counter'));
+    assert.equal(hit?.kind, 'local');
+    assert.equal(hit.varKey, 'v3');
+    assert.equal(hit.displayName, 'counter');
+    assert.equal(hit.notesKey, `${FN.toString()}:v3`);
+  } finally {
+    dom.restore();
+  }
+  // The tap toolbar's global actions skip it too.
+  const actions = productBase.slice(productBase.indexOf('tokenActions:(token) => {'), productBase.indexOf('const globalAddr = resolveGlobalTokenAddress(app, token);'));
+  assert.match(actions, /functionVarNames\(app, addr\)\.values\(\)\) if \(name === token\) return null;/);
+});
+
+test('14. a string literal that two addresses decode to is not linked to either', () => {
+  const dom = installFakeDom();
+  try {
+    const lines = [
+      { kind: 'sig', indent: 0, text: 'int f(void)' },
+      { kind: 'ctrl', indent: 0, text: '{' },
+      { kind: 'stmt', indent: 1, text: 'puts((const char *)0x2000);', addr: '0x1000' },
+      { kind: 'stmt', indent: 1, text: 'puts((const char *)0x3000);', addr: '0x1004' },
+      { kind: 'stmt', indent: 1, text: 'puts((const char *)0x4000);', addr: '0x1008' },
+      { kind: 'stmt', indent: 1, text: 'return 0;', addr: '0x100c' },
+      { kind: 'ctrl', indent: 0, text: '}' },
+    ];
+    const strings = new Map([[0x2000n, 'dup'], [0x3000n, 'dup'], [0x4000n, 'uniq']]);
+    const stringAt = (raw) => strings.get(provMod.literalAddressFromRaw(raw)) ?? null;
+    const opened = [];
+    const query = { value: { lines } };
+    const ac = new AbortController();
+    const view = createDecompilerProvenanceView(query, {
+      text: (ja) => ja, signal: ac.signal, stringAt,
+      onOpenString: (addr, literal) => opened.push([addr, literal]),
+    });
+    assert.match(view.code.textContent, /"dup"[\s\S]*"dup"[\s\S]*"uniq"/, 'the literals are shown');
+    const links = view.code.querySelectorAll('.tok-str-link');
+    assert.deepEqual(links.map((l) => [l.textContent, l.getAttribute('data-str-addr')]), [['"uniq"', '0x4000']]);
+    ac.abort();
+    view.destroy();
+  } finally {
+    dom.restore();
+  }
+});
+
+test('15. a variable name the pseudo-C cannot show is refused before it is saved', () => {
+  assert.equal(provMod.isPseudocodeVarName('remaining'), true);
+  assert.equal(provMod.isPseudocodeVarName('_x$1'), true);
+  assert.equal(provMod.isPseudocodeVarName('残り回数'), false);
+  assert.equal(provMod.isPseudocodeVarName('1st'), false);
+  assert.equal(provMod.isPseudocodeVarName('int'), false, 'the decompiler overlay refuses C keywords too');
+  // The view and the decompiler agree: a keyword is not applied either.
+  assert.deepEqual(provMod.applyUserVarNames(['v1 = 0;'], new Map([['v1', 'int']])), ['v1 = 0;']);
+  assert.deepEqual(provMod.applyUserVarNames(['v1 = 0;'], new Map([['v1', 'left']])), ['left = 0;']);
+  const dom = installFakeDom();
+  try {
+    const saved = [];
+    const app = { notes: { varName: () => null, setVarName: (...args) => { saved.push(args); return true; } } };
+    const sheet = pbMod.showVarRename(app, 0x1000n, 'v3', { displayName: 'v3' });
+    assert.ok(sheet, 'the rename sheet opens');
+    const find = (node, tag) => {
+      for (const ch of node.children || []) {
+        if (ch.tagName === tag) return ch;
+        const deep = find(ch, tag);
+        if (deep) return deep;
+      }
+      return null;
+    };
+    const input = find(sheet.body, 'INPUT');
+    input.value = '残り回数';
+    input.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.deepEqual(saved, [], 'not saved');
+    const toastEl = dom.overlays.children.find((c) => c.classList.contains('toast'));
+    assert.match(toastEl?.textContent || '', /変数名に使えません/);
+    input.value = 'remaining';
+    input.dispatchEvent({ type: 'keydown', key: 'Enter' });
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0][2], 'remaining');
+  } finally {
+    closeAllSheets();
+    dom.restore();
+  }
 });

@@ -706,6 +706,23 @@ export function codeTextHasIdentifier(src, name) {
   return found;
 }
 
+// The names the decompiler's own overlay accepts for a variable
+// (wasm-user-overlay sanitizeIdentifier): a plain C identifier, not a keyword.
+const C_VAR_KEYWORDS = new Set([
+  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
+  'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline',
+  'int', 'long', 'register', 'restrict', 'return', 'short', 'signed', 'sizeof',
+  'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void',
+  'volatile', 'while', '_Bool', '_Complex', '_Imaginary', 'bool', 'true',
+  'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
+]);
+
+/** Whether `name` is a variable name the pseudo-C view can show. */
+export function isPseudocodeVarName(name) {
+  const n = String(name ?? '');
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(n) && !C_VAR_KEYWORDS.has(n);
+}
+
 /** Apply the user's variable names to identifiers the decompiler left
  * unrenamed, e.g. the `a1_i32` copy that the engine adds for a parameter
  * after it has applied the user's names. Identifiers it already renamed are
@@ -726,7 +743,7 @@ export function applyUserVarNames(lines, names) {
   const apply = new Map();
   for (const [from, to] of names) {
     if (!from || !to || from === to || !idents.has(from)) continue;
-    if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(to) || idents.has(to)) continue;
+    if (!isPseudocodeVarName(to) || idents.has(to)) continue;
     idents.add(to);
     apply.set(from, to);
   }
@@ -1303,13 +1320,20 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const symbolFor = typeof options.symbolFor === 'function' ? options.symbolFor : null;
     // Remember which address each string literal in the view came from, so a
     // tap on the literal can open that string. The output itself is unchanged.
+    // Two addresses that read as the same literal leave it ambiguous (null):
+    // the tap could not tell which one is meant, so it stays plain text, as
+    // resolveStringLiteralAddress does for the string index.
     const literalAddr = new Map();
     const recordingStringAt = (fn) => (fn ? (raw) => {
       const value = fn(raw);
       if (value != null) {
         const big = literalAddressFromRaw(raw);
         if (big != null) {
-          try { literalAddr.set(cStringLiteral(String(value)), big); } catch { recordFallback('decompiler-provenance:literal-addr'); }
+          try {
+            const key = cStringLiteral(String(value));
+            if (!literalAddr.has(key)) literalAddr.set(key, big);
+            else if (literalAddr.get(key) !== big) literalAddr.set(key, null);
+          } catch { recordFallback('decompiler-provenance:literal-addr'); }
         }
       }
       return value;
@@ -1519,8 +1543,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
           ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onBookmarkAddress(address); }
           : null,
         resolveString: (literal) => {
-          const known = literalAddr.get(literal);
-          if (known != null) return known;
+          if (literalAddr.has(literal)) return literalAddr.get(literal);
           try { return typeof options.resolveStringLiteral === 'function' ? options.resolveStringLiteral(literal) : null; } catch { return null; }
         },
         onOpenString: typeof options.onOpenString === 'function'

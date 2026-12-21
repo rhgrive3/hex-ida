@@ -57,7 +57,7 @@ import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenance
 import { uiRoot } from '../ui-root.js';
 import {
   createDecompilerProvenanceView, appendHighlighted, attachTokenHighlight,
-  preludeLength, findSignatureLineIndex, codeTextHasIdentifier,
+  preludeLength, findSignatureLineIndex, codeTextHasIdentifier, isPseudocodeVarName,
 } from './decompiler-provenance.js';
 
 
@@ -640,12 +640,14 @@ export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
     if (fnName && tokName === fnName) {
       return { kind: 'function', va: funcAddr, name: tokName };
     }
-    if (!tokEl.closest?.('.ui-pseudocode-line.is-sig')) {
+    const isParam = Boolean(tokEl.closest?.('.ui-pseudocode-line.is-sig'));
+    // A local the user renamed is that local, even when its name is also a
+    // data symbol's: check this function's saved names before the globals.
+    const varKey = resolveVarKeyFromNotes(app, funcAddr, tokName);
+    if (!isParam && varKey === tokName) {
       const globalAddr = resolveGlobalTokenAddress(app, tokName);
       if (globalAddr != null) return { kind: 'global', va: globalAddr, name: tokName };
     }
-    const varKey = resolveVarKeyFromNotes(app, funcAddr, tokName);
-    const isParam = Boolean(tokEl.closest?.('.ui-pseudocode-line.is-sig'));
     let notesKey = `${varKey}`;
     try { notesKey = `${BigInt(funcAddr).toString()}:${varKey}`; } catch { notesKey = `${funcAddr}:${varKey}`; }
     return {
@@ -715,6 +717,14 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
     // The prefilled default left as is is not a custom name.
     if (!initialCustom && nextName === shownName) {
       sheet.close();
+      return;
+    }
+    // Only what the pseudo-C can show: the decompiler applies a variable
+    // name only when it is a plain C identifier (ASCII letters, digits, _ and
+    // $, not a keyword), so anything else would be saved and never seen.
+    if (nextName && !isPseudocodeVarName(nextName)) {
+      toast(text(`「${nextName}」は変数名に使えません。半角英数字・_・$ で、数字以外から始め、C のキーワード以外にしてください。`,
+        `"${nextName}" cannot be a variable name. Use ASCII letters, digits, _ or $, not starting with a digit, and not a C keyword.`));
       return;
     }
     if (nextName && nextName !== shownName && nextName !== (displayName || varKey) && pseudocodeHasIdentifier(nextName)) {
@@ -855,6 +865,34 @@ function currentAddress(app) {
   const region = app.store.get('currentRegion');
   if (!region) return null;
   return region.vmAddr;
+}
+
+/* The targets of the commands and shortcuts, one rule for both. A function
+   screen acts on the function it shows (its route address): following a
+   callee link in pseudo-C opens that function without moving the listing's
+   selection, so the selected row there may still be the previous function.
+   The listing acts on its selected row. */
+function routeFunctionAddress(route) {
+  if (route?.route?.id !== 'function' || route?.params?.address == null) return null;
+  try { return BigInt(route.params.address); } catch { recordFallback('product-base:catch_L6306'); return null; }
+}
+
+export function commandFunctionTarget(app, route) {
+  return routeFunctionAddress(route) ?? currentFunctionAddr(app);
+}
+
+export function commandLineTarget(app, route) {
+  const routeId = route?.route?.id;
+  if (routeId === 'code') {
+    const row = app.viewer?.selectedRow ?? app.store?.get?.('selectedRow');
+    if (row != null && row >= 0 && app.viewer?.rowAddress) {
+      const rowAddr = app.viewer.rowAddress(row);
+      if (rowAddr != null) return rowAddr;
+    }
+    return currentAddress(app) ?? currentFunctionAddr(app);
+  }
+  if (routeId === 'function') return commandFunctionTarget(app, route) ?? currentAddress(app);
+  return currentAddress(app) ?? currentFunctionAddr(app);
 }
 
 function isFileLoading(app) {
@@ -4488,6 +4526,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           // Tapping a global variable shows where else it is used and lets
           // the user open it, next to the occurrence counter.
           tokenActions:(token) => {
+            // A local renamed to a data symbol's name is still that local.
+            for (const name of functionVarNames(app, addr).values()) if (name === token) return null;
             const globalAddr = resolveGlobalTokenAddress(app, token);
             if (globalAddr == null) return null;
             return [
@@ -6513,12 +6553,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'export': requireFile(app, () => exportProjectFromProduct(app)); return true;
       case 'import': requireFile(app, () => importProjectFromProduct(app)); return true;
       case 'interop': requireFile(app, () => app.v6?.openExportInteropModal?.()); return true;
-      case 'type': requireFile(app, () => app.v6?.openTypeEditPopover?.({ va: currentFunctionAddr(app) ?? currentAddress(app) })); return true;
-      case 'slice': requireFile(app, () => app.v6?.openSlicePanel?.({ va: currentAddress(app) ?? currentFunctionAddr(app) })); return true;
-      case 'recover': requireFile(app, () => app.v6?.openManualRecoveryPopover?.({ va: currentFunctionAddr(app) ?? currentAddress(app) })); return true;
+      case 'type': requireFile(app, () => app.v6?.openTypeEditPopover?.({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })); return true;
+      case 'slice': requireFile(app, () => app.v6?.openSlicePanel?.({ va: commandLineTarget(app, router.current) })); return true;
+      case 'recover': requireFile(app, () => app.v6?.openManualRecoveryPopover?.({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })); return true;
       case 'diff': router.navigate('/diff'); return true;
       case 'pseudocode': requireFile(app, () => {
-        const target = currentFunctionAddr(app);
+        const target = commandFunctionTarget(app, router.current);
         if (target != null) router.navigate('/function/' + BigInt(target).toString() + '/pseudocode');
         else toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
       }); return true;
@@ -6539,12 +6579,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'strings': router.navigate('/explorer/strings'); return true;
       case 'functions': router.navigate('/explorer/functions'); return true;
       case 'rename': requireFile(app, () => {
-        const target = currentFunctionAddr(app);
+        const target = commandFunctionTarget(app, router.current);
         if (target != null) showRename(app, target);
         else toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
       }); return true;
       case 'xrefs': requireFile(app, () => {
-        const target = currentAddress(app) ?? currentFunctionAddr(app);
+        const target = commandLineTarget(app, router.current);
         if (target != null) showXrefs(app, target);
         else toast(text('対象のアドレスが見つかりません。', 'No target address selected.'));
       }); return true;
@@ -7514,7 +7554,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       { label: text('プロジェクトを読み込む', 'Import project'), action: () => requireFile(app, () => importProjectFromProduct(app)) },
       ...(app.v6 ? [
         { label: text('相互運用データの書き出し・読み込み (Interop)', 'Export / Import Interop'), action: () => requireFile(app, () => app.v6.openExportInteropModal()) },
-        { label: text('型・署名を編集 (Edit Type)', 'Edit Type'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: currentFunctionAddr(app) ?? currentAddress(app) })) },
+        { label: text('型・署名を編集 (Edit Type)', 'Edit Type'), action: () => requireFile(app, () => app.v6.openTypeEditPopover({ va: commandFunctionTarget(app, router.current) ?? currentAddress(app) })) },
       ] : []),
       '-',
       { label: text('設定', 'Settings'), action: () => router.navigate('/settings') },
@@ -7639,7 +7679,7 @@ export function installProductUI(app, { beforeStart } = {}) {
       event.preventDefault();
       const tokEl = target.closest('.tok-fn-link, .tok-addr-link, [data-entity-kind]');
       const tokName = tokEl.getAttribute('data-tok') || tokEl.textContent?.trim() || '';
-      const tokAddr = symbolAddress(app, tokName) ?? currentFunctionAddr(app) ?? currentAddress(app);
+      const tokAddr = symbolAddress(app, tokName) ?? commandFunctionTarget(app, router.current) ?? currentAddress(app);
       app.v6.openTypeEditPopover({ va: tokAddr, name: tokName, kind: tokEl.getAttribute('data-entity-kind') || 'function' });
       return;
     }
@@ -7659,23 +7699,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     const curRoute = router.current;
     const routeId = curRoute?.route?.id;
     if (routeId !== 'code' && routeId !== 'function') return;
-    const activeFnAddr = () => {
-      if (routeId === 'function' && curRoute?.params?.address) {
-        try { return BigInt(curRoute.params.address); } catch { recordFallback('product-base:catch_L6306'); }
-      }
-      return currentFunctionAddr(app) ?? currentAddress(app);
-    };
-    const activeLineAddr = () => {
-      if (routeId === 'code') {
-        const row = app.viewer?.selectedRow ?? app.store?.get?.('selectedRow');
-        if (row != null && row >= 0 && app.viewer?.rowAddress) {
-          const rowAddr = app.viewer.rowAddress(row);
-          if (rowAddr != null) return rowAddr;
-        }
-        return currentAddress(app) ?? currentFunctionAddr(app);
-      }
-      return activeFnAddr();
-    };
+    const activeFnAddr = () => commandFunctionTarget(app, curRoute) ?? currentAddress(app);
+    const activeLineAddr = () => commandLineTarget(app, curRoute);
     if (key === 'y' && app?.v6) {
       event.preventDefault();
       requireFile(app, () => {
