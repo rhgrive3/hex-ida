@@ -697,6 +697,15 @@ function mapIdentifiers(src, fn) {
   return changed ? out : s;
 }
 
+/** True when `name` is a whole identifier in `src` (outside string/char
+ * literals and comments). */
+export function codeTextHasIdentifier(src, name) {
+  if (!name || !String(src ?? '').includes(name)) return false;
+  let found = false;
+  mapIdentifiers(src, (id) => { if (id === name) found = true; return null; });
+  return found;
+}
+
 /** Apply the user's variable names to identifiers the decompiler left
  * unrenamed, e.g. the `a1_i32` copy that the engine adds for a parameter
  * after it has applied the user's names. Identifiers it already renamed are
@@ -756,6 +765,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const toolbarAddr = h('span', 'ui-toolbar-addr');
   toolbarAddr.hidden = true;
   let currentSelectedAddr = null;
+  /* Each clickable code row's own select action, so a menu opened on a row
+     (right click / long press) can act on that row, not the one selected
+     before. */
+  const rowSelectors = new WeakMap();
   const history = h('div', 'ui-provenance-history');
   const controls = h('div', 'ui-code-toolbar');
   const input = h('input', 'mono');
@@ -1314,6 +1327,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
 
     let preludeShown = false;
     let activePreludeCount = 0;
+    /* The lines on screen, folded preamble included (those rows are plain
+       text, without per-name tokens), for the rename clash check. */
+    let shownLines = [];
+    code._hasIdentifier = (name) => shownLines.some((line) => {
+      const lineText = typeof line === 'string' ? line : line?.text;
+      return typeof lineText === 'string' && codeTextHasIdentifier(lineText, name);
+    });
     const menuPreludeToggle = uiButton('', {
       cls: 'ui-secondary-action',
       pressed: false,
@@ -1335,12 +1355,17 @@ export function createDecompilerProvenanceView(query, options = {}) {
       if (foldBar.classList.contains('in-toolbar')) {
         // Short label in the toolbar; the arrow and aria-expanded carry the state.
         // 「関数前の」 is dropped on narrow phones by CSS so the button fits the row.
+        // The visible words are the accessible name (no aria-label that says
+        // something else); the arrow is decoration.
+        const arrow = h('span', null, preludeShown ? '▾' : '▸');
+        arrow.setAttribute('aria-hidden', 'true');
         foldBar.replaceChildren(
-          `${preludeShown ? '▾' : '▸'} `,
+          arrow,
+          ' ',
           h('span', 'ui-fold-long', text('関数前の', '')),
           text(`定義 ${count}行`, `Preamble ${count}`),
         );
-        foldBar.setAttribute('aria-label', preludeShown ? hideLabel : showLabel);
+        foldBar.removeAttribute('aria-label');
         foldBar.title = (preludeShown ? hideLabel : showLabel) + '\n' + hint;
       } else {
         foldBar.textContent = preludeShown ? hideLabel : showLabel;
@@ -1448,6 +1473,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       rowsByOrig.clear();
       selectedOrigIndices = null;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
+      shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
       syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
@@ -1568,6 +1594,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
             const invokeSelect = () => (semanticIdxs.length > 1
               ? select(() => navigation.selectLines(semanticIdxs))
               : select(() => navigation.selectLine(semanticIdxs[0])));
+            rowSelectors.set(row, invokeSelect);
             row.addEventListener('click', (event) => {
               if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
               const tokEl = event?.target?.closest?.('[data-tok]');
@@ -1582,6 +1609,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
             row.tabIndex = 0;
             row.setAttribute('role', 'button');
             row.classList.add('has-source');
+            rowSelectors.set(row, () => selectSource(primaryOrigIdx, mergedOrigIdxs));
             row.addEventListener('click', (event) => {
               if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
               const tokEl = event?.target?.closest?.('[data-tok]');
@@ -1731,13 +1759,24 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setStringAt: (fn) => { if (setStringAtImpl) setStringAtImpl(fn); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,
-    /** Display toggles as `menu()` items ("✓" marks the ones that are on).
+    /** Select the code row that holds `el` (as a click on it would) and
+     * resolve to its instruction address; null when that row has none. */
+    selectLineAt: async (el) => {
+      const row = el?.closest?.('.ui-pseudocode-line');
+      const run = row && code.contains(row) ? rowSelectors.get(row) : null;
+      if (!run) return null;
+      currentSelectedAddr = null;
+      await run();
+      return currentSelectedAddr;
+    },
+    /** Display toggles as `menu()` checkbox items (`checked` is on/off).
      * The prelude toggle is left out because the fold toggle next to the
      * code does the same thing in place. */
     viewMenuItems: () => viewToggleNodes
       .filter((node) => !node.hidden && node !== menuPreludeToggleRef)
       .map((node) => ({
-        label: (node.getAttribute('aria-pressed') === 'true' ? '✓ ' : '　 ') + String(node.textContent || '').trim(),
+        label: String(node.textContent || '').trim(),
+        checked: node.getAttribute('aria-pressed') === 'true',
         action: () => node.click(),
       })),
     addressLookup: Object.freeze({ input, button:find }),

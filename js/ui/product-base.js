@@ -57,7 +57,7 @@ import { genericEvidenceStatus, ownerEvidence, summaryEvidenceStatus, provenance
 import { uiRoot } from '../ui-root.js';
 import {
   createDecompilerProvenanceView, appendHighlighted, attachTokenHighlight,
-  preludeLength, findSignatureLineIndex,
+  preludeLength, findSignatureLineIndex, codeTextHasIdentifier,
 } from './decompiler-provenance.js';
 
 
@@ -661,10 +661,27 @@ export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
   return null;
 }
 
-function pseudocodeHasIdentifier(name) {
-  if (typeof document === 'undefined' || !name) return false;
-  for (const tok of document.querySelectorAll('.ui-pseudocode [data-tok]')) {
-    if (tok.getAttribute('data-tok') === name) return true;
+/* Whether `name` already names something in the pseudo-C on screen. The
+   provenance view answers from its line texts (the folded preamble is plain
+   text there, with no per-name tokens); other code views from row text. */
+export function pseudocodeHasIdentifier(name, root = typeof document === 'undefined' ? null : document) {
+  if (!root || !name) return false;
+  for (const codeEl of root.querySelectorAll('.ui-pseudocode')) {
+    if (typeof codeEl._hasIdentifier === 'function') {
+      if (codeEl._hasIdentifier(name)) return true;
+      continue;
+    }
+    for (const tok of codeEl.querySelectorAll('[data-tok]')) {
+      if (tok.getAttribute('data-tok') === name) return true;
+    }
+    for (const lineEl of codeEl.querySelectorAll('.ui-pseudocode-line')) {
+      let lineText = '';
+      for (const node of lineEl.childNodes) {
+        if (node.nodeType === 1 && node.classList?.contains('ui-line-note')) continue;
+        lineText += node.textContent || '';
+      }
+      if (codeTextHasIdentifier(lineText, name)) return true;
+    }
   }
   return false;
 }
@@ -763,6 +780,26 @@ function shouldUseTypeRedo(app) {
     return typeRedoTop._seq <= appRedoTop._seq;
   }
   return false;
+}
+
+/**
+ * The function screen's ••• menu, the same on every function tab: AI, then
+ * the edits, then (pseudo-C only) the display toggles under 「表示」.
+ * @param {object} app
+ * @param {bigint} addr function start
+ * @param {{ assistant?: object|null, anchor?: {x:number,y:number}, viewItems?: object[] }} [options]
+ */
+export function functionActionMenuItems(app, addr, { assistant = null, anchor = null, viewItems = [] } = {}) {
+  const name = () => functionName(app, addr);
+  return [
+    ...(assistant ? [askAiMenuItem(assistant, functionAiItems(assistant, { address: addr, name: name() }), anchor)] : []),
+    { label: text('名前を付ける', 'Rename'), action: () => showRename(app, addr) },
+    { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
+    { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, addr, name()) },
+    { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
+    ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
+    ...(viewItems.length ? [{ header: text('表示', 'View') }, ...viewItems] : []),
+  ];
 }
 
 export function makeStarButton(app, addr, name, { cls = 'ui-icon-action ui-star-btn', stopPropagation = false, onToggled = null } = {}) {
@@ -3324,15 +3361,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const pseudoView = activeProvenanceView?.root?.isConnected ? activeProvenanceView : null;
     let viewItems = [];
     try { viewItems = pseudoView?.viewMenuItems?.() || []; } catch { viewItems = []; }
-    menu([
-      ...(assistant ? [askAiMenuItem(assistant, functionAiItems(assistant, { address: addr, name: functionName(app, addr) }), { x: r.left + r.width / 2, y: r.bottom + 4 })] : []),
-      { label: text('名前を付ける', 'Rename'), action: () => showRename(app, addr) },
-      { label: text('メモを書く', 'Comment'), action: () => showComment(app, addr) },
-      { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, addr, functionName(app, addr)) },
-      { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => requireFile(app, () => showPatches(app, addr)) },
-      ...(app.v6?.openManualRecoveryPopover ? [{ label: text('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'), action: () => requireFile(app, () => app.v6.openManualRecoveryPopover({ va: addr })) }] : []),
-      ...(viewItems.length ? [{ header: text('表示', 'View') }, ...viewItems] : []),
-    ], r.left + r.width / 2, r.bottom + 4);
+    menu(functionActionMenuItems(app, addr, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 }, viewItems }), r.left + r.width / 2, r.bottom + 4);
   } }));
   const s = screen(functionName(app, addr), { id: 'function', subtitle: addressText(addr), actions });
   markMission(app, 'open-function', addr);
@@ -3468,6 +3497,23 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     return addr;
   };
   s.root._selectedCodeAddress = selectedPseudocodeAddress;
+  /* Address of the pseudo-C line that holds `el`: selects that line first
+     (as clicking it would), so the action and the highlight agree. */
+  const pseudocodeLineAddressAt = async (el) => {
+    const lineEl = el?.closest?.('.ui-pseudocode-line');
+    if (!lineEl) return null;
+    if (typeof activeProvenanceView?.selectLineAt === 'function') {
+      try {
+        const a = await activeProvenanceView.selectLineAt(lineEl);
+        if (a != null) return BigInt(a);
+      } catch { recordFallback('product-base:slice-line-select'); }
+    }
+    const dataAddr = lineEl.dataset?.addr || lineEl.querySelector?.('[data-addr]')?.getAttribute?.('data-addr');
+    if (dataAddr) {
+      try { return BigInt(dataAddr); } catch { recordFallback('product-base:slice-line-addr'); }
+    }
+    return null;
+  };
   // On touch, names in pseudo-C are not text-selectable (a long press opens
   // their menu instead of iOS word selection), so that menu also offers the
   // whole line for copying.
@@ -3511,11 +3557,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const tokTarget = resolvePseudocodeTokenTarget(app, addr, event.target);
     if (!tokTarget) return;
     event.preventDefault();
+    const menuTarget = event.target;
     if (tokTarget.kind === 'local' || tokTarget.kind === 'param') {
       menu([
         { label: text('変数の名前を変更 (N)', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
         { label: text('変数の型を編集 (Y)', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
-        ...(app.v6?.openSlicePanel ? [{ label: text('データの流れをたどる (Shift+S)', 'Data slice (Shift+S)'), action: () => app.v6.openSlicePanel({ va: selectedPseudocodeAddress() ?? addr, funcVa: addr, varName: tokTarget.displayName }) }] : []),
+        ...(app.v6?.openSlicePanel ? [{ label: text('データの流れをたどる (Shift+S)', 'Data slice (Shift+S)'), action: async () => {
+          // Trace from the line the menu was opened on, not the line that
+          // happened to be selected before.
+          const va = await pseudocodeLineAddressAt(menuTarget);
+          if (disposed) return;
+          app.v6.openSlicePanel({ va: va ?? addr, funcVa: addr, varName: tokTarget.displayName });
+        } }] : []),
         ...touchLineCopyItems(event),
       ], event.clientX, event.clientY);
     } else if (tokTarget.kind === 'global') {
@@ -3768,16 +3821,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       grid.append(recoveredCard.root);
     }
-    const next = card(text('関連ビュー', 'Related views'));
-    for (const [dest, label] of [
-      ['/function/' + addr.toString() + '/pseudocode', text('疑似C', 'Pseudo-C')],
-      ['/code/' + addr.toString(), text('逆アセンブル', 'Disassembly')],
-      ['/function/' + addr.toString() + '/flow', text('制御フロー', 'Control flow')],
-      ['/function/' + addr.toString() + '/calls', text('呼び出し関係', 'Call graph')],
-      ['/function/' + addr.toString() + '/evidence', text('根拠', 'Evidence')],
-      ['/function/' + addr.toString() + '/runtime', text('実行時検証', 'Runtime verification')],
-    ]) next.body.append(listRow({ title: label, onClick: () => router.navigate(dest) }));
-    grid.append(next.root);
+    // No 「関連ビュー」 card: the tab bar above already lists those views.
     content.replaceChildren(grid);
   };
 
@@ -4157,7 +4201,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     activeFindBar = findBar;
     const findBtn = uiButton(text('検索', 'Find'), { cls: 'ui-secondary-action', onClick: () => findBar.open() });
     findBtn.title = text('関数内を検索 (Ctrl+F)', 'Find in function (Ctrl+F)');
-    const cleanToggle = uiButton(text('Clean View', 'Clean View'), {
+    const cleanToggle = uiButton(text('整形表示', 'Clean View'), {
       cls: 'ui-secondary-action',
       pressed: cleanViewOn,
       onClick: () => {
@@ -6615,6 +6659,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
         || item.kind === 'investigate'
         || item.kind === 'ai-ask'
         || item.kind === 'search-strings'
+        || item.kind === 'search-code'
         || item.kind === 'search-all'
         || item.kind === 'no-results-next'
       )
@@ -6624,6 +6669,13 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       li.append(left, right);
       li.addEventListener('mousedown', (event) => { event.preventDefault(); });
       li.addEventListener('click', (event) => {
+        // A row of the previous query (the box has changed since) would open
+        // something the box no longer asks for: bring up the current list.
+        if (resultsAreStale()) {
+          clearTimeout(dropdownTimer);
+          void refreshDropdown();
+          return;
+        }
         openDropdownItem(item, { toCode: event.shiftKey || item.kind === 'address' });
       });
       results.append(li);
@@ -6691,7 +6743,9 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     const serial = ++dropdownSerial;
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
-    if (document.activeElement !== input) return;
+    // Focus left the box (iPad keyboard Done, a programmatic blur): the
+    // previous query's rows must not stay on screen as if they were live.
+    if (document.activeElement !== input) { if (resultsAreStale()) hideResults(); return; }
     const raw = input.value.trim();
     const syncRes = buildOmniboxCandidatesSync(app, input.value, candidateDeps());
     if (syncRes.syncHandled) {
@@ -6702,7 +6756,8 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     dropdownController = controller;
     try {
       const res = await buildOmniboxCandidates(app, input.value, candidateDeps(controller.signal));
-      if (serial !== dropdownSerial || controller.signal.aborted || document.activeElement !== input) return;
+      if (serial !== dropdownSerial || controller.signal.aborted) return;
+      if (document.activeElement !== input) { if (resultsAreStale()) hideResults(); return; }
       renderDropdown(res.items, { autoSelectFirst: res.autoSelectFirst, query: raw });
     } catch (error) {
       if (error?.name === 'AbortError') return;
@@ -6741,6 +6796,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     scheduleDropdown();
   });
   input.addEventListener('focus', () => { scheduleDropdown(); });
+  input.addEventListener('blur', () => { if (resultsAreStale()) hideResults(); });
   input.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape') {
@@ -7065,7 +7121,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     ariaLabel: text('前の画面へ戻る', 'Go back'),
     onClick: () => goBack(),
   });
-  backBtn.title = text('前の画面へ戻る (Alt+← / Esc)', 'Go back (Alt+Left / Esc)');
+  backBtn.title = text('前の画面へ戻る (Alt+← / ⌘[)', 'Go back (Alt+Left / Cmd+[)');
   backBtn.hidden = true;
   bindHistoryMenuTriggers(backBtn, -1);
   const forwardBtn = uiButton('→', {
@@ -7120,8 +7176,8 @@ export function installProductUI(app, { beforeStart } = {}) {
     const backDest = router.backLabel?.() || '';
     const fwdDest = router.forwardLabel?.() || '';
     backBtn.title = backDest
-      ? text(`戻る: ${backDest} (Alt+← / Esc)`, `Back: ${backDest} (Alt+Left / Esc)`)
-      : text('前の画面へ戻る (Alt+← / Esc)', 'Go back (Alt+Left / Esc)');
+      ? text(`戻る: ${backDest} (Alt+← / ⌘[)`, `Back: ${backDest} (Alt+Left / Cmd+[)`)
+      : text('前の画面へ戻る (Alt+← / ⌘[)', 'Go back (Alt+Left / Cmd+[)');
     forwardBtn.title = fwdDest
       ? text(`進む: ${fwdDest} (Alt+→)`, `Forward: ${fwdDest} (Alt+Right)`)
       : text('次の画面へ進む (Alt+→)', 'Go forward (Alt+Right)');

@@ -1,12 +1,10 @@
 import { regionContainingAddress } from '../binary/region-lookup.js';
-import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
+import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
 import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu } from '../ui.js';
-import { showRename, showComment, showPatches } from '../tools.js';
-import { askAiMenuItem, functionAiItems } from '../ai/interaction/contextual.js';
 
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
@@ -333,13 +331,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
     onClick: (e) => {
       const r = e.currentTarget.getBoundingClientRect();
       const assistant = window.__hexAi;
-      menu([
-        ...(assistant ? [askAiMenuItem(assistant, functionAiItems(assistant, { address, name: currentFunctionName(app, address) }), { x: r.left + r.width / 2, y: r.bottom + 4 })] : []),
-        { label: text('ブックマークメモを編集', 'Edit bookmark note'), action: () => editBookmarkNote(app, address, currentFunctionName(app, address)) },
-        { label: text('名前を付ける', 'Rename'), action: () => showRename(app, address) },
-        { label: text('メモを書く', 'Comment'), action: () => showComment(app, address) },
-        { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => showPatches(app, address) },
-      ], r.left + r.width / 2, r.bottom + 4);
+      menu(functionActionMenuItems(app, address, { assistant, anchor: { x: r.left + r.width / 2, y: r.bottom + 4 } }), r.left + r.width / 2, r.bottom + 4);
     },
   }));
   const s = screen(currentFunctionName(app, address), { id:'function', subtitle:addressText(address), actions });

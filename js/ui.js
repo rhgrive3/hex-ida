@@ -564,7 +564,16 @@ export function menu(items, x, y) {
       continue;
     }
     const b = button(noKeys ? stripKeyHint(it.label) : it.label, null, () => { closeMenu(); it.action(); });
-    b.setAttribute('role', 'menuitem');
+    /* 表示の切り替え（オン/オフ）は、見た目の ✓ だけでなく支援技術にも状態を伝える。 */
+    if (typeof it.checked === 'boolean') {
+      b.setAttribute('role', 'menuitemcheckbox');
+      b.setAttribute('aria-checked', String(it.checked));
+      const mark = el('span', 'menu-check', it.checked ? '✓' : '');
+      mark.setAttribute('aria-hidden', 'true');
+      b.prepend(mark);
+    } else {
+      b.setAttribute('role', 'menuitem');
+    }
     /* まだ押せないものは、消さずに「今は押せない」と見せる（項目が動くと迷うため）。 */
     if (it.disabled) { b.disabled = true; b.classList.add('is-disabled'); }
     m.append(b);

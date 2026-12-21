@@ -415,7 +415,10 @@ export function tabs(items, active, onChange, { orientation = 'horizontal', labe
     b.tabIndex = selected ? 0 : -1;
     if (item.disabled) b.disabled = true;
     if (item.tabId || panelId) b.id = String(item.tabId || `${panelId}-${item.id}-tab`);
-    if (item.panelId || panelId) b.setAttribute('aria-controls', String(item.panelId || panelId));
+    /* A tab with `route` opens another screen instead of a panel here, so it
+       controls no panel and is never activated by arrow keys alone. */
+    if (item.route) b.dataset.route = String(item.route);
+    else if (item.panelId || panelId) b.setAttribute('aria-controls', String(item.panelId || panelId));
     buttons.push(b);
     root.append(b);
   }
@@ -432,7 +435,10 @@ export function tabs(items, active, onChange, { orientation = 'horizontal', labe
     else if (event.key === nextKey) target = nextEnabled(buttons, current, 1);
     if (target == null || target < 0) return;
     event.preventDefault();
-    activate(target);
+    // Manual activation for a tab that leaves this screen: arrows only move
+    // focus there; Enter/Space or a click opens it.
+    if (items[target]?.route) buttons[target].focus({ preventScroll: true });
+    else activate(target);
   });
   return scrollStrip(root);
 }

@@ -1223,6 +1223,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/review-fixes-ui.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/evidence-calib-hygiene.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
