@@ -186,6 +186,7 @@ const HEX_STATIC_INTRINSIC_DEFS = Object.freeze(new Map([
   ['ctz64', 'static inline uint64_t ctz64(uint64_t v) { return v ? __builtin_ctzll(v) : 64ULL; }'],
   ['popcnt', 'static inline uint64_t popcnt(uint64_t v) { return __builtin_popcountll(v); }'],
   ['hex_f64_to_u64', 'static inline uint64_t hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
+  ['__hex_f32_to_u32', 'static inline uint32_t __hex_f32_to_u32(float v) { union { float f; uint32_t u; } x; x.f = v; return x.u; }'],
   ['__hex_f64_to_u64', 'static inline uint64_t __hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
 ]));
 

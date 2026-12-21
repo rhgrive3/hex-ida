@@ -153,8 +153,8 @@
         "tools/validation/machine-effects/x86-long64-system-denominator.mjs",
         "tools/validation/stage2/build-profile-denominator-inventory.mjs"
       ],
-      "inventoryHash": "stage2-denominator-inventory:4e69152b25d8062c4d0320882961b965",
-      "lockHash": "stage2-denominator-item:800b043e57087f13c5de0301820b9380"
+      "inventoryHash": "stage2-denominator-inventory:649dca0a6c263afa1f36124f615cdb9f",
+      "lockHash": "stage2-denominator-item:4a4eacc50173e415bf90c1848f38c442"
     },
     "S2-A7-NATIVE": {
       "id": "stage2-denominator:S2-A7-NATIVE:v1",
@@ -626,5 +626,5 @@
       "lockHash": "stage2-denominator-item:ce99df2bf56d59d53ab8a7c7cdc9ee80"
     }
   },
-  "lockHash": "stage2-denominator-lock:6f943b029f69282ce4b59c918fee4c27"
+  "lockHash": "stage2-denominator-lock:b2956d261077f9cf9614f7f58a2ef1a4"
 }

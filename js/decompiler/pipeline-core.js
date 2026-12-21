@@ -2167,7 +2167,7 @@ function buildValueRaw(v, state, flags = {}) {
   const ordered = state.orderedMaterializations?.get(v.id);
   if (ordered && ordered.value === v && ordered.definition === v.def) {
     return expr.variable(ordered.name, v.bits || 64, signedFor(state, v), origin(v.def, v),
-      { ssaId:v.id, orderedMemoryObservation:true });
+      { ssaId:v.id, orderedMemoryObservation:ordered.definition.op === 'load' });
   }
   const memoKey = exprMemoKey(v, flags);
   if (state.expressionMemo.has(memoKey)) return state.expressionMemo.get(memoKey);

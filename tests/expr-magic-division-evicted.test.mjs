@@ -4,6 +4,7 @@ import test from 'node:test';
 import '../js/words.js';
 import { buildSemanticModel } from '../js/blocks.js';
 import { buildValues, diagnoseDirectSignedDivision, render } from '../js/expr.js';
+import { decompile as decompileMain, decompiledText as mainText } from '../js/decompile-base.js';
 import { decompile as decompileLegacy, decompiledText } from '../js/decompile-legacy.js';
 
 function modelOf(lines) {
@@ -824,6 +825,78 @@ test('ARM64 vector reduction keeps its three inputs, byte offset and register bi
   const zero = decompiledText(decompileLegacy(model, { addr:0x100000n, name:'reduce_bytes' }));
   assert.match(zero, /v1 = v0;/);
   assert.doesNotMatch(zero, /<< 128/);
+});
+
+// REG-ARM64-EOR3: unlike the legacy printer, the main engine must carry
+// the complete vector through SSA, the v1 projection and the C emitter.
+test('ARM64 EOR3 preserves both halves in the main semantic decompiler', () => {
+  const loads = [['ldr q0, [x0]', 0x3dc00000], ['ldr q2, [x1]', 0x3dc00022], ['ldr q3, [x2]', 0x3dc00043]];
+  const eor3 = ['eor3 v0.16b, v2.16b, v0.16b, v3.16b', 0xce000c40];
+  const ret = ['ret', 0xd65f03c0];
+  const fold = offset => [
+    ['ext v1.16b, v0.16b, v0.16b, #' + offset, 0x6e000001 + (offset << 11)],
+    ['eor v0.8b, v0.8b, v1.8b', 0x2e211c00], ['fmov x0, d0', 0x9e660000], ret,
+  ];
+  function check(rows) {
+    const model = modelOf(rows.map(([text]) => text));
+    model.instructions.forEach((inst, i) => { inst.word = rows[i][1]; });
+    const out = decompileMain(model, { addr:0x100000n, name:'combine' });
+    assert.equal(out.semantic, true);
+    assert.ok(!out.legacyFallback);
+    assert.equal(out.ctx.unknownInstructions, 0);
+    const ops = out.ir.instructions.filter(inst => inst.row === rows.findIndex(([text]) => text.startsWith('eor3 ')));
+    assert.ok(!ops.some(inst => inst.op === 'clobber'));
+    assert.deepEqual(ops.filter(inst => inst.op === 'bin').map(inst => [inst.sub, inst.dst.bits]),
+      [['xor', 128], ['xor', 128]]);
+    const code = mainText(out);
+    assert.doesNotMatch(code, /__asm|<< 128|>> 128|\.\.\./);
+    return code;
+  }
+  const memory = check([...loads, eor3, ...fold(8)]);
+  assert.match(memory, /uint128 vec_\d+;/);
+  assert.match(memory, /a2.*\^.*a1.*\^.*a3/);
+  assert.match(memory, />> 64.*\|.*<< 64/);
+  assert.doesNotMatch(memory, /double|float/);
+  const live = check([eor3, ...fold(8)]);
+  assert.match(live, /uint128 a1, .*uint128 a3, uint128 a4/);
+  assert.match(live, /a3 \^ a1.*\^ a4/);
+  const store = check([...loads, eor3, ['str q0, [x3]', 0x3d800060], ret]);
+  assert.match(store, /\*\(uint128 \*\).*a4.* = vec_\d+;/);
+  // #10106: V views of 1, 2, 4 and 8 bytes are integer bit patterns.
+  // In particular, storing 1 through D0 must not produce the bits of 1.0.
+  for (const [view, bits, load, save] of [
+    ['b', 8, 0x3d400000, 0x3d000060], ['h', 16, 0x7d400000, 0x7d000060],
+    ['s', 32, 0xbd400000, 0xbd000060], ['d', 64, 0xfd400000, 0xfd000060],
+  ]) {
+    const narrow = check([
+      [`ldr ${view}0, [x0]`, load], [`ldr ${view}2, [x1]`, load + 34], [`ldr ${view}3, [x2]`, load + 67],
+      eor3, [`str ${view}0, [x3]`, save], ret,
+    ]);
+    assert.doesNotMatch(narrow, /double|float|__hex_f/);
+    assert.equal(narrow.split(`*(uint${bits} *)`).length - 1, 4, narrow);
+    assert.match(narrow, /a4.* = vec_\d+;/);
+  }
+  // A prior store must copy the same bits. A concurrent FP use must
+  // instead see the original floating value, from a single memory read.
+  for (const [view, bits, load, save, add] of [
+    ['s', 32, 0xbd400000, 0xbd000080, 0x1e242803],
+    ['d', 64, 0xfd400000, 0xfd000080, 0x1e642803],
+  ]) {
+    const read = [`ldr ${view}0, [x0]`, load];
+    const copy = check([read, [`str ${view}0, [x4]`, save], ...loads.slice(1), eor3,
+      ['str q0, [x3]', 0x3d800060], ret]);
+    assert.doesNotMatch(copy, /double|float/);
+    assert.equal(copy.split(`*(uint${bits} *)`).length - 1, 2, copy);
+    const mixed = check([read, ...loads.slice(1), ['eor3 v5.16b, v2.16b, v0.16b, v3.16b', 0xce000c45],
+      [`fadd ${view}3, ${view}0, ${view}4`, add], ['str q5, [x3]', 0x3d800065],
+      [`str ${view}3, [x4]`, save + 3], ret]);
+    const binding = mixed.match(/(load_\d+) = \*\((?:float|double) \*\).*a1\)/)?.[1];
+    assert.ok(binding, mixed);
+    assert.equal(mixed.split(binding + ' = ').length - 1, 1, mixed);
+    assert.ok(mixed.includes(`__hex_f${bits}_to_u${bits}(${binding})`), mixed);
+    assert.ok(mixed.includes(`= ${binding} + `), mixed);
+  }
+  assert.doesNotMatch(check([...loads, eor3, ...fold(0)]), /<<|>>/);
 });
 
 test('REG-ARM64-VECTOR-BYTES: ADDS loop tests the updated counter only once', () => {

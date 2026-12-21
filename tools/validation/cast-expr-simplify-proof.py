@@ -567,6 +567,21 @@ def prove_vector_byte_ops():
         )
         checks.append((f"ext_{shift}", inputs +
                        f"(assert (distinct ((_ extract {127+shift} {shift}) (concat m n)) {projected}))"))
+    # REG-ARM64-EOR3 also projects EXT .8B and B[0] insertion into
+    # a nonzero destination. Check preservation of the complete upper part.
+    for shift in range(0, 64, 8):
+        projected = "lo" if not shift else (
+            f"(bvor (bvlshr lo (_ bv{shift} 64)) (bvshl hi (_ bv{64-shift} 64)))"
+        )
+        checks.append((f"ext64_{shift}", inputs + f"""
+(define-fun lo () (_ BitVec 64) ((_ extract 63 0) n))
+(define-fun hi () (_ BitVec 64) ((_ extract 63 0) m))
+(assert (distinct ((_ extract {63+shift} {shift}) (concat hi lo)) {projected}))
+"""))
+    checks.append(("insert_byte_zero", inputs + """
+(assert (distinct (concat ((_ extract 127 8) m) ((_ extract 7 0) n))
+                  (bvor (bvand m (bvnot (_ bv255 128))) (bvand n (_ bv255 128)))))
+"""))
     checks.append(("eor3", inputs + """
 (assert (distinct (bvxor n (bvxor m a)) (bvxor (bvxor n m) a)))
 """))

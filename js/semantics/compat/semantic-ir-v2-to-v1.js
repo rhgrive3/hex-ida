@@ -851,6 +851,60 @@ function addComparisonCarriers(ir, values, valuesById) {
   return byNodeId;
 }
 
+// REG-ARM64-EOR3 (#10106, expr-magic-division-evicted.test.mjs).
+// LDR S/D -> EOR3 -> STR S/D transports raw low bits. A numeric float
+// conversion on either side changes e.g. 0x00000001 into 0x3f800000.
+// Follow only explicit bit views. Arithmetic and FP conversions stop the walk.
+function markVectorBitMemory(instructions) {
+  function producer(value) {
+    const seen = new Set();
+    while (value?.def?.op === V1_OP.MOV && !seen.has(value) &&
+        [null, 'trunc', 'zext'].includes(value.def.sub) && value.def.args.length === 1) {
+      seen.add(value);
+      value = value.def.args[0]?.value;
+    }
+    return value?.def;
+  }
+  function vectorOperation(inst) {
+    return inst?.extra?.compatSource === 'vector-bits' ||
+      (inst?.op === V1_OP.BIN && inst.sub === 'xor' && inst.dst?.bits === 128 &&
+        inst.extra?.attributes?.machineEffects?.operationMetadata?.vectorBitOp === 'xor3');
+  }
+  function mark(inst) {
+    if (![1, 2, 4, 8].includes(inst.extra?.size)) return;
+    inst.extra.float = false;
+    inst.extra.vectorBits = true;
+  }
+  // #10106: a single load can also supply a floating-point operation.
+  // Preserve its FP binding and reinterpret the bits at vector uses only.
+  const fpLoads = new Set();
+  for (const inst of instructions) {
+    if (!inst.extra?.float || inst.op === V1_OP.LOAD || inst.op === V1_OP.STORE || vectorOperation(inst)) continue;
+    for (const arg of inst.args) {
+      const load = producer(arg.value);
+      if (load?.op === V1_OP.LOAD && load.extra?.float) fpLoads.add(load);
+    }
+  }
+  for (const inst of instructions) {
+    if (vectorOperation(inst)) {
+      for (const [index, arg] of inst.args.entries()) {
+        const load = producer(arg.value);
+        if (load?.op !== V1_OP.LOAD || load.dst?.machineType?.kind !== 'bitvector') continue;
+        if (fpLoads.has(load) && [32, 64].includes(load.dst.bits)) {
+          (inst.extra.vectorFloatInputs ??= [0, 0])[index] = load.dst.bits;
+        } else mark(load);
+      }
+    }
+  }
+  // A copy may precede the XOR. Decide store types only once all loads
+  // are classified, including direct copies of an input (#10106).
+  for (const inst of instructions) {
+    if (inst.op !== V1_OP.STORE || inst.args.length !== 1) continue;
+    const source = producer(inst.args[0].value);
+    if (vectorOperation(source) || (source?.op === V1_OP.LOAD && source.extra?.vectorBits)) mark(inst);
+  }
+}
+
 /**
  * Semantic IR v2 -> legacy Semantic IR v1 compatibility projection.
  *
@@ -892,6 +946,14 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   if (ssa && ssa.functionId !== ir.functionId) throw new TypeError('semantic-v2-v1-compat-ssa-function-mismatch');
   if (memorySsa && memorySsa.functionId !== ir.functionId) throw new TypeError('semantic-v2-v1-compat-memoryssa-function-mismatch');
 
+  // REG-ARM64-EOR3 (#10106): older functions may still rely on opaque
+  // vector intrinsics. Only opt in for the newly supported reduction.
+  // Its accumulator and tail can be on distinct control-flow paths.
+  const vectorXor = ir.nodes.some(n => {
+    const meta = n.attributes?.machineEffects?.operationMetadata;
+    return n.kind === 'binary' && n.operator === 'xor' &&
+      meta?.vectorBitOp === 'xor3' && meta.vectorResult === true;
+  });
   const nodeById = new Map(ir.nodes.map((node) => [node.id, node]));
   const semanticValueById = new Map(ir.values.map((value) => [value.id, value]));
   const producerByValueId = new Map();
@@ -1041,6 +1103,7 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
       if (!node) continue;
       const row = rowForNode(node, fallbackRow++, options);
       const instructions = projectNode(node, {
+        vectorXor,
         blockIndex: block.index,
         row,
         values,
@@ -1102,6 +1165,7 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   }
   attachAbiProjectedArguments(projected, ir, valuesById, blockIndexById, options);
   finalizeLegacyProjection(projected, constantObserver, stateObserver);
+  if (vectorXor) markVectorBitMemory(projected.instructions);
   populateLegacyArguments(projected);
   projected.memorySafety = memorySafetySummary(projected);
   // `defUse` is deliberately not attached: the def-use index is the projected

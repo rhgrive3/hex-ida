@@ -1132,6 +1132,13 @@ export function inferSemanticTypes(ir, model, opts = {}) {
         continue;
       }
       let t = values.get(pickedVal.id) || { name:'unknown', confidence:0.2 };
+      // REG-ARM64-EOR3 (arm64-simd-core.test.mjs): reading Vn.16B
+      // observes all 128 bits, including a high half later used by EXT.
+      if (pickedVal.bits === 128 && pickedVal.uses?.some(use =>
+          use.extra?.attributes?.machineEffects?.operationMetadata?.vectorBitOp === 'xor3' &&
+          use.dst?.bits === 128)) {
+        t = { ...t, name:'uint128', kind:'integer', bits:128, signed:false };
+      }
       if (t.name === 'unknown') {
         if (pickedReg.startsWith('s') || ptFp?.type === 'float') t = { ...t, name: 'float', kind: 'float', bits: 32 };
         else if (pickedReg.startsWith('d') || ptFp?.type === 'double') t = { ...t, name: 'double', kind: 'float', bits: 64 };
