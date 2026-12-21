@@ -721,6 +721,16 @@
   background: var(--ui-accent-soft);
   color: var(--ui-accent-strong);
 }
+/* Rows of the previous query, kept on screen until the new list arrives
+   (no blink per key): dimmed and not pickable, so they don't read as live. */
+.product-ui-ready .ui-command-results[data-stale="true"] .ui-command-result {
+  opacity: 0.45;
+  cursor: progress;
+}
+.product-ui-ready .ui-command-results[data-stale="true"] .ui-command-result:hover {
+  background: transparent;
+  color: inherit;
+}
 .product-ui-ready .ui-command-result-main {
   display: inline-flex;
   align-items: center;

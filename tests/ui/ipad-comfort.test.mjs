@@ -234,16 +234,20 @@ test('display toggles move into the host menu as 「整形表示」 etc., withou
     assert.equal(view.foldBar.classList.contains('in-toolbar'), true);
     assert.equal(view.root.children.includes(view.foldBar), false);
     assert.equal(view.foldBar.textContent, '▸ 関数前の定義 1行');
-    assert.match(view.foldBar.getAttribute('aria-label'), /関数前の定義（1 行）を表示/);
+    // The accessible name is the visible label (no aria-label that differs);
+    // the long wording stays in the tooltip.
+    assert.equal(view.foldBar.getAttribute('aria-label'), null);
+    assert.match(view.foldBar.title, /関数前の定義（1 行）を表示/);
     const items = view.viewMenuItems();
     const labels = items.map((it) => it.label.trim());
     assert.ok(labels.some((l) => /整形表示/.test(l)), labels.join(','));
     assert.ok(labels.every((l) => !/Clean View/.test(l)));
     assert.ok(labels.every((l) => !/関数前の定義/.test(l)), 'the prelude toggle stays on the fold bar only');
     const clean = items.find((it) => /整形表示/.test(it.label));
-    assert.match(clean.label, /^✓/);
+    // On/off is carried as `checked` (menu() shows ✓ and sets aria-checked).
+    assert.equal(clean.checked, true);
     clean.action();
-    assert.doesNotMatch(view.viewMenuItems().find((it) => /整形表示/.test(it.label)).label, /^✓/);
+    assert.equal(view.viewMenuItems().find((it) => /整形表示/.test(it.label)).checked, false);
     ac.abort();
     view.destroy();
   } finally {

@@ -96,6 +96,8 @@ async function audit(page, label) {
     const unlinkedTabs = [...document.querySelectorAll('.ui-tabs [role="tab"]')].filter((tab) => {
       const panel = document.getElementById(tab.getAttribute('aria-controls'));
       const group = tab.closest('[role="tablist"]');
+      // A tab that opens another screen (data-route) controls no panel here.
+      if (tab.dataset.route) return !group?.getAttribute('aria-label') || !tab.id || tab.hasAttribute('aria-controls');
       return !group?.getAttribute('aria-label') || !tab.id || panel?.getAttribute('role') !== 'tabpanel'
         || (tab.getAttribute('aria-selected') === 'true' && panel.getAttribute('aria-labelledby') !== tab.id);
     }).map((tab) => tab.textContent.trim());

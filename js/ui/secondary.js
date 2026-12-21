@@ -246,7 +246,7 @@ function renderHelp(app, router) {
   const shortcutRows = list();
   const shortcutItems = [
     ['Ctrl/Cmd+K · / · G', '検索 / ジャンプを開く', 'Open search / Jump to address'],
-    ['Esc · Alt+←/→ · ⌘[/]', '戻る / 履歴を前後移動', 'Back / Navigate history'],
+    ['Alt+←/→ · ⌘[/]', '戻る / 進む', 'Back / Forward'],
     ['N', '名前を付ける（リネーム）', 'Rename function or symbol'],
     [';', 'メモを追加・編集', 'Add or edit comment'],
     ['X', '参照元を見る（関数では「呼び出し」タブ）', 'Show cross-references (the Calls tab for a function)'],
