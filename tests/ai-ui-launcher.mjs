@@ -34,7 +34,7 @@ await run(async ({ browser }) => {
         label: launcher.getAttribute('aria-label') || '',
         controls: launcher.getAttribute('aria-controls'),
         tag: launcher.tagName,
-        rect: { w: rect.width, h: rect.height, right: rect.right, bottom: rect.bottom },
+        rect: { w: rect.width, h: rect.height, left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
         panelHidden: panel.hidden,
         nav: [...document.querySelectorAll('.ui-bottom-nav .ui-nav-item')]
           .map((node) => node.getBoundingClientRect().toJSON()),
@@ -42,11 +42,16 @@ await run(async ({ browser }) => {
     });
     check(`${name}: launcher is a real button with a name`, closed.tag === 'BUTTON' && closed.label.length > 0 && closed.controls === 'ai-panel');
     check(`${name}: launcher is a 44px+ target inside the viewport`,
-      closed.rect.w >= 44 && closed.rect.h >= 44 && closed.rect.right <= width + 1 && closed.rect.bottom <= height + 1,
+      closed.rect.w >= 44 && closed.rect.h >= 44 && closed.rect.left >= -1 && closed.rect.top >= -1 && closed.rect.right <= width + 1 && closed.rect.bottom <= height + 1,
       JSON.stringify(closed.rect));
     check(`${name}: the panel is closed until asked for`, closed.panelHidden === true && closed.expanded === 'false');
-    const overlapsNav = closed.nav.some((item) => !(item.right < width - 48 - 8 || item.top > closed.rect.bottom || item.bottom < closed.rect.top));
-    check(`${name}: launcher does not sit on top of the primary navigation`, !overlapsNav || width >= 900, JSON.stringify(closed.nav.slice(-1)));
+    // A touch launcher is a sibling of the route buttons. Compare actual
+    // rectangles on both axes, including the side rail and wide layouts.
+    const overlapsNav = closed.nav.filter((item) =>
+      Math.min(item.right, closed.rect.right) > Math.max(item.left, closed.rect.left)
+      && Math.min(item.bottom, closed.rect.bottom) > Math.max(item.top, closed.rect.top));
+    check(`${name}: launcher does not sit on top of the primary navigation`, overlapsNav.length === 0,
+      JSON.stringify({ launcher: closed.rect, overlapsNav }));
 
     await page.click('#ai-launcher');
     await waitForLayoutReady(page, '#ai-panel', expectedLayout);
