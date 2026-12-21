@@ -1,23 +1,23 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-21T05:19:06.000Z",
-  "baseCommit": "302c3b876109",
+  "generatedAt": "2026-12-21T07:20:20.000Z",
+  "baseCommit": "ec38e409c7c6",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "51083b5534d3f5780d12a8558531ccad1eda11fa360e082f7b410518be5166bb",
+    "sourceFingerprint": "6418f5b8cf267b8caa4b8af7d3e1ff45aba0d2fdc3daf871285eba8b0ad6c6cf",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "04d16290a096d71b4d09d72f97d48d684b7ba824",
       "js/core/hex-engine-wasm.js": "b219f5525bbba61ff6f414c94520e9b02f435ff5",
-      "userscript/hex.user.template.js": "86c614c0a6a21a06578684948e884233cd7108be",
-      "userscript/release-version.json": "61f3ccdb8c10bfaa3989786965393ec96b7acfcf"
+      "userscript/hex.user.template.js": "9f274296b434758297addb2a9ff7121deed524d8",
+      "userscript/release-version.json": "ef0cec0fc24f7c052588d652989063b194211191"
     }
   },
   "summary": {
     "totalFiles": 1216,
-    "totalLines": 596840,
-    "totalFunctions": 15798,
+    "totalLines": 597052,
+    "totalFunctions": 15801,
     "totalClasses": 319,
-    "totalConstants": 7492,
+    "totalConstants": 7493,
     "totalExports": 7260,
     "totalGlobals": 227,
     "parseErrors": 0,
@@ -114,7 +114,7 @@
       },
       "decompiler": {
         "files": 102,
-        "lines": 108386,
+        "lines": 108435,
         "functions": 2326,
         "classes": 10
       },
@@ -216,8 +216,8 @@
       },
       "semantics": {
         "files": 36,
-        "lines": 22123,
-        "functions": 772,
+        "lines": 22239,
+        "functions": 774,
         "classes": 6
       },
       "signature": {
@@ -234,8 +234,8 @@
       },
       "targets": {
         "files": 103,
-        "lines": 40624,
-        "functions": 1499,
+        "lines": 40671,
+        "functions": 1500,
         "classes": 5
       },
       "trace": {
@@ -24091,7 +24091,7 @@
       "path": "js/decompiler/c-output-closure.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 5933,
+      "lines": 5934,
       "dependencies": [
         "js/core/standard-c-headers.js",
         "js/decompiler/ast/nodes.js",
@@ -29689,7 +29689,7 @@
       "path": "js/decompiler/semantic-core.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 5928,
+      "lines": 5969,
       "dependencies": [
         "js/apple/runtime.js",
         "js/controlflow.js",
@@ -30244,7 +30244,7 @@
       "path": "js/decompiler/type-recovery.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 1420,
+      "lines": 1427,
       "dependencies": [
         "js/decompiler/call-prototypes.js",
         "js/decompiler/cxx-evidence.js",
@@ -42736,7 +42736,7 @@
       "path": "js/semantics/compat/semantic-ir-v2-to-v1-nodes.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 1697,
+      "lines": 1749,
       "dependencies": [
         "js/core/identity/origin.js",
         "js/semantics/compat/semantic-ir-v2-to-v1-address.js",
@@ -42783,9 +42783,10 @@
         "intrinsicDeclaresSideEffects",
         "deterministicIntrinsicProjection",
         "projectLegacyAddressWithTruncView",
+        "projectVectorBits",
         "scalarFpIntrinsicProjection",
         "appendComparisonInstruction",
-        "createAddWithCarryEmitter",
+        "createDerivedEmitter",
         "appendAddWithCarryResults",
         "projectNode"
       ],
@@ -42815,7 +42816,7 @@
       "path": "js/semantics/compat/semantic-ir-v2-to-v1.js",
       "group": "semantics",
       "sourceType": "module",
-      "lines": 1127,
+      "lines": 1191,
       "dependencies": [
         "js/core/identity/live-data.js",
         "js/semantics/compat/legacy-value-ranges.js",
@@ -42868,6 +42869,7 @@
         "attachAbiProjectedArguments",
         "populateLegacyArguments",
         "addComparisonCarriers",
+        "markVectorBitMemory",
         "projectSemanticIrV2ToLegacyV1"
       ],
       "classes": [],
@@ -48664,7 +48666,7 @@
       "path": "js/targets/architecture/arm64/effects/dispatcher.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 1032,
+      "lines": 1035,
       "dependencies": [
         "js/targets/architecture/arm64/effects/bti-guard-state.js",
         "js/targets/architecture/arm64/effects/common.js",
@@ -49313,10 +49315,11 @@
       "path": "js/targets/architecture/arm64/effects/simd.js",
       "group": "targets",
       "sourceType": "module",
-      "lines": 1186,
+      "lines": 1230,
       "dependencies": [
         "js/semantics/effects/index.js",
-        "js/targets/architecture/arm64/effects/common.js"
+        "js/targets/architecture/arm64/effects/common.js",
+        "js/targets/architecture/arm64/encoding-word.js"
       ],
       "functions": [
         "mnemonicOf",
@@ -49366,6 +49369,7 @@
         "vectorImmediate",
         "logicalImmediate",
         "vectorShape",
+        "eor3Effects",
         "genericForm",
         "genericVectorIntrinsic",
         "scalarSimdEffects",
@@ -49397,6 +49401,7 @@
         "ARM64_SIMD_EFFECT_MNEMONICS",
         "ARR_INT_FULL",
         "ARR_INT_NO_D",
+        "ARR_EOR3",
         "ARR_BITWISE",
         "ARR_REV64",
         "ARR_FP",
