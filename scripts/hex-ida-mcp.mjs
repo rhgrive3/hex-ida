@@ -32,6 +32,7 @@ import { Store } from '../js/state.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { EMPTY_NOTES } from '../js/names.js';
 import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../js/analysis/query/index.js';
+import { hasOnlyLocalStackAccess } from '../js/analysis/query/app-adapter.js';
 
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 export const MAX_HEADER_BYTES = 16 * 1024;
@@ -518,6 +519,7 @@ async function displayCallPairs(code, lines, session, query, snapshot) {
     const [out, input] = await Promise.all(targets.map(async t => (await query.function(snapshot,t))?.value?.model));
     if (!out || !input || out.truncated || input.truncated || out.startAddress !== targets[0] ||
         input.startAddress !== targets[1] || input.argRegs?.length !== 1 || input.argRegs[0] !== 0 ||
+        !hasOnlyLocalStackAccess(input.instructions) ||
         out.facts?.setsReturnValue !== true || out.instructions.some(x => x.isCall || x.unknownMnemonic) ||
         input.instructions.some(x => x.unknownMnemonic || x.reads?.some(r => /^v[0-7]$/.test(r)))) continue;
     // A write on just one path is insufficient. Require a final X0

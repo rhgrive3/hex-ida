@@ -548,6 +548,43 @@ def prove_adds_projection(lines):
     print("ADDS GE/LT: both emitted signed predicates proved")
 
 
+def prove_vector_byte_ops():
+    # REG-ARM64-VECTOR-BYTES. EXT extracts a window from Vm:Vn. The
+    # printer uses unsigned shifts and handles zero without a shift.
+    inputs = """
+(declare-const n (_ BitVec 128))
+(declare-const m (_ BitVec 128))
+(declare-const a (_ BitVec 128))
+"""
+    checks = []
+    for shift in range(0, 128, 8):
+        projected = "n" if not shift else (
+            f"(bvor (bvlshr n (_ bv{shift} 128)) (bvshl m (_ bv{128-shift} 128)))"
+        )
+        checks.append((f"ext_{shift}", inputs +
+                       f"(assert (distinct ((_ extract {127+shift} {shift}) (concat m n)) {projected}))"))
+    checks.append(("eor3", inputs + """
+(assert (distinct (bvxor n (bvxor m a)) (bvxor (bvxor n m) a)))
+"""))
+    checks.append(("fmov_eor", inputs + """
+(assert (distinct ((_ extract 63 0) (bvxor n m))
+                  (bvxor ((_ extract 63 0) n) ((_ extract 63 0) m))))
+"""))
+    checks.append(("insert_after_zero", inputs + """
+(assert (distinct (concat (_ bv0 120) ((_ extract 7 0) n)) (bvand n (_ bv255 128))))
+"""))
+    for width in (32, 64):
+        checks.append((f"adds_z_{width}", inputs + f"""
+(define-fun sum () (_ BitVec 128) (bvadd n m))
+(assert (distinct (= ((_ extract {width-1} 0) sum) (_ bv0 {width}))
+                  (= (bvadd ((_ extract {width-1} 0) n) ((_ extract {width-1} 0) m)) (_ bv0 {width}))))
+"""))
+    for (label, _), result in zip(checks, run_z3_batch(checks), strict=True):
+        if result != "unsat":
+            raise AssertionError(f"ARM64 byte reduction {label}: {result}")
+    print(f"ARM64 vector byte reduction: {len(checks)} whole-domain UNSAT")
+
+
 def prove_ccmp_projection(observations):
     # Independent A64 ConditionHolds; NZCV = N:8 Z:4 C:2 V:1. Check
     # every actual display predicate, including fallback=1/0 and inversion
@@ -641,6 +678,7 @@ def main() -> int:
     # ------------------------------------------------------------------
     cast_obs, sext_obs, negoff_obs, ccmp_obs = run_production_probe()
     prove_ccmp_projection(ccmp_obs)
+    prove_vector_byte_ops()
     if len(cast_obs) != 1000:
         raise AssertionError(f"Expected 1000 cast observations from production CPrinter, got {len(cast_obs)}")
 

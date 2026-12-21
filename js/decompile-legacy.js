@@ -2229,7 +2229,7 @@ function parseFlagProducer(p, ctx) {
   const widthOp = a || pOps[0];
   const bits = widthOp && widthOp.k === 'reg' && widthOp.bits === 32 ? 32 : 64;
   let inPlaceDst = null;
-  if (b === 'subs' && pOps[0] && pOps[1]) {
+  if ((b === 'subs' || b === 'adds') && pOps[0] && pOps[1]) {
     const dstReg = regOf(pOps[0]);
     const srcReg = regOf(pOps[1]);
     if (dstReg && dstReg !== 'zr' && dstReg === srcReg) {
@@ -2484,6 +2484,8 @@ function condText(cond, ctx) {
       const sTy = cond.cmp.bits === 32 ? 'int32' : 'int64';
       const uSum = '((' + uTy + ')(' + cond.cmp.left + ') + (' + uTy + ')(' + cond.cmp.right + '))';
       if (cond.cc === 'eq' || cond.cc === 'ne') {
+        // Test the materialized result, not a second increment of it.
+        if (cond.cmp.inPlaceDst) return '(' + uTy + ')(' + cond.cmp.inPlaceDst + ') ' + op + ' 0';
         return sum + ' ' + op + ' 0';
       }
       if (cond.cc === 'lt' || cond.cc === 'le' || cond.cc === 'gt' || cond.cc === 'ge') {
@@ -3093,6 +3095,26 @@ function statementFor(insn, ctx, node, state) {
    *       ↓
    *   x8 = x8 / 100;          （ほかの 5 行は、誰も使わない中間値なので消える）
    */
+  // REG-ARM64-VECTOR-BYTES: these operations use integer register bits.
+  // Keep the assignment at its own row, including when Rd aliases a source.
+  const word = insn.word >>> 0;
+  const xor3 = base === 'eor3' && ((word & 0xffe08000) >>> 0) === 0xce000000;
+  const extract = base === 'ext' && (word & 0xffe08400) === 0x6e000000;
+  if (xor3 || extract) {
+    const reg = shift => 'v' + ((word >>> shift) & 31);
+    const dst = reg(0), first = reg(5), second = reg(16);
+    const a = varOf(first, ctx), b = varOf(second, ctx);
+    const shift = ((word >>> 11) & 15) * 8;
+    // EXT extracts the low half of (Vm:Vn) >> shift. Keep zero
+    // separate so a 128-bit operand is never shifted by its width.
+    const expr = xor3 ? a + ' ^ ' + b + ' ^ ' + varOf(reg(10), ctx)
+      : shift ? '((uint128)' + a + ' >> ' + shift + ') | ((uint128)' + b + ' << ' + (128 - shift) + ')'
+        : a;
+    return mk(varOf(dst, ctx) + ' = ' + expr + ';', {
+      dst, reads:xor3 ? [first, second, reg(10)] : [first, second],
+    });
+  }
+
   const fromValues = valueStatement(insn, ctx, mk);
   if (fromValues !== undefined) return fromValues;
   if (base === 'ret' || base === 'retab' || base === 'retaa') {

@@ -1226,6 +1226,17 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
           // Deferred index resolution is per-DIE work too: charging it keeps a
           // small-byte form from moving the same amplification sideways (#8752).
           if (STRX_FORM_SET.has(entry.form) || ADDRX_FORM_SET.has(entry.form)) attributeBudget.charge(1);
+          // REG-DWARF-SCALAR-ADDRX: a whole, single-op DW_OP_addrx
+          // location, with a canonical one-byte ULEB. Never treat the index
+          // itself as an address or discard an expression suffix.
+          if (declaration.tag === DW_TAG.variable && attribute === DW_AT.location &&
+              unit.version === 5 && unit.addressSize === 8 && unit.addrBase != null &&
+              entry.form === DW_FORM.exprloc && entry.value instanceof Uint8Array &&
+              entry.value.length === 2 && entry.value[0] === 0xa1 && entry.value[1] < 128) {
+            attributeBudget.charge(1);
+            const addr = addrxAddress(entry.value[1], unit, sections, addrContributionState);
+            if (addr != null) entry.indexedAddress = addr;
+          }
           if (STRX_FORM_SET.has(entry.form)) {
             const resolved = strxString(entry.value, unit, sections, strOffsetsContributionState, strings);
             attributes.set(attribute, { form: entry.form, value: resolved });

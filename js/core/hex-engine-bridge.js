@@ -4886,7 +4886,11 @@ function rebaseIrV2ScalarAdrpPage(text, fileBytes, dwarfGlobals) {
   // Preserve the semantic producer's real debug type rather than replacing it
   // with a machine storage width. Only non-debug scalar display needs this.
   const addressKey = addr.toString(16);
-  if (dwarfGlobals instanceof Map ? dwarfGlobals.has(addressKey) : Object.hasOwn(dwarfGlobals ?? {}, addressKey)) return null;
+  const debug = dwarfGlobals instanceof Map ? dwarfGlobals.get(addressKey)
+    : Object.hasOwn(dwarfGlobals ?? {}, addressKey) ? dwarfGlobals[addressKey] : null;
+  const knownInt = debug?.indexedInt === addressKey && debug.name === name &&
+    debug.cType === 'int32_t' && debug.byteSize === 4 && width === 4n;
+  if (debug != null && !knownInt) return null;
   let exactObjects = 0;
   for (const table of elf.secs) {
     if (table.type !== 2) continue;
@@ -4912,9 +4916,10 @@ function rebaseIrV2ScalarAdrpPage(text, fileBytes, dwarfGlobals) {
     result = result.slice(0, index) + name + result.slice(index + matched.length);
   }
   const decl = declarations[0];
-  return result.slice(0, decl.index) +
-    `extern volatile ${ty} ${name}; /* hex: ${width * 8n}-bit access at 0x${addr.toString(16)}; source type unknown */` +
-    result.slice(decl.index + decl[0].length);
+  const declaration = knownInt ? 'extern int ' + name + ';'
+    : `extern volatile ${ty} ${name}; /* hex: ${width * 8n}-bit access at 0x${addr.toString(16)}; source type unknown */`;
+  return { text:result.slice(0, decl.index) + declaration + result.slice(decl.index + decl[0].length),
+    linkedStorageTypeUnproven:!knownInt };
 }
 
 export function materializeIrV2UnkGlobals(inputText, opts = {}) {
@@ -4927,7 +4932,7 @@ export function materializeIrV2UnkGlobals(inputText, opts = {}) {
   if (opts.allowLinkedStorageDisplay === true && mat.unresolvedUnkCount === 1 && !mat.unresolvedRelocations) {
     const rebased = rebaseIrV2ScalarAdrpPage(inputText, opts.fileBytes, opts.dwarfGlobals);
     if (rebased) {
-      return { text: rebased, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false, linkedStorageTypeUnproven: true };
+      return { ...rebased, addedLines: 0, unresolvedUnkCount: 0, unresolvedRelocations: false };
     }
   }
   return mat;

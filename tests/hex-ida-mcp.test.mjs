@@ -1869,3 +1869,42 @@ it('REG-ARM64-LINKED-STACK-ARGS: exclude incoming stack loads from inferred arit
   assert.equal(hasOnlyLocalStackAccess([sub, { ...load, word:0xf9400be8 }, add, ret]), false);
   assert.equal(hasOnlyLocalStackAccess([sub, { word:0x910043e9, reads:['sp'] }, add, ret]), false);
 });
+
+// Clang/LLD 19, --target=aarch64-linux-gnu -std=c11 -gdwarf-5 -O2
+// -ffreestanding -fdebug-compilation-dir=. -fno-stack-protector
+// -fno-unwind-tables -fno-asynchronous-unwind-tables, ld.lld --no-relax -e _start.
+// int shared_value = 5;
+// __attribute__((noinline)) int increment(void) { return ++shared_value; }
+// void _start(void) { increment(); for (;;) {} }
+it('REG-DWARF-SCALAR-ADDRX: bind signed storage only at the proven linked address', async () => {
+  const bytes = gunzipSync(Buffer.from([
+    'H4sIAAAAAAACA6VUzU8TQRR/s198lI9CUWgQWEgbMCQbKxqwJggEFLQHSDwQL82WLqWx3ZrdhaBCMHox8aIH40VM9KR/gDHEg/4V',
+    'Jh68aWJiPOjNGFJndmfa3W2XanzZmTfvzfvtezPvvdlbSF3kEAJGHLwBIhXQsC3PUP2yVDHBuikQ8dwJ7UDUgstuBmQP76O/ZryZ',
+    '2iGKq5Ls4avUfrUSGqrMomd/2MNj1DoGtTgS6w7F7aARD2exCD7cyhcrK8G/032Ahy27sweyCF2wiw7e8+kPh7ffvTrk4dGvcvkJ',
+    'Nukh50BdKB6PiHzc6A339se7+rslsxen4Qzw8aXIhWgydD7E9QHwMayYDoVCOEQFiNlM360oHyf7o1Fiie9FQf4NopYWYS+y20+S',
+    'aF8eanaON0BXJOsoRnPD8Yq9yz0HXhAFAfUQqSQCR/QiFyZiUQJeOo1XvJMuchAcNFzCoxWPJB5t9NcEkNfXDK2o6RYoeG1B2rRU',
+    'w4J5LZNXdXmtoOo5eUszzHxJlxPnlIQyKY9NjGcSJ8HcUA0tm95SC5sa5AqljFpQ1uzkijhcljyWfFa025RDKq9f14ykTD2lUvP0',
+    '/3/j2yZy/DImAbtDO4NtQ1DVu10z+QTlLJQwlRfbBsLPuH1Bo6FPkntE6HdHO2HIqTe8GLLLjkdDXKc4iDgitIU/v9h7WZhNfHv6',
+    'dqI5MyeAONUKLRxzHRET0k8RpCvisda74oh0mRPwn5TqdR1FTh/+KPv1rXSXOWHUTl8JdvXgSrNdDz6K+LqK0XF7Fmv0UXuW7HJy',
+    'k3OvTTX2Q55XpUpOdC01+rjrdG4as+dQjX4cj27XPbA8n8Wjy3UP7IRz1N6ff1AsbRvXf1a1VDxrmc1cWs1kDG2LSXl9vcTWpmWk',
+    'S+vrpmaZLlUFl83i9Vqp6LSUo1w31KLGhEJe96wdtHmzaKkZzDew6Kwc7uqsbYhlj/qqrexpTdrR/0/I9VZ733f/uw51K6uJ4lkl',
+    'Vt/5+vZ+ub3y8nvpDlUW68Trpv4A/HeqvNoAPxqAn+Xqn99vm6S6Uz69RvHLAXjGFwL8v+bcfRLsfyXA/yeKn27g/1qAf5mvH7+/',
+    '83MB+BsUn28QvxkQ/0eKDzWI/579OtbSV95bRx201lj8fZQ/qPuKAmzQp3K/QfyPA/AibailBvg/ebOoQxAKAAA=',
+  ].join(''), 'base64'), { maxOutputLength:2576 });
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), 'c58dd6590d2905a64ef4b98057a64ac967a9b20201c200c91020e56a04ed1981');
+  for (const valid of [true, false]) {
+    const input = Buffer.from(bytes);
+    assert.equal(input.readBigUInt64LE(0x2bd), 0x22017cn);
+    if (!valid) input.writeBigUInt64LE(0x220180n, 0x2bd);
+    await exerciseAarch64Mcp(input, async (_opened, call) => {
+      const result = await call('decompile_function', { name:'increment', style:'ida' });
+      if (valid) {
+        assert.match(result.code, /extern int shared_value;/);
+        assert.equal(result.completeness, 'complete');
+      } else {
+        assert.doesNotMatch(result.code, /extern int shared_value;/);
+        assert.ok(result.lossReasons.includes('linked-storage-source-type-unproven'));
+      }
+    });
+  }
+});

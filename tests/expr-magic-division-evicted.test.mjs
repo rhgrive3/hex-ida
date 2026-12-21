@@ -804,3 +804,34 @@ test('textual unsigned magic division rejects a wrapping uint64 product', async 
   assert.equal(matchMagicDivision('((uint64_t)((uint32_t)x) * 3074457345618258603ULL) >> 63'), null);
   assert.match(matchMagicDivision('((uint64_t)((uint32_t)x) * 0xAAAAAAABULL) >> 33'), /\/ 3\b/);
 });
+
+// REG-ARM64-VECTOR-BYTES: exercise the legacy fallback through the same
+// operand parser and register materializer as a decoded Mach-O function.
+test('ARM64 vector reduction keeps its three inputs, byte offset and register bits', () => {
+  const lines = ['eor3 v0.16b, v2.16b, v0.16b, v3.16b', 'ext v1.16b, v0.16b, v0.16b, #8',
+    'eor v0.8b, v0.8b, v1.8b', 'fmov x0, d0', 'ret'];
+  const words = [0xce000c40, 0x6e004001, 0x2e211c00, 0x9e660000, 0xd65f03c0];
+  const model = modelOf(lines);
+  model.instructions.forEach((i, n) => { i.word = words[n]; });
+  const code = decompiledText(decompileLegacy(model, { addr:0x100000n, name:'reduce_bytes' }));
+  assert.match(code, /v0 = v2 \^ v0 \^ v3;/);
+  assert.match(code, /v1 = .*v0 >> 64.*\|.*v0 << 64/);
+  assert.doesNotMatch(code, /__asm|double|<< 128|\.\.\./);
+  assert.doesNotMatch(render(buildValues(model).defs.get(3).x0), /double/);
+  model.instructions[2].word = 0x2e211c01;
+  assert.match(render(buildValues(model).defs.get(3).x0), /double/);
+  model.instructions[1].word = 0x6e000001;
+  const zero = decompiledText(decompileLegacy(model, { addr:0x100000n, name:'reduce_bytes' }));
+  assert.match(zero, /v1 = v0;/);
+  assert.doesNotMatch(zero, /<< 128/);
+});
+
+test('REG-ARM64-VECTOR-BYTES: ADDS loop tests the updated counter only once', () => {
+  const model = modelOf(['mov x10, #-16', 'eor v0.8b, v1.8b, v0.8b', 'adds x10, x10, #8',
+    'b.ne #0x100004', 'fmov x0, d0', 'ret']);
+  const words = [0x928001ea, 0x2e201c20, 0xb100214a, 0x54ffffc1, 0x9e660000, 0xd65f03c0];
+  model.instructions.forEach((i, n) => { i.word = words[n]; });
+  const code = decompiledText(decompileLegacy(model, { addr:0x100000n, name:'reduce_loop' }));
+  assert.doesNotMatch(code, /double|\(x10 \+ 8\) != 0/);
+  assert.match(code, /x10\)? != 0/);
+});
