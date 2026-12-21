@@ -1923,3 +1923,22 @@ it('REG-ARM64-LINKED-STACK-ARGS: bound FP spills and signed X29 displacements wi
   assert.equal(hasOnlyLocalStackAccess(saved(0xb85fe3a8)), false); // overlaps saved X29
   assert.equal(hasOnlyLocalStackAccess(saved(0xb85df3a8)), false); // below SP
 });
+
+it('REG-MCP-ELF-STRING-DISPLAY: require a zero-terminated stack-indexed byte scan with no later pointer use', async () => {
+  const { isBoundedByteScan } = await import('../scripts/hex-ida-mcp.mjs');
+  // SUB, save pointer, zero index, reload both, ADD, LDRB, CBZ, increment
+  // the same slot, back edge, reload length, restore SP and return.
+  const words = [0xd10043ff, 0xf90007e0, 0xb90007ff, 0x14000001,
+    0xf94007e8, 0xb98007e9, 0x8b090108, 0x39400108, 0x340000c8, 0x14000001,
+    0xb94007e8, 0x11000508, 0xb90007e8, 0x17fffff7, 0xb94007e0, 0x910043ff, 0xd65f03c0];
+  const rows = words.map((word, i) => ({ word, reads:[1,2,4,5,10,12,14].includes(i) ? ['sp'] : [],
+    isReturn:i === words.length-1 }));
+  assert.equal(isBoundedByteScan(rows), true);
+  for (const [index, word] of [[2,0xb9000bff], [7,0x39400508], [8,0x350000c8],
+    [11,0x11000908], [13,0x17fffff8], [14,0xf94007e0]]) {
+    assert.equal(isBoundedByteScan(rows.map((r, i) => i === index ? { ...r, word } : r)), false);
+  }
+  for (const read of [{ word:0x39401409, reads:['x0'] }, { word:0xf94007e8, reads:['sp'] }]) {
+    assert.equal(isBoundedByteScan([...rows.slice(0,14), read, ...rows.slice(14)]), false);
+  }
+});

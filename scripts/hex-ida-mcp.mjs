@@ -536,12 +536,53 @@ async function displayCallPairs(code, lines, session, query, snapshot) {
   return source.join('\n');
 }
 
+// Unoptimized C commonly spills both the pointer and the byte index.
+// Prove a disjoint, initialized pair of private slots, a unit-stride loop,
+// and no further use of the input or spill on the only exit.
+function isSpilledByteScan(insns) {
+  if (!hasOnlyLocalStackAccess(insns)) return false;
+  const w = insns.map(i => i.word >>> 0);
+  const [sub, save, zero] = w;
+  const matches = (word, mask, form) => ((word & mask) >>> 0) === form;
+  if (!matches(sub, 0xffc003ff, 0xd10003ff) ||
+      !matches(save, 0xffc003ff, 0xf90003e0) || // STR X0,[SP,#ptr]
+      !matches(zero, 0xffc003ff, 0xb90003ff)) return false; // STR WZR,[SP,#idx]
+  const slot = word => (word >>> 10) & 4095;
+  const ptr = slot(save) * 8, idx = slot(zero) * 4;
+  if (ptr < idx + 4 && idx < ptr + 8) return false;
+  const first = w[3] === 0x14000001 ? 4 : 3; // optional B to next instruction
+  if (w.length < first + 11) return false;
+  const p = w[first] & 31, n = w[first+1] & 31;
+  if (p === n || p < 1 || n < 1 || p > 17 || n > 17 ||
+      w[first] !== 0xf94003e0 + slot(save) * 1024 + p ||
+      w[first+1] !== 0xb98003e0 + slot(zero) * 1024 + n ||
+      w[first+2] !== 0x8b000000 + (n << 16) + (p << 5) + p ||
+      w[first+3] !== 0x39400000 + (p << 5) + p) return false; // LDRB Wp,[Xp]
+  const step = first + (w[first+5] === 0x14000001 ? 6 : 5);
+  const exit = step + 4, counter = w[step] & 31;
+  const reload = 0xb94003e0 + slot(zero) * 1024;
+  if (counter < 1 || counter > 17 ||
+      w[first+4] !== 0x34000000 + ((exit - first - 4) << 5) + p || // CBZ Wp, exit
+      w[step] !== reload + counter ||
+      w[step+1] !== 0x11000400 + (counter << 5) + counter ||
+      w[step+2] !== zero - 31 + counter ||
+      w[step+3] !== 0x14000000 + ((first - step - 3) & 0x03ffffff)) return false;
+  if (w.length < exit + 3 || w.at(-3) !== reload || w.at(-1) !== 0xd65f03c0) return false;
+  for (let i = exit; i < w.length - 3; ++i) {
+    const ins = insns[i];
+    if (ins.isBranch || ins.isReturn || !Array.isArray(ins.reads) || ins.reads.includes('x0')) return false;
+    if ((ins.reads.includes('sp') || ins.memory?.stack) && ((w[i] & ~31) >>> 0) !== reload) return false;
+  }
+  return true;
+}
+
 // REG-MCP-ELF-STRING-DISPLAY: admit a unit-stride, zero-terminated
 // byte scan only. The input pointer is copied once, then X0 is overwritten.
 // The exit must return or kill the only pointer copy before any other use.
 export function isBoundedByteScan(insns) {
   if (insns.length < 6 || insns.some(i => i.data || i.parseError || i.unknownMnemonic ||
       i.isCall || !Number.isInteger(i.word))) return false;
+  if (((insns[0].word & 0xffc003ff) >>> 0) === 0xd10003ff) return isSpilledByteScan(insns);
   const [copy, init, load, step, test] = insns.map(i => i.word >>> 0);
   const pointer = copy & 31, byte = load & 31;
   if (!pointer || !byte || byte === pointer || pointer === 31 || byte === 31 ||
