@@ -47,6 +47,14 @@ export const COMMANDS = Object.freeze([
   { id: 'ai', ja: 'AIに聞く', en: 'Ask AI', match: /^(ai|ask|聞く|質問)$/i },
   { id: 'investigate', ja: '目的から自動解析', en: 'Auto-investigate goal', match: /^(investigate|auto|調査|調べる|自動解析)$/i },
   { id: 'agent', ja: 'AIエージェントを開く', en: 'Open AI Agent', match: /^(agent|エージェント)$/i },
+  // Everyday actions a reader looks for by their Japanese name.
+  { id: 'bookmarks', ja: 'ブックマーク一覧', en: 'Bookmarks', match: /^(bookmarks?|ブックマーク|お気に入り|保存済み)$/i, kw: 'お気に入り 保存済み ★' },
+  { id: 'open', ja: 'ファイルを開く', en: 'Open file', match: /^(open|file|ファイル|開く)$/i, kw: 'ファイル 開く' },
+  { id: 'sample', ja: 'サンプルを開く', en: 'Open sample', match: /^(sample|サンプル|練習)$/i, kw: '練習' },
+  { id: 'rename', ja: '名前を付ける', en: 'Rename', match: /^(rename|名前|名前を付ける|改名)$/i, kw: '改名 名前を変える' },
+  { id: 'strings', ja: '文字列一覧', en: 'Strings', match: /^(strings?|文字列)$/i, kw: 'テキスト' },
+  { id: 'functions', ja: '関数一覧', en: 'Functions', match: /^(functions?|funcs?|関数)$/i, kw: 'シンボル' },
+  { id: 'xrefs', ja: '参照元を見る', en: 'Cross-references', match: /^(xrefs?|refs?|参照元|参照)$/i, kw: '呼び出し元 どこから' },
 ]);
 
 const HAS_JA = /[぀-ヿ㐀-鿿]/;

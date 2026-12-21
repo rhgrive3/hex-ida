@@ -1366,7 +1366,10 @@ export function showRename(app, addr) {
     sheet.body.append(curList);
   }
 
-  const nameIn = input(pick('例: ダメージ計算', 'e.g. calc_damage'), initialName);
+  // Start from the name the reader sees (selected), so a small edit is one
+  // keystroke away and typing still replaces it.
+  const shownName = initialName || (cur ? readableName(cur) : '');
+  const nameIn = input(pick('例: ダメージ計算', 'e.g. calc_damage'), shownName);
   sheet.body.append(field(nameIn, pick('決定', 'Save'), apply));
   nameIn.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -1406,7 +1409,10 @@ export function showRename(app, addr) {
   }
 
   function apply() {
-    const v = nameIn.value.trim();
+    let v = nameIn.value.trim();
+    // The prefilled original name left as is is not a custom name.
+    const keptOriginal = !initialName && v === shownName && v !== '';
+    if (keptOriginal) v = '';
     const savedName = app.notes.setName(addr, v);
     app.symbols.rename(addr, v);
     if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
@@ -1414,8 +1420,9 @@ export function showRename(app, addr) {
     }
     app.viewer.setSymbols(app.symbols);
     const nextComment = memo.value.trim();
+    const commentChanged = nextComment !== initialComment;
     let savedComment = true;
-    if (nextComment !== initialComment) {
+    if (commentChanged) {
       savedComment = app.notes.setComment(addr, memo.value);
       app.recordUndo?.({ type: 'comment', addr, before: initialComment, after: nextComment });
       initialComment = nextComment;
@@ -1428,6 +1435,7 @@ export function showRename(app, addr) {
     if (!savedName) { notePersistenceFailure(app, pick('名前', 'Name')); return; }
     if (!savedComment) { notePersistenceFailure(app, pick('メモ', 'Comment')); return; }
     sheet.close();
+    if (keptOriginal) { if (commentChanged) toast(pick('メモを保存しました', 'Comment saved')); return; }
     toast(v ? pick('「' + v + '」にしました', `Renamed to "${v}"`) : pick('元の名前に戻しました', 'Restored original name'));
   }
 }

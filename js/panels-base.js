@@ -1456,6 +1456,7 @@ export function instructionMenu(app, row, x, y) {
       label: pick(`${jumpLabel} へジャンプ`, `Jump to ${jumpLabel}`),
       action: () => app.goToAddress(jumpTarget, { announce: true }),
     }] : []),
+    { label: t('detail.title') + pick('… (Enter)', '… (Enter)'), action: () => showDetail(app, row) },
     { label: pick('疑似Cを開く (Space)', 'Open Pseudo-C (Space)'), disabled: !hasAddr,
       action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'pseudocode'); } },
     { label: pick('関数の概要を開く', 'Open function overview'), disabled: !hasAddr,
@@ -1489,7 +1490,6 @@ export function instructionMenu(app, row, x, y) {
     { label: t('detail.copyHex'), action: () => copyText(d.bytes || '', t('toast.copyHex')) },
     { label: t('detail.copyAsm'), action: () => copyText(asm, t('toast.copyAsm')) },
     '-',
-    { label: t('detail.title') + '…', action: () => showDetail(app, row) },
     ...(sb ? [{
       label: pick('この処理を見る', 'Show this step') + '（' + blockTitle(sb) + '）',
       action: () => showBlockDetail(app, app.semantic.model, sb, app.store.get('currentRegion')),
@@ -6175,20 +6175,24 @@ export function showSampleGuide(app) {
     'A small ARM64 Mach-O was built and opened for practice. It has the same shape as a real binary.')));
   sheet.body.append(doc);
 
+  /* 「読む」は疑似Cで開く。命令一覧（アセンブリ）に落とすと、読み始める前に 1 手増える。 */
+  const readFunction = (name) => {
+    sheet.close();
+    const idx = app.symbols?.names?.indexOf?.(name) ?? -1;
+    const addr = idx >= 0 ? app.symbols.addrs[idx] : null;
+    if (addr == null || !openFunctionSurface(app, addr, 'pseudocode')) app.goToSymbol(name);
+  };
   const ul = list();
   ul.append(groupRow(pick('入っている関数', 'Functions inside')));
   for (const [name, note] of SAMPLE_GUIDE.functions) {
     ul.append(tapRow(name, {
       sub: note,
-      onTap: () => { sheet.close(); app.goToSymbol(name); },
+      onTap: () => readFunction(name),
     }));
   }
   sheet.body.append(ul);
 
   const nav = el('div', 'guide-nav');
-  nav.append(button(pick('_main から読む', 'Start at _main'), 'chip strong', () => {
-    sheet.close();
-    app.goToSymbol('_main');
-  }));
+  nav.append(button(pick('_main から読む', 'Start at _main'), 'chip strong', () => readFunction('_main')));
   sheet.body.append(nav);
 }

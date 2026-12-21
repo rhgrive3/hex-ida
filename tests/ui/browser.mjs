@@ -572,7 +572,7 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
       check(`${browserName}/${viewportName}: route scroll state restores`, restoredScroll >= 0);
 
       await page.evaluate(() => window.__hexUi.router.navigate('/code'));
-      await page.evaluate(() => window.__app.onSelectRow(0));
+      await page.evaluate(() => { window.__app.onSelectRow(0); window.__app.viewer.lastPointerType = null; window.__app.openRowDetail(0); });
       await page.waitForTimeout(100);
       if (screenshots) await shot(page, browserName, viewportName, 'instruction-detail');
       await closeTransient(page);

@@ -101,7 +101,8 @@ export class CodeViewer {
     this.bookmarks = null;
     this.commentFor = null;
     this.patchFor = null;
-    this.onEditRow = opts.onEditRow || null;
+    this.onReselect = opts.onReselect || null;
+    this.onFollowRow = opts.onFollowRow || null;
     this.highlightedReg = null;
     this._onDocKeyDown = null;
     this.blockOverlay = null;
@@ -1351,7 +1352,12 @@ export class CodeViewer {
     };
     const activate = (row, shiftKey = false) => {
       if (shiftKey || this.rangeMode) this.extendTo(row);
-      else this.select(row, true);
+      else {
+        // A click/tap on the row that is already selected asks for its detail.
+        const again = sameRow(this.selectedRow, row);
+        this.select(row, true);
+        if (again && typeof this.onReselect === 'function') this.onReselect(row);
+      }
     };
     const openContext = (row, x, y) => {
       focus(row);
@@ -1529,14 +1535,25 @@ export class CodeViewer {
       outsideTarget.addEventListener('pointerup', onOutsideEnd, passiveOpts);
       outsideTarget.addEventListener('pointercancel', onOutsideEnd, passiveOpts);
     }
-    // ダブルクリックで、その行をその場で書き換える（行内エディタ）
+    // ダブルクリック: 分岐・呼び出し先のある行なら、その行き先へ移動する。
+    // 書き換え（行内エディタ）はメニュー・A キー・「書き換え」ボタンから。
     this.vp.addEventListener('dblclick', (e) => {
-      if (typeof this.onEditRow !== 'function' || this.mode !== 'asm') return;
+      if (this.mode !== 'asm' || this.rangeMode || typeof this.onJumpTarget !== 'function') return;
+      if (this.lastPointerType && this.lastPointerType !== 'mouse' && this.lastPointerType !== 'pen') return;
       if (e.target?.closest?.('.inline-patch, .inline-patch-hint')) return;
+      // The first click already followed a target token: this row is the destination.
+      if (Date.now() - lastTargetJump < 600) return; // clock-ok: double-click debounce after a target jump (UI only)
       const row = rowFrom(e.target);
       if (row < 0) return;
+      const targetEl = e.target?.closest?.('.row')?.querySelector?.('.tok-target[data-target-addr]');
+      if (!targetEl?.dataset?.targetAddr) return;
+      let target;
+      try { target = BigInt(targetEl.dataset.targetAddr); } catch { return; }
       e.preventDefault();
-      this.onEditRow(row);
+      lastTargetJump = Date.now(); // clock-ok: double-click debounce stamp (UI only)
+      this.onFollowRow?.(row);
+      this.select(row, false);
+      this.onJumpTarget(target, row);
     }, plainOpts);
     this.vp.addEventListener('contextmenu', (e) => {
       const row = rowFrom(e.target);

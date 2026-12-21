@@ -369,7 +369,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   bindNotesSub();
   const onNotesAttached = () => { if (!overviewDisposed) { bindNotesSub(); syncLiveName(); } };
   document.addEventListener('hex:notes-attached', onNotesAttached);
-  const tabbar = tabs(FUNCTION_TABS, 'overview', (next) => router.navigate(`/function/${address.toString()}/${next}`), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
+  const tabbar = tabs(FUNCTION_TABS, 'overview', (next) => router.navigate(`/function/${address.toString()}/${next}`, { replace: true }), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('分類根拠を統合しています…', 'Combining classification evidence…')));
