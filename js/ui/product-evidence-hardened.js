@@ -262,7 +262,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
     id:'function',
     subtitle:addressText(address),
   });
-  const tabbar = tabs(FUNCTION_TABS, 'evidence', (next) => router.navigate(`/function/${address.toString()}/${next}`), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
+  const tabbar = tabs(FUNCTION_TABS, 'evidence', (next) => router.navigate(`/function/${address.toString()}/${next}`, { replace: true }), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('根拠を集めています…', 'Collecting evidence…')));

@@ -660,7 +660,10 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
   const fieldWrap = el('div', 'field');
   const nameIn = el('input');
   nameIn.type = 'text';
-  nameIn.value = initialCustom;
+  // Start from the name the reader sees (selected), so a small edit is one
+  // keystroke away and typing still replaces it.
+  const shownName = initialCustom || String(displayName || '').trim() || varKey;
+  nameIn.value = shownName;
   nameIn.placeholder = varKey;
   const apply = () => {
     if (gen != null && app.backend?.gen != null && app.backend.gen !== gen) {
@@ -669,6 +672,11 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
       return;
     }
     const nextName = nameIn.value.trim();
+    // The prefilled default left as is is not a custom name.
+    if (!initialCustom && nextName === shownName) {
+      sheet.close();
+      return;
+    }
     const ok = app.notes?.setVarName?.(funcBig, varKey, nextName);
     if (ok === false) {
       toast(text('変数名の保存に失敗しました。', 'Failed to save variable name.'));
@@ -3204,7 +3212,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     /* Keep the tab bar: this used to replace the whole workspace, so the user
        was stuck on one tab with only a reason code and no way forward. */
     const s=screen(functionName(app,addr),{id:'function',subtitle:addressText(addr)});
-    const tabbar = tabs(FUNCTION_TABS, tab, (next) => router.navigate('/function/' + addr.toString() + '/' + next), { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
+    const tabbar = tabs(FUNCTION_TABS, tab, (next) => router.navigate('/function/' + addr.toString() + '/' + next, { replace: true }), { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
     placeWorkspaceTabs(s, tabbar);
     const content=tabPanel(tabbar,'ui-workspace-content');
     const buildUnverifiedState = (reasonCode) => {
@@ -3289,7 +3297,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       `Library: ${libInfo.vendor} (${libraryKindLabel(libInfo.kind, false)})`,
     )));
   }
-  const tabbar = tabs(FUNCTION_TABS, tab, (next) => router.navigate('/function/' + addr.toString() + '/' + next), { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
+  const tabbar = tabs(FUNCTION_TABS, tab, (next) => router.navigate('/function/' + addr.toString() + '/' + next, { replace: true }), { panelId: 'ui-function-panel', label: text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('関数を解析しています…', 'Analysing function…')));
@@ -5590,6 +5598,46 @@ function decompileNotice(res) {
   return root;
 }
 
+/**
+ * Where to land after opening a file: main (or the sample's _main), then the
+ * entry point, then the first discovered function. Returns a function start
+ * in an executable region, or null.
+ * @param {any} app
+ * @param {{ sample?: boolean }} [opts]
+ */
+export function pickLandingFunction(app, { sample = false } = {}) {
+  const sym = app?.symbols;
+  if (!sym) return null;
+  const names = Array.isArray(sym.names) ? sym.names : [];
+  const addrs = sym.addrs || [];
+  const execStart = (raw) => {
+    const big = toBigIntStrict(raw);
+    if (big == null) return null;
+    const region = regionContainingAddress(app?.store?.get?.('regions') || [], big);
+    if (!region || !region.exec) return null;
+    return isFunctionStart(app, big) ? big : null;
+  };
+  const byName = (wanted) => {
+    for (const want of wanted) {
+      const i = names.indexOf(want);
+      if (i >= 0) {
+        const hit = execStart(addrs[i]);
+        if (hit != null) return hit;
+      }
+    }
+    return null;
+  };
+  const main = byName(sample ? ['_main', 'main'] : ['main', '_main']);
+  if (main != null) return main;
+  const entry = execStart(app?.currentSlice?.()?.info?.entry);
+  if (entry != null) return entry;
+  const start = byName(['_start', 'start']);
+  if (start != null) return start;
+  const funcs = sym.funcs;
+  if ((Array.isArray(funcs) || ArrayBuffer.isView(funcs)) && funcs.length) return execStart(funcs[0]);
+  return null;
+}
+
 /*
  * The address bar used to be read-only text. Each part now does what it
  * shows: the address jumps, the section name switches sections, the function
@@ -5717,7 +5765,8 @@ function installAddressBar(app, router, addrbar) {
   const search = uiButton(text('バイト検索', 'Find bytes'), {
     cls: 'addr-search',
     ariaLabel: text('命令・バイト列・数値を検索（コード内）', 'Search instructions, bytes, or numbers in code'),
-    onClick: () => requireFile(app, () => showSearchPanel(app)),
+    // 「バイト検索」 opens on 16進バイト, not on whatever mode was used last.
+    onClick: () => requireFile(app, () => showSearchPanel(app, { kind: 'hex' })),
   });
   search.title = text('命令・バイト列・数値を検索（コード内）', 'Search instructions, bytes, or numbers in code');
   /* パッチの入口はここ 1 か所: 「書き換え」でその行を直し、件数ボタンで一覧へ。 */
@@ -5829,7 +5878,9 @@ function installAddressBar(app, router, addrbar) {
   };
   const unsubscribe = app.store.subscribe((_state, patch) => {
     if (patch && ('patches' in patch || 'currentRegion' in patch || 'architecture' in patch || 'fileInfo' in patch)) syncPatchButtons();
-    if (!patch || !('currentAddress' in patch || 'selectedRow' in patch || 'currentRegion' in patch || 'fileInfo' in patch)) return;
+    // symbolsGen/symbolsReady: the function name and 疑似C appear for the top
+    // line as soon as functions are known, not only after the next click.
+    if (!patch || !('currentAddress' in patch || 'selectedRow' in patch || 'currentRegion' in patch || 'fileInfo' in patch || 'symbolsGen' in patch || 'symbolsReady' in patch)) return;
     scheduleUpdate();
   });
   syncPatchButtons();
@@ -6300,6 +6351,29 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       case 'investigate': router.navigate('/investigate'); return true;
       case 'ai': getAssistant()?.open(); return true;
       case 'agent': getAssistant()?.open({ mode: 'agent' }); return true;
+      case 'bookmarks':
+        app.setUiResume?.({ explorerFilter: 'saved' });
+        router.navigate('/explorer/functions', { forcePush: true });
+        return true;
+      case 'open': {
+        const registry = window.__hexUi?.actions;
+        if (registry?.has?.('file.open') && typeof registry.run === 'function') registry.run('file.open');
+        else document.getElementById('file-input')?.click();
+        return true;
+      }
+      case 'sample': app.openSample?.(); return true;
+      case 'strings': router.navigate('/explorer/strings'); return true;
+      case 'functions': router.navigate('/explorer/functions'); return true;
+      case 'rename': requireFile(app, () => {
+        const target = currentFunctionAddr(app);
+        if (target != null) showRename(app, target);
+        else toast(text('この位置の関数を特定できませんでした。', 'Could not identify a function at this address.'));
+      }); return true;
+      case 'xrefs': requireFile(app, () => {
+        const target = currentAddress(app) ?? currentFunctionAddr(app);
+        if (target != null) showXrefs(app, target);
+        else toast(text('対象のアドレスが見つかりません。', 'No target address selected.'));
+      }); return true;
       default: return false;
     }
   };
@@ -6349,6 +6423,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     runInvestigation,
     openAddressTarget,
     openDataTarget: (a, r, addr, opts) => { void openDataOrXrefTarget(a, r, addr, opts); },
+    openCodeSearch: (a, kind, query) => requireFile(a, () => showSearchPanel(a, { kind, query, autorun: true })),
     showNoResultsNextActions,
   };
 
@@ -6564,7 +6639,9 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     const mySerial = submitSerial;
     const rawValue = input.value;
     const rawTrimmed = rawValue.trim();
-    if (!rawTrimmed) { hideResults(); return; }
+    // The 検索 button on an empty box: put the cursor there (the box then
+    // lists bookmarks and recent places) instead of doing nothing.
+    if (!rawTrimmed) { hideResults(); input.focus(); return; }
     const activeItem = !results.hidden && dropdownQuery === rawTrimmed && dropdownItems.length
       ? dropdownItems[activeIndex >= 0 ? activeIndex : 0]
       : null;
@@ -7339,9 +7416,6 @@ export function installProductUI(app) {
     if (hudDismissibleTarget && !hasOverlay && !event.metaKey && !event.ctrlKey && !event.altKey
         && (event.key === 'Escape' || event.key === ' ' || event.key === 'Enter')) return;
     if (event.key === 'Escape' && !hasOverlay && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      const aiOpen = !!(assistant?.isOpen?.() || uiRoot()?.classList.contains('ai-open'));
-      const hasRangeMode = !!app.viewer?.rangeMode;
-      const hasTokHit = !!document.querySelector('.tok-hit');
       const openFindBar = document.querySelector('.ui-pseudocode-find:not([hidden])');
       if (openFindBar) {
         openFindBar.querySelector('.ui-find-close')?.click();
@@ -7356,10 +7430,8 @@ export function installProductUI(app) {
         restoreFocusIfMissing();
         return;
       }
-      if (!aiOpen && !hasRangeMode && !hasTokHit && canGoBack()) {
-        event.preventDefault();
-        goBack();
-      }
+      // Esc no longer goes Back: a second Esc after closing a menu used to
+      // change screen silently. Back stays on Alt+← / ⌘[ and the ← button.
       return;
     }
     if (hasOverlay || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -7574,13 +7646,65 @@ export function installProductUI(app) {
    * an overview sheet); the workbench now goes straight to the disassembly,
    * and the assistant is the thing you call when you have a question about it.
    */
-  const onFileOpened = () => {
+  /*
+   * Land somewhere worth reading. Opening a file used to show the first line
+   * of .text (often a libc stub) with no function name and no 疑似C button.
+   * Once the symbols are in, move the listing to main → the entry point →
+   * the first function, select its first line, and make it the start of the
+   * navigation history, unless the reader has already moved, a previous
+   * session was restored, or the file is the sample (which opens _main's
+   * pseudo-C instead).
+   */
+  let pendingLanding = null;
+  const tryLandOnFirstFunction = () => {
+    const pending = pendingLanding;
+    if (!pending) return;
+    if (pending.epoch !== app.backend?.gen || !app.store?.get?.('fileInfo')) { pendingLanding = null; return; }
+    if (app.store.get('symbolsReady') !== true) return;
+    pendingLanding = null;
+    const target = pickLandingFunction(app, { sample: pending.sample });
+    if (target == null) return;
+    if (pending.sample) {
+      if (userNavigatedSinceFileOpen || router.current?.route?.id !== 'code') return;
+      router.navigate('/function/' + target.toString() + '/pseudocode', { replace: true });
+      showSampleGuideToast();
+      return;
+    }
+    if (userNavigatedSinceFileOpen || router.current?.fullPath !== '/code') return;
+    if (app.lastDeltaRestore?.restoredRoutePath || app.store.get('deltaRestored')?.restoredRoutePath) return;
+    // Still where the file opened (top of the default section, nothing selected)?
+    const sel = app.store.get('selectedRow');
+    if (sel != null && sel >= 0) return;
+    const region = app.store.get('currentRegion');
+    const top = safeBigInt(app.store.get('currentAddress'));
+    if (top != null && region?.vmAddr != null && top !== BigInt(region.vmAddr)) return;
+    if (!originalGoToAddress?.call(app, target, { history: false })) return;
+    const row = app.viewer?.rowOfAddress?.(target);
+    if (row != null) { app.viewer.select(row, false); app.store.set({ selectedRow: row, currentAddress: target }); }
+    const entry = app.navigationEntry?.(target, functionName(app, target));
+    if (entry) app.navigation?.reset?.(entry);
+  };
+  const showSampleGuideToast = () => {
+    toast(text('練習用サンプルの _main を疑似Cで開きました', 'Opened the practice sample at _main (pseudo-C)'), {
+      duration: 8000, // clock-ok: how long the sample hint stays on screen (UI only)
+      action: {
+        label: text('関数の一覧', 'Functions'),
+        onClick: () => { import('../panels.js').then((m) => m.showSampleGuide(app)).catch(() => {}); },
+      },
+    });
+  };
+  const unsubLandingStore = app.store?.subscribe?.((_state, patch) => {
+    if (pendingLanding && patch && ('symbolsReady' in patch || 'symbolsGen' in patch)) tryLandOnFirstFunction();
+  }) || null;
+  const onFileOpened = (event) => {
     closeAllSheets();
     app._pseudocodeCache?.clear?.();
     userNavigatedSinceFileOpen = false;
     landingDismissed = false;
     appliedDeltaRouteToken = null;
     router.navigate('/code');
+    pendingLanding = { epoch: app.backend?.gen, sample: Boolean(event?.detail?.sample) };
+    tryLandOnFirstFunction();
     syncLandingCard();
     assistant?.refresh();
     /* On a phone or a narrow split the panel covers the code it is about to
@@ -7657,6 +7781,7 @@ export function installProductUI(app) {
     destroyed = true;
     assistant?.destroy();
     if (typeof unsubDeltaStore === 'function') unsubDeltaStore();
+    if (typeof unsubLandingStore === 'function') unsubLandingStore();
     if (app.viewer) app.viewer.onJumpTarget = prevJumpTarget;
     if (originalSelectSlice) app.selectSlice = originalSelectSlice;
     if (originalGoToAddress) app.goToAddress = originalGoToAddress;

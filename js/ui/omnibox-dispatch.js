@@ -10,6 +10,7 @@ import {
 } from '../ai/interaction/omnibox.js';
 import { compileGoal } from '../goalc.js';
 import { addrHex } from '../format.js';
+import { asmQueryShape, looksLikeHexBytes } from './query-shape.js';
 
 export /** @param {any} compiled */
 function isGoalCompilationUseful(compiled) {
@@ -109,6 +110,7 @@ export function buildOmniboxCandidatesSync(app, rawInput, deps = {}) {
         || cmd.id.toLowerCase().includes(cq)
         || cmd.ja.toLowerCase().includes(cq)
         || cmd.en.toLowerCase().includes(cq)
+        || (typeof cmd.kw === 'string' && cmd.kw.toLowerCase().includes(cq))
         || cmd.match.test(intent.value)
       ) {
         cmdItems.push({
@@ -316,6 +318,30 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     }
   }
 
+  // 1b. Byte pattern or instruction text: the code search answers it. Names
+  // and strings never contain `C0 03 5F D6`, so "Search all" was a dead end.
+  let codeSearch = null;
+  if (hasFile && parsed == null) {
+    const hexBytes = looksLikeHexBytes(raw);
+    const asmShape = hexBytes ? null : asmQueryShape(raw);
+    if (hexBytes || asmShape) {
+      codeSearch = {
+        kind: 'search-code',
+        badge: '⌗',
+        mode: hexBytes ? 'hex' : 'asm',
+        title: hexBytes
+          ? (ja ? `バイト列「${raw}」をコードから検索` : `Search code for bytes "${raw}"`)
+          : (ja ? `命令「${raw}」をコードから検索` : `Search code for instruction "${raw}"`),
+        subtitle: hexBytes ? (ja ? 'バイト検索' : 'Byte search') : (ja ? '命令検索' : 'Instruction search'),
+        query: raw,
+      };
+      if (hexBytes || asmShape === 'strong') {
+        out.push(codeSearch);
+        hasPrimaryAction = true;
+      }
+    }
+  }
+
   // 2. Unique defined (internal) function symbol (or explicit symbol prefix)
   const explicitPrefix = hasExplicitSymbolPrefix(raw);
   if (hasFile && parsed == null) {
@@ -450,6 +476,7 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
           badge: '',
           title: item.name,
           addr: item.addr,
+          score: Number(item.score) || 0,
         });
       }
     }
@@ -513,6 +540,21 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
 
   if (!hasPrimaryAction) {
     const hasAnyHit = fnHits.length > 0 || extHits.length > 0 || dataHits.length > 0 || stringHits.length > 0 || bookmarkHits.length > 0;
+    // A bare mnemonic (`ret`) that names nothing: the instruction search first.
+    if (codeSearch && !out.includes(codeSearch)
+        && fnHits.length === 0 && extHits.length === 0 && dataHits.length === 0 && bookmarkHits.length === 0) {
+      out.push(codeSearch);
+    }
+    // A partial name with one function hit, or one clearly best (prefix or
+    // word match that beats the next): that function is the Enter default and
+    // "Search all" comes second.
+    if (!nonAscii && fnHits.length > 0) {
+      const top = fnHits[0];
+      const nextScore = fnHits.length > 1 ? (fnHits[1].score || 0) : -1;
+      if (fnHits.length === 1 || ((top.score || 0) >= 200 && (top.score || 0) > nextScore)) {
+        pushAddrItem(top);
+      }
+    }
     if (nonAscii) {
       if (!hasAnyHit && stringsIncomplete) {
         // The string index has not reached the end of the file yet, so a miss
@@ -614,6 +656,11 @@ export async function buildOmniboxCandidates(app, rawInput, deps = {}) {
     if (out.length >= 10) break;
     pushAddrItem(bm);
   }
+  // A bare mnemonic that also matched names: offer the instruction search too.
+  if (codeSearch && !out.includes(codeSearch)) {
+    if (out.length >= 10) out.length = 9;
+    out.push(codeSearch);
+  }
 
   return { items: out.slice(0, 10), autoSelectFirst: true, intent, syncHandled: false };
 }
@@ -649,6 +696,10 @@ export function dispatchOmniboxItem(item, ctx) {
       } else {
         ctx.runInvestigation?.(app, item.query);
       }
+      return true;
+    case 'search-code':
+      if (typeof ctx.openCodeSearch !== 'function') return false;
+      ctx.openCodeSearch(app, item.mode === 'hex' ? 'hex' : 'asm', item.query);
       return true;
     case 'search-strings':
       if (typeof router?.navigate !== 'function') return false;
