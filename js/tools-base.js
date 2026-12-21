@@ -47,6 +47,7 @@ import { parseMetadataAuto, looksLikeUnity, bindMethodAddresses, MAX_IL2CPP_META
 import { parseMetadataFileInWorker } from './il2cpp-runtime.js';
 import { brief } from './arm64.js';
 import { pick, lang, t } from './i18n.js';
+import { plainTextInput } from './ui/primitives.js';
 import { EMPTY_INDEX } from './symbols.js';
 import { recordFallback } from './core/wasm-telemetry.js';
 
@@ -75,9 +76,7 @@ function closeChildSheet(child) {
 function input(placeholder, value) {
   const n = el('input');
   n.type = 'text';
-  n.autocapitalize = 'off';
-  n.autocomplete = 'off';
-  n.spellcheck = false;
+  plainTextInput(n);
   if (placeholder) n.placeholder = placeholder;
   if (value != null) n.value = value;
   return n;

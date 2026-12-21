@@ -534,8 +534,19 @@ function armMenuDismiss(entry) {
   };
 }
 
+/* Keyboard hints such as "(Space)" or "(Shift+N)" mean nothing on a touch
+   screen without a keyboard, so menus drop them there. */
+const KEY_HINT_RE = /\s*\((?:(?:Shift|Ctrl|Alt|Cmd|Option|⌘|⇧|⌥)\+)*(?:[A-Za-z0-9;:\/?.,\[\]]|Space|Enter|Esc|Tab|Del|Delete|Backspace)\)\s*$/;
+export function stripKeyHint(label) {
+  return typeof label === 'string' ? label.replace(KEY_HINT_RE, '') : label;
+}
+function touchOnly() {
+  try { return typeof window !== 'undefined' && !!window.matchMedia?.('(hover: none)')?.matches; } catch { return false; }
+}
+
 export function menu(items, x, y) {
   closeMenu();
+  const noKeys = touchOnly();
   const returnFocus = document.activeElement;
   const backdrop = el('div', 'backdrop');
   backdrop.style.background = 'transparent';
@@ -552,7 +563,7 @@ export function menu(items, x, y) {
       m.append(head);
       continue;
     }
-    const b = button(it.label, null, () => { closeMenu(); it.action(); });
+    const b = button(noKeys ? stripKeyHint(it.label) : it.label, null, () => { closeMenu(); it.action(); });
     b.setAttribute('role', 'menuitem');
     /* まだ押せないものは、消さずに「今は押せない」と見せる（項目が動くと迷うため）。 */
     if (it.disabled) { b.disabled = true; b.classList.add('is-disabled'); }

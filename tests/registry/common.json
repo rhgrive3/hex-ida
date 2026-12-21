@@ -1158,6 +1158,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/ipad-comfort.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/evidence-calib-hygiene.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

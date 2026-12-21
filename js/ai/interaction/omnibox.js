@@ -42,6 +42,8 @@ export const COMMANDS = Object.freeze([
   { id: 'import', ja: 'プロジェクトを読み込む', en: 'Import', match: /^(import|load|読み込み|読み込む|復元)$/i },
   { id: 'interop', ja: '相互運用データの書き出し・読み込み', en: 'Export / Import Interop', match: /^(interop|frida|binexport|ida|ghidra|export\s*\/?\s*import\s*interop|相互運用)$/i },
   { id: 'type', ja: '型・署名を編集', en: 'Edit Type', match: /^(type|edit\s*type|signature|型|型編集|署名)$/i },
+  { id: 'slice', ja: 'データの流れをたどる', en: 'Data slice', match: /^(slice|data\s*slice|スライス|データの流れ|流れをたどる)$/i },
+  { id: 'recover', ja: '手動で復元する', en: 'Manual recovery', match: /^(recover|recovery|manual\s*recovery|手動復元|手動で復元|復元する)$/i },
   { id: 'pseudocode', ja: '疑似Cを開く', en: 'Pseudocode', match: /^(pseudo|pseudocode|decompile|疑似c|逆コンパイル)$/i },
   { id: 'diff', ja: 'バイナリを比較', en: 'Diff', match: /^(diff|差分)$/i },
   { id: 'ai', ja: 'AIに聞く', en: 'Ask AI', match: /^(ai|ask|聞く|質問)$/i },

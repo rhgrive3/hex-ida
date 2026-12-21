@@ -6,7 +6,7 @@ import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
 import { cStringLiteral } from '../decompiler/string-literals.js';
-import { h, uiButton } from './primitives.js';
+import { h, uiButton, plainTextInput } from './primitives.js';
 
 const EMPTY = Object.freeze([]);
 
@@ -626,6 +626,80 @@ export function literalAddressFromRaw(raw) {
   try { return BigInt(cleaned); } catch { return null; }
 }
 
+// Replace whole identifiers outside string/char literals and comments.
+// `fn(ident)` returns the replacement or null to keep it.
+function mapIdentifiers(src, fn) {
+  const s = String(src ?? '');
+  let out = '';
+  let i = 0;
+  let changed = false;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === '\'') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== ch) j += s[j] === '\\' ? 2 : 1;
+      out += s.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '/') { out += s.slice(i); break; }
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      const j = end < 0 ? s.length : end + 2;
+      out += s.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]))) {
+      let j = i + 1;
+      while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) j++;
+      const ident = s.slice(i, j);
+      const next = fn(ident);
+      if (next != null && next !== ident) { out += next; changed = true; } else out += ident;
+      i = j;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return changed ? out : s;
+}
+
+/** Apply the user's variable names to identifiers the decompiler left
+ * unrenamed, e.g. the `a1_i32` copy that the engine adds for a parameter
+ * after it has applied the user's names. Identifiers it already renamed are
+ * gone from the text, so nothing is renamed twice; a name that would clash
+ * with another identifier in the text is skipped. Works on line objects,
+ * strings, or one multi-line string. Returns the input when nothing applies.
+ */
+export function applyUserVarNames(lines, names) {
+  if (!(names instanceof Map) || names.size === 0) return lines;
+  const single = typeof lines === 'string';
+  const list = single ? lines.split('\n') : lines;
+  if (!Array.isArray(list)) return lines;
+  const idents = new Set();
+  for (const line of list) {
+    const t = typeof line === 'string' ? line : line?.text;
+    if (t) mapIdentifiers(t, (id) => { idents.add(id); return null; });
+  }
+  const apply = new Map();
+  for (const [from, to] of names) {
+    if (!from || !to || from === to || !idents.has(from)) continue;
+    if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(to) || idents.has(to)) continue;
+    idents.add(to);
+    apply.set(from, to);
+  }
+  if (apply.size === 0) return lines;
+  const rename = (id) => apply.get(id) ?? null;
+  const out = list.map((line) => {
+    if (typeof line === 'string') return mapIdentifiers(line, rename);
+    if (!line || typeof line !== 'object' || !line.text) return line;
+    const next = mapIdentifiers(line.text, rename);
+    return next === line.text ? line : { ...line, text: next };
+  });
+  return single ? out.join('\n') : out;
+}
+
 export function createDecompilerProvenanceView(query, options = {}) {
   options = (options && typeof options === 'object') ? options : {};
   const text = options.text ?? ((_ja, en) => en);
@@ -642,6 +716,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   foldBar.tabIndex = 0;
   foldBar.setAttribute('aria-expanded', 'false');
   foldBar.setAttribute('aria-controls', codeId);
+  if (options.hostViewMenu) foldBar.classList.add('in-toolbar');
   const status = h('p', 'ui-hint');
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
@@ -656,6 +731,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   input.placeholder = text('命令アドレス 0x…', 'Instruction 0x…');
   input.setAttribute('aria-label', text('命令アドレスから疑似Cの行を探す', 'Find the pseudocode line for an instruction address'));
   input.classList.add('ui-addr-lookup');
+  plainTextInput(input, { enterKeyHint: 'go' });
   const rows = [];
   const rowsByOrig = new Map();
   let action = 0;
@@ -1112,7 +1188,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const lookupRow = h('div', 'ui-view-menu-lookup');
   lookupRow.append(input, find);
   viewMenuPanel.append(lookupRow);
-  const addViewToggle = (node) => { if (node) { node.classList.add('ui-view-toggle'); viewMenuPanel.append(node); } };
+  const viewToggleNodes = [];
+  const addViewToggle = (node) => { if (node) { node.classList.add('ui-view-toggle'); viewMenuPanel.append(node); viewToggleNodes.push(node); } };
+  let menuPreludeToggleRef = null;
   if (Array.isArray(options.viewToggles)) for (const node of options.viewToggles) addViewToggle(node);
 
   let tokenHighlight = null;
@@ -1149,14 +1227,16 @@ export function createDecompilerProvenanceView(query, options = {}) {
   let setStringAtImpl = null;
   let destroyed = false;
   const rawLines = query?.value?.lines;
+  let userVarNames = null;
+  try { userVarNames = typeof options.userVarNames === 'function' ? options.userVarNames() : null; } catch { userVarNames = null; }
   const normalizedRawLines = Array.isArray(rawLines)
-    ? rawLines.map((line, origIdx) => {
+    ? applyUserVarNames(rawLines.map((line, origIdx) => {
       if (typeof line === 'string') return { kind: 'stmt', indent: 0, text: line, row: null, addr: null, note: null, _origIdx: origIdx };
       if (!line || typeof line !== 'object') return { kind: 'blank', indent: 0, text: '', row: null, addr: null, note: null, _origIdx: origIdx };
       return { ...line, text: line.text == null ? '' : String(line.text), _origIdx: origIdx };
-    })
+    }), userVarNames)
     : null;
-  const compilableText = (typeof query?.value?.pseudocode === 'string' && query.value.pseudocode)
+  const compilableText = applyUserVarNames((typeof query?.value?.pseudocode === 'string' && query.value.pseudocode)
     || (typeof query?.value?.text === 'string' && query.value.text)
     || (normalizedRawLines
       ? decompiledText({ ...query.value, lines: normalizedRawLines })
@@ -1164,7 +1244,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         const val = query?.value;
         const c = typeof val === 'string' ? val : val?.code;
         return typeof c === 'string' ? c : decompiledText(c);
-      })());
+      })()), userVarNames);
 
   if (normalizedRawLines) {
     const indexedRaw = normalizedRawLines;
@@ -1189,7 +1269,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
       return value;
     } : null);
-    let cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines;
+    const styleLines = () => applyUserVarNames(
+      options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines,
+      userVarNames,
+    );
+    let cleanLines = styleLines();
     let cleanViewOn = options.cleanView !== false;
     // The line-by-line view reads best with a short note per line; follow the
     // view until the reader decides for themselves.
@@ -1216,8 +1300,20 @@ export function createDecompilerProvenanceView(query, options = {}) {
       code.classList.toggle('show-prelude', hasPrelude && preludeShown);
       foldBar.hidden = !hasPrelude;
       foldBar.setAttribute('aria-expanded', String(hasPrelude && preludeShown));
-      foldBar.textContent = preludeShown ? hideLabel : showLabel;
-      foldBar.title = hint;
+      if (foldBar.classList.contains('in-toolbar')) {
+        // Short label in the toolbar; the arrow and aria-expanded carry the state.
+        // 「関数前の」 is dropped on narrow phones by CSS so the button fits the row.
+        foldBar.replaceChildren(
+          `${preludeShown ? '▾' : '▸'} `,
+          h('span', 'ui-fold-long', text('関数前の', '')),
+          text(`定義 ${count}行`, `Preamble ${count}`),
+        );
+        foldBar.setAttribute('aria-label', preludeShown ? hideLabel : showLabel);
+        foldBar.title = (preludeShown ? hideLabel : showLabel) + '\n' + hint;
+      } else {
+        foldBar.textContent = preludeShown ? hideLabel : showLabel;
+        foldBar.title = hint;
+      }
       menuPreludeToggle.hidden = !hasPrelude;
       menuPreludeToggle.setAttribute('aria-pressed', String(hasPrelude && preludeShown));
       menuPreludeToggle.setAttribute('aria-expanded', String(hasPrelude && preludeShown));
@@ -1237,8 +1333,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
     });
     addViewToggle(menuPreludeToggle);
+    menuPreludeToggleRef = menuPreludeToggle;
     syncPreludeUi(preludeLength(cleanViewOn ? cleanLines : indexedRaw));
-    const cleanToggle = uiButton(text('Clean View', 'Clean View'), {
+    const cleanToggle = uiButton(text('整形表示', 'Clean View'), {
       cls: 'ui-secondary-action',
       pressed: cleanViewOn,
       onClick: () => {
@@ -1291,7 +1388,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       stringAt = fn;
       noteCache.clear();
       literalAddr.clear();
-      cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines;
+      cleanLines = styleLines();
       renderActiveLines();
       if (prevAddr != null) {
         if (navigation.available) void select(() => navigation.selectOrigin('addr', prevAddr));
@@ -1526,7 +1623,20 @@ export function createDecompilerProvenanceView(query, options = {}) {
     status.title = navigation.reason;
   }
   controls.append(toolbarAddr, viewMenu);
-  root.append(controls, foldBar, code, status, details, history);
+  /* A host screen that already has its own "•••" menu shows the display
+     toggles there (see viewMenuItems) instead of a second "More" menu. The
+     address lookup is left out: the host's Find bar accepts 0x… too. */
+  if (options.hostViewMenu) viewMenu.hidden = true;
+  /* In the product screen the prelude toggle is a toolbar button instead of
+     a thin bar of its own above the code: a full 44px touch target that
+     costs no extra row. */
+  if (options.hostViewMenu) {
+    if (typeof toolbarAddr.before === 'function') toolbarAddr.before(foldBar);
+    else controls.append(foldBar);
+    root.append(controls, code, status, details, history);
+  } else {
+    root.append(controls, foldBar, code, status, details, history);
+  }
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
     const initAddr = safeBigInt(options.initialAddr);
     if (initAddr != null && initAddr >= 0n) {
@@ -1547,6 +1657,15 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setStringAt: (fn) => { if (setStringAtImpl) setStringAtImpl(fn); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,
+    /** Display toggles as `menu()` items ("✓" marks the ones that are on).
+     * The prelude toggle is left out because the fold toggle next to the
+     * code does the same thing in place. */
+    viewMenuItems: () => viewToggleNodes
+      .filter((node) => !node.hidden && node !== menuPreludeToggleRef)
+      .map((node) => ({
+        label: (node.getAttribute('aria-pressed') === 'true' ? '✓ ' : '　 ') + String(node.textContent || '').trim(),
+        action: () => node.click(),
+      })),
     addressLookup: Object.freeze({ input, button:find }),
     /** Select the line(s) for an instruction address; false when unavailable. */
     lookupAddress: (address) => {

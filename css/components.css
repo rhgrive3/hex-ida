@@ -542,6 +542,26 @@
   outline: 2px solid var(--ui-accent, #6fb3ff);
   outline-offset: -2px;
 }
+/* Same toggle as a toolbar button (tablet / desktop, see foldInToolbar). */
+.product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar {
+  width: auto;
+  flex: none;
+  min-height: var(--ui-touch);
+  padding: 9px 14px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface);
+  color: var(--ui-text);
+  font-family: inherit;
+  font-size: inherit;
+  white-space: nowrap;
+}
+.product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar:hover { background: var(--ui-surface-2); color: var(--ui-text); }
+.product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar[hidden] { display: none; }
+@media (max-width: 480px) {
+  .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar { padding-inline: 8px; font-size: var(--ui-font-xs, 12px); }
+  .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar .ui-fold-long { display: none; }
+}
 .product-ui-ready .ui-prelude-fold-bar:not([hidden]) + .ui-pseudocode {
   border-top-left-radius: 0;
   border-top-right-radius: 0;

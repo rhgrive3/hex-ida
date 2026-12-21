@@ -1449,46 +1449,21 @@ export function instructionMenu(app, row, x, y) {
   const hasBookmark = hasAddr && !!app.bookmarks?.has?.(d.address);
   /* AI は 1 行だけ足す。動詞は「AI に聞く…」の下に置いて、このメニューを太らせない。 */
   const assistant = typeof window !== 'undefined' ? window.__hexAi : null;
-  menu([
-    ...(hasAddr ? [{ header: addrHex(d.address), sub: asm || null }] : []),
-    ...(assistant ? [askAiMenuItem(assistant, instructionAiItems(assistant, { address: d.address, text: asm }), { x, y })] : []),
-    ...(jumpTarget != null ? [{
-      label: pick(`${jumpLabel} へジャンプ`, `Jump to ${jumpLabel}`),
-      action: () => app.goToAddress(jumpTarget, { announce: true }),
-    }] : []),
-    { label: pick('疑似Cを開く (Space)', 'Open Pseudo-C (Space)'), disabled: !hasAddr,
-      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'pseudocode'); } },
+  const header = hasAddr ? [{ header: addrHex(d.address), sub: asm || null }] : [];
+  const v6 = app?.v6 || null;
+  const fnStart = hasAddr ? functionStartOf(app, d.address) : null;
+  /* Everything that is not an everyday action lives one tap away under
+     「その他…」, so the first menu fits a phone screen without scrolling. */
+  const moreItems = [
+    ...header,
     { label: pick('関数の概要を開く', 'Open function overview'), disabled: !hasAddr,
       action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'report'); } },
-    { label: pick('相互参照 (X)', 'Xrefs (X)'), disabled: !hasAddr,
-      action: () => { if (hasAddr) showXrefs(app, d.address); } },
-    { label: pick('名前を付ける (N)', 'Rename (N)'), disabled: !hasAddr,
-      action: () => { if (hasAddr) showRename(app, functionStartOf(app, d.address)); } },
     { label: pick('メモを書く (;)', 'Comment (;)'), disabled: !hasAddr,
       action: () => { if (hasAddr) showComment(app, d.address); } },
-    ...(hasAddr && app.bookmarks ? [
-      {
-        label: hasBookmark
-          ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)')
-          : pick('★ このアドレスをブックマーク (B)', '★ Bookmark this address (B)'),
-        action: () => {
-          const name = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
-          const added = app.bookmarks.toggle?.(d.address, { name });
-          app.updateChrome?.();
-          toast(added
-            ? pick('ブックマークに追加しました', 'Bookmark added')
-            : pick('ブックマークを解除しました', 'Bookmark removed'));
-        },
-      },
-      ...(hasBookmark ? [{
-        label: pick('ブックマークメモを編集', 'Edit bookmark note'),
-        action: () => editInstructionBookmarkNote(app, d.address),
-      }] : []),
-    ] : []),
-    { label: t('detail.copyAddress'), disabled: !hasAddr, action: () => { if (hasAddr) copyText(addrHex(d.address), t('toast.copyAddress')); } },
-    { label: t('detail.copyHex'), action: () => copyText(d.bytes || '', t('toast.copyHex')) },
-    { label: t('detail.copyAsm'), action: () => copyText(asm, t('toast.copyAsm')) },
-    '-',
+    ...(hasBookmark ? [{
+      label: pick('ブックマークメモを編集', 'Edit bookmark note'),
+      action: () => editInstructionBookmarkNote(app, d.address),
+    }] : []),
     { label: t('detail.title') + '…', action: () => showDetail(app, row) },
     ...(sb ? [{
       label: pick('この処理を見る', 'Show this step') + '（' + blockTitle(sb) + '）',
@@ -1500,18 +1475,61 @@ export function instructionMenu(app, row, x, y) {
       label: pick('この値の行き先を追う', 'Follow this value'),
       action: () => showValueFlow(app, app.semantic.model, row, app.store.get('currentRegion')),
     }] : []),
+    ...(v6 && hasAddr ? [{
+      label: pick('データの流れをたどる (Shift+S)', 'Data slice (Shift+S)'),
+      action: () => v6.openSlicePanel({ va: d.address }),
+    }] : []),
     { label: pick('制御フロー図を見る', 'Show control-flow graph'), disabled: !hasAddr,
       action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'flow'); } },
     { label: pick('呼び出し図を見る', 'Show call graph'), disabled: !hasAddr,
       action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'calls'); } },
     { label: pick('引数と戻り値を調べる', 'Show arguments and return value'), disabled: !hasAddr,
-      action: () => { if (hasAddr) showTypes(app, functionStartOf(app, d.address)); } },
+      action: () => { if (hasAddr) showTypes(app, fnStart); } },
     { label: pick('アドレスの対応を見る', 'Show address mapping'), disabled: !hasAddr, action: () => { if (hasAddr) showAddressInfo(app, d.address); } },
+    ...(v6 && hasAddr ? [{
+      label: pick('手動で復元する (Shift+Y)', 'Manual recovery (Shift+Y)'),
+      action: () => v6.openManualRecoveryPopover({ va: fnStart }),
+    }] : []),
     ...patchMenuItems(app, d, hasAddr, row),
     { label: pick('ここから実行してみる', 'Run from here'), disabled: !hasAddr,
-      action: () => { if (hasAddr) showDebugger(app, functionStartOf(app, d.address)); } },
+      action: () => { if (hasAddr) showDebugger(app, fnStart); } },
     '-',
     { label: t('detail.selectRows'), action: () => app.startSelection(row) },
+  ];
+  const copyItems = [
+    ...header,
+    { label: t('detail.copyAddress'), disabled: !hasAddr, action: () => { if (hasAddr) copyText(addrHex(d.address), t('toast.copyAddress')); } },
+    { label: t('detail.copyHex'), action: () => copyText(d.bytes || '', t('toast.copyHex')) },
+    { label: t('detail.copyAsm'), action: () => copyText(asm, t('toast.copyAsm')) },
+  ];
+  menu([
+    ...header,
+    ...(jumpTarget != null ? [{
+      label: pick(`${jumpLabel} へジャンプ`, `Jump to ${jumpLabel}`),
+      action: () => app.goToAddress(jumpTarget, { announce: true }),
+    }] : []),
+    { label: pick('疑似Cを開く (Space)', 'Open Pseudo-C (Space)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) openFunctionSurfaceOrToast(app, d.address, 'pseudocode'); } },
+    { label: pick('相互参照 (X)', 'Xrefs (X)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showXrefs(app, d.address); } },
+    { label: pick('名前を付ける (N)', 'Rename (N)'), disabled: !hasAddr,
+      action: () => { if (hasAddr) showRename(app, fnStart); } },
+    ...(hasAddr && app.bookmarks ? [{
+      label: hasBookmark
+        ? pick('☆ ブックマークを解除 (B)', '☆ Remove bookmark (B)')
+        : pick('★ このアドレスをブックマーク (B)', '★ Bookmark this address (B)'),
+      action: () => {
+        const name = app.symbols?.nameAt?.(d.address) || addrHex(d.address);
+        const added = app.bookmarks.toggle?.(d.address, { name });
+        app.updateChrome?.();
+        toast(added
+          ? pick('ブックマークに追加しました', 'Bookmark added')
+          : pick('ブックマークを解除しました', 'Bookmark removed'));
+      },
+    }] : []),
+    { label: pick('コピー…', 'Copy…'), action: () => menu(copyItems, x, y) },
+    ...(assistant ? [askAiMenuItem(assistant, instructionAiItems(assistant, { address: d.address, text: asm }), { x, y })] : []),
+    { label: pick('その他…', 'More…'), action: () => menu(moreItems, x, y) },
   ], x, y);
 }
 
