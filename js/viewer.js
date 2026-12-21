@@ -723,9 +723,13 @@ export class CodeViewer {
     const hit=c.rows.get(fixedCtx.idx);
     if(hit&&hit.mn===mn&&hit.ops===ops&&hit.address===address)return hit.note;
     const note=this._noteFor(row,fixedCtx.idx,mn,ops,asm);
-    // _noteFor merges this chunk's (and its neighbours') branch targets into the
-    // region set; this chunk's notes already account for those, so keep them.
-    c.size=targets?targets.size:-1;
+    // _noteFor may merge this chunk's and its neighbours' branch targets into
+    // the region set. The cache keeps the size it was created with, so any
+    // growth drops it on the next lookup and every note is recomputed against
+    // the grown set; once the set stops growing the cache settles.
+    // REG-LISTING-NOTE-CACHE-TARGET-GROWTH: adopting the grown size here kept
+    // notes cached before the growth (stale "address" instead of "label").
+    // Test: tests/ui/listing-note-cache-branch-targets.test.mjs.
     c.rows.set(fixedCtx.idx,{mn,ops,address,note});
     return note;
   }

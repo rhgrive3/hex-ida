@@ -191,9 +191,12 @@ const fallbackHost = {
   nextSymbolId: 1,
   sentSymbolsKey: null,
   sentSymbolsGeneration: -1,
-  binaryBytes: null,
-  binaryId: null,
+  // Uint8Array -> { client, id, refs, ready }: files loaded in the worker.
+  binaries: new Map(),
   binarySeq: 0,
+  // `decompile.fallback` calls sent to `client` and not yet answered, oldest
+  // first: the worker runs them one at a time in this order.
+  pendingCalls: [],
   idleTimer: null,
   inFlight: 0,
   idleReleaseMs: FALLBACK_WORKER_IDLE_RELEASE_MS,
@@ -228,8 +231,8 @@ export function setDecompileFallbackClientForTest(client, { idleReleaseMs = FALL
   fallbackHost.wasmReady = null;
   fallbackHost.sentSymbolsKey = null;
   fallbackHost.sentSymbolsGeneration = -1;
-  fallbackHost.binaryBytes = null;
-  fallbackHost.binaryId = null;
+  fallbackHost.binaries = new Map();
+  fallbackHost.pendingCalls = [];
   return prev;
 }
 
@@ -250,10 +253,47 @@ function isPlainNoteStore(notes) {
     && hasPrototypeMethods(notes, NoteStore.prototype, NOTE_LOOKUPS);
 }
 
+// Option keys whose values are plain data: a structured clone of them is,
+// for the decompiler, the same input. Anything else stays on this thread.
+//
+// REG-DECOMPILE-OFFTHREAD-IDENTITY (review of the off-thread fallback, Dec
+// 2026): the eligibility test used to reject only top-level functions,
+// `signal` and `budget`, and cloned every other key. For an arm64 C++
+// candidate the query adapter passes `ir` (the projector's semantic
+// projection, recognised by identity and `Object.isFrozen` in
+// js/decompiler/semantic-views.js) and `cxxEvidence` (WeakSet-branded
+// objects, js/analysis/cxx/object-evidence.js). A clone loses that identity,
+// so the worker silently decompiled without `this->member` recovery and
+// published different text than the main thread. Expected: such calls run
+// the unchanged main-thread fallback. Test:
+// tests/platform/decompile-offthread-fallback.test.mjs ("identity-bearing
+// options stay on the main thread").
+const FALLBACK_WORKER_PLAIN_KEYS = new Set([
+  'name', 'addr', 'architectureId', 'objcSyntax', 'allowGeneralObjcWasm', 'returnsValue',
+  'symbols', 'sections', 'regions', 'relocations', 'addressRefs',
+  'functionPrototype', 'dwarfTypes', 'functionDwarfTypes', 'dwarfGlobals',
+  'profile', 'decompilerTimeBudgetMs', 'phase8TimeBudgetMs', 'phase8WorkBudget',
+  'renderProvenanceBudget', 'renderProvenanceBindingBudget',
+]);
+
+function isPlainDataValue(value) {
+  if (value == null) return true;
+  const type = typeof value;
+  if (type === 'function' || type === 'symbol') return false;
+  if (type !== 'object') return true;
+  // A frozen value may be recognised by identity (semantic projections are).
+  if (Object.isFrozen(value)) return ArrayBuffer.isView(value);
+  if (ArrayBuffer.isView(value)) return true;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null || proto === Array.prototype
+    || proto === Map.prototype || proto === Set.prototype;
+}
+
 /**
- * Which calls may run in the worker. `offThreadFallback.symbols` is the
- * symbol table behind the caller's `symbolFor` closure, which must be exactly
- * `(a) => symbols?.nameAt?.(a) ?? null`.
+ * Which calls may run in the worker: every option key must be known plain
+ * data (above), `symbolFor`, `notes` or `fileBytes`. `offThreadFallback.symbols`
+ * is the symbol table behind the caller's `symbolFor` closure, which must be
+ * exactly `(a) => symbols?.nameAt?.(a) ?? null`.
  */
 function fallbackWorkerEligible(opts, fallbackReason, rpcOpts) {
   if (globalThis.__HEX_DECOMPILE_OFFTHREAD__ === false) return false;
@@ -271,7 +311,7 @@ function fallbackWorkerEligible(opts, fallbackReason, rpcOpts) {
       if (value != null && !isPlainNoteStore(value)) return false;
     } else if (key === 'fileBytes') {
       if (value != null && (!(value instanceof Uint8Array) || value.byteLength > FALLBACK_WORKER_MAX_FILE_BYTES)) return false;
-    } else if (typeof value === 'function' || key === 'signal' || key === 'budget') {
+    } else if (!FALLBACK_WORKER_PLAIN_KEYS.has(key) || !isPlainDataValue(value)) {
       return false;
     }
   }
@@ -287,8 +327,7 @@ function fallbackClient() {
     fallbackHost.wasmReady = null;
     fallbackHost.sentSymbolsKey = null;
     fallbackHost.sentSymbolsGeneration = -1;
-    fallbackHost.binaryBytes = null;
-    fallbackHost.binaryId = null;
+    fallbackHost.binaries = new Map();
   }
   return fallbackHost.client;
 }
@@ -308,20 +347,58 @@ async function ensureFallbackWasm(client) {
   return true;
 }
 
-async function ensureFallbackBinary(client, bytes) {
-  if (fallbackHost.binaryBytes === bytes && fallbackHost.binaryId) return fallbackHost.binaryId;
-  if (fallbackHost.binaryId) {
-    const prevId = fallbackHost.binaryId;
-    fallbackHost.binaryBytes = null;
-    fallbackHost.binaryId = null;
-    await client.releaseBinary(prevId);
+// REG-DECOMPILE-OFFTHREAD-BINARY-RACE (review of the off-thread fallback,
+// Dec 2026): the worker's copy of the file used to live in one slot. Two
+// first fallbacks started together both loaded the file (one copy of up to
+// 64 MB orphaned in the worker), and two calls with different `fileBytes`
+// (a patch made between them) released each other's id, so both failed with
+// FALLBACK_STATE_MISSING three times and fell back to a main-thread
+// decompile. Expected: one load per bytes, shared by concurrent calls, and
+// released only once no call uses it. Test:
+// tests/platform/decompile-offthread-fallback.test.mjs ("concurrent
+// fallbacks share one load of the file").
+function acquireFallbackBinary(client, bytes) {
+  let entry = fallbackHost.binaries.get(bytes);
+  if (entry && entry.client !== client) {
+    fallbackHost.binaries.delete(bytes);
+    entry = null;
   }
-  const id = `decompile-fallback-file-${++fallbackHost.binarySeq}`;
-  const res = await client.loadBinary(id, bytes, { retainForRespawn: true });
-  if (!res || !res.ok) return null;
-  fallbackHost.binaryBytes = bytes;
-  fallbackHost.binaryId = id;
-  return id;
+  if (!entry) {
+    // Keep at most the file a call is using: drop idle copies of other files.
+    releaseIdleFallbackBinaries(client);
+    const id = `decompile-fallback-file-${++fallbackHost.binarySeq}`;
+    entry = { client, id, refs: 0, ready: null };
+    const created = entry;
+    entry.ready = Promise.resolve(client.loadBinary(id, bytes, { retainForRespawn: true }))
+      .then((res) => Boolean(res && res.ok), (err) => {
+        recordFallback('decompile:offthread_binary_load_failed', err);
+        return false;
+      })
+      .then((ok) => {
+        if (!ok && fallbackHost.binaries.get(bytes) === created) fallbackHost.binaries.delete(bytes);
+        return ok;
+      });
+    fallbackHost.binaries.set(bytes, entry);
+  }
+  entry.refs++;
+  return entry;
+}
+
+function releaseFallbackBinaryLease(entry) {
+  // The last file used stays loaded for the next call; another file's load
+  // releases it once no call holds it.
+  entry.refs = Math.max(0, entry.refs - 1);
+}
+
+function releaseIdleFallbackBinaries(client) {
+  for (const [bytes, entry] of fallbackHost.binaries) {
+    if (entry.refs > 0) continue;
+    fallbackHost.binaries.delete(bytes);
+    if (entry.client !== client || client.isDisposed) continue;
+    Promise.resolve(client.releaseBinary(entry.id)).catch((err) => {
+      recordFallback('decompile:offthread_binary_release_failed', err);
+    });
+  }
 }
 
 function symbolsKeyFor(symbols) {
@@ -341,6 +418,30 @@ function notesSnapshot(notes) {
   return data;
 }
 
+/** Whether `pending` is the oldest unanswered fallback call on its client (the one the worker runs). */
+function ownsRunningFallback(pending) {
+  for (const other of fallbackHost.pendingCalls) {
+    if (other.client === pending.client) return other === pending;
+  }
+  return false;
+}
+
+const reducedFallbackResults = new WeakSet();
+
+function markReducedFallbackResult(value) {
+  if (value && typeof value === 'object') reducedFallbackResults.add(value);
+  return value;
+}
+
+/**
+ * True for a result computed by the off-thread fallback: it carries only what
+ * the query adapter publishes (no `ir`, `types`, full `ctx`), so it must not
+ * stand in where those internals are read (the translation-unit packager).
+ */
+export function isReducedDecompileResult(value) {
+  return value !== null && typeof value === 'object' && reducedFallbackResults.has(value);
+}
+
 async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, signal) {
   if (!fallbackWorkerEligible(opts, fallbackReason, rpcOpts)) return null;
   const aborted = () => new AbortError(signal?.reason ?? 'aborted');
@@ -357,59 +458,68 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
       if (!(await ensureFallbackWasm(client))) break;
       if (signal?.aborted) throw aborted();
       const cloneOpts = {};
-      let fileBytesId = null;
       for (const key of keyOrder) {
-        if (key === 'symbolFor' || key === 'notes') continue;
-        if (key === 'fileBytes' && opts.fileBytes instanceof Uint8Array) {
-          fileBytesId = await ensureFallbackBinary(client, opts.fileBytes);
-          if (!fileBytesId) break;
-          continue;
-        }
+        if (key === 'symbolFor' || key === 'notes' || key === 'fileBytes') continue;
         cloneOpts[key] = opts[key];
       }
-      if (opts.fileBytes instanceof Uint8Array && !fileBytesId) break;
-      if (signal?.aborted) throw aborted();
+      const lease = opts.fileBytes instanceof Uint8Array ? acquireFallbackBinary(client, opts.fileBytes) : null;
+      const pending = { client };
+      let res;
+      try {
+        if (lease && !(await lease.ready)) break;
+        if (signal?.aborted) throw aborted();
 
-      // Keyed when sent: a rename during the awaits above changes the key.
-      const symbolsKey = symbols ? symbolsKeyFor(symbols) : null;
-      const sendSymbols = Boolean(symbols) && (forceSymbols
-        || fallbackHost.sentSymbolsKey !== symbolsKey
-        || fallbackHost.sentSymbolsGeneration !== client.generation);
-      const args = {
-        model,
-        opts: cloneOpts,
-        keyOrder,
-        fallbackReason,
-        fileBytesId,
-        notes: hasNotesKey ? { value: notes, raw: opts.notes == null ? opts.notes : undefined } : null,
-        // null: no table (or no symbolFor at all), so symbolFor answers null.
-        symbols: !symbols ? null : {
-          key: symbolsKey,
-          data: sendSymbols ? {
-            addrs: symbols.addrs,
-            names: symbols.names,
-            kinds: symbols.kinds,
-            renames: symbols.renames,
-          } : null,
-        },
-      };
-      const res = await client.call('decompile.fallback', args, { signal });
-      if (res.ok) {
-        if (symbols) {
+        // Keyed when sent: a rename during the awaits above changes the key.
+        const symbolsKey = symbols ? symbolsKeyFor(symbols) : null;
+        const sendSymbols = Boolean(symbols) && (forceSymbols
+          || fallbackHost.sentSymbolsKey !== symbolsKey
+          || fallbackHost.sentSymbolsGeneration !== client.generation);
+        const args = {
+          model,
+          opts: cloneOpts,
+          keyOrder,
+          fallbackReason,
+          fileBytesId: lease ? lease.id : null,
+          notes: hasNotesKey ? { value: notes, raw: opts.notes == null ? opts.notes : undefined } : null,
+          // null: no table (or no symbolFor at all), so symbolFor answers null.
+          symbols: !symbols ? null : {
+            key: symbolsKey,
+            data: sendSymbols ? {
+              addrs: symbols.addrs,
+              names: symbols.names,
+              kinds: symbols.kinds,
+              renames: symbols.renames,
+            } : null,
+          },
+        };
+        fallbackHost.pendingCalls.push(pending);
+        res = await client.call('decompile.fallback', args, { signal });
+        if (res.ok && symbols) {
           fallbackHost.sentSymbolsKey = symbolsKey;
           fallbackHost.sentSymbolsGeneration = client.generation;
         }
+      } finally {
+        if (lease) releaseFallbackBinaryLease(lease);
+        if (signal?.aborted && res && !res.ok && ownsRunningFallback(pending)) {
+          // REG-DECOMPILE-OFFTHREAD-ABORT-OWNER (review, Dec 2026): the
+          // worker is still busy with this abandoned decompile: stop it now
+          // (no CPU spent on a result nobody waits for); the next fallback
+          // starts a fresh worker on demand. Only when this call is the one
+          // running: aborting a call still queued behind another used to
+          // terminate the worker under that other, unrelated decompile.
+          // Test: tests/platform/decompile-offthread-fallback.test.mjs
+          // ("Cancel of a queued fallback leaves the running one alone").
+          disposeFallbackClient(client);
+        }
+        const at = fallbackHost.pendingCalls.indexOf(pending);
+        if (at >= 0) fallbackHost.pendingCalls.splice(at, 1);
+      }
+      if (res.ok) {
         // The worker's telemetry is its own; keep this thread's result counter whole.
         recordFallback('decompile_result:js');
-        return res.value;
+        return markReducedFallbackResult(res.value);
       }
-      if (signal?.aborted) {
-        // The worker is still busy with the abandoned decompile: stop it now
-        // (no CPU spent on a result nobody waits for). The next fallback
-        // starts a fresh worker on demand.
-        disposeFallbackClient(client);
-        throw aborted();
-      }
+      if (signal?.aborted) throw aborted();
       const code = res.error?.code;
       if (code === 'disposed' || code === 'aborted' || code === 'worker_error') continue;
       if (res.error?.message === FALLBACK_STATE_MISSING) {

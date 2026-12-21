@@ -88,3 +88,25 @@ test('REG-UI-ADDRBAR-OVERFLOW: runtime scroll, ResizeObserver, window.resize fal
   // A1-b: the bar still scrolls horizontally.
   assert.match(css, /\.addrbar\s*\{[^}]*overflow-x:\s*auto;/);
 });
+
+// The アセンブリ/16進 switch and 解説 join the bar (in an .addr-modes span) after
+// bindAddrbarOverflow ran; update() skips re-measuring because the observer
+// "tracks content", so that span must be observed too.
+test('REG-UI-ADDRBAR-OVERFLOW: a child appended after binding is observed', () => {
+  const observed = [];
+  class MockRO { constructor() {} observe(el) { observed.push(el); } disconnect() {} }
+  const bar = { clientWidth: 320, scrollWidth: 320, scrollLeft: 0, dataset: {}, children: [{ id: 'a' }], addEventListener() {}, removeEventListener() {} };
+  const binding = bindAddrbarOverflow(bar, { ResizeObserverImpl: MockRO, win: null });
+  assert.equal(binding.tracksContent, true);
+  const modes = { id: 'addr-modes' };
+  bar.scrollWidth = 480;
+  binding.observe(modes);
+  assert.ok(observed.includes(modes), 'the late child is observed');
+  assert.equal(bar.dataset.overflowEnd, 'true', 'and the bar is re-measured once');
+  binding.detach();
+  binding.observe({ id: 'after-detach' });
+  assert.equal(observed.some((el) => el.id === 'after-detach'), false);
+
+  const src = fs.readFileSync(new URL('../js/ui/product-base.js', import.meta.url), 'utf8');
+  assert.match(src, /addrbar\.append\(modes\);[\s\S]{0,400}?observeAddrbarChild\(modes\);/, 'placeModes observes the span it appends');
+});

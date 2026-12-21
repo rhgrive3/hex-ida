@@ -1158,6 +1158,16 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/listing-note-cache-branch-targets.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/assistant-lazy-panels-rejection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/ui/fewer-clearer-screens.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
