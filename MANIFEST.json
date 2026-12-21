@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-21T02:51:02.000Z",
-  "baseCommit": "eb5c3c6a2baf",
+  "generatedAt": "2026-12-21T05:19:06.000Z",
+  "baseCommit": "302c3b876109",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "73dfa4cf5584ec96e8ee26d555d5c72da3621627891a9018a356401fe8767a7f",
+    "sourceFingerprint": "51083b5534d3f5780d12a8558531ccad1eda11fa360e082f7b410518be5166bb",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "04d16290a096d71b4d09d72f97d48d684b7ba824",
       "js/core/hex-engine-wasm.js": "b219f5525bbba61ff6f414c94520e9b02f435ff5",
-      "userscript/hex.user.template.js": "d64df83ab3c070bb8616c292d7a293e0f78a0362",
-      "userscript/release-version.json": "4b6a5b808447d75e927039d41fe8cc3171665284"
+      "userscript/hex.user.template.js": "86c614c0a6a21a06578684948e884233cd7108be",
+      "userscript/release-version.json": "61f3ccdb8c10bfaa3989786965393ec96b7acfcf"
     }
   },
   "summary": {
     "totalFiles": 1216,
-    "totalLines": 596614,
-    "totalFunctions": 15793,
+    "totalLines": 596840,
+    "totalFunctions": 15798,
     "totalClasses": 319,
     "totalConstants": 7492,
-    "totalExports": 7258,
+    "totalExports": 7260,
     "totalGlobals": 227,
     "parseErrors": 0,
     "byGroup": {
@@ -54,8 +54,8 @@
       },
       "analysis": {
         "files": 218,
-        "lines": 108103,
-        "functions": 2463,
+        "lines": 108167,
+        "functions": 2466,
         "classes": 60
       },
       "apple": {
@@ -102,7 +102,7 @@
       },
       "core": {
         "files": 57,
-        "lines": 23792,
+        "lines": 23827,
         "functions": 553,
         "classes": 26
       },
@@ -114,8 +114,8 @@
       },
       "decompiler": {
         "files": 102,
-        "lines": 108259,
-        "functions": 2324,
+        "lines": 108386,
+        "functions": 2326,
         "classes": 10
       },
       "diff": {
@@ -7280,7 +7280,7 @@
       "path": "js/analysis/debug/dwarf.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2607,
+      "lines": 2664,
       "dependencies": [
         "js/analysis/debug/provider.js",
         "js/analysis/status.js",
@@ -7343,6 +7343,9 @@
         "decodeDwarfFrameBase",
         "decodeDwarfLocation",
         "dwarfRetX0Evidence",
+        "linkedCDefinition",
+        "localDwarfType",
+        "hasSignedIntResult",
         "dwarfLinkedGpCallEvidence",
         "extractFunctionPrototypes"
       ],
@@ -9523,7 +9526,7 @@
       "path": "js/analysis/query/app-adapter.js",
       "group": "analysis",
       "sourceType": "module",
-      "lines": 2961,
+      "lines": 2968,
       "dependencies": [
         "js/analysis/cxx/project.js",
         "js/analysis/cxx/query-recovery.js",
@@ -22237,7 +22240,7 @@
       "path": "js/core/hex-engine-bridge.js",
       "group": "core",
       "sourceType": "module",
-      "lines": 10492,
+      "lines": 10527,
       "dependencies": [
         "js/core/bridge-hexsig.js",
         "js/core/bridge-swift.js",
@@ -25554,7 +25557,7 @@
       "path": "js/decompiler/ida-pointers.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 7266,
+      "lines": 7270,
       "dependencies": [
         "js/decompiler/ida-pointers-wasm-bridge.js",
         "js/decompiler/ida-stages-wasm-bridge.js"
@@ -25899,7 +25902,7 @@
       "path": "js/decompiler/ida-structure.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 6956,
+      "lines": 6968,
       "dependencies": [
         "js/decompiler/ida-structure-wasm-bridge.js"
       ],
@@ -26192,7 +26195,7 @@
       "path": "js/decompiler/ida-style.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 18986,
+      "lines": 19007,
       "dependencies": [
         "js/core/hex-engine-bridge.js",
         "js/decompiler/call-prototypes.js",
@@ -26726,7 +26729,7 @@
       "path": "js/decompiler/linked-arm64-display.js",
       "group": "decompiler",
       "sourceType": "module",
-      "lines": 147,
+      "lines": 237,
       "dependencies": [
         "js/decompiler/wasm-user-overlay.js"
       ],
@@ -26735,7 +26738,9 @@
         "signedLowReturnWidth",
         "displayRetX0",
         "displayGlobalSlots",
-        "displayFrameSave"
+        "displayFrameSave",
+        "displayReadonlyWords",
+        "restoreStackAddress"
       ],
       "classes": [],
       "constants": [],
@@ -26744,7 +26749,9 @@
         "signedLowReturnWidth",
         "displayRetX0",
         "displayGlobalSlots",
-        "displayFrameSave"
+        "displayFrameSave",
+        "displayReadonlyWords",
+        "restoreStackAddress"
       ],
       "globals": [],
       "migrationStatus": "pending",
