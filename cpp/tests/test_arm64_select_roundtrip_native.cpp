@@ -20,6 +20,17 @@ void run(const std::string& cmd) {
   }
 }
 
+std::string decompile(const std::vector<uint32_t>& words, const char* name, uint32_t flags) {
+  hex_engine_scratch_reset();
+  if (hex_engine_decompile_arm64(words.data(), words.size(), 0x1000, name,
+                                 std::char_traits<char>::length(name), flags) != HEX_OK ||
+      !hex_engine_decompile_get_text_len()) {
+    std::fprintf(stderr, "Failed to decompile %s\n", name);
+    std::exit(1);
+  }
+  return {hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len()};
+}
+
 std::string emit(const std::string& clang, const std::string& objcopy,
                  const std::string& source, const char* name, uint32_t flags) {
   run(clang + " --target=aarch64-linux-gnu -O2 -fno-unroll-loops -c " + source +
@@ -30,14 +41,7 @@ std::string emit(const std::string& clang, const std::string& objcopy,
   std::vector<uint32_t> words(bytes / 4);
   input.seekg(0);
   if (!input.read(reinterpret_cast<char*>(words.data()), bytes)) std::exit(1);
-  hex_engine_scratch_reset();
-  if (hex_engine_decompile_arm64(words.data(), words.size(), 0x1000, name,
-                                 std::char_traits<char>::length(name), flags) != HEX_OK ||
-      !hex_engine_decompile_get_text_len()) {
-    std::fprintf(stderr, "Failed to decompile %s\n", name);
-    std::exit(1);
-  }
-  return {hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len()};
+  return decompile(words, name, flags);
 }
 }  // namespace
 
@@ -51,6 +55,10 @@ int main() {
   const std::string objcopy = std::system("command -v llvm-objcopy-18 >/dev/null") == 0
       ? "llvm-objcopy-18" : std::system("command -v llvm-objcopy >/dev/null") == 0
       ? "llvm-objcopy" : "aarch64-linux-gnu-objcopy";
+  if (std::system(("command -v " + objcopy + " >/dev/null").c_str()) != 0) {
+    std::fprintf(stderr, "AArch64 tests require llvm-objcopy or aarch64-linux-gnu-objcopy\n");
+    return 1;
+  }
   struct Case { const char* name; const char* body; bool cpp; const char* args; };
   const Case cases[] = {
     {"wide", "return (a < b ? 5ULL : 2ULL) << (s & 63);", true, "a,b,s"},
@@ -97,6 +105,15 @@ int main() {
       checks += "if ((uint64_t)" + std::string(name) + "(" + args + ") != " + ref +
                 "(a,b,s)) { fprintf(stderr, \"" + name + "(%u,%u,%u) differs\\n\",a,b,s); return 1; }\n";
     }
+    // #10114: retain these Clang 18 witnesses even if future compilers
+    // lower the same sources differently. CSEL yields 5 or 2, then ROR
+    // or EXTR by 24 needs a 64-bit left operand for the shift by 40.
+    generated << decompile({0x52800048, 0x6b01001f, 0x528000a9, 0x9a883128,
+                            0x93c86100, 0xd65f03c0}, "fixed_rotate", flags) << '\n';
+    generated << decompile({0x6b01001f, 0x52800048, 0x528000a9, 0x9a883128,
+                            0x2a0203e9, 0x93c96100, 0xd65f03c0}, "fixed_extract", flags) << '\n';
+    checks += "if ((uint64_t)fixed_rotate(a,b) != ref_rotate(a,b,s)) return 2;\n";
+    checks += "if ((uint64_t)fixed_extract(a,b,s) != ref_extract(a,b,s)) return 3;\n";
     generated.close();
     driver << R"C(
 #include "generated.c"

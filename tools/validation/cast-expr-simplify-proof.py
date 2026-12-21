@@ -309,10 +309,12 @@ static void probe_neg_offset() {
 // REG-ADDS-W-GE: run the real expression builder and C printer.
 static void probe_adds() {
   static uint8_t out[262144], scratch[262144];
-  struct FlagCase { IrOp op; unsigned cc; };
+  struct FlagCase { IrOp op; unsigned cc; uint64_t rhs = 0; };
   const FlagCase cases[] = {{OP_FLAG_ADD, 10}, {OP_FLAG_ADD, 11}, {OP_FLAG_ADD, 0},
-                            {OP_FLAG_ADD, 2}, {OP_FLAG_SUB, 4}, {OP_FLAG_TST, 1}};
-  for (auto [op, cc] : cases) {
+                            {OP_FLAG_ADD, 2}, {OP_FLAG_SUB, 4}, {OP_FLAG_TST, 1},
+                            {OP_FLAG_ADD, 0, 1}, {OP_FLAG_ADD, 0, 0x7fffffff},
+                            {OP_FLAG_ADD, 0, 0x80000000}, {OP_FLAG_ADD, 0, 0x100000001ULL}};
+  for (auto [op, cc, rhs] : cases) {
     hex::Arena oa, sa;
     oa.init_fixed(out, sizeof(out)); sa.init_fixed(scratch, sizeof(scratch));
     IrInst ins[8]{};
@@ -321,6 +323,7 @@ static void probe_adds() {
       ins[i].op = OP_PARAM; ins[i].reg_class = REG_CLASS_GP;
       ins[i].slot = i; ins[i].width = 64; ins[i].pc = 0x1000 + i*4;
     }
+    if (rhs) { ins[1].op = OP_CONST; ins[1].imm = rhs; }
     ins[4].op = op; ins[4].reg_class = REG_CLASS_FLAGS;
     ins[4].width = 32; ins[4].src0 = 0; ins[4].src1 = 1;
     ins[5] = ins[3]; ins[5].op = OP_SELECT; ins[5].src0 = 4;
@@ -588,6 +591,12 @@ def prove_word_flags(lines):
         "WORD 2 | (uint32_t)a1 + (uint32_t)a2 < (uint32_t)a1 ? a3 : a4",
         "WORD 4 | (int32_t)((uint32_t)a1 - (uint32_t)a2) < 0 ? a3 : a4",
         "WORD 1 | ((uint32_t)a1 & (uint32_t)a2) != 0 ? a3 : a4",
+        # #10114: CMN W must wrap at UINT32_MAX + 1. The first three
+        # literals fit int or unsigned int. A wider RHS needs truncation.
+        "WORD 0 | (uint32_t)a1 + 1 == 0 ? a3 : a4",
+        "WORD 0 | (uint32_t)a1 + 0x7FFFFFFF == 0 ? a3 : a4",
+        "WORD 0 | (uint32_t)a1 + 0x80000000 == 0 ? a3 : a4",
+        "WORD 0 | (uint32_t)a1 + (uint32_t)0x100000001 == 0 ? a3 : a4",
     ]:
         raise AssertionError(f"Unexpected word flag projections: {lines}")
     checks = [(op, f"""
