@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-21T10:50:52.000Z",
-  "baseCommit": "76a1da8357fb",
+  "generatedAt": "2026-12-21T13:39:05.000Z",
+  "baseCommit": "f058dacca719",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "856ef0464ceede7824f928c4135c35812e5c674fee180ac5f7de8a067136a8e4",
+    "sourceFingerprint": "642411ff98789648916b8ff9af12dbf95236aa107b832bd128224dc59caeef30",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "04d16290a096d71b4d09d72f97d48d684b7ba824",
       "js/core/hex-engine-wasm.js": "b219f5525bbba61ff6f414c94520e9b02f435ff5",
-      "userscript/hex.user.template.js": "bd611e5f7b3f8ef8fbea1510ca80128b6feaafca",
-      "userscript/release-version.json": "61f0f864f97df24aa582adf5232c914549b708d6"
+      "userscript/hex.user.template.js": "21b758be59a459818629302ade6d1cd85fe172a5",
+      "userscript/release-version.json": "a6caa849ec89548f67ea3da2619b22b875cf8b84"
     }
   },
   "summary": {
     "totalFiles": 1218,
-    "totalLines": 599622,
+    "totalLines": 599599,
     "totalFunctions": 15879,
     "totalClasses": 319,
     "totalConstants": 7516,
@@ -36,7 +36,7 @@
       },
       "root": {
         "files": 119,
-        "lines": 98929,
+        "lines": 98908,
         "functions": 2243,
         "classes": 25
       },
@@ -246,7 +246,7 @@
       },
       "ui": {
         "files": 56,
-        "lines": 38641,
+        "lines": 38639,
         "functions": 734,
         "classes": 5
       },
@@ -36729,7 +36729,7 @@
       "path": "js/panels-base.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 6217,
+      "lines": 6192,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/analysis/cxx/query-recovery.js",
@@ -41826,7 +41826,7 @@
       "path": "js/sample.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 697,
+      "lines": 701,
       "dependencies": [],
       "functions": [
         "u",
@@ -54794,7 +54794,7 @@
       "path": "js/ui/product-base.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 8055,
+      "lines": 8053,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/ai/interaction/omnibox.js",
