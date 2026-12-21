@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { buildSemanticModel } from '../../js/blocks.js';
 import { decompile, tryDecompileFastPath, decompileJsFallback } from '../../js/decompile.js';
 import {
+  FALLBACK_STATE_MISSING,
   decompileOffThread,
   isReducedDecompileResult,
   reduceDecompileResultForTransfer,
@@ -222,6 +223,71 @@ test('worker failure, opt-out and unclonable inputs run the unchanged main-threa
   }
 });
 
+test('a lost worker state is retried by its error code, not by message text', async () => {
+  const symbols = symbolTable();
+  const expected = decompile(arm64Model(fallbackEntries), queryOpts(symbols)).pseudocode;
+  // The code decides even when the message says something else.
+  let first = true;
+  const coded = fakeClient(async (method, args) => {
+    if (first) {
+      first = false;
+      return { ok: false, error: { code: 'internal', causeCode: FALLBACK_STATE_MISSING, message: 'Error: worker restarted' } };
+    }
+    return { ok: true, value: { pseudocode: `worker:${args.symbols?.data ? 'resent' : 'cached'}`, engine: 'js' } };
+  });
+  setDecompileFallbackClientForTest(coded);
+  try {
+    const out = await decompileOffThread(arm64Model(fallbackEntries), queryOpts(symbols), { offThreadFallback: { symbols } });
+    assert.equal(out.pseudocode, 'worker:resent', 'retried in the worker with the symbols sent again');
+    assert.equal(coded.calls.length, 2);
+  } finally {
+    setDecompileFallbackClientForTest(null);
+  }
+  // Message text alone is not a retry signal: one call, then the main thread.
+  const textOnly = fakeClient(async () => ({ ok: false, error: { code: 'internal', message: 'decompile-fallback-state-missing' } }));
+  setDecompileFallbackClientForTest(textOnly);
+  try {
+    const out = await decompileOffThread(arm64Model(fallbackEntries), queryOpts(symbols), { offThreadFallback: { symbols } });
+    assert.equal(out.pseudocode, expected);
+    assert.equal(textOnly.calls.length, 1);
+  } finally {
+    setDecompileFallbackClientForTest(null);
+  }
+});
+
+test('real worker: a symbol table the worker lacks is resent through the RPC error code', async () => {
+  const real = createEngineClient({ maxWorkers: 1 });
+  let stripped = 0;
+  // The main thread believes the worker already holds this table: the first
+  // call goes without it, as after a lost worker-side cache.
+  const client = new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'call') {
+        return (method, args, options) => {
+          if (method === 'decompile.fallback' && stripped === 0 && args?.symbols?.data) {
+            stripped++;
+            return target.call(method, { ...args, symbols: { ...args.symbols, data: null } }, options);
+          }
+          return target.call(method, args, options);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  setDecompileFallbackClientForTest(client);
+  try {
+    const symbols = symbolTable();
+    const out = await decompileOffThread(arm64Model(fallbackEntries), queryOpts(symbols), { offThreadFallback: { symbols } });
+    assert.equal(stripped, 1);
+    assert.equal(Object.hasOwn(out, 'ir'), false, 'the retry ran in the worker');
+    assert.match(out.pseudocode, /renamed_callee/);
+  } finally {
+    setDecompileFallbackClientForTest(null);
+    await real.dispose();
+  }
+});
+
 test('the transferred result keeps every field the adapter publishes and drops only internal ones', () => {
   const out = {
     pseudocode: 'int f(void);', lines: [{ text: 'x' }], completeness: 'partial', lossReasons: ['a'],
@@ -351,7 +417,7 @@ function sequentialClient({ onRun } = {}) {
       queue.shift();
       running = false;
       if (job.args.fileBytesId != null && !loaded.has(job.args.fileBytesId)) {
-        job.resolve({ ok: false, error: { code: 'internal', message: 'decompile-fallback-state-missing' } });
+        job.resolve({ ok: false, error: { code: 'internal', causeCode: FALLBACK_STATE_MISSING, message: 'decompile-fallback-state-missing' } });
       } else {
         job.resolve({ ok: true, value: { pseudocode: `ran:${loaded.get(job.args.fileBytesId)?.[0] ?? '-'}`, engine: 'js' } });
       }

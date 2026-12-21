@@ -177,7 +177,15 @@ const FALLBACK_WORKER_MAX_FILE_BYTES = 64 * 1024 * 1024;
 // file bytes (and, until V8 collects it, the last decompile's garbage):
 // release it once fallbacks stop, so an idle iPad tab does not keep it.
 const FALLBACK_WORKER_IDLE_RELEASE_MS = 45_000;
-const FALLBACK_STATE_MISSING = 'decompile-fallback-state-missing';
+// The worker lost (or never got) the symbol table or file a call relies on;
+// the main thread resends them and retries. Sent as the RPC error's
+// `causeCode` (js/platform/engine-worker.js), never matched by message text.
+export const FALLBACK_STATE_MISSING = 'FALLBACK_STATE_MISSING';
+function fallbackStateMissing() {
+  const error = new Error('decompile-fallback-state-missing');
+  error.code = FALLBACK_STATE_MISSING;
+  return error;
+}
 const INTERNAL_RESULT_FIELDS = new Set(DECOMPILE_INTERNAL_FIELDS);
 const INTERNAL_RESULT_FIELDS_KEPT = new Set(['engine', 'fallbackReason', 'loss_flags', 'reasons']);
 const NOTE_FIELDS = ['id', 'names', 'comments', 'vars', 'types', 'structs', 'dirty', '_revCounter'];
@@ -522,7 +530,7 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
       if (signal?.aborted) throw aborted();
       const code = res.error?.code;
       if (code === 'disposed' || code === 'aborted' || code === 'worker_error') continue;
-      if (res.error?.message === FALLBACK_STATE_MISSING) {
+      if (res.error?.causeCode === FALLBACK_STATE_MISSING) {
         forceSymbols = true;
         continue;
       }
@@ -602,7 +610,7 @@ export function runDecompileFallbackInWorker(args, host) {
       workerSymbols.key = args.symbols.key;
       workerSymbols.index = rebuildSymbolIndex(args.symbols.data);
     } else if (workerSymbols.key !== args.symbols.key || !workerSymbols.index) {
-      throw new Error(FALLBACK_STATE_MISSING);
+      throw fallbackStateMissing();
     }
     const index = workerSymbols.index;
     symbolFor = (a) => index.nameAt(a) ?? null;
@@ -616,7 +624,7 @@ export function runDecompileFallbackInWorker(args, host) {
       opts.notes = args.notes?.value ? rebuildNoteStore(args.notes.value) : args.notes?.raw;
     } else if (key === 'fileBytes') {
       const bytes = host.getStoredBinary(String(args.fileBytesId));
-      if (!bytes) throw new Error(FALLBACK_STATE_MISSING);
+      if (!bytes) throw fallbackStateMissing();
       opts.fileBytes = bytes;
     } else {
       opts[key] = args.opts[key];

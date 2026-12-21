@@ -219,6 +219,12 @@ registerHandler('wasm.call', async (args, { budget, signal, reasons }) => {
   });
 });
 
+const RPC_CAUSE_CODE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/;
+function rpcCauseCode(err) {
+  const code = err && typeof err === 'object' ? err.code : undefined;
+  return typeof code === 'string' && RPC_CAUSE_CODE.test(code) ? code : undefined;
+}
+
 export function createWorkerMessageDispatcher(postMessageFn) {
   const abortRegistry = createWorkerAbortRegistry();
 
@@ -290,6 +296,10 @@ export function createWorkerMessageDispatcher(postMessageFn) {
           code: isAbort ? 'aborted' : 'internal',
           message: err instanceof Error ? err.message : String(err),
           reason: isAbort ? (err?.reason ?? signal.reason ?? 'aborted') : undefined,
+          // A handler's own error code (err.code), so callers decide on a
+          // stable code instead of matching message text. `code` stays the
+          // RPC-level category above, unchanged for existing callers.
+          causeCode: !isAbort ? rpcCauseCode(err) : undefined,
         },
         budget: budget.toJSON(),
         reasons,
