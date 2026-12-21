@@ -94,6 +94,10 @@ const REASONS = {
     'ファイルが開かれていないため、解析結果を表示できません。前回のファイルを開くか、新しくバイナリを選択してください。',
     'No binary is currently loaded, so analysis results cannot be shown. Open your previous file or choose a binary.',
   ],
+  'macho-object-relocations-unapplied': [
+    'この Mach-O オブジェクトの関数にはリンク前のリロケーションがあります。アセンブリで確認するか、リンク済みのバイナリを開いてください。',
+    'This Mach-O object function has unapplied relocations. Inspect it in Assembly or open the linked binary.',
+  ],
   'per-function-budget-exceeded': [
     'この関数は規模が大きいため、解析の計算上限に達しました。一部のみ表示しています。',
     'This function is large and reached the per-function analysis budget. Partial results are shown.',

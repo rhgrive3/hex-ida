@@ -14,8 +14,8 @@ export const ARM64_A64_SIMD_LOCKED_SCOPE_ID = 'arm64:a64:advanced-simd-fixed-wid
 // Locked corpus identity. The case list is the denominator; pinning its digest
 // here means a silently shrunk or reordered corpus fails the dependency proof
 // instead of quietly proving a smaller claim.
-export const ARM64_A64_SIMD_LOCKED_CASE_COUNT = 891;
-export const ARM64_A64_SIMD_LOCKED_CORPUS_SHA256 = '85918c723035608ba20975371dce17ddb42baf605d6ea76fbb2769747ce17728';
+export const ARM64_A64_SIMD_LOCKED_CASE_COUNT = 894;
+export const ARM64_A64_SIMD_LOCKED_CORPUS_SHA256 = '768939dd06c83a2cea8c99d232425b7233799dcac71ad57b8c1e1cceca2720b0';
 
 export const ARM64_A64_SIMD_ORACLE_IDS = Object.freeze([
   'arm-a64-advanced-simd-encoding-tables',
@@ -24,6 +24,7 @@ export const ARM64_A64_SIMD_ORACLE_IDS = Object.freeze([
 ]);
 
 export const ARM64_A64_SIMD_MNEMONIC_DENOMINATOR = Object.freeze([
+  'eor3',
   'dup','ins','umov','smov','mov','movi','mvni',
   'tbl','tbx','zip1','zip2','uzp1','uzp2','trn1','trn2','ext','rev64','rev64_v',
   'addv','uaddlv','saddlv','smaxv','sminv','umaxv','uminv',
@@ -251,6 +252,11 @@ function makeCases() {
   add('smov', 'zero-destination:w', 'smov wzr, v31.h[7]');
   add('smov', 'zero-destination:x', 'smov xzr, v31.s[3]');
 
+  // REG-ARM64-EOR3: append only. All previous discriminator IDs and
+  // their original digest are checked below, independently of the extension.
+  add('eor3', 'distinct', 'eor3 v31.16b, v0.16b, v30.16b, v1.16b');
+  add('eor3', 'overlap', 'eor3 v0.16b, v2.16b, v0.16b, v3.16b');
+  add('eor3', 'all-same', 'eor3 v31.16b, v31.16b, v31.16b, v31.16b');
   return Object.freeze(cases);
 }
 
@@ -287,8 +293,16 @@ export function validateArm64A64SimdDenominator() {
 }
 
 export function arm64A64SimdCorpusSha256() {
+  if (hashCorpus(ARM64_A64_SIMD_ASSEMBLY_CASES.slice(0, 891)) !==
+      '85918c723035608ba20975371dce17ddb42baf605d6ea76fbb2769747ce17728') {
+    throw new Error('arm64-a64-simd-original-corpus-drift');
+  }
+  return hashCorpus(ARM64_A64_SIMD_ASSEMBLY_CASES);
+}
+
+function hashCorpus(cases) {
   const hash = createHash('sha256');
-  for (const entry of [...ARM64_A64_SIMD_ASSEMBLY_CASES].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+  for (const entry of [...cases].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
     hash.update(`${entry.id}\t${entry.registryMnemonic}\t${entry.form}\t${entry.assembly}\t${entry.expectedMnemonic}\n`);
   }
   return hash.digest('hex');

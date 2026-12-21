@@ -39,6 +39,7 @@
 
 ## AI・Userscript・認証・UI
 
+- [`LOCAL_MCP.md`](LOCAL_MCP.md) — ローカル MCP サーバーの起動・接続・ツール
 - [`ai-architecture.md`](ai-architecture.md) — AI 統合アーキテクチャ
 - [`ai-analyst-ux.md`](ai-analyst-ux.md) — AI アナリスト UX 設計
 - [`ai-integration-contract.md`](ai-integration-contract.md) — AI 統合契約

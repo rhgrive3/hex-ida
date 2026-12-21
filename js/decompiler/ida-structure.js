@@ -5002,7 +5002,10 @@ function passInlineReturnGoto(rs, ctx = null) {
         continue;
       }
       // 1-line void-function tail statement right at the end of the function (implicit return)
+      // REG-PHASE15-BACKEDGE: inlining finish() across an opaque asm
+      // makes a later pass discard the asm as dead after a synthetic return.
       if (ctx?.isVoid && epilogue.length === 0 && nr.indent === minIndent && nr.code.length <= 120
+          && !/^__asm\b/.test(rs[i - 1]?.code ?? '')
           && (!nr.lits || nr.lits.length === 0) && nr.code.endsWith(';')
           && !/[{}]/.test(nr.code) && !isSimpleDeclCode(nr.code) && !BREAK_OR_CONT_RE.test(nr.code)
           && !/^(?:if|else|while|for|do|switch|goto|case|default)\b/.test(nr.code)) {
@@ -5155,10 +5158,13 @@ function passStructureIfGoto(rs, ctx) {
 
   // Collect goto + GNU `&&label` reference counts once for 5b/5c internal-label safety checks (1:1 with C++)
   const gotoRefCounts = new Map();
+  const labelPositions = new Map();
   const addRef = (lb) => gotoRefCounts.set(lb, (gotoRefCounts.get(lb) ?? 0) + 1);
   for (let ri = 0; ri < rs.length; ri++) {
     if (rs[ri].blank) continue;
     const rc = rs[ri].code;
+    const label = isLabelCode(rc);
+    if (label) labelPositions.set(label, ri);
     if (rc.includes('goto')) {
       for (const gm of rc.matchAll(/\bgoto\s+([A-Za-z_]\w*)\s*;/g)) addRef(gm[1]);
     }
@@ -5251,6 +5257,12 @@ function passStructureIfGoto(rs, ctx) {
     }
     if (!safeMiddle || labelIdx < 0 || midDepth !== 0) continue;
     if (nonBlankMid === 0) continue;
+    // REG-PHASE15-BACKEDGE (wasm-phase15-ida-style-full-parity):
+    // if (done) goto exit; goto loop; asm(...); exit: must leave the
+    // backward edge visible to passStructureBackedgeWhileOne.
+    const latch = GOTO_RE.exec(rs[cursor].code);
+    if (latch && nonBlankMid > 1 && labelPositions.get(latch[1]) < i &&
+        /^__asm\b/.test(rs[cursor + 1].code)) continue;
     let innerOk = true;
     for (const ilb of innerLabels) {
       if (!isInternalLabelSafe(ilb, cursor, labelIdx)) { innerOk = false; break; }

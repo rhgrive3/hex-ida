@@ -42,7 +42,7 @@ test('R6-Group-B: locked ARM64 A64 memory and SIMD corpus SHA-256 hashes match c
   assert.equal(arm64A64SimdCorpusSha256(), ARM64_A64_SIMD_LOCKED_CORPUS_SHA256);
   assert.equal(
     ARM64_A64_SIMD_LOCKED_CORPUS_SHA256,
-    '85918c723035608ba20975371dce17ddb42baf605d6ea76fbb2769747ce17728',
+    '768939dd06c83a2cea8c99d232425b7233799dcac71ad57b8c1e1cceca2720b0',
   );
   const inventory = JSON.parse(
     fs.readFileSync(path.join(ROOT, 'tests/machine-effects/a2-denominator-inventory.json'), 'utf8'),

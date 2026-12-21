@@ -31,13 +31,13 @@ function assembleWithLlvmMc(source, directory) {
   const objectPath = path.join(directory, 'simd-denominator.o');
   const llvmMc = executable([process.env.LLVM_MC, '/usr/bin/llvm-mc-18','/usr/bin/llvm-mc','/usr/local/bin/llvm-mc'].filter(Boolean));
   if (llvmMc) {
-    const result = spawnSync(llvmMc, ['--triple=aarch64','--mattr=+fullfp16','--filetype=obj','-o',objectPath], { input:source, encoding:'utf8' });
+    const result = spawnSync(llvmMc, ['--triple=aarch64','--mattr=+fullfp16,+sha3','--filetype=obj','-o',objectPath], { input:source, encoding:'utf8' });
     assert.equal(result.status, 0, `LLVM MC AArch64 assembly failed:\n${result.stderr}`);
     return { objectPath, oracle:'llvm-mc' };
   }
   const clang = executable(['/usr/local/swift/usr/bin/clang','/usr/bin/clang-18','/usr/bin/clang','/usr/local/bin/clang']);
   assert.ok(clang, 'LLVM MC or Clang integrated LLVM MC AArch64 oracle is required');
-  const result = spawnSync(clang, ['--target=aarch64-none-elf','-march=armv8.2-a+fp16','-x','assembler','-c','-o',objectPath,'-'], { input:source, encoding:'utf8' });
+  const result = spawnSync(clang, ['--target=aarch64-none-elf','-march=armv8.2-a+fp16+sha3','-x','assembler','-c','-o',objectPath,'-'], { input:source, encoding:'utf8' });
   assert.equal(result.status, 0, `Clang integrated LLVM MC AArch64 assembly failed:\n${result.stderr}`);
   return { objectPath, oracle:'clang-integrated-llvm-mc' };
 }
@@ -130,9 +130,9 @@ const exact = (bundle) => bundle && ['exact','exact-with-intrinsic'].includes(bu
 
 const denominator = validateArm64A64SimdDenominator();
 assert.equal(denominator.version, ARM64_A64_SIMD_DENOMINATOR_VERSION);
-assert.equal(denominator.mnemonicCount, 108);
-assert.equal(denominator.caseCount, 891);
-assert.equal(denominator.formCount, 891);
+assert.equal(denominator.mnemonicCount, 109);
+assert.equal(denominator.caseCount, 894);
+assert.equal(denominator.formCount, 894);
 assert.equal(denominator.aliasBindingCount, 3);
 assert.deepEqual(denominator.oracleIds, ARM64_A64_SIMD_ORACLE_IDS);
 assert.equal(denominator.schemaVersion, ARM64_A64_SIMD_DENOMINATOR_SCHEMA);
@@ -176,6 +176,9 @@ try {
     const label = `arm64-simd-denominator:${spec.id}`;
     assert.equal(raw.mnemonic, spec.expectedMnemonic, `${label}:${spec.assembly}:${raw.opStr}`);
     const decodedModel = instruction(raw, label);
+    if (spec.registryMnemonic === 'eor3') {
+      decodedModel.word = new DataView(bytes.buffer, bytes.byteOffset).getUint32(index * 4, true);
+    }
     const effects = liftArm64MachineEffects(decodedModel, { instructionId:label });
     assert.ok(effects, `${label}:escaped-dispatch-ownership:${raw.mnemonic} ${raw.opStr}`);
     assert.ok(exact(effects), `${label}:not-exact:${raw.mnemonic} ${raw.opStr}:${effects.unknownEffects?.reason}`);

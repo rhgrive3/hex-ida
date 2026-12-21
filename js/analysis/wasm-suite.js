@@ -284,6 +284,7 @@ function mergeCallsSameHiU32(
   b0EndNum,
   fbRegEndNum,
   callKind,
+  calleeLimit,
 ) {
   const baseHiScaled = minHi * U32_SCALE;
   const allInsideB0 = hasProgSym && hasB0 && b0Valid
@@ -341,7 +342,7 @@ function mergeCallsSameHiU32(
       stamp = 1;
     }
 
-    if (cEnd - cStart <= CALLEE_LIMIT) {
+    if (cEnd - cStart <= calleeLimit) {
       for (let k = cStart; k < cEnd; k++) {
         if (!isProvenCallRow(callKind, k)) continue;
         const k2 = k << 1;
@@ -387,7 +388,7 @@ function mergeCallsSameHiU32(
         const toHi = ctU32[k2 + 1];
         const seenKey = toHi <= MAX_SAFE_HI ? (toHi * U32_SCALE + toLo) : callTo[k];
         if (seenAll.has(seenKey)) continue;
-        if (seenAll.size >= CALLEE_LIMIT) continue;
+        if (seenAll.size >= calleeLimit) continue;
         seenAll.add(seenKey);
         if (toHi === minHi && toLo >= minLo && toLo <= maxLo) {
           const off = (toLo - minLo) >>> 0;
@@ -449,6 +450,7 @@ function mergeCallsGeneral(
   b0,
   fbRegEnd,
   callKind,
+  calleeLimit,
 ) {
   const seenStamp = new Uint16Array(numNodes);
   let stamp = 0;
@@ -524,7 +526,7 @@ function mergeCallsGeneral(
       seenStamp.fill(0);
       stamp = 1;
     }
-    if (cEnd - cStart <= CALLEE_LIMIT) {
+    if (cEnd - cStart <= calleeLimit) {
       for (let k = cStart; k < cEnd; k++) {
         if (!isProvenCallRow(callKind, k)) continue;
         const to = callTo[k];
@@ -569,7 +571,7 @@ function mergeCallsGeneral(
         if (!isProvenCallRow(callKind, k)) continue;
         const to = callTo[k];
         if (seenAll.has(to)) continue;
-        if (seenAll.size >= CALLEE_LIMIT) continue;
+        if (seenAll.size >= calleeLimit) continue;
         seenAll.add(to);
         let v = -1;
         if (useInt32Hash) {
@@ -614,7 +616,7 @@ function mergeCallsGeneral(
   };
 }
 
-export function extractCallGraphFromProgram(program, symbols) {
+export function extractCallGraphFromProgram(program, symbols, { allIndexedCallees = false } = {}) {
   if (!program || typeof program.calleesOf !== 'function') return null;
   const limit = 262144;
   let nodes = null;
@@ -719,6 +721,11 @@ export function extractCallGraphFromProgram(program, symbols) {
     const callLen = typeof program.callCount === 'number'
       ? Math.min(program.callCount, callFrom.length, callTo.length)
       : callFrom.length;
+    // REG-MCP-AARCH64-ELF-FANOUT: ProgramIndex's default 200-result
+    // presentation cap is not a graph traversal limit. For MCP, keep all
+    // distinct known targets within the already bounded typed call rows.
+    // Default users retain the existing ProgramIndex.calleesOf parity.
+    const calleeLimit = allIndexedCallees ? callLen : CALLEE_LIMIT;
     if (callLen === 0) {
       return {
         numNodes,
@@ -824,6 +831,7 @@ export function extractCallGraphFromProgram(program, symbols) {
           b0 !== null ? Number(b0.vmEnd) : -1,
           fbRegEnd !== null ? Number(fbRegEnd) : -1,
           callKind,
+          calleeLimit,
         );
         return { numNodes, nodes, edgeSrc, edgeDst };
       }
@@ -851,6 +859,7 @@ export function extractCallGraphFromProgram(program, symbols) {
       b0,
       fbRegEnd,
       callKind,
+      calleeLimit,
     );
     return { numNodes, nodes, edgeSrc, edgeDst };
   }

@@ -9,7 +9,7 @@ import { liftArm64MemoryEffects } from './memory.js';
 import { liftArm64SimdEffects } from './simd.js';
 import { liftArm64SystemEffects } from './system.js';
 
-export const ARM64_MACHINE_EFFECTS_SEMANTIC_VERSION = '8';
+export const ARM64_MACHINE_EFFECTS_SEMANTIC_VERSION = '9';
 
 const ARM64_EFFECT_FAMILIES = Object.freeze([
   Object.freeze({ id:'flags', lift:liftArm64FlagEffects }),
@@ -946,6 +946,9 @@ function matchesDataProcessingRegisterWord(word, mnemonic) {
 }
 
 function matchesFpSimdWord(word, instruction, mnemonic) {
+  // REG-ARM64-EOR3 (arm64-simd-core.test.mjs): 0xce000c40 cannot be
+  // ordinary two-source EOR. The SIMD owner checks all four register fields.
+  if (((word & 0xffe08000) >>> 0) === 0xce000000) return mnemonic === 'eor3';
   if (((word & 0xff20fc07) >>> 0) === 0x1e202000) {
     if (((word >>> 22) & 3) === 2) return false;
     if ((word & 8) !== 0 && ((word >>> 16) & 31) !== 0) return false;

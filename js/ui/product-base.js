@@ -42,7 +42,7 @@ import { invalidateScopedAnalysis } from '../analysis/query/scoped-host.js';
 import { LRU } from '../lru.js';
 import { invalidateAnalysisCacheAt, clearAnalysisCache } from '../analyze.js';
 import { createLivePropagationController } from '../analysis/live-propagation.js';
-import { resolveUserFunctionPrototype } from '../analysis/query/app-adapter.js';
+import { machOObjectDecompileRequiresLink, resolveUserFunctionPrototype } from '../analysis/query/app-adapter.js';
 import { askAiMenuItem, functionAiItems } from '../ai/interaction/contextual.js';
 import { productDescriptor } from '../platform/product-descriptor.js';
 import * as explorerIndex from './explorer-index.js';
@@ -4625,6 +4625,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         return;
       }
 
+      if (machOObjectDecompileRequiresLink(app, addr)) {
+        renderUnavailablePseudocode('macho-object-relocations-unapplied');
+        return;
+      }
       const res = await app.analyzeFunctionAt(addr, { signal: localSignal });
       if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
       if (!res || !res.model) { content.replaceChildren(errorState(text('関数を解析できません', 'Could not analyse function'), text('このアドレスは現在のコード領域の関数として解析できませんでした。', 'This address could not be analysed as a function in the current code region.'))); return; }

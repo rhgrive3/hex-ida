@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "hex_ida_expr.hpp"
+#include "decompiler/ida_style_common.hpp"
 #include "hex_type_system.hpp"
 
 
@@ -108,7 +109,27 @@ static int32_t run_tidy_case(uint32_t pad_stmts, uint32_t mod_stmts, bool includ
 }
 
 
-int main(){
+// REG-IDA-CALL-ARGUMENT-LOSS: preserve emitter evidence when a temporary
+// with a masked call is folded into its sole consumer.
+static void test_call_argument_loss_notes() {
+  using namespace hex_style;
+  VolatileArena arena(HEX_ARENA_SLOT_VOLATILE_B);
+  StyleCtx ctx(arena, 0, 50000, 0, 4, 1);
+  Str supplied[] = {str_c("/* arguments unknown */"), str_c("/* , additional arguments unknown */"),
+                    str_c("/* varargs unknown */"), str_c("/* , varargs unknown */"),
+                    str_c("/* ordinary */"), str_c("\"/* arguments unknown */\"")};
+  const auto pos = ctx.push_lits_copy(supplied, 6);
+  const auto before = ctx.make_rec(1, 1, str_c("original"), pos, 6, {});
+  auto after = ctx.make_rec(2, 1, str_c("folded"), 0, 0, {});
+  assert(ctx.append_rec_lits_from(after, before, true));
+  assert(after.lit_count == 6u);
+  for (uint16_t i = 0u; i < 4u; ++i) assert(ctx.lits_pool[after.lit_start + i].eq(supplied[i]));
+  assert(ctx.lits_pool[after.lit_start + 4].empty());
+  assert(ctx.lits_pool[after.lit_start + 5].eq(supplied[5]));
+}
+
+int main() {
+  test_call_argument_loss_notes();
   assert(hex_type_arena_init()==HEX_OK);
   struct PinpointSpec {
     const char* name;

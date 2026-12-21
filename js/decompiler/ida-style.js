@@ -225,6 +225,26 @@ function mask(text) {
   return { code: code.trim(), lits, cmt };
 }
 
+// The raw emitters mark incomplete argument lists with these comments.
+const CALL_ARGUMENT_LOSS_NOTES = new Set([
+  '/* arguments unknown */',
+  '/* , additional arguments unknown */',
+  '/* varargs unknown */',
+  '/* , varargs unknown */',
+]);
+
+function callArgumentLossNoteCounts(lines) {
+  const counts = new Map();
+  for (const item of lines) {
+    const text = lineText(item);
+    if (!text.includes('arguments unknown */') && !text.includes('varargs unknown */')) continue;
+    for (const literal of mask(text).lits) {
+      if (CALL_ARGUMENT_LOSS_NOTES.has(literal)) counts.set(literal, (counts.get(literal) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
 // #9993: __hexlitN__ is local to one row. Only mask()'s unpadded
 // indexes denote literals, not a name like __hexlit00__.
 const ROW_LITERAL_RE = /__hexlit(0|[1-9]\d*)__/g;
@@ -2210,7 +2230,12 @@ function retypePointers(sigRec, recs, declRecs, sig, reexecutable = false) {
     ['float', 'float'], ['double', 'double'], ['uint128', 'uint128'],
   ]);
   const candidates = [];
-  for (const [name, type] of sig.params) if (/^(?:uint64|uint64_t|unsigned __int64)$/.test(type)) candidates.push({ name, decl: null });
+  // REG-PHASE15-ABI: a store through (uint32_t *)a1 in one branch
+  // does not change the caller's uint64 ABI. Keep parameter retyping
+  // confined to display mode (wasm-phase15-ida-style-full-parity).
+  if (!reexecutable) {
+    for (const [name, type] of sig.params) if (/^(?:uint64|uint64_t|unsigned __int64)$/.test(type)) candidates.push({ name, decl: null });
+  }
   for (const rec of declRecs) {
     const m = reexecutable
       ? /^(?:uint64|uint64_t) ([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*0)?;$/.exec(rec.code)
@@ -2294,25 +2319,6 @@ function retypePointers(sigRec, recs, declRecs, sig, reexecutable = false) {
       if (coveredIndices.size !== n) { ok = false; break; }
     }
     if (!ok || !total || typeCount.size === 0) continue;
-    if (reexecutable && decl == null) {
-      // In reexecutable mode, only retype a uint64 parameter if it is unconditionally dereferenced
-      // (no null-check guard and no return of X), so differential integer-signature tests stay intact.
-      let hasZeroCmp = false;
-      let isReturned = false;
-      for (let ri = 0; ri < xRecs.length; ri++) {
-        const r = xRecs[ri];
-        if (r === decl) continue;
-        if (r.code === returnVarStr) { isReturned = true; break; }
-        if (r.code.includes('0') && (r.code.includes('==') || r.code.includes('!='))) {
-          RETYPE_CMP_ZERO_RE.lastIndex = 0;
-          for (const m of r.code.matchAll(RETYPE_CMP_ZERO_RE)) {
-            if (m[2] === X) { hasZeroCmp = true; break; }
-          }
-          if (hasZeroCmp) break;
-        }
-      }
-      if (hasZeroCmp || isReturned) continue;
-    }
     let P = null;
     let best = -1;
     for (const [t, n] of typeCount) if (n > best) { P = t; best = n; }
@@ -16696,7 +16702,9 @@ function idaStyleCore(lines, options) {
   // blank line after the declarations
   let lastDecl = -1;
   for (let i = 0; i < out.length; i++) {
-    if (declRecs.has(out[i])) lastDecl = i;
+    // REG-PHASE15-ALIAS: a synthesized pointer alias can be cloned
+    // after insertion. Its declaration kind survives the layout pass.
+    if (declRecs.has(out[i]) || (out[i].kind === 'decl' && out[i].indent === bodyIndent)) lastDecl = i;
     else break;
   }
   if (lastDecl >= 0 && lastDecl + 1 < out.length) {
@@ -16851,6 +16859,7 @@ function finishTranslationUnit(lines, options) {
   }
   // pointer parameters and return types of functions defined in this unit
   const pointerParams = new Map();
+  const registerCasts = new Map();
   const returnTypes = new Map();
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
@@ -16864,6 +16873,21 @@ function finishTranslationUnit(lines, options) {
     returnTypes.set(fname, sig[2].trim());
     const params = splitTop(sig[4], ',').map((p) => /^(.*?\*)\s*a\d+$/.exec(p.trim())?.[1]?.trim() ?? null);
     if (params.some(Boolean)) pointerParams.set(fname, params);
+    // REG-IDA-REGISTER-ADDRESS (wasm-phase15-ida-style-full-parity):
+    // after pointer inference "unsigned __int64 v1 = a1" for void *a1
+    // fails C compilation. Retain the address conversion only in the
+    // leading register declarations, before any block can shadow a1.
+    if (sig[4].includes('void') && sig[4].includes('*')) {
+      const ps = parseSignature(r.code)?.params;
+      for (let j = n + 1; ps && j < recs.length; j++) {
+        const decl = recs[j];
+        if (decl.blank) continue;
+        if (!/^(?:unsigned |__int|_\w+ |void |float |double )/.test(decl.code) ||
+            !decl.code.endsWith(';') || /[{}]/.test(decl.code)) break;
+        const init = /^unsigned __int64 (?:[vt]\d+, )*[vt]\d+ = (a\d+);$/.exec(decl.code);
+        if (init && /^void\s*\*$/.test(ps.get(init[1]) ?? '')) registerCasts.set(j, init[1]);
+      }
+    }
   }
   if (!rename.size && (options._foldHelpers || !pointerParams.size) && !returnTypes.size) return lines;
   const returnTypeRegexes = [];
@@ -16951,9 +16975,17 @@ function finishTranslationUnit(lines, options) {
     }
     r.code = code;
   }
-  if (!touched) return lines;
+  if (!touched && !registerCasts.size) return lines;
   const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
-  return recs.map((r) => recToLine(r, usesObjects));
+  const out = touched ? recs.map((r) => recToLine(r, usesObjects)) : lines.slice();
+  // REG-IDA-REGISTER-ADDRESS: reserializing the other lines can
+  // indent a preceding _QWORD declaration twice. Edit only the copy.
+  for (const [index, arg] of registerCasts) {
+    const item = out[index];
+    const text = lineText(item).replace(' = ' + arg + ';', ' = (uintptr_t)' + arg + ';');
+    out[index] = typeof item === 'string' ? text : { ...item, text };
+  }
+  return out;
 }
 
 /** Splits a translation unit into one chunk per function definition. */
@@ -17126,6 +17158,43 @@ function functionChunks(recs) {
   return { chunks, tail: start };
 }
 
+// REG-IDA-ELSE-BREAK: the native clean view can coalesce terminating
+// else branches in a binary search and leave unreachable sibling breaks.
+// A bare, unconditional break already leaves the shared enclosing block;
+// without an intervening label or directive the next bare break is dead.
+function pruneDisplaySiblingBreaks(lines) {
+  const isBreak = (line) => /^\s*break;\s*$/.test(lineText(line));
+  if (!lines.some((line, i) => i > 0 && isBreak(line) && isBreak(lines[i - 1]))) return lines;
+  const lex = { inBlockComment: false, inString: '' };
+  const out = [];
+  let continuation = false, prevCode = '', kept = null;
+  for (const item of lines) {
+    const text = lineText(item);
+    const isDirective = continuation || /^\s*#/.test(text);
+    continuation = /\\\s*$/.test(text);
+    const inLiteral = lex.inBlockComment || Boolean(lex.inString);
+    if (!isDirective) countCodeBraces(text, lex);
+    const bare = !isDirective && !inLiteral && isBreak(item);
+    const indent = item && typeof item === 'object' && item.indent != null
+      ? item.indent : /^\s*/.exec(text)[0];
+    if (bare && kept?.indent === indent) {
+      if (typeof out[out.length - 1] === 'object') {
+        out[out.length - 1] = mergeSourceObjects(out[out.length - 1], [item]);
+      }
+      continue;
+    }
+    out.push(item);
+    kept = bare && (prevCode === '{' || prevCode === '}' || prevCode.endsWith(';'))
+      ? { indent } : null;
+    if (isDirective || inLiteral) prevCode = '';
+    else {
+      const code = mask(text.trim()).code.trim();
+      if (code) prevCode = code;
+    }
+  }
+  return out.length === lines.length ? lines : out;
+}
+
 export function idaStyleLines(lines, options = {}) {
   if (!Array.isArray(lines) || lines.length === 0) return { lines: Array.isArray(lines) ? lines.slice() : [], applied: false };
   try {
@@ -17188,7 +17257,24 @@ export function idaStyleLines(lines, options = {}) {
       const chunkOpts = reexecutable
         ? { ...options, reexecutable: true, hideCompilePrelude: false, hideHelpers: false }
         : (from === 0 ? options : { ...options, hideCompilePrelude: true });
-      const done = idaStyleCore(part, chunkOpts);
+      let done = idaStyleCore(part, chunkOpts);
+      if (done && !reexecutable) {
+        // REG-IDA-CALL-ARGUMENT-LOSS: Folding t = f(/* arguments unknown */)
+        // into return t can render f() in the native style core. Reuse the
+        // existing JS style core on that chunk, or keep the raw chunk if
+        // neither style path retains the evidence.
+        const originalNotes = callArgumentLossNoteCounts(part);
+        if (originalNotes.size) {
+          const losesNotes = (candidate) => {
+            const notes = callArgumentLossNoteCounts(candidate);
+            return [...originalNotes].some(([note, count]) => (notes.get(note) ?? 0) < count);
+          };
+          if (losesNotes(done)) {
+            done = chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
+            if (done && losesNotes(done)) done = null;
+          }
+        }
+      }
       if (done) applied = true;
       segments.push({ lines: done ?? part, helper: foldHelpers && !!sigs[c] && c !== target, from });
     }
@@ -17243,10 +17329,16 @@ export function idaStyleLines(lines, options = {}) {
       if (next !== arr) applied = true;
       return next;
     };
+    const pruneBreaks = (arr) => {
+      if (reexecutable) return arr;
+      const next = pruneDisplaySiblingBreaks(arr);
+      if (next !== arr) applied = true;
+      return next;
+    };
     const joined = segments.flatMap((seg) => seg.lines);
     const finished = reexecutable ? joined : finishTranslationUnit(joined, { ...options, _foldHelpers: foldHelpers });
     if (!foldHelpers) {
-      const finalLines = applyPtrArrayPass(finished);
+      const finalLines = applyPtrArrayPass(pruneBreaks(finished));
       return { lines: finalLines, applied };
     }
     const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
@@ -17275,7 +17367,7 @@ export function idaStyleLines(lines, options = {}) {
         if (!hide) out.push(segLines[k]);
       }
     }
-    const finalOut = applyPtrArrayPass(out);
+    const finalOut = applyPtrArrayPass(pruneBreaks(out));
     return { lines: finalOut, applied };
   } catch {
     return { lines: lines.slice(), applied: false };
@@ -17540,6 +17632,10 @@ function cleanupReexecutableCasts(lines) {
   let hasFopenInLines = false;
   let curScope = null;
   let inFuncBody = false;
+  // REG-PHASE15-SCOPE: a flush-left nested '}' in unindented IR
+  // must not discard the type of a uint64 local before its next load.
+  const braceState = { inBlockComment:false, inString:'' };
+  let functionDepth = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const t = getText(line);
@@ -17559,7 +17655,7 @@ function cleanupReexecutableCasts(lines) {
       if (sigM) {
         curScope = makeFnScope();
         scopeOfLine[i] = curScope;
-        if (/\{\s*$/.test(t.trim())) inFuncBody = true;
+        if (/\{\s*$/.test(t.trim())) { inFuncBody = true; functionDepth = 1; }
         const rty = sigM[1].trim();
         if (!rty.includes('*') && rty !== 'void' && rty !== 'float' && rty !== 'double') curScope.funcRetIsInt = true;
         for (const p of sigM[2].split(',')) {
@@ -17595,12 +17691,17 @@ function cleanupReexecutableCasts(lines) {
     }
     if (!inFuncBody && curScope && t.trim() === '{' && (typeof line === 'string' ? t.startsWith('{') : (line.indent || 0) === 0)) {
       inFuncBody = true;
+      functionDepth = 1;
       scopeOfLine[i] = curScope;
       continue;
     }
     if (inFuncBody && curScope) {
       scopeOfLine[i] = curScope;
-      if (isTopClose(line, t)) {
+      if (!/^\s*#/.test(t)) {
+        const braces = countCodeBraces(t, braceState);
+        functionDepth += braces.open - braces.close;
+      }
+      if (functionDepth <= 0) {
         inFuncBody = false;
         curScope = null;
         continue;

@@ -13,6 +13,12 @@ cannot discard cancelled source work. A matching generated-only merge skips
 the rebuild. Publication uses the exact source SHA and never force-pushes or
 writes main. Retries verify and reuse identical existing branch trees.
 
+## Production handoff
+
+Source PR CI can rebuild and test an exact-head `registry-current-source-wasm` artifact without updating the tracked release files. Passing that job or merging the source PR does not publish a browser build. The main-sync workflow builds the canonical outputs when needed. With the publisher credential configured, a changed projection for the still-current main SHA is published via a separate, protected `generated-train` PR.
+
+Before deploying from a clean checkout of the current `main`, run `node tools/validation/generated-train.mjs plan`. A result of `true` means the committed projection is missing or stale; wait for the matching generated-train PR to merge and recheck. `npm run deploy:production` builds the browser bundle from the checkout's existing WASM, not from C++ source. After publication, verify the active deployment identity.
+
 ## One-time activation
 
 Configure repository Actions secret `GENERATED_TRAIN_TOKEN` with a

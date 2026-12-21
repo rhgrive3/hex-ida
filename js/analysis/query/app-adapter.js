@@ -1,7 +1,8 @@
 import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host.js';
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
-import { decompile } from '../../decompile.js';
+import { decompile, extractArm64Words } from '../../decompile.js';
+import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
 import { createCxxEvidenceProvider } from '../cxx/project.js';
@@ -16,7 +17,7 @@ import { riscvAbiFromElfFlags } from '../../targets/abi/riscv-lp64.js';
 import { X86_SEMANTIC_FUNCTION_MAX_DECODE_BYTES } from '../../targets/architecture/x86_64/semantic-function-contract.js';
 import { ANALYSIS_COMPLETENESS, weakestCompleteness } from '../status.js';
 import { proveFunctionEnd, trimModelToProvenEnd } from '../function-end-proof.js';
-import { overlayFilePatches, overlayVirtualPatches, patchedBackendFor } from '../../patch.js';
+import { PatchSet, overlayFilePatches, overlayVirtualPatches, patchedBackendFor } from '../../patch.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
 import { DECOMPILE_PUBLIC_FIELDS, DECOMPILE_INTERNAL_FIELDS } from './decompile-dto-fields.js';
 
@@ -386,7 +387,37 @@ function prototypeSignatureKey(proto) {
     returnType: proto.returnType ?? null,
     signature: proto.signature ?? null,
     params,
+    ...(proto.dwarfIntResult ? { dwarfIntResult: proto.dwarfIntResult } : {}),
+    ...(proto.dwarfRetX0 ? { dwarfRetX0: proto.dwarfRetX0 } : {}),
   });
+}
+
+// Only pass DWARF facts for actual direct-call targets in this preview, not
+// the full debug-symbol table (or prototypes supplied as query arguments).
+function linkedDwarfCallEvidence(app, address, insns) {
+  if (address == null || app?.patches?.size > 0 || formatOf(app) !== 'elf' ||
+      !Array.isArray(insns) || insns.length > 4096 || addressOf(insns[0]?.address) !== address) return null;
+  const words = extractArm64Words(insns);
+  if (!words) return null;
+  const entries = Object.create(null);
+  const callerOverride = hasUserFunctionPrototype(app?.notes?.types, address);
+  let count = 0;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const tail = (w >>> 26) === 0b000101;
+    if (!tail && (w >>> 26) !== 0b100101) continue;
+    const target = address + BigInt(i + ((w << 6) >> 6)) * 4n;
+    if (target <= 0n || target > 0xffffffffffffffffn || Object.hasOwn(entries, target.toString())) continue;
+    const witness = app?.symbols?.functionPrototypeAt?.(target)?.dwarfLinkedGpCall;
+    // REG-DWARF-CALL-ABI: only the exact C pointer signature covers
+    // sibling branches too. The forwarded GP preview stays BL-only.
+    if (!witness || (callerOverride && witness.abi === 'int-const-char-pointer') ||
+        (tail && witness.abi !== 'int-const-char-pointer') ||
+        hasUserFunctionPrototype(app?.notes?.types, target)) continue;
+    entries[target.toString()] = witness;
+    if (++count === 32) break;
+  }
+  return count ? entries : null;
 }
 
 function hasUserFuncNotesOverlay(notes, address) {
@@ -1311,6 +1342,169 @@ function formatOf(app) {
   const value = app?.backend?.formatId ?? currentInfo(app)?.formatId ?? '';
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
+// REG-MACHO-OBJECT-BRANCH26: The current ARM64 decompiler lowers raw
+// instruction operands (BL self / ADRP with an unlinked page), not Mach-O
+// relocation identities. Do not emit invented self-edges, calls or addresses.
+// Keep linked images and object functions without code relocations available.
+function objectFunctionRelocations(app, id) {
+  const info = currentSlice(app)?.info;
+  if (info?.filetype !== 1 || !supportsArm64SemanticAnalysis(architectureOf(app))) return null;
+  const incomplete = info.objectRelocationsComplete === false;
+  if (!incomplete && !info.relocations?.length) return null;
+  const range = rangeFor(app, id);
+  if (!range.ok) return null;
+  if (incomplete) return { info, range, relocations: [] };
+  const relocations = [];
+  for (const r of info.relocations) {
+    if (r.address >= range.start && r.address < range.end
+        && (range.region.section == null || r.section === range.region.section)
+        && (range.region.segment == null || r.segment === range.region.segment)) {
+      relocations.push(r);
+      if (relocations.length > 16) break;
+    }
+  }
+  return relocations.length ? { info, range, relocations } : null;
+}
+
+// REG-ARM64-LINKED-STACK-ARGS: register evidence cannot establish arity
+// when an incoming argument could be loaded from the caller's stack.
+// A fixed private frame may be addressed by SP or the canonical saved
+// X29. Account for every byte, including the width of scalar FP spills.
+export function hasOnlyLocalStackAccess(insns) {
+  const head = insns[0]?.word >>> 0;
+  const frame = ((head & 0xffc003ff) >>> 0) === 0xd10003ff ? (head >>> 10) & 4095 : 0;
+  if (frame && (frame % 16 || !insns.at(-1)?.isReturn ||
+      insns.at(-2)?.word !== 0x910003ff + (frame << 10))) return false;
+  const fp = frame - 16;
+  const savedPair = fp >= 0 && fp <= 504 &&
+    insns[1]?.word === 0xa9007bfd + ((fp / 8) << 15) &&
+    insns[2]?.word === 0x910003fd + (fp << 10) &&
+    insns.at(-3)?.word === 0xa9407bfd + ((fp / 8) << 15);
+  for (let j = 0; j < insns.length; ++j) {
+    const ins = insns[j], word = ins.word >>> 0;
+    if (frame && (j === 0 || j === insns.length - 2)) continue;
+    if (savedPair && (j === 1 || j === 2 || j === insns.length - 3)) continue;
+    if (ins.writes?.some(r => r === 'sp' || r === 'x29')) return false;
+    const usesFp = ins.reads?.includes('x29') || ins.memory?.base === 'x29';
+    if (!usesFp && !ins.reads?.includes('sp') && !ins.memory?.stack && ins.memory?.base !== 'sp') continue;
+    if (!frame || (usesFp && !savedPair)) return false;
+    const base = (word >>> 5) & 31;
+    if (base !== (usesFp ? 29 : 31)) return false;
+    // Exclude Q accesses (size == 0, opc >= 2), register offsets, and
+    // writeback. The offset of LDUR/STUR is a signed nine-bit byte count.
+    if ((word & 0x04800000) === 0x04800000) return false;
+    const size = 1 << (word >>> 30);
+    let offset;
+    if ((word & 0x3b000000) === 0x39000000) offset = ((word >>> 10) & 4095) * size;
+    else if ((word & 0x3b200c00) === 0x38000000) offset = (word << 11) >> 23;
+    else return false;
+    if (usesFp) offset += fp;
+    if (offset < 0 || offset + size > (savedPair ? fp : frame)) return false;
+  }
+  return true;
+}
+
+export function machOObjectDecompileRequiresLink(app, id) {
+  return objectFunctionRelocations(app, id) != null;
+}
+
+// REG-MACHO-OBJECT-LOCAL-BL: raw mode admits proven same-section calls.
+// The optional symbolic view also handles a checked subset of imports
+// and local cstrings. Reject the entire projection on any unsupported
+// relocation. Keep viewer bytes, project patches and call graph unchanged.
+async function localBranchProjection(app, scope, options) {
+  const { info, range, relocations } = scope;
+  const backend = app?.backend, gen = backend?.gen, symbolIndex = app?.symbols;
+  const symGen = symbolIndex?.gen, userPatches = app?.patches, patchVersion = userPatches?.version;
+  const signal = options.signal;
+  const { region, start, end } = range;
+  const seen = new Set();
+  if (info.objectRelocationsComplete !== true || info.truncated || info.is64 !== true
+      || architectureOf(app) !== 'arm64' || app?.patches?.size > 0 || !backend?.readAt
+      || !region.section || !region.segment || typeof region.fileOffset !== 'bigint'
+      || relocations.length > 16
+      || ['fileBytes', 'bytes', 'sections', 'readBytes', 'readByte', 'relocations', 'ir'].some((key) => options[key] != null)) return null;
+  const stillCurrent = () => app.backend === backend && backend.gen === gen
+    && currentSlice(app)?.info === info && app.symbols === symbolIndex && symbolIndex?.gen === symGen
+    && app?.patches === userPatches && userPatches?.version === patchVersion && !(userPatches?.size > 0);
+  const patches = new PatchSet();
+  // REG-OBJECT-DISPLAY: external BL #0 is a symbolic import, never a
+  // self-call. Reserve disjoint tokens outside the object only in the
+  // private display model. No linkage addresses enter the program index.
+  const imports = new Map();
+  const pages = new Map();
+  const pageRegisters = new Map();
+  const display = options.allowLinkedStorageDisplay === true;
+  const symbolic = display && relocations.some(r => r.undefinedImport);
+  if (symbolic && (info.segments?.some(s => s.vmaddr + s.vmsize >= 0x4000000n) ||
+      end >= 0x4000000n || !info.segments?.length || info.dataInCode?.length)) return null;
+  for (const r of relocations) {
+    if (!symbolic || r.type !== 3 || typeof r.stringTarget !== 'bigint') continue;
+    const pair = relocations.find(other => other.address === r.address + 4n &&
+      other.type === 4 && other.stringTarget === r.stringTarget && other.symbolIndex === r.symbolIndex);
+    if (!pair || !r.pcrel || pair.pcrel || r.stringTarget >= 0x4000000n) return null;
+    pages.set(r.address, r);
+    pages.set(pair.address, r);
+  }
+
+  for (const r of [...relocations].sort((a,b) => a.address < b.address ? -1 : 1)) {
+    const from = r.address;
+    let to = r.localTarget;
+    const page = pages.get(from);
+    const external = symbolic && r.undefinedImport && /^_[A-Za-z_]\w{0,126}$/.test(r.symbol);
+    if (external) {
+      to = 0x4000000n + BigInt(r.symbolIndex) * 4n;
+      if (to >= 0x8000000n) return null;
+      imports.set(to, r.symbol);
+    }
+    const vmEnd = region.vmAddr + region.size;
+    if (typeof from !== 'bigint' || from < start || (from & 3n) !== 0n || from + 4n > end ||
+        seen.has(from) || r.length !== 2 || r.extern !== true) return null;
+    if (!page && (r.type !== 2 || r.pcrel !== true || typeof to !== 'bigint'
+        // The current native call-name/prototype bridge does not accept VA 0.
+        // Do not publish its sub_0/guessed-argument rendering for that case.
+        || to === 0n
+        || (to & 3n) !== 0n
+        || (!external && (to < region.vmAddr || to + 4n > vmEnd || (to >= start && to < end)
+        || symbolIndex?.nameAt?.(to) !== r.symbol
+        || symbolIndex?.functionAt?.(to)?.start !== to)))) return null;
+    const delta = page ? 0n : to - from;
+    if (delta < -(1n << 27n) || delta >= (1n << 27n)) return null;
+    seen.add(from);
+    const fileOffset = region.fileOffset + from - region.vmAddr;
+    throwIfAborted(signal);
+    const read = await backend.readAt(from, 4, false, { signal });
+    throwIfAborted(signal);
+    if (!stillCurrent() || !read?.found || read.fileOffset !== fileOffset || read.region !== region.name
+        || !(read.bytes instanceof Uint8Array) || read.bytes.length !== 4) return null;
+    const word = new DataView(read.bytes.buffer, read.bytes.byteOffset, 4).getUint32(0, true);
+    let replacement, lines;
+    if (page) {
+      // Only an adjacent, zero-addend ADRP Xd / ADD Xd,Xd,#0.
+      const rd = word & 31;
+      if (rd === 31) return null;
+      if (r.type === 3) {
+        if (word !== 0x90000000 + rd) return null;
+        pageRegisters.set(page, rd);
+        lines = [`adrp x${rd}, #0x${(r.stringTarget & ~4095n).toString(16)}`];
+        const pagesDelta = Number(BigInt.asUintN(21, (r.stringTarget >> 12n) - (from >> 12n)));
+        replacement = word | ((pagesDelta & 3) << 29) | ((pagesDelta >>> 2) << 5);
+      } else {
+        if (pageRegisters.get(page) !== rd || word !== 0x91000000 + 33 * rd) return null;
+        lines = [`add x${rd}, x${rd}, #${r.stringTarget & 4095n}`];
+        replacement = word | (Number(r.stringTarget & 4095n) << 10);
+      }
+    } else {
+      if (word !== 0x94000000) return null;
+      replacement = word | Number(BigInt.asUintN(26, delta >> 2n));
+    }
+    const projected = new Uint8Array(4);
+    new DataView(projected.buffer).setUint32(0, replacement, true);
+    patches.add(fileOffset, read.bytes, projected, { addr:from, lines });
+  }
+  return { range, backend:patchedBackendFor(backend, patches, [region]), stillCurrent, imports };
+}
+
 function executableRegion(app, address) {
   if (typeof app?.executableRegionFor === 'function') {
     try { return app.executableRegionFor(BigInt(address)); } catch { return null; }
@@ -1680,9 +1874,13 @@ export function createAppAnalysisQueryAdapter(app) {
     return { supported:false, reason:`semantic-function-unsupported-architecture:${architecture || 'unknown'}` };
   };
 
-  const produceFunction = async (id, options = {}) => {
+  const produceFunction = async (id, options = {}, localProjection = null) => {
     const range = rangeFor(app, id);
     if (!range.ok) return unsupported(id, range.reason || 'function-range-unavailable');
+    if (localProjection && (!localProjection.stillCurrent() || range.start !== localProjection.range.start
+        || range.end !== localProjection.range.end || range.region.id !== localProjection.range.region.id)) {
+      return unsupported(id, 'macho-object-relocations-unapplied');
+    }
     const architecture = architectureOf(app);
     const symbols = app?.symbols;
     const name = symbols?.nameAt?.(range.start) ?? symbols?.label?.(range.start) ?? null;
@@ -1713,8 +1911,10 @@ export function createAppAnalysisQueryAdapter(app) {
       const maxRow = Number(maxRowExact);
       const endRow = Math.min(Number(endRowExact), maxRow);
       if (startRow < 0 || endRow < startRow) return unsupported(id, 'function-range-empty');
-      const effectiveBackend = patchedBackendFor(app.backend, app.patches, storeValue(app, 'regions') ?? [range.region]);
+      const effectiveBackend = localProjection?.backend
+        ?? patchedBackendFor(app.backend, app.patches, storeValue(app, 'regions') ?? [range.region]);
       const value = await analyzeFunctionCached(effectiveBackend, range.region, startRow, endRow, symbols, options.onProgress, { ...options, architecture });
+      if (localProjection && !localProjection.stillCurrent()) return unsupported(id, 'macho-object-relocations-unapplied');
       let effectiveModel = value?.model ?? null;
       let effectiveEndAddress = range.end;
       let effectiveComplete = range.complete !== false;
@@ -1801,6 +2001,80 @@ export function createAppAnalysisQueryAdapter(app) {
     }
     return produceFunction(id, options);
   };
+
+  // REG-ELF-DIRECT-INPUTS (#10101): a non-returning caller can fall
+  // back to semantic JS. Its live x1/x2 may still contain earlier arguments.
+  // Intersect the callee's observed GP inputs with this site's preparation.
+  // This is display evidence, never a declaration or a recompile prototype.
+  async function linkedCallInputs(model, signal) {
+    const insns = model?.instructions;
+    if (formatOf(app) !== 'elf' || architectureOf(app) !== 'arm64' ||
+        !insns?.length || insns.length > 4096 || !insns.some(i => i.isCall)) return null;
+    const entries = Object.create(null);
+    const seen = new Set();
+    for (const ins of insns) {
+      if (seen.size >= 16) break;
+      const target = ins.callTarget;
+      if (ins.word >>> 26 !== 0x25 || typeof target !== 'bigint' || target <= 0n ||
+          target !== ins.address + BigInt((ins.word << 6) >> 6) * 4n || seen.has(target) ||
+          hasUserFunctionPrototype(app?.notes?.types, target)) continue;
+      const range = rangeFor(app, target);
+      if (!range.ok || range.start !== target || range.end - target > 1024n) continue;
+      seen.add(target);
+      const result = await loadFunction(target, { signal });
+      const m = result?.value?.model;
+      const args = m?.argRegs;
+      if (m && !m.truncated && m.instructions?.[0]?.address === target &&
+          m.instructions.length <= 256 && Array.isArray(args) && args.length <= 8 &&
+          args.every((reg, i) => reg === i) && hasOnlyLocalStackAccess(m.instructions) &&
+          !m.instructions.some(i => i.unknownMnemonic || i.data || i.parseError)) {
+        const onlyRet = m.instructions.length === 1 && m.instructions[0].word === 0xd65f03c0;
+        const proto = app.symbols.functionPrototypeAt?.(target);
+        // An empty GP mask can also describe a floating-point function.
+        // Admit single-block scalar leaves only, with contiguous S registers
+        // read before their first write. Do not mix banks or include stack args.
+        const leaf = m.instructions.at(-1)?.isReturn && !m.instructions.slice(0, -1).some(i => i.isBranch || i.isCall);
+        const written = new Set(), floats = new Set();
+        let mixed = false;
+        for (const i of m.instructions) {
+          for (const reg of i.reads ?? []) {
+            if (written.has(reg) || !/^v[0-7]$/.test(reg)) continue;
+            if (i.ops?.some(o => o.text === 's' + reg[1])) floats.add(Number(reg[1]));
+            else mixed = true;
+          }
+          for (const reg of i.writes ?? []) written.add(reg);
+        }
+        if (mixed || (floats.size && (args.length || !leaf ||
+            ![...floats].sort().every((n, i) => n === i)))) continue;
+        // REG-ELF-RET-LOW (#10101): MOV W0,#250; BL empty; ADD W1,W1,W1,SXTB
+        // does not consume W0. A RET alone also fits void empty(void).
+        // The hint is per target, so require matching use at every site in
+        // this caller. preparedInputs still verifies the preceding X0 write.
+        let arity = args.length + floats.size;
+        if (onlyRet) {
+          let bits = 0;
+          for (const [index, call] of insns.entries()) {
+            if (call.callTarget !== target) continue;
+            if (typeof call.address !== 'bigint' || call.word >>> 26 !== 0x25) { bits = 0; break; }
+            const width = signedLowReturnWidth(offset => {
+              const pc = call.address + BigInt(offset) * 4n;
+              const next = insns[index + offset];
+              return next?.address === pc && !next.data && !next.unknownMnemonic && !next.parseError ? next.word : null;
+            });
+            if (!width || (bits && bits !== width)) { bits = 0; break; }
+            bits = width;
+          }
+          if (!bits) continue;
+          arity = 1;
+        }
+        if ((arity || (leaf && written.has('x0') && !m.instructions.some(i => i.reads?.includes('sp')))) &&
+            (!proto || proto.params?.length === arity)) {
+          entries[target.toString()] = { arity, fp:floats.size !== 0 };
+        }
+      }
+    }
+    return entries;
+  }
 
   const isCxxMangledSymbol = (sym) =>
     typeof sym === 'string' && (/^_?_Z/.test(sym) || sym.startsWith('?'));
@@ -2255,6 +2529,16 @@ export function createAppAnalysisQueryAdapter(app) {
     },
 
     async decompile(_snapshot, id, options = {}) {
+      const objectScope = objectFunctionRelocations(app, id);
+      let localProjection = null;
+      if (objectScope) {
+        try { localProjection = await localBranchProjection(app, objectScope, options); }
+        catch (error) {
+          if (options.signal?.aborted || error?.name === 'AbortError') throw error;
+          recordFallback('app-adapter:macho-local-branch-projection-failed');
+        }
+        if (!localProjection) return unsupported(id, 'macho-object-relocations-unapplied');
+      }
       // Every producer result crosses the same explicit DTO boundary, so the
       // canonical semantic path, an app-owned getDecompile() and the legacy
       // ARM64 decompiler cannot drift apart.
@@ -2284,18 +2568,19 @@ export function createAppAnalysisQueryAdapter(app) {
           projection:{ schema:DECOMPILE_DTO_SCHEMA, withheld, unexpected },
         });
       };
-      if (typeof app?.getDecompile === 'function') {
+      if (!localProjection && typeof app?.getDecompile === 'function') {
         const value = await app.getDecompile(id, options);
         if (value != null) return publish(value);
       }
       const startPatchVersion = app?.patches?.version ?? 0;
       const startPatchSize = app?.patches?.size ?? 0;
-      const result = await loadFunction(id, options);
+      const result = localProjection ? await produceFunction(id, options, localProjection) : await loadFunction(id, options);
       const functionCompleteness = result?.value?.completeness;
       const functionStatus = {
         reason:result?.status?.reason ?? functionCompleteness?.reason ?? null,
         ...(functionCompleteness?.provenance != null ? { provenance:functionCompleteness.provenance } : {}),
       };
+      const storageDisplay = options.allowLinkedStorageDisplay === true;
       const requestedObjcSyntax = options.objcSyntax != null ? normalizeObjcSyntax(options.objcSyntax) : null;
       const address = addressOf(id) ?? result?.value?.startAddr ?? result?.value?.startAddress ?? null;
       const cachedDecompiler = result?.value?.decompiler ?? null;
@@ -2310,7 +2595,11 @@ export function createAppAnalysisQueryAdapter(app) {
           || !result.value.model
         )
       ) {
-        if (!shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
+        // A machine-width-only preview is opt-in and never a translation-unit
+        // producer. Give it its own cache key alongside the default C result.
+        const wantsStorageDisplay = storageDisplay
+          && result.value.model && cachedDecompiler.lossReasons?.includes('unknown-call-arguments');
+        if (!wantsStorageDisplay && !shouldBypassCachedDecompiler(app, result, address, cachedDecompiler)) {
           return publish(cachedDecompiler, result.status?.completeness, functionStatus);
         }
         const liveEpoch = app?._livePropagationEpoch ?? 0;
@@ -2318,7 +2607,7 @@ export function createAppAnalysisQueryAdapter(app) {
         const projRev = app?.projectRevision ?? 0;
         const protoSig = prototypeSignatureKey(functionPrototype);
         const objcSyntaxKey = requestedObjcSyntax ?? 'default';
-        const queryOptsKey = decompilerQueryOptionsKey(options);
+        const queryOptsKey = storageDisplay ? 'linked-storage-display|' + decompilerQueryOptionsKey(options) : decompilerQueryOptionsKey(options);
         const cxxKey = cxxIndexCacheKey(app, options);
         const notesKey = notesOverlayCacheKey(app?.notes);
         const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
@@ -2363,7 +2652,7 @@ export function createAppAnalysisQueryAdapter(app) {
       if (rebuildCacheMeta) rebuildCacheMeta.cxxKey = postCxxKey;
       const notesKey = notesOverlayCacheKey(app?.notes);
       const cacheKey = address != null && !options.cxxEvidence && !options.ir && !options.fileBytes
-        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${postCxxKey}`
+        ? `${app?.backend?.gen ?? 0}|${app?.symbols?.gen ?? 0}|${app?.projectRevision ?? 0}|${app?._livePropagationEpoch ?? 0}|${notesKey}|${startPatchVersion}:${startPatchSize}|${address}|${requestedObjcSyntax ?? ''}|${prototypeSignatureKey(functionPrototype)}|${decompilerQueryOptionsKey(options)}|${storageDisplay}|${postCxxKey}`
         : null;
       const decCache = app ? (app.__hexDecompileCache ||= new Map()) : null;
       if (cacheKey && decCache?.has(cacheKey)) {
@@ -2373,14 +2662,21 @@ export function createAppAnalysisQueryAdapter(app) {
         return cached;
       }
       const symbolBounds = symbolBoundsForDecompile(app?.symbols);
+      const dwarfLinkedGpCalls = storageDisplay && startPatchSize === 0
+        ? linkedDwarfCallEvidence(app, address, result.value.model.instructions) : null;
+      const callInputs = storageDisplay && startPatchSize === 0
+        ? await linkedCallInputs(result.value.model, options.signal) : null;
       const projection = await decompileOffThread(result.value.model, {
+        ...(callInputs ? { linkedCallInputs:callInputs } : {}),
         ...imageOptions,
         ...archOptions,
         ...decompilerOptionsFromQuery(options),
+        ...(storageDisplay ? { allowLinkedStorageDisplay:true } : {}),
+        ...(dwarfLinkedGpCalls ? { dwarfLinkedGpCalls } : {}),
         ...(requestedObjcSyntax != null ? { objcSyntax: requestedObjcSyntax } : {}),
         name:address == null ? null : app?.symbols?.nameAt?.(address),
         addr:address,
-        symbolFor:(a)=>app?.symbols?.nameAt?.(a)??null,
+        symbolFor:(a)=>localProjection?.imports.get(a) ?? app?.symbols?.nameAt?.(a)??null,
         ...(symbolBounds ? { symbols: symbolBounds } : {}),
         allowGeneralObjcWasm: true,
         ...(app?.notes ? { notes: app.notes } : {}),
@@ -2404,7 +2700,16 @@ export function createAppAnalysisQueryAdapter(app) {
       if (!patchChangedDuringAwait && cachedDecompiler && rebuildCacheMeta) {
         rebuiltDecompilerByCached.set(cachedDecompiler, { ...rebuildCacheMeta, projection });
       }
-      const publishedResult = publish(projection, result.status?.completeness, functionStatus);
+      if (localProjection && !localProjection.stillCurrent()) return unsupported(id, 'macho-object-relocations-unapplied');
+      if (localProjection?.imports.size) {
+        if (!projection?.pseudocode || [...localProjection.imports].some(([token, symbol]) =>
+          !new RegExp('\\b_*' + symbol.slice(1) + '\\s*\\(').test(projection.pseudocode) ||
+          projection.pseudocode.toLowerCase().includes(token.toString(16)))) {
+          return unsupported(id, 'macho-object-relocations-unapplied');
+        }
+        functionStatus.reason = 'macho-object-symbolic-imports';
+      }
+      const publishedResult = publish(projection, localProjection?.imports.size ? 'partial' : result.status?.completeness, functionStatus);
       if (!patchChangedDuringAwait && cacheKey && decCache) {
         if (decCache.size >= 32) decCache.delete(decCache.keys().next().value);
         decCache.set(cacheKey, publishedResult);
@@ -2435,6 +2740,7 @@ export function createAppAnalysisQueryAdapter(app) {
       let functionReason = null;
       for (const id of ids) {
         throwIfAborted(options.signal);
+        if (machOObjectDecompileRequiresLink(app, id)) return unsupported(id, 'macho-object-relocations-unapplied');
         const result = await loadFunction(id, options);
         if (result?.status?.completeness === 'unsupported' || result?.value == null) {
           return unsupported(id, result?.status?.reason || 'translation-unit-function-unavailable');

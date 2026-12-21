@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { transformSync } from 'esbuild';
 
 import {
   createLivePropagationController,
@@ -570,6 +571,37 @@ test('product-base.js runtime helpers: real NoteStore detail events & WASM edgeS
 // 5. product-base.js & product-hardened.js wiring contracts
 // ---------------------------------------------------------------------------
 
+function hasStaticPrototypeResolverImport(source) {
+  // Let the existing JS parser erase comments and quote multi-line template
+  // contents before inspecting the normalized static import declarations.
+  const { code } = transformSync(source, {
+    loader: 'js',
+    format: 'esm',
+    legalComments: 'none',
+    supported: { 'template-literal': false },
+  });
+  const imports = code.matchAll(/^import\s+\{([^}]+)\} from "\.\.\/analysis\/query\/app-adapter\.js";$/gm);
+  return Array.from(imports).some(([, bindings]) =>
+    bindings.split(',').some((binding) => binding.trim() === 'resolveUserFunctionPrototype'));
+}
+
+test('static prototype resolver import is not satisfied by comments, strings, aliases or dynamic imports', () => {
+  const path = '../analysis/query/app-adapter.js';
+  const fakeLine = `import { resolveUserFunctionPrototype } from '${path}';`;
+  for (const fake of [
+    `/*\n${fakeLine}\n*/`,
+    `const note = \`\n${fakeLine}\n\`;`,
+    `await import('${path}');`,
+    `import { another as resolveUserFunctionPrototype } from '${path}';`,
+    `import { resolveUserFunctionPrototype } from './other.js';`,
+  ]) {
+    assert.equal(hasStaticPrototypeResolverImport(fake), false, fake);
+  }
+  assert.equal(hasStaticPrototypeResolverImport(fakeLine), true);
+  assert.equal(hasStaticPrototypeResolverImport(
+    `import { helper,\n resolveUserFunctionPrototype } from '${path}';`), true);
+});
+
 test('product-base.js and product-hardened.js wire live propagation, pseudocode LRU cache, and disposal cleanly', () => {
   const pbSrc = fs.readFileSync('js/ui/product-base.js', 'utf8');
   const phSrc = fs.readFileSync('js/ui/product-hardened.js', 'utf8');
@@ -578,7 +610,8 @@ test('product-base.js and product-hardened.js wire live propagation, pseudocode 
   assert.match(pbSrc, /import \{ LRU \} from '\.\.\/lru\.js';/);
   assert.match(pbSrc, /import \{ invalidateAnalysisCacheAt, clearAnalysisCache \} from '\.\.\/analyze\.js';/);
   assert.match(pbSrc, /import \{ createLivePropagationController \} from '\.\.\/analysis\/live-propagation\.js';/);
-  assert.match(pbSrc, /import \{ resolveUserFunctionPrototype \} from '\.\.\/analysis\/query\/app-adapter\.js';/);
+  assert.ok(hasStaticPrototypeResolverImport(pbSrc),
+    'must import the named prototype resolver from app-adapter.js, including when grouped with other named bindings');
   assert.match(pbSrc, /app\._pseudocodeCache = new LRU\(200\);/);
   assert.match(pbSrc, /document\.addEventListener\('hex:analysis-propagated', onAnalysisPropagated\);/);
   assert.match(pbSrc, /document\.removeEventListener\('hex:analysis-propagated', onAnalysisPropagated\);/);
