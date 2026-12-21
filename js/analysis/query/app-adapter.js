@@ -2,7 +2,7 @@ import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
 import { decompile } from '../../decompile.js';
-import { decompileOffThread } from '../../platform/decompile-rpc.js';
+import { decompileOffThread, isReducedDecompileResult } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
 import { createCxxEvidenceProvider } from '../cxx/project.js';
 import { createCxxQueryPlanner, recoverCxxQueryMembers, recoverCxxQueryStages } from '../cxx/query-recovery.js';
@@ -2470,8 +2470,16 @@ export function createAppAnalysisQueryAdapter(app) {
             const protoSig = prototypeSignatureKey(functionPrototype);
             const queryOptsKey = decompilerQueryOptionsKey(options);
             const cachedRebuild = rebuiltDecompilerByCached.get(cachedDecompiler);
+            // REG-TU-REDUCED-PRODUCER (review, Dec 2026): decompile() caches the
+            // result it published here, and an off-thread fallback result is
+            // reduced to the published fields (no ir/types/ctx). Reusing it as
+            // the producer made the packager silently lose declarations and
+            // provenance. Expected: rebuild a full producer instead. Test:
+            // tests/platform/decompile-offthread-fallback.test.mjs
+            // ("a translation unit never reuses a reduced off-thread result").
             if (
               cachedRebuild
+              && !isReducedDecompileResult(cachedRebuild.projection)
               && cachedRebuild.epoch === liveEpoch
               && cachedRebuild.symGen === symGen
               && cachedRebuild.projRev === projRev

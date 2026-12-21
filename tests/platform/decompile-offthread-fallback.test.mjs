@@ -8,9 +8,13 @@ import { buildSemanticModel } from '../../js/blocks.js';
 import { decompile, tryDecompileFastPath, decompileJsFallback } from '../../js/decompile.js';
 import {
   decompileOffThread,
+  isReducedDecompileResult,
   reduceDecompileResultForTransfer,
   setDecompileFallbackClientForTest,
 } from '../../js/platform/decompile-rpc.js';
+import { irFor } from '../../js/ir.js';
+import { createAppAnalysisQueryAdapter } from '../../js/analysis/query/app-adapter.js';
+import { AnalysisQueryAPI } from '../../js/analysis/query/api.js';
 import { createEngineClient } from '../../js/platform/engine-worker-client.js';
 import { SymbolIndex } from '../../js/symbols.js';
 import { NoteStore } from '../../js/names.js';
@@ -252,6 +256,192 @@ test('an idle fallback worker is released; a request in flight keeps it', async 
     assert.equal(client.disposed, 0);
     await new Promise((r) => setTimeout(r, 80));
     assert.equal(client.disposed, 1, 'released after the idle period');
+  } finally {
+    setDecompileFallbackClientForTest(null);
+  }
+});
+
+// REG-DECOMPILE-OFFTHREAD-IDENTITY: for an arm64 C++ candidate the adapter
+// passes `ir` (a projection recognised by identity) and `cxxEvidence`
+// (WeakSet-branded); a structured clone in the worker drops what makes them
+// evidence, so the worker printed `*(uint32_t *)(a1 + 20)` where the main
+// thread prints `this->field_0x14`. Such calls must never reach the worker.
+test('identity-bearing options stay on the main thread and publish the main-thread result', async () => {
+  const unused = fakeClient(async () => assert.fail('must not reach the worker'));
+  setDecompileFallbackClientForTest(unused);
+  try {
+    const symbols = symbolTable();
+    const base = queryOpts(symbols);
+    const projection = irFor(arm64Model(fallbackEntries), { architectureId: 'arm64', symbolFor: base.symbolFor });
+    const variants = {
+      ir: { ...base, ir: projection },
+      cxxEvidence: { ...base, cxxEvidence: { receiver: { offset: 0 } } },
+      abiAdapter: { ...base, abiAdapter: { id: 'aapcs64' } },
+      unknownKey: { ...base, someFutureOption: { a: 1 } },
+      frozenValue: { ...base, functionPrototype: Object.freeze({ returnType: 'int', params: [] }) },
+      classInstance: { ...base, sections: new (class SectionTable { constructor() { this.text = { name: '.text' }; } })() },
+    };
+    for (const [label, opts] of Object.entries(variants)) {
+      const expected = decompile(arm64Model(fallbackEntries), opts);
+      const out = await decompileOffThread(arm64Model(fallbackEntries), opts, { offThreadFallback: { symbols } });
+      assert.equal(out.pseudocode, expected.pseudocode, label);
+      assert.equal(isReducedDecompileResult(out), false, `${label}: full main-thread result`);
+      assert.equal(Object.hasOwn(out, 'ir'), true, `${label}: internals kept`);
+    }
+    assert.equal(unused.calls.length, 0);
+
+    // Negative control: the plain-data shape the adapter uses still goes off-thread.
+    const used = fakeClient(async () => ({ ok: true, value: { pseudocode: 'FROM_WORKER', engine: 'js' } }));
+    setDecompileFallbackClientForTest(used);
+    const plainOpts = {
+      ...base,
+      sections: [{ name: '.text', vmAddr: BASE, size: 0x100n }],
+      functionPrototype: { returnType: 'int', params: [] },
+      dwarfTypes: new Map(),
+      returnsValue: true,
+    };
+    const off = await decompileOffThread(arm64Model(fallbackEntries), plainOpts, { offThreadFallback: { symbols } });
+    assert.equal(off.pseudocode, 'FROM_WORKER');
+    assert.equal(isReducedDecompileResult(off), true);
+    assert.equal(used.calls.length, 1);
+  } finally {
+    setDecompileFallbackClientForTest(null);
+  }
+});
+
+// A worker that runs one request at a time, like the real engine worker: a
+// call is executed only after the previous one finished, and reads the file
+// by id at that point.
+function sequentialClient({ onRun } = {}) {
+  const loaded = new Map();
+  const queue = [];
+  let running = false;
+  const client = {
+    calls: [], loads: [], releases: [], disposed: 0, generation: 1, isDisposed: false,
+    loaded,
+    async dispose() { this.disposed++; this.isDisposed = true; for (const q of queue.splice(0)) q.resolve({ ok: false, error: { code: 'disposed' } }); },
+    async initWasm() { return { ok: true }; },
+    async loadBinary(id, bytes) {
+      client.loads.push(id);
+      await new Promise((r) => setImmediate(r));
+      loaded.set(id, bytes);
+      return { ok: true };
+    },
+    async releaseBinary(id) { client.releases.push(id); loaded.delete(id); return { ok: true }; },
+    call(method, args, { signal } = {}) {
+      client.calls.push(args);
+      return new Promise((resolve) => {
+        const job = { args, resolve, signal };
+        signal?.addEventListener('abort', () => {
+          const at = queue.indexOf(job);
+          if (at >= 0) queue.splice(at, 1);
+          resolve({ ok: false, error: { code: 'aborted', reason: signal.reason } });
+        }, { once: true });
+        queue.push(job);
+        pump();
+      });
+    },
+  };
+  function pump() {
+    if (running || !queue.length) return;
+    running = true;
+    const job = queue[0];
+    setImmediate(async () => {
+      await onRun?.(job);
+      queue.shift();
+      running = false;
+      if (job.args.fileBytesId != null && !loaded.has(job.args.fileBytesId)) {
+        job.resolve({ ok: false, error: { code: 'internal', message: 'decompile-fallback-state-missing' } });
+      } else {
+        job.resolve({ ok: true, value: { pseudocode: `ran:${loaded.get(job.args.fileBytesId)?.[0] ?? '-'}`, engine: 'js' } });
+      }
+      pump();
+    });
+  }
+  return client;
+}
+
+test('concurrent fallbacks share one load of the file and never release a file in use', async () => {
+  const client = sequentialClient();
+  setDecompileFallbackClientForTest(client);
+  try {
+    const symbols = symbolTable();
+    const bytesA = new Uint8Array([0xA]);
+    const optsA = { ...queryOpts(symbols), fileBytes: bytesA };
+    const [one, two] = await Promise.all([
+      decompileOffThread(arm64Model(fallbackEntries), optsA, { offThreadFallback: { symbols } }),
+      decompileOffThread(arm64Model(fallbackEntries), optsA, { offThreadFallback: { symbols } }),
+    ]);
+    assert.equal(one.pseudocode, 'ran:10');
+    assert.equal(two.pseudocode, 'ran:10');
+    assert.equal(client.loads.length, 1, 'one load for two concurrent first fallbacks');
+
+    // A patch between two calls gives the second other bytes: both still run
+    // in the worker, each with its own file.
+    const bytesB = new Uint8Array([0xB]);
+    const optsB = { ...queryOpts(symbols), fileBytes: bytesB };
+    const [a, b] = await Promise.all([
+      decompileOffThread(arm64Model(fallbackEntries), optsA, { offThreadFallback: { symbols } }),
+      decompileOffThread(arm64Model(fallbackEntries), optsB, { offThreadFallback: { symbols } }),
+    ]);
+    assert.equal(a.pseudocode, 'ran:10');
+    assert.equal(b.pseudocode, 'ran:11');
+    assert.equal(client.calls.length, 4, 'no retries');
+    // Once idle, loading yet another file drops the idle copies.
+    const bytesC = new Uint8Array([0xC]);
+    await decompileOffThread(arm64Model(fallbackEntries), { ...queryOpts(symbols), fileBytes: bytesC }, { offThreadFallback: { symbols } });
+    assert.equal(client.loaded.size, 1, 'only the file in use stays in the worker');
+  } finally {
+    setDecompileFallbackClientForTest(null);
+  }
+});
+
+test('Cancel of a queued fallback leaves the running one alone', async () => {
+  let finishFirst;
+  const firstGate = new Promise((r) => { finishFirst = r; });
+  const client = sequentialClient({ onRun: (job) => (job.args === client.calls[0] ? firstGate : null) });
+  setDecompileFallbackClientForTest(client);
+  const tick = () => new Promise((r) => setImmediate(r));
+  try {
+    const symbols = symbolTable();
+    const first = decompileOffThread(arm64Model(fallbackEntries), queryOpts(symbols), { offThreadFallback: { symbols } });
+    const ac = new AbortController();
+    const second = decompileOffThread(arm64Model(fallbackEntries), queryOpts(symbols), { signal: ac.signal, offThreadFallback: { symbols } });
+    for (let i = 0; i < 5 && client.calls.length < 2; i++) await tick();
+    assert.equal(client.calls.length, 2, 'the second call waits behind the running first one');
+    ac.abort('route-change');
+    await assert.rejects(second, (err) => err.name === 'AbortError');
+    assert.equal(client.disposed, 0, 'the worker running the other decompile is not terminated');
+    finishFirst();
+    assert.equal((await first).pseudocode, 'ran:1');
+  } finally {
+    setDecompileFallbackClientForTest(null);
+  }
+});
+
+// REG-TU-REDUCED-PRODUCER
+test('a translation unit never reuses a reduced off-thread result as its producer', async () => {
+  const worker = fakeClient(async () => ({ ok: true, value: { pseudocode: 'int FROM_WORKER(void) { return 0; }', engine: 'js', completeness: 'complete' } }));
+  setDecompileFallbackClientForTest(worker);
+  try {
+    const symbols = symbolTable();
+    // A cached decompiler that must be rebuilt (a rename exists), so both
+    // queries go through the rebuild cache keyed by it.
+    const cachedDecompiler = { pseudocode: 'int cached(void);', name: 'sub_10000', objcSyntax: 'c' };
+    const app = {
+      symbols,
+      backend: { gen: 1, binaryId: `bin_sha256_${'a'.repeat(64)}`, formatId: 'elf', platformInfo: { capability: { architecture: 'arm64' } } },
+      async analyzeFunction() {
+        return { model: arm64Model(fallbackEntries), startAddress: BASE, decompiler: cachedDecompiler, completeness: { complete: true } };
+      },
+    };
+    const api = new AnalysisQueryAPI(createAppAnalysisQueryAdapter(app));
+    const snapshot = await api.snapshot();
+    const dec = await api.decompile(snapshot, BASE, { objcSyntax: 'c' });
+    assert.match(dec.value.pseudocode, /FROM_WORKER/, 'the decompile query was answered by the worker');
+    const tu = await api.translationUnit(snapshot, [BASE], { objcSyntax: 'c' });
+    assert.doesNotMatch(tu.value.source, /FROM_WORKER/, 'the packager rebuilt a full producer');
+    assert.match(tu.value.source, /renamed_callee/);
   } finally {
     setDecompileFallbackClientForTest(null);
   }
