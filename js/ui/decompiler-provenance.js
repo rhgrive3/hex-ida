@@ -150,6 +150,26 @@ export function appendHighlighted(row, content, opts = {}) {
   if (last < content.length) row.append(h('span', null, content.slice(last)));
 }
 
+/**
+ * Advance the block-comment state over one line exactly as appendHighlighted
+ * would, without building any nodes. Used for lines shown as plain text.
+ */
+function advanceCommentState(content, commentState) {
+  if (!commentState) return;
+  let last = 0;
+  if (commentState.inBlockComment) {
+    const closeIdx = content.indexOf('*/');
+    if (closeIdx < 0) return;
+    commentState.inBlockComment = false;
+    last = closeIdx + 2;
+  }
+  C_TOKEN.lastIndex = last;
+  for (let match = C_TOKEN.exec(content); match; match = C_TOKEN.exec(content)) {
+    if (!match[0]) { C_TOKEN.lastIndex++; continue; }
+    if (match[1] !== undefined && match[0].startsWith('/*') && !match[0].endsWith('*/')) commentState.inBlockComment = true;
+  }
+}
+
 export function attachTokenHighlight(codeEl, opts = {}) {
   const { onHighlightChange } = (opts && typeof opts === 'object') ? opts : {};
   const notifyChange = typeof onHighlightChange === 'function' ? onHighlightChange : null;
@@ -324,7 +344,19 @@ function isStaticInlineHelperLine(trimmed) {
   return delta === 0 && /\}\s*(?:\/\/.*|\/\*.*\*\/)?$/.test(trimmed);
 }
 
-function isTypeBlockStart(trimmed) {
+// Storage attributes the decompiler puts in front of a global definition
+// (`_Alignas(16) static const uint8_t buf[68] = {`). They do not change what
+// kind of line it is, so classify the line without them.
+const LEADING_DECL_ATTRS = /^(?:(?:_Alignas|alignas|__attribute__|__declspec)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*)+/;
+function withoutLeadingAttrs(trimmed) {
+  return LEADING_DECL_ATTRS.test(trimmed) ? trimmed.replace(LEADING_DECL_ATTRS, '') : trimmed;
+}
+
+function isTypeBlockStart(rawTrimmed) {
+  const trimmed = withoutLeadingAttrs(rawTrimmed);
+  // A data definition whose initializer continues on the next lines
+  // (`uint8_t unk_200000[368] = {`): the whole block belongs to the prelude.
+  if (/=\s*\{\s*$/.test(trimmed) && !/^(?:return|if|else|while|for|do|switch|case)\b/.test(trimmed)) return true;
   if (/^(?:typedef\s+(?:struct|union|enum)\b|(?:struct|union|enum)\b)/.test(trimmed)
     && trimmed.includes('{')
     && !/;\s*$/.test(trimmed)) {
@@ -339,7 +371,7 @@ function isTypeBlockStart(trimmed) {
 
 function isPreludeLine(line, hasSigAhead) {
   if (typeof line === 'object' && line?.kind === 'sig') return false;
-  const text = lineTextOf(line).trim();
+  const text = withoutLeadingAttrs(lineTextOf(line).trim());
   if (!text) return hasSigAhead;
   if (/^\/\/\s*helper functions\b/i.test(text)) return false;
   if (isStaticInlineHelperLine(text)) return true;
@@ -381,7 +413,7 @@ export function findSignatureLineIndex(rawLines) {
       braceDepth = Math.max(0, scanned.delta);
       continue;
     }
-    if (/^(?:typedef|static|extern)\b/.test(code) && /;\s*$/.test(code)) continue;
+    if (/^(?:typedef|static|extern)\b/.test(withoutLeadingAttrs(code)) && /;\s*$/.test(code)) continue;
     if (/;\s*$/.test(code) && !code.includes('{') && !code.includes('}')) continue;
     return i;
   }
@@ -1224,9 +1256,11 @@ export function createDecompilerProvenanceView(query, options = {}) {
       menuPreludeToggle.textContent = preludeShown ? hideLabel : showLabel;
       menuPreludeToggle.title = hint;
     };
+    let upgradePrelude = null;
     const togglePrelude = () => {
       if (activePreludeCount <= 0) return;
       preludeShown = !preludeShown;
+      if (preludeShown) upgradePrelude?.();
       syncPreludeUi(activePreludeCount);
     };
     foldBar.addEventListener('click', togglePrelude);
@@ -1348,6 +1382,33 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const commentState = { inBlockComment: false };
       const INITIAL_SYNC_LINES = 160;
       const CHUNK_LINES = 240;
+      // One set of highlight callbacks for the whole view, not one per line.
+      const highlightOpts = {
+        isSig: false,
+        text,
+        commentState,
+        resolveCallee: options.resolveCallee || null,
+        onOpenCallee: options.onOpenCallee || null,
+        onOpenAddress: typeof options.onNavigate === 'function'
+          ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate(address); }
+          : null,
+        onBookmarkAddress: typeof options.onBookmarkAddress === 'function'
+          ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onBookmarkAddress(address); }
+          : null,
+        resolveString: (literal) => {
+          const known = literalAddr.get(literal);
+          if (known != null) return known;
+          try { return typeof options.resolveStringLiteral === 'function' ? options.resolveStringLiteral(literal) : null; } catch { return null; }
+        },
+        onOpenString: typeof options.onOpenString === 'function'
+          ? (address, literal) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onOpenString(address, literal); }
+          : null,
+      };
+      // While the preamble is folded its lines are plain text: a data blob
+      // there (`uint8_t unk_…[2960] = {…}`) would otherwise cost one span per
+      // byte and links nobody can see. The row text is the same; tokens are
+      // added when the reader unfolds it.
+      const plainPrelude = [];
       const renderChunk = (startIdx, endIdx) => {
         const frag = typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function'
           ? document.createDocumentFragment()
@@ -1377,32 +1438,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
         }
         if (line.kind === 'case' || /^\s*(?:case\b|default\s*:)/.test(String(line.text || ''))) rowClasses.push('is-case');
         const row = h('span', rowClasses.join(' '));
-        appendHighlighted(row, content, {
-          isSig,
-          text,
-          commentState,
-          resolveCallee: options.resolveCallee || null,
-          onOpenCallee: options.onOpenCallee || null,
-          onOpenAddress: typeof options.onNavigate === 'function'
-            ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate(address); }
-            : null,
-          onBookmarkAddress: typeof options.onBookmarkAddress === 'function'
-            ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onBookmarkAddress(address); }
-            : null,
-          resolveString: (literal) => {
-            const known = literalAddr.get(literal);
-            if (known != null) return known;
-            try { return typeof options.resolveStringLiteral === 'function' ? options.resolveStringLiteral(literal) : null; } catch { return null; }
-          },
-          onOpenString: typeof options.onOpenString === 'function'
-            ? (address, literal) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onOpenString(address, literal); }
-            : null,
-        });
-        if (notesOn && index >= activePrelude) {
-          const lineNote = noteFor(line);
-          if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
+        const hasTail = index + 1 < activeLines.length;
+        if (index < activePrelude && !preludeShown) {
+          const startsInComment = commentState.inBlockComment;
+          advanceCommentState(content, commentState);
+          const plain = hasTail ? content + '\n' : content;
+          if (plain) row.append(plain);
+          plainPrelude.push({ row, content, startsInComment, hasTail });
+        } else {
+          highlightOpts.isSig = isSig;
+          appendHighlighted(row, content, highlightOpts);
+          if (notesOn && index >= activePrelude) {
+            const lineNote = noteFor(line);
+            if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
+          }
+          if (hasTail) row.append(h('span', null, '\n'));
         }
-        if (index + 1 < activeLines.length) row.append(h('span', null, '\n'));
         const mergedOrigIdxs = origIndicesOf(line);
         if (mergedOrigIdxs.length > 0) {
           const primaryOrigIdx = origIdx >= 0 ? origIdx : mergedOrigIdxs[0];
@@ -1461,7 +1512,20 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (frag) code.append(frag);
         tokenHighlight?.refresh?.();
       };
-      let nextIdx = Math.min(activeLines.length, INITIAL_SYNC_LINES);
+      upgradePrelude = () => {
+        if (renderEpoch !== renderSeq || !plainPrelude.length) return;
+        const pending = plainPrelude.splice(0);
+        const state = { inBlockComment: false };
+        const opts = { ...highlightOpts, isSig: false, commentState: state };
+        for (const { row, content, startsInComment, hasTail } of pending) {
+          row.replaceChildren();
+          state.inBlockComment = startsInComment;
+          appendHighlighted(row, content, opts);
+          if (hasTail) row.append(h('span', null, '\n'));
+        }
+        tokenHighlight?.refresh?.();
+      };
+      let nextIdx = Math.min(activeLines.length, Math.max(INITIAL_SYNC_LINES, preludeShown ? 0 : activePrelude + INITIAL_SYNC_LINES));
       renderChunk(0, nextIdx);
       ensureRenderedThrough = (origIndices) => {
         if (renderEpoch !== renderSeq || !Array.isArray(origIndices) || nextIdx >= activeLines.length) return;

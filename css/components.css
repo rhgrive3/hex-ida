@@ -1889,3 +1889,18 @@
    own callout from covering it. Text selection on the rest of the code is
    unchanged. */
 .product-ui-ready .ui-pseudocode [data-tok] { -webkit-touch-callout: none; }
+/* iOS starts word selection (loupe, handles, Copy callout) at the same 500 ms
+   as the long-press menu, and touch-callout alone does not stop it. On touch,
+   names, address links and string links are therefore not selectable; the
+   rest of the line still is, and the long-press menu offers "Copy this line".
+   Taps on code should not wait for double-tap zoom either. */
+@media (pointer: coarse) {
+  .product-ui-ready .ui-pseudocode [data-tok],
+  .product-ui-ready .ui-pseudocode .tok-addr-link,
+  .product-ui-ready .ui-pseudocode .tok-str-link {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .product-ui-ready .ui-pseudocode { touch-action: manipulation; }
+}
