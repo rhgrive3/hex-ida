@@ -4,7 +4,7 @@ import {
   ArtifactCorruptionError,
   ArtifactStorageError,
   assertCanonicalArtifactDescriptor,
-  createArtifactRecord,
+  createArtifactRecordWithChecksumReuse,
   decodeArtifactPayload,
   encodeArtifactPayload,
 } from './contracts.js';
@@ -551,6 +551,7 @@ export class ArtifactStore {
     let payloadBytes;
     let stagedPayload = null;
     let record;
+    let knownPayloadChecksum = null;
     try {
       payloadBytes = encodeArtifactPayload(payload);
       // #8738: the staged decode is ONLY consumed by `options.validate`. Decoding
@@ -559,10 +560,17 @@ export class ArtifactStore {
       // budget. It was also behaviorally redundant: `decodeArtifactPayload` cannot
       // fail on bytes this module just produced from canonical JSON.
       if (typeof options.validate === 'function') stagedPayload = decodeArtifactPayload(payloadBytes);
-      record = createArtifactRecord(descriptor, payloadBytes, {
+      // The reuse token keeps a private copy of the exact bytes the record
+      // checksum was computed from. The post-write validation below compares
+      // the stored bytes with it and reuses the checksum instead of digesting
+      // the payload a second time (the digest dominated file-open publishing).
+      // Nothing else holds that copy, and only contracts.js can issue such a
+      // token, so a backend that changes or corrupts the bytes still fails
+      // validation exactly as before.
+      ({ record, checksumReuse:knownPayloadChecksum } = createArtifactRecordWithChecksumReuse(descriptor, payloadBytes, {
         completeness:options.completeness ?? 'complete',
         creation:options.creation,
-      });
+      }));
     } catch (error) {
       this.metrics.serializationFailures++;
       throw error;
@@ -635,7 +643,7 @@ export class ArtifactStore {
         if (Object.hasOwn(writeResult || {}, 'recordChecksum')) storedView.recordChecksum = writeResult.recordChecksum;
         const validated = validateStoredArtifact(
           storedView,
-          { artifactId, descriptor, allowIncomplete:(options.completeness ?? 'complete') !== 'complete' },
+          { artifactId, descriptor, allowIncomplete:(options.completeness ?? 'complete') !== 'complete', knownPayloadChecksum },
         );
         if (!publicationStillCurrent()) { this.metrics.staleScopedPublishes++; throw new ArtifactStorageError('artifact-scoped-dependencies-changed-during-publish'); }
         canonicalRecord = validated.record;

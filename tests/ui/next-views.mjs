@@ -75,7 +75,7 @@ check('include fixes both the set and the order',
 check('exactly one view is the primary one',
   functionViews({ address: ADDRESS, primary: 'pseudocode' }).filter((v) => v.primary).length === 1);
 check('English labels are used when the UI is in English',
-  functionViews({ address: ADDRESS, ja: false })[0].label === 'Function overview');
+  functionViews({ address: ADDRESS, ja: false })[0].label === 'Overview');
 
 /* ── honesty when a view cannot be built ────────────────────── */
 

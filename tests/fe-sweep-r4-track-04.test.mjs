@@ -406,7 +406,7 @@ describe('fe-sweep-r4-track-04: Track 4 regression tests', () => {
     showTools(app);
     const toolsText = env.overlays.textContent;
     assert.ok(toolsText.includes('Analysis Tools'), 'showTools title should be English');
-    assert.ok(toolsText.includes('Start here'), 'showTools group header should be English');
+    assert.ok(toolsText.includes('Current function'), 'showTools group header should be English');
     assert.ok(!/[\u3040-\u30ff\u4e00-\u9faf]/.test(toolsText), `English showTools must not contain Japanese text: ${toolsText}`);
 
     closeAllSheets();

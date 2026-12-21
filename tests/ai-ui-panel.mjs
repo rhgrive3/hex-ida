@@ -29,8 +29,13 @@ await run(async ({ browser }) => {
   const { check, state } = reporter();
   const { context, page, errors } = await openApp(browser, { width: 1440, height: 900, sample: true });
 
-  const base = await page.evaluate(() => ({ hash: location.hash, screen: !!document.querySelector('#viewport') }));
-  check('opening a file lands on the code workspace, not a question screen', base.hash.startsWith('#/code'), base.hash);
+  const base = await page.evaluate(() => {
+    const symbols = window.__app.symbols;
+    const main = symbols.addrs[symbols.names.indexOf('_main')];
+    return { hash: location.hash, main: main?.toString(), screen: !!document.querySelector('[data-screen="function"]') };
+  });
+  check('the practice sample opens its _main function in pseudo-C',
+    base.main != null && base.screen && base.hash === '#/function/' + base.main + '/pseudocode', JSON.stringify(base));
 
   const storeFilter = await page.evaluate(async () => {
     const panel = window.__hexAi.panel;
@@ -323,10 +328,11 @@ await run(async ({ browser }) => {
     askRow.click();
     await new Promise((resolve) => setTimeout(resolve, 80));
     const verbs = [...document.querySelectorAll('#overlays .menu button')].map((n) => n.textContent);
-    return { first: items[0], aiRows: items.filter((t) => /AI に聞く/.test(t)).length, verbs };
+    return { items, aiRows: items.filter((t) => /AI に聞く/.test(t)).length, verbs };
   });
-  check('the instruction menu gains exactly one AI row, placed first',
-    /AI に聞く/.test(contextMenu.first || '') && contextMenu.aiRows === 1, JSON.stringify(contextMenu.first));
+  check('the instruction menu has one direct AI row before More',
+    contextMenu.aiRows === 1 && /AI に聞く/.test(contextMenu.items.at(-2)) && /その他/.test(contextMenu.items.at(-1)),
+    JSON.stringify(contextMenu.items));
   check('the AI row opens instruction verbs with the target already filled in',
     contextMenu.verbs.length === 3 && contextMenu.verbs.some((t) => /この命令を説明/.test(t)) && contextMenu.verbs.some((t) => /この値を追って/.test(t)),
     JSON.stringify(contextMenu.verbs));

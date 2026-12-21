@@ -534,8 +534,19 @@ function armMenuDismiss(entry) {
   };
 }
 
+/* Keyboard hints such as "(Space)" or "(Shift+N)" mean nothing on a touch
+   screen without a keyboard, so menus drop them there. */
+const KEY_HINT_RE = /\s*\((?:(?:Shift|Ctrl|Alt|Cmd|Option|⌘|⇧|⌥)\+)*(?:[A-Za-z0-9;:\/?.,\[\]]|Space|Enter|Esc|Tab|Del|Delete|Backspace)\)\s*$/;
+export function stripKeyHint(label) {
+  return typeof label === 'string' ? label.replace(KEY_HINT_RE, '') : label;
+}
+function touchOnly() {
+  try { return typeof window !== 'undefined' && !!window.matchMedia?.('(hover: none)')?.matches; } catch { return false; }
+}
+
 export function menu(items, x, y) {
   closeMenu();
+  const noKeys = touchOnly();
   const returnFocus = document.activeElement;
   const backdrop = el('div', 'backdrop');
   backdrop.style.background = 'transparent';
@@ -552,8 +563,17 @@ export function menu(items, x, y) {
       m.append(head);
       continue;
     }
-    const b = button(it.label, null, () => { closeMenu(); it.action(); });
-    b.setAttribute('role', 'menuitem');
+    const b = button(noKeys ? stripKeyHint(it.label) : it.label, null, () => { closeMenu(); it.action(); });
+    /* 表示の切り替え（オン/オフ）は、見た目の ✓ だけでなく支援技術にも状態を伝える。 */
+    if (typeof it.checked === 'boolean') {
+      b.setAttribute('role', 'menuitemcheckbox');
+      b.setAttribute('aria-checked', String(it.checked));
+      const mark = el('span', 'menu-check', it.checked ? '✓' : '');
+      mark.setAttribute('aria-hidden', 'true');
+      b.prepend(mark);
+    } else {
+      b.setAttribute('role', 'menuitem');
+    }
     /* まだ押せないものは、消さずに「今は押せない」と見せる（項目が動くと迷うため）。 */
     if (it.disabled) { b.disabled = true; b.classList.add('is-disabled'); }
     m.append(b);

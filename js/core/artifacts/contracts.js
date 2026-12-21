@@ -432,6 +432,49 @@ export function artifactPayloadChecksum(bytes) {
   return stableDigestBytes(view);
 }
 
+function sameBytes(a, b) {
+  if (a === b) return true;
+  const length = a.byteLength;
+  if (length !== b.byteLength) return false;
+  let i = 0;
+  if (a.byteOffset % 4 === 0 && b.byteOffset % 4 === 0) {
+    const words = Math.floor(length / 4);
+    const wa = new Uint32Array(a.buffer, a.byteOffset, words);
+    const wb = new Uint32Array(b.buffer, b.byteOffset, words);
+    for (let w = 0; w < words; w++) if (wa[w] !== wb[w]) return false;
+    i = words * 4;
+  }
+  for (; i < length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+// Checksum-reuse tokens. Only createArtifactRecordWithChecksumReuse() issues
+// them, right where the record checksum is computed, and each one holds a
+// private copy of the exact bytes that checksum was computed from. Any other
+// value passed as `known` (for example a caller-built `{ bytes, checksum }`)
+// is ignored and the digest is computed, so no caller can vouch for a
+// checksum it did not get from this module.
+const ISSUED_CHECKSUM_REUSE = new WeakMap();
+
+function issueChecksumReuse(bytes, checksum) {
+  const token = Object.freeze({});
+  ISSUED_CHECKSUM_REUSE.set(token, { bytes, checksum });
+  return token;
+}
+
+/**
+ * The checksum of `bytes`, reusing the checksum held by `known` when `known`
+ * is a token issued by createArtifactRecordWithChecksumReuse() and its private
+ * byte copy equals `bytes`. A byte comparison then gives the same answer as
+ * recomputing the digest, far cheaper. Anything else digests as usual.
+ */
+export function artifactPayloadChecksumReusing(bytes, known) {
+  const view = normalizeArtifactPayloadBytes(bytes);
+  const issued = known && typeof known === 'object' ? ISSUED_CHECKSUM_REUSE.get(known) : undefined;
+  if (issued && sameBytes(view, issued.bytes)) return issued.checksum;
+  return stableDigestBytes(view);
+}
+
 export function normalizeArtifactPayloadBytes(value, { allowMissing = false } = {}) {
   if (value == null) {
     if (allowMissing) return new Uint8Array(0);
@@ -443,9 +486,7 @@ export function normalizeArtifactPayloadBytes(value, { allowMissing = false } = 
   throw new ArtifactError('artifact-payload-bytes-invalid', 'Artifact payload bytes must be a Uint8Array, ArrayBuffer, or ArrayBufferView');
 }
 
-export function createArtifactRecord(descriptor, payloadBytes, metadata = {}) {
-  assertCanonicalArtifactDescriptor(descriptor);
-  const bytes = normalizeArtifactPayloadBytes(payloadBytes);
+function buildArtifactRecord(descriptor, bytes, metadata, payloadChecksum) {
   const completeness = metadata.completeness ?? 'complete';
   if (!COMPLETENESS.has(completeness)) throw new ArtifactError('artifact-completeness-invalid');
   return deepFreeze({
@@ -467,11 +508,34 @@ export function createArtifactRecord(descriptor, payloadBytes, metadata = {}) {
     ...(descriptor.dependencyScope ? { dependencyScope:descriptor.dependencyScope } : {}),
     payloadEncoding:ARTIFACT_PAYLOAD_ENCODING,
     payloadEncodingVersion:1,
-    payloadChecksum:artifactPayloadChecksum(bytes),
+    payloadChecksum,
     payloadSize:bytes.byteLength,
     completeness,
     creation:jsonSafe(metadata.creation ?? {}),
   });
+}
+
+export function createArtifactRecord(descriptor, payloadBytes, metadata = {}) {
+  assertCanonicalArtifactDescriptor(descriptor);
+  const bytes = normalizeArtifactPayloadBytes(payloadBytes);
+  return buildArtifactRecord(descriptor, bytes, metadata, artifactPayloadChecksum(bytes));
+}
+
+/**
+ * createArtifactRecord() plus a checksum-reuse token for the record's payload
+ * checksum (see artifactPayloadChecksumReusing). The token is issued here,
+ * where the checksum is computed, and keeps its own copy of the bytes, so a
+ * later change to `payloadBytes` cannot make it vouch for other bytes.
+ */
+export function createArtifactRecordWithChecksumReuse(descriptor, payloadBytes, metadata = {}) {
+  assertCanonicalArtifactDescriptor(descriptor);
+  // #10108 (publish-checksum-reuse.test.mjs): Buffer.slice() aliases
+  // the source and metadata getters can change it. Hash and retain the
+  // same private snapshot before reading metadata, with one copy total.
+  const bytes = new Uint8Array(normalizeArtifactPayloadBytes(payloadBytes));
+  const checksum = artifactPayloadChecksum(bytes);
+  const record = buildArtifactRecord(descriptor, bytes, metadata, checksum);
+  return { record, checksumReuse:issueChecksumReuse(bytes, checksum) };
 }
 
 export function validateArtifactRecord(record, payloadBytes, expected = {}) {
@@ -486,7 +550,7 @@ export function validateArtifactRecord(record, payloadBytes, expected = {}) {
   try { bytes = normalizeArtifactPayloadBytes(payloadBytes, { allowMissing:true }); }
   catch (error) { throw new ArtifactCorruptionError('artifact-payload-malformed', 'Artifact payload bytes must be a byte container', { cause:String(error) }); }
   if (bytes.byteLength !== record.payloadSize) throw new ArtifactCorruptionError('artifact-payload-truncated');
-  if (artifactPayloadChecksum(bytes) !== record.payloadChecksum) throw new ArtifactCorruptionError('artifact-payload-checksum-mismatch');
+  if (artifactPayloadChecksumReusing(bytes, expected.knownPayloadChecksum) !== record.payloadChecksum) throw new ArtifactCorruptionError('artifact-payload-checksum-mismatch');
   if (expected.artifactId && record.artifactId !== expected.artifactId) throw new ArtifactCorruptionError('artifact-id-mismatch');
   if (expected.producerVersion && record.producerVersion !== expected.producerVersion) throw new ArtifactCorruptionError('artifact-producer-version-mismatch');
   if (expected.semanticSchemaVersion && record.versions?.semanticSchema !== expected.semanticSchemaVersion) throw new ArtifactCorruptionError('artifact-semantic-schema-mismatch');

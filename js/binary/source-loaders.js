@@ -1,18 +1,22 @@
 import { detectBinary } from './detect.js';
 import { parseELF } from './elf-loader.js';
 import { prefetchELFRanges } from './elf-prefetch.js';
-import { parseMachO } from './macho.js';
-import { parsePE } from './pe.js';
 import { ByteView } from './reader.js';
 import { asByteSource } from './source.js';
 import { parseSourceRanges } from './source-reader.js';
 import { scanSourceStrings } from '../bytesource/strings.js';
 import { sliceArchName, selectDefaultFatSlice, validateFatSlice, validateFatContainer, probePastEndArm64SliceAsync, parseInnerMachOHeader } from './macho-fat.js';
-import { parseDyldSharedCacheSource } from './dyld-shared-cache.js';
-import { openManagedImage } from '../managed/index.js';
-import { adaptManagedImage } from '../managed/adapter.js';
 
 const MAX_MANAGED_SOURCE_BYTES = 256 * 1024 * 1024;
+
+// Format parsers other than ELF are imported when a file of that format is
+// opened (after detectBinary), so opening an ELF does not fetch and parse the
+// PE, Mach-O, dyld shared cache and managed (.NET/JVM/DEX/WASM) loaders. The
+// parsers themselves are unchanged.
+const loadMachO = () => import('./macho.js');
+const loadPE = () => import('./pe.js');
+const loadDyldSharedCache = () => import('./dyld-shared-cache.js');
+const loadManaged = () => Promise.all([import('../managed/index.js'), import('../managed/adapter.js')]);
 
 function detectManagedMagic(prefix) {
   if (!prefix || prefix.byteLength < 4) return null;
@@ -76,6 +80,7 @@ export async function openBinarySource(input, opts = {}) {
       : '静的ライブラリアーカイブ（.a / ar）は現在サポートされていません。');
   }
   if (detected.format === 'dyld-shared-cache') {
+    const { parseDyldSharedCacheSource } = await loadDyldSharedCache();
     const image = await parseDyldSharedCacheSource(source, opts);
     return withStrings(image, source, opts);
   }
@@ -94,6 +99,7 @@ export async function openBinarySource(input, opts = {}) {
       throw new RangeError(`Managed binary size (${source.size} bytes) exceeds ${maxBytes}-byte limit.`);
     }
     const bytes = await readBoundedRange(source, 0n, Number(source.size), opts.signal);
+    const [{ openManagedImage }, { adaptManagedImage }] = await loadManaged();
     const managed = await openManagedImage(bytes, opts);
     const image = adaptManagedImage(managed, { frontendId: managedId, bytes, source, fileSize: source.size });
     return withStrings(image, source, opts);
@@ -131,6 +137,7 @@ export async function parsePESource(input, opts = {}, _prefix = null, rangeOptio
 
 async function parsePESourceWithPrefix(source, opts, prefix, rangeOptions) {
   const ranges = withSignal(rangeOptions, opts.signal);
+  const { parsePE } = await loadPE();
   const image = await parseSourceRanges(source, parsePE, opts, withInitial(prefix, ranges));
   return withStrings(image, source, opts);
 }
@@ -143,6 +150,7 @@ export async function parseMachOSource(input, opts = {}, _prefix = null, rangeOp
 
 async function parseMachOSourceWithPrefix(source, opts, prefix, rangeOptions) {
   const ranges = withSignal(rangeOptions, opts.signal);
+  const { parseMachO } = await loadMachO();
   const magic = prefix;
   const fat = fatKind(magic);
   if (!fat) {

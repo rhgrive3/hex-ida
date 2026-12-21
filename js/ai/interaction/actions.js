@@ -8,9 +8,32 @@
  * code for is not an answer.
  */
 import { toast } from '../../ui.js';
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { pick } from '../../i18n.js';
-import { showXrefs, showValueFlow } from '../../panels.js';
 import { showDebugger, showPatchEditor } from '../../tools.js';
+
+// The panels facade is loaded on first use (see app.js panelsModule) so the
+// assistant does not pull panels-base and ui/panels/* into startup.
+let _panelsPromise = null;
+function panelsModule() {
+  return _panelsPromise ||= import('../../panels.js').catch((err) => {
+    _panelsPromise = null;
+    throw err;
+  });
+}
+// Only a failed lazy import is handled here (offline, a stale deploy): the
+// tap gets a toast instead of an unhandled rejection. Errors of the panel
+// itself still reach the caller.
+function withPanels(use) {
+  return panelsModule().then(use, (err) => {
+    recordFallback('ai-actions:panels-import');
+    console.error(err);
+    toast(pick('画面を開けませんでした。再読み込みしてからもう一度試してください。', 'Could not open that view. Reload the page and try again.'));
+    return null;
+  });
+}
+const showXrefs = (...args) => withPanels((panels) => panels.showXrefs(...args));
+const showValueFlow = (...args) => withPanels((panels) => panels.showValueFlow(...args));
 
 function narrow() {
   return typeof window !== 'undefined' && window.innerWidth < 900;
@@ -125,7 +148,7 @@ export function createActionRunner(app, { ui, assistant } = {}) {
       case 'show-xrefs': {
         const targetAddr = toAddressBigInt(addr);
         if (targetAddr == null) return;
-        showXrefs(app, targetAddr);
+        await showXrefs(app, targetAddr);
         if (narrow() && assistant) assistant.collapse();
         return;
       }
@@ -163,7 +186,7 @@ export function createActionRunner(app, { ui, assistant } = {}) {
         const model = semantic && semantic.model;
         const insn = model?.instructions?.find((i) => i.address === targetAddr || addressesEqual(i.address, targetAddr));
         const row = insn?.row ?? (app.viewer?.rowOfAddress ? app.viewer.rowOfAddress(targetAddr) : null);
-        if (model && row != null && Number.isFinite(row)) showValueFlow(app, model, row, region);
+        if (model && row != null && Number.isFinite(row)) await showValueFlow(app, model, row, region);
         else if (ui && ui.router) ui.router.navigate('/function/' + targetAddr.toString() + '/overview');
         if (narrow() && assistant) assistant.collapse();
         return;

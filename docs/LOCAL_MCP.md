@@ -4,7 +4,7 @@ Node.js とローカル MCP クライアントから、手元の Mach-O / ELF / 
 
 ## 接続
 
-Node.js 22 LTS（22.12.0 以上）と、このリポジトリのチェックアウトを用意します。MCP クライアントで、トランスポートを **stdio**、コマンドを `node`、引数を次のように指定します。
+Node.js 22 LTS（22.19.0 以上）と、このリポジトリのチェックアウトを用意します。MCP クライアントで、トランスポートを **stdio**、コマンドを `node`、引数を次のように指定します。
 
 ```json
 ["/absolute/path/to/hex-ida/scripts/hex-ida-mcp.mjs", "--root", "/absolute/path/to/binaries"]

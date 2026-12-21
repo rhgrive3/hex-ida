@@ -26,7 +26,12 @@ function radioGroup(label, id, cls = 'ui-list') {
     event.preventDefault();
     options[target].click();
     // Language changes replace the whole route; other choices rebuild the body.
-    requestAnimationFrame(() => document.querySelector(`[data-setting-group="${id}"] [aria-checked="true"]`)?.focus({ preventScroll: true }));
+    // A later frame must not steal focus back from the next control.
+    const afterClick = document.activeElement;
+    requestAnimationFrame(() => {
+      if (document.activeElement !== afterClick) return;
+      document.querySelector(`[data-setting-group="${id}"] [aria-checked="true"]`)?.focus({ preventScroll: true });
+    });
   });
   return root;
 }
@@ -246,11 +251,14 @@ function renderHelp(app, router) {
   const shortcutRows = list();
   const shortcutItems = [
     ['Ctrl/Cmd+K · / · G', '検索 / ジャンプを開く', 'Open search / Jump to address'],
-    ['Esc · Alt+←/→ · ⌘[/]', '戻る / 履歴を前後移動', 'Back / Navigate history'],
+    ['Alt+←/→ · ⌘[/]', '戻る / 進む', 'Back / Forward'],
     ['N', '名前を付ける（リネーム）', 'Rename function or symbol'],
     [';', 'メモを追加・編集', 'Add or edit comment'],
-    ['X', '相互参照（Xrefs）を表示', 'Show cross-references (Xrefs)'],
-    ['Space', 'アセンブリと疑似Cを切り替え', 'Toggle assembly / Pseudo-C'],
+    ['X', '参照元を見る（関数では「呼び出し」タブ）', 'Show cross-references (the Calls tab for a function)'],
+    ['Space', 'アセンブリと疑似Cを切り替え（コードの行でも使えます）', 'Toggle assembly / Pseudo-C (also on a code line)'],
+    ['Y', '型を編集（変数・関数）', 'Edit type (variable or function)'],
+    ['Shift+S', '値の流れをたどる（スライス）', 'Trace a value (slice)'],
+    ['Shift+E', '相互運用データを書き出す', 'Export interop data'],
     ['B', 'ブックマークを切り替え', 'Toggle bookmark'],
     ['A', '命令をアセンブルして書き換える（パッチ）', 'Assemble / patch the instruction'],
     ['Shift+I', '条件分岐を反対にする', 'Invert the conditional branch'],

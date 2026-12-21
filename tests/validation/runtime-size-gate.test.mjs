@@ -18,3 +18,18 @@ test('runtime-size-gate passes for current committed runtime and fails above 95%
   assert.equal(over.ok, false);
   assert.match(over.reason, /exceeds 95% ceiling/);
 });
+
+test('#10079: check the actual plaintext size for both JS-only and rebuilt-WASM PRs', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { parseRuntimeBuildBytes } = await import('../../tools/validation/runtime-size-gate.mjs');
+  const line = 'built protected runtime 0123456789abcdef01234567 (41000000 -> 10000000 bytes)';
+  assert.equal(parseRuntimeBuildBytes('prefix\n' + line + '\nsuffix'), 41000000);
+  for (const bad of ['', line + '\n' + line, line.replace('41000000', '0'), line.replace('41000000', 'NaN')]) {
+    assert.throws(() => parseRuntimeBuildBytes(bad), /runtime build/);
+  }
+  const workflow = readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  for (const name of ['registry-wasm', 'registry-pr-fast']) {
+    const job = workflow.split('  ' + name + ':\n')[1].split(/^  \S/m)[0];
+    assert.match(job, /set -euo pipefail[\s\S]*?npm run userscript:build \| tee "\$build_log"\s+node tools\/validation\/runtime-size-gate\.mjs --build-log "\$build_log"/);
+  }
+});

@@ -278,7 +278,7 @@ export function decodeCanonicalArtifactPayload(bytes) {
   return decodeCanonicalArtifactPayloadOwned(normalizeStoredPayloadBytes(bytes));
 }
 
-export function validateStoredArtifact(raw, { artifactId, descriptor = null, allowIncomplete = false } = {}) {
+export function validateStoredArtifact(raw, { artifactId, descriptor = null, allowIncomplete = false, knownPayloadChecksum = null } = {}) {
   if (!raw || typeof raw !== 'object') throw new ArtifactCorruptionError('artifact-record-malformed');
   if (!Object.hasOwn(raw, 'record')) throw new ArtifactCorruptionError('artifact-record-malformed');
   if (!Object.hasOwn(raw, 'payload')) throw new ArtifactCorruptionError('artifact-payload-missing');
@@ -289,6 +289,7 @@ export function validateStoredArtifact(raw, { artifactId, descriptor = null, all
     producerVersion:descriptor?.producerVersion,
     semanticSchemaVersion:descriptor?.versions?.semanticSchema,
     allowIncomplete,
+    knownPayloadChecksum,
   });
   // #8808: after the caller-supplied artifactId/producer/semantic checks have
   // run, the record must also recompute its own artifactId from durable

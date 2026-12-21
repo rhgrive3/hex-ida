@@ -1,4 +1,4 @@
-import { FUNCTION_TABS, primaryNavOwner } from './registry.js';
+import { FUNCTION_TABS, primaryNavOwner, functionTabPath } from './registry.js';
 import { syncRouteNavigation, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt } from './product-base.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, placeWorkspaceTabs, focusRouteHostSoon } from './primitives.js';
 import { addrHex } from '../format.js';
@@ -262,7 +262,7 @@ function renderCanonicalEvidence(app, router, route, meta, actions) {
     id:'function',
     subtitle:addressText(address),
   });
-  const tabbar = tabs(FUNCTION_TABS, 'evidence', (next) => router.navigate(`/function/${address.toString()}/${next}`), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
+  const tabbar = tabs(FUNCTION_TABS, 'evidence', (next) => router.navigate(functionTabPath(address, next), { replace: next !== 'assembly' }), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('根拠を集めています…', 'Collecting evidence…')));

@@ -51,7 +51,25 @@ export function findEntryPaths(program, nameOf, target, { maxDepth = 8, maxNodes
     let seenCaller = false;
     for (const item of callers) {
       const caller = toBig(item?.addr);
-      if (caller == null) continue;
+      if (caller == null) {
+        // The caller's function start is unknown, but the call site is known
+        // (e.g. `main` is the last function and has no size). The site can
+        // still be recognised as inside an entry point by name; it is not
+        // walked further because a call site is not a function.
+        const site = toBig(item?.site);
+        if (site == null) continue;
+        seenCaller = true;
+        const sk = site.toString();
+        if (parent.has(sk)) continue;
+        const siteKind = entryKindOf(nameOf(site));
+        if (siteKind) {
+          parent.set(sk, key);
+          depth.set(sk, d + 1);
+          hits.push({ entry: siteKind, addr: site });
+          if (hits.length >= maxPaths) break;
+        }
+        continue;
+      }
       seenCaller = true;
       const ck = caller.toString();
       if (parent.has(ck)) continue;

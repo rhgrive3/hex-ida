@@ -492,6 +492,7 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
     await page.keyboard.press('/');
     check(`${browserName}/${viewportName}: slash focuses the command field without opening a legacy search sheet`, await page.evaluate(() => document.activeElement?.matches('.ui-global-command') && !document.querySelector('#overlays .sheet:not(.parked)')));
     await page.evaluate(() => document.activeElement?.blur());
+    check(`${browserName}/${viewportName}: leaving search clears the suggestions overlay`, await page.locator('#ui-command-results').isHidden() && await commandInput.getAttribute('aria-expanded') === 'false');
 
     await page.evaluate(() => window.__hexUi.router.navigate('/code'));
     await page.waitForTimeout(100);
@@ -516,12 +517,18 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
           check(`${browserName}/${viewportName}: pseudocode starts in the upper part of the screen`, codeTop <= (height <= 480 ? 0.45 : 0.32), codeTop.toFixed(2));
           const toolbarRows = await page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first().evaluate((bar) => new Set([...bar.children].filter((c) => c.getBoundingClientRect().height > 0).map((c) => { const r = c.getBoundingClientRect(); return Math.round((r.top + r.height / 2) / 24); })).size);
           check(`${browserName}/${viewportName}: pseudocode toolbar is a single row`, toolbarRows === 1, String(toolbarRows));
-          await page.getByRole('button', { name: /^(表示の切り替えと行への移動|Display options and go to line)$/ }).click();
-          const wrap = page.getByRole('button', { name: /^(折り返し|Wrap)$/ });
+          // #10108: selecting a view toggle closes the function menu.
+          // Reopen it to check the persisted state on the new menu item.
+          const actions = page.getByRole('button', { name: /^(関数の操作|Function actions)$/ });
+          await actions.click();
+          const wrap = page.getByRole('menuitemcheckbox', { name: /^(折り返し|Wrap)$/ });
           await wrap.waitFor();
-          check(`${browserName}/${viewportName}: wrap starts as an unpressed toggle`, await wrap.getAttribute('aria-pressed') === 'false');
+          check(`${browserName}/${viewportName}: wrap starts unchecked`, await wrap.getAttribute('aria-checked') === 'false');
           await wrap.click();
-          check(`${browserName}/${viewportName}: wrap reports its activated state`, await wrap.getAttribute('aria-pressed') === 'true');
+          await actions.click();
+          check(`${browserName}/${viewportName}: wrap reports its activated state`, await wrap.getAttribute('aria-checked') === 'true');
+          await page.keyboard.press('Escape');
+          await wrap.waitFor({ state: 'hidden' });
           const targets = await page.locator('.ui-pseudocode-line[role="button"]').evaluateAll((rows) => rows.map(row => ({w:row.getBoundingClientRect().width,h:row.getBoundingClientRect().height,y:row.getBoundingClientRect().y})).filter(r => r.w > 0 && r.h > 0));
           check(`${browserName}/${viewportName}: pseudocode evidence actions have 24px targets`, targets.length > 0 && targets.every(r => r.w >= 24 && r.h >= 24), JSON.stringify(targets.slice(0, 3)));
           check(`${browserName}/${viewportName}: pseudocode actions retain separate code lines`, targets.every((r, i) => i === 0 || r.y >= targets[i - 1].y + targets[i - 1].h - 1));
@@ -572,7 +579,7 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
       check(`${browserName}/${viewportName}: route scroll state restores`, restoredScroll >= 0);
 
       await page.evaluate(() => window.__hexUi.router.navigate('/code'));
-      await page.evaluate(() => window.__app.onSelectRow(0));
+      await page.evaluate(() => { window.__app.onSelectRow(0); window.__app.viewer.lastPointerType = null; window.__app.openRowDetail(0); });
       await page.waitForTimeout(100);
       if (screenshots) await shot(page, browserName, viewportName, 'instruction-detail');
       await closeTransient(page);
@@ -591,6 +598,16 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
       const group = document.querySelector('[data-setting-group="theme"]');
       return group?.getAttribute('role') === 'radiogroup' && group.querySelectorAll('[aria-checked="true"]').length === 1
         && document.activeElement === group.querySelector('[aria-checked="true"]');
+    }));
+    // Switch back and move to another control within the same frame. A
+    // deferred theme focus callback must respect that newer focus choice.
+    check(`${browserName}/${viewportName}: deferred theme focus respects a new selection`, await page.evaluate(async () => {
+      const theme = document.querySelector('[data-setting-group="theme"] [aria-checked="true"]');
+      theme.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      const toggle = document.querySelector('.ui-choice-row.toggle');
+      toggle.focus();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return document.activeElement === toggle;
     }));
     const explainToggle = page.locator('.ui-choice-row.toggle');
     await explainToggle.focus();

@@ -96,6 +96,8 @@ async function audit(page, label) {
     const unlinkedTabs = [...document.querySelectorAll('.ui-tabs [role="tab"]')].filter((tab) => {
       const panel = document.getElementById(tab.getAttribute('aria-controls'));
       const group = tab.closest('[role="tablist"]');
+      // A tab that opens another screen (data-route) controls no panel here.
+      if (tab.dataset.route) return !group?.getAttribute('aria-label') || !tab.id || tab.hasAttribute('aria-controls');
       return !group?.getAttribute('aria-label') || !tab.id || panel?.getAttribute('role') !== 'tabpanel'
         || (tab.getAttribute('aria-selected') === 'true' && panel.getAttribute('aria-labelledby') !== tab.id);
     }).map((tab) => tab.textContent.trim());
@@ -168,7 +170,7 @@ async function focusTrapAudit(page) {
    * has happened, or the audit measures the sheet's own focus call instead of
    * the wrap it means to test.
    */
-  await page.waitForTimeout(120);
+  await page.waitForFunction(() => document.activeElement === window.__a11ySheet.root);
   await page.evaluate(() => window.__a11yFirst?.focus());
   await page.keyboard.press('Shift+Tab');
   check('Sheet focus trap wraps backward', await page.evaluate(() => document.activeElement === window.__a11yLast));
@@ -194,9 +196,13 @@ async function main() {
     for (const [label, viewport] of [['phone', { width: 393, height: 852 }], ['desktop', { width: 1440, height: 900 }]]) {
       const context = await browser.newContext({ viewport, locale: 'ja-JP', hasTouch: label === 'phone', isMobile: label === 'phone' });
       const page = await context.newPage();
-      await page.goto(baseUrl, { waitUntil: 'networkidle' });
+      await page.goto(baseUrl, { waitUntil: 'load', timeout: 60000 });
       await page.waitForFunction(() => !!window.__hexUi, null, { timeout: 10000 });
+      // A fresh profile opens the guide after load. Finish that interaction
+      // before the guide can take focus from the separate keyboard audit.
+      await page.locator('#overlays .sheet:not(.parked) .guide').waitFor({ state: 'visible' });
       await audit(page, `${label}/investigate`);
+      await page.evaluate(async () => (await import('/js/ui.js')).closeAllSheets());
       await page.evaluate(() => window.__hexUi.router.navigate('/explorer/functions'));
       await page.waitForTimeout(80);
       await audit(page, `${label}/explorer`);

@@ -110,10 +110,26 @@ export function checkRuntimeSizeGate({
   };
 }
 
+// #10079: the template pins compressed ciphertext. Only the first
+// length in the fresh build record measures the plaintext the host loads.
+// tests/validation/runtime-size-gate.test.mjs covers missing/duplicate logs.
+export function parseRuntimeBuildBytes(log) {
+  const records = [...log.matchAll(/^built protected runtime [a-f0-9]{24} \((\d+) -> \d+ bytes\)$/gm)];
+  const bytes = Number(records[0]?.[1]);
+  if (records.length !== 1 || !Number.isSafeInteger(bytes) || bytes <= 0) {
+    throw new Error('Expected one valid protected runtime build record');
+  }
+  return bytes;
+}
+
 const isMain = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
-  const idx = process.argv.indexOf('--runtime-bytes');
-  const override = idx >= 0 ? Number(process.argv[idx + 1]) : null;
+  const args = process.argv.slice(2);
+  if (args.length && (args.length !== 2 || !['--runtime-bytes', '--build-log'].includes(args[0]))) {
+    throw new Error('Expected --runtime-bytes <n> or --build-log <file>');
+  }
+  const override = args[0] === '--build-log' ? parseRuntimeBuildBytes(fs.readFileSync(args[1], 'utf8'))
+    : args.length ? Number(args[1]) : null;
   const res = checkRuntimeSizeGate({ runtimeBytesOverride: override });
   const pct = (res.ratio * 100).toFixed(2);
   if (res.ok) {

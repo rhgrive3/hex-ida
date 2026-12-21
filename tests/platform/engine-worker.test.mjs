@@ -315,3 +315,25 @@ test('__HEX_IN_ENGINE_WORKER__ uses reference counting for overlapping async han
     globalThis.__HEX_IN_ENGINE_WORKER__ = prevFlag;
   }
 });
+
+test('a handler error keeps the RPC category and carries its own code as causeCode', async () => {
+  registerHandler('test.codedError', async () => {
+    const error = new Error('some text');
+    error.code = 'FALLBACK_STATE_MISSING';
+    throw error;
+  });
+  registerHandler('test.plainError', async () => { throw new Error('plain'); });
+  registerHandler('test.oddCode', async () => { const e = new Error('odd'); e.code = 42; throw e; });
+  const replies = [];
+  const dispatcher = createWorkerMessageDispatcher((msg) => replies.push(msg));
+  await dispatcher.handleMessage({ type: 'call', id: 1, method: 'test.codedError', args: {} });
+  await dispatcher.handleMessage({ type: 'call', id: 2, method: 'test.plainError', args: {} });
+  await dispatcher.handleMessage({ type: 'call', id: 3, method: 'test.oddCode', args: {} });
+  assert.equal(replies[0].ok, false);
+  assert.equal(replies[0].error.code, 'internal');
+  assert.equal(replies[0].error.message, 'some text');
+  assert.equal(replies[0].error.causeCode, 'FALLBACK_STATE_MISSING');
+  assert.equal(replies[1].error.code, 'internal');
+  assert.equal(replies[1].error.causeCode, undefined);
+  assert.equal(replies[2].error.causeCode, undefined);
+});

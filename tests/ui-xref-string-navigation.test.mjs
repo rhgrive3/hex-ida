@@ -101,8 +101,9 @@ test('Explorer strings/data/external, address bar, pseudocode toolbars, function
 
   // Product hardened strings row clicks through openDataOrXrefTarget
   assert.match(productHardened, /openDataOrXrefTarget\(app,\s*router,\s*bigAddr/);
-  // Product hardened function overview menu includes Xrefs
-  assert.match(productHardened, /参照元を見る \(Xrefs\)/);
+  // A function's Xrefs live on its 呼び出し tab (callers first); the overview's
+  // tab bar reaches it through the shared tab paths.
+  assert.match(productHardened, /tabs\(FUNCTION_TABS, 'overview', \(next\) => router\.navigate\(functionTabPath\(address, next\)(?:, \{ replace: next !== 'assembly' \})?\)/);
 
   // Product base Explorer external/strings/data all wire through openDataOrXrefTarget
   assert.match(productBase, /scope === 'external'[\s\S]*?makeAddrRowAction\(item\.addr,\s*item\.name\)[\s\S]*?openDataOrXrefTarget\(app,\s*router,\s*item\.addr/);
@@ -114,9 +115,9 @@ test('Explorer strings/data/external, address bar, pseudocode toolbars, function
   assert.match(productBase, /addrXrefs\.hidden = curAddr == null;/);
   assert.match(productBase, /addrXrefs\.remove\(\);/);
 
-  // Pseudocode toolbars and function menu expose Xrefs
-  assert.match(productBase, /extraToolbarActions = \[copyBtn,\s*findBtn,\s*xrefsBtn,\s*asmBtn\]/);
-  assert.match(productBase, /参照元を見る \(Xrefs\)/);
+  // Pseudocode toolbars expose Xrefs, which open the function's 呼び出し tab
+  assert.match(productBase, /extraToolbarActions = \[copyBtn,\s*findBtn,\s*xrefsBtn\]/);
+  assert.match(productBase, /const functionXrefsButton = \(\) => \{[\s\S]{0,200}functionTabPath\(addr, 'calls'\)/);
 
   // goToAddressAndShowCode honors preferPseudocode
   assert.match(productBase, /if \(options\?\.preferPseudocode\)/);

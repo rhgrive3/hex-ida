@@ -157,6 +157,21 @@ registerHandler('decompile', async (args, { budget, signal, reasons }) => {
   });
 });
 
+// The JS decompiler half of `decompile()` for a call whose fast path already
+// declined on the main thread (js/platform/decompile-rpc.js documents the
+// equality contract). The result is reduced to its publishable fields.
+registerHandler('decompile.fallback', async (args, { budget }) => {
+  budget.spend(1);
+  const { runDecompileFallbackInWorker } = await import('./decompile-rpc.js');
+  return withEngineWorkerFlag(async () => {
+    const result = runDecompileFallbackInWorker(args, {
+      getStoredBinary: (id) => binaryStore.get(String(id)) || null,
+    });
+    budget.throwIfAborted();
+    return result;
+  });
+});
+
 registerHandler('wasm.runStructuralAnalysis', async (args, { budget, signal, reasons }) => {
   budget.spend(1);
   const { runWasmStructuralAnalysis } = await import('../analysis/wasm-suite.js');
@@ -203,6 +218,12 @@ registerHandler('wasm.call', async (args, { budget, signal, reasons }) => {
     return result;
   });
 });
+
+const RPC_CAUSE_CODE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/;
+function rpcCauseCode(err) {
+  const code = err && typeof err === 'object' ? err.code : undefined;
+  return typeof code === 'string' && RPC_CAUSE_CODE.test(code) ? code : undefined;
+}
 
 export function createWorkerMessageDispatcher(postMessageFn) {
   const abortRegistry = createWorkerAbortRegistry();
@@ -275,6 +296,10 @@ export function createWorkerMessageDispatcher(postMessageFn) {
           code: isAbort ? 'aborted' : 'internal',
           message: err instanceof Error ? err.message : String(err),
           reason: isAbort ? (err?.reason ?? signal.reason ?? 'aborted') : undefined,
+          // A handler's own error code (err.code), so callers decide on a
+          // stable code instead of matching message text. `code` stays the
+          // RPC-level category above, unchanged for existing callers.
+          causeCode: !isAbort ? rpcCauseCode(err) : undefined,
         },
         budget: budget.toJSON(),
         reasons,

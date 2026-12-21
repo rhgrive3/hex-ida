@@ -50,11 +50,32 @@ export const EXPLORER_SCOPES = Object.freeze([
 export const FUNCTION_TABS = Object.freeze([
   Object.freeze({ id: 'overview', label: '概要', labelEn: 'Overview' }),
   Object.freeze({ id: 'pseudocode', label: '疑似C', labelEn: 'Pseudo-C' }),
+  /* The assembly is the code view itself (`/code/:address`), not a second
+     listing: the tab opens it at the function (or at the selected line). */
+  Object.freeze({ id: 'assembly', label: 'アセンブリ', labelEn: 'Assembly', route: 'code' }),
   Object.freeze({ id: 'flow', label: 'フロー', labelEn: 'Flow' }),
   Object.freeze({ id: 'calls', label: '呼び出し', labelEn: 'Calls' }),
   Object.freeze({ id: 'evidence', label: '根拠', labelEn: 'Evidence' }),
   Object.freeze({ id: 'runtime', label: '実行', labelEn: 'Runtime' }),
 ]);
+
+/**
+ * Where a function tab lives. Every tab is `/function/:address/:tab` except
+ * the assembly, which is the code view at the function or, when the reader
+ * has a line selected, at that line.
+ * @param {bigint|number|string} address function start
+ * @param {string} tabId one of FUNCTION_TABS
+ * @param {{ lineAddress?: bigint|number|string|null }} [options]
+ */
+export function functionTabPath(address, tabId, { lineAddress = null } = {}) {
+  const fn = BigInt(address).toString();
+  const tab = FUNCTION_TABS.find((item) => item.id === tabId);
+  if (tab && 'route' in tab && tab.route === 'code') {
+    const line = lineAddress == null ? null : BigInt(lineAddress);
+    return '/code/' + (line != null && line >= 0n ? line.toString() : fn);
+  }
+  return '/function/' + fn + '/' + (tab ? tab.id : 'overview');
+}
 
 /* Every exported legacy show* entrypoint in panels.js/tools.js has one disposition. */
 export const LEGACY_MIGRATION = Object.freeze({

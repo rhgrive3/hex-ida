@@ -339,6 +339,16 @@
   border-radius: var(--ui-radius-md);
   background: var(--ui-surface);
 }
+/* The flow/calls graph uses the height the screen has (it used to stop at a
+   fixed 290–320px box with blank space below on phones and portrait iPads);
+   the svg grows the box up to that, and the zoom-to-fit/readable-zoom logic
+   sizes the graph against it (graphview-base readView). */
+.product-ui-ready .ui-graph-host { display: flex; flex-direction: column; }
+.product-ui-ready .ui-graph-host > .graphwrap,
+.product-ui-ready .ui-graph-shell > .graphwrap {
+  flex: 1 1 auto;
+  max-height: max(320px, calc(var(--ui-visual-height, 100dvh) - 240px));
+}
 .product-ui-ready .ui-graph-text { border: 1px solid var(--ui-border); border-radius: var(--ui-radius-md); background: var(--ui-surface); }
 .product-ui-ready .ui-graph-text > summary { min-height: var(--ui-touch); display: flex; align-items: center; padding: 8px 12px; cursor: pointer; }
 .product-ui-ready .ui-graph-text .ui-list { border: 0; border-radius: 0; }
@@ -542,6 +552,26 @@
   outline: 2px solid var(--ui-accent, #6fb3ff);
   outline-offset: -2px;
 }
+/* Same toggle as a toolbar button (tablet / desktop, see foldInToolbar). */
+.product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar {
+  width: auto;
+  flex: none;
+  min-height: var(--ui-touch);
+  padding: 9px 14px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-surface);
+  color: var(--ui-text);
+  font-family: inherit;
+  font-size: inherit;
+  white-space: nowrap;
+}
+.product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar:hover { background: var(--ui-surface-2); color: var(--ui-text); }
+.product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar[hidden] { display: none; }
+@media (max-width: 480px) {
+  .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar { padding-inline: 8px; font-size: var(--ui-font-xs, 12px); }
+  .product-ui-ready .ui-code-toolbar > .ui-prelude-fold-bar.in-toolbar .ui-fold-long { display: none; }
+}
 .product-ui-ready .ui-prelude-fold-bar:not([hidden]) + .ui-pseudocode {
   border-top-left-radius: 0;
   border-top-right-radius: 0;
@@ -691,6 +721,16 @@
   background: var(--ui-accent-soft);
   color: var(--ui-accent-strong);
 }
+/* Rows of the previous query, kept on screen until the new list arrives
+   (no blink per key): dimmed and not pickable, so they don't read as live. */
+.product-ui-ready .ui-command-results[data-stale="true"] .ui-command-result {
+  opacity: 0.45;
+  cursor: progress;
+}
+.product-ui-ready .ui-command-results[data-stale="true"] .ui-command-result:hover {
+  background: transparent;
+  color: inherit;
+}
 .product-ui-ready .ui-command-result-main {
   display: inline-flex;
   align-items: center;
@@ -706,7 +746,8 @@
 
 .product-ui-ready .ui-pseudocode .tok-pp { color: #c792ea; }
 .product-ui-ready .ui-pseudocode .tok-internal { opacity: 0.55; font-style: italic; }
-.product-ui-ready .ui-pseudocode .tok-fn-link {
+.product-ui-ready .ui-pseudocode .tok-fn-link,
+.product-ui-ready .ui-pseudocode .tok-str-link {
   cursor: pointer;
   text-decoration: underline;
   text-decoration-style: dotted;
@@ -717,6 +758,8 @@
   color: #cfe3ff;
   text-decoration-style: solid;
 }
+.product-ui-ready .ui-pseudocode .tok-str-link:hover,
+.product-ui-ready .ui-pseudocode .tok-str-link:focus-visible { text-decoration-style: solid; }
 .product-ui-ready .ui-pseudocode-line.is-sig { font-weight: 700; }
 .product-ui-ready .ui-pseudocode-line.is-decl { opacity: 0.92; }
 .product-ui-ready .ui-pseudocode-line.is-decl-last { padding-bottom: 4px; }
@@ -1865,4 +1908,39 @@
 .toast.has-action { pointer-events: auto; display: flex; align-items: center; gap: 12px; }
 .toast .toast-action {
   border: 0; background: transparent; color: #64d2ff; font-weight: 700; font-size: 13px; padding: 0; cursor: pointer;
+}
+
+/* Call graph depth (深さ 1/2/3): one small group of toggle buttons. */
+.product-ui-ready .ui-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.product-ui-ready .ui-segmented > .ui-seg { min-width: 64px; }
+
+/* Name of a branch target shown after its address in assembly (bl #0x… strlen). */
+.rows .row .tok-target .tok-target-name {
+  color: var(--ui-accent-strong, inherit);
+  font-weight: 600;
+}
+
+/* Long press on a name in pseudo-C opens its menu on iPad; keep Safari's
+   own callout from covering it. Text selection on the rest of the code is
+   unchanged. */
+.product-ui-ready .ui-pseudocode [data-tok] { -webkit-touch-callout: none; }
+/* iOS starts word selection (loupe, handles, Copy callout) at the same 500 ms
+   as the long-press menu, and touch-callout alone does not stop it. On touch,
+   names, address links and string links are therefore not selectable; the
+   rest of the line still is, and the long-press menu offers "Copy this line".
+   Taps on code should not wait for double-tap zoom either. */
+@media (pointer: coarse) {
+  .product-ui-ready .ui-pseudocode [data-tok],
+  .product-ui-ready .ui-pseudocode .tok-addr-link,
+  .product-ui-ready .ui-pseudocode .tok-str-link {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  .product-ui-ready .ui-pseudocode { touch-action: manipulation; }
 }

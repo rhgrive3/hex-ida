@@ -5,7 +5,8 @@ import { decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
-import { h, uiButton } from './primitives.js';
+import { cStringLiteral } from '../decompiler/string-literals.js';
+import { h, uiButton, plainTextInput } from './primitives.js';
 
 const EMPTY = Object.freeze([]);
 
@@ -30,7 +31,7 @@ const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$
 
 /** @param {any} row @param {any} content @param {any} [opts] */
 export function appendHighlighted(row, content, opts = {}) {
-  const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
+  const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, resolveString = null, onOpenString = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
   const txt = typeof text === 'function' ? text : ((_ja, en) => en);
   let last = 0;
   if (commentState?.inBlockComment) {
@@ -117,6 +118,25 @@ export function appendHighlighted(row, content, opts = {}) {
         continue;
       }
     }
+    if (cls === 'tok-str' && typeof resolveString === 'function' && typeof onOpenString === 'function') {
+      let strAddr = null;
+      try { strAddr = resolveString(tokenText); } catch { strAddr = null; }
+      if (strAddr != null) {
+        const link = h('span', 'tok-str tok-str-link', tokenText);
+        link.tabIndex = 0;
+        link.setAttribute('role', 'link');
+        link.setAttribute('data-str-addr', '0x' + strAddr.toString(16));
+        link.title = txt(`この文字列（0x${strAddr.toString(16)}）を開く`, `Open this string (0x${strAddr.toString(16)})`);
+        const open = (event) => { event.stopPropagation(); onOpenString(strAddr, tokenText); };
+        link.addEventListener('click', open);
+        link.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(event); }
+        });
+        row.append(link);
+        last = match.index + tokenText.length;
+        continue;
+      }
+    }
     if (cls === 'tok-cmt' && commentState && tokenText.startsWith('/*') && !tokenText.endsWith('*/')) {
       commentState.inBlockComment = true;
     }
@@ -128,6 +148,37 @@ export function appendHighlighted(row, content, opts = {}) {
     last = match.index + tokenText.length;
   }
   if (last < content.length) row.append(h('span', null, content.slice(last)));
+}
+
+/**
+ * Advance the block-comment state over one line exactly as appendHighlighted
+ * would, without building any nodes. Used for lines shown as plain text.
+ */
+/* The provenance view's own answer to "is this name in the code on screen",
+   from its line texts (the folded preamble is plain text, with no tokens).
+   Keyed by the view's code element; see pseudocodeHasIdentifier. */
+const identifierCheckers = new WeakMap();
+
+/** true/false from the view that owns `codeEl`, or null when it has none. */
+export function codeElementHasIdentifier(codeEl, name) {
+  const check = codeEl ? identifierCheckers.get(codeEl) : undefined;
+  return typeof check === 'function' ? check(name) : null;
+}
+
+function advanceCommentState(content, commentState) {
+  if (!commentState) return;
+  let last = 0;
+  if (commentState.inBlockComment) {
+    const closeIdx = content.indexOf('*/');
+    if (closeIdx < 0) return;
+    commentState.inBlockComment = false;
+    last = closeIdx + 2;
+  }
+  C_TOKEN.lastIndex = last;
+  for (let match = C_TOKEN.exec(content); match; match = C_TOKEN.exec(content)) {
+    if (!match[0]) { C_TOKEN.lastIndex++; continue; }
+    if (match[1] !== undefined && match[0].startsWith('/*') && !match[0].endsWith('*/')) commentState.inBlockComment = true;
+  }
 }
 
 export function attachTokenHighlight(codeEl, opts = {}) {
@@ -304,7 +355,19 @@ function isStaticInlineHelperLine(trimmed) {
   return delta === 0 && /\}\s*(?:\/\/.*|\/\*.*\*\/)?$/.test(trimmed);
 }
 
-function isTypeBlockStart(trimmed) {
+// Storage attributes the decompiler puts in front of a global definition
+// (`_Alignas(16) static const uint8_t buf[68] = {`). They do not change what
+// kind of line it is, so classify the line without them.
+const LEADING_DECL_ATTRS = /^(?:(?:_Alignas|alignas|__attribute__|__declspec)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*)+/;
+function withoutLeadingAttrs(trimmed) {
+  return LEADING_DECL_ATTRS.test(trimmed) ? trimmed.replace(LEADING_DECL_ATTRS, '') : trimmed;
+}
+
+function isTypeBlockStart(rawTrimmed) {
+  const trimmed = withoutLeadingAttrs(rawTrimmed);
+  // A data definition whose initializer continues on the next lines
+  // (`uint8_t unk_200000[368] = {`): the whole block belongs to the prelude.
+  if (/=\s*\{\s*$/.test(trimmed) && !/^(?:return|if|else|while|for|do|switch|case)\b/.test(trimmed)) return true;
   if (/^(?:typedef\s+(?:struct|union|enum)\b|(?:struct|union|enum)\b)/.test(trimmed)
     && trimmed.includes('{')
     && !/;\s*$/.test(trimmed)) {
@@ -319,7 +382,7 @@ function isTypeBlockStart(trimmed) {
 
 function isPreludeLine(line, hasSigAhead) {
   if (typeof line === 'object' && line?.kind === 'sig') return false;
-  const text = lineTextOf(line).trim();
+  const text = withoutLeadingAttrs(lineTextOf(line).trim());
   if (!text) return hasSigAhead;
   if (/^\/\/\s*helper functions\b/i.test(text)) return false;
   if (isStaticInlineHelperLine(text)) return true;
@@ -361,7 +424,7 @@ export function findSignatureLineIndex(rawLines) {
       braceDepth = Math.max(0, scanned.delta);
       continue;
     }
-    if (/^(?:typedef|static|extern)\b/.test(code) && /;\s*$/.test(code)) continue;
+    if (/^(?:typedef|static|extern)\b/.test(withoutLeadingAttrs(code)) && /;\s*$/.test(code)) continue;
     if (/;\s*$/.test(code) && !code.includes('{') && !code.includes('}')) continue;
     return i;
   }
@@ -596,6 +659,116 @@ export function createDecompilerNavigation(query, opts = {}) {
  */
 let provenanceViewSeq = 0;
 
+// The address text that idaStyleLines hands to stringAt (0x…, global_…,
+// &global_…, with an optional integer suffix) as a BigInt, or null.
+export function literalAddressFromRaw(raw) {
+  if (typeof raw === 'bigint') return raw;
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+  const cleaned = String(raw ?? '').trim().replace(/^&\s*/, '').replace(/^global_/, '0x').replace(/[uUlL]+$/, '');
+  if (!/^0[xX][0-9A-Fa-f]+$/.test(cleaned)) return null;
+  try { return BigInt(cleaned); } catch { return null; }
+}
+
+// Replace whole identifiers outside string/char literals and comments.
+// `fn(ident)` returns the replacement or null to keep it.
+function mapIdentifiers(src, fn) {
+  const s = String(src ?? '');
+  let out = '';
+  let i = 0;
+  let changed = false;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === '\'') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== ch) j += s[j] === '\\' ? 2 : 1;
+      out += s.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '/') { out += s.slice(i); break; }
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      const j = end < 0 ? s.length : end + 2;
+      out += s.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch) && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]))) {
+      let j = i + 1;
+      while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) j++;
+      const ident = s.slice(i, j);
+      const next = fn(ident);
+      if (next != null && next !== ident) { out += next; changed = true; } else out += ident;
+      i = j;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return changed ? out : s;
+}
+
+/** True when `name` is a whole identifier in `src` (outside string/char
+ * literals and comments). */
+export function codeTextHasIdentifier(src, name) {
+  if (!name || !String(src ?? '').includes(name)) return false;
+  let found = false;
+  mapIdentifiers(src, (id) => { if (id === name) found = true; return null; });
+  return found;
+}
+
+// The names the decompiler's own overlay accepts for a variable
+// (wasm-user-overlay sanitizeIdentifier): a plain C identifier, not a keyword.
+const C_VAR_KEYWORDS = new Set([
+  'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do',
+  'double', 'else', 'enum', 'extern', 'float', 'for', 'goto', 'if', 'inline',
+  'int', 'long', 'register', 'restrict', 'return', 'short', 'signed', 'sizeof',
+  'static', 'struct', 'switch', 'typedef', 'union', 'unsigned', 'void',
+  'volatile', 'while', '_Bool', '_Complex', '_Imaginary', 'bool', 'true',
+  'false', 'NULL', 'nil', 'nullptr', 'class', 'namespace', 'template',
+]);
+
+/** Whether `name` is a variable name the pseudo-C view can show. */
+export function isPseudocodeVarName(name) {
+  const n = String(name ?? '');
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(n) && !C_VAR_KEYWORDS.has(n);
+}
+
+/** Apply the user's variable names to identifiers the decompiler left
+ * unrenamed, e.g. the `a1_i32` copy that the engine adds for a parameter
+ * after it has applied the user's names. Identifiers it already renamed are
+ * gone from the text, so nothing is renamed twice; a name that would clash
+ * with another identifier in the text is skipped. Works on line objects,
+ * strings, or one multi-line string. Returns the input when nothing applies.
+ */
+export function applyUserVarNames(lines, names) {
+  if (!(names instanceof Map) || names.size === 0) return lines;
+  const single = typeof lines === 'string';
+  const list = single ? lines.split('\n') : lines;
+  if (!Array.isArray(list)) return lines;
+  const idents = new Set();
+  for (const line of list) {
+    const t = typeof line === 'string' ? line : line?.text;
+    if (t) mapIdentifiers(t, (id) => { idents.add(id); return null; });
+  }
+  const apply = new Map();
+  for (const [from, to] of names) {
+    if (!from || !to || from === to || !idents.has(from)) continue;
+    if (!isPseudocodeVarName(to) || idents.has(to)) continue;
+    idents.add(to);
+    apply.set(from, to);
+  }
+  if (apply.size === 0) return lines;
+  const rename = (id) => apply.get(id) ?? null;
+  const out = list.map((line) => {
+    if (typeof line === 'string') return mapIdentifiers(line, rename);
+    if (!line || typeof line !== 'object' || !line.text) return line;
+    const next = mapIdentifiers(line.text, rename);
+    return next === line.text ? line : { ...line, text: next };
+  });
+  return single ? out.join('\n') : out;
+}
+
 export function createDecompilerProvenanceView(query, options = {}) {
   options = (options && typeof options === 'object') ? options : {};
   const text = options.text ?? ((_ja, en) => en);
@@ -612,6 +785,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   foldBar.tabIndex = 0;
   foldBar.setAttribute('aria-expanded', 'false');
   foldBar.setAttribute('aria-controls', codeId);
+  if (options.hostViewMenu) foldBar.classList.add('in-toolbar');
   const status = h('p', 'ui-hint');
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
@@ -619,6 +793,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const toolbarAddr = h('span', 'ui-toolbar-addr');
   toolbarAddr.hidden = true;
   let currentSelectedAddr = null;
+  /* Each clickable code row's own select action, so a menu opened on a row
+     (right click / long press) can act on that row, not the one selected
+     before. */
+  const rowSelectors = new WeakMap();
   const history = h('div', 'ui-provenance-history');
   const controls = h('div', 'ui-code-toolbar');
   const input = h('input', 'mono');
@@ -626,6 +804,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
   input.placeholder = text('命令アドレス 0x…', 'Instruction 0x…');
   input.setAttribute('aria-label', text('命令アドレスから疑似Cの行を探す', 'Find the pseudocode line for an instruction address'));
   input.classList.add('ui-addr-lookup');
+  plainTextInput(input, { enterKeyHint: 'go' });
   const rows = [];
   const rowsByOrig = new Map();
   let action = 0;
@@ -772,7 +951,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         : text('この命令に対応する表示行はありません。', 'No rendered line maps to this instruction.');
       return;
     }
-    status.textContent = `${outcome.entities.length} ` + text('行が対応しています。', 'matching lines.');
+    status.textContent = `${outcome.entities.length} ` + text('行が対応しています。下のアドレスを押すと元の命令へ移動します。', 'matching lines. Press an address below to jump to its instruction.');
     const addresses = [...new Set(outcome.entities.flatMap(entity => Array.isArray(entity?.origins?.addresses) ? entity.origins.addresses : []).map(String))];
     currentSelectedAddr = addresses.length ? safeBigInt(addresses[0]) : null;
     if (currentSelectedAddr != null) { try { options.onSelectAddress?.(currentSelectedAddr); } catch { recordFallback('decompiler-provenance:catch_L715'); } }
@@ -916,7 +1095,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setToolbarAddresses(addrs, (value) => {
       if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate?.(value);
     });
-    status.textContent = addrs.length > 1 ? `${label(addrs[0])} +${addrs.length - 1}` : label(addrs[0]);
+    // The toolbar chip already shows "0x… +N"; repeating it here as bare text
+    // left the address buttons below without any explanation. Say what they are.
+    status.textContent = addrs.length > 1
+      ? text(`選んだ行は ${addrs.length} 個の命令から作られています。下のアドレスを押すとその命令へ移動します。`,
+        `The selected line comes from ${addrs.length} instructions. Press an address below to jump to it.`)
+      : text(`選んだ行は ${label(addrs[0])} の命令から作られています。下のアドレスを押すとその命令へ移動します。`,
+        `The selected line comes from the instruction at ${label(addrs[0])}. Press the address below to jump to it.`);
     if (navigation.reason) { status.setAttribute('data-reason', navigation.reason); status.title = navigation.reason; }
     for (const value of addrs.slice(0, 64)) {
       details.append(uiButton(label(value), { cls:'ui-secondary-action', onClick:() => {
@@ -1076,7 +1261,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
   const lookupRow = h('div', 'ui-view-menu-lookup');
   lookupRow.append(input, find);
   viewMenuPanel.append(lookupRow);
-  const addViewToggle = (node) => { if (node) { node.classList.add('ui-view-toggle'); viewMenuPanel.append(node); } };
+  const viewToggleNodes = [];
+  const addViewToggle = (node) => { if (node) { node.classList.add('ui-view-toggle'); viewMenuPanel.append(node); viewToggleNodes.push(node); } };
+  let menuPreludeToggleRef = null;
   if (Array.isArray(options.viewToggles)) for (const node of options.viewToggles) addViewToggle(node);
 
   let tokenHighlight = null;
@@ -1093,20 +1280,36 @@ export function createDecompilerProvenanceView(query, options = {}) {
     ariaLabel: text('次の一致', 'Next occurrence'),
     onClick: () => tokenHighlight?.next(),
   });
-  tokNav.append(tokCount, tokPrev, tokNext);
+  const tokActions = h('span', 'ui-tok-actions');
+  tokNav.append(tokCount, tokPrev, tokNext, tokActions);
   controls.append(tokNav);
+  const syncTokActions = (token) => {
+    tokActions.replaceChildren();
+    if (!token || typeof options.tokenActions !== 'function') return;
+    let actions = null;
+    try { actions = options.tokenActions(token); } catch { actions = null; }
+    if (!Array.isArray(actions)) return;
+    for (const act of actions) {
+      if (!act || typeof act.onClick !== 'function') continue;
+      const btn = uiButton(act.label, { cls: 'ui-secondary-action', onClick: () => act.onClick() });
+      if (act.title) { btn.title = act.title; btn.setAttribute('aria-label', act.title); }
+      tokActions.append(btn);
+    }
+  };
 
   let setStringAtImpl = null;
   let destroyed = false;
   const rawLines = query?.value?.lines;
+  let userVarNames = null;
+  try { userVarNames = typeof options.userVarNames === 'function' ? options.userVarNames() : null; } catch { userVarNames = null; }
   const normalizedRawLines = Array.isArray(rawLines)
-    ? rawLines.map((line, origIdx) => {
+    ? applyUserVarNames(rawLines.map((line, origIdx) => {
       if (typeof line === 'string') return { kind: 'stmt', indent: 0, text: line, row: null, addr: null, note: null, _origIdx: origIdx };
       if (!line || typeof line !== 'object') return { kind: 'blank', indent: 0, text: '', row: null, addr: null, note: null, _origIdx: origIdx };
       return { ...line, text: line.text == null ? '' : String(line.text), _origIdx: origIdx };
-    })
+    }), userVarNames)
     : null;
-  const compilableText = (typeof query?.value?.pseudocode === 'string' && query.value.pseudocode)
+  const compilableText = applyUserVarNames((typeof query?.value?.pseudocode === 'string' && query.value.pseudocode)
     || (typeof query?.value?.text === 'string' && query.value.text)
     || (normalizedRawLines
       ? decompiledText({ ...query.value, lines: normalizedRawLines })
@@ -1114,7 +1317,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
         const val = query?.value;
         const c = typeof val === 'string' ? val : val?.code;
         return typeof c === 'string' ? c : decompiledText(c);
-      })());
+      })()), userVarNames);
 
   if (normalizedRawLines) {
     const indexedRaw = normalizedRawLines;
@@ -1126,7 +1329,31 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const baseClean = Array.isArray(cleanedResult?.lines) ? cleanedResult.lines : indexedRaw;
     let stringAt = typeof options.stringAt === 'function' ? options.stringAt : null;
     const symbolFor = typeof options.symbolFor === 'function' ? options.symbolFor : null;
-    let cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt, symbolFor }).lines;
+    // Remember which address each string literal in the view came from, so a
+    // tap on the literal can open that string. The output itself is unchanged.
+    // Two addresses that read as the same literal leave it ambiguous (null):
+    // the tap could not tell which one is meant, so it stays plain text, as
+    // resolveStringLiteralAddress does for the string index.
+    const literalAddr = new Map();
+    const recordingStringAt = (fn) => (fn ? (raw) => {
+      const value = fn(raw);
+      if (value != null) {
+        const big = literalAddressFromRaw(raw);
+        if (big != null) {
+          try {
+            const key = cStringLiteral(String(value));
+            if (!literalAddr.has(key)) literalAddr.set(key, big);
+            else if (literalAddr.get(key) !== big) literalAddr.set(key, null);
+          } catch { recordFallback('decompiler-provenance:literal-addr'); }
+        }
+      }
+      return value;
+    } : null);
+    const styleLines = () => applyUserVarNames(
+      options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines,
+      userVarNames,
+    );
+    let cleanLines = styleLines();
     let cleanViewOn = options.cleanView !== false;
     // The line-by-line view reads best with a short note per line; follow the
     // view until the reader decides for themselves.
@@ -1135,6 +1362,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
 
     let preludeShown = false;
     let activePreludeCount = 0;
+    /* The lines on screen, folded preamble included (those rows are plain
+       text, without per-name tokens), for the rename clash check. */
+    let shownLines = [];
+    identifierCheckers.set(code, (name) => shownLines.some((line) => {
+      const lineText = typeof line === 'string' ? line : line?.text;
+      return typeof lineText === 'string' && codeTextHasIdentifier(lineText, name);
+    }));
     const menuPreludeToggle = uiButton('', {
       cls: 'ui-secondary-action',
       pressed: false,
@@ -1153,17 +1387,36 @@ export function createDecompilerProvenanceView(query, options = {}) {
       code.classList.toggle('show-prelude', hasPrelude && preludeShown);
       foldBar.hidden = !hasPrelude;
       foldBar.setAttribute('aria-expanded', String(hasPrelude && preludeShown));
-      foldBar.textContent = preludeShown ? hideLabel : showLabel;
-      foldBar.title = hint;
+      if (foldBar.classList.contains('in-toolbar')) {
+        // Short label in the toolbar; the arrow and aria-expanded carry the state.
+        // 「関数前の」 is dropped on narrow phones by CSS so the button fits the row.
+        // The visible words are the accessible name (no aria-label that says
+        // something else); the arrow is decoration.
+        const arrow = h('span', null, preludeShown ? '▾' : '▸');
+        arrow.setAttribute('aria-hidden', 'true');
+        foldBar.replaceChildren(
+          arrow,
+          ' ',
+          h('span', 'ui-fold-long', text('関数前の', '')),
+          text(`定義 ${count}行`, `Preamble ${count}`),
+        );
+        foldBar.removeAttribute('aria-label');
+        foldBar.title = (preludeShown ? hideLabel : showLabel) + '\n' + hint;
+      } else {
+        foldBar.textContent = preludeShown ? hideLabel : showLabel;
+        foldBar.title = hint;
+      }
       menuPreludeToggle.hidden = !hasPrelude;
       menuPreludeToggle.setAttribute('aria-pressed', String(hasPrelude && preludeShown));
       menuPreludeToggle.setAttribute('aria-expanded', String(hasPrelude && preludeShown));
       menuPreludeToggle.textContent = preludeShown ? hideLabel : showLabel;
       menuPreludeToggle.title = hint;
     };
+    let upgradePrelude = null;
     const togglePrelude = () => {
       if (activePreludeCount <= 0) return;
       preludeShown = !preludeShown;
+      if (preludeShown) upgradePrelude?.();
       syncPreludeUi(activePreludeCount);
     };
     foldBar.addEventListener('click', togglePrelude);
@@ -1174,8 +1427,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
       }
     });
     addViewToggle(menuPreludeToggle);
+    menuPreludeToggleRef = menuPreludeToggle;
     syncPreludeUi(preludeLength(cleanViewOn ? cleanLines : indexedRaw));
-    const cleanToggle = uiButton(text('Clean View', 'Clean View'), {
+    const cleanToggle = uiButton(text('整形表示', 'Clean View'), {
       cls: 'ui-secondary-action',
       pressed: cleanViewOn,
       onClick: () => {
@@ -1227,7 +1481,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const prevAddr = currentSelectedAddr;
       stringAt = fn;
       noteCache.clear();
-      cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt, symbolFor }).lines;
+      literalAddr.clear();
+      cleanLines = styleLines();
       renderActiveLines();
       if (prevAddr != null) {
         if (navigation.available) void select(() => navigation.selectOrigin('addr', prevAddr));
@@ -1253,6 +1508,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       rowsByOrig.clear();
       selectedOrigIndices = null;
       const activeLines = cleanViewOn ? cleanLines : indexedRaw;
+      shownLines = activeLines;
       const activePrelude = preludeLength(activeLines);
       syncPreludeUi(activePrelude);
       const renderEpoch = ++renderSeq;
@@ -1284,11 +1540,78 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const commentState = { inBlockComment: false };
       const INITIAL_SYNC_LINES = 160;
       const CHUNK_LINES = 240;
-      const renderChunk = (startIdx, endIdx) => {
+      // One set of highlight callbacks for the whole view, not one per line.
+      const highlightOpts = {
+        isSig: false,
+        text,
+        commentState,
+        resolveCallee: options.resolveCallee || null,
+        onOpenCallee: options.onOpenCallee || null,
+        onOpenAddress: typeof options.onNavigate === 'function'
+          ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate(address); }
+          : null,
+        onBookmarkAddress: typeof options.onBookmarkAddress === 'function'
+          ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onBookmarkAddress(address); }
+          : null,
+        resolveString: (literal) => {
+          if (literalAddr.has(literal)) return literalAddr.get(literal);
+          try { return typeof options.resolveStringLiteral === 'function' ? options.resolveStringLiteral(literal) : null; } catch { return null; }
+        },
+        onOpenString: typeof options.onOpenString === 'function'
+          ? (address, literal) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onOpenString(address, literal); }
+          : null,
+      };
+      // While the preamble is folded its lines are plain text: a data blob
+      // there (`uint8_t unk_…[2960] = {…}`) would otherwise cost one span per
+      // byte and links nobody can see. The row text is the same; tokens are
+      // added when the reader unfolds it.
+      const plainPrelude = [];
+      const lineContentAt = (index) => {
+        const rawLine = activeLines[index];
+        if (typeof rawLine === 'string') return rawLine;
+        if (!rawLine || typeof rawLine !== 'object' || rawLine.kind === 'blank') return '';
+        return '    '.repeat(Math.max(0, rawLine.indent || 0)) + (rawLine.text == null ? '' : String(rawLine.text));
+      };
+      // Match the entire display model once per render, without forcing hidden
+      // rows into the DOM. Only a goal search needs this extra pass.
+      let firstMatch = null;
+      let jumpPending = false;
+      const jumpToFirst = () => {
+        if (renderEpoch !== renderSeq || options.signal?.aborted || !highlights?.indices.length) return;
+        if (highlights.indices[0] < activePrelude && !preludeShown) togglePrelude();
+        if (firstMatch) scrollRowIntoView(firstMatch);
+        else jumpPending = true;
+      };
+      const highlights = options.prepareLineHighlights?.(activeLines.map((line, i) => {
+        const note = notesOn && i >= activePrelude && line && typeof line === 'object' ? noteFor(line) : null;
+        return lineContentAt(i) + (note ? '  // ' + note : '');
+      }), jumpToFirst, cleanViewOn ? indexedRaw : null, origToActivePos, activePrelude);
+      const matchIndices = highlights ? new Set(highlights.indices) : null;
+      /* A long folded preamble (a big data initializer can run to tens of
+         thousands of lines) is not built before the first paint: the body
+         paints first, and the hidden preamble rows follow in plain-text
+         slices, inserted before `preludeAnchor` at the top. Body colouring
+         starts in the comment state the preamble ends in, so a text-only
+         scan of it runs up front. `late` rows always use their own state. */
+      const canDefer = typeof document !== 'undefined'
+        && typeof document.createDocumentFragment === 'function'
+        && typeof document.createTextNode === 'function'
+        && typeof code.insertBefore === 'function';
+      const deferPrelude = canDefer && !preludeShown && activePrelude > INITIAL_SYNC_LINES;
+      const preludeCommentState = { inBlockComment: false };
+      let preludeNext = deferPrelude ? 0 : activePrelude;
+      let preludeAnchor = null;
+      if (deferPrelude) {
+        for (let i = 0; i < activePrelude; i++) advanceCommentState(lineContentAt(i), commentState);
+        preludeAnchor = document.createTextNode('');
+        code.append(preludeAnchor);
+      }
+      const renderChunk = (startIdx, endIdx, late = false) => {
         const frag = typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function'
           ? document.createDocumentFragment()
           : null;
         const container = frag || code;
+        const foldState = late ? preludeCommentState : commentState;
         for (let index = startIdx; index < endIdx; index++) {
         const rawLine = activeLines[index];
         const line = typeof rawLine === 'string'
@@ -1313,24 +1636,26 @@ export function createDecompilerProvenanceView(query, options = {}) {
         }
         if (line.kind === 'case' || /^\s*(?:case\b|default\s*:)/.test(String(line.text || ''))) rowClasses.push('is-case');
         const row = h('span', rowClasses.join(' '));
-        appendHighlighted(row, content, {
-          isSig,
-          text,
-          commentState,
-          resolveCallee: options.resolveCallee || null,
-          onOpenCallee: options.onOpenCallee || null,
-          onOpenAddress: typeof options.onNavigate === 'function'
-            ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onNavigate(address); }
-            : null,
-          onBookmarkAddress: typeof options.onBookmarkAddress === 'function'
-            ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onBookmarkAddress(address); }
-            : null,
-        });
-        if (notesOn && index >= activePrelude) {
-          const lineNote = noteFor(line);
-          if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
+        if (matchIndices?.has(index)) {
+          highlights.apply(row, index);
+          if (index === highlights.indices[0]) firstMatch = row;
         }
-        if (index + 1 < activeLines.length) row.append(h('span', null, '\n'));
+        const hasTail = index + 1 < activeLines.length;
+        if (index < activePrelude && (late || !preludeShown)) {
+          const startsInComment = foldState.inBlockComment;
+          advanceCommentState(content, foldState);
+          const plain = hasTail ? content + '\n' : content;
+          if (plain) row.append(plain);
+          plainPrelude.push({ row, content, startsInComment, hasTail });
+        } else {
+          highlightOpts.isSig = isSig;
+          appendHighlighted(row, content, highlightOpts);
+          if (notesOn && index >= activePrelude) {
+            const lineNote = noteFor(line);
+            if (lineNote) row.append(h('span', 'tok-cmt ui-line-note', `  // ${lineNote}`));
+          }
+          if (hasTail) row.append(h('span', null, '\n'));
+        }
         const mergedOrigIdxs = origIndicesOf(line);
         if (mergedOrigIdxs.length > 0) {
           const primaryOrigIdx = origIdx >= 0 ? origIdx : mergedOrigIdxs[0];
@@ -1348,6 +1673,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
             const invokeSelect = () => (semanticIdxs.length > 1
               ? select(() => navigation.selectLines(semanticIdxs))
               : select(() => navigation.selectLine(semanticIdxs[0])));
+            rowSelectors.set(row, invokeSelect);
             row.addEventListener('click', (event) => {
               if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
               const tokEl = event?.target?.closest?.('[data-tok]');
@@ -1362,6 +1688,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
             row.tabIndex = 0;
             row.setAttribute('role', 'button');
             row.classList.add('has-source');
+            rowSelectors.set(row, () => selectSource(primaryOrigIdx, mergedOrigIdxs));
             row.addEventListener('click', (event) => {
               if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
               const tokEl = event?.target?.closest?.('[data-tok]');
@@ -1378,39 +1705,101 @@ export function createDecompilerProvenanceView(query, options = {}) {
             row.setAttribute('aria-current', 'true');
           }
           for (const oi of mergedOrigIdxs) {
-            if (!rows[oi]) rows[oi] = row;
             let group = rowsByOrig.get(oi);
             if (!group) { group = []; rowsByOrig.set(oi, group); }
-            group.push(row);
+            if (late) {
+              // Keep document order: preamble rows come before any body row
+              // that was painted ahead of them.
+              if (!rows[oi] || !rows[oi].classList?.contains?.('prelude')) rows[oi] = row;
+              let at = 0;
+              while (at < group.length && group[at].classList?.contains?.('prelude')) at++;
+              group.splice(at, 0, row);
+            } else {
+              if (!rows[oi]) rows[oi] = row;
+              group.push(row);
+            }
           }
         }
         container.append(row);
       }
-        if (frag) code.append(frag);
+        if (frag) {
+          if (late && preludeAnchor) code.insertBefore(frag, preludeAnchor);
+          else code.append(frag);
+        }
+        if (jumpPending && firstMatch) {
+          jumpPending = false;
+          scrollRowIntoView(firstMatch);
+        }
         tokenHighlight?.refresh?.();
       };
-      let nextIdx = Math.min(activeLines.length, INITIAL_SYNC_LINES);
-      renderChunk(0, nextIdx);
+      const PRELUDE_PLAIN_CHUNK = 2000;
+      const renderPreludeThrough = (end) => {
+        const target = Math.min(activePrelude, end);
+        if (target <= preludeNext) return;
+        renderChunk(preludeNext, target, true);
+        preludeNext = target;
+        if (preludeNext >= activePrelude && preludeAnchor) {
+          preludeAnchor.remove?.();
+          preludeAnchor = null;
+        }
+        // Unfolded while rows were still arriving: colour the new ones too.
+        if (preludeShown) upgradePrelude?.();
+      };
+      // The rows are already on screen as plain text when the fold opens, so
+      // colour them in slices: a big data blob does not freeze the tap.
+      const PRELUDE_UPGRADE_LINES = 200;
+      let upgrading = false;
+      upgradePrelude = () => {
+        if (upgrading || renderEpoch !== renderSeq || !plainPrelude.length) return;
+        upgrading = true;
+        const state = { inBlockComment: false };
+        const opts = { ...highlightOpts, isSig: false, commentState: state };
+        const step = () => {
+          if (renderEpoch !== renderSeq || options.signal?.aborted) { upgrading = false; return; }
+          for (const { row, content, startsInComment, hasTail } of plainPrelude.splice(0, PRELUDE_UPGRADE_LINES)) {
+            row.replaceChildren();
+            state.inBlockComment = startsInComment;
+            appendHighlighted(row, content, opts);
+            if (hasTail) row.append(h('span', null, '\n'));
+          }
+          if (plainPrelude.length) { setTimeout(step, 0); return; } // clock-ok: yields between highlight slices (UI only)
+          upgrading = false;
+          tokenHighlight?.refresh?.();
+        };
+        step();
+      };
+      let nextIdx = deferPrelude
+        ? Math.min(activeLines.length, activePrelude + INITIAL_SYNC_LINES)
+        : Math.min(activeLines.length, Math.max(INITIAL_SYNC_LINES, preludeShown ? 0 : activePrelude + INITIAL_SYNC_LINES));
+      renderChunk(deferPrelude ? activePrelude : 0, nextIdx);
       ensureRenderedThrough = (origIndices) => {
-        if (renderEpoch !== renderSeq || !Array.isArray(origIndices) || nextIdx >= activeLines.length) return;
+        if (renderEpoch !== renderSeq || !Array.isArray(origIndices)) return;
+        if (nextIdx >= activeLines.length && preludeNext >= activePrelude) return;
         let maxPos = -1;
+        let maxPreludePos = -1;
         for (const oi of origIndices) {
           const pos = origToActivePos.get(oi);
-          if (pos != null && pos > maxPos) maxPos = pos;
+          if (pos == null) continue;
+          if (pos > maxPos) maxPos = pos;
+          if (pos < activePrelude && pos > maxPreludePos) maxPreludePos = pos;
         }
+        if (maxPreludePos >= preludeNext) renderPreludeThrough(maxPreludePos + 1);
         if (maxPos >= nextIdx) {
           const targetEnd = Math.min(activeLines.length, maxPos + 1);
           renderChunk(nextIdx, targetEnd);
           nextIdx = targetEnd;
         }
       };
-      if (nextIdx < activeLines.length) {
+      if (nextIdx < activeLines.length || preludeNext < activePrelude) {
         const pump = () => {
           if (renderEpoch !== renderSeq || options.signal?.aborted) return;
-          const batchEnd = Math.min(activeLines.length, nextIdx + CHUNK_LINES);
-          renderChunk(nextIdx, batchEnd);
-          nextIdx = batchEnd;
-          if (nextIdx < activeLines.length) setTimeout(pump, 0);
+          if (nextIdx < activeLines.length) {
+            const batchEnd = Math.min(activeLines.length, nextIdx + CHUNK_LINES);
+            renderChunk(nextIdx, batchEnd);
+            nextIdx = batchEnd;
+          }
+          if (preludeNext < activePrelude) renderPreludeThrough(preludeNext + PRELUDE_PLAIN_CHUNK);
+          if (nextIdx < activeLines.length || preludeNext < activePrelude) setTimeout(pump, 0);
         };
         setTimeout(pump, 0);
       }
@@ -1424,11 +1813,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
             tokNav.hidden = true;
             tokCount.textContent = '';
             tokCount.title = '';
+            syncTokActions(null);
             return;
           }
           tokNav.hidden = false;
           tokCount.textContent = `${index + 1}/${count}`;
           tokCount.title = token;
+          syncTokActions(token);
         },
       });
     };
@@ -1438,6 +1829,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       else options.signal.addEventListener?.('abort', () => tokenHighlight?.destroy?.(), { once: true });
     }
   } else {
+    options.prepareLineHighlights?.([], null);
     const value = query?.value;
     const content = typeof value === 'string' ? value : value?.code;
     code.textContent = typeof content === 'string' ? content : decompiledText(content);
@@ -1452,7 +1844,20 @@ export function createDecompilerProvenanceView(query, options = {}) {
     status.title = navigation.reason;
   }
   controls.append(toolbarAddr, viewMenu);
-  root.append(controls, foldBar, code, status, details, history);
+  /* A host screen that already has its own "•••" menu shows the display
+     toggles there (see viewMenuItems) instead of a second "More" menu. The
+     address lookup is left out: the host's Find bar accepts 0x… too. */
+  if (options.hostViewMenu) viewMenu.hidden = true;
+  /* In the product screen the prelude toggle is a toolbar button instead of
+     a thin bar of its own above the code: a full 44px touch target that
+     costs no extra row. */
+  if (options.hostViewMenu) {
+    if (typeof toolbarAddr.before === 'function') toolbarAddr.before(foldBar);
+    else controls.append(foldBar);
+    root.append(controls, code, status, details, history);
+  } else {
+    root.append(controls, foldBar, code, status, details, history);
+  }
   if (options.initialAddr != null && (navigation.available || sourceMap)) {
     const initAddr = safeBigInt(options.initialAddr);
     if (initAddr != null && initAddr >= 0n) {
@@ -1473,6 +1878,26 @@ export function createDecompilerProvenanceView(query, options = {}) {
     setStringAt: (fn) => { if (setStringAtImpl) setStringAtImpl(fn); },
     get tokenHighlight() { return tokenHighlight; },
     selectedAddress: () => currentSelectedAddr,
+    /** Select the code row that holds `el` (as a click on it would) and
+     * resolve to its instruction address; null when that row has none. */
+    selectLineAt: async (el) => {
+      const row = el?.closest?.('.ui-pseudocode-line');
+      const run = row && code.contains(row) ? rowSelectors.get(row) : null;
+      if (!run) return null;
+      currentSelectedAddr = null;
+      await run();
+      return currentSelectedAddr;
+    },
+    /** Display toggles as `menu()` checkbox items (`checked` is on/off).
+     * The prelude toggle is left out because the fold toggle next to the
+     * code does the same thing in place. */
+    viewMenuItems: () => viewToggleNodes
+      .filter((node) => !node.hidden && node !== menuPreludeToggleRef)
+      .map((node) => ({
+        label: String(node.textContent || '').trim(),
+        checked: node.getAttribute('aria-pressed') === 'true',
+        action: () => node.click(),
+      })),
     addressLookup: Object.freeze({ input, button:find }),
     /** Select the line(s) for an instruction address; false when unavailable. */
     lookupAddress: (address) => {

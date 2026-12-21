@@ -101,7 +101,8 @@ export class CodeViewer {
     this.bookmarks = null;
     this.commentFor = null;
     this.patchFor = null;
-    this.onEditRow = opts.onEditRow || null;
+    this.onReselect = opts.onReselect || null;
+    this.onFollowRow = opts.onFollowRow || null;
     this.highlightedReg = null;
     this._onDocKeyDown = null;
     this.blockOverlay = null;
@@ -198,14 +199,28 @@ export class CodeViewer {
     });
   }
 
-  measure() {
+  /* The second line under each instruction only exists where there is
+     something to put on it: an architecture with beginner notes and fixed
+     size rows. Elsewhere (x86-64, …) 解説 keeps one compact line per row and
+     shows function names and user comments inline. */
+  _notesLayoutFor() {
+    return !!(this.showNotes && this.fixedInstructionSize() && supportsBeginnerInstructionNotes(this.architectureId()));
+  }
+  _applyRowHeight() {
     const root = uiRoot();
-    const cs = getComputedStyle(root);
-    const line = parseFloat(cs.getPropertyValue('--line-h')) || 24;
-    const note = parseFloat(cs.getPropertyValue('--note-h')) || 18;
-    const h = (this.showNotes && this.mode === 'asm' && this.fixedInstructionSize()) ? line + note : line;
-    root.style.setProperty('--row-h', h + 'px');
+    this._notesLayout = this._notesLayoutFor();
+    root?.classList?.toggle?.('with-notes', this._notesLayout);
+    const cs = root && typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
+    const line = parseFloat(cs?.getPropertyValue('--line-h')) || 24;
+    const note = parseFloat(cs?.getPropertyValue('--note-h')) || 18;
+    const h = (this._notesLayout && this.mode === 'asm') ? line + note : line;
+    root?.style?.setProperty?.('--row-h', h + 'px');
+    const changed = this.rowH !== h;
     this.rowH = h;
+    return changed;
+  }
+  measure() {
+    this._applyRowHeight();
     this._recomputeWindow(true);
   }
   _recomputeWindow(keepPosition) {
@@ -311,6 +326,10 @@ export class CodeViewer {
     }
     this.lastTopRow = -1;
     this.vp.scrollTop = 0;
+    if (!!this._notesLayout !== this._notesLayoutFor()) {
+      this._applyRowHeight();
+      for (const el of this.pool) { el._note = null; el._fn = null; el._cls = null; }
+    }
     this._recomputeWindow(false);
     this.invalidate();
     this.onRangeChange();
@@ -356,6 +375,7 @@ export class CodeViewer {
     this.vp.classList.toggle('mode-asm', mode === 'asm');
     this.vp.classList.toggle('mode-hex', mode === 'hex');
     for (const el of this.pool) { el._hex = null; el._ops = null; el._mn = null; el._note = null; }
+    this._noteEpoch = (this._noteEpoch || 0) + 1;
     if (this.region) {
       if (mode === 'hex') {
         this._setTotalRows((this.region.size + 3n) / 4n);
@@ -445,8 +465,8 @@ export class CodeViewer {
     const changed = this.showNotes !== !!on;
     this.showNotes = !!on;
     if (style) this.noteStyle = style;
-    uiRoot()?.classList.toggle('with-notes', this.showNotes);
     for (const el of this.pool) el._note = null;
+    this._noteEpoch = (this._noteEpoch || 0) + 1;
     if (changed) this.measure(); else this.invalidate();
   }
 
@@ -455,6 +475,7 @@ export class CodeViewer {
     this.blockRegionId = this.blockOverlay ? regionId : null;
     this._cfgBranchTargets = this.blockOverlay ? this._extractModelBranchTargets(model) : null;
     for (const el of this.pool) { el._sblk = null; el._sblkName = null; el._note = null; }
+    this._noteEpoch = (this._noteEpoch || 0) + 1;
     this.invalidate();
   }
   clearBlockOverlay() { this.setBlockOverlay(null, null, null); }
@@ -464,6 +485,7 @@ export class CodeViewer {
     this._regionBranchTargetsGen = this.backend?.gen ?? null;
     this._cfgBranchTargets = null;
     for (const el of this.pool) el._note = null;
+    this._noteEpoch = (this._noteEpoch || 0) + 1;
   }
   setProgram(program) {
     this._program = program || null;
@@ -474,6 +496,7 @@ export class CodeViewer {
       this._cfgBranchTargets = null;
     }
     for (const el of this.pool) el._note = null;
+    this._noteEpoch = (this._noteEpoch || 0) + 1;
     if (this.region && this.showNotes) this.invalidate();
   }
   _extractModelBranchTargets(model) {
@@ -515,6 +538,7 @@ export class CodeViewer {
     this.symbols = index || EMPTY_INDEX;
     this._ctx = null;
     for (const el of this.pool) { el._note = null; el._fn = null; el._ops = null; }
+    this._noteEpoch = (this._noteEpoch || 0) + 1;
     this.invalidate();
   }
 
@@ -537,6 +561,7 @@ export class CodeViewer {
   setCommentProvider(fn) {
     this.commentFor = typeof fn === 'function' ? fn : null;
     for (const el of this.pool) el._note = null;
+    this._noteEpoch = (this._noteEpoch || 0) + 1;
     this.invalidate();
   }
 
@@ -668,6 +693,42 @@ export class CodeViewer {
     const baseCtx = this._explainCtx();
     const ctx = asmEntry ? { ...baseCtx, isBranchTarget: (a) => this._isBranchTarget(a, asmEntry) } : baseCtx;
     return instructionNote(arch, { mnemonic:mn, operands:ops, address:this.rowAddress(row), style:this.noteStyle, context:ctx, previous });
+  }
+  /*
+   * The 解説 note of a row, recomputed only when its inputs change.
+   * _paintBase runs for every visible row on every scroll frame, and the pool
+   * shifts rows between elements, so the cache lives on the disassembly chunk
+   * (asmEntry), per instruction index. A note is pure in the instruction and
+   * the previous one (asmEntry + idx), its address, the architecture, the note
+   * style, the explain context (symbol generation, language, relocations) and
+   * the known branch targets; everything that used to reset the pooled notes
+   * (setNotes, setBlockOverlay, clearBranchTargets, setProgram, chunkArrived,
+   * …) also bumps _noteEpoch, which drops every chunk's cache.
+   */
+  _cachedNoteFor(row,arch,address,mn,ops,fixedCtx) {
+    const asm=fixedCtx.asmEntry;
+    if(!asm||typeof asm!=='object')return this._noteFor(row,fixedCtx.idx,mn,ops,asm);
+    const ctx=this._explainCtx();
+    const targets=this._regionBranchTargets;
+    const size=targets?targets.size:-1;
+    const epoch=this._noteEpoch||0;
+    let c=asm._noteCache;
+    if(!c||c.viewer!==this||c.epoch!==epoch||c.ctx!==ctx||c.targets!==targets||c.size!==size||c.cfg!==this._cfgBranchTargets||c.program!==this._program||c.arch!==arch||c.style!==this.noteStyle){
+      c={viewer:this,epoch,ctx,targets,size,cfg:this._cfgBranchTargets,program:this._program,arch,style:this.noteStyle,rows:new Map()};
+      asm._noteCache=c;
+    }
+    const hit=c.rows.get(fixedCtx.idx);
+    if(hit&&hit.mn===mn&&hit.ops===ops&&hit.address===address)return hit.note;
+    const note=this._noteFor(row,fixedCtx.idx,mn,ops,asm);
+    // _noteFor may merge this chunk's and its neighbours' branch targets into
+    // the region set. The cache keeps the size it was created with, so any
+    // growth drops it on the next lookup and every note is recomputed against
+    // the grown set; once the set stops growing the cache settles.
+    // REG-LISTING-NOTE-CACHE-TARGET-GROWTH: adopting the grown size here kept
+    // notes cached before the growth (stale "address" instead of "label").
+    // Test: tests/ui/listing-note-cache-branch-targets.test.mjs.
+    c.rows.set(fixedCtx.idx,{mn,ops,address,note});
+    return note;
   }
   _explainCtx() {
     if (!this._ctx || this._ctx.gen !== this.symbols.gen || this._ctx.lang !== lang()) {
@@ -1233,19 +1294,20 @@ export class CodeViewer {
     const isFnStart=address!=null&&this.symbols.functionCount>0&&this.symbols.isFunctionStart(address);const blk=this.mode==='asm'&&row>=0?this.blockAt(row):null;
     const rawComment=address!=null&&this.commentFor?this.commentFor(address):null;
     const userComment=(typeof rawComment==='string'&&rawComment.trim()?'// '+rawComment.trim():'')+(patchWas?(rawComment&&String(rawComment).trim()?'  ':'')+patchWas:'');
-    if(this.showNotes&&this.mode==='asm'){
+    const inlineFn=this.showNotes&&!this._notesLayout&&this.mode==='asm'&&isFnStart?(this.symbols.nameAt(address)||''):'';
+    if(this._notesLayout&&this.mode==='asm'){
       const fnName=isFnStart?(this.symbols.nameAt(address)||''):'';if(el._fn!==fnName){el._f.textContent=fnName?'▼ '+fnName:'';el._fn=fnName;}
       const blkName=blk?.title||'';if(el._sblkName!==blkName){el._bt.textContent=blkName?'▼ '+blkName:'';el._sblkName=blkName;}
-      let note=userComment;if(!note&&mn&&mn!=='…'&&mn!=='???'&&fixedCtx)note=this._noteFor(row,fixedCtx.idx,mn,ops,fixedCtx.asmEntry);if(el._note!==note){el._nt.nodeValue=note;el._note=note;}
-    }else if(userComment&&this.mode==='asm'){
-      if(el._fn!==''){el._f.textContent='';el._fn='';}
+      let note=userComment;if(!note&&mn&&mn!=='…'&&mn!=='???'&&fixedCtx)note=this._cachedNoteFor(row,arch,address,mn,ops,fixedCtx);if(el._note!==note){el._nt.nodeValue=note;el._note=note;}
+    }else if((userComment||inlineFn)&&this.mode==='asm'){
+      if(el._fn!==inlineFn){el._f.textContent=inlineFn?'▼ '+inlineFn:'';el._fn=inlineFn;}
       if(el._sblkName!==''){el._bt.textContent='';el._sblkName='';}
       if(el._note!==userComment){el._nt.nodeValue=userComment;el._note=userComment;}
     }else if(el._note!==''||el._fn!==''||el._sblkName!==''){el._nt.nodeValue='';el._note='';el._f.textContent='';el._fn='';el._bt.textContent='';el._sblkName='';}
     let cls='row';if(this.mode==='asm'){const k=mnemonicClass(mn);if(k)cls+=' '+k;if(!mn||mn==='…')cls+=' pending';const cg=instructionCategory(arch,mn);if(cg)cls+=' cat-'+cg;if(isFnStart)cls+=' fnstart';if(blk)cls+=' sblk sblk-'+blk.pos+' sblk-lv-'+blk.level;}else if(!bytes?.length)cls+=' pending';
     if(patch)cls+=' patched'+(patch.first?' patched-first':'');
     if(address!=null&&this.bookmarks?.has?.(address))cls+=' bookmarked';
-    if(userComment&&this.mode==='asm')cls+=' has-comment';
+    if((userComment||inlineFn)&&this.mode==='asm')cls+=' has-comment';
     if(row>=0&&row>=this._selLo&&row<=this._selHi){cls+=' sel';if(!sameRow(this._selLo,this._selHi)){if(sameRow(row,this._selLo))cls+=' sel-first';if(sameRow(row,this._selHi))cls+=' sel-last';}}if(row>=0&&sameRow(row,this.markedRow))cls+=' hit';if(el._cls!==cls){el.className=cls;el._cls=cls;}
   }
 
@@ -1273,6 +1335,9 @@ export class CodeViewer {
           try{const symName=this.symbols?.nameAt?.(BigInt(rawAddr))||'';if(symName)s.title=symName;}catch { recordFallback('viewer:catch_L1035'); }
         }
         s.textContent=m[1];
+        // Show the target's name next to its address ("bl #0x10d80 strlen").
+        // It used to be only a hover title, which a touch screen never shows.
+        if(isTarget&&s.title){const n=document.createElement('span');n.className='tok-target-name';n.textContent=' '+s.title;s.appendChild(n);}
       }else{
         const reg=m[2].toLowerCase();
         s.className=this.highlightedReg&&this.highlightedReg===reg?'tok-reg tok-hit':'tok-reg';
@@ -1348,7 +1413,17 @@ export class CodeViewer {
     };
     const activate = (row, shiftKey = false) => {
       if (shiftKey || this.rangeMode) this.extendTo(row);
-      else this.select(row, true);
+      else {
+        // A click/tap on the row that is already selected asks for its detail.
+        const again = sameRow(this.selectedRow, row);
+        this.select(row, true);
+        if (again && typeof this.onReselect === 'function') {
+          // A tap's trailing click would land on the new sheet's backdrop and
+          // close it at once; swallow it (the mouse path waits it out instead).
+          if (this.lastPointerType && this.lastPointerType !== 'mouse') swallowTrailingClick = true;
+          this.onReselect(row);
+        }
+      }
     };
     const openContext = (row, x, y) => {
       focus(row);
@@ -1526,14 +1601,32 @@ export class CodeViewer {
       outsideTarget.addEventListener('pointerup', onOutsideEnd, passiveOpts);
       outsideTarget.addEventListener('pointercancel', onOutsideEnd, passiveOpts);
     }
-    // ダブルクリックで、その行をその場で書き換える（行内エディタ）
+    // ダブルクリック: 分岐・呼び出し先のある行なら、その行き先へ移動する。
+    // 書き換え（行内エディタ）はメニュー・A キー・「書き換え」ボタンから。
     this.vp.addEventListener('dblclick', (e) => {
-      if (typeof this.onEditRow !== 'function' || this.mode !== 'asm') return;
+      if (this.mode !== 'asm' || this.rangeMode || typeof this.onJumpTarget !== 'function') return;
+      if (this.lastPointerType && this.lastPointerType !== 'mouse' && this.lastPointerType !== 'pen') return;
       if (e.target?.closest?.('.inline-patch, .inline-patch-hint')) return;
+      // The first click already followed a target token: this row is the destination.
+      if (Date.now() - lastTargetJump < 600) return; // clock-ok: double-click debounce after a target jump (UI only)
       const row = rowFrom(e.target);
       if (row < 0) return;
+      const selector = '.tok-target[data-target-addr]';
+      let targetEl = e.target?.closest?.(selector);
+      if (!targetEl) {
+        // A click elsewhere on the row is unambiguous only for a single target.
+        const targets = e.target?.closest?.('.row')?.querySelectorAll?.(selector);
+        if (targets?.length !== 1) return;
+        targetEl = targets[0];
+      }
+      if (!targetEl?.dataset?.targetAddr) return;
+      let target;
+      try { target = BigInt(targetEl.dataset.targetAddr); } catch { return; }
       e.preventDefault();
-      this.onEditRow(row);
+      lastTargetJump = Date.now(); // clock-ok: double-click debounce stamp (UI only)
+      this.onFollowRow?.(row);
+      this.select(row, false);
+      this.onJumpTarget(target, row);
     }, plainOpts);
     this.vp.addEventListener('contextmenu', (e) => {
       const row = rowFrom(e.target);
@@ -1568,6 +1661,7 @@ export class CodeViewer {
     const first=this._chunkOf(top)-1,last=this._chunkOf(this._rowPlus(top,this.visibleRows()))+1;
     if(crossChunkAffectsVisible) {
       for (const el of this.pool) el._note = null;
+      this._noteEpoch = (this._noteEpoch || 0) + 1;
       this.invalidate();
     } else if(chunk>=first&&chunk<=last) {
       this.invalidate();

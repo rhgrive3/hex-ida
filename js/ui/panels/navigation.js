@@ -581,6 +581,38 @@ export function showStrings(app) {
   })();
 }
 
+/* The xref sheet used to print internal words ("complete", "reference",
+   "call") inside a Japanese sentence. Translate the common ones and keep any
+   unknown value as is, so nothing is hidden. */
+const XREF_STATE_TEXT = Object.freeze({
+  complete: ['すべて確認済み', 'complete'],
+  partial: ['一部のみ確認', 'partial'],
+  truncated: ['途中まで確認', 'truncated'],
+  unknown: ['未確定', 'unknown'],
+});
+const XREF_KIND_TEXT = Object.freeze({
+  call: ['呼び出し', 'call'],
+  direct: ['呼び出し', 'call'],
+  tail: ['末尾呼び出し', 'tail call'],
+  jump: ['分岐', 'jump'],
+  branch: ['分岐', 'branch'],
+  reference: ['アドレス参照', 'reference'],
+  ref: ['アドレス参照', 'reference'],
+  read: ['読み取り', 'read'],
+  write: ['書き込み', 'write'],
+  data: ['データ参照', 'data'],
+  'address-taken': ['アドレス取得', 'address taken'],
+  'indirect-resolved': ['間接呼び出し（解決済み）', 'indirect call (resolved)'],
+});
+function xrefStateLabel(state) {
+  const entry = Object.hasOwn(XREF_STATE_TEXT, String(state)) ? XREF_STATE_TEXT[String(state)] : null;
+  return entry ? pick(entry[0], entry[1]) : String(state);
+}
+function xrefKindLabel(kind) {
+  const entry = Object.hasOwn(XREF_KIND_TEXT, String(kind)) ? XREF_KIND_TEXT[String(kind)] : null;
+  return entry ? pick(entry[0], entry[1]) : String(kind);
+}
+
 /** Canonical xref sheet: consume AnalysisQueryAPI pagination without weakening source completeness. */
 export function showXrefs(app, target) {
   const api = app?.analysisQueries;
@@ -593,7 +625,10 @@ export function showXrefs(app, target) {
   controller.signal.addEventListener('abort', () => {
     if (typeof autoRefreshCleanup === 'function') { autoRefreshCleanup(); autoRefreshCleanup = null; }
   }, { once: true });
-  const sheet = new Sheet(t('xref.title'), { onClose:() => controller.abort('xrefs-sheet-closed') });
+  // Name what the list is for: "参照元: my_puts", not a bare address.
+  let targetName = '';
+  try { targetName = app.symbols?.label?.(BigInt(target)) || app.symbols?.nameAt?.(BigInt(target)) || ''; } catch { targetName = ''; }
+  const sheet = new Sheet(`${t('xref.title')}: ${targetName || addrHex(target)}`, { onClose:() => controller.abort('xrefs-sheet-closed') });
   const status = el('div', 'hint', t('xref.scanning'));
   const results = list();
   const pageSize = 400;
@@ -619,7 +654,7 @@ export function showXrefs(app, target) {
   );
   retryBtn.hidden = true;
   const openTargetBtn = button(
-    pick('参照先アドレスを見る (Code / Hex)', 'Open target address (Code / Hex)'),
+    pick('この場所を開く', 'Open this location'),
     'chip',
     () => {
       sheet.close();
@@ -661,7 +696,7 @@ export function showXrefs(app, target) {
         `${loaded.toLocaleString()} 件表示`,
         `showing ${loaded.toLocaleString()}`,
       );
-    status.textContent = `${count} · ${state}`;
+    status.textContent = `${count} · ${xrefStateLabel(state)}`;
   };
 
   const appendRows = (rows) => {
@@ -670,16 +705,27 @@ export function showXrefs(app, target) {
       const siteRaw = row?.site ?? row?.addr ?? row?.address;
       let site;
       try { site = BigInt(siteRaw); } catch { continue; }
+      // functionAt answers only for functions with a proven end; the
+      // containing start is enough to name the caller ("main+0x10"), and
+      // without it most rows were bare addresses.
       const fn = app.symbols?.functionAt?.(site) ?? null;
       let callerStart = fn?.start ?? null;
+      if (callerStart == null) {
+        try { callerStart = app.symbols?.functionStartAt?.(site) ?? null; } catch { callerStart = null; }
+      }
       if (callerStart == null && row?.caller != null) {
         try { callerStart = BigInt(row.caller); } catch { callerStart = null; }
       }
-      const owner = callerStart != null
+      // Name the place as "function+offset" so a beginner can see where in
+      // the function the reference sits without opening it first.
+      const ownerName = callerStart != null
         ? (app.symbols?.nameAt?.(callerStart) || addrHex(callerStart))
         : addrHex(site);
+      const owner = callerStart != null && site > callerStart && app.symbols?.nameAt?.(callerStart)
+        ? `${ownerName}+0x${(site - callerStart).toString(16).toUpperCase()}`
+        : ownerName;
       frag.append(tapRow(owner, {
-        sub:`${addrHex(site)} · ${String(row.kind || row.refKind || 'reference')}`,
+        sub:`${addrHex(site)} · ${xrefKindLabel(row.kind || row.refKind || 'reference')}`,
         onTap:() => {
           sheet.close();
           const router = typeof window !== 'undefined' ? window.__hexUi?.router : null;

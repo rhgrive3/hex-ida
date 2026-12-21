@@ -3,7 +3,7 @@
  *
  * The code used to start at ~60% of the screen under stacked headers, with an
  * 8-button toolbar wrapping to 2-3 rows. This suite fails if the code starts
- * low, the toolbar wraps, the "More" menu leaves the viewport, the display
+ * low, the toolbar wraps, the function "•••" menu leaves the viewport, the display
  * toggles stop working, Find stops accepting instruction addresses, or the
  * toolbar stops staying visible while the code scrolls.
  */
@@ -68,19 +68,27 @@ try {
     check(`${name}: toolbar is a single row`, rows === 1, String(rows));
     check(`${name}: no horizontal page overflow`, await page.evaluate(() => document.body.scrollWidth - innerWidth <= 1));
 
-    await page.getByRole('button', { name: /^(表示の切り替えと行への移動|Display options and go to line)$/ }).click();
-    const panel = await page.locator('.ui-view-menu-panel').boundingBox();
+    // Display toggles live in the function "•••" menu under 「表示」 (one menu
+    // instead of a second 「その他 ▾」 next to it).
+    const fnMenu = page.getByRole('button', { name: /^(関数の操作|Function actions)$/ });
+    // #10108: checked display actions expose menuitemcheckbox, while
+    // ordinary actions still expose menuitem. Check both state and glyph.
+    const menuItem = (re) => page.locator('.menu').getByRole('menuitemcheckbox', { name: re });
+    await fnMenu.click();
+    const panel = await page.locator('.menu').boundingBox();
     check(`${name}: More menu stays inside the viewport`, !!panel && panel.x >= 0 && panel.x + panel.width <= width + 1 && panel.y + panel.height <= height + 1, JSON.stringify(panel));
-    const wrap = page.getByRole('button', { name: /^(折り返し|Wrap)$/ });
-    check(`${name}: Wrap starts off`, await wrap.getAttribute('aria-pressed') === 'false');
-    await wrap.click();
-    check(`${name}: Wrap turns on and wraps the code`, await wrap.getAttribute('aria-pressed') === 'true' && await page.locator('.ui-pseudocode').evaluate((el) => el.classList.contains('wrap')));
-    const clean = page.getByRole('button', { name: 'Clean View' });
-    const before = await clean.getAttribute('aria-pressed');
-    await clean.click();
-    check(`${name}: Clean View toggles`, await clean.getAttribute('aria-pressed') !== before);
+    check(`${name}: Wrap starts off`, !/^✓/.test((await menuItem(/折り返し|Wrap/).textContent()).trim()));
+    await menuItem(/折り返し|Wrap/).click();
+    check(`${name}: Wrap turns on and wraps the code`, await page.locator('.ui-pseudocode').evaluate((el) => el.classList.contains('wrap')));
+    await fnMenu.click();
+    check(`${name}: Wrap reports its checked state`, await menuItem(/折り返し|Wrap/).getAttribute('aria-checked') === 'true');
+    const cleanBefore = /^✓/.test((await menuItem(/整形表示|Clean View/).textContent()).trim());
+    await menuItem(/整形表示|Clean View/).click();
+    await fnMenu.click();
+    check(`${name}: Clean View toggles`, /^✓/.test((await menuItem(/整形表示|Clean View/).textContent()).trim()) !== cleanBefore);
+    check(`${name}: Clean View reports the new state`, await menuItem(/整形表示|Clean View/).getAttribute('aria-checked') === String(!cleanBefore));
     await page.mouse.click(4, height - 80);
-    check(`${name}: More menu closes on an outside tap`, await page.locator('.ui-view-menu-panel').evaluate((p) => p.hidden));
+    check(`${name}: More menu closes on an outside tap`, await page.locator('.menu').count() === 0);
 
     const target = await page.evaluate((a) => '0x' + (BigInt(a) + 4n).toString(16), fn);
     await page.getByRole('button', { name: /^(検索|Find)$/ }).click();

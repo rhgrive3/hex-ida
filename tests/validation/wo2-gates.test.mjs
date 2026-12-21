@@ -1059,3 +1059,22 @@ test('registry keeps A7 on clean source at the projected commit and rejects stal
   assert.match(fast, /git worktree add --detach "\$source_root" HEAD[\s\S]*HEX_REGISTRY_SOURCE_ROOT=[\s\S]*Restore exact-head ephemeral registry projection/);
   assert.match(fast, /qemu-aarch64 -L \/usr\/aarch64-linux-gnu/);
 });
+
+test('#10079: WO-3 self-test arguments reach the two real merge scripts', () => {
+  const registry = JSON.parse(fs.readFileSync(new URL('../registry/wo3.json', import.meta.url), 'utf8'));
+  for (const file of ['tests/accuracy-merge.mjs', 'tests/accuracy-pseudoc-shard-merge.mjs']) {
+    const entry = registry.tests.find(e => e.path === file);
+    assert.equal(entry.lane, 'pr-full');
+    assert.equal(entry.knownFailing, undefined);
+    const { cmd, args } = commandForEntry(entry);
+    assert.deepEqual(args, [file, '--self-test']);
+    const result = spawnSync(cmd, args, { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /regression passed/);
+    for (const invalid of [[], '--self-test', ['--help'], ['--self-test', '--self-test'], ['--self-test', 'extra']]) {
+      assert.throws(() => commandForEntry({ ...entry, args: invalid }), /script arguments/);
+    }
+    assert.throws(() => commandForEntry({ ...entry, runner: 'node-test' }), /script arguments/);
+    assert.throws(() => commandForEntry({ ...entry, path: 'tests/other.mjs' }), /script arguments/);
+  }
+});

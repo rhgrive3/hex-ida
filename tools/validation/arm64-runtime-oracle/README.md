@@ -5,7 +5,7 @@ WASM** against the same synthetic ARM64 instructions executed by QEMU. It
 does not consume game or third-party binaries, modify tracked generated
 artifacts in the product checkout, or report a hosted CI/hardware result.
 
-Requirements: Node 22.12+, Clang and LLD with AArch64 and WASM support,
+Requirements: Node 22.19+, Clang and LLD with AArch64 and WASM support,
 Binaryen (`wasm-opt`), `qemu-aarch64`, and a host C11 compiler with
 UndefinedBehaviorSanitizer. A known working local setup was Clang/LLD
 19.1.7, Binaryen 120, QEMU 10.0.13 and GCC 14.2.

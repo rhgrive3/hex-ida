@@ -52,9 +52,9 @@ const STRINGS = {
     /* ── 空の画面 ── */
     'empty.title': 'バイナリを開く',
     'empty.text':
-      'ARM64 Mach-O に対応。ELF・生バイナリはプレビュー。\n' +
+      'Mach-O・ELF・生バイナリを逆アセンブルします。疑似C は ARM64 のみです。\n' +
       '解析は端末内で行い、ファイルは外部に送信しません。\n' +
-      '再開用に端末内へ一時保存します（?ephemeral=1 で無効）。',
+      '続きから再開できるよう、開いたファイルは端末内に一時保存します。',
     'empty.firstTime': '',
 
     /* ── 列見出し ── */
@@ -188,7 +188,7 @@ const STRINGS = {
     'detail.copyExplain': '解説をコピー',
     'detail.selectRows': 'ここから範囲選択',
     'detail.showFunction': 'この関数の要約を見る',
-    'detail.findRefs': 'ここを参照している場所を探す',
+    'detail.findRefs': '参照元',
     'detail.notLoaded': '（読み込み中）',
 
     /* ── 関数 ── */
@@ -394,7 +394,7 @@ const STRINGS = {
     'toast.jumped': '{name} へ移動しました',
 
     /* ── 相互参照 ── */
-    'xref.title': 'ここを使っている場所',
+    'xref.title': '参照元',
     'xref.scanning': '探しています…',
     'xref.none': 'このセクションの中には見つかりませんでした。',
     'xref.count': '{n} か所から参照されています',
@@ -475,9 +475,9 @@ const STRINGS = {
 
     'empty.title': 'Open a binary',
     'empty.text':
-      'ARM64 Mach-O. ELF and raw binaries in preview.\n' +
+      'Disassembles Mach-O, ELF and raw binaries. Pseudo-C is ARM64 only.\n' +
       'Analysis runs on this device; files are never uploaded.\n' +
-      'Cached locally for resume (?ephemeral=1 to disable).',
+      'Opened files are cached on this device so you can resume.',
     'empty.firstTime': '',
 
     'col.address': 'ADDRESS',
@@ -602,7 +602,7 @@ const STRINGS = {
     'detail.copyExplain': 'Copy Explanation',
     'detail.selectRows': 'Select Rows…',
     'detail.showFunction': 'Summarise this function',
-    'detail.findRefs': 'Find references to here',
+    'detail.findRefs': 'Xrefs',
     'detail.notLoaded': '(loading)',
 
     'functions.title': 'Functions',
@@ -792,7 +792,7 @@ const STRINGS = {
     'toast.copyExplain': 'Explanation',
     'toast.jumped': 'Moved to {name}',
 
-    'xref.title': 'References to here',
+    'xref.title': 'Xrefs',
     'xref.scanning': 'Looking…',
     'xref.none': 'Nothing in this section refers to it.',
     'xref.count': 'Referenced from {n} places',

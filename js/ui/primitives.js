@@ -3,6 +3,21 @@
 import { uiRoot } from '../ui-root.js';
 import { isJa as i18nIsJa } from '../i18n.js';
 
+/**
+ * Identifier / address / search fields: iOS must not capitalize the first
+ * letter ("Idx", "0X1F"), autocorrect names or underline them as typos, and
+ * the keyboard's return key should say what Enter does here.
+ */
+export function plainTextInput(input, { enterKeyHint = 'done' } = {}) {
+  if (!input || typeof input.setAttribute !== 'function') return input;
+  input.setAttribute('autocapitalize', 'off');
+  input.setAttribute('autocorrect', 'off');
+  input.setAttribute('autocomplete', 'off');
+  input.setAttribute('spellcheck', 'false');
+  if (enterKeyHint) input.setAttribute('enterkeyhint', enterKeyHint);
+  return input;
+}
+
 const isJa = () => {
   const rootLang = uiRoot()?.lang;
   if (rootLang) return String(rootLang).toLowerCase().startsWith('ja');
@@ -404,7 +419,10 @@ export function tabs(items, active, onChange, { orientation = 'horizontal', labe
     b.tabIndex = selected ? 0 : -1;
     if (item.disabled) b.disabled = true;
     if (item.tabId || panelId) b.id = String(item.tabId || `${panelId}-${item.id}-tab`);
-    if (item.panelId || panelId) b.setAttribute('aria-controls', String(item.panelId || panelId));
+    /* A tab with `route` opens another screen instead of a panel here, so it
+       controls no panel and is never activated by arrow keys alone. */
+    if (item.route) b.dataset.route = String(item.route);
+    else if (item.panelId || panelId) b.setAttribute('aria-controls', String(item.panelId || panelId));
     buttons.push(b);
     root.append(b);
   }
@@ -421,7 +439,10 @@ export function tabs(items, active, onChange, { orientation = 'horizontal', labe
     else if (event.key === nextKey) target = nextEnabled(buttons, current, 1);
     if (target == null || target < 0) return;
     event.preventDefault();
-    activate(target);
+    // Manual activation for a tab that leaves this screen: arrows only move
+    // focus there; Enter/Space or a click opens it.
+    if (items[target]?.route) buttons[target].focus({ preventScroll: true });
+    else activate(target);
   });
   return scrollStrip(root);
 }
@@ -720,4 +741,90 @@ export class VirtualList {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
   }
+}
+
+/* Strings list: some scanned "strings" are really binary data that happen to
+   decode (for example a table of 16-bit numbers read as UTF-16 gives U+FFFF
+   noncharacters between private-use code points). They used
+   to show as blank boxes. Show invisible and non-text code points as \u{…}
+   escapes so the row is readable, and flag rows that are mostly such code
+   points. Display only: the scanned data, search and navigation are unchanged. */
+const NON_TEXT_CODE_POINT = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\uE000-\uF8FF\uFDD0-\uFDEF\uFFFE\uFFFF\uFFFD]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu;
+export function visibleStringText(value) {
+  const raw = typeof value === 'string' ? value : String(value ?? '');
+  let bad = 0;
+  const out = raw
+    .replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t')
+    .replace(NON_TEXT_CODE_POINT, (ch) => { bad++; return `\\u{${ch.codePointAt(0).toString(16).toUpperCase()}}`; });
+  const total = [...raw].length || 1;
+  return { text: out, suspicious: bad > 0 && bad * 2 >= total };
+}
+
+/* Long press for touch and pen. iPad Safari never sends `contextmenu` for a
+   long press, so menus that only listened for it (pseudo-C variables,
+   globals and functions) could not be reached on an iPad. Calls
+   onLongPress({ target, clientX, clientY, preventDefault }) after `ms`
+   without moving, then swallows the click that the release would cause.
+   Mouse input is left to the normal right-click `contextmenu`. Returns a
+   function that removes the listeners. */
+export function attachTouchLongPress(el, onLongPress, { ms = 500, slop = 10 } = {}) {
+  if (!el || typeof el.addEventListener !== 'function' || typeof onLongPress !== 'function') return () => {};
+  let timer = 0;
+  let start = null;
+  let firedAt = 0;
+  const cancel = () => { if (timer) clearTimeout(timer); timer = 0; start = null; };
+  const onDown = (event) => {
+    if (event.pointerType === 'mouse' || event.isPrimary === false) return;
+    cancel();
+    start = { x: event.clientX, y: event.clientY, target: event.target };
+    timer = setTimeout(() => { // clock-ok: long-press gesture timer (UI input only)
+      timer = 0;
+      if (!start) return;
+      firedAt = Date.now(); // clock-ok: long-press gesture window (UI input only)
+      const fired = start;
+      start = null;
+      // The release's click lands on whatever is under the finger after the
+      // menu opened (its backdrop), so swallow it at the document level.
+      if (typeof document !== 'undefined') {
+        const swallow = (event) => {
+          document.removeEventListener('click', swallow, true);
+          event.preventDefault();
+          event.stopPropagation();
+        };
+        document.addEventListener('click', swallow, true);
+        setTimeout(() => document.removeEventListener('click', swallow, true), 800); // clock-ok: drops the release-click guard after the gesture (UI input only)
+      }
+      onLongPress({ target: fired.target, clientX: fired.x, clientY: fired.y, preventDefault() {}, touchLongPress: true });
+    }, ms);
+  };
+  const onMove = (event) => {
+    if (!start) return;
+    if (Math.abs(event.clientX - start.x) > slop || Math.abs(event.clientY - start.y) > slop) cancel();
+  };
+  // Android Chrome sends its own contextmenu for a long press. If it comes
+  // first, let it open the menu and drop our timer; if ours already fired,
+  // swallow the native one so the menu does not open twice. A contextmenu
+  // that the long-press handler dispatches itself (marked touchLongPress)
+  // passes through.
+  const onContextMenu = (event) => {
+    if (event.touchLongPress) return;
+    if (start) { cancel(); return; }
+    if (firedAt && Date.now() - firedAt < 1000) { // clock-ok: long-press gesture window (UI input only)
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+  el.addEventListener('pointerdown', onDown, { passive: true });
+  el.addEventListener('pointermove', onMove, { passive: true });
+  el.addEventListener('pointerup', cancel, { passive: true });
+  el.addEventListener('pointercancel', cancel, { passive: true });
+  el.addEventListener('contextmenu', onContextMenu, true);
+  return () => {
+    cancel();
+    el.removeEventListener('pointerdown', onDown);
+    el.removeEventListener('pointermove', onMove);
+    el.removeEventListener('pointerup', cancel);
+    el.removeEventListener('pointercancel', cancel);
+    el.removeEventListener('contextmenu', onContextMenu, true);
+  };
 }

@@ -1153,6 +1153,81 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/beginner-ui-wiring.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/listing-note-cache-branch-targets.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/assistant-lazy-panels-rejection.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/fewer-clearer-screens.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/ipad-comfort.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/fewer-steps-frequent-tasks.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/pseudocode-light-view.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/ui-light-p1-scroll-omnibox-graph.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/pseudocode-offthread-decompile.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/platform/decompile-offthread-fallback.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/startup-lazy-imports.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/lazy-assistant-restore.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/legacy-toolbar-dead-work.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/menu-viewport-dismiss.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/review-fixes-ui.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/evidence-calib-hygiene.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -1220,12 +1295,7 @@
     {
       "path": "tests/fe-sweep-r1-track-10.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - T10-04: renderProposal disables buttons and shows status for failed and applying states",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/fe-sweep-r2-track-01.test.mjs",
@@ -11918,6 +11988,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/phase4/store/publish-checksum-reuse.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/phase4/store/issue-4406-indexeddb-abort-provenance.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -18817,12 +18892,7 @@
     {
       "path": "tests/ux-review-54-candidate-summary.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ux-review-55-search-relevance.test.mjs",

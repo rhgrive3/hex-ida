@@ -6,6 +6,7 @@ import { t, pick } from '../../i18n.js';
 import { showCandidates } from './investigation.js';
 import { showField } from './field-access.js';
 import { showClassTree } from './class-tree.js';
+import { asmQueryShape, looksLikeHexBytes } from '../query-shape.js';
 import {
   scoreSearchMatch,
   compareSearchResults,
@@ -327,6 +328,17 @@ export function unifiedSearch(app, query) {
   };
 }
 
+/**
+ * Which code search a 「すべて」 query belongs to, if any.
+ * @param {string} query
+ * @returns {'hex' | 'asm-strong' | 'asm-weak' | null}
+ */
+export function unifiedCodeSearchKind(query) {
+  if (looksLikeHexBytes(query)) return 'hex';
+  const shape = asmQueryShape(query);
+  return shape === 'strong' ? 'asm-strong' : shape === 'weak' ? 'asm-weak' : null;
+}
+
 export function createSearchPager(queries, snapshot, query) {
   let offset = 0;
   let done = false;
@@ -488,7 +500,13 @@ export function createSearchRunLifecycle() {
   };
 }
 
-export function showSearch(app) {
+/**
+ * @param {any} app
+ * @param {{ kind?: string, query?: string, autorun?: boolean }} [opts]
+ *   kind/query preset the mode and text (the omnibox sends byte patterns and
+ *   instruction text here); autorun runs the search at once.
+ */
+export function showSearch(app, opts = {}) {
   syncAutoReportWasm(app);
   const region = app.store?.get?.('currentRegion');
   const virtualTree = typeof app?.v6Workbench?.getVirtualTree === 'function'
@@ -508,7 +526,7 @@ export function showSearch(app) {
       runs.cancel('search-sheet-closed');
     },
   });
-  let kind = app.store?.get?.('searchKind') || 'unified';
+  let kind = (typeof opts?.kind === 'string' && opts.kind) || app.store?.get?.('searchKind') || 'unified';
   // #9993: with no current region, the existing search falls back to all
   // regions. Show that selection instead of an empty region caption.
   const validScope = value => !region || value === 'all' ? 'all' : 'current';
@@ -574,13 +592,14 @@ export function showSearch(app) {
     scopeChips.set(key, chip);
     scopeRow.append(chip);
   }
-  const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=app.store?.get?.('searchQuery') || '';
+  const field = el('div', 'field'); const input = el('input'); input.type='search'; input.autocapitalize='off'; input.autocomplete='off'; input.spellcheck=false; input.value=(typeof opts?.query === 'string' && opts.query.trim()) ? opts.query.trim() : (app.store?.get?.('searchQuery') || '');
   const goBtn = button(t('btn.find'), 'chip', () => (runs.active ? stop() : run())); field.append(input, goBtn);
   const bar = el('div','progress'); const fill = el('i'); bar.append(fill); const status = el('div','hint',''); const results=list();
   const resultArea = el('div', 'search-results-area');
   resultArea.append(results);
   sheet.body.append(chips, scopeRow, field, bar, status, resultArea); setKind(kind, {initial:true});
   focusTimer = setTimeout(() => { focusTimer = null; if (sheet.root.isConnected) input.focus(); }, 50); // clock-ok: defers input focus after the search sheet opens (UI only)
+  if (opts?.autorun && input.value.trim()) void run();
   input.addEventListener('keydown', (event) => { if (event.isComposing || event.keyCode === 229) return; if (event.key === 'Enter') run(); });
 
   function setKind(next, {initial = false} = {}) {
@@ -751,7 +770,14 @@ export function showSearch(app) {
     if(kind==='unified') {
       runs.cancel('search-replaced');
       goBtn.textContent=t('btn.find');
-      renderUnified(unifiedSearch(app, text));
+      // 「すべて」 also covers bytes and instructions: names and strings never
+      // contain `C0 03 5F D6`, and a bare mnemonic (`ret`) that names nothing
+      // is an instruction search.
+      const codeKind = unifiedCodeSearchKind(text);
+      if (codeKind === 'hex' || codeKind === 'asm-strong') { setKind(codeKind === 'hex' ? 'hex' : 'asm'); return run(); }
+      const unified = unifiedSearch(app, text);
+      if (codeKind === 'asm-weak' && !unified.items.length && !unified.goalAction) { setKind('asm'); return run(); }
+      renderUnified(unified);
       return;
     }
     const allRegions = (app.store?.get?.('regions') || []).filter((r) => r && r.size > 0n && !r.zerofill && (kind !== 'asm' || r.exec));

@@ -166,7 +166,12 @@ export function renderGraph(nodes, edges, opts) {
   }, sigOpts);
 
   wrap.append(svg);
-  const panZoom = attachPanZoom(wrap, svg, layout);
+  /* 最初に見せる場所: CFG は入口、コールグラフはこの関数（here）。 */
+  const anchor = nodes.find((n) => /(^|\s)(entry|here)(\s|$)/.test(String(n.kind || ''))) || nodes[0];
+  const panZoom = attachPanZoom(wrap, svg, layout, {
+    anchor: anchor ? layout.pos.get(anchor.id) || null : null,
+    viewKey: o.viewKey != null ? String(o.viewKey) : null,
+  });
   wrap.dispose = () => {
     delegationController?.abort();
     panZoom.dispose?.();
@@ -176,14 +181,73 @@ export function renderGraph(nodes, edges, opts) {
 
 /* ── 指で動かす・広げる ─────────────────────────────────── */
 
-function attachPanZoom(wrap, svg, layout) {
+/*
+ * Last zoom/scroll per graph (renderGraph opts.viewKey), so coming back to a
+ * function's flow graph (← 戻る after tapping a block) shows it as it was left
+ * instead of re-fitting. Small and session-only.
+ */
+const savedGraphViews = new Map();
+const SAVED_GRAPH_VIEWS_MAX = 24;
+function saveGraphView(key, view) {
+  if (!key) return;
+  savedGraphViews.delete(key);
+  savedGraphViews.set(key, view);
+  if (savedGraphViews.size > SAVED_GRAPH_VIEWS_MAX) savedGraphViews.delete(savedGraphViews.keys().next().value);
+}
+
+/*
+ * Smallest zoom the graph opens at. Fitting a large graph into a phone or a
+ * portrait iPad made block text 2.6–7.5px tall (21% / 60%); below this the
+ * graph opens at this zoom on its entry block instead, and 全体 still fits all.
+ */
+export const GRAPH_READABLE_SCALE = 0.75;
+
+function attachPanZoom(wrap, svg, layout, { anchor = null, viewKey = null } = {}) {
   const MIN = 0.2, MAX = 3;
   let scale = 1;
+  /* The wrapper's client size, read once when the graph is first shown and
+     kept current by a ResizeObserver, so zoom/fit never read layout right
+     after writing the svg size. */
+  let viewW = 0;
+  let viewH = 0;
+  let scrollLeft = 0;
+  let scrollTop = 0;
+  const readView = () => {
+    viewW = wrap.clientWidth || 0;
+    viewH = wrap.clientHeight || 0;
+    /* A wrapper that sizes to its content (height:auto up to max-height, as
+       in the function flow/calls tabs) is only as tall as the graph it holds:
+       size the graph against the height it may grow to, not against itself. */
+    if (typeof getComputedStyle === 'function') {
+      const maxH = parseFloat(getComputedStyle(wrap).maxHeight);
+      if (Number.isFinite(maxH)) {
+        const frame = Math.max(0, (wrap.offsetHeight || 0) - viewH);
+        if (maxH - frame > viewH) viewH = maxH - frame;
+      }
+    }
+  };
+  /* A graph that fits vertically lets vertical swipes and wheel scroll the
+     page (touch-action: pan-y via .graph-fits-y) instead of trapping them. */
+  const isFitsY = () => !!wrap.classList?.contains?.('graph-fits-y');
+  const syncFits = () => {
+    const fitsY = viewH > 0 && Math.round(layout.height * scale) <= viewH;
+    if (fitsY !== isFitsY()) wrap.classList?.toggle?.('graph-fits-y', fitsY);
+  };
+  const remember = () => {
+    if (viewKey) saveGraphView(viewKey, { w: layout.width, h: layout.height, scale, left: scrollLeft, top: scrollTop });
+  };
+  const setScroll = (left, top) => {
+    if (Number.isFinite(left)) { wrap.scrollLeft = left; scrollLeft = Math.max(0, left); }
+    if (Number.isFinite(top)) { wrap.scrollTop = top; scrollTop = Math.max(0, top); }
+    remember();
+  };
 
   const apply = () => {
     svg.setAttribute('width', Math.round(layout.width * scale));
     svg.setAttribute('height', Math.round(layout.height * scale));
     if (pctBtn) pctBtn.textContent = Math.round(scale * 100) + '%';
+    syncFits();
+    remember();
   };
 
   let rafId = 0;
@@ -205,10 +269,7 @@ function attachPanZoom(wrap, svg, layout) {
     const gy = (wrap.scrollTop + py) / scale;
     scale = Math.max(MIN, Math.min(MAX, next));
     apply();
-    const nextLeft = gx * scale - px;
-    const nextTop = gy * scale - py;
-    if (Number.isFinite(nextLeft)) wrap.scrollLeft = nextLeft;
-    if (Number.isFinite(nextTop)) wrap.scrollTop = nextTop;
+    setScroll(gx * scale - px, gy * scale - py);
   };
 
   const flushFrame = () => {
@@ -224,6 +285,7 @@ function attachPanZoom(wrap, svg, layout) {
       pendingPanX = 0;
       pendingPanY = 0;
     }
+    /* The scroll listener records where a pan ends; nothing is read here. */
   };
 
   const scheduleFrame = () => {
@@ -242,16 +304,41 @@ function attachPanZoom(wrap, svg, layout) {
     scheduleFrame();
   };
 
+  const fitScale = (w, h) => Math.max(MIN, Math.min(1, Math.min((w - 24) / layout.width, (h - 24) / layout.height)));
   const fit = () => {
     pendingZoom = null;
     pendingPanX = 0;
     pendingPanY = 0;
-    const w = wrap.clientWidth || 320;
-    const h = wrap.clientHeight || 320;
-    scale = Math.max(MIN, Math.min(1, Math.min((w - 24) / layout.width, (h - 24) / layout.height)));
+    if (!viewW || !viewH) readView();
+    const w = viewW || 320;
+    const h = viewH || 320;
+    scale = fitScale(w, h);
     apply();
-    wrap.scrollLeft = Math.max(0, (layout.width * scale - w) / 2);
-    wrap.scrollTop = 0;
+    setScroll(Math.max(0, (layout.width * scale - w) / 2), 0);
+  };
+  /* First view: fit when that stays readable, else open at the readable zoom
+     on the anchor (entry) block; or the view this graph was left in. */
+  const initialView = () => {
+    pendingZoom = null;
+    pendingPanX = 0;
+    pendingPanY = 0;
+    readView();
+    const saved = viewKey ? savedGraphViews.get(viewKey) : null;
+    if (saved && saved.w === layout.width && saved.h === layout.height && Number.isFinite(saved.scale)) {
+      scale = Math.max(MIN, Math.min(MAX, saved.scale));
+      apply();
+      setScroll(saved.left, saved.top);
+      return;
+    }
+    const w = viewW || 320;
+    const h = viewH || 320;
+    if (!anchor || fitScale(w, h) >= GRAPH_READABLE_SCALE) { fit(); return; }
+    scale = GRAPH_READABLE_SCALE;
+    apply();
+    setScroll(
+      Math.max(0, Math.min((anchor.x + anchor.w / 2) * scale - w / 2, layout.width * scale - w)),
+      Math.max(0, Math.min(anchor.y * scale - 12, layout.height * scale - h)),
+    );
   };
 
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
@@ -367,16 +454,42 @@ function attachPanZoom(wrap, svg, layout) {
       e.preventDefault();
       return;
     }
+    /* Nothing to scroll vertically here: let the page take a vertical wheel. */
+    if (isFitsY() && Math.abs(e.deltaY) > Math.abs(e.deltaX)) return;
     queuePan(e.deltaX, e.deltaY);
     e.preventDefault();
   }, wheelOpts);
+  wrap.addEventListener('scroll', () => {
+    scrollLeft = wrap.scrollLeft;
+    scrollTop = wrap.scrollTop;
+    remember();
+  }, ac ? { passive: true, signal: ac.signal } : { passive: true });
+
+  let resizeObserver = null;
+  if (typeof ResizeObserver === 'function') {
+    resizeObserver = new ResizeObserver(() => {
+      if (!wrap.isConnected) return;
+      const wasHidden = viewW === 0;
+      readView();
+      if (!viewW) return; // hidden (e.g. its route is hidden): keep the last view
+      syncFits();
+      /* Shown again after being hidden: a hidden scroller forgets its offset. */
+      if (wasHidden && (scrollLeft || scrollTop)) {
+        wrap.scrollLeft = scrollLeft;
+        wrap.scrollTop = scrollTop;
+      }
+    });
+    resizeObserver.observe(wrap);
+  }
 
   fitRafId = requestAnimationFrame(() => {
     fitRafId = 0;
-    fit();
+    initialView();
   });
   const dispose = () => {
     ac?.abort();
+    resizeObserver?.disconnect?.();
+    resizeObserver = null;
     points.clear();
     pinch = 0;
     last = null;
@@ -553,12 +666,13 @@ export function callGraph(program, symbols, addr, opts) {
     edges.push({ from, to, kind });
   };
 
-  const add = (a, kind) => {
+  const siteLabel = o.siteLabel || label;
+  const add = (a, kind, isSite = false) => {
     const id = idOf(a);
     if (seen.has(id)) return id;
     seen.set(id, true);
     nodes.push({
-      id, title: null, lines: [label(a)], kind,
+      id, title: null, lines: [isSite ? siteLabel(a) : label(a)], kind,
       addr: a,
       onTap: o.onNode ? () => o.onNode(a) : null,
     });
@@ -574,11 +688,17 @@ export function callGraph(program, symbols, addr, opts) {
     for (const a of frontier) {
       const callers = program ? program.callersOf(a, limit) : [];
       for (const c of callers) {
-        const start = c.addr;
+        // When the caller's function start is unknown (for example the last
+        // function in a file without size information), keep the call site as
+        // the node instead of dropping the caller: the Callers list below the
+        // graph shows it, so the graph must not claim there is none. A call
+        // site is not a function, so it is not expanded further.
+        const known = c.addr != null;
+        const start = known ? c.addr : c.site;
         if (start == null) continue;
-        const startId = add(start, 'caller');
+        const startId = add(start, 'caller', !known);
         addEdge(startId, idOf(a), c.candidate || c.confidence === 'candidate' ? 'candidate-call' : 'call');
-        if (!expandedCallers.has(startId)) {
+        if (known && !expandedCallers.has(startId)) {
           expandedCallers.add(startId);
           next.push(start);
         }

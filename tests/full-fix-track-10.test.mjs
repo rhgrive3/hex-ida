@@ -375,7 +375,7 @@ test('FullFix-Track10-4: js/tools.js clears _toolsBasePromise on rejection and r
   const factory = extractLoader(
     'js/tools.js',
     'let _toolsBasePromise = null;',
-    'const FACT =',
+    'function install(app)',
     'return { loadToolsBase, getCache: () => _toolsBasePromise };',
   );
 

@@ -46,10 +46,10 @@ await run(async ({ browser }) => {
     }));
   });
   check('a result offers pseudo-C and the flow diagram without leaving for the index',
-    bar.some((b) => /疑似C/.test(b.label)) && bar.some((b) => /図/.test(b.label)), JSON.stringify(bar.map((b) => b.label)));
+    bar.some((b) => /疑似C/.test(b.label)) && bar.some((b) => /^(フロー|Flow)$/.test(b.label)), JSON.stringify(bar.map((b) => b.label)));
   check('every view button says what it opens', bar.length >= 3 && bar.every((b) => b.hint.length > 0), JSON.stringify(bar.map((b) => b.hint)));
   check('view buttons are comfortable tap targets', bar.every((b) => b.height >= 44), JSON.stringify(bar.map((b) => b.height)));
-  check('the report does not offer a button back to the report', !bar.some((b) => /関数の概要/.test(b.label)), JSON.stringify(bar.map((b) => b.label)));
+  check('the report does not offer a button back to the report', !bar.some((b) => /^(概要|Overview)$/.test(b.label)), JSON.stringify(bar.map((b) => b.label)));
 
   const sections = await page.evaluate(() => document.querySelectorAll('#overlays .sheet .sec-title, #overlays .sheet .blk-title, #overlays .sheet .fn-name').length);
   check('the result is broken into named sections rather than one block of text', sections >= 3, String(sections));
@@ -170,11 +170,11 @@ await run(async ({ browser }) => {
   }, address);
   check('the settled-answer overlay renders', !pinned.error, pinned.error || '');
   check('a settled answer offers pseudo-C and the diagram for its routine',
-    !!pinned.views && pinned.views.some((label) => /疑似C/.test(label)) && pinned.views.some((label) => /図/.test(label)),
+    !!pinned.views && pinned.views.some((label) => /疑似C/.test(label)) && pinned.views.some((label) => /^(フロー|Flow)$/.test(label)),
     JSON.stringify(pinned.views));
   check('a settled answer has one direct route to the exact function', pinned.primaryRoute === 1, String(pinned.primaryRoute));
   check('alternate views do not duplicate the primary overview route',
-    !pinned.views.some((label) => /関数の概要|Function overview/.test(label)), JSON.stringify(pinned.views));
+    !pinned.views.some((label) => /^(概要|Overview)$/.test(label)), JSON.stringify(pinned.views));
   check('duplicate "what to look at next" wiring is removed', pinned.duplicateNext === false, String(pinned.duplicateNext));
   check('moving inside the result stays separate from leaving it', pinned.inSheet >= 2, String(pinned.inSheet));
 
@@ -213,15 +213,14 @@ await run(async ({ browser }) => {
     }));
     check('long press opens only the shortcut menu, never the normal detail sheet',
       held.menus === 1 && held.sheets === 0, JSON.stringify(held));
-    check('the long-press menu exposes the canonical function overview route',
-      /関数の概要を開く|Open function overview/.test(held.text), held.text.slice(0, 120));
-    await page.evaluate(() => {
-      const item = [...document.querySelectorAll('#overlays .menu button, #overlays .menu [role="button"], #overlays .menu .menu-item')]
-        .find((node) => /関数の概要を開く|Open function overview/.test(node.textContent || ''));
-      if (!item) throw new Error('canonical function menu item missing');
-      item.click();
-    });
-    await page.waitForTimeout(400);
+    const menu = page.locator('#overlays .menu');
+    const more = menu.locator('button').filter({ hasText: /^(その他|More)…$/ });
+    check('the compact shortcut menu offers more actions', await more.isVisible(), held.text.slice(0, 120));
+    await more.click();
+    const overview = menu.locator('button').filter({ hasText: /^(関数の概要を開く|Open function overview)$/ });
+    check('the long-press menu exposes the canonical function overview route', await overview.isVisible());
+    await overview.click();
+    await page.waitForFunction((addr) => location.hash === '#/function/' + addr + '/overview', address);
     const longPressRoute = await page.evaluate(() => location.hash);
     check('the long-press shortcut lands on the same canonical function workspace',
       longPressRoute === '#/function/' + address + '/overview', longPressRoute);
@@ -237,7 +236,7 @@ await run(async ({ browser }) => {
   const summaryBar = await page.evaluate(() => [...document.querySelectorAll('#overlays .sheet .next-views .action-btn')]
     .map((node) => node.querySelector('.action-label')?.textContent || ''));
   check('the quick summary offers the same views, in the same words',
-    summaryBar.some((label) => /疑似C/.test(label)) && summaryBar.some((label) => /図/.test(label)), JSON.stringify(summaryBar));
+    summaryBar.some((label) => /疑似C/.test(label)) && summaryBar.some((label) => /^(フロー|Flow)$/.test(label)), JSON.stringify(summaryBar));
 
   const overflow = await page.evaluate(() => document.body.scrollWidth - document.documentElement.clientWidth);
   check('the new controls never widen the page', overflow <= 1, String(overflow));

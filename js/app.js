@@ -89,7 +89,6 @@ const showHelp = lazyPanel('showHelp');
 const showLearn = lazyPanel('showLearn');
 const showGlossary = lazyPanel('showGlossary');
 const showWelcome = lazyPanel('showWelcome');
-const showSampleGuide = lazyPanel('showSampleGuide');
 const showFunctionSummary = lazyPanel('showFunctionSummary');
 const showFeatures = lazyPanel('showFeatures');
 const showInvestigate = lazyPanel('showInvestigate');
@@ -429,13 +428,13 @@ export class App {
       backend: this.backend,
       onTopChange: (row, addr) => this.onTopChange(row, addr),
       onSelect: (row) => this.onSelectRow(row),
+      // 選んである行をもう一度クリック／タップしたときだけ「この 1 行の意味」を開く。
+      onReselect: (row) => this.openRowDetail(row),
       onLongPress: (row, x, y) => instructionMenu(this, row, x, y),
-      onEditRow: (row) => {
-        // ダブルクリック: 待っている「この 1 行の意味」は出さずに、行の上で書き換える
+      // ダブルクリック: 分岐・呼び出し先があればそこへ移動する（書き換えはメニューか A キーから）。
+      onFollowRow: () => {
         clearTimeout(this._detailTimer);
         this._detailTimer = 0;
-        closeAllSheets();
-        import('./ui/inline-patch-entry.js').then((m) => m.inlinePatchRow(this, row)).catch(() => {});
       },
       onRangeChange: () => this.updateSelectionBar(),
       onJumpTarget: (addr) => this.goToAddress(addr, { announce: true, label: this.symbols?.nameAt?.(addr) || null }),
@@ -822,6 +821,16 @@ export class App {
         if (uiRoot()?.classList.contains('product-ui-ready')) return;
         e.preventDefault(); showSearch(this); break;
       case 'e': case 'E': e.preventDefault(); this.setExplain(!this.prefs.explain); break;
+      case 'Enter': {
+        // 選んである行の「この 1 行の意味」を開く。
+        const sel = v.selectedRow;
+        if (sel == null || sel < 0 || v.rangeMode) break;
+        e.preventDefault();
+        clearTimeout(this._detailTimer);
+        this._detailTimer = 0;
+        showDetail(this, sel);
+        break;
+      }
       case 'ArrowDown':
       case 'ArrowUp': {
         e.preventDefault();
@@ -1096,10 +1105,16 @@ export class App {
 
     this.dom.name.textContent = info.name;
     const arch = this.store.get('architecture');
-    this.dom.sub.textContent = [info.format, arch, sizeText(info.size)].filter(Boolean).join(' · ');
+    // "Raw binary · unknown" and "Whole file (raw)" are the model's English
+    // names for a file that is not an executable; show them in plain words.
+    const formatText = info.format === 'Raw binary' ? pick('生バイナリ（形式不明）', 'Raw binary') : info.format;
+    const archText = arch === 'unknown' && info.format === 'Raw binary' ? '' : arch;
+    this.dom.sub.textContent = [formatText, archText, sizeText(info.size)].filter(Boolean).join(' · ');
 
     if (region) {
-      this.dom.addrRegion.textContent = region.name;
+      this.dom.addrRegion.textContent = region.id === 'raw' && region.name === 'Whole file (raw)'
+        ? pick('ファイル全体', 'Whole file (raw)')
+        : region.name;
       this.dom.addrRange.textContent =
         addrText(region.vmAddr) + '–' + addrText(region.vmAddr + region.size);
       const totalDisplay = typeof this.viewer.totalRowsBig === 'bigint' && this.viewer.totalRowsBig > 0n
@@ -1140,15 +1155,39 @@ export class App {
     this.store.set({ currentAddress: addr });
   }
 
+  /*
+   * Selecting a row only selects it: the address bar, 疑似C, 参照元 and
+   * 書き換え then act on it without a sheet in the way. The detail
+   * 「この 1 行の意味」 opens on a second click/tap on the selected row, on
+   * Enter, or from the row's menu. The first selection shows a one-time hint.
+   */
   onSelectRow(row) {
     this.store.set({ selectedRow: row });
     clearTimeout(this._detailTimer);
-    // マウスのときは少しだけ待つ。ダブルクリック（その場で書き換え）なら説明画面は出さない。
+    this._detailTimer = 0;
+    if (row != null && row >= 0) this._maybeShowRowDetailHint();
+  }
+
+  openRowDetail(row) {
+    clearTimeout(this._detailTimer);
+    this._detailTimer = 0;
+    if (row == null || row < 0) return;
+    // マウスのときは少しだけ待つ。ダブルクリック（分岐先へ移動）なら説明画面は出さない。
     if (this.viewer?.lastPointerType === 'mouse') {
-      this._detailTimer = setTimeout(() => { this._detailTimer = 0; showDetail(this, row); }, 260);
+      this._detailTimer = setTimeout(() => { this._detailTimer = 0; showDetail(this, row); }, 260); // clock-ok: waits out a double-click before opening the row detail (UI only)
       return;
     }
     showDetail(this, row);
+  }
+
+  _maybeShowRowDetailHint() {
+    if (this._rowDetailHintShown || this.prefs?.rowDetailHintSeen) return;
+    this._rowDetailHintShown = true;
+    if (this.prefs) { this.prefs.rowDetailHintSeen = true; this.saveSettings?.(); }
+    const touch = this.viewer?.lastPointerType && this.viewer.lastPointerType !== 'mouse';
+    toast(touch
+      ? pick('もう一度タップすると「この 1 行の意味」を開きます', 'Tap the line again to see what it does')
+      : pick('もう一度クリック（または Enter）で「この 1 行の意味」を開きます', 'Click the line again (or press Enter) to see what it does'));
   }
 
   /* ── 範囲選択 ─────────────────────────────────────────────── */
@@ -3868,13 +3907,10 @@ export class App {
     if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       document.dispatchEvent(new CustomEvent('hex:file-opened',{detail:{name:info.name,sample:this.sampleOpen}}));
     }
-    if (this.sampleOpen) {
-      clearTimeout(this._sampleGuideTimer);
-      this._sampleGuideTimer = setTimeout(() => {
-        this._sampleGuideTimer = null;
-        if (!this._lifecycleController?.signal?.aborted && openEpoch === this.backend.gen && this.sampleOpen) showSampleGuide(this);
-      }, 250);
-    }
+    // サンプルは「サンプルの中身」シートを重ねずに、_main の疑似Cへ直接開く
+    // （product-base の hex:file-opened。一覧はトーストの「関数の一覧」から）。
+    clearTimeout(this._sampleGuideTimer);
+    this._sampleGuideTimer = null;
   }
 
   async attachNotes(file, info, sliceIndex, epoch = this.backend.gen) {
@@ -4612,6 +4648,9 @@ export class App {
 
   renderNavigation(state = this.navigation.snapshot()) {
     if (!this.dom.navBack) return;
+    // ux.js removes #nav-history with the legacy toolbar; the product UI has
+    // its own history, so do not rebuild crumbs into the detached node.
+    if (this.dom.navHistory?.isConnected === false) return;
     this.dom.navBack.disabled = !state.canBack;
     this.dom.navForward.disabled = !state.canForward;
     const entry = state.current;

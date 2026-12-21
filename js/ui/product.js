@@ -1,4 +1,3 @@
-import { ProductRouter } from './router.js';
 import { installProductUI as installBaseProductUI, syncRouteNavigation } from './product-base.js';
 import { updateScreenTitle, focusRouteHostSoon } from './primitives.js';
 import { renderProductResultsRoute } from './product-results.js';
@@ -45,29 +44,29 @@ function renderCanonicalProductRoute(app, router, route, routeContext = {}) {
   };
 }
 
-/*
+/**
  * Product Results is migrated independently from the rest of the product shell.
- * Patch ProductRouter.start only for the synchronous installation window so the
- * very first deep-link render is canonical too; the router instance keeps the
- * wrapped onRoute callback afterwards, while the prototype is restored before
- * this function returns. Results/Finding never fall back to the legacy renderer.
+ * The results/finding override is installed through installProductUI's
+ * beforeStart hook, before the router draws its first route, so the very first
+ * deep-link render is canonical too. Overrides installed after it (the
+ * hardened layers) wrap this one, and the first of them to own a route draws
+ * it; no route is drawn twice. Results/Finding never fall back to the legacy
+ * renderer.
+ * @param {Parameters<typeof installBaseProductUI>[0]} app
+ * @param {Parameters<typeof installBaseProductUI>[1]} [options]
  */
-export function installProductUI(app) {
-  const originalStart = ProductRouter.prototype.start;
-  ProductRouter.prototype.start = function startWithCanonicalResults(...args) {
-    const baseOnRoute = this.onRoute;
-    this.onRoute = (route, routeContext = {}) => {
-      if (route?.route?.id === 'results' || route?.route?.id === 'finding') {
-        return renderCanonicalProductRoute(app, this, route, routeContext);
-      }
-      return baseOnRoute(route, routeContext);
-    };
-    return originalStart.apply(this, args);
-  };
-
-  try {
-    return installBaseProductUI(app);
-  } finally {
-    ProductRouter.prototype.start = originalStart;
-  }
+export function installProductUI(app, { beforeStart } = {}) {
+  return installBaseProductUI(app, {
+    beforeStart: (installed) => {
+      const router = installed.router;
+      const baseOnRoute = router.onRoute.bind(router);
+      router.onRoute = (route, routeContext = {}) => {
+        if (route?.route?.id === 'results' || route?.route?.id === 'finding') {
+          return renderCanonicalProductRoute(app, router, route, routeContext);
+        }
+        return baseOnRoute(route, routeContext);
+      };
+      if (typeof beforeStart === 'function') beforeStart(installed);
+    },
+  });
 }
