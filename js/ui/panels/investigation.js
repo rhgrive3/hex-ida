@@ -687,7 +687,11 @@ export function showOverview(app) {
         const pin = item?.pinned ?? item;
         const top = pin?.top;
         const target = fieldOf(top);
-        const address = top?.addr ?? (top ? null : item?.best?.addr ?? item?.addr ?? item?.address);
+        // T5-01 (tests/fe-sweep-r1-track-05.test.mjs): a function goal
+        // can carry its address only in best. A field or location must
+        // never borrow the address of a different, ranked function.
+        const address = top?.kind === 'field' || top?.kind === 'location'
+          ? null : top?.addr ?? item?.best?.addr ?? item?.addr ?? item?.address;
         const verdict = pin?.verdict ?? item?.verdict;
         const label = item?.goal ? goalLabel(item.goal) : pick('解析結果', 'Finding');
         if (target) {
