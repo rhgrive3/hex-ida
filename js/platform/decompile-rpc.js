@@ -252,8 +252,8 @@ function fallbackWorkerEligible(opts, fallbackReason, rpcOpts) {
 
 function fallbackClient() {
   if (!fallbackHost.client || fallbackHost.client.isDisposed) {
-    // A dedicated worker: an abandoned decompile is terminated with it
-    // (respawn on abort) without failing unrelated engine-worker calls.
+    // A dedicated worker, created on first use: an abandoned decompile is
+    // stopped by terminating it, without failing unrelated engine-worker calls.
     fallbackHost.client = createEngineClient({ maxWorkers: 1 });
     fallbackHost.wasmModule = null;
     fallbackHost.wasmReady = null;
@@ -318,7 +318,6 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
   const aborted = () => new AbortError(signal?.reason ?? 'aborted');
   const keyOrder = Object.keys(opts);
   const symbols = 'symbolFor' in opts ? (rpcOpts.offThreadFallback.symbols ?? null) : undefined;
-  const symbolsKey = symbols ? symbolsKeyFor(symbols) : null;
   const notes = opts.notes != null ? notesSnapshot(opts.notes) : null;
   const hasNotesKey = Object.prototype.hasOwnProperty.call(opts, 'notes');
   let forceSymbols = false;
@@ -341,6 +340,8 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
       if (opts.fileBytes instanceof Uint8Array && !fileBytesId) break;
       if (signal?.aborted) throw aborted();
 
+      // Keyed when sent: a rename during the awaits above changes the key.
+      const symbolsKey = symbols ? symbolsKeyFor(symbols) : null;
       const sendSymbols = Boolean(symbols) && (forceSymbols
         || fallbackHost.sentSymbolsKey !== symbolsKey
         || fallbackHost.sentSymbolsGeneration !== client.generation);
