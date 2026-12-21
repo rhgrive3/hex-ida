@@ -168,28 +168,6 @@ export function getCallersForApp(app, targetAddr, maxCallers = 256) {
   return Array.from(out);
 }
 
-function hasCachedPseudocode(app, addr) {
-  const va = normalizeNodeAddr(addr);
-  try { return va != null && Boolean(app?._pseudocodeCache?.has?.('0x' + va.toString(16))); }
-  catch { return false; }
-}
-
-/** Resolves once the current frame has been painted (immediately when no frame will come). */
-function afterNextPaint() {
-  return new Promise((resolve) => {
-    if (typeof requestAnimationFrame !== 'function' || typeof MessageChannel !== 'function'
-      || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
-      resolve();
-      return;
-    }
-    requestAnimationFrame(() => {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = () => { channel.port1.close(); resolve(); };
-      channel.port2.postMessage(null);
-    });
-  });
-}
-
 function cachePseudocodeForApp(app, addr, text) {
   if (!app?._pseudocodeCache || typeof app._pseudocodeCache.set !== 'function') return;
   if (addr == null || typeof text !== 'string' || !text.length) return;
@@ -4276,12 +4254,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
 
       if (app.analysisQueries) {
-        if (!hasCachedPseudocode(app, addr)) {
-          // First open: let the loading state (spinner, Cancel) reach the
-          // screen before the decompile's main-thread part starts.
-          await afterNextPaint();
-          if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-        }
         // A slow decompile runs off the main thread, so background analysis
         // can advance the snapshot meanwhile: re-read it and retry (bounded).
         let res = null;

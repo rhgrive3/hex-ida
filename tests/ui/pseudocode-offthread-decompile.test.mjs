@@ -32,12 +32,3 @@ test('the pseudocode tab re-reads a snapshot that went stale during a long decom
   assert.match(body, /AnalysisSnapshotStaleError[\s\S]*?if \(!stale \|\| attempt >= 3 \|\| localSignal\.aborted\) throw err;/,
     'bounded retry, only for a stale snapshot, never after Cancel');
 });
-
-test('a first open paints the loading state before the decompile starts; a cached revisit does not wait a frame', () => {
-  const body = renderPseudocodeTabSource();
-  assert.match(body, /if \(app\.analysisQueries\) \{\s*if \(!hasCachedPseudocode\(app, addr\)\) \{[\s\S]*?await afterNextPaint\(\);\s*if \(!viewCurrent\(\) \|\| localSignal\.aborted \|\| routeSignal\.aborted\) return;\s*\}/);
-  assert.ok(body.indexOf('await afterNextPaint()') < body.indexOf('app.analysisQueries.decompile('));
-  assert.ok(body.indexOf('content.replaceChildren(loadingEl)') < body.indexOf('await afterNextPaint()'));
-  assert.match(productBase, /function afterNextPaint\(\) \{[\s\S]*?document\.visibilityState === 'hidden'[\s\S]*?requestAnimationFrame\(\(\) => \{[\s\S]*?new MessageChannel\(\)/,
-    'waits for the paint after the next frame, never in a hidden tab');
-});
