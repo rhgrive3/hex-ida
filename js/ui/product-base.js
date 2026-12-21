@@ -6171,10 +6171,27 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     activeIndex = -1;
     results.hidden = true;
     results.replaceChildren();
+    clearResultsStale();
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
   };
 
+  const resultsAreStale = () => results.dataset.stale === 'true';
+  const markResultsStale = () => {
+    activeIndex = -1;
+    results.dataset.stale = 'true';
+    results.setAttribute('aria-busy', 'true');
+    for (const row of results.children) {
+      if (row.getAttribute('aria-selected') === 'true') row.setAttribute('aria-selected', 'false');
+      row.classList.remove('active');
+    }
+    input.removeAttribute('aria-activedescendant');
+  };
+  const clearResultsStale = () => {
+    if (!resultsAreStale()) return;
+    delete results.dataset.stale;
+    results.removeAttribute('aria-busy');
+  };
   const setActiveIndex = (next) => {
     if (!dropdownItems.length) { activeIndex = -1; input.removeAttribute('aria-activedescendant'); return; }
     activeIndex = ((next % dropdownItems.length) + dropdownItems.length) % dropdownItems.length;
@@ -6288,6 +6305,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     dropdownItems = items.slice(0, 10);
     dropdownQuery = query;
     activeIndex = -1;
+    // Measure where the list goes only when it opens (and on resize/scroll,
+    // see onViewportOmniboxSync), before any DOM write, so a refresh while it
+    // is open does not force a layout right after rebuilding the rows.
+    const opening = results.hidden;
+    if (opening && dropdownItems.length) syncOmniboxTop();
+    clearResultsStale();
     results.replaceChildren();
     if (!dropdownItems.length) {
       results.hidden = true;
@@ -6325,7 +6348,6 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     });
     results.hidden = false;
     input.setAttribute('aria-expanded', 'true');
-    syncOmniboxTop();
     if (!results.hidden && autoSelectFirst && dropdownItems.length > 0) setActiveIndex(0);
   };
 
@@ -6402,6 +6424,8 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       renderDropdown(res.items, { autoSelectFirst: res.autoSelectFirst, query: raw });
     } catch (error) {
       if (error?.name === 'AbortError') return;
+      // Do not leave the previous query's (stale) results up.
+      if (serial === dropdownSerial && resultsAreStale()) hideResults();
     }
   };
 
@@ -6421,13 +6445,16 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     dropdownSerial++;
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
-    dropdownItems = [];
-    dropdownQuery = '';
-    activeIndex = -1;
-    results.hidden = true;
-    results.replaceChildren();
-    input.setAttribute('aria-expanded', 'false');
-    input.removeAttribute('aria-activedescendant');
+    // Keep the previous results on screen (marked stale) until the debounced
+    // refresh replaces them: clearing them on every keystroke made the list
+    // blink and re-laid it out twice per key. A stale list is not actionable
+    // from the keyboard (dropdownQuery no longer matches, see keydown/submit).
+    if (!results.hidden && dropdownItems.length) markResultsStale();
+    else {
+      dropdownItems = [];
+      dropdownQuery = '';
+      activeIndex = -1;
+    }
     refreshHint();
     scheduleDropdown();
   });
@@ -6443,7 +6470,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       if (!results.hidden) hideResults();
       return;
     }
-    if (results.hidden || !dropdownItems.length) return;
+    if (results.hidden || !dropdownItems.length || resultsAreStale()) return;
     if (event.key === 'ArrowDown') { event.preventDefault(); setActiveIndex(activeIndex < 0 ? 0 : activeIndex + 1); return; }
     if (event.key === 'ArrowUp') { event.preventDefault(); setActiveIndex(activeIndex < 0 ? dropdownItems.length - 1 : activeIndex - 1); return; }
     if (event.key === 'Enter' && activeIndex >= 0 && dropdownItems[activeIndex]) {

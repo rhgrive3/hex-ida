@@ -132,3 +132,315 @@ test('P1-2: a row repainted with the same instruction does not recompute its not
   v._paintBase(el, 1, 24, 0x1004n, bytes, 'add', 'x0, x0, #2', { idx: 1, asmEntry: { mn: ['mov', 'add'], ops: ['x0, #1', 'x0, x0, #2'] } });
   assert.equal(v.noteCalls, 8);
 });
+
+/* ── 3. omnibox ────────────────────────────────────────────────── */
+
+function createMockEventTarget() {
+  const listeners = new Map();
+  return {
+    listeners,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      const set = listeners.get(type);
+      if (!set) return;
+      set.delete(fn);
+      if (set.size === 0) listeners.delete(type);
+    },
+    dispatchEvent(event) {
+      const ev = typeof event === 'string' ? { type: event } : event;
+      const set = listeners.get(ev.type);
+      if (!set) return true;
+      for (const fn of [...set]) fn(ev);
+      return true;
+    },
+    listenerCount(type) {
+      if (type) return listeners.get(type)?.size || 0;
+      let total = 0;
+      for (const set of listeners.values()) total += set.size;
+      return total;
+    },
+  };
+}
+
+function createMockDom() {
+  class MockClassList {
+    constructor(node) {
+      this._node = node;
+      this._set = new Set();
+    }
+    add(...names) {
+      for (const n of names) if (n) this._set.add(n);
+      this._node._className = [...this._set].join(' ');
+    }
+    remove(...names) {
+      for (const n of names) this._set.delete(n);
+      this._node._className = [...this._set].join(' ');
+    }
+    toggle(name, force) {
+      const next = force === undefined ? !this._set.has(name) : Boolean(force);
+      if (next) this._set.add(name);
+      else this._set.delete(name);
+      this._node._className = [...this._set].join(' ');
+      return next;
+    }
+    contains(name) {
+      return this._set.has(name);
+    }
+    _fromString(str) {
+      this._set = new Set(String(str || '').split(/\s+/).filter(Boolean));
+    }
+  }
+
+  class MockStyle {
+    constructor() {
+      this._props = new Map();
+    }
+    setProperty(name, value) {
+      this._props.set(name, String(value));
+    }
+    getPropertyValue(name) {
+      return this._props.get(name) ?? '';
+    }
+    removeProperty(name) {
+      const prev = this._props.get(name) ?? '';
+      this._props.delete(name);
+      return prev;
+    }
+  }
+
+  class MockElement {
+    constructor(tagName) {
+      this.tagName = String(tagName || 'div').toUpperCase();
+      this.nodeType = 1;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.attributes = new Map();
+      this._events = createMockEventTarget();
+      this.style = new MockStyle();
+      this.dataset = {};
+      this.value = '';
+      this.hidden = false;
+      this.id = '';
+      this.type = '';
+      this._textContent = '';
+      this._className = '';
+      this.classList = new MockClassList(this);
+      this._rect = { top: 0, left: 0, right: 200, bottom: 44, width: 200, height: 44 };
+    }
+    get className() { return this._className; }
+    set className(val) {
+      this._className = String(val || '');
+      this.classList._fromString(this._className);
+    }
+    get textContent() {
+      if (this.childNodes.length === 0) return this._textContent;
+      return this._textContent + this.childNodes.map((c) => c.textContent).join('');
+    }
+    set textContent(val) {
+      this._textContent = val == null ? '' : String(val);
+      this.childNodes = [];
+    }
+    get children() { return this.childNodes; }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n == null) continue;
+        if (typeof n === 'string') {
+          const textNode = new MockElement('#text');
+          textNode._textContent = n;
+          textNode.parentNode = this;
+          this.childNodes.push(textNode);
+        } else {
+          if (n.parentNode) n.remove();
+          n.parentNode = this;
+          this.childNodes.push(n);
+        }
+      }
+    }
+    appendChild(n) {
+      this.append(n);
+      return n;
+    }
+    replaceChildren(...nodes) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      this.append(...nodes);
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+    contains(target) {
+      if (target === this) return true;
+      for (const c of this.childNodes) {
+        if (c.contains(target)) return true;
+      }
+      return false;
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+      if (name === 'id') this.id = String(value);
+      if (name === 'class') this.className = String(value);
+    }
+    getAttribute(name) {
+      return this.attributes.has(name) ? this.attributes.get(name) : null;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+    }
+    addEventListener(type, fn, opts) { this._events.addEventListener(type, fn, opts); }
+    removeEventListener(type, fn, opts) { this._events.removeEventListener(type, fn, opts); }
+    dispatchEvent(event) { return this._events.dispatchEvent(event); }
+    getBoundingClientRect() { return this._rect; }
+    focus() {
+      mockDocument.activeElement = this;
+      this.dispatchEvent({ type: 'focus', target: this });
+    }
+    blur() {
+      if (mockDocument.activeElement === this) mockDocument.activeElement = null;
+      this.dispatchEvent({ type: 'blur', target: this });
+    }
+    select() {}
+    scrollIntoView() {}
+    querySelector(selector) {
+      const cls = selector.startsWith('.') ? selector.slice(1) : null;
+      const walk = (node) => {
+        for (const c of node.childNodes) {
+          if (cls ? c.classList.contains(cls) : c.tagName === selector.toUpperCase()) return c;
+          const found = walk(c);
+          if (found) return found;
+        }
+        return null;
+      };
+      return walk(this);
+    }
+  }
+
+  const visualViewport = createMockEventTarget();
+  visualViewport.height = 667;
+  visualViewport.width = 375;
+  visualViewport.offsetTop = 0;
+
+  const mediaQuery = createMockEventTarget();
+  mediaQuery.matches = true;
+
+  const winEvents = createMockEventTarget();
+  const docEvents = createMockEventTarget();
+
+  const docEl = new MockElement('html');
+  docEl.setAttribute('lang', 'en');
+
+  const mockDocument = {
+    documentElement: docEl,
+    body: new MockElement('body'),
+    activeElement: null,
+    createElement(tag) { return new MockElement(tag); },
+    createTextNode(str) {
+      const n = new MockElement('#text');
+      n._textContent = String(str);
+      return n;
+    },
+    addEventListener: docEvents.addEventListener.bind(docEvents),
+    removeEventListener: docEvents.removeEventListener.bind(docEvents),
+    dispatchEvent: docEvents.dispatchEvent.bind(docEvents),
+    _events: docEvents,
+  };
+
+  const mockWindow = {
+    document: mockDocument,
+    visualViewport,
+    innerWidth: 375,
+    innerHeight: 667,
+    matchMedia: () => mediaQuery,
+    addEventListener: winEvents.addEventListener.bind(winEvents),
+    removeEventListener: winEvents.removeEventListener.bind(winEvents),
+    dispatchEvent: winEvents.dispatchEvent.bind(winEvents),
+    _events: winEvents,
+  };
+
+  return { mockWindow, mockDocument, visualViewport, mediaQuery, MockElement };
+}
+
+
+async function withCommandCenter(fn) {
+  const { mockWindow, mockDocument, MockElement } = createMockDom();
+  const prev = { window: globalThis.window, document: globalThis.document, matchMedia: globalThis.matchMedia, root: globalThis.__HEX_UI_ROOT__ };
+  globalThis.window = mockWindow;
+  globalThis.document = mockDocument;
+  globalThis.matchMedia = mockWindow.matchMedia;
+  globalThis.__HEX_UI_ROOT__ = mockDocument.documentElement;
+  try {
+    const { installCommandCenter } = await import('../../js/ui/product-base.js');
+    const host = new MockElement('div');
+    const app = {
+      bookmarks: { list: () => [{ addr: 0x1000n, name: 'main', note: 'entry point' }, { addr: 0x2000n, name: 'helper', note: '' }] },
+      navigation: { entries: () => [] },
+      store: { get: () => null },
+    };
+    const cc = installCommandCenter(app, { navigate: () => true }, { register() {} }, host, () => null);
+    const results = host.querySelector('.ui-command-results');
+    let rectReads = 0;
+    const rect = { top: 40, left: 12, right: 320, bottom: 84, width: 308, height: 44 };
+    cc.input.getBoundingClientRect = () => { rectReads++; return rect; };
+    try { await fn({ cc, results, reads: () => rectReads }); } finally { cc.destroy(); }
+  } finally {
+    globalThis.window = prev.window;
+    globalThis.document = prev.document;
+    globalThis.matchMedia = prev.matchMedia;
+    globalThis.__HEX_UI_ROOT__ = prev.root;
+  }
+}
+
+test('P1-3: typing keeps the previous omnibox results up (stale) instead of blanking them', async () => {
+  await withCommandCenter(async ({ cc, results }) => {
+    cc.input.focus();
+    assert.equal(results.hidden, false, 'focus opens the list');
+    const before = results.children.length;
+    assert.ok(before > 0);
+    cc.input.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {} });
+    assert.ok(cc.input.getAttribute('aria-activedescendant'), 'an option is active before typing');
+
+    cc.input.value = 'zz';
+    cc.input.dispatchEvent({ type: 'input' });
+    assert.equal(results.hidden, false, 'no blink: the list stays up while the new query is pending');
+    assert.equal(results.children.length, before);
+    assert.equal(results.dataset.stale, 'true');
+    assert.equal(results.getAttribute('aria-busy'), 'true');
+    assert.equal(cc.input.getAttribute('aria-activedescendant'), null, 'stale options are not active');
+    assert.equal(results.children.some((row) => row.classList.contains('active')), false);
+
+    // Arrow/Enter do not pick a stale option (Enter falls through to submit, which re-resolves).
+    let prevented = false;
+    cc.input.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() { prevented = true; } });
+    assert.equal(prevented, false);
+    assert.equal(cc.input.getAttribute('aria-activedescendant'), null);
+
+    // Escape still closes it.
+    cc.input.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {} });
+    assert.equal(results.hidden, true);
+    assert.equal(results.dataset.stale, undefined);
+  });
+});
+
+test('P1-3: the omnibox measures the input when the list opens, not on every refresh', async () => {
+  await withCommandCenter(async ({ cc, results, reads }) => {
+    cc.input.focus();
+    assert.equal(results.hidden, false);
+    assert.equal(reads(), 1, 'one measurement when the list opens');
+    assert.equal(results.style.getPropertyValue('--ui-omnibox-top'), '88px');
+    // Refreshes while open (here: back to the empty-query list, which renders synchronously).
+    for (let i = 0; i < 3; i++) {
+      cc.input.value = 'q';
+      cc.input.dispatchEvent({ type: 'input' });
+      cc.input.value = '';
+      cc.input.dispatchEvent({ type: 'input' });
+      assert.equal(results.hidden, false);
+      assert.equal(results.dataset.stale, undefined, 'a fresh render clears the stale mark');
+    }
+    assert.equal(reads(), 1, 'no layout read per keystroke/refresh while the list stays open');
+  });
+});
