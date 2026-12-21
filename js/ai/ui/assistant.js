@@ -42,6 +42,28 @@ function showTerm(...args) {
   });
 }
 
+function reportActionFailure(error) {
+  recordFallback('ai-assistant:action-failed');
+  console.error(error);
+  toast(pick('操作を完了できませんでした。もう一度試してください。', 'Could not complete the action. Try again.'));
+}
+
+// Panel imports have their own retry message. A method that fails after
+// loading still needs a handler at the UI boundary, even for a fire-and-forget tap.
+export function createAssistantActionHandlers(runAction, openTerm, onFailure = reportActionFailure) {
+  const invoke = async (operation, value) => {
+    try {
+      return await operation(value);
+    } catch (error) {
+      onFailure(error);
+    }
+  };
+  return {
+    onAction: (action) => invoke(runAction, action),
+    onTerm: (id) => invoke(openTerm, id),
+  };
+}
+
 const DOCK_MIN_WIDTH = 900;
 const SHEET_MIN_WIDTH = 600;
 const CONTEXT_STORE_KEYS = new Set([
@@ -94,7 +116,7 @@ export function installAssistant(app, ui) {
   /* Bound after the instance exists: an action may collapse the panel it was
      dispatched from, so the runner needs the finished assistant, not a half
      constructed one. */
-  let runAction = () => {};
+  let runAction = (_action) => {};
 
   const handlers = {
     onMode(mode) { session.setMode(mode); panel.update({ stick: false }); },
@@ -125,17 +147,16 @@ export function installAssistant(app, ui) {
       session.retry({ context, targetTurn: turn });
     },
     onFollowup(text) { ask(text); },
-    onTerm(id) { showTerm(app, id); },
-    onAction(action) { runAction(action); },
+    ...createAssistantActionHandlers((action) => runAction(action), (id) => showTerm(app, id)),
     onVerify(hypothesis) {
       ask(pick(`次の仮説を確かめてください: ${hypothesis.claim}`, `Verify this hypothesis: ${hypothesis.claim}`), { mode: 'agent' });
     },
     onContextTap() {
       const context = workbenchContext(app);
       if (context.function && context.function.addressValue != null) {
-        runAction({ kind: 'open-function', address: context.function.addressValue, target: context.function.address });
+        handlers.onAction({ kind: 'open-function', address: context.function.addressValue, target: context.function.address });
       } else if (context.selection && context.selection.addressValue != null) {
-        runAction({ kind: 'open-address', address: context.selection.addressValue, target: context.selection.address });
+        handlers.onAction({ kind: 'open-address', address: context.selection.addressValue, target: context.selection.address });
       }
     },
     contextLabel() {

@@ -25,3 +25,24 @@ test('showXrefs and showValueFlow handle a failed panels import with a toast', (
   assert.match(src, /const showValueFlow = \(\.\.\.args\) => withPanels\(/);
   assert.doesNotMatch(src, /panelsModule\(\)\.then\(\(panels\) => panels\.show/, 'no unguarded panel import left');
 });
+
+test('#10108: assistant clicks report panel errors once and remain usable for later actions', async () => {
+  const { createAssistantActionHandlers } = await import('../../js/ai/ui/assistant.js');
+  const failures = [];
+  const handlers = createAssistantActionHandlers(
+    async (action) => {
+      if (action.kind === 'open-function') return 'opened';
+      throw new Error(action.kind);
+    },
+    (id) => { throw new Error(id); },
+    (err) => failures.push(err.message),
+  );
+  await handlers.onAction({ kind: 'show-xrefs' });
+  await handlers.onAction({ kind: 'trace-value' });
+  await handlers.onTerm('term');
+  assert.equal(await handlers.onAction({ kind: 'open-function' }), 'opened');
+  assert.deepEqual(failures, ['show-xrefs', 'trace-value', 'term']);
+  const src = read('../../js/ai/ui/assistant.js');
+  assert.match(src, /\.\.\.createAssistantActionHandlers\(\(action\) => runAction\(action\), \(id\) => showTerm\(app, id\)\)/);
+  assert.match(src, /recordFallback\('ai-assistant:action-failed'\);[\s\S]*?toast\(pick\(/);
+});
