@@ -842,19 +842,41 @@ function jsLegacyTailAbiUnproven(model, opts) {
 // Nested helper decompiles inside the WASM bridge never touch these counters,
 // so measurement harnesses can attribute each top-level result exactly.
 export function decompile(model, opts = {}) {
+  const fast = tryDecompileFastPath(model, opts);
+  if (fast.result) return fast.result;
+  return decompileJsFallback(model, opts, fast.fallbackReason);
+}
+
+/**
+ * The first half of `decompile()`: the canonical snapshot or the WASM engine.
+ * Returns `{ result }` when one of them produced the final result, otherwise
+ * `{ result: null, fallbackReason }`; the caller then finishes with
+ * `decompileJsFallback(model, opts, fallbackReason)` on the same `model` and
+ * `opts` (possibly on another thread). `decompile()` is exactly these two
+ * calls, so splitting them never changes the output.
+ */
+export function tryDecompileFastPath(model, opts = {}) {
   const canonical = canonicalSnapshot(model);
   if (canonical) {
     recordFallback('decompile_result:canonical');
     const arch = detectModelArchitecture(model, opts);
     const result = withholdUnmodeledArm64SimdConversion(canonical, model?.instructions, arch);
-    return markUnprovenArm64WideReturn({ ...result, engine: 'canonical' },
-      opts.functionPrototype ?? model?.functionPrototype, arch);
+    return {
+      result: markUnprovenArm64WideReturn({ ...result, engine: 'canonical' },
+        opts.functionPrototype ?? model?.functionPrototype, arch),
+      fallbackReason: null,
+    };
   }
   const { result: wasmRes, fallbackReason } = tryWasmDecompile(model, opts);
   if (wasmRes) {
     recordWasmCall('decompile_result_wasm');
-    return { ...wasmRes, engine: 'wasm' };
+    return { result: { ...wasmRes, engine: 'wasm' }, fallbackReason: null };
   }
+  return { result: null, fallbackReason };
+}
+
+/** The second half of `decompile()`: the JS decompiler after the fast path declined. */
+export function decompileJsFallback(model, opts = {}, fallbackReason = null) {
   recordFallback('decompile_result:js');
   let jsRes;
   if (getEngineMode(opts) === 'js') {

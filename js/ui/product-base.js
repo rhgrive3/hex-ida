@@ -4254,9 +4254,20 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
 
       if (app.analysisQueries) {
-        const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
-        if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
-        const res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal });
+        // A slow decompile runs off the main thread, so background analysis
+        // can advance the snapshot meanwhile: re-read it and retry (bounded).
+        let res = null;
+        for (let attempt = 1; ; attempt++) {
+          const snapshot = await app.analysisQueries.snapshot({ signal: localSignal });
+          if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+          try {
+            res = await app.analysisQueries.decompile(snapshot, addr, { signal: localSignal });
+            break;
+          } catch (err) {
+            const stale = err?.name === 'AnalysisSnapshotStaleError' || err?.code === 'analysis-snapshot-stale';
+            if (!stale || attempt >= 3 || localSignal.aborted) throw err;
+          }
+        }
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
         if (res.completeness === 'unsupported' || !res.value) {
           const reason = res?.status?.reason || '';
