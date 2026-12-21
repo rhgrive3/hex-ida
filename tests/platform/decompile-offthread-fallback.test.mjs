@@ -237,3 +237,22 @@ test('the transferred result keeps every field the adapter publishes and drops o
   assert.equal(reduced.engine, 'js');
   structuredClone(reduced);
 });
+
+test('an idle fallback worker is released; a request in flight keeps it', async () => {
+  let release;
+  const client = fakeClient(() => new Promise((resolve) => { release = resolve; }));
+  setDecompileFallbackClientForTest(client, { idleReleaseMs: 20 });
+  try {
+    const symbols = symbolTable();
+    const pending = decompileOffThread(arm64Model(fallbackEntries), queryOpts(symbols), { offThreadFallback: { symbols } });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(client.disposed, 0, 'not released while a decompile is in flight');
+    release({ ok: true, value: { pseudocode: 'x', engine: 'js' } });
+    assert.equal((await pending).pseudocode, 'x');
+    assert.equal(client.disposed, 0);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(client.disposed, 1, 'released after the idle period');
+  } finally {
+    setDecompileFallbackClientForTest(null);
+  }
+});

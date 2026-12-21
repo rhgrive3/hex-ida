@@ -173,6 +173,10 @@ function normalizeSyncDecompileResult(out) {
 // ---------------------------------------------------------------------------
 
 const FALLBACK_WORKER_MAX_FILE_BYTES = 64 * 1024 * 1024;
+// The worker holds a second copy of the decompiler, the WASM engine and the
+// file bytes (and, until V8 collects it, the last decompile's garbage):
+// release it once fallbacks stop, so an idle iPad tab does not keep it.
+const FALLBACK_WORKER_IDLE_RELEASE_MS = 45_000;
 const FALLBACK_STATE_MISSING = 'decompile-fallback-state-missing';
 const INTERNAL_RESULT_FIELDS = new Set(DECOMPILE_INTERNAL_FIELDS);
 const INTERNAL_RESULT_FIELDS_KEPT = new Set(['engine', 'fallbackReason', 'loss_flags', 'reasons']);
@@ -190,11 +194,35 @@ const fallbackHost = {
   binaryBytes: null,
   binaryId: null,
   binarySeq: 0,
+  idleTimer: null,
+  inFlight: 0,
+  idleReleaseMs: FALLBACK_WORKER_IDLE_RELEASE_MS,
 };
 
+function clearFallbackIdleRelease() {
+  if (fallbackHost.idleTimer != null) {
+    clearTimeout(fallbackHost.idleTimer);
+    fallbackHost.idleTimer = null;
+  }
+}
+
+function scheduleFallbackIdleRelease() {
+  clearFallbackIdleRelease();
+  const client = fallbackHost.client;
+  if (!client || fallbackHost.inFlight > 0 || typeof setTimeout !== 'function') return;
+  fallbackHost.idleTimer = setTimeout(() => { // clock-ok: reclaims an idle worker; no decompile result depends on it
+    fallbackHost.idleTimer = null;
+    if (fallbackHost.client === client && fallbackHost.inFlight === 0) disposeFallbackClient(client);
+  }, fallbackHost.idleReleaseMs);
+  fallbackHost.idleTimer?.unref?.();
+}
+
 /** Test hook: replace (or reset with `null`) the client used for off-thread fallbacks. */
-export function setDecompileFallbackClientForTest(client) {
+export function setDecompileFallbackClientForTest(client, { idleReleaseMs = FALLBACK_WORKER_IDLE_RELEASE_MS } = {}) {
   const prev = fallbackHost.client;
+  clearFallbackIdleRelease();
+  fallbackHost.inFlight = 0;
+  fallbackHost.idleReleaseMs = idleReleaseMs;
   fallbackHost.client = client || null;
   fallbackHost.wasmModule = null;
   fallbackHost.wasmReady = null;
@@ -321,6 +349,8 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
   const notes = opts.notes != null ? notesSnapshot(opts.notes) : null;
   const hasNotesKey = Object.prototype.hasOwnProperty.call(opts, 'notes');
   let forceSymbols = false;
+  clearFallbackIdleRelease();
+  fallbackHost.inFlight++;
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       const client = fallbackClient();
@@ -394,11 +424,17 @@ async function decompileFallbackInWorker(model, opts, fallbackReason, rpcOpts, s
     if (err instanceof AbortError || signal?.aborted) throw err instanceof AbortError ? err : aborted();
     recordFallback('decompile:offthread_fallback_failed', err);
     return null;
+  } finally {
+    fallbackHost.inFlight = Math.max(0, fallbackHost.inFlight - 1);
+    scheduleFallbackIdleRelease();
   }
 }
 
 function disposeFallbackClient(client) {
-  if (fallbackHost.client === client) fallbackHost.client = null;
+  if (fallbackHost.client === client) {
+    fallbackHost.client = null;
+    clearFallbackIdleRelease();
+  }
   Promise.resolve(client.dispose?.()).catch(() => {
     recordFallback('decompile:offthread_worker_dispose_failed');
   });
