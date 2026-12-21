@@ -154,6 +154,17 @@ export function appendHighlighted(row, content, opts = {}) {
  * Advance the block-comment state over one line exactly as appendHighlighted
  * would, without building any nodes. Used for lines shown as plain text.
  */
+/* The provenance view's own answer to "is this name in the code on screen",
+   from its line texts (the folded preamble is plain text, with no tokens).
+   Keyed by the view's code element; see pseudocodeHasIdentifier. */
+const identifierCheckers = new WeakMap();
+
+/** true/false from the view that owns `codeEl`, or null when it has none. */
+export function codeElementHasIdentifier(codeEl, name) {
+  const check = codeEl ? identifierCheckers.get(codeEl) : undefined;
+  return typeof check === 'function' ? check(name) : null;
+}
+
 function advanceCommentState(content, commentState) {
   if (!commentState) return;
   let last = 0;
@@ -1354,10 +1365,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
     /* The lines on screen, folded preamble included (those rows are plain
        text, without per-name tokens), for the rename clash check. */
     let shownLines = [];
-    code._hasIdentifier = (name) => shownLines.some((line) => {
+    identifierCheckers.set(code, (name) => shownLines.some((line) => {
       const lineText = typeof line === 'string' ? line : line?.text;
       return typeof lineText === 'string' && codeTextHasIdentifier(lineText, name);
-    });
+    }));
     const menuPreludeToggle = uiButton('', {
       cls: 'ui-secondary-action',
       pressed: false,

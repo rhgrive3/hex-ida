@@ -58,6 +58,7 @@ import { uiRoot } from '../ui-root.js';
 import {
   createDecompilerProvenanceView, appendHighlighted, attachTokenHighlight,
   preludeLength, findSignatureLineIndex, codeTextHasIdentifier, isPseudocodeVarName,
+  codeElementHasIdentifier,
 } from './decompiler-provenance.js';
 
 
@@ -669,8 +670,9 @@ export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
 export function pseudocodeHasIdentifier(name, root = typeof document === 'undefined' ? null : document) {
   if (!root || !name) return false;
   for (const codeEl of root.querySelectorAll('.ui-pseudocode')) {
-    if (typeof codeEl._hasIdentifier === 'function') {
-      if (codeEl._hasIdentifier(name)) return true;
+    const known = codeElementHasIdentifier(codeEl, name);
+    if (known != null) {
+      if (known) return true;
       continue;
     }
     for (const tok of codeEl.querySelectorAll('[data-tok]')) {

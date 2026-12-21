@@ -167,7 +167,7 @@ function installFakeDom({ hoverNone = false } = {}) {
   };
 }
 
-const { createDecompilerProvenanceView } = await import('../../js/ui/decompiler-provenance.js');
+const { createDecompilerProvenanceView, codeElementHasIdentifier } = await import('../../js/ui/decompiler-provenance.js');
 const { menu, closeMenu, closeAllSheets } = await import('../../js/ui.js');
 const { tabs } = await import('../../js/ui/primitives.js');
 const { functionActionMenuItems, pseudocodeHasIdentifier } = await import('../../js/ui/product-base.js');
@@ -328,6 +328,10 @@ test('6. the rename clash check sees names declared only in the folded preamble'
     assert.equal(pseudocodeHasIdentifier('__hex_unk_ro_2001', host), false, 'whole identifiers only');
     assert.equal(pseudocodeHasIdentifier('quoted_name', host), false, 'not inside a string literal');
     assert.equal(pseudocodeHasIdentifier('commented_name', host), false, 'not inside a comment');
+    // The answer is kept off the element (no expando), keyed by it instead.
+    assert.equal(Object.hasOwn(view.code, '_hasIdentifier'), false);
+    assert.equal(codeElementHasIdentifier(view.code, 'a1'), true);
+    assert.equal(codeElementHasIdentifier(document.createElement('div'), 'a1'), null);
     ac.abort();
     view.destroy();
   } finally {
