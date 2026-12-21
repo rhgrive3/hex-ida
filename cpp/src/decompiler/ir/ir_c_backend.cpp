@@ -1118,7 +1118,10 @@ struct LoweringCtx {
         (value->type.ptr_depth > 0u || value->type.kind == CTYPE_PTR)) {
       value = integer_register_bits(value, pc, blk);
     }
-    return builder->make_cast(CType::u(width), value, pc, blk);
+    // #10114 (review 5005296136): ROR/EXTR #24 after CSEL X of 5
+    // or 2 needs a 64-bit left shift by 40. The plain ternary is int.
+    // See rotate and extract in test_arm64_select_roundtrip_native.
+    return required_cast(CType::u(width), value, pc, blk);
   }
 
   CExpr* build_folded_cmp_expr(const FoldedCmp& fc, uint64_t addr, uint32_t blk, uint32_t depth) const {

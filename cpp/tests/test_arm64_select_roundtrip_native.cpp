@@ -57,6 +57,12 @@ int main() {
     {"right", "return (a < b ? 5ULL : 2ULL) >> (s & 63);", false, "a,b,s"},
     {"signed_right", "return (a < b ? -5LL : -2LL) >> (s & 63);", true, "a,b,s"},
     {"word", "return (unsigned)(a < b) << (s & 31);", false, "a,b,s"},
+    // Keep the selection before the shift even at -O2. The empty asm
+    // preserves the value while preventing constant propagation.
+    {"rotate", R"(unsigned long long x = a < b ? 5 : 2;
+      __asm__("" : "+r"(x)); return (x << 40) | (x >> 24);)", false, "a,b"},
+    {"extract", R"(unsigned long long x = a < b ? 5 : 2, y = s;
+      __asm__("" : "+r"(x), "+r"(y)); return (x << 40) | (y >> 24);)", true, "a,b,s"},
     {"order", "return (unsigned)(a > b) - (unsigned)(a < b);", false, "a,b"},
     {"carry", "return a + b < a;", false, "a,b"},
     {"masked", "return (a & b) != 0;", true, "a,b"},
