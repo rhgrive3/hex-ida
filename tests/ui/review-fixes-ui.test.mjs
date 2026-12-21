@@ -349,7 +349,7 @@ test('7. stale omnibox rows look stale, leave with the focus, and are never disp
   const bails = refresh.match(/document\.activeElement !== input\)[^\n]*/g) || [];
   assert.equal(bails.length, 2);
   for (const bail of bails) assert.match(bail, /if \(resultsAreStale\(\)\) hideResults\(\); return;/);
-  assert.match(center, /input\.addEventListener\('blur', \(\) => \{ if \(resultsAreStale\(\)\) hideResults\(\); \}\);/);
+  assert.ok(center.includes("input.addEventListener('blur', hideResults);"));
 });
 
 test('8. search-code omnibox rows show their subtitle on the right', () => {

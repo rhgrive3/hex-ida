@@ -6839,7 +6839,10 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     scheduleDropdown();
   });
   input.addEventListener('focus', () => { scheduleDropdown(); });
-  input.addEventListener('blur', () => { if (resultsAreStale()) hideResults(); });
+  // Keep the selected row until submit, just as option clicks keep focus.
+  // Any other blur (including iPad Done) must clear even a fresh list.
+  go.addEventListener('mousedown', (event) => { event.preventDefault(); });
+  input.addEventListener('blur', hideResults);
   input.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape') {

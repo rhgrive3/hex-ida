@@ -492,6 +492,7 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
     await page.keyboard.press('/');
     check(`${browserName}/${viewportName}: slash focuses the command field without opening a legacy search sheet`, await page.evaluate(() => document.activeElement?.matches('.ui-global-command') && !document.querySelector('#overlays .sheet:not(.parked)')));
     await page.evaluate(() => document.activeElement?.blur());
+    check(`${browserName}/${viewportName}: leaving search clears the suggestions overlay`, await page.locator('#ui-command-results').isHidden() && await commandInput.getAttribute('aria-expanded') === 'false');
 
     await page.evaluate(() => window.__hexUi.router.navigate('/code'));
     await page.waitForTimeout(100);

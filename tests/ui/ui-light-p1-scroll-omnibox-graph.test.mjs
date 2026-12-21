@@ -398,6 +398,27 @@ async function withCommandCenter(fn) {
   }
 }
 
+test('#10108: leaving the command field dismisses both current and pending suggestions', async () => {
+  await withCommandCenter(async ({ cc, results }) => {
+    for (const pending of [false, true]) {
+      cc.input.value = '';
+      cc.input.focus();
+      assert.ok(!results.hidden && results.children.length > 0);
+      cc.input.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {} });
+      if (pending) {
+        cc.input.value = 'zz';
+        cc.input.dispatchEvent({ type: 'input' });
+        assert.equal(results.dataset.stale, 'true');
+      }
+      cc.input.blur();
+      assert.equal(results.hidden, true);
+      assert.equal(results.children.length, 0);
+      assert.equal(cc.input.getAttribute('aria-expanded'), 'false');
+      assert.equal(cc.input.getAttribute('aria-activedescendant'), null);
+    }
+  });
+});
+
 test('P1-3: typing keeps the previous omnibox results up (stale) instead of blanking them', async () => {
   await withCommandCenter(async ({ cc, results }) => {
     cc.input.focus();
