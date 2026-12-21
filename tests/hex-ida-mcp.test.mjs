@@ -1770,10 +1770,20 @@ it('REG-ELF-REL32-STRINGS: linked display uses validated string, input and calle
     assert.match(await view('report'), /scan\("word"\)/);
     const inferred = await call('decompile_function', { name:'_start', style:'ida' });
     if (inferred.completeness === 'partial') assert.ok(inferred.lossReasons.includes(inferred.reason));
+    assert.match(inferred.code, /passthrough\((?:0xFA|250)\)/i);
     assert.match(await view('_start'), /scan\(choose\(2\)\)/);
     assert.match(await view('passthrough'), /return a1;/);
     assert.doesNotMatch(await view('passthrough', 'raw'), /return a1;/);
     assert.doesNotMatch(await view('choose', 'raw'), /strings_[0-9a-f]+\[/);
+  });
+  // REG-ELF-RET-LOW (#10101). Same MOV and BL, but ADD consumes W1
+  // instead of W0. No evidence remains that the empty leaf takes X0.
+  const ignored = Buffer.from(bytes);
+  assert.equal(ignored.readUInt32LE(0x1c8), 0x0b208021);
+  ignored.writeUInt32LE(0x0b218021, 0x1c8);
+  await exerciseAarch64Mcp(ignored, async (_opened, call) => {
+    const caller = await call('decompile_function', { name:'_start', style:'ida' });
+    assert.match(caller.code, /passthrough\(\/\* arguments unknown \*\/\)/);
   });
   // An extra read beyond the first NUL needs the original backing address.
   const overread = Buffer.from(bytes);

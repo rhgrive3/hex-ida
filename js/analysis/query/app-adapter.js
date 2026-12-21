@@ -2,6 +2,7 @@ import { scopedAnalysisHost, scopedImmutableSourceIdentity } from './scoped-host
 import { analyzeFunctionCached, supportsArm64SemanticAnalysis } from '../../analyze.js';
 import { buildOverlay } from '../../narrate.js';
 import { decompile, extractArm64Words } from '../../decompile.js';
+import { signedLowReturnWidth } from '../../decompiler/linked-arm64-display.js';
 import { decompileOffThread } from '../../platform/decompile-rpc.js';
 import { irFor } from '../../ir.js';
 import { createCxxEvidenceProvider } from '../cxx/project.js';
@@ -2059,7 +2060,27 @@ export function createAppAnalysisQueryAdapter(app) {
         }
         if (mixed || (floats.size && (args.length || !leaf ||
             ![...floats].sort().every((n, i) => n === i)))) continue;
-        const arity = onlyRet ? 1 : args.length + floats.size;
+        // REG-ELF-RET-LOW (#10101): MOV W0,#250; BL empty; ADD W1,W1,W1,SXTB
+        // does not consume W0. A RET alone also fits void empty(void).
+        // The hint is per target, so require matching use at every site in
+        // this caller. preparedInputs still verifies the preceding X0 write.
+        let arity = args.length + floats.size;
+        if (onlyRet) {
+          let bits = 0;
+          for (const [index, call] of insns.entries()) {
+            if (call.callTarget !== target) continue;
+            if (typeof call.address !== 'bigint' || call.word >>> 26 !== 0x25) { bits = 0; break; }
+            const width = signedLowReturnWidth(offset => {
+              const pc = call.address + BigInt(offset) * 4n;
+              const next = insns[index + offset];
+              return next?.address === pc && !next.data && !next.unknownMnemonic && !next.parseError ? next.word : null;
+            });
+            if (!width || (bits && bits !== width)) { bits = 0; break; }
+            bits = width;
+          }
+          if (!bits) continue;
+          arity = 1;
+        }
         if ((arity || (leaf && written.has('x0') && !m.instructions.some(i => i.reads?.includes('sp')))) &&
             (!proto || proto.params?.length === arity)) {
           entries[target.toString()] = { arity, fp:floats.size !== 0 };

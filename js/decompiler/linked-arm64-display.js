@@ -56,6 +56,15 @@ export function displayStackSlots(code) {
   return rows.join('\n');
 }
 
+// REG-ELF-RET-LOW (#10101). Only skip scalar FMOV immediates, which
+// cannot clobber X0. The caller must bound word() to its own instructions.
+export function signedLowReturnWidth(word) {
+  let offset = 1;
+  while (offset <= 2 && (word(offset) & 0xffe01fe0) === 0x1e201000) ++offset;
+  const add = word(offset) & 0xfffffc00;
+  return add === 0x0b20a000 ? 16 : add === 0x0b208000 ? 8 : 0;
+}
+
 // REG-ELF-RET-LOW (#10101). RET preserves X0. A signed low-byte or
 // low-half use at *every indexed direct call* explains the observed ABI,
 // but cannot establish a source prototype. Keep the full register value.
@@ -74,12 +83,11 @@ export function displayRetX0(code, addr, name, functions, sites, word, target, c
     if (owners.length !== 1 || (caller == null
       ? !callers?.has(fn.start) : fn.start !== caller)) return code;
     if (word(site) >>> 26 !== 0x25 || target(site) !== addr) return code;
-    let pc = site + 4n;
-    // Scalar FMOV immediates cannot clobber X0.
-    for (let n = 0; n < 2 && (word(pc) & 0xffe01fe0) === 0x1e201000; ++n) pc += 4n;
-    const add = word(pc) & 0xfffffc00;
-    const width = add === 0x0b20a000 ? 16 : add === 0x0b208000 ? 8 : 0;
-    if (pc + 4n > fn.end || !width || (bits && bits !== width)) return code;
+    const width = signedLowReturnWidth(offset => {
+      const pc = site + BigInt(offset) * 4n;
+      return pc + 4n <= fn.end ? word(pc) : null;
+    });
+    if (!width || (bits && bits !== width)) return code;
     bits = width;
   }
   return code.slice(0, -empty.length-1) + 'uint64_t ' + name + '(uint64_t a1)\n{\n' +
