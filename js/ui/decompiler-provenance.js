@@ -1512,18 +1512,28 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (frag) code.append(frag);
         tokenHighlight?.refresh?.();
       };
+      // The rows are already on screen as plain text when the fold opens, so
+      // colour them in slices: a big data blob does not freeze the tap.
+      const PRELUDE_UPGRADE_LINES = 200;
+      let upgrading = false;
       upgradePrelude = () => {
-        if (renderEpoch !== renderSeq || !plainPrelude.length) return;
-        const pending = plainPrelude.splice(0);
+        if (upgrading || renderEpoch !== renderSeq || !plainPrelude.length) return;
+        upgrading = true;
         const state = { inBlockComment: false };
         const opts = { ...highlightOpts, isSig: false, commentState: state };
-        for (const { row, content, startsInComment, hasTail } of pending) {
-          row.replaceChildren();
-          state.inBlockComment = startsInComment;
-          appendHighlighted(row, content, opts);
-          if (hasTail) row.append(h('span', null, '\n'));
-        }
-        tokenHighlight?.refresh?.();
+        const step = () => {
+          if (renderEpoch !== renderSeq || options.signal?.aborted) { upgrading = false; return; }
+          for (const { row, content, startsInComment, hasTail } of plainPrelude.splice(0, PRELUDE_UPGRADE_LINES)) {
+            row.replaceChildren();
+            state.inBlockComment = startsInComment;
+            appendHighlighted(row, content, opts);
+            if (hasTail) row.append(h('span', null, '\n'));
+          }
+          if (plainPrelude.length) { setTimeout(step, 0); return; } // clock-ok: yields between highlight slices (UI only)
+          upgrading = false;
+          tokenHighlight?.refresh?.();
+        };
+        step();
       };
       let nextIdx = Math.min(activeLines.length, Math.max(INITIAL_SYNC_LINES, preludeShown ? 0 : activePrelude + INITIAL_SYNC_LINES));
       renderChunk(0, nextIdx);

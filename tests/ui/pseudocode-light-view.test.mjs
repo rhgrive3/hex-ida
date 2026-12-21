@@ -172,6 +172,34 @@ test('folded preamble is one text node per line, gets tokens and links only when
   }
 });
 
+test('a long folded data blob is coloured in slices after unfolding and ends identical', async () => {
+  const restore = installFakeDom();
+  try {
+    const blob = Array.from({ length: 450 }, (_, i) => ({ kind: 'decl', indent: 1, text: `0x${(i & 0xff).toString(16).padStart(2, '0')}, 0x01, 0x02, 0x03,` }));
+    const lines = [
+      { kind: 'decl', indent: 0, text: '_Alignas(16) static const uint8_t unk_200000[1800] = {' },
+      ...blob,
+      { kind: 'decl', indent: 0, text: '};' },
+      ...BODY,
+    ];
+    const full = lines.map(lineText).join('\n');
+    const view = createDecompilerProvenanceView({ value: { pseudocode: full, lines } }, { text: (ja) => ja, cleanView: false, idaStyle: false, lineNotes: false });
+    assert.match(view.foldBar.textContent, /関数前の定義（452 行）を表示/);
+    const prelude = view.code.querySelectorAll('.ui-pseudocode-line').filter((r) => r.classList.contains('prelude'));
+    assert.equal(prelude.length, 452);
+    assert.equal(prelude.reduce((n, r) => n + r.children.length, 0), 0);
+    view.foldBar.click();
+    // The first slice is coloured at once; the rest follows without blocking the tap.
+    assert.ok(prelude[0].children.length > 0);
+    assert.equal(prelude[451].children.length, 0);
+    for (let i = 0; i < 10 && prelude[451].children.length === 0; i++) await new Promise((r) => setTimeout(r, 0));
+    assert.ok(prelude.every((r) => r.children.length > 0), 'every preamble row is highlighted in the end');
+    assert.equal(view.code.textContent, full);
+  } finally {
+    restore();
+  }
+});
+
 test('code route releases the hidden screen DOM instead of keeping it mounted', () => {
   const src = fs.readFileSync(new URL('../../js/ui/product-base.js', import.meta.url), 'utf8');
   const codeBranch = src.slice(src.indexOf("if (route.route.id === 'code') {"), src.indexOf('return codeViewState(app);'));
