@@ -862,6 +862,20 @@ test('ARM64 EOR3 preserves both halves in the main semantic decompiler', () => {
   assert.match(live, /a3 \^ a1.*\^ a4/);
   const store = check([...loads, eor3, ['str q0, [x3]', 0x3d800060], ret]);
   assert.match(store, /\*\(uint128 \*\).*a4.* = vec_\d+;/);
+  // #10106: V views of 1, 2, 4 and 8 bytes are integer bit patterns.
+  // In particular, storing 1 through D0 must not produce the bits of 1.0.
+  for (const [view, bits, load, save] of [
+    ['b', 8, 0x3d400000, 0x3d000060], ['h', 16, 0x7d400000, 0x7d000060],
+    ['s', 32, 0xbd400000, 0xbd000060], ['d', 64, 0xfd400000, 0xfd000060],
+  ]) {
+    const narrow = check([
+      [`ldr ${view}0, [x0]`, load], [`ldr ${view}2, [x1]`, load + 34], [`ldr ${view}3, [x2]`, load + 67],
+      eor3, [`str ${view}0, [x3]`, save], ret,
+    ]);
+    assert.doesNotMatch(narrow, /double|float|__hex_f/);
+    assert.equal(narrow.split(`*(uint${bits} *)`).length - 1, 4, narrow);
+    assert.match(narrow, /a4.* = vec_\d+;/);
+  }
   assert.doesNotMatch(check([...loads, eor3, ...fold(0)]), /<<|>>/);
 });
 

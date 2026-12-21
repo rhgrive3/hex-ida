@@ -851,6 +851,43 @@ function addComparisonCarriers(ir, values, valuesById) {
   return byNodeId;
 }
 
+// REG-ARM64-EOR3 (#10106, expr-magic-division-evicted.test.mjs).
+// LDR S/D -> EOR3 -> STR S/D transports raw low bits. A numeric float
+// conversion on either side changes e.g. 0x00000001 into 0x3f800000.
+// Follow only explicit bit views. Arithmetic and FP conversions stop the walk.
+function markVectorBitMemory(instructions) {
+  function producer(value) {
+    const seen = new Set();
+    while (value?.def?.op === V1_OP.MOV && !seen.has(value) &&
+        [null, 'trunc', 'zext'].includes(value.def.sub) && value.def.args.length === 1) {
+      seen.add(value);
+      value = value.def.args[0]?.value;
+    }
+    return value?.def;
+  }
+  function vectorOperation(inst) {
+    return inst?.extra?.compatSource === 'arm64-simd-bits' ||
+      (inst?.op === V1_OP.BIN && inst.sub === 'xor' && inst.dst?.bits === 128 &&
+        inst.extra?.attributes?.machineEffects?.bundleMetadata?.mnemonic === 'eor3');
+  }
+  function mark(inst) {
+    if (![1, 2, 4, 8].includes(inst.extra?.size)) return;
+    inst.extra.float = false;
+    inst.extra.vectorBits = true;
+  }
+  for (const inst of instructions) {
+    if (vectorOperation(inst)) {
+      for (const arg of inst.args) {
+        const load = producer(arg.value);
+        if (load?.op === V1_OP.LOAD && load.dst?.machineType?.kind === 'bitvector') mark(load);
+      }
+    } else if (inst.op === V1_OP.STORE && inst.args.length === 1 &&
+        vectorOperation(producer(inst.args[0].value))) {
+      mark(inst);
+    }
+  }
+}
+
 /**
  * Semantic IR v2 -> legacy Semantic IR v1 compatibility projection.
  *
@@ -1109,26 +1146,7 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   }
   attachAbiProjectedArguments(projected, ir, valuesById, blockIndexById, options);
   finalizeLegacyProjection(projected, constantObserver, stateObserver);
-  if (vectorXor) {
-    // REG-ARM64-EOR3: LDR Dn can feed a bytewise EOR without any
-    // floating-point conversion. Track only transparent low-bit views.
-    for (const inst of projected.instructions) {
-      if (inst.extra?.compatSource !== 'arm64-simd-bits' || inst.sub !== 'xor') continue;
-      for (const arg of inst.args) {
-        let src = arg.value;
-        const views = new Set();
-        while (src?.def?.op === V1_OP.MOV && src.bits >= 64 && !views.has(src) &&
-            [null, 'trunc', 'zext'].includes(src.def.sub) && src.def.args.length === 1) {
-          views.add(src);
-          src = src.def.args[0]?.value;
-        }
-        if (src?.def?.op === V1_OP.LOAD && src.bits === 64 && src.machineType?.kind === 'bitvector') {
-          src.def.extra.float = false;
-          src.def.extra.vectorBits = true;
-        }
-      }
-    }
-  }
+  if (vectorXor) markVectorBitMemory(projected.instructions);
   populateLegacyArguments(projected);
   projected.memorySafety = memorySafetySummary(projected);
   // `defUse` is deliberately not attached: the def-use index is the projected

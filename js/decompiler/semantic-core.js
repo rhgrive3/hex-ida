@@ -1754,7 +1754,9 @@ function cppMemberTypeSuffix(base, offset, ctx) {
 }
 
 export function memoryElementType(inst, sizeBytes, types = null) {
-  if (inst?.extra?.vectorBits && sizeBytes === 8) return 'uint64';
+  // REG-ARM64-EOR3 (#10106): STR S0/D0 of integer vector bits must
+  // truncate to the memory width without converting the value to float.
+  if (inst?.extra?.vectorBits && [1, 2, 4, 8].includes(sizeBytes)) return `uint${sizeBytes * 8}`;
   const raw = Number(sizeBytes || 0);
   const bytes = (raw === 1 || raw === 2 || raw === 4 || raw === 8 || raw === 16) ? raw : 8;
   const val = inst?.op === OP.STORE ? inst?.args?.[0]?.value : inst?.dst;
