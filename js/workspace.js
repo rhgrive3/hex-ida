@@ -743,7 +743,9 @@ export class ProductWorkspace{
     const saved=await this._loadLocal(nextIdentity);
     // The AI assistant installs lazily; its session store must exist before
     // saved investigation sessions are registered below.
-    if(saved&&!this.app?.aiRuntime&&this.app?.aiRuntimeReady)await this.app.aiRuntimeReady;
+    // A failed assistant install must not fail the restore: the sessions are
+    // then skipped, the rest of the project is still applied.
+    if(saved&&!this.app?.aiRuntime&&this.app?.aiRuntimeReady)await Promise.resolve(this.app.aiRuntimeReady).catch((error)=>{ recordFallback('workspace:ai-runtime-ready'); console.error(error); return null; });
     if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     this.identity=nextIdentity;
     this.project=null;

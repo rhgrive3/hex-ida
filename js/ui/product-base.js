@@ -5893,7 +5893,7 @@ function installAddressBar(app, router, addrbar) {
   // "Find by" with no sign that more controls follow. Mark the bar while
   // content is hidden past its right edge so CSS can fade that edge.
   addrbar.append(pseudo, addrXrefs, patchHere, patchList, search);
-  const { sync: syncAddrbarOverflow, detach: detachAddrbarOverflow, tracksContent: addrbarOverflowTracksContent } = bindAddrbarOverflow(addrbar);
+  const { sync: syncAddrbarOverflow, detach: detachAddrbarOverflow, observe: observeAddrbarChild, tracksContent: addrbarOverflowTracksContent } = bindAddrbarOverflow(addrbar);
   detachFns.push(detachAddrbarOverflow);
 
   const refreshLanguage = () => {
@@ -5992,6 +5992,10 @@ function installAddressBar(app, router, addrbar) {
     if (inBar && modeSwitch.parentNode !== modes) {
       modes.append(modeSwitch, explainBtn);
       addrbar.append(modes);
+      // Appended after bindAddrbarOverflow: watch it too, or a change of its
+      // width (language, 解説 state) would leave the overflow mark stale
+      // while update() relies on tracksContent (REG-UI-ADDRBAR-OVERFLOW).
+      observeAddrbarChild(modes);
     } else if (!inBar && modeSwitch.parentNode === modes) {
       modeToolbar.insertBefore(modeSwitch, modeHome);
       modeToolbar.insertBefore(explainBtn, modeHome);
@@ -6053,21 +6057,23 @@ export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, w
   };
   const cleanups = [];
   // True when a ResizeObserver watches the bar and its children, so a caller
-  // that only changes a child's text need not re-measure (see update()).
+  // that only changes a child's text need not re-measure (see update()). A
+  // child appended later must be passed to observe() to keep that true.
   let tracksContent = false;
+  let ro = null;
   if (addrbar) {
     addrbar.addEventListener?.('scroll', sync, { passive: true });
     cleanups.push(() => addrbar.removeEventListener?.('scroll', sync));
     const RO = ResizeObserverImpl !== undefined ? ResizeObserverImpl : (typeof ResizeObserver === 'function' ? ResizeObserver : null);
     const targetWin = win !== undefined ? win : (typeof window !== 'undefined' ? window : null);
     if (typeof RO === 'function') {
-      const ro = new RO(() => sync());
+      ro = new RO(() => sync());
       ro.observe(addrbar);
       // Children too: a pill that appears, hides or changes label alters the
       // scroll width without resizing the bar itself.
       for (const child of Array.from(addrbar.children || [])) ro.observe(child);
       tracksContent = true;
-      cleanups.push(() => ro.disconnect());
+      cleanups.push(() => { ro.disconnect(); ro = null; });
     } else if (targetWin && typeof targetWin.addEventListener === 'function') {
       targetWin.addEventListener('resize', sync);
       cleanups.push(() => targetWin.removeEventListener?.('resize', sync));
@@ -6078,7 +6084,12 @@ export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, w
     cleanups.length = 0;
     if (addrbar?.dataset) delete addrbar.dataset.overflowEnd;
   };
-  return { sync, detach, tracksContent };
+  const observe = (child) => {
+    if (!ro || !child) return;
+    ro.observe(child);
+    sync();
+  };
+  return { sync, detach, observe, tracksContent };
 }
 
 export function addrbarHidesContentAtEnd(el) {
@@ -7885,6 +7896,9 @@ export function installProductUI(app, { beforeStart } = {}) {
   // app.aiRuntimeReady lets the project restore wait for app.aiRuntime.
   let destroyed = false;
   let undockLauncher = () => {};
+  // Never rejects: a failed import or install (installAssistant,
+  // dockLauncherOnTouch) resolves to null, so the project restore and the
+  // ai.* actions that wait for it go on without the assistant.
   const assistantReady = import('../ai/ui/assistant.js').then((module) => {
     if (destroyed) return null;
     assistant = module.installAssistant(app, { router, actions });
@@ -7892,7 +7906,7 @@ export function installProductUI(app, { beforeStart } = {}) {
     // it joins the navigation instead of floating over the code.
     undockLauncher = dockLauncherOnTouch(nav);
     return assistant;
-  }, (error) => {
+  }).catch((error) => {
     recordFallback('product-base:assistant-import');
     console.error(error);
     return null;

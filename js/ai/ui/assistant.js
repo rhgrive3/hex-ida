@@ -10,6 +10,7 @@
  */
 import { pick, isJa } from '../../i18n.js';
 import { toast } from '../../ui.js';
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { AiSession } from './session.js';
 import { createPanel } from './panel.js';
 import { createLauncher } from './launcher.js';
@@ -31,7 +32,14 @@ function showTerm(...args) {
     _panelsPromise = null;
     throw err;
   });
-  return panels.then((module) => module.showTerm(...args));
+  return panels.then((module) => module.showTerm(...args), (err) => {
+    // Only the lazy import can fail here (offline, a stale deploy): say so
+    // instead of leaving an unhandled rejection behind a tap that did nothing.
+    recordFallback('ai-assistant:panels-import');
+    console.error(err);
+    toast(pick('説明を開けませんでした。再読み込みしてからもう一度試してください。', 'Could not open the explanation. Reload the page and try again.'));
+    return null;
+  });
 }
 
 const DOCK_MIN_WIDTH = 900;

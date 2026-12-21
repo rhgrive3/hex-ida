@@ -8,6 +8,7 @@
  * code for is not an answer.
  */
 import { toast } from '../../ui.js';
+import { recordFallback } from '../../core/wasm-telemetry.js';
 import { pick } from '../../i18n.js';
 import { showDebugger, showPatchEditor } from '../../tools.js';
 
@@ -20,8 +21,19 @@ function panelsModule() {
     throw err;
   });
 }
-const showXrefs = (...args) => panelsModule().then((panels) => panels.showXrefs(...args));
-const showValueFlow = (...args) => panelsModule().then((panels) => panels.showValueFlow(...args));
+// Only a failed lazy import is handled here (offline, a stale deploy): the
+// tap gets a toast instead of an unhandled rejection. Errors of the panel
+// itself still reach the caller.
+function withPanels(use) {
+  return panelsModule().then(use, (err) => {
+    recordFallback('ai-actions:panels-import');
+    console.error(err);
+    toast(pick('画面を開けませんでした。再読み込みしてからもう一度試してください。', 'Could not open that view. Reload the page and try again.'));
+    return null;
+  });
+}
+const showXrefs = (...args) => withPanels((panels) => panels.showXrefs(...args));
+const showValueFlow = (...args) => withPanels((panels) => panels.showValueFlow(...args));
 
 function narrow() {
   return typeof window !== 'undefined' && window.innerWidth < 900;
