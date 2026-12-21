@@ -81,3 +81,79 @@ test('strings list shows non-text code points as escapes and flags mostly-binary
   assert.deepEqual(visibleStringText('hello %s\n'), { text: 'hello %s\\n', suspicious: false });
   assert.deepEqual(visibleStringText('ステージ選択'), { text: 'ステージ選択', suspicious: false });
 });
+
+test('pseudo-C global names resolve to their data address', async () => {
+  const { resolveGlobalTokenAddress } = await import('../../js/ui/product-base.js');
+  assert.equal(resolveGlobalTokenAddress({}, 'dword_22045C'), 0x22045cn);
+  assert.equal(resolveGlobalTokenAddress({}, 'off_10'), 0x10n);
+  assert.equal(resolveGlobalTokenAddress({}, 'not a name'), null);
+  assert.equal(resolveGlobalTokenAddress({}, ''), null);
+});
+
+test('pseudo-C string literals resolve to one string address, ambiguous ones do not', async () => {
+  const { resolveStringLiteralAddress } = await import('../../js/ui/product-base.js');
+  const app = {
+    stringIndex: [
+      { addr: 0x548n, text: 'Hello from the sample binary!' },
+      { addr: 0x600n, text: 'line\n' },
+      { addr: 0x700n, text: 'dup' },
+      { addr: 0x710n, text: 'dup' },
+    ],
+  };
+  assert.equal(resolveStringLiteralAddress(app, '"Hello from the sample binary!"'), 0x548n);
+  assert.equal(resolveStringLiteralAddress(app, '"line\\n"'), 0x600n);
+  assert.equal(resolveStringLiteralAddress(app, '"dup"'), null);
+  assert.equal(resolveStringLiteralAddress(app, '"missing"'), null);
+  assert.equal(resolveStringLiteralAddress({}, '"Hello from the sample binary!"'), null);
+});
+
+test('string literal addresses are read from the forms the decompiler passes', async () => {
+  const { literalAddressFromRaw } = await import('../../js/ui/decompiler-provenance.js');
+  assert.equal(literalAddressFromRaw('0x100000548'), 0x100000548n);
+  assert.equal(literalAddressFromRaw('&global_548'), 0x548n);
+  assert.equal(literalAddressFromRaw('global_548'), 0x548n);
+  assert.equal(literalAddressFromRaw('0x548ULL'), 0x548n);
+  assert.equal(literalAddressFromRaw('v1'), null);
+});
+
+test('touch long press opens the menu, ignores the mouse and a moving finger', async () => {
+  const { attachTouchLongPress } = await import('../../js/ui/primitives.js');
+  const el = new EventTarget();
+  const pointer = (type, init) => Object.assign(new Event(type, { bubbles: true, cancelable: true }), { isPrimary: true, ...init });
+  const fired = [];
+  const detach = attachTouchLongPress(el, (event) => fired.push(event), { ms: 20 });
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  el.dispatchEvent(pointer('pointerdown', { pointerType: 'mouse', clientX: 1, clientY: 1 }));
+  await wait(40);
+  assert.equal(fired.length, 0, 'mouse uses the normal right-click menu');
+
+  el.dispatchEvent(pointer('pointerdown', { pointerType: 'touch', clientX: 10, clientY: 10 }));
+  el.dispatchEvent(pointer('pointermove', { pointerType: 'touch', clientX: 40, clientY: 10 }));
+  await wait(40);
+  assert.equal(fired.length, 0, 'a scroll is not a long press');
+
+  el.dispatchEvent(pointer('pointerdown', { pointerType: 'touch', clientX: 10, clientY: 12 }));
+  el.dispatchEvent(pointer('pointerup', { pointerType: 'touch' }));
+  await wait(40);
+  assert.equal(fired.length, 0, 'a tap is not a long press');
+
+  el.dispatchEvent(pointer('pointerdown', { pointerType: 'touch', clientX: 10, clientY: 12 }));
+  await wait(40);
+  assert.equal(fired.length, 1);
+  assert.equal(fired[0].clientX, 10);
+  assert.equal(fired[0].touchLongPress, true);
+
+  // A native contextmenu right after (Android) must not open a second menu.
+  const native = new Event('contextmenu', { bubbles: true, cancelable: true });
+  el.dispatchEvent(native);
+  assert.equal(native.defaultPrevented, true);
+  const forwarded = Object.assign(new Event('contextmenu', { bubbles: true, cancelable: true }), { touchLongPress: true });
+  el.dispatchEvent(forwarded);
+  assert.equal(forwarded.defaultPrevented, false, 'a forwarded long press is not swallowed');
+
+  detach();
+  el.dispatchEvent(pointer('pointerdown', { pointerType: 'touch', clientX: 10, clientY: 12 }));
+  await wait(40);
+  assert.equal(fired.length, 1, 'detach removes the listeners');
+});

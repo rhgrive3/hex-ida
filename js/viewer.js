@@ -1273,6 +1273,9 @@ export class CodeViewer {
           try{const symName=this.symbols?.nameAt?.(BigInt(rawAddr))||'';if(symName)s.title=symName;}catch { recordFallback('viewer:catch_L1035'); }
         }
         s.textContent=m[1];
+        // Show the target's name next to its address ("bl #0x10d80 strlen").
+        // It used to be only a hover title, which a touch screen never shows.
+        if(isTarget&&s.title){const n=document.createElement('span');n.className='tok-target-name';n.textContent=' '+s.title;s.appendChild(n);}
       }else{
         const reg=m[2].toLowerCase();
         s.className=this.highlightedReg&&this.highlightedReg===reg?'tok-reg tok-hit':'tok-reg';

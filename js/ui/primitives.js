@@ -734,3 +734,71 @@ export function visibleStringText(value) {
   const total = [...raw].length || 1;
   return { text: out, suspicious: bad > 0 && bad * 2 >= total };
 }
+
+/* Long press for touch and pen. iPad Safari never sends `contextmenu` for a
+   long press, so menus that only listened for it (pseudo-C variables,
+   globals and functions) could not be reached on an iPad. Calls
+   onLongPress({ target, clientX, clientY, preventDefault }) after `ms`
+   without moving, then swallows the click that the release would cause.
+   Mouse input is left to the normal right-click `contextmenu`. Returns a
+   function that removes the listeners. */
+export function attachTouchLongPress(el, onLongPress, { ms = 500, slop = 10 } = {}) {
+  if (!el || typeof el.addEventListener !== 'function' || typeof onLongPress !== 'function') return () => {};
+  let timer = 0;
+  let start = null;
+  let firedAt = 0;
+  const cancel = () => { if (timer) clearTimeout(timer); timer = 0; start = null; };
+  const onDown = (event) => {
+    if (event.pointerType === 'mouse' || event.isPrimary === false) return;
+    cancel();
+    start = { x: event.clientX, y: event.clientY, target: event.target };
+    timer = setTimeout(() => {
+      timer = 0;
+      if (!start) return;
+      firedAt = Date.now();
+      const fired = start;
+      start = null;
+      // The release's click lands on whatever is under the finger after the
+      // menu opened (its backdrop), so swallow it at the document level.
+      if (typeof document !== 'undefined') {
+        const swallow = (event) => {
+          document.removeEventListener('click', swallow, true);
+          if (Date.now() - firedAt < 800) { event.preventDefault(); event.stopPropagation(); }
+        };
+        document.addEventListener('click', swallow, true);
+        setTimeout(() => document.removeEventListener('click', swallow, true), 800);
+      }
+      onLongPress({ target: fired.target, clientX: fired.x, clientY: fired.y, preventDefault() {}, touchLongPress: true });
+    }, ms);
+  };
+  const onMove = (event) => {
+    if (!start) return;
+    if (Math.abs(event.clientX - start.x) > slop || Math.abs(event.clientY - start.y) > slop) cancel();
+  };
+  // Android Chrome sends its own contextmenu for a long press. If it comes
+  // first, let it open the menu and drop our timer; if ours already fired,
+  // swallow the native one so the menu does not open twice. A contextmenu
+  // that the long-press handler dispatches itself (marked touchLongPress)
+  // passes through.
+  const onContextMenu = (event) => {
+    if (event.touchLongPress) return;
+    if (start) { cancel(); return; }
+    if (firedAt && Date.now() - firedAt < 1000) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+  el.addEventListener('pointerdown', onDown, { passive: true });
+  el.addEventListener('pointermove', onMove, { passive: true });
+  el.addEventListener('pointerup', cancel, { passive: true });
+  el.addEventListener('pointercancel', cancel, { passive: true });
+  el.addEventListener('contextmenu', onContextMenu, true);
+  return () => {
+    cancel();
+    el.removeEventListener('pointerdown', onDown);
+    el.removeEventListener('pointermove', onMove);
+    el.removeEventListener('pointerup', cancel);
+    el.removeEventListener('pointercancel', cancel);
+    el.removeEventListener('contextmenu', onContextMenu, true);
+  };
+}

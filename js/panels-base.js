@@ -10,6 +10,7 @@
  * どれも store を読んで app を呼び返すだけで、worker や Capstone には触らない。
  */
 import { recordFallback } from './core/wasm-telemetry.js';
+import { attachTouchLongPress } from './ui/primitives.js';
 import { regionContainingAddress, isUnmappedFileRegion, fileBackedRegionForAddress, regionHasFileBackedBytesAt } from './binary/region-lookup.js';
 import {
   Sheet, el, button, list, groupRow, kvRow, tapRow, toast, copyText, alertDialog, menu,
@@ -773,12 +774,15 @@ export function showStrings(app) {
         });
         /* 長押しで「この文字列を使っているのはどこか」を AI に回せる。
            一覧の見た目は変えない。 */
-        row.addEventListener('contextmenu', (event) => {
+        const openStringMenu = (event) => {
           const assistant = typeof window !== 'undefined' ? window.__hexAi : null;
           if (!assistant) return;
           event.preventDefault();
           menu(stringAiItems(assistant, { text: s.text, address: s.addr }), event.clientX, event.clientY);
-        });
+        };
+        row.addEventListener('contextmenu', openStringMenu);
+        // iPad Safari sends no contextmenu for a long press.
+        attachTouchLongPress(row, openStringMenu);
         frag.append(row);
       }
       results.append(frag);

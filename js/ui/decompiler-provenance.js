@@ -5,6 +5,7 @@ import { decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
+import { cStringLiteral } from '../decompiler/string-literals.js';
 import { h, uiButton } from './primitives.js';
 
 const EMPTY = Object.freeze([]);
@@ -30,7 +31,7 @@ const CMT_ADDR_RE = /^(\/\*\s*(?:block|entry|case)\s+)(0x[0-9a-fA-F]+)(\s*\*\/)$
 
 /** @param {any} row @param {any} content @param {any} [opts] */
 export function appendHighlighted(row, content, opts = {}) {
-  const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
+  const { isSig = false, resolveCallee = null, onOpenCallee = null, onOpenAddress = null, onBookmarkAddress = null, resolveString = null, onOpenString = null, text = null, commentState = null } = (opts && typeof opts === 'object') ? opts : {};
   const txt = typeof text === 'function' ? text : ((_ja, en) => en);
   let last = 0;
   if (commentState?.inBlockComment) {
@@ -111,6 +112,25 @@ export function appendHighlighted(row, content, opts = {}) {
             event.stopPropagation();
             onOpenCallee(addr, tokenText);
           }
+        });
+        row.append(link);
+        last = match.index + tokenText.length;
+        continue;
+      }
+    }
+    if (cls === 'tok-str' && typeof resolveString === 'function' && typeof onOpenString === 'function') {
+      let strAddr = null;
+      try { strAddr = resolveString(tokenText); } catch { strAddr = null; }
+      if (strAddr != null) {
+        const link = h('span', 'tok-str tok-str-link', tokenText);
+        link.tabIndex = 0;
+        link.setAttribute('role', 'link');
+        link.setAttribute('data-str-addr', '0x' + strAddr.toString(16));
+        link.title = txt(`この文字列（0x${strAddr.toString(16)}）を開く`, `Open this string (0x${strAddr.toString(16)})`);
+        const open = (event) => { event.stopPropagation(); onOpenString(strAddr, tokenText); };
+        link.addEventListener('click', open);
+        link.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); open(event); }
         });
         row.append(link);
         last = match.index + tokenText.length;
@@ -595,6 +615,16 @@ export function createDecompilerNavigation(query, opts = {}) {
  * lines; a wrapped display never changes the canonical line/entity mapping.
  */
 let provenanceViewSeq = 0;
+
+// The address text that idaStyleLines hands to stringAt (0x…, global_…,
+// &global_…, with an optional integer suffix) as a BigInt, or null.
+export function literalAddressFromRaw(raw) {
+  if (typeof raw === 'bigint') return raw;
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+  const cleaned = String(raw ?? '').trim().replace(/^&\s*/, '').replace(/^global_/, '0x').replace(/[uUlL]+$/, '');
+  if (!/^0[xX][0-9A-Fa-f]+$/.test(cleaned)) return null;
+  try { return BigInt(cleaned); } catch { return null; }
+}
 
 export function createDecompilerProvenanceView(query, options = {}) {
   options = (options && typeof options === 'object') ? options : {};
@@ -1099,8 +1129,22 @@ export function createDecompilerProvenanceView(query, options = {}) {
     ariaLabel: text('次の一致', 'Next occurrence'),
     onClick: () => tokenHighlight?.next(),
   });
-  tokNav.append(tokCount, tokPrev, tokNext);
+  const tokActions = h('span', 'ui-tok-actions');
+  tokNav.append(tokCount, tokPrev, tokNext, tokActions);
   controls.append(tokNav);
+  const syncTokActions = (token) => {
+    tokActions.replaceChildren();
+    if (!token || typeof options.tokenActions !== 'function') return;
+    let actions = null;
+    try { actions = options.tokenActions(token); } catch { actions = null; }
+    if (!Array.isArray(actions)) return;
+    for (const act of actions) {
+      if (!act || typeof act.onClick !== 'function') continue;
+      const btn = uiButton(act.label, { cls: 'ui-secondary-action', onClick: () => act.onClick() });
+      if (act.title) { btn.title = act.title; btn.setAttribute('aria-label', act.title); }
+      tokActions.append(btn);
+    }
+  };
 
   let setStringAtImpl = null;
   let destroyed = false;
@@ -1132,7 +1176,20 @@ export function createDecompilerProvenanceView(query, options = {}) {
     const baseClean = Array.isArray(cleanedResult?.lines) ? cleanedResult.lines : indexedRaw;
     let stringAt = typeof options.stringAt === 'function' ? options.stringAt : null;
     const symbolFor = typeof options.symbolFor === 'function' ? options.symbolFor : null;
-    let cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt, symbolFor }).lines;
+    // Remember which address each string literal in the view came from, so a
+    // tap on the literal can open that string. The output itself is unchanged.
+    const literalAddr = new Map();
+    const recordingStringAt = (fn) => (fn ? (raw) => {
+      const value = fn(raw);
+      if (value != null) {
+        const big = literalAddressFromRaw(raw);
+        if (big != null) {
+          try { literalAddr.set(cStringLiteral(String(value)), big); } catch { recordFallback('decompiler-provenance:literal-addr'); }
+        }
+      }
+      return value;
+    } : null);
+    let cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines;
     let cleanViewOn = options.cleanView !== false;
     // The line-by-line view reads best with a short note per line; follow the
     // view until the reader decides for themselves.
@@ -1233,7 +1290,8 @@ export function createDecompilerProvenanceView(query, options = {}) {
       const prevAddr = currentSelectedAddr;
       stringAt = fn;
       noteCache.clear();
-      cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt, symbolFor }).lines;
+      literalAddr.clear();
+      cleanLines = options.idaStyle === false ? baseClean : idaStyleLines(baseClean, { hideCompilePrelude: false, stringAt: recordingStringAt(stringAt), symbolFor }).lines;
       renderActiveLines();
       if (prevAddr != null) {
         if (navigation.available) void select(() => navigation.selectOrigin('addr', prevAddr));
@@ -1330,6 +1388,14 @@ export function createDecompilerProvenanceView(query, options = {}) {
             : null,
           onBookmarkAddress: typeof options.onBookmarkAddress === 'function'
             ? (address) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onBookmarkAddress(address); }
+            : null,
+          resolveString: (literal) => {
+            const known = literalAddr.get(literal);
+            if (known != null) return known;
+            try { return typeof options.resolveStringLiteral === 'function' ? options.resolveStringLiteral(literal) : null; } catch { return null; }
+          },
+          onOpenString: typeof options.onOpenString === 'function'
+            ? (address, literal) => { if (!options.signal?.aborted && options.isCurrent?.() !== false) options.onOpenString(address, literal); }
             : null,
         });
         if (notesOn && index >= activePrelude) {
@@ -1430,11 +1496,13 @@ export function createDecompilerProvenanceView(query, options = {}) {
             tokNav.hidden = true;
             tokCount.textContent = '';
             tokCount.title = '';
+            syncTokActions(null);
             return;
           }
           tokNav.hidden = false;
           tokCount.textContent = `${index + 1}/${count}`;
           tokCount.title = token;
+          syncTokActions(token);
         },
       });
     };

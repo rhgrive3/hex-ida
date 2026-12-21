@@ -706,7 +706,8 @@
 
 .product-ui-ready .ui-pseudocode .tok-pp { color: #c792ea; }
 .product-ui-ready .ui-pseudocode .tok-internal { opacity: 0.55; font-style: italic; }
-.product-ui-ready .ui-pseudocode .tok-fn-link {
+.product-ui-ready .ui-pseudocode .tok-fn-link,
+.product-ui-ready .ui-pseudocode .tok-str-link {
   cursor: pointer;
   text-decoration: underline;
   text-decoration-style: dotted;
@@ -717,6 +718,8 @@
   color: #cfe3ff;
   text-decoration-style: solid;
 }
+.product-ui-ready .ui-pseudocode .tok-str-link:hover,
+.product-ui-ready .ui-pseudocode .tok-str-link:focus-visible { text-decoration-style: solid; }
 .product-ui-ready .ui-pseudocode-line.is-sig { font-weight: 700; }
 .product-ui-ready .ui-pseudocode-line.is-decl { opacity: 0.92; }
 .product-ui-ready .ui-pseudocode-line.is-decl-last { padding-bottom: 4px; }
@@ -1875,3 +1878,14 @@
   gap: 4px;
 }
 .product-ui-ready .ui-segmented > .ui-seg { min-width: 64px; }
+
+/* Name of a branch target shown after its address in assembly (bl #0x… strlen). */
+.rows .row .tok-target .tok-target-name {
+  color: var(--ui-accent-strong, inherit);
+  font-weight: 600;
+}
+
+/* Long press on a name in pseudo-C opens its menu on iPad; keep Safari's
+   own callout from covering it. Text selection on the rest of the code is
+   unchanged. */
+.product-ui-ready .ui-pseudocode [data-tok] { -webkit-touch-callout: none; }

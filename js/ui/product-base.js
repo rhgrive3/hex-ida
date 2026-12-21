@@ -8,7 +8,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
+  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
@@ -26,6 +26,7 @@ import { compileGoal } from '../goalc.js';
 import { decompile, decompiledText } from '../decompile.js';
 import { formatCleanViewLines } from '../decompiler/clean-view.js';
 import { idaStyleLines } from '../decompiler/ida-style.js';
+import { cStringLiteral } from '../decompiler/string-literals.js';
 import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from '../graphview.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
@@ -625,6 +626,10 @@ export function resolvePseudocodeTokenTarget(app, funcAddr, explicitEl = null) {
     const fnName = functionName(app, funcAddr);
     if (fnName && tokName === fnName) {
       return { kind: 'function', va: funcAddr, name: tokName };
+    }
+    if (!tokEl.closest?.('.ui-pseudocode-line.is-sig')) {
+      const globalAddr = resolveGlobalTokenAddress(app, tokName);
+      if (globalAddr != null) return { kind: 'global', va: globalAddr, name: tokName };
     }
     const varKey = resolveVarKeyFromNotes(app, funcAddr, tokName);
     const isParam = Boolean(tokEl.closest?.('.ui-pseudocode-line.is-sig'));
@@ -3402,6 +3407,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     const pseudoEl = event.target?.closest?.('.ui-pseudocode');
     if (!pseudoEl || !content.contains(pseudoEl)) return;
     if (event.target?.closest?.('.tok-addr-link')) return;
+    const strLink = event.target?.closest?.('.tok-str-link');
+    if (strLink) {
+      let strVa = null;
+      try { strVa = BigInt(strLink.getAttribute('data-str-addr')); } catch { strVa = null; }
+      if (strVa == null) return;
+      event.preventDefault();
+      menu([
+        { label: text('この文字列を開く', 'Open this string'), action: () => { openGlobalData(app, router, strVa, strLink.textContent || ''); } },
+        { label: text('この文字列の参照元を見る (X)', 'Show where this string is used (X)'), action: () => requireFile(app, () => showXrefs(app, strVa)) },
+      ], event.clientX, event.clientY);
+      return;
+    }
     const tokTarget = resolvePseudocodeTokenTarget(app, addr, event.target);
     if (!tokTarget) return;
     event.preventDefault();
@@ -3409,6 +3426,12 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       menu([
         { label: text('変数の名前を変更 (N)', 'Rename variable (N)'), action: () => showVarRename(app, tokTarget.va, tokTarget.varKey, tokTarget) },
         { label: text('変数の型を編集 (Y)', 'Edit variable type (Y)'), action: () => app.v6?.openTypeEditPopover?.({ va: tokTarget.va, kind: tokTarget.kind, varKey: tokTarget.varKey, name: tokTarget.displayName, notesKey: tokTarget.notesKey }) },
+      ], event.clientX, event.clientY);
+    } else if (tokTarget.kind === 'global') {
+      menu([
+        { label: text('参照元を見る (X)', 'Show cross-references (X)'), action: () => requireFile(app, () => showXrefs(app, tokTarget.va)) },
+        { label: text('中身を開く', 'Open its data'), action: () => { openGlobalData(app, router, tokTarget.va, tokTarget.name); } },
+        { label: text('名前を変更 (N)', 'Rename (N)'), action: () => showRename(app, tokTarget.va) },
       ], event.clientX, event.clientY);
     } else if (tokTarget.kind === 'function') {
       menu([
@@ -3418,6 +3441,19 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
   };
   content.addEventListener('contextmenu', onPseudocodeContextMenu);
+  // Same menu by long press on iPad and phones (no right click there).
+  // A long press on an address link does what its right-click does
+  // (bookmark); anywhere else it opens the token menu.
+  const detachPseudoLongPress = attachTouchLongPress(content, (event) => {
+    const link = event.target?.closest?.('.tok-addr-link');
+    if (link) {
+      const forwarded = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: event.clientX, clientY: event.clientY });
+      forwarded.touchLongPress = true;
+      link.dispatchEvent(forwarded);
+      return;
+    }
+    onPseudocodeContextMenu(event);
+  });
 
   const createPseudocodeFindBar = (codeEl, { lookupAddress = null } = {}) => {
     const bar = h('div', 'ui-pseudocode-find');
@@ -4288,6 +4324,18 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           onNavigate:address => router.navigate('/code/' + address.toString()),
           resolveCallee:(name) => symbolAddress(app, name),
           onOpenCallee:(targetAddr) => router.navigate('/function/' + BigInt(targetAddr).toString() + '/pseudocode'),
+          onOpenString:(strAddr, literal) => { openGlobalData(app, router, strAddr, literal); },
+          resolveStringLiteral:(literal) => resolveStringLiteralAddress(app, literal),
+          // Tapping a global variable shows where else it is used and lets
+          // the user open it, next to the occurrence counter.
+          tokenActions:(token) => {
+            const globalAddr = resolveGlobalTokenAddress(app, token);
+            if (globalAddr == null) return null;
+            return [
+              { label: text('参照元', 'Xrefs'), title: text(`${token} を使っている場所`, `Where ${token} is used`), onClick: () => requireFile(app, () => showXrefs(app, globalAddr)) },
+              { label: text('中身', 'Data'), title: text(`${token} の中身を開く`, `Open ${token}`), onClick: () => { openGlobalData(app, router, globalAddr, token); } },
+            ];
+          },
           extraToolbarActions,
           viewToggles: [wrapBtn],
           functionComment,
@@ -5081,6 +5129,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       activeDecompileCleanup = null;
       document.removeEventListener('hex:notes-attached', onNotesAttached);
       content.removeEventListener('contextmenu', onPseudocodeContextMenu);
+      detachPseudoLongPress();
       document.removeEventListener('hex:symbol-renamed', onSymbolRenamed);
       document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated);
       if (typeof unsubBookmarks === 'function') unsubBookmarks();
@@ -5920,6 +5969,104 @@ function symbolAddress(app, name) {
   if (sub) { try { return BigInt('0x' + sub[1]); } catch { recordFallback('product-base:catch_L5265'); } }
   return null;
 }
+
+/*
+ * A name in pseudo-C that is a global variable or data label (g_counter,
+ * unk_200000, off_...). Tapping one used to only highlight it, with no way
+ * to see where it lives or who else uses it. Returns its address, or null
+ * for locals, parameters and functions.
+ */
+// Open a global variable where its bytes are (code/hex view at its address).
+// Data with no bytes in the file (.bss) falls back to the existing
+// data-or-xref routing, which explains or lists its users instead.
+export function openGlobalData(app, router, address, label = '') {
+  let big;
+  try { big = BigInt(address); } catch { return false; }
+  try {
+    if (typeof app?.goToAddress === 'function' && app.goToAddress(big, { announce: true }) !== false) {
+      router?.navigate?.('/code/' + big.toString());
+      return true;
+    }
+  } catch { recordFallback('product-base:open-global-data'); }
+  void openDataOrXrefTarget(app, router, big, { label });
+  return false;
+}
+
+// Address of a C string literal ("…" as the pseudo-C shows it) in the
+// string index, or null when the index is not loaded or has no single match.
+const stringLiteralIndexCache = new WeakMap();
+export function resolveStringLiteralAddress(app, literal) {
+  const lit = String(literal ?? '');
+  if (lit.length < 2 || lit[0] !== '"') return null;
+  const rows = app?.stringIndex || app?.store?.get?.('strings') || app?.strings || null;
+  if (!Array.isArray(rows) || !rows.length) return null;
+  let index = stringLiteralIndexCache.get(rows);
+  if (!index || index.size !== rows.length) {
+    const byLiteral = new Map();
+    for (const row of rows) {
+      if (row?.text == null || row.addr == null) continue;
+      let key;
+      try { key = cStringLiteral(String(row.text)); } catch { continue; }
+      byLiteral.set(key, byLiteral.has(key) ? null : row.addr);
+    }
+    index = { size: rows.length, byLiteral };
+    stringLiteralIndexCache.set(rows, index);
+  }
+  const hit = index.byLiteral.get(lit);
+  if (hit == null) return null;
+  try { return BigInt(hit); } catch { return null; }
+}
+
+export function resolveGlobalTokenAddress(app, name) {
+  const tok = String(name || '').trim();
+  if (!tok || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(tok)) return null;
+  const auto = /^(?:unk|byte|word|dword|qword|off|global|data|stru|asc)_([0-9a-f]+)$/i.exec(tok);
+  if (auto) { try { return BigInt('0x' + auto[1]); } catch { return null; } }
+  try {
+    const hit = (dataItems(app, tok) || []).find((item) => item?.name === tok && item.addr != null);
+    if (hit) return BigInt(hit.addr);
+  } catch { recordFallback('product-base:global-token-data'); }
+  const sa = symbolAddress(app, tok);
+  if (sa != null && !isFunctionStart(app, sa)) return sa;
+  return null;
+}
+
+/*
+ * Going back to a view put it back at the top when its content arrives after
+ * the restore (pseudo-C is decompiled asynchronously, so the page is still
+ * short when the saved position is applied and the browser clamps it to 0).
+ * Keep applying the saved position while the content grows, for a short
+ * time, and stop as soon as the user scrolls or touches the page themselves.
+ */
+function restoreRouteScroll(host, target) {
+  if (!host) return;
+  host.scrollTop = target;
+  if (!(target > 0) || Math.abs(host.scrollTop - target) <= 1 || typeof MutationObserver !== 'function') return;
+  let done = false;
+  let frame = 0;
+  const stop = () => {
+    if (done) return;
+    done = true;
+    observer.disconnect();
+    clearTimeout(timer);
+    if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame);
+    for (const type of USER_SCROLL_EVENTS) host.removeEventListener(type, stop, true);
+  };
+  const apply = () => {
+    frame = 0;
+    if (done || !host.isConnected) { stop(); return; }
+    host.scrollTop = target;
+    if (Math.abs(host.scrollTop - target) <= 1) stop();
+  };
+  const observer = new MutationObserver(() => {
+    if (done || frame) return;
+    frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(apply) : (apply(), 0);
+  });
+  observer.observe(host, { childList: true, subtree: true });
+  const timer = setTimeout(stop, 5000);
+  for (const type of USER_SCROLL_EVENTS) host.addEventListener(type, stop, { capture: true, passive: true });
+}
+const USER_SCROLL_EVENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
 
 /*
  * One omnibox.
@@ -6892,7 +7039,7 @@ export function installProductUI(app) {
       return {
         ...view,
         getState: () => ({ ...(originalGet ? originalGet() : {}), routeScroll: routeHost.scrollTop }),
-        restoreState: (state) => { view.restoreState?.(state); routeHost.scrollTop = Number(state?.routeScroll) || 0; },
+        restoreState: (state) => { view.restoreState?.(state); restoreRouteScroll(routeHost, Number(state?.routeScroll) || 0); },
       };
     },
   });
