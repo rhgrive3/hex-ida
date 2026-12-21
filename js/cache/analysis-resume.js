@@ -128,7 +128,12 @@ function prepareAnalysisState(app, snapshot) {
     prepared.stringIndex = snapshot.stringIndex;
   }
 
-  if (Object.prototype.hasOwnProperty.call(snapshot, 'programScan') && snapshot.programScan != null) {
+  // REG-AUTO-RETRY (tests/analysis-resume-persistence.test.mjs): older
+  // sessions saved a graph even if none of the requested regions was read.
+  // Preserve independent checkpoints and any actual partial coverage.
+  const coverage = snapshot.programScan?.completeness;
+  const noRegionsRead = coverage?.regionCount === 0 && coverage.expectedRegionCount > 0;
+  if (Object.prototype.hasOwnProperty.call(snapshot, 'programScan') && snapshot.programScan != null && !noRegionsRead) {
     const primary = app.codeRegion?.() || null;
     prepared.programScan = snapshot.programScan;
     prepared.programKey = Object.prototype.hasOwnProperty.call(snapshot, 'programKey') ? snapshot.programKey : null;

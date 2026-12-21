@@ -13,6 +13,7 @@ import { HexDbClient } from '../cache/hexdb/hexdb-client.js';
 import { HexDbSessionPersistence, decodeSessionSnapshot } from '../cache/hexdb/session-persistence.js';
 import {
   STAGED_AUTO_ANALYSIS_STAGES,
+  STAGED_AUTO_ANALYSIS_VERSION,
   normalizeStagedAutoAnalysis,
 } from '../cache/delta-session.js';
 import { pick } from '../i18n.js';
@@ -3005,8 +3006,9 @@ export class V6Workbench {
   exportStagedAutoAnalysisCache() {
     const staged = this._autoAnalysisState?.staged;
     if (!staged || !staged.stages) return null;
+    const finished = stage => stage.status === AUTO_ANALYSIS_STATUS.DONE && !stage.partial;
     const raw = {
-      version: 1,
+      version: STAGED_AUTO_ANALYSIS_VERSION,
       updatedAt: Date.now(),
       stages: {
         names: {
@@ -3019,19 +3021,19 @@ export class V6Workbench {
           completedAt: staged.stages.names.completedAt,
         },
         strings: {
-          completed: staged.stages.strings.status === AUTO_ANALYSIS_STATUS.DONE && !staged.stages.strings.partial,
+          completed: finished(staged.stages.strings),
           count: staged.stages.strings.count,
           completedAt: staged.stages.strings.completedAt,
         },
         callgraph: {
-          completed: staged.stages.callgraph.status === AUTO_ANALYSIS_STATUS.DONE && !staged.stages.callgraph.partial,
+          completed: finished(staged.stages.callgraph),
           functionCount: staged.stages.callgraph.functionCount,
           callCount: staged.stages.callgraph.callCount,
           refCount: staged.stages.callgraph.refCount,
           completedAt: staged.stages.callgraph.completedAt,
         },
         goals: {
-          completed: staged.stages.goals.status === AUTO_ANALYSIS_STATUS.DONE,
+          completed: STAGED_AUTO_ANALYSIS_STAGES.every(id => finished(staged.stages[id])),
           count: staged.stages.goals.count,
           completedAt: staged.stages.goals.completedAt,
         },

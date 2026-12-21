@@ -289,3 +289,20 @@ test('app preserves last-file metadata update wiring for the active binary and s
   const appSource = fs.readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
   assert.match(appSource, /updateLastFileMeta\(\{ binaryId, sliceIndex \}\)/);
 });
+
+test('REG-AUTO-RETRY: discard a failed zero-region scan on reopen, keep a partial success', () => {
+  const snapshot = structuredClone(captureAppAnalysisState(sourceApp()));
+  snapshot.programScan.completeness = { complete:false, regionCount:0, expectedRegionCount:1, reasons:['text:program-scan-failed'] };
+  const app = targetApp();
+  assert.equal(applyAppAnalysisState(app, snapshot), true);
+  assert.equal(app.program, null);
+  assert.equal(app.programScan, null);
+  assert.equal(app.programKey, null);
+  assert.equal(app.symbols.functionCount, 2);
+  snapshot.programScan.completeness = { complete:false, regionCount:1, expectedRegionCount:2, reasons:['other:program-scan-failed'] };
+  assert.equal(applyAppAnalysisState(app, snapshot), true);
+  assert.equal(app.program.callCount, 1);
+  assert.equal(app.program.completeness.complete, false);
+  assert.equal(app.program.graphCompleteness.callsComplete, false);
+  assert.equal(app.program.graphCompleteness.refsComplete, false);
+});

@@ -1647,6 +1647,10 @@ export class App {
       }
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
+      // REG-AUTO-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
+      // no successful regions means no index to publish or persist. A real
+      // empty region or a capped/partial scan still goes through the merger.
+      if (!scans.length && failures.length) throw new Error('program-scan-failed');
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
@@ -2903,7 +2907,9 @@ export class App {
         const refCount = program?.refCount ?? this.programScan?.refCount ?? 0;
         try { this.store?.set?.({ programReady: Boolean(program) }); } catch { recordFallback('app:catch_L2769'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2770'); /* non-fatal */ }
-        const partial = program.graphCompleteness?.complete === false || program.statsComplete === false
+        const graph = program.graphCompleteness;
+        const partial = program.completeness?.complete === false || program.statsComplete === false
+          || graph?.callsComplete === false || graph?.refsComplete === false
           || Boolean(program.callsCapped || program.refsCapped);
         return { functionCount, callCount, refCount, partial };
       },
