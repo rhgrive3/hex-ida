@@ -182,9 +182,7 @@ const FALLBACK_WORKER_IDLE_RELEASE_MS = 45_000;
 // `causeCode` (js/platform/engine-worker.js), never matched by message text.
 export const FALLBACK_STATE_MISSING = 'FALLBACK_STATE_MISSING';
 function fallbackStateMissing() {
-  const error = new Error('decompile-fallback-state-missing');
-  error.code = FALLBACK_STATE_MISSING;
-  return error;
+  return Object.assign(new Error('decompile-fallback-state-missing'), { code: FALLBACK_STATE_MISSING });
 }
 const INTERNAL_RESULT_FIELDS = new Set(DECOMPILE_INTERNAL_FIELDS);
 const INTERNAL_RESULT_FIELDS_KEPT = new Set(['engine', 'fallbackReason', 'loss_flags', 'reasons']);

@@ -44,7 +44,7 @@ function renderCanonicalProductRoute(app, router, route, routeContext = {}) {
   };
 }
 
-/*
+/**
  * Product Results is migrated independently from the rest of the product shell.
  * The results/finding override is installed through installProductUI's
  * beforeStart hook, before the router draws its first route, so the very first
@@ -52,6 +52,8 @@ function renderCanonicalProductRoute(app, router, route, routeContext = {}) {
  * hardened layers) wrap this one, and the first of them to own a route draws
  * it; no route is drawn twice. Results/Finding never fall back to the legacy
  * renderer.
+ * @param {Parameters<typeof installBaseProductUI>[0]} app
+ * @param {Parameters<typeof installBaseProductUI>[1]} [options]
  */
 export function installProductUI(app, { beforeStart } = {}) {
   return installBaseProductUI(app, {

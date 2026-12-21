@@ -70,7 +70,7 @@ export const FUNCTION_TABS = Object.freeze([
 export function functionTabPath(address, tabId, { lineAddress = null } = {}) {
   const fn = BigInt(address).toString();
   const tab = FUNCTION_TABS.find((item) => item.id === tabId);
-  if (tab?.route === 'code') {
+  if (tab && 'route' in tab && tab.route === 'code') {
     const line = lineAddress == null ? null : BigInt(lineAddress);
     return '/code/' + (line != null && line >= 0n ? line.toString() : fn);
   }
