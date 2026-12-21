@@ -516,12 +516,18 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
           check(`${browserName}/${viewportName}: pseudocode starts in the upper part of the screen`, codeTop <= (height <= 480 ? 0.45 : 0.32), codeTop.toFixed(2));
           const toolbarRows = await page.locator('.ui-decompiler-provenance > .ui-code-toolbar').first().evaluate((bar) => new Set([...bar.children].filter((c) => c.getBoundingClientRect().height > 0).map((c) => { const r = c.getBoundingClientRect(); return Math.round((r.top + r.height / 2) / 24); })).size);
           check(`${browserName}/${viewportName}: pseudocode toolbar is a single row`, toolbarRows === 1, String(toolbarRows));
-          await page.getByRole('button', { name: /^(表示の切り替えと行への移動|Display options and go to line)$/ }).click();
-          const wrap = page.getByRole('button', { name: /^(折り返し|Wrap)$/ });
+          // #10108: selecting a view toggle closes the function menu.
+          // Reopen it to check the persisted state on the new menu item.
+          const actions = page.getByRole('button', { name: /^(関数の操作|Function actions)$/ });
+          await actions.click();
+          const wrap = page.getByRole('menuitemcheckbox', { name: /^(折り返し|Wrap)$/ });
           await wrap.waitFor();
-          check(`${browserName}/${viewportName}: wrap starts as an unpressed toggle`, await wrap.getAttribute('aria-pressed') === 'false');
+          check(`${browserName}/${viewportName}: wrap starts unchecked`, await wrap.getAttribute('aria-checked') === 'false');
           await wrap.click();
-          check(`${browserName}/${viewportName}: wrap reports its activated state`, await wrap.getAttribute('aria-pressed') === 'true');
+          await actions.click();
+          check(`${browserName}/${viewportName}: wrap reports its activated state`, await wrap.getAttribute('aria-checked') === 'true');
+          await page.keyboard.press('Escape');
+          await wrap.waitFor({ state: 'hidden' });
           const targets = await page.locator('.ui-pseudocode-line[role="button"]').evaluateAll((rows) => rows.map(row => ({w:row.getBoundingClientRect().width,h:row.getBoundingClientRect().height,y:row.getBoundingClientRect().y})).filter(r => r.w > 0 && r.h > 0));
           check(`${browserName}/${viewportName}: pseudocode evidence actions have 24px targets`, targets.length > 0 && targets.every(r => r.w >= 24 && r.h >= 24), JSON.stringify(targets.slice(0, 3)));
           check(`${browserName}/${viewportName}: pseudocode actions retain separate code lines`, targets.every((r, i) => i === 0 || r.y >= targets[i - 1].y + targets[i - 1].h - 1));
