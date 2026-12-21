@@ -3721,7 +3721,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     if (Number.isFinite(state.codeScrollTop)) codeEl.scrollTop = state.codeScrollTop;
     if (Number.isSafeInteger(state.selectedLineIndex) && state.selectedLineIndex >= 0) {
       const lineNodes = codeEl.querySelectorAll('.ui-pseudocode-line');
-      const targetLine = lineNodes[state.selectedLineIndex];
+      // Counted within the preamble or within the rest, never across: a long
+      // folded preamble is added after the first paint (decompiler-provenance).
+      const inPrelude = state.selectedLineInPrelude === true;
+      const targetLine = [...lineNodes].filter((n) => n.classList.contains('prelude') === inPrelude)[state.selectedLineIndex];
       if (targetLine) {
         for (const n of lineNodes) {
           n.classList.toggle('selected', n === targetLine);
@@ -5306,10 +5309,13 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     getState: () => {
       const codeEl = content.querySelector('.ui-pseudocode');
       let selectedLineIndex = null;
+      let selectedLineInPrelude = false;
       if (codeEl) {
-        const lineNodes = codeEl.querySelectorAll('.ui-pseudocode-line');
-        for (let i = 0; i < lineNodes.length; i++) {
-          if (lineNodes[i].classList.contains('selected')) { selectedLineIndex = i; break; }
+        const counts = [0, 0];
+        for (const lineEl of codeEl.querySelectorAll('.ui-pseudocode-line')) {
+          const inPrelude = lineEl.classList.contains('prelude');
+          if (lineEl.classList.contains('selected')) { selectedLineIndex = counts[+inPrelude]; selectedLineInPrelude = inPrelude; break; }
+          counts[+inPrelude]++;
         }
       }
       return {
@@ -5317,6 +5323,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
         bodyScrollTop: s.body.scrollTop,
         codeScrollTop: codeEl ? codeEl.scrollTop : 0,
         selectedLineIndex,
+        selectedLineInPrelude,
       };
     },
     restoreState: (state) => {

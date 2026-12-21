@@ -22,6 +22,13 @@ class FakeNode {
       this.childNodes.push(item);
     }
   }
+  insertBefore(node, ref) {
+    if (ref == null) { this.append(node); return node; }
+    const items = node.nodeType === 11 ? node.childNodes.splice(0) : [node];
+    for (const item of items) { if (item.parentNode) item.remove(); item.parentNode = this; }
+    this.childNodes.splice(this.childNodes.indexOf(ref), 0, ...items);
+    return node;
+  }
   prepend(...nodes) { const keep = this.childNodes.splice(0); this.append(...nodes); for (const c of keep) { c.parentNode = this; this.childNodes.push(c); } }
   replaceChildren(...nodes) { for (const c of this.childNodes) c.parentNode = null; this.childNodes = []; this.append(...nodes); }
   remove() { if (!this.parentNode) return; const s = this.parentNode.childNodes; s.splice(s.indexOf(this), 1); this.parentNode = null; }
@@ -76,8 +83,10 @@ class FakeElement extends FakeNode {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
 }
 
-function installFakeDom() {
+function installFakeDom({ insertBefore = true } = {}) {
   const prev = globalThis.document;
+  const prevInsert = FakeNode.prototype.insertBefore;
+  if (!insertBefore) FakeNode.prototype.insertBefore = undefined;
   globalThis.document = {
     body: new FakeElement('body'),
     documentElement: new FakeElement('html'),
@@ -88,8 +97,13 @@ function installFakeDom() {
     removeEventListener() {},
     querySelector: () => null,
   };
-  return () => { globalThis.document = prev; };
+  return () => { globalThis.document = prev; FakeNode.prototype.insertBefore = prevInsert; };
 }
+const settle = async (done, max = 200) => {
+  for (let i = 0; i < max && !done(); i++) await new Promise((r) => setTimeout(r, 0));
+};
+const serialize = (node) => (node.nodeType === 3 ? JSON.stringify(node.data)
+  : `<${node.tagName}.${node.className}>${node.childNodes.map(serialize).join('')}</>`);
 
 const { createDecompilerProvenanceView, preludeLength, findSignatureLineIndex } = await import('../../js/ui/decompiler-provenance.js');
 
@@ -185,7 +199,10 @@ test('a long folded data blob is coloured in slices after unfolding and ends ide
     const full = lines.map(lineText).join('\n');
     const view = createDecompilerProvenanceView({ value: { pseudocode: full, lines } }, { text: (ja) => ja, cleanView: false, idaStyle: false, lineNotes: false });
     assert.match(view.foldBar.textContent, /関数前の定義（452 行）を表示/);
-    const prelude = view.code.querySelectorAll('.ui-pseudocode-line').filter((r) => r.classList.contains('prelude'));
+    // The hidden preamble rows arrive after the first paint (see the test below).
+    const preludeRows = () => view.code.querySelectorAll('.ui-pseudocode-line').filter((r) => r.classList.contains('prelude'));
+    await settle(() => preludeRows().length === 452);
+    const prelude = preludeRows();
     assert.equal(prelude.length, 452);
     assert.equal(prelude.reduce((n, r) => n + r.children.length, 0), 0);
     view.foldBar.click();
@@ -198,6 +215,80 @@ test('a long folded data blob is coloured in slices after unfolding and ends ide
   } finally {
     restore();
   }
+});
+
+test('a huge folded preamble is not built before the first paint; it follows in plain slices, same text and order', async () => {
+  const blob = Array.from({ length: 20000 }, (_, i) => ({ kind: 'decl', indent: 1, text: `0x${(i & 0xff).toString(16).padStart(2, '0')}, 0x01, 0x02, 0x03,` }));
+  const lines = [
+    { kind: 'decl', indent: 0, text: '/* data */ _Alignas(16) static const uint8_t unk_200000[80000] = {' },
+    ...blob,
+    { kind: 'decl', indent: 0, text: '};' },
+    ...PRELUDE.slice(6),
+    ...BODY,
+  ];
+  const full = lines.map(lineText).join('\n');
+  const preludeCount = 20002 + PRELUDE.slice(6).length;
+  const opts = { text: (ja) => ja, cleanView: false, idaStyle: false, lineNotes: false, resolveCallee: (name) => (name === 'my_puts' ? 0x1000n : null), onOpenCallee: () => {} };
+  const render = async ({ insertBefore }) => {
+    const restore = installFakeDom({ insertBefore });
+    try {
+      const view = createDecompilerProvenanceView({ value: { pseudocode: full, lines } }, opts);
+      const first = view.code.querySelectorAll('.ui-pseudocode-line');
+      const firstText = view.getCompilableText();
+      await settle(() => view.code.querySelectorAll('.ui-pseudocode-line').length === lines.length);
+      return { view, first, firstText, restore };
+    } catch (error) { restore(); throw error; }
+  };
+  const deferred = await render({ insertBefore: true });
+  try {
+    // First paint: the body only (with its links), no preamble rows yet.
+    assert.ok(deferred.first.length <= 160, `first paint has ${deferred.first.length} rows`);
+    assert.equal(deferred.first.filter((r) => r.classList.contains('prelude')).length, 0);
+    assert.ok(deferred.first.some((r) => r.classList.contains('is-sig')));
+    assert.equal(deferred.firstText, full, 'Copy/export is whole from the start');
+    // Settled: every row, in document order, text byte-identical, preamble plain.
+    const rows = deferred.view.code.querySelectorAll('.ui-pseudocode-line');
+    assert.equal(rows.length, lines.length);
+    assert.equal(rows.filter((r) => r.classList.contains('prelude')).length, preludeCount);
+    assert.ok(rows.slice(0, preludeCount).every((r) => r.classList.contains('prelude') && r.children.length === 0));
+    assert.equal(deferred.view.code.textContent, full);
+    assert.equal(deferred.view.code.childNodes.filter((n) => n.nodeType === 3).length, 0, 'no placeholder left behind');
+  } finally {
+    deferred.restore();
+  }
+  // Same DOM as the one-pass render (body colouring included).
+  const eager = await render({ insertBefore: false });
+  try {
+    assert.equal(eager.first.length, lines.length, 'a DOM without insertBefore keeps the one-pass render');
+    assert.equal(serialize(deferred.view.code), serialize(eager.view.code));
+  } finally {
+    eager.restore();
+  }
+});
+
+test('unfolding a huge preamble before its rows have all arrived colours every row in the end', async () => {
+  const restore = installFakeDom();
+  try {
+    const blob = Array.from({ length: 5000 }, (_, i) => ({ kind: 'decl', indent: 1, text: `0x${(i & 0xff).toString(16).padStart(2, '0')}, 0x01,` }));
+    const lines = [{ kind: 'decl', indent: 0, text: 'static const uint8_t unk_1[10000] = {' }, ...blob, { kind: 'decl', indent: 0, text: '};' }, ...BODY];
+    const full = lines.map(lineText).join('\n');
+    const view = createDecompilerProvenanceView({ value: { pseudocode: full, lines } }, { text: (ja) => ja, cleanView: false, idaStyle: false, lineNotes: false });
+    view.foldBar.click();
+    assert.equal(view.code.classList.contains('show-prelude'), true);
+    const prelude = () => view.code.querySelectorAll('.ui-pseudocode-line').filter((r) => r.classList.contains('prelude'));
+    await settle(() => prelude().length === 5002 && prelude().every((r) => r.children.length > 0), 2000);
+    assert.equal(prelude().length, 5002);
+    assert.ok(prelude().every((r) => r.children.length > 0), 'every preamble row is highlighted');
+    assert.equal(view.code.textContent, full);
+  } finally {
+    restore();
+  }
+});
+
+test('the saved selected line is counted within the preamble or the rest, so late preamble rows do not shift it', () => {
+  const src = fs.readFileSync(new URL('../../js/ui/product-base.js', import.meta.url), 'utf8');
+  assert.match(src, /if \(lineEl\.classList\.contains\('selected'\)\) \{ selectedLineIndex = counts\[\+inPrelude\]; selectedLineInPrelude = inPrelude; break; \}/);
+  assert.match(src, /const inPrelude = state\.selectedLineInPrelude === true;\s*const targetLine = \[\.\.\.lineNodes\]\.filter\(\(n\) => n\.classList\.contains\('prelude'\) === inPrelude\)\[state\.selectedLineIndex\];/);
 });
 
 test('code route releases the hidden screen DOM instead of keeping it mounted', () => {

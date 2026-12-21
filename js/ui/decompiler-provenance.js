@@ -1566,11 +1566,37 @@ export function createDecompilerProvenanceView(query, options = {}) {
       // byte and links nobody can see. The row text is the same; tokens are
       // added when the reader unfolds it.
       const plainPrelude = [];
-      const renderChunk = (startIdx, endIdx) => {
+      const lineContentAt = (index) => {
+        const rawLine = activeLines[index];
+        if (typeof rawLine === 'string') return rawLine;
+        if (!rawLine || typeof rawLine !== 'object' || rawLine.kind === 'blank') return '';
+        return '    '.repeat(Math.max(0, rawLine.indent || 0)) + (rawLine.text == null ? '' : String(rawLine.text));
+      };
+      /* A long folded preamble (a big data initializer can run to tens of
+         thousands of lines) is not built before the first paint: the body
+         paints first, and the hidden preamble rows follow in plain-text
+         slices, inserted before `preludeAnchor` at the top. Body colouring
+         starts in the comment state the preamble ends in, so a text-only
+         scan of it runs up front. `late` rows always use their own state. */
+      const canDefer = typeof document !== 'undefined'
+        && typeof document.createDocumentFragment === 'function'
+        && typeof document.createTextNode === 'function'
+        && typeof code.insertBefore === 'function';
+      const deferPrelude = canDefer && !preludeShown && activePrelude > INITIAL_SYNC_LINES;
+      const preludeCommentState = { inBlockComment: false };
+      let preludeNext = deferPrelude ? 0 : activePrelude;
+      let preludeAnchor = null;
+      if (deferPrelude) {
+        for (let i = 0; i < activePrelude; i++) advanceCommentState(lineContentAt(i), commentState);
+        preludeAnchor = document.createTextNode('');
+        code.append(preludeAnchor);
+      }
+      const renderChunk = (startIdx, endIdx, late = false) => {
         const frag = typeof document !== 'undefined' && typeof document.createDocumentFragment === 'function'
           ? document.createDocumentFragment()
           : null;
         const container = frag || code;
+        const foldState = late ? preludeCommentState : commentState;
         for (let index = startIdx; index < endIdx; index++) {
         const rawLine = activeLines[index];
         const line = typeof rawLine === 'string'
@@ -1596,9 +1622,9 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (line.kind === 'case' || /^\s*(?:case\b|default\s*:)/.test(String(line.text || ''))) rowClasses.push('is-case');
         const row = h('span', rowClasses.join(' '));
         const hasTail = index + 1 < activeLines.length;
-        if (index < activePrelude && !preludeShown) {
-          const startsInComment = commentState.inBlockComment;
-          advanceCommentState(content, commentState);
+        if (index < activePrelude && (late || !preludeShown)) {
+          const startsInComment = foldState.inBlockComment;
+          advanceCommentState(content, foldState);
           const plain = hasTail ? content + '\n' : content;
           if (plain) row.append(plain);
           plainPrelude.push({ row, content, startsInComment, hasTail });
@@ -1660,16 +1686,41 @@ export function createDecompilerProvenanceView(query, options = {}) {
             row.setAttribute('aria-current', 'true');
           }
           for (const oi of mergedOrigIdxs) {
-            if (!rows[oi]) rows[oi] = row;
             let group = rowsByOrig.get(oi);
             if (!group) { group = []; rowsByOrig.set(oi, group); }
-            group.push(row);
+            if (late) {
+              // Keep document order: preamble rows come before any body row
+              // that was painted ahead of them.
+              if (!rows[oi] || !rows[oi].classList?.contains?.('prelude')) rows[oi] = row;
+              let at = 0;
+              while (at < group.length && group[at].classList?.contains?.('prelude')) at++;
+              group.splice(at, 0, row);
+            } else {
+              if (!rows[oi]) rows[oi] = row;
+              group.push(row);
+            }
           }
         }
         container.append(row);
       }
-        if (frag) code.append(frag);
+        if (frag) {
+          if (late && preludeAnchor) code.insertBefore(frag, preludeAnchor);
+          else code.append(frag);
+        }
         tokenHighlight?.refresh?.();
+      };
+      const PRELUDE_PLAIN_CHUNK = 2000;
+      const renderPreludeThrough = (end) => {
+        const target = Math.min(activePrelude, end);
+        if (target <= preludeNext) return;
+        renderChunk(preludeNext, target, true);
+        preludeNext = target;
+        if (preludeNext >= activePrelude && preludeAnchor) {
+          preludeAnchor.remove?.();
+          preludeAnchor = null;
+        }
+        // Unfolded while rows were still arriving: colour the new ones too.
+        if (preludeShown) upgradePrelude?.();
       };
       // The rows are already on screen as plain text when the fold opens, so
       // colour them in slices: a big data blob does not freeze the tap.
@@ -1694,28 +1745,38 @@ export function createDecompilerProvenanceView(query, options = {}) {
         };
         step();
       };
-      let nextIdx = Math.min(activeLines.length, Math.max(INITIAL_SYNC_LINES, preludeShown ? 0 : activePrelude + INITIAL_SYNC_LINES));
-      renderChunk(0, nextIdx);
+      let nextIdx = deferPrelude
+        ? Math.min(activeLines.length, activePrelude + INITIAL_SYNC_LINES)
+        : Math.min(activeLines.length, Math.max(INITIAL_SYNC_LINES, preludeShown ? 0 : activePrelude + INITIAL_SYNC_LINES));
+      renderChunk(deferPrelude ? activePrelude : 0, nextIdx);
       ensureRenderedThrough = (origIndices) => {
-        if (renderEpoch !== renderSeq || !Array.isArray(origIndices) || nextIdx >= activeLines.length) return;
+        if (renderEpoch !== renderSeq || !Array.isArray(origIndices)) return;
+        if (nextIdx >= activeLines.length && preludeNext >= activePrelude) return;
         let maxPos = -1;
+        let maxPreludePos = -1;
         for (const oi of origIndices) {
           const pos = origToActivePos.get(oi);
-          if (pos != null && pos > maxPos) maxPos = pos;
+          if (pos == null) continue;
+          if (pos > maxPos) maxPos = pos;
+          if (pos < activePrelude && pos > maxPreludePos) maxPreludePos = pos;
         }
+        if (maxPreludePos >= preludeNext) renderPreludeThrough(maxPreludePos + 1);
         if (maxPos >= nextIdx) {
           const targetEnd = Math.min(activeLines.length, maxPos + 1);
           renderChunk(nextIdx, targetEnd);
           nextIdx = targetEnd;
         }
       };
-      if (nextIdx < activeLines.length) {
+      if (nextIdx < activeLines.length || preludeNext < activePrelude) {
         const pump = () => {
           if (renderEpoch !== renderSeq || options.signal?.aborted) return;
-          const batchEnd = Math.min(activeLines.length, nextIdx + CHUNK_LINES);
-          renderChunk(nextIdx, batchEnd);
-          nextIdx = batchEnd;
-          if (nextIdx < activeLines.length) setTimeout(pump, 0);
+          if (nextIdx < activeLines.length) {
+            const batchEnd = Math.min(activeLines.length, nextIdx + CHUNK_LINES);
+            renderChunk(nextIdx, batchEnd);
+            nextIdx = batchEnd;
+          }
+          if (preludeNext < activePrelude) renderPreludeThrough(preludeNext + PRELUDE_PLAIN_CHUNK);
+          if (nextIdx < activeLines.length || preludeNext < activePrelude) setTimeout(pump, 0);
         };
         setTimeout(pump, 0);
       }
