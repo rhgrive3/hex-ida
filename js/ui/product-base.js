@@ -3892,7 +3892,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     }
   };
 
-  const buildGoalBanner = (summary, highlightLines, firstHighlighted) => {
+  const buildGoalBanner = (summary, highlightLines, jumpToFirst, preludeLength = 0) => {
     const banner = h('section', 'goal-candidate-summary');
     if (banner.style) {
       banner.style.borderLeft = '3px solid var(--accent, #f59e0b)';
@@ -3948,10 +3948,10 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       banner.append(ul);
     }
-    if (Array.isArray(highlightLines) && highlightLines.length && highlightLines[0] >= 4 && firstHighlighted) {
+    if (Array.isArray(highlightLines) && highlightLines.length && (highlightLines[0] >= 4 || highlightLines[0] < preludeLength) && jumpToFirst) {
       const jumpBtn = uiButton(text('該当箇所へ移動', 'Jump to match'), {
         cls: 'ui-secondary-action goal-jump-btn',
-        onClick: () => firstHighlighted.scrollIntoView?.({ behavior: 'smooth', block: 'center' }),
+        onClick: jumpToFirst,
       });
       if (jumpBtn.style) jumpBtn.style.marginTop = '8px';
       banner.append(jumpBtn);
@@ -4284,7 +4284,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     syncFallbackPreludeUi(activePreludeCount);
     if (activePreludeCount > 0) toolbar.append(fallbackToolbarToggle);
     markMission(app, 'read-pseudo');
-    const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines, initialFirstGoalHighlight) : null;
+    const goalBanner = initialGoalSummary ? buildGoalBanner(initialGoalSummary, initialHighlightLines,
+      initialFirstGoalHighlight && (() => initialFirstGoalHighlight.scrollIntoView?.({ behavior: 'smooth', block: 'center' }))) : null;
     content.replaceChildren(...(goalBanner ? [goalBanner] : []), toolbar, findBar.root, foldBar, code);
     if (pendingPseudoState) applyPseudoState(pendingPseudoState);
 
@@ -4517,7 +4518,42 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           }
         } catch { stringAt = null; pendingStringLoad = null; }
         if (!viewCurrent() || localSignal.aborted || routeSignal.aborted) return;
+        const goalCtx = resolveMatchingGoalContext();
+        let goalBanner = null;
+        const goalSearch = goalCtx && { ...goalCtx, functionAddr: addr };
+        let originalMatches = null;
+        const prepareLineHighlights = goalCtx ? (lines, jumpToFirst, originals, positions, preludeLength) => {
+          const matches = new Set(findGoalHighlightLines(lines, goalSearch));
+          // A formatted expression can hide the text that matched in the
+          // original, e.g. a byte offset displayed as an array subscript.
+          if (originals) {
+            originalMatches ??= findGoalHighlightLines(originals, goalSearch);
+            for (const original of originalMatches) {
+              const position = positions.get(original);
+              if (position != null) matches.add(position);
+            }
+          }
+          const indices = [...matches].sort((a, b) => a - b);
+          const summary = buildGoalCandidateSummary({
+            goal: goalCtx.goal, candidate: goalCtx.candidate,
+            pinpoint: goalCtx.pinpoint, fields: goalCtx.fields,
+            pseudocode: lines.join('\n') || null,
+            disasm: goalCtx.disasm ?? res?.value?.model?.instructions ?? null,
+            functionAddr: addr,
+          });
+          // A clean-view toggle or late string lookup can change line positions.
+          const previous = goalBanner;
+          goalBanner = summary ? buildGoalBanner(summary, indices, jumpToFirst, preludeLength) : null;
+          if (previous?.parentNode === content) {
+            if (goalBanner) previous.replaceWith(goalBanner);
+            else previous.remove();
+          } else if (goalBanner && provenanceViewRef?.root?.parentNode === content) {
+            content.prepend(goalBanner);
+          }
+          return { indices, apply: applyGoalLineHighlight };
+        } : undefined;
         const provenanceView = createDecompilerProvenanceView(res, {
+          prepareLineHighlights,
           text, signal:routeSignal, stringAt,
           symbolFor:(a) => { try { return app.symbols?.nameAt?.(a) ?? null; } catch { return null; } },
           userVarNames:() => functionVarNames(app, addr),
@@ -4586,31 +4622,6 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           if (innerToolbar) innerToolbar.prepend(copyBtn, findBtn, asmBtn);
         }
         code.before(findBar.root);
-        const goalCtx = resolveMatchingGoalContext();
-        let goalBanner = null;
-        if (goalCtx) {
-          const lineNodes = [...code.querySelectorAll('.ui-pseudocode-line')].filter((n) => !n.classList.contains('is-fn-comment'));
-          const renderedText = lineNodes.map((n) => String(n.textContent || '').replace(/\n$/, '')).join('\n');
-          const highlightLines = renderedText ? findGoalHighlightLines(renderedText, { ...goalCtx, functionAddr: addr }) : [];
-          let firstGoalHighlight = null;
-          for (const idx of highlightLines) {
-            const lineEl = lineNodes[idx];
-            if (lineEl) {
-              applyGoalLineHighlight(lineEl, idx);
-              if (!firstGoalHighlight) firstGoalHighlight = lineEl;
-            }
-          }
-          const goalSummary = buildGoalCandidateSummary({
-            goal: goalCtx.goal,
-            candidate: goalCtx.candidate,
-            pinpoint: goalCtx.pinpoint,
-            fields: goalCtx.fields,
-            pseudocode: renderedText || null,
-            disasm: goalCtx.disasm ?? res?.value?.model?.instructions ?? null,
-            functionAddr: addr,
-          });
-          if (goalSummary) goalBanner = buildGoalBanner(goalSummary, highlightLines, firstGoalHighlight);
-        }
         content.replaceChildren(...(goalBanner ? [goalBanner] : []), provenanceView.root);
         const notice = decompileNotice(res);
         if (notice) {

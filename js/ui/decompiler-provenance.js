@@ -1572,6 +1572,21 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (!rawLine || typeof rawLine !== 'object' || rawLine.kind === 'blank') return '';
         return '    '.repeat(Math.max(0, rawLine.indent || 0)) + (rawLine.text == null ? '' : String(rawLine.text));
       };
+      // Match the entire display model once per render, without forcing hidden
+      // rows into the DOM. Only a goal search needs this extra pass.
+      let firstMatch = null;
+      let jumpPending = false;
+      const jumpToFirst = () => {
+        if (renderEpoch !== renderSeq || options.signal?.aborted || !highlights?.indices.length) return;
+        if (highlights.indices[0] < activePrelude && !preludeShown) togglePrelude();
+        if (firstMatch) scrollRowIntoView(firstMatch);
+        else jumpPending = true;
+      };
+      const highlights = options.prepareLineHighlights?.(activeLines.map((line, i) => {
+        const note = notesOn && i >= activePrelude && line && typeof line === 'object' ? noteFor(line) : null;
+        return lineContentAt(i) + (note ? '  // ' + note : '');
+      }), jumpToFirst, cleanViewOn ? indexedRaw : null, origToActivePos, activePrelude);
+      const matchIndices = highlights ? new Set(highlights.indices) : null;
       /* A long folded preamble (a big data initializer can run to tens of
          thousands of lines) is not built before the first paint: the body
          paints first, and the hidden preamble rows follow in plain-text
@@ -1621,6 +1636,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         }
         if (line.kind === 'case' || /^\s*(?:case\b|default\s*:)/.test(String(line.text || ''))) rowClasses.push('is-case');
         const row = h('span', rowClasses.join(' '));
+        if (matchIndices?.has(index)) {
+          highlights.apply(row, index);
+          if (index === highlights.indices[0]) firstMatch = row;
+        }
         const hasTail = index + 1 < activeLines.length;
         if (index < activePrelude && (late || !preludeShown)) {
           const startsInComment = foldState.inBlockComment;
@@ -1706,6 +1725,10 @@ export function createDecompilerProvenanceView(query, options = {}) {
         if (frag) {
           if (late && preludeAnchor) code.insertBefore(frag, preludeAnchor);
           else code.append(frag);
+        }
+        if (jumpPending && firstMatch) {
+          jumpPending = false;
+          scrollRowIntoView(firstMatch);
         }
         tokenHighlight?.refresh?.();
       };
@@ -1806,6 +1829,7 @@ export function createDecompilerProvenanceView(query, options = {}) {
       else options.signal.addEventListener?.('abort', () => tokenHighlight?.destroy?.(), { once: true });
     }
   } else {
+    options.prepareLineHighlights?.([], null);
     const value = query?.value;
     const content = typeof value === 'string' ? value : value?.code;
     code.textContent = typeof content === 'string' ? content : decompiledText(content);

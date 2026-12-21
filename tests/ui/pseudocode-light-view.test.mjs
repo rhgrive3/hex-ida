@@ -186,6 +186,47 @@ test('folded preamble is one text node per line, gets tokens and links only when
   }
 });
 
+test('#10108: goal matches include later preamble and body rows, even when jumping before they arrive', async () => {
+  const restore = installFakeDom();
+  try {
+    const { findGoalHighlightLines } = await import('../../js/ui/function-analysis-presentation.js');
+    const pre = Array.from({ length: 2100 }, (_, i) => ({
+      kind: 'decl', indent: 0, text: i === 2040 ? 'static const char *hint = "target_value";' : `extern int item_${i};`,
+    }));
+    const body = Array.from({ length: 210 }, () => ({ kind: 'stmt', indent: 1, text: 'work();' }));
+    body[200].text = 'log("target_value");';
+    const lines = [...pre, ...BODY.slice(0, 2), ...body, ...BODY.slice(2)];
+    const hits = [];
+    const scrolled = [];
+    let jump;
+    const view = createDecompilerProvenanceView({ value: { pseudocode: lines.map(lineText).join('\n'), lines } }, {
+      cleanView: false, idaStyle: false, lineNotes: false, functionComment: 'not part of the search',
+      prepareLineHighlights(texts, jumpToFirst) {
+        jump = jumpToFirst;
+        const indices = findGoalHighlightLines(texts, { strings: ['target_value'] });
+        assert.deepEqual(indices, [2040, 2302]);
+        return { indices, apply(row, index) {
+          hits.push(index);
+          row.classList.add('hex-goal-highlight');
+          row.scrollIntoView = () => scrolled.push([index, view.code.contains(row)]);
+        } };
+      },
+    });
+    assert.equal(typeof jump, 'function');
+    assert.deepEqual(hits, [], 'first paint stays bounded');
+    jump();
+    assert.equal(view.code.classList.contains('show-prelude'), true);
+    await settle(() => hits.length === 2 && scrolled.length === 1);
+    assert.deepEqual(hits.sort((a, b) => a - b), [2040, 2302]);
+    assert.deepEqual(scrolled, [[2040, true]], 'jump waits for the first match in source order');
+    assert.equal(view.code.querySelectorAll('.hex-goal-highlight').length, 2);
+    jump();
+    assert.deepEqual(scrolled, [[2040, true], [2040, true]]);
+  } finally {
+    restore();
+  }
+});
+
 test('a long folded data blob is coloured in slices after unfolding and ends identical', async () => {
   const restore = installFakeDom();
   try {

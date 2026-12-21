@@ -18892,12 +18892,7 @@
     {
       "path": "tests/ux-review-54-candidate-summary.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "Timeout (>15s)",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/ux-review-55-search-relevance.test.mjs",
