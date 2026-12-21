@@ -915,3 +915,46 @@ test('refineAppleSwiftDecompile demangles _-stripped std:: nested Itanium C++ sy
   assert.match(res.code, /int ZNSa = 2;/);
   assert.equal(res.stats.symbolsDemangled, 3);
 });
+
+test('#9993 audit B240: clean-view JS labels distinguish complete trivia from an unfinished comment', () => {
+  const opts = { _engine: 'js' };
+  for (const [line, addStatement] of [
+    [' /* one */ \t /* two */ // note', true],
+    [' // note with /* an opener', true],
+    [' /* note */ return 1;', false],
+    [' /* unfinished', false],
+    [' /* one */\v/* two */', false],
+  ]) {
+    const lines = ['int f() {', 'tail:', line, '}'];
+    const expected = addStatement ? [lines[0], lines[1], '  ;', line, lines[3]] : lines;
+    assert.deepEqual(elideDeadStackSpills(lines, opts).lines, expected, line);
+    const objects = lines.map((text, row) => ({text, row, indent: 0, kind: 'stmt'}));
+    const result = elideDeadStackSpills(objects, opts).lines;
+    assert.deepEqual(result.map(out => out.text), expected.map(text => text === '  ;' ? ';' : text));
+    assert.deepEqual(result.filter(out => out.row !== null), objects);
+  }
+});
+
+test('#9993 audit B240: directives and continued macro rows are not mistaken for dead spills', () => {
+  const opts = { _engine: 'js' };
+  const slash = String.fromCharCode(92);
+  const macro = ['int f() {', ' int var_hold;', ' #define SCRIPT ' + slash,
+    ' var_hold = 3;', ' int var_drop;', ' var_drop = 7;', ' return 0;', '}'];
+  const bracketless = ['int f() {', ' int var_keep;', ' int var_dead;', ' if (flag)',
+    ' #define X(x) (x)', ' var_keep = 4;', ' var_dead = 9;', ' return 0;', '}'];
+  for (const [lines, dead] of [[macro, 'var_drop'], [bracketless, 'var_dead']]) {
+    assert.deepEqual(elideDeadStackSpills(lines, opts), { lines: lines.filter(line => !line.includes(dead)),
+      stats: { deadSpillsElided: 1, deadDeclsElided: 1 } });
+  }
+});
+
+test('#9993 audit B240: a closing brace ends the synthetic spill-display scope', () => {
+  const start = ['long f() {', ' *(uint64_t *)((uintptr_t)(sp) + 0x10) = x19;',
+    ' x19 = *(uint64_t *)((uintptr_t)(sp) + 0x10);', ' return 1;', '}'];
+  for (const suffix of [[' use(sp);'], [' consume(x19);'],
+    ['struct T {', ' long field;', '};', ' use(sp);']]) {
+    const result = foldCalleeSavedStackSpills([...start, ...suffix], { _engine: 'js' });
+    assert.equal(result.stats.calleeSavedSpillsFolded, 2);
+    assert.deepEqual(result.lines.slice(-suffix.length), suffix);
+  }
+});

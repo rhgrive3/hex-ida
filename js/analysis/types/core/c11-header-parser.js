@@ -131,6 +131,18 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
   const tokens = [];
   let i = 0;
   const s = exprStr.trim();
+  let unsignedLiteral = false;
+  function readInteger(num, end) {
+    i = end;
+    while (i < s.length && /[uUlL]/.test(s[i])) i++;
+    if (signedPreprocessor && i !== end) {
+      const suffix = s.slice(end, i);
+      if (!/^(?:[uU](?:[lL]|ll|LL)?|(?:[lL]|ll|LL)[uU]?)$/.test(suffix)) return false;
+      if (/[uU]/.test(suffix)) unsignedLiteral = true;
+    }
+    tokens.push({ type: 'num', value: num });
+    return true;
+  }
   while (i < s.length) {
     const ch = s[i];
     if (/\s/.test(ch)) { i++; continue; }
@@ -140,9 +152,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
       const digits = s.slice(i + 2, j).replace(/_/g, '');
       if (!digits || digits.length > MAX_HEX_LITERAL_DIGITS) return null;
       const num = BigInt('0x' + digits);
-      while (j < s.length && /[uUlL]/.test(s[j])) j++;
-      tokens.push({ type: 'num', value: num });
-      i = j;
+      if (!readInteger(num, j)) return null;
       continue;
     }
     if (ch === '0' && (s[i + 1] === 'b' || s[i + 1] === 'B')) {
@@ -151,9 +161,7 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
       const digits = s.slice(i + 2, j).replace(/_/g, '');
       if (!digits || digits.length > MAX_BIN_LITERAL_DIGITS) return null;
       const num = BigInt('0b' + digits);
-      while (j < s.length && /[uUlL]/.test(s[j])) j++;
-      tokens.push({ type: 'num', value: num });
-      i = j;
+      if (!readInteger(num, j)) return null;
       continue;
     }
     if (/[0-9]/.test(ch)) {
@@ -161,13 +169,11 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
       while (j < s.length && /[0-9]/.test(s[j])) j++;
       if (s[j] === '.' || s[j] === 'e' || s[j] === 'E') return null; // float, not int
       const raw = s.slice(i, j);
-      if (raw.length > MAX_DEC_LITERAL_DIGITS) return null;
+      if (raw.length > MAX_DEC_LITERAL_DIGITS || (signedPreprocessor && /^0[0-7]*[89]/.test(raw))) return null;
       const num = raw.length > 1 && raw[0] === '0' && /^[0-7]+$/.test(raw)
         ? BigInt('0o' + raw)
         : BigInt(raw);
-      while (j < s.length && /[uUlL]/.test(s[j])) j++;
-      tokens.push({ type: 'num', value: num });
-      i = j;
+      if (!readInteger(num, j)) return null;
       continue;
     }
     if (ch === "'" && i + 2 < s.length && s[i + 2] === "'") {
@@ -202,6 +208,9 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
     return null;
   }
   if (tokens.length === 0) return null;
+  // Truth conversion needs no unsigned promotions. Retain both branches
+  // when arithmetic, comparison or a conditional would need those rules.
+  if (unsignedLiteral && tokens.some(t => t.type === 'op' && !['(', ')', '!', '&&', '||'].includes(t.value))) return null;
 
   let pos = 0;
   const peek = () => tokens[pos] || null;
@@ -313,6 +322,10 @@ export function evalIntExpr(exprStr, envMap, maxDepth = PARSER_MAX_DEPTH, signed
       const op = consume().value;
       const right = parseUnary(depth, active);
       if (!active) { left = 0n; continue; }
+      // C makes both / and % undefined when the quotient is unrepresentable.
+      if (signedPreprocessor && op !== '*' && left === -(1n << 63n) && right === -1n) {
+        throw new Error('preprocessor division overflow');
+      }
       if (op === '*') left = bounded(left * right);
       else if (op === '/') {
         if (right === 0n) {
@@ -985,11 +998,6 @@ export function preprocessC11Header(source, options = {}) {
     };
     try {
       const expanded = expand(expr);
-      // This bounded integer evaluator does not model target-dependent
-      // unsigned promotions or conditional/function-like macro expressions.
-      // Do not choose a branch on those unsupported cases.
-      if (/\b(?:0[xX][\da-fA-F]+|0[bB][01]+|\d+)[uUlL]+\b/.test(expanded) ||
-          /\/|%/.test(expanded)) return null;
       const v = evalIntExpr(expanded, new Map(), PARSER_MAX_DEPTH, true);
       return v === null ? null : v !== 0 && v !== 0n;
     } catch { return null; }
@@ -1351,7 +1359,11 @@ const TYPE_SPEC_KEYWORDS = new Set([
 // Stage 3 & 4: Recursive-Descent Parser + 2-Pass Layout Calculation
 // ---------------------------------------------------------------------------
 export function parseLocalTypesHeader(source, options = {}) {
-  const { abi } = resolveTargetAbi(options);
+  const { abi, targetHint } = resolveTargetAbi(options);
+  // On explicit MSVC targets, a requested field alignment can exceed
+  // #pragma pack. Windows GNU and unspecified targets keep the usual cap.
+  const msMemberAlignment = /\bmsvc(?:\d+)?\b/.test(targetHint)
+    && !/\b(?:gnu|mingw(?:32|64)?|cygwin)\b/.test(targetHint);
   const maxDepth = options.maxDepth ?? PARSER_MAX_DEPTH;
   const { code, defines, includes, diagnostics:preprocessorDiagnostics, packByLine, macroByLine, uncertainConditionByLine, uncertainConditionalMeta } = preprocessC11Header(source, options);
   const tokens = tokenizeC11(code);
@@ -1628,6 +1640,9 @@ export function parseLocalTypesHeader(source, options = {}) {
     return false;
   };
   const currentPack = () => packStack[packStack.length - 1]?.pack || 0;
+  // The preprocessor merges branch-local packing. Synthetic tokens alone
+  // cannot reconstruct that state, including a deliberately unresolved null.
+  const packForLine = line => packByLine.has(line) ? packByLine.get(line) : currentPack();
 
   function skipBalanced(openCh, closeCh) {
     if (peek()?.value !== openCh) return;
@@ -2146,7 +2161,11 @@ export function parseLocalTypesHeader(source, options = {}) {
           panicRecover();
           continue;
         }
-        const fieldAlignAs = Math.max(fieldAttr.alignAs || 0, baseType.explicitAlign || 0);
+        // #pragma pack normally caps member alignment. A packed tag by
+        // itself only lowers the natural alignment, not an explicit request.
+        const pragma = packForLine(fieldLine);
+        const alignLimit = !msMemberAlignment && pragma > 0 ? pragma : Infinity;
+        const fieldAlignAs = Math.min(alignLimit, Math.max(fieldAttr.alignAs || 0, baseType.explicitAlign || 0));
         const fieldAlignUnknown = Boolean(fieldAttr.alignUnknown || baseType.alignUnknown);
 
         if (peek()?.value === ';') {
@@ -2187,6 +2206,11 @@ export function parseLocalTypesHeader(source, options = {}) {
               }
             }
           }
+          // A suffix belongs to this declarator only. Consume it before checking
+          // for the comma so the next member still gets its own declarator.
+          const suffix = peek()?.value;
+          const postField = suffix === '__attribute__' || suffix === '__declspec'
+            || suffix === '_Alignas' || suffix === 'alignas' ? skipAttributes() : null;
           fields.push({
             name: decl.name || '',
             anonymous: !decl.name,
@@ -2194,8 +2218,9 @@ export function parseLocalTypesHeader(source, options = {}) {
             arrayLen: decl.arrayLen,
             arrayLayoutUnknown: decl.arrayLayoutUnknown,
             bitWidth,
-            explicitAlign: fieldAlignAs,
-            alignUnknown: fieldAlignUnknown,
+            ...(postField?.isPacked ? { isPacked: true } : {}),
+            explicitAlign: Math.min(alignLimit, Math.max(fieldAlignAs, postField?.alignAs ?? 0)),
+            alignUnknown: fieldAlignUnknown || !!postField?.alignUnknown,
             line: fieldLine,
           });
           if (!match(',')) break;
@@ -2213,7 +2238,7 @@ export function parseLocalTypesHeader(source, options = {}) {
       }
 
       const packLines = [startTok.line, closingLine, ...fields.map(field => field.line)];
-      const packValues = packLines.map(line => packByLine.has(line) ? packByLine.get(line) : currentPack());
+      const packValues = packLines.map(packForLine);
       const unresolvedPack = packValues.some(value => value === null || value !== packValues[0]);
       if (unresolvedPack) diagnostics.push({line:startTok.line, message:`Unresolved packing for ${structName}`});
       const unresolvedExtent = fields.some(field => field.arrayLayoutUnknown);
@@ -2273,7 +2298,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         kind: tagKind,
         name,
         fields: [],
-        pack: currentPack(),
+        pack: packForLine(startTok.line) ?? 0,
         layoutState: 'partial',
         size: 0,
         align: 1,
@@ -2503,7 +2528,9 @@ export function parseLocalTypesHeader(source, options = {}) {
 
     const finalType = {
       ...baseType,
-      ptrDepth: (isFuncPtr || isPtrToArray) ? Math.max(1, fpPtrDepth) : ptrDepth,
+      // A leading star belongs to a callback's return type, but to an
+      // array's element type: int *(*row)[3] and typedef int *T; T (*row)[3].
+      ptrDepth: isFuncPtr ? Math.max(1, fpPtrDepth) : ptrDepth + (isPtrToArray ? fpPtrDepth : 0),
       isConst,
       isFuncPtr,
       funcParams,
@@ -2582,11 +2609,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         for (let i = packStack.length - 1; i >= 1; i--) {
           if (packStack[i].label === label) { idx = i; break; }
         }
-        if (idx >= 1) {
-          packStack.length = idx;
-        } else if (packStack.length > 1) {
-          packStack.pop();
-        }
+        if (idx >= 1) packStack.length = idx;
       } else if (packStack.length > 1) {
         packStack.pop();
       }
@@ -3104,7 +3127,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         if(!fieldBinding)fieldBinding=resolveRefBinding(f.type,compositeDefUnitId.get(def)??0,new Set(),false,true);
         const [described,placeholder]=describeCompositeBinding(fieldBinding,f.type);
         if(placeholder)hasPlaceholder=true;
-        return [f.name,f.arrayLen??null,f.bitWidth??null,f.explicitAlign||0,f.alignUnknown?1:0,described];
+        return [f.name,f.arrayLen??null,f.bitWidth??null,f.explicitAlign||0,f.alignUnknown?1:0,described,...(f.isPacked?[1]:[])];
       });
     }finally{compositeFingerprintActive.delete(def);}
     const shallowKey=fingerprint([def.kind,def.name,def.pack,def.explicitAlign,!!def.layoutUnknown,def.layoutState||null,fields]);
@@ -3667,7 +3690,7 @@ export function parseLocalTypesHeader(source, options = {}) {
         def.layoutState = 'partial';
         return;
       }
-      const baseEffAlign = Math.max(1, Math.min(rawAlign, packLimit));
+      const baseEffAlign = f.isPacked ? 1 : Math.max(1, Math.min(rawAlign, packLimit));
       const effAlign = Math.max(baseEffAlign, f.explicitAlign || f.type?.explicitAlign || 0);
       maxAlign = Math.max(maxAlign, effAlign);
 

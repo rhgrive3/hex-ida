@@ -606,6 +606,75 @@ test('Phase 15 parity: Round 1 C++ regression cases', () => {
   assert.deepStrictEqual(wasmNonStr, jsNonStr, 'reg-non-str-obj-line parity');
 });
 
+test('Phase 15 preserves signed assignment before division of an unsigned or widened sum', () => {
+  const display = (rhs, type = 'int', prefix = [], divisor = 2, parameter = 'int') => {
+    const src = [
+      `${type} midpoint(${parameter} lo, int hi)`,
+      '{',
+      ...prefix,
+      `    ${type} t2;`,
+      `    t2 = ${rhs};`,
+      `    return t2 / ${divisor};`,
+      '}',
+    ].join('\n');
+    resetAllTelemetry();
+    const out = idaStyleText(src, { _engine: 'wasm' });
+    assert.ok(getWasmCallCount('ida_style_full') >= 1, 'must exercise native style core');
+    assert.ok(!Object.keys(getFallbackCounts()).some((k) => k.startsWith('ida_style_full')));
+    return out.code;
+  };
+
+  // At lo = -5 and hi = -2, inlining the u32 sum would produce 2147483644,
+  // not -3. Other expressions must still be eligible for inlining.
+  for (const [rhs, prefix, divisor = 2, parameter = 'int'] of [
+    ['(uint32_t)lo + hi'],
+    ['lo + (uint32_t)hi'],
+    ['((uint32_t)lo + hi)'],
+    ['(uint32_t)v1 + t1', ['    int v1, t1;', '    v1 = lo;', '    t1 = hi;']],
+    ['(uint32_t)lo + (uint32_t)hi'],
+    ['(uint32_t)lo + 1'],
+    ['1u + (uint32_t)lo'],
+    ['lo + 1u'],
+    ['lo + 1UL', [], 3],
+    ['1uL + lo', [], 3],
+    ['lo + 1ULL', [], 3],
+    ['1LU + lo', [], 3],
+    ['lo + 1llU', [], 3],
+    ['1LLU + (uint32_t)lo', [], 3],
+    ['lo + 1L', [], 3],
+    ['1LL + lo', [], 3],
+    ['lo + 1l', [], 3],
+    ['1ll + lo', [], 3],
+    ['lo + 1u', [], 2, 'int16_t'],
+    ['1U + lo', [], 2, 'int8_t'],
+    ['lo + 1LL', [], 3, 'int64_t'],
+    ['lo + 1', [], 3, 'int64_t'],
+    ['lo + 1', [], 3, 'uint32_t'],
+    ['1 + lo', [], 3, 'uint64_t'],
+    ['hi + lo', [], 3, 'uint32_t'],
+    ['lo + 0x80000000'],
+    ['020000000000 + lo'],
+    ['lo + 2147483648', [], 3],
+    ['3000000000 + lo', [], 3],
+    ['lo + (uint32_t)1'],
+    ['(uint32_t)1 + lo'],
+    ['(uint32_t)0x80000000 + lo'],
+  ]) {
+    const code = display(rhs, 'int', prefix, divisor, parameter);
+    const boundaries = [...code.matchAll(/\bint\s+(\w+)\s*(?:;\s*\1\s*)?=/g)];
+    assert.ok(
+      boundaries.some(([, name]) => new RegExp(`\\b${name}\\s*/\\s*${divisor}\\b`).test(code)),
+      `missing signed assignment before division for ${rhs}:\n${code}`,
+    );
+  }
+  assert.doesNotMatch(display('(uint32_t)lo + hi', 'uint32_t'), /\bt2\b/);
+  assert.doesNotMatch(display('(uint32_t)lo < (uint32_t)hi'), /\bt2\b/);
+  for (const rhs of ['lo + 1', 'lo + 2147483647', 'lo + 0x7FFFFFFF', '017777777777 + lo']) {
+    assert.doesNotMatch(display(rhs), /\bt2\b/, `signed-int sum can still inline: ${rhs}`);
+  }
+  assert.doesNotMatch(display('lo + 1LL', 'int64_t'), /\bt2\b/);
+});
+
 // ============================================================================
 // 8. Real Binary 50-Function Parity Gate (/tmp/bainary-test/bainary-test)
 // ============================================================================
@@ -656,4 +725,90 @@ test('Phase 15 real-binary 50-function parity: idaStyleText + liftReexecutableTe
     ([k]) => k.startsWith('ida_style_full') && k !== 'ida_style_full:wasm_disabled',
   );
   assert.equal(styleFbs.length, 0, `expected 0 ida_style_full fallbacks on real binary, got ${JSON.stringify(styleFbs)}`);
+});
+
+test('REG-PHASE15-ABI', () => {
+  const source = `void f(uint64 a1)
+{
+*(uint32_t *)(uintptr_t)(a1) = 2;
+}`;
+  const { wasmOut } = assertReexecParity('ABI', source);
+  assert.match(wasmOut.code, /^void f\(uint64 a1\)/);
+  assert.match(wasmOut.code, /\*\(uint32_t \*\)a1 = 2;/);
+});
+
+test('REG-PHASE15-SCOPE', () => {
+  const source = `uint64 f(uint64 a1, uint64 a2)
+{
+uint64 addr;
+addr = a1 + 32;
+if (a2 == 1) { foo(); bar(); goto loc_B; }
+*(uint128 *)((uintptr_t)(addr) - 16) = a2;
+return addr + 32;
+loc_B:
+return 0;
+}`;
+  const { wasmOut } = assertReexecParity('SCOPE', source);
+  assert.match(wasmOut.code, /\*\(uint128 \*\)\(addr - 16\)/);
+});
+
+test('REG-PHASE15-ALIAS', () => {
+  const source = `uint64 f(uint64 a1, uint64 a2)
+{
+uint64 val;
+uint64 ptr;
+*(uint8_t *)((uintptr_t)(a1) + 200) = a2;
+if (a2 == 0) {
+ptr = *(uint64_t *)((uintptr_t)(a1) + 56);
+val = *(uint8_t *)((uintptr_t)(a1) + 202);
+return val + ptr;
+}
+return 0;
+}`;
+  const { wasmOut } = assertReexecParity('ALIAS', source);
+  assert.match(wasmOut.code, /uint8_t \*a1_p2 = \(uint8_t \*\)a1;\n\nuint/);
+});
+
+test('REG-PHASE15-STRUCT', () => {
+  const source = `uint64 f(uint64 a1)
+{
+uint64 val;
+val = *(uint8_t *)((uintptr_t)a1 + 23);
+foo(a1->field_8);
+return val + *(uint64_t *)a1;
+}`;
+  const { wasmOut } = assertTextParity('STRUCT', source);
+  assert.doesNotMatch(wasmOut.code, /typedef struct/);
+  assert.match(wasmOut.code, /a1->field_8/);
+});
+
+test('REG-PHASE15-BACKEDGE', () => {
+  const source = `void f(uint64 a1)
+{
+loc_A:
+a1 = read_next(a1);
+if (a1 != 0) goto loc_F;
+goto loc_A;
+__asm("br x2");
+loc_F:
+finish(a1);
+}`;
+  const { wasmOut } = assertReexecParity('BACKEDGE', source);
+  assert.match(wasmOut.code, /while \( 1 \)[^]*goto loc_F;[^]*__asm/);
+  assert.match(assertTextParity('display', source).wasmOut.code, /while \( 1 \)/);
+});
+
+test('REG-IDA-REGISTER-ADDRESS: retain the pointer conversion in a saved integer register', () => {
+  const input = `uint32 readbyte(void *a1, int64 a2)
+{
+    uint64 x0;
+    uint64 x9;
+    x0 = a1;
+    x9 = x0 + a2;
+    use(x0);
+    return *(uint8_t *)x9;
+}`;
+  assert.match(assertTextParity('pointer register', input).wasmOut.code, /v1 = \(uintptr_t\)a1;/);
+  const scalar = input.replace('void *a1', 'int64 a1');
+  assert.match(assertTextParity('integer register', scalar).wasmOut.code, /v1 = a1;/);
 });

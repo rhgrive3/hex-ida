@@ -27,12 +27,58 @@ export function liftEmms(instruction, context) {
   const ctx = createX86EffectContext(instruction, context);
   const raw = Uint8Array.from(ctx.instruction.rawBytes || []);
   if (raw.length < 2 || raw[raw.length - 2] !== 0x0f || (raw[raw.length - 1] !== 0x77 && raw[raw.length - 1] !== 0x0e)) return null;
+  const hasLock = [...(ctx.instruction?.detail?.prefixes?.legacy || [])].includes(0xf0)
+    || (() => {
+      for (let i = 0; i < raw.length - 2; i += 1) {
+        if (raw[i] === 0xf0) return true;
+      }
+      return false;
+    })();
+  if (hasLock) {
+    return ctx.partial(`x86-${family === 'femms' ? 'femms' : 'emms'}-lock-prefix-invalid`, ['registers', 'other'], { metadata:{ encodingValidated:false } });
+  }
+  const isFemms = family === 'femms' || raw[raw.length - 1] === 0x0e;
+  if (!isFemms) {
+    const legacy = [...(ctx.instruction?.detail?.prefixes?.legacy || [])];
+    const hasInvalidPrefix = legacy.some((b) => b === 0x66 || b === 0xf2 || b === 0xf3)
+      || (() => {
+        for (let i = 0; i < raw.length - 2; i += 1) {
+          const b = raw[i];
+          if (b === 0x66 || b === 0xf2 || b === 0xf3) return true;
+          const isAllowedPrefix = [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x67].includes(b) || (b >= 0x40 && b <= 0x4f);
+          if (!isAllowedPrefix) return true;
+        }
+        return false;
+      })();
+    if (hasInvalidPrefix) {
+      return ctx.partial('x86-emms-prefix-invalid', ['registers', 'other'], { metadata:{ encodingValidated:false } });
+    }
+  }
+  if (family === 'femms' || raw[raw.length - 1] === 0x0e) {
+    const fptw = x86RegisterOperand('fptw');
+    if (!fptw || !ctx.writeRegister(fptw, ctx.constant(16, 0xffffn))) return ctx.partial('x86-femms-tag-write-failed', ['registers']);
+    // FEMMS makes all eight fixed 80-bit slots undefined. Their MMX
+    // aliases share the same physical 640-bit backing store.
+    const stack = x86RegisterOperand('x87-stack');
+    if (!stack) return ctx.partial('x86-femms-data-state-unavailable', ['registers']);
+    const [undefinedStack] = ctx.intrinsic('x86.femms.clear_x87_mmx_undefined', [], [640], {
+      determinism: 'nondeterministic', registersWritten: ['x87-stack'],
+      undefinedResult: { widthBits:640, mask:(1n << 640n) - 1n, class:'fully', reason:'FEMMS leaves x87/MMX register contents undefined' },
+      metadata: { x87TagWord: 'all-empty', mmxDataPreserved: false, requires3DNowFeature: true },
+    });
+    if (!ctx.writeRegister(stack, undefinedStack)) return ctx.partial('x86-femms-data-write-failed', ['registers']);
+    return ctx.finish({
+      family: 'simd',
+      possibleFaults: [possibleFeatureFault('invalid-opcode'), possibleFeatureFault('device-not-available')],
+      metadata: { operation: 'femms', x87TagWord: 'all-empty', mmxDataPreserved: false, requires3DNowFeature: true },
+    });
+  }
   const fptw = x86RegisterOperand('fptw');
   if (!fptw || !ctx.writeRegister(fptw, ctx.constant(16, 0xffffn))) return ctx.partial('x86-emms-tag-write-failed', ['registers']);
   return ctx.finish({
     family: 'simd',
     possibleFaults: [possibleFeatureFault('device-not-available')],
-    metadata: { operation: family === 'femms' ? 'femms' : 'emms', x87TagWord: 'all-empty', mmxDataPreserved: true, mmxX87AliasModeled: true },
+    metadata: { operation: 'emms', x87TagWord: 'all-empty', mmxDataPreserved: true, mmxX87AliasModeled: true },
   });
 }
 const X87_PUSH = new Set(['fld','fld1','fldz','fldl2e','fldl2t','fldlg2','fldln2','fldpi','fild','fbld']);

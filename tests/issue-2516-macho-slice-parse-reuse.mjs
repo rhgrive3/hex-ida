@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { MemoryByteSource } from '../js/binary/source.js';
-import { parseMachOSource, clearMachOSourceCache } from '../js/binary/macho-source-cache.js';
+import { parseMachOSource, clearMachOSourceCache, __machoSourceCacheForTests } from '../js/binary/macho-source-cache.js';
 import { parseMachOSource as parseMachOSourceRaw } from '../js/binary/source-loaders.js';
 
 function fatFixture() {
@@ -27,17 +27,86 @@ function fatFixture() {
 
 const RANGES = { pageSize: 64 * 1024, maxPageSize: 2 * 1024 * 1024, maxCachedBytes: 16 * 1024 * 1024, maxReads: 4096 };
 
+function countedSource(bytes) {
+  const memory = new MemoryByteSource(bytes);
+  let reads = 0;
+  return {
+    size: memory.size,
+    maxReadLength: memory.maxReadLength,
+    revision: 'v1',
+    get reads() { return reads; },
+    read(offset, length, options) {
+      reads++;
+      return memory.read(offset, length, options);
+    },
+  };
+}
+
+test('#9993 string options distinguish cycles from shared references and ordinary text', () => {
+  const key = strings => __machoSourceCacheForTests.cacheKey({ sliceIndex: 1, strings });
+  const item = { label: '日本語', index: 12n };
+  const shared = [item, item];
+  const options = { groups: [shared, shared], signal: new AbortController().signal, onProgress() {} };
+  const expanded = { groups: [[{ ...item }, { ...item }], [{ ...item }, { ...item }]] };
+  assert.equal(key(options), key(expanded), 'siblings are not back-edges');
+  assert.notEqual(key({ item }), key({ item: { ...item, index: '12' } }));
+  const loop = { children: [] };
+  loop.children.push(loop);
+  const serialized = key({ loop });
+  assert.equal(serialized, key({ loop: structuredClone(loop) }));
+  assert.notEqual(serialized, key({ loop: { children: ['[Circular]'] } }));
+  assert.notEqual(serialized, key({ loop: { children: [{ nonPrimitive: '[Circular]' }] } }));
+  assert.notEqual(serialized, key({ loop: { children: [['ref', 1]] } }), 'caller array is not a back-edge');
+  const childLoop = { children: [] };
+  childLoop.children.push(childLoop.children);
+  assert.notEqual(serialized, key({ loop: childLoop }), 'back-edges to different ancestors are distinct');
+  assert.notEqual(key({ index: 12n }), key({ index: { nonPrimitive: '12' } }));
+  assert.notEqual(key({ index: 12n }), key({ index: ['bigint', '12'] }));
+  assert.equal(loop.children[0], loop, 'serialization must not mutate caller data');
+});
+
+test('#9993 lookalike option records do not reuse a cyclic parse', async () => {
+  const source = countedSource(fatFixture());
+  const read = groups => parseMachOSource(source, { sliceIndex: 1, ranges: RANGES, strings: { groups } });
+  const cyclic = [];
+  cyclic.push(cyclic);
+  await read(cyclic);
+  const initial = source.reads;
+  assert.ok(initial > 0);
+  await read([{ nonPrimitive: '[Circular]' }]);
+  assert.equal(source.reads, initial * 2, 'ordinary data needs its own parse');
+  await read(structuredClone(cyclic));
+  await read([{ nonPrimitive: '[Circular]' }]);
+  assert.equal(source.reads, initial * 2, 'both equivalent inputs should hit their own cached parse');
+});
+
+test('#9993 shared options reuse cache across calls, not across source or revision changes', async () => {
+  const first = countedSource(fatFixture());
+  const second = countedSource(fatFixture());
+  const read = (source, groups) => parseMachOSource(source, { sliceIndex: 1, ranges: RANGES, strings: { groups } });
+  const shared = { label: 'same' };
+  const a = await read(first, [shared, shared]);
+  const initial = first.reads;
+  assert.ok(initial > 0);
+  const b = await read(first, [{ ...shared }, { ...shared }]);
+  assert.equal(first.reads, initial);
+  assert.notEqual(a, b);
+  assert.equal(b.metadata.fat.selected.offset, 0x8000n);
+  await read(second, [shared, shared]);
+  assert.equal(second.reads, initial);
+  first.revision = 'v2';
+  await read(first, [shared, shared]);
+  assert.equal(first.reads, initial * 2);
+  clearMachOSourceCache(first);
+  await read(first, [shared, shared]);
+  await read(second, [shared, shared]);
+  assert.equal(first.reads, initial * 3);
+  assert.equal(second.reads, initial, 'clearing one source must not evict its neighbor');
+});
+
 test('#2516 selected FAT slice parse is single-flight across analysis and pointer consumers', async () => {
   const bytes = fatFixture();
-  const source = new MemoryByteSource(bytes);
-  clearMachOSourceCache(source);
-
-  let rawCalls = 0;
-  const wrapped = {
-    size: source.size,
-    maxReadLength: source.maxReadLength,
-    read: (offset, length, options = {}) => { rawCalls += 1; return source.read(offset, length, options); },
-  };
+  const wrapped = countedSource(bytes);
   const workerOptions = { sliceIndex: 1, ranges: RANGES };
 
   const first = parseMachOSource(wrapped, { ...workerOptions });
@@ -50,14 +119,11 @@ test('#2516 selected FAT slice parse is single-flight across analysis and pointe
   const third = await parseMachOSource(wrapped, { ...workerOptions });
   assert.equal(third.metadata.fat.selected.offset, 0x8000n);
 
-  const baseline = await (async () => {
-    const probeSource = new MemoryByteSource(bytes);
-    clearMachOSourceCache(probeSource);
-    await parseMachOSourceRaw(probeSource, { sliceIndex: 1 });
-    return rawCalls;
-  })();
-  assert.ok(rawCalls <= baseline + 1, `reparse avoided: ${rawCalls} vs baseline ${baseline + 1}`);
-  clearMachOSourceCache(source);
+  const probe = countedSource(bytes);
+  await parseMachOSourceRaw(probe, workerOptions);
+  assert.ok(probe.reads > 0);
+  assert.equal(wrapped.reads, probe.reads, 'three requests must cost exactly one uncached read sequence');
+  clearMachOSourceCache(wrapped);
 });
 
 test('#2516 pointer-resolution cancellation does not destroy the shared slice parse', async () => {

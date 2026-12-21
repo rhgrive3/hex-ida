@@ -153,7 +153,7 @@ struct alignas(4) HexExprTidyEdit {
   uint16_t reserved;      // +0x0E 0
 };
 
-struct alignas(4) HexExprTidyArgs {
+struct alignas(sizeof(void*)) HexExprTidyArgs {
   const char*                  text_buf;       // +0x00
   uint32_t                     text_buf_len;   // +0x04
   uint32_t                     sig_off;        // +0x08

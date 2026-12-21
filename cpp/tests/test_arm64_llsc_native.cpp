@@ -27,6 +27,7 @@ alignas(64) uint8_t out_buf[8 * 1024 * 1024];
 struct Out {
   bool ok = false;
   bool validate_rejected = false;
+  bool ssa_rejected = false;
   uint32_t unhandled = 0u;
   std::string text;
 };
@@ -45,6 +46,7 @@ Out run(const uint32_t (&words)[N]) {
   Out r;
   r.ok = (st == HEX_OK && out.failed_stage == IRV2_OK);
   r.validate_rejected = (out.failed_stage == IRV2_VALIDATE && !out.validate.ok);
+  r.ssa_rejected = (st == HEX_ERR_UNSUPPORTED && out.failed_stage == IRV2_SSA);
   r.unhandled = out.validate.unhandled_op_count;
   if (out.text && out.text_len != 0u) r.text.assign(out.text, out.text_len);
   return r;
@@ -185,8 +187,15 @@ int main() {
   }
   {
     // The address register changes between LDXR and STXR.
+    // At the function entry, X0 is also carried around the back edge into
+    // block 0, which has no PHI: the SSA stage refuses it first (stable ID
+    // PR10016-ENTRY-LOOP). Behind a NOP the loop has its PHIs and the
+    // irregular shape keeps the rejected diagnostic form.
     const uint32_t w[] = {0x885f7c08u, 0x91001000u, 0x880a7c08u, 0x35ffffaau, 0xd65f03c0u};
-    expect_rejected(run(w));
+    const Out o = run(w);
+    CHECK_LL(!o.ok && o.ssa_rejected);
+    const uint32_t wn[] = {0xd503201fu, 0x885f7c08u, 0x91001000u, 0x880a7c08u, 0x35ffffaau, 0xd65f03c0u};
+    expect_rejected(run(wn));
   }
   {
     // LDXP/STXP pair loop is not an idiom this lowering handles.
@@ -200,8 +209,15 @@ int main() {
   }
   {
     // A call between the load and the store.
+    // At the function entry the call's X0 clobber is carried around the back
+    // edge into block 0 and the next LDXR reads X0, so the SSA stage refuses
+    // it first (stable ID PR10016-ENTRY-LOOP). Behind a NOP (the BL is
+    // re-targeted to the same callee) it keeps the rejected diagnostic form.
     const uint32_t w[] = {0x885f7c08u, 0x97ffffd7u, 0x880a7c08u, 0x35ffffaau, 0xd65f03c0u};
-    expect_rejected(run(w));
+    const Out o = run(w);
+    CHECK_LL(!o.ok && o.ssa_rejected);
+    const uint32_t wn[] = {0xd503201fu, 0x885f7c08u, 0x97ffffd6u, 0x880a7c08u, 0x35ffffaau, 0xd65f03c0u};
+    expect_rejected(run(wn));
   }
   {
     // A recognized loop followed by an unpaired STXR: the whole function stays rejected.

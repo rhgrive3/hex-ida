@@ -219,3 +219,24 @@ test('[FullFix-Track9][P1] deleteSessionsForBinary returns false for empty binar
   assert.equal(indexedDB.records.has('session:bin-keep:0'), true);
   assert.equal(indexedDB.storeDeleteCalls.length, 0);
 });
+
+test('#9993 batch 8: session cleanup distinguishes colon-containing binary identities', async () => {
+  const indexedDB = createSpecCompliantIndexedDB();
+  const store = new AnalysisResumeStore({ indexedDB, analysisIdentity: 'track9-colon', storage: null });
+  await store.save('base', 0, { lastGoal: { id: 'remove' } });
+  await store.save('base:child', 0, { lastGoal: { id: 'keep' } });
+  await store.save('base:child', 12, { lastGoal: { id: 'keep-12' } });
+  await store.save('base2', 0, { lastGoal: { id: 'neighbor' } });
+  await store.put('session:base:invalid', { unrelated: true });
+  assert.equal(await store.deleteSessionsForBinary('base'), true);
+  assert.deepEqual(indexedDB.storeDeleteCalls, ['session:base:0']);
+  assert.equal(indexedDB.cursorDeleteCalls, 0);
+  assert.equal((await store.load('base:child', 0)).lastGoal.id, 'keep');
+  assert.equal((await store.load('base:child', 12)).lastGoal.id, 'keep-12');
+  assert.equal((await store.load('base2', 0)).lastGoal.id, 'neighbor');
+  assert.equal(indexedDB.records.has('session:base:invalid'), true);
+  assert.equal(await store.deleteSessionsForBinary('base:child'), true);
+  assert.deepEqual(indexedDB.storeDeleteCalls.slice().sort(), [
+    'session:base:0', 'session:base:child:0', 'session:base:child:12',
+  ]);
+});

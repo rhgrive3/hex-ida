@@ -24,6 +24,9 @@ const DEFAULTS = {
   symbolsReady: false,
 };
 
+// #9993: bound one synchronous notification cascade; a listener toggling
+// a value indefinitely must not hang the UI (issue-9573 regression suite).
+const MAX_NOTIFICATION_PATCHES = 1024;
 const FORBIDDEN_STATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function defaultState() {
@@ -43,10 +46,12 @@ export class Store {
   constructor() {
     this.state = defaultState();
     this.listeners = new Set();
+    this._notifying = false;
+    this._pendingPatches = [];
   }
   get(key) { return Object.hasOwn(this.state, key) ? this.state[key] : undefined; }
   set(patch) {
-    if (!patch || typeof patch !== 'object') return;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return;
     const keys = Object.keys(patch);
     for (const k of keys) {
       if (FORBIDDEN_STATE_KEYS.has(k)) throw new TypeError('state-key-invalid');
@@ -56,7 +61,26 @@ export class Store {
     for (const k of keys) {
       if (!Object.is(this.state[k], patch[k])) { this.state[k] = patch[k]; changed = true; }
     }
-    if (changed) for (const fn of this.listeners) invokeListener(fn, this.state, patch);
+    if (changed) this._notify(patch);
+  }
+  // A listener may synchronously update state. Finish delivering the current
+  // patch before broadcasting the resulting patch, including reset events.
+  _notify(patch) {
+    if (this._pendingPatches.length >= MAX_NOTIFICATION_PATCHES) return;
+    this._pendingPatches.push(patch);
+    if (this._notifying) return;
+    this._notifying = true;
+    try {
+      for (let i = 0; i < this._pendingPatches.length && i < MAX_NOTIFICATION_PATCHES; i++) {
+        const current = this._pendingPatches[i];
+        for (const fn of [...this.listeners]) {
+          if (this.listeners.has(fn)) invokeListener(fn, this.state, current);
+        }
+      }
+    } finally {
+      this._pendingPatches.length = 0;
+      this._notifying = false;
+    }
   }
   subscribe(fn) {
     if (typeof fn !== 'function') throw new TypeError('state-listener-invalid');
@@ -81,7 +105,7 @@ export class Store {
         changed = true;
       }
     }
-    if (changed) for (const fn of this.listeners) invokeListener(fn, this.state, patch);
+    if (changed) this._notify(patch);
   }
 }
 

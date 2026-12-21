@@ -10,13 +10,46 @@ is sound. A solver timeout or unknown is a failure, not a pass.
 
 ## Initial proof coverage
 
+- #10101, `REG-ADDS-W-GE`. With a single local flags use and GP
+  parameter or phi operands, the display backend projects 32-bit ADDS
+  GE/LT as the sign of the sum of two sign-extended words. The sum fits
+  in a signed 64-bit value. At INT32_MAX + 1, N and V are both one,
+  so a signed test of the wrapped word would choose the wrong arm.
+  `cast-expr-simplify-proof.py` checks both actual printer expressions,
+  proves their bounds and compares them to architectural N and V for
+  all input words. The selected W value still wraps before ASR.
+
 - #10026: unsigned IR direct 32-bit multiply/shift, 32-bit add-fixup,
   64-bit UMULH, signed 32-bit and 64-bit high product with sign correction. The full-domain endpoint criterion replaces sample-only
   checks; the solver checks the affine residual lemma and representative
   constant families. The harness compiles the actual implementation and
   cross-checks the generic criterion exhaustively at reduced widths.
 - Textual JS/WASM sufficient error-bound arithmetic is also proved; the actual native guard is exercised on valid and invalid constants.
-- Not yet covered: textual parser/matcher provenance, modulo provenance, and matcher widths/extension provenance.
+- #10101, `HEX-SDIV32-PRODUCT-SIGN`: signed widened multiply with
+  product-sign correction and the same-word shifted-add remainder factor.
+  Each of these two new native admission paths must check a certificate
+  predicate over the observed widths, operations and resolved SSA identities.
+  The proof runner instantiates those same production predicates with
+  symbolic operands and checks their implication of the arithmetic lemma
+  preconditions with Z3. It also replays representative native IR graphs,
+  independently checks returned rewrite certificates against the graph, and
+  proves the admitted numeric witness tuples over the whole operand domain.
+  Removing either SSA identity condition makes its symbolic implication fail
+  and admits an invalid native witness. This is not a proof of the entire
+  IR extractor, textual parser, or other matcher shapes.
+- `HEX-CCMP-DISPLAY-CSET`: only Display mode, one 0/1 select reader of width 32 and
+  two same-block integer SUB flag producers over pure GP operands. The stage
+  uses the same matcher when removing the numeric temporary and when lowering
+  the comparison. The cast/expression proof probes actual native output for
+  all 12,800 direct input witnesses (both 32/64-bit compare widths, 10×10
+  relational conditions, all 16 immediate flag words, both 0/1 polarities).
+  It checks emitted operand identities/casts, compares the false-arm choice
+  to architectural NZCV, and uses Z3 to prove all 20 distinct typed
+  comparisons and both boolean compositions. Arithmetic, numeric flag uses,
+  nonrelational conditions, FP, chained CCMP and strict recompilation do not
+  use this display projection.
+- Not yet covered generally: textual parser/matcher provenance, other modulo
+  shapes, and other matcher widths/extension provenance.
   Do not claim universal decompiler equivalence from this proof.
 
 - #10060: nested GP integer cast collapse across all 1,000 `(src, mid, out)`
@@ -31,3 +64,29 @@ is sound. A solver timeout or unknown is a failure, not a pass.
 
 Run: `python3 tools/validation/magic-division-proof.py` and `python3 tools/validation/cast-expr-simplify-proof.py` (Z3 CLI and C++20 compiler).
 The PR workflow runs these whenever their proof inputs change.
+
+### ARM64 legacy display in #10101
+
+For `REG-ARM64-ADDS-FLAGS`, an adjacent zero or sign test can read the
+materialized result. Other uses need the two values saved at ADDS, before
+a register overwrite. For example, adding 8 to -16 produces -8, so MI must
+branch. Testing the updated counter plus 8 would incorrectly yield zero.
+The projection probe checks 28 actual branch predicates and the solver
+checks carry, overflow and signed comparisons for 32 and 64 bits.
+
+For `REG-ARM64-VECTOR-BYTES`, the same probe enumerates the EOR3 and
+128-bit EXT encodings and checks the production statement for each.
+It checks FMOV and byte insertion with intervening writes, calls, joins
+and invalid encodings. The solver proves the corresponding bit operations.
+The legacy regression tests check that a shared call or load executes once.
+Run both the probe and solver with `python3 tools/validation/cast-expr-simplify-proof.py`.
+
+For `REG-ARM64-EOR3`, `tests/machine-effects/arm64-simd-core.test.mjs`
+checks the production read, XOR and write graph against odd parity at each
+bit for all 15 register alias partitions. All reads precede the full 128-bit
+write. The 16B shape and the four register fields must agree with any
+supplied encoding. The SIMD denominator assembles and decodes three real
+forms while retaining the original 891-case digest. The main-engine test
+in `tests/expr-magic-division-evicted.test.mjs` follows both halves from
+input through vector storage and extraction. The solver above also checks
+64-bit EXT and byte-zero insertion with an arbitrary prior destination.

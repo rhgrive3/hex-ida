@@ -1,0 +1,21 @@
+// Raw words for unallocated / boundary encodings (assembled with .inst, oracle = llvm-objdump-18).
+.inst 0x8bc20420
+.inst 0x0b02fc20
+.inst 0x8b2217e0
+.inst 0x8b6203e0
+.inst 0x0a02fc20
+.inst 0xdc000040
+.inst 0x7ac00020
+.inst 0x3ac00820
+.inst 0x1a400800
+.inst 0x5e200800
+.inst 0x5f000000
+.inst 0x00000000
+.inst 0x5500201f
+.inst 0x5520201f
+.inst 0x553fffff
+.inst 0x5510001f
+.inst 0x55001fff
+.inst 0x5520e01f
+.inst 0x0c408000
+.inst 0x0d40e000

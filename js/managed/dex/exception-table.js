@@ -6,7 +6,7 @@ import { dexTypeInfo } from './descriptor.js';
 
 // A handler_off is a byte offset from the encoded_catch_handler_list start,
 // including the list's leading ULEB count, not an IL/code-unit displacement.
-export function decodeDexExceptionTable(bytes, { methodId, insnsStart, insnsSize, triesSize, types, boundaries, limit = bytes.length, maxExceptionRegions = 1024 }) {
+export function decodeDexExceptionTable(bytes, { methodId, insnsStart, insnsSize, triesSize, types, boundaries, payloadOffsets = null, limit = bytes.length, maxExceptionRegions = 1024 }) {
   if (!Number.isSafeInteger(maxExceptionRegions) || maxExceptionRegions < 0) fail('dex-invalid-exception-region-budget');
   checkedRange(bytes.length, 0, limit, 'dex-invalid-exception-data-limit');
   if (triesSize === 0) return { regions:[], handlerOffsets:new Set() };
@@ -57,8 +57,9 @@ export function decodeDexExceptionTable(bytes, { methodId, insnsStart, insnsSize
     const start = triesStart + i * 8;
     const first = view.getUint32(start, true), count = view.getUint16(start + 4, true);
     const end = first + count, handlerOff = view.getUint16(start + 6, true);
+    const endAtPayload = end < insnsSize && (payloadOffsets ? payloadOffsets.has(end * 2) : (() => { const w = view.getUint16(insnsStart + end * 2, true); return w === 0x0100 || w === 0x0200 || w === 0x0300; })());
     if (count === 0 || first < previousEnd || end > insnsSize || !boundaries.has(first * 2)
-      || (end !== insnsSize && !boundaries.has(end * 2))) fail('dex-try-range-invalid');
+      || (end !== insnsSize && !boundaries.has(end * 2) && !endAtPayload)) fail('dex-try-range-invalid');
     previousEnd = end;
     const handler = byOffset.get(handlerOff);
     if (!handler) fail('dex-try-handler-offset-invalid');

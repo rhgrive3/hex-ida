@@ -12,6 +12,10 @@ import { X86_LONG64_EVEX_DENOMINATOR_FAMILY_SET } from './evex-denominator-famil
 // Membership in the frozen decoder denominator itself is the single authority for owner
 // retention (X86_LONG64_EVEX_DENOMINATOR_FAMILIES below); this narrower set is only the
 // list of families whose generic operand-role semantics have been proven for exact lifts.
+const FOUR_REG_GROUP_EVEX_FAMILIES = new Set([
+  'v4fmaddps', 'v4fnmaddps', 'v4fmaddss', 'v4fnmaddss', 'vp4dpwssd', 'vp4dpwssds',
+]);
+
 const PROVEN_GENERIC_EVEX_FAMILIES = new Set([
   'v4fmaddps',
   'v4fmaddss',
@@ -72,17 +76,20 @@ export function classifyEvexCategory(name) {
   // None). Classifying them as fp minted architecturally nonexistent MXCSR
   // dependencies and #XM candidates.
   if (/^vblendmp[ds]$/.test(lower)) return 'simd';
-  if (/^vp(?!er[\w]*p[sd])/.test(lower) || /^valign|^vbroadcasti|^vextracti|^vinserti|^vshufi|^vcompress[bwdq]|^vexpand[bwdq]/.test(lower) || /^k[a-z]/.test(lower)) {
+  if (/^vp(?!er[\w]*p[sd])/.test(lower) || /^valign|^vbroadcast|^vextracti|^vinserti|^vshufi|^vcompress[bwdq]|^vexpand[bwdq]|^v(?:gather|scatter)pf/.test(lower) || /^k[a-z]/.test(lower)) {
     return 'simd';
   }
   return 'fp';
 }
 
-function inferredEvexAccess(operand, index, { compare, isPrefetch, family, base, info }) {
+function inferredEvexAccess(operand, index, { compare, isPrefetch, isFourRegAccumulate, family, base, info }) {
   if (isPrefetch) return Object.freeze({ read: true, write: false, inferred: true });
   if (/^vu?comi/.test(family)) return Object.freeze({ read: true, write: false, inferred: true });
-  if (index === 0 && (/2m$/.test(family) || /qmb$/.test(family) || /^vp(?:testm|cmp)/.test(family))) {
+  if (index === 0 && (/2m$/.test(family) || /qmb$/.test(family) || /^vp(?:testn?m|cmp)/.test(family))) {
     return Object.freeze({ read: false, write: true, inferred: true });
+  }
+  if (isFourRegAccumulate && index === 0) {
+    return Object.freeze({ read: true, write: true, inferred: true });
   }
   const access = String(operand?.access || 'unknown');
   if (access !== 'unknown') {
@@ -137,6 +144,7 @@ export function liftEvex(instruction, context, family, provenanceSource = instru
   const category = classifyEvexCategory(family);
   const base = baseFamily(family);
   const isPrefetch = /gatherpf|scatterpf/.test(family);
+  const isFourRegAccumulate = FOUR_REG_GROUP_EVEX_FAMILIES.has(family);
   const compare = /^v(?:p?cmp|ptest|fpclass|u?comi)/.test(family);
 
   // A synthetic/unqualified `v*` spelling that is not in the frozen decoder
@@ -186,13 +194,27 @@ export function liftEvex(instruction, context, family, provenanceSource = instru
 
   for (let index = 0; index < operands.length; index += 1) {
     const operand = operands[index];
-    const role = inferredEvexAccess(operand, index, { compare, isPrefetch, family, base, info });
+    const role = inferredEvexAccess(operand, index, { compare, isPrefetch, isFourRegAccumulate, family, base, info });
     if (operand?.type === 'register') {
       if (role.read) {
         const value = ctx.readRegister(operand);
         if (!value) return ctx.partial('x86-evex-register-read-unmodelled', ['registers'], { metadata: { family: category, operation: family, operandIndex: index } });
         inputs.push(value);
         registersRead.push(...physicalIds(operand.register));
+        if (isFourRegAccumulate && index > 0 && isVectorOperand(operand)) {
+          const baseIdx = vectorIndex(operand);
+          const groupBase = baseIdx & ~3;
+          const prefix = registerName(operand).replace(/\d+$/, '');
+          for (let offset = 0; offset < 4; offset += 1) {
+            const regIdx = groupBase + offset;
+            if (regIdx === baseIdx) continue;
+            const extraOp = x86RegisterOperand(`${prefix}${regIdx}`) || x86RegisterOperand(`zmm${regIdx}`);
+            const extraVal = extraOp ? ctx.readRegister(extraOp) : null;
+            if (!extraVal) return ctx.partial('x86-evex-register-read-unmodelled', ['registers'], { metadata: { family: category, operation: family, operandIndex: index } });
+            inputs.push(extraVal);
+            registersRead.push(...physicalIds(extraOp.register));
+          }
+        }
       }
       if (role.write) registerTargets.push({ operand, index });
     } else if (operand?.type === 'immediate') {
@@ -215,6 +237,17 @@ export function liftEvex(instruction, context, family, provenanceSource = instru
     if (!value) continue;
     inputs.push(value);
     registersRead.push(...physicalIds(register));
+  }
+
+  if (info.maskRegister && !registersRead.includes(info.maskRegister)) {
+    const maskOperand = x86RegisterOperand(info.maskRegister);
+    if (maskOperand) {
+      const maskValue = ctx.readRegister(maskOperand);
+      if (maskValue) {
+        inputs.push(maskValue);
+        registersRead.push(...physicalIds(maskOperand.register));
+      }
+    }
   }
 
   const outputKinds = [];

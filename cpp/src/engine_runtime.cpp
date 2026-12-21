@@ -279,6 +279,7 @@ void reset_shared_scratch_arena() {
 // Lifetime contract: pointers in g_default_decomp_session.result remain valid
 // only until the next decompile call resets g_emit_arena.
 static hex::decompiler::DecompSession g_default_decomp_session{};
+static hex::decompiler::AbiProfile g_default_abi_profile{};
 
 void clear_last_output() {
   g_default_decomp_session.result.text = nullptr;
@@ -349,6 +350,8 @@ HexStatus bind_external_arenas(
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
   release_all_dynamic_decomp_leases();
   g_external_arenas_bound = true;
+  g_default_abi_profile = hex::decompiler::AbiProfile{};
+  g_default_decomp_session.abi = nullptr;
   bind_all_subsystems();
   clear_last_output();
   g_initialized = true;
@@ -402,6 +405,8 @@ HexStatus hex_engine_init(void) {
   g_loop_arena.init_fixed(g_loop_storage, sizeof(g_loop_storage));
   release_all_dynamic_decomp_leases();
   g_external_arenas_bound = false;
+  g_default_abi_profile = hex::decompiler::AbiProfile{};
+  g_default_decomp_session.abi = nullptr;
   bind_all_subsystems();
   clear_last_output();
   g_initialized = true;
@@ -505,6 +510,39 @@ static HexStatus hex_engine_decompile_arm64_core(
   return (ir_st == HEX_OK) ? HEX_ERR_UNSUPPORTED : ir_st;
 }
 
+HEX_WASM_EXPORT("hex_engine_decompile_set_abi_profile")
+HexStatus hex_engine_decompile_set_abi_profile(uint32_t target_kind) {
+  ensure_initialized();
+  if (target_kind == 0u) {
+    g_default_abi_profile = hex::decompiler::AbiProfile{};
+    g_default_decomp_session.abi = nullptr;
+    return HEX_OK;
+  }
+  if (target_kind == 1u) {
+    g_default_abi_profile = hex::decompiler::AbiProfile{};
+    g_default_abi_profile.target_kind = 1u;
+    g_default_abi_profile.variant = hex::abi::Arm64AbiVariant::DARWIN_ARM64;
+    g_default_abi_profile.swift_abi = false;
+    g_default_decomp_session.abi = &g_default_abi_profile;
+    return HEX_OK;
+  }
+  if (target_kind == 2u) {
+    g_default_abi_profile = hex::decompiler::AbiProfile{};
+    g_default_abi_profile.target_kind = 2u;
+    g_default_abi_profile.variant = hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64;
+    g_default_abi_profile.swift_abi = true;
+    g_default_decomp_session.abi = &g_default_abi_profile;
+    return HEX_OK;
+  }
+  return HEX_ERR_INVALID_ARG;
+}
+
+HEX_WASM_EXPORT("hex_engine_decompile_get_abi_profile")
+uint32_t hex_engine_decompile_get_abi_profile(void) {
+  ensure_initialized();
+  return g_default_decomp_session.abi ? g_default_decomp_session.abi->target_kind : 0u;
+}
+
 HEX_WASM_EXPORT("hex_engine_decompile_arm64")
 HexStatus hex_engine_decompile_arm64(
     const uint32_t* words,
@@ -570,6 +608,17 @@ uint32_t hex_engine_decompile_get_emitter_id(void) {
   return (g_default_decomp_session.result.last_tier == HEX_DECOMP_TIER_PASS_IR_PIPELINE) ? 1u : 0u;
 }
 
+HEX_WASM_EXPORT("hex_engine_user_ctx_infer_arm64_leaf")
+HexStatus hex_engine_user_ctx_infer_arm64_leaf(
+    uint64_t addr, const uint32_t* words, uint32_t word_count) {
+  if (!g_initialized || !addr || (addr & 3u) || !words || !word_count || word_count > 64u ||
+      addr > UINT64_MAX - 4u * word_count) return HEX_ERR_INVALID_ARG;
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  if (ctx.lookup_call_proto(addr)) return HEX_ERR_UNSUPPORTED;
+  hex::ArenaScope scope(g_scratch_arena);
+  return hex::decompiler::passes::infer_arm64_leaf_proto(g_scratch_arena, ctx, addr, words, word_count);
+}
+
 HEX_WASM_EXPORT("hex_engine_decompile_arm64_ir_v2_probe")
 uint32_t hex_engine_decompile_arm64_ir_v2_probe(
     const uint32_t* words, uint32_t n, uint32_t base_lo, uint32_t base_hi) {
@@ -623,6 +672,7 @@ HexStatus hex_engine_rewrite_typed_pointers_c(
     uint32_t readable_mode) {
   ensure_initialized();
   if (!src || !dst || dst_cap == 0u || !out_len) {
+    if (out_len) *out_len = 0u;
     return HEX_ERR_INVALID_ARG;
   }
   const uintptr_t s_lo = reinterpret_cast<uintptr_t>(src);

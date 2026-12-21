@@ -9,6 +9,20 @@
 const __legacyRunSearch = runSearch;
 const __legacyGuessFunctions = guessFunctions;
 const __activeGuessEpochByReq = new Map();
+// Guard ID: lane2-worker-fixes-002 — keep __activeGuessEpochByReq strictly keyed
+// by requestKey(epoch, requestId) so a bare requestId (e.g. "0:req") cannot
+// collide with requestKey(0, "req") or overwrite another concurrent epoch's entry.
+// Track refcounted active epochs per bare requestId separately and fail closed
+// (return null) if multiple distinct epochs concurrently share one requestId.
+const __activeGuessEpochsByReqId = new Map();
+function __resolveActiveGuessEpoch(requestId) {
+  if (requestId != null) {
+    const active = __activeGuessEpochsByReqId.get(String(requestId));
+    if (active && active.size === 1) return active.values().next().value.epoch;
+    if (active && active.size > 1) return null;
+  }
+  return typeof currentEpoch !== 'undefined' ? currentEpoch : undefined;
+}
 
 const __utf8Encoder = new TextEncoder();
 const __utf8Decoder = new TextDecoder('utf-8', { fatal: false });
@@ -29,7 +43,7 @@ runSearch = async function runSearchHardened(args) {
   const results = [];
   const total = Number(region.size);
   const rawFrom = Number(args.from ?? 0);
-  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? rawFrom : 0));
+  const startByte = Math.max(0, Math.min(total, Number.isFinite(rawFrom) ? Math.trunc(rawFrom) : 0));
   const query = String(args.query || '');
   if (!query) throw new Error('Enter text to search for.');
 
@@ -115,16 +129,19 @@ const __XREF_PAIR_WINDOW = Number.MAX_SAFE_INTEGER;
  * BigInt()'s ToPrimitive: a malformed request gets a hard error instead of
  * aliasing a canonical address and leaking xref evidence. Classic scripts
  * share the worker global scope, so later findXrefs overrides reuse this. */
+// Guard ID: #5872 / lane2-worker-fixes-001 — reject -0 and '-0' directly so
+// standalone loads match worker-xref-target-identity-fix.js.
+// Failing input: -0 or '-0' -> expected throw 'Invalid xref target.'.
 function canonicalAddress(value) {
   if (typeof value === 'bigint') {
     if (value < 0n) throw new Error('Invalid xref target.');
     return value;
   }
   if (typeof value === 'number') {
-    if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid xref target.');
+    if (!Number.isSafeInteger(value) || value < 0 || Object.is(value, -0)) throw new Error('Invalid xref target.');
     return BigInt(value);
   }
-  if (typeof value === 'string' && /^-?(0|[1-9][0-9]*)$/.test(value)) {
+  if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) {
     const parsed = BigInt(value);
     if (parsed < 0n) throw new Error('Invalid xref target.');
     return parsed;
@@ -296,17 +313,30 @@ function __addressBitmap(region) {
 }
 
 async function __functionEvidence(region, slice, requestId, unwindLimit = 200_000) {
-  const epoch = arguments.length > 4 && arguments[4] !== undefined
+  const explicitEpoch = arguments.length > 4 && arguments[4] !== undefined;
+  const epoch = explicitEpoch
     ? arguments[4]
-    : ((requestId != null ? __activeGuessEpochByReq.get(requestId) : undefined) ?? (typeof currentEpoch !== 'undefined' ? currentEpoch : undefined));
-  const readMeta = typeof readMetadataRange === 'function'
+    : __resolveActiveGuessEpoch(requestId);
+  // Guard ID: lane2-worker-fixes-002 / lane2-worker-fixes-003 — fail closed if
+  // concurrent epochs share the same bare requestId (epoch === null), and never
+  // fall back to currentEpoch when epoch is null/undefined because doing so
+  // would borrow another epoch's __metaReadCacheByReq entry.
+  if (epoch === null) {
+    return {
+      cancelled: true,
+      incomplete: true,
+      truncationReason: explicitEpoch ? 'missing-request-epoch' : 'ambiguous-request-epoch',
+    };
+  }
+  const readMeta = typeof readMetadataRange === 'function' && epoch != null
     ? (off, len) => readMetadataRange(off, len, requestId, epoch)
     : readRange;
-  const reqCache = requestId != null && typeof __metaReadCacheByReq !== 'undefined'
-    ? __metaReadCacheByReq.get(requestKey(epoch ?? currentEpoch, requestId))
+  const reqCache = requestId != null && epoch != null && typeof __metaReadCacheByReq !== 'undefined'
+    ? __metaReadCacheByReq.get(requestKey(epoch, requestId))
     : null;
   const validCache = reqCache && reqCache.file === file && reqCache.epoch === currentEpoch ? reqCache : null;
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
+  const relocatedBranchSites = slice?.info?.filetype === 1 ? arm64ObjectBranchRelocationSites(slice.info, region) : null;
   const imageBase = slice && slice.info ? slice.info.textVM : null;
   const data = new Set(), structured = new Set(), relativeCodeCandidates = new Set(), imageRelativeCodeCandidates = new Set();
   const exactMetadata = __addressBitmap(region);
@@ -631,7 +661,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       if (prevEnd) terminalStarts.add(pc);
       if (prevWord != null && Words.isBr(prevWord)) indirectTerminalStarts.add(pc);
       if (prevWord != null && Words.classifyWord(prevWord) === Words.KIND.TRAP) trapTerminalStarts.add(pc);
-      if (Words.isCallImm(w)) {
+      if (Words.isCallImm(w) && !relocatedBranchSites?.has(pc)) {
         const t = Words.branchImm26(w, pc);
         if (t != null && t >= lo && t < hi) directCalls.add(t);
       }
@@ -639,7 +669,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         const t = Words.condBranchTarget(w, pc);
         if (t != null && t >= lo && t < hi) conditionalTargets.add(t);
       }
-      if (Words.isBranchImm(w)) {
+      if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
         const t = Words.branchImm26(w, pc);
         if (t != null && t >= lo && t < hi && directBranches.length < 400000) {
           directBranches.push(Number(pc - lo), Number(t - lo));
@@ -665,7 +695,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         flushAdrpReturnRun();
       }
 
-      if (prevWord != null && Words.isBranchImm(w)) {
+      if (prevWord != null && Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
         const t = Words.branchImm26(w, pc);
         const pairRestoresFrame = (x) => {
           if (x == null) return false;
@@ -735,7 +765,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       // shape and no other control-flow instruction form a robust table-like
       // function layout. Learn both the width and shape from the binary.
       if (lastDirectNextBranch != null && betweenDirectNextKinds.length <= 8) betweenDirectNextKinds.push(currentKind);
-      if (Words.isBranchImm(w)) {
+      if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
         const nextTarget = Words.branchImm26(w, pc);
         if (nextTarget === pc + 4n) {
           if (lastDirectNextBranch != null && betweenDirectNextKinds.length >= 2 && betweenDirectNextKinds.length <= 8) {
@@ -989,20 +1019,35 @@ guessFunctions = async function guessFunctionsHardened(args) {
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === args.regionId));
   const reqEpoch = args.epoch ?? (typeof currentEpoch !== 'undefined' ? currentEpoch : undefined);
   let cacheKey = null;
+  let guessKey = null;
+  let reqIdKey = null;
+  let epochKey = null;
   if (args.requestId != null) {
-    __activeGuessEpochByReq.set(requestKey(reqEpoch, args.requestId), reqEpoch);
-    __activeGuessEpochByReq.set(args.requestId, reqEpoch);
+    guessKey = requestKey(reqEpoch, args.requestId);
+    reqIdKey = String(args.requestId);
+    epochKey = String(reqEpoch);
+    __activeGuessEpochByReq.set(guessKey, reqEpoch);
+    let activeEpochs = __activeGuessEpochsByReqId.get(reqIdKey);
+    if (!activeEpochs) {
+      activeEpochs = new Map();
+      __activeGuessEpochsByReqId.set(reqIdKey, activeEpochs);
+    }
+    const prev = activeEpochs.get(epochKey);
+    activeEpochs.set(epochKey, { epoch: prev ? prev.epoch : reqEpoch, count: (prev?.count ?? 0) + 1 });
     if (typeof __metaReadCacheByReq !== 'undefined') {
-      cacheKey = requestKey(reqEpoch, args.requestId);
-      const metaEntry = {
-        file,
-        epoch: currentEpoch,
-        buffers: new Map(),
-        bytes: 0,
-        unwind: new Map(),
-        dataPointers: null,
-      };
-      __metaReadCacheByReq.set(cacheKey, metaEntry);
+      cacheKey = guessKey;
+      const existing = __metaReadCacheByReq.get(cacheKey);
+      if (!existing || existing.file !== file || existing.epoch !== currentEpoch) {
+        const metaEntry = {
+          file,
+          epoch: currentEpoch,
+          buffers: new Map(),
+          bytes: 0,
+          unwind: new Map(),
+          dataPointers: null,
+        };
+        __metaReadCacheByReq.set(cacheKey, metaEntry);
+      }
     }
   }
   try {
@@ -1183,11 +1228,19 @@ guessFunctions = async function guessFunctionsHardened(args) {
     __transfer: [starts.buffer],
   };
   } finally {
-    if (cacheKey != null && typeof __metaReadCacheByReq !== 'undefined') __metaReadCacheByReq.delete(cacheKey);
     if (args.requestId != null) {
-      __activeGuessEpochByReq.delete(requestKey(reqEpoch, args.requestId));
-      if (__activeGuessEpochByReq.get(args.requestId) === reqEpoch) {
-        __activeGuessEpochByReq.delete(args.requestId);
+      const activeEpochs = __activeGuessEpochsByReqId.get(reqIdKey);
+      let remainingForEpoch = 0;
+      if (activeEpochs) {
+        const entry = activeEpochs.get(epochKey);
+        remainingForEpoch = (entry?.count ?? 1) - 1;
+        if (remainingForEpoch <= 0) activeEpochs.delete(epochKey);
+        else activeEpochs.set(epochKey, { epoch: entry.epoch, count: remainingForEpoch });
+        if (activeEpochs.size === 0) __activeGuessEpochsByReqId.delete(reqIdKey);
+      }
+      if (remainingForEpoch <= 0) {
+        if (cacheKey != null && typeof __metaReadCacheByReq !== 'undefined') __metaReadCacheByReq.delete(cacheKey);
+        if (guessKey != null) __activeGuessEpochByReq.delete(guessKey);
       }
     }
   }

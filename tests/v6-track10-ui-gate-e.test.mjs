@@ -6,6 +6,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+import { App } from '../js/app.js';
+import { NoteStore } from '../js/names.js';
+import { decodeSessionSnapshot } from '../js/cache/hexdb/session-persistence.js';
+import { V6Workbench } from '../js/ui/v6-workbench-bridge.js';
 import { PRIMARY_NAV } from '../js/ui/registry.js';
 import {
   DELTA_SESSION_FORMAT,
@@ -32,6 +36,9 @@ import {
   HEXDB_DELTA_FORMAT,
   HEXDB_DELTA_VERSION,
   exportCHeader,
+  exportBinExport2,
+  importBinExport2,
+  MAX_INTEROP_JSON_BYTES,
   exportInteropJson,
   importInteropJson,
   exportDwarfSummaryJson,
@@ -327,6 +334,247 @@ test('Type-Edit Popover: C-type syntax validation, debounce, undo/redo, XSS safe
   assert.equal(ctrl.getState().open, true, 'Listeners must not fire after destroy()');
 });
 
+for (const operation of ['commit', 'undo', 'redo']) {
+  test(`Type-Edit Popover: #9993 failed ${operation} leaves draft and history retryable`, () => {
+    let fail = false;
+    const callback = () => { if (fail) throw new Error('save failed'); };
+    const ctrl = createTypeEditPopoverController({
+      onCommit: callback, onUndo: callback, onRedo: callback,
+    });
+    ctrl.openForTarget({ kind: 'local', va: '0x1000', name: 'count', currentType: 'int', persistedType: null });
+    ctrl.setDraft('long');
+    ctrl.togglePinned(true);
+    assert.equal(ctrl.commit().ok, true);
+    if (operation !== 'undo') assert.equal(ctrl.undo().ok, true);
+    if (operation === 'commit') ctrl.setDraft('double');
+    const before = ctrl.getState();
+    const events = [];
+    ctrl.subscribe(s => events.push(s));
+    fail = true;
+    assert.throws(() => ctrl[operation](), /save failed/);
+    assert.deepEqual(ctrl.getState(), before);
+    assert.equal(events.length, 0);
+    fail = false;
+    assert.equal(ctrl[operation]().ok, true);
+    assert.equal(events.length, 1);
+    const after = ctrl.getState();
+    assert.equal(after.revision, before.revision + 1);
+    assert.equal(after.draftText, { commit: 'double', undo: 'int', redo: 'long' }[operation]);
+    assert.equal(after.target.persistedType, operation === 'undo' ? null : after.draftText);
+    assert.equal(after.pinned, operation === 'redo');
+    assert.equal(after.canRedo, operation === 'undo');
+  });
+}
+
+// #9993: production undo/redo go through App and V6Workbench, not the
+// controller's private stacks. Fail snapshot capture *after* the note changes.
+for (const operation of ['commit', 'undo', 'redo']) {
+  test(`Type-Edit Popover: #9993 workbench retries failed ${operation} without losing saved state`, (t) => {
+    const app = Object.assign(Object.create(App.prototype), {
+      notes: new NoteStore(), _undoStack: [], _redoStack: [], _pseudocodeCache: new Map(),
+    });
+    const events = [];
+    const wb = app.v6 = new V6Workbench(app, { dispatchEvent: (name, detail) => events.push([name, detail.action]) });
+    t.after(() => wb.dispose());
+    const key = '4096:count';
+    app.notes.types.set(key, 'int');
+    wb.openTypeEditPopover({ kind: 'local', va: 4096n, varKey: 'count', name: 'count' });
+    const ctrl = wb.typeEditController;
+    ctrl.setDraft('long');
+    ctrl.togglePinned(true);
+    assert.equal(ctrl.commit().ok, true);
+    if (operation !== 'undo') assert.equal(ctrl.undo().ok, true);
+    if (operation === 'commit') {
+      ctrl.setDraft('double');
+      ctrl.togglePinned(true);
+    }
+    const tx = wb.typeTx;
+    wb.sessionPersistence.attachBinary('type-edit-test');
+    app._pseudocodeCache.set('0x1000', 'cached');
+    events.length = 0;
+    const snapshot = () => structuredClone({
+      editor: ctrl.getState(), notes: app.notes.types, noteRevision: app.notes._revCounter,
+      pins: wb.pinnedMasks, cache: app._pseudocodeCache, sequence: app._editHistorySeq,
+      undo: tx.undoStack, redo: tx.redoStack, bytes: tx.totalBytes, revision: tx.revision,
+    });
+    const before = snapshot();
+    if (operation === 'commit') {
+      const capture = tx.captureSnapshot;
+      tx.captureSnapshot = () => {
+        if (tx.activeTx) throw new Error('snapshot failed');
+        return capture();
+      };
+      assert.equal(ctrl.commit().ok, false);
+      tx.captureSnapshot = capture;
+    } else {
+      const restore = tx.restoreSnapshot;
+      tx.restoreSnapshot = () => { throw new Error('restore failed'); };
+      assert.throws(() => ctrl[operation](), /restore failed/);
+      tx.restoreSnapshot = restore;
+      assert.equal(app._applyingTypeTx, false);
+    }
+    assert.equal(tx.activeTx, null);
+    assert.deepEqual(snapshot(), before);
+    assert.deepEqual(events, []);
+    assert.equal(wb.sessionPersistence.hasPendingSave(), false);
+
+    assert.equal(ctrl[operation]().ok, true);
+    assert.equal(tx.revision, before.revision + 1);
+    assert.equal(ctrl.getState().revision, before.editor.revision + 1);
+    assert.deepEqual([tx.undoStack.length, tx.redoStack.length], operation === 'undo' ? [0, 1] : [1, 0]);
+    assert.deepEqual(events, [['hex:type-changed', operation]]);
+    assert.equal(app._pseudocodeCache.has('0x1000'), false);
+    const saved = decodeSessionSnapshot(wb.sessionPersistence.takePendingSavePayload().bytes);
+    const expected = { commit: 'double', undo: 'int', redo: 'long' }[operation];
+    assert.equal(saved.notes.types[key], expected);
+    assert.equal(Boolean(saved.v2Delta.pinnedMasks[key]), operation !== 'undo');
+    assert.equal(ctrl.getState().target.persistedType, expected);
+  });
+}
+
+test('Type-Edit Popover: #9993 workbench failed Apply keeps draft open and does not create an unsaved note', (t) => {
+  const notes = new NoteStore();
+  const wb = new V6Workbench({ notes });
+  t.after(() => wb.dispose());
+  const ctrl = wb.typeEditController;
+  ctrl.openForTarget({ kind: 'local', va: '0x1000', currentType: 'int' });
+  const view = renderTypeEditPopover(ctrl, { document: createStrictMockDocument(), debounceMs: 100 });
+  t.after(() => view.destroy());
+  const input = view.element.findAll(n => n.getAttribute('data-field') === 'type-input')[0];
+  input.value = 'long';
+  input.dispatchEvent('input');
+  const commit = wb.typeTx.commit;
+  wb.typeTx.commit = () => { throw new Error('save failed'); };
+  view.element.findAll(n => n.className === 'hex-btn-apply')[0].click();
+  assert.equal(ctrl.getState().open, true);
+  assert.equal(ctrl.getState().draftText, 'long');
+  assert.equal(notes.types.has('0x1000'), false);
+  assert.match(view.element.findAll(n => n.getAttribute('data-role') === 'validation-status')[0].textContent,
+    /保存できません|Could not save/);
+  wb.typeTx.commit = commit;
+  input.dispatchEvent('keydown', { key: 'Enter' });
+  assert.equal(ctrl.getState().open, false);
+  assert.equal(notes.types.get('0x1000'), 'long');
+  assert.equal(wb.typeTx.undoStack.length, 1);
+});
+
+test('Type-Edit Popover: #9993 one address across saved slots, reopen, undo, redo and external sync', () => {
+  const ctrl = createTypeEditPopoverController();
+  const target = { kind: 'local', name: 'count', notesKey: '4096:count', va: 4096n, currentType: 'int' };
+  ctrl.openForTarget(target);
+  ctrl.setDraft('unsigned long');
+  const tx = ctrl.commit().transaction;
+  assert.equal(tx.target.va, '0x1000');
+  assert.equal(tx.notesDelta['type:0x1000'], 'unsigned long');
+  ctrl.close();
+  ctrl.openForTarget({ ...target, va: '0X001000', currentType: tx.afterType });
+  assert.equal(ctrl.undo().ok, true);
+  assert.equal(ctrl.getState().draftText, 'int');
+  assert.equal(ctrl.redo().ok, true);
+  assert.equal(ctrl.getState().draftText, 'unsigned long');
+  ctrl.syncFromExternal({ va: '4096', currentType: 'short', persistedType: 'short' });
+  assert.equal(ctrl.getState().draftText, 'short');
+  ctrl.syncFromExternal({ va: 4097, currentType: 'float' });
+  ctrl.syncFromExternal({ va: 4096, notesKey: '4096:other', currentType: 'double' });
+  assert.equal(ctrl.getState().draftText, 'short');
+  const longArg = 'const char *' + 'value'.repeat(18);
+  const proto = validateCTypeSyntax(`void (*choose(int, void (*)(int), ${longArg}))(int)`, 'function');
+  assert.equal(proto.valid, true);
+  const slots = buildNotesTypeSlots('9007199254740993', proto);
+  assert.equal(slots['fn:0x20000000000001:ret'], 'void (*)(int)');
+  assert.equal(slots['fn:0x20000000000001:arg1'], 'void (*)(int)');
+  assert.equal(slots['fn:0x20000000000001:arg2'], longArg);
+});
+
+test('Type-Edit Popover: #9993 pin change during a pending draft survives the synchronous redraw', () => {
+  for (const pinned of [false, true]) {
+    const commits = [];
+    let closed = 0;
+    const ctrl = createTypeEditPopoverController({ onCommit: tx => commits.push(tx) });
+    ctrl.openForTarget({ kind: 'local', name: 'count', va: '0x1000', currentType: 'int', pinned });
+    const view = renderTypeEditPopover(ctrl, {
+      document: createStrictMockDocument(), debounceMs: 1000, onClose: () => closed++,
+    });
+    const input = view.element.findAll(n => n.getAttribute('data-field') === 'type-input')[0];
+    const pin = view.element.findAll(n => n.getAttribute('data-field') === 'user-pinned')[0];
+    input.value = '  unsigned   long  ';
+    input.dispatchEvent('input');
+    assert.equal(ctrl.getState().draftText, 'int');
+    pin.checked = !pinned;
+    pin.dispatchEvent('change');
+    assert.equal(pin.checked, !pinned);
+    assert.equal(ctrl.getState().diffPreview.afterPinned, !pinned);
+    view.element.findAll(n => n.className === 'hex-btn-apply')[0].click();
+    assert.equal(commits.length, 1);
+    assert.equal(commits[0].afterType, 'unsigned long');
+    assert.equal(commits[0].afterPinned, !pinned);
+    assert.equal(closed, 1);
+    assert.equal(ctrl.getState().open, false);
+  }
+});
+
+test('Type-Edit Popover: #9993 saving may close the view without reopening it or replacing another draft', () => {
+  const ctrl = createTypeEditPopoverController({ onCommit: () => ctrl.close() });
+  const target = { kind: 'local', va: 4096, name: 'count', notesKey: '4096:a', currentType: 'int' };
+  ctrl.openForTarget(target);
+  ctrl.setDraft('long');
+  assert.equal(ctrl.commit().ok, true);
+  assert.equal(ctrl.getState().open, false);
+  assert.equal(ctrl.getState().target.persistedType, 'long');
+  ctrl.openForTarget({ ...target, va: '0x1000', notesKey: '4096:b', currentType: 'double' });
+  assert.equal(ctrl.undo().ok, true);
+  assert.equal(ctrl.getState().draftText, 'double');
+  assert.equal(ctrl.redo().ok, true);
+  assert.equal(ctrl.getState().draftText, 'double');
+});
+
+test('Type-Edit Popover: #9993 a newer same-target update supersedes a pending draft, unrelated updates do not', () => {
+  const ctrl = createTypeEditPopoverController();
+  ctrl.openForTarget({ kind: 'local', va: '0x1000', name: 'count', currentType: 'int' });
+  const view = renderTypeEditPopover(ctrl, { document: createStrictMockDocument(), debounceMs: 1000 });
+  const input = view.element.findAll(n => n.getAttribute('data-field') === 'type-input')[0];
+  try {
+    input.value = 'long';
+    input.dispatchEvent('input');
+    ctrl.syncFromExternal({ va: '0x2000', currentType: 'float' });
+    assert.equal(input.value, 'long');
+    ctrl.syncFromExternal({ va: '0x1000', currentType: 'short', persistedType: 'short' });
+    assert.equal(input.value, 'short');
+    view.flushDebouncedDraft();
+    assert.equal(ctrl.getState().draftText, 'short');
+  } finally {
+    view.destroy();
+  }
+});
+
+test('Type-Edit Popover: #9993 synchronous refresh keeps internal history, explicit reset clears it', () => {
+  const target = { kind: 'local', va: '0x1000', name: 'count', currentType: 'int' };
+  const refresh = (text, pinned) => ctrl.syncFromExternal({
+    va: target.va, currentType: text, persistedType: text, pinned,
+  });
+  const ctrl = createTypeEditPopoverController({
+    onCommit: tx => refresh(tx.afterType, tx.afterPinned),
+    onUndo: tx => refresh(tx.beforeType, tx.beforePinned),
+    onRedo: tx => refresh(tx.afterType, tx.afterPinned),
+  });
+  ctrl.openForTarget(target);
+  ctrl.setDraft('long');
+  ctrl.togglePinned(true);
+  for (const op of ['commit', 'undo', 'redo']) {
+    assert.equal(ctrl[op]().ok, true);
+    const s = ctrl.getState();
+    assert.deepEqual([s.undoDepth, s.redoDepth], op === 'undo' ? [0, 1] : [1, 0]);
+    assert.equal(s.draftText, op === 'undo' ? 'int' : 'long');
+    assert.equal(s.pinned, op !== 'undo');
+  }
+  const cleared = createTypeEditPopoverController({ onCommit: () => cleared.reset() });
+  cleared.openForTarget(target);
+  cleared.setDraft('long');
+  cleared.commit();
+  assert.equal(cleared.getState().target, null);
+  assert.equal(cleared.getState().undoDepth, 0);
+});
+
 /* ── 3. Value-Slice Panel (js/ui/slice-panel.js) ─────────────── */
 
 test('Slice Panel: event delegation, VA jump link, deobf badges, XSS safety & destroy() cleanup', () => {
@@ -368,6 +616,112 @@ test('Slice Panel: event delegation, VA jump link, deobf badges, XSS safety & de
 });
 
 /* ── 4. Export / Import Interop & Injection Hardening ────────── */
+
+test('#9993 documents: overlap notes keep array syntax and extending tails, unions keep alternatives', () => {
+  const header = exportCHeader({
+    structs: [
+      { name: 'Labels', size: 12, members: [
+        { offset: 0, name: 'label', size: 4, type: 'uint8_t[4]' },
+        { offset: 2, name: 'alias', size: 6, type: 'uint8_t[2][3]' },
+        { offset: 6, name: 'shorter', size: 1, type: 'char' },
+        { offset: 8, name: 'end', size: 4, type: 'uint32_t' },
+      ] },
+      { name: 'Choice', kind: 'union', members: [
+        { offset: 0, name: 'word', size: 4, type: 'uint32_t' },
+        { offset: 0, name: 'bytes', size: 4, type: 'uint8_t[4]' },
+      ] },
+    ],
+  });
+  // The later overlap policy keeps ambiguous aliases as notes, not invented live fields.
+  assert.match(header, /uint8_t label\[4\];/);
+  assert.match(header, /overlapping member at \+0x2: uint8_t alias\[2\]\[3\];/);
+  assert.match(header, /overlapping member at \+0x6: char shorter;/);
+  assert.match(header, /uint8_t _pad_0x4\[4\];/);
+  assert.match(header, /union Choice \{\s+uint32_t word;[^\n]*\n\s+uint8_t bytes\[4\];/);
+});
+
+test('#9993 documents: bitfield gaps, conflicting aliases and the following byte keep their offsets', () => {
+  const fields = [
+    { name: 'low', offset: 0, size: 4, type: 'uint32_t', bfWidth: 2, bfLsb: 0 },
+    { name: 'alias', offset: 0, size: 4, type: 'uint32_t', bfWidth: 2, bfLsb: 1 },
+    { name: 'high', offset: 0, size: 4, type: 'uint32_t', bfWidth: 2, bfLsb: 4 },
+    { name: 'next', offset: 4, size: 1, type: 'uint8_t' },
+  ];
+  const header = exportCHeader({ structs: [{ name: 'Flags', size: 8, members: fields }] });
+  assert.match(header, /overlapping member at \+0x0: uint32_t alias : 2;/);
+  assert.match(header, /uint32_t : 2;\s+uint32_t high : 2;/);
+  assert.match(header, /uint32_t : 26;\s+uint8_t next;/);
+  assert.match(header, /uint8_t _pad_0x5\[3\];/);
+});
+
+test('#9993 documents: C11 compiler checks actual byte positions after packed and aligned bitfield units', () => {
+  const structs = [];
+  const checks = [];
+  for (const size of [1, 2, 4, 8]) {
+    for (const offset of [0, 1, 2, 4]) {
+      const name = 'Flags_' + size + '_' + offset;
+      const field = { offset, size, type: 'uint' + (size * 8) + '_t', bfWidth: 2 };
+      structs.push({ name, size: 16, members: [
+        { ...field, name: 'high', bfLsb: 4 }, { ...field, name: 'low', bfLsb: 0 },
+        { offset: offset + size, name: 'next', size: 1, type: 'uint8_t' },
+      ] });
+      checks.push(`_Static_assert(offsetof(${name}, next) == ${offset + size}, "${name} offset");`);
+      checks.push(`_Static_assert(sizeof(${name}) == 16, "${name} size");`);
+    }
+  }
+  const cc = spawnSync('cc', ['-std=c11', '-fsyntax-only', '-x', 'c', '-'], {
+    input: exportCHeader({ structs }) + '\n' + checks.join('\n') + '\n', encoding: 'utf8',
+  });
+  assert.ifError(cc.error);
+  assert.equal(cc.status, 0, cc.stderr);
+});
+
+test('#9993 documents: JSON summary size is measured in UTF-8 bytes for objects and strings', () => {
+  const unit = exportDwarfSummaryJson({ binaryName: '' });
+  const length = MAX_INTEROP_JSON_BYTES - Buffer.byteLength(JSON.stringify(unit));
+  unit.compileUnits[0].name = '界'.repeat(Math.floor(length / 3)) + 'x'.repeat(length % 3);
+  assert.equal(Buffer.byteLength(JSON.stringify(unit)), MAX_INTEROP_JSON_BYTES);
+  for (const input of [unit, JSON.stringify(unit)]) assert.equal(validateDwarfSummaryJson(input).valid, true);
+  unit.compileUnits[0].name += 'x';
+  for (const input of [unit, JSON.stringify(unit)]) {
+    const result = validateDwarfSummaryJson(input);
+    assert.equal(result.valid, false);
+    assert.match(result.errors[0], /size cap/);
+  }
+  const circular = exportDwarfSummaryJson();
+  circular.self = circular;
+  assert.equal(validateDwarfSummaryJson(circular).valid, false);
+});
+
+test('#9993 documents: project settings, annotations and architecture round-trip without aliasing', (t) => {
+  t.mock.method(Date, 'now', () => 876);
+  const model = { arch: 'custom', resume: { tabs: ['one'] }, projectAnnotations: [{ text: '日本語' }] };
+  for (const bad of [false, ' ', []]) assert.equal(exportHexDbDeltaBundle(model, { updatedAt: bad }).bundle.updatedAt, 876);
+  const { bundle } = exportHexDbDeltaBundle(model, { updatedAt: '0' });
+  const { ok, state } = importHexDbDeltaBundle(bundle);
+  assert.equal(ok, true);
+  assert.equal(state.updatedAt, 0);
+  assert.equal(state.fingerprint.architecture, 'custom');
+  assert.deepEqual(state.resume, model.resume);
+  assert.deepEqual(state.projectAnnotations, model.projectAnnotations);
+  state.resume.tabs.push('two');
+  state.projectAnnotations[0].text = 'changed';
+  assert.deepEqual(bundle.resume, { tabs: ['one'] });
+  assert.deepEqual(bundle.delta.projectAnnotations, [{ text: '日本語' }]);
+  assert.equal(importHexDbDeltaBundle({ ...bundle, updatedAt: '0042' }).state.updatedAt, '0042');
+  assert.equal(importHexDbDeltaBundle({ ...bundle, updatedAt: false }).state.updatedAt, null);
+});
+
+test('#9993 documents: section sizes at the safe integer boundary survive binary and base64 round-trips', () => {
+  const sizes = [0n, 9007199254740991n, 9007199254740992n, 9007199254740993n];
+  const encoded = exportBinExport2({ sections: sizes.map((size, i) => ({ size, address: BigInt(i) })) });
+  for (const input of [encoded.bytes, encoded.base64]) {
+    const result = importBinExport2(input);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.model.sections.map((s) => s.size), [0, Number.MAX_SAFE_INTEGER, ...sizes.slice(2)]);
+    assert.deepEqual(result.model.sections.map((s) => s.address), ['0x0', '0x1', '0x2', '0x3']);
+  }
+});
 
 test('Export Interop: C header & Frida injection defense, 64-bit BigInt VAs, deep validation & destroy() cleanup', () => {
   const highVa1 = '0xffff000010000004';
@@ -584,6 +938,127 @@ test('Manual Recovery Popover: 64-bit BigInt VAs, validators, undo/redo, XSS saf
   const segTabBtn = view.element.findAll((n) => n.getAttribute('data-tab') === 'segment')[0];
   segTabBtn.click();
   assert.equal(ctrl.getState().activeTab, 'stack', 'Manual recovery listeners must not fire after destroy()');
+});
+
+test('#9993 recovery form submits to the live controller and validates before recording history', () => {
+  const ctrl = createManualRecoveryPopoverController();
+  const view = renderManualRecoveryPopover(ctrl, { document: createStrictMockDocument(), targetVa: 0n });
+  try {
+    ctrl.open('segment');
+    const byRole = (role) => view.element.findAll((n) => n.getAttribute('data-role') === role)[0];
+    const form = byRole('segment-form');
+    const [start, len, kind] = form.children;
+    let submits = 0;
+    const submit = () => form.dispatchEvent('submit', { preventDefault() { submits++; } });
+    const defaultVa = start.value;
+    start.value = ' 0x1000 ';
+    len.value = '4';
+    kind.value = String(MANUAL_SEG_KINDS.CODE);
+    submit();
+    assert.equal(ctrl.exportState().manualSegments[0].startVa, '0x1000');
+    assert.match(byRole('entry-list').collectText(), /0x1000 .*4B/);
+    len.value = '8';
+    submit();
+    assert.deepEqual(ctrl.exportState().manualSegments.map((x) => x.byteLen), [8]);
+    assert.equal(ctrl.undo().ok, true);
+    for (const bad of ['', '4e0', '4.0', '6']) {
+      len.value = bad;
+      submit();
+      assert.match(byRole('error-banner').textContent, /byteLen/);
+      assert.equal(ctrl.getState().canRedo, true);
+    }
+    assert.equal(ctrl.redo().ok, true);
+    assert.match(byRole('entry-list').collectText(), /0x1000 .*8B/);
+    assert.equal(submits, 6);
+    assert.equal(defaultVa, '0');
+  } finally {
+    view.destroy();
+  }
+});
+
+test('#9993 recovery integer fields reject coercion and retain decimal, signed hex, bigint and size aliases', () => {
+  const seg = { startVa: 0n, size: '0x10', kind: '1' };
+  const slot = { spOffset: '-0x20', byteSize: 8n, type: 'long' };
+  const ptr = { varKey: 'p', parentType: 'Node', shiftOffset: '-24' };
+  const abi = { funcVa: 0, spPurgeBytes: '0x10' };
+  const updates = [
+    [validateManualSegment, seg, 'byteLen'], [validateManualSegment, seg, 'kind'],
+    [validateStackSlotOverride, slot, 'spOffset'], [validateStackSlotOverride, slot, 'byteSize'],
+    [validateStackSlotOverride, slot, 'arrayLen'], [validateShiftedPtr, ptr, 'shiftOffset'],
+    [validateCustomAbi, abi, 'spPurgeBytes'],
+  ];
+  for (const [validate, valid, key] of updates) {
+    for (const bad of [null, false, true, '', '  ', '16e0', '1.0', [16], 1.5, Infinity, NaN, 2n ** 1024n]) {
+      assert.equal(validate({ ...valid, [key]: bad }).valid, false, key);
+    }
+  }
+  assert.equal(validateManualSegment(seg).normalized.byteLen, 16);
+  assert.equal(validateStackSlotOverride(slot).normalized.spOffset, -32);
+  assert.equal(validateShiftedPtr(ptr).normalized.shiftOffset, -24);
+  assert.equal(validateCustomAbi(abi).normalized.spPurgeBytes, 16);
+  assert.equal(validateManualSegment({ ...seg, startVa: [0] }).valid, false);
+});
+
+test('#9993 recovery compares physical aliases within and across argument pairs, not with the return', () => {
+  const abi = (args) => validateCustomAbi({ funcVa: 0, retLoc: 'x0', args });
+  for (const [a, b] of [['X0', 'w0'], ['q1', 'v1'], ['b3', 's3'], ['rax', 'EAX']]) {
+    assert.equal(abi([a + ':' + b]).valid, false);
+    assert.equal(abi([a, { loc: b }]).valid, false);
+  }
+  assert.equal(abi(['x1:x2', 'W2']).valid, false);
+  assert.equal(abi(['x1:x2:x3']).valid, false);
+  assert.equal(abi(['x0', 'v0', 'x2:x1', '16[sp]']).valid, true);
+  assert.equal(validateCustomAbi({ funcVa: 0, signature: 'void __usercall f(int a@<x0>, int b@<w0>)' }).valid, false);
+});
+
+test('#9993 recovery no-op removal/detach preserves history, observers, and redo', () => {
+  const changes = [];
+  const ctrl = createManualRecoveryPopoverController({ onChange: (_, m) => changes.push(m.source) });
+  let emitted = 0;
+  ctrl.subscribe(() => emitted++);
+  assert.equal(ctrl.addOrUpdateManualSegment({ startVa: 0, byteLen: 4, kind: 1 }).ok, true);
+  assert.equal(ctrl.addOrUpdateFuncChunk({ funcVa: 4, startVa: 8, endVa: 12 }).ok, true);
+  assert.equal(ctrl.setCustomAbi({ funcVa: 4, args: ['x0'] }).ok, true);
+  const remove = [() => ctrl.removeManualSegment('0x0'), () => ctrl.detachFuncChunk('4', '0x08'), () => ctrl.removeCustomAbi(4n)];
+  for (const operation of remove) assert.deepEqual(operation(), { ok: true, changed: true });
+  assert.equal(ctrl.addOrUpdateManualSegment({ startVa: 32, byteLen: 4, kind: 1 }).ok, true);
+  assert.equal(ctrl.undo().ok, true);
+  const before = ctrl.getState();
+  for (const operation of [...remove, () => ctrl.detachFuncChunk(4, 32)]) {
+    assert.deepEqual(operation(), { ok: true, changed: false });
+  }
+  assert.deepEqual(ctrl.getState(), before);
+  assert.equal(emitted, 8);
+  assert.equal(changes.length, 8);
+  assert.equal(ctrl.redo().ok, true);
+  assert.equal(ctrl.exportState().manualSegments[0].startVa, '0x20');
+});
+
+test('#9993 recovery revalidates all five collections, round-trips zero shifts and isolates nested snapshots', () => {
+  const ctrl = createManualRecoveryPopoverController();
+  const seg = { startVa: '0x10', byteLen: 4, kind: 1 };
+  const chunk = { funcVa: 4, startVa: 8, endVa: 12 };
+  const slot = { type: 'char', spOffset: -4, byteSize: 1 };
+  const ptr = { parentType: 'Item', varKey: 'ctx', shiftOffset: 0, allowZeroShift: true };
+  const abi = { funcVa: 0, args: [{ loc: 'x0' }] };
+  const junk = [null, 4, [], {}];
+  const snap = ctrl.loadState({
+    manualSegments: [...junk, seg, { ...seg, kind: '' }],
+    funcChunks: [...junk, chunk, { ...chunk, endVa: 4 }],
+    stackSlotOverrides: [...junk, slot, { ...slot, arrayLen: false }],
+    shiftedPtrs: [...junk, ptr, { ...ptr, shiftOffset: null }],
+    customAbis: [...junk, abi, { ...abi, args: {} }, { ...abi, args: [null] }, { ...abi, args: [{ loc: ['x0'] }] }],
+  });
+  const normalized = ctrl.exportState();
+  for (const rows of Object.values(normalized)) assert.equal(rows.length, 1);
+  assert.equal(snap.canUndo || snap.canRedo, false);
+  abi.args[0].loc = 'x2';
+  assert.equal(snap.customAbis[0].args[0].loc, 'x0');
+  assert.throws(() => { snap.customAbis[0].args[0].loc = 'x3'; }, TypeError);
+  assert.throws(() => snap.customAbis[0].args.pop(), TypeError);
+  assert.deepEqual(ctrl.exportState(), normalized);
+  ctrl.loadState(JSON.parse(JSON.stringify(normalized)));
+  assert.deepEqual(ctrl.exportState(), normalized);
 });
 
 /* ── 7. Gate E 10-Axis Scorecard (Fail-Closed UNMEASURED vs PASS) */

@@ -78,7 +78,15 @@ function abortProducerWithoutConsumers(entry) {
   // an explicit rejection observer attached before aborting so a consumer that
   // was already gone cannot leave an unhandled producer rejection behind.
   void Promise.resolve(entry.promise).catch(() => {});
-  entry.controller.abort('analysis-producer-no-consumers');
+  entry.controller?.abort('analysis-producer-no-consumers');
+}
+
+// #9993 B196: cancelling a UI wait on a shared restore must detach only that
+// consumer. The dependency has no controller owned by this waiter, unlike
+// a producer created by the app (tests/audit-9993-app-state.test.mjs).
+export function waitForAppDependency(promise, signal) {
+  if (!signal) return promise;
+  return waitForAppProducer({ promise: Promise.resolve(promise), controller: null, waiters: 0, settled: false }, signal);
 }
 
 export function waitForAppProducer(entry, signal) {

@@ -175,18 +175,45 @@ function findTopComparison(expr) {
   const len = expr.length;
   for (let k = 0; k < len; k++) {
     const c = expr.charCodeAt(k);
+    if (c === 34 || c === 39) { // '"' or "'"
+      k++;
+      while (k < len) {
+        const q = expr.charCodeAt(k);
+        if (q === 92 && k + 1 < len) { k += 2; continue; }
+        if (q === c) break;
+        k++;
+      }
+      continue;
+    }
     if (c === 40 || c === 91) depth++; // '(' '['
     else if (c === 41 || c === 93) depth--; // ')' ']'
     else if (depth === 0) {
-      if (c === 63 || c === 58) return null; // '?' ':'
+      if (c === 63 || c === 58 || c === 44 || c === 124 || c === 94) return null; // '?' ':' ',' '|' '^'
       const next = k + 1 < len ? expr.charCodeAt(k + 1) : 0;
-      if ((c === 38 && next === 38) || (c === 124 && next === 124)) return null; // '&&' '||'
+      if (c === 38) { // '&'
+        if (next === 38 || next === 61) return null;
+        let p = k - 1;
+        while (p >= 0 && (expr.charCodeAt(p) === 32 || expr.charCodeAt(p) === 9)) p--;
+        if (p >= 0) {
+          const pc = expr.charCodeAt(p);
+          const isWord = (pc >= 48 && pc <= 57) || (pc >= 65 && pc <= 90) || (pc >= 97 && pc <= 122) || pc === 95;
+          if (isWord || pc === 41 || pc === 93 || pc === 34 || pc === 39) return null;
+        }
+        continue;
+      }
       if ((c === 61 && next === 61) || (c === 33 && next === 61) || (c === 60 && next === 61) || (c === 62 && next === 61)) {
         if (found) return null;
         found = { k, op: expr.slice(k, k + 2) };
         k++;
-      } else if ((c === 45 && next === 62) || (c === 60 && next === 60) || (c === 62 && next === 62)) {
-        k++; // '->' '<<' '>>'
+      } else if (c === 61) {
+        return null;
+      } else if ((c === 43 || c === 45 || c === 42 || c === 47 || c === 37) && next === 61) {
+        return null;
+      } else if ((c === 60 && next === 60) || (c === 62 && next === 62)) {
+        if (k + 2 < len && expr.charCodeAt(k + 2) === 61) return null;
+        k++; // '<<' '>>'
+      } else if (c === 45 && next === 62) {
+        k++; // '->'
       } else if (c === 60 || c === 62) {
         if (found) return null;
         found = { k, op: c === 60 ? '<' : '>' };
@@ -2317,15 +2344,16 @@ export function structureStateMachine(body, bodyIndent, helpers = {}) {
       entry = threadJumps(blocks, initId);
       g = analyse(blocks, entry);
     }
-    let tree;
-    try {
-      tree = structure(blocks, entry, g, helpers.isVoid === true);
-    } catch (e) {
-      if (!(e instanceof Bail)) throw e;
-      tree = null;
+    let tree = null;
+    if (g.reducible) {
+      try {
+        tree = structure(blocks, entry, g, helpers.isVoid === true);
+      } catch (e) {
+        if (!(e instanceof Bail)) throw e;
+        tree = null;
+      }
     }
     tree = tree ? tidy(tree).list : gotoForm(blocks, entry, g, helpers.isVoid === true);
-
     let lastGotoCounts = null;
     for (let pass = 0; pass < 10; pass++) {
       const gotoCounts = countGotosTree(tree, new Map());
@@ -4265,6 +4293,9 @@ function passInvertEarlyExit(rs, ctx) {
     const close = findBlockClose(rs, i);
     if (close < 0 || rs[close].code !== '}') continue;
 
+    // The opening and closing notes belong to the original branch, not its inverse.
+    if (ctx.keepNotes && (r.cmt || rs[close].cmt)) continue;
+
     // Require >= 2 non-blank statements inside `if`, no decls/labels, and jump-terminated
     let bodyCount = 0;
     let bodyHasCtrl = false;
@@ -4342,11 +4373,12 @@ function passInvertEarlyExit(rs, ctx) {
 
 /** Pass 3b: fold `if (c) { return a; } else { return b; }` or `if (c) { return a; } return b;` into `return c ? a : b;`. */
 function passFoldReturnTernary(rs, ctx) {
+  const noted = (row) => ctx.keepNotes && row.cmt;
   const out = [];
   let changed = false;
   for (let i = 0; i < rs.length; i++) {
     const r = rs[i];
-    if (!r.blank && r.code.charCodeAt(0) === 105 && !isPrecededByBracelessParent(rs, i)) {
+    if (!r.blank && !noted(r) && r.code.charCodeAt(0) === 105 && !isPrecededByBracelessParent(rs, i)) {
       const cond = ifHead(r.code);
       if (cond != null && /^if\b/.test(r.code) && (!r.lits || r.lits.length === 0)) {
         const ind = r.indent;
@@ -4358,7 +4390,7 @@ function passFoldReturnTernary(rs, ctx) {
           for (let k = i + 1; k < close; k++) {
             if (!rs[k].blank) { ret1Idx = k; count1++; }
           }
-          if (count1 === 1 && rs[ret1Idx].indent === ind + 1 && (!rs[ret1Idx].lits || rs[ret1Idx].lits.length === 0)) {
+          if (count1 === 1 && !noted(rs[ret1Idx]) && !noted(rs[close]) && rs[ret1Idx].indent === ind + 1 && (!rs[ret1Idx].lits || rs[ret1Idx].lits.length === 0)) {
             const m1 = SIMPLE_RET_EXPR_RE.exec(rs[ret1Idx].code);
             if (m1) {
               const a = m1[1].trim();
@@ -4371,7 +4403,7 @@ function passFoldReturnTernary(rs, ctx) {
                   for (let k = close + 1; k < elseClose; k++) {
                     if (!rs[k].blank) { ret2Idx = k; count2++; }
                   }
-                  if (count2 === 1 && rs[ret2Idx].indent === ind + 1 && (!rs[ret2Idx].lits || rs[ret2Idx].lits.length === 0)) {
+                  if (count2 === 1 && !noted(rs[ret2Idx]) && !noted(rs[elseClose]) && rs[ret2Idx].indent === ind + 1 && (!rs[ret2Idx].lits || rs[ret2Idx].lits.length === 0)) {
                     const m2 = SIMPLE_RET_EXPR_RE.exec(rs[ret2Idx].code);
                     if (m2 && canFoldReturnTernary(cond, a, m2[1].trim(), 0)) {
                       out.push(ctx.makeRec(r.src, ind, formatReturnTernary(cond, a, m2[1].trim(), ctx.isFloat, ctx.negate), [], '', { kind: 'stmt' }));
@@ -4386,7 +4418,7 @@ function passFoldReturnTernary(rs, ctx) {
               if (rs[close].code === '}') {
                 let nxt = close + 1;
                 while (nxt < rs.length && rs[nxt].blank) nxt++;
-                if (nxt < rs.length && rs[nxt].indent === ind && (!rs[nxt].lits || rs[nxt].lits.length === 0)) {
+                if (nxt < rs.length && !noted(rs[nxt]) && rs[nxt].indent === ind && (!rs[nxt].lits || rs[nxt].lits.length === 0)) {
                   const m2 = SIMPLE_RET_EXPR_RE.exec(rs[nxt].code);
                   if (m2 && canFoldReturnTernary(cond, a, m2[1].trim(), 0)) {
                     out.push(ctx.makeRec(r.src, ind, formatReturnTernary(cond, a, m2[1].trim(), ctx.isFloat, ctx.negate), [], '', { kind: 'stmt' }));
@@ -4559,7 +4591,7 @@ function passCanonicalizeIfElse(rs, ctx) {
         if (!thenOnlyOpenIf) canFlipRuleA = true;
       }
     }
-    if (canFlipRuleA) {
+    if (canFlipRuleA && !(ctx.keepNotes && (r.cmt || rs[close].cmt))) {
       const elseStmts = [];
       let elseEff = 0;
       let simpleElse = true;
@@ -4596,7 +4628,7 @@ function passCanonicalizeIfElse(rs, ctx) {
       if (innerEnd > firstElse && innerEnd < elseClose && rs[innerEnd].code === '}') {
         let trailingElse = false;
         for (let k = innerEnd + 1; k < elseClose; k++) if (!rs[k].blank) { trailingElse = true; break; }
-        if (!trailingElse) {
+        if (!trailingElse && !(ctx.keepNotes && (rs[close].cmt || rs[elseClose].cmt))) {
           const out = rs.slice(0, close);
           out.push({ ...rs[firstElse], indent: ind, code: `} else ${rs[firstElse].code}` });
           for (let k = firstElse + 1; k <= innerEnd; k++) {
@@ -4970,7 +5002,10 @@ function passInlineReturnGoto(rs, ctx = null) {
         continue;
       }
       // 1-line void-function tail statement right at the end of the function (implicit return)
+      // REG-PHASE15-BACKEDGE: inlining finish() across an opaque asm
+      // makes a later pass discard the asm as dead after a synthetic return.
       if (ctx?.isVoid && epilogue.length === 0 && nr.indent === minIndent && nr.code.length <= 120
+          && !/^__asm\b/.test(rs[i - 1]?.code ?? '')
           && (!nr.lits || nr.lits.length === 0) && nr.code.endsWith(';')
           && !/[{}]/.test(nr.code) && !isSimpleDeclCode(nr.code) && !BREAK_OR_CONT_RE.test(nr.code)
           && !/^(?:if|else|while|for|do|switch|goto|case|default)\b/.test(nr.code)) {
@@ -5123,10 +5158,13 @@ function passStructureIfGoto(rs, ctx) {
 
   // Collect goto + GNU `&&label` reference counts once for 5b/5c internal-label safety checks (1:1 with C++)
   const gotoRefCounts = new Map();
+  const labelPositions = new Map();
   const addRef = (lb) => gotoRefCounts.set(lb, (gotoRefCounts.get(lb) ?? 0) + 1);
   for (let ri = 0; ri < rs.length; ri++) {
     if (rs[ri].blank) continue;
     const rc = rs[ri].code;
+    const label = isLabelCode(rc);
+    if (label) labelPositions.set(label, ri);
     if (rc.includes('goto')) {
       for (const gm of rc.matchAll(/\bgoto\s+([A-Za-z_]\w*)\s*;/g)) addRef(gm[1]);
     }
@@ -5219,6 +5257,12 @@ function passStructureIfGoto(rs, ctx) {
     }
     if (!safeMiddle || labelIdx < 0 || midDepth !== 0) continue;
     if (nonBlankMid === 0) continue;
+    // REG-PHASE15-BACKEDGE (wasm-phase15-ida-style-full-parity):
+    // if (done) goto exit; goto loop; asm(...); exit: must leave the
+    // backward edge visible to passStructureBackedgeWhileOne.
+    const latch = GOTO_RE.exec(rs[cursor].code);
+    if (latch && nonBlankMid > 1 && labelPositions.get(latch[1]) < i &&
+        /^__asm\b/.test(rs[cursor + 1].code)) continue;
     let innerOk = true;
     for (const ilb of innerLabels) {
       if (!isInternalLabelSafe(ilb, cursor, labelIdx)) { innerOk = false; break; }
@@ -5957,6 +6001,13 @@ function passMoveSingleRefReturnBlock(rs) {
   return null;
 }
 
+// #9993: masks are local to each row. Identical placeholder numbers
+// across two case bodies do not imply equal quoted labels or comments.
+function switchBodyText(code, rec) {
+  if (!rec.lits?.length || !code.includes('__hexlit')) return code;
+  return code.replace(/__hexlit(0|[1-9]\d*)__/g, (m, n) => rec.lits[Number(n)] ?? m);
+}
+
 /**
  * Pass 5f: simplifies jump-table `switch` blocks with excess `goto` arms:
  *  - Rewrites `case N: goto L_exit;` -> `case N: break;` when `L_exit:` immediately follows `}`.
@@ -6137,11 +6188,18 @@ function passIfChainToSwitch(rs, ctx = null) {
         }
         if ((wrapped && cmp.val === outerVal) || cases.some((c) => c.val === cmp.val)) return null;
         if (rguards.some((rg) => evalRangeGuard(rg.opKind, rg.castKind, cmp.val, rg.val))) return null;
-        cases.push({ val: cmp.val, stmt: tail });
+        // Carry the actual statement row, including its local literal table.
+        // Keep a note on either the test or its return. Do not merge two
+        // separately annotated lines into one, or discard a noted guard.
+        const stmt = rs[stmtEnd];
+        if (stmtEnd !== k && rs[k].cmt && stmt.cmt) break;
+        const rec = stmt.cmt || !rs[k].cmt ? stmt : { ...stmt, cmt: rs[k].cmt };
+        cases.push({ val: cmp.val, stmt: tail, rec });
       } else {
-        if (!isRetOk) break;
-        if (!rangeStmt) rangeStmt = tail;
-        else if (rangeStmt !== tail) return null;
+        if (!isRetOk || rs[k].cmt || rs[stmtEnd].cmt) break;
+        const text = switchBodyText(tail, rs[stmtEnd]);
+        if (!rangeStmt) rangeStmt = text;
+        else if (rangeStmt !== text) return null;
         rguards.push({ opKind: cmp.opKind, castKind: cmp.castKind, val: cmp.val });
       }
       k = stmtEnd + 1;
@@ -6161,7 +6219,7 @@ function passIfChainToSwitch(rs, ctx = null) {
     const fbGl = matchGoto(fb);
     const fbOk = isRetOrNoRet(fb) || (fbGl != null && (gotoRefCounts.get(fbGl) ?? 0) === 1);
     if (!fbOk) return null;
-    if (rangeStmt && rangeStmt !== fb) return null;
+    if (rangeStmt && rangeStmt !== switchBodyText(fb, rs[k])) return null;
     if (wrapped) {
       let rem = k + 1;
       while (rem < limit && rs[rem].blank) rem++;
@@ -6176,6 +6234,8 @@ function passIfChainToSwitch(rs, ctx = null) {
     if (isPrecededByBracelessParent(rs, i)) continue;
 
     if (rs[i].code.endsWith('{')) {
+      // An annotated != guard does not describe the new == break arm.
+      if (rs[i].cmt) continue;
       const op = rs[i].code.indexOf('(');
       const cp = op >= 0 ? matchParen(rs[i].code, op) : -1;
       if (cp > op) {
@@ -6193,10 +6253,10 @@ function passIfChainToSwitch(rs, ctx = null) {
                 out.push({ ...rs[i], code: `switch ( ${m.ctrlExpr} ) {`, cmt: '' });
                 out.push({ ...rs[i], indent: ind + 1, code: `case ${cmp.val}: break;`, cmt: '' });
                 for (const c of m.cases) {
-                  out.push({ ...rs[i], indent: ind + 1, code: `case ${c.val}: ${c.stmt}`, cmt: '' });
+                  out.push({ ...c.rec, indent: ind + 1, code: `case ${c.val}: ${c.stmt}` });
                 }
-                out.push({ ...rs[m.endK], indent: ind + 1, code: `default: ${m.defStmt}`, cmt: '' });
-                out.push({ ...rs[close], indent: ind, code: '}', cmt: '' });
+                out.push({ ...rs[m.endK], indent: ind + 1, code: `default: ${m.defStmt}` });
+                out.push({ ...rs[close], indent: ind, code: '}' });
                 for (let t = close + 1; t < rs.length; t++) out.push(rs[t]);
                 return out;
               }
@@ -6212,9 +6272,9 @@ function passIfChainToSwitch(rs, ctx = null) {
       const out = rs.slice(0, i);
       out.push({ ...rs[i], code: `switch ( ${m.ctrlExpr} ) {`, cmt: '' });
       for (const c of m.cases) {
-        out.push({ ...rs[i], indent: ind + 1, code: `case ${c.val}: ${c.stmt}`, cmt: '' });
+        out.push({ ...c.rec, indent: ind + 1, code: `case ${c.val}: ${c.stmt}` });
       }
-      out.push({ ...rs[m.endK], indent: ind + 1, code: `default: ${m.defStmt}`, cmt: '' });
+      out.push({ ...rs[m.endK], indent: ind + 1, code: `default: ${m.defStmt}` });
       out.push({ ...rs[m.endK], indent: ind, code: '}', cmt: '' });
       for (let t = m.endK + 1; t < rs.length; t++) out.push(rs[t]);
       return out;
@@ -6538,17 +6598,19 @@ function passSimplifySwitchGotos(rs, ctx) {
         changed = true;
         continue;
       }
+      if (arm.singleLine && arm.terminates) arm.bodyText = switchBodyText(arm.bodyCode, arm.rec);
       kept.push({ arm, ftIn: hasFallthroughIn[a] });
     }
 
     // 3. Drop single-line terminating `case` arms identical to a single-line terminating `default:` arm
     const defItem = kept.find((x) => x.arm.kind === 'default' && x.arm.singleLine && x.arm.terminates && !x.ftIn);
     if (defItem) {
-      const defBody = defItem.arm.bodyCode;
+      const defBody = defItem.arm.bodyText;
       const nextKept = [];
       for (let a = 0; a < kept.length; a++) {
         const item = kept[a];
-        if (item.arm.kind === 'case' && item.arm.singleLine && item.arm.terminates && !item.ftIn && item.arm.bodyCode === defBody) {
+        if (item.arm.kind === 'case' && item.arm.singleLine && item.arm.terminates && !item.ftIn && item.arm.bodyText === defBody
+            && (!item.arm.rec.cmt || item.arm.rec.cmt === defItem.arm.rec.cmt)) {
           changed = true;
           continue;
         }
@@ -6562,7 +6624,7 @@ function passSimplifySwitchGotos(rs, ctx) {
     for (let a = 0; a < kept.length; a++) {
       const { arm, ftIn } = kept[a];
       if (arm.kind === 'case' && arm.singleLine && arm.terminates && !ftIn) {
-        bodyCounts.set(arm.bodyCode, (bodyCounts.get(arm.bodyCode) ?? 0) + 1);
+        bodyCounts.set(arm.bodyText, (bodyCounts.get(arm.bodyText) ?? 0) + 1);
       }
     }
     const shouldGroup = (bodyCode) => {
@@ -6576,10 +6638,10 @@ function passSimplifySwitchGotos(rs, ctx) {
     const emittedGroups = new Set();
     for (let a = 0; a < kept.length; a++) {
       const { arm, ftIn } = kept[a];
-      if (arm.kind === 'case' && arm.singleLine && arm.terminates && !ftIn && shouldGroup(arm.bodyCode)) {
-        if (emittedGroups.has(arm.bodyCode)) { changed = true; continue; }
-        emittedGroups.add(arm.bodyCode);
-        const members = kept.filter((x) => x.arm.kind === 'case' && x.arm.singleLine && x.arm.terminates && !x.ftIn && x.arm.bodyCode === arm.bodyCode);
+      if (arm.kind === 'case' && arm.singleLine && arm.terminates && !ftIn && shouldGroup(arm.bodyText)) {
+        if (emittedGroups.has(arm.bodyText)) { changed = true; continue; }
+        emittedGroups.add(arm.bodyText);
+        const members = kept.filter((x) => x.arm.kind === 'case' && x.arm.singleLine && x.arm.terminates && !x.ftIn && x.arm.bodyText === arm.bodyText);
         for (let m = 0; m < members.length; m++) {
           groupedRecs.push({ ...members[m].arm.rec, indent: caseInd, code: members[m].arm.labelCode });
         }
@@ -6798,6 +6860,7 @@ export function structureLoops(recs, options = {}) {
     let cachedStatsRs = null;
     let cachedStatsVal = null;
     const ctx = {
+      keepNotes: options.reexecutable !== true,
       negate: makeCachedNegate(isFloat, customNegate),
       makeRec: typeof options.makeRec === 'function' ? options.makeRec : defaultMakeRec,
       isFloat,

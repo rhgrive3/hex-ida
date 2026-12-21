@@ -348,6 +348,17 @@ extern "C" HexStatus hex_loop_analyze_arena(
       const uint32_t pb = pred_off[static_cast<uint32_t>(x)];
       const uint32_t pe = pred_off[static_cast<uint32_t>(x) + 1];
       for (uint32_t pei = pb; pei < pe; ++pei) {
+        // PR9993-B4-268: each predecessor visit is walk work, charged exactly as
+        // in js/controlflow.js (one step per visit, before the membership tests).
+        // Per-pop charging alone let a complete m-node loop do ~m^3 visits under
+        // a ~m^2 charge and still report complete. Regression:
+        // cpp/tests/test_loops_native.cpp test_predecessor_scan_budget().
+        if (walk_steps >= max_walk_steps) {
+          if (walk_steps < UINT32_MAX) walk_steps += 1u;
+          walk_exhausted = true;
+          break;
+        }
+        walk_steps += 1u;
         const int32_t p = pred_src[pei];
         if (!out->cfg.reachable_mask[p] || member_stamp[p] == cur_member_stamp) continue;
         // Side-entry nodes make the region irreducible; do not absorb them.
@@ -357,6 +368,7 @@ extern "C" HexStatus hex_loop_analyze_arena(
         member_list[member_count++] = p;
         if (p != header) work_stack[sp++] = p;
       }
+      if (walk_exhausted) break;
     }
     if (walk_exhausted) {
       stop_reason = HEX_LOOP_STOP_WALK_BUDGET;

@@ -787,6 +787,7 @@ HexStatus IrStore::add_inst(
     return HEX_ERR_OOM;
   }
   fn->header.inst_count = static_cast<uint32_t>(fn->insts.size());
+  fn->header.cfg_ready = 0u;
   fn->header.ssa_ready = 0u;
   if (out_inst_id) *out_inst_id = inst_id;
   return HEX_OK;
@@ -1143,6 +1144,28 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
 
   fn->header.cfg_ready = 1u;
 
+  // Clear partial SSA state if Phase 3-5 fails (e.g. OOM).
+  struct SsaFailureGuard {
+    IrFunction* fn;
+    bool committed;
+    ~SsaFailureGuard() {
+      if (!committed && fn) {
+        fn->block_phi_off.clear();
+        fn->phis.clear();
+        fn->phi_incoming.clear();
+        fn->values.clear();
+        fn->use_off.clear();
+        fn->uses.clear();
+        fn->inst_ssa_dst.clear();
+        fn->inst_ssa_arg0.clear();
+        fn->inst_ssa_arg1.clear();
+        fn->inst_ssa_arg2.clear();
+        fn->header.value_count = 0u;
+        fn->header.ssa_ready = 0u;
+      }
+    }
+  } ssa_fail_guard{fn, false};
+
   // -------------------------------------------------------------------------
   // Phase 3-5: All temporaries on scratch_ with O(1) ScratchGuard reclamation
   // -------------------------------------------------------------------------
@@ -1174,6 +1197,7 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
   if (var_count == 0u) {
     if (!fn->use_off.resize(1, 0u)) return HEX_ERR_OOM;
     fn->header.ssa_ready = 1u;
+    ssa_fail_guard.committed = true;
     compute_structural_digest(*fn);
     return HEX_OK;
   }
@@ -1608,6 +1632,7 @@ HexStatus IrStore::run_cfg_and_ssa(HexIrHandle handle) {
   }
 
   fn->header.ssa_ready = 1u;
+  ssa_fail_guard.committed = true;
   compute_structural_digest(*fn);
   return HEX_OK;
 }

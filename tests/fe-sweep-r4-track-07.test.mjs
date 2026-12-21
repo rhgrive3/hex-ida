@@ -1,8 +1,11 @@
 import test from 'node:test';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
 import { V6Workbench } from '../js/ui/v6-workbench-bridge.js';
-import { ABI_LOC_KIND, ABI_FLAGS } from '../js/analysis/recovery/custom-abi-spec.js';
+import { ABI_LOC_KIND, ABI_FLAGS, exportCustomAbiWasm192, validateCustomAbiSpec } from '../js/analysis/recovery/custom-abi-spec.js';
 import { STACK_SLOT_FLAGS } from '../js/analysis/recovery/stack-slot-override.js';
 
 test('R4-T7-01: manualRecoveryController.addOrUpdateFuncChunk persists into V6Workbench.funcChunks and exports ownerVa', () => {
@@ -128,4 +131,56 @@ test('R4-T7-03: manualRecoveryController.setStackSlotOverride preserves typeName
   assert.ok(fpSlot);
   assert.equal(fpSlot.typeName, 'struct Context *');
   assert.equal(fpSlot.slotFlags, STACK_SLOT_FLAGS.FORCE_MERGE | STACK_SLOT_FLAGS.FP_REL);
+});
+
+test('#9993 A115: malformed custom ABI edits cannot overwrite, fetch or delete VA zero', () => {
+  const wb = new V6Workbench(null);
+  const invalid = [NaN, Infinity, -Infinity, 64.75, -1n, 2n ** 64n, 2 ** 53,
+    '', '  ', 'oops', '-1', '0x10000000000000000', '18446744073709551616',
+    null, undefined, false, [0], { valueOf: () => 0 }];
+  const customAbis = [{ funcVa: '0x0', funcName: 'zero' },
+    ...invalid.map(funcVa => ({ funcVa, funcName: 'bad' }))];
+  wb.importV2DeltaFields({ customAbis });
+  const store = wb.customAbis;
+  assert.equal(store.get(0n)?.funcName, 'zero');
+  assert.equal(store.size, 1);
+  for (const funcVa of invalid) {
+    assert.equal(validateCustomAbiSpec({ funcVa }).ok, false);
+    assert.throws(() => exportCustomAbiWasm192({ funcVa }), /funcVa/);
+    assert.equal(store.set(funcVa, { funcName: 'bad' }).ok, false);
+    assert.equal(store.get(funcVa), null);
+    assert.equal(store.delete(funcVa), false);
+  }
+  assert.equal(store.get(0)?.funcName, 'zero');
+  assert.equal(store.size, 1);
+  for (const [funcVa, expected] of [[0, 0n], ['0', 0n], [0n, 0n], [' 0X42 ', 66n],
+    ['+0x42', 66n], ['66', 66n], [Number.MAX_SAFE_INTEGER, 9007199254740991n],
+    ['18446744073709551615', 0xffffffffffffffffn], [0xffffffffffffffffn, 0xffffffffffffffffn]]) {
+    assert.equal(store.set(funcVa, {}).ok, true);
+    const spec = store.get(expected);
+    assert.equal(spec.funcVa, expected);
+    assert.equal(new DataView(exportCustomAbiWasm192(spec).buffer).getBigUint64(0, true), expected);
+  }
+});
+
+test('#9993 A01: unknown selectors fail; an alternate replaces only the selected primary file', async () => {
+  const script = fileURLToPath(new URL('../docs/audit/repro-pr-9993-a01.mjs', import.meta.url));
+  const exec = promisify(execFile);
+  const run = (...args) => exec(process.execPath, [script, ...args], {
+    cwd: new URL('.', import.meta.url), encoding: 'utf8',
+  });
+  // Keep each probe in a real, isolated CLI process without starting all seven at once.
+  for (const pair of [['777', 'oops'], ['0', '']]) {
+    await Promise.all(pair.map(selector => assert.rejects(run(selector), {
+      code: 1, stderr: /Unknown audit row/, stdout: '',
+    })));
+  }
+  const [index, module] = await Promise.all([
+    run('99', '../index.html'),
+    run('100', '../js/ai/interaction/omnibox.js'),
+    // Substitute a module without scoreSearchMatch: do not silently test the default.
+    assert.rejects(run('100', '../js/sandbox.js'), { code: 1, stderr: /score is not a function/ }),
+  ]);
+  assert.match(index.stdout, /^A99: PASS 4 checks\s*$/);
+  assert.match(module.stdout, /^A100: PASS 12 checks\s*$/);
 });

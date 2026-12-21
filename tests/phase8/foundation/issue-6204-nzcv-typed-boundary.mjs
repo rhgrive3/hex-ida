@@ -21,7 +21,7 @@ assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, true, 64), null);
 assert.equal(evaluateNZCVCondition({ toString: () => 'sub' }, 'eq', 1n, 1n, 64), null);
 assert.equal(evaluateNZCVCondition('sub', { toString: () => 'eq' }, 1n, 1n, 64), null);
 
-// 2. Invalid explicit width never promotes to canonical flag width; only omission defaults to 64.
+// 2. Invalid explicit width never promotes to canonical flag width; omission and undefined default to 64 (#9719 P1-S03-028).
 assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, 1n, '32'), null);
 assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, 1n, true), null);
 assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, 1n, 1.5), null);
@@ -30,7 +30,10 @@ assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, 1n, 128), null);
 assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, 1n, null), null);
 assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, 1n, ''), null);
 assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, 1n), true);
-assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, 1n, undefined), null);
+assert.equal(evaluateNZCVCondition('sub', 'eq', 1n, 1n, undefined), true);
+// Distinguish the default width from truncation to 32 bits.
+assert.equal(evaluateNZCVCondition('sub', 'eq', 1n << 32n, 0n, undefined), false);
+assert.equal(evaluateNZCVCondition('sub', 'eq', 1n << 32n, 0n, 32), true);
 
 // 3. Unknown producer/condition stay fail-closed.
 assert.equal(evaluateNZCVCondition('rubbish', 'eq', 1n, 1n, 64), null);
@@ -61,7 +64,8 @@ assert.equal(buildNZCVConditionExpression('sub', 'eq', a32, b32, ['32']), null);
 assert.equal(buildNZCVConditionExpression('sub', 'eq', a32, b32, '32'), null);
 assert.equal(buildNZCVConditionExpression('sub', 'eq', a32, b32, null), null);
 assert.equal(buildNZCVConditionExpression('sub', 'eq', a32, b32, ''), null);
-assert.equal(buildNZCVConditionExpression('sub', 'eq', a32, b32, undefined), null);
+assert.deepEqual(buildNZCVConditionExpression('sub', 'eq', a32, b32, undefined),
+  buildNZCVConditionExpression('sub', 'eq', a32, b32, 64));
 
 // Truthy non-AST operands must fail closed before any expression constructor runs.
 assert.equal(buildNZCVConditionExpression('sub', 'eq', 1, b32, 32), null);
@@ -95,7 +99,7 @@ assert.equal(renderNZCVCondition('sub', 'eq', ['a'], 'b', 32), null);
 assert.equal(renderNZCVCondition('sub', 'eq', 'a', 'b', ['32']), null);
 assert.equal(renderNZCVCondition('sub', 'eq', 'a', 'b', null), null);
 assert.equal(renderNZCVCondition('sub', 'eq', 'a', 'b', ''), null);
-assert.equal(renderNZCVCondition('sub', 'eq', 'a', 'b', undefined), null);
+assert.equal(renderNZCVCondition('sub', 'eq', 'a', 'b', undefined), '(uint64_t)a == (uint64_t)b');
 assert.equal(renderNZCVCondition(['sub'], 'eq', 'a', 'b', 32), null);
 const omittedAddGeText = renderNZCVCondition('add', 'ge', 'a', 'b');
 const explicit64AddGeText = renderNZCVCondition('add', 'ge', 'a', 'b', 64);

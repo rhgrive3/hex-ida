@@ -34,7 +34,7 @@ import {
   hexsigExtractArm64StructFeaturesBatch,
   hexsigScoreStructBatch,
 } from '../../core/hex-engine-bridge.js';
-import { crc16Ccitt } from './hex-sig-extractor.js';
+import { computeSignatureWindowCRC } from './hex-sig-extractor.js';
 import { HSIG1_MAX_SLOT4_BYTES, decodeHsig1Pack } from './hex-sig-pack.js';
 import { gunzipWithLimit, computeSha256Hex } from './hexsig-hub-loader.js';
 import { recordFallback } from '../../core/wasm-telemetry.js';
@@ -42,7 +42,7 @@ import { recordFallback } from '../../core/wasm-telemetry.js';
 const HEX_SIG_CAND_MATCH_FULL = 1;
 const HEX_SIG_CAND_MATCH_PROLOGUE = 2;
 const HEX_SIG_CAND_MATCH_VERSION_MASKED = 4;
-const GENERIC_NAME_RE = /^(sub|fn|func|loc|nullsub|j|unk)_[0-9a-f]+$/i;
+const GENERIC_NAME_RE = /^(?:(?:sub|fun|fn|func|loc|nullsub|unk)_[0-9a-f]+|unnamed_.*)$/i;
 const SAFE_PACK_FILE_RE = /^[A-Za-z0-9._-]+\.hsig1\.gz$/;
 const SAFE_STRUCT_FILE_RE = /^[A-Za-z0-9._-]+\.json\.gz$/;
 const SAFE_MANIFEST_FILE_RE = /^[A-Za-z0-9._-]+\.json$/;
@@ -99,27 +99,8 @@ export function normalizeArm64Slice(bytes, maxBytes = 32) {
   };
 }
 
-export function computeArm64TailCrc16(bytes, tailOffset, tailLen) {
-  if (!(bytes instanceof Uint8Array) || tailLen <= 0 || tailOffset < 0 || tailOffset + tailLen > bytes.length) {
-    return null;
-  }
-  const normBuf = new Uint8Array(tailLen);
-  let pos = 0;
-  while (pos < tailLen) {
-    const chunk = Math.min(32, tailLen - pos);
-    const sub = bytes.subarray(tailOffset + pos, tailOffset + pos + chunk);
-    const aligned = chunk & ~3;
-    if (aligned >= 4) {
-      const r = hexsigNormalizeArm64Ex(sub.subarray(0, aligned), HEX_SIG_FLAG_CROSS_TOOLCHAIN);
-      if (!r) return null; // fail-closed: never compute CRC over unnormalized raw bytes
-      normBuf.set(r.norm.subarray(0, aligned), pos);
-    }
-    for (let k = aligned; k < chunk; k++) {
-      normBuf[pos + k] = sub[k];
-    }
-    pos += chunk;
-  }
-  return crc16Ccitt(normBuf);
+export function computeArm64TailCrc16(bytes, tailOffset, tailLen, normalizerVersion = 2) {
+  return computeSignatureWindowCRC(bytes, HEX_SIG_ARCH_ARM64, normalizerVersion, tailOffset, tailLen, 'cross-toolchain');
 }
 
 function isNodeRuntime() {
@@ -297,6 +278,10 @@ export async function loadLocalArm64Packs(opts = {}) {
           if (await computeSha256Hex(rawBytes) !== expectedRawSha) continue;
         }
         const decoded = decodeHsig1Pack(rawBytes);
+        decoded.normalizationMode = 'cross-toolchain';
+        for (const e of decoded.entries) {
+          e.normalizationMode = 'cross-toolchain';
+        }
         packs.push({
           packId: meta.packId || meta.file,
           meta,
@@ -667,7 +652,7 @@ async function runGlibcStructuralMatcherWasm(app, db, hsMatchedAddrs, pendingPro
   const roData = await loadRodataRegions(backend, regions);
   if (isStale()) return 0;
 
-  const rawFuncs = Array.from(symbols.funcs).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const rawFuncs = Array.from(new Set(symbols.funcs)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const limit = Math.min(rawFuncs.length, opts.maxFunctions || MAX_FUNCTIONS_SCAN);
   const funcList = [];
   for (let i = 0; i < limit; i++) {
@@ -1215,11 +1200,12 @@ export async function runLocalHexSigScan(app, opts = {}) {
     return emptyResult();
   }
 
+  const prevAppliedEpoch = app._hexsigPacksAppliedEpoch;
   if (currentEpoch != null) {
     app._hexsigPacksAppliedEpoch = currentEpoch;
   }
-
-  const rawFuncs = Array.from(symbols.funcs).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  try {
+  const rawFuncs = Array.from(new Set(symbols.funcs)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const regions = app.store?.get?.('regions') || [];
   const textRegions = regions.filter((r) => r && r.exec && r.size > 0n);
 
@@ -1323,6 +1309,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
         const cands = mergedCands[i];
         if (!cands || cands.length === 0) continue;
         const va = targets[i].va;
+        if (hsMatchedAddrs.has(va)) continue;
         const top = cands[0];
         const sameLenCount = cands.filter((c) => c.prologueLen === top.prologueLen).length;
         const canDeferVerify = Boolean(dbFuncs && textRegions.length > 0);
@@ -1351,6 +1338,7 @@ export async function runLocalHexSigScan(app, opts = {}) {
         const m = merged[i];
         if (!m || m.ambiguous || !m.name) continue;
         const va = targets[i].va;
+        if (hsMatchedAddrs.has(va)) continue;
         const conf = Math.min(1, m.confidence / 1000);
         if (!m.tailMatched && dbFuncs && ownProp(dbFuncs, m.name) && textRegions.length > 0) {
           pendingPrologueVerify.set(va, { name: m.name, confidence: conf });
@@ -1401,4 +1389,10 @@ export async function runLocalHexSigScan(app, opts = {}) {
     totalMatched: matched + structMatched,
     packs: packs.length,
   };
+  } catch (err) {
+    if (currentEpoch != null && app._hexsigPacksAppliedEpoch === currentEpoch) {
+      app._hexsigPacksAppliedEpoch = prevAppliedEpoch;
+    }
+    throw err;
+  }
 }

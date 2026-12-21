@@ -17,10 +17,13 @@ import { Worker as Thread } from 'node:worker_threads';
 import { File as NodeBufferFile } from 'node:buffer';
 
 import { openBinary } from '../js/binary/index.js';
-import { runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
+import { isElfMappingSymbol } from '../js/binary/elf-aarch64-mapping.js';
+import { extractCallGraphFromProgram, runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
+import { displayFrameSave, displayStackSlots, displayRetX0, displayGlobalSlots, displayReadonlyWords, restoreStackAddress } from '../js/decompiler/linked-arm64-display.js';
 import { idaStyleText } from '../js/decompiler/ida-style.js';
+import { projectElfStringDisplay } from '../js/decompiler/elf-string-display.js';
 import { vendorOf, learnVendors } from '../js/vendors.js';
-import { Backend } from '../js/backend.js';
+import { Backend, CHUNK_ROWS } from '../js/backend.js';
 import { ArtifactStore } from '../js/core/artifacts/store.js';
 import { MemoryArtifactBackend } from '../js/core/artifacts/backends.js';
 import { ArtifactAnalysisOrchestrator } from '../js/cache/artifact-orchestration.js';
@@ -29,6 +32,7 @@ import { Store } from '../js/state.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { EMPTY_NOTES } from '../js/names.js';
 import { AnalysisQueryAPI, createAppAnalysisQueryAdapter } from '../js/analysis/query/index.js';
+import { hasOnlyLocalStackAccess } from '../js/analysis/query/app-adapter.js';
 
 export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 export const MAX_HEADER_BYTES = 16 * 1024;
@@ -145,9 +149,6 @@ export class McpNodeWorker {
     this.closed = false;
     this.termination = null;
     this.ownerBucket = workerOwnerStorage.getStore() || null;
-    if (this.ownerBucket) this.ownerBucket.add(this);
-    allLiveWorkers.add(this);
-
     this.thread = new Thread(INLINE_WORKER_BOOTSTRAP, {
       eval: true,
       workerData: { url: String(url), type: options.type ?? 'classic' },
@@ -155,6 +156,10 @@ export class McpNodeWorker {
       stderr: true,
       resourceLimits: { maxOldGenerationSizeMb: 512 },
     });
+    // A synchronous Worker constructor failure must not register a phantom
+    // transport with no thread to terminate (REG-MCP-AARCH64-ELF-UNAVAILABLE).
+    if (this.ownerBucket) this.ownerBucket.add(this);
+    allLiveWorkers.add(this);
 
     if (this.thread.stdout) {
       this.thread.stdout.on('data', (chunk) => {
@@ -265,7 +270,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Path to the local binary file.' },
+        path: { type: 'string', description: 'Local file path. Relative to --root, or to the server working directory if --root is not set.' },
         arch: { type: 'string', description: 'Optional preferred architecture slice for Universal/Fat Mach-O binaries.' },
       },
       required: ['path'],
@@ -277,7 +282,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Substring or regex pattern to match.' },
+        query: { type: 'string', description: 'Substring to match (use an empty string to list all results of the selected kind), or a non-empty regex pattern.' },
         path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
         kind: { type: 'string', enum: ['all', 'function', 'symbol', 'string', 'class'], description: 'Filter by entity kind (default: all).' },
         regex: { type: 'boolean', description: 'Interpret query as a case-insensitive regular expression (default: false).' },
@@ -304,14 +309,15 @@ export const TOOL_DEFINITIONS = Object.freeze([
   },
   {
     name: 'decompile_function',
-    description: 'Decompile an ARM64 function to Wave 5 IDA-style or raw pseudo-C using Hex-IDA\'s headless decompiler.',
+    description: 'Decompile an ARM64 function to pseudo-C, inspect unlinked Mach-O ARM64 relocations as assembly, or disassemble a verified AArch64 ELF PLT thunk.',
     inputSchema: {
       type: 'object',
       properties: {
-        address: { type: 'string', description: 'Function start address (hex like "0x100004000" or decimal).' },
+        address: { type: 'string', description: 'Exact function start address. Prefix hexadecimal with 0x (e.g. "0x100004000"); digits without a prefix are decimal.' },
         name: { type: 'string', description: 'Function symbol name (used when address is omitted).' },
         path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
-        style: { type: 'string', enum: ['ida', 'raw'], description: 'Output style: "ida" (Wave 5 IDA-style, default) or "raw".' },
+        style: { type: 'string', enum: ['ida', 'raw', 'relocations'], description: 'Output: "ida" (default), "raw" pseudo-C, or "relocations" (unlinked Mach-O ARM64 assembly only).' },
+        includeCallSites: { type: 'boolean', description: 'Include up to 64 checked call operands in partial IDA results (default: false).' },
         maxLines: { type: 'integer', minimum: 1, maximum: 4000, description: 'Maximum output lines (default: 400).' },
       },
     },
@@ -408,6 +414,356 @@ function createBinaryFileObject(bytes, fileName) {
 
 /* ── Unwrap decompiler result into plain pseudo-C text ──────── */
 
+// REG-MCP-CANONICAL-ENTRY-NAME: the legacy emitter may print sub_21012C
+// for the address whose MCP name is sub_21012c. Both C renderers can also
+// spell _start as start. Only alter the address-proven IDA entry signature,
+// never the raw text or any unbound reference.
+export function projectMcpEntryName(code, lines, addr, name) {
+  if (typeof name !== 'string' || !Array.isArray(lines)) return code;
+  const synthetic = 'sub_' + addr.toString(16);
+  const isSynthetic = name.toLowerCase() === synthetic;
+  if (!isSynthetic && name !== '_start') return code;
+
+  const signatureLines = lines.filter((line) => line?.kind === 'sig' && toBigIntOrNull(line.addr) === addr);
+  if (signatureLines.length !== 1 || typeof signatureLines[0].text !== 'string') return code;
+  const signature = signatureLines[0].text.trim();
+  const sig = /^(?:[A-Za-z_]\w*[ \t]+|\*[ \t]*)+([A-Za-z_]\w*)[ \t]*\(/.exec(signature);
+  if (!sig) return code;
+  const rendered = sig[1];
+  if (rendered === name || (isSynthetic ? rendered.toLowerCase() !== synthetic : rendered !== 'start')) return code;
+
+  // The display projection cannot safely rename a recursive call, another
+  // symbol, or a conflicting macro. A lookalike in a comment or literal can
+  // also block the change; neither is ever edited.
+  const tokens = code.match(/\b[A-Za-z_]\w*\b/g) ?? [];
+  if (tokens.includes(name) || tokens.filter((token) => token === rendered).length !== 1) return code;
+  const source = code.split('\n');
+  const at = source.findIndex((line) => line.trim() === signature);
+  if (at < 0) return code;
+  source[at] = source[at].replace(new RegExp('\\b' + rendered + '(?=[ \\t]*\\()'), name);
+  return source.join('\n');
+}
+
+// The index can omit a tail B, notably from a stripped, provisional
+// function. Only use a complete instruction in the mapped text of the
+// caller. A sub_ token alone is never target evidence (#10101).
+function elfWord(session, pc) {
+  const { image, bytes } = session;
+  if (image?.format !== 'elf' || image.arch !== 'arm64' || image.endian !== 'little' ||
+      !bytes || typeof pc !== 'bigint' || (pc & 3n)) return null;
+  const sections = image.sections.filter(s => s.perms.execute && pc >= s.address &&
+    pc + 4n <= s.address + s.fileSize && pc + 4n <= s.address + s.size);
+  if (sections.length !== 1 || image.isDataInCode?.(pc)) return null;
+  const [s] = sections;
+  const off = s.fileOffset + pc - s.address;
+  if (off < 0n || off + 4n > BigInt(bytes.length)) return null;
+  return new DataView(bytes.buffer, bytes.byteOffset + Number(off), 4).getUint32(0, true);
+}
+
+function directTarget(session, site) {
+  const w = elfWord(session, site);
+  return w != null && (w & 0x7c000000) === 0x14000000
+    ? site + BigInt((w << 6) >> 6) * 4n : null;
+}
+
+// REG-MCP-PARTIAL-CALLS (#10104). An analysis window can contain the next
+// function's BL. Require a proven end, including a later CFG proof. Merge
+// unlinked BL #0 names with ordinary BL/BLR sites, never synthetic targets.
+// See tests/hex-ida-mcp.test.mjs and tests/reg-macho-object-branch26.test.mjs.
+export function collectPartialCallSites(value, addr, upperBound, relocs, symbolic, symbols = null) {
+  const model = value?.model;
+  const end = value?.endAddress;
+  if (value?.completeness?.complete !== true || value.startAddress !== addr ||
+      typeof end !== 'bigint' || end <= addr || end > upperBound || end - addr > 16384n ||
+      !model || model.truncated || model.startAddress !== addr || !model.instructions?.length ||
+      model.instructions.length > 4096 || !Array.isArray(relocs) || relocs.length > 65536) return null;
+  const sites = [];
+  const relocated = new Set();
+  for (const r of relocs) {
+    if (typeof r.address !== 'bigint' || r.address < addr || r.address + 4n > end) continue;
+    if (relocated.has(r.address)) return null;
+    relocated.add(r.address);
+    if (symbolic && r.type === 2 && r.undefinedImport && /^_[A-Za-z_]\w{0,126}$/.test(r.symbol)) {
+      sites.push({ address:formatHex(r.address), symbol:r.symbol });
+    } else if (r.type === 2 && !r.undefinedImport && r.extern === true && r.pcrel === true && r.length === 2 &&
+        typeof r.localTarget === 'bigint' && r.localTarget > 0n && !(r.localTarget & 3n) &&
+        (r.localTarget < addr || r.localTarget >= end) && typeof r.symbol === 'string' &&
+        symbols?.nameAt?.(r.localTarget) === r.symbol && symbols?.functionAt?.(r.localTarget)?.start === r.localTarget) {
+      // #10104: BL #0 to a known local symbol can coexist with _malloc.
+      // Retain its checked section address and count both against the cap.
+      sites.push({ address:formatHex(r.address), symbol:r.symbol, mnemonic:'bl', target:formatHex(r.localTarget) });
+    }
+    if (sites.length > 64) return null;
+  }
+  for (const ins of model.instructions) {
+    const pc = ins.address;
+    if (typeof pc !== 'bigint' || pc < addr || pc + 4n > end || relocated.has(pc) ||
+        ins.data || ins.unknownMnemonic || ins.parseError || !Number.isInteger(ins.word)) continue;
+    const w = ins.word >>> 0;
+    if (ins.isCall && ((w & 0xfffffc1f) >>> 0) === 0xd63f0000 && ((w >>> 5) & 31) < 31) {
+      sites.push({ address:formatHex(pc), mnemonic:'blr', register:'x' + ((w >>> 5) & 31) });
+    } else if ((w >>> 26) === 0x25 || (w >>> 26) === 0x05) {
+      const target = pc + BigInt((w << 6) >> 6) * 4n;
+      const tail = (w >>> 26) === 0x05;
+      if (target !== ins.callTarget || target < 0n || target > 0xffffffffffffffffn ||
+          (!tail && !ins.isCall) || (tail && target >= addr && target < end)) continue;
+      sites.push({ address:formatHex(pc), mnemonic:tail ? 'b' : 'bl', target:formatHex(target) });
+    }
+    if (sites.length > 64) return null;
+  }
+  return sites.length ? sites.sort((a, b) => Number(BigInt(a.address) - BigInt(b.address))) : null;
+}
+
+// REG-DARWIN-PRINTF-PAIR (#10101). Darwin passes printf varargs at SP,
+// rather than X1/X2. Only join two exact, already symbolized imports
+// if the original object saves X0 in a nonvolatile register and places
+// that register and the strlen result in the first two 8-byte slots.
+function darwinPrintPair(code, lines, app, session, addr) {
+  const pair = /^( +)strlen\(a1\);\n\1printf\(("[^"%\n]*%s[^"%\n]*%([du])[^"%\n]*") \/\* , varargs unknown \*\/\);$/gm;
+  const matches = [...code.matchAll(pair)];
+  if (matches.length !== 1 || !Array.isArray(lines)) return code;
+  const [original, indent, format, conv] = matches[0];
+  const len = lines.filter(l => l.kind === 'stmt' && /\bstrlen\(/.test(l.text));
+  const print = lines.filter(l => l.kind === 'stmt' && l.text.includes('printf(' + format));
+  if (len.length !== 1 || print.length !== 1) return code;
+  const pc = toBigIntOrNull(len[0].addr);
+  const range = app.validatedFunctionRange(addr);
+  if (pc == null || toBigIntOrNull(print[0].addr) !== pc + 16n || !range.ok ||
+      range.start !== addr || pc-4n < addr || pc+20n > range.end) return code;
+  const relocs = app.currentSlice()?.info?.relocations;
+  if (!relocs?.some(r => r.undefinedImport && r.address === pc && r.symbol === '_strlen') ||
+      !relocs.some(r => r.undefinedImport && r.address === pc+16n && r.symbol === '_printf') ||
+      !relocs.some(r => r.type === 3 && r.address === pc+8n && r.stringTarget != null)) return code;
+  const { region } = range;
+  const start = region.fileOffset + pc - 4n - region.vmAddr;
+  const bytes = session.bytes;
+  if (start < 0n || start+24n > BigInt(bytes.length)) return code;
+  const view = new DataView(bytes.buffer, bytes.byteOffset + Number(start), 24);
+  const mov = view.getUint32(0, true);
+  const saved = mov & 31;
+  if (saved < 19 || saved > 28 || mov !== 0xaa0003e0 + saved ||
+      view.getUint32(8, true) !== 0xa90003e0 + saved ||
+      view.getUint32(12, true) !== 0x90000000 || view.getUint32(16, true) !== 0x91000000) return code;
+  const type = conv === 'd' ? 'int' : 'unsigned int';
+  return code.replace(original, () => indent + 'printf(' + format + ', a1, (' + type + ')strlen(a1));');
+}
+
+// REG-ELF-BL-PAIR (#10101). The first call's X0 reaches the next
+// instruction, not the stale immediate that was passed to the first BL.
+async function displayCallPairs(code, lines, session, query, snapshot) {
+  if (!code.includes('/* arguments unknown */') || !Array.isArray(lines)) return code;
+  const source = code.split('\n');
+  if (source.length !== lines.length) return code;
+  let checked = 0;
+  for (let i = 1; i < lines.length && checked < 4; ++i) {
+    const next = /^( +)(\w+)\(\/\* arguments unknown \*\/\);$/.exec(source[i]);
+    if (!next || lines[i].kind !== 'stmt' || lines[i-1].kind !== 'stmt') continue;
+    const first = /^( +)(\w+)\((\w+)\);$/.exec(source[i-1]);
+    const site = toBigIntOrNull(lines[i].addr);
+    if (!first || first[1] !== next[1] || site == null || toBigIntOrNull(lines[i-1].addr) !== site-4n) continue;
+    const targets = [site-4n,site].map(pc => elfWord(session, pc) >>> 26 === 0x25 ? directTarget(session, pc) : null);
+    if (targets.some((t, k) => !t || session.nameByAddr.get(t) !== (k ? next[2] : first[2]) ||
+        !session.functions.some(f => f.start === t && f.size <= 1024))) continue;
+    ++checked;
+    const [out, input] = await Promise.all(targets.map(async t => (await query.function(snapshot,t))?.value?.model));
+    if (!out || !input || out.truncated || input.truncated || out.startAddress !== targets[0] ||
+        input.startAddress !== targets[1] || input.argRegs?.length !== 1 || input.argRegs[0] !== 0 ||
+        !hasOnlyLocalStackAccess(input.instructions) ||
+        out.facts?.setsReturnValue !== true || out.instructions.some(x => x.isCall || x.unknownMnemonic) ||
+        input.instructions.some(x => x.unknownMnemonic || x.reads?.some(r => /^v[0-7]$/.test(r)))) continue;
+    // A write on just one path is insufficient. Require a final X0
+    // definition on every RET, allowing only ADD SP,SP,#imm in between.
+    const exits = out.instructions.filter(x => x.isReturn);
+    if (!exits.length || exits.some(ret => {
+      let j = out.instructions.indexOf(ret) - 1;
+      if (((out.instructions[j]?.word & 0xffc003ff) >>> 0) === 0x910003ff) --j;
+      return !out.instructions[j]?.writes?.includes('x0');
+    })) continue;
+    source[i-1] = '';
+    source[i] = next[1] + next[2] + '(' + first[2] + '(' + first[3] + '));';
+  }
+  return source.join('\n');
+}
+
+// Unoptimized C commonly spills both the pointer and the byte index.
+// Prove a disjoint, initialized pair of private slots, a unit-stride loop,
+// and no further use of the input or spill on the only exit.
+function isSpilledByteScan(insns) {
+  if (!hasOnlyLocalStackAccess(insns)) return false;
+  const w = insns.map(i => i.word >>> 0);
+  const [sub, save, zero] = w;
+  const matches = (word, mask, form) => ((word & mask) >>> 0) === form;
+  if (!matches(sub, 0xffc003ff, 0xd10003ff) ||
+      !matches(save, 0xffc003ff, 0xf90003e0) || // STR X0,[SP,#ptr]
+      !matches(zero, 0xffc003ff, 0xb90003ff)) return false; // STR WZR,[SP,#idx]
+  const slot = word => (word >>> 10) & 4095;
+  const ptr = slot(save) * 8, idx = slot(zero) * 4;
+  if (ptr < idx + 4 && idx < ptr + 8) return false;
+  const first = w[3] === 0x14000001 ? 4 : 3; // optional B to next instruction
+  if (w.length < first + 11) return false;
+  const p = w[first] & 31, n = w[first+1] & 31;
+  if (p === n || p < 1 || n < 1 || p > 17 || n > 17 ||
+      w[first] !== 0xf94003e0 + slot(save) * 1024 + p ||
+      w[first+1] !== 0xb98003e0 + slot(zero) * 1024 + n ||
+      w[first+2] !== 0x8b000000 + (n << 16) + (p << 5) + p ||
+      w[first+3] !== 0x39400000 + (p << 5) + p) return false; // LDRB Wp,[Xp]
+  const step = first + (w[first+5] === 0x14000001 ? 6 : 5);
+  const exit = step + 4, counter = w[step] & 31;
+  const reload = 0xb94003e0 + slot(zero) * 1024;
+  if (counter < 1 || counter > 17 ||
+      w[first+4] !== 0x34000000 + ((exit - first - 4) << 5) + p || // CBZ Wp, exit
+      w[step] !== reload + counter ||
+      w[step+1] !== 0x11000400 + (counter << 5) + counter ||
+      w[step+2] !== zero - 31 + counter ||
+      w[step+3] !== 0x14000000 + ((first - step - 3) & 0x03ffffff)) return false;
+  if (w.length < exit + 3 || w.at(-3) !== reload || w.at(-1) !== 0xd65f03c0) return false;
+  for (let i = exit; i < w.length - 3; ++i) {
+    const ins = insns[i];
+    if (ins.isBranch || ins.isReturn || !Array.isArray(ins.reads) || ins.reads.includes('x0')) return false;
+    if ((ins.reads.includes('sp') || ins.memory?.stack) && ((w[i] & ~31) >>> 0) !== reload) return false;
+  }
+  return true;
+}
+
+// REG-MCP-ELF-STRING-DISPLAY: admit a unit-stride, zero-terminated
+// byte scan only. The input pointer is copied once, then X0 is overwritten.
+// The exit must return or kill the only pointer copy before any other use.
+export function isBoundedByteScan(insns) {
+  if (insns.length < 6 || insns.some(i => i.data || i.parseError || i.unknownMnemonic ||
+      i.isCall || !Number.isInteger(i.word))) return false;
+  if (((insns[0].word & 0xffc003ff) >>> 0) === 0xd10003ff) return isSpilledByteScan(insns);
+  const [copy, init, load, step, test] = insns.map(i => i.word >>> 0);
+  const pointer = copy & 31, byte = load & 31;
+  if (!pointer || !byte || byte === pointer || pointer === 31 || byte === 31 ||
+      ((copy & 0xffffffe0) >>> 0) !== 0xaa0003e0 || // MOV Xp, X0
+      (init !== 0x52800000 && init !== 0x12800000) || // MOV W0, #0 / #-1
+      load !== 0x38401400 + (pointer << 5) + byte || // LDRB Wb,[Xp],#1
+      step !== 0x11000400 || test !== 0x35ffffc0 + byte) return false; // CBNZ Wb, -8
+  const reg = 'x' + pointer;
+  let live = true;
+  for (const ins of insns.slice(5)) {
+    if (ins.word === 0xd65f03c0) return ins === insns.at(-1) && pointer !== 30;
+    if (ins.isBranch || ins.isReturn || !Array.isArray(ins.reads)) return false;
+    if (live && ins.reads.includes(reg)) return false;
+    if (((ins.word & 0x9f00001f) >>> 0) === 0x90000000 + pointer) live = false; // ADRP
+  }
+  return false;
+}
+
+// A single byte read is not a C-string consumer (REG-MCP-ELF-STRING-DISPLAY).
+// Require a direct target with one GP input and a byte-tested loop. Preserve
+// the exact source address alongside the literal in this display view.
+async function stringConsumers(session, query, snapshot, lines) {
+  const names = new Set();
+  if (session.image.format !== 'elf' || session.image.metadata.type !== 2) return names;
+  let checked = 0;
+  for (const row of lines ?? []) {
+    if (row.kind !== 'stmt' || !row.text.includes('unk_')) continue;
+    const call = /^\s*(?:return\s+|\w+\s*=\s*)?(\w+)\(unk_[\da-fA-F]+\);$/.exec(row.text);
+    if (!call) continue;
+    const site = toBigIntOrNull(row.addr);
+    if (site == null) continue;
+    let target = directTarget(session, site);
+    // O0 may attach the folded call to STUR W0,[X29,#disp] after BL.
+    if (!target && ((elfWord(session, site) & 0xffe00fff) >>> 0) === 0xb80003a0 &&
+        elfWord(session, site - 4n) >>> 26 === 0x25) target = directTarget(session, site - 4n);
+    const name = session.nameByAddr.get(target);
+    if (!name || (name !== call[1] && !(name === call[1].toLowerCase() && name === 'sub_'+target.toString(16)))) continue;
+    const fn = session.functions.find(f => f.start === target);
+    if (!fn || fn.size > 1024) continue;
+    if (++checked > 8) break;
+    const m = (await query.function(snapshot, target))?.value?.model;
+    if (m?.startAddress !== target || m.truncated || m.argRegs?.length !== 1 || m.argRegs[0] !== 0) continue;
+    if (m.instructions?.length * 4 === fn.size && isBoundedByteScan(m.instructions)) names.add(name);
+    if (names.size >= 8) break;
+  }
+  return names;
+}
+
+// REG-MCP-DIRECT-CALL-DISPLAY-NAMES: at 0x401004 the stripped ELF calls
+// 0x40101c, but the printed sub_40101C doesn't match its catalogue name.
+// Only case-fold address-proven IDA calls and their generated declarations.
+export function projectMcpDirectCallNames(code, lines, entry, session, callSitesTo) {
+  const image = session.image;
+  if (!Array.isArray(lines) || typeof callSitesTo !== 'function' || image?.format !== 'elf' || image.arch !== 'arm64'
+      || (image.metadata?.type !== 2 && image.metadata?.type !== 3)) return code;
+  const nameToken = /\bsub_[0-9A-Fa-f]{1,16}\b/g;
+  const byName = new Map();
+  for (const [rendered] of code.matchAll(nameToken)) {
+    const lower = rendered.toLowerCase();
+    if (byName.has(lower) || rendered === lower) continue;
+    const target = BigInt('0x' + lower.slice(4));
+    if (target !== entry && session.nameByAddr.get(target) === lower
+        && (session.calleesByAddr.get(entry)?.has(target) || session.bytes instanceof Uint8Array)) {
+      byName.set(lower, { rendered, target, rows: [], calls: 0, prototypes: 0 });
+    }
+  }
+  if (!byName.size) return code;
+  const reject = (name) => {
+    if (typeof name === 'string') byName.delete(name.replace(/^_+/, '').toLowerCase());
+  };
+  for (const symbol of session.symbols) {
+    reject(symbol.name);
+    reject(symbol.demangled);
+  }
+  for (const [address, name] of session.nameByAddr) {
+    // Entries other than this target might supply the same authored spelling.
+    if (typeof name === 'string' && byName.get(name.toLowerCase())?.target === address) continue;
+    reject(name);
+  }
+  if (!byName.size) return code;
+
+  // Do not interpret pseudo-C rows containing multi-line lexical regions;
+  // all remaining occurrences, even literal/alias lookalikes, must account
+  // for themselves as the known call operand or its generated prototype.
+  if (/\\\r?\n/.test(code) || [...code.matchAll(/\/\*[\s\S]*?(?:\*\/|$)/g)]
+      .some(([comment]) => comment.includes('\n') || !comment.endsWith('*/'))) return code;
+  const source = code.split('\n');
+  if (source.length !== lines.length || source.some((line, i) => line.trim() !== lines[i]?.text?.trim())) return code;
+  for (const [i, line] of lines.entries()) {
+    const t = line.text.trim();
+    const syntax = line.kind === 'stmt'
+      ? /^(?:(?:return\s+|[A-Za-z_]\w*\s*=\s*))?(sub_[0-9A-Fa-f]{1,16})\s*\(/.exec(t)
+      : line.kind === 'decl' && line.indent === 0
+        ? /^(?:extern )?\w+\s+(sub_[0-9A-Fa-f]{1,16})\s*\((?:__HEX_ANY_ARGS)?\);$/.exec(t)
+        : null;
+    for (const [name] of t.matchAll(nameToken)) {
+      const lower = name.toLowerCase(), item = byName.get(lower);
+      if (!item) continue;
+      if (name !== item.rendered || syntax?.[1] !== name
+          || item.rows.at(-1) === i) { byName.delete(lower); continue; }
+      if (line.kind === 'stmt') {
+        const site = toBigIntOrNull(line.addr);
+        if (site == null) { byName.delete(lower); continue; }
+        item.provenSites ??= new Set(callSitesTo(item.target)
+          .filter((edge) => edge.caller === entry).map((edge) => edge.site));
+        if (!item.provenSites.has(site)) {
+          const caller = session.functions?.find(fn => fn.start === entry);
+          if (!caller || site < entry || site >= caller.end || directTarget(session, site) !== item.target) {
+            byName.delete(lower);
+            continue;
+          }
+        }
+        item.calls++;
+      } else if (++item.prototypes > 1) {
+        byName.delete(lower);
+        continue;
+      }
+      item.rows.push(i);
+    }
+  }
+  for (const [lower, item] of byName) {
+    if (item.calls === 0) continue;
+    const token = new RegExp('\\b' + item.rendered + '\\b');
+    for (const i of item.rows) source[i] = source[i].replace(token, lower);
+  }
+  return source.join('\n');
+}
+
+export function mcpIdaDisplayApplied(rawCode, entryDisplay, styled) {
+  return Boolean(styled.applied || entryDisplay !== rawCode || styled.code !== rawCode);
+}
+
 export function unwrapDecompileValue(decValue) {
   if (decValue == null) return null;
   if (typeof decValue === 'string') return decValue;
@@ -435,53 +791,66 @@ export function unwrapDecompileValue(decValue) {
 
 /* ── Lightweight ARM64 direct callgraph builder ─────────────── */
 
-function buildArm64DirectCallgraph(codeBytes, textVa, functions) {
-  if (!(codeBytes instanceof Uint8Array) || codeBytes.length < 4 || textVa == null || !functions.length) {
-    return null;
-  }
-  const nodeIndexByAddr = new Map();
+export function buildArm64DirectCallgraph(codeBytes, textVa, functions, { base = null, declaredOnly = false, callsComplete = false, skipSite = null } = {}) {
+  if (!functions.length) return null;
+  if (!(codeBytes instanceof Uint8Array) || codeBytes.length < 4 || textVa == null) return base;
+  // REG-MCP-AARCH64-ELF-NODE-CAP: a complete scan can still have a truncated
+  // graph projection. Only suppress raw BL fallback when every catalogued
+  // function fits the projection as well (without lifting either budget).
+  const branchesOnly = callsComplete === true && base?.numNodes === functions.length
+    && base?.nodes?.length === functions.length;
+  const nodeByAddr = new Map();
   const nodes = [];
-  for (let i = 0; i < functions.length; i++) {
-    const start = functions[i].start;
-    if (!nodeIndexByAddr.has(start)) {
-      nodeIndexByAddr.set(start, nodes.length);
-      nodes.push(start);
+  for (const fn of functions) {
+    if (!nodeByAddr.has(fn.start)) {
+      nodeByAddr.set(fn.start, { index: nodes.length, provisional: fn.provisional });
+      nodes.push(fn.start);
     }
   }
-  if (nodes.length === 0) return null;
-
   const dv = new DataView(codeBytes.buffer, codeBytes.byteOffset, codeBytes.byteLength);
   const codeEnd = textVa + BigInt(codeBytes.length);
   const edgeSrcList = [];
   const edgeDstList = [];
   const seenEdges = new Set();
+  const addEdge = (src, dst) => {
+    const srcIdx = nodeByAddr.get(src)?.index, dstIdx = nodeByAddr.get(dst)?.index;
+    if (srcIdx === undefined || dstIdx === undefined) return;
+    const key = `${srcIdx}:${dstIdx}`;
+    if (seenEdges.has(key)) return;
+    seenEdges.add(key);
+    edgeSrcList.push(srcIdx);
+    edgeDstList.push(dstIdx);
+  };
+  if (base?.nodes) {
+    for (let i = 0; i < base.edgeSrc.length; i++) {
+      addEdge(base.nodes[base.edgeSrc[i]], base.nodes[base.edgeDst[i]]);
+    }
+  }
 
   for (let fi = 0; fi < functions.length; fi++) {
     const fn = functions[fi];
-    const srcIdx = nodeIndexByAddr.get(fn.start);
-    if (srcIdx === undefined) continue;
-    if (fn.start < textVa || fn.start >= codeEnd) continue;
+    // REG-MCP-AARCH64-ELF-SYMBOLS: the current program index has direct BL
+    // rows but does not include B edges to independently known functions.
+    // A conditional return can place two such branches within one declared
+    // function. Scan only non-overlapping declared extents and disregard
+    // targets inside the source, provisional targets and mapped data.
+    if ((declaredOnly && (!fn.declaredEnd || fn.provisional)) || fn.start < textVa || fn.start >= codeEnd) continue;
     const fnEnd = fn.end > fn.start ? (fn.end < codeEnd ? fn.end : codeEnd) : codeEnd;
+    if (declaredOnly && (fnEnd !== fn.end || (fn.start & 3n) !== 0n || (functions[fi + 1]?.start ?? fnEnd) < fnEnd)) continue;
     const startOff = Number(fn.start - textVa);
     const endOff = Number(fnEnd - textVa);
-    if (!Number.isSafeInteger(startOff) || !Number.isSafeInteger(endOff) || endOff <= startOff) continue;
+    if (!Number.isSafeInteger(startOff) || !Number.isSafeInteger(endOff) || startOff < 0 || endOff <= startOff) continue;
 
     for (let off = startOff; off + 4 <= endOff; off += 4) {
       const word = dv.getUint32(off, true);
       const op = (word >>> 26) & 0x3f;
-      if (op !== 0x25 && op !== 0x05) continue; // 0x25 = BL, 0x05 = B
-      const signedImm26 = (word << 6) >> 6;
+      if (op !== 0x05 && (branchesOnly || op !== 0x25)) continue; // B or, on legacy inputs, BL
       const pc = textVa + BigInt(off);
-      const target = pc + BigInt(signedImm26) * 4n;
-      const dstIdx = nodeIndexByAddr.get(target);
-      if (dstIdx === undefined) continue;
+      if (skipSite?.(pc)) continue;
+      const target = pc + BigInt((word << 6) >> 6) * 4n;
       if (op === 0x05 && target >= fn.start && target < fnEnd) continue; // intra-function B
-      const edgeKey = `${srcIdx}:${dstIdx}`;
-      if (!seenEdges.has(edgeKey)) {
-        seenEdges.add(edgeKey);
-        edgeSrcList.push(srcIdx);
-        edgeDstList.push(dstIdx);
-      }
+      if (declaredOnly && nodeByAddr.get(target)?.provisional) continue;
+      addEdge(fn.start, target);
     }
   }
 
@@ -744,6 +1113,10 @@ export function createMcpServer(options = {}) {
   /** @type {Set<Set<McpNodeWorker>>} Worker buckets owned by this server instance */
   const serverWorkerBuckets = new Set();
   let activeSessionKey = null;
+  // open can now initialize the product worker. Serialize opens even for
+  // direct callers of the factory, not just the already serialized CLI.
+  let openQueue = Promise.resolve();
+  let closing = false;
 
   async function resolveAndCheckPath(rawPath) {
     if (typeof rawPath !== 'string' || !rawPath.trim()) {
@@ -820,19 +1193,35 @@ export function createMcpServer(options = {}) {
     if (addressArg != null && String(addressArg).trim() !== '') {
       const parsed = toBigIntOrNull(addressArg);
       if (parsed == null) {
-        throw new Error(`Invalid address: ${addressArg}`);
+        const trimmed = typeof addressArg === 'string' ? addressArg.trim() : '';
+        const example = /^[0-9a-f]+$/i.test(trimmed) ? ` (e.g. 0x${trimmed})` : '';
+        throw new Error(`Invalid address: ${addressArg}. Use a 0x-prefixed hexadecimal address${example} or a non-negative decimal address.`);
       }
       return parsed;
     }
     if (typeof nameArg === 'string' && nameArg.trim() !== '') {
       const needle = nameArg.trim();
       const needleLower = needle.toLowerCase();
+      const ambiguousThunk = (starts, count) => {
+        const choices = starts.map(formatHex).join(', ');
+        return new Error(`Ambiguous linkage thunk ${needle}; use its exact address (${choices}${count > starts.length ? ', …' : ''}).`);
+      };
+      // Different relocation slots can legitimately expose the same link
+      // name (e.g. multiple symbol versions). Do not pick a thunk by order.
+      if (needleLower.endsWith('@plt') && session.pltThunksByAddress.size) {
+        const same = session.functions.filter((fn) => fn.name.toLowerCase() === needleLower);
+        const exact = same.filter((fn) => fn.name === needle);
+        const candidates = exact.length ? exact : same;
+        if (candidates.length > 1 && candidates.some((fn) => session.pltThunksByAddress.has(fn.start))) {
+          throw ambiguousThunk(candidates.slice(0, 4).map((fn) => fn.start), candidates.length);
+        }
+      }
       // Exact match first (raw or demangled)
       for (const fn of session.functions) {
         if (fn.name === needle || fn.demangled === needle) return fn.start;
       }
       for (const sym of session.symbols) {
-        if (sym.name === needle || sym.demangled === needle) return sym.address;
+        if (sym.address != null && (sym.name === needle || sym.demangled === needle)) return sym.address;
       }
       // Case-insensitive exact match
       for (const fn of session.functions) {
@@ -841,16 +1230,25 @@ export function createMcpServer(options = {}) {
         }
       }
       for (const sym of session.symbols) {
-        if ((sym.name && sym.name.toLowerCase() === needleLower) || (sym.demangled && sym.demangled.toLowerCase() === needleLower)) {
+        if (sym.address != null && ((sym.name && sym.name.toLowerCase() === needleLower) || (sym.demangled && sym.demangled.toLowerCase() === needleLower))) {
           return sym.address;
         }
       }
-      // Substring match fallback
+      // Preserve the ordinary substring order, but an abbreviated name must
+      // not bypass the exact-name ambiguity guard for linkage entries.
+      const choices = [];
+      let matchCount = 0;
+      let matchesThunk = false;
       for (const fn of session.functions) {
         if ((fn.name && fn.name.toLowerCase().includes(needleLower)) || (fn.demangled && fn.demangled.toLowerCase().includes(needleLower))) {
-          return fn.start;
+          if (!session.pltThunksByAddress.size) return fn.start;
+          if (choices.length < 4) choices.push(fn.start);
+          matchCount++;
+          matchesThunk ||= session.pltThunksByAddress.has(fn.start);
         }
       }
+      if (matchesThunk && matchCount > 1) throw ambiguousThunk(choices, matchCount);
+      if (choices.length) return choices[0];
       throw new Error(`Symbol or function not found: ${needle}`);
     }
     throw new Error('Either address or name must be provided');
@@ -980,6 +1378,8 @@ export function createMcpServer(options = {}) {
     }
     const image = openBinary(bytes, parseOpts);
 
+    const arm64Elf = image.format === 'elf' && image.arch === 'arm64';
+    const linkedArm64Elf = arm64Elf && (image.metadata?.type === 2 || image.metadata?.type === 3); // ET_EXEC / ET_DYN
     const bits = Number(image.bits) || 64;
     const ptrSize = bits === 32 ? 4 : 8;
     const sections = Array.isArray(image.sections) ? image.sections : [];
@@ -1033,15 +1433,16 @@ export function createMcpServer(options = {}) {
     const symbolMap = new Map();
     const addSymbolRecord = (raw, defaultKind) => {
       const addr = toBigIntOrNull(raw?.address ?? raw?.addr ?? raw?.start);
-      if (addr == null) return;
+      if (addr == null && defaultKind !== 'import') return;
       const name = typeof raw?.name === 'string' && raw.name.trim() ? raw.name.trim() : null;
       const demangled = typeof raw?.demangled === 'string' && raw.demangled.trim() ? raw.demangled.trim() : null;
       const kind = String(raw?.kind || raw?.type || defaultKind || 'symbol');
-      const size = raw?.size != null && Number.isFinite(Number(raw.size)) ? Number(raw.size) : null;
-      if (name && !nameByAddr.has(addr)) {
+      if (addr == null && name == null) return;
+      const size = addr != null && raw?.size != null && Number.isFinite(Number(raw.size)) ? Number(raw.size) : null;
+      if (addr != null && name && !nameByAddr.has(addr)) {
         nameByAddr.set(addr, demangled || name);
       }
-      const key = `${addr.toString(16)}:${name || ''}`;
+      const key = `${addr?.toString(16) ?? 'import'}:${name || ''}`;
       if (!symbolMap.has(key)) {
         symbolMap.set(key, {
           address: addr,
@@ -1054,11 +1455,23 @@ export function createMcpServer(options = {}) {
       }
     };
 
-    for (const sym of (image.symbols || [])) addSymbolRecord(sym, 'symbol');
+    // ELF mapping markers describe instruction/data spans, not user-callable
+    // identities. Keep them on BinaryImage for the analysis engine, not this
+    // address-name projection (REG-MCP-AARCH64-ELF-SYMBOLS: $x and _start at the same VA).
+    const pltThunkName = (sym) => arm64Elf && sym?.source === 'elf-plt-structure'
+      && sym.stub === true && sym.name ? `${sym.name}@plt` : null;
+    for (const sym of (image.symbols || [])) {
+      // An undefined STT_FUNC / nlist is a link reference, not a VA-0
+      // function; do not swallow genuinely defined VA-0 functions.
+      if (sym.defined === false || (arm64Elf && isElfMappingSymbol(sym))) continue;
+      const name = pltThunkName(sym);
+      addSymbolRecord(name ? { ...sym, name } : sym, 'symbol');
+    }
     for (const exp of (image.exports || [])) addSymbolRecord(exp, 'export');
     for (const imp of (image.imports || [])) addSymbolRecord(imp, 'import');
 
     const funcByStart = new Map();
+    const pltThunksByAddress = new Map();
     const addFunctionSeed = (raw) => {
       const start = toBigIntOrNull(raw?.address ?? raw?.start ?? raw?.addr);
       if (start == null) return;
@@ -1070,33 +1483,107 @@ export function createMcpServer(options = {}) {
       if (rawName && !nameByAddr.has(start)) nameByAddr.set(start, rawName);
       const prev = funcByStart.get(start);
       if (!prev) {
-        funcByStart.set(start, { start, end: size > 0n ? start + size : 0n, name, size: Number(size) });
+        funcByStart.set(start, {
+          start, end: size > 0n ? start + size : 0n, name, size: Number(size), declaredEnd: size > 0n,
+          ...(raw.provisional === true ? { provisional: true } : {}),
+        });
       } else {
         if (prev.name.startsWith('sub_') && !name.startsWith('sub_')) prev.name = name;
         if (prev.end === 0n && size > 0n) {
           prev.end = start + size;
           prev.size = Number(size);
+          prev.declaredEnd = true;
         }
       }
     };
 
     for (const fn of (image.functions || [])) addFunctionSeed(fn);
     for (const sym of (image.symbols || [])) {
+      if (sym.defined === false) continue;
+      if (arm64Elf) {
+        // The ELF parser already validates STT_FUNC ownership, and recognizes
+        // trusted PLT instruction stubs separately through DT_JMPREL/GOT.
+        // Bare labels inside the address range are not function starts.
+        const name = pltThunkName(sym);
+        if (name != null) {
+          addFunctionSeed({ ...sym, name });
+          if (sym.defined === true && sym.size === 16n && typeof sym.address === 'bigint'
+              && typeof sym.gotAddress === 'bigint') {
+            pltThunksByAddress.set(sym.address, { name, linkSymbol: sym.name, gotSlot: sym.gotAddress });
+          }
+        }
+        continue;
+      }
       const symAddr = toBigIntOrNull(sym?.address);
       const isFuncSym = sym?.isFunction === true
         || /func/i.test(String(sym?.kind || sym?.type || ''))
         || (textLo != null && textHi != null && symAddr != null && symAddr >= textLo && symAddr < textHi);
       if (isFuncSym) addFunctionSeed(sym);
     }
-    if (image.entrypoint != null && !funcByStart.has(image.entrypoint)) {
+    // ELF image.functions already validates mapped entrypoints. In particular
+    // ET_DYN e_entry=0 is a sentinel, unlike a proven ET_EXEC reset at VA 0.
+    if (!arm64Elf && image.entrypoint != null && !funcByStart.has(image.entrypoint)) {
       addFunctionSeed({ address: image.entrypoint, name: nameByAddr.get(image.entrypoint) || '_start' });
+    }
+
+    const workers = new Set();
+    serverWorkerBuckets.add(workers);
+    const session = {
+      realPath,
+      fileSize: st.size,
+      mtimeMs: st.mtimeMs,
+      requestedArch,
+      bytes,
+      sha256,
+      image,
+      workers,
+      runtime: null,
+      runtimePromise: null,
+      async close() {
+        const rt = session.runtime;
+        session.runtime = null;
+        session.runtimePromise = null;
+        const toTerminate = new Set(workers);
+        if (rt?.backend) {
+          for (const w of [rt.backend._legacyWorker, rt.backend._platformWorker, rt.backend._disasmWorker]) {
+            if (w) toTerminate.add(w);
+          }
+          try { rt.backend.dispose(); } catch { /* ignore */ }
+        }
+        if (rt?.orchestrator) {
+          try { await rt.orchestrator.close(); } catch { /* ignore */ }
+        }
+        await Promise.allSettled([...toTerminate].map((w) => w.terminate?.()));
+        workers.clear();
+        serverWorkerBuckets.delete(workers);
+      },
+    };
+
+    // REG-MCP-AARCH64-ELF-DISCOVERY: an entrypoint-only stripped image can
+    // contain calls to starts already found by App.ensureFunctions. Project
+    // that discovery before summary/search/xrefs, not only upon decompilation.
+    // Do not reimplement a second branch scanner for the linked ELF case.
+    const product = linkedArm64Elf
+      ? await ensureDecompilerRuntime(session).then((rt) => rt.app, () => null)
+      : null;
+    const discovery = linkedArm64Elf
+      ? product?.symbols.functionDiscovery
+        ?? { complete: false, capped: false, reasons: ['arm64-elf-discovery-unavailable'] }
+      : null;
+    for (const start of product?.symbols.funcs ?? []) {
+      if (funcByStart.has(start)) continue;
+      const end = product.symbols.declaredFunctionEnd(start);
+      const evidence = product.symbols.functionEvidence(start);
+      addFunctionSeed({ start, size: end == null ? null : end - start, provisional: evidence?.confirmed !== true });
     }
 
     const functions = [...funcByStart.values()].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
     for (let i = 0; i < functions.length; i++) {
       const fn = functions[i];
       if (fn.end <= fn.start) {
-        const nextStart = i + 1 < functions.length ? functions[i + 1].start : textHi;
+        const nextStart = product
+          ? product.symbols.functionWindowBound(fn.start)
+          : i + 1 < functions.length ? functions[i + 1].start : textHi;
         if (nextStart != null && nextStart > fn.start) {
           fn.end = nextStart;
           fn.size = Number(fn.end - fn.start);
@@ -1105,6 +1592,10 @@ export function createMcpServer(options = {}) {
           fn.size = 4;
         }
       }
+      // Keep an associated demangled name but do not let an earlier local
+      // alias at the same VA override the canonical function record.
+      const record = symbolMap.get(`${fn.start.toString(16)}:${fn.name}`);
+      nameByAddr.set(fn.start, record?.demangled || fn.name);
     }
 
     const symbols = [...symbolMap.values()];
@@ -1128,10 +1619,28 @@ export function createMcpServer(options = {}) {
       });
     }
 
-    // Build lightweight ARM64 direct callgraph for immediate structural/path queries
+    // The worker program index respects executable-region and data-in-code
+    // boundaries. Include validated PLT starts in the projection so a known
+    // call to a thunk remains visible without conflating it with its body.
+    const machoObject = image.format === 'macho' && image.metadata?.filetype === 1;
+    const missingRelocs = machoObject && image.sections.reduce((n, sec) =>
+      n + (sec.nreloc ?? 0), 0) !== image.relocations.length;
+    const machoBranchRelocs = machoObject ? new Set(image.relocations.filter((rel) =>
+      rel.type === 2 && rel.section === primaryCodeSec?.name).map((rel) => rel.address)) : null;
+    const program = linkedArm64Elf && !product?.program?.unsupported ? product?.program : null;
+    const productGraph = program
+      ? extractCallGraphFromProgram(program, { funcs: functions.map((fn) => fn.start) }, { allIndexedCallees: true }) : null;
     const callgraph = ARM64_ARCH_RE.test(String(image.arch || ''))
-      ? buildArm64DirectCallgraph(codeBytes, textVa, functions)
-      : null;
+      ? buildArm64DirectCallgraph(primaryCodeSec?.source === 'unmapped-section' ? null : codeBytes, textVa, functions, {
+        base: productGraph,
+        declaredOnly: linkedArm64Elf,
+        // If startup/scan failed or the projection was capped, keep known,
+        // file-backed BL facts within declared functions.
+        callsComplete: program?.graphCompleteness?.callsComplete === true,
+        // MH_OBJECT ARM64_RELOC_BRANCH26 immediates are not final targets
+        // (e.g. BL to _printf encoded with a zero/unresolved displacement).
+        skipSite: linkedArm64Elf ? (pc) => image.isDataInCode(pc) : (pc) => missingRelocs || machoBranchRelocs?.has(pc) === true,
+      }) : null;
 
     const symbolsAdapter = {
       funcs: functions.map((f) => ({ addr: f.start, start: f.start, end: f.end, name: f.name, size: f.size })),
@@ -1145,21 +1654,27 @@ export function createMcpServer(options = {}) {
       },
     };
 
-    const analysis = runWasmStructuralAnalysis({
-      arch: image.arch || 'arm64',
-      codeBytes,
-      textVa,
-      textLo,
-      textHi,
-      dataSections,
-      imageBase: image.imageBase,
-      ptrSize,
-      image,
-      functions,
-      symbols: symbolsAdapter,
-      callgraph,
-      engine: 'js',
-    });
+    let analysis;
+    try {
+      analysis = runWasmStructuralAnalysis({
+        arch: image.arch || 'arm64',
+        codeBytes,
+        textVa,
+        textLo,
+        textHi,
+        dataSections,
+        imageBase: image.imageBase,
+        ptrSize,
+        image,
+        functions,
+        symbols: symbolsAdapter,
+        callgraph,
+        engine: 'js',
+      });
+    } catch (error) {
+      await session.close();
+      throw error;
+    }
 
     // Build adjacency maps from callgraph
     const callersByAddr = new Map();
@@ -1180,11 +1695,10 @@ export function createMcpServer(options = {}) {
       }
     }
 
-    const workers = new Set();
-    serverWorkerBuckets.add(workers);
+    // Plain C files may have an unclassified folder without any recovered classes.
     const classCount = analysis?.unifiedMetadata?.classes?.length
       ?? analysis?.cxxRtti?.classes?.length
-      ?? Math.max(0, (analysis?.virtualTree?.nodes?.size ?? 1) - 1);
+      ?? 0;
 
     const summary = {
       path: realPath,
@@ -1202,6 +1716,7 @@ export function createMcpServer(options = {}) {
       stringCount: strings.length,
       classCount,
       callgraphEdges: cgSource?.edgeSrc?.length ?? 0,
+      ...(discovery ? { functionDiscovery: discovery } : {}),
       sections: sections.slice(0, 64).map((s) => ({
         name: s.name || '',
         segment: s.segment || null,
@@ -1212,45 +1727,8 @@ export function createMcpServer(options = {}) {
       cached: false,
     };
 
-    const session = {
-      realPath,
-      fileSize: st.size,
-      mtimeMs: st.mtimeMs,
-      requestedArch,
-      bytes,
-      sha256,
-      image,
-      functions,
-      symbols,
-      strings,
-      nameByAddr,
-      analysis,
-      callersByAddr,
-      calleesByAddr,
-      workers,
-      runtime: null,
-      runtimePromise: null,
-      summary,
-      async close() {
-        const rt = session.runtime;
-        session.runtime = null;
-        session.runtimePromise = null;
-        const toTerminate = new Set(workers);
-        if (rt?.backend) {
-          for (const w of [rt.backend._legacyWorker, rt.backend._platformWorker, rt.backend._disasmWorker]) {
-            if (w) toTerminate.add(w);
-          }
-          try { rt.backend.dispose(); } catch { /* ignore */ }
-        }
-        if (rt?.orchestrator) {
-          try { await rt.orchestrator.close(); } catch { /* ignore */ }
-        }
-        await Promise.allSettled([...toTerminate].map((w) => w.terminate?.()));
-        workers.clear();
-        serverWorkerBuckets.delete(workers);
-      },
-    };
-
+    Object.assign(session, { functions, symbols, strings, nameByAddr, pltThunksByAddress,
+      analysis, callersByAddr, calleesByAddr, summary });
     sessions.set(realPath, session);
     activeSessionKey = realPath;
     return summary;
@@ -1260,8 +1738,8 @@ export function createMcpServer(options = {}) {
 
   async function handleSearchSymbols(args = {}) {
     const session = await resolveSession(args.path);
-    const query = typeof args.query === 'string' ? args.query.trim() : '';
-    if (!query) throw new Error('query must be a non-empty string');
+    if (typeof args.query !== 'string') throw new Error('query must be a string');
+    const query = args.query.trim();
 
     const kind = typeof args.kind === 'string' ? args.kind : 'all';
     const useRegex = Boolean(args.regex);
@@ -1270,6 +1748,7 @@ export function createMcpServer(options = {}) {
 
     let matcher;
     if (useRegex) {
+      if (!query) throw new Error('Regex pattern must not be empty');
       let re;
       try {
         re = new RegExp(query, 'i');
@@ -1298,6 +1777,8 @@ export function createMcpServer(options = {}) {
             address: formatHex(fn.start),
             name: fn.name,
             size: fn.size,
+            ...(session.pltThunksByAddress.has(fn.start) ? { entryKind: 'linkage-thunk' } : {}),
+            ...(fn.provisional ? { provisional: true } : {}),
           }, `fn:${fn.start.toString(16)}`);
         }
       }
@@ -1336,8 +1817,8 @@ export function createMcpServer(options = {}) {
         || session.analysis?.cxxRtti?.classes
         || [];
       for (const cls of classes) {
-        const clsName = cls?.name || cls?.demangled || '';
-        if (matcher(clsName)) {
+        const clsName = cls?.name || cls?.demangled || cls?.className || '';
+        if (clsName && matcher(clsName)) {
           pushMatch({
             kind: 'class',
             address: formatHex(cls.vtableAddr ?? cls.address ?? null),
@@ -1473,7 +1954,188 @@ export function createMcpServer(options = {}) {
     };
   }
 
+  // ARM64 page relocations change the immediate field, not Rd or Rn.
+  // Match the word AND the relocation shape before showing fixed operands;
+  // leave paired, non-ordinary, or contradictory encodings opaque.
+  function fixedMachOPageDisplay(word, mnemonic, relocations) {
+    if (relocations.length !== 1) return null;
+    const [relocation] = relocations;
+    if (relocation.extern !== true || relocation.length !== 2) return null;
+    const rd = word & 31;
+    if (relocation.type === 3 && relocation.pcrel === true && mnemonic === 'adrp'
+        && ((word & 0x9f000000) >>> 0) === 0x90000000) {
+      return { mnemonic, registers:rd === 31 ? 'xzr, ' : `x${rd}, ` };
+    }
+    // Unsuffixed ADD Xd, Xn, #imm12; shifted and load/store forms have
+    // different operand layouts and still use the opaque listing.
+    const rn = (word >>> 5) & 31;
+    // The provisional zero immediate can spell ADD involving SP as MOV.
+    // Pending relocation may change that immediate, so print canonical ADD.
+    const movAlias = mnemonic === 'mov' && ((word >>> 10) & 0xfff) === 0 && (rd === 31 || rn === 31);
+    if (relocation.type === 4 && relocation.pcrel === false && (mnemonic === 'add' || movAlias)
+        && (word >>> 22) === (0x91000000 >>> 22)) {
+      const gprOrSp = (n) => n === 31 ? 'sp' : `x${n}`;
+      return { mnemonic:'add', registers:`${gprOrSp(rd)}, ${gprOrSp(rn)}, ` };
+    }
+    return null;
+  }
+
+  // Assembly only: no effective address, import ABI, or CFG edge can be
+  // inferred from a linker placeholder. In particular, zero imm26 is not a
+  // call to VA 0, and an unlinked PAGE/PAGEOFF pair is not a live address.
+  async function renderMachOObjectRelocations(session, rt, addr, maxLines) {
+    const { app, backend } = rt;
+    const slice = app.currentSlice();
+    const info = slice?.info;
+    const range = app.validatedFunctionRange(addr);
+    const fail = (reason) => { throw new Error(`Mach-O relocation listing failed at ${formatHex(addr)}: ${reason}`); };
+    if (session.image.format !== 'macho' || session.image.arch !== 'arm64' || session.image.endian !== 'little'
+        || session.image.metadata?.filetype !== 1 || info?.filetype !== 1 || info.is64 !== true) {
+      fail('requires-unlinked-little-endian-arm64-macho');
+    }
+    if (info.objectRelocationsComplete !== true || info.truncated || !Array.isArray(info.relocations)) fail('relocation-table-unavailable');
+    if (session.image.metadata.machoMetadata?.reasons?.some((reason) => reason.startsWith('data-in-code:'))) {
+      fail('data-in-code-table-unavailable');
+    }
+    if (!range.ok || range.start !== addr || (range.complete !== true && range.reason !== 'function-end-unproven')) {
+      fail('exact-function-start-and-analysis-window-unavailable');
+    }
+    const { end, region } = range;
+    const delta = addr - region.vmAddr, span = end - addr;
+    const owner = session.image.sections.filter((s) => s.name === region.section && s.segment === region.segment);
+    if (region.kind !== 'section' || !region.exec || owner.length !== 1 || owner[0].address !== region.vmAddr
+        || owner[0].size !== region.size || owner[0].fileOffset !== region.fileOffset || region.truncated
+        || delta < 0n || (delta & 3n) !== 0n || span <= 0n || (span & 3n) !== 0n
+        || delta / 4n + BigInt(maxLines) > BigInt(Number.MAX_SAFE_INTEGER)) fail('instruction-mapping-unavailable');
+
+    const sites = new Map();
+    // Match the complete table for this owning section, not just a single
+    // record or a same-named symbol at an unrelated address.
+    const inSection = (r) => r.section === region.section && r.segment === region.segment;
+    const sectionRelocs = session.image.relocations.filter(inSection);
+    const workerRelocs = info.relocations.filter(inSection);
+    if (sectionRelocs.length !== owner[0].nreloc || sectionRelocs.length !== workerRelocs.length) fail('relocation-table-unavailable');
+    const recordKey = (r) => JSON.stringify([String(r.address), r.type, r.symbolIndex, r.symbol, r.pcrel, r.extern, r.length, r.addend]);
+    const workerCounts = new Map();
+    for (const r of workerRelocs) {
+      const key = recordKey(r);
+      workerCounts.set(key, (workerCounts.get(key) ?? 0) + 1);
+    }
+    for (const r of sectionRelocs) {
+      const key = recordKey(r), count = workerCounts.get(key);
+      if (!count) fail('relocation-table-unavailable');
+      if (count === 1) workerCounts.delete(key);
+      else workerCounts.set(key, count - 1);
+    }
+    for (const r of sectionRelocs) {
+      // Only whole instruction-word sites are printable in this listing.
+      // Reject overlap/unaligned widths instead of leaking the second word.
+      if (typeof r.address !== 'bigint' || r.address < region.vmAddr || r.address >= region.vmAddr + region.size) {
+        fail('relocation-site-unavailable');
+      }
+      const width = 1n << BigInt(r.length);
+      if (r.address >= end || r.address + width <= addr) continue;
+      if (r.address < addr || r.address + width > end || (r.address & 3n) !== 0n || width !== 4n) {
+        fail('relocation-site-not-one-instruction');
+      }
+      const rows = sites.get(r.address);
+      if (rows?.length >= 2) fail('relocation-site-ambiguous');
+      if (rows) rows.push(r);
+      else sites.set(r.address, [r]);
+    }
+    if (!sites.size) fail('no-code-relocations');
+    const totalRows = span / 4n;
+    if (totalRows > BigInt(Number.MAX_SAFE_INTEGER)) fail('function-range-too-large');
+    const totalLines = Number(totalRows);
+    const returnedLines = Math.min(totalLines, maxLines);
+    const fileOffset = region.fileOffset + delta;
+    const gen = backend.gen;
+    const read = await backend.readAt(addr, returnedLines * 4, false);
+    if (backend.gen !== gen || app.currentSlice() !== slice || !read?.found || read.region !== region.name
+        || read.fileOffset !== fileOffset || !(read.bytes instanceof Uint8Array)
+        || read.bytes.length !== returnedLines * 4) fail('instruction-mapping-unavailable');
+    const byteIndex = Number(fileOffset);
+    if (!Number.isSafeInteger(byteIndex) || byteIndex < 0 || byteIndex + read.bytes.length > session.bytes.byteLength
+        || !read.bytes.every((byte, i) => byte === session.bytes[byteIndex + i])) fail('instruction-mapping-unavailable');
+    const words = new DataView(read.bytes.buffer, read.bytes.byteOffset, read.bytes.byteLength);
+    const listing = [], relocations = [];
+    const startRow = Number(delta / 4n);
+    let chunk = null, chunkIndex = -1;
+    for (let i = 0; i < returnedLines; i++) {
+      const row = startRow + i, rowAddr = addr + BigInt(i * 4);
+      const nextChunk = Math.floor(row / CHUNK_ROWS);
+      if (nextChunk !== chunkIndex) {
+        chunk = await backend.fetchChunk(region.id, nextChunk, true);
+        if (backend.gen !== gen || app.currentSlice() !== slice || chunk?.error || !(chunk?.bytes instanceof Uint8Array)) {
+          fail('instruction-mapping-unavailable');
+        }
+        chunkIndex = nextChunk;
+      }
+      const rowIndex = row % CHUNK_ROWS;
+      const word = words.getUint32(i * 4, true);
+      const chunkOffset = rowIndex * 4;
+      if (chunkOffset + 4 > chunk.bytes.length || [0, 1, 2, 3].some((j) => chunk.bytes[chunkOffset + j] !== read.bytes[i * 4 + j])) {
+        fail('instruction-mapping-unavailable');
+      }
+      const mnemonic = chunk.mn?.[rowIndex];
+      const at = sites.get(rowAddr);
+      const prefix = formatHex(rowAddr) + ': ';
+      const knownData = [0n, 1n, 2n, 3n].some((j) => session.image.isDataInCode(rowAddr + j));
+      if (knownData && at) fail('relocation-site-is-data-in-code');
+      if (knownData || !mnemonic || mnemonic.startsWith('.')) {
+        if (at) fail('relocation-site-not-an-instruction');
+        listing.push(prefix + '.long ' + formatHex(BigInt(word)) + ' ; data or undecoded');
+      } else if (at) {
+        const r = at[0];
+        const opcode = word === 0x94000000 ? 'bl' : word === 0x14000000 ? 'b' : null;
+        const supported = at.length === 1 && r.type === 2 && r.pcrel === true && r.extern === true
+          && opcode === mnemonic && opcode != null
+          && (r.symbolDefinition === 'undefined-external' || r.symbolDefinition === 'defined-in-object')
+          && typeof r.symbol === 'string' && r.symbol.length <= 256;
+        const named = typeof r.symbol === 'string' && r.symbol.length <= 256 ? r.symbol : null;
+        const records = at.map((entry) => ({
+          type: entry.type,
+          symbol: typeof entry.symbol === 'string' && entry.symbol.length <= 256 ? entry.symbol : null,
+          symbolDefinition: entry.symbolDefinition ?? null,
+          ...(entry.isAddend ? { addend: entry.addend } : {}),
+        }));
+        const pageDisplay = fixedMachOPageDisplay(word, mnemonic, at);
+        const displayedMnemonic = pageDisplay?.mnemonic ?? mnemonic;
+        relocations.push({ address:formatHex(rowAddr), mnemonic:displayedMnemonic,
+          kind:supported ? (opcode === 'bl' ? 'direct-call' : 'direct-branch') : 'unapplied-relocation',
+          targetAddress:null, records });
+        listing.push(supported
+          ? prefix + mnemonic + ' ' + JSON.stringify(named) + ' ; link target, address unresolved'
+          : prefix + displayedMnemonic + ' ' + (pageDisplay?.registers ?? '') + '<relocation pending> ; ' + records.map((e) =>
+              `type=${e.type}${e.symbol == null ? '' : ' ' + JSON.stringify(e.symbol)}`).join(', '));
+      } else {
+        const operands = chunk.ops?.[rowIndex];
+        listing.push(prefix + mnemonic + (operands ? ' ' + operands : ''));
+      }
+    }
+    return {
+      path:session.realPath, address:formatHex(addr), name:nameForAddr(session, addr),
+      style:'relocations', idaStyleApplied:false, kind:'relocation-listing',
+      representation:'aarch64-disassembly', completeness:'partial',
+      reason:'macho-object-relocations-unapplied',
+      extent:{ endAddress:formatHex(end), kind:range.complete === true ? 'proven-function' : 'analysis-window' },
+      totalLines, returnedLines,
+      truncated:returnedLines < totalLines, relocations, code:listing.join('\n'),
+    };
+  }
+
   /* ── Tool 4: decompile_function ───────────────────────────── */
+
+  async function partialCallSites(app, query, snapshot, addr, reasons) {
+    const symbolic = reasons.includes('macho-object-symbolic-imports');
+    if (!symbolic && !reasons.includes('unknown-call-arguments')) return null;
+    const range = app.validatedFunctionRange(addr);
+    if (!range.ok || range.start !== addr || range.end - addr > 16384n) return null;
+    const { value } = await query.function(snapshot, addr);
+    const info = app.currentSlice()?.info;
+    const object = info?.filetype === 1 && info.objectRelocationsComplete === true;
+    return collectPartialCallSites(value, addr, range.end, info?.relocations ?? [], symbolic, object ? app.symbols : null);
+  }
 
   async function handleDecompileFunction(args = {}) {
     const session = await resolveSession(args.path);
@@ -1489,12 +2151,85 @@ export function createMcpServer(options = {}) {
     const maxLines = clampInt(args.maxLines, 400, 1, 4000);
 
     const rt = await ensureDecompilerRuntime(session);
+    if (args.style === 'relocations') {
+      return withWorkerOwner(session.workers, () => renderMachOObjectRelocations(session, rt, addr, maxLines));
+    }
+    // REG-MCP-AARCH64-ELF-PLT-NAVIGATION: a named, structurally verified
+    // PLT thunk is an addressable four-instruction entry but not an
+    // ordinary function seed. Decode its own bytes; never substitute the
+    // symbol's local body or claim a statically known binding.
+    const thunk = session.pltThunksByAddress.get(addr);
+    // The ELF parser proves the PLT0 header, DT_PLTGOT+16 tail, padding
+    // and ordered JUMP_SLOT thunks together. Never infer PLT0 from a name.
+    const resolver = session.image.metadata?.aarch64PltResolver;
+    const isResolver = resolver?.source === 'elf-plt-structure' && resolver.address === addr;
+    if (thunk || isResolver) {
+      const length = isResolver ? 32 : 16;
+      const entryName = isResolver ? nameForAddr(session, addr) : thunk.name;
+      const decoded = await withWorkerOwner(session.workers, () =>
+        rt.backend.disassembleAt(addr, { architecture: 'arm64', length }));
+      const listing = decoded?.instructions;
+      const expected = isResolver
+        ? ['stp', 'adrp', 'ldr', 'add', 'br', 'nop', 'nop', 'nop']
+        : ['adrp', 'ldr', 'add', 'br'];
+      const fileOffset = session.image.addressToOffset(addr);
+      if (!decoded?.supported || !decoded.ok || !decoded.found || !decoded.readComplete
+          || fileOffset == null || toBigIntOrNull(decoded.fileOffset) !== toBigIntOrNull(fileOffset)
+          || decoded.bytesConsumed !== length || !Array.isArray(listing) || listing.length !== expected.length
+          || !listing.every((i, n) => i?.size === 4 && i.mnemonic === expected[n]
+            && toBigIntOrNull(i.address) === addr + BigInt(4 * n))) {
+        throw new Error(`Verified linkage entry ${entryName} at ${formatHex(addr)} could not be decoded.`);
+      }
+      return {
+        path: session.realPath,
+        address: formatHex(addr),
+        name: entryName,
+        kind: isResolver ? 'linkage-resolver' : 'linkage-thunk',
+        representation: 'aarch64-disassembly',
+        linkage: isResolver ? { byteLength: length } : { linkSymbol: thunk.linkSymbol, gotSlot: formatHex(thunk.gotSlot), byteLength: length },
+        style,
+        idaStyleApplied: false,
+        completeness: 'complete',
+        totalLines: listing.length,
+        returnedLines: Math.min(maxLines, listing.length),
+        truncated: listing.length > maxLines,
+        code: listing.slice(0, maxLines).map((i) =>
+          `${formatHex(i.address)}: ${i.mnemonic}${i.opStr ? ` ${i.opStr}` : ''}`).join('\n'),
+      };
+    }
+    const executable = rt.app.executableRegionFor(addr);
+    const symbols = rt.app.symbols;
+    const proven = executable ? symbols.functionAt(addr) : null;
+    const retryAt = (start) => {
+      const name = session.functions.find((fn) => fn.start === start)?.name ?? nameForAddr(session, start);
+      return `${name} (${formatHex(start)})`;
+    };
+    // MCP-EXACT-ENTRY: an ELF symbol with a proven extent can make the shared
+    // query accept an interior VA and return the enclosing body. MCP promises
+    // a start address; do not return that body mislabelled with the interior VA.
+    if (proven && proven.start !== addr) {
+      throw new Error(`Address ${formatHex(addr)} is inside ${retryAt(proven.start)}. Use the function start address.`);
+    }
     const query = rt.query;
     const snapshot = await query.snapshot();
-    const dec = await withWorkerOwner(session.workers, () => query.decompile(snapshot, addr));
+    // IDA is a display projection. Raw C and translation-unit output keep the
+    // original C-compatible pipeline when only a machine access width is known.
+    const dec = await withWorkerOwner(session.workers, () =>
+      query.decompile(snapshot, addr, style === 'ida' ? { allowLinkedStorageDisplay: true } : {}));
 
     if (!dec || dec.status?.completeness === 'unsupported' || dec.value == null) {
-      throw new Error(`Decompilation failed at ${formatHex(addr)}: ${dec?.status?.reason || 'decompiler-unavailable'}`);
+      const reason = dec?.status?.reason || 'decompiler-unavailable';
+      if (reason === 'function-symbol-missing') {
+        if (!executable) throw new Error(`Address ${formatHex(addr)} is outside executable regions (${reason}).`);
+        // Start-to-start bounds can include padding. This is only a hint after
+        // a failed query, not proof of containment or a fallback analysis range.
+        const suggestedStart = symbols.functionStartAt(addr);
+        const hint = suggestedStart != null && suggestedStart !== addr
+          ? ` Address ${formatHex(addr)} may be inside ${retryAt(suggestedStart)}; try the function start address.`
+          : '';
+        throw new Error(`No function starts at ${formatHex(addr)} (${reason}).${hint}`);
+      }
+      throw new Error(`Decompilation failed at ${formatHex(addr)}: ${reason}`);
     }
 
     const rawCode = unwrapDecompileValue(dec.value);
@@ -1502,14 +2237,61 @@ export function createMcpServer(options = {}) {
       throw new Error(`Decompiler returned empty output at ${formatHex(addr)}`);
     }
 
+    const name = nameForAddr(session, addr);
     let finalCode = rawCode;
     let idaStyleApplied = false;
+    let callerEvidence = false;
     if (style === 'ida') {
-      const styled = idaStyleText(rawCode);
-      finalCode = styled.code;
-      idaStyleApplied = Boolean(styled.applied);
+      const lines = dec.value?.lines;
+      const program = rt.app.program;
+      const callDisplay = projectMcpDirectCallNames(rawCode, lines, addr, session,
+        program?.callSitesTo?.bind(program));
+      const entryDisplay = projectMcpEntryName(callDisplay, lines, addr, name);
+      const textConsumers = await stringConsumers(session, query, snapshot, lines);
+      let projected = entryDisplay;
+      const staticElf = session.image.format === 'elf' && session.image.arch === 'arm64' &&
+        session.image.endian === 'little' && session.image.metadata.type === 2;
+      if (staticElf) {
+        projected = await displayCallPairs(projected, lines, session, query, snapshot);
+        callerEvidence = projected !== entryDisplay;
+        projected = displayFrameSave(projected, lines, site => elfWord(session, toBigIntOrNull(site)));
+        projected = displayGlobalSlots(displayStackSlots(projected), session.image);
+        if (projected.includes('void ' + name + '(uint64_t a1)')) {
+          const identity = displayRetX0(projected, addr, name, session.functions, program?.callSitesTo?.(addr),
+            site => elfWord(session, site), site => directTarget(session, site), session.callersByAddr.get(addr));
+          callerEvidence ||= identity !== projected;
+          projected = identity;
+        }
+      }
+      const styled = idaStyleText(projectElfStringDisplay(projected, { ...session, textConsumers }));
+      finalCode = dec.status?.reason === 'macho-object-symbolic-imports'
+        ? darwinPrintPair(styled.code, lines, rt.app, session, addr)
+        : styled.code;
+      if (staticElf) finalCode = displayReadonlyWords(restoreStackAddress(finalCode, projected), projected, session);
+      // REG-ELF-ENTRY-DATA: an unused ABI live-in is not a formal
+      // parameter of an exact, prototyped C void(void) entry definition.
+      const entry = staticElf && session.image.entrypoint === addr && symbols.functionPrototypeAt?.(addr)?.dwarfVoidEntry;
+      if (entry && entry.name === name && session.functions.some(fn => fn.start === addr && fn.size === entry.size)) {
+        const sig = /^(?:void|unsigned __int64) (\w+)\((?:void|(?:unsigned __int64|double) a1(?:, unsigned __int64 a2)?)\)\n\{/m.exec(finalCode);
+        if (sig && sig[1] === name && !/\ba[12]\b|\breturn\s+[^;\s]/.test(finalCode.slice(sig.index + sig[0].length))) {
+          finalCode = finalCode.replace(sig[0], 'void ' + name + '(void)\n{');
+        }
+      }
+      idaStyleApplied = mcpIdaDisplayApplied(rawCode, entryDisplay, styled);
     }
 
+    // An IDA projection may recover a readable expression while the raw
+    // producer is still missing ABI evidence. Keep every producer diagnostic.
+    const lossReasons = [...new Set([
+      ...(callerEvidence ? ['arm64-caller-evidence'] : []),
+      ...(dec.status?.completeness === 'partial' && dec.status.reason ? [dec.status.reason] : []),
+      ...(Array.isArray(dec.status?.lossReasons) ? dec.status.lossReasons : []),
+    ])];
+    // REG-MCP-PARTIAL-CALLS: opt in so the existing compact client
+    // still sees the complete metadata for callers with many sites.
+    const callSites = args.includeCallSites === true && style === 'ida' && lossReasons.length
+      ? await withWorkerOwner(session.workers, () =>
+        partialCallSites(rt.app, query, snapshot, addr, lossReasons)) : null;
     const allLines = finalCode.split('\n');
     const truncated = allLines.length > maxLines;
     const outputCode = truncated ? allLines.slice(0, maxLines).join('\n') : finalCode;
@@ -1517,10 +2299,14 @@ export function createMcpServer(options = {}) {
     return {
       path: session.realPath,
       address: formatHex(addr),
-      name: nameForAddr(session, addr),
+      name,
       style,
       idaStyleApplied,
-      completeness: dec.status?.completeness ?? 'complete',
+      completeness: callerEvidence ? 'partial' : dec.status?.completeness ?? 'complete',
+      ...(lossReasons.length ? { reason:lossReasons[0], lossReasons } : {}),
+      ...(callSites ? { callSites } : {}),
+      ...(dec.status?.reason === 'macho-object-symbolic-imports'
+        ? { representation:'symbolic-pseudocode', reason:dec.status.reason } : {}),
       totalLines: allLines.length,
       returnedLines: truncated ? maxLines : allLines.length,
       truncated,
@@ -1677,12 +2463,15 @@ export function createMcpServer(options = {}) {
         const next = neighbors[i];
         // Simple-path check: reject any cycle
         if (currentPath.includes(next)) continue;
-        const nextPath = [...currentPath, next];
         if (next === toAddr) {
-          foundPaths.push(formatPath(nextPath));
+          foundPaths.push(formatPath([...currentPath, next]));
           if (foundPaths.length >= maxPaths) break;
         } else if (depth + 1 < maxDepth) {
-          queue.push(nextPath);
+          // BFS never processes more than maxExpandedNodes paths. Reserving
+          // queue slots prevents a wide indexed fanout from allocating a
+          // frontier larger than the path budget (target hits are still tried).
+          if (queue.length < maxExpandedNodes) queue.push([...currentPath, next]);
+          else budgetExhausted = true;
         }
       }
     }
@@ -1693,7 +2482,7 @@ export function createMcpServer(options = {}) {
       to: { address: formatHex(toAddr), name: nameForAddr(session, toAddr) },
       found: foundPaths.length > 0,
       expandedNodes,
-      budgetExhausted,
+      budgetExhausted: budgetExhausted && foundPaths.length < maxPaths,
       paths: foundPaths,
     };
   }
@@ -1701,7 +2490,12 @@ export function createMcpServer(options = {}) {
   /* ── JSON-RPC Request Router ──────────────────────────────── */
 
   const toolHandlers = Object.assign(Object.create(null), {
-    open_binary: handleOpenBinary,
+    open_binary(args) {
+      if (closing) throw new Error('MCP server is closing');
+      const next = openQueue.then(() => handleOpenBinary(args));
+      openQueue = next.then(() => {}, () => {});
+      return next;
+    },
     search_symbols: handleSearchSymbols,
     get_class_tree: handleGetClassTree,
     decompile_function: handleDecompileFunction,
@@ -1815,6 +2609,8 @@ export function createMcpServer(options = {}) {
   }
 
   async function close() {
+    closing = true;
+    await openQueue;
     const openSessions = [...sessions.values()];
     sessions.clear();
     activeSessionKey = null;
@@ -1881,7 +2677,9 @@ async function runCli() {
   if (showHelp) {
     process.stderr.write(
       `Usage: node scripts/hex-ida-mcp.mjs [--root <dir>] [--max-bytes <bytes>]\n`
-      + `Local JSON-RPC 2.0 over stdio MCP server for Hex-IDA.\n`,
+      + `Local JSON-RPC 2.0 over stdio MCP server for Hex-IDA.\n`
+      + `Relative binary paths use --root, or the server working directory if omitted.\n`
+      + `Guide: docs/LOCAL_MCP.md (decompile_function: ARM64 only).\n`,
     );
     process.exit(0);
   }

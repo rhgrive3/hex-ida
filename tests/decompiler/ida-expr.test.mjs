@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import { tidyExpressions } from '../../js/decompiler/ida-expr.js';
+import { __test, tidyExpressions } from '../../js/decompiler/ida-expr.js';
 
 function runTidy({ sig = 'int f(int a, int b)', params = [], decls = [], stmts = [], ret = 'int', globalTypes = null }) {
   const sigRec = { kind: 'sig', code: sig, indent: 0 };
@@ -16,6 +21,353 @@ function runTidy({ sig = 'int f(int a, int b)', params = [], decls = [], stmts =
     stmts: stmtRecs.filter((r) => !r.removed).map((r) => r.code),
   };
 }
+
+// #9993 A34. The default engine can bypass the JavaScript display parser.
+async function checkTextJS(fn) {
+  const saved = globalThis.HEX_ENGINE;
+  const hadEngine = Object.hasOwn(globalThis, 'HEX_ENGINE');
+  try {
+    globalThis.HEX_ENGINE = 'js';
+    await fn();
+  } finally {
+    if (hadEngine) globalThis.HEX_ENGINE = saved;
+    else delete globalThis.HEX_ENGINE;
+  }
+}
+
+test('JS display ignores trailing separators but keeps every quoted character', () => checkTextJS(async () => {
+  const { __test: expr } = await import('../../js/decompiler/ida-expr.js');
+  const render = (text) => expr.print(expr.parseExpr(text, () => true));
+  const spaces = ' \t\v\f\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF';
+  for (const ws of spaces) {
+    const label = '"東京' + ws + '大阪"';
+    const source = 'label(' + label + ',name' + ws + '+2)' + ws + ' ';
+    const expected = 'label(' + label + ', name + 2)';
+    assert.equal(render(source), expected);
+    assert.deepEqual(runTidy({ stmts: [source + ';'] }).stmts, [expected + ';']);
+  }
+  for (const text of ['name +\u3000', 'name\u200B', '"A\\\u2028B"', '"A\\\u2029B"']) {
+    assert.throws(() => render(text));
+  }
+}));
+
+test('#9993 B7 normal quoted Japanese tokens retain their spaces in the native lexer', async () => {
+  await checkTextJS(() => {
+    const label = '"東京\u00a0大阪\u3000駅"';
+    const render = (text) => __test.print(__test.parseExpr(text, () => true));
+    assert.equal(render('label(' + label + ',name\u3000+2)'), 'label(' + label + ', name + 2)');
+    assert.deepEqual(__test.parseType('unsigned\u3000int'), { k: 'int', w: 32, s: false });
+    assert.throws(() => render('"東京\\\u2028大阪"'));
+  });
+
+  const candidates = [...new Set([process.env.CLANGXX, process.env.CXX, 'clang++', 'g++'].filter(Boolean))];
+  const failures = [];
+  const cxx = candidates.find(cc => {
+    const probe = spawnSync(cc, ['--version'], { encoding: 'utf8' });
+    if (probe.status === 0) return true;
+    failures.push(cc + ': ' + (probe.error?.message ?? (probe.stderr?.trim() || 'exit ' + probe.status)));
+    return false;
+  });
+  assert.ok(cxx, 'C++20 compiler required for the native quoted-label fixture: ' + failures.join('; '));
+  const root = fileURLToPath(new URL('../..', import.meta.url));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-quoted-label-'));
+  try {
+    const harness = path.join(dir, 'label.cpp');
+    const binary = path.join(dir, 'label');
+    fs.writeFileSync(harness, String.raw`
+#include "hex_ida_expr.hpp"
+#include <cassert>
+#include <string>
+#include <string_view>
+
+int main() {
+  HexExprToken tokens[24]{};
+  const std::string label = "\"東京\u00a0大阪\u3000駅\"";
+  const std::string expression = "label(" + label + ",name + 2)";
+  const auto count = hex_expr_tokenize(expression.data(), expression.size(), tokens, 24);
+  assert(count > 0);
+  int strings = 0;
+  for (int i = 0; i < count; ++i) {
+    const auto& tok = tokens[i];
+    if (tok.kind == HEX_EXPR_TOK_STR) {
+      assert(std::string_view(expression.data() + tok.off, tok.len) == label);
+      ++strings;
+    }
+  }
+  assert(strings == 1);
+
+  const std::string separator = "name\u3000+2";
+  assert(hex_expr_tokenize(separator.data(), separator.size(), tokens, 24) == -HEX_ERR_INVALID_ARG);
+  const std::string type = "unsigned\u3000int";
+  HexExprTypeOut type_out{};
+  char type_name[24]{};
+  assert(hex_expr_parse_type(type.data(), type.size(), type_name, sizeof(type_name), &type_out) == -HEX_ERR_INVALID_ARG);
+  const std::string escaped = "\"東京\\\u2028大阪\"";
+  assert(hex_expr_tokenize(escaped.data(), escaped.size(), tokens, 24) == HEX_EXPR_ERR_PARSE);
+}
+`);
+    execFileSync(cxx, [
+      '-std=c++20', '-O0', '-I' + path.join(root, 'cpp/include'), harness,
+      path.join(root, 'cpp/src/decompiler/ida_expr_wasm.cpp'), '-o', binary,
+    ], { stdio: 'pipe' });
+    execFileSync(binary, [], { stdio: 'pipe' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('JS display recognizes statement shapes containing Unicode separators', () => checkTextJS(() => {
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const term = 'name' + ws + '+2';
+    const stmts = ['return (' + term + ');', 'case 2: return ' + term + ';',
+      'if (' + term + ') {', 'while (' + term + ') {', '} while (' + term + ');', 'switch (' + term + ') {'];
+    const expected = ['return name + 2;', 'case 2: return name + 2;',
+      'if (name + 2) {', 'while (name + 2) {', '} while (name + 2);', 'switch (name + 2) {'];
+    for (const [i, stmt] of stmts.entries()) {
+      assert.deepEqual(runTidy({ stmts: [stmt] }).stmts, [expected[i]]);
+    }
+  }
+}));
+
+test('JS display treats dollars in quoted initializers as literal text', () => checkTextJS(() => {
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const label = '"東京' + ws + '$& $$ 大阪"';
+    const out = runTidy({
+      sig: 'int f(int name)', params: [['name', 'int']],
+      decls: ['unsigned long long other = (unsigned int)label(' + label + ',name+2);'],
+      stmts: ['return (unsigned int)other;'],
+    });
+    assert.deepEqual(out.decls, ['unsigned int other = label(' + label + ', name + 2);']);
+    assert.deepEqual(out.stmts, ['return other;']);
+  }
+}));
+
+test('JS display preserves quoted text when reprinting an initializer after a local is split', () => checkTextJS(() => {
+  const label = '"東京　$&大阪"';
+  const recs = ['unsigned long long num = 1;', 'num = name;',
+    'int other = label(' + label + ', (unsigned char)num);', 'return other;']
+    .map((code, i) => ({ kind: i % 2 ? 'stmt' : 'decl', code, indent: 1 }));
+  tidyExpressions({
+    sigRec: { kind: 'sig', code: 'int f(int name)', indent: 0 }, ret: 'int',
+    recs, declRecs: [recs[0], recs[2]], params: new Map([['name', 'int']]),
+  });
+  const split = /^(\w+) = name;$/.exec(recs[1].code)?.[1];
+  assert.ok(split && split !== 'num');
+  assert.equal(recs[2].code, 'int other = label(' + label + ', (unsigned char)' + split + ');');
+}));
+
+test('JS display formats Japanese labels equally in text and source lines', () => checkTextJS(async () => {
+  const { idaStyleText, idaStyleLines } = await import('../../js/decompiler/ida-style.js');
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const label = '"東京　大阪"';
+    const decl = 'int other = label(' + label + ',name' + ws + '+2)' + ws + ';';
+    const expected = 'int other = label(' + label + ', name + 2);';
+    const lines = ['int f(int name)', '{', decl, 'return other;', '}'].map((text, row) => ({
+      text, row, kind: ['sig', 'ctrl', 'decl', 'stmt', 'ctrl'][row], indent: row === 2 || row === 3 ? 1 : 0,
+    }));
+    const source = lines.map((line) => '    '.repeat(line.indent) + line.text).join('\n');
+    assert.equal(idaStyleText(source).code.split('\n')[2], '    ' + expected);
+    const output = idaStyleLines(lines);
+    assert.equal(output.applied, true);
+    assert.equal(output.lines.find((line) => line.row === 2)?.text, expected);
+  }
+}));
+
+test('JS display separates comma declarations with Unicode whitespace but keeps the label contents', () => checkTextJS(async () => {
+  const { idaStyleText } = await import('../../js/decompiler/ida-style.js');
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const lhs = '"東京' + ws + '大阪"', rhs = '"京都' + ws + '福岡"';
+    const arg = ',name' + ws + '+2' + ws + ')';
+    const decl = 'int other = label(' + lhs + arg + ', more = label(' + rhs + arg + ';';
+    const text = idaStyleText(['int f(int name)', '{', '    ' + decl, '    return other + more;', '}'].join('\n'));
+    assert.equal(text.applied, true);
+    assert.deepEqual(text.code.split('\n').slice(2, 4), [
+      '    int other = label(' + lhs + ', name + 2);',
+      '    int more = label(' + rhs + ', name + 2);',
+    ]);
+  }
+}));
+
+// #9993: literal table indexes start over on every source line.
+const checkMergedLabels = (check) => checkTextJS(async () => {
+  const { idaStyleText } = await import('../../js/decompiler/ida-style.js');
+  const render = (rows, ret = 'int') => {
+    const text = [ret + ' f(int name)', '{', ...rows.map((row) => '    ' + row), '}'].join('\n');
+    const out = idaStyleText(text);
+    assert.equal(out.applied, true);
+    return out.code.split('\n').slice(2, -1).map((row) => row.trim());
+  };
+  check(render);
+});
+
+test('JS merged text keeps all three quoted fields in a conditional', () => checkMergedLabels((render) => {
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const yes = '"東京' + ws + '駅"', no = '"大阪' + ws + '駅"';
+    const rows = ['if (match("京都",name))', '    return ' + yes + ';', 'return ' + no + ';'];
+    assert.deepEqual(render(rows, 'const char *'), ['return match("京都", name) ? ' + yes + ' : ' + no + ';']);
+  }
+  assert.deepEqual(render(["if (name) return 'A';", "return 'B';"]), ["return name ? 'A' : 'B';"]);
+}));
+
+test('JS merged text carries a quoted value to empty and occupied rows', () => checkMergedLabels((render) => {
+  const prefix = ['const char * temp;', 'temp = "東京";'];
+  assert.deepEqual(render([...prefix, 'return label(temp);']), ['return label("東京");']);
+  assert.deepEqual(render([...prefix, 'return pair(temp,"大阪",temp);']), ['return pair("東京", "大阪", "東京");']);
+  const two = ['const char * temp;', 'temp = choose("東", "西");', 'return label("駅",temp);'];
+  assert.deepEqual(render(two), ['return label("駅", choose("東", "西"));']);
+}));
+
+test('JS merged text keeps the literal owner in conditions, loops and indexes', () => checkMergedLabels((render) => {
+  const decl = 'const char * temp;', assign = 'temp = "東";';
+  const guard = [decl, assign, 'if (check(temp,"西")) {', '    return 1;', '}', 'return 0;'];
+  assert.deepEqual(render(guard), ['return check("東", "西") ? 1 : 0;']);
+  const loop = [decl, 'do {', '    report(name);', '    ' + assign, '} while (match(temp,"西"));', 'return name;'];
+  assert.ok(render(loop).includes('while ( match("東", "西") );'));
+  const indexed = ['unsigned long long temp;', "temp = 'Z';", "items[temp] = 'A';", 'return name;'];
+  assert.deepEqual(render(indexed), ["items['Z'] = 'A';", 'return name;']);
+}));
+
+test('JS merged text rebases literals during the typed follow-up pass', () => checkMergedLabels((render) => {
+  const prefix = ['int temp;', 'temp = strcmp("東京", "大阪");'];
+  assert.deepEqual(render([...prefix, 'return label("京都",temp);']), ['return label("京都", strcmp("東京", "大阪"));']);
+  const guard = [...prefix, "if (temp == 'A') {", '    return 1;', '}', 'return 0;'];
+  assert.deepEqual(render(guard), ['return strcmp("東京", "大阪") == \'A\' ? 1 : 0;']);
+  const indexed = ['int temp;', "temp = name == 'Z';", "items[temp] = 'A';", 'return name;'];
+  assert.deepEqual(render(indexed), ["items[(name == 'Z')] = 'A';", 'return name;']);
+}));
+
+test('JS merged text distinguishes original names from local literal indexes', () => checkMergedLabels((render) => {
+  const prefix = ['const char * temp;', 'temp = "東京";'];
+  assert.deepEqual(render([...prefix, 'return pair(__hexlit0__,__hexlit00__,temp);']),
+    ['return pair(__hexlit0__, __hexlit00__, "東京");']);
+  assert.deepEqual(render(['const char * temp;', 'temp = __hexlit0__;', 'return pair(temp,"大阪");']),
+    ['return pair(__hexlit0__, "大阪");']);
+  const first = 'case 0: return pair(__hexlit00__, "東京");';
+  const last = 'default: return pair("東京", "東京");';
+  const out = render(['switch (name) {', '    ' + first, '    ' + last, '}']);
+  assert.ok(out.includes(first) && out.includes(last));
+}));
+
+test('JS merged text treats only unquoted LS and PS as inter-token spaces', () => checkMergedLabels((render) => {
+  for (const ws of [' ', '\u3000', '\u2028', '\u2029']) {
+    const a = '"東' + ws + '京"', b = '"大' + ws + '阪"';
+    const rows = ['const char * temp;', 'temp = ' + a + ';'];
+    const pair = 'pair(temp,' + ws + b + ')';
+    assert.deepEqual(render([...rows, 'return ' + pair + ';']), ['return pair(' + a + ', ' + b + ');']);
+    const guard = [...rows, 'if (' + pair + ') {', '    return 1;', '}', 'return 0;'];
+    assert.deepEqual(render(guard), ['return pair(' + a + ', ' + b + ') ? 1 : 0;']);
+    assert.deepEqual(render(['return' + ws + 'name;']), ['return name;']);
+    const tail = ' /* 京' + ws + '都 */ // 上' + ws + '野';
+    assert.deepEqual(render(['return label(' + a + ', name + 2);' + tail]),
+      ['return label(' + a + ', name + 2);' + tail]);
+  }
+}));
+
+test('JS quoted notes: carry a single comment when removing an assignment', () => checkMergedLabels((render) => {
+  for (const sep of [' ', '\u3000', '\u2028', '\u2029']) {
+    const note = ' // 東' + sep + '側';
+    const start = ['const char * temp;', 'temp = "東京";' + note];
+    assert.deepEqual(render([...start, 'return label(temp,"大阪");']),
+      ['return label("東京", "大阪");' + note]);
+    assert.deepEqual(render([...start, 'return label(temp,"大阪");' + note]),
+      ['return label("東京", "大阪");' + note]);
+    const typed = ['int temp;', 'temp = strcmp("東京", "大阪");' + note, 'return label("駅",temp);'];
+    assert.deepEqual(render(typed), ['return label("駅", strcmp("東京", "大阪"));' + note]);
+  }
+}));
+
+test('JS quoted notes: different notes retain their original expressions', () => checkMergedLabels((render) => {
+  for (const [ret, decl, assign, use] of [
+    ['const char *', 'const char * temp;', '"東京"', 'temp'],
+    ['int', 'const char * temp;', '"東京"', 'label(temp)'],
+    ['int', 'int temp;', 'strcmp("東京", "大阪")', 'temp'],
+    ['int', 'int temp;', 'strcmp("東京", "大阪")', 'label(temp)'],
+  ]) {
+    const rows = [decl, 'temp = ' + assign + '; // 名前', 'return ' + use + '; // 表示'];
+    const out = render(rows, ret);
+    assert.ok(out.some((r) => r.endsWith(assign + '; // 名前')), out.join('\n'));
+    assert.ok(out.includes(rows[2]), out.join('\n'));
+  }
+}));
+
+test('JS quoted notes: keep a note on the common return of a branch', () => checkMergedLabels((render) => {
+  const rows = ['const char * temp;', 'if (name) {', '    temp = "東京"; // 東',
+    '} else {', '    temp = "大阪"; // 西', '}', 'return temp; // 行先'];
+  const out = render(rows, 'const char *');
+  for (const i of [2, 4, 6]) assert.ok(out.includes(rows[i].trim()), out.join('\n'));
+}));
+
+test('JS quoted notes: retain the trailing note in the direct return pass', () => checkMergedLabels((render) => {
+  for (const type of ['unsigned int', 'char', 'short']) {
+    const rows = [type + ' temp;', 'temp = label("東京"); // 東　側'];
+    const folded = render([...rows, 'return temp;']);
+    assert.equal(folded.filter((s) => s.includes('// 東　側')).length, 1);
+    assert.ok(folded.some((s) => s.includes('"東京"') && s.endsWith('// 東　側')));
+    assert.deepEqual(render([...rows, 'return temp; // 東　側']), folded);
+    const distinct = render([...rows, 'return temp; // 入口']);
+    assert.ok(distinct.includes(rows[1]) && distinct.includes('return temp; // 入口'));
+  }
+}));
+
+test('JS quoted notes: braced branches own their case notes, not the switch or break', () => checkMergedLabels((render) => {
+  const cities = ['東京', '大阪', '京都', '神戸'];
+  for (const verb of ['return ', '']) {
+    const rows = cities.flatMap((city, i) => [
+      (i === 3 ? '} else {' : (i ? '} else if' : 'if') + ' (name == ' + i + ') {') + ' // 枝　' + city,
+      '    ' + verb + 'label("' + city + '"); // 式　' + city,
+    ]);
+    const result = render([...rows, '} // 終了', ...(verb ? [] : ['return name;'])]);
+    const expected = cities.flatMap((city, i) => [
+      (i === 3 ? 'default:' : 'case ' + i + ':') + ' // 枝　' + city,
+      verb + 'label("' + city + '"); // 式　' + city,
+    ]);
+    assert.deepEqual(result.filter((s) => s.includes('//')), [...expected, '} // 終了']);
+    assert.equal(result.filter((s) => s === 'break;').length, verb ? 0 : 4);
+  }
+}));
+
+test('JS quoted notes: else and closing notes survive removal of an assignment or braces', () => checkMergedLabels((render) => {
+  for (const branch of [' // その他', '']) for (const end of [' // 終了', '']) {
+    if (!branch && !end) continue;
+    for (const assign of [false, true]) {
+      const op = assign ? 'temp = ' : 'return ';
+      const rows = [...(assign ? ['const char * temp;'] : []), 'if (name) {',
+        '    ' + op + '"東京";', '} else {' + branch, '    ' + op + '"大阪";',
+        '}' + end, ...(assign ? ['return temp;'] : [])];
+      const out = render(rows, 'const char *');
+      for (const row of [branch && 'else' + branch, end && '}' + end].filter(Boolean)) {
+        assert.ok(out.includes(row), out.join('\n'));
+      }
+      assert.equal(out.filter((row) => row.includes('//')).length, Number(!!branch) + Number(!!end));
+    }
+  }
+}));
+
+test('JS quoted notes: protect outer notes in nested and inverted branches', () => checkMergedLabels((render) => {
+  for (const cond of ['name', 'test("東京")']) {
+    const out = render(['if (' + cond + ') {', '    return "甲";',
+      '} else { // 他', '    if (check(name)) {', '        return "乙";', '    }',
+      '} // 終', 'return "丙";'], 'const char *');
+    assert.deepEqual(out.filter((s) => s.includes('//')), ['else // 他', '} // 終']);
+  }
+  const out = render(['if (name > 0) { // 正', '    if (check(name)) {',
+    '        return "甲";', '    } else {', '        return "乙";', '    }',
+    '} else { // 非正', '    return "丙";', '}'], 'const char *');
+  assert.deepEqual(out.filter((s) => s.includes('//')), ['if ( name > 0 ) // 正', 'else // 非正']);
+}));
+
+test('JS quoted notes: a return ternary must not erase any annotated row', () => checkMergedLabels((render) => {
+  for (const closed of [false, true]) {
+    const body = ['if (temp) {', '    return 1;', ...(closed ? ['} else {', '    return 0;', '}'] : ['}', 'return 0;'])];
+    for (let i = 0; i < body.length; i++) {
+      const rows = ['int temp;', 'temp = strcmp("東京","大阪"); // 都市',
+        ...body.map((s, j) => i === j ? s + ' // 判定' : s)];
+      const out = render(rows);
+      assert.deepEqual(out.filter((s) => s.includes('//')).map((s) => s.slice(s.indexOf('//'))),
+        ['// 都市', '// 判定'], out.join('\n'));
+    }
+  }
+}));
 
 /* ── Rewrites that MUST happen ────────────────────────────────────────────── */
 
@@ -882,4 +1234,107 @@ test('W7-L2 safety: preserves POSIX < 0 / >= 0 casts, unsigned array reads, and 
   assert.match(out.stmts[2], /\(int\)listen\(/);
   assert.match(out.stmts[3], /\(unsigned __int64\)stack_buf/);
   assert.match(out.stmts[6], /\(int\)recv\(/);
+});
+
+// The registry can run the native engine. Exercise the fallback itself here.
+function testJS(name, fn) {
+  test(name, () => {
+    const saved = globalThis.HEX_ENGINE;
+    const hadEngine = Object.hasOwn(globalThis, 'HEX_ENGINE');
+    try {
+      globalThis.HEX_ENGINE = 'js';
+      fn();
+    } finally {
+      if (hadEngine) globalThis.HEX_ENGINE = saved;
+      else delete globalThis.HEX_ENGINE;
+    }
+  });
+}
+
+testJS('JS fallback respects product and shift precedence', () => {
+  for (const [source, expected] of [
+    ['(a * b) >> c', 'a * b >> c'],
+    ['a << (b / c)', 'a << b / c'],
+    ['(a % b) << c', 'a % b << c'],
+    ['(a + b) << c', '(a + b) << c'],
+    ['(a >> b) * c', '(a >> b) * c'],
+    ['a >> (b >> c)', 'a >> (b >> c)'],
+  ]) {
+    const tree = __test.parseExpr(source, () => true);
+    assert.equal(__test.print(tree), expected);
+    assert.deepEqual(__test.parseExpr(expected, () => true), tree);
+  }
+});
+
+testJS('JS fallback handles local shifts before rendering starts', () => {
+  for (const stmts of [['return v << 40;'], ['v <<= 0x1Fu;', 'return v;']]) {
+    const decls = ['unsigned __int64 v = x;'];
+    const out = runTidy({
+      sig: 'unsigned __int64 probe(unsigned __int64 x)',
+      ret: 'unsigned __int64', params: [['x', 'unsigned __int64']], decls, stmts,
+    });
+    assert.deepEqual(out.decls, decls);
+    assert.deepEqual(out.stmts, stmts);
+  }
+});
+
+testJS('JS fallback retains shift signedness except at a direct unsigned sink', () => {
+  const stmts = [
+    'y = (int32_t)(x & 0x7FFFFFFFu) >> 1;',
+    'y = (int)(1 & x) >> 0x1Fu;',
+    'y = ((int32_t)(x & 1) >> 1) - 1 < 0;',
+    'y = (int32_t)(x & 0x80000000u) >> 1;',
+    'y = (int32_t)(x & 1) >> c;',
+    'y = (int32_t)((x | 1u) & 1) >> 1;',
+    'return (int32_t)(x & 1) >> 1;',
+  ];
+  const out = runTidy({
+    sig: 'int f(unsigned int x, unsigned int c)', params: [['x', 'unsigned int'], ['c', 'unsigned int']],
+    decls: ['unsigned int y;'], stmts,
+  });
+  assert.deepEqual(out.stmts, ['y = (x & 0x7FFFFFFFu) >> 1;', 'y = (1 & x) >> 0x1Fu;', ...stmts.slice(2)]);
+  const opposite = 'return ((unsigned int)(a & 1) >> 1) - 1 < 0;';
+  assert.equal(runTidy({ sig: 'int f(int a)', params: [['a', 'int']], stmts: [opposite] }).stmts[0], opposite);
+  const assignment = 'y = (int32_t)(x & 1) >> 1;';
+  for (const type of ['int', 'unsigned long long']) {
+    const probe = runTidy({
+      sig: 'int f(unsigned int x)', params: [['x', 'unsigned int']],
+      decls: [type + ' y;'], stmts: [assignment, 'return (unsigned int)y;'],
+    });
+    assert.equal(probe.stmts[0], assignment);
+  }
+});
+
+testJS('JS fallback does not shrink a shift to fewer bits than its count requires', () => {
+  const f = { sig: 'int f(unsigned long long x, unsigned int c)', params: [['x', 'unsigned long long'], ['c', 'unsigned int']] };
+  const decls = ['unsigned long long v = x;'];
+  for (const stmts of [
+    ['v <<= 40;', 'return (unsigned int)v;'],
+    ['return (unsigned int)((v + 1) << 32);'],
+    ['return (unsigned int)(v << (c & 63));'],
+    ['v <<= c;', 'return (unsigned int)v;'],
+    ['return (unsigned int)(v >> 40);'],
+  ]) {
+    const out = runTidy({ ...f, decls, stmts });
+    assert.equal(out.sig, f.sig);
+    assert.deepEqual(out.decls, decls);
+  }
+  for (const count of ['31', '(c & 31)']) {
+    const narrow = runTidy({ ...f, decls, stmts: ['v <<= ' + count + ';', 'return (int)v;'] });
+    assert.deepEqual(narrow.decls, ['unsigned int v = x;']);
+  }
+  const cast = runTidy({
+    sig: 'int f(unsigned int x)', params: [['x', 'unsigned int']],
+    stmts: ['return (unsigned int)((unsigned long long)x << 40);'],
+  });
+  assert.equal(cast.stmts[0], 'return (unsigned long long)x << 40;');
+});
+
+test('#9993 B4 / 337: small explicit display widths still cap all output', async () => {
+  const { regNode, render } = await import('../../js/expr.js');
+  const value = regNode('reference_value', 0);
+  for (const width of [1, 2, 3, 4, 8]) {
+    assert.equal(render(value, { maxLen: width }).length, width);
+  }
+  assert.equal(render(value, { maxLen: 64 }), 'reference_value');
 });

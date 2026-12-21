@@ -37,6 +37,7 @@ class WorkerSolverSession extends SolverSession {
       this._attachWorker(this.worker);
       this.terminated = false;
     } catch (error) {
+      this.terminated = true;
       if (this.worker) {
         try {
           this.worker.terminate?.();

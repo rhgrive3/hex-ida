@@ -40,6 +40,7 @@ import {
 } from '../js/analysis/types/core/til-binary-compiler.js';
 
 import {
+  LOOKUP_FLAG,
   TilLiteResolver,
   normalizeSymbolForTil,
   SLOT_ID,
@@ -543,9 +544,169 @@ await test('Swift .swiftinterface parser extracts structs, classes, funcs, @_cde
   assert.ok(objcSel && objcSel.paramHexTypes.length === 4);
 });
 
+await test('Swift audit parameter boundaries preserve defaults and generic function types (#9993)', () => {
+  const parsed = parseSwiftInterface("// swift-module-flags: -target arm64-apple-ios17.0 -module-name Example\npublic func greet(message: String = \"hello, world: Swift\", count: Int) -> Void\npublic func transform(callback: Pair<(Int) -> Int, String>, count: Int) -> Void\npublic func regular(value: Int, name: String) -> Void\n");
+  assert.deepEqual(parsed.functions.map((fn) => fn.params.map((p) => p.label)), [['message', 'count'], ['callback', 'count'], ['value', 'name']]);
+  assert.equal(parsed.functions[0].qualifiedKey, 'Example.greet(message:count:)');
+  assert.equal(parsed.functions[1].params[0].type, 'Pair<(Int) -> Int, String>');
+});
+
+await test('Swift signature kind agrees with the declared type kind (#9993)', () => {
+  const ir = swiftInterfaceToSdkIrUnit(parseSwiftInterface("// swift-module-flags: -target arm64-apple-ios17.0 -module-name Example\npublic struct Value {\n  public var x: Int\n}\npublic class ObjectType {\n}\npublic func combine(value: Value, object: ObjectType) -> Value\n"));
+  const f = ir.functions.find((entry) => entry.name === 'Example.combine(value:object:)');
+  const value = ir.types.find((entry) => entry.name === 'Example.Value');
+  const object = ir.types.find((entry) => entry.name === 'Example.ObjectType');
+  assert.ok(f && value && object);
+  assert.equal((f.paramHexTypes[0] >>> 21) & 7, value.kind);
+  assert.equal(f.paramHexTypes[0] & 0xffff, value.tid);
+  assert.equal((f.paramHexTypes[1] >>> 21) & 7, object.kind);
+  assert.equal((f.retHexType >>> 21) & 7, value.kind);
+  assert.equal(f.retHexType & 0xffff, value.tid);
+});
+
 // ---------------------------------------------------------------------------
+await test('#9993 batch 4: selector fallback never truncates a bare multipart selector', () => {
+  const exactCalls=[];
+  const bareCalls=[];
+  const resolver=new TilLiteResolver({coreTilView:{
+    lookupSelector(key) {
+      exactCalls.push(key);
+      if(key==='*:count:') return {name:'wrong'};
+      if(key==='*:arrayWithObjects:count:') return {name:'wildcard'};
+      if(key==='*:init') return {name:'wildcard-init'};
+      return null;
+    },
+    lookupBareSelector(key) {
+      bareCalls.push(key);
+      return key==='arrayWithObjects:count:' ? {name:'class-qualified'} : key==='init' ? {name:'class-init'} : null;
+    },
+  }});
+  assert.equal(resolver.resolveSelector('arrayWithObjects:count:')?.name,'class-qualified');
+  assert.deepEqual(exactCalls,['arrayWithObjects:count:']);
+  assert.deepEqual(bareCalls,['arrayWithObjects:count:']);
+  assert.equal(resolver.resolveSelector('init')?.name,'class-init');
+  assert.equal(resolver.resolveSelector('+Array:arrayWithObjects:count:')?.name,'wildcard');
+  assert.equal(resolver.resolveSelector('*:arrayWithObjects:count:')?.name,'wildcard');
+  assert.equal(resolver.resolveSelector('Array','arrayWithObjects:count:',{isClassMethod:true})?.name,'wildcard');
+});
+
+await test('Characterization #9993 batches 4 and 6: SDK platform and libc hints', () => {
+  const platforms=[['iPhoneOS','ios'],['iPhoneSimulator','ios-simulator'],['mac-catalyst','mac-catalyst'],['tvOS','tvos'],['tvOS-simulator','tvos-simulator'],['watchOS','watchos'],['watchOS-simulator','watchos-simulator'],['visionOS','visionos'],['visionOS-simulator','visionos-simulator'],['bridgeOS','bridgeos'],['driverKit','driverkit'],['darwin','macos'],['windows','windows']];
+  for(const [platform,expected] of platforms) assert.equal(fingerprintBinarySdk({platform}).platform,expected,platform);
+  assert.equal(fingerprintBinarySdk(null).format,'unknown');
+  assert.equal(fingerprintBinarySdk({dylibs:[],dtNeeded:['libc.so.6']}).format,'elf');
+  assert.equal(fingerprintBinarySdk({dylibs:['CoreTelephony']}).platform,'ios');
+  assert.equal(fingerprintBinarySdk({dylibs:['MobileCoreServices']}).platform,'ios');
+  for(const [input,expected] of [
+    [{format:'elf',dtNeeded:['libc.so.6'],ptInterp:'/lib/ld-musl-aarch64.so.1'},'musl'],
+    [{format:'elf',dtNeeded:['libc.so','liblog.so'],elfNotes:['GNU','Android']},'bionic'],
+    [{format:'elf',dtNeeded:['libc.so.6']},'glibc'],
+  ]) {
+    const hints=fingerprintBinarySdk(input).hints;
+    assert.ok(hints.includes(expected),expected);
+    assert.equal(hints.includes('glibc'),expected==='glibc');
+  }
+});
+
+await test('#9993 batch 8: MemoryTilStorage snapshots input bytes and returns independent copies', async () => {
+  const storage = new MemoryTilStorage({maxBytes:32,maxEntries:2});
+  for (const kind of ['view','buffer']) {
+    const backing = new Uint8Array([11,22,33,44]);
+    const input = kind === 'view' ? backing.subarray(1,3) : backing.buffer;
+    const expected = kind === 'view' ? [22,33] : [11,22,33,44];
+    assert.equal(await storage.put(kind,input),true);
+    backing.fill(0);
+    const first=await storage.get(kind);
+    assert.deepEqual([...first.bytes],expected);
+    first.bytes.fill(255);
+    assert.deepEqual([...(await storage.get(kind)).bytes],expected);
+  }
+  assert.equal(storage.totalBytes,6);
+});
+
+await test('#9993: MemoryTilStorage snapshots direct SharedArrayBuffer inputs', async () => {
+  const backing = new SharedArrayBuffer(4);
+  const view = new Uint8Array(backing);
+  view.set([1,2,3,4]);
+  const storage = new MemoryTilStorage({maxBytes:4,maxEntries:1});
+  assert.equal(await storage.put('shared',backing),true);
+  view.fill(9);
+  assert.deepEqual([...(await storage.get('shared')).bytes],[1,2,3,4]);
+  await assert.rejects(storage.put('oversized',new SharedArrayBuffer(5)),/exceeds maxBytes/);
+  assert.deepEqual([...(await storage.get('shared')).bytes],[1,2,3,4]);
+});
+
+await test('#9993: MemoryTilStorage preserves non-Uint8Array byte spans', async () => {
+  const storage = new MemoryTilStorage({maxBytes:4,maxEntries:2});
+  const backing = new Uint8Array([99,98,0x34,0x12,0xcd,0xab,97,96]);
+  for (const input of [new Uint16Array(backing.buffer,2,2),new DataView(backing.buffer,2,4)]) {
+    assert.equal(await storage.put('view',input),true);
+    assert.deepEqual([...(await storage.get('view')).bytes],[0x34,0x12,0xcd,0xab]);
+    assert.equal(storage.totalBytes,4);
+  }
+  backing.fill(0);
+  assert.deepEqual([...(await storage.get('view')).bytes],[0x34,0x12,0xcd,0xab]);
+  await assert.rejects(storage.put('wide',new Uint16Array(3)),/exceeds maxBytes/);
+  assert.equal(storage.totalBytes,4);
+});
+
+await test('#9993: MemoryTilStorage rejects byte buffers before allocating a snapshot', async () => {
+  const Original = globalThis.Uint8Array;
+  const input = new Original(16);
+  const storage = new MemoryTilStorage({maxBytes:4,maxEntries:1});
+  const disabled = new MemoryTilStorage({maxBytes:4,maxEntries:0});
+  let copies=0;
+  globalThis.Uint8Array = new Proxy(Original,{
+    construct(target,args) {
+      if (args[0] instanceof Original) copies++;
+      return Reflect.construct(target,args);
+    }
+  });
+  try {
+    await assert.rejects(storage.put('oversized',input),/exceeds maxBytes/);
+    await assert.rejects(storage.put('oversized-buffer',input.buffer),/exceeds maxBytes/);
+    assert.equal(await disabled.put('disabled',input),false);
+    assert.equal(copies,0);
+    assert.equal(await storage.put('valid',input.subarray(0,4)),true);
+    assert.equal(copies,1);
+  } finally { globalThis.Uint8Array=Original; }
+});
+
+await test('#9993 batch 8: PE alias and platform/runtime fingerprint metadata', () => {
+  assert.equal(fingerprintBinarySdk({platform:'pe'}).platform,'windows');
+  assert.equal(fingerprintBinarySdk({platform:'darwin'}).platform,'macos');
+  assert.equal(fingerprintBinarySdk({platform:'unwind'}).platform,'unknown');
+  for (const [platform,expected] of [['appletvos','tvos'],['appletvsimulator','tvos-simulator'],['watchsimulator','watchos-simulator'],['xrossimulator','visionos-simulator'],['mac-catalyst','mac-catalyst']]) {
+    const result=fingerprintBinarySdk({platform});
+    assert.equal(result.platform,expected);
+    assert.equal(result.libc,'libSystem');
+  }
+  const win=fingerprintBinarySdk({format:'pe',dlls:[{name:'ucrtbase.dll'},'  kernel32.dll  ',null,{}]});
+  assert.deepEqual(win.dylibs,['kernel32.dll','ucrtbase.dll']);
+  assert.equal(win.libc,'ucrt');
+  const android=fingerprintBinarySdk({format:'elf',ptInterp:'/apex/com.android.runtime/bin/linker64',dtNeeded:['libc.so.6']});
+  assert.equal(android.platform,'android');
+  assert.ok(android.hints.includes('bionic'));
+  assert.ok(!android.hints.includes('glibc'));
+});
+
 // 8. SDK Fingerprinting & Deterministic Matching
 // ---------------------------------------------------------------------------
+await test('Swift C exports agree with SDK IR across target architecture aliases (#9993)', () => {
+  for (const [triple, expected] of [
+    ['x86_64h-apple-macosx13.0', CALL_CONV.SYSV_X64_WIN64],
+    ['x86_64-apple-macosx13.0', CALL_CONV.SYSV_X64_WIN64],
+    ['arm64-apple-ios17.0', CALL_CONV.AAPCS64],
+  ]) {
+    const parsed = parseSwiftInterface('// swift-module-flags: -target ' + triple + ' -module-name Example\n@_cdecl("example") public func exported(value: Int) -> Int\n');
+    const fn = parsed.functions.find(entry => entry.cdeclName === 'example');
+    assert.ok(fn);
+    assert.equal(fn.callConv, expected);
+    const ir = swiftInterfaceToSdkIrUnit(parsed);
+    assert.equal(ir.functions.find(entry => entry.name === 'example')?.callConv, expected);
+  }
+});
+
 await test('SDK fingerprinting & matching across iOS, Android NDK, Linux glibc, Unity IL2CPP', () => {
   const catalog = [
     {
@@ -926,6 +1087,276 @@ await test('scripts/build-til-hub.mjs produces deterministic manifest.json & val
     fs.rmSync(tmp1, { recursive: true, force: true });
     fs.rmSync(tmp2, { recursive: true, force: true });
   }
+});
+
+
+await test('#9993 batches 8-9: IndexedDB byte views, committed LRU accounting and deletion results', async () => {
+  const records = new Map();
+  let abortNext = false;
+  const storage = new IndexedDbTilStorage({ maxBytes: 4 });
+  // Deterministic transaction mock. Abort before publishing the working map.
+  storage._open = async () => ({
+    transaction(_name, mode) {
+      const pending = new Map(records);
+      const abort = mode === 'readwrite' && abortNext;
+      if (abort) abortNext = false;
+      const tx = { error: null };
+      let requests = 0;
+      const complete = () => {
+        if (requests !== 0) return;
+        queueMicrotask(() => {
+          if (requests !== 0) return;
+          if (abort) {
+            tx.error = new Error('test transaction aborted');
+            tx.onabort?.();
+          } else {
+            if (mode === 'readwrite') {
+              records.clear();
+              for (const [key, value] of pending) records.set(key, value);
+            }
+            tx.oncomplete?.();
+          }
+        });
+      };
+      const request = (fn) => {
+        requests++;
+        const req = {};
+        queueMicrotask(() => {
+          req.result = fn();
+          req.onsuccess?.();
+          requests--;
+          complete();
+        });
+        return req;
+      };
+      tx.objectStore = () => ({
+        get: key => request(() => pending.get(key)),
+        getAll: () => request(() => [...pending.values()]),
+        put: value => request(() => pending.set(value.key, value)),
+        delete: key => request(() => pending.delete(key)),
+        clear: () => request(() => pending.clear()),
+      });
+      return tx;
+    },
+  });
+  const wideBytes = new Uint8Array([99,98,0x34,0x12,0xcd,0xab,97,96]);
+  for (const input of [new Uint16Array(wideBytes.buffer,2,2),new DataView(wideBytes.buffer,2,4)]) {
+    assert.equal(await storage.put('wide',input),true);
+    assert.deepEqual([...(await storage.get('wide')).bytes],[0x34,0x12,0xcd,0xab]);
+    assert.equal(records.get('wide').size,4);
+  }
+  wideBytes.fill(0);
+  assert.deepEqual([...(await storage.get('wide')).bytes],[0x34,0x12,0xcd,0xab]);
+  await assert.rejects(storage.put('oversize',new Uint16Array(3)),/exceeds maxBytes/);
+  assert.equal(records.has('oversize'),false);
+  assert.equal(await storage.delete('wide'),true);
+  const buffer = new Uint8Array([9, 1, 2, 8]).buffer;
+  records.set('view', { key: 'view', bytes: new DataView(buffer, 1, 2), size: 2, lastAccess: 1 });
+  records.set('invalid', { key: 'invalid', bytes: 'not bytes', size: 0, lastAccess: 0 });
+  assert.deepEqual(Array.from((await storage.get('view')).bytes), [1, 2]);
+  assert.equal(await storage.get('invalid'), null);
+  assert.equal(storage._lastAccessCache.has('invalid'), false);
+  assert.equal(await storage.delete('absent'), false);
+  assert.equal(await storage.delete('invalid'), true);
+  assert.equal(await storage.put('a', new Uint8Array([3, 4])), true);
+  await storage.get('view');
+  assert.equal(await storage.put('b', new Uint8Array([5, 6])), true);
+  assert.equal(records.has('a'), false);
+  assert.equal(storage._lastAccessCache.has('a'), false);
+  assert.equal(records.has('view'), true);
+  const before = [...storage._lastAccessCache.entries()];
+  abortNext = true;
+  await assert.rejects(storage.delete('view'), /aborted/);
+  assert.deepEqual([...storage._lastAccessCache.entries()], before);
+  assert.equal(records.has('view'), true);
+  abortNext = true;
+  await assert.rejects(storage.put('c', new Uint8Array([7, 8])), /aborted/);
+  assert.deepEqual([...storage._lastAccessCache.entries()], before);
+  assert.equal(records.has('c'), false);
+  abortNext = true;
+  await assert.rejects(storage.clear(), /aborted/);
+  assert.deepEqual([...storage._lastAccessCache.entries()], before);
+  assert.equal(records.size, 2);
+  assert.equal(await storage.delete('view'), true);
+  assert.equal(storage._lastAccessCache.has('view'), false);
+  await storage.clear();
+  assert.equal(storage._lastAccessCache.size, 0);
+  assert.equal(records.size, 0);
+});
+
+const tinyPack = name => compileTil1({types:[{name, tid:0x1000, bits:8}]});
+const smallView = (name, tidBase) => new Til1View(tinyPack(name),{tidBase});
+
+await test('#9993 167 replacement, LRU, purge, core and user header pins follow the live type identities', () => {
+  const r = new TilLiteResolver();
+  const a = 0x2000;
+  for (const slot of ['A','B','USER']) {
+    r.mountPack(slot,smallView('old',a));
+    r.mountPack(slot,smallView('new',a+1));
+    assert.equal(r.resolveType(a),null);
+    assert.equal(r.resolveType(a+1)?.name,'new');
+    r.unmountPack(slot);
+    assert.equal(r.resolveType(a+1),null);
+  }
+  r.setUserHeader(smallView('header',a));
+  r.setUserHeader(null);
+  assert.equal(r.resolveType(a),null);
+  for (let i=0;i<7;i++) r.mountPack('overflow',smallView('X'+i,a+i),{packId:'p'+i});
+  assert.equal(r.jsLruPacks.length,6);
+  assert.equal(r.resolveType(a),null,'seventh overflow pack evicts first view including its pins');
+  r.mountPack('overflow',smallView('swap',a+9),{packId:'p1'});
+  assert.equal(r.resolveType(a+1),null);
+  r.unmountPack('p1');
+  assert.equal(r.resolveType(a+9),null);
+  r.setUserHeader(smallView('win',a+2));
+  r.mountPack('B',smallView('shadow',a+2));
+  assert.equal(r.pinnedTypes.get(a+2)?.name,'win');
+  r.purgePacks();
+  assert.equal(r.resolveType(a+2)?.name,'win');
+  assert.equal(r.resolveType(a+3),null);
+  r.mountCore(smallView('old-core',a+3));
+  r.mountCore(smallView('core',a+4));
+  assert.equal(r.resolveType(a+3),null);
+  assert.equal(r.resolveType(a+4)?.name,'core');
+});
+
+await test('#9993 167 signed selector keys preserve a final colon on bare lookup', () => {
+  const r = new TilLiteResolver({coreTilView:{
+    lookupSelector(){return null;},
+    lookupBareSelector(name){return {name};},
+  }});
+  for (const k of ['+Cls:do:','-Cls:do:','*:do:','do:']) assert.equal(r.resolveSelector(k)?.name,'do:');
+});
+
+await test('#9993 168 RAW_ONLY overrides strip flags and selector components are never lost', () => {
+  assert.deepEqual(normalizeSymbolForTil('__f',LOOKUP_FLAG.RAW_ONLY | LOOKUP_FLAG.DEFAULT).candidates,['__f']);
+  assert.ok(normalizeSymbolForTil('__f',LOOKUP_FLAG.DEFAULT).candidates.includes('f'));
+  const r = new TilLiteResolver({coreTilView:{
+    lookupSelector(){return null;},
+    lookupBareSelector(name){return {name};},
+  }});
+  for (const k of ['+Cls:a:b:','-Cls:a:b:','*:a:b:','a:b:']) assert.equal(r.resolveSelector(k)?.name,'a:b:');
+});
+
+await test('#9993 168 range release only removes detached pins in the half-open interval', () => {
+  const r = new TilLiteResolver();
+  for (let tid=0x1fff;tid<=0x2002;tid++) r.pinnedTypes.set(tid,{tid,name:'old'});
+  r.releaseTidRange(0x2000,2);
+  assert.deepEqual([...r.pinnedTypes.keys()],[0x1fff,0x2002]);
+  r.mountPack('A',smallView('live',0x2000));
+  r.releaseTidRange(0x2000,2);
+  assert.equal(r.pinnedTypes.get(0x2000)?.name,'live');
+});
+
+await test('#9993 169 mirror validation and ninth logical slot cannot evict a mounted slot on allocation failure', async () => {
+  for (const host of ['localhost.', 'sub.localhost', '[::1]', '[fc00::1]', '[::ffff:127.0.0.1]']) {
+    assert.equal(validateCommunityMirrorUrl('https://'+host+'/m').ok,false,host);
+  }
+  assert.equal(validateCommunityMirrorUrl('https://til.example.org/m').ok,true);
+  const mgr = new TilPackManager();
+  const raw = tinyPack('Capacity');
+  for (let i=0;i<PACK_LIMITS.MAX_TOTAL_LOGICAL_SLOTS;i++) await mgr.mountPack('p'+i,raw,{cache:false});
+  const before = mgr.getMountedSlots();
+  const count = mgr._evictionLog.length;
+  await assert.rejects(mgr.mountPack('extra',raw,{cache:false}));
+  assert.deepEqual(mgr.getMountedSlots(),before);
+  assert.equal(mgr._evictionLog.length,count);
+});
+
+await test('#9993 170 combined release, serialization and resolver failure keep manager/resolver state coherent', async () => {
+  const r = new TilLiteResolver();
+  const mgr = new TilPackManager({resolver:r});
+  const mounted = await Promise.all(['p','q'].map(id=>mgr.mountPack(id,tinyPack(id),{cache:false})));
+  const [a,b] = mounted.map(x=>x.entry.tidBase);
+  assert.deepEqual(mounted.map(x=>x.slot),['A','B']);
+  assert.notEqual(a,b);
+  assert.equal(mgr.releasePackTidBase('p'),false);
+  const original = r.mountPack;
+  const snapshot = mgr.getMountedSlots();
+  const seq = mgr._accessSeq;
+  r.mountPack = () => {throw new Error('mount rejected');};
+  for (const id of ['q','replace']) {
+    await assert.rejects(mgr.mountPack(id,tinyPack('not-live'),{cache:false}),/mount rejected/);
+    assert.deepEqual(mgr.getMountedSlots(),snapshot);
+    assert.equal(mgr._accessSeq,seq);
+    assert.equal(mgr._evictionLog.length,0);
+    assert.equal(r.resolveType(b)?.name,'q');
+  }
+  r.mountPack = original;
+  const calls=[];
+  r.releaseTidRange = (base,cap)=>calls.push([base,cap]);
+  mgr.unmountSlot('A',{releaseTidBase:true});
+  assert.deepEqual(calls,[[a,PACK_LIMITS.TID_STRIDE_PER_SLOT]]);
+  assert.equal((await mgr.mountPack('p',tinyPack('p2'),{cache:false})).entry.tidBase,a);
+  assert.equal(r.resolveType(a)?.name,'p2');
+});
+
+await test('#9993 170 optional cache failure and mirror classification', async () => {
+  for (const h of ['test.internal','[::]','[fe80::1]','[ff01::1]','100.64.0.1']) {
+    assert.equal(validateCommunityMirrorUrl('https://'+h+'/m').ok,false,h);
+  }
+  const mgr = new TilPackManager({storage:{ async put(){throw Error('no quota');} }});
+  assert.equal((await mgr.mountPack('p',tinyPack('ok'))).slot,'A');
+});
+
+await test('#9993 171 cached raw TIL must match supplied identity, preferring raw over compressed hash', async () => {
+  const storage = new MemoryTilStorage();
+  const raw = tinyPack('cached');
+  const packed = fflate.gzipSync(raw,{mtime:0});
+  const rawHash = sha256HexSync(raw);
+  const gzHash = sha256HexSync(packed);
+  const mgr = new TilPackManager({storage,fflate});
+  await mgr.mountPack('p',packed,{expectedSha256:gzHash,expectedRawSha256:rawHash});
+  mgr.unmountSlot('A');
+  const bad = await mgr.loadPackWithFallback('p',{expectedSha256:sha256HexSync(tinyPack('different'))});
+  assert.equal(bad.mounted,false);
+  assert.equal(bad.source,'core-fallback');
+  assert.equal(mgr.getMountedSlots().A,null);
+  const accepted = await mgr.loadPackWithFallback('p',{expectedSha256:rawHash});
+  assert.equal(accepted.source,'cache-fallback');
+  const dual = await mgr.loadPackWithFallback('p',{expectedSha256:gzHash,expectedRawSha256:rawHash});
+  assert.equal(dual.source,'cache-fallback');
+  assert.equal((await mgr.loadPackWithFallback('p',{expectedSha256:rawHash,expectedRawSha256:gzHash})).mounted,false);
+});
+
+await test('#9993 171 wire-only gzip cache replays the packed identity, then allows raw verification', async () => {
+  const raw=tinyPack('GzipOnly'), packed=fflate.gzipSync(raw,{mtime:0});
+  const mgr = new TilPackManager({fflate});
+  const expectedSha256 = sha256HexSync(packed);
+  await mgr.mountPack('wire',packed,{expectedSha256});
+  mgr.unmountSlot('A');
+  assert.equal((await mgr.loadPackWithFallback('wire',{expectedSha256})).source,'cache-fallback');
+  assert.equal((await mgr.loadPackWithFallback('wire',{expectedRawSha256:sha256HexSync(raw)})).source,'cache-fallback');
+  assert.equal((await mgr.loadPackWithFallback('wire',{expectedSha256:'0'.repeat(64)})).mounted,false);
+});
+
+await test('#9993 170 later mount cannot overtake a delayed cache write; rejected release stays assigned', async () => {
+  const events=[];
+  let open;
+  const gate = new Promise(resolve=>{open=resolve;});
+  const storage={async put(id) {
+    events.push(id);
+    if(id==='a') await gate;
+  }};
+  const resolver = new TilLiteResolver();
+  const mgr=new TilPackManager({storage,resolver});
+  const jobs=['a','b'].map(id=>mgr.mountPack(id,tinyPack(id)));
+  await new Promise(resolve=>setImmediate(resolve));
+  const atGate=events.slice();
+  open();
+  const result=await Promise.all(jobs);
+  assert.deepEqual(atGate,['a']);
+  assert.deepEqual(events,['a','b']);
+  assert.deepEqual(result.map(e=>e.slot),['A','B']);
+  const base=result[0].entry.tidBase;
+  mgr.unmountSlot('A');
+  const release=resolver.releaseTidRange;
+  resolver.releaseTidRange=()=>{throw Error('pinned');};
+  assert.throws(()=>mgr.releasePackTidBase('a'),/pinned/);
+  assert.equal(mgr._assignedTidBaseByPack.get('a'),base);
+  assert.equal(mgr._reclaimableTidBases.has('a'),false);
+  resolver.releaseTidRange=release;
+  assert.equal(mgr.releasePackTidBase('a'),true);
 });
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===`);

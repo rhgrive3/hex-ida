@@ -1018,7 +1018,31 @@ export function buildValues(model, opts) {
         emit(dst, un(w === 32 ? 'bitcast_u32_f32' : 'bitcast_u64_f64', valueOf(srcOp, row, w)));
       } else if (base === 'fmov' && isGpDst && isFpOrVecSrc) {
         const w = (regBits(dstOp) === 32 || regBits(srcOp) === 32) ? 32 : 64;
-        emit(dst, un(w === 32 ? 'bitcast_f32_u32' : 'bitcast_f64_u64', valueOf(srcOp, row, w)));
+        // FMOV after EOR.8B transfers a vector's low integer bits. A
+        // conversion through double would round the bits before the move.
+        let vectorBits = false;
+        if (w === 64 && ((insn.word & 0xfffffc00) >>> 0) === 0x9e660000) {
+          // The loop tail may contain a counter update and a conditional
+          // branch before FMOV. Stop at any other entry or vector write.
+          for (let j = i - 1; j >= Math.max(0, i - 4); --j) {
+            const prev = insns[j];
+            if (joins.has(insns[j + 1].row) || prev.data || prev.isCall || prev.isReturn ||
+                prev.unknownMnemonic || prev.parseError || (prev.isBranch && !prev.isConditional)) break;
+            if (!prev.writes.includes(regKeyOf(srcOp))) continue;
+            vectorBits = prev.mnemonic === 'eor' && ((prev.word & 0xffe0fc00) >>> 0) === 0x2e201c00 &&
+              (prev.word & 31) === ((insn.word >>> 5) & 31);
+            break;
+          }
+        }
+        emit(dst, un(vectorBits ? 'uxt64' : w === 32 ? 'bitcast_f32_u32' : 'bitcast_f64_u64',
+          valueOf(srcOp, row, w)));
+      } else if (dstOp?.k === 'elem' && dstOp.size === 'b' && dstOp.index === 0 &&
+                 isGpSrc && !join &&
+                 (insn.word & 0xfffffc00) === 0x4e011c00 &&
+                 (insns[i - 1]?.word & 0xffffffe0) === 0x6f00e400 &&
+                 (insns[i - 1].word & 31) === (insn.word & 31)) {
+        // INS Vd.B[0], Wn immediately following MOVI Vd.2D, #0.
+        emit(dst, bin('and', valueOf(srcOp, row, 32), constNode(255n), 32));
       } else {
         emit(dst, (txt && !isFpOrVecDst) ? node('str', { addr: txt.addr, text: txt.text }) : valueOf(srcOp, row, bits));
       }
@@ -2039,7 +2063,11 @@ export function render(n, opts) {
   const hardLimit = maxLen || DEFAULT_MAX_RENDER_CHARS;
   const budget = { remaining: Math.max(hardLimit, 256), chars: 0, maxChars: hardLimit, truncated: false };
   const out = emit(n, 0, { ...o, _budget: budget }, 0);
-  if (out.length > hardLimit) return out.slice(0, Math.max(0, hardLimit - 3)) + '...';
+  // PR #9993 B4 / 337: maxLen=1 or 2 must not produce a three-character
+  // ellipsis. Keep the existing marker and prefix at ordinary widths.
+  if (out.length > hardLimit) {
+    return hardLimit < 3 ? '.'.repeat(hardLimit) : out.slice(0, hardLimit - 3) + '...';
+  }
   return out;
 }
 

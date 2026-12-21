@@ -30,7 +30,7 @@ import {
   resolveMainCheckHistory,
 } from '../../tools/validation/red-main-freeze.mjs';
 import { checkOwnerBaselines, ownerForJsPath } from '../../tools/validation/silent-catch-owners.mjs';
-import { classifyResult, isKnownFailingExpired, runRegistry, selectEntries } from '../../tools/validation/run-registry.mjs';
+import { ALLOWED_NODE_FLAGS, checkNeeds, classifyResult, commandForEntry, isKnownFailingExpired, runRegistry, selectEntries } from '../../tools/validation/run-registry.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -747,4 +747,334 @@ test('CI wiring: pr-fast-gate listens to label/edit events and passes --base to 
   const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
   assert.match(fast, /types:\s*\[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\bedited\b/);
   assert.match(fast, /assert-strength\.mjs --base/);
+});
+
+test('WO-2 lane1: nodeFlags allowlist fails closed and userscript-build wiring stays intact', async () => {
+  assert.ok(Array.isArray(ALLOWED_NODE_FLAGS));
+  assert.equal(Object.isFrozen(ALLOWED_NODE_FLAGS), true);
+  assert.ok(ALLOWED_NODE_FLAGS.includes('--experimental-vm-modules'));
+  assert.equal(ALLOWED_NODE_FLAGS.includes('--eval'), false);
+  assert.throws(() => { ALLOWED_NODE_FLAGS.push('--eval'); }, TypeError);
+  assert.deepEqual(
+    commandForEntry({ path: 'tests/auth/worker-entry-harness.mjs', runner: 'node-script', nodeFlags: ['--experimental-vm-modules'] }).args,
+    ['--experimental-vm-modules', 'tests/auth/worker-entry-harness.mjs'],
+  );
+  assert.deepEqual(
+    commandForEntry({ path: 'tests/example.test.mjs', runner: 'node-test', nodeFlags: ['--experimental-vm-modules'] }).args,
+    ['--experimental-vm-modules', '--test', 'tests/example.test.mjs'],
+  );
+  for (const bad of [['--eval'], [], ['--experimental-vm-modules', '--experimental-vm-modules'], '--experimental-vm-modules']) {
+    assert.throws(
+      () => commandForEntry({ path: 'tests/x.mjs', runner: 'node-script', nodeFlags: bad }),
+      /disallowed nodeFlags/,
+    );
+  }
+  assert.throws(
+    () => commandForEntry({ path: 'cpp/tests/x_native.cpp', runner: 'cpp-native', nodeFlags: ['--experimental-vm-modules'] }),
+    /only supported for node runners/,
+  );
+
+  // checkTestRegistry rejects unknown/duplicate/empty/non-array/non-node nodeFlags,
+  // and runRegistry({ batch: true }) preserves nodeFlags instead of batching them away.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-nodeflags-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'tests/registry'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'tests/sample.test.mjs'), 'import assert from "node:assert"; assert.ok(true);\n');
+    const writeReg = (tests) => fs.writeFileSync(
+      path.join(tmp, 'tests/registry/test.json'),
+      JSON.stringify({ owner: 'TEST', tests }),
+    );
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: ['--eval'] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, false);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /disallowed nodeFlags/);
+
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: ['--experimental-vm-modules', '--experimental-vm-modules'] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, false);
+
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: [] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, false);
+
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'cpp-native', lane: 'cpp-native', nodeFlags: ['--experimental-vm-modules'] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, false);
+
+    writeReg([{ path: 'tests/sample.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: ['--experimental-vm-modules'] }]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+
+    // Force real chunking (2 plain files in 1 chunk) and verify nodeFlags entry stays unbatched with flag preserved.
+    fs.writeFileSync(
+      path.join(tmp, 'tests/flag.test.mjs'),
+      'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("flag", () => { assert.ok(process.execArgv.includes("--experimental-vm-modules")); });\n',
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'tests/plain.test.mjs'),
+      'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("plain", () => { assert.ok(true); });\n',
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'tests/plain2.test.mjs'),
+      'import assert from "node:assert/strict";\nimport test from "node:test";\ntest("plain2", () => { assert.ok(true); });\n',
+    );
+    writeReg([
+      { path: 'tests/flag.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: ['--experimental-vm-modules'] },
+      { path: 'tests/plain.test.mjs', runner: 'node-test', lane: 'pr-fast' },
+      { path: 'tests/plain2.test.mjs', runner: 'node-test', lane: 'pr-fast' },
+    ]);
+    const prevTestCtx = process.env.NODE_TEST_CONTEXT;
+    delete process.env.NODE_TEST_CONTEXT;
+    let runRes;
+    let badRun;
+    try {
+      runRes = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', batch: true, batchChunkFiles: 2, jobs: 1, timeoutMs: 15_000 });
+      assert.equal(runRes.failed, 0);
+      assert.equal(runRes.passed, 3);
+      assert.ok(runRes.batching.chunks >= 1, `expected batching chunk, got ${JSON.stringify(runRes.batching)}`);
+      assert.equal(runRes.batching.batchedPass, 2);
+      assert.equal(runRes.batching.rerun, 0);
+
+      // Invalid nodeFlags (e.g. []) must be excluded from batching and fail its entry without aborting the lane.
+      writeReg([
+        { path: 'tests/plain.test.mjs', runner: 'node-test', lane: 'pr-fast', nodeFlags: [] },
+        { path: 'tests/plain2.test.mjs', runner: 'node-test', lane: 'pr-fast' },
+      ]);
+      badRun = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', batch: true, batchChunkFiles: 2, jobs: 1, timeoutMs: 15_000 });
+    } finally {
+      if (prevTestCtx === undefined) delete process.env.NODE_TEST_CONTEXT;
+      else process.env.NODE_TEST_CONTEXT = prevTestCtx;
+    }
+    assert.equal(badRun.failed, 1);
+    assert.equal(badRun.passed, 1);
+    assert.match(badRun.details.find((d) => d.path === 'tests/plain.test.mjs')?.reason || '', /disallowed nodeFlags/);
+
+    // userscript-build checkNeeds fails closed until both build outputs exist.
+    assert.deepEqual(checkNeeds(['userscript-build'], tmp), { ok: false, reason: 'SKIP[needs:userscript-build]' });
+    fs.mkdirSync(path.join(tmp, '.runtime-build'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, '.runtime-build/runtime-secrets.js'), '');
+    assert.deepEqual(checkNeeds(['userscript-build'], tmp), { ok: false, reason: 'SKIP[needs:userscript-build]' });
+    fs.writeFileSync(path.join(tmp, '.runtime-build/standard-runtime.metafile.json'), '{}');
+    assert.deepEqual(checkNeeds(['userscript-build'], tmp), { ok: true, reason: null });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const hostWf = fs.readFileSync(new URL('../../.github/workflows/userscript-host.yml', import.meta.url), 'utf8');
+  const buildIdx = hostWf.indexOf('npm run userscript:build');
+  const hostIdx = hostWf.indexOf('node tests/userscript-host.mjs');
+  const acceptIdx = hostWf.indexOf('node tests/auth/build-acceptance.mjs');
+  assert.ok(buildIdx >= 0 && hostIdx > buildIdx && acceptIdx > buildIdx, 'userscript:build must run before userscript-host.mjs and build-acceptance.mjs');
+
+  const prSection = hostWf.slice(hostWf.indexOf('  pull_request:'), hostWf.indexOf('  push:'));
+  const pushSection = hostWf.slice(hostWf.indexOf('  push:'), hostWf.indexOf('  workflow_dispatch:'));
+  for (const requiredPath of [
+    "'js/auth/**'",
+    "'scripts/auth-build-policy.mjs'",
+    "'scripts/userscript-publication.mjs'",
+    "'tests/auth/build-acceptance.mjs'",
+    "'tests/userscript-host.mjs'",
+  ]) {
+    assert.ok(prSection.includes(requiredPath), `pull_request.paths missing ${requiredPath}`);
+    assert.ok(pushSection.includes(requiredPath), `push.paths missing ${requiredPath}`);
+  }
+});
+
+test('WO-2 lane1: suiteHost validation fails closed and preserves expired knownFailing checks', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-suitehost-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'tests/registry'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'tests/group'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'tests/group/host.mjs'), '// host\nawait import(\'./sub.test.mjs\');\n');
+    fs.writeFileSync(path.join(tmp, 'tests/group/sub.test.mjs'), 'import assert from "node:assert"; assert.ok(true);\n');
+    fs.writeFileSync(path.join(tmp, 'tests/group/other.mjs'), '// import("./sub.test.mjs");\n');
+    fs.writeFileSync(path.join(tmp, 'tests/other.mjs'), 'await import("./group/sub.test.mjs");\n');
+    const writeReg = (tests) => fs.writeFileSync(
+      path.join(tmp, 'tests/registry/test.json'),
+      JSON.stringify({ owner: 'TEST', tests }),
+    );
+
+    // Reject commented-out fake import and string-literal spoofed import
+    writeReg([
+      { path: 'tests/group/other.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/other.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /does not import/);
+
+    fs.writeFileSync(path.join(tmp, 'tests/group/spoof.mjs'), 'const s = "from \'./sub.test.mjs\'";\nconst t = `import("./sub.test.mjs")`;\nconsole.log(s, t);\n');
+    writeReg([
+      { path: 'tests/group/spoof.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/spoof.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /does not import/);
+
+    // Three separate ASI statements are not an import declaration.
+    const spoof = path.join(tmp, 'tests/group/spoof.mjs');
+    fs.writeFileSync(spoof, "const foo = 1, from = 1; foo\nfrom\n'./sub.test.mjs';");
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /does not import/);
+    fs.writeFileSync(spoof, "export * from './sub.test.mjs';");
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+    fs.writeFileSync(spoof, "import './sub.test.mjs'; const =");
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /cannot parse/);
+
+    // Accept real bare side-effect import even after a string containing // or /*
+    fs.writeFileSync(path.join(tmp, 'tests/group/bare.mjs'), 'const u = "https://example.com/*x*/";\nimport "./sub.test.mjs";\nconsole.log(u);\n');
+    writeReg([
+      { path: 'tests/group/bare.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/bare.mjs' },
+    ]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+
+    // Accept real imports after regex literals containing quotes/char classes or division operators
+    fs.writeFileSync(
+      path.join(tmp, 'tests/group/regexhost.mjs'),
+      'const q = /"/.test("x");\nconst cc = /[\\/\x27"]/.test("y");\nlet count = 6;\nconst obj = { n: 4 };\nconst ratio = count++ / 2; // Don\'t round.\nconst propRatio = obj.n / 2; // Don\'t drop.\nconst numRatio = 10 / 2;\nawait import("./sub.test.mjs");\nconsole.log(q, cc, ratio, propRatio, numRatio);\n',
+    );
+    writeReg([
+      { path: 'tests/group/regexhost.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/regexhost.mjs' },
+    ]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+
+    // Reject knownFailing host and mismatched needs
+    writeReg([
+      {
+        path: 'tests/group/host.mjs',
+        runner: 'node-script',
+        lane: 'pr-fast',
+        knownFailing: { reason: 'broken host', owner: 'TEST', expires: '2099-01-01' },
+      },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /cannot be marked knownFailing/);
+
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast', needs: ['clang'] },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /needs must match/);
+
+    // Reject cross-directory host
+    writeReg([
+      { path: 'tests/other.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/other.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /same directory/);
+
+    // Reject lane mismatch
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-full' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /must match/);
+
+    // Reject unregistered host
+    writeReg([
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /must exist and be registered/);
+
+    // Reject self-reference and non-node-script runner
+    writeReg([
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/sub.test.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /different/);
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-test', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /only supported for runner/);
+
+    // Reject chained suiteHost
+    fs.writeFileSync(path.join(tmp, 'tests/group/leaf.mjs'), 'await import("./host.mjs");\n');
+    writeReg([
+      { path: 'tests/group/leaf.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/leaf.mjs' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.match(checkTestRegistry({ repoRoot: tmp }).invalidEntries.join('\n'), /cannot chain/);
+
+    // Valid suiteHost passes checkTestRegistry and skips sub-module while running host.
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast' },
+      { path: 'tests/group/sub.test.mjs', runner: 'node-script', lane: 'pr-fast', suiteHost: 'tests/group/host.mjs' },
+    ]);
+    assert.equal(checkTestRegistry({ repoRoot: tmp }).ok, true);
+    const runRes = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', jobs: 1, timeoutMs: 15_000 });
+    assert.equal(runRes.failed, 0);
+    assert.equal(runRes.passed, 1);
+    assert.equal(runRes.skipped, 1);
+    assert.equal(runRes.details.find((d) => d.path === 'tests/group/sub.test.mjs')?.reason, 'SKIP[suiteHost:tests/group/host.mjs]');
+
+    // Expired knownFailing must still fail even when suiteHost is set.
+    writeReg([
+      { path: 'tests/group/host.mjs', runner: 'node-script', lane: 'pr-fast' },
+      {
+        path: 'tests/group/sub.test.mjs',
+        runner: 'node-script',
+        lane: 'pr-fast',
+        suiteHost: 'tests/group/host.mjs',
+        knownFailing: { reason: 'old', owner: 'TEST', expires: '2020-01-01' },
+      },
+    ]);
+    const expRes = await runRegistry({ repoRoot: tmp, lane: 'pr-fast', jobs: 1, timeoutMs: 15_000 });
+    assert.equal(expRes.expiredKnownFailing, 1);
+    assert.equal(expRes.failed, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('registry keeps A7 on clean source at the projected commit and rejects stale checkouts', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'registry-a7-'));
+  const repoRoot = path.join(root, 'shard');
+  const sourceRoot = path.join(root, 'source');
+  const proofs = ['tests/stage2/a7-cross-target-real-fixtures.test.mjs', 'tests/stage2/a7-lldb-real-fixture.test.mjs'];
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  try {
+    fs.mkdirSync(path.join(repoRoot, 'tests/stage2'), { recursive: true });
+    git('init', '-q');
+    git('config', 'user.name', 'registry test');
+    git('config', 'user.email', 'registry@example.invalid');
+    const check = (projected) => `import fs from 'node:fs'; process.exitCode = Number(fs.existsSync('projection') !== ${projected});`;
+    for (const proof of proofs) fs.writeFileSync(path.join(repoRoot, proof), check(false));
+    fs.writeFileSync(path.join(repoRoot, 'ordinary.mjs'), check(true));
+    git('add', '.');
+    git('commit', '-qm', 'source');
+    git('worktree', 'add', '--detach', sourceRoot, 'HEAD');
+    fs.writeFileSync(path.join(repoRoot, 'projection'), 'ephemeral');
+    const registries = [{ tests: [...proofs, 'ordinary.mjs'].map((p) => ({ path: p, runner: 'node-script', lane: 'pr-fast' })) }];
+    const run = () => runRegistry({ repoRoot, sourceRoot, registries, lane: 'pr-fast' });
+    assert.equal((await run()).passed, 3);
+    git('add', 'projection');
+    git('commit', '-qm', 'different head');
+    const stale = await run();
+    assert.equal(stale.failed, 2);
+    for (const proof of proofs) assert.match(stale.details.find((d) => d.path === proof).reason, /HEAD differs/);
+    fs.rmSync(sourceRoot, { recursive: true });
+    assert.equal((await run()).failed, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+  const fast = fs.readFileSync(new URL('../../.github/workflows/pr-fast-gate.yml', import.meta.url), 'utf8');
+  assert.match(fast, /llvm-18 lldb-18 qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross/);
+  assert.match(fast, /git worktree add --detach "\$source_root" HEAD[\s\S]*HEX_REGISTRY_SOURCE_ROOT=[\s\S]*Restore exact-head ephemeral registry projection/);
+  assert.match(fast, /qemu-aarch64 -L \/usr\/aarch64-linux-gnu/);
+});
+
+test('#10079: WO-3 self-test arguments reach the two real merge scripts', () => {
+  const registry = JSON.parse(fs.readFileSync(new URL('../registry/wo3.json', import.meta.url), 'utf8'));
+  for (const file of ['tests/accuracy-merge.mjs', 'tests/accuracy-pseudoc-shard-merge.mjs']) {
+    const entry = registry.tests.find(e => e.path === file);
+    assert.equal(entry.lane, 'pr-full');
+    assert.equal(entry.knownFailing, undefined);
+    const { cmd, args } = commandForEntry(entry);
+    assert.deepEqual(args, [file, '--self-test']);
+    const result = spawnSync(cmd, args, { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /regression passed/);
+    for (const invalid of [[], '--self-test', ['--help'], ['--self-test', '--self-test'], ['--self-test', 'extra']]) {
+      assert.throws(() => commandForEntry({ ...entry, args: invalid }), /script arguments/);
+    }
+    assert.throws(() => commandForEntry({ ...entry, runner: 'node-test' }), /script arguments/);
+    assert.throws(() => commandForEntry({ ...entry, path: 'tests/other.mjs' }), /script arguments/);
+  }
 });

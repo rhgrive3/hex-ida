@@ -479,8 +479,11 @@
             info.diagnostics.push(segname + ': section table exceeds command');
             break;
           }
+          const maxDomain = wide ? MAX_U64 : 0x100000000n;
+          const effectiveSliceLimit = (!is64 && sliceSize > 0x100000000n) ? 0x100000000n : sliceSize;
+          if (!is64 && sliceSize > 0x100000000n) { info.truncated = true; info.diagnostics.push('32-bit Mach-O slice exceeds 4 GiB'); }
           const fileEnd=fileoff+filesize, vmEnd=vmaddr+vmsize;
-          const validMapping = filesize <= vmsize && fileoff <= sliceSize && fileEnd >= fileoff && fileEnd <= MAX_U64 && fileEnd <= sliceSize && vmEnd >= vmaddr && vmEnd <= MAX_U64;
+          const validMapping = (wide === is64) && filesize <= vmsize && fileoff <= effectiveSliceLimit && fileEnd >= fileoff && fileEnd <= maxDomain && fileEnd <= effectiveSliceLimit && vmEnd >= vmaddr && vmEnd <= maxDomain;
           if (!validMapping) { info.truncated = true; info.diagnostics.push(segname + ': invalid segment file/VM range'); }
           const seg={name:segname,vmaddr,vmsize,fileoff,filesize,maxprot,initprot,nsects,flags:segflags,sections:[],validMapping};
           for (let si=0; si<nsects; si++) {
@@ -506,8 +509,8 @@
             const vmExec=!!(initprot&4);
             const codeSection=!!(sflags&(S_ATTR_PURE_INSTRUCTIONS|S_ATTR_SOME_INSTRUCTIONS))||type===S_SYMBOL_STUBS;
             const secEnd=addr+size, secFileEnd=offset+size;
-            const vmInside=addr>=vmaddr && secEnd>=addr && secEnd<=MAX_U64 && secEnd<=vmEnd;
-            const fileInside=zerofill || (offset>=fileoff && secFileEnd>=offset && secFileEnd<=MAX_U64 && secFileEnd<=fileEnd && secFileEnd<=sliceSize);
+            const vmInside=addr>=vmaddr && secEnd>=addr && secEnd<=maxDomain && secEnd<=vmEnd;
+            const fileInside=zerofill || (offset>=fileoff && secFileEnd>=offset && secFileEnd<=maxDomain && secFileEnd<=fileEnd && secFileEnd<=effectiveSliceLimit);
             const valid=validMapping && vmInside && fileInside;
             if (!valid) { info.truncated = true; info.diagnostics.push((ssegname||segname)+','+sectname+': section outside parent/slice range'); }
             seg.sections.push({name:sectname,segment:ssegname||segname,addr,size,offset,align,reloff,nreloc,flags:sflags,type,reserved1,reserved2,
@@ -986,15 +989,18 @@
       const cached = pageCache.get(pageOff);
       if (cached) return cached;
       const rec = { kind: dv.getUint32(pageOff, true), rel: [] };
-      pageCache.set(pageOff, rec);
       const pageEnd = Math.min(buf.length, pageOff + 0x1000);
+      let pageComplete = true;
       if (rec.kind === 2) {                                    // そのまま並んでいる形
         const entryOff = dv.getUint16(pageOff + 4, true);
         const count = dv.getUint16(pageOff + 6, true);
         for (let k = 0; k < count; k++) {
           const p = pageOff + entryOff + k * 8;
           if (p + 8 > pageEnd) break;
-          if ((dv.getUint32(p + 4, true) & 0x80000000) !== 0) continue; // UNWIND_IS_NOT_FUNCTION_START
+          if ((dv.getUint32(p + 4, true) & 0x80000000) !== 0) {
+            if (!chargeWork()) { pageComplete = false; break; }
+            continue; // UNWIND_IS_NOT_FUNCTION_START
+          }
           rec.rel.push(BigInt(dv.getUint32(p, true)));         // 画像相対、行 base 不要
         }
       } else if (rec.kind === 3) {                             // 圧縮された形
@@ -1015,25 +1021,33 @@
             const ep = pageOff + encodingsOff + (encIdx - commonCount) * 4;
             if (ep + 4 <= pageEnd) enc = dv.getUint32(ep, true);
           }
-          if ((enc & 0x80000000) !== 0) continue;              // UNWIND_IS_NOT_FUNCTION_START
+          if ((enc & 0x80000000) !== 0) {
+            if (!chargeWork()) { pageComplete = false; break; }
+            continue;              // UNWIND_IS_NOT_FUNCTION_START
+          }
           rec.rel.push(BigInt(entry & 0x00ffffff));            // 行 funcOffset を後で加算
         }
       }
+      if (pageComplete) pageCache.set(pageOff, rec);
       return rec;
     };
 
+    const maxUnwindAddr = options.bits === 32 ? 0xffffffffn : MAX_U64;
     const seen = new Set();
     for (let i = 0; i < indexCount; i++) {
       const e = indexOff + i * 12;
       const funcOffset = dv.getUint32(e, true);
       const pageOff = dv.getUint32(e + 4, true);
-      if (!pageOff || pageOff + 8 > buf.length) continue;      // 最後の番人の行
+      if (!pageOff || pageOff + 8 > buf.length) { if (!chargeWork()) break; continue; }      // 最後の番人の行
       const rec = decodePage(pageOff);
+      if (out.truncated) break;
+      if (rec.rel.length === 0) { if (!chargeWork()) break; continue; }
       const base = rec.kind === 3 ? BigInt(funcOffset) : 0n;
       for (const rel of rec.rel) {
         if (out.length >= resultLimit) { markTruncated(out, 'result-limit'); break; }
         if (!chargeWork()) break;
         const value = imageBase + base + rel;
+        if (value < 0n || value > maxUnwindAddr) continue;
         if (seen.has(value)) continue;                         // 関数先頭は一意
         seen.add(value);
         out.push(value);
@@ -1082,19 +1096,26 @@
      * tableOff) map injectively onto (functionStart, lsda) for a fixed base, so
      * adjacent-after-sort dedup is equivalent to the old global key Set.
      */
+    const maxLsdaAddr = options.bits === 32 ? 0xffffffffn : MAX_U64;
     for (let i = 0; i + 1 < indexCount; i++) {
       const p = indexOff + i * 12;
       const q = p + 12;
       const lsdaOff = dv.getUint32(p + 8, true);
       const nextLsdaOff = dv.getUint32(q + 8, true);
-      if (!lsdaOff || !nextLsdaOff || nextLsdaOff < lsdaOff || nextLsdaOff > buf.length) continue;
+      if (!lsdaOff || !nextLsdaOff || nextLsdaOff < lsdaOff || nextLsdaOff > buf.length || lsdaOff + 8 > nextLsdaOff) {
+        if (!chargeWork()) break;
+        continue;
+      }
       for (let x = lsdaOff; x + 8 <= nextLsdaOff; x += 8) {
         if (out.length >= resultLimit) { markTruncated(out, 'result-limit'); break; }
         if (!chargeWork()) break;
         const fnOff = dv.getUint32(x, true);
         const tableOff = dv.getUint32(x + 4, true);
         if (!tableOff) continue;
-        out.push({ functionStart: base + BigInt(fnOff), lsda: base + BigInt(tableOff) });
+        const functionStart = base + BigInt(fnOff);
+        const lsda = base + BigInt(tableOff);
+        if (functionStart < 0n || functionStart > maxLsdaAddr || lsda < 0n || lsda > maxLsdaAddr) continue;
+        out.push({ functionStart, lsda });
       }
       if (out.truncated) break;
     }
@@ -1189,10 +1210,14 @@
       }
       if (!parsed) continue;
       const lpBase = parsed.explicitLpBase != null ? parsed.explicitLpBase : e.functionStart;
+      if (lpBase == null || lpBase < 0n || lpBase > MAX_U64) continue;
       for (const rawOffset of parsed.offsets) {
         workUnits++;
         if (out.size >= maxLandingPads || workUnits >= maxWork) break;
-        out.add(lpBase + rawOffset);
+        if (rawOffset < 0n) continue;
+        const lpAddr = lpBase + rawOffset;
+        if (lpAddr < 0n || lpAddr > MAX_U64) continue;
+        out.add(lpAddr);
       }
     }
     return Array.from(out).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -1497,6 +1522,11 @@
   const OBJC_REGION_INDEX_CACHE = new WeakMap();
 
   function objcRegionIndex(regions) {
+    if (regions && typeof regions === 'object' && !Array.isArray(regions)
+      && Array.isArray(regions.exec) && Array.isArray(regions.selrefs)
+      && Array.isArray(regions.selectorText) && Array.isArray(regions.typeText)) {
+      return regions;
+    }
     if (!Array.isArray(regions)) regions = [];
     const cached = OBJC_REGION_INDEX_CACHE.get(regions);
     if (cached) return cached;
@@ -1663,7 +1693,7 @@
       for (const sec of seg.sections) {
         if (sec.validMapping === false) continue;
         if (!sec.stubs && !sec.pointers) continue;
-        const entSize = sec.stubs ? (sec.reserved2 || 12) : pointerSize;
+        const entSize = sec.stubs ? sec.reserved2 : pointerSize;
         if (!Number.isSafeInteger(entSize) || entSize <= 0) continue;
         if (!Number.isSafeInteger(sec.reserved1) || sec.reserved1 < 0 || sec.reserved1 >= total) continue;
         const remaining = total - sec.reserved1;

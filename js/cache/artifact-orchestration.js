@@ -272,7 +272,14 @@ function tryEncodeInternedProvenance(input, i, active, references, encode) {
     rawIndices[k] = idx;
   }
   if (uniqueValues.length === 0) return null;
-  const encodedTable = uniqueValues.map((entry) => encode(entry));
+  // Clone template objects before encoding so interning never mutates/pollutes the shared `references` map.
+  const encodedTable = uniqueValues.map((entry) => {
+    if (entry === null) return encode(null);
+    const clone = Object.getPrototypeOf(entry) === null
+      ? Object.assign(Object.create(null), entry)
+      : { ...entry };
+    return encode(clone);
+  });
   const width = uniqueValues.length <= 256 ? 1 : 2;
   const indexBuf = new ArrayBuffer(n * width);
   if (width === 1) {

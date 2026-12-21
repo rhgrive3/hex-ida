@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { extractFunctionPrototypes } from '../js/analysis/debug/dwarf.js';
 import { mergeMachOAnalysisResults } from '../js/macho-analysis-merge.js';
 import { SymbolIndex } from '../js/symbols.js';
 import { captureAppAnalysisState, applyAppAnalysisState } from '../js/cache/analysis-resume.js';
@@ -492,3 +493,106 @@ test('7. tools-base.js showNotes subscribes to notes, unsubscribes on close, and
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(unsubscribeCalls, 2, 'showNotes must unsubscribe when parent sheet closes');
 }));
+
+// REG-DWARF-ARM64-RET-X0: the metadata must prove a complete direct C
+// formal parameter (DW_OP_reg0 for the whole function), not a late/partial
+// location or a coincidentally compatible type spelling.
+test('RET X30 DWARF witness rejects unbound and inexact parameter evidence', () => {
+  const unit = { start: 0, version: 4, addressSize: 8 };
+  const attr = (value, form) => ({ value, form });
+  const localType = attr(40, 0x13); // ref4
+  const root = {
+    offset: 1, tag: 0x11, unit, complete: true,
+    attributes: new Map([[0x13, attr(0x1d, 0x05)]]), // C11
+  };
+  const make = ({ form = 0x18, location = Uint8Array.of(0x50), bytes = 4,
+                  prototyped = true, convention = null, complete = true, childrenComplete = true } = {}) => {
+    const fn = {
+      offset: 10, tag: 0x2e, unit, complete: true, childrenComplete, children: [20], parent: 1,
+      attributes: new Map([
+        [0x03, attr('pass', 0x08)], [0x11, attr(0x4000n, 0x01)],
+        [0x12, attr(bytes, 0x06)], [0x49, localType], [0x27, attr(prototyped, 0x0c)],
+      ]),
+    };
+    if (convention != null) fn.attributes.set(0x36, attr(convention, 0x0b));
+    const arg = {
+      offset: 20, tag: 0x05, unit, complete, parent: 10,
+      attributes: new Map([[0x03, attr('x', 0x08)], [0x49, localType], [0x02, attr(location, form)]]),
+    };
+    const base = {
+      offset: 40, tag: 0x24, unit, complete: true,
+      attributes: new Map([[0x03, attr('short', 0x08)], [0x0b, attr(2, 0x0b)], [0x3e, attr(5, 0x0b)]]),
+    };
+    const dies = new Map([root, fn, arg, base].map(node => [node.offset, node]));
+    return extractFunctionPrototypes({ dies })['16384']?.dwarfRetX0;
+  };
+  assert.deepEqual(make(), { address: '16384', type: 'short', paramName: 'x' });
+  for (const option of [
+    { location: Uint8Array.of(0x51) },             // X1
+    { location: Uint8Array.of(0x50, 0x93, 2) },   // register piece
+    { form: 0x22, location: 0 },                  // location-list index, not an entry binding
+    { form: 0x17, location: 0 },                  // section offset
+    { bytes: 8 }, { childrenComplete: false }, { prototyped: false }, { convention: 3 }, { complete: false },
+  ]) assert.equal(make(option), undefined, JSON.stringify(option));
+});
+
+// Generated from ordinary C, clang-19 --target=aarch64-linux-gnu -std=c11
+// -ffreestanding -O2 -g -fno-asynchronous-unwind-tables -fdebug-prefix-map=<dir>=.,
+// then ld.lld-19 -e blank. Source, no hand-authored debug annotations:
+// short proven_short(short x) { return x; }
+// signed char proven_schar(signed char x) { return x; }
+// unsigned char proven_uchar(unsigned char x) { return x; }
+// int proven_int(int x) { return x; }
+// short mismatch(int x) { return x; }
+// short multiple(short x, short y) { (void)y; return x; }
+// float fp(float x) { return x; }
+// short changed(short x) { return x+1; }
+// void blank(void) {}
+test('RET X30 DWARF witness restores raw native C in the product query only when proved', async () => {
+  const { createMcpServer } = await import('../scripts/hex-ida-mcp.mjs');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { gunzipSync } = await import('node:zlib');
+  const { createHash } = await import('node:crypto');
+  const bytes = gunzipSync(Buffer.from(
+    'H4sIAAAAAAACA61WzWskVRCv11+Zj3xNsku+dpPOOsNGdzNmcGXjrq45RHGTwM6CouAhzEfPpMlMT5zuxKysLAjCIgqCCB6EFUT0L9CTIHjyoN48CIIX73rysIe1+r16PdNv0hkFi9Srql9Vzat+Xa/S917YeVFjDCRp8A2E1iZb5vYG4a+loxDE1sHAdQLGwELb6IvbADsmfydcyhRJRnk9smPSppLsqDQWrWbMvxyTKxS9AvG8238EdQv+O32n7/6SxPgAOanP87pS0XMZ52xWNuy88TkrPwCWY4XCtKkXujOTMwuF3MKU5c+8z2bwvIsstDZm35rTC9ey17MX525OPz8HoJugzQro5jT+HpoXeqZZBDUtTLLyoBduZLNZrOA8CytiKXEG50njr3iFXsQot8JyWUcHNooZOivnhAYaEx7ceVJ6uAaaJjwjoJ+RHq6BpgtPGoxZ6eEaaIbwZMGM9jGFxxSeUbAiD2m3p4QGmiVixmDkXOjRPtzICRW0kRR3TUAqDMV3IhQwUyJnEtKWYWqWZTErlWJWxjSscaymTK20hfwV8jjyZHhwyFeR28gfIT9G51ZCvoP8HnJ4wO8gfxZeFeSnke8jH3Q7R46363oBNA6gKG1/r9MNQKyHnu82Padu1/YqXQgjj6MwDlVbFW8fNp2qW/HsGhpN+8jp+m7Hs0vPFEvFq/bKU5eqpceh/3fart+uBLU9aLQ6lQDrbB+2Aveg5cjfPuRhuHhNpw5dJ1itul7d9ZrFGuxQ88pLlJeXieRlkmskr5BcJ/ksSTk0YMf19p3uNZseYmdnk0r/N4/F6QzyIyQjvFN3F0eXoIf333dDwfMJ+EoCfjkBX0vAryTg6wm4PJqUgm8q8cf0CsLGY4w9HB8LBRPzC5UlPsZ0tqRNmItMC435L9q/7X16/YfF70vGtz/9+LcB5lIG0po8GmZeymybTyLPZbZxXUU+i3wBed7aMqetzDZeZMaKSjucRmK+/fVIxSfIKzeXNEUjR6WzfNUH8NnYqfRoga/mAL7IV4tf4n4SVYwMxOdjb6NHF/maHsCf4GtmAF/la3YAX+PPzAb68znC1f7cIlztz1cJV/uzSrjan/uEq/0ZEK7255uEq/15j3C1P6EYOMcBFOtO9bC52+rUWq4f+NKuVKtd50hartfoSN0PurudRsN3esEIRXn1Ouq1TrvteNGPN7qVthPt5HoxXWT7d9pBpYpyD02hCal0cv4Y8vXT/mLzOTaFY2Ozb6xHgzYasDjo5VgVo/v/ILr5YIH6naN+38CJN2Yk+vKJ00us/96A8pXUo5mE/Abr9dVp+YWE/F8JXGan55cS8h/SKHl5yP6bhK0p+C0aOV8n5Et5K2F/kw66PGT/1xP2f4XybwzZv56w/yeU/6eCqxPtjYT8+zRC7w6p/+2E+g1qyMkh9X9w4tTH+S7zyRl+dI311T9L8uMT/ztg31Pgl0Pqf5CQ/zPlvzsk/x//hJV1GA0AAA==', 'base64'), { maxOutputLength: 3352 });
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), 'ce8414f2c8cd4eb2c797a24c1a82e02ed99d39ab2d7925d72234338c471ae184');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hex-ret-x0-dwarf-'));
+  const mcp = createMcpServer({ rootDir: dir });
+  let id = 0;
+  const call = async (name, args) => {
+    const result = await mcp.handleJsonRpc({
+      jsonrpc: '2.0', method: 'tools/call', id: ++id, params: { name, arguments: args },
+    });
+    assert.equal(Boolean(result.result?.isError), false, result.result?.content?.[0]?.text);
+    return JSON.parse(result.result.content[0].text);
+  };
+  try {
+    fs.writeFileSync(path.join(dir, 'typed'), bytes);
+    const untyped = Buffer.from(bytes);
+    const marker = untyped.indexOf(Buffer.from('.debug_info\0'));
+    assert.ok(marker > 0);
+    untyped[marker] = 'x'.charCodeAt(0); // do not expose that debug section
+    fs.writeFileSync(path.join(dir, 'untyped'), untyped);
+    await call('open_binary', { path: 'typed' });
+    for (const name of ['proven_short', 'proven_schar', 'proven_uchar', 'proven_int']) {
+      const result = await call('decompile_function', { path: 'typed', name, style: 'raw' });
+      assert.match(result.code, /\breturn x;/, result.code);
+    }
+    const narrow = await call('decompile_function', { path: 'typed', name: 'mismatch', style: 'ida' });
+    assert.match(narrow.code, /short mismatch[(]int x[)][^}]*return x;/, narrow.code);
+    for (const name of ['mismatch', 'multiple', 'fp', 'changed', 'blank']) {
+      const result = await call('decompile_function', { path: 'typed', name, style: 'raw' });
+      assert.doesNotMatch(result.code, /\breturn x;/, result.code);
+    }
+    const proven = await call('decompile_function', { path: 'typed', name: 'proven_short', style: 'raw' });
+    assert.match(proven.code, /short proven_short\((?:short|int16_t) x\)/, proven.code);
+    await call('open_binary', { path: 'untyped' });
+    const stripped = await call('decompile_function', { path: 'untyped', name: 'proven_short', style: 'raw' });
+    assert.doesNotMatch(stripped.code, /\breturn x;/, stripped.code);
+  } finally {
+    await mcp.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

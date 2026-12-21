@@ -1,7 +1,9 @@
 #include "decompiler/ir/ir_decompile.hpp"
+#include "decompiler/ir/arm64_dispatch.hpp"
 
 #include "decompiler/ir/ir_call_abi.hpp"
 #include "decompiler/ir/ir_ctype_bridge.hpp"
+#include "decompiler/ir/ir_objc_swift.hpp"
 
 namespace hex::decompiler::ir {
 
@@ -14,6 +16,1255 @@ static constexpr uint32_t kMaxAstWalkDepth = 128u;
 // FPSR is S3_3_C4_C4_1. Match only these registers, not generic system ops.
 static constexpr uint64_t kSysRegFpcr = 0xda20u;
 static constexpr uint64_t kSysRegFpsr = 0xda21u;
+
+// #10016, test_joined_call_results_q_copy and test_joined_checked_x1_pair.
+// The frame planner must mirror each live definition to its result register.
+struct JoinedReturnWrites {
+  uint64_t physical_error_test = 0u;
+  bool tagged_x0 = false;
+  uint64_t saved_error_call = 0u;
+  bool nullable_global = false;
+  bool scalar_bank = false;
+  uint32_t paired_x1 = kNoVal;
+  uint32_t updated_x0 = kNoVal;
+  uint32_t restore_x1_call = kNoVal;
+  uint32_t stack_q = kNoVal;
+  uint32_t nullable_x0 = kNoVal;
+  uint32_t copy_cursor = kNoVal;
+  bool saw_cursor_store = false;
+  bool scalar_selection = false;
+  bool saw_x0_zero = false;
+  bool byte_loop = false;
+  uint32_t lane_count = 0u;
+  static constexpr uint32_t kLaneCapacity = 128u;
+  uint32_t lanes[kLaneCapacity]{};
+  static constexpr uint32_t kCapacity = 16u;
+  // #10016 (2180), test_resume_swift_error_carrier. A bare SSA id
+  // silently lost its Q0 mirror when the D/Q tags were added.
+  struct Write { uint32_t id; uint8_t tag; };
+  Write writes[kCapacity];
+  bool append(uint32_t id, uint8_t tag) {
+    if (count >= kCapacity || !tag) return false;
+    writes[count++] = {id, tag};
+    return true;
+  }
+  uint32_t count = 0u;
+};
+
+// Every incoming definition of the comparison target must be a
+// computed scalar, never the unwritten preserved register itself.
+static bool scalar_selection_compare(const SsaFunction& fn, uint32_t load,
+                                     uint64_t pc, uint32_t reg) {
+  auto defined = [&](uint32_t id) {
+    if (id >= fn.num_insts) return false;
+    const auto& v = fn.insts[id];
+    const auto off = v.pc - fn.base_addr;
+    return !v.dead && v.width == 32u && v.reg_class == REG_CLASS_VEC &&
+        (v.op == OP_MEM_LOAD || v.op == OP_FP_MADD) &&
+        !(off % 4u) && off / 4u < fn.word_count && fn.dec[off / 4u].rd == reg;
+  };
+  for (uint32_t i = load + 1u; i < fn.num_insts; ++i) {
+    const auto& cmp = fn.insts[i];
+    if (cmp.dead || cmp.op != OP_FP_CMP || cmp.pc != pc || cmp.src1 != load ||
+        cmp.src0 >= fn.num_insts) continue;
+    if (defined(cmp.src0)) return true;
+    const auto& p = fn.insts[cmp.src0];
+    if (p.dead || p.op != OP_PHI || !p.phi_cnt || !fn.phi_args ||
+        p.phi_off > fn.num_phi_args || p.phi_cnt > fn.num_phi_args - p.phi_off)
+      return false;
+    for (uint32_t j = 0u; j < p.phi_cnt; ++j)
+      if (!defined(fn.phi_args[p.phi_off + j].val)) return false;
+    return true;
+  }
+  return false;
+}
+
+// #10016, test_joined_scalar_selection. The recurrence consumes an
+// initialized S value or its own prior result through a two-input PHI.
+// No implicit entry, callee-saved or call-clobbered scalar may feed it.
+static bool joined_scalar_inputs(const SsaFunction& fn, const JoinedReturnWrites& w) {
+  auto mirrored = [&](uint32_t id, uint8_t tag) {
+    for (uint32_t k = 0u; k < w.count; ++k)
+      if (w.writes[k].id == id && w.writes[k].tag == tag) return true;
+    return false;
+  };
+  for (uint32_t i = 0u; i < w.count; ++i) {
+    const auto tag = w.writes[i].tag;
+    if (tag < 0x60u || tag > 0x62u) return false;
+    const auto& ins = fn.insts[w.writes[i].id];
+    if (ins.op == OP_MEM_LOAD) continue;  // Address already checked.
+    if (ins.op == OP_FP_MOV) {
+      if (ins.subop == FP_MOV_IMM) continue;
+      // GP bit construction must be a direct call result shifted and
+      // masked with constants before the exponent is inserted.
+      uint32_t id = ins.src0;
+      const IrOp ops[] = {OP_OR, OP_AND, OP_LSR};
+      for (auto op : ops) {
+        if (id >= fn.num_insts) return false;
+        const auto& v = fn.insts[id];
+        if (v.dead || v.op != op || v.src1 >= fn.num_insts ||
+            fn.insts[v.src1].op != OP_CONST) return false;
+        id = v.src0;
+      }
+      if (id >= fn.num_insts || fn.insts[id].dead || fn.insts[id].op != OP_CALL) return false;
+      continue;
+    }
+    if (!mirrored(ins.src1, static_cast<uint8_t>(tag + 1u))) return false;
+    if (mirrored(ins.src0, tag)) continue;
+    if (ins.src0 >= fn.num_insts || !fn.phi_args) return false;
+    const auto& p = fn.insts[ins.src0];
+    if (p.dead || p.op != OP_PHI || p.reg_class != REG_CLASS_VEC || p.phi_cnt != 2u ||
+        p.phi_off > fn.num_phi_args || fn.num_phi_args - p.phi_off < 2u) return false;
+    const auto first = fn.phi_args[p.phi_off].val;
+    const auto second = fn.phi_args[p.phi_off + 1u].val;
+    if (first == second || (first != w.writes[i].id && second != w.writes[i].id) ||
+        !mirrored(first, tag) || !mirrored(second, tag)) return false;
+  }
+  return true;
+}
+
+// #10016 (2421, 2615), test_joined_stack_s_pair. The only RET block
+// begins with LDP S0,S1,[sp,#off], followed only by frame restores. A
+// dominating full-width store must initialize the slot before that block.
+// The frame planner independently checks SP balance and saved registers.
+static uint16_t joined_stack_s_pair(const SsaFunction& fn) {
+  if (!fn.cfg.dom_tin || !fn.cfg.dom_tout || !fn.cfg.reachable_mask ||
+      !fn.word_count || !fn.dec || fn.dec[0].kind != DEC_SP_ADD_IMM || fn.dec[0].imm_s >= 0)
+    return 0u;
+  uint32_t ret = fn.num_blocks;
+  for (uint32_t b = 0; b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+    if (ret != fn.num_blocks) return 0u;
+    ret = b;
+  }
+  if (ret == fn.num_blocks) return 0u;
+  const uint32_t start = fn.blk_start[ret], end = fn.blk_end[ret];
+  if (end < start + 4u || end > fn.word_count) return 0u;
+  const auto& pair = fn.dec[start];
+  if (pair.kind != DEC_LDP || pair.width != 32u || pair.flags != DEC_FLAG_FP_SIMD ||
+      pair.rd != 0u || pair.rm != 1u || pair.rn != 31u || pair.subop ||
+      pair.addr_mode != ADDR_SIGNED_OFFSET || pair.imm_s <= 0 || pair.imm_s % 8)
+    return 0u;
+  for (uint32_t i = start + 1u; i < end - 2u; ++i) {
+    const auto& restore = fn.dec[i];
+    if (restore.kind != DEC_LDP || restore.flags || restore.subop ||
+        restore.rn != 31u || restore.width != 64u || restore.addr_mode != ADDR_SIGNED_OFFSET ||
+        restore.rd < 19u || restore.rm < 19u || restore.imm_s < pair.imm_s + 8)
+      return 0u;
+  }
+  if (fn.dec[end - 1u].kind != DEC_RET || fn.dec[end - 2u].kind != DEC_SP_ADD_IMM ||
+      fn.dec[end - 2u].imm_s != -fn.dec[0].imm_s) return 0u;
+  // The initializer and the reload must use the same physical SP.
+  for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+    if (!fn.cfg.reachable_mask[b] || b == ret) continue;
+    for (uint32_t i = fn.blk_start[b]; i < fn.blk_end[b]; ++i) {
+      const auto& d = fn.dec[i];
+      if ((i && d.kind == DEC_SP_ADD_IMM) || d.kind == DEC_SP_FROM_FP ||
+          (d.rn == 31u && (d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX)))
+        return 0u;
+    }
+  }
+  for (uint32_t k = 0; k < fn.num_insts; ++k) {
+    const auto& st = fn.insts[k];
+    if (st.dead || st.op != OP_MEM_STORE || st.width != 64u ||
+        st.block == ret || !fn.dominates(st.block, ret)) continue;
+    const uint64_t offset = st.pc - fn.base_addr;
+    if (offset % 4u || offset / 4u >= fn.word_count) continue;
+    const auto& init = fn.dec[offset / 4u];
+    if (init.kind == DEC_MEM_STORE && init.rn == 31u && !init.flags &&
+        init.rd == 31u && init.width == 64u && init.addr_mode == ADDR_UNSIGNED_OFFSET &&
+        init.imm_s == pair.imm_s) return static_cast<uint16_t>(pair.imm_s);
+  }
+  return 0u;
+}
+
+// #10016 (2266), test_joined_scalar_bank. A skipped dispatch can
+// expose four earlier scalar writes. A taken dispatch replaces the bank.
+// For each lane, walk backwards to its last write or call on every path.
+// Only a live, zero-extending write already mirrored by the frame planner
+// proves a local result. A dead load or an untracked PHI is insufficient.
+static bool verified_scalar_bank(hex::Arena& scratch, const SsaFunction& fn,
+                                 const SsaCallAbiTable& table) {
+  if (!table.resume_x8_general || table.resume_stack_receiver || !table.resume_fp_pair_count ||
+      !table.resume_writes || table.resume_inst_count != fn.num_insts ||
+      !fn.blk_ir_off || !fn.blk_ir_ids || !fn.blk_ir_cnt) return false;
+  hex::ArenaScope scope(scratch);
+  auto* seen = hex::arena_alloc_zeroed<uint8_t>(scratch, fn.num_blocks);
+  auto* work = scratch.alloc<uint32_t>(fn.num_blocks);
+  if (!seen || !work) return false;
+  for (uint32_t r = 0u; r < 4u; ++r) {
+    uint32_t wt = 0u;
+    auto enqueue = [&](uint32_t b) {
+      if (fn.cfg.reachable_mask[b] && !(seen[b] & (1u << r))) {
+        seen[b] |= static_cast<uint8_t>(1u << r);
+        work[wt++] = b;
+      }
+    };
+    for (uint32_t b = 0u; b < fn.num_blocks; ++b)
+      if (fn.terms[b].op == TERM_RET) enqueue(b);
+    bool mirrored = false;
+    for (uint32_t h = 0u; h < wt; ++h) {
+      const uint32_t b = work[h];
+      bool found = false;
+      for (uint32_t j = fn.blk_end[b]; j > fn.blk_start[b]; --j) {
+        const auto& d = fn.dec[j - 1u];
+        if (d.kind == DEC_BL || d.kind == DEC_BLR) { found = true; break; }
+        if (d.flags != DEC_FLAG_FP_SIMD || d.rd != r || d.kind == DEC_MEM_STORE ||
+            d.kind == DEC_FP_CMP || d.kind == DEC_STP) continue;
+        if (d.width != 32u) return false;
+        for (uint32_t k = 0u; k < fn.blk_ir_cnt[b]; ++k) {
+          const uint32_t id = fn.blk_ir_ids[fn.blk_ir_off[b] + k];
+          if (id >= fn.num_insts || table.resume_writes[id] != (0x60u | r)) continue;
+          const auto& v = fn.insts[id];
+          if (v.dead || v.pc != d.pc || v.reg_class != REG_CLASS_VEC || v.width != 32u) continue;
+          found = (v.op == OP_MEM_LOAD && d.kind == DEC_MEM_LOAD) ||
+                  (v.op == OP_FP_MOV && d.kind == DEC_FP_MOV && d.subop == FP_MOV_IMM) ||
+                  (v.op == OP_FP_SELECT && d.kind == DEC_FP_CSEL);
+          if (found) break;
+        }
+        if (!found) return false;
+        mirrored = true;
+        break;
+      }
+      if (found) continue;
+      if (!b) return false;
+      for (uint32_t p = fn.pred_off[b]; p < fn.pred_off[b + 1u]; ++p) {
+        const auto pred = static_cast<uint32_t>(fn.pred_src[p]);
+        if (pred >= fn.num_blocks) return false;
+        enqueue(pred);
+      }
+    }
+    if (!mirrored) return false;
+  }
+  return true;
+}
+
+// #10016, test_opaque_joined_result (2340), test_joined_call_results_r14_h3_h1a.
+// After either constructor, optional releases may replace the result. Walk every
+// reachable path backwards from RET to its last BL using an arena-backed worklist
+// and visited array (zero bit-shifts on block indices, UB-free for >64 blocks and
+// >32 calls). A skip edge may preserve that BL's result, but cannot invent one from
+// an incoming register or alter X0:X1, Q0..Q3 without an explicit SSA X0 or
+// Q write-site restoration plan. Only the frame planner can authorize restores.
+static bool joined_call_results(hex::Arena& scratch_arena, const SsaFunction& fn,
+                                bool* out_has_blr = nullptr,
+                                bool* out_replaces_x0 = nullptr,
+                                bool* out_reaches_entry = nullptr,
+                                bool* out_has_early_ret = nullptr,
+                                bool* out_has_bare_x0_load = nullptr,
+                                JoinedReturnWrites* joined_writes = nullptr,
+                                uint16_t s_pair = 0u) {
+  if (out_has_blr) *out_has_blr = false;
+  if (out_replaces_x0) *out_replaces_x0 = false;
+  if (out_reaches_entry) *out_reaches_entry = false;
+  if (out_has_early_ret) *out_has_early_ret = false;
+  if (out_has_bare_x0_load) *out_has_bare_x0_load = false;
+  if (fn.num_blocks < 1u || !fn.cfg.reachable_mask ||
+      !fn.terms || !fn.blk_start || !fn.blk_end || !fn.pred_off || !fn.pred_src ||
+      !fn.dec || fn.num_call_snaps < 1u) return false;
+  hex::ArenaScope scope(scratch_arena);
+  uint8_t* seen = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, fn.num_blocks);
+  uint8_t* pre_prol_guard = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, fn.num_blocks);
+  uint32_t* work = scratch_arena.alloc<uint32_t>(fn.num_blocks);
+  if (!seen || !pre_prol_guard || !work) return false;
+  // #10016 (R16 Role R, test_joined_call_results_r16_r_early_ret):
+  // Identify shrink-wrapped pre-prologue guard blocks starting at block 0 whose
+  // only instructions are non-writeback scratch loads (x8..x15 from x0..x15,
+  // non-FP, non-SP) and conditional branches targeting a bare DEC_RET directly.
+  // Such paths never touch x0..x7, v0..v7, sp, or callee-saved regs; under
+  // resume_x8_general (which snapshots entry x0..x7, q0..q7 into hex_bank and
+  // restores x0, x1, q0..q3 on 0-call return), early return preserves all
+  // return registers bit-exactly. Post-prologue call-free skips remain rejected.
+  if (out_has_early_ret) {
+    uint32_t cur = 0u;
+    while (cur < fn.num_blocks && fn.cfg.reachable_mask[cur] && !pre_prol_guard[cur]) {
+      const uint32_t bs = fn.blk_start[cur], be = fn.blk_end[cur];
+      if (bs >= be || be > fn.word_count) break;
+      bool ok_guard = true;
+      bool has_ret_branch = false;
+      for (uint32_t i = bs; i < be; ++i) {
+        const auto& d = fn.dec[i];
+        if (d.kind == DEC_MEM_LOAD) {
+          const bool ok_mode = (d.addr_mode == ADDR_UNSIGNED_OFFSET || d.addr_mode == ADDR_UNSCALED);
+          if (d.flags || !ok_mode || d.rn >= 16u || d.rd < 8u || d.rd > 15u) {
+            ok_guard = false;
+            break;
+          }
+        } else if (d.kind == DEC_CBZ || d.kind == DEC_CBNZ ||
+                   d.kind == DEC_TBZ || d.kind == DEC_TBNZ) {
+          if (i + 1u != be || d.rd >= 16u || d.target_idx >= fn.word_count ||
+              fn.dec[d.target_idx].kind != DEC_RET || fn.dec[d.target_idx].rn != 30u) {
+            ok_guard = false;
+            break;
+          }
+          has_ret_branch = true;
+        } else {
+          ok_guard = false;
+          break;
+        }
+      }
+      if (!ok_guard || !has_ret_branch) break;
+      pre_prol_guard[cur] = 1u;
+      uint32_t next_blk = fn.num_blocks;
+      for (uint32_t nb = 0u; nb < fn.num_blocks; ++nb) {
+        if (fn.blk_start[nb] == be) { next_blk = nb; break; }
+      }
+      cur = next_blk;
+    }
+  }
+  uint32_t wh = 0u, wt = 0u;
+  for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+    if (fn.cfg.reachable_mask[b] && fn.terms[b].op == TERM_RET) {
+      seen[b] = 1u;
+      work[wt++] = b;
+    }
+  }
+  // #10016 (R16 Role L, test_joined_call_results_r16_l_proven_base):
+  // Prove that a non-SP/FP callee-saved base register (x19..x28) for a
+  // post-call 64-bit GP load into X0 (e.g. 2399 `ldr x0, [x19, #24]`,
+  // 4354 `ldr x0, [x19, #6040]`, 2494 `ldr x0, [x20]`) has a complete
+  // in-function SSA provenance with no unwritten OP_CALLEE_SAVED or
+  // OP_CALL_CLOBBER root (preserving R15 Neg 6 unwritten-x19 rejection).
+  auto has_proven_load_base = [&](uint32_t blk, uint64_t load_pc,
+                                 uint32_t* q_id = nullptr, uint32_t vec_width = 128u,
+                                 uint32_t* gp_id = nullptr, bool cursor = false) -> bool {
+    uint32_t load_id = kNoVal;
+    for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+      const auto& ins = fn.insts[k];
+      if (cursor && q_id && *q_id != kNoVal && k != *q_id) continue;
+      if (!ins.dead && ins.block == blk && ins.pc == load_pc &&
+          ins.op == OP_MEM_LOAD &&
+          ins.reg_class == (q_id ? REG_CLASS_VEC : REG_CLASS_GP) &&
+          ins.width == (q_id ? vec_width : 64u)) {
+        if (load_id != kNoVal) return false;
+        load_id = k;
+      }
+    }
+    if (load_id == kNoVal) return false;
+    if (q_id) *q_id = load_id;
+    if (gp_id) *gp_id = load_id;
+    const uint32_t addr_id = fn.insts[load_id].src0;
+    if (addr_id >= fn.num_insts) return false;
+    // #10016 (3218), test_joined_nullable_stack_copy. Only the frame
+    // base itself can supply this Q load. Verify the same offset against
+    // the ABI planner's X8 result location after call materialization.
+    if (q_id && vec_width == 128u && joined_writes && !cursor) {
+      const auto& addr = fn.insts[addr_id];
+      if (!addr.dead && addr.reg_class == REG_CLASS_SP && addr.op == OP_ADD &&
+          addr.src0 < fn.num_insts && addr.src1 < fn.num_insts) {
+        const auto& base = fn.insts[addr.src0];
+        const auto& off = fn.insts[addr.src1];
+        if (base.op != OP_PARAM || base.reg_class != REG_CLASS_SP ||
+            off.op != OP_CONST || joined_writes->stack_q != kNoVal) return false;
+        joined_writes->stack_q = load_id;
+        return true;
+      }
+    }
+    uint32_t q[64];
+    uint32_t vis[64];
+    uint32_t qh = 0u, qt = 0u, vc = 0u;
+    auto push = [&](uint32_t v) -> bool {
+      if (v >= fn.num_insts || fn.insts[v].dead) return false;
+      for (uint32_t vi = 0u; vi < vc; ++vi)
+        if (vis[vi] == v) return true;
+      if (vc >= 64u || qt >= 64u) return false;
+      vis[vc++] = v;
+      q[qt++] = v;
+      return true;
+    };
+    const bool scalar_index = cursor && q_id && vec_width == 32u;
+    if (!push(addr_id)) return false;
+    while (qh < qt) {
+      const uint32_t v = q[qh++];
+      const auto& ins = fn.insts[v];
+      switch (ins.op) {
+        case OP_CALLEE_SAVED:
+        case OP_CALL_CLOBBER:
+        case OP_NOP:
+          return false;
+        case OP_PARAM:
+          if (q_id && ins.reg_class != REG_CLASS_GP) return false;
+          if (ins.reg_class == REG_CLASS_GP && ins.imm > 7u) return false;
+          break;
+        case OP_CONST:
+        case OP_ADDR_GLOBAL:
+        case OP_CALL:
+        case OP_ICALL:
+          break;
+        case OP_MEM_LOAD:
+        case OP_LOAD:
+        case OP_ATOMIC_LOAD:
+        case OP_COPY:
+        case OP_SEXT:
+        case OP_ZEXT:
+          if (!push(ins.src0)) return false;
+          break;
+        case OP_AND:
+          if (!cursor || ins.src1 >= fn.num_insts || fn.insts[ins.src1].op != OP_CONST ||
+              !push(ins.src0)) return false;
+          break;
+        case OP_SHL:
+          if (!q_id || ins.src1 >= fn.num_insts ||
+              fn.insts[ins.src1].op != OP_CONST || (fn.insts[ins.src1].imm != (cursor ? 3u : 4u) &&
+              !(scalar_index && fn.insts[ins.src1].imm == 2u)))
+            return false;  // Pointer-table index or full Q element index.
+          [[fallthrough]];
+        case OP_ADD:
+        case OP_SUB:
+          if (!push(ins.src0) || !push(ins.src1)) return false;
+          break;
+        case OP_PHI: {
+          // #10016 (3040), test_joined_double_copy. For an advancing
+          // cursor, visit both the initial address and the loop update.
+          if (q_id && ((!cursor && vec_width != 64u) ||
+                       (ins.phi_cnt != 2u && !(scalar_index && ins.phi_cnt <= 4u)) ||
+                       ins.reg_class != REG_CLASS_GP || ins.width != 64u))
+            return false;
+          if (ins.phi_cnt == 0u || !fn.phi_args || ins.phi_off > fn.num_phi_args ||
+              ins.phi_cnt > fn.num_phi_args - ins.phi_off) return false;
+          for (uint32_t pi = 0u; pi < ins.phi_cnt; ++pi) {
+            if (!push(fn.phi_args[ins.phi_off + pi].val)) return false;
+          }
+          break;
+        }
+        case OP_SELECT:
+          if (q_id) {
+            if (!scalar_index || ins.src0 >= fn.num_insts) return false;
+            const auto& flag = fn.insts[ins.src0];
+            if (flag.dead || flag.op != OP_FLAG_SUB || !push(flag.src0) ||
+                !push(flag.src1)) return false;
+          }
+          if (!push(ins.src1) || !push(ins.src2)) return false;
+          break;
+        default:
+          return false;
+      }
+    }
+    return true;
+  };
+  // #10016, test_resume_swift_error_carrier. A guarded BLR can
+  // return an error in X21 while Q0 is restored from a private slot.
+  // Mirror the actual live reload, including on the no-more-calls edge.
+  auto prove_error_reload = [&](uint32_t b, uint32_t i) {
+    if (!joined_writes || joined_writes->physical_error_test ||
+        joined_writes->count >= JoinedReturnWrites::kCapacity || fn.num_blocks != 4u ||
+        i < fn.blk_start[b] + 2u || i + 2u != fn.blk_end[b] || i + 2u >= fn.word_count)
+      return false;
+    const auto& save = fn.dec[i - 2u];
+    const auto& call = fn.dec[i - 1u];
+    const auto& load = fn.dec[i];
+    const auto& test = fn.dec[i + 1u];
+    const auto& spill = fn.dec[i + 2u];
+    auto local_q0 = [](const auto& d) {
+      return d.width == 128u && d.flags == DEC_FLAG_FP_SIMD && d.rd == 0u &&
+          d.rn == 31u && d.addr_mode == ADDR_UNSIGNED_OFFSET;
+    };
+    if (save.kind != DEC_MEM_STORE || !local_q0(save) || !local_q0(load) ||
+        save.imm_s != load.imm_s || call.kind != DEC_BLR || call.flags ||
+        call.width != 64u || call.rn < 8u || call.rn > 15u ||
+        test.kind != DEC_CBNZ || test.width != 64u || test.rd != 21u || !test.pc ||
+        test.target_idx <= i + 2u || test.target_idx >= fn.word_count ||
+        spill.kind != DEC_MEM_STORE || !local_q0(spill) || spill.imm_s == save.imm_s)
+      return false;
+    for (uint32_t j = 0u; j < fn.word_count; ++j) {
+      if (j == i + 1u) continue;
+      const auto& d = fn.dec[j];
+      if (d.rd == 21u || d.rn == 21u || d.rm == 21u || d.ra == 21u) return false;
+    }
+    uint32_t id = kNoVal;
+    for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+      const auto& v = fn.insts[k];
+      if (v.dead || v.block != b || v.pc != load.pc || v.op != OP_MEM_LOAD) continue;
+      if (id != kNoVal || v.width != 128u || v.reg_class != REG_CLASS_VEC) return false;
+      id = k;
+    }
+    if (id == kNoVal) return false;
+    if (!joined_writes->append(id, 0x40u)) return false;
+    joined_writes->physical_error_test = test.pc;
+    return true;
+  };
+  uint32_t sources = 0u;
+  bool hit_entry = false;
+  bool saw_early_ret = false;
+  bool saw_blr = false;
+  const auto cursor_id = joined_writes ? joined_copy_cursor(fn) : kNoVal;
+  // #10016 (4415 vs 2266). Indexed selections require the complete
+  // recurrence proof, including ADD with a sign-extended scaled index.
+  bool indexed_selection = false;
+  // #10016 (4618). The byte-loop proof tracks vector unpacking
+  // independently of the scalar selection and dispatch paths.
+  bool unpacks_bytes = false;
+  for (uint32_t k = 0u; k < fn.word_count; ++k)
+    if (fn.dec[k].kind == DEC_SIMD_BINOP && fn.dec[k].subop == SIMD_UZP1)
+      unpacks_bytes = true;
+  for (uint32_t k = 0u; k < fn.word_count; ++k)
+    if (fn.dec[k].kind == DEC_ADD_EXT && fn.dec[k].subop == 6u && fn.dec[k].aux == 3u)
+      indexed_selection = true;
+  bool saw_scalar_write = false, saw_selection = false, saw_scale = false;
+  bool saw_bare_x0_load = false;
+  bool saw_w0_literal = false;
+  bool saw_x0_load = false;
+  bool all_x0_tagged = true;
+  bool saw_entry_field_compare = false;
+  bool saw_checked_reload = false;
+  bool all_field_loads_guarded = true;
+  while (wh < wt) {
+    const uint32_t b = work[wh++];
+    bool found = false;
+    uint32_t pending_q_reads = 0u;
+    for (uint32_t i = fn.blk_end[b]; i > fn.blk_start[b]; --i) {
+      const auto& d = fn.dec[i - 1u];
+      // #10016 (R15 Role B, test_joined_call_results_r15_b_m1):
+      // Strictly admit plain 64-bit scratch-register DEC_BLR (x8..x15, flags==0);
+      // reject x0..x7, x16..x18, callee-saved x19..x28, x29/x30/xzr, and PAC.
+      const bool ok_blr = d.kind == DEC_BLR && !d.flags && d.width == 64u &&
+                          d.rn >= 8u && d.rn <= 15u;
+      // #10016, test_resume_swift_error_carrier. A nonvolatile target
+      // must be a proven pointer load followed by a captured error.
+      // Confirm the full transfer and saved-register plan after SSA binding.
+      bool saved_blr = false;
+      if (joined_writes && !joined_writes->saved_error_call && d.kind == DEC_BLR &&
+          !d.flags && d.width == 64u && d.rn >= 19u && d.rn <= 28u && d.rn != 20u && d.rn != 21u && d.pc &&
+          i + 1u < fn.word_count && fn.dec[i].kind == DEC_LOGIC_REG &&
+          fn.dec[i].rm == 21u && fn.dec[i + 1u].kind == DEC_CBNZ && fn.dec[i + 1u].rd == 21u) {
+        for (uint32_t j = 0u; j < fn.num_insts; ++j) {
+          const auto& invoke = fn.insts[j];
+          if (invoke.dead || invoke.op != OP_ICALL || invoke.pc != d.pc || invoke.src0 >= j)
+            continue;
+          const auto& target = fn.insts[invoke.src0];
+          const uint64_t offset = target.pc - fn.base_addr;
+          if (target.block == b && target.op == OP_MEM_LOAD && target.width == 64u &&
+              target.mem_bytes == 8u && !(offset % 4u) && offset / 4u < i - 1u &&
+              fn.dec[offset / 4u].rd == d.rn && has_proven_load_base(b, target.pc)) {
+            saved_blr = true;
+            joined_writes->saved_error_call = d.pc;
+          }
+        }
+      }
+      if (d.kind == DEC_BL || ok_blr || saved_blr) {
+        if (ok_blr || saved_blr) {
+          saw_blr = true;
+          if (out_has_blr) *out_has_blr = true;
+        }
+        ++sources;
+        found = true;
+        break;
+      }
+      // #10016: the final S pair clears the entire V0,V1 registers.
+      // Only allow earlier operations confined to these two destinations,
+      // with no GP writeback or changes to the other return registers.
+      if (s_pair && d.flags == DEC_FLAG_FP_SIMD && d.rd < 2u) {
+        if (d.kind == DEC_LDP && fn.terms[b].op == TERM_RET &&
+            i - 1u == fn.blk_start[b]) continue;
+        if (d.kind == DEC_MEM_LOAD && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+            (d.width == 32u || d.width == 64u)) continue;
+        if ((d.kind == DEC_FP_MOV && d.subop == FP_MOV_IMM) ||
+            (d.kind == DEC_FP_BINOP && d.subop == FP_MUL) ||
+            (d.kind == DEC_SIMD_BINOP && (d.subop == SIMD_FADD || d.subop == SIMD_FSUB)) ||
+            (d.kind == DEC_SIMD_STRUCT_LDST && d.subop == SIMD_STRUCT_SINGLE &&
+             d.addr_mode == ADDR_NONE && (d.aux & 0x80u))) continue;
+      }
+      // #10016, test_joined_scalar_bank. Defer these S-register
+      // definitions to verified_scalar_bank after ABI planning. Exclude
+      // all load writebacks and pair writes to possible return lanes.
+      if (!unpacks_bytes && !indexed_selection && joined_writes && !s_pair && d.flags == DEC_FLAG_FP_SIMD &&
+          d.width == 32u && d.rd <= 15u &&
+          ((d.kind == DEC_MEM_LOAD && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+            (d.rn != 31u || d.rd < 8u)) ||
+           (d.kind == DEC_LDP && !d.subop && d.addr_mode == ADDR_SIGNED_OFFSET &&
+            d.rd >= 8u && d.rm >= 8u && d.rm <= 15u) ||
+           (d.kind == DEC_FP_MOV && d.subop == FP_MOV_IMM) ||
+           (d.kind == DEC_FP_UNOP && d.subop == FP_NEG && d.rd >= 8u) ||
+           (d.kind == DEC_FP_BINOP && d.subop <= FP_SUB) || d.kind == DEC_FP_CSEL)) {
+        joined_writes->scalar_bank = true;
+        continue;
+      }
+      // #10016 (4415), test_joined_scalar_selection. All scalar
+      // assignments in the weighted selection must remain live. The
+      // final load feeds a compare against a preserved scalar. Each
+      // executed write clears the other 96 bits of its result register.
+      if (!unpacks_bytes && indexed_selection && joined_writes && d.width == 32u && d.flags == DEC_FLAG_FP_SIMD && d.rd <= 2u &&
+          (d.kind == DEC_MEM_LOAD || d.kind == DEC_FP_MOV || d.kind == DEC_FP_BINOP)) {
+        uint32_t id = kNoVal;
+        if (d.kind == DEC_MEM_LOAD) {
+          if (d.addr_mode != ADDR_UNSIGNED_OFFSET || d.rn < 8u || d.rn > 28u ||
+              !has_proven_load_base(b, d.pc, &id, 32u, nullptr, true)) return false;
+          if (!d.rd) {
+            if (saw_selection || i + 1u >= fn.blk_end[b]) return false;
+            const auto& cmp = fn.dec[i];
+            if (cmp.kind != DEC_FP_CMP || cmp.subop || cmp.rn < 8u || cmp.rn > 15u || cmp.rm ||
+                cmp.width != 32u || fn.dec[i + 1u].kind != DEC_B_COND ||
+                !scalar_selection_compare(fn, id, cmp.pc, cmp.rn)) return false;
+            saw_selection = true;
+          }
+        } else {
+          const bool mul = d.kind == DEC_FP_BINOP && !d.rd && d.subop == FP_MUL;
+          if (d.kind == DEC_FP_MOV) {
+            if (d.subop != FP_MOV_IMM && !(d.subop == FP_MOV_FROM_GP &&
+                (d.rn == 31u || (d.rn >= 8u && d.rn <= 28u)))) return false;
+          } else if ((!mul && d.subop != FP_ADD) || d.rn != d.rd || d.rm != d.rd + 1u ||
+                     d.rd >= 2u) return false;
+          for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+            const auto& t = fn.insts[k];
+            if (t.dead || t.block != b || t.pc != d.pc || t.reg_class != REG_CLASS_VEC ||
+                t.width != 32u || t.op != (d.kind == DEC_FP_MOV ? OP_FP_MOV :
+                    (mul ? OP_FP_MUL : OP_FP_ADD))) continue;
+            if (id != kNoVal) return false;
+            id = k;
+          }
+          if (id == kNoVal) return false;
+          if (mul) saw_scale = true;
+        }
+        if (!joined_writes->append(id, static_cast<uint8_t>(0x60u | d.rd))) return false;
+        saw_scalar_write = true;
+        continue;
+      }
+      // #10016, test_joined_byte_loop. Preserve every reaching
+      // definition in V0..V3, including scratch vectors which may be
+      // observable at an untyped exit. Only the proven byte-loop frame
+      // below can accept this plan. Do not treat vector work as void.
+      if (unpacks_bytes && joined_writes && !s_pair && !pending_q_reads) {
+        if (d.flags == DEC_FLAG_FP_SIMD && d.rd < 4u &&
+            ((d.kind == DEC_MEM_LOAD && d.width == 32u &&
+              (d.addr_mode == ADDR_UNSIGNED_OFFSET || d.addr_mode == ADDR_REG_OFFSET)) ||
+             (d.kind == DEC_FP_MOV && d.subop == FP_MOV_FROM_GP && d.width == 32u) ||
+             (d.kind == DEC_SIMD_UNOP && d.subop == SIMD_UN_UXTL && !d.aux) ||
+             (d.kind == DEC_SIMD_BINOP && d.width == 64u &&
+              (d.subop == SIMD_EOR || d.subop == SIMD_UZP1 || d.subop == SIMD_ZIP1)))) {
+          if (joined_writes->lane_count >= JoinedReturnWrites::kLaneCapacity) return false;
+          joined_writes->lanes[joined_writes->lane_count++] = i - 1u;
+          joined_writes->byte_loop = true;
+          continue;
+        }
+        // Post-index LDRB also writes its base. Both destinations
+        // must be distinct scratch GPs outside the result registers.
+        if (!d.flags && d.rd >= 8u && d.rd <= 28u &&
+            ((d.kind == DEC_MEM_LOAD && d.addr_mode == ADDR_POST_INDEX &&
+              d.aux == 1u && d.rn >= 8u && d.rn <= 28u && d.rn != d.rd) ||
+             d.kind == DEC_ADD_EXT || d.kind == DEC_SMADDL)) {
+          joined_writes->byte_loop = true;
+          continue;
+        }
+      }
+      switch (d.kind) {
+        case DEC_ADD_EXT:
+          if (!joined_writes || d.flags || d.width != 64u || d.rd < 8u || d.rd > 28u ||
+              d.rn < 19u || d.rn > 28u || d.rm < 8u || d.rm > 28u ||
+              d.subop != 6u || d.aux != 3u) return false;
+          saw_scalar_write = true;
+          break;
+        case DEC_RET:
+          if (d.rn != 30u) return false;
+          break;
+        case DEC_B: case DEC_B_COND: case DEC_TBZ: case DEC_TBNZ:
+        case DEC_CBZ: case DEC_CBNZ: case DEC_NOP: case DEC_SP_ADD_IMM:
+          break;
+        case DEC_LDP: {
+          // #10016, test_joined_scratch_comparisons (4800). Plain LDP W
+          // zero-extends both destinations. No writeback, no return lane,
+          // and no overlapping pair destinations.
+          if (d.width == 32u && !d.flags && !d.subop && d.addr_mode == ADDR_SIGNED_OFFSET &&
+              d.rn >= 8u && d.rn <= 28u && d.rd >= 8u && d.rd <= 28u &&
+              d.rm >= 8u && d.rm <= 28u && d.rd != d.rm) break;
+          // #10016 (4442), test_joined_copy_loops. LDP Q followed
+          // immediately by STP Q. The high address must be low + 16.
+          if (joined_writes && d.width == 128u && d.flags == DEC_FLAG_FP_SIMD &&
+              !d.subop && d.addr_mode == ADDR_SIGNED_OFFSET && d.rn >= 8u && d.rn <= 28u &&
+              d.rd < 4u && d.rm < 4u && d.rd != d.rm && i < fn.blk_end[b]) {
+            const auto& store = fn.dec[i];
+            if (store.kind != DEC_STP || store.subop || store.width != 128u ||
+                store.flags != DEC_FLAG_FP_SIMD || store.addr_mode != ADDR_SIGNED_OFFSET ||
+                store.rn < 8u || store.rn > 28u || store.rd != d.rd || store.rm != d.rm ||
+                joined_writes->count + 2u > JoinedReturnWrites::kCapacity) return false;
+            uint32_t loads[2]{};
+            uint32_t n = 0u;
+            for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+              const auto& t = fn.insts[k];
+              if (t.dead || t.block != b || t.pc != store.pc || t.op != OP_MEM_STORE) continue;
+              if (n == 2u || t.width != 128u || t.src1 >= fn.num_insts) return false;
+              loads[n++] = t.src1;
+            }
+            if (n != 2u || !has_proven_load_base(b, d.pc, &loads[0], 128u, nullptr, true) ||
+                !has_proven_load_base(b, d.pc, &loads[1], 128u, nullptr, true)) return false;
+            const auto& high = fn.insts[fn.insts[loads[1]].src0];
+            if (high.op != OP_ADD || high.src0 != fn.insts[loads[0]].src0 ||
+                high.src1 >= fn.num_insts || fn.insts[high.src1].op != OP_CONST ||
+                fn.insts[high.src1].imm != 16u) return false;
+            for (uint32_t j = 0u; j < 2u; ++j) {
+              if (!joined_writes->append(loads[j], static_cast<uint8_t>(0x40u | (j ? d.rm : d.rd))))
+                return false;
+            }
+            break;
+          }
+          if (d.width != 64u) return false;
+          // #10016 (2635), test_joined_checked_x1_pair. Preserve a high
+          // X1 load on a call-free branch. The two addresses must be an
+          // incoming pointer and that pointer + 8. Match the actual live
+          // SSA operands of the immediately following bounds check.
+          if (joined_writes && !d.flags && !d.subop && d.addr_mode == ADDR_SIGNED_OFFSET &&
+              !d.imm_s && d.rn >= 19u && d.rn <= 28u && d.rd >= 8u && d.rd <= 28u &&
+              d.rm == 1u && i + 1u < fn.blk_end[b]) {
+            const auto& test = fn.dec[i];
+            if (joined_writes->paired_x1 != kNoVal || test.kind != DEC_SUB_REG ||
+                test.flags != DEC_FLAG_SETS_FLAGS || test.width != 64u ||
+                test.rn != 1u || test.rm != d.rd || fn.dec[i + 1u].kind != DEC_B_COND)
+              return false;
+            for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+              const auto& sub = fn.insts[k];
+              if (sub.dead || sub.block != b || sub.pc != test.pc || sub.op != OP_SUB ||
+                  sub.width != 64u || sub.src0 >= fn.num_insts || sub.src1 >= fn.num_insts)
+                continue;
+              const auto& hi = fn.insts[sub.src0];
+              const auto& lo = fn.insts[sub.src1];
+              auto is_load = [&](const IrInst& ins) {
+                return !ins.dead && ins.block == b && ins.pc == d.pc &&
+                    ins.op == OP_MEM_LOAD && ins.reg_class == REG_CLASS_GP &&
+                    ins.width == 64u && ins.src0 < fn.num_insts;
+              };
+              if (!is_load(lo) || !is_load(hi)) return false;
+              const auto& base = fn.insts[lo.src0];
+              const auto& addr = fn.insts[hi.src0];
+              if (base.dead || base.op != OP_PARAM || base.reg_class != REG_CLASS_GP ||
+                  base.width != 64u || base.imm > 7u || addr.dead || addr.op != OP_ADD ||
+                  addr.width != 64u || addr.src0 != lo.src0 || addr.src1 >= fn.num_insts ||
+                  fn.insts[addr.src1].op != OP_CONST || fn.insts[addr.src1].imm != 8u)
+                return false;
+              joined_writes->paired_x1 = sub.src0;
+              break;
+            }
+            if (joined_writes->paired_x1 == kNoVal) return false;
+            break;
+          }
+          // #10016 (R15 Cluster M-1, 2574, test_joined_call_results_r15_b_m1):
+          // Admit non-writeback 64-bit GP pair loads strictly targeting x8..x28
+          // (never x0..x7, x29/x30/sp/xzr, writeback, or FP/SIMD).
+          if (!d.flags && d.subop == 0u &&
+              d.rd >= 8u && d.rd <= 28u && d.rm >= 8u && d.rm <= 28u) {
+            break;
+          }
+          if (d.rn != 31u) return false;
+          if (d.subop != 0u && !(d.subop == 2u && d.imm_s > 0)) return false;
+          const bool ok_gp = !d.flags && d.rd >= 19u && d.rm >= 19u;
+          const bool ok_fp = d.flags == DEC_FLAG_FP_SIMD &&
+                             d.rd >= 8u && d.rd <= 15u && d.rm >= 8u && d.rm <= 15u;
+          if (!ok_gp && !ok_fp) return false;
+          break;
+        }
+        case DEC_MEM_LOAD: {
+          // #10016 (R14 H1-A, test_joined_call_results_r14_h3_h1a):
+          // Reject untracked pre-index writeback.
+          // Admit SP-based 64-bit callee-saved post-index restores (x19..x28 or d8..d15)
+          // and non-writeback SP-based 64-bit FP callee-saved restores (d8..d15).
+          // #10016 (R17 Role M): Admit non-FP 64-bit pre-index loads only when
+          // both destination rd and updated base rn are in x8..x28 (never x0..x7,
+          // x29/x30/sp/xzr) unless the guarded entry update below is proven.
+          if (d.addr_mode == ADDR_PRE_INDEX) {
+            // #10016 (3646), test_joined_checked_x1_pair. A pre-index
+            // access can advance the entry pointer before checking two
+            // adjacent bounds. Mirror the address, not the loaded value.
+            if (joined_writes && !b && !d.flags && d.width == 64u && !d.rn &&
+                d.rd >= 8u && d.rd <= 28u && d.imm_s > 0 && !(d.imm_s % 8) &&
+                i + 2u < fn.blk_end[b]) {
+              const auto& other = fn.dec[i];
+              const auto& cmp = fn.dec[i + 1u];
+              if (joined_writes->updated_x0 != kNoVal ||
+                  other.kind != DEC_MEM_LOAD || other.flags || other.rn ||
+                  other.rd < 8u || other.rd > 28u || other.rd == d.rd ||
+                  other.width != 64u || other.addr_mode != ADDR_UNSCALED || other.imm_s != -8 ||
+                  cmp.kind != DEC_SUB_REG || cmp.flags != DEC_FLAG_SETS_FLAGS ||
+                  cmp.width != 64u || cmp.rd != 31u || cmp.rn != other.rd || cmp.rm != d.rd ||
+                  fn.dec[i + 2u].kind != DEC_B_COND) return false;
+              for (uint32_t k = 0u; k < fn.num_insts; ++k) {
+                const auto& load = fn.insts[k];
+                if (load.dead || load.block != b || load.pc != d.pc ||
+                    load.op != OP_MEM_LOAD || load.reg_class != REG_CLASS_GP ||
+                    load.width != 64u || load.src0 >= fn.num_insts) continue;
+                const auto& addr = fn.insts[load.src0];
+                if (addr.dead || addr.block != b || addr.pc != d.pc ||
+                    addr.op != OP_ADD || addr.width != 64u || addr.src0 >= fn.num_insts ||
+                    addr.src1 >= fn.num_insts) return false;
+                const auto& base = fn.insts[addr.src0];
+                const auto& off = fn.insts[addr.src1];
+                if (base.dead || base.op != OP_PARAM || base.reg_class != REG_CLASS_GP ||
+                    base.width != 64u || base.imm || off.op != OP_CONST ||
+                    off.imm != static_cast<uint64_t>(d.imm_s)) return false;
+                joined_writes->updated_x0 = load.src0;
+                break;
+              }
+              if (joined_writes->updated_x0 == kNoVal) return false;
+              break;
+            }
+            if (d.flags || d.width != 64u ||
+                d.rd < 8u || d.rd > 28u || d.rn < 8u || d.rn > 28u)
+              return false;
+            break;
+          }
+          // #10016 (4442). Paired post-index load/store copies may
+          // advance only scratch cursors. LDRB also writes a scratch GP.
+          bool post_d = false;
+          if (joined_writes && d.addr_mode == ADDR_POST_INDEX && i < fn.blk_end[b] &&
+              d.rn >= 8u && d.rn <= 28u) {
+            const auto& store = fn.dec[i];
+            if (store.kind != DEC_MEM_STORE || store.flags != d.flags ||
+                store.addr_mode != ADDR_POST_INDEX || store.rd != d.rd ||
+                store.rn < 8u || store.rn > 28u || store.rn == d.rn ||
+                store.imm_s != d.imm_s) return false;
+            if (!d.flags && d.aux == 1u && d.width == 32u && store.width == 8u &&
+                d.imm_s == 1 && d.rd >= 8u && d.rd <= 28u &&
+                d.rd != d.rn && d.rd != store.rn) break;
+            post_d = d.flags == DEC_FLAG_FP_SIMD && d.width == 64u &&
+                     store.width == 64u && d.rd < 4u && d.imm_s == 8;
+            if (!post_d) return false;
+          }
+          if (!post_d && d.addr_mode == ADDR_POST_INDEX) {
+            if (d.rn != 31u || d.width != 64u || d.imm_s <= 0) return false;
+            const bool ok_gp = !d.flags && d.rd >= 19u && d.rd <= 28u;
+            const bool ok_fp = d.flags == DEC_FLAG_FP_SIMD &&
+                               d.rd >= 8u && d.rd <= 15u;
+            if (!ok_gp && !ok_fp) return false;
+            break;
+          }
+          if (prove_error_reload(b, i - 1u)) break;
+          // #10016 (1322, 2313), test_joined_call_results_q_copy. A full
+          // Q load consumed by a live same-block store is materialized even
+          // when there is no subsequent call. Require a proven address and
+          // mirror the loaded bits at the definition, never by reloading.
+          // #10016 (3040), test_joined_double_copy. A D load clears the
+          // high half. Use the existing 64-bit write tag, not a Q copy.
+          const bool d_copy = d.width == 64u && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+              i < fn.blk_end[b] && fn.dec[i].kind == DEC_MEM_STORE &&
+              fn.dec[i].width == 64u && fn.dec[i].flags == DEC_FLAG_FP_SIMD &&
+              fn.dec[i].rd == d.rd && fn.dec[i].addr_mode == ADDR_UNSIGNED_OFFSET;
+          // #10016, test_joined_cursor_store. Restrict the Q PHI
+          // exception to the store at the checked X0 writeback address.
+          const bool copy_q = d.width == 128u && d.flags == DEC_FLAG_FP_SIMD &&
+              d.rd == 0u && d.addr_mode == ADDR_UNSIGNED_OFFSET && !d.imm_s &&
+              d.rn >= 19u && d.rn <= 28u && cursor_id != kNoVal;
+          if (joined_writes && d.flags == DEC_FLAG_FP_SIMD && (d.width == 128u || d_copy || post_d) &&
+              d.rd < 4u && (post_d || d.addr_mode == ADDR_UNSIGNED_OFFSET ||
+                            d.addr_mode == ADDR_UNSCALED || d.addr_mode == ADDR_REG_OFFSET)) {
+            uint32_t id = kNoVal;
+            if (joined_writes->count >= JoinedReturnWrites::kCapacity ||
+                !has_proven_load_base(b, d.pc, &id, d.width, nullptr, post_d || copy_q)) return false;
+            bool stored = false;
+            for (uint32_t k = id + 1u; k < fn.num_insts; ++k) {
+              const auto& use = fn.insts[k];
+              if (!use.dead && use.block == b && use.op == OP_MEM_STORE &&
+                  use.width == d.width && use.src1 == id && use.pc > d.pc) {
+                if (copy_q) {
+                  if (joined_writes->copy_cursor != kNoVal || use.src0 != cursor_id)
+                    return false;
+                  joined_writes->copy_cursor = use.src0;
+                }
+                stored = true;
+                break;
+              }
+            }
+            if (!stored) return false;
+            const auto tag = static_cast<uint8_t>((d.width == 64u ? 0x50u : 0x40u) | d.rd);
+            if (!joined_writes->append(id, tag)) return false;
+            if (d.width == 128u) pending_q_reads &= ~(1u << d.rd);
+            break;
+          }
+          if (d.flags & DEC_FLAG_FP_SIMD) {
+            // #10016, test_joined_indexed_null (4659). A constant
+            // pool load into a saved D register cannot touch Q0..Q3.
+            if (d.flags == DEC_FLAG_FP_SIMD && d.width == 64u &&
+                d.rd >= 8u && d.rd <= 15u && d.addr_mode == ADDR_UNSIGNED_OFFSET &&
+                d.rn >= 8u && d.rn <= 15u && i >= fn.blk_start[b] + 2u &&
+                fn.dec[i - 2u].kind == DEC_ADRP && fn.dec[i - 2u].rd == d.rn) break;
+            // #10016 (R17 Role M): Admit non-writeback SP-based 32-bit/64-bit FP
+            // callee-saved restores (s8..s15 / d8..d15) alongside d8..d15; they
+            // only write v8..v15 and never touch X0:X1 or Q0..Q3.
+            if (d.flags != DEC_FLAG_FP_SIMD || d.rn != 31u ||
+                (d.width != 32u && d.width != 64u) ||
+                d.rd < 8u || d.rd > 15u)
+              return false;
+            break;
+          }
+          // #10016 (R15 Role L / R16 Role L / R17 Role L):
+          // Strictly admit non-writeback 64-bit GP loads into X0 from SP/FP,
+          // proven callee-saved x19..x28, or proven incoming GP param x0..x7
+          // (`ldr x0, [x0, #off]` / `ldr x0, [x1, #off]`) when the caller
+          // preserves SSA X0 via forward_joined_result_keep_x0. Reject x1..x7
+          // dests, writeback, non-64-bit, unproven/clobbered bases, or FP/SIMD.
+          if (d.rd == 0u) {
+            uint32_t gp_id = kNoVal;
+            // #10016, test_joined_indexed_null. Prove the entire
+            // address, including the loop-carried byte offset. Keep the
+            // live X0 value tested by the immediately following CBZ.
+            const bool indexed_null = d.addr_mode == ADDR_REG_OFFSET &&
+                d.rn >= 19u && d.rn <= 28u && d.rm >= 19u && d.rm <= 28u &&
+                d.rn != d.rm && i < fn.blk_end[b] && fn.dec[i].kind == DEC_CBZ &&
+                !fn.dec[i].rd && fn.dec[i].width == 64u;
+            // #10016, test_joined_nullable_global (4650). Entry
+            // either returns the null global or calls through. Require
+            // ADRP and the actual X0 load and test in the same block,
+            // and require that the taken edge reaches only restores.
+            const bool nullable_global = [&] {
+              if (!joined_writes || b || i < 2u || i + 1u != fn.blk_end[b] ||
+                  d.rn != 8u || d.addr_mode != ADDR_UNSIGNED_OFFSET ||
+                  fn.dec[i - 2u].kind != DEC_ADRP || fn.dec[i - 2u].rd != d.rn ||
+                  fn.dec[i].kind != DEC_CBZ || fn.dec[i].rd || fn.dec[i].width != 64u ||
+                  !has_proven_load_base(b, d.pc)) return false;
+              const uint32_t target = fn.dec[i].target_idx;
+              if (target <= i || fn.word_count < 3u || target >= fn.word_count - 2u ||
+                  fn.dec[fn.word_count - 2u].kind != DEC_SP_ADD_IMM ||
+                  fn.dec[fn.word_count - 1u].kind != DEC_RET) return false;
+              for (uint32_t j = target; j < fn.word_count - 2u; ++j)
+                if (fn.dec[j].kind != DEC_LDP || fn.dec[j].rn != 31u) return false;
+              return true;
+            }();
+            const bool ok_base = (nullable_global || d.rn == 31u || d.rn == 29u ||
+                                  ((d.rn <= 7u || (d.rn >= 19u && d.rn <= 28u)) &&
+                                   has_proven_load_base(b, d.pc, nullptr, 0u, &gp_id)));
+            const bool ok_mode = (indexed_null || d.addr_mode == ADDR_UNSIGNED_OFFSET ||
+                                  d.addr_mode == ADDR_UNSCALED);
+            // #10016 (R14 H3 / R15 Role L / R16 Role R):
+            // Require a nullable/SBO guard test on X0 immediately following the load
+            // (`cbz`/`cbnz x0` or `cmp x0, ...`), rejecting bare post-call X0
+            // clobbers (protects r14_h3_wide_cfg_neg_ldrx0).
+            const bool ok_x0_test =
+                (i < fn.blk_end[b]) &&
+                (((fn.dec[i].kind == DEC_CBZ || fn.dec[i].kind == DEC_CBNZ) &&
+                  fn.dec[i].rd == 0u) ||
+                 (fn.dec[i].kind == DEC_SUB_REG && fn.dec[i].rd == 31u &&
+                  (fn.dec[i].flags & DEC_FLAG_SETS_FLAGS) &&
+                  (fn.dec[i].rn == 0u || fn.dec[i].rm == 0u)));
+            if (!out_replaces_x0 || d.flags || d.width != 64u || !ok_base || !ok_mode)
+              return false;
+            // #10016, test_joined_call_results_direct_guarded_field (1566/1668).
+            // The entry load is compared with the new value. A reload after
+            // retain can fall through to CBZ in a separate block because the
+            // no-retain path also targets that test. The load has exactly one
+            // successor, so its next instruction still guards that reload.
+            const bool entry_compare =
+                b == 0u && d.rn == 0u && ok_x0_test &&
+                fn.dec[i].kind == DEC_SUB_REG && fn.dec[i].width == 64u &&
+                fn.dec[i].rn == 0u && fn.dec[i].rm > 0u && fn.dec[i].rm <= 7u &&
+                i + 1u < fn.blk_end[b] && fn.dec[i + 1u].kind == DEC_B_COND;
+            const bool checked_reload =
+                d.rn >= 19u && d.rn <= 28u && i < fn.word_count &&
+                fn.dec[i].kind == DEC_CBZ && fn.dec[i].rd == 0u &&
+                fn.dec[i].width == 64u;
+            // #10016, test_joined_scratch_comparisons (4800).
+            // Guarded string access: the sign of the byte loaded through
+            // X0 selects the representation. Keep this value from SSA,
+            // whether it came directly from a parameter or from a reload.
+            const bool tagged = [&] {
+              if (i + 3u != fn.blk_end[b] || d.addr_mode != ADDR_UNSIGNED_OFFSET ||
+                  !((!b && d.rn >= 1u && d.rn <= 7u) ||
+                    (b && d.rn >= 19u && d.rn <= 28u))) return false;
+              const auto& tag = fn.dec[i];
+              const auto& mask = fn.dec[i + 1u];
+              const auto& test = fn.dec[i + 2u];
+              return tag.kind == DEC_MEM_LOAD && tag.flags == DEC_FLAG_SIGNED &&
+                  tag.addr_mode == ADDR_UNSIGNED_OFFSET && !tag.rn && tag.aux == 1u &&
+                  tag.rd >= 8u && tag.rd <= 15u && tag.width == 32u &&
+                  mask.kind == DEC_LOGIC_IMM && !mask.flags && !mask.subop &&
+                  mask.rd >= 8u && mask.rd <= 15u && mask.rd != tag.rd &&
+                  mask.rn == tag.rd && mask.width == 32u && mask.imm_u == 255u &&
+                  test.kind == DEC_TBNZ && test.rd == tag.rd && test.aux == 31u;
+            }();
+            all_x0_tagged &= tagged;
+            if (nullable_global) {
+              if (saw_x0_load) return false;
+              joined_writes->nullable_global = true;
+            } else if (joined_writes && joined_writes->nullable_global) return false;
+            saw_x0_load = true;
+            // #10016 (3218). On the call-free pre-prologue exit X0
+            // must remain untouched. Mirror this nullable load where it
+            // executes, so a later call still supersedes it on its arm.
+            if (joined_writes && pre_prol_guard[0] && checked_reload && ok_x0_test &&
+                i >= fn.blk_start[b] + 2u && fn.dec[i - 2u].kind == DEC_BL &&
+                fn.dec[i].target_idx < fn.word_count &&
+                fn.dec[fn.dec[i].target_idx].kind == DEC_MEM_LOAD &&
+                fn.dec[fn.dec[i].target_idx].rn == 31u &&
+                fn.dec[fn.dec[i].target_idx].width == 128u) {
+              if (joined_writes->nullable_x0 != kNoVal || gp_id == kNoVal) return false;
+              joined_writes->nullable_x0 = gp_id;
+              break;
+            }
+            saw_entry_field_compare |= entry_compare;
+            saw_checked_reload |= checked_reload;
+            all_field_loads_guarded &= entry_compare || checked_reload;
+            if (!ok_x0_test) saw_bare_x0_load = true;
+            *out_replaces_x0 = true;
+            break;
+          }
+          if (d.rd < 8u) return false;
+          break;
+        }
+        case DEC_MEM_STORE:
+          if (joined_writes && d.flags == DEC_FLAG_FP_SIMD && d.width == 64u &&
+              d.addr_mode == ADDR_POST_INDEX && d.rn >= 8u && d.rn <= 28u &&
+              i > fn.blk_start[b] + 1u && fn.dec[i - 2u].kind == DEC_MEM_LOAD &&
+              fn.dec[i - 2u].addr_mode == ADDR_POST_INDEX &&
+              fn.dec[i - 2u].rn >= 8u && fn.dec[i - 2u].rn <= 28u)
+            break;  // The immediate predecessor validates both halves.
+          if (joined_writes && !d.rn && d.addr_mode == ADDR_POST_INDEX &&
+              i > fn.blk_start[b] + 1u) {
+            const auto id = cursor_id;
+            if (id == kNoVal || fn.insts[id].pc != d.pc || joined_writes->saw_cursor_store)
+              return false;
+            joined_writes->saw_cursor_store = true;
+            --i;  // The same proof consumed MOV X0,X8 in this block.
+            break;
+          }
+          // #10016 (R17 Role M): Admit non-FP writeback stores only when the
+          // updated base register rn is in x8..x28 (never x0..x7, x29/x30/sp/xzr).
+          if ((d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) &&
+              (d.flags != 0u || d.rn < 8u || d.rn > 28u))
+            return false;
+          break;
+        case DEC_FP_FROM_SP:
+          // #10016 (R16 Role A, 1044/1191/1865/3952/3921, test_joined_call_results_r16_a_entry_passthrough):
+          // `add x29, sp, #imm` writes only FP (x29), leaving X0:X1 and Q0..Q3 intact.
+          if ((d.flags & ~DEC_FLAG_USES_SP) || d.rd != 29u || d.rn != 31u || d.width != 64u)
+            return false;
+          break;
+        case DEC_STP:
+          // #10016 (R16 Role A, 1044/1191/1865, test_joined_call_results_r16_a_entry_passthrough):
+          // Allow entry-block prologue callee-saved pre-index saves (`stp xA, xB, [sp, #-imm]!`
+          // with x19..x30 or d8..d15); they write only stack memory and SP, never X0:X1/Q0..Q3.
+          if (b == 0u && d.subop == 1u && d.addr_mode == ADDR_PRE_INDEX &&
+              d.rn == 31u && d.width == 64u && d.imm_s < 0) {
+            const bool ok_gp = !d.flags && d.rd >= 19u && d.rd <= 30u &&
+                               d.rm >= 19u && d.rm <= 30u;
+            const bool ok_fp = d.flags == DEC_FLAG_FP_SIMD &&
+                               d.rd >= 8u && d.rd <= 15u &&
+                               d.rm >= 8u && d.rm <= 15u;
+            if (ok_gp || ok_fp) break;
+          }
+          if (d.subop || d.addr_mode == ADDR_PRE_INDEX || d.addr_mode == ADDR_POST_INDEX) return false;
+          break;
+        case DEC_ADD_IMM:
+        case DEC_SUB_IMM:
+        case DEC_LOGIC_IMM:
+          if ((d.flags & DEC_FLAG_FP_SIMD) ||
+              (d.rd == 31u ? !(d.flags & DEC_FLAG_SETS_FLAGS) : (d.rd < 8u || d.rd > 28u)))
+            return false;
+          break;
+        case DEC_MOVZ:
+          // #10016 (3040): keep the SSA zero alternative to a call's
+          // X0 only with the checked entry-X1 restoration below.
+          if (joined_writes && out_replaces_x0 && !d.rd && !d.flags &&
+              d.width == 64u && !d.imm_u) {
+            joined_writes->saw_x0_zero = true;
+            *out_replaces_x0 = true;
+            break;
+          }
+          // #10016 (3488), test_joined_w0_literal. MOVZ W0 zero-extends
+          // its literal into X0. Keep this SSA result across the join and
+          // restore X1 and Q0..Q3 from the entry or most recent BL bank.
+          if (out_replaces_x0 && d.rd == 0u && !d.flags && d.width == 32u) {
+            saw_w0_literal = true;
+            *out_replaces_x0 = true;
+            break;
+          }
+          [[fallthrough]];
+        case DEC_ADD_REG:
+        case DEC_MOVN:
+        case DEC_MOVK:
+        case DEC_LOGIC_REG:
+          // #10016 (3040), test_joined_double_copy. MOV X1,Xsaved
+          // immediately follows BL. Require the exact entry X1 live in
+          // Xsaved at that call and independently verify its C spill.
+          if (joined_writes && d.kind == DEC_LOGIC_REG && d.rd == 1u &&
+              d.rn == 31u && d.rm >= 19u && d.rm <= 28u && !d.flags &&
+              d.width == 64u && d.subop == 4u && !d.aux && i >= fn.blk_start[b] + 2u &&
+              fn.dec[i - 2u].kind == DEC_BL) {
+            if (joined_writes->restore_x1_call != kNoVal || !fn.call_snaps) return false;
+            for (uint32_t k = 0u; k < fn.num_call_snaps; ++k) {
+              const auto& snap = fn.call_snaps[k];
+              if (snap.call_inst >= fn.num_insts ||
+                  fn.insts[snap.call_inst].pc != fn.dec[i - 2u].pc) continue;
+              if (snap.gp[d.rm] >= fn.num_insts) return false;
+              const auto& saved = fn.insts[snap.gp[d.rm]];
+              if (saved.dead || saved.op != OP_PARAM || saved.imm != 1u ||
+                  saved.reg_class != REG_CLASS_GP || saved.width != 64u) return false;
+              joined_writes->restore_x1_call = snap.call_inst;
+              break;
+            }
+            if (joined_writes->restore_x1_call == kNoVal) return false;
+            break;
+          }
+          // #10016, test_joined_scratch_comparisons. X2 is a
+          // comparison temporary, copied directly from a BL result.
+          // Neither MOV nor the tag test alters X0:X1 or Q0..Q3.
+          if (d.kind == DEC_LOGIC_REG && !d.flags && d.width == 64u &&
+              d.subop == 4u && !d.aux && d.rd == 2u && d.rn == 31u && !d.rm &&
+              i >= fn.blk_start[b] + 2u && fn.dec[i - 2u].kind == DEC_BL &&
+              i + 2u == fn.blk_end[b] && i + 3u < fn.word_count) {
+            const auto& tag = fn.dec[i];
+            const auto& sign = fn.dec[i + 1u];
+            const auto& cmp = fn.dec[i + 2u];
+            if (tag.kind == DEC_MEM_LOAD && tag.flags == DEC_FLAG_SIGNED && tag.width == 64u &&
+                tag.addr_mode == ADDR_UNSIGNED_OFFSET && tag.rd == 8u &&
+                tag.rn >= 19u && tag.rn <= 28u && tag.aux == 1u &&
+                sign.kind == DEC_TBNZ && sign.rd == tag.rd && sign.aux == 63u &&
+                cmp.kind == DEC_SUB_REG && cmp.width == 64u && cmp.rd == 31u &&
+                cmp.flags == DEC_FLAG_SETS_FLAGS && cmp.rn == d.rd &&
+                cmp.rm == tag.rd && fn.dec[i + 3u].kind == DEC_B_COND)
+              break;
+          }
+          if ((d.flags & DEC_FLAG_FP_SIMD) ||
+              (d.rd != 31u && (d.rd < 8u || d.rd > 28u)))
+            return false;
+          break;
+        case DEC_ADRP:
+          // #10016 (R17 Role H): ADRP writes only GP register d.rd (no memory/FP/flags).
+          if ((d.flags & DEC_FLAG_FP_SIMD) || d.rd < 8u || d.rd > 28u) return false;
+          break;
+        case DEC_SUB_REG:
+          // #10016 (R17 Role H, 2635): SUB/SUBS writes only GP d.rd (or xzr) and optional NZCV flags.
+          if ((d.flags & DEC_FLAG_FP_SIMD) ||
+              (d.rd != 31u && (d.rd < 8u || d.rd > 28u)))
+            return false;
+          break;
+        case DEC_COND_SEL:
+          if (d.rd < 8u || d.rd > 28u || (d.flags & DEC_FLAG_FP_SIMD)) return false;
+          break;
+        case DEC_SDIV:
+        case DEC_UDIV:
+        case DEC_SBFM:
+        case DEC_UBFM:
+        case DEC_MADD:
+        case DEC_MSUB:
+          // #10016 (R16 Role H, 3931, test_joined_call_results_r16_h_alu_ccmp;
+          // R17 Role H, 2635/4659): Pure integer division (SDIV/UDIV, non-trapping on
+          // AArch64), bitfield/shift (SBFM/UBFM), and multiply-add/sub (MADD/MSUB)
+          // write only GP register d.rd (no memory/FP/flag side effects). Restrict
+          // strictly to scratch/callee-saved x8..x28, never x0..x7/x29/x30/sp.
+          if ((d.flags & DEC_FLAG_FP_SIMD) || d.rd < 8u || d.rd > 28u) return false;
+          break;
+        case DEC_CCMP_IMM:
+        case DEC_CCMP_REG:
+          // #10016 (R16 Role H, test_joined_call_results_r16_h_alu_ccmp):
+          // CCMP/CCMN updates NZCV condition flags only and writes no GPR/FPR.
+          if (d.flags & DEC_FLAG_FP_SIMD) return false;
+          break;
+        case DEC_FP_CMP:
+          // #10016 (R14 H2-A, 1289, test_joined_call_results_r14_h2a):
+          // FCMP/FCMPE updates NZCV flags only and writes no GPR/FPR.
+          break;
+        case DEC_SIMD_UMOV: {
+          // #10016 (2313): extracting an entire D lane writes only the
+          // scratch/callee-saved destination, never the source vector.
+          if (!joined_writes || d.flags != DEC_FLAG_FP_SIMD || d.width != 64u ||
+              d.aux != 64u || d.rn >= 4u || d.rd < 8u || d.rd > 28u) return false;
+          // Require the same-block copy before this read, with no
+          // intervening calls or unsupported vector assignments.
+          pending_q_reads |= 1u << d.rn;
+          break;
+        }
+        case DEC_FP_MOV:
+          // #10016, test_joined_indexed_null. Immediate D8..D15
+          // initialization changes neither return bank.
+          if (d.subop == FP_MOV_IMM && d.flags == DEC_FLAG_FP_SIMD && d.width == 64u &&
+              d.rd >= 8u && d.rd <= 15u) break;
+          // #10016 (R14 H2-A, 2313, test_joined_call_results_r14_h2a):
+          // Allow only FP->GP FMOV into scratch/callee-saved x8..x28
+          // (never FP/SIMD destinations or x0..x7/x29/x30/sp).
+          if (d.subop != FP_MOV_TO_GP || d.rd < 8u || d.rd > 28u) return false;
+          break;
+        case DEC_ATOMIC_LDXR:
+          // #10016 (R14 H2-A, 2758/2227/3990/4833, test_joined_call_results_r14_h2a):
+          // Atomic load-exclusive/acquire writes rd (and rm for LDXP/LDAXP);
+          // require all written GPRs to stay in x8..x28.
+          if (d.rd < 8u || d.rd > 28u) return false;
+          if ((d.subop == ATOMIC_LDXP || d.subop == ATOMIC_LDAXP) &&
+              (d.rm < 8u || d.rm > 28u))
+            return false;
+          break;
+        case DEC_ATOMIC_STXR:
+          // #10016 (R14 H2-A, 2758/2227/3990/4833, test_joined_call_results_r14_h2a):
+          // STLR writes no register; STXR/STLXR/STXP/STLXP write status register
+          // d.ra (rs), which must stay in x8..x28 (never x0..x7/x29/x30/sp).
+          if (d.subop != ATOMIC_STLR && (d.ra < 8u || d.ra > 28u)) return false;
+          break;
+        default: return false;
+      }
+    }
+    if (pending_q_reads) return false;
+    if (found) continue;
+    if (pre_prol_guard[b]) {
+      saw_early_ret = true;
+      continue;
+    }
+    if (b == 0u) {
+      // #10016 (R16 Role A, 1044/1191/1865/3952/3921, test_joined_call_results_r16_a_entry_passthrough):
+      // A call-free path from entry to RET that never writes X0:X1 or Q0..Q3
+      // preserves the incoming entry registers verbatim; the resume wrapper's
+      // entry bank holds those exact values and restores them on return when
+      // no call occurred (state x12 == 0).
+      hit_entry = true;
+      continue;
+    }
+    for (uint32_t i = fn.pred_off[b]; i < fn.pred_off[b + 1u]; ++i) {
+      const uint32_t prev = static_cast<uint32_t>(fn.pred_src[i]);
+      if (prev >= fn.num_blocks) return false;
+      if (fn.cfg.reachable_mask[prev] && !seen[prev]) {
+        seen[prev] = 1u;
+        work[wt++] = prev;
+      }
+    }
+  }
+  // #10016 (R17 Role L, 1053/2509/2458/2562/2602, test_joined_call_results_r17_l_param_base_entry):
+  // When saw_blr is true, downstream requires resume_x8_general (which snapshots
+  // entry x0..x7, q0..q7 into hex_bank and restores x1 + q0..q3 on 0-call return
+  // while keeping C-returned SSA X0). Direct calls require a proven general
+  // frame below. Do not combine the immediate and field-load proofs.
+  if (joined_writes && (joined_writes->saw_x0_zero || joined_writes->restore_x1_call != kNoVal)) {
+    if (!hit_entry || !joined_writes->saw_x0_zero || joined_writes->restore_x1_call == kNoVal ||
+        saw_blr || saw_x0_load || saw_w0_literal || !joined_writes->count) return false;
+  } else if (saw_w0_literal) {
+    if (!hit_entry || saw_blr || saw_x0_load) return false;
+  } else if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr &&
+             joined_writes && saw_x0_load && all_x0_tagged) {
+    joined_writes->tagged_x0 = true;
+  } else if (hit_entry && out_replaces_x0 && *out_replaces_x0 && !saw_blr) {
+    if (!(joined_writes && joined_writes->nullable_global) &&
+        (!saw_entry_field_compare || !saw_checked_reload || !all_field_loads_guarded))
+      return false;
+    // All loads have a guard, including fallthrough to a shared CBZ.
+    saw_bare_x0_load = false;
+  }
+  if (out_reaches_entry) *out_reaches_entry = hit_entry;
+  if (out_has_bare_x0_load) *out_has_bare_x0_load = saw_bare_x0_load;
+  else if (saw_bare_x0_load && !saw_blr) return false;
+  if (saw_scalar_write) {
+    if (!joined_writes || !saw_selection || !saw_scale || !hit_entry || !saw_blr ||
+        saw_early_ret || (out_replaces_x0 && *out_replaces_x0)) return false;
+    if (!joined_scalar_inputs(fn, *joined_writes)) return false;
+    joined_writes->scalar_selection = true;
+  }
+  if (joined_writes && (joined_writes->saw_cursor_store || joined_writes->copy_cursor != kNoVal)) {
+    if (!joined_writes->saw_cursor_store || joined_writes->copy_cursor == kNoVal ||
+        !hit_entry || saw_blr || saw_early_ret || (out_replaces_x0 && *out_replaces_x0))
+      return false;
+  }
+  if (joined_writes && (joined_writes->stack_q != kNoVal || joined_writes->nullable_x0 != kNoVal)) {
+    if (!saw_early_ret || joined_writes->stack_q == kNoVal ||
+        joined_writes->nullable_x0 == kNoVal || joined_writes->updated_x0 != kNoVal ||
+        (out_replaces_x0 && *out_replaces_x0)) return false;
+  }
+  if (saw_early_ret) {
+    if (!out_has_early_ret || (out_replaces_x0 && *out_replaces_x0)) return false;
+    *out_has_early_ret = true;
+  }
+  return sources >= 1u;
+}
+
+}  // namespace
+
+// Internal test entry point for verifying joined_call_results preconditions directly.
+bool joined_call_results_for_test(hex::Arena& scratch_arena, const SsaFunction& fn);
+bool joined_call_results_for_test(hex::Arena& scratch_arena, const SsaFunction& fn) {
+  return joined_call_results(scratch_arena, fn);
+}
+
+namespace {
 
 static inline bool post_call_dce_has_side_effect(const IrInst& ins) {
   switch (ins.op) {
@@ -44,7 +1295,7 @@ static inline bool post_call_dce_has_side_effect(const IrInst& ins) {
 static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
                                           SsaFunction& fn,
                                           const SsaCallAbiTable& table,
-                                          uint64_t self_addr) {
+                                          uint64_t self_addr, bool recompile) {
   const uint32_t ni = fn.num_insts;
   if (ni == 0u) return;
   uint8_t* live = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, ni);
@@ -52,8 +1303,16 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
   if (!live || !work) return;  // OOM: skip DCE cleanly rather than corrupting IR.
 
   uint32_t wt = 0u;
-  auto mark_live = [&](uint32_t v) {
-    if (v != kNoVal && v < ni && !fn.insts[v].dead && !live[v]) {
+  // PR #10016 / 4929016482, test_computed_capture_address.
+  // ADD X8,X1,#8 need not have any ordinary users. The captured BL
+  // introduces a new SSA use after initial DCE. Restore only the
+  // selected address and its dependencies, including shared PHIs.
+  // Keeping all X8 snapshots live produces a spurious in_x8 on 1182.
+  auto mark_live = [&](uint32_t v, bool new_use = false) {
+    if (v >= ni) return;
+    auto& def = fn.insts[v];
+    if (new_use && def.use_count < 0xffffu) ++def.use_count;
+    if (!live[v] && (!def.dead || new_use)) {
       live[v] = 1u;
       work[wt++] = v;
     }
@@ -62,9 +1321,16 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
   for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
     if (!fn.cfg.reachable_mask[b]) continue;
     if (fn.terms[b].val != kNoVal) mark_live(fn.terms[b].val);
+    if (fn.fp_returns) fn.fp_returns[b].for_each(mark_live);
   }
+  if (fn.ret_gp_x1 != kNoVal) mark_live(fn.ret_gp_x1);
   for (uint32_t i = 0u; i < ni; ++i) {
     const IrInst& ins = fn.insts[i];
+    // #10016, test_resume_x8_sp_copy_on_one_edge. Only the selected MOV
+    // supplies the bank write. Its X8 PHI can stay dead.
+    if (recompile && table.resume_writes && i < table.resume_inst_count &&
+        table.resume_writes[i] == 8u && ins.op == OP_COPY)
+      mark_live(i, true);
     if (ins.dead) continue;
     if (ins.op == OP_PARAM || ins.op == OP_CALLEE_SAVED) {
       mark_live(i);
@@ -80,9 +1346,47 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
     if (site.call_inst_id >= ni) continue;
     const IrInst& ci = fn.insts[site.call_inst_id];
     if (ci.dead || ci.block >= fn.num_blocks || !fn.cfg.reachable_mask[ci.block]) continue;
-    if (site.abi.uses_x8_sret && site.sret_value_id != kNoVal) {
-      mark_live(site.sret_value_id);
+    if (site.abi.uses_x8_sret) mark_live(site.sret_value_id);
+    else if (recompile && site.capture_call_outputs) mark_live(site.sret_value_id, true);
+    // #10016, test_resume_mixed_receiver. The verified loop PHI is
+    // consumed by the physical receiver even if no C argument uses it.
+    if (recompile && table.mixed_receiver && site.has_resume_x20_val &&
+        site.resume_x20_val < ni && fn.insts[site.resume_x20_val].op == OP_PHI)
+      mark_live(site.resume_x20_val, true);
+    if (recompile && site.has_resume_x8) mark_live(site.resume_x8_val, true);
+    // #10016, test_receiver_record_tail. Preserve the receiver load at
+    // the original LDP, before any payload writes to the call frame.
+    // #10016, test_resume_saved_triples: preserve each receiver at its load.
+    if (recompile && site.has_resume_x20_val &&
+        (table.resume_saved_doubles || (table.count == 1u && site.resume_icall_target_is_x8))) mark_live(site.resume_x20_val, true);
+    if (recompile && site.resume_vec_mask) {
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        if (site.resume_vec_mask & (1u << r)) mark_live(site.resume_vec_vals[r], true);
+      }
     }
+    if (recompile && site.resume_extra_gp_mask) {
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        if (site.resume_extra_gp_mask & (1u << r)) mark_live(site.resume_extra_gp_vals[r], true);
+      }
+    }
+    if (recompile && site.pass_entry_vectors && site.bridge_overrides) {
+      if (site.bridge_vec_mask) {
+        for (uint32_t r = 0u; r < 8u; ++r) {
+          if (site.bridge_vec_mask & (1u << r)) mark_live(site.bridge_overrides->vec_vals[r], true);
+        }
+      }
+      if (site.bridge_gp_override_mask) {
+        for (uint32_t r = 0u; r < 8u; ++r) {
+          if (site.bridge_gp_override_mask & (1u << r)) mark_live(site.bridge_overrides->gp_vals[r], true);
+        }
+      }
+    }
+    // #10016, test_single_gp_window. In 963 the receiver load
+    // has no ordinary users. Only an actual stack bridge consumes it.
+    if (recompile && site.outgoing_frame_bytes && site.capture_call_outputs &&
+        (ci.call_arg_flags & IR_CALL_SAVED_RECEIVER) && fn.call_snaps &&
+        fn.num_call_snaps == 1u && fn.call_snaps[0].call_inst == site.call_inst_id)
+      mark_live(fn.call_snaps[0].gp[20], true);
     const uint32_t max_args = (site.arg_count < hex::abi::kMaxClassifierArgs)
                                   ? site.arg_count
                                   : hex::abi::kMaxClassifierArgs;
@@ -113,25 +1417,31 @@ static void sweep_dead_ssa_after_callargs(hex::Arena& scratch_arena,
 
   uint32_t wh = 0u;
   while (wh < wt) {
-    const IrInst& ins = fn.insts[work[wh++]];
-    mark_live(ins.src0);
-    mark_live(ins.src1);
-    mark_live(ins.src2);
-    mark_live(ins.mem_token);
+    auto& ins = fn.insts[work[wh++]];
+    const bool restored = ins.dead;
+    if (restored) {
+      ins.dead = 0u;
+      ++fn.live_inst_count;
+    }
+    auto operand = [&](uint32_t id) { mark_live(id, restored); };
+    operand(ins.src0);
+    operand(ins.src1);
+    operand(ins.src2);
+    operand(ins.mem_token);
     if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
-      mark_live(static_cast<uint32_t>(ins.imm));
+      operand(static_cast<uint32_t>(ins.imm));
     }
     if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
         ins.phi_off <= fn.num_phi_args && ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
       for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
-        mark_live(fn.phi_args[ins.phi_off + k].val);
+        operand(fn.phi_args[ins.phi_off + k].val);
       }
     }
     if (fn.call_args && ins.call_arg_cnt > 0u &&
         ins.call_arg_off <= fn.num_call_args &&
         ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
       for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
-        mark_live(fn.call_args[ins.call_arg_off + k]);
+        operand(fn.call_args[ins.call_arg_off + k]);
       }
     }
   }
@@ -156,29 +1466,75 @@ static bool accesses_fp_environment(const SsaFunction& fn) {
 }
 
 // A call to a prototyped void callee defines no return value: x0 after it is
-// register residue. When every reachable RET only forwards such a call result
-// the function is void, and `return voidcall();` is not valid C. Mixed or PHI
-// merged returns stay untouched (they are not a proven void function).
+// register residue. When every reachable RET only forwards such proven void
+// call results (directly or through a shared epilogue PHI of proven void calls),
+// the function is void, and `return voidcall();` is not valid C.
 static bool every_ret_forwards_void_call(const SsaFunction& fn, const SsaCallAbiTable& table) {
+  auto is_proven_void_call = [&](uint32_t inst_id) -> bool {
+    if (inst_id >= fn.num_insts || fn.insts[inst_id].dead || fn.insts[inst_id].op != OP_CALL) {
+      return false;
+    }
+    for (uint32_t i = 0u; i < table.count; ++i) {
+      const SsaCallSite& site = table.sites[i];
+      if (site.call_inst_id == inst_id) {
+        // Guard (PR #10016 review thread 4838360586, regression
+        // test_ir_decompile_native test_undeclared_return_is_not_void): a
+        // resolver may know the arguments but not the return
+        // (has_return == false); the classified VOID default then proves
+        // nothing, and two such calls joined at a RET must keep X0.
+        return site.has_proto && !site.proto_inferred && site.ret_declared &&
+               site.abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
+      }
+    }
+    return false;
+  };
+
   bool any = false;
   for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
     if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
-    uint32_t v = fn.terms[b].val;
-    if (v == kNoVal) return false;
-    for (uint32_t hop = 0u; hop < 16u && v < fn.num_insts && fn.insts[v].op == OP_COPY; ++hop) {
-      v = fn.insts[v].src0;
-    }
-    if (v >= fn.num_insts || fn.insts[v].dead || fn.insts[v].op != OP_CALL) return false;
-    bool void_call = false;
-    for (uint32_t i = 0u; i < table.count; ++i) {
-      const SsaCallSite& site = table.sites[i];
-      if (site.call_inst_id == v) {
-        void_call = site.has_proto && !site.proto_inferred &&
-                    site.abi.ret.kind == hex::decomp::ir::CallReturnKind::VOID;
-        break;
+    const uint32_t root = fn.terms[b].val;
+    if (root == kNoVal || root >= fn.num_insts) return false;
+
+    uint32_t walk[64] = {root};
+    uint32_t count = 1u;
+    bool saw_void_leaf = false;
+    for (uint32_t j = 0u; j < count; ++j) {
+      const uint32_t id = walk[j];
+      if (id >= fn.num_insts || fn.insts[id].dead) return false;
+      const IrInst& ins = fn.insts[id];
+      auto push = [&](uint32_t next) -> bool {
+        if (next >= fn.num_insts) return false;
+        for (uint32_t s = 0u; s < count; ++s) {
+          if (walk[s] == next) return true;
+        }
+        if (count == 64u) return false;
+        walk[count++] = next;
+        return true;
+      };
+      if (ins.op == OP_COPY) {
+        if (!push(ins.src0)) return false;
+        continue;
       }
+      if (ins.op == OP_PHI) {
+        if (!fn.phi_args || ins.phi_cnt == 0u ||
+            ins.phi_off > fn.num_phi_args ||
+            ins.phi_cnt > fn.num_phi_args - ins.phi_off) {
+          return false;
+        }
+        bool any_reachable_arm = false;
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          const PhiArg& arm = fn.phi_args[ins.phi_off + k];
+          if (arm.pred_blk >= fn.num_blocks || !fn.cfg.reachable_mask[arm.pred_blk]) continue;
+          any_reachable_arm = true;
+          if (!push(arm.val)) return false;
+        }
+        if (!any_reachable_arm) return false;
+        continue;
+      }
+      if (!is_proven_void_call(id)) return false;
+      saw_void_leaf = true;
     }
-    if (!void_call) return false;
+    if (!saw_void_leaf) return false;
     any = true;
   }
   return any;
@@ -221,34 +1577,72 @@ static bool resolve_call_arg_roots_v2(void* user,
   if (!ctx || !ctx->protos || !ctx->protos->resolve) return true;
 
   hex::abi::CallPrototype proto{};
-  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto) || !proto.has_args) {
+  if (!ctx->protos->resolve(ctx->protos->user, target, call_inst_id, &proto)) {
     return true;
   }
 
   hex::decomp::ir::IrCallSiteMaterialization mat{};
   hex::decomp::ir::materialize_call_abi(ctx->abi_variant, target, proto, mat);
-  if (mat.partial && (!proto.variadic || (mat.gp_arg_mask == 0u && mat.fp_arg_mask == 0u && proto.arg_count != 0u))) {
-    out->proto_known = false;
-    return true;
+  out->proto_inferred = proto.caller_inferred;
+  if (proto.has_args &&
+      !(mat.partial && (!proto.variadic || (mat.gp_arg_mask == 0u && mat.fp_arg_mask == 0u && proto.arg_count != 0u)))) {
+    out->proto_known = true;
+    out->is_variadic = proto.variadic;
+
+    uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
+    if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
+      gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
+    }
+    const uint64_t fp_bits =
+        static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
+    out->reg_mask = gp_bits | fp_bits;
+    out->leaf_preserves_arg_tail = proto.callee_inferred;
   }
 
-  out->proto_known = true;
-  out->is_variadic = proto.variadic;
-
-  uint64_t gp_bits = static_cast<uint64_t>(mat.gp_arg_mask & 0x1FFu);
-  if (ctx->abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64) {
-    gp_bits |= static_cast<uint64_t>((mat.gp_arg_mask & 0x00700000u) | 0x00700000u);
+  const bool ret_kind_allows_aggregate =
+      mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA ||
+      mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI;
+  // Even a caller-inferred signature can constrain how a call will be
+  // lowered. The width is only a hint unless ret_proto_known is set below.
+  if (proto.has_return && !mat.uses_x8_sret && !mat.ret.partial &&
+      mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR &&
+      (mat.ret.bits == 32u || mat.ret.bits == 64u)) {
+    out->ret_fp_bits = static_cast<uint8_t>(mat.ret.bits);
   }
-  const uint64_t fp_bits =
-      static_cast<uint64_t>(mat.fp_arg_mask & 0xFFu) << SsaBuildOptions::kCallArgRootVecShift;
-  out->reg_mask = gp_bits | fp_bits;
-  if (proto.has_return && !mat.partial && !mat.uses_x8_sret &&
-      !mat.ret.is_aggregate && !mat.ret.swift_throws &&
-      mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2 &&
-      mat.ret.reg_count == 2u &&
-      mat.ret.regs[1].bank == hex::abi::RegBank::GP &&
-      mat.ret.regs[1].index == 1u) {
-    out->ret_reg_mask |= (1ULL << 1u);
+  if (proto.has_return && !proto.caller_inferred && !mat.uses_x8_sret &&
+      !mat.ret.partial &&
+      (!mat.ret.is_aggregate || ret_kind_allows_aggregate) &&
+      mat.ret.kind != hex::decomp::ir::CallReturnKind::UNKNOWN &&
+      mat.ret.kind != hex::decomp::ir::CallReturnKind::SRET_X8) {
+    out->ret_proto_known = true;
+    out->ret_is_void = (mat.ret.kind == hex::decomp::ir::CallReturnKind::VOID);
+    if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR2 &&
+        mat.ret.reg_count == 2u &&
+        mat.ret.regs[0].bank == hex::abi::RegBank::GP &&
+        mat.ret.regs[1].bank == hex::abi::RegBank::GP &&
+        mat.ret.regs[0].index == 0u &&
+        mat.ret.regs[1].index == 1u) {
+      out->ret_reg_mask |= (1ULL << 0u) | (1ULL << 1u);
+    } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::GPR1 &&
+               mat.ret.reg_count >= 1u &&
+               mat.ret.regs[0].bank == hex::abi::RegBank::GP) {
+      out->ret_reg_mask |= (1ULL << mat.ret.regs[0].index);
+    } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::FP_SCALAR ||
+               mat.ret.kind == hex::decomp::ir::CallReturnKind::HFA_HVA) {
+      for (uint32_t r = 0u; r < mat.ret.reg_count && r < 4u; ++r) {
+        if (mat.ret.regs[r].bank == hex::abi::RegBank::FP && mat.ret.regs[r].index < 8u) {
+          out->ret_reg_mask |= (1ULL << (SsaBuildOptions::kCallArgRootVecShift + mat.ret.regs[r].index));
+        }
+      }
+    } else if (mat.ret.kind == hex::decomp::ir::CallReturnKind::SWIFT_MULTI) {
+      for (uint32_t r = 0u; r < mat.ret.reg_count && r < 4u; ++r) {
+        if (mat.ret.regs[r].bank == hex::abi::RegBank::GP && mat.ret.regs[r].index < 31u) {
+          out->ret_reg_mask |= (1ULL << mat.ret.regs[r].index);
+        } else if (mat.ret.regs[r].bank == hex::abi::RegBank::FP && mat.ret.regs[r].index < 8u) {
+          out->ret_reg_mask |= (1ULL << (SsaBuildOptions::kCallArgRootVecShift + mat.ret.regs[r].index));
+        }
+      }
+    }
   }
   return true;
 }
@@ -303,13 +1697,110 @@ static bool same_return_type(const CType& a, const CType& b) {
   return a.kind == b.kind && a.width_bits == b.width_bits && a.ptr_depth == b.ptr_depth;
 }
 
+static uint16_t arm64_long_double_bits(hex::abi::Arm64AbiVariant abi) {
+  switch (abi) {
+    case hex::abi::Arm64AbiVariant::AAPCS64: return 128u;
+    case hex::abi::Arm64AbiVariant::DARWIN_ARM64:
+    case hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64: return 64u;
+  }
+  // Unknown ABI: do not infer a long-double width without a known layout.
+  return 0u;
+}
+
+// Width of a well-known Apple floating typedef, or 0. These names keep the
+// user's spelling in the output but are not part of the generic C type
+// parser, whose other callers must keep treating them as opaque.
+static uint32_t known_fp_alias_bits(const char* s, uint32_t n) {
+  auto is_ws = [](char c) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+  };
+  auto trim = [&]() {
+    while (n > 0u && is_ws(s[0])) { ++s; --n; }
+    while (n > 0u && is_ws(s[n - 1u])) --n;
+  };
+  auto eq_span = [](const char* p, uint32_t len, const char* lit) -> bool {
+    uint32_t i = 0u;
+    for (; i < len && lit[i] != '\0'; ++i) {
+      if (p[i] != lit[i]) return false;
+    }
+    return i == len && lit[i] == '\0';
+  };
+  auto is_qual = [&](const char* p, uint32_t len) -> bool {
+    return eq_span(p, len, "const") || eq_span(p, len, "volatile") ||
+           eq_span(p, len, "restrict") || eq_span(p, len, "__restrict") ||
+           eq_span(p, len, "__restrict__");
+  };
+  trim();
+  for (;;) {
+    bool stripped = false;
+    uint32_t w = 0u;
+    while (w < n && !is_ws(s[w])) ++w;
+    if (w < n && is_qual(s, w)) {
+      s += w;
+      n -= w;
+      trim();
+      stripped = true;
+    }
+    uint32_t end_w = n;
+    while (end_w > 0u && !is_ws(s[end_w - 1u])) --end_w;
+    if (end_w > 0u && is_qual(s + end_w, n - end_w)) {
+      n = end_w;
+      trim();
+      stripped = true;
+    }
+    if (!stripped) break;
+  }
+  auto eq = [&](const char* lit) -> bool { return eq_span(s, n, lit); };
+  // CGFloat is double on every 64-bit Apple target.
+  if (eq("CGFloat") || eq("NSTimeInterval") || eq("CFTimeInterval") ||
+      eq("CFAbsoluteTime") || eq("Float64")) {
+    return 64u;
+  }
+  if (eq("Float32")) return 32u;
+  // <math.h> evaluation types. AArch64 has FLT_EVAL_METHOD 0 under AAPCS64
+  // and Darwin, so float_t is float and double_t is double (PR #10016 review
+  // thread 4835574442: `double_t` with `fadd d0, d0, d1; ret` was rejected;
+  // regression test_ir_decompile_native test_declared_fp_return_spellings).
+  if (eq("float_t")) return 32u;
+  if (eq("double_t")) return 64u;
+  return 0u;
+}
+
+static SsaBuildOptions::ExplicitRetBank user_explicit_ret_bank(
+    const hex::decompiler::UserDecompileContext* ctx, hex::abi::Arm64AbiVariant abi) {
+  if (user_declares_void_return(ctx)) return SsaBuildOptions::ExplicitRetBank::VOID;
+  if (!ctx || !ctx->has_ret_type()) return SsaBuildOptions::ExplicitRetBank::NONE;
+  const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len, arm64_long_double_bits(abi));
+  if (declared.ptr_depth != 0u || declared.kind == TypeKind::PTR) {
+    return SsaBuildOptions::ExplicitRetBank::GP;
+  }
+  if ((declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE) &&
+      (declared.bit_width == 32u || declared.bit_width == 64u)) {
+    return SsaBuildOptions::ExplicitRetBank::FP;
+  }
+  if (declared.is_unknown() && known_fp_alias_bits(ctx->ret_type, ctx->ret_type_len) != 0u) {
+    return SsaBuildOptions::ExplicitRetBank::FP;
+  }
+  if ((declared.kind == TypeKind::INT_N || declared.kind == TypeKind::UINT_N) &&
+      declared.bit_width > 0u && declared.bit_width <= 64u) {
+    return SsaBuildOptions::ExplicitRetBank::GP;
+  }
+  return SsaBuildOptions::ExplicitRetBank::NONE;
+}
+
 static bool explicit_tail_return_matches(
-    const hex::decompiler::UserDecompileContext* ctx, const CType& callee) {
+    const hex::decompiler::UserDecompileContext* ctx, const CType& callee,
+    hex::abi::Arm64AbiVariant abi) {
   // A declared void wrapper can discard a result; a non-void wrapper cannot
   // gain a C conversion that the machine's sibling branch does not execute.
   if (user_declares_void_return(ctx)) return true;
   if (!ctx || !ctx->has_ret_type() || callee.ptr_depth != 0u) return false;
-  const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len);
+  const IrType declared = parse_c_type(ctx->ret_type, ctx->ret_type_len, arm64_long_double_bits(abi));
+  if (declared.is_unknown()) {
+    const uint32_t alias_bits = known_fp_alias_bits(ctx->ret_type, ctx->ret_type_len);
+    return alias_bits != 0u && callee.kind == CTYPE_FLOAT &&
+           alias_bits == callee.width_bits;
+  }
   if (declared.bit_width != callee.width_bits) return false;
   switch (declared.kind) {
     case TypeKind::INT_N: return callee.kind == CTYPE_INT;
@@ -496,8 +1987,14 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   SsaBuildOptions ssa_opts{};
   ssa_opts.darwin_abi = (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_ARM64 ||
                          in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
-  ssa_opts.is_swift_abi = in.swift_abi;
+  ssa_opts.is_swift_abi =
+      in.swift_abi || (in.abi_variant == hex::abi::Arm64AbiVariant::DARWIN_SWIFT_ARM64);
   ssa_opts.run_optimize = true;
+  ssa_opts.require_lowerable_entry = true;
+  ssa_opts.preserve_display_returns = in.output_intent == IrV2OutputIntent::Display &&
+      !(in.user_ctx && in.user_ctx->has_ret_type());
+  ssa_opts.check_executable_return_abi = in.output_intent == IrV2OutputIntent::Recompile;
+  ssa_opts.explicit_ret_bank = user_explicit_ret_bank(in.user_ctx, in.abi_variant);
   ssa_opts.preserve_unprototyped_call_args = true;
   ssa_opts.call_arg_roots = resolve_call_arg_roots;
   ssa_opts.call_arg_roots_v2 = resolve_call_arg_roots_v2;
@@ -526,6 +2023,69 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   };
   ssa_opts.is_noreturn_user = const_cast<IrV2Inputs*>(&in);
 
+  // #10016: BLs to the same ObjC send entry need not have the same return
+  // bank. Suppress only cross-call inference, not local/prototype evidence.
+  // See test_selector_dispatch_does_not_share_return_bank.
+  if (in.callee_name || in.user_ctx || in.til_syms) {
+    ssa_opts.can_share_direct_return_bank = [](void* user, uint64_t target) -> bool {
+      const auto& inp = *static_cast<const IrV2Inputs*>(user);
+      if (target == 0ULL) return false;
+      bool resolved = false;
+      const auto is_objc_dispatch = [&](const char* name, uint32_t len) -> bool {
+        if (!name) return false;
+        if (len == 0u) len = cstr_len_bounded(name, kIrCallSymbolCap);
+        // #10016: the import name carries the real dispatcher after the
+        // producer's stub prefix. Keep the selector for exact classification.
+        static constexpr char kImportStubPrefix[] = "imp___stubs__";
+        while (len && *name == '_') { ++name; --len; }
+        constexpr uint32_t kPrefixLen = sizeof(kImportStubPrefix) - 1u;
+        uint32_t n = 0u;
+        while (n < kPrefixLen && n < len && name[n] == kImportStubPrefix[n]) ++n;
+        if (n == kPrefixLen) {
+          name += n;
+          len -= n;
+        }
+        // #10016: names like sub_100050 encode the same address we already
+        // have, not an implementation. Don't treat those as positive evidence.
+        while (len && *name == '_') { ++name; --len; }
+        if (!len || *name == '\0') return false;
+        if (len > 4u && name[0] == 's' && name[1] == 'u' && name[2] == 'b' && name[3] == '_') {
+          uint32_t i = 4u;
+          while (i < len && ((name[i] >= '0' && name[i] <= '9') ||
+                             (name[i] >= 'a' && name[i] <= 'f') ||
+                             (name[i] >= 'A' && name[i] <= 'F'))) ++i;
+          if (i == len) return false;
+        }
+        resolved = true;
+        // #10016: classify the dispatcher independently of a $selector
+        // suffix. objc_msgSendSuper2$length and objc_msgSend_noarg also
+        // dispatch dynamically. Keep ordinary *_wrapper functions distinct.
+        const hex::StringView symbol(name, len);
+        const auto base = symbol.substr(0u, symbol.find('$'));
+        if (base == hex::StringView("objc_msgSend_noarg")) return true;
+        switch (classify_objc_swift_symbol(name, static_cast<uint32_t>(base.size()), nullptr, nullptr, nullptr, 0u, nullptr)) {
+          case CALL_KIND_OBJC_MSG_SEND:
+          case CALL_KIND_OBJC_MSG_SEND_SUPER:
+          case CALL_KIND_OBJC_MSG_SEND_STUB:
+            return true;
+          default:
+            return false;
+        }
+      };
+      if (inp.callee_name) {
+        uint32_t len = 0u;
+        const char* name = inp.callee_name(inp.callee_name_user, target, &len);
+        if (is_objc_dispatch(name, len)) return false;
+      }
+      if (inp.user_ctx && is_objc_dispatch(inp.user_ctx->lookup_name(target), 0u)) return false;
+      uint32_t len = 0u;
+      const char* til_name = find_til_addr_sym(inp.til_syms, target, &len);
+      if (is_objc_dispatch(til_name, len)) return false;
+      return resolved;
+    };
+    ssa_opts.direct_return_bank_user = const_cast<IrV2Inputs*>(&in);
+  }
+
   SsaFunction fn{};
   const HexStatus ssa_st = build_and_optimize_arm64_ssa(
       scratch_arena, in.words, in.word_count, in.base_addr, &ssa_opts, &fn);
@@ -552,12 +2112,70 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     return out->status;
   }
 
+  // #10016, test_swift_passthrough_arg_with_other_bank_result:
+  // Swift may return the input X0 alongside a computed D0. Such a
+  // function still requires a known ABI for recompilation.
+  // #10016, test_opaque_terminal_result (1406). A final untyped
+  // BL followed solely by frame teardown transfers *all* result lanes.
+  // Defer this one-block candidate until the ABI pass proves the call
+  // inputs and the private frame. No user-supplied type is overridden.
+  const bool opaque_result = fn.ret_abi_ambiguous &&
+      in.output_intent == IrV2OutputIntent::Recompile;
+  const auto can_forward = [&] {
+    if (in.abi_variant != hex::abi::Arm64AbiVariant::AAPCS64 || in.swift_abi ||
+        (in.user_ctx && in.user_ctx->has_ret_type()) || fn.num_blocks != 1u ||
+        !fn.terms || fn.terms[0].op != TERM_RET || fn.ret_is_fp || fn.hfa_count ||
+        !fn.dec || fn.word_count < 7u || fn.num_call_snaps != 1u) return false;
+    const auto* tail = fn.dec + fn.word_count - 4u;
+    return tail[0].kind == DEC_BL && tail[1].kind == DEC_LDP &&
+           tail[2].kind == DEC_SP_ADD_IMM && tail[3].kind == DEC_RET && tail[3].rn == 30u;
+  };
+  auto reject_opaque = [&] {
+    out->status = HEX_ERR_UNSUPPORTED;
+    out->failed_stage = IRV2_VALIDATE;
+    out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+    out->validate.ok = false;
+    out->validate.unhandled_op_count = 1u;
+    return out->status;
+  };
+  const bool single_fwd = opaque_result && can_forward();
+  bool joined_has_blr = false;
+  bool joined_replaces_x0 = false;
+  bool joined_reaches_entry = false;
+  bool joined_has_early_ret = false;
+  bool joined_has_bare_x0_load = false;
+  JoinedReturnWrites joined_writes{};
+  uint16_t restore_entry_x1 = 0u;
+  const uint16_t s_pair = opaque_result && !single_fwd && !fn.ret_is_fp ? joined_stack_s_pair(fn) : 0u;
+  const auto* gp_literals = opaque_result && !single_fwd ? guarded_gp_tags(fn) : nullptr;
+  JoinedGpTags gp_tags{};
+  const bool scaled_s0 = opaque_result && fn.ret_is_fp && fn.ret_width == 32u &&
+      scaled_call_return_block(fn) != kNoVal;
+  uint32_t saved_count = 0u;
+  const uint32_t saved_block = opaque_result && fn.fp_returns
+      ? saved_double_result_block(fn, &saved_count) : kNoVal;
+  const auto* saved = saved_block != kNoVal ? &fn.fp_returns[saved_block] : nullptr;
+  const bool keep_s0 = scaled_s0 || (opaque_result && guarded_fcvt_result(fn));
+  const bool joined_result = opaque_result && !single_fwd && (!fn.ret_is_fp || keep_s0) && !fn.hfa_count &&
+      in.abi_variant == hex::abi::Arm64AbiVariant::AAPCS64 && !in.swift_abi &&
+      !(in.user_ctx && in.user_ctx->has_ret_type()) &&
+      (saved || keep_s0 || gp_literals || joined_call_results(scratch_arena, fn, &joined_has_blr, &joined_replaces_x0,
+                                      &joined_reaches_entry, &joined_has_early_ret,
+                                      &joined_has_bare_x0_load, &joined_writes, s_pair));
+  if (opaque_result && !joined_result && !single_fwd) return reject_opaque();
+
   // Scalar FP rounding is lowered to libm calls, but return inference does not
   // yet pick an FP return when x0 also holds a constant used as an FP operand.
   // A computed v0 at RET with an integer return would publish a wrong value.
+  // #10016: Recompile fails closed; Display marks the return ambiguous
+  // (recording HEX_DECOMP_LOSS_UNSUPPORTED_INSN) and emits best-effort C.
   if (!fn.ret_is_fp && fn.ret_v0_computed) {
     for (uint32_t i = 0u; i < fn.num_insts; ++i) {
       if (fn.insts[i].op != OP_FP_RINT || !fn.cfg.reachable_mask[fn.insts[i].block]) continue;
+      if (in.output_intent == IrV2OutputIntent::Display) {
+        fn.ret_abi_ambiguous = true;
+        break;
+      }
       out->status = HEX_ERR_UNSUPPORTED;
       out->failed_stage = IRV2_VALIDATE;
       out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
@@ -588,14 +2206,325 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   // (2) Materialize caller-side call ABI bindings.
   SsaCallAbiTable table{};
   const HexStatus abi_st =
-      materialize_ssa_call_sites(fn, in.abi_variant, in.protos, scratch_arena, &table);
+      materialize_ssa_call_sites(fn, in.abi_variant, in.protos, scratch_arena, &table, nullptr,
+                                 in.output_intent == IrV2OutputIntent::Recompile, in.error_transfer);
   if (abi_st != HEX_OK) {
     out->status = abi_st;
     out->failed_stage = (abi_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
     return abi_st;
   }
 
-  const HexStatus attach_st = attach_call_args_to_ssa(scratch_arena, fn, table);
+  // #10016, test_resume_swift_error_carrier. A failed X21 capture proof
+  // cannot fall through to an ordinary AAPCS64 call and lose a thrown error.
+  if (table.unverified_error_carrier) return reject_opaque();
+  if (joined_result) {
+    if (gp_literals) {
+      if (!table.resume_general || table.resume_bytes != 16u || table.resume_saved_gp ||
+          table.resume_stack_receiver || !table.sites || table.count != fn.num_call_snaps)
+        return reject_opaque();
+      for (uint32_t r = 0u; r < 2u; ++r)
+        gp_tags.literals[r] = gp_literals[r].imm_u << (16u * gp_literals[r].aux);
+      for (uint32_t i = 0u; i < table.count; ++i) {
+        const auto& site = table.sites[i];
+        if (site.has_proto || site.ret_only_bound || site.call_inst_id >= fn.num_insts)
+          return reject_opaque();
+        const auto& call = fn.insts[site.call_inst_id];
+        const uint64_t off = call.pc - fn.base_addr;
+        if (call.dead || call.op != OP_CALL || off % 4u || off / 4u + 1u >= fn.word_count ||
+            fn.dec[off / 4u].kind != DEC_BL) return reject_opaque();
+        const auto& tag = fn.dec[off / 4u + 1u];
+        gp_tags.masks[i] = tag.imm_u;
+        if (tag.subop == 1u) gp_tags.or_mask |= static_cast<uint8_t>(1u << i);
+      }
+    }
+    // #10016, test_scaled_call_result. Only the general X8 planner
+    // preserves scalar spills and all banked call registers in this frame.
+    if (scaled_s0) {
+      if (!table.resume_x8_general || table.resume_stack_receiver ||
+          !table.resume_fp_pair_count || table.resume_result_x1_offset ||
+          !table.sites || table.count < 2u)
+        return reject_opaque();
+      for (uint32_t i = 0u; i < table.count; ++i) {
+        const auto& site = table.sites[i];
+        if (site.has_proto || site.ret_only_bound || site.call_inst_id >= fn.num_insts ||
+            fn.insts[site.call_inst_id].op != OP_CALL) return reject_opaque();
+      }
+    } else if (keep_s0 && (!table.resume_general || table.resume_bytes != 16u ||
+                           table.count != 1u || !table.sites || table.sites[0].has_proto ||
+                           table.sites[0].ret_only_bound)) return reject_opaque();
+    bool has_icall_site = joined_has_blr;
+    bool all_direct = !joined_has_blr && table.sites;
+    if (!has_icall_site && table.sites) {
+      for (uint32_t si = 0u; si < table.count; ++si) {
+        const uint32_t cid = table.sites[si].call_inst_id;
+        if (cid >= fn.num_insts || fn.insts[cid].dead || fn.insts[cid].op != OP_CALL)
+          all_direct = false;
+        if (cid < fn.num_insts && !fn.insts[cid].dead && fn.insts[cid].op == OP_ICALL) {
+          has_icall_site = true;
+          break;
+        }
+      }
+    }
+    // #10016 (1566/1668): keep the SSA result only on a fully planned
+    // direct-call frame. Its bank snapshots X1 and Q0..Q3 both at entry
+    // and after every call. Never use the stack-receiver or tail path.
+    if (joined_writes.restore_x1_call != kNoVal) {
+      if (!all_direct || !table.resume_x8_general || table.resume_result_x1_offset ||
+          table.count > 65535u || joined_has_early_ret) return reject_opaque();
+      for (uint32_t i = 0u; i < table.count; ++i) {
+        if (table.sites[i].call_inst_id == joined_writes.restore_x1_call)
+          restore_entry_x1 = static_cast<uint16_t>(i + 1u);
+      }
+      if (!restore_entry_x1) return reject_opaque();
+    }
+    const bool direct_entry = joined_reaches_entry && !joined_has_blr && !restore_entry_x1;
+    // #10016, test_joined_scratch_comparisons. This secondary path
+    // requires an actual indirect call and a complete X8 frame. Other
+    // entry-field cases still require the all-direct proof below.
+    const bool tagged_x0 = joined_writes.tagged_x0 && has_icall_site &&
+        table.resume_x8_general && !joined_has_early_ret && !restore_entry_x1;
+    // #10016, test_joined_nullable_global. A zero-call return
+    // uses the entry bank, all other returns use the most recent BL.
+    if (joined_writes.nullable_global && (!all_direct || !table.resume_x8_general ||
+        !direct_entry || joined_has_early_ret || joined_has_bare_x0_load))
+      return reject_opaque();
+    const bool can_keep_x0 = (direct_entry && !tagged_x0 && !joined_writes.nullable_global)
+        ? all_direct && table.resume_general && !table.resume_x8_general &&
+          !joined_has_bare_x0_load && !joined_has_early_ret
+        : table.resume_x8_general;
+    if ((!table.resume_general && !table.resume_x8_general) ||
+        ((joined_has_blr || joined_has_early_ret) && !table.resume_x8_general) ||
+        (joined_reaches_entry && table.resume_stack_receiver) ||
+        // #10016 (R16 Role L + Role R):
+        // resume_x8_general saves/restores x1 + q0..q3 identically after BL and BLR,
+        // so keep_x0 admits functions with any resumable OP_ICALL site (4354) or
+        // nullable cleanup x0 loads (3584) while rejecting bare BL-only ldr x0
+        // without a null test (r14_h3_wide_cfg_neg_ldrx0).
+        (joined_replaces_x0 && ((joined_has_bare_x0_load && !has_icall_site) ||
+                                !can_keep_x0 ||
+                                table.resume_stack_receiver || fn.ret_width != 64u)) ||
+        !table.resume_bytes || table.count < 1u || !table.sites || !fn.has_ret_val)
+      return reject_opaque();
+    if (s_pair) {
+      const uint32_t slot_end = s_pair + 8u;
+      if (!table.resume_x8_general || table.resume_stack_receiver ||
+          table.resume_fp_pair_count || table.resume_bytes < slot_end + 16u ||
+          table.resume_bytes != static_cast<uint32_t>(-fn.dec[0].imm_s))
+        return reject_opaque();
+      for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
+        if (table.resume_pair_offs[p] < slot_end) return reject_opaque();
+    }
+    if (joined_writes.saved_error_call) {
+      bool bound = false;
+      for (uint32_t c = 0u; c < table.count; ++c) {
+        const auto& site = table.sites[c];
+        if (site.resume_error_checked && site.resume_capture_error &&
+            fn.insts[site.call_inst_id].pc == joined_writes.saved_error_call) bound = true;
+      }
+      const uint32_t reg = fn.dec[(joined_writes.saved_error_call - fn.base_addr) / 4u].rn;
+      bool saved = false;
+      for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
+        if (table.resume_pairs[p][0] == reg || table.resume_pairs[p][1] == reg) saved = true;
+      if (!bound || !saved || !table.resume_x8_general || !table.error_carrier_slot)
+        return reject_opaque();
+    }
+    if (joined_writes.physical_error_test) {
+      if (!table.resume_x8_general || !table.resume_no_caller_stack || table.count != 2u ||
+          table.error_test_pc || table.error_slot || table.error_carrier_slot ||
+          !table.receiver_slot || !table.sites[0].has_resume_x20_val ||
+          !table.sites[1].resume_has_x20_offset || !joined_has_blr ||
+          fn.insts[table.sites[0].call_inst_id].pc + 8u != joined_writes.physical_error_test ||
+          fn.insts[table.sites[1].call_inst_id].op != OP_CALL) return reject_opaque();
+      table.error_test_pc = joined_writes.physical_error_test;
+    }
+    // #10016, test_saved_double_results. Tag each actual definition in
+    // the final block for zero-extending writes to the captured Q bank.
+    // Existing X0:X1 and untouched Q lanes belong to the final BL.
+    if (saved) {
+      if (!all_direct || !table.resume_x8_general || table.resume_stack_receiver ||
+          table.resume_result_x1_offset || table.error_slot || !table.resume_fp_pair_count ||
+          !table.resume_writes || table.resume_inst_count != fn.num_insts ||
+          saved->count != saved_count || saved->width != 64u) return reject_opaque();
+      auto* writes = scratch_arena.alloc<uint8_t>(fn.num_insts);
+      if (!writes) {
+        out->status = HEX_ERR_OOM;
+        out->failed_stage = IRV2_OOM;
+        return HEX_ERR_OOM;
+      }
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) writes[i] = table.resume_writes[i];
+      const bool guarded = fn.blk_end[saved_block] != fn.word_count;
+      // saved_double_result_block verified the separate ADD SP before RET.
+      uint32_t end = fn.blk_end[saved_block] - (guarded ? 2u : 1u);
+      while (end && fn.dec[end - 1u].kind == DEC_LDP) --end;
+      if (end < saved_count) return reject_opaque();
+      for (uint32_t j = 0u; j < saved_count; ++j) {
+        const uint32_t id = saved->ids[j];
+        if (id >= fn.num_insts || writes[id]) return reject_opaque();
+        const auto& v = fn.insts[id];
+        if (v.dead || v.block != saved_block || v.width != 64u || v.reg_class != REG_CLASS_VEC ||
+            v.pc != fn.dec[end - saved_count + j].pc ||
+            v.op != (j || guarded ? OP_FP_MOV : OP_FP_ADD)) return reject_opaque();
+        writes[id] = static_cast<uint8_t>(0x50u | j);
+      }
+      table.resume_writes = writes;
+      for (uint32_t i = 0u; i < table.count; ++i) {
+        auto& site = table.sites[i];
+        if (site.has_proto || site.ret_only_bound) return reject_opaque();
+        if (saved_count != 2u || !(site.resume_extra_gp_mask & 1u)) continue;
+        const uint32_t src = site.resume_extra_gp_vals[0];
+        if (src >= fn.num_insts) return reject_opaque();
+        const auto& def = fn.insts[src];
+        if (def.op != OP_CALL) continue;
+        // #10016 (3654). BL; FMOV; FADD; BL passes the first BL's
+        // physical X0 through unchanged. The scalar result in D0 cannot
+        // simultaneously define a GP local. Retain bank[0] directly.
+        const auto& call = fn.insts[site.call_inst_id];
+        if (def.dead || def.block != call.block || call.pc <= def.pc ||
+            call.pc < fn.base_addr || def.pc < fn.base_addr || ((call.pc - fn.base_addr) % 4u) ||
+            ((def.pc - fn.base_addr) % 4u) || (call.pc - fn.base_addr) / 4u >= fn.word_count)
+          return reject_opaque();
+        for (uint64_t pc = def.pc + 4u; pc < call.pc; pc += 4u) {
+          const auto& d = fn.dec[(pc - fn.base_addr) / 4u];
+          if (d.width != 64u || d.rd < 8u || d.rd > 15u ||
+              !((d.kind == DEC_FP_MOV && d.subop == FP_MOV_IMM) ||
+                (d.kind == DEC_FP_BINOP && d.subop == FP_ADD))) return reject_opaque();
+        }
+        site.resume_extra_gp_mask &= 0xfeu;
+      }
+    }
+    if (joined_writes.scalar_bank &&
+        (!joined_has_blr || joined_reaches_entry || joined_has_early_ret || joined_replaces_x0 ||
+         joined_writes.count || joined_writes.paired_x1 != kNoVal ||
+         !verified_scalar_bank(scratch_arena, fn, table))) return reject_opaque();
+    if (joined_writes.byte_loop &&
+        (!table.resume_byte_loop || !joined_writes.lane_count || joined_writes.count ||
+         joined_writes.paired_x1 != kNoVal || joined_writes.updated_x0 != kNoVal ||
+         joined_replaces_x0 || joined_has_early_ret)) return reject_opaque();
+    if (joined_writes.byte_loop || joined_writes.count || joined_writes.paired_x1 != kNoVal ||
+        joined_writes.updated_x0 != kNoVal) {
+      // Only the general X8 wrapper snapshots/restores the entire result bank
+      // on entry, after calls and on return. Retain all existing write tags.
+      if (!table.resume_x8_general || table.resume_stack_receiver ||
+          !table.resume_writes || table.resume_inst_count != fn.num_insts)
+        return reject_opaque();
+      auto* writes = scratch_arena.alloc<uint8_t>(fn.num_insts);
+      if (!writes) {
+        out->status = HEX_ERR_OOM;
+        out->failed_stage = IRV2_OOM;
+        return HEX_ERR_OOM;
+      }
+      for (uint32_t i = 0u; i < fn.num_insts; ++i) writes[i] = table.resume_writes[i];
+      // #10016, test_joined_byte_loop. Require a single live
+      // vector definition per instruction, of the exact width that
+      // the bank mirrors. S and D writes zero the remaining high bits.
+      for (uint32_t i = 0u; i < joined_writes.lane_count; ++i) {
+        const auto& d = fn.dec[joined_writes.lanes[i]];
+        const uint32_t width = d.kind == DEC_SIMD_UNOP ? 128u :
+            d.kind == DEC_SIMD_BINOP ? 64u : 32u;
+        const auto expected = d.kind == DEC_MEM_LOAD ? OP_MEM_LOAD :
+            d.kind == DEC_FP_MOV ? OP_FP_MOV : OP_NEON_INTRINSIC;
+        const auto tag = static_cast<uint8_t>((width == 128u ? 0x40u :
+            width == 64u ? 0x50u : 0x60u) | d.rd);
+        uint32_t id = kNoVal;
+        for (uint32_t j = 0u; j < fn.num_insts; ++j) {
+          const auto& v = fn.insts[j];
+          // PHIs at the block entry may share the first instruction's PC.
+          if (v.pc != d.pc || v.reg_class != REG_CLASS_VEC || v.op == OP_PHI) continue;
+          if (id != kNoVal || v.op != expected || v.dead || v.width != width ||
+              (writes[j] && writes[j] != tag)) return reject_opaque();
+          id = j;
+        }
+        if (id == kNoVal) return reject_opaque();
+        writes[id] = tag;
+      }
+      for (uint32_t i = 0u; i < joined_writes.count; ++i) {
+        const uint32_t id = joined_writes.writes[i].id;
+        const auto& load = fn.insts[id];
+        const uint64_t offset = load.pc - fn.base_addr;
+        if (load.dead || offset % 4u || offset / 4u >= fn.word_count) return reject_opaque();
+        const auto tag = joined_writes.writes[i].tag;
+        if (writes[id] && writes[id] != tag) return reject_opaque();
+        writes[id] = tag;
+      }
+      if (joined_writes.scalar_selection && (!table.resume_fp_pair_count ||
+          table.resume_result_x1_offset || !has_icall_site)) return reject_opaque();
+      if (joined_writes.copy_cursor != kNoVal) {
+        const auto id = joined_writes.copy_cursor;
+        if (!all_direct || writes[id] || fn.insts[id].dead || table.resume_result_x1_offset)
+          return reject_opaque();
+        writes[id] = 0x70u;
+      }
+      if (joined_writes.nullable_x0 != kNoVal) {
+        const auto id = joined_writes.nullable_x0;
+        const auto& load = fn.insts[id];
+        const auto& vec = fn.insts[joined_writes.stack_q];
+        const auto& addr = fn.insts[vec.src0];
+        const uint64_t frame_off = fn.insts[addr.src1].imm;
+        const uint64_t index = (load.pc - fn.base_addr) / 4u;
+        if (load.dead || writes[id] || index == 0u || index + 1u >= fn.word_count ||
+            !fn.cfg.dom_tin || !fn.cfg.dom_tout || !fn.dominates(load.block, vec.block) ||
+            fn.dec[index + 1u].target_idx != (vec.pc - fn.base_addr) / 4u ||
+            frame_off != 0u - static_cast<uint64_t>(table.resume_bytes)) return reject_opaque();
+        for (uint32_t p = 0u; p < table.resume_pair_count; ++p)
+          if (table.resume_pair_offs[p] < 16u) return reject_opaque();
+        for (uint32_t p = 0u; p < table.resume_fp_pair_count; ++p)
+          if (table.resume_fp_pair_offs[p] < 16u) return reject_opaque();
+        bool result_slot = false;
+        for (uint32_t j = 0u; j < table.count; ++j) {
+          const auto& site = table.sites[j];
+          if (site.call_inst_id < fn.num_insts &&
+              fn.insts[site.call_inst_id].pc == fn.dec[index - 1u].pc &&
+              site.resume_has_x8_offset && static_cast<uint64_t>(site.resume_x8_offset) == frame_off)
+            result_slot = true;
+        }
+        if (!result_slot) return reject_opaque();
+        writes[id] = 0x70u;
+      }
+      if (joined_writes.paired_x1 != kNoVal) {
+        const uint32_t id = joined_writes.paired_x1;
+        if (!joined_reaches_entry || table.resume_result_x1_offset || writes[id] ||
+            fn.insts[id].dead) return reject_opaque();
+        writes[id] = 0x71u;  // X1; tag 1 is reserved for the legacy X8 write.
+      }
+      if (joined_writes.updated_x0 != kNoVal) {
+        const uint32_t id = joined_writes.updated_x0;
+        if (joined_writes.paired_x1 == kNoVal || joined_replaces_x0 || writes[id] ||
+            fn.insts[id].dead) return reject_opaque();
+        writes[id] = 0x70u;  // X0; zero means no write.
+      }
+      table.resume_writes = writes;
+    }
+    if (joined_replaces_x0) {
+      bool any_ret = false;
+      for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+        if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
+        any_ret = true;
+        const uint32_t rv = fn.terms[b].val;
+        if (rv >= fn.num_insts || fn.insts[rv].dead) return reject_opaque();
+      }
+      if (!any_ret) return reject_opaque();
+    }
+    fn.ret_abi_ambiguous = false;
+  } else if (opaque_result) {
+    // resumable_stack_frame checks the FP/LR pair, SP delta, live
+    // input registers and stores. The assembly entry owns the result.
+    // Only the private C argument builder has a void return type.
+    if (!table.resume_general || !table.resume_bytes || table.resume_saved_gp ||
+        table.count != 1u || !table.sites || table.sites[0].has_proto ||
+        table.sites[0].ret_only_bound) return reject_opaque();
+    const auto id = table.sites[0].call_inst_id;
+    if (id >= fn.num_insts || fn.insts[id].op != OP_CALL ||
+        fn.insts[id].pc != fn.dec[fn.word_count - 4u].pc ||
+        fn.terms[0].val != id) return reject_opaque();
+    fn.terms[0].val = kNoVal;
+    if (fn.insts[id].use_count) --fn.insts[id].use_count;
+    fn.has_ret_val = false;
+    fn.ret_width = 0u;
+    fn.ret_abi_ambiguous = false;
+  }
+
+  const HexStatus attach_st = attach_call_args_to_ssa(
+      scratch_arena, fn, table, in.output_intent == IrV2OutputIntent::Recompile);
   if (attach_st != HEX_OK) {
     out->status = attach_st;
     out->failed_stage = (attach_st == HEX_ERR_OOM) ? IRV2_OOM : IRV2_CALL_ABI;
@@ -603,23 +2532,128 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   if (fn.has_ret_val && !fn.ret_is_fp && !(in.user_ctx && in.user_ctx->has_ret_type()) &&
-      every_ret_forwards_void_call(fn, table)) {
-    // Drop the residue return root before type propagation and C lowering.
+      !joined_replaces_x0 && (joined_result || every_ret_forwards_void_call(fn, table))) {
+    // Drop the residue return root (including cyclic loop PHIs and wide DAGs)
+    // before type propagation and C lowering, keeping use_count exact.
     fn.has_ret_val = false;
     fn.ret_width = 0u;
+    const uint32_t ni = fn.num_insts;
+    hex::ArenaScope void_drop_scope(scratch_arena);
+    uint8_t* in_chain = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, ni > 0u ? ni : 1u);
+    uint8_t* keep_live = hex::arena_alloc_zeroed<uint8_t>(scratch_arena, ni > 0u ? ni : 1u);
+    uint32_t* work = scratch_arena.alloc<uint32_t>(ni > 0u ? ni : 1u);
+    if (!in_chain || !keep_live || !work) {
+      out->status = HEX_ERR_OOM;
+      out->failed_stage = IRV2_OOM;
+      return HEX_ERR_OOM;
+    }
+    uint32_t wt = 0u;
+    auto enqueue_chain = [&](uint32_t id) {
+      if (id >= ni || in_chain[id] != 0u || fn.insts[id].dead != 0u) return;
+      const IrOp op = fn.insts[id].op;
+      if (op != OP_COPY && op != OP_PHI) return;
+      in_chain[id] = 1u;
+      work[wt++] = id;
+    };
     for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
       if (!fn.cfg.reachable_mask[b] || fn.terms[b].op != TERM_RET) continue;
-      uint32_t v = fn.terms[b].val;
+      const uint32_t root = fn.terms[b].val;
       fn.terms[b].val = kNoVal;
-      for (uint32_t hop = 0u; hop < 16u && v < fn.num_insts; ++hop) {
-        if (fn.insts[v].use_count > 0u) --fn.insts[v].use_count;
-        if (fn.insts[v].op != OP_COPY) break;
-        v = fn.insts[v].src0;
+      if (root < ni) {
+        if (fn.insts[root].use_count > 0u) --fn.insts[root].use_count;
+        enqueue_chain(root);
+      }
+    }
+    for (uint32_t wh = 0u; wh < wt; ++wh) {
+      const IrInst& ins = fn.insts[work[wh]];
+      if (ins.op == OP_COPY) {
+        enqueue_chain(ins.src0);
+      } else if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= fn.num_phi_args &&
+                 ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          enqueue_chain(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+    }
+    uint32_t kwt = 0u;
+    auto mark_keep = [&](uint32_t id) {
+      if (id < ni && in_chain[id] != 0u && keep_live[id] == 0u) {
+        keep_live[id] = 1u;
+        work[kwt++] = id;
+      }
+    };
+    for (uint32_t i = 0u; i < ni; ++i) {
+      if (in_chain[i] != 0u || fn.insts[i].dead != 0u) continue;
+      const IrInst& ins = fn.insts[i];
+      if (ins.op == OP_NOP) continue;
+      mark_keep(ins.src0);
+      mark_keep(ins.src1);
+      mark_keep(ins.src2);
+      if (ins.op == OP_ATOMIC_STORE && ins.subop != ATOMIC_STLR) {
+        mark_keep(static_cast<uint32_t>(ins.imm));
+      }
+      if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+          ins.phi_off <= fn.num_phi_args &&
+          ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          mark_keep(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+      if (fn.call_args && ins.call_arg_cnt > 0u &&
+          ins.call_arg_off <= fn.num_call_args &&
+          ins.call_arg_cnt <= fn.num_call_args - ins.call_arg_off) {
+        for (uint32_t k = 0u; k < ins.call_arg_cnt; ++k) {
+          mark_keep(fn.call_args[ins.call_arg_off + k]);
+        }
+      }
+    }
+    for (uint32_t b = 0u; b < fn.num_blocks; ++b) {
+      if (!fn.cfg.reachable_mask[b] || fn.terms[b].op == TERM_RET) continue;
+      mark_keep(fn.terms[b].val);
+    }
+    for (uint32_t kwh = 0u; kwh < kwt; ++kwh) {
+      const IrInst& ins = fn.insts[work[kwh]];
+      if (ins.op == OP_COPY) {
+        mark_keep(ins.src0);
+      } else if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= fn.num_phi_args &&
+                 ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          mark_keep(fn.phi_args[ins.phi_off + k].val);
+        }
+      }
+    }
+    auto dec_surviving = [&](uint32_t target) {
+      if (target < ni && (in_chain[target] == 0u || keep_live[target] != 0u)) {
+        if (fn.insts[target].use_count > 0u) --fn.insts[target].use_count;
+      }
+    };
+    for (uint32_t i = 0u; i < ni; ++i) {
+      if (in_chain[i] == 0u || keep_live[i] != 0u) continue;
+      IrInst& ins = fn.insts[i];
+      ins.dead = 1u;
+      ins.use_count = 0u;
+      if (ins.op == OP_COPY) {
+        dec_surviving(ins.src0);
+      } else if (ins.op == OP_PHI && fn.phi_args && ins.phi_cnt > 0u &&
+                 ins.phi_off <= fn.num_phi_args &&
+                 ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
+        for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
+          dec_surviving(fn.phi_args[ins.phi_off + k].val);
+        }
       }
     }
   }
 
-  sweep_dead_ssa_after_callargs(scratch_arena, fn, table, in.base_addr);
+  sweep_dead_ssa_after_callargs(scratch_arena, fn, table, in.base_addr,
+                                in.output_intent == IrV2OutputIntent::Recompile);
+
+  if (joined_result && table.count == 1u && table.sites[0].has_resume_x20_val &&
+      table.sites[0].resume_icall_target_is_x8) {
+    const auto receiver = table.sites[0].resume_x20_val;
+    if (receiver >= fn.num_insts || fn.insts[receiver].dead) return reject_opaque();
+  }
 
   // (4) Resolve callee names and build TypePropConfig::call_sites + merged TilSymbolTable.
   const char** callee_names = nullptr;
@@ -732,7 +2766,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
       const SsaCallSite& s = table.sites[i];
       if (!s.has_proto) continue;
       IrCallSiteMeta& m = metas[i];
-      m.has_abi_args = 1u;
+      m.has_abi_args = s.has_arg_proto() ? 1u : 0u;
       m.has_abi_ret = 1u;
       m.ret_kind = static_cast<uint8_t>(s.abi.ret.kind);
       const uint8_t rcnt = s.ret_value_count < kIrCallMaxPieces
@@ -999,8 +3033,12 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_in.call_args = fn.call_args;
   backend_in.call_arg_count = fn.num_call_args;
   backend_in.call_snaps = fn.call_snaps;
+  backend_in.recursive_saved_gp_mask = fn.recursive_saved_gp_mask;
   backend_in.call_snap_count = fn.num_call_snaps;
   backend_in.block_terms = fn.terms;
+  if (fn.ret_abi_ambiguous || fn.hfa_count) backend_in.fp_returns = fn.fp_returns;
+  backend_in.hfa_count = fn.hfa_count;
+  backend_in.ret_gp_x1 = fn.ret_gp_x1;
   backend_in.block_count = fn.num_blocks;
   backend_in.entry_block = 0u;
   backend_in.block_addrs = fn.blk_addr;
@@ -1042,7 +3080,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   }
 
   IrCBackendConfig backend_cfg{};
-  backend_cfg.naming.is_swift_abi = in.swift_abi;
+  backend_cfg.naming.is_swift_abi = ssa_opts.is_swift_abi;
   backend_cfg.naming.default_func_name = in.name;
   backend_cfg.naming.default_func_name_len =
       (in.name && in.name_len == 0u) ? cstr_len_bounded(in.name, kIrSymbolCap) : in.name_len;
@@ -1137,7 +3175,38 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     backend_cfg.ret_type = CType::void_t();
   }
   if (explicit_return && has_local_return) {
-    const IrType declared = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len);
+    const IrType declared = parse_c_type(in.user_ctx->ret_type, in.user_ctx->ret_type_len,
+                                         arm64_long_double_bits(in.abi_variant));
+    // A user declaration must not turn the selected architectural FP return
+    // view into an implicit C numeric conversion. An unchanged D0 result
+    // observed as S0 is a bit view, not a double-to-float conversion.
+    // Until a matching return root is available, reject the mismatch.
+    // An unresolved spelling is no evidence that the declared type is FP:
+    // only admit an FP result under a known Apple FP alias of the same width,
+    // and reject GP returns annotated with a known Apple FP alias.
+    // SIMD vectors (TypeKind::VEC) cannot match a scalar FP/GP local return root.
+    const uint32_t alias_fp_bits = declared.is_unknown()
+        ? known_fp_alias_bits(in.user_ctx->ret_type, in.user_ctx->ret_type_len)
+        : 0u;
+    const bool declared_fp =
+        (declared.ptr_depth == 0u &&
+         (declared.kind == TypeKind::FLOAT || declared.kind == TypeKind::DOUBLE)) ||
+        (alias_fp_bits != 0u);
+    const uint32_t declared_fp_bits = alias_fp_bits != 0u ? alias_fp_bits : declared.bit_width;
+    const bool declared_vec =
+        declared.ptr_depth == 0u && declared.kind == TypeKind::VEC;
+    const bool declared_return_bank_mismatch = !user_declares_void_return(in.user_ctx) &&
+        (declared_fp
+          ? (!fn.has_ret_val || !fn.ret_is_fp || declared_fp_bits != fn.ret_width)
+          : (declared_vec || fn.ret_is_fp));
+    if (declared_return_bank_mismatch) {
+      out->status = HEX_ERR_UNSUPPORTED;
+      out->failed_stage = IRV2_VALIDATE;
+      out->loss_flags = HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+      out->validate.ok = false;
+      out->validate.unhandled_op_count = 1u;
+      return out->status;
+    }
     if (declared.bit_width == 128u &&
         (declared.kind == TypeKind::INT_N || declared.kind == TypeKind::UINT_N)) {
       // A local RET only records one SSA value. Lowering a declared wide
@@ -1159,7 +3228,7 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     if (call.op != OP_TAILCALL || !fn.cfg.reachable_mask[call.block]) continue;
     const CType type = tail_return_type(in, site);
     if (!type.is_known() ||
-        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type))) {
+        (explicit_return && !explicit_tail_return_matches(in.user_ctx, type, in.abi_variant))) {
       unproven_tail_return = true;
     } else if (!explicit_return && has_local_return &&
                !same_return_type(backend_cfg.ret_type, type)) {
@@ -1179,18 +3248,38 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
   backend_cfg.printer.emit_unk_extern_decls = in.emit_unk_extern_decls;
   backend_cfg.printer.emit_g_extern_decls = in.emit_unk_extern_decls;
   backend_cfg.printer.strict_int_to_ptr = in.output_intent == IrV2OutputIntent::Recompile;
+  backend_cfg.display_abi_gaps = in.output_intent == IrV2OutputIntent::Display;
+  backend_cfg.printer.ambiguous_return = fn.ret_abi_ambiguous;
+  backend_cfg.printer.forward_stack_receiver = table.resume_stack_receiver;
+  backend_cfg.printer.forward_opaque_result = opaque_result && (!joined_result || table.resume_stack_receiver);
+  backend_cfg.printer.forward_joined_result = joined_result && !table.resume_stack_receiver;
+  backend_cfg.printer.forward_joined_result_keep_s0 = keep_s0;
+  backend_cfg.printer.joined_tagged_x0 = joined_result && joined_writes.tagged_x0;
+  backend_cfg.printer.joined_gp_tags = gp_literals ? &gp_tags : nullptr;
+  backend_cfg.printer.restore_entry_x1_site = restore_entry_x1;
+  backend_cfg.printer.joined_d_count = static_cast<uint8_t>(saved_count);
+  backend_cfg.printer.joined_s_pair_offset = joined_result ? s_pair : 0u;
+  backend_cfg.printer.forward_joined_result_keep_x0 =
+      joined_result && joined_replaces_x0 && !table.resume_stack_receiver;
   if (in.word_count > 512u || fn.num_insts > 1024u) {
     backend_cfg.printer.max_text_bytes =
         (fn.num_insts > 8192u || in.word_count > 1024u) ? (1536u * 1024u) : (1024u * 1024u);
     backend_cfg.printer.max_linemap_entries = 32768u;
   }
 
-  const IrCBackendResult res = run_ir_c_backend(out_arena, scratch_arena, backend_in, backend_cfg);
+  IrCBackendResult res{};
+  const bool dispatch = lower_live_frame_dispatch(in, fn, table, backend_cfg, out_arena, scratch_arena, res);
+  if (!dispatch)
+    res = run_ir_c_backend(out_arena, scratch_arena, backend_in, backend_cfg);
   if (res.arena_oom) {
     out->status = HEX_ERR_OOM;
     out->failed_stage = IRV2_OOM;
     return HEX_ERR_OOM;
   }
+  if (opaque_result &&
+      (!(res.func_ast.resume_general || (joined_result && res.func_ast.resume_x8_general)) ||
+       !res.func_ast.resume_sites || res.func_ast.resume_count != table.count))
+    return reject_opaque();
   if (!res.structurer.ok) {
     out->status = HEX_ERR_INTERNAL;
     out->failed_stage = IRV2_STRUCTURE;
@@ -1209,17 +3298,24 @@ HexStatus decompile_arm64_ir_v2(hex::Arena& out_arena,
     out->failed_stage = IRV2_PRINT;
     return HEX_ERR_INTERNAL;
   }
-  const IrCValidateResult val = validate_ir_v2_c_output(res);
+  const IrCValidateResult val = validate_ir_v2_c_output(res, in.output_intent);
   out->validate = val;
   uint32_t loss = HEX_DECOMP_LOSS_NONE;
-  if (res.partial_call_count > 0u || res.guessed_call_count > 0u) {
+  if (fn.ret_abi_ambiguous) {
+    loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
+  }
+  // #10016, test_wp4_fp_gap_nonrecursive_and_self_arity_with_callee_in.
+  // Even a known self-call can have an unresolved saved input.
+  if (res.partial_call_count || res.guessed_call_count || val.annotated_arg_count) {
     loss |= HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS;
   }
-  if (unproven_tail_return) loss |= HEX_DECOMP_LOSS_DROPPED_TAIL_CALL;
+  // A computed transfer emits the original BR and never synthesizes a C return.
+  if (unproven_tail_return && !dispatch) loss |= HEX_DECOMP_LOSS_DROPPED_TAIL_CALL;
   if (res.printed.truncated) {
     loss |= HEX_DECOMP_LOSS_TRUNCATED;
   }
-  if (val.unhandled_op_count > 0u) {
+  if (val.unhandled_op_count > 0u || val.unresolved_jump_table ||
+      val.unresolved_post_call_gp || val.unresolved_post_call_fp) {
     loss |= HEX_DECOMP_LOSS_UNSUPPORTED_INSN;
   }
   out->loss_flags = loss;

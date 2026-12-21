@@ -233,14 +233,14 @@ test('#4201 CPACR_EL1 traps route to EL2 only with proven effective TGE', () => 
   }
 });
 
-test('#4201 CPACR_EL1 routing stays uncertain without EL2 enablement evidence', () => {
-  for (const [hcrEl2Tge, target] of [[true, undefined], [undefined, undefined], [false, 1]]) {
+test('#4201 EL1 CPACR_EL1 traps always target EL1 regardless of HCR_EL2.TGE', () => {
+  for (const hcrEl2Tge of [true, undefined, false]) {
     const fault = accessFault(lift('fadd', 's0, s1, s2', {
       fpAdvSimdAccess:{ currentEL:1, cpacrEl1Fpen:0, hcrEl2Tge, el3Present:false },
     }));
     assert.ok(fault);
     assert.equal(fault.condition.accessState, 'trapped');
-    assert.equal(fault.condition.trapTargetEL, target);
+    assert.equal(fault.condition.trapTargetEL, 1);
   }
 });
 

@@ -55,7 +55,7 @@ const storeRenderLines = new WeakMap(), storeRenderHistories = new WeakMap();
 const statementRenderLines = new WeakMap(), statementRenderHistories = new WeakMap();
 const orderedMaterializationBindings = new WeakMap();
 
-/** Producer-owned ordered load bindings. These are presentation identities,
+/** Producer-owned load and vector result bindings. These are presentation identities,
  * not alias/equivalence proofs; consumers may only reuse the exact SSA value. */
 export function readSemanticOrderedMaterializations(result, ir) {
   const entry = orderedMaterializationBindings.get(result);
@@ -1690,12 +1690,15 @@ function semanticLocalDeclarations(types, body, ctx) {
   for (const [id, name] of materialNames || []) {
     const value = valueById ? valueById.get(id) : undefined;
     if (!value?.def || seen.has(name) || (!usedTokens.has(name) && !text.includes(name))) continue;
-    if (value.def.op === OP.LOAD) {
+    if (value.def.op === OP.BIN && name === `vec_${id}`) {
+      seen.add(name);
+      out.push(line('decl', 1, `uint${value.bits} ${name};`, null));
+    } else if (value.def.op === OP.LOAD) {
       const recovered = concreteRecoveredType(ctx.types?.values?.get?.(id));
       const bits = [8, 16, 32, 64, 128].includes(Number(value.bits)) ? Number(value.bits) : 64;
       const elemType = memoryElementType(value.def, bits / 8, ctx.types);
       const fpLoadType = (elemType === 'float' || elemType === 'double') ? elemType : null;
-      const type = recovered || fpLoadType || `${value.signed === true ? 'int' : 'uint'}${bits}`;
+      const type = value.def.extra?.vectorBits ? elemType : recovered || fpLoadType || `${value.signed === true ? 'int' : 'uint'}${bits}`;
       seen.add(name);
       out.push(line('decl', 1, `${type} ${name};`, null));
     } else if (value.def.op === OP.CALL) {
@@ -1751,6 +1754,9 @@ function cppMemberTypeSuffix(base, offset, ctx) {
 }
 
 export function memoryElementType(inst, sizeBytes, types = null) {
+  // REG-ARM64-EOR3 (#10106): STR S0/D0 of integer vector bits must
+  // truncate to the memory width without converting the value to float.
+  if (inst?.extra?.vectorBits && [1, 2, 4, 8].includes(sizeBytes)) return `uint${sizeBytes * 8}`;
   const raw = Number(sizeBytes || 0);
   const bytes = (raw === 1 || raw === 2 || raw === 4 || raw === 8 || raw === 16) ? raw : 8;
   const val = inst?.op === OP.STORE ? inst?.args?.[0]?.value : inst?.dst;
@@ -2376,6 +2382,24 @@ function binText(inst, ctx) {
   const bVal = valueOf(inst.args?.[1]);
   let a = renderValue(aVal, ctx);
   let b = renderValue(bVal, ctx);
+  // REG-ARM64-EOR3 (#10106): an FP consumer still needs the original
+  // floating value. Reinterpret its bits without a numeric conversion.
+  if (inst.extra?.vectorFloatInputs) {
+    const view = (text, bits) => bits === 32 ? `__hex_f32_to_u32(${text})`
+      : bits === 64 ? `__hex_f64_to_u64(${text})` : text;
+    a = view(a, inst.extra.vectorFloatInputs[0]);
+    b = view(b, inst.extra.vectorFloatInputs[1]);
+  }
+  if (inst.extra?.compatSource === 'vector-bits' && [64, 128].includes(inst.extra.widthBits)) {
+    const width = inst.extra.widthBits;
+    if (inst.sub === 'shl' || inst.sub === 'lshr') {
+      const amount = bVal?.const;
+      if (typeof amount === 'bigint' && amount >= 0n && amount < BigInt(width)) {
+        return `(uint${width})${paren(a)} ${inst.sub === 'shl' ? '<<' : '>>'} ${amount}`;
+      }
+    }
+    if (inst.sub === 'xor' && width === 64) return `(uint64)${paren(a)} ^ (uint64)${paren(b)}`;
+  }
   const aPtr = isPointerTypedOperand(aVal, a, ctx);
   const bPtr = isPointerTypedOperand(bVal, b, ctx);
   const isGlobalAddrText = (text) => /^&global_[0-9a-fA-F]+$/.test(String(text || '').trim());
@@ -2670,6 +2694,40 @@ function resolveFpCallArg(explicitArgs, ir, inst, fpIdx, isFloat) {
   return null;
 }
 
+// REG-ELF-DIRECT-INPUTS: use the existing SSA operands, never a name or
+// stale argument registers from before a BL. This estimate stays partial.
+function preparedInputs(ctx, inst, target, values, texts) {
+  if (!ctx.opts.allowLinkedStorageDisplay || target == null) return null;
+  const summary = ctx.opts.linkedCallInputs?.[target];
+  if (!summary || !Number.isInteger(summary.arity) || summary.arity < 0 || summary.arity > 8) return null;
+  const insns = ctx.model.instructions;
+  const at = inst.row - ctx.model.startRow;
+  if (insns[at]?.callTarget !== target || insns[at].row !== inst.row) return null;
+  if (summary.arity === 0) return summary;
+  const pending = new Set(Array.from({ length:summary.arity }, (_, i) => i));
+  for (let k = at - 1; k >= Math.max(0, at - 24); --k) {
+    const ins = insns[k];
+    if (ins.isCall || ins.isBranch || ins.isReturn || ins.unknownMnemonic || ins.parseError || ins.data) break;
+    for (const n of pending) {
+      if (!ins.writes?.includes((summary.fp ? 'v' : 'x') + n)) continue;
+      if (summary.fp) {
+        if (ins.mnemonic !== 'fmov' || ins.ops[0]?.text !== 's' + n || ins.reads.length) return null;
+      } else {
+        const row = values[n]?.def?.row;
+        // A spill can carry the MOV's SSA copy at its own row. Only
+        // the store of that exact register to SP may intervene.
+        const spill = insns[k+1];
+        if (row !== ins.row && !(row === spill?.row && spill.mnemonic === 'str' &&
+            spill.reads.includes('x' + n) && spill.reads.includes('sp'))) return null;
+        if (!texts[n] || texts[n] === 'unknown') return null;
+      }
+      pending.delete(n);
+    }
+    if (!pending.size) return summary;
+  }
+  return null;
+}
+
 function callRecord(inst, ctx) {
   if (ctx.callCache.has(inst.id)) {
     const trace = initialValueTraces.get(ctx), cursor = initialValueCursor(ctx);
@@ -2761,15 +2819,24 @@ function callRecord(inst, ctx) {
       try { override = ctx.opts.callPrototypeFor?.(target, name, inst) || null; } catch { override = null; }
       if (!override) override = inst.callPrototype ?? inst.extra?.callPrototype ?? null;
       const knownSig = knownCallSignature(name);
+      let paramTypes = knownSig?.paramTypes;
       const knownProto = knownCallPrototype(name);
+      const prepared = !knownProto && !knownSig && !override && !slotEv && !modelCall?.api?.args &&
+        isAArch64 && target !== ctx.opts.addr ? preparedInputs(ctx, inst, target, values, argText) : null;
+      if (prepared) {
+        ctx.unknownOrdinaryCallArity = true;
+        ctx.unknownCallArities++;
+        if (prepared.fp) paramTypes = Array(prepared.arity).fill('float');
+        else override = { arity:prepared.arity };
+      }
       const hasFpSigParams = !override && isAArch64
-        && Array.isArray(knownSig?.paramTypes)
-        && knownSig.paramTypes.some((t) => t === 'float' || t === 'double');
+        && Array.isArray(paramTypes)
+        && paramTypes.some((t) => t === 'float' || t === 'double');
       if (hasFpSigParams) {
         resolvedArgs = [];
         let gpIdx = 0;
         let fpIdx = 0;
-        for (const paramType of knownSig.paramTypes) {
+        for (const paramType of paramTypes) {
           if (paramType === 'float' || paramType === 'double') {
             const idx = fpIdx++;
             const reg = paramType === 'float' ? `s${idx}` : `d${idx}`;
@@ -3034,7 +3101,10 @@ function renderCall(inst, ctx) {
     }
     return c.resolved.message.text;
   }
-  if (c.resolved.runtime === 'swift' && c.resolved.text) {
+  // Guard ID: lane2-wo1-kf-002 — C mode (objcSyntax === 'c') must emit a valid
+  // sanitized C identifier (e.g. _s4Test3fooSiyF("$100")), not demangled Swift
+  // display syntax like `Test.foo() -> Int("$100")`.
+  if (c.resolved.runtime === 'swift' && c.resolved.text && ctx.opts?.objcSyntax !== 'c') {
     return sanitizeSwiftDollarTokens(c.resolved.text);
   }
   const name = c.name ? safeIdent(c.name, 'unknown_call') : null;
@@ -3179,7 +3249,9 @@ function renderValueText(value, ctx, flags) {
       else out = initialValueForm(ctx, 'bit-extract', `${d.extra?.signed?'__arm64_sbfx':'bit_extract'}(${a}, ${l}, ${w})`);
     } else if (d.op === OP.BFI) {
       const a = renderValue(valueOf(d.args?.[0]), ctx), b = renderValue(valueOf(d.args?.[1]), ctx), l=d.extra?.lsb ?? 0, w=d.extra?.width ?? 0;
-      out = initialValueForm(ctx, 'bit-insert', d.extra?.bitfieldKind === 'bfxil' ? `bit_insert(${a}, bit_extract(${b}, ${l}, ${w}), 0, ${w})` : `bit_insert(${a}, ${b}, ${l}, ${w})`);
+      if (d.extra?.compatSource === 'vector-bits' && l === 0 && w === 8 && value.bits === 128) {
+        out = initialValueForm(ctx, 'bit-insert', `(${paren(a)} & ~(uint128)255) | (${paren(b)} & 255)`);
+      } else out = initialValueForm(ctx, 'bit-insert', d.extra?.bitfieldKind === 'bfxil' ? `bit_insert(${a}, bit_extract(${b}, ${l}, ${w}), 0, ${w})` : `bit_insert(${a}, ${b}, ${l}, ${w})`);
     } else if (d.op === OP.LOAD) {
       if (isCanonicalExactMemoryForwarding(d.memoryForwarding,
         canonicalMemoryForwardingContextForLoad(d.memoryForwarding, d,
@@ -4011,6 +4083,14 @@ function materialization(ctx) {
       names.set(v.id, `call_${v.id}`);
       continue;
     }
+    // A vector reduction is otherwise duplicated at every scalar shift.
+    // Bind the complete result once, at the original instruction.
+    if (v.def.op === OP.BIN && v.def.sub === 'xor' && (
+        (v.bits === 128 && v.def.extra?.attributes?.machineEffects?.operationMetadata?.vectorBitOp === 'xor3' &&
+          v.def.extra?.attributes?.machineEffects?.operationMetadata?.vectorResult === true) ||
+        (v.bits === 64 && v.def.extra?.compatSource === 'vector-bits'))) {
+      names.set(v.id, `vec_${v.id}`);
+    }
     /*
      * A load is an observation at a specific point in the machine program.
      * Re-rendering that load only at a later consumer is unsound across a call,
@@ -4584,6 +4664,12 @@ function emitBlockStatements(block, out, ctx, indent) {
   const term = blockTerm(block);
   for (const inst of block.insts || []) {
     resetInitialValueOwner(ctx);
+    if (inst.op === OP.BIN && inst.dst && ctx.materialNames.get(inst.dst.id) === `vec_${inst.dst.id}`) {
+      const rhs = renderValue(inst.dst, ctx, { ignoreMaterial:true });
+      out.push(line('stmt', indent, `${ctx.materialNames.get(inst.dst.id)} = ${rhs};`, inst.row, inst.address,
+        { source:mergeSource(dependencySource(inst.dst, ctx), sourceForInst(inst, 'vector-result')) }));
+      continue;
+    }
     if (inst === term || inst.op === OP.CMP || inst.op === OP.PHI || inst.op === OP.CONST || inst.op === OP.MOV || inst.op === OP.BIN || inst.op === OP.UN || inst.op === OP.SEL || inst.op === OP.ADDR || inst.op === OP.MAC || inst.op === OP.BFX || inst.op === OP.BFI || inst.op === OP.CLOBBER) continue;
     if (inst.op === OP.LOAD) {
       if (!inst.dst || !ctx.materialNames.has(inst.dst.id)) continue;
@@ -4711,6 +4797,7 @@ function blockHasObservableStatements(block, ctx) {
   const term = blockTerm(block);
   for (const inst of block?.insts || []) {
     if (inst === term) continue;
+    if (inst.op === OP.BIN && inst.dst && ctx.materialNames.get(inst.dst.id) === `vec_${inst.dst.id}`) return true;
     if (inst.op === OP.LOAD) {
       if (inst.dst && ctx.materialNames.has(inst.dst.id)) return true;
     } else if (inst.op === OP.STORE) {
@@ -5817,7 +5904,7 @@ export function decompileSemantic(model, rawOpts = {}) {
   const bindings = new Map();
   for (const [id, name] of ctx.materialNames) {
     const value = (ir.values || []).find((candidate) => candidate.id === id);
-    if (value?.def?.op === OP.LOAD) bindings.set(id, Object.freeze({ name, value, definition:value.def }));
+    if (value?.def?.op === OP.LOAD || (value?.def?.op === OP.BIN && name === `vec_${id}`)) bindings.set(id, Object.freeze({ name, value, definition:value.def }));
   }
   if (bindings.size) {
     const values = ir.values;

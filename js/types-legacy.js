@@ -50,7 +50,8 @@ const STANDARD_C_TYPE_SIZES = Object.freeze({
   uint32_t: 4, int32_t: 4, uint64_t: 8, int64_t: 8,
   size_t: 8, ssize_t: 8, intptr_t: 8, uintptr_t: 8, ptrdiff_t: 8,
   char: 1, 'signed char': 1, 'unsigned char': 1,
-  short: 2, 'unsigned short': 2, 'short int': 2, 'unsigned short int': 2,
+  // #9993 batch 8: signed short is a 2-byte type, not the unknown-type fallback.
+  short: 2, 'signed short': 2, 'unsigned short': 2, 'short int': 2, 'signed short int': 2, 'unsigned short int': 2,
   int: 4, 'unsigned int': 4, 'signed int': 4,
   long: 8, 'unsigned long': 8, 'long int': 8, 'unsigned long int': 8,
   'long long': 8, 'unsigned long long': 8,
@@ -58,7 +59,9 @@ const STANDARD_C_TYPE_SIZES = Object.freeze({
 });
 
 export function sizeOfType(name) {
-  const t = BY_NAME.get(name);
+  if (typeof name !== 'string') return 8;
+  const trimmed = name.trim().replace(/^const\s+/, '').trim();
+  const t = BY_NAME.get(trimmed);
   if (t) return t.size;
   const clean = typeof name === 'string' ? name.trim().replace(/^(?:const|volatile)\s+/, '') : '';
   if (Object.hasOwn(STANDARD_C_TYPE_SIZES, clean)) return STANDARD_C_TYPE_SIZES[clean];
@@ -143,7 +146,7 @@ function decide(evi) {
 /**
  * 関数 1 つぶんの型推定。
  *
- * @param {object} model  blocks.js の Semantic Model
+ * @param {{argRegs?: Array<number>, calls?: Array<{name?: string, row?: number}>, facts?: any, instructions?: Array<any>}} model  blocks.js の Semantic Model
  * @returns {{args:Array, locals:Array, ret:object}}
  *   args   [{reg:'x0', index:0, type, conf, why:[]}]
  *   locals [{slot:'sp+16', offset, type, conf, why:[]}]
@@ -275,7 +278,7 @@ export function inferTypes(model) {
           e.notes.push({ row: insn.row, why: 'objc_msgSend の第 1 引数 → Objective-C のオブジェクト' });
         }
       }
-      if (name && /str(len|cmp|cpy|cat)|printf|puts|NSLog/.test(name)) {
+      if (name && /(?:^|_)(?:str(?:len|cmp|cpy|cat)|printf|puts|NSLog)(?:\b|$)/.test(name)) {
         const owner = alias.get('x0');
         if (owner) {
           const e = argEvi(owner);
@@ -297,7 +300,12 @@ export function inferTypes(model) {
     const writesFpRet = writes.includes('v0') || writes.includes('d0') || writes.includes('s0');
     if (!writesGpRet && !writesFpRet) continue;
     const base = (insn.mnemonic || '').toLowerCase();
-    if (/^f/.test(base) && !/^fcvt(?:[mpznas][su]|zs|zu)/.test(base)) {
+    // FMOV into W0/X0 is a bit transfer into the integer return bank.
+    if (base === 'fmov' && writesGpRet && !writesFpRet && ops[0]?.cls === 'gp') {
+      noteSize(retEvi, ops[0].bits === 32 ? 4 : 8);
+      retEvi.unsigned++;
+    }
+    else if (/^f/.test(base) && !/^fcvt(?:[mpznas][su]|zs|zu)/.test(base)) {
       retEvi.float++;
       const w = ops[0] && ops[0].text ? widthOfRegisterName(ops[0].text) : null;
       noteSize(retEvi, w ? w.bytes : 8);
@@ -313,7 +321,13 @@ export function inferTypes(model) {
         else if (w.float) retEvi.float++;
       }
     } else noteSize(retEvi, 8);
-    if (insn.isCall) retEvi.pointer++;
+    if (insn.isCall) {
+      const callName = insn.callTarget != null && model.calls
+        ? (model.calls.find((c) => c.row === insn.row) || {}).name : null;
+      if (callName && /(?:^|_)(?:malloc|calloc|realloc|strdup|strndup|fopen|mmap|objc_msgSend)(?:\b|$)/.test(callName)) {
+        retEvi.pointer++;
+      }
+    }
     retEvi.notes.push({ row: insn.row, why: '帰る直前に x0 を作っている行' });
     break;
   }
@@ -465,33 +479,70 @@ export class TypeStore {
     return s;
   }
 
-  _ensureMembers(s) {
-    if (!Array.isArray(s.members)) {
-      s.members = Array.isArray(s.fields) ? s.fields : [];
+  // #9993: reading an old fields-only record must not mutate or save it.
+  // Regression: tests/audit-9993-saved-settings.test.mjs
+  membersOf(s) {
+    return Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
+  }
+
+  // #9993: imports can append a second Prefs. An editor belongs to the
+  // selected object, never a same-name replacement after a refresh.
+  // Regression: tests/pass3-track-f-ui-platform.test.mjs (list selection)
+  hasRecord(s) {
+    return (!this.notes || this.notes.structs === this.structs) && this.structs.includes(s);
+  }
+
+  renameMember(s, member, name) {
+    if (!this.hasRecord(s) || !this.membersOf(s).includes(member)) return false;
+    s.members = this.membersOf(s);
+    member.name = name;
+    this._saveMemberChange(s, member.offset, member);
+    return true;
+  }
+
+  removeRecord(s) {
+    if (!this.hasRecord(s)) return false;
+    this.structs = this.structs.filter(row => row !== s);
+    this.persist();
+    return true;
+  }
+
+  _saveMemberChange(s, offset, member) {
+    if (member) s.members.sort((a, b) => a.offset - b.offset);
+    // JSON reopens the two arrays as separate objects. Mirror only the edited
+    // offset, preserving unrelated legacy records and their extra properties.
+    if (Array.isArray(s.fields) && s.fields !== s.members) {
+      if (member) {
+        const previous = s.fields.find((f) => f.offset === offset);
+        if (previous) Object.assign(previous, member);
+        else s.fields.push({ ...member });
+        s.fields.sort((a, b) => a.offset - b.offset);
+      } else {
+        s.fields = s.fields.filter((f) => f.offset !== offset);
+      }
     }
-    return s.members;
+    this.recomputeSize(s);
+    this.persist();
   }
 
   setMember(structName, offset, patch) {
     const s = this.get(structName);
     if (!s) return null;
-    const members = this._ensureMembers(s);
+    const members = this.membersOf(s);
+    s.members = members;
     let m = members.find((x) => x.offset === offset);
     if (!m) { m = { offset, size: 8, type: 'int64', name: offset < 0 ? 'field_neg_' + Math.abs(offset).toString(16) : 'field_' + offset.toString(16) }; members.push(m); }
     Object.assign(m, patch || {});
     if (patch && patch.type && patch.size == null) m.size = sizeOfType(patch.type);
-    members.sort((a, b) => a.offset - b.offset);
-    this.recomputeSize(s);
-    this.persist();
+    this._saveMemberChange(s, offset, m);
     return m;
   }
 
   removeMember(structName, offset) {
     const s = this.get(structName);
     if (!s) return;
-    s.members = this._ensureMembers(s).filter((m) => m.offset !== offset);
-    this.recomputeSize(s);
-    this.persist();
+    s.members = this.membersOf(s).filter((m) => m.offset !== offset);
+    this._saveMemberChange(s, offset, null);
   }
 
   remove(name) {
@@ -502,15 +553,18 @@ export class TypeStore {
   memberAt(structName, offset) {
     const s = this.get(structName);
     if (!s) return null;
-    const members = Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
+    const members = this.membersOf(s);
     return members.find((m) => offset >= m.offset && offset < m.offset + (m.size || 8)) || null;
   }
 
-  recomputeSize(s) {
-    const members = Array.isArray(s.members) ? s.members : (Array.isArray(s.fields) ? s.fields : []);
+  memberSpan(s) {
     let end = 0;
-    for (const m of members) end = Math.max(end, m.offset + (m.size || 8));
-    s.size = end;
+    for (const m of this.membersOf(s)) end = Math.max(end, m.offset + (m.size || 8));
+    return end;
+  }
+
+  recomputeSize(s) {
+    s.size = this.memberSpan(s);
   }
 
   persist() {

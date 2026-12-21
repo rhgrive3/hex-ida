@@ -68,7 +68,17 @@ test('Fix 1 (idx=982): gates string-literal substitution on non-FP/non-SIMD dest
     { row: 2, addr: 0x300020n, text: 'REAL_GP_STR', load: true },
   ];
 
-  const vg = buildValues(model);
+  // d01f14997: loading the bytes at a string address does not produce a
+  // pointer to that string. Exercise both cases with the same registers.
+  const direct = buildValues(model);
+  assert.equal(direct.defAt(0, 'v0')?.k, 'mem');
+  assert.equal(direct.defAt(1, 'v1')?.k, 'mem');
+  assert.equal(direct.defAt(2, 'x2')?.k, 'mem');
+  const vg = buildValues({
+    ...model,
+    addressRefs: model.addressRefs.map(ref => ({ ...ref, viaPointer: true })),
+  });
+  assert.equal(vg.defAt(2, 'x2')?.text, 'REAL_GP_STR');
   assert.equal(vg.defAt(0, 'v0')?.k, 'mem', 'FP double load must stay mem node, not str');
   assert.equal(vg.defAt(1, 'v1')?.k, 'mem', 'FP float load must stay mem node, not str');
   assert.equal(vg.defAt(2, 'x2')?.k, 'str', 'GP load must keep string-literal substitution');

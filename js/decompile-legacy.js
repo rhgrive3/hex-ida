@@ -45,7 +45,7 @@ const COND_OPS = {
   lo: '<', ls: '<=', hi: '>', hs: '>=',
   cc: '<', cs: '>=',
   mi: '< 0', pl: '>= 0', vs: 'overflow', vc: '!overflow',
-  al: 'true', nv: 'true',
+  al: 'true', nv: 'true', never: 'false',
 };
 
 /** 条件を反対にする（if の中身と外側を入れ替えるときに使う）。 */
@@ -53,6 +53,7 @@ const COND_INVERSE = {
   eq: 'ne', ne: 'eq', lt: 'ge', ge: 'lt', gt: 'le', le: 'gt',
   lo: 'hs', hs: 'lo', hi: 'ls', ls: 'hi', cc: 'cs', cs: 'cc',
   mi: 'pl', pl: 'mi', vs: 'vc', vc: 'vs',
+  al: 'never', nv: 'never', never: 'al',
 };
 
 const COND_JA = {
@@ -106,11 +107,12 @@ export function decompile(model, opts) {
   const ctx = buildContext(model, o);
   const types = inferTypes(model);
   ctx.types = types;
+  ctx.pointerReloads = pointerReloadSlots(ctx, insns);
   augmentLegacyFpSignature(model, types, ctx);
   const rt = (o.notes && o.notes.typeOf(o.addr, 'ret')) || (types.ret ? types.ret.type : 'void');
   ctx.callerReturnType = rt === 'unknown' ? 'int64' : rt;
   ctx.callerIsVoid = /^void\s*$/i.test(ctx.callerReturnType);
-  ctx.signedSubsSnapshots = new Map();
+  ctx.flagSnapshots = new Map();
   const cfg = buildFlow(model, ctx);
   // Discover flag consumers before emitting their producer blocks. A branch
   // may be in another block, and conditional selects may be emitted later.
@@ -122,8 +124,9 @@ export function decompile(model, opts) {
     const value = dst && ctx.values?.defAt(insn.row, dst);
     if (value && value.k !== 'reg' && insn.writes.length === 1) continue;
     const cc = insn.ops?.at(-1);
-    if (cc?.k === 'cond' && /^(lt|le|gt|ge)$/.test(cc.text)) {
-      condText({ kind:'flag', cc:cc.text, cmp:findCompare(insn, ctx) }, ctx);
+    if (cc?.k === 'cond') {
+      const cmp = findCompare(insn, ctx);
+      if (cmp?.op === 'adds' || /^(lt|le|gt|ge)$/.test(cc.text)) condText({ kind:'flag', cc:cc.text, cmp }, ctx);
     }
   }
 
@@ -1045,6 +1048,16 @@ function decideMaterial(model, vg) {
     for (const r of insn.reads) {
       const at = vg.at(insn.row, r);
       if (!at || (at.k === 'reg' && at.reg === r)) lost.add(r);
+      // LEGACY-WB-LOAD (tests/decompiler/pass5-legacy-fp-postindex.test.mjs,
+      // idx 674): ldr s1,[x0],#4; fabd s1,s1,s2 reads v1 after writeback
+      // invalidates the load address. Only a same-row evicted load must
+      // retain the register name. Other materialized values can stay split.
+      if (at?.k === 'reg' && at.reg === r && at.clobberedReg && !at.prevDef) {
+        const loaded = vg.defAt(at.row, r);
+        if (loaded?.k === 'mem' && loaded.row === at.row && loaded.baseReg === at.clobberedReg) {
+          rawReadNodes.add(loaded);
+        }
+      }
       if (at && at.k === 'reg' && at.prevDef) markLostInNode(at.prevDef);
     }
     if (insn.isReturn) {
@@ -1317,6 +1330,8 @@ function isClobberedMatName(ctx, matName, targetNode, atRow, sourceReg = null, r
 
 function computeFpVecKinds(model, callOf, symbolFor) {
   const scalarFpKinds = new Map();
+  const wordReductions = new Map();
+  const otherScalarUses = new Set();
   for (const insn of (model && Array.isArray(model.instructions) ? model.instructions : [])) {
     if (!insn || typeof insn !== 'object') continue;
     const mn = (typeof insn.mnemonic === 'string' ? insn.mnemonic : '').toLowerCase();
@@ -1327,6 +1342,7 @@ function computeFpVecKinds(model, callOf, symbolFor) {
       if (csig && (csig.retType === 'float' || csig.retType === 'double')) {
         if (!scalarFpKinds.has('v0')) scalarFpKinds.set('v0', new Set());
         scalarFpKinds.get('v0').add(csig.retType);
+        otherScalarUses.add('v0');
       }
     }
     const insnOps = Array.isArray(insn.ops) ? insn.ops : [];
@@ -1337,14 +1353,30 @@ function computeFpVecKinds(model, callOf, symbolFor) {
       if (w) {
         if (!scalarFpKinds.has(reg)) scalarFpKinds.set(reg, new Set());
         scalarFpKinds.get(reg).add(w);
+        // LEGACY-ADDV-STORE (audit-decompile-entry-ir-fixes.test.mjs):
+        // ADDV s0,v1.4s; STR s0,[x0] stores an integer word. Treating s0
+        // as float numerically converts that word and loses low bits.
+        // Only infer integer storage when scalar uses are reductions and
+        // their word stores, never when there is separate FP evidence.
+        if (mn === 'addv' && op === insnOps[0] && w === 'float' && insnOps[1]?.arr === '4s') {
+          wordReductions.set(reg, false);
+        } else if (wordReductions.has(reg) && w === 'float' && /^(?:str|stur)$/.test(mn)) {
+          wordReductions.set(reg, true);
+        } else {
+          otherScalarUses.add(reg);
+        }
       } else if (!(mn === 'movi' && insn.ops[1]?.k === 'imm' && insn.ops[1].value === 0n)) {
         if (!scalarFpKinds.has(reg)) scalarFpKinds.set(reg, new Set());
         scalarFpKinds.get(reg).add('vec');
       }
     }
   }
+  if (wordReductions.size && model.instructions.some(i => i?.isCall || (i?.isBranch && !i.isReturn))) {
+    wordReductions.clear();
+  }
   const vecRegs = new Set();
   for (const [reg, kinds] of scalarFpKinds) {
+    if (wordReductions.get(reg) && !otherScalarUses.has(reg)) kinds.add('vec');
     if (kinds.has('vec')) vecRegs.add(reg);
   }
   return { scalarFpKinds, vecRegs };
@@ -2187,7 +2219,7 @@ function conditionOf(insn, ctx) {
   return { kind: 'unknown', text: insn.mnemonic + ' ' + insn.operands };
 }
 
-function parseFlagProducer(p, ctx) {
+function parseFlagProducer(p, ctx, consumer) {
   if (!p || typeof p !== 'object') return null;
   const b = (typeof p.mnemonic === 'string' ? p.mnemonic : '').toLowerCase();
   if (!/^(cmp|cmn|tst|subs|adds|ands|bics|fcmp|fcmpe)$/.test(b)) return null;
@@ -2198,11 +2230,17 @@ function parseFlagProducer(p, ctx) {
   const widthOp = a || pOps[0];
   const bits = widthOp && widthOp.k === 'reg' && widthOp.bits === 32 ? 32 : 64;
   let inPlaceDst = null;
-  if (b === 'subs' && pOps[0] && pOps[1]) {
+  if ((b === 'subs' || b === 'adds') && pOps[0] && pOps[1]) {
     const dstReg = regOf(pOps[0]);
     const srcReg = regOf(pOps[1]);
-    if (dstReg && dstReg !== 'zr' && dstReg === srcReg) {
-      inPlaceDst = nameForDef(ctx, p.row, dstReg);
+    // REG-ARM64-ADDS-FLAGS (#10101): ADDS X10,X9,X10 overwrites
+    // the second input. The same result rule applies to either input.
+    if (dstReg && dstReg !== 'zr' && (b === 'adds' || dstReg === srcReg)) {
+      const defNode = ctx?.values?.defAt?.(p.row, dstReg);
+      const isMaterialized = !ctx?.material || !defNode || Boolean(ctx.material.material?.has(defNode));
+      if (isMaterialized) {
+        inPlaceDst = nameForDef(ctx, p.row, dstReg);
+      }
     }
   }
   return {
@@ -2215,6 +2253,7 @@ function parseFlagProducer(p, ctx) {
     row: p.row,
     bits,
     inPlaceDst,
+    adjacent:consumer?.row === p.row + 1,
   };
 }
 
@@ -2265,7 +2304,7 @@ function findCompare(insn, ctx) {
       if (!p || p.data) continue;
       const cc = parseCcmpOp(p);
       if (cc) { ccmpChain.push(cc); continue; }
-      const hit = parseFlagProducer(p, ctx);
+      const hit = parseFlagProducer(p, ctx, insn);
       if (hit) {
         if (ccmpChain.length) {
           ccmpChain.reverse();
@@ -2361,7 +2400,7 @@ function findCompare(insn, ctx) {
   for (let r = insn.row - 1; r >= insn.row - 12; r--) {
     const p = ctx.byRow.get(r);
     if (!p) continue;
-    const hit = parseFlagProducer(p, ctx);
+    const hit = parseFlagProducer(p, ctx, insn);
     if (hit) return hit;
     if (clobbersNzcv(p)) break;
   }
@@ -2386,6 +2425,7 @@ function condText(cond, ctx) {
     const op = COND_OPS[cond.cc] || cond.cc;
     if (cond.cc === 'al') return '1';
     if (cond.cc === 'nv') return '1';
+    if (cond.cc === 'never') return '0';
     if (!cond.cmp) return 'flag_' + cond.cc;
     if (Array.isArray(cond.cmp.ccmpChain) && cond.cmp.ccmpChain.length) {
       const evalNzcv = (nzcv, cc) => {
@@ -2424,6 +2464,29 @@ function condText(cond, ctx) {
         return '((' + priorTrue + ') && (' + stepExpr + '))';
       };
       return evalChain(cond.cmp.ccmpChain.length - 1, cond.cc);
+    }
+    // REG-ARM64-ADDS-FLAGS (#10101, expr-magic-division-evicted).
+    // With -16 + 8, MI must test -8, not a second addition. Only an
+    // adjacent Z/N use can rely on the result register. A later write
+    // (e.g. ADD X10,X2,#16 before B.NE) or a C/V consumer needs both
+    // original inputs, captured before the producer modifies either.
+    if (cond.cmp.op === 'adds' && cond.cmp.inPlaceDst) {
+      const width = cond.cmp.bits;
+      if (cond.cmp.adjacent && /^(eq|ne|mi|pl)$/.test(cond.cc)) {
+        const sign = cond.cc === 'mi' || cond.cc === 'pl';
+        return '(' + (sign ? 'int' : 'uint') + width + ')(' + cond.cmp.inPlaceDst + ') ' + op + (sign ? '' : ' 0');
+      }
+      const saved = flagOperandSnapshot(cond.cmp, ctx);
+      if (!saved) return 'flag_' + cond.cc;
+      const {left, right} = saved;
+      const sum = '(' + left + ' + ' + right + ')';
+      if (cond.cc === 'hi') return '(' + sum + ' < ' + left + ' && ' + sum + ' != 0)';
+      if (cond.cc === 'ls') return '(' + sum + ' >= ' + left + ' || ' + sum + ' == 0)';
+      if (cond.cc === 'vs' || cond.cc === 'vc') {
+        return '(int' + width + ')(~(' + left + ' ^ ' + right + ') & (' + left + ' ^ ' + sum + ')) ' +
+          (cond.cc === 'vs' ? '< 0' : '>= 0');
+      }
+      cond = { ...cond, cmp:{ ...cond.cmp, left, right } };
     }
     if (cond.cc === 'vs') return 'flag_vs /* overflow(' + cond.cmp.left + ', ' + cond.cmp.right + ') */';
     if (cond.cc === 'vc') return '!flag_vs /* !overflow(' + cond.cmp.left + ', ' + cond.cmp.right + ') */';
@@ -2482,7 +2545,7 @@ function condText(cond, ctx) {
       const p = cond.cmp.cmpInsn;
       const d = regOf(p?.ops?.[0]);
       if (d && d !== 'zr' && (d === regOf(p.ops[1]) || d === regOf(p.ops[2]))) {
-        const snapshot = signedSubsSnapshot(cond.cmp, ctx);
+        const snapshot = flagOperandSnapshot(cond.cmp, ctx);
         if (snapshot) {
           const ty = snapshot.bits === 32 ? 'int32' : 'int64';
           return '(' + ty + ')' + snapshot.left + ' ' + op + ' (' + ty + ')' + snapshot.right;
@@ -2540,11 +2603,11 @@ function hasOuterCast(text, ty) {
   return false;
 }
 
-// Capture pre-write values at the SUBS instruction, rather than comparing
+// Capture pre-write values at the ADDS or SUBS instruction, rather than comparing
 // the wrapped result against zero (which drops the overflow flag).
-function signedSubsSnapshot(cmp, ctx) {
-  if (!ctx?.signedSubsSnapshots || !Number.isSafeInteger(cmp.row) || cmp.row < 0) return null;
-  const old = ctx.signedSubsSnapshots.get(cmp.row);
+function flagOperandSnapshot(cmp, ctx) {
+  if (!ctx?.flagSnapshots || !Number.isSafeInteger(cmp.row) || cmp.row < 0) return null;
+  const old = ctx.flagSnapshots.get(cmp.row);
   if (old) return old;
   const p = cmp.cmpInsn;
   const bits = cmp.bits === 32 ? 32 : 64;
@@ -2568,11 +2631,12 @@ function signedSubsSnapshot(cmp, ctx) {
         shiftOp(sh.op) + ' ' + amount + ')';
     } else return null;
   }
+  const prefix = cmp.op === 'adds' ? '__hex_adds_' : '__hex_subs_';
   const snapshot = {
-    bits, left:'__hex_subs_l' + cmp.row, right:'__hex_subs_r' + cmp.row,
+    bits, left:prefix + 'l' + cmp.row, right:prefix + 'r' + cmp.row, operator:cmp.op === 'adds' ? ' + ' : ' - ',
     leftExpr:left, rightExpr:right,
   };
-  ctx.signedSubsSnapshots.set(cmp.row, snapshot);
+  ctx.flagSnapshots.set(cmp.row, snapshot);
   return snapshot;
 }
 
@@ -2982,7 +3046,7 @@ function emitBlockBody(node, indent, out, ctx, state, opts) {
     /* 分岐そのものは if / while / goto として書くので、ここでは出さない */
     if (insn === node.terminator && insn.isBranch && !insn.isCall && !insn.isReturn &&
         (node.jump != null || node.condTarget != null)) continue;
-    const snapshot = ctx.signedSubsSnapshots?.get(row);
+    const snapshot = ctx.flagSnapshots?.get(row);
     if (snapshot) {
       const ty = 'uint' + snapshot.bits + '_t';
       stmts.push({ text:snapshot.left + ' = (' + ty + ')(' + snapshot.leftExpr + ');',
@@ -2994,7 +3058,7 @@ function emitBlockBody(node, indent, out, ctx, state, opts) {
     if (snapshot && st && !Array.isArray(st)) {
       const lhs = /^([A-Za-z_]\w*)\s*=/.exec(st.text);
       if (lhs) {
-        st.text = lhs[1] + ' = ' + snapshot.left + ' - ' + snapshot.right + ';';
+        st.text = lhs[1] + ' = ' + snapshot.left + snapshot.operator + snapshot.right + ';';
         st.pure = false;
       }
     }
@@ -3033,6 +3097,31 @@ function emitBlockBody(node, indent, out, ctx, state, opts) {
   }
 }
 
+// The proof runner exercises the same matcher and statement text as
+// statementFor, including every register position and EXT immediate.
+export function vectorByteStatement(base, word, ctx, mk) {
+  // REG-ARM64-VECTOR-BYTES: these operations use integer register bits.
+  // Keep the assignment at its own row, including when Rd aliases a source.
+
+  const xor3 = base === 'eor3' && ((word & 0xffe08000) >>> 0) === 0xce000000;
+  const extract = base === 'ext' && (word & 0xffe08400) === 0x6e000000;
+  if (xor3 || extract) {
+    const reg = shift => 'v' + ((word >>> shift) & 31);
+    const dst = reg(0), first = reg(5), second = reg(16);
+    const a = varOf(first, ctx), b = varOf(second, ctx);
+    const shift = ((word >>> 11) & 15) * 8;
+    // EXT extracts the low half of (Vm:Vn) >> shift. Keep zero
+    // separate so a 128-bit operand is never shifted by its width.
+    const expr = xor3 ? a + ' ^ ' + b + ' ^ ' + varOf(reg(10), ctx)
+      : shift ? '((uint128)' + a + ' >> ' + shift + ') | ((uint128)' + b + ' << ' + (128 - shift) + ')'
+        : a;
+    return mk(varOf(dst, ctx) + ' = ' + expr + ';', {
+      dst, reads:xor3 ? [first, second, reg(10)] : [first, second],
+    });
+  }
+  return null;
+}
+
 /**
  * 命令 1 つを文にする。
  * @returns {{text, row, addr, dst, reads, note, kind, pure}|null}
@@ -3057,6 +3146,11 @@ function statementFor(insn, ctx, node, state) {
    *       ↓
    *   x8 = x8 / 100;          （ほかの 5 行は、誰も使わない中間値なので消える）
    */
+  if (base === 'eor3' || base === 'ext') {
+    const vector = vectorByteStatement(base, insn.word >>> 0, ctx, mk);
+    if (vector) return vector;
+  }
+
   const fromValues = valueStatement(insn, ctx, mk);
   if (fromValues !== undefined) return fromValues;
   if (base === 'ret' || base === 'retab' || base === 'retaa') {
@@ -3649,6 +3743,54 @@ function conditionalSelect(insn, ctx, mk, base, dst) {
     { dst, pure: true });
 }
 
+// LEGACY-POINTER-RELOAD (practical-faithful-decompiler.test.mjs, case 6):
+// LDR x8,[sp]; STRB wzr,[x8,#16] can be forwarded to a different register
+// in C. Retain pointer evidence before rendering, even when a subsequent
+// LDP d13,d12,[sp] made inferTypes choose double. Only handle full-width
+// GP accesses and double pair reloads, whose bits we can preserve below.
+function pointerReloadSlots(ctx, insns) {
+  const eligible = new Map();
+  const pointers = new Set();
+  // The display name var_8 can denote sp+8 or sp-8. Custom names can
+  // collide too. Probe exact offsets without populating ctx.stackNames,
+  // and decline ambiguous names (same regression, collision controls).
+  if (ctx.notes) return pointers;
+  for (const local of ctx.types.locals) {
+    if (local.type !== 'double' || !Number.isSafeInteger(local.offset) ||
+        local.slot !== 'sp+' + local.offset) continue;
+    const disp = BigInt(local.offset);
+    if (!isEscapedStackDisp(disp, ctx)) eligible.set(disp, local);
+  }
+  if (!eligible.size) return pointers;
+  for (const [i, insn] of insns.entries()) {
+    const m = insn.memory;
+    if (!m?.stack) continue;
+    const count = /^(?:ldp|stp|ldnp|stnp|ldpsw)$/.test(insn.mnemonic) ? 2 : 1;
+    if (m.base !== 'sp' || m.indexed || typeof m.disp !== 'bigint' ||
+        !Number.isSafeInteger(m.size) || m.size <= 0 || m.size % count) return new Set();
+    const width = m.size / count;
+    for (let j = 0; j < count; j++) {
+      const disp = m.disp + BigInt(j * width);
+      if (!Number.isSafeInteger(Number(disp))) return new Set();
+      if (disp < 0n) eligible.delete(-disp);
+      if (!eligible.has(disp)) continue;
+      const op = insn.ops?.[j];
+      if (width === 8 && count === 1 && op?.cls === 'gp' && op.bits === 64) {
+        if (m.kind === 'load' && insns[i + 1]?.memory?.base === regOf(op)) pointers.add(disp);
+      } else if (width !== 8 || insn.mnemonic !== 'ldp' ||
+                 scalarFpRegWidth(op, ctx) !== 'double') {
+        eligible.delete(disp);
+      }
+    }
+  }
+  for (const disp of pointers) {
+    const local = eligible.get(disp);
+    if (local) local.type = 'uint64';
+    else pointers.delete(disp);
+  }
+  return pointers;
+}
+
 function memoryStatement(insn, ctx, mk, base) {
   const m = insn.memory;
   const ops = Array.isArray(insn.ops) ? insn.ops : [];
@@ -3675,7 +3817,11 @@ function memoryStatement(insn, ctx, mk, base) {
     const rawMatBv = bvTarget && ctx.material && ctx.material.names
       ? ctx.material.names.get(bvTarget)
       : null;
-    const matBv = rawMatBv &&
+    // LEGACY-WB-ARG (tests/decompiler/pass8-legacy-fixes.test.mjs, 1C):
+    // mov x4,x0; ldrb w8,[x4],#1 emits x4 = a1 in the argument-copy
+    // path above. Its synthetic x4_1 has no definition. Use the physical
+    // copy for both access and writeback, preserving computed temporaries.
+    const matBv = bvTarget?.k !== 'arg' && rawMatBv &&
       (!bvCan || bvCan.reg === baseReg) &&
       (rawMatBv === baseReg || rawMatBv.startsWith(baseReg + '_'))
       ? rawMatBv
@@ -3732,11 +3878,17 @@ function memoryStatement(insn, ctx, mk, base) {
       const r1 = insn.ops[1] ? regOf(insn.ops[1]) : null;
       if (!r1) return null;
       const d1 = nameForDef(ctx, insn.row, r1);
-      const pairValue = value => base === 'ldpsw' ? '(uint64_t)(int64_t)(int32_t)(' + value + ')' : value;
+      const pairValue = (value, offset) => {
+        if (base === 'ldp' && m.stack && m.base === 'sp' && typeof m.disp === 'bigint' &&
+            ctx.pointerReloads.has(m.disp + offset)) {
+          return '((union { uint64_t u; double f; }){ .u = ' + value + ' }.f)';
+        }
+        return base === 'ldpsw' ? '(uint64_t)(int64_t)(int32_t)(' + value + ')' : value;
+      };
       // A load into XZR discards its value; `0 = ...` is not valid C.
       const parts = [];
-      if (r0 !== 'zr') parts.push(d0 + ' = ' + pairValue(place) + ';');
-      if (r1 !== 'zr') parts.push(d1 + ' = ' + pairValue(place2 || nextSlot(place, m)) + ';');
+      if (r0 !== 'zr') parts.push(d0 + ' = ' + pairValue(place, 0n) + ';');
+      if (r1 !== 'zr') parts.push(d1 + ' = ' + pairValue(place2 || nextSlot(place, m), BigInt(elemSize)) + ';');
       if (!parts.length) return hasWb ? wbStmt : null;
       return wrapWb(mk(parts.join('   '),
         // writes excludes ZR; the first surviving destination is at index zero.
@@ -4249,10 +4401,12 @@ function augmentLegacyFpSignature(model, types, ctx) {
 
   if (checkFpRet) {
     let v0Consumed = false;
+    let rejectedAt = null;
     for (let i = insns.length - 1; i >= 0; i--) {
       const insn = insns[i];
       const base = (insn.mnemonic || '').toLowerCase();
       if (insn.isCall || base === 'bl' || base === 'blr') {
+        rejectedAt = i;
         if (!v0Consumed) {
           const c = ctx.callOf && ctx.callOf.get(insn.row);
           const cname = (c && c.name) || (insn.callTarget != null ? ctx.symbolFor(insn.callTarget) : null);
@@ -4272,7 +4426,7 @@ function augmentLegacyFpSignature(model, types, ctx) {
       const writes = insn.writes || [];
       const reads = insn.reads || [];
       if (writes.includes('v0')) {
-        if (v0Consumed) break;
+        if (v0Consumed) { rejectedAt = i; break; }
         let fpRetType = null;
         for (const op of insn.ops || []) {
           if (op && op.k === 'reg' && (op.cls === 'fp' || op.cls === 'vec') && op.num === 0) {
@@ -4300,6 +4454,25 @@ function augmentLegacyFpSignature(model, types, ctx) {
         const isMove = /^(?:fmov|mov|umov|smov|ins|dup)\b/.test(base);
         const isConvert = /^fcvt/.test(base);
         if (isStore || isCompare || isMove || isConvert) v0Consumed = true;
+      }
+    }
+    // #9906 (legacy-pretty-review-fixes.test.mjs, case 3): inferTypes
+    // counts even a scratch d0 as return evidence. After fadd; str d0,[x0];
+    // ret this printed "return a1" from a double function. Discard only
+    // that sole FP hint in a straight-line body with no GP return evidence.
+    if (rejectedAt != null && !ctx.fpReturnReg && model.facts?.setsReturnValue === false &&
+        insns.at(-1).isReturn && !insns.some((op, i) =>
+          op.writes?.includes('x0') || (i < insns.length - 1 && op.isBranch && !op.isCall))) {
+      const evidence = types.ret?.why;
+      if (evidence?.length === 1 && insns.some((op, i) =>
+          i <= rejectedAt && op.row === evidence[0].row && op.writes?.includes('v0'))) {
+        // A final call can leave x0 live even when the caller discards it.
+        // The callee signature alone cannot distinguish those two cases.
+        // Retain explicit enclosing-function evidence after clearing the FP hint.
+        const declared = ctx.notes?.typeOf?.(ctx.funcAddr, 'ret');
+        types.ret = declared
+          ? { type: declared, conf: 1, why: [{ row: insns[rejectedAt].row, why: 'declared function return type' }] }
+          : { type: 'void', conf: 0.6, why: [{ row: insns[rejectedAt].row, why: 'v0 consumed or clobbered before return' }] };
       }
     }
   }
@@ -4683,7 +4856,7 @@ function declarations(ctx, types, o, body) {
   const out = [];
   const seen = new Set();
   const text = body.map((l) => l.text).join('\n');
-  for (const snapshot of ctx.signedSubsSnapshots?.values() || []) {
+  for (const snapshot of ctx.flagSnapshots?.values() || []) {
     if (!hasWholeWord(text, snapshot.left) && !hasWholeWord(text, snapshot.right)) continue;
     out.push(line('decl', 1, 'uint' + snapshot.bits + '_t ' + snapshot.left + ', ' + snapshot.right + ';', null));
   }

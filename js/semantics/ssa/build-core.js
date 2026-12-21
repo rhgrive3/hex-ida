@@ -6,6 +6,9 @@ import {
   analyzeSemanticSsaDominance,
   createSemanticSsaContract,
   semanticSsaPhiPredecessors,
+  functionLevelStateEvidenceMissing,
+  isStateUnknown,
+  semanticSsaUnknownStatePrefix,
   semanticSsaVirtualEntryPredecessor,
   SEMANTIC_SSA_DEFAULT_BUDGET,
 } from './contract.js';
@@ -18,7 +21,6 @@ export const SEMANTIC_SSA_BUILD_DEFAULT_BUDGET = Object.freeze({
 
 const PASS_ID = 'semantic-ssa';
 const SYNTHETIC_UNKNOWN_STATE_KEY = '@unknown-state';
-const FUNCTION_LEVEL_STATE_UNKNOWN_NODE_ID = '@function-level-state-unknown';
 
 function fail(code) { throw new TypeError(code); }
 function compareText(a, b) {
@@ -81,7 +83,7 @@ function transformOrigin(origin, { ruleId, proofKind, consumedEntityIds = [], pr
     preconditions,
   }));
 }
-function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId) {
+function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId, role = null) {
   return createValueId({
     functionId,
     canonicalDefinitionIdentity: {
@@ -91,6 +93,7 @@ function valueIdentity(functionId, kind, variableKey, blockId, sourceEntityId) {
       variableKey,
       blockId,
       sourceEntityId,
+      ...(role == null ? {} : { role }),
     },
   });
 }
@@ -160,25 +163,6 @@ function variableProof(variant, extra = {}) {
     machineType: variant.machineType,
     ...extra,
   };
-}
-function isStateUnknown(node) {
-  if (node.kind === 'unknown-state-write') return true;
-  if (node.unknown?.categories?.includes('state')) return true;
-  if (node.kind === 'call' && node.call?.unknownEffects?.categories?.includes('state')) return true;
-  return false;
-}
-function functionLevelStateEvidenceMissing(ir) {
-  if (ir.completeness === 'complete') return false;
-  const locatedStateUnknowns = new Set();
-  for (const node of ir.nodes) {
-    if (isStateUnknown(node)) locatedStateUnknowns.add(node.id);
-  }
-  // Reasons describe uncertainty, not its identity or position. Only an
-  // explicit reference to a represented state clobber locates this record;
-  // another record with the same reason may still describe a missing region.
-  return ir.unknowns.some((entry) =>
-    (entry.categories.length === 0 || entry.categories.includes('state'))
-    && !locatedStateUnknowns.has(entry.detail?.nodeId));
 }
 function scalarReferences(node, tick) {
   const roles = new Map();
@@ -291,7 +275,7 @@ function collectModel(ir, options, tick) {
   }
 
   const functionLevelUnknownNode = unlocatedStateUnknown ? deepFreeze({
-    id: FUNCTION_LEVEL_STATE_UNKNOWN_NODE_ID,
+    id: semanticSsaUnknownStatePrefix(nodes, tick),
     kind: 'unknown-state-write',
     blockId: ir.entryBlockId,
     inputs: [],
@@ -345,6 +329,54 @@ function collectModel(ir, options, tick) {
     }
   }
 
+  const registerKeysByUpperId = new Map();
+  const flagEntries = [];
+  for (const key of [...knownKeys].sort()) {
+    tick();
+    const physical = refsByKey.get(key)?.ref?.physicalIdentity;
+    if (!physical || typeof physical !== 'object') continue;
+    if (physical.kind === 'register' && typeof physical.registerId === 'string' && physical.registerId.length > 0) {
+      const upperId = physical.registerId.toUpperCase();
+      const list = registerKeysByUpperId.get(upperId) ?? [];
+      list.push(key);
+      registerKeysByUpperId.set(upperId, list);
+    } else if (physical.kind === 'flag' && typeof physical.flagId === 'string' && physical.flagId.length > 0) {
+      flagEntries.push({ key, upperId: physical.flagId.toUpperCase() });
+    }
+  }
+
+  const childFlagKeysByParentKey = new Map();
+  const parentRegisterKeysByChildKey = new Map();
+  if (registerKeysByUpperId.size > 0 && flagEntries.length > 0) {
+    for (const flagEntry of flagEntries) {
+      tick();
+      let dotIndex = flagEntry.upperId.indexOf('.');
+      while (dotIndex > 0) {
+        tick();
+        const parentUpper = flagEntry.upperId.slice(0, dotIndex);
+        const parentKeys = registerKeysByUpperId.get(parentUpper);
+        if (parentKeys) {
+          for (const parentKey of parentKeys) {
+            tick();
+            const children = childFlagKeysByParentKey.get(parentKey) ?? [];
+            children.push(flagEntry.key);
+            childFlagKeysByParentKey.set(parentKey, children);
+            const parents = parentRegisterKeysByChildKey.get(flagEntry.key) ?? [];
+            parents.push(parentKey);
+            parentRegisterKeysByChildKey.set(flagEntry.key, parents);
+          }
+        }
+        dotIndex = flagEntry.upperId.indexOf('.', dotIndex + 1);
+      }
+    }
+    for (const [parentKey, children] of childFlagKeysByParentKey) {
+      childFlagKeysByParentKey.set(parentKey, [...new Set(children)].sort());
+    }
+    for (const [childKey, parents] of parentRegisterKeysByChildKey) {
+      parentRegisterKeysByChildKey.set(childKey, [...new Set(parents)].sort());
+    }
+  }
+
   const variantFor = (key, machineType) => {
     const candidates = variantsByKey.get(String(key)) ?? [];
     if (!candidates.length) fail('semantic-ssa-variable-variant-missing');
@@ -357,15 +389,40 @@ function collectModel(ir, options, tick) {
 
   const eventsByBlock = new Map(ir.blocks.map((block) => [block.id, []]));
   for (const block of ir.blocks) {
+    const rawEvents = rawEventsByBlock.get(block.id);
+    const explicitDefWriteKeysByInstruction = new Map();
+    for (const raw of rawEvents) {
+      tick();
+      if (raw.kind !== 'write' || raw.definitionKind !== 'definition') continue;
+      const instIds = raw.node.origin?.instructionIds;
+      if (!instIds || instIds.length === 0) continue;
+      const key = String(raw.key);
+      for (const instId of instIds) {
+        let keys = explicitDefWriteKeysByInstruction.get(instId);
+        if (!keys) {
+          keys = new Set();
+          explicitDefWriteKeysByInstruction.set(instId, keys);
+        }
+        keys.add(key);
+      }
+    }
+    const hasSameInstructionExplicitDefWrite = (node, targetKey) => {
+      const instIds = node.origin?.instructionIds;
+      if (!instIds || instIds.length === 0) return false;
+      for (const instId of instIds) {
+        if (explicitDefWriteKeysByInstruction.get(instId)?.has(targetKey)) return true;
+      }
+      return false;
+    };
     const expanded = [];
-    for (const raw of rawEventsByBlock.get(block.id)) {
+    for (const raw of rawEvents) {
       tick();
       // Without position evidence, the missing region may follow any write or
       // lie between successive reads. Give each state observation its own
       // conservative definition, including call/intrinsic summary reads.
       const readClobber = functionLevelUnknownNode && raw.kind === 'read' ? {
         ...functionLevelUnknownNode,
-        id: `${FUNCTION_LEVEL_STATE_UNKNOWN_NODE_ID}:${raw.node.id}`,
+        id: `${functionLevelUnknownNode.id}:${raw.node.id}`,
         blockId: block.id,
         origin: safeOrigin(ir.origin, raw.node.origin),
       } : null;
@@ -391,6 +448,72 @@ function collectModel(ir, options, tick) {
               sourceSemanticValueId: null,
               definitionKind: 'unknown',
             });
+          }
+        }
+      }
+      const childFlagKeys = childFlagKeysByParentKey.get(String(raw.key));
+      if (childFlagKeys) {
+        for (const childKey of childFlagKeys) {
+          if (raw.kind === 'write' && hasSameInstructionExplicitDefWrite(raw.node, childKey)) continue;
+          const childRef = refsByKey.get(childKey).ref;
+          for (const childVariant of variantsByKey.get(childKey) ?? []) {
+            tick();
+            if (raw.kind === 'write') {
+              expanded.push({
+                ...raw,
+                key: childKey,
+                ref: childRef,
+                variant: childVariant,
+                machineType: childVariant.machineType,
+                sourceSemanticValueId: null,
+                definitionKind: 'unknown',
+              });
+            } else if (raw.kind === 'read') {
+              if (readClobber) {
+                expanded.push({
+                  ...raw,
+                  key: childKey,
+                  ref: childRef,
+                  variant: childVariant,
+                  machineType: childVariant.machineType,
+                  node: readClobber,
+                  phase: -1,
+                  kind: 'write',
+                  sourceSemanticValueId: null,
+                  definitionKind: 'unknown',
+                  broadUnknown: true,
+                });
+              }
+              expanded.push({
+                ...raw,
+                key: childKey,
+                ref: childRef,
+                variant: childVariant,
+                machineType: childVariant.machineType,
+                sourceSemanticValueId: null,
+              });
+            }
+          }
+        }
+      }
+      if (raw.kind === 'write') {
+        const parentKeys = parentRegisterKeysByChildKey.get(String(raw.key));
+        if (parentKeys) {
+          for (const parentKey of parentKeys) {
+            if (hasSameInstructionExplicitDefWrite(raw.node, parentKey)) continue;
+            const parentRef = refsByKey.get(parentKey).ref;
+            for (const parentVariant of variantsByKey.get(parentKey) ?? []) {
+              tick();
+              expanded.push({
+                ...raw,
+                key: parentKey,
+                ref: parentRef,
+                variant: parentVariant,
+                machineType: parentVariant.machineType,
+                sourceSemanticValueId: null,
+                definitionKind: 'unknown',
+              });
+            }
           }
         }
       }
@@ -520,7 +643,11 @@ function computePhiBlocks(model, dominance, reachable, options, tick) {
 function seedDefinition(ir, cfg, variant, semanticValue) {
   const kind = semanticValue?.kind ?? 'undef';
   const sourceEntityId = semanticValue?.id ?? cfg.entryBlockId;
-  const valueId = valueIdentity(ir.functionId, kind, variant.key, cfg.entryBlockId, sourceEntityId);
+  // #9993 [436]: an unknown seed can share an id with a later unknown
+  // write; an explicit undef may use the entry block id. Disambiguate only
+  // these seed kinds (tests/semantic-v2/ssa-build.test.mjs), not all ids.
+  const role = semanticValue && kind !== 'entry' ? 'entry-seed' : null;
+  const valueId = valueIdentity(ir.functionId, kind, variant.key, cfg.entryBlockId, sourceEntityId, role);
   const baseOrigin = semanticValue?.origin ?? safeOrigin(ir.origin, createOriginSet({ parentEntityIds: [cfg.entryBlockId] }));
   const origin = transformOrigin(baseOrigin, {
     ruleId: semanticValue ? 'entry-seed' : 'implicit-undef',

@@ -184,7 +184,7 @@ export function buildObjcRuntimeIndex(objcModel = {}) {
       ...c,
       name: className,
       superName: cleanClassName(c.superName),
-      protocols: (c.protocols || []).filter(Boolean).map((p) => cleanClassName(p.name || p)).filter(Boolean),
+      protocols: (c.protocols || []).map((p) => (p == null ? null : cleanClassName(p.name || p))).filter(Boolean),
     };
     info.methods = shallowCloneArray(info.methods);
     info.classMethods = shallowCloneArray(info.classMethods);
@@ -213,18 +213,22 @@ export function buildObjcRuntimeIndex(objcModel = {}) {
     const copy = { ...p, name, protocols: shallowCloneArray(p.protocols) };
     protocols.set(name, copy);
     for (const m of p.instanceMethods || p.methods || []) {
+      if (!m || typeof m !== 'object') continue;
       const x = normalizeMethod({ ...m, optional: false }, name, false, 'protocol', proofRequired);
       if (x) pushIndex(protocolRequirementsBySelector, methodKey(false, x.selector), x);
     }
     for (const m of p.classMethods || []) {
+      if (!m || typeof m !== 'object') continue;
       const x = normalizeMethod({ ...m, optional: false }, name, true, 'protocol', proofRequired);
       if (x) pushIndex(protocolRequirementsBySelector, methodKey(true, x.selector), x);
     }
     for (const m of p.optionalInstanceMethods || []) {
+      if (!m || typeof m !== 'object') continue;
       const x = normalizeMethod({ ...m, optional: true }, name, false, 'protocol', proofRequired);
       if (x) pushIndex(protocolRequirementsBySelector, methodKey(false, x.selector), x);
     }
     for (const m of p.optionalClassMethods || []) {
+      if (!m || typeof m !== 'object') continue;
       const x = normalizeMethod({ ...m, optional: true }, name, true, 'protocol', proofRequired);
       if (x) pushIndex(protocolRequirementsBySelector, methodKey(true, x.selector), x);
     }
@@ -608,6 +612,6 @@ export function classifyObjcRuntimeCall(name) {
   const n = String(name || '');
   if (ARC_NOISE.some((r) => r.test(n))) return { runtime: 'objc', noise: true, category: 'ownership', name: n };
   if (isObjcMsgSendSymbol(n)) return { runtime: 'objc', noise: false, category: 'dispatch', name: n };
-  if (/objc_(get|set)Property/.test(n)) return { runtime: 'objc', noise: false, category: 'property', name: n };
+  if (/^_?objc_(?:getProperty|setProperty(?:_(?:atomic|nonatomic)(?:_copy)?)?)$/.test(n)) return { runtime: 'objc', noise: false, category: 'property', name: n };
   return null;
 }

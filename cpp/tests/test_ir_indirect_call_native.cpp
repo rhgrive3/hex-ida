@@ -149,6 +149,7 @@ static void test_unprototyped_float32_direct_call() {
   const uint32_t words[] = {
       0xbd400000u,  // ldr s0, [x0]
       0x94000040u,  // bl +0x100
+      0x91000400u,  // add x0, x0, #1 (establishes GP return; separates BUG-3 ambiguity)
       0xd65f03c0u,  // ret
   };
   hex::Arena out_arena;
@@ -158,7 +159,7 @@ static void test_unprototyped_float32_direct_call() {
 
   IrV2Inputs in{};
   in.words = words;
-  in.word_count = 3u;
+  in.word_count = 4u;
   in.base_addr = 0x100300ULL;
   in.name = "caller_f32";
   in.name_len = 10u;
@@ -293,7 +294,7 @@ static void test_unprototyped_wide128_and_fail_closed() {
     CHECK(res.unknown_arg_count > 0u);
   }
 
-  // 3) Negative fail-closed: positional kNoVal hole in call_args
+  // 3) Positional kNoVal hole in FP call_args: bank-matched 0.0f placeholder preserves fa1
   {
     static uint8_t arena_buf[256 * 1024];
     hex::Arena arena;
@@ -338,9 +339,38 @@ static void test_unprototyped_wide128_and_fail_closed() {
     in.block_count = 1u;
     in.block_addrs = &baddr;
 
-    const IrCBackendResult res = run_ir_c_backend(arena, in, {});
-    CHECK(res.ok);
-    CHECK(res.unknown_arg_count > 0u);
+    // Default (Recompile/direct backend) fails closed on an interior FP-bank hole
+    // rather than fabricating 0.0f.
+    {
+      const IrCBackendResult res = run_ir_c_backend(arena, in, {});
+      CHECK(res.ok);
+      CHECK(res.unknown_arg_count >= 1u);
+      CHECK(res.guessed_call_count > 0u);
+      CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
+      CHECK(std::strstr(res.printed.text, "?") != nullptr);
+    }
+    // Display identifies the missing FP slot before fa1.
+    {
+      arena.reset();
+      ic = 2u;
+      IrCBackendConfig disp_cfg{};
+      disp_cfg.display_abi_gaps = true;
+      const IrCBackendResult res = run_ir_c_backend(arena, in, disp_cfg);
+      CHECK(res.ok);
+      CHECK(res.unknown_arg_count == 1u && res.annotated_arg_count == 1u);
+      CHECK(res.validate_failed());
+      CHECK(!validate_ir_v2_c_output(res).ok);
+      CHECK(validate_ir_v2_c_output(res, IrV2OutputIntent::Display).ok);
+      auto mixed = res;
+      ++mixed.unknown_arg_count;
+      CHECK(!validate_ir_v2_c_output(mixed, IrV2OutputIntent::Display).ok);
+      CHECK(res.guessed_call_count > 0u);
+      CHECK(res.printed.text != nullptr && res.printed.text_len > 0u);
+      CHECK(std::strstr(res.printed.text, "?") == nullptr);
+      CHECK(std::strstr(res.printed.text, "fa1") != nullptr);
+      CHECK(std::strstr(res.printed.text, "__unknown_fp, fa1") != nullptr);
+      CHECK(std::strstr(res.printed.text, "0.0") == nullptr);
+    }
   }
 }
 

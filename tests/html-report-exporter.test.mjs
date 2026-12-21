@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { collectReport, reportMarkdown } from '../js/ui/investigation-report.js';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {
@@ -6,6 +7,7 @@ import {
   escapeHtml,
   HTML_REPORT_CSP,
   DEFAULT_MAX_HTML_BYTES,
+  MIN_HTML_REPORT_BYTES,
 } from '../js/ui/html-report-exporter.js';
 import {
   EXPORT_FORMATS,
@@ -480,5 +482,64 @@ test('export-interop.js: default download path guards non-browser env and uses d
   } finally {
     globalThis.URL.createObjectURL = origCreate;
     globalThis.URL.revokeObjectURL = origRevoke;
+  }
+});
+
+
+test('#9993: truncation counts only rows actually retained and preserves fitting rows', () => {
+  const model = { analysisFunctions:Array.from({length:100},(_,i)=>({address:String(1000+i),name:'function_'+i+'あ'.repeat(15)})), classes:[{name:'Example'}] };
+  for (let maxBytes=1; maxBytes<MIN_HTML_REPORT_BYTES; maxBytes++) {
+    assert.throws(()=>exportHtmlReport(model,{maxBytes,generatedAt:'fixed'}),RangeError);
+  }
+  for (const maxBytes of [MIN_HTML_REPORT_BYTES,MIN_HTML_REPORT_BYTES+1,256,4700,5061,5400,5900,10000,15999]) {
+    const result = exportHtmlReport(model,{maxBytes,generatedAt:'fixed'});
+    assert.ok(result.bytes <= maxBytes);
+    assert.equal(result.bytes, Buffer.byteLength(result.html,'utf8'));
+    assert.match(result.html,/^<!doctype html>/i);
+    assert.match(result.html,/<head>[\s\S]*<title>[\s\S]*<\/title>[\s\S]*<\/head>/i);
+    assert.match(result.html,/<body(?:\s[^>]*)?>[\s\S]*<\/body>\s*<\/html>\s*$/i);
+    const retained = (result.html.match(/<tr data-searchable="1"/g) || []).length;
+    assert.equal(retained,result.stats.includedFunctions+result.stats.includedClasses+result.stats.includedFields+result.stats.includedNotes);
+    if (maxBytes === 10000) assert.ok(result.stats.includedFunctions > 0);
+  }
+});
+
+
+test('#9993: investigation reports contain only recorded verdicts and single-line Markdown fields', () => {
+  const app = {lastGoalContext:{goal:{id:'sample'},pinpoint:{verdict:'toString',top:{name:'sample',addr:16n}}}};
+  assert.deepEqual(collectReport(app,{now:new Date('invalid')}).findings,[]);
+  assert.ok(Number.isFinite(Date.parse(collectReport({},null).generatedAt)));
+  const out = reportMarkdown({file:{name:'Sample (name)!'},generatedAt:'2026\rnote',functions:[{addr:16n,name:'name (test)!',comment:'first\rsecond'}],patches:[{addr:16n,offset:0n,before:'01\r02',after:'03',label:'sample'}]},{ja:false});
+  assert.ok(!out.includes('\r'));
+  assert.ok(out.includes('Created: 2026 note'));
+  assert.ok(out.includes('name \\(test\\)\\!'));
+  assert.ok(out.includes('first second'));
+  assert.ok(out.includes('01 02'));
+});
+
+test('#9993: an omitted note cannot look like an empty report when the full notice narrowly misses', () => {
+  for (const name of ['Reading list', '読書メモ・春']) {
+    const options = { generatedAt: 'fixed' };
+    const empty = exportHtmlReport({ binaryName: name }, options);
+    const model = { binaryName: name, notes: { types: { 32: '果物' } } };
+    const full = exportHtmlReport(model, options);
+    for (const maxBytes of [empty.bytes, empty.bytes + 1, full.bytes - 1, full.bytes]) {
+      const result = exportHtmlReport(model, { ...options, maxBytes });
+      assert.equal(result.bytes, Buffer.byteLength(result.html));
+      assert.ok(result.bytes <= maxBytes);
+      assert.ok(result.html.includes(name));
+      assert.equal(result.stats.totalNotes, 1);
+      assert.equal(result.stats.includedNotes, Number(maxBytes === full.bytes));
+      if (maxBytes < full.bytes) {
+        assert.equal(result.truncated, true);
+        assert.match(result.html, /data-role="truncation-notice">Report truncated/);
+        assert.match(result.html, /<dl class="kpi">/);
+        assert.notEqual(result.html, empty.html);
+      } else {
+        assert.equal(result.html, full.html);
+        assert.match(result.html, /id="hex-search"/);
+        assert.ok(result.html.includes('果物'));
+      }
+    }
   }
 });

@@ -81,7 +81,14 @@ export function splitWebsWasm(recs, opts = null) {
   }
 
   // Encode candidates & pre-checked taken names (k = 2..32 for each candidate)
-  const candList = candidates ? [...candidates] : [];
+  let candList = [];
+  if (candidates != null) {
+    if (typeof candidates[Symbol.iterator] !== 'function') {
+      recordFallback('ida_webs_full:invalid_candidates');
+      return undefined;
+    }
+    candList = [...candidates];
+  }
   const candBytes = encodeNulList(candList);
   if (!candBytes) {
     recordFallback('ida_webs_full:embedded_nul');

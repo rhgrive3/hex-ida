@@ -160,7 +160,9 @@ function attachNormalizedMeta(out, hi) {
   let safe53 = false;
   let startsNum = null;
   let endsNum = null;
-  if (len > 0 && out[0].start >= 0n && out[len - 1].end <= MAX_SAFE_BIGINT) {
+  // #9993/203: nested function ends need not be sorted. An outer range
+  // ending at 2^53+1 must retain BigInt bounds (tests/wasm-xref-linker.test.mjs).
+  if (len > 0 && out.every(fn => fn.start >= 0n && fn.end <= MAX_SAFE_BIGINT)) {
     safe53 = true;
     startsNum = new Float64Array(len);
     endsNum = new Float64Array(len);
@@ -1373,16 +1375,11 @@ export function linkWasmStructuralHints(opts = {}) {
 
         const w = words !== null ? words[insnIdx] : readU32LE(codeBytes, insnIdx * 4);
 
+        // #9993/203: the fast path must end the page window on the same
+        // unconditional transfers as the BigInt path (wasm-xref-linker.test.mjs).
         if (
           ((w & 0x7C000000) === 0x14000000)
-          || (((w & 0xFE000000) >>> 0) === 0xD6000000 && (
-            ((w & 0xFFFFFC1F) >>> 0) === 0xD65F0000
-            || w === 0xD65F0BFF
-            || w === 0xD65F0FFF
-            || ((w & 0xFFFFFC1F) >>> 0) === 0xD63F0000
-            || (((w & 0xFFFFF81F) >>> 0) === 0xD63F081F || ((w & 0xFFFFF800) >>> 0) === 0xD73F0800)
-            || ((w & 0xFFFFFC1F) >>> 0) === 0xD61F0000
-          ))
+          || (((w & 0xFE000000) >>> 0) === 0xD6000000 && (isCallOrRet(w) || isUncondBranch(w)))
         ) {
           activeMask = 0;
           continue;
@@ -1420,10 +1417,13 @@ export function linkWasmStructuralHints(opts = {}) {
             }
           }
         } else if (((w & 0x7F800000) >>> 0) !== 0x11000000) {
-          // ImmMem load (unsigned offset or unscaled offset)
+          // #9993/203: [X8], #8 reads the original page, [X8, #8]! reads
+          // page+8. In both cases invalidate X8 only after reporting the hit.
+          // See the indexed-load matrix in tests/wasm-xref-linker.test.mjs.
           const isUnsignedOff = ((w & 0x3B000000) >>> 0) === 0x39000000;
-          const isUnscaledOff = !isUnsignedOff && (((w & 0x3B200C00) >>> 0) === 0x38000000);
-          if (isUnsignedOff || isUnscaledOff) {
+          const idxMode = (w >>> 10) & 3;
+          const isImm9Off = ((w & 0x3B200000) >>> 0) === 0x38000000 && idxMode !== 2;
+          if (isUnsignedOff || isImm9Off) {
             const rn = (w >>> 5) & 31;
             if (rn < 31 && (activeMask & (1 << rn)) !== 0 && (insnIdx - regPageInsn[rn]) <= ADRP_MAX_WINDOW) {
               const size = (w >>> 30) & 3;
@@ -1458,9 +1458,7 @@ export function linkWasmStructuralHints(opts = {}) {
                   if (imm9 & 0x100) imm9 |= ~0x1FF;
                   disp = imm9 | 0;
                 }
-                if (disp >= 0) {
-                  targetVaNum = regPageVa[rn] + disp;
-                }
+                targetVaNum = regPageVa[rn] + (isImm9Off && idxMode === 1 ? 0 : disp);
               }
             }
           } else if (((w & 0x9F000000) >>> 0) === 0x10000000) {
@@ -1530,10 +1528,10 @@ export function linkWasmStructuralHints(opts = {}) {
         } else {
           const mem = decodeImmMem(w);
           if (mem) {
-            if (!mem.isStore && mem.disp >= 0) {
+            if (!mem.isStore) {
               const entry = regPages.get(mem.rn);
               if (entry && (insnIdx - entry.insnIdx) <= ADRP_MAX_WINDOW) {
-                targetVa = entry.pageVa + BigInt(mem.disp);
+                targetVa = entry.pageVa + (mem.isPostIndex ? 0n : BigInt(mem.disp));
               }
             }
           } else {

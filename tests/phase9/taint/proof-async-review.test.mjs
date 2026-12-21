@@ -3,12 +3,16 @@ import assert from 'node:assert/strict';
 import { verifyDeobfuscationCandidate, isAdoptableCandidate, expr as E } from '../../../js/symbolic/index.js';
 import { identity } from './fixtures.mjs';
 const request = (before, after, extra = {}) => ({ candidateId: 'async-scope', beforeValueId: 'before', afterValueId: 'after',
-  before, after, identity, memoryObservables: [], effectObservables: [], ...extra });
+  before, after, identity, deterministic: true, memoryObservables: [], effectObservables: [], ...extra });
 
 test('mutating preconditions during await cannot turn conditional proof into unconditional', async () => {
   const x = E.createFreshSymbol(E.bvSort(3), 'async-condition'), zero = E.createBv(3, 0n);
   const condition = E.createCompare('eq', x, zero), preconditions = [condition];
-  const pending = verifyDeobfuscationCandidate(request(x, zero, { preconditions }));
+  // #10096: include a scheduler delay across the await, before the
+  // receipt is checked against the original condition.
+  let elapsed = 0;
+  const pending = verifyDeobfuscationCandidate(request(x, zero, { preconditions, now: () => elapsed }));
+  elapsed = 121;
   preconditions.length = 0;
   const result = await pending;
   assert.equal(result.eligible, true, result.reason);
@@ -43,7 +47,7 @@ test('proof receipt retains original freshness observer despite request mutation
 test('a multi-candidate query retains the original observer for every receipt', async () => {
   const { queryDeobfuscationCandidates } = await import('../../../js/symbolic/index.js');
   const x=E.createFreshSymbol(E.bvSort(3),'batch-observer');let current=identity;
-  const options={expression:E.createBinary('add',E.createBinary('xor',x,x),E.createBv(3,0n)),valueId:'batch',identity,
+  const options={expression:E.createBinary('add',E.createBinary('xor',x,x),E.createBv(3,0n)),valueId:'batch',identity,deterministic:true,
     memoryObservables:[],effectObservables:[],getCurrentIdentity:()=>current};
   const pending=queryDeobfuscationCandidates(options);options.getCurrentIdentity=()=>identity;
   const result=await pending;assert.equal(result.status,'complete',result.reason);assert.ok(result.candidates.length>=2);
@@ -54,7 +58,7 @@ test('a multi-candidate query retains the submitted preconditions for every rece
   const { queryDeobfuscationCandidates } = await import('../../../js/symbolic/index.js');
   const x=E.createFreshSymbol(E.bvSort(3),'batch-condition'),condition=E.createCompare('eq',x,E.createBv(3,0n));
   const preconditions=[condition];
-  const pending=queryDeobfuscationCandidates({expression:E.createBinary('add',E.createBinary('xor',x,x),E.createBv(3,0n)),valueId:'batch',identity,
+  const pending=queryDeobfuscationCandidates({expression:E.createBinary('add',E.createBinary('xor',x,x),E.createBv(3,0n)),valueId:'batch',identity,deterministic:true,
     memoryObservables:[],effectObservables:[],preconditions});
   preconditions.length=0;const result=await pending;
   assert.equal(result.status,'complete',result.reason);assert.ok(result.candidates.length>=2);

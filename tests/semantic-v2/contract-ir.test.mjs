@@ -56,6 +56,28 @@ assert.doesNotThrow(()=>createSemanticNode({id:'node_incomplete',kind:'incomplet
  assert.throws(()=>createSemanticVariableRef({key:'state:arg0',kind:'physical-state',scope:['function']}),TypeError);
 }
 assert.throws(()=>createSemanticMachineType({kind:'bitvector',widthBits:0}),/invalid-width/);
+// #9993 [427,428]: one vector layer of scalars, even for padded JSON labels.
+{
+  const vector = elementType => ({ kind: 'vector', laneCount: 4, elementType });
+  const valueType = machineType => createSemanticValue({ id: 'sample', kind: 'entry', machineType, origin }).machineType;
+  const leaves = [bit32, { kind: 'float', widthBits: 32, format: 'single' }, { kind: 'predicate', widthBits: 1 }];
+  assert.deepEqual(createSemanticMachineType(address64), address64);
+  for (const leaf of leaves) {
+    const input = { kind: ' vector ', laneCount: 4, elementType: { ...leaf, kind: ' ' + leaf.kind + ' ' } };
+    const type = createSemanticMachineType(input);
+    assert.deepEqual(type, vector(leaf));
+    assert.deepEqual(valueType(input), vector(leaf));
+    assert.ok(Object.isFrozen(type) && Object.isFrozen(type.elementType));
+  }
+  for (const child of [vector(bit32), address64]) {
+    for (const kind of [child.kind, ' ' + child.kind + ' ']) {
+      const input = vector({ ...child, kind });
+      for (const normalize of [createSemanticMachineType, valueType]) {
+        assert.throws(() => normalize(input), { name: 'TypeError', message: 'semantic-ir-invalid-vector-element-type' });
+      }
+    }
+  }
+}
 assert.throws(()=>createSemanticMemoryAccess({addressSpace:'memory',addressValueId:addrId,widthBits:-1,endian:'little'}),/invalid-memory-width/);
 assert.throws(()=>createSemanticNode({id:'missing_origin',kind:'copy',blockId:entryBlockId,inputs:[],outputs:[]}),/node-origin-required/);
 assert.throws(()=>createSemanticValue({id:'missing_value_origin',kind:'entry',machineType:bit32}),/value-origin-required/);

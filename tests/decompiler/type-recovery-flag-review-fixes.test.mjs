@@ -113,7 +113,9 @@ test('2. RISC-V x10-x17 argument registers are preserved by hasRealValueUse on f
 
   const recovered = inferSemanticTypes(ir, {}, { abiAdapter: makeRiscvAbiAdapter() });
   assert.deepEqual(recovered.args.map((a) => a.reg), ['x10']);
-  assert.equal(recovered.args[0].type, 'void *');
+  // #9700 retains the pointee type and qualifier for strlen and strtol.
+  assert.equal(recovered.args[0].type, 'const char *');
+  assert.equal(recovered.ret.type, 'uint64');
 });
 
 test('3. recordPassThroughForCall does not invent phantom incoming args when wN or non-dominating defs exist', () => {
@@ -144,7 +146,7 @@ test('3. recordPassThroughForCall does not invent phantom incoming args when wN 
   };
   const recA = inferSemanticTypes(irA, {});
   assert.deepEqual(recA.args.map((a) => a.reg), ['x0']);
-  assert.equal(recA.args[0].type, 'void *');
+  assert.equal(recA.args[0].type, 'const char *');
   assert.equal(recA.ret.type, 'int64');
 
   // 3b. Non-dominating block defines x1 before merge block calls strcmp(x0, x1):

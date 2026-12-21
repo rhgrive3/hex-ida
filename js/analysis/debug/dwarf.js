@@ -77,6 +77,9 @@ const DW_AT = Object.freeze({
   abstract_origin: 0x31,
   producer: 0x25,
   prototyped: 0x27,
+  address_class: 0x33,
+  artificial: 0x34,
+  calling_convention: 0x36,
   count: 0x37,
   data_member_location: 0x38,
   declaration: 0x3c,
@@ -1101,7 +1104,8 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
           unitComplete = false;
           continue;
         }
-        stack.pop();
+        // A complete abbreviation does not imply its child list terminated.
+        dies.get(stack.pop()).childrenComplete = true;
         continue;
       }
       if (stack.length >= maxDepth) {
@@ -1224,6 +1228,17 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
           // Deferred index resolution is per-DIE work too: charging it keeps a
           // small-byte form from moving the same amplification sideways (#8752).
           if (STRX_FORM_SET.has(entry.form) || ADDRX_FORM_SET.has(entry.form)) attributeBudget.charge(1);
+          // REG-DWARF-SCALAR-ADDRX: a whole, single-op DW_OP_addrx
+          // location, with a canonical one-byte ULEB. Never treat the index
+          // itself as an address or discard an expression suffix.
+          if (declaration.tag === DW_TAG.variable && attribute === DW_AT.location &&
+              unit.version === 5 && unit.addressSize === 8 && unit.addrBase != null &&
+              entry.form === DW_FORM.exprloc && entry.value instanceof Uint8Array &&
+              entry.value.length === 2 && entry.value[0] === 0xa1 && entry.value[1] < 128) {
+            attributeBudget.charge(1);
+            const addr = addrxAddress(entry.value[1], unit, sections, addrContributionState);
+            if (addr != null) entry.indexedAddress = addr;
+          }
           if (STRX_FORM_SET.has(entry.form)) {
             const resolved = strxString(entry.value, unit, sections, strOffsetsContributionState, strings);
             attributes.set(attribute, { form: entry.form, value: resolved });
@@ -1330,6 +1345,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
         parent: stack.length ? stack[stack.length - 1] : null,
         unit,
         complete: dieComplete,
+        childrenComplete: !declaration.hasChildren,
         children: [],
       };
       dies.set(dieOffset, die);
@@ -2370,6 +2386,178 @@ export function decodeDwarfLocation(exprBytes, frameBaseInfo = null, endian = 'l
 
 export { DEBUG_DEFAULT_BUDGET };
 
+// REG-DWARF-ARM64-RET-X0: only real, direct, complete DWARF evidence can
+// prove the live-in parameter of a bare RET. The consumer independently
+// verifies the target architecture, instruction bytes and decoded boundary.
+const DWARF_IDENTITY_SCALARS = new Map([
+  ['signed char', [1, 0x06]], ['unsigned char', [1, 0x08]],
+  ['short', [2, 0x05]], ['short int', [2, 0x05]],
+  ['unsigned short', [2, 0x07]], ['short unsigned int', [2, 0x07]],
+  ['int', [4, 0x05]], ['unsigned int', [4, 0x07]],
+]);
+
+function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
+  if (die.complete !== true || die.childrenComplete !== true || paramDie?.complete !== true ||
+      (die.unit?.version !== 4 && die.unit?.version !== 5) ||
+      die.unit?.addressSize !== 8 ||
+      !attributeFlag(die, DW_AT.prototyped) || attributeFlag(die, DW_AT.declaration) ||
+      die.attributes.has(DW_AT.abstract_origin) || die.attributes.has(DW_AT.specification) ||
+      die.attributes.has(DW_AT.ranges) ||
+      paramDie.parent !== die.offset || die.children.length !== 1 ||
+      die.children[0] !== paramDie.offset ||
+      paramDie.attributes.has(DW_AT.abstract_origin) || paramDie.attributes.has(DW_AT.specification)) return null;
+  const cu = dies.get(die.parent);
+  const language = cu?.complete && cu.tag === DW_TAG.compile_unit
+    ? Number(attributeValue(cu, DW_AT.language)) : null;
+  // Known C languages only; nonstandard/unknown calling conventions have
+  // no evidence that the callee returns through the platform's GP bank.
+  const callConvention = attributeValue(die, DW_AT.calling_convention);
+  if ((callConvention != null && Number(callConvention) !== 1) ||
+      (language !== 0x01 && language !== 0x02 && language !== 0x0c &&
+       language !== 0x1d && language !== 0x2c)) return null;
+  // Never promote a range-dependent location list, register expression
+  // with a piece/offset, or a location inherited from an abstract DIE.
+  const location = paramDie.attributes.get(DW_AT.location);
+  if (location?.form !== DW_FORM.exprloc || !(location.value instanceof Uint8Array) ||
+      location.value.length !== 1 || location.value[0] !== DW_OP.reg0) return null;
+  const hi = die.attributes.get(DW_AT.high_pc);
+  const hiValue = bigNumeric(hi?.value);
+  if (!ADDRESS_CLASS_FORM_SET.has(die.attributes.get(DW_AT.low_pc)?.form) ||
+      hiValue == null || hiValue < 0n) return null;
+  const addressForm = ADDRESS_CLASS_FORM_SET.has(hi.form);
+  if (!addressForm && hi.form !== DW_FORM.data1 && hi.form !== DW_FORM.data2 &&
+      hi.form !== DW_FORM.data4 && hi.form !== DW_FORM.data8 &&
+      hi.form !== DW_FORM.udata && hi.form !== DW_FORM.sdata &&
+      hi.form !== DW_FORM.implicit_const) return null;
+  if ((addressForm ? hiValue - lowPc : hiValue) !== 4n) return null;
+
+  const returnRef = die.attributes.get(DW_AT.type);
+  const paramRef = paramDie.attributes.get(DW_AT.type);
+  const isLocalTypeRef = (ref) => ref?.form === DW_FORM.ref1 || ref?.form === DW_FORM.ref2 ||
+    ref?.form === DW_FORM.ref4 || ref?.form === DW_FORM.ref8 || ref?.form === DW_FORM.ref_udata;
+  if (!isLocalTypeRef(returnRef) || !isLocalTypeRef(paramRef)) return null;
+  const type = currentDebugInfoReferenceTarget(returnRef, die, dies);
+  const paramType = currentDebugInfoReferenceTarget(paramRef, paramDie, dies);
+  // REG-RET-NARROW (#10101): int -> short/signed char on AAPCS64
+  // may be a bare RET. Require both real scalar DIEs, not just their names.
+  const narrow = paramType?.complete === true && paramType.unit === die.unit &&
+    paramType.tag === DW_TAG.base_type && attributeValue(paramType, DW_AT.name) === 'int' &&
+    Number(attributeValue(paramType, DW_AT.byte_size)) === 4 &&
+    Number(attributeValue(paramType, DW_AT.encoding)) === 5;
+  if (!type || (type !== paramType && !narrow) || type.tag !== DW_TAG.base_type ||
+      type.complete !== true || type.unit !== die.unit) return null;
+  const typeName = attributeValue(type, DW_AT.name);
+  const scalar = DWARF_IDENTITY_SCALARS.get(typeName);
+  if (!scalar || Number(attributeValue(type, DW_AT.byte_size)) !== scalar[0] ||
+      Number(attributeValue(type, DW_AT.encoding)) !== scalar[1]) return null;
+  const name = attributeValue(die, DW_AT.name);
+  const paramName = attributeValue(paramDie, DW_AT.name);
+  if (typeof name !== 'string' || typeof paramName !== 'string' ||
+      !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(paramName)) return null;
+  if (type !== paramType && !['short', 'short int', 'signed char'].includes(typeName)) return null;
+  return { address: lowPc.toString(), type: typeName, paramName,
+    ...(type !== paramType ? { inputType:'int' } : {}) };
+}
+
+function linkedCDefinition(die, dies, lowPc) {
+  if (die.complete !== true || die.childrenComplete !== true || ![4, 5].includes(die.unit?.version) ||
+      die.unit?.addressSize !== 8 || lowPc <= 0n || (lowPc & 3n) !== 0n ||
+      !attributeFlag(die, DW_AT.prototyped) || attributeFlag(die, DW_AT.declaration) ||
+      die.attributes.has(DW_AT.abstract_origin) || die.attributes.has(DW_AT.specification) ||
+      die.attributes.has(DW_AT.ranges)) return null;
+  const cu = dies.get(die.parent);
+  const language = cu?.complete === true && cu.tag === DW_TAG.compile_unit && cu.unit === die.unit
+    ? Number(attributeValue(cu, DW_AT.language)) : 0;
+  const cc = attributeValue(die, DW_AT.calling_convention);
+  if (![0x01, 0x02, 0x0c, 0x1d, 0x2c].includes(language) || (cc != null && Number(cc) !== 1)) return null;
+
+  const name = attributeValue(die, DW_AT.name);
+  const hi = die.attributes.get(DW_AT.high_pc);
+  const highValue = bigNumeric(hi?.value);
+  if (typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ||
+      !ADDRESS_CLASS_FORM_SET.has(die.attributes.get(DW_AT.low_pc)?.form) ||
+      highValue == null || highValue <= 0n) return null;
+  const absoluteHi = ADDRESS_CLASS_FORM_SET.has(hi.form);
+  if (!absoluteHi && ![DW_FORM.data1, DW_FORM.data2, DW_FORM.data4, DW_FORM.data8,
+    DW_FORM.udata, DW_FORM.sdata, DW_FORM.implicit_const].includes(hi.form)) return null;
+  const size = absoluteHi ? highValue - lowPc : highValue;
+  if (size < 4n || size > 16384n || (size & 3n) !== 0n) return null;
+
+  return { name, size:Number(size) };
+}
+
+function localDwarfType(owner, dies, tag) {
+  const ref = owner?.attributes.get(DW_AT.type);
+  if (![DW_FORM.ref1, DW_FORM.ref2, DW_FORM.ref4, DW_FORM.ref8, DW_FORM.ref_udata].includes(ref?.form)) return null;
+  const t = currentDebugInfoReferenceTarget(ref, owner, dies);
+  return t?.complete && t.unit === owner.unit && t.tag === tag &&
+    !t.attributes.has(DW_AT.abstract_origin) && !t.attributes.has(DW_AT.specification) ? t : null;
+}
+
+function hasSignedIntResult(die, dies) {
+  const t = localDwarfType(die, dies, DW_TAG.base_type);
+  return t && attributeValue(t, DW_AT.name) === 'int' &&
+    Number(attributeValue(t, DW_AT.encoding)) === 5 && Number(attributeValue(t, DW_AT.byte_size)) === 4;
+}
+
+// REG-MCP-DWARF-FORWARDED-OPERANDS: forward_three passes live-in x0..x2 to
+// three_spill without writing them in the caller. A rendered type name or
+// formal count alone is not proof: the variadic example also has a count.
+// Admit only explicit complete C LP64 GP scalars, independently checked
+// against the actual static executable and BL instruction by the consumer.
+function dwarfLinkedGpCallEvidence(die, dies, definition, paramDies) {
+  if (!definition || !paramDies?.length || paramDies.length > 8 || die.children.length < paramDies.length) return null;
+  const { name, size } = definition;
+  // REG-DWARF-CALL-ABI (tests/hex-ida-mcp.test.mjs). The byte-count
+  // loop in int measure(const char *s) also declares a local. Only the
+  // leading formal is an argument. Reject unspecified parameters, missing
+  // children and inherited types before trusting X0 and the W0 result.
+  if (paramDies.length === 1 && hasSignedIntResult(die, dies)) {
+    const p = paramDies[0];
+    if (p.offset !== die.children[0] || !p.complete || p.parent !== die.offset || p.unit !== die.unit ||
+        p.attributes.has(DW_AT.abstract_origin) || p.attributes.has(DW_AT.specification) ||
+        p.attributes.has(DW_AT.artificial) || die.children.slice(1).some(off => {
+          const child = dies.get(off);
+          return !child?.complete || child.parent !== die.offset || child.tag !== DW_TAG.variable;
+        })) return null;
+    const ptr = localDwarfType(p, dies, DW_TAG.pointer_type);
+    const elt = localDwarfType(localDwarfType(ptr, dies, DW_TAG.const_type), dies, DW_TAG.base_type);
+    if (!elt || ptr.attributes.has(DW_AT.address_class) ||
+        Number(attributeValue(ptr, DW_AT.byte_size) ?? 8) !== 8 ||
+        attributeValue(elt, DW_AT.name) !== 'char' || Number(attributeValue(elt, DW_AT.byte_size)) !== 1 ||
+        ![6, 8].includes(Number(attributeValue(elt, DW_AT.encoding)))) return null;
+    return { name, argCount:1, size:Number(size), abi:'int-const-char-pointer' };
+  }
+  if (die.children.length !== paramDies.length) return null;
+  const isUnsignedGp64 = (owner) => {
+    for (let depth = 0; depth < 8; depth++) {
+      const ref = owner.attributes.get(DW_AT.type);
+      if (![DW_FORM.ref1, DW_FORM.ref2, DW_FORM.ref4, DW_FORM.ref8, DW_FORM.ref_udata].includes(ref?.form)) return false;
+      const type = currentDebugInfoReferenceTarget(ref, owner, dies);
+      if (!type || type.complete !== true || type.unit !== die.unit) return false;
+      if (type.tag === DW_TAG.base_type) {
+        return Number(attributeValue(type, DW_AT.byte_size)) === 8 && Number(attributeValue(type, DW_AT.encoding)) === 0x07
+          && /^(?:unsigned long(?: long)?(?: int)?|long(?: long)? unsigned int)$/.test(attributeValue(type, DW_AT.name));
+      }
+      if (type.tag !== DW_TAG.typedef || type.attributes.has(DW_AT.abstract_origin) ||
+          type.attributes.has(DW_AT.specification)) return false;
+      owner = type;
+    }
+    return false;
+  };
+  if (!isUnsignedGp64(die)) return null;
+  for (let i = 0; i < paramDies.length; i++) {
+    const p = paramDies[i];
+    // All children must be these explicit formals in order. In particular a
+    // DW_TAG_unspecified_parameters child prevents variadic admission.
+    if (p.complete !== true || p.unit !== die.unit || p.parent !== die.offset ||
+        die.children[i] !== p.offset || p.attributes.has(DW_AT.abstract_origin) ||
+        p.attributes.has(DW_AT.specification) || p.attributes.has(DW_AT.artificial) ||
+        !isUnsignedGp64(p)) return null;
+  }
+  return { name, argCount:paramDies.length, size:Number(size) };
+}
+
 /**
  * Extracts function prototypes keyed by decimal address string from a parsed
  * DWARF DIE forest (`parseDebugInfo` output).
@@ -2441,12 +2629,34 @@ export function extractFunctionPrototypes(parsed) {
 
     const addrKey = lowPcBig.toString();
     const isDecl = attributeFlag(die, DW_AT.declaration);
-    if (isDecl && Object.prototype.hasOwnProperty.call(out, addrKey)) continue;
+    const hadEntry = Object.prototype.hasOwnProperty.call(out, addrKey);
+    if (isDecl && hadEntry) continue;
+    const dwarfRetX0 = !hadEntry && paramDies?.length === 1
+      ? dwarfRetX0Evidence(die, dies, lowPcBig, paramDies[0])
+      : null;
+    const definition = !hadEntry ? linkedCDefinition(die, dies, lowPcBig) : null;
+    const dwarfLinkedGpCall = dwarfLinkedGpCallEvidence(die, dies, definition, paramDies);
+    // REG-ELF-ENTRY-DATA: no inherited formals, unspecified parameters
+    // or unknown children may be mistaken for an explicit void(void).
+    const dwarfVoidEntry = definition && !typeAttr && !paramDies && die.children.every(off => {
+      const child = dies.get(off);
+      // DW_TAG_call_site expressions are not decoded. Only the tag is
+      // needed to distinguish a call from a formal in this closed list.
+      return child?.parent === die.offset && child.unit === die.unit && child.childrenComplete &&
+        ((child.complete && child.tag === DW_TAG.variable) || child.tag === 0x48);
+    }) ? definition : null;
+    // REG-DWARF-CALL-ABI: the sibling branch must agree with an independently
+    // witnessed caller return type, not just a post-processed signature.
+    const dwarfIntResult = definition && hasSignedIntResult(die, dies) ? definition : null;
     out[addrKey] = {
       name: fnName,
       returnType,
       params,
       signature,
+      ...(dwarfRetX0 ? { dwarfRetX0 } : {}),
+      ...(dwarfVoidEntry ? { dwarfVoidEntry } : {}),
+      ...(dwarfIntResult ? { dwarfIntResult } : {}),
+      ...(dwarfLinkedGpCall ? { dwarfLinkedGpCall } : {}),
     };
   }
   return out;

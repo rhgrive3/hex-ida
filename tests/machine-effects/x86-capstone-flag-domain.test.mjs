@@ -56,6 +56,28 @@ try {
       }
     }
   }
+  // Isolate address dependencies from Capstone's optional implicit register
+  // metadata. Both an x87 load and store must consume the base and index.
+  for (const [bytes, family] of [
+    [[0xdb, 0x6c, 0x8b, 0x10], 'fld'],
+    [[0xdb, 0x7c, 0x8b, 0x10], 'fstp'],
+  ]) {
+    const [raw] = session.decode(bytes, 0x1000n);
+    assert.equal(raw.instructionFamily, family);
+    const decoded = createX86DecodedInstruction(raw);
+    const partial = dispatchX86MachineEffects(decoded, { instructionId: 'address-dependency:' + family });
+    assert.equal(partial.result.completeness, 'partial');
+    const withoutRegisterMetadata = {
+      ...decoded,
+      detail: { ...decoded.detail, registersRead: [], implicitReads: [] },
+    };
+    const bundle = closeTrustedX86Partial(withoutRegisterMetadata, partial.ownerId, partial.result);
+    assert.equal(bundle.completeness, 'exact-with-intrinsic');
+    const summary = bundle.operations[0].effectSummary;
+    for (const register of ['rbx', 'rcx']) {
+      assert.ok(summary.registersRead.includes(register), family + ': address consumes ' + register);
+    }
+  }
 } finally {
   session.close();
 }

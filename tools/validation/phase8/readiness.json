@@ -340,7 +340,7 @@
       "state": "NOT_REQUIRED_FOR_P8_EXIT",
       "owner": null,
       "evidence": [
-        "js/worker-fixes-base.js",
+        "js/worker-fixes.js",
         "js/analysis/discovery/candidates.js"
       ],
       "finding": "Thunk and tail-call handling exists at function discovery, which is where it belongs. No Phase 8 exit gate depends on a decompiler-side normalization, so it is explicitly out of scope rather than silently omitted."

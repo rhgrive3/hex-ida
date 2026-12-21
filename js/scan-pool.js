@@ -155,13 +155,10 @@ export class ScanWorkerPool {
     for (const entry of [...this._workers]) {
       if (entry.terminated) continue;
       if (entry.currentJob && entry.currentJob.epoch === epoch && entry.currentJob.requestId === requestId) {
-        try {
-          entry.worker.postMessage({ t: 'cancel', epoch, requestId });
-        } catch {}
         const job = entry.currentJob;
         job.cancelled = true;
         this._settleJobReject(job, makeAbortError());
-        this._scheduleCancelGrace(entry, job);
+        this._postCancellation(entry, job, { t: 'cancel', epoch, requestId });
       }
     }
   }
@@ -190,15 +187,15 @@ export class ScanWorkerPool {
 
     for (const entry of [...this._workers]) {
       if (entry.terminated) continue;
-      try {
-        entry.worker.postMessage({ t: 'cancel', epoch: targetEpoch });
-      } catch {}
-      if (entry.currentJob && entry.currentJob.epoch <= targetEpoch) {
-        const job = entry.currentJob;
+      const job = entry.currentJob;
+      // A newer task already advanced this worker's epoch. An obsolete
+      // cancellation must never terminate or settle it.
+      if (job && job.epoch > targetEpoch) continue;
+      if (job) {
         job.cancelled = true;
         this._settleJobReject(job, makeStaleError());
-        this._scheduleCancelGrace(entry, job);
       }
+      this._postCancellation(entry, job, { t: 'cancel', epoch: targetEpoch });
     }
   }
 
@@ -250,18 +247,30 @@ export class ScanWorkerPool {
       return;
     }
     const entry = job.workerEntry;
-    if (entry && !entry.terminated && entry.currentJob === job) {
-      try {
-        entry.worker.postMessage({ t: 'cancel', id: job.id, epoch: job.epoch, requestId: job.requestId });
-      } catch {}
-      this._scheduleCancelGrace(entry, job);
-    }
     this._settleJobReject(job, error);
+    if (entry && !entry.terminated && entry.currentJob === job) {
+      this._postCancellation(entry, job, { t: 'cancel', id: job.id, epoch: job.epoch, requestId: job.requestId });
+    }
+  }
+
+  _postCancellation(entry, job, message) {
+    try {
+      entry.worker.postMessage(message);
+    } catch {
+      // An undelivered cancellation cannot be acknowledged. Never retire
+      // a replacement job if a synchronous callback has already recycled the slot.
+      if (!entry.terminated && entry.currentJob === job) {
+        if (job) job.workerEntry = null;
+        this._terminateWorker(entry);
+        this._pump();
+      }
+      return;
+    }
+    if (job) this._scheduleCancelGrace(entry, job);
   }
 
   _scheduleCancelGrace(entry, job) {
-    if (entry.terminated || entry.currentJob !== job) return;
-    if (entry.cancelTimer != null) clearTimeout(entry.cancelTimer);
+    if (entry.terminated || entry.currentJob !== job || entry.cancelTimer != null) return;
     entry.cancelTimer = setTimeout(() => { // clock-ok: cancel grace period before terminating a worker; results are discarded, not changed
       entry.cancelTimer = null;
       if (entry.terminated || entry.currentJob !== job) return;
@@ -412,7 +421,7 @@ export class ScanWorkerPool {
           });
         } catch (postErr) {
           if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-            console.warn('[scan-pool] cancel postMessage failed:', postErr?.message || String(postErr));
+            console.warn('[scan-pool] progress callback failed:', postErr?.message || String(postErr));
           }
         }
       }
@@ -499,6 +508,10 @@ export class ScanWorkerPool {
     if (entry.idleTimer != null) {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = null;
+    }
+    if (entry.cancelTimer != null) {
+      clearTimeout(entry.cancelTimer);
+      entry.cancelTimer = null;
     }
     this._workers.delete(entry);
     try {

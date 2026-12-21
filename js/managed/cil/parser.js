@@ -17,7 +17,8 @@ function cilValidatedPipeline(bytes,options={}){
     if(isCilMetadataResourceLimit(error))return {supported:false,error};
     // An invalid budget describes the caller, not the image, so it is never
     // collapsed into a malformed-metadata verdict.
-    if(isCilMetadataBudgetConfigError(error)||error?.message==='cil-invalid-strings-utf8')throw error;
+    if(isCilMetadataBudgetConfigError(error))throw error;
+    if(error?.message==='cil-invalid-strings-utf8')return {supported:false,probe:unsupported('cil-invalid-strings-utf8'),parseError:error};
     return {supported:false,probe:unsupported()};
   }
 }
@@ -32,5 +33,6 @@ export function parseCil(bytes,options={}) {
   if(outcome.supported)return outcome.image;
   // Budget exhaustion is an explicit bounded stop, never a malformed-image verdict.
   if(outcome.error)throw outcome.error;
+  if(outcome.parseError)throw outcome.parseError;
   throw new TypeError('cil-unsupported-binary');
 }

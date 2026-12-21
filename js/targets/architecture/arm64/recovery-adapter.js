@@ -183,8 +183,9 @@ export function detectArm64TailCallOrThunk(insns, funcRange = null) {
     endVa !== null &&
     (targetVa < startVa || targetVa >= endVa);
 
-  const isUncondBranch = lastMnem === 'b' || lastMnem === 'br' || lastMnem === 'braa' || lastMnem === 'brab';
-  const isTailCall = isUncondBranch && (jumpsOutside || funcRange === null);
+  const isIndirectBranch = lastMnem === 'br' || lastMnem === 'braa' || lastMnem === 'brab' || lastMnem === 'braaz' || lastMnem === 'brabz';
+  const isTailCall = (lastMnem === 'b' && (jumpsOutside || funcRange === null))
+    || (isIndirectBranch && (targetVa === null || jumpsOutside || funcRange === null));
 
   // C++ `this`-adjusting thunk: short sequence `sub/add x0, x0, #imm` + `b target`
   let isThunk = false;
@@ -244,7 +245,7 @@ export function recognizeArm64ShiftedBase(insns) {
 
     if (m === 'sub') {
       const match = /^(x\d{1,2})\s*,\s*(x\d{1,2})\s*,\s*#(0x[0-9a-f]+|\d+)$/i.exec(ops);
-      if (match) {
+      if (match && parseArm64Register(match[1]) && parseArm64Register(match[2])) {
         const delta = Number(match[3]);
         if (Number.isInteger(delta) && delta > 0 && delta <= 0x10000) {
           results.push({
@@ -258,7 +259,7 @@ export function recognizeArm64ShiftedBase(insns) {
       }
     } else if (m === 'add') {
       const match = /^(x\d{1,2})\s*,\s*(x\d{1,2})\s*,\s*#-(0x[0-9a-f]+|\d+)$/i.exec(ops);
-      if (match) {
+      if (match && parseArm64Register(match[1]) && parseArm64Register(match[2])) {
         const delta = Number(match[3]);
         if (Number.isInteger(delta) && delta > 0 && delta <= 0x10000) {
           results.push({
@@ -274,7 +275,7 @@ export function recognizeArm64ShiftedBase(insns) {
       const match = /^([xwdsqv]\d{1,2})\s*,\s*\[\s*(x\d{1,2})\s*,\s*#-(0x[0-9a-f]+|\d+)\s*\]$/i.exec(
         ops
       );
-      if (match) {
+      if (match && parseArm64Register(match[1]) && parseArm64Register(match[2])) {
         const negOff = Number(match[3]);
         if (Number.isInteger(negOff) && negOff > 0) {
           results.push({

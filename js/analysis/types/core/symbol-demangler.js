@@ -630,6 +630,14 @@ function expandSwiftShortRepeats(sig) {
   let steps = 0;
   while (i < sig.length) {
     if (++steps > MAX_SWIFT_STEPS || out.length > MAX_INPUT_BYTES) return null;
+    if (isAsciiDigit(sig.charCodeAt(i))) {
+      const idRes = readSwiftLenIdent(sig, i);
+      if (idRes) {
+        out += sig.slice(i, idRes.nextPos);
+        i = idRes.nextPos;
+        continue;
+      }
+    }
     if (
       sig[i] === 'S' &&
       i + 2 < sig.length &&

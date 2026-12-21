@@ -815,6 +815,12 @@ function collectIdentMatches(code, leadCharCode, onToken) {
     if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) {
       break;
     }
+    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* * */) {
+      i += 2;
+      while (i + 1 < len && !(code.charCodeAt(i) === 42 /* * */ && code.charCodeAt(i + 1) === 47 /* / */)) i++;
+      i = i + 1 < len ? i + 2 : len;
+      continue;
+    }
     if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
       const start = i;
       i++;
@@ -849,9 +855,37 @@ function annotateHelperPageComment(code, lookupSym) {
   return last === 0 ? code : out + code.slice(last);
 }
 
+function extractSignatureParamNames(recs, sigIdx) {
+  const names = new Set();
+  if (sigIdx < 0 || !recs[sigIdx]?.code) return names;
+  const sigCode = recs[sigIdx].code;
+  const trimmedEnd = sigCode.trimEnd();
+  let scanSlice = '';
+  const close = trimmedEnd.endsWith('{')
+    ? trimmedEnd.slice(0, -1).trimEnd().length - 1
+    : trimmedEnd.length - 1;
+  if (close >= 0 && sigCode.charCodeAt(close) === 41 /* ) */) {
+    const open = matchParenBackward(sigCode, close);
+    if (open >= 0) scanSlice = sigCode.slice(open + 1, close);
+  }
+  if (!scanSlice) return names;
+  const spans = splitTopSpansRange(scanSlice, 0, scanSlice.length, 44 /* , */);
+  for (let i = 0; i < spans.length; i++) {
+    const part = spans[i].text.trim();
+    if (!part || part === 'void' || part === '...') continue;
+    const fnPtr = /\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)/.exec(part);
+    if (fnPtr) { names.add(fnPtr[1]); continue; }
+    const noArr = part.replace(/(?:\s*\[[^\]]*\])+\s*$/, '').trim();
+    const tail = /([A-Za-z_][A-Za-z0-9_]*)$/.exec(noArr);
+    if (tail && tail[1] !== 'void') names.add(tail[1]);
+  }
+  return names;
+}
+
 function buildIdentifierRenamePlans(recs, startIdx, sigIdx) {
   const argSig = parseMixedArgSignature(recs, sigIdx);
   const usedA = argSig ? argSig.usedA : null;
+  const sigParamNames = extractSignatureParamNames(recs, sigIdx);
   const declaredVNums = new Set();
   const allVNums = new Set();
   const addVToken = (tok) => {
@@ -893,6 +927,7 @@ function buildIdentifierRenamePlans(recs, startIdx, sigIdx) {
       const declNames = extractDeclaredLocals(code, r.kind === 'decl');
       if (declNames) {
         for (let j = 0; j < declNames.length; j++) {
+          if (sigParamNames.has(declNames[j])) continue;
           const vm = V_LOCAL_RE.exec(declNames[j]);
           if (vm) declaredVNums.add(Number(vm[1]));
         }
@@ -974,6 +1009,12 @@ function collectAllIdents(code, outSet) {
       continue;
     }
     if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) break;
+    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* * */) {
+      i += 2;
+      while (i + 1 < len && !(code.charCodeAt(i) === 42 /* * */ && code.charCodeAt(i + 1) === 47 /* / */)) i++;
+      i = i + 1 < len ? i + 2 : len;
+      continue;
+    }
     if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
       const start = i;
       i++;
@@ -994,6 +1035,7 @@ function collectAllIdents(code, outSet) {
  * `v1..vN`, parameters, globals, struct fields, strings, or comments.
  */
 function buildRegisterLocalRenameMap(recs, startIdx, sigIdx) {
+  const sigParamNames = extractSignatureParamNames(recs, sigIdx);
   const declaredRegs = [];
   const declaredRegSet = new Set();
   for (let i = startIdx; i < recs.length; i++) {
@@ -1005,6 +1047,7 @@ function buildRegisterLocalRenameMap(recs, startIdx, sigIdx) {
     if (!declNames) continue;
     for (let j = 0; j < declNames.length; j++) {
       const name = declNames[j];
+      if (sigParamNames.has(name)) continue;
       if (RAW_REG_LOCAL_RE.test(name) && !declaredRegSet.has(name)) {
         declaredRegSet.add(name);
         declaredRegs.push(name);
@@ -1064,6 +1107,12 @@ function replaceIdentifiers(code, renameMap, firstCharCodes = null) {
     }
     if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* / */) {
       break;
+    }
+    if (c === 47 /* / */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* * */) {
+      i += 2;
+      while (i + 1 < len && !(code.charCodeAt(i) === 42 /* * */ && code.charCodeAt(i + 1) === 47 /* / */)) i++;
+      i = i + 1 < len ? i + 2 : len;
+      continue;
     }
     if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95) {
       const start = i;

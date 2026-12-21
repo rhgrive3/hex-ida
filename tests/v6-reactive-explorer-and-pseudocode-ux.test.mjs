@@ -836,3 +836,50 @@ test('Track 2: renderFunctionWorkspace waiting guard force-re-renders when valid
     assert.equal(installed.router.current.fullPath, '/explorer/functions', 'disposed wait must not hijack active route');
   });
 });
+
+test('relocated Mach-O object pseudocode is unavailable in both query and legacy desktop routes', async () => {
+  const { installProductUI } = await import('../js/ui/product-base.js');
+  for (const queryAvailable of [true, false]) await withDom(async (dom) => {
+    const region = { id:'__text', segment:'__TEXT', section:'__text', vmAddr:0x1000n, size:0x100n, exec:true };
+    const store = new Store();
+    store.set({
+      fileInfo:{ format:'Mach-O', slices:[{ info:{ filetype:1, isArm64:true, relocations:[
+        { address:0x1004n, segment:'__TEXT', section:'__text', type:2, pcrel:true, length:2 },
+      ] } }] },
+      sliceIndex:0, architecture:'arm64', canDisassemble:true, symbolsReady:true,
+      capability:{ architecture:'arm64', fixedInstructionSize:4 },
+      regions:[region], currentAddress:0x1000n,
+    });
+    let analyzed = false;
+    const app = {
+      store, goToAddress:() => true,
+      symbols:new SymbolIndex({ regions:[region] }),
+      validatedFunctionRange:() => ({ ok:true, start:0x1000n, end:0x1010n, region }),
+      analyzeFunctionAt:async () => { analyzed = true; throw new Error('unexpected raw decompiler'); },
+    };
+    if (queryAvailable) {
+      const adapter = createAppAnalysisQueryAdapter(app);
+      app.analysisQueries = {
+        snapshot:async () => ({}),
+        decompile:async (snapshot, id, options) => {
+          const result = await adapter.decompile(snapshot, id, options);
+          return { ...result, completeness:result.status.completeness };
+        },
+      };
+    }
+    const { router, destroy } = installProductUI(app);
+    try {
+      router.navigate('/function/4096/pseudocode');
+      await flushMicrotasks();
+      const message = reasonText('macho-object-relocations-unapplied');
+      assert.ok(message, 'reason is localized');
+      const host = dom.doc.getElementById('ui-route-host');
+      assert.ok(host.textContent.includes(message), host.textContent);
+      assert.equal(analyzed, false);
+      assert.equal(host.querySelector('.ui-pseudocode-line'), null);
+    } finally {
+      destroy();
+      await flushMicrotasks();
+    }
+  });
+});

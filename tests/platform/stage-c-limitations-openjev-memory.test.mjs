@@ -245,3 +245,33 @@ test('L8/L10 Deterministic WorkBudget output & bounded worker memory footprint',
     await client.dispose();
   }
 });
+
+// #9993 B4 [89]: native advisory bits must survive in the ordinary result banner.
+test('#9993 [89]: advisory flags stay visible in localized result summaries', () => {
+  const unknownArgs = 1 << 1;
+  const otherAdvisory = 1 << 2;
+  for (const [lang, title] of [['ja', 'この結果の制限'], ['en', 'Result Limitations']]) {
+    for (const field of ['lossFlags', 'loss_flags']) {
+      for (const flags of [0, unknownArgs, unknownArgs | otherAdvisory]) {
+        const data = { engine: 'wasm', [field]: flags };
+        const model = collectResultLimitations({ result: data, lang });
+        const panel = renderLimitationsPanel(model, { documentImpl: createMiniDom() });
+        const [details] = panel.children;
+        const [summary, list] = details.children;
+        const present = flags !== 0;
+        assert.equal(model.loss_flags, flags);
+        assert.equal(model.partial, present);
+        assert.equal(panel.dataset.hasLimitations, String(present));
+        assert.equal(panel.dataset.partial, String(present));
+        assert.equal(details.open, present);
+        assert.equal(summary.textContent, `${title} (${Number(present)})`);
+        assert.equal(list.children.length, Number(present));
+        if (present) {
+          assert.equal(list.children[0].dataset.code, 'loss_flags_nonzero');
+          assert.ok(list.children[0].textContent.includes(`[loss_flags=0x${flags.toString(16)}]`));
+        }
+      }
+    }
+  }
+});
+

@@ -33,6 +33,9 @@ let vmRegionList = [];
 let vmRegionIndexDisjoint = true;
 let pointerImages = new Map();
 let currentEpoch = 0;
+let committedEpoch = 0;
+let latestOpen = null;
+let stagedOpen = null;
 let openChain = Promise.resolve();
 const active = new Map();
 const scheduled = new Set();
@@ -86,9 +89,9 @@ function isNonAllocableRegion(region) {
   return false;
 }
 
-function rebuildVmRegionIndex() {
+function buildVmRegionIndex(sourceRegions) {
   const list = [];
-  for (const region of regions.values()) {
+  for (const region of sourceRegions.values()) {
     if (!region || region.id === 'raw' || region.zerofill) continue;
     if (isNonAllocableRegion(region)) continue;
     const start = BigInt(region.vmAddr);
@@ -96,14 +99,19 @@ function rebuildVmRegionIndex() {
     if (size <= 0n) continue;
     list.push({ start, end: start + size, fileOffset: BigInt(region.fileOffset), region });
   }
-  vmRegionList = list;
   const sorted = [...list].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
   let disjoint = true;
   for (let i = 1; i < sorted.length; i++) {
     if (sorted[i].start < sorted[i - 1].end) { disjoint = false; break; }
   }
-  vmRegionIndex = sorted;
-  vmRegionIndexDisjoint = disjoint;
+  return { list, sorted, disjoint };
+}
+
+function rebuildVmRegionIndex() {
+  const built = buildVmRegionIndex(regions);
+  vmRegionList = built.list;
+  vmRegionIndex = built.sorted;
+  vmRegionIndexDisjoint = built.disjoint;
 }
 
 function selectedFatSliceIndex(binaryImage) {
@@ -157,6 +165,21 @@ self.onmessage = async (event) => {
   const msg = event.data;
   if (!msg || typeof msg.t !== 'string') return;
   if (msg.t === 'cancel') {
+    // A paired open can fail in the other worker *after* this one replied.
+    // Do not release the previous source until the backend adopts this file.
+    if (msg.openOutcome === 'rollback' || msg.openOutcome === 'commit') {
+      if (stagedOpen && msg.epoch === stagedOpen.epoch) {
+        if (msg.openOutcome === 'commit') {
+          committedEpoch = msg.epoch;
+          stagedOpen.previous.source?.clear?.();
+        } else {
+          source?.clear?.();
+          restoreOpen(stagedOpen.previous);
+        }
+        stagedOpen = null;
+      }
+      if (msg.openOutcome === 'rollback' && currentEpoch === msg.epoch) currentEpoch = committedEpoch;
+    }
     for (const entry of scheduled) {
       if (cancellationMatches(msg, entry)) entry.cancelled = true;
     }
@@ -170,8 +193,9 @@ self.onmessage = async (event) => {
     post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Invalid platform request epoch.' });
     return;
   }
-  const serialized = msg.t === 'open' || msg.t === 'detect';
-  if (serialized) {
+  const isOpen = msg.t === 'open';
+  const isDetect = msg.t === 'detect';
+  if (isOpen) {
     if (typeof msg.epoch !== 'number' || !Number.isSafeInteger(msg.epoch) || msg.epoch < 0 || msg.epoch < currentEpoch) {
       post({ t: 'err', id: msg.id, epoch: msg.epoch, error: 'Stale or invalid platform epoch.' });
       return;
@@ -179,15 +203,18 @@ self.onmessage = async (event) => {
     currentEpoch = msg.epoch;
     for (const entry of active.values()) if (entry.epoch !== currentEpoch) entry.controller.abort();
     notifyForegroundWaiters();
+  } else if (isDetect && !image && active.size === 0 && msg.epoch >= 0 && msg.epoch > currentEpoch) {
+    currentEpoch = msg.epoch;
   }
   const scheduledEntry = { id:msg.id, epoch:msg.epoch, cancelled:false };
+  if (isOpen) latestOpen = scheduledEntry;
   scheduled.add(scheduledEntry);
   const execute = async () => {
-    if (msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
+    if (!isDetect && msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
     if (scheduledEntry.cancelled) throw new Error('Platform request cancelled.');
     const priority = msg.priority === 'background' ? 'background' : 'current';
     if (priority === 'background') await waitForForegroundDrain(msg.epoch, { scheduledEntry });
-    if (msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
+    if (!isDetect && msg.epoch !== currentEpoch) throw new Error('Stale platform request.');
     if (scheduledEntry.cancelled) throw new Error('Platform request cancelled.');
     const controller = new AbortController();
     const requestKey = msg.id == null ? null : `${msg.epoch}:${msg.id}`;
@@ -202,8 +229,20 @@ self.onmessage = async (event) => {
     }
   };
   try {
-    const result = serialized ? openChain.then(execute, execute) : openChain.then(execute);
-    if (serialized) openChain = result.then(() => undefined, () => undefined);
+    const result = isOpen ? openChain.then(execute, execute) : (isDetect ? execute() : openChain.then(execute));
+    if (isOpen) {
+      openChain = result.then(() => {
+        if (!msg.transactional) committedEpoch = msg.epoch;
+        if (latestOpen === scheduledEntry) latestOpen = null;
+      }, () => {
+        if (latestOpen === scheduledEntry) {
+          // A standalone open of an empty worker still owns the empty epoch.
+          // Rewind only to restore a visible file or a backend transaction.
+          if (image !== null || msg.transactional) currentEpoch = committedEpoch;
+          latestOpen = null;
+        }
+      });
+    }
     const resolved = await result.finally(() => scheduled.delete(scheduledEntry));
     post({ t: 'ok', id: msg.id, epoch: msg.epoch, result: resolved }, resolved?.__transfer);
   } catch (error) {
@@ -385,11 +424,16 @@ async function detectFile(msg, signal) {
   } finally { temporary.clear?.(); }
 }
 
+function restoreOpen(previous) {
+  ({ file, source, image, descriptor, regions, pointerImages, vmRegionIndex, vmRegionList, vmRegionIndexDisjoint } = previous);
+}
+
 async function openFile(msg, signal) {
   const candidateFile = msg.file;
   if (!candidateFile || !Number.isSafeInteger(candidateFile.size) || candidateFile.size <= 0) throw new Error('This file is empty or has an invalid size.');
   progress(msg, 'header', 0, 7);
   const candidateSource = createSource(candidateFile);
+  const previous = { file, source, image, descriptor, regions, pointerImages, vmRegionIndex, vmRegionList, vmRegionIndexDisjoint };
   const cancellable = {
     size: candidateSource.size,
     maxReadLength: candidateSource.maxReadLength,
@@ -419,7 +463,6 @@ async function openFile(msg, signal) {
     progress(msg, 'functions', 5, 7, { count: candidateImage.functions.length });
     progress(msg, 'expensive', 5, 7, { deferred: true });
 
-    const previousSource = source;
     file = candidateFile;
     source = candidateSource;
     image = candidateImage;
@@ -433,9 +476,11 @@ async function openFile(msg, signal) {
       candidateDescriptor.platform.selectedSliceIndex = selectedSliceIndex;
       candidateDescriptor.platform.selectedSliceParseReused = true;
     }
-    if (previousSource && previousSource !== candidateSource) previousSource.clear?.();
+    if (msg.transactional) stagedOpen = { epoch: msg.epoch, previous };
+    else previous.source?.clear?.();
     return candidateDescriptor;
   } catch (error) {
+    if (source === candidateSource) restoreOpen(previous);
     candidateSource.clear?.();
     throw error;
   }
@@ -485,8 +530,13 @@ async function resolvePointer(msg, signal) {
 }
 
 function setRegions(list) {
-  for (const region of list || []) if (region?.id) regions.set(region.id, region);
-  rebuildVmRegionIndex();
+  const staged = new Map(regions);
+  for (const region of list || []) if (region?.id) staged.set(region.id, region);
+  const built = buildVmRegionIndex(staged);
+  regions = staged;
+  vmRegionList = built.list;
+  vmRegionIndex = built.sorted;
+  vmRegionIndexDisjoint = built.disjoint;
   return { ok: true };
 }
 

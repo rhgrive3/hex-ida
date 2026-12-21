@@ -10,7 +10,7 @@ import { recordFallback } from '../core/wasm-telemetry.js';
 import { detectRuntimeProfile } from '../core/budgets/runtime-profile.js';
 import { MemoryBudget } from '../core/budgets/memory-budget.js';
 import { HexDbClient } from '../cache/hexdb/hexdb-client.js';
-import { HexDbSessionPersistence } from '../cache/hexdb/session-persistence.js';
+import { HexDbSessionPersistence, decodeSessionSnapshot } from '../cache/hexdb/session-persistence.js';
 import {
   STAGED_AUTO_ANALYSIS_STAGES,
   normalizeStagedAutoAnalysis,
@@ -607,6 +607,7 @@ export class V6Workbench {
     this._ownsHexdb = !options.hexdb;
     this._disposed = false;
     this._hexdbOpenedKey = null;
+    this._hexdbHydratedKey = null;
     this._hexdbLifecycleChain = Promise.resolve();
     this._hexdbOpGen = 0;
     this._restoredSessionMeta = null;
@@ -652,52 +653,51 @@ export class V6Workbench {
       captureSnapshot: () => this.exportV2DeltaFields(),
       restoreSnapshot: (snap) => {
         if (snap && typeof snap === 'object') {
-          this.importV2DeltaFields(snap);
+          // #9993: rollback restores the original state, not a new user edit.
+          // Do not queue a save for a rejected draft. Undo/redo have no active tx.
+          const rollingBackEdit = this._syncingTypeTx && this.typeTx.activeTx?.label === 'type-edit';
+          this.importV2DeltaFields(snap, { silent: rollingBackEdit });
         }
       },
     });
 
     this.typeEditController = createTypeEditPopoverController({
       history: {
-        canUndo: () => (typeof this.app?.canUndoEdit === 'function' ? this.app.canUndoEdit() : this.typeTx.canUndo()),
-        canRedo: () => (typeof this.app?.canRedoEdit === 'function' ? this.app.canRedoEdit() : this.typeTx.canRedo()),
+        canUndo: () => (typeof this.app?.canUndoEdit === 'function'
+          ? this.app.canUndoEdit()
+          : this.typeTx.canUndo() && this.typeTx.undoStack.some(tx => tx.label === 'type-edit')),
+        canRedo: () => (typeof this.app?.canRedoEdit === 'function'
+          ? this.app.canRedoEdit()
+          : this.typeTx.canRedo() && this.typeTx.redoStack.some(tx => tx.label === 'type-edit')),
         undoDepth: () => (this.app?._undoStack?.length ?? 0) + (this.typeTx.undoStack?.length ?? 0),
         redoDepth: () => (this.app?._redoStack?.length ?? 0) + (this.typeTx.redoStack?.length ?? 0),
         undo: () => {
           if (typeof this.app?.undoEdit === 'function' && !this.app._applyingTypeTx) {
             return { ok: Boolean(this.app.undoEdit()) };
           }
-          const topUndo = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1];
-          if (topUndo?.label === 'type-edit') return this.undoTypeEdit();
-          for (let i = (this.typeTx.undoStack?.length ?? 0) - 1; i >= 0; i--) {
-            const tx = this.typeTx.undoStack[i];
-            if (tx?.label === 'type-edit') {
-              this._applyNotesDelta(tx, 'undo');
-              this._emitNotesDeltaTypeChange(tx, 'undo');
-              this._notifyUndoStateChanged();
-              return { ok: true };
-            }
-          }
-          return { ok: false, reason: 'nothing-to-undo' };
+          return this._replayPopoverEdit('undo');
         },
         redo: () => {
           if (typeof this.app?.redoEdit === 'function' && !this.app._applyingTypeTx) {
             return { ok: Boolean(this.app.redoEdit()) };
           }
-          const topRedo = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1];
-          if (topRedo?.label === 'type-edit') return this.redoTypeEdit();
-          return { ok: false, reason: 'nothing-to-redo' };
+          return this._replayPopoverEdit('redo');
         },
       },
       onCommit: (tx) => {
-        if (this._syncingTypeTx || !tx?.target) return;
-        this._syncingTypeTx = true;
+        if (this._syncingTypeTx || !tx?.target) return { ok: false, reason: 'type-edit-commit-failed' };
         let began = false;
         let pendingEvent = null;
         const vaKey = normalizeVaHex(tx?.target?.va) || String(tx?.target?.va ?? '0x0');
         const notesKey = tx?.target?.notesKey || vaKey;
-        const hasBeforeType = tx?.beforeType != null && tx.beforeType !== '';
+        // The editor may display a supplied type not present in the notes map.
+        // A failed commit must restore the actual saved entry, not that display.
+        const types = this.app?.notes?.types;
+        const hadType = types instanceof Map && types.has(notesKey);
+        const savedType = hadType ? types.get(notesKey) : null;
+        const savedPin = this.pinnedMasks[notesKey];
         const afterType = tx?.afterType != null && tx.afterType !== '' ? String(tx.afterType) : null;
+        this._syncingTypeTx = true;
         try {
           if (!this.typeTx.activeTx) {
             this.typeTx.begin({
@@ -708,9 +708,9 @@ export class V6Workbench {
           }
           if (tx.afterPinned) this.pinnedMasks[notesKey] = 1;
           else delete this.pinnedMasks[notesKey];
-          if (this.app?.notes?.types instanceof Map) {
-            if (afterType == null) this.app.notes.types.delete(notesKey);
-            else this.app.notes.types.set(notesKey, afterType);
+          if (types instanceof Map) {
+            if (afterType == null) types.delete(notesKey);
+            else types.set(notesKey, afterType);
           }
           if (began) {
             this.typeTx.recordDelta('pinMaskDelta', {
@@ -740,16 +740,16 @@ export class V6Workbench {
             bulk: false,
           };
         } catch {
-          pendingEvent = null;
-          if (tx?.beforePinned) this.pinnedMasks[notesKey] = 1;
+          if (savedPin !== undefined) this.pinnedMasks[notesKey] = savedPin;
           else delete this.pinnedMasks[notesKey];
-          if (this.app?.notes?.types instanceof Map) {
-            if (hasBeforeType) this.app.notes.types.set(notesKey, tx.beforeType);
-            else this.app.notes.types.delete(notesKey);
+          if (types instanceof Map) {
+            if (hadType) types.set(notesKey, savedType);
+            else types.delete(notesKey);
           }
           if (began && this.typeTx.activeTx) {
             try { this.typeTx.rollback(); } catch { recordFallback('v6-workbench-bridge:catch_L713'); }
           }
+          return { ok: false, reason: 'type-edit-commit-failed' };
         } finally {
           this._syncingTypeTx = false;
         }
@@ -872,7 +872,8 @@ export class V6Workbench {
     this._idleTimer = null;
     this.sessionPersistence = new HexDbSessionPersistence({
       app: this.app,
-      getHexdb: () => this.hexdb,
+      getHexdb: () => this._hexdbOpenedKey === this._binaryKey && this._hexdbHydratedKey === this._binaryKey
+        ? this.hexdb : null,
       exportV2Delta: () => this.exportV2DeltaFields(),
       importV2Delta: (delta) => this.importV2DeltaFields(delta, { silent: true }),
       exportMeta: () => this._exportSessionMeta(),
@@ -881,7 +882,15 @@ export class V6Workbench {
       maxBytes: options.sessionPersistMaxBytes,
       eventTarget: options.sessionEventTarget,
       dispatchEvent: options.sessionDispatchEvent,
-      enqueueHexdbOp: (fn) => this._enqueueHexdbLifecycle(fn),
+      enqueueHexdbOp: (fn) => {
+        const key = this._binaryKey;
+        const generation = this._hexdbOpGen;
+        const needsRestore = this._hexdbHydratedKey !== key;
+        return this._enqueueHexdbLifecycle(async () => {
+          if (needsRestore) await this._activateSession(key, generation);
+          return fn(needsRestore);
+        });
+      },
     });
 
     this._autoAnalysisConfig = options.autoAnalysis && typeof options.autoAnalysis === 'object'
@@ -1724,27 +1733,60 @@ export class V6Workbench {
     const teardownOverlay = () => {
       overlayAc.abort();
     };
+    const safeElContains = (rootEl, node) => {
+      if (!rootEl || !node || typeof rootEl.contains !== 'function') return false;
+      try { return Boolean(rootEl.contains(node)); } catch { return false; }
+    };
+    let prevFocus = null;
     let mounted = null;
-    mounted = renderFn(controller, {
-      document: doc,
-      container,
-      ...options,
-      onClose: () => {
-        teardownOverlay();
-        if (this._activePopoverKind === kind) {
-          this._activePopoverCleanup = null;
-          this._activePopoverKind = null;
-        }
-        invokeUserOnClose();
-      },
-    });
-    if (
-      mounted?.element
-      && typeof container.appendChild === 'function'
-      && !mounted.element.isConnected
-      && mounted.element.parentNode !== container
-    ) {
-      container.appendChild(mounted.element);
+    // PR #9993: a renderer may call onClose from destroy; restore focus once.
+    let focusRestored = false;
+    const restorePopoverFocus = (activeBeforeClose, wasInsideOrLost) => {
+      if (focusRestored) return;
+      focusRestored = true;
+      const activeAfterClose = doc.activeElement;
+      const focusMovedExplicitly = activeAfterClose && activeAfterClose !== doc.body && activeAfterClose !== doc.documentElement
+        && activeAfterClose !== activeBeforeClose
+        && !safeElContains(mounted?.element, activeAfterClose);
+      if (options.restoreFocus !== false && wasInsideOrLost && !focusMovedExplicitly && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus({ preventScroll: true }); } catch { recordFallback('v6-workbench-bridge:catch_L1758'); }
+      }
+    };
+    try {
+      mounted = renderFn(controller, {
+        document: doc,
+        container,
+        ...options,
+        onClose: () => {
+          const activeBeforeClose = doc.activeElement;
+          const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
+            || safeElContains(mounted?.element, activeBeforeClose);
+          teardownOverlay();
+          if (this._activePopoverKind === kind) {
+            this._activePopoverCleanup = null;
+            this._activePopoverKind = null;
+          }
+          invokeUserOnClose();
+          restorePopoverFocus(activeBeforeClose, wasInsideOrLost);
+        },
+      });
+      if (
+        mounted?.element
+        && typeof container.appendChild === 'function'
+        && !mounted.element.isConnected
+        && mounted.element.parentNode !== container
+      ) {
+        container.appendChild(mounted.element);
+      }
+    } catch (err) {
+      teardownOverlay();
+      try { mounted?.destroy?.(); } catch { recordFallback('v6-workbench-bridge:catch_mount_destroy'); }
+      try { controller?.close?.(); } catch { recordFallback('v6-workbench-bridge:catch_mount_close'); }
+      if (this._activePopoverKind === kind) {
+        this._activePopoverCleanup = null;
+        this._activePopoverKind = null;
+      }
+      throw err;
     }
     if (typeof doc.addEventListener === 'function') {
       doc.addEventListener('keydown', (ev) => {
@@ -1756,12 +1798,12 @@ export class V6Workbench {
       doc.addEventListener('pointerdown', (ev) => {
         const el = mounted?.element;
         if (!el || !ev?.target) return;
-        if (typeof el.contains === 'function' && el.contains(ev.target)) return;
+        if (safeElContains(el, ev.target)) return;
         this.closeActivePopover();
       }, { signal: overlayAc.signal, capture: true });
     }
-    const prevFocus = doc.activeElement && (!mounted?.element || typeof mounted.element.contains !== 'function' || !mounted.element.contains(doc.activeElement))
-      ? doc.activeElement
+    prevFocus = previousFocus && !safeElContains(mounted?.element, previousFocus)
+      ? previousFocus
       : null;
     const focusTarget = mounted?.element?.querySelector?.('input:not([disabled]), textarea:not([disabled]), select:not([disabled]), button:not([disabled])')
       || mounted?.element;
@@ -1771,18 +1813,12 @@ export class V6Workbench {
     this._activePopoverCleanup = () => {
       const activeBeforeClose = doc.activeElement;
       const wasInsideOrLost = !activeBeforeClose || activeBeforeClose === doc.body || activeBeforeClose === doc.documentElement
-        || (mounted?.element && typeof mounted.element.contains === 'function' && mounted.element.contains(activeBeforeClose));
+        || safeElContains(mounted?.element, activeBeforeClose);
       teardownOverlay();
       mounted?.destroy?.();
       controller?.close?.();
       invokeUserOnClose();
-      const activeAfterClose = doc.activeElement;
-      const focusMovedExplicitly = activeAfterClose && activeAfterClose !== doc.body && activeAfterClose !== doc.documentElement
-        && activeAfterClose !== activeBeforeClose
-        && (!mounted?.element || typeof mounted.element.contains !== 'function' || !mounted.element.contains(activeAfterClose));
-      if (wasInsideOrLost && !focusMovedExplicitly && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
-        try { prevFocus.focus({ preventScroll: true }); } catch { recordFallback('v6-workbench-bridge:catch_L1758'); }
-      }
+      restorePopoverFocus(activeBeforeClose, wasInsideOrLost);
     };
     return { kind, controller, mounted: true, view: mounted };
   }
@@ -2128,53 +2164,95 @@ export class V6Workbench {
     this.sessionPersistence?.notifyDeltaChanged?.();
   }
 
-  undoTypeEdit() {
-    if (!this.typeTx.canUndo()) return { ok: false, reason: 'nothing-to-undo' };
-    const topTx = this.typeTx.undoStack?.[this.typeTx.undoStack.length - 1] || null;
-    const res = this.typeTx.undo();
-    if (res?.ok && topTx) {
-      this._applyNotesDelta(topTx, 'undo');
-      const noteEntry = topTx.deltas?.notesDelta?.[0];
-      const pinEntry = topTx.deltas?.pinMaskDelta?.[0];
-      if (noteEntry?.key) {
-        const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
-        const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
-        this.app?._pseudocodeCache?.delete?.(vaHex);
-        this.typeEditController?.syncFromExternal?.({
-          va: vaHex,
-          notesKey: String(noteEntry.key),
-          currentType: noteEntry.before ?? '',
-          persistedType: noteEntry.before ?? null,
-          pinned: Boolean(pinEntry?.before),
-        });
+  // PR #9993 (tests/fe-sweep-r2-track-07.test.mjs): standalone popovers
+  // undo just the type edit. Moving it past a display/manual edit must not
+  // erase that edit on redo or revive the old pin on a later global undo.
+  _replayPopoverEdit(direction) {
+    const undo = direction === 'undo';
+    const stack = undo ? this.typeTx.undoStack : this.typeTx.redoStack;
+    let index = stack.length - 1;
+    while (index >= 0 && stack[index].label !== 'type-edit') index -= 1;
+    if (this.typeTx.activeTx || index < 0) return { ok: false, reason: `nothing-to-${direction}` };
+    const replay = () => this._replayTypeHistory(direction, true);
+    const tx = stack[index];
+    if (index === stack.length - 1 && !tx.deltas?.notesDelta?.length) return replay();
+
+    // Note values are replayed as deltas, but pins live in every snapshot.
+    // Only rebase the touched pins in intervening snapshots. Reuse the
+    // transaction manager for ordering, byte accounting and invalidation.
+    const pins = tx.deltas?.pinMaskDelta || [];
+    const withPins = (snapshot) => {
+      const pinnedMasks = { ...snapshot.pinnedMasks };
+      for (const pin of pins) {
+        if (undo ? pin.before : pin.after) pinnedMasks[pin.key] = 1;
+        else delete pinnedMasks[pin.key];
       }
-      this._emitNotesDeltaTypeChange(topTx, 'undo');
-      this._notifyUndoStateChanged();
+      return { ...snapshot, pinnedMasks };
+    };
+    const original = stack.slice(index);
+    const crossed = original.slice(1).map(entry => ({
+      ...entry,
+      beforeSnapshot: withPins(entry.beforeSnapshot),
+      afterSnapshot: withPins(entry.afterSnapshot),
+    }));
+    const current = this.exportV2DeltaFields();
+    const moved = {
+      ...tx,
+      beforeSnapshot: undo ? withPins(current) : current,
+      afterSnapshot: undo ? current : withPins(current),
+    };
+    stack.splice(index, original.length, ...crossed, moved);
+    try {
+      return replay();
+    } finally {
+      // Invalidation/restore can throw before the manager moves the entry.
+      if (stack[stack.length - 1] === moved) stack.splice(index, original.length, ...original);
     }
-    return res;
+  }
+
+  undoTypeEdit() {
+    return this._replayTypeHistory('undo');
   }
 
   redoTypeEdit() {
-    if (!this.typeTx.canRedo()) return { ok: false, reason: 'nothing-to-redo' };
-    const topTx = this.typeTx.redoStack?.[this.typeTx.redoStack.length - 1] || null;
-    const res = this.typeTx.redo();
-    if (res?.ok && topTx) {
-      this._applyNotesDelta(topTx, 'redo');
-      const noteEntry = topTx.deltas?.notesDelta?.[0];
-      const pinEntry = topTx.deltas?.pinMaskDelta?.[0];
+    return this._replayTypeHistory('redo');
+  }
+
+  _replayTypeHistory(direction, typeOnly = false) {
+    const undo = direction === 'undo';
+    const history = this.typeTx;
+    if (!(undo ? history.canUndo() : history.canRedo())) {
+      return { ok: false, reason: `nothing-to-${direction}` };
+    }
+    const stack = undo ? history.undoStack : history.redoStack;
+    const tx = stack[stack.length - 1];
+    const syncing = this._syncingTypeTx;
+    let res;
+    try {
+      // A type-only restore must not reload the independent manual editor
+      // and clear its own undo history (#9993, R2-T7-05).
+      if (typeOnly) this._syncingTypeTx = true;
+      res = history[direction]();
+    } finally {
+      this._syncingTypeTx = syncing;
+    }
+    if (res?.ok && tx) {
+      this._applyNotesDelta(tx, direction);
+      const noteEntry = tx.deltas?.notesDelta?.[0];
       if (noteEntry?.key) {
-        const addrPart = String(noteEntry.key).includes(':') ? String(noteEntry.key).split(':')[0] : String(noteEntry.key);
-        const vaHex = normalizeVaHex(addrPart) || String(noteEntry.key);
+        const field = undo ? 'before' : 'after';
+        const key = String(noteEntry.key);
+        const vaHex = normalizeVaHex(key.split(':', 1)[0]) || key;
         this.app?._pseudocodeCache?.delete?.(vaHex);
         this.typeEditController?.syncFromExternal?.({
           va: vaHex,
-          notesKey: String(noteEntry.key),
-          currentType: noteEntry.after ?? '',
-          persistedType: noteEntry.after ?? null,
-          pinned: Boolean(pinEntry?.after),
+          notesKey: key,
+          currentType: noteEntry[field] ?? '',
+          persistedType: noteEntry[field] ?? null,
+          pinned: Boolean(tx.deltas?.pinMaskDelta?.[0]?.[field]),
         });
       }
-      this._emitNotesDeltaTypeChange(topTx, 'redo');
+      this._emitNotesDeltaTypeChange(tx, direction);
       this._notifyUndoStateChanged();
     }
     return res;
@@ -2524,11 +2602,9 @@ export class V6Workbench {
     this._progressiveVirtualTree = null;
     this._progressiveVirtualTreeKey = null;
     this._clearRecoveryStores();
-    if (this.globalTypeMap) {
-      this.globalTypeMap.entries?.clear?.();
-      if (Array.isArray(this.globalTypeMap._sortedVas)) this.globalTypeMap._sortedVas.length = 0;
-      this.globalTypeMap._sortedDirty = false;
-    }
+    // Transactions and the viewer retain these objects across document changes.
+    this.dirtyCone.clear();
+    this.globalTypeMap.clear();
     this.displayHints = Object.create(null);
     this.pinnedMasks = Object.create(null);
     this._hexsigHubLoader = clearInjectedHexSigLoader ? null : this._injectedHexSigHubLoader;
@@ -2987,6 +3063,68 @@ export class V6Workbench {
     return next;
   }
 
+  // All access runs on the lifecycle chain: a storage key alone cannot select
+  // the document in a client that is still serving the previous viewer.
+  async _openSessionClient(client, key, current) {
+    if (this._hexdbOpenedKey === key) return true;
+    if (this._hexdbOpenedKey !== null) {
+      this._hexdbOpenedKey = null;
+      this._hexdbHydratedKey = null;
+      await client.close?.();
+    }
+    if (!current()) return false;
+    const opened = await client.open?.({ binaryKey: key });
+    if (opened?.binaryKey != null && opened.binaryKey !== key) return false;
+    this._hexdbOpenedKey = key;
+    return true;
+  }
+
+  async _activateSession(key, generation) {
+    const current = () => !this._disposed && generation === this._hexdbOpGen && this._binaryKey === key;
+    if (!current() || this._hexdbHydratedKey === key) return;
+    try {
+      const client = this.hexdb ??= this._hexdbFactory();
+      if (!client || !await this._openSessionClient(client, key, current) || !current()) return;
+      // A→B→A may keep the same physical client but has fresh UI stores.
+      if (typeof client.get === 'function') {
+        const result = await this.sessionPersistence.restoreForBinary(key, { hexdb: client, generationCheck: current });
+        if (result.readFailed) return;
+      }
+      if (current()) this._hexdbHydratedKey = key;
+    } catch {
+      // Unavailable storage must not block the in-memory viewer.
+    }
+  }
+
+  _takeSessionHandoff() {
+    const payload = this.sessionPersistence?.takePendingSavePayload?.() || null;
+    if (payload && payload.binaryKey !== this._hexdbHydratedKey) payload.deferred = true;
+    this._hexdbHydratedKey = null;
+    return payload;
+  }
+
+  async _writeDetachedSession(payload, existingClient) {
+    // If a document closed before its first idle tick, release the temporary
+    // owned client here. Never dispose an injected client.
+    const client = existingClient ?? this._hexdbFactory();
+    if (!client) return;
+    try {
+      if (await this._openSessionClient(client, payload.binaryKey, () => true)) {
+        let bytes = payload.bytes;
+        if (payload.deferred && typeof client.get === 'function') {
+          const raw = await client.get(payload.shard, payload.key);
+          if (raw != null) bytes = this.sessionPersistence.mergePendingSave(payload, decodeSessionSnapshot(raw));
+        }
+        if (bytes) await client.put(payload.shard, payload.key, bytes);
+      }
+    } finally {
+      if (!existingClient) {
+        this._hexdbOpenedKey = null;
+        try { await client.close?.(); } finally { await client.dispose?.(); }
+      }
+    }
+  }
+
   _exportSessionMeta() {
     return {
       autoNamedCount: this._autoNamedFunctions?.size ?? 0,
@@ -3025,26 +3163,20 @@ export class V6Workbench {
 
     // 4-case matrix: resetState only on binary switch; initial phase status SKIPPED without providers, IDLE with providers.
     if (isBinarySwitch) {
-      const pendingSave = this.sessionPersistence?.takePendingSavePayload?.() || null;
+      const pendingSave = this._takeSessionHandoff();
       this.sessionPersistence?.detachBinary?.();
       this._restoredSessionMeta = null;
-      if (pendingSave && this.hexdb && typeof this.hexdb.put === 'function') {
+      if (pendingSave) {
         const prevClient = this.hexdb;
-        void this._enqueueHexdbLifecycle(async () => {
-          try {
-            if (this._hexdbOpenedKey === pendingSave.binaryKey) {
-              await prevClient.put(pendingSave.shard, pendingSave.key, pendingSave.bytes);
-            }
-          } catch {
-            // Non-fatal flush failure on binary switch.
-          }
-        });
+        void this._enqueueHexdbLifecycle(() => this._writeDetachedSession(pendingSave, prevClient));
       }
       this.closeActivePopover();
-      this.dirtyCone?.clear?.();
       this.typeTx?.clear?.();
       this.manualRecoveryController?.loadState?.({});
       this.typeEditController?.reset?.();
+      this.slicePanelController?.close?.();
+      this.slicePanelController?.reset?.();
+      this.sliceService?.forgetSemantics?.();
     }
     this.cancelAutoAnalysis({ resetState: isBinarySwitch });
     this._binaryKey = key;
@@ -3065,38 +3197,7 @@ export class V6Workbench {
     this._idleTimer = setTimeout(() => {
       this._idleTimer = null;
       if (this._disposed || gen !== this._autoGen || this._binaryKey !== key) return;
-      void this._enqueueHexdbLifecycle(async () => {
-        if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
-        try {
-          if (!this.hexdb) {
-            this.hexdb = this._hexdbFactory();
-            this._ownsHexdb = true;
-          }
-          const client = this.hexdb;
-          if (!client) return;
-          const needOpen = this._hexdbOpenedKey !== key;
-          if (needOpen) {
-            if (this._hexdbOpenedKey !== null && typeof client.close === 'function') {
-              try { await client.close(); } catch { recordFallback('v6-workbench-bridge:catch_L2831'); }
-              this._hexdbOpenedKey = null;
-            }
-            if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
-            if (typeof client.open === 'function') {
-              await client.open({ binaryKey: key });
-              this._hexdbOpenedKey = key;
-            }
-          }
-          if (this._disposed || hexdbGen !== this._hexdbOpGen || this._binaryKey !== key) return;
-          if (needOpen && typeof client.get === 'function' && this.sessionPersistence) {
-            await this.sessionPersistence.restoreForBinary(key, {
-              hexdb: client,
-              generationCheck: () => !this._disposed && hexdbGen === this._hexdbOpGen && this._binaryKey === key,
-            });
-          }
-        } catch {
-          // Non-fatal fallback to in-memory analysis.
-        }
-      });
+      void this._enqueueHexdbLifecycle(() => this._activateSession(key, hexdbGen));
       if (hasProviders) {
         void this._runAutoAnalysisPipeline(gen, providers).catch(() => {});
       }
@@ -4112,7 +4213,7 @@ export class V6Workbench {
   }
 
   detach() {
-    const pendingSave = this.sessionPersistence?.takePendingSavePayload?.() || null;
+    const pendingSave = this._takeSessionHandoff();
     this.sessionPersistence?.detachBinary?.();
     this._restoredSessionMeta = null;
     this._hexdbOpGen++;
@@ -4121,28 +4222,28 @@ export class V6Workbench {
     this._hexsigHubLoader = null;
     this._binaryKey = null;
     this._binarySha256 = null;
-    this.dirtyCone?.clear?.();
     this.typeTx?.clear?.();
     this.manualRecoveryController?.loadState?.({});
     this.typeEditController?.reset?.();
+    this.slicePanelController?.reset?.();
+    this.sliceService?.forgetSemantics?.();
     const client = this.hexdb;
-    if (client) {
+    if (client || pendingSave) {
       void this._enqueueHexdbLifecycle(async () => {
         try {
-          if (pendingSave && this._hexdbOpenedKey === pendingSave.binaryKey && typeof client.put === 'function') {
-            await client.put(pendingSave.shard, pendingSave.key, pendingSave.bytes);
-          }
+          if (pendingSave) await this._writeDetachedSession(pendingSave, client);
         } catch {
           // Ignore flush errors during detach.
         }
         try {
-          if (typeof client.close === 'function') {
+          if (typeof client?.close === 'function') {
             await client.close();
           }
         } catch {
           // Ignore close errors during detach.
         } finally {
           this._hexdbOpenedKey = null;
+          this._hexdbHydratedKey = null;
         }
       });
     } else {

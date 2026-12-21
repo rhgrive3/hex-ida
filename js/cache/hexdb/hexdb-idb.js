@@ -140,6 +140,7 @@ export class HexDbIdbBackend {
       evictedCount: this._evictedCount,
       degraded: this._degraded,
       wal: this._wal.snapshotState(),
+      evictedEntries: [],
     };
   }
 
@@ -152,6 +153,11 @@ export class HexDbIdbBackend {
     this._evictedCount = snap.evictedCount;
     this._degraded = snap.degraded;
     this._wal.restoreState(snap.wal);
+    if (Array.isArray(snap.evictedEntries) && snap.evictedEntries.length > 0) {
+      for (const item of snap.evictedEntries) {
+        this._wal.appendDel(item.shard, item.key);
+      }
+    }
   }
 
   _assertShardFitsPut(shard, key, valueBytes) {
@@ -276,6 +282,7 @@ export class HexDbIdbBackend {
         map.delete(entry.key);
         if (map.size === 0) this._shards.delete(entry.shard);
       }
+      const wasDirty = this._dirtyKeys.has(ck);
       this._lru.delete(ck);
       this._dirtyKeys.delete(ck);
       const canonicalId = this._recordKey(entry.shard, entry.key);
@@ -284,7 +291,7 @@ export class HexDbIdbBackend {
       if (legacyId != null && legacyId !== canonicalId) {
         toDelete.push(legacyId);
       }
-      evictedEntries.push({ ck, shard: entry.shard, key: entry.key });
+      evictedEntries.push({ ck, shard: entry.shard, key: entry.key, wasDirty });
       this._evictedCount += 1;
       this._degraded = true;
       evicted += 1;
@@ -298,7 +305,7 @@ export class HexDbIdbBackend {
       await txDone(tx);
     }
     for (const item of evictedEntries) {
-      if (this._wal) {
+      if (item.wasDirty && this._wal) {
         this._wal.appendDel(item.shard, item.key);
       }
       this._legacyRecordIds.delete(item.ck);
@@ -313,6 +320,9 @@ export class HexDbIdbBackend {
         rollbackSnap.lru.delete(item.ck);
         rollbackSnap.dirtyKeys.delete(item.ck);
         rollbackSnap.legacyRecordIds.delete(item.ck);
+        if (item.wasDirty && Array.isArray(rollbackSnap.evictedEntries)) {
+          rollbackSnap.evictedEntries.push({ shard: item.shard, key: item.key });
+        }
       }
     }
     if (rollbackSnap && evicted > 0) {
@@ -362,6 +372,8 @@ export class HexDbIdbBackend {
       this._dirtyKeys.clear();
       this._legacyRecordIds.clear();
       this._totalBytes = 0;
+      this._evictedCount = 0;
+      this._degraded = false;
 
       const readTx = this._db.transaction([IDB_STORE_SHARDS, IDB_STORE_WAL, IDB_STORE_META], 'readonly');
       const shardStore = readTx.objectStore(IDB_STORE_SHARDS);
@@ -583,6 +595,9 @@ export class HexDbIdbBackend {
         await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys, snap);
       } catch (err) {
         this._restoreMemoryState(snap);
+        if (snap.evictedEntries.length > 0) {
+          try { await this._persistWalBytes(); } catch (walErr) { this._degraded = true; if (walErr && !isQuotaError(walErr)) console.warn?.('[hexdb-idb] rollback WAL persist failed:', walErr); }
+        }
         throw err;
       }
 
@@ -623,6 +638,9 @@ export class HexDbIdbBackend {
         await this._withQuotaRetry(() => this._persistWalBytes(), null, snap);
       } catch (err) {
         this._restoreMemoryState(snap);
+        if (snap.evictedEntries.length > 0) {
+          try { await this._persistWalBytes(); } catch (walErr) { this._degraded = true; if (walErr && !isQuotaError(walErr)) console.warn?.('[hexdb-idb] rollback WAL persist failed:', walErr); }
+        }
         throw err;
       }
 
@@ -712,6 +730,9 @@ export class HexDbIdbBackend {
         await this._withQuotaRetry(() => this._persistWalBytes(), protectedKeys, snap);
       } catch (err) {
         this._restoreMemoryState(snap);
+        if (snap.evictedEntries.length > 0) {
+          try { await this._persistWalBytes(); } catch (walErr) { this._degraded = true; if (walErr && !isQuotaError(walErr)) console.warn?.('[hexdb-idb] rollback WAL persist failed:', walErr); }
+        }
         throw err;
       }
 

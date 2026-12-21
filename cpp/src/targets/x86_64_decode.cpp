@@ -477,7 +477,7 @@ HexStatus hex_x86_64_decode_one(
     }
     out->opcode2 = op2;
 
-    // 0F 80..8F: Jcc rel32
+    // 0F 80..8F: Jcc rel32 (in 64-bit mode, 66h does not switch near Jcc to rel16)
     if ((op2 & 0xf0u) == 0x80u) {
       int64_t rel32 = 0;
       if (!r.read_i32(rel32)) {
@@ -1043,7 +1043,7 @@ HexStatus hex_x86_64_decode_one(
     return HEX_OK;
   }
 
-  // 0xE8: CALL rel32
+  // 0xE8: CALL rel32 (in 64-bit mode, 66h does not switch near CALL to rel16)
   if (b == 0xe8u) {
     int64_t rel32 = 0;
     if (!r.read_i32(rel32)) {
@@ -1061,7 +1061,7 @@ HexStatus hex_x86_64_decode_one(
     return HEX_OK;
   }
 
-  // 0xE9: JMP rel32
+  // 0xE9: JMP rel32 (in 64-bit mode, 66h does not switch near JMP to rel16)
   if (b == 0xe9u) {
     int64_t rel32 = 0;
     if (!r.read_i32(rel32)) {

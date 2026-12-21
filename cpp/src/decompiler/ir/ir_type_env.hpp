@@ -69,7 +69,8 @@ struct IrType {
       uint32_t struct_name_len,
       int32_t offset,
       uint16_t field_bits = 0u,
-      TilTypeId tid = TIL_TYPE_UNKNOWN);
+      TilTypeId tid = TIL_TYPE_UNKNOWN,
+      uint8_t ptr_depth = 1u);
   static IrType float32(uint16_t bits = 32u);
   static IrType float64();
   static IrType vec(uint16_t bits = 128u);
@@ -83,6 +84,8 @@ struct IrType {
 // Parse a C type string (e.g. from user_context or DWARF) into an IrType.
 // Returns IrType::unknown() when empty or unrecognized (G9).
 IrType parse_c_type(const char* type_str, uint32_t len);
+// Target ABI-aware scalar long double recognition; 0 keeps generic behavior.
+IrType parse_c_type(const char* type_str, uint32_t len, uint16_t long_double_bits);
 IrType parse_c_type(const char* type_cstr);
 
 // Convert a canonical 32-bit HexTypeId (with optional TilView lookup) into IrType.

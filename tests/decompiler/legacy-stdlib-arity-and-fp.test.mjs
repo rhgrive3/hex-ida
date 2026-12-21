@@ -120,7 +120,19 @@ test('1. caps over-collected arguments on fixed-arity stdlib calls (strlen, mall
 });
 
 test('2. pads under-collected FP and GP arguments on fixed-arity calls (sqrtf, sqrt, fabs, pow, strtod)', () => {
-  // sqrtf() -> sqrtf((float)v0)
+  // #9703 fpArgAt recovers expressions from the value graph. With no
+  // collected arguments, verify the actual FP values, widths and arity,
+  // including the second parameter of pow. Bare v0/v1 would be undeclared.
+  const checkFpCall = (res, signature, statement) => {
+    assert.equal(res.signature, signature);
+    const code = decompiledText(res);
+    assert.deepEqual(res.lines.filter(l => l.kind === 'stmt' || l.text.startsWith('return ')).map(l => l.text), [
+      statement,
+      `return (${signature.split(' ')[0]})a1;`,
+    ]);
+    assert.doesNotMatch(code, /\bv[01]\b/);
+    checkGccSyntax(code, statement, ['math.h']);
+  };
   {
     const { model, opts } = makeLegacyModel([
       'fmul s0, s0, s0',
@@ -132,11 +144,9 @@ test('2. pads under-collected FP and GP arguments on fixed-arity calls (sqrtf, s
       c.args = [];
     }
     const res = decompileLegacy(model, opts);
-    const code = decompiledText(res);
-    assert.match(code, /\bsqrtf\(\(float\)v0\)/, `expected sqrtf((float)v0):\n${code}`);
+    checkFpCall(res, 'float func0(float a1)', 'a1 = sqrtf((float)(a1 * a1));');
   }
 
-  // sqrt() -> sqrt((double)v0) and fabs() -> fabs((double)v0)
   for (const fnName of ['sqrt', 'fabs']) {
     const { model, opts } = makeLegacyModel([
       'fadd d0, d0, d0',
@@ -148,11 +158,9 @@ test('2. pads under-collected FP and GP arguments on fixed-arity calls (sqrtf, s
       c.args = [];
     }
     const res = decompileLegacy(model, opts);
-    const code = decompiledText(res);
-    assert.match(code, new RegExp(`\\b${fnName}\\(\\(double\\)v0\\)`), `expected ${fnName}((double)v0):\n${code}`);
+    checkFpCall(res, 'double func0(double a1)', `a1 = ${fnName}((double)(a1 + a1));`);
   }
 
-  // pow() -> pow((double)v0, (double)v1)
   {
     const { model, opts } = makeLegacyModel([
       'fadd d0, d0, d1',
@@ -164,8 +172,7 @@ test('2. pads under-collected FP and GP arguments on fixed-arity calls (sqrtf, s
       c.args = [];
     }
     const res = decompileLegacy(model, opts);
-    const code = decompiledText(res);
-    assert.match(code, /\bpow\(\(double\)v0, \(double\)v1\)/, `expected pow((double)v0, (double)v1):\n${code}`);
+    checkFpCall(res, 'double func0(double a1, double a2)', 'a1 = pow((double)(a1 + a2), (double)a2);');
   }
 
   // strtod() with missing x0 and present x1 = 0 -> strtod(..., 0)

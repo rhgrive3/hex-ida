@@ -341,3 +341,78 @@ test('BinExport2 Review Regressions: int64 string bounds, 10th-byte varint overf
     assert.equal(c.type, COMMENT_TYPE.FUNCTION);
   }
 });
+
+// #9993: hand-written proto2 wire examples are independent of our encoder.
+// In each repeated field: scalar 1, packed [2, 300], empty run, scalar 4.
+test('#9993 protobuf: read packed and unpacked runs in wire order without narrowing uint64', () => {
+  const list = (tag) => [tag, 1, tag + 2, 3, 2, 0xac, 2, tag + 2, 0, tag, 4];
+  const wrap = (field, bytes) => [field * 8 + 2, bytes.length, ...bytes];
+  const mixed = Uint8Array.from([
+    ...wrap(3, list(8)),
+    ...wrap(5, [
+      ...list(16), 18, 8, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10,
+      24, 7, ...list(32), 42, 2, 11, 22, ...list(48),
+    ]),
+    ...wrap(7, [...list(8), 24, 2]),
+  ]);
+  const parsed = decodeBinExport2(mixed);
+  for (const result of [parsed, decodeBinExport2(encodeBinExport2(parsed))]) {
+    const [row] = result.instruction;
+    assert.deepEqual(result.operand[0].expressionIndex, [1, 2, 300, 4]);
+    assert.deepEqual(row.callTarget, [1n, 2n, 300n, 4n, 9007199254740993n]);
+    assert.deepEqual(row.operandIndex, [1, 2, 300, 4]);
+    assert.deepEqual(row.commentIndex, [1, 2, 300, 4]);
+    assert.equal(row.mnemonicIndex, 7);
+    assert.deepEqual([...row.rawBytes], [11, 22]);
+    assert.deepEqual(result.flowGraph[0].basicBlockIndex, [1, 2, 300, 4]);
+    assert.equal(result.flowGraph[0].entryBasicBlockIndex, 2);
+  }
+});
+
+test('#9993 protobuf: packed run must end at its own length boundary, not borrow the next field', () => {
+  for (const [message, tag] of [[3, 10], [5, 18], [5, 34], [5, 50], [7, 10]]) {
+    const bytes = Uint8Array.of(message * 8 + 2, 5, tag, 1, 0x80, 24, 1);
+    assert.throws(() => decodeBinExport2(bytes), /Truncated Protobuf varint/);
+  }
+});
+
+test('#9993 protobuf: byte arrays must be integral and in range, never silently wrapped', () => {
+  const encode = (rawBytes) => encodeBinExport2({ instruction: [{ rawBytes }] });
+  for (const bytes of [[], [0, 1, 127, 128, 255]]) {
+    assert.deepEqual(encode(bytes), encode(Uint8Array.from(bytes)));
+  }
+  for (const bad of [[-1], [256], [1.5], [NaN], [null], ['1'], [true], [1n], Array(1), 'abc', 8, {}]) {
+    assert.throws(() => encode(bad), TypeError);
+  }
+});
+
+test('#9993 protobuf: ArrayBuffer and sliced views keep the exact bytes, not converted elements', () => {
+  const bytes = Uint8Array.of(9, 9, 0, 127, 128, 255, 7, 7);
+  for (const raw of [bytes.buffer.slice(2, 6), bytes.subarray(2, 6),
+    new DataView(bytes.buffer, 2, 4), new Uint16Array(bytes.buffer, 2, 2)]) {
+    const encoded = encodeBinExport2({ instruction: [{ raw_bytes: raw }] });
+    assert.deepEqual([...decodeBinExport2(encoded).instruction[0].rawBytes], [0, 127, 128, 255]);
+  }
+});
+
+test('#9993 protobuf: only nonnegative int32 document indices; omit equivalent zero defaults', () => {
+  const inputs = [
+    (v) => ({ instruction: [{ mnemonicIndex: v }] }),
+    (v) => ({ instruction: [{ operand_index: [v] }] }),
+    (v) => ({ instruction: [{ commentIndex: [v] }] }),
+    (v) => ({ flowGraph: [{ basic_block_index: [v] }] }),
+  ];
+  for (const make of inputs) {
+    for (const invalid of [-1, -2n, '-3', 2147483648, 1.5]) {
+      assert.throws(() => encodeBinExport2(make(invalid)), RangeError);
+    }
+    for (const invalid of ['', false, []]) assert.throws(() => encodeBinExport2(make(invalid)), TypeError);
+    const max = encodeBinExport2(make(2147483647));
+    assert.deepEqual(encodeBinExport2(make(2147483647n)), max);
+    assert.deepEqual(encodeBinExport2(make('2147483647')), max);
+  }
+  for (const zero of [0, 0n, '0']) {
+    assert.deepEqual(encodeBinExport2(inputs[0](zero)), encodeBinExport2({ instruction: [{}] }));
+  }
+  assert.equal(decodeBinExport2(encodeBinExport2({ metaInformation: { timestamp: -1n } })).metaInformation.timestamp, -1n);
+});

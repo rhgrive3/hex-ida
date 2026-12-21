@@ -43,15 +43,14 @@ test('Words.looksLikePrologue accepts bti c and bti jc, but rejects bti j and ba
   assert.equal(Words.looksLikePrologue(0xd503237f), true, 'pacibsp remains accepted');
 });
 
-test('worker-fixes and worker-fixes-base match both __eh_frame and .eh_frame', () => {
-  for (const rel of ['js/worker-fixes.js', 'js/worker-fixes-base.js']) {
-    const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
-    assert.match(
-      src,
-      /\(r\.section === '__eh_frame' \|\| r\.section === '\.eh_frame'\)/,
-      `${rel} must match both Mach-O __eh_frame and ELF .eh_frame`
-    );
-  }
+test('worker-fixes matches both __eh_frame and .eh_frame', () => {
+  const rel = 'js/worker-fixes.js';
+  const src = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+  assert.match(
+    src,
+    /\(r\.section === '__eh_frame' \|\| r\.section === '\.eh_frame'\)/,
+    `${rel} must match both Mach-O __eh_frame and ELF .eh_frame`
+  );
 });
 
 test('SymbolIndex.functionCountIn returns O(log N) counts per region', () => {

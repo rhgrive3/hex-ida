@@ -138,11 +138,11 @@ __attribute__((noinline)) static int32_t webs_run_rd_impl(const HexWebsRdArgs* a
       if (d >= 0) {
         if (!a->def_var) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t ud = static_cast<uint32_t>(d);
-        if ((ud >> 5) >= W) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+        uint32_t dw = ud >> 5;
+        if (ud >= a->def_count || dw >= W) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t vi = a->def_var[ud];
         if (vi >= V) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
         uint32_t m_off = vi * W;
-        uint32_t dw = ud >> 5;
         uint32_t dm = 1u << (ud & 31u);
         for (uint32_t w = 0u; w < W; ++w) {
           uint32_t val = a->in_bits[in_off + w] & ~a->var_mask[m_off + w];
@@ -626,6 +626,15 @@ __attribute__((noinline)) static int32_t ptr_scan_spans_impl(
   uint32_t count = 0u;
   uint32_t i = 0u;
   while (i < len) {
+    if (s[i] == '"' || s[i] == '\'') {
+      char q = s[i++];
+      while (i < len && s[i] != q) {
+        if (s[i] == '\\' && i + 1u < len) ++i;
+        ++i;
+      }
+      if (i < len) ++i;
+      continue;
+    }
     // Match optional '*' followed by '('
     bool is_deref = false;
     uint32_t start = i;
@@ -709,7 +718,13 @@ __attribute__((noinline)) static int32_t ptr_scan_spans_impl(
       continue;
     }
 
-    if (t_end < t_start || (t_end - t_start) > 0xFFFFu) continue;
+    // PR #9993 B7/43: a 65536-byte "unsigned ... int" span cannot fit
+    // type_len. Do not return a partial success: ptrScanSpansWasm needs
+    // a negative status to retry *all* spans. See pointer_spans() in
+    // test_pr9993_recovery_contracts_native.cpp.
+    if (t_end < t_start || (t_end - t_start) > 0xFFFFu) {
+      return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+    }
     if (count >= out_cap) return -static_cast<int32_t>(HEX_ERR_OOM);
     uint8_t flags = (is_deref ? HEX_PTR_SPAN_DEREF : 0u) |
                     (is_const ? HEX_PTR_SPAN_CONST : 0u) |

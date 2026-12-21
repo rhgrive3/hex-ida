@@ -473,7 +473,7 @@ function compareSwap(decoded, context, match) {
   }
   if (!isBaseOnly(addr)) return partial(decoded, context, 'CAS requires base-only addressing');
 
-  const order = orderingFromSuffix(suffix, { acquire:!expected.zero });
+  const order = orderingFromSuffix(suffix);
   const readAccess = access(ctx, addr.addressExpr, widthBits, order.read);
   const writeAccess = access(ctx, addr.addressExpr, widthBits, order.write);
   let expectedRead;
@@ -591,11 +591,11 @@ function barrier(decoded, context, mnemonic) {
   if (mnemonic === 'dmb') {
     const normalized = dmbOption(decoded);
     if (!normalized) return partial(decoded, context, `unsupported DMB option: ${barrierOption(decoded)}`, ['memory','other']);
-    const { option, crm } = normalized;
+    const { option, crm, reservedEncoding } = normalized;
     const scope = arm64BarrierScope(option);
     return bundle(decoded, context, {
-      operations:[createMachineOperation({ kind:'barrier', scope:{ kind:'dmb', option, ...scope }, metadata:{ architecture:'arm64', ordering:'barrier', ...(crm == null ? {} : { crm }) } })],
-      metadata:{ family:'arm64-atomic', kind:'barrier', mnemonic:'dmb', option, ...scope, ...(crm == null ? {} : { crm }) },
+      operations:[createMachineOperation({ kind:'barrier', scope:{ kind:'dmb', option, ...scope }, metadata:{ architecture:'arm64', ordering:'barrier', ...(crm == null ? {} : { crm }), ...(reservedEncoding ? { reservedEncoding:true } : {}) } })],
+      metadata:{ family:'arm64-atomic', kind:'barrier', mnemonic:'dmb', option, ...scope, ...(crm == null ? {} : { crm }), ...(reservedEncoding ? { reservedEncoding:true } : {}) },
     });
   }
   if (mnemonic === 'dsb') {

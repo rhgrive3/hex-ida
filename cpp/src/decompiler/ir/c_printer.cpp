@@ -158,16 +158,73 @@ enum class CallExternState : uint8_t {
 
 struct CallExternSet {
   static constexpr uint32_t kCap = 256u;
+  static constexpr uint32_t kArenaCap = 1024u;
   static constexpr uint32_t kMaxDepth = kMaxPrintDepth;
-  hex::StringView names[kCap]{};
+  hex::StringView inline_names[kCap]{};
+  CType inline_ret_types[kCap]{};
+  const CFuncSig* inline_sigs[kCap]{};
+  CallExternState inline_state[kCap]{};
+  bool inline_has_unproto_void[kCap]{};
+  bool inline_indirect_x8_cast[kCap]{};
+  hex::StringView* names = inline_names;
   // Declared return type for DirectAgreed; unknown for CastOnly / DirectX0Widened.
-  CType ret_types[kCap]{};
-  // Canonical prototype when all direct sites agree on a CFuncSig.
-  const CFuncSig* sigs[kCap]{};
-  CallExternState state[kCap]{};
+  CType* ret_types = inline_ret_types;
+  // Canonical direct prototype, or an address-only X8 hint until
+  // a direct site supplies the declaration.
+  const CFuncSig** sigs = inline_sigs;
+  CallExternState* state = inline_state;
   // At least one unprototyped void direct site was observed (conflicts with
   // any prototyped call_sig on the same symbol, regardless of visit order).
-  bool has_unproto_void[kCap]{};
+  bool* has_unproto_void = inline_has_unproto_void;
+  // #10016, corpus 2983/3029/3729: direct swiftcall X8 indirect-result calls
+  // to a symbol that also has other direct sites (different arity/types or
+  // non-X8 calls) are emitted via a swiftcall function-pointer cast so the
+  // single extern declaration stays conflict-free.
+  bool* indirect_x8_cast = inline_indirect_x8_cast;
+  uint32_t cap = kCap;
+  hex::Arena* work_arena = nullptr;
+
+  // #10016 (Agent I, corpus 4939): large functions can call >256 distinct
+  // externs. Grow lazily into work_arena only if count hits kCap, so ordinary
+  // functions consume zero work_arena headroom (preserving VarDeclIndex).
+  bool grow_from_arena() {
+    if (!work_arena || cap >= kArenaCap) return false;
+    const size_t mark = work_arena->used();
+    auto* n = work_arena->alloc<hex::StringView>(kArenaCap);
+    auto* r = work_arena->alloc<CType>(kArenaCap);
+    auto* sg = work_arena->alloc<const CFuncSig*>(kArenaCap);
+    auto* st = work_arena->alloc<CallExternState>(kArenaCap);
+    auto* uv = work_arena->alloc<bool>(kArenaCap);
+    auto* ix = work_arena->alloc<bool>(kArenaCap);
+    if (!n || !r || !sg || !st || !uv || !ix) {
+      work_arena->restore(mark);
+      return false;
+    }
+    for (uint32_t j = 0u; j < count; ++j) {
+      n[j] = names[j];
+      r[j] = ret_types[j];
+      sg[j] = sigs[j];
+      st[j] = state[j];
+      uv[j] = has_unproto_void[j];
+      ix[j] = indirect_x8_cast[j];
+    }
+    names = n;
+    ret_types = r;
+    sigs = sg;
+    state = st;
+    has_unproto_void = uv;
+    indirect_x8_cast = ix;
+    cap = kArenaCap;
+    return true;
+  }
+  uint32_t x8_bridges = 0u;
+  uint32_t stack_bridges = 0u;
+
+  bool forwards_entry_x8 = false;
+  bool reads_gp_results = false;
+  bool needs_entry_stub() const { return stack_bridges || forwards_entry_x8; }
+  bool needs_gp_bank() const { return reads_gp_results || ((x8_bridges | stack_bridges) & 0xffu) != 0u; }
+
   uint32_t count = 0u;
   bool incomplete = false;
   bool worklist_oom = false;
@@ -189,7 +246,9 @@ static bool same_decl_type(const CType& a, const CType& b) {
 static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
   if (a == b) return true;
   if (!a || !b) return false;
-  if (a->param_count != b->param_count || a->is_variadic != b->is_variadic) return false;
+  if (a->param_count != b->param_count || a->is_variadic != b->is_variadic ||
+      a->indirect_result_x8 != b->indirect_result_x8 || a->x8_vector_inout != b->x8_vector_inout ||
+      a->bridge_gp_results != b->bridge_gp_results) return false;
   if (!same_decl_type(a->ret_type, b->ret_type)) return false;
   for (uint32_t i = 0u; i < a->param_count; ++i) {
     if (!a->param_types || !b->param_types) return false;
@@ -200,13 +259,18 @@ static bool same_func_sig(const CFuncSig* a, const CFuncSig* b) {
 
 static bool sig_requires_proto(const CFuncSig* sig) {
   if (!sig) return false;
-  if (sig->is_variadic) return true;
+  if (sig->is_variadic || sig->indirect_result_x8 || sig->x8_vector_inout) return true;
   for (uint32_t i = 0u; sig->param_types && i < sig->param_count; ++i) {
     const CType& pt = sig->param_types[i];
     if (pt.ptr_depth == 0u && pt.kind == CTYPE_FLOAT && pt.width_bits == 32u) return true;
     if (pt.ptr_depth == 0u && (pt.kind == CTYPE_INT || pt.kind == CTYPE_UINT) && pt.width_bits == 128u) return true;
   }
   return false;
+}
+
+static bool is_direct_indirect_x8_sig(const CFuncSig* sig) {
+  return sig && sig->indirect_result_x8 && !sig->x8_vector_inout &&
+         !sig->is_variadic && sig->param_count > 0u && sig->param_types != nullptr;
 }
 
 static bool is_scalar_bool(const CType& t) {
@@ -363,7 +427,7 @@ static MathExtGuard math_ext_guard(hex::StringView name) {
 static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::StringView name,
                             const CType* direct_ret = nullptr,
                             const CFuncSig* call_sig = nullptr,
-                            bool no_unproto_decl = false) {
+                            bool no_unproto_decl = false, bool stack_bridge = false) {
   if (name.empty()) return;
   uint64_t dummy = 0ULL;
   if (parse_prefixed_hex_ident(name, "unk_", 4u, &dummy) ||
@@ -393,29 +457,17 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
        site.custom_name == hex::StringView("hex_hva_t", 9u) ||
        site.custom_name == hex::StringView("hex_pair128_t", 13u))) return;
   const bool is_void_site = direct_ret && site.ptr_depth == 0u && site.kind == CTYPE_VOID;
-  const bool constrains = !direct_ret || !is_void_site || call_sig != nullptr || no_unproto_decl;
   uint32_t i = 0u;
   while (i < set.count && set.names[i] != name) ++i;
   if (i == set.count) {
-    if (set.count >= CallExternSet::kCap) { set.incomplete = true; return; }
+    if (set.count >= set.cap && !set.grow_from_arena()) { set.incomplete = true; return; }
     set.names[i] = name;
     set.ret_types[i] = CType::unknown();
     set.sigs[i] = nullptr;
     set.state[i] = CallExternState::Empty;
     set.has_unproto_void[i] = false;
+    set.indirect_x8_cast[i] = false;
     ++set.count;
-  }
-  if (!constrains) {
-    // Unprototyped void direct site: conflicts if an existing signature requires
-    // a prototype, otherwise degrades an optional prototype to unprototyped.
-    set.has_unproto_void[i] = true;
-    if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i] != nullptr) {
-      if (sig_requires_proto(set.sigs[i])) {
-        set.state[i] = CallExternState::Conflict;
-      }
-      set.sigs[i] = nullptr;
-    }
-    return;
   }
   if (!direct_ret) {
     if (set.state[i] == CallExternState::Empty) {
@@ -429,6 +481,57 @@ static void call_extern_add(CallExternSet& set, const CFuncAst& func, hex::Strin
       (call_sig && !is_declarable_call_ret(call_sig->ret_type, func))) {
     set.state[i] = CallExternState::Conflict;
     set.sigs[i] = nullptr;
+    return;
+  }
+  if (call_sig && call_sig->x8_vector_inout) {
+    // #10016, corpus 2291/4199, test_x8_bridge_and_direct_call.
+    // Both helpers take the address of the target. Their private HVA
+    // operands and X8 binding must never constrain a direct BL to the
+    // same address, in either traversal order. Keep the widest X8 hint
+    // for address-only symbols (test_x8_repeated_target_vectors).
+    if (!stack_bridge && call_sig->indirect_result_x8 && !set.has_unproto_void[i] &&
+        (set.state[i] == CallExternState::Empty || set.state[i] == CallExternState::CastOnly) &&
+        (!set.sigs[i] || call_sig->param_count > set.sigs[i]->param_count)) {
+      set.sigs[i] = call_sig;
+    }
+    if (!is_void_site && set.state[i] == CallExternState::Empty)
+      set.state[i] = CallExternState::CastOnly;
+    return;
+  }
+  // #10016, corpus 2983/3029/3729: a direct swiftcall X8 indirect-result site
+  // can coexist with other sites to the same symbol by emitting the swiftcall
+  // site through a typed function-pointer cast via `(void*)callee`.
+  const bool cur_x8_direct = is_direct_indirect_x8_sig(call_sig);
+  if (set.indirect_x8_cast[i] && cur_x8_direct) {
+    return;
+  }
+  if (set.state[i] == CallExternState::DirectAgreed &&
+      is_direct_indirect_x8_sig(set.sigs[i])) {
+    if (!cur_x8_direct || !same_func_sig(set.sigs[i], call_sig)) {
+      set.indirect_x8_cast[i] = true;
+      set.state[i] = CallExternState::Empty;
+      set.ret_types[i] = CType::unknown();
+      set.sigs[i] = nullptr;
+      if (cur_x8_direct) return;
+    }
+  } else if (cur_x8_direct &&
+             (set.has_unproto_void[i] ||
+              set.state[i] == CallExternState::CastOnly ||
+              set.state[i] == CallExternState::DirectAgreed ||
+              set.state[i] == CallExternState::DirectX0Widened)) {
+    set.indirect_x8_cast[i] = true;
+    return;
+  }
+  if (is_void_site && !call_sig) {
+    // Unprototyped void direct site: conflicts if an existing signature requires
+    // a prototype, otherwise degrades an optional prototype to unprototyped.
+    set.has_unproto_void[i] = true;
+    if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i] != nullptr) {
+      if (sig_requires_proto(set.sigs[i])) {
+        set.state[i] = CallExternState::Conflict;
+      }
+      set.sigs[i] = nullptr;
+    }
     return;
   }
   if (call_sig != nullptr && set.has_unproto_void[i]) {
@@ -502,6 +605,25 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
       if (guard.steps > ExprVisitGuard::kMaxSteps) set.incomplete = true;
       continue;
     }
+    // #10016, test_indirect_stack_window. A BLR needs the same
+    // helper as a direct BL, even when no named callee is declared.
+    if (!cast_targets_only && (e->flags & kCExprFlagEntryX8) != 0u) {
+      set.forwards_entry_x8 = true;
+    }
+    if (!cast_targets_only && e->kind == CEXPR_CALL && e->call_sig && e->call_sig->x8_vector_inout) {
+      const uint32_t extra = e->call_sig->indirect_result_x8 ? 3u : 2u;
+      if (e->call_sig->param_count < extra || e->call_sig->param_count > 8u + extra) {
+        set.incomplete = true;
+        return;
+      }
+      // #10016 / 4936074143, test_vector_entry_x8_execution.
+      // BL may store through the original X8 even when there are no
+      // stack arguments. The C prologue may overwrite it before BL.
+      set.forwards_entry_x8 |= (e->flags & kCExprFlagEntryX8) != 0u;
+      set.reads_gp_results |= e->call_sig->bridge_gp_results != 0u;
+      auto& bridges = e->outgoing_stack_bytes ? set.stack_bridges : set.x8_bridges;
+      bridges |= 1u << (e->call_sig->param_count - extra);
+    }
     if (e->kind == CEXPR_CALL && e->lhs && e->lhs->kind == CEXPR_CAST) {
       if (cast_targets_only) {
         const CExpr* c = e->lhs;
@@ -516,7 +638,7 @@ static void collect_call_extern_expr(CallExternSet& set, ExprVisitGuard& guard,
       }
     } else if (!cast_targets_only && e->kind == CEXPR_CALL && !e->lhs && !e->text.empty()) {
       call_extern_add(set, func, e->text, &e->type, e->call_sig,
-                      (e->flags & kCExprFlagNoUnprotoDecl) != 0u);
+                      (e->flags & kCExprFlagNoUnprotoDecl) != 0u, e->outgoing_stack_bytes != 0u);
     }
     auto push_child = [&](const CExpr* child) {
       if (!child || set.incomplete) return;
@@ -679,7 +801,14 @@ static bool func_uses_bool_type(const CFuncAst& func, bool include_locals) {
       if (expr_uses_bool_type(guard, func.locals[i].init, 0u)) return true;
     }
   }
-  return stmt_uses_bool_type(guard, func.body, 0u);
+  if (stmt_uses_bool_type(guard, func.body, 0u)) return true;
+  for (const CBridgeOverrideNode* ov = func.arm64_bridge_overrides; ov; ov = ov->next) {
+    for (uint32_t r = 0u; r < 8u; ++r) {
+      if ((ov->vec_mask & (1u << r)) && expr_uses_bool_type(guard, ov->vec_exprs[r], 0u)) return true;
+      if ((ov->gp_mask & (1u << r)) && expr_uses_bool_type(guard, ov->gp_exprs[r], 0u)) return true;
+    }
+  }
+  return false;
 }
 
 // C operator precedence (higher = binds tighter).
@@ -694,6 +823,7 @@ static inline uint8_t expr_precedence(const CExpr* e) {
     case CEXPR_INDEX:
     case CEXPR_FIELD:
     case CEXPR_BIT_CAST:
+    case CEXPR_RESUME_ERROR:
       return 15u;
     case CEXPR_UNARY: {
       const CUnaryOp op = static_cast<CUnaryOp>(e->op);
@@ -1005,15 +1135,204 @@ class CPrinter {
     return res;
   }
 
+  // #10016 / 4936351945, test_entry_symbol_collisions. A callee
+  // named hex_entry_x8 must remain the branch target, not the buffer.
+  // Pick once after collecting externs so C and assembly agree.
+  hex::StringView private_name(hex::StringView base, hex::StringView tail = {}) {
+    const auto taken = [&](hex::StringView name) {
+      // #10016 / 4939159354, test_frame_tail_transfer. A tail label
+      // like hex_body_frame_entry has no ordinary C call declaration.
+      if (name == cur_func_->arm64_frame_tail || name == cur_func_->name ||
+          name == resolve_emitted_func_name(*cur_func_) ||
+          func_declares_name(*cur_func_, name)) return true;
+      for (uint32_t i = 0u; i < call_decls_->count; ++i)
+        if (name == call_decls_->names[i]) return true;
+      return false;
+    };
+    if (tail.empty() && !taken(base)) return base;
+    if (tail.size() > max_text_bytes_ || tail.size() > UINT32_MAX - base.size() - 11u) {
+      declaration_conflict_ = true;
+      return {};
+    }
+    const auto n = base.size() + tail.size();
+    auto* buf = arena_.alloc<char>(n + 11u);
+    if (!buf) { oom_ = true; return {}; }
+    for (size_t i = 0u; i < base.size(); ++i) buf[i] = base[i];
+    for (size_t i = 0u; i < tail.size(); ++i) buf[base.size() + i] = tail[i];
+    hex::StringView candidate(buf, n);
+    for (uint32_t suffix = 1u; taken(candidate); ++suffix) {
+      buf[n] = '_';
+      uint32_t v = suffix;
+      char digits[10];
+      uint32_t count = 0u;
+      do { digits[count++] = static_cast<char>('0' + v % 10u); v /= 10u; } while (v);
+      for (uint32_t j = 0u; j < count; ++j) buf[n + 1u + j] = digits[count - j - 1u];
+      candidate = hex::StringView(buf, n + 1u + count);
+    }
+    return candidate;
+  }
+
+  // #10016, test_guarded_continuation. Between original calls the C
+  // preparation helper runs below SP. Discard its scratch area before
+  // every BL so calls can access the two escaped stack slots in place.
+  void emit_guarded_steps(const GuardedContinuation& g) {
+    auto target = [&](uint64_t pc) {
+      emit_c("\" HEX_A64_SYMBOL(sub_");
+      for (int j = 60; j >= 0; j -= 4) {
+        if ((pc >> j) || !j) emit_ch("0123456789ABCDEF"[(pc >> j) & 15u]);
+      }
+      emit_c(") \"\\n");
+    };
+    emit_c("sub sp,sp,#80\\nstp x22,x21,[sp,#32]\\nstp x20,x19,[sp,#48]\\n"
+           "stp x29,x30,[sp,#64]\\nadd x29,sp,#64\\n\"\n");
+    for (uint32_t j = 0u; j <= g.calls; ++j) {
+      if (g.prepare[j]) {
+        emit_c("        \"stp x16,x30,[sp,#-16]!\\nmov x16,#"); emit_u64_dec(j);
+        emit_c("\\nbl 7f\\nldp x16,x30,[sp],#16\\n\"\n");
+      }
+      if (j < g.calls) {
+        emit_c("        \"bl "); target(g.targets[j]);
+        if (g.marker[j]) emit_c("mov x29,x29\\n");
+        emit_c("\"\n");
+      }
+    }
+    emit_c("        \"cmp x9,x8\\nb.ne 6f\\nmov x0,x19\\nldp x29,x30,[sp,#64]\\n"
+           "ldp x20,x19,[sp,#48]\\nldp x22,x21,[sp,#32]\\nb ");
+    target(g.transfer);
+    emit_c("6:\\nbl "); target(g.failure);
+    emit_c("b "); target(g.fallthrough);
+    emit_c("7:\\nsub sp,sp,#768\\n\"\n");
+  }
+
+  // #10016, test_live_frame_dispatch. All 32 Q registers and volatile
+  // X0..X18 plus LR occupy 672 bytes below the live application frame.
+  // The C helper updates only slots it proves to be defined at the branch.
+  void emit_dispatch(const CFuncAst& f) {
+    const auto name = f.name;
+    if (name.empty() || !f.body || opts_.dispatch_bytes > 128u || opts_.dispatch_bytes % 16u ||
+        f.resume_sites || f.param_count || f.local_count) {
+      declaration_conflict_ = true;
+      return;
+    }
+    emit_c("#include <stdint.h>\n");
+    emit_unk_extern_decls(f);
+    emit_c("__attribute__((used,noinline)) static void ");
+    emit_sv(name); emit_c("_prepare(uint64_t *bank)\n");
+    emit_stmt(f.body, 0u, 0u);
+    emit_c("\n#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+           "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+    emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+    emit_sv(name); emit_c(") \"\\n\"\n        HEX_A64_SYMBOL("); emit_sv(name);
+    emit_c(") \":\\n");
+    if (opts_.guarded) {
+      if (opts_.guarded->calls > 12u) { declaration_conflict_ = true; return; }
+      emit_guarded_steps(*opts_.guarded);
+    } else {
+      emit_c("sub sp,sp,#"); emit_u64_dec(672u + opts_.dispatch_bytes); emit_c("\\n\"\n");
+    }
+    auto pairs = [&](bool save, char cls, uint32_t last, uint32_t start, uint32_t stride) {
+      for (uint32_t i = 0u; i < last; i += 2u) {
+        emit_c(save ? "        \"stp " : "        \"ldp ");
+        emit_ch(cls); emit_u64_dec(i); emit_ch(','); emit_ch(cls);
+        emit_u64_dec(cls == 'x' && last == 20u && i == 18u ? 30u : i + 1u);
+        emit_c(",[sp,#"); emit_u64_dec(start + stride * i); emit_c("]\\n\"\n");
+      }
+    };
+    const auto gp = opts_.guarded ? 30u : 20u;
+    const auto qbase = opts_.guarded ? 256u : 160u;
+    pairs(true, 'x', gp, 0u, 8u);
+    if (opts_.guarded) emit_c("        \"mrs x9,nzcv\\nstp x30,x9,[sp,#240]\\n\"\n");
+    pairs(true, 'q', 32u, qbase, 16u);
+    emit_c("        \"mov x0,sp\\nbl \" HEX_A64_SYMBOL("); emit_sv(name);
+    emit_c("_prepare) \"\\n\"\n");
+    pairs(false, 'q', 32u, qbase, 16u);
+    if (opts_.guarded) emit_c("        \"ldp x30,x9,[sp,#240]\\nmsr nzcv,x9\\n\"\n");
+    pairs(false, 'x', gp, 0u, 8u);
+    if (opts_.guarded) {
+      emit_c("        \"add sp,sp,#768\\nret\\n\");\n");
+      return;
+    }
+    emit_c("        \"add sp,sp,#672\\n");
+    emit_c(opts_.dispatch_fp ? "fcmp d1,#0.0\\n" : "cmp x0,#0\\n");
+    emit_c(opts_.dispatch_x9_on_equal ? "csel x8,x9,x8,eq\\n" : "csel x8,x8,x9,eq\\n");
+    emit_c("br x8\\n\");\n");
+  }
+
   void print_function(const CFuncAst& func) {
     // Kept on the stack, not in the output arena, so declaring callees never
     // consumes the arena budget of a large function's text.
     CallExternSet call_decls;
+    call_decls.work_arena = work_arena_;
     VarDeclIndex var_index;
     var_index.build(func, arena_, max_text_bytes_, opts_.max_linemap_entries, work_arena_);
     decl_index_ready_ = var_index.ready && var_index.slots != nullptr;
     call_decls_ = nullptr;
     cur_func_ = &func;
+    if (opts_.dispatch_bytes) { emit_dispatch(func); return; }
+    resume_error_reads_ = 0u;
+    const bool keep_x0_ret_ok =
+        func.ret_type.ptr_depth > 0u ||
+        ((func.ret_type.kind == CTYPE_INT || func.ret_type.kind == CTYPE_UINT) &&
+         func.ret_type.width_bits == 64u);
+    if (opts_.joined_s_pair_offset &&
+        (!opts_.forward_joined_result || !func.resume_x8_general ||
+         opts_.joined_s_pair_offset % 8u || opts_.joined_s_pair_offset > 252u ||
+         opts_.joined_s_pair_offset + 24u > func.resume_bytes)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (opts_.forward_joined_result_keep_x0 &&
+        (!opts_.forward_joined_result || (!func.resume_x8_general && !func.resume_general) ||
+         !keep_x0_ret_ok)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (opts_.joined_d_count &&
+        (!opts_.forward_joined_result || !func.resume_x8_general || !func.resume_fp_pair_count ||
+         (opts_.joined_d_count != 2u && opts_.joined_d_count != 4u) ||
+         opts_.forward_joined_result_keep_s0 || opts_.forward_joined_result_keep_x0 ||
+         opts_.joined_s_pair_offset || opts_.joined_gp_tags)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (opts_.joined_gp_tags &&
+        (!opts_.forward_joined_result || !func.resume_general || func.resume_bytes != 16u ||
+         func.resume_saved_gp || func.resume_count > 8u || opts_.forward_joined_result_keep_s0 ||
+         opts_.forward_joined_result_keep_x0)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (opts_.forward_joined_result_keep_s0 &&
+        (!opts_.forward_joined_result || opts_.forward_joined_result_keep_x0 ||
+         (func.resume_x8_general
+              ? (!func.resume_fp_pair_count || func.resume_count < 2u || opts_.joined_s_pair_offset)
+              : (!func.resume_general || func.resume_bytes != 16u || func.resume_count != 1u)) ||
+         func.ret_type.kind != CTYPE_FLOAT || func.ret_type.ptr_depth ||
+         func.ret_type.width_bits != 32u)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (opts_.forward_joined_result && ((!func.resume_general && !func.resume_x8_general) ||
+        !func.resume_sites || func.resume_count < 1u || opts_.forward_opaque_result ||
+        (!opts_.forward_joined_result_keep_x0 && !opts_.forward_joined_result_keep_s0 &&
+         (func.ret_type.kind != CTYPE_VOID || func.ret_type.ptr_depth)))) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (opts_.forward_opaque_result && (!func.resume_general || !func.resume_sites ||
+        func.resume_count != 1u || func.resume_sites[0].is_tail ||
+        (opts_.forward_stack_receiver ? !(func.resume_saved_gp & (1u << 20u)) : func.resume_saved_gp != 0u) ||
+        func.ret_type.kind != CTYPE_VOID || func.ret_type.ptr_depth)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (func.resume_sites && !opts_.emit_function_header) {
+      declaration_conflict_ = true;
+      return;
+    }
+    step_base_name_ = {};
+    epilogue_name_ = {};
+    epilogue_x0_name_ = {};
     var_decl_index_ = &var_index;
     if (opts_.emit_function_header) {
       if (opts_.emit_stdint_header) {
@@ -1077,6 +1396,35 @@ class CPrinter {
       }
       if (func.arm64_ret_typedef_mask & kRetTypedefGp4) {
         emit_c("#ifndef HEX_A64_RET_GP4\n#define HEX_A64_RET_GP4\ntypedef struct { uint64_t r0; uint64_t r1; uint64_t r2; uint64_t r3; } hex_ret_gp4_t;\n#endif\n");
+      }
+      // Display-only holes are distinct unknown reads, never implicit zeros.
+      if (func.unknown_gp_arg)
+        emit_c("extern volatile uint64_t __unknown_gp; // unresolved argument at each use\n");
+      if (func.unknown_fp_arg_bits) {
+        const bool single = func.unknown_fp_arg_bits == 32u;
+        emit_c(single ? "extern volatile float __unknown_fp;" : "extern volatile double __unknown_fp;");
+        emit_c(" // unresolved argument at each use\n");
+        if (func.mixed_fp_arg_holes)
+          emit_c(single ? "extern volatile double __unknown_fp_alt;\n" : "extern volatile float __unknown_fp_alt;\n");
+      }
+      if (func.arm64_post_call_s_helper) {
+        emit_c("extern float __hex_unknown_post_call_s(uint64_t call_pc, uint32_t reg); // unresolved scalar FP lane\n");
+      }
+      if (func.arm64_post_call_d_helper) {
+        emit_c("extern double __hex_unknown_post_call_d(uint64_t call_pc, uint32_t reg); // unresolved scalar FP lane\n");
+      }
+      if (func.arm64_post_call_q_helper) {
+        emit_c("extern unsigned __int128 __hex_unknown_post_call_q(uint64_t call_pc, uint32_t reg); // unresolved 128-bit vector lane\n");
+      }
+      if (func.arm64_post_call_gp_helper) {
+        emit_c("extern uint64_t __hex_unknown_post_call_x(uint64_t call_pc, uint32_t reg); // unresolved caller-saved register\n");
+      }
+      if (func.arm64_jumpout_helper) {
+        emit_c("extern __attribute__((noreturn)) void __hex_jumpout(uint64_t target); "
+               "// unresolved jump table, destinations omitted\n");
+      }
+      if (func.arm64_entry_register_helper) {
+        emit_c("extern uint64_t __hex_entry_register(uint32_t); // implicit register value at entry\n");
       }
       if (func.arm64_svc_helper) {
         emit_c(
@@ -1695,38 +2043,179 @@ class CPrinter {
       }
       record_line(func.entry_addr, func.entry_block);
       const hex::StringView emitted_name = resolve_emitted_func_name(func);
+      if (emitted_name == func.arm64_frame_tail) declaration_conflict_ = true;
       if (func.name == hex::StringView("main", 4u) && emitted_name != func.name &&
           !func_declares_name(func, func.name)) {
         renamed_main_ = emitted_name;
       } else {
         renamed_main_ = hex::StringView{};
       }
-      emit_type(func.ret_type);
-      emit_ch(' ');
-      emit_sv(emitted_name);
-      emit_ch('(');
-      if (func.param_count == 0u || !func.params) {
-        emit_c("void");
-      } else {
-        for (uint32_t i = 0u; i < func.param_count; ++i) {
-          if (i > 0u) emit_c(", ");
-          emit_type(func.params[i].type);
-          if (!func.params[i].name.empty()) {
+      if (opts_.ambiguous_return) emit_c("/* unresolved GP/FP return */ ");
+      const bool entry_stub = call_decls.needs_entry_stub() || func.arm64_stack_saved_gp ||
+                              func.arm64_stack_saved_fp || func.resume_sites;
+      if (func.arm64_hfa_prefix || entry_stub)
+        body_name_ = private_name("hex_body_", emitted_name);
+      if (func.resume_sites && (!entry_stub ||
+          !(func.resume_general ? plan_resumes_general(func) : plan_resumes(func)))) {
+        declaration_conflict_ = true;
+        return;
+      }
+      if (entry_stub && func.resume_sites) {
+        resume_pc_ = private_name("hex_resume_pc");
+        resume_gp0_ = private_name("hex_entry_gp0");
+        resume_tmp_ = private_name("hex_rtmp");
+        frame_out_ = private_name("hex_bank");
+      } else if (entry_stub) {
+        entry_x8_ = private_name("hex_entry_x8");
+        entry_x20_ = private_name("hex_entry_x20");
+        if (func.arm64_frame_bytes) {
+          frame_out_ = private_name("hex_frame_out");
+          if (func.arm64_frame_carry_count) frame_carry_ = private_name("hex_carry");
+        }
+      }
+      const uint32_t saved_count = __builtin_popcount(func.arm64_stack_saved_gp) +
+                                   __builtin_popcount(func.arm64_stack_saved_fp);
+      auto signature = [&](bool body) {
+        if (body && func.arm64_frame_bytes) emit_c("void");
+        else emit_type(func.ret_type);
+        emit_ch(' ');
+        emit_sv(body ? body_name_ : emitted_name);
+        emit_ch('(');
+        const uint32_t count = (entry_stub && func.param_count >= saved_count)
+                                   ? (func.param_count - saved_count)
+                                   : func.param_count;
+        if (count == 0u || !func.params) {
+          if (!body || !entry_stub) emit_c("void");
+        } else {
+          for (uint32_t i = 0u; i < count; ++i) {
+            if (i > 0u) emit_c(", ");
+            emit_type(func.params[i].type);
+            if (!func.params[i].name.empty()) {
+              emit_ch(' ');
+              emit_sv(func.params[i].name);
+            }
+          }
+        }
+        if (body && entry_stub) {
+          if (count > 0u && func.params) emit_c(", ");
+          emit_c("void *");
+          emit_sv(entry_x8_);
+          emit_c(", uint64_t ");
+          emit_sv(entry_x20_);
+          for (uint32_t i = count; func.params && i < func.param_count; ++i) {
+            emit_c(", ");
+            emit_type(func.params[i].type);
             emit_ch(' ');
             emit_sv(func.params[i].name);
           }
+          if (func.arm64_frame_bytes) {
+            emit_c(", unsigned char *stack_frame, hex_frame_call *");
+            emit_sv(frame_out_);
+            if (func.arm64_frame_carry_count) {
+              emit_c(", uint64_t *");
+              emit_sv(frame_carry_);
+            }
+          } else if (func.arm64_guard_frame_bytes) emit_c(", unsigned char *stack_frame");
+          else if (func.arm64_caller_stack_in_sp) emit_c(", const unsigned char *in_sp");
         }
+      };
+      if (func.arm64_hfa_prefix) {
+        // No shorter public prototype: only the private implementation
+        // returns a statically known prefix of the register result.
+        if (entry_stub) { declaration_conflict_ = true; return; }
+        emit_hfa_entry(func, emitted_name);
+        emit_c("__attribute__((__used__, __noinline__)) static ");
+      }
+      // #10016, test_opaque_terminal_result. An X0 declaration would
+      // misdescribe possible vector and aggregate returns to a C caller.
+      if (!opts_.forward_opaque_result && !opts_.forward_joined_result) signature(func.arm64_hfa_prefix != 0u);
+      if (entry_stub) {
+        if (!opts_.forward_opaque_result && !opts_.forward_joined_result) emit_c(");\n");
+        if (func.arm64_frame_steps > 1u) {
+          step_base_name_ = private_name("hex_step_", emitted_name);
+          for (uint32_t k = 1u; k < func.arm64_frame_steps; ++k) {
+            emit_c("__attribute__((__used__, __noinline__)) static void ");
+            emit_step_name(k);
+            emit_c("(unsigned char *stack_frame, hex_frame_call *");
+            emit_sv(frame_out_);
+            if (func.arm64_frame_carry_count) {
+              emit_c(", uint64_t *");
+              emit_sv(frame_carry_);
+            }
+            emit_c(");\n");
+          }
+        } else if (func.arm64_frame_epilogue) {
+          epilogue_name_ = private_name("hex_epilogue_", emitted_name);
+          epilogue_x0_name_ = private_name("hex_call_x0");
+          emit_c("__attribute__((__used__, __noinline__)) static ");
+          emit_type(func.ret_type);
+          emit_ch(' ');
+          emit_sv(epilogue_name_);
+          emit_c("(uint64_t ");
+          emit_sv(epilogue_x0_name_);
+          emit_c(", unsigned char *stack_frame);\n");
+        }
+        if (func.resume_sites) {
+          if (func.resume_general) emit_resume_entry_general(func, emitted_name);
+          else emit_resume_entry(func, emitted_name);
+        } else emit_stack_entry(func, emitted_name);
+        emit_c("__attribute__((__used__, __noinline__)) static ");
+        if (func.resume_sites) {
+          emit_type(func.ret_type); emit_ch(' '); emit_sv(body_name_);
+          emit_c("(uint64_t *"); emit_sv(frame_out_); emit_c(", unsigned char *stack_frame, uint64_t ");
+          emit_sv(resume_pc_);
+          if (!func.resume_general && !func.resume_x8_general) {
+            emit_c(", uint64_t "); emit_sv(resume_gp0_);
+          }
+        } else signature(true);
       }
       emit_c(")\n{\n");
     }
 
     const uint32_t body_indent = opts_.emit_function_header ? 1u : 0u;
     bool emitted_decls = false;
-    if (opts_.emit_decls_at_top && func.local_count > 0u && func.locals) {
-      for (uint32_t i = 0u; i < func.local_count; ++i) {
-        emit_decl(func.locals[i], body_indent);
-        emitted_decls = true;
+    if (call_decls_ && call_decls_->needs_gp_bank()) {
+      // #10016 / 4927999910. Only entry leaves need initialization.
+      // Other omitted registers are defined by a dominating bridge or
+      // by bridges on every incoming edge (test_x8_repeated_target_vectors).
+      const auto name = func.arm64_x8_gp_name;
+      if (name.empty() || func_declares_name(func, name)) declaration_conflict_ = true;
+      emit_c("    uint64_t ");
+      emit_sv(name);
+      emit_c(func.arm64_capture_x8 ? "[9];\n" : "[8];\n");
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        if (!(func.arm64_x8_gp_inputs & (1u << r))) continue;
+        emit_c("    ");
+        emit_entry_gp_assignment(r);
+        emit_c(";\n");
       }
+      emitted_decls = true;
+    }
+    auto emit_step_locals = [&]() {
+      bool any = false;
+      if (opts_.emit_decls_at_top && func.local_count > 0u && func.locals) {
+        // #10016: in resume_x8_general, visible params (e.g. hex_vec128_t a1_q) are
+        // declared in emit_resume_locals() after emit_step_locals(). Defer pure local
+        // initializers until after switch(hex_resume_pc) so initial entry reads the
+        // initialized param and resumes jump past them.
+        const bool defer_init = func.resume_sites && func.resume_x8_general;
+        for (uint32_t i = 0u; i < func.local_count; ++i) {
+          if (defer_init && func.locals[i].init) {
+            CDecl d = func.locals[i];
+            d.init = nullptr;
+            emit_decl(d, body_indent);
+          } else {
+            emit_decl(func.locals[i], body_indent);
+          }
+          any = true;
+        }
+      }
+      return any;
+    };
+    if (emit_step_locals()) emitted_decls = true;
+    if (func.resume_sites) {
+      if (func.resume_general) emit_resume_locals_general(func);
+      else emit_resume_locals(func);
     }
 
     const bool has_body_stmts =
@@ -1735,13 +2224,236 @@ class CPrinter {
       emit_ch('\n');
     }
 
-    for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool last) {
-      emit_stmt(stmt, body_indent, 0u, last);
-      return !oom_ && !truncated_;
-    });
-
-    if (opts_.emit_function_header) {
+    if (func.arm64_frame_steps > 1u && opts_.emit_function_header) {
+      auto extract_frame_call = [&](const CStmt* s, const CExpr*& out_lhs) -> const CExpr* {
+        out_lhs = nullptr;
+        if (!s) return nullptr;
+        const CExpr* e = nullptr;
+        if (s->kind == CSTMT_ASSIGN && s->assign_op == CASSIGN_EQ && s->rhs) {
+          out_lhs = s->expr;
+          e = s->rhs;
+        } else if (s->kind == CSTMT_EXPR && s->expr) {
+          e = s->expr;
+          if (e->kind == CEXPR_ASSIGN && static_cast<CAssignOp>(e->op) == CASSIGN_EQ && e->rhs) {
+            out_lhs = e->lhs;
+            e = e->rhs;
+          }
+        }
+        if (e && e->kind == CEXPR_CAST && e->lhs) e = e->lhs;
+        if (e && e->kind == CEXPR_CALL && e->outgoing_stack_bytes == func.arm64_frame_bytes &&
+            ((e->flags & kCExprFlagFrameStep) || (e->call_sig && e->call_sig->x8_vector_inout)))
+          return e;
+        return nullptr;
+      };
+      auto emit_carry_store = [&](uint32_t c) {
+        emit_indent(body_indent);
+        emit_sv(frame_carry_);
+        emit_c("[");
+        emit_u64_dec(func.arm64_frame_carries[c].slot_idx);
+        emit_c("] = (uint64_t)(");
+        emit_sv(func.arm64_frame_carries[c].var_name);
+        emit_c(");\n");
+      };
+      for (uint32_t c = 0u; c < func.arm64_frame_carry_count; ++c) {
+        if (func.arm64_frame_carries[c].is_param) emit_carry_store(c);
+      }
+      uint32_t step = 0u;
+      for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool last) {
+        if (step >= func.arm64_frame_steps) {
+          if (stmt && stmt->kind == CSTMT_RETURN) return true;
+          declaration_conflict_ = true;
+          return false;
+        }
+        const CExpr* lhs = nullptr;
+        const CExpr* fcall = extract_frame_call(stmt, lhs);
+        if (fcall) {
+          record_line(stmt->source_addr, stmt->source_block);
+          emit_indent(body_indent);
+          if (fcall->flags & kCExprFlagFrameStep) emit_frame_step_arguments(fcall, body_indent, 1u);
+          else emit_frame_arguments(fcall, body_indent, 1u);
+          emit_c(";\n}\n");
+          ++step;
+          if (step < func.arm64_frame_steps) {
+            emit_c("__attribute__((__used__, __noinline__)) static void ");
+            emit_step_name(step);
+            emit_c("(unsigned char *stack_frame, hex_frame_call *");
+            emit_sv(frame_out_);
+            if (func.arm64_frame_carry_count) {
+              emit_c(", uint64_t *");
+              emit_sv(frame_carry_);
+            }
+            emit_c(")\n{\n");
+            bool had_p = false;
+            for (uint32_t c = 0u; c < func.arm64_frame_carry_count; ++c) {
+              const auto& fc = func.arm64_frame_carries[c];
+              if (!fc.is_param || step > fc.last_use_step) continue;
+              emit_indent(body_indent);
+              emit_type(fc.type);
+              emit_ch(' ');
+              emit_sv(fc.var_name);
+              emit_c(" = (");
+              emit_type(fc.type);
+              emit_c(")");
+              emit_sv(frame_carry_);
+              emit_c("[");
+              emit_u64_dec(fc.slot_idx);
+              emit_c("];\n");
+              had_p = true;
+            }
+            const bool had_l = emit_step_locals();
+            if (had_p || had_l) emit_ch('\n');
+            for (uint32_t c = 0u; c < func.arm64_frame_carry_count; ++c) {
+              const auto& fc = func.arm64_frame_carries[c];
+              if (fc.is_param || fc.def_step >= step || step > fc.last_use_step) continue;
+              emit_indent(body_indent);
+              emit_sv(fc.var_name);
+              emit_c(" = (");
+              emit_type(fc.type);
+              emit_c(")");
+              emit_sv(frame_carry_);
+              emit_c("[");
+              emit_u64_dec(fc.slot_idx);
+              emit_c("];\n");
+            }
+            if (lhs) {
+              uint32_t gp_tuple_n = 0u;
+              if (lhs->type.kind == CTYPE_CUSTOM && lhs->type.ptr_depth == 0u) {
+                if (lhs->type.custom_name == hex::StringView("hex_ret_gp2_t", 13u)) gp_tuple_n = 2u;
+                else if (lhs->type.custom_name == hex::StringView("hex_ret_gp3_t", 13u)) gp_tuple_n = 3u;
+                else if (lhs->type.custom_name == hex::StringView("hex_ret_gp4_t", 13u)) gp_tuple_n = 4u;
+              }
+              if (gp_tuple_n > 0u) {
+                for (uint32_t gi = 0u; gi < gp_tuple_n; ++gi) {
+                  emit_indent(body_indent);
+                  emit_expr(lhs, 1u);
+                  emit_c(".r");
+                  emit_u64_dec(gi);
+                  emit_c(" = ");
+                  emit_sv(frame_out_);
+                  emit_c("->gp[");
+                  emit_u64_dec(gi);
+                  emit_c("];\n");
+                }
+              } else {
+                emit_indent(body_indent);
+                emit_expr(lhs, 1u);
+                emit_c(" = (");
+                emit_type(lhs->type);
+                emit_c(")");
+                emit_sv(frame_out_);
+                emit_c("->gp[0];\n");
+                if (lhs->kind == CEXPR_VAR) {
+                  for (uint32_t c = 0u; c < func.arm64_frame_carry_count; ++c) {
+                    const auto& fc = func.arm64_frame_carries[c];
+                    if (!fc.is_param && fc.def_step == step && fc.var_name == lhs->text) {
+                      emit_carry_store(c);
+                    }
+                  }
+                }
+              }
+            }
+          }
+          return !oom_ && !truncated_;
+        }
+        emit_stmt(stmt, body_indent, 0u, last);
+        if (func.arm64_frame_carry_count && stmt) {
+          const CExpr* assigned = nullptr;
+          if (stmt->kind == CSTMT_ASSIGN && stmt->assign_op == CASSIGN_EQ) assigned = stmt->expr;
+          else if (stmt->kind == CSTMT_EXPR && stmt->expr && stmt->expr->kind == CEXPR_ASSIGN &&
+                   static_cast<CAssignOp>(stmt->expr->op) == CASSIGN_EQ) assigned = stmt->expr->lhs;
+          if (assigned && assigned->kind == CEXPR_VAR) {
+            for (uint32_t c = 0u; c < func.arm64_frame_carry_count; ++c) {
+              const auto& fc = func.arm64_frame_carries[c];
+              if (!fc.is_param && fc.def_step == step && fc.var_name == assigned->text) {
+                emit_carry_store(c);
+              }
+            }
+          }
+        }
+        return !oom_ && !truncated_;
+      });
+      if (step != func.arm64_frame_steps) declaration_conflict_ = true;
+    } else if (func.arm64_frame_epilogue && opts_.emit_function_header) {
+      auto extract_epilogue_call = [&](const CStmt* s, const CExpr*& out_lhs) -> const CExpr* {
+        out_lhs = nullptr;
+        if (!s) return nullptr;
+        const CExpr* e = nullptr;
+        if (s->kind == CSTMT_ASSIGN && s->assign_op == CASSIGN_EQ && s->rhs) {
+          out_lhs = s->expr;
+          e = s->rhs;
+        } else if (s->kind == CSTMT_EXPR && s->expr) {
+          e = s->expr;
+          if (e->kind == CEXPR_ASSIGN && static_cast<CAssignOp>(e->op) == CASSIGN_EQ && e->rhs) {
+            out_lhs = e->lhs;
+            e = e->rhs;
+          }
+        }
+        if (e && e->kind == CEXPR_CALL && e->outgoing_stack_bytes == func.arm64_frame_bytes &&
+            e->call_sig && e->call_sig->x8_vector_inout)
+          return e;
+        return nullptr;
+      };
+      bool split_done = false;
+      for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool last) {
+        const CExpr* lhs = nullptr;
+        const CExpr* fcall = extract_epilogue_call(stmt, lhs);
+        if (fcall) {
+          if (split_done) {
+            declaration_conflict_ = true;
+            return false;
+          }
+          record_line(stmt->source_addr, stmt->source_block);
+          emit_indent(body_indent);
+          emit_frame_arguments(fcall, body_indent, 1u);
+          emit_c(";\n}\n");
+          emit_c("__attribute__((__used__, __noinline__)) static ");
+          emit_type(func.ret_type);
+          emit_ch(' ');
+          emit_sv(epilogue_name_);
+          emit_c("(uint64_t ");
+          emit_sv(epilogue_x0_name_);
+          emit_c(", unsigned char *stack_frame)\n{\n");
+          const bool had_l = emit_step_locals();
+          if (had_l) emit_ch('\n');
+          if (lhs) {
+            emit_indent(body_indent);
+            emit_expr(lhs, 1u);
+            emit_c(" = (");
+            emit_type(lhs->type);
+            emit_c(")");
+            emit_sv(epilogue_x0_name_);
+            emit_c(";\n");
+          } else {
+            emit_indent(body_indent);
+            emit_c("(void)");
+            emit_sv(epilogue_x0_name_);
+            emit_c(";\n");
+          }
+          split_done = true;
+          return !oom_ && !truncated_;
+        }
+        emit_stmt(stmt, body_indent, 0u, last);
+        return !oom_ && !truncated_;
+      });
+      if (!split_done) declaration_conflict_ = true;
       emit_c("}\n");
+    } else {
+      for_each_printed_body_stmt(func.body, [&](const CStmt* stmt, bool last) {
+        emit_stmt(stmt, body_indent, 0u, last);
+        return !oom_ && !truncated_;
+      });
+      if ((func.resume_error_slot || func.resume_error_carrier_slot || func.resume_physical_error) &&
+          resume_error_reads_ != (func.resume_test_count ? func.resume_test_count :
+              ((func.resume_odd_error_frame || func.resume_outgoing_error || func.resume_allocated_error) ? 0u :
+               (func.resume_dual_error ? 2u : 1u))))
+        declaration_conflict_ = true;
+      if (func.resume_sites && func.resume_general && resume_emit_seq_ != resume_emit_total_) {
+        declaration_conflict_ = true;
+      }
+
+      if (opts_.emit_function_header) {
+        emit_c("}\n");
+      }
     }
     call_decls_ = nullptr;
     cur_func_ = nullptr;
@@ -1769,6 +2481,12 @@ class CPrinter {
       collect_unk_expr(set, unk_guard, func, func.locals[i].init, 0u, allow_unk, allow_g);
     }
     collect_unk_stmt(set, unk_guard, func, func.body, 0u, allow_unk, allow_g);
+    for (const CBridgeOverrideNode* ov = func.arm64_bridge_overrides; ov; ov = ov->next) {
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        if (ov->vec_mask & (1u << r)) collect_unk_expr(set, unk_guard, func, ov->vec_exprs[r], 0u, allow_unk, allow_g);
+        if (ov->gp_mask & (1u << r)) collect_unk_expr(set, unk_guard, func, ov->gp_exprs[r], 0u, allow_unk, allow_g);
+      }
+    }
     for (uint32_t i = 0u; i < set.count; ++i) {
       emit_c("extern unsigned char ");
       emit_sv(set.names[i]);
@@ -1776,10 +2494,20 @@ class CPrinter {
     }
   }
 
+  bool needs_indirect_x8_cast(const CExpr* e) const {
+    if (!call_decls_ || !e || e->kind != CEXPR_CALL || e->lhs || e->text.empty() ||
+        !is_direct_indirect_x8_sig(e->call_sig)) return false;
+    for (uint32_t i = 0u; i < call_decls_->count; ++i) {
+      if (call_decls_->names[i] == e->text) return call_decls_->indirect_x8_cast[i];
+    }
+    return false;
+  }
+
   // The declaration emitted for a direct callee, or false when none was
   // emitted (no header, a reserved name, or a non-cast signature conflict).
   bool declared_call_type(const CExpr* e, CType* out) const {
     if (!call_decls_ || !e || e->kind != CEXPR_CALL || e->lhs || e->text.empty()) return false;
+    if (needs_indirect_x8_cast(e)) return false;
     for (uint32_t i = 0u; i < call_decls_->count; ++i) {
       if (call_decls_->names[i] != e->text) continue;
       switch (call_decls_->state[i]) {
@@ -1816,6 +2544,10 @@ class CPrinter {
 
   // The C type a direct call has where it is printed.
   bool printed_call_type(const CExpr* e, CType* out) const {
+    if (needs_indirect_x8_cast(e)) {
+      *out = e->call_sig->ret_type;
+      return true;
+    }
     CType declared{};
     if (!declared_call_type(e, &declared)) return false;
     *out = call_site_needs_cast_with_decl(e, declared) ? e->type : declared;
@@ -2001,6 +2733,3883 @@ class CPrinter {
     emit_child_expr(rhs, expr_precedence(rhs) < 2u, depth);
   }
 
+  // #10016 / 4924831868, test_display_local_hfa_candidates. A leaf
+  // writing D0,D1 could return an unchanged D2 or D3 as well. Keep
+  // the whole suffix live across the private C body. Its extra D8..D15
+  // inputs must come from the actual registers, never from this suffix.
+  void emit_hfa_entry(const CFuncAst& func, hex::StringView name) {
+    const uint32_t prefix = func.arm64_hfa_prefix;
+    const uint32_t saved = func.arm64_hfa_saved_fp;
+    const uint32_t extra = __builtin_popcount(saved);
+    if (prefix < 2u || prefix > 4u || extra > func.param_count ||
+        (func.param_count && !func.params)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    uint32_t gp = 0u, fp = 0u;
+    for (uint32_t i = 0u; i < func.param_count; ++i) {
+      const auto& t = func.params[i].type;
+      const bool scalar = !t.ptr_depth && t.kind == CTYPE_FLOAT &&
+                          (t.width_bits == 32u || t.width_bits == 64u);
+      // #10016 / 4933634791, test_display_local_hfa_candidates.
+      // STR Q0,[X0] before an HFA return consumes one SIMD argument.
+      // Only the vector typedef emitted by this backend has that ABI.
+      const bool vector = func.arm64_vec128_typedef && !t.ptr_depth &&
+                          t.kind == CTYPE_CUSTOM && t.width_bits == 128u &&
+                          t.custom_name == hex::StringView("hex_vec128_t", 12u);
+      if (i >= func.param_count - extra) {
+        if (!scalar || t.width_bits != 64u) { declaration_conflict_ = true; return; }
+      } else if (scalar || vector) ++fp;
+      else if (is_data_ptr(t) || (is_gp_int(t) && t.width_bits <= 64u)) ++gp;
+      else { declaration_conflict_ = true; return; }
+    }
+    if (fp + extra > 8u || gp > 8u) { declaration_conflict_ = true; return; }
+    emit_c("#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+           "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+    emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(R"hfa() ":\n.cfi_startproc\n"
+        "stp x29, x30, [sp, #-48]!\n.cfi_def_cfa_offset 48\n"
+        ".cfi_offset x29, -48\n.cfi_offset x30, -40\nmov x29, sp\n"
+)hfa");
+    if (prefix == 2u) emit_c("        \"str q2, [sp, #16]\\n\"\n");
+    if (prefix < 4u) emit_c("        \"str q3, [sp, #32]\\n\"\n");
+    for (uint32_t r = 0u; r < 8u; ++r) {
+      if (!(saved & (1u << r))) continue;
+      emit_c("        \"fmov d");
+      emit_u64_dec(fp++);
+      emit_c(", d");
+      emit_u64_dec(r + 8u);
+      emit_c("\\n\"\n");
+    }
+    emit_c("        \"bl \" HEX_A64_SYMBOL(");
+    emit_sv(body_name_);
+    emit_c(") \"\\n\"\n");
+    if (prefix == 2u) emit_c("        \"ldr q2, [sp, #16]\\n\"\n");
+    if (prefix < 4u) emit_c("        \"ldr q3, [sp, #32]\\n\"\n");
+    emit_c(R"hfa(        "ldp x29, x30, [sp], #48\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+        "ret\n.cfi_endproc\n");
+)hfa");
+  }
+
+  // #10016 / 4929567996, 4929568008, test_stack_entry_context.
+  // An ordinary C prologue can overwrite X8 and X20. Capture them
+  // before any compiler-generated code, without changing the public
+  // prototype or attributing noalias/sret semantics to an opaque X8.
+  // Eight GP arguments and two four-vector HVAs exhaust both register
+  // banks. Any captured spill inputs follow the private X8/X20 pair.
+  void emit_saved_inputs(const CFuncAst& func) {
+    const uint32_t saved = func.arm64_stack_saved_gp;
+    const uint32_t saved_fp = func.arm64_stack_saved_fp;
+    // The private GP slots can include the original frame pointer
+    // and link register. Save both before changing X29 or using BL.
+    uint32_t off = 16u;
+    for (uint32_t reg = 19u; reg <= 30u; ++reg) {
+      if (!(saved & (1u << reg))) continue;
+      emit_c("        \"str x");
+      emit_u64_dec(reg);
+      emit_c(", [sp, #");
+      emit_u64_dec(off);
+      emit_c("]\\n\"\n");
+      off += 8u;
+    }
+    // #10016 / 4937295478, test_x8_memory_address. ST1 {V8.D}[0]
+    // needs the caller's low 64 bits. The two HVA groups have
+    // exhausted V0..V7, so the private doubles follow the GP saves.
+    for (uint32_t reg = 8u; reg <= 15u; ++reg) {
+      if (!(saved_fp & (1u << (reg - 8u)))) continue;
+      emit_c("        \"str d");
+      emit_u64_dec(reg);
+      emit_c(", [sp, #");
+      emit_u64_dec(off);
+      emit_c("]\\n\"\n");
+      off += 8u;
+    }
+  }
+
+  // #10016 / 4938781425, 4938781432, 4938781440, test_frame_gp_alias_execution.
+  // X0=SP+8 can observe [X0,-8], [X0,24] and X0+24==incoming X2.
+  // Reserve the actual frame before calling C. The private argument slots
+  // and register record are below it and dead by the time BLR runs.
+  void emit_terminal_frame(const CFuncAst& func, uint32_t count) {
+    const auto bytes = func.arm64_frame_bytes;
+    const auto reload = func.arm64_frame_reload;
+    if (bytes < 32u || bytes > 4096u || bytes % 16u ||
+        (reload != UINT32_MAX && (reload % 8u || reload > bytes - 24u)) ||
+        (func.arm64_frame_mask_bool && (reload != UINT32_MAX || !func.arm64_frame_tail.empty()))) {
+      declaration_conflict_ = true;
+      return;
+    }
+    const uint32_t carry_cnt = func.arm64_frame_carry_slots;
+    const uint32_t carry_bytes = carry_cnt ? ((carry_cnt * 8u + 15u) & ~15u) : 0u;
+    const uint32_t args = ((carry_cnt ? 40u : 32u) + 8u * count + 15u) & ~15u;
+    const uint32_t scratch = args + 208u + carry_bytes;  // target + X8, X0..X7, Q0..Q7 (+ carry).
+    emit_c(R"entry() ":\n.cfi_startproc\n"
+        "stp x29, x30, [sp, #-16]!\n.cfi_def_cfa_offset 16\n.cfi_offset x29, -16\n.cfi_offset x30, -8\n"
+        "sub sp, sp, #)entry");
+    emit_u64_dec(bytes - 16u);
+    emit_c("\\n.cfi_def_cfa_offset ");
+    emit_u64_dec(bytes);
+    emit_c("\\n\"\n        \"mov x9, sp\\nsub sp, sp, #");
+    emit_u64_dec(scratch);
+    emit_c("\\n.cfi_def_cfa_offset ");
+    emit_u64_dec(bytes + scratch);
+    emit_c("\\n\"\n        \"stp x8, x20, [sp]\\n\"\n");
+    emit_saved_inputs(func);
+    emit_c("        \"add x10, sp, #");
+    emit_u64_dec(args);
+    emit_c("\\nstp x9, x10, [sp, #");
+    emit_u64_dec(16u + count * 8u);
+    emit_c("]");
+    if (carry_cnt) {
+      emit_c("\\nadd x11, x10, #208\\nstr x11, [sp, #");
+      emit_u64_dec(32u + count * 8u);
+      emit_c("]");
+    }
+    emit_c("\\nadd x29, x9, #");
+    emit_u64_dec(bytes - 16u);
+    emit_c("\\n.cfi_def_cfa x29, 16\\n\"\n        \"bl \" HEX_A64_SYMBOL(");
+    emit_sv(body_name_);
+    emit_c(") \"\\n\"\n        \"add x9, sp, #");
+    emit_u64_dec(args);
+    emit_c(R"entry(\n"
+        "ldp x16, x8, [x9]\n"
+        "ldp x0, x1, [x9, #16]\nldp x2, x3, [x9, #32]\n"
+        "ldp x4, x5, [x9, #48]\nldp x6, x7, [x9, #64]\n"
+        "ldp q0, q1, [x9, #80]\nldp q2, q3, [x9, #112]\n"
+        "ldp q4, q5, [x9, #144]\nldp q6, q7, [x9, #176]\n")entry");
+    for (uint32_t c = 0u; c < carry_cnt; ++c) {
+      emit_c("        \"ldr x");
+      emit_u64_dec(func.arm64_frame_carry_slot_regs[c]);
+      emit_c(", [x9, #");
+      emit_u64_dec(208u + c * 8u);
+      emit_c("]\\n\"\n");
+    }
+    auto emit_skip_branch = [&](uint32_t next_step) {
+      if (!func.arm64_frame_skip_begin || next_step != func.arm64_frame_skip_begin) return;
+      for (uint32_t c = 0u; c < func.arm64_frame_carry_count; ++c) {
+        const auto& fc = func.arm64_frame_carries[c];
+        if (fc.is_call_ret && fc.def_step == func.arm64_frame_skip_begin) {
+          emit_c("        \"mov x");
+          emit_u64_dec(fc.phys_reg);
+          emit_c(", x0\\n\"\n");
+        }
+      }
+      emit_c(func.arm64_frame_skip_nz ? "        \"cbnz x" : "        \"cbz x");
+      emit_u64_dec(func.arm64_frame_skip_cond_reg);
+      emit_c(", .L_hex_join_");
+      emit_sv(func.name);
+      emit_c("\\n\"\n");
+    };
+    auto emit_skip_label = [&](uint32_t cur_step) {
+      if (func.arm64_frame_skip_begin && cur_step == func.arm64_frame_skip_end) {
+        emit_c("        \".L_hex_join_");
+        emit_sv(func.name);
+        emit_c(":\\n\"\n");
+      }
+    };
+    emit_c("        \"add sp, sp, #");
+    emit_u64_dec(scratch);
+    emit_c("\\nblr x16\\n\"\n");
+    emit_skip_branch(1u);
+    if (func.arm64_frame_steps > 1u) {
+      if (reload != UINT32_MAX || !func.arm64_frame_tail.empty() || step_base_name_.empty()) {
+        declaration_conflict_ = true;
+        return;
+      }
+      const uint32_t step_scratch = 208u + carry_bytes;
+      for (uint32_t k = 1u; k < func.arm64_frame_steps; ++k) {
+        emit_skip_label(k);
+        emit_c("        \"mov x9, sp\\nsub sp, sp, #");
+        emit_u64_dec(step_scratch);
+        emit_c(R"step(\n"
+        "str x8, [sp, #8]\n"
+        "stp x0, x1, [sp, #16]\nstp x2, x3, [sp, #32]\n"
+        "stp x4, x5, [sp, #48]\nstp x6, x7, [sp, #64]\n"
+        "stp q0, q1, [sp, #80]\nstp q2, q3, [sp, #112]\n"
+        "stp q4, q5, [sp, #144]\nstp q6, q7, [sp, #176]\n")step");
+        for (uint32_t c = 0u; c < carry_cnt; ++c) {
+          emit_c("        \"str x");
+          emit_u64_dec(func.arm64_frame_carry_slot_regs[c]);
+          emit_c(", [sp, #");
+          emit_u64_dec(208u + c * 8u);
+          emit_c("]\\n\"\n");
+        }
+        emit_c("        \"mov x0, x9\\nmov x1, sp\\n");
+        if (carry_cnt) emit_c("add x2, sp, #208\\n");
+        emit_c("bl \" HEX_A64_SYMBOL(");
+        emit_step_name(k);
+        emit_c(R"step() "\n"
+        "ldp x16, x8, [sp]\n"
+        "ldp x0, x1, [sp, #16]\nldp x2, x3, [sp, #32]\n"
+        "ldp x4, x5, [sp, #48]\nldp x6, x7, [sp, #64]\n"
+        "ldp q0, q1, [sp, #80]\nldp q2, q3, [sp, #112]\n"
+        "ldp q4, q5, [sp, #144]\nldp q6, q7, [sp, #176]\n"
+)step");
+        if (k + 1u == func.arm64_frame_steps && func.arm64_frame_tail_step) {
+          if (carry_cnt) {
+            emit_c("        \"add x9, sp, #");
+            emit_u64_dec(step_scratch);
+            emit_c("\\n\"\n");
+            for (uint32_t c = 0u; c < carry_cnt; ++c) {
+              emit_c("        \"ldr x");
+              emit_u64_dec(func.arm64_frame_carry_slot_regs[c]);
+              emit_c(", [x9, #");
+              emit_u64_dec(func.arm64_frame_carry_slot_offs[c]);
+              emit_c("]\\n\"\n");
+            }
+          }
+          emit_c(R"entry(        "mov sp, x29\n.cfi_def_cfa_register sp\n"
+        "ldp x29, x30, [sp], #16\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+        "br x16\n.cfi_endproc\n");
+)entry");
+          return;
+        }
+        for (uint32_t c = 0u; c < carry_cnt; ++c) {
+          emit_c("        \"ldr x");
+          emit_u64_dec(func.arm64_frame_carry_slot_regs[c]);
+          emit_c(", [sp, #");
+          emit_u64_dec(208u + c * 8u);
+          emit_c("]\\n\"\n");
+        }
+        emit_c("        \"add sp, sp, #");
+        emit_u64_dec(step_scratch);
+        emit_c("\\nblr x16\\n\"\n");
+        emit_skip_branch(k + 1u);
+      }
+      emit_skip_label(func.arm64_frame_steps);
+    }
+    if (reload != UINT32_MAX) {
+      emit_c("        \"ldr x0, [sp, #");
+      emit_u64_dec(reload);
+      emit_c("]\\n\"\n");
+    } else if (func.arm64_frame_mask_bool) {
+      emit_c("        \"and w0, w0, #1\\n\"\n");
+    } else if (func.arm64_frame_epilogue) {
+      const bool epilogue_gp2_ret =
+          !func.ret_type.ptr_depth && func.ret_type.kind == CTYPE_CUSTOM &&
+          func.ret_type.width_bits == 128u &&
+          func.ret_type.custom_name == hex::StringView("hex_ret_gp2_t", 13u) &&
+          (func.arm64_ret_typedef_mask & kRetTypedefGp2) != 0u;
+      const bool epilogue_scalar_gp_ret =
+          func.ret_type.kind != CTYPE_VOID &&
+          (func.ret_type.ptr_depth > 0u || func.ret_type.kind == CTYPE_PTR ||
+           ((func.ret_type.kind == CTYPE_INT || func.ret_type.kind == CTYPE_UINT) &&
+            func.ret_type.width_bits <= 64u));
+      if (func.arm64_frame_steps > 1u || !func.arm64_frame_tail.empty() || epilogue_name_.empty() ||
+          (!epilogue_scalar_gp_ret && !epilogue_gp2_ret)) {
+        declaration_conflict_ = true;
+        return;
+      }
+      emit_c("        \"mov x1, sp\\nbl \" HEX_A64_SYMBOL(");
+      emit_sv(epilogue_name_);
+      emit_c(") \"\\n\"\n");
+    }
+    if (func.arm64_frame_ret_carry_reg) {
+      emit_c("        \"mov x0, x");
+      emit_u64_dec(func.arm64_frame_ret_carry_reg);
+      emit_c("\\n\"\n");
+    }
+    for (uint32_t c = 0u; c < carry_cnt; ++c) {
+      emit_c("        \"ldr x");
+      emit_u64_dec(func.arm64_frame_carry_slot_regs[c]);
+      emit_c(", [sp, #");
+      emit_u64_dec(func.arm64_frame_carry_slot_offs[c]);
+      emit_c("]\\n\"\n");
+    }
+    emit_c(R"entry(        "mov sp, x29\n.cfi_def_cfa_register sp\n"
+        "ldp x29, x30, [sp], #16\n.cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+)entry");
+    // #10016, test_frame_tail_transfer. B preserves the restored LR
+    // and forwards all GP and SIMD lanes produced by the previous BL.
+    if (!func.arm64_frame_tail.empty()) {
+      emit_c("        \"b \" HEX_A64_SYMBOL(");
+      emit_sv(func.arm64_frame_tail);
+      emit_c(") \"\\n.cfi_endproc\\n\");\n");
+    } else emit_c("        \"ret\\n.cfi_endproc\\n\");\n");
+  }
+
+  // #10016, test_resumable_frame. The C activation must return before
+  // BL: a callee can use all bytes below its SP. Only X19 (entry X0)
+  // and X20 (a retained receiver) can outlive the register record.
+  // Do a backwards liveness pass on the actual structured body. Loops
+  // may perform atomics but cannot suspend. Unknown control flow,
+  // nested calls and a third live value are deliberately unsupported.
+  bool plan_resumes_x8_general(const CFuncAst& f) {
+    resume_use_fp_spills_ = false;
+    resume_u128_narrow_ = nullptr;
+    constexpr uint32_t kMaxSites = 1024u;
+    constexpr uint32_t kMaxVars = 8192u;
+    constexpr uint32_t kMaxOccs = 1024u;
+    constexpr uint32_t kMaxAstDepth = 256u;
+    if (!f.resume_count || f.resume_count > kMaxSites || f.local_count + f.param_count > kMaxVars ||
+        f.resume_bytes < 32u || f.resume_bytes > 65520u || f.resume_bytes % 16u ||
+        f.resume_pair_count > 5u || f.resume_fp_pair_count > 4u || !opts_.emit_decls_at_top)
+      return false;
+    uint32_t pro_mask = (3u << 29);
+    for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
+      if (f.resume_pair_offs[p] >= f.resume_bytes - 16u) return false;
+      const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_pair_offs[p];
+      if (fp_neg < 16u || fp_neg > 512u || (fp_neg % 8u) != 0u) return false;
+      pro_mask |= (1u << f.resume_pairs[p][0]) | (1u << f.resume_pairs[p][1]);
+    }
+    uint32_t pro_fp_mask = 0u;
+    for (uint32_t p = 0u; p < f.resume_fp_pair_count; ++p) {
+      const uint8_t a = f.resume_fp_pairs[p][0], b = f.resume_fp_pairs[p][1];
+      if (a < 8u || a > 15u || b < 8u || b > 15u || a == b) return false;
+      if (f.resume_fp_pair_offs[p] >= f.resume_bytes - 16u) return false;
+      const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_fp_pair_offs[p];
+      if (fp_neg < 16u || fp_neg > 512u || (fp_neg % 8u) != 0u) return false;
+      const uint32_t fp_bits = (1u << (a - 8u)) | (1u << (b - 8u));
+      if ((pro_fp_mask & fp_bits) != 0u) return false;
+      pro_fp_mask |= fp_bits;
+    }
+    if (f.resume_split_base_save) {
+      if (!f.resume_pair_count || f.resume_pair_offs[0] != 32u ||
+          f.resume_pairs[0][1] != 21u || f.resume_fp_pair_count != 1u ||
+          f.resume_fp_pair_offs[0] != 16u || f.resume_bytes > 256u ||
+          f.resume_allocated_error || f.resume_error_carrier_slot) return false;
+      for (uint32_t j = 0u; j < f.resume_count; ++j)
+        if (f.resume_sites[j].is_tail) return false;
+    }
+    // #10016, test_resume_swift_error_carrier. X21 is backed by a
+    // verified nonvolatile GP, never a fabricated stack offset.
+    const uint32_t carrier = f.resume_error_carrier_slot;
+    if (f.resume_bank_receiver) {
+      if (!carrier || f.resume_test_count < 2u || f.resume_receiver_slot ||
+          (pro_mask & (1u << 20u))) return false;
+      pro_mask |= 1u << 20u;
+    }
+    if (f.resume_physical_error && (carrier || f.resume_error_slot || f.resume_count != 2u ||
+        !f.resume_receiver_slot || (pro_mask & (1u << 21u)))) return false;
+    if (f.resume_allocated_error &&
+        (carrier != 12u || f.resume_receiver_slot != 13u || f.resume_pair_count != 1u ||
+         f.resume_bytes != 32u || f.resume_pair_offs[0] || f.resume_pairs[0][0] != 19u ||
+         f.resume_pairs[0][1] != 20u || f.resume_fp_pair_count || !f.resume_no_caller_stack))
+      return false;
+    // #10016, test_resume_two_error_checks. X28 is a bank-only
+    // placeholder for the padding next to the lone save. Never spill
+    // into it or expose the padding as an incoming register.
+    // #10016, test_resume_mixed_receiver. The first two bank lanes
+    // hold entry/current X21. The real frame saves D8 followed by X28.
+    if (f.resume_mixed_receiver) {
+      if (carrier || f.resume_error_slot || f.resume_receiver_slot < 14u ||
+          f.resume_fp_pair_count || f.resume_pair_count < 3u || f.resume_pair_offs[0] < 96u ||
+          f.resume_pairs[0][0] != 28u || f.resume_pairs[0][1] != 21u ||
+          f.resume_bytes - 16u - f.resume_pair_offs[0] > 256u) return false;
+      uint32_t reloads = 0u;
+      for (uint32_t i = 0u; i < f.resume_count; ++i) {
+        if (f.resume_sites[i].is_tail || f.resume_sites[i].indirect) return false;
+        if (f.resume_sites[i].capture_error) ++reloads;
+      }
+      if (reloads != 1u) return false;
+      pro_fp_mask |= 1u;
+    }
+    if (f.resume_dual_error) {
+      if (carrier < 14u || f.resume_receiver_slot < 14u || f.resume_count < 3u ||
+          !f.resume_pair_count || f.resume_pairs[0][1] != 28u || f.resume_pair_offs[0] != 16u ||
+          (f.arm64_stack_saved_gp & (1u << 28u))) return false;
+      uint32_t captures = 0u;
+      for (uint32_t i = 0u; i < f.resume_count; ++i)
+        if (f.resume_sites[i].capture_error) ++captures;
+      if (captures != 2u) return false;
+    }
+    if (f.resume_odd_error_frame &&
+        (carrier < 14u || f.resume_receiver_slot < 14u || f.resume_count != 2u ||
+         f.resume_pair_count < 2u || f.resume_pair_offs[0] || f.resume_pairs[0][1] != 28u ||
+         !f.resume_no_caller_stack)) return false;
+    if (carrier) {
+      if (f.resume_error_slot || carrier == f.resume_receiver_slot ||
+          carrier < 12u || carrier >= 12u + 2u * f.resume_pair_count ||
+          (pro_mask & (1u << 21u))) return false;
+      const uint32_t reg = f.resume_pairs[(carrier - 12u) / 2u][carrier % 2u];
+      if (reg < 19u || reg > 28u || reg == 20u || reg == 21u) return false;
+      bool capture = false;
+      for (uint32_t i = 0u; i < f.resume_count; ++i) {
+        const auto& site = f.resume_sites[i];
+        if (site.is_tail || site.clear_error_slot || site.error_arg_slot ||
+            (site.keep_receiver && (!f.resume_receiver_slot || site.receiver_slot)) ||
+            (site.temp_x21 && (site.capture_error || f.resume_receiver_slot))) return false;
+        if (f.resume_allocated_error && (!site.keep_receiver || site.indirect ||
+            (site.capture_error && capture))) return false;
+        if (site.publish_error && (reg != 19u || site.indirect || site.capture_error))
+          return false;
+        if (f.resume_bank_receiver && site.temp_x21) return false;
+        capture |= site.capture_error;
+      }
+      if (!capture) return false;
+    }
+    // #10016, test_resume_receiver_record. The two unsaved registers
+    // are read from the physical bank, never from caller stack slots.
+    if (f.resume_record_q_offset) {
+      constexpr uint32_t context = (1u << 20u) | (1u << 21u);
+      if (f.resume_record_q_offset < 16u || f.resume_record_q_offset > f.resume_bytes - 32u ||
+          f.resume_record_q_offset % 16u || f.resume_count != 1u || f.resume_pair_count ||
+          f.resume_fp_pair_count || f.resume_error_slot || f.resume_error_carrier_slot ||
+          f.resume_receiver_slot || f.resume_no_caller_stack || (f.arm64_stack_saved_gp & context) != context)
+        return false;
+      pro_mask |= context;
+    }
+    // #10016, test_resume_outgoing_error. The single saved pair
+    // occupies bank[12..13]. X20 is read from a separate snapshot.
+    if (f.resume_outgoing_error) {
+      if (carrier != 13u || f.resume_pair_count != 1u || f.resume_pairs[0][1] != 19u ||
+          f.resume_pairs[0][0] < 22u || f.resume_count != 4u || f.resume_receiver_slot ||
+          f.resume_bytes != 32u || f.resume_fp_pair_count || !f.resume_no_caller_stack) return false;
+      uint32_t publishers = 0u;
+      for (uint32_t i = 0u; i < f.resume_count; ++i) {
+        const auto& site = f.resume_sites[i];
+        if (site.indirect || site.temp_x21) return false;
+        if (site.capture_error) {
+          if (!site.gp_arg_count) return false;
+          ++publishers;
+        }
+      }
+      if (publishers != 1u) return false;
+      pro_mask |= 1u << 20u;
+    }
+    if ((f.arm64_stack_saved_gp & ~pro_mask) || (f.arm64_stack_saved_fp & ~pro_fp_mask)) return false;
+    const uint32_t gp_count = static_cast<uint32_t>(__builtin_popcount(f.arm64_stack_saved_gp));
+    const uint32_t fp_count = static_cast<uint32_t>(__builtin_popcount(f.arm64_stack_saved_fp));
+    if (f.param_count < gp_count + fp_count) return false;
+    const uint32_t vis = f.param_count - gp_count - fp_count;
+    auto is_fp_scalar = [&](const CType& t) {
+      return !t.ptr_depth && t.kind == CTYPE_FLOAT && (t.width_bits == 32u || t.width_bits == 64u);
+    };
+    auto is_spillable = [&](const CType& t) {
+      return is_data_ptr(t) || (is_gp_int(t) && t.width_bits <= 64u) ||
+             (!t.ptr_depth && t.kind == CTYPE_BOOL) || is_fp_scalar(t);
+    };
+    auto is_gp2_ret = [&](const CType& t) {
+      return !t.ptr_depth && t.kind == CTYPE_CUSTOM &&
+             (t.custom_name == hex::StringView("hex_ret_gp2_t", 13u) ||
+              t.custom_name == hex::StringView("hex_ret_gp3_t", 13u) ||
+              t.custom_name == hex::StringView("hex_ret_gp4_t", 13u));
+    };
+    auto is_fp_pair_ret = [&](const CType& t) {
+      return !t.ptr_depth && t.kind == CTYPE_CUSTOM &&
+             (t.custom_name == hex::StringView("hex_ret_f32x2_t", 15u) ||
+              t.custom_name == hex::StringView("hex_ret_f64x2_t", 15u));
+    };
+    if ((f.ret_type.kind != CTYPE_VOID || f.ret_type.ptr_depth != 0u) && !is_spillable(f.ret_type)) return false;
+    uint32_t vis_gp_cnt = 0u, vis_fp_cnt = 0u;
+    for (uint32_t j = 0u; j < vis; ++j) {
+      const auto& t = f.params[j].type;
+      if (f.params[j].name == hex::StringView("in_x8", 5u)) {
+        if (!is_data_ptr(t) && (!is_gp_int(t) || t.width_bits > 64u)) return false;
+      } else if (is_fp_scalar(t) || is_resume_vec64_type(t) || is_resume_vec128_type(t)) {
+        ++vis_fp_cnt;
+      } else if (is_spillable(t)) {
+        ++vis_gp_cnt;
+      } else {
+        return false;
+      }
+    }
+    if (vis_gp_cnt > 8u || vis_fp_cnt > 8u) return false;
+    for (uint32_t j = vis; j < vis + gp_count; ++j) {
+      const auto& t = f.params[j].type;
+      if ((!is_gp_int(t) || t.width_bits != 64u) && !is_data_ptr(t)) return false;
+    }
+    for (uint32_t j = vis + gp_count; j < f.param_count; ++j) {
+      const auto& t = f.params[j].type;
+      if (t.ptr_depth || t.kind != CTYPE_FLOAT || t.width_bits != 64u) return false;
+    }
+    // #10016: Allow pure CEXPR_BIT_CAST local initializers of a constant or visible
+    // hex_vec128_t parameter (emitted at ir_c_backend.cpp for Q-register parameter aliases).
+    // Emission defers these assignments until after switch(hex_resume_pc); liveness still
+    // fails closed if a non-spillable (e.g. 128-bit) local is live across any resume call.
+    for (uint32_t j = 0u; j < f.local_count; ++j) {
+      const CExpr* init = f.locals[j].init;
+      if (!init) continue;
+      if (init->kind != CEXPR_BIT_CAST || !init->lhs) return false;
+      const CExpr* inner = init->lhs;
+      bool ok_init = (inner->kind == CEXPR_CONST_INT || inner->kind == CEXPR_CONST_FLOAT);
+      if (!ok_init && inner->kind == CEXPR_VAR) {
+        for (uint32_t p = 0u; p < vis; ++p) {
+          if (inner->text == f.params[p].name && is_resume_vec128_type(f.params[p].type)) {
+            ok_init = true;
+            break;
+          }
+        }
+      }
+      if (!ok_init) return false;
+    }
+    const uint32_t total_vars = f.param_count + f.local_count;
+    const uint32_t live_words = total_vars ? ((total_vars + 63u) >> 6) : 1u;
+    hex::Arena& scratch = work_arena_ ? *work_arena_ : arena_;
+    // #10016: Arena-backed LiveSet view keeps recursive scan() stack frames small even at
+    // kMaxVars = 2048 and kMaxAstDepth = 256 (avoiding 256-byte LiveSet arrays on the stack).
+    struct LiveSet {
+      uint64_t* w = nullptr;
+      uint32_t n = 0u;
+      void set(uint32_t i) { w[i >> 6] |= 1ULL << (i & 63u); }
+      void clear(uint32_t i) { w[i >> 6] &= ~(1ULL << (i & 63u)); }
+      bool test(uint32_t i) const { return (w[i >> 6] & (1ULL << (i & 63u))) != 0ULL; }
+      void copy_from(const LiveSet& o) {
+        for (uint32_t k = 0u; k < n; ++k) w[k] = o.w[k];
+      }
+      bool merge(const LiveSet& o) {
+        bool ch = false;
+        for (uint32_t k = 0u; k < n; ++k) {
+          const uint64_t nv = w[k] | o.w[k];
+          if (nv != w[k]) { w[k] = nv; ch = true; }
+        }
+        return ch;
+      }
+      void zero() { for (uint32_t k = 0u; k < n; ++k) w[k] = 0ULL; }
+    };
+    auto var_idx = [&](const CExpr* e) -> int32_t {
+      if (!e || e->kind != CEXPR_VAR) return -1;
+      for (uint32_t j = 0u; j < f.param_count; ++j)
+        if (e->text == f.params[j].name) return static_cast<int32_t>(j);
+      for (uint32_t j = 0u; j < f.local_count; ++j)
+        if (e->text == f.locals[j].name) return static_cast<int32_t>(f.param_count + j);
+      return -1;
+    };
+    // #10016 (4889). Keep small CFGs inline and expand in the scratch
+    // arena for large functions. Each label retains its own live set.
+    hex::StringView inline_labels[128]{};
+    auto* labels = inline_labels;
+    uint32_t label_count = 0u;
+    bool has_goto_or_label = false;
+    auto collect_labels = [&](auto& self, const CStmt* s, uint32_t depth, uint32_t& need_slots) -> bool {
+      need_slots = 0u;
+      if (!s) return true;
+      if (depth > kMaxAstDepth) return false;
+      switch (s->kind) {
+        case CSTMT_BLOCK:
+          for (uint32_t i = 0u; i < s->stmt_count; ++i) {
+            uint32_t c = 0u;
+            if (!self(self, s->stmts[i], depth + 1u, c)) return false;
+            if (c > need_slots) need_slots = c;
+          }
+          return true;
+        case CSTMT_IF: {
+          uint32_t a = 0u, b = 0u;
+          if (!self(self, s->body, depth + 1u, a) || !self(self, s->else_body, depth + 1u, b))
+            return false;
+          need_slots = 1u + (a > b ? a : b);
+          return true;
+        }
+        case CSTMT_DO_WHILE: {
+          uint32_t c = 0u;
+          if (!self(self, s->body, depth + 1u, c)) return false;
+          need_slots = 4u + c;
+          return true;
+        }
+        case CSTMT_WHILE: {
+          uint32_t c = 0u;
+          if (!self(self, s->body, depth + 1u, c)) return false;
+          need_slots = 3u + c;
+          return true;
+        }
+        case CSTMT_FOR: {
+          if (s->else_body && s->else_body->kind != CSTMT_ASSIGN && s->else_body->kind != CSTMT_EXPR)
+            return false;
+          uint32_t c = 0u;
+          if (!self(self, s->body, depth + 1u, c)) return false;
+          need_slots = 4u + c;
+          return true;
+        }
+        case CSTMT_LABEL:
+          has_goto_or_label = true;
+          if (label_count >= kMaxSites) return false;
+          if (label_count == 128u) {
+            labels = scratch.alloc<hex::StringView>(kMaxSites);
+            if (!labels) return false;
+            for (uint32_t i = 0u; i < label_count; ++i) labels[i] = inline_labels[i];
+          }
+          labels[label_count++] = s->text;
+          return self(self, s->body, depth + 1u, need_slots);
+        case CSTMT_GOTO:
+          has_goto_or_label = true;
+          return true;
+        default:
+          return true;
+      }
+    };
+    uint32_t max_live_slots = 0u;
+    if (!collect_labels(collect_labels, f.body, 0u, max_live_slots)) return false;
+    const uint32_t pool_slots = max_live_slots + 4u;
+    auto* live_pool_mem = hex::arena_alloc_zeroed<uint64_t>(scratch, pool_slots * live_words);
+    if (!live_pool_mem) return false;
+    uint32_t live_pool_top = 0u;
+    struct LiveGuard {
+      uint32_t& top;
+      uint32_t saved;
+      LiveSet set;
+      LiveGuard(uint64_t* base, uint32_t words, uint32_t& t)
+          : top(t), saved(t), set{base + static_cast<size_t>(t) * words, words} {
+        ++top;
+      }
+      ~LiveGuard() { top = saved; }
+    };
+    uint64_t* label_live_mem = label_count
+        ? hex::arena_alloc_zeroed<uint64_t>(scratch, label_count * live_words)
+        : nullptr;
+    if (label_count && !label_live_mem) return false;
+    auto label_live_at = [&](uint32_t li) -> LiveSet {
+      return LiveSet{label_live_mem + static_cast<size_t>(li) * live_words, live_words};
+    };
+    auto find_label = [&](hex::StringView name) -> int32_t {
+      for (uint32_t i = 0u; i < label_count; ++i)
+        if (labels[i] == name) return static_cast<int32_t>(i);
+      return -1;
+    };
+    // Identify single-definition locals whose RHS is a pure expression of stack_frame,
+    // external symbols (unk_*), and constants so they can be rematerialized after resume
+    // without consuming a callee-saved GP spill slot.
+    const uint32_t alloc_vars = total_vars ? total_vars : 1u;
+    resume_remat_expr_ = hex::arena_alloc_zeroed<const CExpr*>(scratch, alloc_vars);
+    auto* def_cnt = hex::arena_alloc_zeroed<uint32_t>(scratch, alloc_vars);
+    auto* def_rhs = hex::arena_alloc_zeroed<const CExpr*>(scratch, alloc_vars);
+    auto* addr_taken = hex::arena_alloc_zeroed<uint8_t>(scratch, alloc_vars);
+    auto* u128_narrow = hex::arena_alloc_zeroed<uint8_t>(scratch, alloc_vars);
+    if (!resume_remat_expr_ || !def_cnt || !def_rhs || !addr_taken || !u128_narrow) return false;
+    for (uint32_t j = 0u; j < f.local_count; ++j) {
+      if (f.locals[j].init) {
+        ++def_cnt[f.param_count + j];
+        def_rhs[f.param_count + j] = nullptr;
+      }
+    }
+    auto is_pure_remat = [&](auto& self, const CExpr* e, uint32_t depth) -> bool {
+      if (!e || depth > 24u) return false;
+      switch (e->kind) {
+        case CEXPR_CONST_INT:
+          return true;
+        case CEXPR_VAR:
+          return e->text == hex::StringView("stack_frame", 11u) ||
+                 (e->text.size() >= 4u && e->text.data()[0] == 'u' && e->text.data()[1] == 'n' &&
+                  e->text.data()[2] == 'k' && e->text.data()[3] == '_');
+        case CEXPR_CAST:
+          return self(self, e->lhs, depth + 1u);
+        case CEXPR_BINARY:
+          return (e->op == CBIN_ADD || e->op == CBIN_SUB) &&
+                 self(self, e->lhs, depth + 1u) && self(self, e->rhs, depth + 1u);
+        default:
+          return false;
+      }
+    };
+    auto scan_expr_defs = [&](auto& self, const CExpr* e, uint32_t depth) -> void {
+      if (!e || depth > kMaxAstDepth) return;
+      if (e->kind == CEXPR_ASSIGN) {
+        const int32_t vi = var_idx(e->lhs);
+        if (vi >= 0) {
+          ++def_cnt[vi];
+          def_rhs[vi] = nullptr;
+          addr_taken[vi] = 1u;
+        }
+      } else if (e->kind == CEXPR_ADDR_OF) {
+        const int32_t vi = var_idx(e->lhs);
+        if (vi >= 0) addr_taken[vi] = 1u;
+      } else if (e->kind == CEXPR_UNARY) {
+        const auto uop = static_cast<CUnaryOp>(e->op);
+        if (uop == CUN_PRE_INC || uop == CUN_POST_INC || uop == CUN_PRE_DEC || uop == CUN_POST_DEC) {
+          const int32_t vi = var_idx(e->lhs);
+          if (vi >= 0) {
+            ++def_cnt[vi];
+            def_rhs[vi] = nullptr;
+            addr_taken[vi] = 1u;
+          }
+        }
+      }
+      self(self, e->lhs, depth + 1u);
+      self(self, e->rhs, depth + 1u);
+      self(self, e->third, depth + 1u);
+      for (uint32_t i = 0u; i < e->arg_count; ++i) self(self, e->args[i], depth + 1u);
+    };
+    auto scan_defs = [&](auto& self, const CStmt* st, uint32_t depth) -> void {
+      if (!st || depth > kMaxAstDepth) return;
+      switch (st->kind) {
+        case CSTMT_BLOCK:
+          for (uint32_t i = 0u; i < st->stmt_count; ++i) self(self, st->stmts[i], depth + 1u);
+          break;
+        case CSTMT_IF:
+          scan_expr_defs(scan_expr_defs, st->cond, 0u);
+          self(self, st->body, depth + 1u);
+          self(self, st->else_body, depth + 1u);
+          break;
+        case CSTMT_DO_WHILE:
+        case CSTMT_WHILE:
+          scan_expr_defs(scan_expr_defs, st->cond, 0u);
+          self(self, st->body, depth + 1u);
+          break;
+        case CSTMT_LABEL:
+          self(self, st->body, depth + 1u);
+          break;
+        case CSTMT_FOR:
+          self(self, st->else_body, depth + 1u);
+          scan_expr_defs(scan_expr_defs, st->cond, 0u);
+          scan_expr_defs(scan_expr_defs, st->expr, 0u);
+          self(self, st->body, depth + 1u);
+          break;
+        case CSTMT_ASSIGN: {
+          scan_expr_defs(scan_expr_defs, st->expr, 0u);
+          scan_expr_defs(scan_expr_defs, st->rhs, 0u);
+          const int32_t vi = var_idx(st->expr);
+          if (vi >= 0) {
+            ++def_cnt[vi];
+            if (st->assign_op == CASSIGN_EQ && def_cnt[vi] == 1u &&
+                static_cast<uint32_t>(vi) >= f.param_count) {
+              def_rhs[vi] = st->rhs;
+            } else {
+              def_rhs[vi] = nullptr;
+            }
+          }
+          break;
+        }
+        case CSTMT_EXPR:
+        case CSTMT_RETURN:
+          scan_expr_defs(scan_expr_defs, st->expr, 0u);
+          break;
+        default:
+          break;
+      }
+    };
+    scan_defs(scan_defs, f.body, 0u);
+    for (uint32_t v = f.param_count; v < total_vars; ++v) {
+      if (def_cnt[v] == 1u && def_rhs[v] && is_pure_remat(is_pure_remat, def_rhs[v], 0u)) {
+        resume_remat_expr_[v] = def_rhs[v];
+      }
+      const CType& lt = f.locals[v - f.param_count].type;
+      if (def_cnt[v] > 0u && !f.locals[v - f.param_count].init && !addr_taken[v] &&
+          !lt.ptr_depth && lt.kind == CTYPE_UINT && lt.width_bits == 128u) {
+        u128_narrow[v] = 1u;
+      }
+    }
+    // #10016 (R16 Role P, test_r16_agent_p_fixes): Prove which unsigned __int128 locals
+    // have upper 64 bits identically zero across all definitions (widening from <=32-bit
+    // unsigned/bool, <=32-bit constants, or copies of other proven-narrow u128 locals).
+    // Preserves 64-bit widening negative control (r14_p_u128_ncs0_reject) and address-taken vars.
+    bool narrow_changed = true;
+    for (uint32_t np = 0u; np < 16u && narrow_changed; ++np) {
+      narrow_changed = false;
+      auto check_u128_defs = [&](auto& self, const CStmt* st, uint32_t depth) -> void {
+        if (!st || depth > kMaxAstDepth) return;
+        switch (st->kind) {
+          case CSTMT_BLOCK:
+            for (uint32_t i = 0u; i < st->stmt_count; ++i) self(self, st->stmts[i], depth + 1u);
+            break;
+          case CSTMT_IF:
+            self(self, st->body, depth + 1u);
+            self(self, st->else_body, depth + 1u);
+            break;
+          case CSTMT_DO_WHILE:
+          case CSTMT_WHILE:
+          case CSTMT_LABEL:
+            self(self, st->body, depth + 1u);
+            break;
+          case CSTMT_FOR:
+            self(self, st->else_body, depth + 1u);
+            self(self, st->body, depth + 1u);
+            break;
+          case CSTMT_ASSIGN: {
+            const int32_t vi = var_idx(st->expr);
+            if (vi >= static_cast<int32_t>(f.param_count) && u128_narrow[vi]) {
+              bool ok = false;
+              if (st->assign_op == CASSIGN_EQ && !st->resume_write && st->rhs) {
+                const CExpr* r = st->rhs;
+                for (uint32_t cd = 0u; cd < 8u && r->kind == CEXPR_CAST && r->lhs &&
+                     !r->type.ptr_depth && r->type.kind == CTYPE_UINT && r->type.width_bits == 128u &&
+                     !r->lhs->type.ptr_depth && r->lhs->type.kind == CTYPE_UINT &&
+                     r->lhs->type.width_bits == 128u; ++cd) {
+                  r = r->lhs;
+                }
+                if (r->kind == CEXPR_CAST && r->lhs) {
+                  const CType& it = r->lhs->type;
+                  if (!it.ptr_depth && ((it.kind == CTYPE_UINT && it.width_bits <= 32u) ||
+                                        it.kind == CTYPE_BOOL)) {
+                    ok = true;
+                  }
+                } else if (r->kind == CEXPR_VAR) {
+                  const int32_t svi = var_idx(r);
+                  if (svi >= static_cast<int32_t>(f.param_count) && u128_narrow[svi]) ok = true;
+                } else if (r->kind == CEXPR_CONST_INT && r->int_val <= 0xFFFFFFFFULL) {
+                  ok = true;
+                }
+              }
+              if (!ok) {
+                u128_narrow[vi] = 0u;
+                narrow_changed = true;
+              }
+            }
+            break;
+          }
+          default:
+            break;
+        }
+      };
+      check_u128_defs(check_u128_defs, f.body, 0u);
+    }
+    if (narrow_changed) {
+      for (uint32_t v = 0u; v < total_vars; ++v) u128_narrow[v] = 0u;
+    }
+    resume_u128_narrow_ = u128_narrow;
+    const uint32_t save_bytes =
+        (static_cast<uint32_t>(f.resume_pair_count) + static_cast<uint32_t>(f.resume_fp_pair_count) + 1u) * 16u;
+    resume_occs_ = hex::arena_alloc_zeroed<ResumeOcc>(scratch, kMaxOccs);
+    auto* occ_live_mem = hex::arena_alloc_zeroed<uint64_t>(scratch, kMaxOccs * live_words);
+    if (!resume_occs_ || !occ_live_mem) return false;
+    auto occ_live_at = [&](uint32_t oi) -> LiveSet {
+      return LiveSet{occ_live_mem + static_cast<size_t>(oi) * live_words, live_words};
+    };
+    resume_occ_count_ = 0u;
+    uint64_t seen[16]{};
+    uint64_t seen_write_pcs[512]{};
+    uint8_t seen_write_tags[512]{};
+    uint32_t seen_write_cnt = 0u;
+    auto find_or_add_occ = [&](const CStmt* st, uint32_t site_idx) -> int32_t {
+      for (uint32_t i = 0u; i < resume_occ_count_; ++i)
+        if (resume_occs_[i].stmt == st) return static_cast<int32_t>(i);
+      if (resume_occ_count_ >= kMaxOccs) return -1;
+      const uint32_t idx = resume_occ_count_++;
+      resume_occs_[idx].stmt = st;
+      const auto& site = f.resume_sites[site_idx];
+      if (f.resume_test_count && site.x20_expr && site.receiver_slot == f.resume_receiver_slot &&
+          site.receiver_slot && site.x20_expr->kind == CEXPR_VAR) {
+        const int32_t v = var_idx(site.x20_expr);
+        if (v >= 0) resume_occs_[idx].receiver_var_plus_one = static_cast<uint16_t>(v + 1);
+      }
+      return static_cast<int32_t>(idx);
+    };
+    bool changed = true;
+    const uint32_t max_iters = has_goto_or_label ? 32u : 1u;
+    for (uint32_t iter = 0u; iter < max_iters && changed; ++iter) {
+      changed = false;
+      for (uint32_t sw = 0u; sw < 16u; ++sw) seen[sw] = 0ULL;
+      seen_write_cnt = 0u;
+      uint32_t budget = 262144u;
+      auto reads = [&](auto& self, const CExpr* e, LiveSet& live, uint32_t depth) -> bool {
+        if (!e) return true;
+        if (!budget || depth > kMaxAstDepth || resume_id(e)) return false;
+        --budget;
+        const int32_t vi = var_idx(e);
+        if (vi >= 0) live.set(static_cast<uint32_t>(vi));
+        if (!self(self, e->lhs, live, depth + 1u) || !self(self, e->rhs, live, depth + 1u) ||
+            !self(self, e->third, live, depth + 1u)) return false;
+        for (uint32_t i = 0u; i < e->arg_count; ++i)
+          if (!self(self, e->args[i], live, depth + 1u)) return false;
+        return true;
+      };
+      auto scan = [&](auto& self, const CStmt* s, LiveSet& live, uint32_t depth,
+                      const LiveSet* brk_live, const LiveSet* cont_live) -> bool {
+        if (!s) return true;
+        if (!budget || depth > kMaxAstDepth) return false;
+        --budget;
+        switch (s->kind) {
+          case CSTMT_COMMENT:
+            return true;
+          case CSTMT_BLOCK:
+            for (uint32_t i = s->stmt_count; i; --i)
+              if (!self(self, s->stmts[i - 1u], live, depth + 1u, brk_live, cont_live)) return false;
+            return true;
+          case CSTMT_IF: {
+            LiveGuard alt_g(live_pool_mem, live_words, live_pool_top);
+            alt_g.set.copy_from(live);
+            if (!self(self, s->body, live, depth + 1u, brk_live, cont_live) ||
+                !self(self, s->else_body, alt_g.set, depth + 1u, brk_live, cont_live)) return false;
+            live.merge(alt_g.set);
+            return reads(reads, s->cond, live, 0u);
+          }
+          case CSTMT_DO_WHILE: {
+            LiveGuard after_g(live_pool_mem, live_words, live_pool_top);
+            after_g.set.copy_from(live);
+            LiveGuard head_g(live_pool_mem, live_words, live_pool_top);
+            head_g.set.zero();
+            LiveGuard cond_g(live_pool_mem, live_words, live_pool_top);
+            LiveGuard cur_g(live_pool_mem, live_words, live_pool_top);
+            for (uint32_t it = 0u; it < 16u; ++it) {
+              cond_g.set.copy_from(after_g.set);
+              cond_g.set.merge(head_g.set);
+              if (!reads(reads, s->cond, cond_g.set, 0u)) return false;
+              cur_g.set.copy_from(cond_g.set);
+              if (!self(self, s->body, cur_g.set, depth + 1u, &after_g.set, &cond_g.set)) return false;
+              if (!head_g.set.merge(cur_g.set)) break;
+            }
+            live.copy_from(head_g.set);
+            return true;
+          }
+          case CSTMT_WHILE: {
+            LiveGuard after_g(live_pool_mem, live_words, live_pool_top);
+            after_g.set.copy_from(live);
+            LiveGuard head_g(live_pool_mem, live_words, live_pool_top);
+            // #10016 (R16 Role P, test_r16_agent_p_fixes): while(1) always enters its body
+            // (matching plan_resumes_general); break edges still carry after_g via brk_live.
+            const bool always_true =
+                s->cond && s->cond->kind == CEXPR_CONST_INT && s->cond->int_val != 0ULL;
+            if (always_true) head_g.set.zero();
+            else head_g.set.copy_from(after_g.set);
+            if (!reads(reads, s->cond, head_g.set, 0u)) return false;
+            LiveGuard cur_g(live_pool_mem, live_words, live_pool_top);
+            for (uint32_t it = 0u; it < 16u; ++it) {
+              cur_g.set.copy_from(head_g.set);
+              if (!self(self, s->body, cur_g.set, depth + 1u, &after_g.set, &head_g.set)) return false;
+              if (!reads(reads, s->cond, cur_g.set, 0u)) return false;
+              if (!head_g.set.merge(cur_g.set)) break;
+            }
+            live.copy_from(head_g.set);
+            return true;
+          }
+          case CSTMT_FOR: {
+            // #10016: emit_for_init/cond/step cannot suspend; reads() rejects any resume_id()
+            // in init, cond, or step while body resume calls jump back into the loop body.
+            LiveGuard after_g(live_pool_mem, live_words, live_pool_top);
+            after_g.set.copy_from(live);
+            LiveGuard head_g(live_pool_mem, live_words, live_pool_top);
+            const bool always_true =
+                !s->cond || (s->cond->kind == CEXPR_CONST_INT && s->cond->int_val != 0ULL);
+            if (always_true) head_g.set.zero();
+            else head_g.set.copy_from(after_g.set);
+            if (!reads(reads, s->cond, head_g.set, 0u)) return false;
+            LiveGuard step_g(live_pool_mem, live_words, live_pool_top);
+            LiveGuard cur_g(live_pool_mem, live_words, live_pool_top);
+            for (uint32_t it = 0u; it < 16u; ++it) {
+              step_g.set.copy_from(head_g.set);
+              if (s->expr && s->expr->kind == CEXPR_ASSIGN && s->expr->op == CASSIGN_EQ) {
+                const int32_t svi = var_idx(s->expr->lhs);
+                if (svi >= 0) step_g.set.clear(static_cast<uint32_t>(svi));
+                else if (!reads(reads, s->expr->lhs, step_g.set, 0u)) return false;
+                if (!reads(reads, s->expr->rhs, step_g.set, 0u)) return false;
+              } else {
+                if (!reads(reads, s->expr, step_g.set, 0u)) return false;
+              }
+              cur_g.set.copy_from(step_g.set);
+              if (!self(self, s->body, cur_g.set, depth + 1u, &after_g.set, &step_g.set)) return false;
+              if (!reads(reads, s->cond, cur_g.set, 0u)) return false;
+              if (!head_g.set.merge(cur_g.set)) break;
+            }
+            live.copy_from(head_g.set);
+            if (s->else_body) {
+              if (s->else_body->resume_write) return false;
+              if (s->else_body->kind == CSTMT_ASSIGN) {
+                const int32_t init_vi =
+                    (s->else_body->assign_op == CASSIGN_EQ) ? var_idx(s->else_body->expr) : -1;
+                if (init_vi >= 0) live.clear(static_cast<uint32_t>(init_vi));
+                else if (!reads(reads, s->else_body->expr, live, 0u)) return false;
+                if (!reads(reads, s->else_body->rhs, live, 0u)) return false;
+              } else if (s->else_body->kind == CSTMT_EXPR) {
+                if (!reads(reads, s->else_body->expr, live, 0u)) return false;
+              } else {
+                return false;
+              }
+            }
+            return true;
+          }
+          case CSTMT_BREAK:
+            if (!brk_live) return false;
+            live.copy_from(*brk_live);
+            return true;
+          case CSTMT_CONTINUE:
+            if (!cont_live) return false;
+            live.copy_from(*cont_live);
+            return true;
+          case CSTMT_LABEL: {
+            if (!self(self, s->body, live, depth + 1u, brk_live, cont_live)) return false;
+            const int32_t li = find_label(s->text);
+            if (li < 0) return false;
+            if (label_live_at(static_cast<uint32_t>(li)).merge(live)) changed = true;
+            return true;
+          }
+          case CSTMT_GOTO: {
+            const int32_t li = find_label(s->text);
+            if (li < 0) return false;
+            live.copy_from(label_live_at(static_cast<uint32_t>(li)));
+            return true;
+          }
+          case CSTMT_RETURN: {
+            live.zero();
+            const auto* ret_unwrapped = unwrap_resume_call(s->expr);
+            const auto* ret_call = ret_unwrapped ? ret_unwrapped : s->expr;
+            if (const auto ret_id = resume_id(ret_call)) {
+              if (f.resume_sites[ret_id - 1u].is_tail) break;
+            }
+            return s->expr ? reads(reads, s->expr, live, 0u) : (f.ret_type.kind == CTYPE_VOID && f.ret_type.ptr_depth == 0u);
+          }
+          case CSTMT_EXPR:
+          case CSTMT_ASSIGN:
+            break;
+          default:
+            return false;
+        }
+        const auto* lhs = s->kind == CSTMT_ASSIGN ? s->expr : nullptr;
+        const auto* raw_rhs = lhs ? s->rhs : s->expr;
+        const auto* unwrapped = unwrap_resume_call(raw_rhs);
+        if (unwrapped) {
+          for (const CExpr* c = raw_rhs; c != unwrapped; c = c->lhs) {
+            if (!is_spillable(c->type)) return false;
+          }
+        }
+        const auto* rhs = unwrapped ? unwrapped : raw_rhs;
+        const int32_t lhs_vi = (lhs && s->assign_op == CASSIGN_EQ) ? var_idx(lhs) : -1;
+        if (lhs_vi >= 0) live.clear(static_cast<uint32_t>(lhs_vi));
+        else if (!reads(reads, lhs, live, 0u)) return false;
+        if (s->resume_write) {
+          const uint8_t rw = s->resume_write;
+          const bool is_vec_rw = (rw >= 0x40u && rw <= 0x67u && (rw & 0x0Fu) < 8u &&
+              ((rw & 0xF0u) == 0x40u || (rw & 0xF0u) == 0x50u || (rw & 0xF0u) == 0x60u));
+          bool type_ok = false;
+          if (rw == 0x71u || rw == 0x70u) {
+            // #10016, test_joined_checked_x1_pair. No truncating stores.
+            type_ok = opts_.forward_joined_result && lhs &&
+                (lhs->type.ptr_depth || (lhs->type.width_bits == 64u &&
+                 (lhs->type.kind == CTYPE_INT || lhs->type.kind == CTYPE_UINT)));
+          } else if (is_vec_rw) {
+            const auto& lt = lhs->type;
+            type_ok = is_resume_vec128_type(lt) || is_resume_vec64_type(lt) ||
+                (lt.ptr_depth == 0u && lt.kind == CTYPE_FLOAT &&
+                 (lt.width_bits == 32u || lt.width_bits == 64u)) ||
+                (lt.ptr_depth == 0u && (lt.kind == CTYPE_INT || lt.kind == CTYPE_UINT) &&
+                 (lt.width_bits == 32u || lt.width_bits == 64u || lt.width_bits == 128u));
+          } else {
+            type_ok = is_spillable(lhs->type);
+          }
+          const auto call_rw_id = resume_id(rhs);
+          const bool call_x8_ok = call_rw_id && !is_vec_rw && (rw == 8u || rw == 32u) &&
+                                  !f.resume_sites[call_rw_id - 1u].is_tail &&
+                                  lhs && !is_fp_scalar(lhs->type);
+          if (lhs_vi < 0 || s->assign_op != CASSIGN_EQ || (call_rw_id && !call_x8_ok) || !type_ok)
+            return false;
+          bool dup = false;
+          for (uint32_t w = 0u; w < seen_write_cnt; ++w)
+            if (seen_write_pcs[w] == s->source_addr && seen_write_tags[w] == rw) { dup = true; break; }
+          if (!dup) {
+            if (seen_write_cnt >= 512u) return false;
+            seen_write_pcs[seen_write_cnt] = s->source_addr;
+            seen_write_tags[seen_write_cnt++] = rw;
+          }
+        }
+        const auto id = resume_id(rhs);
+        // #10016, test_resume_split_base_save. A trap terminates the
+        // branch. Propagating loop-exit liveness through it can spill the
+        // final call result before the first iteration has defined it.
+        if (!id && !lhs && rhs && rhs->kind == CEXPR_CALL && !rhs->lhs &&
+            !rhs->arg_count && rhs->text == hex::StringView("__builtin_trap", 14u))
+          live.zero();
+        if (!id) return reads(reads, rhs, live, 0u);
+        if (lhs && (lhs_vi < 0 || (!is_spillable(lhs->type) && !is_gp2_ret(lhs->type) &&
+                                   !is_fp_pair_ret(lhs->type))))
+          return false;
+        const auto& site = f.resume_sites[id - 1u];
+        if (site.is_tail) {
+          if (lhs) return false;
+          live.zero();
+        }
+        const bool direct_cast_callee = !site.indirect && rhs->lhs && rhs->lhs->kind == CEXPR_CAST &&
+            rhs->lhs->lhs && rhs->lhs->lhs->kind == CEXPR_VAR && !rhs->lhs->lhs->text.empty();
+        if ((!direct_cast_callee && site.indirect != (rhs->lhs != nullptr)) ||
+            (!site.indirect && !direct_cast_callee && rhs->text.empty()) ||
+            site.gp_arg_count > 8u || rhs->arg_count < site.gp_arg_count ||
+            (site.has_result_offset && site.result_offset >= f.resume_bytes - save_bytes))
+          return false;
+        // #10016, test_saved_double_results. These four locals are
+        // defined at the resume label. Never spill them as live inputs.
+        if (site.saved_d) {
+          if (opts_.joined_d_count != 4u || !lhs || site.is_tail || site.indirect) return false;
+          for (uint32_t k = 0; k < 4u; ++k) {
+            if (!site.saved_d[k]) return false;
+            const int32_t v = var_idx(site.saved_d[k]);
+            if (v < 0 || site.saved_d[k]->type.ptr_depth ||
+                site.saved_d[k]->type.kind != CTYPE_FLOAT ||
+                site.saved_d[k]->type.width_bits != 64u) return false;
+            live.clear(static_cast<uint32_t>(v));
+          }
+        }
+        const int32_t occ = find_or_add_occ(s, id - 1u);
+        if (occ < 0) return false;
+        const uint32_t sidx = id - 1u;
+        seen[sidx >> 6] |= 1ULL << (sidx & 63u);
+        occ_live_at(static_cast<uint32_t>(occ)).merge(live);
+        for (uint32_t i = 0u; i < site.gp_arg_count; ++i) {
+          const auto* arg = rhs->args[i];
+          if (!arg || !is_spillable(arg->type) || !reads(reads, arg, live, 0u)) return false;
+        }
+        if (site.x8_expr) {
+          if (!is_data_ptr(site.x8_expr->type) &&
+              (!is_gp_int(site.x8_expr->type) || site.x8_expr->type.width_bits > 64u))
+            return false;
+          if (!reads(reads, site.x8_expr, live, 0u)) return false;
+        }
+        if (site.temp_x21 && (!carrier || !is_gp_int(site.temp_x21->type) ||
+                              site.temp_x21->type.width_bits != 64u ||
+                              !reads(reads, site.temp_x21, live, 0u))) return false;
+        if (site.x20_expr) {
+          if (!is_data_ptr(site.x20_expr->type) &&
+              (!is_gp_int(site.x20_expr->type) || site.x20_expr->type.width_bits > 64u))
+            return false;
+          if (!reads(reads, site.x20_expr, live, 0u)) return false;
+        }
+        for (uint32_t r = 0u; r < 8u; ++r) {
+          if (!(site.extra_gp_mask & (1u << r))) continue;
+          const auto* ge = site.extra_gp_exprs[r];
+          if (!ge || (!is_data_ptr(ge->type) && (!is_gp_int(ge->type) || ge->type.width_bits > 64u)))
+            return false;
+          if (!reads(reads, ge, live, 0u)) return false;
+        }
+        for (uint32_t r = 0u; r < 8u; ++r) {
+          if (!(site.vec_mask & (1u << r))) continue;
+          const auto* ve = site.vec_exprs[r];
+          if (!ve) return false;
+          const auto& vt = ve->type;
+          const bool ok_vec = is_resume_vec128_type(vt) || is_resume_vec64_type(vt) ||
+              (vt.ptr_depth == 0u && vt.kind == CTYPE_FLOAT &&
+               (vt.width_bits == 32u || vt.width_bits == 64u)) ||
+              (vt.ptr_depth == 0u && (vt.kind == CTYPE_INT || vt.kind == CTYPE_UINT) && (vt.width_bits == 32u || vt.width_bits == 64u || vt.width_bits == 128u));
+          if (!ok_vec || !reads(reads, ve, live, 0u)) return false;
+        }
+        return reads(reads, rhs->lhs, live, 0u);
+      };
+      LiveGuard root_g(live_pool_mem, live_words, live_pool_top);
+      root_g.set.zero();
+      if (!scan(scan, f.body, root_g.set, 0u, nullptr, nullptr)) return false;
+    }
+    if (changed) return false;
+    bool all_seen = true;
+    for (uint32_t j = 0u; j < f.resume_count; ++j) {
+      if ((seen[j >> 6] & (1ULL << (j & 63u))) == 0ULL) { all_seen = false; break; }
+    }
+    if (seen_write_cnt != f.resume_write_count || !all_seen || !resume_occ_count_) return false;
+    const uint32_t reg_spills = static_cast<uint32_t>(f.resume_pair_count) * 2u;
+    resume_x20_reserved_slot_ = (!f.resume_error_slot && f.resume_receiver_slot >= 12u &&
+                                 f.resume_receiver_slot < 12u + reg_spills)
+                                    ? f.resume_receiver_slot
+                                    : 0u;
+    resume_x20_saved_off_ = 0u;
+    if (resume_x20_reserved_slot_) {
+      for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
+        if (f.resume_pairs[p][0] == 20u) resume_x20_saved_off_ = f.resume_pair_offs[p];
+        else if (f.resume_pairs[p][1] == 20u) resume_x20_saved_off_ = f.resume_pair_offs[p] + 8u;
+      }
+    }
+    auto is_spillable_128_int = [&](const CType& t) {
+      return !t.ptr_depth && (t.kind == CTYPE_UINT || t.kind == CTYPE_INT) && t.width_bits == 128u;
+    };
+    const uint32_t usable_gp_spills = reg_spills - (resume_x20_reserved_slot_ ? 1u : 0u) -
+        (f.resume_mixed_receiver ? 2u : 0u) - (carrier ? 1u : 0u) - ((f.resume_odd_error_frame || f.resume_dual_error) ? 1u : 0u);
+    const uint32_t usable_fp_spills = static_cast<uint32_t>(f.resume_fp_pair_count) * 2u;
+    const uint32_t usable_reg_spills = usable_gp_spills + usable_fp_spills;
+    const uint32_t frame_headroom_slots = f.resume_bytes <= 4080u ? (4080u - f.resume_bytes) / 8u : 128u;
+    const uint32_t max_spill_slots =
+        f.resume_no_caller_stack
+            ? (usable_reg_spills + frame_headroom_slots < 128u
+                   ? usable_reg_spills + frame_headroom_slots
+                   : 128u)
+            : usable_reg_spills;
+    uint32_t peak_spills = 0u;
+    uint16_t tmp_spills[128]{};
+    for (uint32_t occ = 0u; occ < resume_occ_count_; ++occ) {
+      uint32_t cnt = 0u;
+      uint32_t slots = 0u;
+      uint32_t rcnt = 0u;
+      const LiveSet cur_occ_live = occ_live_at(occ);
+      for (uint32_t v = 0u; v < total_vars; ++v) {
+        if (!cur_occ_live.test(v)) continue;
+        // Immutable entry callee-saved register params (in_x19..in_x30, in_v8..in_v15) are
+        // reloaded from the read-only saved-register area on every resume before switch(resume_pc).
+        if (v >= vis && v < f.param_count) {
+          if (def_cnt[v] != 0u) return false;
+          continue;
+        }
+        const CType& vt = (v < f.param_count) ? f.params[v].type : f.locals[v - f.param_count].type;
+        const bool is_128 = is_spillable_128_int(vt);
+        if (!is_spillable(vt) && !is_128) return false;
+        if (resume_remat_expr_[v]) {
+          if (rcnt >= 16u) return false;
+          resume_occs_[occ].remat_vars[rcnt++] = static_cast<uint16_t>(v);
+          continue;
+        }
+        const uint32_t sw = (is_128 && !(resume_u128_narrow_ && resume_u128_narrow_[v])) ? 2u : 1u;
+        if (slots + sw > max_spill_slots || cnt >= 128u) return false;
+        tmp_spills[cnt++] = static_cast<uint16_t>(v);
+        // X20 already carries this exact GP value across the call.
+        if (resume_occs_[occ].receiver_var_plus_one != v + 1u) slots += sw;
+      }
+      if (cnt) {
+        resume_occs_[occ].spill_vars = hex::arena_alloc_zeroed<uint16_t>(scratch, cnt);
+        if (!resume_occs_[occ].spill_vars) return false;
+        for (uint32_t si = 0u; si < cnt; ++si) resume_occs_[occ].spill_vars[si] = tmp_spills[si];
+      }
+      if (slots > peak_spills) peak_spills = slots;
+      resume_occs_[occ].spill_cnt = static_cast<uint8_t>(cnt);
+      resume_occs_[occ].remat_cnt = static_cast<uint8_t>(rcnt);
+    }
+    if (f.resume_allocated_error && peak_spills) return false;
+    resume_extra_spill_bytes_ = 0u;
+    // These registers belong to the machine call, not to C temporaries.
+    if (f.resume_error_slot) {
+      if (peak_spills || !opts_.forward_joined_result) return false;
+      uint32_t clears = 0u, handlers = 0u, receivers = 0u;
+      for (uint32_t i = 0u; i < f.resume_count; ++i) {
+        const auto& site = f.resume_sites[i];
+        if (site.clear_error_slot) ++clears;
+        if (site.error_arg_slot) {
+          if (site.extra_gp_mask & 1u) return false;
+          ++handlers;
+        }
+        if (site.receiver_slot) ++receivers;
+      }
+      if (clears != 1u || handlers != 1u || receivers != 2u) return false;
+    }
+    // #10016, test_preserved_error_carrier. The second GP slot holds
+    // the live error register between the two callbacks. A second spill
+    // would overwrite X21 before the next call.
+    if (f.resume_preserve_x21 &&
+        (peak_spills > 1u || f.resume_pair_count != 1u || f.resume_pairs[0][1] != 21u ||
+         f.resume_error_slot || f.resume_receiver_slot || f.resume_fp_pair_count ||
+         f.arm64_stack_saved_gp || f.arm64_stack_saved_fp)) return false;
+    resume_use_fp_spills_ = (usable_fp_spills > 0u && peak_spills > usable_gp_spills);
+    const uint32_t active_reg_spills = resume_use_fp_spills_ ? usable_reg_spills : usable_gp_spills;
+    if (peak_spills > active_reg_spills) {
+      const uint32_t extra_slots = peak_spills - active_reg_spills;
+      resume_extra_spill_bytes_ = ((extra_slots + 1u) / 2u) * 16u;
+    }
+    if (f.resume_bytes <= 4080u) {
+      if (f.resume_bytes + resume_extra_spill_bytes_ > 4080u) return false;
+    } else if (f.resume_bytes + resume_extra_spill_bytes_ > 65520u) {
+      return false;
+    }
+    // #10016: DAG-shared CStmt* nodes (from structural tail-duplication) can be
+    // emitted more than once. Count every emitted occurrence in forward order so
+    // each emitted call gets a strictly unique hex_resume_<id> continuation label.
+    constexpr uint32_t kMaxResumeEmits = 2048u;
+    resume_emit_is_tail_ = hex::arena_alloc_zeroed<bool>(scratch, kMaxResumeEmits);
+    if (!resume_emit_is_tail_) return false;
+    if (carrier || f.resume_mixed_receiver) {
+      resume_emit_capture_ = hex::arena_alloc_zeroed<uint8_t>(scratch, kMaxResumeEmits);
+      if (!resume_emit_capture_) return false;
+    }
+    resume_emit_total_ = 0u;
+    resume_emit_seq_ = 0u;
+    uint32_t count_budget = 65536u;
+    auto count_emits = [&](auto& self, const CStmt* s, uint32_t depth) -> bool {
+      if (!s) return true;
+      if (!count_budget || depth > kMaxAstDepth) return false;
+      --count_budget;
+      switch (s->kind) {
+        case CSTMT_BLOCK:
+          for (uint32_t i = 0u; i < s->stmt_count; ++i)
+            if (!self(self, s->stmts[i], depth + 1u)) return false;
+          return true;
+        case CSTMT_IF:
+          return self(self, s->body, depth + 1u) && self(self, s->else_body, depth + 1u);
+        case CSTMT_DO_WHILE:
+        case CSTMT_WHILE:
+        case CSTMT_FOR:
+        case CSTMT_LABEL:
+          return self(self, s->body, depth + 1u);
+        case CSTMT_RETURN:
+        case CSTMT_EXPR:
+        case CSTMT_ASSIGN: {
+          const auto* rhs = (s->kind == CSTMT_ASSIGN) ? s->rhs : s->expr;
+          if (const auto* call = unwrap_resume_call(rhs)) {
+            const auto id = resume_id(call);
+            if (s->kind == CSTMT_RETURN && (!id || !f.resume_sites[id - 1u].is_tail)) return true;
+            if (resume_emit_total_ >= kMaxResumeEmits) return false;
+            resume_emit_is_tail_[resume_emit_total_] = id && f.resume_sites[id - 1u].is_tail;
+            if ((carrier || f.resume_mixed_receiver) && id) {
+              const auto& site = f.resume_sites[id - 1u];
+              resume_emit_capture_[resume_emit_total_] = site.publish_error ? 2u :
+                  (site.capture_error ? 1u : 0u);
+            }
+            ++resume_emit_total_;
+          }
+          return true;
+        }
+        default:
+          return true;
+      }
+    };
+    if (!count_emits(count_emits, f.body, 0u) || !resume_emit_total_) return false;
+    return true;
+  }
+
+  bool plan_resumes(const CFuncAst& f) {
+    if (f.resume_x8_general) return plan_resumes_x8_general(f);
+    if (!f.resume_count || f.resume_count > 32u || f.local_count + f.param_count > 64u ||
+        f.resume_bytes < 48u || f.resume_bytes > 512u || f.resume_bytes % 16u ||
+        f.arm64_stack_saved_gp != ((3u << 19) | (3u << 29)) || f.arm64_stack_saved_fp ||
+        f.param_count < 5u || f.param_count > 12u || !opts_.emit_decls_at_top ||
+        !is_gp_int(f.ret_type) || f.ret_type.width_bits != 64u || f.degraded_to_goto)
+      return false;
+    for (uint32_t j = 0; j < f.param_count; ++j) {
+      const auto& t = f.params[j].type;
+      if ((!is_gp_int(t) || t.width_bits != 64u) && !is_data_ptr(t)) return false;
+    }
+    for (uint32_t j = 0; j < f.local_count; ++j)
+      if (f.locals[j].init) return false;
+    auto bit = [&](const CExpr* e) -> uint64_t {
+      if (!e || e->kind != CEXPR_VAR) return 0;
+      for (uint32_t j = 0; j < f.param_count; ++j)
+        if (e->text == f.params[j].name) return 1ULL << j;
+      for (uint32_t j = 0; j < f.local_count; ++j)
+        if (e->text == f.locals[j].name) return 1ULL << (f.param_count + j);
+      return 0;
+    };
+    uint32_t budget = 65536u;
+    auto reads = [&](auto& self, const CExpr* e, uint64_t& live, uint32_t depth) -> bool {
+      if (!e) return true;
+      if (!budget || depth > 96u || resume_id(e)) return false;
+      --budget;
+      live |= bit(e);
+      if (!self(self, e->lhs, live, depth + 1u) || !self(self, e->rhs, live, depth + 1u) ||
+          !self(self, e->third, live, depth + 1u)) return false;
+      for (uint32_t i = 0u; i < e->arg_count; ++i)
+        if (!self(self, e->args[i], live, depth + 1u)) return false;
+      return true;
+    };
+    uint32_t seen = 0u, writes = 0u;
+    auto scan = [&](auto& self, const CStmt* s, uint64_t& live, uint32_t depth, bool loop) -> bool {
+      if (!s) return true;
+      if (!budget || depth > 96u) return false;
+      --budget;
+      switch (s->kind) {
+        case CSTMT_BLOCK:
+          for (uint32_t i = s->stmt_count; i; --i)
+            if (!self(self, s->stmts[i-1u], live, depth + 1u, loop)) return false;
+          return true;
+        case CSTMT_IF: {
+          uint64_t alt = live;
+          if (!self(self, s->body, live, depth + 1u, loop) ||
+              !self(self, s->else_body, alt, depth + 1u, loop)) return false;
+          live |= alt;
+          return reads(reads, s->cond, live, 0u);
+        }
+        case CSTMT_DO_WHILE:
+          return reads(reads, s->cond, live, 0u) && self(self, s->body, live, depth + 1u, true);
+        case CSTMT_RETURN:
+          live = 0u;
+          return s->expr && reads(reads, s->expr, live, 0u);
+        case CSTMT_EXPR:
+        case CSTMT_ASSIGN: break;
+        default: return false;
+      }
+      const auto* lhs = s->kind == CSTMT_ASSIGN ? s->expr : nullptr;
+      const auto* rhs = lhs ? s->rhs : s->expr;
+      if (lhs && s->assign_op == CASSIGN_EQ && bit(lhs)) live &= ~bit(lhs);
+      else if (!reads(reads, lhs, live, 0u)) return false;
+      if (s->resume_write) {
+        if (!bit(lhs) || s->assign_op != CASSIGN_EQ || resume_id(rhs) ||
+            (!is_data_ptr(lhs->type) && !is_gp_int(lhs->type))) return false;
+        ++writes;
+      }
+      const auto id = resume_id(rhs);
+      if (!id) return reads(reads, rhs, live, 0u);
+      const auto mask = 1u << (id - 1u);
+      if (loop || (seen & mask) || (lhs && (!bit(lhs) || s->assign_op != CASSIGN_EQ)) ||
+          (lhs && !is_data_ptr(lhs->type) && !is_gp_int(lhs->type))) return false;
+      seen |= mask;
+      const auto& site = f.resume_sites[id - 1u];
+      if (site.indirect != (rhs->lhs != nullptr) || (!site.indirect && rhs->text.empty()) ||
+          rhs->arg_count > 8u || site.result_offset >= f.resume_bytes - 32u) return false;
+      if (live & ~1ULL) {
+        if (!site.indirect || !rhs->arg_count || (live & ~1ULL) != bit(rhs->args[0])) return false;
+        resume_local_[id - 1u] = rhs->args[0];
+      }
+      for (uint32_t i = 0u; i < rhs->arg_count; ++i) {
+        const auto* arg = rhs->args[i];
+        if (!arg || (!is_data_ptr(arg->type) && (!is_gp_int(arg->type) || arg->type.width_bits != 64u)) ||
+            !reads(reads, arg, live, 0u)) return false;
+      }
+      return reads(reads, rhs->lhs, live, 0u);
+    };
+    uint64_t live = 0u;
+    return scan(scan, f.body, live, 0u, false) && writes == f.resume_write_count &&
+           seen == (0xffffffffu >> (32u - f.resume_count));
+  }
+
+  uint32_t resume_id(const CExpr* e) const {
+    if (e && e->kind == CEXPR_CALL && cur_func_ && cur_func_->resume_sites)
+      for (uint32_t j = 0; j < cur_func_->resume_count; ++j)
+        if (cur_func_->resume_sites[j].call == e) return j + 1u;
+    return 0u;
+  }
+
+  // #10016, test_resumable_frame_cast_call. Unwrap one or more scalar/pointer
+  // CEXPR_CAST nodes directly wrapping a resumable CEXPR_CALL (e.g.
+  // `v125 = ((void*)sub_...(v124));`), returning the inner CEXPR_CALL or nullptr.
+  const CExpr* unwrap_resume_call(const CExpr* e) const {
+    uint32_t depth = 0u;
+    while (e && e->kind == CEXPR_CAST && depth < 8u) {
+      if (!e->lhs) return nullptr;
+      e = e->lhs;
+      ++depth;
+    }
+    return resume_id(e) ? e : nullptr;
+  }
+
+  // X0..X7, X8, target, continuation, X20 and Q0..Q7 occupy 224
+  // bytes only while the private C body is active. The selected BLR
+  // runs at the original SP. Its return PC encodes the continuation.
+  void emit_resume_entry(const CFuncAst& f, hex::StringView name) {
+    if (f.resume_x8_general) {
+      const uint32_t extra = resume_extra_spill_bytes_;
+      emit_c("#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+             "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+      // #10016 (2029, 3654), test_saved_double_results. Host Clang
+      // rejects ARM-only inline constraints. Use the same external C
+      // ABI as the resume thunk. The ABI fixes the operand order in
+      // D0/D1, including the priority of distinct NaN payloads.
+      if (opts_.joined_d_count) {
+        ordered_add_name_ = private_name("hex_ordered_add_", name);
+        emit_c("extern double "); emit_sv(ordered_add_name_); emit_c("(double, double);\n");
+        emit_c("__asm__(\".text\\n.p2align 2\\n\" HEX_A64_SYMBOL(");
+        emit_sv(ordered_add_name_);
+        emit_c(") \":\\nfadd d0,d0,d1\\nret\\n\");\n");
+      }
+      emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+      emit_sv(name);
+      emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
+      emit_sv(name);
+      emit_c(") \":\\n.cfi_startproc\\n\"\n");
+      if (extra > 0u) {
+        emit_c("        \"sub sp, sp, #"); emit_u64_dec(extra);
+        emit_c("\\n.cfi_def_cfa_offset "); emit_u64_dec(extra); emit_c("\\n\"\n");
+      }
+      emit_c("        \"stp x29, x30, [sp,#-16]!\\n.cfi_def_cfa_offset ");
+      emit_u64_dec(extra + 16u);
+      emit_c("\\n.cfi_offset x29, -"); emit_u64_dec(extra + 16u);
+      emit_c("\\n.cfi_offset x30, -"); emit_u64_dec(extra + 8u);
+      emit_c("\\n\"\n        \"mov x29, sp\\n.cfi_def_cfa_register x29\\n");
+      const uint32_t body_sub = f.resume_bytes - 16u;
+      if (body_sub <= 4080u) {
+        emit_c("sub sp, sp, #"); emit_u64_dec(body_sub); emit_c("\\n\"\n");
+      } else {
+        const uint32_t hi = body_sub & ~0xfffu;
+        const uint32_t lo = body_sub & 0xfffu;
+        emit_c("sub sp, sp, #"); emit_u64_dec(hi); emit_c("\\n");
+        if (lo) { emit_c("sub sp, sp, #"); emit_u64_dec(lo); emit_c("\\n"); }
+        emit_c("\"\n");
+      }
+      for (uint32_t p = 0u; p < f.resume_fp_pair_count; ++p) {
+        const uint32_t a = f.resume_fp_pairs[p][0], b = f.resume_fp_pairs[p][1];
+        const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_fp_pair_offs[p];
+        emit_c("        \"stp d"); emit_u64_dec(a); emit_c(", d"); emit_u64_dec(b);
+        emit_c(", [x29,#-"); emit_u64_dec(fp_neg); emit_c("]\\n.cfi_offset d");
+        emit_u64_dec(a); emit_c(", -"); emit_u64_dec(extra + fp_neg + 16u);
+        emit_c("\\n.cfi_offset d"); emit_u64_dec(b); emit_c(", -"); emit_u64_dec(extra + fp_neg + 8u);
+        emit_c("\\n\"\n");
+      }
+      for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
+        const uint32_t a = f.resume_pairs[p][0], b = f.resume_pairs[p][1];
+        const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_pair_offs[p];
+        if (f.resume_mixed_receiver && !p) {
+          emit_c("        \"str d8,[x29,#-"); emit_u64_dec(fp_neg);
+          emit_c("]\\n.cfi_offset d8, -"); emit_u64_dec(extra + fp_neg + 16u);
+          emit_c("\\nstr x28,[x29,#-"); emit_u64_dec(fp_neg - 8u);
+          emit_c("]\\n.cfi_offset x28, -"); emit_u64_dec(extra + fp_neg + 8u);
+          emit_c("\\nmov x28,x21\\n\"\n");
+          continue;
+        }
+        if (f.resume_dual_error && !p) {
+          emit_c("        \"str x"); emit_u64_dec(a); emit_c(",[x29,#-"); emit_u64_dec(fp_neg);
+          emit_c("]\\n.cfi_offset x"); emit_u64_dec(a); emit_c(", -");
+          emit_u64_dec(extra + fp_neg + 16u); emit_c("\\n\"\n");
+          continue;
+        }
+        if (f.resume_split_base_save && !p) {
+          emit_c("        \"str x"); emit_u64_dec(a); emit_c(",[x29,#-");
+          emit_u64_dec(fp_neg); emit_c("]\\n.cfi_offset x");
+          emit_u64_dec(a); emit_c(", -"); emit_u64_dec(extra + fp_neg + 16u);
+          emit_c("\\nstr x21,[sp]\\n.cfi_offset x21, -");
+          emit_u64_dec(extra + f.resume_bytes); emit_c("\\n\"\n");
+          continue;
+        }
+        if (f.resume_allocated_error) {
+          emit_c("        \"str x19,[x29,#-16]\\n.cfi_offset x19, -32\\n\"\n");
+          continue;
+        }
+        emit_c("        \"stp x"); emit_u64_dec(a); emit_c(", x"); emit_u64_dec(b);
+        emit_c(", [x29,#-"); emit_u64_dec(fp_neg); emit_c("]\\n.cfi_offset x");
+        emit_u64_dec(a); emit_c(", -"); emit_u64_dec(extra + fp_neg + 16u);
+        emit_c("\\n.cfi_offset x"); emit_u64_dec(b); emit_c(", -"); emit_u64_dec(extra + fp_neg + 8u);
+        emit_c("\\n\"\n");
+      }
+      const uint32_t slot = f.resume_error_carrier_slot;
+      const uint32_t carrier = slot ? f.resume_pairs[(slot - 12u) / 2u][slot % 2u] : 0u;
+      if (carrier) {
+        emit_c("        \"mov x"); emit_u64_dec(carrier); emit_c(",x21\\n\"\n");
+      }
+      const uint32_t bank_bytes =
+          304u + (resume_use_fp_spills_ ? static_cast<uint32_t>(f.resume_fp_pair_count) * 16u : 0u);
+      emit_c("        \"mov x9, #0\\n\"\n        \"1: sub sp, sp, #");
+      emit_u64_dec(bank_bytes);
+      emit_c("\\nstp x0,x1,[sp]\\nstp x2,x3,[sp,#16]\\n\"\n"
+             "        \"stp x4,x5,[sp,#32]\\nstp x6,x7,[sp,#48]\\nstp x8,xzr,[sp,#64]\\n\"\n");
+      if (f.resume_record_q_offset) emit_c("        \"stp x20,x21,[sp,#96]\\n\"\n");
+      if (f.resume_outgoing_error) emit_c("        \"str x20,[sp,#112]\\n\"\n");
+      if (f.resume_bank_receiver) emit_c("        \"stp xzr,x20,[sp,#80]\\n\"\n");
+      else emit_c((carrier || f.resume_physical_error) ? "        \"stp xzr,x21,[sp,#80]\\n\"\n"
+                     : "        \"stp xzr,xzr,[sp,#80]\\n\"\n");
+      for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
+        emit_c("        \"stp x"); emit_u64_dec(f.resume_pairs[p][0]);
+        emit_c(",x"); emit_u64_dec(f.resume_pairs[p][1]);
+        emit_c(",[sp,#"); emit_u64_dec(96u + p * 16u); emit_c("]\\n\"\n");
+      }
+      if (resume_use_fp_spills_) {
+        emit_c(R"asm(        "stp q0,q1,[sp,#176]\nstp q2,q3,[sp,#208]\n"
+        "stp q4,q5,[sp,#240]\nstp q6,q7,[sp,#272]\n"
+)asm");
+        for (uint32_t p = 0u; p < f.resume_fp_pair_count; ++p) {
+          emit_c("        \"stp d"); emit_u64_dec(f.resume_fp_pairs[p][0]);
+          emit_c(",d"); emit_u64_dec(f.resume_fp_pairs[p][1]);
+          emit_c(",[sp,#"); emit_u64_dec(304u + p * 16u); emit_c("]\\n\"\n");
+        }
+        emit_c("        \"mov x0,sp\\nadd x1,sp,#");
+        emit_u64_dec(bank_bytes);
+        emit_c("\\nmov x2,x9\\nbl \" HEX_A64_SYMBOL(");
+      } else {
+        emit_c(R"asm(        "stp q0,q1,[sp,#176]\nstp q2,q3,[sp,#208]\n"
+        "stp q4,q5,[sp,#240]\nstp q6,q7,[sp,#272]\n"
+        "mov x0,sp\nadd x1,sp,#304\nmov x2,x9\nbl " HEX_A64_SYMBOL()asm");
+      }
+      emit_sv(body_name_);
+      emit_c(R"asm() "\n"
+        "ldr x12,[sp,#80]\ncbz x12,2f\nldp x0,x1,[sp]\nldp x2,x3,[sp,#16]\n"
+        "ldp x4,x5,[sp,#32]\nldp x6,x7,[sp,#48]\nldp x8,x16,[sp,#64]\n"
+)asm");
+      if (carrier && !f.resume_bank_receiver) emit_c("        \"ldr x21,[sp,#88]\\n\"\n");
+      for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
+        emit_c("        \"ldp x"); emit_u64_dec(f.resume_pairs[p][0]);
+        emit_c(",x"); emit_u64_dec(f.resume_pairs[p][1]);
+        emit_c(",[sp,#"); emit_u64_dec(96u + p * 16u); emit_c("]\\n\"\n");
+      }
+      if (resume_use_fp_spills_) {
+        emit_c(R"asm(        "ldp q0,q1,[sp,#176]\nldp q2,q3,[sp,#208]\n"
+        "ldp q4,q5,[sp,#240]\nldp q6,q7,[sp,#272]\n"
+)asm");
+        for (uint32_t p = 0u; p < f.resume_fp_pair_count; ++p) {
+          emit_c("        \"ldp d"); emit_u64_dec(f.resume_fp_pairs[p][0]);
+          emit_c(",d"); emit_u64_dec(f.resume_fp_pairs[p][1]);
+          emit_c(",[sp,#"); emit_u64_dec(304u + p * 16u); emit_c("]\\n\"\n");
+        }
+        emit_c("        \"add sp,sp,#");
+        emit_u64_dec(bank_bytes);
+        emit_c("\\n\"\n");
+      } else {
+        emit_c(R"asm(        "ldp q0,q1,[sp,#176]\nldp q2,q3,[sp,#208]\n"
+        "ldp q4,q5,[sp,#240]\nldp q6,q7,[sp,#272]\nadd sp,sp,#304\n"
+)asm");
+      }
+      for (uint32_t j = 1u; j <= resume_emit_total_; ++j) {
+        emit_c("        \"cmp x12,#"); emit_u64_dec(j);
+        if (resume_emit_is_tail_[j - 1u]) {
+          emit_c("\\nb.ne 3f\\n\"\n");
+          for (uint32_t p = 0u; p < f.resume_fp_pair_count; ++p) {
+            const uint32_t a = f.resume_fp_pairs[p][0], b = f.resume_fp_pairs[p][1];
+            const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_fp_pair_offs[p];
+            emit_c("        \"ldp d"); emit_u64_dec(a); emit_c(",d"); emit_u64_dec(b);
+            emit_c(",[x29,#-"); emit_u64_dec(fp_neg); emit_c("]\\n\"\n");
+          }
+          for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
+            const uint32_t a = f.resume_pairs[p][0], b = f.resume_pairs[p][1];
+            const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_pair_offs[p];
+            emit_c("        \"ldp x"); emit_u64_dec(a); emit_c(",x"); emit_u64_dec(b);
+            emit_c(",[x29,#-"); emit_u64_dec(fp_neg); emit_c("]\\n\"\n");
+          }
+          if (extra > 0u) {
+            emit_c("        \"mov sp,x29\\nldp x29,x30,[sp],#16\\nadd sp, sp, #");
+            emit_u64_dec(extra);
+            emit_c("\\nbr x16\\n3:\\n\"\n");
+          } else {
+            emit_c("        \"mov sp,x29\\nldp x29,x30,[sp],#16\\nbr x16\\n3:\\n\"\n");
+          }
+        } else {
+          emit_c("\\nb.ne 3f\\n");
+          if (f.resume_mixed_receiver && resume_emit_capture_[j - 1u]) {
+            emit_c("blr x16\\nldr x28,[sp,#8]\\n");
+          } else if ((f.resume_outgoing_error && resume_emit_capture_[j - 1u]) ||
+                     (carrier && (resume_emit_capture_[j - 1u] == 2u ||
+                         (f.resume_allocated_error && resume_emit_capture_[j - 1u])))) {
+            emit_c("mov x19,x0\\nmov x21,x0\\nblr x16\\n");
+          } else if (carrier && resume_emit_capture_[j - 1u]) {
+            emit_c("mov x21,x"); emit_u64_dec(carrier);
+            emit_c("\\nblr x16\\nmov x"); emit_u64_dec(carrier); emit_c(",x21\\n");
+          } else {
+            emit_c("blr x16\\n");
+          }
+          emit_c("mov x9,#"); emit_u64_dec(j);
+          emit_c("\\nb 1b\\n3:\\n\"\n");
+        }
+      }
+      if (opts_.forward_joined_result) {
+        // #10016, test_scaled_call_result. Keep only the helper's
+        // computed S0. Restore all other results from the final BL.
+        if (opts_.forward_joined_result_keep_s0) {
+          emit_c("        \"brk #0\\n2: ldp x0,x1,[sp]\\nldr q1,[sp,#192]\\n"
+                 "ldp q2,q3,[sp,#208]\\nfmov s0,s0\\n\"\n");
+        } else if (opts_.forward_joined_result_keep_x0) {
+          emit_c("        \"brk #0\\n2: ldr x1,[sp,#8]\\nldp q0,q1,[sp,#176]\\n"
+                 "ldp q2,q3,[sp,#208]\\n\"\n");
+        } else {
+          emit_c("        \"brk #0\\n2: ldp x0,x1,[sp]\\nldp q0,q1,[sp,#176]\\n"
+                 "ldp q2,q3,[sp,#208]\\n\"\n");
+        }
+      } else {
+        emit_c("        \"brk #0\\n2:\\n\"\n");
+      }
+      // #10016, test_receiver_record_tail. The indirect receiver
+      // thunk has no computation after BLR. Also preserve the wider Swift
+      // result lanes across the final private-body invocation.
+      if (opts_.forward_joined_result && f.resume_count == 1u &&
+          f.resume_sites[0].indirect_target_is_x8 && f.resume_sites[0].x20_expr) {
+        emit_c("        \"ldp x2,x3,[sp,#16]\\nldp x4,x5,[sp,#32]\\nldp x6,x7,[sp,#48]\\n"
+               "ldr x8,[sp,#64]\\nldp q4,q5,[sp,#240]\\nldp q6,q7,[sp,#272]\\n\"\n");
+      }
+      // #10016, test_joined_stack_s_pair. LDP S has a signed scaled
+      // offset too short to span the bank. Use two zero-extending LDRs.
+      if (opts_.joined_s_pair_offset) {
+        emit_c("        \"ldr s0,[sp,#");
+        emit_u64_dec(bank_bytes + opts_.joined_s_pair_offset);
+        emit_c("]\\nldr s1,[sp,#");
+        emit_u64_dec(bank_bytes + opts_.joined_s_pair_offset + 4u);
+        emit_c("]\\n\"\n");
+      }
+      // #10016, test_resume_conditional_self_bank. After BL self the
+      // outer stub will save these registers again. Keep the scalar GP
+      // result in X0 and restore the inner bank before releasing it,
+      // otherwise the private C body's arguments leak into later calls.
+      if ((f.resume_recursive_gp || f.resume_record_q_offset || f.resume_dual_error || f.resume_mixed_receiver) && !opts_.forward_joined_result) {
+        emit_c("        \"ldr x1,[sp,#8]\\nldp x2,x3,[sp,#16]\\nldp x4,x5,[sp,#32]\\n"
+               "ldp x6,x7,[sp,#48]\\nldr x8,[sp,#64]\\n\"\n"
+               "        \"ldp q0,q1,[sp,#176]\\nldp q2,q3,[sp,#208]\\n"
+               "ldp q4,q5,[sp,#240]\\nldp q6,q7,[sp,#272]\\n\"\n");
+      }
+      if (carrier) {
+        emit_c("        \"mov x21,x"); emit_u64_dec(carrier); emit_c("\\n\"\n");
+      }
+      if (f.resume_record_q_offset) {
+        // Preserve the BL result on error. On success X8 and Q0 hold the
+        // same local fields that the C body just copied to the receiver.
+        emit_c("        \"cbnz x21,4f\\nldr x8,[sp,#");
+        emit_u64_dec(bank_bytes + f.resume_record_q_offset - 8u);
+        emit_c("]\\nldr q0,[sp,#");
+        emit_u64_dec(bank_bytes + f.resume_record_q_offset);
+        emit_c("]\\n4:\\n\"\n");
+      }
+      // #10016, test_resume_saved_second_result. The stack here still
+      // includes the register bank. Reload only on the final return path.
+      if (f.resume_result_x1_offset) {
+        emit_c("        \"ldr x1,[sp,#");
+        emit_u64_dec(bank_bytes + f.resume_result_x1_offset);
+        emit_c("]\\n\"\n");
+      }
+      for (uint32_t p = 0u; p < f.resume_fp_pair_count; ++p) {
+        const uint32_t a = f.resume_fp_pairs[p][0], b = f.resume_fp_pairs[p][1];
+        const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_fp_pair_offs[p];
+        emit_c("        \"ldp d"); emit_u64_dec(a); emit_c(",d"); emit_u64_dec(b);
+        emit_c(",[x29,#-"); emit_u64_dec(fp_neg); emit_c("]\\n.cfi_restore d");
+        emit_u64_dec(a); emit_c("\\n.cfi_restore d"); emit_u64_dec(b); emit_c("\\n\"\n");
+      }
+      for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
+        const uint32_t a = f.resume_pairs[p][0], b = f.resume_pairs[p][1];
+        const uint32_t fp_neg = (f.resume_bytes - 16u) - f.resume_pair_offs[p];
+        if (f.resume_mixed_receiver && !p) {
+          emit_c("        \"mov x21,x28\\nldr x28,[x29,#-"); emit_u64_dec(fp_neg - 8u);
+          emit_c("]\\n.cfi_restore x28\\nldr d8,[x29,#-"); emit_u64_dec(fp_neg);
+          emit_c("]\\n.cfi_restore d8\\n\"\n");
+          continue;
+        }
+        if (f.resume_dual_error && !p) {
+          emit_c("        \"ldr x"); emit_u64_dec(a); emit_c(",[x29,#-"); emit_u64_dec(fp_neg);
+          emit_c("]\\n.cfi_restore x"); emit_u64_dec(a); emit_c("\\n\"\n");
+          continue;
+        }
+        if (f.resume_split_base_save && !p) {
+          emit_c("        \"ldr x"); emit_u64_dec(a); emit_c(",[x29,#-");
+          emit_u64_dec(fp_neg); emit_c("]\\n.cfi_restore x");
+          emit_u64_dec(a); emit_c("\\nldr x21,[x29,#-"); emit_u64_dec(f.resume_bytes - 16u);
+          emit_c("]\\n.cfi_restore x21\\n\"\n");
+          continue;
+        }
+        if (f.resume_allocated_error) {
+          emit_c("        \"ldr x19,[x29,#-16]\\n.cfi_restore x19\\n\"\n");
+          continue;
+        }
+        emit_c("        \"ldp x"); emit_u64_dec(a); emit_c(",x"); emit_u64_dec(b);
+        emit_c(",[x29,#-"); emit_u64_dec(fp_neg); emit_c("]\\n.cfi_restore x");
+        emit_u64_dec(a); emit_c("\\n.cfi_restore x"); emit_u64_dec(b); emit_c("\\n\"\n");
+      }
+      if (extra > 0u) {
+        emit_c("        \"mov sp,x29\\n.cfi_def_cfa_register sp\\nldp x29,x30,[sp],#16\\n.cfi_def_cfa_offset ");
+        emit_u64_dec(extra);
+        emit_c("\\n.cfi_restore x29\\n.cfi_restore x30\\nadd sp, sp, #");
+        emit_u64_dec(extra);
+        emit_c("\\n.cfi_def_cfa_offset 0\\nret\\n.cfi_endproc\\n\");\n");
+      } else {
+        emit_c(R"asm(        "mov sp,x29\n.cfi_def_cfa_register sp\nldp x29,x30,[sp],#16\n.cfi_def_cfa_offset 0\n"
+        ".cfi_restore x29\n.cfi_restore x30\nret\n.cfi_endproc\n");
+)asm");
+      }
+      return;
+    }
+    emit_c("#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+           "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+    emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(R"asm() ":\n.cfi_startproc\n"
+        "stp x29, x30, [sp,#-16]!\n.cfi_def_cfa_offset 16\n.cfi_offset x29, -16\n.cfi_offset x30, -8\n"
+        "mov x29, sp\n.cfi_def_cfa_register x29\nsub sp, sp, #)asm");
+    emit_u64_dec(f.resume_bytes - 16u);
+    emit_c(R"asm(\n"
+        "stp x20, x19, [x29,#-16]\n.cfi_offset x20, -32\n.cfi_offset x19, -24\n"
+        "mov x19, x0\nmov x9, #0\n"
+        "1: sub sp, sp, #224\nstp x0,x1,[sp]\nstp x2,x3,[sp,#16]\n"
+        "stp x4,x5,[sp,#32]\nstp x6,x7,[sp,#48]\nstp x8,xzr,[sp,#64]\n"
+        "stp xzr,x20,[sp,#80]\nstp q0,q1,[sp,#96]\nstp q2,q3,[sp,#128]\n"
+        "stp q4,q5,[sp,#160]\nstp q6,q7,[sp,#192]\n"
+        "mov x0,sp\nadd x1,sp,#224\nmov x2,x9\nmov x3,x19\nbl " HEX_A64_SYMBOL()asm");
+    emit_sv(body_name_);
+    emit_c(R"asm() "\n"
+        "ldr x12,[sp,#80]\ncbz x12,2f\nldp x0,x1,[sp]\nldp x2,x3,[sp,#16]\n"
+        "ldp x4,x5,[sp,#32]\nldp x6,x7,[sp,#48]\nldp x8,x16,[sp,#64]\nldr x20,[sp,#88]\n"
+        "ldp q0,q1,[sp,#96]\nldp q2,q3,[sp,#128]\nldp q4,q5,[sp,#160]\nldp q6,q7,[sp,#192]\n"
+        "add sp,sp,#224\n"
+)asm");
+    for (uint32_t j = 1u; j <= f.resume_count; ++j) {
+      emit_c("        \"cmp x12,#"); emit_u64_dec(j);
+      emit_c("\\nb.ne 3f\\nblr x16\\nmov x9,#"); emit_u64_dec(j);
+      emit_c("\\nb 1b\\n3:\\n\"\n");
+    }
+    emit_c(R"asm(        "brk #0\n2: ldp x20,x19,[x29,#-16]\n.cfi_restore x19\n.cfi_restore x20\n"
+        "mov sp,x29\n.cfi_def_cfa_register sp\nldp x29,x30,[sp],#16\n.cfi_def_cfa_offset 0\n"
+        ".cfi_restore x29\n.cfi_restore x30\nret\n.cfi_endproc\n");
+)asm");
+  }
+
+  void emit_resume_locals(const CFuncAst& f) {
+    if (f.resume_x8_general) {
+      uint32_t saved_off[31]{};
+      saved_off[29] = f.resume_bytes - 16u;
+      saved_off[30] = f.resume_bytes - 8u;
+      for (uint32_t p = 0u; p < f.resume_pair_count; ++p) {
+        saved_off[f.resume_pairs[p][0]] = f.resume_pair_offs[p];
+        saved_off[f.resume_pairs[p][1]] =
+            f.resume_split_base_save && !p ? 0u : f.resume_pair_offs[p] + 8u;
+      }
+      uint32_t saved_fp_off[8]{};
+      if (f.resume_mixed_receiver) {
+        saved_off[28] = f.resume_pair_offs[0] + 8u;
+        saved_fp_off[0] = f.resume_pair_offs[0];
+      }
+      for (uint32_t p = 0u; p < f.resume_fp_pair_count; ++p) {
+        saved_fp_off[f.resume_fp_pairs[p][0] - 8u] = f.resume_fp_pair_offs[p];
+        saved_fp_off[f.resume_fp_pairs[p][1] - 8u] = f.resume_fp_pair_offs[p] + 8u;
+      }
+      const uint32_t gp_count = static_cast<uint32_t>(__builtin_popcount(f.arm64_stack_saved_gp));
+      const uint32_t fp_count = static_cast<uint32_t>(__builtin_popcount(f.arm64_stack_saved_fp));
+      const uint32_t vis = f.param_count - gp_count - fp_count;
+      uint32_t reg_order[12]{};
+      uint32_t rc = 0u;
+      for (uint32_t r = 19u; r <= 30u; ++r)
+        if (f.arm64_stack_saved_gp & (1u << r)) reg_order[rc++] = r;
+      uint32_t fp_reg_order[8]{};
+      uint32_t frc = 0u;
+      for (uint32_t r = 8u; r <= 15u; ++r)
+        if (f.arm64_stack_saved_fp & (1u << (r - 8u))) fp_reg_order[frc++] = r;
+      uint32_t vis_gp_idx = 0u, vis_fp_idx = 0u;
+      for (uint32_t j = 0u; j < f.param_count; ++j) {
+        const auto& param = f.params[j];
+        if (j < vis) {
+          const bool is_fp = !param.type.ptr_depth &&
+              ((param.type.kind == CTYPE_FLOAT && (param.type.width_bits == 32u || param.type.width_bits == 64u)) ||
+               is_resume_vec64_type(param.type) || is_resume_vec128_type(param.type));
+          if (param.name == hex::StringView("in_x8", 5u)) {
+            emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
+            emit_c(" = ("); emit_type(param.type); emit_ch(')');
+            emit_sv(frame_out_); emit_c("[8];\n");
+          } else if (is_fp) {
+            const uint32_t bytes = is_resume_vec128_type(param.type) ? 16u
+                : (is_resume_vec64_type(param.type) ? 8u : (param.type.width_bits == 32u ? 4u : 8u));
+            emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
+            emit_c("; __builtin_memcpy(&"); emit_sv(param.name); emit_c(", &");
+            emit_sv(frame_out_); emit_ch('['); emit_u64_dec(22u + 2u * vis_fp_idx++); emit_c("], ");
+            emit_u64_dec(bytes); emit_c(");\n");
+          } else {
+            emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
+            emit_c(" = ("); emit_type(param.type); emit_ch(')');
+            emit_sv(frame_out_); emit_ch('['); emit_u64_dec(vis_gp_idx++); emit_c("];\n");
+          }
+        } else if (f.resume_outgoing_error && j < vis + gp_count && reg_order[j - vis] == 20u) {
+          emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
+          emit_c(" = ("); emit_type(param.type); emit_ch(')'); emit_sv(frame_out_); emit_c("[14];\n");
+        } else if (j < vis + gp_count) {
+          emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
+          const uint32_t reg = reg_order[j - vis];
+          emit_c(" = ("); emit_type(param.type);
+          if (f.resume_mixed_receiver && reg == 21u) {
+            emit_ch(')'); emit_sv(frame_out_); emit_c("[12];\n");
+          } else if (f.resume_record_q_offset && (reg == 20u || reg == 21u)) {
+            emit_ch(')'); emit_sv(frame_out_); emit_ch('['); emit_u64_dec(reg - 8u); emit_c("];\n");
+          } else if (f.resume_bank_receiver && reg == 20u) {
+            emit_ch(')'); emit_sv(frame_out_); emit_c("[11];\n");
+          } else if (f.resume_allocated_error && reg == 20u) {
+            emit_ch(')'); emit_sv(frame_out_); emit_c("[13];\n");
+          } else {
+            emit_c(")*(uint64_t *)(stack_frame + ");
+            emit_u64_dec(saved_off[reg]); emit_c(");\n");
+          }
+        } else {
+          emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
+          emit_c(" = *(double *)(stack_frame + ");
+          emit_u64_dec(saved_fp_off[fp_reg_order[j - vis - gp_count] - 8u]); emit_c(");\n");
+        }
+      }
+      resume_emit_seq_ = 0u;
+      emit_c("    switch ("); emit_sv(resume_pc_); emit_c(") {\n");
+      for (uint32_t j = 1u; j <= resume_emit_total_; ++j) {
+        if (resume_emit_is_tail_[j - 1u]) continue;
+        emit_c("    case "); emit_u64_dec(j);
+        emit_c(": goto hex_resume_"); emit_u64_dec(j); emit_c(";\n");
+      }
+      emit_c("    }\n");
+      for (uint32_t j = 0u; j < f.local_count; ++j) {
+        if (!f.locals[j].init) continue;
+        emit_c("    ");
+        emit_sv(f.locals[j].name);
+        emit_c(" = ");
+        const CExpr* init_e = unwrap_cast(f.locals[j].init, 0u);
+        emit_assigned_value(f.locals[j].type, init_e, 0u);
+        emit_c(";\n");
+      }
+      return;
+    }
+    const auto count = f.param_count - 4u;
+    const uint32_t saved[] = {24u, 32u, 16u, 8u};
+    for (uint32_t j = 0u; j < f.param_count; ++j) {
+      const auto& param = f.params[j];
+      emit_c("    "); emit_type(param.type); emit_ch(' '); emit_sv(param.name);
+      emit_c(" = ("); emit_type(param.type); emit_ch(')');
+      if (!j) emit_sv(resume_gp0_);
+      else if (j < count) {
+        emit_sv(frame_out_); emit_ch('['); emit_u64_dec(j); emit_ch(']');
+      } else {
+        emit_c("*(uint64_t *)(stack_frame + ");
+        emit_u64_dec(f.resume_bytes - saved[j - count]); emit_ch(')');
+      }
+      emit_c(";\n");
+    }
+    emit_c("    switch ("); emit_sv(resume_pc_); emit_c(") {\n");
+    for (uint32_t j = 1; j <= f.resume_count; ++j) {
+      emit_c("    case "); emit_u64_dec(j);
+      emit_c(": goto hex_resume_"); emit_u64_dec(j); emit_c(";\n");
+    }
+    emit_c("    }\n");
+  }
+
+  void emit_resume_call(const CStmt* stmt, const CExpr* e, const CExpr* raw_e, const CExpr* lhs, uint32_t id, uint32_t indent, uint32_t depth) {
+    const auto& site = cur_func_->resume_sites[id - 1u];
+    if (cur_func_->resume_x8_general) {
+      auto field = [&](uint32_t index) {
+        emit_sv(frame_out_); emit_ch('['); emit_u64_dec(index); emit_ch(']');
+      };
+      auto store = [&](uint32_t index) {
+        emit_indent(indent); field(index); emit_c(" = ");
+      };
+      if (site.receiver_slot) {
+        store(site.receiver_slot);
+        if (site.x20_expr) {
+          emit_c("(uint64_t)("); emit_expr(site.x20_expr, depth + 1u); emit_c(");\n");
+        } else {
+          emit_c("(uint64_t)(stack_frame + "); emit_u64_dec(site.receiver_offset); emit_c(");\n");
+        }
+      } else if (resume_x20_reserved_slot_ && !cur_func_->resume_error_slot && !site.keep_receiver) {
+        store(resume_x20_reserved_slot_);
+        emit_c("*(uint64_t *)(stack_frame + "); emit_u64_dec(resume_x20_saved_off_); emit_c(");\n");
+      }
+      if (site.temp_x21) {
+        store(11u); emit_c("(uint64_t)("); emit_expr(site.temp_x21, depth + 1u); emit_c(");\n");
+      }
+      if (site.clear_error_slot) { store(site.clear_error_slot); emit_c("0;\n"); }
+      if (site.error_arg_slot) { store(0u); field(site.error_arg_slot); emit_c(";\n"); }
+      const uint32_t gp_limit = site.gp_arg_count < e->arg_count ? site.gp_arg_count : e->arg_count;
+      for (uint32_t j = site.error_arg_slot ? 1u : 0u; j < gp_limit; ++j) {
+        store(j);
+        if (site.arg_u32_mask & (1u << j)) emit_c("(uint64_t)(uint32_t)(");
+        else emit_c("(uint64_t)(");
+        emit_expr(e->args[j], depth + 1u); emit_c(");\n");
+      }
+      for (uint32_t r = gp_limit; r < 8u; ++r) {
+        if (!(site.extra_gp_mask & (1u << r))) continue;
+        store(r);
+        if ((site.arg_u32_mask & (1u << r)) && site.extra_gp_exprs[r]->type.ptr_depth == 0u)
+          emit_c("(uint64_t)(uint32_t)(");
+        else emit_c("(uint64_t)(");
+        emit_expr(site.extra_gp_exprs[r], depth + 1u); emit_c(");\n");
+      }
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        if (!(site.vec_mask & (1u << r))) continue;
+        const auto* ve = site.vec_exprs[r];
+        const uint32_t bank_idx = 22u + 2u * r;
+        if (is_resume_vec128_type(ve->type)) {
+          emit_indent(indent); emit_c("{\n");
+          emit_indent(indent + 1u); emit_c("hex_vec128_t "); emit_sv(resume_tmp_);
+          emit_c(" = "); emit_expr(ve, depth + 1u); emit_c(";\n");
+          emit_indent(indent + 1u); emit_c("__builtin_memcpy(&"); field(bank_idx);
+          emit_c(", &"); emit_sv(resume_tmp_); emit_c(", 16);\n");
+          emit_indent(indent); emit_c("}\n");
+        } else if (is_resume_vec64_type(ve->type)) {
+          emit_indent(indent); emit_c("{\n");
+          emit_indent(indent + 1u); emit_c("hex_vec64_t "); emit_sv(resume_tmp_);
+          emit_c(" = "); emit_expr(ve, depth + 1u); emit_c(";\n");
+          emit_indent(indent + 1u); emit_c("__builtin_memcpy(&"); field(bank_idx);
+          emit_c(", &"); emit_sv(resume_tmp_); emit_c(", 8);\n");
+          emit_indent(indent + 1u); field(bank_idx + 1u); emit_c(" = 0;\n");
+          emit_indent(indent); emit_c("}\n");
+        } else if (ve->type.ptr_depth == 0u && ve->type.kind == CTYPE_FLOAT) {
+          const bool is_f32 = ve->type.width_bits == 32u;
+          emit_indent(indent); emit_c("{\n");
+          emit_indent(indent + 1u); emit_c(is_f32 ? "float " : "double ");
+          emit_sv(resume_tmp_); emit_c(" = "); emit_expr(ve, depth + 1u); emit_c(";\n");
+          emit_indent(indent + 1u); field(bank_idx); emit_c(" = 0;\n");
+          emit_indent(indent + 1u); field(bank_idx + 1u); emit_c(" = 0;\n");
+          emit_indent(indent + 1u); emit_c("__builtin_memcpy(&"); field(bank_idx);
+          emit_c(", &"); emit_sv(resume_tmp_); emit_c(is_f32 ? ", 4);\n" : ", 8);\n");
+          emit_indent(indent); emit_c("}\n");
+        } else if (ve->type.width_bits == 128u) {
+          emit_indent(indent); emit_c("{\n");
+          emit_indent(indent + 1u); emit_c("unsigned __int128 "); emit_sv(resume_tmp_);
+          emit_c(" = (unsigned __int128)("); emit_expr(ve, depth + 1u); emit_c(");\n");
+          emit_indent(indent + 1u); emit_c("__builtin_memcpy(&"); field(bank_idx);
+          emit_c(", &"); emit_sv(resume_tmp_); emit_c(", 16);\n");
+          emit_indent(indent); emit_c("}\n");
+        } else {
+          store(bank_idx);
+          if (ve->type.width_bits == 32u) emit_c("(uint64_t)(uint32_t)(");
+          else emit_c("(uint64_t)(");
+          emit_expr(ve, depth + 1u); emit_c(");\n");
+          store(bank_idx + 1u); emit_c("0;\n");
+        }
+      }
+      store(9u); emit_c("(uint64_t)(");
+      if (site.indirect) emit_expr(e->lhs, depth + 1u);
+      else if (e->lhs && e->lhs->kind == CEXPR_CAST && e->lhs->lhs && e->lhs->lhs->kind == CEXPR_VAR)
+        emit_sv(e->lhs->lhs->text);
+      else emit_sv(e->text);
+      emit_c(");\n");
+      if (site.has_result_offset) {
+        store(8u); emit_c("(uint64_t)(stack_frame + "); emit_u64_dec(site.result_offset); emit_c(");\n");
+      } else if (site.x8_expr) {
+        store(8u); emit_c("(uint64_t)("); emit_expr(site.x8_expr, depth + 1u); emit_c(");\n");
+      } else if (site.indirect && site.indirect_target_is_x8) {
+        store(8u); field(9u); emit_c(";\n");
+      }
+      uint32_t occ = 0u;
+      for (uint32_t oi = 0u; oi < resume_occ_count_; ++oi) {
+        if (resume_occs_[oi].stmt == stmt) { occ = oi; break; }
+      }
+      const uint32_t emit_id = ++resume_emit_seq_;
+      if (site.is_tail) {
+        store(10u); emit_u64_dec(emit_id); emit_c(";\n");
+        emit_indent(indent);
+        if (cur_func_->ret_type.kind == CTYPE_VOID && cur_func_->ret_type.ptr_depth == 0u) emit_c("return;\n");
+        else emit_c("return 0;\n");
+        return;
+      }
+      const uint32_t reg_spills = static_cast<uint32_t>(cur_func_->resume_pair_count) * 2u;
+      const uint32_t usable_gp_spills = reg_spills - (resume_x20_reserved_slot_ ? 1u : 0u) -
+          (cur_func_->resume_mixed_receiver ? 2u : 0u) -
+          (cur_func_->resume_error_carrier_slot ? 1u : 0u) - ((cur_func_->resume_odd_error_frame || cur_func_->resume_dual_error) ? 1u : 0u);
+      const uint32_t usable_fp_spills =
+          resume_use_fp_spills_ ? static_cast<uint32_t>(cur_func_->resume_fp_pair_count) * 2u : 0u;
+      const uint32_t usable_reg_spills = usable_gp_spills + usable_fp_spills;
+      auto spill_bank_slot = [&](uint32_t k) -> uint32_t {
+        if (k < usable_gp_spills) {
+          uint32_t slot = 12u + k + (cur_func_->resume_mixed_receiver ? 2u : 0u);
+          if ((cur_func_->resume_odd_error_frame || cur_func_->resume_dual_error) && slot >= 13u) ++slot;
+          const uint32_t carrier = cur_func_->resume_error_carrier_slot;
+          if (carrier && carrier < resume_x20_reserved_slot_ && slot >= carrier) ++slot;
+          if (resume_x20_reserved_slot_ && slot >= resume_x20_reserved_slot_) ++slot;
+          if (carrier && carrier > resume_x20_reserved_slot_ && slot >= carrier) ++slot;
+          return slot;
+        }
+        return 38u + (k - usable_gp_spills);
+      };
+      auto emit_slot_lval = [&](uint32_t s) {
+        if (s < usable_reg_spills) {
+          field(spill_bank_slot(s));
+        } else {
+          const uint32_t off = cur_func_->resume_bytes + (s - usable_reg_spills) * 8u;
+          emit_c("*(uint64_t*)(stack_frame + "); emit_u64_dec(off); emit_ch(')');
+        }
+      };
+      auto emit_slot_rval = [&](uint32_t s) {
+        if (s < usable_reg_spills) {
+          field(spill_bank_slot(s));
+        } else {
+          const uint32_t off = cur_func_->resume_bytes + (s - usable_reg_spills) * 8u;
+          emit_c("(*(uint64_t*)(stack_frame + "); emit_u64_dec(off); emit_c("))");
+        }
+      };
+      const uint32_t scnt = resume_occs_[occ].spill_cnt;
+      uint32_t save_slot = 0u;
+      for (uint32_t k = 0u; k < scnt; ++k) {
+        const uint32_t v = resume_occs_[occ].spill_vars[k];
+        if (resume_occs_[occ].receiver_var_plus_one == v + 1u) continue;
+        const auto& decl = (v < cur_func_->param_count)
+                               ? cur_func_->params[v]
+                               : cur_func_->locals[v - cur_func_->param_count];
+        const bool is_int128 = !decl.type.ptr_depth &&
+                               (decl.type.kind == CTYPE_UINT || decl.type.kind == CTYPE_INT) &&
+                               decl.type.width_bits == 128u;
+        const bool is_fp_spill = !decl.type.ptr_depth && decl.type.kind == CTYPE_FLOAT;
+        if (is_int128 && resume_u128_narrow_ && resume_u128_narrow_[v]) {
+          emit_indent(indent); emit_slot_lval(save_slot);
+          emit_c(" = (uint64_t)(unsigned __int128)("); emit_sv(decl.name); emit_c(");\n");
+          ++save_slot;
+        } else if (is_int128) {
+          emit_indent(indent); emit_slot_lval(save_slot);
+          emit_c(" = (uint64_t)(unsigned __int128)("); emit_sv(decl.name); emit_c(");\n");
+          emit_indent(indent); emit_slot_lval(save_slot + 1u);
+          emit_c(" = (uint64_t)((unsigned __int128)("); emit_sv(decl.name); emit_c(") >> 64);\n");
+          save_slot += 2u;
+        } else if (save_slot < usable_reg_spills) {
+          const uint32_t bslot = spill_bank_slot(save_slot);
+          if (is_fp_spill) {
+            const uint32_t bytes = decl.type.width_bits == 32u ? 4u : 8u;
+            emit_indent(indent);
+            if (bytes == 4u) { field(bslot); emit_c(" = 0ULL; "); }
+            emit_c("__builtin_memcpy(&"); field(bslot); emit_c(", &");
+            emit_sv(decl.name); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+          } else {
+            store(bslot); emit_c("(uint64_t)("); emit_sv(decl.name); emit_c(");\n");
+          }
+          ++save_slot;
+        } else {
+          const uint32_t off = cur_func_->resume_bytes + (save_slot - usable_reg_spills) * 8u;
+          emit_indent(indent);
+          if (is_fp_spill) {
+            const uint32_t bytes = decl.type.width_bits == 32u ? 4u : 8u;
+            if (bytes == 4u) { emit_c("*(uint64_t*)(stack_frame + "); emit_u64_dec(off); emit_c(") = 0ULL; "); }
+            emit_c("__builtin_memcpy(stack_frame + "); emit_u64_dec(off); emit_c(", &");
+            emit_sv(decl.name); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+          } else {
+            emit_c("*(uint64_t*)(stack_frame + ");
+            emit_u64_dec(off); emit_c(") = (uint64_t)("); emit_sv(decl.name); emit_c(");\n");
+          }
+          ++save_slot;
+        }
+      }
+      store(10u); emit_u64_dec(emit_id); emit_c(";\n");
+      emit_indent(indent);
+      if (cur_func_->ret_type.kind == CTYPE_VOID && cur_func_->ret_type.ptr_depth == 0u) emit_c("return;\n");
+      else emit_c("return 0;\n");
+      emit_indent(indent); emit_c("hex_resume_"); emit_u64_dec(emit_id); emit_c(": ;\n");
+      uint32_t load_slot = 0u;
+      for (uint32_t k = 0u; k < scnt; ++k) {
+        const uint32_t v = resume_occs_[occ].spill_vars[k];
+        const auto& decl = (v < cur_func_->param_count)
+                               ? cur_func_->params[v]
+                               : cur_func_->locals[v - cur_func_->param_count];
+        const bool is_int128 = !decl.type.ptr_depth &&
+                               (decl.type.kind == CTYPE_UINT || decl.type.kind == CTYPE_INT) &&
+                               decl.type.width_bits == 128u;
+        const bool is_fp_spill = !decl.type.ptr_depth && decl.type.kind == CTYPE_FLOAT;
+        if (is_int128 && resume_u128_narrow_ && resume_u128_narrow_[v]) {
+          emit_indent(indent); emit_sv(decl.name); emit_c(" = (unsigned __int128)(");
+          emit_slot_rval(load_slot); emit_c(");\n");
+          ++load_slot;
+        } else if (is_int128) {
+          emit_indent(indent); emit_sv(decl.name); emit_c(" = ("); emit_type(decl.type);
+          emit_c(")(((unsigned __int128)("); emit_slot_rval(load_slot + 1u);
+          emit_c(") << 64) | (unsigned __int128)("); emit_slot_rval(load_slot); emit_c("));\n");
+          load_slot += 2u;
+        } else if (is_fp_spill) {
+          const uint32_t bytes = decl.type.width_bits == 32u ? 4u : 8u;
+          emit_indent(indent); emit_c("__builtin_memcpy(&"); emit_sv(decl.name); emit_c(", ");
+          if (load_slot < usable_reg_spills) { emit_ch('&'); field(spill_bank_slot(load_slot)); }
+          else { emit_c("stack_frame + "); emit_u64_dec(cur_func_->resume_bytes + (load_slot - usable_reg_spills) * 8u); }
+          emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+          ++load_slot;
+        } else {
+          emit_indent(indent); emit_sv(decl.name); emit_c(" = (");
+          emit_type(decl.type); emit_ch(')');
+          if (resume_occs_[occ].receiver_var_plus_one == v + 1u)
+            field(resume_x20_reserved_slot_);
+          else
+            emit_slot_rval(load_slot++);
+          emit_c(";\n");
+        }
+      }
+      // #10016 (3040), test_joined_double_copy. The only accepted
+      // restoration is the second visible GP pointer, saved across this
+      // call by the normal spill planner. Never reuse the callee's X1.
+      if (opts_.restore_entry_x1_site == id) {
+        bool reloaded = false;
+        for (uint32_t k = 0u; k < scnt; ++k)
+          reloaded |= resume_occs_[occ].spill_vars[k] == 1u;
+        if (!reloaded || cur_func_->param_count < 2u ||
+            !cur_func_->params[0].type.ptr_depth || !cur_func_->params[1].type.ptr_depth ||
+            !opts_.forward_joined_result_keep_x0) {
+          declaration_conflict_ = true;
+          return;
+        }
+        store(1u); emit_c("(uint64_t)"); emit_sv(cur_func_->params[1].name); emit_c(";\n");
+      }
+      const uint32_t rcnt = resume_occs_[occ].remat_cnt;
+      for (uint32_t k = 0u; k < rcnt; ++k) {
+        const uint32_t v = resume_occs_[occ].remat_vars[k];
+        const auto& decl = cur_func_->locals[v - cur_func_->param_count];
+        emit_indent(indent); emit_sv(decl.name); emit_c(" = ");
+        emit_expr(resume_remat_expr_[v], depth + 1u); emit_c(";\n");
+      }
+      if (site.saved_d) {
+        for (uint32_t k = 0; k < 4u; ++k) {
+          emit_indent(indent);
+          emit_c("__builtin_memcpy(&"); emit_expr(site.saved_d[k], depth + 1u);
+          emit_c(", &"); field(22u + k * 2u); emit_c(", 8);\n");
+        }
+      }
+      if (lhs) {
+        emit_indent(indent);
+        if (!lhs->type.ptr_depth && lhs->type.kind == CTYPE_CUSTOM &&
+            lhs->type.custom_name == hex::StringView("hex_ret_gp2_t", 13u)) {
+          emit_expr(lhs, depth + 1u);
+          emit_c(" = (hex_ret_gp2_t){ "); field(0u); emit_c(", "); field(1u); emit_c(" };\n");
+        } else if (!lhs->type.ptr_depth && lhs->type.kind == CTYPE_CUSTOM &&
+                   lhs->type.custom_name == hex::StringView("hex_ret_gp3_t", 13u)) {
+          emit_expr(lhs, depth + 1u);
+          emit_c(" = (hex_ret_gp3_t){ "); field(0u); emit_c(", "); field(1u); emit_c(", ");
+          field(2u); emit_c(" };\n");
+        } else if (!lhs->type.ptr_depth && lhs->type.kind == CTYPE_CUSTOM &&
+                   lhs->type.custom_name == hex::StringView("hex_ret_gp4_t", 13u)) {
+          emit_expr(lhs, depth + 1u);
+          emit_c(" = (hex_ret_gp4_t){ "); field(0u); emit_c(", "); field(1u); emit_c(", ");
+          field(2u); emit_c(", "); field(3u); emit_c(" };\n");
+        } else if (raw_e == e && !lhs->type.ptr_depth && lhs->type.kind == CTYPE_CUSTOM &&
+                   (lhs->type.custom_name == hex::StringView("hex_ret_f32x2_t", 15u) ||
+                    lhs->type.custom_name == hex::StringView("hex_ret_f64x2_t", 15u))) {
+          // #10016, test_resume_saved_triples. Both HFAs use the low
+          // part of Q0 and Q1. Preserve the scalar bit pattern.
+          const auto bytes = lhs->type.custom_name == hex::StringView("hex_ret_f32x2_t", 15u) ? 4u : 8u;
+          emit_c("__builtin_memcpy(&"); emit_expr(lhs, depth + 1u); emit_c(".f0, &");
+          field(22u); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+          emit_indent(indent);
+          emit_c("__builtin_memcpy(&"); emit_expr(lhs, depth + 1u); emit_c(".f1, &");
+          field(24u); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+        } else if (raw_e == e && !lhs->type.ptr_depth && lhs->type.kind == CTYPE_FLOAT) {
+          const uint32_t bytes = lhs->type.width_bits == 32u ? 4u : 8u;
+          emit_c("__builtin_memcpy(&"); emit_expr(lhs, depth + 1u); emit_c(", &");
+          field(22u); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+        } else {
+          emit_expr(lhs, depth + 1u);
+          emit_c(" = ("); emit_type(lhs->type); emit_ch(')');
+          for (const CExpr* c = raw_e; c && c != e; c = c->lhs) {
+            emit_ch('('); emit_type(c->type); emit_ch(')');
+          }
+          field(0u); emit_c(";\n");
+        }
+      }
+      if (stmt && (stmt->resume_write == 8u || stmt->resume_write == 32u)) {
+        emit_indent(indent);
+        field(8u);
+        emit_c(stmt->resume_write == 32u ? " = (uint32_t)" : " = ");
+        field(0u);
+        emit_c(";\n");
+      }
+      return;
+    }
+    auto field = [&](uint32_t index) {
+      emit_sv(frame_out_); emit_ch('['); emit_u64_dec(index); emit_ch(']');
+    };
+    auto store = [&](uint32_t index) {
+      emit_indent(indent); field(index); emit_c(" = ");
+    };
+    for (uint32_t j = 0u; j < e->arg_count; ++j) {
+      store(j); emit_c("(uint64_t)("); emit_expr(e->args[j], depth + 1u); emit_c(");\n");
+    }
+    store(9u); emit_c("(uint64_t)(");
+    if (site.indirect) emit_expr(e->lhs, depth + 1u);
+    else emit_sv(e->text);
+    emit_c(");\n");
+    if (site.indirect) {
+      store(8u); field(9u); emit_c(";\n");
+      store(11u); field(0u); emit_c(";\n");
+    } else if (site.result_offset) {
+      store(8u); emit_c("(uint64_t)(stack_frame + "); emit_u64_dec(site.result_offset); emit_c(");\n");
+    }
+    store(10u); emit_u64_dec(id); emit_c(";\n");
+    emit_indent(indent); emit_c("return 0;\n");
+    emit_indent(indent); emit_c("hex_resume_"); emit_u64_dec(id); emit_c(": ;\n");
+    auto restore = [&](const CExpr* var, uint32_t index) {
+      if (!var) return;
+      emit_indent(indent); emit_expr(var, depth + 1u); emit_c(" = ("); emit_type(var->type);
+      emit_ch(')'); field(index); emit_c(";\n");
+    };
+    restore(resume_local_[id - 1u], 11u);
+    restore(lhs, 0u);
+  }
+
+  static bool is_resume_scalar_type(const CType& t) {
+    if (is_data_ptr(t)) return true;
+    if (is_gp_int(t) && t.width_bits <= 64u) return true;
+    if (t.ptr_depth == 0u && t.kind == CTYPE_FLOAT &&
+        (t.width_bits == 32u || t.width_bits == 64u)) return true;
+    return false;
+  }
+
+  static bool is_resume_vec128_type(const CType& t) {
+    return t.ptr_depth == 0u && t.kind == CTYPE_CUSTOM && t.width_bits == 128u &&
+           t.custom_name == hex::StringView("hex_vec128_t", 12u);
+  }
+
+  static bool is_resume_vec64_type(const CType& t) {
+    return t.ptr_depth == 0u && t.kind == CTYPE_CUSTOM && t.width_bits == 64u &&
+           t.custom_name == hex::StringView("hex_vec64_t", 11u);
+  }
+
+  static bool is_resume_ret_gp2_type(const CType& t) {
+    return t.ptr_depth == 0u && t.kind == CTYPE_CUSTOM &&
+           t.custom_name == hex::StringView("hex_ret_gp2_t", 13u);
+  }
+  static bool resume_ret_hfa_hva_info(const CType& t, uint32_t& count, uint32_t& elem_bytes,
+                                      char& field_prefix) {
+    if (t.ptr_depth != 0u || t.kind != CTYPE_CUSTOM) return false;
+    const auto n = t.custom_name;
+    if (n == hex::StringView("hex_ret_f32x2_t", 15u)) { count = 2u; elem_bytes = 4u; field_prefix = 'f'; return true; }
+    if (n == hex::StringView("hex_ret_f32x3_t", 15u)) { count = 3u; elem_bytes = 4u; field_prefix = 'f'; return true; }
+    if (n == hex::StringView("hex_ret_f32x4_t", 15u)) { count = 4u; elem_bytes = 4u; field_prefix = 'f'; return true; }
+    if (n == hex::StringView("hex_ret_f64x2_t", 15u)) { count = 2u; elem_bytes = 8u; field_prefix = 'f'; return true; }
+    if (n == hex::StringView("hex_ret_f64x3_t", 15u)) { count = 3u; elem_bytes = 8u; field_prefix = 'f'; return true; }
+    if (n == hex::StringView("hex_ret_f64x4_t", 15u)) { count = 4u; elem_bytes = 8u; field_prefix = 'f'; return true; }
+    if (n == hex::StringView("hex_ret_v128x2_t", 16u)) { count = 2u; elem_bytes = 16u; field_prefix = 'v'; return true; }
+    if (n == hex::StringView("hex_ret_v128x3_t", 16u)) { count = 3u; elem_bytes = 16u; field_prefix = 'v'; return true; }
+    if (n == hex::StringView("hex_ret_v128x4_t", 16u)) { count = 4u; elem_bytes = 16u; field_prefix = 'v'; return true; }
+    return false;
+  }
+
+  // #10016 (Round 8 Agent D, test_resumable_stack_frame):
+  // Generalized resumable stack frame planner. Live variables across each
+  // non-tail call are carried in the function's own saved callee-saved GP
+  // registers (x19..x28) so the call executes at the exact original SP.
+  bool plan_resumes_general(const CFuncAst& f) {
+    // #10016 (R13 Agent C): Widen liveness bitset to 512 vars while keeping
+    // param_count <= 64u explicitly checked for resume_param_kind_/slot_[64].
+    if (!f.resume_count || f.resume_count > 32u || f.param_count > 64u ||
+        f.local_count + f.param_count > 512u ||
+        f.resume_bytes < (opts_.forward_joined_result_keep_s0 || opts_.joined_gp_tags ? 16u : 32u) ||
+        f.resume_bytes > 512u || f.resume_bytes % 16u || f.arm64_stack_saved_fp ||
+        !opts_.emit_decls_at_top || f.degraded_to_goto)
+      return false;
+    resume_extra_spill_bytes_ = 0u;
+    resume_stack_alias_mask_ = GeneralLiveSet{};
+    const bool ret_void = f.ret_type.kind == CTYPE_VOID && f.ret_type.ptr_depth == 0u;
+    if (!ret_void && !is_resume_scalar_type(f.ret_type)) return false;
+
+    const uint32_t saved_allowed = f.resume_saved_gp | (3u << 29);
+    if ((f.arm64_stack_saved_gp & ~saved_allowed) != 0u) return false;
+    const uint32_t saved_gp_cnt = static_cast<uint32_t>(__builtin_popcount(f.arm64_stack_saved_gp));
+    if (f.param_count < saved_gp_cnt) return false;
+    const uint32_t abi_count = f.param_count - saved_gp_cnt;
+
+    uint64_t saved_stack_param_mask = 0u;
+    uint8_t gp_idx = 0u, fp_idx = 0u;
+    bool seen_fp_param = false;
+    for (uint32_t j = 0u; j < abi_count; ++j) {
+      const auto& p = f.params[j];
+      const auto& t = p.type;
+      if (p.name == hex::StringView("in_x8", 5u)) {
+        if (!is_data_ptr(t) && (!is_gp_int(t) || t.width_bits > 64u)) return false;
+        resume_param_kind_[j] = 2u;
+        resume_param_slot_[j] = 8u;
+      } else if ((t.ptr_depth == 0u && t.kind == CTYPE_FLOAT &&
+                  (t.width_bits == 32u || t.width_bits == 64u)) ||
+                 is_resume_vec128_type(t) || is_resume_vec64_type(t)) {
+        if (fp_idx >= 8u) return false;
+        seen_fp_param = true;
+        resume_param_kind_[j] = 1u;
+        resume_param_slot_[j] = fp_idx++;
+      } else if (is_data_ptr(t) || (is_gp_int(t) && t.width_bits <= 64u)) {
+        if (seen_fp_param || gp_idx >= 8u) return false;
+        resume_param_kind_[j] = 0u;
+        resume_param_slot_[j] = gp_idx++;
+      } else {
+        return false;
+      }
+    }
+    uint32_t sp_j = abi_count;
+    for (uint32_t r = 19u; r <= 30u; ++r) {
+      if (!(f.arm64_stack_saved_gp & (1u << r))) continue;
+      if (sp_j >= f.param_count) return false;
+      const auto& p = f.params[sp_j];
+      if (!is_data_ptr(p.type) && (!is_gp_int(p.type) || p.type.width_bits > 64u)) return false;
+      char expected[8];
+      expected[0] = 'i'; expected[1] = 'n'; expected[2] = '_'; expected[3] = 'x';
+      expected[4] = static_cast<char>('0' + r / 10u);
+      expected[5] = static_cast<char>('0' + r % 10u);
+      if (p.name != hex::StringView(expected, 6u)) return false;
+      resume_param_kind_[sp_j] = 3u;
+      resume_param_slot_[sp_j] = static_cast<uint8_t>(r);
+      saved_stack_param_mask |= (1ULL << sp_j);
+      ++sp_j;
+    }
+    if (sp_j != f.param_count) return false;
+
+    for (uint32_t j = 0u; j < f.local_count; ++j)
+      if (f.locals[j].init) return false;
+
+    const uint32_t total_vars = f.param_count + f.local_count;
+    const uint32_t max_live_slots = static_cast<uint32_t>(__builtin_popcount(f.resume_saved_gp));
+    // #10016 (R13 Agent C): Mirror plan_resumes extra-spill budget when the
+    // function never touches caller stack (sp_off >= 0), allowing e.g.
+    // resume_saved_gp == 0 functions to spill live locals above [x29,x30].
+    const uint32_t max_total_spills = f.resume_no_caller_stack ? 32u : max_live_slots;
+    static constexpr uint32_t kMaxGeneralOccs = 256u;
+    static constexpr uint32_t kMaxGeneralEmits = 256u;
+    hex::Arena& scratch = work_arena_ ? *work_arena_ : arena_;
+    resume_general_occs_ = hex::arena_alloc_zeroed<GeneralResumeOcc>(scratch, kMaxGeneralOccs);
+    resume_emit_site_ = hex::arena_alloc_zeroed<uint8_t>(scratch, kMaxGeneralEmits);
+    if (!resume_general_occs_ || !resume_emit_site_) return false;
+    resume_general_occ_count_ = 0u;
+    resume_emit_total_ = 0u;
+    resume_emit_seq_ = 0u;
+
+    auto var_type = [&](uint32_t idx) -> const CType& {
+      return idx < f.param_count ? f.params[idx].type : f.locals[idx - f.param_count].type;
+    };
+    auto var_idx = [&](const CExpr* e) -> int32_t {
+      if (!e || e->kind != CEXPR_VAR) return -1;
+      for (uint32_t j = 0u; j < f.param_count; ++j)
+        if (e->text == f.params[j].name) return static_cast<int32_t>(j);
+      for (uint32_t j = 0u; j < f.local_count; ++j)
+        if (e->text == f.locals[j].name) return static_cast<int32_t>(f.param_count + j);
+      return -1;
+    };
+
+    uint32_t budget = 65536u;
+    auto reads = [&](auto& self, const CExpr* e, GeneralLiveSet& live, uint32_t depth) -> bool {
+      if (!e) return true;
+      if (!budget || depth > 96u || resume_id(e)) return false;
+      --budget;
+      const int32_t vi = var_idx(e);
+      if (vi >= 0) live.set(static_cast<uint32_t>(vi));
+      if (!self(self, e->lhs, live, depth + 1u) || !self(self, e->rhs, live, depth + 1u) ||
+          !self(self, e->third, live, depth + 1u)) return false;
+      for (uint32_t i = 0u; i < e->arg_count; ++i)
+        if (!self(self, e->args[i], live, depth + 1u)) return false;
+      return true;
+    };
+
+    // First pass: check if any saved-stack param is ever written in body.
+    GeneralLiveSet written_vars{};
+    GeneralLiveSet written_multi{};
+    GeneralLiveSet stack_alias_vars{};
+    auto mark_writes = [&](auto& self, const CStmt* s, uint32_t depth, bool top_level) -> bool {
+      if (!s) return true;
+      if (!budget || depth > 96u) return false;
+      --budget;
+      switch (s->kind) {
+        case CSTMT_BLOCK:
+          for (uint32_t i = 0u; i < s->stmt_count; ++i)
+            if (!self(self, s->stmts[i], depth + 1u, top_level && depth == 0u)) return false;
+          return true;
+        case CSTMT_IF:
+          return self(self, s->body, depth + 1u, false) && self(self, s->else_body, depth + 1u, false);
+        case CSTMT_DO_WHILE:
+        case CSTMT_WHILE:
+          return self(self, s->body, depth + 1u, false);
+        case CSTMT_FOR:
+          if (s->expr && s->expr->kind == CEXPR_ASSIGN) {
+            const int32_t vi = var_idx(s->expr->lhs);
+            if (vi >= 0) {
+              const uint32_t u = static_cast<uint32_t>(vi);
+              if (written_vars.test(u)) written_multi.set(u);
+              written_vars.set(u);
+            }
+          }
+          return self(self, s->else_body, depth + 1u, false) && self(self, s->body, depth + 1u, false);
+        case CSTMT_ASSIGN: {
+          const int32_t vi = var_idx(s->expr);
+          if (vi >= 0) {
+            const uint32_t u = static_cast<uint32_t>(vi);
+            if (written_vars.test(u)) written_multi.set(u);
+            written_vars.set(u);
+            if (top_level && s->assign_op == CASSIGN_EQ && s->rhs &&
+                s->rhs->kind == CEXPR_VAR && s->rhs->text == hex::StringView("stack_frame", 11u)) {
+              stack_alias_vars.set(u);
+            }
+          }
+          return true;
+        }
+        case CSTMT_EXPR:
+        case CSTMT_RETURN:
+        case CSTMT_BREAK:
+        case CSTMT_CONTINUE:
+          return true;
+        default:
+          return false;
+      }
+    };
+    if (!mark_writes(mark_writes, f.body, 0u, true)) return false;
+    for (uint32_t v = f.param_count; v < total_vars; ++v) {
+      if (stack_alias_vars.test(v) && !written_multi.test(v)) resume_stack_alias_mask_.set(v);
+    }
+    GeneralLiveSet const_stack_params = resume_stack_alias_mask_;
+    for (uint32_t j = 0u; j < f.param_count; ++j) {
+      if ((saved_stack_param_mask & (1ULL << j)) && !written_vars.test(j))
+        const_stack_params.set(j);
+    }
+
+    uint32_t seen = 0u, writes = 0u;
+    uint64_t seen_write_pcs[128]{};
+    uint32_t seen_write_n = 0u;
+    auto find_or_add_occ = [&](const CStmt* stmt) -> GeneralResumeOcc* {
+      for (uint32_t i = 0u; i < resume_general_occ_count_; ++i)
+        if (resume_general_occs_[i].stmt == stmt) return &resume_general_occs_[i];
+      if (resume_general_occ_count_ >= kMaxGeneralOccs) return nullptr;
+      GeneralResumeOcc* occ = &resume_general_occs_[resume_general_occ_count_++];
+      occ->stmt = stmt;
+      occ->live_mask = GeneralLiveSet{};
+      return occ;
+    };
+    auto check_call_args = [&](const CExpr* rhs, const CResumeSite& site, GeneralLiveSet& live) -> bool {
+      if (site.indirect || (rhs->text.empty() && !rhs->lhs) ||
+          rhs->arg_count != static_cast<uint32_t>(site.gp_arg_count) + site.fp_arg_count)
+        return false;
+      if (rhs->lhs && !reads(reads, rhs->lhs, live, 0u)) return false;
+      for (uint32_t i = 0u; i < rhs->arg_count; ++i) {
+        const auto* arg = rhs->args[i];
+        if (!arg) return false;
+        if (i < site.gp_arg_count) {
+          if (!is_data_ptr(arg->type) && (!is_gp_int(arg->type) || arg->type.width_bits > 64u))
+            return false;
+        } else {
+          const bool ok_fp = arg->type.ptr_depth == 0u &&
+              ((arg->type.kind == CTYPE_FLOAT &&
+                (arg->type.width_bits == 32u || arg->type.width_bits == 64u)) ||
+               is_resume_vec128_type(arg->type));
+          if (!ok_fp) return false;
+        }
+        if (!reads(reads, arg, live, 0u)) return false;
+      }
+      if (site.x8_expr) {
+        if (!is_data_ptr(site.x8_expr->type) &&
+            (!is_gp_int(site.x8_expr->type) || site.x8_expr->type.width_bits > 64u))
+          return false;
+        if (!reads(reads, site.x8_expr, live, 0u)) return false;
+      }
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        if (!(site.extra_gp_mask & (1u << r))) continue;
+        const auto* ee = site.extra_gp_exprs[r];
+        if (r < site.gp_arg_count || !ee) return false;
+        if (!is_data_ptr(ee->type) && (!is_gp_int(ee->type) || ee->type.width_bits > 64u))
+          return false;
+        if (!reads(reads, ee, live, 0u)) return false;
+      }
+      for (uint32_t r = 0u; r < 8u; ++r) {
+        if (!(site.vec_mask & (1u << r))) continue;
+        const auto* ve = site.vec_exprs[r];
+        if (!ve) return false;
+        const auto& vt = ve->type;
+        const bool ok_vec = is_resume_vec128_type(vt) || is_resume_vec64_type(vt) ||
+            (vt.ptr_depth == 0u && vt.kind == CTYPE_FLOAT &&
+             (vt.width_bits == 32u || vt.width_bits == 64u)) ||
+            (vt.ptr_depth == 0u && (vt.kind == CTYPE_INT || vt.kind == CTYPE_UINT) &&
+             (vt.width_bits == 32u || vt.width_bits == 64u || vt.width_bits == 128u));
+        if (!ok_vec || !reads(reads, ve, live, 0u)) return false;
+      }
+      return true;
+    };
+
+    auto scan = [&](auto& self, const CStmt* s, GeneralLiveSet& live, uint32_t depth, bool loop,
+                    bool rescan, const GeneralLiveSet& loop_exit,
+                    const GeneralLiveSet& loop_head) -> bool {
+      if (!s) return true;
+      if (!budget || depth > 96u) return false;
+      --budget;
+      switch (s->kind) {
+        case CSTMT_BLOCK:
+          for (uint32_t i = s->stmt_count; i; --i)
+            if (!self(self, s->stmts[i - 1u], live, depth + 1u, loop, rescan, loop_exit, loop_head))
+              return false;
+          return true;
+        case CSTMT_IF: {
+          GeneralLiveSet alt = live;
+          if (!self(self, s->body, live, depth + 1u, loop, rescan, loop_exit, loop_head) ||
+              !self(self, s->else_body, alt, depth + 1u, loop, rescan, loop_exit, loop_head))
+            return false;
+          live.or_with(alt);
+          return reads(reads, s->cond, live, 0u);
+        }
+        case CSTMT_DO_WHILE:
+        case CSTMT_WHILE: {
+          const GeneralLiveSet exit_live = live;
+          const bool always_enters = s->kind == CSTMT_DO_WHILE ||
+              (s->cond && s->cond->kind == CEXPR_CONST_INT && s->cond->int_val != 0);
+          GeneralLiveSet head_live = always_enters ? GeneralLiveSet{} : exit_live;
+          for (uint32_t pass = 0u; pass < 3u; ++pass) {
+            GeneralLiveSet body_live = head_live;
+            if (!always_enters) body_live.or_with(exit_live);
+            if (!reads(reads, s->cond, body_live, 0u) ||
+                !self(self, s->body, body_live, depth + 1u, true, rescan || pass > 0u,
+                      exit_live, head_live)) return false;
+            GeneralLiveSet next_head = body_live;
+            if (!always_enters) next_head.or_with(exit_live);
+            if (pass > 0u && next_head.eq(head_live)) { head_live = next_head; break; }
+            head_live = next_head;
+          }
+          live = head_live;
+          return reads(reads, s->cond, live, 0u);
+        }
+        case CSTMT_FOR: {
+          const GeneralLiveSet exit_live = live;
+          const bool always_enters = !s->cond ||
+              (s->cond->kind == CEXPR_CONST_INT && s->cond->int_val != 0);
+          GeneralLiveSet head_live = always_enters ? GeneralLiveSet{} : exit_live;
+          for (uint32_t pass = 0u; pass < 3u; ++pass) {
+            GeneralLiveSet body_live = head_live;
+            if (!always_enters) body_live.or_with(exit_live);
+            if (!reads(reads, s->expr, body_live, 0u) ||
+                !self(self, s->body, body_live, depth + 1u, true, rescan || pass > 0u,
+                      exit_live, head_live) ||
+                !reads(reads, s->cond, body_live, 0u)) return false;
+            GeneralLiveSet next_head = body_live;
+            if (!always_enters) next_head.or_with(exit_live);
+            if (pass > 0u && next_head.eq(head_live)) { head_live = next_head; break; }
+            head_live = next_head;
+          }
+          live = head_live;
+          return reads(reads, s->cond, live, 0u) &&
+                 self(self, s->else_body, live, depth + 1u, loop, rescan, loop_exit, loop_head);
+        }
+        case CSTMT_BREAK:
+          if (!loop) return false;
+          live = loop_exit;
+          return true;
+        case CSTMT_CONTINUE:
+          if (!loop) return false;
+          live = loop_head;
+          return true;
+        case CSTMT_RETURN: {
+          live = GeneralLiveSet{};
+          if (!s->expr) return ret_void;
+          if (const auto id = resume_id(s->expr)) {
+            const auto mask = 1u << (id - 1u);
+            const auto& site = f.resume_sites[id - 1u];
+            if (!site.is_tail) return false;
+            seen |= mask;
+            return check_call_args(s->expr, site, live);
+          }
+          return reads(reads, s->expr, live, 0u);
+        }
+        case CSTMT_EXPR:
+        case CSTMT_ASSIGN: break;
+        default: return false;
+      }
+      const auto* lhs = s->kind == CSTMT_ASSIGN ? s->expr : nullptr;
+      const auto* rhs = lhs ? s->rhs : s->expr;
+      const int32_t lhs_vi = var_idx(lhs);
+      if (lhs && s->assign_op == CASSIGN_EQ && lhs_vi >= 0) live.clear(static_cast<uint32_t>(lhs_vi));
+      else if (!reads(reads, lhs, live, 0u)) return false;
+      if (s->resume_write) {
+        // #10016, test_resume_low_frame_record. LDR Dn writes the
+        // low 64 bits of Qn, clearing the high half.
+        const bool write_d = f.resume_fp_depth && s->resume_write >= 0x50u &&
+                             s->resume_write < 0x58u;
+        if (lhs_vi < 0 || s->assign_op != CASSIGN_EQ || resume_id(rhs) ||
+            (write_d ? (lhs->type.ptr_depth || lhs->type.kind != CTYPE_FLOAT ||
+                         lhs->type.width_bits != 64u)
+                     : (!is_data_ptr(lhs->type) && !is_gp_int(lhs->type)))) return false;
+        if (s->source_addr != 0u) {
+          bool dup_write = false;
+          for (uint32_t w = 0u; w < seen_write_n; ++w)
+            if (seen_write_pcs[w] == s->source_addr) { dup_write = true; break; }
+          if (!dup_write) {
+            if (seen_write_n >= 128u) return false;
+            seen_write_pcs[seen_write_n++] = s->source_addr;
+            ++writes;
+          }
+        } else if (!rescan) {
+          ++writes;
+        }
+      }
+      const auto id = resume_id(rhs);
+      if (!id) return reads(reads, rhs, live, 0u);
+      const auto mask = 1u << (id - 1u);
+      const auto& site = f.resume_sites[id - 1u];
+      if (site.is_tail) {
+        if (lhs) return false;
+        seen |= mask;
+        live = GeneralLiveSet{};
+        return check_call_args(rhs, site, live);
+      }
+      if (lhs) {
+        if (lhs_vi < 0 || s->assign_op != CASSIGN_EQ) return false;
+        uint32_t hfa_cnt = 0u, hfa_bytes = 0u;
+        char hfa_pfx = 0;
+        if (!is_resume_scalar_type(lhs->type) && !is_resume_ret_gp2_type(lhs->type) &&
+            !is_resume_vec128_type(lhs->type) &&
+            !resume_ret_hfa_hva_info(lhs->type, hfa_cnt, hfa_bytes, hfa_pfx)) return false;
+      }
+      seen |= mask;
+      GeneralResumeOcc* occ = find_or_add_occ(s);
+      if (!occ) return false;
+      GeneralLiveSet eff_live = occ->live_mask;
+      for (uint32_t wi = 0u; wi < 8u; ++wi)
+        eff_live.w[wi] |= (live.w[wi] & ~const_stack_params.w[wi]);
+      if (eff_live.count() > max_total_spills) return false;
+      for (uint32_t v = 0u; v < total_vars; ++v) {
+        if (!eff_live.test(v)) continue;
+        if (!is_resume_scalar_type(var_type(v))) return false;
+      }
+      occ->live_mask = eff_live;
+      return check_call_args(rhs, site, live);
+    };
+
+    GeneralLiveSet live{};
+    const GeneralLiveSet empty_live{};
+    if (!scan(scan, f.body, live, 0u, false, false, empty_live, empty_live) ||
+        writes != f.resume_write_count ||
+        seen != (0xffffffffu >> (32u - f.resume_count)))
+      return false;
+
+    uint32_t peak_live = 0u;
+    for (uint32_t i = 0u; i < resume_general_occ_count_; ++i) {
+      const uint32_t cnt = resume_general_occs_[i].live_mask.count();
+      if (cnt > peak_live) peak_live = cnt;
+    }
+    if (peak_live > max_live_slots) {
+      if (!f.resume_no_caller_stack || opts_.forward_opaque_result) return false;
+      const uint32_t extra_slots = peak_live - max_live_slots;
+      const uint32_t extra_bytes = ((extra_slots + 1u) / 2u) * 16u;
+      if (extra_bytes > 256u) return false;
+      resume_extra_spill_bytes_ = extra_bytes;
+    }
+
+    uint32_t count_budget = 65536u;
+    auto has_no_resume_call = [&](auto& self, const CStmt* s, uint32_t depth) -> bool {
+      if (!s) return true;
+      if (!count_budget || depth > 96u) return false;
+      --count_budget;
+      switch (s->kind) {
+        case CSTMT_BLOCK:
+          for (uint32_t i = 0u; i < s->stmt_count; ++i)
+            if (!self(self, s->stmts[i], depth + 1u)) return false;
+          return true;
+        case CSTMT_IF:
+          return self(self, s->body, depth + 1u) && self(self, s->else_body, depth + 1u);
+        case CSTMT_DO_WHILE:
+        case CSTMT_WHILE:
+          return self(self, s->body, depth + 1u);
+        case CSTMT_FOR:
+          return self(self, s->else_body, depth + 1u) && self(self, s->body, depth + 1u);
+        case CSTMT_BREAK:
+        case CSTMT_CONTINUE:
+          return true;
+        case CSTMT_RETURN:
+        case CSTMT_EXPR:
+        case CSTMT_ASSIGN: {
+          const CExpr* e = s->kind == CSTMT_ASSIGN ? s->rhs : s->expr;
+          return !resume_id(e);
+        }
+        default:
+          return false;
+      }
+    };
+    auto count_emits = [&](auto& self, const CStmt* s, uint32_t depth) -> bool {
+      if (!s) return true;
+      if (!count_budget || depth > 96u) return false;
+      --count_budget;
+      switch (s->kind) {
+        case CSTMT_BLOCK:
+          for (uint32_t i = 0u; i < s->stmt_count; ++i)
+            if (!self(self, s->stmts[i], depth + 1u)) return false;
+          return true;
+        case CSTMT_IF:
+          return self(self, s->body, depth + 1u) && self(self, s->else_body, depth + 1u);
+        case CSTMT_DO_WHILE:
+        case CSTMT_WHILE:
+          return self(self, s->body, depth + 1u);
+        case CSTMT_FOR:
+          return has_no_resume_call(has_no_resume_call, s->else_body, depth + 1u) &&
+                 self(self, s->body, depth + 1u);
+        case CSTMT_BREAK:
+        case CSTMT_CONTINUE:
+          return true;
+        case CSTMT_RETURN:
+        case CSTMT_EXPR:
+        case CSTMT_ASSIGN: {
+          const CExpr* e = s->kind == CSTMT_ASSIGN ? s->rhs : s->expr;
+          if (const uint32_t id = resume_id(e)) {
+            if (resume_emit_total_ >= kMaxGeneralEmits) return false;
+            resume_emit_site_[resume_emit_total_++] = static_cast<uint8_t>(id - 1u);
+          }
+          return true;
+        }
+        default:
+          return false;
+      }
+    };
+    if (!count_emits(count_emits, f.body, 0u) || !resume_emit_total_) return false;
+    if (opts_.forward_opaque_result && resume_emit_total_ != 1u) return false;
+    resume_emit_seq_ = 0u;
+    return true;
+  }
+
+  void emit_resume_entry_general(const CFuncAst& f, hex::StringView name) {
+    // #10016, test_resume_low_frame_record. Reserve the entire save
+    // area at once and keep the CFA relative to the real frame record.
+    const uint32_t depth = f.resume_fp_depth ? f.resume_fp_depth : 16u;
+    const uint32_t F = f.resume_bytes;
+    const uint32_t S = static_cast<uint32_t>(__builtin_popcount(f.resume_saved_gp));
+    const uint32_t extra = resume_extra_spill_bytes_;
+    const uint32_t bank_bytes = 224u + ((S + 1u) / 2u) * 16u;
+    uint32_t saved_regs[10];
+    uint32_t ns = 0u;
+    for (uint32_t r = 19u; r <= 28u; ++r)
+      if (f.resume_saved_gp & (1u << r)) saved_regs[ns++] = r;
+
+    auto emit_restore_saved = [&](bool with_cfi) {
+      for (uint32_t i = 0u; i < ns; ++i) {
+        const uint32_t r = saved_regs[i];
+        const uint32_t sp_off = F - f.resume_saved_off[r - 19u];
+        emit_c("        \"ldr x"); emit_u64_dec(r);
+        emit_c(",[sp,#"); emit_u64_dec(sp_off); emit_c("]\\n");
+        if (with_cfi) {
+          emit_c(".cfi_restore x"); emit_u64_dec(r); emit_c("\\n");
+        }
+        emit_c("\"\n");
+      }
+    };
+
+    emit_c("#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+           "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+    emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(") \":\\n.cfi_startproc\\n\"\n");
+    if (extra > 0u) {
+      emit_c("        \"sub sp, sp, #"); emit_u64_dec(extra);
+      emit_c("\\n.cfi_def_cfa_offset "); emit_u64_dec(extra); emit_c("\\n\"\n");
+    }
+    emit_c("        \"stp x29, x30, [sp,#-"); emit_u64_dec(depth); emit_c("]!\\n.cfi_def_cfa_offset ");
+    emit_u64_dec(extra + depth);
+    emit_c("\\n.cfi_offset x29, -"); emit_u64_dec(extra + depth);
+    emit_c("\\n.cfi_offset x30, -"); emit_u64_dec(extra + depth - 8u);
+    emit_c("\\n\"\n        \"mov x29, sp\\n.cfi_def_cfa_register x29\\nsub sp, sp, #");
+    emit_u64_dec(F - depth);
+    emit_c("\\n\"\n");
+    for (uint32_t i = 0u; i < ns; ++i) {
+      const uint32_t r = saved_regs[i];
+      const uint32_t sp_off = F - f.resume_saved_off[r - 19u];
+      emit_c("        \"str x"); emit_u64_dec(r);
+      emit_c(",[sp,#"); emit_u64_dec(sp_off); emit_c("]\\n.cfi_offset x");
+      emit_u64_dec(r); emit_c(", -"); emit_u64_dec(extra + f.resume_saved_off[r - 19u]);
+      emit_c("\\n\"\n");
+    }
+    emit_c("        \"mov x9, #0\\n1: sub sp, sp, #");
+    emit_u64_dec(bank_bytes);
+    emit_c(R"asm(\nstp x0,x1,[sp]\nstp x2,x3,[sp,#16]\n"
+        "stp x4,x5,[sp,#32]\nstp x6,x7,[sp,#48]\nstp x8,xzr,[sp,#64]\n"
+        "stp xzr,xzr,[sp,#80]\nstp q0,q1,[sp,#96]\nstp q2,q3,[sp,#128]\n"
+        "stp q4,q5,[sp,#160]\nstp q6,q7,[sp,#192]\n")asm");
+    emit_c("\n");
+    for (uint32_t i = 0u; i < ns; ++i) {
+      emit_c("        \"str x"); emit_u64_dec(saved_regs[i]);
+      emit_c(",[sp,#"); emit_u64_dec(224u + i * 8u); emit_c("]\\n\"\n");
+    }
+    // Keep the continuation number across the private C body. Slot 11
+    // is unused in this GP-only frame with no saved registers.
+    if (opts_.joined_gp_tags) emit_c("        \"str x9,[sp,#88]\\n\"\n");
+    emit_c("        \"mov x0,sp\\nadd x1,sp,#");
+    emit_u64_dec(bank_bytes);
+    emit_c("\\nmov x2,x9\\nbl \" HEX_A64_SYMBOL(");
+    emit_sv(body_name_);
+    emit_c(R"asm() "\n"
+        "ldr x12,[sp,#80]\ncbz x12,2f\nldp x0,x1,[sp]\nldp x2,x3,[sp,#16]\n"
+        "ldp x4,x5,[sp,#32]\nldp x6,x7,[sp,#48]\nldp x8,x16,[sp,#64]\n"
+        "ldp q0,q1,[sp,#96]\nldp q2,q3,[sp,#128]\nldp q4,q5,[sp,#160]\nldp q6,q7,[sp,#192]\n")asm");
+    emit_c("\n");
+    for (uint32_t i = 0u; i < ns; ++i) {
+      emit_c("        \"ldr x"); emit_u64_dec(saved_regs[i]);
+      emit_c(",[sp,#"); emit_u64_dec(224u + i * 8u); emit_c("]\\n\"\n");
+    }
+    emit_c("        \"add sp,sp,#");
+    emit_u64_dec(bank_bytes);
+    emit_c("\\n\"\n");
+    if (opts_.forward_opaque_result) {
+      if (opts_.forward_stack_receiver) emit_c("        \"mov x20,sp\\n\"\n");
+      // #10016, test_opaque_terminal_result. Do not reenter C after
+      // BLR: even a void C helper can clobber X0/X1 and Q0..Q3.
+      emit_c("        \"blr x16\\nb 3f\\n2: brk #0\\n3:\\n\"\n");
+    } else {
+      for (uint32_t j = 1u; j <= resume_emit_total_; ++j) {
+        const uint32_t site_idx = resume_emit_site_[j - 1u];
+        emit_c("        \"cmp x12,#"); emit_u64_dec(j); emit_c("\\nb.ne 3f\\n\"\n");
+        if (f.resume_sites[site_idx].is_tail) {
+          emit_restore_saved(false);
+          if (extra > 0u) {
+            emit_c("        \"mov sp,x29\\nldp x29,x30,[sp],#16\\nadd sp, sp, #");
+            emit_u64_dec(extra);
+            emit_c("\\nbr x16\\n3:\\n\"\n");
+          } else {
+            emit_c("        \"mov sp,x29\\nldp x29,x30,[sp],#16\\nbr x16\\n3:\\n\"\n");
+          }
+        } else {
+          emit_c("        \"blr x16\\n");
+          if (const auto* tags = opts_.joined_gp_tags) {
+            emit_c(tags->or_mask & (1u << site_idx) ? "orr x1,x1,#" : "and x1,x1,#");
+            emit_u64_hex(tags->masks[site_idx]);
+            emit_c("\\n");
+          }
+          emit_c("mov x9,#"); emit_u64_dec(j);
+          emit_c("\\nb 1b\\n3:\\n\"\n");
+        }
+      }
+      // #10016, test_opaque_joined_result. On the final C return,
+      // the bank holds the last BLR on this path. The helper has
+      // no right to overwrite a possible GP pair or HVA result.
+      if (opts_.forward_joined_result_keep_s0) {
+        // #10016, test_guarded_fcvt_result. S0 comes from the C float
+        // expression. Clear its upper lanes and restore the other results.
+        emit_c("        \"brk #0\\n2: ldp x0,x1,[sp]\\nldr q1,[sp,#112]\\n"
+               "ldp q2,q3,[sp,#128]\\nfmov s0,s0\\nadd sp,sp,#");
+      } else if (opts_.forward_joined_result) {
+        // #10016 (1566/1668, test_joined_call_results_direct_guarded_field):
+        // the helper returns the selected field in X0. Replaying the last
+        // call's X0 would discard the null reload or the entry comparison.
+        emit_c("        \"brk #0\\n2: ");
+        emit_c(opts_.forward_joined_result_keep_x0 ? "ldr x1,[sp,#8]" : "ldp x0,x1,[sp]");
+        if (const auto* tags = opts_.joined_gp_tags) {
+          // #10016, test_guarded_gp_tags. Only the non-call exit writes
+          // the literal pair. The call exits have already transformed X1.
+          emit_c("\\nldr x10,[sp,#88]\\ncbnz x10,4f\\nmov x0,#");
+          emit_u64_hex(tags->literals[0]);
+          emit_c("\\nmov x1,#"); emit_u64_hex(tags->literals[1]);
+          emit_c("\\n4:");
+        }
+        emit_c("\\nldp q0,q1,[sp,#96]\\nldp q2,q3,[sp,#128]\\nadd sp,sp,#");
+      } else emit_c("        \"brk #0\\n2: add sp,sp,#");
+      emit_u64_dec(bank_bytes);
+      emit_c("\\n\"\n");
+    }
+    emit_restore_saved(true);
+    if (extra > 0u) {
+      emit_c("        \"mov sp,x29\\n.cfi_def_cfa_register sp\\nldp x29,x30,[sp],#16\\n.cfi_def_cfa_offset ");
+      emit_u64_dec(extra);
+      emit_c("\\n.cfi_restore x29\\n.cfi_restore x30\\nadd sp, sp, #");
+      emit_u64_dec(extra);
+      emit_c("\\n.cfi_def_cfa_offset 0\\nret\\n.cfi_endproc\\n\");\n");
+    } else {
+      emit_c(R"asm(        "mov sp,x29\n.cfi_def_cfa_register sp\nldp x29,x30,[sp],#)asm");
+      emit_u64_dec(depth);
+      emit_c(R"asm(\n.cfi_def_cfa_offset 0\n"
+        ".cfi_restore x29\n.cfi_restore x30\nret\n.cfi_endproc\n");
+)asm");
+    }
+  }
+
+  void emit_resume_locals_general(const CFuncAst& f) {
+    const uint32_t F = f.resume_bytes;
+    for (uint32_t j = 0u; j < f.param_count; ++j) {
+      const auto& p = f.params[j];
+      const uint8_t kind = resume_param_kind_[j];
+      const uint8_t slot = resume_param_slot_[j];
+      if (kind == 1u) {
+        const uint32_t bytes = is_resume_vec128_type(p.type) ? 16u
+                             : (p.type.width_bits == 32u ? 4u : 8u);
+        emit_c("    "); emit_type(p.type); emit_ch(' '); emit_sv(p.name);
+        emit_c("; __builtin_memcpy(&"); emit_sv(p.name);
+        emit_c(", &"); emit_sv(frame_out_); emit_ch('[');
+        emit_u64_dec(12u + 2u * slot); emit_c("], "); emit_u64_dec(bytes); emit_c(");\n");
+      } else if (kind == 0u || kind == 2u) {
+        emit_c("    "); emit_type(p.type); emit_ch(' '); emit_sv(p.name);
+        emit_c(" = ("); emit_type(p.type); emit_ch(')');
+        emit_sv(frame_out_); emit_ch('['); emit_u64_dec(slot); emit_c("];\n");
+      } else {
+        const uint32_t depth = f.resume_fp_depth ? f.resume_fp_depth : 16u;
+        const uint32_t off = (slot == 29u) ? depth
+                           : (slot == 30u) ? depth - 8u
+                                           : f.resume_saved_off[slot - 19u];
+        emit_c("    "); emit_type(p.type); emit_ch(' '); emit_sv(p.name);
+        emit_c(" = ("); emit_type(p.type);
+        emit_c(")*(uint64_t *)(stack_frame + ");
+        emit_u64_dec(F - off); emit_c(");\n");
+      }
+    }
+    for (uint32_t j = 0u; j < f.local_count; ++j) {
+      if (!resume_stack_alias_mask_.test(f.param_count + j)) continue;
+      emit_c("    "); emit_sv(f.locals[j].name); emit_c(" = (");
+      emit_type(f.locals[j].type); emit_c(")stack_frame;\n");
+    }
+    resume_emit_seq_ = 0u;
+    bool any_non_tail = false;
+    for (uint32_t j = 0u; j < resume_emit_total_; ++j)
+      if (!f.resume_sites[resume_emit_site_[j]].is_tail) any_non_tail = true;
+    if (any_non_tail && !opts_.forward_opaque_result) {
+      emit_c("    switch ("); emit_sv(resume_pc_); emit_c(") {\n");
+      for (uint32_t j = 1u; j <= resume_emit_total_; ++j) {
+        if (f.resume_sites[resume_emit_site_[j - 1u]].is_tail) continue;
+        emit_c("    case "); emit_u64_dec(j);
+        emit_c(": goto hex_resume_"); emit_u64_dec(j); emit_c(";\n");
+      }
+      emit_c("    }\n");
+    } else {
+      emit_c("    (void)"); emit_sv(resume_pc_); emit_c(";\n");
+    }
+  }
+
+  void emit_resume_call_general(const CStmt* s, const CExpr* e, const CExpr* lhs, uint32_t id, uint32_t indent, uint32_t depth) {
+    const auto& f = *cur_func_;
+    const auto& site = f.resume_sites[id - 1u];
+    const uint32_t emit_id = ++resume_emit_seq_;
+    if (emit_id > resume_emit_total_ || resume_emit_site_[emit_id - 1u] != id - 1u) {
+      declaration_conflict_ = true;
+      return;
+    }
+    GeneralLiveSet live_mask{};
+    if (!site.is_tail) {
+      bool found_occ = false;
+      for (uint32_t i = 0u; i < resume_general_occ_count_; ++i) {
+        if (resume_general_occs_[i].stmt == s) {
+          live_mask = resume_general_occs_[i].live_mask;
+          found_occ = true;
+          break;
+        }
+      }
+      if (!found_occ) {
+        declaration_conflict_ = true;
+        return;
+      }
+    }
+    auto field = [&](uint32_t index) {
+      emit_sv(frame_out_); emit_ch('['); emit_u64_dec(index); emit_ch(']');
+    };
+    auto var_decl = [&](uint32_t idx) -> const CDecl& {
+      return idx < f.param_count ? f.params[idx] : f.locals[idx - f.param_count];
+    };
+    const uint32_t total_vars = f.param_count + f.local_count;
+    const uint32_t max_live_slots = static_cast<uint32_t>(__builtin_popcount(f.resume_saved_gp));
+    // 1. Save live variables into hex_bank[28 + slot] (carried in x19..x28 across BLR),
+    // spilling any excess slots into the dedicated extra stack area at stack_frame + F.
+    if (!site.is_tail && live_mask.any()) {
+      uint32_t slot = 0u;
+      for (uint32_t v = 0u; v < total_vars; ++v) {
+        if (!live_mask.test(v)) continue;
+        const auto& d = var_decl(v);
+        emit_indent(indent);
+        const bool is_fp_spill = d.type.ptr_depth == 0u && d.type.kind == CTYPE_FLOAT;
+        if (slot < max_live_slots) {
+          if (is_fp_spill) {
+            const uint32_t bytes = d.type.width_bits == 32u ? 4u : 8u;
+            if (bytes == 4u) { field(28u + slot); emit_c(" = 0ULL; "); }
+            emit_c("__builtin_memcpy(&"); field(28u + slot);
+            emit_c(", &"); emit_sv(d.name); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+          } else {
+            field(28u + slot); emit_c(" = (uint64_t)("); emit_sv(d.name); emit_c(");\n");
+          }
+        } else {
+          const uint32_t off = f.resume_bytes + (slot - max_live_slots) * 8u;
+          if (is_fp_spill) {
+            const uint32_t bytes = d.type.width_bits == 32u ? 4u : 8u;
+            if (bytes == 4u) { emit_c("*(uint64_t*)(stack_frame + "); emit_u64_dec(off); emit_c(") = 0ULL; "); }
+            emit_c("__builtin_memcpy(stack_frame + "); emit_u64_dec(off);
+            emit_c(", &"); emit_sv(d.name); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+          } else {
+            emit_c("*(uint64_t*)(stack_frame + "); emit_u64_dec(off);
+            emit_c(") = (uint64_t)("); emit_sv(d.name); emit_c(");\n");
+          }
+        }
+        ++slot;
+      }
+    }
+    // 2. Store explicit GP arguments to hex_bank[0..gp-1], proven modified extra GP
+    // lanes to hex_bank[r], and FP/vec arguments to hex_bank[12+2*v].
+    for (uint32_t j = 0u; j < site.gp_arg_count; ++j) {
+      emit_indent(indent); field(j);
+      emit_c(opts_.forward_joined_result && (site.arg_u32_mask & (1u << j))
+                 ? " = (uint64_t)(uint32_t)(" : " = (uint64_t)(");
+      emit_expr(e->args[j], depth + 1u); emit_c(");\n");
+    }
+    for (uint32_t r = 0u; r < 8u; ++r) {
+      if (!(site.extra_gp_mask & (1u << r))) continue;
+      const auto* ee = site.extra_gp_exprs[r];
+      emit_indent(indent); field(r);
+      emit_c(((site.arg_u32_mask & (1u << r)) || (!is_data_ptr(ee->type) && ee->type.width_bits == 32u))
+                 ? " = (uint64_t)(uint32_t)(" : " = (uint64_t)(");
+      emit_expr(ee, depth + 1u); emit_c(");\n");
+    }
+    for (uint32_t v = 0u; v < site.fp_arg_count; ++v) {
+      const CExpr* arg = e->args[site.gp_arg_count + v];
+      const uint32_t qidx = 12u + 2u * v;
+      emit_indent(indent); emit_c("{ "); emit_type(arg->type); emit_ch(' ');
+      emit_sv(resume_tmp_); emit_c(" = "); emit_expr(arg, depth + 1u); emit_c("; ");
+      if (is_resume_vec128_type(arg->type)) {
+        emit_c("__builtin_memcpy(&"); field(qidx); emit_c(", &");
+        emit_sv(resume_tmp_); emit_c(", 16); }\n");
+      } else if (arg->type.width_bits == 32u) {
+        field(qidx); emit_c(" = 0ULL; "); field(qidx + 1u); emit_c(" = 0ULL; __builtin_memcpy(&");
+        field(qidx); emit_c(", &"); emit_sv(resume_tmp_); emit_c(", 4); }\n");
+      } else {
+        field(qidx + 1u); emit_c(" = 0ULL; __builtin_memcpy(&");
+        field(qidx); emit_c(", &"); emit_sv(resume_tmp_); emit_c(", 8); }\n");
+      }
+    }
+    for (uint32_t r = 0u; r < 8u; ++r) {
+      if (!(site.vec_mask & (1u << r))) continue;
+      const auto* ve = site.vec_exprs[r];
+      const uint32_t qidx = 12u + 2u * r;
+      if (is_resume_vec128_type(ve->type)) {
+        emit_indent(indent); emit_c("{ hex_vec128_t "); emit_sv(resume_tmp_);
+        emit_c(" = "); emit_expr(ve, depth + 1u); emit_c("; __builtin_memcpy(&");
+        field(qidx); emit_c(", &"); emit_sv(resume_tmp_); emit_c(", 16); }\n");
+      } else if (is_resume_vec64_type(ve->type)) {
+        emit_indent(indent); emit_c("{ hex_vec64_t "); emit_sv(resume_tmp_);
+        emit_c(" = "); emit_expr(ve, depth + 1u); emit_c("; __builtin_memcpy(&");
+        field(qidx); emit_c(", &"); emit_sv(resume_tmp_); emit_c(", 8); ");
+        field(qidx + 1u); emit_c(" = 0ULL; }\n");
+      } else if (ve->type.ptr_depth == 0u && ve->type.kind == CTYPE_FLOAT) {
+        const bool is_f32 = ve->type.width_bits == 32u;
+        emit_indent(indent); emit_c(is_f32 ? "{ float " : "{ double ");
+        emit_sv(resume_tmp_); emit_c(" = "); emit_expr(ve, depth + 1u); emit_c("; ");
+        field(qidx); emit_c(" = 0ULL; "); field(qidx + 1u); emit_c(" = 0ULL; __builtin_memcpy(&");
+        field(qidx); emit_c(", &"); emit_sv(resume_tmp_);
+        emit_c(is_f32 ? ", 4); }\n" : ", 8); }\n");
+      } else if (ve->type.width_bits == 128u) {
+        emit_indent(indent); emit_c("{ unsigned __int128 "); emit_sv(resume_tmp_);
+        emit_c(" = (unsigned __int128)("); emit_expr(ve, depth + 1u); emit_c("); __builtin_memcpy(&");
+        field(qidx); emit_c(", &"); emit_sv(resume_tmp_); emit_c(", 16); }\n");
+      } else {
+        emit_indent(indent); field(qidx);
+        emit_c(ve->type.width_bits == 32u ? " = (uint64_t)(uint32_t)(" : " = (uint64_t)(");
+        emit_expr(ve, depth + 1u); emit_c("); "); field(qidx + 1u); emit_c(" = 0ULL;\n");
+      }
+    }
+    // 3. Mirror non-SP X8 if needed, store target and continuation ID, then return.
+    if (site.has_result_offset) {
+      emit_indent(indent); field(8u); emit_c(" = (uint64_t)(stack_frame + ");
+      emit_u64_dec(site.result_offset); emit_c(");\n");
+    } else if (site.x8_expr) {
+      emit_indent(indent); field(8u);
+      emit_c(opts_.forward_joined_result && site.x8_u32
+                 ? " = (uint64_t)(uint32_t)(" : " = (uint64_t)(");
+      emit_expr(site.x8_expr, depth + 1u); emit_c(");\n");
+    }
+    emit_indent(indent); field(9u); emit_c(" = (uint64_t)(");
+    if (!e->text.empty()) emit_sv(e->text);
+    else emit_expr(e->lhs, depth + 1u);
+    emit_c(");\n");
+    emit_indent(indent); field(10u); emit_c(" = "); emit_u64_dec(emit_id); emit_c(";\n");
+    if (opts_.forward_opaque_result) return;  // End of the private void body.
+    emit_indent(indent);
+    if (f.ret_type.kind == CTYPE_VOID && f.ret_type.ptr_depth == 0u) emit_c("return;\n");
+    else emit_c("return 0;\n");
+    if (site.is_tail) return;
+    // 4. Resume label: restore live variables and call return value.
+    emit_indent(indent); emit_c("hex_resume_"); emit_u64_dec(emit_id); emit_c(": ;\n");
+    if (live_mask.any()) {
+      uint32_t slot = 0u;
+      for (uint32_t v = 0u; v < total_vars; ++v) {
+        if (!live_mask.test(v)) continue;
+        const auto& d = var_decl(v);
+        emit_indent(indent);
+        const bool is_fp_spill = d.type.ptr_depth == 0u && d.type.kind == CTYPE_FLOAT;
+        if (slot < max_live_slots) {
+          if (is_fp_spill) {
+            const uint32_t bytes = d.type.width_bits == 32u ? 4u : 8u;
+            emit_c("__builtin_memcpy(&"); emit_sv(d.name); emit_c(", &");
+            field(28u + slot); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+          } else {
+            emit_sv(d.name); emit_c(" = ("); emit_type(d.type); emit_ch(')');
+            field(28u + slot); emit_c(";\n");
+          }
+        } else {
+          const uint32_t off = f.resume_bytes + (slot - max_live_slots) * 8u;
+          if (is_fp_spill) {
+            const uint32_t bytes = d.type.width_bits == 32u ? 4u : 8u;
+            emit_c("__builtin_memcpy(&"); emit_sv(d.name); emit_c(", stack_frame + ");
+            emit_u64_dec(off); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+          } else {
+            emit_sv(d.name); emit_c(" = ("); emit_type(d.type);
+            emit_c(")(*(uint64_t*)(stack_frame + "); emit_u64_dec(off); emit_c("));\n");
+          }
+        }
+        ++slot;
+      }
+    }
+    if (lhs) {
+      emit_indent(indent);
+      uint32_t hfa_cnt = 0u, hfa_bytes = 0u;
+      char hfa_pfx = 0;
+      if (is_resume_ret_gp2_type(lhs->type)) {
+        emit_expr(lhs, depth + 1u); emit_c(".r0 = "); field(0u); emit_c("; ");
+        emit_expr(lhs, depth + 1u); emit_c(".r1 = "); field(1u); emit_c(";\n");
+      } else if (is_resume_vec128_type(lhs->type)) {
+        emit_c("__builtin_memcpy(&"); emit_expr(lhs, depth + 1u); emit_c(", &");
+        field(12u); emit_c(", 16);\n");
+      } else if (resume_ret_hfa_hva_info(lhs->type, hfa_cnt, hfa_bytes, hfa_pfx)) {
+        for (uint32_t lane = 0u; lane < hfa_cnt; ++lane) {
+          if (lane > 0u) emit_indent(indent);
+          emit_c("__builtin_memcpy(&"); emit_expr(lhs, depth + 1u);
+          emit_ch('.'); emit_ch(hfa_pfx); emit_u64_dec(lane);
+          emit_c(", &"); field(12u + 2u * lane); emit_c(", ");
+          emit_u64_dec(hfa_bytes); emit_c(");\n");
+        }
+      } else if (lhs->type.ptr_depth == 0u && lhs->type.kind == CTYPE_FLOAT) {
+        const uint32_t bytes = lhs->type.width_bits == 32u ? 4u : 8u;
+        emit_c("__builtin_memcpy(&"); emit_expr(lhs, depth + 1u); emit_c(", &");
+        field(12u); emit_c(", "); emit_u64_dec(bytes); emit_c(");\n");
+      } else {
+        emit_expr(lhs, depth + 1u); emit_c(" = ("); emit_type(lhs->type);
+        emit_ch(')'); field(0u); emit_c(";\n");
+      }
+    }
+  }
+
+  void emit_stack_entry(const CFuncAst& func, hex::StringView name) {
+    const uint32_t saved = func.arm64_stack_saved_gp;
+    const uint32_t saved_fp = func.arm64_stack_saved_fp;
+    const uint32_t gp_count = __builtin_popcount(saved);
+    const uint32_t fp_count = __builtin_popcount(saved_fp);
+    const uint32_t count = gp_count + fp_count;
+    bool layout = func.param_count >= count && (count == 0u || func.params != nullptr);
+    const uint32_t vis = layout ? (func.param_count - count) : 0u;
+    for (uint32_t i = vis; layout && i < func.param_count; ++i) {
+      const auto& t = func.params[i].type;
+      layout = i < vis + gp_count ? is_data_ptr(t) || (is_gp_int(t) && t.width_bits == 64u)
+                                  : !t.ptr_depth && t.kind == CTYPE_FLOAT && t.width_bits == 64u;
+    }
+    uint32_t gp_used = 0u, fp_used = 0u;
+    for (uint32_t i = 0u; layout && i < vis; ++i) {
+      const CType& t = func.params[i].type;
+      if (is_data_ptr(t) || (is_gp_int(t) && t.width_bits <= 64u)) {
+        ++gp_used;
+      } else if (!t.ptr_depth && t.custom_name == hex::StringView("hex_ret_v128x4_t", 16u)) {
+        fp_used += 4u;
+      } else if (!t.ptr_depth &&
+                 ((t.kind == CTYPE_FLOAT && (t.width_bits == 32u || t.width_bits == 64u)) ||
+                  t.custom_name == hex::StringView("hex_vec128_t", 12u) ||
+                  t.custom_name == hex::StringView("hex_vec64_t", 11u))) {
+        ++fp_used;
+      } else {
+        layout = false;
+      }
+    }
+    if (!layout || gp_used > 8u || fp_used > 8u) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (gp_used < 8u || fp_used < 8u) {
+      if (func.arm64_frame_bytes) {
+        declaration_conflict_ = true;
+        return;
+      }
+      const uint32_t frame = func.arm64_guard_frame_bytes;
+      const bool pass_in_sp = func.arm64_caller_stack_in_sp;
+      if ((frame && (frame < 64u || frame > 4096u || frame % 16u)) ||
+          (pass_in_sp && frame)) {
+        declaration_conflict_ = true;
+        return;
+      }
+      if (!call_decls_->stack_bridges)
+        emit_c("#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+             "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+      uint32_t gp_rem = gp_used;
+      uint32_t fp_rem = fp_used;
+      uint32_t stack_slots = 0u;
+      auto count_gp_slot = [&]() { if (gp_rem < 8u) ++gp_rem; else ++stack_slots; };
+      auto count_fp_slot = [&]() { if (fp_rem < 8u) ++fp_rem; else ++stack_slots; };
+      count_gp_slot(); // x8
+      count_gp_slot(); // x20
+      for (uint32_t k = 0u; k < gp_count; ++k) count_gp_slot();
+      if (frame) count_gp_slot(); // x9
+      for (uint32_t k = 0u; k < fp_count; ++k) count_fp_slot();
+      if (pass_in_sp) count_gp_slot(); // in_sp (x9)
+      const uint32_t bytes = (16u + stack_slots * 8u + 15u) & ~15u;
+      emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+      emit_sv(name);
+      emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
+      emit_sv(name);
+      emit_c(") \":\\n.cfi_startproc\\n\"\n");
+      if (frame) {
+        emit_c("        \"sub sp, sp, #");
+        emit_u64_dec(frame);
+        emit_c("\\n.cfi_def_cfa_offset ");
+        emit_u64_dec(frame);
+        emit_c("\\nmov x9, sp\\n\"\n");
+      } else if (pass_in_sp) {
+        emit_c("        \"mov x9, sp\\n\"\n");
+      }
+      emit_c("        \"sub sp, sp, #");
+      emit_u64_dec(bytes);
+      emit_c("\\n.cfi_def_cfa_offset ");
+      emit_u64_dec(bytes + frame);
+      emit_c("\\nstp x29, x30, [sp, #");
+      emit_u64_dec(bytes - 16u);
+      emit_c("]\\n.cfi_offset x29, -");
+      emit_u64_dec(frame + 16u);
+      emit_c("\\n.cfi_offset x30, -");
+      emit_u64_dec(frame + 8u);
+      emit_c("\\n\"\n");
+      uint32_t gp_dst = gp_used;
+      uint32_t fp_dst = fp_used;
+      uint32_t stack_off = 0u;
+      auto pass_gp = [&](uint32_t src_reg) {
+        if (gp_dst < 8u) {
+          emit_c("        \"mov x");
+          emit_u64_dec(gp_dst++);
+          emit_c(", x");
+          emit_u64_dec(src_reg);
+          emit_c("\\n\"\n");
+        } else {
+          emit_c("        \"str x");
+          emit_u64_dec(src_reg);
+          emit_c(", [sp, #");
+          emit_u64_dec(stack_off);
+          emit_c("]\\n\"\n");
+          stack_off += 8u;
+        }
+      };
+      auto pass_fp = [&](uint32_t src_reg) {
+        if (fp_dst < 8u) {
+          emit_c("        \"fmov d");
+          emit_u64_dec(fp_dst++);
+          emit_c(", d");
+          emit_u64_dec(src_reg);
+          emit_c("\\n\"\n");
+        } else {
+          emit_c("        \"str d");
+          emit_u64_dec(src_reg);
+          emit_c(", [sp, #");
+          emit_u64_dec(stack_off);
+          emit_c("]\\n\"\n");
+          stack_off += 8u;
+        }
+      };
+      pass_gp(8u);
+      pass_gp(20u);
+      for (uint32_t reg = 19u; reg <= 30u; ++reg) {
+        if (saved & (1u << reg)) pass_gp(reg);
+      }
+      if (frame) pass_gp(9u);
+      for (uint32_t reg = 8u; reg <= 15u; ++reg) {
+        if (saved_fp & (1u << (reg - 8u))) pass_fp(reg);
+      }
+      if (pass_in_sp) pass_gp(9u);
+      emit_c("        \"add x29, sp, #");
+      emit_u64_dec(bytes - 16u);
+      emit_c("\\n\"\n        \"bl \" HEX_A64_SYMBOL(");
+      emit_sv(body_name_);
+      emit_c(") \"\\n\"\n        \"ldp x29, x30, [sp, #");
+      emit_u64_dec(bytes - 16u);
+      emit_c("]\\nadd sp, sp, #");
+      emit_u64_dec(bytes);
+      if (frame) {
+        emit_c("\\n.cfi_def_cfa_offset ");
+        emit_u64_dec(frame);
+        emit_c("\\n.cfi_restore x29\\n.cfi_restore x30\\nadd sp, sp, #");
+        emit_u64_dec(frame);
+        emit_c("\\n.cfi_def_cfa_offset 0\\n\"\n");
+      } else {
+        emit_c("\\n.cfi_def_cfa_offset 0\\n.cfi_restore x29\\n.cfi_restore x30\\n\"\n");
+      }
+      emit_c(R"entry(        "ret\n.cfi_endproc\n");
+)entry");
+      return;
+    }
+    if (!call_decls_->stack_bridges)
+      emit_c("#ifndef HEX_A64_SYMBOL\n#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n"
+           "#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n#endif\n");
+    emit_c("__asm__(\".text\\n.p2align 2\\n.globl \" HEX_A64_SYMBOL(");
+    emit_sv(name);
+    emit_c(") \"\\n\"\n        HEX_A64_SYMBOL(");
+    emit_sv(name);
+    if (func.arm64_frame_bytes) {
+      emit_terminal_frame(func, count);
+      return;
+    }
+    // #10016 / 4939459880, test_guard_before_frame_escape. If X0
+    // equals entry SP, X1=SP+8 in a 64-byte frame must satisfy X1+56==X0
+    // at the later BL. Keep private arguments and unwind slots below it.
+    const uint32_t frame = func.arm64_guard_frame_bytes;
+    const bool pass_in_sp = func.arm64_caller_stack_in_sp;
+    if ((frame && (frame < 64u || frame > 4096u || frame % 16u)) ||
+        (pass_in_sp && frame)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    const uint32_t bytes = (32u + 8u * count + ((frame || pass_in_sp) ? 8u : 0u) + 15u) & ~15u;
+    emit_c(R"entry() ":\n.cfi_startproc\n"
+)entry");
+    if (frame) {
+      emit_c("        \"sub sp, sp, #");
+      emit_u64_dec(frame);
+      emit_c("\\n.cfi_def_cfa_offset ");
+      emit_u64_dec(frame);
+      emit_c("\\nmov x9, sp\\n\"\n");
+    } else if (pass_in_sp) {
+      emit_c("        \"mov x9, sp\\n\"\n");
+    }
+    emit_c("        \"stp x8, x20, [sp, #-");
+    emit_u64_dec(bytes);
+    emit_c("]!\\n.cfi_def_cfa_offset ");
+    emit_u64_dec(bytes + frame);
+    emit_c("\\n\"\n        \"stp x29, x30, [sp, #");
+    emit_u64_dec(bytes - 16u);
+    emit_c("]\\n.cfi_offset x29, -");
+    emit_u64_dec(frame + 16u);
+    emit_c("\\n.cfi_offset x30, -");
+    emit_u64_dec(frame + 8u);
+    emit_c("\\n\"\n");
+    emit_saved_inputs(func);
+    if (frame || pass_in_sp) {
+      emit_c("        \"str x9, [sp, #");
+      emit_u64_dec(16u + count * 8u);
+      emit_c("]\\n\"\n");
+    }
+    emit_c("        \"add x29, sp, #");
+    emit_u64_dec(bytes - 16u);
+    emit_c("\\n\"\n");
+    emit_c("        \"bl \" HEX_A64_SYMBOL(");
+    emit_sv(body_name_);
+    emit_c(") \"\\n\"\n        \"ldp x29, x30, [sp, #");
+    emit_u64_dec(bytes - 16u);
+    emit_c("]\\n\"\n        \"add sp, sp, #");
+    emit_u64_dec(bytes);
+    if (frame) {
+      emit_c("\\n.cfi_def_cfa_offset ");
+      emit_u64_dec(frame);
+      emit_c("\\n.cfi_restore x29\\n.cfi_restore x30\\nadd sp, sp, #");
+      emit_u64_dec(frame);
+      emit_c("\\n.cfi_def_cfa_offset 0\\n\"\n");
+    } else {
+      emit_c("\\n.cfi_def_cfa_offset 0\\n.cfi_restore x29\\n.cfi_restore x30\\n\"\n");
+    }
+    emit_c(R"entry(        "ret\n.cfi_endproc\n");
+)entry");
+  }
+
+  // #10016, test_x8_capture_join. A translation unit can contain
+  // both eight-word and nine-word banks. Keep the extra store in a
+  // distinct helper so inclusion order cannot change the layout.
+  const char* vector_helper_name(bool stack) const {
+    if (stack) return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_stack_gp" : "hex_call_stack_gp";
+    return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_x8_gp" : "hex_call_x8_gp";
+  }
+
+  const char* bridge_context_name(bool stack) const {
+    if (!stack) return "hex_vector_call";
+    return cur_func_ && cur_func_->arm64_capture_x8 ? "hex_capture_stack_call" : "hex_stack_call";
+  }
+
+  // #10016 / 4924499392. Clang moves swift_indirect_result from X8
+  // to X0 if the function also returns a vector. Keep the void ABI and
+  // transfer X8 and Q0..Q7 through the X20 context. Passing X8 as
+  // ordinary data also permits an alias with X0 without noalias sret.
+  // Only LP64 AArch64 calls are eligible.
+  void emit_x8_vector_bridge(const CFuncAst& func, uint32_t gp, bool stack = false) {
+    auto name = [&]() {
+      emit_c(vector_helper_name(stack));
+      emit_u64_dec(gp);
+    };
+    if (stack && func.arm64_frame_bytes) {
+      // #10016, test_frame_gp_alias. Save the arguments by value before
+      // leaving C. The target must never see a pointer to this record.
+      emit_c(R"frame(#ifndef HEX_A64_FRAME_CALL
+#define HEX_A64_FRAME_CALL
+#ifdef __APPLE__
+#define HEX_A64_SYMBOL(x) "_" #x
+#else
+#define HEX_A64_SYMBOL(x) #x
+#endif
+typedef struct {
+    void (*target)(void);
+    void *result;
+    uint64_t gp[8];
+    hex_ret_v128x4_t lo, hi;
+} hex_frame_call;
+#endif
+)frame");
+      return;
+    }
+    // #10016, test_stack_x8_capture_join. An eight-word stack
+    // helper must coexist with a nine-word helper in either order.
+    // The final #endif after .cfi_endproc closes each stack helper.
+    if (!stack) emit_c("#ifndef HEX_A64_VECTOR_CALL\n#define HEX_A64_VECTOR_CALL\n");
+    else if (func.arm64_capture_x8)
+      emit_c("#ifndef HEX_A64_CAPTURE_STACK_CALL\n#define HEX_A64_CAPTURE_STACK_CALL\n");
+    else emit_c("#ifndef HEX_A64_STACK_CALL\n#define HEX_A64_STACK_CALL\n");
+    emit_c("typedef struct { void (*target)(void); void *result; hex_ret_v128x4_t *lo, *hi; uint64_t *gp; ");
+    if (stack) emit_c("unsigned char *area; uint64_t bytes, padding; ");
+    emit_c("} ");
+    emit_c(bridge_context_name(stack));
+    emit_c(";\n");
+    if (stack) {
+      emit_c("#ifdef __APPLE__\n#define HEX_A64_SYMBOL(x) \"_\" #x\n#else\n#define HEX_A64_SYMBOL(x) #x\n#endif\n");
+    } else {
+      const char* guard = func.arm64_capture_x8 ? "HEX_A64_CAPTURE_X8_GP" : "HEX_A64_CALL_X8_GP";
+      emit_c("#endif\n#ifndef ");
+      emit_c(guard);
+      emit_u64_dec(gp);
+      emit_c("\n#define ");
+      emit_c(guard);
+      emit_u64_dec(gp);
+      emit_ch('\n');
+    }
+    emit_c("extern __attribute__((swiftcall)) uint64_t ");
+    name();
+    emit_ch('(');
+    for (uint32_t j = 0; j < gp; ++j) {
+      emit_c("uint64_t x");
+      emit_u64_dec(j);
+      emit_c(", ");
+    }
+    // #10016: a naked BLR without unwind rows loses the caller's LR
+    // on throw. Own the complete procedure so the CFA is defined even
+    // when the enclosing C function has no compiler-generated CFI.
+    emit_c(bridge_context_name(stack));
+    emit_c(" *io __attribute__((swift_context))");
+    if (stack) emit_c(", uint64_t self");
+    emit_c(") __asm__(\"");
+    name();
+    emit_c("\");\n__asm__(\".text\\n.p2align 2\\n");
+    name();
+    emit_c(R"bridge(:\n.cfi_startproc\n"
+            "stp x29, x30, [sp, #-32]!\n"
+            ".cfi_def_cfa_offset 32\n.cfi_offset x29, -32\n.cfi_offset x30, -24\n"
+            "mov x29, sp\n"
+            "ldp x16, x8, [x20]\n"
+            "ldp x9, x10, [x20, #16]\n"
+)bridge");
+    emit_c(stack ? "\"str x20, [sp, #16]\\n.cfi_offset x20, -16\\n\"\n" :
+                   "\"stp x9, x10, [sp, #16]\\n\"\n");
+    emit_c(R"bridge("ldp q0, q1, [x9]\n"
+            "ldp q2, q3, [x9, #32]\n"
+            "ldp q4, q5, [x10]\n"
+            "ldp q6, q7, [x10, #32]\n"
+)bridge");
+    // #10016 / 4927999910: the explicit prefix starts at X0.
+    // Restore only its suffix. The stack helper takes the original
+    // X20 in its ninth GP slot and saves the descriptor across BLR.
+    if (gp < 8u) {
+      emit_c("\"ldr x11, [x20, #32]\\n\"\n");
+      for (uint32_t r = gp; r < 8u; ++r) {
+        emit_c("\"ldr x");
+        emit_u64_dec(r);
+        emit_c(", [x11, #");
+        emit_u64_dec(8u * r);
+        emit_c("]\\n\"\n");
+      }
+    }
+    // PR #10016 / 4867976228, test_opaque_stack_window. Copy exactly
+    // the caller's padded area in aligned chunks, from high to low.
+    // The target may change any of these bytes. Anchor the CFA at
+    // X29 across the dynamic allocation and restore SP on copy-back.
+    // #10016, test_sparse_stack_window. A caller touching only SP+8
+    // does not bound callee writes at SP+16. Reserve the untouched tail
+    // first, probing in aligned chunks, then copy the observable prefix.
+    if (stack) {
+      emit_c(R"bridge(".cfi_def_cfa_register x29\n"
+            "ldr x14, [x20, #56]\n"
+)bridge");
+      emit_c(R"bridge(            "cbz x14, 5f\n"
+            "4: stp xzr, xzr, [sp, #-16]!\n"
+            "subs x14, x14, #16\n"
+            "b.ne 4b\n"
+            "5:\n"
+)bridge");
+      emit_c(R"bridge(            "ldp x12, x13, [x20, #40]\n"
+            "add x12, x12, x13\n"
+            "2: ldr q16, [x12, #-16]!\n"
+            "str q16, [sp, #-16]!\n"
+            "subs x13, x13, #16\n"
+            "b.ne 2b\n"
+)bridge");
+      emit_c(R"bridge(            "ldr x20, [x29, #32]\n"
+)bridge");
+    }
+    emit_c("\"blr x16\\n\"\n");
+    if (stack) {
+      // PR #10016 (Round 5 Agent D, test_aapcs64_combined_stack_and_x8_unaligned_copyback_and_prologue_save):
+      // When io->x8 points inside [io->stack, io->stack + io->stack_bytes) (e.g. X8=SP+8 in
+      // corpus 2354 or X8=SP+80 in corpus 1542), clamp copy-back to [0, x8 - stack) so
+      // restoring outgoing stack args never overwrites the callee's indirect result written
+      // directly into stack_frame.
+      emit_c(R"bridge("ldr x20, [x29, #16]\n.cfi_restore x20\n"
+            "ldp x12, x13, [x20, #40]\n"
+            "ldr x14, [x20, #8]\n"
+            "sub x15, x14, x12\n"
+            "cmp x15, x13\n"
+            "csel x13, x15, x13, lo\n"
+            "cbz x13, 31f\n"
+            "3: cmp x13, #16\n"
+            "b.lo 30f\n"
+            "ldr q16, [sp], #16\n"
+            "str q16, [x12], #16\n"
+            "sub x13, x13, #16\n"
+            "cbnz x13, 3b\n"
+            "b 31f\n"
+            "30: mov x15, sp\n"
+            "32: ldrb w16, [x15], #1\n"
+            "strb w16, [x12], #1\n"
+            "subs x13, x13, #1\n"
+            "b.ne 32b\n"
+            "31: mov sp, x29\n"
+            ".cfi_def_cfa sp, 32\n"
+)bridge");
+    }
+    emit_c(R"bridge("ldr x11, [x20, #32]\n"
+            "cbz x11, 1f\n"
+            "stp x0, x1, [x11]\n"
+            "stp x2, x3, [x11, #16]\n"
+            "stp x4, x5, [x11, #32]\n"
+            "stp x6, x7, [x11, #48]\n"
+)bridge");
+    if (func.arm64_capture_x8) emit_c("\"str x8, [x11, #64]\\n\"\n");
+    emit_c(stack ? "\"1: ldp x9, x10, [x20, #16]\\n\"\n" :
+                   "\"1: ldp x9, x10, [sp, #16]\\n\"\n");
+    emit_c(R"bridge("stp q0, q1, [x9]\n"
+            "stp q2, q3, [x9, #32]\n"
+            "stp q4, q5, [x10]\n"
+            "stp q6, q7, [x10, #32]\n"
+            "ldp x29, x30, [sp], #32\n"
+            ".cfi_def_cfa_offset 0\n.cfi_restore x29\n.cfi_restore x30\n"
+            "ret\n.cfi_endproc\n");
+#endif
+)bridge");
+  }
+
+  void emit_entry_gp_assignment(uint32_t r) {
+    if (!cur_func_ || !cur_func_->params || r >= cur_func_->param_count) {
+      declaration_conflict_ = true;
+      return;
+    }
+    const auto& p = cur_func_->params[r];
+    if (!is_data_ptr(p.type) && (!is_gp_int(p.type) || p.type.width_bits != 64u)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    emit_sv(cur_func_->arm64_x8_gp_name);
+    emit_ch('[');
+    emit_u64_dec(r);
+    emit_c("] = (uint64_t)");
+    emit_sv(p.name);
+  }
+
+  // #10016 / 4938781432, test_frame_gp_alias, corpus 495. A separate
+  // inline definition hides the actual C body from single-function
+  // consumers. Prepare this terminal BL directly in its private body.
+  // Store each vector individually so -O0 needs no external memcpy.
+  void emit_step_name(uint32_t k) {
+    emit_sv(step_base_name_);
+    emit_ch('_');
+    emit_u64_dec(k);
+  }
+
+  void emit_frame_step_arguments(const CExpr* e, uint32_t indent, uint32_t depth) {
+    if (!e || e->kind != CEXPR_CALL || !(e->flags & kCExprFlagFrameStep) ||
+        e->lhs || e->text.empty() || frame_out_.empty()) {
+      declaration_conflict_ = true;
+      return;
+    }
+    auto field = [&](const char* member) {
+      emit_c(";\n");
+      emit_indent(indent);
+      emit_sv(frame_out_);
+      emit_c("->");
+      emit_c(member);
+    };
+    emit_sv(frame_out_);
+    emit_c("->target = (void (*)(void))");
+    emit_sv(e->text);
+    if (e->rhs) {
+      field("result = (void*)(uint64_t)(");
+      emit_expr(e->rhs, depth);
+      emit_ch(')');
+    }
+    uint32_t ai = 0u;
+    for (uint32_t j = 0u; j < 8u; ++j) {
+      if (!(e->frame_step_gp_mask & (1u << j))) continue;
+      if (!e->args || ai >= e->arg_count || !e->args[ai]) {
+        declaration_conflict_ = true;
+        return;
+      }
+      field("gp[");
+      emit_u64_dec(j);
+      emit_c("] = (uint64_t)(");
+      emit_expr(e->args[ai++], depth);
+      emit_ch(')');
+    }
+    for (uint32_t j = 0u; j < 8u; ++j) {
+      if (!(e->frame_step_vec_mask & (1u << j))) continue;
+      if (!e->args || ai >= e->arg_count || !e->args[ai]) {
+        declaration_conflict_ = true;
+        return;
+      }
+      const CExpr* va = e->args[ai++];
+      const CType vt = printed_type(va);
+      field(j < 4u ? "lo.v" : "hi.v");
+      emit_u64_dec(j % 4u);
+      if (vt.width_bits == 128u && vt.kind == CTYPE_CUSTOM && vt.custom_name == hex::StringView("hex_vec128_t", 12u)) {
+        emit_c(" = ");
+        emit_expr(va, depth);
+      } else {
+        const uint32_t nb = (vt.width_bits == 32u) ? 4u : (vt.width_bits == 64u ? 8u : 16u);
+        emit_c(" = (hex_vec128_t){0}; __builtin_memcpy(&");
+        emit_sv(frame_out_);
+        emit_c(j < 4u ? "->lo.v" : "->hi.v");
+        emit_u64_dec(j % 4u);
+        emit_c(", &(");
+        emit_type(vt);
+        emit_c("){");
+        emit_expr(va, depth);
+        emit_c("}, ");
+        emit_u64_dec(nb);
+        emit_ch(')');
+      }
+    }
+    if (ai != e->arg_count) declaration_conflict_ = true;
+  }
+
+  void emit_frame_arguments(const CExpr* e, uint32_t indent, uint32_t depth) {
+    const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
+    // #10016, test_terminal_frame_bank_join. A conditional producer
+    // updates hex_gp on its edge only. Read its untouched suffix here.
+    if (!e->args || e->arg_count < first + 2u || e->arg_count > first + 10u ||
+        (e->arg_count < first + 10u && (!call_decls_ || !call_decls_->needs_gp_bank() ||
+                                        cur_func_->arm64_x8_gp_name.empty())) ||
+        e->stack_gp_sources || e->arg_count != e->call_sig->param_count ||
+        e->outgoing_stack_bytes != cur_func_->arm64_frame_bytes || e->lhs || e->text.empty() ||
+        e->rhs || (e->third && cur_func_->arm64_frame_tail.empty()) ||
+        e->restore_entry_gp || (e->call_sig->bridge_gp_results && (!cur_func_ || cur_func_->arm64_frame_steps <= 1u)) ||
+        (e->flags & (kCExprFlagZeroQ0 | kCExprFlagCapturedX8)) || frame_out_.empty()) {
+      declaration_conflict_ = true;
+      return;
+    }
+    const uint32_t gp = e->arg_count - first - 2u;
+    auto field = [&](const char* member) {
+      emit_c(";\n");
+      emit_indent(indent);
+      emit_sv(frame_out_);
+      emit_c("->");
+      emit_c(member);
+    };
+    emit_sv(frame_out_);
+    emit_c("->target = (void (*)(void))");
+    emit_sv(e->text);
+    field("result = ");
+    if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
+    else if (e->flags & kCExprFlagEntryX8) emit_sv(entry_x8_);
+    else emit_ch('0');
+    for (uint32_t j = 0u; j < 8u; ++j) {
+      field("gp[");
+      emit_u64_dec(j);
+      emit_c("] = ");
+      if (j >= gp) {
+        emit_sv(cur_func_->arm64_x8_gp_name);
+        emit_ch('[');
+        emit_u64_dec(j);
+        emit_ch(']');
+        continue;
+      }
+      const auto* arg = e->args[first + j];
+      const auto type = printed_type(arg);
+      if (type.ptr_depth || type.kind == CTYPE_PTR) emit_c("(uint64_t)");
+      emit_child_expr(arg, expr_precedence(arg) < 14u, depth);
+    }
+    for (uint32_t j = 0u; j < 8u; ++j) {
+      const auto* group = e->args[first + gp + j / 4u];
+      if (!group || group->kind != CEXPR_VAR) { declaration_conflict_ = true; return; }
+      field(j < 4u ? "lo.v" : "hi.v");
+      emit_u64_dec(j % 4u);
+      emit_c(" = ");
+      const CExpr* vec_override = (cur_func_ && j < cur_func_->arm64_frame_vec_count &&
+                                   cur_func_->arm64_frame_vecs && cur_func_->arm64_frame_vecs[j])
+          ? cur_func_->arm64_frame_vecs[j] : (!j && e->third ? e->third : nullptr);
+      if (vec_override) {
+        emit_child_expr(vec_override, expr_precedence(vec_override) < 2u, depth);
+      } else {
+        emit_sv(group->text);
+        emit_c(".v");
+        emit_u64_dec(j % 4u);
+      }
+    }
+  }
+
+  void emit_x8_vector_call(const CExpr* e, uint32_t depth) {
+    const uint32_t first = e->call_sig->indirect_result_x8 ? 1u : 0u;
+    // #10016 / 4938269480, test_direct_call_extern_decls_and_x0_casts.
+    // A standalone GP8 stack call has no function to select its frame
+    // layout, even though it needs no additional GP arguments.
+    if ((e->outgoing_stack_bytes && (!cur_func_ || cur_func_->arm64_frame_bytes)) ||
+        !e->args || e->arg_count < first + 2u || e->arg_count > first + 10u ||
+        // #10016 (test_aapcs64_x8_icall_distinct_target_and_sret): AAPCS64 BLR
+        // with local X8 indirect result passes target in e->lhs and X8 in args[0]
+        // (first==0) while carrying kCExprFlagEntryX8 or kCExprFlagCapturedX8.
+        (e->lhs && !e->outgoing_stack_bytes && !first && !(e->flags & (kCExprFlagEntryX8 | kCExprFlagCapturedX8))) ||
+        e->arg_count != e->call_sig->param_count) {
+      declaration_conflict_ = true;
+      return;
+    }
+    const uint32_t gp = e->arg_count - first - 2u;
+    const uint32_t result_count = e->call_sig->bridge_gp_results;
+    // #10016, test_register_gp_results. A direct GP1 bridge stores
+    // X0..X7 before the tuple is read. Require that bank even for GP2.
+    // #10016 / 4938051212, test_eight_gp_results. GP8 also saves
+    // post-BL results, independently of the input restore loop.
+    // #10016 (corpus 2146, test_aapcs64_x8_icall_multi_gp_result): captured
+    // indirect calls (e->lhs) with a writable GP bank save X0..X7 into hex_gp.
+    if (result_count && (!call_decls_ || !call_decls_->needs_gp_bank() ||
+                         result_count < 2u || result_count > 4u ||
+                         e->type.kind != CTYPE_CUSTOM || e->type.ptr_depth ||
+                         e->type.width_bits != result_count * 64u)) {
+      declaration_conflict_ = true;
+      return;
+    }
+    if (result_count) emit_ch('(');
+    const CBridgeOverrideNode* ov = nullptr;
+    if (cur_func_) {
+      for (const CBridgeOverrideNode* n = cur_func_->arm64_bridge_overrides; n; n = n->next) {
+        if (n->call == e) { ov = n; break; }
+      }
+    }
+    const bool zero_q0 = e->flags & kCExprFlagZeroQ0;
+    const bool has_pre = e->restore_entry_gp || zero_q0 || e->third ||
+                         (ov && (ov->vec_mask || ov->gp_mask));
+    if (has_pre) {
+      // Sequence the restores/overrides with this call even inside a conditional.
+      emit_ch('(');
+      if (zero_q0 || e->third) {
+        emit_child_expr(e->args[gp + first], false, depth);
+        emit_c(".v0 = ");
+        if (zero_q0) emit_c("(hex_vec128_t){0}");
+        else emit_child_expr(e->third, expr_precedence(e->third) < 2u, depth);
+        emit_c(", ");
+      }
+      if (ov && ov->vec_mask) {
+        for (uint32_t r = 0u; r < 8u; ++r) {
+          if (!(ov->vec_mask & (1u << r)) || !ov->vec_exprs[r]) continue;
+          emit_child_expr(e->args[gp + first + (r / 4u)], false, depth);
+          emit_c(".v");
+          emit_u64_dec(r % 4u);
+          emit_c(" = ");
+          emit_child_expr(ov->vec_exprs[r], expr_precedence(ov->vec_exprs[r]) < 2u, depth);
+          emit_c(", ");
+        }
+      }
+      for (uint32_t r = gp; r < 8u; ++r) {
+        if (ov && (ov->gp_mask & (1u << r)) && ov->gp_exprs[r]) {
+          emit_sv(cur_func_->arm64_x8_gp_name);
+          emit_ch('[');
+          emit_u64_dec(r);
+          emit_c("] = ");
+          emit_child_expr(ov->gp_exprs[r], expr_precedence(ov->gp_exprs[r]) < 2u, depth);
+          emit_c(", ");
+        } else if (e->restore_entry_gp & (1u << r)) {
+          emit_entry_gp_assignment(r);
+          emit_c(", ");
+        }
+      }
+    }
+    const bool stack = e->outgoing_stack_bytes != 0u;
+    if (stack && (e->outgoing_stack_bytes % 16u ||
+                  (gp < 8u && (!call_decls_ || !call_decls_->needs_gp_bank())))) {
+      declaration_conflict_ = true;
+      return;
+    }
+    emit_c(vector_helper_name(stack));
+    emit_u64_dec(stack ? 8u : gp);
+    emit_ch('(');
+    for (uint32_t j = first; j < first + gp; ++j) {
+      // #10016, test_x8_repeated_target_vectors. The wrapper takes
+      // uint64_t regardless of the declaration selected for the target.
+      // A sibling pointer argument must not cast this site's integer.
+      const auto type = printed_type(e->args[j]);
+      const bool pointer = type.ptr_depth || type.kind == CTYPE_PTR;
+      if (pointer) emit_c("(uint64_t)(");
+      emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 2u, depth);
+      if (pointer) emit_ch(')');
+      emit_c(", ");
+    }
+    // PR #10016, test_opaque_stack_chain. The stack helper always
+    // receives eight GP lanes. Feed its suffix from the preceding BL,
+    // never from stale entry arguments.
+    if (stack) {
+      for (uint32_t r = gp; r < 8u; ++r) {
+        emit_sv(cur_func_->arm64_x8_gp_name);
+        emit_ch('[');
+        // #10016, test_stack_gp_source_lanes. Read the selected
+        // post-BL lane, even when two arguments use the same X2.
+        const auto source = (e->stack_gp_sources >> (4u * r)) & 15u;
+        if (source >= 8u) { declaration_conflict_ = true; return; }
+        emit_u64_dec(source ? source : r);
+        emit_c("], ");
+      }
+    }
+    emit_c("&(");
+    emit_c(bridge_context_name(stack));
+    emit_c("){(void (*)(void))");
+    if (e->lhs) emit_child_expr(e->lhs, expr_precedence(e->lhs) < 14u, depth);
+    else emit_sv(e->text);
+    emit_c(", ");
+    if (first) emit_child_expr(e->args[0], expr_precedence(e->args[0]) < 2u, depth);
+    else if (e->flags & kCExprFlagEntryX8) emit_sv(entry_x8_);
+    else if ((e->flags & kCExprFlagCapturedX8) || (cur_func_ && cur_func_->arm64_capture_x8)) {
+      // #10016 / 4937068357, test_direct_x8_chain. Only a proven
+      // producer can supply lane 8. A missing edge must not turn
+      // a saved register into a null pointer.
+      if (!(e->flags & kCExprFlagCapturedX8) || e->captured_x8_lane > 8u ||
+          !cur_func_ || !cur_func_->arm64_capture_x8 ||
+          !call_decls_ || !call_decls_->needs_gp_bank()) {
+        declaration_conflict_ = true;
+        return;
+      }
+      emit_c("(void*)");
+      emit_sv(cur_func_->arm64_x8_gp_name);
+      emit_ch('[');
+      emit_u64_dec(e->captured_x8_lane);
+      emit_ch(']');
+    } else emit_ch('0');
+    for (uint32_t j = gp + first; j < e->arg_count; ++j) {
+      emit_c(", &");
+      emit_child_expr(e->args[j], expr_precedence(e->args[j]) < 15u, depth);
+    }
+    if (call_decls_ && call_decls_->needs_gp_bank()) {
+      emit_c(", ");
+      emit_sv(cur_func_->arm64_x8_gp_name);
+    } else if (stack) {
+      emit_c(", 0");
+    }
+    if (stack) {
+      emit_c(", stack_frame, ");
+      emit_u64_dec(e->outgoing_stack_bytes);
+      if (cur_func_->arm64_stack_padding) {
+        emit_c(", ");
+        emit_u64_dec(cur_func_->arm64_stack_padding);
+      }
+    }
+    if (stack && e->rhs) {
+      // #10016, test_single_gp_window. Keep the saved value at SP+0
+      // distinct from the loaded receiver in X20 at the call.
+      emit_c("}, (uint64_t)(");
+      emit_child_expr(e->rhs, false, depth);
+      emit_c("))");
+    } else if (stack) {
+      emit_c("}, ");
+      emit_sv(entry_x20_);
+      emit_ch(')');
+    } else emit_c("})");
+    if (has_pre) emit_ch(')');
+    // The comma operator sequences the single call before reading
+    // its saved outputs, even when the GP input bank was full.
+    if (result_count) {
+      emit_c(", (");
+      emit_type(e->type);
+      emit_c("){");
+      for (uint32_t r = 0u; r < result_count; ++r) {
+        if (r) emit_c(", ");
+        emit_sv(cur_func_->arm64_x8_gp_name);
+        emit_ch('[');
+        emit_u64_dec(r);
+        emit_ch(']');
+      }
+      emit_c("})");
+    }
+  }
+
   // `set` must outlive printing of the function body (see print_function).
   void emit_call_extern_decls(const CFuncAst& func, CallExternSet& set) {
     // Collect cast-call targets first so many distinct direct callees cannot
@@ -2033,6 +6642,10 @@ class CPrinter {
     }
     if (set.worklist_oom) { oom_ = true; return; }
     if (set.incomplete) { declaration_conflict_ = true; return; }
+    if (func.arm64_capture_x8) {
+      if (!set.x8_bridges && !set.stack_bridges) { declaration_conflict_ = true; return; }
+      set.reads_gp_results = true;
+    }
     call_decls_ = &set;
     for (uint32_t i = 0u; i < set.count; ++i) {
       if (set.state[i] == CallExternState::Conflict) {
@@ -2063,8 +6676,10 @@ class CPrinter {
           break;
       }
       emit_c("extern ");
-      if (set.state[i] == CallExternState::DirectAgreed && set.sigs[i]) {
+      if (set.sigs[i] && (set.state[i] == CallExternState::DirectAgreed ||
+                          (!set.has_unproto_void[i] && set.sigs[i]->x8_vector_inout))) {
         const CFuncSig* sig = set.sigs[i];
+        if (sig->indirect_result_x8) emit_c("__attribute__((swiftcall)) ");
         emit_type(sig->ret_type);
         emit_ch(' ');
         emit_sv(set.names[i]);
@@ -2075,6 +6690,7 @@ class CPrinter {
           for (uint32_t p = 0u; p < sig->param_count; ++p) {
             if (p > 0u) emit_c(", ");
             emit_type(sig->param_types[p]);
+            if (!p && sig->indirect_result_x8) emit_c(" __attribute__((swift_indirect_result))");
           }
           if (sig->is_variadic) {
             emit_c(", ...");
@@ -2097,6 +6713,9 @@ class CPrinter {
         emit_c("#endif\n");
       }
     }
+    for (uint32_t gp = 0u; gp <= 8u; ++gp)
+      if (set.x8_bridges & (1u << gp)) emit_x8_vector_bridge(func, gp);
+    if (set.stack_bridges) emit_x8_vector_bridge(func, 8u, true);
   }
 
   bool ensure_capacity_for_text(size_t needed_text_len) {
@@ -3077,8 +7696,35 @@ class CPrinter {
         emit_ch('"');
         break;
 
+      case CEXPR_RESUME_ERROR:
+        if (!cur_func_ || !cur_func_->resume_x8_general ||
+            (!cur_func_->resume_error_slot && !cur_func_->resume_error_carrier_slot &&
+             !cur_func_->resume_physical_error)) {
+          declaration_conflict_ = true;
+          return;
+        }
+        if (cur_func_->resume_test_count) {
+          // Structured code can duplicate a join. Count distinct
+          // original tests so a duplicate cannot hide a missing branch.
+          uint32_t i = 0u;
+          while (i < resume_error_reads_ && resume_error_pcs_[i] != e->source_addr) ++i;
+          if (i == resume_error_reads_) {
+            if (i >= 16u) { declaration_conflict_ = true; return; }
+            resume_error_pcs_[resume_error_reads_++] = e->source_addr;
+          }
+        } else {
+          ++resume_error_reads_;
+        }
+        emit_sv(frame_out_); emit_ch('[');
+        emit_u64_dec(cur_func_->resume_physical_error ? 11u :
+                     cur_func_->resume_error_slot ? cur_func_->resume_error_slot
+                                                  : cur_func_->resume_error_carrier_slot);
+        emit_ch(']');
+        break;
       case CEXPR_VAR:
-        if (!renamed_main_.empty() && e->text == hex::StringView("main", 4u)) {
+        if (e->flags & kCExprFlagEntryX8) {
+          emit_sv(entry_x8_);
+        } else if (!renamed_main_.empty() && e->text == hex::StringView("main", 4u)) {
           emit_sv(renamed_main_);
         } else {
           emit_sv(e->text);
@@ -3239,6 +7885,10 @@ class CPrinter {
       }
 
       case CEXPR_CALL: {
+        if (e->call_sig && e->call_sig->x8_vector_inout) {
+          emit_x8_vector_call(e, depth);
+          break;
+        }
         CType declared{};
         const bool has_decl = (e != suppress_call_site_cast_expr_) && declared_call_type(e, &declared);
         const bool site_cast = has_decl && call_site_needs_cast_with_decl(e, declared);
@@ -3254,6 +7904,23 @@ class CPrinter {
           const CExpr* callee = unwrap_cast(e->lhs, depth + 1u);
           const bool need_p = expr_precedence(callee) < 15u;
           emit_child_expr(callee, need_p, depth);
+        } else if (needs_indirect_x8_cast(e)) {
+          const CFuncSig* sig = e->call_sig;
+          emit_c("((__attribute__((swiftcall)) ");
+          emit_type(sig->ret_type);
+          emit_c(" (*)(");
+          for (uint32_t p = 0u; p < sig->param_count; ++p) {
+            if (p > 0u) emit_c(", ");
+            emit_type(sig->param_types[p]);
+            if (p == 0u) emit_c(" __attribute__((swift_indirect_result))");
+          }
+          emit_c("))(void*)");
+          if (!renamed_main_.empty() && e->text == hex::StringView("main", 4u)) {
+            emit_sv(renamed_main_);
+          } else {
+            emit_sv(e->text);
+          }
+          emit_ch(')');
         } else if (!renamed_main_.empty() && e->text == hex::StringView("main", 4u)) {
           emit_sv(renamed_main_);
         } else {
@@ -3265,6 +7932,9 @@ class CPrinter {
           const CExpr* arg = unwrap_cast(e->args[i], depth + 1u);
           emit_call_arg(e, i, arg, depth);
         }
+        if (e->flags & kCExprFlagUnknownIndirectResult) emit_c(" /* unresolved X8 indirect result */");
+        if (e->flags & kCExprFlagUnknownSimdArg) emit_c(" /* unresolved SIMD argument */");
+        if (e->flags & kCExprFlagUnknownStackArgs) emit_c(" /* unresolved stack arguments */");
         emit_ch(')');
         if (site_cast) emit_ch(')');
         break;
@@ -3355,8 +8025,19 @@ class CPrinter {
         emit_child_expr(r, expr_precedence(r) < 2u, depth);
       }
     } else if (init->kind == CSTMT_EXPR && init->expr) {
-      emit_expr(init->expr, depth + 1u);
+      emit_discarded_expr(init->expr, depth + 1u);
     }
+  }
+
+  // PR #10016, corpus 2422/2515, test_direct_call_extern_decls_and_x0_casts.
+  // A discarded ((T*)callee(...)) triggers -Wunused-value. Suppress only
+  // the root call's inferred X0 conversion. Its arguments still consume
+  // their values, including any nested call-site conversions.
+  void emit_discarded_expr(const CExpr* e, uint32_t depth) {
+    const auto* saved = suppress_call_site_cast_expr_;
+    suppress_call_site_cast_expr_ = e;
+    emit_expr(e, depth);
+    suppress_call_site_cast_expr_ = saved;
   }
 
   void emit_stmt(const CStmt* s, uint32_t indent, uint32_t depth, bool trailing_in_block = true) {
@@ -3367,6 +8048,22 @@ class CPrinter {
       return;
     }
 
+    if (cur_func_ && cur_func_->resume_sites &&
+        (s->kind == CSTMT_ASSIGN || s->kind == CSTMT_EXPR ||
+         ((cur_func_->resume_general || cur_func_->resume_x8_general) && s->kind == CSTMT_RETURN))) {
+      const auto* raw_e = s->kind == CSTMT_ASSIGN ? s->rhs : s->expr;
+      const auto* unwrapped = cur_func_->resume_x8_general ? unwrap_resume_call(raw_e) : nullptr;
+      const auto* e = unwrapped ? unwrapped : raw_e;
+      if (const auto id = resume_id(e); id &&
+          !(cur_func_->resume_x8_general && s->kind == CSTMT_RETURN && !cur_func_->resume_sites[id - 1u].is_tail)) {
+        record_line(s->source_addr, s->source_block);
+        if (cur_func_->resume_general)
+          emit_resume_call_general(s, e, s->kind == CSTMT_ASSIGN ? s->expr : nullptr, id, indent, depth);
+        else
+          emit_resume_call(s, e, raw_e, s->kind == CSTMT_ASSIGN ? s->expr : nullptr, id, indent, depth);
+        return;
+      }
+    }
     switch (s->kind) {
       case CSTMT_BLOCK:
         emit_indent(indent);
@@ -3438,7 +8135,10 @@ class CPrinter {
         emit_c("; ");
         if (s->cond) emit_expr(s->cond, depth + 1u);
         emit_c("; ");
-        if (s->expr) emit_expr(s->expr, depth + 1u);
+        if (cur_func_ && cur_func_->arm64_frame_bytes && s->expr && s->expr->kind == CEXPR_CALL &&
+            s->expr->call_sig && s->expr->call_sig->x8_vector_inout && s->expr->outgoing_stack_bytes)
+          emit_frame_arguments(s->expr, indent, depth + 1u);
+        else if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
         emit_c(") {\n");
         emit_block_body(s->body, indent + 1u, depth);
         emit_indent(indent);
@@ -3537,23 +8237,117 @@ class CPrinter {
         emit_indent(indent);
         const CExpr* l = unwrap_cast(s->expr, depth + 1u);
         const CExpr* r = unwrap_cast(s->rhs, depth + 1u);
-        emit_child_expr(l, expr_precedence(l) < 14u, depth);
-        emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));
-        if (l && s->assign_op == CASSIGN_EQ) {
-          emit_assigned_value(printed_type(l), r, depth);
+        // #10016, test_resume_low_frame_record. STUR D0,[SP,#12]
+        // writes eight bytes at four-byte alignment. Copy the bits of the
+        // materialized load without constructing an unaligned double lvalue.
+        if (cur_func_ && cur_func_->resume_fp_depth && s->assign_op == CASSIGN_EQ &&
+            l && l->kind == CEXPR_DEREF && l->lhs && l->lhs->kind == CEXPR_CAST &&
+            l->lhs->lhs && !l->type.ptr_depth && l->type.kind == CTYPE_FLOAT &&
+            l->type.width_bits == 64u && r && r->kind == CEXPR_VAR &&
+            !r->type.ptr_depth && r->type.kind == CTYPE_FLOAT && r->type.width_bits == 64u) {
+          emit_c("__builtin_memcpy((void*)(uintptr_t)(");
+          emit_expr(l->lhs->lhs, depth + 1u);
+          emit_c("), &");
+          emit_expr(r, depth + 1u);
+          emit_c(", 8);");
+          emit_trailing_comment(s);
+          emit_ch('\n');
+          break;
+        }
+        // #10016, test_joined_scratch_comparisons. LDUR Xn can read
+        // the last eight bytes of an inline string at an odd offset.
+        // Copy into the unsigned destination without an unaligned lvalue.
+        const CExpr* addr = opts_.joined_tagged_x0 && r && r->kind == CEXPR_DEREF &&
+            r->lhs && r->lhs->kind == CEXPR_CAST ? r->lhs->lhs : nullptr;
+        if (addr && addr->kind == CEXPR_BINARY && addr->op == CBIN_ADD &&
+            addr->rhs && addr->rhs->kind == CEXPR_CONST_INT && (addr->rhs->int_val & 7u) &&
+            s->assign_op == CASSIGN_EQ && l && l->kind == CEXPR_VAR &&
+            !l->type.ptr_depth && l->type.kind == CTYPE_UINT && l->type.width_bits == 64u &&
+            !r->type.ptr_depth && r->type.kind == CTYPE_UINT && r->type.width_bits == 64u) {
+          emit_c("__builtin_memcpy(&");
+          emit_expr(l, depth + 1u);
+          emit_c(", (const void*)(uintptr_t)(");
+          emit_expr(addr, depth + 1u);
+          emit_c("), 8)");
+        // #10016 (3654), test_saved_double_results. At -O2 the compiler
+        // can exchange the two FADD operands, changing which NaN payload
+        // reaches D0. Keep this final addition in architectural order.
+        } else if (opts_.joined_d_count && s->resume_write == 0x50u &&
+            r && r->kind == CEXPR_BINARY && r->op == CBIN_ADD && l &&
+            !l->type.ptr_depth && l->type.kind == CTYPE_FLOAT && l->type.width_bits == 64u) {
+          if (ordered_add_name_.empty()) { declaration_conflict_ = true; return; }
+          emit_expr(l, depth + 1u); emit_c(" = "); emit_sv(ordered_add_name_);
+          emit_c("((double)("); emit_expr(r->lhs, depth + 1u);
+          emit_c("), (double)("); emit_expr(r->rhs, depth + 1u); emit_c("))");
         } else {
-          emit_child_expr(r, expr_precedence(r) < 2u, depth);
+          emit_child_expr(l, expr_precedence(l) < 14u, depth);
+          emit_c(assign_op_str(static_cast<CAssignOp>(s->assign_op)));
+          if (l && s->assign_op == CASSIGN_EQ) {
+            emit_assigned_value(printed_type(l), r, depth);
+          } else {
+            emit_child_expr(r, expr_precedence(r) < 2u, depth);
+          }
         }
         emit_ch(';');
         emit_trailing_comment(s);
         emit_ch('\n');
+        if (cur_func_ && cur_func_->resume_sites && s->resume_write) {
+          const uint8_t rw = s->resume_write;
+          const bool is_vec_rw = (rw >= 0x40u && rw <= 0x67u && (rw & 0x0Fu) < 8u &&
+              ((rw & 0xF0u) == 0x40u || (rw & 0xF0u) == 0x50u || (rw & 0xF0u) == 0x60u));
+          if (is_vec_rw) {
+            const uint32_t vreg = rw & 0x0Fu;
+            const uint32_t bank_idx = (cur_func_->resume_general ? 12u : 22u) + 2u * vreg;
+            const uint8_t mode = rw & 0xF0u;
+            const auto& lt = s->expr->type;
+            if (mode == 0x40u) {
+              emit_indent(indent); emit_c("__builtin_memcpy(&");
+              emit_sv(frame_out_); emit_ch('['); emit_u64_dec(bank_idx); emit_c("], &");
+              emit_expr(s->expr, depth + 1u); emit_c(", 16);\n");
+            } else if (mode == 0x50u) {
+              if (lt.ptr_depth == 0u && (lt.kind == CTYPE_INT || lt.kind == CTYPE_UINT) && lt.width_bits == 64u) {
+                emit_indent(indent); emit_sv(frame_out_); emit_ch('['); emit_u64_dec(bank_idx);
+                emit_c("] = (uint64_t)("); emit_expr(s->expr, depth + 1u); emit_c(");\n");
+              } else {
+                emit_indent(indent); emit_c("__builtin_memcpy(&");
+                emit_sv(frame_out_); emit_ch('['); emit_u64_dec(bank_idx); emit_c("], &");
+                emit_expr(s->expr, depth + 1u); emit_c(", 8);\n");
+              }
+              emit_indent(indent); emit_sv(frame_out_); emit_ch('['); emit_u64_dec(bank_idx + 1u);
+              emit_c("] = 0;\n");
+            } else {
+              emit_indent(indent); emit_sv(frame_out_); emit_ch('['); emit_u64_dec(bank_idx);
+              emit_c("] = 0;\n");
+              emit_indent(indent); emit_sv(frame_out_); emit_ch('['); emit_u64_dec(bank_idx + 1u);
+              emit_c("] = 0;\n");
+              if (lt.ptr_depth == 0u && (lt.kind == CTYPE_INT || lt.kind == CTYPE_UINT) && lt.width_bits == 32u) {
+                emit_indent(indent); emit_sv(frame_out_); emit_ch('['); emit_u64_dec(bank_idx);
+                emit_c("] = (uint64_t)(uint32_t)("); emit_expr(s->expr, depth + 1u); emit_c(");\n");
+              } else {
+                emit_indent(indent); emit_c("__builtin_memcpy(&");
+                emit_sv(frame_out_); emit_ch('['); emit_u64_dec(bank_idx); emit_c("], &");
+                emit_expr(s->expr, depth + 1u); emit_c(", 4);\n");
+              }
+            }
+          } else {
+            emit_indent(indent);
+            emit_sv(frame_out_);
+            emit_c(rw == 0x70u ? "[0] = " : rw == 0x71u ? "[1] = " : rw == 20u ? "[11] = " : "[8] = ");
+            emit_c(rw == 32u ? "(uint32_t)" : "(uint64_t)");
+            emit_expr(s->expr, depth + 1u);
+            emit_c(";\n");
+          }
+        }
         break;
       }
 
       case CSTMT_EXPR:
         record_line(s->source_addr, s->source_block);
         emit_indent(indent);
-        if (s->expr) emit_expr(s->expr, depth + 1u);
+        if (cur_func_ && cur_func_->arm64_frame_bytes && s->expr && s->expr->kind == CEXPR_CALL &&
+            s->expr->call_sig && s->expr->call_sig->x8_vector_inout && s->expr->outgoing_stack_bytes)
+          emit_frame_arguments(s->expr, indent, depth + 1u);
+        else if (s->expr) emit_discarded_expr(s->expr, depth + 1u);
         emit_ch(';');
         emit_trailing_comment(s);
         emit_ch('\n');
@@ -3623,6 +8417,70 @@ class CPrinter {
   bool oom_ = false;
   bool declaration_conflict_ = false;
   hex::StringView renamed_main_{};
+  hex::StringView entry_x8_{"hex_entry_x8"};
+  hex::StringView entry_x20_{"hex_entry_x20"};
+  hex::StringView frame_out_{};
+  hex::StringView frame_carry_{};
+  hex::StringView resume_pc_{}, resume_gp0_{}, resume_tmp_{};
+  const CExpr* resume_local_[32]{};
+  struct GeneralLiveSet {
+    uint64_t w[8]{};
+    bool test(uint32_t i) const { return i < 512u && ((w[i >> 6] & (1ULL << (i & 63u))) != 0ULL); }
+    void set(uint32_t i) { if (i < 512u) w[i >> 6] |= (1ULL << (i & 63u)); }
+    void clear(uint32_t i) { if (i < 512u) w[i >> 6] &= ~(1ULL << (i & 63u)); }
+    bool any() const {
+      return (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) != 0ULL;
+    }
+    uint32_t count() const {
+      uint32_t c = 0u;
+      for (uint32_t i = 0u; i < 8u; ++i) c += static_cast<uint32_t>(__builtin_popcountll(w[i]));
+      return c;
+    }
+    void or_with(const GeneralLiveSet& o) {
+      for (uint32_t i = 0u; i < 8u; ++i) w[i] |= o.w[i];
+    }
+    bool eq(const GeneralLiveSet& o) const {
+      for (uint32_t i = 0u; i < 8u; ++i) if (w[i] != o.w[i]) return false;
+      return true;
+    }
+  };
+  struct GeneralResumeOcc {
+    const CStmt* stmt = nullptr;
+    GeneralLiveSet live_mask{};
+  };
+  GeneralResumeOcc* resume_general_occs_ = nullptr;
+  uint32_t resume_general_occ_count_ = 0u;
+  uint8_t* resume_emit_site_ = nullptr;
+  GeneralLiveSet resume_stack_alias_mask_{};
+  uint8_t resume_param_kind_[64]{};
+  uint8_t resume_param_slot_[64]{};
+  struct ResumeOcc {
+    const CStmt* stmt = nullptr;
+    uint16_t* spill_vars = nullptr;
+    uint16_t receiver_var_plus_one = 0u;
+    uint16_t remat_vars[16]{};
+    uint8_t spill_cnt = 0u;
+    uint8_t remat_cnt = 0u;
+  };
+  ResumeOcc* resume_occs_ = nullptr;
+  uint32_t resume_occ_count_ = 0u;
+  uint32_t resume_extra_spill_bytes_ = 0u;
+  uint8_t resume_x20_reserved_slot_ = 0u;
+  bool resume_use_fp_spills_ = false;
+  const uint8_t* resume_u128_narrow_ = nullptr;
+  uint32_t resume_x20_saved_off_ = 0u;
+  uint32_t resume_emit_total_ = 0u;
+  bool* resume_emit_is_tail_ = nullptr;
+  uint8_t* resume_emit_capture_ = nullptr;
+  uint32_t resume_error_reads_ = 0u;
+  uint64_t resume_error_pcs_[16]{};
+  uint32_t resume_emit_seq_ = 0u;
+  const CExpr** resume_remat_expr_ = nullptr;
+  hex::StringView body_name_{};
+  hex::StringView step_base_name_{};
+  hex::StringView epilogue_name_{};
+  hex::StringView epilogue_x0_name_{};
+  hex::StringView ordered_add_name_{};
   const CallExternSet* call_decls_ = nullptr;
   const CExpr* suppress_call_site_cast_expr_ = nullptr;
   const CFuncAst* cur_func_ = nullptr;

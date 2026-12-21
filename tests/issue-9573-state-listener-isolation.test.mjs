@@ -47,3 +47,80 @@ test('#9573 rejected async listener is observed and later subscribers still run'
     process.off('unhandledRejection', onUnhandled);
   }
 });
+
+test('#9993 batch 7: nested state changes deliver patches in FIFO order', () => {
+  const store = new Store();
+  const seen = [];
+  store.subscribe((_state, patch) => {
+    seen.push(['first', Object.keys(patch)[0]]);
+    if (patch.theme === 'dark') {
+      store.set({ searchQuery: 'nested' });
+      assert.equal(store.get('searchQuery'), 'nested', 'state mutation remains synchronous');
+    }
+  });
+  store.subscribe((_state, patch) => seen.push(['second', Object.keys(patch)[0]]));
+  store.set({ theme: 'dark' });
+  assert.deepEqual(seen, [
+    ['first', 'theme'], ['second', 'theme'],
+    ['first', 'searchQuery'], ['second', 'searchQuery'],
+  ]);
+});
+
+test('#9993 batch 7: reset shares stable listener snapshots with normal updates', () => {
+  const store = new Store();
+  const seen = [];
+  let remove;
+  store.set({ temporary: 123 });
+  store.subscribe((_state, patch) => {
+    seen.push(['first', Object.hasOwn(patch, 'temporary')]);
+    if (Object.hasOwn(patch, 'temporary')) {
+      remove();
+      store.subscribe(() => seen.push(['new']));
+      store.set({ searchQuery: 'after-reset' });
+    }
+  });
+  remove = store.subscribe(() => seen.push(['removed']));
+  store.subscribe((_state, patch) => seen.push(['last', Object.hasOwn(patch, 'temporary')]));
+  store.reset();
+  assert.equal(store.get('temporary'), undefined);
+  assert.deepEqual(seen, [
+    ['first', true], ['last', true],
+    ['first', false], ['last', false], ['new'],
+  ]);
+});
+
+
+test('#9993: reentrant notification cascade is bounded and subsequent independent updates work', () => {
+  const store = new Store();
+  let calls = 0;
+  const remove = store.subscribe(() => {
+    calls++;
+    // Finite reproducer also terminates on the old implementation.
+    if (calls < 1100) store.set({ counter: calls });
+  });
+  store.set({ counter: 0 });
+  assert.equal(calls, 1024);
+  assert.equal(store._pendingPatches.length, 0);
+  assert.equal(store._notifying, false);
+  remove();
+  let notified = 0;
+  store.subscribe(() => notified++);
+  store.set({ theme: 'dark' });
+  assert.equal(notified, 1);
+});
+
+test('#9993: fan-out during one notification cannot grow the queue past its bound', () => {
+  const store = new Store();
+  let maxPending = 0;
+  store.subscribe((_state, patch) => {
+    if (patch.theme !== 'dark') return;
+    for (let i=0;i<1100;i++) {
+      store.set({ counter:i });
+      maxPending=Math.max(maxPending,store._pendingPatches.length);
+    }
+  });
+  store.set({ theme:'dark' });
+  assert.equal(maxPending,1024);
+  assert.equal(store._pendingPatches.length,0);
+  assert.equal(store.get('counter'),1099);
+});

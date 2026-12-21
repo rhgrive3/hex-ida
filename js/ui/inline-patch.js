@@ -24,6 +24,7 @@ import { hexOf, patchedInstructionDisplay } from '../patch.js';
 
 /** @type {null | { close: (refocus?: boolean) => void, row: any }} */
 let active = null;
+let openSeq = 0;
 
 function sameRow(a, b) { return a != null && b != null && String(a) === String(b); }
 function nextFrame() { return new Promise((r) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => r(undefined)) : setTimeout(r, 16))); }
@@ -35,6 +36,7 @@ function supported(app) {
 
 /** 開いているなら閉じる。 */
 export function closeInlinePatch(refocus = false) {
+  openSeq++;
   if (active) active.close(refocus);
 }
 
@@ -48,8 +50,9 @@ export function inlinePatchOpen() { return !!active; }
  */
 export async function openInlinePatch(app, row, hooks = {}) {
   const viewer = app?.viewer;
-  if (!viewer || row == null || row < 0) return false;
+  if (!viewer || viewer.disposed || row == null || row < 0) return false;
   closeInlinePatch(false);
+  const mySeq = ++openSeq;
   const data = viewer.rowData?.(row);
   const addr = data?.address != null ? BigInt(data.address) : null;
   if (addr == null) return false;
@@ -61,7 +64,10 @@ export async function openInlinePatch(app, row, hooks = {}) {
   viewer.revealRow?.(row);
   viewer.invalidate?.();
   await nextFrame();
+  if (mySeq !== openSeq || app.viewer !== viewer || viewer.disposed || viewer.mode !== 'asm' || !supported(app)) return false;
   await nextFrame();
+  if (mySeq !== openSeq || app.viewer !== viewer || viewer.disposed || viewer.mode !== 'asm' || !supported(app)) return false;
+  if (active) active.close(false);
   const rowEl = (viewer.pool || []).find((e) => sameRow(e._row, row) && e.style.display !== 'none');
   if (!rowEl || !viewer.rowsEl) { hooks.fallback?.(addr); return false; }
 
@@ -155,7 +161,7 @@ export async function openInlinePatch(app, row, hooks = {}) {
     if (built.ok) {
       status.className = 'inline-patch-status mono ok';
       status.textContent = '✓ ' + hexOf(built.bytes);
-      const n = built.bytes.length / 4;
+      const n = Math.ceil(built.bytes.length / 4);
       (built.lines || []).forEach((line, k) => {
         const why = line ? explainPatchLine(line, addr + BigInt(k * 4)) : '';
         if (why || n > 1) {
@@ -197,8 +203,11 @@ export async function openInlinePatch(app, row, hooks = {}) {
   };
 
   const moveTo = (delta) => {
-    const step = Math.max(1, Math.ceil(Number(delta) || 1));
+    const step = Math.trunc(Number(delta));
+    if (!Number.isSafeInteger(step) || step === 0) return;
     const target = typeof row === 'bigint' ? row + BigInt(step) : row + step;
+    // #9993: arrows at the first/last row must retain the unsaved input.
+    if (target < 0 || (typeof target === 'number' && !Number.isSafeInteger(target)) || viewer.rowData?.(target)?.address == null) return;
     close(false);
     openInlinePatch(app, target, hooks);
   };

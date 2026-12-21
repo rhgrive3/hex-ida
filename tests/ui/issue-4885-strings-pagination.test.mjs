@@ -28,7 +28,7 @@ test('showStrings keeps the first DOM render bounded without terminally slicing 
 
 test('showStrings discloses visible progress separately from the 600-result search cap', () => {
   assert.match(showStrings, /shown\.toLocaleString\(\)\}\/\$\{filtered\.length\.toLocaleString\(\)\}件表示/);
-  assert.match(showStrings, /filtered\.length >= 600 \? pick\(' · 検索結果は先頭600件',\s*' · first 600 matches'\)/);
+  assert.match(showStrings, /hasMoreMatches \? pick\(' · 検索結果は先頭600件',\s*' · first 600 matches'\)/);
 });
 
 test('120/121/599/600 match boundaries remain reachable in 120-row increments', () => {

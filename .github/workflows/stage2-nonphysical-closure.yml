@@ -151,9 +151,11 @@ jobs:
         if: steps.impact.outputs.required == 'true'
         run: node tools/validation/machine-effects/prerequisites.mjs
 
-      - name: Install dependencies
+      - name: Install dependencies and MachineEffects browsers
         if: steps.impact.outputs.required == 'true'
-        run: npm ci --no-audit --no-fund
+        run: |
+          npm ci --no-audit --no-fund
+          npx --no-install playwright install --with-deps chromium webkit
 
       - name: Assert exact candidate identity
         if: steps.impact.outputs.required == 'true'
@@ -268,6 +270,12 @@ jobs:
         if: steps.impact.outputs.required == 'true'
         shell: bash
         env:
+          # The Stage 2 verifier invokes the same two-gate Stage 1 runner.
+          HEX_PHASE_TEST_CONCURRENCY: '2'
+          HEX_SEMANTIC_V2_TEST_CONCURRENCY: '2'
+          CLANG: /usr/bin/clang-18
+          CLANGXX: /usr/bin/clang++-18
+          LD_LLD: /usr/bin/ld.lld-18
           SHA: ${{ steps.identity.outputs.sha }}
         run: |
           set -euo pipefail

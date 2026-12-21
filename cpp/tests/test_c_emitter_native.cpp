@@ -147,6 +147,132 @@ static void test_subopcodes_and_flag_masking(void) {
   }
 }
 
+static void test_typed_compare_before_label(void) {
+  // A comparison used in two blocks must keep its operand types and be
+  // declared before the label: a declaration is not a C11 statement.
+  const uint32_t nil = HEX_IR_NO_VAL;
+  CEmitInst insts[] = {
+    make_inst(HEX_IR_PARAM, 0, 16, 0, nil, nil, nil, 0, 0),
+    make_inst(HEX_IR_PARAM, 0, 16, 1, nil, nil, nil, 1, 0),
+    make_inst(HEX_IR_BRANCH, 0, 8, nil, nil, nil, nil, 0, 0),
+    make_inst(HEX_IR_CMP, HEX_IR_CMP_SLT, 8, 2, 0, 1, nil, 0, 0),
+    make_inst(HEX_IR_CONDBR, 0, 8, nil, 2, nil, nil, 0, 0),
+    make_inst(HEX_IR_BRANCH, 0, 8, nil, nil, nil, nil, 0, 0),
+    make_inst(HEX_IR_RET, 0, 8, nil, 2, nil, nil, 0, 0),
+  };
+  const uint32_t off[] = {0, 3, 5, 6, 7};
+  const uint32_t soff[] = {0, 1, 3, 4, 4};
+  const uint32_t sdst[] = {1, 2, 3, 1};
+  const int32_t ipdom[] = {1, 3, 1, -1};
+
+  CEmitFunctionView v{};
+  v.func_name = "compare";
+  v.func_name_len = 7;
+  v.num_params = 2;
+  v.ret_width = 8;
+  v.num_blocks = 4;
+  v.block_inst_off = off;
+  v.insts = insts;
+  v.num_insts = 7;
+  v.succ_off = soff;
+  v.succ_dst = sdst;
+  v.ipdom = ipdom;
+  assert(hex_decomp_emit_c_ex(&v, 32768, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
+  const char* txt = hex_decomp_get_text_ptr();
+  assert(contains(txt, "typedef __INT16_TYPE__ int16;"));
+  assert(contains(txt, "uint8 v2;\nL_bb1:\n    v2 = (int16)a1 < (int16)a2;"));
+  assert(contains(txt, "goto L_bb1;"));
+  assert(contains(txt, "return v2;"));
+
+  insts[3].flags = HEX_IR_CMP_ULT;
+  assert(hex_decomp_emit_c_ex(&v, 32768, HEX_EMIT_FLAG_JS_PARITY) == HEX_OK);
+  txt = hex_decomp_get_text_ptr();
+  assert(!contains(txt, "typedef __INT16_TYPE__ int16;"));
+  assert(contains(txt, "uint8 v2;\nL_bb1:\n    v2 = a1 < a2;"));
+}
+
+static void test_nested_compare_parentheses(void) {
+  // Use the outer comparison twice to exercise the temporary initializer,
+  // then only once to compare the expression printed directly in return.
+  const uint32_t nil = HEX_IR_NO_VAL;
+  CEmitInst insts[] = {
+    make_inst(HEX_IR_PARAM, 0, 8, 0, nil, nil, nil, 0, 0),
+    make_inst(HEX_IR_PARAM, 0, 8, 1, nil, nil, nil, 1, 0),
+    make_inst(HEX_IR_PARAM, 0, 8, 2, nil, nil, nil, 2, 0),
+    make_inst(HEX_IR_CMP, HEX_IR_CMP_EQ, 8, 3, 0, 1, nil, 0, 0),
+    make_inst(HEX_IR_CMP, HEX_IR_CMP_ULT, 8, 4, 3, 2, nil, 0, 0),
+    make_inst(HEX_IR_BINOP, HEX_IR_BIN_ADD, 8, 5, 4, 4, nil, 0, 0),
+    make_inst(HEX_IR_RET, 0, 8, nil, 5, nil, nil, 0, 0),
+  };
+  uint32_t off[] = {0, 7};
+  const uint32_t soff[] = {0, 0};
+  CEmitFunctionView v{};
+  v.func_name = "nested";
+  v.func_name_len = 6;
+  v.num_params = 3;
+  v.ret_width = 8;
+  v.num_blocks = 1;
+  v.block_inst_off = off;
+  v.insts = insts;
+  v.num_insts = 7;
+  v.succ_off = soff;
+  assert(hex_decomp_emit_c(&v, 32768) == HEX_OK);
+  assert(contains(hex_decomp_get_text_ptr(), "v4 = (a1 == a2) < a3;"));
+
+  insts[3] = make_inst(HEX_IR_CMP, HEX_IR_CMP_ULT, 8, 3, 1, 2, nil, 0, 0);
+  insts[4] = make_inst(HEX_IR_CMP, HEX_IR_CMP_ULT, 8, 4, 0, 3, nil, 0, 0);
+  assert(hex_decomp_emit_c(&v, 32768) == HEX_OK);
+  assert(contains(hex_decomp_get_text_ptr(), "v4 = a1 < (a2 < a3);"));
+
+  insts[5] = make_inst(HEX_IR_RET, 0, 8, nil, 4, nil, nil, 0, 0);
+  off[1] = v.num_insts = 6;
+  assert(hex_decomp_emit_c(&v, 32768) == HEX_OK);
+  assert(contains(hex_decomp_get_text_ptr(), "return a1 < (a2 < a3);"));
+}
+
+static void test_negate_through_copies(void) {
+  // At the lookahead limit, '-(-a1)' must not become '--a1', even
+  // when the outer negation is printed as a temporary initializer.
+  const uint32_t nil = HEX_IR_NO_VAL;
+  CEmitInst insts[21]{};
+  uint32_t off[] = {0, 0};
+  const uint32_t soff[] = {0, 0};
+  CEmitFunctionView v{};
+  v.func_name = "negate";
+  v.func_name_len = 6;
+  v.num_params = 1;
+  v.ret_width = 32;
+  v.num_blocks = 1;
+  v.block_inst_off = off;
+  v.insts = insts;
+  v.succ_off = soff;
+
+  insts[0] = make_inst(HEX_IR_PARAM, 0, 32, 0, nil, nil, nil, 0, 0);
+  insts[1] = make_inst(HEX_IR_UNOP, HEX_IR_UN_NEG, 32, 1, 0, nil, nil, 0, 0);
+  for (uint32_t i = 2; i < 18; ++i) {
+    insts[i] = make_inst(HEX_IR_COPY, 0, 32, i, i - 1, nil, nil, 0, 0);
+  }
+  insts[18] = make_inst(HEX_IR_UNOP, HEX_IR_UN_NEG, 32, 18, 17, nil, nil, 0, 0);
+  insts[19] = make_inst(HEX_IR_RET, 0, 32, nil, 18, nil, nil, 0, 0);
+  off[1] = v.num_insts = 20;
+  assert(hex_decomp_emit_c(&v, 32768) == HEX_OK);
+  assert(contains(hex_decomp_get_text_ptr(), "return -(-a1);"));
+
+  insts[1] = make_inst(HEX_IR_CONST, HEX_IR_FLAG_SIGNED, 32, 1, nil, nil, nil, 0xffffffffu, 0);
+  insts[19] = make_inst(HEX_IR_BINOP, HEX_IR_BIN_ADD, 32, 19, 18, 18, nil, 0, 0);
+  insts[20] = make_inst(HEX_IR_RET, 0, 32, nil, 19, nil, nil, 0, 0);
+  off[1] = v.num_insts = 21;
+  assert(hex_decomp_emit_c(&v, 32768) == HEX_OK);
+  assert(contains(hex_decomp_get_text_ptr(), "v18 = -(-1);"));
+
+  // A directly visible positive operand does not need parentheses.
+  insts[1] = make_inst(HEX_IR_UNOP, HEX_IR_UN_NEG, 32, 1, 0, nil, nil, 0, 0);
+  insts[2] = make_inst(HEX_IR_RET, 0, 32, nil, 1, nil, nil, 0, 0);
+  off[1] = v.num_insts = 3;
+  assert(hex_decomp_emit_c(&v, 32768) == HEX_OK);
+  assert(contains(hex_decomp_get_text_ptr(), "return -a1;"));
+}
+
 static void test_while_header_with_executable_stmts(void) {
   // bb0 (loop header): v2 = sub_0x9000(a1); cond = (v2 != 0); condbr cond -> bb1 (body), bb2 (exit)
   // bb1 (body): store *(uint64*)(a1) = v2; branch -> bb0
@@ -369,10 +495,13 @@ static void test_defensive_guards(void) {
 int main(void) {
   test_js_parity_add_and_hex();
   test_subopcodes_and_flag_masking();
+  test_typed_compare_before_label();
+  test_nested_compare_parentheses();
+  test_negate_through_copies();
   test_while_header_with_executable_stmts();
   test_transition_linemap_origin_block();
   test_if_else_diamond_and_nested_loops();
   test_defensive_guards();
-  printf("test_c_emitter_native: ALL 6 TEST SUITES PASS\n");
+  printf("test_c_emitter_native: ALL 8 TEST SUITES PASS\n");
   return 0;
 }

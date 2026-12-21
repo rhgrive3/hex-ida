@@ -237,7 +237,8 @@ function isStrippedNoreturnTarget(targetAddr, range, symbols, depth = 0, visitin
     // RET / RETAA / RETAB / RETAASPPC / RETABSPPC / RETAASPPCR / RETABSPPCR
     if (((w & 0xfffffc1f) >>> 0) === 0xd65f0000 ||
         ((w & 0xfffffbff) >>> 0) === 0xd65f0bff ||
-        ((w & 0xffdfe01f) >>> 0) === 0x5500001f ||
+        // PR9993-B8-98-JS: RETA*SPPC carries a full imm16 (bits 20..5); see js/words.js isRet.
+        ((w & 0xffc0001f) >>> 0) === 0x5500001f ||
         ((w & 0xfffffbe0) >>> 0) === 0xd65f0be0) {
       result = false;
       break;

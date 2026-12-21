@@ -785,6 +785,58 @@ function projectLegacyAddressWithTruncView(addressValueId, memory, context) {
   return retried.precise ? retried : direct;
 }
 
+function projectVectorBits(node, context, inst, setBasic, inputValues, outputValues, prefix) {
+  // REG-ARM64-EOR3: preserve the vector dataflow feeding and consuming
+  // three-way XOR. A CLOBBER here leaves a register with no definition.
+  const intrinsic = node.intrinsic;
+  if (!context.vectorXor || !intrinsic || intrinsic.determinism !== 'deterministic' ||
+      outputValues.length !== 1 || node.outputs.length !== 1 || node.inputs.length !== inputValues.length ||
+      intrinsic.inputs?.length !== node.inputs.length || intrinsic.outputs?.length !== 1 ||
+      intrinsic.inputs.some((id, i) => id !== node.inputs[i]) || intrinsic.outputs[0] !== node.outputs[0] ||
+      intrinsic.memoryRead?.scope !== 'none' || intrinsic.memoryWrite?.scope !== 'none' ||
+      intrinsic.controlEffects?.length !== 0) return false;
+  const meta = operationMetadata(node);
+  const op = meta.vectorBitOp;
+  const bits = outputValues[0]?.bits;
+  const byteVector = (bits === 128 || bits === 64) && meta.vectorWidthBits === bits;
+  if (op === 'xor' && byteVector && inputValues.length === 2 && inputValues.every(v => v.bits === bits)) {
+    setBasic(V1_OP.BIN, 'xor');
+  } else if (op === 'extract-bytes' && byteVector && inputValues.length === 3 &&
+      inputValues[0].bits === bits && inputValues[1].bits === bits &&
+      Number.isInteger(meta.byteOffset) && meta.byteOffset >= 0 && meta.byteOffset * 8 < bits &&
+      constForValue(node.inputs[2], context) === BigInt(meta.byteOffset)) {
+    // EXT Vd,Vn,Vm,#0 is Vn; never shift the second source by its width.
+    const shift = meta.byteOffset * 8;
+    if (!shift) setBasic(V1_OP.MOV, null, [inputValues[0]]);
+    else {
+      const emit = createDerivedEmitter(node, context, bits, prefix, 'vector-bits', 'vector-ext');
+      const amount = (name, n) => {
+        const v = emit(name, V1_OP.CONST, null, [], undefined, { value:BigInt(n) });
+        v.const = BigInt(n);
+        return v;
+      };
+      const low = emit('low', V1_OP.BIN, 'lshr', [inputValues[0], amount('right', shift)]);
+      const high = emit('high', V1_OP.BIN, 'shl', [inputValues[1], amount('left', bits - shift)]);
+      setBasic(V1_OP.BIN, 'or', [low, high]);
+    }
+  } else if (op === 'insert-lane' && bits === 128 && inputValues.length === 2 &&
+      inputValues[0].bits === 128 && inputValues[1].bits === 32 && meta.sourceLane === null &&
+      meta.laneWidthBits === 8 && meta.destinationLane === 0) {
+    setBasic(V1_OP.BFI, 'insert');
+    inst.extra.lsb = 0;
+    inst.extra.width = 8;
+  } else if (op === 'splat-immediate' && inputValues.length === 1 && bits === 128 &&
+      !meta.shift && constForValue(node.inputs[0], context) === 0n) {
+    setBasic(V1_OP.CONST, null, []);
+    inst.extra.value = 0n;
+    outputValues[0].const = 0n;
+  } else return false;
+  inst.extra.intrinsic = intrinsic;
+  inst.extra.compatSource = 'vector-bits';
+  for (const state of intrinsic.stateWrites || []) clearPhysicalState(state, context);
+  return true;
+}
+
 function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues, outputValues = [], representedExtraValueIds = null) {
   const intrinsic = node.intrinsic;
   if (!intrinsic || typeof intrinsic !== 'object') return false;
@@ -792,9 +844,9 @@ function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues,
   if (intrinsic.memoryWrite?.scope != null && intrinsic.memoryWrite.scope !== 'none') return false;
   if ((intrinsic.controlEffects?.length ?? 0) > 0) return false;
 
-  const suppressSecondaryFpsr = () => {
-    if (!representedExtraValueIds || outputValues.length < 2) return;
-    const secondary = outputValues[1];
+  const suppressSecondaryFpsr = (index = 1) => {
+    if (!representedExtraValueIds || outputValues.length <= index) return;
+    const secondary = outputValues[index];
     if (secondary?.semanticValueId != null && secondary.bits === 32) {
       secondary.kind = 'undef';
       secondary.compatOmitted = 'projected-arm64-scalar-fp-fpsr';
@@ -877,20 +929,39 @@ function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues,
     inst.extra.comparison = 'semantic-flag-result';
     inst.extra.intrinsic = intrinsic;
     inst.extra.compatSource = 'exact-arm64-scalar-fp-intrinsic';
-    suppressSecondaryFpsr();
+    const hasSplitNzcvFlags = outputValues.length === 5
+      && outputValues.slice(0, 4).every((value) => value?.bits === 1)
+      && outputValues[4]?.bits === 32;
+    if (hasSplitNzcvFlags && representedExtraValueIds) {
+      for (const extraFlag of outputValues.slice(1, 4)) {
+        if (extraFlag?.semanticValueId != null) {
+          extraFlag.kind = 'undef';
+          extraFlag.compatOmitted = 'projected-arm64-scalar-fp-nzcv-flag';
+          representedExtraValueIds.add(extraFlag.semanticValueId);
+        }
+      }
+      suppressSecondaryFpsr(4);
+    } else {
+      suppressSecondaryFpsr();
+    }
     const fcmpCarrier = context.comparisonCarrierByNodeId?.get(node.id) ?? outputValues[0] ?? null;
+    const fcmpFlagIdentities = new Set(['nzcv', 'NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V']);
+    let carrierRecorded = false;
     for (const state of intrinsic.stateWrites || []) {
       const identity = legacyPublicStateIdentity(state);
-      if (identity === 'nzcv' && fcmpCarrier && context.physicalStateCurrent) {
-        const entry = {
-          value: fcmpCarrier,
-          sourceSemanticValueId: node.outputs?.[0] ?? null,
-          compareNode: node,
-          origin: node.origin,
-          isComparisonCarrier: true,
-        };
-        for (const flagId of ['nzcv', 'NZCV.N', 'NZCV.Z', 'NZCV.C', 'NZCV.V']) {
-          context.physicalStateCurrent.set(flagId, entry);
+      if (fcmpFlagIdentities.has(identity) && fcmpCarrier && context.physicalStateCurrent) {
+        if (!carrierRecorded) {
+          const entry = {
+            value: fcmpCarrier,
+            sourceSemanticValueId: node.outputs?.[0] ?? null,
+            compareNode: node,
+            origin: node.origin,
+            isComparisonCarrier: true,
+          };
+          for (const flagId of fcmpFlagIdentities) {
+            context.physicalStateCurrent.set(flagId, entry);
+          }
+          carrierRecorded = true;
         }
       } else {
         clearPhysicalState(state, context);
@@ -923,25 +994,24 @@ function appendComparisonInstruction(node, context, inst, carrier, args, sub, ro
   return cmp;
 }
 
-// One typed derived-value writer for both the numeric carry input and the
-// secondary flag results. It preserves the canonical source/origin identity.
-function createAddWithCarryEmitter(node, context, width, instructions, compatSource = 'exact-add-with-carry-result') {
+// Typed intermediate operations share the original instruction and origin.
+function createDerivedEmitter(node, context, width, instructions, compatSource = 'exact-add-with-carry-result', family = 'add-with-carry') {
   const temporary = (suffix) => {
     const values = context.values;
     const value = {
       id: values.length, vid: values.length + 1, kind: 'def', reg: null, stateKey: null,
       version: 0, bits: width, def: null, uses: [], const: null, range: null,
-      signed: null, nullable: null, type: null, label: `add-with-carry:${node.id}:${suffix}`,
+      signed: null, nullable: null, type: null, label: `${family}:${node.id}:${suffix}`,
       semanticValueId: null, semanticSsaValueId: null, sourceEntityId: node.id,
       machineType: { kind: 'bitvector', widthBits: width }, origin: node.origin,
-      compatDerived: 'add-with-carry-result',
+      compatDerived: `${family}-result`,
     };
     values.push(value);
     return value;
   };
   const emit = (suffix, op, sub, args, dst = temporary(suffix), extra = {}) => {
     const inst = baseInstruction(node, context.blockIndex, context.row, context.options);
-    inst.semanticNodeId = `${node.id}:add-with-carry:${suffix}`;
+    inst.semanticNodeId = `${node.id}:${family}:${suffix}`;
     inst.op = op; inst.sub = sub; inst.dst = dst; inst.bits = dst.bits;
     attachArgs(inst, args);
     inst.extra = { semanticNodeId: node.id, widthBits: dst.bits,
@@ -977,7 +1047,7 @@ function appendAddWithCarryResults(node, context, sum, outputs, instructions, re
     represented.add(outputs[i + 1].semanticValueId);
   }
   if (!needed.some(Boolean)) return;
-  const emit = createAddWithCarryEmitter(node, context, width, instructions);
+  const emit = createDerivedEmitter(node, context, width, instructions);
   if (needed[0]) {
     const both = emit('both', V1_OP.BIN, 'and', [a, b]);
     const either = emit('either', V1_OP.BIN, 'or', [a, b]);
@@ -1037,6 +1107,17 @@ export function projectNode(node, context) {
     });
     inst.dst = primaryOutput;
     attachArgs(inst, inputValues);
+    if (node.kind === 'intrinsic' && node.intrinsic) {
+      inst.extra.intrinsic = node.intrinsic;
+      inst.intrinsicId = attrs.intrinsicId ?? node.operator ?? node.id;
+      if (Array.isArray(node.intrinsic.stateWrites) && node.intrinsic.stateWrites.length > 0) {
+        inst.clobbers = node.intrinsic.stateWrites.map((state) => legacyPublicStateIdentity(state) ?? state.key);
+        for (const state of node.intrinsic.stateWrites) clearPhysicalState(state, context);
+      }
+      if (node.intrinsic.memoryWrite?.scope && node.intrinsic.memoryWrite.scope !== 'none') {
+        inst.memoryBarrier = true;
+      }
+    }
     if (isMemoryRead) {
       inst.memoryAccess = node.memory;
       inst.memoryBarrier = true;
@@ -1076,7 +1157,12 @@ export function projectNode(node, context) {
       if (isAddressConst) {
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
       }
-      if (primaryOutput && c.value != null) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+      if (primaryOutput && c.value != null) {
+        const constBits = primaryOutput.bits || 64;
+        if (Number.isSafeInteger(constBits) && constBits > 0 && constBits <= 4096) {
+          primaryOutput.const = BigInt.asUintN(constBits, c.value);
+        }
+      }
       if (primaryOutput && c.float != null) { primaryOutput.float = c.float; primaryOutput.floatConst = c.float; primaryOutput.constKind = c.constKind || 'float'; }
       break;
     }
@@ -1202,6 +1288,9 @@ export function projectNode(node, context) {
       if (preserved) {
         inst.extra.abiPreservedState = true;
         inst.extra.abiPreservedStateEvidence = 'canonical-abi-partial-vector-preserved';
+        // #9993: keep the admitted low-lane width with the evidence so
+        // consumers and regressions can verify which lanes were preserved.
+        inst.extra.abiPreservedLowBits = activeCarrier.preservedLowBits;
       }
       if (!reaching) inst.extra.entryStateRead = true;
       break;
@@ -1239,7 +1328,12 @@ export function projectNode(node, context) {
         setBasic(V1_OP.ADDR, node.operator || 'address', []);
         inst.extra.value = c.value;
         inst.extra = { ...(inst.extra || {}), addressDerived: true };
-        if (primaryOutput) primaryOutput.const = BigInt.asUintN(primaryOutput.bits || 64, c.value);
+        if (primaryOutput) {
+          const addrBits = primaryOutput.bits || 64;
+          if (Number.isSafeInteger(addrBits) && addrBits > 0 && addrBits <= 4096) {
+            primaryOutput.const = BigInt.asUintN(addrBits, c.value);
+          }
+        }
       } else if (['add', 'sub'].includes(node.operator) && inputValues.length === 2
         && inputValues.every(value => value.bits === primaryOutput?.bits)) {
         // The canonical address already contains the shift/extension nodes.
@@ -1291,7 +1385,14 @@ export function projectNode(node, context) {
       inst.op = V1_OP.STORE; inst.sub = null; inst.dst = null;
       const addressValueId = node.memory.addressExpr.valueId;
       const addressValue = valuesById.get(addressValueId) ?? null;
-      const stored = inputValues.filter((value) => value !== addressValue);
+      let skippedAddressValue = false;
+      const stored = inputValues.filter((value) => {
+        if (!skippedAddressValue && value === addressValue) {
+          skippedAddressValue = true;
+          return false;
+        }
+        return true;
+      });
       attachArgs(inst, stored);
       if (addressValue) addUse(addressValue, inst);
       inst.addr = projectLegacyAddressWithTruncView(addressValueId, node.memory, context);
@@ -1306,7 +1407,14 @@ export function projectNode(node, context) {
       if (inst.addr.base && inst.addr.base !== addressValue) addUse(inst.addr.base, inst);
       if (inst.addr.index) addUse(inst.addr.index, inst);
       const storeWidthBits = Number(node.memory.widthBits || 0);
-      const storedValueIds = (node.inputs || []).filter((id) => id !== addressValueId);
+      let skippedAddressId = false;
+      const storedValueIds = (node.inputs || []).filter((id) => {
+        if (!skippedAddressId && id === addressValueId) {
+          skippedAddressId = true;
+          return false;
+        }
+        return true;
+      });
       const isScalarFpStore = (storeWidthBits === 32 || storeWidthBits === 64) && (
         attrs.float === true
         || opMeta.float === true
@@ -1526,7 +1634,7 @@ export function projectNode(node, context) {
           // Exact a + canonical_addend + zero_extend(C). The subtraction
           // addend is already complemented by canonical MachineEffects.
           // Both pure prerequisites execute before the named numeric result.
-          const emit = createAddWithCarryEmitter(node, context, primaryOutput.bits,
+          const emit = createDerivedEmitter(node, context, primaryOutput.bits,
             prefixInstructions, 'exact-add-with-carry-input');
           const wideCarry = emit('carry-input', V1_OP.MOV, 'zext', [addSub.carryInput], undefined,
             { sourceBits:1, targetBits:primaryOutput.bits });
@@ -1554,6 +1662,7 @@ export function projectNode(node, context) {
           extraInstructions, representedExtraValueIds);
       } else if (undefinedResult != null
           || (!deterministicIntrinsicProjection(node, context, inst, setBasic, primaryOutput, inputValues)
+              && !projectVectorBits(node, context, inst, setBasic, inputValues, outputValues, prefixInstructions)
               && !scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues, outputValues, representedExtraValueIds))) {
         setBasic(V1_OP.CLOBBER, null);
         inst.extra.intrinsic = node.intrinsic;

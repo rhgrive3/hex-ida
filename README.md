@@ -8,6 +8,13 @@
 
 バイナリ解析の本体はすべて端末内（ブラウザ Web Worker + WebAssembly）でローカル完結し、ユーザーが明示的に承認しない限りバイナリデータが外部送信されることはありません。
 
+## まず使うには
+
+- **ブラウザで解析**: [クイックスタート](#クイックスタート)。ネイティブバイナリの疑似C表示は現在 ARM64 が対象です。
+- **ローカルの MCP クライアントから解析**: [MCP の起動と使い方](docs/LOCAL_MCP.md)。Mach-O / ELF / PE を開けますが、疑似C出力は ARM64 が対象です。
+
+以下の `A1` / `A6`（CPU）や `F2`（ファイル形式）は[サポート段階](docs/SUPPORT_MATRIX.md)です。特に **実装到達 `A6` は検証対象のエンジン経路で疑似C出力まで到達したこと**を表し、ブラウザや MCP のすべての操作で利用できる意味ではありません。
+
 ## 主な特徴
 
 - **マルチアーキテクチャ & マルチフォーマット対応（実装到達段階と累積証明成熟度の区別）**
@@ -153,6 +160,7 @@ npm run hubs:build              # TIL ハブおよび Rizin HEX-SIG DB のビル
 ## ドキュメント案内
 
 - [`docs/README.md`](docs/README.md) — `docs/` 全体の目次・ガイド一覧
+- [`docs/LOCAL_MCP.md`](docs/LOCAL_MCP.md) — ローカル MCP の起動・ツール・アドレス指定
 - [`docs/HEX_MASTER_ARCHITECTURE.md`](docs/HEX_MASTER_ARCHITECTURE.md) — マスターアーキテクチャ仕様と不変条件
 - [`docs/SUPPORT_MATRIX.md`](docs/SUPPORT_MATRIX.md) — アーキテクチャ / フォーマット / マネージド言語の能力サポートマトリクス
 - [`ABI.md`](ABI.md) — 統合 C++20/WASM エンジン C ABI 仕様

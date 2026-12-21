@@ -36,7 +36,7 @@ function fixtureDescriptor() {
   };
 }
 
-function createWorkerHarness({ deferOpen = false } = {}) {
+function createWorkerHarness({ deferOpen = false, openGates = new Map(), labelFile = false } = {}) {
   const posts = [];
   const openReady = deferred();
   let openCalls = 0;
@@ -90,11 +90,17 @@ function createWorkerHarness({ deferOpen = false } = {}) {
     detectBinary() { detectCalls++; return { format:'elf', fat:false }; },
     async openBinarySource() {
       openCalls++;
-      if (deferOpen) await openReady.promise;
+      const gate = openGates.get(openCalls);
+      if (gate) await gate.promise;
+      else if (deferOpen) await openReady.promise;
       return fixtureImage();
     },
     async parseMachOSource() { return fixtureImage(); },
-    describeBinaryImage() { return fixtureDescriptor(); },
+    describeBinaryImage(_image, options) {
+      const descriptor = fixtureDescriptor();
+      if (labelFile) descriptor.capability.fileName = options.name;
+      return descriptor;
+    },
     fingerprintVendors() { return []; },
     async hashByteSource() { return 'hash'; },
     boundedOffset(value) { return BigInt(value); },
@@ -145,6 +151,8 @@ async function waitFor(predicate, message) {
   await worker.send({ t:'memoryStats', id:2, epoch:1 });
   assert.equal(replyFor(worker.posts, 2)?.t, 'ok', 'failed open must not poison later non-serialized requests');
   assert.equal(replyFor(worker.posts, 2)?.result.functionsIndexed, 0);
+  await worker.send({ t:'probe', id:12, epoch:0 });
+  assert.match(replyFor(worker.posts, 12)?.error || '', /stale/i);
 }
 
 // Detect failures use the same serialized barrier and must not leak their
@@ -206,6 +214,44 @@ async function waitFor(predicate, message) {
   assert.equal(replyFor(worker.posts, 10)?.t, 'err');
   assert.match(replyFor(worker.posts, 10)?.error || '', /synthetic open failure/);
   assert.equal(replyFor(worker.posts, 11)?.t, 'ok', 'queued request must execute after a failed barrier');
+}
+
+
+// A failed replacement must restore the earlier committed session, not keep
+// the failed epoch paired with a different file. Both requests wait behind it.
+{
+  const replacementGate = deferred();
+  const worker = createWorkerHarness({ openGates:new Map([[2, replacementGate]]), labelFile:true });
+  await worker.send({ t:'open', id:20, epoch:40, file:{ name:'prior', size:1 } });
+  assert.equal(replyFor(worker.posts, 20)?.result.capability.fileName, 'prior');
+  const failed = worker.send({ t:'open', id:21, epoch:41, file:{ name:'replacement', size:1 } });
+  await waitFor(() => worker.openCalls() === 2, 'replacement must reach its open');
+  const prior = worker.send({ t:'memoryStats', id:22, epoch:40 });
+  const wrong = worker.send({ t:'probe', id:23, epoch:41 });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(replyFor(worker.posts, 22), undefined);
+  assert.equal(replyFor(worker.posts, 23), undefined);
+  replacementGate.reject(new Error('synthetic replacement failure'));
+  await Promise.all([failed, prior, wrong]);
+  assert.match(replyFor(worker.posts, 21)?.error || '', /synthetic replacement failure/);
+  assert.equal(replyFor(worker.posts, 22)?.t, 'ok');
+  assert.equal(worker.memoryStatsCalls(), 1);
+  assert.match(replyFor(worker.posts, 23)?.error || '', /stale/i);
+  await worker.send({ t:'probe', id:24, epoch:40 });
+  assert.equal(replyFor(worker.posts, 24)?.result.capability.fileName, 'prior');
+}
+
+// A backend-managed transaction retains its original epoch rollback even
+// when there has not yet been a successful open in either transport.
+{
+  const worker = createWorkerHarness();
+  await worker.send({ t:'open', id:25, epoch:50, file:{ name:'empty', size:0 }, transactional:true });
+  assert.equal(replyFor(worker.posts, 25)?.t, 'err');
+  await worker.send({ t:'probe', id:26, epoch:50 });
+  assert.match(replyFor(worker.posts, 26)?.error || '', /stale/i);
+  await worker.send({ t:'memoryStats', id:27, epoch:0 });
+  assert.equal(replyFor(worker.posts, 27)?.t, 'ok');
+  assert.equal(replyFor(worker.posts, 27)?.result.functionsIndexed, 0);
 }
 
 console.log('issue-4959 platform worker open-chain recovery: PASS');

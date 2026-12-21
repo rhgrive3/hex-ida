@@ -245,3 +245,124 @@ test('postprocessWasmGeneralC preserves negative exactAdded when header shrinks 
   assert.equal(post.addedLines, post.outerSigLine - post.rawSigLine);
   assert.ok(post.addedLines < 0, `expected negative addedLines when unused globals shrink header, got ${post.addedLines}`);
 });
+
+function colorSelectionQuery(mapped, lines = [
+  { text: 'Amber', _origIdxs: [0, 1, 0] },
+  { kind: 'stmt', text: 'Azure' },
+  { kind: 'stmt', text: 'Gold', _origIdxs: [2, 3] },
+  { kind: 'stmt', text: 'Coral' },
+]) {
+  const entities = {}, reverse = {};
+  for (const [index, line] of lines.entries()) {
+    const kind = line.kind ?? null;
+    const entityKey = 'L' + index + ':' + kind;
+    const addresses = [11 + index];
+    line.source = { addresses };
+    entities[entityKey] = { lineIndex: index, entityKey, complete: true, kind, role: 'semantic', recordRefs: [], origins: { addresses } };
+    reverse['addr:' + addresses[0]] = [entityKey];
+  }
+  const value = { lines, text: 'Colors' };
+  if (mapped) value.renderProvenance = { version: 1, completeness: 'complete', snapshotId: 'colors', entities, reverse, ledger: [] };
+  return { snapshotId: 'page', value };
+}
+
+test('merged labels select a group, shrink, switch and clear without stale aria-current', async () => {
+  const dom = installMockDom();
+  try {
+    for (const mapped of [false, true]) {
+      const view = createDecompilerProvenanceView(colorSelectionQuery(mapped), {
+        cleanView: false, idaStyle: false, lineNotes: false,
+        currentSnapshot: () => ({ snapshotId: 'page' }),
+      });
+      try {
+        view.root._isDocRoot = true;
+        const rows = view.code.querySelectorAll('.ui-pseudocode-line');
+        assert.equal(rows.length, 4);
+        const key = async (index, value) => {
+          let prevented = false;
+          for (const handle of rows[index].events.keydown ?? []) {
+            await handle({ key: value, preventDefault() { prevented = true; } });
+          }
+          assert.ok(prevented);
+        };
+        const expect = (active, primary, details) => {
+          for (const [i, row] of rows.entries()) {
+            assert.equal(row.classList.contains('selected'), active.includes(i));
+            assert.equal(row.getAttribute('aria-current'), String(active.includes(i)));
+          }
+          assert.equal(view.selectedAddress(), primary);
+          const chip = view.root.querySelector('.ui-toolbar-addr-chip');
+          assert.equal(chip ? BigInt(chip.getAttribute('data-addr')) : null, primary);
+          const labels = view.root.querySelector('.ui-provenance-details').children;
+          assert.deepEqual(labels.map(el => Number(el.textContent)), details);
+        };
+        assert.equal(view.navigation.available, mapped);
+        await key(0, 'Enter');
+        expect([0, 1], 11n, [11, 12]);
+        assert.equal(view.lookupAddress(11n), true);
+        await new Promise(resolve => setImmediate(resolve));
+        expect([0], 11n, [11]);
+        await key(2, ' ');
+        expect([2, 3], 13n, [13, 14]);
+        assert.equal(view.lookupAddress('  '), false);
+        expect([2, 3], 13n, [13, 14]);
+        assert.equal(view.lookupAddress(2n), true);
+        await new Promise(resolve => setImmediate(resolve));
+        expect([], null, []);
+      } finally {
+        view.destroy();
+      }
+    }
+  } finally {
+    dom.restore();
+  }
+});
+
+function delayedColorQuery(mapped, count = 164) {
+  const lines = Array.from({ length: count }, (_, i) => ({
+    kind: 'stmt', text: 'Color' + i,
+  }));
+  lines[0]._origIdxs = [0, count - 1];
+  lines[1]._origIdxs = [1, count - 2];
+  return colorSelectionQuery(mapped, lines);
+}
+
+test('delayed rows follow the latest keyboard selection, not the first group shown', async () => {
+  const dom = installMockDom();
+  try {
+    for (const mapped of [false, true]) {
+      for (const change of ['keep', 'switch', 'clear']) {
+        const view = createDecompilerProvenanceView(delayedColorQuery(mapped), {
+          cleanView: false, idaStyle: false, lineNotes: false,
+          currentSnapshot: () => ({ snapshotId: 'page' }),
+        });
+        try {
+          view.root._isDocRoot = true;
+          const rows = () => view.code.querySelectorAll('.ui-pseudocode-line');
+          const indices = predicate => rows().flatMap((row, index) => predicate(row) ? [index] : []);
+          const key = async (i, value) => {
+            for (const handler of rows()[i].events.keydown ?? []) {
+              await handler({ key: value, preventDefault() {} });
+            }
+          };
+          await key(0, 'Enter');
+          assert.deepEqual(indices(row => row.classList.contains('selected')), [0]);
+          assert.equal(rows().length, 160, 'selecting does not force the unfinished chunk');
+          if (change === 'switch') await key(1, ' ');
+          if (change === 'clear') view.lookupAddress(2n);
+          // The final chunk was queued before this timer.
+          await new Promise(resolve => setTimeout(resolve, 0));
+          assert.equal(rows().length, 164);
+          const expected = change === 'clear' ? [] : change === 'switch' ? [1, 162] : [0, 163];
+          assert.deepEqual(indices(row => row.classList.contains('selected')), expected);
+          assert.deepEqual(indices(row => row.getAttribute('aria-current') === 'true'), expected);
+          assert.equal(view.selectedAddress(), change === 'clear' ? null : change === 'switch' ? 12n : 11n);
+        } finally {
+          view.destroy();
+        }
+      }
+    }
+  } finally {
+    dom.restore();
+  }
+});

@@ -343,18 +343,123 @@ void test_type_lattice_and_c_parsing(void) {
   const IrType t_u64 = parse_c_type("unsigned __int64");
   assert(t_u64.kind == TypeKind::UINT_N && t_u64.bit_width == 64u);
 
+  const char* const signed_long_spellings[] = {"long int", "signed long int", "long long int",
+      "signed long long int", "const long int", "long int const"};
+  for (const char* spelling : signed_long_spellings) {
+    const IrType t = parse_c_type(spelling);
+    assert(t.kind == TypeKind::INT_N && t.bit_width == 64u);
+  }
+  const char* const unsigned_long_spellings[] = {"unsigned long int", "unsigned long long int"};
+  for (const char* spelling : unsigned_long_spellings) {
+    const IrType t = parse_c_type(spelling);
+    assert(t.kind == TypeKind::UINT_N && t.bit_width == 64u);
+  }
+  assert(parse_c_type("long int_alias").is_unknown());
+  // Every keyword order of the standard integer types resolves; invalid
+  // combinations stay unknown rather than guessing a width.
+  struct KwCase { const char* s; TypeKind k; uint16_t bits; };
+  const KwCase kw_cases[] = {
+      {"long unsigned int", TypeKind::UINT_N, 64u}, {"int long", TypeKind::INT_N, 64u},
+      {"short int", TypeKind::INT_N, 16u}, {"unsigned short int", TypeKind::UINT_N, 16u},
+      {"short unsigned", TypeKind::UINT_N, 16u}, {"long  long", TypeKind::INT_N, 64u},
+      {"char unsigned", TypeKind::UINT_N, 8u}, {"int signed", TypeKind::INT_N, 32u}};
+  for (const KwCase& c : kw_cases) {
+    const IrType t = parse_c_type(c.s);
+    assert(t.kind == c.k && t.bit_width == c.bits);
+  }
+  const char* const invalid_kw[] = {"long long long", "short long", "signed unsigned",
+      "char int", "int int", "long Foo"};
+  for (const char* s : invalid_kw) assert(parse_c_type(s).is_unknown());
+
   const IrType t_ptr2 = parse_c_type("const char **");
   assert(t_ptr2.kind == TypeKind::PTR && t_ptr2.ptr_depth == 2u && t_ptr2.is_const == 1u);
+
+  // A const left of every `*` qualifies the pointee; one right of a `*`
+  // qualifies that pointer level and must not make the pointee const.
+  const IrType t_east = parse_c_type("char const *");
+  assert(t_east.kind == TypeKind::PTR && t_east.ptr_depth == 1u && t_east.is_const == 1u);
+  const IrType t_cptr = parse_c_type("char *const");
+  assert(t_cptr.kind == TypeKind::PTR && t_cptr.ptr_depth == 1u && t_cptr.is_const == 0u);
+  const IrType t_cptr2 = parse_c_type("char * const *");
+  assert(t_cptr2.kind == TypeKind::PTR && t_cptr2.ptr_depth == 2u && t_cptr2.is_const == 0u);
+  const IrType t_both = parse_c_type("const char *const");
+  assert(t_both.kind == TypeKind::PTR && t_both.ptr_depth == 1u && t_both.is_const == 1u);
+  const IrType t_int_east = parse_c_type("int const");
+  assert(t_int_east.kind == TypeKind::INT_N && t_int_east.is_const == 1u);
 
   const IrType t_f32 = parse_c_type("float");
   assert(t_f32.kind == TypeKind::FLOAT && t_f32.bit_width == 32u);
 
   const IrType t_f64 = parse_c_type("double");
   assert(t_f64.kind == TypeKind::DOUBLE && t_f64.bit_width == 64u);
+  const IrType ld128 = parse_c_type("long double", 11u, 128u);
+  assert(ld128.kind == TypeKind::DOUBLE && ld128.bit_width == 128u);
+  const IrType ld64 = parse_c_type("long double", 11u, 64u);
+  assert(ld64.kind == TypeKind::DOUBLE && ld64.bit_width == 64u);
+  assert(parse_c_type("long double", 11u, 0u).is_unknown());
+  const char* variants[] = {"double long", "long const double", "double volatile long",
+                            "long\tconst\tdouble", "const double long volatile"};
+  for (const char* spelling : variants) {
+    const IrType darwin = parse_c_type(spelling, slen(spelling), 64u);
+    const IrType aapcs = parse_c_type(spelling, slen(spelling), 128u);
+    assert(darwin.kind == TypeKind::DOUBLE && darwin.bit_width == 64u);
+    assert(aapcs.kind == TypeKind::DOUBLE && aapcs.bit_width == 128u);
+    assert(parse_c_type(spelling, slen(spelling), 0u).is_unknown());
+  }
+  assert(parse_c_type("long double double", 18u, 64u).is_unknown());
+  assert(parse_c_type("double long long", 16u, 64u).is_unknown());
+  const IrType qualified = parse_c_type("double const volatile");
+  assert(qualified.kind == TypeKind::DOUBLE && qualified.bit_width == 64u);
+  const IrType d_const = parse_c_type("double const");
+  assert(d_const.kind == TypeKind::DOUBLE && d_const.bit_width == 64u);
+  const IrType c_double = parse_c_type("const double");
+  assert(c_double.kind == TypeKind::DOUBLE && c_double.bit_width == 64u);
+  const IrType tab_double = parse_c_type("const\tdouble");
+  assert(tab_double.kind == TypeKind::DOUBLE && tab_double.bit_width == 64u);
+  const IrType mixed_qualifiers = parse_c_type("volatile\tconst\tfloat");
+  assert(mixed_qualifiers.kind == TypeKind::FLOAT && mixed_qualifiers.bit_width == 32u);
+  assert(parse_c_type("constdouble").is_unknown());
+  const IrType f_const = parse_c_type("float const");
+  assert(f_const.kind == TypeKind::FLOAT && f_const.bit_width == 32u);
+  const IrType c_float = parse_c_type("const float");
+  assert(c_float.kind == TypeKind::FLOAT && c_float.bit_width == 32u);
+  const IrType ld_const64 = parse_c_type("long double const", 17u, 64u);
+  assert(ld_const64.kind == TypeKind::DOUBLE && ld_const64.bit_width == 64u);
+  const IrType ld_const128 = parse_c_type("long double const", 17u, 128u);
+  assert(ld_const128.kind == TypeKind::DOUBLE && ld_const128.bit_width == 128u);
+  // #9993 + #10016: target-specific width and cv qualifiers survive together.
+  assert(ld_const64.is_const && ld_const128.is_const);
+  const IrType ld_mid = parse_c_type("long const double", 17u, 128u);
+  assert(ld_mid.kind == TypeKind::DOUBLE && ld_mid.bit_width == 128u && ld_mid.is_const);
+  assert(parse_c_type("unsigned short int const").is_const);
+  assert(parse_c_type("const signed long long int").is_const);
+  const IrType reordered = parse_c_type("const int unsigned short");
+  assert(reordered.is_const && reordered.kind == TypeKind::UINT_N && reordered.bit_width == 16u);
+  assert(parse_c_type("const int unsigned signed").is_unknown());
+  const IrType i64_const = parse_c_type("int64_t const");
+  assert(i64_const.kind == TypeKind::INT_N && i64_const.bit_width == 64u);
+  const IrType d_const_ptr = parse_c_type("double const*");
+  assert(d_const_ptr.kind == TypeKind::PTR && d_const_ptr.ptr_depth == 1u);
+  assert(parse_c_type("doubleconst").is_unknown());
+  assert(parse_c_type("unknown_opaque_ident const").is_unknown());
 
   const IrType t_vec = parse_c_type("float32x4_t");
   assert(t_vec.kind == TypeKind::VEC && t_vec.bit_width == 128u);
 
+  const IrType atomic_ptr = parse_c_type("_Atomic(int) *");
+  assert(atomic_ptr.kind == TypeKind::PTR && atomic_ptr.ptr_depth == 1u);
+  assert(parse_c_type("__typeof__('(') *").kind == TypeKind::PTR);
+  assert(parse_c_type("typeof(int /* ) */) *").kind == TypeKind::PTR);
+  assert(parse_c_type("typeof('(' *").is_unknown());
+  assert(parse_c_type("int (*cb)(int)").kind == TypeKind::FUNC);
+  assert(parse_c_type("int (*cb)(int (*nested)(int))").kind == TypeKind::FUNC);
+  assert(parse_c_type("int (*table[2])(int (*cb)(int))").is_unknown());
+  assert(parse_c_type("int (*cb)(").is_unknown());
+  assert(parse_c_type("int (*cb)(int))").is_unknown());
+  assert(parse_c_type("struct Node (*table[2])(int)").is_unknown());
+  assert(parse_c_type("int (**cb)(int)").is_unknown());
+  assert(parse_c_type("int (* const *cb)(int)").is_unknown());
+  assert(parse_c_type("struct Node (**cb)(int)").is_unknown());
   const IrType t_fn = parse_c_type("int (*)(int, int)");
   assert(t_fn.kind == TypeKind::FUNC);
 
@@ -370,6 +475,36 @@ void test_type_lattice_and_c_parsing(void) {
   assert(HEX_USER_CTX_SYMBOL_CAP == 128u);
   assert(HEX_USER_CTX_TYPE_CAP == 96u);
   assert(HEX_USER_CTX_COMMENT_CAP == 192u);
+}
+
+void test_explicit_name_lengths_and_type_selection(void) {
+  assert(IrType::ptr(1u, "ignored", 0u).name_len == 0u);
+  assert(IrType::func("ignored", 0u).name_len == 0u);
+  assert(IrType::struct_offset_type("ignored", 0u, 0).name_len == 0u);
+  const IrType short_name = IrType::ptr(1u, "LayerExtra", 5u);
+  assert(short_name.name_len == 5u && strcmp(short_name.name, "Layer") == 0);
+
+  TypeEnv env;
+  env.reset();
+  const IrType width = IrType::uint_n(32u);
+  assert(env.add_constraint("old", width, TypeSource::INFERRED));
+  assert(env.add_constraint("old", width, TypeSource::INFERRED, 7u));
+  assert(env.add_constraint("title", width, TypeSource::INFERRED, 7u));
+  assert(env.binding_count == 1u && env.bindings[0].var_id == 7u);
+  assert(env.resolve("old").is_unknown() && env.resolve("title").equals(width));
+
+  UserDecompileContext ctx{};
+  ctx.reset();
+  env.attach_user_context(&ctx);
+  assert(ctx.bind_var_struct("title", 5u, "Layer", 5u) == HEX_OK);
+  assert(ctx.add_var_type("title", 5u, "Unlisted", 8u) == HEX_OK);
+  TypeSource src{};
+  const IrType fallback = env.resolve("title", &src);
+  assert(src == TypeSource::USER_CONTEXT && fallback.kind == TypeKind::STRUCT_OFFSET);
+  assert(strcmp(fallback.name, "Layer") == 0);
+  assert(ctx.add_var_type("title", 5u, "uint16_t", 8u) == HEX_OK);
+  const IrType explicit_type = env.resolve("title", &src);
+  assert(src == TypeSource::USER_CONTEXT && explicit_type.equals(IrType::uint_n(16u)));
 }
 
 void test_reserved_keyword_and_collision_suffix(void) {
@@ -455,15 +590,129 @@ void test_determinism(void) {
   }
 }
 
+
+void test_type_names_and_field_widths(void) {
+  const char* forms[] = {"_Float16 const", "const double", "v128_t const", "const unsigned",
+                         "long const", "const struct Layer"};
+  for (const char* form : forms) {
+    const IrType t = parse_c_type(form);
+    assert(!t.is_unknown() && t.is_const == 1u);
+  }
+  const IrType callback = parse_c_type("int ( * choose_1 ) (int, int)");
+  assert(callback.kind == TypeKind::FUNC && strcmp(callback.name, "int ( * choose_1 ) (int, int)") == 0);
+  const auto empty = hex::til::TilView::empty();
+  const IrType p = from_hex_type_id(hex_type_make(TIL_TYPE_U16, 2u, 1u, 0u, HEX_TYPE_KIND_SCALAR, 0u), empty);
+  assert(p.kind == TypeKind::PTR && p.ptr_depth == 2u && p.is_const == 1u);
+  assert(p.name_len == 8u && strcmp(p.name, "uint16_t") == 0);
+  const IrType named = from_hex_type_id(hex_type_make(TIL_CORE_MIN, 1u, 0u, 0u, HEX_TYPE_KIND_STRUCT, 0u), empty);
+  assert(named.kind == TypeKind::PTR && named.name_len == 0u);
+
+  UserDecompileContext ctx{};
+  ctx.reset();
+  assert(ctx.bind_var_struct("display", 7u, "Layer", 5u) == HEX_OK);
+  TypeEnv env;
+  env.reset();
+  env.attach_user_context(&ctx);
+  struct SizeCase { uint32_t bytes; uint16_t bits; };
+  const SizeCase sizes[] = {{8191u, 65528u}, {8192u, 65535u}, {8193u, 65535u}};
+  for (const auto& size : sizes) {
+    assert(ctx.add_struct_field("Layer", 5u, 8u, "data", 4u, "", 0u, size.bytes) == HEX_OK);
+    TypeSource src{};
+    const IrType field = env.resolve_struct_field("display", 7u, 8, &src);
+    assert(src == TypeSource::USER_CONTEXT && field.kind == TypeKind::STRUCT_OFFSET);
+    assert(field.struct_offset == 8 && field.bit_width == size.bits && strcmp(field.name, "Layer") == 0);
+  }
+}
+
+void test_r2_f5_parse_c_type_regressions() {
+  // 1) Empty base types with stars/qualifiers must return UNKNOWN (never PTR with empty name).
+  const char* empty_bases[] = {"*", "***", "const *", "const * const", "volatile *", "* const"};
+  for (const char* s : empty_bases) {
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.is_unknown());
+  }
+
+  // 2) 8+ pointer depth saturation must not collide with pointee const bit.
+  {
+    const char* s = "int * const * * * * * * *";
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.kind == TypeKind::PTR);
+    assert(t.ptr_depth == 7u);
+    assert(t.is_const == 0u);
+    assert(strcmp(t.name, "int") == 0);
+  }
+  {
+    const char* s = "int const * * * * * * * *";
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.kind == TypeKind::PTR);
+    assert(t.ptr_depth == 7u);
+    assert(t.is_const == 1u);
+    assert(strcmp(t.name, "int") == 0);
+  }
+
+  // 3) Comments and __attribute__((...)) / _Alignas(...) in function pointer types.
+  const char* valid_fps[] = {
+      "int (*cb)(int) /* trailing */",
+      "int (/* c */ * /* c */ cb /* c */)(int)",
+      "int (*cb) /* c */ (int)",
+      "__attribute__((aligned(8))) int (*cb)(int)",
+      "_Alignas(8) int (*cb)(int)",
+      "void (*cb)(int) __attribute__((noreturn))",
+      "typeof(int) (*cb)(int)",
+      "__typeof__(int) (*cb)(int)",
+      "__typeof(int) (*cb)(int)",
+      "_Atomic(int) (*cb)(void)",
+      "typeof_unqual(int) (*)(int)",
+  };
+  for (const char* s : valid_fps) {
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.kind == TypeKind::FUNC);
+  }
+
+  // Unterminated comment or trailing junk must remain UNKNOWN.
+  const char* invalid_fps[] = {
+      "int (*cb)(int) /* unterminated",
+      "int (*cb)(int) trailing_junk",
+      "__attribute__((aligned(8))) (*cb)(int)",
+  };
+  for (const char* s : invalid_fps) {
+    const IrType t = parse_c_type(s, slen(s));
+    assert(t.is_unknown());
+  }
+}
+
 }  // namespace
+
+
+static void test_parse_c_type_multiword_integers() {
+  assert(parse_c_type("long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("long long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long long").equals(IrType::int_n(64u)));
+  assert(parse_c_type("signed long long int").equals(IrType::int_n(64u)));
+  assert(parse_c_type("unsigned long int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("long unsigned int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("unsigned long long int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("long long unsigned int").equals(IrType::uint_n(64u)));
+  assert(parse_c_type("short int").equals(IrType::int_n(16u)));
+  assert(parse_c_type("signed short int").equals(IrType::int_n(16u)));
+  assert(parse_c_type("unsigned short int").equals(IrType::uint_n(16u)));
+  assert(parse_c_type("signed int").equals(IrType::int_n(32u)));
+  assert(parse_c_type("CGFloat").is_unknown());
+}
 
 int main(void) {
   test_unmounted_til_degradation();
+  test_explicit_name_lengths_and_type_selection();
   test_mounted_til_internal_api();
   test_precedence_and_conflict_diagnostics();
   test_type_lattice_and_c_parsing();
   test_reserved_keyword_and_collision_suffix();
   test_determinism();
+  test_r2_f5_parse_c_type_regressions();
+  test_type_names_and_field_widths();
+  test_parse_c_type_multiword_integers();
   printf("test_ir_type_env_native: ALL PASS\n");
   return 0;
 }

@@ -151,12 +151,12 @@ function domainOffset(domain, address) {
   return domain.fileOffset + (BigInt(address) - domain.address);
 }
 
-function domainContext(domain, image, bits) {
+function domainContext(domain, image, bits, dataBase = null) {
   const ehFrameHdr = (image?.sections || []).find((s) => s?.name === '.eh_frame_hdr');
   return {
     secAddress:domain.address,
     secOffset:Number(domain.fileOffset),
-    dataBase:ehFrameHdr?.address ?? domain.address,
+    dataBase:dataBase ?? ehFrameHdr?.address ?? domain.address,
     textBase:(image.segments.find((s) => s.perms.execute) || image.segments[0] || { address:0n }).address,
     image,
     bits,
@@ -216,7 +216,7 @@ function targetSpecificCieAugmentations(image) {
   return null;
 }
 
-function parseCie(r, image, domain, address, bits) {
+function parseCie(r, image, domain, address, bits, dataBase = null) {
   const header = recordHeader(r, domain, address);
   let p = header.payload;
   const cieId = header.idBytes === 8 ? r.u64(p) : BigInt(r.u32(p));
@@ -253,7 +253,7 @@ function parseCie(r, image, domain, address, bits) {
     if (augLength.value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('CIE augmentation data is too large');
     const augEnd = p + Number(augLength.value);
     if (augEnd > header.end) throw new Error('CIE augmentation data crosses record boundary');
-    const ctx = domainContext(domain, image, bits);
+    const ctx = domainContext(domain, image, bits, dataBase);
     const targetAugmentations = targetSpecificCieAugmentations(image);
     for (const ch of augmentation.slice(1)) {
       if (ch === 'L') {
@@ -285,7 +285,7 @@ function parseCie(r, image, domain, address, bits) {
   return { fdeEncoding, hasAugmentationData };
 }
 
-function parseFde(r, image, domain, fdeAddress, bits, cieCache = null) {
+function parseFde(r, image, domain, fdeAddress, bits, cieCache = null, dataBase = null) {
   const header = recordHeader(r, domain, fdeAddress);
   let p = header.payload;
   const cieDelta = header.idBytes === 8 ? r.u64(p) : BigInt(r.u32(p));
@@ -298,10 +298,10 @@ function parseFde(r, image, domain, fdeAddress, bits, cieCache = null) {
   const cieKey = cieAddress.toString();
   let cie = cieCache?.get(cieKey);
   if (!cie) {
-    cie = parseCie(r, image, domain, cieAddress, bits);
+    cie = parseCie(r, image, domain, cieAddress, bits, dataBase);
     cieCache?.set(cieKey, cie);
   }
-  const ctx = domainContext(domain, image, bits);
+  const ctx = domainContext(domain, image, bits, dataBase);
   const initial = decodeEhValue(r, p, cie.fdeEncoding, ctx, header.end); p = initial.next;
   const rangeEncoding = cie.fdeEncoding & 0x0f;
   const range = decodeEhValue(r, p, rangeEncoding, ctx, header.end); p = range.next;
@@ -310,7 +310,7 @@ function parseFde(r, image, domain, fdeAddress, bits, cieCache = null) {
     if (augLength.value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('FDE augmentation data is too large');
     if (p + Number(augLength.value) > header.end) throw new Error('FDE augmentation data crosses record boundary');
   }
-  return { initial:initial.value, range:range.value, cieAddress };
+  return { initial:initial.value, range:range.raw, cieAddress };
 }
 
 // #8860 — recovery used `image.functions.some(...)` per decoded row, turning
@@ -351,9 +351,10 @@ export function parseEhFrameHeader(r, sec, image, bits, budget = null) {
     warn(image, 'section has type SHT_NOBITS and carries no file bytes');
     return;
   }
-  if (sec.offset == null || sec.offset < 0n || sec.size < 4n || sec.offset + sec.size > BigInt(r.length)) return;
+  const secSize = sectionFileSize(sec);
+  if (sec.offset == null || sec.offset < 0n || secSize < 4n || sec.offset + secSize > BigInt(r.length)) return;
   let p = Number(sec.offset);
-  const end = Number(sec.offset + sec.size);
+  const end = Number(sec.offset + secSize);
   const version = r.u8(p++);
   const ehFrameEnc = r.u8(p++);
   const countEnc = r.u8(p++);
@@ -362,6 +363,7 @@ export function parseEhFrameHeader(r, sec, image, bits, budget = null) {
   const ctx = {
     secAddress:sec.addr,
     secOffset:Number(sec.offset),
+    dataBase:sec.addr,
     textBase:(image.segments.find((s) => s.perms.execute) || image.segments[0] || { address:0n }).address,
     image,
     bits,
@@ -461,7 +463,7 @@ export function parseEhFrameHeader(r, sec, image, bits, budget = null) {
       }
       try {
         if (!domainContains(domain, row.fde, 4n)) throw new Error('FDE pointer is outside validated .eh_frame domain');
-        const decoded = parseFde(r, image, domain, row.fde, bits, cieCache);
+        const decoded = parseFde(r, image, domain, row.fde, bits, cieCache, sec.addr);
         if (decoded.initial !== row.initial) throw new Error('table initial location does not match decoded FDE initial location');
         if (decoded.range == null || decoded.range <= 0n) throw new Error('FDE address range is empty or invalid');
         if (!sameExecutableRange(image, decoded.initial, decoded.range)) throw new Error('FDE range is not contained in executable mapping');
@@ -749,7 +751,9 @@ function decodeEhValue(r, p0, enc, ctx, end = r.length) {
   else if (application === 0x40) {
     if (ctx.functionBase == null) throw new Error('DW_EH_PE_funcrel requires a function base');
     value = BigInt.asUintN(ctx.bits, value + ctx.functionBase);
-  } else if (application !== 0 && application !== 0x50) {
+  } else if (application === 0 || application === 0x50) {
+    value = BigInt.asUintN(ctx.bits, value);
+  } else {
     throw new Error(`unsupported DW_EH_PE application 0x${application.toString(16)}`);
   }
   if (indirect) {

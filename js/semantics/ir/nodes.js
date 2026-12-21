@@ -205,7 +205,8 @@ export function createSemanticNode(input) {
     // fail-closed partial with unknown detail (an unresolved managed spelling,
     // #8767). Complete binary nodes must always name a canonical operator.
     if (out.operator == null && (out.completeness === 'complete' || out.unknown == null)) fail('semantic-ir-invalid-operator');
-    if (out.completeness === 'complete' && (out.operator === 'div' || out.operator === 'rem' || out.operator === 'smod' || out.operator === 'umod')) {
+    const opLower = typeof out.operator === 'string' ? out.operator.toLowerCase() : '';
+    if (out.completeness === 'complete' && (opLower === 'div' || opLower === 'rem' || opLower === 'smod' || opLower === 'umod')) {
       fail('semantic-ir-invalid-operator');
     }
   }

@@ -331,6 +331,17 @@ function normalizeFunctionMap(input) {
   return out;
 }
 
+// #9993: string/number metadata keys otherwise shadow the same bigint VA
+// as a second function. Preserve callback-backed lazy inputs (virtual-tree.test).
+function canonicalFunctionMap(input) {
+  if (!(input instanceof Map)) return normalizeFunctionMap(input);
+  if (typeof input._forEachUnified === 'function' || typeof input._forEachPrimary === 'function') return input;
+  for (const key of input.keys()) {
+    if (typeof key !== 'bigint' || key < 0n) return normalizeFunctionMap(input);
+  }
+  return input;
+}
+
 function extractTextList(raw) {
   if (!raw) return [];
   if (typeof raw === 'string') return raw ? [raw] : [];
@@ -557,7 +568,7 @@ function collectFunctionAddrs(functions, symbols) {
 }
 
 function commonNamespacePrefix(ownerNames, maxDepth) {
-  if (!Array.isArray(ownerNames) || ownerNames.length === 0) return [];
+  if (!Array.isArray(ownerNames) || ownerNames.length === 0 || maxDepth < 1) return [];
   const first = splitCppSegments(ownerNames[0], maxDepth);
   if (first.length <= 1) return [];
   let prefixLen = first.length - 1;
@@ -1244,6 +1255,9 @@ export function buildVirtualFolderTree(opts = {}) {
     ? performance.now()
     : Date.now();
 
+  /** @type {{maxNodes?: number, maxDepth?: number, stringsByFunc?: unknown, apisByFunc?: unknown,
+   *   functions?: unknown, symbols?: unknown,
+   *   callgraph?: {nodes?: ArrayLike<bigint>, edgeSrc?: ArrayLike<number>, edgeDst?: ArrayLike<number>}}} */
   const o = opts && typeof opts === 'object' ? opts : {};
   const maxNodes = normalizePositiveInt(o.maxNodes, DEFAULT_MAX_NODES, 1);
   const maxDepth = normalizePositiveInt(o.maxDepth, DEFAULT_MAX_DEPTH, 1);
@@ -1290,35 +1304,58 @@ export function buildVirtualFolderTree(opts = {}) {
     return true;
   };
 
+  const ccList = Array.isArray(/** @type {any} */ (o).cocitationClusters?.clusters) ? /** @type {any} */ (o).cocitationClusters.clusters : null;
   const assignCocitationClusters = () => {
-    const ccList = Array.isArray(/** @type {any} */ (o).cocitationClusters?.clusters) ? /** @type {any} */ (o).cocitationClusters.clusters : null;
     if (!ccList || ccList.length === 0) return;
+    // #9993: fast BigInt lists intentionally have no addrSet. Preserve
+    // membership without materializing a second index for sorted lists.
+    // Regression: virtual-tree.test, typed and unordered cocitation inputs.
+    // Only the fast BigInt branch below omits the address set.
+    const indexed = /** @type {bigint[] | BigUint64Array | BigInt64Array} */ (addrSet ? null : o.functions);
+    let members = addrSet;
+    if (!members) {
+      for (let i = 1; i < indexed.length; i++) {
+        if (indexed[i] < indexed[i - 1]) {
+          members = new Set(indexed);
+          break;
+        }
+      }
+    }
+    const assignNormalized = (rawVa, folderId) => {
+      const va = toBigIntOrNull(rawVa);
+      if (va == null || !(members?.has(va) || (!members && binarySearchBigInt(indexed, va))
+          || metadataClusterMembership?.get(va) === true)) return;
+      if (assignFunction(va, folderId)) tier3Count++;
+    };
     for (let ci = 0; ci < ccList.length; ci++) {
       const cl = ccList[ci];
       if (!cl || cl.hubVa == null) continue;
-      const rawAnchor = Array.isArray(cl.anchors) && cl.anchors[0] ? String(cl.anchors[0]) : `hub_0x${BigInt(cl.hubVa).toString(16)}`;
+      const hubVa = toBigIntOrNull(cl.hubVa);
+      if (hubVa == null) continue;
+      const fallbackLabel = `hub_0x${hubVa.toString(16)}`;
+      const rawAnchor = Array.isArray(cl.anchors) && cl.anchors[0] ? String(cl.anchors[0]) : fallbackLabel;
       const cleaned = rawAnchor
         .replace(/^Function::(?:[^:]+::)*LF::/, '')
         .replace(/::\$_\d+.*$/, '')
         .replace(/::lambda.*$/, '');
       const segs = cleaned.split('::').filter(Boolean);
-      const label = segs.length >= 2 ? `${segs[0]}::${segs[1]}` : (segs[0] || `hub_0x${BigInt(cl.hubVa).toString(16)}`);
+      const label = segs.length >= 2 ? `${segs[0]}::${segs[1]}` : (segs[0] || fallbackLabel);
       const folderId = ensureFolderPath(['Subsystems', label], 'namespace', 'callgraph', 'medium');
       if (!folderId) continue;
-      assignFunction(cl.hubVa, folderId);
+      assignNormalized(hubVa, folderId);
       if (Array.isArray(cl.subClusters)) {
         for (let si = 0; si < cl.subClusters.length; si++) {
           const sc = cl.subClusters[si];
           if (!sc || !Array.isArray(sc.memberVas)) continue;
           for (let mi = 0; mi < sc.memberVas.length; mi++) {
-            assignFunction(sc.memberVas[mi], folderId);
+            assignNormalized(sc.memberVas[mi], folderId);
           }
         }
       }
       if (Array.isArray(cl.members)) {
         for (let mi = 0; mi < cl.members.length; mi++) {
           const mVa = cl.members[mi]?.va ?? cl.members[mi];
-          if (mVa != null) assignFunction(mVa, folderId);
+          if (mVa != null) assignNormalized(mVa, folderId);
         }
       }
     }
@@ -1357,6 +1394,33 @@ export function buildVirtualFolderTree(opts = {}) {
   const { addrSet, explicitFnNames } = fastBigIntFunctions
     ? { addrSet: null, explicitFnNames: null }
     : collectFunctionAddrs(o.functions, o.symbols);
+
+  // Only remember addresses that a cocitation actually asks about. This
+  // keeps the typed fast path from duplicating the whole metadata index.
+  let metadataClusterMembership = null;
+  if (fastBigIntFunctions && ccList?.length && (o.unifiedMetadata || o.cxxRtti || o.objcSwift)) {
+    metadataClusterMembership = new Map();
+    const ask = (raw) => {
+      const va = toBigIntOrNull(raw);
+      if (va != null) metadataClusterMembership.set(va, false);
+    };
+    for (const cluster of ccList) {
+      if (!cluster || toBigIntOrNull(cluster.hubVa) == null) continue;
+      ask(cluster.hubVa);
+      if (Array.isArray(cluster.members)) {
+        for (const m of cluster.members) ask(m?.va ?? m);
+      }
+      if (Array.isArray(cluster.subClusters)) {
+        for (const sub of cluster.subClusters) {
+          if (Array.isArray(sub?.memberVas)) for (const va of sub.memberVas) ask(va);
+        }
+      }
+    }
+  }
+  const noteMetadataAddress = (va) => {
+    if (addrSet) addrSet.add(va);
+    else if (metadataClusterMembership?.has(va)) metadataClusterMembership.set(va, true);
+  };
 
   let tier1Count = 0;
   let tier2Count = 0;
@@ -1488,7 +1552,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const placeCppClass = (fnVa, className, isShared = false, sharedOwners = null) => {
     if (fnVa == null) return;
-    if (addrSet) addrSet.add(fnVa);
+    noteMetadataAddress(fnVa);
     if (functionToFolderId.has(fnVa)) return;
 
     if (typeof className === 'string' && className.trim()) {
@@ -1511,7 +1575,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const placeObjcClass = (fnVa, className) => {
     if (fnVa == null || typeof className !== 'string' || !className.trim()) return;
-    if (addrSet) addrSet.add(fnVa);
+    noteMetadataAddress(fnVa);
     if (functionToFolderId.has(fnVa)) return;
     const node = resolveObjcClassFolderNode(className);
     if (node) {
@@ -1523,7 +1587,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
   const placeSwiftClass = (fnVa, className) => {
     if (fnVa == null || typeof className !== 'string' || !className.trim()) return;
-    if (addrSet) addrSet.add(fnVa);
+    noteMetadataAddress(fnVa);
     if (functionToFolderId.has(fnVa)) return;
     const node = resolveSwiftClassFolderNode(className);
     if (node) {
@@ -1545,9 +1609,7 @@ export function buildVirtualFolderTree(opts = {}) {
     const um = o.unifiedMetadata;
     if (um.completeness === 'partial' || um.truncated === true) inputPartial = true;
 
-    const methodsByFn = um.methodsByFn instanceof Map
-      ? um.methodsByFn
-      : normalizeFunctionMap(um.methodsByFn);
+    const methodsByFn = canonicalFunctionMap(um.methodsByFn);
     if (methodsByFn.size > 0) searchMethodsByFn = methodsByFn;
 
     let lazyUnifiedCount = 0;
@@ -1566,7 +1628,7 @@ export function buildVirtualFolderTree(opts = {}) {
       }
     };
     const processUnifiedEntry = (fnVa, rawLang, cn, isShared, sharedOwners) => {
-      if (addrSet) addrSet.add(fnVa);
+      noteMetadataAddress(fnVa);
       if (rawLang === 'cpp' || rawLang === undefined || rawLang === null || rawLang === '') {
         let node = cn ? cppFolderNodeCache.get(cn) : undefined;
         if (node === undefined && typeof cn === 'string' && cn.length > 0 && cn.trim()) {
@@ -1682,7 +1744,7 @@ export function buildVirtualFolderTree(opts = {}) {
       const buf = assignedBuf;
       const bufCap = buf !== null ? buf.length : 0;
       methodsByFn._forEachUnified((fnVa, lang, cn, _methodName, isShared) => {
-        if (addrSet) addrSet.add(fnVa);
+        noteMetadataAddress(fnVa);
         if (lang === 'cpp') {
           let node;
           if (cn && cn === lastCppCn) {
@@ -1807,9 +1869,7 @@ export function buildVirtualFolderTree(opts = {}) {
       const rtti = o.cxxRtti;
       if (rtti.completeness === 'partial' || rtti.truncated === true) inputPartial = true;
 
-      const byFn = rtti.byFunction instanceof Map
-        ? rtti.byFunction
-        : normalizeFunctionMap(rtti.byFunction);
+      const byFn = canonicalFunctionMap(rtti.byFunction);
 
       if (functionToFolderId.size === 0 && byFn.size > 0) {
         let lazyRttiCount = 0;
@@ -1819,7 +1879,7 @@ export function buildVirtualFolderTree(opts = {}) {
         }
         const useLazyMap = typeof byFn._forEachPrimary === 'function';
         const placeFast = (fnVa, className, isShared, sharedOwners) => {
-          if (addrSet) addrSet.add(fnVa);
+          noteMetadataAddress(fnVa);
           let node = className ? cppFolderNodeCache.get(className) : undefined;
           if (node === undefined && typeof className === 'string' && className.length > 0 && className.trim()) {
             node = resolveCppClassFolderNode(className);
@@ -1953,7 +2013,7 @@ export function buildVirtualFolderTree(opts = {}) {
 
   let preSortedUnclassNode = null;
   if (fastBigIntFunctions) {
-    const fnList = o.functions;
+    const fnList = /** @type {bigint[] | BigUint64Array | BigInt64Array} */ (o.functions);
     const fnListLen = fnList.length;
 
     // --- Tier 3b: Linker VA-locality (sandwich) pass before Tier 4 ---

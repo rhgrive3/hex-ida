@@ -458,3 +458,43 @@ test('4. conservativeWriteRegionIds treats unknown-memory-effect on noEscapeStac
   assert.equal(unknownRegionAlias.aliasRelation, 'no', 'noEscapeStack call must not keep unknown fallback region in conservativeWriteRegionIds');
   assert.equal(unknownRegionAlias.aliasProof?.kind, 'canonical-memory-stack-no-escape');
 });
+
+test('#9993: sparse displaced targets do not turn holes into may-alias clobbers', () => {
+  const functionId = 'fn_sparse_intervals';
+  const region = (id, address) => createMemoryRegionRef({
+    id, kind: 'global-absolute', binaryId: 'bin_sparse', address, widthBits: 32, origin: origin(id),
+  });
+  const target = region('target', '0x4000');
+  const source = region('source', '0x4008');
+  const cfg = createSemanticCfg({ functionId, entryBlockId: 'b', blocks: [{ id: 'b', successors: [] }] });
+  const address = (offset) => ({ machineEffects: { operationMetadata: { addressing: { addressDisplacement: String(offset) } } } });
+  const afterStore = (offsets) => {
+    const nodes = [
+      { id: 'store', kind: 'store', blockId: 'b', inputs: ['s', 'v'], outputs: [], memory: memory('s'), origin: origin('store') },
+      ...offsets.map((d, i) => ({
+        id: 'load' + i, kind: 'load', blockId: 'b', inputs: ['t'], outputs: ['r' + i],
+        memory: memory('t'), attributes: address(d), origin: origin('load' + i),
+      })),
+    ];
+    const values = [
+      ...['s', 't', 'v'].map((id) => ({ id, kind: 'entry', machineType: id === 'v' ? bit32 : addr64, origin: origin(id) })),
+      ...offsets.map((_, i) => ({
+        id: 'r' + i, kind: 'definition', definitionNodeId: 'load' + i, machineType: bit32, origin: origin('load' + i),
+      })),
+    ];
+    const ir = createSemanticIrFunction({
+      functionId, entryBlockId: 'b', blocks: [{ id: 'b', nodeIds: nodes.map((node) => node.id), origin: origin('b') }],
+      nodes, values, completeness: 'complete', unknowns: [], origin: origin('fn'),
+    });
+    const mssa = buildMemorySsa(ir, cfg, {
+      regions: [target, source], resolveRegion: (mem) => mem.addressExpr.valueId === 's' ? source : target,
+      queryAlias: (left, right) => left.id === right.id ? 'must' : 'may',
+    });
+    const use = mssa.uses.find((u) => u.sourceEntityId === 'load0');
+    return mssa.definitions.find((d) => d.id === use.reachingDefinitionId).kind;
+  };
+  assert.equal(afterStore([0, 16]), 'entry');
+  assert.equal(afterStore([12, 0, 4, 4]), 'entry');
+  assert.equal(afterStore([0, 16, 11]), 'may-alias-clobber');
+  assert.equal(afterStore([0, 16, 'unknown']), 'may-alias-clobber');
+});

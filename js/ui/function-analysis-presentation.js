@@ -534,7 +534,7 @@ function extractGoalKeywords(goal) {
 function verdictDisplayLabel(verdict) {
   if (!verdict) return null;
   const key = String(verdict).toLowerCase();
-  const entry = VERDICT_LABELS[key];
+  const entry = Object.hasOwn(VERDICT_LABELS, key) ? VERDICT_LABELS[key] : null;
   return entry ? pick(entry[0], entry[1]) : String(verdict);
 }
 

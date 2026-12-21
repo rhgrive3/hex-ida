@@ -31,6 +31,87 @@ std::string decompile_ir(const uint32_t* words, uint32_t count, uint64_t base,
   return out;
 }
 
+// PR #10016: a caller writes only register zero. The callee consumes
+// the next incoming register too, which a scan of caller writes misses.
+void test_leaf_call_evidence() {
+  using namespace hex_known_sigs;
+  constexpr uint64_t target = 0x4100;
+  constexpr uint32_t ret = 0xd65f03c0u;
+  auto& ctx = hex::decompiler::get_user_decompile_context();
+  auto bind = [&](uint32_t first) {
+    hex_engine_user_ctx_reset();
+    assert(hex_engine_user_ctx_add_name(target, "combine", 7u) == HEX_OK);
+    const uint32_t body[] = {first, ret, 0x94000042u};  // next function is out of scope
+    return hex_engine_user_ctx_infer_arm64_leaf(target, body, 3u);
+  };
+  const uint32_t gp[] = {0xd2800020u, 0x9400003fu, ret};  // mov x0,#1; bl; ret
+  assert(bind(0x8b010000u) == HEX_OK);  // add x0,x0,x1
+  assert(decompile_ir(gp, 3, 0x4000, "parent").find("combine(1, a2)") != std::string::npos);
+  assert(hex_engine_decompile_get_loss_flags() == HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+  // Review 4927999935: the same add can update only the first field
+  // of a pair. The parent consumes the untouched second field after BL.
+  for (uint32_t add : {0x8b010000u, 0x1e212800u, 0x1e612800u}) {
+    assert(bind(add) == HEX_OK);
+    const uint32_t use[] = {0xa9bf7bfdu, 0x9400003fu, add, 0xa8c17bfdu, ret};
+    for (uint32_t flags : {uint32_t(HEX_EMIT_FLAG_NONE), uint32_t(HEX_EMIT_FLAG_RECOMPILE_C)}) {
+      assert(hex_engine_decompile_arm64(use, 5, 0x4000, "parent", 6, flags) == HEX_OK);
+      const std::string c(hex_engine_decompile_get_text_ptr(), hex_engine_decompile_get_text_len());
+      assert(c.find(add == 0x8b010000u ? " + a2;" : " + fa2;") != std::string::npos);
+      assert(hex_engine_decompile_get_loss_flags() == HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS);
+    }
+    // Even matching user-supplied kinds and flag bits do not prove
+    // that the implementation of another target preserves X1/D1/S1.
+    const auto pe = *ctx.lookup_call_proto(target);
+    assert(hex_engine_user_ctx_add_call_proto(target, pe.arg_count, pe.ret_kind, 0,
+                                              pe.arg_kinds, pe.arg_count) == HEX_OK);
+    assert(!ctx.lookup_call_proto(target)->leaf_evidence);
+    assert(hex_engine_decompile_arm64(use, 5, 0x4000, "parent", 6,
+                                     HEX_EMIT_FLAG_RECOMPILE_C) == HEX_ERR_UNSUPPORTED);
+  }
+  assert(bind(0xf9400000u) == HEX_OK);  // ldr x0,[x0] reads the address
+  assert(ctx.lookup_call_proto(target)->arg_count == 1u);
+  for (bool single : {true, false}) {
+    const uint32_t add = single ? 0x1e212800u : 0x1e612800u;
+    const uint32_t fp[] = {single ? 0x1e2e1000u : 0x1e6e1000u, 0x9400003fu, ret};
+    assert(bind(add) == HEX_OK);  // fadd s0,s0,s1 or fadd d0,d0,d1
+    for (bool declared : {false, true}) {
+      if (declared) {
+        const uint8_t kind = single ? PK_FLOAT : PK_DOUBLE;
+        const uint8_t kinds[] = {kind, kind};
+        assert(hex_engine_user_ctx_add_call_proto(target, 2, single ? RET_FLOAT : RET_DOUBLE,
+                                                  0, kinds, 2) == HEX_OK);
+        const uint32_t other[] = {0x91000400u, ret};
+        assert(hex_engine_user_ctx_infer_arm64_leaf(target, other, 2) == HEX_ERR_UNSUPPORTED);
+      }
+      const auto text = decompile_ir(fp, 3, 0x4000, "parent");
+      assert(text.find(single ? "float parent(" : "double parent(") != std::string::npos);
+      assert(text.find(single ? "combine(1.0f, " : "combine(1.0, ") != std::string::npos);
+      assert(text.find(single ? "(uint32_t)fa2" : "(uint64_t)fa2") != std::string::npos);
+      assert(hex_engine_decompile_get_loss_flags() == (declared ? 0u : HEX_DECOMP_LOSS_UNKNOWN_CALL_ARGS));
+    }
+  }
+  for (uint32_t invalid : {0x8b020000u,  // X2 with a hole at X1
+                           0xf94003e0u,  // incoming stack
+                           0x8b130000u,  // saved X19
+                           0x8b080000u,  // indirect result X8
+                           0x94000042u,  // nested call
+                           0xf8408420u,  // ldr x0,[x1],#8
+                           0x8b010009u}) {  // no result written
+    assert(bind(invalid) == HEX_ERR_UNSUPPORTED);
+    assert(!ctx.lookup_call_proto(target));
+  }
+  assert(bind(0x5a9f3000u) == HEX_ERR_UNSUPPORTED);  // CSINV uses incoming flags
+  const uint32_t predicated[] = {0x11006408u, 0x7100791fu, 0x5a9f3000u, ret};
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, predicated, 4) == HEX_OK);
+  assert(ctx.lookup_call_proto(target)->arg_count == 1u);
+  hex_engine_user_ctx_reset();
+  const uint32_t partial[] = {0x8b010000u};
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, partial, 1) == HEX_ERR_UNSUPPORTED);
+  assert(hex_engine_user_ctx_infer_arm64_leaf(target, partial, 65) == HEX_ERR_INVALID_ARG);
+  assert(!ctx.lookup_call_proto(target));
+  hex_engine_user_ctx_reset();
+}
+
 }  // namespace
 
 int main() {
@@ -129,6 +210,7 @@ int main() {
     assert(hex_engine_decompile_get_text_len() == 0u);
   }
   hex_engine_user_ctx_reset();
+  test_leaf_call_evidence();
   std::printf("test_arm64_objc_emit_native (unified IR): ALL PASS\n");
   return 0;
 }

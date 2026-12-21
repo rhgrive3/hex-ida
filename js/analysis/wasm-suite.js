@@ -31,7 +31,7 @@ import { buildVirtualFolderTree } from './virtual-tree.js';
 import { buildSemanticNames } from './semantic-namer.js';
 import { aggregateClassFields } from './cxx/class-field-aggregator.js';
 import { classifyTinyFunctions } from './tiny-func-classifier.js';
-import { getHexEngineExports, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
+import { getHexEngineExports, invalidateHexEngineInstanceOnTrap, isWasmBulkMemorySupported } from '../core/hex-engine-wasm.js';
 import { getEngineMode, recordWasmCall, recordFallback } from '../core/hex-engine-bridge.js';
 import { discoverCocitationHubClusters } from './cocitation-clusters.js';
 import { assertNotMainThreadWasm, getSharedEngineClient } from '../platform/engine-worker-client.js';
@@ -284,6 +284,7 @@ function mergeCallsSameHiU32(
   b0EndNum,
   fbRegEndNum,
   callKind,
+  calleeLimit,
 ) {
   const baseHiScaled = minHi * U32_SCALE;
   const allInsideB0 = hasProgSym && hasB0 && b0Valid
@@ -341,7 +342,7 @@ function mergeCallsSameHiU32(
       stamp = 1;
     }
 
-    if (cEnd - cStart <= CALLEE_LIMIT) {
+    if (cEnd - cStart <= calleeLimit) {
       for (let k = cStart; k < cEnd; k++) {
         if (!isProvenCallRow(callKind, k)) continue;
         const k2 = k << 1;
@@ -387,7 +388,7 @@ function mergeCallsSameHiU32(
         const toHi = ctU32[k2 + 1];
         const seenKey = toHi <= MAX_SAFE_HI ? (toHi * U32_SCALE + toLo) : callTo[k];
         if (seenAll.has(seenKey)) continue;
-        if (seenAll.size >= CALLEE_LIMIT) continue;
+        if (seenAll.size >= calleeLimit) continue;
         seenAll.add(seenKey);
         if (toHi === minHi && toLo >= minLo && toLo <= maxLo) {
           const off = (toLo - minLo) >>> 0;
@@ -449,6 +450,7 @@ function mergeCallsGeneral(
   b0,
   fbRegEnd,
   callKind,
+  calleeLimit,
 ) {
   const seenStamp = new Uint16Array(numNodes);
   let stamp = 0;
@@ -524,7 +526,7 @@ function mergeCallsGeneral(
       seenStamp.fill(0);
       stamp = 1;
     }
-    if (cEnd - cStart <= CALLEE_LIMIT) {
+    if (cEnd - cStart <= calleeLimit) {
       for (let k = cStart; k < cEnd; k++) {
         if (!isProvenCallRow(callKind, k)) continue;
         const to = callTo[k];
@@ -569,7 +571,7 @@ function mergeCallsGeneral(
         if (!isProvenCallRow(callKind, k)) continue;
         const to = callTo[k];
         if (seenAll.has(to)) continue;
-        if (seenAll.size >= CALLEE_LIMIT) continue;
+        if (seenAll.size >= calleeLimit) continue;
         seenAll.add(to);
         let v = -1;
         if (useInt32Hash) {
@@ -614,7 +616,7 @@ function mergeCallsGeneral(
   };
 }
 
-export function extractCallGraphFromProgram(program, symbols) {
+export function extractCallGraphFromProgram(program, symbols, { allIndexedCallees = false } = {}) {
   if (!program || typeof program.calleesOf !== 'function') return null;
   const limit = 262144;
   let nodes = null;
@@ -719,6 +721,11 @@ export function extractCallGraphFromProgram(program, symbols) {
     const callLen = typeof program.callCount === 'number'
       ? Math.min(program.callCount, callFrom.length, callTo.length)
       : callFrom.length;
+    // REG-MCP-AARCH64-ELF-FANOUT: ProgramIndex's default 200-result
+    // presentation cap is not a graph traversal limit. For MCP, keep all
+    // distinct known targets within the already bounded typed call rows.
+    // Default users retain the existing ProgramIndex.calleesOf parity.
+    const calleeLimit = allIndexedCallees ? callLen : CALLEE_LIMIT;
     if (callLen === 0) {
       return {
         numNodes,
@@ -824,6 +831,7 @@ export function extractCallGraphFromProgram(program, symbols) {
           b0 !== null ? Number(b0.vmEnd) : -1,
           fbRegEnd !== null ? Number(fbRegEnd) : -1,
           callKind,
+          calleeLimit,
         );
         return { numNodes, nodes, edgeSrc, edgeDst };
       }
@@ -851,6 +859,7 @@ export function extractCallGraphFromProgram(program, symbols) {
       b0,
       fbRegEnd,
       callKind,
+      calleeLimit,
     );
     return { numNodes, nodes, edgeSrc, edgeDst };
   }
@@ -1723,7 +1732,8 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     const targetSize = (Number(t.targetSize ?? t.target_size ?? t.size ?? 0) >>> 0);
     const arch = normalizeArchEnum(t.arch);
     const callConv = normalizeCallConvEnum(t.callConv ?? t.call_conv ?? t.abi, arch);
-    const selfReg = t.selfReg != null ? (Number(t.selfReg) & 0xFF) : HEX_FIELD_REG_DEFAULT;
+    const rawSelfReg = t.selfReg != null ? Number(t.selfReg) : NaN;
+    const selfReg = Number.isFinite(rawSelfReg) ? (rawSelfReg & 0xFF) : HEX_FIELD_REG_DEFAULT;
     const mode = normalizeModeEnum(t.mode);
     const maxInsns = t.maxInsns != null && Number(t.maxInsns) > 0
       ? (Number(t.maxInsns) >>> 0)
@@ -1744,6 +1754,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     };
   }
 
+  let failureDetail = null;
   let cursor = 0;
   let lastFailureReason = null;
   while (cursor < normTasks.length) {
@@ -1760,6 +1771,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
           // Single task exceeds scratch budget: fail-closed for this task.
           lastFailureReason = lastFailureReason || 'scratch-budget-exceeded';
           results[chunkEnd] = makeUnavailableFieldVerifyResult('wasm-unavailable');
+          if (!failureDetail) failureDetail = 'scratch-budget';
           chunkEnd++;
         }
         break;
@@ -1800,6 +1812,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         for (let i = cursor; i < chunkEnd; i++) {
           results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
         }
+        if (!failureDetail) failureDetail = 'scratch-oom';
         cursor = chunkEnd;
         continue;
       }
@@ -1870,6 +1883,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
       for (let j = 0; j < chunkCount; j++) {
         if (j >= processed) {
           results[cursor + j] = makeUnavailableFieldVerifyResult('wasm-unavailable');
+          if (!failureDetail) failureDetail = 'partial-processed';
           continue;
         }
         const off = j * HEX_FIELD_RES_BYTES;
@@ -1912,12 +1926,16 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         };
       }
       recordWasmCall('field_access_verifier');
-    } catch {
+    } catch (err) {
+      if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+        invalidateHexEngineInstanceOnTrap();
+      }
       lastFailureReason = lastFailureReason || 'wasm-exception';
       recordFallback('field_access_verifier:wasm_exception');
       for (let i = cursor; i < chunkEnd; i++) {
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
       }
+      if (!failureDetail) failureDetail = 'wasm-exception';
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('field_access_verifier:scratch_reset_failed'); }
     }
@@ -1925,22 +1943,16 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
     cursor = chunkEnd;
   }
 
-  const allFailed = normTasks.length > 0 && results.every((r) => !r || r.engine === 'none');
-  if (allFailed) {
-    return {
-      ok: false,
-      engine: 'none',
-      reason: lastFailureReason || 'wasm-unavailable',
-      detail: null,
-      results,
-    };
-  }
-
+  // #9993 B186–188: the consumer discards every row on !ok, so a
+  // partially processed batch is still usable. Preserve its successful rows
+  // and legacy reason, but expose the first failure through detail instead of
+  // silently treating the suffix as complete (tests/audit-9993-batch-report.test.mjs).
+  const allFailed = results.every((r) => !r || r.engine === 'none');
   return {
-    ok: true,
-    engine: 'wasm',
-    reason: lastFailureReason,
-    detail: null,
+    ok: !allFailed,
+    engine: allFailed ? 'none' : 'wasm',
+    reason: lastFailureReason || (allFailed ? 'wasm-unavailable' : null),
+    detail: failureDetail,
     results,
   };
 }

@@ -397,7 +397,11 @@ test('pretty/c.js: integerText masks narrow widths while preserving signed negat
   assert.equal(integerText(5n, 1, false), '1');
   assert.equal(integerText(2n, 1, false), '0');
   assert.equal(integerText(-20n, 6, true), '-20');
-  assert.equal(integerText(-9223372036854775808n, 64, true), '-9223372036854775808');
+  const min64 = -(1n << 63n);
+  // The positive magnitude 2^63 is not a signed long long literal in C.
+  assert.equal(integerText(min64, 64, true), '(-9223372036854775807LL - 1LL)');
+  assert.equal(integerText(min64 + 1n, 64, true), '-9223372036854775807');
+  assert.equal(integerText(min64, 64, false), '0x8000000000000000');
 });
 
 test('pretty/c.js: parenthesizes cast-prefixed var bases in field/index, normalizes uppercase FP unary ops, uses effectiveArg width, and emits llabs for 64-bit abs', () => {

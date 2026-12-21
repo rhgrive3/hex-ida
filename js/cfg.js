@@ -34,7 +34,22 @@ export function buildCfg(model, opts) {
   const rowOf = typeof o.rowOfAddress === 'function' ? o.rowOfAddress : (() => null);
   const blocks = model.basicBlocks || [];
   const insnByRow = new Map();
-  for (const i of model.instructions || []) insnByRow.set(i.row, i);
+  const nonDataInsns = [];
+  for (const i of model.instructions || []) {
+    insnByRow.set(i.row, i);
+    if (!i.data && typeof i.row === 'number') nonDataInsns.push(i);
+  }
+  nonDataInsns.sort((a, b) => a.row - b.row);
+  const lastNonDataInsnInRange = (startRow, endRow) => {
+    let lo = 0, hi = nonDataInsns.length - 1, found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (nonDataInsns[mid].row <= endRow) { found = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    if (found >= 0 && nonDataInsns[found].row >= startRow) return nonDataInsns[found];
+    return null;
+  };
 
   // Preserve original block indices while indexing row intervals once.
   // Optimized/cold blocks need not be address ordered, so sort a side index and
@@ -161,7 +176,11 @@ export function buildCfg(model, opts) {
       // `semantic-ssa-control-flow-mismatch`. Use the same proven-exit
       // representation as the out-of-function direct branch below.
       if (term.isTailCall === true) {
-        node.succ.push({ to: -1, kind: EDGE.JUMP, target: term.branchTarget, outside: true });
+        if (term.branchTarget != null) {
+          node.succ.push({ to: -1, kind: EDGE.JUMP, target: term.branchTarget, outside: true });
+        } else {
+          node.succ.push({ to: -1, kind: EDGE.UNKNOWN });
+        }
         node.isExit = true;
         continue;
       }
@@ -187,7 +206,7 @@ export function buildCfg(model, opts) {
       continue;
     }
     if (indirect) {
-      // An unresolved indirect transfer is an unknown boundary, not a proven exit (#5364).
+      // An unresolved indirect or conditional branch has an unknown taken target (#5364).
       node.succ.push({ to: -1, kind: EDGE.UNKNOWN });
       if (term.isConditional && next >= 0) node.succ.push({ to: next, kind: EDGE.FALL });
       continue;
@@ -309,7 +328,7 @@ function classifyShapes(nodes, backEdges, model, ipdom, blockIntervals, blockPre
 
     // 両方の道が同じ場所に合流するなら if / if-else
     const pd = ipdom && ipdom[n.index] != null ? ipdom[n.index] : -1;
-    const merge = pd >= 0 ? pd : firstMerge(nodes, a, c, 32);
+    const merge = ipdom != null ? pd : firstMerge(nodes, a, c, 32);
     if (merge >= 0) {
       shapes.push({
         kind: merge === a || merge === c ? 'if' : 'if-else',

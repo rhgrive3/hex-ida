@@ -289,7 +289,37 @@ async function main() {
       const binPath = path.join(binDir, name);
       const testTimeoutMs = resolveTestTimeoutMs(testPath, timeoutMs);
 
-      const buildRes = await execAsync(cxx, [...commonFlags, testPath, libArchive, '-o', binPath]);
+      // The expression OOM regression needs the real IDA expression units,
+      // which the generic native archive intentionally excludes. Compile only
+      // those units for this test; rename the allocator call at compile time
+      // to a test-owned fault-injection wrapper. No platform linker wrapping.
+      const extraObjects = [];
+      if (name === 'test_ida_expr_tidy_oom_native') {
+        for (const unit of ['ida_expr_wasm.cpp','ida_expr_ast.cpp','ida_expr_narrow.cpp','ida_expr_tidy.cpp']) {
+          const source = path.join(CPP_SRC_DIR, 'decompiler', unit);
+          const object = path.join(objDir, name + '_' + unit + '.o');
+          const result = await execAsync(cxx, [...commonFlags, '-Dhex_type_arena_bump_alloc=hex_test_limited_bump_alloc', '-c', source, '-o', object]);
+          if (result.code !== 0) return {
+            name, status:'COMPILE_FAIL', detail:'extra expression unit ' + unit,
+            durationMs:result.durationMs, output:result.stderr || result.stdout,
+          };
+          extraObjects.push(object);
+        }
+      }
+      // PR #9993 B7/43 exercises the real stage export in the recovery
+      // contract test. Keep WASM entrypoint units out of the generic archive.
+      if (name === 'test_pr9993_recovery_contracts_native') {
+        const unit = 'ida_stages_wasm.cpp';
+        const source = path.join(CPP_SRC_DIR, 'decompiler', unit);
+        const object = path.join(objDir, name + '_' + unit + '.o');
+        const result = await execAsync(cxx, [...commonFlags, '-c', source, '-o', object]);
+        if (result.code !== 0) return {
+          name, status:'COMPILE_FAIL', detail:'extra recovery unit ' + unit,
+          durationMs:result.durationMs, output:result.stderr || result.stdout,
+        };
+        extraObjects.push(object);
+      }
+      const buildRes = await execAsync(cxx, [...commonFlags, testPath, ...extraObjects, libArchive, '-o', binPath]);
       if (buildRes.code !== 0) {
         return {
           name,

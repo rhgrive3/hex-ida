@@ -232,6 +232,9 @@ test('Fix 2c: ELF R_AARCH64_RELATIVE relocations initialize uint128, address-tak
   assert.match(closedDeref.pseudocode, /static uint64 global_20058 = \(uint64\)\(uintptr_t\)"gamma";/);
   assert.doesNotMatch(closedDeref.pseudocode, /__hex_global_20058_backing/);
   assert.equal(isStandaloneGlobalPreludeDeclaration('static uint64 global_20058 = (uint64)(uintptr_t)"gamma";'), true);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('static uint64 global_20058 = (uintptr_t)"gamma";'), true);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('static uint64 global_20058 = (uintptr_t)"gamma" + 1;'), false);
+  assert.equal(isStandaloneGlobalPreludeDeclaration('static uint64 global_20058 = (uintptr_t)gamma;'), false);
   checkGccSyntax(closedDeref.pseudocode, 'fix2c-reloc-deref');
 });
 

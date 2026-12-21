@@ -19,9 +19,15 @@ function loadStandaloneWasmExports() {
   assert.equal(typeof ex.hex_scan_vtables_ext, 'function', 'hex_scan_vtables_ext export missing');
   assert.ok(ex.memory instanceof WebAssembly.Memory, 'memory export missing');
 
-  const rawHeapBase = ex.__heap_base && typeof ex.__heap_base === 'object' && 'value' in ex.__heap_base
-    ? Number(ex.__heap_base.value)
-    : Number(ex.__heap_base ?? 65536);
+  if (typeof ex.hex_engine_scratch_alloc === 'function' && typeof ex.hex_engine_scratch_reset === 'function') {
+    return ex;
+  }
+
+  const rawHeapBase = typeof ex.get_heap_base === 'function'
+    ? (ex.get_heap_base() >>> 0)
+    : (ex.__heap_base && typeof ex.__heap_base === 'object' && 'value' in ex.__heap_base
+      ? Number(ex.__heap_base.value)
+      : Number(ex.__heap_base ?? 65536));
   const heapBase = (rawHeapBase + 7) & ~7;
   let cursor = heapBase;
 
@@ -716,4 +722,91 @@ test('12. mergeVtableRuns backward compatibility when encoding field is omitted'
   assert.equal(merged[2].vtableOff, 0x40);
   assert.equal(merged[2].flags, 9); // bit3 preserved
   assert.equal(merged[2].entryCount, 6); // (0x58 - 0x40) / 4
+});
+
+// #9993, B8: a short RTTI-backed table and a table with a single null slot
+// were rendered by WASM but lost from the JS fallback in these two encodings.
+function checkShortMetadata(encoding, slots, withHeader, count) {
+  const relative = encoding === 'relative32';
+  const imageBase = 0x104000000n, dataVa = imageBase + 0x7000n;
+  const textLo = imageBase + 0x2000n, textHi = textLo + 0x1000n;
+  const rttiVa = imageBase + 0x5000n, firstFnVa = textLo + 16n;
+  const width = relative ? 4 : 8;
+  const begin = withHeader ? width * 2 : 0;
+  const bytes = new Uint8Array(begin + width * slots.length);
+  function put(off, va) {
+    if (relative) writeI32(bytes, off, va ? Number(va - dataVa - BigInt(off)) : 0);
+    else writeU64(bytes, off, va ? encodeChainedOffset64(va - imageBase) : 0n);
+  }
+  if (withHeader) {
+    if (relative) writeI32(bytes, 0, -16);
+    else writeI64(bytes, 0, -16n);
+    put(width, rttiVa);
+  }
+  for (let i = 0; i < slots.length; i++) {
+    const off = begin + i * width;
+    if (slots[i] === 'b') writeU64(bytes, off, encodeChainedOffset64(5n, 0n, { bind: 1n }));
+    else put(off, slots[i] === '0' ? 0n : firstFnVa + BigInt(i * 16));
+  }
+  const opts = { textLo, textHi, ptrSize: 8, ...(relative ? { dataVa } : { imageBase }) };
+  const expected = count === 0 ? [] : [{
+    vtableOff: begin, entryCount: count, offsetToTop: withHeader ? -16 : 0,
+    hasRtti: withHeader, pacStripped: false, rttiVa: withHeader ? rttiVa : 0n,
+    firstFnVa, flags: (relative ? 8 : 4) | Number(withHeader), encoding,
+  }];
+  for (const engine of ['wasm', 'js']) {
+    const result = scanVtables(bytes, baseOpts({ ...opts, engine }));
+    assert.equal(result.engine, engine);
+    assert.equal(result.truncated, false);
+    assert.deepEqual(result.vtables, expected, encoding + ' ' + slots + ' ' + engine);
+    if (withHeader && slots === 'a0a') {
+      // Public records describe a span, not a list of decoded functions.
+      // The last function is in physical slot 2, not compacted into slot 1.
+      const { vtableOff, entryCount } = result.vtables[0];
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const last = vtableOff + (entryCount - 1) * width;
+      const lastVa = relative
+        ? dataVa + BigInt(last) + BigInt(view.getInt32(last, true))
+        : imageBase + view.getBigUint64(last, true);
+      assert.equal(relative ? BigInt(view.getInt32(vtableOff + width, true))
+                            : view.getBigUint64(vtableOff + width, true), 0n);
+      assert.equal(lastVa, firstFnVa + 32n);
+      // Excluding only the final target must invalidate the single-null run.
+      const excluded = scanVtables(bytes, baseOpts({ ...opts, engine, textHi: lastVa }));
+      assert.equal(excluded.engine, engine);
+      assert.deepEqual(excluded.vtables, []);
+    }
+  }
+}
+
+for (const encoding of ['chained_offset', 'relative32']) {
+  test('#9993 ' + encoding + ': short RTTI runs and interior nulls agree in JS/WASM', () => {
+    checkShortMetadata(encoding, 'aa', true, 2);
+    checkShortMetadata(encoding, 'a0a', true, 3);
+    checkShortMetadata(encoding, 'aa0', true, 2);
+    checkShortMetadata(encoding, 'a00a', true, 0);
+    checkShortMetadata(encoding, 'aa', false, 0);
+    checkShortMetadata(encoding, 'a0a', false, 0);
+    checkShortMetadata(encoding, 'aaa', false, 3);
+  });
+}
+
+test('#9993 chained metadata: only internal bind runs of at most eight slots are counted', () => {
+  for (const n of [1, 2, 8, 9]) {
+    checkShortMetadata('chained_offset', 'a' + 'b'.repeat(n) + 'a', false, n <= 8 ? n + 2 : 0);
+  }
+  checkShortMetadata('chained_offset', 'aaab', false, 3);
+  checkShortMetadata('chained_offset', 'ab0a', true, 0);
+});
+
+test('#9993 tiny-chunk hint cannot split a headerless 12-byte relative run', () => {
+  const dataVa = 0x100008000n, textLo = 0x100002000n, textHi = textLo + 4096n;
+  const bytes = new Uint8Array(12);
+  for (let i = 0; i < 3; ++i) writeI32(bytes, i * 4, Number(textLo - dataVa));
+  for (const engine of ['wasm', 'js']) {
+    const result = scanVtables(bytes, baseOpts({ textLo, textHi, dataVa, chunkSize: 8, engine }));
+    assert.equal(result.engine, engine);
+    assert.equal(result.vtables.length, 1);
+    assert.equal(result.vtables[0].entryCount, 3);
+  }
 });

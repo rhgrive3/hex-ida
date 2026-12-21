@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { verifyDeobfuscationCandidate,isAdoptableCandidate,expr as E } from '../../../js/symbolic/index.js';
 import { verifyBoundedEquivalence } from '../../../js/symbolic/verify/equivalence.js';
 import { ExhaustiveBvBackend } from '../../../js/symbolic/solver/exhaustive-backend.js';
-import { identity } from './fixtures.mjs';
+import { delayedClock, identity } from './fixtures.mjs';
 export function candidate(extra={}) {
   const x=E.createFreshSymbol(E.bvSort(4),'proof-input');
   return {candidateId:'mba',beforeValueId:'before',afterValueId:'after',identity,
@@ -11,9 +11,15 @@ export function candidate(extra={}) {
     memoryObservables:[],effectObservables:[],...extra};
 }
 test('real backend proved/refuted candidates differ at the public adoption boundary',async()=>{
-  const c=candidate(),proved=await verifyDeobfuscationCandidate(c);
+  // #9993 + #10096: isolate adoption semantics from a cold verifier
+  // while still rejecting a request that crosses the live 120 ms deadline.
+  const c=candidate();
+  const expired=await verifyDeobfuscationCandidate({...c,now:delayedClock(121)});
+  assert.equal(expired.reason,'deadline');
+  assert.equal(isAdoptableCandidate(expired),false);
+  const proved=await verifyDeobfuscationCandidate({...c,deterministic:true,now:delayedClock(121)});
   assert.equal(proved.eligible,true,proved.reason);assert.equal(proved.evidence.proofAuthority,'exact');assert.equal(isAdoptableCandidate(proved),true);
-  const refuted=await verifyDeobfuscationCandidate({...c,after:E.createBv(4,1)});
+  const refuted=await verifyDeobfuscationCandidate({...c,deterministic:true,after:E.createBv(4,1)});
   assert.equal(refuted.eligible,false);assert.equal(refuted.verdict,'refuted');assert.ok(refuted.counterexample);
 });
 test('fake proof, memory/effect omission, stale receipts and same-name symbol collision fail closed',async()=>{

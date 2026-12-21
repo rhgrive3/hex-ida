@@ -487,3 +487,369 @@ test('combined overlay (user notes + C++ evidence + ObjC C syntax + beginner mod
   assert.match(lines[2], /id res = objc_msgSend\(a2, "describeWithValue:", this->points\); \/\/ format via ObjC \| メモリの参照:/);
   assert.match(lines[3], /return res; \/\/ 呼び出し元へ結果を返して関数を終了します/);
 });
+
+// #9993 B271, batch 8: the overlay receives already-rendered text. A variable
+// rename must not change the type occupying a different part of the signature.
+// An override on a line containing a block marker must not damage the comment.
+function checkDisplayNameCase(before, expected, renames, overrides) {
+  const lines = before.split('\n').map((text, row) => ({
+    kind: row === 0 ? 'sig' : text.startsWith('    ') ? 'decl' : 'ctrl',
+    indent: text.startsWith('    ') ? 1 : 0, text: text.trimStart(), row, note: '保持' + row,
+  }));
+  const sourceMap = lines.map(({ kind, row }) => ({
+    kind, outputStartLine: row + 1, outputEndLine: row + 1, source: { rows: [row] },
+  }));
+  const expectedLines = expected.split('\n').map((text, row) => ({ ...lines[row], text: text.trimStart() }));
+  for (const mode of ['map', 'methods', 'lines']) {
+    const vars = new Map(Object.entries(renames));
+    const types = new Map(Object.entries(overrides));
+    const notes = mode === 'methods'
+      ? { varName: (_, key) => vars.get(key), typeOf: (_, key) => types.get(key) }
+      : { vars, types };
+    const input = { lines, sourceMap, caption: 'fixed' };
+    if (mode !== 'lines') input.pseudocode = before;
+    const original = structuredClone(input);
+    const output = applyWasmUserOverlay(input, { addr: 100n, notes });
+    assert.deepEqual(input, original, mode);
+    assert.deepEqual([...vars], Object.entries(renames), mode);
+    assert.deepEqual([...types], Object.entries(overrides), mode);
+    assert.equal(output.pseudocode, expected, mode);
+    assert.deepEqual(output.lines, expectedLines, mode);
+    assert.deepEqual(output.sourceMap, original.sourceMap, mode);
+    assert.equal(output.caption, 'fixed', mode);
+  }
+}
+
+function checkSignature(label, before, expected, vars, types = {}, body = '    int local;', expectedBody = body) {
+  test('#9993 B271: ' + label, () => {
+    checkDisplayNameCase('int show(' + before + ')\n{\n' + body + '\n}',
+      'int show(' + expected + ')\n{\n' + expectedBody + '\n}', vars, types);
+  });
+}
+
+checkSignature('same-name type and argument', 'Widget Widget, const Widget *other',
+  'Widget tile, const Widget *other', { Widget: 'tile' }, {}, '    return Widget;', '    return tile;');
+checkSignature('pointer parameter only', 'Widget *v, const Widget *other',
+  'Widget *named, const Widget *other', { Widget: 'tile', v: 'named' });
+checkSignature('distinct type tags', 'struct Widget *v, enum Widget j',
+  'struct Widget *named, enum Widget j', { Widget: 'tile', v: 'named' });
+checkSignature('qualified parameter', 'const Widget *Widget', 'const Widget *tile', { Widget: 'tile' });
+checkSignature('two arrays', 'Widget a[4], Widget Widget[2]', 'Widget a[4], Widget tile[2]', { Widget: 'tile' });
+checkSignature('array expression and ellipsis', 'Widget *v[Widget], ...',
+  'Widget *named[Widget], ...', { Widget: 'tile', v: 'named' });
+checkSignature('nested type commas', 'Foo<int, Widget> *v, Widget x',
+  'Foo<int, Widget> *named, Widget x', { Widget: 'tile', v: 'named' });
+checkSignature('type-only collision', 'Widget v, Widget *other', 'Widget v, Widget *other', { Widget: 'tile' });
+checkSignature('partial names', 'Widget value, Widget value2', 'Widget count, Widget value2', { value: 'count' });
+checkSignature('type replacement and rename', 'Widget value', 'Amount count',
+  { Widget: 'tile', value: 'count' }, { value: 'Amount' });
+checkSignature('untyped parameter', 'v, v2', 'named, v2', { v: 'named' });
+checkSignature('varargs', 'int value, ...', 'int count, ...', { value: 'count' });
+for (const [label, params] of [['no parameter names', 'unsigned int'], ['void list', 'void'], ['empty list', '']]) {
+  checkSignature(label, params, params, { local: 'tag' }, {}, '    int local;', '    int tag;');
+}
+checkSignature('no user rename', 'Widget *v, Widget v2', 'Widget *v, Widget v2',
+  {}, { local: 'Count' }, '    int local;', '    Count local;');
+
+for (const [label, body, expected = body] of [
+  ['inline comment', '    int field = 5 /*keep*/;'],
+  ['block before line comment', '    int field = 5 /*keep*/; // label'],
+  ['multiple declarators with comment', '    int field = 5 /*keep*/ , tag = 9;'],
+  ['inside block followed by valid line', '    /* previous\n    int field = 5 */;\n    int tag = 6;',
+    '    /* previous\n    int field = 5 */;\n    Count tag = 6;'],
+  ['real block across lines', '    /* previous\n    int field;\n    */\n    int tag;',
+    '    /* previous\n    int field;\n    */\n    Count tag;'],
+  ['marker in string opener', '    int field = "/*";'],
+  ['marker in string closer', '    int field = "*/";'],
+  ['line comment opener is inert', '    int field = 5; // keep /*\n    int tag = 1;',
+    '    Widget field = 5; // keep /*\n    Count tag = 1;'],
+  ['line comment closer is inert', '    int field = 5; // */', '    Widget field = 5; // */'],
+  ['trailing block', '    int field; /* caption */'],
+  ['normal multi', '    int field = 7, tag = 8;', '    Widget field = 7; Count tag = 8;'],
+  ['normal array', '    int field[4];', '    Widget field[4];'],
+]) {
+  checkSignature(label, 'void', 'void', {}, { field: 'Widget', tag: 'Count' }, body, expected);
+}
+
+// #9993 B269, batch 5: user-supplied display labels and commented selectors.
+// The newer capture-list checks must exclude non-messages without blocking a
+// legitimate receiver whose nested expression contains a comma.
+const reservedDisplayNames = (
+  'auto break case char const continue default do double else enum extern float for goto if inline ' +
+  'int long register restrict return short signed sizeof static struct switch typedef union unsigned ' +
+  'void volatile while _Bool _Complex _Imaginary bool true false NULL nil nullptr class namespace template'
+).split(' ');
+
+test('#9993 B269: reserved names cannot replace a parameter or its references', () => {
+  const text = 'int show(int v)\n{\n    return v;\n}';
+  for (const word of reservedDisplayNames) {
+    checkDisplayNameCase(text, text, { v: '  ' + word + '  ' }, {});
+  }
+});
+
+test('#9993 B269: whole identifiers only, not keyword prefixes', () => {
+  for (const word of reservedDisplayNames) {
+    const name = word + '_caption';
+    checkDisplayNameCase('int show(int v)\n{\n    return v;\n}',
+      'int show(int ' + name + ')\n{\n    return ' + name + ';\n}', { v: name }, {});
+  }
+});
+
+test('#9993 B269: unnamed type keywords are not variable slots', () => {
+  for (const p of ['int', 'unsigned int', 'signed char', 'long long', 'const bool', 'const _Bool', 'double']) {
+    const text = 'int show(' + p + ')\n{\n}';
+    checkDisplayNameCase(text, text, {}, { [p.split(' ').at(-1)]: 'Amount' });
+  }
+  checkDisplayNameCase('int show(Widget v, int Widget)\n{\n    return Widget;\n}',
+    'int show(Widget title, int spot)\n{\n    return spot;\n}', { Widget: 'spot', v: 'title' }, {});
+});
+
+function checkSelectorLabel(expression, expected = expression) {
+  const wrap = s => 'int show(void)\n{\n    ' + s + ';\n}';
+  const input = { pseudocode: wrap(expression) };
+  assert.equal(applyWasmUserOverlay(input, { objcSyntax: 'c' }).pseudocode, wrap(expected), expression);
+  assert.equal(applyWasmUserOverlay(input, {}).pseudocode, wrap(expression), expression);
+  assert.deepEqual(input, { pseudocode: wrap(expression) });
+}
+
+test('#9993 B269: receiver and label can be separated by adjacent comments', () => {
+  for (const gap of [' ', '\t', '/*a*/', ' /*a*/', '/*a*/ ', '/*a*//*b*/', '\t/*a*/ /*b*/\t', '/* ] ? : */']) {
+    checkSelectorLabel('[box' + gap + 'title]', 'objc_msgSend(box, "title")');
+    checkSelectorLabel('[box' + gap + 'set:x forKey:y]', 'objc_msgSend(box, "set:forKey:", x, y)');
+  }
+  checkSelectorLabel('[(choose(a, b))/*ok*/title]', 'objc_msgSend((choose(a, b)), "title")');
+  checkSelectorLabel('[(x /*nested*/ + y) title]', 'objc_msgSend((x /*nested*/ + y), "title")');
+  checkSelectorLabel('[[box/*node*/child] /*outer*/title]', 'objc_msgSend(objc_msgSend(box, "child"), "title")');
+  checkSelectorLabel('["/*literal*/" /*bad:*/name]', 'objc_msgSend("/*literal*/", "name")');
+});
+
+test('#9993 B269: a real next selector after */ wins over fake labels inside the comment', () => {
+  for (const gap of ['/**/', '/* fake: ]*/', '/*one*//*two*/', '/* ? : */', '/*( { [*/']) {
+    checkSelectorLabel('[box set:x' + gap + 'forKey:y]', 'objc_msgSend(box, "set:forKey:", x' + gap + ', y)');
+  }
+  checkSelectorLabel('[box set:choice ? a : b/*]*/forKey:y]', 'objc_msgSend(box, "set:forKey:", choice ? a : b/*]*/, y)');
+  checkSelectorLabel('[box set:"/*x:*/"/*gap*/forKey:"key"]', 'objc_msgSend(box, "set:forKey:", "/*x:*/"/*gap*/, "key")');
+  checkSelectorLabel('[box set:[other /*inner*/ name]/*x*/forKey:k]',
+    'objc_msgSend(box, "set:forKey:", objc_msgSend(other, "name")/*x*/, k)');
+});
+
+test('#9993 B269: malformed labels, quoted text, comments and array subscripts stay literal', () => {
+  for (const expr of ['[box /* broken title]', '[box set:x /* broken]', '[box /**/]', '[box/*a*/]',
+    '[box value:]', 'table[i /*preserve*/ + j]', '"[box/*tag*/title]"', '/* [box title] */',
+    'value // [box title]']) {
+    checkSelectorLabel(expr);
+  }
+});
+
+test('#9993 B269: keep capture lists and partial capture text out of the selector display', () => {
+  for (const expr of ['[left, right]() { return left; }', '[left, right]', '[left,/*note*/right]',
+    '[= /*note*/ item]', '[&/*note*/item]', '[=, &item]() { return item; }']) {
+    checkSelectorLabel(expr);
+  }
+});
+
+// #9993 B272: only the supplied display text and its one-based line labels.
+test('#9993 B272: note placement follows the displayed signature, or absolute rows without one', () => {
+  for (const n of [0, 1, 3]) {
+    const title = Array.from({ length: n }, (_, i) => '// title ' + i);
+    for (const anchor of [null, n + 1, 1, ...(n ? [19] : [])]) {
+      const raw = [...title, 'int show(void)', '{', '    red;', '    green;', '    blue;', '}'];
+      const at = anchor ?? n + 1;
+      const sourceMap = [
+        ...(anchor == null ? [] : [{ kind: 'sig', outputStartLine: anchor }]),
+        { kind: 'stmt', outputStartLine: at + 2, outputEndLine: at + 3, source: { addresses: [41, '41'] } },
+        { kind: 'stmt', outputStartLine: at + 3, source: { addresses: [42] } },
+      ];
+      const input = { pseudocode: raw.join('\n'), sourceMap };
+      const before = structuredClone(input);
+      const out = applyWasmUserOverlay(input, { notes: { comments: new Map([[41n, '赤'], [42n, 'green']]) } });
+      raw[n + 2] += ' // 赤';
+      raw[n + 3] += ' // green';
+      assert.equal(out.pseudocode, raw.join('\n'), 'title=' + n + ', anchor=' + anchor);
+      assert.deepEqual(out.sourceMap, before.sourceMap);
+      assert.deepEqual(input, before);
+    }
+  }
+});
+
+test('#9993 B272: cast labels and control headings do not turn into array suffixes', () => {
+  const wrap = value => 'int show(void)\n{\n    ' + value + ';\n}';
+  for (const prefix of ['(Widget *)', 'return (id)', 'case (long long) ', 'else (unsigned int)',
+    'if (visible(")")) ', 'for (;;) ', 'while (ready()) ', 'switch (item) ']) {
+    const input = { pseudocode: wrap(prefix + '[box count]') };
+    assert.equal(applyWasmUserOverlay(input, { objcSyntax: 'c' }).pseudocode,
+      wrap(prefix + 'objc_msgSend(box, "count")'), prefix);
+  }
+  for (const prefix of ['items()', 'a[i]', '(p + 1)', '(item)', 'return (choice)', 'else (value)', 'case (key)']) {
+    const text = wrap(prefix + '[box count]');
+    assert.equal(applyWasmUserOverlay({ pseudocode: text }, { objcSyntax: 'c' }).pseudocode, text);
+  }
+});
+
+test('#9993 B272: explicit prelude aliases work in both nested arguments and receivers', () => {
+  for (const alias of ['typedef int FruitType;', 'typedef Widget *FruitType;', 'typedef id /* label */ FruitType;']) {
+    const heading = [alias, 'int show(void)', '{'];
+    const raw = [...heading, '    [box set:(FruitType)[box count]];',
+      '    [(FruitType)[box count] title];', '    return (FruitType)[box count];', '}'];
+    const expected = [...heading, '    objc_msgSend(box, "set:", (FruitType)objc_msgSend(box, "count")); // count',
+      '    objc_msgSend((FruitType)objc_msgSend(box, "count"), "title");',
+      '    return (FruitType)objc_msgSend(box, "count");', '}'];
+    const lines = raw.map((text, row) => ({ row, indent: text.startsWith('    ') ? 1 : 0,
+      text: text.trimStart(), kind: row === 1 ? 'sig' : 'other' }));
+    const input = { lines, sourceMap: [{ kind: 'sig', outputStartLine: 2 },
+      { kind: 'stmt', outputStartLine: 4, source: { addresses: [41] } }] };
+    const before = structuredClone(input);
+    const out = applyWasmUserOverlay(input, { objcSyntax: 'c', notes: { comments: new Map([[41n, 'count']]) } });
+    assert.equal(out.pseudocode, expected.join('\n'));
+    assert.deepEqual(out.lines, lines.map((l, i) => ({ ...l, text: expected[i].trimStart() })));
+    assert.deepEqual(input, before);
+    assert.equal(applyWasmUserOverlay({ pseudocode: raw.join('\n') }, {}).pseudocode, raw.join('\n'));
+  }
+});
+
+test('#9993 B272: hidden, conditional or shadowed aliases do not disambiguate a bare name', () => {
+  const alias = 'typedef int FruitType;';
+  for (const [pre, param = 'void', local = ''] of [
+    ['// ' + alias], ['/*\n' + alias + '\n*/'], ['#if 0\n' + alias + '\n#endif'], ['typedef int FruitTypeOther;'],
+    [alias, 'int FruitType'], [alias, 'int (*FruitType)()'], [alias, 'void', '    int FruitType[3];\n'],
+    [alias, 'void', '    int /* local */ FruitType;\n'],
+  ]) {
+    const raw = pre + '\nint show(' + param + ')\n{\n' + local + '    (FruitType)[box count];\n}';
+    assert.equal(applyWasmUserOverlay({ pseudocode: raw }, { objcSyntax: 'c' }).pseudocode, raw);
+  }
+});
+
+test('#9993 B272: only declarations, not member names or label mentions, shadow a type', () => {
+  const wrap = (lead, params, cast) => [
+    'typedef int FruitType;', 'int show(' + params + ')', '{', '    ' + lead, '    return (FruitType)' + cast + ';', '}',
+  ].join('\n');
+  for (const [lead, params = 'void', shadowed = false] of [
+    ['box.FruitType = 1;'], ['read(box.FruitType, label);'], ['page->/* label */FruitType;'],
+    ['goto /* label */ FruitType;'], ['FruitType:'], ['output = sizeof(FruitType);'],
+    ['/*\n    int FruitType;\n    */'], ['label("int FruitType;");'], ['FruitType item;'], ['item;', 'FruitType item'],
+    ['int /* split\n    */ FruitType;', 'void', true], ['int (*FruitType)[3];', 'void', true],
+    ['item;', 'int FruitType /* note */', true], ['int a, /* note */ FruitType;', 'void', true],
+  ]) {
+    const raw = wrap(lead, params, '[box count]');
+    const expected = shadowed ? raw : wrap(lead, params, 'objc_msgSend(box, "count")');
+    assert.equal(applyWasmUserOverlay({ pseudocode: raw }, { objcSyntax: 'c' }).pseudocode, expected, lead);
+  }
+});
+
+test('#9993 B272: a long comment keeps only the surrounding declaration visible', () => {
+  const visible = '    (FruitType)[box count];';
+  const rendered = '    (FruitType)objc_msgSend(box, "count");';
+  for (const [start, filler, end, after] of [
+    ['int /*', '    */ /*', '*/ FruitType;', visible],
+    ['int FruitType; /*', '    note', '*/', visible],
+    ['int /*', '    int FruitType;', '*/ item;', rendered],
+    ['/*', '    int FruitType;', '*/', rendered],
+  ]) {
+    const lines = ['typedef int FruitType;', 'int show(void)', '{', start, ...Array(512).fill(filler), end, visible, '}'];
+    const input = { pseudocode: lines.join('\n') };
+    lines[lines.length - 2] = after;
+    assert.equal(applyWasmUserOverlay(input, { objcSyntax: 'c' }).pseudocode, lines.join('\n'));
+  }
+});
+
+// #9993 B270: display text, notes and source labels, not executable output.
+test('#9993 B270: preserve the entire suffix of a renamed signature', () => {
+  for (const list of ['int v', 'int (*cb)(int, int), int v']) {
+    for (const suffix of ['{', ' {', '   { // caption', '\t{ /* label */', '  // label', ' \t /* owner */', '']) {
+      const rest = (suffix.includes('{') ? '' : '\n{') + '\n    return v;\n}';
+      const text = 'int show(' + list + ')' + suffix + rest;
+      const expected = 'int show(' + list.replace('int v', 'int item') + ')' + suffix + rest.replace('return v', 'return item');
+      checkDisplayNameCase(text, expected, { v: 'item' }, {});
+    }
+  }
+});
+
+test('#9993 B270: B271 keeps block-marked declarations intact, including mixed suffixes', () => {
+  for (const suffix of [' /* tag */', '/* tag */ // note', ' /* left */ /* right */']) {
+    const before = 'int show(void)\n{\n    int field;' + suffix + '\n    int next; // label\n}';
+    checkDisplayNameCase(before, before.replace('int next', 'Count next'), {}, { field: 'Widget', next: 'Count' });
+  }
+});
+
+test('#9993 B270: return *p does not declare a pointer; typed pointers retain their stride', () => {
+  const notes = {
+    types: new Map([['p', 'Entry *']]),
+    structs: [{ name: 'Entry', members: [{ offset: 4, name: 'value' }] }],
+  };
+  for (const type of ['char', 'int', 'unsigned long', 'Widget']) {
+    for (const local of [false, true]) {
+      const lines = ['int show(' + (local ? 'void' : type + ' *p') + ')', '{',
+        ...(local ? ['    ' + type + ' *p = get_value();'] : []),
+        '    int first = *(int *)(p + 4);', '    int second = *(int *)((char *)p + 4);', '    return *p;', '}'];
+      const out = applyWasmUserOverlay({ pseudocode: lines.join('\n') }, { addr: 100n, notes }).pseudocode.split('\n');
+      assert.equal(out.at(-4), type === 'char' ? '    int first = p->value;' : lines.at(-4));
+      assert.equal(out.at(-3), '    int second = p->value;');
+      assert.equal(out.at(-2), '    return *p;');
+    }
+  }
+});
+
+test('#9993 B270: C++ capture lists and ObjC receivers with nested commas are distinct', () => {
+  for (const expr of ['[x, y] { return x + y; }', '[=, &x](int n) mutable { return x + n; }',
+    '[x, y](int a) noexcept -> int { return x + y + a; }', '[&x, y](int n) constexpr { return n + y; }']) {
+    checkSelectorLabel(expr);
+  }
+  checkSelectorLabel('[(pick(left, right)) title]', 'objc_msgSend((pick(left, right)), "title")');
+  checkSelectorLabel('[box format:@"%d", count]', 'objc_msgSend(box, "format:", @"%d", count)');
+});
+
+test('#9993 B270: overlapping source ranges keep address order and refresh between renders', () => {
+  const raw = ['// heading', 'void show(void)', '{', ...Array(100).fill('    next();'), '}'];
+  const sourceMap = [
+    { kind: 'sig', outputStartLine: 19 },
+    { outputStartLine: 21, outputEndLine: 120, source: { addresses: [41, 43] } },
+    { outputStartLine: 21, source: { addresses: [42, '41'] } },
+    { outputStartLine: 26, source: { addresses: [44] } },
+  ];
+  const lines = raw.map((text, i) => ({ kind: i === 1 ? 'sig' : 'stmt', text: text.trimStart(),
+    addr: i === 3 ? 40 : null, indent: text.startsWith('    ') ? 1 : 0 }));
+  const input = { lines, sourceMap };
+  const notes = { comments: new Map([[40, 'meta'], [41, 'first'], [42, 'second'], [43, 'third'], [44, 'last']]) };
+  for (const row of [3, 5]) {
+    sourceMap[1].outputStartLine = 18 + row;
+    const before = structuredClone(input);
+    const out = applyWasmUserOverlay(input, { notes });
+    const expected = raw.slice();
+    expected[3] += row === 3 ? ' // meta | first | third | second' : ' // meta | second | first';
+    if (row === 5) expected[5] += ' // third';
+    expected[8] += ' // last';
+    assert.equal(out.pseudocode, expected.join('\n'));
+    assert.deepEqual(out.lines.map(l => l.text), expected.map(s => s.trimStart()));
+    assert.deepEqual(out.sourceMap, before.sourceMap);
+    assert.deepEqual(input, before);
+  }
+});
+
+test('#9993 B270: source ranges are indexed once per display, not rescanned per line', () => {
+  const raw = ['// heading', 'void show(void)', '{', ...Array(192).fill('    next();'), '}'];
+  let reads = 0;
+  const sourceMap = raw.map((_, i) => ({
+    kind: i === 1 ? 'sig' : 'stmt',
+    get outputStartLine() { reads += 1; return i + 1; },
+    source: { addresses: [i + 100] },
+  }));
+  const notes = { comments: new Map([[280, 'here']]) };
+  const out = applyWasmUserOverlay({ pseudocode: raw.join('\n'), sourceMap }, { addr: 101, notes });
+  assert.equal(out.pseudocode.split('\n')[180], '    next(); // here');
+  assert.ok(reads <= 4 * raw.length, 'sourceMap start reads: ' + reads);
+});
+
+test('#9993 B270: comment callbacks see each covered line in source order through the inclusive end', () => {
+  const pseudocode = '// header\nvoid show(void)\n{\n    a();\n    b();\n    c();\n    d();\n}';
+  const sourceMap = [
+    { kind: 'sig', outputStartLine: 10 },
+    { outputStartLine: 13, outputEndLine: 14, source: { addresses: [11] } },
+    { outputStartLine: 12, outputEndLine: 13, source: { addresses: [12, '12'] } },
+    { outputStartLine: 14, source: { addresses: [13] } },
+  ];
+  const seen = [];
+  const notes = { comment(addr) { if (typeof addr === 'bigint') seen.push(addr); } };
+  const out = applyWasmUserOverlay({ pseudocode, sourceMap }, { addr: 7, notes });
+  assert.deepEqual(seen, [12n, 11n, 12n, 11n, 13n]);
+  assert.equal(out.pseudocode, pseudocode);
+});

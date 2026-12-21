@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createInstructionId } from '../../js/core/identity/index.js';
 import { validateMachineEffectBundle } from '../../js/semantics/effects/index.js';
+import { liftArm64MachineEffects } from '../../js/targets/architecture/arm64/effects/index.js';
 import { liftArm64SimdEffects } from '../../js/targets/architecture/arm64/effects/simd.js';
 
 let address = 0x3000n;
@@ -198,6 +199,63 @@ const assertPartial = (effect, reason) => {
   const effect = liftArm64SimdEffects(instruction('mysteryvec', [vec(0,'16b'), vec(1,'16b')]));
   assert.equal(effect.completeness, 'partial');
   assert.match(effect.unknownEffects.reason, /simd-instruction-unsupported/);
+}
+
+// REG-ARM64-EOR3: 0xce000c40 in the Mach-O byte checksum reads the
+// previous V0. Verify the actual operation graph, including aliased operands.
+{
+  const decode = (regs, word) => ({
+    ...instruction('eor3', regs.map(n => vec(n, '16b'))), word,
+  });
+  // Restricted growth strings enumerate every partition of D,N,M,A.
+  function* aliases(regs = [0]) {
+    if (regs.length === 4) { yield regs; return; }
+    for (let next = 0; next <= Math.max(...regs) + 1; next++) yield* aliases([...regs, next]);
+  }
+  assert.equal([...aliases()].length, 15);
+  for (const regs of [...aliases(), [0,2,0,3], [31,0,30,1], [31,31,31,31]]) {
+    const [d,n,m,a] = regs;
+    const word = 0xce000000 + (m << 16) + (a << 10) + (n << 5) + d;
+    const effect = liftArm64SimdEffects(decode(regs, word));
+    assert.equal(effect.completeness, 'exact');
+    validateMachineEffectBundle(effect);
+    const ops = effect.operations;
+    assert.deepEqual(ops.map(op => op.kind), ['register-read','register-read','register-read','value','value','register-write']);
+    assert.deepEqual(ops.slice(0,3).map(op => op.register.registerId), [n,m,a].map(i => 'v' + i));
+    assert.equal(ops[5].register.registerId, 'v' + d);
+    assert.equal(ops[5].register.widthBits, 128);
+    for (const op of ops.slice(3,5)) {
+      assert.equal(op.opcode, 'xor');
+      assert.equal(op.inputs.length, 2);
+      assert.equal(op.outputs.length, 1);
+      for (const value of [...op.inputs,...op.outputs]) assert.equal(value.valueType.widthBits, 128);
+    }
+    // Each width-preserving XOR acts independently on each bit. Exhaust the
+    // one-bit truth table at every position, for every admitted alias pattern.
+    for (let bit = 0n; bit < 128n; bit++) for (let pattern = 0; pattern < 8; pattern++) {
+      const input = new Map([n,m,a].map((reg,i) => [reg, (pattern >> i) & 1]));
+      const values = new Map(ops.slice(0,3).map((op,i) =>
+        [op.value.temporaryId, BigInt(input.get(regs[i+1])) << bit]));
+      for (const op of ops.slice(3,5)) {
+        const [left,right] = op.inputs.map(v => values.get(v.temporaryId));
+        values.set(op.outputs[0].temporaryId, left ^ right);
+      }
+      const parity = (input.get(n) + input.get(m) + input.get(a)) % 2;
+      assert.equal(values.get(ops[5].value.temporaryId), BigInt(parity) << bit);
+    }
+  }
+  const valid = decode([0,2,0,3], 0xce000c40);
+  assert.equal(liftArm64MachineEffects(valid).completeness, 'exact');
+  assert.equal(liftArm64SimdEffects(instruction('eor3', valid.ops)).completeness, 'exact');
+  assertPartial(liftArm64MachineEffects({ ...valid, mnemonic:'eor', ops:valid.ops.slice(0,3) }));
+  for (let bit = 0; bit < 32; bit++) {
+    assertPartial(liftArm64SimdEffects({ ...valid, word:(valid.word ^ (1 << bit)) >>> 0 }));
+  }
+  for (const ops of [valid.ops.slice(1), [...valid.ops, vec(4,'16b')], valid.ops.map(o => vec(o.num,'8b')),
+    ...['8b','4s','2d'].map(arr => [...valid.ops.slice(0,3),vec(3,arr)]),
+    [...valid.ops.slice(0,3),vec(32,'16b')], [...valid.ops.slice(0,3),elem(3,'b',0)]]) {
+    assertPartial(liftArm64SimdEffects({ ...valid, ops }));
+  }
 }
 
 console.log('arm64 SIMD MachineEffects: PASS');

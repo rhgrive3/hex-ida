@@ -186,6 +186,7 @@ const HEX_STATIC_INTRINSIC_DEFS = Object.freeze(new Map([
   ['ctz64', 'static inline uint64_t ctz64(uint64_t v) { return v ? __builtin_ctzll(v) : 64ULL; }'],
   ['popcnt', 'static inline uint64_t popcnt(uint64_t v) { return __builtin_popcountll(v); }'],
   ['hex_f64_to_u64', 'static inline uint64_t hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
+  ['__hex_f32_to_u32', 'static inline uint32_t __hex_f32_to_u32(float v) { union { float f; uint32_t u; } x; x.f = v; return x.u; }'],
   ['__hex_f64_to_u64', 'static inline uint64_t __hex_f64_to_u64(double v) { union { double d; uint64_t u; } x; x.d = v; return x.u; }'],
 ]));
 
@@ -675,6 +676,13 @@ export function isStandaloneGlobalPreludeDeclaration(text) {
     || GLOBAL_WINDOW_ALIAS_UNDEF_RE.test(trimmed)
   ) return true;
   if (/^static\s+uint8_t\s+global_[A-Za-z0-9_]+\s*\[\s*\d+\s*\]\s*=\s*\{\s*0\s*\}\s*;$/.test(trimmed)) return true;
+  // #9869 emitted uint64 pointer initializers with only a uintptr_t cast.
+  // Recognize that spelling in saved output too. An unrelated backing
+  // symbol or an adjusted string address must survive TU packaging.
+  // Regressions: tests/decompiler/{pass5-closure-prototypes-types,
+  // pass8-rodata-closure}.test.mjs.
+  const pointerInit = /^static uint64 (global_[A-Za-z0-9_]+) = \(uintptr_t\)(?:&(__hex_global_[A-Za-z0-9_]+_backing)|"(?:[^"\\\r\n]|\\.)*");$/.exec(trimmed);
+  if (pointerInit) return !pointerInit[2] || pointerInit[2] === `__hex_${pointerInit[1]}_backing`;
   const bufDef = /^#define\s+(global_[A-Za-z0-9_]+)\s+(?:\(\s*(?:\*\s*\(\s*uint128\s*\*\s*\)\s*&\s*)?(__hex_global_[A-Za-z0-9_]+_buf)\s*\[\s*0\s*\]\s*\)|(__hex_global_[A-Za-z0-9_]+_buf))$/.exec(trimmed);
   if (bufDef) return (bufDef[2] || bufDef[3]) === `__hex_${bufDef[1]}_buf`;
   const bufArr = /^static\s+(?:_Alignas\(\d+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+(__hex_global_[A-Za-z0-9_]+_buf)\s*\[\s*\d+\s*\]\s*=\s*\{[\s\S]*\}\s*;$/.exec(trimmed);
@@ -4421,18 +4429,22 @@ export function createGlobalDataResolver(result, options) {
     return v;
   };
 
+  // Keep the explicit destination type in standalone pointer constants,
+  // including relocated strings and the fallback backing address below.
+  // #9869 omitted this cast and broke recognition by existing TU consumers
+  // (tests/decompiler/pass8-rodata-closure.test.mjs, global_20058).
   const resolveWord64 = (addr) => {
     if (addr == null) return null;
     if (relativeRelocs.has(addr)) {
       const target = relativeRelocs.get(addr);
       const str = resolveCStringAt(target);
       if (str !== null) {
-        return { expr: `(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
+        return { expr: `(uint64)(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
       }
     }
     if (indirectStringRefs.has(addr)) {
       const str = indirectStringRefs.get(addr);
-      return { expr: `(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
+      return { expr: `(uint64)(uintptr_t)${formatCStringLiteral(str)}`, isPointer: true, isNonZero: true };
     }
     const read = readBytesAt(addr, 8);
     if (!read || read.bytes.length < 4) return null;
@@ -5405,7 +5417,7 @@ export function closeFunctionOutput(result, options = {}) {
               row: null, addr: null, note: null, source: entrySource,
             },
             {
-              kind: 'decl', indent: 0, text: `static uint64 ${entry.name} = (uintptr_t)&${backingName};`,
+              kind: 'decl', indent: 0, text: `static uint64 ${entry.name} = (uint64)(uintptr_t)&${backingName};`,
               row: null, addr: null, note: null, source: entrySource,
             },
           );
@@ -5746,11 +5758,20 @@ export function closeFunctionOutput(result, options = {}) {
     .map(([name]) => name)
     .sort(compareAscii);
 
+  // #9906: sanitizing "~d0" for double d0 introduces a call to
+  // __hex_f64_to_u64 after the initial scan. Collect helpers from the
+  // converted body so the first closure already defines the call.
+  // Regression: tests/decompiler/humaneval-arity-and-closure.test.mjs (5).
+  const rescanHelpers = intConvChangedRaw && bodyOpen >= 0
+    && withDeclarations.some(line => String(line?.text ?? '').includes('__hex_'));
+  const helperBody = rescanHelpers ? render(withDeclarations.slice(bodyOpen)) : renderedBody;
+  const helperClean = rescanHelpers ? declarationBearingSource(helperBody) : cleanBody;
+  const helperUses = rescanHelpers ? scanIdentifierUses(helperBody, helperClean) : uses;
   const intrinsicPrelude = [];
-  for (const entry of [...uses.values()].sort((a, b) => compareAscii(a.name, b.name))) {
+  for (const entry of [...helperUses.values()].sort((a, b) => compareAscii(a.name, b.name))) {
     if (!entry?.callTarget) continue;
     if (declared.has(entry.name) || macroDefinedCalls.has(entry.name) || bitfieldHelperNames.has(entry.name) || entry.name === sigFuncName) continue;
-    if (!isEligibleIntrinsicHelper(entry.name, renderedBody, cleanBody)) continue;
+    if (!isEligibleIntrinsicHelper(entry.name, helperBody, helperClean)) continue;
     const helperDef = hexIntrinsicHelperDef(entry.name);
     if (!helperDef) continue;
     const guard = `__hex_helper_${entry.name}_defined`;

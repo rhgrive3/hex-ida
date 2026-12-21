@@ -356,6 +356,12 @@ function liftUnary(ctx, ops, mnemonic) {
     if (actualSourceBits !== sourceBits) source = ctx.truncate(source, actualSourceBits, sourceBits);
     result = mnemonic[0] === 's' ? ctx.signExtend(source, sourceBits, widthBits) : ctx.zeroExtend(source, sourceBits, widthBits);
   } else {
+    if (ops[1]?.k !== 'reg' || actualSourceBits !== widthBits) {
+      return ctx.partial(`arm64-${mnemonic}-width-mismatch`, ['registers','other']);
+    }
+    if (mnemonic === 'rev32' && widthBits !== 64) {
+      return ctx.partial('arm64-rev32-width-invalid', ['registers','other']);
+    }
     const opcode = {
       clz:'count-leading-zeroes', rbit:'reverse-bits', rev:'reverse-bytes', rev16:'reverse-bytes-16', rev32:'reverse-bytes-32', abs:'a64-abs',
     }[mnemonic];
@@ -370,6 +376,9 @@ function liftConditionalSelect(ctx, ops, mnemonic, instruction) {
   if (!widthBits) return ctx.partial(`arm64-${mnemonic}-width-unavailable`, ['registers', 'flags', 'other']);
   const condition = (instruction?.ops || []).find((op) => op?.k === 'cond')?.text;
   const cond = String(condition || '').toLowerCase();
+  if (['cset','csetm','cinc','cneg','cinv'].includes(mnemonic) && (cond === 'al' || cond === 'nv')) {
+    return ctx.partial(`arm64-${mnemonic}-condition-unencodable`, ['registers','flags','other']);
+  }
   const conditionValue = emitArm64Condition(ctx, cond);
   if (!conditionValue) return ctx.partial(`arm64-${mnemonic}-condition-unmodelled`, ['registers','flags','other']);
 

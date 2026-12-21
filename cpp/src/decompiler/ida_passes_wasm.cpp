@@ -15,6 +15,23 @@ struct Str {
 static inline bool is_ws(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
 }
+static inline bool has_non_ascii_ws(const char* p, uint32_t n) {
+  for (uint32_t i = 0; i < n; ++i) {
+    uint8_t b0 = static_cast<uint8_t>(p[i]);
+    if (b0 < 0x80u) continue;
+    if (b0 == 0xC2u && i + 1u < n && static_cast<uint8_t>(p[i + 1u]) == 0xA0u) return true;
+    if (b0 == 0xE1u && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0x9Au && static_cast<uint8_t>(p[i + 2u]) == 0x80u) return true;
+    if (b0 == 0xE2u && i + 2u < n) {
+      uint8_t b1 = static_cast<uint8_t>(p[i + 1u]);
+      uint8_t b2 = static_cast<uint8_t>(p[i + 2u]);
+      if (b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xA8u || b2 == 0xA9u || b2 == 0xAFu)) return true;
+      if (b1 == 0x81u && b2 == 0x9Fu) return true;
+    }
+    if (b0 == 0xE3u && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0x80u && static_cast<uint8_t>(p[i + 2u]) == 0x80u) return true;
+    if (b0 == 0xEFu && i + 2u < n && static_cast<uint8_t>(p[i + 1u]) == 0xBBu && static_cast<uint8_t>(p[i + 2u]) == 0xBFu) return true;
+  }
+  return false;
+}
 static inline bool is_alpha(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
@@ -133,9 +150,43 @@ static bool is_type_word(Str w) { return in_nul_list(w, kTypeWordsBlob); }
 static bool is_keyword(Str w) { return in_nul_list(w, kKeywordsBlob); }
 static bool is_pure_helper(Str w) { return in_nul_list(w, kPureHelpersBlob); }
 
-__attribute__((noinline)) static int32_t match_paren(Str s, uint32_t open) {
+// These text passes also accept unmasked C. A name or delimiter in a
+// literal/comment does not belong to the surrounding expression.
+static uint32_t literal_or_comment_end(Str s, uint32_t i) {
+  const char c = s.p[i];
+  if (c == '"' || c == '\'') {
+    uint32_t j = i + 1u;
+    while (j < s.n) {
+      const char b = s.p[j++];
+      if (b == c) break;
+      if (b == '\\' && j < s.n) ++j;
+    }
+    return j;
+  }
+  if (c != '/' || i + 1u >= s.n) return i;
+  if (s.p[i + 1u] == '/') {
+    uint32_t j = i + 2u;
+    while (j < s.n) {
+      if ((s.p[j] == '\n' || s.p[j] == '\r') && s.p[j - 1u] != '\\' &&
+          !(s.p[j] == '\n' && s.p[j - 1u] == '\r' && s.p[j - 2u] == '\\')) break;
+      ++j;
+    }
+    return j;
+  }
+  if (s.p[i + 1u] == '*') {
+    const int32_t close = str_find_c(s, "*/", i + 2u);
+    return close < 0 ? s.n : static_cast<uint32_t>(close) + 2u;
+  }
+  return i;
+}
+
+__attribute__((noinline)) static int32_t match_paren(Str s, uint32_t open, bool raw_text = false) {
   int32_t depth = 0;
   for (uint32_t i = open; i < s.n; ++i) {
+    if (raw_text) {
+      const uint32_t end = literal_or_comment_end(s, i);
+      if (end > i) { i = end - 1u; continue; }
+    }
     if (s.p[i] == '(') ++depth;
     else if (s.p[i] == ')') {
       if (--depth == 0) return static_cast<int32_t>(i);
@@ -495,7 +546,7 @@ __attribute__((noinline)) static uint32_t magic_divisor_impl(uint64_t M, uint32_
   if (S < 32u || S > 63u || M <= 1u) return 0u;
   // PR #10027: uint64_t(3074457345618258603 * 6) is 2, not
   // an unbounded product. Share the JS no-wrap bound for all u32 inputs.
-  if (!is_signed && M > 0x100000001ULL) return 0u;
+  if (M > (is_signed ? 0x100000000ULL : 0x100000001ULL)) return 0u;
   const uint64_t pow_u64 = 1ULL << S;
   const U128 pow{pow_u64, 0ULL};
   const uint64_t base = pow_u64 / M;
@@ -697,7 +748,8 @@ static bool has_i32_of_u64_cast(Str expanded) {
 }
 
 static int32_t match_magic_division_impl(Str expanded, char* out_buf, uint32_t out_cap, uint32_t* out_len, uint32_t depth) {
-  if (expanded.n == 0 || expanded.n > 1024u || depth > 2u) return 0;
+  if (expanded.n == 0 || depth > 2u) return 0;
+  if (expanded.n > 1024u) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
   char flat_buf[1024];
   uint32_t fn = strip_for_division(expanded, flat_buf, sizeof(flat_buf));
   Str flat{flat_buf, fn};
@@ -914,9 +966,23 @@ static bool ends_with_kw(Str before, const char* kw) {
   return before.n == kn || !is_word(before.p[before.n - kn - 1]);
 }
 
+// Trimming a newline after a line comment can hide a following delimiter.
+static bool has_line_comment(Str s) {
+  if (str_find_c(s, "//") < 0) return false;
+  for (uint32_t i = 0; i < s.n; ++i) {
+    const uint32_t end = literal_or_comment_end(s, i);
+    if (end <= i) continue;
+    if (s.p[i] == '/' && s.p[i + 1u] == '/') return true;
+    i = end - 1u;
+  }
+  return false;
+}
+
 static bool has_top_level_comma(Str inner) {
   int32_t d = 0;
   for (uint32_t i = 0; i < inner.n; ++i) {
+    const uint32_t end = literal_or_comment_end(inner, i);
+    if (end > i) { i = end - 1u; continue; }
     char c = inner.p[i];
     if (c == '(' || c == '[' || c == '{') ++d;
     else if (c == ')' || c == ']' || c == '}') --d;
@@ -973,17 +1039,31 @@ static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_
   for (uint32_t guard = 0; guard < 32u; ++guard) {
     Str s{cur_buf, cur_len};
     bool changed = false;
+    bool after_comment = false;
     for (uint32_t i = 0; i < s.n; ++i) {
-      if (s.p[i] != '(') continue;
-      int32_t close = match_paren(s, i);
+      const uint32_t end = literal_or_comment_end(s, i);
+      if (end > i) {
+        after_comment = s.p[i] == '/';
+        i = end - 1u;
+        continue;
+      }
+      if (is_ws(s.p[i])) continue;
+      const bool follows_comment = after_comment;
+      after_comment = false;
+      if (s.p[i] != '(' || follows_comment) continue;
+      int32_t close = match_paren(s, i, true);
       if (close < 0) break;
       Str inner = str_trim({s.p + i + 1, static_cast<uint32_t>(close) - (i + 1)});
       if (inner.n == 0 || is_type_name(inner)) continue;
 
-      bool wraps_group = (inner.p[0] == '(' && match_paren(inner, 0) == static_cast<int32_t>(inner.n - 1));
+      bool wraps_group = (inner.p[0] == '(' && match_paren(inner, 0, true) == static_cast<int32_t>(inner.n - 1));
       Str before = str_trim_end({s.p, i});
       char prev = before.n > 0 ? before.p[before.n - 1] : '\0';
       Str after = str_trim_start({s.p + close + 1, s.n - static_cast<uint32_t>(close + 1)});
+
+      // Across comments the apparent neighbour can be part of a call or a postfix.
+      if ((after.n > 0 && after.p[0] == '/' && literal_or_comment_end(after, 0u) > 0u) ||
+          has_line_comment(inner)) continue;
 
       bool unwrap = false;
       // 1. Delimited by (/, and ,/)
@@ -1021,6 +1101,7 @@ static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_
                               prev == '?' || prev == ':' || prev == '[');
           bool prev_ok = (prev == '\0') ||
                          (prev_in_ops && !((prev == '-' || prev == '+') && (inner.p[0] == '-' || inner.p[0] == '+')) &&
+                          !(prev == '/' && inner.p[0] == '*') &&
                           !(prev == '&' && !(before.n >= 2 && before.p[before.n - 2] == '&'))) ||
                          ends_with_kw(before, "return");
           if (prev_ok && !is_postfix_after(after)) unwrap = true;
@@ -1037,6 +1118,17 @@ static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_
           else if (prev == ']') ok = false;
           else ok = true;
           if (ok) unwrap = true;
+        }
+      }
+
+      if (unwrap && i > 0u) {
+        char raw_prev = s.p[i - 1u];
+        char first_in = inner.p[0];
+        if ((is_word(raw_prev) && is_word(first_in)) ||
+            (raw_prev == '/' && (first_in == '*' || first_in == '/')) ||
+            (raw_prev == '+' && first_in == '+') ||
+            (raw_prev == '-' && first_in == '-')) {
+          unwrap = false;
         }
       }
 
@@ -1068,8 +1160,40 @@ static int32_t drop_redundant_parens_impl(Str code, char* out_buf, uint32_t out_
 
 static bool inner_has_float_literal_or_type(Str inner) {
   if (str_contains_word(inner, "double") || str_contains_word(inner, "float")) return true;
-  for (uint32_t i = 1; i + 1 < inner.n; ++i) {
-    if (inner.p[i] == '.' && is_digit(inner.p[i - 1]) && is_digit(inner.p[i + 1])) return true;
+  for (uint32_t i = 0; i < inner.n; ++i) {
+    char c = inner.p[i];
+    if (c == '"' || c == '\'') {
+      ++i;
+      while (i < inner.n && inner.p[i] != c) {
+        if (inner.p[i] == '\\' && i + 1 < inner.n) ++i;
+        ++i;
+      }
+      continue;
+    }
+    if (c == '.') {
+      if (i + 1 < inner.n && is_digit(inner.p[i + 1]) && (i == 0 || !is_word(inner.p[i - 1]))) {
+        return true;
+      }
+      if (i > 0 && is_digit(inner.p[i - 1])) {
+        uint32_t s = i;
+        while (s > 0 && is_word(inner.p[s - 1])) --s;
+        if (is_digit(inner.p[s])) return true;
+      }
+    } else if (is_digit(c) && (i == 0 || !is_word(inner.p[i - 1]))) {
+      bool is_hex = (c == '0' && i + 1 < inner.n && (inner.p[i + 1] == 'x' || inner.p[i + 1] == 'X'));
+      uint32_t j = i + (is_hex ? 2u : 1u);
+      while (j < inner.n && (is_word(inner.p[j]) || inner.p[j] == '.')) {
+        char cj = inner.p[j];
+        if (cj == '.') return true;
+        if ((!is_hex && (cj == 'e' || cj == 'E')) || (is_hex && (cj == 'p' || cj == 'P'))) {
+          uint32_t k = j + 1u;
+          if (k < inner.n && (inner.p[k] == '+' || inner.p[k] == '-')) ++k;
+          if (k < inner.n && is_digit(inner.p[k])) return true;
+        }
+        ++j;
+      }
+      i = j - 1u;
+    }
   }
   return false;
 }
@@ -1090,15 +1214,14 @@ static int32_t simplify_negations_impl(Str code, bool has_float_var, char* out_b
   for (uint32_t guard = 0; guard < 8u; ++guard) {
     Str s{cur_buf, cur_len};
     bool changed = false;
-    int32_t pos = str_find_c(s, "!(");
-    while (pos >= 0) {
-      uint32_t i = static_cast<uint32_t>(pos);
-      if (i > 0 && s.p[i - 1] == '!') { pos = str_find_c(s, "!(", i + 1); continue; }
-      int32_t close = match_paren(s, i + 1);
-      if (close < 0) { pos = str_find_c(s, "!(", i + 1); continue; }
+    for (uint32_t i = 0; i + 1u < s.n; ++i) {
+      const uint32_t end = literal_or_comment_end(s, i);
+      if (end > i) { i = end - 1u; continue; }
+      if (s.p[i] != '!' || s.p[i + 1u] != '(' || (i > 0 && s.p[i - 1] == '!')) continue;
+      const int32_t close = match_paren(s, i + 1u, true);
+      if (close < 0) continue;
       Str inner{s.p + i + 2, static_cast<uint32_t>(close) - (i + 2)};
       if (str_find_c(inner, "&&") >= 0 || str_find_c(inner, "||") >= 0 || str_find(inner, "?", 1) >= 0) {
-        pos = str_find_c(s, "!(", i + 1);
         continue;
       }
 
@@ -1106,26 +1229,59 @@ static int32_t simplify_negations_impl(Str code, bool has_float_var, char* out_b
       uint32_t op_k = 0;
       uint32_t op_len = 0;
       const char* inv_op = nullptr;
+      bool lower_prec = false;
       int32_t depth = 0;
       for (uint32_t k = 0; k < inner.n; ++k) {
-        char c = inner.p[k];
+        const char c = inner.p[k];
+        const uint32_t span_end = literal_or_comment_end(inner, k);
+        if (span_end > k) {
+          // Keep comments in their original position relative to operators.
+          if (c == '/') { lower_prec = true; break; }
+          k = span_end - 1u;
+          continue;
+        }
         if (c == '(' || c == '[') ++depth;
         else if (c == ')' || c == ']') --depth;
         else if (depth == 0) {
-          if (k + 1 < inner.n && inner.p[k + 1] == '=' && (c == '>' || c == '<' || c == '=' || c == '!') &&
+          char nxt = (k + 1 < inner.n) ? inner.p[k + 1] : '\0';
+          if (c == ',' || c == '?' || c == ':' || c == '|' || c == '^') {
+            lower_prec = true;
+            break;
+          }
+          if (c == '&') {
+            if (nxt == '&' || nxt == '=') { lower_prec = true; break; }
+            int32_t p = static_cast<int32_t>(k) - 1;
+            while (p >= 0 && is_ws(inner.p[p])) --p;
+            const bool postfix = p >= 1 && (inner.p[p] == '+' || inner.p[p] == '-') &&
+                                 inner.p[p - 1] == inner.p[p];
+            if (postfix || (p >= 0 && (is_word(inner.p[p]) || inner.p[p] == ')' || inner.p[p] == ']' || inner.p[p] == '"' || inner.p[p] == '\''))) {
+              lower_prec = true;
+              break;
+            }
+          } else if (k + 1 < inner.n && nxt == '=' && (c == '>' || c == '<' || c == '=' || c == '!') &&
               !((c == '<' || c == '>') && k > 0 && inner.p[k - 1] == c)) {
             op_k = k; op_len = 2; ++op_count;
             inv_op = (c == '>') ? "<" : (c == '<') ? ">" : (c == '=') ? "!=" : "==";
             ++k;
-          } else if ((c == '<' || c == '>') && (k + 1 >= inner.n || inner.p[k + 1] != c) && (k == 0 || inner.p[k - 1] != c) && !(c == '>' && k > 0 && inner.p[k - 1] == '-')) {
+          } else if (c == '=' && nxt != '=') {
+            lower_prec = true;
+            break;
+          } else if ((c == '+' || c == '-' || c == '*' || c == '/' || c == '%') && nxt == '=') {
+            lower_prec = true;
+            break;
+          } else if ((c == '<' && nxt == '<') || (c == '>' && nxt == '>')) {
+            if (k + 2 < inner.n && inner.p[k + 2] == '=') { lower_prec = true; break; }
+            ++k;
+          } else if (c == '-' && nxt == '>') {
+            ++k;
+          } else if (c == '<' || c == '>') {
             op_k = k; op_len = 1; ++op_count;
             inv_op = (c == '>') ? "<=" : ">=";
           }
         }
       }
 
-      if (op_count != 1 || inner_has_float_literal_or_type(inner)) {
-        pos = str_find_c(s, "!(", i + 1);
+      if (lower_prec || op_count != 1 || inner_has_float_literal_or_type(inner)) {
         continue;
       }
 
@@ -1454,7 +1610,10 @@ __attribute__((noinline)) static int32_t mask_impl(
       break;
     }
   }
-  if (!special) return 0;
+  if (!special) {
+    if (has_non_ascii_ws(text.p, text.n)) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
+    return 0;
+  }
 
   uint32_t cn = 0;
   uint32_t lit_cnt = 0;
@@ -1518,6 +1677,8 @@ __attribute__((noinline)) static int32_t mask_impl(
     out_code[cn++] = c;
     ++i;
   }
+
+  if (has_non_ascii_ws(out_code, cn)) return -static_cast<int32_t>(HEX_ERR_INVALID_ARG);
 
   uint32_t s = 0;
   while (s < cn && is_ws(out_code[s])) ++s;
@@ -1837,7 +1998,8 @@ __attribute__((noinline)) static bool is_integer_valued_impl(Str e, const HexIda
     }
   }
   if (is_int_ptr_deref_prefix(t)) return true;
-  if (t.p[0] == '(' && match_paren(t, 0u) == static_cast<int32_t>(t.n - 1u)) {
+  if (t.p[0] == '(' && match_paren(t, 0u, true) == static_cast<int32_t>(t.n - 1u)) {
+    if (inner_has_float_literal_or_type(t)) return false;
     auto next_non_cast = [&](uint32_t pos) -> uint32_t {
       while (pos < t.n) {
         if (is_ws(t.p[pos])) { ++pos; continue; }
@@ -1854,11 +2016,15 @@ __attribute__((noinline)) static bool is_integer_valued_impl(Str e, const HexIda
       return pos;
     };
     bool prev_is_word = false;
+    bool after_int_cast = false;
     for (uint32_t i = 0; i < t.n; ) {
       if (t.p[i] == '(') {
         uint32_t j = i + 1u;
         while (j < t.n && t.p[j] != '(' && t.p[j] != ')') ++j;
         if (j < t.n && t.p[j] == ')' && is_type_name({t.p + i + 1u, j - (i + 1u)})) {
+          Str ct{t.p + i + 1u, j - (i + 1u)};
+          if (int_info_impl(ct) == 0u) return false;
+          after_int_cast = true;
           prev_is_word = false;
           i = j + 1u;
           continue;
@@ -1867,6 +2033,7 @@ __attribute__((noinline)) static bool is_integer_valued_impl(Str e, const HexIda
       if (t.p[i] == '&') {
         uint32_t k = next_non_cast(i + 1u);
         if (k < t.n && is_ident_start(t.p[k])) return false;
+        after_int_cast = false;
         prev_is_word = false;
         ++i;
         continue;
@@ -1874,12 +2041,20 @@ __attribute__((noinline)) static bool is_integer_valued_impl(Str e, const HexIda
       if (is_ident_start(t.p[i]) && !prev_is_word) {
         uint32_t j = i + 1u;
         while (j < t.n && is_word(t.p[j])) ++j;
+        Str ident{t.p + i, j - i};
         uint32_t k = next_non_cast(j);
         if (k < t.n && t.p[k] == '(') return false;
+        if (!after_int_cast && !str_eq_c(ident, "sizeof")) {
+          bool f = false;
+          uint32_t ii = lookup_var_int_info(ctx, ident, &f);
+          if (!f || ii == 0u) return false;
+        }
+        after_int_cast = false;
         prev_is_word = true;
         i = j;
         continue;
       }
+      if (!is_ws(t.p[i])) after_int_cast = false;
       prev_is_word = is_word(t.p[i]);
       ++i;
     }
@@ -1912,6 +2087,7 @@ __attribute__((noinline)) static int32_t simplify_statement_impl(
     return 1;
   };
 
+  if (has_line_comment(code)) return 0;
   AssignSplit asg{};
   if (parse_assign_impl(code, &asg)) {
     bool found = false;
@@ -1927,8 +2103,9 @@ __attribute__((noinline)) static int32_t simplify_statement_impl(
           if (ct_ii == lhs_ii && !is_intptr_type(ct)) {
             Str rest = str_trim({rhs.p + p + 1u, rhs.n - (p + 1u)});
             Str unwrapped = rest;
-            if (rest.n >= 2u && rest.p[0] == '(' && match_paren(rest, 0u) == static_cast<int32_t>(rest.n - 1u)) {
-              unwrapped = str_trim({rest.p + 1u, rest.n - 2u});
+            if (rest.n >= 2u && rest.p[0] == '(' && match_paren(rest, 0u, true) == static_cast<int32_t>(rest.n - 1u)) {
+              Str inner = str_trim({rest.p + 1u, rest.n - 2u});
+              if (!has_top_level_comma(inner)) unwrapped = inner;
             }
             bool is_known_int_call = false;
             if (rest.n > 2u && is_ident_start(rest.p[0])) {
@@ -1937,7 +2114,7 @@ __attribute__((noinline)) static int32_t simplify_statement_impl(
               Str fn{rest.p, k};
               while (k < rest.n && is_ws(rest.p[k])) ++k;
               if (k < rest.n && rest.p[k] == '(' && is_int_ret_func(fn) &&
-                  match_paren(rest, k) == static_cast<int32_t>(rest.n - 1u)) {
+                  match_paren(rest, k, true) == static_cast<int32_t>(rest.n - 1u)) {
                 is_known_int_call = true;
               }
             }
@@ -1959,8 +2136,14 @@ __attribute__((noinline)) static int32_t simplify_statement_impl(
           p += 2u;
         } else if (p < rhs.n && (rhs.p[p] == '-' || rhs.p[p] == '+' || rhs.p[p] == '*' ||
                                  rhs.p[p] == '&' || rhs.p[p] == '|' || rhs.p[p] == '^')) {
-          op = {rhs.p + p, 1u};
-          ++p;
+          char c0 = rhs.p[p];
+          char c1 = (p + 1u < rhs.n) ? rhs.p[p + 1u] : '\0';
+          if (c1 != '=' && !(c0 == '&' && c1 == '&') && !(c0 == '|' && c1 == '|') &&
+              !(c0 == '+' && c1 == '+') && !(c0 == '-' && c1 == '-') &&
+              !(c0 == '-' && c1 == '>')) {
+            op = {rhs.p + p, 1u};
+            ++p;
+          }
         }
         if (op.n > 0) {
           Str e = str_trim({rhs.p + p, rhs.n - p});
@@ -2080,7 +2263,7 @@ __attribute__((noinline)) static int32_t simplify_statement_impl(
             }
           }
         }
-        if (e.n >= 2u && e.p[0] == '(' && match_paren(e, 0u) == static_cast<int32_t>(e.n - 1u)) {
+        if (e.n >= 2u && e.p[0] == '(' && match_paren(e, 0u, true) == static_cast<int32_t>(e.n - 1u)) {
           e = str_trim({e.p + 1u, e.n - 2u});
         }
         char neg_buf[16];
@@ -2197,13 +2380,24 @@ int32_t hex_ida_subst_ident(
   uint32_t wp = 0;
   uint32_t i = 0;
 
+  bool member_next = false;
   while (i < code_len) {
+    const uint32_t end = literal_or_comment_end({code, code_len}, i);
+    if (end > i) {
+      const uint32_t span = end - i;
+      if (span > out_cap - wp) return -static_cast<int32_t>(HEX_ERR_OOM);
+      __builtin_memcpy(out_buf + wp, code + i, span);
+      if (code[i] != '/') member_next = false;
+      wp += span;
+      i = end;
+      continue;
+    }
     if (is_ident_start(code[i]) && (i == 0 || !is_word(code[i - 1]))) {
       uint32_t s = i;
       while (i < code_len && is_word(code[i])) ++i;
       Str tok{code + s, i - s};
-      bool is_member = skip_member &&
-                       ((s >= 1 && code[s - 1] == '.') || (s >= 2 && code[s - 2] == '-' && code[s - 1] == '>'));
+      const bool is_member = skip_member && member_next;
+      member_next = false;
       Str repl = tok;
       if (!is_member) {
         for (uint32_t p = 0; p < pair_count; ++p) {
@@ -2220,6 +2414,7 @@ int32_t hex_ida_subst_ident(
       continue;
     }
     if (wp >= out_cap) return -static_cast<int32_t>(HEX_ERR_OOM);
+    if (!is_ws(code[i])) member_next = code[i] == '.' || (code[i] == '>' && i > 0 && code[i - 1u] == '-');
     out_buf[wp++] = code[i++];
   }
 

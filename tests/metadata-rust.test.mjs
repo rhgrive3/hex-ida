@@ -148,6 +148,12 @@ console.log('Testing Rust Metadata Provider...');
 {
   const mainName = '_ZN6my_app4main17haabbccddeeff0011E';
   const vtableName = '_ZN6my_app13MyTraitvtable17h1122334455667788E';
+  // #5881: a spelling alone cannot establish a vtable.
+  const nameOnly = new RustMetadataProvider({
+    symbols: [{ name: vtableName, address: 8192n }],
+    binaryIdentity: 'sha256:canonical-address-name-only',
+  });
+  assert.equal(nameOnly.probe().counts.vtables, 0);
   const numeric = new RustMetadataProvider({
     symbols: [
       { name: mainName, address: 4096 },

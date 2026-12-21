@@ -204,10 +204,10 @@ int main() {
   }
 
   // 4. P5-3 coalesce_const_mem_stores + strip_redundant_parens_post
-  {
+  const auto check_coalescing = [](const char* signature, const char* expected_clear, const char* expected_fill) {
     hex_decomp::VolatileArena a(HEX_ARENA_SLOT_VOLATILE_B);
     hex_style::StyleCtx ctx(a, 0u, 100000u, 0u, 8u, 1);
-    hex_style::SigInfo sig = hex_style::parse_signature(a, hex_decomp::str_c("void f(uint64 t1)"));
+    hex_style::SigInfo sig = hex_style::parse_signature(a, hex_decomp::str_c(signature));
     hex_decomp::AVec<hex_style::StyleRec> body{};
     auto push = [&](const char* code, bool is_decl = false) {
       hex_style::StyleRec r = ctx.make_rec(
@@ -239,8 +239,8 @@ int main() {
     }
     bool has_memset_32 = false, has_memset_ab = false, has_non_uniform = false, has_neon_clean = false;
     for (const auto& l : live) {
-      if (l == "memset((void *)(uintptr_t)(t1 + 16), 0, 32);") has_memset_32 = true;
-      if (l == "memset((void *)(uintptr_t)(t1 + 128), 0xAB, 24);") has_memset_ab = true;
+      if (l == expected_clear) has_memset_32 = true;
+      if (l == expected_fill) has_memset_ab = true;
       if (l.find("0x100000001ULL") != std::string::npos) has_non_uniform = true;
       if (l.find("<< __k * 32;") != std::string::npos) has_neon_clean = true;
     }
@@ -248,7 +248,16 @@ int main() {
     assert(has_memset_ab);
     assert(has_non_uniform);
     assert(has_neon_clean);
-  }
+  };
+
+  // #9869 elides the intermediate cast for a pointer-width integer base.
+  // A 32-bit base still needs uintptr_t before conversion to a pointer.
+  check_coalescing("void f(uint64 t1)",
+                   "memset((void *)(t1 + 16), 0, 32);",
+                   "memset((void *)(t1 + 128), 0xAB, 24);");
+  check_coalescing("void f(uint32 t1)",
+                   "memset((void *)(uintptr_t)(t1 + 16), 0, 32);",
+                   "memset((void *)(uintptr_t)(t1 + 128), 0xAB, 24);");
 
   return 0;
 }

@@ -1660,7 +1660,74 @@ static void test_variadic_fixed_invalid_fail_closed_and_stdint_ptr_cast() {
   }
 }
 
+
+static void test_unproto_gp_multi_without_private_stack_uses_typed_cast() {
+  // #10016, corpus 2677: when capture_call_outputs and outgoing_frame_bytes
+  // are set on a kRetPlanGpMulti call but private_stack_bytes == 0 (no stack
+  // transfer bridge possible), lower_call must use make_typed_call so a second
+  // direct uint64_t call to the same symbol does not trigger declaration_conflict.
+  static uint8_t arena_buf[256 * 1024];
+  hex::Arena arena;
+  arena.init_fixed(arena_buf, sizeof(arena_buf));
+
+  IrInst insts[6]{};
+  insts[0] = make_inst(OP_CALL, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[0].imm = 0x5000ULL;
+  insts[1] = make_inst(OP_CALL_CLOBBER, 0u, 0x1000ULL, REG_CLASS_GP, kSlotX0 + 1u, 64u);
+  insts[1].subop = CLOBBER_FULL;
+  insts[1].src0 = 0u;
+  insts[1].imm = 1u;
+  insts[2] = make_inst(OP_ADD, 0u, 0x1004ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[2].src0 = 0u;
+  insts[2].src1 = 1u;
+  insts[3] = make_inst(OP_CALL, 0u, 0x1008ULL, REG_CLASS_GP, kSlotX0, 64u);
+  insts[3].imm = 0x5000ULL;
+  insts[3].src0 = 2u;
+  uint32_t inst_count = 4u;
+
+  BlockTerm terms[1] = {{TERM_RET, 64u, 3u, 0u, 0u, -1, -1, 0x100CULL}};
+  const uint64_t block_addrs[1] = {0x1000ULL};
+
+  SsaCallSite sites[2]{};
+  sites[0].call_inst_id = 0u;
+  sites[0].target = 0x5000ULL;
+  sites[0].has_proto = false;
+  sites[0].capture_call_outputs = true;
+  sites[0].outgoing_frame_bytes = 128u;
+  sites[0].unprototyped_stack_args_unknown = true;
+  sites[1].call_inst_id = 3u;
+  sites[1].target = 0x5000ULL;
+  sites[1].has_proto = false;
+
+  SsaCallAbiTable abi_table{};
+  abi_table.sites = sites;
+  abi_table.count = 2u;
+
+  IrCBackendInput in{};
+  in.insts = insts;
+  in.io_inst_count = &inst_count;
+  in.inst_cap = 6u;
+  in.block_terms = terms;
+  in.block_count = 1u;
+  in.entry_block = 0u;
+  in.block_addrs = block_addrs;
+  in.call_abi = &abi_table;
+
+  IrCBackendConfig cfg{};
+  cfg.naming.func_addr = 0x1000ULL;
+  cfg.ret_type = CType::u(64u);
+  cfg.printer.emit_stdint_header = true;
+
+  const IrCBackendResult res = run_ir_c_backend(arena, in, cfg);
+  CHECK(res.printed.ok);
+  CHECK(!res.printed.declaration_conflict);
+  CHECK(res.printed.text != nullptr);
+  CHECK(contains_str(res.printed.text, "((hex_ret_gp2_t (*)(void))sub_5000)("));
+  CHECK(contains_str(res.printed.text, "extern uint64_t sub_5000();"));
+}
+
 int main() {
+  test_unproto_gp_multi_without_private_stack_uses_typed_cast();
   test_hfa_and_struct_packed_call_args_and_sret_x8();
   test_gpr2_and_hfa_return_types();
   test_ambiguous_variadic_order_is_rejected();

@@ -74,6 +74,7 @@ struct IrCallSymbolEntry {
   uint8_t from_til = 0u;
   uint16_t name_len = 0u;
   char name[kIrCallSymbolCap];
+  bool exact_identifier = false;
 };
 
 struct IrNamingConfig {

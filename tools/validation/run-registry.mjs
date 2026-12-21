@@ -34,7 +34,7 @@
  *   - a pass is reported as XPASS (remove the knownFailing marker) and does not fail the run;
  *   - once `expires` is in the past (or missing/malformed) the entry fails the run.
  */
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -55,6 +55,8 @@ export function loadRegistries(repoRoot = DEFAULT_ROOT) {
     return { file: `tests/registry/${file}`, owner: data.owner || file.replace(/\.json$/, ''), tests: Array.isArray(data.tests) ? data.tests : [] };
   });
 }
+
+export const ALLOWED_NODE_FLAGS = Object.freeze(['--experimental-vm-modules']);
 
 let clangAvailable = null;
 export function checkNeeds(needs = [], repoRoot = DEFAULT_ROOT) {
@@ -95,6 +97,13 @@ export function checkNeeds(needs = [], repoRoot = DEFAULT_ROOT) {
     } else if (need === 'wasm-build') {
       if (!fs.existsSync(path.join(repoRoot, 'wasm/hex_engine.wasm'))) {
         return { ok: false, reason: 'SKIP[needs:wasm-build]' };
+      }
+    } else if (need === 'userscript-build') {
+      // WO-2 lane1: build-acceptance.mjs & userscript-host.mjs depend on
+      // .runtime-build/ emitted by npm run userscript:build (run in userscript-host.yml).
+      if (!fs.existsSync(path.join(repoRoot, '.runtime-build/runtime-secrets.js'))
+          || !fs.existsSync(path.join(repoRoot, '.runtime-build/standard-runtime.metafile.json'))) {
+        return { ok: false, reason: 'SKIP[needs:userscript-build]' };
       }
     }
   }
@@ -223,12 +232,40 @@ export function selectEntries({
   return entries;
 }
 
-export function commandForEntry(entry) {
-  if (entry.runner === 'node-test') return { cmd: process.execPath, args: ['--test', entry.path] };
-  if (entry.runner === 'node-script') {
-    const extra = Array.isArray(entry.args) ? entry.args : [];
-    return { cmd: process.execPath, args: [entry.path, ...extra] };
+export function validateNodeFlags(entry) {
+  if (entry?.nodeFlags === undefined) return { ok: true, flags: [], error: null };
+  if (entry.runner !== 'node-test' && entry.runner !== 'node-script') {
+    return { ok: false, flags: [], error: `nodeFlags is only supported for node runners (${entry.path})` };
   }
+  if (!Array.isArray(entry.nodeFlags) || entry.nodeFlags.length === 0
+      || entry.nodeFlags.some((f) => typeof f !== 'string' || !ALLOWED_NODE_FLAGS.includes(f))
+      || new Set(entry.nodeFlags).size !== entry.nodeFlags.length) {
+    return { ok: false, flags: [], error: `disallowed nodeFlags for ${entry.path}: ${JSON.stringify(entry.nodeFlags)}` };
+  }
+  return { ok: true, flags: entry.nodeFlags, error: null };
+}
+
+// #10079 (tests/validation/wo2-gates.test.mjs): without --self-test
+// these CLIs only print usage. Keep arguments after the path, and do not
+// let unrelated registry entries replace their tests with a help mode.
+const SELF_TEST_PATHS = new Set(['tests/accuracy-merge.mjs', 'tests/accuracy-pseudoc-shard-merge.mjs']);
+export function validateScriptArgs(entry) {
+  if (entry.args === undefined) return null;
+  if (entry.runner !== 'node-script' || !SELF_TEST_PATHS.has(entry.path) ||
+      !Array.isArray(entry.args) || entry.args.length !== 1 || entry.args[0] !== '--self-test') {
+    return `disallowed script arguments for ${entry.path}`;
+  }
+  return null;
+}
+
+export function commandForEntry(entry) {
+  const argError = validateScriptArgs(entry);
+  if (argError) throw new Error(argError);
+  const checked = validateNodeFlags(entry);
+  if (!checked.ok) throw new Error(checked.error);
+  const nodeFlags = checked.flags;
+  if (entry.runner === 'node-test') return { cmd: process.execPath, args: [...nodeFlags, '--test', entry.path] };
+  if (entry.runner === 'node-script') return { cmd: process.execPath, args: [...nodeFlags, entry.path, ...(entry.args ?? [])] };
   if (entry.runner === 'cpp-native') {
     return { cmd: process.execPath, args: ['scripts/run-cpp-native-tests.mjs', '--filter', path.basename(entry.path)] };
   }
@@ -381,6 +418,7 @@ export function classifyResult(entry, proc, now = new Date()) {
 
 export async function runRegistry({
   repoRoot = DEFAULT_ROOT,
+  sourceRoot = process.env.HEX_REGISTRY_SOURCE_ROOT,
   lane = null,
   owner = null,
   shard = null,
@@ -430,6 +468,12 @@ export async function runRegistry({
     let detail;
     if (entry.knownFailing && isKnownFailingExpired(entry.knownFailing, now) && dryRun) {
       detail = { status: 'expired-known-failing', expires: entry.knownFailing.expires || '(missing)' };
+    } else if (entry.suiteHost) {
+      // WO-2 lane1: non-standalone sub-modules validated by test-registry-check.mjs
+      // execute inside their registered same-lane suiteHost entry.
+      detail = entry.knownFailing && isKnownFailingExpired(entry.knownFailing, now)
+        ? { status: 'expired-known-failing', expires: entry.knownFailing.expires || '(missing)' }
+        : { status: 'skipped', reason: `SKIP[suiteHost:${entry.suiteHost}]` };
     } else if (!needCheck.ok) {
       // Expired known-failing deadlines still fail even when prerequisites are absent.
       detail = entry.knownFailing && isKnownFailingExpired(entry.knownFailing, now)
@@ -438,12 +482,34 @@ export async function runRegistry({
     } else if (dryRun) {
       detail = { status: 'dry-run' };
     } else {
-      const command = commandForEntry(entry);
+      let command;
+      try {
+        command = commandForEntry(entry);
+      } catch (error) {
+        return finish(entry, { status: 'failed', reason: String(error?.message || error) });
+      }
       if (!command) {
         detail = { status: 'failed', reason: `unknown runner: ${entry.runner}` };
       } else {
+        // A7 must attest the same commit as the projected shard. Its own
+        // clean-tree check still applies, including during local execution.
+        let cwd = repoRoot;
+        if (sourceRoot && (entry.path === 'tests/stage2/a7-cross-target-real-fixtures.test.mjs' ||
+            entry.path === 'tests/stage2/a7-lldb-real-fixture.test.mjs')) {
+          const head = (dir) => execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+            cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+          }).trim();
+          try {
+            if (head(sourceRoot) !== head(repoRoot)) {
+              return finish(entry, { status: 'failed', reason: 'A7 source HEAD differs from the registry checkout' });
+            }
+            cwd = sourceRoot;
+          } catch (error) {
+            return finish(entry, { status: 'failed', reason: String(error.message) });
+          }
+        }
         const proc = await runProcess(command.cmd, command.args, {
-          cwd: repoRoot,
+          cwd,
           timeoutMs: budgetOf(entry),
           env: childEnv,
         });
@@ -525,7 +591,8 @@ export async function runRegistry({
   const pathCounts = new Map();
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
   const eligible = (e) => {
-    if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial
+    if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
+        || e.nodeFlags !== undefined || e.args !== undefined
         || pathCounts.get(e.path) !== 1
         || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;
     // Let runOne report preflight errors without aborting the whole registry.

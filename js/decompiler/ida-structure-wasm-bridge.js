@@ -323,6 +323,11 @@ function runStructFullWasm(exportName, recs, bodyIndent, opts = null) {
     }
   }
 
+  const rawBodyIndent = bodyIndent ?? 0;
+  if (!Number.isInteger(rawBodyIndent) || rawBodyIndent < 0 || rawBodyIndent > 240) {
+    recordFallback('ida_structure_full:indent_limit');
+    return undefined;
+  }
   const makeRec = typeof opts?.makeRec === 'function' ? opts.makeRec : defaultMakeRecBridge;
   const n = recs.length;
 

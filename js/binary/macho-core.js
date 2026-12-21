@@ -2,8 +2,10 @@ import { ByteView } from './reader.js';
 import { BinaryImage, functionSeed } from './model.js';
 import { chainedPointerSites, parseChainedImports, parseChainedBindingSites, parseClassicBindings, parseExportTrie, resolveMachOPointer } from './macho-dyld.js';
 import { MACHO_METADATA_LIMITS, createMachOMetadataBudget, ensureMachOMetadataBudget, markMachOMetadataPartial } from './macho-budget.js';
+import { machoInstructionUnit } from './macho-instruction-unit.js';
 import { cpuName, subtypeBase, cpuArchName, sliceArchName, selectDefaultFatSlice, validateFatSlice, validateFatContainer, probePastEndArm64SliceSync, parseInnerMachOHeader } from './macho-fat.js';
-import { dyldCacheAuthority, malformedAppleCodeSignature, parseAppleCodeSignature } from '../apple/knowledge.js';
+import { dyldCacheAuthority } from '../apple/dyld-cache.js';
+import { malformedAppleCodeSignature, parseAppleCodeSignature } from '../apple/code-signature.js';
 import { deepFreeze } from '../core/identity/index.js';
 import { IncrementalSha256 } from '../cache/content-identity.js';
 import { getEngineMode, wasmSha256Hash } from '../core/hex-engine-bridge.js';
@@ -434,9 +436,13 @@ function parseThin(bytes, opts) {
     }
     if (cmdsize < 8 || p + cmdsize > commandEnd) {
       if (cmd === LC_CODE_SIGNATURE) {
-        image.metadata.codeSignature = malformedDeclaredCodeSignature('load-command-size-invalid', {
-          provenance: { commandOffset: BigInt(image.fileOffset) + BigInt(p), dataOffset: null, dataSize: null },
-        });
+        image.metadata.codeSignature = malformedDeclaredCodeSignature(
+          codeSignatureDeclarationCount > 1 ? 'duplicate-code-signature-command' : 'load-command-size-invalid',
+          {
+            provenance: { commandOffset: BigInt(image.fileOffset) + BigInt(p), dataOffset: null, dataSize: null },
+          },
+        );
+        linkeditData.codeSignature = null;
       }
       poisonSignatureDiscovery('load-command-invalid-size');
       image.warnings.push(`invalid load command ${i} size ${cmdsize}`);
@@ -572,7 +578,7 @@ function parseThin(bytes, opts) {
   const text = image.segments.find((s) => s.name === '__TEXT') || image.segments.find((s) => s.perms.execute) || image.segments[0];
   image.imageBase = text ? text.address : 0n;
 
-  if (linkeditData.codeSignature) {
+  if (linkeditData.codeSignature && codeSignatureDeclarationCount === 1) {
     const parsedCodeSignature = parseAppleCodeSignature(r.bytes, {
       dataOffset: linkeditData.codeSignature.offset,
       dataSize: linkeditData.codeSignature.size,
@@ -632,7 +638,7 @@ function parseThin(bytes, opts) {
   parseCompactUnwind(r, image, metadataBudget);
   let chainedImports = null;
   if (linkeditData.chainedFixups) chainedImports = parseChainedImports(r, linkeditData.chainedFixups, image, metadataBudget);
-  if (linkeditData.chainedFixups && chainedImports) parseChainedBindingSites(r, linkeditData.chainedFixups, image, chainedImports, segmentOrder, metadataBudget);
+  if (linkeditData.chainedFixups) parseChainedBindingSites(r, linkeditData.chainedFixups, image, chainedImports, segmentOrder, metadataBudget);
   for (const info of dyldInfos) {
     if (info.rebase.size > 0 && BigInt(info.rebase.offset) + BigInt(info.rebase.size) > r.lengthBigInt) {
       markMachOMetadataPartial(image, 'dyld-info-rebase-out-of-range');
@@ -713,13 +719,24 @@ function parseThin(bytes, opts) {
       if (isSymbolFunctionCandidate(image, sym.address, false) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) image.functions.push(functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 }));
     }
   } else {
+    // REG-MACHO-OBJECT-BRANCH26: Clang MH_OBJECT places an ltmp0 section
+    // anchor at the same address as the first externally or locally named
+    // function. The canonical merge keeps the first equal-ranked name.
+    // Preserve both raw symbols and both seeds' authority while putting
+    // the actual name ahead of the temporary alias (see the worker's rule).
+    const temporarySeeds = filetype === 1 ? [] : null;
     for (const sym of image.symbols) {
       if (!sym.defined || sym.address == null) continue;
       // A symbol is only a high-confidence function seed when its section is
       // explicitly S_ATTR_PURE_INSTRUCTIONS. S_ATTR_SOME_INSTRUCTIONS alone
       // only proves a mixed section contains some code, not this symbol (#5559).
-      if (isSymbolFunctionCandidate(image, sym.address, true) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) image.functions.push(functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 }));
+      if (isSymbolFunctionCandidate(image, sym.address, true) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) {
+        const seed = functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 });
+        if (temporarySeeds && sym.binding === 'local' && /^(?:ltmp|Ltmp|L_)\d*$/.test(sym.name)) temporarySeeds.push(seed);
+        else image.functions.push(seed);
+      }
     }
+    if (temporarySeeds) for (const seed of temporarySeeds) image.functions.push(seed);
   }
 
   image.metadata.machoMetadata = metadataBudget.snapshot();
@@ -904,7 +921,7 @@ const MAX_RAW_SYMBOL_NAME_BYTES = 8 * 1024 * 1024;
 const CPU_TYPE_ARM64 = 0x0100000c;
 const CPU_TYPE_ARM64_32 = 0x0200000c;
 
-function readRawMachOSymbolNames(r, symtabs, bits, maxSymbols = 200_000, maxDecodedBytes = MAX_RAW_SYMBOL_NAME_BYTES) {
+function readRawMachOSymbolNames(r, symtabs, bits, budget = null, maxSymbols = 200_000, maxDecodedBytes = MAX_RAW_SYMBOL_NAME_BYTES) {
   const names = [];
   if (!Array.isArray(symtabs) || symtabs.length === 0) return names;
   const st = symtabs[0];
@@ -915,6 +932,7 @@ function readRawMachOSymbolNames(r, symtabs, bits, maxSymbols = 200_000, maxDeco
   const intern = new Map();
   let decodedBytes = 0;
   for (let i = 0; i < nsyms; i++) {
+    if (budget && !budget.take({ inputBytes: entrySize, operations: 1 }, 'raw-symbol-entry')) break;
     const strx = r.u32(st.symoff + i * entrySize);
     if (strx > 0 && st.stroff + strx < strEnd) {
       if (intern.has(strx)) {
@@ -925,8 +943,24 @@ function readRawMachOSymbolNames(r, symtabs, bits, maxSymbols = 200_000, maxDeco
           names.push('');
           continue;
         }
-        const maxLen = Math.min(strEnd - (st.stroff + strx), remaining);
-        const decoded = r.cstring(st.stroff + strx, maxLen);
+        const strStart = st.stroff + strx;
+        let maxLen = Math.min(strEnd - strStart, remaining);
+        if (budget) {
+          const remIn = budget.remaining('inputBytes');
+          const remStr = Math.floor(budget.remaining('stringBytes') / 2);
+          maxLen = Math.min(maxLen, remIn, remStr + 1);
+          if (maxLen <= 0) {
+            budget.take(remIn <= 0 ? { inputBytes: 1 } : { stringBytes: 1 }, 'raw-symbol-name');
+            break;
+          }
+        }
+        const decoded = r.cstring(strStart, maxLen);
+        if (budget) {
+          const strBytes = decoded.length * 2;
+          if (!budget.take({ inputBytes: decoded.length + 1, stringBytes: strBytes, objects: 1, estimatedHeapBytes: strBytes + 32 }, 'raw-symbol-name')) {
+            break;
+          }
+        }
         decodedBytes += decoded.length + 1;
         intern.set(strx, decoded);
         names.push(decoded);
@@ -938,11 +972,28 @@ function readRawMachOSymbolNames(r, symtabs, bits, maxSymbols = 200_000, maxDeco
   return names;
 }
 
+// The relocation's symbol index identifies an exact table slot. A same-named
+// definition elsewhere in the image must not turn an undefined link symbol
+// into a concrete address; common symbols carry a size, not a definition.
+function objectBranchSymbolDefinition(r, symtabs, sections, index, symbol) {
+  const st = symtabs.length === 1 ? symtabs[0] : null;
+  if (!st || index >= st.nsyms || st.symoff + st.nsyms * 16 > r.length
+      || st.stroff + st.strsize > r.length || !/^[!-~]{1,256}$/.test(symbol || '')) return null;
+  const pos = st.symoff + index * 16;
+  const strx = r.u32(pos);
+  if (strx === 0 || strx + symbol.length >= st.strsize || r.u8(st.stroff + strx + symbol.length) !== 0) return null;
+  const type = r.u8(pos + 4), ordinal = r.u8(pos + 5), value = r.u64(pos + 8);
+  if (type === 0x01 && ordinal === 0) return value === 0n ? 'undefined-external' : 'common';
+  if ((type & ~0x11) !== 0x0e) return null;
+  const owner = sections[ordinal - 1];
+  return owner && value >= owner.address && value < owner.address + owner.size ? 'defined-in-object' : null;
+}
+
 function parseObjectRelocations(r, symtabs, image, bits, sharedBudget = null) {
   const budget = ensureMachOMetadataBudget(image, sharedBudget);
   const sectionsWithRelocs = image.sections.filter((sec) => sec && sec.nreloc > 0);
   if (sectionsWithRelocs.length === 0) return;
-  const rawNames = readRawMachOSymbolNames(r, symtabs, bits);
+  const rawNames = readRawMachOSymbolNames(r, symtabs, bits, budget);
   const is64 = bits === 64;
   const arch = String(image.arch || image.architecture || '').toLowerCase();
   const isArm64 = arch === 'arm64'
@@ -1000,7 +1051,10 @@ function parseObjectRelocations(r, symtabs, image, bits, sharedBudget = null) {
           symbol = target.segment && target.name ? `${target.segment},${target.name}` : (target.name || null);
         }
       }
+      const symbolDefinition = isArm64 && is64 && extern && type === 2 && symbol
+        ? objectBranchSymbolDefinition(r, symtabs, image.sections, symbolIndex, symbol) : null;
       image.relocations.push({
+        ...(symbolDefinition ? { symbolDefinition } : {}),
         address: baseAddr + BigInt(rAddress),
         section: sec.name || '',
         segment: sec.segment || '',
@@ -1362,13 +1416,13 @@ function parseSymbolTable(r, st, image, bits, sharedBudget = null) {
 
 
 function instructionWidthForArch(arch) {
-  return (arch === 'arm64' || arch === 'arm64e' || arch === 'arm64_32')
-    ? 4n
-    : arch === 'arm' ? 2n : 1n;
+  return machoInstructionUnit(arch);
 }
 
 function hasContiguousFileBackedInstruction(image, address) {
   const width = instructionWidthForArch(image.arch);
+  if (width == null) return false;
+  if (width > 1n && (address % width) !== 0n) return false;
   if (typeof image?.resolveVirtualMapping !== 'function') {
     const seg = typeof image?.segmentAt === 'function' ? image.segmentAt(address) : null;
     if (!seg || !seg.perms?.execute) return false;
@@ -1390,6 +1444,8 @@ function isSymbolFunctionCandidate(image, address, requirePureInstructions) {
   if (requirePureInstructions && (sec.flags & S_ATTR_PURE_INSTRUCTIONS) === 0) return false;
 
   const instructionBytes = instructionWidthForArch(image.arch);
+  if (instructionBytes == null) return false;
+  if (instructionBytes > 1n && (address % instructionBytes) !== 0n) return false;
   if (sec.size < instructionBytes || address > sec.address + sec.size - instructionBytes) return false;
 
   // Symbol metadata remains visible even when it cannot be strengthened into
@@ -1414,10 +1470,17 @@ function parseFunctionStarts(r, dc, image, sharedBudget = null) {
   const maxAddress = is32 ? 0xffffffffn : 0xffffffffffffffffn;
   const maxSafeNum = is32 ? 0xffffffff : MAX_SAFE_NUM;
   const isArm32 = image.arch === 'arm';
-  const alignment = (image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64_32') ? 4n : isArm32 ? 2n : 1n;
+  const unit = machoInstructionUnit(image.arch);
+  if (unit == null) {
+    status.complete = false;
+    status.partialReason = 'unsupported-cpu-architecture';
+    markMachOMetadataPartial(image, 'function-starts-unsupported-arch');
+    return;
+  }
+  const alignment = unit;
   const alignMask = alignment > 1n ? alignment - 1n : 0n;
   const alignMaskNum = Number(alignMask);
-  const width = instructionWidthForArch(image.arch);
+  const width = unit;
   const widthNum = Number(width);
   const canFastPath = image.arch !== 'arm64ec' && typeof image.resolveVirtualMapping === 'function' && (!image.dataInCode || image.dataInCode.length === 0) && !(image.sections || []).some((s) => s?.source === 'unmapped-section');
   let fastRunLo = 0n;
@@ -1791,7 +1854,7 @@ function selectFatSlice(bytes, kind, preferredArch, opts = {}) {
   }
 
   // #6314: validate container (duplicate architectures and slice range overlap)
-  validateFatContainer(all);
+  validateFatContainer(all, { fat64: kind.bits === 64 });
 
   // Explicit sliceIndex is authoritative, mirroring the source-backed path
   // (parseMachOSource): a resident parse must not silently fall back to the
@@ -2069,11 +2132,16 @@ export function parseCompactUnwind(r, image, metadataBudget = null) {
   // Pass 2: validate mappings with fastOffLo/fastOffHi run cache, then emit outputs.
   const textSeg = image.segments.find((s) => s.name === '__TEXT');
   const imageBase = textSeg ? textSeg.address : (image.segments[0] ? image.segments[0].address : 0n);
-  const alignment = (image.arch === 'arm64' || image.arch === 'arm64e' || image.arch === 'arm64_32') ? 4n : image.arch === 'arm' ? 2n : 1n;
+  const unit = machoInstructionUnit(image.arch);
+  if (unit == null) {
+    fail('unsupported-cpu-architecture', `compact unwind cannot emit exact function starts for unsupported architecture ${image.arch}`);
+    return;
+  }
+  const alignment = unit;
   const alignMask = alignment > 1n ? alignment - 1n : 0n;
   const alignMaskNum = Number(alignMask);
   const baseAlignMod = alignMaskNum > 0 ? Number(imageBase & alignMask) : 0;
-  const width = instructionWidthForArch(image.arch);
+  const width = unit;
   const widthNum = Number(width);
   const canFastPath = image.arch !== 'arm64ec'
     && typeof image.resolveVirtualMapping === 'function'
@@ -2396,8 +2464,13 @@ function parseModLifecycleFunctions(r, image, bits, metadataBudget) {
   const arch = image.arch;
   const ptrSize = arch === 'arm64_32' ? 4 : bits === 64 ? 8 : 4;
   const ptrSizeBig = BigInt(ptrSize);
-  const alignment = (arch === 'arm64' || arch === 'arm64e' || arch === 'arm64_32') ? 4n : arch === 'arm' ? 2n : 1n;
-  const instructionBytes = (arch === 'arm64' || arch === 'arm64e' || arch === 'arm64_32') ? 4n : arch === 'arm' ? 2n : 1n;
+  const unit = machoInstructionUnit(arch);
+  if (unit == null) {
+    metadataBudget.partial('mod-lifecycle:unsupported-arch', `Unsupported Mach-O architecture ${arch} for lifecycle function pointers`);
+    return;
+  }
+  const alignment = unit;
+  const instructionBytes = unit;
   const recoveredInitializers = new Set();
   const recoveredTerminators = new Set();
 
@@ -2506,8 +2579,13 @@ function parseInitFuncOffsets(r, image, metadataBudget) {
   const entrySize = 4;
   const entrySizeBig = 4n;
   const arch = image.arch;
-  const alignment = (arch === 'arm64' || arch === 'arm64e' || arch === 'arm64_32') ? 4n : arch === 'arm' ? 2n : 1n;
-  const instructionBytes = (arch === 'arm64' || arch === 'arm64e' || arch === 'arm64_32') ? 4n : arch === 'arm' ? 2n : 1n;
+  const unit = machoInstructionUnit(arch);
+  if (unit == null) {
+    metadataBudget.partial('init-offsets:unsupported-arch', `Unsupported Mach-O architecture ${arch} for S_INIT_FUNC_OFFSETS`);
+    return;
+  }
+  const alignment = unit;
+  const instructionBytes = unit;
   const addressLimit = 1n << BigInt(image.bits);
   const recovered = new Set();
 

@@ -125,8 +125,16 @@ jobs:
         run: |
           set -euo pipefail
           if [[ ! -x /usr/lib/llvm-18/bin/clang++ || ! -x /usr/lib/llvm-18/bin/wasm-ld ]] || ! command -v wasm-opt >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1; then
-            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
-            sudo apt-get install -y -qq --no-install-recommends clang-18 lld-18 binaryen ccache
+            # These packages all come from the signed Ubuntu archive. Do not
+            # make provisioning depend on the runner's unrelated extra feeds.
+            ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+            if [[ ! -s "$ubuntu_sources" ]]; then
+              echo "::error::Missing Ubuntu 24.04 archive configuration: $ubuntu_sources"
+              exit 1
+            fi
+            ubuntu_apt=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-)
+            sudo apt-get "${ubuntu_apt[@]}" -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update -qq
+            sudo apt-get "${ubuntu_apt[@]}" install -y -qq --no-install-recommends clang-18 lld-18 binaryen ccache
           fi
           /usr/lib/llvm-18/bin/clang++ --version | grep -E 'clang version 18[.]'
           echo '/usr/lib/llvm-18/bin' >> "$GITHUB_PATH"

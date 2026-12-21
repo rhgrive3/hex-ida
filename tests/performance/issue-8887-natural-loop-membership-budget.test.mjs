@@ -71,8 +71,12 @@ test('the Θ(N²) nesting family stops at the configured fence instead of OOMing
   assert.equal(graph.loopAnalysis.stopReason, 'loop-membership-budget');
   assert.equal(graph.loopAnalysis.retainedMemberships, 0);
   assert.ok(graph.loopAnalysis.walkSteps <= graph.loopAnalysis.budget.maxLoopWalkSteps);
+  // Walk work is charged per popped node and, since PR9993-B4-268, per predecessor
+  // visit. Every node of this family has in-degree <= 2, so the work done before
+  // the membership fence is at most (1 + 2) steps per retained-or-attempted member.
+  const maxInDegree = 2;
   assert.ok(graph.loopAnalysis.walkSteps
-    <= graph.loopAnalysis.budget.maxLoopMemberships + n,
+    <= (1 + maxInDegree) * (graph.loopAnalysis.budget.maxLoopMemberships + n),
   `walk ran past the fence: ${graph.loopAnalysis.walkSteps}`);
   assert.ok(growthMiB < 256, `loop analysis retained ${growthMiB.toFixed(0)} MiB of RSS growth`);
   assert.equal(graph.backEdges.length, n - 1);
@@ -138,4 +142,41 @@ test('a linear 6,000-block acyclic chain is still accepted and completes', () =>
   assert.equal(graph.loops.length, 0);
   assert.equal(graph.loopAnalysis.nodes, n);
   assert.equal(graph.reachable.size, n);
+});
+
+// PR9993-B4-268 (ledger row 268): the natural-loop walk charged one step per popped
+// node but not that node's predecessor scan, so a complete m-node loop (every node a
+// latch of one header) did ~m^3 predecessor visits under a ~m^2 charge and still
+// reported `complete` (m=700: walkSteps 977902 vs >= 3.4e8 visits). Every visit is now
+// charged; the C++ engine (cpp/src/cfg/loop_engine.cpp, cpp/tests/test_loops_native.cpp
+// test_predecessor_scan_budget) asserts the same values on the same graphs. These
+// cases force the JS fallback; JS/WASM parity: docs/audit/repro-pr-9993-j2-268.mjs.
+function completeLoop(m) {
+  const succ = Array.from({ length: m + 2 }, () => []);
+  succ[0].push(1);
+  for (let i = 1; i <= m; i++) for (let j = 1; j <= m; j++) if (i !== j) succ[i].push(j);
+  succ[m].push(m + 1);
+  return succ;
+}
+
+test('PR9993-B4-268: predecessor visits are charged exactly (JS fallback)', () => {
+  // pop 2 (1) + visit pred 1 (1) + exit scan succ(1)={2} (1) + succ(2)={1,3} (2) = 5
+  const small = analyzeGraph([[1], [2], [1, 3], []], 0, null, { _forceJs: true });
+  assert.equal(small.loopAnalysis.complete, true);
+  assert.equal(small.loopAnalysis.walkSteps, 5);
+  const full = analyzeGraph(completeLoop(40), 0, null, { _forceJs: true });
+  assert.equal(full.loopAnalysis.complete, true);
+  assert.equal(full.loops.length, 1);
+  assert.equal(full.loopAnalysis.walkSteps, 62401);
+});
+
+test('PR9993-B4-268: a dense loop over the walk budget is budget-limited, never complete (JS fallback)', () => {
+  const m = 40;
+  const budget = 4 * m * m;
+  const limited = analyzeGraph(completeLoop(m), 0, null, { _forceJs: true, budget: { maxLoopWalkSteps: budget } });
+  assert.equal(limited.loopAnalysis.complete, false);
+  assert.equal(limited.loopAnalysis.stopReason, 'loop-walk-budget');
+  assert.equal(limited.loops.length, 0);
+  assert.equal(limited.loopByHeader.size, 0);
+  assert.equal(limited.loopAnalysis.walkSteps, budget + 1);
 });

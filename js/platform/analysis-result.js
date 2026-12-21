@@ -689,12 +689,15 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
   const dieEndian = (die) => (die?.unit?.littleEndian === false ? 'big' : 'little');
   const dieAddrSize = (die) => (die?.unit?.addressSize === 4 ? 4 : 8);
 
+  const seenGlobalAddresses = new Set();
   // Extract global variables with DW_OP_addr locations (compile_unit/partial_unit or static locals).
   for (const die of dies.values()) {
     if (die.tag !== DWARF_TAG.variable) continue;
     const locBytes = dwarfAttr(die, DWARF_AT.location);
     if (!(locBytes instanceof Uint8Array) || locBytes.length === 0) continue;
-    const loc = decodeDwarfLocation(locBytes, null, dieEndian(die), dieAddrSize(die));
+    const indexed = die.attributes.get(DWARF_AT.location)?.indexedAddress;
+    const loc = typeof indexed === 'bigint' ? { kind:'addr', addrHex:indexed.toString(16) }
+      : decodeDwarfLocation(locBytes, null, dieEndian(die), dieAddrSize(die));
     if (!loc || loc.kind !== 'addr') continue;
     const vName = dwarfEffectiveAttr(die, DWARF_AT.name, dies)?.entry?.value;
     if (typeof vName !== 'string' || !DWARF_IDENT_RE.test(vName)) continue;
@@ -702,8 +705,23 @@ export function extractDwarfStructTypesAndFunctions(parsed) {
     if (!typeDie) continue;
     const ft = resolveFieldType(typeDie);
     const addrHex = loc.addrHex.toLowerCase();
-    if (!dwarfGlobals.has(addrHex)) {
+    const cu = dies.get(die.parent);
+    const intWitness = typeof indexed === 'bigint' && !seenGlobalAddresses.has(addrHex) &&
+      die.complete && typeDie.complete && dwarfAttr(die, 0x3f) && // DW_AT_external
+      [1, 2, 0x0c, 0x1d, 0x2c].includes(dwarfNumeric(dwarfAttr(cu, 0x13))) && // C dialect
+      cu?.tag === DWARF_TAG.compile_unit && cu.complete && cu.childrenComplete &&
+      die.unit === cu.unit && typeDie.unit === cu.unit && typeDie.tag === DWARF_TAG.base_type &&
+      !dwarfAttr(die, DWARF_AT.declaration) && !die.attributes.has(DWARF_AT.specification) &&
+      !die.attributes.has(DWARF_AT.abstract_origin) && dwarfAttr(die, DWARF_AT.name) === vName &&
+      dwarfAttr(typeDie, DWARF_AT.name) === 'int' && ft.size === 4 &&
+      dwarfNumeric(dwarfAttr(typeDie, DWARF_AT.encoding)) === 5;
+    seenGlobalAddresses.add(addrHex);
+    // Preserve previous behavior for other indexed variables.
+    if (dwarfGlobals.has(addrHex)) {
+      delete dwarfGlobals.get(addrHex).indexedInt;
+    } else if (indexed == null || intWitness) {
       dwarfGlobals.set(addrHex, {
+        ...(intWitness ? { indexedInt:addrHex } : {}),
         name: vName,
         cType: ft.type,
         byteSize: ft.size || 0,

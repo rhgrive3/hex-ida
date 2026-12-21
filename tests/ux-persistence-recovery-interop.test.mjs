@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { ProductWorkspace, snapshotWorkspace, applyWorkspaceProject } from '../js/workspace.js';
 import { Backend } from '../js/backend.js';
-import { EXPORT_FORMATS, createExportInteropController } from '../js/ui/export-interop.js';
+import { EXPORT_FORMATS, createExportInteropController, validateInteropJson } from '../js/ui/export-interop.js';
 import { V6Workbench } from '../js/ui/v6-workbench-bridge.js';
 import { COMMANDS, classifyOmnibox } from '../js/ai/interaction/omnibox.js';
 
@@ -176,4 +176,21 @@ test('V6Workbench._buildInteropState handles BigUint64Array symbols.funcs and se
   assert.ok(state.analysisFunctions.some((f) => f.address === '0x100000500' && f.name === '_helper'));
   assert.equal(state.selectedFunction?.va, '0x100000500');
   assert.equal(state.selectedFunction?.name, '_helper');
+});
+
+
+test('#9993: canonical interop VAs preserve exact identity and obey JSON budget', () => {
+  const payload = {schema:'hex-ida-interop/v1',functions:[{va:'0x20000000000001',name:'entry'}],globals:[{va:'0x0'}],structs:[]};
+  const wire = JSON.stringify(payload);
+  const bytes = Buffer.byteLength(wire,'utf8');
+  assert.equal(validateInteropJson(payload,{maxBytes:bytes}).valid,true);
+  assert.equal(validateInteropJson(payload,{maxBytes:bytes}).data.functions[0].va,'0x20000000000001');
+  assert.equal(validateInteropJson(wire).valid,true);
+  assert.equal(validateInteropJson(payload,{maxBytes:bytes-1}).valid,false);
+  const raw = validateInteropJson({...payload,functions:[{va:0x20000000000001n,name:'entry'}]});
+  assert.equal(raw.valid,false);
+  assert.match(raw.errors[0],/Unserializable payload/);
+  assert.equal(validateInteropJson({...payload,functions:[{va:-1n,name:'entry'}]}).valid,false);
+  assert.equal(validateInteropJson({...payload,functions:[{va:2**53,name:'entry'}]}).valid,false);
+  assert.equal(validateInteropJson({...payload,structs:[{name:'T',members:[{name:'a',type:'int',offset:1n}]}]}).valid,false);
 });

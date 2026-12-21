@@ -1,0 +1,385 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+
+// Exercise the shipped classic-worker entry, including its late overrides.
+// Only the external engine is replaced; file reads and dispatch run normally.
+function worker(globals = {}) {
+  const replies = [];
+  const url = new URL('../js/worker.js', import.meta.url);
+  const ctx = vm.createContext({
+    URL, TextDecoder, TextEncoder, console, setTimeout, clearTimeout,
+    location: { href: url.href },
+    postMessage(message) { replies.push(message); },
+    importScripts(...paths) {
+      for (const path of paths) {
+        if (path === '../capstone.js') continue;
+        vm.runInContext(readFileSync(new URL(path, url), 'utf8'), ctx, { filename: path });
+      }
+    },
+    ...globals,
+  });
+  ctx.self = ctx;
+  ctx.importScripts('./worker.js');
+  const send = data => ctx.onmessage({ data });
+  async function request(data) {
+    const start = replies.length;
+    await send(data);
+    const matches = replies.slice(start).filter(m => m.id === data.id && (m.t === 'ok' || m.t === 'err'));
+    assert.equal(matches.length, 1, 'expected one terminal response for ' + data.id);
+    return matches[0];
+  }
+  return { ctx, replies, request, send };
+}
+
+const file = text => new Blob([text]);
+const open = (id, epoch, text) => ({ t: 'open', id, epoch, file: file(text) });
+const chunk = (id, epoch, index = 0) => ({ t: 'chunk', id, epoch, regionId: 'raw', chunk: index });
+function checkText(reply, text, epoch) {
+  assert.equal(reply.t, 'ok', reply.error);
+  assert.equal(reply.epoch, epoch);
+  assert.equal(new TextDecoder().decode(reply.result.bytes), text);
+}
+
+test('queued cancellation stops work before the first side effect', async () => {
+  let starts = 0;
+  const { request, send } = worker({ MCapstone: async () => { starts++; throw new Error('unexpected init'); } });
+  const pending = request({ t: 'probe', epoch: 0, id: 1 });
+  await send({ t: 'cancel', epoch: 0, requestId: 1 });
+  const result = await pending;
+  assert.equal(starts, 0);
+  // Both the earlier cancelled payload and the current error settle the request.
+  assert.ok(result.result?.cancelled || /cancelled/.test(result.error));
+});
+
+test('cancel and cancelSearch before activation skip the handler and do not poison a reused key', async () => {
+  for (const type of ['cancel', 'cancelSearch']) {
+    const { request, send } = worker();
+    await request(open(1, 7, 'first'));
+    const pending = request(chunk(2, 7));
+    await send({ t: type, epoch: 7, requestId: 2 });
+    const skipped = await pending;
+    assert.match(skipped.error, /cancelled/);
+    checkText(await request(chunk(2, 7)), 'first', 7);
+    checkText(await request(chunk(3)), 'first', 7);
+  }
+});
+
+test('implicit epoch on open propagates through both the response and the next request', async () => {
+  const { request } = worker();
+  await request(open(1, 7, 'first'));
+  const reply = await request({ t: 'open', id: 2, file: file('replacement') });
+  assert.equal(reply.epoch, 7);
+  checkText(await request(chunk(3, 7)), 'replacement', 7);
+});
+
+test('an open older than the latest admitted epoch cannot supersede a pending open', async () => {
+  const { request } = worker();
+  const live = request(open(1, 8, 'live'));
+  const stale = request(open(2, 7, 'late'));
+  assert.equal((await live).t, 'ok');
+  assert.match((await stale).error, /Stale/);
+  checkText(await request(chunk(3, 8)), 'live', 8);
+});
+
+test('failed replacement restores the previous file and its epoch; retry can take ownership', async () => {
+  const { request } = worker();
+  await request(open(1, 4, 'old'));
+  assert.match((await request(open(2, 5, ''))).error, /empty/);
+  checkText(await request(chunk(3, 4)), 'old', 4);
+  assert.match((await request(chunk(4, 5))).error, /Stale/);
+  await request(open(5, 5, 'new'));
+  checkText(await request(chunk(6, 5)), 'new', 5);
+});
+
+test('a skipped intermediate open is not a valid rollback epoch', async () => {
+  const { request } = worker();
+  await request(open(1, 2, 'old'));
+  const skipped = request(open(2, 3, 'not opened'));
+  const failed = request(open(3, 4, ''));
+  assert.match((await skipped).error, /Stale/);
+  assert.match((await failed).error, /empty/);
+  checkText(await request(chunk(4, 2)), 'old', 2);
+});
+
+test('a cancelled queued replacement cannot strand the prior file or consume a future retry', async () => {
+  const { request, send } = worker();
+  await request(open(1, 4, 'first'));
+  const cancelled = request(open(2, 5, 'ignored'));
+  await send({ t: 'cancel', epoch: 5, requestId: 2 });
+  assert.match((await cancelled).error, /cancelled/);
+  checkText(await request(chunk(3, 4)), 'first', 4);
+  await request(open(2, 5, 'retry'));
+  checkText(await request(chunk(4, 5)), 'retry', 5);
+});
+
+test('an older failure does not undo a later open, including same-epoch retries', async () => {
+  for (const retryEpoch of [4, 5]) {
+    const { request } = worker();
+    const failed = request(open(1, 4, ''));
+    const valid = request(open(2, retryEpoch, 'ok'));
+    assert.equal((await failed).t, 'err');
+    assert.equal((await valid).t, 'ok');
+    checkText(await request(chunk(3, retryEpoch)), 'ok', retryEpoch);
+  }
+});
+
+test('epoch-less requests retain the current transport identity; invalid requests settle', async () => {
+  const { request } = worker();
+  await request(open(1, 9, 'nine'));
+  checkText(await request(chunk(2, null)), 'nine', 9);
+  checkText(await request(chunk(3)), 'nine', 9);
+  for (const epoch of [-1, 0.25, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.match((await request(open(4, epoch, 'bad'))).error, /Invalid analysis request epoch/);
+  }
+  assert.match((await request({ id: 5, epoch: 9 })).error, /Invalid request/);
+  checkText(await request(chunk(6, 9)), 'nine', 9);
+});
+
+test('a transient engine startup failure can be retried', async () => {
+  let starts = 0;
+  const { request } = worker({ MCapstone: async () => {
+    if (++starts === 1) throw new Error('temporarily unavailable');
+    return { _malloc: () => 4, ccall: () => 0, getValue: () => 1 };
+  } });
+  assert.match((await request({ t: 'probe', epoch: 0, id: 1 })).error, /failed to load/);
+  assert.equal((await request({ t: 'probe', epoch: 0, id: 2 })).result.ok, true);
+  assert.equal(starts, 2);
+});
+
+test('an active request keeps ownership across a duplicate and engine initialization retries after failure', async () => {
+  let attempts = 0;
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const { request, send, replies } = worker({ MCapstone: async () => {
+    if (++attempts === 1) {
+      started.resolve();
+      await gate.promise;
+      throw new Error('busy');
+    }
+    return { _malloc: () => 4, ccall: () => 0, getValue: () => 1 };
+  } });
+  const probe = { t: 'probe', id: 1, epoch: 0 };
+  const first = send(probe);
+  await started.promise;
+  try {
+    for (let i = 0; i < 2; i++) {
+      const duplicate = send(probe);
+      // Do not await a duplicate that incorrectly joins the blocked first call.
+      await new Promise(resolve => setImmediate(resolve));
+      assert.match(replies[i]?.error, /Duplicate/);
+      await duplicate;
+    }
+  } finally {
+    gate.resolve();
+  }
+  await first;
+  assert.match(replies.at(-1).error, /failed to load/);
+  assert.equal((await request(probe)).result.ok, true);
+  assert.equal(attempts, 2);
+});
+
+test('a failed asynchronous read restores the committed bytes and does not promote a queued request', async () => {
+  const { request } = worker();
+  await request(open(1, 2, 'committed'));
+  const reading = Promise.withResolvers();
+  const io = Promise.withResolvers();
+  const broken = { size: 4, slice() { return { arrayBuffer() { reading.resolve(); return io.promise; } }; } };
+  const replace = request({ t: 'open', file: broken, id: 2, epoch: 3 });
+  await reading.promise;
+  const pending = request(chunk(3, 3));
+  io.reject(new Error('read failed'));
+  assert.match((await replace).error, /read failed/);
+  assert.match((await pending).error, /Stale/);
+  checkText(await request(chunk(4, 2)), 'committed', 2);
+});
+
+test('invalid file and chunk inputs never displace the existing file or read an adjacent chunk', async () => {
+  const { request, ctx } = worker();
+  await request(open(1, 2, 'hello'));
+  for (const size of [-1, NaN, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const result = await request({ t: 'open', id: 2, epoch: 3, file: { size } });
+    assert.match(result.error, /Invalid file size/);
+  }
+  for (const index of [-1, -1n, 0.5]) {
+    assert.match((await request(chunk(3, 2, index))).error, /Invalid chunk index/);
+  }
+  assert.equal((await vm.runInContext('readRange(0, Infinity)', ctx)).length, 0);
+  await assert.rejects(vm.runInContext('readRange(-1, 1)', ctx), /read offset/);
+  await assert.rejects(vm.runInContext('getBlock(-1)', ctx), /block index/);
+  checkText(await request(chunk(4, 2, 0n)), 'hello', 2);
+});
+
+test('viewer search rounds offsets down and treats omitted masks as exact for short and long text bytes', async () => {
+  const { request } = worker();
+  await request(open(1, 2, 'HI HI THERE'));
+  const search = hex => request({ t: 'search', regionId: 'raw', id: 2, requestId: 2, epoch: 2, kind: 'hex', from: 1.5, hex });
+  for (const bytes of [[72, 73], [72, 73, 32]]) {
+    const result = await search({ bytes });
+    assert.equal(result.t, 'ok', result.error);
+    assert.deepEqual(Array.from(result.result.results, m => m.byteOff), [3]);
+  }
+  const wildcard = await search({ bytes: Uint8Array.of(72, 0), mask: Uint8Array.of(255, 0) });
+  assert.deepEqual(Array.from(wildcard.result.results, m => m.byteOff), [3, 7]);
+  assert.match((await search({})).error, /Enter a hex pattern/);
+  assert.match((await search({ bytes: [72, 73], mask: [255] })).error, /Invalid hex pattern mask/);
+});
+
+test('when the WASM worker reports a transient failure, local fallback still succeeds if telemetry also fails', async () => {
+  const calls = [];
+  const warnings = [];
+  let disposed = 0;
+  const { request } = worker({
+    console: { warn: (...args) => warnings.push(args.join(' ')) },
+    __HEX_ENGINE_BRIDGE__: {
+      wasmCreateArm64ProgramScanSession() {
+        return { scanChunk() { throw new Error('busy'); }, dispose() { disposed++; } };
+      },
+      recordFallback(reason) { calls.push(reason); throw new Error('telemetry offline'); },
+    },
+  });
+  await request(open(1, 2, 'test'));
+  const reply = await request({ t: 'scanProgram', id: 2, requestId: 2, epoch: 2, regionId: 'raw' });
+  assert.equal(reply.t, 'ok', reply.error);
+  assert.equal(reply.result.wasmFallback, true);
+  assert.equal(reply.result.wasmFallbackReason, 'busy');
+  assert.equal(reply.result.words, 1);
+  assert.deepEqual(calls, ['program_scan:scan_chunk_failed']);
+  assert.equal(disposed, 1);
+  assert.ok(warnings.some(line => line.includes('busy')));
+});
+
+test('a successful active open owns the file when its queued successor fails or is cancelled', async () => {
+  for (const cancel of [false, true]) {
+    const { request, send, ctx } = worker();
+    await request(open(1, 2, 'old'));
+    const started = Promise.withResolvers(), io = Promise.withResolvers();
+    const file = { size: 4, slice() { return { arrayBuffer() { started.resolve(); return io.promise; } }; } };
+    const middle = request({ t: 'open', id: 2, epoch: 3, file });
+    await started.promise;
+    const newest = request(open(3, 4, cancel ? 'skipped' : ''));
+    if (cancel) await send({ t: 'cancel', requestId: 3, epoch: 4 });
+    io.resolve(new TextEncoder().encode('live').buffer);
+    assert.equal((await middle).t, 'ok');
+    assert.match((await newest).error, cancel ? /cancelled/ : /empty/);
+    assert.equal(vm.runInContext('committedEpoch', ctx), 3);
+    assert.equal(vm.runInContext('file', ctx), file);
+    checkText(await request(chunk(4, 3)), 'live', 3);
+    assert.match((await request(chunk(4, 2))).error, /Stale/);
+    assert.equal((await request(open(3, 4, 'retry'))).t, 'ok');
+    checkText(await request(chunk(5, 4)), 'retry', 4);
+  }
+});
+
+test('superseded parent replacement and failed or cancelled successor restore the parent and worker together', async () => {
+  const { Backend } = await import('../js/backend.js');
+  for (const cancel of [false, true]) {
+    const backend = new Backend();
+    const queued = Promise.withResolvers();
+    const platform = {
+      postMessage(m) {
+        if (m.t === 'open') queueMicrotask(() => platform.onmessage({ data: { ...m, t: 'err', error: 'unsupported' } }));
+      },
+      terminate() {},
+    };
+    const legacy = {
+      postMessage(m) {
+        void send(m);
+        if (m.t === 'open' && m.file === last) queued.resolve(m);
+      },
+      terminate() {},
+    };
+    const { send, ctx } = worker({ postMessage(data) { legacy.onmessage({ data }); } });
+    backend.legacyWorker = legacy;
+    backend.platformWorker = platform;
+    const first = file('OLD'), last = file(cancel ? 'C' : '');
+    await backend.open(first);
+    const epoch = backend.transportEpoch;
+    const started = Promise.withResolvers(), io = Promise.withResolvers();
+    const middle = { size: 3, slice() { return { arrayBuffer() { started.resolve(); return io.promise; } }; } };
+    const stale = assert.rejects(backend.open(middle), error => error.stale === true);
+    await started.promise;
+    const failed = assert.rejects(backend.open(last), cancel ? /cancelled/i : /empty/);
+    const request = await queued.promise;
+    if (cancel) assert.equal(backend.cancel(request.id), true);
+    io.resolve(new TextEncoder().encode('MID').buffer);
+    await Promise.all([stale, failed]);
+    const bytes = await backend.call('chunk', { regionId: 'raw', chunk: 0 });
+    assert.equal(backend.file, first);
+    assert.equal(new TextDecoder().decode(bytes.bytes), 'OLD');
+    assert.equal(backend.transportEpoch, epoch);
+    assert.equal(vm.runInContext('committedEpoch', ctx), epoch);
+    assert.equal(vm.runInContext('file', ctx), first);
+    backend.dispose();
+  }
+});
+
+test('a rejected paired open restores both real workers, including replies already in transit', async (t) => {
+  const { Backend } = await import('../js/backend.js');
+  const oldSelf = globalThis.self;
+  t.after(() => { if (oldSelf === undefined) delete globalThis.self; else globalThis.self = oldSelf; });
+  const elf = marker => {
+    const bytes = new Uint8Array(128), view = new DataView(bytes.buffer);
+    bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
+    view.setUint16(16, 2, true);
+    view.setUint16(18, 183, true);
+    view.setUint32(20, 1, true);
+    view.setUint16(52, 64, true);
+    bytes[64] = marker;
+    return new Blob([bytes]);
+  };
+  for (const cancel of [false, true]) {
+    const backend = new Backend();
+    const first = elf(11), middle = elf(22), last = cancel ? elf(33) : file('');
+    const ready = Promise.withResolvers();
+    let heldId, heldReply;
+    const legacy = {
+      postMessage(data) {
+        if (data.t === 'open' && data.file === middle) heldId = data.id;
+        void send(data);
+      },
+      terminate() {},
+    };
+    const { send } = worker({ postMessage(data) {
+      if (data.id === heldId && data.t === 'ok') {
+        heldReply = data;
+        ready.resolve();
+      } else legacy.onmessage({ data });
+    } });
+    const platform = {
+      postMessage(data) {
+        void scope.onmessage({ data });
+        if (cancel && data.t === 'open' && data.file === last) backend.cancel(data.id);
+      },
+      terminate() {},
+    };
+    const scope = globalThis.self = { postMessage(data) { platform.onmessage({ data }); } };
+    await import('../js/platform/worker.js?rollback=' + cancel);
+    backend.platformWorker = platform;
+    backend.legacyWorker = legacy;
+    const info = await backend.open(first);
+    assert.equal(backend.arm64Bridge, true);
+    const epoch = backend.transportEpoch;
+    const stale = assert.rejects(backend.open(middle), error => error.stale === true);
+    await ready.promise;
+    await assert.rejects(backend.open(last), cancel ? { name: 'AbortError' } : /empty/);
+    await stale;
+    legacy.onmessage({ data: heldReply });
+    assert.equal(backend.file, first);
+    assert.equal(backend.transportEpoch, epoch);
+    for (const name of ['legacy', 'platform']) {
+      const reply = await backend._callTo(name, 'chunk', { regionId: info.raw.id, chunk: 0 });
+      assert.equal(reply.bytes[64], 11, name + ' must restore the original bytes');
+    }
+    const replacement = elf(44);
+    await backend.open(replacement);
+    assert.equal(backend.file, replacement);
+    for (const name of ['legacy', 'platform']) {
+      const reply = await backend._callTo(name, 'chunk', { regionId: info.raw.id, chunk: 0 });
+      assert.equal(reply.bytes[64], 44, name + ' must adopt the replacement');
+    }
+    assert.equal(backend.pending.size, 0);
+    backend.dispose();
+  }
+});

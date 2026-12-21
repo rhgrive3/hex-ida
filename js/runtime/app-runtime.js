@@ -57,7 +57,8 @@ function providerSourceState(app) {
   const info = currentFileToken(app), backend = app?.backend ?? null;
   return { info, backend, file: backend?.file ?? app?.store?.get?.('file') ?? null,
     slice: activeSliceIdentity(app), index: app?.store?.get?.('sliceIndex') ?? null,
-    generation: backend?.gen ?? null, transportEpoch: backend?.transportEpoch ?? null,
+    generation: backendGeneration(backend), analysisEpoch: backend?.analysisEpoch ?? null,
+    transportEpoch: backend?.transportEpoch ?? null,
     binaryId: backend?.binaryId ?? null, hash: info?.hash ?? null, sha256: info?.sha256 ?? null };
 }
 
@@ -402,11 +403,17 @@ export async function runtimePlatformForApp(app) {
 
 export function runtimeEvidenceForApp(app, functionAddress = null) {
   const state = states.get(app);
-  const sliceIdentity=activeSliceIdentity(app);
-  const sourceCurrent = state?.source
+  if (!state) return [];
+  let sliceIdentity;
+  try {
+    sliceIdentity = activeSliceIdentity(app);
+  } catch {
+    return [];
+  }
+  const sourceCurrent = state.source
     ? sourceBindingIsCurrent(app, state.source)
-    : state?.fileToken === currentFileToken(app);
-  if (!state || !sourceCurrent || state.identity?.sliceIdentity !== sliceIdentity) return [];
+    : state.fileToken === currentFileToken(app);
+  if (!sourceCurrent || state.identity?.sliceIdentity !== sliceIdentity) return [];
   const evidence = (Array.isArray(state.platform?.evidence) ? state.platform.evidence : []).filter((item)=>item?.sliceIdentity===sliceIdentity && item?.binaryHash===state.identity?.contentHash);
   if (functionAddress == null) return evidence.slice();
   const address = strictAddress(functionAddress);
@@ -435,8 +442,9 @@ export async function verifyAppHypothesis(app, hypothesis, options = {}) {
 export async function resetAppRuntime(app) {
   if (!app) return false;
   return withRuntimeTransition(app, async () => {
+    const hadProvider = providerStates.delete(app);
     const state = states.get(app);
-    if (!state) return false;
+    if (!state) return hadProvider;
     await disposeState(state);
     if (states.get(app) === state) states.delete(app);
     return true;

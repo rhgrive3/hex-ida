@@ -186,6 +186,10 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - name: Install Playwright browsers
         run: npx --no-install playwright install --with-deps chromium webkit
+      # The sandbox browser test imports .runtime-build/runtime-secrets.js and
+      # reads its runtime asset from dist, as in the userscript-host workflow.
+      - name: Build secure userscript runtime
+        run: npm run userscript:build
       - name: Run registry lane browser
         run: node tools/validation/run-registry.mjs --lane browser --jobs 2 --json-out .cache/registry/browser.json
       - name: Upload registry summary

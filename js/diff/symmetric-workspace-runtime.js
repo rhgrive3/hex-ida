@@ -281,7 +281,7 @@ export function installSymmetricWorkspaceDiff(app) {
       if (!entry.controller?.signal.aborted && entry.diffKey === diffKey && entry.baseline === baseline) {
         return joinSharedDiff(entry, signal);
       }
-      if (!entry.controller?.signal.aborted) {
+      if (!entry.controller?.signal.aborted && (entry.diffKey !== diffKey || entry.revision !== revision || entry.baseline !== baseline)) {
         try { entry.controller?.abort('diff-superseded'); } catch { recordFallback('symmetric-workspace-runtime:catch_L284'); }
       }
     }
@@ -354,6 +354,31 @@ export function installSymmetricWorkspaceDiff(app) {
     workspace.busy = task;
     return joinSharedDiff(entry, signal);
   };
+
+  const abortRunningDiff = (reason) => {
+    const running = workspace.busy;
+    if (running && typeof running.then === 'function') {
+      const entry = sharedDiffSessions.get(running);
+      if (entry?.controller && !entry.controller.signal.aborted) {
+        try { entry.controller.abort(reason); } catch { recordFallback('symmetric-workspace-runtime:abort_running_diff'); }
+      }
+    }
+    workspace.diffState = null;
+  };
+  if (typeof workspace.invalidate === 'function') {
+    const originalInvalidate = workspace.invalidate.bind(workspace);
+    workspace.invalidate = function invalidateSymmetricWorkspace(...args) {
+      abortRunningDiff('workspace-invalidated');
+      return originalInvalidate(...args);
+    };
+  }
+  if (typeof workspace.dispose === 'function') {
+    const originalDispose = workspace.dispose.bind(workspace);
+    workspace.dispose = function disposeSymmetricWorkspace(...args) {
+      abortRunningDiff('workspace-disposed');
+      return originalDispose(...args);
+    };
+  }
 
   Object.defineProperty(workspace, '__symmetricWorkspaceDiffVersion', { value:INSTALL_VERSION, configurable:true });
   return workspace;

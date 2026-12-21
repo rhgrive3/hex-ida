@@ -8,6 +8,7 @@
  */
 
 import { pick } from '../i18n.js';
+import { normalizeVaHex } from '../analysis/common/v6-auto-contracts.js';
 
 export const DEFAULT_UNDO_LIMIT = 50;
 export const MAX_SLOT_VALUE_LEN = 80;
@@ -44,6 +45,15 @@ const VALID_ARM64_REG_RE = /^(?:[xw](?:[0-9]|[12][0-9]|30)|[vqdshb](?:[0-9]|[12]
 const VALID_X64_REG_RE = /^(?:r(?:ax|bx|cx|dx|si|di|bp|8|9|1[0-5])|e(?:ax|bx|cx|dx|si|di|bp)|xmm(?:[0-9]|1[0-5]))$/i;
 const VALID_STACK_LOC_RE = /^(?:0x[0-9a-f]+|\d+)\[(?:sp|rsp|esp)\]$/i;
 
+// PR #9993: 4096n, "4096" and "0X001000" must share one editor and note
+// key. Preserve opaque labels. See tests/v6-track10-ui-gate-e.test.mjs.
+function canonicalizeVa(va) {
+  if ((typeof va === 'bigint' || Number.isSafeInteger(va)) && va < 0) {
+    return `-0x${(-va).toString(16)}`;
+  }
+  return normalizeVaHex(va) ?? (String(va ?? '').trim() || '0x0');
+}
+
 function normalizeSpaces(str) {
   return String(str ?? '').trim().replace(/\s+/g, ' ');
 }
@@ -65,7 +75,7 @@ function checkBalancedDelimiters(str) {
   return stack.length === 0;
 }
 
-function canonicalPhysicalReg(reg) {
+export function canonicalPhysicalReg(reg) {
   const r = String(reg ?? '').trim().toLowerCase();
   let m;
   if ((m = /^[xw](\d{1,2})$/.exec(r))) return `arm64:gp:${m[1]}`;
@@ -448,7 +458,7 @@ export function validateCTypeSyntax(input, targetKind = 'local') {
  * (`fn:<va>:ret`, `fn:<va>:arg<i>`, `fn:<va>:cc`).
  */
 export function buildNotesTypeSlots(va, validationResult) {
-  const vaKey = String(va ?? '0x0');
+  const vaKey = canonicalizeVa(va);
   const slots = Object.create(null);
   if (!validationResult?.valid || !validationResult.parsed) return slots;
   const p = validationResult.parsed;
@@ -487,6 +497,7 @@ export function createTypeEditPopoverController(options = {}) {
     revision: 0,
   };
 
+  let historyEpoch = 0;
   const undoStack = [];
   const redoStack = [];
   const listeners = new Set();
@@ -555,7 +566,7 @@ export function createTypeEditPopoverController(options = {}) {
       kind,
       ref: String(target.ref ?? target.name ?? ''),
       name: String(target.name ?? target.ref ?? ''),
-      va: String(target.va ?? '0x0'),
+      va: canonicalizeVa(target.va),
       varKey: target.varKey != null ? String(target.varKey) : null,
       notesKey: target.notesKey != null ? String(target.notesKey) : null,
       currentType: String(target.currentType ?? ''),
@@ -611,6 +622,42 @@ export function createTypeEditPopoverController(options = {}) {
     return nextPinned;
   }
 
+  // PR #9993: two local variables can have the same display name and VA.
+  // An undo for one must never replace the other variable's draft.
+  function isCurrentTarget(target) {
+    const current = state.target;
+    return current && current.kind === target.kind && current.ref === target.ref
+      && current.va === target.va && current.notesKey === target.notesKey
+      && current.varKey === target.varKey;
+  }
+
+  // PR #9993 (tests/v6-track10-ui-gate-e.test.mjs): when saving "long"
+  // throws, leave the draft, pin and both history stacks retryable.
+  function publishEdit(tx, nextState, callback, from, to) {
+    const previous = state;
+    const epoch = historyEpoch;
+    // Workbench rolls back failed saves and returns a rejection instead of
+    // throwing. Never publish that draft as persisted or consume its history.
+    const result = callback?.(tx);
+    if (result?.ok === false) return result;
+    // A synchronous refresh can replace the target without owning our
+    // history. Only a reset or another edit invalidates the stack operation.
+    if (historyEpoch === epoch) {
+      historyEpoch += 1;
+      if (!history) {
+        if (from) from.pop();
+        else redoStack.length = 0;
+        to.push(tx);
+        if (to.length > undoLimit) to.shift();
+      }
+      state = state.target === previous.target
+        ? { ...nextState, open: state.open }
+        : { ...state, revision: state.revision + 1 };
+      emit();
+    }
+    return { ok: true, transaction: tx };
+  }
+
   function commit() {
     if (!state.target) {
       return { ok: false, errors: ['No active target to commit'] };
@@ -641,14 +688,8 @@ export function createTypeEditPopoverController(options = {}) {
       parsed: validation.parsed ?? null,
     });
 
-    if (!history) {
-      undoStack.push(tx);
-      while (undoStack.length > undoLimit) undoStack.shift();
-      redoStack.length = 0;
-    }
-
     const committedTarget = { ...state.target, currentType: afterType, persistedType: afterType, pinned: afterPinned };
-    state = {
+    const nextState = {
       ...state,
       target: committedTarget,
       draftText: afterType,
@@ -657,9 +698,7 @@ export function createTypeEditPopoverController(options = {}) {
       revision: state.revision + 1,
     };
 
-    if (onCommit) onCommit(tx);
-    emit();
-    return { ok: true, transaction: tx };
+    return publishEdit(tx, nextState, onCommit, null, undoStack);
   }
 
   function undo() {
@@ -674,20 +713,14 @@ export function createTypeEditPopoverController(options = {}) {
     }
     if (undoStack.length === 0) return { ok: false, reason: 'nothing_to_undo' };
     abortInFlight('undo-redo');
-    const tx = undoStack.pop();
-    redoStack.push(tx);
+    const tx = undoStack[undoStack.length - 1];
 
-    const sameTarget = Boolean(
-      state.target
-      && state.target.kind === tx.target.kind
-      && state.target.ref === tx.target.ref
-      && state.target.va === tx.target.va,
-    );
+    const sameTarget = isCurrentTarget(tx.target);
     const nextTarget = sameTarget
       ? { ...state.target, currentType: tx.beforeDisplayType ?? tx.beforeType ?? '', persistedType: tx.beforeType, pinned: tx.beforePinned }
       : state.target;
 
-    state = {
+    const nextState = {
       ...state,
       target: nextTarget,
       draftText: sameTarget ? nextTarget.currentType : state.draftText,
@@ -697,9 +730,7 @@ export function createTypeEditPopoverController(options = {}) {
       revision: state.revision + 1,
     };
 
-    if (onUndo) onUndo(tx);
-    emit();
-    return { ok: true, transaction: tx };
+    return publishEdit(tx, nextState, onUndo, undoStack, redoStack);
   }
 
   function redo() {
@@ -714,20 +745,14 @@ export function createTypeEditPopoverController(options = {}) {
     }
     if (redoStack.length === 0) return { ok: false, reason: 'nothing_to_redo' };
     abortInFlight('undo-redo');
-    const tx = redoStack.pop();
-    undoStack.push(tx);
+    const tx = redoStack[redoStack.length - 1];
 
-    const sameTarget = Boolean(
-      state.target
-      && state.target.kind === tx.target.kind
-      && state.target.ref === tx.target.ref
-      && state.target.va === tx.target.va,
-    );
+    const sameTarget = isCurrentTarget(tx.target);
     const nextTarget = sameTarget
       ? { ...state.target, currentType: tx.afterType, persistedType: tx.afterType, pinned: tx.afterPinned }
       : state.target;
 
-    state = {
+    const nextState = {
       ...state,
       target: nextTarget,
       draftText: sameTarget ? nextTarget.currentType : state.draftText,
@@ -737,13 +762,12 @@ export function createTypeEditPopoverController(options = {}) {
       revision: state.revision + 1,
     };
 
-    if (onRedo) onRedo(tx);
-    emit();
-    return { ok: true, transaction: tx };
+    return publishEdit(tx, nextState, onRedo, redoStack, undoStack);
   }
 
   function reset() {
     abortInFlight('reset');
+    historyEpoch += 1;
     undoStack.length = 0;
     redoStack.length = 0;
     state = {
@@ -800,7 +824,7 @@ export function createTypeEditPopoverController(options = {}) {
   function syncFromExternal(patch = null) {
     if (patch && typeof patch === 'object' && state.target) {
       const sameTarget = (
-        (patch.va == null || String(patch.va) === state.target.va)
+        (patch.va == null || canonicalizeVa(patch.va) === state.target.va)
         && (patch.notesKey == null || String(patch.notesKey) === String(state.target.notesKey ?? ''))
       );
       if (sameTarget) {
@@ -868,6 +892,15 @@ export function renderTypeEditPopover(controller, options = {}) {
   const { signal } = ac;
   let debounceTimer = null;
   let pendingDraft = null;
+  let lastTargetKey = null;
+  let lastHistoryKey = null;
+  const cancelDebouncedDraft = () => {
+    if (debounceTimer !== null) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    pendingDraft = null;
+  };
 
   function flushDebouncedDraft() {
     if (debounceTimer !== null) {
@@ -954,12 +987,7 @@ export function renderTypeEditPopover(controller, options = {}) {
     if (ev?.isComposing || ev?.keyCode === 229) return;
     if (ev?.key === 'Enter') {
       ev.preventDefault?.();
-      flushDebouncedDraft();
-      const res = controller.commit();
-      if (res?.ok && options.closeOnApply !== false) {
-        controller.close();
-        notifyClosed();
-      }
+      applyDraft();
     }
   }, { signal });
 
@@ -968,8 +996,10 @@ export function renderTypeEditPopover(controller, options = {}) {
   pinCheckbox.type = 'checkbox';
   pinCheckbox.setAttribute('data-field', 'user-pinned');
   pinCheckbox.addEventListener('change', () => {
+    // PR #9993: flushing a pending edit redraws the previous checkbox value.
+    const checked = Boolean(pinCheckbox.checked);
     flushDebouncedDraft();
-    controller.togglePinned(Boolean(pinCheckbox.checked));
+    controller.togglePinned(checked);
   }, { signal });
   const pinLabelText = el('span', 'hex-pin-label', pick('USER_PINNED（自動伝播で上書きしない）', 'USER_PINNED (lock against auto-propagation)'));
   pinRow.appendChild(pinCheckbox);
@@ -1000,14 +1030,18 @@ export function renderTypeEditPopover(controller, options = {}) {
 
   const applyBtn = el('button', 'hex-btn-apply', pick('適用', 'Apply'));
   applyBtn.type = 'button';
-  applyBtn.addEventListener('click', () => {
+  function applyDraft() {
     flushDebouncedDraft();
     const res = controller.commit();
-    if (res?.ok && options.closeOnApply !== false) {
+    if (res?.reason === 'type-edit-commit-failed') {
+      statusEl.className = 'hex-validation-status is-invalid';
+      statusEl.textContent = pick('型を保存できませんでした。もう一度お試しください。', 'Could not save the type. Try again.');
+    } else if (res?.ok && options.closeOnApply !== false) {
       controller.close();
       notifyClosed();
     }
-  }, { signal });
+  }
+  applyBtn.addEventListener('click', applyDraft, { signal });
 
   actions.appendChild(undoBtn);
   actions.appendChild(redoBtn);
@@ -1024,13 +1058,24 @@ export function renderTypeEditPopover(controller, options = {}) {
   root.appendChild(form);
 
   function sync(snap) {
+    const targetKey = snap.target
+      ? `${snap.target.kind}|${snap.target.va}|${snap.target.notesKey ?? ''}|${snap.target.varKey ?? ''}|${snap.target.ref}|${snap.target.name ?? ''}`
+      : '';
+    // PR #9993: a same-target refresh may leave both history depths unchanged.
+    // Cancel the stale timer on a newer revision, not on unrelated redraws.
+    const historyKey = `${snap.revision}|${snap.undoDepth ?? 0}|${snap.redoDepth ?? 0}`;
+    if (!snap.open || (lastTargetKey !== null && targetKey !== lastTargetKey) || (lastHistoryKey !== null && historyKey !== lastHistoryKey)) {
+      cancelDebouncedDraft();
+    }
+    lastTargetKey = targetKey;
+    lastHistoryKey = historyKey;
     root.setAttribute('data-open', snap.open ? 'true' : 'false');
     if (snap.target) {
       targetBadge.textContent = `${snap.target.kind}: ${snap.target.name} @ ${snap.target.va}`;
     } else {
       targetBadge.textContent = '';
     }
-    if (input.value !== snap.draftText) input.value = snap.draftText;
+    if (pendingDraft === null && input.value !== snap.draftText) input.value = snap.draftText;
     pinCheckbox.checked = snap.pinned;
     if (snap.validation.valid) {
       statusEl.className = 'hex-validation-status is-valid';

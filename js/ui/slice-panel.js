@@ -35,7 +35,8 @@ export function formatVaHex(va) {
   if (typeof va === 'number' && Number.isSafeInteger(va) && va >= 0) {
     return `0x${va.toString(16)}`;
   }
-  const s = String(va ?? '').trim();
+  if (typeof va !== 'string') return '0x0';
+  const s = va.trim();
   if (/^0x[0-9a-f]+$/i.test(s)) return s.toLowerCase();
   if (/^\d+$/.test(s)) return `0x${BigInt(s).toString(16)}`;
   return '0x0';
@@ -104,7 +105,17 @@ export function createSlicePanelController(options = {}) {
   const onJumpToVa = typeof options.onJumpToVa === 'function' ? options.onJumpToVa : null;
   const onDirectionChange = typeof options.onDirectionChange === 'function' ? options.onDirectionChange : null;
 
-  let state = {
+  // The first snapshot has literal defaults. Later snapshots preserve the
+  // same shape with the selected direction, step, filters and budget.
+  /** @type {Readonly<{
+   *   open: boolean, direction: 'backward' | 'forward', selectedStepIndex: number,
+   *   rootTarget: Readonly<{va: string, funcVa: string, funcName: string, varName: string, expr: string}> | null,
+   *   steps: ReadonlyArray<ReturnType<typeof normalizeStep>>,
+   *   filter: Readonly<{onlyDeobfuscated: boolean, maxDepth: number | null, search: string}>,
+   *   budgetStatus: Readonly<{visitedNodes: number, maxNodes: number, depth: number, maxDepth: number, truncated: boolean}>,
+   *   deobfSummary: ReturnType<typeof summarizeDeobfBadges>
+   * }>} */
+  const initialState = Object.freeze({
     open: false,
     direction: 'backward',
     rootTarget: null,
@@ -113,7 +124,8 @@ export function createSlicePanelController(options = {}) {
     selectedStepIndex: -1,
     budgetStatus: Object.freeze({ visitedNodes: 0, maxNodes: 256, depth: 0, maxDepth: 4, truncated: false }),
     deobfSummary: Object.freeze({ total: 0, byKind: Object.freeze({}) }),
-  };
+  });
+  let state = initialState;
 
   const listeners = new Set();
 
@@ -157,6 +169,8 @@ export function createSlicePanelController(options = {}) {
       : null;
 
     const finiteOr = (val, fallback) => {
+      if (val == null || typeof val === 'boolean') return fallback;
+      if (typeof val === 'string' && val.trim() === '') return fallback;
       const n = Number(val);
       return Number.isFinite(n) && n >= 0 ? n : fallback;
     };
@@ -193,6 +207,14 @@ export function createSlicePanelController(options = {}) {
   function close() {
     if (!state.open) return getState();
     state = { ...state, open: false };
+    emit();
+    return getState();
+  }
+
+  // PR #9993: close retains filters for the same document; a switch
+  // must discard them and all old rows (tests/fe-sweep-r2-track-07.test.mjs).
+  function reset() {
+    state = initialState;
     emit();
     return getState();
   }
@@ -252,6 +274,7 @@ export function createSlicePanelController(options = {}) {
   return {
     openSlice,
     close,
+    reset,
     setDirection,
     setFilter,
     selectStep,
