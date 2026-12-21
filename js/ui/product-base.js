@@ -672,7 +672,7 @@ export function showVarRename(app, funcAddr, varKey, { displayName = '', gen = n
       sheet.close();
       return;
     }
-    let nextName = nameIn.value.trim();
+    const nextName = nameIn.value.trim();
     // The prefilled default left as is is not a custom name.
     if (!initialCustom && nextName === shownName) {
       sheet.close();
@@ -5545,12 +5545,6 @@ function decompileNotice(res) {
   return root;
 }
 
-/*
- * The address bar used to be read-only text. Each part now does what it
- * shows: the address jumps, the section name switches sections, the function
- * name opens that function, and 検索 reaches instruction / byte / number
- * search, which had no entry point once the old toolbar buttons were retired.
- */
 /**
  * Where to land after opening a file: main (or the sample's _main), then the
  * entry point, then the first discovered function. Returns a function start
@@ -5591,6 +5585,12 @@ export function pickLandingFunction(app, { sample = false } = {}) {
   return null;
 }
 
+/*
+ * The address bar used to be read-only text. Each part now does what it
+ * shows: the address jumps, the section name switches sections, the function
+ * name opens that function, and 検索 reaches instruction / byte / number
+ * search, which had no entry point once the old toolbar buttons were retired.
+ */
 function addressIsMapped(app, addr) {
   try {
     const target = BigInt(addr);
