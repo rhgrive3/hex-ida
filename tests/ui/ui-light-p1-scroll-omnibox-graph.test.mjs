@@ -402,7 +402,9 @@ async function withCommandCenter(fn) {
     let rectReads = 0;
     const rect = { top: 40, left: 12, right: 320, bottom: 84, width: 308, height: 44 };
     cc.input.getBoundingClientRect = () => { rectReads++; return rect; };
-    try { await fn({ cc, results, reads: () => rectReads }); } finally { cc.destroy(); }
+    let reveals = 0;
+    MockElement.prototype.scrollIntoView = function () { reveals++; };
+    try { await fn({ cc, results, reads: () => rectReads, reveals: () => reveals }); } finally { cc.destroy(); }
   } finally {
     globalThis.window = prev.window;
     globalThis.document = prev.document;
@@ -458,5 +460,22 @@ test('P1-3: the omnibox measures the input when the list opens, not on every ref
       assert.equal(results.dataset.stale, undefined, 'a fresh render clears the stale mark');
     }
     assert.equal(reads(), 1, 'no layout read per keystroke/refresh while the list stays open');
+  });
+});
+
+test('P1-3: auto-selecting the first row of a rebuilt, unscrolled list does not scroll it into view', async () => {
+  await withCommandCenter(async ({ cc, results, reveals }) => {
+    cc.input.focus();
+    for (const q of ['>', '>c', '>co']) {
+      cc.input.value = q;
+      cc.input.dispatchEvent({ type: 'input' });
+      await new Promise((r) => setTimeout(r, 120)); // clock-ok: past the 80 ms omnibox debounce (test only)
+      assert.equal(results.hidden, false);
+      assert.ok(cc.input.getAttribute('aria-activedescendant'), `${q}: first command auto-selected`);
+    }
+    assert.equal(reveals(), 0, 'no scrollIntoView (forced layout) per refresh');
+    // Arrow keys still keep the active row in view.
+    cc.input.dispatchEvent({ type: 'keydown', key: 'ArrowDown', preventDefault() {} });
+    assert.equal(reveals(), 1);
   });
 });

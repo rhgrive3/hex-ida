@@ -6202,7 +6202,11 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     delete results.dataset.stale;
     results.removeAttribute('aria-busy');
   };
-  const setActiveIndex = (next) => {
+  // Whether the user scrolled the list; a rebuilt, unscrolled list already
+  // shows its first row, so selecting it needs no scrollIntoView (a layout).
+  let resultsScrolled = false;
+  results.addEventListener('scroll', () => { resultsScrolled = results.scrollTop > 0; }, { passive: true });
+  const setActiveIndex = (next, { reveal = true } = {}) => {
     if (!dropdownItems.length) { activeIndex = -1; input.removeAttribute('aria-activedescendant'); return; }
     activeIndex = ((next % dropdownItems.length) + dropdownItems.length) % dropdownItems.length;
     const rows = results.children;
@@ -6213,7 +6217,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     }
     const activeRow = rows[activeIndex];
     if (activeRow?.id) input.setAttribute('aria-activedescendant', activeRow.id);
-    activeRow?.scrollIntoView?.({ block: 'nearest' });
+    if (reveal) activeRow?.scrollIntoView?.({ block: 'nearest' });
   };
 
   const runCommand = (intent) => {
@@ -6358,7 +6362,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     });
     results.hidden = false;
     input.setAttribute('aria-expanded', 'true');
-    if (!results.hidden && autoSelectFirst && dropdownItems.length > 0) setActiveIndex(0);
+    if (!results.hidden && autoSelectFirst && dropdownItems.length > 0) setActiveIndex(0, { reveal: resultsScrolled });
   };
 
   const recentNavEntries = () => {
