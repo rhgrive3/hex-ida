@@ -282,6 +282,14 @@
       ]
     },
     {
+      "path": "cpp/tests/test_arm64_select_roundtrip_native.cpp",
+      "runner": "cpp-native",
+      "lane": "cpp-native",
+      "needs": [
+        "clang"
+      ]
+    },
+    {
       "path": "cpp/tests/test_arm64_semantic_diff_exec_native.cpp",
       "runner": "cpp-native",
       "lane": "cpp-native",
