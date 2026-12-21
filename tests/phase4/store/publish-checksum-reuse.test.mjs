@@ -89,3 +89,17 @@ test('publish of an untouched payload succeeds and records the digest of its byt
   assert.equal(published.status, 'published');
   assert.equal(published.record.payloadChecksum, artifactPayloadChecksum(new TextEncoder().encode('{"a":1,"z":2}')));
 });
+
+test('#10108: published byte snapshots are independent of Buffer views and metadata reads', () => {
+  for (const bytes of [Buffer.from([4, 5, 6, 7, 8]).subarray(1), new Uint8Array([5, 6, 7, 8])]) {
+    const original = new Uint8Array(bytes);
+    const { record, checksumReuse } = createArtifactRecordWithChecksumReuse(descriptor('snapshot'), bytes, {
+      get creation() { bytes[0]++; return {}; },
+    });
+    assert.equal(record.payloadChecksum, artifactPayloadChecksum(original));
+    assert.equal(artifactPayloadChecksumReusing(bytes, checksumReuse), artifactPayloadChecksum(bytes));
+    bytes[1]++;
+    assert.equal(artifactPayloadChecksumReusing(bytes, checksumReuse), artifactPayloadChecksum(bytes));
+    assert.equal(artifactPayloadChecksumReusing(original, checksumReuse), record.payloadChecksum);
+  }
+});

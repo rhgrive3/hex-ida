@@ -438,11 +438,11 @@ function sameBytes(a, b) {
   if (length !== b.byteLength) return false;
   let i = 0;
   if (a.byteOffset % 4 === 0 && b.byteOffset % 4 === 0) {
-    const words = length >>> 2;
+    const words = Math.floor(length / 4);
     const wa = new Uint32Array(a.buffer, a.byteOffset, words);
     const wb = new Uint32Array(b.buffer, b.byteOffset, words);
     for (let w = 0; w < words; w++) if (wa[w] !== wb[w]) return false;
-    i = words << 2;
+    i = words * 4;
   }
   for (; i < length; i++) if (a[i] !== b[i]) return false;
   return true;
@@ -458,7 +458,7 @@ const ISSUED_CHECKSUM_REUSE = new WeakMap();
 
 function issueChecksumReuse(bytes, checksum) {
   const token = Object.freeze({});
-  ISSUED_CHECKSUM_REUSE.set(token, { bytes:bytes.slice(), checksum });
+  ISSUED_CHECKSUM_REUSE.set(token, { bytes, checksum });
   return token;
 }
 
@@ -529,7 +529,10 @@ export function createArtifactRecord(descriptor, payloadBytes, metadata = {}) {
  */
 export function createArtifactRecordWithChecksumReuse(descriptor, payloadBytes, metadata = {}) {
   assertCanonicalArtifactDescriptor(descriptor);
-  const bytes = normalizeArtifactPayloadBytes(payloadBytes);
+  // #10108 (publish-checksum-reuse.test.mjs): Buffer.slice() aliases
+  // the source and metadata getters can change it. Hash and retain the
+  // same private snapshot before reading metadata, with one copy total.
+  const bytes = new Uint8Array(normalizeArtifactPayloadBytes(payloadBytes));
   const checksum = artifactPayloadChecksum(bytes);
   const record = buildArtifactRecord(descriptor, bytes, metadata, checksum);
   return { record, checksumReuse:issueChecksumReuse(bytes, checksum) };
