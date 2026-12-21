@@ -844,7 +844,7 @@ test('ARM64 EOR3 preserves both halves in the main semantic decompiler', () => {
     assert.equal(out.semantic, true);
     assert.ok(!out.legacyFallback);
     assert.equal(out.ctx.unknownInstructions, 0);
-    const ops = out.ir.instructions.filter(inst => inst.row === rows.indexOf(eor3));
+    const ops = out.ir.instructions.filter(inst => inst.row === rows.findIndex(([text]) => text.startsWith('eor3 ')));
     assert.ok(!ops.some(inst => inst.op === 'clobber'));
     assert.deepEqual(ops.filter(inst => inst.op === 'bin').map(inst => [inst.sub, inst.dst.bits]),
       [['xor', 128], ['xor', 128]]);
@@ -875,6 +875,26 @@ test('ARM64 EOR3 preserves both halves in the main semantic decompiler', () => {
     assert.doesNotMatch(narrow, /double|float|__hex_f/);
     assert.equal(narrow.split(`*(uint${bits} *)`).length - 1, 4, narrow);
     assert.match(narrow, /a4.* = vec_\d+;/);
+  }
+  // A prior store must copy the same bits. A concurrent FP use must
+  // instead see the original floating value, from a single memory read.
+  for (const [view, bits, load, save, add] of [
+    ['s', 32, 0xbd400000, 0xbd000080, 0x1e242803],
+    ['d', 64, 0xfd400000, 0xfd000080, 0x1e642803],
+  ]) {
+    const read = [`ldr ${view}0, [x0]`, load];
+    const copy = check([read, [`str ${view}0, [x4]`, save], ...loads.slice(1), eor3,
+      ['str q0, [x3]', 0x3d800060], ret]);
+    assert.doesNotMatch(copy, /double|float/);
+    assert.equal(copy.split(`*(uint${bits} *)`).length - 1, 2, copy);
+    const mixed = check([read, ...loads.slice(1), ['eor3 v5.16b, v2.16b, v0.16b, v3.16b', 0xce000c45],
+      [`fadd ${view}3, ${view}0, ${view}4`, add], ['str q5, [x3]', 0x3d800065],
+      [`str ${view}3, [x4]`, save + 3], ret]);
+    const binding = mixed.match(/(load_\d+) = \*\((?:float|double) \*\).*a1\)/)?.[1];
+    assert.ok(binding, mixed);
+    assert.equal(mixed.split(binding + ' = ').length - 1, 1, mixed);
+    assert.ok(mixed.includes(`__hex_f${bits}_to_u${bits}(${binding})`), mixed);
+    assert.ok(mixed.includes(`= ${binding} + `), mixed);
   }
   assert.doesNotMatch(check([...loads, eor3, ...fold(0)]), /<<|>>/);
 });

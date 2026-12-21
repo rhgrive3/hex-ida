@@ -794,14 +794,14 @@ function projectVectorBits(node, context, inst, setBasic, inputValues, outputVal
       intrinsic.inputs?.length !== node.inputs.length || intrinsic.outputs?.length !== 1 ||
       intrinsic.inputs.some((id, i) => id !== node.inputs[i]) || intrinsic.outputs[0] !== node.outputs[0] ||
       intrinsic.memoryRead?.scope !== 'none' || intrinsic.memoryWrite?.scope !== 'none' ||
-      intrinsic.controlEffects?.length !== 0 || bundleMetadata(node).family !== 'arm64-simd') return false;
-  const op = node.operator;
+      intrinsic.controlEffects?.length !== 0) return false;
   const meta = operationMetadata(node);
+  const op = meta.vectorBitOp;
   const bits = outputValues[0]?.bits;
-  const byteVector = (bits === 128 && meta.arrangement === '16b') || (bits === 64 && meta.arrangement === '8b');
-  if (op === 'arm64.simd.eor' && byteVector && inputValues.length === 2 && inputValues.every(v => v.bits === bits)) {
+  const byteVector = (bits === 128 || bits === 64) && meta.vectorWidthBits === bits;
+  if (op === 'xor' && byteVector && inputValues.length === 2 && inputValues.every(v => v.bits === bits)) {
     setBasic(V1_OP.BIN, 'xor');
-  } else if (op === 'arm64.simd.ext' && byteVector && inputValues.length === 3 &&
+  } else if (op === 'extract-bytes' && byteVector && inputValues.length === 3 &&
       inputValues[0].bits === bits && inputValues[1].bits === bits &&
       Number.isInteger(meta.byteOffset) && meta.byteOffset >= 0 && meta.byteOffset * 8 < bits &&
       constForValue(node.inputs[2], context) === BigInt(meta.byteOffset)) {
@@ -809,7 +809,7 @@ function projectVectorBits(node, context, inst, setBasic, inputValues, outputVal
     const shift = meta.byteOffset * 8;
     if (!shift) setBasic(V1_OP.MOV, null, [inputValues[0]]);
     else {
-      const emit = createDerivedEmitter(node, context, bits, prefix, 'arm64-simd-bits', 'vector-ext');
+      const emit = createDerivedEmitter(node, context, bits, prefix, 'vector-bits', 'vector-ext');
       const amount = (name, n) => {
         const v = emit(name, V1_OP.CONST, null, [], undefined, { value:BigInt(n) });
         v.const = BigInt(n);
@@ -819,20 +819,20 @@ function projectVectorBits(node, context, inst, setBasic, inputValues, outputVal
       const high = emit('high', V1_OP.BIN, 'shl', [inputValues[1], amount('left', bits - shift)]);
       setBasic(V1_OP.BIN, 'or', [low, high]);
     }
-  } else if (op === 'arm64.simd.mov.lane-insert' && bits === 128 && inputValues.length === 2 &&
+  } else if (op === 'insert-lane' && bits === 128 && inputValues.length === 2 &&
       inputValues[0].bits === 128 && inputValues[1].bits === 32 && meta.sourceLane === null &&
       meta.laneWidthBits === 8 && meta.destinationLane === 0) {
     setBasic(V1_OP.BFI, 'insert');
     inst.extra.lsb = 0;
     inst.extra.width = 8;
-  } else if (op === 'arm64.simd.movi' && inputValues.length === 1 && bits === 128 &&
+  } else if (op === 'splat-immediate' && inputValues.length === 1 && bits === 128 &&
       !meta.shift && constForValue(node.inputs[0], context) === 0n) {
     setBasic(V1_OP.CONST, null, []);
     inst.extra.value = 0n;
     outputValues[0].const = 0n;
   } else return false;
   inst.extra.intrinsic = intrinsic;
-  inst.extra.compatSource = 'arm64-simd-bits';
+  inst.extra.compatSource = 'vector-bits';
   for (const state of intrinsic.stateWrites || []) clearPhysicalState(state, context);
   return true;
 }

@@ -2382,7 +2382,15 @@ function binText(inst, ctx) {
   const bVal = valueOf(inst.args?.[1]);
   let a = renderValue(aVal, ctx);
   let b = renderValue(bVal, ctx);
-  if (inst.extra?.compatSource === 'arm64-simd-bits' && [64, 128].includes(inst.extra.widthBits)) {
+  // REG-ARM64-EOR3 (#10106): an FP consumer still needs the original
+  // floating value. Reinterpret its bits without a numeric conversion.
+  if (inst.extra?.vectorFloatInputs) {
+    const view = (text, bits) => bits === 32 ? `__hex_f32_to_u32(${text})`
+      : bits === 64 ? `__hex_f64_to_u64(${text})` : text;
+    a = view(a, inst.extra.vectorFloatInputs[0]);
+    b = view(b, inst.extra.vectorFloatInputs[1]);
+  }
+  if (inst.extra?.compatSource === 'vector-bits' && [64, 128].includes(inst.extra.widthBits)) {
     const width = inst.extra.widthBits;
     if (inst.sub === 'shl' || inst.sub === 'lshr') {
       const amount = bVal?.const;
@@ -3241,7 +3249,7 @@ function renderValueText(value, ctx, flags) {
       else out = initialValueForm(ctx, 'bit-extract', `${d.extra?.signed?'__arm64_sbfx':'bit_extract'}(${a}, ${l}, ${w})`);
     } else if (d.op === OP.BFI) {
       const a = renderValue(valueOf(d.args?.[0]), ctx), b = renderValue(valueOf(d.args?.[1]), ctx), l=d.extra?.lsb ?? 0, w=d.extra?.width ?? 0;
-      if (d.extra?.compatSource === 'arm64-simd-bits' && l === 0 && w === 8 && value.bits === 128) {
+      if (d.extra?.compatSource === 'vector-bits' && l === 0 && w === 8 && value.bits === 128) {
         out = initialValueForm(ctx, 'bit-insert', `(${paren(a)} & ~(uint128)255) | (${paren(b)} & 255)`);
       } else out = initialValueForm(ctx, 'bit-insert', d.extra?.bitfieldKind === 'bfxil' ? `bit_insert(${a}, bit_extract(${b}, ${l}, ${w}), 0, ${w})` : `bit_insert(${a}, ${b}, ${l}, ${w})`);
     } else if (d.op === OP.LOAD) {
@@ -4075,6 +4083,14 @@ function materialization(ctx) {
       names.set(v.id, `call_${v.id}`);
       continue;
     }
+    // A vector reduction is otherwise duplicated at every scalar shift.
+    // Bind the complete result once, at the original instruction.
+    if (v.def.op === OP.BIN && v.def.sub === 'xor' && (
+        (v.bits === 128 && v.def.extra?.attributes?.machineEffects?.operationMetadata?.vectorBitOp === 'xor3' &&
+          v.def.extra?.attributes?.machineEffects?.operationMetadata?.vectorResult === true) ||
+        (v.bits === 64 && v.def.extra?.compatSource === 'vector-bits'))) {
+      names.set(v.id, `vec_${v.id}`);
+    }
     /*
      * A load is an observation at a specific point in the machine program.
      * Re-rendering that load only at a later consumer is unsound across a call,
@@ -4082,14 +4098,6 @@ function materialization(ctx) {
      * change the memory being observed. Preserve the observation by binding it
      * at the original load. Pure values remain freely inlineable.
      */
-    // A vector reduction is otherwise duplicated at every scalar shift.
-    // Bind the complete result once, at the original instruction.
-    if (v.def.op === OP.BIN && v.def.sub === 'xor' && (
-        (v.bits === 128 && v.def.extra?.attributes?.machineEffects?.bundleMetadata?.mnemonic === 'eor3' &&
-          v.def.extra?.attributes?.machineEffects?.operationMetadata?.vectorResult === true) ||
-        (v.bits === 64 && v.def.extra?.compatSource === 'arm64-simd-bits'))) {
-      names.set(v.id, `vec_${v.id}`);
-    }
     if (v.def.op === OP.LOAD && crossesBarrier(v)) names.set(v.id, `load_${v.id}`);
   }
   return names;

@@ -1135,7 +1135,7 @@ export function inferSemanticTypes(ir, model, opts = {}) {
       // REG-ARM64-EOR3 (arm64-simd-core.test.mjs): reading Vn.16B
       // observes all 128 bits, including a high half later used by EXT.
       if (pickedVal.bits === 128 && pickedVal.uses?.some(use =>
-          use.extra?.attributes?.machineEffects?.bundleMetadata?.mnemonic === 'eor3' &&
+          use.extra?.attributes?.machineEffects?.operationMetadata?.vectorBitOp === 'xor3' &&
           use.dst?.bits === 128)) {
         t = { ...t, name:'uint128', kind:'integer', bits:128, signed:false };
       }

@@ -502,7 +502,8 @@ function laneEffects(instruction, context, mnemonic, ops) {
     const summary = intrinsicSummary([prior, source], [result], [`v${dst.num}`, ...registerIdsOf([src])], [`v${dst.num}`]);
     operations.push(createMachineOperation({
       kind:'intrinsic', intrinsicId:`arm64.simd.${canonical}.lane-insert`, effectSummary:summary,
-      metadata:{ destinationLane:dstInfo.index, laneWidthBits:dstInfo.elementBits, sourceLane:src?.k === 'elem' ? src.index : null },
+      metadata:{ ...(canonical === 'mov' && src.k === 'reg' ? { vectorBitOp:'insert-lane' } : {}),
+        destinationLane:dstInfo.index, laneWidthBits:dstInfo.elementBits, sourceLane:src?.k === 'elem' ? src.index : null },
     }));
     appendVectorWrite(operations, { k:'reg', cls:'vec', num:dst.num, bits:128, arr:full.arr, text:`v${dst.num}.${full.arr}` }, full, result, `${mnemonic}:dst`, { laneWritten:dstInfo.index, destinationSemantics:'merge-selected-lane' });
     return bundle(instruction, context, { operations, completeness:'exact-with-intrinsic', metadata:{ laneWidthBits:dstInfo.elementBits, laneIndex:dstInfo.index, destinationSemantics:'merge-selected-lane' } });
@@ -612,7 +613,8 @@ function vectorImmediate(instruction, context, mnemonic, ops) {
   const summary = intrinsicSummary([immediate], [result], [], [`v${dst.num}`]);
   operations.push(createMachineOperation({
     kind:'intrinsic', intrinsicId:`arm64.simd.${mnemonic}`, effectSummary:summary,
-    metadata:{ arrangement:dstArrangement.arr, shift:shape.shift, immediateBits:shape.immediateBits, byteMask:shape.byteMask === true },
+    metadata:{ ...(mnemonic === 'movi' && !shape.shift ? { vectorBitOp:'splat-immediate' } : {}),
+      arrangement:dstArrangement.arr, shift:shape.shift, immediateBits:shape.immediateBits, byteMask:shape.byteMask === true },
   }));
   appendVectorWrite(operations, dst, dstArrangement, result, `${mnemonic}:dst`);
   return bundle(instruction, context, { operations, completeness:'exact-with-intrinsic', metadata:{ arrangement:dstArrangement.arr, laneWidthBits:dstArrangement.elementBits } });
@@ -688,15 +690,15 @@ function eor3Effects(instruction, context, ops) {
     const value = temp(`eor3:src${i}`, bits);
     operations.push(createMachineOperation({
       kind:'register-read', register:registerValueForVector(op), value,
-      metadata:{ architecturalViewRead:`v${op.num}.16b`, physicalWidthBits:128 },
+      metadata:{ architecturalViewRead:`v${op.num}.16b`, physicalWidthBits:128, vectorBitOp:'xor3' },
     }));
     return value;
   });
   const pair = temp('eor3:pair', bits);
   const result = temp('eor3:result', bits);
   operations.push(
-    createMachineOperation({ kind:'value', opcode:'xor', inputs:[left, right], outputs:[pair] }),
-    createMachineOperation({ kind:'value', opcode:'xor', inputs:[pair, third], outputs:[result], metadata:{ vectorResult:true } }),
+    createMachineOperation({ kind:'value', opcode:'xor', inputs:[left, right], outputs:[pair], metadata:{ vectorBitOp:'xor3' } }),
+    createMachineOperation({ kind:'value', opcode:'xor', inputs:[pair, third], outputs:[result], metadata:{ vectorBitOp:'xor3', vectorResult:true } }),
   );
   appendVectorWrite(operations, d, shape.dst, result, 'eor3:dst');
   return bundle(instruction, context, {
@@ -871,6 +873,7 @@ function genericVectorIntrinsic(instruction, context, mnemonic, ops) {
   operations.push(createMachineOperation({
     kind:'intrinsic', intrinsicId:`arm64.simd.${semanticMnemonic(mnemonic)}`, effectSummary:summary,
     metadata:{
+      ...(mnemonic === 'eor' ? { vectorBitOp:'xor', vectorWidthBits:form.dst.widthBits } : {}),
       arrangement:form.dst.arr,
       laneCount:form.dst.laneCount,
       laneWidthBits:form.dst.elementBits,
@@ -1168,7 +1171,8 @@ function tableOrPermute(instruction, context, mnemonic, ops) {
     const amount = createBitVectorValue(4, offset);
     const result = temp(`${mnemonic}:result`, dst.valueType);
     const summary = intrinsicSummary([a,b,amount], [result], registerIdsOf([ops[1],ops[2]]), [`v${ops[0].num}`]);
-    operations.push(createMachineOperation({ kind:'intrinsic', intrinsicId:'arm64.simd.ext', effectSummary:summary, metadata:{ arrangement:dst.arr, byteOffset:Number(offset) } }));
+    operations.push(createMachineOperation({ kind:'intrinsic', intrinsicId:'arm64.simd.ext', effectSummary:summary,
+      metadata:{ vectorBitOp:'extract-bytes', vectorWidthBits:dst.widthBits, arrangement:dst.arr, byteOffset:Number(offset) } }));
     appendVectorWrite(operations, ops[0], dst, result, `${mnemonic}:dst`);
     return bundle(instruction, context, { operations, completeness:'exact-with-intrinsic', metadata:{ arrangement:dst.arr, byteOffset:Number(offset) } });
   }
