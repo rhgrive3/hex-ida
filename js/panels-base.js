@@ -5930,39 +5930,27 @@ const FAQ = [
 
 const GUIDE_PAGES = [
   {
-    title: ['足し算の処理を読んでみよう', 'Read a simple addition'],
+    title: ['足し算の関数を開く', 'Open the addition function'],
+    example: ['練習ガイド → _add', 'Practice → _add'],
+    body: [
+      'サンプルを開くと、画面上部に「練習ガイド」があります。',
+      'Open the sample to find Practice at the top of the screen.',
+    ],
+  },
+  {
+    title: ['関数に渡す値', 'Function inputs'],
     example: '_add(3, 4)',
     body: [
-      'Hex で、プログラムがどう動くかを調べてみましょう。練習用のサンプルがあるので、ファイルは不要です。',
-      'サンプルを開いたら、画面上の「練習ガイド」から「_add」を選んでください。',
-    ],
-    bodyEn: [
-      'Explore how a program works with the built-in sample. No file needed.',
-      'Open the sample, choose Practice at the top, then select _add.',
+      '_main が _add に渡す値は、かっこの中の 3 と 4 です。',
+      '_main passes the two numbers in parentheses, 3 and 4, to _add.',
     ],
   },
   {
-    title: ['関数を開く', 'Open a function'],
-    example: ['_main  →  練習ガイド  →  _add', '_main  →  Practice  →  _add'],
-    body: [
-      '関数は、ひとまとまりの処理です。最初に開く _main は、足し算をする関数 _add に 3 と 4 を渡します。',
-      '自分のファイルでは「索引」の「関数」で名前を検索できます。',
-    ],
-    bodyEn: [
-      'A function is a block of code that performs a task. The sample opens at _main, which passes 3 and 4 to the addition function _add.',
-      'For your own files, search by name under Explorer → Functions.',
-    ],
-  },
-  {
-    title: ['答えを返す行を探す', 'Find the result'],
+    title: ['疑似Cの読み方', 'Reading pseudo-C'],
     example: 'return a1 + a2;',
     body: [
-      '「疑似C」は、元の命令を読みやすい形に復元したものです。return の後ろに、関数が返す値が書かれています。',
-      '「_add」では a1 と a2 を足します。3 と 4 を渡すと答えは 7 です。「戻る」で _main に戻れます。',
-    ],
-    bodyEn: [
-      'Pseudo-C reconstructs instructions in a more readable form. The expression after return gives the result.',
-      'In _add, a1 and a2 are added together. With 3 and 4 the result is 7. Choose Back to return to _main.',
+      'a1 は 3、a2 は 4。返す値はその合計です（3 + 4 = 7）。',
+      'With a1 set to 3 and a2 to 4, the function returns their sum (3 + 4 = 7).',
     ],
   },
 ];
@@ -5997,7 +5985,7 @@ export function showWelcome(app, force) {
       el('div', 'guide-step', (page + 1) + ' / ' + GUIDE_PAGES.length),
       el('h3', 'guide-title', pick(p.title[0], p.title[1])),
       el('code', 'guide-example', example),
-      ...(isJa() ? p.body : p.bodyEn).map(line => para(line)),
+      para(pick(p.body[0], p.body[1])),
     );
     sheet.body.scrollTop = 0;
     if (page === 0 && document.activeElement === prev) next.focus();
@@ -6169,8 +6157,8 @@ export function showSampleGuide(app) {
   sheet.body.classList.add('sample-guide');
   const doc = el('div', 'doc');
   doc.append(para(pick(
-    '関数を選ぶと疑似Cが開きます。まずは _add で、答えを返す return の行を探してみましょう。',
-    'Choose a function to read its pseudo-C. Start with _add and look for the line that returns the result.')));
+    '_add の足し算は、疑似Cの return の行にあります。',
+    'Open _add to see the return line in pseudo-C.')));
   sheet.body.append(doc);
 
   /* 「読む」は疑似Cで開く。命令一覧（アセンブリ）に落とすと、読み始める前に 1 手増える。 */
