@@ -599,6 +599,16 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
       return group?.getAttribute('role') === 'radiogroup' && group.querySelectorAll('[aria-checked="true"]').length === 1
         && document.activeElement === group.querySelector('[aria-checked="true"]');
     }));
+    // Switch back and move to another control within the same frame. A
+    // deferred theme focus callback must respect that newer focus choice.
+    check(`${browserName}/${viewportName}: deferred theme focus respects a new selection`, await page.evaluate(async () => {
+      const theme = document.querySelector('[data-setting-group="theme"] [aria-checked="true"]');
+      theme.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      const toggle = document.querySelector('.ui-choice-row.toggle');
+      toggle.focus();
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return document.activeElement === toggle;
+    }));
     const explainToggle = page.locator('.ui-choice-row.toggle');
     await explainToggle.focus();
     const explanationBefore = await explainToggle.getAttribute('aria-pressed');

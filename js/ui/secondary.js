@@ -26,7 +26,12 @@ function radioGroup(label, id, cls = 'ui-list') {
     event.preventDefault();
     options[target].click();
     // Language changes replace the whole route; other choices rebuild the body.
-    requestAnimationFrame(() => document.querySelector(`[data-setting-group="${id}"] [aria-checked="true"]`)?.focus({ preventScroll: true }));
+    // A later frame must not steal focus back from the next control.
+    const afterClick = document.activeElement;
+    requestAnimationFrame(() => {
+      if (document.activeElement !== afterClick) return;
+      document.querySelector(`[data-setting-group="${id}"] [aria-checked="true"]`)?.focus({ preventScroll: true });
+    });
   });
   return root;
 }
