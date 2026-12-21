@@ -367,13 +367,21 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     const start = guide.getByRole('button', { name: ja ? 'サンプルを開く' : 'Open sample', exact: true });
     await next.waitFor();
     const first = await next.boundingBox();
+    // REG-SAMPLE-COPY: keep the instructions for each step in one short
+    // paragraph. The first screen needs the path to _add before opening.
+    const copy = guide.locator('.guide .doc-p');
+    check(label + ': first step gives the path to _add', await copy.count() === 1
+      && await guide.locator('.guide-example').innerText() === (ja ? '練習ガイド → _add' : 'Practice → _add'));
     check(label + ': first page offers the sample without scrolling', await start.isVisible()
       && await start.evaluate(b => b.getBoundingClientRect().bottom <= innerHeight));
     await next.tap();
     const second = await next.boundingBox();
+    check(label + ': the next step shows the call', await copy.count() === 1
+      && await guide.locator('.guide-example').innerText() === '_add(3, 4)');
     check(label + ': Next stays under the thumb', Math.abs(first.y - second.y) < 2 && Math.abs(first.x - second.x) < 2);
     await next.tap();
     check(label + ': the last step explains the actual return line', await guide.locator('.guide-example').innerText() === 'return a1 + a2;');
+    check(label + ': the result is explicit', await copy.count() === 1 && (await copy.innerText()).includes('3 + 4 = 7'));
     await guide.getByRole('button', { name: ja ? '前へ' : 'Previous', exact: true }).tap();
     check(label + ': Previous restores the second page', await guide.locator('.guide-step').innerText() === '2 / 3');
     await start.tap({ timeout: 3000 });
