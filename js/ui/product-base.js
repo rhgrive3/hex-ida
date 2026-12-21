@@ -3314,6 +3314,8 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     for (const wrap of activeGraphWraps) wrap?.dispose?.();
     activeGraphWraps = [];
   };
+  // Restores a graph's zoom/scroll when this function's graph is shown again.
+  const graphViewKey = (kind) => `${kind}:${app.backend?.gen ?? ''}:${String(addr)}`;
   const trackGraphWrap = (wrap) => {
     if (wrap && typeof wrap.dispose === 'function') activeGraphWraps.push(wrap);
     return wrap;
@@ -4469,7 +4471,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
     disposeGraphWraps();
     const mode = h('div', 'ui-graph-shell');
     const graphHost = h('div', 'ui-graph-host');
-    graphHost.append(trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})));
+    graphHost.append(trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('flow') })));
     highlightGraphNode(graphHost, graph.nodes, syncAddressFor(app, addr));
     const list = h('details', 'ui-graph-text');
     list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -4634,7 +4636,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
           disposeGraphWraps();
           const mode = h('div', 'ui-graph-shell');
           const graphHost = h('div', 'ui-graph-host');
-          graphHost.append(trackGraphWrap(renderGraph(nodes, edges, {})));
+          graphHost.append(trackGraphWrap(renderGraph(nodes, edges, { viewKey: graphViewKey('flow') })));
           highlightGraphNode(graphHost, nodes, syncAddressFor(app, addr));
           const list = h('details', 'ui-graph-text');
           list.append(h('summary', null, text('テキスト一覧でも見る', 'View as text list')));
@@ -4762,7 +4764,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
       }
       if (!complete) origin.body.append(h('p', 'ui-hint', text('一部のみ探索', 'Partial search')));
       disposeGraphWraps();
-      shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, {})), graphLegend('call'));
+      shell.append(origin.root, callsActions, trackGraphWrap(renderGraph(graph.nodes, graph.edges, { viewKey: graphViewKey('calls') })), graphLegend('call'));
 
       const listsGrid = h('div', 'ui-card-grid');
       const rawCallers = typeof app.program.callersOf === 'function' ? (app.program.callersOf(addr, callersLimit + 1) || []) : [];
@@ -5560,6 +5562,10 @@ function addressIsMapped(app, addr) {
   } catch { return false; }
 }
 
+function setAttrIfChanged(node, name, value) {
+  if (node.getAttribute?.(name) !== value) node.setAttribute(name, value);
+}
+
 function installAddressBar(app, router, addrbar) {
   if (!addrbar) return { refreshLanguage() {}, destroy() {} };
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
@@ -5611,12 +5617,16 @@ function installAddressBar(app, router, addrbar) {
     if (curAddr == null) { star.hidden = true; return; }
     const saved = !!app.bookmarks?.has?.(curAddr);
     const lbl = bookmarkLabel(app, curAddr);
-    star.textContent = saved ? '★' : '☆';
-    star.setAttribute('aria-pressed', String(saved));
-    star.setAttribute('aria-label', saved
+    // Called on every listing scroll frame: write only what changed, so an
+    // unchanged star does not dirty layout (textContent always replaces the node).
+    const glyph = saved ? '★' : '☆';
+    if (star.textContent !== glyph) star.textContent = glyph;
+    setAttrIfChanged(star, 'aria-pressed', String(saved));
+    setAttrIfChanged(star, 'aria-label', saved
       ? text(`${lbl} のブックマークを解除`, `Remove bookmark: ${lbl}`)
       : text(`${lbl} をブックマークに追加`, `Bookmark: ${lbl}`));
-    star.title = `${lbl} (B)`;
+    const title = `${lbl} (B)`;
+    if (star.title !== title) star.title = title;
     star.hidden = false;
   };
   const onStarClick = () => {
@@ -5700,7 +5710,7 @@ function installAddressBar(app, router, addrbar) {
   // "Find by" with no sign that more controls follow. Mark the bar while
   // content is hidden past its right edge so CSS can fade that edge.
   addrbar.append(pseudo, addrXrefs, patchHere, patchList, search);
-  const { sync: syncAddrbarOverflow, detach: detachAddrbarOverflow } = bindAddrbarOverflow(addrbar);
+  const { sync: syncAddrbarOverflow, detach: detachAddrbarOverflow, tracksContent: addrbarOverflowTracksContent } = bindAddrbarOverflow(addrbar);
   detachFns.push(detachAddrbarOverflow);
 
   const refreshLanguage = () => {
@@ -5727,9 +5737,9 @@ function installAddressBar(app, router, addrbar) {
     syncAddrbarOverflow();
   };
 
-  let frame = 0;
+  let updatePending = false;
   const update = () => {
-    frame = 0;
+    updatePending = false;
     const region = app.store.get('currentRegion');
     // Describe the focused line: the selected row while it is on screen,
     // otherwise the top line (what the bar showed before).
@@ -5737,13 +5747,15 @@ function installAddressBar(app, router, addrbar) {
     const row = app.store.get('selectedRow');
     let addr = null;
     if (row != null && row >= 0 && viewer?.rowAddress && typeof viewer.topRow === 'function') {
-      const top = Number(viewer.topRow());
-      const visible = Number(viewer.visibleRows?.() ?? 0);
+      // The rows the listing last drew (no layout read); live values otherwise.
+      const drawn = viewer.renderedRows?.() || null;
+      const top = Number(drawn ? drawn.top : viewer.topRow());
+      const visible = Number(drawn ? drawn.visible : (viewer.visibleRows?.() ?? 0));
       if (Number(row) >= top && Number(row) < top + visible) addr = viewer.rowAddress(row);
     }
     if (addr == null) addr = app.store.get('currentAddress') ?? null;
     curAddr = addr;
-    if (addr != null && cur) cur.textContent = addrHex(addr);
+    if (addr != null && cur) { const addrText = addrHex(addr); if (cur.textContent !== addrText) cur.textContent = addrText; }
     const sym = app.symbols;
     let start = null;
     if (addr != null && region?.exec && getCanonicalCounts(app).functions.discovered > 0) {
@@ -5752,14 +5764,28 @@ function installAddressBar(app, router, addrbar) {
     fnStart = start;
     syncAddrStar();
     addrXrefs.hidden = curAddr == null;
-    if (start == null) { fn.hidden = true; pseudo.hidden = true; syncAddrbarOverflow(); return; }
+    // Runs on every scroll frame of the listing. The overflow cue is not
+    // re-measured here: reading scrollWidth right after these text writes
+    // forced a synchronous layout per frame (32% of scroll CPU on a throttled
+    // iPad). The ResizeObserver on the bar and its children already sees a
+    // pill that appears, hides or changes width.
+    if (start == null) { fn.hidden = true; pseudo.hidden = true; if (!addrbarOverflowTracksContent) syncAddrbarOverflow(); return; }
     const offset = BigInt(addr) - BigInt(start);
-    fn.textContent = functionName(app, start) + (offset > 0n ? '+0x' + offset.toString(16).toUpperCase() : '');
+    const fnText = functionName(app, start) + (offset > 0n ? '+0x' + offset.toString(16).toUpperCase() : '');
+    if (fn.textContent !== fnText) fn.textContent = fnText;
     fn.hidden = false;
     pseudo.hidden = false;
-    syncAddrbarOverflow();
+    if (!addrbarOverflowTracksContent) syncAddrbarOverflow();
   };
-  const scheduleUpdate = () => { if (!frame) frame = requestAnimationFrame(update); };
+  // Run in the same frame as the change (the listing sets currentAddress from
+  // inside its scroll render): update() only writes, so the bar and the rows
+  // share one layout per frame instead of the bar taking a second one next
+  // frame. Changes in one task are coalesced.
+  const scheduleUpdate = () => {
+    if (updatePending) return;
+    updatePending = true;
+    queueMicrotask(() => { if (updatePending) update(); });
+  };
   const unsubscribe = app.store.subscribe((_state, patch) => {
     if (patch && ('patches' in patch || 'currentRegion' in patch || 'architecture' in patch || 'fileInfo' in patch)) syncPatchButtons();
     if (!patch || !('currentAddress' in patch || 'selectedRow' in patch || 'currentRegion' in patch || 'fileInfo' in patch)) return;
@@ -5782,7 +5808,7 @@ function installAddressBar(app, router, addrbar) {
     document.removeEventListener('hex:notes-attached', onAddrNotesAttached);
     if (typeof unsubAddrNotes === 'function') unsubAddrNotes();
     if (typeof unsubAddrBookmarks === 'function') unsubAddrBookmarks();
-    if (frame) cancelAnimationFrame(frame);
+    updatePending = false;
     fn.remove();
     star.remove();
     pseudo.remove();
@@ -5807,6 +5833,9 @@ export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, w
     if (addrbar.dataset.overflowEnd !== next) addrbar.dataset.overflowEnd = next;
   };
   const cleanups = [];
+  // True when a ResizeObserver watches the bar and its children, so a caller
+  // that only changes a child's text need not re-measure (see update()).
+  let tracksContent = false;
   if (addrbar) {
     addrbar.addEventListener?.('scroll', sync, { passive: true });
     cleanups.push(() => addrbar.removeEventListener?.('scroll', sync));
@@ -5818,6 +5847,7 @@ export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, w
       // Children too: a pill that appears, hides or changes label alters the
       // scroll width without resizing the bar itself.
       for (const child of Array.from(addrbar.children || [])) ro.observe(child);
+      tracksContent = true;
       cleanups.push(() => ro.disconnect());
     } else if (targetWin && typeof targetWin.addEventListener === 'function') {
       targetWin.addEventListener('resize', sync);
@@ -5829,7 +5859,7 @@ export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, w
     cleanups.length = 0;
     if (addrbar?.dataset) delete addrbar.dataset.overflowEnd;
   };
-  return { sync, detach };
+  return { sync, detach, tracksContent };
 }
 
 export function addrbarHidesContentAtEnd(el) {
@@ -6163,11 +6193,32 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     activeIndex = -1;
     results.hidden = true;
     results.replaceChildren();
+    clearResultsStale();
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
   };
 
-  const setActiveIndex = (next) => {
+  const resultsAreStale = () => results.dataset.stale === 'true';
+  const markResultsStale = () => {
+    activeIndex = -1;
+    results.dataset.stale = 'true';
+    results.setAttribute('aria-busy', 'true');
+    for (const row of results.children) {
+      if (row.getAttribute('aria-selected') === 'true') row.setAttribute('aria-selected', 'false');
+      row.classList.remove('active');
+    }
+    input.removeAttribute('aria-activedescendant');
+  };
+  const clearResultsStale = () => {
+    if (!resultsAreStale()) return;
+    delete results.dataset.stale;
+    results.removeAttribute('aria-busy');
+  };
+  // Whether the user scrolled the list; a rebuilt, unscrolled list already
+  // shows its first row, so selecting it needs no scrollIntoView (a layout).
+  let resultsScrolled = false;
+  results.addEventListener('scroll', () => { resultsScrolled = results.scrollTop > 0; }, { passive: true });
+  const setActiveIndex = (next, { reveal = true } = {}) => {
     if (!dropdownItems.length) { activeIndex = -1; input.removeAttribute('aria-activedescendant'); return; }
     activeIndex = ((next % dropdownItems.length) + dropdownItems.length) % dropdownItems.length;
     const rows = results.children;
@@ -6178,7 +6229,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     }
     const activeRow = rows[activeIndex];
     if (activeRow?.id) input.setAttribute('aria-activedescendant', activeRow.id);
-    activeRow?.scrollIntoView?.({ block: 'nearest' });
+    if (reveal) activeRow?.scrollIntoView?.({ block: 'nearest' });
   };
 
   const runCommand = (intent) => {
@@ -6280,6 +6331,12 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     dropdownItems = items.slice(0, 10);
     dropdownQuery = query;
     activeIndex = -1;
+    // Measure where the list goes only when it opens (and on resize/scroll,
+    // see onViewportOmniboxSync), before any DOM write, so a refresh while it
+    // is open does not force a layout right after rebuilding the rows.
+    const opening = results.hidden;
+    if (opening && dropdownItems.length) syncOmniboxTop();
+    clearResultsStale();
     results.replaceChildren();
     if (!dropdownItems.length) {
       results.hidden = true;
@@ -6317,8 +6374,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     });
     results.hidden = false;
     input.setAttribute('aria-expanded', 'true');
-    syncOmniboxTop();
-    if (!results.hidden && autoSelectFirst && dropdownItems.length > 0) setActiveIndex(0);
+    if (!results.hidden && autoSelectFirst && dropdownItems.length > 0) setActiveIndex(0, { reveal: resultsScrolled });
   };
 
   const recentNavEntries = () => {
@@ -6394,6 +6450,8 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       renderDropdown(res.items, { autoSelectFirst: res.autoSelectFirst, query: raw });
     } catch (error) {
       if (error?.name === 'AbortError') return;
+      // Do not leave the previous query's (stale) results up.
+      if (serial === dropdownSerial && resultsAreStale()) hideResults();
     }
   };
 
@@ -6413,13 +6471,16 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
     dropdownSerial++;
     dropdownController?.abort?.('dropdown-superseded');
     dropdownController = null;
-    dropdownItems = [];
-    dropdownQuery = '';
-    activeIndex = -1;
-    results.hidden = true;
-    results.replaceChildren();
-    input.setAttribute('aria-expanded', 'false');
-    input.removeAttribute('aria-activedescendant');
+    // Keep the previous results on screen (marked stale) until the debounced
+    // refresh replaces them: clearing them on every keystroke made the list
+    // blink and re-laid it out twice per key. A stale list is not actionable
+    // from the keyboard (dropdownQuery no longer matches, see keydown/submit).
+    if (!results.hidden && dropdownItems.length) markResultsStale();
+    else {
+      dropdownItems = [];
+      dropdownQuery = '';
+      activeIndex = -1;
+    }
     refreshHint();
     scheduleDropdown();
   });
@@ -6435,7 +6496,7 @@ export function installCommandCenter(app, router, actions, host, getAssistant) {
       if (!results.hidden) hideResults();
       return;
     }
-    if (results.hidden || !dropdownItems.length) return;
+    if (results.hidden || !dropdownItems.length || resultsAreStale()) return;
     if (event.key === 'ArrowDown') { event.preventDefault(); setActiveIndex(activeIndex < 0 ? 0 : activeIndex + 1); return; }
     if (event.key === 'ArrowUp') { event.preventDefault(); setActiveIndex(activeIndex < 0 ? dropdownItems.length - 1 : activeIndex - 1); return; }
     if (event.key === 'Enter' && activeIndex >= 0 && dropdownItems[activeIndex]) {
