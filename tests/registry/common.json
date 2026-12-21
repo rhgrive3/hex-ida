@@ -11933,6 +11933,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/phase4/store/publish-checksum-reuse.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/phase4/store/issue-4406-indexeddb-abort-provenance.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"

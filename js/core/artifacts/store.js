@@ -551,6 +551,7 @@ export class ArtifactStore {
     let payloadBytes;
     let stagedPayload = null;
     let record;
+    let knownPayloadChecksum = null;
     try {
       payloadBytes = encodeArtifactPayload(payload);
       // #8738: the staged decode is ONLY consumed by `options.validate`. Decoding
@@ -563,6 +564,13 @@ export class ArtifactStore {
         completeness:options.completeness ?? 'complete',
         creation:options.creation,
       });
+      // A private copy of the exact bytes the record checksum was computed
+      // from. The post-write validation below compares the stored bytes with
+      // it and reuses the checksum instead of digesting the payload a second
+      // time (the digest dominated file-open publishing). Nothing else holds
+      // this copy, so a backend that changes or corrupts the bytes still
+      // fails validation exactly as before.
+      knownPayloadChecksum = { bytes:payloadBytes.slice(), checksum:record.payloadChecksum };
     } catch (error) {
       this.metrics.serializationFailures++;
       throw error;
@@ -635,7 +643,7 @@ export class ArtifactStore {
         if (Object.hasOwn(writeResult || {}, 'recordChecksum')) storedView.recordChecksum = writeResult.recordChecksum;
         const validated = validateStoredArtifact(
           storedView,
-          { artifactId, descriptor, allowIncomplete:(options.completeness ?? 'complete') !== 'complete' },
+          { artifactId, descriptor, allowIncomplete:(options.completeness ?? 'complete') !== 'complete', knownPayloadChecksum },
         );
         if (!publicationStillCurrent()) { this.metrics.staleScopedPublishes++; throw new ArtifactStorageError('artifact-scoped-dependencies-changed-during-publish'); }
         canonicalRecord = validated.record;
