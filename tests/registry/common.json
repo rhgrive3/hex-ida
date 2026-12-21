@@ -1295,12 +1295,7 @@
     {
       "path": "tests/fe-sweep-r1-track-10.test.mjs",
       "runner": "node-test",
-      "lane": "pr-full",
-      "knownFailing": {
-        "reason": "not ok 4 - T10-04: renderProposal disables buttons and shows status for failed and applying states",
-        "owner": "COMMON",
-        "expires": "2026-12-31"
-      }
+      "lane": "pr-full"
     },
     {
       "path": "tests/fe-sweep-r2-track-01.test.mjs",

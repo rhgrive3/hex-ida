@@ -240,11 +240,15 @@ test('T10-03: show-xrefs rejects invalid addresses and normalizes hex strings to
 // ---------------------------------------------------------------------------
 // T10-04: js/ai/render/proposal.js - failed & applying proposals render settled/disabled
 // ---------------------------------------------------------------------------
-test('T10-04: renderProposal disables buttons and shows status for failed and applying states', () => {
+test('T10-04: renderProposal disables permanent failures and pending application, but allows retry', () => {
   withFakeDocument(() => {
-    for (const state of ['failed', 'applying']) {
+    // #10108: a transient failure is retryable (audit-fix-lane08).
+    // Only a permanent failure settles the proposal without a retry.
+    for (const [state, permanentFailure, disabled] of [
+      ['failed', true, true], ['failed', undefined, false], ['applying', undefined, true],
+    ]) {
       const node = renderProposal({
-        id: `p_${state}`,
+        id: `p_${state}`, permanentFailure,
         kind: 'rename',
         before: 'sub_1000',
         after: 'foo',
@@ -254,8 +258,8 @@ test('T10-04: renderProposal disables buttons and shows status for failed and ap
       });
       const buttons = node.querySelectorAll('button');
       assert.equal(buttons.length, 2);
-      assert.equal(buttons[0].disabled, true, `${state}: apply button must be disabled`);
-      assert.equal(buttons[1].disabled, true, `${state}: reject button must be disabled`);
+      assert.equal(buttons[0].disabled, disabled, `${state}: apply availability`);
+      assert.equal(buttons[1].disabled, disabled, `${state}: reject availability`);
       const statusEl = node.children.find((c) => c.className === 'ai-proposal-status');
       assert.ok(statusEl && statusEl.textContent.length > 0, `${state}: status text must be populated`);
       assert.equal(node.dataset.status, state);
@@ -412,8 +416,12 @@ test('T10-10: admin-app concurrent successful action does not clobber error stat
 test('T10-07: entry.js cleans up DOM/authContext on legacy failure and guards document.head', async () => {
   const src = await fs.readFile(new URL('../js/userscript/entry.js', import.meta.url), 'utf8');
   assert.match(src, /\(document\.head \|\| document\.documentElement\)\.append\(style\)/);
-  assert.match(src, /catch \(error\)\s*\{\s*try \{ authContext\.close\(\); \} catch \{\}\s*showLegacyFailure\(launcher, error\);/);
-  assert.match(src, /authContext = await startChildAuth\([\s\S]*?\}\s*catch \(error\)\s*\{\s*try \{ host\.remove\(\); \} catch \{\}\s*try \{ launcher\.remove\(\); \} catch \{\}/);
+  // #10108: cleanup failures are recorded by the no-silent-catch policy.
+  assert.match(src, /catch \(error\)\s*\{\s*try \{ authContext\.close\(\); \} catch \{ recordFallback\('entry:catch_L\d+'\); \}\s*showLegacyFailure\(launcher, error\);\s*throw error;/);
+  const cleanup = src.match(/authContext = await startChildAuth\([\s\S]*?\}\s*catch \(error\)\s*\{([\s\S]*?)throw error;/);
+  assert.ok(cleanup, 'child start failure must propagate after cleanup');
+  assert.match(cleanup[1], /try \{ host\.remove\(\); \} catch \{ recordFallback\('entry:catch_L\d+'\); \}\s*try \{ launcher\.remove\(\); \} catch \{ recordFallback\('entry:catch_L\d+'\); \}/);
+  assert.match(cleanup[1], /document\.getElementById\('hex-userscript-style'\)\?\.remove\(\);/);
 });
 
 // ---------------------------------------------------------------------------
