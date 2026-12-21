@@ -301,7 +301,8 @@ class AstMachine {
 struct Fixture {
   Fixture() : builder(&arena) { arena.init_fixed(storage.data(), storage.size()); }
 
-  StructurerResult run(const std::vector<Input>& graph, bool force_layout = false) {
+  StructurerResult run(const std::vector<Input>& graph, bool force_layout = false,
+                       bool compact_display = false) {
     CHECK(graph.size() <= kMaxBlocks);
     std::array<StructurerBlock, kMaxBlocks> blocks{};
     std::array<CStmt*, kMaxBlocks> statements{};
@@ -346,6 +347,7 @@ struct Fixture {
     }
     StructurerOptions opts{};
     if (force_layout) opts.max_work_steps = 0u;
+    opts.compact_display = compact_display;
     const auto result = structure_cfg(builder, {blocks.data(), static_cast<uint32_t>(graph.size()), 0u}, opts);
     CHECK(result.ok);
     AstMachine machine;
@@ -541,6 +543,20 @@ void test_boundaries() {
     const auto result = f.run({{1, 2, false}, {3}, {3}, {-1}}, true);
     CHECK(result.num_if == 1u && result.num_goto == 0u);
     CHECK(f.contains(result, "else {"));
+  }
+  {
+    Fixture f;
+    // REG-GUARD-CHAIN: both marked blocks are exclusive to the same arm.
+    // Both outcomes must execute the shared return exactly once.
+    const auto result = f.run({{1, 3, false}, {2}, {3}, {-1}}, true, true);
+    CHECK(result.num_if == 1u && result.num_goto == 0u);
+    CHECK(!f.contains(result, "goto "));
+  }
+  {
+    Fixture f;
+    // Another predecessor can enter the second block without the first.
+    const auto result = f.run({{1, 3, false}, {2}, {4}, {2, 4}, {-1}}, true, true);
+    CHECK(result.num_goto > 0u);
   }
   {
     Fixture f;
@@ -774,6 +790,8 @@ void test_generated_graphs() {
     }
     Fixture f;
     f.run(graph, (i & 1u) != 0u);
+    Fixture display;
+    display.run(graph, (i & 1u) != 0u, true);
   }
 }
 
