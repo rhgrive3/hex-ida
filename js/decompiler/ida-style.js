@@ -2230,7 +2230,12 @@ function retypePointers(sigRec, recs, declRecs, sig, reexecutable = false) {
     ['float', 'float'], ['double', 'double'], ['uint128', 'uint128'],
   ]);
   const candidates = [];
-  for (const [name, type] of sig.params) if (/^(?:uint64|uint64_t|unsigned __int64)$/.test(type)) candidates.push({ name, decl: null });
+  // REG-PHASE15-ABI: a store through (uint32_t *)a1 in one branch
+  // does not change the caller's uint64 ABI. Keep parameter retyping
+  // confined to display mode (wasm-phase15-ida-style-full-parity).
+  if (!reexecutable) {
+    for (const [name, type] of sig.params) if (/^(?:uint64|uint64_t|unsigned __int64)$/.test(type)) candidates.push({ name, decl: null });
+  }
   for (const rec of declRecs) {
     const m = reexecutable
       ? /^(?:uint64|uint64_t) ([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*0)?;$/.exec(rec.code)
@@ -16716,7 +16721,9 @@ function idaStyleCore(lines, options) {
   // blank line after the declarations
   let lastDecl = -1;
   for (let i = 0; i < out.length; i++) {
-    if (declRecs.has(out[i])) lastDecl = i;
+    // REG-PHASE15-ALIAS: a synthesized pointer alias can be cloned
+    // after insertion. Its declaration kind survives the layout pass.
+    if (declRecs.has(out[i]) || (out[i].kind === 'decl' && out[i].indent === bodyIndent)) lastDecl = i;
     else break;
   }
   if (lastDecl >= 0 && lastDecl + 1 < out.length) {
@@ -16871,6 +16878,7 @@ function finishTranslationUnit(lines, options) {
   }
   // pointer parameters and return types of functions defined in this unit
   const pointerParams = new Map();
+  const registerCasts = new Map();
   const returnTypes = new Map();
   for (let i = 0; i < recs.length; i++) {
     const r = recs[i];
@@ -16884,6 +16892,21 @@ function finishTranslationUnit(lines, options) {
     returnTypes.set(fname, sig[2].trim());
     const params = splitTop(sig[4], ',').map((p) => /^(.*?\*)\s*a\d+$/.exec(p.trim())?.[1]?.trim() ?? null);
     if (params.some(Boolean)) pointerParams.set(fname, params);
+    // REG-IDA-REGISTER-ADDRESS (wasm-phase15-ida-style-full-parity):
+    // after pointer inference "unsigned __int64 v1 = a1" for void *a1
+    // fails C compilation. Retain the address conversion only in the
+    // leading register declarations, before any block can shadow a1.
+    if (sig[4].includes('void') && sig[4].includes('*')) {
+      const ps = parseSignature(r.code)?.params;
+      for (let j = n + 1; ps && j < recs.length; j++) {
+        const decl = recs[j];
+        if (decl.blank) continue;
+        if (!/^(?:unsigned |__int|_\w+ |void |float |double )/.test(decl.code) ||
+            !decl.code.endsWith(';') || /[{}]/.test(decl.code)) break;
+        const init = /^unsigned __int64 (?:[vt]\d+, )*[vt]\d+ = (a\d+);$/.exec(decl.code);
+        if (init && /^void\s*\*$/.test(ps.get(init[1]) ?? '')) registerCasts.set(j, init[1]);
+      }
+    }
   }
   if (!rename.size && (options._foldHelpers || !pointerParams.size) && !returnTypes.size) return lines;
   const returnTypeRegexes = [];
@@ -16906,6 +16929,10 @@ function finishTranslationUnit(lines, options) {
     const r = recs[ri];
     if (r.blank) continue;
     let code = rename.size ? replaceIdents(r.code, rename) : r.code;
+    if (registerCasts.has(ri)) {
+      code = code.replace(' = ' + registerCasts.get(ri) + ';', ' = (uintptr_t)' + registerCasts.get(ri) + ';');
+      touched = true;
+    }
     // Track pointer/array variable names per function so we do not wrap pointer args in redundant casts
     if (!options._foldHelpers && pointerParams.size) {
     if (r.indent === 0 && /\)$/.test(code)) {
@@ -17620,6 +17647,10 @@ function cleanupReexecutableCasts(lines) {
   let hasFopenInLines = false;
   let curScope = null;
   let inFuncBody = false;
+  // REG-PHASE15-SCOPE: a flush-left nested '}' in unindented IR
+  // must not discard the type of a uint64 local before its next load.
+  const braceState = { inBlockComment:false, inString:'' };
+  let functionDepth = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const t = getText(line);
@@ -17639,7 +17670,7 @@ function cleanupReexecutableCasts(lines) {
       if (sigM) {
         curScope = makeFnScope();
         scopeOfLine[i] = curScope;
-        if (/\{\s*$/.test(t.trim())) inFuncBody = true;
+        if (/\{\s*$/.test(t.trim())) { inFuncBody = true; functionDepth = 1; }
         const rty = sigM[1].trim();
         if (!rty.includes('*') && rty !== 'void' && rty !== 'float' && rty !== 'double') curScope.funcRetIsInt = true;
         for (const p of sigM[2].split(',')) {
@@ -17675,12 +17706,17 @@ function cleanupReexecutableCasts(lines) {
     }
     if (!inFuncBody && curScope && t.trim() === '{' && (typeof line === 'string' ? t.startsWith('{') : (line.indent || 0) === 0)) {
       inFuncBody = true;
+      functionDepth = 1;
       scopeOfLine[i] = curScope;
       continue;
     }
     if (inFuncBody && curScope) {
       scopeOfLine[i] = curScope;
-      if (isTopClose(line, t)) {
+      if (!/^\s*#/.test(t)) {
+        const braces = countCodeBraces(t, braceState);
+        functionDepth += braces.open - braces.close;
+      }
+      if (functionDepth <= 0) {
         inFuncBody = false;
         curScope = null;
         continue;
