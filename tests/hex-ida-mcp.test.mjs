@@ -13,6 +13,7 @@ import { File as NodeBufferFile } from 'node:buffer';
 import {
   createMcpServer,
   buildArm64DirectCallgraph,
+  collectPartialCallSites,
   StdioFrameDecoder,
   encodeFrame,
   unwrapDecompileValue,
@@ -1951,4 +1952,152 @@ it('REG-MCP-ELF-STRING-DISPLAY: require a zero-terminated stack-indexed byte sca
   for (const read of [{ word:0x39401409, reads:['x0'] }, { word:0xf94007e8, reads:['sp'] }]) {
     assert.equal(isBoundedByteScan([...rows.slice(0,14), read, ...rows.slice(14)]), false);
   }
+});
+
+// REG-DWARF-CALL-ABI. Independent call.c built with clang-18
+// --target=aarch64-linux-gnu -g -O2 -ffreestanding -fno-builtin
+// -c call.c -o call.o -fdebug-compilation-dir=. and ld.lld-19 -static -e _start.
+// volatile int total;
+// __attribute__((noinline)) int measure(const char *s) {
+//   int length = 0;
+//   while(s[length]) ++length;
+//   total += length;
+//   return length;
+// }
+// __attribute__((noinline)) int choose(int a) {
+//   if (a == 4) return measure("tail");
+//   return a - 1;
+// }
+// __attribute__((noinline)) int direct(void) { return measure("direct") + 3; }
+// void _start(void){total += choose(4) + direct();}
+it('REG-DWARF-CALL-ABI: verify direct and sibling calls without changing raw output', async () => {
+  const image = decodeAarch64ElfFixture('authoredDwarfTail', [
+    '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',
+    '+H8A6rmec6gOAAA=',
+  ].join(''));
+  const get = (call, name, style = 'ida') => call('decompile_function', { name, style, includeCallSites:true });
+  await exerciseAarch64Mcp(image, async (_opened, call) => {
+    const raw = await get(call, 'choose', 'raw');
+    assert.ok(raw.lossReasons.includes('unknown-call-arguments'));
+    const sibling = await get(call, 'choose');
+    assert.equal(sibling.completeness, 'complete');
+    assert.match(sibling.code, /return measure\("tail"\);/);
+    const direct = await get(call, 'direct');
+    assert.equal(direct.completeness, 'complete');
+    assert.match(direct.code, /measure\(.+\) \+ 3/);
+    assert.deepEqual(await get(call, 'choose', 'raw'), raw);
+    assert.match((await get(call, '_start')).code, /void _start\(void\)/);
+  });
+  // The DWARF char type becomes 2 bytes. The same bytes of machine
+  // code and the same rendered parameter name are insufficient.
+  const bad = Buffer.from(image);
+  assert.equal(bad[0x344 + 0x40], 1);
+  bad[0x344 + 0x40] = 2;
+  await exerciseAarch64Mcp(bad, async (_opened, call) => {
+    const sibling = await get(call, 'choose');
+    assert.ok(sibling.lossReasons.includes('unknown-call-arguments'));
+    assert.ok(sibling.lossReasons.includes('dropped-tail-call'));
+    assert.equal((await call('decompile_function', { name:'choose' })).callSites, undefined);
+    assert.deepEqual(sibling.callSites, [{ address:'0x21019c', mnemonic:'b', target:'0x210164' }]);
+    const direct = await get(call, 'direct');
+    assert.ok(direct.lossReasons.includes('unknown-call-arguments'));
+    assert.deepEqual(direct.callSites, [{ address:'0x2101b8', mnemonic:'bl', target:'0x210164' }]);
+  });
+  const indirect = Buffer.from(image);
+  assert.equal(indirect.readUInt32LE(0x1b8), 0x97ffffeb);
+  indirect.writeUInt32LE(0xd63f0100, 0x1b8); // BLR X8, no known target
+  await exerciseAarch64Mcp(indirect, async (_opened, call) => {
+    const result = await get(call, 'direct');
+    assert.equal(result.completeness, 'partial');
+    assert.deepEqual(result.callSites, [{ address:'0x2101b8', mnemonic:'blr', register:'x8' }]);
+  });
+});
+
+it('REG-ELF-ENTRY-DATA: retain only checked mapped words from the hidden prelude', async () => {
+  const { displayReadonlyWords } = await import('../js/decompiler/linked-arm64-display.js');
+  const section = { name:'.rodata', source:'section-header', type:1, address:0x1020n, size:12n,
+    fileSize:12n, fileOffset:0n, perms:{read:true} };
+  const image = { format:'elf', arch:'arm64', bits:64, endian:'little', metadata:{type:2}, relocations:[],
+    sections:[section], segments:[{ ...section, source:'PT_LOAD' }] };
+  const bytes = Buffer.from('040000000500000006000000', 'hex');
+  const run = (code, raw) => displayReadonlyWords(code, raw, { image, bytes });
+  const code = 'void f(void)\n{\n    query(&global_1020, 3);\n}';
+  const raw = 'static uint64 __hex_global_1020_buf[512] = { 0x500000004ULL, 0x6ULL };\n' +
+    '#define global_1020 (__hex_global_1020_buf[0])\n' + code;
+  assert.equal(run(code, raw), 'static const uint32_t global_1020[] = { 4, 5, 6 };\n' + code.replace('&', ''));
+  const stack = '    ((unsigned int *)stack_buf)[4] = global_1028;';
+  assert.equal(run(stack, 'static uint64 global_1028 = 0x6ULL;'),
+    'static const uint32_t global_1028 = 6;\n' + stack);
+  assert.equal(run(code, raw.replace('0x6ULL', '0x100000006ULL')), code);
+  const quoted = 'puts("query(&global_1020, 3)");';
+  assert.equal(run(quoted, raw), quoted);
+  image.relocations.push({address:0x1020n});
+  assert.equal(run(code, raw), code);
+  image.relocations.pop();
+  section.perms.write = true;
+  assert.equal(run(code, raw), code);
+});
+
+it('REG-MCP-PARTIAL-CALLS: require proven extents and merge imported and indirect sites', () => {
+  const startAddress = 0x1000n;
+  const instructions = [
+    { address:0x1000n, word:0x94000000, isCall:true, callTarget:0x1000n },
+    { address:0x1004n, word:0xd63f0100, isCall:true },
+    { address:0x1008n, word:0x94000002, isCall:true, callTarget:0x1010n },
+  ];
+  const run = (complete, endAddress) => collectPartialCallSites({
+    startAddress, endAddress, completeness:{ complete }, model:{ startAddress, instructions },
+  }, startAddress, 0x2000n, [{ address:startAddress, type:2, undefinedImport:true, symbol:'_malloc' }], true);
+  assert.equal(run(false, 0x100cn), null);
+  assert.equal(run(true, 0x2004n), null);
+  const pair = [{ address:'0x1000', symbol:'_malloc' }, { address:'0x1004', mnemonic:'blr', register:'x8' }];
+  assert.deepEqual(run(true, 0x1008n), pair);
+  assert.deepEqual(run(true, 0x100cn), [...pair, { address:'0x1008', mnemonic:'bl', target:'0x1010' }]);
+  const local = { address:0x1008n, type:2, pcrel:true, extern:true, length:2, localTarget:0x1080n, symbol:'_score' };
+  const mixed = (symbol) => collectPartialCallSites({
+    startAddress, endAddress:0x100cn, completeness:{ complete:true },
+    model:{ startAddress, instructions:[instructions[0], instructions[1],
+      { address:0x1008n, word:0x94000000, isCall:true, callTarget:0x1008n }] },
+  }, startAddress, 0x2000n, [{ address:startAddress, type:2, undefinedImport:true, symbol:'_malloc' }, local], true,
+  { nameAt:() => symbol, functionAt:() => ({ start:0x1080n }) });
+  assert.deepEqual(mixed('_score'), [...pair, { address:'0x1008', symbol:'_score', mnemonic:'bl', target:'0x1080' }]);
+  assert.deepEqual(mixed('_other'), pair);
+  for (let i = 3; i < 65; ++i) instructions.push({ ...instructions[1], address:startAddress + BigInt(4*i) });
+  assert.equal(run(true, 0x2000n), null);
+});
+
+it('REG-ELF-O0-STACK-ADDRESS: restore explicit stack backing conversions only for a matching saved address', async () => {
+  const { restoreStackAddress } = await import('../js/decompiler/linked-arm64-display.js');
+  const plain = `void probe(void)
+{
+    unsigned __int64 t2 = 0; // [sp+0x8]
+    unsigned __int64 stack_buf[4] = {0}; // [sp+0x20]
+    t2 = stack_buf;
+    read_words(t2);
+}`;
+  const converted = plain.replace(' = stack_buf;', ' = (uintptr_t)stack_buf;');
+  assert.equal(restoreStackAddress(plain, converted), converted);
+  assert.equal(restoreStackAddress(plain, plain), plain);
+  const shadow = plain.replace('    t2 = stack_buf;', '    {\n    int *t2;\n    t2 = stack_buf;\n    }');
+  assert.equal(restoreStackAddress(shadow, converted), shadow);
 });

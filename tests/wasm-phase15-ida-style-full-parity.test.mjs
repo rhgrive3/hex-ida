@@ -726,3 +726,89 @@ test('Phase 15 real-binary 50-function parity: idaStyleText + liftReexecutableTe
   );
   assert.equal(styleFbs.length, 0, `expected 0 ida_style_full fallbacks on real binary, got ${JSON.stringify(styleFbs)}`);
 });
+
+test('REG-PHASE15-ABI', () => {
+  const source = `void f(uint64 a1)
+{
+*(uint32_t *)(uintptr_t)(a1) = 2;
+}`;
+  const { wasmOut } = assertReexecParity('ABI', source);
+  assert.match(wasmOut.code, /^void f\(uint64 a1\)/);
+  assert.match(wasmOut.code, /\*\(uint32_t \*\)a1 = 2;/);
+});
+
+test('REG-PHASE15-SCOPE', () => {
+  const source = `uint64 f(uint64 a1, uint64 a2)
+{
+uint64 addr;
+addr = a1 + 32;
+if (a2 == 1) { foo(); bar(); goto loc_B; }
+*(uint128 *)((uintptr_t)(addr) - 16) = a2;
+return addr + 32;
+loc_B:
+return 0;
+}`;
+  const { wasmOut } = assertReexecParity('SCOPE', source);
+  assert.match(wasmOut.code, /\*\(uint128 \*\)\(addr - 16\)/);
+});
+
+test('REG-PHASE15-ALIAS', () => {
+  const source = `uint64 f(uint64 a1, uint64 a2)
+{
+uint64 val;
+uint64 ptr;
+*(uint8_t *)((uintptr_t)(a1) + 200) = a2;
+if (a2 == 0) {
+ptr = *(uint64_t *)((uintptr_t)(a1) + 56);
+val = *(uint8_t *)((uintptr_t)(a1) + 202);
+return val + ptr;
+}
+return 0;
+}`;
+  const { wasmOut } = assertReexecParity('ALIAS', source);
+  assert.match(wasmOut.code, /uint8_t \*a1_p2 = \(uint8_t \*\)a1;\n\nuint/);
+});
+
+test('REG-PHASE15-STRUCT', () => {
+  const source = `uint64 f(uint64 a1)
+{
+uint64 val;
+val = *(uint8_t *)((uintptr_t)a1 + 23);
+foo(a1->field_8);
+return val + *(uint64_t *)a1;
+}`;
+  const { wasmOut } = assertTextParity('STRUCT', source);
+  assert.doesNotMatch(wasmOut.code, /typedef struct/);
+  assert.match(wasmOut.code, /a1->field_8/);
+});
+
+test('REG-PHASE15-BACKEDGE', () => {
+  const source = `void f(uint64 a1)
+{
+loc_A:
+a1 = read_next(a1);
+if (a1 != 0) goto loc_F;
+goto loc_A;
+__asm("br x2");
+loc_F:
+finish(a1);
+}`;
+  const { wasmOut } = assertReexecParity('BACKEDGE', source);
+  assert.match(wasmOut.code, /while \( 1 \)[^]*goto loc_F;[^]*__asm/);
+  assert.match(assertTextParity('display', source).wasmOut.code, /while \( 1 \)/);
+});
+
+test('REG-IDA-REGISTER-ADDRESS: retain the pointer conversion in a saved integer register', () => {
+  const input = `uint32 readbyte(void *a1, int64 a2)
+{
+    uint64 x0;
+    uint64 x9;
+    x0 = a1;
+    x9 = x0 + a2;
+    use(x0);
+    return *(uint8_t *)x9;
+}`;
+  assert.match(assertTextParity('pointer register', input).wasmOut.code, /v1 = \(uintptr_t\)a1;/);
+  const scalar = input.replace('void *a1', 'int64 a1');
+  assert.match(assertTextParity('integer register', scalar).wasmOut.code, /v1 = a1;/);
+});

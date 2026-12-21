@@ -5971,6 +5971,7 @@ export function rewritePointers(recs, options = {}) {
       }
     }
     for (const sc of structCands) {
+      const memberUse = new RegExp(String.raw`\b${escapeRe(sc.name)}\s*->`);
       const fieldAccs = [];
       const derefRecs = [];
       let ok = true;
@@ -5980,6 +5981,9 @@ export function rewritePointers(recs, options = {}) {
         if (!containsIdent(code, sc.name)) continue;
         const spans = findDerefAndCastSpans(code);
         let matchedAny = false;
+        // REG-PHASE15-STRUCT: dereferences at 0 and 23 do not describe
+        // the whole object if the same base also has named fields.
+        if (memberUse.test(code)) { ok = false; break; }
         for (const sp of spans) {
           if (sp.kind !== 'deref' || !containsIdent(sp.operand, sc.name)) continue;
           const sz = ELEM_SIZE.get(sp.elem) ?? 0;

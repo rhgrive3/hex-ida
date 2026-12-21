@@ -386,6 +386,7 @@ function prototypeSignatureKey(proto) {
     returnType: proto.returnType ?? null,
     signature: proto.signature ?? null,
     params,
+    ...(proto.dwarfIntResult ? { dwarfIntResult: proto.dwarfIntResult } : {}),
     ...(proto.dwarfRetX0 ? { dwarfRetX0: proto.dwarfRetX0 } : {}),
   });
 }
@@ -398,14 +399,20 @@ function linkedDwarfCallEvidence(app, address, insns) {
   const words = extractArm64Words(insns);
   if (!words) return null;
   const entries = Object.create(null);
+  const callerOverride = hasUserFunctionPrototype(app?.notes?.types, address);
   let count = 0;
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    if ((w >>> 26) !== 0b100101) continue; // BL immediate, not B or BLR.
+    const tail = (w >>> 26) === 0b000101;
+    if (!tail && (w >>> 26) !== 0b100101) continue;
     const target = address + BigInt(i + ((w << 6) >> 6)) * 4n;
     if (target <= 0n || target > 0xffffffffffffffffn || Object.hasOwn(entries, target.toString())) continue;
     const witness = app?.symbols?.functionPrototypeAt?.(target)?.dwarfLinkedGpCall;
-    if (!witness || hasUserFunctionPrototype(app?.notes?.types, target)) continue;
+    // REG-DWARF-CALL-ABI: only the exact C pointer signature covers
+    // sibling branches too. The forwarded GP preview stays BL-only.
+    if (!witness || (callerOverride && witness.abi === 'int-const-char-pointer') ||
+        (tail && witness.abi !== 'int-const-char-pointer') ||
+        hasUserFunctionPrototype(app?.notes?.types, target)) continue;
     entries[target.toString()] = witness;
     if (++count === 32) break;
   }

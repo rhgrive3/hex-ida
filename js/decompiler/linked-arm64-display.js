@@ -144,3 +144,93 @@ export function displayFrameSave(code, lines, word) {
     '    stack_buf['+pair[1]+'] = X29; // saved frame pointer\n' +
     '    stack_buf['+pair[3]+'] = X30; // saved link register');
 }
+
+// REG-ELF-ENTRY-DATA (tests/hex-ida-mcp.test.mjs): stripping the C
+// prelude removed the initializer of &global_2001A0 and the last word
+// copied to stack_buf. Show the mapped words, never the 512-slot backing
+// or its zero padding. These are storage units, not an inferred C type.
+export function displayReadonlyWords(code, raw, { image, bytes }) {
+  if (!code.includes('global_') || code.length > 65536 || raw.length > 131072 ||
+      image?.format !== 'elf' || image.arch !== 'arm64' || image.bits !== 64 ||
+      image.endian !== 'little' || image.metadata.type !== 2 || image.relocations.length ||
+      image.metadata.programDynamicPartial || image.metadata.elfMetadata?.complete === false) return code;
+  const sections = image.sections.filter(s => s.name === '.rodata');
+  const [s] = sections;
+  if (sections.length !== 1 || s.source !== 'section-header' || s.type !== 1 ||
+      !s.perms.read || s.perms.write || s.perms.execute || s.fileSize !== s.size ||
+      s.fileOffset + s.size > BigInt(bytes.length)) return code;
+  const end = s.address + s.size;
+  const overlap = r => r.address < end && s.address < r.address + r.size;
+  if (image.sections.some(r => r !== s && r.perms.read && overlap(r))) return code;
+  const loads = image.segments.filter(r => r.source === 'PT_LOAD' && overlap(r));
+  const [seg] = loads;
+  if (loads.length !== 1 || !seg.perms.read || seg.perms.write || seg.perms.execute ||
+      s.address < seg.address || end > seg.address + seg.fileSize ||
+      seg.fileOffset + s.address - seg.address !== s.fileOffset) return code;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  const prelude = raw.split('\n{\n', 1)[0];
+  const declarations = [];
+  let inComment = false;
+  const masked = code.split('\n').map(line => {
+    const { mask, nextInBlockComment } = scanLineCodeState(line, inComment);
+    inComment = nextInBlockComment;
+    return line.split('').map((c, i) => mask[i] ? c : ' ').join('');
+  }).join('\n');
+  const offsets = [];
+  const seen = new Set();
+  const storage = /^static uint64 (__hex_)?(global_([A-F0-9]{1,16}))(_buf\[512\])? = (.+);$/gm;
+  for (const [, prefix, name, hex, suffix, value] of prelude.matchAll(storage)) {
+    const address = BigInt('0x' + hex);
+    const span = end - address;
+    if (prefix && !prelude.includes('\n#define ' + name + ' (__hex_' + name + '_buf[0])\n')) continue;
+    if (!!prefix !== !!suffix || address < s.address || address % 4n || span < 4n || span > 64n ||
+        span % 4n || (!prefix && span !== 4n) || !code.includes(name)) continue;
+    if (seen.has(name) || seen.size >= 8) return code;
+    seen.add(name);
+    const words = [];
+    for (let off = 0n; off < span; off += 4n) {
+      words.push(view.getUint32(Number(s.fileOffset + address - s.address) + Number(off), true));
+    }
+    // Every emitted 64-bit slot must match, including the last padded half.
+    const slots = prefix && value.startsWith('{ ') && value.endsWith(' }')
+      ? value.slice(2, -2).split(', ') : [value];
+    if (slots.length !== Math.ceil(words.length / 2) || slots.some((v, i) =>
+      !/^0x[0-9a-fA-F]{1,16}ULL$/.test(v) ||
+      BigInt(v.slice(0, -3)) !== (BigInt(words[i*2]) | (BigInt(words[i*2+1] ?? 0) << 32n)))) continue;
+    const refs = [...code.matchAll(new RegExp('\\b' + name + '\\b', 'g'))];
+    if (!refs.length || refs.some(m => {
+      const at = m.index;
+      if (!masked.startsWith(name, at)) return true;
+      const before = masked.slice(Math.max(0, at - 80), at);
+      return prefix ? !/\b[A-Za-z_]\w*\(&$/.test(before) || !/^[,)]/.test(masked.slice(at + name.length))
+        : !/\(\(unsigned int \*\)stack_buf\)\[\d+\] = $/.test(before);
+    })) continue;
+    if (prefix) {
+      for (const m of refs) offsets.push(m.index - 1);
+      declarations.push('static const uint32_t ' + name + '[] = { ' + words.join(', ') + ' };');
+    } else {
+      declarations.push('static const uint32_t ' + name + ' = ' + words[0] + ';');
+    }
+  }
+  for (const at of offsets.sort((a, b) => b - a)) code = code.slice(0, at) + code.slice(at + 1);
+  return declarations.length ? declarations.join('\n') + '\n' + code : code;
+}
+
+// REG-ELF-O0-STACK-ADDRESS: t3 = (uintptr_t)stack_buf became an implicit
+// pointer-to-integer assignment. Restore only a copy present in the original
+// C with the same integer spill, within a single function and stack epoch.
+// Regression in tests/hex-ida-mcp.test.mjs.
+export function restoreStackAddress(code, raw) {
+  if (!code.includes(' = stack_buf;') || !raw.includes(' = (uintptr_t)stack_buf;') ||
+      code.length > 65536 || raw.length > 131072) return code;
+  const copy = /^    ([vt]\d+) = stack_buf;$/m.exec(code);
+  if (!copy || !raw.includes('\n    ' + copy[1] + ' = (uintptr_t)stack_buf;\n')) return code;
+  const before = code.slice(0, copy.index);
+  const start = before.indexOf('\n{\n');
+  if (start < 0 || /[{}]/.test(before.slice(start + 3).replaceAll(' = {0};', ';')) ||
+      !before.includes('\n    unsigned __int64 ' + copy[1] + ' = 0; // [sp+') ||
+      !/^    unsigned __int64 stack_buf\[\d+\] = \{0\}; \/\/ \[sp\+/m.test(before) ||
+      /\/\*|\\\n/.test(before.slice(start))) return code;
+  return code.slice(0, copy.index) + copy[0].replace('stack_buf', '(uintptr_t)stack_buf') +
+    code.slice(copy.index + copy[0].length);
+}
