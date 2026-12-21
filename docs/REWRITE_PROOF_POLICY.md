@@ -64,3 +64,19 @@ is sound. A solver timeout or unknown is a failure, not a pass.
 
 Run: `python3 tools/validation/magic-division-proof.py` and `python3 tools/validation/cast-expr-simplify-proof.py` (Z3 CLI and C++20 compiler).
 The PR workflow runs these whenever their proof inputs change.
+
+### ARM64 legacy display in #10101
+
+For `REG-ARM64-ADDS-FLAGS`, an adjacent zero or sign test can read the
+materialized result. Other uses need the two values saved at ADDS, before
+a register overwrite. For example, adding 8 to -16 produces -8, so MI must
+branch. Testing the updated counter plus 8 would incorrectly yield zero.
+The projection probe checks 28 actual branch predicates and the solver
+checks carry, overflow and signed comparisons for 32 and 64 bits.
+
+For `REG-ARM64-VECTOR-BYTES`, the same probe enumerates the EOR3 and
+128-bit EXT encodings and checks the production statement for each.
+It checks FMOV and byte insertion with intervening writes, calls, joins
+and invalid encodings. The solver proves the corresponding bit operations.
+The legacy regression tests check that a shared call or load executes once.
+Run both the probe and solver with `python3 tools/validation/cast-expr-simplify-proof.py`.

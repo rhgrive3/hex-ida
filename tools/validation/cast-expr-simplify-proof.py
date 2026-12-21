@@ -549,6 +549,10 @@ def prove_adds_projection(lines):
 
 
 def prove_vector_byte_ops():
+    # The executable matcher probe rejects a changed mask, extraction,
+    # emitted operand order, stale register use or a changed predicate.
+    subprocess.run(["node", "tools/validation/arm64-projection-probe.mjs"],
+                   cwd=ROOT, check=True, timeout=90)
     # REG-ARM64-VECTOR-BYTES. EXT extracts a window from Vm:Vn. The
     # printer uses unsigned shifts and handles zero without a shift.
     inputs = """
@@ -578,6 +582,27 @@ def prove_vector_byte_ops():
 (define-fun sum () (_ BitVec 128) (bvadd n m))
 (assert (distinct (= ((_ extract {width-1} 0) sum) (_ bv0 {width}))
                   (= (bvadd ((_ extract {width-1} 0) n) ((_ extract {width-1} 0) m)) (_ bv0 {width}))))
+"""))
+        # REG-ARM64-ADDS-FLAGS (#10101). N and Z use the wrapped
+        # register. C is bit W of the zero-extended sum. V means that
+        # the true signed sum differs from the extended wrapped result.
+        checks.append((f"adds_flags_{width}", inputs + f"""
+(define-fun l () (_ BitVec {width}) ((_ extract {width-1} 0) n))
+(define-fun r () (_ BitVec {width}) ((_ extract {width-1} 0) m))
+(define-fun add () (_ BitVec {width}) (bvadd l r))
+(define-fun neg ((x (_ BitVec {width}))) Bool (bvslt x (_ bv0 {width})))
+(define-fun wide () (_ BitVec {width+1}) (bvadd ((_ zero_extend 1) l) ((_ zero_extend 1) r)))
+(define-fun trueSum () (_ BitVec {width+1}) (bvadd ((_ sign_extend 1) l) ((_ sign_extend 1) r)))
+(define-fun carry () Bool (= ((_ extract {width} {width}) wide) #b1))
+(define-fun ov () Bool (distinct trueSum ((_ sign_extend 1) add)))
+(define-fun lt () Bool (or (and (neg l) (neg r)) (and (or (neg l) (neg r)) (neg add))))
+(define-fun zero () Bool (= add (_ bv0 {width})))
+(assert (or (distinct ((_ extract {width-1} 0) wide) add)
+            (distinct carry (bvult add l))
+            (distinct ov (neg (bvand (bvnot (bvxor l r)) (bvxor l add))))
+            (distinct (distinct (neg add) ov) lt)
+            (distinct (and carry (not zero)) (and (bvult add l) (not zero)))
+            (distinct (or zero (distinct (neg add) ov)) (or zero lt))))
 """))
     for (label, _), result in zip(checks, run_z3_batch(checks), strict=True):
         if result != "unsat":

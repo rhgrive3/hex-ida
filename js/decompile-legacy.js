@@ -112,7 +112,7 @@ export function decompile(model, opts) {
   const rt = (o.notes && o.notes.typeOf(o.addr, 'ret')) || (types.ret ? types.ret.type : 'void');
   ctx.callerReturnType = rt === 'unknown' ? 'int64' : rt;
   ctx.callerIsVoid = /^void\s*$/i.test(ctx.callerReturnType);
-  ctx.signedSubsSnapshots = new Map();
+  ctx.flagSnapshots = new Map();
   const cfg = buildFlow(model, ctx);
   // Discover flag consumers before emitting their producer blocks. A branch
   // may be in another block, and conditional selects may be emitted later.
@@ -124,8 +124,9 @@ export function decompile(model, opts) {
     const value = dst && ctx.values?.defAt(insn.row, dst);
     if (value && value.k !== 'reg' && insn.writes.length === 1) continue;
     const cc = insn.ops?.at(-1);
-    if (cc?.k === 'cond' && /^(lt|le|gt|ge)$/.test(cc.text)) {
-      condText({ kind:'flag', cc:cc.text, cmp:findCompare(insn, ctx) }, ctx);
+    if (cc?.k === 'cond') {
+      const cmp = findCompare(insn, ctx);
+      if (cmp?.op === 'adds' || /^(lt|le|gt|ge)$/.test(cc.text)) condText({ kind:'flag', cc:cc.text, cmp }, ctx);
     }
   }
 
@@ -2218,7 +2219,7 @@ function conditionOf(insn, ctx) {
   return { kind: 'unknown', text: insn.mnemonic + ' ' + insn.operands };
 }
 
-function parseFlagProducer(p, ctx) {
+function parseFlagProducer(p, ctx, consumer) {
   if (!p || typeof p !== 'object') return null;
   const b = (typeof p.mnemonic === 'string' ? p.mnemonic : '').toLowerCase();
   if (!/^(cmp|cmn|tst|subs|adds|ands|bics|fcmp|fcmpe)$/.test(b)) return null;
@@ -2232,7 +2233,9 @@ function parseFlagProducer(p, ctx) {
   if ((b === 'subs' || b === 'adds') && pOps[0] && pOps[1]) {
     const dstReg = regOf(pOps[0]);
     const srcReg = regOf(pOps[1]);
-    if (dstReg && dstReg !== 'zr' && dstReg === srcReg) {
+    // REG-ARM64-ADDS-FLAGS (#10101): ADDS X10,X9,X10 overwrites
+    // the second input. The same result rule applies to either input.
+    if (dstReg && dstReg !== 'zr' && (b === 'adds' || dstReg === srcReg)) {
       const defNode = ctx?.values?.defAt?.(p.row, dstReg);
       const isMaterialized = !ctx?.material || !defNode || Boolean(ctx.material.material?.has(defNode));
       if (isMaterialized) {
@@ -2250,6 +2253,7 @@ function parseFlagProducer(p, ctx) {
     row: p.row,
     bits,
     inPlaceDst,
+    adjacent:consumer?.row === p.row + 1,
   };
 }
 
@@ -2300,7 +2304,7 @@ function findCompare(insn, ctx) {
       if (!p || p.data) continue;
       const cc = parseCcmpOp(p);
       if (cc) { ccmpChain.push(cc); continue; }
-      const hit = parseFlagProducer(p, ctx);
+      const hit = parseFlagProducer(p, ctx, insn);
       if (hit) {
         if (ccmpChain.length) {
           ccmpChain.reverse();
@@ -2396,7 +2400,7 @@ function findCompare(insn, ctx) {
   for (let r = insn.row - 1; r >= insn.row - 12; r--) {
     const p = ctx.byRow.get(r);
     if (!p) continue;
-    const hit = parseFlagProducer(p, ctx);
+    const hit = parseFlagProducer(p, ctx, insn);
     if (hit) return hit;
     if (clobbersNzcv(p)) break;
   }
@@ -2461,6 +2465,29 @@ function condText(cond, ctx) {
       };
       return evalChain(cond.cmp.ccmpChain.length - 1, cond.cc);
     }
+    // REG-ARM64-ADDS-FLAGS (#10101, expr-magic-division-evicted).
+    // With -16 + 8, MI must test -8, not a second addition. Only an
+    // adjacent Z/N use can rely on the result register. A later write
+    // (e.g. ADD X10,X2,#16 before B.NE) or a C/V consumer needs both
+    // original inputs, captured before the producer modifies either.
+    if (cond.cmp.op === 'adds' && cond.cmp.inPlaceDst) {
+      const width = cond.cmp.bits;
+      if (cond.cmp.adjacent && /^(eq|ne|mi|pl)$/.test(cond.cc)) {
+        const sign = cond.cc === 'mi' || cond.cc === 'pl';
+        return '(' + (sign ? 'int' : 'uint') + width + ')(' + cond.cmp.inPlaceDst + ') ' + op + (sign ? '' : ' 0');
+      }
+      const saved = flagOperandSnapshot(cond.cmp, ctx);
+      if (!saved) return 'flag_' + cond.cc;
+      const {left, right} = saved;
+      const sum = '(' + left + ' + ' + right + ')';
+      if (cond.cc === 'hi') return '(' + sum + ' < ' + left + ' && ' + sum + ' != 0)';
+      if (cond.cc === 'ls') return '(' + sum + ' >= ' + left + ' || ' + sum + ' == 0)';
+      if (cond.cc === 'vs' || cond.cc === 'vc') {
+        return '(int' + width + ')(~(' + left + ' ^ ' + right + ') & (' + left + ' ^ ' + sum + ')) ' +
+          (cond.cc === 'vs' ? '< 0' : '>= 0');
+      }
+      cond = { ...cond, cmp:{ ...cond.cmp, left, right } };
+    }
     if (cond.cc === 'vs') return 'flag_vs /* overflow(' + cond.cmp.left + ', ' + cond.cmp.right + ') */';
     if (cond.cc === 'vc') return '!flag_vs /* !overflow(' + cond.cmp.left + ', ' + cond.cmp.right + ') */';
     if (cond.cmp.op === 'tst' || cond.cmp.op === 'ands' || cond.cmp.op === 'bics') {
@@ -2484,8 +2511,6 @@ function condText(cond, ctx) {
       const sTy = cond.cmp.bits === 32 ? 'int32' : 'int64';
       const uSum = '((' + uTy + ')(' + cond.cmp.left + ') + (' + uTy + ')(' + cond.cmp.right + '))';
       if (cond.cc === 'eq' || cond.cc === 'ne') {
-        // Test the materialized result, not a second increment of it.
-        if (cond.cmp.inPlaceDst) return '(' + uTy + ')(' + cond.cmp.inPlaceDst + ') ' + op + ' 0';
         return sum + ' ' + op + ' 0';
       }
       if (cond.cc === 'lt' || cond.cc === 'le' || cond.cc === 'gt' || cond.cc === 'ge') {
@@ -2520,7 +2545,7 @@ function condText(cond, ctx) {
       const p = cond.cmp.cmpInsn;
       const d = regOf(p?.ops?.[0]);
       if (d && d !== 'zr' && (d === regOf(p.ops[1]) || d === regOf(p.ops[2]))) {
-        const snapshot = signedSubsSnapshot(cond.cmp, ctx);
+        const snapshot = flagOperandSnapshot(cond.cmp, ctx);
         if (snapshot) {
           const ty = snapshot.bits === 32 ? 'int32' : 'int64';
           return '(' + ty + ')' + snapshot.left + ' ' + op + ' (' + ty + ')' + snapshot.right;
@@ -2578,11 +2603,11 @@ function hasOuterCast(text, ty) {
   return false;
 }
 
-// Capture pre-write values at the SUBS instruction, rather than comparing
+// Capture pre-write values at the ADDS or SUBS instruction, rather than comparing
 // the wrapped result against zero (which drops the overflow flag).
-function signedSubsSnapshot(cmp, ctx) {
-  if (!ctx?.signedSubsSnapshots || !Number.isSafeInteger(cmp.row) || cmp.row < 0) return null;
-  const old = ctx.signedSubsSnapshots.get(cmp.row);
+function flagOperandSnapshot(cmp, ctx) {
+  if (!ctx?.flagSnapshots || !Number.isSafeInteger(cmp.row) || cmp.row < 0) return null;
+  const old = ctx.flagSnapshots.get(cmp.row);
   if (old) return old;
   const p = cmp.cmpInsn;
   const bits = cmp.bits === 32 ? 32 : 64;
@@ -2606,11 +2631,12 @@ function signedSubsSnapshot(cmp, ctx) {
         shiftOp(sh.op) + ' ' + amount + ')';
     } else return null;
   }
+  const prefix = cmp.op === 'adds' ? '__hex_adds_' : '__hex_subs_';
   const snapshot = {
-    bits, left:'__hex_subs_l' + cmp.row, right:'__hex_subs_r' + cmp.row,
+    bits, left:prefix + 'l' + cmp.row, right:prefix + 'r' + cmp.row, operator:cmp.op === 'adds' ? ' + ' : ' - ',
     leftExpr:left, rightExpr:right,
   };
-  ctx.signedSubsSnapshots.set(cmp.row, snapshot);
+  ctx.flagSnapshots.set(cmp.row, snapshot);
   return snapshot;
 }
 
@@ -3020,7 +3046,7 @@ function emitBlockBody(node, indent, out, ctx, state, opts) {
     /* 分岐そのものは if / while / goto として書くので、ここでは出さない */
     if (insn === node.terminator && insn.isBranch && !insn.isCall && !insn.isReturn &&
         (node.jump != null || node.condTarget != null)) continue;
-    const snapshot = ctx.signedSubsSnapshots?.get(row);
+    const snapshot = ctx.flagSnapshots?.get(row);
     if (snapshot) {
       const ty = 'uint' + snapshot.bits + '_t';
       stmts.push({ text:snapshot.left + ' = (' + ty + ')(' + snapshot.leftExpr + ');',
@@ -3032,7 +3058,7 @@ function emitBlockBody(node, indent, out, ctx, state, opts) {
     if (snapshot && st && !Array.isArray(st)) {
       const lhs = /^([A-Za-z_]\w*)\s*=/.exec(st.text);
       if (lhs) {
-        st.text = lhs[1] + ' = ' + snapshot.left + ' - ' + snapshot.right + ';';
+        st.text = lhs[1] + ' = ' + snapshot.left + snapshot.operator + snapshot.right + ';';
         st.pure = false;
       }
     }
@@ -3071,6 +3097,31 @@ function emitBlockBody(node, indent, out, ctx, state, opts) {
   }
 }
 
+// The proof runner exercises the same matcher and statement text as
+// statementFor, including every register position and EXT immediate.
+export function vectorByteStatement(base, word, ctx, mk) {
+  // REG-ARM64-VECTOR-BYTES: these operations use integer register bits.
+  // Keep the assignment at its own row, including when Rd aliases a source.
+
+  const xor3 = base === 'eor3' && ((word & 0xffe08000) >>> 0) === 0xce000000;
+  const extract = base === 'ext' && (word & 0xffe08400) === 0x6e000000;
+  if (xor3 || extract) {
+    const reg = shift => 'v' + ((word >>> shift) & 31);
+    const dst = reg(0), first = reg(5), second = reg(16);
+    const a = varOf(first, ctx), b = varOf(second, ctx);
+    const shift = ((word >>> 11) & 15) * 8;
+    // EXT extracts the low half of (Vm:Vn) >> shift. Keep zero
+    // separate so a 128-bit operand is never shifted by its width.
+    const expr = xor3 ? a + ' ^ ' + b + ' ^ ' + varOf(reg(10), ctx)
+      : shift ? '((uint128)' + a + ' >> ' + shift + ') | ((uint128)' + b + ' << ' + (128 - shift) + ')'
+        : a;
+    return mk(varOf(dst, ctx) + ' = ' + expr + ';', {
+      dst, reads:xor3 ? [first, second, reg(10)] : [first, second],
+    });
+  }
+  return null;
+}
+
 /**
  * 命令 1 つを文にする。
  * @returns {{text, row, addr, dst, reads, note, kind, pure}|null}
@@ -3095,24 +3146,9 @@ function statementFor(insn, ctx, node, state) {
    *       ↓
    *   x8 = x8 / 100;          （ほかの 5 行は、誰も使わない中間値なので消える）
    */
-  // REG-ARM64-VECTOR-BYTES: these operations use integer register bits.
-  // Keep the assignment at its own row, including when Rd aliases a source.
-  const word = insn.word >>> 0;
-  const xor3 = base === 'eor3' && ((word & 0xffe08000) >>> 0) === 0xce000000;
-  const extract = base === 'ext' && (word & 0xffe08400) === 0x6e000000;
-  if (xor3 || extract) {
-    const reg = shift => 'v' + ((word >>> shift) & 31);
-    const dst = reg(0), first = reg(5), second = reg(16);
-    const a = varOf(first, ctx), b = varOf(second, ctx);
-    const shift = ((word >>> 11) & 15) * 8;
-    // EXT extracts the low half of (Vm:Vn) >> shift. Keep zero
-    // separate so a 128-bit operand is never shifted by its width.
-    const expr = xor3 ? a + ' ^ ' + b + ' ^ ' + varOf(reg(10), ctx)
-      : shift ? '((uint128)' + a + ' >> ' + shift + ') | ((uint128)' + b + ' << ' + (128 - shift) + ')'
-        : a;
-    return mk(varOf(dst, ctx) + ' = ' + expr + ';', {
-      dst, reads:xor3 ? [first, second, reg(10)] : [first, second],
-    });
+  if (base === 'eor3' || base === 'ext') {
+    const vector = vectorByteStatement(base, insn.word >>> 0, ctx, mk);
+    if (vector) return vector;
   }
 
   const fromValues = valueStatement(insn, ctx, mk);
@@ -4820,7 +4856,7 @@ function declarations(ctx, types, o, body) {
   const out = [];
   const seen = new Set();
   const text = body.map((l) => l.text).join('\n');
-  for (const snapshot of ctx.signedSubsSnapshots?.values() || []) {
+  for (const snapshot of ctx.flagSnapshots?.values() || []) {
     if (!hasWholeWord(text, snapshot.left) && !hasWholeWord(text, snapshot.right)) continue;
     out.push(line('decl', 1, 'uint' + snapshot.bits + '_t ' + snapshot.left + ', ' + snapshot.right + ';', null));
   }

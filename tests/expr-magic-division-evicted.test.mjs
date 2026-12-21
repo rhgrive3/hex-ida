@@ -844,3 +844,49 @@ test('REG-ARM64-VECTOR-BYTES: MOV to byte zero after MOVI retains only eight bit
   const insert = render(buildValues(model).defs.get(1).v0);
   assert.match(insert, /& (255|0xFF)\b/i);
 });
+
+test('REG-ARM64-ADDS-FLAGS #10101: sample either operand once and keep flags across an overwrite', () => {
+  const loop = (src, cc, middle = []) => decompiledText(decompileLegacy(modelOf([
+    'mov x10, #-16', 'eor v0.8b, v1.8b, v0.8b', 'adds x10, ' + src,
+    ...middle, 'b.' + cc + ' #0x100004', 'mov x0, x10', 'ret',
+  ]), { addr:0x100000n, name:'test_flags' }));
+  assert.match(loop('x9, x10', 'ne'), /while \(\(uint64\)\(x10\) != 0\)/);
+  assert.match(loop('x10, #8', 'mi'), /while \(\(int64\)\(x10\) < 0\)/);
+  assert.match(loop('x10, #8', 'pl'), /while \(\(int64\)\(x10\) >= 0\)/);
+  const overwrite = ['crc32x w11, w1, x10', 'add x10, x2, #16', 'crc32x w12, w1, x10'];
+  for (const cc of ['ne', 'mi', 'lt', 'cs', 'hi', 'vs']) {
+    const code = loop('x10, #8', cc, overwrite);
+    assert.match(code, /__hex_adds_l2 = \(uint64_t\)\(x10\);[\s\S]*x10 = __hex_adds_l2 \+ __hex_adds_r2;[\s\S]*x10 = .* \+ 16;/);
+    const branch = code.split('while (')[1].split(';')[0];
+    assert.match(branch, /__hex_adds_l2/);
+    assert.match(branch, /__hex_adds_r2/);
+    assert.doesNotMatch(branch, /\bx10\b/);
+  }
+});
+
+test('REG-ARM64-VECTOR-BYTES #10101: shared loads and calls are evaluated once before byte insertion', () => {
+  for (const [producer, word, reg, effect] of [
+    ['ldr w9, [x0]', 0xb9400009, 9, /\*\(uint32 \*\)/g],
+    ['bl #0x100808', 0x94000202, 0, /sub_100808\(\)/g],
+  ]) {
+    const model = modelOf([producer, 'movi v0.2d, #0', 'mov v0.b[0], w' + reg,
+      'eor v0.8b, v1.8b, v0.8b', 'fmov x2, d0', 'add x0, x2, x' + reg, 'ret']);
+    const words = [word, 0x6f00e400, 0x4e011c00 + reg * 32, 0x2e201c20, 0x9e660002,
+      0x8b000040 + reg * 65536, 0xd65f03c0];
+    model.instructions.forEach((i, n) => { i.word = words[n]; });
+    const code = decompiledText(decompileLegacy(model, { addr:0x100000n, name:'shared_byte' }));
+    assert.equal(code.match(effect)?.length, 1, code);
+    const name = /\b(x\d+(?:_\d+)?) = (?:\*|sub_)/.exec(code)?.[1];
+    assert.ok(name && code.indexOf(name + ' = ') < code.indexOf(' & 255;'), code);
+    assert.ok(code.includes(name + ' & 255;') && code.includes(' + ' + name + ';'), code);
+    // Overwriting the GP source cannot change the already inserted byte.
+    const overwrite = modelOf([producer, 'movi v0.2d, #0', 'mov v0.b[0], w' + reg,
+      'mov x' + reg + ', #7', 'eor v0.8b, v1.8b, v0.8b', 'fmov x2, d0', 'add x0, x2, x' + reg, 'ret']);
+    words.splice(3, 0, 0xd28000e0 + reg);
+    overwrite.instructions.forEach((i, n) => { i.word = words[n]; });
+    const changed = decompiledText(decompileLegacy(overwrite, { addr:0x100000n, name:'overwritten_byte' }));
+    assert.equal(changed.match(effect)?.length, 1, changed);
+    assert.match(changed, /(?:sub_100808\(\)|\*\(uint32 \*\)\(a1\)) & 255;/);
+    assert.match(changed, /return .* \+ 7;/);
+  }
+});
