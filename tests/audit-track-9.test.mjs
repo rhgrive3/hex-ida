@@ -428,7 +428,7 @@ test('[T9-P1-3] English mode labels in registry, primitives, and address bar upd
 
     const tabBar = tabs(FUNCTION_TABS, 'overview', () => {});
     const labels = tabBar.children.map((b) => b.textContent);
-    assert.deepEqual(labels, ['Overview', 'Pseudo-C', 'Flow', 'Calls', 'Evidence', 'Runtime']);
+    assert.deepEqual(labels, ['Overview', 'Pseudo-C', 'Assembly', 'Flow', 'Calls', 'Evidence', 'Runtime']);
 
     setLang('ja');
     assert.equal(evidenceBadge('confirmed').textContent, '確認済み');

@@ -9,7 +9,12 @@ assert.match(evidenceUi, /analysisQueries\.evidence\(/, 'Evidence UI must consum
 assert.match(evidenceUi, /result\.page\?\.next/, 'Evidence UI must page at the producer boundary');
 assert.doesNotMatch(evidenceUi, /app\?*\.symbols|app\?*\.autoReport|runtimeEvidenceForApp|analyzeFunctionAt|rewriteProof|genericEvidenceStatus|provenanceStatus/, 'Evidence UI must not read source-specific live authorities');
 assert.doesNotMatch(evidenceUi, /confidence\s*[><=]|proof.*confirmed|rewrite.*confirmed/i, 'Evidence UI must not manufacture verdicts from confidence or proof');
-assert.match(ux, /installCanonicalProductEvidence\(window\.__app, installProductUI\(window\.__app\)\)/, 'Production bootstrap must install the canonical Evidence route after the hardened Product UI');
+// The Evidence override is installed in the hardened install's beforeStart
+// hook, which runs after the hardened routes are wrapped and before the first
+// route renders, so Evidence still wraps the hardened Product UI.
+assert.match(ux, /installProductUI\(window\.__app, \{\s*beforeStart: \(installed\) => installCanonicalProductEvidence\(window\.__app, installed\)/, 'Production bootstrap must install the canonical Evidence route after the hardened Product UI');
+const hardenedUi = await readFile(new URL('../../js/ui/product-hardened.js', import.meta.url), 'utf8');
+assert.match(hardenedUi, /wrapHardenedRoutes\(app, installed\);\s*if \(typeof beforeStart === 'function'\) beforeStart\(installed\);/, 'Evidence is installed after (outside) the hardened routes');
 
 // #4863: reaching the local render cap is not by itself evidence of incompleteness.
 assert.match(

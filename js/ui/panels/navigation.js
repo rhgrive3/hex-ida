@@ -625,7 +625,10 @@ export function showXrefs(app, target) {
   controller.signal.addEventListener('abort', () => {
     if (typeof autoRefreshCleanup === 'function') { autoRefreshCleanup(); autoRefreshCleanup = null; }
   }, { once: true });
-  const sheet = new Sheet(t('xref.title'), { onClose:() => controller.abort('xrefs-sheet-closed') });
+  // Name what the list is for: "参照元: my_puts", not a bare address.
+  let targetName = '';
+  try { targetName = app.symbols?.label?.(BigInt(target)) || app.symbols?.nameAt?.(BigInt(target)) || ''; } catch { targetName = ''; }
+  const sheet = new Sheet(`${t('xref.title')}: ${targetName || addrHex(target)}`, { onClose:() => controller.abort('xrefs-sheet-closed') });
   const status = el('div', 'hint', t('xref.scanning'));
   const results = list();
   const pageSize = 400;
@@ -651,7 +654,7 @@ export function showXrefs(app, target) {
   );
   retryBtn.hidden = true;
   const openTargetBtn = button(
-    pick('参照先アドレスを開く（コード／16進）', 'Open target address (Code / Hex)'),
+    pick('この場所を開く', 'Open this location'),
     'chip',
     () => {
       sheet.close();
@@ -702,8 +705,14 @@ export function showXrefs(app, target) {
       const siteRaw = row?.site ?? row?.addr ?? row?.address;
       let site;
       try { site = BigInt(siteRaw); } catch { continue; }
+      // functionAt answers only for functions with a proven end; the
+      // containing start is enough to name the caller ("main+0x10"), and
+      // without it most rows were bare addresses.
       const fn = app.symbols?.functionAt?.(site) ?? null;
       let callerStart = fn?.start ?? null;
+      if (callerStart == null) {
+        try { callerStart = app.symbols?.functionStartAt?.(site) ?? null; } catch { callerStart = null; }
+      }
       if (callerStart == null && row?.caller != null) {
         try { callerStart = BigInt(row.caller); } catch { callerStart = null; }
       }

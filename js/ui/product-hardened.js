@@ -1,7 +1,7 @@
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, editBookmarkNote, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
-import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner } from './registry.js';
+import { FUNCTION_TABS, EXPLORER_SCOPES, primaryNavOwner, functionTabPath } from './registry.js';
 import { h, uiButton, screen, card, emptyState, loadingState, errorState, evidenceBadge, tabs, tabPanel, updateScreenTitle, listRow, VirtualList, scrollStrip, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText } from './primitives.js';
 import { addrHex } from '../format.js';
 import { menu } from '../ui.js';
@@ -339,8 +339,6 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
         { label: text('名前を付ける', 'Rename'), action: () => showRename(app, address) },
         { label: text('メモを書く', 'Comment'), action: () => showComment(app, address) },
         { label: text('パッチ（命令の書き換え）', 'Patch instructions'), action: () => showPatches(app, address) },
-        { label: text('参照元を見る (Xrefs)', 'Show cross-references (Xrefs)'), action: () => import('../panels.js').then((panels) => panels.showXrefs?.(app, address)) },
-        { label: text('逆アセンブル', 'Disassembly'), action: () => router.navigate(`/code/${address.toString()}`) },
       ], r.left + r.width / 2, r.bottom + 4);
     },
   }));
@@ -369,7 +367,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   bindNotesSub();
   const onNotesAttached = () => { if (!overviewDisposed) { bindNotesSub(); syncLiveName(); } };
   document.addEventListener('hex:notes-attached', onNotesAttached);
-  const tabbar = tabs(FUNCTION_TABS, 'overview', (next) => router.navigate(`/function/${address.toString()}/${next}`), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
+  const tabbar = tabs(FUNCTION_TABS, 'overview', (next) => router.navigate(functionTabPath(address, next)), { panelId:'ui-function-panel', label:text('関数の表示', 'Function views') });
   placeWorkspaceTabs(s, tabbar);
   const content = tabPanel(tabbar, 'ui-workspace-content');
   content.append(loadingState(text('分類根拠を統合しています…', 'Combining classification evidence…')));
@@ -465,17 +463,7 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
         badge: unifiedStatus.badge,
       }));
       grid.append(facts.root);
-
-      const next = card(text('関連ビュー', 'Related views'));
-      for (const [dest, label] of [
-        [`/function/${address.toString()}/pseudocode`, text('疑似C', 'Pseudo-C')],
-        [`/code/${address.toString()}`, text('逆アセンブル', 'Disassembly')],
-        [`/function/${address.toString()}/flow`, text('制御フロー', 'Control flow')],
-        [`/function/${address.toString()}/calls`, text('呼び出し関係', 'Call graph')],
-        [`/function/${address.toString()}/evidence`, text('根拠', 'Evidence')],
-        [`/function/${address.toString()}/runtime`, text('実行時検証', 'Runtime verification')],
-      ]) next.body.append(listRow({ title:label, onClick:() => router.navigate(dest) }));
-      grid.append(next.root);
+      // No "related views" card: it repeated the tab bar above under other names.
       content.replaceChildren(grid);
     } catch (error) {
       if (!overviewDisposed && !localController.signal.aborted && !signal?.aborted) {
@@ -731,7 +719,7 @@ function renderCanonicalStrings(app, router, route, meta, queries) {
               import('../panels.js').then((panels) => panels.showXrefs?.(app, bigAddr));
             },
           }));
-          xrefBtn.title = text('参照元を見る (X)', 'Show cross-references (X)');
+          xrefBtn.title = text('参照元を見る', 'Show cross-references');
           const star = makeStarButton(app, bigAddr, bookmarkLabel(app, bigAddr), {
             cls: 'ui-icon-action ui-star-btn ui-row-star',
             stopPropagation: true,
@@ -803,10 +791,15 @@ export function buildCanonicalStringsCompleteNote(total, epochNote = '') {
 
 export { unmappedStringFileOffset };
 
-export function installHardenedProductUI(app) {
-  const installed = installBaseProductUI(app);
-  if (!installed?.router) return installed;
-  const router = installed.router;
+/**
+ * Route the overview, results/finding and strings screens to the canonical
+ * renderers. Called before the router starts (see installHardenedProductUI)
+ * so the first route is drawn once; called after it started, it re-renders
+ * the current route as before.
+ */
+export function wrapHardenedRoutes(app, installed) {
+  const router = installed?.router;
+  if (!router) return installed;
   const originalOnRoute = router.onRoute.bind(router);
   const queries = createProductSurfaceQueries(app);
   const appRoot = document.getElementById('app');
@@ -840,4 +833,18 @@ export function installHardenedProductUI(app) {
     if (targetOverview || targetClaims || targetStrings) router._render(current.fullPath, { replace:true, restoredState:null });
   }
   return installed;
+}
+
+/**
+ * @param {any} app
+ * @param {{ beforeStart?: (installed: any) => void }} [options] more route
+ *   overrides to install before the first render (the evidence tab).
+ */
+export function installHardenedProductUI(app, { beforeStart } = {}) {
+  return installBaseProductUI(app, {
+    beforeStart: (installed) => {
+      wrapHardenedRoutes(app, installed);
+      if (typeof beforeStart === 'function') beforeStart(installed);
+    },
+  });
 }
