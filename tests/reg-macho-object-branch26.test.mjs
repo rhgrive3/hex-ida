@@ -481,3 +481,17 @@ test('REG-OBJECT-DISPLAY: import names are symbolic and never change raw bytes o
   const branch = await ext.invoke('decompile_function', { name:'_branch_only_probe', style:'ida' });
   assert.match(branch.error, /macho-object-relocations-unapplied/);
 });
+
+test('REG-MACHO-OBJECT-BRANCH26: a missing relocation table cannot prove any local BL', async (t) => {
+  for (const remaining of [0, 1]) {
+    const { session, decompile } = await runFixture(t, 't1.o', bytes => {
+      // mach_header_64, LC_SEGMENT_64, first section_64 (__text).
+      const text = 32 + 72;
+      assert.equal(bytes.toString('ascii', text, text + 6), '__text');
+      bytes.writeUInt32LE(bytes.length - 8 * remaining, text + 56);
+    });
+    assert.match((await decompile('_greet')).error, /macho-object-relocations-unapplied/);
+    assert.equal(session.runtime.app.currentSlice().info.objectRelocationsComplete, false);
+    assert.deepEqual(Array.from(session.runtime.app.symbols.funcs), [0n, 0x8n, 0x44n]);
+  }
+});

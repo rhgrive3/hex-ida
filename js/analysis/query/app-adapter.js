@@ -1339,10 +1339,12 @@ function formatOf(app) {
 // Keep linked images and object functions without code relocations available.
 function objectFunctionRelocations(app, id) {
   const info = currentSlice(app)?.info;
-  if (info?.filetype !== 1 || !supportsArm64SemanticAnalysis(architectureOf(app))
-      || !Array.isArray(info.relocations) || info.relocations.length === 0) return null;
+  if (info?.filetype !== 1 || !supportsArm64SemanticAnalysis(architectureOf(app))) return null;
+  const incomplete = info.objectRelocationsComplete === false;
+  if (!incomplete && !info.relocations?.length) return null;
   const range = rangeFor(app, id);
   if (!range.ok) return null;
+  if (incomplete) return { info, range, relocations: [] };
   const relocations = [];
   for (const r of info.relocations) {
     if (r.address >= range.start && r.address < range.end
@@ -1353,6 +1355,30 @@ function objectFunctionRelocations(app, id) {
     }
   }
   return relocations.length ? { info, range, relocations } : null;
+}
+
+// REG-ARM64-LINKED-STACK-ARGS: register evidence cannot establish arity
+// when an incoming argument could be loaded from the caller's stack.
+// Allow an immediate private frame, direct in-frame scalar accesses and a
+// final balanced restore. Reject frame aliases and alternate SP definitions.
+export function hasOnlyLocalStackAccess(insns) {
+  let frame = 0;
+  for (let j = 0; j < insns.length; ++j) {
+    const ins = insns[j], word = ins.word >>> 0;
+    if (j === 0 && ((word & 0xffc003ff) >>> 0) === 0xd10003ff) {
+      frame = (word >>> 10) & 4095;
+      if (!frame || frame % 16) return false;
+      continue;
+    }
+    if (j === insns.length - 2 && frame && insns.at(-1)?.isReturn &&
+        word === 0x910003ff + (frame << 10)) continue;
+    if (ins.writes?.includes('sp')) return false;
+    if (!ins.reads?.includes('sp') && !ins.memory?.stack && ins.memory?.base !== 'sp') continue;
+    // Unsigned immediate scalar LDR/STR using SP, with no writeback.
+    if (!frame || (word & 0x3f0003e0) !== 0x390003e0 ||
+        (((word >>> 10) & 4095) + 1) * (1 << (word >>> 30)) > frame) return false;
+  }
+  return true;
 }
 
 export function machOObjectDecompileRequiresLink(app, id) {
@@ -1999,7 +2025,7 @@ export function createAppAnalysisQueryAdapter(app) {
       const args = m?.argRegs;
       if (m && !m.truncated && m.instructions?.[0]?.address === target &&
           m.instructions.length <= 256 && Array.isArray(args) && args.length <= 8 &&
-          args.every((reg, i) => reg === i) &&
+          args.every((reg, i) => reg === i) && hasOnlyLocalStackAccess(m.instructions) &&
           !m.instructions.some(i => i.unknownMnemonic || i.data || i.parseError)) {
         const onlyRet = m.instructions.length === 1 && m.instructions[0].word === 0xd65f03c0;
         const proto = app.symbols.functionPrototypeAt?.(target);

@@ -1180,6 +1180,13 @@ it('REG-MCP-AARCH64-ELF-PLT-NAVIGATION: opening a listed thunk decodes its four 
     assert.equal(stub.entryKind, 'linkage-thunk');
     assert.equal(byName.kind, 'linkage-thunk');
     assert.equal(byName.address, '0x103a0');
+    const resolver = await call('decompile_function', { address:'0x10370', style:'ida' });
+    assert.equal(resolver.kind, 'linkage-resolver');
+    assert.equal(resolver.representation, 'aarch64-disassembly');
+    assert.equal(resolver.linkage.byteLength, 32);
+    assert.equal(resolver.totalLines, 8);
+    assert.match(resolver.code, /^0x10370: stp x16, x30,/);
+    assert.match(resolver.code, /0x10380: br x17\n0x10384: nop\n0x10388: nop\n0x1038c: nop$/);
     assert.equal(byName.name, 'fib@plt');
     assert.equal(byName.representation, 'aarch64-disassembly');
     assert.deepEqual(byName.linkage, { linkSymbol: 'fib', gotSlot: '0x304a0', byteLength: 16 });
@@ -1484,6 +1491,8 @@ it('REG-MCP-ELF-STRING-TABLE: does not guess an ambiguous object or a wider inde
     '}',
   ].join('\n');
   assert.match(projectElfStringDisplay(code(1), { image, bytes, strings:image.strings }), /names @/);
+  const reserved = { ...image, symbols:image.symbols.map(s => s === sym ? { ...s, name:'while' } : s) };
+  assert.equal(projectElfStringDisplay(code(1), { image:reserved, bytes, strings:image.strings }), code(1));
   const ambiguous = { ...image, symbols:[...image.symbols, { ...sym, name:'alternate_names' }] };
   assert.equal(projectElfStringDisplay(code(1), { image:ambiguous, bytes, strings:image.strings }), code(1));
   const overlaps = { ...image, symbols:[...image.symbols, { ...sym, name:'tail_alias', address:tableVA + 8n, size:8n }] };
@@ -1759,10 +1768,21 @@ it('REG-ELF-REL32-STRINGS: linked display uses validated string, input and calle
     assert.doesNotMatch(choose, /0x7f, 0x45|unk_/);
     assert.match(await view('record'), /__builtin_memcpy\(.*"abcdefghijklmno", 16\)/);
     assert.match(await view('report'), /scan\("word"\)/);
+    const inferred = await call('decompile_function', { name:'_start', style:'ida' });
+    if (inferred.completeness === 'partial') assert.ok(inferred.lossReasons.includes(inferred.reason));
     assert.match(await view('_start'), /scan\(choose\(2\)\)/);
     assert.match(await view('passthrough'), /return a1;/);
     assert.doesNotMatch(await view('passthrough', 'raw'), /return a1;/);
     assert.doesNotMatch(await view('choose', 'raw'), /strings_[0-9a-f]+\[/);
+  });
+  // An extra read beyond the first NUL needs the original backing address.
+  const overread = Buffer.from(bytes);
+  assert.equal(overread.readUInt32LE(0x1a4), 0x38401509);
+  overread.writeUInt32LE(0x39400509, 0x1a4); // LDRB W9,[X8,#1], no post-increment
+  await exerciseAarch64Mcp(overread, async (_opened, call) => {
+    const report = await call('decompile_function', { name:'report', style:'ida' });
+    assert.doesNotMatch(report.code, /scan\("word"\)/);
+    assert.match(report.code, /0x[0-9a-f]+: "word"/);
   });
   const broken = Buffer.from(bytes);
   broken.writeInt32LE(0x7fffffff, 0x150);
@@ -1837,4 +1857,15 @@ it('REG-ELF-RET-LOW: a missing caller needs an exact BL, its graph edge and a un
   assert.match(apply([260n]), /return a1; .*signed low 16 bits/);
   functions.push({ start:264n, end:272n, provisional:true });
   assert.equal(apply([260n]), src);
+});
+
+it('REG-ARM64-LINKED-STACK-ARGS: exclude incoming stack loads from inferred arity', async () => {
+  const { hasOnlyLocalStackAccess } = await import('../js/analysis/query/app-adapter.js');
+  const load = { word:0xf94003e8, reads:['sp'], memory:{ stack:true } }; // LDR X8,[SP]
+  const ret = { word:0xd65f03c0, isReturn:true };
+  assert.equal(hasOnlyLocalStackAccess([load, ret]), false);
+  const sub = { word:0xd10043ff, writes:['sp'] }, add = { word:0x910043ff, writes:['sp'] };
+  assert.equal(hasOnlyLocalStackAccess([sub, load, add, ret]), true);
+  assert.equal(hasOnlyLocalStackAccess([sub, { ...load, word:0xf9400be8 }, add, ret]), false);
+  assert.equal(hasOnlyLocalStackAccess([sub, { word:0x910043e9, reads:['sp'] }, add, ret]), false);
 });

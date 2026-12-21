@@ -4309,8 +4309,11 @@ struct LoweringCtx {
             if (gate && hit) {
               // (G ? H : 0) is G && H; (G ? H : 1) is !G || H.
               if (p.fallback) gate = builder->negate_cond(gate, pc, blk);
-              return builder->make_binary(p.fallback ? CBIN_LOG_OR : CBIN_LOG_AND,
-                                          gate, hit, CType::bool_t(), pc, blk);
+              // REG-CCMP-FIXED-GP: a Boolean expression still defines a W
+              // register. Preserve that type for fixed variadic parameters.
+              auto* result = builder->make_binary(p.fallback ? CBIN_LOG_OR : CBIN_LOG_AND,
+                                                  gate, hit, CType::bool_t(), pc, blk);
+              return required_cast(CType::u(32u), result, pc, blk);
             }
           }
         }

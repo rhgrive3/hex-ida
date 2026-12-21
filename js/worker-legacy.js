@@ -1582,7 +1582,10 @@ const looksLikePrologue = Words.looksLikePrologue;
  */
 const arm64ObjectBranchRelocationCache = new WeakMap();
 function arm64ObjectBranchRelocationSites(info, region) {
-  if (info?.filetype !== 1 || info.isArm64 !== true || !info.relocations?.length) return null;
+  if (info?.filetype !== 1 || info.isArm64 !== true) return null;
+  // Any missing entry may describe a branch placeholder, even for an empty prefix.
+  if (info.objectRelocationsComplete === false) return { has: () => true };
+  if (!info.relocations?.length) return null;
   let bySection = arm64ObjectBranchRelocationCache.get(info);
   if (!bySection) {
     // REG-MACHO-OBJECT-BRANCH26: Clang leaves the B/BL field at zero for

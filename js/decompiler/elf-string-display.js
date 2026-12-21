@@ -153,6 +153,7 @@ function boundedStringTable(read, root, aliasOffset, image, bytes, lookup) {
   if (candidates.length !== 1) return null;
   const [object] = candidates;
   const { address, size, name } = object;
+  if (RESERVED_C_POSIX_GLOBAL_NAMES.has(name)) return null;
   if (address % 8n !== 0n || size < 16n || size > 64n || size % 8n !== 0n) return null;
   if (aliasesMatch && (baseVA == null ||
       aliasOffset !== address - baseVA + (baseVA & 15n))) return null;

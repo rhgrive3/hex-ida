@@ -520,17 +520,28 @@ test('REG-IR-V2-ELF-MASKED-RODATA-SIZE: exact static object backs both masked qw
     printer.replace('return v11;', 'return v4;'),
     printer.replace('v4 & 1', 'v4 & 3'),
   ]) {
-    assert.equal(backing(materializeIrV2UnkGlobals(altered, { fileBytes:fixture() }).text)?.[1], '272');
+    const rejected = materializeIrV2UnkGlobals(altered, { fileBytes:fixture() });
+    assert.equal(backing(rejected.text), null);
+    assert.ok(rejected.unresolvedUnkCount > 0);
   }
 
-  // Every negative is inspected only as generated text; no emitted C is run.
+  for (const input of [code, printer]) {
+    const stripped = materializeIrV2UnkGlobals(input, { fileBytes:fixture({ symbol:false }) });
+    assert.equal(stripped.unresolvedUnkCount, 0);
+    const [, length, contents] = backing(stripped.text);
+    assert.ok(Number(length) >= 280);
+    const raw = Uint8Array.from(contents.match(/0x[0-9a-f]{2}/g), hex => Number(hex));
+    assert.deepEqual(raw.subarray(264, 280), expected);
+  }
+  // Unsupported cases must not materialize a short backing.
   for (const opts of [
-    { symbol:false }, { programType:2 }, { programType:3 }, { programType:7 },
+    { programType:2 }, { programType:3 }, { programType:7 },
     { relocType:19 }, { elfType:3 }, { machine:62 }, { roFlags:0x802 }, { shortFile:true },
     { overlappingSymbol:true },
   ]) {
     const rejected = materializeIrV2UnkGlobals(code, { fileBytes:fixture(opts) });
-    assert.equal(backing(rejected.text)?.[1], '272', JSON.stringify(opts));
+    assert.equal(backing(rejected.text), null, JSON.stringify(opts));
+    assert.ok(rejected.unresolvedUnkCount > 0);
   }
   for (const altered of [
     code.replace('a1 & 1', 'a1 & 3'),
@@ -539,7 +550,8 @@ test('REG-IR-V2-ELF-MASKED-RODATA-SIZE: exact static object backs both masked qw
     code.replace('    return', '    if (a1) return (uint64_t)unk_1000;\n    return'),
   ]) {
     const rejected = materializeIrV2UnkGlobals(altered, { fileBytes:fixture() });
-    assert.equal(backing(rejected.text)?.[1], altered.includes('return (uint64_t)unk_1000;') ? undefined : '272');
+    assert.equal(backing(rejected.text), null);
+    assert.ok(rejected.unresolvedUnkCount > 0);
   }
   const shadow = code.replace('uint32_t a1', 'uint32_t unk_1000').replace('a1 & 1', 'unk_1000 & 1');
   assert.equal(backing(materializeIrV2UnkGlobals(shadow, { fileBytes:fixture() }).text), null);

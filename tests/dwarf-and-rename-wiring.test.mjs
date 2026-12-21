@@ -506,9 +506,9 @@ test('RET X30 DWARF witness rejects unbound and inexact parameter evidence', () 
     attributes: new Map([[0x13, attr(0x1d, 0x05)]]), // C11
   };
   const make = ({ form = 0x18, location = Uint8Array.of(0x50), bytes = 4,
-                  prototyped = true, convention = null, complete = true } = {}) => {
+                  prototyped = true, convention = null, complete = true, childrenComplete = true } = {}) => {
     const fn = {
-      offset: 10, tag: 0x2e, unit, complete: true, children: [20], parent: 1,
+      offset: 10, tag: 0x2e, unit, complete: true, childrenComplete, children: [20], parent: 1,
       attributes: new Map([
         [0x03, attr('pass', 0x08)], [0x11, attr(0x4000n, 0x01)],
         [0x12, attr(bytes, 0x06)], [0x49, localType], [0x27, attr(prototyped, 0x0c)],
@@ -532,7 +532,7 @@ test('RET X30 DWARF witness rejects unbound and inexact parameter evidence', () 
     { location: Uint8Array.of(0x50, 0x93, 2) },   // register piece
     { form: 0x22, location: 0 },                  // location-list index, not an entry binding
     { form: 0x17, location: 0 },                  // section offset
-    { bytes: 8 }, { prototyped: false }, { convention: 3 }, { complete: false },
+    { bytes: 8 }, { childrenComplete: false }, { prototyped: false }, { convention: 3 }, { complete: false },
   ]) assert.equal(make(option), undefined, JSON.stringify(option));
 });
 

@@ -1102,7 +1102,8 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
           unitComplete = false;
           continue;
         }
-        stack.pop();
+        // A complete abbreviation does not imply its child list terminated.
+        dies.get(stack.pop()).childrenComplete = true;
         continue;
       }
       if (stack.length >= maxDepth) {
@@ -1331,6 +1332,7 @@ export function parseDebugInfo(sections, budget = DEBUG_DEFAULT_BUDGET, { signal
         parent: stack.length ? stack[stack.length - 1] : null,
         unit,
         complete: dieComplete,
+        childrenComplete: !declaration.hasChildren,
         children: [],
       };
       dies.set(dieOffset, die);
@@ -2382,7 +2384,7 @@ const DWARF_IDENTITY_SCALARS = new Map([
 ]);
 
 function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
-  if (die.complete !== true || paramDie?.complete !== true ||
+  if (die.complete !== true || die.childrenComplete !== true || paramDie?.complete !== true ||
       (die.unit?.version !== 4 && die.unit?.version !== 5) ||
       die.unit?.addressSize !== 8 ||
       !attributeFlag(die, DW_AT.prototyped) || attributeFlag(die, DW_AT.declaration) ||
@@ -2450,7 +2452,7 @@ function dwarfRetX0Evidence(die, dies, lowPc, paramDie) {
 // Admit only explicit complete C LP64 GP scalars, independently checked
 // against the actual static executable and BL instruction by the consumer.
 function dwarfLinkedGpCallEvidence(die, dies, lowPc, paramDies) {
-  if (die.complete !== true || ![4, 5].includes(die.unit?.version) ||
+  if (die.complete !== true || die.childrenComplete !== true || ![4, 5].includes(die.unit?.version) ||
       die.unit?.addressSize !== 8 || lowPc <= 0n || (lowPc & 3n) !== 0n ||
       !attributeFlag(die, DW_AT.prototyped) || attributeFlag(die, DW_AT.declaration) ||
       die.attributes.has(DW_AT.abstract_origin) || die.attributes.has(DW_AT.specification) ||

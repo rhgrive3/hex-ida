@@ -534,6 +534,30 @@ async function displayCallPairs(code, lines, session, query, snapshot) {
   return source.join('\n');
 }
 
+// REG-MCP-ELF-STRING-DISPLAY: admit a unit-stride, zero-terminated
+// byte scan only. The input pointer is copied once, then X0 is overwritten.
+// The exit must return or kill the only pointer copy before any other use.
+export function isBoundedByteScan(insns) {
+  if (insns.length < 6 || insns.some(i => i.data || i.parseError || i.unknownMnemonic ||
+      i.isCall || !Number.isInteger(i.word))) return false;
+  const [copy, init, load, step, test] = insns.map(i => i.word >>> 0);
+  const pointer = copy & 31, byte = load & 31;
+  if (!pointer || !byte || byte === pointer || pointer === 31 || byte === 31 ||
+      ((copy & 0xffffffe0) >>> 0) !== 0xaa0003e0 || // MOV Xp, X0
+      (init !== 0x52800000 && init !== 0x12800000) || // MOV W0, #0 / #-1
+      load !== 0x38401400 + (pointer << 5) + byte || // LDRB Wb,[Xp],#1
+      step !== 0x11000400 || test !== 0x35ffffc0 + byte) return false; // CBNZ Wb, -8
+  const reg = 'x' + pointer;
+  let live = true;
+  for (const ins of insns.slice(5)) {
+    if (ins.word === 0xd65f03c0) return ins === insns.at(-1) && pointer !== 30;
+    if (ins.isBranch || ins.isReturn || !Array.isArray(ins.reads)) return false;
+    if (live && ins.reads.includes(reg)) return false;
+    if (((ins.word & 0x9f00001f) >>> 0) === 0x90000000 + pointer) live = false; // ADRP
+  }
+  return false;
+}
+
 // A single byte read is not a C-string consumer (REG-MCP-ELF-STRING-DISPLAY).
 // Require a direct target with one GP input and a byte-tested loop. Preserve
 // the exact source address alongside the literal in this display view.
@@ -558,11 +582,7 @@ async function stringConsumers(session, query, snapshot, lines) {
     if (++checked > 8) break;
     const m = (await query.function(snapshot, target))?.value?.model;
     if (m?.startAddress !== target || m.truncated || m.argRegs?.length !== 1 || m.argRegs[0] !== 0) continue;
-    if (m.backEdges?.some(({from,to}) => {
-      const loop = m.instructions.filter(i => i.row >= to && i.row <= from);
-      return loop.some((ins, j) => ins.mnemonic === 'ldrb' && loop.slice(j+1,j+3).some(test =>
-        /^(?:cbz|cbnz)$/.test(test.mnemonic) && ins.ops[0]?.text === test.ops[0]?.text));
-    })) names.add(name);
+    if (m.instructions?.length * 4 === fn.size && isBoundedByteScan(m.instructions)) names.add(name);
     if (names.size >= 8) break;
   }
   return names;
@@ -1511,6 +1531,8 @@ export function createMcpServer(options = {}) {
     // boundaries. Include validated PLT starts in the projection so a known
     // call to a thunk remains visible without conflating it with its body.
     const machoObject = image.format === 'macho' && image.metadata?.filetype === 1;
+    const missingRelocs = machoObject && image.sections.reduce((n, sec) =>
+      n + (sec.nreloc ?? 0), 0) !== image.relocations.length;
     const machoBranchRelocs = machoObject ? new Set(image.relocations.filter((rel) =>
       rel.type === 2 && rel.section === primaryCodeSec?.name).map((rel) => rel.address)) : null;
     const program = linkedArm64Elf && !product?.program?.unsupported ? product?.program : null;
@@ -1525,7 +1547,7 @@ export function createMcpServer(options = {}) {
         callsComplete: program?.graphCompleteness?.callsComplete === true,
         // MH_OBJECT ARM64_RELOC_BRANCH26 immediates are not final targets
         // (e.g. BL to _printf encoded with a zero/unresolved displacement).
-        skipSite: linkedArm64Elf ? (pc) => image.isDataInCode(pc) : (pc) => machoBranchRelocs?.has(pc) === true,
+        skipSite: linkedArm64Elf ? (pc) => image.isDataInCode(pc) : (pc) => missingRelocs || machoBranchRelocs?.has(pc) === true,
       }) : null;
 
     const symbolsAdapter = {
@@ -2034,27 +2056,34 @@ export function createMcpServer(options = {}) {
     // ordinary function seed. Decode its own bytes; never substitute the
     // symbol's local body or claim a statically known binding.
     const thunk = session.pltThunksByAddress.get(addr);
-    if (thunk) {
-      const length = 16;
+    // The ELF parser proves the PLT0 header, DT_PLTGOT+16 tail, padding
+    // and ordered JUMP_SLOT thunks together. Never infer PLT0 from a name.
+    const resolver = session.image.metadata?.aarch64PltResolver;
+    const isResolver = resolver?.source === 'elf-plt-structure' && resolver.address === addr;
+    if (thunk || isResolver) {
+      const length = isResolver ? 32 : 16;
+      const entryName = isResolver ? nameForAddr(session, addr) : thunk.name;
       const decoded = await withWorkerOwner(session.workers, () =>
         rt.backend.disassembleAt(addr, { architecture: 'arm64', length }));
       const listing = decoded?.instructions;
-      const expected = ['adrp', 'ldr', 'add', 'br'];
+      const expected = isResolver
+        ? ['stp', 'adrp', 'ldr', 'add', 'br', 'nop', 'nop', 'nop']
+        : ['adrp', 'ldr', 'add', 'br'];
       const fileOffset = session.image.addressToOffset(addr);
       if (!decoded?.supported || !decoded.ok || !decoded.found || !decoded.readComplete
           || fileOffset == null || toBigIntOrNull(decoded.fileOffset) !== toBigIntOrNull(fileOffset)
           || decoded.bytesConsumed !== length || !Array.isArray(listing) || listing.length !== expected.length
           || !listing.every((i, n) => i?.size === 4 && i.mnemonic === expected[n]
             && toBigIntOrNull(i.address) === addr + BigInt(4 * n))) {
-        throw new Error(`Verified linkage thunk ${thunk.name} at ${formatHex(addr)} could not be decoded.`);
+        throw new Error(`Verified linkage entry ${entryName} at ${formatHex(addr)} could not be decoded.`);
       }
       return {
         path: session.realPath,
         address: formatHex(addr),
-        name: thunk.name,
-        kind: 'linkage-thunk',
+        name: entryName,
+        kind: isResolver ? 'linkage-resolver' : 'linkage-thunk',
         representation: 'aarch64-disassembly',
-        linkage: { linkSymbol: thunk.linkSymbol, gotSlot: formatHex(thunk.gotSlot), byteLength: length },
+        linkage: isResolver ? { byteLength: length } : { linkSymbol: thunk.linkSymbol, gotSlot: formatHex(thunk.gotSlot), byteLength: length },
         style,
         idaStyleApplied: false,
         completeness: 'complete',
@@ -2136,6 +2165,13 @@ export function createMcpServer(options = {}) {
       idaStyleApplied = mcpIdaDisplayApplied(rawCode, entryDisplay, styled);
     }
 
+    // An IDA projection may recover a readable expression while the raw
+    // producer is still missing ABI evidence. Keep every producer diagnostic.
+    const lossReasons = [...new Set([
+      ...(callerEvidence ? ['arm64-caller-evidence'] : []),
+      ...(dec.status?.completeness === 'partial' && dec.status.reason ? [dec.status.reason] : []),
+      ...(Array.isArray(dec.status?.lossReasons) ? dec.status.lossReasons : []),
+    ])];
     const allLines = finalCode.split('\n');
     const truncated = allLines.length > maxLines;
     const outputCode = truncated ? allLines.slice(0, maxLines).join('\n') : finalCode;
@@ -2147,7 +2183,7 @@ export function createMcpServer(options = {}) {
       style,
       idaStyleApplied,
       completeness: callerEvidence ? 'partial' : dec.status?.completeness ?? 'complete',
-      ...(callerEvidence ? { reason:'arm64-caller-evidence' } : {}),
+      ...(lossReasons.length ? { reason:lossReasons[0], lossReasons } : {}),
       ...(dec.status?.reason === 'macho-object-symbolic-imports'
         ? { representation:'symbolic-pseudocode', reason:dec.status.reason } : {}),
       totalLines: allLines.length,

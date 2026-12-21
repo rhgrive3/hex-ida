@@ -17317,10 +17317,16 @@ export function idaStyleLines(lines, options = {}) {
       if (next !== arr) applied = true;
       return next;
     };
+    const pruneBreaks = (arr) => {
+      if (reexecutable) return arr;
+      const next = pruneDisplaySiblingBreaks(arr);
+      if (next !== arr) applied = true;
+      return next;
+    };
     const joined = segments.flatMap((seg) => seg.lines);
     const finished = reexecutable ? joined : finishTranslationUnit(joined, { ...options, _foldHelpers: foldHelpers });
     if (!foldHelpers) {
-      const finalLines = applyPtrArrayPass(reexecutable ? finished : pruneDisplaySiblingBreaks(finished));
+      const finalLines = applyPtrArrayPass(pruneBreaks(finished));
       return { lines: finalLines, applied };
     }
     const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
@@ -17349,7 +17355,7 @@ export function idaStyleLines(lines, options = {}) {
         if (!hide) out.push(segLines[k]);
       }
     }
-    const finalOut = applyPtrArrayPass(pruneDisplaySiblingBreaks(out));
+    const finalOut = applyPtrArrayPass(pruneBreaks(out));
     return { lines: finalOut, applied };
   } catch {
     return { lines: lines.slice(), applied: false };

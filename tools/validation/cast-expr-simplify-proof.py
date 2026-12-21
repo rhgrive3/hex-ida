@@ -567,7 +567,7 @@ def prove_ccmp_projection(observations):
         }[cc]
 
     leaf = r"(?:\((u?int(?:32|64)_t)\))?a([1-4])\s*(==|!=|<=|>=|<|>)\s*(?:\((u?int(?:32|64)_t)\))?a([1-4])"
-    expr_re = re.compile(rf"\s*{leaf}\s*(&&|\|\|)\s*{leaf}\s*")
+    expr_re = re.compile(rf"\s*\(uint32_t\)\({leaf}\s*(&&|\|\|)\s*{leaf}\)\s*")
     oracle = {
         0: "z", 1: "(not z)", 2: "c", 3: "(not c)",
         8: "(and c (not z))", 9: "(or (not c) z)", 10: "(= n v)",
@@ -605,7 +605,8 @@ def prove_ccmp_projection(observations):
         (f"ccmp_composition_{fallback}", f"""
 (declare-const g Bool)
 (declare-const h Bool)
-(assert (distinct (ite g h {fallback}) {projection}))
+(assert (distinct (ite (ite g h {fallback}) (_ bv1 32) (_ bv0 32))
+                  (ite {projection} (_ bv1 32) (_ bv0 32))))
 """)
         for fallback, projection in (("false", "(and g h)"), ("true", "(or (not g) h)"))
     ]

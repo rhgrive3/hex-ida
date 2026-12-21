@@ -1274,3 +1274,11 @@ test('IDA style keeps call-argument loss markers when folding a temporary', () =
       /return takes_text\("\/\* arguments unknown \*\/"\);/);
   }
 });
+
+test('REG-IDA-ELSE-BREAK: pruning alone marks a long function as changed', () => {
+  const input = ['void f(void)', '{', '    // ' + 'a'.repeat(32769),
+    '    while (1)', '    {', '        break;', '        break;', '    }', '}'].join('\n');
+  const display = idaStyleText(input, { _engine:'js', ptrArrayPass:false });
+  assert.equal(display.applied, true);
+  assert.equal(display.code.match(/break;/g)?.length, 1);
+});

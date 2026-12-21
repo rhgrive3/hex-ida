@@ -1450,6 +1450,15 @@ static bool sum_needs_signed32_assignment(Str rhs, const StrMap& types) {
       (right_cast && (left_literal || is_literal_re(left)))) {
     return true;
   }
+  // #10101: uint32_t lo=4294967290 or int64_t lo=2147483647
+  // makes even "lo + 1" require the intermediate signed conversion.
+  // Untyped or promoted narrow inputs alone do not prove a wide sum.
+  const auto changes_domain = [&](Str operand) {
+    if (!is_ident_only(operand)) return false;
+    const uint32_t info = c_int_info(types.get(operand));
+    return c_int_width(info) > 32u || (c_int_width(info) == 32u && !c_int_signed(info));
+  };
+  if (changes_domain(left) || changes_domain(right)) return true;
   Str plain{};
   if (left_cast || left_literal) plain = right;
   else if (right_cast || right_literal) plain = left;

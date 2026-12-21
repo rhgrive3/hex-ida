@@ -25,7 +25,8 @@ template <size_t N>
 std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_success = true,
                       const char* declared_return = nullptr,
                       const hex::decompiler::UserDecompileContext* ctx = nullptr,
-                      IrV2OutputIntent intent = IrV2OutputIntent::Display) {
+                      IrV2OutputIntent intent = IrV2OutputIntent::Display,
+                      const SsaCallProtoLookup* protos = nullptr) {
   hex::Arena sa, oa;
   sa.init_fixed(scratch, sizeof(scratch));
   oa.init_fixed(output, sizeof(output));
@@ -38,6 +39,15 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
   in.emit_stdint_header = true;
   in.user_ctx = ctx;
   in.output_intent = intent;
+  if (protos) {
+    in.protos = protos;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    in.callee_name = [](void*, uint64_t target, uint32_t* n) -> const char* {
+      if (target != 0x2000u) return nullptr;
+      *n = 6u;
+      return "var_gp";
+    };
+  }
   static hex::decompiler::UserDecompileContext user{};
   if (declared_return) {
     user.reset();
@@ -384,6 +394,34 @@ static std::string check_ccmp_display_conjunction() {
   has_only_boolean(projected_or, " || ");
   has_only_boolean(projected_wide, " && ");
   has_only_boolean(projected_nz, " && ");
+  // REG-CCMP-FIXED-GP: the displayed Boolean still occupies a W register.
+  const uint32_t fixed_gp[] = {0xa9bf7bfdu, 0x7100001fu, 0x7a401824u, 0x1a9f07e0u,
+                               0x940003fcu, 0xa8c17bfdu, 0xd65f03c0u};
+  hex::abi::TypeDesc arg{};
+  arg.type_name = "uint32_t";
+  arg.bits = 32u;
+  arg.bytes = 4u;
+  hex::abi::CallPrototype proto{};
+  proto.args = &arg;
+  proto.arg_count = 1u;
+  proto.has_args = true;
+  proto.variadic = true;
+  proto.fixed_param_count = 1;
+  proto.has_return = true;
+  proto.ret.type_name = "uint32_t";
+  proto.ret.bits = 32u;
+  proto.ret.bytes = 4u;
+  proto.ret.returns_value = true;
+  SsaCallProtoLookup lookup{};
+  lookup.user = &proto;
+  lookup.resolve = [](void* user, uint64_t, uint32_t, hex::abi::CallPrototype* out) -> bool {
+    *out = *static_cast<const hex::abi::CallPrototype*>(user);
+    return true;
+  };
+  const auto call = decompile(fixed_gp, "ccmp_fixed", true, nullptr, nullptr,
+                              IrV2OutputIntent::Display, &lookup);
+  has_only_boolean(call, " && ");
+  assert(call.find("var_gp(uint32_t, ...") != std::string::npos);
   for (const auto& other : {decompile(ccmn, "ccmp_add_flags"),
                             decompile(raw_sign, "ccmp_raw_signed"),
                             decompile(chained, "ccmp_chained"),

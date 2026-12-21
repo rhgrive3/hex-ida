@@ -4936,7 +4936,7 @@ export function materializeIrV2UnkGlobals(inputText, opts = {}) {
 // REG-IR-V2-ELF-MASKED-RODATA-SIZE: count both qwords of an exact linked
 // table read before sizing its backing. Leave the emitted expression alone.
 // Deliberately only recognize a stand-alone single-read function;
-// other uses of the anchor and unproved table extents retain existing behavior.
+// reject unproved indexed accesses instead of emitting a short backing.
 function maskedRodataReadEnd(text, ident, base, fileBytes, elfInfo, loadSegs) {
   if (!elfInfo || !loadSegs || (base & 4095n) !== 0n) return 0;
   const fn = /^\s*(?:#include[ \t]+<stdint\.h>[ \t]*\n\s*)?(?:u?int64_t|uintptr_t)\s+[A-Za-z_]\w*\s*\(\s*(?<paramType>u?int(?:8|16|32|64)_t)\s+(?<arg>[A-Za-z_]\w*)\s*\)\s*\{(?<body>[^{}]*)\}\s*$/.exec(text)?.groups;
@@ -5008,7 +5008,9 @@ function maskedRodataReadEnd(text, ident, base, fileBytes, elfInfo, loadSegs) {
       namesTable = true;
     }
   }
-  return namesTable ? Number(offset + 16n) : 0;
+  // The bytes are proved by the read-only mapping and the index bound.
+  // A stripped ELF need not retain an object name to back those bytes.
+  return Number(offset + 16n);
 }
 
 function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readBytes } = {}) {
@@ -5302,6 +5304,13 @@ function materializeIrV2UnkGlobalsCore(inputText, { fileBytes, sections, readByt
     if (new RegExp(`\\b${ident}\\s*(?:\\[|=)`).test(text)) continue;
 
     const maskedEnd = unkMap.size === 1 ? maskedRodataReadEnd(text, ident, pageVa, fileBytes, elfInfo, loadSegs) : 0;
+    // A constant prefix alone cannot bound the following scaled index.
+    // Fail closed for both printer forms when the proof above did not apply.
+    if (!maskedEnd && new RegExp('\\b' + ident +
+        '\\s*\\+\\s*(?:0x[\\da-fA-F]+|\\d+)\\s*\\+\\s*(?:8ULL\\s*\\*|\\(\\(uint64_t\\)\\()').test(text)) {
+      unresolvedUnkCount++;
+      continue;
+    }
     let maxExactNeeded = Math.max(1, maskedEnd);
     let maxConstNeeded = Math.max(64, maskedEnd);
     let hasDynamicAccess = false;
