@@ -1189,6 +1189,19 @@ struct LoweringCtx {
     // C signed overflow and the promotions of uint8_t/uint16_t must not
     // change the modulo-2^width result observed by NZCV.
     auto flag_arith = [&](CBinaryOp op, bool want_signed) -> CExpr* {
+      // REG-SELECT-SHIFT: CMN W with UINT32_MAX + 1 must test zero.
+      // Force unsigned word arithmetic before removing the wider casts.
+      // Smaller types still promote to int, so retain their truncation.
+      // See test_arm64_select_roundtrip_native and cast-expr-simplify-proof.py.
+      if (display_abi_gaps && cmp_w == 32u && !is_fp_cmp) {
+        const CType word = CType::u(32u);
+        CExpr* a = required_cast(word, integer_register_bits(lhs, addr, blk), addr, blk);
+        CExpr* b = integer_register_bits(rhs, addr, blk);
+        if (!b || b->kind != CEXPR_CONST_INT || b->int_val > 0x7fffffffULL)
+          b = required_cast(word, b, addr, blk);
+        CExpr* value = builder->make_binary(op, a, b, word, addr, blk);
+        return want_signed ? required_cast(CType::i(32u), value, addr, blk) : value;
+      }
       CExpr* a = required_cast(CType::u(64u), coerce_cmp(lhs, false), addr, blk);
       CExpr* b = required_cast(CType::u(64u), coerce_cmp(rhs, false), addr, blk);
       CExpr* value = builder->make_binary(op, a, b, CType::u(64u), addr, blk);
@@ -4027,7 +4040,11 @@ struct LoweringCtx {
         // directly to a narrower integer is UB and rejected by
         // -Werror=pointer-to-int-cast (PR #10014 review: LSR/ASR W of a
         // shared X0 address).
-        CExpr* lhs = builder->make_cast(
+        // REG-SELECT-SHIFT (test_arm64_select_roundtrip_native): CSEL X
+        // followed by ASR of -2 by 1 must give -1, not INT64_MAX. The
+        // printed arms can be unsigned hex, or plain int (5 << 40 is UB).
+        // Elide only on an exact C type match, never on the IR annotation.
+        CExpr* lhs = required_cast(
             operand_ty, integer_register_bits(build_val_expr(ins.src0, depth + 1u), pc, blk), pc, blk);
         CExpr* rhs = build_val_expr(ins.src1, depth + 1u);
         const uint64_t shift_mask = static_cast<uint64_t>(bits - 1u);
@@ -4035,11 +4052,20 @@ struct LoweringCtx {
         if (rhs_id != kNoVal && rhs_id < inst_count && insts[rhs_id].op == OP_CONST) {
           rhs = builder->make_const_int(insts[rhs_id].imm & shift_mask, CType::u(32u), false, false, pc, blk);
         } else {
-          CExpr* rhs_u = builder->make_cast(CType::u(32u), rhs, pc, blk);
-          rhs = builder->make_binary(
-              CBIN_BIT_AND, rhs_u,
-              builder->make_const_int(shift_mask, CType::u(32u), false, false, pc, blk),
-              CType::u(32u), pc, blk);
+          // REG-SELECT-SHIFT: DEC_SHIFTV already masks the count in SSA.
+          // Only a visible AND with the exact mask proves the bound here.
+          // A different mask (e.g. 63 for LSL W) still needs truncation.
+          // See cast-expr-simplify-proof.py and test_arm64_select_roundtrip_native.
+          const bool masked = display_abi_gaps && (bits == 32u || bits == 64u) &&
+              rhs && rhs->kind == CEXPR_BINARY && rhs->op == CBIN_BIT_AND &&
+              rhs->rhs && rhs->rhs->kind == CEXPR_CONST_INT && rhs->rhs->int_val == shift_mask;
+          if (!masked) {
+            CExpr* rhs_u = builder->make_cast(CType::u(32u), rhs, pc, blk);
+            rhs = builder->make_binary(
+                CBIN_BIT_AND, rhs_u,
+                builder->make_const_int(shift_mask, CType::u(32u), false, false, pc, blk),
+                CType::u(32u), pc, blk);
+          }
         }
         CExpr* shifted = builder->make_binary(ins.op == OP_SHL ? CBIN_SHL : CBIN_SHR,
                                               lhs, rhs, operand_ty, pc, blk);
@@ -4381,6 +4407,19 @@ struct LoweringCtx {
               f_expr = required_cast(wide, f_norm, pc, blk);
             }
           }
+        }
+        // REG-SELECT-SHIFT: CSET W,LO is (uint32_t)(a < b). Keep the W
+        // conversion for a following LSL by 31. Invert only a folded integer
+        // comparison: ordered FP predicates are not complements for NaN.
+        // Proof and execution: cast-expr-simplify-proof.py, test_arm64_select_roundtrip_native.
+        if (display_abi_gaps && gp_w32_sel && select_cmps &&
+            select_cmps->get(idx).op != CMP_NONE && select_cmps->get(idx).flag_inst < inst_count &&
+            insts[select_cmps->get(idx).flag_inst].op != OP_FP_CMP &&
+            cond && cond->kind == CEXPR_COMPARE &&
+            t_expr && f_expr && t_expr->kind == CEXPR_CONST_INT && f_expr->kind == CEXPR_CONST_INT &&
+            t_expr->int_val <= 1u && f_expr->int_val == 1u - t_expr->int_val) {
+          if (!t_expr->int_val) cond = builder->negate_cond(cond, pc, blk);
+          return required_cast(CType::u(32u), cond, pc, blk);
         }
         const CType sel_ty = gp_w32_sel ? CType::u(32u) : ty;
         if (!scalar_fp_sel && !gp_w32_sel) {
@@ -6264,7 +6303,22 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
     } else if (ins.op == OP_CALL_CLOBBER) {
       if (ins.subop == CLOBBER_KEEP_LO64) bump_use(ins.src1);
     } else {
-      bump_use(ins.src0);
+      // REG-SELECT-SHIFT: (a > b) - (a < b) shares CMP. A folded
+      // select reads the operands, not packed NZCV. Count actual reads
+      // for direct GP parameters only. Numeric readers still need flags.
+      // See test_arm64_select_roundtrip_native and test_ir_c_semantics_native.
+      const auto& cmp = select_cmps->get(i);
+      if (config.display_abi_gaps && ins.op == OP_SELECT && cmp.op != CMP_NONE &&
+          !cmp.is_const && cmp.flag_inst == ins.src0 && ins.src0 < i &&
+          input.insts[ins.src0].op == OP_FLAG_SUB &&
+          cmp.lhs < ins.src0 && cmp.rhs < ins.src0 &&
+          input.insts[cmp.lhs].op == OP_PARAM && input.insts[cmp.rhs].op == OP_PARAM &&
+          input.insts[cmp.lhs].reg_class == REG_CLASS_GP && input.insts[cmp.rhs].reg_class == REG_CLASS_GP) {
+        bump_use(cmp.lhs);
+        bump_use(cmp.rhs);
+      } else {
+        bump_use(ins.src0);
+      }
       bump_use(ins.src1);
       bump_use(ins.src2);
       if (input.phi_args && ins.phi_cnt > 0u) {
@@ -11959,7 +12013,9 @@ IrCBackendResult run_ir_c_backend(hex::Arena& out_arena,
   scfg.block_count = total_blocks;
   scfg.entry_block = effective_entry_block;
 
-  res.structurer = structure_cfg(builder, scfg, config.structurer);
+  auto structure_options = config.structurer;
+  structure_options.compact_display = config.display_abi_gaps;
+  res.structurer = structure_cfg(builder, scfg, structure_options);
   if (builder.oom() || !res.structurer.ok) {
     res.arena_oom = builder.oom() || (res.structurer.degrade_reason == STRUCT_DEGRADE_ARENA_OOM);
     res.arena_bytes_used = out_arena.used() - arena_start;

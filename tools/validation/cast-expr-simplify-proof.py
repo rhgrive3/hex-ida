@@ -309,7 +309,10 @@ static void probe_neg_offset() {
 // REG-ADDS-W-GE: run the real expression builder and C printer.
 static void probe_adds() {
   static uint8_t out[262144], scratch[262144];
-  for (unsigned cc = 10; cc <= 11; ++cc) {
+  struct FlagCase { IrOp op; unsigned cc; };
+  const FlagCase cases[] = {{OP_FLAG_ADD, 10}, {OP_FLAG_ADD, 11}, {OP_FLAG_ADD, 0},
+                            {OP_FLAG_ADD, 2}, {OP_FLAG_SUB, 4}, {OP_FLAG_TST, 1}};
+  for (auto [op, cc] : cases) {
     hex::Arena oa, sa;
     oa.init_fixed(out, sizeof(out)); sa.init_fixed(scratch, sizeof(scratch));
     IrInst ins[8]{};
@@ -318,7 +321,7 @@ static void probe_adds() {
       ins[i].op = OP_PARAM; ins[i].reg_class = REG_CLASS_GP;
       ins[i].slot = i; ins[i].width = 64; ins[i].pc = 0x1000 + i*4;
     }
-    ins[4].op = OP_FLAG_ADD; ins[4].reg_class = REG_CLASS_FLAGS;
+    ins[4].op = op; ins[4].reg_class = REG_CLASS_FLAGS;
     ins[4].width = 32; ins[4].src0 = 0; ins[4].src1 = 1;
     ins[5] = ins[3]; ins[5].op = OP_SELECT; ins[5].src0 = 4;
     ins[5].src1 = 2; ins[5].src2 = 3; ins[5].subop = cc;
@@ -334,7 +337,7 @@ static void probe_adds() {
     const char* ret = r.ok && r.printed.ok ? strstr(r.printed.text, "return ") : nullptr;
     const char* end = ret ? strchr(ret, ';') : nullptr;
     if (!end) { fprintf(stderr, "ADDS output missing"); return; }
-    printf("ADDS %u | %.*s\n", cc, (int)(end-ret-7), ret+7);
+    printf("%s %u | %.*s\n", cc >= 10 ? "ADDS" : "WORD", cc, (int)(end-ret-7), ret+7);
   }
 }
 
@@ -402,7 +405,57 @@ static void probe_ccmp_cset() {
   }
 }
 
+// REG-SELECT-SHIFT: exercise both actual output modes. Include mismatched
+// count masks and non-Boolean arms so over-broad matchers fail the probe.
+static void probe_select_shift() {
+  static uint8_t out[262144], scratch[262144];
+  const IrOp ops[] = {OP_SHL, OP_LSR, OP_ASR};
+  const uint8_t conditions[] = {0, 1, 2, 3, 8, 9, 10, 11, 12, 13};
+  for (unsigned display = 0; display <= 1; ++display)
+  for (unsigned w = 32; w <= 64; w += 32)
+  for (unsigned mask = 31; mask <= 63; mask += 32)
+  for (unsigned op = 0; op < 3; ++op)
+  for (unsigned arm = 0; arm < 3; ++arm)
+  for (uint8_t cc : conditions) {
+    hex::Arena oa, sa;
+    oa.init_fixed(out, sizeof(out)); sa.init_fixed(scratch, sizeof(scratch));
+    IrInst ins[12]{};
+    for (unsigned i = 0; i < 10; ++i) {
+      ins[i].src0 = ins[i].src1 = ins[i].src2 = ins[i].mem_token = kNoVal;
+      ins[i].op = OP_PARAM; ins[i].reg_class = REG_CLASS_GP;
+      ins[i].slot = i; ins[i].width = i < 3 ? 64 : w; ins[i].pc = 0x1000 + i*4;
+    }
+    ins[3].op = OP_FLAG_SUB; ins[3].reg_class = REG_CLASS_FLAGS;
+    ins[3].src0 = 0; ins[3].src1 = 1;
+    ins[4].op = ins[5].op = ins[7].op = OP_CONST;
+    ins[4].imm = arm == 2 ? 5 : arm;
+    ins[5].imm = arm == 2 ? 2 : 1 - arm;
+    ins[6].op = OP_SELECT; ins[6].src0 = 3; ins[6].subop = cc;
+    ins[6].src1 = 4; ins[6].src2 = 5;
+    ins[7].imm = mask;
+    ins[8].op = OP_AND; ins[8].src0 = 2; ins[8].src1 = 7;
+    ins[9].op = ops[op]; ins[9].src0 = 6; ins[9].src1 = 8;
+    uint32_t count = 10;
+    BlockTerm t{}; t.op = TERM_RET; t.val = 9; t.pc = 0x1040;
+    const uint64_t addr = 0x1000;
+    IrCBackendInput it{};
+    it.insts = ins; it.io_inst_count = &count; it.inst_cap = 12;
+    it.block_terms = &t; it.block_count = 1; it.block_addrs = &addr;
+    IrCBackendConfig cfg{}; cfg.display_abi_gaps = display; cfg.ret_type = CType::u(w);
+    cfg.printer.emit_function_header = true; cfg.printer.elide_redundant_casts = true;
+    const auto r = run_ir_c_backend(oa, sa, it, cfg);
+    const char* params = r.ok && r.printed.ok ? strstr(r.printed.text,
+        "uint64_t a1, uint64_t a2, uint64_t a3)") : nullptr;
+    const char* ret = params ? strstr(params, "return ") : nullptr;
+    const char* end = ret ? strchr(ret, ';') : nullptr;
+    if (!end) { fprintf(stderr, "select/shift missing: %s", r.printed.text); return; }
+    printf("SHIFT %u %u %u %u %u %u | %.*s\n", display, w, mask, op, arm, cc,
+           (int)(end-ret-7), ret+7);
+  }
+}
+
 int main() {
+  probe_select_shift();
   probe_adds();
   probe_ccmp_cset();
   probe_cast_collapse();
@@ -504,6 +557,8 @@ def run_production_probe() -> tuple[
     sext_obs: list[tuple[int, int, int, bool, int]] = []
     negoff_obs: list[tuple[int, str, int, str]] = []
 
+    prove_word_flags([line for line in run.stdout.splitlines() if line.startswith("WORD ")])
+    prove_select_shift([line for line in run.stdout.splitlines() if line.startswith("SHIFT ")])
     prove_adds_projection([line for line in run.stdout.splitlines() if line.startswith("ADDS ")])
     ccmp_obs = []
     for line in run.stdout.splitlines():
@@ -523,6 +578,90 @@ def run_production_probe() -> tuple[
             negoff_obs.append((int(parts[1]), parts[2], int(parts[3]), expr.strip()))
 
     return cast_obs, sext_obs, negoff_obs, ccmp_obs
+
+
+def prove_word_flags(lines):
+    # Match the typed C operands before proving that every bit of the word
+    # agrees, including the sign bit, zero test and wrap used for carry.
+    if lines != [
+        "WORD 0 | (uint32_t)a1 + (uint32_t)a2 == 0 ? a3 : a4",
+        "WORD 2 | (uint32_t)a1 + (uint32_t)a2 < (uint32_t)a1 ? a3 : a4",
+        "WORD 4 | (int32_t)((uint32_t)a1 - (uint32_t)a2) < 0 ? a3 : a4",
+        "WORD 1 | ((uint32_t)a1 & (uint32_t)a2) != 0 ? a3 : a4",
+    ]:
+        raise AssertionError(f"Unexpected word flag projections: {lines}")
+    checks = [(op, f"""
+(declare-const a (_ BitVec 32))
+(declare-const b (_ BitVec 32))
+(assert (distinct ({op} a b)
+  ((_ extract 31 0) ({op} ((_ zero_extend 32) a) ((_ zero_extend 32) b)))))
+""") for op in ("bvadd", "bvsub", "bvand")]
+    for (label, _), verdict in zip(checks, run_z3_batch(checks), strict=True):
+        if verdict != "unsat":
+            raise AssertionError(f"{label}: {verdict}")
+
+
+def prove_select_shift(lines):
+    # Check the emitted C, including the actual integer promotions. The SUB
+    # comparisons themselves are proved against NZCV in prove_ccmp_projection.
+    ops = {0: "==", 1: "!=", 2: ">=", 3: "<", 8: ">", 9: "<=",
+           10: ">=", 11: "<", 12: ">", 13: "<="}
+    expected = {(display, w, mask, op, arm, cc)
+                for display in (0, 1) for w in (32, 64) for mask in (31, 63)
+                for op in range(3) for arm in range(3) for cc in ops}
+    for line in lines:
+        key, text = line.split(" | ", 1)
+        case = tuple(map(int, key.split()[1:]))
+        if case not in expected:
+            raise AssertionError(f"Unexpected select/shift witness {case}")
+        expected.remove(case)
+        display, w, mask, op, arm, cc = case
+        direct = display and w == 32 and arm < 2
+        cast = f"(int{w}_t)" if cc >= 10 else "(uint32_t)" if w == 32 else ""
+        cmp = ops[cc ^ int(direct and arm == 0)]
+        pred = f"{cast}a1 {cmp} {cast}a2"
+        if not direct:
+            pred += (" ? 0 : 1", " ? 1 : 0", " ? 5 : 2")[arm]
+        left = f"(int{w}_t)" if op == 2 else f"(uint{w}_t)"
+        if direct and op == 2:
+            left = ""  # A comparison already returns signed int.
+        count = f"(uint32_t)a3 & {mask}" if w == 32 else f"a3 & {mask}"
+        if not display or mask != w - 1:
+            if w == 64:
+                count = f"(uint32_t)({count})"
+            count += f" & {w - 1}"
+        result = f"{left}({pred}) {'<<' if op == 0 else '>>'} ({count})"
+        if op == 2 and w == 32:
+            result = f"(uint32_t)({result})"
+        if text != result:
+            raise AssertionError(f"select/shift {case}: {text} != {result}")
+    if expected:
+        raise AssertionError(f"Missing {len(expected)} select/shift witnesses")
+
+    checks = []
+    for w in (32, 64):
+        # The outer uint32_t count conversion and mask are redundant
+        # exactly on an already bounded count. Check all source bits.
+        for shift in ("bvshl", "bvlshr", "bvashr"):
+            checks.append((f"{shift}_{w}", f"""
+(declare-const x (_ BitVec {w}))
+(declare-const s (_ BitVec 64))
+(define-fun k () (_ BitVec {w}) (bvand ((_ extract {w-1} 0) s) (_ bv{w-1} {w})))
+(define-fun old () (_ BitVec {w})
+  ((_ zero_extend {w-32}) (bvand ((_ extract 31 0) k) (_ bv{w-1} 32))))
+(assert (or (bvuge k (_ bv{w} {w})) (distinct ({shift} x k) ({shift} x old))))
+"""))
+    for t in (0, 1):
+        pred = "c" if t else "(not c)"
+        checks.append((f"select_{t}", f"""
+(declare-const c Bool)
+(assert (distinct (ite c (_ bv{t} 32) (_ bv{1-t} 32))
+                  (ite {pred} (_ bv1 32) (_ bv0 32))))
+"""))
+    for (label, _), verdict in zip(checks, run_z3_batch(checks), strict=True):
+        if verdict != "unsat":
+            raise AssertionError(f"{label}: {verdict}")
+    print(f"Select/shift: {len(lines)} production witnesses, {len(checks)} whole-domain UNSAT")
 
 
 def prove_adds_projection(lines):

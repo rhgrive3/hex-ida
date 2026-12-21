@@ -43,6 +43,7 @@ struct StructurerOptions {
   uint32_t max_recursion_depth = 64u;
   bool enable_for_recovery = true;
   bool enable_switch_recovery = true;
+  bool compact_display = false;
 };
 
 enum StructurerDegradeReason : uint8_t {

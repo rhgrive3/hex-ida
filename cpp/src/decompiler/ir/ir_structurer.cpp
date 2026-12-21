@@ -904,7 +904,7 @@ class CfgStructurer {
                           lp.exit_block,
                           static_cast<int32_t>(lp.header),
                           depth + 1u,
-                          body_stmts)) {
+                          body_stmts, nullptr, opts_.compact_display)) {
       return false;
     }
     CStmt* body_blk = builder_.make_block(body_stmts.data(),
@@ -1124,7 +1124,8 @@ class CfgStructurer {
                         int32_t skip_loop_header,
                         uint32_t depth,
                         hex::Vec<CStmt*>& out,
-                        EmptyBreakPath* empty_path = nullptr) {
+                        EmptyBreakPath* empty_path = nullptr,
+                        bool ends_at_header = false) {
     int32_t empty_start = -1;
     if (depth >= opts_.max_recursion_depth) {
       abort_reason_ = STRUCT_DEGRADE_RECURSION_DEPTH;
@@ -1222,6 +1223,10 @@ class CfgStructurer {
         }
         if (nxt == stop_block) return true;
         if (loop_header >= 0 && nxt == loop_header) {
+          // REG-SELECT-SHIFT: the final PHI copies of count_bits already
+          // fall through to the while test. A nested arm may skip following
+          // statements, so it must retain its continue (roundtrip test).
+          if (ends_at_header) return true;
           CStmt* cont = builder_.make_continue(effective_term_addr(blk), blk.id);
           if (!cont || !out.push_back(cont)) return false;
           ++stats_.num_continue;
@@ -1459,6 +1464,7 @@ class CfgStructurer {
     bool absorbed;
     bool needs_label;
     bool while_test;
+    bool guard_chain;
   };
 
   struct LayoutScope {
@@ -1513,17 +1519,40 @@ class CfgStructurer {
         plan.guard_second = second;
         plan.next = layout[second].next;
         layout[first].absorbed = layout[second].absorbed = true;
+      } else if (opts_.compact_display) {
+        // REG-GUARD-CHAIN (test_ir_structure_equivalence_native): in
+        // 0 -> {1,3}, 1 -> 2 -> 3, guard both statements and fall through
+        // to 3. An external edge into 2 would invalidate that layout.
+        uint32_t prev = block;
+        uint32_t cur = first;
+        while (cur != other && cur != kNoVertex && cfg_.blocks[cur].term_op == TERM_BR &&
+               layout_guard_arm(layout, prev, cur, layout[cur].next)) {
+          prev = cur;
+          cur = layout[cur].next;
+        }
+        if (cur != other) continue;
+        plan.guard_first = first;
+        plan.guard_chain = true;
+        plan.next = other;
+        for (cur = first; cur != other; cur = layout[cur].next) layout[cur].absorbed = true;
       }
     }
   }
 
-  bool emit_layout_guard(const LayoutBlock& plan, const StructurerBlock& blk, hex::Vec<CStmt*>& out) {
+  bool emit_layout_guard(const LayoutBlock* layout, const LayoutBlock& plan,
+                         const StructurerBlock& blk, hex::Vec<CStmt*>& out) {
     const uint64_t pc = effective_term_addr(blk);
     const auto arm_body = [&](uint32_t block) -> CStmt* {
       if (block == kNoVertex) return nullptr;
       const StructurerBlock& arm = cfg_.blocks[block];
       hex::Vec<CStmt*> stmts(arena_);
-      if (!emit_block_stmts(arm, stmts) || !emit_block_return_if_needed(arm, stmts)) return nullptr;
+      if (plan.guard_chain) {
+        for (uint32_t i = block; i != plan.next; i = layout[i].next) {
+          if (!emit_block_stmts(cfg_.blocks[i], stmts)) return nullptr;
+        }
+      } else if (!emit_block_stmts(arm, stmts) || !emit_block_return_if_needed(arm, stmts)) {
+        return nullptr;
+      }
       return builder_.make_block(stmts.data(), static_cast<uint32_t>(stmts.size()), arm.addr, arm.id);
     };
     CStmt* first = arm_body(plan.guard_first);
@@ -1586,7 +1615,7 @@ class CfgStructurer {
     const StructurerBlock& blk = cfg_.blocks[block];
     const uint64_t pc = effective_term_addr(blk);
     if (!emit_block_stmts(blk, out)) return false;
-    if (layout[block].guard_first != kNoVertex) return emit_layout_guard(layout[block], blk, out);
+    if (layout[block].guard_first != kNoVertex) return emit_layout_guard(layout, layout[block], blk, out);
     const auto edge = [&](int32_t dst, bool in_switch = false) {
       return emit_layout_transfer(layout_transfer(layout, scopes, block, dst, in_switch), dst, blk);
     };

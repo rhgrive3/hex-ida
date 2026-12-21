@@ -90,3 +90,24 @@ forms while retaining the original 891-case digest. The main-engine test
 in `tests/expr-magic-division-evicted.test.mjs` follows both halves from
 input through vector storage and extraction. The solver above also checks
 64-bit EXT and byte-zero insertion with an arbitrary prior destination.
+
+### REG-SELECT-SHIFT
+
+AArch64 variable shifts require a left operand of the instruction width,
+unsigned for LSL/LSR and signed for ASR. The C conditional operator can
+produce a different type from the recovered register. In both output modes,
+the shift conversion must survive unless the printer proves an exact match.
+
+The cast/expression probe checks 720 emitted expressions across both modes,
+two word widths, three shifts, ten integer comparisons, three arm pairs
+and two count masks. It includes mismatched masks and non-Boolean arms.
+Z3 checks both Boolean polarities, the count bound and mask identity for
+each shift, and the low word of unsigned addition, subtraction and AND.
+The display simplifications use the same word arithmetic for flag tests.
+These checks cover the stated rules, not arbitrary C expressions.
+
+The registered native test `test_arm64_select_roundtrip_native.cpp` compiles
+C and C++ to AArch64 with Clang 18, extracts the code with llvm-objcopy or
+aarch64-linux-gnu-objcopy, and runs the emitted C with UBSan against
+native builds of the original source. The structurer trace oracle runs
+both layouts and checks single-entry guard chains and shared entries.
