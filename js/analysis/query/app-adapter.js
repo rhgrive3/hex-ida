@@ -1359,24 +1359,38 @@ function objectFunctionRelocations(app, id) {
 
 // REG-ARM64-LINKED-STACK-ARGS: register evidence cannot establish arity
 // when an incoming argument could be loaded from the caller's stack.
-// Allow an immediate private frame, direct in-frame scalar accesses and a
-// final balanced restore. Reject frame aliases and alternate SP definitions.
+// A fixed private frame may be addressed by SP or the canonical saved
+// X29. Account for every byte, including the width of scalar FP spills.
 export function hasOnlyLocalStackAccess(insns) {
-  let frame = 0;
+  const head = insns[0]?.word >>> 0;
+  const frame = ((head & 0xffc003ff) >>> 0) === 0xd10003ff ? (head >>> 10) & 4095 : 0;
+  if (frame && (frame % 16 || !insns.at(-1)?.isReturn ||
+      insns.at(-2)?.word !== 0x910003ff + (frame << 10))) return false;
+  const fp = frame - 16;
+  const savedPair = fp >= 0 && fp <= 504 &&
+    insns[1]?.word === 0xa9007bfd + ((fp / 8) << 15) &&
+    insns[2]?.word === 0x910003fd + (fp << 10) &&
+    insns.at(-3)?.word === 0xa9407bfd + ((fp / 8) << 15);
   for (let j = 0; j < insns.length; ++j) {
     const ins = insns[j], word = ins.word >>> 0;
-    if (j === 0 && ((word & 0xffc003ff) >>> 0) === 0xd10003ff) {
-      frame = (word >>> 10) & 4095;
-      if (!frame || frame % 16) return false;
-      continue;
-    }
-    if (j === insns.length - 2 && frame && insns.at(-1)?.isReturn &&
-        word === 0x910003ff + (frame << 10)) continue;
-    if (ins.writes?.includes('sp')) return false;
-    if (!ins.reads?.includes('sp') && !ins.memory?.stack && ins.memory?.base !== 'sp') continue;
-    // Unsigned immediate scalar LDR/STR using SP, with no writeback.
-    if (!frame || (word & 0x3f0003e0) !== 0x390003e0 ||
-        (((word >>> 10) & 4095) + 1) * (1 << (word >>> 30)) > frame) return false;
+    if (frame && (j === 0 || j === insns.length - 2)) continue;
+    if (savedPair && (j === 1 || j === 2 || j === insns.length - 3)) continue;
+    if (ins.writes?.some(r => r === 'sp' || r === 'x29')) return false;
+    const usesFp = ins.reads?.includes('x29') || ins.memory?.base === 'x29';
+    if (!usesFp && !ins.reads?.includes('sp') && !ins.memory?.stack && ins.memory?.base !== 'sp') continue;
+    if (!frame || (usesFp && !savedPair)) return false;
+    const base = (word >>> 5) & 31;
+    if (base !== (usesFp ? 29 : 31)) return false;
+    // Exclude Q accesses (size == 0, opc >= 2), register offsets, and
+    // writeback. The offset of LDUR/STUR is a signed nine-bit byte count.
+    if ((word & 0x04800000) === 0x04800000) return false;
+    const size = 1 << (word >>> 30);
+    let offset;
+    if ((word & 0x3b000000) === 0x39000000) offset = ((word >>> 10) & 4095) * size;
+    else if ((word & 0x3b200c00) === 0x38000000) offset = (word << 11) >> 23;
+    else return false;
+    if (usesFp) offset += fp;
+    if (offset < 0 || offset + size > (savedPair ? fp : frame)) return false;
   }
   return true;
 }

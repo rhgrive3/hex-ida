@@ -1036,7 +1036,8 @@ export function buildValues(model, opts) {
         }
         emit(dst, un(vectorBits ? 'uxt64' : w === 32 ? 'bitcast_f32_u32' : 'bitcast_f64_u64',
           valueOf(srcOp, row, w)));
-      } else if (isFpOrVecDst && isGpSrc && !join &&
+      } else if (dstOp?.k === 'elem' && dstOp.size === 'b' && dstOp.index === 0 &&
+                 isGpSrc && !join &&
                  (insn.word & 0xfffffc00) === 0x4e011c00 &&
                  (insns[i - 1]?.word & 0xffffffe0) === 0x6f00e400 &&
                  (insns[i - 1].word & 31) === (insn.word & 31)) {

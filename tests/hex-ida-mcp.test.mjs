@@ -1908,3 +1908,18 @@ it('REG-DWARF-SCALAR-ADDRX: bind signed storage only at the proven linked addres
     });
   }
 });
+
+it('REG-ARM64-LINKED-STACK-ARGS: bound FP spills and signed X29 displacements within the private frame', async () => {
+  const { hasOnlyLocalStackAccess } = await import('../js/analysis/query/app-adapter.js');
+  const ret = { word:0xd65f03c0, isReturn:true };
+  const local = word => [{ word:0xd10043ff }, { word, reads:['sp'] }, { word:0x910043ff }, ret];
+  assert.equal(hasOnlyLocalStackAccess(local(0xbd400fe0)), true); // LDR S0,[SP,#12]
+  assert.equal(hasOnlyLocalStackAccess(local(0xbd4013e0)), false); // first byte beyond frame
+  assert.equal(hasOnlyLocalStackAccess(local(0x3dc007e0)), false); // Q load at +16
+  const saved = word => [{ word:0xd100c3ff }, { word:0xa9027bfd }, { word:0x910083fd },
+    { word, reads:['x29'] }, { word:0xa9427bfd }, { word:0x9100c3ff }, ret];
+  assert.equal(hasOnlyLocalStackAccess(saved(0xb85f83a8)), true); // LDUR W8,[X29,#-8]
+  assert.equal(hasOnlyLocalStackAccess(saved(0xb84103a8)), false); // caller's SP
+  assert.equal(hasOnlyLocalStackAccess(saved(0xb85fe3a8)), false); // overlaps saved X29
+  assert.equal(hasOnlyLocalStackAccess(saved(0xb85df3a8)), false); // below SP
+});

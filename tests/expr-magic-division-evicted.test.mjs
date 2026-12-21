@@ -835,3 +835,12 @@ test('REG-ARM64-VECTOR-BYTES: ADDS loop tests the updated counter only once', ()
   assert.doesNotMatch(code, /double|\(x10 \+ 8\) != 0/);
   assert.match(code, /x10\)? != 0/);
 });
+
+test('REG-ARM64-VECTOR-BYTES: MOV to byte zero after MOVI retains only eight bits', () => {
+  const model = modelOf(['movi v0.2d, #0', 'mov v0.b[0], w9', 'eor v0.8b, v1.8b, v0.8b',
+    'fmov x0, d0', 'ret']);
+  const words = [0x6f00e400, 0x4e011d20, 0x2e201c20, 0x9e660000, 0xd65f03c0];
+  model.instructions.forEach((i, n) => { i.word = words[n]; });
+  const insert = render(buildValues(model).defs.get(1).v0);
+  assert.match(insert, /& (255|0xFF)\b/i);
+});
