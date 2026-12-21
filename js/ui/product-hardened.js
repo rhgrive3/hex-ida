@@ -1,3 +1,5 @@
+import { groupReportRows, reportSections } from './auto-report-view.js';
+import { missingText, proofText, reasonText as candidateReason } from '../narrate.js';
 import { regionContainingAddress } from '../binary/region-lookup.js';
 import { installProductUI as installBaseProductUI, functionActionMenuItems, makeStarButton, bookmarkLabel, syncRouteNavigation, formatBlockCount, isBinaryUnboundError, renderBinaryUnboundCard, safeNonNegativeBigInt, openDataOrXrefTarget } from './product.js';
 import { createProductSurfaceQueries, isUnmappedFileRegion, unmappedStringFileOffset } from '../analysis/query/product-surface.js';
@@ -101,7 +103,9 @@ export async function loadCanonicalClaims(queries, snapshot, detailId = null, op
       return { value, completeness:'partial' };
     }
     const next = page.next;
-    if (next === null) return { value, completeness };
+    if (next === null) {
+      return { value, completeness, hasReport:result.status?.hasReport === true, unexamined:result.status?.unexamined ?? 0 };
+    }
     const expectedNext = offset + rows.length;
     if (!Number.isSafeInteger(next) || next <= offset || next !== expectedNext) {
       return { value, completeness:'partial' };
@@ -159,6 +163,8 @@ export async function loadCanonicalStrings(queries, snapshot, filter = {}, optio
 // has no title; a finding row still carries the text it found (a path, a
 // string), which says far more.
 function claimTitle(claim) {
+  const localized = ja() ? claim?.source?.goal?.ja : claim?.source?.goal?.en;
+  if (localized && !claim.source.title && !claim.source.label) return String(localized);
   const title = String(claim?.title ?? '');
   const found = claim?.source?.text;
   return title === 'Finding' && typeof found === 'string' && found.trim() ? found : title;
@@ -483,11 +489,75 @@ function renderCanonicalFunctionOverview(app, router, route, meta, queries) {
   return { root:s.root, dispose:() => { overviewDisposed = true; overviewController?.abort('overview-disposed'); document.removeEventListener('hex:analysis-propagated', onAnalysisPropagated); tabbar.disposeScrollStrip?.(); document.removeEventListener('hex:notes-attached', onNotesAttached); if (typeof unsubBookmarks === 'function') unsubBookmarks(); if (typeof unsubNotes === 'function') unsubNotes(); } };
 }
 
+function indexSummary(app) {
+  const root = h('div', 'ui-stack auto-index');
+  let last = '';
+  const update = (state) => {
+    const staged = state?.staged;
+    const stages = staged?.stages;
+    root.hidden = !stages || staged.status === 'idle';
+    if (root.hidden) return;
+    const rows = [];
+    const labels = {
+      names:text('名前のある関数', 'Named functions'), strings:text('文字列', 'Strings'),
+      callgraph:text('呼び出し', 'Calls'), goals:text('読み始める関数', 'Starting functions'),
+    };
+    for (const [id, title] of Object.entries(labels)) {
+      const stage = stages[id];
+      if (!stage) continue;
+      const count = id === 'callgraph' ? stage.callCount : stage.completed;
+      const progress = {
+        error:text('失敗', 'Failed'), skipped:text('省略', 'Skipped'), aborted:text('停止', 'Stopped'),
+        running:text('作成中…', 'Indexing…'),
+      };
+      let meta = progress[stage.status] || text('待機中', 'Waiting');
+      if (stage.status === 'done' && Number.isFinite(count)) {
+        meta = count.toLocaleString();
+        if (id === 'names' && stage.total) meta += ' / ' + stage.total.toLocaleString();
+        if (stage.partial) meta += text('（一部）', ' (partial)');
+      }
+      rows.push({ title, meta });
+    }
+    const signature = JSON.stringify(rows);
+    if (signature === last) return;
+    last = signature;
+    const c = card(text('ファイルの索引', 'File index'));
+    for (const row of rows) c.body.append(listRow(row));
+    root.replaceChildren(c.root);
+  };
+  update(app.getAutoAnalysisState?.());
+  return { root, dispose:app.subscribeAutoAnalysis?.(update) };
+}
+
+function claimReasons(claim) {
+  const item = claim.source;
+  const reasons = new Set();
+  const top = item?.top;
+  if (top?.className && top.field?.name) reasons.add(top.className + '.' + top.field.name);
+  const why = top?.why?.length ? top.why : top?.evidence;
+  if (Array.isArray(why)) {
+    for (const entry of why) reasons.add(proofText(entry));
+  } else if (Array.isArray(item?.best?.reasons)) {
+    for (const entry of item.best.reasons) reasons.add(candidateReason(entry));
+  }
+  if (Array.isArray(item?.missing)) {
+    const gap = item.missing.map(missingText).find(Boolean);
+    if (gap) reasons.add(gap);
+  }
+  if (Array.isArray(item?.users)) {
+    const n = item.users.length;
+    if (n) reasons.add(text(`参照元 ${n} か所`, `${n} references`));
+    else if (item.status === 'unreferenced') reasons.add(text('参照元は見つかりませんでした', 'No references found'));
+    if (item.xrefsComplete === false) reasons.add(text('参照の調査は一部のみです', 'Reference search incomplete'));
+  }
+  return [...reasons].filter(Boolean);
+}
+
 function renderCanonicalClaims(app, router, route, meta, queries) {
   const detailId = route.route.id === 'finding' || route.params?.id != null ? String(route.params.id || '') : null;
   const s = screen(detailId ? text('結果の詳細', 'Finding Detail') : text('結果', 'Results'), {
     id:detailId ? 'finding' : 'results',
-    subtitle:detailId ? text('検出結果と根拠の判定。', 'Claim and evidence verdict.') : text('自動解析の検出結果。判定は解析エンジンの出力そのまま。', 'Analysed claims with canonical verdicts.'),
+    subtitle:detailId ? text('検出結果と根拠の判定。', 'Claim and evidence verdict.') : text('目的別の解析結果', 'Results by goal'),
   });
   const host = h('div', 'ui-stack');
   if (detailId && !app.store?.get?.('fileInfo')) {
@@ -509,7 +579,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
 
   const signal = signalOf(meta);
   let disposed = false;
-  let activeList = null;
+  const disposables = [];
   (async () => {
     try {
       const result = await withCurrentSnapshot(queries, signal, (snapshot) => loadCanonicalClaims(queries, snapshot, detailId, { signal }));
@@ -518,12 +588,17 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       if (detailId) {
         const claim = claims[0];
         if (!claim) {
-          host.replaceChildren(emptyState(text('結果が見つかりません', 'Finding not found'), text('現在の解析結果の中に、この結果はありません。', 'This claim is not present in the current snapshot.'), uiButton(text('結果一覧へ', 'Back to Results'), { onClick:() => router.navigate('/results') })));
+          host.replaceChildren(emptyState(text('結果が見つかりません', 'Finding not found'), text('現在の解析結果の中に、この結果はありません。', 'This claim is not present in the current snapshot.'), uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') })));
           return;
         }
         const c = card(claimTitle(claim), { subtitle:claim.address != null ? addressText(claim.address) : '' });
         c.body.append(listRow({ title:text('判定', 'Verdict'), badge:evidenceBadge(verdictBadge(claim.verdict)) }));
         if (claim.summary) c.body.append(h('p', 'ui-lead', String(claim.summary)));
+        const reasons = claimReasons(claim);
+        for (const reason of reasons) c.body.append(h('p', 'ui-lead', reason));
+        if (!reasons.length && !claim.summary && !claim.contradictions?.length) {
+          c.body.append(h('p', 'ui-lead', text('判定の理由は記録されていません。', 'No explanation was recorded.')));
+        }
         if (claim.contradictions?.length) c.body.append(listRow({ title:text('矛盾する根拠', 'Contradictions'), meta:String(claim.contradictions.length), badge:evidenceBadge('unverified') }));
         const actions = h('div', 'ui-actions');
         // A claim about data (a string, a table) has no function to open;
@@ -534,21 +609,32 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
             ? uiButton(text('該当関数を開く', 'Open function'), { cls:'ui-primary-action', onClick:() => router.navigate(`/function/${target.toString()}/overview`) })
             : uiButton(text('この場所を開く', 'Open this location'), { cls:'ui-primary-action', onClick:() => router.navigate(`/code/${target.toString()}`) }));
         }
-        actions.append(uiButton(text('結果一覧へ', 'Back to Results'), { onClick:() => router.navigate('/results') }));
+        actions.append(uiButton(text('結果一覧へ', 'Back to Results'), { cls:'ui-secondary-action', onClick:() => router.navigate('/results') }));
         c.body.append(actions);
         host.replaceChildren(c.root);
         return;
       }
+      const partialNote = result.unexamined > 0
+        ? text(`未調査の項目が${result.unexamined}件あります。`, `${result.unexamined} goals were not examined.`)
+        : text('解析結果は一部のみです。', 'These results are partial.');
       if (!claims.length) {
-        /* Results are the automatic analysis' claims; asking one question in
-           Investigate does not add here, so say what fills this screen and
-           offer to run it. */
-        const run = uiButton(text('自動解析を実行する', 'Run automatic analysis'), { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
-        host.replaceChildren(emptyState(
-          text('まだ結果がありません', 'No results yet'),
-          text('ここには自動解析で見つかった結果が並びます。ファイル全体を調べて、HP・攻撃力などの目的ごとに答えを探します。', 'Automatic analysis findings appear here. Run automatic analysis to scan the binary for goals such as HP and attack.'),
-          run,
-        ));
+        const run = uiButton(result.hasReport ? text('再解析', 'Run again') : text('自動解析を実行する', 'Run automatic analysis'),
+          { cls:'ui-primary-action', onClick:() => runAutomaticAnalysis(app, router) });
+        if (result.completeness !== 'complete') {
+          host.replaceChildren(emptyState(text('結果を確認できませんでした', 'No results available'),
+            partialNote, run));
+        } else if (result.hasReport) {
+          host.replaceChildren(emptyState(text('該当する結果はありません', 'No matches'),
+            text('目的別の解析が終わりました。', 'Goal analysis finished.'), run));
+        } else {
+          const index = indexSummary(app);
+          disposables.push(index);
+          host.replaceChildren(index.root, emptyState(
+            text('目的別の解析はまだです', 'Goal analysis has not run'),
+            text('HPや攻撃力などの手がかりを探します。', 'Automatic analysis findings appear here. Run automatic analysis to scan the binary for goals such as HP and attack.'),
+            run,
+          ));
+        }
         return;
       }
       const renderRow = (claim) => listRow({
@@ -557,16 +643,32 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
         badge:evidenceBadge(verdictBadge(claim.verdict)),
         onClick:() => router.navigate(`/finding/${encodeURIComponent(claim.claimId)}`),
       });
-      const list = claims.length > 80 ? new VirtualList({ items:claims, rowHeight:64, ariaLabel:text('解析結果', 'Analysis results'), renderRow }) : null;
-      activeList?.dispose?.();
-      activeList = list;
-      if (list) host.replaceChildren(list.root);
-      else {
-        const rows = h('div', 'ui-list');
-        claims.forEach((claim) => rows.append(renderRow(claim)));
-        host.replaceChildren(rows);
+      const appendRows = (parent, items) => {
+        if (items.length > 80) {
+          const list = new VirtualList({ items, rowHeight:64, ariaLabel:text('解析結果', 'Analysis results'), renderRow });
+          disposables.push(list);
+          parent.append(list.root);
+        } else {
+          const rows = h('div', 'ui-list');
+          items.forEach((claim) => rows.append(renderRow(claim)));
+          parent.append(rows);
+        }
+      };
+      const groups = groupReportRows(claims, claim => claim.source);
+      host.replaceChildren();
+      if (result.completeness !== 'complete') host.append(h('p', 'ui-partial-note', partialNote));
+      if (groups.main.length) appendRows(host, groups.main);
+      else host.append(h('p', 'ui-lead', text('見つかった候補はすべて未確認です。', 'Only unverified leads were found.')));
+      for (const [key, label] of reportSections(text)) {
+        const items = groups[key];
+        if (!items.length) continue;
+        const more = h('details', 'auto-secondary');
+        more.append(h('summary', '', label + ' (' + items.length + ')'));
+        more.addEventListener('toggle', () => {
+          if (!disposed && more.open && more.childElementCount === 1) appendRows(more, items);
+        });
+        host.append(more);
       }
-      if (result.completeness !== 'complete') host.prepend(h('p', 'ui-partial-note', text('結果は一部だけです。まだ処理していない結果を「無い」とは判断しません。', 'The claim set is partial; unprocessed claims are not treated as absent.')));
     } catch (error) {
       if (!disposed && !signal?.aborted) {
         if (isBinaryUnboundError(error) || !app.store?.get?.('fileInfo')) host.replaceChildren(renderBinaryUnboundCard(app));
@@ -574,7 +676,7 @@ function renderCanonicalClaims(app, router, route, meta, queries) {
       }
     }
   })();
-  return { root:s.root, dispose:() => { disposed = true; activeList?.dispose?.(); activeList = null; } };
+  return { root:s.root, dispose:() => { disposed = true; for (const entry of disposables) entry.dispose?.(); } };
 }
 
 function signalOf(meta) {

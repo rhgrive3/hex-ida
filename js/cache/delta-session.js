@@ -32,6 +32,7 @@ const HEX_RE = /^0x[0-9a-f]+$/i;
 export const VALID_EXPLORER_FILTERS = new Set(['all', 'saved', 'edited']);
 export const VALID_EXPLORER_SORTS = new Set(['address', 'name', 'size', 'priority']);
 export const VALID_FUNCTION_TABS = new Set(['overview', 'pseudocode', 'flow', 'calls', 'evidence', 'runtime']);
+export const STAGED_AUTO_ANALYSIS_VERSION = 2;
 export const STAGED_AUTO_ANALYSIS_STAGES = Object.freeze(['names', 'strings', 'callgraph', 'goals']);
 const MAX_CACHED_RECOVERED_NAMES = 256;
 const MAX_CACHED_GOAL_CANDIDATES = 32;
@@ -324,6 +325,10 @@ export function normalizeStagedAutoAnalysis(raw) {
   const normCallgraph = rawStages.callgraph && typeof rawStages.callgraph === 'object' ? rawStages.callgraph : {};
   const normGoals = rawStages.goals && typeof rawStages.goals === 'object' ? rawStages.goals : {};
 
+  // REG-AUTO-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
+  // v1 marked failed and capped reads as done. Preserve names but refresh
+  // the indexes and their dependent suggestions once on upgrade.
+  const current = raw.version === STAGED_AUTO_ANALYSIS_VERSION;
   const stages = {
     names: {
       completed: Boolean(normNames.completed),
@@ -335,19 +340,19 @@ export function normalizeStagedAutoAnalysis(raw) {
       completedAt: toSafeTimestampOrNull(normNames.completedAt),
     },
     strings: {
-      completed: Boolean(normStrings.completed),
+      completed: current && normStrings.completed === true,
       count: toSafeNonNegInt(normStrings.count ?? normStrings.completedCount, 0),
       completedAt: toSafeTimestampOrNull(normStrings.completedAt),
     },
     callgraph: {
-      completed: Boolean(normCallgraph.completed),
+      completed: current && normCallgraph.completed === true,
       functionCount: toSafeNonNegInt(normCallgraph.functionCount, 0),
       callCount: toSafeNonNegInt(normCallgraph.callCount, 0),
       refCount: toSafeNonNegInt(normCallgraph.refCount, 0),
       completedAt: toSafeTimestampOrNull(normCallgraph.completedAt),
     },
     goals: {
-      completed: Boolean(normGoals.completed),
+      completed: current && normGoals.completed === true,
       count: toSafeNonNegInt(normGoals.count, 0),
       completedAt: toSafeTimestampOrNull(normGoals.completedAt),
     },
@@ -384,7 +389,7 @@ export function normalizeStagedAutoAnalysis(raw) {
     entries,
   };
 
-  const rawGoalsSummary = Array.isArray(raw.goalCandidatesSummary) ? raw.goalCandidatesSummary : [];
+  const rawGoalsSummary = stages.goals.completed && Array.isArray(raw.goalCandidatesSummary) ? raw.goalCandidatesSummary : [];
   const goalCandidatesSummary = [];
   const seenGoalVa = new Set();
   for (const item of rawGoalsSummary) {
@@ -411,7 +416,7 @@ export function normalizeStagedAutoAnalysis(raw) {
   }
 
   return {
-    version: 1,
+    version: STAGED_AUTO_ANALYSIS_VERSION,
     updatedAt: toSafeTimestampOrNull(raw.updatedAt) ?? Date.now(),
     stages,
     recoveredNamesSummary,

@@ -92,14 +92,25 @@ function captureShapes(shapes) {
   };
 }
 
+// REG-AUTO-RETRY (tests/analysis-resume-persistence.test.mjs and
+// tests/ux-review-51-staged-auto-analysis.test.mjs): a graph with no
+// successful reader is different from a region containing zero edges.
+export function noProgramRegionsRead(scan) {
+  const coverage = scan?.completeness;
+  return coverage?.regionCount === 0 && coverage.expectedRegionCount > 0;
+}
+
 export function captureAppAnalysisState(app, fields = null) {
   const wanted = fields == null ? null : new Set(fields);
   const has = (name) => wanted == null || wanted.has(name);
   const out = { schemaVersion:SESSION_SCHEMA, savedAt:Date.now() };
   if (has('symbols')) out.symbols = captureSymbols(app);
   if (has('strings')) out.stringIndex = app?.stringIndex ?? null;
-  if (has('programScan')) out.programScan = app?.programScan ?? null;
-  if (has('programKey')) out.programKey = app?.programKey ?? null;
+  if (has('programScan') || has('programKey')) {
+    const unread = noProgramRegionsRead(app?.programScan);
+    if (has('programScan')) out.programScan = unread ? null : app?.programScan ?? null;
+    if (has('programKey')) out.programKey = unread ? null : app?.programKey ?? null;
+  }
   if (has('shapes')) out.shapes = captureShapes(app?.shapes);
   if (has('schemas')) out.schemas = app?.schemas ?? null;
   if (has('autoReport')) out.autoReport = app?.autoReport ?? null;
@@ -128,7 +139,11 @@ function prepareAnalysisState(app, snapshot) {
     prepared.stringIndex = snapshot.stringIndex;
   }
 
-  if (Object.prototype.hasOwnProperty.call(snapshot, 'programScan') && snapshot.programScan != null) {
+  // REG-AUTO-RETRY (tests/analysis-resume-persistence.test.mjs): older
+  // sessions saved a graph even if none of the requested regions was read.
+  // Preserve independent checkpoints and any actual partial coverage.
+  if (Object.prototype.hasOwnProperty.call(snapshot, 'programScan') && snapshot.programScan != null
+      && !noProgramRegionsRead(snapshot.programScan)) {
     const primary = app.codeRegion?.() || null;
     prepared.programScan = snapshot.programScan;
     prepared.programKey = Object.prototype.hasOwnProperty.call(snapshot, 'programKey') ? snapshot.programKey : null;

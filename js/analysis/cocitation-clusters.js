@@ -81,11 +81,22 @@ function computeFanInThreshold(program, maxFanInRatio, maxFanInAbsolute) {
   return absCap;
 }
 
+// REG-AUTO-INDEX-LOOKUP (tests/cocitation-clusters.test.mjs): asking
+// for containment on a data address after 150k starts walks all prior
+// extents. An exact start always owns itself (SymbolIndex.functionStartAt).
+// Keep containment for the source site and for legacy index adapters.
+function isExactStart(program, addr) {
+  if (typeof program.symbols?.isFunctionStart === 'function') {
+    return program.symbols.isFunctionStart(addr) === true;
+  }
+  return program.functionStartOf(addr) === addr;
+}
+
 function processHubRefEntry(program, rttiByFn, minHubBytes, isHighFanIn, hubMap, rawFrom, rawTarget) {
-  const target = (rawTarget & 1n) === 1n && program.functionStartOf(rawTarget) !== rawTarget
+  const target = (rawTarget & 1n) === 1n && !isExactStart(program, rawTarget)
     ? (rawTarget & ~1n)
     : rawTarget;
-  if (program.functionStartOf(target) !== target) return;
+  if (!isExactStart(program, target)) return;
   const fromFn = program.functionStartOf(rawFrom);
   if (fromFn == null || fromFn === target) return;
   const owner = rttiByFn.get(fromFn)?.primaryOwner;

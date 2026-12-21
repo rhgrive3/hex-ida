@@ -409,6 +409,42 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     await title.filter({ hasText: /^_apply_damage$/ }).waitFor();
     check(label + ': a long name fits beside Practice on a small phone',
       await title.evaluate(el => el.scrollWidth <= el.clientWidth && el.clientWidth > 0));
+    // REG-AUTO-OUTCOME: the sample used to show nine rows for three
+    // goals and one unreferenced string. Exercise the real sheet and route.
+    const results = page.locator('[data-screen="results"]');
+    await page.locator('.ui-bottom-nav [data-route-id=results]').tap();
+    const run = results.locator('.ui-primary-action');
+    await run.waitFor();
+    check(label + ': initial results distinguish indexing from the goal scan',
+      await results.locator('.ui-card .ui-list-row').count() === 4 && !await page.evaluate(() => !!window.__app.autoReport?.report));
+    await run.tap();
+    const unused = ja ? '参照元が未確認の手がかり' : 'Leads without known references';
+    await guide.locator('details.auto-secondary').filter({ hasText:unused }).waitFor();
+    // REG-AUTO-OUTCOME: depending on evidence coverage, the third goal
+    // can be ambiguous. Its row must then be inside the candidate group.
+    const expectedMain = await page.evaluate(() => window.__app.autoReport.report.pinned
+      .filter(item => ['confirmed', 'likely'].includes(item.verdict)).length);
+    await guide.locator('.sheet-done').tap();
+    const sections = results.locator('details.auto-secondary');
+    const extra = sections.filter({ hasText:unused });
+    await extra.waitFor();
+    const claims = results.locator('button.ui-list-row');
+    check(label + ': only supported results expanded, unused text folded',
+      await claims.count() === expectedMain && await sections.evaluateAll(list => list.every(el => !el.open)));
+    for (const section of await sections.all()) {
+      await section.locator('summary').tap();
+      await section.locator('button.ui-list-row').first().waitFor();
+    }
+    const titles = await claims.locator('.ui-list-row-title').allTextContents();
+    const goals = ja ? ['HP・体力', '攻撃力', 'ダメージ計算'] : ['HP / health', 'Attack power', 'Damage calculation'];
+    check(label + ': all three goals occur once and the unused text remains accessible',
+      titles.length === 4 && goals.every(goal => titles.filter(t => t === goal).length === 1)
+      && await extra.locator('button.ui-list-row').count() === 1);
+    await claims.filter({ hasText:goals[0] }).tap();
+    const detail = page.locator('[data-screen="finding"]');
+    await detail.locator('.ui-lead').first().waitFor();
+    check(label + ': goal detail includes field and reasons',
+      (await detail.innerText()).includes('BattleManager') && await detail.locator('.ui-lead').count() >= 3);
     // Same name and bytes, opened as a regular file: no practice-only UI.
     await page.evaluate(async () => {
       const { makeSampleFile } = await import('/js/sample.js');

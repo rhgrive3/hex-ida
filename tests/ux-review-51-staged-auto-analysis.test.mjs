@@ -22,6 +22,22 @@ function waitTick(ms = 15) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// Observe completion instead of assuming four cooperative yields finish in 80ms.
+function waitForIndexes(wb) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      off();
+      reject(new Error('auto-analysis timeout'));
+    }, 5000);
+    const off = wb.subscribeAutoAnalysis(({ staged }) => {
+      if (!['done', 'error'].includes(staged.status)) return;
+      clearTimeout(timer);
+      off();
+      resolve(staged);
+    });
+  });
+}
+
 function makeMemoryLocalStorage() {
   const map = new Map();
   return {
@@ -173,6 +189,7 @@ test('Review 5.1: executes all 4 stages in order (names -> strings -> callgraph 
     if (en.text) enStatuses.push(en.text);
   });
 
+  const finished = waitForIndexes(wb);
   wb.onBinaryReady({ sha256: 'staged_order_bin', sliceIndex: 0 }, {
     yieldFn: async () => {
       yieldCount += 1;
@@ -222,7 +239,7 @@ test('Review 5.1: executes all 4 stages in order (names -> strings -> callgraph 
     },
   });
 
-  await waitTick(80);
+  await finished;
 
   assert.deepEqual(stageOrder, ['names', 'strings', 'callgraph', 'goals']);
   assert.deepEqual(completedOrder, ['names', 'strings', 'callgraph', 'goals']);
@@ -231,14 +248,14 @@ test('Review 5.1: executes all 4 stages in order (names -> strings -> callgraph 
   assert.ok(jaStatuses.includes('名前 38,395 / 153,492'), `expected JA name progress, got: ${JSON.stringify(jaStatuses)}`);
   assert.ok(jaStatuses.includes('文字列の参照を索引中…'), 'expected JA strings stage message');
   assert.ok(jaStatuses.includes('呼び出しグラフを構築中…'), 'expected JA callgraph stage message');
-  assert.ok(jaStatuses.includes('目的ごとの候補を整理中…'), 'expected JA goals stage message');
-  assert.ok(jaStatuses.some((s) => s.startsWith('自動解析完了') && s.includes('41,200 / 153,492')), 'expected JA completion badge');
+  assert.ok(jaStatuses.includes('読み始める関数を選択中…'), 'expected JA goals stage message');
+  assert.ok(jaStatuses.some((s) => s === '索引作成完了 · 名前 41,200 / 153,492'), 'expected JA completion badge');
 
   assert.ok(enStatuses.includes('Names 38,395 / 153,492'), 'expected EN name progress');
   assert.ok(enStatuses.includes('Indexing string references…'), 'expected EN strings stage message');
   assert.ok(enStatuses.includes('Building call graph…'), 'expected EN callgraph stage message');
-  assert.ok(enStatuses.includes('Ranking goal candidates…'), 'expected EN goals stage message');
-  assert.ok(enStatuses.some((s) => s.startsWith('Auto-analysis done')), 'expected EN completion badge');
+  assert.ok(enStatuses.includes('Selecting starting functions…'), 'expected EN goals stage message');
+  assert.ok(enStatuses.some((s) => s === 'Index ready · Names 41,200 / 153,492'), 'expected EN completion badge');
 
   const finalState = wb.getAutoAnalysisState();
   assert.equal(finalState.staged.status, AUTO_ANALYSIS_STATUS.DONE);
@@ -473,6 +490,7 @@ test('Review 5.1: partial cache restore skips completed stages and runs only rem
   });
 
   const partialCache = normalizeStagedAutoAnalysis({
+    version: 2,
     stages: {
       names: { completed: true, recovered: 500, total: 1000, objcCount: 500, completedAt: 1000 },
       strings: { completed: true, count: 320, completedAt: 2000 },
@@ -701,5 +719,129 @@ test('Review 5.1 + 5.2: post-callgraph anchor refinement pass auto-names require
 
   // Already-named _main at 0x1000 must stay untouched
   assert.equal(app.symbols.nameAt(0x1000n), '_main');
+  app.v6.dispose();
+});
+
+test('REG-AUTO-OUTCOME: a successful name pass cannot hide failed indexes or report a cached zero', async () => {
+  const app = createHarnessApp();
+  app.ensureStrings = async () => { throw new Error('test-string-read'); };
+  app.ensureProgram = async () => { throw new Error('test-program-read'); };
+  app.getBeginnerAutoGuide = () => { throw new Error('test-rank'); };
+  const finished = waitForIndexes(app.v6);
+  app._startV6AutoAnalysis(1, 0);
+  const staged = await finished;
+  assert.equal(staged.stages.names.status, 'done');
+  assert.equal(staged.status, 'error');
+  const hud = formatStagedAutoAnalysisStatus(staged, { lang:'ja' });
+  assert.equal(hud.done, false);
+  assert.match(hud.text, /失敗/);
+  assert.notEqual(app.store.get('stringsReady'), true);
+  for (const id of ['strings', 'callgraph', 'goals']) {
+    assert.equal(staged.stages[id].status, 'error');
+    assert.equal(staged.stages[id].completedAt, null);
+    assert.equal(app.v6.exportStagedAutoAnalysisCache().stages[id].completed, false);
+  }
+  app.v6.dispose();
+});
+
+test('REG-AUTO-OUTCOME: distinguish a complete empty index from a capped scan', async () => {
+  for (const partial of [true, false]) {
+    const app = createHarnessApp();
+    app.ensureStrings = async () => Object.assign([], { complete:!partial });
+    app.ensureProgram = async () => ({ callCount:0, refCount:0, callsCapped:partial });
+    app.getBeginnerAutoGuide = () => ({ starterFunctions:[] });
+    const finished = waitForIndexes(app.v6);
+    app._startV6AutoAnalysis(1, 0);
+    const staged = await finished;
+    const hud = formatStagedAutoAnalysisStatus(staged, { lang:'en' });
+    assert.equal(hud.partial, partial);
+    assert.equal(hud.done, !partial);
+    assert.equal(hud.failed, false);
+    const cached = app.v6.exportStagedAutoAnalysisCache();
+    assert.equal(cached.stages.strings.completed, !partial);
+    assert.equal(cached.stages.callgraph.completed, !partial);
+    assert.equal(cached.stages.goals.completed, !partial);
+    app.v6.dispose();
+  }
+});
+
+test('REG-AUTO-RETRY: backend failing every region is retryable, not a saved empty graph', async () => {
+  const app = createHarnessApp();
+  const saves = [];
+  app.persistAnalysisSession = async fields => { saves.push(fields); };
+  app.recoverRangeAppleMetadata = async () => {};
+  let attempts = 0;
+  app.backend.scanProgram = async () => {
+    if (++attempts === 1) throw new Error('read-failed');
+    return { vmAddr:0x1000n, callFrom:new BigUint64Array(), callTo:new BigUint64Array(),
+      refFrom:new BigUint64Array(), refTo:new BigUint64Array(), refKind:new Uint8Array(), callCount:0, refCount:0 };
+  };
+  const providers = app._buildV6AutoProviders(1, 0);
+  await assert.rejects(providers.indexCallGraph(), /program-scan-failed/);
+  assert.equal(app.programBusy, null);
+  assert.equal(app.programScan ?? null, null);
+  assert.equal(app.program ?? null, null);
+  assert.deepEqual(saves, [['symbols']], 'only the independent symbols checkpoint should survive');
+  const result = await providers.indexCallGraph();
+  assert.equal(result.callCount, 0);
+  assert.equal(attempts, 2);
+  assert.equal(app.programScan.completeness.regionCount, 1);
+  assert.equal(saves.some(fields => fields.includes('programScan')), true);
+  app.v6.dispose();
+});
+
+test('REG-AUTO-RETRY: old completion flags do not skip new checks after a delta round trip', async () => {
+  const app = createHarnessApp();
+  const stages = {
+    names:{ completed:true, recovered:2, total:4 },
+    strings:{ completed:true, count:100 },
+    callgraph:{ completed:true, callCount:0 },
+    goals:{ completed:true, count:0 },
+  };
+  const legacy = normalizeStagedAutoAnalysis({ version:1, stages });
+  const calls = [];
+  const done = waitForIndexes(app.v6);
+  app.v6.onBinaryReady({ sha256:'old-index', sliceIndex:0 }, {
+    cachedStagedAnalysis:legacy,
+    getFunctions:() => [], getDeobfCandidates:() => [],
+    recoverNames:async () => { calls.push('names'); return { named:2, total:4 }; },
+    indexStrings:async () => { calls.push('strings'); return { count:4 }; },
+    indexCallGraph:async () => { calls.push('callgraph'); return { functionCount:4, callCount:2 }; },
+    rankGoalCandidates:async () => { calls.push('goals'); return { candidates:[] }; },
+  });
+  const staged = await done;
+  assert.deepEqual(calls, ['strings', 'callgraph', 'goals']);
+  assert.equal(staged.stages.names.restoredFromCache, true);
+  const fresh = normalizeStagedAutoAnalysis(app.v6.exportStagedAutoAnalysisCache());
+  assert.equal(fresh.version, 2);
+  assert.equal(fresh.stages.strings.completed, true);
+  assert.equal(fresh.stages.strings.count, 4);
+  assert.equal(fresh.stages.callgraph.callCount, 2);
+  app.v6.dispose();
+});
+
+test('REG-AUTO-RETRY: installed browser producer retries an unreadable graph without checkpointing it', async () => {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const { captureAppAnalysisState } = await import('../js/cache/analysis-resume.js');
+  const app = createHarnessApp();
+  app.symbols.functionStartsComplete = true;
+  app.recoverRangeAppleMetadata = async () => {};
+  let attempts = 0;
+  app.backend.scanProgram = async regionId => {
+    if (++attempts === 1) throw new Error('read-failed');
+    return { regionId };
+  };
+  installDemandDrivenAnalysis(app);
+  installSharedAppArtifacts(app);
+  const providers = app._buildV6AutoProviders(1, 0);
+  await assert.rejects(providers.indexCallGraph(), /program-scan-failed/);
+  const checkpoint = captureAppAnalysisState(app, ['programScan', 'programKey']);
+  assert.equal(checkpoint.programScan, null);
+  assert.equal(checkpoint.programKey, null);
+  const retried = await providers.indexCallGraph();
+  assert.equal(attempts, 2);
+  assert.equal(retried.callCount, 0);
+  assert.equal(app.program.completeness.regionCount, 1);
   app.v6.dispose();
 });
