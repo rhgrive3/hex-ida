@@ -103,7 +103,7 @@ test('Explorer strings/data/external, address bar, pseudocode toolbars, function
   assert.match(productHardened, /openDataOrXrefTarget\(app,\s*router,\s*bigAddr/);
   // A function's Xrefs live on its 呼び出し tab (callers first); the overview's
   // tab bar reaches it through the shared tab paths.
-  assert.match(productHardened, /tabs\(FUNCTION_TABS, 'overview', \(next\) => router\.navigate\(functionTabPath\(address, next\)\)/);
+  assert.match(productHardened, /tabs\(FUNCTION_TABS, 'overview', \(next\) => router\.navigate\(functionTabPath\(address, next\)(?:, \{ replace: next !== 'assembly' \})?\)/);
 
   // Product base Explorer external/strings/data all wire through openDataOrXrefTarget
   assert.match(productBase, /scope === 'external'[\s\S]*?makeAddrRowAction\(item\.addr,\s*item\.name\)[\s\S]*?openDataOrXrefTarget\(app,\s*router,\s*item\.addr/);
