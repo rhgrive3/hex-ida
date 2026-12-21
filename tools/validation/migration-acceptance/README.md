@@ -4,7 +4,7 @@ WO 担当の変更と別に実行する検証です。Node の test runner、既
 
 ## 実行
 
-Node 22.12 以上を使います。ブラウザ検証は `npm ci --ignore-scripts` と Playwright の Chromium が必要です。既存の Chromium を使う場合は `HEX_ACCEPTANCE_CHROMIUM` に実行ファイルを設定します。追加の ARM64 Mach-O はテスト実行時に Clang と LLD で生成します。`HEX_ACCEPTANCE_CLANG` で Clang を指定できます。ISA の出力評価はホストの C11 コンパイラを使い、`CC` で切り替えられます。
+Node 22.19 以上を使います。ブラウザ検証は `npm ci --ignore-scripts` と Playwright の Chromium が必要です。既存の Chromium を使う場合は `HEX_ACCEPTANCE_CHROMIUM` に実行ファイルを設定します。追加の ARM64 Mach-O はテスト実行時に Clang と LLD で生成します。`HEX_ACCEPTANCE_CLANG` で Clang を指定できます。ISA の出力評価はホストの C11 コンパイラを使い、`CC` で切り替えられます。
 
 候補を評価する場合は、候補の SHA を detached worktree で開き、独立検証ブランチのコミットから検証ディレクトリをコピーします。候補と検証の SHA、実行コマンド、使用ツールのバージョンを結果に記録します。
 

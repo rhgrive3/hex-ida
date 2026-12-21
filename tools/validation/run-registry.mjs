@@ -245,12 +245,27 @@ export function validateNodeFlags(entry) {
   return { ok: true, flags: entry.nodeFlags, error: null };
 }
 
+// #10079 (tests/validation/wo2-gates.test.mjs): without --self-test
+// these CLIs only print usage. Keep arguments after the path, and do not
+// let unrelated registry entries replace their tests with a help mode.
+const SELF_TEST_PATHS = new Set(['tests/accuracy-merge.mjs', 'tests/accuracy-pseudoc-shard-merge.mjs']);
+export function validateScriptArgs(entry) {
+  if (entry.args === undefined) return null;
+  if (entry.runner !== 'node-script' || !SELF_TEST_PATHS.has(entry.path) ||
+      !Array.isArray(entry.args) || entry.args.length !== 1 || entry.args[0] !== '--self-test') {
+    return `disallowed script arguments for ${entry.path}`;
+  }
+  return null;
+}
+
 export function commandForEntry(entry) {
+  const argError = validateScriptArgs(entry);
+  if (argError) throw new Error(argError);
   const checked = validateNodeFlags(entry);
   if (!checked.ok) throw new Error(checked.error);
   const nodeFlags = checked.flags;
   if (entry.runner === 'node-test') return { cmd: process.execPath, args: [...nodeFlags, '--test', entry.path] };
-  if (entry.runner === 'node-script') return { cmd: process.execPath, args: [...nodeFlags, entry.path] };
+  if (entry.runner === 'node-script') return { cmd: process.execPath, args: [...nodeFlags, entry.path, ...(entry.args ?? [])] };
   if (entry.runner === 'cpp-native') {
     return { cmd: process.execPath, args: ['scripts/run-cpp-native-tests.mjs', '--filter', path.basename(entry.path)] };
   }
@@ -577,7 +592,7 @@ export async function runRegistry({
   for (const e of parallelEntries) pathCounts.set(e.path, (pathCounts.get(e.path) || 0) + 1);
   const eligible = (e) => {
     if (!batch || dryRun || e.runner !== 'node-test' || e.knownFailing || e.serial || e.suiteHost
-        || e.nodeFlags !== undefined
+        || e.nodeFlags !== undefined || e.args !== undefined
         || pathCounts.get(e.path) !== 1
         || (timings.ok ? entryWeight(e, timings) : BATCH_FALLBACK_WEIGHT_MS) > BATCH_MAX_ENTRY_MS) return false;
     // Let runOne report preflight errors without aborting the whole registry.

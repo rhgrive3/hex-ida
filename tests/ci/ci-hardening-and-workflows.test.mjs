@@ -635,3 +635,30 @@ test('failed quality evidence is diagnostic-only and never a canonical receipt',
   assert.doesNotMatch(diagnostic, /continue-on-error:/);
   assert.match(yaml.slice(end), /if: success\(\)/);
 });
+
+test('#10080: workflow images, install checks and Chromium cache use the locked Playwright version', () => {
+  const read = name => fs.readFileSync(new URL('../../' + name, import.meta.url), 'utf8');
+  const pkg = JSON.parse(read('package.json'));
+  const packages = JSON.parse(read('package-lock.json')).packages;
+  const version = packages['node_modules/playwright'].version;
+  assert.equal(pkg.devDependencies.playwright, version);
+  for (const file of ['ui-regression', 'userscript-host']) {
+    const yaml = read(`.github/workflows/${file}.yml`);
+    assert.ok(yaml.includes(`image: mcr.microsoft.com/playwright:v${version}-noble`), file);
+    assert.equal(yaml.match(/if\s*\(v\s*!==\s*'([^']+)'/)?.[1], version, file);
+    if (file === 'ui-regression') assert.ok(yaml.includes(`-${version}-chromium-`));
+  }
+  assert.equal(packages[''].engines.node, pkg.engines.node);
+  const minimum = range => {
+    const match = /^>=(\d+)\.(\d+)\.(\d+)$/.exec(range);
+    assert.ok(match, range);
+    return match.slice(1).map(Number);
+  };
+  // #10080: Wrangler 4.173.1 rejects Node 22.12 even though npm can install it.
+  const root = minimum(pkg.engines.node);
+  for (const name of ['wrangler', 'miniflare', 'undici']) {
+    const required = minimum(packages['node_modules/' + name].engines.node);
+    const first = root.findIndex((n, i) => n !== required[i]);
+    assert.ok(first < 0 || root[first] > required[first], name);
+  }
+});

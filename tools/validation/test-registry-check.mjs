@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isKnownFailingExpired, loadRegistries, validateNodeFlags } from './run-registry.mjs';
+import { isKnownFailingExpired, loadRegistries, validateNodeFlags, validateScriptArgs } from './run-registry.mjs';
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const BASELINE_REL = 'tools/validation/unregistered-tests-baseline.json';
@@ -76,6 +76,8 @@ export function checkTestRegistry({ repoRoot = DEFAULT_ROOT, baselinePath = null
       if (!VALID_RUNNERS.has(entry.runner)) {
         invalidEntries.push(`${reg.file}:${p}: invalid runner "${entry.runner}"`);
       }
+      const argError = validateScriptArgs(entry);
+      if (argError) invalidEntries.push(`${reg.file}:${p}: ${argError}`);
       const flagCheck = validateNodeFlags(entry);
       if (!flagCheck.ok) {
         invalidEntries.push(`${reg.file}:${p}: ${flagCheck.error}`);
