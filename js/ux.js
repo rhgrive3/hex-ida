@@ -19,21 +19,18 @@ const LEGACY_ACTION_IDS = [
 ];
 
 /*
- * Menu positioning listens to resize/orientation/VisualViewport events while a menu is
- * open. Those event targets are Window/VisualViewport rather than DOM Nodes, so the
- * legacy menu dismissal path must not reach Node.contains() with them. Register this
- * guard before any menu is opened: it closes and unregisters the transient menu's own
- * listeners first, which also matches the intended mobile UX (orientation/keyboard
- * geometry changes always dismiss context menus).
+ * Rotating the device (or resizing the window) always dismisses a context menu,
+ * even in the first 50 ms after it opened, which ui.js armMenuDismiss() ignores.
+ * VisualViewport resize/scroll is left to armMenuDismiss() alone: it keeps its
+ * 50 ms grace and ignores events inside the menu, so a menu opened by
+ * long-press on iPad is not closed at once by the viewport adjustment
+ * (callout, zoom, keyboard) that follows the press. Window/VisualViewport event
+ * targets never reach Node.contains() there (ui.js isMenuTargetInside).
  */
 function installTransientMenuViewportGuard() {
   const dismiss = () => closeMenu();
   window.addEventListener('resize', dismiss, { passive: true });
   window.addEventListener('orientationchange', dismiss, { passive: true });
-  if (window.visualViewport) {
-    window.visualViewport.addEventListener('resize', dismiss, { passive: true });
-    window.visualViewport.addEventListener('scroll', dismiss, { passive: true });
-  }
 }
 
 installTransientMenuViewportGuard();
