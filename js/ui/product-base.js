@@ -7909,7 +7909,12 @@ export function installProductUI(app, { beforeStart } = {}) {
       duration: 8000, // clock-ok: how long the sample hint stays on screen (UI only)
       action: {
         label: text('関数の一覧', 'Functions'),
-        onClick: () => { import('../panels.js').then((m) => m.showSampleGuide(app)).catch(() => {}); },
+        onClick: () => {
+          import('../panels.js').then((m) => m.showSampleGuide(app)).catch(() => {
+            recordFallback('product-base:sample-guide-import');
+            toast(text('関数の一覧を開けませんでした', 'Could not open the function list'));
+          });
+        },
       },
     });
   };

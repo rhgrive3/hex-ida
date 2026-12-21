@@ -85,6 +85,9 @@ test('file open lands on the picked function, refreshes the address bar on symbo
   assert.doesNotMatch(appSrc, /showSampleGuide\(this\)/, 'the sample no longer stacks the guide sheet');
   const guide = read('js/panels-base.js');
   assert.match(guide, /openFunctionSurface\(app, addr, 'pseudocode'\)/);
+  // The sample hint's "Functions" action reports a failed lazy import instead of swallowing it.
+  assert.doesNotMatch(src, /m\.showSampleGuide\(app\)\)\.catch\(\(\) => \{\}\)/);
+  assert.match(src, /m\.showSampleGuide\(app\)\)\.catch\(\(\) => \{\s*recordFallback\('product-base:sample-guide-import'\);\s*toast\(/);
 });
 
 const fileApp = { store: { get: (k) => (k === 'fileInfo' ? { name: 'a.elf' } : null) } };
