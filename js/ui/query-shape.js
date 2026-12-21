@@ -48,8 +48,12 @@ export function asmQueryShape(query) {
   const mn = m[1].toLowerCase();
   const cond = m[2] || '';
   const ops = m[3] || '';
-  if (cond) return mn === 'b' || mn === 'bc' ? 'strong' : null;
+  // Arm FEAT_HBC defines BC.<cond> (#5575). Unlike B, bare BC is not a mnemonic.
+  if (cond) {
+    const branch = mn === 'b' || mn === 'bc';
+    return (branch && /^\.(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|nv)$/i.test(cond)) ? 'strong' : null;
+  }
   if (!MNEMONICS.has(mn)) return null;
   if (!ops) return 'weak';
-  return OPERAND_RE.test(' ' + ops) || /,/.test(ops) ? 'strong' : null;
+  return (OPERAND_RE.test(' ' + ops) || /,/.test(ops)) ? 'strong' : null;
 }

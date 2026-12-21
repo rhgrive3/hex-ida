@@ -1611,7 +1611,14 @@ export class CodeViewer {
       if (Date.now() - lastTargetJump < 600) return; // clock-ok: double-click debounce after a target jump (UI only)
       const row = rowFrom(e.target);
       if (row < 0) return;
-      const targetEl = e.target?.closest?.('.row')?.querySelector?.('.tok-target[data-target-addr]');
+      const selector = '.tok-target[data-target-addr]';
+      let targetEl = e.target?.closest?.(selector);
+      if (!targetEl) {
+        // A click elsewhere on the row is unambiguous only for a single target.
+        const targets = e.target?.closest?.('.row')?.querySelectorAll?.(selector);
+        if (targets?.length !== 1) return;
+        targetEl = targets[0];
+      }
       if (!targetEl?.dataset?.targetAddr) return;
       let target;
       try { target = BigInt(targetEl.dataset.targetAddr); } catch { return; }

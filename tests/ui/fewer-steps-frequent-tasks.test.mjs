@@ -12,6 +12,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
+import { CodeViewer } from '../../js/viewer.js';
 import { App } from '../../js/app.js';
 import { buildOmniboxCandidates, buildOmniboxCandidatesSync, dispatchOmniboxItem } from '../../js/ui/omnibox-dispatch.js';
 import { asmQueryShape, looksLikeHexBytes } from '../../js/ui/query-shape.js';
@@ -54,6 +55,27 @@ test('viewer: reselecting the selected row asks for its detail; double-click fol
   assert.doesNotMatch(appSrc, /inlinePatchRow/, 'double-click must not open the inline patch editor');
   assert.match(appSrc, /onReselect: \(row\) => this\.openRowDetail\(row\)/);
   assert.match(appSrc, /case 'Enter': \{[\s\S]{0,300}showDetail\(this, sel\)/);
+});
+
+test('#10108: a double-click follows the clicked operand, and never guesses between targets', () => {
+  const a = { dataset: { targetAddr: '0x30' } };
+  const b = { dataset: { targetAddr: '0x80' } };
+  function follow(clicked, targets) {
+    const row = { _row: 7, querySelector: () => targets[0], querySelectorAll: () => targets };
+    const target = { closest: (selector) => selector === '.row' ? row : selector.startsWith('.tok-target') ? clicked : null };
+    const jumps = [];
+    const viewer = Object.assign(Object.create(CodeViewer.prototype), {
+      mode: 'asm', totalRows: 12, vp: { addEventListener(type, listener) { this[type] = listener; } },
+      onJumpTarget: (addr, index) => jumps.push([addr, index]), select() {},
+    });
+    viewer._bindPointer();
+    viewer.vp.dblclick({ target, preventDefault() {} });
+    return jumps;
+  }
+  assert.deepEqual(follow(b, [a, b]), [[0x80n, 7]]);
+  assert.deepEqual(follow(null, [a, b]), []);
+  assert.deepEqual(follow(null, [a]), [[0x30n, 7]]);
+  assert.deepEqual(follow(null, []), []);
 });
 
 test('landing target: main, then the entry point, then _start, then the first function', () => {
@@ -140,6 +162,10 @@ test('query shapes', () => {
   assert.equal(asmQueryShape('bl 0x1234'), 'strong');
   assert.equal(asmQueryShape('ldr w8, [x0, #0x20]'), 'strong');
   assert.equal(asmQueryShape('b.eq 0x10'), 'strong');
+  assert.equal(asmQueryShape('BC.EQ 0x10'), 'strong');
+  assert.equal(asmQueryShape('bc'), null);
+  assert.equal(asmQueryShape('bc.zz'), null);
+  assert.equal(asmQueryShape('b.zz'), null);
   assert.equal(asmQueryShape('my_puts'), null);
   assert.equal(asmQueryShape('攻撃'), null);
   assert.equal(unifiedCodeSearchKind('C0 03 5F D6'), 'hex');
