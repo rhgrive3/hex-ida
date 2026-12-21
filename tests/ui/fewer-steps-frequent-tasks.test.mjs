@@ -45,7 +45,7 @@ test('selecting a row only selects it; the detail opens on reselect (mouse waits
 
 test('viewer: reselecting the selected row asks for its detail; double-click follows a target, not the patch editor', () => {
   const src = read('js/viewer.js');
-  assert.match(src, /const again = sameRow\(this\.selectedRow, row\);\s*this\.select\(row, true\);\s*if \(again && typeof this\.onReselect === 'function'\) this\.onReselect\(row\);/);
+  assert.match(src, /const again = sameRow\(this\.selectedRow, row\);\s*this\.select\(row, true\);\s*if \(again && typeof this\.onReselect === 'function'\) \{[\s\S]{0,300}swallowTrailingClick = true;\s*this\.onReselect\(row\);/);
   const dbl = src.slice(src.indexOf("addEventListener('dblclick'"), src.indexOf("addEventListener('contextmenu'"));
   assert.match(dbl, /\.tok-target\[data-target-addr\]/);
   assert.match(dbl, /this\.onJumpTarget\(target, row\)/);

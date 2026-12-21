@@ -1356,7 +1356,12 @@ export class CodeViewer {
         // A click/tap on the row that is already selected asks for its detail.
         const again = sameRow(this.selectedRow, row);
         this.select(row, true);
-        if (again && typeof this.onReselect === 'function') this.onReselect(row);
+        if (again && typeof this.onReselect === 'function') {
+          // A tap's trailing click would land on the new sheet's backdrop and
+          // close it at once; swallow it (the mouse path waits it out instead).
+          if (this.lastPointerType && this.lastPointerType !== 'mouse') swallowTrailingClick = true;
+          this.onReselect(row);
+        }
       }
     };
     const openContext = (row, x, y) => {
