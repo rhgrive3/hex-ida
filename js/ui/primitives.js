@@ -752,10 +752,10 @@ export function attachTouchLongPress(el, onLongPress, { ms = 500, slop = 10 } = 
     if (event.pointerType === 'mouse' || event.isPrimary === false) return;
     cancel();
     start = { x: event.clientX, y: event.clientY, target: event.target };
-    timer = setTimeout(() => {
+    timer = setTimeout(() => { // clock-ok: long-press gesture timer (UI input only)
       timer = 0;
       if (!start) return;
-      firedAt = Date.now();
+      firedAt = Date.now(); // clock-ok: long-press gesture window (UI input only)
       const fired = start;
       start = null;
       // The release's click lands on whatever is under the finger after the
@@ -763,10 +763,11 @@ export function attachTouchLongPress(el, onLongPress, { ms = 500, slop = 10 } = 
       if (typeof document !== 'undefined') {
         const swallow = (event) => {
           document.removeEventListener('click', swallow, true);
-          if (Date.now() - firedAt < 800) { event.preventDefault(); event.stopPropagation(); }
+          event.preventDefault();
+          event.stopPropagation();
         };
         document.addEventListener('click', swallow, true);
-        setTimeout(() => document.removeEventListener('click', swallow, true), 800);
+        setTimeout(() => document.removeEventListener('click', swallow, true), 800); // clock-ok: drops the release-click guard after the gesture (UI input only)
       }
       onLongPress({ target: fired.target, clientX: fired.x, clientY: fired.y, preventDefault() {}, touchLongPress: true });
     }, ms);
@@ -783,7 +784,7 @@ export function attachTouchLongPress(el, onLongPress, { ms = 500, slop = 10 } = 
   const onContextMenu = (event) => {
     if (event.touchLongPress) return;
     if (start) { cancel(); return; }
-    if (firedAt && Date.now() - firedAt < 1000) {
+    if (firedAt && Date.now() - firedAt < 1000) { // clock-ok: long-press gesture window (UI input only)
       event.preventDefault();
       event.stopImmediatePropagation();
     }

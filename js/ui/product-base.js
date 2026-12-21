@@ -6063,7 +6063,7 @@ function restoreRouteScroll(host, target) {
     frame = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(apply) : (apply(), 0);
   });
   observer.observe(host, { childList: true, subtree: true });
-  const timer = setTimeout(stop, 5000);
+  const timer = setTimeout(stop, 5000); // clock-ok: stops re-applying the saved scroll after the view settles (UI only)
   for (const type of USER_SCROLL_EVENTS) host.addEventListener(type, stop, { capture: true, passive: true });
 }
 const USER_SCROLL_EVENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown'];
