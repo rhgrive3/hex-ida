@@ -215,3 +215,22 @@ export function displayReadonlyWords(code, raw, { image, bytes }) {
   for (const at of offsets.sort((a, b) => b - a)) code = code.slice(0, at) + code.slice(at + 1);
   return declarations.length ? declarations.join('\n') + '\n' + code : code;
 }
+
+// REG-ELF-O0-STACK-ADDRESS: t3 = (uintptr_t)stack_buf became an implicit
+// pointer-to-integer assignment. Restore only a copy present in the original
+// C with the same integer spill, within a single function and stack epoch.
+// Regression in tests/hex-ida-mcp.test.mjs.
+export function restoreStackAddress(code, raw) {
+  if (!code.includes(' = stack_buf;') || !raw.includes(' = (uintptr_t)stack_buf;') ||
+      code.length > 65536 || raw.length > 131072) return code;
+  const copy = /^    ([vt]\d+) = stack_buf;$/m.exec(code);
+  if (!copy || !raw.includes('\n    ' + copy[1] + ' = (uintptr_t)stack_buf;\n')) return code;
+  const before = code.slice(0, copy.index);
+  const start = before.indexOf('\n{\n');
+  if (start < 0 || /[{}]/.test(before.slice(start + 3).replaceAll(' = {0};', ';')) ||
+      !before.includes('\n    unsigned __int64 ' + copy[1] + ' = 0; // [sp+') ||
+      !/^    unsigned __int64 stack_buf\[\d+\] = \{0\}; \/\/ \[sp\+/m.test(before) ||
+      /\/\*|\\\n/.test(before.slice(start))) return code;
+  return code.slice(0, copy.index) + copy[0].replace('stack_buf', '(uintptr_t)stack_buf') +
+    code.slice(copy.index + copy[0].length);
+}

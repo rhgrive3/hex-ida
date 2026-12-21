@@ -2319,25 +2319,6 @@ function retypePointers(sigRec, recs, declRecs, sig, reexecutable = false) {
       if (coveredIndices.size !== n) { ok = false; break; }
     }
     if (!ok || !total || typeCount.size === 0) continue;
-    if (reexecutable && decl == null) {
-      // In reexecutable mode, only retype a uint64 parameter if it is unconditionally dereferenced
-      // (no null-check guard and no return of X), so differential integer-signature tests stay intact.
-      let hasZeroCmp = false;
-      let isReturned = false;
-      for (let ri = 0; ri < xRecs.length; ri++) {
-        const r = xRecs[ri];
-        if (r === decl) continue;
-        if (r.code === returnVarStr) { isReturned = true; break; }
-        if (r.code.includes('0') && (r.code.includes('==') || r.code.includes('!='))) {
-          RETYPE_CMP_ZERO_RE.lastIndex = 0;
-          for (const m of r.code.matchAll(RETYPE_CMP_ZERO_RE)) {
-            if (m[2] === X) { hasZeroCmp = true; break; }
-          }
-          if (hasZeroCmp) break;
-        }
-      }
-      if (hasZeroCmp || isReturned) continue;
-    }
     let P = null;
     let best = -1;
     for (const [t, n] of typeCount) if (n > best) { P = t; best = n; }
@@ -16929,10 +16910,6 @@ function finishTranslationUnit(lines, options) {
     const r = recs[ri];
     if (r.blank) continue;
     let code = rename.size ? replaceIdents(r.code, rename) : r.code;
-    if (registerCasts.has(ri)) {
-      code = code.replace(' = ' + registerCasts.get(ri) + ';', ' = (uintptr_t)' + registerCasts.get(ri) + ';');
-      touched = true;
-    }
     // Track pointer/array variable names per function so we do not wrap pointer args in redundant casts
     if (!options._foldHelpers && pointerParams.size) {
     if (r.indent === 0 && /\)$/.test(code)) {
@@ -16998,9 +16975,17 @@ function finishTranslationUnit(lines, options) {
     }
     r.code = code;
   }
-  if (!touched) return lines;
+  if (!touched && !registerCasts.size) return lines;
   const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
-  return recs.map((r) => recToLine(r, usesObjects));
+  const out = touched ? recs.map((r) => recToLine(r, usesObjects)) : lines.slice();
+  // REG-IDA-REGISTER-ADDRESS: reserializing the other lines can
+  // indent a preceding _QWORD declaration twice. Edit only the copy.
+  for (const [index, arg] of registerCasts) {
+    const item = out[index];
+    const text = lineText(item).replace(' = ' + arg + ';', ' = (uintptr_t)' + arg + ';');
+    out[index] = typeof item === 'string' ? text : { ...item, text };
+  }
+  return out;
 }
 
 /** Splits a translation unit into one chunk per function definition. */

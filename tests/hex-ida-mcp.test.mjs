@@ -13,6 +13,7 @@ import { File as NodeBufferFile } from 'node:buffer';
 import {
   createMcpServer,
   buildArm64DirectCallgraph,
+  collectPartialCallSites,
   StdioFrameDecoder,
   encodeFrame,
   unwrapDecompileValue,
@@ -1994,7 +1995,7 @@ it('REG-DWARF-CALL-ABI: verify direct and sibling calls without changing raw out
     'TQucn4M14neyA3Vm3j4+N47WwH/M8OcXyP9Ujfx3eWHejluZ/9v0rVI99jP8z8wxVHLW6f82xt8pOftlfZoF/nCB/N+vgb/H8MYC',
     '+H8A6rmec6gOAAA=',
   ].join(''));
-  const get = (call, name, style = 'ida') => call('decompile_function', { name, style });
+  const get = (call, name, style = 'ida') => call('decompile_function', { name, style, includeCallSites:true });
   await exerciseAarch64Mcp(image, async (_opened, call) => {
     const raw = await get(call, 'choose', 'raw');
     assert.ok(raw.lossReasons.includes('unknown-call-arguments'));
@@ -2016,6 +2017,7 @@ it('REG-DWARF-CALL-ABI: verify direct and sibling calls without changing raw out
     const sibling = await get(call, 'choose');
     assert.ok(sibling.lossReasons.includes('unknown-call-arguments'));
     assert.ok(sibling.lossReasons.includes('dropped-tail-call'));
+    assert.equal((await call('decompile_function', { name:'choose' })).callSites, undefined);
     assert.deepEqual(sibling.callSites, [{ address:'0x21019c', mnemonic:'b', target:'0x210164' }]);
     const direct = await get(call, 'direct');
     assert.ok(direct.lossReasons.includes('unknown-call-arguments'));
@@ -2054,4 +2056,39 @@ it('REG-ELF-ENTRY-DATA: retain only checked mapped words from the hidden prelude
   image.relocations.pop();
   section.perms.write = true;
   assert.equal(run(code, raw), code);
+});
+
+it('REG-MCP-PARTIAL-CALLS: require proven extents and merge imported and indirect sites', () => {
+  const startAddress = 0x1000n;
+  const instructions = [
+    { address:0x1000n, word:0x94000000, isCall:true, callTarget:0x1000n },
+    { address:0x1004n, word:0xd63f0100, isCall:true },
+    { address:0x1008n, word:0x94000002, isCall:true, callTarget:0x1010n },
+  ];
+  const run = (complete, endAddress) => collectPartialCallSites({
+    startAddress, endAddress, completeness:{ complete }, model:{ startAddress, instructions },
+  }, startAddress, 0x2000n, [{ address:startAddress, type:2, undefinedImport:true, symbol:'_malloc' }], true);
+  assert.equal(run(false, 0x100cn), null);
+  assert.equal(run(true, 0x2004n), null);
+  const pair = [{ address:'0x1000', symbol:'_malloc' }, { address:'0x1004', mnemonic:'blr', register:'x8' }];
+  assert.deepEqual(run(true, 0x1008n), pair);
+  assert.deepEqual(run(true, 0x100cn), [...pair, { address:'0x1008', mnemonic:'bl', target:'0x1010' }]);
+  for (let i = 3; i < 65; ++i) instructions.push({ ...instructions[1], address:startAddress + BigInt(4*i) });
+  assert.equal(run(true, 0x2000n), null);
+});
+
+it('REG-ELF-O0-STACK-ADDRESS: restore explicit stack backing conversions only for a matching saved address', async () => {
+  const { restoreStackAddress } = await import('../js/decompiler/linked-arm64-display.js');
+  const plain = `void probe(void)
+{
+    unsigned __int64 t2 = 0; // [sp+0x8]
+    unsigned __int64 stack_buf[4] = {0}; // [sp+0x20]
+    t2 = stack_buf;
+    read_words(t2);
+}`;
+  const converted = plain.replace(' = stack_buf;', ' = (uintptr_t)stack_buf;');
+  assert.equal(restoreStackAddress(plain, converted), converted);
+  assert.equal(restoreStackAddress(plain, plain), plain);
+  const shadow = plain.replace('    t2 = stack_buf;', '    {\n    int *t2;\n    t2 = stack_buf;\n    }');
+  assert.equal(restoreStackAddress(shadow, converted), shadow);
 });

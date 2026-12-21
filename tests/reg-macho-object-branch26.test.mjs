@@ -473,7 +473,7 @@ test('REG-OBJECT-DISPLAY: import names are symbolic and never change raw bytes o
   assert.doesNotMatch(view.code, /sub_[\da-f]+|0x40000/i);
   assert.match((await ext.decompile('_known_call_probe')).error, /macho-object-relocations-unapplied/);
   assert.deepEqual(Buffer.from(ext.session.bytes), before);
-  const copy = await ext.invoke('decompile_function', { name:'_make_buf', style:'ida' });
+  const copy = await ext.invoke('decompile_function', { name:'_make_buf', style:'ida', includeCallSites:true });
   assert.ok(!copy.error, copy.error);
   assert.equal(copy.representation, 'symbolic-pseudocode');
   assert.deepEqual(copy.callSites.map(s => s.symbol).sort(), ['_malloc', '_memcpy']);

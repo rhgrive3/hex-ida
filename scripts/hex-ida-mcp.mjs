@@ -19,7 +19,7 @@ import { File as NodeBufferFile } from 'node:buffer';
 import { openBinary } from '../js/binary/index.js';
 import { isElfMappingSymbol } from '../js/binary/elf-aarch64-mapping.js';
 import { extractCallGraphFromProgram, runWasmStructuralAnalysis } from '../js/analysis/wasm-suite.js';
-import { displayFrameSave, displayStackSlots, displayRetX0, displayGlobalSlots, displayReadonlyWords } from '../js/decompiler/linked-arm64-display.js';
+import { displayFrameSave, displayStackSlots, displayRetX0, displayGlobalSlots, displayReadonlyWords, restoreStackAddress } from '../js/decompiler/linked-arm64-display.js';
 import { idaStyleText } from '../js/decompiler/ida-style.js';
 import { projectElfStringDisplay } from '../js/decompiler/elf-string-display.js';
 import { vendorOf, learnVendors } from '../js/vendors.js';
@@ -317,6 +317,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
         name: { type: 'string', description: 'Function symbol name (used when address is omitted).' },
         path: { type: 'string', description: 'Optional binary path; defaults to the most recently active open binary.' },
         style: { type: 'string', enum: ['ida', 'raw', 'relocations'], description: 'Output: "ida" (default), "raw" pseudo-C, or "relocations" (unlinked Mach-O ARM64 assembly only).' },
+        includeCallSites: { type: 'boolean', description: 'Include up to 64 checked call operands in partial IDA results (default: false).' },
         maxLines: { type: 'integer', minimum: 1, maximum: 4000, description: 'Maximum output lines (default: 400).' },
       },
     },
@@ -463,6 +464,46 @@ function directTarget(session, site) {
   const w = elfWord(session, site);
   return w != null && (w & 0x7c000000) === 0x14000000
     ? site + BigInt((w << 6) >> 6) * 4n : null;
+}
+
+// REG-MCP-PARTIAL-CALLS (#10104). An analysis window can contain the next
+// function's BL. Require a proven end, including a later CFG proof. Merge
+// unlinked BL #0 names with ordinary BL/BLR sites, never synthetic targets.
+// See tests/hex-ida-mcp.test.mjs and tests/reg-macho-object-branch26.test.mjs.
+export function collectPartialCallSites(value, addr, upperBound, relocs, symbolic) {
+  const model = value?.model;
+  const end = value?.endAddress;
+  if (value?.completeness?.complete !== true || value.startAddress !== addr ||
+      typeof end !== 'bigint' || end <= addr || end > upperBound || end - addr > 16384n ||
+      !model || model.truncated || model.startAddress !== addr || !model.instructions?.length ||
+      model.instructions.length > 4096 || !Array.isArray(relocs) || relocs.length > 65536) return null;
+  const sites = [];
+  const relocated = new Set();
+  for (const r of relocs) {
+    if (typeof r.address !== 'bigint' || r.address < addr || r.address + 4n > end) continue;
+    relocated.add(r.address);
+    if (symbolic && r.type === 2 && r.undefinedImport && /^_[A-Za-z_]\w{0,126}$/.test(r.symbol)) {
+      sites.push({ address:formatHex(r.address), symbol:r.symbol });
+      if (sites.length > 64) return null;
+    }
+  }
+  for (const ins of model.instructions) {
+    const pc = ins.address;
+    if (typeof pc !== 'bigint' || pc < addr || pc + 4n > end || relocated.has(pc) ||
+        ins.data || ins.unknownMnemonic || ins.parseError || !Number.isInteger(ins.word)) continue;
+    const w = ins.word >>> 0;
+    if (ins.isCall && ((w & 0xfffffc1f) >>> 0) === 0xd63f0000 && ((w >>> 5) & 31) < 31) {
+      sites.push({ address:formatHex(pc), mnemonic:'blr', register:'x' + ((w >>> 5) & 31) });
+    } else if ((w >>> 26) === 0x25 || (w >>> 26) === 0x05) {
+      const target = pc + BigInt((w << 6) >> 6) * 4n;
+      const tail = (w >>> 26) === 0x05;
+      if (target !== ins.callTarget || target < 0n || target > 0xffffffffffffffffn ||
+          (!tail && !ins.isCall) || (tail && target >= addr && target < end)) continue;
+      sites.push({ address:formatHex(pc), mnemonic:tail ? 'b' : 'bl', target:formatHex(target) });
+    }
+    if (sites.length > 64) return null;
+  }
+  return sites.length ? sites.sort((a, b) => Number(BigInt(a.address) - BigInt(b.address))) : null;
 }
 
 // REG-DARWIN-PRINTF-PAIR (#10101). Darwin passes printf varargs at SP,
@@ -2077,51 +2118,13 @@ export function createMcpServer(options = {}) {
 
   /* ── Tool 4: decompile_function ───────────────────────────── */
 
-  // REG-MCP-PARTIAL-CALLS: fib's BL, apply's BLR and an unlinked BL #0
-  // all looked like a guessed prototype. Report the actual operands and
-  // unresolved import names, never the symbolic engine address or an arity.
-  // tests/hex-ida-mcp.test.mjs and tests/reg-macho-object-branch26.test.mjs
-  async function partialCallSites(session, app, query, snapshot, addr, reasons) {
+  async function partialCallSites(app, query, snapshot, addr, reasons) {
     const symbolic = reasons.includes('macho-object-symbolic-imports');
     if (!symbolic && !reasons.includes('unknown-call-arguments')) return null;
     const range = app.validatedFunctionRange(addr);
     if (!range.ok || range.start !== addr || range.end - addr > 16384n) return null;
-    const sites = [];
-    if (symbolic) {
-      for (const r of app.currentSlice()?.info?.relocations ?? []) {
-        if (r.type === 2 && r.undefinedImport && r.address >= addr && r.address < range.end &&
-            /^_[A-Za-z_]\w{0,126}$/.test(r.symbol)) {
-          sites.push({ address:formatHex(r.address), symbol:r.symbol });
-        }
-        if (sites.length > 64) return null;
-      }
-    } else {
-      const model = (await query.function(snapshot, addr))?.value?.model;
-      if (!model || model.truncated || model.startAddress !== addr || !model.instructions?.length ||
-          model.instructions.length > 4096) return null;
-      // A relocatable object can still contain local BLs. A relocation
-      // placeholder must not be decoded as a recursive call.
-      const relocs = app.currentSlice()?.info?.relocations ?? [];
-      if (relocs.length > 65536) return null;
-      const relocated = new Set(relocs.map(r => r.address));
-      for (const ins of model.instructions) {
-        const pc = ins.address;
-        if (typeof pc !== 'bigint' || pc < addr || pc + 4n > range.end || relocated.has(pc) ||
-            ins.data || ins.unknownMnemonic || ins.parseError || !Number.isInteger(ins.word)) continue;
-        const w = ins.word >>> 0;
-        if (ins.isCall && ((w & 0xfffffc1f) >>> 0) === 0xd63f0000 && ((w >>> 5) & 31) < 31) {
-          sites.push({ address:formatHex(pc), mnemonic:'blr', register:'x' + ((w >>> 5) & 31) });
-        } else if ((w >>> 26) === 0x25 || (w >>> 26) === 0x05) {
-          const target = pc + BigInt((w << 6) >> 6) * 4n;
-          const tail = (w >>> 26) === 0x05;
-          if (target !== ins.callTarget || (!tail && !ins.isCall) ||
-              (tail && (target >= addr && target < range.end))) continue;
-          sites.push({ address:formatHex(pc), mnemonic:tail ? 'b' : 'bl', target:formatHex(target) });
-        }
-        if (sites.length > 64) return null;
-      }
-    }
-    return sites.length ? sites.sort((a, b) => Number(BigInt(a.address) - BigInt(b.address))) : null;
+    const { value } = await query.function(snapshot, addr);
+    return collectPartialCallSites(value, addr, range.end, app.currentSlice()?.info?.relocations ?? [], symbolic);
   }
 
   async function handleDecompileFunction(args = {}) {
@@ -2236,8 +2239,9 @@ export function createMcpServer(options = {}) {
       const entryDisplay = projectMcpEntryName(callDisplay, lines, addr, name);
       const textConsumers = await stringConsumers(session, query, snapshot, lines);
       let projected = entryDisplay;
-      if (session.image.format === 'elf' && session.image.arch === 'arm64' &&
-          session.image.endian === 'little' && session.image.metadata.type === 2) {
+      const staticElf = session.image.format === 'elf' && session.image.arch === 'arm64' &&
+        session.image.endian === 'little' && session.image.metadata.type === 2;
+      if (staticElf) {
         projected = await displayCallPairs(projected, lines, session, query, snapshot);
         callerEvidence = projected !== entryDisplay;
         projected = displayFrameSave(projected, lines, site => elfWord(session, toBigIntOrNull(site)));
@@ -2252,11 +2256,11 @@ export function createMcpServer(options = {}) {
       const styled = idaStyleText(projectElfStringDisplay(projected, { ...session, textConsumers }));
       finalCode = dec.status?.reason === 'macho-object-symbolic-imports'
         ? darwinPrintPair(styled.code, lines, rt.app, session, addr)
-        : displayReadonlyWords(styled.code, projected, session);
+        : styled.code;
+      if (staticElf) finalCode = displayReadonlyWords(restoreStackAddress(finalCode, projected), projected, session);
       // REG-ELF-ENTRY-DATA: an unused ABI live-in is not a formal
       // parameter of an exact, prototyped C void(void) entry definition.
-      const entry = session.image.entrypoint === addr && session.image.format === 'elf' &&
-        session.image.metadata.type === 2 && symbols.functionPrototypeAt?.(addr)?.dwarfVoidEntry;
+      const entry = staticElf && session.image.entrypoint === addr && symbols.functionPrototypeAt?.(addr)?.dwarfVoidEntry;
       if (entry && entry.name === name && session.functions.some(fn => fn.start === addr && fn.size === entry.size)) {
         const sig = /^(?:void|unsigned __int64) (\w+)\((?:void|(?:unsigned __int64|double) a1(?:, unsigned __int64 a2)?)\)\n\{/m.exec(finalCode);
         if (sig && sig[1] === name && !/\ba[12]\b|\breturn\s+[^;\s]/.test(finalCode.slice(sig.index + sig[0].length))) {
@@ -2273,9 +2277,11 @@ export function createMcpServer(options = {}) {
       ...(dec.status?.completeness === 'partial' && dec.status.reason ? [dec.status.reason] : []),
       ...(Array.isArray(dec.status?.lossReasons) ? dec.status.lossReasons : []),
     ])];
-    const callSites = style === 'ida' && lossReasons.length
+    // REG-MCP-PARTIAL-CALLS: opt in so the existing compact client
+    // still sees the complete metadata for callers with many sites.
+    const callSites = args.includeCallSites === true && style === 'ida' && lossReasons.length
       ? await withWorkerOwner(session.workers, () =>
-        partialCallSites(session, rt.app, query, snapshot, addr, lossReasons)) : null;
+        partialCallSites(rt.app, query, snapshot, addr, lossReasons)) : null;
     const allLines = finalCode.split('\n');
     const truncated = allLines.length > maxLines;
     const outputCode = truncated ? allLines.slice(0, maxLines).join('\n') : finalCode;
