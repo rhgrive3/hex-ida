@@ -351,6 +351,70 @@ async function checkVirtualListResize(page, prefix) {
   }
 }
 
+// REG-SAMPLE-FIRST-READ: the welcome controls moved by 181px on a 393px
+// phone and the only shortcut to the explained list expired after 8s.
+async function checkFirstRead(browser, browserName, baseUrl) {
+  const ja = browserName === 'chromium';
+  const page = await browser.newPage({
+    viewport: ja ? { width: 393, height: 852 } : { width: 375, height: 667 },
+    locale: ja ? 'ja-JP' : 'en-US', isMobile: true, hasTouch: true,
+  });
+  const label = browserName + '/first read';
+  try {
+    await page.goto(baseUrl);
+    const guide = page.locator('#overlays .sheet:not(.parked)');
+    const next = guide.getByRole('button', { name: ja ? '次へ' : 'Next', exact: true });
+    const start = guide.getByRole('button', { name: ja ? 'サンプルを開く' : 'Open sample', exact: true });
+    await next.waitFor();
+    const first = await next.boundingBox();
+    check(label + ': first page offers the sample without scrolling', await start.isVisible()
+      && await start.evaluate(b => b.getBoundingClientRect().bottom <= innerHeight));
+    await next.tap();
+    const second = await next.boundingBox();
+    check(label + ': Next stays under the thumb', Math.abs(first.y - second.y) < 2 && Math.abs(first.x - second.x) < 2);
+    await next.tap();
+    check(label + ': the last step explains the actual return line', await guide.locator('.guide-example').innerText() === 'return a1 + a2;');
+    await guide.getByRole('button', { name: ja ? '前へ' : 'Previous', exact: true }).tap();
+    check(label + ': Previous restores the second page', await guide.locator('.guide-step').innerText() === '2 / 3');
+    await start.tap({ timeout: 3000 });
+    const workspace = page.locator('[data-screen="function"]');
+    const title = workspace.locator('.ui-screen-title');
+    await title.filter({ hasText: /^_main$/ }).waitFor();
+    const practice = workspace.getByRole('button', { name: ja ? '練習ガイド' : 'Practice', exact: true });
+    check(label + ': guide is in the function header, not over the navigation',
+      await practice.isVisible() && !(await page.locator('#overlays .toast.has-action').count()));
+    await practice.tap({ timeout: 3000 });
+    const rows = guide.locator('li[role="button"]');
+    await rows.first().waitFor();
+    const descriptions = await rows.locator('.sub').allTextContents();
+    check(label + ': all six descriptions use the selected language', descriptions.length === 6
+      && descriptions.every(s => s.length > 0 && /[ぁ-んァ-ン一-龯]/.test(s) === ja));
+    await rows.filter({ hasText: /^_add/ }).tap();
+    await title.filter({ hasText: /^_add$/ }).waitFor();
+    await workspace.locator('.ui-pseudocode-line').filter({ hasText: /return\s+a1\s*\+\s*a2/ }).first().waitFor();
+    check(label + ': practice remains available when reading the addition', await practice.isVisible());
+    await page.locator('.ui-product-chrome').getByRole('button', { name: ja ? '前の画面へ戻る' : 'Go back', exact: true }).tap();
+    await title.filter({ hasText: /^_main$/ }).waitFor();
+    await page.setViewportSize({ width: 320, height: 568 });
+    await practice.tap();
+    await rows.filter({ hasText: /^_apply_damage/ }).tap();
+    await title.filter({ hasText: /^_apply_damage$/ }).waitFor();
+    check(label + ': a long name fits beside Practice on a small phone',
+      await title.evaluate(el => el.scrollWidth <= el.clientWidth && el.clientWidth > 0));
+    // Same name and bytes, opened as a regular file: no practice-only UI.
+    await page.evaluate(async () => {
+      const { makeSampleFile } = await import('/js/sample.js');
+      await window.__app.openFile(makeSampleFile());
+      await window.__app.symbolsReady;
+      window.__hexUi.router.navigate('/function/' + window.__app.symbols.addrs[0] + '/pseudocode');
+    });
+    await workspace.locator('.ui-pseudocode-line:not(.prelude)').first().waitFor();
+    check(label + ': normal files do not acquire the sample guide', await practice.count() === 0);
+  } finally {
+    await page.close();
+  }
+}
+
 async function checkViewport(browserType, browserName, viewportName, width, height, baseUrl, screenshots = false) {
   const browser = await launchableOr(browserName, () => browserType.launch({ args: browserName === 'chromium' ? ['--no-sandbox'] : [] }));
   if (!browser) return;
@@ -381,6 +445,7 @@ async function checkViewport(browserType, browserName, viewportName, width, heig
       remoteFontRequests.push(route.request().url());
       route.abort();
     });
+    if (viewportName === 'phone-standard') await checkFirstRead(browser, browserName, baseUrl);
     await page.goto(baseUrl, { waitUntil: 'load' });
     await page.waitForFunction(() => !!window.__hexUi, null, { timeout: 10000 });
     check(`${browserName}/${viewportName}: startup makes zero remote Google Fonts requests`, remoteFontRequests.length === 0);

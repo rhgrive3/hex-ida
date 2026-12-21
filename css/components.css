@@ -1438,6 +1438,7 @@
 }
 .product-ui-ready .ui-workspace-head > .ui-screen-head-copy { order: 1; flex: 0 1 auto; max-width: 40%; }
 .product-ui-ready .ui-workspace-head > .ui-tabs { order: 2; flex: 1 1 auto; }
+.product-ui-ready .ui-workspace-head .ui-sample-guide { padding-inline: 9px; color: var(--ui-accent-strong); background: var(--ui-accent-soft); font-weight: 600; }
 .product-ui-ready .ui-workspace-head > .ui-screen-actions { order: 3; margin-left: auto; }
 .product-ui-ready .ui-workspace-head .ui-screen-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; overflow-wrap: normal; }
 .product-ui-ready .ui-workspace-head .ui-tab { min-height: 40px; padding-inline: 12px; }
@@ -1447,6 +1448,11 @@
   .product-ui-ready .ui-workspace-head > .ui-tabs { order: 4; flex-basis: 100%; }
   .product-ui-ready .ui-workspace-head .ui-screen-subtitle { display: none; }
   .product-ui-ready .ui-workspace-head .ui-screen-title { font-size: var(--ui-font-md); }
+  /* Keep the complete sample name (_apply_damage on a 320px phone)
+     readable beside Practice without changing ordinary file headers. */
+  .product-ui-ready .ui-workspace-head:has(.ui-sample-guide) .ui-screen-title {
+    white-space: normal; overflow-wrap: anywhere;
+  }
 }
 /* While reading a function: no file row and no file-warning banner (both
    stay on the other screens), and less padding above the head. */

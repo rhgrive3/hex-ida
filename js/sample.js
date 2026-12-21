@@ -684,13 +684,17 @@ export function makeSampleFile() {
 export const SAMPLE_GUIDE = {
   name: 'sample-arm64',
   functions: [
-    ['_add', '引数 2 つを足して返すだけ。いちばん小さい関数です。スタックも使いません。'],
-    ['_square', '受け取った値を掛け算して返します。mul 命令が見られます。'],
-    ['_sum_to', '1 から n までを足すループ。cmp と b.gt、そして上に戻る b が見どころです。'],
-    ['_greet', '文字列のアドレスを adrp + add で作り、外部の _puts をスタック経由で呼びます。'],
-    ['_apply_damage',
-      'ゲームでいちばんよくある形です。HP を読み込み、攻撃力 × 倍率を引いて、同じ場所へ書き戻します。' +
-      '「調べる」から「ダメージ計算」を選ぶと、この関数が根拠つきで候補に出てきます。'],
-    ['_main', 'ローカル変数をスタックに置きながら、上の関数を順に呼びます。ここから読み始めるとよいです。'],
+    ['_add', 'まずはここから。return a1 + a2; は、受け取った2つの数を足して返す行です。',
+      'Start here. The line return a1 + a2; adds the two inputs and returns the result.'],
+    ['_square', '同じ数どうしを掛けて二乗を求めます。3 を渡すと 3 × 3 で 9 になります。',
+      'Multiplies a number by itself. For example, 3 × 3 gives 9.'],
+    ['_sum_to', '1 から指定した数まで、繰り返し足します。3 を渡すと 1 + 2 + 3 で 6 になります。',
+      'Adds the numbers from 1 up to the input in a loop. For 3, the sum is 1 + 2 + 3 = 6.'],
+    ['_greet', 'あいさつの文字列を表示するために、別の関数 _puts を呼び出します。',
+      'Calls another function, _puts, to display a greeting.'],
+    ['_apply_damage', '攻撃力と倍率を掛けて HP から引きます。HP が 0 未満になるときは 0 にします。',
+      'Subtracts attack power times a multiplier from HP, keeping HP at or above zero.'],
+    ['_main', 'サンプルの出発点です。_add(3, 4) のように、別の関数を呼び出す箇所を探してみましょう。',
+      'The starting point. Look for calls to other functions, such as _add(3, 4).'],
   ],
 };

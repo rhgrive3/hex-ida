@@ -163,6 +163,9 @@
     max-height: calc(var(--ui-visual-height) - 48px);
     border-radius: var(--ui-radius-lg) var(--ui-radius-lg) 0 0;
   }
+  .product-ui-ready .sheet.welcome-sheet:not(.full) {
+    height: min(490px, calc(var(--ui-visual-height) - 48px));
+  }
   .product-ui-ready .sheet.full {
     inset: var(--ui-safe-top) var(--ui-safe-right) calc(var(--ui-safe-bottom) + var(--ui-keyboard-inset)) var(--ui-safe-left);
     width: auto;
