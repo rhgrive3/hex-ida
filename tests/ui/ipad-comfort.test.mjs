@@ -285,14 +285,14 @@ test('asm row menu: everyday actions first, the rest one tap away under 「そ�
     const topText = top.map((b) => b.textContent);
     assert.ok(top.length <= 9, `first level has ${top.length} items: ${topText.join(' / ')}`);
     assert.ok(topText.some((t) => /疑似C/.test(t)));
-    assert.ok(topText.some((t) => /相互参照/.test(t)));
+    assert.ok(topText.some((t) => /参照元|相互参照/.test(t)));
     assert.ok(topText.some((t) => /名前を付ける/.test(t)));
     assert.ok(topText.some((t) => /コピー…/.test(t)));
     assert.equal(topText.at(-1), 'その他…');
-    assert.ok(!topText.some((t) => /制御フロー図/.test(t)));
+    assert.ok(!topText.some((t) => /制御フロー図|フローを見る/.test(t)));
     top.at(-1).click();
     const more = menuLabels(dom.overlays).map((b) => b.textContent);
-    for (const want of [/制御フロー図/, /呼び出し図/, /メモを書く/, /ここから実行/, /範囲選択/, /データの流れをたどる/, /手動で復元する/]) {
+    for (const want of [/制御フロー図|フローを見る/, /呼び出し図|呼び出しを見る/, /メモを書く/, /ここから実行/, /範囲選択/, /データの流れをたどる/, /手動で復元する/]) {
       assert.ok(more.some((t) => want.test(t)), `${want} is reachable: ${more.join(' / ')}`);
     }
     menuLabels(dom.overlays).find((b) => /データの流れをたどる/.test(b.textContent)).click();

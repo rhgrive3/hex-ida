@@ -76,7 +76,7 @@ test('P1-1: CodeViewer.renderedRows reports the last drawn top row and row count
 function makeNoteViewer() {
   const v = Object.create(CodeViewer.prototype);
   Object.assign(v, {
-    mode: 'asm', showNotes: true, noteStyle: 'ja', hexJoined: false,
+    mode: 'asm', showNotes: true, _notesLayout: true, noteStyle: 'ja', hexJoined: false,
     _frameIsVarAsm: false, _frameArch: 'arm64', _ctx: null, _relocMap: null, _isRelocatableObject: false,
     _regionBranchTargets: new Set(), _cfgBranchTargets: null, _program: null,
     _selLo: -1, _selHi: -1, markedRow: -1,

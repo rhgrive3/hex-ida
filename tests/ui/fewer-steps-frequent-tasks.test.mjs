@@ -169,11 +169,17 @@ test('empty omnibox 検索 focuses the box; Esc no longer goes Back; tab switche
   assert.match(pb, /if \(!rawTrimmed\) \{ hideResults\(\); input\.focus\(\); return; \}/);
   const esc = pb.slice(pb.indexOf("if (event.key === 'Escape' && !hasOverlay && !event.metaKey"), pb.indexOf("if (hasOverlay || event.metaKey || event.ctrlKey || event.altKey) return;"));
   assert.doesNotMatch(esc, /goBack\(\)/);
-  const tabCalls = [...pb.matchAll(/tabs\(FUNCTION_TABS, [^\n]*/g)].map((m) => m[0]);
+  // Every function tab bar replaces the history entry between function tabs
+  // (the アセンブリ tab leaves the function screen, so Back returns to it).
+  const tabBars = (src) => [...src.matchAll(/tabs\(FUNCTION_TABS,[\s\S]*?\{ panelId/g)].map((m) => m[0]);
+  const REPLACES = /\{ replace: (?:true|next !== 'assembly') \}\)/;
+  const tabCalls = tabBars(pb);
   assert.ok(tabCalls.length >= 2);
-  for (const call of tabCalls) assert.match(call, /\{ replace: true \}\)/);
+  for (const call of tabCalls) assert.match(call, REPLACES);
   for (const rel of ['js/ui/product-hardened.js', 'js/ui/product-evidence-hardened.js']) {
-    for (const m of read(rel).matchAll(/tabs\(FUNCTION_TABS, [^\n]*/g)) assert.match(m[0], /\{ replace: true \}\)/, rel);
+    const calls = tabBars(read(rel));
+    assert.ok(calls.length >= 1, rel);
+    for (const call of calls) assert.match(call, REPLACES, rel);
   }
 });
 
