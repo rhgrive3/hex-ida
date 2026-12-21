@@ -239,8 +239,6 @@ export class CodeViewer {
   }
 
   visibleRows() { return Math.max(1, Math.floor(this.vp.clientHeight / this.rowH)); }
-  /** Top row and row count of the last render, read without touching layout (null before the first). */
-  renderedRows() { return this._drawnTop == null ? null : { top: this._drawnTop, visible: this._drawnVisible }; }
 
   topRow() {
     if (!this.totalRows) return 0;
@@ -305,7 +303,6 @@ export class CodeViewer {
     this._pendingAddressTarget = null;
     this.variableIndex.configureRegion(region, { architecture });
     this.region = region;
-    this._drawnTop = null; // renderedRows() describes the previous region until the next render
     this.modeAddressAnchor = null;
     this.variableRows = Object.freeze([]);
     this.variableError = null;
@@ -1226,7 +1223,6 @@ export class CodeViewer {
     const top=this._bigRows()
       ? rowIdentity(bigMax(0n,bigMin(this.totalRowsBig-1n,this.pageRow+BigInt(localTop))))
       : Math.max(0,Math.min(this.totalRows-1,localTop));
-    this._drawnTop=top;this._drawnVisible=visible;
     if(!sameRow(top,this.lastTopRow)){this.lastTopRow=top;this.onTopChange(top,this.rowAddress(top));}
     this._updateScrubber(trackH,visible,top);
   }

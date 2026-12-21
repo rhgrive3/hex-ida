@@ -53,22 +53,6 @@ test('P1-1: the per-frame address-bar update() does not re-measure the bar when 
   // Unchanged text is not rewritten (textContent always replaces the node and dirties layout).
   assert.match(body, /if \(cur\.textContent !== addrText\) cur\.textContent = addrText;/);
   assert.match(body, /if \(fn\.textContent !== fnText\) fn\.textContent = fnText;/);
-  // The selected-row check uses the rows the listing last drew, not scrollTop/clientHeight.
-  assert.match(body, /const drawn = viewer\.renderedRows\?\.\(\) \|\| null;/);
-  // Same frame as the listing render (one layout per frame), not a second rAF.
-  const sched = src.slice(end, src.indexOf('\n  };', end) + 5);
-  assert.match(sched, /queueMicrotask\(/);
-  assert.doesNotMatch(sched, /requestAnimationFrame\(update\)/);
-});
-
-test('P1-1: CodeViewer.renderedRows reports the last drawn top row and row count without layout reads', () => {
-  const v = Object.create(CodeViewer.prototype);
-  assert.equal(v.renderedRows(), null, 'nothing drawn yet');
-  let reads = 0;
-  const vp = { get clientHeight() { reads++; return 240; }, get scrollTop() { reads++; return 0; } };
-  Object.assign(v, { vp, rowH: 24, _drawnTop: 7, _drawnVisible: 10 });
-  assert.deepEqual(v.renderedRows(), { top: 7, visible: 10 });
-  assert.equal(reads, 0);
 });
 
 /* ── 2. viewer 解説 note cache ─────────────────────────────────── */
