@@ -1,13 +1,15 @@
 /**
- * Wave 11 Final 100% Coverage Gate Test (Lane I4: W11-100pct-test).
+ * Wave 11 ARM64 and x86_64 WASM coverage gate (Lane I4).
  *
  * Verifies under the WASM-first policy after Wave 11 (I1-I3) integration:
  *   1. All 13 real multi-arch binaries x all 40 ARM64 / arm64_32 functions decompile
  *      without error via `_engine: 'auto'`, producing non-empty valid C pseudocode
- *      (balanced syntax, no crashes), non-empty `lines`, and non-empty `sourceMap`,
- *      with 100% WASM coverage (`totalWasmDecompiles === totalArm64Functions`,
- *      40 / 40 = 100%).
- *   2. Explicit individual assertions that all 6 final Wave 11 target functions execute via WASM:
+ *      (balanced syntax, no crashes), non-empty `lines`, and non-empty `sourceMap`.
+ *      The default reaches WASM on 34/40; four named ObjC methods must run
+ *      in WASM with explicit opt-in, leaving only two exclusive-instruction
+ *      functions that intentionally reject in WASM (38/40 incl. opt-in).
+ *   2. Track the six original targets individually: dispatch uses WASM by
+ *      default, the ObjC methods do so with opt-in, and exclusive pairs fail closed.
  *      - `arm64_32-objc::-[Foo count]`
  *      - `arm64_32-objc::-[Foo setCount:]`
  *      - `arm64_32-objc::-[Foo(Cat) p]`
@@ -17,7 +19,7 @@
  *   3. All 3 real x86_64 binaries (`vertical-sysv-amd64.elf`, `vertical-microsoft-x64.exe`,
  *      `vertical-macho-x86_64.o`) `.text` sections succeed 3 / 3 through
  *      `wasmDecompileX86_64Function` (`getWasmCallCount('x86_64_decompile') >= 3`),
- *      completing 43 / 43 total real-binary WASM coverage.
+ *      independently of the ARM64 fallback policy.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -311,9 +313,9 @@ function buildFunctionDecompileInputs(fn) {
 
 // ---------------------------------------------------------------------------
 // 1. 13 real binaries x all 40 ARM64 / arm64_32 functions:
-//    WASM-first valid C output + 40 / 40 = 100% WASM coverage
+//    WASM-first valid C output, with exact allowed fallback identities.
 // ---------------------------------------------------------------------------
-test('Wave 11 100% ARM64 gate: 13 real binaries x 40/40 ARM64 & arm64_32 functions decompile via WASM-first with valid C output', async (t) => {
+test('Wave 11 ARM64 gate: 40/40 functions produce valid C, 38 use WASM including explicit ObjC opt-in', async (t) => {
   const arm64Cs = await createCapstoneArm64Session();
   try {
     resetAllTelemetry();
@@ -353,6 +355,11 @@ test('Wave 11 100% ARM64 gate: 13 real binaries x 40/40 ARM64 & arm64_32 functio
         assert.ok(wasmRes && typeof wasmRes === 'object', `${label}: decompile must return result object`);
         const wasmCode = extractPseudocode(wasmRes);
         assertValidCPseudocode(wasmCode, label);
+        if (fnKey === 'arm64_32-objc::-[Foo value]') {
+          assert.equal(fn.address, 0n, 'the real ObjC name replaces ltmp0 at the same entry');
+          assert.match(wasmCode, /-\[Foo value\]/, 'default output preserves the ObjC method identity');
+          assert.match(wasmCode, /\breturn\s+(?:42|0x2a)\s*;/);
+        }
 
         const wasmLines = normalizeLines(wasmRes);
         assert.ok(wasmLines.length > 0, `${label}: lines must be non-empty`);
@@ -404,12 +411,15 @@ test('Wave 11 100% ARM64 gate: 13 real binaries x 40/40 ARM64 & arm64_32 functio
     );
     // PR #9987 IR v2 fail-closed contracts:
     // - 2 load/store-exclusive functions intentionally reject in WASM (HEX_ERR_UNSUPPORTED / wasm_status_4)
-    // - 3 ObjC method names require allowGeneralObjcWasm: true under IR v2 (default mode -> unsupported_objc_name)
+    // - 4 ObjC method names require allowGeneralObjcWasm: true under IR v2
+    //   (default mode -> unsupported_objc_name). The named function at VA 0
+    //   is -[Foo value], not Clang's raw same-address ltmp0 section alias.
     const EXPECTED_FAIL_CLOSED_EXCLUSIVE = [
       'arm64-semantic-holdout::unsupported_pair_exclusive',
       'arm64-fpsimd-holdout::exclusive_pair',
     ];
     const EXPECTED_DEFAULT_OBJC_FALLBACK = [
+      'arm64_32-objc::-[Foo value]',
       'arm64_32-objc::-[Foo count]',
       'arm64_32-objc::-[Foo setCount:]',
       'arm64_32-objc::-[Foo(Cat) p]',
@@ -430,20 +440,34 @@ test('Wave 11 100% ARM64 gate: 13 real binaries x 40/40 ARM64 & arm64_32 functio
     const fbCounts = getFallbackCounts();
     assert.equal(fbCounts['decompile:wasm_status_4'] || 0, EXPECTED_FAIL_CLOSED_EXCLUSIVE.length);
     assert.equal(fbCounts['decompile:unsupported_objc_name'] || 0, EXPECTED_DEFAULT_OBJC_FALLBACK.length);
-    // Verify the 3 arm64_32-objc methods DO execute via WASM when allowGeneralObjcWasm: true is passed
+    // Verify the same four arm64_32-objc methods execute via WASM with opt-in.
     const objcSpec = REAL_CORPUS_SPECS.find((sp) => sp.id === 'arm64_32-objc');
     const objcImg = openBinary(new Uint8Array(fs.readFileSync(objcSpec.file)), { strings: true, _engine: 'auto' });
     const objcSec = resolveExecutableSection(objcImg);
     const objcDecoded = decodeArm64Section(objcImg, objcSec, arm64Cs);
     const objcFns = extractFunctionsFromSection(objcImg, objcSec, objcDecoded);
+    const wasmOptInKeys = [];
     for (const fn of objcFns) {
-      if (!fn.name.startsWith('-[')) continue;
+      if (!fn.name.startsWith('-[') && !fn.name.startsWith('+[')) continue;
       const { model, baseOpts } = buildFunctionDecompileInputs(fn);
       const before = getWasmCallCount('decompile');
       const res = decompile(model, { ...baseOpts, _engine: 'auto', allowGeneralObjcWasm: true });
       assert.equal(getWasmCallCount('decompile'), before + 1, `${fn.name} must execute in WASM with allowGeneralObjcWasm: true`);
-      assertValidCPseudocode(extractPseudocode(res), `arm64_32-objc::${fn.name}(allowGeneralObjcWasm)`);
+      const key = `arm64_32-objc::${fn.name}`;
+      const code = extractPseudocode(res);
+      assertValidCPseudocode(code, `${key}(allowGeneralObjcWasm)`);
+      if (fn.name === '-[Foo value]') assert.match(code, /\breturn\s+(?:42|0x2a)\s*;/);
+      if (fn.name === '-[Foo(Cat) p]') assert.match(code, /\breturn\s+(?:7|0x7)\s*;/);
+      const lines = normalizeLines(res);
+      assert.ok(lines.length > 0, `${key}: opt-in lines must be non-empty`);
+      assert.ok(
+        normalizeSourceMap(res, lines).some((entry) => entry.addresses.length > 0),
+        `${key}: opt-in sourceMap must include instruction provenance`,
+      );
+      wasmOptInKeys.push(key);
     }
+    assert.deepEqual(wasmOptInKeys.sort(), [...EXPECTED_DEFAULT_OBJC_FALLBACK].sort());
+    assert.equal(getWasmCallCount('decompile'), EXPECTED_ARM64_FUNCTION_COUNT - EXPECTED_FAIL_CLOSED_EXCLUSIVE.length);
   } finally {
     arm64Cs.close();
   }

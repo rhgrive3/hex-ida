@@ -610,9 +610,11 @@ async function readObjectRelocationsForSlice(info, offset, size) {
     for (const sec of seg.sections || []) allSections.push(sec);
   }
   const hasAnyReloc = allSections.some((sec) => sec && sec.nreloc > 0);
+  info.objectRelocationsComplete = true;
   if (!hasAnyReloc) return relocations;
 
   let rawSymbolNames = [];
+  let trustedLocalSymbols = null;
   if (info.symtab && info.symtab.nsyms > 0 && info.symtab.valid !== false) {
     const entrySize = info.is64 ? 16 : 12;
     const nsyms = Math.min(info.symtab.nsyms, SYMBOL_MAX);
@@ -628,17 +630,23 @@ async function readObjectRelocationsForSlice(info, offset, size) {
         ]);
         if (symBuf.length >= entrySize && strBuf.length > 0) {
           const parsed = MachO.parseSymbols(symBuf, strBuf, info.is64);
-          if (parsed && Array.isArray(parsed.names)) rawSymbolNames = parsed.names;
+          if (parsed && Array.isArray(parsed.names)) {
+            rawSymbolNames = parsed.names;
+            if (!parsed.capped && nsyms === info.symtab.nsyms && strLen === info.symtab.strsize
+                && symBuf.length === nsyms * entrySize && strBuf.length === strLen) trustedLocalSymbols = parsed;
+          }
         }
       } catch { /* best-effort symbol resolution for relocations */ }
     }
   }
 
   const MAX_RELOCS = 200_000;
-  for (const sec of allSections) {
+  for (let sectionIndex = 0; sectionIndex < allSections.length; sectionIndex++) {
+    const sec = allSections[sectionIndex];
     if (!sec || !sec.nreloc || sec.nreloc <= 0) continue;
     const relOff = BigInt(sec.reloff || 0);
     if (relOff >= size) {
+      info.objectRelocationsComplete = false;
       info.truncated = true;
       info.diagnostics.push((sec.name || 'section') + ': relocation table outside slice');
       continue;
@@ -650,12 +658,40 @@ async function readObjectRelocationsForSlice(info, offset, size) {
       info.diagnostics.push((sec.name || 'section') + ': relocation table is truncated');
     }
     const count = Math.min(declared, availableEntries, MAX_RELOCS);
+    if (count !== declared) info.objectRelocationsComplete = false;
     if (count <= 0) continue;
     try {
       const relocBuf = await readRange(offset + relOff, count * 8);
-      const parsed = MachO.parseSectionRelocations(relocBuf, sec, rawSymbolNames, allSections, info.is64);
-      for (const r of parsed) relocations.push(r);
-    } catch { /* skip unreadable relocation range */ }
+      const parsed = MachO.parseSectionRelocations(relocBuf, sec, rawSymbolNames, allSections, info.is64, info);
+      if (relocBuf.length !== count * 8 || parsed.truncated || parsed.length !== count) info.objectRelocationsComplete = false;
+      for (const r of parsed) {
+        const i = r.symbolIndex;
+        // REG-MACHO-OBJECT-LOCAL-BL: Clang references a static function via
+        // an external-form relocation (nlist index), not an external symbol.
+        // Only a plain N_SECT local in this exact section is address evidence.
+        // Refuse global/private externals, aliases and undefined entries.
+        if (info.is64 && info.isArm64 && r.type === 2 && r.pcrel && r.length === 2 && r.extern && r.symbol
+            && trustedLocalSymbols?.types[i] === 0x0e && trustedLocalSymbols.sects[i] === sectionIndex + 1) {
+          const target = trustedLocalSymbols.values[i];
+          const secEnd = sec.addr + sec.size;
+          if (target >= sec.addr && target + 4n <= secEnd) r.localTarget = target;
+        }
+        // REG-OBJECT-DISPLAY (#10101): nlist identity matters. A common
+        // symbol or a coalescible definition is not an undefined import.
+        if (info.is64 && info.isArm64 && r.extern && r.length === 2 && r.symbol && trustedLocalSymbols) {
+          const { types, sects, values } = trustedLocalSymbols;
+          if (r.type === 2 && types[i] === 1 && sects[i] === 0 && values[i] === 0n)
+            r.undefinedImport = true;
+          const owner = allSections[sects[i] - 1];
+          if ((r.type === 3 || r.type === 4) && types[i] === 0x0e && owner?.validMapping &&
+              owner.segment === '__TEXT' && owner.name === '__cstring' && owner.cstrings &&
+              !owner.zerofill && !owner.exec && !owner.nreloc &&
+              values[i] >= owner.addr && values[i] < owner.addr + owner.size)
+            r.stringTarget = values[i];
+        }
+        relocations.push(r);
+      }
+    } catch { info.objectRelocationsComplete = false; }
   }
   return relocations;
 }
@@ -1544,6 +1580,32 @@ const looksLikePrologue = Words.looksLikePrologue;
  * 命令の並びだけから当てていたころは適合率 73.6% / 再現率 64.8% だった。
  * 表を先に読むだけで、どちらも大きく上がる。
  */
+const arm64ObjectBranchRelocationCache = new WeakMap();
+function arm64ObjectBranchRelocationSites(info, region) {
+  if (info?.filetype !== 1 || info.isArm64 !== true) return null;
+  // Any missing entry may describe a branch placeholder, even for an empty prefix.
+  if (info.objectRelocationsComplete === false) return { has: () => true };
+  if (!info.relocations?.length) return null;
+  let bySection = arm64ObjectBranchRelocationCache.get(info);
+  if (!bySection) {
+    // REG-MACHO-OBJECT-BRANCH26: Clang leaves the B/BL field at zero for
+    // link-time ARM64_RELOC_BRANCH26 (e.g. BL _strlen). Its bits point back
+    // to the call site; that is not a function-entry or local branch edge.
+    // tests/reg-macho-object-branch26.test.mjs also covers a real unrelocated
+    // BL-to-self. Check the table, not the immediate or the site address.
+    bySection = new Map();
+    for (const r of info.relocations) {
+      if (r.type !== 2 || r.pcrel !== true || r.length !== 2) continue;
+      const key = JSON.stringify([r.segment, r.section]);
+      let sites = bySection.get(key);
+      if (!sites) bySection.set(key, sites = new Set());
+      sites.add(r.address);
+    }
+    arm64ObjectBranchRelocationCache.set(info, bySection);
+  }
+  return bySection.get(JSON.stringify([region.segment || '', region.section || ''])) ?? null;
+}
+
 async function guessFunctions({ regionId, limit, requestId, epoch }) {
   const region = regions.get(regionId);
   if (!region) throw new Error('Unknown region.');
@@ -1565,6 +1627,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }) {
   };
 
   const slice = slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
+  const relocatedBranchSites = arm64ObjectBranchRelocationSites(slice?.info, region);
   const imageBase = slice && slice.info ? slice.info.textVM : null;
   const unwind = slice ? (slice.regions || []).find((r) => r.section === '__unwind_info' && r.size > 0n) : null;
   let unwindMetadataTruncated = false;
@@ -1745,14 +1808,14 @@ async function guessFunctions({ regionId, limit, requestId, epoch }) {
         if (t != null && t >= lo && t < hi) addAux(conditionalTargets, t);
       }
 
-      if (Words.isBranchImm(w)) {
+      if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
         const t = Words.branchImm26(w, pc);
         if (t != null && t >= lo && t < hi) addAux(directBranchTargets, t);
       }
 
       // bl の飛び先
       let callTarget = null;
-      if (Words.isCallImm(w)) {
+      if (Words.isCallImm(w) && !relocatedBranchSites?.has(pc)) {
         callTarget = Words.branchImm26(w, pc);
         if (callTarget != null && callTarget >= lo && callTarget < hi && found.size < cap) found.add(callTarget);
       }
@@ -1774,7 +1837,7 @@ async function guessFunctions({ regionId, limit, requestId, epoch }) {
   const rnOf = (w) => w == null ? -1 : ((w >>> 5) & 0x1f);
   const rmOf = (w) => w == null ? -1 : ((w >>> 16) & 0x1f);
   const branchToKnown = (w, pc) => {
-    if (w == null || !Words.isBranchImm(w)) return false;
+    if (w == null || !Words.isBranchImm(w) || relocatedBranchSites?.has(pc)) return false;
     const t = Words.branchImm26(w, pc);
     return t != null && (found.has(t) || dataCandidates.has(t));
   };
@@ -2100,6 +2163,8 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   let memoryCapped = false;
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
   const fnStarts = functionStartsForRegion(region);
+  const slice = slices.find((s) => (s.regions || []).some((r) => r.id === regionId));
+  const relocatedBranchSites = arm64ObjectBranchRelocationSites(slice?.info, region);
   const inlineStringRefFilter = typeof __programStringRanges === 'function';
   const stringRanges = inlineStringRefFilter ? buildSortedStringRanges(__programStringRanges()) : null;
   const inlineCanonicalKinds = typeof __crossBinaryExactKind === 'function';
@@ -2191,7 +2256,14 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
               }
               index += subKinds.length;
 
-              if (subCalls > 0 && !callsCapped) {
+              // REG-MACHO-OBJECT-BRANCH26: the WASM byte scanner has no
+              // relocation table. Ignore placeholder edges *by source site*
+              // before charging them against the published call-edge budget.
+              if (relocatedBranchSites) {
+                for (let i = 0; i < subCalls && !callsCapped; i++) {
+                  if (!relocatedBranchSites.has(subCallFrom[i])) addCall(subCallFrom[i], subCallTo[i]);
+                }
+              } else if (subCalls > 0 && !callsCapped) {
                 const needCalls = nCalls + subCalls;
                 while (callFrom.length < needCalls && growCalls()) { /* grow */ }
                 const room = callFrom.length - nCalls;
@@ -2306,12 +2378,8 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
         if (index < kinds.length) kinds[index] = inlineCanonicalKinds ? canonicalProgramKind(w, kind) : kind;
 
         if (kind === Words.KIND.CALL || kind === Words.KIND.INDCALL) {
-          if (kind === Words.KIND.CALL) {
-            const t = Words.branchImm26(w, pc);
-            if (t != null && !callsCapped) {
-              if (nCalls === callFrom.length && !growCalls()) callsCapped = memoryCapped = true;
-              if (nCalls < callFrom.length) { callFrom[nCalls] = pc; callTo[nCalls] = t; nCalls++; }
-            }
+          if (kind === Words.KIND.CALL && !relocatedBranchSites?.has(pc)) {
+            addCall(pc, Words.branchImm26(w, pc));
           }
           provenance.control(w, pc, kind);
           continue;
@@ -2408,6 +2476,12 @@ async function scanProgram({ regionId, requestId, epoch, callLimit, refLimit, ki
   if (inlineStringRefFilter) __inlineStringRefFilteredResults.add(result);
   if (inlineCanonicalKinds) __inlineCanonicalKindsResults.add(result);
   return result;
+
+  function addCall(pc, target) {
+    if (target == null || callsCapped) return;
+    if (nCalls === callFrom.length && !growCalls()) callsCapped = memoryCapped = true;
+    if (nCalls < callFrom.length) { callFrom[nCalls] = pc; callTo[nCalls] = target; nCalls++; }
+  }
 
   function addRef(pc, target, k) {
     if (target == null || refsCapped) return;
@@ -3376,6 +3450,10 @@ function getScanMeta({ regionId }) {
     functionStarts,
     stringRanges,
     hasDataInCode: Boolean(region?.dataInCode?.length),
+    hasObjectBranchRelocations: !!arm64ObjectBranchRelocationSites(
+      slices.find((s) => (s.regions || []).some((r) => r.id === regionId))?.info,
+      region,
+    ),
     __transfer: [functionStarts.buffer],
   };
 }

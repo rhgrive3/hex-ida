@@ -2670,6 +2670,40 @@ function resolveFpCallArg(explicitArgs, ir, inst, fpIdx, isFloat) {
   return null;
 }
 
+// REG-ELF-DIRECT-INPUTS: use the existing SSA operands, never a name or
+// stale argument registers from before a BL. This estimate stays partial.
+function preparedInputs(ctx, inst, target, values, texts) {
+  if (!ctx.opts.allowLinkedStorageDisplay || target == null) return null;
+  const summary = ctx.opts.linkedCallInputs?.[target];
+  if (!summary || !Number.isInteger(summary.arity) || summary.arity < 0 || summary.arity > 8) return null;
+  const insns = ctx.model.instructions;
+  const at = inst.row - ctx.model.startRow;
+  if (insns[at]?.callTarget !== target || insns[at].row !== inst.row) return null;
+  if (summary.arity === 0) return summary;
+  const pending = new Set(Array.from({ length:summary.arity }, (_, i) => i));
+  for (let k = at - 1; k >= Math.max(0, at - 24); --k) {
+    const ins = insns[k];
+    if (ins.isCall || ins.isBranch || ins.isReturn || ins.unknownMnemonic || ins.parseError || ins.data) break;
+    for (const n of pending) {
+      if (!ins.writes?.includes((summary.fp ? 'v' : 'x') + n)) continue;
+      if (summary.fp) {
+        if (ins.mnemonic !== 'fmov' || ins.ops[0]?.text !== 's' + n || ins.reads.length) return null;
+      } else {
+        const row = values[n]?.def?.row;
+        // A spill can carry the MOV's SSA copy at its own row. Only
+        // the store of that exact register to SP may intervene.
+        const spill = insns[k+1];
+        if (row !== ins.row && !(row === spill?.row && spill.mnemonic === 'str' &&
+            spill.reads.includes('x' + n) && spill.reads.includes('sp'))) return null;
+        if (!texts[n] || texts[n] === 'unknown') return null;
+      }
+      pending.delete(n);
+    }
+    if (!pending.size) return summary;
+  }
+  return null;
+}
+
 function callRecord(inst, ctx) {
   if (ctx.callCache.has(inst.id)) {
     const trace = initialValueTraces.get(ctx), cursor = initialValueCursor(ctx);
@@ -2761,15 +2795,24 @@ function callRecord(inst, ctx) {
       try { override = ctx.opts.callPrototypeFor?.(target, name, inst) || null; } catch { override = null; }
       if (!override) override = inst.callPrototype ?? inst.extra?.callPrototype ?? null;
       const knownSig = knownCallSignature(name);
+      let paramTypes = knownSig?.paramTypes;
       const knownProto = knownCallPrototype(name);
+      const prepared = !knownProto && !knownSig && !override && !slotEv && !modelCall?.api?.args &&
+        isAArch64 && target !== ctx.opts.addr ? preparedInputs(ctx, inst, target, values, argText) : null;
+      if (prepared) {
+        ctx.unknownOrdinaryCallArity = true;
+        ctx.unknownCallArities++;
+        if (prepared.fp) paramTypes = Array(prepared.arity).fill('float');
+        else override = { arity:prepared.arity };
+      }
       const hasFpSigParams = !override && isAArch64
-        && Array.isArray(knownSig?.paramTypes)
-        && knownSig.paramTypes.some((t) => t === 'float' || t === 'double');
+        && Array.isArray(paramTypes)
+        && paramTypes.some((t) => t === 'float' || t === 'double');
       if (hasFpSigParams) {
         resolvedArgs = [];
         let gpIdx = 0;
         let fpIdx = 0;
-        for (const paramType of knownSig.paramTypes) {
+        for (const paramType of paramTypes) {
           if (paramType === 'float' || paramType === 'double') {
             const idx = fpIdx++;
             const reg = paramType === 'float' ? `s${idx}` : `d${idx}`;

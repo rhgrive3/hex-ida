@@ -300,7 +300,12 @@ export function inferTypes(model) {
     const writesFpRet = writes.includes('v0') || writes.includes('d0') || writes.includes('s0');
     if (!writesGpRet && !writesFpRet) continue;
     const base = (insn.mnemonic || '').toLowerCase();
-    if (/^f/.test(base) && !/^fcvt(?:[mpznas][su]|zs|zu)/.test(base)) {
+    // FMOV into W0/X0 is a bit transfer into the integer return bank.
+    if (base === 'fmov' && writesGpRet && !writesFpRet && ops[0]?.cls === 'gp') {
+      noteSize(retEvi, ops[0].bits === 32 ? 4 : 8);
+      retEvi.unsigned++;
+    }
+    else if (/^f/.test(base) && !/^fcvt(?:[mpznas][su]|zs|zu)/.test(base)) {
       retEvi.float++;
       const w = ops[0] && ops[0].text ? widthOfRegisterName(ops[0].text) : null;
       noteSize(retEvi, w ? w.bytes : 8);

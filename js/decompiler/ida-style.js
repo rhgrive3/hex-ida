@@ -225,6 +225,26 @@ function mask(text) {
   return { code: code.trim(), lits, cmt };
 }
 
+// The raw emitters mark incomplete argument lists with these comments.
+const CALL_ARGUMENT_LOSS_NOTES = new Set([
+  '/* arguments unknown */',
+  '/* , additional arguments unknown */',
+  '/* varargs unknown */',
+  '/* , varargs unknown */',
+]);
+
+function callArgumentLossNoteCounts(lines) {
+  const counts = new Map();
+  for (const item of lines) {
+    const text = lineText(item);
+    if (!text.includes('arguments unknown */') && !text.includes('varargs unknown */')) continue;
+    for (const literal of mask(text).lits) {
+      if (CALL_ARGUMENT_LOSS_NOTES.has(literal)) counts.set(literal, (counts.get(literal) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
 // #9993: __hexlitN__ is local to one row. Only mask()'s unpadded
 // indexes denote literals, not a name like __hexlit00__.
 const ROW_LITERAL_RE = /__hexlit(0|[1-9]\d*)__/g;
@@ -17126,6 +17146,43 @@ function functionChunks(recs) {
   return { chunks, tail: start };
 }
 
+// REG-IDA-ELSE-BREAK: the native clean view can coalesce terminating
+// else branches in a binary search and leave unreachable sibling breaks.
+// A bare, unconditional break already leaves the shared enclosing block;
+// without an intervening label or directive the next bare break is dead.
+function pruneDisplaySiblingBreaks(lines) {
+  const isBreak = (line) => /^\s*break;\s*$/.test(lineText(line));
+  if (!lines.some((line, i) => i > 0 && isBreak(line) && isBreak(lines[i - 1]))) return lines;
+  const lex = { inBlockComment: false, inString: '' };
+  const out = [];
+  let continuation = false, prevCode = '', kept = null;
+  for (const item of lines) {
+    const text = lineText(item);
+    const isDirective = continuation || /^\s*#/.test(text);
+    continuation = /\\\s*$/.test(text);
+    const inLiteral = lex.inBlockComment || Boolean(lex.inString);
+    if (!isDirective) countCodeBraces(text, lex);
+    const bare = !isDirective && !inLiteral && isBreak(item);
+    const indent = item && typeof item === 'object' && item.indent != null
+      ? item.indent : /^\s*/.exec(text)[0];
+    if (bare && kept?.indent === indent) {
+      if (typeof out[out.length - 1] === 'object') {
+        out[out.length - 1] = mergeSourceObjects(out[out.length - 1], [item]);
+      }
+      continue;
+    }
+    out.push(item);
+    kept = bare && (prevCode === '{' || prevCode === '}' || prevCode.endsWith(';'))
+      ? { indent } : null;
+    if (isDirective || inLiteral) prevCode = '';
+    else {
+      const code = mask(text.trim()).code.trim();
+      if (code) prevCode = code;
+    }
+  }
+  return out.length === lines.length ? lines : out;
+}
+
 export function idaStyleLines(lines, options = {}) {
   if (!Array.isArray(lines) || lines.length === 0) return { lines: Array.isArray(lines) ? lines.slice() : [], applied: false };
   try {
@@ -17188,7 +17245,24 @@ export function idaStyleLines(lines, options = {}) {
       const chunkOpts = reexecutable
         ? { ...options, reexecutable: true, hideCompilePrelude: false, hideHelpers: false }
         : (from === 0 ? options : { ...options, hideCompilePrelude: true });
-      const done = idaStyleCore(part, chunkOpts);
+      let done = idaStyleCore(part, chunkOpts);
+      if (done && !reexecutable) {
+        // REG-IDA-CALL-ARGUMENT-LOSS: Folding t = f(/* arguments unknown */)
+        // into return t can render f() in the native style core. Reuse the
+        // existing JS style core on that chunk, or keep the raw chunk if
+        // neither style path retains the evidence.
+        const originalNotes = callArgumentLossNoteCounts(part);
+        if (originalNotes.size) {
+          const losesNotes = (candidate) => {
+            const notes = callArgumentLossNoteCounts(candidate);
+            return [...originalNotes].some(([note, count]) => (notes.get(note) ?? 0) < count);
+          };
+          if (losesNotes(done)) {
+            done = chunkOpts._engine === 'js' ? null : idaStyleCore(part, { ...chunkOpts, _engine: 'js' });
+            if (done && losesNotes(done)) done = null;
+          }
+        }
+      }
       if (done) applied = true;
       segments.push({ lines: done ?? part, helper: foldHelpers && !!sigs[c] && c !== target, from });
     }
@@ -17243,10 +17317,16 @@ export function idaStyleLines(lines, options = {}) {
       if (next !== arr) applied = true;
       return next;
     };
+    const pruneBreaks = (arr) => {
+      if (reexecutable) return arr;
+      const next = pruneDisplaySiblingBreaks(arr);
+      if (next !== arr) applied = true;
+      return next;
+    };
     const joined = segments.flatMap((seg) => seg.lines);
     const finished = reexecutable ? joined : finishTranslationUnit(joined, { ...options, _foldHelpers: foldHelpers });
     if (!foldHelpers) {
-      const finalLines = applyPtrArrayPass(finished);
+      const finalLines = applyPtrArrayPass(pruneBreaks(finished));
       return { lines: finalLines, applied };
     }
     const usesObjects = lines.some((x) => x !== null && typeof x === 'object');
@@ -17275,7 +17355,7 @@ export function idaStyleLines(lines, options = {}) {
         if (!hide) out.push(segLines[k]);
       }
     }
-    const finalOut = applyPtrArrayPass(out);
+    const finalOut = applyPtrArrayPass(pruneBreaks(out));
     return { lines: finalOut, applied };
   } catch {
     return { lines: lines.slice(), applied: false };

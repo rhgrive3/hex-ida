@@ -71,6 +71,29 @@ function lookupInferredParamStructs(registry, addrHex, fnName) {
 }
 
 
+// REG-DWARF-ARM64-RET-X0: a type spelling alone is not evidence of
+// which register supplies the result. The DWARF reader proves one exact
+// 4-byte range with a complete scalar prototype and a direct X0 parameter.
+function witnessedArm64RetX0Overlay(words, baseAddr, arch, isArm64Ilp32, prototype, opts) {
+  const witness = prototype?.dwarfRetX0;
+  if (!witness || arch !== 'arm64' || isArm64Ilp32 ||
+      words.length !== 1 || words[0] !== 0xd65f03c0 ||
+      witness.address !== String(baseAddr) ||
+      prototype.params?.length !== 1 ||
+      prototype.returnType !== witness.type || prototype.params[0].type !== (witness.inputType ?? witness.type) ||
+      prototype.params[0].name !== witness.paramName ||
+      hasOverlayWork({ ...opts, functionPrototype: null })) return null;
+  const abi = opts?.abiAdapter?.id;
+  if (witness.inputType && (!opts.allowLinkedStorageDisplay || (abi && abi !== 'aapcs64'))) return null;
+  if (abi && abi !== 'aapcs64' && abi !== 'darwin-arm64') return null;
+  if (prototype.callingConvention || prototype.convention || prototype.cc) return null;
+  const prefix = `${baseAddr}:`;
+  return { notes: {
+    types: new Map([[prefix + 'a1', witness.inputType ?? witness.type], [prefix + 'ret', witness.type]]),
+    vars: new Map([[prefix + 'a1', witness.paramName]]),
+  } };
+}
+
 function canonicalSnapshot(model) {
   const snapshot = model?.__canonicalDecompiler ?? null;
   if (!snapshot || typeof snapshot !== 'object') return null;
@@ -513,7 +536,7 @@ function tryWasmDecompile(model, opts) {
   }
   const overlayActive = hasOverlayWork(opts);
   const pointerSizeBytes = isArm64Ilp32 ? 4 : 8;
-  const wasmRes = wasmDecompileArm64Function({
+  const wasmArgs = {
     words,
     baseAddr,
     funcName,
@@ -527,9 +550,20 @@ function tryWasmDecompile(model, opts) {
     sections: opts?.sections ?? model?.sections ?? null,
     functionPrototype: opts?.functionPrototype ?? model?.functionPrototype ?? null,
     abiAdapter: opts?.abiAdapter ?? null,
+    allowLinkedStorageDisplay: opts?.allowLinkedStorageDisplay === true,
+    dwarfLinkedGpCalls: opts?.allowLinkedStorageDisplay === true ? opts?.dwarfLinkedGpCalls ?? null : null,
+    dwarfGlobals: opts?.dwarfGlobals ?? model?.dwarfGlobals ?? null,
     userOverlayOpts: overlayActive ? opts : null,
     allowGeneralObjcWasm: opts?.allowGeneralObjcWasm === true || opts?.objcSyntax === 'c',
-  });
+  };
+  const identityOverlay = witnessedArm64RetX0Overlay(
+    words, baseAddr, arch, isArm64Ilp32, wasmArgs.functionPrototype, opts);
+  // Ask native SSA to preserve the explicitly identified X0 live-in. Do
+  // not synthesize a source-level return after emitting unrelated code.
+  let wasmRes = identityOverlay
+    ? wasmDecompileArm64Function({ ...wasmArgs, functionPrototype: null, userOverlayOpts: identityOverlay })
+    : null;
+  if (!wasmRes?.userContextApplied) wasmRes = wasmDecompileArm64Function(wasmArgs);
   if (!wasmRes) return { result: null, fallbackReason: 'wasm_rejected' };
   if (checkAbort()) {
     return {

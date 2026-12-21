@@ -804,3 +804,89 @@ test('textual unsigned magic division rejects a wrapping uint64 product', async 
   assert.equal(matchMagicDivision('((uint64_t)((uint32_t)x) * 3074457345618258603ULL) >> 63'), null);
   assert.match(matchMagicDivision('((uint64_t)((uint32_t)x) * 0xAAAAAAABULL) >> 33'), /\/ 3\b/);
 });
+
+// REG-ARM64-VECTOR-BYTES: exercise the legacy fallback through the same
+// operand parser and register materializer as a decoded Mach-O function.
+test('ARM64 vector reduction keeps its three inputs, byte offset and register bits', () => {
+  const lines = ['eor3 v0.16b, v2.16b, v0.16b, v3.16b', 'ext v1.16b, v0.16b, v0.16b, #8',
+    'eor v0.8b, v0.8b, v1.8b', 'fmov x0, d0', 'ret'];
+  const words = [0xce000c40, 0x6e004001, 0x2e211c00, 0x9e660000, 0xd65f03c0];
+  const model = modelOf(lines);
+  model.instructions.forEach((i, n) => { i.word = words[n]; });
+  const code = decompiledText(decompileLegacy(model, { addr:0x100000n, name:'reduce_bytes' }));
+  assert.match(code, /v0 = v2 \^ v0 \^ v3;/);
+  assert.match(code, /v1 = .*v0 >> 64.*\|.*v0 << 64/);
+  assert.doesNotMatch(code, /__asm|double|<< 128|\.\.\./);
+  assert.doesNotMatch(render(buildValues(model).defs.get(3).x0), /double/);
+  model.instructions[2].word = 0x2e211c01;
+  assert.match(render(buildValues(model).defs.get(3).x0), /double/);
+  model.instructions[1].word = 0x6e000001;
+  const zero = decompiledText(decompileLegacy(model, { addr:0x100000n, name:'reduce_bytes' }));
+  assert.match(zero, /v1 = v0;/);
+  assert.doesNotMatch(zero, /<< 128/);
+});
+
+test('REG-ARM64-VECTOR-BYTES: ADDS loop tests the updated counter only once', () => {
+  const model = modelOf(['mov x10, #-16', 'eor v0.8b, v1.8b, v0.8b', 'adds x10, x10, #8',
+    'b.ne #0x100004', 'fmov x0, d0', 'ret']);
+  const words = [0x928001ea, 0x2e201c20, 0xb100214a, 0x54ffffc1, 0x9e660000, 0xd65f03c0];
+  model.instructions.forEach((i, n) => { i.word = words[n]; });
+  const code = decompiledText(decompileLegacy(model, { addr:0x100000n, name:'reduce_loop' }));
+  assert.doesNotMatch(code, /double|\(x10 \+ 8\) != 0/);
+  assert.match(code, /x10\)? != 0/);
+});
+
+test('REG-ARM64-VECTOR-BYTES: MOV to byte zero after MOVI retains only eight bits', () => {
+  const model = modelOf(['movi v0.2d, #0', 'mov v0.b[0], w9', 'eor v0.8b, v1.8b, v0.8b',
+    'fmov x0, d0', 'ret']);
+  const words = [0x6f00e400, 0x4e011d20, 0x2e201c20, 0x9e660000, 0xd65f03c0];
+  model.instructions.forEach((i, n) => { i.word = words[n]; });
+  const insert = render(buildValues(model).defs.get(1).v0);
+  assert.match(insert, /& (255|0xFF)\b/i);
+});
+
+test('REG-ARM64-ADDS-FLAGS #10101: sample either operand once and keep flags across an overwrite', () => {
+  const loop = (src, cc, middle = []) => decompiledText(decompileLegacy(modelOf([
+    'mov x10, #-16', 'eor v0.8b, v1.8b, v0.8b', 'adds x10, ' + src,
+    ...middle, 'b.' + cc + ' #0x100004', 'mov x0, x10', 'ret',
+  ]), { addr:0x100000n, name:'test_flags' }));
+  assert.match(loop('x9, x10', 'ne'), /while \(\(uint64\)\(x10\) != 0\)/);
+  assert.match(loop('x10, #8', 'mi'), /while \(\(int64\)\(x10\) < 0\)/);
+  assert.match(loop('x10, #8', 'pl'), /while \(\(int64\)\(x10\) >= 0\)/);
+  const overwrite = ['crc32x w11, w1, x10', 'add x10, x2, #16', 'crc32x w12, w1, x10'];
+  for (const cc of ['ne', 'mi', 'lt', 'cs', 'hi', 'vs']) {
+    const code = loop('x10, #8', cc, overwrite);
+    assert.match(code, /__hex_adds_l2 = \(uint64_t\)\(x10\);[\s\S]*x10 = __hex_adds_l2 \+ __hex_adds_r2;[\s\S]*x10 = .* \+ 16;/);
+    const branch = code.split('while (')[1].split(';')[0];
+    assert.match(branch, /__hex_adds_l2/);
+    assert.match(branch, /__hex_adds_r2/);
+    assert.doesNotMatch(branch, /\bx10\b/);
+  }
+});
+
+test('REG-ARM64-VECTOR-BYTES #10101: shared loads and calls are evaluated once before byte insertion', () => {
+  for (const [producer, word, reg, effect] of [
+    ['ldr w9, [x0]', 0xb9400009, 9, /\*\(uint32 \*\)/g],
+    ['bl #0x100808', 0x94000202, 0, /sub_100808\(\)/g],
+  ]) {
+    const model = modelOf([producer, 'movi v0.2d, #0', 'mov v0.b[0], w' + reg,
+      'eor v0.8b, v1.8b, v0.8b', 'fmov x2, d0', 'add x0, x2, x' + reg, 'ret']);
+    const words = [word, 0x6f00e400, 0x4e011c00 + reg * 32, 0x2e201c20, 0x9e660002,
+      0x8b000040 + reg * 65536, 0xd65f03c0];
+    model.instructions.forEach((i, n) => { i.word = words[n]; });
+    const code = decompiledText(decompileLegacy(model, { addr:0x100000n, name:'shared_byte' }));
+    assert.equal(code.match(effect)?.length, 1, code);
+    const name = /\b(x\d+(?:_\d+)?) = (?:\*|sub_)/.exec(code)?.[1];
+    assert.ok(name && code.indexOf(name + ' = ') < code.indexOf(' & 255;'), code);
+    assert.ok(code.includes(name + ' & 255;') && code.includes(' + ' + name + ';'), code);
+    // Overwriting the GP source cannot change the already inserted byte.
+    const overwrite = modelOf([producer, 'movi v0.2d, #0', 'mov v0.b[0], w' + reg,
+      'mov x' + reg + ', #7', 'eor v0.8b, v1.8b, v0.8b', 'fmov x2, d0', 'add x0, x2, x' + reg, 'ret']);
+    words.splice(3, 0, 0xd28000e0 + reg);
+    overwrite.instructions.forEach((i, n) => { i.word = words[n]; });
+    const changed = decompiledText(decompileLegacy(overwrite, { addr:0x100000n, name:'overwritten_byte' }));
+    assert.equal(changed.match(effect)?.length, 1, changed);
+    assert.match(changed, /(?:sub_100808\(\)|\*\(uint32 \*\)\(a1\)) & 255;/);
+    assert.match(changed, /return .* \+ 7;/);
+  }
+});

@@ -719,13 +719,24 @@ function parseThin(bytes, opts) {
       if (isSymbolFunctionCandidate(image, sym.address, false) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) image.functions.push(functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 }));
     }
   } else {
+    // REG-MACHO-OBJECT-BRANCH26: Clang MH_OBJECT places an ltmp0 section
+    // anchor at the same address as the first externally or locally named
+    // function. The canonical merge keeps the first equal-ranked name.
+    // Preserve both raw symbols and both seeds' authority while putting
+    // the actual name ahead of the temporary alias (see the worker's rule).
+    const temporarySeeds = filetype === 1 ? [] : null;
     for (const sym of image.symbols) {
       if (!sym.defined || sym.address == null) continue;
       // A symbol is only a high-confidence function seed when its section is
       // explicitly S_ATTR_PURE_INSTRUCTIONS. S_ATTR_SOME_INSTRUCTIONS alone
       // only proves a mixed section contains some code, not this symbol (#5559).
-      if (isSymbolFunctionCandidate(image, sym.address, true) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) image.functions.push(functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 }));
+      if (isSymbolFunctionCandidate(image, sym.address, true) && sym.name !== '__mh_execute_header' && metadataBudget.take({ objects:1, operations:1, estimatedHeapBytes:128 }, 'symbol-function-fallback')) {
+        const seed = functionSeed(sym.address, { name: sym.name, source: 'symbol', confidence: 0.9 });
+        if (temporarySeeds && sym.binding === 'local' && /^(?:ltmp|Ltmp|L_)\d*$/.test(sym.name)) temporarySeeds.push(seed);
+        else image.functions.push(seed);
+      }
     }
+    if (temporarySeeds) for (const seed of temporarySeeds) image.functions.push(seed);
   }
 
   image.metadata.machoMetadata = metadataBudget.snapshot();
@@ -961,6 +972,23 @@ function readRawMachOSymbolNames(r, symtabs, bits, budget = null, maxSymbols = 2
   return names;
 }
 
+// The relocation's symbol index identifies an exact table slot. A same-named
+// definition elsewhere in the image must not turn an undefined link symbol
+// into a concrete address; common symbols carry a size, not a definition.
+function objectBranchSymbolDefinition(r, symtabs, sections, index, symbol) {
+  const st = symtabs.length === 1 ? symtabs[0] : null;
+  if (!st || index >= st.nsyms || st.symoff + st.nsyms * 16 > r.length
+      || st.stroff + st.strsize > r.length || !/^[!-~]{1,256}$/.test(symbol || '')) return null;
+  const pos = st.symoff + index * 16;
+  const strx = r.u32(pos);
+  if (strx === 0 || strx + symbol.length >= st.strsize || r.u8(st.stroff + strx + symbol.length) !== 0) return null;
+  const type = r.u8(pos + 4), ordinal = r.u8(pos + 5), value = r.u64(pos + 8);
+  if (type === 0x01 && ordinal === 0) return value === 0n ? 'undefined-external' : 'common';
+  if ((type & ~0x11) !== 0x0e) return null;
+  const owner = sections[ordinal - 1];
+  return owner && value >= owner.address && value < owner.address + owner.size ? 'defined-in-object' : null;
+}
+
 function parseObjectRelocations(r, symtabs, image, bits, sharedBudget = null) {
   const budget = ensureMachOMetadataBudget(image, sharedBudget);
   const sectionsWithRelocs = image.sections.filter((sec) => sec && sec.nreloc > 0);
@@ -1023,7 +1051,10 @@ function parseObjectRelocations(r, symtabs, image, bits, sharedBudget = null) {
           symbol = target.segment && target.name ? `${target.segment},${target.name}` : (target.name || null);
         }
       }
+      const symbolDefinition = isArm64 && is64 && extern && type === 2 && symbol
+        ? objectBranchSymbolDefinition(r, symtabs, image.sections, symbolIndex, symbol) : null;
       image.relocations.push({
+        ...(symbolDefinition ? { symbolDefinition } : {}),
         address: baseAddr + BigInt(rAddress),
         section: sec.name || '',
         segment: sec.segment || '',

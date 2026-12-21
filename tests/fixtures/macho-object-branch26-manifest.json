@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "fixtures": {
+    "t1.o": {
+      "size": 1144,
+      "sha256": "b3cf74df8a0900c1b73a41e705a1db351832391ac3445a451f1ef174d77e1ece"
+    },
+    "controls.o": {
+      "size": 584,
+      "sha256": "3445a72b62b47989721ab39f51e9586fc23b2a136140db53c5a0dc3b1e46cce7"
+    },
+    "linked": {
+      "size": 17024,
+      "sha256": "54ba563cb6bfff18a8a4b7855cee3712d6b7174630fffa01dc04c7e6d1a53ea5"
+    },
+    "local-pos.o": {
+      "size": 608,
+      "sha256": "3273bd299b9dc7eff16238acddf2b35ef4ae54903d3513686dfb42fd883adb2c"
+    },
+    "local-pos-linked": {
+      "size": 16832,
+      "sha256": "3e07b4629e830caa6096d2153516393dbfd64699c1c6478e15fe56d0c49c012a"
+    },
+    "local-zero.o": {
+      "size": 608,
+      "sha256": "282188fdbacd90241d79d3c42198e36d4e69aed4f796ffe564079172beed696b"
+    },
+    "global-hidden.o": {
+      "size": 608,
+      "sha256": "ed8d1a758482f54743e227d466fbd66cb561a05f799f22f4982324d8a914f461"
+    },
+    "external.o": {
+      "size": 1160,
+      "sha256": "19c276c27fc1918f5633a51ef5d9b282c6b51c8f8dc2bcd9a7d6371b58b90918"
+    }
+  }
+}

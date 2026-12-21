@@ -336,6 +336,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
     : null;
   const validCache = reqCache && reqCache.file === file && reqCache.epoch === currentEpoch ? reqCache : null;
   const lo = region.vmAddr, hi = region.vmAddr + region.size;
+  const relocatedBranchSites = slice?.info?.filetype === 1 ? arm64ObjectBranchRelocationSites(slice.info, region) : null;
   const imageBase = slice && slice.info ? slice.info.textVM : null;
   const data = new Set(), structured = new Set(), relativeCodeCandidates = new Set(), imageRelativeCodeCandidates = new Set();
   const exactMetadata = __addressBitmap(region);
@@ -660,7 +661,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       if (prevEnd) terminalStarts.add(pc);
       if (prevWord != null && Words.isBr(prevWord)) indirectTerminalStarts.add(pc);
       if (prevWord != null && Words.classifyWord(prevWord) === Words.KIND.TRAP) trapTerminalStarts.add(pc);
-      if (Words.isCallImm(w)) {
+      if (Words.isCallImm(w) && !relocatedBranchSites?.has(pc)) {
         const t = Words.branchImm26(w, pc);
         if (t != null && t >= lo && t < hi) directCalls.add(t);
       }
@@ -668,7 +669,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         const t = Words.condBranchTarget(w, pc);
         if (t != null && t >= lo && t < hi) conditionalTargets.add(t);
       }
-      if (Words.isBranchImm(w)) {
+      if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
         const t = Words.branchImm26(w, pc);
         if (t != null && t >= lo && t < hi && directBranches.length < 400000) {
           directBranches.push(Number(pc - lo), Number(t - lo));
@@ -694,7 +695,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
         flushAdrpReturnRun();
       }
 
-      if (prevWord != null && Words.isBranchImm(w)) {
+      if (prevWord != null && Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
         const t = Words.branchImm26(w, pc);
         const pairRestoresFrame = (x) => {
           if (x == null) return false;
@@ -764,7 +765,7 @@ async function __functionEvidence(region, slice, requestId, unwindLimit = 200_00
       // shape and no other control-flow instruction form a robust table-like
       // function layout. Learn both the width and shape from the binary.
       if (lastDirectNextBranch != null && betweenDirectNextKinds.length <= 8) betweenDirectNextKinds.push(currentKind);
-      if (Words.isBranchImm(w)) {
+      if (Words.isBranchImm(w) && !relocatedBranchSites?.has(pc)) {
         const nextTarget = Words.branchImm26(w, pc);
         if (nextTarget === pc + 4n) {
           if (lastDirectNextBranch != null && betweenDirectNextKinds.length >= 2 && betweenDirectNextKinds.length <= 8) {

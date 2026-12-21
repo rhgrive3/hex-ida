@@ -25,7 +25,8 @@ template <size_t N>
 std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_success = true,
                       const char* declared_return = nullptr,
                       const hex::decompiler::UserDecompileContext* ctx = nullptr,
-                      IrV2OutputIntent intent = IrV2OutputIntent::Display) {
+                      IrV2OutputIntent intent = IrV2OutputIntent::Display,
+                      const SsaCallProtoLookup* protos = nullptr) {
   hex::Arena sa, oa;
   sa.init_fixed(scratch, sizeof(scratch));
   oa.init_fixed(output, sizeof(output));
@@ -38,6 +39,15 @@ std::string decompile(const uint32_t (&words)[N], const char* name, bool expect_
   in.emit_stdint_header = true;
   in.user_ctx = ctx;
   in.output_intent = intent;
+  if (protos) {
+    in.protos = protos;
+    in.abi_variant = hex::abi::Arm64AbiVariant::AAPCS64;
+    in.callee_name = [](void*, uint64_t target, uint32_t* n) -> const char* {
+      if (target != 0x2000u) return nullptr;
+      *n = 6u;
+      return "var_gp";
+    };
+  }
   static hex::decompiler::UserDecompileContext user{};
   if (declared_return) {
     user.reset();
@@ -353,6 +363,80 @@ bool launch(const char* file, char* const argv[]) {
   int status = 0;
   return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+static std::string check_ccmp_display_conjunction() {
+  // Original simple signed and unsigned scalar forms, built by the same
+  // ARM64 decode/SSA/native emitter as the product. No source types supplied.
+  const uint32_t and32[] = {0x6b01001fu, 0x7a43b044u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t or32[] = {0x6b01001fu, 0x7a43a040u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t and64[] = {0xeb01001fu, 0xfa43b044u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t both_nz[] = {0x7100001fu, 0x7a401824u, 0x1a9f07e0u, 0xd65f03c0u};
+  // CCMN, N-only and chained CCMP are deliberately not admitted.
+  const uint32_t ccmn[] = {0x6b01001fu, 0x3a43b044u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t raw_sign[] = {0x6b01001fu, 0x7a43b044u, 0x1a9f57e0u, 0xd65f03c0u};
+  const uint32_t chained[] = {0x6b01001fu, 0x7a43b044u, 0x7a43c044u, 0x1a9fd7e0u, 0xd65f03c0u};
+  const uint32_t wide_cset[] = {0x6b01001fu, 0x7a43b044u, 0x9a9fd7e0u, 0xd65f03c0u};
+  // One CCMP also feeds a second CSET, or a conditional branch that
+  // selects between that CSET value and a separate returned constant.
+  const uint32_t shared[] = {0x6b01001fu, 0x7a43b044u, 0x1a9fd7e0u, 0x1a9f17e1u,
+                            0x4a010000u, 0xd65f03c0u};
+  const uint32_t shared_branch[] = {0x6b01001fu, 0x7a43b044u, 0x1a9fd7e0u, 0x54000040u,
+                                   0xd65f03c0u, 0x52800040u, 0xd65f03c0u};
+  const auto projected_and = decompile(and32, "ccmp_and32");
+  const auto projected_or = decompile(or32, "ccmp_or32");
+  const auto projected_wide = decompile(and64, "ccmp_and64");
+  const auto projected_nz = decompile(both_nz, "ccmp_both_nz");
+  auto has_only_boolean = [](const std::string& text, const char* op) {
+    assert(text.find(op) != std::string::npos);
+    assert(text.find(" >> ") == std::string::npos);
+    assert(text.find(" ? ") == std::string::npos);
+  };
+  has_only_boolean(projected_and, " && ");
+  has_only_boolean(projected_or, " || ");
+  has_only_boolean(projected_wide, " && ");
+  has_only_boolean(projected_nz, " && ");
+  // REG-CCMP-FIXED-GP: the displayed Boolean still occupies a W register.
+  const uint32_t fixed_gp[] = {0xa9bf7bfdu, 0x7100001fu, 0x7a401824u, 0x1a9f07e0u,
+                               0x940003fcu, 0xa8c17bfdu, 0xd65f03c0u};
+  hex::abi::TypeDesc arg{};
+  arg.type_name = "uint32_t";
+  arg.bits = 32u;
+  arg.bytes = 4u;
+  hex::abi::CallPrototype proto{};
+  proto.args = &arg;
+  proto.arg_count = 1u;
+  proto.has_args = true;
+  proto.variadic = true;
+  proto.fixed_param_count = 1;
+  proto.has_return = true;
+  proto.ret.type_name = "uint32_t";
+  proto.ret.bits = 32u;
+  proto.ret.bytes = 4u;
+  proto.ret.returns_value = true;
+  SsaCallProtoLookup lookup{};
+  lookup.user = &proto;
+  lookup.resolve = [](void* user, uint64_t, uint32_t, hex::abi::CallPrototype* out) -> bool {
+    *out = *static_cast<const hex::abi::CallPrototype*>(user);
+    return true;
+  };
+  const auto call = decompile(fixed_gp, "ccmp_fixed", true, nullptr, nullptr,
+                              IrV2OutputIntent::Display, &lookup);
+  has_only_boolean(call, " && ");
+  assert(call.find("var_gp(uint32_t, ...") != std::string::npos);
+  for (const auto& other : {decompile(ccmn, "ccmp_add_flags"),
+                            decompile(raw_sign, "ccmp_raw_signed"),
+                            decompile(chained, "ccmp_chained"),
+                            decompile(wide_cset, "wide_cset"),
+                            decompile(shared, "ccmp_shared"),
+                            decompile(shared_branch, "ccmp_shared_branch"),
+                            decompile(and32, "ccmp_and32_strict", true, nullptr, nullptr,
+                                      IrV2OutputIntent::Recompile)}) {
+    assert(other.find(" >> ") != std::string::npos);
+    assert(other.find(" && ") == std::string::npos);
+    assert(other.find(" || ") == std::string::npos);
+  }
+  return projected_and + projected_or + projected_wide + projected_nz;
+}
+
 }  // namespace
 
 int main() {
@@ -364,6 +448,41 @@ int main() {
   decompile(dmb, "dmb_ordered_effect", false);
   decompile(dsb, "dsb_ordered_effect", false);
   decompile(isb, "isb_ordered_effect", false);
+  // HEX-SDIV32-PRODUCT-SIGN: Clang 19 -O2 for signed x/10 and x%3.
+  const uint32_t sdiv10[] = {0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
+      0xd37ffd09u, 0x9362fd08u, 0x0b090100u, 0xd65f03c0u};
+  const uint32_t smod3[] = {0x528aaac8u, 0x72aaaaa8u, 0x9b287c08u,
+      0xd37ffd09u, 0xd360fd08u, 0x0b090108u, 0x0b080508u, 0x4b080000u, 0xd65f03c0u};
+  const auto sdiv10_c = decompile(sdiv10, "product_sign_sdiv10");
+  const auto smod3_c = decompile(smod3, "product_sign_smod3");
+  if (sdiv10_c.find(" / 10") == std::string::npos ||
+      smod3_c.find(" % 3") == std::string::npos) {
+    std::fprintf(stderr, "HEX-SDIV32-PRODUCT-SIGN: quotient/remainder not recovered:\n%s\n%s\n",
+                 sdiv10_c.c_str(), smod3_c.c_str());
+    std::abort();
+  }
+  // LSR64 by 34 does not preserve the sign bits that are still visible
+  // in the low word (unlike LSR64 by exactly 32 in the %3 sequence).
+  const uint32_t sdiv10_lsr[] = {0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
+      0xd37ffd09u, 0xd362fd08u, 0x0b090100u, 0xd65f03c0u};
+  const auto sdiv10_lsr_c = decompile(sdiv10_lsr, "product_sign_lsr");
+  assert(sdiv10_lsr_c.find(" / 10") == std::string::npos);
+  // The sign of an unrelated X register is not the sign of the product.
+  const uint32_t sdiv10_unrelated_sign[] = {0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
+      0xd37ffc29u, 0x9362fd08u, 0x0b090100u, 0xd65f03c0u};
+  const auto sdiv10_unrelated_c = decompile(sdiv10_unrelated_sign, "product_sign_unrelated");
+  assert(sdiv10_unrelated_c.find(" / 10") == std::string::npos);
+  // q + (q << 2) is not q*3. Preserve the altered remainder sequence.
+  const uint32_t smod3_shift2[] = {0x528aaac8u, 0x72aaaaa8u, 0x9b287c08u,
+      0xd37ffd09u, 0xd360fd08u, 0x0b090108u, 0x0b080908u, 0x4b080000u, 0xd65f03c0u};
+  const auto smod3_shift2_c = decompile(smod3_shift2, "product_sign_shift2");
+  assert(smod3_shift2_c.find(" % 3") == std::string::npos);
+  // ADDS w8,w8,w9; CSET w9,CS; ADD w0,w8,w9. Quotient rewrite must
+  // preserve the separate carry live-use of both original ADD operands.
+  const uint32_t sdiv10_flags[] = {0x528ccce8u, 0x72acccc8u, 0x9b287c08u,
+      0xd37ffd09u, 0x9362fd08u, 0x2b090108u, 0x1a9f37e9u, 0x0b090100u, 0xd65f03c0u};
+  const auto sdiv10_flags_c = decompile(sdiv10_flags, "product_sign_flags");
+  assert(sdiv10_flags_c.find(" / 10") != std::string::npos);
   const uint32_t adc[] = {0xeb01001fu, 0x9a030040u, 0xd65f03c0u};  // cmp x0,x1; adc x0,x2,x3
   const uint32_t sbc[] = {0xeb01001fu, 0xda030040u, 0xd65f03c0u};  // cmp x0,x1; sbc x0,x2,x3
   const uint32_t adc_w[] = {0x6b01001fu, 0x1a030040u, 0xd65f03c0u};  // cmp w0,w1; adc w0,w2,w3
@@ -492,6 +611,26 @@ uint64_t __hex_bfm64(uint64_t d, uint64_t n, unsigned r, unsigned s) {
     return UINT64_C(0x5566778899aabbcc);
 }
 )c";
+  // REG-ADDS-W-GE: signed binary search with two loop-carried operands.
+  // Preserve W wrap on the result, widen only the NZCV condition.
+  const uint32_t search_words[] = {
+    0x71000429, 0x540001cb, 0x2a1f03ea, 0x2b0a0128, 0x1a88a508, 0x13017d08,
+    0xb868d80b, 0x6b02017f, 0x54000100, 0x5100050c, 0x6b02017f, 0x1a88a54a,
+    0x1a8cb129, 0x6b09015f, 0x54fffead, 0x12800008, 0x2a0803e0, 0xd65f03c0,
+  };
+  const auto midpoint = decompile(search_words, "signed_search");
+  assert(midpoint.find("43605") == std::string::npos);
+  assert(midpoint.find(">= 0") != std::string::npos);
+  const auto strict_midpoint = decompile(search_words, "strict_search", true, nullptr, nullptr,
+                                         IrV2OutputIntent::Recompile);
+  assert(strict_midpoint.find("43605") != std::string::npos);
+  text += check_ccmp_display_conjunction();
+  text += sdiv10_c;
+  text += smod3_c;
+  text += sdiv10_lsr_c;
+  text += sdiv10_unrelated_c;
+  text += smod3_shift2_c;
+  text += sdiv10_flags_c;
   text += decompile(adc, "adc");
   text += decompile(sbc, "sbc");
   text += decompile(adc_w, "adc_w");
@@ -732,6 +871,36 @@ static int known_fp_join_ok(void) {
 }
 int main(void) {
     if (!known_fp_join_ok()) return 1;
+    // Exercise signed overflow boundaries, high bits ignored by W-register
+    // comparisons, and both truth values of each conditional producer.
+    const uint64_t nx[] = {0, 1, 0x7fffffffu, 0x80000000u, 0xffffffffu,
+                           UINT64_C(0x100000000), UINT64_C(0x7fffffffffffffff),
+                           UINT64_C(0x8000000000000000), UINT64_MAX};
+    for (unsigned i = 0; i < 9; ++i) for (unsigned j = 0; j < 9; ++j)
+    for (unsigned k = 0; k < 9; ++k) for (unsigned l = 0; l < 9; ++l) {
+        uint64_t a = nx[i], b = nx[j], c = nx[k], d = nx[l];
+        if (ccmp_and32(a,b,c,d) != ((int32_t)a < (int32_t)b && (int32_t)c > (int32_t)d) ||
+            ccmp_or32(a,b,c,d) != ((int32_t)a < (int32_t)b || (int32_t)c > (int32_t)d) ||
+            ccmp_and64(a,b,c,d) != ((int64_t)a < (int64_t)b && (int64_t)c > (int64_t)d) ||
+            ccmp_both_nz(a,b) != ((uint32_t)a != 0 && (uint32_t)b != 0)) return 1;
+    }
+    const int32_t signed_values[] = {
+        INT32_MIN, INT32_MIN + 1, -21, -20, -19, -10, -9, -4, -3, -2, -1, 0,
+        1, 2, 3, 4, 9, 10, 11, 19, 20, 21, INT32_MAX - 1, INT32_MAX
+    };
+    for (unsigned i = 0; i < sizeof(signed_values) / sizeof(signed_values[0]); ++i) {
+        const int32_t x = signed_values[i];
+        const uint64_t p = (uint64_t)((int64_t)x * INT64_C(0x66666667));
+        const uint64_t unrelated = x < 0 ? UINT64_C(0) : UINT64_C(0x8000000000000000);
+        const uint32_t floor_q = (uint32_t)((int64_t)p >> 34);
+        const uint32_t carry = (uint32_t)(((uint64_t)floor_q + (p >> 63)) >> 32);
+        if ((uint32_t)product_sign_sdiv10(x) != (uint32_t)(x / 10) ||
+            (uint32_t)product_sign_smod3(x) != (uint32_t)(x % 3) ||
+            (uint32_t)product_sign_lsr(x) != (uint32_t)((p >> 34) + (p >> 63)) ||
+            (uint32_t)product_sign_unrelated(x, unrelated) != floor_q + (uint32_t)(unrelated >> 63) ||
+            (uint32_t)product_sign_shift2(x) != (uint32_t)x - (uint32_t)(x / 3) * UINT32_C(5) ||
+            (uint32_t)product_sign_flags(x) != (uint32_t)(x / 10) + carry) return 1;
+    }
     if ((uint32_t)umov_w(UINT64_C(0x89abcdef12345678)) != UINT32_C(0x89abcdef) ||
         (uint32_t)ins_extract(UINT32_C(0xabcd9876)) != UINT32_C(0x9876) ||
         (uint32_t)ins_element_extract(UINT64_C(0x98765432abcdef01)) != UINT32_C(0xabcdef01) ||

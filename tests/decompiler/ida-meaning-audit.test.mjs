@@ -2612,7 +2612,7 @@ test('W7-P6: O0 stack-spilled integer flag/counter parameter with only `!x` and 
   assert.match(out, /\ba1\s*\+\s*1\b/);
 });
 
-test('W7-R1: folding unknown_call(/* arguments unknown */) into return never leaks __hexlit token', () => {
+test('W7-R1: folding an unknown call retains the argument-loss marker without leaking a literal token', () => {
   const src = `uint64 unknown_call ();
 uint64 call_func_ptr(uint64 a1, uint64 a2)
 {
@@ -2622,7 +2622,7 @@ uint64 call_func_ptr(uint64 a1, uint64 a2)
 }`;
   const out = run(src);
   assert.doesNotMatch(out, /__hexlit\d+__/);
-  assert.match(out, /return unknown_call\(\s*\);/);
+  assert.match(out, /return unknown_call\(\/\* arguments unknown \*\/\);/);
 });
 
 test('W7-R2: chained pointer cast polish never strips parameter list from function-pointer casts', () => {

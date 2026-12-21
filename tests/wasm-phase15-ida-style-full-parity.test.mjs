@@ -606,6 +606,75 @@ test('Phase 15 parity: Round 1 C++ regression cases', () => {
   assert.deepStrictEqual(wasmNonStr, jsNonStr, 'reg-non-str-obj-line parity');
 });
 
+test('Phase 15 preserves signed assignment before division of an unsigned or widened sum', () => {
+  const display = (rhs, type = 'int', prefix = [], divisor = 2, parameter = 'int') => {
+    const src = [
+      `${type} midpoint(${parameter} lo, int hi)`,
+      '{',
+      ...prefix,
+      `    ${type} t2;`,
+      `    t2 = ${rhs};`,
+      `    return t2 / ${divisor};`,
+      '}',
+    ].join('\n');
+    resetAllTelemetry();
+    const out = idaStyleText(src, { _engine: 'wasm' });
+    assert.ok(getWasmCallCount('ida_style_full') >= 1, 'must exercise native style core');
+    assert.ok(!Object.keys(getFallbackCounts()).some((k) => k.startsWith('ida_style_full')));
+    return out.code;
+  };
+
+  // At lo = -5 and hi = -2, inlining the u32 sum would produce 2147483644,
+  // not -3. Other expressions must still be eligible for inlining.
+  for (const [rhs, prefix, divisor = 2, parameter = 'int'] of [
+    ['(uint32_t)lo + hi'],
+    ['lo + (uint32_t)hi'],
+    ['((uint32_t)lo + hi)'],
+    ['(uint32_t)v1 + t1', ['    int v1, t1;', '    v1 = lo;', '    t1 = hi;']],
+    ['(uint32_t)lo + (uint32_t)hi'],
+    ['(uint32_t)lo + 1'],
+    ['1u + (uint32_t)lo'],
+    ['lo + 1u'],
+    ['lo + 1UL', [], 3],
+    ['1uL + lo', [], 3],
+    ['lo + 1ULL', [], 3],
+    ['1LU + lo', [], 3],
+    ['lo + 1llU', [], 3],
+    ['1LLU + (uint32_t)lo', [], 3],
+    ['lo + 1L', [], 3],
+    ['1LL + lo', [], 3],
+    ['lo + 1l', [], 3],
+    ['1ll + lo', [], 3],
+    ['lo + 1u', [], 2, 'int16_t'],
+    ['1U + lo', [], 2, 'int8_t'],
+    ['lo + 1LL', [], 3, 'int64_t'],
+    ['lo + 1', [], 3, 'int64_t'],
+    ['lo + 1', [], 3, 'uint32_t'],
+    ['1 + lo', [], 3, 'uint64_t'],
+    ['hi + lo', [], 3, 'uint32_t'],
+    ['lo + 0x80000000'],
+    ['020000000000 + lo'],
+    ['lo + 2147483648', [], 3],
+    ['3000000000 + lo', [], 3],
+    ['lo + (uint32_t)1'],
+    ['(uint32_t)1 + lo'],
+    ['(uint32_t)0x80000000 + lo'],
+  ]) {
+    const code = display(rhs, 'int', prefix, divisor, parameter);
+    const boundaries = [...code.matchAll(/\bint\s+(\w+)\s*(?:;\s*\1\s*)?=/g)];
+    assert.ok(
+      boundaries.some(([, name]) => new RegExp(`\\b${name}\\s*/\\s*${divisor}\\b`).test(code)),
+      `missing signed assignment before division for ${rhs}:\n${code}`,
+    );
+  }
+  assert.doesNotMatch(display('(uint32_t)lo + hi', 'uint32_t'), /\bt2\b/);
+  assert.doesNotMatch(display('(uint32_t)lo < (uint32_t)hi'), /\bt2\b/);
+  for (const rhs of ['lo + 1', 'lo + 2147483647', 'lo + 0x7FFFFFFF', '017777777777 + lo']) {
+    assert.doesNotMatch(display(rhs), /\bt2\b/, `signed-int sum can still inline: ${rhs}`);
+  }
+  assert.doesNotMatch(display('lo + 1LL', 'int64_t'), /\bt2\b/);
+});
+
 // ============================================================================
 // 8. Real Binary 50-Function Parity Gate (/tmp/bainary-test/bainary-test)
 // ============================================================================
