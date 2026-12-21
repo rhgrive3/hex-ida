@@ -6904,12 +6904,6 @@ export function installProductUI(app) {
     overlayObserver = new MutationObserver(() => syncModalCoordination());
     overlayObserver.observe(overlaysRoot(), { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'hidden'] });
   }
-  const onSampleOrOpenCtaClick = (event) => {
-    const cta = event?.target?.closest?.('#empty-sample, #empty-open');
-    if (!cta) return;
-    if (hasActiveModalOverlay()) closeAllSheets();
-  };
-  document.addEventListener('click', onSampleOrOpenCtaClick, true);
   const resolveRestoredRoutePath = (rawPath) => {
     const path = String(rawPath || '').trim();
     if (!path || !path.startsWith('/')) return null;
@@ -7526,7 +7520,6 @@ export function installProductUI(app) {
   const destroy = () => {
     overlayObserver?.disconnect?.();
     overlayObserver = null;
-    document.removeEventListener('click', onSampleOrOpenCtaClick, true);
     historyMenuAc?.abort?.(); router.stop(); cleanupViewport(); addressBar.destroy(); commandCenter.destroy();
     document.removeEventListener('keydown', captureShortcut, true);
     app?.v6?.closeActivePopover?.();
