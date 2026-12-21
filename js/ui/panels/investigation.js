@@ -1,3 +1,4 @@
+import { groupReportRows, reportSections } from '../auto-report-view.js';
 import { Sheet, el, list, tapRow, para, toast } from '../../ui.js';
 import { addrHex } from '../../format.js';
 import { goalLabel } from '../../goals.js';
@@ -298,8 +299,8 @@ export function progressView(body, onCancel = null, { note = '' } = {}) {
   const foot = el('div', 'analysis-progress-foot');
   const elapsed = el('span', 'analysis-progress-elapsed', '');
   foot.append(el('span', 'analysis-progress-note', note || pick(
-    '大きなアプリでは数十秒かかります。閉じると止まります。',
-    'Large apps take tens of seconds. Closing this stops the analysis.',
+    '大きなファイルでは数分以上かかることがあります。閉じると止まります。',
+    'Large files can take several minutes or longer. Closing this stops the analysis.',
   )), elapsed);
   wrap.append(head, bar, steps, foot); body.append(wrap);
 
@@ -629,8 +630,8 @@ export function showOverview(app) {
   const sheet = new Sheet(pick('このアプリを解析しています…', 'Analysing application…'), { onClose:() => controller.abort('overview-sheet-closed') });
   const progress = progressView(sheet.body, () => { controller.abort('user-cancelled'); sheet.close(); }, {
     note:pick(
-      '終わると、目的ごとの結果とクラスツリーが見られます。大きなアプリでは数十秒かかります。閉じると止まります。',
-      'When it finishes you get goal results and the class tree. Large apps take tens of seconds. Closing this stops it.',
+      '大きなファイルでは数分以上かかることがあります。閉じると止まります。',
+      'Large files can take several minutes. Closing this stops the scan.',
     ),
   });
   const host = el('div'); sheet.body.append(host);
@@ -641,7 +642,9 @@ export function showOverview(app) {
   }).then((result) => {
     progress.done();
     if (controller.signal.aborted || !sheet.root.isConnected || !isCurrentBinary()) return;
-    sheet.setTitle(pick('このアプリを解析しました', 'Application overview'));
+    const partial = result.completeness?.complete === false || result.report?.truncated || result.report?.unexamined?.length
+      || result.report?.stats?.capped === true || result.report?.stats?.statsComplete === false;
+    sheet.setTitle(partial ? pick('解析結果は一部のみです', 'Partial results') : pick('このアプリを解析しました', 'Application overview'));
     app.autoReport = { report:result.report, key:result.context.region?.id ?? null, gen:app.symbols?.gen, snapshotId:result.snapshotId };
     app._syncAutoReportWasmAnalysis?.(result.report);
     void app.persistAnalysisSession?.(['autoReport', 'lastGoal']);
@@ -667,38 +670,25 @@ export function showOverview(app) {
     const summary = list();
     const functionTotal = Number(app?.symbols?.functionCount ?? report?.stats?.functions ?? 0);
     summary.append(tapRow(pick('関数', 'Functions'), { right:functionTotal.toLocaleString(), disabled:true }));
-    summary.append(tapRow(pick('文字列', 'Strings'), { right:String(report?.stats?.strings ?? 0), disabled:true }));
-    summary.append(tapRow(pick('呼び出し', 'Calls'), { right:String(report?.stats?.calls ?? 0), disabled:true }));
-    summary.append(tapRow(pick('参照', 'References'), { right:String(report?.stats?.refs ?? 0), disabled:true }));
+    summary.append(tapRow(pick('文字列', 'Strings'), { right:Number(report?.stats?.strings ?? 0).toLocaleString(), disabled:true }));
+    summary.append(tapRow(pick('呼び出し', 'Calls'), { right:Number(report?.stats?.calls ?? 0).toLocaleString(), disabled:true }));
+    summary.append(tapRow(pick('参照', 'References'), { right:Number(report?.stats?.refs ?? 0).toLocaleString(), disabled:true }));
+    if (report.unexamined?.length) {
+      summary.append(tapRow(pick('未調査の項目', 'Goals not examined'), { right:String(report.unexamined.length), disabled:true }));
+    }
     host.append(summary);
 
-    const confirmed = report?.confirmed || [];
-    const goals = report?.goals || [];
-    const findings = report?.findings || [];
-    if (confirmed.length || goals.length) {
-      host.append(el('div', 'sec-title', pick('目的ごとの結果', 'Goal results')));
+    const goals = groupReportRows([...(report?.confirmed || []), ...(report?.pinned || []), ...(report?.goals || [])]);
+    const findings = groupReportRows(report?.findings || []);
+    const appendGoals = (parent, items) => {
+      if (!items.length) return;
       const rows = list();
-      const resolveOverviewEntry = (item) => {
+      for (const item of items) {
         const pin = item?.pinned ?? item;
-        const top = pin?.top ?? null;
-        const address = top?.addr ?? item?.best?.addr ?? item?.addr ?? item?.address ?? null;
-        const target = address == null ? fieldOf(top) : null;
+        const top = pin?.top;
+        const target = fieldOf(top);
+        const address = top?.addr ?? (top ? null : item?.best?.addr ?? item?.addr ?? item?.address);
         const verdict = pin?.verdict ?? item?.verdict;
-        const dedupeTarget = address != null
-          ? String(address)
-          : (target?.field?.offset != null ? `field:${target.className}:${target.field.offset}` : '');
-        return { address, target, verdict, dedupeTarget };
-      };
-      const seenGoals = new Set();
-      const combined = [...confirmed, ...goals].filter((item) => {
-        const { dedupeTarget } = resolveOverviewEntry(item);
-        const key = String(item?.goal?.id || item?.goal?.en || item?.goal?.ja || '') + ':' + dedupeTarget;
-        if (seenGoals.has(key)) return false;
-        seenGoals.add(key);
-        return true;
-      });
-      for (const item of combined.slice(0, 32)) {
-        const { address, target, verdict } = resolveOverviewEntry(item);
         const label = item?.goal ? goalLabel(item.goal) : pick('解析結果', 'Finding');
         if (target) {
           rows.append(tapRow(label, {
@@ -709,20 +699,20 @@ export function showOverview(app) {
           continue;
         }
         rows.append(tapRow(label, {
-          sub:address != null ? `${functionLabel(app, address)} · ${safeAddrHex(address)}` : verdictLabel(verdict),
+          sub:address != null ? `${functionLabel(app, address)} · ${safeAddrHex(address)} · ${verdictLabel(verdict)}` : verdictLabel(verdict),
           right:address != null ? '›' : '',
           disabled:address == null,
           onTap:address != null ? () => openFunction(app, sheet, address) : null,
         }));
       }
-      host.append(rows);
-    }
-    if (findings.length) {
-      host.append(el('div', 'sec-title', pick('見つかった手がかり', 'Notable evidence')));
+      parent.append(rows);
+    };
+    const appendFindings = (parent, items) => {
+      if (!items.length) return;
       const rows = list();
-      for (const finding of findings.slice(0, 24)) {
+      for (const finding of items) {
         const users = Array.isArray(finding.users) ? finding.users.length : null;
-        const usage = users == null ? '' : users ? pick(` · 使っている場所 ${users} か所`, ` · used in ${users} places`) : pick(' · どこからも使われていません', ' · not referenced');
+        const usage = users == null ? '' : users ? pick(` · 参照元 ${users} か所`, ` · ${users} references`) : pick(' · 参照元未確認', ' · no known references');
         rows.append(tapRow(String(finding.text || finding.id || pick('手がかり', 'Evidence')), {
           sub:finding.addr != null ? safeAddrHex(finding.addr) + usage : '',
           right:finding.addr != null ? '›' : '',
@@ -730,7 +720,30 @@ export function showOverview(app) {
           onTap:finding.addr != null ? () => openAddress(app, sheet, finding.addr) : null,
         }));
       }
-      host.append(rows);
+      parent.append(rows);
+    };
+    if (goals.main.length) {
+      host.append(el('div', 'sec-title', pick('目的ごとの結果', 'Goal results')));
+      appendGoals(host, goals.main);
+    }
+    if (findings.main.length) {
+      host.append(el('div', 'sec-title', pick('見つかった手がかり', 'Notable evidence')));
+      appendFindings(host, findings.main);
+    }
+    let hasLeads = false;
+    for (const [key, label] of reportSections(pick)) {
+      const count = goals[key].length + findings[key].length;
+      if (!count) continue;
+      hasLeads = true;
+      const more = el('details', 'auto-secondary');
+      more.append(el('summary', '', label + ' (' + count + ')'));
+      appendGoals(more, goals[key]);
+      appendFindings(more, findings[key]);
+      host.append(more);
+    }
+    if (!hasLeads && !goals.main.length && !findings.main.length) {
+      host.append(para(partial ? pick('調べた範囲では該当なし', 'No matches in the scanned portion')
+        : pick('該当する結果はありません', 'No matches')));
     }
   }).catch((error) => {
     progress.done();

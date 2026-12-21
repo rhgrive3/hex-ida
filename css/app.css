@@ -2130,6 +2130,7 @@ body.is-file-loading #overlays {
   border-width: 0 2px 2px 0;
   transform: rotate(45deg);
 }
+.auto-hud[data-state="incomplete"] .auto-hud-icon,
 .auto-hud[data-state="cancelled"] .auto-hud-icon {
   border: 2px solid var(--ui-unverified, var(--label-2));
 }
@@ -2186,11 +2187,12 @@ body.is-file-loading #overlays {
   background: var(--ui-accent-soft, transparent);
   animation: auto-hud-pulse 1.2s ease-in-out infinite;
 }
-.auto-hud-step[data-status="done"]::before,
-.auto-hud-step[data-status="skipped"]::before {
+.auto-hud-step[data-status="done"]::before {
   border-color: var(--ui-accent, var(--accent));
   background: var(--ui-accent, var(--accent));
 }
+.auto-hud-step[data-status="partial"]::before,
+.auto-hud-step[data-status="skipped"]::before,
 .auto-hud-step[data-status="aborted"]::before,
 .auto-hud-step[data-status="error"]::before { border-style: dashed; }
 @keyframes auto-hud-pulse { 50% { transform: scale(1.35); } }
@@ -2209,6 +2211,7 @@ body.is-file-loading #overlays {
   background: var(--ui-accent, var(--accent));
   transition: width .35s ease;
 }
+.auto-hud[data-state="incomplete"] .auto-hud-bar > i,
 .auto-hud[data-state="cancelled"] .auto-hud-bar > i { background: var(--ui-unverified, var(--label-2)); }
 
 .auto-hud .st-auto-cancel {
@@ -2247,14 +2250,39 @@ body.is-file-loading #overlays {
   .auto-hud[data-state="done"] .auto-hud-kicker,
   .auto-hud[data-state="done"] .auto-hud-steps,
   .auto-hud[data-state="done"] .auto-hud-bar,
+  .auto-hud[data-state="incomplete"] .auto-hud-kicker,
+  .auto-hud[data-state="incomplete"] .auto-hud-steps,
+  .auto-hud[data-state="incomplete"] .auto-hud-bar,
   .auto-hud[data-state="cancelled"] .auto-hud-kicker,
   .auto-hud[data-state="cancelled"] .auto-hud-steps,
   .auto-hud[data-state="cancelled"] .auto-hud-bar { display: none; }
   .auto-hud[data-state="done"],
+  .auto-hud[data-state="incomplete"],
   .auto-hud[data-state="cancelled"] { min-width: 0; padding-top: 8px; padding-bottom: 8px; }
 }
 .auto-hud[data-state="done"],
+.auto-hud[data-state="incomplete"],
 .auto-hud[data-state="cancelled"] { cursor: pointer; }
+.auto-hud[data-state="incomplete"] .auto-hud-icon::after {
+  content: "!";
+  display: block;
+  text-align: center;
+  font: bold 14px/16px system-ui;
+}
+.product-ui-ready .auto-index .ui-list-row-meta {
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: end;
+}
+.product-ui-ready .auto-index .ui-list-row-tail { max-width: 56%; }
+.auto-secondary > summary {
+  cursor: pointer;
+  padding: 14px 8px;
+  color: var(--label-2);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
 /* 横向きのスマホ：タブバーは右側に移るので、下は詰めてよい。 */
 @media (max-width: 899px) and (orientation: landscape) and (max-height: 480px) {
   .auto-hud { --auto-hud-bottom: 10px; max-width: min(340px, calc(100vw - 160px)); }

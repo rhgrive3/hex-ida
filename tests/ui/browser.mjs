@@ -409,6 +409,29 @@ async function checkFirstRead(browser, browserName, baseUrl) {
     await title.filter({ hasText: /^_apply_damage$/ }).waitFor();
     check(label + ': a long name fits beside Practice on a small phone',
       await title.evaluate(el => el.scrollWidth <= el.clientWidth && el.clientWidth > 0));
+    // REG-AUTO-OUTCOME: the sample used to show nine rows for three
+    // goals and one unreferenced string. Exercise the real sheet and route.
+    const results = page.locator('[data-screen="results"]');
+    await page.locator('.ui-bottom-nav [data-route-id=results]').tap();
+    const run = results.locator('.ui-primary-action');
+    await run.waitFor();
+    check(label + ': initial results distinguish indexing from the goal scan',
+      await results.locator('.ui-card .ui-list-row').count() === 4 && !await page.evaluate(() => !!window.__app.autoReport?.report));
+    await run.tap();
+    await guide.locator('details.auto-secondary').waitFor();
+    await guide.locator('.sheet-done').tap();
+    const extra = results.locator('details.auto-secondary');
+    await extra.waitFor();
+    const claims = results.locator('button.ui-list-row');
+    check(label + ': one result per goal and unused text folded', await claims.count() === 3 && !await extra.evaluate(el => el.open));
+    await extra.locator('summary').tap();
+    await extra.locator('button.ui-list-row').waitFor();
+    check(label + ': folded item still accessible', await claims.count() === 4);
+    await claims.first().tap();
+    const detail = page.locator('[data-screen="finding"]');
+    await detail.locator('.ui-lead').first().waitFor();
+    check(label + ': confirmed detail includes field and reasons',
+      (await detail.innerText()).includes('BattleManager') && await detail.locator('.ui-lead').count() >= 3);
     // Same name and bytes, opened as a regular file: no practice-only UI.
     await page.evaluate(async () => {
       const { makeSampleFile } = await import('/js/sample.js');

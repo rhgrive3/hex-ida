@@ -2199,14 +2199,14 @@ export class App {
     return wrap;
   }
 
-  /** 4 つの段階（名前・文字列・呼び出し・目的）の状態と、全体の進み具合（0〜1）。 */
+  /** 4 つの段階（名前・文字列・呼び出し・候補）の状態と、全体の進み具合（0〜1）。 */
   _autoAnalysisStageView(state) {
     const stages = state?.staged?.stages || {};
     const order = [
       ['names', pick('名前', 'Names')],
       ['strings', pick('文字列', 'Strings')],
       ['callgraph', pick('呼び出し', 'Calls')],
-      ['goals', pick('目的', 'Goals')],
+      ['goals', pick('候補', 'Candidates')],
     ];
     let sum = 0;
     const items = order.map(([id, label]) => {
@@ -2223,7 +2223,7 @@ export class App {
         part = 1;
       }
       sum += part;
-      return { id, label, status: st };
+      return { id, label, status: stages[id]?.partial ? 'partial' : st };
     });
     const rawFraction = sum / order.length;
     return { items, fraction: Number.isFinite(rawFraction) ? Math.max(0, Math.min(1, rawFraction)) : 0 };
@@ -2248,8 +2248,8 @@ export class App {
     const wrap = this._ensureAutoAnalysisStatusDom();
     if (!wrap) return model;
     const hasFile = Boolean(this.store?.get?.('fileInfo'));
-    const finishedKey = (model.done || model.cancelled)
-      ? `${state?.binaryKey ?? ''}:${state?.generation ?? ''}:${model.done ? 'done' : 'cancelled'}`
+    const finishedKey = (model.done || model.cancelled || model.failed || model.partial)
+      ? `${state?.binaryKey ?? ''}:${state?.generation ?? ''}:${model.done ? 'done' : model.cancelled ? 'cancelled' : 'incomplete'}`
       : null;
     this._autoHudFinishedKey = finishedKey;
     if (!finishedKey) {
@@ -2330,7 +2330,7 @@ export class App {
       }
     }
     if (wrap.dataset) {
-      wrap.dataset.state = model.running ? 'running' : (model.done ? 'done' : (model.cancelled ? 'cancelled' : 'idle'));
+      wrap.dataset.state = model.running ? 'running' : (model.done ? 'done' : (model.cancelled ? 'cancelled' : (model.failed || model.partial ? 'incomplete' : 'idle')));
       wrap.dataset.stage = model.activeStage || '';
     }
     if (this.dom.stAutoText) this.dom.stAutoText.textContent = model.text;
@@ -2851,6 +2851,9 @@ export class App {
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2723'); /* non-fatal */ }
         return reportProgress();
       },
+      // REG-AUTO-OUTCOME (tests/ux-review-51-staged-auto-analysis.test.mjs):
+      // a read failure must reach the stage handler. Returning [] here used
+      // to persist a completed empty index and skip the next attempt.
       indexStrings: async ({ signal, onProgress } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
@@ -2862,15 +2865,17 @@ export class App {
               if (signal?.aborted || !isCurrent()) return;
               onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
             });
-          } catch {
-            strings = null;
+          } catch (error) {
+            if (signal?.aborted || !isCurrent()) return null;
+            throw error;
           }
         }
         if (!isCurrent() || signal?.aborted) return null;
-        const count = Array.isArray(strings) ? strings.length : 0;
+        if (!Array.isArray(strings)) throw new Error('string-index-unavailable');
+        const count = strings.length;
         try { this.store?.set?.({ stringsReady: true, stringsCount: count }); } catch { recordFallback('app:catch_L2743'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2744'); /* non-fatal */ }
-        return { count };
+        return { count, partial: strings.complete === false || strings.truncated === true };
       },
       indexCallGraph: async ({ signal, onProgress } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
@@ -2886,34 +2891,33 @@ export class App {
                 onProgress?.({ completed: p?.done ?? 0, total: p?.all ?? 0 });
               },
             });
-          } catch {
-            program = null;
+          } catch (error) {
+            if (signal?.aborted || !isCurrent()) return null;
+            throw error;
           }
         }
         if (!isCurrent() || signal?.aborted) return null;
+        if (!program) throw new Error('program-index-unavailable');
         const functionCount = this.symbols?.functionCount ?? 0;
         const callCount = program?.callCount ?? this.programScan?.callCount ?? 0;
         const refCount = program?.refCount ?? this.programScan?.refCount ?? 0;
         try { this.store?.set?.({ programReady: Boolean(program) }); } catch { recordFallback('app:catch_L2769'); /* non-fatal */ }
         try { this.updateChrome?.(); } catch { recordFallback('app:catch_L2770'); /* non-fatal */ }
-        return { functionCount, callCount, refCount };
+        const partial = program.graphCompleteness?.complete === false || program.statsComplete === false
+          || Boolean(program.callsCapped || program.refsCapped);
+        return { functionCount, callCount, refCount, partial };
       },
       rankGoalCandidates: async ({ signal } = {}) => {
         if (!isCurrent() || signal?.aborted) return null;
-        let candidates = [];
-        try {
-          const guide = this.getBeginnerAutoGuide?.({ limit: 12 }) || null;
-          const starters = Array.isArray(guide?.starterFunctions) ? guide.starterFunctions : [];
-          candidates = starters.map((item) => ({
-            vaHex: normalizeVaHex(item?.vaHex ?? item?.va ?? item?.addr ?? item?.start) || '',
-            name: item?.displayName || item?.name || item?.vaHex || '',
-            score: Number(item?.score ?? 0),
-            reason: Array.isArray(item?.reasons) ? item.reasons.join(' / ') : String(item?.reason || ''),
-            goal: item?.category || item?.goal || null,
-          })).filter((c) => Boolean(c.vaHex));
-        } catch {
-          candidates = [];
-        }
+        const guide = this.getBeginnerAutoGuide?.({ limit: 12 });
+        if (!Array.isArray(guide?.starterFunctions)) throw new Error('starter-functions-unavailable');
+        const candidates = guide.starterFunctions.map((item) => ({
+          vaHex: normalizeVaHex(item?.vaHex ?? item?.va ?? item?.addr ?? item?.start) || '',
+          name: item?.displayName || item?.name || item?.vaHex || '',
+          score: Number(item?.score ?? 0),
+          reason: Array.isArray(item?.reasons) ? item.reasons.join(' / ') : String(item?.reason || ''),
+          goal: item?.category || item?.goal || null,
+        })).filter((c) => Boolean(c.vaHex));
         if (!isCurrent() || signal?.aborted) return null;
         this.stagedGoalCandidates = candidates;
         try { this.store?.set?.({ goalCandidates: candidates }); } catch { recordFallback('app:catch_L2791'); /* non-fatal */ }

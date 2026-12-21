@@ -46,4 +46,54 @@ assert.match(surface, /function claimRows\(report, snapshot\)[\s\S]*?report\?\.g
 assert.match(surface, /verdict:canonicalClaimVerdict\(item\)/);
 assert.match(surface, /async claims\(snapshot, query = \{\}, page = \{\}, options = \{\}\)/);
 assert.match(surface, /await assertCurrentSnapshot\(app, snapshot, options\)/);
+
+// REG-AUTO-OUTCOME: identical display titles can refer to different targets.
+// Compare evidence and goal identity and leave all raw pages addressable.
+const { groupReportRows } = await import('../js/ui/auto-report-view.js');
+const { loadCanonicalClaims } = await import('../js/ui/product-hardened.js');
+app.autoReport = null;
+assert.equal((await loadCanonicalClaims(queries, snapshot)).hasReport, false);
+app.autoReport = { report:{ goals:[], findings:[] } };
+assert.deepEqual(await loadCanonicalClaims(queries, snapshot), { hasReport:true, unexamined:0, completeness:'complete', value:[] });
+for (const missing of [{ truncated:true }, { stats:{ capped:true } }, { unexamined:['other'] }, { completeness:{ complete:false } }]) {
+  app.autoReport = { report:{ goals:[], ...missing } };
+  const incomplete = await loadCanonicalClaims(queries, snapshot);
+  assert.equal(incomplete.completeness, 'partial');
+  assert.equal(incomplete.unexamined, missing.unexamined?.length ?? 0);
+}
+app.autoReport = { report:{ snapshotId:'earlier', goals:[] } };
+const stale = await loadCanonicalClaims(queries, snapshot);
+assert.equal(stale.completeness, 'partial');
+assert.notEqual(stale.hasReport, true);
+const goal = { id:'example', en:'Same title' };
+const pin = { goal, top:{ key:'first', addr:10n, why:[{ code:'one' }] }, verdict:'confirmed' };
+const other = { ...pin, top:{ ...pin.top, key:'second', addr:20n } };
+const distinct = { ...pin, top:{ ...pin.top, why:[{ code:'two' }] } };
+const conflict = { ...pin, verdict:'contradicted', contradictions:['other'] };
+const wrapper = { goal, best:{ addr:21n }, pinned:structuredClone(pin) };
+const nameOnly = { goal, best:{ reasons:[{ code:'name-match' }] }, matchedStrings:0 };
+const corroborated = { ...nameOnly, matchedStrings:1 };
+const unused = { id:'signal', text:'first', actionable:false, status:'unreferenced', users:[], xrefsComplete:false };
+const used = { ...unused, text:'second', status:'referenced', users:[{}], actionable:true };
+const ambiguous = { goal, top:{ key:'third' }, function:{ top:{ addr:12n } }, verdict:'ambiguous' };
+const reviewed = { ...unused, id:'different', verdict:'supported' };
+app.autoReport = { report:{
+  confirmed:[pin], pinned:[structuredClone(pin), other, distinct, conflict, ambiguous],
+  goals:[wrapper, nameOnly, corroborated], findings:[unused, used, reviewed],
+} };
+const report = await loadCanonicalClaims(queries, snapshot);
+assert.equal(report.value.length, 12);
+const grouped = groupReportRows(report.value, row => row.source);
+assert.deepEqual(grouped.main.map(row => row.source), [pin, other, distinct, conflict, reviewed]);
+assert.deepEqual(grouped.candidates.map(row => row.source), [ambiguous, nameOnly, corroborated]);
+assert.equal(grouped.candidates[0].address, null, 'nested analysis is not an address');
+assert.deepEqual(grouped.references.map(row => row.source), [used]);
+assert.deepEqual(grouped.secondary.map(row => row.source), [unused]);
+assert.equal(grouped.main[3].verdict, 'contradicted');
+assert.equal(grouped.main[4].verdict, 'supported');
+assert.ok(grouped.candidates.every(row => row.verdict === 'unverified'));
+for (const row of report.value) {
+  const detail = await loadCanonicalClaims(queries, snapshot, row.claimId);
+  assert.equal(detail.value[0].source, row.source, 'every link must open the selected row');
+}
 console.log('issue #2528 canonical claims authority regression passed');

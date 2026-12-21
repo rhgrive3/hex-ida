@@ -74,3 +74,29 @@ import { buildVirtualFolderTree } from '../js/analysis/virtual-tree.js';
   assert.ok(!hubFolder.includes('Unclassified'), 'hub must be rescued out of Unclassified');
 }
 console.log('cocitation-clusters.test.mjs (virtual-tree integration): ALL PASS');
+
+// REG-AUTO-INDEX-LOOKUP: a miss past the final start walked the entire
+// function table for each data reference while opening the automatic report.
+{
+  const { SymbolIndex } = await import('../js/symbols.js');
+  const { discoverCocitationHubClustersAsync } = await import('../js/analysis/cocitation-clusters.js');
+  const table = new SymbolIndex({ funcs:starts, funcEnds:starts.map((s, i) => starts[i + 1] ?? s + 256n) });
+  const refs = [0x11000n, 0x11001n, 0x11004n, 0x13000n, 0x14000n, 0x15001n];
+  const scan = Object.create(prog);
+  scan.symbols = table;
+  scan.refTo = new BigUint64Array(refs);
+  scan.refFrom = new BigUint64Array(refs.map(() => 0x10008n));
+  const legacy = Object.create(scan);
+  legacy.symbols = Object.create(table);
+  legacy.symbols.isFunctionStart = undefined;
+  const expected = discoverCocitationHubClusters({ program:legacy, cxxRtti });
+  const expectedAsync = await discoverCocitationHubClustersAsync({ program:legacy, cxxRtti, chunkUnits:2 });
+  assert.equal(expected.clusters.length, 1);
+  const containment = table.functionStartAt.bind(table);
+  const inspected = [];
+  table.functionStartAt = (addr) => { inspected.push(addr); return containment(addr); };
+  assert.deepEqual(discoverCocitationHubClusters({ program:scan, cxxRtti }), expected);
+  assert.deepEqual(await discoverCocitationHubClustersAsync({ program:scan, cxxRtti, chunkUnits:2 }), expectedAsync);
+  assert.equal(inspected.includes(0x10008n), true, 'source sites still use containment');
+  assert.equal(inspected.some(addr => addr >= 0x14000n), false, 'exact misses must not walk prior extents');
+}

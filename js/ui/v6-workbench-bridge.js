@@ -325,7 +325,10 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
   const activeStage = staged.activeStage || null;
   const names = staged.stages.names || {};
   const running = status === AUTO_ANALYSIS_STATUS.RUNNING || Boolean(activeStage);
-  const done = status === AUTO_ANALYSIS_STATUS.DONE;
+  const failed = !running && status === AUTO_ANALYSIS_STATUS.ERROR;
+  const partial = !running && status === AUTO_ANALYSIS_STATUS.DONE && Object.values(staged.stages)
+    .some(stage => stage?.partial || stage?.status === AUTO_ANALYSIS_STATUS.SKIPPED);
+  const done = !partial && status === AUTO_ANALYSIS_STATUS.DONE;
   const cancelled = status === AUTO_ANALYSIS_STATUS.ABORTED;
   const restored = Boolean(staged.restoredFromCache);
 
@@ -347,20 +350,24 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
     } else if (activeStage === 'callgraph' || staged.stages.callgraph?.status === AUTO_ANALYSIS_STATUS.RUNNING) {
       text = choose('呼び出しグラフを構築中…', 'Building call graph…');
     } else if (activeStage === 'goals' || staged.stages.goals?.status === AUTO_ANALYSIS_STATUS.RUNNING) {
-      text = choose('目的ごとの候補を整理中…', 'Ranking goal candidates…');
+      text = choose('読み始める関数を選択中…', 'Selecting starting functions…');
     } else {
       text = choose('バックグラウンド解析中…', 'Running background analysis…');
     }
+  } else if (failed) {
+    text = choose('索引の作成に失敗した項目があります', 'Some indexing steps failed');
+  } else if (partial) {
+    text = choose('索引は一部のみです', 'Partial index');
   } else if (done) {
     const named = Number(staged.recoveredNamesSummary?.named ?? names.completed ?? 0);
     const total = Number(staged.recoveredNamesSummary?.total ?? names.total ?? 0);
     if (total > 0) {
       text = choose(
-        `自動解析完了 · 名前 ${formatNumberEn(named)} / ${formatNumberEn(total)}`,
-        `Auto-analysis done · Names ${formatNumberEn(named)} / ${formatNumberEn(total)}`,
+        `索引作成完了 · 名前 ${formatNumberEn(named)} / ${formatNumberEn(total)}`,
+        `Index ready · Names ${formatNumberEn(named)} / ${formatNumberEn(total)}`,
       );
     } else {
-      text = choose('自動解析完了', 'Auto-analysis done');
+      text = choose('索引作成完了', 'Index ready');
     }
   } else if (cancelled) {
     text = choose('自動解析を停止しました', 'Auto-analysis stopped');
@@ -370,6 +377,8 @@ export function formatStagedAutoAnalysisStatus(stateOrStaged, { lang = null } = 
     visible: Boolean(text),
     running,
     done,
+    failed,
+    partial,
     cancelled,
     restored,
     activeStage,
@@ -3010,12 +3019,12 @@ export class V6Workbench {
           completedAt: staged.stages.names.completedAt,
         },
         strings: {
-          completed: staged.stages.strings.status === AUTO_ANALYSIS_STATUS.DONE,
+          completed: staged.stages.strings.status === AUTO_ANALYSIS_STATUS.DONE && !staged.stages.strings.partial,
           count: staged.stages.strings.count,
           completedAt: staged.stages.strings.completedAt,
         },
         callgraph: {
-          completed: staged.stages.callgraph.status === AUTO_ANALYSIS_STATUS.DONE,
+          completed: staged.stages.callgraph.status === AUTO_ANALYSIS_STATUS.DONE && !staged.stages.callgraph.partial,
           functionCount: staged.stages.callgraph.functionCount,
           callCount: staged.stages.callgraph.callCount,
           refCount: staged.stages.callgraph.refCount,
@@ -3694,6 +3703,7 @@ export class V6Workbench {
           staged.stages.strings.count = count;
           staged.stages.strings.completed = count;
           staged.stages.strings.total = count;
+          staged.stages.strings.partial = strRes?.partial === true;
           staged.stages.strings.status = AUTO_ANALYSIS_STATUS.DONE;
           staged.stages.strings.completedAt = Date.now();
           this._emitAutoAnalysisUpdate();
@@ -3736,6 +3746,7 @@ export class V6Workbench {
             staged.stages.callgraph.completed = staged.stages.callgraph.functionCount;
             staged.stages.callgraph.total = staged.stages.callgraph.functionCount;
           }
+          staged.stages.callgraph.partial = cgRes?.partial === true;
           staged.stages.callgraph.status = AUTO_ANALYSIS_STATUS.DONE;
           staged.stages.callgraph.completedAt = Date.now();
           this._emitAutoAnalysisUpdate();
@@ -4004,20 +4015,13 @@ export class V6Workbench {
             staged.status = AUTO_ANALYSIS_STATUS.ABORTED;
             this._emitAutoAnalysisUpdate();
           } else {
-            const anyRunning = STAGED_AUTO_ANALYSIS_STAGES.some(
-              (id) => staged.stages[id].status === AUTO_ANALYSIS_STATUS.RUNNING,
-            );
-            const anyDone = STAGED_AUTO_ANALYSIS_STAGES.some(
-              (id) => staged.stages[id].status === AUTO_ANALYSIS_STATUS.DONE,
-            );
-            if (!anyRunning && anyDone) {
-              staged.status = AUTO_ANALYSIS_STATUS.DONE;
-              this._emitAutoAnalysisUpdate();
-            } else if (!anyRunning && !anyDone) {
-              const anyError = STAGED_AUTO_ANALYSIS_STAGES.some(
-                (id) => staged.stages[id].status === AUTO_ANALYSIS_STATUS.ERROR,
-              );
-              staged.status = anyError ? AUTO_ANALYSIS_STATUS.ERROR : AUTO_ANALYSIS_STATUS.SKIPPED;
+            // REG-AUTO-OUTCOME: one completed stage used to mask every
+            // failure. Keep successful data, but only cache successful stages.
+            const statuses = STAGED_AUTO_ANALYSIS_STAGES.map(id => staged.stages[id].status);
+            if (!statuses.includes(AUTO_ANALYSIS_STATUS.RUNNING)) {
+              staged.status = statuses.includes(AUTO_ANALYSIS_STATUS.ERROR) ? AUTO_ANALYSIS_STATUS.ERROR
+                : statuses.includes(AUTO_ANALYSIS_STATUS.DONE) ? AUTO_ANALYSIS_STATUS.DONE
+                : AUTO_ANALYSIS_STATUS.SKIPPED;
               this._emitAutoAnalysisUpdate();
             }
           }
