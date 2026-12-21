@@ -41,3 +41,8 @@ test('the panels facade is not in the startup import graph (AI assistant opens i
     assert.equal(startup.has(file), false, `${file} is imported statically: ${chain(startup, file)}`);
   }
 });
+
+test('the AI assistant is not in the startup import graph (product-base installs it after the shell)', () => {
+  const file = 'js/ai/ui/assistant.js';
+  assert.equal(startup.has(file), false, `${file} is imported statically: ${chain(startup, file)}`);
+});

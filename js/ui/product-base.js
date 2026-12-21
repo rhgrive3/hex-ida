@@ -31,7 +31,6 @@ import { explainDecompiledLine } from '../decompiler/line-notes.js';
 import { cfgGraph, callGraph, renderGraph, graphLegend } from '../graphview.js';
 import { classifyFunction, discoverSubsystems } from '../recognition/classifier.js';
 import { traceAppFunction, runtimeEvidenceForApp } from '../runtime/app-runtime.js';
-import { installAssistant } from '../ai/ui/assistant.js';
 import {
   classifyOmnibox, intentLabel,
 } from '../ai/interaction/omnibox.js';
@@ -7506,9 +7505,23 @@ export function installProductUI(app) {
   const onPageHide = () => { router.capture(); app.saveWorkspace?.(); };
   window.addEventListener('pagehide', onPageHide, { passive: true });
 
-  assistant = installAssistant(app, { router, actions });
-  actions.register('ai.open', () => assistant?.open());
-  actions.register('ai.ask', (question, options) => assistant?.ask(question, options));
+  // The assistant (and its ~60 modules) loads right after the product shell
+  // is up instead of before it: the shell does not wait for code it does not
+  // show yet. 'ai.open' / 'ai.ask' wait for it when used early.
+  // app.aiRuntimeReady lets the project restore wait for app.aiRuntime.
+  let destroyed = false;
+  const assistantReady = import('../ai/ui/assistant.js').then((module) => {
+    if (destroyed) return null;
+    assistant = module.installAssistant(app, { router, actions });
+    return assistant;
+  }, (error) => {
+    recordFallback('product-base:assistant-import');
+    console.error(error);
+    return null;
+  });
+  app.aiRuntimeReady = assistantReady;
+  actions.register('ai.open', () => assistantReady.then((ai) => ai?.open()));
+  actions.register('ai.ask', (question, options) => assistantReady.then((ai) => ai?.ask(question, options)));
 
   const destroy = () => {
     overlayObserver?.disconnect?.();
@@ -7530,6 +7543,7 @@ export function installProductUI(app) {
     document.removeEventListener('hex:file-opened', onFileOpened);
     document.removeEventListener('hex:language-changed', onLanguageChanged);
     window.removeEventListener('pagehide', onPageHide);
+    destroyed = true;
     assistant?.destroy();
     if (typeof unsubDeltaStore === 'function') unsubDeltaStore();
     if (app.viewer) app.viewer.onJumpTarget = prevJumpTarget;
@@ -7539,6 +7553,6 @@ export function installProductUI(app) {
     landingHost.remove(); deltaStrip.remove(); chrome.remove(); nav.remove(); routeHost.remove();
     uiRoot()?.classList.remove('product-ui-ready');
   };
-  (/** @type {any} */ (window)).__hexUi = { router, actions, destroy, routes: ROUTES, assistant };
+  (/** @type {any} */ (window)).__hexUi = { router, actions, destroy, routes: ROUTES, get assistant() { return assistant; }, assistantReady };
   return (/** @type {any} */ (window)).__hexUi;
 }

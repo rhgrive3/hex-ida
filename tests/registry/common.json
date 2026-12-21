@@ -1163,6 +1163,11 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/lazy-assistant-restore.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/evidence-calib-hygiene.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
