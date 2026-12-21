@@ -819,3 +819,29 @@ test('REG-AUTO-RETRY: old completion flags do not skip new checks after a delta 
   assert.equal(fresh.stages.callgraph.callCount, 2);
   app.v6.dispose();
 });
+
+test('REG-AUTO-RETRY: installed browser producer retries an unreadable graph without checkpointing it', async () => {
+  const { installDemandDrivenAnalysis } = await import('../js/analysis/demand-driven-runtime.js');
+  const { installSharedAppArtifacts } = await import('../js/analysis/shared-app-artifacts.js');
+  const { captureAppAnalysisState } = await import('../js/cache/analysis-resume.js');
+  const app = createHarnessApp();
+  app.symbols.functionStartsComplete = true;
+  app.recoverRangeAppleMetadata = async () => {};
+  let attempts = 0;
+  app.backend.scanProgram = async regionId => {
+    if (++attempts === 1) throw new Error('read-failed');
+    return { regionId };
+  };
+  installDemandDrivenAnalysis(app);
+  installSharedAppArtifacts(app);
+  const providers = app._buildV6AutoProviders(1, 0);
+  await assert.rejects(providers.indexCallGraph(), /program-scan-failed/);
+  const checkpoint = captureAppAnalysisState(app, ['programScan', 'programKey']);
+  assert.equal(checkpoint.programScan, null);
+  assert.equal(checkpoint.programKey, null);
+  const retried = await providers.indexCallGraph();
+  assert.equal(attempts, 2);
+  assert.equal(retried.callCount, 0);
+  assert.equal(app.program.completeness.regionCount, 1);
+  app.v6.dispose();
+});

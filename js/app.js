@@ -46,7 +46,7 @@ import { createLazyAppAnalysisQueryAPI } from './analysis/query/lazy-app-adapter
 import { createPinpointEvidenceStore } from './analysis/pinpoint-evidence-store.js';
 import { appProducerAbortError, waitForAppDependency, waitForAppProducer } from './analysis/producer-wait.js';
 import { clearSchemaRecoveryTasks } from './analysis/schema-recovery-task.js';
-import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState } from './cache/analysis-resume.js';
+import { AnalysisResumeStore, captureAppAnalysisState, applyAppAnalysisState, noProgramRegionsRead } from './cache/analysis-resume.js';
 import {
   DELTA_SESSION_VERSION,
   BookmarkStore,
@@ -1567,8 +1567,8 @@ export class App {
     if(!regions.length)return null;
     const key=regions.map((r)=>r.id).join('|');
     const primary=this.codeRegion()||regions[0];
-    if(this.program&&this.programKey===key&&this.program.gen===this.symbols.gen)return this.program;
-    if(this.programScan&&this.programKey===key){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
+    if(this.program&&this.programKey===key&&this.program.gen===this.symbols.gen&&!noProgramRegionsRead(this.program))return this.program;
+    if(this.programScan&&this.programKey===key&&!noProgramRegionsRead(this.programScan)){this.program=new ProgramIndex(this.programScan,this.symbols,primary);this.viewer?.setProgram?.(this.program);return this.program;}
     if (this.programBusy && this.programBusyEpoch === epoch) {
       if (this._programBusyControl && !this._programBusyControl.controller.signal.aborted) {
         return waitForAppProducer(this._programBusyControl, signal);
@@ -1650,7 +1650,11 @@ export class App {
       // REG-AUTO-RETRY (tests/ux-review-51-staged-auto-analysis.test.mjs):
       // no successful regions means no index to publish or persist. A real
       // empty region or a capped/partial scan still goes through the merger.
-      if (!scans.length && failures.length) throw new Error('program-scan-failed');
+      // A cancelled/null response can still feed metadata readers (#9993).
+      // Only actual read failures reject the shared request.
+      if (!scans.length && failures.some(reason => reason.endsWith(':program-scan-failed'))) {
+        throw new Error('program-scan-failed');
+      }
       const merged=mergeProgramScans(scans,{regions,reasons:failures,limits:PROGRAM_MERGE_LIMITS});
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
@@ -1689,7 +1693,7 @@ export class App {
       }
       throwIfAborted();
       if(epoch!==this.backend.gen)return null;
-      void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
+      if (scans.length) void this.persistAnalysisSession(['symbols', 'programScan', 'programKey']);
       return this.program;
     })().finally(()=>{
       control.settled=true;
@@ -2885,7 +2889,9 @@ export class App {
         if (!isCurrent() || signal?.aborted) return null;
         const regions = this.store?.get?.('regions') || [];
         const hasCustomProgram = Object.prototype.hasOwnProperty.call(this, 'ensureProgram');
-        let program = this.program || null;
+        // The installed browser producer returns a retryable placeholder
+        // for failed reads. Go back through the producer on the next attempt.
+        let program = noProgramRegionsRead(this.program) ? null : this.program || null;
         if (!program && (regions.length > 0 || hasCustomProgram) && typeof this.ensureProgram === 'function') {
           try {
             program = await this.ensureProgram({
@@ -2902,6 +2908,7 @@ export class App {
         }
         if (!isCurrent() || signal?.aborted) return null;
         if (!program) throw new Error('program-index-unavailable');
+        if (noProgramRegionsRead(program)) throw new Error('program-scan-failed');
         const functionCount = this.symbols?.functionCount ?? 0;
         const callCount = program?.callCount ?? this.programScan?.callCount ?? 0;
         const refCount = program?.refCount ?? this.programScan?.refCount ?? 0;
