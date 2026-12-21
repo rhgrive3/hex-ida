@@ -5550,6 +5550,10 @@ function addressIsMapped(app, addr) {
   } catch { return false; }
 }
 
+function setAttrIfChanged(node, name, value) {
+  if (node.getAttribute?.(name) !== value) node.setAttribute(name, value);
+}
+
 function installAddressBar(app, router, addrbar) {
   if (!addrbar) return { refreshLanguage() {}, destroy() {} };
   const ac = typeof AbortController === 'function' ? new AbortController() : null;
@@ -5601,12 +5605,16 @@ function installAddressBar(app, router, addrbar) {
     if (curAddr == null) { star.hidden = true; return; }
     const saved = !!app.bookmarks?.has?.(curAddr);
     const lbl = bookmarkLabel(app, curAddr);
-    star.textContent = saved ? '★' : '☆';
-    star.setAttribute('aria-pressed', String(saved));
-    star.setAttribute('aria-label', saved
+    // Called on every listing scroll frame: write only what changed, so an
+    // unchanged star does not dirty layout (textContent always replaces the node).
+    const glyph = saved ? '★' : '☆';
+    if (star.textContent !== glyph) star.textContent = glyph;
+    setAttrIfChanged(star, 'aria-pressed', String(saved));
+    setAttrIfChanged(star, 'aria-label', saved
       ? text(`${lbl} のブックマークを解除`, `Remove bookmark: ${lbl}`)
       : text(`${lbl} をブックマークに追加`, `Bookmark: ${lbl}`));
-    star.title = `${lbl} (B)`;
+    const title = `${lbl} (B)`;
+    if (star.title !== title) star.title = title;
     star.hidden = false;
   };
   const onStarClick = () => {
@@ -5690,7 +5698,7 @@ function installAddressBar(app, router, addrbar) {
   // "Find by" with no sign that more controls follow. Mark the bar while
   // content is hidden past its right edge so CSS can fade that edge.
   addrbar.append(pseudo, addrXrefs, patchHere, patchList, search);
-  const { sync: syncAddrbarOverflow, detach: detachAddrbarOverflow } = bindAddrbarOverflow(addrbar);
+  const { sync: syncAddrbarOverflow, detach: detachAddrbarOverflow, tracksContent: addrbarOverflowTracksContent } = bindAddrbarOverflow(addrbar);
   detachFns.push(detachAddrbarOverflow);
 
   const refreshLanguage = () => {
@@ -5733,7 +5741,7 @@ function installAddressBar(app, router, addrbar) {
     }
     if (addr == null) addr = app.store.get('currentAddress') ?? null;
     curAddr = addr;
-    if (addr != null && cur) cur.textContent = addrHex(addr);
+    if (addr != null && cur) { const addrText = addrHex(addr); if (cur.textContent !== addrText) cur.textContent = addrText; }
     const sym = app.symbols;
     let start = null;
     if (addr != null && region?.exec && getCanonicalCounts(app).functions.discovered > 0) {
@@ -5742,12 +5750,18 @@ function installAddressBar(app, router, addrbar) {
     fnStart = start;
     syncAddrStar();
     addrXrefs.hidden = curAddr == null;
-    if (start == null) { fn.hidden = true; pseudo.hidden = true; syncAddrbarOverflow(); return; }
+    // Runs on every scroll frame of the listing. The overflow cue is not
+    // re-measured here: reading scrollWidth right after these text writes
+    // forced a synchronous layout per frame (32% of scroll CPU on a throttled
+    // iPad). The ResizeObserver on the bar and its children already sees a
+    // pill that appears, hides or changes width.
+    if (start == null) { fn.hidden = true; pseudo.hidden = true; if (!addrbarOverflowTracksContent) syncAddrbarOverflow(); return; }
     const offset = BigInt(addr) - BigInt(start);
-    fn.textContent = functionName(app, start) + (offset > 0n ? '+0x' + offset.toString(16).toUpperCase() : '');
+    const fnText = functionName(app, start) + (offset > 0n ? '+0x' + offset.toString(16).toUpperCase() : '');
+    if (fn.textContent !== fnText) fn.textContent = fnText;
     fn.hidden = false;
     pseudo.hidden = false;
-    syncAddrbarOverflow();
+    if (!addrbarOverflowTracksContent) syncAddrbarOverflow();
   };
   const scheduleUpdate = () => { if (!frame) frame = requestAnimationFrame(update); };
   const unsubscribe = app.store.subscribe((_state, patch) => {
@@ -5797,6 +5811,9 @@ export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, w
     if (addrbar.dataset.overflowEnd !== next) addrbar.dataset.overflowEnd = next;
   };
   const cleanups = [];
+  // True when a ResizeObserver watches the bar and its children, so a caller
+  // that only changes a child's text need not re-measure (see update()).
+  let tracksContent = false;
   if (addrbar) {
     addrbar.addEventListener?.('scroll', sync, { passive: true });
     cleanups.push(() => addrbar.removeEventListener?.('scroll', sync));
@@ -5808,6 +5825,7 @@ export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, w
       // Children too: a pill that appears, hides or changes label alters the
       // scroll width without resizing the bar itself.
       for (const child of Array.from(addrbar.children || [])) ro.observe(child);
+      tracksContent = true;
       cleanups.push(() => ro.disconnect());
     } else if (targetWin && typeof targetWin.addEventListener === 'function') {
       targetWin.addEventListener('resize', sync);
@@ -5819,7 +5837,7 @@ export function bindAddrbarOverflow(addrbar, { ResizeObserverImpl = undefined, w
     cleanups.length = 0;
     if (addrbar?.dataset) delete addrbar.dataset.overflowEnd;
   };
-  return { sync, detach };
+  return { sync, detach, tracksContent };
 }
 
 export function addrbarHidesContentAtEnd(el) {
