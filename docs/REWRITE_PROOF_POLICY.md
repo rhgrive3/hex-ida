@@ -80,3 +80,13 @@ It checks FMOV and byte insertion with intervening writes, calls, joins
 and invalid encodings. The solver proves the corresponding bit operations.
 The legacy regression tests check that a shared call or load executes once.
 Run both the probe and solver with `python3 tools/validation/cast-expr-simplify-proof.py`.
+
+For `REG-ARM64-EOR3`, `tests/machine-effects/arm64-simd-core.test.mjs`
+checks the production read, XOR and write graph against odd parity at each
+bit for all 15 register alias partitions. All reads precede the full 128-bit
+write. The 16B shape and the four register fields must agree with any
+supplied encoding. The SIMD denominator assembles and decodes three real
+forms while retaining the original 891-case digest. The main-engine test
+in `tests/expr-magic-division-evicted.test.mjs` follows both halves from
+input through vector storage and extraction. The solver above also checks
+64-bit EXT and byte-zero insertion with an arbitrary prior destination.

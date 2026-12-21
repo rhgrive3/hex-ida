@@ -785,6 +785,58 @@ function projectLegacyAddressWithTruncView(addressValueId, memory, context) {
   return retried.precise ? retried : direct;
 }
 
+function projectVectorBits(node, context, inst, setBasic, inputValues, outputValues, prefix) {
+  // REG-ARM64-EOR3: preserve the vector dataflow feeding and consuming
+  // three-way XOR. A CLOBBER here leaves a register with no definition.
+  const intrinsic = node.intrinsic;
+  if (!context.vectorXor || !intrinsic || intrinsic.determinism !== 'deterministic' ||
+      outputValues.length !== 1 || node.outputs.length !== 1 || node.inputs.length !== inputValues.length ||
+      intrinsic.inputs?.length !== node.inputs.length || intrinsic.outputs?.length !== 1 ||
+      intrinsic.inputs.some((id, i) => id !== node.inputs[i]) || intrinsic.outputs[0] !== node.outputs[0] ||
+      intrinsic.memoryRead?.scope !== 'none' || intrinsic.memoryWrite?.scope !== 'none' ||
+      intrinsic.controlEffects?.length !== 0 || bundleMetadata(node).family !== 'arm64-simd') return false;
+  const op = node.operator;
+  const meta = operationMetadata(node);
+  const bits = outputValues[0]?.bits;
+  const byteVector = (bits === 128 && meta.arrangement === '16b') || (bits === 64 && meta.arrangement === '8b');
+  if (op === 'arm64.simd.eor' && byteVector && inputValues.length === 2 && inputValues.every(v => v.bits === bits)) {
+    setBasic(V1_OP.BIN, 'xor');
+  } else if (op === 'arm64.simd.ext' && byteVector && inputValues.length === 3 &&
+      inputValues[0].bits === bits && inputValues[1].bits === bits &&
+      Number.isInteger(meta.byteOffset) && meta.byteOffset >= 0 && meta.byteOffset * 8 < bits &&
+      constForValue(node.inputs[2], context) === BigInt(meta.byteOffset)) {
+    // EXT Vd,Vn,Vm,#0 is Vn; never shift the second source by its width.
+    const shift = meta.byteOffset * 8;
+    if (!shift) setBasic(V1_OP.MOV, null, [inputValues[0]]);
+    else {
+      const emit = createDerivedEmitter(node, context, bits, prefix, 'arm64-simd-bits', 'vector-ext');
+      const amount = (name, n) => {
+        const v = emit(name, V1_OP.CONST, null, [], undefined, { value:BigInt(n) });
+        v.const = BigInt(n);
+        return v;
+      };
+      const low = emit('low', V1_OP.BIN, 'lshr', [inputValues[0], amount('right', shift)]);
+      const high = emit('high', V1_OP.BIN, 'shl', [inputValues[1], amount('left', bits - shift)]);
+      setBasic(V1_OP.BIN, 'or', [low, high]);
+    }
+  } else if (op === 'arm64.simd.mov.lane-insert' && bits === 128 && inputValues.length === 2 &&
+      inputValues[0].bits === 128 && inputValues[1].bits === 32 && meta.sourceLane === null &&
+      meta.laneWidthBits === 8 && meta.destinationLane === 0) {
+    setBasic(V1_OP.BFI, 'insert');
+    inst.extra.lsb = 0;
+    inst.extra.width = 8;
+  } else if (op === 'arm64.simd.movi' && inputValues.length === 1 && bits === 128 &&
+      !meta.shift && constForValue(node.inputs[0], context) === 0n) {
+    setBasic(V1_OP.CONST, null, []);
+    inst.extra.value = 0n;
+    outputValues[0].const = 0n;
+  } else return false;
+  inst.extra.intrinsic = intrinsic;
+  inst.extra.compatSource = 'arm64-simd-bits';
+  for (const state of intrinsic.stateWrites || []) clearPhysicalState(state, context);
+  return true;
+}
+
 function scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues, outputValues = [], representedExtraValueIds = null) {
   const intrinsic = node.intrinsic;
   if (!intrinsic || typeof intrinsic !== 'object') return false;
@@ -942,25 +994,24 @@ function appendComparisonInstruction(node, context, inst, carrier, args, sub, ro
   return cmp;
 }
 
-// One typed derived-value writer for both the numeric carry input and the
-// secondary flag results. It preserves the canonical source/origin identity.
-function createAddWithCarryEmitter(node, context, width, instructions, compatSource = 'exact-add-with-carry-result') {
+// Typed intermediate operations share the original instruction and origin.
+function createDerivedEmitter(node, context, width, instructions, compatSource = 'exact-add-with-carry-result', family = 'add-with-carry') {
   const temporary = (suffix) => {
     const values = context.values;
     const value = {
       id: values.length, vid: values.length + 1, kind: 'def', reg: null, stateKey: null,
       version: 0, bits: width, def: null, uses: [], const: null, range: null,
-      signed: null, nullable: null, type: null, label: `add-with-carry:${node.id}:${suffix}`,
+      signed: null, nullable: null, type: null, label: `${family}:${node.id}:${suffix}`,
       semanticValueId: null, semanticSsaValueId: null, sourceEntityId: node.id,
       machineType: { kind: 'bitvector', widthBits: width }, origin: node.origin,
-      compatDerived: 'add-with-carry-result',
+      compatDerived: `${family}-result`,
     };
     values.push(value);
     return value;
   };
   const emit = (suffix, op, sub, args, dst = temporary(suffix), extra = {}) => {
     const inst = baseInstruction(node, context.blockIndex, context.row, context.options);
-    inst.semanticNodeId = `${node.id}:add-with-carry:${suffix}`;
+    inst.semanticNodeId = `${node.id}:${family}:${suffix}`;
     inst.op = op; inst.sub = sub; inst.dst = dst; inst.bits = dst.bits;
     attachArgs(inst, args);
     inst.extra = { semanticNodeId: node.id, widthBits: dst.bits,
@@ -996,7 +1047,7 @@ function appendAddWithCarryResults(node, context, sum, outputs, instructions, re
     represented.add(outputs[i + 1].semanticValueId);
   }
   if (!needed.some(Boolean)) return;
-  const emit = createAddWithCarryEmitter(node, context, width, instructions);
+  const emit = createDerivedEmitter(node, context, width, instructions);
   if (needed[0]) {
     const both = emit('both', V1_OP.BIN, 'and', [a, b]);
     const either = emit('either', V1_OP.BIN, 'or', [a, b]);
@@ -1583,7 +1634,7 @@ export function projectNode(node, context) {
           // Exact a + canonical_addend + zero_extend(C). The subtraction
           // addend is already complemented by canonical MachineEffects.
           // Both pure prerequisites execute before the named numeric result.
-          const emit = createAddWithCarryEmitter(node, context, primaryOutput.bits,
+          const emit = createDerivedEmitter(node, context, primaryOutput.bits,
             prefixInstructions, 'exact-add-with-carry-input');
           const wideCarry = emit('carry-input', V1_OP.MOV, 'zext', [addSub.carryInput], undefined,
             { sourceBits:1, targetBits:primaryOutput.bits });
@@ -1611,6 +1662,7 @@ export function projectNode(node, context) {
           extraInstructions, representedExtraValueIds);
       } else if (undefinedResult != null
           || (!deterministicIntrinsicProjection(node, context, inst, setBasic, primaryOutput, inputValues)
+              && !projectVectorBits(node, context, inst, setBasic, inputValues, outputValues, prefixInstructions)
               && !scalarFpIntrinsicProjection(node, context, inst, setBasic, inputValues, outputValues, representedExtraValueIds))) {
         setBasic(V1_OP.CLOBBER, null);
         inst.extra.intrinsic = node.intrinsic;

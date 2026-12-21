@@ -8,6 +8,7 @@ import {
   createTemporaryValue,
   createVectorValue,
 } from '../../../../semantics/effects/index.js';
+import { arm64DecodedEncodingWord, hasArm64EncodingWordEvidence } from '../encoding-word.js';
 import { canonicalIdentityString } from './common.js';
 
 const ARCHITECTURE_ID = 'arm64';
@@ -44,6 +45,7 @@ const SATURATING_MNEMONICS = new Set([
   'sqadd','uqadd','sqsub','uqsub','suqadd','sqxtn','sqxtn2','uqxtn','uqxtn2','sqxtun','sqxtun2',
 ]);
 const OWNED = new Set([
+  'eor3',
   ...LANE_MNEMONICS, ...IMMEDIATE_MNEMONICS, ...PERMUTE_MNEMONICS, ...REDUCE_MNEMONICS,
   ...NARROW_MNEMONICS, ...INTEGER_VECTOR_MNEMONICS, ...FP_VECTOR_MNEMONICS,
 ]);
@@ -51,6 +53,7 @@ export const ARM64_SIMD_EFFECT_MNEMONICS = Object.freeze(new Set(OWNED));
 
 const ARR_INT_FULL = new Set(['8b','16b','4h','8h','2s','4s','2d']);
 const ARR_INT_NO_D = new Set(['8b','16b','4h','8h','2s','4s']);
+const ARR_EOR3 = new Set(['16b']);
 const ARR_BITWISE = new Set(['8b','16b']);
 const ARR_REV64 = new Set(['8b','16b','4h','8h','2s','4s']);
 const ARR_FP = new Set(['4h','8h','2s','4s','2d']);
@@ -666,6 +669,42 @@ function vectorShape(ops, allowed, { sourceKind='bitvector', resultKind=sourceKi
   }
   return { dst, sources, sourceKind, resultKind, destinationIsInput };
 }
+// REG-ARM64-EOR3 (tests/machine-effects/arm64-simd-core.test.mjs):
+// 0xce000c40 reads V2, old V0, V3. The only legal arrangement is 16B.
+// Capture all sources before replacing Vd, even for repeated registers.
+function eor3Effects(instruction, context, ops) {
+  const shape = ops.length === 4 && vectorShape(ops, ARR_EOR3);
+  if (!shape) return partial(instruction, context, 'eor3-operand-shape-invalid');
+  const [d, n, m, a] = ops;
+  if (hasArm64EncodingWordEvidence(instruction)) {
+    const expected = 0xce000000 + (m.num << 16) + (a.num << 10) + (n.num << 5) + d.num;
+    if (arm64DecodedEncodingWord(instruction) !== expected) {
+      return partial(instruction, context, 'eor3-encoding-mismatch');
+    }
+  }
+  const operations = [];
+  const bits = createBitVectorValue(128);
+  const [left, right, third] = [n, m, a].map((op, i) => {
+    const value = temp(`eor3:src${i}`, bits);
+    operations.push(createMachineOperation({
+      kind:'register-read', register:registerValueForVector(op), value,
+      metadata:{ architecturalViewRead:`v${op.num}.16b`, physicalWidthBits:128 },
+    }));
+    return value;
+  });
+  const pair = temp('eor3:pair', bits);
+  const result = temp('eor3:result', bits);
+  operations.push(
+    createMachineOperation({ kind:'value', opcode:'xor', inputs:[left, right], outputs:[pair] }),
+    createMachineOperation({ kind:'value', opcode:'xor', inputs:[pair, third], outputs:[result], metadata:{ vectorResult:true } }),
+  );
+  appendVectorWrite(operations, d, shape.dst, result, 'eor3:dst');
+  return bundle(instruction, context, {
+    operations, completeness:'exact',
+    metadata:{ arrangement:'16b', laneCount:16, laneWidthBits:8 },
+  });
+}
+
 function genericForm(mnemonic, ops) {
   const canonical = semanticMnemonic(mnemonic);
   if (canonical === 'orr' || canonical === 'bic') {
@@ -1162,6 +1201,7 @@ export function liftArm64SimdEffects(instruction, context = {}) {
   if (ops.some(hasForbiddenSimdRegisterModifier)) {
     return partial(instruction, context, 'arm64-simd-register-modifier-unencodable', ['registers','flags','other']);
   }
+  if (mnemonic === 'eor3') return eor3Effects(instruction, context, ops);
   if (mnemonic === 'addp' && ops[0]?.k === 'reg' && ops[0].cls === 'fp') return scalarSimdEffects(instruction, context, mnemonic, ops);
   if (!hasVectorOperand(ops)) {
     if (!hasScalarSimdOperand(ops)) return null;

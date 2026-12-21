@@ -892,6 +892,12 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   if (ssa && ssa.functionId !== ir.functionId) throw new TypeError('semantic-v2-v1-compat-ssa-function-mismatch');
   if (memorySsa && memorySsa.functionId !== ir.functionId) throw new TypeError('semantic-v2-v1-compat-memoryssa-function-mismatch');
 
+  const vectorXor = ir.nodes.some(n => {
+    const effects = n.attributes?.machineEffects;
+    return n.kind === 'binary' && n.operator === 'xor' &&
+      effects?.bundleMetadata?.family === 'arm64-simd' && effects.bundleMetadata.mnemonic === 'eor3' &&
+      effects.operationMetadata?.vectorResult === true;
+  });
   const nodeById = new Map(ir.nodes.map((node) => [node.id, node]));
   const semanticValueById = new Map(ir.values.map((value) => [value.id, value]));
   const producerByValueId = new Map();
@@ -1041,6 +1047,7 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
       if (!node) continue;
       const row = rowForNode(node, fallbackRow++, options);
       const instructions = projectNode(node, {
+        vectorXor,
         blockIndex: block.index,
         row,
         values,
@@ -1102,6 +1109,26 @@ export function projectSemanticIrV2ToLegacyV1(input, options = {}) {
   }
   attachAbiProjectedArguments(projected, ir, valuesById, blockIndexById, options);
   finalizeLegacyProjection(projected, constantObserver, stateObserver);
+  if (vectorXor) {
+    // REG-ARM64-EOR3: LDR Dn can feed a bytewise EOR without any
+    // floating-point conversion. Track only transparent low-bit views.
+    for (const inst of projected.instructions) {
+      if (inst.extra?.compatSource !== 'arm64-simd-bits' || inst.sub !== 'xor') continue;
+      for (const arg of inst.args) {
+        let src = arg.value;
+        const views = new Set();
+        while (src?.def?.op === V1_OP.MOV && src.bits >= 64 && !views.has(src) &&
+            [null, 'trunc', 'zext'].includes(src.def.sub) && src.def.args.length === 1) {
+          views.add(src);
+          src = src.def.args[0]?.value;
+        }
+        if (src?.def?.op === V1_OP.LOAD && src.bits === 64 && src.machineType?.kind === 'bitvector') {
+          src.def.extra.float = false;
+          src.def.extra.vectorBits = true;
+        }
+      }
+    }
+  }
   populateLegacyArguments(projected);
   projected.memorySafety = memorySafetySummary(projected);
   // `defUse` is deliberately not attached: the def-use index is the projected
