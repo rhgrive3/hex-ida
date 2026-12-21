@@ -5725,9 +5725,9 @@ function installAddressBar(app, router, addrbar) {
     syncAddrbarOverflow();
   };
 
-  let frame = 0;
+  let updatePending = false;
   const update = () => {
-    frame = 0;
+    updatePending = false;
     const region = app.store.get('currentRegion');
     // Describe the focused line: the selected row while it is on screen,
     // otherwise the top line (what the bar showed before).
@@ -5735,8 +5735,10 @@ function installAddressBar(app, router, addrbar) {
     const row = app.store.get('selectedRow');
     let addr = null;
     if (row != null && row >= 0 && viewer?.rowAddress && typeof viewer.topRow === 'function') {
-      const top = Number(viewer.topRow());
-      const visible = Number(viewer.visibleRows?.() ?? 0);
+      // The rows the listing last drew (no layout read); live values otherwise.
+      const drawn = viewer.renderedRows?.() || null;
+      const top = Number(drawn ? drawn.top : viewer.topRow());
+      const visible = Number(drawn ? drawn.visible : (viewer.visibleRows?.() ?? 0));
       if (Number(row) >= top && Number(row) < top + visible) addr = viewer.rowAddress(row);
     }
     if (addr == null) addr = app.store.get('currentAddress') ?? null;
@@ -5763,7 +5765,15 @@ function installAddressBar(app, router, addrbar) {
     pseudo.hidden = false;
     if (!addrbarOverflowTracksContent) syncAddrbarOverflow();
   };
-  const scheduleUpdate = () => { if (!frame) frame = requestAnimationFrame(update); };
+  // Run in the same frame as the change (the listing sets currentAddress from
+  // inside its scroll render): update() only writes, so the bar and the rows
+  // share one layout per frame instead of the bar taking a second one next
+  // frame. Changes in one task are coalesced.
+  const scheduleUpdate = () => {
+    if (updatePending) return;
+    updatePending = true;
+    queueMicrotask(() => { if (updatePending) update(); });
+  };
   const unsubscribe = app.store.subscribe((_state, patch) => {
     if (patch && ('patches' in patch || 'currentRegion' in patch || 'architecture' in patch || 'fileInfo' in patch)) syncPatchButtons();
     if (!patch || !('currentAddress' in patch || 'selectedRow' in patch || 'currentRegion' in patch || 'fileInfo' in patch)) return;
@@ -5786,7 +5796,7 @@ function installAddressBar(app, router, addrbar) {
     document.removeEventListener('hex:notes-attached', onAddrNotesAttached);
     if (typeof unsubAddrNotes === 'function') unsubAddrNotes();
     if (typeof unsubAddrBookmarks === 'function') unsubAddrBookmarks();
-    if (frame) cancelAnimationFrame(frame);
+    updatePending = false;
     fn.remove();
     star.remove();
     pseudo.remove();
