@@ -448,16 +448,30 @@ function sameBytes(a, b) {
   return true;
 }
 
+// Checksum-reuse tokens. Only createArtifactRecordWithChecksumReuse() issues
+// them, right where the record checksum is computed, and each one holds a
+// private copy of the exact bytes that checksum was computed from. Any other
+// value passed as `known` (for example a caller-built `{ bytes, checksum }`)
+// is ignored and the digest is computed, so no caller can vouch for a
+// checksum it did not get from this module.
+const ISSUED_CHECKSUM_REUSE = new WeakMap();
+
+function issueChecksumReuse(bytes, checksum) {
+  const token = Object.freeze({});
+  ISSUED_CHECKSUM_REUSE.set(token, { bytes:bytes.slice(), checksum });
+  return token;
+}
+
 /**
- * The checksum of `bytes`, reusing `known.checksum` when `known.bytes` holds
- * exactly the same bytes. `known` must be a private copy of the bytes that
- * `known.checksum` was computed from (see ArtifactStore#publish), so a byte
- * comparison gives the same answer as recomputing the digest, far cheaper.
+ * The checksum of `bytes`, reusing the checksum held by `known` when `known`
+ * is a token issued by createArtifactRecordWithChecksumReuse() and its private
+ * byte copy equals `bytes`. A byte comparison then gives the same answer as
+ * recomputing the digest, far cheaper. Anything else digests as usual.
  */
 export function artifactPayloadChecksumReusing(bytes, known) {
   const view = normalizeArtifactPayloadBytes(bytes);
-  if (known && known.bytes instanceof Uint8Array && typeof known.checksum === 'string'
-    && sameBytes(view, known.bytes)) return known.checksum;
+  const issued = known && typeof known === 'object' ? ISSUED_CHECKSUM_REUSE.get(known) : undefined;
+  if (issued && sameBytes(view, issued.bytes)) return issued.checksum;
   return stableDigestBytes(view);
 }
 
@@ -472,9 +486,7 @@ export function normalizeArtifactPayloadBytes(value, { allowMissing = false } = 
   throw new ArtifactError('artifact-payload-bytes-invalid', 'Artifact payload bytes must be a Uint8Array, ArrayBuffer, or ArrayBufferView');
 }
 
-export function createArtifactRecord(descriptor, payloadBytes, metadata = {}) {
-  assertCanonicalArtifactDescriptor(descriptor);
-  const bytes = normalizeArtifactPayloadBytes(payloadBytes);
+function buildArtifactRecord(descriptor, bytes, metadata, payloadChecksum) {
   const completeness = metadata.completeness ?? 'complete';
   if (!COMPLETENESS.has(completeness)) throw new ArtifactError('artifact-completeness-invalid');
   return deepFreeze({
@@ -496,11 +508,31 @@ export function createArtifactRecord(descriptor, payloadBytes, metadata = {}) {
     ...(descriptor.dependencyScope ? { dependencyScope:descriptor.dependencyScope } : {}),
     payloadEncoding:ARTIFACT_PAYLOAD_ENCODING,
     payloadEncodingVersion:1,
-    payloadChecksum:artifactPayloadChecksum(bytes),
+    payloadChecksum,
     payloadSize:bytes.byteLength,
     completeness,
     creation:jsonSafe(metadata.creation ?? {}),
   });
+}
+
+export function createArtifactRecord(descriptor, payloadBytes, metadata = {}) {
+  assertCanonicalArtifactDescriptor(descriptor);
+  const bytes = normalizeArtifactPayloadBytes(payloadBytes);
+  return buildArtifactRecord(descriptor, bytes, metadata, artifactPayloadChecksum(bytes));
+}
+
+/**
+ * createArtifactRecord() plus a checksum-reuse token for the record's payload
+ * checksum (see artifactPayloadChecksumReusing). The token is issued here,
+ * where the checksum is computed, and keeps its own copy of the bytes, so a
+ * later change to `payloadBytes` cannot make it vouch for other bytes.
+ */
+export function createArtifactRecordWithChecksumReuse(descriptor, payloadBytes, metadata = {}) {
+  assertCanonicalArtifactDescriptor(descriptor);
+  const bytes = normalizeArtifactPayloadBytes(payloadBytes);
+  const checksum = artifactPayloadChecksum(bytes);
+  const record = buildArtifactRecord(descriptor, bytes, metadata, checksum);
+  return { record, checksumReuse:issueChecksumReuse(bytes, checksum) };
 }
 
 export function validateArtifactRecord(record, payloadBytes, expected = {}) {

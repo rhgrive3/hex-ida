@@ -4,7 +4,7 @@ import {
   ArtifactCorruptionError,
   ArtifactStorageError,
   assertCanonicalArtifactDescriptor,
-  createArtifactRecord,
+  createArtifactRecordWithChecksumReuse,
   decodeArtifactPayload,
   encodeArtifactPayload,
 } from './contracts.js';
@@ -560,17 +560,17 @@ export class ArtifactStore {
       // budget. It was also behaviorally redundant: `decodeArtifactPayload` cannot
       // fail on bytes this module just produced from canonical JSON.
       if (typeof options.validate === 'function') stagedPayload = decodeArtifactPayload(payloadBytes);
-      record = createArtifactRecord(descriptor, payloadBytes, {
+      // The reuse token keeps a private copy of the exact bytes the record
+      // checksum was computed from. The post-write validation below compares
+      // the stored bytes with it and reuses the checksum instead of digesting
+      // the payload a second time (the digest dominated file-open publishing).
+      // Nothing else holds that copy, and only contracts.js can issue such a
+      // token, so a backend that changes or corrupts the bytes still fails
+      // validation exactly as before.
+      ({ record, checksumReuse:knownPayloadChecksum } = createArtifactRecordWithChecksumReuse(descriptor, payloadBytes, {
         completeness:options.completeness ?? 'complete',
         creation:options.creation,
-      });
-      // A private copy of the exact bytes the record checksum was computed
-      // from. The post-write validation below compares the stored bytes with
-      // it and reuses the checksum instead of digesting the payload a second
-      // time (the digest dominated file-open publishing). Nothing else holds
-      // this copy, so a backend that changes or corrupts the bytes still
-      // fails validation exactly as before.
-      knownPayloadChecksum = { bytes:payloadBytes.slice(), checksum:record.payloadChecksum };
+      }));
     } catch (error) {
       this.metrics.serializationFailures++;
       throw error;
