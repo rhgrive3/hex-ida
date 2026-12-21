@@ -1,4 +1,9 @@
-import { asByteSource, detectBinary, openBinarySource, parseMachOSource } from '../binary/index.js';
+// Narrow imports instead of the js/binary/index.js barrel, which statically
+// pulls in every format parser; source-loaders.js imports the one needed.
+import { asByteSource } from '../binary/source.js';
+import { detectBinary } from '../binary/detect.js';
+import { openBinarySource } from '../binary/source-loaders.js';
+import { parseMachOSource } from '../binary/macho-source-cache.js';
 import { RangeReader, DEFAULT_PAGE_SIZE, MAX_CONTIGUOUS_PAGE_SIZE, DEFAULT_MAX_CACHED_BYTES } from '../bytesource/range-reader.js';
 import { recordFallback } from '../core/wasm-telemetry.js';
 import { describeBinaryImage } from './describe.js';

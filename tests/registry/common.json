@@ -1158,6 +1158,26 @@
       "lane": "pr-fast"
     },
     {
+      "path": "tests/ui/startup-lazy-imports.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/lazy-assistant-restore.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/legacy-toolbar-dead-work.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/ui/menu-viewport-dismiss.test.mjs",
+      "runner": "node-test",
+      "lane": "pr-fast"
+    },
+    {
       "path": "tests/evidence-calib-hygiene.test.mjs",
       "runner": "node-test",
       "lane": "pr-fast"
@@ -11920,6 +11940,11 @@
     {
       "path": "tests/phase4/store/corruption.test.mjs",
       "runner": "node-script",
+      "lane": "pr-fast"
+    },
+    {
+      "path": "tests/phase4/store/publish-checksum-reuse.test.mjs",
+      "runner": "node-test",
       "lane": "pr-fast"
     },
     {

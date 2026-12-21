@@ -230,7 +230,7 @@ test('T10-03: show-xrefs rejects invalid addresses and normalizes hex strings to
 
     // Source verification: show-xrefs uses toAddressBigInt(addr)
     const src = await fs.readFile(new URL('../js/ai/interaction/actions.js', import.meta.url), 'utf8');
-    assert.match(src, /case 'show-xrefs':\s*\{\s*const targetAddr = toAddressBigInt\(addr\);\s*if \(targetAddr == null\) return;\s*showXrefs\(app, targetAddr\);/);
+    assert.match(src, /case 'show-xrefs':\s*\{\s*const targetAddr = toAddressBigInt\(addr\);\s*if \(targetAddr == null\) return;\s*(?:await )?showXrefs\(app, targetAddr\);/);
   } finally {
     if (prevWin === undefined) delete globalThis.window;
     else globalThis.window = prevWin;

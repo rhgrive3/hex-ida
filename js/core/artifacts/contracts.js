@@ -432,6 +432,35 @@ export function artifactPayloadChecksum(bytes) {
   return stableDigestBytes(view);
 }
 
+function sameBytes(a, b) {
+  if (a === b) return true;
+  const length = a.byteLength;
+  if (length !== b.byteLength) return false;
+  let i = 0;
+  if (a.byteOffset % 4 === 0 && b.byteOffset % 4 === 0) {
+    const words = length >>> 2;
+    const wa = new Uint32Array(a.buffer, a.byteOffset, words);
+    const wb = new Uint32Array(b.buffer, b.byteOffset, words);
+    for (let w = 0; w < words; w++) if (wa[w] !== wb[w]) return false;
+    i = words << 2;
+  }
+  for (; i < length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * The checksum of `bytes`, reusing `known.checksum` when `known.bytes` holds
+ * exactly the same bytes. `known` must be a private copy of the bytes that
+ * `known.checksum` was computed from (see ArtifactStore#publish), so a byte
+ * comparison gives the same answer as recomputing the digest, far cheaper.
+ */
+export function artifactPayloadChecksumReusing(bytes, known) {
+  const view = normalizeArtifactPayloadBytes(bytes);
+  if (known && known.bytes instanceof Uint8Array && typeof known.checksum === 'string'
+    && sameBytes(view, known.bytes)) return known.checksum;
+  return stableDigestBytes(view);
+}
+
 export function normalizeArtifactPayloadBytes(value, { allowMissing = false } = {}) {
   if (value == null) {
     if (allowMissing) return new Uint8Array(0);
@@ -486,7 +515,7 @@ export function validateArtifactRecord(record, payloadBytes, expected = {}) {
   try { bytes = normalizeArtifactPayloadBytes(payloadBytes, { allowMissing:true }); }
   catch (error) { throw new ArtifactCorruptionError('artifact-payload-malformed', 'Artifact payload bytes must be a byte container', { cause:String(error) }); }
   if (bytes.byteLength !== record.payloadSize) throw new ArtifactCorruptionError('artifact-payload-truncated');
-  if (artifactPayloadChecksum(bytes) !== record.payloadChecksum) throw new ArtifactCorruptionError('artifact-payload-checksum-mismatch');
+  if (artifactPayloadChecksumReusing(bytes, expected.knownPayloadChecksum) !== record.payloadChecksum) throw new ArtifactCorruptionError('artifact-payload-checksum-mismatch');
   if (expected.artifactId && record.artifactId !== expected.artifactId) throw new ArtifactCorruptionError('artifact-id-mismatch');
   if (expected.producerVersion && record.producerVersion !== expected.producerVersion) throw new ArtifactCorruptionError('artifact-producer-version-mismatch');
   if (expected.semanticSchemaVersion && record.versions?.semanticSchema !== expected.semanticSchemaVersion) throw new ArtifactCorruptionError('artifact-semantic-schema-mismatch');

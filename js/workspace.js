@@ -741,6 +741,9 @@ export class ProductWorkspace{
     if(this.identity&&identityKey(this.identity)!==identityKey(nextIdentity))this._resetBoundState({flushPending:false});
     this.identity=null;
     const saved=await this._loadLocal(nextIdentity);
+    // The AI assistant installs lazily; its session store must exist before
+    // saved investigation sessions are registered below.
+    if(saved&&!this.app?.aiRuntime&&this.app?.aiRuntimeReady)await this.app.aiRuntimeReady;
     if(isSuperseded()){if(sequence===this.bindSequence){this._resetBoundState({flushPending:false});this.identity=null;}return null;}
     this.identity=nextIdentity;
     this.project=null;

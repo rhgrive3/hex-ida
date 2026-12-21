@@ -4618,6 +4618,9 @@ export class App {
 
   renderNavigation(state = this.navigation.snapshot()) {
     if (!this.dom.navBack) return;
+    // ux.js removes #nav-history with the legacy toolbar; the product UI has
+    // its own history, so do not rebuild crumbs into the detached node.
+    if (this.dom.navHistory?.isConnected === false) return;
     this.dom.navBack.disabled = !state.canBack;
     this.dom.navForward.disabled = !state.canForward;
     const entry = state.current;

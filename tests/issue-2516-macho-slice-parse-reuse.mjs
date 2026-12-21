@@ -147,9 +147,11 @@ test('#2516 pointer-resolution cancellation does not destroy the shared slice pa
 
 test('#2516 platform worker routes slice analysis/pointer work through the shared cache', () => {
   const worker = fs.readFileSync(new URL('../js/platform/worker.js', import.meta.url), 'utf8');
-  assert.match(worker, /from '\.\.\/binary\/index\.js'/);
+  // parseMachOSource must be the shared-cache wrapper (macho-source-cache.js,
+  // also re-exported by binary/index.js), never the raw source-loaders parser.
+  assert.match(worker, /import \{[^}]*\bparseMachOSource\b[^}]*\} from '\.\.\/binary\/(?:index|macho-source-cache)\.js'/);
   assert.match(worker, /parseMachOSource/);
-  assert.doesNotMatch(worker, /from '\.\.\/binary\/source-loaders\.js'/);
+  assert.doesNotMatch(worker, /import \{[^}]*\bparseMachOSource\b[^}]*\} from '\.\.\/binary\/source-loaders\.js'/);
   assert.match(worker, /pointerImages/);
   const chained = fs.readFileSync(new URL('../js/chained.js', import.meta.url), 'utf8');
   assert.match(chained, /parseImage/);
