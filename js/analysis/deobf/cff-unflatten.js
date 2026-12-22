@@ -434,8 +434,8 @@ export function runCffUnflattenWasm(blocks, edges, opts = {}) {
       });
     }
     return result;
-  } catch {
-    recordFallback('CFF_WASM_EXCEPTION');
+  } catch (err) {
+    recordFallback('CFF_WASM_EXCEPTION', err);
     return null;
   }
 }

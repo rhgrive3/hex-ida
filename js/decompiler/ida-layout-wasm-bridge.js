@@ -347,8 +347,8 @@ export function polishLayoutWasm(recs, options = null) {
 
     recordWasmCall('ida_layout_full');
     return result;
-  } catch {
-    recordFallback('ida_layout_full:exception');
+  } catch (err) {
+    recordFallback('ida_layout_full:exception', err);
     return undefined;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }

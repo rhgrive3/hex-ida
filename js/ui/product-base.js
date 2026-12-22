@@ -8,7 +8,7 @@ import {
 } from './registry.js';
 import {
   h, uiButton, plainTextInput, screen, card, emptyState, loadingState, errorState, evidenceBadge,
-  tabs, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
+  tabs, loadingLabel, tabPanel, updateScreenTitle, sectionTitle, listRow, VirtualList, scrollStrip, reasonText, statusNotice, placeWorkspaceTabs, focusRouteHostSoon, visibleStringText, attachTouchLongPress } from './primitives.js';
 import { icon as uiIcon } from './icons.js';
 import { renderSecondaryRoute } from './secondary.js';
 import * as formatMod from '../format.js';
@@ -3029,7 +3029,7 @@ function renderExplorer(app, router, route, routeContext = {}) {
           limit: pageSize,
           onProgress: (p) => {
             if (!current() || !p?.totalRegions) return;
-            const msgEl = loadingEl.querySelector?.('.ui-state-text');
+            const msgEl = loadingLabel(loadingEl);
             if (msgEl) msgEl.textContent = text(`文字列を走査しています… (${p.regionIndex + 1}/${p.totalRegions} 領域)`, `Scanning strings… (${p.regionIndex + 1}/${p.totalRegions} regions)`);
           },
         });
@@ -4366,7 +4366,7 @@ function renderFunctionWorkspace(app, router, route, routeContext = {}) {
 
     const baseLabel = text('関数を解析しています…', 'Analysing function…');
     const loadingEl = loadingState(baseLabel);
-    const labelEl = loadingEl.querySelector('span:last-child');
+    const labelEl = loadingLabel(loadingEl);
     const cancelBtn = uiButton(text('キャンセル', 'Cancel'), {
       cls: 'ui-secondary-action',
       onClick: () => {

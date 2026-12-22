@@ -1931,7 +1931,7 @@ function verifyFieldAccessBatch(tasks, helperTable = null, ivarOffsetTable = nul
         invalidateHexEngineInstanceOnTrap();
       }
       lastFailureReason = lastFailureReason || 'wasm-exception';
-      recordFallback('field_access_verifier:wasm_exception');
+      recordFallback('field_access_verifier:wasm_exception', err);
       for (let i = cursor; i < chunkEnd; i++) {
         results[i] = makeUnavailableFieldVerifyResult('wasm-unavailable');
       }

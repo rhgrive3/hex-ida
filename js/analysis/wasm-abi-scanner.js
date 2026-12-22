@@ -592,8 +592,8 @@ export function inferArm64Abi(bytes, opts = {}) {
         } else {
           recordFallback('abi_scanner:v2_scratch_alloc_failed');
         }
-      } catch {
-        recordFallback('abi_scanner:v2_wasm_exception');
+      } catch (err) {
+        recordFallback('abi_scanner:v2_wasm_exception', err);
       } finally {
         if (typeof ex.hex_engine_scratch_reset === 'function') ex.hex_engine_scratch_reset();
       }
@@ -639,8 +639,8 @@ export function inferArm64Abi(bytes, opts = {}) {
         } else {
           recordFallback('abi_scanner:scratch_alloc_failed');
         }
-      } catch {
-        recordFallback('abi_scanner:wasm_exception');
+      } catch (err) {
+        recordFallback('abi_scanner:wasm_exception', err);
       } finally {
         if (typeof ex.hex_engine_scratch_reset === 'function') ex.hex_engine_scratch_reset();
       }

@@ -329,7 +329,7 @@ export async function loadHexSigPack(packMeta, {
  */
 export function mountHexSigPackToWasm(rawBytes, decoded = null, opts = {}) {
   try {
-    const ex = opts.wasmExports ?? getHexEngineExports(opts);
+    let ex = opts.wasmExports ?? getHexEngineExports(opts);
     if (
       !ex ||
       typeof ex.hex_hexsig_mount !== 'function' ||
@@ -348,7 +348,7 @@ export function mountHexSigPackToWasm(rawBytes, decoded = null, opts = {}) {
     const parsed = decoded || decodeHsig1Pack(rawBytes);
 
     // Strictly allocate pack in dedicated Slot 4 so scratch arena can always be reset safely per query
-    const packPtr = ex.hex_type_arena_alloc_slot(4, rawBytes.length) >>> 0;
+    let packPtr = ex.hex_type_arena_alloc_slot(4, rawBytes.length) >>> 0;
     if (!packPtr) {
       recordFallback('hexsig:oom');
       return null;
@@ -365,9 +365,30 @@ export function mountHexSigPackToWasm(rawBytes, decoded = null, opts = {}) {
 
     const textDecoder = new TextDecoder();
 
+    // REG-HEXSIG-STALE-MOUNT: the pack lives in the memory of the instance it
+    // was mounted on. After a trap anywhere replaced that instance, matchFn kept
+    // matching on the dropped, possibly corrupt one. Mount the pack again on the
+    // live instance first. Test: tests/wasm-trap-recovery.test.mjs.
+    function remountIfReplaced() {
+      const live = opts.wasmExports ?? getHexEngineExports(opts);
+      if (live === ex) return true;
+      if (!live) return false;
+      const ptr = live.hex_type_arena_alloc_slot(4, rawBytes.length) >>> 0;
+      if (!ptr) return false;
+      new Uint8Array(live.memory.buffer).set(rawBytes, ptr);
+      if (live.hex_hexsig_mount(ptr, rawBytes.length) !== 0) return false;
+      ex = live;
+      packPtr = ptr;
+      return true;
+    }
+
     function matchFn(codeBytes, archId) {
       try {
         if (!(codeBytes instanceof Uint8Array) || codeBytes.length < 4) {
+          return { matched: false, symbolName: null, confidence: 0, status: 0, entryIndex: -1 };
+        }
+        if (!remountIfReplaced()) {
+          recordFallback('hexsig:remount_failed');
           return { matched: false, symbolName: null, confidence: 0, status: 0, entryIndex: -1 };
         }
         if (typeof ex.hex_engine_scratch_reset === 'function') {
@@ -413,8 +434,8 @@ export function mountHexSigPackToWasm(rawBytes, decoded = null, opts = {}) {
           libId: res.libId,
           wasmResult: res,
         };
-      } catch {
-        recordFallback('hexsig:wasm_exception');
+      } catch (err) {
+        recordFallback('hexsig:wasm_exception', err);
         return { matched: false, symbolName: null, confidence: 0, status: 0, entryIndex: -1 };
       }
     }
@@ -422,13 +443,13 @@ export function mountHexSigPackToWasm(rawBytes, decoded = null, opts = {}) {
     return {
       engine: 'wasm',
       usesSlot4: true,
-      packPtr,
+      get packPtr() { return packPtr; },
       packLen: rawBytes.length,
       decoded: parsed,
       matchFn,
     };
-  } catch {
-    recordFallback('hexsig:wasm_exception');
+  } catch (err) {
+    recordFallback('hexsig:wasm_exception', err);
     return null;
   }
 }

@@ -15,6 +15,8 @@ import {
   getWasmCallCount,
   getFallbackCount,
   resetAllTelemetry,
+  isWasmTrapError,
+  registerWasmTrapObserver,
 } from './wasm-telemetry.js';
 import { STANDARD_C_LIBRARY_HEADERS, STANDARD_POSIX_LIBRARY_HEADERS, RESERVED_C_POSIX_GLOBAL_NAMES } from './standard-c-headers.js';
 
@@ -53,15 +55,9 @@ const textDecoder = new TextDecoder();
 // Optional static-like load of ./hex-engine-wasm.js (generated in a parallel worktree).
 import * as wasmModuleApi from './hex-engine-wasm.js';
 
-function isWasmRuntimeError(err) {
-  return typeof WebAssembly === 'object' && WebAssembly !== null
-    && typeof WebAssembly.RuntimeError === 'function'
-    && err instanceof WebAssembly.RuntimeError;
-}
-
 function noteFallback(domain, reason, err = undefined) {
   if (reason === 'wasm_exception') {
-    const isTrap = err === undefined ? true : isWasmRuntimeError(err);
+    const isTrap = err === undefined ? true : isWasmTrapError(err);
     if (isTrap) {
       activeProgramScanGeneration = 0;
       if (wasmModuleApi && typeof wasmModuleApi.invalidateHexEngineInstanceOnTrap === 'function') {
@@ -101,8 +97,21 @@ export function isWasmBulkMemorySupported() {
 
 let degradedNotified = false;
 
-function notifyHexEngineDegraded(errorOrStatus = null, opts = null) {
-  recordFallback('hex_engine_init:compile_failed');
+// REG-WASM-TRAP-RESIDENT-STATE: about 30 modules use the loader directly, and a
+// trap in any of them drops the shared instance. A program-scan session opened
+// here went on scanning with the dropped instance and returned rows from
+// corrupt memory. Expected: its next chunk throws `session_disposed`, so the
+// caller falls back. When the loader has given up on recovery, say so in the UI.
+// The loader registered its observer first, so its status is already current.
+// Test: tests/wasm-trap-recovery.test.mjs.
+registerWasmTrapObserver(() => {
+  activeProgramScanGeneration = 0;
+  const status = getHexEngineStatus();
+  if (status?.failed) notifyHexEngineDegraded(status, null, 'trap_recovery_exhausted');
+});
+
+function notifyHexEngineDegraded(errorOrStatus = null, opts = null, reason = 'compile_failed') {
+  recordFallback(`hex_engine_init:${reason}`);
   const status = getHexEngineStatus();
   const detail = {
     failed: true,
@@ -187,11 +196,23 @@ export function isWasmEngineAvailable() {
     && Boolean(getHexEngineExportsSafe());
 }
 
-function readCString(mem, ptr, maxLen) {
-  const bytes = new Uint8Array(mem, ptr, maxLen);
-  let len = 0;
-  while (len < maxLen && bytes[len] !== 0) len += 1;
-  return textDecoder.decode(bytes.subarray(0, len));
+// REG-BRIDGE-DECODE-VIEW-CHURN: the batch decoders used to build one DataView
+// and one or two Uint8Arrays over WASM memory for every instruction (4096 ARM64
+// rows => 12288 throwaway views), which is GC pressure on iPad. One pair of
+// views now serves a whole chunk. Take the pair only after the WASM call returned and
+// drop it before the next one: memory.grow detaches both, and a detached
+// Uint8Array reads as undefined instead of throwing.
+// Test: tests/wasm-bridge-decode-views.test.mjs.
+function memoryViews(ex) {
+  const mem = ex.memory.buffer;
+  return { dv: new DataView(mem), bytes: new Uint8Array(mem) };
+}
+
+function readCString(bytes, ptr, maxLen) {
+  let end = ptr;
+  const limit = ptr + maxLen;
+  while (end < limit && bytes[end] !== 0) end += 1;
+  return end === ptr ? '' : textDecoder.decode(bytes.subarray(ptr, end));
 }
 
 function allocScratch(ex, bytes) {
@@ -375,27 +396,26 @@ export function wasmInspectBinary(bytes) {
 // ---------------------------------------------------------------------------
 // ARM64 Decode API
 // ---------------------------------------------------------------------------
-function readArm64Decoded(mem, basePtr) {
-  const dv = new DataView(mem, basePtr, SIZEOF_HEX_ARM64_DECODED);
+function readArm64Decoded({ dv, bytes }, basePtr) {
   return {
-    word: dv.getUint32(0, true),
-    kind: dv.getUint8(4),
-    cap: dv.getUint8(5),
-    rd: dv.getUint8(6),
-    rn: dv.getUint8(7),
-    rm: dv.getUint8(8),
-    hasTarget: dv.getUint8(9) !== 0,
-    hasPcRel: dv.getUint8(10) !== 0,
-    hasMemory: dv.getUint8(11) !== 0,
-    hasCompareWith: dv.getUint8(12) !== 0,
-    hasPairedOffset: dv.getUint8(13) !== 0,
-    isPrologue: dv.getUint8(14) !== 0,
-    isEnd: dv.getUint8(15) !== 0,
-    pc: dv.getBigUint64(24, true),
-    target: dv.getBigUint64(32, true),
-    compareWith: dv.getBigInt64(40, true),
-    mn: readCString(mem, basePtr + 128, 16),
-    ops: readCString(mem, basePtr + 144, 64),
+    word: dv.getUint32(basePtr, true),
+    kind: dv.getUint8(basePtr + 4),
+    cap: dv.getUint8(basePtr + 5),
+    rd: dv.getUint8(basePtr + 6),
+    rn: dv.getUint8(basePtr + 7),
+    rm: dv.getUint8(basePtr + 8),
+    hasTarget: dv.getUint8(basePtr + 9) !== 0,
+    hasPcRel: dv.getUint8(basePtr + 10) !== 0,
+    hasMemory: dv.getUint8(basePtr + 11) !== 0,
+    hasCompareWith: dv.getUint8(basePtr + 12) !== 0,
+    hasPairedOffset: dv.getUint8(basePtr + 13) !== 0,
+    isPrologue: dv.getUint8(basePtr + 14) !== 0,
+    isEnd: dv.getUint8(basePtr + 15) !== 0,
+    pc: dv.getBigUint64(basePtr + 24, true),
+    target: dv.getBigUint64(basePtr + 32, true),
+    compareWith: dv.getBigInt64(basePtr + 40, true),
+    mn: readCString(bytes, basePtr + 128, 16),
+    ops: readCString(bytes, basePtr + 144, 64),
   };
 }
 
@@ -411,7 +431,7 @@ export function wasmDecodeArm64Word(word, pc = 0n) {
     if (!outPtr) return noteFallback('arm64_decode', 'oom');
     const status = ex.hex_arm64_decode_word(word >>> 0, BigInt(pc), outPtr);
     if (status !== HEX_OK) return noteFallback('arm64_decode', `wasm_status_${status}`);
-    const decoded = readArm64Decoded(ex.memory.buffer, outPtr);
+    const decoded = readArm64Decoded(memoryViews(ex), outPtr);
     recordWasmCall('arm64_decode');
     return decoded;
   } catch (err) {
@@ -444,9 +464,9 @@ export function wasmDecodeArm64Batch(words, basePc = 0n) {
       for (let i = 0; i < chunkCount; i += 1) inView[i] = words[offset + i] >>> 0;
       const status = ex.hex_arm64_decode_batch(inPtr, chunkCount, basePcBig + BigInt(offset * 4), outPtr);
       if (status !== HEX_OK) return noteFallback('arm64_decode', `wasm_status_${status}`);
-      const mem = ex.memory.buffer;
+      const views = memoryViews(ex);
       for (let i = 0; i < chunkCount; i += 1) {
-        out[offset + i] = readArm64Decoded(mem, outPtr + i * SIZEOF_HEX_ARM64_DECODED);
+        out[offset + i] = readArm64Decoded(views, outPtr + i * SIZEOF_HEX_ARM64_DECODED);
       }
     }
     recordWasmCall('arm64_decode');
@@ -522,41 +542,40 @@ export function wasmDecodeX86_64Batch(bytes, basePc = 0n) {
       new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(bytes.subarray(offset, offset + chunkLen));
       const status = ex.hex_x86_64_decode_batch(inPtr, chunkLen, basePcBig + BigInt(offset), outPtr, maxInsns, countPtr);
       if (status !== HEX_OK) return noteFallback('x86_64_decode', `wasm_status_${status}`);
-      const mem = ex.memory.buffer;
-      const count = new DataView(mem).getUint32(countPtr, true);
+      const { dv, bytes: memBytes } = memoryViews(ex);
+      const count = dv.getUint32(countPtr, true);
       let consumed = 0;
       let hitInvalid = false;
       for (let i = 0; i < count; i += 1) {
         const base = outPtr + i * SIZEOF_HEX_X86_DECODED;
-        const dv = new DataView(mem, base, SIZEOF_HEX_X86_DECODED);
-        const ilen = dv.getUint8(36);
-        const valid = dv.getUint8(51) !== 0;
+        const ilen = dv.getUint8(base + 36);
+        const valid = dv.getUint8(base + 51) !== 0;
         if (!valid && offset + chunkLen < bytes.length && consumed > 0 && chunkLen - consumed < 15) {
           break;
         }
         out.push({
-          pc: dv.getBigUint64(0, true),
-          target: dv.getBigUint64(8, true),
-          disp: dv.getBigInt64(16, true),
-          imm: dv.getBigInt64(24, true),
-          flags: dv.getUint32(32, true),
+          pc: dv.getBigUint64(base, true),
+          target: dv.getBigUint64(base + 8, true),
+          disp: dv.getBigInt64(base + 16, true),
+          imm: dv.getBigInt64(base + 24, true),
+          flags: dv.getUint32(base + 32, true),
           length: ilen,
-          kind: dv.getUint8(37),
-          cap: dv.getUint8(38),
-          rex: dv.getUint8(39),
-          opcode: dv.getUint8(40),
-          opcode2: dv.getUint8(41),
-          modrm: dv.getUint8(42),
-          sib: dv.getUint8(43),
-          opSize: dv.getUint8(44),
-          reg: dv.getUint8(45),
-          rm: dv.getUint8(46),
-          indexReg: dv.getUint8(47),
-          scale: dv.getUint8(48),
-          dispSize: dv.getUint8(49),
-          immSize: dv.getUint8(50),
+          kind: dv.getUint8(base + 37),
+          cap: dv.getUint8(base + 38),
+          rex: dv.getUint8(base + 39),
+          opcode: dv.getUint8(base + 40),
+          opcode2: dv.getUint8(base + 41),
+          modrm: dv.getUint8(base + 42),
+          sib: dv.getUint8(base + 43),
+          opSize: dv.getUint8(base + 44),
+          reg: dv.getUint8(base + 45),
+          rm: dv.getUint8(base + 46),
+          indexReg: dv.getUint8(base + 47),
+          scale: dv.getUint8(base + 48),
+          dispSize: dv.getUint8(base + 49),
+          immSize: dv.getUint8(base + 50),
           valid,
-          mn: readCString(mem, base + 52, 16),
+          mn: readCString(memBytes, base + 52, 16),
         });
         consumed += ilen;
         if (!valid || ilen === 0) {
@@ -9297,24 +9316,23 @@ export function wasmDecodeRiscv64Batch(bytes, basePc = 0n) {
       if (!inPtr || !outPtr) return noteFallback('riscv64_decode', 'oom');
       new Uint8Array(ex.memory.buffer, inPtr, chunkLen).set(bytes.subarray(offset, offset + chunkLen));
       const count = ex.hex_riscv64_decode_batch(inPtr, chunkLen, basePcBig + BigInt(offset), outPtr, maxInsns) >>> 0;
-      const mem = ex.memory.buffer;
+      const { dv, bytes: memBytes } = memoryViews(ex);
       let consumed = 0;
       for (let i = 0; i < count; i += 1) {
         const base = outPtr + i * SIZEOF_HEX_RISCV64_DECODED;
-        const dv = new DataView(mem, base, SIZEOF_HEX_RISCV64_DECODED);
-        const ilen = dv.getUint8(28);
+        const ilen = dv.getUint8(base + 28);
         out.push({
-          pc: dv.getBigUint64(0, true),
-          target: dv.getBigUint64(8, true),
-          imm: dv.getBigInt64(16, true),
-          raw: dv.getUint32(24, true),
+          pc: dv.getBigUint64(base, true),
+          target: dv.getBigUint64(base + 8, true),
+          imm: dv.getBigInt64(base + 16, true),
+          raw: dv.getUint32(base + 24, true),
           length: ilen,
-          kind: dv.getUint8(29),
-          rd: dv.getUint8(34),
-          rs1: dv.getUint8(35),
-          rs2: dv.getUint8(36),
-          valid: dv.getUint8(41) !== 0,
-          mn: readCString(mem, base + 42, 16),
+          kind: dv.getUint8(base + 29),
+          rd: dv.getUint8(base + 34),
+          rs1: dv.getUint8(base + 35),
+          rs2: dv.getUint8(base + 36),
+          valid: dv.getUint8(base + 41) !== 0,
+          mn: readCString(memBytes, base + 42, 16),
         });
         consumed += ilen;
       }

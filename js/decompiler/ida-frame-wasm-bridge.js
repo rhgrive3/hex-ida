@@ -229,7 +229,7 @@ export function dropStackProtectorWasm(body, opts = null) {
     recordWasmCall('ida_frame_drop_full');
     return out;
   } catch (err) {
-    recordFallback(`ida_frame_drop_full:exception_${err?.name || 'error'}`);
+    recordFallback(`ida_frame_drop_full:exception_${err?.name || 'error'}`, err);
     return undefined;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
@@ -490,7 +490,7 @@ export function promoteStackSlotsWasm(body, bodyIndent = 0, opts = null) {
     recordWasmCall('ida_frame_promote_full');
     return out;
   } catch (err) {
-    recordFallback(`ida_frame_promote_full:exception_${err?.name || 'error'}`);
+    recordFallback(`ida_frame_promote_full:exception_${err?.name || 'error'}`, err);
     return undefined;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }

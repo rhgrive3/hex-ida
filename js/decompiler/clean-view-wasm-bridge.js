@@ -53,8 +53,8 @@ export function isTypedefPreludeLineWasm(text, opts = null) {
     const res = ex.hex_clean_view_is_typedef_prelude(ptr, bytes.length);
     recordWasmCall('clean_view');
     return res !== 0;
-  } catch {
-    recordFallback('clean_view:wasm_exception');
+  } catch (err) {
+    recordFallback('clean_view:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }
@@ -297,8 +297,8 @@ export function runCleanViewWasm(lines, flags, appleState = null, opts = null) {
 
   recordWasmCall('clean_view');
   return { lines: outLines, stats, state };
-  } catch {
-    recordFallback('clean_view:wasm_exception');
+  } catch (err) {
+    recordFallback('clean_view:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }

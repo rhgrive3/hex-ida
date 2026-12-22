@@ -307,7 +307,7 @@ export function rewritePointersWasm(recs, options = null) {
     recordWasmCall('ida_pointers_full');
     return outRecs;
   } catch (err) {
-    recordFallback(`ida_pointers_full:exception_${err?.name || 'error'}`);
+    recordFallback(`ida_pointers_full:exception_${err?.name || 'error'}`, err);
     return undefined;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch { /* ignore */ }

@@ -57,8 +57,8 @@ const MAX_BATCH_REQS = 256;
 const MAX_SCRATCH_BATCH_BYTES = 128 * 1024;
 const MAX_RODATA_VAS_PER_BATCH = 2048;
 
-function noteFallback(reason) {
-  recordFallback(`${DOMAIN}:${reason}`);
+function noteFallback(reason, err = undefined) {
+  recordFallback(`${DOMAIN}:${reason}`, err);
   return null;
 }
 
@@ -103,8 +103,8 @@ export function hexsigStripArm64LandingPads(codeBytes, maxSkip = 2) {
     const skipped = ex.hex_hexsig_strip_arm64_landing_pads(ptr, len, maxSkip >>> 0) >>> 0;
     recordWasmCall(DOMAIN);
     return skipped;
-  } catch {
-    noteFallback('wasm_exception');
+  } catch (err) {
+    noteFallback('wasm_exception', err);
     return 0;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L110'); }
@@ -139,8 +139,8 @@ export function hexsigNormalizeArm64Ex(codeBytes, flags = HEX_SIG_FLAG_CROSS_TOO
     const hash64 = dv.getBigUint64(0, true);
     recordWasmCall(DOMAIN);
     return { norm, mask, hash64 };
-  } catch {
-    return noteFallback('wasm_exception');
+  } catch (err) {
+    return noteFallback('wasm_exception', err);
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L145'); }
   }
@@ -204,8 +204,8 @@ export function hexsigMountPack(packBytes) {
         recordWasmCall(DOMAIN);
         return true;
       }
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err);
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_mount_reset'); }
     }
@@ -225,8 +225,8 @@ export function hexsigMountPack(packBytes) {
     }
     recordWasmCall(DOMAIN);
     return true;
-  } catch {
-    return noteFallback('wasm_exception');
+  } catch (err) {
+    return noteFallback('wasm_exception', err);
   }
 }
 
@@ -337,8 +337,8 @@ export function hexsigMatchBatch(
         });
       }
       recordWasmCall(DOMAIN);
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err);
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L280'); }
     }
@@ -487,8 +487,8 @@ export function hexsigExtractArm64StructFeaturesBatch(
         });
       }
       recordWasmCall(DOMAIN);
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err);
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L427'); }
     }
@@ -602,8 +602,8 @@ export function hexsigScoreStructBatch(fnHist16, fnN, cands, minMarginX1000 = 12
           },
         };
       }
-    } catch {
-      return noteFallback('wasm_exception');
+    } catch (err) {
+      return noteFallback('wasm_exception', err);
     } finally {
       try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L538'); }
     }
@@ -679,8 +679,8 @@ export function hexsigMatchFnCandidates(
     }
     recordWasmCall(DOMAIN);
     return out;
-  } catch {
-    return noteFallback('wasm_exception');
+  } catch (err) {
+    return noteFallback('wasm_exception', err);
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch { recordFallback('bridge-hexsig:catch_L614'); }
   }

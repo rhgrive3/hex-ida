@@ -2,13 +2,23 @@
 const counts = Object.create(null);
 const fallbacks = Object.create(null);
 const trapObservers = new Set();
-const WASM_TRAP_REASON_RE = /(?::wasm_(?:exception|error|throw)|:exception(?:_|$))/i;
+// REG-WASM-TRAP-UPPERCASE-REASON: `EMU_WASM_EXCEPTION`, `CFF_WASM_EXCEPTION`,
+// `MBA_WASM_EXCEPTION` and `HEXSIG_WASM_EXCEPTION` have no `:` before `wasm_`,
+// so a trap there kept the corrupt instance in use for every later caller.
+// Test: tests/wasm-trap-recovery.test.mjs.
+const WASM_TRAP_REASON_RE = /(?:[:_]wasm_(?:exception|error|throw)|:exception(?:_|$))/i;
+let callTotal = 0;
 
 export function registerWasmTrapObserver(fn) {
   if (typeof fn === 'function') trapObservers.add(fn);
 }
 export function recordWasmCall(moduleName) {
   counts[moduleName] = (counts[moduleName] || 0) + 1;
+  callTotal += 1;
+}
+/** Successful calls since load. Monotonic: resetting the counters keeps it. */
+export function getWasmCallTotal() {
+  return callTotal;
 }
 export function getWasmCallCount(moduleName) {
   return counts[moduleName] || 0;
@@ -16,10 +26,20 @@ export function getWasmCallCount(moduleName) {
 export function getWasmCallCounts() {
   return { ...counts };
 }
-function isWasmRuntimeError(err) {
-  return typeof WebAssembly === 'object' && WebAssembly !== null
+/**
+ * True when `err` may have unwound WASM frames part-way, leaving the instance
+ * corrupt. REG-WASM-TRAP-STACK-OVERFLOW: engines report stack exhaustion inside
+ * WASM as RangeError (V8, JavaScriptCore) or InternalError (SpiderMonkey), not
+ * as RuntimeError. The module's shadow-stack pointer is never restored then, so
+ * the instance must be dropped just the same.
+ * Test: tests/wasm-trap-recovery.test.mjs.
+ */
+export function isWasmTrapError(err) {
+  if (typeof WebAssembly === 'object' && WebAssembly !== null
     && typeof WebAssembly.RuntimeError === 'function'
-    && err instanceof WebAssembly.RuntimeError;
+    && err instanceof WebAssembly.RuntimeError) return true;
+  return /^(?:RangeError|InternalError)$/.test(String(err?.name))
+    && /call stack|recursion/i.test(String(err?.message));
 }
 export function recordFallback(reasonCode, errOrOpts = undefined) {
   const key = String(reasonCode || 'UNKNOWN');
@@ -29,7 +49,7 @@ export function recordFallback(reasonCode, errOrOpts = undefined) {
     if (typeof errOrOpts === 'object' && 'isWasmTrap' in errOrOpts) {
       shouldNotifyTrap = Boolean(errOrOpts.isWasmTrap);
     } else {
-      shouldNotifyTrap = isWasmRuntimeError(errOrOpts);
+      shouldNotifyTrap = isWasmTrapError(errOrOpts);
     }
   } else {
     shouldNotifyTrap = WASM_TRAP_REASON_RE.test(key);

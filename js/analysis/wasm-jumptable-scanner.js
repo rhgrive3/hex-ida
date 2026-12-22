@@ -636,8 +636,8 @@ export function scanArm64JumpTables(bytes, opts = {}) {
       );
       recordWasmCall('jumptable_scanner');
       return { tables, engine: 'wasm', truncated, unsupportedArch: false };
-    } catch {
-      recordFallback('jumptable_scanner:wasm_exception');
+    } catch (err) {
+      recordFallback('jumptable_scanner:wasm_exception', err);
     }
   }
 

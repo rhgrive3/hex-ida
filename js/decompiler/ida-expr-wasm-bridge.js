@@ -87,8 +87,8 @@ export function parseTypeWasm(text, opts = null) {
     }
     recordWasmCall('ida_expr');
     return res;
-  } catch {
-    recordFallback('ida_expr:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_expr:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -115,8 +115,8 @@ export function literalTypeWasm(text, opts = null) {
     const code = ex.hex_expr_literal_type(inPtr, bytes.length >>> 0) >>> 0;
     recordWasmCall('ida_expr');
     return FROZEN_LIT[code] ?? FROZEN_LIT[0];
-  } catch {
-    recordFallback('ida_expr:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_expr:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -175,8 +175,8 @@ export function tokenizeWasm(expr, opts = null) {
     }
     recordWasmCall('ida_expr');
     return out;
-  } catch {
-    recordFallback('ida_expr:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_expr:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
@@ -446,8 +446,8 @@ export function tidyExpressionsWasm({ recs, declRecs, params, ret, sigRec, globa
     recordWasmCall('ida_expr');
     recordWasmCall('ida_expr_full');
     return rc;
-  } catch {
-    recordFallback('ida_expr_full:wasm_exception');
+  } catch (err) {
+    recordFallback('ida_expr_full:wasm_exception', err);
     return null;
   } finally {
     try { ex.hex_engine_scratch_reset(); } catch {}
