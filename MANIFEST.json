@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T03:26:44.000Z",
-  "baseCommit": "d66c93698b99",
+  "generatedAt": "2026-12-22T07:25:39.000Z",
+  "baseCommit": "418ade321320",
   "trainProjection": {
     "version": 1,
-    "sourceFingerprint": "1b568f5408571bda0b644ecabee80cbe119942bc792979ff385d27e5d6d27c15",
+    "sourceFingerprint": "8a52e6f35a58b984ec4c7a6c05181e3ef73d692d1df55fbd95e0eea1822a5464",
     "artifactBlobs": {
       "wasm/hex_engine.wasm": "518c3d3d0e5858e72c22497469b300b81f58e8e6",
       "js/core/hex-engine-wasm.js": "e56c4d99950fc39e630fa582857a4e68f58bbf6c",
-      "userscript/hex.user.template.js": "a5fb677b8f675ca815341082a0a896480227e19c",
-      "userscript/release-version.json": "92e9f3781c48bdfbdc5d3e0c42ae6002b5f2acd7"
+      "userscript/hex.user.template.js": "ea7f4239646fc01779f0fb0f4e5541974f78b9f6",
+      "userscript/release-version.json": "46b0367b6c800e765a711e44d229ded8309781fa"
     }
   },
   "summary": {
     "totalFiles": 1219,
-    "totalLines": 599879,
-    "totalFunctions": 15887,
+    "totalLines": 600001,
+    "totalFunctions": 15891,
     "totalClasses": 319,
-    "totalConstants": 7517,
-    "totalExports": 7300,
+    "totalConstants": 7519,
+    "totalExports": 7303,
     "totalGlobals": 229,
     "parseErrors": 0,
     "byGroup": {
@@ -36,8 +36,8 @@
       },
       "root": {
         "files": 119,
-        "lines": 98911,
-        "functions": 2243,
+        "lines": 98949,
+        "functions": 2245,
         "classes": 25
       },
       "agent": {
@@ -246,8 +246,8 @@
       },
       "ui": {
         "files": 57,
-        "lines": 38862,
-        "functions": 740,
+        "lines": 38946,
+        "functions": 742,
         "classes": 5
       },
       "userscript": {
@@ -31577,7 +31577,7 @@
       "path": "js/goals.js",
       "group": "root",
       "sourceType": "module",
-      "lines": 1891,
+      "lines": 1929,
       "dependencies": [
         "js/i18n.js"
       ],
@@ -31598,6 +31598,8 @@
         "expandTerms",
         "isIdentifierLikeQuery",
         "quotedGoal",
+        "labelKey",
+        "presetLabelId",
         "parseGoal",
         "goalFromPreset",
         "splitTopLevelAlternation",
@@ -31643,6 +31645,8 @@
         "SINGLE_CHAR_CJK_CONCEPTS",
         "JA_VERB_SUFFIX_RE",
         "SYNONYMS",
+        "GOAL_BUTTON_LABELS",
+        "presetLabels",
         "NON_ASCII_RE",
         "PURE_JA_LITERAL_RE",
         "MANDATORY_JA_OPT_TAIL_RE",
@@ -31694,6 +31698,8 @@
         "SINGLE_CHAR_CJK_CONCEPTS",
         "expandTerms",
         "isIdentifierLikeQuery",
+        "GOAL_BUTTON_LABELS",
+        "presetLabelId",
         "parseGoal",
         "goalFromPreset",
         "normalizeIdentifierBoundaries",
@@ -53039,11 +53045,13 @@
       "path": "js/ui/auto-report-view.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 63,
+      "lines": 73,
       "dependencies": [
-        "js/analysis/query/product-surface.js"
+        "js/analysis/query/product-surface.js",
+        "js/goals.js"
       ],
       "functions": [
+        "reportPreset",
         "pinIdentity",
         "groupReportRows",
         "reportSections"
@@ -53051,6 +53059,7 @@
       "classes": [],
       "constants": [],
       "exports": [
+        "reportPreset",
         "groupReportRows",
         "reportSections"
       ],
@@ -54200,11 +54209,12 @@
       "path": "js/ui/omnibox-dispatch.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 783,
+      "lines": 788,
       "dependencies": [
         "js/ai/interaction/omnibox.js",
         "js/format.js",
         "js/goalc.js",
+        "js/goals.js",
         "js/ui/query-shape.js"
       ],
       "functions": [
@@ -54434,7 +54444,7 @@
       "path": "js/ui/panels/investigation.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 799,
+      "lines": 845,
       "dependencies": [
         "js/analysis/investigation-service.js",
         "js/analysis/pinpoint-evidence-store.js",
@@ -54473,6 +54483,7 @@
         "fieldOf",
         "fieldLabel",
         "candidateGroup",
+        "appendCandidateList",
         "showCandidates",
         "showOverview"
       ],
@@ -54825,7 +54836,7 @@
       "path": "js/ui/product-base.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 8053,
+      "lines": 8054,
       "dependencies": [
         "js/ai/interaction/contextual.js",
         "js/ai/interaction/omnibox.js",
@@ -54846,6 +54857,7 @@
         "js/decompiler/string-literals.js",
         "js/format.js",
         "js/goalc.js",
+        "js/goals.js",
         "js/graphview.js",
         "js/i18n.js",
         "js/linkage.js",
@@ -55132,7 +55144,7 @@
       "path": "js/ui/product-hardened.js",
       "group": "ui",
       "sourceType": "module",
-      "lines": 945,
+      "lines": 967,
       "dependencies": [
         "js/analysis/library-code.js",
         "js/analysis/query/product-surface.js",
