@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { goalFromPreset } from '../../js/goals.js';
 import { InvestigationService, __investigationInternalsForTests } from '../../js/analysis/investigation-service.js';
 
 const { pinRequestIdentity, pinRequestMatches } = __investigationInternalsForTests;
@@ -140,4 +141,49 @@ test('#5284 a different snapshot never shares pin entries', async () => {
     'the pin snapshot sync must keep only the current snapshot\u0027s entries');
   assert.equal(service.pinRequestIdentityCache.size, 1,
     'the request-identity side cache must be snapshot-synced with the pin cache');
+});
+
+// REG-INDIVIDUAL-SHARED-BUDGET: the field pass used all 48 checks before
+// either of the two later phases could examine the ranked function.
+test('field-heavy investigations leave work for ranked candidates within the requested limit', async () => {
+  const classes = new Map();
+  for (let i = 0; i < 64; i++) {
+    const name = 'Display' + i;
+    classes.set(name, {
+      name, instanceSize:16, methods:[], classMethods:[], properties:[],
+      ivars:[{ name:'_score', offset:8, size:4, type:{ kind:'int', bytes:4, enc:'i' } }],
+    });
+  }
+  const fields = {
+    classes, classCount:classes.size, fieldCount:classes.size, ownerOf:() => null,
+    ownersOf:() => [], classInfo:key => classes.get(key), byClass:key => classes.get(key),
+  };
+  const region = { id:'text', vmAddr:4096n, size:4096n };
+  const program = {
+    functionsReferencing:() => Object.assign([{ addr:4096n, site:4100n }], { complete:true }),
+    functionRange:addr => ({ start:addr, end:addr + 16n }), callCountOf:() => 0,
+    statsOf:() => ({ total:4 }), callersOf:() => [], calleesOf:() => [], refsFrom:() => [],
+  };
+  const app = { ...fixtureApp(), fields, program };
+  const service = new InvestigationService(app);
+  const strings = [{ addr:8192n, text:'score' }];
+  service.prepareGoal = async goal => ({
+    snapshotId:'s', snapshot:{ snapshotId:'s' }, fields, program, region, goal, strings,
+    completeness:{ complete:true, reasons:[] },
+    binding:__investigationInternalsForTests.captureAnalysisBinding(app, { program }),
+  });
+  for (const limit of [0, 1, 3, 48]) {
+    const phases = [];
+    const result = await service.investigate(goalFromPreset('score'), {
+      budget:{ pinpoint:limit },
+      onProgress:({ phase }) => { if (phase.startsWith('verify')) phases.push(phase); },
+    });
+    assert.equal(result.ranked.candidates.length, 1);
+    assert.equal(phases.length, limit);
+    if (limit >= 3) {
+      assert.ok(phases.includes('verify'));
+      assert.ok(phases.includes('verify-loc'));
+      assert.ok(phases.includes('verify-fn'));
+    }
+  }
 });
