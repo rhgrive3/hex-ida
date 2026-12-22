@@ -146,9 +146,14 @@ export function measureHoldouts(entries, outDir, runSubject = runSubjectToFile) 
     timestamp: new Date().toISOString(),
     results,
     gates: {
-      c8_partial_le_10pct: results.every(r => !r.error && r.partialRate <= 0.10),
-      c8_state_machine_le_1pct: results.every(r => !r.error && r.stateMachineRate <= 0.01),
-      c10_stripped_discovery_ge_98pct: results.filter(r => r.strippedOf).every(r => (r.strippedDiscoveryRatio ?? 0) >= 0.98),
+      // REG-HOLDOUT-GATES (tests/public-benchmark/holdout.test.mjs):
+      // the rounded display rates can conceal a small threshold breach.
+      c8_partial_le_10pct: results.every(r => !r.error && r.partialCount * 10 <= r.functionCount),
+      c8_state_machine_le_1pct: results.every(r => !r.error && r.stateMachineCount * 100 <= r.functionCount),
+      c10_stripped_discovery_ge_98pct: results.filter(r => r.strippedOf).every(r => {
+        const base = byName.get(r.strippedOf);
+        return !r.error && base?.functionCount > 0 && r.functionCount * 100 >= base.functionCount * 98;
+      }),
       c12_mapping_symbols_eq_0: results.every(r => !r.error && r.mappingSymbolCount === 0),
     },
   };
@@ -167,5 +172,8 @@ if (import.meta.main) {
   fs.writeFileSync(path.join(outDir, 'holdout-summary.json'), `${JSON.stringify(summary, null, 2)}\n`);
   console.log('=== HOLDOUT SUMMARY ===');
   console.log(JSON.stringify(summary, null, 2));
-  if (summary.results.some(r => r.error)) process.exitCode = 1;
+  // Preserve the report even when every subject ran but a quality gate failed.
+  const failed = Object.keys(summary.gates).filter(name => !summary.gates[name]);
+  if (failed.length) console.error(`[holdout] failed gates: ${failed.join(', ')}`);
+  if (failed.length || summary.results.some(r => r.error)) process.exitCode = 1;
 }
