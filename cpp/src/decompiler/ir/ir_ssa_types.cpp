@@ -730,6 +730,11 @@ struct SsaSolverCtx {
 
   void propagate_phi(uint32_t iid) {
     const IrInst& phi = fn->insts[iid];
+    // REG-SSA-MEM-PHI (test_memory_phi_does_not_merge_call_results):
+    // a call defines both X0 and the next memory token. Joining the
+    // memory effects of malloc and free must not infer a void* return
+    // for free. Only value PHIs can constrain their incoming types.
+    if (phi.reg_class == REG_CLASS_MEM) return;
     const uint32_t dst = iid;
     const uint32_t off = phi.phi_off;
     const uint32_t cnt = phi.phi_cnt;
@@ -2220,6 +2225,8 @@ HexStatus propagate_ssa_types(
       }
 
       // Connect pointer-equivalent values through COPY, PHI, SELECT, and pointer ADD/SUB.
+      // REG-SSA-MEM-PHI: even a seeded memory token is not an alias of
+      // the incoming call results (test_memory_phi_is_not_a_value_join).
       for (uint32_t v = 0u; v < value_count; ++v) {
         if (!ctx.valid_val(v)) continue;
         const IrInst& ins = fn.insts[v];
@@ -2227,7 +2234,7 @@ HexStatus propagate_ssa_types(
 
         if (ins.op == OP_COPY && ctx.valid_val(ins.src0) && is_pointer_like(ctx.type_at(ins.src0))) {
           uf_union(v, ins.src0);
-        } else if (ins.op == OP_PHI &&
+        } else if (ins.op == OP_PHI && ins.reg_class != REG_CLASS_MEM &&
                    ins.phi_off <= fn.num_phi_args && ins.phi_cnt <= fn.num_phi_args - ins.phi_off) {
           bool all_ptr_or_const = true;
           for (uint32_t k = 0u; k < ins.phi_cnt; ++k) {
